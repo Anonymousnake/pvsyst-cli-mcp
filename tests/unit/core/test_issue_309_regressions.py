@@ -144,6 +144,44 @@ class Issue309RegressionsTests(unittest.TestCase):
                 max_base_slope_deg=5.0, site_polygon=narrow_site, setback_m=0.0,
             )
 
+        # Round-3 M4: Interior feasible base_slope_deg (~10 deg) discovered even when 0, -max, +max all fail
+        m4_flat = build_terrain_mesh({"points": [(0.0, 0.0, 0.0), (20.0, 0.0, 0.0), (20.0, 20.0, 0.0), (0.0, 20.0, 0.0)]})
+        m4_poly = [[-5.2723351203949, 0.0], [4.92503876506104, 0.0], [4.92503876506104, 5.0], [-5.2723351203949, 5.0]]
+        m4_tbl = [{"name": "M4Interior", "origin_m": [0.0, 4.0, 0.8], "long_shed_m": 10.0, "larg_shed_m": 4.0,
+                   "tilt_deg": 30.0, "azimuth_deg": 0.0, "base_slope_deg": 0.0}]
+        m4_draped = drape_shed_tables_on_terrain(
+            m4_tbl, m4_flat, ground_clearance_m=0.8, follow_slope=True,
+            max_base_slope_deg=20.0, site_polygon=m4_poly, setback_m=0.0,
+        )
+        self.assertLessEqual(abs(m4_draped[0]["base_slope_deg"]), 20.0)
+        self.assertGreater(m4_draped[0]["base_slope_deg"], 9.0)
+        for cx, cy, _ in _table_corners_3d({**m4_draped[0], "kind": "fixed", "type_origine": 2}):
+            self.assertTrue(-5.2723351203949 - 1e-6 <= cx <= 4.92503876506104 + 1e-6 and -1e-6 <= cy <= 5.0 + 1e-6, (cx, cy))
+
+        # Narrow off-grid interior feasible window around 10.12 deg (< 0.1 deg wide, between 0.25 deg samples)
+        cs_off = _table_corners_3d({**m4_tbl[0], "kind": "fixed", "type_origine": 2, "base_slope_deg": 10.12})
+        off_poly = [[min(c[0] for c in cs_off) - 0.0005, 0.0], [max(c[0] for c in cs_off) + 0.0005, 0.0],
+                    [max(c[0] for c in cs_off) + 0.0005, 5.0], [min(c[0] for c in cs_off) - 0.0005, 5.0]]
+        off_draped = drape_shed_tables_on_terrain(
+            m4_tbl, m4_flat, ground_clearance_m=0.8, follow_slope=True,
+            max_base_slope_deg=20.0, site_polygon=off_poly, setback_m=0.0,
+        )
+        for cx, cy, _ in _table_corners_3d({**off_draped[0], "kind": "fixed", "type_origine": 2}):
+            self.assertTrue(off_poly[0][0] - 1e-6 <= cx <= off_poly[1][0] + 1e-6 and -1e-6 <= cy <= 5.0 + 1e-6, (cx, cy))
+
+        # Round-3 L1: Quantized base_slope_deg never exceeds max_base_slope_deg (e.g. +/-5.5555 -> +/-5.555)
+        dz_l1 = math.tan(math.radians(5.5555)) * 20.0
+        for sign, expected_s in ((1.0, 5.555), (-1.0, -5.555)):
+            m_l1 = build_terrain_mesh({"points": [(-10.0, 0.0, 0.0), (10.0, 0.0, sign * dz_l1),
+                                                  (10.0, 10.0, sign * dz_l1), (-10.0, 10.0, 0.0)]})
+            l1_draped = drape_shed_tables_on_terrain(
+                [{"name": "L1", "origin_m": [0.0, 4.0, 0.8], "long_shed_m": 10.0, "larg_shed_m": 4.0,
+                  "tilt_deg": 20.0, "azimuth_deg": 0.0, "base_slope_deg": 0.0}],
+                m_l1, ground_clearance_m=0.8, follow_slope=True, max_base_slope_deg=5.5555,
+            )
+            self.assertEqual(l1_draped[0]["base_slope_deg"], expected_s)
+            self.assertLessEqual(abs(l1_draped[0]["base_slope_deg"]), 5.5555)
+
         _, dome_plan = build_dome_3d_shading(
             site_polygon=site, terrain_mesh=None, terrain_opts=None,
             shed_count=2, pitch_m=10.0, tilt_deg=20.0, azimuth_deg=0.0,

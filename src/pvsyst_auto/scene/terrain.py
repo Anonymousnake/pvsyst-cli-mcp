@@ -9,11 +9,18 @@ Zero heavy dependencies by default:
 from __future__ import annotations
 
 import csv
+from decimal import Decimal, ROUND_FLOOR
 import math
 from pathlib import Path
 from typing import Any
 
 from pvsyst_auto.project.paths import workspace_file
+from pvsyst_auto.scene.exclusions import (
+    point_in_polygon,
+    point_segment_distance,
+    rect_overlaps_any_polygon,
+    rect_overlaps_polygon,
+)
 from pvsyst_auto.validation import finite_number as _finite
 from pvsyst_auto.validation import SEED_RECORD_VERSION, SYNTH_VERSION
 
@@ -406,6 +413,83 @@ def emit_pvshd_ground(
     return lines
 
 
+def _q_slope(milli: int) -> float:
+    return 0.0 if milli == 0 else milli / 1000.0
+
+
+def _table_bounds_box(tbl: dict[str, Any], *, az_rad: float, top_spacing_m: float | None) -> tuple[float, float, float, float]:
+    from pvsyst_auto.scene.reader import _rotate
+    from pvsyst_auto.workflows.report_layout import _table_corners_3d
+
+    pts_world = (
+        [p for face in ("front", "back") for p in _table_corners_3d({**tbl, "kind": "dome", "dome_face": face, "top_spacing_m": top_spacing_m})]
+        if top_spacing_m is not None
+        else _table_corners_3d({**tbl, "kind": "fixed", "type_origine": 2})
+    )
+    pts_rot = [_rotate(x, y, az_rad) for x, y, _ in pts_world]
+    return min(p[0] for p in pts_rot), max(p[0] for p in pts_rot), min(p[1] for p in pts_rot), max(p[1] for p in pts_rot)
+
+
+def _box_within_bounds(
+    u0: float, u1: float, v0: float, v1: float,
+    *, poly_rot: list[tuple[float, float]] | None, setback_m: float, excl_rot: list[list[tuple[float, float]]],
+) -> bool:
+    from pvsyst_auto.scene.reader import _rect_inside_polygon
+
+    if poly_rot is not None:
+        eps = 2e-6 if (u1 - u0 > 1e-5 and v1 - v0 > 1e-5) else 0.0
+        if not _rect_inside_polygon(u0 + eps, u1 - eps, v0 + eps, v1 - eps, poly_rot, setback_m):
+            return False
+    if excl_rot and rect_overlaps_any_polygon(u0, u1, v0, v1, excl_rot):
+        return False
+    return True
+
+
+def _bounds_violation(
+    u0: float, u1: float, v0: float, v1: float,
+    *, poly_rot: list[tuple[float, float]] | None, setback_m: float, excl_rot: list[list[tuple[float, float]]],
+) -> float:
+    from pvsyst_auto.scene.reader import _rect_inside_polygon
+
+    viol = 0.0
+    if poly_rot is not None:
+        eps = 2e-6 if (u1 - u0 > 1e-5 and v1 - v0 > 1e-5) else 0.0
+        bu0, bu1, bv0, bv1 = u0 + eps, u1 - eps, v0 + eps, v1 - eps
+        samples = (
+            (bu0, bv0), (bu1, bv0), (bu1, bv1), (bu0, bv1),
+            (0.5 * (bu0 + bu1), bv0), (0.5 * (bu0 + bu1), bv1),
+            (bu0, 0.5 * (bv0 + bv1)), (bu1, 0.5 * (bv0 + bv1)),
+            (0.5 * (bu0 + bu1), 0.5 * (bv0 + bv1)),
+        )
+        n_p = len(poly_rot)
+        for sx, sy in samples:
+            d_edge = min(
+                point_segment_distance(sx, sy, poly_rot[i][0], poly_rot[i][1], poly_rot[(i + 1) % n_p][0], poly_rot[(i + 1) % n_p][1])
+                for i in range(n_p)
+            )
+            if not point_in_polygon(sx, sy, poly_rot):
+                viol += d_edge + setback_m + 1e-4
+            elif setback_m > 0.0 and d_edge < setback_m - 1e-7:
+                viol += (setback_m - d_edge) + 1e-4
+        if viol == 0.0 and not _rect_inside_polygon(bu0, bu1, bv0, bv1, poly_rot, setback_m):
+            for px, py in poly_rot:
+                if bu0 - setback_m < px < bu1 + setback_m and bv0 - setback_m < py < bv1 + setback_m:
+                    d_rect = math.hypot(max(0.0, bu0 - px, px - bu1), max(0.0, bv0 - py, py - bv1))
+                    if d_rect == 0.0:
+                        viol += min(px - bu0, bu1 - px, py - bv0, bv1 - py) + setback_m + 1e-3
+                    elif d_rect < setback_m:
+                        viol += (setback_m - d_rect) + 1e-4
+            if viol == 0.0:
+                viol += 1e-3
+    for ep in excl_rot:
+        if rect_overlaps_polygon(u0, u1, v0, v1, ep):
+            exs, eys = [p[0] for p in ep], [p[1] for p in ep]
+            ow = max(0.0, min(u1, max(exs)) - max(u0, min(exs)))
+            oh = max(0.0, min(v1, max(eys)) - max(v0, min(eys)))
+            viol += min(ow, oh) + 1e-3 * math.sqrt(max(1e-12, ow * oh)) + 1e-4
+    return viol
+
+
 def _table_within_bounds(
     tbl: dict[str, Any],
     *,
@@ -414,29 +498,105 @@ def _table_within_bounds(
     excl_world: list[list[tuple[float, float]]],
     top_spacing_m: float | None,
 ) -> bool:
-    from pvsyst_auto.scene.exclusions import rect_overlaps_any_polygon
-    from pvsyst_auto.scene.reader import _rect_inside_polygon, _rotate
-    from pvsyst_auto.workflows.report_layout import _table_corners_3d
+    from pvsyst_auto.scene.reader import _rotate
 
     az_rad = math.radians(float(tbl.get("azimuth_deg", 0.0)))
-    pts_world = (
-        [p for face in ("front", "back") for p in _table_corners_3d({**tbl, "kind": "dome", "dome_face": face, "top_spacing_m": top_spacing_m})]
-        if top_spacing_m is not None
-        else _table_corners_3d({**tbl, "kind": "fixed", "type_origine": 2})
-    )
-    pts_rot = [_rotate(x, y, az_rad) for x, y, _ in pts_world]
-    u0, u1 = min(p[0] for p in pts_rot), max(p[0] for p in pts_rot)
-    v0, v1 = min(p[1] for p in pts_rot), max(p[1] for p in pts_rot)
-    if poly_world is not None:
-        poly_rot = [_rotate(x, y, az_rad) for x, y in poly_world]
-        eps = 2e-6 if (u1 - u0 > 1e-5 and v1 - v0 > 1e-5) else 0.0
-        if not _rect_inside_polygon(u0 + eps, u1 - eps, v0 + eps, v1 - eps, poly_rot, setback_m):
-            return False
-    if excl_world:
-        excl_rot = [[_rotate(x, y, az_rad) for x, y in ep] for ep in excl_world]
-        if rect_overlaps_any_polygon(u0, u1, v0, v1, excl_rot):
-            return False
-    return True
+    u0, u1, v0, v1 = _table_bounds_box(tbl, az_rad=az_rad, top_spacing_m=top_spacing_m)
+    poly_rot = [_rotate(x, y, az_rad) for x, y in poly_world] if poly_world is not None else None
+    excl_rot = [[_rotate(x, y, az_rad) for x, y in ep] for ep in excl_world]
+    return _box_within_bounds(u0, u1, v0, v1, poly_rot=poly_rot, setback_m=setback_m, excl_rot=excl_rot)
+
+
+def _find_best_permitted_slope(
+    tbl: dict[str, Any],
+    *,
+    tbl_label: Any,
+    az_rad: float,
+    target_m: int,
+    orig_m: int,
+    max_milli: int,
+    max_base_slope_deg: float,
+    poly_rot: list[tuple[float, float]] | None,
+    setback_m: float,
+    excl_rot: list[list[tuple[float, float]]],
+    top_spacing_m: float | None,
+) -> float:
+    cache_ok: dict[int, bool] = {}
+
+    def _is_ok(m: int) -> bool:
+        if m not in cache_ok:
+            u0, u1, v0, v1 = _table_bounds_box({**tbl, "base_slope_deg": _q_slope(m)}, az_rad=az_rad, top_spacing_m=top_spacing_m)
+            cache_ok[m] = _box_within_bounds(u0, u1, v0, v1, poly_rot=poly_rot, setback_m=setback_m, excl_rot=excl_rot)
+        return cache_ok[m]
+
+    def _viol(m: int) -> float:
+        u0, u1, v0, v1 = _table_bounds_box({**tbl, "base_slope_deg": _q_slope(m)}, az_rad=az_rad, top_spacing_m=top_spacing_m)
+        return _bounds_violation(u0, u1, v0, v1, poly_rot=poly_rot, setback_m=setback_m, excl_rot=excl_rot)
+
+    if _is_ok(target_m):
+        return _q_slope(target_m)
+    step = min(250, max(1, (2 * max_milli) // 160)) if max_milli > 0 else 1
+    grid_set = set(range(-max_milli, max_milli + 1, step))
+    grid_set.update((-max_milli, 0, max_milli, max(-max_milli, min(max_milli, orig_m)), target_m))
+    grid = sorted(grid_set)
+    feasible = [m for m in grid if _is_ok(m)]
+    if not feasible and max_milli > 0:
+        scores = [_viol(m) for m in grid]
+        valleys = [
+            i for i in range(len(grid))
+            if (i == 0 or scores[i] <= scores[i - 1]) and (i == len(grid) - 1 or scores[i] <= scores[i + 1])
+        ]
+        cand_indices = list(dict.fromkeys(sorted(valleys, key=lambda idx: scores[idx]) + sorted(range(len(grid)), key=lambda idx: scores[idx])))[:8]
+        phi = 0.6180339887498949
+        for idx in cand_indices:
+            a, b = float(grid[max(0, idx - 1)]), float(grid[min(len(grid) - 1, idx + 1)])
+            if a == b:
+                continue
+            def _eval_cont(x: float) -> float:
+                mx = max(-max_milli, min(max_milli, round(x)))
+                if _is_ok(mx):
+                    feasible.append(mx)
+                    return 0.0
+                return _bounds_violation(*_table_bounds_box({**tbl, "base_slope_deg": x / 1000.0}, az_rad=az_rad, top_spacing_m=top_spacing_m),
+                                         poly_rot=poly_rot, setback_m=setback_m, excl_rot=excl_rot)
+            x1, x2 = b - phi * (b - a), a + phi * (b - a)
+            f1, f2 = _eval_cont(x1), _eval_cont(x2)
+            for _ in range(18):
+                if f1 <= f2:
+                    b, x2, f2 = x2, x1, f1
+                    x1 = b - phi * (b - a)
+                    f1 = _eval_cont(x1)
+                else:
+                    a, x1, f1 = x1, x2, f2
+                    x2 = a + phi * (b - a)
+                    f2 = _eval_cont(x2)
+                if b - a <= 4.0:
+                    break
+            for mx in range(max(-max_milli, int(math.floor(a)) - 1), min(max_milli, int(math.ceil(b)) + 1) + 1):
+                if _is_ok(mx):
+                    feasible.append(mx)
+    if not feasible:
+        raise ValueError(
+            f"Table {tbl_label!r} exceeds site/exclusion bounds at every permitted base_slope_deg in [-{max_base_slope_deg}, +{max_base_slope_deg}]"
+        )
+    left_ok = max((m for m in feasible if m <= target_m), default=None)
+    right_ok = min((m for m in feasible if m >= target_m), default=None)
+    best_m = min(feasible, key=lambda m: (abs(m - target_m), abs(m)))
+    for cand_ok in (m for m in (left_ok, right_ok) if m is not None):
+        lo, hi = cand_ok, target_m
+        while abs(hi - lo) > 1:
+            mid = (lo + hi) // 2 if lo < hi else (lo + hi + 1) // 2
+            if mid == lo or mid == hi:
+                break
+            if _is_ok(mid):
+                lo = mid
+            else:
+                hi = mid
+        if abs(lo - target_m) < abs(best_m - target_m) or (abs(lo - target_m) == abs(best_m - target_m) and abs(lo) < abs(best_m)):
+            best_m = lo
+    if not _is_ok(best_m):
+        raise ValueError(f"Selected base_slope_deg failed final bounds verification for table {tbl_label!r}")
+    return _q_slope(best_m)
 
 
 def drape_shed_tables_on_terrain(
@@ -452,6 +612,10 @@ def drape_shed_tables_on_terrain(
     top_spacing_m: float | None = None,
 ) -> list[dict[str, Any]]:
     """Drape finite ground shed tables onto terrain Z elevation and optional local east-west BaseSlope."""
+    from pvsyst_auto.scene.reader import _rotate
+
+    max_s = _finite(max_base_slope_deg, "max_base_slope_deg", minimum=0.0)
+    max_milli = int((Decimal(str(max_s)) * 1000).to_integral_value(rounding=ROUND_FLOOR))
     poly_world = [(float(p[0]), float(p[1])) for p in site_polygon] if site_polygon is not None else None
     excl_world = [[(float(p[0]), float(p[1])) for p in z] for z in exclusion_zones] if exclusion_zones else []
     draped: list[dict[str, Any]] = []
@@ -468,30 +632,21 @@ def drape_shed_tables_on_terrain(
             dx, dy = math.cos(az_rad), -math.sin(az_rad)
             span = float(t.get("long_shed_m", 4.0))
             slope = mesh.slope_deg_along_direction(ox, oy, dx, dy, span_m=span)
-            slope = max(-max_base_slope_deg, min(max_base_slope_deg, slope))
-            t["base_slope_deg"] = round(slope, 3)
-            if (poly_world is not None or excl_world) and not _table_within_bounds(
-                t, poly_world=poly_world, setback_m=setback_m, excl_world=excl_world, top_spacing_m=top_spacing_m
-            ):
-                clamped_orig = max(-max_base_slope_deg, min(max_base_slope_deg, orig_slope))
-                safe = next(
-                    (cand for cand in (clamped_orig, 0.0, -max_base_slope_deg, max_base_slope_deg)
-                     if _table_within_bounds({**t, "base_slope_deg": cand}, poly_world=poly_world, setback_m=setback_m,
-                                             excl_world=excl_world, top_spacing_m=top_spacing_m)),
-                    None,
+            clamped = max(-max_s, min(max_s, slope))
+            target_m = max(-max_milli, min(max_milli, round(clamped * 1000)))
+            if poly_world is not None or excl_world:
+                poly_rot = [_rotate(x, y, az_rad) for x, y in poly_world] if poly_world is not None else None
+                excl_rot = [[_rotate(x, y, az_rad) for x, y in ep] for ep in excl_world]
+                final_slope = _find_best_permitted_slope(
+                    t, tbl_label=t.get("name", tbl_idx), az_rad=az_rad, target_m=target_m, orig_m=round(orig_slope * 1000),
+                    max_milli=max_milli, max_base_slope_deg=max_base_slope_deg,
+                    poly_rot=poly_rot, setback_m=setback_m, excl_rot=excl_rot, top_spacing_m=top_spacing_m,
                 )
-                if safe is None:
-                    raise ValueError(
-                        f"Table {t.get('name', tbl_idx)!r} exceeds site/exclusion bounds at every permitted base_slope_deg in [-{max_base_slope_deg}, +{max_base_slope_deg}]"
-                    )
-                lo_s, hi_s = safe, slope
-                for _ in range(18):
-                    mid = 0.5 * (lo_s + hi_s)
-                    if _table_within_bounds({**t, "base_slope_deg": round(mid, 3)}, poly_world=poly_world, setback_m=setback_m, excl_world=excl_world, top_spacing_m=top_spacing_m):
-                        lo_s = mid
-                    else:
-                        hi_s = mid
-                t["base_slope_deg"] = round(lo_s, 3)
+            else:
+                final_slope = _q_slope(target_m)
+            if abs(final_slope) > max_s:
+                raise ValueError(f"Clamped base_slope_deg ({final_slope}) exceeds max_base_slope_deg ({max_base_slope_deg})")
+            t["base_slope_deg"] = final_slope
         draped.append(t)
     return draped
 

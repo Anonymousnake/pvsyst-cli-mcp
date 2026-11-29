@@ -514,22 +514,27 @@ def _rewrite_converted_subarrays(lines: list[str], *, target_type: str, eol: str
     _collapse_mixed_dome_mppt(lines, collapse_sids, eol=eol)
 
 
+_q3 = lambda v: 0.0 if abs(round(v, 3)) < 1e-9 else round(v, 3)
+
+
 def _build_orientation_block(target_type: str, params: dict[str, Any], *, eol: str, version: str = SYNTH_VERSION) -> tuple[list[str], dict[str, Any]]:
+    from pvsyst_auto.project.synthesize import _fmt_angle
+
     ft = TARGET_TYPES[target_type]
     if target_type == "dome":
         from pvsyst_auto.scene.dome import opposite_azimuth_deg
-        tilt = _finite(params.get("tilt_deg", 10.0), "tilt_deg", 0.0, 90.0)
+        tilt = _q3(_finite(params.get("tilt_deg", 10.0), "tilt_deg", 0.0, 90.0))
         if tilt <= 0.0:
             raise ValueError("tilt_deg must be positive (> 0..90) for dome")
-        azim = _finite(params.get("azimuth_deg", 90.0), "azimuth_deg", -180.0, 180.0)
-        slope = _finite(params.get("base_slope_deg", 0.0), "base_slope_deg", -45.0, 45.0)
-        back_azim = opposite_azimuth_deg(azim)
+        azim = _q3(_finite(params.get("azimuth_deg", 90.0), "azimuth_deg", -180.0, 180.0))
+        slope = _q3(_finite(params.get("base_slope_deg", 0.0), "base_slope_deg", -45.0, 45.0))
+        back_azim = _q3(opposite_azimuth_deg(azim))
         tail = ["    UsesTiltAver=False", "    UsesAzimAver=False", "    UsesSlopeAver=False", "    BTNoTrackers=-1,-1,"]
         def _dome_rec(oid: int, pair_oid: int, rft: str, raz: float, main: bool, lbl: str) -> list[str]:
             return [
-                f"    PVObject_=pvDomeOrient{eol}", f"      Comment=Dome {lbl}, Tilt {tilt:.1f}°, Azim. {raz:.1f}°{eol}",
+                f"    PVObject_=pvDomeOrient{eol}", f"      Comment=Dome {lbl}, Tilt {_fmt_angle(tilt)}°, Azim. {_fmt_angle(raz)}°{eol}",
                 f"      Version={version}{eol}", f"      Flags=$00{eol}", f"    NoOrient={oid}{eol}", f"    FieldType={rft}{eol}",
-                f"    FieldTilt={tilt:.1f}{eol}", f"    FieldAzim={raz:.1f}{eol}", f"    BaseSlope={slope:.1f}{eol}",
+                f"    FieldTilt={_fmt_angle(tilt)}{eol}", f"    FieldAzim={_fmt_angle(raz)}{eol}", f"    BaseSlope={_fmt_angle(slope)}{eol}",
                 *(ln + eol for ln in tail), f"    NoPairOrient={pair_oid}{eol}", f"    IsMainOrient={'True' if main else 'False'}{eol}",
                 f"    End of TDomeOrientGroup{eol}",
             ]
@@ -537,32 +542,39 @@ def _build_orientation_block(target_type: str, params: dict[str, Any], *, eol: s
         return [f"  Orientations, list of=2 TOrientGroup{eol}", eol, *_dome_rec(1, 2, "Dome", azim, True, "front face"),
                 eol, *_dome_rec(2, 1, "DomeBackfaces", back_azim, False, "backface"), f"  End of Orientations{eol}"], meta
     if target_type == "fixed":
-        tilt, azim, slope = _finite(params.get("tilt_deg", 25.0), "tilt_deg", 0.0, 90.0), _finite(params.get("azimuth_deg", 0.0), "azimuth_deg", -180.0, 180.0), _finite(params.get("base_slope_deg", 0.0), "base_slope_deg", -45.0, 45.0)
-        comment = f"Fixed, Tilt {tilt:.1f}°, Azim. {azim:.1f}°"
-        body = [f"    FieldType={ft}", f"    FieldTilt={tilt:.1f}", f"    FieldAzim={azim:.1f}", f"    BaseSlope={slope:.1f}"]
+        tilt = _q3(_finite(params.get("tilt_deg", 25.0), "tilt_deg", 0.0, 90.0))
+        azim = _q3(_finite(params.get("azimuth_deg", 0.0), "azimuth_deg", -180.0, 180.0))
+        slope = _q3(_finite(params.get("base_slope_deg", 0.0), "base_slope_deg", -45.0, 45.0))
+        comment = f"Fixed, Tilt {_fmt_angle(tilt)}°, Azim. {_fmt_angle(azim)}°"
+        body = [f"    FieldType={ft}", f"    FieldTilt={_fmt_angle(tilt)}", f"    FieldAzim={_fmt_angle(azim)}", f"    BaseSlope={_fmt_angle(slope)}"]
         meta = {"field_type": ft, "tilt_deg": tilt, "azimuth_deg": azim, "base_slope_deg": slope}
     elif target_type == "seasonal":
-        s_tilt, w_tilt, azim = _finite(params.get("summer_tilt_deg", 15.0), "summer_tilt_deg", 0.0, 90.0), _finite(params.get("winter_tilt_deg", 45.0), "winter_tilt_deg", 0.0, 90.0), _finite(params.get("azimuth_deg", 0.0), "azimuth_deg", -180.0, 180.0)
+        s_tilt = _q3(_finite(params.get("summer_tilt_deg", 15.0), "summer_tilt_deg", 0.0, 90.0))
+        w_tilt = _q3(_finite(params.get("winter_tilt_deg", 45.0), "winter_tilt_deg", 0.0, 90.0))
+        azim = _q3(_finite(params.get("azimuth_deg", 0.0), "azimuth_deg", -180.0, 180.0))
         w_months = params.get("winter_months", [1, 2, 3, 10, 11, 12])
         if not isinstance(w_months, list) or not w_months or any(type(m) is not int or not 1 <= m <= 12 for m in w_months):
             raise ValueError("winter_months must be a non-empty list of month integers in 1..12")
         mask = sum(1 << (m - 1) for m in set(w_months))
-        comment = f"Seasonal, Summer {s_tilt:.1f}° / Winter {w_tilt:.1f}°, Azim. {azim:.1f}°"
-        body = [f"    FieldType={ft}", "    FieldTilt=0.0", f"    FieldAzim={azim:.1f}", f"    SummerTilt={s_tilt:.1f}", f"    WinterTilt={w_tilt:.1f}", f"    WinterMonths=${mask:04X}"]
+        comment = f"Seasonal, Summer {_fmt_angle(s_tilt)}° / Winter {_fmt_angle(w_tilt)}°, Azim. {_fmt_angle(azim)}°"
+        body = [f"    FieldType={ft}", "    FieldTilt=0.0", f"    FieldAzim={_fmt_angle(azim)}", f"    SummerTilt={_fmt_angle(s_tilt)}", f"    WinterTilt={_fmt_angle(w_tilt)}", f"    WinterMonths=${mask:04X}"]
         meta = {"field_type": ft, "summer_tilt_deg": s_tilt, "winter_tilt_deg": w_tilt, "azimuth_deg": azim, "winter_months": sorted(set(w_months))}
     elif target_type == "sheds":
-        tilt, azim = _finite(params.get("tilt_deg", 20.0), "tilt_deg", 0.0, 90.0), _finite(params.get("azimuth_deg", 0.0), "azimuth_deg", -180.0, 180.0)
+        tilt = _q3(_finite(params.get("tilt_deg", 20.0), "tilt_deg", 0.0, 90.0))
+        azim = _q3(_finite(params.get("azimuth_deg", 0.0), "azimuth_deg", -180.0, 180.0))
         pitch = _finite(params.get("pitch_m", 10.0), "pitch_m", 0.5, 200.0)
         width = _finite(params.get("collector_width_m", 4.5), "collector_width_m", 0.2, pitch - 0.05)
         n_sheds = params.get("shed_count", 10)
         if type(n_sheds) is not int or not 1 <= n_sheds <= 1000:
             raise ValueError("shed_count must be an integer in 1..1000")
-        comment = f"Unlimited Sheds, Tilt {tilt:.1f}°, Pitch {pitch:.1f}m"
-        body = [f"    FieldType={ft}", f"    FieldTilt={tilt:.1f}", f"    FieldAzim={azim:.1f}", f"    Pitch={pitch:.3f}", f"    CollectorWidth={width:.3f}",
+        comment = f"Unlimited Sheds, Tilt {_fmt_angle(tilt)}°, Pitch {pitch:.1f}m"
+        body = [f"    FieldType={ft}", f"    FieldTilt={_fmt_angle(tilt)}", f"    FieldAzim={_fmt_angle(azim)}", f"    Pitch={pitch:.3f}", f"    CollectorWidth={width:.3f}",
                 "    InactiveBandWidth1=0.020", "    InactiveBandWidth2=0.020", f"    NSheds={n_sheds}", "    UsesElectricalEffect=False", "    FracShadingFactor=1.000", "    NModInWidth=4", "    CellWidth=0.156"]
         meta = {"field_type": ft, "tilt_deg": tilt, "azimuth_deg": azim, "pitch_m": pitch, "collector_width_m": width, "shed_count": n_sheds}
     elif target_type == "tracker_ns":
-        axis_az, min_phi, max_phi = _finite(params.get("axis_azimuth_deg", 0.0), "axis_azimuth_deg", -180.0, 180.0), _finite(params.get("min_phi_deg", -60.0), "min_phi_deg", -90.0, 0.0), _finite(params.get("max_phi_deg", 60.0), "max_phi_deg", 0.0, 90.0)
+        axis_az = _q3(_finite(params.get("axis_azimuth_deg", 0.0), "axis_azimuth_deg", -180.0, 180.0))
+        min_phi = _q3(_finite(params.get("min_phi_deg", -60.0), "min_phi_deg", -90.0, 0.0))
+        max_phi = _q3(_finite(params.get("max_phi_deg", 60.0), "max_phi_deg", 0.0, 90.0))
         if min_phi >= max_phi:
             raise ValueError("min_phi_deg must be < max_phi_deg")
         pitch = _finite(params.get("pitch_m", 6.0), "pitch_m", 0.5, 200.0)
@@ -571,15 +583,17 @@ def _build_orientation_block(target_type: str, params: dict[str, Any], *, eol: s
         if type(bt) is not bool:
             raise ValueError("backtracking must be a strict boolean")
         comment = f"Horizontal N-S Axis Tracker, Phi {min_phi:.0f}°..{max_phi:.0f}°"
-        body = [f"    FieldType={ft}", f"    AxisAzim={axis_az:.1f}", f"    MinPhi={min_phi:.1f}", f"    MaxPhi={max_phi:.1f}", f"    UsesBacktracking={'True' if bt else 'False'}", "    UsesIrradOptimiz=False",
+        body = [f"    FieldType={ft}", f"    AxisAzim={_fmt_angle(axis_az)}", f"    MinPhi={_fmt_angle(min_phi)}", f"    MaxPhi={_fmt_angle(max_phi)}", f"    UsesBacktracking={'True' if bt else 'False'}", "    UsesIrradOptimiz=False",
                 f"    Pitch={pitch:.3f}", f"    CollectorWidth={width:.3f}", "    InactiveBandWidth1=0.020", "    InactiveBandWidth2=0.020", "    NSheds=10", "    UsesElectricalEffect=False", "    FracShadingFactor=1.000", "    NModInWidth=2", "    CellWidth=0.156"]
         meta = {"field_type": ft, "axis_azimuth_deg": axis_az, "min_phi_deg": min_phi, "max_phi_deg": max_phi, "pitch_m": pitch, "collector_width_m": width, "backtracking": bt}
     else:
-        axis_az, min_phi, max_phi = _finite(params.get("axis_azimuth_deg", 0.0), "axis_azimuth_deg", -180.0, 180.0), _finite(params.get("min_phi_deg", -120.0), "min_phi_deg", -180.0, 0.0), _finite(params.get("max_phi_deg", 120.0), "max_phi_deg", 0.0, 180.0)
-        min_tilt = _finite(params.get("min_tilt_deg", 10.0), "min_tilt_deg", 0.0, 85.0)
-        max_tilt = _finite(params.get("max_tilt_deg", 80.0), "max_tilt_deg", min_tilt + 1.0, 90.0)
+        axis_az = _q3(_finite(params.get("axis_azimuth_deg", 0.0), "axis_azimuth_deg", -180.0, 180.0))
+        min_phi = _q3(_finite(params.get("min_phi_deg", -120.0), "min_phi_deg", -180.0, 0.0))
+        max_phi = _q3(_finite(params.get("max_phi_deg", 120.0), "max_phi_deg", 0.0, 180.0))
+        min_tilt = _q3(_finite(params.get("min_tilt_deg", 10.0), "min_tilt_deg", 0.0, 85.0))
+        max_tilt = _q3(_finite(params.get("max_tilt_deg", 80.0), "max_tilt_deg", min_tilt + 1.0, 90.0))
         comment = f"Two-Axis Tracker, Tilt {min_tilt:.0f}°..{max_tilt:.0f}°, Azim {min_phi:.0f}°..{max_phi:.0f}°"
-        body = [f"    FieldType={ft}", f"    AxisAzim={axis_az:.1f}", f"    MinAzim={min_phi:.1f}", f"    MaxAzim={max_phi:.1f}", f"    MinTilt={min_tilt:.1f}", f"    MaxTilt={max_tilt:.1f}"]
+        body = [f"    FieldType={ft}", f"    AxisAzim={_fmt_angle(axis_az)}", f"    MinAzim={_fmt_angle(min_phi)}", f"    MaxAzim={_fmt_angle(max_phi)}", f"    MinTilt={_fmt_angle(min_tilt)}", f"    MaxTilt={_fmt_angle(max_tilt)}"]
         meta = {"field_type": ft, "axis_azimuth_deg": axis_az, "min_tilt_deg": min_tilt, "max_tilt_deg": max_tilt, "min_phi_deg": min_phi, "max_phi_deg": max_phi}
     body.extend(["    UsesTiltAver=False", "    UsesAzimAver=False", "    UsesSlopeAver=False", "    BTNoTrackers=-1,-1,"])
     return [f"  Orientations, list of=1 TOrientGroup{eol}", eol, f"    PVObject_=pvOrient{eol}", f"      Comment={comment}{eol}", f"      Version={version}{eol}", f"      Flags=$00{eol}", f"    NoOrient=1{eol}", *[ln + eol for ln in body], f"    End of TOrientGroup{eol}", f"  End of Orientations{eol}"], meta
@@ -608,7 +622,7 @@ def _dome_face_module_totals(sub_blocks: list) -> tuple[int, int, int | None, li
     front_mods, back_mods, first_series, pan_names = 0, 0, None, []
     for sb in sub_blocks:
         ns_raw, sc_raw = _blk(sb, "NModSerie"), _blk(sb, "NStringCh")
-        if not ns_raw.isdigit() or int(ns_raw) < 1 or not sc_raw.isdigit() or int(sc_raw) < 1:
+        if not ns_raw.isascii() or not ns_raw.isdigit() or int(ns_raw) < 1 or not sc_raw.isascii() or not sc_raw.isdigit() or int(sc_raw) < 1:
             raise ValueError("Converting to dome orientation requires explicit positive NModSerie and NStringCh counts")
         ns, sc = int(ns_raw), int(sc_raw)
         if first_series is None:
@@ -617,8 +631,8 @@ def _dome_face_module_totals(sub_blocks: list) -> tuple[int, int, int | None, li
         o1 = _blk(sb, "NoOrientation")
         if "NoOrientation2" in sb.fields:
             o2, nso1_raw = _blk(sb, "NoOrientation2"), _blk(sb, "NStrOrient1")
-            if not nso1_raw.isdigit():
-                raise ValueError("Mixed dome subarray requires positive NStrOrient1")
+            if not nso1_raw.isascii() or not nso1_raw.isdigit() or not 1 <= int(nso1_raw) < sc:
+                raise ValueError("Mixed dome subarray requires positive NStrOrient1 < NStringCh")
             nso1 = int(nso1_raw)
             if (o1, o2) == ("1", "2"):
                 front_mods, back_mods = front_mods + ns * nso1, back_mods + ns * (sc - nso1)
@@ -650,10 +664,14 @@ def _attach_dome_shading(
     if not sub_blocks:
         raise ValueError("Converting to dome orientation requires at least one pvSubArray")
     face_mods, _, first_series, pan_names = _dome_face_module_totals(sub_blocks)
+    shd_root = next((b for b in parsed if b.path == "PVObject_Ombrage"), None)
+    shd_flags_raw = _blk(shd_root, "Flags") if shd_root is not None else ""
+    shd_has_partition = bool(re.fullmatch(r"\$[0-9A-Fa-f]{1,8}", shd_flags_raw) and (int(shd_flags_raw[1:], 16) & 0x200))
     shd_objs = [b for b in parsed if re.fullmatch(r"PVObject_Ombrage/PVObject_[1-9][0-9]*", b.path)]
     dome_shds = [b for b in shd_objs if b.object_type == "pvShdArrayDome"]
     other_shds = [b for b in shd_objs if b.object_type != "pvShdArrayDome"]
     geom_overrides = {"pitch_m", "shed_count", "collector_width_m", "module_rows", "module_columns", "top_spacing_m", "module_width_m", "module_length_m"}
+    pairs: list[dict[str, Any]] = []
     if dome_shds:
         pairs, all_angles_match = validate_dome_shading_scene(shd_objs, face_mods=face_mods, meta=meta)
         if all_angles_match and not (geom_overrides & set(params)):
@@ -663,6 +681,8 @@ def _attach_dome_shading(
             len(pairs) == 1 and not other_shds and p0["module_orient"] == "moPortrait"
             and all(abs(p0["origin"][i] - d) <= 1e-3 for i, d in enumerate((0.0, 0.0, 0.5)))
             and abs(p0["sx"] - 0.02) <= 1e-3 and abs(p0["sy"] - 0.02) <= 1e-3
+            and p0["type_origine"] == "2" and p0["cadre_zero"]
+            and abs(p0["pitch_ew"]) <= 1e-3 and p0["linear_partition_dims"] and not shd_has_partition
         )
         if not is_default_single:
             raise ValueError("Cannot rebuild existing multi-pair, positioned, custom-spaced, or obstacle-bearing dome 3D scene while retaining site geometry")
@@ -685,24 +705,14 @@ def _attach_dome_shading(
                 unresolved.append(pname or "<missing>")
             else:
                 resolved_pans.append((pan_dims["width_m"], pan_dims["length_m"], pan_dims["model_name"] or Path(pname).stem))
-        if unresolved and not (not resolved_pans and len(dome_shds) == 2):
+        if unresolved:
             raise ValueError(f"Converting to dome orientation requires resolvable module geometry for every subarray ({', '.join(unresolved)})")
-        if resolved_pans:
-            w0, l0, mod_name = resolved_pans[0]
-            if any(abs(w - w0) > 1e-3 or abs(l - l0) > 1e-3 for w, l, _ in resolved_pans[1:]):
-                raise ValueError("Dual-face dome conversion requires matching PAN module dimensions across subarrays (or explicit module_width_m/module_length_m)")
-            mw, ml = w0, l0
-        elif len(dome_shds) == 2:
-            parts = _blk(dome_shds[0], "PanneauPVName").split(";")
-            if len(parts) >= 3:
-                try:
-                    w0, l0 = float(parts[1]), float(parts[2])
-                    if math.isfinite(w0) and w0 > 0 and math.isfinite(l0) and l0 > 0:
-                        mw, ml, mod_name = w0, l0, parts[0] or "Module"
-                except ValueError:
-                    pass
-    if mw is None or ml is None:
-        raise ValueError("Converting to dome orientation requires resolvable module geometry or explicit dimensions")
+        w0, l0, mod_name = resolved_pans[0]
+        if any(abs(w - w0) > 1e-3 or abs(l - l0) > 1e-3 for w, l, _ in resolved_pans[1:]):
+            raise ValueError("Dual-face dome conversion requires matching PAN module dimensions across subarrays (or explicit module_width_m/module_length_m)")
+        if dome_shds and (abs(pairs[0]["mw"] - w0) > 1e-3 or abs(pairs[0]["ml"] - l0) > 1e-3):
+            raise ValueError("Subarray PAN module dimensions disagree with existing pvShdArrayDome PanneauPVName dimensions")
+        mw, ml = w0, l0
     if mod_name is None:
         mod_name = Path(pan_names[0]).stem if pan_names and pan_names[0] else "Module"
 
@@ -711,14 +721,11 @@ def _attach_dome_shading(
         if type(n_rows_raw) is not int or n_rows_raw < 1:
             raise ValueError("module_rows must be a positive integer")
         n_rows = n_rows_raw
-    elif dome_shds and _blk(dome_shds[0], "NModInHeight").isdigit():
-        n_rows = int(_blk(dome_shds[0], "NModInHeight", "1"))
+    elif dome_shds:
+        n_rows = pairs[0]["n_rows"]
     else:
         n_rows = 1
-    top_gap = _finite(
-        params.get("top_spacing_m", float(_blk(dome_shds[0], "TopSpacing", "0.2")) if dome_shds else 0.2),
-        "top_spacing_m", 0.0, 100.0,
-    )
+    top_gap = _finite(params.get("top_spacing_m", pairs[0]["top_gap"] if dome_shds else 0.2), "top_spacing_m", 0.0, 100.0)
     larg_shed = n_rows * ml + max(0, n_rows - 1) * 0.02
     if params.get("collector_width_m") is not None:
         cw = _finite(params["collector_width_m"], "collector_width_m", 0.1, 100.0)
@@ -743,6 +750,12 @@ def _attach_dome_shading(
         if cols_total % mc_in != 0 or (cols_total // mc_in) > 1000:
             raise ValueError(f"Per-face module grid ({cols_total} columns total) cannot split cleanly across module_columns={mc_in}")
         n_sheds, n_cols = cols_total // mc_in, mc_in
+    elif dome_shds and n_rows == pairs[0]["n_rows"]:
+        n_sheds, n_cols = pairs[0]["n_elems"], pairs[0]["n_cols"]
+    elif dome_shds and cols_total % pairs[0]["n_cols"] == 0 and (cols_total // pairs[0]["n_cols"]) <= 1000:
+        n_sheds, n_cols = cols_total // pairs[0]["n_cols"], pairs[0]["n_cols"]
+    elif dome_shds and cols_total % pairs[0]["n_elems"] == 0:
+        n_sheds, n_cols = pairs[0]["n_elems"], cols_total // pairs[0]["n_elems"]
     elif first_series and cols_total % first_series == 0 and (cols_total // first_series) <= 1000:
         n_sheds, n_cols = cols_total // first_series, first_series
     else:
@@ -754,8 +767,10 @@ def _attach_dome_shading(
     footprint = dome_footprint_depth_m(larg_shed, meta["tilt_deg"], top_gap)
     if params.get("pitch_m") is not None:
         pitch = _finite(params["pitch_m"], "pitch_m", 0.1, 500.0)
-    elif dome_shds and float(_blk(dome_shds[0], "PitchNS", "0")) > footprint:
-        pitch = float(_blk(dome_shds[0], "PitchNS", "0"))
+    elif dome_shds:
+        if pairs[0]["pitch_ns"] <= footprint:
+            raise ValueError(f"Existing dome PitchNS ({pairs[0]['pitch_ns']:.3f} m) cannot accommodate the new dome footprint depth ({footprint:.3f} m); pass an explicit pitch_m")
+        pitch = pairs[0]["pitch_ns"]
     else:
         pitch = max(round(footprint + 1.0, 2), round(footprint * 1.25, 2))
     dome_shading = synthesize_ground_dome_shading(
@@ -765,6 +780,14 @@ def _attach_dome_shading(
         module_name=mod_name, origin=(0.0, 0.0, 0.5),
     )
     return _splice_shading_block(lines, dome_shading, eol=eol)
+
+
+def _update_root_flags(lines: list[str], *, clear_mask: int, set_mask: int = 0) -> None:
+    root = root_block(lines)
+    if "Flags" in root.fields:
+        f_idx, f_val = root.one("Flags")
+        if m := re.fullmatch(r"\$([0-9A-Fa-f]{1,8})", f_val):
+            lines[f_idx] = replace_value(lines[f_idx], f"${(int(m[1], 16) & ~clear_mask) | set_mask:08X}")
 
 
 def convert_orientation_lines(
@@ -788,18 +811,11 @@ def convert_orientation_lines(
     _rewrite_converted_subarrays(cand, target_type=target_type, eol=eol)
     if target_type == "dome":
         cand, removed_3d = _attach_dome_shading(cand, params=p_dict, meta=meta, eol=eol, store=store)
-        root = root_block(cand)
-        if "Flags" in root.fields:
-            f_idx, f_val = root.one("Flags")
-            if m := re.fullmatch(r"\$([0-9A-Fa-f]{1,8})", f_val):
-                cand[f_idx] = replace_value(cand[f_idx], f"${(int(m[1], 16) & ~0x00000C40) | 0x00000001:08X}")
+        _update_root_flags(cand, clear_mask=0x00000C40, set_mask=0x00000001)
     else:
         cand, removed_3d = _normalize_empty_shading(cand, eol=eol)
         if removed_3d or removed_ml:
-            for idx in range(min(15, len(cand))):
-                if m := re.match(r"^(\s*Flags=)\$([0-9A-Fa-f]{1,8})(\r?\n?)$", cand[idx]):
-                    cand[idx] = f"{m.group(1)}${int(m.group(2), 16) & ~0x00000C41:08X}{m.group(3)}"
-                    break
+            _update_root_flags(cand, clear_mask=0x00000C41)
     return cand, {"previous_field_types": prior_types, "target_type": target_type, "converted": meta, "stripped_3d_shading": removed_3d, "stripped_module_layout": removed_ml}
 
 
@@ -816,7 +832,7 @@ def convert_orientation(store, *, project: str, source_variant: str, new_variant
 
         def verify(checked, _, res):
             from pvsyst_auto.project.circuit_branches import validate_structure_lines
-            from pvsyst_auto.scene.dome import validate_dome_shading_scene
+            from pvsyst_auto.scene.dome import opposite_azimuth_deg, validate_dome_shading_scene
 
             parsed = objects("".join(checked))
             root = root_block(checked)
@@ -825,18 +841,33 @@ def convert_orientation(store, *, project: str, source_variant: str, new_variant
                 raise ValueError("Converted variant has invalid root Flags")
             r_flags = int(r_flags_raw[1:], 16)
             if target_type == "dome":
-                if len([b for b in parsed if b.object_type == "pvDomeOrient"]) != 2:
+                dome_orients = [b for b in parsed if b.object_type == "pvDomeOrient"]
+                if len(dome_orients) != 2:
                     raise ValueError("Converted dome variant lacks paired pvDomeOrient blocks")
                 if not (r_flags & 0x00000001) or (r_flags & 0x00000C40):
                     raise ValueError("Converted dome variant root Flags failed shading bit verification")
+                _ob = lambda blk, k: blk.one(k)[1]
+                main_ori = next((b for b in dome_orients if _ob(b, "NoOrient") == "1" and _ob(b, "IsMainOrient") == "True" and _ob(b, "FieldType") == "Dome"), None)
+                back_ori = next((b for b in dome_orients if _ob(b, "NoOrient") == "2" and _ob(b, "IsMainOrient") == "False" and _ob(b, "FieldType") == "DomeBackfaces"), None)
+                if main_ori is None or back_ori is None:
+                    raise ValueError("Converted dome variant pvDomeOrient blocks have invalid NoOrient/IsMainOrient/FieldType")
+                m_tilt, m_az, m_slope = float(_ob(main_ori, "FieldTilt")), float(_ob(main_ori, "FieldAzim")), float(_ob(main_ori, "BaseSlope"))
+                b_tilt, b_az, b_slope = float(_ob(back_ori, "FieldTilt")), float(_ob(back_ori, "FieldAzim")), float(_ob(back_ori, "BaseSlope"))
+                if abs(b_tilt - m_tilt) > 1e-6 or abs(b_slope - m_slope) > 1e-6 or abs(b_az - _q3(opposite_azimuth_deg(m_az))) > 1e-3:
+                    raise ValueError("Converted dome variant front/back pvDomeOrient angles disagree")
                 sub_blocks = [b for b in parsed if b.object_type == "pvSubArray"]
                 face_mods, _, _, _ = _dome_face_module_totals(sub_blocks)
                 shd_objs = [b for b in parsed if re.fullmatch(r"PVObject_Ombrage/PVObject_[1-9][0-9]*", b.path)]
-                _, angles_ok = validate_dome_shading_scene(shd_objs, face_mods=face_mods, meta=summary["converted"])
+                _, angles_ok = validate_dome_shading_scene(
+                    shd_objs, face_mods=face_mods, meta={"tilt_deg": m_tilt, "azimuth_deg": m_az, "base_slope_deg": m_slope},
+                )
                 if not angles_ok:
                     raise ValueError("Converted dome variant pvShdArrayDome angles disagree with pvDomeOrient target angles")
-            elif not [b for b in parsed if b.object_type == "pvOrient"]:
-                raise ValueError("Converted variant lost its pvOrient block")
+            else:
+                if not [b for b in parsed if b.object_type == "pvOrient"]:
+                    raise ValueError("Converted variant lost its pvOrient block")
+                if (summary["stripped_3d_shading"] or summary["stripped_module_layout"]) and (r_flags & 0x00000C41):
+                    raise ValueError("Converted non-dome variant retained stale root shading/layout Flags")
             val = validate_structure_lines(store, checked)
             if val["valid"] is not True:
                 raise ValueError(

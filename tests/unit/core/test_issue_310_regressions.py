@@ -411,6 +411,10 @@ class Issue310RegressionsTests(unittest.TestCase):
             vc1_txt.replace("DOrigine=0.000000,0.000000,0.500000", "DOrigine=25.000000,12.000000,3.000000")
             .replace("ModuleOrient=moPortrait", "ModuleOrient=moLandscape")
             .replace("ModSpacingX=0.020", "ModSpacingX=0.050")
+            .replace("DXModule=1.052", "DXModule=2.046")
+            .replace("DYModule=2.016", "DYModule=1.052")
+            .replace("LongShed=21.020000", "LongShed=40.870000")
+            .replace("LargShed=1.996000", "LargShed=1.032000")
             .replace("ListeObjets, list of=2 TShdObject", "ListeObjets, list of=3 TShdObject")
             .replace(
                 "    End of ListeObjets",
@@ -428,6 +432,8 @@ class Issue310RegressionsTests(unittest.TestCase):
         self.assertIn("DOrigine=25.000000,12.000000,3.000000", vc3_txt)
         self.assertIn("ModuleOrient=moLandscape", vc3_txt)
         self.assertIn("ModSpacingX=0.050", vc3_txt)
+        self.assertIn("LongShed=40.870000", vc3_txt)
+        self.assertIn("LargShed=1.032000", vc3_txt)
         self.assertIn("PVObject_3=pvShdElemObject", vc3_txt)
 
         # Reject angle change when custom origin + obstacle cannot be retained; reject malformed pair / multi-pair az mismatch
@@ -499,6 +505,84 @@ class Issue310RegressionsTests(unittest.TestCase):
         self.assertIs(self.store.validate_structure("DomeR2.PRJ", "VCF")["valid"], True)
         _, vcf_lines = self.store._text((self.ws / "Projects" / "DomeR2.VCF").read_bytes())
         self.assertEqual(dc_cabling_state(vcf_lines)["circuit_resistance_mohm"], "12")
+
+        # Round-3 H1: Angle-only reconversion preserves existing default-single shed/column grid & PitchNS,
+        # and rejects pitch conflicts when lowered tilt increases footprint past PitchNS without explicit pitch_m
+        ang_keep = convert_orientation(
+            self.store, project="DomeR2.PRJ", source_variant="VC5", new_variant="VCJ",
+            target_type="dome", params={"tilt_deg": 15.0, "azimuth_deg": 90.0}, dry_run=False,
+        )
+        self.assertEqual(ang_keep["status"], "created", ang_keep)
+        vcj_txt = (self.ws / "Projects" / "DomeR2.VCJ").read_text(encoding="utf-8-sig")
+        self.assertIn("NElemChamps=30", vcj_txt)
+        self.assertIn("NModInWidth=4", vcj_txt)
+        self.assertIn("LongShed=4.188000", vcj_txt)
+        self.assertIn("PitchNS=5.160", vcj_txt)
+        self.assertIn("DInclin=15.000000", vcj_txt)
+
+        tight_dome = convert_orientation(
+            self.store, project="DomeR2.PRJ", source_variant="VC0", new_variant="VCK",
+            target_type="dome", params={"tilt_deg": 45.0, "azimuth_deg": 90.0, "pitch_m": 3.8}, dry_run=False,
+        )
+        self.assertEqual(tight_dome["status"], "created", tight_dome)
+        tight_blk = convert_orientation(
+            self.store, project="DomeR2.PRJ", source_variant="VCK", new_variant="VCL",
+            target_type="dome", params={"tilt_deg": 10.0, "azimuth_deg": 90.0}, dry_run=True,
+        )
+        self.assertEqual(tight_blk["status"], "blocked", tight_blk)
+        self.assertTrue(any("PitchNS" in msg for msg in tight_blk["issues"]), tight_blk)
+
+        # Round-3 H2: Physically invalid dome pair geometry (negative dimensions/spacing, zero pitch with NElemChamps>1,
+        # unsupported ModuleOrient, grid/dimension mismatch, or invalid 2nd pair) must block even on matching angles
+        p2_good = pair1_re.group(1).replace("NElemChamps=6", "NElemChamps=3")
+        p2_bad_dim = p2_good.replace("PVObject_1", "PVObject_3").replace("NoObjCreated=1", "NoObjCreated=3").replace("NoPairField=2", "NoPairField=4").replace("PVObject_2", "PVObject_4").replace("NoObjCreated=2", "NoObjCreated=4").replace("NoPairField=1", "NoPairField=3").replace("LongShed=21.020000", "LongShed=-5.000000")
+        multi_bad_dim = vc1_txt.replace("ListeObjets, list of=2 TShdObject", "ListeObjets, list of=4 TShdObject").replace(pair1_re.group(1), p2_good + p2_bad_dim, 1)
+        for idx_b, mut_txt in enumerate((
+            vc1_txt.replace("LongShed=21.020000", "LongShed=-5.000000"),
+            vc1_txt.replace("ModSpacingX=0.020", "ModSpacingX=-1.000"),
+            vc1_txt.replace("PitchNS=5.160", "PitchNS=0.000"),
+            vc1_txt.replace("ModuleOrient=moPortrait", "ModuleOrient=garbage"),
+            vc1_txt.replace("ModuleOrient=moPortrait", "ModuleOrient=moLandscape"),
+            multi_bad_dim,
+        )):
+            v_bad = f"VB{idx_b}"
+            (self.ws / "Projects" / f"DomeR2.{v_bad}").write_text(mut_txt, encoding="utf-8-sig")
+            blk_h2 = convert_orientation(
+                self.store, project="DomeR2.PRJ", source_variant=v_bad, new_variant="VBY",
+                target_type="dome", params={"tilt_deg": 10.0, "azimuth_deg": 90.0}, dry_run=True,
+            )
+            self.assertEqual(blk_h2["status"], "blocked", (idx_b, blk_h2))
+
+        # Round-3 M1: Unresolved PAN blocks angle-changing dome rebuild unless explicit dimensions are supplied,
+        # while unchanged validated geometry preserves the scene
+        (self.ws / "Projects" / "DomeR2.VCM").write_text(vc1_txt.replace("Mono440.PAN", "NoSuchMod.PAN"), encoding="utf-8-sig")
+        self.assertEqual(convert_orientation(self.store, project="DomeR2.PRJ", source_variant="VCM", new_variant="VCN", target_type="dome", params={"tilt_deg": 10.0, "azimuth_deg": 90.0}, dry_run=True)["status"], "ready")
+        self.assertEqual(convert_orientation(self.store, project="DomeR2.PRJ", source_variant="VCM", new_variant="VCN", target_type="dome", params={"tilt_deg": 15.0, "azimuth_deg": 90.0}, dry_run=True)["status"], "blocked")
+        self.assertEqual(convert_orientation(self.store, project="DomeR2.PRJ", source_variant="VCM", new_variant="VCN", target_type="dome", params={"tilt_deg": 15.0, "azimuth_deg": 90.0, "module_width_m": 1.032, "module_length_m": 1.996}, dry_run=True)["status"], "ready")
+
+        # Round-3 M2: Non-dome conversion clears $00000C41 even with delayed/spaced root Flags = $00100C41
+        delayed_root = re.sub(r"  Flags=\$[0-9A-Fa-f]{1,8}", ("\n" * 20) + "  Flags = $00100C41", vc1_txt, count=1)
+        (self.ws / "Projects" / "DomeR2.VCP").write_text(delayed_root, encoding="utf-8-sig")
+        non_dome_m2 = convert_orientation(self.store, project="DomeR2.PRJ", source_variant="VCP", new_variant="VCQ", target_type="fixed", params={"tilt_deg": 25.0, "azimuth_deg": 0.0}, dry_run=False)
+        self.assertEqual(non_dome_m2["status"], "created", non_dome_m2)
+        _, vcq_lines = self.store._text((self.ws / "Projects" / "DomeR2.VCQ").read_bytes())
+        self.assertEqual(root_block(vcq_lines).one("Flags")[1], "$00100000")
+
+        # Round-3 M3: Fractional target angles share canonical 3-decimal precision across pvDomeOrient & pvShdArrayDome
+        frac_res = convert_orientation(
+            self.store, project="DomeR2.PRJ", source_variant="VC0", new_variant="VCR",
+            target_type="dome", params={"tilt_deg": 10.04, "azimuth_deg": 90.04, "base_slope_deg": 0.04}, dry_run=False,
+        )
+        self.assertEqual(frac_res["status"], "created", frac_res)
+        vcr_txt = (self.ws / "Projects" / "DomeR2.VCR").read_text(encoding="utf-8-sig")
+        for expected_tok in ("FieldTilt=10.04", "FieldAzim=90.04", "FieldAzim=-89.96", "BaseSlope=0.04",
+                             "DInclin=10.040000", "DAzimut=90.040000", "BaseSlope=0.040000"):
+            self.assertIn(expected_tok, vcr_txt)
+        tiny_tilt = convert_orientation(
+            self.store, project="DomeR2.PRJ", source_variant="VC0", new_variant="VCS",
+            target_type="dome", params={"tilt_deg": 0.0004, "azimuth_deg": 90.0}, dry_run=True,
+        )
+        self.assertEqual(tiny_tilt["status"], "blocked", tiny_tilt)
 
 
 if __name__ == "__main__":
