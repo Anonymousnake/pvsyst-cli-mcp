@@ -1,6 +1,7 @@
 """Pure-stdlib ASCII .dxf parser extracting site polygon, exclusion zones, 3D obstacles, and terrain."""
 from __future__ import annotations
 
+from collections.abc import Callable
 import math
 import re
 from pathlib import Path
@@ -226,13 +227,14 @@ def _apply_mat(m: tuple[tuple[float, float, float, float], ...], pt: tuple[float
     )
 
 
-def _discretize_bulge_chain(verts: list[tuple[float, float, float, float]], closed: bool) -> list[tuple[float, float, float]]:
+def _discretize_bulge_chain(
+    verts: list[tuple[float, float, float, float]], closed: bool, charge_fn: Callable[[int], None] | None = None,
+) -> list[tuple[float, float, float]]:
     """Tessellate (x, y, z, bulge) vertices into 3D polyline vertices."""
     n = len(verts)
-    if n == 0:
-        return []
-    if not closed and n == 1:
-        return [(verts[0][0], verts[0][1], verts[0][2])]
+    if charge_fn is not None: charge_fn(n)
+    if n == 0: return []
+    if not closed and n == 1: return [(verts[0][0], verts[0][1], verts[0][2])]
     out: list[tuple[float, float, float]] = []
     for i in range(n if closed else n - 1):
         x1, y1, z1, bulge = verts[i]
@@ -245,12 +247,12 @@ def _discretize_bulge_chain(verts: list[tuple[float, float, float, float]], clos
                 cx, cy = 0.5 * (x1 + x2) - k * dy, 0.5 * (y1 + y2) + k * dx
                 r, a1, theta = math.hypot(x1 - cx, y1 - cy), math.atan2(y1 - cy, x1 - cx), 4.0 * math.atan(bulge)
                 n_arc = max(2, min(64, int(math.ceil(abs(theta) / math.radians(10.0)))))
+                if charge_fn is not None: charge_fn(n_arc - 1)
                 for j in range(1, n_arc):
                     frac = j / n_arc
                     ang = a1 + theta * frac
                     out.append((cx + r * math.cos(ang), cy + r * math.sin(ang), z1 + (z2 - z1) * frac))
-    if not closed:
-        out.append((verts[-1][0], verts[-1][1], verts[-1][2]))
+    if not closed: out.append((verts[-1][0], verts[-1][1], verts[-1][2]))
     return out
 
 
@@ -701,20 +703,17 @@ def _expand_dxf_entities(raw_entities: list[dict[str, Any]], blocks: dict[str, d
             m_ent = _mat_mul(mat, _ocs_matrix(ent.get("nx", 0.0), ent.get("ny", 0.0), ent.get("nz", 1.0))) if ("nx" in ent or "ny" in ent or "nz" in ent) else mat
             z_scale = abs(m_ent[2][2])
             if t == "LWPOLYLINE":
-                _charge_verts(len(ent["pts"]))
-                local = _discretize_bulge_chain([(p[0], p[1], ent["z0"], p[2]) for p in ent["pts"]], ent["closed"])
-                _charge_verts(max(0, len(local) - len(ent["pts"])))
+                local = _discretize_bulge_chain([(p[0], p[1], ent["z0"], p[2]) for p in ent["pts"]], ent["closed"], _charge_verts)
                 expanded.append({"type": "CURVE", "layer": layer, "closed": ent["closed"], "thick": ent["thick"] * z_scale, "pts": [_apply_mat(m_ent, p) for p in local]})
             elif t == "POLYLINE":
                 vlist = ent["vertices"]
-                _charge_verts(len(vlist))
                 if ent["flag"] & 64:
+                    _charge_verts(len(vlist))
                     expanded.append({"type": "POLYFACE", "layer": layer, "vertices": vlist, "pts3": [_apply_mat(mat, (v["x"], v["y"], v["z"])) for v in vlist if (v["flag"] & 128) and (v["flag"] & 64)]})
                 else:
                     closed, is_3d_poly = bool(ent["flag"] & 1), bool(ent["flag"] & 8)
                     m_poly = mat if is_3d_poly else m_ent
-                    local = _discretize_bulge_chain([(v["x"], v["y"], v["z"] if is_3d_poly else ent["z0"], v.get("bulge", 0.0)) for v in vlist], closed)
-                    _charge_verts(max(0, len(local) - len(vlist)))
+                    local = _discretize_bulge_chain([(v["x"], v["y"], v["z"] if is_3d_poly else ent["z0"], v.get("bulge", 0.0)) for v in vlist], closed, _charge_verts)
                     expanded.append({"type": "CURVE", "layer": layer, "closed": closed, "thick": ent["thick"] * abs(m_poly[2][2]), "pts": [_apply_mat(m_poly, p) for p in local]})
             elif t in ("CIRCLE", "ARC", "ELLIPSE", "SPLINE"):
                 if t == "CIRCLE": local, full, tk, mt = _discretize_circle(ent["cx"], ent["cy"], ent["cz"], ent["r"]), True, ent["thick"] * z_scale, m_ent
@@ -783,16 +782,12 @@ def parse_ascii_dxf(workspace: Path, dxf_name: str, *, dxf_layers: dict[str, Any
                 if len(simp) >= 3 and (prism := _extrude_polygon_prism(simp, z_base, z_base + h)) is not None:
                     verts, faces = prism
                     oname = f"DXF_Obs_{idx_tag}"
-                    while oname.casefold() in used_obs:
-                        oname += "_1"
+                    while oname.casefold() in used_obs: oname += "_1"
                     used_obs.add(oname.casefold())
                     obstacles.append({"kind": "mesh", "name": oname, "vertices": verts, "triangles": faces})
-        elif role == "exclusions":
-            exclusion_polys.append(pts2)
-        elif role == "boundary":
-            boundary_polys.append(pts2)
-        else:
-            fallback_polys.append(pts2)
+        elif role == "exclusions": exclusion_polys.append(pts2)
+        elif role == "boundary": boundary_polys.append(pts2)
+        else: fallback_polys.append(pts2)
 
     for idx_e, ent in enumerate(entities):
         layer = ent.get("layer", "0")
@@ -800,45 +795,39 @@ def parse_ascii_dxf(workspace: Path, dxf_name: str, *, dxf_layers: dict[str, Any
         role, t = _classify_layer(layer, role_map), ent["type"]
         if t == "CURVE":
             pts3 = [(x * scale, y * scale, z * scale) for x, y, z in ent["pts"]]
-            if not pts3:
-                continue
+            if not pts3: continue
             if role == "terrain":
                 terrain_pts.extend(pts3)
                 continue
             pts2 = [(p[0], p[1]) for p in pts3]
             auto_closed = not ent["closed"] and len(pts2) >= 4 and math.hypot(pts2[0][0] - pts2[-1][0], pts2[0][1] - pts2[-1][1]) <= 1e-4
-            if auto_closed:
-                pts2 = pts2[:-1]
+            if auto_closed: pts2 = pts2[:-1]
             closed = ent["closed"] or auto_closed
             if closed and len(pts2) >= 3:
                 zs_p = [p[2] for p in pts3]
                 zmin, zmax, thick = min(zs_p), max(zs_p), ent["thick"] * scale
                 dz = zmax - zmin
-                h = thick if thick > 1e-3 else (dz if dz > 0.05 else (zmin if zmin > 1e-3 else 4.0))
-                z_base = zmin if (dz > 0.05 or thick > 1e-3) else 0.0
+                if dz > 1e-9: z_base, h = zmin, dz
+                elif thick > 1e-9: z_base, h = zmin, thick
+                elif zmin > 1e-9: z_base, h = 0.0, zmin
+                else: z_base, h = 0.0, 4.0
                 _route_closed(pts2, role, z_base, h, idx_e + 1)
-            elif len(pts2) >= 2:
-                open_chains.setdefault((layer.casefold(), role), []).append(pts2)
+            elif len(pts2) >= 2: open_chains.setdefault((layer.casefold(), role), []).append(pts2)
         elif t == "POLYFACE":
             v_pts = [(x * scale, y * scale, z * scale) for x, y, z in ent["pts3"]]
-            if role == "terrain":
-                terrain_pts.extend(v_pts)
+            if role == "terrain": terrain_pts.extend(v_pts)
             elif role == "obstacles" and v_pts:
                 for v in ent["vertices"]:
                     if (v["flag"] & 128) and not (v["flag"] & 64) and len(v["idx"]) >= 3:
                         idxs = [abs(i) - 1 for i in v["idx"] if 1 <= abs(i) <= len(v_pts)]
-                        if len(idxs) >= 3:
-                            _add_face_obs(layer, [v_pts[i] for i in idxs], list(range(len(idxs))))
+                        if len(idxs) >= 3: _add_face_obs(layer, [v_pts[i] for i in idxs], list(range(len(idxs))))
         elif t == "3DFACE":
             pts_f = [(x * scale, y * scale, z * scale) for x, y, z in ent["pts"]]
             if math.hypot(pts_f[3][0] - pts_f[2][0], pts_f[3][1] - pts_f[2][1]) <= 1e-7 and abs(pts_f[3][2] - pts_f[2][2]) <= 1e-7:
                 pts_f = pts_f[:3]
-            if role == "terrain":
-                terrain_pts.extend(pts_f)
-            elif role == "obstacles":
-                _add_face_obs(layer, pts_f, list(range(len(pts_f))))
-        elif t == "POINT" and role in ("terrain", None):
-            terrain_pts.append((ent["x"] * scale, ent["y"] * scale, ent["z"] * scale))
+            if role == "terrain": terrain_pts.extend(pts_f)
+            elif role == "obstacles": _add_face_obs(layer, pts_f, list(range(len(pts_f))))
+        elif t == "POINT" and role in ("terrain", None): terrain_pts.append((ent["x"] * scale, ent["y"] * scale, ent["z"] * scale))
 
     stitch_tag = len(entities)
     for (_, role), chains in open_chains.items():

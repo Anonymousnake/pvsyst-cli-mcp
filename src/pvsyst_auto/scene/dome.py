@@ -253,6 +253,7 @@ def build_dome_3d_shading(
             tables, terrain_mesh, ground_clearance_m=ground_clearance_m,
             follow_slope=bool((terrain_opts or {}).get("follow_slope", True)),
             max_base_slope_deg=float((terrain_opts or {}).get("max_base_slope_deg", 20.0)),
+            site_polygon=site_polygon, setback_m=setback_m, exclusion_zones=exclusion_zones, top_spacing_m=top_spacing_m,
         )
     parsed_obs = obstacle_profiles(obstacles) if obstacles else []
     total_objs = 2 * len(tables) + len(parsed_obs) + (1 if terrain_mesh is not None else 0)

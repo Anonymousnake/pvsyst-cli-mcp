@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+import re
 import tempfile
 import threading
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.energy.profiles import prepare_load_profile
 from pvsyst_auto.energy.system import create_grid_storage_system
 from pvsyst_auto.engineering.review import review_project_inputs
+from pvsyst_auto.native.cli import PVsystCLI
 from pvsyst_auto.project.circuit_branches import clone_subarray
 from pvsyst_auto.project.paths import variant_id
 from pvsyst_auto.project.standalone import run_standalone_design
@@ -23,7 +25,7 @@ from pvsyst_auto.project.variants import VariantStore
 from pvsyst_auto.weather.horizon import HorizonFetchError, resolve_design_horizon
 from pvsyst_auto.workflows.design import prepare_design_project
 from pvsyst_auto.workflows.optimize import propose_remediations
-from pvsyst_auto.workflows.revision import prepare_storage_revision
+from pvsyst_auto.workflows.revision import prepare_storage_revision, run_engineering_task
 from pvsyst_auto.workflows.simulation import simulate_template
 from tests._fixtures import init_full_workspace
 from tests.unit.core.test_bifacial_utility import UTILITY_MONO_PAN, UTILITY_OND, _FakeUtilityCLI, _capacity_spec
@@ -78,7 +80,7 @@ class Issue311RegressionsTests(unittest.TestCase):
     def test_variant_id_unification_vd0_to_vzz_and_rejects_vc10(self) -> None:
         self.assertEqual(variant_id("vd0"), "VD0")
         self.assertEqual(variant_id("VZZ"), "VZZ")
-        for bad in ("VC10", "VB0", "VA0", "VC", "VD00"):
+        for bad in ("VC10", "VB0", "VA0", "VC", "VD00", "VC\u212a"):
             with self.assertRaises(ValueError):
                 variant_id(bad)
 
@@ -98,6 +100,15 @@ class Issue311RegressionsTests(unittest.TestCase):
             self.store.inspect_project("VIds.PRJ")
         (self.ws / "Projects" / "VIds.VC10").unlink()
 
+        fake_exe = Path(self._tmp.name) / "cli.exe"
+        fake_exe.write_text("", encoding="utf-8")
+        (self.ws / "Projects" / "VIds.VC\u212a").write_text("kelvin", encoding="utf-8")
+        listed = PVsystCLI(fake_exe, self.ws).list_variants("VIds.PRJ")
+        self.assertNotIn("VC\u212a", listed)
+        with self.assertRaisesRegex(ValueError, "Unrecognized project sidecar"):
+            self.store.inspect_project("VIds.PRJ")
+        (self.ws / "Projects" / "VIds.VC\u212a").unlink()
+
         with patch.dict("os.environ", {"PVSYST_WORKSPACE": str(self.ws)}):
             async def _read_proj():
                 return await api_context.mcp.read_resource("pvsyst://workspace/projects")
@@ -108,16 +119,66 @@ class Issue311RegressionsTests(unittest.TestCase):
 
     def test_composable_controls_guards_and_removals_first(self) -> None:
         _seed_fixed_template(self.store, name="Comp.PRJ", with_bom=True)
-        # Disallowed incompatible combinations fail up-front on dry_run=True and dry_run=False
-        for bad_kwargs in (
-            {"power_factor_updates": {"mode": "cos_phi", "cos_phi": 0.95}, "power_controls_updates": {"power_factor": {"mode": "cos_phi", "cos_phi": 0.95}, "grid_limit": {"mode": "none"}}},
-            {"grid_limit_updates": {"mode": "constant", "limit_kw": 40.0}, "inverter_temperature_updates": {"mode": "fixed", "fixed_c": 45.0}},
-            {"auxiliary_updates": {"mode": "profile", "operating_kw": 1.0, "night_kw": 0.0, "operating_threshold_kw": 5.0, "proportional_w_per_kw": 0.0, "proportional_threshold_kw": 0.0}, "p50_p90_updates": {"meteo_annual_variab_pct": 3.0}},
-            {"horizon_updates": {"mode": "profile", "profile_name": "Hills", "points": [[0, 0], [90, 10], [180, 0]]}, "power_controls_updates": {"power_factor": {"mode": "cos_phi", "cos_phi": 0.95}, "grid_limit": {"mode": "none"}}},
-        ):
-            with self.subTest(bad_kwargs=sorted(bad_kwargs)):
-                with self.assertRaises(ValueError):
-                    self.store.update_parameters("Comp.PRJ", "VC0", **bad_kwargs, dry_run=True)
+        # Individually valid incompatible combinations fail up-front on both dry_run=True and dry_run=False
+        bad_cases = (
+            (
+                {
+                    "power_factor_updates": {"mode": "constant", "pnom_limit": "active", "tan_phi": 0.2},
+                    "power_controls_updates": {
+                        "power_factor": {"mode": "constant", "pnom_limit": "active", "tan_phi": 0.2},
+                        "grid_limit": {"mode": "none", "quantity": "active", "point": "injection"},
+                    },
+                },
+                "already manages",
+            ),
+            (
+                {
+                    "grid_limit_updates": {"mode": "constant", "limit_kw": 40.0},
+                    "inverter_temperature_updates": {"mode": "fixed", "offset_c": 0.0, "fixed_c": 45.0},
+                },
+                "pvSystem flag-owning",
+            ),
+            (
+                {
+                    "auxiliary_updates": {
+                        "mode": "profile", "operating_kw": 1.0, "night_kw": 0.0,
+                        "operating_threshold_kw": 5.0, "proportional_w_per_kw": 0.0, "proportional_threshold_kw": 0.0,
+                    },
+                    "p50_p90_updates": {"MeteoAnnualVariab": 3.0},
+                },
+                "auxiliary profile updates",
+            ),
+            (
+                {
+                    "horizon_updates": {"mode": "profile", "profile_name": "Hills", "points": [[0, 0], [90, 10], [180, 0]]},
+                    "power_controls_updates": {
+                        "power_factor": {"mode": "constant", "pnom_limit": "active", "tan_phi": 0.2},
+                        "grid_limit": {"mode": "none", "quantity": "active", "point": "injection"},
+                    },
+                },
+                "horizon-sensitive",
+            ),
+        )
+        for bad_kwargs, err_re in bad_cases:
+            for dry in (True, False):
+                with self.subTest(bad_kwargs=sorted(bad_kwargs), dry_run=dry):
+                    with self.assertRaisesRegex(ValueError, err_re):
+                        self.store.update_parameters("Comp.PRJ", "VC0", **bad_kwargs, dry_run=dry)
+
+        # Sequential aux profile -> P50 mount fails before creating unreadable coupled state
+        self.store.clone("Comp.PRJ", "VC0", "VC1")
+        self.store.update_parameters(
+            "Comp.PRJ", "VC1",
+            auxiliary_updates={
+                "mode": "profile", "operating_kw": 1.0, "night_kw": 0.0,
+                "operating_threshold_kw": 5.0, "proportional_w_per_kw": 0.0, "proportional_threshold_kw": 0.0,
+            },
+            dry_run=False,
+        )
+        for dry in (True, False):
+            with self.assertRaisesRegex(ValueError, "Coupled P50"):
+                self.store.update_parameters("Comp.PRJ", "VC1", p50_p90_updates={"MeteoAnnualVariab": 3.0}, dry_run=dry)
+        self.assertEqual(self.store.inspect_parameters("Comp.PRJ", "VC1")["auxiliaries"]["mode"], "profile")
 
         # Mount horizon and verify horizon_updates(mode="none") + horizon-sensitive control succeeds because removals sort first!
         self.store.update_parameters(
@@ -236,6 +297,42 @@ class Issue311RegressionsTests(unittest.TestCase):
         rev_trk = review_project_inputs(self.store, project="TrkRev.PRJ", variant="VC0", preparation_manifest_name="TrkRev_prepare_2024.json")
         self.assertEqual(rev_trk["status"], "reviewed", rev_trk)
 
+        # Dual-face dome sharing inverters counts physical inverter groups and inspects rear subarray component/loss
+        dome_prep = prepare_design_project(
+            self.cli, self.store, dry_run=False,
+            spec={
+                "scope": "ground_dome",
+                "new_project": "DomeRev.PRJ",
+                "year": 2024,
+                "target_dc_kw": 52.8,
+                "tilt": 12.0,
+                "azimuth": 90.0,
+                "losses": {"LIDLoss": 1.0},
+                "module": {"file_name": "Mono440.PAN"},
+                "inverter": {"file_name": "Inv50_2MPPT.OND"},
+                "capacity": _capacity_spec(target_dc_kw=52.8),
+                "weather": {"mode": "existing", "sit_name": "Geneva_MN90.SIT", "met_name": "Geneva_MN90_SYN.MET"},
+                "ground_layout": {"pitch_m": 6.0, "shed_count": 3, "module_rows": 1, "module_columns": 20},
+            },
+        )
+        self.assertIn(dome_prep["status"], ("prepared", "needs_review"), dome_prep)
+        rev_dome = review_project_inputs(self.store, project="DomeRev.PRJ", variant="VC0", preparation_manifest_name="DomeRev_prepare_2024.json")
+        self.assertEqual(rev_dome["status"], "needs_review", rev_dome)
+        inv_rows = [r for r in rev_dome["comparisons"] if r["field"] == "NInverter"]
+        self.assertEqual(inv_rows[0]["status"], "matches", inv_rows)
+
+        # Mutate subarray:2 PAN and LIDLoss -> review_project_inputs detects rear-face diffs
+        (self.ws / "ComposPV" / "PVmodules" / "Alt440.PAN").write_text(UTILITY_MONO_PAN, encoding="utf-8")
+        vc_dome_path = self.ws / "Projects" / "DomeRev.VC0"
+        txt = vc_dome_path.read_text(encoding="utf-8-sig")
+        head_s, sa2, tail_s = txt.partition("Comment=Dome Back Face")
+        sa2 = sa2 + re.sub(r"LIDLoss=[^\r\n]+", "LIDLoss=2.50", tail_s.replace("PVModule=Mono440.PAN", "PVModule=Alt440.PAN", 1), count=1)
+        vc_dome_path.write_text(head_s + sa2, encoding="utf-8-sig")
+        rev_dome2 = review_project_inputs(self.store, project="DomeRev.PRJ", variant="VC0", preparation_manifest_name="DomeRev_prepare_2024.json")
+        sa2_diffs = {r["field"]: r["status"] for r in rev_dome2["comparisons"] if r["owner"] == "subarray:2"}
+        self.assertEqual(sa2_diffs["pan_name"], "differs")
+        self.assertEqual(sa2_diffs["LIDLoss"], "differs")
+
     def test_revision_weak_grid_generated_availability_and_missing_csv_name(self) -> None:
         _seed_fixed_template(self.store, name="Stor.PRJ", with_bom=True)
         (self.ws / "UserData" / "raw.csv").write_text(hourly("Date;P Load", "W", "2500"), encoding="utf-8", newline="")
@@ -244,7 +341,7 @@ class Issue311RegressionsTests(unittest.TestCase):
             csv_name="raw.csv",
             year=2023,
             output_name="load.csv",
-            utc_offset_hours=8,
+            utc_offset_hours=1,
             time_basis="local_standard_interval_start",
             dry_run=False,
         )
@@ -262,7 +359,7 @@ class Issue311RegressionsTests(unittest.TestCase):
         )
         self.assertEqual(created["status"], "created", created)
         gen_avail = {
-            "mode": "generated", "year": 2023, "utc_offset_hours": 8,
+            "mode": "generated", "year": 2023, "utc_offset_hours": 1,
             "time_basis": "local_standard_interval_start",
             "outage_count": 4, "average_duration_hours": 2.0, "seed": 7,
         }
@@ -271,12 +368,31 @@ class Issue311RegressionsTests(unittest.TestCase):
             {"strategy": "weak_grid"}, "load_load.json", 2023, availability=gen_avail,
         )
         self.assertEqual(ok_gen["status"], "ready", ok_gen)
-        self.assertEqual(ok_gen["input_assets"]["grid_availability"]["mode"], "generated")
+        self.assertNotIn("grid_availability", ok_gen["input_assets"])
+        self.assertEqual(ok_gen["grid_availability"]["mode"], "generated")
+
+        # Live workflow passes _check_assets and reaches create_grid_storage_variant without KeyError('folder')
+        live_cli = Mock()
+        live_cli.license_info.return_value = {"status": "ACTIVATED"}
+        live_cli.version.return_value = "8.1.7"
+        live_cli._redact = lambda s: s
+        live_cli.run_simulation.side_effect = OSError("stop-after-revision")
+        live_res = run_engineering_task(
+            live_cli, self.store,
+            source_project="Stor.PRJ", source_variant="VC1",
+            new_project="StorLive.PRJ", new_variant="VC2",
+            objective="Test generated weak-grid asset check",
+            year=2023, nominal_dc_power_kw=52.8, power_source="nameplate",
+            changes={"storage": {"strategy": "weak_grid"}},
+            load_manifest_name="load_load.json", availability=gen_avail, dry_run=False,
+        )
+        self.assertEqual(live_res["stage"], "simulation", live_res)
+        self.assertTrue((self.ws / "Projects" / "StorLive.VC2").is_file())
 
         bad_csv = prepare_storage_revision(
             self.store, "Stor.PRJ", "VC1", "VC3",
             {"strategy": "weak_grid"}, "load_load.json", 2023,
-            availability={"mode": "csv", "year": 2023, "utc_offset_hours": 8, "time_basis": "local_standard_interval_start"},
+            availability={"mode": "csv", "year": 2023, "utc_offset_hours": 1, "time_basis": "local_standard_interval_start"},
         )
         self.assertEqual(bad_csv["status"], "blocked")
         self.assertIn("csv_name", bad_csv["issues"][0])
@@ -284,6 +400,7 @@ class Issue311RegressionsTests(unittest.TestCase):
     def test_standalone_preflight_blocks_before_writing_files(self) -> None:
         cli_ok = Mock()
         cli_ok.license_info.return_value = {"status": "ACTIVATED"}
+        cli_ok.command_help.return_value = "Available language: [en, fr]"
         base_spec = {
             "scope": "stand_alone",
             "new_project": "CabinBad.PRJ",
@@ -294,11 +411,13 @@ class Issue311RegressionsTests(unittest.TestCase):
                 "genset_spec": {"file_name": "PrecheckGen.GEN", "model": "G5", "nominal_power_kw": 5.0, "fuel_consumption_l_per_h": 1.5},
             },
         }
-        # Bad report_pages and report_language fail in dry_run AND dry_run=False with zero writes
+        # Bad report_pages and CLI-unadvertised report_language fail in dry_run AND dry_run=False with zero writes
         with self.assertRaisesRegex(ValueError, "Unknown or empty PDF report page"):
             run_standalone_design(cli_ok, self.store, self.comp, {**base_spec, "report_pages": ["NOT_A_PAGE"]}, dry_run=True)
         with self.assertRaisesRegex(ValueError, "Unsupported report language"):
-            run_standalone_design(cli_ok, self.store, self.comp, {**base_spec, "report_language": "xx"}, dry_run=False)
+            run_standalone_design(cli_ok, self.store, self.comp, {**base_spec, "report_language": "ja"}, dry_run=False)
+        req_opts = [c.args[:2] for c in cli_ok._require.call_args_list]
+        self.assertNotIn(("run-simulation", "time-step"), req_opts)
         self.assertFalse((self.ws / "ComposPV" / "Gensets" / "PrecheckGen.GEN").exists())
         self.assertFalse((self.ws / "Projects" / "CabinBad.PRJ").exists())
 

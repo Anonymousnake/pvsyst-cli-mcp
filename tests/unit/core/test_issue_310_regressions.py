@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from pvsyst_auto.components.store import ComponentStore
+from pvsyst_auto.energy.dc import create_dc_cabling_variant, dc_cabling_state
 from pvsyst_auto.energy.transformers import configure_transformers
 from pvsyst_auto.engineering.asymmetric_sizing import build_asymmetric_subarrays
 from pvsyst_auto.project.synthesize import synthesize_project_and_variant
@@ -65,19 +66,72 @@ class Issue310RegressionsTests(unittest.TestCase):
         edit = self.store.update_parameters("Unsh.PRJ", "VC1", subarray_updates={"NStringCh": 16}, dry_run=False)
         self.assertTrue(edit["changed"])
 
-        # 2. Multi-MPPT independent fixed -> mixed dome collapses MPPTNode -> StringNode, clears $400, scales PNomAC_InMPPT
+        # 2. Multi-MPPT independent fixed -> mixed dome collapses MPPTNode -> StringNode, clears $400, scales PNomAC_InMPPT,
+        # and synthesizes a runnable pvShdArrayDome 3D scene without missing-scene warning
         to_dome = convert_orientation(
             self.store, project="Unsh.PRJ", source_variant="VC0", new_variant="VC2",
             target_type="dome", params={"tilt_deg": 10.0, "azimuth_deg": 90.0}, dry_run=False,
         )
-        self.assertEqual(to_dome["status"], "created")
-        self.assertTrue(any("pvShdArrayDome" in w for w in to_dome["warnings"]))
+        self.assertEqual(to_dome["status"], "created", to_dome)
+        self.assertEqual(to_dome.get("warnings", []), [])
         self.assertTrue(self.store.validate_structure("Unsh.PRJ", "VC2")["valid"])
         vc2 = (self.ws / "Projects" / "Unsh.VC2").read_text(encoding="latin-1")
+        self.assertIn("PVObject_1=pvShdArrayDome", vc2)
+        self.assertIn("PVObject_2=pvShdArrayDome", vc2)
         self.assertIn("Flags=$001E0042", vc2)
         self.assertIn("NInvMPPT=1", vc2)
         self.assertIn("PNomAC_InMPPT=50.00", vc2)
         self.assertNotIn("MPPTNode", vc2)
+
+        # 2b. Preserve identical CableDefinition (12.00 mOhm) on collapse; reject differing leaves cleanly
+        dc_set = create_dc_cabling_variant(
+            self.store, project="Unsh.PRJ", source_variant="VC0", new_variant="VC4",
+            dc={"mode": "resistance", "value": 12.0}, dry_run=False,
+        )
+        self.assertEqual(dc_set["status"], "created", dc_set)
+        dome_dc = convert_orientation(
+            self.store, project="Unsh.PRJ", source_variant="VC4", new_variant="VC5",
+            target_type="dome", params={"tilt_deg": 10.0, "azimuth_deg": 90.0}, dry_run=False,
+        )
+        self.assertEqual(dome_dc["status"], "created", dome_dc)
+        _, vc5_lines = self.store._text((self.ws / "Projects" / "Unsh.VC5").read_bytes())
+        st_dc = dc_cabling_state(vc5_lines)
+        self.assertTrue(st_dc["cable_definition_present"], st_dc)
+        self.assertEqual(st_dc["circuit_resistance_mohm"], "12")
+        self.assertNotIn("issues", st_dc)
+
+        import re
+        vc4_txt = (self.ws / "Projects" / "Unsh.VC4").read_text(encoding="utf-8-sig")
+        m_mppt = re.search(r"([ \t]*MPPTNode Start;.*?[ \t]*MPPTNode End;\r?\n)", vc4_txt, re.S)
+        self.assertIsNotNone(m_mppt)
+        mppt_one = m_mppt.group(1).replace("NElements=2", "NElements=1", 1)
+        mppt_two = mppt_one.replace("Resistance=12", "Resistance=8", 1)
+        self.assertNotEqual(mppt_one, mppt_two)
+        diff_leaf = vc4_txt[:m_mppt.start(1)] + mppt_one + mppt_two + vc4_txt[m_mppt.end(1):]
+        (self.ws / "Projects" / "Unsh.VC6").write_text(diff_leaf, encoding="utf-8-sig")
+        blk_diff = convert_orientation(
+            self.store, project="Unsh.PRJ", source_variant="VC6", new_variant="VC7",
+            target_type="dome", params={"tilt_deg": 10.0, "azimuth_deg": 90.0}, dry_run=False,
+        )
+        self.assertEqual(blk_diff["status"], "blocked")
+        self.assertFalse((self.ws / "Projects" / "Unsh.VC7").exists())
+
+        # 2c. Unresolvable PAN module geometry & invalid pitch block cleanly before creating VC8
+        bad_pitch = convert_orientation(
+            self.store, project="Unsh.PRJ", source_variant="VC0", new_variant="VC8",
+            target_type="dome", params={"tilt_deg": 10.0, "azimuth_deg": 90.0, "pitch_m": 2.0}, dry_run=False,
+        )
+        self.assertEqual(bad_pitch["status"], "blocked")
+        self.assertFalse((self.ws / "Projects" / "Unsh.VC8").exists())
+
+        unres_txt = (self.ws / "Projects" / "Unsh.VC0").read_text(encoding="utf-8-sig").replace("Mono440.PAN", "NoSuchMod.PAN")
+        (self.ws / "Projects" / "Unsh.VC9").write_text(unres_txt, encoding="utf-8-sig")
+        blk_geom = convert_orientation(
+            self.store, project="Unsh.PRJ", source_variant="VC9", new_variant="VCA",
+            target_type="dome", params={"tilt_deg": 10.0, "azimuth_deg": 90.0}, dry_run=False,
+        )
+        self.assertEqual(blk_geom["status"], "blocked")
+        self.assertFalse((self.ws / "Projects" / "Unsh.VCA").exists())
 
         # 3. Validate NoOrientation2 + Flags $400 rejected cleanly
         vc2_raw = (self.ws / "Projects" / "Unsh.VC2").read_bytes()
@@ -172,7 +226,8 @@ class Issue310RegressionsTests(unittest.TestCase):
                 "new_project": "DomeEven.PRJ",
                 "year": 2024,
                 "sizing_mode": "auto_from_components",
-                "target_dc_kw": 79.2,  # 180 mods = 9 strings of 20 (odd!), or 8/10 strings of 18/20 (even!)
+                "auto_sizing": {"capacity_tolerance_pct": 12.0, "min_dc_ac_ratio": 0.5, "max_dc_ac_ratio": 1.2},
+                "target_dc_kw": 79.2,  # 1-MPPT with odd 9 strings ideal -> must find even strings
                 "tilt": 10.0,
                 "azimuth": 90.0,
                 "module": {"file_name": "Mono440.PAN"},
@@ -181,11 +236,40 @@ class Issue310RegressionsTests(unittest.TestCase):
                 "ground_layout": {"pitch_m": 6.0, "shed_count": 2, "module_rows": 1, "module_columns": 45},
             },
         )
-        if dome_auto["status"] == "ready":
-            self.assertEqual(dome_auto["preview"]["utility_capacity"]["string_count"] % 2, 0)
-        else:
-            # Or blocked cleanly in sizing rather than failing later in resolve_dome_subarrays
-            self.assertEqual(dome_auto["stage"], "design_envelope")
+        self.assertEqual(dome_auto["status"], "ready", dome_auto)
+        self.assertEqual(dome_auto["preview"]["utility_capacity"]["string_count"] % 2, 0)
+
+        # Exact 9-inverter target with parallel=1 (IDCMax=15A) and series=20 (VMppMin=700V..VMPPMax=950V):
+        # only feasible per-inverter is 8.8 kW -> ideal=9.0 -> picks 8 or 10 even inverters instead of empty {9}
+        (self.ws / "ComposPV" / "Inverters" / "Inv15_1MPPT.OND").write_text(
+            UTILITY_OND.replace("Model=50kW", "Model=15kW")
+            .replace("PNomConv=50", "PNomConv=15")
+            .replace("PMaxOUT=50", "PMaxOUT=15")
+            .replace("VMppMin=200", "VMppMin=700")
+            .replace("VMPPMax=1000", "VMPPMax=950\n    IDCMax=15")
+            .replace("NbMPPT=2", "NbMPPT=1"),
+            encoding="utf-8",
+        )
+        nine_inv = prepare_design_project(
+            self.cli, self.store, dry_run=True,
+            spec={
+                "scope": "ground_dome",
+                "new_project": "Dome9Even.PRJ",
+                "year": 2024,
+                "sizing_mode": "auto_from_components",
+                "auto_sizing": {"capacity_tolerance_pct": 12.0, "min_dc_ac_ratio": 0.5, "max_dc_ac_ratio": 1.2},
+                "target_dc_kw": 79.2,  # 9 * (20 * 0.44 = 8.8 kW) -> ideal=9.0 -> picks 8 or 10 inverters (8/10 strings)
+                "tilt": 10.0,
+                "azimuth": 90.0,
+                "module": {"file_name": "Mono440.PAN"},
+                "inverter": {"file_name": "Inv15_1MPPT.OND"},
+                "weather": {"mode": "existing", "sit_name": "Geneva_MN90.SIT", "met_name": "Geneva_MN90_SYN.MET"},
+                "ground_layout": {"pitch_m": 6.0, "shed_count": 2, "module_rows": 1, "module_columns": 40},
+            },
+        )
+        self.assertEqual(nine_inv["status"], "ready", nine_inv)
+        self.assertEqual(nine_inv["preview"]["utility_capacity"]["inverter_count"] % 2, 0)
+        self.assertEqual(nine_inv["preview"]["utility_capacity"]["string_count"] % 2, 0)
 
         # 2) Remote weather mode with invalid pitch <= dome_footprint stops at utility_preflight BEFORE download_weather or ready_for_weather
         with patch("pvsyst_auto.workflows.design.download_weather") as dl_mock:
@@ -239,6 +323,49 @@ class Issue310RegressionsTests(unittest.TestCase):
                 )
                 self.assertEqual(res["status"], "ready", res["issues"])
                 self.assertAlmostEqual(res["transformers"]["inverter_ac_power_kw"], 2000.0, places=3)
+
+        # Deliberate 33.34 kW per MPPT on a 3-MPPT 100 kW OND must NOT snap down to 100.00 kW (serialized total = 100.02 kW)
+        distinct_unshared = synthesize_utility_project(
+            self.store, site_name="Geneva_MN90.SIT", met_name="Geneva_MN90_SYN.MET",
+            field_type="Sheds", pan_name="Bifi440.PAN", ond_name="Inv100_3MPPT.OND",
+            n_mod_serie=20, n_string_ch=12, n_inverter=1, n_inv_mppt=3,
+            independent_mppt=True, pnom_ac_in_mppt=33.34, pitch_m=10.0,
+        )
+        self.store.create_project("Dist100.PRJ", distinct_unshared["prj_text"], {"VC0": distinct_unshared["vc0_text"]})
+        ok_bound = configure_transformers(
+            self.store, project="Dist100.PRJ", source_variant="VC0", new_variant="VC1",
+            mv={"count": 1, "output_voltage_kv": 35.0, "nominal_power_kva": 85.0, "iron_loss_kw": 1.0, "copper_loss_kw": 2.0},
+            dry_run=True,
+        )
+        self.assertEqual(ok_bound["status"], "ready", ok_bound["issues"])
+        self.assertAlmostEqual(ok_bound["transformers"]["inverter_ac_power_kw"], 100.02, places=3)
+
+        blk_bound = configure_transformers(
+            self.store, project="Dist100.PRJ", source_variant="VC0", new_variant="VC2",
+            mv={"count": 1, "output_voltage_kv": 35.0, "nominal_power_kva": 80.0, "iron_loss_kw": 1.0, "copper_loss_kw": 2.0},
+            dry_run=True,
+        )
+        self.assertEqual(blk_bound["status"], "blocked")
+
+        # Shared 3-MPPT 100 kW inverter with 33.34 across all subarrays preserves 100.02 kW too
+        shared_34 = synthesize_utility_project(
+            self.store, site_name="Geneva_MN90.SIT", met_name="Geneva_MN90_SYN.MET",
+            field_type="Sheds", pan_name="Bifi440.PAN", ond_name="Inv100_3MPPT.OND",
+            n_mod_serie=20, n_string_ch=12, n_inverter=1, n_inv_mppt=3,
+            independent_mppt=True, pnom_ac_in_mppt=33.34, pitch_m=10.0,
+            subarray_allocations=[
+                {"subarray_id": 1, "n_mod_serie": 20, "n_string_ch": 8, "n_inverter": 1, "n_inv_mppt": 2, "power_sharing_inverter_id": 0, "pnom_ac_in_mppt": 33.34},
+                {"subarray_id": 2, "n_mod_serie": 20, "n_string_ch": 4, "n_inverter": 1, "n_inv_mppt": 1, "power_sharing_inverter_id": 0, "pnom_ac_in_mppt": 33.34},
+            ],
+        )
+        self.store.create_project("Shared34.PRJ", shared_34["prj_text"], {"VC0": shared_34["vc0_text"]})
+        sh_res = configure_transformers(
+            self.store, project="Shared34.PRJ", source_variant="VC0", new_variant="VC1",
+            mv={"count": 1, "output_voltage_kv": 35.0, "nominal_power_kva": 85.0, "iron_loss_kw": 1.0, "copper_loss_kw": 2.0},
+            dry_run=True,
+        )
+        self.assertEqual(sh_res["status"], "ready", sh_res["issues"])
+        self.assertAlmostEqual(sh_res["transformers"]["inverter_ac_power_kw"], 100.02, places=3)
 
 
 if __name__ == "__main__":

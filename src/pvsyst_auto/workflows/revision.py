@@ -493,7 +493,7 @@ def prepare_storage_revision(store, project, variant, new_variant, updates, load
                 assets[label] = {"folder": folder, "name": name, "library": "workspace", "sha256": fingerprint(path)}
             if availability is not None:
                 if availability.get("mode") == "generated":
-                    assets["grid_availability"] = {
+                    result["grid_availability"] = {
                         "mode": "generated",
                         "outage_count": availability.get("outage_count"),
                         "average_duration_hours": availability.get("average_duration_hours"),

@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Iterator
 
 from pvsyst_auto.native import _winlaunch
-from pvsyst_auto.project.paths import project_name, project_root, safe_filename, variant_id, workspace_file, workspace_folder
+from pvsyst_auto.project.paths import VARIANT_ID_RE, project_name, project_root, safe_filename, variant_id, workspace_file, workspace_folder
 
 VERIFIED_VARIABLES = (
     "viGlobInc", "viGlobEff", "viEArray", "viE_Grid", "viPR",
@@ -77,6 +77,24 @@ def validate_report_pages(pages):
     if pages is not None and (not isinstance(pages, (list, tuple)) or not pages
             or any(not isinstance(page, str) or page not in REPORT_PAGES for page in pages)):
         raise ValueError("Unknown or empty PDF report page list")
+
+
+_DEFAULT_REPORT_LANGUAGES = frozenset({"en", "fr", "de", "es", "it", "pt", "tr", "ko", "zh", "ja", "pl", "ru"})
+
+
+def validate_report_language(cli, report_language: str | None, *, allow_window_creation: bool | None = None) -> None:
+    """Validate report_language against the installed CLI's advertised run-simulation list."""
+    if report_language is None:
+        return
+    allowed: set[str] | frozenset[str] = _DEFAULT_REPORT_LANGUAGES
+    if callable(getattr(cli, "command_help", None)):
+        help_out = cli.command_help("run-simulation", allow_window_creation=allow_window_creation)
+        if isinstance(help_out, str) and (langs := re.search(r"Available language:\s*\[([^]]+)\]", help_out)):
+            parsed = {tok.strip().strip("'\"") for tok in langs.group(1).split(",") if tok.strip()}
+            if parsed:
+                allowed = parsed
+    if report_language not in allowed:
+        raise ValueError(f"Unsupported report language: {report_language}")
 
 
 def _cli_text(value: str) -> bool:
@@ -369,7 +387,7 @@ class PVsystCLI:
         stem = Path(self._project_name(project)).stem
         return sorted({p.suffix[1:].upper() for p in project_root(self.workspace).iterdir()
                        if p.stem.casefold() == stem.casefold() and p.is_file()
-                       and re.fullmatch(r"V[C-Z][A-Za-z0-9]", p.suffix[1:], re.I)})
+                       and VARIANT_ID_RE.fullmatch(p.suffix[1:])})
 
     @staticmethod
     def _project_name(project: str) -> str:
@@ -514,10 +532,7 @@ class PVsystCLI:
                 self._require("run-simulation", opt, allow_window_creation=allow_window_creation)
                 args.append(f"-{flag}:{value}")
         if report_language:
-            langs = re.search(r"Available language:\s*\[([^]]+)\]", self.command_help("run-simulation", allow_window_creation=allow_window_creation))
-            allowed = langs.group(1).split(", ") if langs else ["en", "fr", "de", "es", "it", "pt", "tr", "ko", "zh", "ja", "pl", "ru"]
-            if report_language not in allowed:
-                raise ValueError(f"Unsupported report language: {report_language}")
+            validate_report_language(self, report_language, allow_window_creation=allow_window_creation)
             args.append(f"-rl:{report_language}")
         if report_pages is not None:
             args.append("-rp:" + ",".join(report_pages))

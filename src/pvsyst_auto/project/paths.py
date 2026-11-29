@@ -31,7 +31,7 @@ def project_name(project: str) -> str:
     return safe_filename(project, ".PRJ", 180)
 
 
-VARIANT_ID_RE = re.compile(r"V[C-Z][0-9A-Za-z]", re.IGNORECASE)
+VARIANT_ID_RE = re.compile(r"V[C-Z][0-9A-Za-z]", re.IGNORECASE | re.ASCII)
 
 
 def variant_id(variant: str) -> str:

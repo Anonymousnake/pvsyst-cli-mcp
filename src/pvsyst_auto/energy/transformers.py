@@ -211,7 +211,7 @@ def _infer_inverter_ac_power_kw(lines: list[str], *, components=None) -> tuple[f
         sub_ac = None
         if is_indep and (n_mppt := _subarray_int_field(sa, "NInvMPPT")) > 0 and pnom_mppt is not None:
             n_inv = _subarray_int_field(sa, "NInverter")
-            if not is_shared and n_inv > 0 and ond_pnom is not None and n_mppt % n_inv == 0 and abs(pnom_mppt - ond_pnom / (n_mppt // n_inv)) <= 0.01:
+            if not is_shared and n_inv > 0 and ond_pnom is not None and n_mppt % n_inv == 0 and abs(pnom_mppt - round(ond_pnom / (n_mppt // n_inv), 2)) <= 1e-6:
                 sub_ac = n_inv * ond_pnom
                 sources.add("ond_subarray_ac")
             else:
@@ -272,7 +272,8 @@ def _infer_inverter_ac_power_kw(lines: list[str], *, components=None) -> tuple[f
                     mppt_sum = sum(shared_ond_ratings[sid][1] for sid in members)
                     ac_sum = sum(shared_ond_ratings[sid][2] for sid in members)
                     exact_group_ac = rating * sum(g["inverters"] for g, ids in zip(groups, memberships) if ids & members)
-                    if abs(ac_sum - exact_group_ac) <= 0.01 * mppt_sum:
+                    rounded_group_ac = mppt_sum * round(exact_group_ac / mppt_sum, 2) if mppt_sum > 0 else exact_group_ac
+                    if abs(ac_sum - exact_group_ac) <= 1e-6 or abs(ac_sum - rounded_group_ac) <= 1e-6:
                         for sid in members:
                             total_ac -= ac_by_id.pop(sid)
                         total_ac += exact_group_ac

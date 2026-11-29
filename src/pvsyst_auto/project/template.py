@@ -639,8 +639,11 @@ def synthesize_utility_project(
                 } for r in range(shed_count)]
             if terrain_mesh is not None and bool(terrain.get("drape_tables", True)):
                 from pvsyst_auto.scene.terrain import drape_shed_tables_on_terrain
-                tables_3d = drape_shed_tables_on_terrain(tables_3d, terrain_mesh, ground_clearance_m=ground_clearance_m,
-                                                         follow_slope=bool(terrain.get("follow_slope", True)), max_base_slope_deg=float(terrain.get("max_base_slope_deg", 20.0)))
+                tables_3d = drape_shed_tables_on_terrain(
+                    tables_3d, terrain_mesh, ground_clearance_m=ground_clearance_m,
+                    follow_slope=bool(terrain.get("follow_slope", True)), max_base_slope_deg=float(terrain.get("max_base_slope_deg", 20.0)),
+                    site_polygon=site_polygon, setback_m=setback_m, exclusion_zones=exclusion_zones,
+                )
                 if ground_3d_layout is not None:
                     ground_3d_layout["tables"] = tables_3d
             shading_lines = build_ground_3d_shading(tables_3d, module_name=resolved_mod_name, module_width_m=mw, module_length_m=ml,

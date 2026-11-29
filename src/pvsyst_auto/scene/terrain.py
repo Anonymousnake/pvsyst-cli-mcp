@@ -406,6 +406,38 @@ def emit_pvshd_ground(
     return lines
 
 
+def _table_within_bounds(
+    tbl: dict[str, Any],
+    *,
+    poly_world: list[tuple[float, float]] | None,
+    setback_m: float,
+    excl_world: list[list[tuple[float, float]]],
+    top_spacing_m: float | None,
+) -> bool:
+    from pvsyst_auto.scene.exclusions import rect_overlaps_any_polygon
+    from pvsyst_auto.scene.reader import _rect_inside_polygon, _rotate
+    from pvsyst_auto.workflows.report_layout import _table_corners_3d
+
+    az_rad = math.radians(float(tbl.get("azimuth_deg", 0.0)))
+    pts_world = (
+        [p for face in ("front", "back") for p in _table_corners_3d({**tbl, "kind": "dome", "dome_face": face, "top_spacing_m": top_spacing_m})]
+        if top_spacing_m is not None
+        else _table_corners_3d({**tbl, "kind": "fixed", "type_origine": 2})
+    )
+    pts_rot = [_rotate(x, y, az_rad) for x, y, _ in pts_world]
+    u0, u1 = min(p[0] for p in pts_rot), max(p[0] for p in pts_rot)
+    v0, v1 = min(p[1] for p in pts_rot), max(p[1] for p in pts_rot)
+    if poly_world is not None:
+        poly_rot = [_rotate(x, y, az_rad) for x, y in poly_world]
+        if not _rect_inside_polygon(u0, u1, v0, v1, poly_rot, setback_m):
+            return False
+    if excl_world:
+        excl_rot = [[_rotate(x, y, az_rad) for x, y in ep] for ep in excl_world]
+        if rect_overlaps_any_polygon(u0, u1, v0, v1, excl_rot):
+            return False
+    return True
+
+
 def drape_shed_tables_on_terrain(
     tables: list[dict[str, Any]],
     mesh: TerrainMesh,
@@ -413,11 +445,18 @@ def drape_shed_tables_on_terrain(
     ground_clearance_m: float = 0.8,
     follow_slope: bool = True,
     max_base_slope_deg: float = 20.0,
+    site_polygon: list[list[float]] | None = None,
+    setback_m: float = 0.0,
+    exclusion_zones: list[list[list[float]]] | None = None,
+    top_spacing_m: float | None = None,
 ) -> list[dict[str, Any]]:
     """Drape finite ground shed tables onto terrain Z elevation and optional local east-west BaseSlope."""
+    poly_world = [(float(p[0]), float(p[1])) for p in site_polygon] if site_polygon is not None else None
+    excl_world = [[(float(p[0]), float(p[1])) for p in z] for z in exclusion_zones] if exclusion_zones else []
     draped: list[dict[str, Any]] = []
     for tbl in tables:
         t = dict(tbl)
+        orig_slope = float(t.get("base_slope_deg", 0.0))
         ox, oy, _ = t["origin_m"]
         z_ground, _ = mesh.sample(ox, oy)
         z_new = round(z_ground + ground_clearance_m, 6)
@@ -430,6 +469,20 @@ def drape_shed_tables_on_terrain(
             slope = mesh.slope_deg_along_direction(ox, oy, dx, dy, span_m=span)
             slope = max(-max_base_slope_deg, min(max_base_slope_deg, slope))
             t["base_slope_deg"] = round(slope, 3)
+            if (poly_world is not None or excl_world) and not _table_within_bounds(
+                t, poly_world=poly_world, setback_m=setback_m, excl_world=excl_world, top_spacing_m=top_spacing_m
+            ):
+                safe = orig_slope if _table_within_bounds(
+                    {**t, "base_slope_deg": orig_slope}, poly_world=poly_world, setback_m=setback_m, excl_world=excl_world, top_spacing_m=top_spacing_m
+                ) else 0.0
+                lo_s, hi_s = safe, slope
+                for _ in range(18):
+                    mid = 0.5 * (lo_s + hi_s)
+                    if _table_within_bounds({**t, "base_slope_deg": round(mid, 3)}, poly_world=poly_world, setback_m=setback_m, excl_world=excl_world, top_spacing_m=top_spacing_m):
+                        lo_s = mid
+                    else:
+                        hi_s = mid
+                t["base_slope_deg"] = round(lo_s, 3)
         draped.append(t)
     return draped
 

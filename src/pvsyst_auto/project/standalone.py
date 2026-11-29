@@ -5,7 +5,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from pvsyst_auto.native.cli import VAR_GROUPS, build_sfi, summarize_results, validate_report_pages
+from pvsyst_auto.native.cli import VAR_GROUPS, build_sfi, summarize_results, validate_report_language, validate_report_pages
 from pvsyst_auto.native.load import native_load_block
 from pvsyst_auto.project.paths import project_name as normalize_project_name, safe_filename, workspace_file
 from pvsyst_auto.project.synthesize import (
@@ -436,8 +436,7 @@ def run_standalone_design(
     report_pages = spec.get("report_pages")
     validate_report_pages(report_pages)
     report_language = spec.get("report_language")
-    if report_language is not None and report_language not in _SUPPORTED_REPORT_LANGUAGES:
-        raise ValueError(f"Unsupported report language: {report_language}")
+    validate_report_language(cli, report_language, allow_window_creation=allow_window_creation)
     sfi_path = store.workspace / "Models" / f"{stem}_standalone.SFI"
     out_csv = store.workspace / "Results" / f"{stem}_VC0_standalone.csv"
     report_pdf_path = (store.workspace / "Results" / f"{stem}_VC0_standalone.pdf") if report_pages else None
@@ -446,7 +445,6 @@ def run_standalone_design(
             raise FileExistsError(f"Planned stand-alone artifact already exists: {existing.name}; choose a new project filename")
     if callable(getattr(cli, "_require", None)):
         cli._require("run-simulation", "input-sfi-file", allow_window_creation=allow_window_creation)
-        cli._require("run-simulation", "time-step", allow_window_creation=allow_window_creation)
     if callable(getattr(cli, "license_info", None)):
         licence = cli.license_info(allow_window_creation=allow_window_creation)
         if isinstance(licence, dict):

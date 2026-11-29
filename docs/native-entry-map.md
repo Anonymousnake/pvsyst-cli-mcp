@@ -86,7 +86,7 @@
 
 | 功能项 | 当前支持状态 | 底层模块与注意事项 |
 |---|---|---|
-| 商业组件电气筛选与索引缓存 | MCP 已封装 | `pvsyst_list_components` 支持 `min_power_w`/`max_power_w`/`bifacial`/`min_system_voltage_v`/`min_mppt`/`manufacturer` 筛选；默认只读查询不落盘，显式传入 `persist_index=True` 时在锁保护下维护 `.mcp-component-index.json` mtime 缓存 |
+| 商业组件电气筛选与索引缓存 | MCP 已封装 | `pvsyst_list_components` 支持 `min_power_w`/`max_power_w`/`bifacial`/`min_system_voltage_v`/`min_mppt`/`manufacturer` 筛选并保持只读查询不落盘；Python `ComponentStore.list(..., persist_index=True)` 可在锁保护下显式持久化 `.mcp-component-index.json` mtime 缓存 |
 | 规格书无模板 `.PAN`/`.OND` 合成 | MCP 已封装（已过 8.1.7 实测） | `pvsyst_build_sourced_component(template_name=None)` 调用 `single_diode.py` 数值求解五参数单二极管模型（自动写双面 bit 23 `$00800000`）与 Mode-1 8 点逆变器效率曲线；620W 双面 `.PAN` + 110kW `.OND` 已过 PVsystCLI 8.1.7 零警告实测 |
 | 多权威气象数据源与一键制备 | MCP 已封装 | `pvsyst_acquire_weather` 支持 `provider="open_meteo_era5" \| "pvgis_tmy" \| "nasa_power"` 及 `prepare=true` 一键串接 `prepare_weather`；`pvsyst_simulate_design` 的 `weather.mode` 同步支持 `pvgis_tmy` 与 `nasa_power` |
 | 财务 / 分时电价（TOU）、两部制需量、项目融资、实测衰减曲线与敏感性评估 | MCP 已封装 | `pvsyst_evaluate_economics`（纯 Python，独立于 `.VC0` 的 `TEcoEvaluation`）流式结算小时/子小时 CSV 或批处理汇总表，支持多年实测/插值 `yearly_energy_kwh` 与 `ageing_batch_csv` 分段线性衰降曲线、两部制月度需量削峰与按容/按需对比、电池中途更换、可组合项目融资（`debt`、`tax`、`depreciation`、`inflation`、`salvage`、`working_capital`、DSCR/LLCR 与杠杆股权 IRR）、多因子敏感性龙卷风、25 年衰减现金流、LCOE、NPV、IRR、静动态回收期与多方案排名 |

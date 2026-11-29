@@ -170,9 +170,9 @@ class VariantStore:
         stem = project[:-4].casefold()
         if path.stem.casefold() == stem:
             return True
-        if re.fullmatch(r"\.(?:PRJ|V[C-Z][0-9A-Za-z])", path.suffix, re.I):
+        if re.fullmatch(r"\.(?:PRJ|V[C-Z][0-9A-Za-z])", path.suffix, re.I | re.A):
             return False
-        return bool(path.name.casefold().startswith(stem + ".") and re.fullmatch(r"(?:PRJ|V[C-Z][0-9A-Za-z])\..+", path.name[len(project[:-4]) + 1:], re.I))
+        return bool(path.name.casefold().startswith(stem + ".") and re.fullmatch(r"(?:PRJ|V[C-Z][0-9A-Za-z])\..+", path.name[len(project[:-4]) + 1:], re.I | re.A))
 
     @staticmethod
     def _read(path: Path) -> bytes:

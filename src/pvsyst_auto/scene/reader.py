@@ -525,6 +525,10 @@ def plan_ground_polygon_layout(
     if pitch <= proj_depth:
         raise ValueError(f"pitch_m ({pitch:.3f} m) must exceed horizontal table depth ({proj_depth:.3f} m)")
     col_step, rot_rad = cell_w + spacing_x_m, math.radians(azim)
+    cs, ss = math.cos(math.radians(base_slope)), math.sin(math.radians(base_slope))
+    rise_z = larg_shed * math.sin(math.radians(tilt))
+    slope_shift, left_bias = abs(rise_z * ss), max(0.0, rise_z * ss)
+    min_width_u = cell_w * cs + slope_shift
     poly_rot = [_rotate(x, y, rot_rad) for x, y in poly_world]
     excl_rot = [[_rotate(x, y, rot_rad) for x, y in p] for p in excl_world]
     vs = [p[1] for p in poly_rot]
@@ -536,22 +540,23 @@ def plan_ground_polygon_layout(
         front_iv = _scanline_intervals(v + scan_offset, poly_rot)
         back_iv = _scanline_intervals(v + proj_depth - scan_offset, poly_rot)
         overlaps = [(lo, hi) for a0, a1 in front_iv for b0, b1 in back_iv
-                    if (hi := min(a1, b1) - setback) - (lo := max(a0, b0) + setback) >= cell_w - 1e-6]
+                    if (hi := min(a1, b1) - setback) - (lo := max(a0, b0) + setback) >= min_width_u - 1e-6]
         if excl_rot:
-            overlaps = subtract_exclusions_from_intervals(overlaps, excl_rot, v, v + proj_depth, min_length=cell_w - 1e-6)
+            overlaps = subtract_exclusions_from_intervals(overlaps, excl_rot, v, v + proj_depth, min_length=min_width_u - 1e-6)
         row_tables = 0
         for seg_lo, seg_hi in overlaps:
             u = seg_lo
-            while u + cell_w <= seg_hi + 1e-6:
-                max_avail = int(math.floor((seg_hi - u + spacing_x_m + 1e-6) / col_step))
+            while u + min_width_u <= seg_hi + 1e-6:
+                avail_u = seg_hi - u - slope_shift + spacing_x_m * cs + 1e-6
+                max_avail = int(math.floor(avail_u / (col_step * cs))) if avail_u > 0 else 0
                 if max_table_columns is not None:
                     max_avail = min(max_avail, max_table_columns)
                 fitted = next((k for k in range(max_avail, 0, -1)
-                               if _rect_inside_polygon(u, u + (k * cell_w + (k - 1) * spacing_x_m), v, v + proj_depth, poly_rot, setback)
-                               and (not excl_rot or not rect_overlaps_any_polygon(u, u + (k * cell_w + (k - 1) * spacing_x_m), v, v + proj_depth, excl_rot))), 0)
+                               if _rect_inside_polygon(u, u + (k * cell_w + (k - 1) * spacing_x_m) * cs + slope_shift, v, v + proj_depth, poly_rot, setback)
+                               and (not excl_rot or not rect_overlaps_any_polygon(u, u + (k * cell_w + (k - 1) * spacing_x_m) * cs + slope_shift, v, v + proj_depth, excl_rot))), 0)
                 if fitted > 0:
                     span = fitted * cell_w + (fitted - 1) * spacing_x_m
-                    wx, wy = _rotate(u + 0.5 * span, v + proj_depth, -rot_rad)
+                    wx, wy = _rotate(u + 0.5 * span * cs + left_bias, v + proj_depth, -rot_rad)
                     row_tables += 1
                     tables.append({
                         "name": f"GroundRow{row_idx + 1:02d}_T{row_tables:02d}", "row_index": row_idx + 1,
@@ -560,9 +565,9 @@ def plan_ground_polygon_layout(
                         "origin_m": [round(wx, 6), round(wy, 6), round(clearance, 6)],
                         "tilt_deg": tilt, "azimuth_deg": azim, "base_slope_deg": base_slope,
                     })
-                    u += span + max(spacing_x_m, 0.5)
+                    u += span * cs + slope_shift + max(spacing_x_m, 0.5)
                 else:
-                    u += col_step
+                    u += col_step * cs
         if row_tables > 0:
             row_idx += 1
         v += pitch

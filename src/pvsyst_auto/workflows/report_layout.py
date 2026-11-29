@@ -451,13 +451,13 @@ def _normalize_obstacles_for_plot(raw_obs: Any) -> list[dict[str, Any]]:
     for idx, obs in enumerate(raw_obs):
         if not isinstance(obs, dict):
             raise ValueError(f"layout_preview.obstacles[{idx}] must be an object")
-        if "vertices" in obs:
-            meshes_or_trees.append(_validate_mesh_dict(obs, f"layout_preview.obstacles[{idx}]"))
-        elif obs.get("kind") == "tree" and "middle_height_m" not in obs:
+        if obs.get("kind") == "tree" and "middle_height_m" not in obs:
             orig = _as_pt3(obs.get("origin_m"), f"layout_preview.obstacles[{idx}].origin_m")
             top_h = _finite(obs.get("top_height_m"), f"layout_preview.obstacles[{idx}].top_height_m", positive=True)
             crown_d = _finite(obs.get("crown_diameter_m"), f"layout_preview.obstacles[{idx}].crown_diameter_m", positive=True)
             meshes_or_trees.append({**obs, "origin_m": list(orig), "top_height_m": top_h, "crown_diameter_m": crown_d})
+        elif "vertices" in obs:
+            meshes_or_trees.append(_validate_mesh_dict(obs, f"layout_preview.obstacles[{idx}]"))
         else:
             to_author.append(obs)
     authored = obstacle_profiles(to_author) if to_author else []
@@ -484,8 +484,9 @@ def _validate_layout_collections(layout: dict[str, Any]) -> None:
             raise ValueError("layout_preview.tables must be a list")
         for i, tbl in enumerate(tables):
             _table_corners_3d(tbl, i)
-            if tbl.get("orientation_id") is not None and type(tbl["orientation_id"]) is not int:
-                raise ValueError(f"layout_preview.tables[{i}].orientation_id must be an integer")
+            oid_raw = tbl.get("orientation_id")
+            if oid_raw is not None and (type(oid_raw) is not int or oid_raw < 1):
+                raise ValueError(f"layout_preview.tables[{i}].orientation_id must be a positive integer")
 
 
 _NONEMPTY_MERGE_KEYS = frozenset(("tables", "obstacles", "exclusion_zones", "terrain_points", "site_polygon", "terrain", "terrain_mesh"))
@@ -642,7 +643,7 @@ def build_layout_figures(
     has_3d_site = any(isinstance(p, (list, tuple)) and len(p) >= 3 for p in site_poly)
     want_3d = bool((has_2d_content or has_terrain) and (include_3d or has_terrain or bool(obstacles) or has_z_relief or has_3d_site))
 
-    orient_ids = sorted({int(t.get("orientation_id", 1)) for t in tables if (t.get("kind") or "fixed") == "fixed" and "axis_azimuth_deg" not in t})
+    orient_ids = sorted({1 if t.get("orientation_id") is None else t["orientation_id"] for t in tables if (t.get("kind") or "fixed") == "fixed" and "axis_azimuth_deg" not in t})
     multi_orient = len(orient_ids) >= 2
 
     def _table_group(tbl: dict[str, Any]) -> tuple[str, str]:
@@ -652,7 +653,7 @@ def build_layout_figures(
         if kind == "dome":
             is_back = tbl.get("dome_face") == "back"
             return ("dome_back", lbl["dome_back"]) if is_back else ("dome_front", lbl["dome_front"])
-        oid = int(tbl.get("orientation_id", 1))
+        oid = 1 if tbl.get("orientation_id") is None else tbl["orientation_id"]
         if multi_orient:
             tilt = float(tbl.get("tilt_deg", 0.0))
             az = float(tbl.get("azimuth_deg", 0.0))
@@ -678,7 +679,7 @@ def build_layout_figures(
         az_v = tbl.get("axis_azimuth_deg") if tbl.get("kind") == "tracker" or "axis_azimuth_deg" in tbl else tbl.get("azimuth_deg", 0.0)
         htxt = f"<b>{tbl.get('name', 'PV')}</b><br>{lbl['hover_tilt']}: {tilt_v}° | {lbl['hover_az']}: {az_v}°<br>{lbl['hover_mod']}: {tbl.get('module_count', '-')}"
         if multi_orient:
-            htxt += f"<br>{lbl['hover_orient']}: #{tbl.get('orientation_id', 1)}"
+            htxt += f"<br>{lbl['hover_orient']}: #{1 if tbl.get('orientation_id') is None else tbl['orientation_id']}"
         grouped_2d.setdefault(gkey, (gname, [], []))[1].append([(c[0], c[1]) for c in corners])
         grouped_2d[gkey][2].append((cx, cy, htxt))
         grouped_3d.setdefault(gkey, (gname, []))[1].append(corners)

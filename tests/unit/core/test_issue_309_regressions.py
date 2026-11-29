@@ -13,8 +13,9 @@ from pvsyst_auto.scene.dome import build_dome_3d_shading, dome_footprint_depth_m
 from pvsyst_auto.scene.dxf_import import parse_ascii_dxf
 from pvsyst_auto.scene.exclusions import point_in_polygon, rect_overlaps_polygon
 from pvsyst_auto.scene.reader import plan_ground_polygon_layout
+from pvsyst_auto.scene.terrain import build_terrain_mesh, drape_shed_tables_on_terrain
 from pvsyst_auto.workflows.design import prepare_design_project
-from pvsyst_auto.workflows.report_layout import _table_corners_3d, resolve_report_layout
+from pvsyst_auto.workflows.report_layout import _table_corners_3d, build_layout_figures, resolve_report_layout
 from tests._fixtures import init_full_workspace
 from tests.unit.core.test_bifacial_utility import UTILITY_OND, UTILITY_PAN, _FakeUtilityCLI
 from tests.unit.core.test_synthesize import MET_TEXT, SITE_TEXT
@@ -106,6 +107,30 @@ class Issue309RegressionsTests(unittest.TestCase):
                 [(p[0], p[1]) for p in excl[0]], tol=1e-4,
             ))
 
+        # Sloped ground_sheds with BaseSlope=6.0 keeps all projected corners inside [0, 30] x [0, 25]
+        sloped_plan = plan_ground_polygon_layout(
+            site, tilt_deg=20.0, azimuth_deg=0.0, pitch_m=10.0,
+            module_width_m=1.0, module_length_m=2.0, module_rows=2,
+            setback_m=0.0, max_table_columns=4, base_slope_deg=6.0,
+        )
+        for tbl in sloped_plan["tables"]:
+            for cx, cy, _ in _table_corners_3d({**tbl, "kind": "fixed", "type_origine": 2}):
+                self.assertTrue(-1e-6 <= cx <= 30.0 + 1e-6 and -1e-6 <= cy <= 25.0 + 1e-6, (tbl, cx, cy))
+
+        # Terrain draping that would increase slope near edge clamps so draped corners stay inside site_polygon
+        sloped_mesh = build_terrain_mesh({"points": [(0.0, 0.0, 0.0), (30.0, 0.0, 4.5), (30.0, 25.0, 4.5), (0.0, 25.0, 0.0)]})
+        base_plan = plan_ground_polygon_layout(
+            site, tilt_deg=20.0, azimuth_deg=0.0, pitch_m=10.0,
+            module_width_m=1.0, module_length_m=2.0, module_rows=2,
+            setback_m=0.0, max_table_columns=4, base_slope_deg=0.0,
+        )
+        draped = drape_shed_tables_on_terrain(
+            base_plan["tables"], sloped_mesh, ground_clearance_m=0.8, follow_slope=True, site_polygon=site, setback_m=0.0,
+        )
+        for tbl in draped:
+            for cx, cy, _ in _table_corners_3d({**tbl, "kind": "fixed", "type_origine": 2}):
+                self.assertTrue(-1e-6 <= cx <= 30.0 + 1e-6 and -1e-6 <= cy <= 25.0 + 1e-6, (tbl, cx, cy))
+
         _, dome_plan = build_dome_3d_shading(
             site_polygon=site, terrain_mesh=None, terrain_opts=None,
             shed_count=2, pitch_m=10.0, tilt_deg=20.0, azimuth_deg=0.0,
@@ -137,15 +162,30 @@ class Issue309RegressionsTests(unittest.TestCase):
         self.assertAlmostEqual(tbl["base_slope_deg"], 6.0, places=2)
         self.assertAlmostEqual(parsed["dominant_azimuth_deg"], 0.0, places=2)
 
-        # Flat tilt=0 on sloped ground should not swap long_shed and larg_shed
-        (self.ws / "UserData" / "SlopedFlat.pvc").write_text(
-            _make_sloped_pvc(long_s=20.0, larg_s=4.0, tilt_deg=0.0, azimuth_deg=0.0, base_slope_deg=6.0),
-            encoding="utf-8",
+        # Flat tilt=0 on sloped ground should not swap long_shed and larg_shed (both 20m and shorter 8m frames)
+        for fname, long_s in (("SlopedFlat.pvc", 20.0), ("SlopedFlat8m.pvc", 8.0)):
+            (self.ws / "UserData" / fname).write_text(
+                _make_sloped_pvc(long_s=long_s, larg_s=4.0, tilt_deg=0.0, azimuth_deg=0.0, base_slope_deg=6.0),
+                encoding="utf-8",
+            )
+            parsed_flat = parse_pvc_141(self.ws, fname)
+            flat = parsed_flat["tables"][0]
+            self.assertAlmostEqual(flat["long_shed_m"], long_s, places=3, msg=fname)
+            self.assertAlmostEqual(flat["larg_shed_m"], 4.0, places=3, msg=fname)
+            self.assertAlmostEqual(flat["tilt_deg"], 0.0, places=2, msg=fname)
+            self.assertAlmostEqual(flat["base_slope_deg"], 6.0, places=2, msg=fname)
+            self.assertAlmostEqual(flat["azimuth_deg"], 0.0, places=2, msg=fname)
+            self.assertTrue(parsed_flat["warnings"], msg=fname)
+
+        # Explicit tilt metadata resolves ambiguity cleanly with empty warnings
+        explicit_xml = _make_sloped_pvc(long_s=8.0, larg_s=4.0, tilt_deg=0.0, azimuth_deg=0.0, base_slope_deg=6.0, cols=1).replace(
+            "<module_width>1000</module_width>", "<module_width>1000</module_width><tilt>0.0</tilt>",
         )
-        flat = parse_pvc_141(self.ws, "SlopedFlat.pvc")["tables"][0]
-        self.assertAlmostEqual(flat["long_shed_m"], 20.0, places=3)
-        self.assertAlmostEqual(flat["larg_shed_m"], 4.0, places=3)
-        self.assertAlmostEqual(flat["tilt_deg"], 0.0, places=2)
+        (self.ws / "UserData" / "SlopedFlatExplicit.pvc").write_text(explicit_xml, encoding="utf-8")
+        exp_parsed = parse_pvc_141(self.ws, "SlopedFlatExplicit.pvc")
+        self.assertAlmostEqual(exp_parsed["tables"][0]["long_shed_m"], 8.0, places=3)
+        self.assertAlmostEqual(exp_parsed["tables"][0]["tilt_deg"], 0.0, places=2)
+        self.assertEqual(exp_parsed["warnings"], [])
 
         # Rotated + sloped case passes prepare_design_project tilt/azimuth consistency check
         (self.ws / "UserData" / "SlopedRot.pvc").write_text(
@@ -197,8 +237,9 @@ class Issue309RegressionsTests(unittest.TestCase):
         self.assertAlmostEqual(max(xs), 10.0, places=6)
 
     def test_dxf_nearly_closed_rounding_and_tiny_z_obstacle(self) -> None:
-        # Open curves whose closing gap is 5e-5 (< 1e-4) and collapses after 4-decimal rounding,
-        # plus an obstacle closed curve at Z=0.004 mm (4e-6 m <= 1e-3) under $INSUNITS=4
+        # Open curves whose closing gap is 5e-5 (< 1e-4) collapse cleanly;
+        # sub-precision 0.004 mm elevation is culled after rounding, 0.5 mm explicit thickness is kept,
+        # and unspecified 0 mm elevation/thickness takes the 4.0 m default height.
         dxf = "\n".join([
             "0", "SECTION", "2", "HEADER", "9", "$INSUNITS", "70", "4", "0", "ENDSEC",
             "0", "SECTION", "2", "ENTITIES",
@@ -211,6 +252,12 @@ class Issue309RegressionsTests(unittest.TestCase):
             "0", "LWPOLYLINE", "8", "OBSTACLES", "70", "1", "38", "0.004",
             "10", "-10000", "20", "10000", "10", "-5000", "20", "10000",
             "10", "-5000", "20", "15000", "10", "-10000", "20", "15000",
+            "0", "LWPOLYLINE", "8", "OBSTACLES", "70", "1", "38", "0", "39", "0.5",
+            "10", "-20000", "20", "10000", "10", "-15000", "20", "10000",
+            "10", "-15000", "20", "15000", "10", "-20000", "20", "15000",
+            "0", "LWPOLYLINE", "8", "OBSTACLES", "70", "1", "38", "0",
+            "10", "-30000", "20", "10000", "10", "-25000", "20", "10000",
+            "10", "-25000", "20", "15000", "10", "-30000", "20", "15000",
             "0", "ENDSEC", "0", "EOF",
         ]) + "\n"
         (self.ws / "UserData" / "EdgeMm.dxf").write_text(dxf, encoding="utf-8")
@@ -218,10 +265,13 @@ class Issue309RegressionsTests(unittest.TestCase):
         self.assertEqual(len(parsed["site_polygon"]), 4)
         self.assertEqual(len(parsed["exclusion_zones"]), 1)
         self.assertEqual(len(parsed["exclusion_zones"][0]), 4)
-        self.assertEqual(len(parsed["obstacles"]), 1)
-        zs = [v[2] for v in parsed["obstacles"][0]["vertices"]]
-        self.assertAlmostEqual(min(zs), 0.0, places=4)
-        self.assertAlmostEqual(max(zs), 4.0, places=4)
+        self.assertEqual(len(parsed["obstacles"]), 2)
+        zs_thin = [v[2] for v in parsed["obstacles"][0]["vertices"]]
+        self.assertAlmostEqual(min(zs_thin), 0.0, places=5)
+        self.assertAlmostEqual(max(zs_thin), 0.0005, places=5)
+        zs_def = [v[2] for v in parsed["obstacles"][1]["vertices"]]
+        self.assertAlmostEqual(min(zs_def), 0.0, places=4)
+        self.assertAlmostEqual(max(zs_def), 4.0, places=4)
 
     def test_resolve_report_layout_preserves_vcx_and_validates_strictly(self) -> None:
         vc_txt = "\n".join([
@@ -267,8 +317,10 @@ class Issue309RegressionsTests(unittest.TestCase):
 
         for bad_lp in (
             {"obstacles": [{"kind": "tree", "name": "T1"}]},
+            {"obstacles": [{"kind": "tree", "name": "TreeMesh", "vertices": [[0, 0, 0], [1, 0, 0], [0, 1, 2]]}]},
             {"obstacles": [{"name": "Mesh2D", "vertices": [[0, 0], [1, 0], [1, 1]]}]},
             {"tables": [{"origin_m": ["bad"]}]},
+            {"tables": [{"origin_m": [0, 0, 0], "orientation_id": 0}]},
         ):
             with self.subTest(bad_lp=bad_lp):
                 with self.assertRaises(ValueError):
@@ -280,6 +332,19 @@ class Issue309RegressionsTests(unittest.TestCase):
                         store=None,
                         workspace=self.ws,
                     )
+
+        # orientation_id=None normalizes cleanly through figure building without TypeError
+        norm_layout, _, _ = resolve_report_layout(
+            primary_scenario={"label": "NullOid"},
+            all_scenarios=[{"label": "NullOid"}],
+            top_layout_preview={"tables": [{"origin_m": [5, 5, 0], "long_shed_m": 4, "larg_shed_m": 2, "orientation_id": None}]},
+            top_include_3d=True,
+            store=None,
+            workspace=self.ws,
+        )
+        fig2d, fig3d = build_layout_figures(norm_layout, include_3d=True, language="en", palette=["#2563eb", "#0d9488"])
+        self.assertIsNotNone(fig2d)
+        self.assertIsNotNone(fig3d)
 
 
 if __name__ == "__main__":

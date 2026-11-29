@@ -607,6 +607,18 @@ def update_parameters(store, project: str, variant: str, expected_sha256: str | 
                 result_key=result_key, payload=control_params[param_key], subarray_id=subarray_id,
                 orientation_id=orientation_id, bom_prefix=bom_prefix,
             ))
+        if active:
+            _, post_system = store._sections(lines)
+            if post_system is not None:
+                has_aux_prof = any(
+                    ln.strip().split("=", 1)[0] in ("AuxPower_CThresh", "AuxPower_Pout", "AuxPower_PThresh")
+                    for ln in lines[post_system[0]:post_system[1] + 1]
+                )
+                if has_aux_prof and any(ln.strip().startswith("P50_P90=") for ln in lines):
+                    raise ValueError("Coupled P50 parameter block with profile auxiliary fields requires separate review")
+                if "p50_p90_updates" in dict.fromkeys(p for p, _, _ in active):
+                    if (p50_after := p50_state(lines)).get("mode") is None:
+                        raise ValueError(p50_after.get("issue") or "Candidate P50/P90 state is invalid")
         cache_clear = None
         non_title_changed = bool(subarray_updates or orientation_updates or main_array_updates or generator_updates
                                  or power_sharing_enabled is not None or independent_mppt_enabled is not None or control_params

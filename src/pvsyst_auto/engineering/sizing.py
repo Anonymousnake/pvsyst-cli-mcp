@@ -26,6 +26,14 @@ NUMBERS = (
 CAPACITY_NUMBERS = NUMBERS
 
 
+def _candidate_inverter_counts(ideal: float, *, need_even_count: bool) -> set[int]:
+    if not need_even_count:
+        return {min(10000, max(1, math.floor(ideal))), min(10000, max(1, math.ceil(ideal)))}
+    lo = max(2, (math.floor(ideal) // 2) * 2)
+    hi = min(10000, max(2, math.ceil(ideal / 2.0) * 2))
+    return {lo, hi}
+
+
 def plan_capacity(store, lines, array_id, pan, inverter, request, *, require_even_strings: bool = False):
     """Plan uniform MPPT series/parallel/inverter counts against declared bounds."""
     result = {"status": "blocked", "issues": []}
@@ -164,7 +172,7 @@ def plan_capacity(store, lines, array_id, pan, inverter, request, *, require_eve
                         or (min_ratio is not None and per_inverter / ac_kw < min_ratio)):
                     continue
                 ideal = min(10000, max(1, values["target_dc_kw"] / per_inverter))
-                for count in {math.floor(ideal), math.ceil(ideal)}:
+                for count in _candidate_inverter_counts(ideal, need_even_count=require_even_strings and (ports * parallel) % 2 != 0):
                     if "NElements" not in group.fields and count != old_inv:
                         continue
                     if require_even_strings and (count * ports * parallel) % 2 != 0:
@@ -774,7 +782,7 @@ def suggest_sizing(
             if not (min_ratio <= ratio <= max_ratio + 1e-9):
                 continue
             ideal = min(10000, max(1, target / per_inv_kw))
-            for count in {math.floor(ideal), math.ceil(ideal)}:
+            for count in _candidate_inverter_counts(ideal, need_even_count=require_even_strings and (nb_mppt * parallel) % 2 != 0):
                 if count < 1 or (require_even_strings and (count * nb_mppt * parallel) % 2 != 0):
                     continue
                 if (err_pct := abs((installed_dc := per_inv_kw * count) - target) / target * 100.0) <= tol + 1e-9:

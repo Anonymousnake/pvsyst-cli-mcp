@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, Stric
 from pvsyst_auto.components.editor import objects, pan_validation_fields
 from pvsyst_auto.components.store import electrical_inventory
 from pvsyst_auto.engineering.sizing import plan_capacity
-from pvsyst_auto.project.circuit import positive_integer
+from pvsyst_auto.project.circuit import inventory as grid_inventory, positive_integer
 from pvsyst_auto.project.paths import project_name, safe_filename, variant_id, workspace_file
 
 # --------------------------------------------------------------------- project input review
@@ -162,12 +162,13 @@ def review_project_inputs(store, *, project, variant, preparation_manifest_name)
                 result["comparisons"].append({"field": field, "owner": owner, "unit": unit, "declared": expected, "expected_saved": saved,
                                               "actual_saved": actual, "status": "missing" if actual is None else "matches" if same else "differs"})
 
-            refs = references["subarrays"][0]["references"]
-            for kind, key in (("PAN", "pan_name"), ("OND", "ond_name")):
-                entries = refs.get(kind, [])
-                if len(entries) > 1:
-                    raise ValueError("Ambiguous owning component reference: " + kind)
-                compare(key, request[key], entries[0] if entries else None, f"subarray:{array['id']}", text=True)
+            for sub, ref_sub in zip(subarrays, references["subarrays"]):
+                refs = ref_sub["references"]
+                for kind, key in (("PAN", "pan_name"), ("OND", "ond_name")):
+                    entries = refs.get(kind, [])
+                    if len(entries) > 1:
+                        raise ValueError("Ambiguous owning component reference: " + kind)
+                    compare(key, request[key], entries[0] if entries else None, f"subarray:{sub['id']}", text=True)
             actual_sources = before["sources"][store._path(project, variant).name]
             for key, kind in (("site_name", "site"), ("met_name", "meteo")):
                 compare(key, request[key], actual_sources[kind]["name"], "variant_sources", text=True)
@@ -189,12 +190,10 @@ def review_project_inputs(store, *, project, variant, preparation_manifest_name)
                 str_vals = [s["values"].get("NStringCh") for s in subarrays]
                 total_strings = str(sum(int(v) for v in str_vals)) if all(isinstance(v, str) and v.isdigit() for v in str_vals) else None
                 compare("NStringCh", plan["string_count"], total_strings, "subarrays", "count", integer=True)
-                inv_vals = [s["values"].get("NInverter") for s in subarrays]
-                shared_inv = any(str(s["values"].get("PowerSharingInverterId", "-1")) not in ("-1", "") for s in subarrays)
-                if all(isinstance(v, str) and v.isdigit() for v in inv_vals):
-                    total_invs = inv_vals[0] if (shared_inv and len(set(inv_vals)) == 1) else str(sum(int(v) for v in inv_vals))
-                else:
-                    total_invs = None
+                _, v_lines = store._text(store._read(store._path(project, variant)))
+                v_arrays, _ = store._sections(v_lines)
+                circuit = grid_inventory(v_lines, v_arrays)
+                total_invs = str(sum(g["inverters"] for g in circuit["inverter_groups"])) if circuit["counts_valid"] is True else None
                 compare("NInverter", plan["inverter_count"], total_invs, "subarrays", "count", integer=True)
             losses = request.get("losses") or {}
             if not isinstance(losses, dict) or set(losses) - {"LIDLoss", "PMismMPP", "ModuleQualityLoss", "UFactor", "ageing"}:
@@ -211,11 +210,13 @@ def review_project_inputs(store, *, project, variant, preparation_manifest_name)
                             compare("ageing." + akey, age_norm[akey], age_saved.get(akey), "main_array", "%")
                         compare("ageing.keep_mc_values", str(age_norm["keep_mc_values"]), None if age_saved.get("keep_mc_values") is None else str(age_saved.get("keep_mc_values")), "main_array", text=True)
                     continue
-                fields = ("PQualityModU", "PQualityModI") if key == "ModuleQualityLoss" else (key,)
-                owner = "main_array" if key == "UFactor" else f"subarray:{array['id']}"
-                actual = parameters["main_array"]["values"] if key == "UFactor" else array["values"]
-                for field in fields:
-                    compare(field, value, actual.get(field), owner, "W/m2/K" if key == "UFactor" else "%")
+                if key == "UFactor":
+                    compare(key, value, parameters["main_array"]["values"].get(key), "main_array", "W/m2/K")
+                else:
+                    fields = ("PQualityModU", "PQualityModI") if key == "ModuleQualityLoss" else (key,)
+                    for sub in subarrays:
+                        for field in fields:
+                            compare(field, value, sub["values"].get(field), f"subarray:{sub['id']}", "%")
             project_roots = [b for b in objects(store._read(store._path(project)).decode("utf-8-sig")) if not b.path and b.object_type == "pvProject"]
             if len(project_roots) != 1:
                 raise ValueError("Expected one owning project object")
