@@ -459,6 +459,41 @@ class Issue309RegressionsTests(unittest.TestCase):
             self.assertAlmostEqual(min(zs_obs), 0.0, places=5, msg=obs["name"])
             self.assertAlmostEqual(max(zs_obs), 2.0, places=5, msg=obs["name"])
 
+        # Round-8 M1 & M2: Tilted/horizontal DXF extrusions preserve 3D displacement; stitched ARCs preserve elev & thick
+        dxf_r8 = "\n".join([
+            "0", "SECTION", "2", "HEADER", "9", "$INSUNITS", "70", "6", "0", "ENDSEC",
+            "0", "SECTION", "2", "ENTITIES",
+            "0", "LWPOLYLINE", "8", "SITE_BOUNDARY", "70", "1",
+            "10", "-50", "20", "-50", "10", "50", "20", "-50", "10", "50", "20", "50", "10", "-50", "20", "50",
+            # Tilted normal (0.6, 0, 0.8), elev=1, thick=2 -> Z in [0.8, 4.8], max X=1.8
+            "0", "LWPOLYLINE", "8", "OBSTACLES", "70", "1", "38", "1", "39", "2",
+            "210", "0.6", "220", "0", "230", "0.8",
+            "10", "0", "20", "0", "10", "4", "20", "0", "10", "4", "20", "4", "10", "0", "20", "4",
+            # Horizontal normal (0.6, 0.8, 0), elev=0, thick=2 -> non-empty mesh, max X=1.2, Y=4.0, Z in [0, 4]
+            "0", "LWPOLYLINE", "8", "OBSTACLES", "70", "1", "38", "0", "39", "2",
+            "210", "0.6", "220", "0.8", "230", "0",
+            "10", "0", "20", "0", "10", "4", "20", "0", "10", "4", "20", "4", "10", "0", "20", "4",
+            # Two semicircular ARCs at (20,20,0), r=2, thick=-2, normal (0,0,-1) -> stitched Z in [0, 2]
+            "0", "ARC", "8", "OBSTACLES", "10", "20", "20", "20", "30", "0", "39", "-2", "40", "2", "50", "0", "51", "180",
+            "210", "0", "220", "0", "230", "-1",
+            "0", "ARC", "8", "OBSTACLES", "10", "20", "20", "20", "30", "0", "39", "-2", "40", "2", "50", "180", "51", "360",
+            "210", "0", "220", "0", "230", "-1",
+            "0", "ENDSEC", "0", "EOF",
+        ]) + "\n"
+        (self.ws / "UserData" / "TiltedStitched.dxf").write_text(dxf_r8, encoding="utf-8")
+        r8_parsed = parse_ascii_dxf(self.ws, "TiltedStitched.dxf")
+        self.assertEqual(len(r8_parsed["obstacles"]), 3)
+        o_tilt, o_horiz, o_arc = r8_parsed["obstacles"]
+        self.assertAlmostEqual(min(v[2] for v in o_tilt["vertices"]), 0.8, places=5)
+        self.assertAlmostEqual(max(v[2] for v in o_tilt["vertices"]), 4.8, places=5)
+        self.assertAlmostEqual(max(v[0] for v in o_tilt["vertices"]), 1.8, places=5)
+        self.assertAlmostEqual(max(v[0] for v in o_horiz["vertices"]), 1.2, places=5)
+        self.assertAlmostEqual(max(v[1] for v in o_horiz["vertices"]), 4.0, places=5)
+        self.assertAlmostEqual(min(v[2] for v in o_horiz["vertices"]), 0.0, places=5)
+        self.assertAlmostEqual(max(v[2] for v in o_horiz["vertices"]), 4.0, places=5)
+        self.assertAlmostEqual(min(v[2] for v in o_arc["vertices"]), 0.0, places=5)
+        self.assertAlmostEqual(max(v[2] for v in o_arc["vertices"]), 2.0, places=5)
+
     def test_resolve_report_layout_preserves_vcx_and_validates_strictly(self) -> None:
         vc_txt = "\n".join([
             "PVObject_=pvVCalcul",

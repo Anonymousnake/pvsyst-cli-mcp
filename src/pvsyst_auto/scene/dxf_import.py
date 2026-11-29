@@ -1,7 +1,6 @@
 """Pure-stdlib ASCII .dxf parser extracting site polygon, exclusion zones, 3D obstacles, and terrain."""
 from __future__ import annotations
 
-from collections.abc import Callable
 import math
 import re
 from pathlib import Path
@@ -9,6 +8,21 @@ from typing import Any
 
 from pvsyst_auto.project.paths import workspace_file
 from pvsyst_auto.scene.author import MAX_OBSTACLES, obstacle_profiles
+from pvsyst_auto.scene.dxf_geometry import (
+    _apply_mat,
+    _discretize_arc,
+    _discretize_bulge_chain,
+    _discretize_circle,
+    _discretize_ellipse,
+    _discretize_spline,
+    _extrude_3d_prism,
+    _insert_matrix,
+    _mat_identity,
+    _mat_mul,
+    _ocs_matrix,
+    _simplify_closed_polygon,
+    _stitch_open_loops,
+)
 from pvsyst_auto.scene.exclusions import MAX_EXCLUSION_ZONES, is_self_intersecting_polygon, polygon_area, round_closed_polygon, validate_exclusion_zones
 from pvsyst_auto.scene.reader import validate_site_polygon
 from pvsyst_auto.validation import finite_number as _finite
@@ -70,70 +84,6 @@ def downsample_xyz_points(points: list[tuple[float, float, float]], limit: int =
     return [[round(x, 4), round(y, 4), round(z, 4)] for x, y, z in deduped]
 
 
-def _douglas_peucker_2d(pts: list[tuple[float, float]], eps: float) -> list[tuple[float, float]]:
-    if len(pts) <= 2:
-        return pts
-    ax, ay = pts[0]
-    bx, by = pts[-1]
-    dx, dy = bx - ax, by - ay
-    seg_len = math.hypot(dx, dy)
-    max_d, idx = -1.0, 0
-    for i in range(1, len(pts) - 1):
-        px, py = pts[i]
-        d = abs((px - ax) * dy - (py - ay) * dx) / seg_len if seg_len > 1e-12 else math.hypot(px - ax, py - ay)
-        if d > max_d:
-            max_d, idx = d, i
-    if max_d > eps:
-        return _douglas_peucker_2d(pts[:idx + 1], eps)[:-1] + _douglas_peucker_2d(pts[idx:], eps)
-    return [pts[0], pts[-1]]
-
-
-def _simplify_closed_polygon(pts: list[tuple[float, float]], max_verts: int = 64) -> tuple[list[tuple[float, float]], bool]:
-    clean: list[tuple[float, float]] = []
-    for x, y in pts:
-        if not clean or math.hypot(x - clean[-1][0], y - clean[-1][1]) > 1e-6:
-            clean.append((x, y))
-    if len(clean) > 3 and math.hypot(clean[0][0] - clean[-1][0], clean[0][1] - clean[-1][1]) <= 1e-6:
-        clean.pop()
-    if len(clean) <= max_verts:
-        return clean, False
-    span = max(max(p[0] for p in clean) - min(p[0] for p in clean), max(p[1] for p in clean) - min(p[1] for p in clean), 1.0)
-    lo, hi, closed, best = 0.0, span * 0.2, clean + [clean[0]], clean
-    for _ in range(28):
-        mid = 0.5 * (lo + hi)
-        simp = _douglas_peucker_2d(closed, mid)[:-1]
-        if len(simp) <= max_verts:
-            best, hi = simp, mid
-        else:
-            lo = mid
-    if len(best) > max_verts:
-        step = len(best) / max_verts
-        best = [best[int(i * step)] for i in range(max_verts)]
-    return best, True
-
-
-def _extrude_polygon_prism(poly: list[tuple[float, float]], z0: float, z1: float) -> tuple[list[list[float]], list[list[int]]] | None:
-    pts_2d = round_closed_polygon(poly, 5)
-    n = len(pts_2d)
-    if n < 3 or round(z1, 5) <= round(z0, 5):
-        return None
-    area2 = sum(pts_2d[i][0] * pts_2d[(i + 1) % n][1] - pts_2d[(i + 1) % n][0] * pts_2d[i][1] for i in range(n))
-    pts = list(reversed(pts_2d)) if area2 < 0.0 else list(pts_2d)
-    rz0, rz1 = round(z0, 5), round(z1, 5)
-    verts = [[x, y, rz0] for x, y in pts] + [[x, y, rz1] for x, y in pts]
-    faces: list[list[int]] = []
-    for i in range(1, n - 1):
-        ax, ay = pts[0]
-        bx, by = pts[i]
-        cx, cy = pts[i + 1]
-        if abs((bx - ax) * (cy - ay) - (by - ay) * (cx - ax)) > 1e-8:
-            faces.extend(([0, i + 1, i], [n, n + i, n + i + 1]))
-    for i in range(n):
-        j = (i + 1) % n
-        faces.extend(([i, j, n + j], [i, n + j, n + i]))
-    return (verts, faces) if faces else None
-
-
 def normalize_dxf_layers(dxf_layers: dict[str, Any] | None) -> dict[str, set[str]]:
     """Validate and case-fold optional DXF layer role mapping."""
     if dxf_layers is None:
@@ -179,285 +129,6 @@ def _classify_layer(layer: str, role_map: dict[str, set[str]]) -> str | None:
         if role not in role_map and pattern.search(layer):
             return role
     return None
-
-
-def _mat_identity() -> tuple[tuple[float, float, float, float], ...]:
-    return ((1.0, 0.0, 0.0, 0.0), (0.0, 1.0, 0.0, 0.0), (0.0, 0.0, 1.0, 0.0))
-
-
-def _mat_mul(
-    a: tuple[tuple[float, float, float, float], ...],
-    b: tuple[tuple[float, float, float, float], ...],
-) -> tuple[tuple[float, float, float, float], ...]:
-    return tuple(
-        tuple(sum(a[i][k] * b[k][j] for k in range(3)) + (a[i][3] if j == 3 else 0.0) for j in range(4))
-        for i in range(3)
-    )
-
-
-def _ocs_matrix(nx: float, ny: float, nz: float) -> tuple[tuple[float, float, float, float], ...]:
-    n_len = math.sqrt(nx * nx + ny * ny + nz * nz)
-    if n_len <= 1e-9:
-        return _mat_identity()
-    nx, ny, nz = nx / n_len, ny / n_len, nz / n_len
-    ax, ay, az = (nz, 0.0, -nx) if (abs(nx) < 1.0 / 64.0 and abs(ny) < 1.0 / 64.0) else (-ny, nx, 0.0)
-    a_len = math.sqrt(ax * ax + ay * ay + az * az)
-    ax, ay, az = ax / a_len, ay / a_len, az / a_len
-    bx, by, bz = ny * az - nz * ay, nz * ax - nx * az, nx * ay - ny * ax
-    return ((ax, bx, nx, 0.0), (ay, by, ny, 0.0), (az, bz, nz, 0.0))
-
-
-def _insert_matrix(
-    base: tuple[float, float, float], pos: tuple[float, float, float], scale: tuple[float, float, float], rot_deg: float,
-) -> tuple[tuple[float, float, float, float], ...]:
-    rad = math.radians(rot_deg)
-    c, s = math.cos(rad), math.sin(rad)
-    sx, sy, sz = scale
-    bx, by, bz = base
-    px, py, pz = pos
-    r00, r01, r10, r11 = c * sx, -s * sy, s * sx, c * sy
-    return ((r00, r01, 0.0, px - (r00 * bx + r01 * by)), (r10, r11, 0.0, py - (r10 * bx + r11 * by)), (0.0, 0.0, sz, pz - sz * bz))
-
-
-def _apply_mat(m: tuple[tuple[float, float, float, float], ...], pt: tuple[float, float, float]) -> tuple[float, float, float]:
-    return (
-        m[0][0] * pt[0] + m[0][1] * pt[1] + m[0][2] * pt[2] + m[0][3],
-        m[1][0] * pt[0] + m[1][1] * pt[1] + m[1][2] * pt[2] + m[1][3],
-        m[2][0] * pt[0] + m[2][1] * pt[1] + m[2][2] * pt[2] + m[2][3],
-    )
-
-
-def _discretize_bulge_chain(
-    verts: list[tuple[float, float, float, float]], closed: bool, charge_fn: Callable[[int], None] | None = None, *, precharged: bool = False,
-) -> list[tuple[float, float, float]]:
-    """Tessellate (x, y, z, bulge) vertices into 3D polyline vertices."""
-    n = len(verts)
-    if charge_fn is not None and not precharged: charge_fn(n)
-    if n == 0: return []
-    if not closed and n == 1: return [(verts[0][0], verts[0][1], verts[0][2])]
-    out: list[tuple[float, float, float]] = []
-    for i in range(n if closed else n - 1):
-        x1, y1, z1, bulge = verts[i]
-        x2, y2, z2, _ = verts[(i + 1) % n]
-        out.append((x1, y1, z1))
-        if abs(bulge) > 1e-9:
-            dx, dy = x2 - x1, y2 - y1
-            if math.hypot(dx, dy) > 1e-12:
-                k = 0.25 * (1.0 - bulge * bulge) / bulge
-                cx, cy = 0.5 * (x1 + x2) - k * dy, 0.5 * (y1 + y2) + k * dx
-                r, a1, theta = math.hypot(x1 - cx, y1 - cy), math.atan2(y1 - cy, x1 - cx), 4.0 * math.atan(bulge)
-                n_arc = max(2, min(64, int(math.ceil(abs(theta) / math.radians(10.0)))))
-                if charge_fn is not None: charge_fn(n_arc - 1)
-                for j in range(1, n_arc):
-                    frac = j / n_arc
-                    ang = a1 + theta * frac
-                    out.append((cx + r * math.cos(ang), cy + r * math.sin(ang), z1 + (z2 - z1) * frac))
-    if not closed: out.append((verts[-1][0], verts[-1][1], verts[-1][2]))
-    return out
-
-
-def _discretize_circle(cx: float, cy: float, cz: float, r: float, n_seg: int = 32) -> list[tuple[float, float, float]]:
-    if r <= 1e-9:
-        return []
-    return [(cx + r * math.cos(2.0 * math.pi * i / n_seg), cy + r * math.sin(2.0 * math.pi * i / n_seg), cz) for i in range(n_seg)]
-
-
-def _discretize_arc(cx: float, cy: float, cz: float, r: float, start_deg: float, end_deg: float) -> tuple[list[tuple[float, float, float]], bool]:
-    if r <= 1e-9:
-        return [], False
-    sweep = (end_deg - start_deg) % 360.0
-    full = sweep <= 1e-9
-    sweep = 360.0 if full else sweep
-    n_seg = max(4, min(64, int(math.ceil(sweep / 10.0))))
-    pts = [
-        (cx + r * math.cos(math.radians(start_deg + sweep * j / n_seg)), cy + r * math.sin(math.radians(start_deg + sweep * j / n_seg)), cz)
-        for j in range(n_seg if full else n_seg + 1)
-    ]
-    return pts, full
-
-
-def _discretize_ellipse(ent: dict[str, Any]) -> tuple[list[tuple[float, float, float]], bool]:
-    cx, cy, cz = ent["cx"], ent["cy"], ent["cz"]
-    mx, my, mz = ent["mx"], ent["my"], ent["mz"]
-    ratio, start_rad, end_rad = ent["ratio"], ent["start"], ent["end"]
-    nx, ny, nz = ent["nx"], ent["ny"], ent["nz"]
-    a = math.sqrt(mx * mx + my * my + mz * mz)
-    if a <= 1e-9 or ratio <= 1e-9:
-        return [], False
-    n_len = math.sqrt(nx * nx + ny * ny + nz * nz)
-    if n_len <= 1e-9:
-        nx, ny, nz = 0.0, 0.0, 1.0
-    else:
-        nx, ny, nz = nx / n_len, ny / n_len, nz / n_len
-    ux, uy, uz = mx / a, my / a, mz / a
-    vx, vy, vz = ny * uz - nz * uy, nz * ux - nx * uz, nx * uy - ny * ux
-    v_len = math.sqrt(vx * vx + vy * vy + vz * vz)
-    if v_len <= 1e-9:
-        return [], False
-    b = a * ratio
-    bx, by, bz = b * vx / v_len, b * vy / v_len, b * vz / v_len
-    tau = 2.0 * math.pi
-    raw_diff = end_rad - start_rad
-    if abs(raw_diff) >= tau - 1e-4:
-        full, sweep = True, tau
-    else:
-        sweep = raw_diff % tau
-        if sweep <= 1e-6:
-            return [], False
-        full = sweep >= tau - 1e-4
-        if full:
-            sweep = tau
-    n_seg = max(8, min(64, int(math.ceil(sweep / math.radians(10.0)))))
-    pts = [(cx + math.cos(t) * mx + math.sin(t) * bx, cy + math.cos(t) * my + math.sin(t) * by, cz + math.cos(t) * mz + math.sin(t) * bz)
-           for t in (start_rad + sweep * j / n_seg for j in range(n_seg if full else n_seg + 1))]
-    return pts, full
-
-
-def _de_boor(u: float, knots: list[float], ctrl: list[tuple[float, float, float]], weights: list[float], p: int) -> tuple[float, float, float]:
-    n = len(ctrl)
-    u_min, u_max = knots[p], knots[n]
-    if u <= u_min:
-        u = u_min
-    elif u >= u_max:
-        if knots[n] == knots[n + p]:
-            return ctrl[-1]
-        u = u_max
-    for idx in range(p, n):
-        if knots[idx] <= u < knots[idx + 1]:
-            k = idx
-            break
-    else:
-        k = n - 1
-        while k > p and knots[k] >= knots[k + 1]:
-            k -= 1
-    d = [[ctrl[j][0] * weights[j], ctrl[j][1] * weights[j], ctrl[j][2] * weights[j], weights[j]] for j in range(k - p, k + 1)]
-    for r in range(1, p + 1):
-        for j in range(p, r - 1, -1):
-            i = k - p + j
-            denom = knots[i + p - r + 1] - knots[i]
-            alpha = (u - knots[i]) / denom if denom > 1e-12 else 0.0
-            one_minus = 1.0 - alpha
-            for ax in range(4):
-                d[j][ax] = one_minus * d[j - 1][ax] + alpha * d[j][ax]
-    w = d[p][3] if abs(d[p][3]) > 1e-12 else 1.0
-    return (d[p][0] / w, d[p][1] / w, d[p][2] / w)
-
-
-def _catmull_rom_fit(fit: list[tuple[float, float, float]], closed: bool) -> tuple[list[tuple[float, float, float]], bool]:
-    pts = list(fit)
-    if len(pts) >= 3 and math.dist(pts[0], pts[-1]) <= 1e-5:
-        closed = True
-        pts.pop()
-    if len(pts) < 2 or len(pts) == 2:
-        return pts, closed if len(pts) < 2 else False
-    n = len(pts)
-    n_segs = n if closed else n - 1
-    steps = max(2, min(8, 64 // max(1, n_segs)))
-    out: list[tuple[float, float, float]] = []
-
-    def _lerp(a: tuple[float, float, float], b: tuple[float, float, float], ta: float, tb: float, t: float) -> tuple[float, float, float]:
-        w = (t - ta) / (tb - ta)
-        return (a[0] + (b[0] - a[0]) * w, a[1] + (b[1] - a[1]) * w, a[2] + (b[2] - a[2]) * w)
-
-    for i in range(n_segs):
-        if closed:
-            p0, p1, p2, p3 = pts[(i - 1) % n], pts[i], pts[(i + 1) % n], pts[(i + 2) % n]
-        else:
-            p1, p2 = pts[i], pts[i + 1]
-            p0 = pts[i - 1] if i > 0 else (2.0 * p1[0] - p2[0], 2.0 * p1[1] - p2[1], 2.0 * p1[2] - p2[2])
-            p3 = pts[i + 2] if i + 2 < n else (2.0 * p2[0] - p1[0], 2.0 * p2[1] - p1[1], 2.0 * p2[2] - p1[2])
-        t0 = 0.0
-        t1 = t0 + max(math.dist(p0, p1) ** 0.5, 1e-6)
-        t2 = t1 + max(math.dist(p1, p2) ** 0.5, 1e-6)
-        t3 = t2 + max(math.dist(p2, p3) ** 0.5, 1e-6)
-        for s in range(steps):
-            t = t1 + (t2 - t1) * (s / steps)
-            a1, a2, a3 = _lerp(p0, p1, t0, t1, t), _lerp(p1, p2, t1, t2, t), _lerp(p2, p3, t2, t3, t)
-            out.append(_lerp(_lerp(a1, a2, t0, t2, t), _lerp(a2, a3, t1, t3, t), t1, t2, t))
-    if not closed:
-        out.append(pts[-1])
-    return out, closed
-
-
-def _discretize_spline(ent: dict[str, Any]) -> tuple[list[tuple[float, float, float]], bool]:
-    ctrl, fit, knots, weights = ent["ctrl_pts"], ent["fit_pts"], ent["knots"], ent["weights"]
-    closed = bool(ent["flag"] & 1)
-    degree = max(1, min(int(ent.get("degree", 3)), 5))
-    if len(ctrl) >= 2:
-        p = min(degree, len(ctrl) - 1)
-        valid_knots = (
-            len(knots) == len(ctrl) + p + 1
-            and all(knots[i] <= knots[i + 1] + 1e-12 for i in range(len(knots) - 1))
-            and knots[len(ctrl)] > knots[p] + 1e-12
-        )
-        if valid_knots:
-            w_ctrl, w_knots = list(ctrl), list(knots)
-            w_weights = list(weights) if len(weights) == len(ctrl) else [1.0] * len(ctrl)
-        elif closed and len(ctrl) >= 3 and math.dist(ctrl[0], ctrl[-1]) > 1e-7:
-            w_ctrl = list(ctrl) + list(ctrl[:p])
-            w_weights = (list(weights) + list(weights[:p])) if len(weights) == len(ctrl) else [1.0] * len(w_ctrl)
-            w_knots = [float(i) for i in range(len(w_ctrl) + p + 1)]
-        else:
-            w_ctrl = list(ctrl)
-            w_weights = list(weights) if len(weights) == len(ctrl) else [1.0] * len(ctrl)
-            spans = max(1, len(w_ctrl) - p)
-            w_knots = [0.0] * (p + 1) + [float(i) for i in range(1, spans)] + [float(spans)] * (p + 1)
-        u0, u1 = w_knots[p], w_knots[len(w_ctrl)]
-        m = max(16, min(64, len(w_ctrl) * 8))
-        pts = [_de_boor(u0 + (u1 - u0) * (i / m), w_knots, w_ctrl, w_weights, p) for i in range(m if closed else m + 1)]
-        is_closed = closed or (len(pts) >= 4 and math.dist(pts[0], pts[-1]) <= 1e-4)
-        if is_closed and len(pts) >= 4 and math.dist(pts[0], pts[-1]) <= 1e-5:
-            pts.pop()
-        return pts, is_closed
-    if len(fit) >= 2:
-        if len(fit) == 2 or degree <= 1:
-            return list(fit), closed or math.dist(fit[0], fit[-1]) <= 1e-4
-        return _catmull_rom_fit(fit, closed)
-    return [], False
-
-
-def _stitch_open_loops(chains: list[list[tuple[float, float]]], tol: float = 1e-3) -> list[list[tuple[float, float]]]:
-    """Stitch connected open 2D polylines endpoint-to-endpoint into closed polygons."""
-    pool = [list(c) for c in chains if len(c) >= 2]
-    if not pool:
-        return []
-    used, cell = [False] * len(pool), max(tol * 4.0, 1e-3)
-    buckets: dict[tuple[int, int], list[tuple[int, bool]]] = {}
-    for idx, ch in enumerate(pool):
-        for pt, at_start in ((ch[0], True), (ch[-1], False)):
-            buckets.setdefault((round(pt[0] / cell), round(pt[1] / cell)), []).append((idx, at_start))
-
-    def _find_match(pt: tuple[float, float]) -> tuple[int, bool] | None:
-        gx, gy = round(pt[0] / cell), round(pt[1] / cell)
-        best: tuple[float, int, bool] | None = None
-        for dx in (-1, 0, 1):
-            for dy in (-1, 0, 1):
-                for idx, at_start in buckets.get((gx + dx, gy + dy), ()):
-                    if not used[idx]:
-                        cand = pool[idx][0] if at_start else pool[idx][-1]
-                        if (d := math.hypot(pt[0] - cand[0], pt[1] - cand[1])) <= tol and (best is None or d < best[0]):
-                            best = (d, idx, at_start)
-        return (best[1], best[2]) if best is not None else None
-
-    closed_polys: list[list[tuple[float, float]]] = []
-    for start_idx in range(len(pool)):
-        if used[start_idx]:
-            continue
-        used[start_idx], cur = True, list(pool[start_idx])
-        while not (len(cur) >= 3 and math.hypot(cur[0][0] - cur[-1][0], cur[0][1] - cur[-1][1]) <= tol):
-            if (hit := _find_match(cur[-1])) is not None:
-                used[hit[0]] = True
-                cur.extend((pool[hit[0]] if hit[1] else list(reversed(pool[hit[0]])))[1:])
-            elif (hit_f := _find_match(cur[0])) is not None:
-                used[hit_f[0]] = True
-                cur = (list(reversed(pool[hit_f[0]])) if hit_f[1] else pool[hit_f[0]])[:-1] + cur
-            else:
-                break
-        if len(cur) >= 4 and math.hypot(cur[0][0] - cur[-1][0], cur[0][1] - cur[-1][1]) <= tol:
-            cur.pop()
-            if len(cur) >= 3:
-                closed_polys.append(cur)
-    return closed_polys
 
 
 def _new_entity(et: str) -> dict[str, Any] | None:
@@ -701,11 +372,11 @@ def _expand_dxf_entities(raw_entities: list[dict[str, Any]], blocks: dict[str, d
 
             entity_counts[t] = entity_counts.get(t, 0) + 1
             m_ent = _mat_mul(mat, _ocs_matrix(ent.get("nx", 0.0), ent.get("ny", 0.0), ent.get("nz", 1.0))) if ("nx" in ent or "ny" in ent or "nz" in ent) else mat
-            z_scale = m_ent[2][2]
+            ext_v = lambda m, tk: (m[0][2] * tk, m[1][2] * tk, m[2][2] * tk)
             if t == "LWPOLYLINE":
                 _charge_verts(len(ent["pts"]))
                 local = _discretize_bulge_chain([(p[0], p[1], ent["z0"], p[2]) for p in ent["pts"]], ent["closed"], _charge_verts, precharged=True)
-                expanded.append({"type": "CURVE", "layer": layer, "closed": ent["closed"], "thick": ent["thick"] * z_scale, "pts": [_apply_mat(m_ent, p) for p in local]})
+                expanded.append({"type": "CURVE", "layer": layer, "closed": ent["closed"], "ext": ext_v(m_ent, ent["thick"]), "pts": [_apply_mat(m_ent, p) for p in local]})
             elif t == "POLYLINE":
                 vlist = ent["vertices"]
                 if ent["flag"] & 64:
@@ -716,17 +387,17 @@ def _expand_dxf_entities(raw_entities: list[dict[str, Any]], blocks: dict[str, d
                     m_poly = mat if is_3d_poly else m_ent
                     _charge_verts(len(vlist))
                     local = _discretize_bulge_chain([(v["x"], v["y"], v["z"] if is_3d_poly else ent["z0"], v.get("bulge", 0.0)) for v in vlist], closed, _charge_verts, precharged=True)
-                    expanded.append({"type": "CURVE", "layer": layer, "closed": closed, "thick": ent["thick"] * m_poly[2][2], "pts": [_apply_mat(m_poly, p) for p in local]})
+                    expanded.append({"type": "CURVE", "layer": layer, "closed": closed, "ext": ext_v(m_poly, ent["thick"]), "pts": [_apply_mat(m_poly, p) for p in local]})
             elif t in ("CIRCLE", "ARC", "ELLIPSE", "SPLINE"):
-                if t == "CIRCLE": local, full, tk, mt = _discretize_circle(ent["cx"], ent["cy"], ent["cz"], ent["r"]), True, ent["thick"] * z_scale, m_ent
-                elif t == "ARC": local, full = _discretize_arc(ent["cx"], ent["cy"], ent["cz"], ent["r"], ent["start"], ent["end"]); tk, mt = ent["thick"] * z_scale, m_ent
-                elif t == "ELLIPSE": local, full = _discretize_ellipse(ent); tk, mt = 0.0, mat
-                else: local, full = _discretize_spline(ent); tk, mt = 0.0, mat
+                if t == "CIRCLE": local, full, ex_v, mt = _discretize_circle(ent["cx"], ent["cy"], ent["cz"], ent["r"]), True, ext_v(m_ent, ent["thick"]), m_ent
+                elif t == "ARC": local, full = _discretize_arc(ent["cx"], ent["cy"], ent["cz"], ent["r"], ent["start"], ent["end"]); ex_v, mt = ext_v(m_ent, ent["thick"]), m_ent
+                elif t == "ELLIPSE": local, full = _discretize_ellipse(ent); ex_v, mt = (0.0, 0.0, 0.0), mat
+                else: local, full = _discretize_spline(ent); ex_v, mt = (0.0, 0.0, 0.0), mat
                 _charge_verts(len(local))
-                expanded.append({"type": "CURVE", "layer": layer, "closed": full, "thick": tk, "pts": [_apply_mat(mt, p) for p in local]})
+                expanded.append({"type": "CURVE", "layer": layer, "closed": full, "ext": ex_v, "pts": [_apply_mat(mt, p) for p in local]})
             elif t == "LINE":
                 _charge_verts(2)
-                expanded.append({"type": "CURVE", "layer": layer, "closed": False, "thick": 0.0, "pts": [_apply_mat(mat, (ent["x1"], ent["y1"], ent["z1"])), _apply_mat(mat, (ent["x2"], ent["y2"], ent["z2"]))]})
+                expanded.append({"type": "CURVE", "layer": layer, "closed": False, "ext": (0.0, 0.0, 0.0), "pts": [_apply_mat(mat, (ent["x1"], ent["y1"], ent["z1"])), _apply_mat(mat, (ent["x2"], ent["y2"], ent["z2"]))]})
             elif t == "3DFACE":
                 _charge_verts(4)
                 c = ent["coords"]
@@ -754,7 +425,7 @@ def parse_ascii_dxf(workspace: Path, dxf_name: str, *, dxf_layers: dict[str, Any
     boundary_polys: list[list[tuple[float, float]]] = []
     fallback_polys: list[list[tuple[float, float]]] = []
     exclusion_polys: list[list[tuple[float, float]]] = []
-    open_chains: dict[tuple[str, str | None], list[list[tuple[float, float]]]] = {}
+    open_chains: dict[tuple[str, str | None], list[tuple[list[tuple[float, float, float]], tuple[float, float, float]]]] = {}
     obstacles: list[dict[str, Any]] = []
     obs_faces_by_layer: dict[str, tuple[list[list[float]], list[list[int]]]] = {}
     seen_face_keys: dict[str, set[tuple[tuple[float, float, float], ...]]] = {}
@@ -777,19 +448,28 @@ def parse_ascii_dxf(workspace: Path, dxf_name: str, *, dxf_layers: dict[str, Any
                     seen.add(key)
                     faces.append(tri)
 
-    def _route_closed(pts2: list[tuple[float, float]], role: str | None, z_base: float, h: float, idx_tag: int) -> None:
+    def _route_closed(pts3: list[tuple[float, float, float]], ext: tuple[float, float, float], role: str | None, idx_tag: int) -> None:
         if role == "obstacles":
             if len(obstacles) < MAX_OBSTACLES:
-                simp, _ = _simplify_closed_polygon(pts2, 48)
-                if len(simp) >= 3 and (prism := _extrude_polygon_prism(simp, z_base, z_base + h)) is not None:
+                if any(abs(c) > 0.0 for c in ext):
+                    prism = _extrude_3d_prism(pts3, ext)
+                else:
+                    zs_p = [p[2] for p in pts3]
+                    zmin, zmax = min(zs_p), max(zs_p)
+                    dz = zmax - zmin
+                    z_base, h = (zmin, dz) if dz > 0.0 else (0.0, zmin) if zmin > 0.0 else (zmin, 0.0) if zmin < 0.0 else (0.0, 4.0)
+                    prism = _extrude_3d_prism([(p[0], p[1], z_base) for p in pts3], (0.0, 0.0, h))
+                if prism is not None:
                     verts, faces = prism
                     oname = f"DXF_Obs_{idx_tag}"
                     while oname.casefold() in used_obs: oname += "_1"
                     used_obs.add(oname.casefold())
                     obstacles.append({"kind": "mesh", "name": oname, "vertices": verts, "triangles": faces})
-        elif role == "exclusions": exclusion_polys.append(pts2)
-        elif role == "boundary": boundary_polys.append(pts2)
-        else: fallback_polys.append(pts2)
+        else:
+            pts2 = [(p[0], p[1]) for p in pts3]
+            if role == "exclusions": exclusion_polys.append(pts2)
+            elif role == "boundary": boundary_polys.append(pts2)
+            else: fallback_polys.append(pts2)
 
     for idx_e, ent in enumerate(entities):
         layer = ent.get("layer", "0")
@@ -801,22 +481,13 @@ def parse_ascii_dxf(workspace: Path, dxf_name: str, *, dxf_layers: dict[str, Any
             if role == "terrain":
                 terrain_pts.extend(pts3)
                 continue
-            pts2 = [(p[0], p[1]) for p in pts3]
-            auto_closed = not ent["closed"] and len(pts2) >= 4 and math.hypot(pts2[0][0] - pts2[-1][0], pts2[0][1] - pts2[-1][1]) <= 1e-4
-            if auto_closed: pts2 = pts2[:-1]
-            closed = ent["closed"] or auto_closed
-            if closed and len(pts2) >= 3:
-                zs_p = [p[2] for p in pts3]
-                zmin, zmax, thick = min(zs_p), max(zs_p), ent["thick"] * scale
-                dz = zmax - zmin
-                if thick > 0.0: z_base, h = zmin, dz + thick
-                elif thick < 0.0: z_base, h = zmin + thick, dz - thick
-                elif dz > 0.0: z_base, h = zmin, dz
-                elif zmin > 0.0: z_base, h = 0.0, zmin
-                elif zmin < 0.0: z_base, h = zmin, 0.0
-                else: z_base, h = 0.0, 4.0
-                _route_closed(pts2, role, z_base, h, idx_e + 1)
-            elif len(pts2) >= 2: open_chains.setdefault((layer.casefold(), role), []).append(pts2)
+            ext = (ent["ext"][0] * scale, ent["ext"][1] * scale, ent["ext"][2] * scale)
+            close_gap = math.dist(pts3[0], pts3[-1]) if role == "obstacles" else math.hypot(pts3[0][0] - pts3[-1][0], pts3[0][1] - pts3[-1][1])
+            auto_closed = not ent["closed"] and len(pts3) >= 4 and close_gap <= 1e-4
+            if auto_closed: pts3 = pts3[:-1]
+            if (ent["closed"] or auto_closed) and len(pts3) >= 3:
+                _route_closed(pts3, ext, role, idx_e + 1)
+            elif len(pts3) >= 2: open_chains.setdefault((layer.casefold(), role), []).append((pts3, ext))
         elif t == "POLYFACE":
             v_pts = [(x * scale, y * scale, z * scale) for x, y, z in ent["pts3"]]
             if role == "terrain": terrain_pts.extend(v_pts)
@@ -835,9 +506,9 @@ def parse_ascii_dxf(workspace: Path, dxf_name: str, *, dxf_layers: dict[str, Any
 
     stitch_tag = len(entities)
     for (_, role), chains in open_chains.items():
-        for stitched in _stitch_open_loops(chains):
+        for stitched_pts3, stitched_ext in _stitch_open_loops(chains, match_3d=(role == "obstacles")):
             stitch_tag += 1
-            _route_closed(stitched, role, 0.0, 4.0, stitch_tag)
+            _route_closed(stitched_pts3, stitched_ext, role, stitch_tag)
 
     for lyr, (verts, faces) in obs_faces_by_layer.items():
         if faces and len(obstacles) < MAX_OBSTACLES:

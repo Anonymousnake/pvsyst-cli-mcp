@@ -445,23 +445,6 @@ def _box_within_bounds(
     return True
 
 
-def _table_within_bounds(
-    tbl: dict[str, Any],
-    *,
-    poly_world: list[tuple[float, float]] | None,
-    setback_m: float,
-    excl_world: list[list[tuple[float, float]]],
-    top_spacing_m: float | None,
-) -> bool:
-    from pvsyst_auto.scene.reader import _rotate
-
-    az_rad = math.radians(float(tbl.get("azimuth_deg", 0.0)))
-    u0, u1, v0, v1 = _table_bounds_box(tbl, az_rad=az_rad, top_spacing_m=top_spacing_m)
-    poly_rot = [_rotate(x, y, az_rad) for x, y in poly_world] if poly_world is not None else None
-    excl_rot = [[_rotate(x, y, az_rad) for x, y in ep] for ep in excl_world]
-    return _box_within_bounds(u0, u1, v0, v1, poly_rot=poly_rot, setback_m=setback_m, excl_rot=excl_rot)
-
-
 def _find_best_permitted_slope(
     tbl: dict[str, Any],
     *,
