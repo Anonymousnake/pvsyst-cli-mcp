@@ -192,7 +192,7 @@ def _infer_inverter_ac_power_kw(lines: list[str], *, components=None) -> tuple[f
     total_ac, sources = 0.0, set()
     ac_by_id: dict[int, float] = {}
     fallback_ratings: dict[int, float] = {}
-    shared_ond_ratings: dict[int, tuple[float, int, float]] = {}
+    shared_ond_ratings: dict[int, tuple[float, int, float, float]] = {}
     for sa in subarrays:
         raw_flags = sa.one("Flags")[1].strip() if "Flags" in sa.fields else ""
         flags_int = int(raw_flags[1:], 16) if re.fullmatch(r"\$[0-9a-fA-F]{1,8}", raw_flags) else 0
@@ -218,7 +218,7 @@ def _infer_inverter_ac_power_kw(lines: list[str], *, components=None) -> tuple[f
                 sub_ac = n_mppt * pnom_mppt
                 sources.add("subarray_independent_mppt")
                 if is_shared and ond_pnom is not None:
-                    shared_ond_ratings[_subarray_int_field(sa, "SubArrayId")] = (ond_pnom, n_mppt, sub_ac)
+                    shared_ond_ratings[_subarray_int_field(sa, "SubArrayId")] = (ond_pnom, n_mppt, sub_ac, pnom_mppt)
         if sub_ac is None:
             n_inv = _subarray_int_field(sa, "NInverter")
             if n_inv > 0 and ond_pnom is not None:
@@ -273,7 +273,13 @@ def _infer_inverter_ac_power_kw(lines: list[str], *, components=None) -> tuple[f
                     ac_sum = sum(shared_ond_ratings[sid][2] for sid in members)
                     exact_group_ac = rating * sum(g["inverters"] for g, ids in zip(groups, memberships) if ids & members)
                     rounded_group_ac = mppt_sum * round(exact_group_ac / mppt_sum, 2) if mppt_sum > 0 else exact_group_ac
-                    if abs(ac_sum - exact_group_ac) <= 1e-6 or abs(ac_sum - rounded_group_ac) <= 1e-6:
+                    unit_round = round(exact_group_ac / mppt_sum, 2) if mppt_sum > 0 else exact_group_ac
+                    matches_uniform_round = (
+                        mppt_sum > 0
+                        and abs(ac_sum - rounded_group_ac) <= 1e-6
+                        and all(abs(shared_ond_ratings[sid][3] - unit_round) <= 1e-6 for sid in members)
+                    )
+                    if abs(ac_sum - exact_group_ac) <= 1e-6 or matches_uniform_round:
                         for sid in members:
                             total_ac -= ac_by_id.pop(sid)
                         total_ac += exact_group_ac

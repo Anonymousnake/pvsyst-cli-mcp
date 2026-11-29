@@ -8,7 +8,7 @@ import math
 import re
 from typing import Any
 
-from pvsyst_auto.components.editor import generator_state, has_object, objects, replace_generator, replace_value
+from pvsyst_auto.components.editor import ASSIGNMENT, generator_state, has_object, objects, replace_generator, replace_value
 from pvsyst_auto.components.store import FIELD
 from pvsyst_auto.native.load import grid_limit_state, horizon_state, p50_state, replace_grid_limit, replace_horizon, replace_p50
 from pvsyst_auto.project.circuit import (
@@ -611,10 +611,15 @@ def update_parameters(store, project: str, variant: str, expected_sha256: str | 
             _, post_system = store._sections(lines)
             if post_system is not None:
                 has_aux_prof = any(
-                    ln.strip().split("=", 1)[0] in ("AuxPower_CThresh", "AuxPower_Pout", "AuxPower_PThresh")
+                    (m := ASSIGNMENT.fullmatch(ln.rstrip("\r\n"))) is not None
+                    and m[2] in ("AuxPower_CThresh", "AuxPower_Pout", "AuxPower_PThresh")
                     for ln in lines[post_system[0]:post_system[1] + 1]
                 )
-                if has_aux_prof and any(ln.strip().startswith("P50_P90=") for ln in lines):
+                has_p50 = any(
+                    (m := ASSIGNMENT.fullmatch(ln.rstrip("\r\n"))) is not None and m[2] == "P50_P90"
+                    for ln in lines
+                )
+                if has_aux_prof and has_p50:
                     raise ValueError("Coupled P50 parameter block with profile auxiliary fields requires separate review")
                 if "p50_p90_updates" in dict.fromkeys(p for p, _, _ in active):
                     if (p50_after := p50_state(lines)).get("mode") is None:

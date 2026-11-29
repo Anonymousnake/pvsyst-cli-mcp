@@ -451,11 +451,18 @@ def _normalize_obstacles_for_plot(raw_obs: Any) -> list[dict[str, Any]]:
     for idx, obs in enumerate(raw_obs):
         if not isinstance(obs, dict):
             raise ValueError(f"layout_preview.obstacles[{idx}] must be an object")
-        if obs.get("kind") == "tree" and "middle_height_m" not in obs:
+        if obs.get("kind") == "tree":
             orig = _as_pt3(obs.get("origin_m"), f"layout_preview.obstacles[{idx}].origin_m")
             top_h = _finite(obs.get("top_height_m"), f"layout_preview.obstacles[{idx}].top_height_m", positive=True)
             crown_d = _finite(obs.get("crown_diameter_m"), f"layout_preview.obstacles[{idx}].crown_diameter_m", positive=True)
-            meshes_or_trees.append({**obs, "origin_m": list(orig), "top_height_m": top_h, "crown_diameter_m": crown_d})
+            base_tree = {**obs, "origin_m": list(orig), "top_height_m": top_h, "crown_diameter_m": crown_d}
+            if "vertices" in obs:
+                validated_mesh = _validate_mesh_dict(base_tree, f"layout_preview.obstacles[{idx}]")
+                meshes_or_trees.append({**base_tree, **validated_mesh})
+            elif "middle_height_m" not in obs:
+                meshes_or_trees.append(base_tree)
+            else:
+                to_author.append(obs)
         elif "vertices" in obs:
             meshes_or_trees.append(_validate_mesh_dict(obs, f"layout_preview.obstacles[{idx}]"))
         else:

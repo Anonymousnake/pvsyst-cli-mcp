@@ -1,10 +1,13 @@
 """Regression tests for GitHub Issue #310."""
 from __future__ import annotations
 
+import re
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+
+from pvsyst_auto.api.projects import OrientationConvertParams, pvsyst_convert_orientation
 
 from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.energy.dc import create_dc_cabling_variant, dc_cabling_state
@@ -366,6 +369,136 @@ class Issue310RegressionsTests(unittest.TestCase):
         )
         self.assertEqual(sh_res["status"], "ready", sh_res["issues"])
         self.assertAlmostEqual(sh_res["transformers"]["inverter_ac_power_kw"], 100.02, places=3)
+
+        # Round-2 Medium #6: shared 100 kW inverter with 30.00 + 30.00 + 39.99 kW (sum=99.99 == 3*33.33) MUST NOT snap to 100.00 kW
+        delib_99 = synthesize_utility_project(
+            self.store, site_name="Geneva_MN90.SIT", met_name="Geneva_MN90_SYN.MET",
+            field_type="Sheds", pan_name="Bifi440.PAN", ond_name="Inv100_3MPPT.OND",
+            n_mod_serie=20, n_string_ch=12, n_inverter=1, n_inv_mppt=3,
+            independent_mppt=True, pnom_ac_in_mppt=30.0, pitch_m=10.0,
+            subarray_allocations=[
+                {"subarray_id": 1, "n_mod_serie": 20, "n_string_ch": 8, "n_inverter": 1, "n_inv_mppt": 2, "power_sharing_inverter_id": 0, "pnom_ac_in_mppt": 30.00},
+                {"subarray_id": 2, "n_mod_serie": 20, "n_string_ch": 4, "n_inverter": 1, "n_inv_mppt": 1, "power_sharing_inverter_id": 0, "pnom_ac_in_mppt": 39.99},
+            ],
+        )
+        self.store.create_project("Delib99.PRJ", delib_99["prj_text"], {"VC0": delib_99["vc0_text"]})
+        delib_res = configure_transformers(
+            self.store, project="Delib99.PRJ", source_variant="VC0", new_variant="VC1",
+            mv={"count": 1, "output_voltage_kv": 35.0, "nominal_power_kva": 85.0, "iron_loss_kw": 1.0, "copper_loss_kw": 2.0},
+            dry_run=True,
+        )
+        self.assertEqual(delib_res["status"], "ready", delib_res["issues"])
+        self.assertAlmostEqual(delib_res["transformers"]["inverter_ac_power_kw"], 99.99, places=3)
+
+    def test_dome_round2_preservation_exact_grid_cabling_and_mcp_schema(self) -> None:
+        base = synthesize_project_and_variant(
+            self.store, site_name="Geneva_MN90.SIT", met_name="Geneva_MN90_SYN.MET",
+            pan_name="Mono440.PAN", ond_name="Inv50_2MPPT.OND",
+            n_mod_serie=20, n_string_ch=12, n_inverter=2, n_inv_mppt=4,
+            independent_mppt=True, pnom_ac_in_mppt=25.0,
+        )
+        self.store.create_project("DomeR2.PRJ", base["prj_text"], {"VC0": base["vc0_text"]})
+        res_base = convert_orientation(
+            self.store, project="DomeR2.PRJ", source_variant="VC0", new_variant="VC1",
+            target_type="dome", params={"tilt_deg": 10.0, "azimuth_deg": 90.0}, dry_run=False,
+        )
+        self.assertEqual(res_base["status"], "created", res_base)
+
+        # High #1: Single-pair custom origin + ModuleOrient + ModSpacing + tree preserved on matching reconversion;
+        # positioned/incompatible scenes rejected cleanly when target angles or geometry cannot retain scene
+        vc1_txt = (self.ws / "Projects" / "DomeR2.VC1").read_text(encoding="utf-8-sig")
+        custom_txt = (
+            vc1_txt.replace("DOrigine=0.000000,0.000000,0.500000", "DOrigine=25.000000,12.000000,3.000000")
+            .replace("ModuleOrient=moPortrait", "ModuleOrient=moLandscape")
+            .replace("ModSpacingX=0.020", "ModSpacingX=0.050")
+            .replace("ListeObjets, list of=2 TShdObject", "ListeObjets, list of=3 TShdObject")
+            .replace(
+                "    End of ListeObjets",
+                "      PVObject_3=pvShdElemObject\n        Comment=Oak\n        NoObjCreated=3\n"
+                "        DOrigine=5.000,5.000,0.000\n        ObjetElemType=oeTree\n      End of PVObject pvShdElemObject\n    End of ListeObjets",
+            )
+        )
+        (self.ws / "Projects" / "DomeR2.VC2").write_text(custom_txt, encoding="utf-8-sig")
+        kept = convert_orientation(
+            self.store, project="DomeR2.PRJ", source_variant="VC2", new_variant="VC3",
+            target_type="dome", params={"tilt_deg": 10.0, "azimuth_deg": 90.0}, dry_run=False,
+        )
+        self.assertEqual(kept["status"], "created", kept)
+        vc3_txt = (self.ws / "Projects" / "DomeR2.VC3").read_text(encoding="utf-8-sig")
+        self.assertIn("DOrigine=25.000000,12.000000,3.000000", vc3_txt)
+        self.assertIn("ModuleOrient=moLandscape", vc3_txt)
+        self.assertIn("ModSpacingX=0.050", vc3_txt)
+        self.assertIn("PVObject_3=pvShdElemObject", vc3_txt)
+
+        # Reject angle change when custom origin + obstacle cannot be retained; reject malformed pair / multi-pair az mismatch
+        self.assertEqual(convert_orientation(self.store, project="DomeR2.PRJ", source_variant="VC2", new_variant="VCA", target_type="dome", params={"tilt_deg": 15.0, "azimuth_deg": 90.0}, dry_run=False)["status"], "blocked")
+        bad_pair = re.sub(r"(PVObject_2=pvShdArrayDome.*?)NoOrient=2", r"\1NoOrient=1", vc1_txt, flags=re.S)
+        (self.ws / "Projects" / "DomeR2.VC4").write_text(bad_pair, encoding="utf-8-sig")
+        self.assertEqual(convert_orientation(self.store, project="DomeR2.PRJ", source_variant="VC4", new_variant="VCB", target_type="dome", params={"tilt_deg": 10.0, "azimuth_deg": 90.0}, dry_run=False)["status"], "blocked")
+        # Multi-pair dome where later pair has mismatched DAzimut=12° MUST block on azimuth=90° conversion
+        pair1_re = re.search(r"([ \t]*PVObject_1=pvShdArrayDome.*?End of PVObject pvShdArrayDome\r?\n[ \t]*PVObject_2=pvShdArrayDome.*?End of PVObject pvShdArrayDome\r?\n)", vc1_txt, re.S)
+        self.assertIsNotNone(pair1_re)
+        p2_blk = pair1_re.group(1).replace("NElemChamps=6", "NElemChamps=3")
+        p2_mis = p2_blk.replace("PVObject_1", "PVObject_3").replace("NoObjCreated=1", "NoObjCreated=3").replace("NoPairField=2", "NoPairField=4").replace("PVObject_2", "PVObject_4").replace("NoObjCreated=2", "NoObjCreated=4").replace("NoPairField=1", "NoPairField=3").replace("DAzimut=90.000000", "DAzimut=12.000000")
+        multi_mis = vc1_txt.replace("ListeObjets, list of=2 TShdObject", "ListeObjets, list of=4 TShdObject").replace(pair1_re.group(1), p2_blk + p2_mis, 1)
+        (self.ws / "Projects" / "DomeR2.VCG").write_text(multi_mis, encoding="utf-8-sig")
+        self.assertEqual(convert_orientation(self.store, project="DomeR2.PRJ", source_variant="VCG", new_variant="VCH", target_type="dome", params={"tilt_deg": 10.0, "azimuth_deg": 90.0}, dry_run=False)["status"], "blocked")
+
+        # High #2 & Low #1: Inexact grid (shed_count=7 or shed_count=1,cols=1) blocked; module_columns=4 alone honored; MCP schema bounds
+        self.assertEqual(convert_orientation(self.store, project="DomeR2.PRJ", source_variant="VC0", new_variant="VCC", target_type="dome", params={"tilt_deg": 10.0, "azimuth_deg": 90.0, "shed_count": 7}, dry_run=False)["status"], "blocked")
+        self.assertEqual(convert_orientation(self.store, project="DomeR2.PRJ", source_variant="VC0", new_variant="VCD", target_type="dome", params={"tilt_deg": 10.0, "azimuth_deg": 90.0, "shed_count": 1, "module_columns": 1}, dry_run=False)["status"], "blocked")
+        ok_cols = convert_orientation(self.store, project="DomeR2.PRJ", source_variant="VC0", new_variant="VC5", target_type="dome", params={"tilt_deg": 10.0, "azimuth_deg": 90.0, "module_columns": 4}, dry_run=False)
+        self.assertEqual(ok_cols["status"], "created", ok_cols)
+        vc5_txt = (self.ws / "Projects" / "DomeR2.VC5").read_text(encoding="utf-8-sig")
+        self.assertIn("NElemChamps=30", vc5_txt)
+        self.assertIn("NModInWidth=4", vc5_txt)
+
+        # Dual-subarray mismatched PANs blocked, explicit MCP geometry dims succeed
+        (self.ws / "ComposPV" / "PVmodules" / "Wide440.PAN").write_text(UTILITY_MONO_PAN.replace("LargApp=1.032", "LargApp=1.200").replace("LongApp=1.996", "LongApp=2.300"), encoding="utf-8")
+        dual_diff = synthesize_project_and_variant(
+            self.store, site_name="Geneva_MN90.SIT", met_name="Geneva_MN90_SYN.MET",
+            pan_name="Mono440.PAN", ond_name="Inv50_1MPPT.OND",
+            orientations=[{"id": 1, "field_type": "FixedPlane", "tilt_deg": 20.0, "azimuth_deg": 0.0}],
+            subarrays=[
+                {"subarray_id": 1, "orientation_id": 1, "pan_name": "Mono440.PAN", "n_mod_serie": 20, "n_string_ch": 4, "n_inverter": 1, "n_inv_mppt": 1, "independent_mppt": False, "pnom_ac_in_mppt": 50.0},
+                {"subarray_id": 2, "orientation_id": 1, "pan_name": "Wide440.PAN", "n_mod_serie": 20, "n_string_ch": 4, "n_inverter": 1, "n_inv_mppt": 1, "independent_mppt": False, "pnom_ac_in_mppt": 50.0},
+            ],
+        )
+        self.store.create_project("DualDiff.PRJ", dual_diff["prj_text"], {"VC0": dual_diff["vc0_text"]})
+        self.assertEqual(convert_orientation(self.store, project="DualDiff.PRJ", source_variant="VC0", new_variant="VCE", target_type="dome", params={"tilt_deg": 10.0, "azimuth_deg": 90.0}, dry_run=False)["status"], "blocked")
+        with patch("pvsyst_auto.api.projects.variant_store", return_value=self.store):
+            mcp_res = pvsyst_convert_orientation(
+                "DualDiff.PRJ", "VC0", "VC1", target_type="dome",
+                params=OrientationConvertParams(tilt_deg=10.0, azimuth_deg=90.0, module_width_m=1.0, module_length_m=2.0, module_columns=10),
+                dry_run=False,
+            )
+        self.assertEqual(mcp_res["status"], "created", mcp_res)
+
+        # Medium #1: 20 blank lines before root Flags still updates root shading bit ($1)
+        vc0_txt = (self.ws / "Projects" / "DomeR2.VC0").read_text(encoding="utf-8-sig")
+        spaced_root = vc0_txt.replace("  Flags=$", ("\n" * 20) + "  Flags=$", 1)
+        (self.ws / "Projects" / "DomeR2.VC6").write_text(spaced_root, encoding="utf-8-sig")
+        res_rflags = convert_orientation(
+            self.store, project="DomeR2.PRJ", source_variant="VC6", new_variant="VC7",
+            target_type="dome", params={"tilt_deg": 10.0, "azimuth_deg": 90.0}, dry_run=False,
+        )
+        self.assertEqual(res_rflags["status"], "created", res_rflags)
+        _, vc7_lines = self.store._text((self.ws / "Projects" / "DomeR2.VC7").read_bytes())
+        from pvsyst_auto.components.editor import root_block
+        r_fl = root_block(vc7_lines).one("Flags")[1]
+        self.assertTrue(int(r_fl[1:], 16) & 0x1, r_fl)
+
+        # Medium #2: Spaced native leaf fields (SubArrayId = 1, NElements = ..., Resistance = 12 mΩ) collapse cleanly without duplicate keys
+        dc_res = create_dc_cabling_variant(self.store, project="DomeR2.PRJ", source_variant="VC0", new_variant="VC8", dc={"mode": "resistance", "value": 12.0}, dry_run=False)
+        self.assertEqual(dc_res["status"], "created", dc_res)
+        vc8_txt = (self.ws / "Projects" / "DomeR2.VC8").read_text(encoding="utf-8-sig")
+        vc8_spaced = re.sub(r"SubArrayId=1", "SubArrayId = 1", vc8_txt).replace("NElements=3", "NElements = 3").replace("NElements=2", "NElements = 2")
+        (self.ws / "Projects" / "DomeR2.VC9").write_text(vc8_spaced, encoding="utf-8-sig")
+        spaced_conv = convert_orientation(self.store, project="DomeR2.PRJ", source_variant="VC9", new_variant="VCF", target_type="dome", params={"tilt_deg": 10.0, "azimuth_deg": 90.0}, dry_run=False)
+        self.assertEqual(spaced_conv["status"], "created", spaced_conv)
+        self.assertIs(self.store.validate_structure("DomeR2.PRJ", "VCF")["valid"], True)
+        _, vcf_lines = self.store._text((self.ws / "Projects" / "DomeR2.VCF").read_bytes())
+        self.assertEqual(dc_cabling_state(vcf_lines)["circuit_resistance_mohm"], "12")
 
 
 if __name__ == "__main__":

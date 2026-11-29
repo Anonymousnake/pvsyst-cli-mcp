@@ -158,7 +158,13 @@ def review_project_inputs(store, *, project, variant, preparation_manifest_name)
                         saved = str(int(declared))
                     else:
                         saved = format(float(declared), ".3f")
-                    same = actual is not None and (_number(actual) == _number(saved) if integer else _within_saved_precision(actual, declared))
+                    if actual is None:
+                        same = False
+                    else:
+                        try:
+                            same = (_number(actual) == _number(saved) if integer else _within_saved_precision(actual, declared))
+                        except ValueError:
+                            same = False
                 result["comparisons"].append({"field": field, "owner": owner, "unit": unit, "declared": expected, "expected_saved": saved,
                                               "actual_saved": actual, "status": "missing" if actual is None else "matches" if same else "differs"})
 
@@ -186,7 +192,11 @@ def review_project_inputs(store, *, project, variant, preparation_manifest_name)
                     compare(field, plan[key], array["values"].get(field), f"subarray:{array['id']}", "count", integer=True)
             else:
                 nms_vals = {s["values"].get("NModSerie") for s in subarrays}
-                compare("NModSerie", plan["series_modules"], array["values"].get("NModSerie") if len(nms_vals) == 1 else "mixed", "subarrays", "count", integer=True)
+                if len(nms_vals) == 1:
+                    compare("NModSerie", plan["series_modules"], array["values"].get("NModSerie"), "subarrays", "count", integer=True)
+                else:
+                    for sub in subarrays:
+                        compare("NModSerie", plan["series_modules"], sub["values"].get("NModSerie"), f"subarray:{sub['id']}", "count", integer=True)
                 str_vals = [s["values"].get("NStringCh") for s in subarrays]
                 total_strings = str(sum(int(v) for v in str_vals)) if all(isinstance(v, str) and v.isdigit() for v in str_vals) else None
                 compare("NStringCh", plan["string_count"], total_strings, "subarrays", "count", integer=True)

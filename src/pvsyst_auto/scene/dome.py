@@ -362,3 +362,71 @@ def resolve_dome_subarrays(
         "comment": "Dome Mixed Array", "n_string_ch": n_string_ch, "n_inverter": n_inverter,
         "n_inv_mppt": 1, "independent_mppt": False, "power_sharing_inverter_id": -1, "pnom_ac_in_mppt": pnom_ac,
     }], "mixed"
+
+
+def validate_dome_shading_scene(shd_objs: list, *, face_mods: int, meta: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
+    """Validate reciprocal pairing, orientation IDs, geometry, and module totals for pvShdArrayDome pairs."""
+    _blk = lambda blk, k, default="": blk.one(k)[1] if k in blk.fields else default
+    _flt = lambda blk, k, default=None: _finite(float(_blk(blk, k)) if default is None else float(_blk(blk, k, default)), k)
+    def _pt3(raw: str) -> tuple[float, float, float]:
+        parts = raw.split(",")
+        if len(parts) < 3:
+            raise ValueError(f"Invalid DOrigine: {raw!r}")
+        return _finite(float(parts[0].strip()), "DOrigine"), _finite(float(parts[1].strip()), "DOrigine"), _finite(float(parts[2].strip()), "DOrigine")
+
+    by_id: dict[int, Any] = {}
+    for blk in shd_objs:
+        raw_id = _blk(blk, "NoObjCreated")
+        if not raw_id.isdigit() or int(raw_id) < 1 or int(raw_id) in by_id:
+            raise ValueError(f"Invalid or duplicate 3D shading NoObjCreated: {raw_id!r}")
+        by_id[int(raw_id)] = blk
+    dome_shds = [b for b in shd_objs if b.object_type == "pvShdArrayDome"]
+    if len(dome_shds) < 2 or len(dome_shds) % 2 != 0:
+        raise ValueError("Existing pvShdArrayDome shading scene must consist of paired front/back dome objects")
+    dome_by_id = {int(_blk(b, "NoObjCreated")): b for b in dome_shds}
+    seen_pairs, pairs = set(), []
+    geom_spec = (("tilt", "DInclin", None), ("base_slope", "BaseSlope", "0"), ("azim", "DAzimut", None),
+                 ("top_gap", "TopSpacing", "0"), ("long_shed", "LongShed", None), ("larg_shed", "LargShed", None),
+                 ("pitch_ns", "PitchNS", "0"), ("sx", "ModSpacingX", "0.02"), ("sy", "ModSpacingY", "0.02"))
+    for b in dome_shds:
+        oid, pid_raw = int(_blk(b, "NoObjCreated")), _blk(b, "NoPairField")
+        if not pid_raw.isdigit() or int(pid_raw) not in dome_by_id or int(pid_raw) == oid:
+            raise ValueError(f"pvShdArrayDome PVObject_{oid} has invalid NoPairField={pid_raw!r}")
+        pid = int(pid_raw)
+        partner = dome_by_id[pid]
+        if _blk(partner, "NoPairField") != str(oid):
+            raise ValueError(f"pvShdArrayDome PVObject_{oid} and PVObject_{pid} are not reciprocally paired")
+        if (pair_key := (min(oid, pid), max(oid, pid))) in seen_pairs:
+            continue
+        seen_pairs.add(pair_key)
+        m1, m2 = _blk(b, "IsMainField"), _blk(partner, "IsMainField")
+        if {m1, m2} != {"True", "False"}:
+            raise ValueError(f"pvShdArrayDome pair {pair_key} must have one IsMainField=True and one IsMainField=False")
+        front, back = (b, partner) if m1 == "True" else (partner, b)
+        if _blk(front, "NoOrient") != "1" or _blk(back, "NoOrient") != "2":
+            raise ValueError(f"pvShdArrayDome pair {pair_key} must bind main face to NoOrient=1 and backface to NoOrient=2")
+        try:
+            f_vals = {k: _flt(front, fld, d) for k, fld, d in geom_spec}
+            b_vals = {k: _flt(back, fld, d) for k, fld, d in geom_spec}
+            orig_f, orig_b = _pt3(_blk(front, "DOrigine")), _pt3(_blk(back, "DOrigine"))
+        except ValueError as exc:
+            raise ValueError(f"pvShdArrayDome pair {pair_key} invalid geometry: {exc}") from None
+        if any(abs(f_vals[k] - b_vals[k]) > 1e-3 for k in f_vals) or any(abs(orig_f[i] - orig_b[i]) > 1e-3 for i in range(3)):
+            raise ValueError(f"pvShdArrayDome pair {pair_key} front/back geometry disagrees")
+        if _blk(front, "ModuleOrient") != _blk(back, "ModuleOrient"):
+            raise ValueError(f"pvShdArrayDome pair {pair_key} front/back ModuleOrient disagrees")
+        int_fields = ("NElemChamps", "NModInHeight", "NModInWidth")
+        if any(not _blk(side, k).isdigit() or int(_blk(side, k)) < 1 for side in (front, back) for k in int_fields):
+            raise ValueError(f"pvShdArrayDome pair {pair_key} has invalid module/shed counts")
+        n_elems, n_rows, n_cols = (int(_blk(front, k)) for k in int_fields)
+        if any(int(_blk(back, k)) != v for k, v in zip(int_fields, (n_elems, n_rows, n_cols))):
+            raise ValueError(f"pvShdArrayDome pair {pair_key} front/back module counts disagree")
+        pairs.append({**f_vals, "origin": orig_f, "module_orient": _blk(front, "ModuleOrient", "moPortrait"),
+                      "n_elems": n_elems, "n_rows": n_rows, "n_cols": n_cols})
+    if (modeled := sum(p["n_elems"] * p["n_rows"] * p["n_cols"] for p in pairs)) != face_mods:
+        raise ValueError(f"Existing pvShdArrayDome 3D module count per face ({modeled}) disagrees with electrical design ({face_mods})")
+    all_angles = all(
+        abs(p["tilt"] - meta["tilt_deg"]) <= 1e-3 and abs(p["base_slope"] - meta["base_slope_deg"]) <= 1e-3
+        and abs(p["azim"] - meta["azimuth_deg"]) <= 1e-3 for p in pairs
+    )
+    return pairs, all_angles

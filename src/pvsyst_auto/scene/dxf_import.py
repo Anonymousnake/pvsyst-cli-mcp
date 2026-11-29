@@ -228,11 +228,11 @@ def _apply_mat(m: tuple[tuple[float, float, float, float], ...], pt: tuple[float
 
 
 def _discretize_bulge_chain(
-    verts: list[tuple[float, float, float, float]], closed: bool, charge_fn: Callable[[int], None] | None = None,
+    verts: list[tuple[float, float, float, float]], closed: bool, charge_fn: Callable[[int], None] | None = None, *, precharged: bool = False,
 ) -> list[tuple[float, float, float]]:
     """Tessellate (x, y, z, bulge) vertices into 3D polyline vertices."""
     n = len(verts)
-    if charge_fn is not None: charge_fn(n)
+    if charge_fn is not None and not precharged: charge_fn(n)
     if n == 0: return []
     if not closed and n == 1: return [(verts[0][0], verts[0][1], verts[0][2])]
     out: list[tuple[float, float, float]] = []
@@ -703,7 +703,8 @@ def _expand_dxf_entities(raw_entities: list[dict[str, Any]], blocks: dict[str, d
             m_ent = _mat_mul(mat, _ocs_matrix(ent.get("nx", 0.0), ent.get("ny", 0.0), ent.get("nz", 1.0))) if ("nx" in ent or "ny" in ent or "nz" in ent) else mat
             z_scale = abs(m_ent[2][2])
             if t == "LWPOLYLINE":
-                local = _discretize_bulge_chain([(p[0], p[1], ent["z0"], p[2]) for p in ent["pts"]], ent["closed"], _charge_verts)
+                _charge_verts(len(ent["pts"]))
+                local = _discretize_bulge_chain([(p[0], p[1], ent["z0"], p[2]) for p in ent["pts"]], ent["closed"], _charge_verts, precharged=True)
                 expanded.append({"type": "CURVE", "layer": layer, "closed": ent["closed"], "thick": ent["thick"] * z_scale, "pts": [_apply_mat(m_ent, p) for p in local]})
             elif t == "POLYLINE":
                 vlist = ent["vertices"]
@@ -713,7 +714,8 @@ def _expand_dxf_entities(raw_entities: list[dict[str, Any]], blocks: dict[str, d
                 else:
                     closed, is_3d_poly = bool(ent["flag"] & 1), bool(ent["flag"] & 8)
                     m_poly = mat if is_3d_poly else m_ent
-                    local = _discretize_bulge_chain([(v["x"], v["y"], v["z"] if is_3d_poly else ent["z0"], v.get("bulge", 0.0)) for v in vlist], closed, _charge_verts)
+                    _charge_verts(len(vlist))
+                    local = _discretize_bulge_chain([(v["x"], v["y"], v["z"] if is_3d_poly else ent["z0"], v.get("bulge", 0.0)) for v in vlist], closed, _charge_verts, precharged=True)
                     expanded.append({"type": "CURVE", "layer": layer, "closed": closed, "thick": ent["thick"] * abs(m_poly[2][2]), "pts": [_apply_mat(m_poly, p) for p in local]})
             elif t in ("CIRCLE", "ARC", "ELLIPSE", "SPLINE"):
                 if t == "CIRCLE": local, full, tk, mt = _discretize_circle(ent["cx"], ent["cy"], ent["cz"], ent["r"]), True, ent["thick"] * z_scale, m_ent
@@ -807,9 +809,11 @@ def parse_ascii_dxf(workspace: Path, dxf_name: str, *, dxf_layers: dict[str, Any
                 zs_p = [p[2] for p in pts3]
                 zmin, zmax, thick = min(zs_p), max(zs_p), ent["thick"] * scale
                 dz = zmax - zmin
-                if dz > 1e-9: z_base, h = zmin, dz
-                elif thick > 1e-9: z_base, h = zmin, thick
-                elif zmin > 1e-9: z_base, h = 0.0, zmin
+                if thick > 0.0: z_base, h = zmin, thick
+                elif thick < 0.0: z_base, h = zmin + thick, -thick
+                elif dz > 0.0: z_base, h = zmin, dz
+                elif zmin > 0.0: z_base, h = 0.0, zmin
+                elif zmin < 0.0: z_base, h = zmin, 0.0
                 else: z_base, h = 0.0, 4.0
                 _route_closed(pts2, role, z_base, h, idx_e + 1)
             elif len(pts2) >= 2: open_chains.setdefault((layer.casefold(), role), []).append(pts2)

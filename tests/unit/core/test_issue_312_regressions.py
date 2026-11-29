@@ -166,6 +166,23 @@ class Issue312RegressionsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "expanded vertex count"):
                 parse_ascii_dxf(self.ws, "bulge_bomb.dxf")
 
+        # 6. Round-2 Medium #7: precharged=True charges only arc subdivisions, and caller charges base len BEFORE allocating tuples
+        pre_total = [0]
+        def _pre_charge(n: int) -> None:
+            pre_total[0] += n
+            if pre_total[0] > 10:
+                raise ValueError("DXF expanded vertex count exceeds ceiling (10)")
+        with self.assertRaisesRegex(ValueError, "expanded vertex count"):
+            _discretize_bulge_chain([(0.0, 0.0, 0.0, 1.0), (10.0, 0.0, 0.0, 1.0), (10.0, 10.0, 0.0, 1.0)], True, _pre_charge, precharged=True)
+        # With precharged=True, base count (3) was not charged inside _discretize_bulge_chain; first arc attempts 17 > 10
+        self.assertEqual(pre_total[0], 17)
+        many_pts = "".join(f"10\n{i}\n20\n0\n" for i in range(15))
+        over_dxf = f"0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n6\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n8\nterrain\n90\n15\n70\n0\n{many_pts}0\nENDSEC\n0\nEOF\n"
+        (self.ws / "UserData" / "base_over.dxf").write_text(over_dxf, encoding="utf-8")
+        with patch.object(dxf_import, "MAX_DXF_VERTICES", 10):
+            with self.assertRaisesRegex(ValueError, "expanded vertex count"):
+                parse_ascii_dxf(self.ws, "base_over.dxf")
+
     def test_docs_and_context_guidance_match_schemas(self) -> None:
         root = Path(__file__).resolve().parents[3]
         entry_map = (root / "docs" / "native-entry-map.md").read_text(encoding="utf-8")

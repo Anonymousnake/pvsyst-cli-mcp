@@ -313,6 +313,39 @@ def _normalize_empty_shading(lines: list[str], *, eol: str) -> tuple[list[str], 
     return out, True
 
 
+def _norm_leaf_cabling(lines: list[str], sn) -> tuple[tuple[str, ...], tuple[Any, ...]]:
+    """Extract non-structural StringNode lines for emission and canonical cabling signature for comparison."""
+    sn_indent_len = len(lines[sn.line - 1]) - len(lines[sn.line - 1].lstrip(" \t"))
+    extras, canon, depth = [], [], 0
+    for ln in lines[sn.line:sn.end_line - 1]:
+        raw = ln.rstrip("\r\n")
+        st = raw.strip()
+        m = ASSIGNMENT.fullmatch(raw) if st else None
+        key, val = (m[2], m[4]) if m is not None else (None, None)
+        if depth == 0 and key in ("NElements", "SubArrayId", "SubArrayName"):
+            continue
+        if st:
+            extras.append(raw[sn_indent_len:] if len(raw) > sn_indent_len and not raw[:sn_indent_len].strip() else "  " + st)
+        entering = st.startswith("PVObject_") or st.endswith(("=Start", " Start;")) or val == "Start"
+        leaving = st.startswith("End of ") or st == "EndTags" or st.endswith(("=End", " End;")) or val == "End"
+        if leaving and depth > 0:
+            depth -= 1
+        if st:
+            if m is not None:
+                cval: Any = val
+                if key == "Resistance" and (rm := re.fullmatch(r"([^\s]+)\s+m(?:\u03a9|\u2126)", val)):
+                    try:
+                        cval = ("mOhm", Decimal(rm[1]).normalize())
+                    except InvalidOperation:
+                        pass
+                canon.append((depth, key, cval))
+            else:
+                canon.append((depth, " ".join(st.split())))
+        if entering:
+            depth += 1
+    return tuple(extras), tuple(canon)
+
+
 def _collapse_mixed_dome_mppt(lines: list[str], target_sids: set[int], *, eol: str) -> None:
     """Collapse exclusive InverterNode -> MPPTNode -> StringNode branches to InverterNode -> StringNode."""
     if not target_sids:
@@ -342,22 +375,16 @@ def _collapse_mixed_dome_mppt(lines: list[str], target_sids: set[int], *, eol: s
                 continue
             if any(c.kind != "MPPTNode" for c in node.children):
                 raise ValueError(f"Subarray {sid} circuit topology cannot collapse cleanly into mixed dome")
-            str_per_inv = 0
-            leaf_extras: tuple[str, ...] | None = None
+            str_per_inv, leaf_extras, leaf_canon = 0, None, None
             for mppt in node.children:
                 if mppt.one("SubArrayId") != owner_raw or not mppt.children or any(gc.kind != "StringNode" or gc.one("SubArrayId") != owner_raw for gc in mppt.children):
                     raise ValueError(f"Subarray {sid} MPPTNode structure cannot collapse cleanly into mixed dome")
                 m_cnt = int(mppt.one("NElements", "1"))
                 for sn in mppt.children:
-                    sn_indent_len = len(lines[sn.line - 1]) - len(lines[sn.line - 1].lstrip(" \t"))
-                    norm_extras = tuple(
-                        (ln[sn_indent_len:].rstrip("\r\n") if len(ln) > sn_indent_len and not ln[:sn_indent_len].strip() else "  " + ln.strip())
-                        for ln in lines[sn.line:sn.end_line - 1]
-                        if not any(ln.strip().startswith(k) for k in ("NElements=", "SubArrayId=", "SubArrayName="))
-                    )
-                    if leaf_extras is None:
-                        leaf_extras = norm_extras
-                    elif norm_extras != leaf_extras:
+                    extras, canon = _norm_leaf_cabling(lines, sn)
+                    if leaf_canon is None:
+                        leaf_canon, leaf_extras = canon, extras
+                    elif canon != leaf_canon:
                         raise ValueError(f"Subarray {sid} leaf StringNode cabling definitions differ across MPPT branches and cannot collapse cleanly into mixed dome")
                 str_per_inv += m_cnt * sum(int(sn.one("NElements", "1")) for sn in mppt.children)
             first_line = node.children[0].line - 1
@@ -575,49 +602,75 @@ def _splice_shading_block(lines: list[str], shading_lines: list[str], *, eol: st
     return out, had_3d
 
 
+def _dome_face_module_totals(sub_blocks: list) -> tuple[int, int, int | None, list[str]]:
+    """Compute electrical module totals on front/back dome faces and collect subarray PAN names."""
+    _blk = lambda blk, k, default="": blk.one(k)[1] if k in blk.fields else default
+    front_mods, back_mods, first_series, pan_names = 0, 0, None, []
+    for sb in sub_blocks:
+        ns_raw, sc_raw = _blk(sb, "NModSerie"), _blk(sb, "NStringCh")
+        if not ns_raw.isdigit() or int(ns_raw) < 1 or not sc_raw.isdigit() or int(sc_raw) < 1:
+            raise ValueError("Converting to dome orientation requires explicit positive NModSerie and NStringCh counts")
+        ns, sc = int(ns_raw), int(sc_raw)
+        if first_series is None:
+            first_series = ns
+        pan_names.append(_blk(sb, "PVModule").strip())
+        o1 = _blk(sb, "NoOrientation")
+        if "NoOrientation2" in sb.fields:
+            o2, nso1_raw = _blk(sb, "NoOrientation2"), _blk(sb, "NStrOrient1")
+            if not nso1_raw.isdigit():
+                raise ValueError("Mixed dome subarray requires positive NStrOrient1")
+            nso1 = int(nso1_raw)
+            if (o1, o2) == ("1", "2"):
+                front_mods, back_mods = front_mods + ns * nso1, back_mods + ns * (sc - nso1)
+            elif (o1, o2) == ("2", "1"):
+                front_mods, back_mods = front_mods + ns * (sc - nso1), back_mods + ns * nso1
+            else:
+                raise ValueError("Mixed dome subarray must reference NoOrientation=1 and NoOrientation2=2")
+        elif o1 == "1":
+            front_mods += ns * sc
+        elif o1 == "2":
+            back_mods += ns * sc
+        else:
+            raise ValueError("Dome subarray must bind to NoOrientation=1 or NoOrientation=2")
+    if front_mods < 1 or front_mods != back_mods:
+        raise ValueError(f"Dome conversion requires balanced front/back module counts (front={front_mods}, back={back_mods})")
+    return front_mods, back_mods, first_series, pan_names
+
+
 def _attach_dome_shading(
     lines: list[str], *, params: dict[str, Any], meta: dict[str, Any], eol: str, store: Any = None,
 ) -> tuple[list[str], bool]:
     """Preserve or synthesize the paired 3D pvShdArrayDome shading scene required for native dome conversion."""
     from pvsyst_auto.project.template import _resolve_pan_module_dimensions
-    from pvsyst_auto.scene.dome import dome_footprint_depth_m, synthesize_ground_dome_shading
+    from pvsyst_auto.scene.dome import dome_footprint_depth_m, synthesize_ground_dome_shading, validate_dome_shading_scene
 
     _blk = lambda blk, k, default="": blk.one(k)[1] if k in blk.fields else default
     parsed = objects("".join(lines))
-    dome_shds = [b for b in parsed if b.object_type == "pvShdArrayDome"]
-    geom_overrides = {"pitch_m", "shed_count", "collector_width_m", "module_rows", "module_columns", "top_spacing_m", "module_width_m", "module_length_m"}
-    if len(dome_shds) >= 2 and not (geom_overrides & set(params)):
-        same_angles = all(
-            abs(float(_blk(b, "DInclin")) - meta["tilt_deg"]) <= 1e-3
-            and abs(float(_blk(b, "BaseSlope")) - meta["base_slope_deg"]) <= 1e-3
-            for b in dome_shds if "DInclin" in b.fields and "BaseSlope" in b.fields
-        )
-        same_az = (
-            abs(float(_blk(dome_shds[0], "DAzimut")) - meta["azimuth_deg"]) <= 1e-3
-            and abs(float(_blk(dome_shds[1], "DAzimut")) - meta["azimuth_deg"]) <= 1e-3
-        ) if all("DAzimut" in b.fields for b in dome_shds[:2]) else False
-        if len(dome_shds) > 2 and same_angles and same_az:
-            return lines, False
-
     sub_blocks = [b for b in parsed if b.object_type == "pvSubArray"]
     if not sub_blocks:
         raise ValueError("Converting to dome orientation requires at least one pvSubArray")
-    total_mods = 0
-    first_series = None
-    pan_names: list[str] = []
-    for sb in sub_blocks:
-        ns_raw, sc_raw = _blk(sb, "NModSerie"), _blk(sb, "NStringCh")
-        if not ns_raw.isdigit() or not sc_raw.isdigit():
-            raise ValueError("Converting to dome orientation requires explicit NModSerie and NStringCh counts")
-        ns, sc = int(ns_raw), int(sc_raw)
-        if first_series is None:
-            first_series = ns
-        total_mods += ns * sc
-        if pname := _blk(sb, "PVModule").strip():
-            pan_names.append(pname)
+    face_mods, _, first_series, pan_names = _dome_face_module_totals(sub_blocks)
+    shd_objs = [b for b in parsed if re.fullmatch(r"PVObject_Ombrage/PVObject_[1-9][0-9]*", b.path)]
+    dome_shds = [b for b in shd_objs if b.object_type == "pvShdArrayDome"]
+    other_shds = [b for b in shd_objs if b.object_type != "pvShdArrayDome"]
+    geom_overrides = {"pitch_m", "shed_count", "collector_width_m", "module_rows", "module_columns", "top_spacing_m", "module_width_m", "module_length_m"}
+    if dome_shds:
+        pairs, all_angles_match = validate_dome_shading_scene(shd_objs, face_mods=face_mods, meta=meta)
+        if all_angles_match and not (geom_overrides & set(params)):
+            return lines, False
+        p0 = pairs[0]
+        is_default_single = (
+            len(pairs) == 1 and not other_shds and p0["module_orient"] == "moPortrait"
+            and all(abs(p0["origin"][i] - d) <= 1e-3 for i, d in enumerate((0.0, 0.0, 0.5)))
+            and abs(p0["sx"] - 0.02) <= 1e-3 and abs(p0["sy"] - 0.02) <= 1e-3
+        )
+        if not is_default_single:
+            raise ValueError("Cannot rebuild existing multi-pair, positioned, custom-spaced, or obstacle-bearing dome 3D scene while retaining site geometry")
+    elif other_shds:
+        if any(b.object_type in ("pvShdGenObject", "pvShdElemObject", "pvShdGround", "pvShdArrayTable", "pvShdArrayTracking") for b in other_shds) or len(other_shds) > 1:
+            raise ValueError("Cannot convert a 3D scene with obstacles, terrain, or placed tables directly into a default flat dome scene")
 
-    mw = params.get("module_width_m")
-    ml = params.get("module_length_m")
+    mw, ml = params.get("module_width_m"), params.get("module_length_m")
     mod_name: str | None = None
     if (mw is not None) != (ml is not None):
         raise ValueError("Provide both module_width_m and module_length_m together for dome conversion")
@@ -625,12 +678,21 @@ def _attach_dome_shading(
         mw = _finite(mw, "module_width_m", 0.1, 100.0)
         ml = _finite(ml, "module_length_m", 0.1, 100.0)
     else:
+        resolved_pans, unresolved = [], []
         for pname in pan_names:
-            if (pan_dims := _resolve_pan_module_dimensions(store, pname)) is not None:
-                mw, ml = pan_dims["width_m"], pan_dims["length_m"]
-                mod_name = pan_dims["model_name"] or Path(pname).stem
-                break
-        if (mw is None or ml is None) and dome_shds:
+            pan_dims = _resolve_pan_module_dimensions(store, pname) if (pname and store is not None) else None
+            if pan_dims is None:
+                unresolved.append(pname or "<missing>")
+            else:
+                resolved_pans.append((pan_dims["width_m"], pan_dims["length_m"], pan_dims["model_name"] or Path(pname).stem))
+        if unresolved and not (not resolved_pans and len(dome_shds) == 2):
+            raise ValueError(f"Converting to dome orientation requires resolvable module geometry for every subarray ({', '.join(unresolved)})")
+        if resolved_pans:
+            w0, l0, mod_name = resolved_pans[0]
+            if any(abs(w - w0) > 1e-3 or abs(l - l0) > 1e-3 for w, l, _ in resolved_pans[1:]):
+                raise ValueError("Dual-face dome conversion requires matching PAN module dimensions across subarrays (or explicit module_width_m/module_length_m)")
+            mw, ml = w0, l0
+        elif len(dome_shds) == 2:
             parts = _blk(dome_shds[0], "PanneauPVName").split(";")
             if len(parts) >= 3:
                 try:
@@ -640,9 +702,9 @@ def _attach_dome_shading(
                 except ValueError:
                     pass
     if mw is None or ml is None:
-        raise ValueError("Converting to dome orientation requires resolvable module geometry or an existing pvShdArrayDome scene")
+        raise ValueError("Converting to dome orientation requires resolvable module geometry or explicit dimensions")
     if mod_name is None:
-        mod_name = Path(pan_names[0]).stem if pan_names else "Module"
+        mod_name = Path(pan_names[0]).stem if pan_names and pan_names[0] else "Module"
 
     n_rows_raw = params.get("module_rows")
     if n_rows_raw is not None:
@@ -663,24 +725,31 @@ def _attach_dome_shading(
         if abs(cw - larg_shed) > 1e-3:
             raise ValueError(f"collector_width_m ({cw:.3f}) disagrees with the 3D dome chord width ({larg_shed:.3f})")
 
-    half_mods = max(1, total_mods // 2)
-    if params.get("shed_count") is not None:
-        n_sheds = params["shed_count"]
-        if type(n_sheds) is not int or not 1 <= n_sheds <= 1000:
-            raise ValueError("shed_count must be an integer in 1..1000")
-        n_cols = params.get("module_columns") or max(1, math.ceil(half_mods / (n_rows * n_sheds)))
-    elif len(dome_shds) == 2 and _blk(dome_shds[0], "NElemChamps").isdigit() and _blk(dome_shds[0], "NModInWidth").isdigit() and not ({"shed_count", "module_columns"} & set(params)):
-        n_sheds = int(_blk(dome_shds[0], "NElemChamps", "1"))
-        n_cols = int(_blk(dome_shds[0], "NModInWidth", "1"))
-    else:
-        row_cap = first_series if (first_series and (half_mods // n_rows) >= first_series and (half_mods // n_rows) % first_series == 0) else None
-        if row_cap:
-            n_cols, n_sheds = row_cap, max(1, (half_mods // n_rows) // row_cap)
-        else:
-            n_sheds = max(1, min(10, max(1, half_mods // n_rows)))
-            n_cols = max(1, math.ceil(half_mods / (n_rows * n_sheds)))
-    if type(n_cols) is not int or n_cols < 1:
+    if face_mods % n_rows != 0:
+        raise ValueError(f"Per-face module count ({face_mods}) is not divisible by module_rows ({n_rows})")
+    cols_total = face_mods // n_rows
+    sc_in, mc_in = params.get("shed_count"), params.get("module_columns")
+    if sc_in is not None and (type(sc_in) is not int or not 1 <= sc_in <= 1000):
+        raise ValueError("shed_count must be an integer in 1..1000")
+    if mc_in is not None and (type(mc_in) is not int or mc_in < 1):
         raise ValueError("module_columns must be a positive integer")
+    if sc_in is not None and mc_in is not None:
+        n_sheds, n_cols = sc_in, mc_in
+    elif sc_in is not None:
+        if cols_total % sc_in != 0:
+            raise ValueError(f"Per-face module grid ({cols_total} columns total) cannot split cleanly across shed_count={sc_in}")
+        n_sheds, n_cols = sc_in, cols_total // sc_in
+    elif mc_in is not None:
+        if cols_total % mc_in != 0 or (cols_total // mc_in) > 1000:
+            raise ValueError(f"Per-face module grid ({cols_total} columns total) cannot split cleanly across module_columns={mc_in}")
+        n_sheds, n_cols = cols_total // mc_in, mc_in
+    elif first_series and cols_total % first_series == 0 and (cols_total // first_series) <= 1000:
+        n_sheds, n_cols = cols_total // first_series, first_series
+    else:
+        n_sheds = next(d for d in range(min(10, cols_total), 0, -1) if cols_total % d == 0)
+        n_cols = cols_total // n_sheds
+    if n_sheds * n_rows * n_cols != face_mods:
+        raise ValueError(f"Synthesized dome 3D count per face ({n_sheds * n_rows * n_cols}) disagrees with electrical design ({face_mods})")
 
     footprint = dome_footprint_depth_m(larg_shed, meta["tilt_deg"], top_gap)
     if params.get("pitch_m") is not None:
@@ -719,10 +788,11 @@ def convert_orientation_lines(
     _rewrite_converted_subarrays(cand, target_type=target_type, eol=eol)
     if target_type == "dome":
         cand, removed_3d = _attach_dome_shading(cand, params=p_dict, meta=meta, eol=eol, store=store)
-        for idx in range(min(15, len(cand))):
-            if m := re.match(r"^(\s*Flags=)\$([0-9A-Fa-f]{1,8})(\r?\n?)$", cand[idx]):
-                cand[idx] = f"{m.group(1)}${(int(m.group(2), 16) & ~0x00000C40) | 0x00000001:08X}{m.group(3)}"
-                break
+        root = root_block(cand)
+        if "Flags" in root.fields:
+            f_idx, f_val = root.one("Flags")
+            if m := re.fullmatch(r"\$([0-9A-Fa-f]{1,8})", f_val):
+                cand[f_idx] = replace_value(cand[f_idx], f"${(int(m[1], 16) & ~0x00000C40) | 0x00000001:08X}")
     else:
         cand, removed_3d = _normalize_empty_shading(cand, eol=eol)
         if removed_3d or removed_ml:
@@ -746,13 +816,25 @@ def convert_orientation(store, *, project: str, source_variant: str, new_variant
 
         def verify(checked, _, res):
             from pvsyst_auto.project.circuit_branches import validate_structure_lines
+            from pvsyst_auto.scene.dome import validate_dome_shading_scene
 
             parsed = objects("".join(checked))
+            root = root_block(checked)
+            r_flags_raw = root.one("Flags")[1] if "Flags" in root.fields else ""
+            if not re.fullmatch(r"\$[0-9A-Fa-f]{1,8}", r_flags_raw):
+                raise ValueError("Converted variant has invalid root Flags")
+            r_flags = int(r_flags_raw[1:], 16)
             if target_type == "dome":
                 if len([b for b in parsed if b.object_type == "pvDomeOrient"]) != 2:
                     raise ValueError("Converted dome variant lacks paired pvDomeOrient blocks")
-                if len([b for b in parsed if b.object_type == "pvShdArrayDome"]) < 2:
-                    raise ValueError("Converted dome variant lacks paired pvShdArrayDome 3D shading objects")
+                if not (r_flags & 0x00000001) or (r_flags & 0x00000C40):
+                    raise ValueError("Converted dome variant root Flags failed shading bit verification")
+                sub_blocks = [b for b in parsed if b.object_type == "pvSubArray"]
+                face_mods, _, _, _ = _dome_face_module_totals(sub_blocks)
+                shd_objs = [b for b in parsed if re.fullmatch(r"PVObject_Ombrage/PVObject_[1-9][0-9]*", b.path)]
+                _, angles_ok = validate_dome_shading_scene(shd_objs, face_mods=face_mods, meta=summary["converted"])
+                if not angles_ok:
+                    raise ValueError("Converted dome variant pvShdArrayDome angles disagree with pvDomeOrient target angles")
             elif not [b for b in parsed if b.object_type == "pvOrient"]:
                 raise ValueError("Converted variant lost its pvOrient block")
             val = validate_structure_lines(store, checked)

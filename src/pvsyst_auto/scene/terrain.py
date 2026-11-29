@@ -429,7 +429,8 @@ def _table_within_bounds(
     v0, v1 = min(p[1] for p in pts_rot), max(p[1] for p in pts_rot)
     if poly_world is not None:
         poly_rot = [_rotate(x, y, az_rad) for x, y in poly_world]
-        if not _rect_inside_polygon(u0, u1, v0, v1, poly_rot, setback_m):
+        eps = 2e-6 if (u1 - u0 > 1e-5 and v1 - v0 > 1e-5) else 0.0
+        if not _rect_inside_polygon(u0 + eps, u1 - eps, v0 + eps, v1 - eps, poly_rot, setback_m):
             return False
     if excl_world:
         excl_rot = [[_rotate(x, y, az_rad) for x, y in ep] for ep in excl_world]
@@ -454,7 +455,7 @@ def drape_shed_tables_on_terrain(
     poly_world = [(float(p[0]), float(p[1])) for p in site_polygon] if site_polygon is not None else None
     excl_world = [[(float(p[0]), float(p[1])) for p in z] for z in exclusion_zones] if exclusion_zones else []
     draped: list[dict[str, Any]] = []
-    for tbl in tables:
+    for tbl_idx, tbl in enumerate(tables):
         t = dict(tbl)
         orig_slope = float(t.get("base_slope_deg", 0.0))
         ox, oy, _ = t["origin_m"]
@@ -472,9 +473,17 @@ def drape_shed_tables_on_terrain(
             if (poly_world is not None or excl_world) and not _table_within_bounds(
                 t, poly_world=poly_world, setback_m=setback_m, excl_world=excl_world, top_spacing_m=top_spacing_m
             ):
-                safe = orig_slope if _table_within_bounds(
-                    {**t, "base_slope_deg": orig_slope}, poly_world=poly_world, setback_m=setback_m, excl_world=excl_world, top_spacing_m=top_spacing_m
-                ) else 0.0
+                clamped_orig = max(-max_base_slope_deg, min(max_base_slope_deg, orig_slope))
+                safe = next(
+                    (cand for cand in (clamped_orig, 0.0, -max_base_slope_deg, max_base_slope_deg)
+                     if _table_within_bounds({**t, "base_slope_deg": cand}, poly_world=poly_world, setback_m=setback_m,
+                                             excl_world=excl_world, top_spacing_m=top_spacing_m)),
+                    None,
+                )
+                if safe is None:
+                    raise ValueError(
+                        f"Table {t.get('name', tbl_idx)!r} exceeds site/exclusion bounds at every permitted base_slope_deg in [-{max_base_slope_deg}, +{max_base_slope_deg}]"
+                    )
                 lo_s, hi_s = safe, slope
                 for _ in range(18):
                     mid = 0.5 * (lo_s + hi_s)

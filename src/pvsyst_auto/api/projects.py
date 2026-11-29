@@ -70,6 +70,11 @@ class OrientationConvertParams(_StrictModel):
     min_tilt_deg: StrictNum | None = None
     max_tilt_deg: StrictNum | None = None
     backtracking: StrictBool | None = None
+    module_width_m: Annotated[StrictNum, Field(ge=0.1, le=100.0)] | None = None
+    module_length_m: Annotated[StrictNum, Field(ge=0.1, le=100.0)] | None = None
+    module_rows: Annotated[StrictInt, Field(ge=1)] | None = None
+    module_columns: Annotated[StrictInt, Field(ge=1)] | None = None
+    top_spacing_m: Annotated[StrictNum, Field(ge=0.0, le=100.0)] | None = None
 class SystemUnavailabilityUpdates(_StrictModel):
     """Configure explicit outage periods, random outage settings, or remove existing native PV-system outages."""
     mode: Literal["none", "periods", "random"]

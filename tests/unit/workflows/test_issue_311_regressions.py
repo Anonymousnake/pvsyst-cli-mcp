@@ -119,16 +119,16 @@ class Issue311RegressionsTests(unittest.TestCase):
 
     def test_composable_controls_guards_and_removals_first(self) -> None:
         _seed_fixed_template(self.store, name="Comp.PRJ", with_bom=True)
-        # Individually valid incompatible combinations fail up-front on both dry_run=True and dry_run=False
+        # Nit #1: individually valid edits fail only when combined on both dry_run=True and dry_run=False
+        single_pf = {"power_factor_updates": {"mode": "constant", "pnom_limit": "native", "tan_phi": 0.2}}
+        single_pc = {"power_controls_updates": {"power_factor": {"mode": "constant", "pnom_limit": "native", "tan_phi": 0.2}, "grid_limit": {"mode": "none", "quantity": "active", "point": "inverter"}}}
+        single_hz = {"horizon_updates": {"mode": "profile", "profile_name": "Hills", "points": [[-180, 0], [-60, 10], [60, 10], [180, 0]]}}
+        for ind_kw in (single_pf, single_pc, single_hz):
+            res_ind = self.store.update_parameters("Comp.PRJ", "VC0", **ind_kw, dry_run=True)
+            self.assertTrue(res_ind["changed"], ind_kw)
         bad_cases = (
             (
-                {
-                    "power_factor_updates": {"mode": "constant", "pnom_limit": "active", "tan_phi": 0.2},
-                    "power_controls_updates": {
-                        "power_factor": {"mode": "constant", "pnom_limit": "active", "tan_phi": 0.2},
-                        "grid_limit": {"mode": "none", "quantity": "active", "point": "injection"},
-                    },
-                },
+                {**single_pf, **single_pc},
                 "already manages",
             ),
             (
@@ -149,13 +149,7 @@ class Issue311RegressionsTests(unittest.TestCase):
                 "auxiliary profile updates",
             ),
             (
-                {
-                    "horizon_updates": {"mode": "profile", "profile_name": "Hills", "points": [[0, 0], [90, 10], [180, 0]]},
-                    "power_controls_updates": {
-                        "power_factor": {"mode": "constant", "pnom_limit": "active", "tan_phi": 0.2},
-                        "grid_limit": {"mode": "none", "quantity": "active", "point": "injection"},
-                    },
-                },
+                {**single_hz, **single_pc},
                 "horizon-sensitive",
             ),
         )
@@ -179,6 +173,12 @@ class Issue311RegressionsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Coupled P50"):
                 self.store.update_parameters("Comp.PRJ", "VC1", p50_p90_updates={"MeteoAnnualVariab": 3.0}, dry_run=dry)
         self.assertEqual(self.store.inspect_parameters("Comp.PRJ", "VC1")["auxiliaries"]["mode"], "profile")
+        # Round-2 Medium #3: spaced AuxPower_* assignments still trigger Coupled P50 guard
+        vc1_spaced = (self.ws / "Projects" / "Comp.VC1").read_text(encoding="utf-8-sig").replace("AuxPower_Pout=", "AuxPower_Pout = ").replace("AuxPower_CThresh=", "AuxPower_CThresh = ")
+        (self.ws / "Projects" / "Comp.VC2").write_text(vc1_spaced, encoding="utf-8-sig")
+        for dry in (True, False):
+            with self.assertRaisesRegex(ValueError, "Coupled P50"):
+                self.store.update_parameters("Comp.PRJ", "VC2", p50_p90_updates={"MeteoAnnualVariab": 3.0}, dry_run=dry)
 
         # Mount horizon and verify horizon_updates(mode="none") + horizon-sensitive control succeeds because removals sort first!
         self.store.update_parameters(
@@ -333,6 +333,16 @@ class Issue311RegressionsTests(unittest.TestCase):
         self.assertEqual(sa2_diffs["pan_name"], "differs")
         self.assertEqual(sa2_diffs["LIDLoss"], "differs")
 
+        # Round-2 Low #2: mixed NModSerie across subarrays does not abort before pan/loss checks
+        mixed_ser = head_s + sa2.replace("NModSerie=20", "NModSerie=18", 1)
+        vc_dome_path.write_text(mixed_ser, encoding="utf-8-sig")
+        rev_mixed_ser = review_project_inputs(self.store, project="DomeRev.PRJ", variant="VC0", preparation_manifest_name="DomeRev_prepare_2024.json")
+        self.assertEqual(rev_mixed_ser["status"], "needs_review", rev_mixed_ser)
+        sa2_mix = {r["field"]: r["status"] for r in rev_mixed_ser["comparisons"] if r["owner"] == "subarray:2"}
+        self.assertEqual(sa2_mix["NModSerie"], "differs")
+        self.assertEqual(sa2_mix["pan_name"], "differs")
+        self.assertEqual(sa2_mix["LIDLoss"], "differs")
+
     def test_revision_weak_grid_generated_availability_and_missing_csv_name(self) -> None:
         _seed_fixed_template(self.store, name="Stor.PRJ", with_bom=True)
         (self.ws / "UserData" / "raw.csv").write_text(hourly("Date;P Load", "W", "2500"), encoding="utf-8", newline="")
@@ -401,6 +411,7 @@ class Issue311RegressionsTests(unittest.TestCase):
         cli_ok = Mock()
         cli_ok.license_info.return_value = {"status": "ACTIVATED"}
         cli_ok.command_help.return_value = "Available language: [en, fr]"
+        cli_ok._require.side_effect = lambda cmd, opt, **_kw: (_ for _ in ()).throw(ValueError("unexpected time-step requirement")) if opt == "time-step" else None
         base_spec = {
             "scope": "stand_alone",
             "new_project": "CabinBad.PRJ",
@@ -411,13 +422,18 @@ class Issue311RegressionsTests(unittest.TestCase):
                 "genset_spec": {"file_name": "PrecheckGen.GEN", "model": "G5", "nominal_power_kw": 5.0, "fuel_consumption_l_per_h": 1.5},
             },
         }
+        # Nit #2: Valid dry run without time-step capability reaches status='ready' without invoking _require(..., 'time-step')
+        ok_dry = run_standalone_design(cli_ok, self.store, self.comp, base_spec, dry_run=True)
+        self.assertEqual(ok_dry["status"], "ready", ok_dry)
+        req_opts = [c.args[:2] for c in cli_ok._require.call_args_list]
+        self.assertIn(("run-simulation", "input-sfi-file"), req_opts)
+        self.assertNotIn(("run-simulation", "time-step"), req_opts)
+
         # Bad report_pages and CLI-unadvertised report_language fail in dry_run AND dry_run=False with zero writes
         with self.assertRaisesRegex(ValueError, "Unknown or empty PDF report page"):
             run_standalone_design(cli_ok, self.store, self.comp, {**base_spec, "report_pages": ["NOT_A_PAGE"]}, dry_run=True)
         with self.assertRaisesRegex(ValueError, "Unsupported report language"):
             run_standalone_design(cli_ok, self.store, self.comp, {**base_spec, "report_language": "ja"}, dry_run=False)
-        req_opts = [c.args[:2] for c in cli_ok._require.call_args_list]
-        self.assertNotIn(("run-simulation", "time-step"), req_opts)
         self.assertFalse((self.ws / "ComposPV" / "Gensets" / "PrecheckGen.GEN").exists())
         self.assertFalse((self.ws / "Projects" / "CabinBad.PRJ").exists())
 

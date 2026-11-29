@@ -59,16 +59,9 @@ def _norm(v: tuple[float, float, float]) -> tuple[float, float, float] | None:
     return (v[0] / length, v[1] / length, v[2] / length)
 
 
-def _clamp(val: float, lo: float, hi: float) -> float:
-    return max(lo, min(hi, val))
-
-
-def _mat_identity() -> list[list[float]]:
-    return [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
-
-
-def _mat_mul(a: list[list[float]], b: list[list[float]]) -> list[list[float]]:
-    return [[sum(a[i][k] * b[k][j] for k in range(4)) for j in range(4)] for i in range(4)]
+def _clamp(val: float, lo: float, hi: float) -> float: return max(lo, min(hi, val))
+def _mat_identity() -> list[list[float]]: return [[1.0 if i == j else 0.0 for j in range(4)] for i in range(4)]
+def _mat_mul(a: list[list[float]], b: list[list[float]]) -> list[list[float]]: return [[sum(a[i][k] * b[k][j] for k in range(4)) for j in range(4)] for i in range(4)]
 
 
 def _mat_rotate(ax: float, ay: float, az: float, angle_deg: float) -> list[list[float]]:
@@ -88,17 +81,17 @@ def _mat_rotate(ax: float, ay: float, az: float, angle_deg: float) -> list[list[
 
 
 def _mat_apply(m: list[list[float]], pt: tuple[float, float, float]) -> tuple[float, float, float]:
-    return (
-        m[0][0] * pt[0] + m[0][1] * pt[1] + m[0][2] * pt[2] + m[0][3],
-        m[1][0] * pt[0] + m[1][1] * pt[1] + m[1][2] * pt[2] + m[1][3],
-        m[2][0] * pt[0] + m[2][1] * pt[1] + m[2][2] * pt[2] + m[2][3],
-    )
+    return tuple(m[r][0] * pt[0] + m[r][1] * pt[1] + m[r][2] * pt[2] + m[r][3] for r in range(3))
 
 
-def _infer_grid_counts(span_u: float, span_v: float, mw: float, ml: float, sx: float, sy: float, *, tracker: bool) -> tuple[str, int, int]:
+def _infer_grid_counts(
+    span_u: float, span_v: float, mw: float, ml: float, sx: float, sy: float, *, tracker: bool,
+    allowed_orients: tuple[str, ...] = ("moLandscape", "moPortrait"),
+    decl_rows: float | None = None, decl_cols: float | None = None,
+) -> tuple[str, int, int]:
     """Choose portrait/landscape yielding best integer fit along shed/tracker axes."""
     best: tuple[float, int, str, int, int] | None = None
-    for orient_key in ("moLandscape", "moPortrait"):
+    for orient_key in allowed_orients:
         if tracker:
             chord_m, along_m = (mw, ml) if orient_key == "moLandscape" else (ml, mw)
             rows_span, cols_span = span_u, span_v
@@ -108,8 +101,12 @@ def _infer_grid_counts(span_u: float, span_v: float, mw: float, ml: float, sx: f
             cols_span, rows_span = span_u, span_v
         raw_r = (rows_span + sy) / (chord_m + sy) if chord_m + sy > 0 else 1.0
         raw_c = (cols_span + sx) / (along_m + sx) if along_m + sx > 0 else 1.0
-        n_r = max(1, round(raw_r)) if abs(raw_r - round(raw_r)) <= 0.12 else max(1, int(math.floor(raw_r + 1e-6)))
-        n_c = max(1, round(raw_c)) if abs(raw_c - round(raw_c)) <= 0.12 else max(1, int(math.floor(raw_c + 1e-6)))
+        n_r = max(1, round(decl_rows)) if (decl_rows is not None and decl_rows >= 1) else (
+            max(1, round(raw_r)) if abs(raw_r - round(raw_r)) <= 0.12 else max(1, int(math.floor(raw_r + 1e-6)))
+        )
+        n_c = max(1, round(decl_cols)) if (decl_cols is not None and decl_cols >= 1) else (
+            max(1, round(raw_c)) if abs(raw_c - round(raw_c)) <= 0.12 else max(1, int(math.floor(raw_c + 1e-6)))
+        )
         score = abs(raw_r - n_r) + (0.25 * abs(raw_c - n_c) if tracker else abs(raw_c - n_c))
         cand = (score, 0 if orient_key == "moLandscape" else 1, orient_key, n_r, n_c)
         if best is None or cand < best:
@@ -258,17 +255,14 @@ def _fixed_table_from_pvc(
     quad, n = _extract_top_quad(wpts, tris)
     slope_dir = (n[0], n[1], n[2]) if math.hypot(n[0], n[1]) > 1e-6 else (0.0, 1.0, 0.0)
 
-    def _pair_pose(pair: tuple[tuple[tuple[float, float, float], tuple[float, float, float]], tuple[tuple[float, float, float], tuple[float, float, float]]]):
+    def _pair_pose(pair: tuple[tuple[tuple[float, float, float], tuple[float, float, float]], tuple[tuple[float, float, float], tuple[float, float, float]]], flip: bool = False):
         e1, e2 = pair
-        m1 = tuple(0.5 * (e1[0][ax] + e1[1][ax]) for ax in range(3))
-        m2 = tuple(0.5 * (e2[0][ax] + e2[1][ax]) for ax in range(3))
-        long_len = 0.5 * (math.dist(e1[0], e1[1]) + math.dist(e2[0], e2[1]))
-        larg_len = math.dist(m1, m2)
-        sin_chord = abs(m2[2] - m1[2]) / larg_len if larg_len > 1e-6 else 0.0
-        if m1[2] <= m2[2] - 1e-4 or (abs(m1[2] - m2[2]) <= 1e-4 and (m1[0] * slope_dir[0] + m1[1] * slope_dir[1]) >= (m2[0] * slope_dir[0] + m2[1] * slope_dir[1])):
-            bot, origin_m, top_mid = e1, m1, m2
-        else:
-            bot, origin_m, top_mid = e2, m2, m1
+        m1, m2 = tuple(0.5 * (e1[0][ax] + e1[1][ax]) for ax in range(3)), tuple(0.5 * (e2[0][ax] + e2[1][ax]) for ax in range(3))
+        long_len, larg_len = 0.5 * (math.dist(e1[0], e1[1]) + math.dist(e2[0], e2[1])), math.dist(m1, m2)
+        sc = abs(m2[2] - m1[2]) / larg_len if larg_len > 1e-6 else 0.0
+        use_e1 = m1[2] <= m2[2] - 1e-4 or (abs(m1[2] - m2[2]) <= 1e-4 and (m1[0] * slope_dir[0] + m1[1] * slope_dir[1]) >= (m2[0] * slope_dir[0] + m2[1] * slope_dir[1]))
+        eff_e1 = (not use_e1) if flip else use_e1
+        bot, origin_m, top_mid = (e1, m1, m2) if eff_e1 else (e2, m2, m1)
         long_s, larg_s = math.dist(bot[0], bot[1]), math.dist(origin_m, top_mid)
         if long_s <= 1e-6 or larg_s <= 1e-6:
             return None
@@ -282,14 +276,10 @@ def _fixed_table_from_pvc(
         horiz = math.hypot(e_long[0], e_long[1])
         bs = _clamp(math.degrees(math.atan2(e_long[2], horiz)) if horiz > 1e-6 else 0.0, -45.0, 45.0)
         az = round(normalize_azimuth_deg(math.degrees(math.atan2(-e_long[1], e_long[0]))), 3) if horiz > 1e-6 else 0.0
-        if abs(az) < 1e-9:
-            az = 0.0
+        az = 0.0 if abs(az) < 1e-9 else az
         tlt = round(math.degrees(math.atan2(max(0.0, e_up[2]), max(0.0, n[2]))), 3)
-        return {
-            "long_len": long_len, "larg_len": larg_len, "sin_chord": sin_chord,
-            "origin_m": origin_m, "long_shed": long_s, "larg_shed": larg_s,
-            "e_long": e_long, "e_up": e_up, "base_slope": bs, "az_deg": az, "tilt_deg": tlt,
-        }
+        return {"long_len": long_len, "larg_len": larg_len, "sin_chord": sc, "origin_m": origin_m, "long_shed": long_s,
+                "larg_shed": larg_s, "e_long": e_long, "e_up": e_up, "base_slope": bs, "az_deg": az, "tilt_deg": tlt, "_pair": pair}
 
     pa = _pair_pose(((quad[0], quad[1]), (quad[3], quad[2])))
     pb = _pair_pose(((quad[1], quad[2]), (quad[0], quad[3])))
@@ -323,15 +313,19 @@ def _fixed_table_from_pvc(
         ea, eb = abs(pa["tilt_deg"] - decl_tilt), abs(pb["tilt_deg"] - decl_tilt)
         if abs(ea - eb) > 1e-3:
             chosen = pa if ea <= eb else pb
-    if chosen is None and (decl_az := _opt_num("azimuth", "table_azimuth")) is not None:
-        def _az_err(p_az: float) -> float:
-            d = abs(((p_az - normalize_azimuth_deg(decl_az)) + 180.0) % 360.0 - 180.0)
-            return d
-        ea, eb = _az_err(pa["az_deg"]), _az_err(pb["az_deg"])
+    decl_az = _opt_num("azimuth", "table_azimuth")
+    def _az_err(p_az: float) -> float:
+        return abs(((p_az - normalize_azimuth_deg(decl_az)) + 180.0) % 360.0 - 180.0)
+    def _best_az_err(pose) -> float:
+        err = _az_err(pose["az_deg"])
+        if pose["sin_chord"] <= 1e-4 and (flipped := _pair_pose(pose["_pair"], flip=True)) is not None:
+            return min(err, _az_err(flipped["az_deg"]))
+        return err
+    if chosen is None and decl_az is not None:
+        ea, eb = _best_az_err(pa), _best_az_err(pb)
         if abs(ea - eb) > 1e-3:
             chosen = pa if ea <= eb else pb
-    decl_rows = _opt_num("module_rows", "rows", "rows_count")
-    decl_cols = _opt_num("module_columns", "cols", "columns", "columns_count")
+    decl_rows, decl_cols = _opt_num("module_rows", "rows", "rows_count"), _opt_num("module_columns", "cols", "columns", "columns_count")
     raw_orient = (params.get("module_orientation") or params.get("orientation") or "").strip().lower()
     allowed_orients = ("moPortrait",) if "portrait" in raw_orient else (("moLandscape",) if "landscape" in raw_orient else ("moLandscape", "moPortrait"))
     if chosen is None and (decl_rows is not None or decl_cols is not None or raw_orient):
@@ -341,8 +335,7 @@ def _fixed_table_from_pvc(
                 cw, ch = (ml, mw) if ok == "moLandscape" else (mw, ml)
                 nc = max(1, round(decl_cols)) if decl_cols and decl_cols >= 1 else max(1, round((pose["long_shed"] + sx) / (cw + sx)))
                 nr = max(1, round(decl_rows)) if decl_rows and decl_rows >= 1 else max(1, round((pose["larg_shed"] + sy) / (ch + sy)))
-                err = abs(pose["long_shed"] - (nc * cw + max(0, nc - 1) * sx)) + abs(pose["larg_shed"] - (nr * ch + max(0, nr - 1) * sy))
-                best_e = min(best_e, err)
+                best_e = min(best_e, abs(pose["long_shed"] - (nc * cw + max(0, nc - 1) * sx)) + abs(pose["larg_shed"] - (nr * ch + max(0, nr - 1) * sy)))
             return best_e
         ea, eb = _grid_err(pa), _grid_err(pb)
         if abs(ea - eb) > 1e-3:
@@ -352,23 +345,24 @@ def _fixed_table_from_pvc(
         if abs(pa["sin_chord"] - pb["sin_chord"]) <= 1e-4:
             if abs(pa["long_len"] - pb["long_len"]) <= 1e-4:
                 chosen = pa
-                ambiguity_note = f"Frame {name!r}: flat square geometry without axis or orientation metadata; row axis resolved from vertex order"
+                if decl_az is None:
+                    ambiguity_note = f"Frame {name!r}: flat square geometry without axis or orientation metadata; row axis resolved from vertex order"
             else:
                 chosen = pa if pa["long_len"] >= pb["long_len"] else pb
         else:
             hi, lo = (pa, pb) if pa["sin_chord"] >= pb["sin_chord"] else (pb, pa)
-            # Without explicit orientation metadata, a level row chord paired with a moderate sloped chord
-            # and wider row span represents a flat (tilt=0) table following terrain BaseSlope.
             if lo["sin_chord"] <= 1e-4 and hi["sin_chord"] < 0.35 and lo["long_shed"] > lo["larg_shed"] + 1e-4:
                 chosen = lo
-                ambiguity_note = (
-                    f"Frame {name!r}: flat sloped-terrain geometry ({lo['long_shed']:.2f}x{lo['larg_shed']:.2f} m, "
-                    f"slope={lo['base_slope']:.2f} deg) lacks axis/tilt metadata and was resolved as wide-row BaseSlope"
-                )
+                if decl_az is None:
+                    ambiguity_note = f"Frame {name!r}: flat sloped-terrain geometry ({lo['long_shed']:.2f}x{lo['larg_shed']:.2f} m, slope={lo['base_slope']:.2f} deg) lacks axis/tilt metadata and was resolved as wide-row BaseSlope"
             else:
                 chosen = hi
+    if decl_az is not None and chosen["sin_chord"] <= 1e-4 and (flipped := _pair_pose(chosen["_pair"], flip=True)) is not None:
+        if _az_err(flipped["az_deg"]) + 1e-3 < _az_err(chosen["az_deg"]):
+            chosen = flipped
 
-    orient, n_rows, n_cols = _infer_grid_counts(chosen["long_shed"], chosen["larg_shed"], mw, ml, sx, sy, tracker=False)
+    orient, n_rows, n_cols = _infer_grid_counts(chosen["long_shed"], chosen["larg_shed"], mw, ml, sx, sy, tracker=False,
+                                                 allowed_orients=allowed_orients, decl_rows=decl_rows, decl_cols=decl_cols)
     az_deg = chosen["az_deg"]
     az_rad = math.radians(az_deg)
     tbl = {
@@ -769,7 +763,8 @@ def resolve_cad_synthesis_inputs(
                                "inferred_module_count", "collector_area_m2", "bounds_m", "pitch_estimate_m", "module_spec")
     } | {"obstacle_count": len(parsed["obstacles"]), "terrain_point_count": len(parsed["terrain_points"]),
          "dominant_tilt_deg": eff_tilt if parsed["scene_kind"] == "fixed" else 0.0,
-         "dominant_azimuth_deg": eff_azim if parsed["scene_kind"] == "fixed" else eff_axis}
+         "dominant_azimuth_deg": eff_azim if parsed["scene_kind"] == "fixed" else eff_axis,
+         "warnings": list(parsed.get("warnings") or ())}
     if pvc_subset is not None:
         cad_summary.update(
             pvc_subset=pvc_subset,
@@ -801,6 +796,7 @@ def read_cad_scene_preview(components: Any, scene_name: str) -> dict[str, Any]:
         if lower.endswith(".pvc"):
             parsed = parse_pvc_141(components.workspace, scene_name)
             scope = "ground_sheds" if parsed["scene_kind"] == "fixed" else ("ground_tracker" if parsed["scene_kind"] == "tracker" else None)
+            pvc_warns = list(parsed.get("warnings") or ())
             result.update({
                 "status": "ready", "format": "pvc_1.4.1", "scene_name": scene_name,
                 "geometry": {k: parsed[k] for k in ("scene_kind", "table_count", "fixed_count", "tracker_count",
@@ -809,7 +805,10 @@ def read_cad_scene_preview(components: Any, scene_name: str) -> dict[str, Any]:
                                                     "module_spec", "pitch_estimate_m")}
                 | ({k: parsed[k] for k in ("dominant_tilt_deg", "dominant_azimuth_deg") if k in parsed})
                 | ({k: parsed[k] for k in ("dominant_axis_azimuth_deg", "min_phi_deg", "max_phi_deg") if k in parsed})
-                | ({"available_subsets": ["fixed", "tracker"]} if parsed["scene_kind"] == "mixed" else {}),
+                | ({"available_subsets": ["fixed", "tracker"]} if parsed["scene_kind"] == "mixed" else {})
+                | {"warnings": pvc_warns},
+                "warnings": pvc_warns,
+                "diagnostics": [*result["diagnostics"], *pvc_warns],
                 "recommended_design_args": {**({"scope": scope} if scope else {}), "ground_layout": {"pvc_name": scene_name, "model_mode": "3d"}},
             })
         elif lower.endswith(".dxf"):

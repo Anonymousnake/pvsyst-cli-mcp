@@ -8,7 +8,7 @@ import unittest
 
 from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.project.variants import VariantStore
-from pvsyst_auto.scene.cad_import import COLLADA_141_NS, parse_pvc_141
+from pvsyst_auto.scene.cad_import import COLLADA_141_NS, parse_pvc_141, read_cad_scene_preview
 from pvsyst_auto.scene.dome import build_dome_3d_shading, dome_footprint_depth_m
 from pvsyst_auto.scene.dxf_import import parse_ascii_dxf
 from pvsyst_auto.scene.exclusions import point_in_polygon, rect_overlaps_polygon
@@ -131,6 +131,19 @@ class Issue309RegressionsTests(unittest.TestCase):
             for cx, cy, _ in _table_corners_3d({**tbl, "kind": "fixed", "type_origine": 2}):
                 self.assertTrue(-1e-6 <= cx <= 30.0 + 1e-6 and -1e-6 <= cy <= 25.0 + 1e-6, (tbl, cx, cy))
 
+        # Round-2 Medium #5: Oversized table with orig_slope=35° must NOT bypass max_base_slope_deg=5°
+        narrow_site = [[0.0, 0.0], [9.0, 0.0], [9.0, 15.0], [0.0, 15.0]]
+        flat_mesh = build_terrain_mesh({"points": [(0.0, 0.0, 0.0), (9.0, 0.0, 0.0), (9.0, 15.0, 0.0), (0.0, 15.0, 0.0)]})
+        oversize_tbl = [{
+            "name": "Wide35", "origin_m": [0.3, 8.0, 0.8], "long_shed_m": 10.18, "larg_shed_m": 4.0,
+            "tilt_deg": 0.0, "azimuth_deg": 0.0, "base_slope_deg": 35.0,
+        }]
+        with self.assertRaisesRegex(ValueError, "permitted base_slope_deg"):
+            drape_shed_tables_on_terrain(
+                oversize_tbl, flat_mesh, ground_clearance_m=0.8, follow_slope=True,
+                max_base_slope_deg=5.0, site_polygon=narrow_site, setback_m=0.0,
+            )
+
         _, dome_plan = build_dome_3d_shading(
             site_polygon=site, terrain_mesh=None, terrain_opts=None,
             shed_count=2, pitch_m=10.0, tilt_deg=20.0, azimuth_deg=0.0,
@@ -186,6 +199,48 @@ class Issue309RegressionsTests(unittest.TestCase):
         self.assertAlmostEqual(exp_parsed["tables"][0]["long_shed_m"], 8.0, places=3)
         self.assertAlmostEqual(exp_parsed["tables"][0]["tilt_deg"], 0.0, places=2)
         self.assertEqual(exp_parsed["warnings"], [])
+
+        # Round-2 Medium #4: level-chord zero-tilt 8x4 frame on 6° base slope with declared azimuth 180° + portrait orient
+        # resolves direction flip (az=180°, slope=+6°), 2x8 portrait grid, and propagates ambiguity warnings through preview & design
+        flip_xml = _make_sloped_pvc(long_s=8.0, larg_s=4.0, tilt_deg=0.0, azimuth_deg=180.0, base_slope_deg=6.0, cols=1).replace(
+            "<module_height>1980</module_height>", "<module_height>2000</module_height>",
+        ).replace(
+            "<module_x_spacing>20</module_x_spacing>", "<module_x_spacing>0</module_x_spacing>",
+        ).replace(
+            "<module_y_spacing>20</module_y_spacing>",
+            "<module_y_spacing>0</module_y_spacing><tilt>0.0</tilt><azimuth>180.0</azimuth><module_orientation>portrait</module_orientation>",
+        )
+        (self.ws / "UserData" / "SlopedFlip180.pvc").write_text(flip_xml, encoding="utf-8")
+        flip_parsed = parse_pvc_141(self.ws, "SlopedFlip180.pvc")
+        ftbl = flip_parsed["tables"][0]
+        self.assertAlmostEqual(ftbl["azimuth_deg"], 180.0, places=2)
+        self.assertAlmostEqual(ftbl["base_slope_deg"], 6.0, places=2)
+        self.assertEqual(ftbl["module_orient"], "moPortrait")
+        self.assertEqual((ftbl["module_rows"], ftbl["module_columns"]), (2, 8))
+        self.assertEqual(flip_parsed["warnings"], [])
+
+        amb_prev = read_cad_scene_preview(self.components, "SlopedFlat8m.pvc")
+        self.assertTrue(amb_prev.get("warnings"))
+        self.assertTrue(amb_prev["geometry"].get("warnings"))
+        (self.ws / "UserData" / "SlopedFlat8m_8.pvc").write_text(
+            _make_sloped_pvc(long_s=8.0, larg_s=4.0, tilt_deg=0.0, azimuth_deg=0.0, base_slope_deg=6.0, cols=8),
+            encoding="utf-8",
+        )
+        amb_prep = prepare_design_project(
+            self.cli, self.store, dry_run=True,
+            spec={
+                "scope": "ground_sheds", "new_project": "AmbPvc.PRJ", "year": 2024,
+                "sizing_mode": "auto_from_components",
+                "auto_sizing": {"capacity_tolerance_pct": 12.0},
+                "target_dc_kw": 52.8, "tilt": 0.0, "azimuth": 0.0,
+                "module": {"file_name": "Bifi440.PAN"}, "inverter": {"file_name": "Inv50.OND"},
+                "weather": {"mode": "existing", "sit_name": "Geneva_MN90.SIT", "met_name": "Geneva_MN90_SYN.MET"},
+                "ground_layout": {"pvc_name": "SlopedFlat8m_8.pvc"},
+            },
+        )
+        self.assertEqual(amb_prep["status"], "ready", amb_prep)
+        self.assertTrue(amb_prep["utility_summary"]["cad_import"].get("warnings"))
+        self.assertTrue(any("BaseSlope" in w for w in amb_prep["warnings"]))
 
         # Rotated + sloped case passes prepare_design_project tilt/azimuth consistency check
         (self.ws / "UserData" / "SlopedRot.pvc").write_text(
@@ -273,6 +328,38 @@ class Issue309RegressionsTests(unittest.TestCase):
         self.assertAlmostEqual(min(zs_def), 0.0, places=4)
         self.assertAlmostEqual(max(zs_def), 4.0, places=4)
 
+        # Round-2 High #3: explicit thickness=3m overrides 1um vertex Z jitter; 1um without thick culls; 1e-10 flat elevation culls
+        dxf_r2 = "\n".join([
+            "0", "SECTION", "2", "HEADER", "9", "$INSUNITS", "70", "6", "0", "ENDSEC",
+            "0", "SECTION", "2", "ENTITIES",
+            "0", "LWPOLYLINE", "8", "SITE_BOUNDARY", "70", "1",
+            "10", "0", "20", "0", "10", "100", "20", "0", "10", "100", "20", "100", "10", "0", "20", "100",
+            # Explicit 3m thick 3D POLYLINE with [1, 1.000001, 1, 1] -> kept at z=[1, 4]
+            "0", "POLYLINE", "8", "OBSTACLES", "66", "1", "70", "9", "39", "3.0",
+            "0", "VERTEX", "8", "OBSTACLES", "70", "32", "10", "10", "20", "10", "30", "1.0",
+            "0", "VERTEX", "8", "OBSTACLES", "70", "32", "10", "14", "20", "10", "30", "1.000001",
+            "0", "VERTEX", "8", "OBSTACLES", "70", "32", "10", "14", "20", "14", "30", "1.0",
+            "0", "VERTEX", "8", "OBSTACLES", "70", "32", "10", "10", "20", "14", "30", "1.0",
+            "0", "SEQEND",
+            # No thickness, 1um Z jitter -> culled
+            "0", "POLYLINE", "8", "OBSTACLES", "66", "1", "70", "9",
+            "0", "VERTEX", "8", "OBSTACLES", "70", "32", "10", "20", "20", "10", "30", "1.0",
+            "0", "VERTEX", "8", "OBSTACLES", "70", "32", "10", "24", "20", "10", "30", "1.000001",
+            "0", "VERTEX", "8", "OBSTACLES", "70", "32", "10", "24", "20", "14", "30", "1.0",
+            "0", "VERTEX", "8", "OBSTACLES", "70", "32", "10", "20", "20", "14", "30", "1.0",
+            "0", "SEQEND",
+            # Flat 1e-10 elevation without thickness -> culled (NOT 4m fabricated obstacle)
+            "0", "LWPOLYLINE", "8", "OBSTACLES", "70", "1", "38", "1e-10",
+            "10", "30", "20", "10", "10", "34", "20", "10", "10", "34", "20", "14", "10", "30", "20", "14",
+            "0", "ENDSEC", "0", "EOF",
+        ]) + "\n"
+        (self.ws / "UserData" / "PolyZPrec.dxf").write_text(dxf_r2, encoding="utf-8")
+        r2_parsed = parse_ascii_dxf(self.ws, "PolyZPrec.dxf")
+        self.assertEqual(len(r2_parsed["obstacles"]), 1)
+        zs_r2 = [v[2] for v in r2_parsed["obstacles"][0]["vertices"]]
+        self.assertAlmostEqual(min(zs_r2), 1.0, places=5)
+        self.assertAlmostEqual(max(zs_r2), 4.0, places=5)
+
     def test_resolve_report_layout_preserves_vcx_and_validates_strictly(self) -> None:
         vc_txt = "\n".join([
             "PVObject_=pvVCalcul",
@@ -318,6 +405,7 @@ class Issue309RegressionsTests(unittest.TestCase):
         for bad_lp in (
             {"obstacles": [{"kind": "tree", "name": "T1"}]},
             {"obstacles": [{"kind": "tree", "name": "TreeMesh", "vertices": [[0, 0, 0], [1, 0, 0], [0, 1, 2]]}]},
+            {"obstacles": [{"kind": "tree", "name": "TreeMidMesh", "middle_height_m": 2.0, "vertices": [[0, 0, 0], [1, 0, 0], [0, 1, 2]], "triangles": [[0, 1, 2]]}]},
             {"obstacles": [{"name": "Mesh2D", "vertices": [[0, 0], [1, 0], [1, 1]]}]},
             {"tables": [{"origin_m": ["bad"]}]},
             {"tables": [{"origin_m": [0, 0, 0], "orientation_id": 0}]},

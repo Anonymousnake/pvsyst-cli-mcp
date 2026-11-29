@@ -270,6 +270,9 @@ def preflight_utility_synthesis(
                     "adjust site_polygon/dxf boundary, exclusion_zones, setback_m, pitch_m, module_rows, or target capacity to match the electrical design"
                 )
         if (cad_meta := synth_preview["utility_summary"].get("cad_import")) is not None:
+            for w in cad_meta.get("warnings") or ():
+                if w not in warnings:
+                    warnings.append(w)
             from pvsyst_auto.scene.cad_import import check_pvc_electrical_area
             check_pvc_electrical_area(cad_meta, synth_preview["utility_summary"], capacity_plan["module_count"], warnings)
         if synth_preview["utility_summary"]["bifacial_enabled"]:
