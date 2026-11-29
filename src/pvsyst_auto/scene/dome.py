@@ -467,17 +467,15 @@ def validate_dome_shading_scene(shd_objs: list, *, face_mods: int, meta: dict[st
         if (n_elems > 1 or f_vals["pitch_ns"] > 0.0 or b_vals["pitch_ns"] > 0.0) and min(f_vals["pitch_ns"], b_vals["pitch_ns"]) <= footprint:
             raise ValueError(f"pvShdArrayDome pair {pair_key} PitchNS ({f_vals['pitch_ns']:.3f}) must exceed footprint depth ({footprint:.3f})")
         cell_w, cell_h = (mw_f, ml_f) if mod_orient == "moPortrait" else (ml_f, mw_f)
-        exp_long = n_cols * cell_w + max(0, n_cols - 1) * f_vals["sx"]
-        exp_larg = n_rows * cell_h + max(0, n_rows - 1) * f_vals["sy"]
         tol_long, tol_larg = max(0.02, 0.002 * n_cols), max(0.02, 0.002 * n_rows)
-        cadre_zero = all(abs(v) <= 1e-6 for v in cadre_f)
-        if cadre_zero:
-            if abs(f_vals["long_shed"] - exp_long) > tol_long or abs(f_vals["larg_shed"] - exp_larg) > tol_larg:
-                raise ValueError(f"pvShdArrayDome pair {pair_key} shed dimensions disagree with module grid")
-        elif (f_vals["long_shed"] < exp_long - tol_long or f_vals["larg_shed"] < exp_larg - tol_larg
-              or abs((f_vals["long_shed"] - exp_long) + (f_vals["larg_shed"] - exp_larg) - sum(cadre_f)) > tol_long + tol_larg):
-            raise ValueError(f"pvShdArrayDome pair {pair_key} shed dimensions disagree with module grid and Cadre")
-        linear_partition_dims = True
+        for side_vals, side_cadre, side_mw, side_ml in ((f_vals, cadre_f, mw_f, ml_f), (b_vals, cadre_b, mw_b, ml_b)):
+            cw_s, ch_s = (side_mw, side_ml) if mod_orient == "moPortrait" else (side_ml, side_mw)
+            exp_long = n_cols * cw_s + max(0, n_cols - 1) * side_vals["sx"] + side_cadre[0] + side_cadre[1]
+            exp_larg = n_rows * ch_s + max(0, n_rows - 1) * side_vals["sy"] + side_cadre[2] + side_cadre[3]
+            if abs(side_vals["long_shed"] - exp_long) > tol_long or abs(side_vals["larg_shed"] - exp_larg) > tol_larg:
+                raise ValueError(f"pvShdArrayDome pair {pair_key} shed dimensions disagree with module grid and Cadre")
+        cadre_zero = all(abs(v) <= 1e-6 for v in (*cadre_f, *cadre_b))
+        exact_linear_dxdy = True
         if any(k in side.fields for side in (front, back) for k in ("DXModule", "DYModule")):
             try:
                 dx_f, dx_b = _flt(front, "DXModule"), _flt(back, "DXModule")
@@ -486,9 +484,24 @@ def validate_dome_shading_scene(shd_objs: list, *, face_mods: int, meta: dict[st
                 raise ValueError(f"pvShdArrayDome pair {pair_key} invalid DXModule/DYModule: {exc}") from None
             if dx_f <= 0.0 or dx_b <= 0.0 or dy_f <= 0.0 or dy_b <= 0.0 or abs(dx_f - dx_b) > 1e-3 or abs(dy_f - dy_b) > 1e-3:
                 raise ValueError(f"pvShdArrayDome pair {pair_key} invalid or mismatched DXModule/DYModule")
-            linear_partition_dims = abs(dx_f - (cell_w + f_vals["sx"])) <= 1e-2 and abs(dy_f - (cell_h + f_vals["sy"])) <= 1e-2
+            exact_linear_dxdy = (
+                abs(dx_f - round(cell_w + f_vals["sx"], 3)) <= 1e-6
+                and abs(dy_f - round(cell_h + f_vals["sy"], 3)) <= 1e-6
+                and abs(dx_b - dx_f) <= 1e-6 and abs(dy_b - dy_f) <= 1e-6
+            )
+        exact_3dec_gaps = all(
+            abs(sv["top_gap"] - round(sv["top_gap"], 3)) <= 1e-6 and abs(sv["pitch_ns"] - round(sv["pitch_ns"], 3)) <= 1e-6
+            for sv in (f_vals, b_vals)
+        )
+        exact_default_single = (
+            mod_orient == "moPortrait" and type_orig == "2" and cadre_zero and exact_linear_dxdy and exact_3dec_gaps
+            and all(abs(o[i] - d) <= 1e-6 for o in (orig_f, orig_b) for i, d in enumerate((0.0, 0.0, 0.5)))
+            and all(abs(sv["sx"] - 0.02) <= 1e-6 and abs(sv["sy"] - 0.02) <= 1e-6 and abs(sv["pitch_ew"]) <= 1e-6 for sv in (f_vals, b_vals))
+        )
         pairs.append({**f_vals, "origin": orig_f, "module_orient": mod_orient, "type_origine": type_orig,
-                      "mw": mw_f, "ml": ml_f, "cadre_zero": cadre_zero, "linear_partition_dims": linear_partition_dims,
+                      "mw": mw_f, "ml": ml_f, "mw_b": mw_b, "ml_b": ml_b,
+                      "long_shed_b": b_vals["long_shed"], "larg_shed_b": b_vals["larg_shed"],
+                      "exact_default_single": exact_default_single,
                       "n_elems": n_elems, "n_rows": n_rows, "n_cols": n_cols})
     if (modeled := sum(p["n_elems"] * p["n_rows"] * p["n_cols"] for p in pairs)) != face_mods:
         raise ValueError(f"Existing pvShdArrayDome 3D module count per face ({modeled}) disagrees with electrical design ({face_mods})")

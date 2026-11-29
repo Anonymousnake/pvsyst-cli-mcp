@@ -169,6 +169,18 @@ class Issue309RegressionsTests(unittest.TestCase):
         for cx, cy, _ in _table_corners_3d({**off_draped[0], "kind": "fixed", "type_origine": 2}):
             self.assertTrue(off_poly[0][0] - 1e-6 <= cx <= off_poly[1][0] + 1e-6 and -1e-6 <= cy <= 5.0 + 1e-6, (cx, cy))
 
+        # Round-4 M4: Disconnected feasible intervals must return closest feasible slope (3.120 deg, NOT 12.688 deg)
+        m4_r4_poly = [[-5.03046698908271, 0.0], [4.992588662127099, 0.0], [4.992588662127099, 5.0], [-5.03046698908271, 5.0]]
+        m4_r4_tbl = [{"name": "M4Disconnected", "origin_m": [0.0, 4.0, 0.8], "long_shed_m": 10.0, "larg_shed_m": 4.0,
+                      "tilt_deg": 10.0, "azimuth_deg": 0.0, "base_slope_deg": 0.0}]
+        m4_r4_draped = drape_shed_tables_on_terrain(
+            m4_r4_tbl, m4_flat, ground_clearance_m=0.8, follow_slope=True,
+            max_base_slope_deg=20.0, site_polygon=m4_r4_poly, setback_m=0.0,
+        )
+        self.assertEqual(m4_r4_draped[0]["base_slope_deg"], 3.12)
+        for cx, cy, _ in _table_corners_3d({**m4_r4_draped[0], "kind": "fixed", "type_origine": 2}):
+            self.assertTrue(-5.03046698908271 - 1e-6 <= cx <= 4.992588662127099 + 1e-6 and -1e-6 <= cy <= 5.0 + 1e-6, (cx, cy))
+
         # Round-3 L1: Quantized base_slope_deg never exceeds max_base_slope_deg (e.g. +/-5.5555 -> +/-5.555)
         dz_l1 = math.tan(math.radians(5.5555)) * 20.0
         for sign, expected_s in ((1.0, 5.555), (-1.0, -5.555)):

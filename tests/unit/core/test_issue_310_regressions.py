@@ -532,11 +532,17 @@ class Issue310RegressionsTests(unittest.TestCase):
         self.assertEqual(tight_blk["status"], "blocked", tight_blk)
         self.assertTrue(any("PitchNS" in msg for msg in tight_blk["issues"]), tight_blk)
 
-        # Round-3 H2: Physically invalid dome pair geometry (negative dimensions/spacing, zero pitch with NElemChamps>1,
-        # unsupported ModuleOrient, grid/dimension mismatch, or invalid 2nd pair) must block even on matching angles
+        # Round-3/4 H2: Physically invalid dome pair geometry (negative dimensions/spacing, zero pitch with NElemChamps>1,
+        # unsupported ModuleOrient, grid/dimension mismatch, invalid 2nd pair, or single-axis Cadre overflow) must reach
+        # geometry validation and block, while valid scenes (default & valid multi-margin Cadre) succeed
         p2_good = pair1_re.group(1).replace("NElemChamps=6", "NElemChamps=3")
         p2_bad_dim = p2_good.replace("PVObject_1", "PVObject_3").replace("NoObjCreated=1", "NoObjCreated=3").replace("NoPairField=2", "NoPairField=4").replace("PVObject_2", "PVObject_4").replace("NoObjCreated=2", "NoObjCreated=4").replace("NoPairField=1", "NoPairField=3").replace("LongShed=21.020000", "LongShed=-5.000000")
         multi_bad_dim = vc1_txt.replace("ListeObjets, list of=2 TShdObject", "ListeObjets, list of=4 TShdObject").replace(pair1_re.group(1), p2_good + p2_bad_dim, 1)
+        cadre_bad_axis = (
+            vc1_txt.replace("Cadre=0.000,0.000,0.000,0.000,", "Cadre=1.000,1.000,1.000,1.000,")
+            .replace("LongShed=21.020000", "LongShed=25.020000")
+            .replace("PitchNS=5.160", "PitchNS=9.000")
+        )
         for idx_b, mut_txt in enumerate((
             vc1_txt.replace("LongShed=21.020000", "LongShed=-5.000000"),
             vc1_txt.replace("ModSpacingX=0.020", "ModSpacingX=-1.000"),
@@ -544,14 +550,38 @@ class Issue310RegressionsTests(unittest.TestCase):
             vc1_txt.replace("ModuleOrient=moPortrait", "ModuleOrient=garbage"),
             vc1_txt.replace("ModuleOrient=moPortrait", "ModuleOrient=moLandscape"),
             multi_bad_dim,
+            cadre_bad_axis,
         )):
-            v_bad = f"VB{idx_b}"
+            v_bad = f"VD{idx_b}"
             (self.ws / "Projects" / f"DomeR2.{v_bad}").write_text(mut_txt, encoding="utf-8-sig")
             blk_h2 = convert_orientation(
-                self.store, project="DomeR2.PRJ", source_variant=v_bad, new_variant="VBY",
+                self.store, project="DomeR2.PRJ", source_variant=v_bad, new_variant="VDY",
                 target_type="dome", params={"tilt_deg": 10.0, "azimuth_deg": 90.0}, dry_run=True,
             )
             self.assertEqual(blk_h2["status"], "blocked", (idx_b, blk_h2))
+            self.assertIn("pvShdArrayDome", " ".join(blk_h2["issues"]), (idx_b, blk_h2))
+
+        cadre_valid = (
+            vc1_txt.replace("Cadre=0.000,0.000,0.000,0.000,", "Cadre=1.000,1.000,1.000,1.000,")
+            .replace("LongShed=21.020000", "LongShed=23.020000")
+            .replace("LargShed=1.996000", "LargShed=3.996000")
+            .replace("PitchNS=5.160", "PitchNS=9.000")
+        )
+        for v_ok, ok_txt in (("VD8", cadre_valid), ("VD9", vc1_txt)):
+            (self.ws / "Projects" / f"DomeR2.{v_ok}").write_text(ok_txt, encoding="utf-8-sig")
+            ok_h2 = convert_orientation(
+                self.store, project="DomeR2.PRJ", source_variant=v_ok, new_variant="VDZ",
+                target_type="dome", params={"tilt_deg": 10.0, "azimuth_deg": 90.0}, dry_run=True,
+            )
+            self.assertEqual(ok_h2["status"], "ready", (v_ok, ok_h2))
+
+        # Round-4 H1: Angle-only reconversion blocks when stored spacing or shed dimensions would drift on rebuild
+        ve0_txt = vc1_txt.replace("ModSpacingX=0.020", "ModSpacingX=0.0208").replace("DXModule=1.052", "DXModule=1.0528").replace("LongShed=21.020000", "LongShed=21.035200")
+        ve1_txt = vc1_txt.replace("LongShed=21.020000", "LongShed=21.040000")
+        for v_drift, d_txt in (("VE0", ve0_txt), ("VE1", ve1_txt)):
+            (self.ws / "Projects" / f"DomeR2.{v_drift}").write_text(d_txt, encoding="utf-8-sig")
+            self.assertEqual(convert_orientation(self.store, project="DomeR2.PRJ", source_variant=v_drift, new_variant="VEY", target_type="dome", params={"tilt_deg": 10.0, "azimuth_deg": 90.0}, dry_run=True)["status"], "ready")
+            self.assertEqual(convert_orientation(self.store, project="DomeR2.PRJ", source_variant=v_drift, new_variant="VEY", target_type="dome", params={"tilt_deg": 15.0, "azimuth_deg": 90.0}, dry_run=True)["status"], "blocked")
 
         # Round-3 M1: Unresolved PAN blocks angle-changing dome rebuild unless explicit dimensions are supplied,
         # while unchanged validated geometry preserves the scene
@@ -583,6 +613,21 @@ class Issue310RegressionsTests(unittest.TestCase):
             target_type="dome", params={"tilt_deg": 0.0004, "azimuth_deg": 90.0}, dry_run=True,
         )
         self.assertEqual(tiny_tilt["status"], "blocked", tiny_tilt)
+
+        # Round-4 Low: Raw two-axis tilt separation validated before quantization, then rechecked after quantization
+        t2_ok = convert_orientation(
+            self.store, project="DomeR2.PRJ", source_variant="VC0", new_variant="VCT",
+            target_type="tracker_2axis", params={"min_tilt_deg": 10.0006, "max_tilt_deg": 11.0006}, dry_run=False,
+        )
+        self.assertEqual(t2_ok["status"], "created", t2_ok)
+        vct_txt = (self.ws / "Projects" / "DomeR2.VCT").read_text(encoding="utf-8-sig")
+        self.assertIn("MinTilt=10.001", vct_txt)
+        self.assertIn("MaxTilt=11.001", vct_txt)
+        t2_bad = convert_orientation(
+            self.store, project="DomeR2.PRJ", source_variant="VC0", new_variant="VCU",
+            target_type="tracker_2axis", params={"min_tilt_deg": 10.0, "max_tilt_deg": 10.9999}, dry_run=True,
+        )
+        self.assertEqual(t2_bad["status"], "blocked", t2_bad)
 
 
 if __name__ == "__main__":

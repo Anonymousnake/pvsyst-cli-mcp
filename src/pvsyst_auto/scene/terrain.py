@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import csv
 from decimal import Decimal, ROUND_FLOOR
+import heapq
 import math
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,6 @@ from pvsyst_auto.scene.exclusions import (
     point_in_polygon,
     point_segment_distance,
     rect_overlaps_any_polygon,
-    rect_overlaps_polygon,
 )
 from pvsyst_auto.validation import finite_number as _finite
 from pvsyst_auto.validation import SEED_RECORD_VERSION, SYNTH_VERSION
@@ -445,51 +445,6 @@ def _box_within_bounds(
     return True
 
 
-def _bounds_violation(
-    u0: float, u1: float, v0: float, v1: float,
-    *, poly_rot: list[tuple[float, float]] | None, setback_m: float, excl_rot: list[list[tuple[float, float]]],
-) -> float:
-    from pvsyst_auto.scene.reader import _rect_inside_polygon
-
-    viol = 0.0
-    if poly_rot is not None:
-        eps = 2e-6 if (u1 - u0 > 1e-5 and v1 - v0 > 1e-5) else 0.0
-        bu0, bu1, bv0, bv1 = u0 + eps, u1 - eps, v0 + eps, v1 - eps
-        samples = (
-            (bu0, bv0), (bu1, bv0), (bu1, bv1), (bu0, bv1),
-            (0.5 * (bu0 + bu1), bv0), (0.5 * (bu0 + bu1), bv1),
-            (bu0, 0.5 * (bv0 + bv1)), (bu1, 0.5 * (bv0 + bv1)),
-            (0.5 * (bu0 + bu1), 0.5 * (bv0 + bv1)),
-        )
-        n_p = len(poly_rot)
-        for sx, sy in samples:
-            d_edge = min(
-                point_segment_distance(sx, sy, poly_rot[i][0], poly_rot[i][1], poly_rot[(i + 1) % n_p][0], poly_rot[(i + 1) % n_p][1])
-                for i in range(n_p)
-            )
-            if not point_in_polygon(sx, sy, poly_rot):
-                viol += d_edge + setback_m + 1e-4
-            elif setback_m > 0.0 and d_edge < setback_m - 1e-7:
-                viol += (setback_m - d_edge) + 1e-4
-        if viol == 0.0 and not _rect_inside_polygon(bu0, bu1, bv0, bv1, poly_rot, setback_m):
-            for px, py in poly_rot:
-                if bu0 - setback_m < px < bu1 + setback_m and bv0 - setback_m < py < bv1 + setback_m:
-                    d_rect = math.hypot(max(0.0, bu0 - px, px - bu1), max(0.0, bv0 - py, py - bv1))
-                    if d_rect == 0.0:
-                        viol += min(px - bu0, bu1 - px, py - bv0, bv1 - py) + setback_m + 1e-3
-                    elif d_rect < setback_m:
-                        viol += (setback_m - d_rect) + 1e-4
-            if viol == 0.0:
-                viol += 1e-3
-    for ep in excl_rot:
-        if rect_overlaps_polygon(u0, u1, v0, v1, ep):
-            exs, eys = [p[0] for p in ep], [p[1] for p in ep]
-            ow = max(0.0, min(u1, max(exs)) - max(u0, min(exs)))
-            oh = max(0.0, min(v1, max(eys)) - max(v0, min(eys)))
-            viol += min(ow, oh) + 1e-3 * math.sqrt(max(1e-12, ow * oh)) + 1e-4
-    return viol
-
-
 def _table_within_bounds(
     tbl: dict[str, Any],
     *,
@@ -513,7 +468,6 @@ def _find_best_permitted_slope(
     tbl_label: Any,
     az_rad: float,
     target_m: int,
-    orig_m: int,
     max_milli: int,
     max_base_slope_deg: float,
     poly_rot: list[tuple[float, float]] | None,
@@ -521,80 +475,106 @@ def _find_best_permitted_slope(
     excl_rot: list[list[tuple[float, float]]],
     top_spacing_m: float | None,
 ) -> float:
-    cache_ok: dict[int, bool] = {}
+    cache: dict[int, tuple[bool, tuple[float, float, float, float]]] = {}
 
-    def _is_ok(m: int) -> bool:
-        if m not in cache_ok:
-            u0, u1, v0, v1 = _table_bounds_box({**tbl, "base_slope_deg": _q_slope(m)}, az_rad=az_rad, top_spacing_m=top_spacing_m)
-            cache_ok[m] = _box_within_bounds(u0, u1, v0, v1, poly_rot=poly_rot, setback_m=setback_m, excl_rot=excl_rot)
-        return cache_ok[m]
+    def _eval(m: int) -> tuple[bool, tuple[float, float, float, float]]:
+        if m not in cache:
+            box = _table_bounds_box({**tbl, "base_slope_deg": _q_slope(m)}, az_rad=az_rad, top_spacing_m=top_spacing_m)
+            cache[m] = (_box_within_bounds(*box, poly_rot=poly_rot, setback_m=setback_m, excl_rot=excl_rot), box)
+        return cache[m]
 
-    def _viol(m: int) -> float:
-        u0, u1, v0, v1 = _table_bounds_box({**tbl, "base_slope_deg": _q_slope(m)}, az_rad=az_rad, top_spacing_m=top_spacing_m)
-        return _bounds_violation(u0, u1, v0, v1, poly_rot=poly_rot, setback_m=setback_m, excl_rot=excl_rot)
-
-    if _is_ok(target_m):
+    ok0, box0 = _eval(target_m)
+    if ok0:
         return _q_slope(target_m)
-    step = min(250, max(1, (2 * max_milli) // 160)) if max_milli > 0 else 1
-    grid_set = set(range(-max_milli, max_milli + 1, step))
-    grid_set.update((-max_milli, 0, max_milli, max(-max_milli, min(max_milli, orig_m)), target_m))
-    grid = sorted(grid_set)
-    feasible = [m for m in grid if _is_ok(m)]
-    if not feasible and max_milli > 0:
-        scores = [_viol(m) for m in grid]
-        valleys = [
-            i for i in range(len(grid))
-            if (i == 0 or scores[i] <= scores[i - 1]) and (i == len(grid) - 1 or scores[i] <= scores[i + 1])
-        ]
-        cand_indices = list(dict.fromkeys(sorted(valleys, key=lambda idx: scores[idx]) + sorted(range(len(grid)), key=lambda idx: scores[idx])))[:8]
-        phi = 0.6180339887498949
-        for idx in cand_indices:
-            a, b = float(grid[max(0, idx - 1)]), float(grid[min(len(grid) - 1, idx + 1)])
-            if a == b:
-                continue
-            def _eval_cont(x: float) -> float:
-                mx = max(-max_milli, min(max_milli, round(x)))
-                if _is_ok(mx):
-                    feasible.append(mx)
-                    return 0.0
-                return _bounds_violation(*_table_bounds_box({**tbl, "base_slope_deg": x / 1000.0}, az_rad=az_rad, top_spacing_m=top_spacing_m),
-                                         poly_rot=poly_rot, setback_m=setback_m, excl_rot=excl_rot)
-            x1, x2 = b - phi * (b - a), a + phi * (b - a)
-            f1, f2 = _eval_cont(x1), _eval_cont(x2)
-            for _ in range(18):
-                if f1 <= f2:
-                    b, x2, f2 = x2, x1, f1
-                    x1 = b - phi * (b - a)
-                    f1 = _eval_cont(x1)
-                else:
-                    a, x1, f1 = x1, x2, f2
-                    x2 = a + phi * (b - a)
-                    f2 = _eval_cont(x2)
-                if b - a <= 4.0:
+    if poly_rot is not None:
+        u0_0, u1_0, v0_0, v1_0 = box0
+        eps0 = 2e-6 if (u1_0 - u0_0 > 1e-5 and v1_0 - v0_0 > 1e-5) else 0.0
+        py_min, py_max = min(p[1] for p in poly_rot), max(p[1] for p in poly_rot)
+        if v0_0 + eps0 < py_min + setback_m - 1e-6 or v1_0 - eps0 > py_max - setback_m + 1e-6:
+            raise ValueError(
+                f"Table {tbl_label!r} exceeds site/exclusion bounds at every permitted base_slope_deg in [-{max_base_slope_deg}, +{max_base_slope_deg}]"
+            )
+    long_s = float(tbl.get("long_shed_m", 4.0))
+    larg_s = float(tbl.get("larg_shed_m", 2.0))
+    tilt_rad = math.radians(float(tbl.get("tilt_deg", 20.0)))
+    lip = (0.5 * long_s + abs(larg_s * math.sin(tilt_rad))) * (math.pi / 180_000.0)
+
+    def _cert_infeasible(a: int, b: int, mid: int, box: tuple[float, float, float, float]) -> bool:
+        u0, u1, v0, v1 = box
+        pad = lip * max(mid - a, b - mid) + 1e-5
+        if poly_rot is not None:
+            eps = 2e-6 if (u1 - u0 > 1e-5 and v1 - v0 > 1e-5) else 0.0
+            bu0, bu1, bv0, bv1 = u0 + eps, u1 - eps, v0 + eps, v1 - eps
+            n_p = len(poly_rot)
+            samples = (
+                (bu0, bv0), (bu1, bv0), (bu1, bv1), (bu0, bv1),
+                (0.5 * (bu0 + bu1), bv0), (0.5 * (bu0 + bu1), bv1),
+                (bu0, 0.5 * (bv0 + bv1)), (bu1, 0.5 * (bv0 + bv1)),
+                (0.5 * (bu0 + bu1), 0.5 * (bv0 + bv1)),
+            )
+            for sx, sy in samples:
+                d_edge = min(
+                    point_segment_distance(sx, sy, poly_rot[i][0], poly_rot[i][1], poly_rot[(i + 1) % n_p][0], poly_rot[(i + 1) % n_p][1])
+                    for i in range(n_p)
+                )
+                if not point_in_polygon(sx, sy, poly_rot):
+                    if d_edge > pad + 1e-6:
+                        return True
+                elif setback_m > 0.0 and d_edge < setback_m - pad - 1e-6:
+                    return True
+            cu0, cu1 = bu0 + pad, bu1 - pad
+            if cu0 <= cu1 and any(cu0 <= px <= cu1 and bv0 <= py <= bv1 for px, py in poly_rot):
+                return True
+        if excl_rot:
+            cu0_ex, cu1_ex = u0 + pad, u1 - pad
+            if cu0_ex < cu1_ex and rect_overlaps_any_polygon(cu0_ex, cu1_ex, v0, v1, excl_rot):
+                return True
+        return False
+
+    def _key(a: int, b: int) -> tuple[int, int, int, int]:
+        d = 0 if a <= target_m <= b else min(abs(a - target_m), abs(b - target_m))
+        mabs = 0 if a <= 0 <= b else min(abs(a), abs(b))
+        return (d, mabs, a, b)
+
+    heap: list[tuple[int, int, int, int]] = []
+    if -max_milli < target_m:
+        heapq.heappush(heap, _key(-max_milli, target_m - 1))
+    if target_m < max_milli:
+        heapq.heappush(heap, _key(target_m + 1, max_milli))
+
+    best_m: int | None = None
+    best_score: tuple[int, int] | None = None
+    while heap:
+        d, mabs, a, b = heapq.heappop(heap)
+        if best_score is not None and (d, mabs) >= best_score:
+            break
+        if b - a <= 4:
+            for m in sorted(range(a, b + 1), key=lambda v: (abs(v - target_m), abs(v))):
+                sc = (abs(m - target_m), abs(m))
+                if best_score is not None and sc >= best_score:
                     break
-            for mx in range(max(-max_milli, int(math.floor(a)) - 1), min(max_milli, int(math.ceil(b)) + 1) + 1):
-                if _is_ok(mx):
-                    feasible.append(mx)
-    if not feasible:
+                if _eval(m)[0]:
+                    best_m, best_score = m, sc
+                    break
+            continue
+        mid = (a + b) // 2
+        ok, box = _eval(mid)
+        if ok:
+            sc = (abs(mid - target_m), abs(mid))
+            if best_score is None or sc < best_score:
+                best_m, best_score = mid, sc
+        elif _cert_infeasible(a, b, mid, box):
+            continue
+        if a < mid:
+            heapq.heappush(heap, _key(a, mid - 1))
+        if mid < b:
+            heapq.heappush(heap, _key(mid + 1, b))
+
+    if best_m is None:
         raise ValueError(
             f"Table {tbl_label!r} exceeds site/exclusion bounds at every permitted base_slope_deg in [-{max_base_slope_deg}, +{max_base_slope_deg}]"
         )
-    left_ok = max((m for m in feasible if m <= target_m), default=None)
-    right_ok = min((m for m in feasible if m >= target_m), default=None)
-    best_m = min(feasible, key=lambda m: (abs(m - target_m), abs(m)))
-    for cand_ok in (m for m in (left_ok, right_ok) if m is not None):
-        lo, hi = cand_ok, target_m
-        while abs(hi - lo) > 1:
-            mid = (lo + hi) // 2 if lo < hi else (lo + hi + 1) // 2
-            if mid == lo or mid == hi:
-                break
-            if _is_ok(mid):
-                lo = mid
-            else:
-                hi = mid
-        if abs(lo - target_m) < abs(best_m - target_m) or (abs(lo - target_m) == abs(best_m - target_m) and abs(lo) < abs(best_m)):
-            best_m = lo
-    if not _is_ok(best_m):
+    if not _eval(best_m)[0]:
         raise ValueError(f"Selected base_slope_deg failed final bounds verification for table {tbl_label!r}")
     return _q_slope(best_m)
 
@@ -621,7 +601,6 @@ def drape_shed_tables_on_terrain(
     draped: list[dict[str, Any]] = []
     for tbl_idx, tbl in enumerate(tables):
         t = dict(tbl)
-        orig_slope = float(t.get("base_slope_deg", 0.0))
         ox, oy, _ = t["origin_m"]
         z_ground, _ = mesh.sample(ox, oy)
         z_new = round(z_ground + ground_clearance_m, 6)
@@ -638,7 +617,7 @@ def drape_shed_tables_on_terrain(
                 poly_rot = [_rotate(x, y, az_rad) for x, y in poly_world] if poly_world is not None else None
                 excl_rot = [[_rotate(x, y, az_rad) for x, y in ep] for ep in excl_world]
                 final_slope = _find_best_permitted_slope(
-                    t, tbl_label=t.get("name", tbl_idx), az_rad=az_rad, target_m=target_m, orig_m=round(orig_slope * 1000),
+                    t, tbl_label=t.get("name", tbl_idx), az_rad=az_rad, target_m=target_m,
                     max_milli=max_milli, max_base_slope_deg=max_base_slope_deg,
                     poly_rot=poly_rot, setback_m=setback_m, excl_rot=excl_rot, top_spacing_m=top_spacing_m,
                 )
