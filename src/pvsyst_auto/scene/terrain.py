@@ -488,7 +488,7 @@ def _find_best_permitted_slope(
         return _q_slope(target_m)
     if poly_rot is not None:
         u0_0, u1_0, v0_0, v1_0 = box0
-        eps0 = 2e-6 if (u1_0 - u0_0 > 1e-5 and v1_0 - v0_0 > 1e-5) else 0.0
+        eps0 = 2e-6 if (v1_0 - v0_0 > 1e-5) else 0.0
         py_min, py_max = min(p[1] for p in poly_rot), max(p[1] for p in poly_rot)
         if v0_0 + eps0 < py_min + setback_m - 1e-6 or v1_0 - eps0 > py_max - setback_m + 1e-6:
             raise ValueError(
@@ -522,13 +522,15 @@ def _find_best_permitted_slope(
                         return True
                 elif setback_m > 0.0 and d_edge < setback_m - pad - 1e-6:
                     return True
-            cu0, cu1 = bu0 + pad, bu1 - pad
-            if cu0 <= cu1 and any(cu0 <= px <= cu1 and bv0 <= py <= bv1 for px, py in poly_rot):
+            cu0, cu1, cv0, cv1 = bu0 + pad, bu1 - pad, bv0 + 1e-5, bv1 - 1e-5
+            if cu0 < cu1 and cv0 < cv1 and any(cu0 < px < cu1 and cv0 < py < cv1 for px, py in poly_rot):
                 return True
         if excl_rot:
-            cu0_ex, cu1_ex = u0 + pad, u1 - pad
-            if cu0_ex < cu1_ex and rect_overlaps_any_polygon(cu0_ex, cu1_ex, v0, v1, excl_rot):
-                return True
+            cu0_ex, cu1_ex, cv0_ex, cv1_ex = u0 + pad, u1 - pad, v0 + 1e-5, v1 - 1e-5
+            if cu0_ex < cu1_ex and cv0_ex < cv1_ex:
+                tol_ex = 1e-7 * max(u1 - u0 + 2.0 * pad, v1 - v0 + 2e-5, 1.0) / max(cu1_ex - cu0_ex, cv1_ex - cv0_ex, 1.0) + 1e-12
+                if rect_overlaps_any_polygon(cu0_ex, cu1_ex, cv0_ex, cv1_ex, excl_rot, tol=tol_ex):
+                    return True
         return False
 
     def _key(a: int, b: int) -> tuple[int, int, int, int]:

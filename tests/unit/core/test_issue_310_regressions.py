@@ -629,6 +629,62 @@ class Issue310RegressionsTests(unittest.TestCase):
         )
         self.assertEqual(t2_bad["status"], "blocked", t2_bad)
 
+        # Round-5 M2: Front/back TopSpacing or PitchNS mismatch preserves on matching angles, blocks angle-only rebuild
+        vf0_txt = vc1_txt.replace("TopSpacing=0.200", "TopSpacing=0.203", 1)
+        vf0_txt = re.sub(r"(IsMainField=False\s+)TopSpacing=0\.200", r"\g<1>TopSpacing=0.204", vf0_txt, count=1)
+        vf1_txt = re.sub(r"(NoOrient=2.*?)PitchNS=5\.160", r"\g<1>PitchNS=5.161", vc1_txt, count=1, flags=re.S)
+        self.assertNotEqual(vf0_txt, vc1_txt)
+        self.assertNotEqual(vf1_txt, vc1_txt)
+        for v_src, v_keep, tok_f, tok_b in (
+            ("VF0", "VF3", "TopSpacing=0.203", "TopSpacing=0.204"),
+            ("VF1", "VF4", "PitchNS=5.160", "PitchNS=5.161"),
+        ):
+            src_txt = vf0_txt if v_src == "VF0" else vf1_txt
+            (self.ws / "Projects" / f"DomeR2.{v_src}").write_text(src_txt, encoding="utf-8-sig")
+            keep_r5 = convert_orientation(
+                self.store, project="DomeR2.PRJ", source_variant=v_src, new_variant=v_keep,
+                target_type="dome", params={"tilt_deg": 10.0, "azimuth_deg": 90.0}, dry_run=False,
+            )
+            self.assertEqual(keep_r5["status"], "created", (v_src, keep_r5))
+            kept_txt = (self.ws / "Projects" / f"DomeR2.{v_keep}").read_text(encoding="utf-8-sig")
+            self.assertIn(tok_f, kept_txt)
+            self.assertIn(tok_b, kept_txt)
+            blk_r5 = convert_orientation(
+                self.store, project="DomeR2.PRJ", source_variant=v_src, new_variant="VFY",
+                target_type="dome", params={"tilt_deg": 15.0, "azimuth_deg": 90.0}, dry_run=True,
+            )
+            self.assertEqual(blk_r5["status"], "blocked", (v_src, blk_r5))
+
+        # Round-5 L1: Stored PanneauPVName module identity preserved on matching angles, blocked if rebuild would change it
+        vf2_txt = re.sub(r"PanneauPVName=[^;\r\n]+;", "PanneauPVName=SiteCustom;", vc1_txt)
+        self.assertIn("PanneauPVName=SiteCustom;1.032;1.996", vf2_txt)
+        (self.ws / "Projects" / "DomeR2.VF2").write_text(vf2_txt, encoding="utf-8-sig")
+        keep_pan = convert_orientation(
+            self.store, project="DomeR2.PRJ", source_variant="VF2", new_variant="VF5",
+            target_type="dome", params={"tilt_deg": 10.0, "azimuth_deg": 90.0}, dry_run=False,
+        )
+        self.assertEqual(keep_pan["status"], "created", keep_pan)
+        self.assertIn("PanneauPVName=SiteCustom;1.032;1.996", (self.ws / "Projects" / "DomeR2.VF5").read_text(encoding="utf-8-sig"))
+        blk_pan = convert_orientation(
+            self.store, project="DomeR2.PRJ", source_variant="VF2", new_variant="VFZ",
+            target_type="dome", params={"tilt_deg": 15.0, "azimuth_deg": 90.0}, dry_run=True,
+        )
+        self.assertEqual(blk_pan["status"], "blocked", blk_pan)
+
+        # Round-5 L2: Two-axis tracker azimuth limits enforce raw and quantized min_phi_deg < max_phi_deg
+        for v_id, lo, hi in (("VCV", 0.0, 0.0), ("VCW", -0.0004, 0.0004)):
+            bad_az = convert_orientation(
+                self.store, project="DomeR2.PRJ", source_variant="VC0", new_variant=v_id,
+                target_type="tracker_2axis", params={"min_phi_deg": lo, "max_phi_deg": hi}, dry_run=True,
+            )
+            self.assertEqual(bad_az["status"], "blocked", (lo, hi, bad_az))
+            self.assertIn("min_phi_deg", " ".join(bad_az["issues"]), (lo, hi, bad_az))
+        ok_az = convert_orientation(
+            self.store, project="DomeR2.PRJ", source_variant="VC0", new_variant="VCX",
+            target_type="tracker_2axis", params={"min_phi_deg": -0.001, "max_phi_deg": 0.001}, dry_run=True,
+        )
+        self.assertEqual(ok_az["status"], "ready", ok_az)
+
 
 if __name__ == "__main__":
     unittest.main()

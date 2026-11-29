@@ -521,6 +521,14 @@ def _build_orientation_block(target_type: str, params: dict[str, Any], *, eol: s
     from pvsyst_auto.project.synthesize import _fmt_angle
 
     ft = TARGET_TYPES[target_type]
+
+    def _phi_pair(d_lo: float, d_hi: float, lo_lim: float, hi_lim: float) -> tuple[float, float]:
+        r_lo = _finite(params.get("min_phi_deg", d_lo), "min_phi_deg", lo_lim, 0.0)
+        r_hi = _finite(params.get("max_phi_deg", d_hi), "max_phi_deg", 0.0, hi_lim)
+        q_lo, q_hi = _q3(r_lo), _q3(r_hi)
+        if r_lo >= r_hi or q_lo >= q_hi:
+            raise ValueError("min_phi_deg must be < max_phi_deg")
+        return q_lo, q_hi
     if target_type == "dome":
         from pvsyst_auto.scene.dome import opposite_azimuth_deg
         tilt = _q3(_finite(params.get("tilt_deg", 10.0), "tilt_deg", 0.0, 90.0))
@@ -573,13 +581,7 @@ def _build_orientation_block(target_type: str, params: dict[str, Any], *, eol: s
         meta = {"field_type": ft, "tilt_deg": tilt, "azimuth_deg": azim, "pitch_m": pitch, "collector_width_m": width, "shed_count": n_sheds}
     elif target_type == "tracker_ns":
         axis_az = _q3(_finite(params.get("axis_azimuth_deg", 0.0), "axis_azimuth_deg", -180.0, 180.0))
-        raw_min_phi = _finite(params.get("min_phi_deg", -60.0), "min_phi_deg", -90.0, 0.0)
-        raw_max_phi = _finite(params.get("max_phi_deg", 60.0), "max_phi_deg", 0.0, 90.0)
-        if raw_min_phi >= raw_max_phi:
-            raise ValueError("min_phi_deg must be < max_phi_deg")
-        min_phi, max_phi = _q3(raw_min_phi), _q3(raw_max_phi)
-        if min_phi >= max_phi:
-            raise ValueError("min_phi_deg must be < max_phi_deg")
+        min_phi, max_phi = _phi_pair(-60.0, 60.0, -90.0, 90.0)
         pitch = _finite(params.get("pitch_m", 6.0), "pitch_m", 0.5, 200.0)
         width = _finite(params.get("collector_width_m", 2.3), "collector_width_m", 0.2, pitch - 0.05)
         bt = params.get("backtracking", True)
@@ -591,8 +593,7 @@ def _build_orientation_block(target_type: str, params: dict[str, Any], *, eol: s
         meta = {"field_type": ft, "axis_azimuth_deg": axis_az, "min_phi_deg": min_phi, "max_phi_deg": max_phi, "pitch_m": pitch, "collector_width_m": width, "backtracking": bt}
     else:
         axis_az = _q3(_finite(params.get("axis_azimuth_deg", 0.0), "axis_azimuth_deg", -180.0, 180.0))
-        min_phi = _q3(_finite(params.get("min_phi_deg", -120.0), "min_phi_deg", -180.0, 0.0))
-        max_phi = _q3(_finite(params.get("max_phi_deg", 120.0), "max_phi_deg", 0.0, 180.0))
+        min_phi, max_phi = _phi_pair(-120.0, 120.0, -180.0, 180.0)
         raw_min_tilt = _finite(params.get("min_tilt_deg", 10.0), "min_tilt_deg", 0.0, 85.0)
         raw_max_tilt = _finite(params.get("max_tilt_deg", 80.0), "max_tilt_deg", 0.0, 90.0)
         if raw_max_tilt < raw_min_tilt + 1.0 - 1e-12:
@@ -713,13 +714,14 @@ def _attach_dome_shading(
             raise ValueError("Dual-face dome conversion requires matching PAN module dimensions across subarrays (or explicit module_width_m/module_length_m)")
         if dome_shds:
             p0 = pairs[0]
-            rebuilt_long = p0["n_cols"] * w0 + max(0, p0["n_cols"] - 1) * 0.02
-            rebuilt_larg = p0["n_rows"] * l0 + max(0, p0["n_rows"] - 1) * 0.02
-            if (abs(p0["mw"] - round(w0, 3)) > 1e-6 or abs(p0["ml"] - round(l0, 3)) > 1e-6
+            rebuilt_long = round(p0["n_cols"] * w0 + max(0, p0["n_cols"] - 1) * 0.02, 6)
+            rebuilt_larg = round(p0["n_rows"] * l0 + max(0, p0["n_rows"] - 1) * 0.02, 6)
+            if (p0["pan_name"] != mod_name or p0["pan_name_b"] != mod_name
+                    or abs(p0["mw"] - round(w0, 3)) > 1e-6 or abs(p0["ml"] - round(l0, 3)) > 1e-6
                     or abs(p0["mw_b"] - round(w0, 3)) > 1e-6 or abs(p0["ml_b"] - round(l0, 3)) > 1e-6
-                    or abs(p0["long_shed"] - rebuilt_long) > 1e-5 or abs(p0["long_shed_b"] - rebuilt_long) > 1e-5
-                    or abs(p0["larg_shed"] - rebuilt_larg) > 1e-5 or abs(p0["larg_shed_b"] - rebuilt_larg) > 1e-5):
-                raise ValueError("Cannot rebuild existing dome 3D scene without altering stored module or shed dimensions")
+                    or abs(p0["long_shed"] - rebuilt_long) > 1e-6 or abs(p0["long_shed_b"] - rebuilt_long) > 1e-6
+                    or abs(p0["larg_shed"] - rebuilt_larg) > 1e-6 or abs(p0["larg_shed_b"] - rebuilt_larg) > 1e-6):
+                raise ValueError("Cannot rebuild existing dome 3D scene without altering stored module identity or shed dimensions")
         mw, ml = w0, l0
     if mod_name is None:
         mod_name = Path(pan_names[0]).stem if pan_names and pan_names[0] else "Module"

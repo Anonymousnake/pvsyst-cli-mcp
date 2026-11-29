@@ -13,7 +13,7 @@ from pvsyst_auto.scene.dome import build_dome_3d_shading, dome_footprint_depth_m
 from pvsyst_auto.scene.dxf_import import parse_ascii_dxf
 from pvsyst_auto.scene.exclusions import point_in_polygon, rect_overlaps_polygon
 from pvsyst_auto.scene.reader import plan_ground_polygon_layout
-from pvsyst_auto.scene.terrain import build_terrain_mesh, drape_shed_tables_on_terrain
+from pvsyst_auto.scene.terrain import _table_within_bounds, build_terrain_mesh, drape_shed_tables_on_terrain
 from pvsyst_auto.workflows.design import prepare_design_project
 from pvsyst_auto.workflows.report_layout import _table_corners_3d, build_layout_figures, resolve_report_layout
 from tests._fixtures import init_full_workspace
@@ -180,6 +180,28 @@ class Issue309RegressionsTests(unittest.TestCase):
         self.assertEqual(m4_r4_draped[0]["base_slope_deg"], 3.12)
         for cx, cy, _ in _table_corners_3d({**m4_r4_draped[0], "kind": "fixed", "type_origine": 2}):
             self.assertTrue(-5.03046698908271 - 1e-6 <= cx <= 4.992588662127099 + 1e-6 and -1e-6 <= cy <= 5.0 + 1e-6, (cx, cy))
+
+        # Round-5 M1: Collinear vertex on horizontal rectangle boundary at zero setback must not prune feasible slopes
+        r5_poly = [
+            [-5.274130270986298, 0.5359003848622451],
+            [0.0, 0.5359003848622451],
+            [4.922709527304709, 0.5359003848622451],
+            [4.922709527304709, 5.0],
+            [-5.274130270986298, 5.0],
+        ]
+        r5_tbl = [{"name": "R5Collinear", "origin_m": [0.0, 4.0, 0.8], "long_shed_m": 10.0, "larg_shed_m": 4.0,
+                   "tilt_deg": 30.0, "azimuth_deg": 0.0, "base_slope_deg": 0.0}]
+        r5_draped = drape_shed_tables_on_terrain(
+            r5_tbl, m4_flat, ground_clearance_m=0.8, follow_slope=True,
+            max_base_slope_deg=20.0, site_polygon=r5_poly, setback_m=0.0,
+        )
+        self.assertEqual(r5_draped[0]["base_slope_deg"], 10.088)
+        self.assertTrue(
+            _table_within_bounds(
+                r5_draped[0], poly_world=[tuple(p) for p in r5_poly],
+                setback_m=0.0, excl_world=[], top_spacing_m=None,
+            )
+        )
 
         # Round-3 L1: Quantized base_slope_deg never exceeds max_base_slope_deg (e.g. +/-5.5555 -> +/-5.555)
         dz_l1 = math.tan(math.radians(5.5555)) * 20.0

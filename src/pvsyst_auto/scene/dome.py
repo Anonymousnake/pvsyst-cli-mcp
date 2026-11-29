@@ -387,7 +387,7 @@ def validate_dome_shading_scene(shd_objs: list, *, face_mods: int, meta: dict[st
             raise ValueError(f"Negative Cadre margin: {raw!r}")
         return vals  # type: ignore[return-value]
 
-    def _pan_dims(raw: str) -> tuple[float, float]:
+    def _pan_dims(raw: str) -> tuple[str, float, float]:
         parts = raw.rsplit(";", 2)
         if len(parts) != 3:
             raise ValueError(f"Invalid PanneauPVName: {raw!r}")
@@ -395,7 +395,7 @@ def validate_dome_shading_scene(shd_objs: list, *, face_mods: int, meta: dict[st
         ml = _finite(float(parts[2].strip()), "PanneauPVName length")
         if not (0.1 <= mw <= 100.0 and 0.1 <= ml <= 100.0):
             raise ValueError(f"PanneauPVName dimensions out of range: {mw}x{ml}")
-        return mw, ml
+        return parts[0].strip(), mw, ml
 
     by_id: dict[int, Any] = {}
     for blk in shd_objs:
@@ -435,8 +435,8 @@ def validate_dome_shading_scene(shd_objs: list, *, face_mods: int, meta: dict[st
             orig_f, orig_b = _pt3(_blk(front, "DOrigine")), _pt3(_blk(back, "DOrigine"))
             cadre_f = _cadre(_blk(front, "Cadre", "0,0,0,0,"))
             cadre_b = _cadre(_blk(back, "Cadre", "0,0,0,0,"))
-            mw_f, ml_f = _pan_dims(_blk(front, "PanneauPVName"))
-            mw_b, ml_b = _pan_dims(_blk(back, "PanneauPVName"))
+            pan_name_f, mw_f, ml_f = _pan_dims(_blk(front, "PanneauPVName"))
+            pan_name_b, mw_b, ml_b = _pan_dims(_blk(back, "PanneauPVName"))
         except ValueError as exc:
             raise ValueError(f"pvShdArrayDome pair {pair_key} invalid geometry: {exc}") from None
         if (any(abs(f_vals[k] - b_vals[k]) > 1e-3 for k in f_vals)
@@ -463,7 +463,7 @@ def validate_dome_shading_scene(shd_objs: list, *, face_mods: int, meta: dict[st
         n_elems, n_rows, n_cols = f_ints  # type: ignore[misc]
         if b_ints != f_ints:
             raise ValueError(f"pvShdArrayDome pair {pair_key} front/back module counts disagree")
-        footprint = dome_footprint_depth_m(f_vals["larg_shed"], f_vals["tilt"], f_vals["top_gap"])
+        footprint = max(dome_footprint_depth_m(sv["larg_shed"], sv["tilt"], sv["top_gap"]) for sv in (f_vals, b_vals))
         if (n_elems > 1 or f_vals["pitch_ns"] > 0.0 or b_vals["pitch_ns"] > 0.0) and min(f_vals["pitch_ns"], b_vals["pitch_ns"]) <= footprint:
             raise ValueError(f"pvShdArrayDome pair {pair_key} PitchNS ({f_vals['pitch_ns']:.3f}) must exceed footprint depth ({footprint:.3f})")
         cell_w, cell_h = (mw_f, ml_f) if mod_orient == "moPortrait" else (ml_f, mw_f)
@@ -489,24 +489,33 @@ def validate_dome_shading_scene(shd_objs: list, *, face_mods: int, meta: dict[st
                 and abs(dy_f - round(cell_h + f_vals["sy"], 3)) <= 1e-6
                 and abs(dx_b - dx_f) <= 1e-6 and abs(dy_b - dy_f) <= 1e-6
             )
-        exact_3dec_gaps = all(
-            abs(sv["top_gap"] - round(sv["top_gap"], 3)) <= 1e-6 and abs(sv["pitch_ns"] - round(sv["pitch_ns"], 3)) <= 1e-6
-            for sv in (f_vals, b_vals)
+        exact_3dec_gaps = (
+            abs(f_vals["top_gap"] - b_vals["top_gap"]) <= 1e-6
+            and abs(f_vals["pitch_ns"] - b_vals["pitch_ns"]) <= 1e-6
+            and all(
+                abs(sv["top_gap"] - round(sv["top_gap"], 3)) <= 1e-6 and abs(sv["pitch_ns"] - round(sv["pitch_ns"], 3)) <= 1e-6
+                for sv in (f_vals, b_vals)
+            )
         )
         exact_default_single = (
             mod_orient == "moPortrait" and type_orig == "2" and cadre_zero and exact_linear_dxdy and exact_3dec_gaps
+            and pan_name_f == pan_name_b
             and all(abs(o[i] - d) <= 1e-6 for o in (orig_f, orig_b) for i, d in enumerate((0.0, 0.0, 0.5)))
             and all(abs(sv["sx"] - 0.02) <= 1e-6 and abs(sv["sy"] - 0.02) <= 1e-6 and abs(sv["pitch_ew"]) <= 1e-6 for sv in (f_vals, b_vals))
         )
+        angles_match = all(
+            abs(sv["tilt"] - meta["tilt_deg"]) <= 1e-3
+            and abs(sv["base_slope"] - meta["base_slope_deg"]) <= 1e-3
+            and abs(sv["azim"] - meta["azimuth_deg"]) <= 1e-3
+            for sv in (f_vals, b_vals)
+        )
         pairs.append({**f_vals, "origin": orig_f, "module_orient": mod_orient, "type_origine": type_orig,
+                      "pan_name": pan_name_f, "pan_name_b": pan_name_b,
                       "mw": mw_f, "ml": ml_f, "mw_b": mw_b, "ml_b": ml_b,
                       "long_shed_b": b_vals["long_shed"], "larg_shed_b": b_vals["larg_shed"],
-                      "exact_default_single": exact_default_single,
+                      "exact_default_single": exact_default_single, "angles_match": angles_match,
                       "n_elems": n_elems, "n_rows": n_rows, "n_cols": n_cols})
     if (modeled := sum(p["n_elems"] * p["n_rows"] * p["n_cols"] for p in pairs)) != face_mods:
         raise ValueError(f"Existing pvShdArrayDome 3D module count per face ({modeled}) disagrees with electrical design ({face_mods})")
-    all_angles = all(
-        abs(p["tilt"] - meta["tilt_deg"]) <= 1e-3 and abs(p["base_slope"] - meta["base_slope_deg"]) <= 1e-3
-        and abs(p["azim"] - meta["azimuth_deg"]) <= 1e-3 for p in pairs
-    )
+    all_angles = all(p["angles_match"] for p in pairs)
     return pairs, all_angles
