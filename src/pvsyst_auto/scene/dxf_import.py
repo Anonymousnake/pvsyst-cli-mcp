@@ -701,7 +701,7 @@ def _expand_dxf_entities(raw_entities: list[dict[str, Any]], blocks: dict[str, d
 
             entity_counts[t] = entity_counts.get(t, 0) + 1
             m_ent = _mat_mul(mat, _ocs_matrix(ent.get("nx", 0.0), ent.get("ny", 0.0), ent.get("nz", 1.0))) if ("nx" in ent or "ny" in ent or "nz" in ent) else mat
-            z_scale = abs(m_ent[2][2])
+            z_scale = m_ent[2][2]
             if t == "LWPOLYLINE":
                 _charge_verts(len(ent["pts"]))
                 local = _discretize_bulge_chain([(p[0], p[1], ent["z0"], p[2]) for p in ent["pts"]], ent["closed"], _charge_verts, precharged=True)
@@ -716,7 +716,7 @@ def _expand_dxf_entities(raw_entities: list[dict[str, Any]], blocks: dict[str, d
                     m_poly = mat if is_3d_poly else m_ent
                     _charge_verts(len(vlist))
                     local = _discretize_bulge_chain([(v["x"], v["y"], v["z"] if is_3d_poly else ent["z0"], v.get("bulge", 0.0)) for v in vlist], closed, _charge_verts, precharged=True)
-                    expanded.append({"type": "CURVE", "layer": layer, "closed": closed, "thick": ent["thick"] * abs(m_poly[2][2]), "pts": [_apply_mat(m_poly, p) for p in local]})
+                    expanded.append({"type": "CURVE", "layer": layer, "closed": closed, "thick": ent["thick"] * m_poly[2][2], "pts": [_apply_mat(m_poly, p) for p in local]})
             elif t in ("CIRCLE", "ARC", "ELLIPSE", "SPLINE"):
                 if t == "CIRCLE": local, full, tk, mt = _discretize_circle(ent["cx"], ent["cy"], ent["cz"], ent["r"]), True, ent["thick"] * z_scale, m_ent
                 elif t == "ARC": local, full = _discretize_arc(ent["cx"], ent["cy"], ent["cz"], ent["r"], ent["start"], ent["end"]); tk, mt = ent["thick"] * z_scale, m_ent
@@ -809,8 +809,8 @@ def parse_ascii_dxf(workspace: Path, dxf_name: str, *, dxf_layers: dict[str, Any
                 zs_p = [p[2] for p in pts3]
                 zmin, zmax, thick = min(zs_p), max(zs_p), ent["thick"] * scale
                 dz = zmax - zmin
-                if thick > 0.0: z_base, h = zmin, thick
-                elif thick < 0.0: z_base, h = zmin + thick, -thick
+                if thick > 0.0: z_base, h = zmin, dz + thick
+                elif thick < 0.0: z_base, h = zmin + thick, dz - thick
                 elif dz > 0.0: z_base, h = zmin, dz
                 elif zmin > 0.0: z_base, h = 0.0, zmin
                 elif zmin < 0.0: z_base, h = zmin, 0.0

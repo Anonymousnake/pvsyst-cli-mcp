@@ -24,7 +24,6 @@ from pvsyst_auto.project.synthesize import (
 from pvsyst_auto.validation import bounded_number as _finite
 
 STANDALONE_SCOPE = "stand_alone"
-_SUPPORTED_REPORT_LANGUAGES = frozenset({"en", "fr", "de", "es", "it", "pt", "tr", "ko", "zh", "ja", "pl", "ru"})
 DEFAULT_MPPT_CONTROLLER = "Universal_Controller_LA_MPPT.RLT"
 DEFAULT_DIRECT_CONTROLLER = "Universal_Controller_LA_Direct.RLT"
 VALID_GENSET_TYPES = ("Diesel", "Gas", "Essence", "Biogas", "Other")

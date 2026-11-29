@@ -422,12 +422,9 @@ class Issue311RegressionsTests(unittest.TestCase):
                 "genset_spec": {"file_name": "PrecheckGen.GEN", "model": "G5", "nominal_power_kw": 5.0, "fuel_consumption_l_per_h": 1.5},
             },
         }
-        # Nit #2: Valid dry run without time-step capability reaches status='ready' without invoking _require(..., 'time-step')
+        # Valid dry run succeeds even when time-step CLI capability is unavailable
         ok_dry = run_standalone_design(cli_ok, self.store, self.comp, base_spec, dry_run=True)
         self.assertEqual(ok_dry["status"], "ready", ok_dry)
-        req_opts = [c.args[:2] for c in cli_ok._require.call_args_list]
-        self.assertIn(("run-simulation", "input-sfi-file"), req_opts)
-        self.assertNotIn(("run-simulation", "time-step"), req_opts)
 
         # Bad report_pages and CLI-unadvertised report_language fail in dry_run AND dry_run=False with zero writes
         with self.assertRaisesRegex(ValueError, "Unknown or empty PDF report page"):

@@ -432,6 +432,33 @@ class Issue309RegressionsTests(unittest.TestCase):
         self.assertAlmostEqual(min(zs_r2), 1.0, places=5)
         self.assertAlmostEqual(max(zs_r2), 4.0, places=5)
 
+        # Round-7 Medium #1: Reversed DXF extrusion normal (0, 0, -1) preserves signed Z direction
+        dxf_r7 = "\n".join([
+            "0", "SECTION", "2", "HEADER", "9", "$INSUNITS", "70", "6", "0", "ENDSEC",
+            "0", "SECTION", "2", "ENTITIES",
+            "0", "LWPOLYLINE", "8", "SITE_BOUNDARY", "70", "1",
+            "10", "0", "20", "0", "10", "100", "20", "0", "10", "100", "20", "100", "10", "0", "20", "100",
+            # LWPOLYLINE at elev=0, thick=-2, extrusion=(0,0,-1) -> world thick=+2 -> Z in [0, 2]
+            "0", "LWPOLYLINE", "8", "OBSTACLES", "70", "1", "38", "0", "39", "-2",
+            "210", "0", "220", "0", "230", "-1",
+            "10", "10", "20", "10", "10", "14", "20", "10", "10", "14", "20", "14", "10", "10", "20", "14",
+            # LWPOLYLINE at OCS elev=-2 (world Z=+2), thick=+2, extrusion=(0,0,-1) -> world thick=-2 -> Z in [0, 2]
+            "0", "LWPOLYLINE", "8", "OBSTACLES", "70", "1", "38", "-2", "39", "2",
+            "210", "0", "220", "0", "230", "-1",
+            "10", "20", "20", "10", "10", "24", "20", "10", "10", "24", "20", "14", "10", "20", "20", "14",
+            # CIRCLE at cz=0, r=2, thick=-2, extrusion=(0,0,-1) -> world thick=+2 -> Z in [0, 2]
+            "0", "CIRCLE", "8", "OBSTACLES", "10", "32", "20", "12", "30", "0", "39", "-2", "40", "2",
+            "210", "0", "220", "0", "230", "-1",
+            "0", "ENDSEC", "0", "EOF",
+        ]) + "\n"
+        (self.ws / "UserData" / "RevExtr.dxf").write_text(dxf_r7, encoding="utf-8")
+        r7_parsed = parse_ascii_dxf(self.ws, "RevExtr.dxf")
+        self.assertEqual(len(r7_parsed["obstacles"]), 3)
+        for obs in r7_parsed["obstacles"]:
+            zs_obs = [v[2] for v in obs["vertices"]]
+            self.assertAlmostEqual(min(zs_obs), 0.0, places=5, msg=obs["name"])
+            self.assertAlmostEqual(max(zs_obs), 2.0, places=5, msg=obs["name"])
+
     def test_resolve_report_layout_preserves_vcx_and_validates_strictly(self) -> None:
         vc_txt = "\n".join([
             "PVObject_=pvVCalcul",
