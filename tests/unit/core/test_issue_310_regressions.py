@@ -670,6 +670,20 @@ class Issue310RegressionsTests(unittest.TestCase):
             target_type="dome", params={"tilt_deg": 15.0, "azimuth_deg": 90.0}, dry_run=True,
         )
         self.assertEqual(blk_pan["status"], "blocked", blk_pan)
+        exp_same = convert_orientation(
+            self.store, project="DomeR2.PRJ", source_variant="VF2", new_variant="VF6",
+            target_type="dome", params={"tilt_deg": 10.0, "azimuth_deg": 90.0, "module_width_m": 1.032, "module_length_m": 1.996}, dry_run=False,
+        )
+        self.assertEqual(exp_same["status"], "created", exp_same)
+        vf6_txt = (self.ws / "Projects" / "DomeR2.VF6").read_text(encoding="utf-8-sig")
+        self.assertIn("PanneauPVName=SiteCustom;1.032;1.996", vf6_txt)
+        self.assertNotIn("Mono440;1.032;1.996", vf6_txt)
+        exp_upd = convert_orientation(
+            self.store, project="DomeR2.PRJ", source_variant="VF2", new_variant="VF7",
+            target_type="dome", params={"tilt_deg": 15.0, "azimuth_deg": 90.0, "module_width_m": 1.1, "module_length_m": 2.0}, dry_run=False,
+        )
+        self.assertEqual(exp_upd["status"], "created", exp_upd)
+        self.assertIn("PanneauPVName=SiteCustom;1.100;2.000", (self.ws / "Projects" / "DomeR2.VF7").read_text(encoding="utf-8-sig"))
 
         # Round-5 L2: Two-axis tracker azimuth limits enforce raw and quantized min_phi_deg < max_phi_deg
         for v_id, lo, hi in (("VCV", 0.0, 0.0), ("VCW", -0.0004, 0.0004)):

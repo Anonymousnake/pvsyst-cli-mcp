@@ -499,7 +499,7 @@ def validate_dome_shading_scene(shd_objs: list, *, face_mods: int, meta: dict[st
         )
         exact_default_single = (
             mod_orient == "moPortrait" and type_orig == "2" and cadre_zero and exact_linear_dxdy and exact_3dec_gaps
-            and pan_name_f == pan_name_b
+            and bool(pan_name_f) and pan_name_f == pan_name_b
             and all(abs(o[i] - d) <= 1e-6 for o in (orig_f, orig_b) for i, d in enumerate((0.0, 0.0, 0.5)))
             and all(abs(sv["sx"] - 0.02) <= 1e-6 and abs(sv["sy"] - 0.02) <= 1e-6 and abs(sv["pitch_ew"]) <= 1e-6 for sv in (f_vals, b_vals))
         )

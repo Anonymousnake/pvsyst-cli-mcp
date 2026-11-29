@@ -13,7 +13,7 @@ from pvsyst_auto.scene.dome import build_dome_3d_shading, dome_footprint_depth_m
 from pvsyst_auto.scene.dxf_import import parse_ascii_dxf
 from pvsyst_auto.scene.exclusions import point_in_polygon, rect_overlaps_polygon
 from pvsyst_auto.scene.reader import plan_ground_polygon_layout
-from pvsyst_auto.scene.terrain import _table_within_bounds, build_terrain_mesh, drape_shed_tables_on_terrain
+from pvsyst_auto.scene.terrain import build_terrain_mesh, drape_shed_tables_on_terrain
 from pvsyst_auto.workflows.design import prepare_design_project
 from pvsyst_auto.workflows.report_layout import _table_corners_3d, build_layout_figures, resolve_report_layout
 from tests._fixtures import init_full_workspace
@@ -196,12 +196,12 @@ class Issue309RegressionsTests(unittest.TestCase):
             max_base_slope_deg=20.0, site_polygon=r5_poly, setback_m=0.0,
         )
         self.assertEqual(r5_draped[0]["base_slope_deg"], 10.088)
-        self.assertTrue(
-            _table_within_bounds(
-                r5_draped[0], poly_world=[tuple(p) for p in r5_poly],
-                setback_m=0.0, excl_world=[], top_spacing_m=None,
+        for cx, cy, _ in _table_corners_3d({**r5_draped[0], "kind": "fixed", "type_origine": 2}):
+            self.assertTrue(
+                -5.274130270986298 - 3e-6 <= cx <= 4.922709527304709 + 3e-6
+                and 0.5359003848622451 - 3e-6 <= cy <= 5.0 + 3e-6,  # 2e-6 boundary eps + 1e-6 float slack
+                (cx, cy),
             )
-        )
 
         # Round-3 L1: Quantized base_slope_deg never exceeds max_base_slope_deg (e.g. +/-5.5555 -> +/-5.555)
         dz_l1 = math.tan(math.radians(5.5555)) * 20.0

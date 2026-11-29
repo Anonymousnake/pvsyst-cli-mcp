@@ -724,7 +724,7 @@ def _attach_dome_shading(
                 raise ValueError("Cannot rebuild existing dome 3D scene without altering stored module identity or shed dimensions")
         mw, ml = w0, l0
     if mod_name is None:
-        mod_name = Path(pan_names[0]).stem if pan_names and pan_names[0] else "Module"
+        mod_name = pairs[0]["pan_name"] if dome_shds else (Path(pan_names[0]).stem if pan_names and pan_names[0] else "Module")
 
     n_rows_raw = params.get("module_rows")
     if n_rows_raw is not None:

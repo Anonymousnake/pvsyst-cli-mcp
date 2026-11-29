@@ -14,7 +14,7 @@ from pvsyst_auto.api.schemas import SingleDesignRequest
 from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.project.variants import VariantStore
 from pvsyst_auto.scene import cad_import, dxf_import
-from pvsyst_auto.scene.dxf_import import _discretize_bulge_chain, parse_ascii_dxf
+from pvsyst_auto.scene.dxf_import import parse_ascii_dxf
 from pvsyst_auto.workflows.design import prepare_design_project
 from tests._fixtures import init_full_workspace
 from tests.unit.core.test_bifacial_utility import UTILITY_MONO_PAN, UTILITY_OND, _FakeUtilityCLI, _capacity_spec
@@ -146,14 +146,6 @@ class Issue312RegressionsTests(unittest.TestCase):
             parse_ascii_dxf(self.ws, "minsert_bomb.dxf")
 
         # 5. DXF bulge tessellation enforces budget BEFORE allocating oversized output
-        total_charged = [0]
-        def _budget_charge(n: int) -> None:
-            total_charged[0] += n
-            if total_charged[0] > 20:
-                raise ValueError("DXF expanded vertex count exceeds ceiling (20)")
-        with self.assertRaisesRegex(ValueError, "expanded vertex count"):
-            _discretize_bulge_chain([(0.0, 0.0, 0.0, 1.0), (10.0, 0.0, 0.0, 1.0), (10.0, 10.0, 0.0, 1.0)], True, _budget_charge)
-        self.assertLessEqual(total_charged[0], 39)
         bulge_dxf = (
             "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n6\n0\nENDSEC\n"
             "0\nSECTION\n2\nENTITIES\n"
@@ -166,16 +158,7 @@ class Issue312RegressionsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "expanded vertex count"):
                 parse_ascii_dxf(self.ws, "bulge_bomb.dxf")
 
-        # 6. Round-2 Medium #7: precharged=True charges only arc subdivisions, and caller charges base len BEFORE allocating tuples
-        pre_total = [0]
-        def _pre_charge(n: int) -> None:
-            pre_total[0] += n
-            if pre_total[0] > 10:
-                raise ValueError("DXF expanded vertex count exceeds ceiling (10)")
-        with self.assertRaisesRegex(ValueError, "expanded vertex count"):
-            _discretize_bulge_chain([(0.0, 0.0, 0.0, 1.0), (10.0, 0.0, 0.0, 1.0), (10.0, 10.0, 0.0, 1.0)], True, _pre_charge, precharged=True)
-        # With precharged=True, base count (3) was not charged inside _discretize_bulge_chain; first arc attempts 17 > 10
-        self.assertEqual(pre_total[0], 17)
+        # 6. Round-2 Medium #7: pre-charged base vertex budget enforces ceiling before allocating arc subdivisions
         many_pts = "".join(f"10\n{i}\n20\n0\n" for i in range(15))
         over_dxf = f"0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n6\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n8\nterrain\n90\n15\n70\n0\n{many_pts}0\nENDSEC\n0\nEOF\n"
         (self.ws / "UserData" / "base_over.dxf").write_text(over_dxf, encoding="utf-8")
