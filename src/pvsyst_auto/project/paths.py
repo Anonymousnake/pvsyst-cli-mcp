@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -129,29 +130,44 @@ def publish_new(path: Path, data: bytes) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def is_reparse_point(path: Path) -> bool:
+    """True for symlinks or Windows directory junctions / reparse points."""
+    if path.is_symlink():
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
+
+
 def workspace_state_dir(workspace: Path, *, create: bool = False) -> Path | None:
     """Resolve an external per-workspace state directory from PVSYST_STATE_DIR when configured."""
     raw = os.environ.get("PVSYST_STATE_DIR", "").strip()
     if not raw:
         return None
     raw_path = Path(raw).expanduser()
-    if raw_path.is_symlink():
-        raise ValueError("PVSYST_STATE_DIR must not be a symlink")
+    if is_reparse_point(raw_path):
+        raise ValueError("PVSYST_STATE_DIR must not be a symlink or reparse point")
     state_root = raw_path.resolve(strict=False)
     ws_resolved = workspace.resolve(strict=False)
     if state_root == ws_resolved or ws_resolved in state_root.parents or state_root in ws_resolved.parents:
         raise ValueError("PVSYST_STATE_DIR must resolve outside the PVsyst workspace")
-    ws_norm = str(ws_resolved).casefold() if os.name == "nt" else str(ws_resolved)
+    # Use NTFS ordinal lowercase on Windows instead of Unicode casefold() so Straße != Strasse.
+    ws_norm = str(ws_resolved).lower() if os.name == "nt" else str(ws_resolved)
     digest = hashlib.sha256(ws_norm.encode("utf-8")).hexdigest()[:12]
     slug = re.sub(r"[^A-Za-z0-9._-]+", "_", ws_resolved.name).strip("._-") or "workspace"
     target = state_root / f"{slug}_{digest}"
-    if target.is_symlink():
-        raise ValueError("Per-workspace state directory must not be a symlink")
+    if is_reparse_point(target):
+        raise ValueError("Per-workspace state directory must not be a symlink or junction")
     resolved_target = target.resolve(strict=False)
-    if resolved_target.parent != state_root:
-        raise ValueError("Per-workspace state directory resolves outside PVSYST_STATE_DIR")
+    if resolved_target != target:
+        raise ValueError("Per-workspace state directory resolves away from its expected canonical directory")
     if create:
         target.mkdir(parents=True, exist_ok=True)
+        if is_reparse_point(target) or target.resolve(strict=False) != target:
+            raise ValueError("Per-workspace state directory must stay a direct directory under PVSYST_STATE_DIR")
     return resolved_target
 
 

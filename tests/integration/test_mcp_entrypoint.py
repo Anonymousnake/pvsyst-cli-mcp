@@ -164,7 +164,8 @@ class PackageEntrypointTests(unittest.TestCase):
             "import pvsyst_auto.api.projects, pvsyst_auto.api.context as c; assert len(c._strict_arguments) == 39, len(c._strict_arguments)",
             "import pvsyst_auto.api.simulation, pvsyst_auto.api.context as c; assert len(c._strict_arguments) == 39, len(c._strict_arguments)",
             "import pvsyst_auto.api.engineering, pvsyst_auto.api.weather, pvsyst_auto.api.context as c; assert len(c._strict_arguments) == 39, len(c._strict_arguments)",
-            "import pvsyst_auto.api.simulation as s; assert all(hasattr(s, n) for n in ('GridStorageDesign', 'DesignOptionsRequest', 'EngineeringBriefRequest', 'pvsyst_read_results')); ns = {}; exec('from pvsyst_auto.api.simulation import *', ns); assert 'EngineeringChanges' in ns and 'pvsyst_prepare_weather' in ns",
+            "import pvsyst_auto.api.simulation as s; assert all(hasattr(s, n) for n in ('GridStorageDesign', 'DesignOptionsRequest', 'EngineeringBriefRequest', 'pvsyst_read_results')); ns = {}; exec('from pvsyst_auto.api.simulation import *', ns); assert {'EngineeringChanges', 'SingleDesignRequest', 'HouseTaskRequest', 'DesignOptionsRequest', 'pvsyst_prepare_weather'}.issubset(ns)",
+            "import asyncio, types, pvsyst_auto.api.context as c\nc._AUTOLOAD_DONE = False\nmw = c.make_strict_middleware({}, ensure_autoload=True)\nasync def _noop(ctx): return []\nasyncio.run(mw(types.SimpleNamespace(method='tools/list', params=None), _noop))\nassert c._AUTOLOAD_DONE and len(c._strict_arguments) == 39, len(c._strict_arguments)",
             "import threading, importlib\n"
             "b = threading.Barrier(2)\n"
             "errs = []\n"

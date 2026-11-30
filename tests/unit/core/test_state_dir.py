@@ -103,12 +103,40 @@ class StateDirIsolationTests(unittest.TestCase):
                 self.assertEqual(sdir1.parent, state_root.resolve())
                 self.assertEqual(sdir2.parent, state_root.resolve())
 
-    def test_state_dir_inside_workspace_is_rejected(self):
+    def test_state_dir_inside_workspace_is_rejected_and_ordinal_unicode_distinct(self):
         with tempfile.TemporaryDirectory() as td:
-            ws = init_workspace(Path(td) / "PVsyst8.1_Data")
+            root = Path(td)
+            ws = init_workspace(root / "PVsyst8.1_Data")
             with patch.dict(os.environ, {"PVSYST_STATE_DIR": str(ws / "Projects")}):
                 with self.assertRaisesRegex(ValueError, "outside the PVsyst workspace"):
                     paths.workspace_state_dir(ws)
+
+            if os.name == "nt":
+                ws_sharp = root / "Straße" / "PVsyst8.1_Data"
+                ws_double = root / "Strasse" / "PVsyst8.1_Data"
+                state_root = root / "state_out"
+                with patch.dict(os.environ, {"PVSYST_STATE_DIR": str(state_root)}):
+                    self.assertNotEqual(
+                        paths.workspace_state_dir(ws_sharp),
+                        paths.workspace_state_dir(ws_double),
+                    )
+
+    def test_reparse_point_detection_blocks_state_dir_and_backups(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = init_workspace(root / "PVsyst8.1_Data")
+            self._write_sample_pan(ws)
+            self.assertFalse(paths.is_reparse_point(root))
+
+            reparse_stat = type("FakeStat", (), {"st_file_attributes": 0x0400})()
+            with patch.object(paths.os, "lstat", return_value=reparse_stat):
+                self.assertTrue(paths.is_reparse_point(root))
+
+            cstore = ComponentStore(ws)
+            with patch.dict(os.environ, {"PVSYST_STATE_DIR": str(root / "ext_state")}):
+                with patch("pvsyst_auto.components.store.is_reparse_point", side_effect=lambda p: Path(p).name == "component-backups"):
+                    with self.assertRaisesRegex(ValueError, "symlink or junction"):
+                        cstore.backup("PAN", "Sample_450W.PAN")
 
 
 if __name__ == "__main__":
