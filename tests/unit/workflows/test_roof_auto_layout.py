@@ -125,12 +125,15 @@ class RoofAutoLayoutTests(unittest.TestCase):
             self.assertEqual(planned["shading_mode"], "module_layout")
             self.assertIsNotNone(planned["string_layout"])
 
-            # Verify no table overlaps HVAC footprint
+            # Verify no table overlaps HVAC footprint and support plane has >= 0.15 m vertical clearance
             hvac_poly = [(10.0, 6.0), (14.0, 6.0), (14.0, 9.0), (10.0, 9.0)]
+            mesh_by_name = {m["name"]: m for m in planned["house"]["meshes"]}
             for tbl in planned["layout"]["tables"]:
-                ox, oy, _ = tbl["origin_m"]
+                ox, oy, oz = tbl["origin_m"]
                 span = tbl["module_columns"] * 1.134 + (tbl["module_columns"] - 1) * 0.02
                 self.assertFalse(rect_overlaps_polygon(ox, ox + span, oy, oy + 1.66, hvac_poly))
+                sup_min_z = min(v[2] for v in mesh_by_name[tbl["roof_mesh"]]["vertices"])
+                self.assertGreaterEqual(oz - sup_min_z, 0.15 - 1e-6)
 
             _verify_native_scene_gate(ws, comp, store, {}, planned)
 
@@ -183,6 +186,10 @@ class RoofAutoLayoutTests(unittest.TestCase):
             self.assertEqual(planned["orientations"][0]["azimuth_deg"], -90.0)
             self.assertEqual(planned["orientations"][1]["azimuth_deg"], 90.0)
             self.assertEqual(planned["summary"]["total_modules"] % 20, 0)
+            mesh_by_name = {m["name"]: m for m in planned["house"]["meshes"]}
+            for tbl in planned["layout"]["tables"]:
+                sup_min_z = min(v[2] for v in mesh_by_name[tbl["roof_mesh"]]["vertices"])
+                self.assertGreaterEqual(tbl["origin_m"][2] - sup_min_z, 0.15 - 1e-6)
             _verify_native_scene_gate(ws, comp, store, {}, planned)
 
     def test_dxf_roof_and_existing_mesh_auto_layout(self):
