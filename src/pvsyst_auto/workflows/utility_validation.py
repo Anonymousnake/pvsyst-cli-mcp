@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
-from pvsyst_auto.components.editor import pan_validation_fields
+from pvsyst_auto.pvobject import pan_validation_fields
 from pvsyst_auto.engineering.sizing import plan_capacity
 from pvsyst_auto.project.bifacial import normalize_bifacial_spec
 from pvsyst_auto.project.synthesize import synthesize_project_and_variant

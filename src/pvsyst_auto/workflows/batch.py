@@ -12,7 +12,7 @@ import threading
 import time
 from typing import Any
 
-from pvsyst_auto.components.editor import objects as parse_objects
+from pvsyst_auto.pvobject import objects as parse_objects
 from pvsyst_auto.native.cli import (
     PVsystCLI,
     PVsystError,

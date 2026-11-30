@@ -7,7 +7,7 @@ import re
 from statistics import NormalDist
 from typing import Any
 
-from pvsyst_auto.components.editor import ASSIGNMENT, objects, replace_value
+from pvsyst_auto.pvobject import ASSIGNMENT, objects, replace_value
 from pvsyst_auto.validation import NATIVE_TEXT_OR_SEED, SEED_LABEL, finite_number
 
 _P50_HEAD = "P50_P90=TP50_P90"

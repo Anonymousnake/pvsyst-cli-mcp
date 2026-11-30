@@ -8,7 +8,7 @@ from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from typing import Any
 
-from pvsyst_auto.components.editor import ASSIGNMENT, direct_fields, finite, objects, one, replace_value
+from pvsyst_auto.pvobject import ASSIGNMENT, direct_fields, finite, objects, one, replace_value
 from pvsyst_auto.energy.profiles import PEAK_SHAVING_LOAD_ERROR, has_peak_shaving_storage, native_availability
 from pvsyst_auto.native.headless import strip_result_cache
 from pvsyst_auto.project.variant_updates import run_new_variant_transaction

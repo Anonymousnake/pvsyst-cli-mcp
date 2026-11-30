@@ -298,7 +298,7 @@ def preflight_utility_synthesis(
             synth_preview["vc0_text"] = vc0_with_trf
             synth_preview["utility_summary"]["transformers"] = trf_summary
             warnings.extend(trf_summary.get("warnings") or ())
-        from pvsyst_auto.components.editor import objects as parse_objects
+        from pvsyst_auto.pvobject import objects as parse_objects
         parse_objects(synth_preview["vc0_text"].lstrip("\ufeff"))
         return synth_preview, issues, warnings
     except (ValueError, OSError, KeyError) as exc:

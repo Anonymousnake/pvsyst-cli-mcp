@@ -5,7 +5,7 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
-from pvsyst_auto.components.editor import objects, replace_value
+from pvsyst_auto.pvobject import objects, replace_value
 from pvsyst_auto.project.circuit import inventory
 from pvsyst_auto.project.paths import publish_new
 from pvsyst_auto.scene.author import (MAX_TABLES, _num, _rotate_z, check_tables, house_profile,

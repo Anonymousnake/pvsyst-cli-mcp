@@ -10,7 +10,7 @@ from pathlib import Path
 import subprocess
 from typing import Any
 
-from pvsyst_auto.components.editor import objects
+from pvsyst_auto.pvobject import objects
 from pvsyst_auto.engineering.economics import evaluate_economics
 from pvsyst_auto.engineering.comparison import build_project_handoff
 from pvsyst_auto.engineering.sizing import suggest_sizing

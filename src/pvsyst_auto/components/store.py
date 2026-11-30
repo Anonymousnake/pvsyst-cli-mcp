@@ -12,6 +12,7 @@ import threading
 import uuid
 from pathlib import Path
 
+from pvsyst_auto.pvobject import FIELD
 from pvsyst_auto.components.builder import (
     battery_curve_inventory,
     commercial_inventory,
@@ -60,7 +61,6 @@ REQUIRED = {
     "GEN": ("Version", "Flags", "Manufacturer", "Model", "TypeGen", "PNomGen", "CFuelHor"),
     "REV": ("Version", "Flags", "Comment"),
 }
-FIELD = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$")
 REFERENCE = re.compile(r"^\s*(PVModule|GInverter|BatteryFile|GensetFile)\s*=\s*(\S.*?)\s*$")
 REF_KIND = {"PVModule": "PAN", "GInverter": "OND", "BatteryFile": "BTR", "GensetFile": "GEN"}
 MAX_BYTES = 2_000_000

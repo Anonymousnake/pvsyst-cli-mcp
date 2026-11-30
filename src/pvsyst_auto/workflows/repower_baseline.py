@@ -7,7 +7,7 @@ import math
 from pathlib import Path
 from typing import Any
 
-from pvsyst_auto.components.editor import objects, pan_blocks
+from pvsyst_auto.pvobject import objects, pan_blocks
 from pvsyst_auto.components.store import electrical_inventory
 from pvsyst_auto.engineering.economics import evaluate_economics
 from pvsyst_auto.native.cli import VAR_GROUPS, build_sfi

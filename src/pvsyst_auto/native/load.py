@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from pvsyst_auto.components.editor import (
+from pvsyst_auto.pvobject import (
     ASSIGNMENT,
     direct_fields,
     finite,

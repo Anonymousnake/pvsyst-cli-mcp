@@ -11,7 +11,7 @@ import threading
 import uuid
 from pathlib import Path
 
-from pvsyst_auto.components.editor import objects, replace_value, root_block
+from pvsyst_auto.pvobject import objects, replace_value, root_block
 from pvsyst_auto.components.store import ComponentStore, FIELD, MAX_PROJECT_BYTES
 from pvsyst_auto.project import circuit, paths, variant_updates
 from pvsyst_auto.project.paths import battery_reference_name, project_path, project_root

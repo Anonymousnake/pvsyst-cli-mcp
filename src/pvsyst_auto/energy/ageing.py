@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from pvsyst_auto.components.editor import ASSIGNMENT, Profile, objects, one, replace_value
+from pvsyst_auto.pvobject import ASSIGNMENT, Profile, objects, one, replace_value
 from pvsyst_auto.validation import NATIVE_TEXT_OR_SEED, SEED_LABEL, finite_number
 
 AGEING_FLAG2_BIT = 0x00100000

@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import re
 
-from pvsyst_auto.components.editor import objects, replace_value, root_block
+from pvsyst_auto.pvobject import objects, replace_value, root_block
 from pvsyst_auto.components.store import FIELD
 from pvsyst_auto.project.paths import VARIANT_ID_RE
 from pvsyst_auto.project.circuit_core import (

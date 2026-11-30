@@ -10,7 +10,7 @@ import re
 from datetime import datetime, timedelta
 from pathlib import Path, PureWindowsPath
 
-from pvsyst_auto.components.editor import objects, replace_value, root_block
+from pvsyst_auto.pvobject import objects, replace_value, root_block
 from pvsyst_auto.energy.unavailability import (
     _DATE_RE,
     _HEX_FLAG,

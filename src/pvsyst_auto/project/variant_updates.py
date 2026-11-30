@@ -8,7 +8,8 @@ import math
 import re
 from typing import Any
 
-from pvsyst_auto.components.editor import ASSIGNMENT, generator_state, has_object, objects, replace_generator, replace_value
+from pvsyst_auto.components.editor import generator_state, replace_generator
+from pvsyst_auto.pvobject import ASSIGNMENT, has_object, objects, replace_value
 from pvsyst_auto.components.store import FIELD
 from pvsyst_auto.native.load import grid_limit_state, horizon_state, p50_state, replace_grid_limit, replace_horizon, replace_p50
 from pvsyst_auto.project.circuit import (

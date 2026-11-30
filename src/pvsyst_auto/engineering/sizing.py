@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 import re
 
-from pvsyst_auto.components.editor import objects, pan_validation_fields, replace_value, root_block
+from pvsyst_auto.pvobject import objects, pan_validation_fields, replace_value, root_block
 from pvsyst_auto.components.store import electrical_inventory
 from pvsyst_auto.engineering.asymmetric_sizing import search_asymmetric_mppt
 from pvsyst_auto.project.circuit import circuit_nodes, inventory, positive_integer, resize_capacity

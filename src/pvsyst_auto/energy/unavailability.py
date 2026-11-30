@@ -9,7 +9,7 @@ import random
 import re
 from datetime import datetime, timedelta
 
-from pvsyst_auto.components.editor import ASSIGNMENT, objects, replace_value, root_block
+from pvsyst_auto.pvobject import ASSIGNMENT, objects, replace_value, root_block
 from pvsyst_auto.project.paths import workspace_file
 from pvsyst_auto.validation import HEADLESS_RECORD_VERSION, NATIVE_TEXT_OR_SEED, SEED_LABEL
 

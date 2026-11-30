@@ -9,7 +9,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, StrictStr, model_validator
 
-from pvsyst_auto.components.editor import objects, pan_validation_fields
+from pvsyst_auto.pvobject import objects, pan_validation_fields
 from pvsyst_auto.components.store import electrical_inventory
 from pvsyst_auto.engineering.sizing import plan_capacity
 from pvsyst_auto.project.circuit import inventory as grid_inventory, positive_integer
