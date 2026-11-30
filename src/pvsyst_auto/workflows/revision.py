@@ -190,11 +190,13 @@ def load_engineering_run(store, manifest_name, *, project=None, variant=None, cs
 def _context(path, project, variant, site, meteo):
     expected = {"Project": project, "Simulation variant": Path(project).stem + "." + variant, "Geographical Site": site, "Weather data": meteo}
     return verify_native_csv_context(path, expected, mismatch_message="Native output identifies a different project/variant/site/weather")
+from pvsyst_auto.workflows._types import RepowerResult
+
 def run_engineering_task(cli, store, *, source_project, source_variant, new_project, new_variant,
                          objective, year, nominal_dc_power_kw, power_source, changes,
                          declarations=None, report_pages=None, dry_run=True,
                          load_manifest_name="", availability=None,
-                         compare_with_baseline=False, baseline_csv_name=None, economics=None):
+                         compare_with_baseline=False, baseline_csv_name=None, economics=None) -> RepowerResult:
     """One isolated revision and one native annual execution; no automatic retry."""
     record = {"operation": "engineering_revision", "schema_version": 1, "status": "blocked",
               "stage": "preflight", "dry_run": dry_run, "native_consumption_verified": False,

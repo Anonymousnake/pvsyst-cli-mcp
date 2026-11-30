@@ -37,6 +37,7 @@ from pvsyst_auto.project.template import SEED_VARIANT, prepare_standard_template
 from pvsyst_auto.weather.acquisition import download_weather
 from pvsyst_auto.weather.preparation import prepare_weather
 from pvsyst_auto.project.standalone import STANDALONE_SCOPE, run_standalone_design
+from pvsyst_auto.workflows._types import DesignFlowResult
 from pvsyst_auto.workflows.utility import UTILITY_SCOPES, plan_utility_capacity, preflight_utility_synthesis, run_utility_design, validate_utility_spec
 SCOPE = "fixed_unshaded_grid"
 SUPPORTED_SCOPES = (SCOPE, *UTILITY_SCOPES, STANDALONE_SCOPE)
@@ -508,7 +509,7 @@ def _compact_discovery(discovery: dict | None) -> dict | None:
         if rejected_count > 0: summary["hint"] = "Pass verbose=true to expand per-template scan rejection details."
         out["candidates"] = {**candidates, "templates": {"summary": summary, "eligible": eligible}}
     return out
-def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_context=None, allow_window_creation=None, verbose=False):
+def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_context=None, allow_window_creation=None, verbose=False) -> DesignFlowResult:
     result = {"status": "blocked", "stage": "spec", "dry_run": dry_run,
         "execution_preflight_complete": False, "issues": [], "warnings": [], "selected": None,
         "preview": {"discovery": None, "envelope": None, "weather": None, "prepare": None,
@@ -873,11 +874,11 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
     result["status"] = "needs_review" if inherited_review or simulation["status"] == "needs_review" else ("prepared" if prepare_only else "completed")
     result["stage"] = simulation.get("stage") or ("prepared" if prepare_only else "completed")
     return result
-def simulate_design(cli, store, *, spec: dict, dry_run=True, allow_window_creation=None, verbose=False):
+def simulate_design(cli, store, *, spec: dict, dry_run=True, allow_window_creation=None, verbose=False) -> DesignFlowResult:
     """Run the unified single-project design flow for one workspace."""
     with store.lock:
         return _design_flow(cli, store, spec, dry_run, allow_window_creation=allow_window_creation, verbose=verbose)
-def prepare_design_project(cli, store, *, spec: dict, dry_run=True, source_context=None, allow_window_creation=None, verbose=False):
+def prepare_design_project(cli, store, *, spec: dict, dry_run=True, source_context=None, allow_window_creation=None, verbose=False) -> DesignFlowResult:
     """Prepare without an annual run; optional already-bound source provenance stays metadata."""
     with store.lock:
         return _design_flow(cli, store, spec, dry_run, prepare_only=True, source_context=source_context,

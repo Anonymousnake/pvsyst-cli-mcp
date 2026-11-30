@@ -21,6 +21,7 @@ INTEGRATION_SUITES = (
     "tests.unit.core.test_native_profile.NativeProfileTests",
     "tests.unit.core.test_mcp_schema_budget.McpSchemaBudgetTests",
     "tests.unit.core.test_tool_routing_eval.ToolRoutingEvalTests",
+    "tests.unit.core.test_state_dir.StateDirIsolationTests",
 )
 
 

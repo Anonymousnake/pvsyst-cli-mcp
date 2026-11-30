@@ -16,6 +16,7 @@ from pvsyst_auto.scene.reader import plan_ground_polygon_layout, validate_site_p
 from pvsyst_auto.scene.tracker_layout import plan_tracker_polygon_layout
 from pvsyst_auto.weather.acquisition import download_weather
 from pvsyst_auto.weather.preparation import prepare_weather
+from pvsyst_auto.workflows._types import DesignSelectorResult
 from pvsyst_auto.workflows.design import REMOTE_WEATHER_MODES, simulate_design
 from pvsyst_auto.workflows.report import generate_report
 from pvsyst_auto.workflows.utility_validation import _ond_pnom_kw, _pan_physical_fields
@@ -473,7 +474,7 @@ def _prepare_shared_weather(
 
 def compare_design_options(
     cli, store, *, spec: dict[str, Any], dry_run: bool = True, confirm: bool = False
-) -> dict[str, Any]:
+) -> DesignSelectorResult:
     """Compare Sheds, Tracker, and Dome architectures on one parcel under AC, budget, and area constraints."""
     result: dict[str, Any] = {
         "operation": "compare_design_options", "status": "blocked", "dry_run": dry_run,

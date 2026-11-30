@@ -522,6 +522,13 @@ class VariantStore:
         )
 
     def _backup_folder(self) -> Path:
+        state_dir = paths.workspace_state_dir(self.workspace, create=True)
+        if state_dir is not None:
+            folder = state_dir / "variant-backups"
+            if folder.is_symlink() or folder.resolve().parent != state_dir:
+                raise ValueError("Variant backup folder resolves outside PVSYST_STATE_DIR")
+            folder.mkdir(exist_ok=True)
+            return folder
         root = self._root()
         folder = root / ".mcp-variant-backups"
         if folder.is_symlink() or folder.resolve().parent != root:

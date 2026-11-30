@@ -34,7 +34,7 @@ from pvsyst_auto.components.editor import (
     replace_curves,
     replace_value,
 )
-from pvsyst_auto.project.paths import project_name, project_path, replace_checked, variant_id, write_json
+from pvsyst_auto.project.paths import project_name, project_path, replace_checked, variant_id, workspace_state_dir, write_json
 
 KINDS = {
     "PAN": ("PVmodules", "PVModules", "pvModule"),
@@ -417,10 +417,16 @@ class ComponentStore:
 
     def _persist_workspace_index(self, kind: str, items: list[dict]) -> None:
         with self.lock:
-            compos = self.workspace / "ComposPV"
-            index_path = compos / ".mcp-component-index.json"
-            if not compos.is_dir() or compos.is_symlink() or index_path.is_symlink():
-                return
+            state_dir = workspace_state_dir(self.workspace, create=True)
+            if state_dir is not None:
+                index_path = state_dir / "component-index.json"
+                if index_path.is_symlink():
+                    return
+            else:
+                compos = self.workspace / "ComposPV"
+                index_path = compos / ".mcp-component-index.json"
+                if not compos.is_dir() or compos.is_symlink() or index_path.is_symlink():
+                    return
             try:
                 existing = json.loads(index_path.read_text(encoding="utf-8")) if index_path.is_file() else {}
                 if not isinstance(existing, dict):
@@ -490,6 +496,22 @@ class ComponentStore:
         return result
 
     def _backup_folder(self, kind: str) -> Path:
+        state_dir = workspace_state_dir(self.workspace, create=True)
+        if state_dir is not None:
+            raw_base = state_dir / "component-backups"
+            if raw_base.is_symlink():
+                raise ValueError("Backup folder must not be a symlink")
+            base = raw_base.resolve()
+            if base.parent != state_dir:
+                raise ValueError("Backup folder resolves outside PVSYST_STATE_DIR")
+            raw_folder = base / kind
+            if raw_folder.is_symlink():
+                raise ValueError("Backup folder must not be a symlink")
+            folder = raw_folder.resolve()
+            if folder.parent != base:
+                raise ValueError("Backup folder resolves outside PVSYST_STATE_DIR")
+            folder.mkdir(parents=True, exist_ok=True)
+            return folder
         components = (self.workspace / "ComposPV").resolve()
         if components.parent != self.workspace:
             raise ValueError("Component library resolves outside workspace")

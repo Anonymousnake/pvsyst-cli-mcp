@@ -1,6 +1,7 @@
 """Shared workspace paths and atomic file I/O helpers."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -126,6 +127,32 @@ def publish_new(path: Path, data: bytes) -> None:
         (os.rename if os.name == "nt" else os.link)(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def workspace_state_dir(workspace: Path, *, create: bool = False) -> Path | None:
+    """Resolve an external per-workspace state directory from PVSYST_STATE_DIR when configured."""
+    raw = os.environ.get("PVSYST_STATE_DIR", "").strip()
+    if not raw:
+        return None
+    raw_path = Path(raw).expanduser()
+    if raw_path.is_symlink():
+        raise ValueError("PVSYST_STATE_DIR must not be a symlink")
+    state_root = raw_path.resolve(strict=False)
+    ws_resolved = workspace.resolve(strict=False)
+    if state_root == ws_resolved or ws_resolved in state_root.parents or state_root in ws_resolved.parents:
+        raise ValueError("PVSYST_STATE_DIR must resolve outside the PVsyst workspace")
+    ws_norm = str(ws_resolved).casefold() if os.name == "nt" else str(ws_resolved)
+    digest = hashlib.sha256(ws_norm.encode("utf-8")).hexdigest()[:12]
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", ws_resolved.name).strip("._-") or "workspace"
+    target = state_root / f"{slug}_{digest}"
+    if target.is_symlink():
+        raise ValueError("Per-workspace state directory must not be a symlink")
+    resolved_target = target.resolve(strict=False)
+    if resolved_target.parent != state_root:
+        raise ValueError("Per-workspace state directory resolves outside PVSYST_STATE_DIR")
+    if create:
+        target.mkdir(parents=True, exist_ok=True)
+    return resolved_target
 
 
 def write_json(path: Path, record, first: bool = False) -> None:
