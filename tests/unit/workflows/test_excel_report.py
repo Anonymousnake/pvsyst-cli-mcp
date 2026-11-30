@@ -1,0 +1,493 @@
+"""Unit tests for Phase 3 5-sheet live-formula Excel financial workbook & ZIP delivery."""
+from __future__ import annotations
+
+import math
+import re
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+from openpyxl import load_workbook
+
+from pvsyst_auto.components.store import ComponentStore
+from pvsyst_auto.engineering.economics import evaluate_economics
+from pvsyst_auto.project.variants import VariantStore
+from pvsyst_auto.workflows.report import generate_report
+from pvsyst_auto.workflows.revision import export_engineering_delivery
+from tests.unit.workflows.test_report import _write_report_csv
+
+_BANNED_365_RE = re.compile(r"\b(_XLFN\.|XLOOKUP|FILTER|SORT|UNIQUE|LET|LAMBDA|SEQUENCE|IFS|MAXIFS|MINIFS)\b")
+_CELL_REF_RE = re.compile(r"(?:(?P<sheet>[A-Za-z_][A-Za-z0-9_]*)\!)?\$?(?P<col>[A-Z]+)\$?(?P<row>\d+)")
+_RANGE_REF_RE = re.compile(
+    r"(?:(?P<sheet>[A-Za-z_][A-Za-z0-9_]*)\!)?\$?(?P<c1>[A-Z]+)\$?(?P<r1>\d+):\$?(?P<c2>[A-Z]+)\$?(?P<r2>\d+)"
+)
+
+
+def _col_idx(letters: str) -> int:
+    val = 0
+    for ch in letters:
+        val = val * 26 + (ord(ch) - 64)
+    return val
+
+
+def _split_args(arg_str: str) -> list[str]:
+    args, cur, depth, in_str = [], [], 0, False
+    for ch in arg_str:
+        if ch == '"':
+            in_str = not in_str
+            cur.append(ch)
+        elif not in_str:
+            if ch == "(":
+                depth += 1
+                cur.append(ch)
+            elif ch == ")":
+                depth -= 1
+                cur.append(ch)
+            elif ch == "," and depth == 0:
+                args.append("".join(cur).strip())
+                cur = []
+            else:
+                cur.append(ch)
+        else:
+            cur.append(ch)
+    if cur or arg_str.endswith(","):
+        args.append("".join(cur).strip())
+    return args
+
+
+def _npv(rate: float, values: list[float]) -> float:
+    return sum(v / ((1.0 + rate) ** (idx + 1)) for idx, v in enumerate(values))
+
+
+def _irr(values: list[float]) -> float:
+    lo, hi = -0.95, 5.0
+    def f(r: float) -> float:
+        return sum(v / ((1.0 + r) ** t) for t, v in enumerate(values))
+    flo, fhi = f(lo), f(hi)
+    if flo * fhi > 0:
+        raise ValueError("IRR no sign change")
+    for _ in range(120):
+        mid = 0.5 * (lo + hi)
+        fm = f(mid)
+        if abs(fm) < 1e-12:
+            return mid
+        if (flo < 0 < fm) or (flo > 0 > fm):
+            hi = mid
+        else:
+            lo, flo = mid, fm
+    return 0.5 * (lo + hi)
+
+
+class _ExcelFormulaEvaluator:
+    """Strict Excel 2016+ subset evaluator for verifying live formulas against Python economics."""
+
+    def __init__(self, wb):
+        self.wb = wb
+        self.cache: dict[tuple[str, str], object] = {}
+
+    def eval_cell(self, sheet: str, coord: str) -> object:
+        coord = coord.replace("$", "")
+        key = (sheet, coord)
+        if key in self.cache:
+            return self.cache[key]
+        raw = self.wb[sheet][coord].value
+        if isinstance(raw, str) and raw.startswith("="):
+            val = self._eval_expr(sheet, raw[1:])
+        else:
+            val = raw
+        self.cache[key] = val
+        return val
+
+    def _eval_range(self, sheet: str, c1: str, r1: int, c2: str, r2: int) -> list[object]:
+        out: list[object] = []
+        for rr in range(r1, r2 + 1):
+            for cc in range(_col_idx(c1), _col_idx(c2) + 1):
+                col_s = ""
+                x = cc
+                while x:
+                    x, rem = divmod(x - 1, 26)
+                    col_s = chr(65 + rem) + col_s
+                out.append(self.eval_cell(sheet, f"{col_s}{rr}"))
+        return out
+
+    def _eval_expr(self, sheet: str, expr: str) -> object:
+        s = expr.strip()
+        # Handle top-level function call replacement inside out by evaluating balanced calls iteratively.
+        # Recursive descent parser for Excel expressions with comparison, arithmetic, and calls.
+        tokens = self._tokenize(s)
+        pos = [0]
+
+        def peek():
+            return tokens[pos[0]] if pos[0] < len(tokens) else None
+
+        def consume():
+            tok = tokens[pos[0]]
+            pos[0] += 1
+            return tok
+
+        def parse_cmp():
+            left = parse_add()
+            while peek() in ("=", "<>", "<", ">", "<=", ">="):
+                op = consume()
+                right = parse_add()
+                if op == "=":
+                    left = left == right
+                elif op == "<>":
+                    left = left != right
+                elif op == "<":
+                    left = left < right
+                elif op == ">":
+                    left = left > right
+                elif op == "<=":
+                    left = left <= right
+                elif op == ">=":
+                    left = left >= right
+            return left
+
+        def parse_add():
+            left = parse_mul()
+            while peek() in ("+", "-"):
+                op = consume()
+                right = parse_mul()
+                left = float(left) + float(right) if op == "+" else float(left) - float(right)
+            return left
+
+        def parse_mul():
+            left = parse_pow()
+            while peek() in ("*", "/"):
+                op = consume()
+                right = parse_pow()
+                if op == "*":
+                    left = float(left) * float(right)
+                else:
+                    if float(right) == 0.0:
+                        raise ZeroDivisionError("#DIV/0!")
+                    left = float(left) / float(right)
+            return left
+
+        def parse_pow():
+            left = parse_unary()
+            while peek() == "^":
+                consume()
+                right = parse_unary()
+                left = float(left) ** float(right)
+            return left
+
+        def parse_unary():
+            if peek() == "-":
+                consume()
+                return -float(parse_unary())
+            if peek() == "+":
+                consume()
+                return float(parse_unary())
+            return parse_primary()
+
+        def parse_primary():
+            tok = consume()
+            if tok == "(":
+                val = parse_cmp()
+                assert consume() == ")"
+                return val
+            if tok.startswith('"') and tok.endswith('"'):
+                return tok[1:-1]
+            if re.fullmatch(r"\d+(?:\.\d+)?", tok):
+                return float(tok)
+            if peek() == "(":
+                consume()  # (
+                # Collect raw argument expressions via token depth slicing
+                depth = 1
+                raw_args: list[list[str]] = [[]]
+                while depth > 0:
+                    nxt = consume()
+                    if nxt == "(":
+                        depth += 1
+                        raw_args[-1].append(nxt)
+                    elif nxt == ")":
+                        depth -= 1
+                        if depth > 0:
+                            raw_args[-1].append(nxt)
+                    elif nxt == "," and depth == 1:
+                        raw_args.append([])
+                    else:
+                        raw_args[-1].append(nxt)
+                return self._call_func(sheet, tok.upper(), raw_args)
+            m_cell = _CELL_REF_RE.fullmatch(tok)
+            if m_cell:
+                target_sheet = m_cell.group("sheet") or sheet
+                return self.eval_cell(target_sheet, f"{m_cell.group('col')}{m_cell.group('row')}")
+            raise ValueError(f"Unexpected token {tok!r} in {expr!r}")
+
+        return parse_cmp()
+
+    def _tokenize(self, s: str) -> list[str]:
+        out: list[str] = []
+        i = 0
+        while i < len(s):
+            if s[i].isspace():
+                i += 1
+            elif s[i] == '"':
+                j = s.index('"', i + 1)
+                out.append(s[i:j + 1])
+                i = j + 1
+            elif s[i:i + 2] in ("<=", ">=", "<>"):
+                out.append(s[i:i + 2])
+                i += 2
+            elif s[i] in "+-*/^(),=<>":
+                out.append(s[i])
+                i += 1
+            else:
+                j = i
+                while j < len(s) and not s[j].isspace() and s[j] not in "+-*/^(),=<>":
+                    j += 1
+                out.append(s[i:j])
+                i = j
+        return out
+
+    def _eval_toks(self, sheet: str, toks: list[str]) -> object:
+        if not toks:
+            return None
+        return self._eval_expr(sheet, " ".join(toks))
+
+    def _flatten_nums(self, sheet: str, raw_args: list[list[str]]) -> list[float]:
+        nums: list[float] = []
+        for arg_toks in raw_args:
+            if len(arg_toks) == 1:
+                m_rng = _RANGE_REF_RE.fullmatch(arg_toks[0])
+                if m_rng:
+                    t_sheet = m_rng.group("sheet") or sheet
+                    for v in self._eval_range(t_sheet, m_rng.group("c1"), int(m_rng.group("r1")), m_rng.group("c2"), int(m_rng.group("r2"))):
+                        if isinstance(v, (int, float)) and not isinstance(v, bool):
+                            nums.append(float(v))
+                    continue
+            v = self._eval_toks(sheet, arg_toks)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                nums.append(float(v))
+        return nums
+
+    def _call_func(self, sheet: str, fn: str, raw_args: list[list[str]]) -> object:
+        if fn == "IF":
+            cond = self._eval_toks(sheet, raw_args[0])
+            return self._eval_toks(sheet, raw_args[1]) if cond else (self._eval_toks(sheet, raw_args[2]) if len(raw_args) > 2 else False)
+        if fn == "AND":
+            return all(bool(self._eval_toks(sheet, a)) for a in raw_args)
+        if fn == "OR":
+            return any(bool(self._eval_toks(sheet, a)) for a in raw_args)
+        if fn == "ISNUMBER":
+            v = self._eval_toks(sheet, raw_args[0])
+            return isinstance(v, (int, float)) and not isinstance(v, bool)
+        if fn == "IFERROR":
+            try:
+                return self._eval_toks(sheet, raw_args[0])
+            except Exception:
+                return self._eval_toks(sheet, raw_args[1])
+        if fn == "POWER":
+            return float(self._eval_toks(sheet, raw_args[0])) ** float(self._eval_toks(sheet, raw_args[1]))
+        if fn == "ABS":
+            return abs(float(self._eval_toks(sheet, raw_args[0])))
+        if fn == "MIN":
+            return min(self._flatten_nums(sheet, raw_args))
+        if fn == "MAX":
+            return max(self._flatten_nums(sheet, raw_args))
+        if fn == "SUM":
+            return sum(self._flatten_nums(sheet, raw_args))
+        if fn == "AVERAGE":
+            vals = self._flatten_nums(sheet, raw_args)
+            return sum(vals) / len(vals)
+        if fn == "NPV":
+            rate = float(self._eval_toks(sheet, raw_args[0]))
+            return _npv(rate, self._flatten_nums(sheet, raw_args[1:]))
+        if fn == "IRR":
+            return _irr(self._flatten_nums(sheet, raw_args))
+        raise ValueError(f"Unsupported Excel function {fn}")
+
+
+class ExcelReportTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        for sub in ("Results", "Projects", "ComposPV/PVmodules", "ComposPV/Inverters"):
+            (self.root / sub).mkdir(parents=True, exist_ok=True)
+        self.csv_pv = _write_report_csv(self.root / "Results" / "pv_base.csv", scale=1.0, pr=0.84, with_load_bess=True)
+        self.csv_opt = _write_report_csv(self.root / "Results" / "pv_opt.csv", scale=1.10, pr=0.86, with_load_bess=True)
+
+    def _assert_workbook_live_and_parity(self, xlsx_path: Path, econ: dict, *, has_financing: bool) -> None:
+        wb = load_workbook(xlsx_path, data_only=False)
+        self.assertEqual(wb.sheetnames, ["Assumptions", "Cashflow", "Monthly_Energy", "Scenario_Compare", "Sensitivity"])
+        formula_count = 0
+        for sname in wb.sheetnames:
+            ws = wb[sname]
+            for row in ws.iter_rows():
+                for cell in row:
+                    if isinstance(cell.value, str) and cell.value.startswith("="):
+                        formula_count += 1
+                        self.assertIsNone(_BANNED_365_RE.search(cell.value.upper()), f"Excel 365 func in {sname}!{cell.coordinate}: {cell.value}")
+                        self.assertNotIn("+-", cell.value, f"Signed literal syntax glitch in {sname}!{cell.coordinate}: {cell.value}")
+        self.assertGreater(formula_count, 250)
+
+        ev = _ExcelFormulaEvaluator(wb)
+        best_lbl = econ["best_scenario"]
+        prim_fin = next(s for s in econ["scenarios"] if s["label"] == best_lbl)["financials"]
+
+        xl_npv = float(ev.eval_cell("Cashflow", "B3"))
+        xl_irr = float(ev.eval_cell("Cashflow", "B4")) * 100.0
+        xl_lcoe = float(ev.eval_cell("Cashflow", "B5"))
+        xl_life_e = float(ev.eval_cell("Cashflow", "B6"))
+
+        self.assertLess(abs(xl_npv - prim_fin["npv"]) / max(1.0, abs(prim_fin["npv"])), 1e-4)
+        self.assertLess(abs(xl_irr - prim_fin["irr_pct"]), 1e-2)
+        self.assertLess(abs(xl_lcoe - prim_fin["lcoe"]), 1e-4)
+        self.assertLess(abs(xl_life_e - prim_fin["lifetime_energy_kwh"]) / max(1.0, prim_fin["lifetime_energy_kwh"]), 1e-4)
+        if has_financing:
+            fsum = prim_fin["financing_summary"]
+            xl_eq_npv = float(ev.eval_cell("Cashflow", "B7"))
+            xl_eq_irr = float(ev.eval_cell("Cashflow", "B8")) * 100.0
+            xl_min_dscr = float(ev.eval_cell("Cashflow", "B9"))
+            self.assertLess(abs(xl_eq_npv - fsum["equity_npv"]) / max(1.0, abs(fsum["equity_npv"])), 1e-4)
+            self.assertLess(abs(xl_eq_irr - fsum["equity_irr_pct"]), 1e-2)
+            self.assertLess(abs(xl_min_dscr - fsum["min_dscr"]), 1e-3)
+        else:
+            self.assertEqual(ev.eval_cell("Cashflow", "B10"), "")
+
+        # Cross-sheet formulas work
+        self.assertLess(abs(float(ev.eval_cell("Sensitivity", "D2")) - xl_npv), 1e-6)
+        self.assertTrue(math.isfinite(float(ev.eval_cell("Monthly_Energy", "B14"))))
+        self.assertEqual(ev.eval_cell("Scenario_Compare", "I2"), 0.0)
+
+    def test_unlevered_zh_report_and_leveraged_cit_en_parity(self):
+        tou = {
+            "mode": "tou", "import_tariff": 0.75, "feed_in_tariff": 0.35,
+            "tou_schedule": [
+                {"name": "valley", "hours": [0, 1, 2, 3, 4, 5, 6, 7], "import_rate": 0.30, "export_rate": 0.25},
+                {"name": "peak", "hours": [18, 19, 20, 21], "import_rate": 1.35, "export_rate": 0.45},
+                {"name": "flat", "hours": [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 22, 23], "import_rate": 0.75, "export_rate": 0.35},
+            ],
+            "demand_charge": {"billing_mode": "demand", "demand_rate_per_kw_month": 38.0},
+        }
+        fin_unlev = {
+            "currency": "CNY", "capex_per_kw": 3600.0, "battery_capex_per_kwh": 900.0,
+            "opex_pct_capex": 1.2, "salvage_value_pct": 5.0,
+        }
+        scenarios = [
+            {"label": "Base", "csv_name": self.csv_pv.name, "installed_dc_kw": 100.0, "battery_kwh": 100.0},
+            {"label": "Opt", "csv_name": self.csv_opt.name, "installed_dc_kw": 100.0, "battery_kwh": 100.0},
+        ]
+        # 1) dry_run=True preview checks overwrite/output path without writing .xlsx
+        dry = generate_report(
+            workspace=self.root, title="工商业光储可行性", output_name="ci_bess.html",
+            excel_output_name="ci_bess.xlsx", scenarios=scenarios,
+            financial=fin_unlev, tariff=tou, sensitivity={"variation_pct": 15.0},
+            language="zh", dry_run=True,
+        )
+        self.assertTrue(dry["has_excel_report"])
+        self.assertTrue(dry["excel_report_path"].endswith("ci_bess.xlsx"))
+        self.assertFalse((self.root / "Results" / "ci_bess.xlsx").exists())
+
+        # 2) Generate zh workbook + report + dual accounting table
+        bess_opt = {"candidates": [{
+            "label": "100kWh_50kW_2cyc", "strategy": "tou_peak_shaving",
+            "bess_kwh": 100.0, "pcs_kw": 50.0, "year1_gross_benefit": 120000.0, "npv": 410000.0,
+            "accounting_breakdown": {
+                "pvsyst_native_pv_only": {"year1_gross_benefit": 95000.0, "npv": 300000.0},
+                "extended_grid_charge_delta": {"grid_to_bat_kwh": 22000.0, "incremental_year1_benefit": 25000.0},
+            },
+        }]}
+        done = generate_report(
+            workspace=self.root, title="工商业光储可行性", output_name="ci_bess.html",
+            excel_output_name="ci_bess.xlsx", scenarios=scenarios,
+            financial=fin_unlev, tariff=tou, sensitivity={"variation_pct": 15.0},
+            bess_optimization=bess_opt, language="zh", dry_run=False,
+        )
+        self.assertTrue(done["has_excel_report"])
+        self.assertGreater(done["excel_bytes"], 1000)
+        econ_unlev = evaluate_economics(
+            workspace=self.root,
+            scenarios=[
+                {"label": "Base", "csv_name": self.csv_pv.name, "installed_dc_kw": 100.0, "battery_kwh": 100.0},
+                {"label": "Opt", "csv_name": self.csv_opt.name, "installed_dc_kw": 100.0, "battery_kwh": 100.0},
+            ],
+            financial=fin_unlev, tariff=tou, sensitivity={"variation_pct": 15.0},
+        )
+        self._assert_workbook_live_and_parity(Path(done["excel_report_path"]), econ_unlev, has_financing=False)
+
+        with self.assertRaises(FileExistsError):
+            generate_report(
+                workspace=self.root, title="Dup", output_name="ci_bess2.html",
+                excel_output_name="ci_bess.xlsx", scenarios=scenarios, overwrite=False, dry_run=True,
+            )
+
+        # 3) Leveraged equal_payment + VAT + CIT + upfront_opex + battery replacement (en)
+        fin_lev = {
+            "currency": "CNY", "capex_per_kw": 3600.0, "battery_capex_per_kwh": 900.0,
+            "upfront_opex": 12000.0, "opex_pct_capex": 1.2, "salvage_value_pct": 5.0,
+            "battery_replacement_year": 10, "battery_replacement_cost_per_kwh": 650.0,
+            "vat": {"rate_pct": 13.0, "surtax_pct": 12.0, "deductible_capex_share": 0.7, "tariff_includes_vat": False},
+            "cit": {"rate_pct": 25.0, "exempt_years": 3, "half_rate_years": 3, "depreciation_years": 20},
+            "financing": {
+                "equity_ratio_pct": 30.0, "loan_tenor_years": 12, "loan_grace_years": 1,
+                "loan_interest_rate_pct": 4.2, "repayment_method": "equal_payment", "equity_discount_rate_pct": 8.5,
+            },
+        }
+        done_en = generate_report(
+            workspace=self.root, title="Leveraged CI PV+BESS", output_name="ci_lev.html",
+            excel_output_name="ci_lev.xlsx", scenarios=scenarios,
+            financial=fin_lev, tariff=tou, sensitivity={"variation_pct": 10.0},
+            language="en", dry_run=False,
+        )
+        econ_lev = evaluate_economics(
+            workspace=self.root,
+            scenarios=[
+                {"label": "Base", "csv_name": self.csv_pv.name, "installed_dc_kw": 100.0, "battery_kwh": 100.0},
+                {"label": "Opt", "csv_name": self.csv_opt.name, "installed_dc_kw": 100.0, "battery_kwh": 100.0},
+            ],
+            financial=fin_lev, tariff=tou, sensitivity={"variation_pct": 10.0},
+        )
+        self._assert_workbook_live_and_parity(Path(done_en["excel_report_path"]), econ_lev, has_financing=True)
+
+    def test_delivery_zip_includes_controlled_excel_workbook(self):
+        prj = self.root / "Projects" / "Demo.PRJ"
+        vc0 = self.root / "Projects" / "Demo.VC0"
+        pdf = self.root / "Results" / "Demo_VC0.pdf"
+        xlsx = self.root / "Results" / "ci_bess.xlsx"
+        prj.write_text("PVObject_=pvGobject\n", encoding="utf-8")
+        vc0.write_text("PVObject_=pvSimul\n", encoding="utf-8")
+        pdf.write_bytes(b"%PDF-1.4\n")
+        xlsx.write_bytes(b"PK\x03\x04fake-xlsx-payload")
+
+        task = {
+            "operation": "engineering_run", "status": "completed", "stage": "completed",
+            "working_project": "Demo.PRJ", "working_variant": "VC0", "native_consumption_verified": True,
+            "artifacts": {"csv": str(self.csv_pv), "pdf": str(pdf)},
+            "input_handoff": {
+                "project": "Demo.PRJ", "variant": "VC0", "status": "verified", "declarations": {},
+                "saved": {"site": "Demo", "subarrays": []}, "external_dependencies": [],
+            },
+        }
+        store = VariantStore(self.root, ComponentStore(self.root))
+        with (
+            patch("pvsyst_auto.workflows.revision.load_engineering_run", return_value=task),
+            patch("pvsyst_auto.workflows.revision.build_project_handoff", return_value={"status": "verified", "saved": {"site": "Demo", "subarrays": []}}),
+        ):
+            missing = export_engineering_delivery(
+                store, manifest_name="Demo_run.json", output_name="bundle_fail.zip",
+                dry_run=True, excel_name="missing_book.xlsx",
+            )
+            self.assertEqual(missing["status"], "blocked")
+
+            dry = export_engineering_delivery(
+                store, manifest_name="Demo_run.json", output_name="bundle.zip",
+                dry_run=True, excel_name="ci_bess.xlsx",
+            )
+            self.assertEqual(dry["status"], "ready")
+            self.assertIn("Results/ci_bess.xlsx", dry["included_files"])
+
+            exported = export_engineering_delivery(
+                store, manifest_name="Demo_run.json", output_name="bundle.zip",
+                dry_run=False, excel_name="ci_bess.xlsx",
+            )
+            self.assertEqual(exported["status"], "exported")
+            with zipfile.ZipFile(self.root / "Results" / "bundle.zip") as zf:
+                self.assertIn("Results/ci_bess.xlsx", zf.namelist())
+                self.assertEqual(zf.read("Results/ci_bess.xlsx"), b"PK\x03\x04fake-xlsx-payload")

@@ -737,6 +737,11 @@ def run_feasibility_study(
         out_path = workspace_file(ws, "Results", safe_out, ".html")
         if out_path.exists() and not report_cfg.get("overwrite", False):
             raise FileExistsError(f"Report already exists: {out_path.name}; choose a new output_name or set overwrite=true")
+        excel_name = report_cfg.get("excel_output_name")
+        if excel_name is not None:
+            ex_path = workspace_file(ws, "Results", safe_filename(excel_name, ".xlsx"), ".xlsx")
+            if ex_path.exists() and not report_cfg.get("overwrite", False):
+                raise FileExistsError(f"Excel report already exists: {ex_path.name}; choose a new excel_output_name or set overwrite=true")
         if report_scenarios:
             report_result = generate_report(
                 workspace=ws, store=store, title=report_cfg.get("title") or f"{study_name} Feasibility Report",
@@ -745,10 +750,15 @@ def run_feasibility_study(
                 p50_p90=study_p50_pass, bess_optimization=bess_result,
                 language=report_cfg.get("language", "zh"), plotlyjs=report_cfg.get("plotlyjs", "cdn"),
                 thresholds=spec.get("thresholds"), overwrite=bool(report_cfg.get("overwrite", False)), dry_run=dry_run,
+                excel_output_name=excel_name,
             )
             stages.append({"stage": "report", "status": report_result["status"], "report_path": report_result["report_path"]})
+            if report_result.get("excel_report_path"):
+                stages[-1]["excel_report_path"] = report_result["excel_report_path"]
         else:
             stages.append({"stage": "report", "status": "planned", "report_path": str(out_path), "language": report_cfg.get("language", "zh")})
+            if excel_name is not None:
+                stages[-1]["excel_report_path"] = str(workspace_file(ws, "Results", safe_filename(excel_name, ".xlsx"), ".xlsx"))
 
     exec_summary: dict[str, Any] = {"installed_dc_kw": installed_dc_kw, "estimated_cli_calls": est_cli_calls}
     sim_needs_review = bool(sim_result and sim_result.get("status") == "needs_review")

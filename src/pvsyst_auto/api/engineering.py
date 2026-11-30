@@ -289,9 +289,10 @@ def pvsyst_generate_report(
     thresholds: dict[StrictStr, StrictNum] | None = None,
     overwrite: StrictBool = False,
     dry_run: StrictBool = False,
+    excel_output_name: StrictStr | None = None,
 ) -> dict:
     """Use to render an interactive bilingual Plotly HTML engineering report from finished CSVs (use pvsyst_export_engineering_delivery for a ZIP archive).
-    Includes monthly yield/PR combo, loss waterfall, typical 24h PV/load/BESS/TOU profile, monthly peak demand shaving, 25-year cumulative cashflow, sensitivity tornado, optional BESS heatmap/Pareto, batch sweep curves, 2D/3D layout maps, diagnostics, and print-ready CSS."""
+    Includes monthly yield/PR combo, loss waterfall, typical 24h PV/load/BESS/TOU profile, monthly peak demand shaving, 25-year cumulative cashflow, sensitivity tornado, optional BESS heatmap/Pareto, batch sweep curves, 2D/3D layout maps, diagnostics, print-ready CSS, and optional live-formula .xlsx workbook."""
     from pvsyst_auto.workflows.report import generate_report
 
     return generate_report(
@@ -314,6 +315,7 @@ def pvsyst_generate_report(
         thresholds=thresholds,
         overwrite=overwrite,
         dry_run=dry_run,
+        excel_output_name=excel_output_name,
     )
 
 
@@ -323,8 +325,9 @@ def pvsyst_export_engineering_delivery(
     output_name: StrictStr,
     dry_run: StrictBool = True,
     comparison_name: StrictStr = "",
+    excel_name: StrictStr = "",
 ) -> dict:
-    """Bundle a completed engineering run (and optional scenario comparison) with its PRJ/VC,
+    """Bundle a completed engineering run (and optional scenario comparison/Excel workbook) with its PRJ/VC,
     result CSV/PDF, and Markdown handoff summary into a ZIP archive under workspace/Results."""
     from pvsyst_auto.workflows.revision import export_engineering_delivery
 
@@ -334,6 +337,7 @@ def pvsyst_export_engineering_delivery(
         output_name=output_name,
         dry_run=dry_run,
         comparison_name=comparison_name,
+        excel_name=excel_name,
     )
 
 

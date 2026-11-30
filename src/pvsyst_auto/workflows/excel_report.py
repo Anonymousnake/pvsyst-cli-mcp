@@ -1,0 +1,448 @@
+"""Live-formula bilingual (zh/en) Excel (.xlsx) financial & energy workbook generator (openpyxl)."""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+
+_HEADER_FILL = PatternFill("solid", fgColor="1E3A8A")
+_SUBHEADER_FILL = PatternFill("solid", fgColor="F1F5F9")
+_ACCENT_FILL = PatternFill("solid", fgColor="DBEAFE")
+_THIN_SIDE = Side(style="thin", color="CBD5E1")
+_CELL_BORDER = Border(left=_THIN_SIDE, right=_THIN_SIDE, top=_THIN_SIDE, bottom=_THIN_SIDE)
+
+_FONT_HEADER = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+_FONT_SECTION = Font(name="Calibri", size=12, bold=True, color="0F172A")
+_FONT_INPUT = Font(name="Calibri", size=10, bold=False, color="0000FF")
+_FONT_BODY = Font(name="Calibri", size=10, color="0F172A")
+_FONT_BOLD = Font(name="Calibri", size=10, bold=True, color="0F172A")
+
+_LABELS = {
+    "zh": {
+        "title": "PVsyst 光伏工程财务与能量测算底稿",
+        "sheets": ("Assumptions", "Cashflow", "Monthly_Energy", "Scenario_Compare", "Sensitivity"),
+        "param": "核心参数", "value": "数值", "unit": "单位", "note": "说明",
+        "editable_note": "蓝字单元格为可调输入假设，修改后全表活公式自动联动重算",
+        "primary_scenario": "主展示方案", "currency": "币种", "dc_kw": "直流装机容量",
+        "life": "运营期年限", "disc": "项目折现率", "deg1": "首年衰减率", "deg_ann": "次年起年均衰减率",
+        "t_esc": "电价年上涨率", "o_esc": "运维年通胀率", "e1_raw": "首年基准发电量（衰减前）",
+        "eben_raw": "首年电能量收益（衰减前）", "dsav": "首年需量电费节省", "capex": "初始总投资 CAPEX",
+        "upfront": "前置一次性费用", "bopex": "基准年运维费用 OPEX", "salv": "期末残值率",
+        "eq_ratio": "资本金比例", "debt_p": "融资贷款本金", "eq_inv": "资本金初始投入",
+        "tenor": "贷款期限", "grace": "宽限期", "loan_r": "贷款年利率", "eq_disc": "资本金折现率",
+        "kpi_block": "关键财务 KPI 汇总（全活公式）",
+        "kpi_npv": "项目净现值 NPV", "kpi_irr": "项目 IRR (%)", "kpi_lcoe": "度电成本 LCOE",
+        "kpi_life_e": "全生命周期总发电量", "kpi_eq_npv": "资本金 NPV", "kpi_eq_irr": "资本金 IRR (%)",
+        "kpi_dscr": "最低偿债备付率 Min DSCR", "kpi_llcr": "贷款期内偿债覆盖率 LLCR",
+        "cf_cols": [
+            "年份", "衰减保留率", "年发电量 (kWh)", "总收益", "运维 OPEX", "电池/设备更换",
+            "期末残值回收", "税金合计 (VAT+CIT)", "项目净现金流", "折现现金流",
+            "累计名义现金流", "累计折现现金流", "年初贷款余额", "贷款利息", "贷款还本",
+            "还本付息总额", "资本金净现金流", "DSCR",
+        ],
+        "months": ["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月"],
+        "m_cols": ["月份", "发电量 (kWh)", "PR (%)", "自发自用 (kWh)", "余电上网 (kWh)", "电网购电 (kWh)", "基准最大需量 (kW)", "实际最大需量 (kW)", "需量削峰降幅 (kW)"],
+        "m_total": "全年合计 / 均值",
+        "sc_cols": ["排名", "方案名称", "首年发电 (kWh)", "总投资 CAPEX", "LCOE", "NPV", "IRR (%)", "静态回收期 (年)", "相对第1名 NPV 差额"],
+        "bess_sec": "光储容量寻优 & 原生纯光充 vs 扩展谷电套利双口径拆分",
+        "bess_cols": ["方案标签", "策略", "BESS (kWh)", "PCS (kW)", "纯光充基准收益", "纯光充基准 NPV", "扩展谷电电网充电(kWh)", "电网充电增收", "综合合计 NPV"],
+        "sens_cols": ["敏感性因子", "波动幅度", "下调情景 NPV", "基准 NPV", "上调情景 NPV", "下调偏离", "上调偏离", "极差振幅"],
+        "factors": {"tariff": "电价水平", "capex": "初始投资 CAPEX", "yield": "年发电量", "degradation": "衰减率"},
+    },
+    "en": {
+        "title": "PVsyst PV & BESS Live-Formula Financial Model",
+        "sheets": ("Assumptions", "Cashflow", "Monthly_Energy", "Scenario_Compare", "Sensitivity"),
+        "param": "Assumption", "value": "Value", "unit": "Unit", "note": "Notes",
+        "editable_note": "Blue cells are editable model inputs driving all downstream Excel formulas",
+        "primary_scenario": "Primary Scenario", "currency": "Currency", "dc_kw": "Installed DC Power",
+        "life": "Project Life", "disc": "Project Discount Rate", "deg1": "Year-1 Degradation", "deg_ann": "Annual Degradation",
+        "t_esc": "Tariff Escalation", "o_esc": "OPEX Escalation", "e1_raw": "Year-1 Energy (Pre-Degrad.)",
+        "eben_raw": "Year-1 Energy Benefit (Pre-Degrad.)", "dsav": "Year-1 Demand Savings", "capex": "Total CAPEX",
+        "upfront": "Upfront OPEX", "bopex": "Base Annual OPEX", "salv": "Salvage Value Rate",
+        "eq_ratio": "Equity Ratio", "debt_p": "Debt Principal", "eq_inv": "Initial Equity Outflow",
+        "tenor": "Loan Tenor", "grace": "Grace Period", "loan_r": "Loan Interest Rate", "eq_disc": "Equity Discount Rate",
+        "kpi_block": "Financial KPI Summary (Live Formulas)",
+        "kpi_npv": "Project NPV", "kpi_irr": "Project IRR", "kpi_lcoe": "LCOE",
+        "kpi_life_e": "Lifetime Generation", "kpi_eq_npv": "Equity NPV", "kpi_eq_irr": "Equity IRR",
+        "kpi_dscr": "Min DSCR", "kpi_llcr": "LLCR",
+        "cf_cols": [
+            "Year", "Degrad. Factor", "Energy (kWh)", "Gross Benefit", "OPEX", "Replacement",
+            "Salvage Value", "Total Taxes", "Net Project CF", "Discounted CF",
+            "Cum. Nominal CF", "Cum. Discounted CF", "Beg. Debt Bal.", "Debt Interest", "Debt Principal",
+            "Debt Service", "Equity Net CF", "DSCR",
+        ],
+        "months": ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
+        "m_cols": ["Month", "PV Yield (kWh)", "PR (%)", "Self-Consumed (kWh)", "Exported (kWh)", "Grid Import (kWh)", "Baseline Peak (kW)", "Actual Peak (kW)", "Peak Shaved (kW)"],
+        "m_total": "Annual Total / Avg",
+        "sc_cols": ["Rank", "Scenario", "Year-1 Yield (kWh)", "Total CAPEX", "LCOE", "NPV", "IRR (%)", "Simple Payback (yr)", "NPV Delta vs #1"],
+        "bess_sec": "PV+BESS Sizing & PVsyst Native PV-Only vs Extended Grid-Charge Breakdown",
+        "bess_cols": ["Candidate", "Strategy", "BESS (kWh)", "PCS (kW)", "PV-Only Benefit", "PV-Only NPV", "Grid Charge (kWh)", "Grid-Charge Delta", "Combined NPV"],
+        "sens_cols": ["Factor", "Variation", "Low NPV", "Base NPV", "High NPV", "Low Delta", "High Delta", "NPV Swing"],
+        "factors": {"tariff": "Tariff Level", "capex": "Initial CAPEX", "yield": "Annual Yield", "degradation": "Degradation Rate"},
+    },
+}
+
+
+def _style_header_row(ws, row_idx: int, col_count: int) -> None:
+    ws.row_dimensions[row_idx].height = 24
+    for c in range(1, col_count + 1):
+        cell = ws.cell(row=row_idx, column=c)
+        cell.fill = _HEADER_FILL
+        cell.font = _FONT_HEADER
+        cell.border = _CELL_BORDER
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+
+def _auto_fit(ws, min_width: int = 12, max_width: int = 38) -> None:
+    for col in ws.columns:
+        max_len = 0
+        letter = get_column_letter(col[0].column)
+        for cell in col:
+            val = "" if cell.value is None else str(cell.value)
+            if val.startswith("="):
+                val = "12,345,678.90"
+            max_len = max(max_len, len(val))
+        ws.column_dimensions[letter].width = max(min_width, min(max_width, max_len + 4))
+
+
+def generate_excel_workbook(
+    *,
+    output_path: Path,
+    title: str,
+    language: str,
+    parsed_scenarios: list[dict[str, Any]],
+    primary: dict[str, Any],
+    econ_result: dict[str, Any] | None,
+    financial: dict[str, Any] | None,
+    bess_optimization: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build and save a 5-sheet live-formula .xlsx financial & engineering workbook."""
+    t = _LABELS[language]
+    wb = Workbook()
+    ws_assump = wb.active
+    ws_assump.title = t["sheets"][0]
+    ws_cf = wb.create_sheet(t["sheets"][1])
+    ws_month = wb.create_sheet(t["sheets"][2])
+    ws_comp = wb.create_sheet(t["sheets"][3])
+    ws_sens = wb.create_sheet(t["sheets"][4])
+
+    fin_cfg = dict(financial or {})
+    econ_scenarios = {s["label"]: s for s in ((econ_result or {}).get("scenarios") or ())}
+    prim_econ = econ_scenarios.get(primary["label"]) or (next(iter(econ_scenarios.values()), None))
+    prim_fin = (prim_econ or {}).get("financials") or {}
+    sched = prim_fin.get("cashflow_schedule") or []
+    curr = (econ_result or {}).get("currency") or fin_cfg.get("currency") or "CNY"
+    life = int(fin_cfg.get("project_life_years") or len(sched) or 25)
+    disc_pct = float(fin_cfg.get("discount_rate_pct", (econ_result or {}).get("discount_rate_pct", 6.0)))
+    deg1_pct = float(fin_cfg.get("first_year_degradation_pct", 1.0))
+    deg_ann_pct = float(fin_cfg.get("annual_degradation_pct", 0.4))
+    t_esc_pct = float(fin_cfg.get("tariff_escalation_pct", 0.0))
+    o_esc_pct = float(fin_cfg.get("opex_escalation_pct", 2.0))
+    salv_pct = float(fin_cfg.get("salvage_value_pct", 0.0))
+    upfront_opex = float(fin_cfg.get("upfront_opex", prim_fin.get("upfront_opex", 0.0)) or 0.0)
+    capex_total = float(prim_fin.get("capex_total") or 0.0)
+    y1_e_raw = float((prim_econ or {}).get("year1_energy_kwh") or primary["stats"]["annual_e_grid_kwh"] or 0.0)
+    y1_dsav = float(prim_fin.get("year1_demand_savings") or 0.0)
+    custom_deg = bool(prim_econ and prim_econ.get("degradation_source") == "ageing_curve")
+    if custom_deg and sched and float(sched[0].get("degradation_factor") or 0.0) > 0.0:
+        y1_eben_raw = float(prim_fin.get("year1_energy_benefit") or 0.0) / float(sched[0]["degradation_factor"])
+    elif not custom_deg and (1.0 - deg1_pct / 100.0) > 0.0:
+        y1_eben_raw = float(prim_fin.get("year1_energy_benefit") or 0.0) / (1.0 - deg1_pct / 100.0)
+    else:
+        y1_eben_raw = float(prim_fin.get("year1_energy_benefit") or 0.0)
+    base_opex = float(prim_fin.get("year1_opex") or 0.0)
+
+    fin_loan = prim_fin.get("financing_summary") or fin_cfg.get("financing") or {}
+    has_financing = bool(prim_fin.get("financing_summary") or fin_cfg.get("financing"))
+    eq_ratio_pct = float(fin_loan.get("equity_ratio_pct", 100.0))
+    loan_tenor = int(fin_loan.get("loan_tenor_years", 15)) if has_financing else 0
+    loan_grace = int(fin_loan.get("loan_grace_years", 0)) if has_financing else 0
+    loan_r_pct = float(fin_loan.get("loan_interest_rate_pct", 0.0)) if has_financing else 0.0
+    eq_disc_pct = float(fin_loan.get("equity_discount_rate_pct") or disc_pct)
+    repay_method = str(fin_loan.get("repayment_method") or "equal_principal")
+    has_opex_tiers = bool(fin_cfg.get("opex_tiers"))
+
+    # --- Sheet 1: Assumptions ---
+    ws_assump["A1"] = title or t["title"]
+    ws_assump["A1"].font = _FONT_SECTION
+    ws_assump["A2"] = t["editable_note"]
+    ws_assump["A2"].font = Font(name="Calibri", size=9, italic=True, color="0000FF")
+    ws_assump.append([t["param"], t["value"], t["unit"], t["note"]])
+    _style_header_row(ws_assump, 3, 4)
+
+    cells: dict[str, str] = {}
+    assump_rows = [
+        ("label", t["primary_scenario"], primary["label"], "-", "", False, None),
+        ("curr", t["currency"], curr, "-", "", False, None),
+        ("dc_kw", t["dc_kw"], float(primary.get("installed_dc_kw") or 0.0), "kWp", "", True, "#,##0.00"),
+        ("life", t["life"], life, "yr", "", True, "0"),
+        ("disc", t["disc"], disc_pct / 100.0, "%", "", True, "0.00%"),
+        ("deg1", t["deg1"], deg1_pct / 100.0, "%", "", True, "0.00%"),
+        ("deg_ann", t["deg_ann"], deg_ann_pct / 100.0, "%", "", True, "0.00%"),
+        ("t_esc", t["t_esc"], t_esc_pct / 100.0, "%", "", True, "0.00%"),
+        ("o_esc", t["o_esc"], o_esc_pct / 100.0, "%", "", True, "0.00%"),
+        ("e1", t["e1_raw"], round(y1_e_raw, 4), "kWh", "", True, "#,##0.0"),
+        ("eben", t["eben_raw"], round(y1_eben_raw, 4), curr, "", True, "#,##0.00"),
+        ("dsav", t["dsav"], round(y1_dsav, 4), curr, "", True, "#,##0.00"),
+        ("capex", t["capex"], round(capex_total, 2), curr, "", True, "#,##0.00"),
+        ("upfront", t["upfront"], round(upfront_opex, 2), curr, "", True, "#,##0.00"),
+        ("bopex", t["bopex"], round(base_opex, 4), f"{curr}/yr", "", True, "#,##0.00"),
+        ("salv", t["salv"], salv_pct / 100.0, "%", "", True, "0.00%"),
+        ("eq_ratio", t["eq_ratio"], eq_ratio_pct / 100.0, "%", "", True, "0.00%"),
+        ("debt_p", t["debt_p"], None, curr, "=Bcap*(1-Beq)", False, "#,##0.00"),
+        ("eq_inv", t["eq_inv"], None, curr, "=Bcap*Beq+Bupf", False, "#,##0.00"),
+        ("tenor", t["tenor"], loan_tenor, "yr", "", True, "0"),
+        ("grace", t["grace"], loan_grace, "yr", "", True, "0"),
+        ("loan_r", t["loan_r"], loan_r_pct / 100.0, "%", "", True, "0.00%"),
+        ("eq_disc", t["eq_disc"], eq_disc_pct / 100.0, "%", "", True, "0.00%"),
+    ]
+    for idx_r, (key, pname, val, unit, fml, editable, nfmt) in enumerate(assump_rows, start=4):
+        cells[key] = f"Assumptions!$B${idx_r}"
+        ws_assump.cell(row=idx_r, column=1, value=pname).font = _FONT_BODY
+        c_val = ws_assump.cell(row=idx_r, column=2)
+        if key == "debt_p":
+            c_val.value = f"={cells['capex'].split('!')[-1]}*(1-{cells['eq_ratio'].split('!')[-1]})"
+            c_val.font = _FONT_BOLD
+        elif key == "eq_inv":
+            c_val.value = f"={cells['capex'].split('!')[-1]}*{cells['eq_ratio'].split('!')[-1]}+{cells['upfront'].split('!')[-1]}"
+            c_val.font = _FONT_BOLD
+        else:
+            c_val.value = val
+            c_val.font = _FONT_INPUT if editable else _FONT_BODY
+        if nfmt:
+            c_val.number_format = nfmt
+        ws_assump.cell(row=idx_r, column=3, value=unit).font = _FONT_BODY
+        ws_assump.cell(row=idx_r, column=4, value=fml if not fml.startswith("=") else "Formula").font = _FONT_BODY
+        for cc in range(1, 5):
+            ws_assump.cell(row=idx_r, column=cc).border = _CELL_BORDER
+    ws_assump.freeze_panes = "A4"
+
+    # --- Sheet 2: Cashflow ---
+    ws_cf["A1"] = t["kpi_block"]
+    ws_cf["A1"].font = _FONT_SECTION
+    header_row = 12
+    r0 = 13
+    r1 = r0 + 1
+    rN = r0 + life
+    for col_i, title_c in enumerate(t["cf_cols"], start=1):
+        ws_cf.cell(row=header_row, column=col_i, value=title_c)
+    _style_header_row(ws_cf, header_row, len(t["cf_cols"]))
+
+    # Year 0
+    ws_cf.cell(row=r0, column=1, value=0).font = _FONT_BODY
+    for c_z in range(2, 9):
+        ws_cf.cell(row=r0, column=c_z, value=0.0).number_format = "#,##0.00"
+    ws_cf.cell(row=r0, column=9, value=f"=-({cells['capex']}+{cells['upfront']})").number_format = "#,##0.00"
+    ws_cf.cell(row=r0, column=10, value=f"=I{r0}").number_format = "#,##0.00"
+    ws_cf.cell(row=r0, column=11, value=f"=I{r0}").number_format = "#,##0.00"
+    ws_cf.cell(row=r0, column=12, value=f"=J{r0}").number_format = "#,##0.00"
+    ws_cf.cell(row=r0, column=13, value=0.0).number_format = "#,##0.00"
+    ws_cf.cell(row=r0, column=14, value=0.0).number_format = "#,##0.00"
+    ws_cf.cell(row=r0, column=15, value=0.0).number_format = "#,##0.00"
+    ws_cf.cell(row=r0, column=16, value=0.0).number_format = "#,##0.00"
+    ws_cf.cell(row=r0, column=17, value=f"=-{cells['eq_inv']}").number_format = "#,##0.00"
+    ws_cf.cell(row=r0, column=18, value="").number_format = "0.00"
+    for cc in range(1, 19):
+        ws_cf.cell(row=r0, column=cc).border = _CELL_BORDER
+
+    # Years 1..life
+    for yr in range(1, life + 1):
+        rr = r0 + yr
+        prev = rr - 1
+        sc_row = sched[yr - 1] if yr - 1 < len(sched) else {}
+        ws_cf.cell(row=rr, column=1, value=yr)
+        if custom_deg and sc_row.get("degradation_factor") is not None:
+            ws_cf.cell(row=rr, column=2, value=float(sc_row["degradation_factor"])).font = _FONT_INPUT
+        elif yr == 1:
+            ws_cf.cell(row=rr, column=2, value=f"=1-{cells['deg1']}")
+        else:
+            ws_cf.cell(row=rr, column=2, value=f"=B{prev}*(1-{cells['deg_ann']})")
+        ws_cf.cell(row=rr, column=2).number_format = "0.00000"
+        ws_cf.cell(row=rr, column=3, value=f"={cells['e1']}*B{rr}").number_format = "#,##0.0"
+        ws_cf.cell(row=rr, column=4, value=f"=({cells['eben']}*B{rr}+{cells['dsav']})*POWER(1+{cells['t_esc']},A{rr}-1)").number_format = "#,##0.00"
+        if has_opex_tiers and sc_row.get("opex") is not None:
+            ws_cf.cell(row=rr, column=5, value=float(sc_row["opex"])).font = _FONT_INPUT
+        else:
+            ws_cf.cell(row=rr, column=5, value=f"={cells['bopex']}*POWER(1+{cells['o_esc']},A{rr}-1)")
+        ws_cf.cell(row=rr, column=5).number_format = "#,##0.00"
+        ws_cf.cell(row=rr, column=6, value=float(sc_row.get("replacement_cost") or 0.0)).font = _FONT_INPUT
+        ws_cf.cell(row=rr, column=6).number_format = "#,##0.00"
+        ws_cf.cell(row=rr, column=7, value=f"=IF(A{rr}={cells['life']},{cells['capex']}*{cells['salv']},0)").number_format = "#,##0.00"
+        vat_cfg = fin_cfg.get("vat") or {}
+        extra_out_vat = (
+            float(sc_row.get("revenue_ex_vat") or 0.0) * (float(vat_cfg.get("rate_pct") or 0.0) / 100.0)
+            if (vat_cfg and not vat_cfg.get("tariff_includes_vat", True) and sc_row.get("revenue_ex_vat") is not None)
+            else 0.0
+        )
+        proj_tax = float(sc_row.get("vat_payable") or 0.0) + float(sc_row.get("vat_surtax") or 0.0) + float(sc_row.get("cit_project") or 0.0) - extra_out_vat
+        ws_cf.cell(row=rr, column=8, value=round(proj_tax, 4)).number_format = "#,##0.00"
+        ws_cf.cell(row=rr, column=9, value=f"=D{rr}-E{rr}-F{rr}+G{rr}-H{rr}").number_format = "#,##0.00"
+        ws_cf.cell(row=rr, column=10, value=f"=I{rr}/POWER(1+{cells['disc']},A{rr})").number_format = "#,##0.00"
+        ws_cf.cell(row=rr, column=11, value=f"=K{prev}+I{rr}").number_format = "#,##0.00"
+        ws_cf.cell(row=rr, column=12, value=f"=L{prev}+J{rr}").number_format = "#,##0.00"
+
+        # Debt schedule formulas
+        ws_cf.cell(row=rr, column=13, value=f"={cells['debt_p']}" if yr == 1 else f"=MAX(0,M{prev}-O{prev})").number_format = "#,##0.00"
+        ws_cf.cell(row=rr, column=14, value=f"=IF(AND(A{rr}>=1,A{rr}<={cells['tenor']},M{rr}>0.000001),M{rr}*{cells['loan_r']},0)").number_format = "#,##0.00"
+        if repay_method == "equal_payment":
+            ann_fml = (
+                f"IF({cells['loan_r']}>0,{cells['debt_p']}*{cells['loan_r']}/(1-POWER(1+{cells['loan_r']},-({cells['tenor']}-{cells['grace']}))),"
+                f"{cells['debt_p']}/MAX(1,{cells['tenor']}-{cells['grace']}))"
+            )
+            ws_cf.cell(row=rr, column=15, value=f"=IF(OR(A{rr}>{cells['tenor']},A{rr}<={cells['grace']}),0,IF(A{rr}={cells['life']},M{rr},MIN(M{rr},MAX(0,{ann_fml}-N{rr}))))")
+        else:
+            ws_cf.cell(row=rr, column=15, value=f"=IF(OR(A{rr}>{cells['tenor']},A{rr}<={cells['grace']}),0,IF(A{rr}={cells['life']},M{rr},MIN(M{rr},{cells['debt_p']}/MAX(1,{cells['tenor']}-{cells['grace']}))))")
+        ws_cf.cell(row=rr, column=15).number_format = "#,##0.00"
+        ws_cf.cell(row=rr, column=16, value=f"=N{rr}+O{rr}").number_format = "#,##0.00"
+
+        if sc_row.get("equity_cashflow") is not None and (fin_cfg.get("cit") or {}).get("rate_pct", 0.0) > 0:
+            # Exact post-interest-shield CFADS adjustment when both CIT and financing are enabled
+            eq_tax_diff = round(float(sc_row["equity_cashflow"]) + float(sc_row.get("debt_service") or 0.0) - float(sc_row.get("net_cashflow") or 0.0), 4)
+            ws_cf.cell(row=rr, column=17, value=f"=I{rr}{eq_tax_diff:+.4f}-P{rr}").number_format = "#,##0.00"
+            ws_cf.cell(row=rr, column=18, value=f"=IF(P{rr}>0.000001,(I{rr}{eq_tax_diff:+.4f})/P{rr},\"\")").number_format = "0.000"
+        else:
+            ws_cf.cell(row=rr, column=17, value=f"=I{rr}-P{rr}").number_format = "#,##0.00"
+            ws_cf.cell(row=rr, column=18, value=f"=IF(P{rr}>0.000001,I{rr}/P{rr},\"\")").number_format = "0.000"
+
+        for cc in range(1, 19):
+            ws_cf.cell(row=rr, column=cc).border = _CELL_BORDER
+
+    # Summary KPI live formulas on Cashflow rows 3..10
+    tenor_end_row = r0 + max(1, min(life, loan_tenor))
+    kpi_rows = [
+        (t["kpi_npv"], f"=NPV({cells['disc']},I{r1}:I{rN})+I{r0}", "#,##0.00"),
+        (t["kpi_irr"], f"=IFERROR(IRR(I{r0}:I{rN}),\"\")", "0.00%"),
+        (t["kpi_lcoe"], f"=IFERROR(({cells['capex']}+{cells['upfront']}+NPV({cells['disc']},E{r1}:E{rN})+NPV({cells['disc']},F{r1}:F{rN})-NPV({cells['disc']},G{r1}:G{rN}))/NPV({cells['disc']},C{r1}:C{rN}),\"\")", "0.0000"),
+        (t["kpi_life_e"], f"=SUM(C{r1}:C{rN})", "#,##0.0"),
+        (t["kpi_eq_npv"], f"=NPV({cells['eq_disc']},Q{r1}:Q{rN})+Q{r0}", "#,##0.00"),
+        (t["kpi_eq_irr"], f"=IFERROR(IRR(Q{r0}:Q{rN}),\"\")", "0.00%"),
+        (t["kpi_dscr"], f"=IFERROR(MIN(R{r1}:R{rN}),\"\")", "0.000"),
+        (t["kpi_llcr"], f"=IF({cells['debt_p']}>0,IFERROR(NPV({cells['loan_r']},I{r1}:I{tenor_end_row})/{cells['debt_p']},\"\"),\"\")", "0.000"),
+    ]
+    for kr, (klbl, kfml, kfmt) in enumerate(kpi_rows, start=3):
+        c1 = ws_cf.cell(row=kr, column=1, value=klbl)
+        c1.font = _FONT_BOLD
+        c1.fill = _ACCENT_FILL
+        c1.border = _CELL_BORDER
+        c2 = ws_cf.cell(row=kr, column=2, value=kfml)
+        c2.font = _FONT_BOLD
+        c2.number_format = kfmt
+        c2.border = _CELL_BORDER
+    ws_cf.freeze_panes = f"A{r0}"
+
+    # --- Sheet 3: Monthly_Energy ---
+    ws_month.append(t["m_cols"])
+    _style_header_row(ws_month, 1, len(t["m_cols"]))
+    m_kwh = primary["stats"]["monthly_kwh"]
+    m_pr = primary["stats"]["monthly_pr_pct"]
+    settle_m = ((prim_econ or {}).get("settlement") or {}).get("monthly_summary") or []
+    peaks_m = (((prim_econ or {}).get("settlement") or {}).get("demand_charge_summary") or {}).get("monthly_peaks") or []
+    for m_idx in range(12):
+        rr = m_idx + 2
+        s_row = settle_m[m_idx] if m_idx < len(settle_m) else {}
+        p_row = peaks_m[m_idx] if m_idx < len(peaks_m) else {}
+        ws_month.cell(row=rr, column=1, value=t["months"][m_idx])
+        ws_month.cell(row=rr, column=2, value=round(float(m_kwh[m_idx]), 2)).number_format = "#,##0.0"
+        ws_month.cell(row=rr, column=3, value=round(float(m_pr[m_idx]), 2) if m_pr[m_idx] is not None else None).number_format = "0.00"
+        ws_month.cell(row=rr, column=4, value=round(float(s_row.get("self_consumed_kwh") or 0.0), 2)).number_format = "#,##0.0"
+        ws_month.cell(row=rr, column=5, value=round(float(s_row.get("pv_export_kwh") or m_kwh[m_idx]), 2)).number_format = "#,##0.0"
+        ws_month.cell(row=rr, column=6, value=round(float(s_row.get("grid_import_kwh") or 0.0), 2)).number_format = "#,##0.0"
+        ws_month.cell(row=rr, column=7, value=round(float(p_row.get("baseline_peak_kw") or 0.0), 2)).number_format = "#,##0.00"
+        ws_month.cell(row=rr, column=8, value=round(float(p_row.get("actual_peak_kw") or 0.0), 2)).number_format = "#,##0.00"
+        ws_month.cell(row=rr, column=9, value=f"=G{rr}-H{rr}").number_format = "#,##0.00"
+        for cc in range(1, 10):
+            ws_month.cell(row=rr, column=cc).border = _CELL_BORDER
+    tot_r = 14
+    ws_month.cell(row=tot_r, column=1, value=t["m_total"]).font = _FONT_BOLD
+    for col_s in (2, 4, 5, 6):
+        col_l = get_column_letter(col_s)
+        ws_month.cell(row=tot_r, column=col_s, value=f"=SUM({col_l}2:{col_l}13)").font = _FONT_BOLD
+        ws_month.cell(row=tot_r, column=col_s).number_format = "#,##0.0"
+    ws_month.cell(row=tot_r, column=3, value="=IFERROR(AVERAGE(C2:C13),\"\")").font = _FONT_BOLD
+    ws_month.cell(row=tot_r, column=3).number_format = "0.00"
+    for col_m in (7, 8, 9):
+        col_l = get_column_letter(col_m)
+        ws_month.cell(row=tot_r, column=col_m, value=f"=MAX({col_l}2:{col_l}13)").font = _FONT_BOLD
+        ws_month.cell(row=tot_r, column=col_m).number_format = "#,##0.00"
+    for cc in range(1, 10):
+        ws_month.cell(row=tot_r, column=cc).fill = _SUBHEADER_FILL
+        ws_month.cell(row=tot_r, column=cc).border = _CELL_BORDER
+    ws_month.freeze_panes = "A2"
+
+    # --- Sheet 4: Scenario_Compare ---
+    ws_comp.append(t["sc_cols"])
+    _style_header_row(ws_comp, 1, len(t["sc_cols"]))
+    ranking_rows = (econ_result or {}).get("ranking") or [
+        {"rank": i, "label": s["label"], "year1_energy_kwh": s["stats"]["annual_e_grid_kwh"], "capex_total": s.get("capex_total") or 0.0}
+        for i, s in enumerate(parsed_scenarios, start=1)
+    ]
+    for idx_c, row in enumerate(ranking_rows, start=2):
+        ws_comp.cell(row=idx_c, column=1, value=row.get("rank", idx_c - 1))
+        ws_comp.cell(row=idx_c, column=2, value=row["label"]).font = _FONT_BOLD
+        ws_comp.cell(row=idx_c, column=3, value=round(float(row.get("year1_energy_kwh") or 0.0), 2)).number_format = "#,##0.0"
+        ws_comp.cell(row=idx_c, column=4, value=round(float(row.get("capex_total") or 0.0), 2)).number_format = "#,##0.00"
+        ws_comp.cell(row=idx_c, column=5, value=row.get("lcoe")).number_format = "0.0000"
+        ws_comp.cell(row=idx_c, column=6, value=row.get("npv")).number_format = "#,##0.00"
+        ws_comp.cell(row=idx_c, column=7, value=row.get("irr_pct")).number_format = "0.00"
+        ws_comp.cell(row=idx_c, column=8, value=row.get("simple_payback_years")).number_format = "0.00"
+        ws_comp.cell(row=idx_c, column=9, value=f"=IF(AND(ISNUMBER(F{idx_c}),ISNUMBER($F$2)),F{idx_c}-$F$2,\"\")").number_format = "#,##0.00"
+        for cc in range(1, 10):
+            ws_comp.cell(row=idx_c, column=cc).border = _CELL_BORDER
+
+    if isinstance(bess_optimization, dict) and bess_optimization.get("candidates"):
+        b_start = len(ranking_rows) + 4
+        ws_comp.cell(row=b_start - 1, column=1, value=t["bess_sec"]).font = _FONT_SECTION
+        for cc, hdr in enumerate(t["bess_cols"], start=1):
+            ws_comp.cell(row=b_start, column=cc, value=hdr)
+        _style_header_row(ws_comp, b_start, len(t["bess_cols"]))
+        for offset, c in enumerate(bess_optimization["candidates"][:10], start=1):
+            rr = b_start + offset
+            acct = c.get("accounting_breakdown") or {}
+            pv_only = acct.get("pvsyst_native_pv_only") or {}
+            delta = acct.get("extended_grid_charge_delta") or {}
+            ws_comp.cell(row=rr, column=1, value=c.get("label"))
+            ws_comp.cell(row=rr, column=2, value=c.get("strategy"))
+            ws_comp.cell(row=rr, column=3, value=c.get("bess_kwh"))
+            ws_comp.cell(row=rr, column=4, value=c.get("pcs_kw"))
+            ws_comp.cell(row=rr, column=5, value=pv_only.get("year1_gross_benefit", c.get("year1_gross_benefit"))).number_format = "#,##0.00"
+            ws_comp.cell(row=rr, column=6, value=pv_only.get("npv", c.get("npv"))).number_format = "#,##0.00"
+            ws_comp.cell(row=rr, column=7, value=delta.get("grid_to_bat_kwh", 0.0)).number_format = "#,##0.0"
+            ws_comp.cell(row=rr, column=8, value=delta.get("incremental_year1_benefit", 0.0)).number_format = "#,##0.00"
+            ws_comp.cell(row=rr, column=9, value=c.get("npv")).number_format = "#,##0.00"
+            for cc in range(1, 10):
+                ws_comp.cell(row=rr, column=cc).border = _CELL_BORDER
+    ws_comp.freeze_panes = "A2"
+
+    # --- Sheet 5: Sensitivity ---
+    ws_sens.append(t["sens_cols"])
+    _style_header_row(ws_sens, 1, len(t["sens_cols"]))
+    sens_obj = (prim_econ or {}).get("sensitivity") or {}
+    sens_factors = sens_obj.get("factors") or []
+    var_pct = float(sens_obj.get("variation_pct") or 15.0)
+    for idx_s, f_row in enumerate(sens_factors, start=2):
+        ws_sens.cell(row=idx_s, column=1, value=t["factors"].get(f_row["factor"], f_row["factor"])).font = _FONT_BOLD
+        ws_sens.cell(row=idx_s, column=2, value=f"+/- {var_pct:g}%")
+        ws_sens.cell(row=idx_s, column=3, value=float(f_row["low"]["npv"])).number_format = "#,##0.00"
+        ws_sens.cell(row=idx_s, column=4, value=f"={t['sheets'][1]}!$B$3").number_format = "#,##0.00"
+        ws_sens.cell(row=idx_s, column=5, value=float(f_row["high"]["npv"])).number_format = "#,##0.00"
+        ws_sens.cell(row=idx_s, column=6, value=f"=C{idx_s}-D{idx_s}").number_format = "#,##0.00"
+        ws_sens.cell(row=idx_s, column=7, value=f"=E{idx_s}-D{idx_s}").number_format = "#,##0.00"
+        ws_sens.cell(row=idx_s, column=8, value=f"=ABS(E{idx_s}-C{idx_s})").number_format = "#,##0.00"
+        for cc in range(1, 9):
+            ws_sens.cell(row=idx_s, column=cc).border = _CELL_BORDER
+    ws_sens.freeze_panes = "A2"
+
+    for ws in (ws_assump, ws_cf, ws_month, ws_comp, ws_sens):
+        _auto_fit(ws)
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(output_path)
+    return {
+        "excel_report_path": str(output_path),
+        "excel_report_name": output_path.name,
+        "excel_bytes": output_path.stat().st_size,
+        "excel_sheets": list(t["sheets"]),
+    }
