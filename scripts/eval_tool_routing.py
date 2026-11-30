@@ -121,6 +121,7 @@ def load_tool_catalog(tool_groups: str | None = None) -> list[dict[str, Any]]:
                 "name": tool.name,
                 "description": tool.description or "",
                 "params": props,
+                "inputSchema": schema,
             }
         )
     return out
@@ -171,18 +172,27 @@ def score_offline(prompt: str, catalog: list[dict[str, Any]]) -> list[tuple[floa
     return scored
 
 
+def _format_llm_catalog(catalog: list[dict[str, Any]]) -> str:
+    payload = [
+        {
+            "name": t["name"],
+            "description": t["description"],
+            "inputSchema": t.get("inputSchema") or {"type": "object", "properties": {}},
+        }
+        for t in catalog
+    ]
+    return json.dumps(payload, ensure_ascii=False)
+
+
 def _llm_pick_batch_codex(
     cases: list[dict[str, Any]],
     catalog: list[dict[str, Any]],
     model: str = "gpt-5.4",
 ) -> dict[str, str]:
-    catalog_text = "\n".join(
-        f"- {t['name']}: {t['description'].splitlines()[0]} (params: {', '.join(t['params'][:8])})"
-        for t in catalog
-    )
+    catalog_text = _format_llm_catalog(catalog)
     prompts_json = json.dumps([{"id": c["id"], "prompt": c["prompt"]} for c in cases], ensure_ascii=False, indent=2)
     full_prompt = (
-        "You are an MCP router. Given these tools:\n"
+        "You are an MCP router. Given these full MCP tool definitions (JSON):\n"
         f"{catalog_text}\n\n"
         "Pick the single best tool name for each user prompt below. Return ONLY valid JSON mapping id -> tool_name.\n\n"
         f"{prompts_json}\n"
@@ -214,7 +224,7 @@ def _llm_pick_batch_openai(
         raise RuntimeError("Set OPENAI_API_KEY to run --mode llm --provider openai")
     base_url = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
     chosen_model = model or os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
-    catalog_text = "\n".join(f"- {t['name']}: {t['description'].splitlines()[0]}" for t in catalog)
+    catalog_text = _format_llm_catalog(catalog)
     prompts_json = json.dumps([{"id": c["id"], "prompt": c["prompt"]} for c in cases], ensure_ascii=False)
     body = json.dumps(
         {
@@ -223,7 +233,7 @@ def _llm_pick_batch_openai(
             "messages": [
                 {
                     "role": "system",
-                    "content": "Pick the single best MCP tool name for each item. Reply ONLY JSON {id: tool_name}.\n\nTools:\n"
+                    "content": "Pick the single best MCP tool name for each item. Reply ONLY JSON {id: tool_name}.\n\nTools JSON:\n"
                     + catalog_text,
                 },
                 {"role": "user", "content": prompts_json},
@@ -253,10 +263,10 @@ def _llm_pick_batch_gemini(
     if not api_key:
         raise RuntimeError("Set GEMINI_API_KEY to run --mode llm --provider gemini")
     chosen_model = model or os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
-    catalog_text = "\n".join(f"- {t['name']}: {t['description'].splitlines()[0]}" for t in catalog)
+    catalog_text = _format_llm_catalog(catalog)
     prompts_json = json.dumps([{"id": c["id"], "prompt": c["prompt"]} for c in cases], ensure_ascii=False)
     prompt_text = (
-        "Pick the single best MCP tool name for each item. Reply ONLY JSON {id: tool_name}.\n\nTools:\n"
+        "Pick the single best MCP tool name for each item. Reply ONLY JSON {id: tool_name}.\n\nTools JSON:\n"
         + catalog_text
         + "\n\nCases:\n"
         + prompts_json

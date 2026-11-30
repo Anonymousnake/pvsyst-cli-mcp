@@ -11,7 +11,7 @@ from pvsyst_auto.components.store import electrical_inventory
 from pvsyst_auto.engineering.diagnostics import compact_diagnostics_summary, diagnose_simulation_csv
 from pvsyst_auto.engineering.sizing import plan_capacity
 from pvsyst_auto.project.circuit import circuit_nodes, inventory as grid_inventory
-from pvsyst_auto.project.paths import project_path, variant_id, workspace_file, write_json
+from pvsyst_auto.project.paths import project_path, variant_id, workspace_file, workspace_state_dir, write_json
 from pvsyst_auto.pvobject import ASSIGNMENT, direct_fields, one, pan_validation_fields, root_block
 from pvsyst_auto.weather.preparation import load_weather_manifest, compare_native_weather, inspect_met_calendar
 from pvsyst_auto.results import annual_summary, fingerprint, verify_native_csv_context, verify_pdf_header
@@ -492,14 +492,17 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
         cloned = store.clone_project(template_project, new_project)
         transaction("clone_project", cloned)
         if not tracking_mode:
+            state_dir = workspace_state_dir(store.workspace)
+            backup_loc = str(state_dir / "variant-backups") if state_dir is not None else "Projects/.mcp-variant-backups"
             result["recovery"] = [{
                 "action": "retain_isolated_project_for_review",
                 "automatic": False,
                 "project": new_project,
+                "backup_dir": backup_loc,
                 "artifacts": dict(result["artifacts"]),
                 "reason": (
                     "Original template is retained untouched. Review/archive the isolated project, "
-                    "its .mcp-variant-backups snapshots, and any outputs before retrying under a new project name."
+                    f"its {backup_loc} snapshots, and any outputs before retrying under a new project name."
                 ),
             }]
         stage("sources")

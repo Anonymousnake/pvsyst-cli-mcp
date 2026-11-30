@@ -34,7 +34,7 @@ from pvsyst_auto.components.editor import (
     replace_curves,
     replace_value,
 )
-from pvsyst_auto.project.paths import project_name, project_path, replace_checked, variant_id, workspace_state_dir, write_json
+from pvsyst_auto.project.paths import is_reparse_point, project_name, project_path, replace_checked, variant_id, workspace_state_dir, write_json
 
 KINDS = {
     "PAN": ("PVmodules", "PVModules", "pvModule"),
@@ -420,7 +420,7 @@ class ComponentStore:
             state_dir = workspace_state_dir(self.workspace, create=True)
             if state_dir is not None:
                 index_path = state_dir / "component-index.json"
-                if index_path.is_symlink():
+                if is_reparse_point(index_path) or index_path.resolve(strict=False) != index_path:
                     return
             else:
                 compos = self.workspace / "ComposPV"
@@ -499,18 +499,20 @@ class ComponentStore:
         state_dir = workspace_state_dir(self.workspace, create=True)
         if state_dir is not None:
             raw_base = state_dir / "component-backups"
-            if raw_base.is_symlink():
-                raise ValueError("Backup folder must not be a symlink")
-            base = raw_base.resolve()
-            if base.parent != state_dir:
+            if is_reparse_point(raw_base):
+                raise ValueError("Backup folder must not be a symlink or junction")
+            base = raw_base.resolve(strict=False)
+            if base != raw_base:
                 raise ValueError("Backup folder resolves outside PVSYST_STATE_DIR")
             raw_folder = base / kind
-            if raw_folder.is_symlink():
-                raise ValueError("Backup folder must not be a symlink")
-            folder = raw_folder.resolve()
-            if folder.parent != base:
+            if is_reparse_point(raw_folder):
+                raise ValueError("Backup folder must not be a symlink or junction")
+            folder = raw_folder.resolve(strict=False)
+            if folder != raw_folder:
                 raise ValueError("Backup folder resolves outside PVSYST_STATE_DIR")
             folder.mkdir(parents=True, exist_ok=True)
+            if is_reparse_point(folder) or folder.resolve(strict=False) != raw_folder:
+                raise ValueError("Backup folder resolves outside PVSYST_STATE_DIR")
             return folder
         components = (self.workspace / "ComposPV").resolve()
         if components.parent != self.workspace:

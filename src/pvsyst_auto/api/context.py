@@ -520,9 +520,11 @@ _strict_arguments: dict[str, frozenset[str]] = {}
 _tool_registry: dict[str, tuple[str, Any, frozenset[str]]] = {}
 
 
-def make_strict_middleware(strict_map: Mapping[str, frozenset[str]]):
+def make_strict_middleware(strict_map: Mapping[str, frozenset[str]], *, ensure_autoload: bool = False):
     async def reject_unknown_tool_arguments(ctx: ServerRequestContext[Any, Any], call_next: CallNext) -> HandlerResult:
         """Refuse unknown top-level arguments for every registered tool."""
+        if ensure_autoload and ctx.method in ("tools/list", "tools/call") and not _AUTOLOAD_DONE:
+            load_active_tools()
         if ctx.method == "tools/call" and isinstance(ctx.params, Mapping):
             name, arguments = ctx.params.get("name"), ctx.params.get("arguments")
             accepted = strict_map.get(name) if isinstance(name, str) else None
@@ -535,7 +537,7 @@ def make_strict_middleware(strict_map: Mapping[str, frozenset[str]]):
     return reject_unknown_tool_arguments
 
 
-reject_unknown_tool_arguments = make_strict_middleware(_strict_arguments)
+reject_unknown_tool_arguments = make_strict_middleware(_strict_arguments, ensure_autoload=True)
 mcp.middleware.append(reject_unknown_tool_arguments)
 
 _VERBATIM_ERRORS = (ValueError, FileNotFoundError, FileExistsError, PVsystError)
@@ -661,10 +663,12 @@ def result_path(folder: str, csv_name: str) -> Path:
 
 
 def load_active_tools() -> MCPServer:
+    global _AUTOLOAD_DONE
     for mod in import_modules_for_groups(ACTIVE_TOOL_GROUPS):
         import_module(f".{mod}", __package__)
     if set(_strict_arguments) != ACTIVE_TOOL_NAMES:
         raise RuntimeError(f"Unregistered strict entry points: {sorted(ACTIVE_TOOL_NAMES - set(_strict_arguments))}")
+    _AUTOLOAD_DONE = True
     return mcp
 
 

@@ -71,6 +71,9 @@ class DesignSelectorResult(TypedDict, total=False):
     recommended_design: dict[str, Any] | None
     report: dict[str, Any] | None
     artifacts: dict[str, Any]
+    rank_by: str
+    currency: str | None
+    economics_summary: dict[str, Any]
     elapsed_seconds: float
 
 
@@ -81,13 +84,20 @@ class RepowerResult(TypedDict, total=False):
     dry_run: bool
     status: str
     stage: str
+    phase: str
     native_consumption_verified: bool
     source_preserved: bool
-    issues: list[str]
+    issues: list[Any]
     warnings: list[str]
     changes: list[Any]
+    database_references: list[Any]
+    hourly_rows: int
+    numeric_columns: list[str]
+    result_files: dict[str, Any]
     metrics: dict[str, Any] | None
     artifacts: dict[str, Any]
     baseline: dict[str, Any]
     delta: dict[str, Any]
+    baseline_vs_revised: dict[str, Any]
     repower_economics: dict[str, Any]
+    error: str
