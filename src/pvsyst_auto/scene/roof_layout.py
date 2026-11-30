@@ -395,8 +395,9 @@ def plan_roof_auto_layout(
             parapets = parapet_walls(poly_world, eave_height_m=eave_h, parapet_height_m=parapet_h, thickness_m=parapet_t, roof_tilt_deg=roof_tilt)
             y_poly_min = min(p[1] for p in poly_world)
             slope_tan = math.tan(math.radians(roof_tilt))
+            z_clear = max(0.15, clearance_m) / max(0.5, math.cos(math.radians(roof_tilt)))
             for idx, b in enumerate(trimmed, start=1):
-                z_base = eave_h + (b["v0"] - y_poly_min) * slope_tan + clearance_m
+                z_base = eave_h + (b["v0"] - y_poly_min) * slope_tan + z_clear
                 placed_tables.append({
                     "name": f"RoofFlush_T{idx:02d}", "module_rows": b["rows"], "module_columns": b["cols"],
                     "orientation": orient, "row_spacing_m": row_sp, "column_spacing_m": col_sp,
@@ -443,16 +444,20 @@ def plan_roof_auto_layout(
             target_dc_kw=target_dc_kw, module_wp=mod_wp, col_step_u=col_step_u, max_tables=max_tables, orient_label="Flat tilted roof",
         )
         off_x, off_y = (mesh_ctx["origin_3d"][0], mesh_ctx["origin_3d"][1]) if mesh_ctx is not None else (0.0, 0.0)
-        z_rack = (mesh_ctx["z_floor"] if mesh_ctx is not None else eave_h) + clearance_m
+        z_slab = mesh_ctx["z_floor"] if mesh_ctx is not None else eave_h
+        z_support = z_slab + 0.05
+        dz_gap = max(0.15, clearance_m) / max(0.5, math.cos(math.radians(arr_tilt)))
+        z_table = z_support + dz_gap
         for idx, b in enumerate(trimmed, start=1):
             sname = f"RackPlane_{idx:02d}"
             span = b["cols"] * cell_w + (b["cols"] - 1) * col_sp
-            orig = [round(off_x + b["u0"], 6), round(off_y + b["v0"], 6), round(z_rack, 6)]
-            support_meshes.append(make_support_plane_mesh(sname, orig, span, cell_along, arr_tilt, 0.0))
+            support_orig = [round(off_x + b["u0"], 6), round(off_y + b["v0"], 6), round(z_support, 6)]
+            table_orig = [support_orig[0], support_orig[1], round(z_table, 6)]
+            support_meshes.append(make_support_plane_mesh(sname, support_orig, span, cell_along, arr_tilt, 0.0))
             placed_tables.append({
                 "name": f"RoofTilt_T{idx:02d}", "module_rows": 1, "module_columns": b["cols"],
                 "orientation": orient, "row_spacing_m": row_sp, "column_spacing_m": col_sp,
-                "origin_m": orig, "roof_mesh": sname,
+                "origin_m": table_orig, "roof_mesh": sname,
             })
         if mesh_ctx is not None:
             base_meshes = copy.deepcopy(existing_house["meshes"])
@@ -513,26 +518,31 @@ def plan_roof_auto_layout(
         )
 
         off_x, off_y = (mesh_ctx["origin_3d"][0], mesh_ctx["origin_3d"][1]) if mesh_ctx is not None else (0.0, 0.0)
-        z_rack = (mesh_ctx["z_floor"] if mesh_ctx is not None else eave_h) + clearance_m
+        z_slab = mesh_ctx["z_floor"] if mesh_ctx is not None else eave_h
+        z_support = z_slab + 0.05
+        dz_gap = max(0.15, clearance_m) / max(0.5, math.cos(math.radians(arr_tilt)))
+        z_table = z_support + dz_gap
         east_tables, west_tables = [], []
         for idx, b in enumerate(trimmed_pairs, start=1):
             x0, span, y_east_low = off_x + b["u0"], b["cols"] * cell_w + (b["cols"] - 1) * col_sp, off_y + b["v0"]
             y_ridge = y_east_low + down_m + top_gap * 0.5
-            east_orig = [round(x0, 6), round(y_east_low, 6), round(z_rack, 6)]
+            east_sup_orig = [round(x0, 6), round(y_east_low, 6), round(z_support, 6)]
+            east_tbl_orig = [east_sup_orig[0], east_sup_orig[1], round(z_table, 6)]
             east_mesh = f"DomeEastPlane_{idx:02d}"
-            support_meshes.append(make_support_plane_mesh(east_mesh, east_orig, span, cell_along, arr_tilt, 0.0))
+            support_meshes.append(make_support_plane_mesh(east_mesh, east_sup_orig, span, cell_along, arr_tilt, 0.0))
             east_tables.append({
                 "name": f"DomeEast_T{idx:02d}", "orientation_id": 1, "source_subarray_id": 1,
                 "module_rows": 1, "module_columns": b["cols"], "orientation": orient,
-                "row_spacing_m": row_sp, "column_spacing_m": col_sp, "origin_m": east_orig, "roof_mesh": east_mesh,
+                "row_spacing_m": row_sp, "column_spacing_m": col_sp, "origin_m": east_tbl_orig, "roof_mesh": east_mesh,
             })
-            west_orig = [round(x0 + span, 6), round(y_ridge + top_gap * 0.5 + down_m, 6), round(z_rack, 6)]
+            west_sup_orig = [round(x0 + span, 6), round(y_ridge + top_gap * 0.5 + down_m, 6), round(z_support, 6)]
+            west_tbl_orig = [west_sup_orig[0], west_sup_orig[1], round(z_table, 6)]
             west_mesh = f"DomeWestPlane_{idx:02d}"
-            support_meshes.append(make_support_plane_mesh(west_mesh, west_orig, span, cell_along, arr_tilt, -180.0))
+            support_meshes.append(make_support_plane_mesh(west_mesh, west_sup_orig, span, cell_along, arr_tilt, -180.0))
             west_tables.append({
                 "name": f"DomeWest_T{idx:02d}", "orientation_id": 2, "source_subarray_id": 2,
                 "module_rows": 1, "module_columns": b["cols"], "orientation": orient,
-                "row_spacing_m": row_sp, "column_spacing_m": col_sp, "origin_m": west_orig, "roof_mesh": west_mesh,
+                "row_spacing_m": row_sp, "column_spacing_m": col_sp, "origin_m": west_tbl_orig, "roof_mesh": west_mesh,
             })
         placed_tables = east_tables + west_tables
         if abs(rot_delta) > 1e-6 and user_obstacles:
