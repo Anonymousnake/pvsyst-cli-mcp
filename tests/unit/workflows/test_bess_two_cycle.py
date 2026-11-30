@@ -1,0 +1,172 @@
+"""Unit tests for Phase 2 C&I two-charge-two-discharge TOU+peak BESS dispatch and dual accounting."""
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from pvsyst_auto.components.store import ComponentStore
+from pvsyst_auto.engineering.economics import _validate_tariff
+from pvsyst_auto.project.variants import VariantStore
+from pvsyst_auto.workflows.bess_dispatch import (
+    format_bess_accounting_html,
+    resolve_monthly_tou_windows,
+    simulate_tou_peak_shaving,
+)
+from pvsyst_auto.workflows.bess_optimize import _load_baseline_series, optimize_bess_sizing
+from tests._fixtures import write_utf8_crlf
+
+
+def _write_pv_csv(path: Path, *, days: int = 5, start: str = "2024-01-01") -> Path:
+    t0 = datetime.strptime(start, "%Y-%m-%d")
+    lines = [
+        "Project;CI_Plant.PRJ", "Simulation variant;VC0",
+        "date;E_Grid", ";kW",
+    ]
+    for d in range(days):
+        for h in range(24):
+            stamp = (t0 + timedelta(days=d, hours=h)).strftime("%d/%m/%y %H:%M")
+            pv = max(0.0, 80.0 * (1.0 - abs(h - 12.5) / 5.0)) if 8 <= h <= 17 else 0.0
+            lines.append(f"{stamp};{pv:.3f}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_utf8_crlf(path, "\n".join(lines) + "\n", bom=False)
+    return path
+
+
+def _ci_two_cycle_tou(seasonal: bool = False) -> dict:
+    periods = [
+        {"name": "night_valley", "hours": [0, 1, 2, 3, 4, 5, 6], "import_rate": 0.25, "export_rate": 0.20},
+        {"name": "morning_peak", "hours": [9, 10, 11], "import_rate": 1.15, "export_rate": 0.20},
+        {"name": "midday_valley", "hours": [12, 13], "import_rate": 0.30, "export_rate": 0.20},
+        {"name": "evening_peak", "hours": [18, 19, 20, 21], "import_rate": 1.35, "export_rate": 0.20},
+    ]
+    if seasonal:
+        periods[1]["months"] = [1, 2, 12]
+        periods[3]["day_type"] = "weekday"
+    return {
+        "mode": "tou",
+        "import_tariff": 0.65,
+        "feed_in_tariff": 0.20,
+        "tou_schedule": periods,
+        "demand_charge": {"billing_mode": "demand", "demand_rate_per_kw_month": 40.0},
+    }
+
+
+class BessTwoCycleDispatchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "ws"
+        for sub in ("Results", "UserHourly", "LoadProfiles", "Projects", "Models", "ComposPV/PVmodules", "ComposPV/Inverters"):
+            (self.root / sub).mkdir(parents=True, exist_ok=True)
+
+    def test_seasonal_two_cycle_and_hourly_load_manifest_plus_dual_accounting(self):
+        pv_csv = _write_pv_csv(self.root / "Results" / "ci_pv.csv", days=4, start="2024-01-12")
+        # Write 96 hourly external loads (including weekday/weekend variation + 125 kW demand spike at hour 15)
+        ld_lines = ["Date,Load_kW"]
+        t0 = datetime(2024, 1, 12)
+        for i in range(96):
+            st = t0 + timedelta(hours=i)
+            h = st.hour
+            ld = 125.0 if h == 15 else (85.0 if h in (9, 10, 18, 19, 20) else 45.0)
+            ld_lines.append(f"{st.strftime('%Y-%m-%d %H:%M')},{ld:.2f}")
+        write_utf8_crlf(self.root / "LoadProfiles" / "factory_load.csv", "\n".join(ld_lines) + "\n", bom=False)
+        (self.root / "Results" / "factory_load_manifest.json").write_text(
+            json.dumps({"normalized_csv": "factory_load.csv"}), encoding="utf-8"
+        )
+
+        res = optimize_bess_sizing(
+            workspace=self.root,
+            baseline_csv=pv_csv.name,
+            installed_dc_kw=120.0,
+            bess_kwh_values=[200.0],
+            pcs_kw_values=[100.0],
+            strategies=["tou_peak_shaving"],
+            load_profile={"mode": "hourly_csv", "load_manifest_name": "factory_load_manifest.json"},
+            tariff=_ci_two_cycle_tou(seasonal=True),
+            financial={"fixed_capex": 100000.0, "battery_capex_per_kwh": 900.0, "discount_rate_pct": 6.0},
+            bess_params={"cycles_per_day": 2, "allow_grid_charging": True, "demand_reserve_soc": 0.30, "max_daily_cycles": 2.0},
+        )
+        cand = res["candidates"][0]
+        acct = cand["accounting_breakdown"]
+        self.assertGreater(acct["extended_grid_charge_delta"]["grid_to_bat_kwh"], 0.0)
+        self.assertGreater(acct["extended_grid_charge_delta"]["incremental_year1_benefit"], 0.0)
+        self.assertGreater(cand["battery_discharge_kwh"], acct["pvsyst_native_pv_only"]["battery_discharge_kwh"])
+
+        # HTML callout renders both PVsyst native PV-only and grid-charge delta clearly
+        callout = format_bess_accounting_html(res, language="zh", currency="CNY")
+        self.assertIn("PVsyst 原生纯光充基准口径", callout)
+        self.assertIn("扩展谷电电网充电套利增量", callout)
+
+    def test_anti_demand_spike_reserve_soc_and_max_daily_cycles(self):
+        pv_csv = _write_pv_csv(self.root / "Results" / "spike.csv", days=3, start="2024-06-03")
+        tariff = _ci_two_cycle_tou(seasonal=False)
+        tar_cfg = _validate_tariff(tariff)
+        # Constant load 80 kW except spike 120 kW at 15:00
+        load_csv = _write_pv_csv(self.root / "LoadProfiles" / "plant_load.csv", days=3, start="2024-06-03")
+        t0 = datetime(2024, 6, 3)
+        ld_rows = ["Date,P_Load"]
+        for i in range(72):
+            st = t0 + timedelta(hours=i)
+            val = 120.0 if st.hour == 15 else 80.0
+            ld_rows.append(f"{st.strftime('%Y-%m-%d %H:%M')},{val:.1f}")
+        write_utf8_crlf(load_csv, "\n".join(ld_rows) + "\n", bom=False)
+
+        bp = {
+            "soc_min": 0.10, "soc_max": 0.95, "initial_soc": 0.20, "round_trip_efficiency": 0.88,
+            "allow_grid_charging": True, "cycles_per_day": 2, "min_spread": 0.05,
+            "peak_shaving_limit_kw": 90.0, "demand_reserve_soc": 0.40, "max_daily_cycles": 1.25,
+            "grid_charge_peak_margin": 0.98,
+        }
+        series = _load_baseline_series(pv_csv, tariff=tar_cfg, load_profile={"mode": "hourly_csv", "csv_name": "plant_load.csv"}, workspace=self.root)
+        win, _ = resolve_monthly_tou_windows(tariff=tariff, tar_cfg=tar_cfg, bess_params=bp, max_pcs=100.0)
+        sim = simulate_tou_peak_shaving(series=series, bess_kwh=200.0, pcs_kw=100.0, tariff=tar_cfg, bess_params=bp, windows=win)
+
+        # Grid valley charging must never exceed baseline monthly peak demand
+        self.assertLessEqual(sim["max_monthly_peak_increase_kw"], 0.0)
+        self.assertGreater(sim["avg_monthly_peak_reduction_kw"], 0.0)
+        # Daily cycles strictly bounded by max_daily_cycles
+        self.assertLessEqual(sim["max_daily_cycles_observed"], 1.25 + 1e-6)
+
+    def test_stage2_verify_marks_grid_charge_boundary_and_reconciles_pv_only_baseline(self):
+        pv_csv = _write_pv_csv(self.root / "Results" / "stage2_ci.csv", days=2, start="2024-05-06")
+        (self.root / "Projects" / "CI.PRJ").write_text("PVObject_=pvProject\n", encoding="utf-8")
+        (self.root / "Projects" / "CI.VC0").write_text("PVObject_=pvVariant\n", encoding="utf-8")
+        fake_cli = MagicMock(workspace=self.root)
+
+        def _fake_sim(project, variant, *, out_csv, **kwargs):
+            _write_pv_csv(Path(out_csv), days=2, start="2024-05-06")
+            return {"warnings": []}
+
+        fake_cli.run_simulation.side_effect = _fake_sim
+        store = VariantStore(self.root, ComponentStore(self.root))
+        with patch("pvsyst_auto.energy.system.create_grid_storage_system", return_value={"status": "created"}):
+            res = optimize_bess_sizing(
+                workspace=self.root,
+                cli=fake_cli,
+                store=store,
+                baseline_csv=pv_csv.name,
+                installed_dc_kw=120.0,
+                bess_kwh_values=[200.0],
+                pcs_kw_values=[100.0],
+                strategies=["tou_peak_shaving"],
+                load_profile={"mode": "constant", "power_kw": 70.0},
+                tariff=_ci_two_cycle_tou(seasonal=False),
+                financial={"fixed_capex": 100000.0, "battery_capex_per_kwh": 900.0},
+                bess_params={"cycles_per_day": 2, "allow_grid_charging": True},
+                verify_top_k=1,
+                verify_config={"project": "CI.PRJ", "source_variant": "VC0", "battery_file_name": "LFP.BTR", "battery_unit_kwh": 100.0},
+                dry_run=False,
+                confirm=True,
+            )
+        comp = res["stage2_verification"]["verified_comparisons"][0]
+        self.assertTrue(comp["pvsyst_native_grid_charge_unsupported"])
+        self.assertEqual(comp["reconciliation_scope"], "pvsyst_native_pv_only_baseline")
+        self.assertIn("extended_grid_charge_delta", comp)
+
+
+if __name__ == "__main__":
+    unittest.main()

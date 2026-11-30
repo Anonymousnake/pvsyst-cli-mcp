@@ -21,6 +21,7 @@ from pvsyst_auto.api.schemas_economics import (
     FeasibilityBessSizingConfig,
     FeasibilityInlineComponent,
     FeasibilityReportConfig,
+    HourlyCsvBessLoad,
     P50P90Spec,
     ReportScenarioInput,
 )
