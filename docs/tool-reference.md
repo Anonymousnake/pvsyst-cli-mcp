@@ -2,7 +2,7 @@
 
 For setup instructions and package layout, see [README.md](../README.md) or [README.zh-CN.md](../README.zh-CN.md).
 
-By default the MCP server exposes **48 core workflow tools across 8 default groups**. `PVSYST_TOOL_GROUPS` is an explicit group list: setting `admin` or `expert` alone replaces the defaults and exposes only that group. Set `PVSYST_TOOL_GROUPS=all` to expose all **75 tools** across 10 groups, or use a complete list such as `setup,projects,components,weather,storage,simulation,results,engineering,expert` to keep the defaults and add `expert`. Every tool description starts with its `[Category]` prefix so clients that flatten the catalog can still tell which workflow a tool belongs to. Restart the server after pulling code or schema updates.
+By default the MCP server exposes **49 core workflow tools across 8 default groups**. `PVSYST_TOOL_GROUPS` is an explicit group list: setting `admin` or `expert` alone replaces the defaults and exposes only that group. Set `PVSYST_TOOL_GROUPS=all` to expose all **76 tools** across 10 groups, or use a complete list such as `setup,projects,components,weather,storage,simulation,results,engineering,expert` to keep the defaults and add `expert`. Every tool description starts with its `[Category]` prefix so clients that flatten the catalog can still tell which workflow a tool belongs to. Restart the server after pulling code or schema updates.
 
 ## PVsystCLI version differences
 
@@ -36,14 +36,15 @@ Two CLI flags are intentionally omitted from the MCP surface: `-cof` (options fi
 | `pvsyst_license_activate`, `pvsyst_license_deactivate`, `pvsyst_license_sync` | Activate, deactivate, or sync the CLI license (`confirm=true` required) |
 | `pvsyst_export_logs` | Export PVsyst diagnostic logs to a new ZIP archive under `Results` |
 
-### Engineering (`engineering`, default: 8)
+### Engineering (`engineering`, default: 9)
 
 | Tool | What it does |
 |---|---|
 | `pvsyst_suggest_sizing` | Read-only sizing assistant deriving recommended string/MPPT/inverter counts and a drop-in capacity envelope from readable `.PAN`/`.OND` files with explicit assumptions |
 | `pvsyst_project_handoff` | Read saved equipment, counts, orientation/circuit relationships, weather, load, and storage settings alongside caller declarations and missing inputs |
-| `pvsyst_run_engineering_task` | Apply an isolated revision (fixed angles/losses, `UnlimTracking` parameters, or centralized AC storage with hourly load) in a new project and run a full-year simulation |
+| `pvsyst_run_engineering_task` | Apply an isolated revision (fixed angles/losses, `UnlimTracking` parameters, centralized AC storage with hourly load, or brownfield repowering with `.PAN`/`.OND` swap, string/MPPT sizing, DC/AC cabling, MV/HV transformers, bifacial, ageing, 3D Smart Guard, and baseline A/B comparison) in a new project and run a full-year simulation |
 | `pvsyst_compare_engineering_scenarios` | Compare 2 or 3 completed simulation runs, separating shared conditions from intended/unintended input diffs, and export JSON/CSV/Markdown comparison reports |
+| `pvsyst_compare_design_options` | Greenfield multi-architecture design selector: packs site geometry (`site_polygon`, `dxf_name`, `site_dimensions_m`, or `site_area_m2`) across fixed `ground_sheds`, `ground_tracker`, and east-west `ground_dome` under shared weather, `grid_ac_limit_kw`, and `max_budget` constraints (`<= 12` candidates), simulates surviving candidates, ranks LCOE/NPV/IRR/yield, and optionally exports a Plotly HTML report (`dry_run=true` default; requires `confirm=true`) |
 | `pvsyst_evaluate_economics` | Pure-Python PV and PV+BESS financial evaluator computing fixed, TOU, and two-part demand-charge tariff settlement, battery replacement cashflows, composable project finance (`debt`, `tax`, `depreciation`, `inflation`, `salvage`, `working_capital`, DSCR/LLCR, levered equity IRR), sensitivity tornadoes, 25-year degraded cashflows, LCOE, NPV, IRR, payback, and multi-scenario rankings over SFI or batch CSVs |
 | `pvsyst_generate_report` | Generate a single- or multi-scenario interactive Plotly HTML engineering report under `Results` (monthly yield/PR, loss waterfall, typical 24h TOU/storage profile, monthly demand peak shaving, 25-year cashflow, sensitivity tornado, optional BESS sizing heatmap/Pareto, diagnostics, zh/en) |
 | `pvsyst_export_engineering_delivery` | Bundle a completed engineering run (and optional scenario comparison) with its `.PRJ`/`.VCx`, result CSV/PDF, and Markdown handoff summary into a ZIP archive under `Results` |
@@ -167,7 +168,7 @@ General conventions across all tools:
 
 ## Upgrading from v0.1.0
 
-The `v0.1.0` release exposed 82 MCP tools. Today the server registers **48 tools by default** across 8 core groups and **75 tools** with `PVSYST_TOOL_GROUPS=all` (including v0.3.0–v0.6.0 tools `pvsyst_suggest_sizing`, `pvsyst_diagnose_results`, `pvsyst_run_batch_sweep`, `pvsyst_evaluate_economics`, `pvsyst_optimize_variant`, `pvsyst_generate_report`, `pvsyst_plan_tou_storage_schedule`, `pvsyst_optimize_bess_sizing`, `pvsyst_run_feasibility_study`, `pvsyst_configure_transformers`, and `pvsyst_convert_orientation`; `pvsyst_license_info`, `pvsyst_project_handoff`, and `pvsyst_export_engineering_delivery` were promoted back into the default groups in `v0.3.0`). `PVSYST_TOOL_GROUPS` is an explicit allow-list: an explicit value replaces the default groups. To retain all defaults and add `expert`, use `setup,projects,components,weather,storage,simulation,results,engineering,expert`.
+The `v0.1.0` release exposed 82 MCP tools. Today the server registers **49 tools by default** across 8 core groups and **76 tools** with `PVSYST_TOOL_GROUPS=all` (including `v0.3.0`–`v0.12.0` tools `pvsyst_suggest_sizing`, `pvsyst_diagnose_results`, `pvsyst_run_batch_sweep`, `pvsyst_evaluate_economics`, `pvsyst_optimize_variant`, `pvsyst_generate_report`, `pvsyst_plan_tou_storage_schedule`, `pvsyst_optimize_bess_sizing`, `pvsyst_run_feasibility_study`, `pvsyst_compare_design_options`, `pvsyst_configure_transformers`, and `pvsyst_convert_orientation`; `pvsyst_license_info`, `pvsyst_project_handoff`, and `pvsyst_export_engineering_delivery` were promoted back into the default groups in `v0.3.0`). `PVSYST_TOOL_GROUPS` is an explicit allow-list: an explicit value replaces the default groups. To retain all defaults and add `expert`, use `setup,projects,components,weather,storage,simulation,results,engineering,expert`.
 
 The following table lists the 27 tools that remain available in opt-in groups (`admin` and `expert`):
 

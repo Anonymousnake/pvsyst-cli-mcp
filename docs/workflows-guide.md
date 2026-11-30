@@ -146,8 +146,9 @@
 ### 工程修订与 ZIP 交付（`pvsyst_export_engineering_delivery`）
 
 1. `pvsyst_project_handoff(project, variant, declarations?)` 只读导出保存态与缺失项。
-2. `pvsyst_run_engineering_task(..., dry_run=True/False)` 克隆并运行修订（`nominal_dc_power_kw` 须显式声明；失败时现场保留在工作区，需换新 `new_project` 重试）。
-3. `pvsyst_export_engineering_delivery(manifest_name, output_name, dry_run=True, comparison_name="")` 校验清单指纹并打包 `summary.md`、`inputs.md`、`.PRJ`/`.VCx`、CSV/PDF、运行清单及可选多方案对比资产为新 `.zip`；导出响应保留底层 `task_status` 与 `task_native_consumption_verified`，自身 `native_consumption_verified=false`。
+2. `pvsyst_run_engineering_task(..., dry_run=True/False)` 克隆并运行修订（支持既有电站的 `.PAN`/`.OND` 替换、重配组串/MPPT、DC/AC 线缆、MV/HV 变压器、双面/老化改型、`scene_conflict_policy` 及 `compare_with_baseline` 基线 A/B 对比；`nominal_dc_power_kw` 须显式声明；失败时现场保留在工作区，需换新 `new_project` 重试）。
+3. `pvsyst_compare_design_options(spec={project_prefix, year, site, module, inverter, weather, grid_ac_limit_kw?, max_budget?, architecture_costs?, financial, tariff, report?}, dry_run=True, confirm=False)` 对同一块场地同步排布对比 `ground_sheds`、`ground_tracker` 与 `ground_dome` 三类主流架构并输出排名及 Plotly HTML 报告。
+4. `pvsyst_export_engineering_delivery(manifest_name, output_name, dry_run=True, comparison_name="")` 校验清单指纹并打包 `summary.md`、`inputs.md`、`.PRJ`/`.VCx`、CSV/PDF、运行清单及可选多方案对比资产为新 `.zip`；导出响应保留底层 `task_status` 与 `task_native_consumption_verified`，自身 `native_consumption_verified=false`。
 
 ---
 
@@ -161,7 +162,7 @@
   ```sh
   python -m pip install build
   python -m build
-  python -m pip install dist/pvsyst_cli_mcp-0.11.0-py3-none-any.whl
+  python -m pip install dist/pvsyst_cli_mcp-0.12.0-py3-none-any.whl
   python scripts/ci_checks.py --report dist/ci-report.json
   python scripts/run_tests.py --suite workflows -v
   ```

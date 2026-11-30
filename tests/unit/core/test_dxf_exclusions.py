@@ -732,7 +732,7 @@ class ValidationSchemaAndBudgetTests(unittest.TestCase):
         # Tool budget & max .py line count
         async def _counts() -> dict[str | None, int]:
             return {grp: len(await create_mcp_server(tool_groups=grp).list_tools()) for grp in (None, "all", "admin", "expert")}
-        self.assertEqual(asyncio.run(_counts()), {None: 48, "all": 75, "admin": 4, "expert": 23})
+        self.assertEqual(asyncio.run(_counts()), {None: 49, "all": 76, "admin": 4, "expert": 23})
         root = Path(__file__).resolve().parents[3]
         for py in (root / "src" / "pvsyst_auto").rglob("*.py"):
             self.assertLessEqual(len(py.read_text(encoding="utf-8").splitlines()), 900, f"{py} exceeds 900 lines")

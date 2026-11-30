@@ -786,7 +786,7 @@ class SchemaAndBudgetTests(unittest.TestCase):
         async def _counts():
             return {grp: len(await create_mcp_server(tool_groups=grp).list_tools()) for grp in (None, "all", "admin", "expert")}
         counts = asyncio.run(_counts())
-        self.assertEqual(counts, {None: 48, "all": 75, "admin": 4, "expert": 23})
+        self.assertEqual(counts, {None: 49, "all": 76, "admin": 4, "expert": 23})
 
 
 if __name__ == "__main__":

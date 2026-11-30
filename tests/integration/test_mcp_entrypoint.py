@@ -77,7 +77,7 @@ class PackageEntrypointTests(unittest.TestCase):
                     })
                     tools = (await session.list_tools()).tools
                     names = {tool.name for tool in tools}
-                    self.assertEqual(len(names), 48)
+                    self.assertEqual(len(names), 49)
                     self.assertTrue({"pvsyst_capabilities", "pvsyst_license_info", "pvsyst_suggest_sizing",
                                      "pvsyst_diagnose_results", "pvsyst_run_batch_sweep",
                                      "pvsyst_project_handoff", "pvsyst_export_engineering_delivery",
@@ -161,9 +161,9 @@ class PackageEntrypointTests(unittest.TestCase):
         env = dict(os.environ, PYTHONPATH=str(REPO / "src"), PYTHONDONTWRITEBYTECODE="1")
         env.pop("PVSYST_TOOL_GROUPS", None)
         checks = (
-            "import pvsyst_auto.api.projects, pvsyst_auto.api.context as c; assert len(c._strict_arguments) == 48, len(c._strict_arguments)",
-            "import pvsyst_auto.api.simulation, pvsyst_auto.api.context as c; assert len(c._strict_arguments) == 48, len(c._strict_arguments)",
-            "import pvsyst_auto.api.schemas as s, pvsyst_auto.api.context as c; assert 'PVTableLayout' in dir(s) and 'EngineeringChanges' in dir(s); ns = {}; exec('from pvsyst_auto.api.schemas import *', ns); assert 'PVTableLayout' in ns and 'EngineeringChanges' in ns and len(c._strict_arguments) == 48",
+            "import pvsyst_auto.api.projects, pvsyst_auto.api.context as c; assert len(c._strict_arguments) == 49, len(c._strict_arguments)",
+            "import pvsyst_auto.api.simulation, pvsyst_auto.api.context as c; assert len(c._strict_arguments) == 49, len(c._strict_arguments)",
+            "import pvsyst_auto.api.schemas as s, pvsyst_auto.api.context as c; assert 'PVTableLayout' in dir(s) and 'EngineeringChanges' in dir(s); ns = {}; exec('from pvsyst_auto.api.schemas import *', ns); assert 'PVTableLayout' in ns and 'EngineeringChanges' in ns and len(c._strict_arguments) == 49",
             "import runpy; from unittest.mock import patch; from mcp.server.mcpserver import MCPServer\nwith patch.object(MCPServer, 'run') as r:\n    runpy.run_module('pvsyst_auto.api.context', run_name='__main__')\nassert r.call_count == 1",
         )
         for code in checks:
@@ -266,13 +266,13 @@ class ToolGroupsTests(unittest.TestCase):
             admin_only = await capture_session("admin")
             default_names = {item["name"] for item in default_tools}
             full_names = {item["name"] for item in full}
-            self.assertEqual(len(default_names), 48)
-            self.assertEqual(len(full_names), 75)
+            self.assertEqual(len(default_names), 49)
+            self.assertEqual(len(full_names), 76)
             self.assertTrue({"pvsyst_license_info", "pvsyst_suggest_sizing", "pvsyst_diagnose_results",
                              "pvsyst_run_batch_sweep", "pvsyst_evaluate_economics",
                              "pvsyst_optimize_variant", "pvsyst_generate_report",
                              "pvsyst_plan_tou_storage_schedule", "pvsyst_optimize_bess_sizing",
-                             "pvsyst_run_feasibility_study",
+                             "pvsyst_run_feasibility_study", "pvsyst_compare_design_options",
                              "pvsyst_configure_transformers", "pvsyst_convert_orientation",
                              "pvsyst_project_handoff",
                              "pvsyst_export_engineering_delivery"}.issubset(default_names))

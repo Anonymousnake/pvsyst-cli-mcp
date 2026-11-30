@@ -25,10 +25,11 @@ Windows 下配合本地 PVsyst 8 使用的 **100% 纯无头化（Headless）** M
 | 一站式运行端到端光伏/光储可研（组件合成 → 仿真/断点复用 → 诊断 → 光储寻优 → 经济性 → 中英双语 Plotly 交互报告）或交付打包 | `pvsyst_run_feasibility_study`、`pvsyst_generate_report`、`pvsyst_export_engineering_delivery` | [工程修订与交付](docs/workflows-guide.md#6-多方案对比简报预审与工程交付打包) |
 | 生成屋顶光伏与周边遮挡 3D 场景、原生导入并跑全年阴影仿真（`linear` 或 `module_layout`） | `pvsyst_run_house_task` | [住宅建模任务](docs/workflows-guide.md#4-住宅-3d-场景端到端任务pvsyst_run_house_task) |
 | 准备逐时或亚小时（`5/10/15/30 min`）气象、配置家用电器/概率分布负荷或弱电网停电序列，并评估 AC 耦合光储方案 | `pvsyst_prepare_weather`、`pvsyst_create_native_load_variant`、`pvsyst_create_grid_storage_system` | [AC 光储评估](docs/workflows-guide.md#5-ac-耦合光储工程pvsyst_run_engineering_task--engineering-storage) |
-| 读取现有工程参数、隔离改参或进行多方案结果横评 | `pvsyst_project_handoff`、`pvsyst_run_engineering_task`、`pvsyst_compare_engineering_scenarios` | [多方案对比](docs/workflows-guide.md#6-多方案对比简报预审与工程交付打包) |
+| 在同一场地多边形/DXF/面积约束与统一气象下，自动对比排布固定棚架（`ground_sheds`）、单轴跟踪（`ground_tracker`）与东西双坡（`ground_dome`），按并网 AC 与预算自动限容/淘汰并输出排名与 HTML 报告 | `pvsyst_compare_design_options` | [工具参考](docs/tool-reference.md) |
+| 读取现有工程参数、执行存量电站改造（更换组件/逆变器、重配组串、DC/AC 线缆、MV/HV 变压器、双面/老化与基线 A/B 对比）或多方案结果横评 | `pvsyst_project_handoff`、`pvsyst_run_engineering_task`、`pvsyst_compare_engineering_scenarios` | [多方案对比](docs/workflows-guide.md#6-多方案对比简报预审与工程交付打包) |
 | 可研简报核对与固定分块拼装（需 `expert` 组） | `pvsyst_review_engineering_brief`、`pvsyst_prepare_block_project` | [工程简报预审](docs/workflows-guide.md#6-多方案对比简报预审与工程交付打包) |
 
-服务默认仅注册 **8 个默认核心组共 48 个高频工具**以降低模型上下文开销；`PVSYST_TOOL_GROUPS` 显式列出的组会替换这 8 个默认组，单独设置 `admin` 或 `expert` 只加载对应组。设置 `PVSYST_TOOL_GROUPS=all` 可加载全部 **75 个工具**；若要保留默认组并追加 `expert`，请完整写成 `setup,projects,components,weather,storage,simulation,results,engineering,expert`。从 `v0.1.0` 升级的完整迁移说明见[工具参考中的升级小节](docs/tool-reference.md#upgrading-from-v010)。
+服务默认仅注册 **8 个默认核心组共 49 个高频工具**以降低模型上下文开销；`PVSYST_TOOL_GROUPS` 显式列出的组会替换这 8 个默认组，单独设置 `admin` 或 `expert` 只加载对应组。设置 `PVSYST_TOOL_GROUPS=all` 可加载全部 **76 个工具**；若要保留默认组并追加 `expert`，请完整写成 `setup,projects,components,weather,storage,simulation,results,engineering,expert`。从 `v0.1.0` 升级的完整迁移说明见[工具参考中的升级小节](docs/tool-reference.md#upgrading-from-v010)。
 
 ## 安装与环境准备
 
@@ -109,11 +110,11 @@ $env:PVSYST_WORKSPACE = 'C:\path\to\PVsyst8.1_Data'
 
 ### 按需调整暴露的工具组
 
-未配置 `PVSYST_TOOL_GROUPS` 时，服务默认仅暴露 **48 个高频核心工具**（涵盖 `setup`、`projects`、`components`、`weather`、`storage`、`simulation`、`results`、`engineering` 八个默认组），大幅减少 LLM 上下文占用。可通过 `env` 中的 `PVSYST_TOOL_GROUPS` 精确控制；显式列出的组会替换默认组：
+未配置 `PVSYST_TOOL_GROUPS` 时，服务默认仅暴露 **49 个高频核心工具**（涵盖 `setup`、`projects`、`components`、`weather`、`storage`、`simulation`、`results`、`engineering` 八个默认组），大幅减少 LLM 上下文占用。可通过 `env` 中的 `PVSYST_TOOL_GROUPS` 精确控制；显式列出的组会替换默认组：
 
-- `"PVSYST_TOOL_GROUPS": "all"`：加载全部 **75 个工具**（包含默认组及 `admin`、`expert`）。
-- `"PVSYST_TOOL_GROUPS": "setup,projects,components,weather,storage,simulation,results,engineering,expert"`：保留默认组并追加 `expert`，共 71 个工具。
-- `"PVSYST_TOOL_GROUPS": "setup,engineering,results"`：只加载这三组的 14 个工具。
+- `"PVSYST_TOOL_GROUPS": "all"`：加载全部 **76 个工具**（包含默认组及 `admin`、`expert`）。
+- `"PVSYST_TOOL_GROUPS": "setup,projects,components,weather,storage,simulation,results,engineering,expert"`：保留默认组并追加 `expert`，共 72 个工具。
+- `"PVSYST_TOOL_GROUPS": "setup,engineering,results"`：只加载这三组的 15 个工具。
 
 合法的组名（区分大小写）：`setup`、`projects`、`components`、`weather`、`storage`、`simulation`、`results`、`engineering`、`admin`、`expert`（或单独传入 `all`）。传了空项、重复项或拼错的组名会在启动时直接报错退出，免得静默漏挂工具。
 
