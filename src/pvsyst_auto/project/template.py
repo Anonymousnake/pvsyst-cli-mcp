@@ -5,7 +5,7 @@ import math
 from pathlib import Path
 import re
 
-from pvsyst_auto.components.editor import pan_validation_fields, root_block
+from pvsyst_auto.pvobject import pan_validation_fields, root_block
 from pvsyst_auto.engineering.sizing import plan_capacity
 from pvsyst_auto.native.cli import PVsystError
 from pvsyst_auto.project.circuit import circuit_nodes, inventory as grid_inventory, positive_integer, resize_capacity, set_independent_mppt

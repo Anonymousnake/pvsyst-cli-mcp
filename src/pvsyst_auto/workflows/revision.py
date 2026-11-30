@@ -13,7 +13,7 @@ import re
 import subprocess
 import zipfile
 from pvsyst_auto.native.cli import PVsystError, VAR_GROUPS, build_sfi, iter_result_csv, result_units, validate_report_pages
-from pvsyst_auto.components.editor import objects
+from pvsyst_auto.pvobject import objects
 from pvsyst_auto.engineering.comparison import build_project_handoff
 from pvsyst_auto.project.paths import project_name, safe_filename, variant_id, workspace_file, write_json
 from pvsyst_auto.results import annual_summary, fingerprint, verify_native_csv_context, verify_pdf_header

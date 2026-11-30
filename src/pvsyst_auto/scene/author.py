@@ -7,7 +7,7 @@ import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
-from pvsyst_auto.components.editor import objects, pan_validation_fields, root_block
+from pvsyst_auto.pvobject import objects, pan_validation_fields, root_block
 from pvsyst_auto.project.circuit import _walk, circuit_nodes, inventory as grid_inventory
 from pvsyst_auto.project.paths import safe_filename, workspace_file
 from pvsyst_auto.validation import finite_number as _finite

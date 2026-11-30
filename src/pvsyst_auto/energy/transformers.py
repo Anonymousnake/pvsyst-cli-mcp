@@ -6,7 +6,7 @@ import math
 import re
 from typing import Any
 
-from pvsyst_auto.components.editor import objects, replace_value
+from pvsyst_auto.pvobject import objects, replace_value
 from pvsyst_auto.native.headless import strip_result_cache
 from pvsyst_auto.project.circuit import circuit_nodes, inventory, transformer_state
 from pvsyst_auto.project.variant_updates import run_new_variant_transaction

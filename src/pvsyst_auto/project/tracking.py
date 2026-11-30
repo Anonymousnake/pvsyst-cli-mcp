@@ -7,7 +7,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-from pvsyst_auto.components.editor import ASSIGNMENT, objects, replace_value, root_block
+from pvsyst_auto.pvobject import ASSIGNMENT, objects, replace_value, root_block
 from pvsyst_auto.native.headless import strip_result_cache
 from pvsyst_auto.project.circuit import inventory as grid_inventory
 from pvsyst_auto.project.variant_updates import run_new_variant_transaction

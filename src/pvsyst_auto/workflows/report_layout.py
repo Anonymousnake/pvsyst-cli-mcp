@@ -5,7 +5,7 @@ import math
 from pathlib import Path
 from typing import Any
 
-from pvsyst_auto.components.editor import objects
+from pvsyst_auto.pvobject import objects
 from pvsyst_auto.project.paths import project_path
 from pvsyst_auto.scene.author import obstacle_profiles
 from pvsyst_auto.scene.terrain import build_terrain_mesh, triangulate_2d

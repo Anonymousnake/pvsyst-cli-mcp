@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from itertools import zip_longest
 from pathlib import Path
 
-from pvsyst_auto.components.editor import objects
+from pvsyst_auto.pvobject import objects
 from pvsyst_auto.native.cli import PVsystError, build_monthly_weather_csv, iter_result_csv, result_units
 from pvsyst_auto.project.paths import workspace_file, write_json
 from pvsyst_auto.results import fingerprint

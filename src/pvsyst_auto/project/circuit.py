@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from pvsyst_auto.components.editor import replace_value, root_block
+from pvsyst_auto.pvobject import replace_value, root_block
 from pvsyst_auto.project.circuit_branches import (
     _validate_clone_subarray_args,
     clone_subarray,

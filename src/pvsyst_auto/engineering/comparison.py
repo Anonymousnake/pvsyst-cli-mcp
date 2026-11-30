@@ -12,7 +12,7 @@ import os
 from pathlib import Path, PureWindowsPath
 import re
 
-from pvsyst_auto.components.editor import objects
+from pvsyst_auto.pvobject import objects
 from pvsyst_auto.native.cli import iter_result_csv, result_units
 from pvsyst_auto.project.paths import project_name, safe_filename, variant_id, workspace_file, write_json
 from pvsyst_auto.results import ENERGY_TO_KWH, POWER_TO_KW, compare_results, fingerprint

@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from pvsyst_auto.components.editor import ASSIGNMENT, objects
+from pvsyst_auto.pvobject import ASSIGNMENT, objects
 from pvsyst_auto.project.paths import project_name, safe_filename, variant_id, workspace_file
 from pvsyst_auto.validation import SEED_RECORD_VERSION, SYNTH_VERSION, clean_line_text as _clean_text, pos_int as _pos_int
 from pvsyst_auto.scene.author import (AUTHORING_TOOL, MAX_OBSTACLES, MAX_PARTS, MAX_TABLES, MAX_TRIANGLES,

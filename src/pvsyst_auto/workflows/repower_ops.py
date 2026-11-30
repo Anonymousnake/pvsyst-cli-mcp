@@ -6,7 +6,7 @@ import math
 import re
 from typing import Any
 
-from pvsyst_auto.components.editor import objects, replace_value
+from pvsyst_auto.pvobject import objects, replace_value
 from pvsyst_auto.energy.ageing import replace_ageing_enabled, replace_ageing_model
 from pvsyst_auto.energy.dc import _format_res, _number, _resolve_pan_stc
 from pvsyst_auto.energy.system import AC_FLAG, METALS as AC_METALS, SECTIONS as AC_SECTIONS, _ac_length

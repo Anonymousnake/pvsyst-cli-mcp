@@ -6,7 +6,7 @@ import math
 import re
 from decimal import Decimal
 
-from pvsyst_auto.components.editor import ASSIGNMENT, direct_fields, finite, has_object, objects, one, read_flat_grid_system, replace_value
+from pvsyst_auto.pvobject import ASSIGNMENT, direct_fields, finite, has_object, objects, one, read_flat_grid_system, replace_value
 from pvsyst_auto.energy.profiles import PEAK_SHAVING_LOAD_ERROR, hourly_load_block, load_snapshot, native_availability, upsert_load_block
 from pvsyst_auto.energy.storage import (
     APPARENT, CONTROL_UPDATE_KEYS, ENABLED, INJECTION, NUMERIC_FIELDS, STRATEGIES, _system_grid_limit,

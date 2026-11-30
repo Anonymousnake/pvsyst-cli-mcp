@@ -10,7 +10,7 @@ import math
 from pathlib import Path
 import re
 
-from pvsyst_auto.components.editor import root_block
+from pvsyst_auto.pvobject import root_block
 from pvsyst_auto.results import ENERGY_TO_KWH, IRRAD_UNIT_KIND, POWER_TO_KW, RegularResultCsv
 
 SEVERITY_ORDER = {"none": 0, "info": 1, "medium": 2, "high": 3, "critical": 4}

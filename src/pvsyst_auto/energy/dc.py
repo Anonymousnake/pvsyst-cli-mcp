@@ -6,7 +6,7 @@ import re
 from decimal import Decimal
 from typing import Any
 
-from pvsyst_auto.components.editor import ASSIGNMENT, Profile, direct_fields, finite, objects, one, pan_validation_fields, replace_value, root_block
+from pvsyst_auto.pvobject import ASSIGNMENT, Profile, direct_fields, finite, objects, one, pan_validation_fields, replace_value, root_block
 from pvsyst_auto.energy.system import _layout
 from pvsyst_auto.native.headless import strip_result_cache
 from pvsyst_auto.project.circuit import inventory as grid_inventory
