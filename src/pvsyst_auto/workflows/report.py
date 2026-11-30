@@ -816,8 +816,6 @@ def generate_report(
 </body>
 </html>
 """
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(doc, encoding="utf-8")
     excel_meta: dict[str, Any] = {}
     if excel_path is not None:
         from pvsyst_auto.workflows.excel_report import generate_excel_workbook
@@ -826,6 +824,8 @@ def generate_report(
             parsed_scenarios=parsed_scenarios, primary=primary,
             econ_result=econ_result, financial=financial, bess_optimization=bess_optimization,
         )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(doc, encoding="utf-8")
     out_res = {
         "status": "generated", "dry_run": False, "report_path": str(out_path),
         "report_name": out_path.name, "bytes": out_path.stat().st_size, "language": language,

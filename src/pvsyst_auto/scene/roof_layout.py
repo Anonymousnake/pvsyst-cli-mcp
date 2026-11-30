@@ -1,6 +1,7 @@
 """Rooftop PV auto-layout planner: obstacle clipping, string-aligned trimming, and cell wiring."""
 from __future__ import annotations
 
+import copy
 import math
 from pathlib import Path
 from typing import Any
@@ -233,7 +234,7 @@ def _target_modules_for_blocks(
     else:
         n_strings = max_avail // n_mod_serie
         if target_dc_kw is not None and module_wp > 0:
-            capped_strings = max(1, round(float(target_dc_kw) * 1000.0 / (n_mod_serie * module_wp)))
+            capped_strings = max(1, math.floor(float(target_dc_kw) * 1000.0 / (n_mod_serie * module_wp)))
             n_strings = min(n_strings, capped_strings)
         if n_strings < 1:
             raise ValueError(f"Usable roof area fits {max_avail} modules (< 1 string of {n_mod_serie})")
@@ -307,13 +308,22 @@ def plan_roof_auto_layout(
     else:
         raise ValueError("Provide auto_layout.roof (length_m/width_m, roof_polygon, or dxf_name) or an existing house mesh")
 
-    eave_h = _finite(roof_cfg.get("eave_height_m", 4.0), "eave_height_m", positive=True)
+    eave_h = _finite(
+        roof_cfg["eave_height_m"] if roof_cfg.get("eave_height_m") is not None else (mesh_ctx["z_floor"] if mesh_ctx is not None else 4.0),
+        "eave_height_m",
+        positive=True,
+    )
     parapet_h = _finite(roof_cfg.get("parapet_height_m", 0.0), "parapet_height_m", minimum=0.0)
     parapet_t = _finite(roof_cfg.get("parapet_thickness_m", 0.25), "parapet_thickness_m", positive=True)
     roof_tilt = _finite(mesh_ctx["tilt_deg"] if mesh_ctx is not None else roof_cfg.get("roof_tilt_deg", 0.0), "roof_tilt_deg", minimum=0.0, maximum=60.0)
     roof_azim = _finite(roof_cfg.get("roof_azimuth_deg", 0.0), "roof_azimuth_deg", minimum=-180.0, maximum=180.0)
     if mode in ("roof_flat_tilted", "roof_flat_dome") and roof_tilt > 1e-3:
         raise ValueError(f"{mode} requires a flat roof (roof_tilt_deg == 0, got {roof_tilt})")
+    if mode == "roof_flush" and mesh_ctx is not None and roof_tilt > 1e-3 and abs(mesh_ctx["rotation_deg"]) > 1e-3:
+        raise ValueError(
+            f"Existing roof_mesh {mesh_ctx['mesh_name']!r} is sloped away from South (rotation_deg={mesh_ctx['rotation_deg']}); "
+            "single-orientation roof_flush requires South-facing (+Y upslope) orientation alignment"
+        )
     raw_setback = roof_cfg.get("setback_m")
     setback_m = (
         _finite(raw_setback, "setback_m", minimum=0.0)
@@ -322,7 +332,23 @@ def plan_roof_auto_layout(
     )
 
     roof_z_floor = (mesh_ctx["z_floor"] if mesh_ctx is not None else eave_h) - 0.1
-    all_cutouts = [*excl_polys, *obstacle_cutout_polygons(user_obstacles, roof_z_floor=roof_z_floor)]
+    raw_cutouts = [*excl_polys, *obstacle_cutout_polygons(user_obstacles, roof_z_floor=roof_z_floor)]
+    if mesh_ctx is not None:
+        o3_xy, u_hat_xy = mesh_ctx["origin_3d"], mesh_ctx["u_hat"]
+        v2_xy = (-u_hat_xy[1], u_hat_xy[0])
+        cos_mesh = max(1e-6, math.cos(math.radians(roof_tilt)))
+        all_cutouts = [
+            [
+                (
+                    (px - o3_xy[0]) * u_hat_xy[0] + (py - o3_xy[1]) * u_hat_xy[1],
+                    ((px - o3_xy[0]) * v2_xy[0] + (py - o3_xy[1]) * v2_xy[1]) / cos_mesh,
+                )
+                for px, py in poly
+            ]
+            for poly in raw_cutouts
+        ]
+    else:
+        all_cutouts = raw_cutouts
     cx = sum(p[0] for p in poly_world) / len(poly_world)
     cy = sum(p[1] for p in poly_world) / len(poly_world)
 
@@ -333,11 +359,15 @@ def plan_roof_auto_layout(
     string_tables: list[dict[str, Any]] = []
     parapets: list[dict[str, Any]] = []
     col_step_u = cell_w + col_sp
+    eff_pitch_m = 0.0
 
     if mode == "roof_flush":
-        row_pitch = cell_along + row_sp
+        cos_plan = math.cos(math.radians(roof_tilt)) if (mesh_ctx is None and roof_tilt > 1e-3) else 1.0
+        cell_along_pack = cell_along * cos_plan
+        row_pitch = (cell_along + row_sp) * cos_plan
+        eff_pitch_m = cell_along + row_sp
         raw_blocks = _pack_roof_grid(
-            poly_world, cutouts=all_cutouts, setback_m=setback_m, cell_w=cell_w, cell_along=cell_along,
+            poly_world, cutouts=all_cutouts, setback_m=setback_m, cell_w=cell_w, cell_along=cell_along_pack,
             column_spacing_m=col_sp, row_pitch_m=row_pitch, merge_rows=True, max_table_columns=max_table_cols, max_tables=max_tables,
         )
         trimmed = _target_modules_for_blocks(
@@ -392,6 +422,7 @@ def plan_roof_auto_layout(
         else:
             sol_alt = max(12.0, min(60.0, 90.0 - abs(float(auto_layout.get("latitude_deg", 31.2))) - 23.45))
             row_pitch = round(down_m + max(0.3, drop_m / math.tan(math.radians(sol_alt))), 3)
+        eff_pitch_m = row_pitch
 
         rot_delta = arr_azim - roof_azim
         def _to_arr_pt(pt: tuple[float, float]) -> tuple[float, float]:
@@ -411,22 +442,31 @@ def plan_roof_auto_layout(
             exact_total=(exact_modules_by_orient.get(1) if exact_modules_by_orient else None),
             target_dc_kw=target_dc_kw, module_wp=mod_wp, col_step_u=col_step_u, max_tables=max_tables, orient_label="Flat tilted roof",
         )
-        z_rack = eave_h + clearance_m
+        off_x, off_y = (mesh_ctx["origin_3d"][0], mesh_ctx["origin_3d"][1]) if mesh_ctx is not None else (0.0, 0.0)
+        z_rack = (mesh_ctx["z_floor"] if mesh_ctx is not None else eave_h) + clearance_m
         for idx, b in enumerate(trimmed, start=1):
             sname = f"RackPlane_{idx:02d}"
             span = b["cols"] * cell_w + (b["cols"] - 1) * col_sp
-            orig = [round(b["u0"], 6), round(b["v0"], 6), round(z_rack, 6)]
+            orig = [round(off_x + b["u0"], 6), round(off_y + b["v0"], 6), round(z_rack, 6)]
             support_meshes.append(make_support_plane_mesh(sname, orig, span, cell_along, arr_tilt, 0.0))
             placed_tables.append({
                 "name": f"RoofTilt_T{idx:02d}", "module_rows": 1, "module_columns": b["cols"],
                 "orientation": orient, "row_spacing_m": row_sp, "column_spacing_m": col_sp,
                 "origin_m": orig, "roof_mesh": sname,
             })
-        slab = extrude_roof_prism("RoofSlab", poly_arr, eave_height_m=eave_h, roof_tilt_deg=0.0)
-        parapets = parapet_walls(poly_arr, eave_height_m=eave_h, parapet_height_m=parapet_h, thickness_m=parapet_t)
+        if mesh_ctx is not None:
+            base_meshes = copy.deepcopy(existing_house["meshes"])
+            if abs(rot_delta) > 1e-6:
+                cx_w, cy_w = off_x + cx, off_y + cy
+                for m_obj in base_meshes:
+                    m_obj["vertices"] = [[round(cx_w + rotate_xy(v[0] - cx_w, v[1] - cy_w, rot_delta)[0], 6), round(cy_w + rotate_xy(v[0] - cx_w, v[1] - cy_w, rot_delta)[1], 6), v[2]] for v in m_obj["vertices"]]
+            house_out = {"kind": "mesh", "meshes": [*base_meshes, *support_meshes]}
+        else:
+            slab = extrude_roof_prism("RoofSlab", poly_arr, eave_height_m=eave_h, roof_tilt_deg=0.0)
+            parapets = parapet_walls(poly_arr, eave_height_m=eave_h, parapet_height_m=parapet_h, thickness_m=parapet_t)
+            house_out = {"kind": "mesh", "meshes": [slab, *support_meshes]}
         if abs(rot_delta) > 1e-6 and user_obstacles:
-            user_obstacles = rotate_obstacles_xy(user_obstacles, cx, cy, rot_delta)
-        house_out = {"kind": "mesh", "meshes": [slab, *support_meshes]}
+            user_obstacles = rotate_obstacles_xy(user_obstacles, off_x + cx, off_y + cy, rot_delta)
         orient_specs = [{"id": 1, "tilt_deg": arr_tilt, "azimuth_deg": arr_azim}]
         string_tables, n_str = _build_string_layout(placed_tables, subarray_id=1, modules_per_string=n_mod_serie)
         subarray_specs = [{"subarray_id": 1, "orientation_id": 1, "n_mod_serie": n_mod_serie, "n_string_ch": n_str}]
@@ -444,6 +484,7 @@ def plan_roof_auto_layout(
         else:
             gcr_val = _finite(auto_layout.get("gcr", 0.78), "auto_layout.gcr", positive=True, maximum=0.95)
             pair_pitch = max(pair_depth + 0.45, round((2.0 * cell_along) / gcr_val, 3))
+        eff_pitch_m = pair_pitch
 
         east_az = ((anchor_azim - 90.0 + 180.0) % 360.0) - 180.0
         west_az = ((anchor_azim + 90.0 + 180.0) % 360.0) - 180.0
@@ -471,10 +512,11 @@ def plan_roof_auto_layout(
             module_wp=mod_wp, col_step_u=col_step_u, max_tables=half_tables, orient_label="E-W roof dome face",
         )
 
-        z_rack = eave_h + clearance_m
+        off_x, off_y = (mesh_ctx["origin_3d"][0], mesh_ctx["origin_3d"][1]) if mesh_ctx is not None else (0.0, 0.0)
+        z_rack = (mesh_ctx["z_floor"] if mesh_ctx is not None else eave_h) + clearance_m
         east_tables, west_tables = [], []
         for idx, b in enumerate(trimmed_pairs, start=1):
-            x0, span, y_east_low = b["u0"], b["cols"] * cell_w + (b["cols"] - 1) * col_sp, b["v0"]
+            x0, span, y_east_low = off_x + b["u0"], b["cols"] * cell_w + (b["cols"] - 1) * col_sp, off_y + b["v0"]
             y_ridge = y_east_low + down_m + top_gap * 0.5
             east_orig = [round(x0, 6), round(y_east_low, 6), round(z_rack, 6)]
             east_mesh = f"DomeEastPlane_{idx:02d}"
@@ -494,10 +536,18 @@ def plan_roof_auto_layout(
             })
         placed_tables = east_tables + west_tables
         if abs(rot_delta) > 1e-6 and user_obstacles:
-            user_obstacles = rotate_obstacles_xy(user_obstacles, cx, cy, rot_delta)
-        slab = extrude_roof_prism("RoofSlab", poly_house, eave_height_m=eave_h, roof_tilt_deg=0.0)
-        parapets = parapet_walls(poly_house, eave_height_m=eave_h, parapet_height_m=parapet_h, thickness_m=parapet_t)
-        house_out = {"kind": "mesh", "meshes": [slab, *support_meshes]}
+            user_obstacles = rotate_obstacles_xy(user_obstacles, off_x + cx, off_y + cy, rot_delta)
+        if mesh_ctx is not None:
+            base_meshes = copy.deepcopy(existing_house["meshes"])
+            if abs(rot_delta) > 1e-6:
+                cx_w, cy_w = off_x + cx, off_y + cy
+                for m_obj in base_meshes:
+                    m_obj["vertices"] = [[round(cx_w + rotate_xy(v[0] - cx_w, v[1] - cy_w, rot_delta)[0], 6), round(cy_w + rotate_xy(v[0] - cx_w, v[1] - cy_w, rot_delta)[1], 6), v[2]] for v in m_obj["vertices"]]
+            house_out = {"kind": "mesh", "meshes": [*base_meshes, *support_meshes]}
+        else:
+            slab = extrude_roof_prism("RoofSlab", poly_house, eave_height_m=eave_h, roof_tilt_deg=0.0)
+            parapets = parapet_walls(poly_house, eave_height_m=eave_h, parapet_height_m=parapet_h, thickness_m=parapet_t)
+            house_out = {"kind": "mesh", "meshes": [slab, *support_meshes]}
         orient_specs = [
             {"id": 1, "tilt_deg": arr_tilt, "azimuth_deg": east_az},
             {"id": 2, "tilt_deg": arr_tilt, "azimuth_deg": west_az},
@@ -524,6 +574,7 @@ def plan_roof_auto_layout(
         "parapet_wall_count": len(parapets), "table_count": len(placed_tables),
         "total_modules": total_modules, "modules_per_string": n_mod_serie, "total_strings": total_modules // n_mod_serie,
         "installed_dc_kw": dc_kw_total, "collector_area_m2": coll_area,
+        "pitch_m": round(float(eff_pitch_m), 3),
         "gcr": round(coll_area / roof_area, 4) if roof_area > 0 else 0.0, "shading_mode": resolved_shading,
     }
     return {

@@ -142,23 +142,36 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
         if req.get("subarrays") is None:
             pan_n = req.get("pan_name") or DEFAULT_PAN_NAME
             ond_n = req.get("ond_name") or DEFAULT_OND_NAME
-            p_ac_kw = 50.0
-            try:
-                ond_path = components._path("OND", ond_n)
-                if ond_path.is_file():
-                    p_kv = float(root_block(components._text("OND", components._read(ond_path))[1], (0, 200)).one("PNomConv")[1])
-                    if p_kv > 0:
-                        p_ac_kw = p_kv
-            except (ValueError, KeyError, OSError):
-                p_ac_kw = 50.0
+            p_ac_kw, nb_mppt = 50.0, 1
+            for library in ("workspace", "builtin"):
+                if library == "builtin" and components.builtin is None:
+                    continue
+                try:
+                    ond_path = components._path("OND", ond_n, library)
+                    if ond_path.is_file():
+                        ond_blk = root_block(components._text("OND", components._read(ond_path))[1], (0, 200))
+                        p_kv = float(ond_blk.one("PNomConv")[1])
+                        if p_kv > 0:
+                            p_ac_kw = p_kv
+                        if ond_blk.get("NbMPPT"):
+                            nb_mppt = max(1, int(float(ond_blk.one("NbMPPT")[1])))
+                        break
+                except (ValueError, KeyError, OSError):
+                    pass
             subarrays_built = []
             for s in planned["subarrays"]:
                 n_str = int(s["n_string_ch"])
                 sub_dc_kw = s["n_mod_serie"] * n_str * mod_geom["nom_power"] / 1000.0
                 desired_inv = max(1, round(sub_dc_kw / (p_ac_kw * 1.15)))
-                divisors = [d for d in range(1, n_str + 1) if n_str % d == 0]
-                n_inv = min(divisors, key=lambda d: (abs(d - desired_inv), d))
-                mppt_per_inv = n_str // n_inv
+                valid_divs = [d for d in range(1, n_str + 1) if n_str % d == 0 and (n_str // d) <= nb_mppt]
+                if valid_divs:
+                    n_inv = min(valid_divs, key=lambda d: (abs(d - desired_inv), d))
+                    n_inv_mppt = n_str
+                    indep_mppt = True
+                else:
+                    n_inv = max(1, desired_inv)
+                    n_inv_mppt = 1
+                    indep_mppt = False
                 subarrays_built.append({
                     "subarray_id": s["subarray_id"],
                     "orientation_id": s["orientation_id"],
@@ -167,8 +180,8 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
                     "n_mod_serie": s["n_mod_serie"],
                     "n_string_ch": n_str,
                     "n_inverter": n_inv,
-                    "n_inv_mppt": n_inv * mppt_per_inv,
-                    "independent_mppt": True,
+                    "n_inv_mppt": n_inv_mppt,
+                    "independent_mppt": indep_mppt,
                 })
             req["subarrays"] = subarrays_built
 

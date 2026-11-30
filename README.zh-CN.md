@@ -20,12 +20,12 @@ Windows 下配合本地 PVsyst 8 使用的 **100% 纯无头化（Headless）** M
 | 拉取权威气象数据（`Open-Meteo ERA5`、`PVGIS v5.3 TMY`、`NASA POWER`）并支持单次调用一键制备 `.SIT`/`.MET`（`prepare=true`） | `pvsyst_resolve_location`、`pvsyst_acquire_weather`、`pvsyst_prepare_weather` | [气象文件制备](docs/workflows-guide.md#3-站点与标准逐时亚小时气象制备pvsyst_prepare_weather) |
 | 单次 CLI 批量参数扫描（倾角、间距、反照率、积灰、限发、MPPT）并输出曲线数据与自动排序 | `pvsyst_run_batch_sweep` | [工具参考](docs/tool-reference.md) |
 | 对仿真结果 CSV（及 `.VC0` 归因）做物理损失链诊断，并基于克隆变体执行有界“诊断 → 修正 → 重仿”闭环 | `pvsyst_diagnose_results`、`pvsyst_optimize_variant` | [工具参考](docs/tool-reference.md) |
-| 按 TOU 电价自动派生 `PowerShift` 48 槽两充两放策略，并运行两阶段混合 PV+BESS 容量寻优（快筛热力图/Pareto + 可选实机校验） | `pvsyst_plan_tou_storage_schedule`、`pvsyst_optimize_bess_sizing` | [工具参考](docs/tool-reference.md) |
+| 按 TOU 电价自动派生 `PowerShift` 48 槽两充两放策略，并运行两阶段混合 PV+BESS 容量寻优（含 Stage 1 工商业两充两放+需量防倒升、8760 逐时负荷、纯光充 vs 电网充电双口径拆分与 Stage 2 实机校验） | `pvsyst_plan_tou_storage_schedule`、`pvsyst_optimize_bess_sizing` | [工具参考](docs/tool-reference.md) |
 | 评估固定/分时（TOU）/两部制需量电价、电池中途更换、可组合项目融资（债务、税务、折旧、通胀、残值、营运资金、DSCR/LLCR 与股权 IRR）、敏感性龙卷风分析、25 年现金流、LCOE、NPV、IRR 与回收期 | `pvsyst_evaluate_economics` | [工具参考](docs/tool-reference.md) |
-| 一站式运行端到端光伏/光储可研（组件合成 → 仿真/断点复用 → 诊断 → 光储寻优 → 经济性 → 中英双语 Plotly 交互报告）或交付打包 | `pvsyst_run_feasibility_study`、`pvsyst_generate_report`、`pvsyst_export_engineering_delivery` | [工程修订与交付](docs/workflows-guide.md#6-多方案对比简报预审与工程交付打包) |
-| 生成屋顶光伏与周边遮挡 3D 场景、原生导入并跑全年阴影仿真（`linear` 或 `module_layout`） | `pvsyst_run_house_task` | [住宅建模任务](docs/workflows-guide.md#4-住宅-3d-场景端到端任务pvsyst_run_house_task) |
+| 一站式运行端到端光伏/光储可研（组件合成 → 仿真/断点复用 → 诊断 → 光储寻优 → 经济性 → 中英双语 Plotly 交互报告 + 可选 5 工作表活公式 `.xlsx` 底稿）或交付打包 | `pvsyst_run_feasibility_study`、`pvsyst_generate_report`、`pvsyst_export_engineering_delivery` | [工程修订与交付](docs/workflows-guide.md#6-多方案对比简报预审与工程交付打包) |
+| 生成屋顶光伏与周边遮挡 3D 场景（支持显式坐标或工商业屋面一键自动排布 `auto_layout` + 自动编串）、原生导入并跑全年阴影仿真（`linear` 或 `module_layout`） | `pvsyst_run_house_task` | [住宅建模任务](docs/workflows-guide.md#4-住宅-3d-场景端到端任务pvsyst_run_house_task) |
 | 准备逐时或亚小时（`5/10/15/30 min`）气象、配置家用电器/概率分布负荷或弱电网停电序列，并评估 AC 耦合光储方案 | `pvsyst_prepare_weather`、`pvsyst_create_native_load_variant`、`pvsyst_create_grid_storage_system` | [AC 光储评估](docs/workflows-guide.md#5-ac-耦合光储工程pvsyst_run_engineering_task--engineering-storage) |
-| 在同一场地多边形/DXF/面积约束与统一气象下，自动对比排布固定棚架（`ground_sheds`）、单轴跟踪（`ground_tracker`）与东西双坡（`ground_dome`），按并网 AC 与预算自动限容/淘汰并输出排名与 HTML 报告 | `pvsyst_compare_design_options` | [工具参考](docs/tool-reference.md) |
+| 在同一场地（地面 `ground_sheds`/`ground_tracker`/`ground_dome` 或工商业屋面 `roof_flush`/`roof_flat_tilted`/`roof_flat_dome`）与统一气象约束下，自动对比排布、限容淘汰并输出排名与 HTML/Excel 报告 | `pvsyst_compare_design_options` | [工具参考](docs/tool-reference.md) |
 | 读取现有工程参数、执行存量电站改造（更换组件/逆变器、重配组串、DC/AC 线缆、MV/HV 变压器、双面/老化与基线 A/B 对比）或多方案结果横评 | `pvsyst_project_handoff`、`pvsyst_run_engineering_task`、`pvsyst_compare_engineering_scenarios` | [多方案对比](docs/workflows-guide.md#6-多方案对比简报预审与工程交付打包) |
 | 可研简报核对与固定分块拼装（需 `expert` 组） | `pvsyst_review_engineering_brief`、`pvsyst_prepare_block_project` | [工程简报预审](docs/workflows-guide.md#6-多方案对比简报预审与工程交付打包) |
 
@@ -64,7 +64,7 @@ $env:PVSYST_WORKSPACE = 'C:\path\to\PVsyst8.1_Data'
 .\.venv\Scripts\python.exe -m pvsyst_auto
 ```
 
-包依赖（MCP SDK 2.x、`pydantic` 2.x、交互图表库 `plotly` 与 Windows 时区库 `tzdata`）统一定义在 `pyproject.toml` 中。开发模式请运行 `pip install -e .`，常规安装用 `pip install .`。
+包依赖（MCP SDK 2.x、`pydantic` 2.x、交互图表库 `plotly`、Excel 活公式底稿库 `openpyxl` 3.x 与 Windows 时区库 `tzdata`）统一定义在 `pyproject.toml` 中。开发模式请运行 `pip install -e .`，常规安装用 `pip install .`。
 
 ## 接入 MCP 客户端
 

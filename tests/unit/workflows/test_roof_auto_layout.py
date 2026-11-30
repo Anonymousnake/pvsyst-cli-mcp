@@ -284,6 +284,27 @@ class RoofAutoLayoutTests(unittest.TestCase):
             cmp_res = compare_design_options(cli, store, spec=sel_spec, dry_run=True, confirm=False)
             self.assertEqual(cmp_res["status"], "ready", cmp_res.get("issues"))
             self.assertEqual(len(cmp_res["candidates"]), 2)
+            self.assertGreater(cmp_res["candidates"][0]["pitch_m"], 0.0)
+
+            # Offset existing_house mesh projects obstacles accurately and keeps base mesh on flat_tilted
+            offset_house = {
+                "kind": "mesh",
+                "meshes": [{
+                    "name": "OffsetFlat",
+                    "vertices": [[10.0, 20.0, 5.0], [34.0, 20.0, 5.0], [34.0, 36.0, 5.0], [10.0, 36.0, 5.0]],
+                    "triangles": [[0, 1, 2], [0, 2, 3]],
+                }],
+            }
+            off_res = plan_roof_auto_layout(
+                workspace=ws,
+                auto_layout={"mode": "roof_flat_tilted", "tilt_deg": 15.0, "pitch_m": 2.6, "roof": {"roof_mesh": "OffsetFlat"}},
+                module_geometry={"name": "M450", "nom_power": 450.0, "width_m": 1.134, "length_m": 1.908, "depth_m": 0.03},
+                modules_per_string=6,
+                existing_house=offset_house,
+                existing_obstacles=[{"kind": "building", "name": "ACBox", "origin_m": [16.0, 25.0, 5.0], "length_m": 3.0, "width_m": 2.5, "height_m": 1.5}],
+            )
+            self.assertEqual(off_res["house"]["meshes"][0]["name"], "OffsetFlat")
+            self.assertTrue(all(10.0 <= t["origin_m"][0] <= 34.0 and 20.0 <= t["origin_m"][1] <= 36.0 for t in off_res["layout"]["tables"]))
 
 
 if __name__ == "__main__":

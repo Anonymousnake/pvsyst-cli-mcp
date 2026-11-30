@@ -101,6 +101,47 @@ class BessTwoCycleDispatchTests(unittest.TestCase):
         self.assertIn("PVsyst 原生纯光充基准口径", callout)
         self.assertIn("扩展谷电电网充电套利增量", callout)
 
+    def test_prepare_load_manifest_schema_watt_scaling_and_seasonal_tou_rep_plan(self):
+        (self.root / "UserHourlyParams").mkdir(parents=True, exist_ok=True)
+        pv_csv = _write_pv_csv(self.root / "Results" / "watt_pv.csv", days=2, start="2024-07-01")
+        t0 = datetime(2024, 7, 1)
+        rows = ["Date;P Load", ";W"]
+        for i in range(48):
+            dt = t0 + timedelta(hours=i)
+            rows.append(f"{dt.strftime('%d.%m.%Y %H:%M')};80000")
+        target_csv = self.root / "UserHourlyParams" / "prep_load.csv"
+        write_utf8_crlf(target_csv, "\n".join(rows) + "\n", bom=False)
+        (self.root / "Results" / "prep_load_manifest.json").write_text(
+            json.dumps({"artifacts": {"csv": str(target_csv)}}), encoding="utf-8"
+        )
+        series = _load_baseline_series(pv_csv, tariff=_validate_tariff(_ci_two_cycle_tou()), load_profile={"mode": "hourly_csv", "load_manifest_name": "prep_load_manifest.json"}, workspace=self.root)
+        self.assertAlmostEqual(series["load_kw"][0], 80.0, places=6)
+
+        # Summer-only TOU periods should produce an active rep_plan even though Jan has 0 cycles
+        summer_tou = {
+            "mode": "tou", "import_tariff": 0.60, "feed_in_tariff": 0.20,
+            "tou_schedule": [
+                {"name": "sum_val", "months": [7], "hours": [0, 1, 2, 3], "import_rate": 0.25, "export_rate": 0.20},
+                {"name": "sum_pk", "months": [7], "hours": [18, 19, 20], "import_rate": 1.30, "export_rate": 0.20},
+            ],
+        }
+        _, rep_plan = resolve_monthly_tou_windows(
+            tariff=summer_tou, tar_cfg=_validate_tariff(summer_tou),
+            bess_params={"cycles_per_day": 2, "round_trip_efficiency": 0.88, "min_spread": 0.05}, max_pcs=50.0,
+        )
+        self.assertGreater(rep_plan["planned_cycles_count"], 0)
+
+        # HTML formatter avoids "+-" on negative deltas
+        neg_html = format_bess_accounting_html(
+            {"best": {"year1_gross_benefit": 100.0, "npv": -500.0, "accounting_breakdown": {
+                "pvsyst_native_pv_only": {"year1_gross_benefit": 120.0, "npv": 100.0},
+                "extended_grid_charge_delta": {"incremental_year1_benefit": -20.0, "incremental_npv": -600.0, "incremental_cycles": 0.5, "grid_to_bat_kwh": 100.0},
+            }}},
+            language="en", currency="USD",
+        )
+        self.assertNotIn("+-", neg_html)
+        self.assertIn("-600", neg_html)
+
     def test_anti_demand_spike_reserve_soc_and_max_daily_cycles(self):
         pv_csv = _write_pv_csv(self.root / "Results" / "spike.csv", days=3, start="2024-06-03")
         tariff = _ci_two_cycle_tou(seasonal=False)

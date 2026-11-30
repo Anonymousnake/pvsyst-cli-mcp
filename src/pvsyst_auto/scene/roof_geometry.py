@@ -25,6 +25,20 @@ def ensure_ccw(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
             clean.append((float(x), float(y)))
     if len(clean) > 1 and math.hypot(clean[0][0] - clean[-1][0], clean[0][1] - clean[-1][1]) <= 1e-7:
         clean.pop()
+    if len(clean) >= 3:
+        filtered: list[tuple[float, float]] = []
+        m = len(clean)
+        for i in range(m):
+            a, b, c = clean[(i - 1) % m], clean[i], clean[(i + 1) % m]
+            abx, aby = b[0] - a[0], b[1] - a[1]
+            bcx, bcy = c[0] - b[0], c[1] - b[1]
+            cross = abs(abx * bcy - aby * bcx)
+            dot = abx * bcx + aby * bcy
+            if cross <= 1e-9 * max(1.0, math.hypot(abx, aby) * math.hypot(bcx, bcy)) and dot > 0.0:
+                continue
+            filtered.append(b)
+        if len(filtered) >= 3:
+            clean = filtered
     return clean if signed_area_2d(clean) >= 0.0 else list(reversed(clean))
 
 
@@ -65,7 +79,7 @@ def triangulate_polygon_2d(poly: list[tuple[float, float]]) -> list[tuple[int, i
     if len(rem) == 3:
         tris.append((rem[0], rem[1], rem[2]))
     if len(tris) < n - 2:
-        tris = [(0, i, i + 1) for i in range(1, n - 1)]
+        raise ValueError("Could not triangulate roof polygon; check for self-intersection or duplicate edges")
     return tris
 
 
