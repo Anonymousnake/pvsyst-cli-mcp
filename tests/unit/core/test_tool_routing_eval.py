@@ -58,6 +58,22 @@ class ToolRoutingEvalTests(unittest.TestCase):
         )
         self.assertIn("inputSchema", captured["input"])
 
+    def test_codex_arg_validation_and_reasoning_effort_scope(self):
+        with self.assertRaises(ValueError):
+            eval_tool_routing.evaluate(mode="offline", reasoning_effort="high")
+        with self.assertRaises(ValueError):
+            eval_tool_routing._llm_pick_batch_codex(
+                [{"id": "c1", "prompt": "hi"}],
+                [{"name": "pvsyst_list_projects", "description": "List", "inputSchema": {}}],
+                model="gpt-6.2-sol & calc",
+            )
+        with self.assertRaises(ValueError):
+            eval_tool_routing._llm_pick_batch_codex(
+                [{"id": "c1", "prompt": "hi"}],
+                [{"name": "pvsyst_list_projects", "description": "List", "inputSchema": {}}],
+                reasoning_effort="high;rm",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

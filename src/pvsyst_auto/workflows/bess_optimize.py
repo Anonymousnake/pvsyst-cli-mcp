@@ -31,6 +31,7 @@ from pvsyst_auto.project.paths import variant_id
 from pvsyst_auto.results import RegularResultCsv
 from pvsyst_auto.validation import finite_number as _finite
 from pvsyst_auto.workflows.bess_dispatch import (
+    build_accounting_breakdown,
     resolve_hourly_csv_load,
     resolve_monthly_tou_windows,
     simulate_tou_peak_shaving,
@@ -167,6 +168,7 @@ def _simulate_candidate_fast(
     bess_params: dict[str, Any],
     charge_hours: frozenset[int],
     discharge_hours: frozenset[int],
+    allow_grid_override: bool | None = None,
 ) -> dict[str, Any]:
     """Deterministic hourly/sub-hourly AC-coupled BESS dispatch model with demand-charge tracking."""
     dt = series["dt_hours"]
@@ -182,7 +184,7 @@ def _simulate_candidate_fast(
     soc_max_f = bess_params["soc_max"]
     soc_init_f = bess_params["initial_soc"]
     rte = bess_params["round_trip_efficiency"]
-    allow_grid_ch = bess_params["allow_grid_charging"]
+    allow_grid_ch = bess_params["allow_grid_charging"] if allow_grid_override is None else allow_grid_override
     peak_limit_cfg = bess_params.get("peak_shaving_limit_kw")
 
     eta_ch = math.sqrt(rte)
@@ -214,6 +216,8 @@ def _simulate_candidate_fast(
     self_cons_kwh = 0.0
     bat_ch_ac_kwh = 0.0
     bat_dis_ac_kwh = 0.0
+    grid_to_bat_kwh = 0.0
+    grid_charge_cost = 0.0
     export_rev = 0.0
     baseline_bill = 0.0
     actual_bill = 0.0
@@ -307,6 +311,8 @@ def _simulate_candidate_fast(
         self_cons_kwh += e_sc
         bat_ch_ac_kwh += ch_ac_kw * dt
         bat_dis_ac_kwh += dis_ac_kw * dt
+        grid_to_bat_kwh += grid_to_bat * dt
+        grid_charge_cost += grid_to_bat * dt * imp_r
 
         baseline_bill += b_bill
         actual_bill += a_bill
@@ -346,6 +352,8 @@ def _simulate_candidate_fast(
         "self_consumption_pct": round(sc_rate_pct, 2),
         "battery_charge_kwh": round(bat_ch_ac_kwh, 2),
         "battery_discharge_kwh": round(bat_dis_ac_kwh, 2),
+        "grid_to_bat_kwh": round(grid_to_bat_kwh, 2),
+        "grid_charge_cost": round(grid_charge_cost, 2),
         "equivalent_full_cycles": round(eq_cycles, 1),
         "avg_monthly_peak_reduction_kw": round(avg_peak_red, 2),
     }
@@ -445,7 +453,11 @@ def _run_stage2_verify(
             "soc_min": bess_params["soc_min"],
             "soc_max": bess_params["soc_max"],
             "initial_soc": bess_params["initial_soc"],
-            "reserve_soc": bess_params["soc_min"],
+            "reserve_soc": (
+                bess_params["demand_reserve_soc"]
+                if bess_params.get("demand_reserve_soc") is not None
+                else bess_params["soc_min"]
+            ),
             "max_charge_ac_kw": pcs_kw,
             "max_discharge_ac_kw": pcs_kw,
             "charger_max_efficiency_pct": min(99.5, eta_one_pct + 1.0),
@@ -702,6 +714,7 @@ def optimize_bess_sizing(
                     base_annual_opex=opex,
                     replacement_events=reps,
                     financial=fin_cfg,
+                    dc_kw=dc_kw,
                 )
                 cand_row: dict[str, Any] = {
                     "label": lbl,
@@ -724,40 +737,25 @@ def optimize_bess_sizing(
                     **({"grid_to_bat_kwh": sim["grid_to_bat_kwh"]} if "grid_to_bat_kwh" in sim else {}),
                 }
                 if b_kwh > 0.0 and (strat == "tou_peak_shaving" or sim.get("grid_to_bat_kwh", 0.0) > 1e-3):
-                    sim_pv = simulate_tou_peak_shaving(
-                        series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs,
-                        tariff=tar_cfg, bess_params=bp, windows=tou_windows, allow_grid_override=False,
+                    sim_pv = (
+                        simulate_tou_peak_shaving(
+                            series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs,
+                            tariff=tar_cfg, bess_params=bp, windows=tou_windows, allow_grid_override=False,
+                        )
+                        if strat == "tou_peak_shaving"
+                        else _simulate_candidate_fast(
+                            series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs, strategy=strat,
+                            tariff=tar_cfg, bess_params=bp, charge_hours=charge_hours, discharge_hours=discharge_hours,
+                            allow_grid_override=False,
+                        )
                     )
                     fin_pv = _compute_cashflow_metrics(
                         year1_energy_kwh=sim_pv["year1_energy_kwh"],
                         year1_gross_benefit=sim_pv["year1_gross_benefit"],
                         year1_demand_savings=sim_pv["year1_demand_savings"],
-                        capex_total=capex, base_annual_opex=opex, replacement_events=reps, financial=fin_cfg,
+                        capex_total=capex, base_annual_opex=opex, replacement_events=reps, financial=fin_cfg, dc_kw=dc_kw,
                     )
-                    cand_row["accounting_breakdown"] = {
-                        "pvsyst_native_pv_only": {
-                            "year1_energy_kwh": round(sim_pv["year1_energy_kwh"], 2),
-                            "year1_gross_benefit": fin_pv["year1_gross_benefit"],
-                            "year1_demand_savings": fin_pv["year1_demand_savings"],
-                            "npv": fin_pv["npv"],
-                            "irr_pct": fin_pv["irr_pct"],
-                            "equivalent_full_cycles": sim_pv["equivalent_full_cycles"],
-                            "battery_charge_kwh": sim_pv["battery_charge_kwh"],
-                            "battery_discharge_kwh": sim_pv["battery_discharge_kwh"],
-                        },
-                        "extended_grid_charge_delta": {
-                            "grid_to_bat_kwh": sim.get("grid_to_bat_kwh", 0.0),
-                            "grid_charge_cost": sim.get("grid_charge_cost", 0.0),
-                            "incremental_year1_benefit": round(fin_m["year1_gross_benefit"] - fin_pv["year1_gross_benefit"], 2),
-                            "incremental_year1_demand_savings": round(fin_m["year1_demand_savings"] - fin_pv["year1_demand_savings"], 2),
-                            "incremental_npv": round(fin_m["npv"] - fin_pv["npv"], 2),
-                            "incremental_cycles": round(sim["equivalent_full_cycles"] - sim_pv["equivalent_full_cycles"], 1),
-                        },
-                        "native_boundary_note": (
-                            "PVsyst 8.1.7 native PowerShift only supports PV-charged storage; "
-                            "grid-valley charging arbitrage (extended_grid_charge_delta) is modeled by Stage 1 Python dispatch."
-                        ),
-                    }
+                    cand_row["accounting_breakdown"] = build_accounting_breakdown(sim, fin_m, sim_pv, fin_pv)
                 candidates.append(cand_row)
 
     lower_is_better = rank_by in ("lcoe", "simple_payback_years", "discounted_payback_years")

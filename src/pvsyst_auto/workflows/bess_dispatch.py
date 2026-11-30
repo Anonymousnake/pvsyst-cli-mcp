@@ -12,7 +12,7 @@ from pvsyst_auto.energy.storage import plan_tou_storage_schedule
 from pvsyst_auto.project.paths import safe_filename, workspace_file
 from pvsyst_auto.validation import finite_number as _finite
 
-_LOAD_COL_CANDIDATES = ("E_User", "P_Load", "Load_kW", "Load", "Power_kW", "P_kW", "P_use")
+_LOAD_COL_CANDIDATES = ("E_User", "P_Load", "P Load", "Load_kW", "Load", "Power_kW", "P_kW", "P_use")
 
 
 def resolve_hourly_csv_load(
@@ -34,7 +34,13 @@ def resolve_hourly_csv_load(
         if not m_path.is_file():
             raise FileNotFoundError(f"Load manifest not found in Results/: {m_path.name}")
         manifest = json.loads(m_path.read_text(encoding="utf-8-sig"))
-        ref = manifest.get("normalized_csv") or manifest.get("prepared_csv") or manifest.get("csv_path") or manifest.get("csv_name")
+        ref = (
+            manifest.get("normalized_csv")
+            or manifest.get("prepared_csv")
+            or manifest.get("csv_path")
+            or manifest.get("csv_name")
+            or ((manifest.get("artifacts") or {}).get("csv") if isinstance(manifest.get("artifacts"), dict) else None)
+        )
         if not isinstance(ref, str) or not ref.strip():
             raise ValueError(f"Load manifest {m_path.name} lacks a CSV reference")
         ref_path = Path(ref)
@@ -53,13 +59,13 @@ def resolve_hourly_csv_load(
         if not isinstance(csv_name, str) or not csv_name.strip():
             raise ValueError("load_profile.mode='hourly_csv' requires csv_name or load_manifest_name")
         safe = safe_filename(csv_name, ".csv")
-        for folder in ("LoadProfiles", "Results", "UserData"):
+        for folder in ("UserHourlyParams", "UserHourly", "LoadProfiles", "Results", "UserData"):
             cand = workspace_file(workspace, folder, safe, ".csv")
             if cand.is_file():
                 csv_path = cand
                 break
         if csv_path is None:
-            raise FileNotFoundError(f"Hourly load CSV not found in LoadProfiles/Results/UserData: {safe}")
+            raise FileNotFoundError(f"Hourly load CSV not found in UserHourlyParams/UserHourly/LoadProfiles/Results/UserData: {safe}")
 
     raw_lines = [
         ln for ln in csv_path.read_text(encoding="utf-8-sig").splitlines()
@@ -93,13 +99,26 @@ def resolve_hourly_csv_load(
             else:
                 raise ValueError(f"Could not detect load column in {csv_path.name}")
 
-    unit_scale = 0.001 if (data_start == 1 and ("[w]" in header[col_idx].casefold() or "(w)" in header[col_idx].casefold())) else 1.0
+    hdr_lower = header[col_idx].casefold()
+    unit_scale = 0.001 if (data_start == 1 and ("[w]" in hdr_lower or "(w)" in hdr_lower)) else (
+        1000.0 if (data_start == 1 and ("[mw]" in hdr_lower or "(mw)" in hdr_lower)) else 1.0
+    )
     values: list[float] = []
     for row_idx, row in enumerate(rows[data_start:], start=data_start + 1):
         if not row or col_idx >= len(row):
             continue
         txt = row[col_idx].strip()
-        if not txt or txt.startswith("[") or txt.lower() in ("kw", "w", "kwh"):
+        if not txt:
+            continue
+        unit_tok = txt.lower().strip("[]()")
+        if txt.startswith("[") or unit_tok in ("kw", "w", "kwh", "wh", "mw", "mwh"):
+            if not values:
+                if unit_tok in ("w", "wh"):
+                    unit_scale = 0.001
+                elif unit_tok in ("mw", "mwh"):
+                    unit_scale = 1000.0
+                elif unit_tok in ("kw", "kwh"):
+                    unit_scale = 1.0
             continue
         try:
             val = float(txt) * unit_scale
@@ -170,7 +189,7 @@ def resolve_monthly_tou_windows(
                     ch_h = frozenset(h for cyc in plan["cycles"] for h in cyc["charge_hours"])
                     dis_h = frozenset(h for cyc in plan["cycles"] for h in cyc["discharge_hours"])
                     cache[sig] = (ch_h, dis_h, plan)
-                    if rep_plan is None:
+                    if rep_plan is None or (rep_plan.get("planned_cycles_count", 0) == 0 and plan.get("planned_cycles_count", 0) > 0):
                         rep_plan = plan
                 ch_h, dis_h, _ = cache[sig]
                 windows[(m, dt_key)] = (ch_h, dis_h)
@@ -427,6 +446,7 @@ def format_bess_accounting_html(bess_optimization: dict[str, Any], *, language: 
         r2 = "Extended Grid-Charge Arbitrage Delta"
         r3 = "Combined Two-Cycle Dispatch Total"
     fmt = lambda v, d=0: "—" if v is None else f"{float(v):,.{d}f}"
+    sfmt = lambda v, d=0: "—" if v is None else f"{float(v):+,.{d}f}"
     return (
         "<div style='margin-top:14px'>"
         "<table><thead><tr>"
@@ -434,10 +454,43 @@ def format_bess_accounting_html(bess_optimization: dict[str, Any], *, language: 
         + "</tr></thead><tbody>"
         + f"<tr><td>{html.escape(r1)}</td><td>{fmt(pv_only.get('year1_gross_benefit'), 0)} {html.escape(currency)}</td>"
         + f"<td>{fmt(pv_only.get('npv'), 0)}</td><td>{fmt(pv_only.get('equivalent_full_cycles'), 1)}</td><td>0</td></tr>"
-        + f"<tr><td>{html.escape(r2)}</td><td>+{fmt(delta.get('incremental_year1_benefit'), 0)} {html.escape(currency)}</td>"
-        + f"<td>+{fmt(delta.get('incremental_npv'), 0)}</td><td>+{fmt(delta.get('incremental_cycles'), 1)}</td><td>{fmt(delta.get('grid_to_bat_kwh'), 1)}</td></tr>"
+        + f"<tr><td>{html.escape(r2)}</td><td>{sfmt(delta.get('incremental_year1_benefit'), 0)} {html.escape(currency)}</td>"
+        + f"<td>{sfmt(delta.get('incremental_npv'), 0)}</td><td>{sfmt(delta.get('incremental_cycles'), 1)}</td><td>{fmt(delta.get('grid_to_bat_kwh'), 1)}</td></tr>"
         + f"<tr><td><strong>{html.escape(r3)}</strong></td><td><strong>{fmt(best.get('year1_gross_benefit'), 0)} {html.escape(currency)}</strong></td>"
         + f"<td><strong>{fmt(best.get('npv'), 0)}</strong></td><td><strong>{fmt(best.get('equivalent_full_cycles'), 1)}</strong></td><td><strong>{fmt(delta.get('grid_to_bat_kwh'), 1)}</strong></td></tr>"
         + "</tbody></table>"
         + f"<p style='font-size:12px;color:#64748b;margin-top:8px'>{html.escape(note)}</p></div>"
     )
+
+
+def build_accounting_breakdown(
+    sim: dict[str, Any],
+    fin_m: dict[str, Any],
+    sim_pv: dict[str, Any],
+    fin_pv: dict[str, Any],
+) -> dict[str, Any]:
+    """Build dual accounting payload separating PVsyst PV-only baseline vs grid-charge delta."""
+    return {
+        "pvsyst_native_pv_only": {
+            "year1_energy_kwh": round(sim_pv["year1_energy_kwh"], 2),
+            "year1_gross_benefit": fin_pv["year1_gross_benefit"],
+            "year1_demand_savings": fin_pv["year1_demand_savings"],
+            "npv": fin_pv["npv"],
+            "irr_pct": fin_pv["irr_pct"],
+            "equivalent_full_cycles": sim_pv["equivalent_full_cycles"],
+            "battery_charge_kwh": sim_pv["battery_charge_kwh"],
+            "battery_discharge_kwh": sim_pv["battery_discharge_kwh"],
+        },
+        "extended_grid_charge_delta": {
+            "grid_to_bat_kwh": sim.get("grid_to_bat_kwh", 0.0),
+            "grid_charge_cost": sim.get("grid_charge_cost", 0.0),
+            "incremental_year1_benefit": round(fin_m["year1_gross_benefit"] - fin_pv["year1_gross_benefit"], 2),
+            "incremental_year1_demand_savings": round(fin_m["year1_demand_savings"] - fin_pv["year1_demand_savings"], 2),
+            "incremental_npv": round(fin_m["npv"] - fin_pv["npv"], 2),
+            "incremental_cycles": round(sim["equivalent_full_cycles"] - sim_pv["equivalent_full_cycles"], 1),
+        },
+        "native_boundary_note": (
+            "PVsyst 8.1.7 native PowerShift only supports PV-charged storage; "
+            "grid-valley charging arbitrage (extended_grid_charge_delta) is modeled by Stage 1 Python dispatch."
+        ),
+    }

@@ -351,7 +351,11 @@ class ExcelReportTests(unittest.TestCase):
         else:
             self.assertEqual(ev.eval_cell("Cashflow", "B10"), "")
 
-        # Cross-sheet formulas work
+        # Cross-sheet formulas work & Monthly_Energy Exported preserves energy conservation
+        pv_y1 = float(ev.eval_cell("Monthly_Energy", "B2"))
+        sc_y1 = float(ev.eval_cell("Monthly_Energy", "D2"))
+        exp_y1 = float(ev.eval_cell("Monthly_Energy", "E2"))
+        self.assertAlmostEqual(sc_y1 + exp_y1, pv_y1, delta=0.5)
         self.assertLess(abs(float(ev.eval_cell("Sensitivity", "D2")) - xl_npv), 1e-6)
         self.assertTrue(math.isfinite(float(ev.eval_cell("Monthly_Energy", "B14"))))
         self.assertEqual(ev.eval_cell("Scenario_Compare", "I2"), 0.0)

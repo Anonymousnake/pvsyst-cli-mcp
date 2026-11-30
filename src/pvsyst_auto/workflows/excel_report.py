@@ -161,7 +161,7 @@ def generate_excel_workbook(
     loan_tenor = int(fin_loan.get("loan_tenor_years", 15)) if has_financing else 0
     loan_grace = int(fin_loan.get("loan_grace_years", 0)) if has_financing else 0
     loan_r_pct = float(fin_loan.get("loan_interest_rate_pct", 0.0)) if has_financing else 0.0
-    eq_disc_pct = float(fin_loan.get("equity_discount_rate_pct") or disc_pct)
+    eq_disc_pct = float(fin_loan["equity_discount_rate_pct"]) if fin_loan.get("equity_discount_rate_pct") is not None else disc_pct
     repay_method = str(fin_loan.get("repayment_method") or "equal_principal")
     has_opex_tiers = bool(fin_cfg.get("opex_tiers"))
 
@@ -289,7 +289,7 @@ def generate_excel_workbook(
         ws_cf.cell(row=rr, column=14, value=f"=IF(AND(A{rr}>=1,A{rr}<={cells['tenor']},M{rr}>0.000001),M{rr}*{cells['loan_r']},0)").number_format = "#,##0.00"
         if repay_method == "equal_payment":
             ann_fml = (
-                f"IF({cells['loan_r']}>0,{cells['debt_p']}*{cells['loan_r']}/(1-POWER(1+{cells['loan_r']},-({cells['tenor']}-{cells['grace']}))),"
+                f"IF({cells['loan_r']}>0,{cells['debt_p']}*{cells['loan_r']}/(1-POWER(1+{cells['loan_r']},-MAX(1,{cells['tenor']}-{cells['grace']}))),"
                 f"{cells['debt_p']}/MAX(1,{cells['tenor']}-{cells['grace']}))"
             )
             ws_cf.cell(row=rr, column=15, value=f"=IF(OR(A{rr}>{cells['tenor']},A{rr}<={cells['grace']}),0,IF(A{rr}={cells['life']},M{rr},MIN(M{rr},MAX(0,{ann_fml}-N{rr}))))")
@@ -312,6 +312,12 @@ def generate_excel_workbook(
 
     # Summary KPI live formulas on Cashflow rows 3..10
     tenor_end_row = r0 + max(1, min(life, loan_tenor))
+    has_cit_fin = has_financing and (fin_cfg.get("cit") or {}).get("rate_pct", 0.0) > 0
+    llcr_fml = (
+        f"=IF({cells['debt_p']}>0,IFERROR((NPV({cells['loan_r']},Q{r1}:Q{tenor_end_row})+NPV({cells['loan_r']},P{r1}:P{tenor_end_row}))/{cells['debt_p']},\"\"),\"\")"
+        if has_cit_fin
+        else f"=IF({cells['debt_p']}>0,IFERROR(NPV({cells['loan_r']},I{r1}:I{tenor_end_row})/{cells['debt_p']},\"\"),\"\")"
+    )
     kpi_rows = [
         (t["kpi_npv"], f"=NPV({cells['disc']},I{r1}:I{rN})+I{r0}", "#,##0.00"),
         (t["kpi_irr"], f"=IFERROR(IRR(I{r0}:I{rN}),\"\")", "0.00%"),
@@ -320,7 +326,7 @@ def generate_excel_workbook(
         (t["kpi_eq_npv"], f"=NPV({cells['eq_disc']},Q{r1}:Q{rN})+Q{r0}", "#,##0.00"),
         (t["kpi_eq_irr"], f"=IFERROR(IRR(Q{r0}:Q{rN}),\"\")", "0.00%"),
         (t["kpi_dscr"], f"=IFERROR(MIN(R{r1}:R{rN}),\"\")", "0.000"),
-        (t["kpi_llcr"], f"=IF({cells['debt_p']}>0,IFERROR(NPV({cells['loan_r']},I{r1}:I{tenor_end_row})/{cells['debt_p']},\"\"),\"\")", "0.000"),
+        (t["kpi_llcr"], llcr_fml, "0.000"),
     ]
     for kr, (klbl, kfml, kfmt) in enumerate(kpi_rows, start=3):
         c1 = ws_cf.cell(row=kr, column=1, value=klbl)
@@ -347,8 +353,12 @@ def generate_excel_workbook(
         ws_month.cell(row=rr, column=1, value=t["months"][m_idx])
         ws_month.cell(row=rr, column=2, value=round(float(m_kwh[m_idx]), 2)).number_format = "#,##0.0"
         ws_month.cell(row=rr, column=3, value=round(float(m_pr[m_idx]), 2) if m_pr[m_idx] is not None else None).number_format = "0.00"
-        ws_month.cell(row=rr, column=4, value=round(float(s_row.get("self_consumed_kwh") or 0.0), 2)).number_format = "#,##0.0"
-        ws_month.cell(row=rr, column=5, value=round(float(s_row.get("pv_export_kwh") or m_kwh[m_idx]), 2)).number_format = "#,##0.0"
+        sc_kwh = float(s_row["self_consumed_kwh"]) if s_row.get("self_consumed_kwh") is not None else 0.0
+        pv_exp = s_row.get("pv_export_kwh")
+        if pv_exp is None:
+            pv_exp = max(0.0, float(m_kwh[m_idx]) - sc_kwh) if s_row else float(m_kwh[m_idx])
+        ws_month.cell(row=rr, column=4, value=round(sc_kwh, 2)).number_format = "#,##0.0"
+        ws_month.cell(row=rr, column=5, value=round(float(pv_exp), 2)).number_format = "#,##0.0"
         ws_month.cell(row=rr, column=6, value=round(float(s_row.get("grid_import_kwh") or 0.0), 2)).number_format = "#,##0.0"
         ws_month.cell(row=rr, column=7, value=round(float(p_row.get("baseline_peak_kw") or 0.0), 2)).number_format = "#,##0.00"
         ws_month.cell(row=rr, column=8, value=round(float(p_row.get("actual_peak_kw") or 0.0), 2)).number_format = "#,##0.00"

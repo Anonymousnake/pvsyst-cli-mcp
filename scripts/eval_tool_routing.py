@@ -47,6 +47,7 @@ _ZH_CONCEPTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("单方案", ("single", "greenfield", "simulate_design")),
     ("储能容量", ("bess", "kwh", "pcs", "bess_sizing")),
     ("配储规模", ("bess", "kwh", "pcs", "optimize_bess_sizing")),
+    ("容量寻优", ("bess", "kwh", "pcs", "optimize_bess_sizing")),
     ("帕累托", ("pareto", "bess_sizing", "optimize_bess_sizing")),
     ("热力图", ("heatmap", "bess_sizing")),
     ("分时电价", ("tou", "powershift", "tariff")),
@@ -185,12 +186,22 @@ def _format_llm_catalog(catalog: list[dict[str, Any]]) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
+_SAFE_ARG_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
+
+
+def _validate_cli_arg(value: str, label: str) -> str:
+    if not isinstance(value, str) or not _SAFE_ARG_RE.fullmatch(value):
+        raise ValueError(f"Unsafe {label} value for codex CLI: {value!r}")
+    return value
+
+
 def _llm_pick_batch_codex(
     cases: list[dict[str, Any]],
     catalog: list[dict[str, Any]],
     model: str = "gpt-5.4",
     reasoning_effort: str | None = None,
 ) -> dict[str, str]:
+    safe_model = _validate_cli_arg(model, "model")
     catalog_text = _format_llm_catalog(catalog)
     prompts_json = json.dumps([{"id": c["id"], "prompt": c["prompt"]} for c in cases], ensure_ascii=False, indent=2)
     full_prompt = (
@@ -200,9 +211,10 @@ def _llm_pick_batch_codex(
         f"{prompts_json}\n"
     )
     exe = shutil.which("codex") or "codex"
-    cmd = [exe, "exec", "-m", model]
-    if reasoning_effort:
-        cmd.extend(["-c", f"model_reasoning_effort={reasoning_effort}"])
+    cmd = [exe, "exec", "-m", safe_model]
+    if reasoning_effort is not None:
+        safe_effort = _validate_cli_arg(reasoning_effort, "reasoning_effort")
+        cmd.extend(["-c", f"model_reasoning_effort={safe_effort}"])
     cmd.extend(["-s", "read-only", "--ephemeral", "-"])
     proc = subprocess.run(
         cmd,
@@ -305,6 +317,8 @@ def evaluate(
     catalog = load_tool_catalog(tool_groups=tool_groups)
     tool_names = {entry["name"] for entry in catalog}
 
+    if reasoning_effort is not None and not (mode == "llm" and provider == "codex"):
+        raise ValueError("reasoning_effort is only supported with --mode llm --provider codex")
     if mode == "llm":
         if provider == "codex":
             picks = _llm_pick_batch_codex(

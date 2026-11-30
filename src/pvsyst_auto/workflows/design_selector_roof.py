@@ -227,6 +227,32 @@ def build_roof_candidate(
     if abs(eff_target_dc - budget_cap_dc_kw) < 1e-6 and budget_cap_dc_kw < min(site_max_dc_kw, ac_cap_dc_kw) - 1e-6:
         binding = "budget"
 
+    n_inv_total = int(rec["inverter_count"])
+    plan_subs = final_plan["subarrays"]
+    if len(plan_subs) == 1:
+        s0 = plan_subs[0]
+        n_str = int(s0["n_string_ch"])
+        divisible = n_str % n_inv_total == 0
+        house_subarrays = [{
+            "subarray_id": s0["subarray_id"], "orientation_id": s0["orientation_id"],
+            "pan_name": pan_name, "ond_name": ond_name, "n_mod_serie": s0["n_mod_serie"],
+            "n_string_ch": n_str, "n_inverter": n_inv_total,
+            "n_inv_mppt": n_str if divisible else 1, "independent_mppt": divisible,
+        }]
+    else:
+        n_per_side = max(1, n_inv_total // len(plan_subs))
+        even_split = n_inv_total % len(plan_subs) == 0 and all(int(s["n_string_ch"]) % n_per_side == 0 for s in plan_subs)
+        house_subarrays = [
+            {
+                "subarray_id": s["subarray_id"], "orientation_id": s["orientation_id"],
+                "pan_name": pan_name, "ond_name": ond_name, "n_mod_serie": s["n_mod_serie"],
+                "n_string_ch": int(s["n_string_ch"]),
+                "n_inverter": n_per_side if even_split else 1,
+                "n_inv_mppt": int(s["n_string_ch"]) if even_split else 1,
+                "independent_mppt": even_split,
+            }
+            for s in plan_subs
+        ]
     house_req: dict[str, Any] = {
         "new_project": proj_name,
         "variant_name": label,
@@ -234,6 +260,7 @@ def build_roof_candidate(
         "pan_name": pan_name,
         "ond_name": ond_name,
         "auto_layout": copy.deepcopy(auto_layout_spec),
+        "subarrays": house_subarrays,
         "shading_mode": final_plan["shading_mode"],
         "report_pdf": False,
         **({"obstacles": copy.deepcopy(site_ctx["obstacles"])} if site_ctx.get("obstacles") else {}),
@@ -247,7 +274,7 @@ def build_roof_candidate(
         "site_max_dc_kw": site_max_dc_kw,
         "site_max_modules": site_modules,
         "gcr": final_plan["summary"]["gcr"],
-        "pitch_m": round(float(preset.get("pitch_m") or 0.0), 3),
+        "pitch_m": round(float(final_plan["summary"].get("pitch_m") or preset.get("pitch_m") or 0.0), 3),
         "installed_dc_kw": dc_kw,
         "installed_ac_kw": ac_kw,
         "dc_ac_ratio": float(rec["dc_ac_ratio"]),
@@ -292,5 +319,5 @@ def execute_roof_candidate(cli, store, cand: dict[str, Any], *, shared_weather: 
     arts = dict(res.get("artifacts") or {})
     return {
         **res,
-        "artifacts": {"simulate": {"csv": arts.get("csv"), "pdf": arts.get("pdf"), "manifest": arts.get("manifest")}},
+        "artifacts": {"simulate": {"csv": arts.get("csv"), "pdf": arts.get("pdf"), "manifest": arts.get("manifest"), "variant": res.get("variant")}},
     }

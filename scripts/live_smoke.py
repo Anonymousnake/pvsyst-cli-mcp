@@ -50,7 +50,9 @@ def _seed_workspace(tmp_root: Path, dataro: Path) -> Path:
     shutil.copy2(dataro / "Sites" / "Geneva_MN90.SIT", ws / "Sites" / "Geneva_MN90.SIT")
     shutil.copy2(dataro / "Meteo" / "Geneva_MN90_SYN.MET", ws / "Meteo" / "Geneva_MN90_SYN.MET")
 
+    from datetime import datetime, timedelta
     from pvsyst_auto.components.single_diode import (
+        synthesize_btr_from_datasheet,
         synthesize_ond_from_datasheet,
         synthesize_pan_from_datasheet,
     )
@@ -101,13 +103,32 @@ def _seed_workspace(tmp_root: Path, dataro: Path) -> Path:
         idc_max_a=260.0,
     )
 
+    btr_lfp, _ = synthesize_btr_from_datasheet(
+        manufacturer="SmokeLab",
+        model="LFP100",
+        chemistry="LFP",
+        energy_kwh=100.0,
+        nominal_voltage_v=512.0,
+    )
+
     for rel, txt in (
         ("ComposPV/PVmodules/Smoke_440W.PAN", pan_mono),
         ("ComposPV/PVmodules/Smoke_580W_Bifi.PAN", pan_bifi),
         ("ComposPV/Inverters/Smoke_50kW.OND", ond_50),
         ("ComposPV/Inverters/Smoke_100kW.OND", ond_100),
+        ("ComposPV/Batteries/Smoke_100kWh_LFP.BTR", btr_lfp),
     ):
         (ws / rel).write_text(txt, encoding="utf-8", newline="")
+
+    # Full-year 1990 C&I load CSV (for two-cycle BESS dispatch + Stage 2 PVsystCLI verification)
+    ld_lines = ["Date;P Load", ";kW"]
+    t0 = datetime(1990, 1, 1, 0, 0)
+    for step in range(365 * 24):
+        dt = t0 + timedelta(hours=step)
+        h = dt.hour
+        ld_kw = 90.0 if 18 <= h <= 21 else (75.0 if 9 <= h <= 16 else 35.0)
+        ld_lines.append(f"{dt.strftime('%Y-%m-%d %H:%M')};{ld_kw:.1f}")
+    (ws / "UserData" / "smoke_ci_load_1990.csv").write_bytes(("\r\n".join(ld_lines) + "\r\n").encode("utf-8"))
     return ws
 
 
@@ -137,8 +158,10 @@ def run_smoke(*, cli_path: Path, dataro_path: Path, dry_run_only: bool = False) 
         sys.path.insert(0, str(REPO_ROOT / "src"))
 
     from pvsyst_auto.components.store import ComponentStore
+    from pvsyst_auto.energy.profiles import prepare_load_profile
     from pvsyst_auto.native.cli import PVsystCLI
     from pvsyst_auto.project.variants import VariantStore
+    from pvsyst_auto.workflows.bess_optimize import optimize_bess_sizing
     from pvsyst_auto.workflows.design import simulate_design
     from pvsyst_auto.workflows.design_selector import compare_design_options
     from pvsyst_auto.workflows.house import run_house_task
@@ -163,11 +186,27 @@ def run_smoke(*, cli_path: Path, dataro_path: Path, dry_run_only: bool = False) 
             issues = res.get("issues") or []
             warnings = [str(w) for w in (res.get("warnings") or ())]
             has_fatal_warn = any(fatal_warning_re.search(w) for w in warnings)
+            if name == "optimize_bess_sizing.two_cycle":
+                acct_ok = bool((res.get("best") or {}).get("accounting_breakdown"))
+                st2_ok = True if dry_run_only else ((res.get("stage2_verification") or {}).get("status") == "verified")
+                verified = acct_ok and st2_ok
+                passed = (status in ("completed", "ready", "verified") if dry_run_only else status == "verified") and verified and not has_fatal_warn
+                cases.append(
+                    {
+                        "name": name, "status": status, "passed": passed, "native_verified": verified,
+                        "issue_count": len(issues), "warning_count": len(warnings),
+                        "issues": issues[:3], "warnings": warnings[:5],
+                    }
+                )
+                return
             if dry_run_only:
                 verified = True
-            elif name == "compare_design_options":
+            elif name.startswith("compare_design_options"):
                 rows = res.get("comparison_table") or []
                 verified = len(rows) >= 2 and all(r.get("sim_status") in ("completed", "needs_review") for r in rows)
+                if name == "compare_design_options.roof":
+                    xl_path = (res.get("report") or {}).get("excel_report_path")
+                    verified = verified and bool(xl_path and Path(xl_path).is_file())
             elif name.startswith("simulate_design."):
                 sim_preview = ((res.get("preview") or {}).get("simulation") or {})
                 sim_csv = ((res.get("artifacts") or {}).get("simulate") or {}).get("csv")
@@ -391,6 +430,138 @@ def run_smoke(*, cli_path: Path, dataro_path: Path, dry_run_only: bool = False) 
             confirm=not dry_run_only,
         )
         _record("compare_design_options", cmp_res)
+
+        # 5. run_house_task.auto_layout: parametric flat rooftop with parapet + obstacle avoidance
+        auto_house_res = run_house_task(
+            store,
+            comp_store,
+            cli,
+            request={
+                "site_name": "Geneva_MN90.SIT",
+                "met_name": "Geneva_MN90_SYN.MET",
+                "pan_name": "Smoke_440W.PAN",
+                "ond_name": "Smoke_50kW.OND",
+                "new_project": "SmokeAutoRoof.PRJ",
+                "variant_name": "Auto Tilt",
+                "year": 1990,
+                "auto_layout": {
+                    "mode": "roof_flat_tilted",
+                    "roof": {
+                        "length_m": 32.0,
+                        "width_m": 22.0,
+                        "eave_height_m": 6.0,
+                        "parapet_height_m": 0.6,
+                        "obstacles": [{"kind": "box", "center": [10.0, 8.0], "length_m": 2.5, "width_m": 2.0, "height_m": 1.2}],
+                    },
+                    "tilt_deg": 15.0,
+                    "pitch_m": 2.6,
+                    "modules_per_string": 12,
+                },
+                "report_pdf": False,
+            },
+            dry_run=dry_run_only,
+            confirm=not dry_run_only,
+        )
+        _record("run_house_task.auto_layout", auto_house_res)
+
+        # 6. compare_design_options.roof: tilted vs EW dome + live-formula Excel financial workbook
+        roof_cmp_res = compare_design_options(
+            cli,
+            store,
+            spec={
+                "project_prefix": "SmokeRoofCmp",
+                "site": {
+                    "site_dimensions_m": {"length_m": 45.0, "width_m": 30.0},
+                    "setback_m": 1.0,
+                    "eave_height_m": 7.5,
+                    "parapet_height_m": 0.7,
+                    "latitude_deg": 46.2,
+                },
+                "year": 1990,
+                "module": {"file_name": "Smoke_440W.PAN"},
+                "inverter": {"file_name": "Smoke_50kW.OND"},
+                "weather": weather,
+                "architectures": ["roof_flat_tilted", "roof_flat_dome"],
+                "include_density_variants": False,
+                "financial": {"discount_rate_pct": 6.0, "project_life_years": 25},
+                "tariff": {"mode": "feed_in", "feed_in_tariff": 0.45},
+                "report": {
+                    "output_name": "SmokeRoofCmp.html",
+                    "excel_output_name": "SmokeRoofCmp.xlsx",
+                    "language": "zh",
+                },
+            },
+            dry_run=dry_run_only,
+            confirm=not dry_run_only,
+        )
+        _record("compare_design_options.roof", roof_cmp_res)
+
+        # 7. optimize_bess_sizing.two_cycle: 8760 load manifest + two-cycle TOU + Stage 2 PV-only CLI check
+        sit_txt = (ws / "Sites" / "Geneva_MN90.SIT").read_text(encoding="utf-8", errors="ignore")
+        tz_match = re.search(r"TimeZone=([+-]?\d+(?:\.\d+)?)", sit_txt)
+        utc_off = int(round(float(tz_match.group(1)))) if tz_match else 1
+        load_prep = prepare_load_profile(
+            cli,
+            csv_name="smoke_ci_load_1990.csv",
+            year=1990,
+            output_name="smoke_ci_load_1990.csv",
+            utc_offset_hours=utc_off,
+            time_basis="local_standard_interval_start",
+            date_format="iso",
+            date_column="Date",
+            load_column="P Load",
+            dry_run=False,
+        )
+        load_manifest = Path(load_prep["artifacts"]["manifest"]).name
+        if not dry_run_only:
+            fixed_csv_name = Path(fixed_res["artifacts"]["simulate"]["csv"]).name
+        else:
+            from datetime import datetime, timedelta
+            dummy_lines = ["Project;SmokeFixed.PRJ", "Simulation variant;VC0", "date;E_Grid", ";kW"]
+            d0 = datetime(1990, 1, 1, 0, 0)
+            for s_i in range(365 * 24):
+                dt = d0 + timedelta(hours=s_i)
+                h = dt.hour
+                pv = max(0.0, 80.0 * (1.0 - abs(h - 12.5) / 5.0)) if 8 <= h <= 17 else 0.0
+                dummy_lines.append(f"{dt.strftime('%d/%m/%y %H:%M')};{pv:.3f}")
+            (ws / "Results" / "SmokeFixed_VC0.csv").write_text("\n".join(dummy_lines) + "\n", encoding="utf-8")
+            fixed_csv_name = "SmokeFixed_VC0.csv"
+        bess_res = optimize_bess_sizing(
+            workspace=ws,
+            cli=cli,
+            store=store,
+            baseline_csv=fixed_csv_name,
+            installed_dc_kw=100.0,
+            bess_kwh_values=[100.0, 200.0],
+            pcs_kw_values=[50.0],
+            strategies=["tou_peak_shaving"],
+            load_profile={"mode": "hourly_csv", "load_manifest_name": load_manifest},
+            tariff={
+                "mode": "tou",
+                "import_tariff": 0.65,
+                "feed_in_tariff": 0.25,
+                "tou_schedule": [
+                    {"name": "night_valley", "hours": [0, 1, 2, 3, 4, 5, 6], "import_rate": 0.25, "export_rate": 0.20},
+                    {"name": "morning_peak", "hours": [9, 10, 11], "import_rate": 1.15, "export_rate": 0.20},
+                    {"name": "midday_valley", "hours": [12, 13], "import_rate": 0.30, "export_rate": 0.20},
+                    {"name": "evening_peak", "hours": [18, 19, 20, 21], "import_rate": 1.35, "export_rate": 0.20},
+                ],
+                "demand_charge": {"billing_mode": "demand", "demand_rate_per_kw_month": 38.0},
+            },
+            financial={"fixed_capex": 120000.0, "battery_capex_per_kwh": 900.0, "discount_rate_pct": 6.0},
+            bess_params={"cycles_per_day": 2, "allow_grid_charging": True, "demand_reserve_soc": 0.25, "max_daily_cycles": 2.0},
+            verify_top_k=0 if dry_run_only else 1,
+            verify_config=None if dry_run_only else {
+                "project": "SmokeFixed.PRJ",
+                "source_variant": "VC0",
+                "battery_file_name": "Smoke_100kWh_LFP.BTR",
+                "battery_unit_kwh": 100.0,
+                "load_manifest_name": load_manifest,
+            },
+            dry_run=dry_run_only,
+            confirm=not dry_run_only,
+        )
+        _record("optimize_bess_sizing.two_cycle", bess_res)
 
     failed = [c for c in cases if not c["passed"]]
     return {

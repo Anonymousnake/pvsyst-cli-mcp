@@ -194,5 +194,26 @@
     "category": "sizing",
     "prompt": "Read-only sizing assistant to calculate recommended series/parallel strings and inverter counts from PAN and OND files for a 500 kW target",
     "expected_tool": "pvsyst_suggest_sizing"
+  },
+  {
+    "id": "zh_rooftop_auto_layout",
+    "lang": "zh",
+    "category": "house",
+    "prompt": "对既有斜屋面自动避让天窗和女儿墙排布组件、计算整串排布并跑 3D 房屋阴影全年仿真",
+    "expected_tool": "pvsyst_run_house_task"
+  },
+  {
+    "id": "zh_bess_two_cycle_sizing",
+    "lang": "zh",
+    "category": "bess",
+    "prompt": "按工商业两充两放策略、需量电费防倒升上限与 8760 逐时负荷做储能容量寻优，扫描 BESS kWh 与 PCS kW 并输出纯光充双口径拆分与帕累托热力图",
+    "expected_tool": "pvsyst_optimize_bess_sizing"
+  },
+  {
+    "id": "en_excel_financial_report",
+    "lang": "en",
+    "category": "report",
+    "prompt": "Generate a bilingual interactive HTML report along with a 5-sheet live-formula .xlsx financial workbook (Assumptions, Cashflow, Sensitivity)",
+    "expected_tool": "pvsyst_generate_report"
   }
 ]

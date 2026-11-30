@@ -785,7 +785,7 @@ def compare_design_options(
                 "year1_energy_kwh": round(y1_kwh, 2),
                 "specific_yield_kwh_per_kwp": round(y1_kwh / c["installed_dc_kw"], 2) if c["installed_dc_kw"] > 0 else 0.0,
                 "pr_percent": metrics.get("pr_percent"),
-                "csv_path": csv_path_str,
+                "csv_path": csv_path_str, "variant": (sim.get("artifacts") or {}).get("simulate", {}).get("variant") or "VC0",
                 "pdf_path": (sim.get("artifacts") or {}).get("simulate", {}).get("pdf"),
                 "manifest_path": (sim.get("artifacts") or {}).get("simulate", {}).get("manifest"),
             }
@@ -854,7 +854,7 @@ def compare_design_options(
             rep_scenarios = [
                 {
                     "label": row["label"], "csv_name": Path(sim_by_label[row["label"]]["csv_path"]).name,
-                    "project": row["project"], "variant": "VC0", "installed_dc_kw": row["installed_dc_kw"],
+                    "project": row["project"], "variant": sim_by_label[row["label"]].get("variant") or "VC0", "installed_dc_kw": row["installed_dc_kw"],
                     "capex_total": row["capex_total"], "annual_opex": row["annual_opex"],
                 }
                 for row in table_rows if sim_by_label[row["label"]].get("csv_path")

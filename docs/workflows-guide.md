@@ -115,6 +115,7 @@
 - **多屋面与坐标基准**：单/多固定朝向屋面均需符合 `anchor0` 约束（原生多朝向中朝向 1 使用 `FieldAzim=0` 作为参考系）；源 `.PRJ` 与 `.VCx` 必须引用同一对工作区 `.SIT`/`.MET`。
 - **Module Layout 与显式 `string_layout`**：传入 `"shading_mode": "module_layout"` 启用原生组件布局与精细电气阴影（导出 `ShdElec`）。无 `string_layout` 时支持单朝向双表双串或分组多朝向每子阵 1 串 1 表（`PowerSharingInverterId >= 0`）；提供同级 `string_layout={tables:[{name,subarray_id,cells:[{row,col,global_string}]}]}`（`row`/`col` 1 基，`global_string=0` 草稿禁止直接导入）可支持 `1..64` 张表跨表/一表多串，且 `linear` 模式会在写入前拒绝带有 `string_layout` 的场景避免静默忽略。
 - **CSV-only 输出（`report_pdf=False`）**：严格布尔可选参数；复用纯 CSV 单出口（不传 `-rpf:`），不产 PDF 也不列 PDF 守卫，阴影重算仍在私有非交互桌面允许建窗（若同时设置 `allow_window_creation=false` 会在预检拦截）。损失图 PDF 渲染仍依赖 CLI 创建窗口权限。
+- **屋顶一键自动排布（`auto_layout`）**：工商业或平/斜屋面无需手工逐行算 `tables`/`origin_m`/`string_layout`，传顶层 `auto_layout={layout_mode: "roof_flush"|"roof_flat_tilted"|"roof_flat_dome", roof_polygon|roof_dimensions_m, parapet_height_m?, roof_obstacles?, tilt_deg?, row_spacing_m?}`（或结合 `house.meshes`）即可自动避让女儿墙与天窗/空调外机、整串对齐裁剪并派生 1 基 `string_layout`（不改变现有 `house`+`layout` 显式路径）。
 - **阶段与续跑**：产物统一使用 `<stem>_house` 前缀，阶段依次为 `initialized` → `project_created` → `scene_created` → `prepared` → `native_saved`（`stored_geometry_verified` 为 `true`；仅 `shading_mode="module_layout"` 时 `stored_module_layout_verified` 为 `true`，`linear` 模式下保持 `false`；此时 `native_consumption_verified` 仍为 `false`）→ `simulated` → `completed`。支持 `resume=true, confirm=true` 断点续跑、`native_save_reconciliation` 保护未登记变体以及 `resume=true, confirm=true, retry_simulation=true` 递增 `_run02` 重试仿真。
 
 ---
@@ -147,8 +148,8 @@
 
 1. `pvsyst_project_handoff(project, variant, declarations?)` 只读导出保存态与缺失项。
 2. `pvsyst_run_engineering_task(..., dry_run=True/False)` 克隆并运行修订（支持既有电站的 `.PAN`/`.OND` 替换、重配组串/MPPT、DC/AC 线缆、MV/HV 变压器、双面/老化改型、`scene_conflict_policy` 及 `compare_with_baseline` 基线 A/B 对比；`nominal_dc_power_kw` 须显式声明；失败时现场保留在工作区，需换新 `new_project` 重试）。
-3. `pvsyst_compare_design_options(spec={project_prefix, year, site, module, inverter, weather, grid_ac_limit_kw?, max_budget?, architecture_costs?, financial, tariff, report?}, dry_run=True, confirm=False)` 对同一块场地同步排布对比 `ground_sheds`、`ground_tracker` 与 `ground_dome` 三类主流架构并输出排名及 Plotly HTML 报告。
-4. `pvsyst_export_engineering_delivery(manifest_name, output_name, dry_run=True, comparison_name="")` 校验清单指纹并打包 `summary.md`、`inputs.md`、`.PRJ`/`.VCx`、CSV/PDF、运行清单及可选多方案对比资产为新 `.zip`；导出响应保留底层 `task_status` 与 `task_native_consumption_verified`，自身 `native_consumption_verified=false`。
+- **多方案对比 & Live Excel 财务底稿**：`pvsyst_compare_design_options` 同步支持地面与工商业屋面（`roof_flush`/`roof_flat_tilted`/`roof_flat_dome`）架构对比；`pvsyst_generate_report(..., excel_output_name=...)` 可额外生成兼容 Excel 2016+/WPS 的 5 工作表活公式 `.xlsx` 底稿（`Assumptions`/`Cashflow`/`Monthly_Energy`/`Scenario_Compare`/`Sensitivity`），并可由 `pvsyst_export_engineering_delivery(..., excel_name=...)` 校验后随 ZIP 交付。
+- **阶段与打包细节**：`pvsyst_compare_design_options`（支持 `report.excel_output_name`）与 `pvsyst_optimize_bess_sizing`（`tou_peak_shaving` 两充两放+需量防倒升、8760 `hourly_csv` 负荷与 `pvsyst_native_pv_only` / `extended_grid_charge_delta` 双口径拆分）详见[工具参考](tool-reference.md)。
 
 ---
 
