@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import urllib.request
@@ -188,6 +189,7 @@ def _llm_pick_batch_codex(
     cases: list[dict[str, Any]],
     catalog: list[dict[str, Any]],
     model: str = "gpt-5.4",
+    reasoning_effort: str | None = None,
 ) -> dict[str, str]:
     catalog_text = _format_llm_catalog(catalog)
     prompts_json = json.dumps([{"id": c["id"], "prompt": c["prompt"]} for c in cases], ensure_ascii=False, indent=2)
@@ -197,8 +199,13 @@ def _llm_pick_batch_codex(
         "Pick the single best tool name for each user prompt below. Return ONLY valid JSON mapping id -> tool_name.\n\n"
         f"{prompts_json}\n"
     )
+    exe = shutil.which("codex") or "codex"
+    cmd = [exe, "exec", "-m", model]
+    if reasoning_effort:
+        cmd.extend(["-c", f"model_reasoning_effort={reasoning_effort}"])
+    cmd.extend(["-s", "read-only", "--ephemeral", "-"])
     proc = subprocess.run(
-        ["codex", "exec", "-m", model, "-s", "read-only", "--ephemeral", "-"],
+        cmd,
         input=full_prompt,
         capture_output=True,
         text=True,
@@ -289,6 +296,7 @@ def evaluate(
     mode: str = "offline",
     provider: str = "codex",
     model: str | None = None,
+    reasoning_effort: str | None = None,
     cases_path: Path = DEFAULT_CASES_PATH,
     tool_groups: str | None = None,
     min_accuracy: float = 0.95,
@@ -299,7 +307,12 @@ def evaluate(
 
     if mode == "llm":
         if provider == "codex":
-            picks = _llm_pick_batch_codex(cases, catalog, model=model or "gpt-5.4")
+            picks = _llm_pick_batch_codex(
+                cases,
+                catalog,
+                model=model or "gpt-5.4",
+                reasoning_effort=reasoning_effort,
+            )
         elif provider == "openai":
             picks = _llm_pick_batch_openai(cases, catalog, model=model)
         elif provider == "gemini":
@@ -362,6 +375,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mode", choices=("offline", "llm"), default="offline")
     parser.add_argument("--provider", choices=("codex", "openai", "gemini"), default="codex")
     parser.add_argument("--model", default=None)
+    parser.add_argument("--reasoning-effort", default=None)
     parser.add_argument("--cases", type=Path, default=DEFAULT_CASES_PATH)
     parser.add_argument("--tool-groups", default=None)
     parser.add_argument("--min-accuracy", type=float, default=0.95)
@@ -372,6 +386,7 @@ def main(argv: list[str] | None = None) -> int:
         mode=args.mode,
         provider=args.provider,
         model=args.model,
+        reasoning_effort=args.reasoning_effort,
         cases_path=args.cases,
         tool_groups=args.tool_groups,
         min_accuracy=args.min_accuracy,
