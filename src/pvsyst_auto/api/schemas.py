@@ -55,6 +55,8 @@ from pvsyst_auto.api.schemas_scene import (
     ObstacleSpec,
     PlacedPVTableLayout,
     ProbabilityNativeLoad,
+    RoofAutoLayoutSpec,
+    RoofParametricSpec,
     RoofSpec,
     StrictNum,
     StringLayoutBinding,

@@ -21,7 +21,7 @@ from pvsyst_auto.api.schemas_scene import BifacialUpdates, ObstacleSpec
 
 StrictNum = StrictInt | StrictFloat
 _STRICT_CONFIG = ConfigDict(extra="forbid", allow_inf_nan=False)
-ArchitectureType = Literal["ground_sheds", "ground_tracker", "ground_dome"]
+ArchitectureType = Literal["ground_sheds", "ground_tracker", "ground_dome", "roof_flat_tilted", "roof_flat_dome", "roof_flush"]
 RankMetricType = Literal["npv", "irr", "lcoe", "annual_yield_kwh", "specific_yield", "simple_payback_years"]
 
 
@@ -54,6 +54,10 @@ class DesignSelectorSiteSpec(_StrictModel):
     terrain: TerrainSpec | None = None
     base_slope_deg: Annotated[StrictNum, Field(ge=-45.0, le=45.0)] = 0.0
     latitude_deg: Annotated[StrictNum, Field(ge=-85.0, le=85.0)] | None = None
+    eave_height_m: Annotated[StrictNum, Field(gt=0.1, le=500.0)] | None = None
+    parapet_height_m: Annotated[StrictNum, Field(ge=0.0, le=20.0)] | None = None
+    roof_tilt_deg: Annotated[StrictNum, Field(ge=0.0, le=60.0)] | None = None
+    roof_azimuth_deg: Annotated[StrictNum, Field(ge=-180.0, le=180.0)] | None = None
 
     @model_validator(mode="after")
     def _require_one_site_source(self):
@@ -114,7 +118,7 @@ class DesignOptionsRequest(_StrictModel):
     module: EquipmentRequest
     inverter: EquipmentRequest
     weather: WeatherRequest
-    architectures: Annotated[list[ArchitectureType], Field(min_length=1, max_length=3)] = [
+    architectures: Annotated[list[ArchitectureType], Field(min_length=1, max_length=6)] = [
         "ground_sheds",
         "ground_tracker",
         "ground_dome",

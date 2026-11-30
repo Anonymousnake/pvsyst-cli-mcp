@@ -162,8 +162,42 @@ class SynthesisSubArraySpec(_StrictModel):
     module_quality_loss: StrictNum | None = None
     dc_wiring_loss_pct: StrictNum = 1.5
     dc_wiring_resistance_mohm: StrictNum = 0.0
+class RoofParametricSpec(_StrictModel):
+    """Rooftop boundary geometry: rectangle, polygon, DXF plan, or existing roof_mesh name."""
+    length_m: Annotated[StrictNum, Field(gt=0.5, le=2000.0)] | None = None
+    width_m: Annotated[StrictNum, Field(gt=0.5, le=2000.0)] | None = None
+    roof_polygon: Annotated[list[list[StrictNum]], Field(min_length=3, max_length=64)] | None = None
+    dxf_name: StrictStr | None = None
+    dxf_layers: dict[StrictStr, StrictStr | list[StrictStr]] | None = None
+    dxf_unit_scale: Annotated[StrictNum, Field(gt=0.0, le=10000.0)] | None = None
+    roof_mesh: StrictStr | None = None
+    eave_height_m: Annotated[StrictNum, Field(gt=0.1, le=500.0)] = 4.0
+    parapet_height_m: Annotated[StrictNum, Field(ge=0.0, le=20.0)] = 0.0
+    parapet_thickness_m: Annotated[StrictNum, Field(gt=0.01, le=5.0)] = 0.25
+    roof_tilt_deg: Annotated[StrictNum, Field(ge=0.0, le=60.0)] = 0.0
+    roof_azimuth_deg: Annotated[StrictNum, Field(ge=-180.0, le=180.0)] = 0.0
+    setback_m: Annotated[StrictNum, Field(ge=0.0, le=50.0)] | None = None
+    exclusion_zones: Annotated[list[Annotated[list[list[StrictNum]], Field(min_length=3, max_length=64)]], Field(max_length=128)] | None = None
+class RoofAutoLayoutSpec(_StrictModel):
+    """Automatic rooftop obstacle-aware PV layout, string trimming, and string_layout wiring."""
+    mode: Literal["roof_flush", "roof_flat_tilted", "roof_flat_dome"] = "roof_flat_tilted"
+    roof: RoofParametricSpec | None = None
+    orientation: Literal["portrait", "landscape"] = "portrait"
+    tilt_deg: Annotated[StrictNum, Field(gt=0.0, le=60.0)] | None = None
+    azimuth_deg: Annotated[StrictNum, Field(ge=-180.0, le=180.0)] | None = None
+    pitch_m: Annotated[StrictNum, Field(gt=0.3, le=50.0)] | None = None
+    gcr: Annotated[StrictNum, Field(gt=0.1, le=0.95)] | None = None
+    top_spacing_m: Annotated[StrictNum, Field(gt=0.01, le=2.0)] = 0.20
+    row_spacing_m: Annotated[StrictNum, Field(ge=0.0, le=5.0)] = 0.02
+    column_spacing_m: Annotated[StrictNum, Field(ge=0.0, le=5.0)] = 0.02
+    clearance_m: Annotated[StrictNum, Field(ge=0.0, le=5.0)] = 0.15
+    modules_per_string: Annotated[StrictInt, Field(ge=1, le=100)] | None = None
+    max_tables: Annotated[StrictInt, Field(ge=1, le=64)] = 64
+    max_table_columns: Annotated[StrictInt, Field(ge=1, le=200)] | None = None
+    target_dc_kw: Annotated[StrictNum, Field(gt=0.0)] | None = None
+    latitude_deg: Annotated[StrictNum, Field(ge=-85.0, le=85.0)] | None = None
 class HouseTaskRequest(_StrictModel):
-    """3D house task specification: authored house mesh, PV layout, optional source variant (or zero-template synthesis), and run options."""
+    """3D house task specification: authored house mesh, PV layout (or auto_layout), optional source variant, and run options."""
     source_project: StrictStr | None = None
     source_variant: StrictStr | None = None
     site_name: StrictStr | None = None
@@ -176,8 +210,9 @@ class HouseTaskRequest(_StrictModel):
     new_project: StrictStr
     variant_name: StrictStr
     year: StrictInt
-    house: MeshHouseSpec
-    layout: NamedPVTablesLayout | PlacedPVTableLayout
+    house: MeshHouseSpec | None = None
+    layout: NamedPVTablesLayout | PlacedPVTableLayout | None = None
+    auto_layout: RoofAutoLayoutSpec | None = None
     obstacles: Annotated[list[ObstacleSpec], Field(min_length=1, max_length=64)] | None = None
     string_layout: StringLayoutBinding | None = None
     module_geometry: ModuleGeometry | None = None
@@ -197,6 +232,11 @@ class HouseTaskRequest(_StrictModel):
             raise ValueError("Zero-template synthesis fields cannot be combined with source_project/source_variant: " + ", ".join(synth_fields))
         if not has_proj and (not (self.site_name or "").strip() or not (self.met_name or "").strip()):
             raise ValueError("Zero-template house task requires non-empty site_name (.SIT) and met_name (.MET) when source_project/source_variant are omitted")
+        if self.auto_layout is not None:
+            if self.layout is not None or self.string_layout is not None:
+                raise ValueError("auto_layout cannot be combined with explicit layout or string_layout")
+        elif self.house is None or self.layout is None:
+            raise ValueError("Provide either auto_layout or both house and layout")
         return self
 class ConstantNativeLoad(_StrictModel):
     """Native fixed constant consumption in kW; unknown fields stop at the boundary."""

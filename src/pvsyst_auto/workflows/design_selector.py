@@ -18,6 +18,10 @@ from pvsyst_auto.weather.acquisition import download_weather
 from pvsyst_auto.weather.preparation import prepare_weather
 from pvsyst_auto.workflows._types import DesignSelectorResult
 from pvsyst_auto.workflows.design import REMOTE_WEATHER_MODES, simulate_design
+from pvsyst_auto.workflows.design_selector_roof import (
+    DEFAULT_ROOF_ARCH_COSTS, build_roof_candidate, default_roof_presets,
+    execute_roof_candidate, is_roof_architecture, preflight_roof_candidate,
+)
 from pvsyst_auto.workflows.report import generate_report
 from pvsyst_auto.workflows.utility_validation import _ond_pnom_kw, _pan_physical_fields
 
@@ -130,6 +134,8 @@ def _default_presets(architectures: list[str], include_density: bool, default_ti
                 "tilt_deg": 10.0, "azimuth_deg": -90.0, "gcr": 0.80, "top_spacing_m": 0.20,
                 "module_rows": 1, "module_orientation": "portrait",
             })
+        elif is_roof_architecture(arch):
+            presets.extend(default_roof_presets([arch], include_density, default_tilt))
     return presets
 
 
@@ -547,7 +553,7 @@ def compare_design_options(
             financial=spec["financial"], tariff=spec["tariff"], rank_by=econ_rank_arg,
         )
 
-        arch_costs = {**DEFAULT_ARCH_COSTS, **(spec.get("architecture_costs") or {})}
+        arch_costs = {**DEFAULT_ARCH_COSTS, **DEFAULT_ROOF_ARCH_COSTS, **(spec.get("architecture_costs") or {})}
         grid_ac_limit = float(spec["grid_ac_limit_kw"]) if spec.get("grid_ac_limit_kw") is not None else None
         max_budget = float(spec["max_budget"]) if spec.get("max_budget") is not None else None
         auto_cfg = dict(spec.get("auto_sizing") or {})
@@ -561,6 +567,12 @@ def compare_design_options(
         for idx_c, preset in enumerate(presets, start=1):
             label, arch = str(preset["label"]).strip(), preset["architecture"]
             cost_cfg = arch_costs[arch]
+            if is_roof_architecture(arch):
+                try:
+                    surviving.append(build_roof_candidate(preset, idx_c=idx_c, prefix=prefix, year=year, site_spec=spec["site"], site_ctx=site_ctx, store=store, pan_name=pan_name, ond_name=ond_name, pan_mw=pan_mw, pan_ml=pan_ml, pan_w=pan_w, ond_ac_kw=ond_ac_kw, cost_cfg=cost_cfg, grid_ac_limit=grid_ac_limit, max_budget=max_budget, overflow_policy=overflow_policy, auto_cfg=auto_cfg, report_language=spec.get("report_language", "en")))
+                except ValueError as exc:
+                    rejected.append({"label": label, "architecture": arch, "code": "INSUFFICIENT_SITE_AREA", "reason": str(exc)})
+                continue
             try:
                 pack = _pack_candidate(preset, site_ctx=site_ctx, pan_mw=pan_mw, pan_ml=pan_ml)
             except ValueError as exc:
@@ -718,12 +730,13 @@ def compare_design_options(
             preflight_ok: list[dict[str, Any]] = []
             last_issues: list[Any] = []
             for cand in surviving:
-                c_spec = {**cand["simulate_spec"], "weather": dict(spec["weather"])}
-                c_dry = simulate_design(
-                    cli, store, spec=c_spec, dry_run=True, allow_window_creation=spec.get("allow_window_creation")
+                c_dry = (
+                    preflight_roof_candidate(cli, store, cand, weather=dict(spec["weather"]), allow_window_creation=spec.get("allow_window_creation"))
+                    if cand.get("kind") == "roof"
+                    else simulate_design(cli, store, spec={**cand["simulate_spec"], "weather": dict(spec["weather"])}, dry_run=True, allow_window_creation=spec.get("allow_window_creation"))
                 )
                 if c_dry.get("status") in ("ready", "ready_for_weather"):
-                    preflight_ok.append({k: v for k, v in cand.items() if k != "simulate_spec"})
+                    preflight_ok.append({k: v for k, v in cand.items() if k not in ("simulate_spec", "house_request")})
                     for w in c_dry.get("warnings") or ():
                         if w not in result["warnings"]:
                             result["warnings"].append(w)
@@ -738,7 +751,7 @@ def compare_design_options(
                 return result
             result["status"] = "ready"
             return result
-        result["candidates"] = [{k: v for k, v in c.items() if k != "simulate_spec"} for c in surviving]
+        result["candidates"] = [{k: v for k, v in c.items() if k not in ("simulate_spec", "house_request")} for c in surviving]
 
         # Execute: prepare shared weather ONCE, simulate all surviving candidates, then rank unified economics.
         shared_weather, w_warnings, w_artifacts = _prepare_shared_weather(
@@ -751,9 +764,10 @@ def compare_design_options(
         econ_scenarios: list[dict[str, Any]] = []
         sim_by_label: dict[str, dict[str, Any]] = {}
         for c in surviving:
-            run_spec = {**c["simulate_spec"], "weather": shared_weather}
-            sim = simulate_design(
-                cli, store, spec=run_spec, dry_run=False, allow_window_creation=spec.get("allow_window_creation")
+            sim = (
+                execute_roof_candidate(cli, store, c, shared_weather=shared_weather, allow_window_creation=spec.get("allow_window_creation"))
+                if c.get("kind") == "roof"
+                else simulate_design(cli, store, spec={**c["simulate_spec"], "weather": shared_weather}, dry_run=False, allow_window_creation=spec.get("allow_window_creation"))
             )
             if sim.get("status") not in ("completed", "needs_review"):
                 rejected.append({
@@ -765,7 +779,7 @@ def compare_design_options(
             y1_kwh = float(metrics.get("grid_energy_kwh") or 0.0)
             csv_path_str = (sim.get("artifacts") or {}).get("simulate", {}).get("csv")
             sim_by_label[c["label"]] = {
-                **{k: v for k, v in c.items() if k != "simulate_spec"},
+                **{k: v for k, v in c.items() if k not in ("simulate_spec", "house_request")},
                 "sim_status": sim["status"],
                 "warnings": sim.get("warnings") or [],
                 "year1_energy_kwh": round(y1_kwh, 2),
