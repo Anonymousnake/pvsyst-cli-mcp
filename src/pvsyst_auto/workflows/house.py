@@ -18,6 +18,7 @@ from pvsyst_auto.project.paths import project_name, safe_filename, variant_id, w
 from pvsyst_auto.project.synthesize import synthesize_house_source
 from pvsyst_auto.weather.preparation import load_weather_manifest
 from pvsyst_auto.workflows.design import _native_preflight, _prune_empty, prepare_design_project
+from pvsyst_auto.workflows.house_auto import hydrate_house_auto_layout
 
 PHASES = ("initialized", "project_created", "scene_created", "prepared", "native_saved", "simulated", "completed")
 
@@ -271,6 +272,7 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                     "use scene_import_method='native' or omit it"
                 )
             request = _normalize_house_request(request)
+            request, auto_layout_summary = hydrate_house_auto_layout(store, components, request)
             if not resume and request.get("allow_window_creation") is False:
                 raise ValueError("House shading recomputation requires allow_window_creation=true or unset")
             # Any value except an explicit False keeps the original CSV+PDF contract
@@ -331,6 +333,7 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 record = {"schema": 1, "request": request, "phase": "initialized", "status": "ready",
                           "issues": [], "warnings": preview["warnings"], "runs": [], "guards": {},
                           "native_consumption_verified": False,
+                          **({"auto_layout_summary": auto_layout_summary} if auto_layout_summary is not None else {}),
                           "artifacts": {key: str(paths[key]) for key in ("manifest", "working_project", "working_variant", "scene", "sfi")},
                           "plan": plan, "geometry": preview["geometry"]}
                 record["guards"] = {key: fingerprint(path) for key, path in sources.items()}

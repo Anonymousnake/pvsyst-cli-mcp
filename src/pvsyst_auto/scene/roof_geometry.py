@@ -1,0 +1,341 @@
+"""Pure 2D/3D rooftop polygon, triangulation, parapet obstacle, and mesh-extraction primitives."""
+from __future__ import annotations
+
+import math
+from typing import Any
+
+_EPS = 1e-6
+
+
+def rotate_xy(x: float, y: float, deg: float) -> tuple[float, float]:
+    rad = math.radians(deg)
+    c, s = math.cos(rad), math.sin(rad)
+    return (x * c - y * s, x * s + y * c)
+
+
+def signed_area_2d(pts: list[tuple[float, float]]) -> float:
+    n = len(pts)
+    return 0.5 * sum(pts[i][0] * pts[(i + 1) % n][1] - pts[(i + 1) % n][0] * pts[i][1] for i in range(n))
+
+
+def ensure_ccw(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    clean: list[tuple[float, float]] = []
+    for x, y in pts:
+        if not clean or math.hypot(x - clean[-1][0], y - clean[-1][1]) > 1e-7:
+            clean.append((float(x), float(y)))
+    if len(clean) > 1 and math.hypot(clean[0][0] - clean[-1][0], clean[0][1] - clean[-1][1]) <= 1e-7:
+        clean.pop()
+    return clean if signed_area_2d(clean) >= 0.0 else list(reversed(clean))
+
+
+def _point_in_tri_2d(p: tuple[float, float], a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> bool:
+    def _cross(o: tuple[float, float], u: tuple[float, float], v: tuple[float, float]) -> float:
+        return (u[0] - o[0]) * (v[1] - o[1]) - (u[1] - o[1]) * (v[0] - o[0])
+
+    return _cross(a, b, p) >= -1e-9 and _cross(b, c, p) >= -1e-9 and _cross(c, a, p) >= -1e-9
+
+
+def triangulate_polygon_2d(poly: list[tuple[float, float]]) -> list[tuple[int, int, int]]:
+    """Ear-clipping triangulation of a simple 2D polygon returning CCW triangle index triples."""
+    pts = ensure_ccw(poly)
+    n = len(pts)
+    if n < 3:
+        raise ValueError("Roof polygon needs at least 3 distinct vertices")
+    if n == 3:
+        return [(0, 1, 2)]
+
+    rem = list(range(n))
+    tris: list[tuple[int, int, int]] = []
+    guard = n * n * 2
+    idx = 0
+    while len(rem) > 3 and guard > 0:
+        guard -= 1
+        m = len(rem)
+        i_prev, i_cur, i_next = rem[(idx - 1) % m], rem[idx % m], rem[(idx + 1) % m]
+        a, b, c = pts[i_prev], pts[i_cur], pts[i_next]
+        cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        if cross > 1e-9 and not any(
+            k not in (i_prev, i_cur, i_next) and _point_in_tri_2d(pts[k], a, b, c) for k in rem
+        ):
+            tris.append((i_prev, i_cur, i_next))
+            rem.pop(idx % m)
+            idx = idx % len(rem)
+            continue
+        idx = (idx + 1) % m
+    if len(rem) == 3:
+        tris.append((rem[0], rem[1], rem[2]))
+    if len(tris) < n - 2:
+        tris = [(0, i, i + 1) for i in range(1, n - 1)]
+    return tris
+
+
+def planar_roof_surface_mesh(
+    name: str,
+    poly_ccw: list[tuple[float, float]],
+    *,
+    eave_height_m: float,
+    roof_tilt_deg: float = 0.0,
+) -> dict[str, Any]:
+    """Emit a strictly planar upward-facing triangle sheet covering the top roof face."""
+    pts = ensure_ccw(poly_ccw)
+    tris = triangulate_polygon_2d(pts)
+    y_min = min(p[1] for p in pts)
+    slope = math.tan(math.radians(roof_tilt_deg)) if roof_tilt_deg > 0 else 0.0
+    verts = [[round(x, 6), round(y, 6), round(eave_height_m + (y - y_min) * slope, 6)] for x, y in pts]
+    return {"name": name, "vertices": verts, "triangles": [list(t) for t in tris]}
+
+
+def extrude_roof_prism(
+    name: str,
+    poly_ccw: list[tuple[float, float]],
+    *,
+    eave_height_m: float,
+    roof_tilt_deg: float = 0.0,
+) -> dict[str, Any]:
+    """Build a closed watertight house slab/prism mesh whose top face tilts along +Y at roof_tilt_deg."""
+    pts = ensure_ccw(poly_ccw)
+    tris_top = triangulate_polygon_2d(pts)
+    n = len(pts)
+    y_min = min(p[1] for p in pts)
+    slope = math.tan(math.radians(roof_tilt_deg)) if roof_tilt_deg > 0 else 0.0
+    bottom = [[round(x, 6), round(y, 6), 0.0] for x, y in pts]
+    top = [[round(x, 6), round(y, 6), round(eave_height_m + (y - y_min) * slope, 6)] for x, y in pts]
+    vertices = bottom + top
+    faces: list[list[int]] = []
+    for a, b, c in tris_top:
+        faces.append([n + a, n + b, n + c])
+        faces.append([a, c, b])
+    for i in range(n):
+        j = (i + 1) % n
+        faces.append([i, j, n + j])
+        faces.append([i, n + j, n + i])
+    return {"name": name, "vertices": vertices, "triangles": faces}
+
+
+def parapet_walls(
+    poly_ccw: list[tuple[float, float]],
+    *,
+    eave_height_m: float,
+    parapet_height_m: float,
+    thickness_m: float,
+    roof_tilt_deg: float = 0.0,
+    max_walls: int = 32,
+) -> list[dict[str, Any]]:
+    """Build WallObstacle segments along polygon edges sitting at top roof elevation."""
+    if parapet_height_m <= 0.0:
+        return []
+    pts = ensure_ccw(poly_ccw)
+    if len(pts) > max_walls:
+        raise ValueError(
+            f"Roof perimeter has {len(pts)} edges, exceeding {max_walls} parapet segments; "
+            "simplify roof_polygon vertices or omit parapet_height_m"
+        )
+    y_min = min(p[1] for p in pts)
+    slope = math.tan(math.radians(roof_tilt_deg)) if roof_tilt_deg > 0 else 0.0
+    walls: list[dict[str, Any]] = []
+    for idx in range(len(pts)):
+        x1, y1 = pts[idx]
+        x2, y2 = pts[(idx + 1) % len(pts)]
+        if math.hypot(x2 - x1, y2 - y1) <= 0.05:
+            continue
+        z1 = round(eave_height_m + (y1 - y_min) * slope, 6)
+        z2 = round(eave_height_m + (y2 - y_min) * slope, 6)
+        walls.append({
+            "kind": "wall",
+            "name": f"RoofParapet_{len(walls) + 1:02d}",
+            "start_m": [round(x1, 6), round(y1, 6), z1],
+            "end_m": [round(x2, 6), round(y2, 6), z2],
+            "height_m": round(float(parapet_height_m), 6),
+            "thickness_m": round(float(thickness_m), 6),
+        })
+    return walls
+
+
+def obstacle_cutout_polygons(
+    obstacles: list[dict[str, Any]],
+    *,
+    roof_z_floor: float,
+    clearance_m: float = 0.2,
+) -> list[list[tuple[float, float]]]:
+    """Extract 2D XY exclusion boxes for obstacles overlapping/above roof surface."""
+    cutouts: list[list[tuple[float, float]]] = []
+    for obs in obstacles:
+        if not isinstance(obs, dict) or str(obs.get("name") or "").startswith("RoofParapet_"):
+            continue
+        kind = obs.get("kind")
+        xs: list[float] = []
+        ys: list[float] = []
+        zs: list[float] = []
+        if kind == "building":
+            ox, oy, oz = (float(v) for v in obs["origin_m"])
+            l_m, w_m, h_m = float(obs["length_m"]), float(obs["width_m"]), float(obs["height_m"])
+            rot = float(obs.get("rotation_deg", 0.0))
+            for lx in (0.0, l_m):
+                for ly in (0.0, w_m):
+                    rx, ry = rotate_xy(lx, ly, rot)
+                    xs.append(ox + rx)
+                    ys.append(oy + ry)
+            zs = [oz, oz + h_m]
+        elif kind == "wall":
+            sx, sy, sz = (float(v) for v in obs["start_m"])
+            ex, ey, ez = (float(v) for v in obs["end_m"])
+            t = float(obs.get("thickness_m", 0.2)) * 0.5
+            h_m = float(obs["height_m"])
+            dx, dy = ex - sx, ey - sy
+            length = max(1e-6, math.hypot(dx, dy))
+            nx, ny = -dy / length * t, dx / length * t
+            for px, py in ((sx - nx, sy - ny), (ex - nx, ey - ny), (ex + nx, ey + ny), (sx + nx, sy + ny)):
+                xs.append(px)
+                ys.append(py)
+            zs = [min(sz, ez), max(sz, ez) + h_m]
+        elif kind == "mesh":
+            for v in obs.get("vertices") or ():
+                xs.append(float(v[0]))
+                ys.append(float(v[1]))
+                zs.append(float(v[2]))
+        elif kind == "tree":
+            ox, oy, oz = (float(v) for v in obs["origin_m"])
+            r = max(float(obs.get("crown_diameter_m", 1.0)), float(obs.get("trunk_diameter_m", 0.2))) * 0.5
+            xs = [ox - r, ox + r]
+            ys = [oy - r, oy + r]
+            zs = [oz, oz + float(obs.get("top_height_m", 1.0))]
+        if not xs or not ys or max(zs) < roof_z_floor:
+            continue
+        x0, x1 = min(xs) - clearance_m, max(xs) + clearance_m
+        y0, y1 = min(ys) - clearance_m, max(ys) + clearance_m
+        cutouts.append([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
+    return cutouts
+
+
+def extract_mesh_roof_surface(
+    meshes: list[dict[str, Any]],
+    *,
+    roof_mesh_name: str | None = None,
+) -> dict[str, Any]:
+    """Extract upward planar basis, boundary polygon, tilt, and azimuth from an existing house.meshes surface."""
+    def _tri_normal(verts: list[list[float]], f: list[int]) -> tuple[float, float, float]:
+        a, b, c = verts[f[0]], verts[f[1]], verts[f[2]]
+        ux, uy, uz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+        vx, vy, vz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
+        nx, ny, nz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+        ln = math.hypot(nx, ny, nz)
+        return (nx / ln, ny / ln, nz / ln) if ln > 1e-9 else (0.0, 0.0, 0.0)
+
+    candidates: list[dict[str, Any]] = []
+    for part in meshes:
+        if roof_mesh_name is not None and part["name"] != roof_mesh_name:
+            continue
+        verts, tris = part["vertices"], part["triangles"]
+        up_tris = [(f, n) for f in tris if (n := _tri_normal(verts, f))[2] > 1e-4]
+        if not up_tris:
+            continue
+        ref_n = up_tris[0][1]
+        a0 = verts[up_tris[0][0][0]]
+        coplanar = all(abs(sum(ref_n[k] * (v[k] - a0[k]) for k in range(3))) <= 1e-3 for v in verts)
+        consistent = all(sum(ref_n[k] * n[k] for k in range(3)) >= 1.0 - 1e-3 for _, n in up_tris)
+        if roof_mesh_name is not None and (not coplanar or not consistent):
+            raise ValueError(f"Selected roof_mesh {roof_mesh_name!r} must be a single upward planar surface")
+        if coplanar and consistent:
+            candidates.append({"part": part, "normal": ref_n, "up_tris": [f for f, _ in up_tris]})
+
+    if not candidates:
+        raise ValueError(
+            "Could not locate an upward planar roof_mesh"
+            + (f" named {roof_mesh_name!r}" if roof_mesh_name else " in house.meshes; name roof_mesh explicitly")
+        )
+    if len(candidates) > 1 and roof_mesh_name is None:
+        raise ValueError(
+            "Multiple planar upward house.meshes found ("
+            + ", ".join(c["part"]["name"] for c in candidates)
+            + "); specify auto_layout.roof.roof_mesh explicitly"
+        )
+    chosen = candidates[0]
+    part, verts = chosen["part"], chosen["part"]["vertices"]
+    nx, ny, nz = chosen["normal"]
+    tilt_deg = round(math.degrees(math.acos(max(-1.0, min(1.0, nz)))), 6)
+    if tilt_deg < 1e-4:
+        tilt_deg, u_hat, v_hat, rot_deg = 0.0, (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), 0.0
+    else:
+        ux, uy = -ny, nx
+        uh = math.hypot(ux, uy)
+        u_hat = (ux / uh, uy / uh, 0.0) if uh > 1e-9 else (1.0, 0.0, 0.0)
+        v_hat = (ny * u_hat[2] - nz * u_hat[1], nz * u_hat[0] - nx * u_hat[2], nx * u_hat[1] - ny * u_hat[0])
+        if v_hat[2] < 0:
+            u_hat = (-u_hat[0], -u_hat[1], 0.0)
+            v_hat = (-v_hat[0], -v_hat[1], -v_hat[2])
+        rot_deg = round(math.degrees(math.atan2(nx, -ny)), 6)
+
+    edge_counts: dict[tuple[int, int], int] = {}
+    dir_edges: list[tuple[int, int]] = []
+    for a, b, c in chosen["up_tris"]:
+        for e0, e1 in ((a, b), (b, c), (c, a)):
+            key = (min(e0, e1), max(e0, e1))
+            edge_counts[key] = edge_counts.get(key, 0) + 1
+            dir_edges.append((e0, e1))
+    boundary = [(e0, e1) for e0, e1 in dir_edges if edge_counts[(min(e0, e1), max(e0, e1))] == 1]
+    next_map = {e0: e1 for e0, e1 in boundary}
+    ring: list[int] = []
+    if boundary:
+        cur = boundary[0][0]
+        while cur not in ring and cur in next_map:
+            ring.append(cur)
+            cur = next_map[cur]
+    origin_3d = verts[chosen["up_tris"][0][0]]
+    poly_uv = [
+        (
+            sum((verts[vi][k] - origin_3d[k]) * u_hat[k] for k in range(3)),
+            sum((verts[vi][k] - origin_3d[k]) * v_hat[k] for k in range(3)),
+        )
+        for vi in (ring if len(ring) >= 3 else range(len(verts)))
+    ]
+    return {
+        "mesh_name": part["name"],
+        "origin_3d": origin_3d,
+        "u_hat": u_hat,
+        "v_hat": v_hat,
+        "normal": (nx, ny, nz),
+        "tilt_deg": tilt_deg,
+        "rotation_deg": rot_deg,
+        "polygon_uv": ensure_ccw(poly_uv),
+        "z_floor": min(verts[vi][2] for f in chosen["up_tris"] for vi in f),
+    }
+
+
+def make_support_plane_mesh(
+    name: str,
+    origin: list[float],
+    column_span_m: float,
+    slope_span_m: float,
+    tilt_deg: float,
+    rotation_deg: float = 0.0,
+) -> dict[str, Any]:
+    """Emit a minimal upward-facing 2-triangle planar support mesh flush with a PV table."""
+    tilt_rad = math.radians(tilt_deg)
+    down, drop = slope_span_m * math.cos(tilt_rad), slope_span_m * math.sin(tilt_rad)
+    local = [(0.0, 0.0, 0.0), (column_span_m, 0.0, 0.0), (column_span_m, down, drop), (0.0, down, drop)]
+    verts: list[list[float]] = []
+    for px, py, pz in local:
+        rx, ry = rotate_xy(px, py, rotation_deg) if rotation_deg else (px, py)
+        verts.append([round(origin[0] + rx, 6), round(origin[1] + ry, 6), round(origin[2] + pz, 6)])
+    return {"name": name, "vertices": verts, "triangles": [[0, 1, 2], [0, 2, 3]]}
+
+
+def rotate_obstacles_xy(obstacles: list[dict[str, Any]], cx: float, cy: float, deg: float) -> list[dict[str, Any]]:
+    def _rot_pt(pt: list[float]) -> list[float]:
+        rx, ry = rotate_xy(pt[0] - cx, pt[1] - cy, deg)
+        return [round(cx + rx, 6), round(cy + ry, 6), pt[2]]
+
+    out: list[dict[str, Any]] = []
+    for obs in obstacles:
+        copy_o = dict(obs)
+        k = copy_o.get("kind")
+        if k in ("building", "tree"):
+            copy_o["origin_m"] = _rot_pt(copy_o["origin_m"])
+            copy_o["rotation_deg"] = round(((float(copy_o.get("rotation_deg", 0.0)) + deg + 180.0) % 360.0) - 180.0, 4)
+        elif k == "wall":
+            copy_o["start_m"] = _rot_pt(copy_o["start_m"])
+            copy_o["end_m"] = _rot_pt(copy_o["end_m"])
+        elif k == "mesh":
+            copy_o["vertices"] = [_rot_pt(v) for v in copy_o["vertices"]]
+        out.append(copy_o)
+    return out
