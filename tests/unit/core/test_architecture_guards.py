@@ -28,6 +28,19 @@ def _is_type_checking_if(node: ast.If) -> bool:
     )
 
 
+def _is_main_if(node: ast.If) -> bool:
+    test = node.test
+    if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)):
+        return False
+    left, right = test.left, test.comparators[0]
+    return (
+        isinstance(left, ast.Name)
+        and left.id == "__name__"
+        and isinstance(right, ast.Constant)
+        and right.value == "__main__"
+    )
+
+
 def _resolve_import_from(current_module: str, is_pkg: bool, node: ast.ImportFrom) -> list[str]:
     if node.level == 0:
         base = node.module or ""
@@ -46,30 +59,43 @@ def _resolve_import_from(current_module: str, is_pkg: bool, node: ast.ImportFrom
 
 
 def _collect_imports(path: Path, module: str, *, include_nested: bool = False) -> list[str]:
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
     is_pkg = path.name == "__init__.py"
     imports: list[str] = []
 
     def visit(stmts: list[ast.stmt]) -> None:
         for stmt in stmts:
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 if include_nested:
                     visit(stmt.body)
                 continue
+            if isinstance(stmt, ast.ClassDef):
+                # Class bodies execute eagerly at import time.
+                visit(stmt.body)
+                continue
             if isinstance(stmt, ast.If):
-                if _is_type_checking_if(stmt):
+                if _is_type_checking_if(stmt) or _is_main_if(stmt):
+                    visit(stmt.orelse)
                     continue
                 visit(stmt.body)
                 visit(stmt.orelse)
                 continue
-            if isinstance(stmt, (ast.Try, ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.While)):
+            if isinstance(stmt, ast.Match):
+                for case in stmt.cases:
+                    visit(case.body)
+                continue
+            try_types = (ast.Try, getattr(ast, "TryStar", ast.Try))
+            if isinstance(stmt, try_types):
                 visit(stmt.body)
-                for attr in ("orelse", "finalbody"):
-                    if hasattr(stmt, attr):
-                        visit(getattr(stmt, attr))
-                if isinstance(stmt, ast.Try):
-                    for handler in stmt.handlers:
-                        visit(handler.body)
+                for handler in stmt.handlers:
+                    visit(handler.body)
+                visit(stmt.orelse)
+                visit(stmt.finalbody)
+                continue
+            if isinstance(stmt, (ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.While)):
+                visit(stmt.body)
+                if hasattr(stmt, "orelse"):
+                    visit(stmt.orelse)
                 continue
             if isinstance(stmt, ast.Import):
                 imports.extend(alias.name for alias in stmt.names)
@@ -124,7 +150,7 @@ class ArchitectureGuardTests(unittest.TestCase):
         graph: dict[str, set[str]] = {mod: set() for mod in modules}
         for mod, path in modules.items():
             for imp in _collect_imports(path, mod, include_nested=False):
-                if imp in modules and imp != mod:
+                if imp in modules:
                     graph[mod].add(imp)
                 # Importing a submodule implicitly loads its parent package first.
                 parts = imp.split(".")
@@ -169,7 +195,8 @@ class ArchitectureGuardTests(unittest.TestCase):
     def test_source_files_within_line_budget(self):
         over = []
         for path in sorted(SRC_ROOT.rglob("*.py")):
-            count = len(path.read_text(encoding="utf-8").splitlines())
+            text = path.read_text(encoding="utf-8-sig")
+            count = 0 if not text else len(text.rstrip("\n").split("\n"))
             if count > MAX_FILE_LINES:
                 over.append((str(path.relative_to(ROOT)), count))
         self.assertEqual(over, [], f"Files exceeding {MAX_FILE_LINES} lines: {over}")

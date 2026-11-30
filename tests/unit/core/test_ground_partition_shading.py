@@ -730,9 +730,9 @@ class GroundPartitionShadingTests(unittest.TestCase):
             return out
 
         counts = asyncio.run(_counts())
-        self.assertEqual(counts, {None: 49, "all": 76, "admin": 4, "expert": 23})
+        self.assertEqual(counts, {None: 39, "all": 76, "admin": 4, "expert": 33})
         self.assertEqual(len(TOOL_GROUPS["Admin & Diagnostics"]), 4)
-        self.assertEqual(len(TOOL_GROUPS["Expert & Low-Level"]), 23)
+        self.assertEqual(len(TOOL_GROUPS["Expert & Low-Level"]), 33)
 
 
 if __name__ == "__main__":

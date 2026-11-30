@@ -946,7 +946,7 @@ class SpecialLoadsAndOutagesTests(unittest.TestCase):
         from unittest.mock import patch
         from pvsyst_auto.api import context as api_context
         from pvsyst_auto.api.schemas import GridAvailabilityProfile, GridStorageUpdates
-        from pvsyst_auto.api.simulation import pvsyst_create_grid_storage_variant
+        from pvsyst_auto.api.storage import pvsyst_create_grid_storage_variant
         with tempfile.TemporaryDirectory() as td:
             ws = Path(td) / "ws"
             (ws / "Projects").mkdir(parents=True)

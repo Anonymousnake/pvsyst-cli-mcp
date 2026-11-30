@@ -78,7 +78,7 @@ class InteractiveReportTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             generate_report(workspace=self.root, title="Dup", output_name="suzhou_compare.html", scenarios=[{"label": "A", "csv_name": csv_pv.name}])
         # MCP tool roundtrip in English
-        import pvsyst_auto.api.simulation as api_eng
+        import pvsyst_auto.api.engineering as api_eng
         from pvsyst_auto.api.schemas import ReportScenarioInput
         fake_cli = self.root / "PVsystCLI.exe"
         fake_cli.write_bytes(b"stub")
@@ -298,7 +298,7 @@ class InteractiveReportTests(unittest.TestCase):
             html_text = Path(done["report"]["report_path"]).read_text(encoding="utf-8")
             self.assertIn(expected_npv, html_text)
 
-            import pvsyst_auto.api.simulation as api_sim
+            import pvsyst_auto.api.engineering as api_sim
             from pvsyst_auto.api.schemas import (
                 EconomicsFinancialConfig, EconomicsTariffConfig, ReportScenarioInput,
             )

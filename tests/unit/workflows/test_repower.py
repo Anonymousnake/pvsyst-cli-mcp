@@ -7,7 +7,7 @@ import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from pvsyst_auto.api.simulation import EngineeringChanges, EngineeringRevisionRequest
+from pvsyst_auto.api.engineering import EngineeringChanges, EngineeringRevisionRequest
 from pvsyst_auto.components.single_diode import synthesize_ond_from_datasheet, synthesize_pan_from_datasheet
 from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.project.synthesize import synthesize_project_and_variant

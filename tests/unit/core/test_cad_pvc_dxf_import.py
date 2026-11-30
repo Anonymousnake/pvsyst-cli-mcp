@@ -228,7 +228,7 @@ class CadPvcDxfImportTests(unittest.TestCase):
         self.assertIn("pvsyst_cli_mcp-0.12.0-py3-none-any.whl", guide)
         all_tools = {name for grp in TOOL_GROUPS.values() for name in grp}
         default_tools = all_tools - set(TOOL_GROUPS["Admin & Diagnostics"]) - set(TOOL_GROUPS["Expert & Low-Level"])
-        self.assertEqual(len(default_tools), 49)
+        self.assertEqual(len(default_tools), 39)
         self.assertEqual(len(all_tools), 76)
         for py in (root / "src" / "pvsyst_auto").rglob("*.py"):
             self.assertLessEqual(len(py.read_text(encoding="utf-8").splitlines()), 900, f"{py} exceeds 900 lines")

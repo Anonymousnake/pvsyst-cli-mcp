@@ -13,7 +13,7 @@ from unittest.mock import patch
 from pydantic import ValidationError
 
 from pvsyst_auto.api.schemas import GroundLayoutRequest, ReportScenarioInput
-import pvsyst_auto.api.simulation as api_sim
+import pvsyst_auto.api.engineering as api_sim
 from pvsyst_auto.components.editor import objects
 from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.project.variants import VariantStore

@@ -46,7 +46,7 @@ class Tracker3DPolygonTests(unittest.TestCase):
     def test_tool_budget_preserved(self) -> None:
         all_tools = {name for group in TOOL_GROUPS.values() for name in group}
         default_tools = all_tools - set(TOOL_GROUPS["Admin & Diagnostics"]) - set(TOOL_GROUPS["Expert & Low-Level"])
-        self.assertEqual(len(default_tools), 49)
+        self.assertEqual(len(default_tools), 39)
         self.assertEqual(len(all_tools), 76)
 
     def test_tracker_partition_consistency_and_whole_string_contract(self) -> None:

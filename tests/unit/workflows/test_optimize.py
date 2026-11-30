@@ -660,7 +660,7 @@ class FeasibilityStudyTests(unittest.TestCase):
         self.assertIsNotNone(res["executive_summary"]["npv"])
         self.assertIsNotNone(res["executive_summary"]["recommended_bess"])
         # Verify MCP tool boundary accepts strict FeasibilityStudyRequest
-        import pvsyst_auto.api.simulation as api_eng
+        import pvsyst_auto.api.engineering as api_eng
         from pvsyst_auto.api.schemas import FeasibilityStudyRequest
         spec2 = self._sample_spec()
         spec2["report"]["output_name"] = "suzhou_feasibility_mcp.html"
@@ -687,13 +687,13 @@ class FeasibilityStudyTests(unittest.TestCase):
         prev_none = run_feasibility_study(self.cli, self.store, spec=spec_none, dry_run=True)
         self.assertEqual(prev_none["status"], "ready")
     def test_design_review_status_propagates_to_public_study(self) -> None:
-        from pvsyst_auto.api.simulation import pvsyst_run_feasibility_study
+        from pvsyst_auto.api.engineering import pvsyst_run_feasibility_study
         from pvsyst_auto.api.schemas import FeasibilityStudyRequest
         request = FeasibilityStudyRequest.model_validate({
             "study_name": "Review", "design": {"scope": "fixed_unshaded_grid", "new_project": "Plant.PRJ", "target_dc_kw": 100, "year": 2024}})
         simulation = {"status": "needs_review", "artifacts": {"simulate": {"csv": str(self.base_csv)}}, "metrics": {"nominal_dc_power_kw": 100}}
-        with patch("pvsyst_auto.api.simulation.cli", return_value=self.cli), \
-             patch("pvsyst_auto.api.simulation.variant_store", return_value=self.store), \
+        with patch("pvsyst_auto.api.engineering.cli", return_value=self.cli), \
+             patch("pvsyst_auto.api.engineering.variant_store", return_value=self.store), \
              patch("pvsyst_auto.workflows.optimize.simulate_design", return_value=simulation), \
              patch("pvsyst_auto.workflows.optimize.diagnose_simulation_csv", return_value={"status": "ok", "needs_review": False}):
             result = pvsyst_run_feasibility_study(spec=request, dry_run=False, confirm=True)

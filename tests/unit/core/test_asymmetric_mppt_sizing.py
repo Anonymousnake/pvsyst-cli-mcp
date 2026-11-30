@@ -48,7 +48,7 @@ class AsymmetricMpptSizingTests(unittest.TestCase):
         self.assertGreaterEqual(ver_tuple, (0, 9, 0))
         all_tools = {name for group in TOOL_GROUPS.values() for name in group}
         default_tools = all_tools - set(TOOL_GROUPS["Admin & Diagnostics"]) - set(TOOL_GROUPS["Expert & Low-Level"])
-        self.assertEqual(len(default_tools), 49)
+        self.assertEqual(len(default_tools), 39)
         self.assertEqual(len(all_tools), 76)
 
     def test_uniform_first_when_uniform_fits_tolerance(self) -> None:

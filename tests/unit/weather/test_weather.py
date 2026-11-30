@@ -18,13 +18,13 @@ from unittest.mock import MagicMock, patch
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfoNotFoundError
 from mcp.server.mcpserver.exceptions import ToolError
-import pvsyst_auto.api.simulation as api_weather
+import pvsyst_auto.api.weather as api_weather
 import pvsyst_auto.project.paths as fileio_module
 import pvsyst_auto.weather.acquisition as acquisition
 import pvsyst_auto.weather.preparation as pvsyst_weather
 import pvsyst_auto.weather.preparation as preparation
 from pvsyst_auto.api import context as server
-from pvsyst_auto.api.simulation import pvsyst_create_site
+from pvsyst_auto.api.weather import pvsyst_create_site
 from pvsyst_auto.native.cli import PVsystCLI, PVsystError, build_monthly_weather_csv, build_sfi, summarize_results
 from pvsyst_auto.results import annual_summary
 from pvsyst_auto.weather.acquisition import WeatherAcquisitionError, download_weather, search_locations

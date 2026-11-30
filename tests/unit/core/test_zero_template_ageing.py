@@ -63,7 +63,7 @@ class ZeroTemplateAgeingTests(unittest.TestCase):
     def test_tool_budget_preserved(self) -> None:
         all_tools = {name for group in TOOL_GROUPS.values() for name in group}
         default_tools = all_tools - set(TOOL_GROUPS["Admin & Diagnostics"]) - set(TOOL_GROUPS["Expert & Low-Level"])
-        self.assertEqual(len(default_tools), 49)
+        self.assertEqual(len(default_tools), 39)
         self.assertEqual(len(all_tools), 76)
 
     def test_zero_template_mount_toggle_update_and_multi_subarray_support(self) -> None:
