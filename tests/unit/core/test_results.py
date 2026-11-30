@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 from pvsyst_auto.api import context as server
-import pvsyst_auto.api.simulation as api_results
+import pvsyst_auto.api.results as api_results
 from pvsyst_auto.engineering import comparison as eng_comparison
 import pvsyst_auto.results as results
 from pvsyst_auto.native.cli import PVsystCLI, summarize_results

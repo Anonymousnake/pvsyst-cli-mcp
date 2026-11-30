@@ -34,28 +34,23 @@ TOOL_GROUPS = {
         "pvsyst_license_sync", "pvsyst_export_logs",
     ),
     "Projects & Variants": (
-        "pvsyst_list_projects", "pvsyst_inspect_project", "pvsyst_prepare_design_project",
+        "pvsyst_list_projects", "pvsyst_inspect_project",
         "pvsyst_clone_variant", "pvsyst_get_variant_parameters", "pvsyst_update_variant_parameters",
-        "pvsyst_create_tracking_variant", "pvsyst_create_shed_geometry_variant",
-        "pvsyst_create_ac_cabling_variant", "pvsyst_create_dc_cabling_variant",
-        "pvsyst_configure_transformers", "pvsyst_convert_orientation",
     ),
     "Components": (
         "pvsyst_list_components", "pvsyst_get_component",
         "pvsyst_create_component", "pvsyst_update_component", "pvsyst_build_sourced_component",
     ),
     "Sites & Weather": (
-        "pvsyst_resolve_location", "pvsyst_acquire_weather",
-        "pvsyst_prepare_weather", "pvsyst_review_weather",
+        "pvsyst_resolve_location", "pvsyst_acquire_weather", "pvsyst_prepare_weather",
     ),
     "Loads & Storage": (
         "pvsyst_prepare_load_profile", "pvsyst_create_native_load_variant",
-        "pvsyst_create_grid_storage_variant", "pvsyst_create_grid_storage_system",
-        "pvsyst_plan_tou_storage_schedule",
+        "pvsyst_create_grid_storage_system", "pvsyst_plan_tou_storage_schedule",
     ),
     "Simulation": (
         "pvsyst_build_sfi", "pvsyst_run_simulation", "pvsyst_run_batch_sweep",
-        "pvsyst_simulate_design", "pvsyst_prepare_sourced_design", "pvsyst_run_house_task",
+        "pvsyst_simulate_design", "pvsyst_run_house_task",
         "pvsyst_optimize_variant", "pvsyst_optimize_bess_sizing",
     ),
     "Results": ("pvsyst_read_results", "pvsyst_read_rows", "pvsyst_read_batch_results", "pvsyst_diagnose_results"),
@@ -71,11 +66,16 @@ TOOL_GROUPS = {
         "pvsyst_update_project_sources", "pvsyst_get_variant_components",
         "pvsyst_update_variant_components", "pvsyst_validate_variant_structure",
         "pvsyst_clone_subarray", "pvsyst_remove_subarray", "pvsyst_review_project_inputs",
+        "pvsyst_prepare_design_project", "pvsyst_create_tracking_variant",
+        "pvsyst_create_shed_geometry_variant", "pvsyst_create_ac_cabling_variant",
+        "pvsyst_create_dc_cabling_variant", "pvsyst_configure_transformers",
+        "pvsyst_convert_orientation",
         "pvsyst_create_house_pv_scene", "pvsyst_read_house_pv_scene", "pvsyst_import_house_pv_scene",
         "pvsyst_validate_component", "pvsyst_compare_components", "pvsyst_project_components",
         "pvsyst_inspect_weather_csv", "pvsyst_build_monthly_weather",
-        "pvsyst_create_site", "pvsyst_convert_meteo",
-        "pvsyst_run_sourced_house_task",
+        "pvsyst_create_site", "pvsyst_convert_meteo", "pvsyst_review_weather",
+        "pvsyst_create_grid_storage_variant",
+        "pvsyst_prepare_sourced_design", "pvsyst_run_sourced_house_task",
         "pvsyst_prepare_block_project", "pvsyst_review_engineering_brief",
     ),
 }
@@ -104,16 +104,13 @@ DEFAULT_TOOL_GROUPS = (
 )
 GROUP_IMPORT_MODULES = {
     "setup": ("projects",), "admin": ("projects",), "projects": ("projects",), "components": ("projects",),
-    "weather": ("simulation",), "storage": ("simulation",), "results": ("simulation",),
-    "simulation": ("simulation",), "engineering": ("simulation",),
-    "expert": ("projects", "simulation"),
+    "weather": ("weather",), "storage": ("storage",), "results": ("results",),
+    "simulation": ("simulation",), "engineering": ("engineering",),
+    "expert": ("projects", "simulation", "weather", "storage", "engineering"),
 }
 
 _EXPERT_DIRECT_WRITERS = ("pvsyst_create_site", "pvsyst_build_monthly_weather", "pvsyst_convert_meteo")
-_OPT_IN_TOOLS = frozenset({
-    "pvsyst_license_activate", "pvsyst_license_deactivate", "pvsyst_license_sync", "pvsyst_export_logs",
-    *_EXPERT_DIRECT_WRITERS,
-})
+_OPT_IN_TOOLS = frozenset(TOOL_GROUPS["Admin & Diagnostics"] + TOOL_GROUPS["Expert & Low-Level"])
 
 
 def resolve_tool_groups(requested: str | None) -> tuple[str, ...]:
@@ -284,7 +281,7 @@ WORKFLOW_GUIDE_MD = """# PVsyst CLI MCP — Agent Workflow Playbook
 1. `pvsyst_project_handoff(project=..., variant=...)` to inspect equipment, counts, weather, load, and storage
 2. Load (skip for `peak_shaving`): `pvsyst_create_native_load_variant` (`constant` / `monthly` / `daily` / `household` / `probability`) or `pvsyst_prepare_load_profile` (hourly CSV in `UserData`; required for `self_consumption` and `weak_grid`)
 3. Storage: `pvsyst_create_grid_storage_system` (`self_consumption` / `weak_grid` require `load_manifest_name`; `peak_shaving` requires a source variant without `pvLoad` and must omit `load_manifest_name`; `power_shift` accepts either; `weak_grid` also supports deterministic `mode="generated"` outage schedules)
-4. MV/HV Transformers & Orientation: `pvsyst_configure_transformers` (MV-only, parallel MV, or cascaded MV+HV + cables + night disconnect) and `pvsyst_convert_orientation` (`fixed`/`seasonal`/`sheds`/`tracker_ns`/`tracker_2axis`/`dome`)
+4. Revisions, MV/HV Transformers & Orientation: `pvsyst_run_engineering_task` (or opt-in `expert` `pvsyst_configure_transformers` / `pvsyst_convert_orientation`)
 5. Simulate & read: `pvsyst_build_sfi(variables="grid_storage" | "transformers" | "stand_alone")` -> `pvsyst_run_simulation` -> `pvsyst_read_results`
 
 ## 4. Stand-Alone Off-Grid PV + BESS + Backup Genset (`pvsyst_simulate_design`)
@@ -679,7 +676,7 @@ def _maybe_autoload_active_tools() -> None:
     if _AUTOLOAD_DONE:
         return
     pkg = __package__ or "pvsyst_auto.api"
-    for mod_name in ("projects", "simulation"):
+    for mod_name in ("projects", "simulation", "weather", "storage", "results", "engineering"):
         mod = sys.modules.get(f"{pkg}.{mod_name}")
         if mod is not None and not getattr(mod, "_TOOLS_READY", False):
             return

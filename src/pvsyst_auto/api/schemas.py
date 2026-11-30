@@ -499,8 +499,9 @@ _PROJECTS_MODELS = (
     "SpectralUpdates", "StringMismatchUpdates", "SystemUnavailabilityUpdates",
     "UnavailabilityPeriod",
 )
-_SIMULATION_MODELS = (
-    "BatchSweepRequest", "EngineeringBlock", "EngineeringChanges",
+_SIMULATION_MODELS = ("BatchSweepRequest",)
+_ENGINEERING_MODELS = (
+    "EngineeringBlock", "EngineeringChanges",
     "EngineeringRevisionRequest", "EngineeringScenario",
     "FeasibilityStudyRequest",
 )
@@ -517,11 +518,12 @@ __all__ = sorted(
     | {k for k, v in list(globals().items()) if not k.startswith("_") and isinstance(v, type) and issubclass(v, _StrictModel)}
     | set(_PROJECTS_MODELS)
     | set(_SIMULATION_MODELS)
+    | set(_ENGINEERING_MODELS)
     | set(_REPOWER_MODELS)
     | set(_DESIGN_MODELS)
 )
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(_PROJECTS_MODELS) | set(_SIMULATION_MODELS) | set(_REPOWER_MODELS) | set(_DESIGN_MODELS))
+    return sorted(set(globals()) | set(_PROJECTS_MODELS) | set(_SIMULATION_MODELS) | set(_ENGINEERING_MODELS) | set(_REPOWER_MODELS) | set(_DESIGN_MODELS))
 def __getattr__(name: str):
     if name in _PROJECTS_MODELS:
         from . import projects
@@ -529,6 +531,9 @@ def __getattr__(name: str):
     if name in _SIMULATION_MODELS:
         from . import simulation
         return getattr(simulation, name)
+    if name in _ENGINEERING_MODELS:
+        from . import engineering
+        return getattr(engineering, name)
     if name in _REPOWER_MODELS:
         from . import schemas_repower
         return getattr(schemas_repower, name)

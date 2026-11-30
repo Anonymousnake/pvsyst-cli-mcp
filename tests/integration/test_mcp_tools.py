@@ -324,7 +324,7 @@ class McpToolIntegrationTests(unittest.IsolatedAsyncioTestCase):
             write_utf8_crlf(root / "ComposPV/PVmodules/Lab440.PAN", UTILITY_PAN)
             write_utf8_crlf(root / "ComposPV/Inverters/Lab50.OND", UTILITY_OND)
 
-            async with mcp_session(root, cli_exe) as session:
+            async with mcp_session(root, cli_exe, tool_groups="all") as session:
                 # 1) Build bifacial SFI via default tool set
                 err, sfi = decode_reply(await session.call_tool("pvsyst_build_sfi", {
                     "filename": "bifi_mcp.sfi", "variables": "bifacial",

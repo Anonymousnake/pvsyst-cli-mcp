@@ -77,14 +77,14 @@ class PackageEntrypointTests(unittest.TestCase):
                     })
                     tools = (await session.list_tools()).tools
                     names = {tool.name for tool in tools}
-                    self.assertEqual(len(names), 49)
+                    self.assertEqual(len(names), 39)
                     self.assertTrue({"pvsyst_capabilities", "pvsyst_license_info", "pvsyst_suggest_sizing",
                                      "pvsyst_diagnose_results", "pvsyst_run_batch_sweep",
                                      "pvsyst_project_handoff", "pvsyst_export_engineering_delivery",
                                      "pvsyst_run_engineering_task", "pvsyst_simulate_design",
-                                     "pvsyst_configure_transformers", "pvsyst_convert_orientation",
                                      "pvsyst_run_house_task", "pvsyst_create_native_load_variant"}.issubset(names))
                     self.assertTrue({"pvsyst_license_activate", "pvsyst_prepare_block_project",
+                                     "pvsyst_configure_transformers", "pvsyst_convert_orientation",
                                      "pvsyst_clone_project", "pvsyst_simulate_template"}.isdisjoint(names))
                     reply = await session.call_tool("pvsyst_run_engineering_task", {
                         "spec": {
@@ -161,9 +161,10 @@ class PackageEntrypointTests(unittest.TestCase):
         env = dict(os.environ, PYTHONPATH=str(REPO / "src"), PYTHONDONTWRITEBYTECODE="1")
         env.pop("PVSYST_TOOL_GROUPS", None)
         checks = (
-            "import pvsyst_auto.api.projects, pvsyst_auto.api.context as c; assert len(c._strict_arguments) == 49, len(c._strict_arguments)",
-            "import pvsyst_auto.api.simulation, pvsyst_auto.api.context as c; assert len(c._strict_arguments) == 49, len(c._strict_arguments)",
-            "import pvsyst_auto.api.schemas as s, pvsyst_auto.api.context as c; assert 'PVTableLayout' in dir(s) and 'EngineeringChanges' in dir(s); ns = {}; exec('from pvsyst_auto.api.schemas import *', ns); assert 'PVTableLayout' in ns and 'EngineeringChanges' in ns and len(c._strict_arguments) == 49",
+            "import pvsyst_auto.api.projects, pvsyst_auto.api.context as c; assert len(c._strict_arguments) == 39, len(c._strict_arguments)",
+            "import pvsyst_auto.api.simulation, pvsyst_auto.api.context as c; assert len(c._strict_arguments) == 39, len(c._strict_arguments)",
+            "import pvsyst_auto.api.engineering, pvsyst_auto.api.weather, pvsyst_auto.api.context as c; assert len(c._strict_arguments) == 39, len(c._strict_arguments)",
+            "import pvsyst_auto.api.schemas as s, pvsyst_auto.api.context as c; assert 'PVTableLayout' in dir(s) and 'EngineeringChanges' in dir(s); ns = {}; exec('from pvsyst_auto.api.schemas import *', ns); assert 'PVTableLayout' in ns and 'EngineeringChanges' in ns and len(c._strict_arguments) == 39",
             "import runpy; from unittest.mock import patch; from mcp.server.mcpserver import MCPServer\nwith patch.object(MCPServer, 'run') as r:\n    runpy.run_module('pvsyst_auto.api.context', run_name='__main__')\nassert r.call_count == 1",
         )
         for code in checks:
@@ -266,22 +267,24 @@ class ToolGroupsTests(unittest.TestCase):
             admin_only = await capture_session("admin")
             default_names = {item["name"] for item in default_tools}
             full_names = {item["name"] for item in full}
-            self.assertEqual(len(default_names), 49)
+            self.assertEqual(len(default_names), 39)
             self.assertEqual(len(full_names), 76)
             self.assertTrue({"pvsyst_license_info", "pvsyst_suggest_sizing", "pvsyst_diagnose_results",
                              "pvsyst_run_batch_sweep", "pvsyst_evaluate_economics",
                              "pvsyst_optimize_variant", "pvsyst_generate_report",
                              "pvsyst_plan_tou_storage_schedule", "pvsyst_optimize_bess_sizing",
                              "pvsyst_run_feasibility_study", "pvsyst_compare_design_options",
-                             "pvsyst_configure_transformers", "pvsyst_convert_orientation",
                              "pvsyst_project_handoff",
                              "pvsyst_export_engineering_delivery"}.issubset(default_names))
-            self.assertTrue({"pvsyst_license_activate", "pvsyst_prepare_block_project"}.isdisjoint(default_names))
-            self.assertTrue({"pvsyst_license_activate", "pvsyst_prepare_block_project"}.issubset(full_names))
+            self.assertTrue({"pvsyst_license_activate", "pvsyst_prepare_block_project",
+                             "pvsyst_configure_transformers", "pvsyst_convert_orientation",
+                             "pvsyst_prepare_design_project", "pvsyst_create_grid_storage_variant"}.isdisjoint(default_names))
+            self.assertTrue({"pvsyst_license_activate", "pvsyst_prepare_block_project",
+                             "pvsyst_configure_transformers", "pvsyst_convert_orientation"}.issubset(full_names))
             self.assertEqual({item["name"] for item in admin_only},
                              {"pvsyst_license_activate", "pvsyst_license_deactivate",
                               "pvsyst_license_sync", "pvsyst_export_logs"})
-            self.assertEqual(len(expert_only), 23)
+            self.assertEqual(len(expert_only), 33)
             self.assertEqual(default_names | {i["name"] for i in expert_only} | {i["name"] for i in admin_only}, full_names)
             expected = [item for item in full if item["description"].split("]", 1)[0][1:]
                         in {"Setup & License", "Engineering", "Results"}]
