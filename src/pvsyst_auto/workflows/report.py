@@ -366,6 +366,7 @@ def generate_report(
     layout_preview: dict[StrictStr, Any] | None = None, include_3d_layout: bool = False,
     language: str = "zh", plotlyjs: str = "cdn", thresholds: dict[str, float] | None = None,
     rank_by: str = "npv", overwrite: bool = False, dry_run: bool = False,
+    excel_output_name: str | None = None,
 ) -> dict[str, Any]:
     """Generate an interactive Plotly HTML engineering report under workspace/Results."""
     if language not in ("zh", "en"):
@@ -385,6 +386,14 @@ def generate_report(
     out_path = workspace_file(workspace, "Results", safe_out, ".html") if workspace is not None else Path(output_name)
     if out_path.exists() and not overwrite:
         raise FileExistsError(f"Report already exists: {out_path.name}; choose a new output_name or set overwrite=true")
+    excel_path: Path | None = None
+    if excel_output_name is not None:
+        if not isinstance(excel_output_name, str) or not excel_output_name.strip():
+            raise ValueError("excel_output_name must be a non-empty string when provided")
+        safe_excel = safe_filename(excel_output_name, ".xlsx")
+        excel_path = workspace_file(workspace, "Results", safe_excel, ".xlsx") if workspace is not None else Path(excel_output_name)
+        if excel_path.exists() and not overwrite:
+            raise FileExistsError(f"Excel report already exists: {excel_path.name}; choose a new excel_output_name or set overwrite=true")
 
     import plotly.graph_objects as go
     from plotly.subplots import make_subplots
@@ -517,10 +526,12 @@ def generate_report(
     if dry_run:
         return {
             "status": "ready", "dry_run": True, "report_path": str(out_path),
+            "excel_report_path": str(excel_path) if excel_path is not None else None,
             "scenario_count": len(parsed_scenarios), "language": language, "plotlyjs": plotlyjs,
             "has_economics": econ_result is not None, "has_batch_sweep": fig_batch is not None,
             "has_p50_p90": bool(p50_entries),
             "has_layout_2d": fig_layout_2d is not None, "has_layout_3d": fig_layout_3d is not None,
+            "has_excel_report": excel_path is not None,
         }
 
     js_first, js_used = (True if plotlyjs == "embed" else "cdn"), False
@@ -807,12 +818,23 @@ def generate_report(
 """
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(doc, encoding="utf-8")
-    return {
+    excel_meta: dict[str, Any] = {}
+    if excel_path is not None:
+        from pvsyst_auto.workflows.excel_report import generate_excel_workbook
+        excel_meta = generate_excel_workbook(
+            output_path=excel_path, title=title, language=language,
+            parsed_scenarios=parsed_scenarios, primary=primary,
+            econ_result=econ_result, financial=financial, bess_optimization=bess_optimization,
+        )
+    out_res = {
         "status": "generated", "dry_run": False, "report_path": str(out_path),
         "report_name": out_path.name, "bytes": out_path.stat().st_size, "language": language,
         "plotlyjs": plotlyjs, "scenario_count": len(parsed_scenarios), "chart_count": len(chart_sections),
         "has_economics": econ_result is not None, "has_batch_sweep": fig_batch is not None,
         "has_p50_p90": fig_p50 is not None,
         "has_layout_2d": fig_layout_2d is not None, "has_layout_3d": fig_layout_3d is not None,
+        "has_excel_report": excel_path is not None,
         "best_scenario": best_label,
     }
+    out_res.update(excel_meta)
+    return out_res

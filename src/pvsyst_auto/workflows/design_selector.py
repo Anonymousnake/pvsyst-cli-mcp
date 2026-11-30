@@ -871,6 +871,7 @@ def compare_design_options(
                         rank_by=rank_by,
                         overwrite=bool(rep.get("overwrite", False)),
                         dry_run=False,
+                        excel_output_name=rep.get("excel_output_name"),
                     )
                 except (ValueError, FileExistsError, FileNotFoundError, OSError, KeyError, TypeError) as rep_exc:
                     report_failed = True
