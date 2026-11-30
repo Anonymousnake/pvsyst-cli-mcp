@@ -164,6 +164,22 @@ class PackageEntrypointTests(unittest.TestCase):
             "import pvsyst_auto.api.projects, pvsyst_auto.api.context as c; assert len(c._strict_arguments) == 39, len(c._strict_arguments)",
             "import pvsyst_auto.api.simulation, pvsyst_auto.api.context as c; assert len(c._strict_arguments) == 39, len(c._strict_arguments)",
             "import pvsyst_auto.api.engineering, pvsyst_auto.api.weather, pvsyst_auto.api.context as c; assert len(c._strict_arguments) == 39, len(c._strict_arguments)",
+            "import pvsyst_auto.api.simulation as s; assert all(hasattr(s, n) for n in ('GridStorageDesign', 'DesignOptionsRequest', 'EngineeringBriefRequest', 'pvsyst_read_results')); ns = {}; exec('from pvsyst_auto.api.simulation import *', ns); assert 'EngineeringChanges' in ns and 'pvsyst_prepare_weather' in ns",
+            "import threading, importlib\n"
+            "b = threading.Barrier(2)\n"
+            "errs = []\n"
+            "def run(name):\n"
+            "    try:\n"
+            "        b.wait()\n"
+            "        importlib.import_module(name)\n"
+            "    except BaseException as exc:\n"
+            "        errs.append(exc)\n"
+            "t1 = threading.Thread(target=run, args=('pvsyst_auto.api.context',))\n"
+            "t2 = threading.Thread(target=run, args=('pvsyst_auto.api.weather',))\n"
+            "t1.start(); t2.start(); t1.join(); t2.join()\n"
+            "import pvsyst_auto.api.context as c\n"
+            "assert not errs, errs\n"
+            "assert len(c._strict_arguments) == 39, len(c._strict_arguments)",
             "import pvsyst_auto.api.schemas as s, pvsyst_auto.api.context as c; assert 'PVTableLayout' in dir(s) and 'EngineeringChanges' in dir(s); ns = {}; exec('from pvsyst_auto.api.schemas import *', ns); assert 'PVTableLayout' in ns and 'EngineeringChanges' in ns and len(c._strict_arguments) == 39",
             "import runpy; from unittest.mock import patch; from mcp.server.mcpserver import MCPServer\nwith patch.object(MCPServer, 'run') as r:\n    runpy.run_module('pvsyst_auto.api.context', run_name='__main__')\nassert r.call_count == 1",
         )
