@@ -117,6 +117,7 @@ $env:PVSYST_WORKSPACE = 'C:\path\to\PVsyst8.1_Data'
 - `"PVSYST_TOOL_GROUPS": "setup,engineering,results"`：只加载这三组的 15 个工具。
 
 合法的组名（区分大小写）：`setup`、`projects`、`components`、`weather`、`storage`、`simulation`、`results`、`engineering`、`admin`、`expert`（或单独传入 `all`）。传了空项、重复项或拼错的组名会在启动时直接报错退出，免得静默漏挂工具。
+- 可选环境变量 `"PVSYST_STATE_DIR": "C:/path/to/pvsyst-mcp-state"`：设置后将 `.mcp-component-index.json`、组件备份及变体备份隔离存储到工作区外按路径哈希命名的独立目录（不设时默认保持写入工作区内，完全向后兼容）。
 
 ## 状态字段说明
 

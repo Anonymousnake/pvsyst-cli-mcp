@@ -116,6 +116,7 @@ By default (when `PVSYST_TOOL_GROUPS` is unset), the server exposes only the **3
 - `"PVSYST_TOOL_GROUPS": "setup,projects,components,weather,storage,simulation,results,engineering,expert"` keeps the defaults and adds `expert` (72 tools).
 - `"PVSYST_TOOL_GROUPS": "setup,engineering,results"` exposes only those 15 tools.
 - Valid group keys (case-sensitive): `setup`, `projects`, `components`, `weather`, `storage`, `simulation`, `results`, `engineering`, `admin`, `expert` (or `all`). Unknown, empty, or duplicate group names raise an error at startup so typos fail fast.
+- Optional `"PVSYST_STATE_DIR": "C:/path/to/pvsyst-mcp-state"` redirects internal `.mcp-component-index.json`, component backups, and variant backups into a per-workspace hashed folder outside `PVSYST_WORKSPACE` (when unset, hidden metadata remains inside the workspace for full backward compatibility).
 
 ## Understanding task statuses
 

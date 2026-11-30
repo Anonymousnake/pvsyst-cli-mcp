@@ -26,6 +26,7 @@ from pvsyst_auto.project.paths import workspace_file, write_json
 from pvsyst_auto.project.tracking import WRITABLE as TRACKING_WRITABLE
 from pvsyst_auto.project.variant_updates import ALLOWED_ORIENTATION
 from pvsyst_auto.project.variants import VariantStore
+from pvsyst_auto.workflows._types import RepowerResult
 from pvsyst_auto.results import (
     annual_summary,
     fingerprint,
@@ -621,7 +622,7 @@ def execute_repower_revision(
     objective: str, year: int, nominal_dc_power_kw: float, power_source: str, changes: dict,
     declarations: dict | None = None, report_pages: list[str] | None = None, dry_run: bool = True,
     compare_with_baseline: bool = False, baseline_csv_name: str | None = None, economics: dict | None = None,
-) -> dict[str, Any]:
+) -> RepowerResult:
     """Preflight, apply, simulate, and optionally A/B compare a brownfield repowering revision."""
     record: dict[str, Any] = {
         "schema_version": 1, "operation": "engineering_revision", "scope": "brownfield_repowering",
