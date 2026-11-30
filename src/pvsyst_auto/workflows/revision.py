@@ -25,6 +25,7 @@ from pvsyst_auto.weather.preparation import inspect_met_calendar
 from pvsyst_auto.workflows.repower import (
     BROWNFIELD_CHANGE_KEYS,
     build_baseline_comparison,
+    check_baseline_csv_binding,
     execute_repower_revision,
     should_use_repower_pipeline,
 )
@@ -211,14 +212,12 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
                 raise ValueError("Declare a positive finite nominal DC power in kWp")
             if type(compare_with_baseline) is not bool:
                 raise ValueError("compare_with_baseline must be a strict boolean")
+            if economics is not None and not compare_with_baseline:
+                raise ValueError("economics requires compare_with_baseline=True")
             allowed_changes = {"tilt", "azimuth", "losses", "tracking", "storage", *BROWNFIELD_CHANGE_KEYS}
             if not isinstance(changes, dict) or set(changes) - allowed_changes:
                 raise ValueError("Use supported explicit orientation, loss, tracking, storage, or brownfield repower changes")
             if report_pages is not None: validate_report_pages(report_pages)
-            if baseline_csv_name:
-                safe_filename(baseline_csv_name, ".csv")
-                if not workspace_file(store.workspace, "Results", baseline_csv_name, ".csv").is_file():
-                    raise FileNotFoundError(f"Baseline CSV not found in Results: {baseline_csv_name}")
             original = store.inspect_project(source_project)
             if source_variant not in original["variants"]: raise ValueError("Source variant is missing")
             if new_variant in original["variants"]: raise ValueError("Choose a new variant absent from the source project")
@@ -234,6 +233,8 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
             _, lines = store._text(data)
             blocks = objects("".join(lines))
             storage_mode = any(block.object_type == "pvGridStorage" for block in blocks)
+            if storage_mode and compare_with_baseline:
+                raise ValueError("compare_with_baseline is not supported for pvGridStorage revisions")
             if not storage_mode and (any(block.object_type == "pvLoad" for block in blocks)
                                      or load_manifest_name or availability is not None or "storage" in changes):
                 raise ValueError("Load/profile declarations require an existing native AC storage system")
@@ -348,6 +349,22 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
             if license_state.get("status") == "TRIAL" and license_state.get("remaining_executions") == 0:
                 raise ValueError("PVsystCLI reports no remaining trial executions")
             version = cli.version()
+            if baseline_csv_name:
+                b_check = check_baseline_csv_binding(
+                    store, baseline_csv_name,
+                    source_project=source_project, source_variant=source_variant,
+                    site_name=assets["site"]["name"], meteo_name=assets["meteo"]["name"],
+                )
+                if b_check["warning"]:
+                    record["warnings"].append(b_check["warning"])
+            elif compare_with_baseline and not storage_mode:
+                stem = Path(new_project).stem
+                if any(p.exists() for p in (
+                    workspace_file(store.workspace, "Models", f"{stem}_baseline_{year}.SFI", ".SFI"),
+                    workspace_file(store.workspace, "Results", f"{stem}_baseline_{year}.csv", ".csv"),
+                    workspace_file(store.workspace, "Results", f"{stem}_baseline_{year}.pdf", ".pdf"),
+                )):
+                    raise FileExistsError("Baseline comparison artifact already exists; choose a new project name")
             if tracking_mode and version not in CLI_TRACKING_BUILDS:
                 raise ValueError("Tracking revision requires a verified PVsystCLI build: " + ", ".join(CLI_TRACKING_BUILDS))
             record.update(status="ready", source_project=source_project, source_variant=source_variant,
@@ -435,11 +452,19 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
                     revised_metrics={**record["metrics"], "csv_path": str(paths["csv"])},
                     baseline_csv_name=baseline_csv_name, economics=economics, variables=variables,
                 )
+                for w in record["baseline_vs_revised"].get("warnings", []):
+                    if w not in record["warnings"]:
+                        record["warnings"].append(w)
+            unverified_base = (
+                bool(compare_with_baseline and not storage_mode)
+                and record.get("baseline_vs_revised", {}).get("source", {}).get("historical_input_binding_verified") is False
+            )
             record.update(stage="completed", native_consumption_verified=True, hourly_rows=count, numeric_columns=headers[1:])
             review = (record["database_references"] or run.get("warnings") or calendar["warnings"]
                       or record["metrics"].get("diagnostic_flags") or record.get("storage_output", {}).get("review_items")
                       or source_handoff.get("review_items")
-                      or source_handoff.get("missing_items"))
+                      or source_handoff.get("missing_items")
+                      or unverified_base)
             record["status"] = "needs_review" if review else "completed"
         except (ValueError, OSError, KeyError, TypeError, PVsystError, subprocess.TimeoutExpired) as exc:
             record.update(status="failed", native_consumption_verified=False, error=cli._redact(str(exc))[-12000:])

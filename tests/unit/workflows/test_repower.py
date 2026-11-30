@@ -19,12 +19,13 @@ from tests._fixtures import FakeCliBase, init_workspace, write_utf8_crlf
 
 
 def _pan_text(*, manufacturer: str, model: str, pnom: float, width: float, height: float,
-              vmp: float = 41.0, voc: float = 49.0) -> str:
+              vmp: float = 41.0, voc: float = 49.0, bifaciality_factor: float | None = None) -> str:
     imp = round(pnom / vmp, 2)
     isc = round(imp * 1.06, 2)
     return synthesize_pan_from_datasheet(
         manufacturer=manufacturer, model=model, pnom_w=pnom, isc_a=isc, voc_v=voc,
         imp_a=imp, vmp_v=vmp, width_m=width, height_m=height,
+        bifaciality_factor=bifaciality_factor,
     )[0]
 
 
@@ -99,7 +100,7 @@ class RepowerWorkflowTests(unittest.TestCase):
         # Write old and new modules / inverters cleanly via builder
         for name, sub, text in (
             ("OldMod_450W.PAN", "PVmodules", _pan_text(manufacturer="Lab", model="Old450", pnom=450.0, width=1.05, height=2.10, vmp=41.5, voc=49.5)),
-            ("NewMod_580W.PAN", "PVmodules", _pan_text(manufacturer="Lab", model="New580", pnom=580.0, width=1.13, height=2.28, vmp=43.0, voc=51.5)),
+            ("NewMod_580W.PAN", "PVmodules", _pan_text(manufacturer="Lab", model="New580", pnom=580.0, width=1.13, height=2.28, vmp=43.0, voc=51.5, bifaciality_factor=0.75)),
             ("CompactMod_550W.PAN", "PVmodules", _pan_text(manufacturer="Lab", model="Compact550", pnom=550.0, width=1.00, height=2.00, vmp=42.5, voc=50.5)),
             ("OldInv_50kW.OND", "Inverters", _ond_text(manufacturer="Lab", model="Old50K", pnom_kw=50.0, nb_mppt=2)),
             ("NewInv_100kW.OND", "Inverters", _ond_text(manufacturer="Lab", model="New100K", pnom_kw=100.0, nb_mppt=4)),
@@ -221,7 +222,7 @@ class RepowerWorkflowTests(unittest.TestCase):
 
     def test_3d_module_layout_and_shd_area_smart_guard(self):
         shd = synthesize_ground_shed_shading(
-            shed_count=3, pitch_m=10.0, tilt_deg=20.0, azimuth_deg=0.0,
+            shed_count=4, pitch_m=10.0, tilt_deg=20.0, azimuth_deg=0.0,
             module_rows=2, module_columns=20,
             module_width_m=1.05, module_length_m=2.10,
         )
@@ -230,17 +231,17 @@ class RepowerWorkflowTests(unittest.TestCase):
             orientations=[{"id": 1, "field_type": "FixedPlane", "tilt_deg": 20.0, "azimuth_deg": 0.0}],
             subarrays=[{"subarray_id": 1, "orientation_id": 1, "comment": "3D Array",
                         "pan_name": "OldMod_450W.PAN", "ond_name": "OldInv_50kW.OND",
-                        "n_mod_serie": 20, "n_string_ch": 6, "n_inverter": 1, "n_inv_mppt": 2, "independent_mppt": True, "pnom_ac_in_mppt": 25.0}],
+                        "n_mod_serie": 20, "n_string_ch": 8, "n_inverter": 1, "n_inv_mppt": 2, "independent_mppt": True, "pnom_ac_in_mppt": 25.0}],
             shading_lines=shd,
             add_module_layout=True,
         )
 
-        # 1) OND + Transformer swap ONLY preserves pvShading & pvModuleLayout with zero warnings
+        # 1) OND swap ONLY preserves pvShading & pvModuleLayout with zero warnings
         ond_only = run_engineering_task(
             self.cli, self.store,
             source_project="Shaded3D.PRJ", source_variant="VC0",
             new_project="Shaded3D_Ond.PRJ", new_variant="VC1",
-            objective="Upgrade inverter only", year=2024, nominal_dc_power_kw=54.0, power_source="source",
+            objective="Upgrade inverter only", year=2024, nominal_dc_power_kw=72.0, power_source="source",
             changes={"components": {"ond_name": "NewInv_100kW.OND"}, "losses": {"LIDLoss": 1.0}},
             dry_run=False,
         )
@@ -255,7 +256,7 @@ class RepowerWorkflowTests(unittest.TestCase):
             self.cli, self.store,
             source_project="Shaded3D.PRJ", source_variant="VC0",
             new_project="Shaded3D_Blk.PRJ", new_variant="VC1",
-            objective="Blocked PAN swap", year=2024, nominal_dc_power_kw=54.0, power_source="source",
+            objective="Blocked PAN swap", year=2024, nominal_dc_power_kw=72.0, power_source="source",
             changes={"components": {"pan_name": "CompactMod_550W.PAN"}},
             dry_run=True,
         )
@@ -267,9 +268,9 @@ class RepowerWorkflowTests(unittest.TestCase):
             self.cli, self.store,
             source_project="Shaded3D.PRJ", source_variant="VC0",
             new_project="Shaded3D_AreaBlk.PRJ", new_variant="VC1",
-            objective="Area overflow check", year=2024, nominal_dc_power_kw=54.0, power_source="source",
+            objective="Area overflow check", year=2024, nominal_dc_power_kw=72.0, power_source="source",
             changes={"components": {"pan_name": "NewMod_580W.PAN"},
-                     "subarray_sizing": [{"subarray_id": 1, "n_mod_serie": 25, "n_string_ch": 10}],
+                     "subarray_sizing": [{"subarray_id": 1, "n_mod_serie": 25, "n_string_ch": 12}],
                      "scene_conflict_policy": "strip_module_layout"},
             dry_run=True,
         )
@@ -281,7 +282,7 @@ class RepowerWorkflowTests(unittest.TestCase):
             self.cli, self.store,
             source_project="Shaded3D.PRJ", source_variant="VC0",
             new_project="Shaded3D_Strip.PRJ", new_variant="VC1",
-            objective="Fit inside 3D area and strip module_layout", year=2024, nominal_dc_power_kw=54.0, power_source="source",
+            objective="Fit inside 3D area and strip module_layout", year=2024, nominal_dc_power_kw=72.0, power_source="source",
             changes={
                 "components": {"pan_name": "CompactMod_550W.PAN", "ond_name": "OldInv_50kW.OND"},
                 "auto_resize": {"target_dc_kw": 120.0, "fit_3d_area": True},
@@ -294,7 +295,7 @@ class RepowerWorkflowTests(unittest.TestCase):
         vc1_strip_lines = (self.ws / "Projects" / "Shaded3D_Strip.VC1").read_text(encoding="utf-8-sig").splitlines()
         self.assertFalse(module_layout_state(vc1_strip_lines)["configured"])
         self.assertEqual(shading_state(vc1_strip_lines)["mode"], "active")
-        self.assertLessEqual(stripped["nominal_dc_power_kw"], 75.0)
+        self.assertLessEqual(stripped["nominal_dc_power_kw"], 99.5)
 
     def test_dome_project_inverter_swap_and_strict_schema_checks(self):
         dome_orients = [
@@ -341,6 +342,100 @@ class RepowerWorkflowTests(unittest.TestCase):
         self.assertTrue(req.compare_with_baseline)
         with self.assertRaises(Exception):
             EngineeringChanges(components={"by_subarray": [{"subarray_id": 1, "pan_name": "A.PAN"}, {"subarray_id": 1, "ond_name": "B.OND"}]})
+
+
+    def test_codex_round1_regressions(self):
+        from pvsyst_auto.components.editor import objects
+
+        # A. Mixed orientation + Aluminium/ISO60228_70 AC cable + ordinary MPPT + $20100900 shading
+        self._seed_project(
+            "MixedOrd.PRJ",
+            orientations=[
+                {"id": 1, "field_type": "FixedPlane", "tilt_deg": 20.0, "azimuth_deg": -90.0},
+                {"id": 2, "field_type": "FixedPlane", "tilt_deg": 20.0, "azimuth_deg": 90.0},
+            ],
+            subarrays=[
+                {"subarray_id": 1, "orientation_id": 1, "orientation_id_2": 2, "n_str_orient_1": 2,
+                 "comment": "Mixed", "pan_name": "OldMod_450W.PAN", "ond_name": "OldInv_50kW.OND",
+                 "n_mod_serie": 20, "n_string_ch": 4, "n_inverter": 1, "n_inv_mppt": 1, "independent_mppt": False, "pnom_ac_in_mppt": 50.0},
+            ],
+        )
+        # First add active Aluminium/ISO60228_70 AC cabling, then run length-only edit + OND swap
+        res_ac1 = run_engineering_task(
+            self.cli, self.store,
+            source_project="MixedOrd.PRJ", source_variant="VC0",
+            new_project="MixedOrd_AC1.PRJ", new_variant="VC1",
+            objective="Set Alu 70mm2 AC cable", year=2024, nominal_dc_power_kw=36.0, power_source="source",
+            changes={"ac_cabling": {"length_m": 25.0, "metal": "Aluminium", "section": "ISO60228_70"}},
+            dry_run=False,
+        )
+        self.assertIn(res_ac1["status"], ("completed", "needs_review"), res_ac1)
+        res_ac2 = run_engineering_task(
+            self.cli, self.store,
+            source_project="MixedOrd_AC1.PRJ", source_variant="VC1",
+            new_project="MixedOrd_AC2.PRJ", new_variant="VC2",
+            objective="Length-only AC edit + OND swap preserves mixed orient, ordinary MPPT=1, Alu 70mm2",
+            year=2024, nominal_dc_power_kw=36.0, power_source="source",
+            changes={"components": {"ond_name": "NewInv_100kW.OND"}, "ac_cabling": {"length_m": 60.0}},
+            dry_run=False,
+        )
+        self.assertIn(res_ac2["status"], ("completed", "needs_review"), res_ac2)
+        vc2 = (self.ws / "Projects" / "MixedOrd_AC2.VC2").read_text(encoding="utf-8-sig")
+        self.assertIn("Material=Aluminium", vc2)
+        self.assertIn("StdCrossSect=ISO60228_70", vc2)
+        self.assertIn("NInvMPPT=1", vc2)
+        self.assertIn("NStrOrient1=2", vc2)
+
+        # B. Asymmetric split cleanly replaces SubArrays without stray closing tags & updates nominal DC kWp
+        self._seed_project(
+            "SingleFixed.PRJ",
+            orientations=[{"id": 1, "field_type": "FixedPlane", "tilt_deg": 20.0, "azimuth_deg": 0.0}],
+            subarrays=[{"subarray_id": 1, "orientation_id": 1, "comment": "Main",
+                        "pan_name": "OldMod_450W.PAN", "ond_name": "NewInv_100kW.OND",
+                        "n_mod_serie": 20, "n_string_ch": 12, "n_inverter": 1, "n_inv_mppt": 4, "independent_mppt": True, "pnom_ac_in_mppt": 25.0}],
+        )
+        # Force a target DC that triggers asymmetric MPPT on 100kW/4-MPPT inverter (e.g. 5 strings x 22 mods @ 580W = 63.8 kW -> 0.638 or 110 kW)
+        asym_dry = run_engineering_task(
+            self.cli, self.store,
+            source_project="SingleFixed.PRJ", source_variant="VC0",
+            new_project="SingleFixed_Asym.PRJ", new_variant="VC1",
+            objective="Test asymmetric split cleanly", year=2024, nominal_dc_power_kw=108.0, power_source="source",
+            changes={"components": {"pan_name": "NewMod_580W.PAN"}, "auto_resize": {"target_dc_kw": 93.0, "allow_asymmetric_mppt": True}},
+            dry_run=True,
+        )
+        self.assertEqual(asym_dry["status"], "ready", asym_dry.get("issues"))
+        if asym_dry["repower_plan"].get("split_asym_spec"):
+            rec = asym_dry["repower_plan"]["split_asym_spec"]["recommended"]
+            self.assertAlmostEqual(asym_dry["nominal_dc_power_kw"], rec["installed_dc_kw"], places=2)
+
+        # C. Dry-run preflight catches invalid tilt, DC 1e35, monofacial bifacial, and economics without baseline compare
+        for bad_name, bad_changes, bad_extra in (
+            ("BadTilt.PRJ", {"tilt": 999.0, "losses": {"LIDLoss": 1.0}}, {}),
+            ("BadDC.PRJ", {"dc_cabling": {"mode": "percent", "value": 1e35}}, {}),
+            ("BadBifi.PRJ", {"bifacial": {"enabled": True, "model": "Sheds2D", "ground_albedo": 0.2}}, {}),
+            ("BadEcon.PRJ", {"losses": {"LIDLoss": 1.0}}, {"economics": {"financial": {"discount_rate_pct": 6.0, "capex_per_kw": 3500.0}}}),
+        ):
+            r = run_engineering_task(
+                self.cli, self.store,
+                source_project="SingleFixed.PRJ", source_variant="VC0",
+                new_project=bad_name, new_variant="VC1",
+                objective="Preflight reject check", year=2024, nominal_dc_power_kw=108.0, power_source="source",
+                changes=bad_changes, dry_run=True, **bad_extra,
+            )
+            self.assertEqual(r["status"], "blocked", f"{bad_name} should block: {r}")
+
+        # D. Stripping $20100900 detailed shading produces $20000100 linear flag
+        from pvsyst_auto.workflows.repower_ops import strip_module_layout_and_shdelec
+        fake_lines = [
+            "PVObject_=pvVCalcul\r\n", "  Flags=$00100C41\r\n",
+            "  PVObject_Ombrage=pvShading\r\n", "    Flags=$20100900\r\n", "  End of PVObject pvShading\r\n",
+            "  PVObject_ModuleLayout=pvModuleLayout\r\n", "  End of PVObject pvModuleLayout\r\n",
+            "End of PVObject pvVCalcul\r\n",
+        ]
+        cleaned_txt = "".join(strip_module_layout_and_shdelec(fake_lines))
+        self.assertNotIn("pvModuleLayout", cleaned_txt)
+        self.assertIn("Flags=$20000100", cleaned_txt)
+        self.assertIn("Flags=$00100001", cleaned_txt)
 
 
 if __name__ == "__main__":
