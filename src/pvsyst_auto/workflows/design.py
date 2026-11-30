@@ -24,6 +24,11 @@ from pathlib import Path
 from pvsyst_auto.validation import (append_issue as _issue, is_finite_number as _is_number, is_printable_text as _is_text,
     is_strict_int as _is_int)
 from pvsyst_auto.native.cli import PVsystError, validate_report_pages
+from pvsyst_auto.native.profile import (
+    EXPECTED_WORKSPACE_BASENAME,
+    is_standard_workspace_basename,
+    resolve_profile,
+)
 from pvsyst_auto.engineering.review import discover_design_inputs
 from pvsyst_auto.engineering.sizing import NUMBERS as CAPACITY_NUMBERS, REQUEST_KEYS, prepare_design_envelope, suggest_sizing
 from pvsyst_auto.project.paths import project_name, variant_id, workspace_file, workspace_folder
@@ -36,7 +41,6 @@ from pvsyst_auto.workflows.utility import UTILITY_SCOPES, plan_utility_capacity,
 SCOPE = "fixed_unshaded_grid"
 SUPPORTED_SCOPES = (SCOPE, *UTILITY_SCOPES, STANDALONE_SCOPE)
 TIME_BASIS = "local_standard_interval_start"
-EXPECTED_WORKSPACE_BASENAME = "PVsyst8.1_Data"
 LAYOUT_ROOT_FOLDERS = ("ComposPV", "DataMeas", "Meteo", "Models", "Other", "Projects", "Results",
     "Shadings", "Sites", "Templates", "UserBatch", "UserData", "UserHourly",
     "UserHourlyParams", "UserImages", "UserOptimization", "UserRecycleBin")
@@ -395,11 +399,25 @@ def _resolve_layout(cli):
 def _readonly_layout(cli):
     """Preflight the canonical root name and the standard folders; nothing is created or moved."""
     issues = []
-    layout = {"expected_basename": EXPECTED_WORKSPACE_BASENAME, "workspace": str(cli.workspace),
-        "basename": Path(cli.workspace).name, "root_folders": list(LAYOUT_ROOT_FOLDERS),
-        "compos_pv_folders": list(LAYOUT_COMPOSPV_FOLDERS), "present": [], "missing": [],
-        "file_conflicts": [], "escaped": {}, "created_directories": []}
-    if layout["basename"] != EXPECTED_WORKSPACE_BASENAME:
+    basename = Path(cli.workspace).name
+    profile, profile_warning = resolve_profile(basename)
+    profile_warnings = [profile_warning] if profile_warning else []
+    layout = {
+        "expected_basename": EXPECTED_WORKSPACE_BASENAME,
+        "workspace": str(cli.workspace),
+        "basename": basename,
+        "profile_family": profile.family,
+        "profile_verified": profile.verified,
+        "profile_warnings": profile_warnings,
+        "root_folders": list(LAYOUT_ROOT_FOLDERS),
+        "compos_pv_folders": list(LAYOUT_COMPOSPV_FOLDERS),
+        "present": [],
+        "missing": [],
+        "file_conflicts": [],
+        "escaped": {},
+        "created_directories": [],
+    }
+    if not is_standard_workspace_basename(basename):
         _bad(issues, "workspace", f"The workspace root is named {layout['basename']!r}; the verified PVsyst 8.1 layout is {EXPECTED_WORKSPACE_BASENAME!r}. A root is never renamed, moved or replaced")
     resolved, errors = _resolve_layout(cli)
     layout["escaped"] = errors
@@ -455,6 +473,11 @@ def _native_preflight(cli, mode, *, prepare_only=False, allow_window_creation=No
             for option in SITE_OPTIONS: cli._require("create-site", option, allow_window_creation=allow_window_creation)
             cli.command_help("convert-meteo", allow_window_creation=allow_window_creation)
         state["version"] = cli.version(allow_window_creation=allow_window_creation)
+        cli_profile, cli_warn = resolve_profile(state["version"])
+        state["profile_family"] = cli_profile.family
+        state["profile_verified"] = cli_profile.verified
+        if cli_warn:
+            state["profile_warning"] = cli_warn
         licence = cli.license_info(allow_window_creation=allow_window_creation)
         state["license"] = licence
         if not prepare_only and licence.get("status") == "TRIAL" and licence.get("remaining_executions") == 0:
@@ -528,6 +551,8 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
     if layout_issues:
         result["issues"].extend(layout_issues)
         return _stop(result, "workspace")
+    for w in layout.get("profile_warnings") or ():
+        result["warnings"].append(w)
     issues, targets = _output_targets(cli, store, spec, weather, sit_name, met_name, csv_name, prepare_only=prepare_only)
     result["artifacts"]["planned"] = {key: str(path) for key, path in targets.items()}
     if issues:
@@ -538,6 +563,8 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
         _issue(result, "native_preflight", error)
         return _stop(result, "native_preflight")
     result["preview"]["native"] = native
+    if isinstance(native, dict) and native.get("profile_warning"):
+        result["warnings"].append(native["profile_warning"])
     result["warnings"].append("Native capability and licence were checked read-only before any weather request; the measured design itself stays a declared-envelope plan")
     def discover(flat_capacity, project="", member=""):
         return discover_design_inputs(store, pan_name=module.get("file_name") or "", ond_name=inverter.get("file_name") or "",

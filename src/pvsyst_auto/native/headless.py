@@ -5,6 +5,7 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
+from pvsyst_auto.native.profile import DEFAULT_PROFILE, SHADING_FLAGS as PROFILE_SHADING_FLAGS
 from pvsyst_auto.pvobject import objects, replace_value
 from pvsyst_auto.project.circuit import inventory
 from pvsyst_auto.project.paths import publish_new
@@ -17,7 +18,7 @@ from pvsyst_auto.scene.reader import read_house_pv_scene, shading_state
 from pvsyst_auto.validation import HEADLESS_RECORD_VERSION, NATIVE_TEXT_OR_SEED
 
 # $20100900 (fine shading + ShdElec) requires pvModuleLayout on native 8.1.6 records.
-SHADING_FLAGS = {"linear": "$20000100", "module_layout": "$20100900"}
+SHADING_FLAGS = dict(PROFILE_SHADING_FLAGS)
 FORMAT = {
     "shading_scalars": [("Precision", "1"), ("FracOmbreMod", "1.000"), ("FracOmbreThin", "0.400"), ("DisplayedRef", "refGeographical")],
     "version": HEADLESS_RECORD_VERSION, "table_flags": "$02200024", "table_npelemres": "10",

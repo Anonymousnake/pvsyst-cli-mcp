@@ -4,16 +4,15 @@ from __future__ import annotations
 import math
 from typing import Any
 
-NATIVE_TEXT: tuple[str, ...] = ("8.1.6", "8.1.7")
-NATIVE_TEXT_OR_SEED: tuple[str, ...] = ("8.1.0",) + NATIVE_TEXT
-HEADLESS_RECORD_VERSION = "8.1.6"
+from pvsyst_auto.native.profile import DEFAULT_PROFILE
+
+NATIVE_TEXT: tuple[str, ...] = DEFAULT_PROFILE.native_text
+NATIVE_TEXT_OR_SEED: tuple[str, ...] = DEFAULT_PROFILE.native_text_or_seed
+HEADLESS_RECORD_VERSION = DEFAULT_PROFILE.headless_record_version
 SEED_RECORD_VERSION = NATIVE_TEXT_OR_SEED[0]
-SYNTH_VERSION = NATIVE_TEXT[-1]
-PV_TABLE_SOURCES = frozenset({("osPVCollada", "8.1.6"), ("osPVCollada", "8.1.7")})
-CLI_TRACKING_BUILDS: tuple[str, ...] = (
-    "PVsystCLI 8.1.6 (rev. 49278)",
-    "PVsystCLI 8.1.7 (rev. 49382)",
-)
+SYNTH_VERSION = DEFAULT_PROFILE.synth_version
+PV_TABLE_SOURCES = DEFAULT_PROFILE.pv_table_sources
+CLI_TRACKING_BUILDS: tuple[str, ...] = DEFAULT_PROFILE.cli_tracking_builds
 TEXT_LABEL = "/".join(NATIVE_TEXT)
 SEED_LABEL = "/".join(NATIVE_TEXT_OR_SEED)
 

@@ -18,6 +18,7 @@ INTEGRATION_SUITES = (
     "tests.integration.test_mcp_tools.VariantIOTests",
     "tests.integration.test_mcp_tools.SceneComponentTests",
     "tests.unit.core.test_architecture_guards.ArchitectureGuardTests",
+    "tests.unit.core.test_native_profile.NativeProfileTests",
 )
 
 
