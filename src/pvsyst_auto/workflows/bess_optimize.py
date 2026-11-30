@@ -30,8 +30,13 @@ from pvsyst_auto.native.cli import build_sfi
 from pvsyst_auto.project.paths import variant_id
 from pvsyst_auto.results import RegularResultCsv
 from pvsyst_auto.validation import finite_number as _finite
+from pvsyst_auto.workflows.bess_dispatch import (
+    resolve_hourly_csv_load,
+    resolve_monthly_tou_windows,
+    simulate_tou_peak_shaving,
+)
 
-_VALID_STRATEGIES = ("self_consumption", "tou_arbitrage", "peak_shaving")
+_VALID_STRATEGIES = ("self_consumption", "tou_arbitrage", "peak_shaving", "tou_peak_shaving")
 _VALID_RANK_BY = ("npv", "irr", "lcoe", "simple_payback_years", "discounted_payback_years")
 
 
@@ -40,6 +45,7 @@ def _load_baseline_series(
     *,
     tariff: dict,
     load_profile: dict | None,
+    workspace: Path | None = None,
 ) -> dict[str, Any]:
     """Stream baseline PV (+ optional E_User load) CSV once into flat arrays for fast BESS sweeps."""
     # Validate optional external load profile
@@ -57,8 +63,11 @@ def _load_baseline_series(
             if not isinstance(arr, list) or len(arr) != 24:
                 raise ValueError("load_profile.daily_power_kw must contain exactly 24 numbers")
             ext_daily_kw = [_finite(v, f"load_profile.daily_power_kw[{i}]", minimum=0.0) for i, v in enumerate(arr)]
+        elif ext_mode == "hourly_csv":
+            if workspace is None:
+                workspace = csv_path.parents[1] if csv_path.parent.name in ("Results", "UserHourly") else None
         else:
-            raise ValueError("load_profile.mode must be 'constant' or 'daily'")
+            raise ValueError("load_profile.mode must be 'constant', 'daily', or 'hourly_csv'")
 
     reader = RegularResultCsv(
         csv_path,
@@ -80,6 +89,8 @@ def _load_baseline_series(
 
     months: list[int] = []
     hours: list[int] = []
+    day_keys: list[tuple[int, int, int]] = []
+    weekends: list[bool] = []
     pv_kw: list[float] = []
     load_kw: list[float] = []
     imp_rates: list[float] = []
@@ -121,10 +132,15 @@ def _load_baseline_series(
         _, imp_r, exp_r = _lookup_rate(stamp, tariff)
         months.append(stamp.month)
         hours.append(stamp.hour)
+        day_keys.append((stamp.year, stamp.month, stamp.day))
+        weekends.append(stamp.weekday() >= 5)
         pv_kw.append(p_kw)
         load_kw.append(l_kw)
         imp_rates.append(imp_r)
         exp_rates.append(exp_r)
+
+    if ext_mode == "hourly_csv":
+        load_kw = resolve_hourly_csv_load(workspace, load_profile, len(pv_kw))
 
     return {
         "rows": reader.rows_count,
@@ -132,6 +148,8 @@ def _load_baseline_series(
         "has_load": has_load_col or (ext_mode is not None),
         "months": months,
         "hours": hours,
+        "day_keys": day_keys,
+        "weekends": weekends,
         "pv_kw": pv_kw,
         "load_kw": load_kw,
         "imp_rates": imp_rates,
@@ -398,14 +416,15 @@ def _run_stage2_verify(
 
         # Map optimizer strategy -> PVsyst native storage strategy
         strat = cand["strategy"]
-        if strat == "tou_arbitrage" and tou_plan and tou_plan.get("planned_cycles_count", 0) > 0:
+        native_grid_unsupported = strat == "tou_peak_shaving" or float(cand.get("grid_to_bat_kwh") or 0.0) > 1e-3
+        if strat in ("tou_arbitrage", "tou_peak_shaving") and tou_plan and tou_plan.get("planned_cycles_count", 0) > 0:
             storage_cfg = {
                 "coupling": "ac_coupled",
                 "strategy": "power_shift",
-                "charging_strategy": "spec_charg_power",
+                "charging_strategy": "pv_prod_fraction" if native_grid_unsupported else "spec_charg_power",
                 "discharging_strategy": "specified_hours",
-                "charging_schedule_48": [min(v, pcs_kw) for v in tou_plan["charging_schedule_48"]],
                 "discharging_schedule_48": [min(v, pcs_kw) for v in tou_plan["discharging_schedule_48"]],
+                **({"charging_pv_fraction": 1.0} if native_grid_unsupported else {"charging_schedule_48": [min(v, pcs_kw) for v in tou_plan["charging_schedule_48"]]}),
             }
         elif strat == "peak_shaving":
             storage_cfg = {
@@ -484,7 +503,8 @@ def _run_stage2_verify(
         )
         sc_exact = exact_econ["scenarios"][0]
         ef = sc_exact["financials"]
-        comparisons.append({
+        fast_ref = ((cand.get("accounting_breakdown") or {}).get("pvsyst_native_pv_only") if native_grid_unsupported else None) or cand
+        comp_entry: dict[str, Any] = {
             "rank": idx,
             "label": cand["label"],
             "variant": new_var,
@@ -495,9 +515,9 @@ def _run_stage2_verify(
             "capex_total": ef["capex_total"],
             "warnings": sim_res.get("warnings") or [],
             "fast_model": {
-                "npv": cand["npv"],
-                "irr_pct": cand["irr_pct"],
-                "year1_gross_benefit": cand["year1_gross_benefit"],
+                "npv": fast_ref["npv"],
+                "irr_pct": fast_ref["irr_pct"],
+                "year1_gross_benefit": fast_ref["year1_gross_benefit"],
             },
             "pvsyst_exact": {
                 "npv": ef["npv"],
@@ -508,13 +528,19 @@ def _run_stage2_verify(
                 "year1_energy_kwh": sc_exact["year1_energy_kwh"],
             },
             "deltas": {
-                "npv_diff": round(ef["npv"] - cand["npv"], 2),
+                "npv_diff": round(ef["npv"] - fast_ref["npv"], 2),
                 "irr_diff_pct": (
-                    round(ef["irr_pct"] - cand["irr_pct"], 3)
-                    if (ef["irr_pct"] is not None and cand["irr_pct"] is not None) else None
+                    round(ef["irr_pct"] - fast_ref["irr_pct"], 3)
+                    if (ef["irr_pct"] is not None and fast_ref["irr_pct"] is not None) else None
                 ),
             },
-        })
+        }
+        if native_grid_unsupported:
+            comp_entry["pvsyst_native_grid_charge_unsupported"] = True
+            comp_entry["reconciliation_scope"] = "pvsyst_native_pv_only_baseline"
+            if (acct := cand.get("accounting_breakdown")) and acct.get("extended_grid_charge_delta"):
+                comp_entry["extended_grid_charge_delta"] = acct["extended_grid_charge_delta"]
+        comparisons.append(comp_entry)
     return comparisons
 
 
@@ -588,45 +614,39 @@ def optimize_bess_sizing(
             _finite(bp_raw["peak_shaving_limit_kw"], "bess_params.peak_shaving_limit_kw", minimum=0.0)
             if bp_raw.get("peak_shaving_limit_kw") is not None else None
         ),
+        "demand_reserve_soc": (
+            _finite(bp_raw["demand_reserve_soc"], "bess_params.demand_reserve_soc", minimum=0.0, maximum=1.0)
+            if bp_raw.get("demand_reserve_soc") is not None else None
+        ),
+        "max_daily_cycles": (
+            _finite(bp_raw["max_daily_cycles"], "bess_params.max_daily_cycles", minimum=0.01, maximum=4.0)
+            if bp_raw.get("max_daily_cycles") is not None else None
+        ),
+        "monthly_charge_hours": bp_raw.get("monthly_charge_hours"),
+        "monthly_discharge_hours": bp_raw.get("monthly_discharge_hours"),
+        "grid_charge_peak_margin": _finite(bp_raw.get("grid_charge_peak_margin", 0.98), "bess_params.grid_charge_peak_margin", minimum=0.5, maximum=1.0),
     }
     if bp["soc_min"] >= bp["soc_max"]:
         raise ValueError("bess_params.soc_min must be < bess_params.soc_max")
 
-    uses_tou_windows = "tou_arbitrage" in strat_list or (
+    uses_legacy_annual_tou = "tou_arbitrage" in strat_list or (
         "peak_shaving" in strat_list and bp["allow_grid_charging"]
     )
     all_months = frozenset(range(1, 13))
-    if tar_cfg["mode"] == "tou" and uses_tou_windows and any(
+    if tar_cfg["mode"] == "tou" and uses_legacy_annual_tou and any(
         period["months"] not in (None, all_months) or period["day_type"] != "all"
         for period in tar_cfg["tou_schedule"]
     ):
         raise ValueError("BESS TOU dispatch does not support month- or day-specific tariff windows")
 
     csv_path = _resolve_result_csv(workspace, baseline_csv)
-    series = _load_baseline_series(csv_path, tariff=tar_cfg, load_profile=load_profile)
+    series = _load_baseline_series(csv_path, tariff=tar_cfg, load_profile=load_profile, workspace=workspace)
 
-    # Derive TOU charge/discharge windows once if TOU tariff is present
-    tou_plan: dict[str, Any] | None = None
-    charge_hours: frozenset[int] = frozenset()
-    discharge_hours: frozenset[int] = frozenset()
-    if tar_cfg["mode"] == "tou" and tariff.get("tou_schedule"):
-        tou_plan = plan_tou_storage_schedule(
-            tou_schedule=tariff["tou_schedule"],
-            charge_power_kw=max(pcs_grid),
-            discharge_power_kw=max(pcs_grid),
-            cycles_per_day=bp["cycles_per_day"],
-            round_trip_efficiency=bp["round_trip_efficiency"],
-            min_spread=bp["min_spread"],
-            default_import_rate=tar_cfg["import_tariff"],
-            default_export_rate=tar_cfg["feed_in_tariff"],
-        )
-        ch_h: set[int] = set()
-        dis_h: set[int] = set()
-        for cyc in tou_plan["cycles"]:
-            ch_h.update(cyc["charge_hours"])
-            dis_h.update(cyc["discharge_hours"])
-        charge_hours = frozenset(ch_h)
-        discharge_hours = frozenset(dis_h)
+    # Derive per-(month, day_type) TOU charge/discharge windows + representative plan
+    tou_windows, tou_plan = resolve_monthly_tou_windows(
+        tariff=tariff, tar_cfg=tar_cfg, bess_params=bp, max_pcs=max(pcs_grid),
+    )
+    charge_hours, discharge_hours = tou_windows[(1, "weekday")]
 
     candidates: list[dict[str, Any]] = []
     seen_zero = False
@@ -643,16 +663,16 @@ def optimize_bess_sizing(
                     eff_pcs = p_kw
                     lbl = f"{strat}_{int(round(b_kwh))}kWh_{int(round(eff_pcs))}kW"
 
-                sim = _simulate_candidate_fast(
-                    series=series,
-                    bess_kwh=b_kwh,
-                    pcs_kw=eff_pcs,
-                    strategy=strat,
-                    tariff=tar_cfg,
-                    bess_params=bp,
-                    charge_hours=charge_hours,
-                    discharge_hours=discharge_hours,
-                )
+                if strat == "tou_peak_shaving":
+                    sim = simulate_tou_peak_shaving(
+                        series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs,
+                        tariff=tar_cfg, bess_params=bp, windows=tou_windows,
+                    )
+                else:
+                    sim = _simulate_candidate_fast(
+                        series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs, strategy=strat,
+                        tariff=tar_cfg, bess_params=bp, charge_hours=charge_hours, discharge_hours=discharge_hours,
+                    )
 
                 # Compute total CAPEX & OPEX & battery replacement
                 capex = _resolve_system_capex(
@@ -683,7 +703,7 @@ def optimize_bess_sizing(
                     replacement_events=reps,
                     financial=fin_cfg,
                 )
-                candidates.append({
+                cand_row: dict[str, Any] = {
                     "label": lbl,
                     "strategy": "pv_only" if b_kwh == 0.0 else strat,
                     "bess_kwh": b_kwh,
@@ -701,7 +721,44 @@ def optimize_bess_sizing(
                     "battery_discharge_kwh": sim["battery_discharge_kwh"],
                     "equivalent_full_cycles": sim["equivalent_full_cycles"],
                     "avg_monthly_peak_reduction_kw": sim["avg_monthly_peak_reduction_kw"],
-                })
+                    **({"grid_to_bat_kwh": sim["grid_to_bat_kwh"]} if "grid_to_bat_kwh" in sim else {}),
+                }
+                if b_kwh > 0.0 and (strat == "tou_peak_shaving" or sim.get("grid_to_bat_kwh", 0.0) > 1e-3):
+                    sim_pv = simulate_tou_peak_shaving(
+                        series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs,
+                        tariff=tar_cfg, bess_params=bp, windows=tou_windows, allow_grid_override=False,
+                    )
+                    fin_pv = _compute_cashflow_metrics(
+                        year1_energy_kwh=sim_pv["year1_energy_kwh"],
+                        year1_gross_benefit=sim_pv["year1_gross_benefit"],
+                        year1_demand_savings=sim_pv["year1_demand_savings"],
+                        capex_total=capex, base_annual_opex=opex, replacement_events=reps, financial=fin_cfg,
+                    )
+                    cand_row["accounting_breakdown"] = {
+                        "pvsyst_native_pv_only": {
+                            "year1_energy_kwh": round(sim_pv["year1_energy_kwh"], 2),
+                            "year1_gross_benefit": fin_pv["year1_gross_benefit"],
+                            "year1_demand_savings": fin_pv["year1_demand_savings"],
+                            "npv": fin_pv["npv"],
+                            "irr_pct": fin_pv["irr_pct"],
+                            "equivalent_full_cycles": sim_pv["equivalent_full_cycles"],
+                            "battery_charge_kwh": sim_pv["battery_charge_kwh"],
+                            "battery_discharge_kwh": sim_pv["battery_discharge_kwh"],
+                        },
+                        "extended_grid_charge_delta": {
+                            "grid_to_bat_kwh": sim.get("grid_to_bat_kwh", 0.0),
+                            "grid_charge_cost": sim.get("grid_charge_cost", 0.0),
+                            "incremental_year1_benefit": round(fin_m["year1_gross_benefit"] - fin_pv["year1_gross_benefit"], 2),
+                            "incremental_year1_demand_savings": round(fin_m["year1_demand_savings"] - fin_pv["year1_demand_savings"], 2),
+                            "incremental_npv": round(fin_m["npv"] - fin_pv["npv"], 2),
+                            "incremental_cycles": round(sim["equivalent_full_cycles"] - sim_pv["equivalent_full_cycles"], 1),
+                        },
+                        "native_boundary_note": (
+                            "PVsyst 8.1.7 native PowerShift only supports PV-charged storage; "
+                            "grid-valley charging arbitrage (extended_grid_charge_delta) is modeled by Stage 1 Python dispatch."
+                        ),
+                    }
+                candidates.append(cand_row)
 
     lower_is_better = rank_by in ("lcoe", "simple_payback_years", "discounted_payback_years")
     metric_key = "irr_pct" if rank_by == "irr" else rank_by

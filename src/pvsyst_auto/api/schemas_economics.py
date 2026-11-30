@@ -192,6 +192,11 @@ class ReportScenarioInput(_StrictModel):
         if isinstance(self.p50_p90, dict) and not ("yields_kwh" in self.p50_p90 and "exceedance_curve" in self.p50_p90):
             normalize_p50_spec(self.p50_p90)
         return self
+class HourlyCsvBessLoad(_StrictModel):
+    """External 8760/8784 hourly load CSV or prepared load manifest for BESS sizing."""
+    mode: Literal["hourly_csv"]
+    csv_name: StrictStr | None = None
+    load_manifest_name: StrictStr | None = None
 class BessSizingParams(_StrictModel):
     soc_min: StrictNum = 0.10
     soc_max: StrictNum = 0.95
@@ -201,6 +206,11 @@ class BessSizingParams(_StrictModel):
     cycles_per_day: Annotated[StrictInt, Field(ge=1, le=2)] = 2
     min_spread: StrictNum = 0.05
     peak_shaving_limit_kw: StrictNum | None = None
+    demand_reserve_soc: Annotated[StrictNum, Field(ge=0.0, le=1.0)] | None = None
+    max_daily_cycles: Annotated[StrictNum, Field(gt=0.0, le=4.0)] | None = None
+    monthly_charge_hours: dict[StrictStr, Annotated[list[StrictInt], Field(max_length=24)]] | None = None
+    monthly_discharge_hours: dict[StrictStr, Annotated[list[StrictInt], Field(max_length=24)]] | None = None
+    grid_charge_peak_margin: Annotated[StrictNum, Field(gt=0.5, le=1.0)] = 0.98
 class BessVerifyConfig(_StrictModel):
     project: StrictStr
     source_variant: StrictStr
@@ -222,8 +232,8 @@ class FeasibilityInlineComponent(_StrictModel):
 class FeasibilityBessSizingConfig(_StrictModel):
     bess_kwh_values: Annotated[list[StrictNum], Field(min_length=1, max_length=20)]
     pcs_kw_values: Annotated[list[StrictNum], Field(min_length=1, max_length=15)]
-    strategies: list[Literal["self_consumption", "tou_arbitrage", "peak_shaving"]] | None = None
-    load_profile: ConstantNativeLoad | DailyNativeLoad | None = None
+    strategies: list[Literal["self_consumption", "tou_arbitrage", "peak_shaving", "tou_peak_shaving"]] | None = None
+    load_profile: ConstantNativeLoad | DailyNativeLoad | HourlyCsvBessLoad | None = None
     bess_params: BessSizingParams | None = None
     pcs_capex_per_kw: StrictNum = 0.0
     rank_by: Literal["npv", "irr", "lcoe", "simple_payback_years", "discounted_payback_years"] = "npv"

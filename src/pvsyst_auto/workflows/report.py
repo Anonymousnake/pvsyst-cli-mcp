@@ -20,6 +20,7 @@ from pvsyst_auto.native.cli import parse_batch_results
 from pvsyst_auto.project.paths import safe_filename, workspace_file
 from pvsyst_auto.results import IRRAD_UNIT_KIND, RegularResultCsv, iter_aligned_result_rows
 from pvsyst_auto.validation import finite_number as _finite
+from pvsyst_auto.workflows.bess_dispatch import format_bess_accounting_html
 from pvsyst_auto.workflows.report_layout import build_layout_figures, resolve_report_layout
 
 _PR_SCALE = {"ratio": 1.0, "%": 0.01}
@@ -641,7 +642,8 @@ def generate_report(
                 fig_bess.update_xaxes(title_text=t["bess_pareto_capex"], row=1, col=2)
                 fig_bess.update_yaxes(title_text=t["bess_pareto_metric"], row=1, col=2)
             fig_bess.update_layout(template="plotly_white", height=420, margin=dict(l=60, r=40, t=45, b=50), showlegend=False)
-            chart_sections.append((t["sec_bess_opt"], _plotly_div(fig_bess, include_js=next_js())))
+            acct_html = format_bess_accounting_html(bess_optimization, language=language, currency=econ_result["currency"] if econ_result else "CNY")
+            chart_sections.append((t["sec_bess_opt"], _plotly_div(fig_bess, include_js=next_js()) + acct_html))
 
     if fig_batch is not None:
         chart_sections.append((t["sec_batch_sweep"], _plotly_div(fig_batch, include_js=next_js())))

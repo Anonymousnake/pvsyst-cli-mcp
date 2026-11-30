@@ -23,6 +23,7 @@ INTEGRATION_SUITES = (
     "tests.unit.core.test_tool_routing_eval.ToolRoutingEvalTests",
     "tests.unit.core.test_state_dir.StateDirIsolationTests",
     "tests.unit.workflows.test_roof_auto_layout.RoofAutoLayoutTests",
+    "tests.unit.workflows.test_bess_two_cycle.BessTwoCycleDispatchTests",
 )
 
 
