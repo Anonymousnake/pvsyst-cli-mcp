@@ -503,14 +503,19 @@ _SIMULATION_MODELS = (
     "EngineeringRevisionRequest", "EngineeringScenario",
     "FeasibilityReportConfig", "FeasibilityStudyRequest",
 )
+_REPOWER_MODELS = (
+    "AutoResizeSpec", "ComponentSwapSpec", "RepowerEconomicsSpec",
+    "SubarrayComponentOverride", "SubarraySizingOverride",
+)
 __all__ = sorted(
     {"StrictNum"}
     | {k for k, v in list(globals().items()) if not k.startswith("_") and isinstance(v, type) and issubclass(v, _StrictModel)}
     | set(_PROJECTS_MODELS)
     | set(_SIMULATION_MODELS)
+    | set(_REPOWER_MODELS)
 )
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(_PROJECTS_MODELS) | set(_SIMULATION_MODELS))
+    return sorted(set(globals()) | set(_PROJECTS_MODELS) | set(_SIMULATION_MODELS) | set(_REPOWER_MODELS))
 def __getattr__(name: str):
     if name in _PROJECTS_MODELS:
         from . import projects
@@ -518,4 +523,7 @@ def __getattr__(name: str):
     if name in _SIMULATION_MODELS:
         from . import simulation
         return getattr(simulation, name)
+    if name in _REPOWER_MODELS:
+        from . import schemas_repower
+        return getattr(schemas_repower, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

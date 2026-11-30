@@ -25,26 +25,47 @@ from pvsyst_auto.workflows.bess_optimize import optimize_bess_sizing
 from pvsyst_auto.workflows.design import simulate_design
 from pvsyst_auto.workflows.optimize import optimize_variant
 from pvsyst_auto.workflows.sourced_design import prepare_sourced_design
+from pvsyst_auto.api.projects import ACCablingUpdates, DCCablingUpdates
 from pvsyst_auto.api.schemas import (
-    BatteryPackDesign, BessSizingParams, BessVerifyConfig,
-    ConstantNativeLoad, DailyNativeLoad,
+    AgeingLossSpec, BatteryPackDesign, BessSizingParams, BessVerifyConfig,
+    BifacialUpdates, ConstantNativeLoad, DailyNativeLoad,
     EconomicsFinancialConfig, EconomicsScenarioInput, EconomicsSensitivityConfig,
     EconomicsTariffConfig, EconomicsTouPeriod, FeasibilityBessSizingConfig, FeasibilityInlineComponent,
     GridAvailabilityProfile, GridStorageDesign, GridStorageUpdates, HouseTaskRequest,
     LossRequest, NativeLoadRequest, P50P90Spec, ReportScenarioInput, SingleDesignRequest, StrictNum,
     SourceDeclarationRequest, SourceTextRequest, SourcedDesignGoals, SourcedHouseTaskRequest,
-    TrackingControls, _StrictModel,
+    TrackingControls, TransformersConfig, _StrictModel,
 )
 from pvsyst_auto.api.context import (
     _maybe_autoload_active_tools, categorized_tool, cli, components, optional_path, result_path,
     simulation_csv_path, variant_store, workspace_path,
 )
+from pvsyst_auto.api.schemas_repower import (
+    AutoResizeSpec,
+    ComponentSwapSpec,
+    RepowerEconomicsSpec,
+    SubarrayComponentOverride,
+    SubarraySizingOverride,
+)
+
+
 class EngineeringChanges(_StrictModel):
     tilt: StrictNum | None = None
     azimuth: StrictNum | None = None
     losses: LossRequest | None = None
     tracking: TrackingControls | None = None
     storage: GridStorageUpdates | None = None
+    components: ComponentSwapSpec | None = None
+    subarray_sizing: Annotated[list[SubarraySizingOverride], Field(min_length=1, max_length=64)] | None = None
+    auto_resize: AutoResizeSpec | None = None
+    transformers: TransformersConfig | Literal["remove"] | None = None
+    dc_cabling: DCCablingUpdates | None = None
+    ac_cabling: ACCablingUpdates | None = None
+    bifacial: BifacialUpdates | None = None
+    ageing: AgeingLossSpec | None = None
+    scene_conflict_policy: Literal["block", "keep_with_warning", "strip_module_layout"] | None = None
+
+
 class EngineeringRevisionRequest(_StrictModel):
     source_project: StrictStr
     source_variant: StrictStr
@@ -59,6 +80,9 @@ class EngineeringRevisionRequest(_StrictModel):
     report_pages: list[StrictStr] | None = None
     load_manifest_name: StrictStr = ""
     availability: GridAvailabilityProfile | None = None
+    compare_with_baseline: StrictBool = False
+    baseline_csv_name: StrictStr | None = None
+    economics: RepowerEconomicsSpec | None = None
 class EngineeringScenario(_StrictModel):
     label: StrictStr
     project: StrictStr
@@ -427,8 +451,9 @@ def pvsyst_project_handoff(project: StrictStr, variant: StrictStr,
 
 @categorized_tool()
 def pvsyst_run_engineering_task(spec: EngineeringRevisionRequest, dry_run: StrictBool = True) -> dict:
-    """Apply an isolated revision (fixed angles/losses, UnlimTracking controls, or AC-coupled
-    storage with hourly load) in a new project and run a full-year simulation."""
+    """Apply an isolated revision (angles/losses, UnlimTracking controls, AC storage, or
+    brownfield repowering with PAN/OND swap, sizing, cabling, MV/HV transformers, bifacial,
+    ageing, and baseline A/B comparison) in a new project and run a full-year simulation."""
     from pvsyst_auto.workflows.revision import run_engineering_task
     return run_engineering_task(cli(), variant_store(), **spec.model_dump(exclude_none=True), dry_run=dry_run)
 

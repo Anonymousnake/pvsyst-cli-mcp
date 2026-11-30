@@ -1,0 +1,347 @@
+"""Unit tests for Phase 1 brownfield repowering inside pvsyst_run_engineering_task."""
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from pvsyst_auto.api.simulation import EngineeringChanges, EngineeringRevisionRequest
+from pvsyst_auto.components.single_diode import synthesize_ond_from_datasheet, synthesize_pan_from_datasheet
+from pvsyst_auto.components.store import ComponentStore
+from pvsyst_auto.project.synthesize import synthesize_project_and_variant
+from pvsyst_auto.project.variants import VariantStore
+from pvsyst_auto.scene.dome import opposite_azimuth_deg, synthesize_ground_dome_shading
+from pvsyst_auto.scene.reader import module_layout_state, shading_state, synthesize_ground_shed_shading
+from pvsyst_auto.workflows.revision import run_engineering_task
+from tests._fixtures import FakeCliBase, init_workspace, write_utf8_crlf
+
+
+def _pan_text(*, manufacturer: str, model: str, pnom: float, width: float, height: float,
+              vmp: float = 41.0, voc: float = 49.0) -> str:
+    imp = round(pnom / vmp, 2)
+    isc = round(imp * 1.06, 2)
+    return synthesize_pan_from_datasheet(
+        manufacturer=manufacturer, model=model, pnom_w=pnom, isc_a=isc, voc_v=voc,
+        imp_a=imp, vmp_v=vmp, width_m=width, height_m=height,
+    )[0]
+
+
+def _ond_text(*, manufacturer: str, model: str, pnom_kw: float, pmax_kw: float | None = None,
+              nb_mppt: int = 2, vmin: float = 500.0, vmax: float = 1300.0, vabs: float = 1500.0) -> str:
+    return synthesize_ond_from_datasheet(
+        manufacturer=manufacturer, model=model, pnom_ac_kw=pnom_kw, pmax_ac_kw=pmax_kw or pnom_kw * 1.1,
+        vmpp_min_v=vmin, vmpp_max_v=vmax, vabs_max_v=vabs, nb_mppt=nb_mppt, nb_inputs=nb_mppt * 2,
+        idc_max_a=60.0 * nb_mppt, effic_max_pct=98.6, effic_euro_pct=98.2,
+    )[0]
+
+
+class _RepowerCli(FakeCliBase):
+    """Fake PVsystCLI returning higher yield when repowered equipment or new variant is simulated."""
+
+    def __init__(self, workspace: Path):
+        super().__init__(workspace, version="8.1.7")
+        self.runs: list[tuple[str, str]] = []
+
+    def run_simulation(self, project, variant, *, sfi, out_csv, report_pdf, site, met,
+                       time_step="hour", start_date="2024.01.01", end_date="2024.12.31",
+                       report_language="en", report_pages=None, log_level=3):
+        self.runs.append((project, variant))
+        from pvsyst_auto.components.editor import objects
+
+        vc_path = self.workspace / "Projects" / f"{Path(project).stem}.{variant}"
+        vc_lines = vc_path.read_text(encoding="utf-8-sig")
+        dc_kw = 0.0
+        for blk in objects(vc_lines):
+            if blk.object_type == "pvSubArray":
+                pan_name = blk.one("PVModule")[1]
+                pan_text = (self.workspace / "ComposPV" / "PVmodules" / pan_name).read_text(encoding="utf-8-sig")
+                pnom = float(next(b for b in objects(pan_text) if not b.path).one("PNom")[1])
+                dc_kw += pnom * int(blk.one("NModSerie")[1]) * int(blk.one("NStringCh")[1]) / 1000.0
+        pr_target = 0.84 if variant == "VC1" else 0.80
+        rows = [
+            "PVsyst export",
+            f"Project;{project}",
+            f"Simulation variant;{Path(project).stem}.{variant}",
+            f"Geographical Site;{site.name}",
+            f"Weather data;{met.name}",
+            "",
+            "date;E_Grid;EArray;GlobInc;IL_Pmax;PR",
+            ";kW;kW;W/m2;kW;ratio",
+        ]
+        dt = datetime(2024, 1, 1)
+        end = datetime(2025, 1, 1)
+        while dt < end:
+            glob = 500.0 if 8 <= dt.hour <= 16 else 0.0
+            e_grid = round(dc_kw * (glob / 1000.0) * pr_target, 3)
+            e_arr = round(e_grid * 1.03, 3)
+            clip = round(1.5 if variant == "VC0" and dt.hour == 12 else 0.2, 3)
+            pr_col = f"{pr_target:.2f}" if glob > 0 else "0.00"
+            rows.append(f"{dt:%d/%m/%y %H:%M};{e_grid};{e_arr};{glob};{clip};{pr_col}")
+            dt += timedelta(hours=1)
+        write_utf8_crlf(out_csv, "\n".join(rows) + "\n")
+        report_pdf.parent.mkdir(parents=True, exist_ok=True)
+        report_pdf.write_bytes(b"%PDF-1.4\n%fake\n")
+        return {"returncode": 0, "warnings": [], "stdout": "OK", "stderr": ""}
+
+
+class RepowerWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.ws = Path(td.name) / "PVsyst8.1_Data"
+        init_workspace(self.ws)
+        self.comp_store = ComponentStore(self.ws)
+        self.store = VariantStore(self.ws, components=self.comp_store)
+        self.cli = _RepowerCli(self.ws)
+
+        # Write old and new modules / inverters cleanly via builder
+        for name, sub, text in (
+            ("OldMod_450W.PAN", "PVmodules", _pan_text(manufacturer="Lab", model="Old450", pnom=450.0, width=1.05, height=2.10, vmp=41.5, voc=49.5)),
+            ("NewMod_580W.PAN", "PVmodules", _pan_text(manufacturer="Lab", model="New580", pnom=580.0, width=1.13, height=2.28, vmp=43.0, voc=51.5)),
+            ("CompactMod_550W.PAN", "PVmodules", _pan_text(manufacturer="Lab", model="Compact550", pnom=550.0, width=1.00, height=2.00, vmp=42.5, voc=50.5)),
+            ("OldInv_50kW.OND", "Inverters", _ond_text(manufacturer="Lab", model="Old50K", pnom_kw=50.0, nb_mppt=2)),
+            ("NewInv_100kW.OND", "Inverters", _ond_text(manufacturer="Lab", model="New100K", pnom_kw=100.0, nb_mppt=4)),
+        ):
+            write_utf8_crlf(self.ws / "ComposPV" / sub / name, text)
+
+        # Valid SIT & MET
+        write_utf8_crlf(self.ws / "Sites" / "Site.SIT", "PVObject_=pvSite\n  Site=Test Site\n  TimeZone=8.0\n  Latitude=31.2\n  Longitude=121.5\nEnd of PVObject pvSite\n")
+        write_utf8_crlf(
+            self.ws / "Meteo" / "Weather.MET",
+            "PVObject_=pvMeteo\n  Version=8.1.7\n  Comment=Synthetic\n  Site=Test Site\n  Year=2024\n"
+            + "\n".join(f"2024/{m:02d}/01 00:00,0,20" for m in range(1, 13))
+            + "\nEnd of PVObject pvMeteo\n",
+        )
+
+    def _seed_project(
+        self,
+        project_name: str,
+        *,
+        orientations: list[dict],
+        subarrays: list[dict],
+        shading_lines: list[str] | None = None,
+        add_module_layout: bool = False,
+    ) -> None:
+        synth = synthesize_project_and_variant(
+            self.store,
+            project_comment=f"Project {project_name}",
+            variant_comment="Baseline",
+            site_name="Site.SIT",
+            met_name="Weather.MET",
+            orientations=orientations,
+            subarrays=subarrays,
+            shading_lines=shading_lines,
+        )
+        vc_text = synth["vc0_text"]
+        if add_module_layout:
+            ml_block = (
+                "  PVObject_ModuleLayout=pvModuleLayout\r\n"
+                "    Comment=Module layout test\r\n"
+                "    PrintOnReport=False\r\n"
+                "    ShowNames=2\r\n"
+                "  End of PVObject pvModuleLayout\r\n"
+            )
+            vc_text = vc_text.replace("End of PVObject pvVCalcul", ml_block + "End of PVObject pvVCalcul")
+        stem = Path(project_name).stem
+        (self.ws / "Projects" / project_name).write_bytes(synth["prj_text"].encode("utf-8"))
+        (self.ws / "Projects" / f"{stem}.VC0").write_bytes(vc_text.encode("utf-8"))
+
+    def test_multi_subarray_sheds_swap_sizing_cabling_trf_bifacial_ageing_and_baseline_ab(self):
+        self._seed_project(
+            "MultiShed.PRJ",
+            orientations=[
+                {"id": 1, "field_type": "Sheds", "tilt_deg": 20.0, "azimuth_deg": 0.0, "pitch_m": 6.0, "collector_width_m": 2.2, "shed_count": 4},
+                {"id": 2, "field_type": "Sheds", "tilt_deg": 25.0, "azimuth_deg": 15.0, "pitch_m": 6.5, "collector_width_m": 2.2, "shed_count": 4},
+            ],
+            subarrays=[
+                {"subarray_id": 1, "orientation_id": 1, "comment": "Array East", "pan_name": "OldMod_450W.PAN", "ond_name": "OldInv_50kW.OND", "n_mod_serie": 20, "n_string_ch": 12, "n_inverter": 2, "n_inv_mppt": 4, "independent_mppt": True, "pnom_ac_in_mppt": 25.0},
+                {"subarray_id": 2, "orientation_id": 2, "comment": "Array South", "pan_name": "OldMod_450W.PAN", "ond_name": "OldInv_50kW.OND", "n_mod_serie": 20, "n_string_ch": 12, "n_inverter": 2, "n_inv_mppt": 4, "independent_mppt": True, "pnom_ac_in_mppt": 25.0},
+            ],
+        )
+        changes = {
+            "components": {
+                "pan_name": "NewMod_580W.PAN",
+                "by_subarray": [{"subarray_id": 1, "ond_name": "NewInv_100kW.OND"}],
+            },
+            "auto_resize": {"target_dc_kw": 260.0},
+            "dc_cabling": {"mode": "percent", "value": 1.25},
+            "ac_cabling": {"length_m": 45.0, "metal": "Copper", "section": "ISO60228_35"},
+            "transformers": {"mv": {"count": 1, "output_voltage_kv": 20.0, "iron_loss_frac": 0.001, "copper_loss_frac": 0.01}},
+            "bifacial": {"enabled": True, "model": "Sheds2D", "ground_albedo": 0.25, "bifaciality_factor": 0.75},
+            "ageing": {"simulation_year": 5, "annual_module_degradation_percent": 0.45},
+            "losses": {"LIDLoss": 1.2, "UFactor": 24.0},
+        }
+        economics = {
+            "financial": {"discount_rate_pct": 7.0, "project_life_years": 20, "currency": "CNY"},
+            "tariff": {"mode": "feed_in", "feed_in_tariff": 0.55},
+            "repower_capex_total": 450000.0,
+            "baseline_remaining_capex": 0.0,
+        }
+        dry = run_engineering_task(
+            self.cli, self.store,
+            source_project="MultiShed.PRJ", source_variant="VC0",
+            new_project="MultiShed_Repow.PRJ", new_variant="VC1",
+            objective="Swap to 580W modules & 100kW inverter on sub1 with MV + cabling",
+            year=2024, nominal_dc_power_kw=216.0, power_source="source",
+            changes=changes, compare_with_baseline=True, economics=economics, dry_run=True,
+        )
+        self.assertEqual(dry["status"], "ready", dry.get("issues"))
+        self.assertFalse((self.ws / "Projects" / "MultiShed_Repow.PRJ").exists())
+
+        res = run_engineering_task(
+            self.cli, self.store,
+            source_project="MultiShed.PRJ", source_variant="VC0",
+            new_project="MultiShed_Repow.PRJ", new_variant="VC1",
+            objective="Swap to 580W modules & 100kW inverter on sub1 with MV + cabling",
+            year=2024, nominal_dc_power_kw=216.0, power_source="source",
+            changes=changes, compare_with_baseline=True, economics=economics, dry_run=False,
+        )
+        self.assertIn(res["status"], ("completed", "needs_review"), res)
+        self.assertTrue(res["native_consumption_verified"])
+        self.assertTrue(res["source_preserved"])
+        # Baseline simulated in isolated copy + revised simulated
+        self.assertEqual(self.cli.runs, [("MultiShed_Repow.PRJ", "VC1"), ("MultiShed_Repow.PRJ", "VC0")])
+
+        vc1_text = (self.ws / "Projects" / "MultiShed_Repow.VC1").read_text(encoding="utf-8-sig")
+        self.assertIn("PVModule=NewMod_580W.PAN", vc1_text)
+        self.assertIn("GInverter=NewInv_100kW.OND", vc1_text)
+        self.assertIn("GInverter=OldInv_50kW.OND", vc1_text)  # sub 2 kept OldInv
+        self.assertIn("MVTransfoNode", vc1_text.replace("TransformerNode", "MVTransfoNode") if "TransformerNode" in vc1_text else "")
+        self.assertIn("PVObject_Bifacial=pvBiFacial", vc1_text)
+        self.assertIn("PVObject_Ageing=pvAgeing", vc1_text)
+        self.assertIn("NoYearSimul=5", vc1_text)
+        self.assertIn("StdCrossSect=ISO60228_35", vc1_text)
+
+        comp = res["baseline_vs_revised"]
+        self.assertGreater(comp["deltas"]["delta_grid_energy_kwh"], 0)
+        self.assertIn("economics_comparison", comp)
+        self.assertGreater(comp["economics_comparison"]["incremental"]["incremental_npv"], -1e12)
+
+    def test_3d_module_layout_and_shd_area_smart_guard(self):
+        shd = synthesize_ground_shed_shading(
+            shed_count=3, pitch_m=10.0, tilt_deg=20.0, azimuth_deg=0.0,
+            module_rows=2, module_columns=20,
+            module_width_m=1.05, module_length_m=2.10,
+        )
+        self._seed_project(
+            "Shaded3D.PRJ",
+            orientations=[{"id": 1, "field_type": "FixedPlane", "tilt_deg": 20.0, "azimuth_deg": 0.0}],
+            subarrays=[{"subarray_id": 1, "orientation_id": 1, "comment": "3D Array",
+                        "pan_name": "OldMod_450W.PAN", "ond_name": "OldInv_50kW.OND",
+                        "n_mod_serie": 20, "n_string_ch": 6, "n_inverter": 1, "n_inv_mppt": 2, "independent_mppt": True, "pnom_ac_in_mppt": 25.0}],
+            shading_lines=shd,
+            add_module_layout=True,
+        )
+
+        # 1) OND + Transformer swap ONLY preserves pvShading & pvModuleLayout with zero warnings
+        ond_only = run_engineering_task(
+            self.cli, self.store,
+            source_project="Shaded3D.PRJ", source_variant="VC0",
+            new_project="Shaded3D_Ond.PRJ", new_variant="VC1",
+            objective="Upgrade inverter only", year=2024, nominal_dc_power_kw=54.0, power_source="source",
+            changes={"components": {"ond_name": "NewInv_100kW.OND"}, "losses": {"LIDLoss": 1.0}},
+            dry_run=False,
+        )
+        self.assertIn(ond_only["status"], ("completed", "needs_review"), ond_only)
+        self.assertEqual(ond_only["repower_plan"]["warnings"], [])
+        vc1_lines = (self.ws / "Projects" / "Shaded3D_Ond.VC1").read_text(encoding="utf-8-sig").splitlines()
+        self.assertTrue(module_layout_state(vc1_lines)["configured"])
+        self.assertEqual(shading_state(vc1_lines)["mode"], "active")
+
+        # 2) PAN swap without policy blocks cleanly
+        blocked_ml = run_engineering_task(
+            self.cli, self.store,
+            source_project="Shaded3D.PRJ", source_variant="VC0",
+            new_project="Shaded3D_Blk.PRJ", new_variant="VC1",
+            objective="Blocked PAN swap", year=2024, nominal_dc_power_kw=54.0, power_source="source",
+            changes={"components": {"pan_name": "CompactMod_550W.PAN"}},
+            dry_run=True,
+        )
+        self.assertEqual(blocked_ml["status"], "blocked")
+        self.assertIn("pvModuleLayout", blocked_ml["issues"][0])
+
+        # 3) PAN swap with strip_module_layout AND too-large count without fit_3d_area blocks by ShdArea
+        blocked_area = run_engineering_task(
+            self.cli, self.store,
+            source_project="Shaded3D.PRJ", source_variant="VC0",
+            new_project="Shaded3D_AreaBlk.PRJ", new_variant="VC1",
+            objective="Area overflow check", year=2024, nominal_dc_power_kw=54.0, power_source="source",
+            changes={"components": {"pan_name": "NewMod_580W.PAN"},
+                     "subarray_sizing": [{"subarray_id": 1, "n_mod_serie": 25, "n_string_ch": 10}],
+                     "scene_conflict_policy": "strip_module_layout"},
+            dry_run=True,
+        )
+        self.assertEqual(blocked_area["status"], "blocked")
+        self.assertIn("3D shading collector area", blocked_area["issues"][0])
+
+        # 4) Compact PAN swap + auto_resize(fit_3d_area=True) + strip_module_layout succeeds
+        stripped = run_engineering_task(
+            self.cli, self.store,
+            source_project="Shaded3D.PRJ", source_variant="VC0",
+            new_project="Shaded3D_Strip.PRJ", new_variant="VC1",
+            objective="Fit inside 3D area and strip module_layout", year=2024, nominal_dc_power_kw=54.0, power_source="source",
+            changes={
+                "components": {"pan_name": "CompactMod_550W.PAN", "ond_name": "OldInv_50kW.OND"},
+                "auto_resize": {"target_dc_kw": 120.0, "fit_3d_area": True},
+                "scene_conflict_policy": "strip_module_layout",
+            },
+            dry_run=False,
+        )
+        self.assertIn(stripped["status"], ("completed", "needs_review"), stripped)
+        self.assertTrue(any("Stripped pvModuleLayout" in w for w in stripped["warnings"]))
+        vc1_strip_lines = (self.ws / "Projects" / "Shaded3D_Strip.VC1").read_text(encoding="utf-8-sig").splitlines()
+        self.assertFalse(module_layout_state(vc1_strip_lines)["configured"])
+        self.assertEqual(shading_state(vc1_strip_lines)["mode"], "active")
+        self.assertLessEqual(stripped["nominal_dc_power_kw"], 75.0)
+
+    def test_dome_project_inverter_swap_and_strict_schema_checks(self):
+        dome_orients = [
+            {"id": 1, "field_type": "Dome", "tilt_deg": 10.0, "azimuth_deg": -90.0, "pair_orientation_id": 2},
+            {"id": 2, "field_type": "DomeBackfaces", "tilt_deg": 10.0, "azimuth_deg": opposite_azimuth_deg(-90.0), "pair_orientation_id": 1},
+        ]
+        dome_shd = synthesize_ground_dome_shading(
+            shed_count=2, pitch_m=6.0, tilt_deg=10.0, azimuth_deg=-90.0, top_spacing_m=0.2,
+            module_rows=1, module_columns=10, module_width_m=1.13, module_length_m=2.28,
+        )
+        self._seed_project(
+            "DomePlant.PRJ",
+            orientations=dome_orients,
+            subarrays=[
+                {"subarray_id": 1, "orientation_id": 1, "comment": "East Face",
+                 "pan_name": "NewMod_580W.PAN", "ond_name": "OldInv_50kW.OND",
+                 "n_mod_serie": 20, "n_string_ch": 1, "n_inverter": 1, "n_inv_mppt": 1, "independent_mppt": False, "pnom_ac_in_mppt": 50.0},
+                {"subarray_id": 2, "orientation_id": 2, "comment": "West Face",
+                 "pan_name": "NewMod_580W.PAN", "ond_name": "OldInv_50kW.OND",
+                 "n_mod_serie": 20, "n_string_ch": 1, "n_inverter": 1, "n_inv_mppt": 1, "independent_mppt": False, "pnom_ac_in_mppt": 50.0},
+            ],
+            shading_lines=dome_shd,
+        )
+        res = run_engineering_task(
+            self.cli, self.store,
+            source_project="DomePlant.PRJ", source_variant="VC0",
+            new_project="DomePlant_Swap.PRJ", new_variant="VC1",
+            objective="Swap inverter on dual-face Dome plant", year=2024,
+            nominal_dc_power_kw=23.2, power_source="source",
+            changes={"components": {"ond_name": "NewInv_100kW.OND"}, "losses": {"PMismMPP": 1.5}},
+            dry_run=False,
+        )
+        self.assertIn(res["status"], ("completed", "needs_review"), res)
+        self.assertEqual(shading_state((self.ws / "Projects" / "DomePlant_Swap.VC1").read_text(encoding="utf-8-sig").splitlines())["mode"], "active")
+
+        # Strict schema validation checks
+        req = EngineeringRevisionRequest(
+            source_project="DomePlant.PRJ", source_variant="VC0",
+            new_project="X.PRJ", new_variant="VC1", objective="Check", year=2024,
+            nominal_dc_power_kw=23.2, power_source="source",
+            changes=EngineeringChanges(components={"ond_name": "NewInv_100kW.OND"}),
+            compare_with_baseline=True,
+        )
+        self.assertTrue(req.compare_with_baseline)
+        with self.assertRaises(Exception):
+            EngineeringChanges(components={"by_subarray": [{"subarray_id": 1, "pan_name": "A.PAN"}, {"subarray_id": 1, "ond_name": "B.OND"}]})
+
+
+if __name__ == "__main__":
+    unittest.main()

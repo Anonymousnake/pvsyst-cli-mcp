@@ -20,7 +20,14 @@ from pvsyst_auto.engineering.comparison import build_project_handoff
 from pvsyst_auto.project.paths import project_name, safe_filename, variant_id, workspace_file, write_json
 from pvsyst_auto.results import POWER_TO_KW, annual_summary, fingerprint, verify_native_csv_context, verify_pdf_header
 from pvsyst_auto.project.tracking import create_tracking_variant
+from pvsyst_auto.scene.reader import shading_state
 from pvsyst_auto.weather.preparation import inspect_met_calendar
+from pvsyst_auto.workflows.repower import (
+    BROWNFIELD_CHANGE_KEYS,
+    build_baseline_comparison,
+    execute_repower_revision,
+    should_use_repower_pipeline,
+)
 from pvsyst_auto.validation import CLI_TRACKING_BUILDS
 ASSET_FOLDERS = {"Sites": (".SIT",), "Meteo": (".MET",), "ComposPV/PVmodules": (".PAN",),
                  "ComposPV/Inverters": (".OND",), "ComposPV/Batteries": (".BTR",),
@@ -184,7 +191,8 @@ def _context(path, project, variant, site, meteo):
 def run_engineering_task(cli, store, *, source_project, source_variant, new_project, new_variant,
                          objective, year, nominal_dc_power_kw, power_source, changes,
                          declarations=None, report_pages=None, dry_run=True,
-                         load_manifest_name="", availability=None):
+                         load_manifest_name="", availability=None,
+                         compare_with_baseline=False, baseline_csv_name=None, economics=None):
     """One isolated revision and one native annual execution; no automatic retry."""
     record = {"operation": "engineering_revision", "schema_version": 1, "status": "blocked",
               "stage": "preflight", "dry_run": dry_run, "native_consumption_verified": False,
@@ -201,9 +209,16 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
             if type(year) is not int or not 1969 <= year <= 2068: raise ValueError("Annual year must be an integer in 1969..2068")
             if (type(nominal_dc_power_kw) not in (int, float) or not math.isfinite(nominal_dc_power_kw) or nominal_dc_power_kw <= 0):
                 raise ValueError("Declare a positive finite nominal DC power in kWp")
-            if not isinstance(changes, dict) or set(changes) - {"tilt", "azimuth", "losses", "tracking", "storage"}:
-                raise ValueError("Use supported explicit orientation, loss or tracking changes")
+            if type(compare_with_baseline) is not bool:
+                raise ValueError("compare_with_baseline must be a strict boolean")
+            allowed_changes = {"tilt", "azimuth", "losses", "tracking", "storage", *BROWNFIELD_CHANGE_KEYS}
+            if not isinstance(changes, dict) or set(changes) - allowed_changes:
+                raise ValueError("Use supported explicit orientation, loss, tracking, storage, or brownfield repower changes")
             if report_pages is not None: validate_report_pages(report_pages)
+            if baseline_csv_name:
+                safe_filename(baseline_csv_name, ".csv")
+                if not workspace_file(store.workspace, "Results", baseline_csv_name, ".csv").is_file():
+                    raise FileNotFoundError(f"Baseline CSV not found in Results: {baseline_csv_name}")
             original = store.inspect_project(source_project)
             if source_variant not in original["variants"]: raise ValueError("Source variant is missing")
             if new_variant in original["variants"]: raise ValueError("Choose a new variant absent from the source project")
@@ -213,17 +228,29 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
             if source_handoff["status"] == "blocked": raise ValueError("Source handoff is blocked: " + str(source_handoff["issues"]))
             parameters = store.inspect_parameters(source_project, source_variant)
             structure = store.validate_structure(source_project, source_variant)
-            if (structure["valid"] is not True or structure["system_type"] != "Grid"
-                    or len(parameters["subarrays"]) != 1 or len(parameters["orientations"]) != 1):
-                raise ValueError("Revision supports one completely checked Grid subarray and orientation")
+            if structure["valid"] is not True or structure["system_type"] != "Grid":
+                raise ValueError("Revision supports valid Grid designs")
             data = store._read(store._path(source_project, source_variant))
             _, lines = store._text(data)
-            if set(changes) & {"tilt", "azimuth", "tracking"}: store._require_no_geometry(lines)
             blocks = objects("".join(lines))
             storage_mode = any(block.object_type == "pvGridStorage" for block in blocks)
             if not storage_mode and (any(block.object_type == "pvLoad" for block in blocks)
                                      or load_manifest_name or availability is not None or "storage" in changes):
                 raise ValueError("Load/profile declarations require an existing native AC storage system")
+            if not storage_mode and should_use_repower_pipeline(parameters, shading_state(lines), changes):
+                return execute_repower_revision(
+                    cli, store,
+                    source_project=source_project, source_variant=source_variant,
+                    new_project=new_project, new_variant=new_variant,
+                    objective=objective, year=year,
+                    nominal_dc_power_kw=nominal_dc_power_kw, power_source=power_source,
+                    changes=changes, declarations=declarations, report_pages=report_pages,
+                    dry_run=dry_run, compare_with_baseline=compare_with_baseline,
+                    baseline_csv_name=baseline_csv_name, economics=economics,
+                )
+            if len(parameters["subarrays"]) != 1 or len(parameters["orientations"]) != 1:
+                raise ValueError("Revision supports one completely checked Grid subarray and orientation")
+            if set(changes) & {"tilt", "azimuth", "tracking"}: store._require_no_geometry(lines)
             root = next(block for block in blocks if not block.path)
             if not storage_mode and root.one("PRCorrTemp")[1] != "False": raise ValueError("Standard annual grid PR requires PRCorrTemp=False")
             array = parameters["subarrays"][0]
@@ -397,6 +424,17 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
             record["warnings"].extend(run.get("warnings", []))
             record["warnings"].extend(record["metrics"].get("diagnostic_flags", []))
             record["warnings"].extend(record.get("storage_output", {}).get("review_items", []))
+            if compare_with_baseline and not storage_mode:
+                save("baseline_comparison")
+                record["baseline_vs_revised"] = build_baseline_comparison(
+                    cli, store,
+                    source_project=source_project, source_variant=source_variant,
+                    new_project=new_project, new_variant=new_variant,
+                    year=year, site_name=assets["site"]["name"], meteo_name=assets["meteo"]["name"],
+                    baseline_dc_kw=float(nominal_dc_power_kw), revised_dc_kw=float(nominal_dc_power_kw),
+                    revised_metrics={**record["metrics"], "csv_path": str(paths["csv"])},
+                    baseline_csv_name=baseline_csv_name, economics=economics, variables=variables,
+                )
             record.update(stage="completed", native_consumption_verified=True, hourly_rows=count, numeric_columns=headers[1:])
             review = (record["database_references"] or run.get("warnings") or calendar["warnings"]
                       or record["metrics"].get("diagnostic_flags") or record.get("storage_output", {}).get("review_items")
