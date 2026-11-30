@@ -16,7 +16,7 @@ from pvsyst_auto.native.cli import PVsystCLI, PVsystError, _is_transient_simulat
 from pvsyst_auto.native import _winlaunch as ini, load as native_load
 from pvsyst_auto.api import context as server
 import pvsyst_auto.api.projects as api_projects
-import pvsyst_auto.api.simulation as api_results
+import pvsyst_auto.api.results as api_results
 import pvsyst_auto.api.simulation as api_simulation
 import json
 from pvsyst_auto.project import paths

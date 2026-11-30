@@ -133,7 +133,7 @@ class RealMcpServerWorkflowsE2E(unittest.TestCase):
         seconds = sim.get("seconds")
         self.assertTrue(seconds is None or (isinstance(seconds, int) and seconds >= 0))
 
-    def _mcp_params(self):
+    def _mcp_params(self, tool_groups: str | None = None):
         env = dict(
             os.environ,
             PVSYST_CLI=str(self.cli),
@@ -141,7 +141,10 @@ class RealMcpServerWorkflowsE2E(unittest.TestCase):
             PVSYST_BUILTIN_COMPONENTS=str(self.cli.parent / "DataRO" / "PVsyst8.1_Data" / "ComposPV"),
             PYTHONDONTWRITEBYTECODE="1",
         )
-        env.pop("PVSYST_TOOL_GROUPS", None)
+        if tool_groups is None:
+            env.pop("PVSYST_TOOL_GROUPS", None)
+        else:
+            env["PVSYST_TOOL_GROUPS"] = tool_groups
         return StdioServerParameters(
             command=sys.executable,
             args=[str(REPO / "pvsyst_mcp_server.py")],
@@ -274,7 +277,7 @@ class RealMcpServerWorkflowsE2E(unittest.TestCase):
 
     def test_mcp_dc_cabling_unavail_and_storage_combo_e2e(self):
         async def run():
-            async with stdio_client(self._mcp_params()) as (read, write):
+            async with stdio_client(self._mcp_params(tool_groups="all")) as (read, write):
                 async with ClientSession(read, write) as session:
                     await session.initialize()
 

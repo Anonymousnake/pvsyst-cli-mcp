@@ -71,7 +71,8 @@ PROFILES: MappingProxyType[str, PVsystProfile] = MappingProxyType(
 DEFAULT_PROFILE: PVsystProfile = PROFILES["8.1"]
 EXPECTED_WORKSPACE_BASENAME: str = DEFAULT_PROFILE.workspace_basename
 WORKSPACE_DIR_PATTERN = re.compile(r"^PVsyst(\d+)\.(\d+)(?:\.\d+)?_Data$", re.I)
-VERSION_PATTERN = re.compile(r"\b(\d+)\.(\d+)(?:\.\d+)?\b")
+SUPPORTED_WORKSPACE_MAJOR = 8
+VERSION_PATTERN = re.compile(r"(?<![A-Za-z0-9.])v?(\d+)\.(\d+)(?:\.\d+)?\b", re.I)
 
 SHADING_FLAGS: dict[str, str] = dict(DEFAULT_PROFILE.shading_flags)
 INDEPENDENT_MPPT_BIT: int = DEFAULT_PROFILE.independent_mppt_bit
@@ -81,9 +82,10 @@ GRID_LIMIT_ENABLED_BIT: int = DEFAULT_PROFILE.grid_limit_enabled_bit
 
 
 def is_standard_workspace_basename(name_or_path: str | Path) -> bool:
-    """Return True when the basename matches standard PVsystX.Y_Data naming."""
+    """Return True only when the basename matches PVsyst8.x_Data naming."""
     text = name_or_path.name if isinstance(name_or_path, Path) else Path(str(name_or_path)).name
-    return bool(WORKSPACE_DIR_PATTERN.fullmatch(text.strip()))
+    match = WORKSPACE_DIR_PATTERN.fullmatch(text.strip())
+    return bool(match and int(match.group(1)) == SUPPORTED_WORKSPACE_MAJOR)
 
 
 def resolve_profile(version_or_workspace: str | Path | None = None) -> tuple[PVsystProfile, str | None]:
@@ -95,15 +97,17 @@ def resolve_profile(version_or_workspace: str | Path | None = None) -> tuple[PVs
     """
     if version_or_workspace is None:
         return DEFAULT_PROFILE, None
-    raw = version_or_workspace.name if isinstance(version_or_workspace, Path) else str(version_or_workspace)
+    is_path_input = isinstance(version_or_workspace, Path)
+    raw = version_or_workspace.name if is_path_input else str(version_or_workspace)
     text = raw.strip()
     if not text:
         return DEFAULT_PROFILE, None
-    if "\\" in text or "/" in text:
-        leaf = Path(text).name
-        if WORKSPACE_DIR_PATTERN.fullmatch(leaf):
-            text = leaf
-    match = WORKSPACE_DIR_PATTERN.fullmatch(text) or VERSION_PATTERN.search(text)
+    has_path_sep = "\\" in text or "/" in text
+    if has_path_sep:
+        text = Path(text).name
+        match = WORKSPACE_DIR_PATTERN.fullmatch(text)
+    else:
+        match = WORKSPACE_DIR_PATTERN.fullmatch(text) or (None if is_path_input else VERSION_PATTERN.search(text))
     if not match:
         return (
             DEFAULT_PROFILE,

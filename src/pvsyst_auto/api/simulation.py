@@ -363,6 +363,23 @@ _COMPAT_EXPORTS = {
 }
 
 
+__all__ = sorted(
+    {
+        "BatchSweepRequest",
+        "pvsyst_build_sfi",
+        "pvsyst_optimize_bess_sizing",
+        "pvsyst_optimize_variant",
+        "pvsyst_prepare_sourced_design",
+        "pvsyst_run_batch_sweep",
+        "pvsyst_run_house_task",
+        "pvsyst_run_simulation",
+        "pvsyst_run_sourced_house_task",
+        "pvsyst_simulate_design",
+    }
+    | set(_COMPAT_EXPORTS)
+)
+
+
 def __dir__() -> list[str]:
     return sorted(set(globals()) | set(_COMPAT_EXPORTS))
 

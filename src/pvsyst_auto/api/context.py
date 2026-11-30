@@ -281,7 +281,7 @@ WORKFLOW_GUIDE_MD = """# PVsyst CLI MCP — Agent Workflow Playbook
 1. `pvsyst_project_handoff(project=..., variant=...)` to inspect equipment, counts, weather, load, and storage
 2. Load (skip for `peak_shaving`): `pvsyst_create_native_load_variant` (`constant` / `monthly` / `daily` / `household` / `probability`) or `pvsyst_prepare_load_profile` (hourly CSV in `UserData`; required for `self_consumption` and `weak_grid`)
 3. Storage: `pvsyst_create_grid_storage_system` (`self_consumption` / `weak_grid` require `load_manifest_name`; `peak_shaving` requires a source variant without `pvLoad` and must omit `load_manifest_name`; `power_shift` accepts either; `weak_grid` also supports deterministic `mode="generated"` outage schedules)
-4. Revisions, MV/HV Transformers & Orientation: `pvsyst_run_engineering_task` (or opt-in `expert` `pvsyst_configure_transformers` / `pvsyst_convert_orientation`)
+4. Revisions & Transformers vs Orientation Conversion: `pvsyst_run_engineering_task` applies isolated revisions (angles/losses, PAN/OND swaps, sizing, cabling, MV/HV transformers, AC storage); opt-in `expert` `pvsyst_convert_orientation` converts an existing variant's orientation type in-place (`fixed`/`seasonal`/`sheds`/`tracker_ns`/`tracker_2axis`/`dome`)
 5. Simulate & read: `pvsyst_build_sfi(variables="grid_storage" | "transformers" | "stand_alone")` -> `pvsyst_run_simulation` -> `pvsyst_read_results`
 
 ## 4. Stand-Alone Off-Grid PV + BESS + Backup Genset (`pvsyst_simulate_design`)
@@ -681,7 +681,17 @@ def _maybe_autoload_active_tools() -> None:
         if mod is not None and not getattr(mod, "_TOOLS_READY", False):
             return
     _AUTOLOAD_DONE = True
-    load_active_tools()
+    try:
+        load_active_tools()
+    except ImportError as exc:
+        _AUTOLOAD_DONE = False
+        # Concurrent first-import of context + a split api module triggers _DeadlockError;
+        # the sibling module's trailing _maybe_autoload_active_tools() finishes registration.
+        if "deadlock" not in str(exc).lower() and type(exc).__name__ != "_DeadlockError":
+            raise
+    except BaseException:
+        _AUTOLOAD_DONE = False
+        raise
 
 
 def main():
