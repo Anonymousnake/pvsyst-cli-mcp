@@ -8,6 +8,7 @@ import re
 from pvsyst_auto.pvobject import pan_validation_fields, root_block
 from pvsyst_auto.engineering.sizing import plan_capacity
 from pvsyst_auto.native.cli import PVsystError
+from pvsyst_auto.native.profile import DEFAULT_PROFILE, INDEPENDENT_MPPT_BIT
 from pvsyst_auto.project.circuit import circuit_nodes, inventory as grid_inventory, positive_integer, resize_capacity, set_independent_mppt
 from pvsyst_auto.project.paths import project_path
 from pvsyst_auto.project.synthesize import (
@@ -26,8 +27,8 @@ from pvsyst_auto.validation import NATIVE_TEXT_OR_SEED, SEED_LABEL
 
 SEED_STEM, SEED_VARIANT, SEED_SUBARRAY = "_DEMO_Residential", "VC0", 1
 SEED_VERSIONS = NATIVE_TEXT_OR_SEED
-DATA_RO_FOLDER, CLI_VERSION = re.compile(r"PVsyst8\.1(?:\.\d+)?_Data", re.I), re.compile(r"\b8\.1(?:\.\d+)?\b")
-MAX_MPPT_INPUTS, INDEPENDENT_MPPT_BIT = 64, 0x400
+DATA_RO_FOLDER, CLI_VERSION = re.compile(DEFAULT_PROFILE.data_ro_pattern, re.I), re.compile(DEFAULT_PROFILE.cli_version_pattern)
+MAX_MPPT_INPUTS = 64
 RETAINED_FIELDS = ("NModSerie", "LIDLoss", "PMismMPP", "PQualityModU", "PQualityModI", "PQualityModP", "PMismUFixe", "PNomAC_InMPPT")
 
 

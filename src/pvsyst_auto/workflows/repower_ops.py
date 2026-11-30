@@ -12,6 +12,7 @@ from pvsyst_auto.energy.dc import _format_res, _number, _resolve_pan_stc
 from pvsyst_auto.energy.system import AC_FLAG, METALS as AC_METALS, SECTIONS as AC_SECTIONS, _ac_length
 from pvsyst_auto.energy.transformers import apply_transformers_to_variant_lines
 from pvsyst_auto.native.headless import strip_result_cache
+from pvsyst_auto.native.profile import SHADING_ELEC_STRIP_MASK, VC_ROOT_SHADING_ELEC_MASK
 from pvsyst_auto.project.bifacial import pan_is_bifacial, replace_bifacial
 from pvsyst_auto.project.circuit import circuit_nodes
 from pvsyst_auto.project.circuit_branches import validate_structure_lines
@@ -20,8 +21,6 @@ from pvsyst_auto.project.variant_updates import ALLOWED_ORIENTATION
 
 LOSS_FIELDS = frozenset({"LIDLoss", "PMismMPP", "ModuleQualityLoss", "UFactor", "ageing"})
 # Removing pvModuleLayout returns verified $20100900 detailed ShdElec shading to linear $20000100.
-SHADING_ELEC_STRIP_MASK = 0x00100840
-VC_ROOT_SHADING_ELEC_MASK = 0x00000C40
 
 
 def extract_cable_def_lines(lines: list[str], node) -> list[str]:
