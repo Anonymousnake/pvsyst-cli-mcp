@@ -686,15 +686,22 @@ def generate_report(
 
     ranking_rows_html = []
     if econ_result:
+        label_order = {sc["label"]: idx for idx, sc in enumerate(parsed_scenarios)}
         if rank_by == "annual_yield_kwh":
-            ordered_ranking = sorted(econ_result["ranking"], key=lambda r: -float(r["year1_energy_kwh"]))
+            ordered_ranking = sorted(
+                econ_result["ranking"],
+                key=lambda r: (-float(r["year1_energy_kwh"]), label_order.get(r["label"], 0)),
+            )
             rank_labels = [str(i) for i in range(1, len(ordered_ranking) + 1)]
         elif rank_by == "specific_yield":
             def _sy_val(r: dict[str, Any]) -> float:
                 sc_m = next((s for s in parsed_scenarios if s["label"] == r["label"]), None)
                 dc = sc_m.get("installed_dc_kw") if sc_m else None
                 return float(r["year1_energy_kwh"]) / float(dc) if (dc and dc > 0) else 0.0
-            ordered_ranking = sorted(econ_result["ranking"], key=lambda r: -_sy_val(r))
+            ordered_ranking = sorted(
+                econ_result["ranking"],
+                key=lambda r: (-_sy_val(r), label_order.get(r["label"], 0)),
+            )
             rank_labels = [str(i) for i in range(1, len(ordered_ranking) + 1)]
         else:
             ordered_ranking = econ_result["ranking"]

@@ -124,6 +124,7 @@ class EconomicsFinancialConfig(_StrictModel):
     opex_escalation_pct: StrictNum = 2.0
     tariff_escalation_pct: StrictNum = 0.0
     capex_per_kw: StrictNum | None = None
+    capex_per_kw_dc: Annotated[StrictNum, Field(ge=0)] | None = None
     battery_capex_per_kwh: StrictNum | None = None
     fixed_capex: StrictNum = 0.0
     opex_per_kw_year: StrictNum = 0.0

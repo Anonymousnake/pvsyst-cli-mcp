@@ -708,7 +708,9 @@ class RepowerWorkflowTests(unittest.TestCase):
             .replace("      ACWireLength=0.0", "      ACWireLength=33.5")
             .replace("      LightSoaking=0.00", "      LightSoaking=0.80")
             .replace("      PMismUFixe=2.50", "      PMismUFixe=1.10")
+            .replace("      PVObject_IAM=pvIAM", "      PVObject_IAM = pvIAM")
             .replace("          Point_7=80.0,0.67885", "          Point_7=80.0,0.55000")
+            .replace("      WiringResistance=TWiringResistance", "      WiringResistance = TWiringResistance")
             .replace("        Resistivity=18.800", "        Resistivity=28.000")
         )
         write_utf8_crlf(vc0_path, vc0_txt)
@@ -847,8 +849,18 @@ class RepowerWorkflowTests(unittest.TestCase):
         )
         self.assertEqual(temp_ok["status"], "ready", temp_ok)
 
-        # 7) financial.capex_per_kw_dc takes precedence over top-level capex_per_kw_dc fallback
+        # 7) financial.capex_per_kw_dc accepted on wire schema & takes precedence over top-level capex_per_kw_dc
         from pvsyst_auto.workflows.repower_baseline import resolve_revised_capex
+        req_capex = EngineeringRevisionRequest.model_validate({
+            "source_project": "VoltCheck.PRJ", "source_variant": "VC0",
+            "new_project": "ZeroCapex2.PRJ", "new_variant": "VC1",
+            "objective": "Wire schema financial.capex_per_kw_dc", "year": 2024,
+            "nominal_dc_power_kw": 100.0, "power_source": "source",
+            "changes": {"losses": {"LIDLoss": 1.0}},
+            "compare_with_baseline": True,
+            "economics": {"financial": {"capex_per_kw_dc": 1000.0}, "capex_per_kw_dc": 0.0},
+        })
+        self.assertEqual(req_capex.economics.financial.capex_per_kw_dc, 1000.0)
         self.assertAlmostEqual(
             resolve_revised_capex(
                 {"financial": {"capex_per_kw_dc": 1000.0}, "capex_per_kw_dc": 0.0}, 100.0,

@@ -168,16 +168,17 @@ def _apply_asym_split_to_lines(lines: list[str], split_spec: dict, eol: str) -> 
     if src_sub_blk is not None:
         src_slice = [ln.rstrip("\r\n") for ln in lines[src_sub_blk.line:src_sub_blk.end_line + 1]]
 
-        def _extract_subblock(start_prefix: str, end_exact: str) -> list[str] | None:
+        def _extract_subblock(key_name: str, obj_val: str, end_exact: str) -> list[str] | None:
+            pat = re.compile(rf"^{re.escape(key_name)}\s*=\s*{re.escape(obj_val)}\b")
             for idx_s, raw_l in enumerate(src_slice):
-                if raw_l.strip().startswith(start_prefix):
+                if pat.match(raw_l.strip()):
                     for idx_e in range(idx_s + 1, len(src_slice)):
                         if src_slice[idx_e].strip() == end_exact:
                             return src_slice[idx_s:idx_e + 1]
             return None
 
-        src_iam = _extract_subblock("PVObject_IAM=pvIAM", "End of PVObject pvIAM")
-        src_wir = _extract_subblock("WiringResistance=TWiringResistance", "EndTags")
+        src_iam = _extract_subblock("PVObject_IAM", "pvIAM", "End of PVObject pvIAM")
+        src_wir = _extract_subblock("WiringResistance", "TWiringResistance", "EndTags")
         if src_iam or src_wir:
             rebuilt_sub: list[str] = []
             i_s = 0

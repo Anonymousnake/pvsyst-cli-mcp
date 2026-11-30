@@ -500,7 +500,7 @@ class DesignSelectorTests(unittest.TestCase):
             self.assertEqual(inter_rej["status"], "blocked", inter_rej)
             self.assertEqual(inter_rej["rejected_candidates"][0]["code"], "EXCEEDS_GRID_AC_LIMIT")
 
-            # 8) max_table_columns enforced in _build_ground_layout_spec
+            # 8) max_table_columns & 2x10 multi-row tracker whole-string factor + 64-exclusion speed & thin-exclusion clip
             max_col_res = compare_design_options(
                 cli, store, dry_run=True, confirm=False,
                 spec=_base_spec(
@@ -509,6 +509,58 @@ class DesignSelectorTests(unittest.TestCase):
                 ),
             )
             self.assertEqual(max_col_res["status"], "ready", max_col_res)
+
+            from pvsyst_auto.scene.exclusions import usable_rects_for_parcel
+            from pvsyst_auto.workflows.design_selector import _factor_regular_3d_grid
+            from pvsyst_auto.workflows.report import generate_report
+            import time
+
+            self.assertEqual(
+                _factor_regular_3d_grid(
+                    160, preferred_rows=2, preferred_cols=10, max_sheds=8,
+                    usable_row_span_m=100.0, usable_col_span_m=20.0, pitch_m=6.0,
+                    table_depth_m=4.5, cell_w_m=1.15, max_cols=10, tracker_series=20,
+                ),
+                (8, 2, 10),
+            )
+            thin_r = usable_rects_for_parcel(
+                [[0, 0], [100, 0], [100, 100], [0, 100]], setback_m=2.0,
+                exclusions=[[[0, 49.9], [100, 49.9], [100, 50.1], [0, 50.1]]],
+                is_rect=True, bbox_w=100.0, bbox_d=100.0,
+            )
+            self.assertTrue(all(r[3] <= 49.9 + 1e-6 or r[1] >= 50.1 - 1e-6 for r in thin_r))
+            l_off = usable_rects_for_parcel(
+                [[1000, 1000], [1080, 1000], [1080, 1030], [1030, 1030], [1030, 1080], [1000, 1080]],
+                setback_m=2.0, exclusions=None, is_rect=False, bbox_w=80.0, bbox_d=80.0,
+            )
+            self.assertTrue(all(r[0] >= 1002.0 - 1e-6 and r[1] >= 1002.0 - 1e-6 for r in l_off))
+
+            t0 = time.perf_counter()
+            ex64 = [[[10 + i * 10, 10 + j * 10], [15 + i * 10, 10 + j * 10], [15 + i * 10, 15 + j * 10], [10 + i * 10, 15 + j * 10]] for i in range(8) for j in range(8)]
+            r64 = usable_rects_for_parcel(
+                [[0, 0], [800, 0], [800, 800], [0, 800]], setback_m=2.0,
+                exclusions=ex64, is_rect=True, bbox_w=800.0, bbox_d=800.0,
+            )
+            self.assertLess(time.perf_counter() - t0, 1.0)
+            self.assertTrue(r64)
+
+            # 9) Tied annual_yield_kwh in generate_report keeps First scenario at #1 even when Second has better NPV
+            csv1 = (ws / "Results" / "LcoeRank_01_Sheds_Standard_annual_2024.csv")
+            write_utf8_crlf(ws / "Results" / "TieA.csv", csv1.read_text(encoding="utf-8-sig"))
+            write_utf8_crlf(ws / "Results" / "TieB.csv", csv1.read_text(encoding="utf-8-sig"))
+            tie_rep = generate_report(
+                workspace=ws, store=store, output_name="TieYield.html", title="Tie Check",
+                scenarios=[
+                    {"label": "First", "csv_name": "TieA.csv", "installed_dc_kw": 500.0, "capex_total": 2000000.0, "annual_opex": 10000.0},
+                    {"label": "Second", "csv_name": "TieB.csv", "installed_dc_kw": 500.0, "capex_total": 1000000.0, "annual_opex": 5000.0},
+                ],
+                financial={"currency": "USD", "project_life_years": 25, "discount_rate_pct": 6.5},
+                tariff={"mode": "feed_in", "feed_in_tariff": 0.14},
+                rank_by="annual_yield_kwh",
+            )
+            self.assertEqual(tie_rep["best_scenario"], "First")
+            tie_html = (ws / "Results" / "TieYield.html").read_text(encoding="utf-8")
+            self.assertLess(tie_html.index("<td>#1</td><td><strong>First</strong>"), tie_html.index("<td>#2</td><td><strong>Second</strong>"))
 
 
 if __name__ == "__main__":
