@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import subprocess
 import zipfile
-from pvsyst_auto.native.cli import PVsystError, VAR_GROUPS, build_sfi, validate_report_pages
+from pvsyst_auto.native.cli import PVsystError, VAR_GROUPS, build_sfi, iter_result_csv, result_units, validate_report_pages
 from pvsyst_auto.components.editor import objects
 from pvsyst_auto.engineering.comparison import build_project_handoff
 from pvsyst_auto.project.paths import project_name, safe_filename, variant_id, workspace_file, write_json
@@ -29,6 +29,7 @@ from pvsyst_auto.workflows.repower import (
     execute_repower_revision,
     should_use_repower_pipeline,
 )
+from pvsyst_auto.workflows.repower_baseline import preflight_repower_economics
 from pvsyst_auto.validation import CLI_TRACKING_BUILDS
 ASSET_FOLDERS = {"Sites": (".SIT",), "Meteo": (".MET",), "ComposPV/PVmodules": (".PAN",),
                  "ComposPV/Inverters": (".OND",), "ComposPV/Batteries": (".BTR",),
@@ -348,8 +349,9 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
             if any(path.exists() for path in paths.values()): raise FileExistsError("An engineering output already exists; choose a new project name")
             for option in ("input-sfi-file", "start-date", "end-date", "time-step", "site", "input-met-file"): cli._require("run-simulation", option)
             license_state = cli.license_info()
-            if license_state.get("status") == "TRIAL" and license_state.get("remaining_executions") == 0:
-                raise ValueError("PVsystCLI reports no remaining trial executions")
+            needed_runs = 2 if (compare_with_baseline and not baseline_csv_name and not storage_mode) else 1
+            if license_state.get("status") == "TRIAL" and (license_state.get("remaining_executions") or 0) < needed_runs:
+                raise ValueError(f"PVsystCLI trial requires {needed_runs} remaining execution(s)")
             version = cli.version()
             if baseline_csv_name:
                 b_check = check_baseline_csv_binding(
@@ -357,6 +359,10 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
                     source_project=source_project, source_variant=source_variant,
                     site_name=assets["site"]["name"], meteo_name=assets["meteo"]["name"],
                 )
+                try:
+                    annual_summary(b_check["csv_path"], year, float(nominal_dc_power_kw))
+                except csv.Error as exc:
+                    raise ValueError(f"Malformed baseline CSV '{baseline_csv_name}': {exc}") from exc
                 if b_check["warning"]:
                     record["warnings"].append(b_check["warning"])
             elif compare_with_baseline and not storage_mode:
@@ -367,6 +373,8 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
                     workspace_file(store.workspace, "Results", f"{stem}_baseline_{year}.pdf", ".pdf"),
                 )):
                     raise FileExistsError("Baseline comparison artifact already exists; choose a new project name")
+            if economics is not None:
+                preflight_repower_economics(store.workspace, economics, float(nominal_dc_power_kw), float(nominal_dc_power_kw))
             if tracking_mode and version not in CLI_TRACKING_BUILDS:
                 raise ValueError("Tracking revision requires a verified PVsystCLI build: " + ", ".join(CLI_TRACKING_BUILDS))
             record.update(status="ready", source_project=source_project, source_variant=source_variant,
@@ -453,6 +461,7 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
                     baseline_dc_kw=float(nominal_dc_power_kw), revised_dc_kw=float(nominal_dc_power_kw),
                     revised_metrics={**record["metrics"], "csv_path": str(paths["csv"])},
                     baseline_csv_name=baseline_csv_name, economics=economics, variables=variables,
+                    baseline_inputs_verified=(not any(r["kind"] in ("PAN", "OND") for r in record["database_references"])),
                 )
                 for w in record["baseline_vs_revised"].get("warnings", []):
                     if w not in record["warnings"]:

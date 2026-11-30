@@ -96,6 +96,14 @@ class DesignCandidateOverride(_StrictModel):
     top_spacing_m: Annotated[StrictNum, Field(ge=0.0, le=5.0)] | None = None
     max_table_columns: Annotated[StrictInt, Field(ge=1, le=500)] | None = None
 
+    @model_validator(mode="after")
+    def _normalize_label(self):
+        stripped = self.label.strip()
+        if not stripped:
+            raise ValueError("custom_candidates.label must not be blank")
+        self.label = stripped
+        return self
+
 
 class DesignOptionsRequest(_StrictModel):
     """Multi-architecture greenfield design selector bounded to <= 12 candidates under shared weather & constraints."""

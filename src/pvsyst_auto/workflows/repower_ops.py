@@ -115,12 +115,20 @@ def _apply_asym_split_to_lines(lines: list[str], split_spec: dict, eol: str) -> 
     comp = split_spec["comp"]
     orig_vals = split_spec["vals"]
     allocs = rec["subarray_allocations"]
-    old_flags = int(orig_vals["Flags"][1:], 16) if "Flags" in orig_vals else 0x001E0402
+    blocks_src = objects("".join(ln.rstrip("\r\n") + "\n" for ln in lines))
+    src_sid = int(split_spec.get("subarray_id") or 1)
+    src_sub_blk = next(
+        (b for b in blocks_src if b.object_type == "pvSubArray" and "SubArrayId" in b.fields and int(b.one("SubArrayId")[1]) == src_sid),
+        None,
+    )
+    raw_sub = lambda k: src_sub_blk.one(k)[1] if (src_sub_blk is not None and k in src_sub_blk.fields) else orig_vals.get(k)
+    old_flags_raw = raw_sub("Flags") or "$001E0402"
+    old_flags = int(old_flags_raw[1:], 16) if old_flags_raw.startswith("$") else 0x001E0402
     pmism_exp = not bool(old_flags & 0x00040000)
     pqual_exp = not bool(old_flags & 0x00100000)
-    orig_oid = int(orig_vals["NoOrientation"])
-    orig_dc = dc_cables.get(int(split_spec.get("subarray_id") or 1))
-    orig_ac = ac_cables.get(int(split_spec.get("subarray_id") or 1))
+    orig_oid = int(raw_sub("NoOrientation") or orig_vals["NoOrientation"])
+    orig_dc = dc_cables.get(src_sid)
+    orig_ac = ac_cables.get(src_sid)
 
     synth_subs = [
         {
@@ -136,24 +144,25 @@ def _apply_asym_split_to_lines(lines: list[str], split_spec: dict, eol: str) -> 
             "independent_mppt": True,
             "power_sharing_inverter_id": int(alloc.get("power_sharing_inverter_id", 0)),
             "pnom_ac_in_mppt": float(alloc["pnom_ac_in_mppt"]),
-            "lid_loss": float(orig_vals.get("LIDLoss") or 0.0),
-            "pmism_mpp": float(orig_vals.get("PMismMPP") or 2.0),
+            "lid_loss": float(raw_sub("LIDLoss") or 0.0),
+            "pmism_mpp": float(raw_sub("PMismMPP") or 2.0),
             "pmism_mpp_explicit": pmism_exp,
-            "module_quality_loss": float(orig_vals.get("PQualityModU") or 3.0),
+            "module_quality_loss": float(raw_sub("PQualityModU") or 3.0),
             "module_quality_loss_explicit": pqual_exp,
-            "dc_wiring_loss_pct": float(orig_vals.get("RSCablagePC") or 1.5),
-            "dc_wiring_resistance_mohm": float(orig_vals.get("RSCablageCh") or 0.0),
+            "dc_wiring_loss_pct": float(raw_sub("RSCablagePC") or 1.5),
+            "dc_wiring_resistance_mohm": float(raw_sub("RSCablageCh") or 0.0),
         }
         for idx, alloc in enumerate(allocs)
     ]
     circ_lines, sub_lines, _ = synthesize_circuit_and_subarrays(
         subarrays=synth_subs, default_pan=comp["target_pan"], default_ond=comp["target_ond"]
     )
-    # Preserve original LightSoaking / PMismUFixe / VDiodeSerie / distinct PQualityMod*
-    for field in ("LightSoaking", "PMismUFixe", "VDiodeSerie", "PQualityModI", "PQualityModP"):
-        if field in orig_vals:
+    # Preserve raw .VC0 subarray fields omitted from synthesize defaults or inspect_parameters
+    for field in ("LightSoaking", "PMismUFixe", "VDiodeSerie", "PQualityModI", "PQualityModP", "RSCablageCh", "RSCablagePC", "ACWireNoSect", "ACWireLength"):
+        raw_v = raw_sub(field)
+        if raw_v is not None:
             sub_lines = [
-                f"      {field}={orig_vals[field]}" if ln.strip().startswith(f"{field}=") else ln
+                f"      {field}={raw_v}" if ln.strip().startswith(f"{field}=") else ln
                 for ln in sub_lines
             ]
     # Re-inject inherited InverterNode AC and StringNode DC cable definitions into synthesized circuit

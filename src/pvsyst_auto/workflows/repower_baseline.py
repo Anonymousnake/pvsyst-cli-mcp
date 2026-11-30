@@ -1,6 +1,7 @@
 """Component resolution, 3D scene inspection, asset collection, and A/B baseline comparison helpers."""
 from __future__ import annotations
 
+import csv
 import hashlib
 import math
 from pathlib import Path
@@ -115,16 +116,27 @@ def _resolve_component_asset(
         meta["imp_stc"] = (fields.get("Imp") or {}).get("value")
         meta["isc_stc"] = (fields.get("ISC") or {}).get("value")
         meta["vmax_iec"] = (fields.get("VMaxIEC") or {}).get("value")
+        beta_voc_pct = -0.30
         try:
             root, comm = pan_blocks(text)
+            mu_voc = root.one("muVocSpec")[1] if "muVocSpec" in root.fields else None
+            if mu_voc is not None and meta["voc_stc"]:
+                mu_val = float(mu_voc)
+                # PVsyst stores muVocSpec in mV/degC (negative for crystalline Si)
+                cand_beta = (mu_val / 1000.0) / float(meta["voc_stc"]) * 100.0
+                if math.isfinite(cand_beta) and -1.0 <= cand_beta <= -0.05:
+                    beta_voc_pct = cand_beta
             width = _first_positive_float(root, comm, ("Width", "LargApp"))
             height = _first_positive_float(root, comm, ("Height", "LongApp"))
             if width and height:
                 meta["width_m"] = width
                 meta["height_m"] = height
                 meta["area_m2"] = width * height
-        except ValueError:
+        except (ValueError, TypeError):
             pass
+        if meta.get("voc_stc"):
+            voc_val = float(meta["voc_stc"])
+            meta["cold_voc_v"] = round(max(voc_val, voc_val * (1.0 + (beta_voc_pct / 100.0) * (-10.0 - 25.0))), 3)
     else:
         meta["pnom_ac_kw"] = (fields.get("PNomConv") or {}).get("value")
         meta["nb_mppt"] = int((fields.get("NbMPPT") or {}).get("value") or 1)
@@ -224,12 +236,15 @@ def check_baseline_csv_binding(
     base_csv = workspace_file(store.workspace, "Results", baseline_csv_name, ".csv")
     if not base_csv.is_file():
         raise FileNotFoundError(f"Baseline CSV not found in Results: {baseline_csv_name}")
-    verify_native_csv_context(
-        base_csv,
-        {"Project": source_project, "Simulation variant": Path(source_project).stem + "." + source_variant,
-         "Geographical Site": site_name, "Weather data": meteo_name},
-        mismatch_message="baseline_csv_name does not match source project/variant/site/weather",
-    )
+    try:
+        verify_native_csv_context(
+            base_csv,
+            {"Project": source_project, "Simulation variant": Path(source_project).stem + "." + source_variant,
+             "Geographical Site": site_name, "Weather data": meteo_name},
+            mismatch_message="baseline_csv_name does not match source project/variant/site/weather",
+        )
+    except csv.Error as exc:
+        raise ValueError(f"Malformed baseline CSV '{baseline_csv_name}': {exc}") from exc
     results_dir = workspace_file(store.workspace, "Results", "anchor.json", ".json").parent
     verified_manifest: str | None = None
     for mf in results_dir.glob("*.json"):
@@ -249,6 +264,43 @@ def check_baseline_csv_binding(
             else f"Baseline CSV '{baseline_csv_name}' was matched by CSV context headers only without a verified run manifest; historical input binding is unverified."
         ),
     }
+
+
+def resolve_revised_capex(economics: dict, revised_dc_kw: float) -> float:
+    """Resolve revised CAPEX explicitly so zero per-kW rates are never falsy-skipped."""
+    fin = economics["financial"]
+    if economics.get("repower_capex_total") is not None:
+        return float(economics["repower_capex_total"])
+    if economics.get("capex_per_kw_dc") is not None:
+        return float(economics["capex_per_kw_dc"]) * revised_dc_kw
+    if fin.get("capex_per_kw_dc") is not None:
+        return float(fin["capex_per_kw_dc"]) * revised_dc_kw
+    if fin.get("capex_per_kw") is not None:
+        return float(fin["capex_per_kw"]) * revised_dc_kw
+    raise ValueError("economics requires repower_capex_total, capex_per_kw_dc, or financial.capex_per_kw")
+
+
+def preflight_repower_economics(workspace: Path, economics: dict, baseline_dc_kw: float, revised_dc_kw: float) -> None:
+    """Validate financial/tariff parameters and CAPEX basis before running any simulation."""
+    fin = dict(economics["financial"])
+    if economics.get("capex_per_kw_dc") is not None and "capex_per_kw_dc" not in fin:
+        fin["capex_per_kw_dc"] = economics["capex_per_kw_dc"]
+    rev_capex = resolve_revised_capex(economics, revised_dc_kw)
+    evaluate_economics(
+        workspace=workspace,
+        scenarios=[
+            {
+                "label": "Baseline", "annual_yield_kwh": 1000.0,
+                "installed_dc_kw": baseline_dc_kw, "capex_total": float(economics.get("baseline_remaining_capex", 0.0)),
+            },
+            {
+                "label": "Revised", "annual_yield_kwh": 1000.0,
+                "installed_dc_kw": revised_dc_kw, "capex_total": rev_capex,
+            },
+        ],
+        financial=fin,
+        tariff=economics.get("tariff"),
+    )
 
 
 def build_baseline_comparison(
@@ -333,14 +385,7 @@ def build_baseline_comparison(
         if economics.get("capex_per_kw_dc") is not None and "capex_per_kw_dc" not in fin:
             fin["capex_per_kw_dc"] = economics["capex_per_kw_dc"]
         base_capex = float(economics.get("baseline_remaining_capex", 0.0))
-        if economics.get("repower_capex_total") is not None:
-            rev_capex = float(economics["repower_capex_total"])
-        elif fin.get("capex_per_kw_dc") is not None:
-            rev_capex = float(fin["capex_per_kw_dc"]) * revised_dc_kw
-        elif fin.get("capex_per_kw") is not None:
-            rev_capex = float(fin["capex_per_kw"]) * revised_dc_kw
-        else:
-            raise ValueError("economics requires repower_capex_total, capex_per_kw_dc, or financial.capex_per_kw")
+        rev_capex = resolve_revised_capex(economics, revised_dc_kw)
 
         b_sc: dict[str, Any] = {"label": "Baseline", "csv_path": base_csv, "installed_dc_kw": baseline_dc_kw, "capex_total": base_capex}
         if economics.get("baseline_annual_opex") is not None:

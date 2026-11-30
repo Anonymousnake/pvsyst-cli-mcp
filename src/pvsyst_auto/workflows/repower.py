@@ -1,6 +1,7 @@
 """Brownfield repowering & equipment swap workflow inside isolated project revisions."""
 from __future__ import annotations
 
+import csv
 from decimal import InvalidOperation
 import hashlib
 import json
@@ -41,6 +42,7 @@ from pvsyst_auto.workflows.repower_baseline import (
     build_baseline_comparison,
     check_baseline_csv_binding,
     inspect_scene_limits,
+    preflight_repower_economics,
 )
 from pvsyst_auto.workflows.repower_ops import (
     apply_repower_to_variant_lines,
@@ -226,10 +228,13 @@ def _plan_repower(
 
     # Track shared-inverter subarrays so resizing stays blocked while compatible component-only OND swaps remain allowed.
     shared_sids: set[int] = set()
+    ps_id_by_sub: dict[int, int] = {}
     for sub in subarrays:
         sid = sub["id"]
         inv_row = inv_sub_by_id.get(sid, {})
-        ps_id = int((sub["values"]).get("PowerSharingInverterId") or -1)
+        ps_raw = (sub.get("inverter_state") or {}).get("PowerSharingInverterId", sub["values"].get("PowerSharingInverterId"))
+        ps_id = int(ps_raw) if ps_raw is not None else -1
+        ps_id_by_sub[sid] = ps_id
         if ps_id >= 0 or inv_row.get("shared_inverter_lines") or len(inv_groups_by_sub.get(sid, [])) != 1:
             shared_sids.add(sid)
     for sid in set(sizing_ovr) | target_ids:
@@ -250,6 +255,7 @@ def _plan_repower(
         src_dc_by_sub[sid] = (mods * float(src_w) / 1000.0) if src_w else None
 
     unknown_sids = [sid for sid, val in src_dc_by_sub.items() if val is None]
+    distinct_unknown_pans = {comp_targets[sid]["source_pan"].casefold() for sid in unknown_sids}
     if unknown_sids:
         known_dc = sum(val for val in src_dc_by_sub.values() if val is not None)
         rem_dc = float(nominal_dc_power_kw) - known_dc
@@ -321,6 +327,8 @@ def _plan_repower(
             sub_target_dc = (float(req_target_dc) * share) if req_target_dc is not None else float(src_dc_by_sub[sid])
             mod_area, mod_w = comp["pan_meta"].get("area_m2"), comp["pan_meta"].get("pnom_w")
             orient_area = scene_info["collector_area_by_orient_m2"].get(oid, 0.0)
+            if vals.get("NoOrientation2"):
+                orient_area += scene_info["collector_area_by_orient_m2"].get(int(vals["NoOrientation2"]), 0.0)
             if orient_area <= 0 and scene_info["collector_area_m2"] > 0 and len(orientations) == 1:
                 orient_area = scene_info["collector_area_m2"]
             sub_area_limit = orient_area * (float(src_dc_by_sub[sid]) / max(1e-6, dc_by_orient.get(oid, float(src_dc_by_sub[sid]))))
@@ -403,22 +411,26 @@ def _plan_repower(
         )
         pan_m, ond_m = comp["pan_meta"], comp["ond_meta"]
         if hw_or_series_changed and pan_m.get("readable") and ond_m.get("readable"):
-            voc_stc, vmp_stc = pan_m.get("voc_stc"), pan_m.get("vmp_stc")
-            vabs_max, vmax_iec, vmpp_min = ond_m.get("vabs_max"), pan_m.get("vmax_iec"), ond_m.get("vmpp_min")
-            if voc_stc and vabs_max and new_series * float(voc_stc) > float(vabs_max) + 1e-6:
+            voc_stc, cold_voc = pan_m.get("voc_stc"), pan_m.get("cold_voc_v") or pan_m.get("voc_stc")
+            vmp_stc = pan_m.get("vmp_stc")
+            vabs_max, vmax_iec = ond_m.get("vabs_max"), pan_m.get("vmax_iec")
+            vmpp_min, vmpp_max = ond_m.get("vmpp_min"), ond_m.get("vmpp_max")
+            if cold_voc and vabs_max and new_series * float(cold_voc) > float(vabs_max) + 1e-6:
                 raise ValueError(
-                    f"Subarray {sid}: {new_series} x Voc ({float(voc_stc):.2f} V = {new_series * float(voc_stc):.1f} V) "
+                    f"Subarray {sid}: {new_series} x cold Voc (-10 C = {float(cold_voc):.2f} V, total {new_series * float(cold_voc):.1f} V) "
                     f"exceeds inverter VAbsMax ({float(vabs_max):.1f} V)"
                 )
-            if voc_stc and vmax_iec and new_series * float(voc_stc) > float(vmax_iec) + 1e-6:
+            if cold_voc and vmax_iec and new_series * float(cold_voc) > float(vmax_iec) + 1e-6:
                 raise ValueError(
-                    f"Subarray {sid}: {new_series} x Voc ({float(voc_stc):.2f} V) exceeds module VMaxIEC ({float(vmax_iec):.1f} V)"
+                    f"Subarray {sid}: {new_series} x cold Voc ({float(cold_voc):.2f} V) exceeds module VMaxIEC ({float(vmax_iec):.1f} V)"
                 )
-            if vmp_stc and vabs_max and new_series * float(vmp_stc) > float(vabs_max) + 1e-6:
-                raise ValueError(f"Subarray {sid}: string STC Vmp ({new_series * float(vmp_stc):.1f} V) exceeds inverter VAbsMax")
-            if vmp_stc and vmpp_min and new_series * float(vmp_stc) * 1.15 < float(vmpp_min):
+            if vmp_stc and vmpp_max and new_series * float(vmp_stc) > float(vmpp_max) + 1e-6:
                 raise ValueError(
-                    f"Subarray {sid}: string Vmp ({new_series * float(vmp_stc):.1f} V) falls well below inverter VMppMin ({float(vmpp_min):.1f} V)"
+                    f"Subarray {sid}: string STC Vmp ({new_series * float(vmp_stc):.1f} V) exceeds inverter VMPPMax ({float(vmpp_max):.1f} V)"
+                )
+            if vmp_stc and vmpp_min and new_series * float(vmp_stc) < float(vmpp_min) - 1e-6:
+                raise ValueError(
+                    f"Subarray {sid}: string STC Vmp ({new_series * float(vmp_stc):.1f} V) is below inverter VMppMin ({float(vmpp_min):.1f} V)"
                 )
 
         new_mods = new_series * new_strings
@@ -427,8 +439,12 @@ def _plan_repower(
             est_dc_kw = split_dc_override
         elif mod_w:
             est_dc_kw = round(new_mods * float(mod_w) / 1000.0, 4)
-        elif comp["target_pan"] == comp["source_pan"] and src_mods_by_sub[sid] > 0:
-            est_dc_kw = round(float(src_dc_by_sub[sid]) * (new_mods / src_mods_by_sub[sid]), 4)
+        elif comp["target_pan"] == comp["source_pan"] and new_mods != src_mods_by_sub[sid]:
+            if len(distinct_unknown_pans) > 1:
+                raise ValueError(
+                    f"Subarray {sid}: cannot infer revised DC power when resizing one of multiple distinct unreadable database PAN models"
+                )
+            est_dc_kw = round(float(src_dc_by_sub[sid]) * (new_mods / max(1, src_mods_by_sub[sid])), 4)
         else:
             est_dc_kw = round(float(src_dc_by_sub[sid]), 4)
 
@@ -447,7 +463,7 @@ def _plan_repower(
             "orientation_id": oid,
             "orientation_id_2": oid2,
             "n_str_orient_1": n_str_o1,
-            "power_sharing_inverter_id": int(vals.get("PowerSharingInverterId") or -1),
+            "power_sharing_inverter_id": ps_id_by_sub[sid],
             "before_pan": comp["source_pan"],
             "before_ond": comp["source_ond"],
             "before": {
@@ -615,8 +631,9 @@ def execute_repower_revision(
             for opt in ("input-sfi-file", "start-date", "end-date", "time-step", "site", "input-met-file"):
                 cli._require("run-simulation", opt)
             license_state = cli.license_info()
-            if license_state.get("status") == "TRIAL" and license_state.get("remaining_executions") == 0:
-                raise ValueError("PVsystCLI reports no remaining trial executions")
+            needed_runs = 2 if (compare_with_baseline and not baseline_csv_name) else 1
+            if license_state.get("status") == "TRIAL" and (license_state.get("remaining_executions") or 0) < needed_runs:
+                raise ValueError(f"PVsystCLI trial requires {needed_runs} remaining execution(s); found {license_state.get('remaining_executions')}")
             version = cli.version()
 
             plan = _plan_repower(store, lines, parameters, changes, float(nominal_dc_power_kw), comp_cache, cli_version=version)
@@ -659,7 +676,10 @@ def execute_repower_revision(
                     source_project=source_project, source_variant=source_variant,
                     site_name=assets["site"]["name"], meteo_name=assets["meteo"]["name"],
                 )
-                annual_summary(b_check["csv_path"], year, plan["baseline_nominal_dc_kw"])
+                try:
+                    annual_summary(b_check["csv_path"], year, plan["baseline_nominal_dc_kw"])
+                except csv.Error as exc:
+                    raise ValueError(f"Malformed baseline CSV '{baseline_csv_name}': {exc}") from exc
                 if b_check["warning"]:
                     record["warnings"].append(b_check["warning"])
             elif compare_with_baseline:
@@ -671,29 +691,7 @@ def execute_repower_revision(
                 )):
                     raise FileExistsError("Baseline comparison artifact already exists; choose a new project name")
             if economics is not None:
-                fin_pre = dict(economics["financial"])
-                if economics.get("capex_per_kw_dc") is not None and "capex_per_kw_dc" not in fin_pre:
-                    fin_pre["capex_per_kw_dc"] = economics["capex_per_kw_dc"]
-                if (
-                    economics.get("repower_capex_total") is None
-                    and fin_pre.get("capex_per_kw_dc") is None
-                    and fin_pre.get("capex_per_kw") is None
-                ):
-                    raise ValueError("economics requires repower_capex_total, capex_per_kw_dc, or financial.capex_per_kw")
-                rev_cap_pre = float(
-                    economics["repower_capex_total"]
-                    if economics.get("repower_capex_total") is not None
-                    else float(fin_pre.get("capex_per_kw_dc") or fin_pre.get("capex_per_kw")) * plan["revised_nominal_dc_kw"]
-                )
-                evaluate_economics(
-                    workspace=store.workspace,
-                    scenarios=[
-                        {"label": "Baseline", "annual_yield_kwh": 1000.0, "installed_dc_kw": plan["baseline_nominal_dc_kw"], "capex_total": float(economics.get("baseline_remaining_capex", 0.0))},
-                        {"label": "Revised", "annual_yield_kwh": 1000.0, "installed_dc_kw": plan["revised_nominal_dc_kw"], "capex_total": rev_cap_pre},
-                    ],
-                    financial=fin_pre,
-                    tariff=economics.get("tariff"),
-                )
+                preflight_repower_economics(store.workspace, economics, plan["baseline_nominal_dc_kw"], plan["revised_nominal_dc_kw"])
 
             record.update(
                 status="ready", source_project=source_project, source_variant=source_variant,

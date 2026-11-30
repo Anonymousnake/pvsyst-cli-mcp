@@ -362,9 +362,9 @@ def generate_report(
     p50_p90: dict[str, Any] | None = None, uncertainty: dict[str, Any] | None = None,
     bess_optimization: dict[str, Any] | None = None, batch_summary_csv: str | None = None,
     ageing_batch_csv: str | None = None,
-    layout_preview: dict[str, Any] | None = None, include_3d_layout: bool = False,
+    layout_preview: dict[StrictStr, Any] | None = None, include_3d_layout: bool = False,
     language: str = "zh", plotlyjs: str = "cdn", thresholds: dict[str, float] | None = None,
-    overwrite: bool = False, dry_run: bool = False,
+    rank_by: str = "npv", overwrite: bool = False, dry_run: bool = False,
 ) -> dict[str, Any]:
     """Generate an interactive Plotly HTML engineering report under workspace/Results."""
     if language not in ("zh", "en"):
@@ -456,9 +456,12 @@ def generate_report(
             econ_entry["p50_p90"] = sc["p50_p90"]
         econ_inputs.append(econ_entry)
 
+    econ_rank = rank_by if rank_by in (
+        "npv", "irr", "lcoe", "simple_payback_years", "discounted_payback_years", "year1_net_benefit",
+    ) else "npv"
     econ_result = evaluate_economics(
         workspace=workspace, scenarios=econ_inputs, ageing_batch_csv=ageing_batch_csv, financial=financial, tariff=tariff,
-        sensitivity=sensitivity, p50_p90=p50_p90, uncertainty=uncertainty, include_cashflow_schedule=True,
+        sensitivity=sensitivity, p50_p90=p50_p90, uncertainty=uncertainty, rank_by=econ_rank, include_cashflow_schedule=True,
     ) if (financial is not None or tariff is not None) else None
     econ_by_label = {s["label"]: s for s in (econ_result["scenarios"] if econ_result else ())}
 
@@ -487,7 +490,15 @@ def generate_report(
     sweep_csv = batch_summary_csv or ageing_batch_csv
     fig_batch = _build_batch_sweep_figure(parse_batch_results(_resolve_batch_csv(workspace, sweep_csv), columns=None),
                                           palette=palette, opt_label=t["batch_opt_label"]) if sweep_csv else None
-    best_label = econ_result["best_scenario"] if econ_result is not None else max(parsed_scenarios, key=lambda sc: sc["stats"]["annual_e_grid_kwh"])["label"]
+    if rank_by == "annual_yield_kwh":
+        best_label = max(parsed_scenarios, key=lambda sc: sc["stats"]["annual_e_grid_kwh"])["label"]
+    elif rank_by == "specific_yield":
+        best_label = max(
+            parsed_scenarios,
+            key=lambda sc: (sc["stats"]["annual_e_grid_kwh"] / sc["installed_dc_kw"]) if sc.get("installed_dc_kw") else 0.0,
+        )["label"]
+    else:
+        best_label = econ_result["best_scenario"] if econ_result is not None else max(parsed_scenarios, key=lambda sc: sc["stats"]["annual_e_grid_kwh"])["label"]
     primary = next((sc for sc in parsed_scenarios if sc["label"] == best_label), parsed_scenarios[0])
     primary_suffix = f" ({primary['label']})" if len(parsed_scenarios) > 1 else ""
     resolved_layout, eff_include_3d, layout_suffix = resolve_report_layout(

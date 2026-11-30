@@ -652,6 +652,179 @@ class RepowerWorkflowTests(unittest.TestCase):
         )
         self.assertEqual(bad_csv["status"], "blocked")
 
+    def test_codex_round3_regressions(self):
+        # 1) Shared-inverter PowerSharingInverterId=0 (not coerced to -1) exceeds 1-MPPT OND on swap
+        write_utf8_crlf(
+            self.ws / "ComposPV" / "Inverters" / "Mono1P_50kW.OND",
+            _ond_text(manufacturer="Lab", model="Mono1P", pnom_kw=50.0, nb_mppt=1),
+        )
+        self._seed_project(
+            "ShareZero.PRJ",
+            orientations=[
+                {"id": 1, "field_type": "Sheds", "tilt_deg": 20.0, "azimuth_deg": 0.0, "pitch_m": 6.0, "collector_width_m": 2.2, "shed_count": 4},
+                {"id": 2, "field_type": "Sheds", "tilt_deg": 25.0, "azimuth_deg": 10.0, "pitch_m": 6.0, "collector_width_m": 2.2, "shed_count": 4},
+            ],
+            subarrays=[
+                {"subarray_id": 1, "orientation_id": 1, "comment": "Sub1", "pan_name": "OldMod_450W.PAN", "ond_name": "OldInv_50kW.OND", "n_mod_serie": 20, "n_string_ch": 2, "n_inverter": 1, "n_inv_mppt": 1, "independent_mppt": True, "power_sharing_inverter_id": 0, "pnom_ac_in_mppt": 25.0},
+                {"subarray_id": 2, "orientation_id": 2, "comment": "Sub2", "pan_name": "OldMod_450W.PAN", "ond_name": "OldInv_50kW.OND", "n_mod_serie": 20, "n_string_ch": 2, "n_inverter": 1, "n_inv_mppt": 1, "independent_mppt": True, "power_sharing_inverter_id": 0, "pnom_ac_in_mppt": 25.0},
+            ],
+        )
+        bad_share = run_engineering_task(
+            self.cli, self.store,
+            source_project="ShareZero.PRJ", source_variant="VC0",
+            new_project="ShareZero_Swap.PRJ", new_variant="VC1",
+            objective="Swap shared 0-id inverter to 1-MPPT OND", year=2024, nominal_dc_power_kw=36.0, power_source="source",
+            changes={"components": {"ond_name": "Mono1P_50kW.OND"}},
+            dry_run=True,
+        )
+        self.assertEqual(bad_share["status"], "blocked", bad_share)
+
+        # 2) Cold Voc > VAbsMax AND STC Vmp < VMppMin blocked on manual subarray_sizing
+        self._seed_project(
+            "VoltCheck.PRJ",
+            orientations=[{"id": 1, "field_type": "Sheds", "tilt_deg": 20.0, "azimuth_deg": 0.0, "pitch_m": 6.0, "collector_width_m": 2.2, "shed_count": 4}],
+            subarrays=[{"subarray_id": 1, "orientation_id": 1, "comment": "Main", "pan_name": "OldMod_450W.PAN", "ond_name": "OldInv_50kW.OND", "n_mod_serie": 20, "n_string_ch": 12, "n_inverter": 2, "n_inv_mppt": 4, "independent_mppt": True, "pnom_ac_in_mppt": 25.0}],
+        )
+        for bad_n_mod in (30, 10):  # 30*voc(-10C) > 1500V VAbsMax; 10*41.5 = 415V < 500V VMppMin
+            bad_v = run_engineering_task(
+                self.cli, self.store,
+                source_project="VoltCheck.PRJ", source_variant="VC0",
+                new_project=f"VoltBad_{bad_n_mod}.PRJ", new_variant="VC1",
+                objective="Voltage bounds check", year=2024, nominal_dc_power_kw=round(bad_n_mod * 12 * 0.45, 1), power_source="source",
+                changes={"subarray_sizing": [{"subarray_id": 1, "n_mod_serie": bad_n_mod}]},
+                dry_run=True,
+            )
+            self.assertEqual(bad_v["status"], "blocked", (bad_n_mod, bad_v))
+
+        # 3) Asymmetric split preserves raw .VC0 wiring & loss fields across split subarrays
+        write_utf8_crlf(
+            self.ws / "ComposPV" / "Inverters" / "Tight3M_100kW.OND",
+            _ond_text(manufacturer="Lab", model="Tight3M", pnom_kw=100.0, nb_mppt=3, vmin=820.0, vmax=1200.0),
+        )
+        vc0_path = self.ws / "Projects" / "VoltCheck.VC0"
+        vc0_txt = (
+            vc0_path.read_text(encoding="utf-8-sig")
+            .replace("      RSCablagePC=1.50", "      RSCablagePC=1.45")
+            .replace("      ACWireLength=0.0", "      ACWireLength=33.5")
+            .replace("      LightSoaking=0.00", "      LightSoaking=0.80")
+            .replace("      PMismUFixe=2.50", "      PMismUFixe=1.10")
+        )
+        write_utf8_crlf(vc0_path, vc0_txt)
+        # With vmin=820..1200V, 23..24 mod/str is forced; at 112 kW both 10*24 and 11*23 force asym split on 3 MPPTs
+        split_res = run_engineering_task(
+            self.cli, self.store,
+            source_project="VoltCheck.PRJ", source_variant="VC0",
+            new_project="VoltCheck_Asym.PRJ", new_variant="VC1",
+            objective="Asym split preserves raw wiring fields", year=2024, nominal_dc_power_kw=112.0, power_source="source",
+            changes={
+                "components": {"ond_name": "Tight3M_100kW.OND"},
+                "auto_resize": {"target_dc_kw": 112.0, "allow_asymmetric_mppt": True},
+            },
+            dry_run=False,
+        )
+        self.assertIn(split_res["status"], ("completed", "needs_review"), split_res)
+        vc1_txt = (self.ws / "Projects" / "VoltCheck_Asym.VC1").read_text(encoding="utf-8-sig")
+        self.assertGreaterEqual(vc1_txt.count("RSCablagePC=1.45"), 2)
+        self.assertGreaterEqual(vc1_txt.count("ACWireLength=33.5"), 2)
+        self.assertGreaterEqual(vc1_txt.count("LightSoaking=0.80"), 2)
+        self.assertGreaterEqual(vc1_txt.count("PMismUFixe=1.10"), 2)
+
+        # 4) fit_3d_area sums mixed orientations (NoOrientation + NoOrientation2) + blocks distinct unreadable DB PANs
+        self._seed_project(
+            "MixedShd.PRJ",
+            orientations=[
+                {"id": 1, "field_type": "Sheds", "tilt_deg": 20.0, "azimuth_deg": 0.0, "pitch_m": 6.0, "collector_width_m": 2.2, "shed_count": 4},
+                {"id": 2, "field_type": "Sheds", "tilt_deg": 20.0, "azimuth_deg": 180.0, "pitch_m": 6.0, "collector_width_m": 2.2, "shed_count": 4},
+            ],
+            subarrays=[
+                {"subarray_id": 1, "orientation_id": 1, "comment": "S1", "pan_name": "OldMod_450W.PAN", "ond_name": "OldInv_50kW.OND", "n_mod_serie": 20, "n_string_ch": 6, "n_inverter": 1, "n_inv_mppt": 2, "independent_mppt": True, "pnom_ac_in_mppt": 25.0},
+                {"subarray_id": 2, "orientation_id": 2, "comment": "S2", "pan_name": "OldMod_450W.PAN", "ond_name": "OldInv_50kW.OND", "n_mod_serie": 20, "n_string_ch": 6, "n_inverter": 1, "n_inv_mppt": 2, "independent_mppt": True, "pnom_ac_in_mppt": 25.0},
+            ],
+            shading_lines=synthesize_ground_dome_shading(
+                shed_count=6, pitch_m=5.5, tilt_deg=10.0, azimuth_deg=-90.0,
+                module_rows=1, module_columns=20, module_width_m=1.05, module_length_m=2.10,
+                front_orient_id=1, back_orient_id=2,
+            ),
+        )
+        fit_res = run_engineering_task(
+            self.cli, self.store,
+            source_project="MixedShd.PRJ", source_variant="VC0",
+            new_project="MixedShd_Fit.PRJ", new_variant="VC1",
+            objective="Mixed orient fit 3d area", year=2024, nominal_dc_power_kw=120.0, power_source="source",
+            changes={
+                "components": {"pan_name": "NewMod_580W.PAN"},
+                "auto_resize": {"fit_3d_area": True},
+                "scene_conflict_policy": "keep_with_warning",
+            },
+            dry_run=True,
+        )
+        self.assertEqual(fit_res["status"], "ready", fit_res)
+        self.assertEqual(set(fit_res["repower_plan"]["scene"]["collector_area_by_orient_m2"]), {1, 2})
+
+        self._seed_project(
+            "MultiDb.PRJ",
+            orientations=[{"id": 1, "field_type": "Sheds", "tilt_deg": 20.0, "azimuth_deg": 0.0, "pitch_m": 6.0, "collector_width_m": 2.2, "shed_count": 4}],
+            subarrays=[
+                {"subarray_id": 1, "orientation_id": 1, "comment": "D1", "pan_name": "OldMod_450W.PAN", "ond_name": "OldInv_50kW.OND", "n_mod_serie": 20, "n_string_ch": 6, "n_inverter": 1, "n_inv_mppt": 2, "independent_mppt": True, "pnom_ac_in_mppt": 25.0},
+                {"subarray_id": 2, "orientation_id": 1, "comment": "D2", "pan_name": "OldMod_450W.PAN", "ond_name": "OldInv_50kW.OND", "n_mod_serie": 20, "n_string_ch": 6, "n_inverter": 1, "n_inv_mppt": 2, "independent_mppt": True, "pnom_ac_in_mppt": 25.0},
+            ],
+        )
+        mdb_vc0 = self.ws / "Projects" / "MultiDb.VC0"
+        mdb_txt = mdb_vc0.read_text(encoding="utf-8-sig").replace("PVModule=OldMod_450W.PAN", "PVModule=MissingA.PAN", 1).replace("PVModule=OldMod_450W.PAN", "PVModule=MissingB.PAN", 1)
+        write_utf8_crlf(mdb_vc0, mdb_txt)
+        bad_db = run_engineering_task(
+            self.cli, self.store,
+            source_project="MultiDb.PRJ", source_variant="VC0",
+            new_project="MultiDb_Bad.PRJ", new_variant="VC1",
+            objective="Block resize on distinct unreadable DB PANs", year=2024, nominal_dc_power_kw=80.0, power_source="source",
+            changes={"auto_resize": {"target_dc_kw": 80.0}},
+            dry_run=True,
+        )
+        self.assertEqual(bad_db["status"], "blocked", bad_db)
+
+        # 5) capex_per_kw_dc=0 accepted + short baseline CSV blocked + TRIAL remaining=1 blocked for fresh A/B
+        zero_capex = run_engineering_task(
+            self.cli, self.store,
+            source_project="VoltCheck.PRJ", source_variant="VC0",
+            new_project="ZeroCapex.PRJ", new_variant="VC1",
+            objective="Zero repower capex preflight", year=2024, nominal_dc_power_kw=108.0, power_source="source",
+            changes={"losses": {"LIDLoss": 1.0}},
+            compare_with_baseline=True,
+            economics={
+                "financial": {"currency": "USD", "project_life_years": 25, "discount_rate_pct": 6.0, "capex_per_kw": 1000.0},
+                "tariff": {"mode": "feed_in", "feed_in_tariff": 0.1},
+                "capex_per_kw_dc": 0.0,
+            },
+            dry_run=True,
+        )
+        self.assertEqual(zero_capex["status"], "ready", zero_capex)
+
+        write_utf8_crlf(
+            self.ws / "Results" / "Short.csv",
+            "PVsyst export\nProject;VoltCheck.PRJ\nSimulation variant;VoltCheck.VC0\nGeographical Site;Site.SIT\nWeather data;Weather.MET\n\ndate;E_Grid\n;kW\n01/01/24 00:00;0.0\n",
+        )
+        short_rev = run_engineering_task(
+            self.cli, self.store,
+            source_project="VoltCheck.PRJ", source_variant="VC0",
+            new_project="ShortRev.PRJ", new_variant="VC1",
+            objective="Short CSV preflight", year=2024, nominal_dc_power_kw=90.0, power_source="source",
+            changes={"losses": {"LIDLoss": 1.0}},
+            compare_with_baseline=True, baseline_csv_name="Short.csv", dry_run=True,
+        )
+        self.assertEqual(short_rev["status"], "blocked", short_rev)
+
+        from unittest import mock
+        with mock.patch.object(self.cli, "license_info", return_value={"status": "TRIAL", "remaining_executions": 1}):
+            trial_rev = run_engineering_task(
+                self.cli, self.store,
+                source_project="VoltCheck.PRJ", source_variant="VC0",
+                new_project="TrialRev.PRJ", new_variant="VC1",
+                objective="TRIAL remaining=1 blocked", year=2024, nominal_dc_power_kw=90.0, power_source="source",
+                changes={"losses": {"LIDLoss": 1.0}},
+                compare_with_baseline=True, dry_run=True,
+            )
+            self.assertEqual(trial_rev["status"], "blocked", trial_rev)
+
 
 if __name__ == "__main__":
     unittest.main()

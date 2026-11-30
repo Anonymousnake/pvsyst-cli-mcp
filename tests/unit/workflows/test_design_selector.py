@@ -345,6 +345,122 @@ class DesignSelectorTests(unittest.TestCase):
             self.assertEqual(res["status"], "blocked")
             self.assertIn("confirm=true", res["issues"][0])
 
+    def test_codex_round1_regressions(self):
+        from pvsyst_auto.workflows.design_selector import _factor_regular_3d_grid
+
+        # Parcel bounds strictly enforced by _factor_regular_3d_grid
+        self.assertIsNone(
+            _factor_regular_3d_grid(
+                120, preferred_rows=2, preferred_cols=20, max_sheds=5,
+                usable_row_span_m=15.0, usable_col_span_m=20.0, pitch_m=6.0, table_depth_m=4.0, cell_w_m=1.15,
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = init_workspace(Path(tmp) / "PVsyst8.1_Data")
+            _write_pan_and_ond(ws)
+            _write_site_and_met(ws)
+            cli = _DesignSelectorCli(ws)
+            store = VariantStore(ws, components=ComponentStore(ws))
+
+            # 1) "prepared" weather status accepted + fetch_horizon preserved
+            with (
+                mock.patch("pvsyst_auto.workflows.design_selector.download_weather") as m_dl,
+                mock.patch("pvsyst_auto.workflows.design_selector.prepare_weather") as m_prep,
+            ):
+                m_dl.return_value = {
+                    "status": "prepared",
+                    "location": {"country_code": "DE"},
+                    "created_files": {"csv": {"name": "Prep_om.csv"}},
+                    "artifacts": {"csv": "Meteo/Prep_om.csv"},
+                    "warnings": [],
+                }
+                m_prep.side_effect = lambda c, *, csv_name, year, sit_name, met_name, **kw: (
+                    _write_site_and_met(ws, sit_name, met_name) or {"status": "prepared", "artifacts": {}, "warnings": []}
+                )
+                w_res = compare_design_options(
+                    cli, store, dry_run=False, confirm=True,
+                    spec=_base_spec(
+                        project_prefix="PrepW",
+                        site={"site_dimensions_m": {"length_m": 120.0, "width_m": 80.0}},
+                        architectures=["ground_sheds"], include_density_variants=False,
+                        weather={"mode": "open_meteo", "latitude": 48.1, "longitude": 11.5, "fetch_horizon": True},
+                    ),
+                )
+                self.assertIn(w_res["status"], ("completed", "needs_review"), w_res)
+                self.assertEqual(len(w_res["comparison_table"]), 1)
+
+            # 2) Order-independent preflight rejects Dome+bifacial while keeping Sheds ready, and strips label whitespace
+            bif_pan = synthesize_pan_from_datasheet(
+                manufacturer="TestMod", model="Bif550", pnom_w=550.0,
+                isc_a=14.0, voc_v=49.5, imp_a=13.2, vmp_v=41.7,
+                width_m=1.134, height_m=2.278, bifaciality_factor=0.75,
+            )[0]
+            write_utf8_crlf(ws / "ComposPV" / "PVmodules" / "TestMod_Bif550W.PAN", bif_pan)
+            for cands in (
+                [{"label": "Dome_Bif", "architecture": "ground_dome"}, {"label": "  Clean_Sheds  ", "architecture": "ground_sheds"}],
+                [{"label": "  Clean_Sheds  ", "architecture": "ground_sheds"}, {"label": "Dome_Bif", "architecture": "ground_dome"}],
+            ):
+                ord_dry = compare_design_options(
+                    cli, store, dry_run=True, confirm=False,
+                    spec={
+                        **_base_spec(
+                            site={"site_dimensions_m": {"length_m": 120.0, "width_m": 80.0}},
+                            bifacial={"enabled": True, "model": "Sheds2D", "ground_albedo": 0.25},
+                            custom_candidates=cands,
+                        ),
+                        "module": {"file_name": "TestMod_Bif550W.PAN"},
+                    },
+                )
+                self.assertEqual(ord_dry["status"], "ready", ord_dry)
+                self.assertEqual([c["label"] for c in ord_dry["candidates"]], ["Clean_Sheds"])
+                self.assertEqual(ord_dry["rejected_candidates"][0]["code"], "PREFLIGHT_BLOCKED")
+
+            # 3) rank_by="lcoe" propagates to HTML best_scenario AND report failure keeps comparison_table with needs_review
+            lcoe_res = compare_design_options(
+                cli, store, dry_run=False, confirm=True,
+                spec=_base_spec(
+                    project_prefix="LcoeRank",
+                    site={"site_dimensions_m": {"length_m": 120.0, "width_m": 80.0}},
+                    architectures=["ground_sheds", "ground_tracker"], include_density_variants=False,
+                    rank_by="lcoe",
+                    report={"output_name": "LcoeRank.html"},
+                ),
+            )
+            self.assertIn(lcoe_res["status"], ("completed", "needs_review"), lcoe_res)
+            self.assertEqual(lcoe_res["recommended_design"]["label"], lcoe_res["comparison_table"][0]["label"])
+            html_txt = (ws / "Results" / "LcoeRank.html").read_text(encoding="utf-8")
+            self.assertIn(lcoe_res["recommended_design"]["label"], html_txt)
+
+            write_utf8_crlf(ws / "Results" / "AlreadyExists.html", "<html>existing</html>")
+            rep_err = compare_design_options(
+                cli, store, dry_run=False, confirm=True,
+                spec=_base_spec(
+                    project_prefix="RepErr",
+                    site={"site_dimensions_m": {"length_m": 120.0, "width_m": 80.0}},
+                    architectures=["ground_sheds"], include_density_variants=False,
+                    report={"output_name": "AlreadyExists.html"},
+                ),
+            )
+            self.assertEqual(rep_err["status"], "needs_review", rep_err)
+            self.assertEqual(len(rep_err["comparison_table"]), 1)
+            self.assertEqual(rep_err["report"]["status"], "failed")
+
+            # 4) Null winner if IRR is undefined (0 tariff -> negative cashflows everywhere)
+            null_irr = compare_design_options(
+                cli, store, dry_run=False, confirm=True,
+                spec=_base_spec(
+                    project_prefix="NullIrr",
+                    site={"site_dimensions_m": {"length_m": 120.0, "width_m": 80.0}},
+                    architectures=["ground_sheds"], include_density_variants=False,
+                    tariff={"mode": "feed_in", "feed_in_tariff": 0.0},
+                    rank_by="irr",
+                ),
+            )
+            self.assertIn(null_irr["status"], ("completed", "needs_review"), null_irr)
+            self.assertIsNone(null_irr["recommended_design"])
+            self.assertIsNone(null_irr["comparison_table"][0]["rank"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -152,6 +152,7 @@ def _pack_candidate(
         return {
             "layout": layout, "site_modules": site_modules, "face_mult": 2,
             "tilt_deg": tilt, "azimuth_deg": azim, "pitch_m": pitch, "top_spacing_m": gap,
+            "table_depth_m": footprint, "cell_w_m": cell_w, "table_pitch_m": larg_shed,
             "module_rows": rows, "module_orientation": orient, "gcr_effective": round(layout.get("gcr", gcr), 4),
         }
 
@@ -168,6 +169,7 @@ def _pack_candidate(
         return {
             "layout": layout, "site_modules": int(layout["total_modules"]), "face_mult": 1,
             "tilt_deg": None, "azimuth_deg": axis_az, "pitch_m": pitch, "backtracking": bt,
+            "table_depth_m": larg_shed, "cell_w_m": cell_w,
             "module_rows": rows, "module_orientation": orient, "gcr_effective": round(layout.get("gcr", gcr), 4),
         }
 
@@ -185,12 +187,16 @@ def _pack_candidate(
     return {
         "layout": layout, "site_modules": int(layout["total_modules"]), "face_mult": 1,
         "tilt_deg": tilt, "azimuth_deg": azim, "pitch_m": pitch,
+        "table_depth_m": proj_d, "cell_w_m": cell_w,
         "module_rows": rows, "module_orientation": orient, "gcr_effective": round(layout.get("gcr", gcr), 4),
     }
 
 
-def _factor_regular_3d_grid(target_per_face: int, *, preferred_rows: int, preferred_cols: int, max_sheds: int) -> tuple[int, int, int] | None:
-    """Factor `target_per_face` into `(sheds, rows, cols)` fitting cleanly into 3D regular scene."""
+def _factor_regular_3d_grid(
+    target_per_face: int, *, preferred_rows: int, preferred_cols: int, max_sheds: int,
+    usable_row_span_m: float, usable_col_span_m: float, pitch_m: float, table_depth_m: float, cell_w_m: float,
+) -> tuple[int, int, int] | None:
+    """Factor `target_per_face` into `(sheds, rows, cols)` fitting cleanly within usable parcel bounds."""
     if target_per_face < 1:
         return None
     for rows in (preferred_rows, 1):
@@ -199,12 +205,18 @@ def _factor_regular_3d_grid(target_per_face: int, *, preferred_rows: int, prefer
         rem = target_per_face // rows
         best: tuple[int, int, int, int] | None = None
         for sheds in range(1, min(rem, 1000) + 1):
-            if rem % sheds == 0:
-                cols = rem // sheds
-                if 1 <= cols <= 500:
-                    score = abs(cols - preferred_cols) + abs(sheds - max_sheds)
-                    if best is None or score < best[0]:
-                        best = (score, sheds, rows, cols)
+            if rem % sheds != 0:
+                continue
+            cols = rem // sheds
+            if not (1 <= cols <= 500):
+                continue
+            req_row_span = (sheds - 1) * pitch_m + table_depth_m
+            req_col_span = cols * cell_w_m + max(0, cols - 1) * 0.02
+            if req_row_span > usable_row_span_m + 1e-6 or req_col_span > usable_col_span_m + 1e-6:
+                continue
+            score = abs(cols - preferred_cols) + abs(sheds - max_sheds)
+            if best is None or score < best[0]:
+                best = (score, sheds, rows, cols)
         if best is not None:
             return best[1], best[2], best[3]
     return None
@@ -213,7 +225,7 @@ def _factor_regular_3d_grid(target_per_face: int, *, preferred_rows: int, prefer
 def _build_ground_layout_spec(
     arch: str, *, pack: dict[str, Any], electrical_modules: int, site_ctx: dict[str, Any], max_table_columns: int | None
 ) -> dict[str, Any]:
-    """Build ground_layout dict for simulate_design guaranteeing scene_modules == electrical_modules."""
+    """Build ground_layout dict for simulate_design guaranteeing scene_modules == electrical_modules inside parcel bounds."""
     base: dict[str, Any] = {
         "pitch_m": pack["pitch_m"],
         "module_rows": pack["module_rows"],
@@ -244,11 +256,27 @@ def _build_ground_layout_spec(
             base["exclusion_zones"] = site_ctx["exclusion_zones"]
         return base
 
-    # 2) Regular rectangular 3D grid matching exact electrical module count (if factorable)
+    # 2) Regular rectangular 3D grid matching exact electrical module count within usable setback bounds
     per_face = electrical_modules // pack["face_mult"]
     tables = pack["layout"].get("tables") or []
     pref_cols = int(tables[0]["module_columns"]) if tables else 20
-    factored = _factor_regular_3d_grid(per_face, preferred_rows=pack["module_rows"], preferred_cols=pref_cols, max_sheds=max(1, len(tables)))
+    setback = float(site_ctx["setback_m"])
+    usable_x = max(0.0, float(site_ctx["bbox_width_m"]) - 2.0 * setback)
+    usable_y = max(0.0, float(site_ctx["bbox_depth_m"]) - 2.0 * setback)
+    az_rad = math.radians(float(pack.get("azimuth_deg") or 0.0))
+    if arch == "ground_tracker":
+        usable_row_span, usable_col_span = (
+            (usable_x, usable_y) if abs(math.cos(az_rad)) >= abs(math.sin(az_rad)) else (usable_y, usable_x)
+        )
+    else:
+        usable_row_span, usable_col_span = (
+            (usable_x, usable_y) if abs(math.sin(az_rad)) >= abs(math.cos(az_rad)) else (usable_y, usable_x)
+        )
+    factored = _factor_regular_3d_grid(
+        per_face, preferred_rows=pack["module_rows"], preferred_cols=pref_cols, max_sheds=max(1, len(tables)),
+        usable_row_span_m=usable_row_span, usable_col_span_m=usable_col_span,
+        pitch_m=pack["pitch_m"], table_depth_m=pack["table_depth_m"], cell_w_m=pack["cell_w_m"],
+    )
     if factored is not None:
         sheds, rows, cols = factored
         base["model_mode"] = "3d"
@@ -257,21 +285,22 @@ def _build_ground_layout_spec(
         base["module_columns"] = cols
         return base
 
-    # 3) For ground_sheds / ground_tracker, unlimited mode accepts any exact electrical count without mismatch
+    # 3) For ground_sheds / ground_tracker, unlimited mode stays valid without overflowing discrete 3D parcel bounds
     if arch != "ground_dome":
         base["model_mode"] = "unlimited"
         base["shed_count"] = max(2, pack["layout"].get("row_count", 10))
         base["module_columns"] = min(500, max(4, pref_cols))
         return base
 
-    # 4) ground_dome always requires 3D; only emit valid column counts <= 500
-    if 1 <= per_face <= 500:
+    # 4) ground_dome always requires 3D; only emit if 1 table actually fits within usable parcel bounds
+    req_col_span = per_face * pack["cell_w_m"] + max(0, per_face - 1) * 0.02
+    if 1 <= per_face <= 500 and pack["table_depth_m"] <= usable_row_span + 1e-6 and req_col_span <= usable_col_span + 1e-6:
         base["model_mode"] = "3d"
         base["shed_count"] = 1
         base["module_rows"] = 1
         base["module_columns"] = per_face
         return base
-    raise ValueError(f"Unable to pack {electrical_modules} dome modules into <= 1000x500 3D tables")
+    raise ValueError(f"Downsized dome array ({electrical_modules} modules) cannot fit cleanly into usable 3D parcel dimensions")
 
 
 def _cost_for_candidate(arch: str, dc_kw: float, cost_cfg: dict[str, float]) -> tuple[float, float]:
@@ -306,7 +335,7 @@ def _prepare_shared_weather(
         if mode != "open_meteo":
             dl_kwargs["provider"] = {"nasa_power": "nasa_power", "pvgis": "pvgis", "nrel_psm": "nrel_psm"}.get(mode, mode)
         dl = download_weather(cli.workspace, **dl_kwargs)
-        if dl.get("status") not in ("downloaded", "ready"):
+        if dl.get("status") not in ("downloaded", "prepared", "ready", "needs_review"):
             raise ValueError("Shared weather acquisition failed: " + str(dl.get("issues")))
         csv_name = (dl.get("created_files", {}).get("csv") or {}).get("name") or csv_name
         acq_place = dl.get("location") or dl.get("site") or {}
@@ -322,7 +351,7 @@ def _prepare_shared_weather(
         time_basis=weather.get("time_basis") or "local_standard_interval_start",
         dry_run=False, allow_window_creation=allow_window_creation,
     )
-    if prep.get("status") not in ("created", "ready", "needs_review"):
+    if prep.get("status") not in ("prepared", "created", "ready", "needs_review"):
         raise ValueError("Shared weather preparation failed: " + str(prep.get("issues")))
     warnings.extend(prep.get("warnings") or ())
     artifacts["prepare"] = prep.get("artifacts")
@@ -330,6 +359,8 @@ def _prepare_shared_weather(
     existing_ref: dict[str, Any] = {"mode": "existing", "sit_name": sit_name, "met_name": met_name}
     if manifest_path:
         existing_ref["weather_manifest_name"] = Path(str(manifest_path)).name
+    if weather.get("fetch_horizon") is not None:
+        existing_ref["fetch_horizon"] = bool(weather["fetch_horizon"])
     return existing_ref, warnings, artifacts
 
 
@@ -408,7 +439,7 @@ def compare_design_options(
         rejected: list[dict[str, Any]] = []
 
         for idx_c, preset in enumerate(presets, start=1):
-            label, arch = preset["label"], preset["architecture"]
+            label, arch = str(preset["label"]).strip(), preset["architecture"]
             cost_cfg = arch_costs[arch]
             try:
                 pack = _pack_candidate(preset, site_ctx=site_ctx, pan_mw=pan_mw, pan_ml=pan_ml)
@@ -417,7 +448,11 @@ def compare_design_options(
                 continue
 
             site_max_dc_kw = round(pack["site_modules"] * pan_w / 1000.0, 4)
-            ac_cap_dc_kw = (grid_ac_limit * min(auto_max_ratio, 1.15)) if grid_ac_limit is not None else math.inf
+            if grid_ac_limit is not None:
+                max_ac_invs = math.floor((grid_ac_limit + 1e-6) / ond_ac_kw) * ond_ac_kw
+                ac_cap_dc_kw = max_ac_invs * auto_max_ratio
+            else:
+                ac_cap_dc_kw = math.inf
             if max_budget is not None:
                 rem_budget = max_budget - float(cost_cfg.get("fixed_capex", 0.0))
                 budget_cap_dc_kw = (rem_budget / float(cost_cfg["capex_per_kw_dc"])) if rem_budget > 0 else 0.0
@@ -425,7 +460,7 @@ def compare_design_options(
                 budget_cap_dc_kw = math.inf
 
             if overflow_policy == "reject":
-                if grid_ac_limit is not None and (site_max_dc_kw / min(auto_max_ratio, 1.15)) > grid_ac_limit + 1e-6:
+                if grid_ac_limit is not None and (site_max_dc_kw / auto_max_ratio) > grid_ac_limit + 1e-6:
                     rejected.append({"label": label, "architecture": arch, "code": "EXCEEDS_GRID_AC_LIMIT",
                                      "reason": f"Site DC {site_max_dc_kw:.1f} kWp exceeds grid AC limit {grid_ac_limit:.1f} kW"})
                     continue
@@ -436,7 +471,10 @@ def compare_design_options(
 
             eff_target_dc = min(site_max_dc_kw, ac_cap_dc_kw, budget_cap_dc_kw)
             if eff_target_dc <= 0:
-                code = "OVER_BUDGET" if max_budget is not None and budget_cap_dc_kw <= 0 else "INSUFFICIENT_SITE_AREA"
+                code = (
+                    "EXCEEDS_GRID_AC_LIMIT" if (grid_ac_limit is not None and ac_cap_dc_kw <= 0)
+                    else ("OVER_BUDGET" if max_budget is not None and budget_cap_dc_kw <= 0 else "INSUFFICIENT_SITE_AREA")
+                )
                 rejected.append({"label": label, "architecture": arch, "code": code, "reason": "No positive capacity within constraints"})
                 continue
 
@@ -446,9 +484,12 @@ def compare_design_options(
             if abs(eff_target_dc - budget_cap_dc_kw) < 1e-6 and budget_cap_dc_kw < min(site_max_dc_kw, ac_cap_dc_kw) - 1e-6:
                 binding = "budget"
 
-            # Size within discrete inverter / string bounds and verify post-sizing caps
+            # Size within discrete inverter / string bounds and verify whole-string tracker & post-sizing caps
             sized = None
-            for scale in (1.0, 0.94, 0.88, 0.80, 0.72):
+            eff_pack = pack
+            ground_layout: dict[str, Any] | None = None
+            layout_err: str | None = None
+            for scale in (1.0, 0.97, 0.94, 0.90, 0.86, 0.82, 0.77, 0.72, 0.66, 0.60, 0.50):
                 attempt = suggest_sizing(
                     store, pan_name=pan_name, ond_name=ond_name,
                     target_dc_kw=max(0.1, eff_target_dc * scale),
@@ -470,78 +511,113 @@ def compare_design_options(
                     capex_try, _ = _cost_for_candidate(arch, float(rec_try["installed_dc_kw"]), cost_cfg)
                     if capex_try > max_budget + 1e-6:
                         continue
-                if int(rec_try["module_count"]) > pack["site_modules"]:
+                pack_try = pack
+                if arch == "ground_tracker":
+                    try:
+                        pack_try = _pack_candidate(
+                            preset, site_ctx=site_ctx, pan_mw=pan_mw, pan_ml=pan_ml,
+                            n_mod_serie=int(rec_try["series_modules"]),
+                        )
+                    except ValueError:
+                        continue
+                if int(rec_try["module_count"]) > pack_try["site_modules"]:
+                    continue
+                try:
+                    layout_try = _build_ground_layout_spec(
+                        arch, pack=pack_try, electrical_modules=int(rec_try["module_count"]),
+                        site_ctx=site_ctx, max_table_columns=preset.get("max_table_columns"),
+                    )
+                except ValueError as exc:
+                    layout_err = str(exc)
                     continue
                 sized = attempt
+                eff_pack = pack_try
+                ground_layout = layout_try
                 break
 
-            if sized is None:
+            if sized is None or ground_layout is None:
                 code = "EXCEEDS_GRID_AC_LIMIT" if grid_ac_limit is not None and ond_ac_kw > grid_ac_limit else (
                     "OVER_BUDGET" if max_budget is not None else "INSUFFICIENT_SITE_AREA"
                 )
                 rejected.append({"label": label, "architecture": arch, "code": code,
-                                 "reason": f"No discrete string/inverter sizing satisfies constraints (target={eff_target_dc:.1f} kWp)"})
+                                 "reason": layout_err or f"No discrete string/inverter sizing satisfies constraints (target={eff_target_dc:.1f} kWp)"})
                 continue
 
             rec = sized["recommended"]
             dc_kw = float(rec["installed_dc_kw"])
             ac_kw = float(rec["installed_ac_kw"])
+            ratio_rec = float(rec["dc_ac_ratio"])
             capex_total, annual_opex = _cost_for_candidate(arch, dc_kw, cost_cfg)
-            ground_layout = _build_ground_layout_spec(
-                arch, pack=pack, electrical_modules=int(rec["module_count"]),
-                site_ctx=site_ctx, max_table_columns=preset.get("max_table_columns"),
-            )
             slug = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in label)
             proj_name = f"{prefix}_{idx_c:02d}_{slug}.PRJ"
+            pinned_cap = {
+                **sized["capacity"],
+                "target_dc_kw": dc_kw,
+                "capacity_tolerance_pct": 0.01,
+                "min_dc_ac_ratio": round(max(0.5, ratio_rec - 0.002), 4),
+                "max_dc_ac_ratio": round(min(3.0, ratio_rec + 0.002), 4),
+            }
             cand_spec: dict[str, Any] = {
                 "scope": arch,
                 "new_project": proj_name,
                 "year": year,
                 "target_dc_kw": dc_kw,
-                "sizing_mode": "auto_from_components",
-                "auto_sizing": {**auto_cfg, "allow_asymmetric_mppt": bool(rec.get("asymmetric_mppt", False)), "capacity_tolerance_pct": 15.0},
+                "sizing_mode": "strict",
+                "capacity": pinned_cap,
                 "module": mod,
                 "inverter": inv,
                 "ground_layout": ground_layout,
                 "report_language": spec.get("report_language", "en"),
             }
-            if pack.get("tilt_deg") is not None:
-                cand_spec["tilt"] = pack["tilt_deg"]
-            if pack.get("azimuth_deg") is not None:
-                cand_spec["azimuth"] = pack["azimuth_deg"]
+            if eff_pack.get("tilt_deg") is not None:
+                cand_spec["tilt"] = eff_pack["tilt_deg"]
+            if eff_pack.get("azimuth_deg") is not None:
+                cand_spec["azimuth"] = eff_pack["azimuth_deg"]
             for opt in ("bifacial", "transformers", "losses"):
                 if spec.get(opt) is not None:
                     cand_spec[opt] = spec[opt]
             surviving.append({
                 "label": label, "architecture": arch, "project": proj_name,
                 "binding_constraint": binding, "site_max_dc_kw": site_max_dc_kw,
-                "site_max_modules": pack["site_modules"], "gcr": pack["gcr_effective"], "pitch_m": pack["pitch_m"],
-                "installed_dc_kw": dc_kw, "installed_ac_kw": ac_kw, "dc_ac_ratio": float(rec["dc_ac_ratio"]),
+                "site_max_modules": eff_pack["site_modules"], "gcr": eff_pack["gcr_effective"], "pitch_m": eff_pack["pitch_m"],
+                "installed_dc_kw": dc_kw, "installed_ac_kw": ac_kw, "dc_ac_ratio": ratio_rec,
                 "module_count": int(rec["module_count"]), "inverter_count": int(rec["inverter_count"]),
                 "capex_total": capex_total, "annual_opex": annual_opex, "simulate_spec": cand_spec,
             })
 
-        result["candidates"] = [{k: v for k, v in c.items() if k != "simulate_spec"} for c in surviving]
         result["rejected_candidates"] = rejected
         if not surviving:
+            result["candidates"] = []
             result["status"] = "blocked"
             result["issues"].append("All candidate designs were rejected or exceeded site/AC/budget constraints")
             return result
 
-        # Preflight first surviving candidate with simulate_design(dry_run=True) to catch bad weather/PAN/OND early
+        # Preflight every surviving candidate order-independently so invalid combos are rejected instead of masking valid ones
         if dry_run:
-            first_spec = {**surviving[0]["simulate_spec"], "weather": dict(spec["weather"])}
-            first_dry = simulate_design(
-                cli, store, spec=first_spec, dry_run=True, allow_window_creation=spec.get("allow_window_creation")
-            )
-            if first_dry.get("status") not in ("ready", "ready_for_weather"):
-                result["status"] = first_dry.get("status", "blocked")
-                result["issues"].extend(first_dry.get("issues") or ["Candidate dry-run preflight failed"])
-                result["warnings"].extend(first_dry.get("warnings") or ())
+            preflight_ok: list[dict[str, Any]] = []
+            last_issues: list[Any] = []
+            for cand in surviving:
+                c_spec = {**cand["simulate_spec"], "weather": dict(spec["weather"])}
+                c_dry = simulate_design(
+                    cli, store, spec=c_spec, dry_run=True, allow_window_creation=spec.get("allow_window_creation")
+                )
+                if c_dry.get("status") in ("ready", "ready_for_weather"):
+                    preflight_ok.append({k: v for k, v in cand.items() if k != "simulate_spec"})
+                    for w in c_dry.get("warnings") or ():
+                        if w not in result["warnings"]:
+                            result["warnings"].append(w)
+                else:
+                    c_issues = c_dry.get("issues") or ["Candidate dry-run preflight failed"]
+                    last_issues = list(c_issues)
+                    rejected.append({"label": cand["label"], "architecture": cand["architecture"], "code": "PREFLIGHT_BLOCKED", "reason": str(c_issues)})
+            result["candidates"] = preflight_ok
+            if not preflight_ok:
+                result["status"] = "blocked"
+                result["issues"].extend(last_issues or ["All candidate designs failed preflight"])
                 return result
             result["status"] = "ready"
-            result["warnings"].extend(first_dry.get("warnings") or ())
             return result
+        result["candidates"] = [{k: v for k, v in c.items() if k != "simulate_spec"} for c in surviving]
 
         # Execute: prepare shared weather ONCE, simulate all surviving candidates, then rank unified economics.
         shared_weather, w_warnings, w_artifacts = _prepare_shared_weather(
@@ -616,20 +692,27 @@ def compare_design_options(
                 "year1_net_benefit": fin["year1_net_benefit"], "sim_status": info["sim_status"],
             })
 
-        def _sort_key(row: dict[str, Any]) -> tuple[int, float]:
-            if rank_by in ("lcoe", "simple_payback_years"):
-                val = row.get(rank_by)
-                return (1, 0.0) if (val is None or not math.isfinite(val)) else (0, float(val))
+        def _metric_val(row: dict[str, Any]) -> float | None:
             key = {"irr": "irr_pct", "annual_yield_kwh": "year1_energy_kwh", "specific_yield": "specific_yield_kwh_per_kwp"}.get(rank_by, rank_by)
             val = row.get(key)
-            return (1, 0.0) if (val is None or not math.isfinite(val)) else (0, -float(val))
+            return float(val) if (val is not None and math.isfinite(val)) else None
 
+        def _sort_key(row: dict[str, Any]) -> tuple[int, float]:
+            val = _metric_val(row)
+            if val is None:
+                return (1, 0.0)
+            return (0, val) if rank_by in ("lcoe", "simple_payback_years") else (0, -val)
+
+        any_defined = any(_metric_val(row) is not None for row in table_rows)
         table_rows.sort(key=_sort_key)
         for rank_idx, row in enumerate(table_rows, start=1):
-            row["rank"] = rank_idx
+            row["rank"] = rank_idx if any_defined else None
 
-        best = table_rows[0]
+        best = table_rows[0] if any_defined else None
+        if not any_defined:
+            result["warnings"].append(f"Metric '{rank_by}' is undefined for all simulated candidates; no winner selected.")
         report_res = None
+        report_failed = False
         if spec.get("report") is not None:
             rep = spec["report"]
             out_name = rep.get("output_name") or f"{prefix}_design_comparison.html"
@@ -642,18 +725,24 @@ def compare_design_options(
                 for row in table_rows if sim_by_label[row["label"]].get("csv_path")
             ]
             if rep_scenarios:
-                report_res = generate_report(
-                    workspace=store.workspace, store=store,
-                    output_name=out_name,
-                    title=rep.get("title") or f"Greenfield Architecture Comparison ({prefix})",
-                    scenarios=rep_scenarios, financial=spec["financial"], tariff=spec["tariff"],
-                    language=rep.get("language", spec.get("report_language", "en")),
-                    plotlyjs=rep.get("plotlyjs", "cdn"),
-                    overwrite=bool(rep.get("overwrite", False)),
-                    dry_run=False,
-                )
+                try:
+                    report_res = generate_report(
+                        workspace=store.workspace, store=store,
+                        output_name=out_name,
+                        title=rep.get("title") or f"Greenfield Architecture Comparison ({prefix})",
+                        scenarios=rep_scenarios, financial=spec["financial"], tariff=spec["tariff"],
+                        language=rep.get("language", spec.get("report_language", "en")),
+                        plotlyjs=rep.get("plotlyjs", "cdn"),
+                        rank_by=rank_by,
+                        overwrite=bool(rep.get("overwrite", False)),
+                        dry_run=False,
+                    )
+                except (ValueError, FileExistsError, FileNotFoundError, OSError, KeyError, TypeError) as rep_exc:
+                    report_failed = True
+                    result["warnings"].append(f"HTML report generation failed: {rep_exc}")
+                    report_res = {"status": "failed", "issues": [str(rep_exc)]}
 
-        needs_rev = any(row["sim_status"] == "needs_review" for row in table_rows)
+        needs_rev = report_failed or any(row["sim_status"] == "needs_review" for row in table_rows)
         result.update(
             status="needs_review" if needs_rev else "completed",
             rank_by=rank_by,
