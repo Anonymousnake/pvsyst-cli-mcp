@@ -686,11 +686,26 @@ def generate_report(
 
     ranking_rows_html = []
     if econ_result:
-        for row in econ_result["ranking"]:
+        if rank_by == "annual_yield_kwh":
+            ordered_ranking = sorted(econ_result["ranking"], key=lambda r: -float(r["year1_energy_kwh"]))
+            rank_labels = [str(i) for i in range(1, len(ordered_ranking) + 1)]
+        elif rank_by == "specific_yield":
+            def _sy_val(r: dict[str, Any]) -> float:
+                sc_m = next((s for s in parsed_scenarios if s["label"] == r["label"]), None)
+                dc = sc_m.get("installed_dc_kw") if sc_m else None
+                return float(r["year1_energy_kwh"]) / float(dc) if (dc and dc > 0) else 0.0
+            ordered_ranking = sorted(econ_result["ranking"], key=lambda r: -_sy_val(r))
+            rank_labels = [str(i) for i in range(1, len(ordered_ranking) + 1)]
+        else:
+            ordered_ranking = econ_result["ranking"]
+            has_winner = econ_result.get("best_scenario") is not None
+            rank_labels = [(str(r["rank"]) if has_winner else "—") for r in ordered_ranking]
+        for disp_rank, row in zip(rank_labels, ordered_ranking):
             sc_match = next((s for s in parsed_scenarios if s["label"] == row["label"]), None)
             pr_val = (sc_match["diagnostics"]["weighted_pr"] * 100.0) if (sc_match and sc_match["diagnostics"].get("weighted_pr") is not None) else None
+            rank_cell = f"#{disp_rank}" if disp_rank != "—" else "—"
             ranking_rows_html.append(
-                f"<tr><td>#{row['rank']}</td><td><strong>{html.escape(row['label'])}</strong></td>"
+                f"<tr><td>{rank_cell}</td><td><strong>{html.escape(row['label'])}</strong></td>"
                 f"<td>{_fmt_num(row['year1_energy_kwh'], 1)}</td><td>{_fmt_num(pr_val, 2)}</td>"
                 f"<td>{_fmt_num(row['capex_total'], 0)}</td><td>{_fmt_num(row['lcoe'], 4)}</td>"
                 f"<td>{_fmt_num(row['npv'], 0)}</td><td>{_fmt_num(row['irr_pct'], 2)}</td>"

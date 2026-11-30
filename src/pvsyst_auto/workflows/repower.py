@@ -328,7 +328,14 @@ def _plan_repower(
             mod_area, mod_w = comp["pan_meta"].get("area_m2"), comp["pan_meta"].get("pnom_w")
             orient_area = scene_info["collector_area_by_orient_m2"].get(oid, 0.0)
             if vals.get("NoOrientation2"):
-                orient_area += scene_info["collector_area_by_orient_m2"].get(int(vals["NoOrientation2"]), 0.0)
+                oid2 = int(vals["NoOrientation2"])
+                area2 = scene_info["collector_area_by_orient_m2"].get(oid2, 0.0)
+                if orient_area > 0 and area2 > 0:
+                    raw_str1 = int(vals.get("NStrOrient1") or old_strings)
+                    frac1 = (raw_str1 / old_strings) if (0 < raw_str1 < old_strings) else 0.5
+                    orient_area = min(orient_area / max(1e-6, frac1), area2 / max(1e-6, 1.0 - frac1))
+                else:
+                    orient_area = max(orient_area, area2)
             if orient_area <= 0 and scene_info["collector_area_m2"] > 0 and len(orientations) == 1:
                 orient_area = scene_info["collector_area_m2"]
             sub_area_limit = orient_area * (float(src_dc_by_sub[sid]) / max(1e-6, dc_by_orient.get(oid, float(src_dc_by_sub[sid]))))
@@ -411,18 +418,24 @@ def _plan_repower(
         )
         pan_m, ond_m = comp["pan_meta"], comp["ond_meta"]
         if hw_or_series_changed and pan_m.get("readable") and ond_m.get("readable"):
-            voc_stc, cold_voc = pan_m.get("voc_stc"), pan_m.get("cold_voc_v") or pan_m.get("voc_stc")
+            voc_stc = pan_m.get("voc_stc")
+            design_min_t = float((auto_cfg or {}).get("design_min_temperature_c", -10.0))
+            beta_pct = pan_m.get("voc_beta_pct")
+            if voc_stc and beta_pct is not None:
+                cold_voc = round(max(float(voc_stc), float(voc_stc) * (1.0 + (float(beta_pct) / 100.0) * (design_min_t - 25.0))), 3)
+            else:
+                cold_voc = pan_m.get("cold_voc_v") or voc_stc
             vmp_stc = pan_m.get("vmp_stc")
             vabs_max, vmax_iec = ond_m.get("vabs_max"), pan_m.get("vmax_iec")
             vmpp_min, vmpp_max = ond_m.get("vmpp_min"), ond_m.get("vmpp_max")
             if cold_voc and vabs_max and new_series * float(cold_voc) > float(vabs_max) + 1e-6:
                 raise ValueError(
-                    f"Subarray {sid}: {new_series} x cold Voc (-10 C = {float(cold_voc):.2f} V, total {new_series * float(cold_voc):.1f} V) "
+                    f"Subarray {sid}: {new_series} x cold Voc ({design_min_t:g} C = {float(cold_voc):.2f} V, total {new_series * float(cold_voc):.1f} V) "
                     f"exceeds inverter VAbsMax ({float(vabs_max):.1f} V)"
                 )
             if cold_voc and vmax_iec and new_series * float(cold_voc) > float(vmax_iec) + 1e-6:
                 raise ValueError(
-                    f"Subarray {sid}: {new_series} x cold Voc ({float(cold_voc):.2f} V) exceeds module VMaxIEC ({float(vmax_iec):.1f} V)"
+                    f"Subarray {sid}: {new_series} x cold Voc ({design_min_t:g} C = {float(cold_voc):.2f} V) exceeds module VMaxIEC ({float(vmax_iec):.1f} V)"
                 )
             if vmp_stc and vmpp_max and new_series * float(vmp_stc) > float(vmpp_max) + 1e-6:
                 raise ValueError(

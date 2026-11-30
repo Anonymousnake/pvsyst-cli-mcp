@@ -157,7 +157,7 @@ def _apply_asym_split_to_lines(lines: list[str], split_spec: dict, eol: str) -> 
     circ_lines, sub_lines, _ = synthesize_circuit_and_subarrays(
         subarrays=synth_subs, default_pan=comp["target_pan"], default_ond=comp["target_ond"]
     )
-    # Preserve raw .VC0 subarray fields omitted from synthesize defaults or inspect_parameters
+    # Preserve raw .VC0 subarray scalar fields AND pvIAM / TWiringResistance blocks across split subarrays
     for field in ("LightSoaking", "PMismUFixe", "VDiodeSerie", "PQualityModI", "PQualityModP", "RSCablageCh", "RSCablagePC", "ACWireNoSect", "ACWireLength"):
         raw_v = raw_sub(field)
         if raw_v is not None:
@@ -165,6 +165,39 @@ def _apply_asym_split_to_lines(lines: list[str], split_spec: dict, eol: str) -> 
                 f"      {field}={raw_v}" if ln.strip().startswith(f"{field}=") else ln
                 for ln in sub_lines
             ]
+    if src_sub_blk is not None:
+        src_slice = [ln.rstrip("\r\n") for ln in lines[src_sub_blk.line:src_sub_blk.end_line + 1]]
+
+        def _extract_subblock(start_prefix: str, end_exact: str) -> list[str] | None:
+            for idx_s, raw_l in enumerate(src_slice):
+                if raw_l.strip().startswith(start_prefix):
+                    for idx_e in range(idx_s + 1, len(src_slice)):
+                        if src_slice[idx_e].strip() == end_exact:
+                            return src_slice[idx_s:idx_e + 1]
+            return None
+
+        src_iam = _extract_subblock("PVObject_IAM=pvIAM", "End of PVObject pvIAM")
+        src_wir = _extract_subblock("WiringResistance=TWiringResistance", "EndTags")
+        if src_iam or src_wir:
+            rebuilt_sub: list[str] = []
+            i_s = 0
+            while i_s < len(sub_lines):
+                cur = sub_lines[i_s].strip()
+                if src_iam and cur.startswith("PVObject_IAM=pvIAM"):
+                    rebuilt_sub.extend(src_iam)
+                    while i_s < len(sub_lines) and sub_lines[i_s].strip() != "End of PVObject pvIAM":
+                        i_s += 1
+                    i_s += 1
+                    continue
+                if src_wir and cur.startswith("WiringResistance=TWiringResistance"):
+                    rebuilt_sub.extend(src_wir)
+                    while i_s < len(sub_lines) and sub_lines[i_s].strip() != "EndTags":
+                        i_s += 1
+                    i_s += 1
+                    continue
+                rebuilt_sub.append(sub_lines[i_s])
+                i_s += 1
+            sub_lines = rebuilt_sub
     # Re-inject inherited InverterNode AC and StringNode DC cable definitions into synthesized circuit
     if orig_ac or orig_dc:
         injected_circ: list[str] = []

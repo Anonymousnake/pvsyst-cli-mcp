@@ -708,6 +708,8 @@ class RepowerWorkflowTests(unittest.TestCase):
             .replace("      ACWireLength=0.0", "      ACWireLength=33.5")
             .replace("      LightSoaking=0.00", "      LightSoaking=0.80")
             .replace("      PMismUFixe=2.50", "      PMismUFixe=1.10")
+            .replace("          Point_7=80.0,0.67885", "          Point_7=80.0,0.55000")
+            .replace("        Resistivity=18.800", "        Resistivity=28.000")
         )
         write_utf8_crlf(vc0_path, vc0_txt)
         # With vmin=820..1200V, 23..24 mod/str is forced; at 112 kW both 10*24 and 11*23 force asym split on 3 MPPTs
@@ -728,6 +730,8 @@ class RepowerWorkflowTests(unittest.TestCase):
         self.assertGreaterEqual(vc1_txt.count("ACWireLength=33.5"), 2)
         self.assertGreaterEqual(vc1_txt.count("LightSoaking=0.80"), 2)
         self.assertGreaterEqual(vc1_txt.count("PMismUFixe=1.10"), 2)
+        self.assertGreaterEqual(vc1_txt.count("Point_7=80.0,0.55000"), 2)
+        self.assertGreaterEqual(vc1_txt.count("Resistivity=28.000"), 2)
 
         # 4) fit_3d_area sums mixed orientations (NoOrientation + NoOrientation2) + blocks distinct unreadable DB PANs
         self._seed_project(
@@ -824,6 +828,33 @@ class RepowerWorkflowTests(unittest.TestCase):
                 compare_with_baseline=True, dry_run=True,
             )
             self.assertEqual(trial_rev["status"], "blocked", trial_rev)
+
+        # 6) design_min_temperature_c=0.0 passes string Voc at 0C even when -10C would exceed VAbsMax
+        write_utf8_crlf(
+            self.ws / "ComposPV" / "Inverters" / "Vmax1080_50kW.OND",
+            _ond_text(manufacturer="Lab", model="Vmax1080", pnom_kw=50.0, nb_mppt=2, vmin=500.0, vmax=980.0, vabs=1080.0),
+        )
+        temp_ok = run_engineering_task(
+            self.cli, self.store,
+            source_project="VoltCheck.PRJ", source_variant="VC0",
+            new_project="Temp0C.PRJ", new_variant="VC1",
+            objective="design_min_temperature_c=0.0 honors user temperature", year=2024, nominal_dc_power_kw=108.0, power_source="source",
+            changes={
+                "components": {"ond_name": "Vmax1080_50kW.OND"},
+                "auto_resize": {"target_dc_kw": 90.0, "design_min_temperature_c": 0.0},
+            },
+            dry_run=True,
+        )
+        self.assertEqual(temp_ok["status"], "ready", temp_ok)
+
+        # 7) financial.capex_per_kw_dc takes precedence over top-level capex_per_kw_dc fallback
+        from pvsyst_auto.workflows.repower_baseline import resolve_revised_capex
+        self.assertAlmostEqual(
+            resolve_revised_capex(
+                {"financial": {"capex_per_kw_dc": 1000.0}, "capex_per_kw_dc": 0.0}, 100.0,
+            ),
+            100000.0,
+        )
 
 
 if __name__ == "__main__":

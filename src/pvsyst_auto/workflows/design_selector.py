@@ -12,7 +12,7 @@ from pvsyst_auto.engineering.sizing import suggest_sizing
 from pvsyst_auto.scene.dome import dome_footprint_depth_m
 from pvsyst_auto.scene.dxf_import import parse_ascii_dxf
 from pvsyst_auto.scene.exclusions import polygon_area, validate_exclusion_zones
-from pvsyst_auto.scene.reader import plan_ground_polygon_layout, validate_site_polygon
+from pvsyst_auto.scene.reader import _point_in_polygon, plan_ground_polygon_layout, validate_site_polygon
 from pvsyst_auto.scene.tracker_layout import plan_tracker_polygon_layout
 from pvsyst_auto.weather.acquisition import download_weather
 from pvsyst_auto.weather.preparation import prepare_weather
@@ -72,19 +72,131 @@ def _normalize_site(workspace: Path, site: dict[str, Any]) -> dict[str, Any]:
     default_tilt = round(min(38.0, max(12.0, abs(float(lat)) * 0.78)), 1) if lat is not None else 22.0
     xs = [p[0] for p in poly]
     ys = [p[1] for p in poly]
+    area_m2 = round(polygon_area(poly), 2)
+    bbox_w, bbox_d = max(xs) - min(xs), max(ys) - min(ys)
+    ux = {round(x, 6) for x in xs}
+    uy = {round(y, 6) for y in ys}
+    is_rect = len(poly) == 4 and len(ux) == 2 and len(uy) == 2 and abs(bbox_w * bbox_d - polygon_area(poly)) < 1e-3
+    setback_m = float(site.get("setback_m", 2.0))
+    usable_rects = _usable_rects_for_site(
+        poly, setback_m=setback_m, exclusions=excl_norm, is_rect=is_rect, bbox_w=bbox_w, bbox_d=bbox_d,
+    )
     return {
         "source_mode": source_mode,
         "site_polygon": poly,
-        "site_area_m2": round(polygon_area(poly), 2),
-        "bbox_width_m": max(xs) - min(xs),
-        "bbox_depth_m": max(ys) - min(ys),
-        "setback_m": float(site.get("setback_m", 2.0)),
+        "site_area_m2": area_m2,
+        "bbox_width_m": bbox_w,
+        "bbox_depth_m": bbox_d,
+        "is_rectangle": is_rect,
+        "usable_rects": usable_rects,
+        "setback_m": setback_m,
         "exclusion_zones": excl_norm,
         "obstacles": obstacles or None,
         "terrain": terrain,
         "base_slope_deg": float(site.get("base_slope_deg", 0.0)),
         "default_tilt_deg": default_tilt,
     }
+
+
+def _point_to_seg_dist_sq(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
+    dx, dy = x2 - x1, y2 - y1
+    seg_sq = dx * dx + dy * dy
+    if seg_sq <= 1e-18:
+        return (px - x1) ** 2 + (py - y1) ** 2
+    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / seg_sq))
+    return (px - (x1 + t * dx)) ** 2 + (py - (y1 + t * dy)) ** 2
+
+
+def _rect_clear_of_parcel_and_exclusions(
+    x0: float, x1: float, y0: float, y1: float, *,
+    poly: list[list[float]], setback_m: float, exclusions: list[list[list[float]]] | None,
+) -> bool:
+    if x1 - x0 < 0.5 or y1 - y0 < 0.5:
+        return False
+    sb_sq = max(0.0, setback_m - 1e-6) ** 2
+    n_p = len(poly)
+    # Check corners and 5-step boundary samples lie strictly inside polygon at >= setback_m from edges
+    samples_x = [x0 + (x1 - x0) * k / 4.0 for k in range(5)]
+    samples_y = [y0 + (y1 - y0) * k / 4.0 for k in range(5)]
+    for sx in samples_x:
+        for sy in samples_y:
+            if not _point_in_polygon(sx, sy, poly):
+                return False
+            if sx in (x0, x1) or sy in (y0, y1):
+                for idx in range(n_p):
+                    p1, p2 = poly[idx], poly[(idx + 1) % n_p]
+                    if _point_to_seg_dist_sq(sx, sy, p1[0], p1[1], p2[0], p2[1]) < sb_sq:
+                        return False
+    if exclusions:
+        for ex in exclusions:
+            exs = [p[0] for p in ex]
+            eys = [p[1] for p in ex]
+            if max(exs) <= x0 + 1e-6 or min(exs) >= x1 - 1e-6 or max(eys) <= y0 + 1e-6 or min(eys) >= y1 - 1e-6:
+                continue
+            for sx in samples_x:
+                for sy in samples_y:
+                    if _point_in_polygon(sx, sy, ex):
+                        return False
+            for vx, vy in ex:
+                if x0 + 1e-6 < vx < x1 - 1e-6 and y0 + 1e-6 < vy < y1 - 1e-6:
+                    return False
+    return True
+
+
+def _usable_rects_for_site(
+    poly: list[list[float]], *, setback_m: float, exclusions: list[list[list[float]]] | None,
+    is_rect: bool, bbox_w: float, bbox_d: float,
+) -> list[tuple[float, float]]:
+    """Return candidate exclusion-free, setback-safe buildable rectangle `(width, depth)` sizes sorted largest-first."""
+    if is_rect and not exclusions:
+        uw = max(0.0, bbox_w - 2.0 * setback_m)
+        ud = max(0.0, bbox_d - 2.0 * setback_m)
+        return [(uw, ud)] if uw >= 0.5 and ud >= 0.5 else []
+
+    raw_xs = {p[0] for p in poly} | {p[0] + setback_m for p in poly} | {p[0] - setback_m for p in poly}
+    raw_ys = {p[1] for p in poly} | {p[1] + setback_m for p in poly} | {p[1] - setback_m for p in poly}
+    for ex in exclusions or ():
+        raw_xs.update(p[0] for p in ex)
+        raw_ys.update(p[1] for p in ex)
+    cxs = sorted({round(v, 6) for v in raw_xs if min(p[0] for p in poly) <= v <= max(p[0] for p in poly)})
+    cys = sorted({round(v, 6) for v in raw_ys if min(p[1] for p in poly) <= v <= max(p[1] for p in poly)})
+
+    nx, ny = len(cxs) - 1, len(cys) - 1
+    if nx < 1 or ny < 1:
+        return []
+    ok = [
+        [
+            _rect_clear_of_parcel_and_exclusions(
+                cxs[i], cxs[i + 1], cys[j], cys[j + 1],
+                poly=poly, setback_m=setback_m, exclusions=exclusions,
+            )
+            for j in range(ny)
+        ]
+        for i in range(nx)
+    ]
+    rects: dict[tuple[float, float], float] = {}
+    for i0 in range(nx):
+        row_ok = [True] * ny
+        for i1 in range(i0, nx):
+            for j in range(ny):
+                row_ok[j] = row_ok[j] and ok[i1][j]
+            j = 0
+            while j < ny:
+                if not row_ok[j]:
+                    j += 1
+                    continue
+                j0 = j
+                while j < ny and row_ok[j]:
+                    j += 1
+                j1 = j - 1
+                rw, rd = round(cxs[i1 + 1] - cxs[i0], 6), round(cys[j1 + 1] - cys[j0], 6)
+                if rw >= 1.0 and rd >= 1.0:
+                    if _rect_clear_of_parcel_and_exclusions(
+                        cxs[i0], cxs[i1 + 1], cys[j0], cys[j1 + 1],
+                        poly=poly, setback_m=setback_m, exclusions=exclusions,
+                    ):
+                        rects[(rw, rd)] = rw * rd
+    return [pair for pair, _ in sorted(rects.items(), key=lambda kv: -kv[1])]
 
 
 def _default_presets(architectures: list[str], include_density: bool, default_tilt: float) -> list[dict[str, Any]]:
@@ -195,10 +307,13 @@ def _pack_candidate(
 def _factor_regular_3d_grid(
     target_per_face: int, *, preferred_rows: int, preferred_cols: int, max_sheds: int,
     usable_row_span_m: float, usable_col_span_m: float, pitch_m: float, table_depth_m: float, cell_w_m: float,
+    max_cols: int = 500, col_divisor: int = 1,
 ) -> tuple[int, int, int] | None:
-    """Factor `target_per_face` into `(sheds, rows, cols)` fitting cleanly within usable parcel bounds."""
-    if target_per_face < 1:
+    """Factor `target_per_face` into `(sheds, rows, cols)` fitting cleanly within usable parcel bounds and limits."""
+    if target_per_face < 1 or max_cols < 1:
         return None
+    eff_max_cols = min(500, int(max_cols))
+    div = max(1, int(col_divisor))
     for rows in (preferred_rows, 1):
         if target_per_face % rows != 0:
             continue
@@ -208,7 +323,7 @@ def _factor_regular_3d_grid(
             if rem % sheds != 0:
                 continue
             cols = rem // sheds
-            if not (1 <= cols <= 500):
+            if not (1 <= cols <= eff_max_cols) or (cols % div != 0):
                 continue
             req_row_span = (sheds - 1) * pitch_m + table_depth_m
             req_col_span = cols * cell_w_m + max(0, cols - 1) * 0.02
@@ -223,7 +338,8 @@ def _factor_regular_3d_grid(
 
 
 def _build_ground_layout_spec(
-    arch: str, *, pack: dict[str, Any], electrical_modules: int, site_ctx: dict[str, Any], max_table_columns: int | None
+    arch: str, *, pack: dict[str, Any], electrical_modules: int, site_ctx: dict[str, Any],
+    max_table_columns: int | None, n_mod_serie: int | None = None,
 ) -> dict[str, Any]:
     """Build ground_layout dict for simulate_design guaranteeing scene_modules == electrical_modules inside parcel bounds."""
     base: dict[str, Any] = {
@@ -256,51 +372,58 @@ def _build_ground_layout_spec(
             base["exclusion_zones"] = site_ctx["exclusion_zones"]
         return base
 
-    # 2) Regular rectangular 3D grid matching exact electrical module count within usable setback bounds
+    # 2) Regular rectangular 3D grid strictly inside a setback-safe, exclusion-free sub-rectangle of the parcel
     per_face = electrical_modules // pack["face_mult"]
     tables = pack["layout"].get("tables") or []
     pref_cols = int(tables[0]["module_columns"]) if tables else 20
-    setback = float(site_ctx["setback_m"])
-    usable_x = max(0.0, float(site_ctx["bbox_width_m"]) - 2.0 * setback)
-    usable_y = max(0.0, float(site_ctx["bbox_depth_m"]) - 2.0 * setback)
+    eff_max_cols = min(500, int(max_table_columns)) if max_table_columns is not None else 500
+    col_div = int(n_mod_serie) if (arch == "ground_tracker" and n_mod_serie) else 1
     az_rad = math.radians(float(pack.get("azimuth_deg") or 0.0))
-    if arch == "ground_tracker":
-        usable_row_span, usable_col_span = (
-            (usable_x, usable_y) if abs(math.cos(az_rad)) >= abs(math.sin(az_rad)) else (usable_y, usable_x)
+    usable_rects = site_ctx.get("usable_rects") or []
+    for rw, rd in usable_rects:
+        if arch == "ground_tracker":
+            usable_row_span, usable_col_span = (
+                (rw, rd) if abs(math.cos(az_rad)) >= abs(math.sin(az_rad)) else (rd, rw)
+            )
+        else:
+            usable_row_span, usable_col_span = (
+                (rw, rd) if abs(math.sin(az_rad)) >= abs(math.cos(az_rad)) else (rd, rw)
+            )
+        factored = _factor_regular_3d_grid(
+            per_face, preferred_rows=pack["module_rows"], preferred_cols=pref_cols, max_sheds=max(1, len(tables)),
+            usable_row_span_m=usable_row_span, usable_col_span_m=usable_col_span,
+            pitch_m=pack["pitch_m"], table_depth_m=pack["table_depth_m"], cell_w_m=pack["cell_w_m"],
+            max_cols=eff_max_cols, col_divisor=col_div,
         )
-    else:
-        usable_row_span, usable_col_span = (
-            (usable_x, usable_y) if abs(math.sin(az_rad)) >= abs(math.cos(az_rad)) else (usable_y, usable_x)
-        )
-    factored = _factor_regular_3d_grid(
-        per_face, preferred_rows=pack["module_rows"], preferred_cols=pref_cols, max_sheds=max(1, len(tables)),
-        usable_row_span_m=usable_row_span, usable_col_span_m=usable_col_span,
-        pitch_m=pack["pitch_m"], table_depth_m=pack["table_depth_m"], cell_w_m=pack["cell_w_m"],
-    )
-    if factored is not None:
-        sheds, rows, cols = factored
-        base["model_mode"] = "3d"
-        base["shed_count"] = sheds
-        base["module_rows"] = rows
-        base["module_columns"] = cols
-        return base
+        if factored is not None:
+            sheds, rows, cols = factored
+            base["model_mode"] = "3d"
+            base["shed_count"] = sheds
+            base["module_rows"] = rows
+            base["module_columns"] = cols
+            return base
 
-    # 3) For ground_sheds / ground_tracker, unlimited mode stays valid without overflowing discrete 3D parcel bounds
+    # 3) For ground_sheds / ground_tracker, unlimited mode stays valid without overflowing polygon bounds
     if arch != "ground_dome":
         base["model_mode"] = "unlimited"
         base["shed_count"] = max(2, pack["layout"].get("row_count", 10))
-        base["module_columns"] = min(500, max(4, pref_cols))
+        base["module_columns"] = min(eff_max_cols, max(4, pref_cols))
         return base
 
-    # 4) ground_dome always requires 3D; only emit if 1 table actually fits within usable parcel bounds
-    req_col_span = per_face * pack["cell_w_m"] + max(0, per_face - 1) * 0.02
-    if 1 <= per_face <= 500 and pack["table_depth_m"] <= usable_row_span + 1e-6 and req_col_span <= usable_col_span + 1e-6:
-        base["model_mode"] = "3d"
-        base["shed_count"] = 1
-        base["module_rows"] = 1
-        base["module_columns"] = per_face
-        return base
-    raise ValueError(f"Downsized dome array ({electrical_modules} modules) cannot fit cleanly into usable 3D parcel dimensions")
+    # 4) ground_dome always requires 3D; allow 1-row table only if strictly inside a usable sub-rectangle
+    if 1 <= per_face <= eff_max_cols:
+        req_col_span = per_face * pack["cell_w_m"] + max(0, per_face - 1) * 0.02
+        for rw, rd in usable_rects:
+            usable_row_span, usable_col_span = (
+                (rw, rd) if abs(math.sin(az_rad)) >= abs(math.cos(az_rad)) else (rd, rw)
+            )
+            if pack["table_depth_m"] <= usable_row_span + 1e-6 and req_col_span <= usable_col_span + 1e-6:
+                base["model_mode"] = "3d"
+                base["shed_count"] = 1
+                base["module_rows"] = 1
+                base["module_columns"] = per_face
+                return base
+    raise ValueError(f"Downsized dome array ({electrical_modules} modules) cannot fit cleanly into usable 3D parcel bounds")
 
 
 def _cost_for_candidate(arch: str, dc_kw: float, cost_cfg: dict[str, float]) -> tuple[float, float]:
@@ -427,6 +550,18 @@ def compare_design_options(
         if not 1 <= len(presets) <= MAX_CANDIDATES:
             raise ValueError(f"Candidate count ({len(presets)}) must lie in 1..{MAX_CANDIDATES}")
 
+        rank_by_val = spec.get("rank_by", "npv")
+        econ_rank_arg = rank_by_val if rank_by_val in ("npv", "irr", "lcoe", "simple_payback_years") else "npv"
+        # Preflight economics/tariff schema up front before dry_run=ready or any simulation starts
+        evaluate_economics(
+            workspace=store.workspace,
+            scenarios=[{
+                "label": "Preflight", "installed_dc_kw": 100.0,
+                "capex_total": 100000.0, "annual_opex": 1000.0, "annual_yield_kwh": 100000.0,
+            }],
+            financial=spec["financial"], tariff=spec["tariff"], rank_by=econ_rank_arg,
+        )
+
         arch_costs = {**DEFAULT_ARCH_COSTS, **(spec.get("architecture_costs") or {})}
         grid_ac_limit = float(spec["grid_ac_limit_kw"]) if spec.get("grid_ac_limit_kw") is not None else None
         max_budget = float(spec["max_budget"]) if spec.get("max_budget") is not None else None
@@ -460,9 +595,9 @@ def compare_design_options(
                 budget_cap_dc_kw = math.inf
 
             if overflow_policy == "reject":
-                if grid_ac_limit is not None and (site_max_dc_kw / auto_max_ratio) > grid_ac_limit + 1e-6:
+                if grid_ac_limit is not None and site_max_dc_kw > ac_cap_dc_kw + 1e-6:
                     rejected.append({"label": label, "architecture": arch, "code": "EXCEEDS_GRID_AC_LIMIT",
-                                     "reason": f"Site DC {site_max_dc_kw:.1f} kWp exceeds grid AC limit {grid_ac_limit:.1f} kW"})
+                                     "reason": f"Site DC {site_max_dc_kw:.1f} kWp exceeds whole-inverter grid AC cap {ac_cap_dc_kw:.1f} kWp (limit {grid_ac_limit:.1f} kW)"})
                     continue
                 if max_budget is not None and (float(cost_cfg.get("fixed_capex", 0.0)) + site_max_dc_kw * float(cost_cfg["capex_per_kw_dc"])) > max_budget + 1e-6:
                     rejected.append({"label": label, "architecture": arch, "code": "OVER_BUDGET",
@@ -489,7 +624,7 @@ def compare_design_options(
             eff_pack = pack
             ground_layout: dict[str, Any] | None = None
             layout_err: str | None = None
-            for scale in (1.0, 0.97, 0.94, 0.90, 0.86, 0.82, 0.77, 0.72, 0.66, 0.60, 0.50):
+            for scale in (1.0, 0.97, 0.94, 0.90, 0.86, 0.82, 0.77, 0.72, 0.66, 0.60, 0.50, 0.42):
                 attempt = suggest_sizing(
                     store, pan_name=pan_name, ond_name=ond_name,
                     target_dc_kw=max(0.1, eff_target_dc * scale),
@@ -526,6 +661,7 @@ def compare_design_options(
                     layout_try = _build_ground_layout_spec(
                         arch, pack=pack_try, electrical_modules=int(rec_try["module_count"]),
                         site_ctx=site_ctx, max_table_columns=preset.get("max_table_columns"),
+                        n_mod_serie=int(rec_try["series_modules"]),
                     )
                 except ValueError as exc:
                     layout_err = str(exc)

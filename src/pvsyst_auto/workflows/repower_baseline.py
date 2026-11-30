@@ -136,6 +136,7 @@ def _resolve_component_asset(
             pass
         if meta.get("voc_stc"):
             voc_val = float(meta["voc_stc"])
+            meta["voc_beta_pct"] = beta_voc_pct
             meta["cold_voc_v"] = round(max(voc_val, voc_val * (1.0 + (beta_voc_pct / 100.0) * (-10.0 - 25.0))), 3)
     else:
         meta["pnom_ac_kw"] = (fields.get("PNomConv") or {}).get("value")
@@ -271,10 +272,10 @@ def resolve_revised_capex(economics: dict, revised_dc_kw: float) -> float:
     fin = economics["financial"]
     if economics.get("repower_capex_total") is not None:
         return float(economics["repower_capex_total"])
-    if economics.get("capex_per_kw_dc") is not None:
-        return float(economics["capex_per_kw_dc"]) * revised_dc_kw
     if fin.get("capex_per_kw_dc") is not None:
         return float(fin["capex_per_kw_dc"]) * revised_dc_kw
+    if economics.get("capex_per_kw_dc") is not None:
+        return float(economics["capex_per_kw_dc"]) * revised_dc_kw
     if fin.get("capex_per_kw") is not None:
         return float(fin["capex_per_kw"]) * revised_dc_kw
     raise ValueError("economics requires repower_capex_total, capex_per_kw_dc, or financial.capex_per_kw")
@@ -283,7 +284,7 @@ def resolve_revised_capex(economics: dict, revised_dc_kw: float) -> float:
 def preflight_repower_economics(workspace: Path, economics: dict, baseline_dc_kw: float, revised_dc_kw: float) -> None:
     """Validate financial/tariff parameters and CAPEX basis before running any simulation."""
     fin = dict(economics["financial"])
-    if economics.get("capex_per_kw_dc") is not None and "capex_per_kw_dc" not in fin:
+    if fin.get("capex_per_kw_dc") is None and economics.get("capex_per_kw_dc") is not None:
         fin["capex_per_kw_dc"] = economics["capex_per_kw_dc"]
     rev_capex = resolve_revised_capex(economics, revised_dc_kw)
     evaluate_economics(
@@ -382,7 +383,7 @@ def build_baseline_comparison(
 
     if economics is not None:
         fin = dict(economics["financial"])
-        if economics.get("capex_per_kw_dc") is not None and "capex_per_kw_dc" not in fin:
+        if fin.get("capex_per_kw_dc") is None and economics.get("capex_per_kw_dc") is not None:
             fin["capex_per_kw_dc"] = economics["capex_per_kw_dc"]
         base_capex = float(economics.get("baseline_remaining_capex", 0.0))
         rev_capex = resolve_revised_capex(economics, revised_dc_kw)

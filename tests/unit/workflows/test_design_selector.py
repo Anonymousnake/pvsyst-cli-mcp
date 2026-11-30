@@ -446,7 +446,7 @@ class DesignSelectorTests(unittest.TestCase):
             self.assertEqual(len(rep_err["comparison_table"]), 1)
             self.assertEqual(rep_err["report"]["status"], "failed")
 
-            # 4) Null winner if IRR is undefined (0 tariff -> negative cashflows everywhere)
+            # 4) Null winner if IRR is undefined -> ranked rows show em-dash instead of #1 in HTML
             null_irr = compare_design_options(
                 cli, store, dry_run=False, confirm=True,
                 spec=_base_spec(
@@ -455,11 +455,60 @@ class DesignSelectorTests(unittest.TestCase):
                     architectures=["ground_sheds"], include_density_variants=False,
                     tariff={"mode": "feed_in", "feed_in_tariff": 0.0},
                     rank_by="irr",
+                    report={"output_name": "NullIrr.html"},
                 ),
             )
             self.assertIn(null_irr["status"], ("completed", "needs_review"), null_irr)
             self.assertIsNone(null_irr["recommended_design"])
             self.assertIsNone(null_irr["comparison_table"][0]["rank"])
+            self.assertIn("<td>—</td>", (ws / "Results" / "NullIrr.html").read_text(encoding="utf-8"))
+
+            # 5) Invalid economics (tou without tou_schedule) blocked BEFORE running any simulation
+            pre_calls = len(cli.simulated)
+            bad_tou = compare_design_options(
+                cli, store, dry_run=False, confirm=True,
+                spec=_base_spec(
+                    project_prefix="BadTou",
+                    site={"site_dimensions_m": {"length_m": 120.0, "width_m": 80.0}},
+                    architectures=["ground_sheds"], include_density_variants=False,
+                    tariff={"mode": "tou"},
+                ),
+            )
+            self.assertEqual(bad_tou["status"], "blocked", bad_tou)
+            self.assertEqual(len(cli.simulated), pre_calls)
+
+            # 6) L-shaped parcel (20m wide legs, 2m setback -> max leg 16m): downsized Dome cannot span >16m width
+            l_shape = [[0, 0], [60, 0], [60, 20], [20, 20], [20, 60], [0, 60]]
+            l_res = compare_design_options(
+                cli, store, dry_run=True, confirm=False,
+                spec=_base_spec(
+                    site={"site_polygon": l_shape, "setback_m": 2.0},
+                    architectures=["ground_sheds"], include_density_variants=False,
+                ),
+            )
+            self.assertEqual(l_res["status"], "ready", l_res)
+
+            # 7) overflow_policy="reject" rejects when grid_ac_limit falls between whole inverter sizes
+            inter_rej = compare_design_options(
+                cli, store, dry_run=True, confirm=False,
+                spec=_base_spec(
+                    site={"site_dimensions_m": {"length_m": 50.0, "width_m": 40.0}},  # ~175 kWp fits
+                    architectures=["ground_sheds"], include_density_variants=False,
+                    grid_ac_limit_kw=150.0, overflow_policy="reject",  # 100 kW inv -> max whole AC inv cap = 125 kWp
+                ),
+            )
+            self.assertEqual(inter_rej["status"], "blocked", inter_rej)
+            self.assertEqual(inter_rej["rejected_candidates"][0]["code"], "EXCEEDS_GRID_AC_LIMIT")
+
+            # 8) max_table_columns enforced in _build_ground_layout_spec
+            max_col_res = compare_design_options(
+                cli, store, dry_run=True, confirm=False,
+                spec=_base_spec(
+                    site={"site_dimensions_m": {"length_m": 120.0, "width_m": 80.0}},
+                    custom_candidates=[{"label": "Col12", "architecture": "ground_sheds", "max_table_columns": 12}],
+                ),
+            )
+            self.assertEqual(max_col_res["status"], "ready", max_col_res)
 
 
 if __name__ == "__main__":
