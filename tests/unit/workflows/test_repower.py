@@ -437,6 +437,221 @@ class RepowerWorkflowTests(unittest.TestCase):
         self.assertIn("Flags=$20000100", cleaned_txt)
         self.assertIn("Flags=$00100001", cleaned_txt)
 
+    def test_codex_round2_regressions(self):
+        # 1. Real asymmetric auto-resize (2-MPPT 700..1100V OND, 27.0 kWp -> forced 2+1 split of 20-mod strings)
+        write_utf8_crlf(
+            self.ws / "ComposPV" / "Inverters" / "Dual20K.OND",
+            _ond_text(manufacturer="Lab", model="Dual20K", pnom_kw=20.0, nb_mppt=2, vmin=700.0, vmax=950.0, vabs=1100.0),
+        )
+        self._seed_project(
+            "AsymReal.PRJ",
+            orientations=[{"id": 1, "field_type": "FixedPlane", "tilt_deg": 20.0, "azimuth_deg": 0.0}],
+            subarrays=[{"subarray_id": 1, "orientation_id": 1, "comment": "Main",
+                        "pan_name": "OldMod_450W.PAN", "ond_name": "Dual20K.OND",
+                        "n_mod_serie": 20, "n_string_ch": 4, "n_inverter": 1, "n_inv_mppt": 2,
+                        "independent_mppt": True, "pnom_ac_in_mppt": 10.0, "dc_wiring_loss_pct": 2.1}],
+        )
+        asym = run_engineering_task(
+            self.cli, self.store,
+            source_project="AsymReal.PRJ", source_variant="VC0",
+            new_project="AsymReal_Rev.PRJ", new_variant="VC1",
+            objective="Asym 27.0kW real sizer", year=2024, nominal_dc_power_kw=36.0, power_source="source",
+            changes={"auto_resize": {"target_dc_kw": 27.0, "target_dc_ac_ratio": 1.35, "allow_asymmetric_mppt": True}},
+            dry_run=True,
+        )
+        self.assertEqual(asym["status"], "ready", asym.get("issues"))
+        self.assertIsNotNone(asym["repower_plan"].get("split_asym_spec"), asym["repower_plan"])
+        self.assertEqual(len(asym["repower_plan"]["split_asym_spec"]["recommended"]["subarray_allocations"]), 2)
+
+        # 2. MPPT physical port ceiling, compatible shared swap, & ordinary PNomAC_InMPPT
+        bad_mppt = run_engineering_task(
+            self.cli, self.store,
+            source_project="AsymReal.PRJ", source_variant="VC0",
+            new_project="BadMppt.PRJ", new_variant="VC1",
+            objective="Impossible 4 MPPT on 2-port OND", year=2024, nominal_dc_power_kw=36.0, power_source="source",
+            changes={"subarray_sizing": [{"subarray_id": 1, "n_inv_mppt": 4}]},
+            dry_run=True,
+        )
+        self.assertEqual(bad_mppt["status"], "blocked")
+
+        self._seed_project(
+            "Shared2.PRJ",
+            orientations=[{"id": 1, "field_type": "FixedPlane", "tilt_deg": 20.0, "azimuth_deg": 0.0}],
+            subarrays=[
+                {"subarray_id": 1, "orientation_id": 1, "comment": "Part1", "pan_name": "OldMod_450W.PAN", "ond_name": "OldInv_50kW.OND",
+                 "n_mod_serie": 20, "n_string_ch": 2, "n_inverter": 1, "n_inv_mppt": 1, "independent_mppt": True,
+                 "power_sharing_inverter_id": 0, "pnom_ac_in_mppt": 25.0},
+                {"subarray_id": 2, "orientation_id": 1, "comment": "Part2", "pan_name": "OldMod_450W.PAN", "ond_name": "OldInv_50kW.OND",
+                 "n_mod_serie": 20, "n_string_ch": 1, "n_inverter": 1, "n_inv_mppt": 1, "independent_mppt": True,
+                 "power_sharing_inverter_id": 0, "pnom_ac_in_mppt": 25.0},
+            ],
+        )
+        shared_swap = run_engineering_task(
+            self.cli, self.store,
+            source_project="Shared2.PRJ", source_variant="VC0",
+            new_project="Shared2_Swap.PRJ", new_variant="VC1",
+            objective="Compatible shared 2-port swap", year=2024, nominal_dc_power_kw=27.0, power_source="source",
+            changes={"components": {"ond_name": "Dual20K.OND"}},
+            dry_run=True,
+        )
+        self.assertEqual(shared_swap["status"], "ready", shared_swap.get("issues"))
+        self.assertEqual([s["n_inv_mppt"] for s in shared_swap["repower_plan"]["subarrays"]], [1, 1])
+
+        self._seed_project(
+            "OrdFixed.PRJ",
+            orientations=[{"id": 1, "field_type": "FixedPlane", "tilt_deg": 20.0, "azimuth_deg": 0.0}],
+            subarrays=[{"subarray_id": 1, "orientation_id": 1, "comment": "Ord",
+                        "pan_name": "OldMod_450W.PAN", "ond_name": "OldInv_50kW.OND",
+                        "n_mod_serie": 20, "n_string_ch": 6, "n_inverter": 1, "n_inv_mppt": 1,
+                        "independent_mppt": False, "pnom_ac_in_mppt": 50.0}],
+        )
+        ord_swap = run_engineering_task(
+            self.cli, self.store,
+            source_project="OrdFixed.PRJ", source_variant="VC0",
+            new_project="OrdSwap.PRJ", new_variant="VC1",
+            objective="Ordinary 100kW OND swap", year=2024, nominal_dc_power_kw=54.0, power_source="source",
+            changes={"components": {"ond_name": "NewInv_100kW.OND"}},
+            dry_run=True,
+        )
+        self.assertEqual(ord_swap["status"], "ready", ord_swap.get("issues"))
+        self.assertAlmostEqual(ord_swap["repower_plan"]["subarrays"][0]["pnom_ac_in_mppt"], 100.0, places=2)
+
+        # 3. Series-only edit preserves unequal 1+3 MPPT branches & per-branch 12/34 mOhm DC cables
+        from pvsyst_auto.workflows.repower_ops import replace_inverter_branches
+        unequal_vc = [
+            "PVObject_=pvVCalcul\r\n",
+            "  SubArrays=Start\r\n",
+            "    PVObject_=pvSubArray\r\n", "      SubArrayId=1\r\n", "      PVModule=OldMod_450W.PAN\r\n",
+            "      GInverter=Dual20K.OND\r\n", "      NModSerie=20\r\n", "      NStringCh=4\r\n",
+            "      NInverter=1\r\n", "      NInvMPPT=2\r\n", "      PNomAC_InMPPT=10.00\r\n",
+            "    End of PVObject pvSubArray\r\n",
+            "  EndTags\r\n",
+            "  PVObject_SystemCircuit=pvCircuit\r\n",
+            "    BaseNode=Start\r\n", "      InjectionPointNode Start;\r\n", "        Children=Start\r\n",
+            "          InverterNode Start;\r\n", "            NElements=1\r\n", "            SubArrayId=1\r\n", "            Children=Start\r\n",
+            "              MPPTNode Start;\r\n", "                NElements=1\r\n", "                SubArrayId=1\r\n", "                Children=Start\r\n",
+            "                  StringNode Start;\r\n", "                    NElements=1\r\n", "                    CableDefinition=Start\r\n", "                        Resistance=12 mΩ\r\n", "                    CableDefinition=End\r\n",
+            "                    SubArrayId=1\r\n", "                  StringNode End;\r\n",
+            "                Children=End\r\n", "              MPPTNode End;\r\n",
+            "              MPPTNode Start;\r\n", "                NElements=1\r\n", "                SubArrayId=1\r\n", "                Children=Start\r\n",
+            "                  StringNode Start;\r\n", "                    NElements=3\r\n", "                    CableDefinition=Start\r\n", "                        Resistance=34 mΩ\r\n", "                    CableDefinition=End\r\n",
+            "                    SubArrayId=1\r\n", "                  StringNode End;\r\n",
+            "                Children=End\r\n", "              MPPTNode End;\r\n",
+            "            Children=End\r\n", "          InverterNode End;\r\n",
+            "        Children=End\r\n", "      InjectionPointNode End;\r\n",
+            "    BaseNode=End\r\n",
+            "  End of PVObject pvCircuit\r\n",
+            "End of PVObject pvVCalcul\r\n",
+        ]
+        series_res = "".join(replace_inverter_branches(
+            unequal_vc,
+            [{"id": 1, "target_pan": "OldMod_450W.PAN", "target_ond": "Dual20K.OND", "n_mod_serie": 22, "n_string_ch": 4,
+              "n_inverter": 1, "n_inv_mppt": 2, "pnom_ac_in_mppt": 10.0, "independent_mppt": True, "comment": "M",
+              "before": {"n_mod_serie": 20, "n_string_ch": 4, "n_inverter": 1, "n_inv_mppt": 2}}],
+            None, "\r\n",
+        ))
+        self.assertIn("NModSerie=22", series_res)
+        self.assertIn("NElements=3", series_res)
+        self.assertIn("12 mΩ", series_res)
+        self.assertIn("34 mΩ", series_res)
+
+        # 4. Manual sizing voltage limit rejected (100 * 49.5V > 1500V)
+        bad_voc = run_engineering_task(
+            self.cli, self.store,
+            source_project="OrdFixed.PRJ", source_variant="VC0",
+            new_project="BadVoc.PRJ", new_variant="VC1",
+            objective="Overvoltage check", year=2024, nominal_dc_power_kw=54.0, power_source="source",
+            changes={"subarray_sizing": [{"subarray_id": 1, "n_mod_serie": 100}]},
+            dry_run=True,
+        )
+        self.assertEqual(bad_voc["status"], "blocked")
+
+        # 5. Dependent pvModuleLayout blocks tilt edit
+        self._seed_project(
+            "MLFixed.PRJ",
+            orientations=[{"id": 1, "field_type": "FixedPlane", "tilt_deg": 20.0, "azimuth_deg": 0.0}],
+            subarrays=[{"subarray_id": 1, "orientation_id": 1, "comment": "M",
+                        "pan_name": "OldMod_450W.PAN", "ond_name": "OldInv_50kW.OND",
+                        "n_mod_serie": 20, "n_string_ch": 6, "n_inverter": 1, "n_inv_mppt": 1, "independent_mppt": False, "pnom_ac_in_mppt": 50.0}],
+            add_module_layout=True,
+        )
+        bad_tilt_ml = run_engineering_task(
+            self.cli, self.store,
+            source_project="MLFixed.PRJ", source_variant="VC0",
+            new_project="BadTiltML.PRJ", new_variant="VC1",
+            objective="Tilt on pvModuleLayout", year=2024, nominal_dc_power_kw=54.0, power_source="source",
+            changes={"tilt": 25.0},
+            dry_run=True,
+        )
+        self.assertEqual(bad_tilt_ml["status"], "blocked")
+
+        # 6. DB-only PAN string resize scales revised nominal_dc_power_kw instead of staying stale
+        self._seed_project(
+            "DbMix.PRJ",
+            orientations=[{"id": 1, "field_type": "FixedPlane", "tilt_deg": 20.0, "azimuth_deg": 0.0}],
+            subarrays=[
+                {"subarray_id": 1, "orientation_id": 1, "comment": "Readable", "pan_name": "OldMod_450W.PAN", "ond_name": "NewInv_100kW.OND",
+                 "n_mod_serie": 20, "n_string_ch": 4, "n_inverter": 1, "n_inv_mppt": 4, "independent_mppt": True, "pnom_ac_in_mppt": 25.0},
+                {"subarray_id": 2, "orientation_id": 1, "comment": "DBOnly", "pan_name": "DbOnly_NoFile.PAN", "ond_name": "NewInv_100kW.OND",
+                 "n_mod_serie": 20, "n_string_ch": 4, "n_inverter": 1, "n_inv_mppt": 4, "independent_mppt": True, "pnom_ac_in_mppt": 25.0},
+            ],
+        )
+        db_scale = run_engineering_task(
+            self.cli, self.store,
+            source_project="DbMix.PRJ", source_variant="VC0",
+            new_project="DbMix_Scaled.PRJ", new_variant="VC1",
+            objective="Scale DB subarray", year=2024, nominal_dc_power_kw=76.0, power_source="source",
+            changes={"subarray_sizing": [{"subarray_id": 2, "n_string_ch": 8}]},
+            dry_run=True,
+        )
+        self.assertEqual(db_scale["status"], "ready", db_scale.get("issues"))
+        self.assertAlmostEqual(db_scale["nominal_dc_power_kw"], 116.0, places=2)
+
+        # 8. AC cabling length-only edit preserves ISO60228_150 & blocks CustomResistance=True
+        from pvsyst_auto.workflows.repower_ops import apply_ac_cabling_multi
+        vc_iso150 = [
+            "PVObject_=pvVCalcul\r\n",
+            "  PVObject_=pvMainArray\r\n", "    Flags=$00000000\r\n", "    ACWireMetal=Copper\r\n",
+            "    SubArrays=Start\r\n", "      PVObject_=pvSubArray\r\n", "        SubArrayId=1\r\n", "        ACWireLength=10.0\r\n", "      End of PVObject pvSubArray\r\n", "    EndTags\r\n",
+            "  End of PVObject pvMainArray\r\n",
+            "  PVObject_SystemCircuit=pvCircuit\r\n", "    BaseNode=Start\r\n",
+            "      InverterNode Start;\r\n", "        NElements=1\r\n",
+            "        CableDefinition=Start\r\n", "            CustomResistance=False\r\n", "            Length=10 m\r\n",
+            "            CableType=Start\r\n", "                Material=Copper\r\n", "                StdCrossSect=ISO60228_150\r\n",
+            "            CableType=End\r\n", "        CableDefinition=End\r\n",
+            "        SubArrayId=1\r\n", "      InverterNode End;\r\n",
+            "    BaseNode=End\r\n", "  End of PVObject pvCircuit\r\n",
+            "End of PVObject pvVCalcul\r\n",
+        ]
+        ac_kept = "".join(apply_ac_cabling_multi(vc_iso150, {"length_m": 60.0}))
+        self.assertIn("StdCrossSect=ISO60228_150", ac_kept)
+        self.assertIn("Length=60 m", ac_kept)
+        vc_custom = [ln.replace("CustomResistance=False", "CustomResistance=True") for ln in vc_iso150]
+        with self.assertRaises(ValueError):
+            apply_ac_cabling_multi(vc_custom, {"length_m": 60.0})
+
+        # 9 & 10. Preflight catches baseline_csv_name without compare_with_baseline & malformed csv.Error
+        bad_opt = run_engineering_task(
+            self.cli, self.store,
+            source_project="OrdFixed.PRJ", source_variant="VC0",
+            new_project="BadOpt.PRJ", new_variant="VC1",
+            objective="Ignored baseline csv check", year=2024, nominal_dc_power_kw=54.0, power_source="source",
+            changes={"losses": {"LIDLoss": 1.0}},
+            compare_with_baseline=False, baseline_csv_name="Base_2024.csv", dry_run=True,
+        )
+        self.assertEqual(bad_opt["status"], "blocked")
+
+        write_utf8_crlf(self.ws / "Results" / "Malformed.csv", 'Project;"unclosed quote\n')
+        bad_csv = run_engineering_task(
+            self.cli, self.store,
+            source_project="OrdFixed.PRJ", source_variant="VC0",
+            new_project="BadCsv.PRJ", new_variant="VC1",
+            objective="Malformed csv blocked cleanly", year=2024, nominal_dc_power_kw=54.0, power_source="source",
+            changes={"losses": {"LIDLoss": 1.0}},
+            compare_with_baseline=True, baseline_csv_name="Malformed.csv", dry_run=True,
+        )
+        self.assertEqual(bad_csv["status"], "blocked")
+
 
 if __name__ == "__main__":
     unittest.main()

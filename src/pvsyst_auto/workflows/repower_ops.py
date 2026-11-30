@@ -110,33 +110,32 @@ def _apply_asym_split_to_lines(lines: list[str], split_spec: dict, eol: str) -> 
     """Replace single subarray + InverterNode with power-sharing asymmetric MPPT subarrays."""
     from pvsyst_auto.project.synthesize import synthesize_circuit_and_subarrays
 
+    dc_cables, ac_cables = _extract_existing_node_cables(lines)
     rec = split_spec["recommended"]
     comp = split_spec["comp"]
     orig_vals = split_spec["vals"]
     allocs = rec["subarray_allocations"]
-    inv_cnt = int(rec["inverter_count"])
-    oid = int(orig_vals["NoOrientation"])
-    ond_ac = float(comp["ond_meta"].get("pnom_ac_kw") or 0.0)
-    ond_ports = max(1, int(comp["ond_meta"].get("nb_mppt") or 1))
-    pnom_mppt = round(ond_ac / ond_ports, 3) if ond_ac > 0 else float(orig_vals.get("PNomAC_InMPPT") or 1.0)
     old_flags = int(orig_vals["Flags"][1:], 16) if "Flags" in orig_vals else 0x001E0402
     pmism_exp = not bool(old_flags & 0x00040000)
     pqual_exp = not bool(old_flags & 0x00100000)
+    orig_oid = int(orig_vals["NoOrientation"])
+    orig_dc = dc_cables.get(int(split_spec.get("subarray_id") or 1))
+    orig_ac = ac_cables.get(int(split_spec.get("subarray_id") or 1))
 
     synth_subs = [
         {
-            "subarray_id": idx + 1,
-            "orientation_id": oid,
-            "comment": f"PV Array Part {idx + 1}",
+            "subarray_id": int(alloc.get("subarray_id") or (idx + 1)),
+            "orientation_id": orig_oid,
+            "comment": alloc.get("comment") or f"PV Array Part {idx + 1}",
             "pan_name": comp["target_pan"],
             "ond_name": comp["target_ond"],
-            "n_mod_serie": int(rec["series_modules"]),
-            "n_string_ch": int(alloc["mppt_count"]) * int(alloc["strings_per_mppt"]) * inv_cnt,
-            "n_inverter": inv_cnt,
-            "n_inv_mppt": int(alloc["mppt_count"]) * inv_cnt,
+            "n_mod_serie": int(alloc.get("n_mod_serie") or rec["series_modules"]),
+            "n_string_ch": int(alloc["n_string_ch"]),
+            "n_inverter": int(alloc.get("n_inverter") or rec["inverter_count"]),
+            "n_inv_mppt": int(alloc["n_inv_mppt"]),
             "independent_mppt": True,
-            "power_sharing_inverter_id": 1,
-            "pnom_ac_in_mppt": pnom_mppt,
+            "power_sharing_inverter_id": int(alloc.get("power_sharing_inverter_id", 0)),
+            "pnom_ac_in_mppt": float(alloc["pnom_ac_in_mppt"]),
             "lid_loss": float(orig_vals.get("LIDLoss") or 0.0),
             "pmism_mpp": float(orig_vals.get("PMismMPP") or 2.0),
             "pmism_mpp_explicit": pmism_exp,
@@ -150,6 +149,35 @@ def _apply_asym_split_to_lines(lines: list[str], split_spec: dict, eol: str) -> 
     circ_lines, sub_lines, _ = synthesize_circuit_and_subarrays(
         subarrays=synth_subs, default_pan=comp["target_pan"], default_ond=comp["target_ond"]
     )
+    # Preserve original LightSoaking / PMismUFixe / VDiodeSerie / distinct PQualityMod*
+    for field in ("LightSoaking", "PMismUFixe", "VDiodeSerie", "PQualityModI", "PQualityModP"):
+        if field in orig_vals:
+            sub_lines = [
+                f"      {field}={orig_vals[field]}" if ln.strip().startswith(f"{field}=") else ln
+                for ln in sub_lines
+            ]
+    # Re-inject inherited InverterNode AC and StringNode DC cable definitions into synthesized circuit
+    if orig_ac or orig_dc:
+        injected_circ: list[str] = []
+        i = 0
+        while i < len(circ_lines):
+            ln = circ_lines[i]
+            injected_circ.append(ln)
+            if orig_ac and ln.strip() == "InverterNode Start;" and i + 1 < len(circ_lines) and circ_lines[i + 1].strip().startswith("NElements="):
+                injected_circ.append(circ_lines[i + 1])
+                ind = re.match(r"[ \t]*", circ_lines[i + 1]).group(0)
+                injected_circ.extend(ind + c.strip() for c in orig_ac)
+                i += 2
+                continue
+            if orig_dc and ln.strip() == "StringNode Start;" and i + 1 < len(circ_lines) and circ_lines[i + 1].strip().startswith("NElements="):
+                injected_circ.append(circ_lines[i + 1])
+                ind = re.match(r"[ \t]*", circ_lines[i + 1]).group(0)
+                injected_circ.extend(ind + c.strip() for c in orig_dc)
+                i += 2
+                continue
+            i += 1
+        circ_lines = injected_circ
+
     blocks = objects("".join(ln.rstrip("\r\n") + "\n" for ln in lines))
     sub_blocks = [b for b in blocks if b.object_type == "pvSubArray"]
     if not sub_blocks:
@@ -210,11 +238,11 @@ def replace_inverter_branches(lines: list[str], sub_plan: list[dict], split_asym
     for idx, new_line in replacements:
         candidate[idx] = new_line
 
+    # Series-only edits (n_mod_serie changed with unchanged string/inverter/MPPT counts) keep circuit topology & cables verbatim.
     changed_sids = {
         s["id"] for s in sub_plan
         if (
-            s["n_mod_serie"] != s["before"]["n_mod_serie"]
-            or s["n_string_ch"] != s["before"]["n_string_ch"]
+            s["n_string_ch"] != s["before"]["n_string_ch"]
             or s["n_inverter"] != s["before"]["n_inverter"]
             or s["n_inv_mppt"] != s["before"]["n_inv_mppt"]
         )
@@ -228,7 +256,23 @@ def replace_inverter_branches(lines: list[str], sub_plan: list[dict], split_asym
         if node.kind == "InverterNode":
             sid_raw = node.one("SubArrayId")
             if sid_raw and sid_raw.isdigit() and int(sid_raw) in changed_sids:
-                s = plan_by_id[int(sid_raw)]
+                sid_num = int(sid_raw)
+                # Guard against silently flattening unequal child MPPT/String branches or distinct per-branch DC cables
+                child_counts = {c.one("NElements") for c in node.children}
+                if len(child_counts) > 1:
+                    raise ValueError(
+                        f"Subarray {sid_num}: source InverterNode contains unequal MPPT/string child branches that cannot be safely rewritten"
+                    )
+                str_cables = [
+                    tuple(ln.strip() for ln in extract_cable_def_lines(candidate, st))
+                    for ch in node.children
+                    for st in ([ch] if ch.kind == "StringNode" else [g for g in ch.children if g.kind == "StringNode"])
+                ]
+                if len({c for c in str_cables if c}) > 1:
+                    raise ValueError(
+                        f"Subarray {sid_num}: source branches define distinct DC cable definitions that would be lost by topology rebuild"
+                    )
+                s = plan_by_id[sid_num]
                 node_indent = re.match(r"[ \t]*", candidate[node.line - 1]).group(0)
                 rendered = _render_inverter_node(
                     s, indent=node_indent, eol=eol,
@@ -330,20 +374,22 @@ def apply_dc_cabling_multi(lines: list[str], store, dc_cfg: dict, warnings: list
     return cand
 
 
-def _parse_existing_ac_props(lines: list[str], node) -> tuple[str | None, str | None, int | None, int | None]:
+def _parse_existing_ac_props(lines: list[str], node) -> tuple[str | None, str | None, str | None, int | None, int | None]:
     cab_start = next((i for i in range(node.line, node.end_line - 1) if lines[i].strip() == "Children=Start"), node.end_line - 1)
     c_open = next((i for i in range(node.line, cab_start) if lines[i].strip() == "CableDefinition=Start"), None)
     c_close = next((i for i in range(c_open + 1, cab_start) if lines[i].strip() == "CableDefinition=End"), None) if c_open is not None else None
     if c_open is None or c_close is None:
-        return None, None, None, None
-    mat = sec = None
+        return None, None, None, None, None
+    mat = sec = custom_res = None
     for i in range(c_open + 1, c_close):
         s = lines[i].strip()
         if s.startswith("Material="):
             mat = s.split("=", 1)[1].strip()
         elif s.startswith("StdCrossSect="):
             sec = s.split("=", 1)[1].strip()
-    return mat, sec, c_open, c_close + 1
+        elif s.startswith("CustomResistance="):
+            custom_res = s.split("=", 1)[1].strip()
+    return mat, sec, custom_res, c_open, c_close + 1
 
 
 def apply_ac_cabling_multi(lines: list[str], ac_cfg: dict) -> list[str]:
@@ -375,9 +421,13 @@ def apply_ac_cabling_multi(lines: list[str], ac_cfg: dict) -> list[str]:
         while stack:
             node = stack.pop()
             if node.kind == "InverterNode":
-                ex_mat, ex_sec, cs, ce = _parse_existing_ac_props(cand, node)
-                mat = req_metal or (ex_mat if ex_mat in AC_METALS else default_metal)
-                sec = req_section or (ex_sec if ex_sec in AC_SECTIONS else default_section)
+                ex_mat, ex_sec, ex_custom, cs, ce = _parse_existing_ac_props(cand, node)
+                if ex_custom and ex_custom.casefold() == "true" and (req_metal is None or req_section is None):
+                    raise ValueError(
+                        "Source AC CableDefinition uses CustomResistance=True; provide both ac_cabling.metal and ac_cabling.section explicitly to replace it"
+                    )
+                mat = req_metal or (ex_mat or default_metal)
+                sec = req_section or (ex_sec or default_section)
                 inv_nodes.append((node, mat, sec, cs, ce))
             stack.extend(node.children)
 

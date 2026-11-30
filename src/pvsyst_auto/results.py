@@ -28,15 +28,18 @@ def verify_native_csv_context(
 ) -> dict[str, str]:
     """Verify that the native result CSV lead-in rows match the expected project/variant/site/weather."""
     context: dict[str, str] = {}
-    with Path(csv_path).open(encoding="utf-8-sig", errors="replace", newline="") as stream:
-        for row in csv.reader(stream, delimiter=";"):
-            if row and row[0].strip().lower() == "date":
-                break
-            if len(row) >= 2 and row[0].strip() in expected:
-                key = row[0].strip()
-                if key in context:
-                    raise ValueError("Duplicate native result context: " + key)
-                context[key] = row[1].strip()
+    try:
+        with Path(csv_path).open(encoding="utf-8-sig", errors="replace", newline="") as stream:
+            for row in csv.reader(stream, delimiter=";"):
+                if row and row[0].strip().lower() == "date":
+                    break
+                if len(row) >= 2 and row[0].strip() in expected:
+                    key = row[0].strip()
+                    if key in context:
+                        raise ValueError("Duplicate native result context: " + key)
+                    context[key] = row[1].strip()
+    except csv.Error as exc:
+        raise ValueError(f"Malformed CSV while verifying native context ({Path(csv_path).name}): {exc}") from exc
     if any(context.get(key, "").casefold() != value.casefold() for key, value in expected.items()):
         if mismatch_message is not None:
             raise ValueError(mismatch_message)

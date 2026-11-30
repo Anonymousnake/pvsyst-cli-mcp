@@ -4,7 +4,6 @@ from __future__ import annotations
 from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr, model_validator
 
-from pvsyst_auto.api.projects import ACCablingUpdates, DCCablingUpdates
 from pvsyst_auto.api.schemas_economics import EconomicsFinancialConfig, EconomicsTariffConfig
 from pvsyst_auto.api.schemas_scene import BifacialUpdates
 from pvsyst_auto.api.schemas import AgeingLossSpec, TransformersConfig
@@ -15,6 +14,19 @@ _STRICT_CONFIG = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 class _StrictModel(BaseModel):
     model_config = _STRICT_CONFIG
+
+
+class ACCablingUpdates(_StrictModel):
+    """Explicit native cable geometry; omitted conductor/section inherit active source."""
+    length_m: StrictNum
+    metal: Literal["Copper", "Aluminium"] | None = None
+    section: Literal["ISO60228_10", "ISO60228_16", "ISO60228_25", "ISO60228_35", "ISO60228_50", "ISO60228_70", "ISO60228_95", "ISO60228_120"] | None = None
+
+
+class DCCablingUpdates(_StrictModel):
+    """DC wiring target: resistance (mOhm) or STC loss percentage."""
+    mode: Literal["resistance", "percent"]
+    value: StrictNum
 
 
 class SubarrayComponentOverride(_StrictModel):

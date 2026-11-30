@@ -15,6 +15,7 @@ from pvsyst_auto.api.schemas import (
     SourceDeclarationRequest, SourceTextRequest, StrictNum, StringLayoutBinding,
     TrackingControls, _StrictModel, RoofSpec,
 )
+from pvsyst_auto.api.schemas_repower import ACCablingUpdates, DCCablingUpdates
 from pvsyst_auto.api.context import _maybe_autoload_active_tools, categorized_tool, cli, component_call, components, variant_call, variant_store
 class GeneratorUpdates(_StrictModel):
     enabled: StrictBool | None = None
@@ -168,15 +169,6 @@ class P50P90Updates(_StrictModel):
         if self.mode == "none" and (self.model_fields_set - {"mode"}):
             raise ValueError("p50_p90_updates with mode='none' accepts no additional keys")
         return self
-class ACCablingUpdates(_StrictModel):
-    """Explicit native cable geometry; omitted conductor/section inherit active source."""
-    length_m: StrictNum
-    metal: Literal["Copper", "Aluminium"] | None = None
-    section: Literal["ISO60228_10", "ISO60228_16", "ISO60228_25", "ISO60228_35", "ISO60228_50", "ISO60228_70", "ISO60228_95", "ISO60228_120"] | None = None
-class DCCablingUpdates(_StrictModel):
-    """DC wiring target: resistance (mOhm) or STC loss percentage."""
-    mode: Literal["resistance", "percent"]
-    value: StrictNum
 class ShedGeometryUpdates(_StrictModel):
     """Explicit native Sheds/SunShields inputs; omitted values stay inherited."""
     field_tilt_deg: StrictNum | None = None

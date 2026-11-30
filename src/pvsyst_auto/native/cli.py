@@ -758,15 +758,18 @@ def parse_batch_results(path: str | os.PathLike, columns: tuple[str, ...] | None
 
 def result_units(path: str | os.PathLike, *, strict: bool = False) -> dict[str, str]:
     """Read variable units from the row following a date header."""
-    with open(path, "r", encoding=_csv_encoding(path), errors="replace", newline="") as stream:
-        for line in stream:
-            if re.match(r"^\s*date[;,]", line, re.IGNORECASE):
-                separator = line.lstrip()[4]
-                headers = [h.strip() for h in next(csv.reader([line], delimiter=separator))]
-                units = [u.strip() for u in next(csv.reader([next(stream, "")], delimiter=separator), [])]
-                if strict and (len(units) != len(headers) or (units and units[0])):
-                    raise ValueError("Comparison requires a complete units row after the SFI header")
-                return dict(zip(headers[1:], units[1:]))
+    try:
+        with open(path, "r", encoding=_csv_encoding(path), errors="replace", newline="") as stream:
+            for line in stream:
+                if re.match(r"^\s*date[;,]", line, re.IGNORECASE):
+                    separator = line.lstrip()[4]
+                    headers = [h.strip() for h in next(csv.reader([line], delimiter=separator))]
+                    units = [u.strip() for u in next(csv.reader([next(stream, "")], delimiter=separator), [])]
+                    if strict and (len(units) != len(headers) or (units and units[0])):
+                        raise ValueError("Comparison requires a complete units row after the SFI header")
+                    return dict(zip(headers[1:], units[1:]))
+    except csv.Error as exc:
+        raise ValueError(f"Malformed SFI CSV header ({Path(path).name}): {exc}") from exc
     raise ValueError("Missing SFI result header")
 
 
@@ -782,32 +785,35 @@ def _result_timestamp(value):
 
 def _iter_result_cells(path, *, strict=False):
     """Validate every timestamp and row shape before projecting numeric cells."""
-    with open(path, "r", encoding=_csv_encoding(path), errors="replace", newline="") as stream:
-        for line in stream:
-            if re.match(r"^\s*date[;,]", line, re.IGNORECASE):
-                separator = line.lstrip()[4]
-                headers = [h.strip() for h in next(csv.reader([line], delimiter=separator))]
-                next(stream, None)
-                break
-        else:
-            raise ValueError("Missing SFI result header (date; or date,)")
-        if len(headers) < 2:
-            raise ValueError("SFI result has no numeric columns")
-        seen = False
-        for parts in csv.reader(stream, delimiter=separator):
-            if not parts or not any(part.strip() for part in parts):
-                continue
-            try:
-                stamp = _result_timestamp(parts[0].strip())
-            except ValueError:
-                if strict:
-                    raise ValueError("Invalid timestamp or unexpected row after SFI header") from None
-                continue
-            if strict and len(parts) > len(headers):
-                raise ValueError("Result row contains more values than its header")
-            parts += [""] * max(0, len(headers) - len(parts))
-            seen = True
-            yield headers, stamp, parts[1:len(headers)]
+    try:
+        with open(path, "r", encoding=_csv_encoding(path), errors="replace", newline="") as stream:
+            for line in stream:
+                if re.match(r"^\s*date[;,]", line, re.IGNORECASE):
+                    separator = line.lstrip()[4]
+                    headers = [h.strip() for h in next(csv.reader([line], delimiter=separator))]
+                    next(stream, None)
+                    break
+            else:
+                raise ValueError("Missing SFI result header (date; or date,)")
+            if len(headers) < 2:
+                raise ValueError("SFI result has no numeric columns")
+            seen = False
+            for parts in csv.reader(stream, delimiter=separator):
+                if not parts or not any(part.strip() for part in parts):
+                    continue
+                try:
+                    stamp = _result_timestamp(parts[0].strip())
+                except ValueError:
+                    if strict:
+                        raise ValueError("Invalid timestamp or unexpected row after SFI header") from None
+                    continue
+                if strict and len(parts) > len(headers):
+                    raise ValueError("Result row contains more values than its header")
+                parts += [""] * max(0, len(headers) - len(parts))
+                seen = True
+                yield headers, stamp, parts[1:len(headers)]
+    except csv.Error as exc:
+        raise ValueError(f"Malformed SFI CSV data ({Path(path).name}): {exc}") from exc
     if not seen:
         raise ValueError("Result CSV contains no simulation rows")
 

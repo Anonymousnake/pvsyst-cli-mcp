@@ -9,8 +9,7 @@ from pathlib import Path
 import subprocess
 from typing import Any
 
-from pvsyst_auto.components.editor import objects, pan_blocks
-from pvsyst_auto.components.store import electrical_inventory
+from pvsyst_auto.components.editor import objects
 from pvsyst_auto.engineering.economics import evaluate_economics
 from pvsyst_auto.engineering.comparison import build_project_handoff
 from pvsyst_auto.engineering.sizing import suggest_sizing
@@ -22,18 +21,27 @@ from pvsyst_auto.native.cli import (
     validate_report_pages,
 )
 from pvsyst_auto.project.circuit import circuit_nodes, inventory as circuit_inventory
-from pvsyst_auto.project.paths import safe_filename, workspace_file, write_json
+from pvsyst_auto.project.paths import workspace_file, write_json
 from pvsyst_auto.project.tracking import WRITABLE as TRACKING_WRITABLE
 from pvsyst_auto.project.variant_updates import ALLOWED_ORIENTATION
+from pvsyst_auto.project.variants import VariantStore
 from pvsyst_auto.results import (
     annual_summary,
     fingerprint,
     verify_native_csv_context,
     verify_pdf_header,
 )
-from pvsyst_auto.scene.reader import module_layout_state, shading_state
 from pvsyst_auto.validation import CLI_TRACKING_BUILDS
 from pvsyst_auto.weather.preparation import inspect_met_calendar
+from pvsyst_auto.workflows.repower_baseline import (
+    _asset_path,
+    _collect_source_assets,
+    _resolve_component_asset,
+    _walk_nodes,
+    build_baseline_comparison,
+    check_baseline_csv_binding,
+    inspect_scene_limits,
+)
 from pvsyst_auto.workflows.repower_ops import (
     apply_repower_to_variant_lines,
 )
@@ -68,181 +76,6 @@ def should_use_repower_pipeline(parameters: dict, shading: dict, changes: dict) 
         return True
     ft = (orientations[0].get("values") or {}).get("FieldType")
     return ft not in ("FixedPlane", "UnlimTracking")
-
-
-def _asset_path(store, folder: str, name: str, library: str) -> Path:
-    from pvsyst_auto.workflows.revision import _asset_path as _rev_asset_path
-
-    return _rev_asset_path(store, {"folder": folder, "name": name, "library": library})
-
-
-def _first_positive_float(root, comm, keys: tuple[str, ...]) -> float | None:
-    for block in (root, comm):
-        if block is None:
-            continue
-        for key in keys:
-            if key in block.fields and block.fields[key]:
-                try:
-                    val = float(block.fields[key][0][1])
-                except (ValueError, TypeError):
-                    continue
-                if math.isfinite(val) and val > 0:
-                    return val
-    return None
-
-
-def _float_field(block, key: str, default: float = 0.0) -> float:
-    entry = block.fields.get(key)
-    if not entry:
-        return default
-    try:
-        val = float(entry[0][1])
-        return val if math.isfinite(val) else default
-    except (ValueError, TypeError):
-        return default
-
-
-def _int_field(block, key: str, default: int = 1) -> int:
-    entry = block.fields.get(key)
-    if not entry:
-        return default
-    try:
-        return int(entry[0][1])
-    except (ValueError, TypeError):
-        return default
-
-
-def _walk_nodes(node):
-    yield node
-    for child in node.children:
-        yield from _walk_nodes(child)
-
-
-def _resolve_component_asset(
-    store, kind: str, name: str, cache: dict[tuple[str, str], tuple[dict | None, dict]] | None = None
-) -> tuple[dict | None, dict]:
-    """Locate PAN/OND with bounded 2 MB read and extract geometric/electrical specs once per request."""
-    cache_key = (kind, name.casefold())
-    if cache is not None and cache_key in cache:
-        return cache[cache_key]
-    folder = "ComposPV/PVmodules" if kind == "PAN" else "ComposPV/Inverters"
-    libraries = ("workspace", "builtin") if store.components.builtin else ("workspace",)
-    library = next((lib for lib in libraries if store.components._path(kind, name, lib).is_file()), None)
-    if library is None:
-        res = (None, {"kind": kind, "name": name, "readable": False})
-        if cache is not None:
-            cache[cache_key] = res
-        return res
-    path = store.components._path(kind, name, library)
-    data = store.components._read(path)
-    sha = hashlib.sha256(data).hexdigest()
-    meta: dict[str, Any] = {
-        "kind": kind,
-        "name": name,
-        "library": library,
-        "readable": False,
-        "asset": {"folder": folder, "name": name, "library": library, "sha256": sha},
-    }
-    try:
-        text = data.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        res = (meta["asset"], meta)
-        if cache is not None:
-            cache[cache_key] = res
-        return res
-    if not text.startswith("PVObject_="):
-        res = (meta["asset"], meta)
-        if cache is not None:
-            cache[cache_key] = res
-        return res
-    inv = electrical_inventory(kind, text)
-    fields = inv.get("fields", {})
-    meta["readable"] = True
-    if kind == "PAN":
-        meta["pnom_w"] = (fields.get("PNom") or {}).get("value")
-        meta["vmp_stc"] = (fields.get("Vmp") or {}).get("value")
-        meta["imp_stc"] = (fields.get("Imp") or {}).get("value")
-        try:
-            root, comm = pan_blocks(text)
-            width = _first_positive_float(root, comm, ("Width", "LargApp"))
-            height = _first_positive_float(root, comm, ("Height", "LongApp"))
-            if width and height:
-                meta["width_m"] = width
-                meta["height_m"] = height
-                meta["area_m2"] = width * height
-        except ValueError:
-            pass
-    else:
-        meta["pnom_ac_kw"] = (fields.get("PNomConv") or {}).get("value")
-        meta["nb_mppt"] = int((fields.get("NbMPPT") or {}).get("value") or 1)
-    res = (meta["asset"], meta)
-    if cache is not None:
-        cache[cache_key] = res
-    return res
-
-
-def inspect_scene_limits(lines: list[str]) -> dict[str, Any]:
-    """Summarize 3D shading collector areas and pvModuleLayout presence on a variant."""
-    shading = shading_state(lines)
-    ml = shading.get("module_layout") if shading.get("mode") == "active" else module_layout_state(lines)
-    blocks = objects("".join(ln.rstrip("\r\n") + "\n" for ln in lines))
-    area_by_orient: dict[int, float] = {}
-    total_area_m2 = 0.0
-    strict_table_bindings = False
-    for blk in blocks:
-        if not blk.path.startswith("PVObject_Ombrage/"):
-            continue
-        otype = blk.object_type
-        if otype in ("pvShdArrayTable", "pvShdArrayShed", "pvShdArrayTracking", "pvShdArrayDome"):
-            area = max(0.0, _float_field(blk, "LongShed", 0.0) * _float_field(blk, "LargShed", 0.0) * max(1, _int_field(blk, "NElemChamps", 1)))
-            oid = _int_field(blk, "NoOrient", 1)
-            area_by_orient[oid] = area_by_orient.get(oid, 0.0) + area
-            total_area_m2 += area
-            if otype == "pvShdArrayDome" or (otype == "pvShdArrayTable" and blk.fields.get("Source", [[0, ""]])[0][1] == "osPVCollada"):
-                strict_table_bindings = True
-    if total_area_m2 <= 0.0:
-        shd_root = next((b for b in blocks if b.object_type == "pvShading"), None)
-        if shd_root is not None:
-            total_area_m2 = max(0.0, _float_field(shd_root, "SurfTot", 0.0))
-    return {
-        "shading_active": shading.get("mode") == "active",
-        "shading_object_types": shading.get("object_types", []),
-        "module_layout_present": bool(ml.get("configured")),
-        "module_layout_status": ml.get("status", "absent"),
-        "collector_area_m2": round(total_area_m2, 3),
-        "collector_area_by_orient_m2": {k: round(v, 3) for k, v in area_by_orient.items()},
-        "strict_table_bindings": strict_table_bindings,
-    }
-
-
-def _collect_source_assets(store, original: dict, source_project: str, source_variant: str, subarrays_meta: list[dict], comp_cache: dict):
-    references = original["sources"]
-    project_refs = references[source_project]
-    variant_refs = references[Path(source_project).stem + "." + source_variant]
-    assets: dict[str, dict] = {}
-    db_refs: list[dict] = []
-    for label, folder in (("site", "Sites"), ("meteo", "Meteo")):
-        name = variant_refs[label]["name"]
-        if not name or name.casefold() != (project_refs[label]["name"] or "").casefold():
-            raise ValueError("Project and variant must bind the same explicit " + label)
-        assets[label] = {
-            "folder": folder, "name": name, "library": "workspace",
-            "sha256": fingerprint(_asset_path(store, folder, name, "workspace")),
-        }
-    seen_components: set[tuple[str, str]] = set()
-    for sub in subarrays_meta:
-        for kind, field_name in (("PAN", "target_pan"), ("OND", "target_ond")):
-            comp_name = sub[field_name]
-            key = (kind, comp_name.casefold())
-            if key in seen_components:
-                continue
-            seen_components.add(key)
-            asset, _ = _resolve_component_asset(store, kind, comp_name, comp_cache)
-            if asset is None:
-                db_refs.append({"kind": kind, "name": comp_name, "resolution": "native_database_uninspected"})
-            else:
-                assets[f"{kind}:{comp_name}"] = asset
-    return assets, db_refs
 
 
 def _parse_component_targets(store, changes: dict, subarrays: list[dict], lines: list[str], comp_cache: dict) -> dict[int, dict]:
@@ -348,17 +181,19 @@ def _plan_repower(
         if type(v) is bool or not isinstance(v, (int, float)) or not math.isfinite(v) or not lo <= v <= hi:
             raise ValueError(f"azimuth must be a finite number in [{lo}, {hi}]")
     if any(k in changes for k in ("tilt", "azimuth")):
-        if scene_info["shading_active"]:
-            raise ValueError("Tilt/azimuth edits are blocked on active 3D shading scenes to prevent table-angle desynchronization")
+        if scene_info["shading_active"] or scene_info["module_layout_present"]:
+            raise ValueError("Tilt/azimuth edits are blocked on active 3D shading or module_layout scenes to prevent desynchronization")
         if any((o.get("values") or {}).get("FieldType") != "FixedPlane" for o in orientations):
             raise ValueError("Tilt/azimuth edits require FixedPlane orientations")
+        VariantStore._require_no_geometry(lines)
     if "tracking" in changes:
-        if scene_info["shading_active"]:
-            raise ValueError("Tracking controls cannot be modified while an active 3D shading scene is attached")
+        if scene_info["shading_active"] or scene_info["module_layout_present"]:
+            raise ValueError("Tracking controls cannot be modified while an active 3D shading or module_layout scene is attached")
         if cli_version is not None and cli_version not in CLI_TRACKING_BUILDS:
             raise ValueError("Tracking revision requires a verified PVsystCLI build: " + ", ".join(CLI_TRACKING_BUILDS))
         if not any((o.get("values") or {}).get("FieldType") in TRACKING_WRITABLE for o in orientations):
             raise ValueError("Tracking updates require a tracked orientation (e.g. UnlimTracking, TrackHorizNSAxis)")
+        VariantStore._require_no_geometry(lines)
 
     comp_targets = _parse_component_targets(store, changes, subarrays, lines, comp_cache)
     arrays, _ = store._sections(lines)
@@ -389,11 +224,16 @@ def _plan_repower(
     else:
         target_ids = set()
 
-    # Check single-group exclusive inverter constraint whenever sizing/auto_resize alters branches.
-    for sid in set(sizing_ovr) | target_ids:
+    # Track shared-inverter subarrays so resizing stays blocked while compatible component-only OND swaps remain allowed.
+    shared_sids: set[int] = set()
+    for sub in subarrays:
+        sid = sub["id"]
         inv_row = inv_sub_by_id.get(sid, {})
-        ps_id = int((next(s for s in subarrays if s["id"] == sid)["values"]).get("PowerSharingInverterId") or -1)
+        ps_id = int((sub["values"]).get("PowerSharingInverterId") or -1)
         if ps_id >= 0 or inv_row.get("shared_inverter_lines") or len(inv_groups_by_sub.get(sid, [])) != 1:
+            shared_sids.add(sid)
+    for sid in set(sizing_ovr) | target_ids:
+        if sid in shared_sids:
             raise ValueError(
                 f"Subarray {sid}: resizing requires an exclusive single InverterNode branch "
                 "(shared-inverter or multi-group branches cannot be resized automatically)"
@@ -453,12 +293,15 @@ def _plan_repower(
         new_series, new_strings, new_inv, new_mppt = old_series, old_strings, old_inv, old_mppt
         new_pnom_mppt = old_pnom_mppt
         ond_ports = comp["ond_meta"].get("nb_mppt")
-        if comp["target_ond"] != comp["source_ond"]:
-            ond_ac = comp["ond_meta"].get("pnom_ac_kw")
-            if ond_ac:
+        ond_ac = comp["ond_meta"].get("pnom_ac_kw")
+        if comp["target_ond"] != comp["source_ond"] and ond_ac:
+            if not independent:
+                new_pnom_mppt = round(float(ond_ac), 3)
+            else:
                 new_pnom_mppt = round(float(ond_ac) / max(1, ond_ports or 1), 3)
 
         split_dc_override: float | None = None
+        is_asym_split = False
         if sid in sizing_ovr:
             ovr = sizing_ovr[sid]
             new_series = ovr.get("n_mod_serie") or old_series
@@ -508,11 +351,21 @@ def _plan_repower(
             new_series = int(rec["series_modules"])
             new_strings = int(rec["string_count"])
             new_inv = int(rec["inverter_count"])
-            new_mppt = (int(rec["inverter_count"]) * int(rec["mppt_per_inverter"])) if independent else 1
             if rec.get("asymmetric_mppt"):
+                allocs = rec.get("subarray_allocations") or []
+                if not allocs:
+                    raise ValueError(f"Subarray {sid}: asymmetric MPPT sizing produced no subarray_allocations")
+                for a_idx, alloc in enumerate(allocs, start=1):
+                    a_str, a_mppt, a_inv = int(alloc["n_string_ch"]), int(alloc["n_inv_mppt"]), int(alloc["n_inverter"])
+                    if a_mppt < a_inv or a_str % a_mppt != 0:
+                        raise ValueError(f"Subarray {sid} split part {a_idx}: invalid MPPT/string allocation ({a_mppt} MPPT, {a_str} strings)")
+                new_mppt = sum(int(a["n_inv_mppt"]) for a in allocs)
                 split_asym_spec = {"subarray_id": sid, "recommended": rec, "comp": comp, "vals": vals}
                 split_dc_override = float(rec["installed_dc_kw"])
-        elif comp["target_ond"] != comp["source_ond"] and independent and ond_ports is not None:
+                is_asym_split = True
+            else:
+                new_mppt = (int(rec["inverter_count"]) * int(rec["mppt_per_inverter"])) if independent else 1
+        elif comp["target_ond"] != comp["source_ond"] and independent and ond_ports is not None and sid not in shared_sids:
             expected_mppt = new_inv * int(ond_ports)
             if expected_mppt != old_mppt:
                 if new_strings % expected_mppt == 0:
@@ -523,26 +376,80 @@ def _plan_repower(
                         f"({expected_mppt} total), which does not evenly divide {new_strings} strings; pass auto_resize or subarray_sizing"
                     )
 
-        # Verify circuit divisibility right here in planning
-        if not independent and new_strings % new_inv != 0:
-            raise ValueError(f"Subarray {sid}: NStringCh ({new_strings}) must be divisible by NInverter ({new_inv})")
-        if independent and (new_mppt % new_inv != 0 or new_strings % new_mppt != 0):
-            raise ValueError(
-                f"Subarray {sid}: NInvMPPT ({new_mppt}) must be divisible by NInverter ({new_inv}) "
-                f"and divide NStringCh ({new_strings})"
-            )
+        # Verify circuit divisibility & physical OND MPPT port cap right here in planning
+        if not is_asym_split:
+            if not independent and new_strings % new_inv != 0:
+                raise ValueError(f"Subarray {sid}: NStringCh ({new_strings}) must be divisible by NInverter ({new_inv})")
+            if independent and (new_mppt % new_inv != 0 or new_strings % new_mppt != 0):
+                raise ValueError(
+                    f"Subarray {sid}: NInvMPPT ({new_mppt}) must be divisible by NInverter ({new_inv}) "
+                    f"and divide NStringCh ({new_strings})"
+                )
+            if independent and sid not in shared_sids and ond_ports is not None and (
+                sid in sizing_ovr or comp["target_ond"] != comp["source_ond"] or sid in target_ids
+            ):
+                max_ports = new_inv * int(ond_ports)
+                if new_mppt > max_ports:
+                    raise ValueError(
+                        f"Subarray {sid}: n_inv_mppt ({new_mppt}) exceeds OND physical MPPT capacity ({new_inv} x {ond_ports} = {max_ports})"
+                    )
+
+        # Hard electrical voltage limit check on readable target PAN+OND pairs whenever hardware/series changed
+        hw_or_series_changed = (
+            comp["target_pan"] != comp["source_pan"]
+            or comp["target_ond"] != comp["source_ond"]
+            or new_series != old_series
+            or sid in sizing_ovr
+        )
+        pan_m, ond_m = comp["pan_meta"], comp["ond_meta"]
+        if hw_or_series_changed and pan_m.get("readable") and ond_m.get("readable"):
+            voc_stc, vmp_stc = pan_m.get("voc_stc"), pan_m.get("vmp_stc")
+            vabs_max, vmax_iec, vmpp_min = ond_m.get("vabs_max"), pan_m.get("vmax_iec"), ond_m.get("vmpp_min")
+            if voc_stc and vabs_max and new_series * float(voc_stc) > float(vabs_max) + 1e-6:
+                raise ValueError(
+                    f"Subarray {sid}: {new_series} x Voc ({float(voc_stc):.2f} V = {new_series * float(voc_stc):.1f} V) "
+                    f"exceeds inverter VAbsMax ({float(vabs_max):.1f} V)"
+                )
+            if voc_stc and vmax_iec and new_series * float(voc_stc) > float(vmax_iec) + 1e-6:
+                raise ValueError(
+                    f"Subarray {sid}: {new_series} x Voc ({float(voc_stc):.2f} V) exceeds module VMaxIEC ({float(vmax_iec):.1f} V)"
+                )
+            if vmp_stc and vabs_max and new_series * float(vmp_stc) > float(vabs_max) + 1e-6:
+                raise ValueError(f"Subarray {sid}: string STC Vmp ({new_series * float(vmp_stc):.1f} V) exceeds inverter VAbsMax")
+            if vmp_stc and vmpp_min and new_series * float(vmp_stc) * 1.15 < float(vmpp_min):
+                raise ValueError(
+                    f"Subarray {sid}: string Vmp ({new_series * float(vmp_stc):.1f} V) falls well below inverter VMppMin ({float(vmpp_min):.1f} V)"
+                )
 
         new_mods = new_series * new_strings
         mod_area, mod_w = comp["pan_meta"].get("area_m2"), comp["pan_meta"].get("pnom_w")
-        est_dc_kw = (
-            split_dc_override if split_dc_override is not None
-            else (round(new_mods * float(mod_w) / 1000.0, 4) if mod_w else round(float(src_dc_by_sub[sid]), 4))
-        )
+        if split_dc_override is not None:
+            est_dc_kw = split_dc_override
+        elif mod_w:
+            est_dc_kw = round(new_mods * float(mod_w) / 1000.0, 4)
+        elif comp["target_pan"] == comp["source_pan"] and src_mods_by_sub[sid] > 0:
+            est_dc_kw = round(float(src_dc_by_sub[sid]) * (new_mods / src_mods_by_sub[sid]), 4)
+        else:
+            est_dc_kw = round(float(src_dc_by_sub[sid]), 4)
+
+        oid2 = int(vals["NoOrientation2"]) if vals.get("NoOrientation2") else None
+        if oid2 is not None and new_strings != old_strings:
+            if new_strings < 2:
+                raise ValueError(f"Subarray {sid}: mixed orientation requires at least 2 strings (got {new_strings})")
+            old_o1 = int(vals.get("NStrOrient1") or max(1, old_strings // 2))
+            n_str_o1 = max(1, min(new_strings - 1, round(new_strings * (old_o1 / max(2, old_strings)))))
+        else:
+            n_str_o1 = int(vals.get("NStrOrient1") or new_strings) if oid2 is not None else new_strings
+
         planned_subs.append({
             "id": sid,
             "comment": comp.get("comment") or sub.get("comment") or f"Subarray {sid}",
             "orientation_id": oid,
-            "orientation_id_2": int(vals["NoOrientation2"]) if vals.get("NoOrientation2") else None,
+            "orientation_id_2": oid2,
+            "n_str_orient_1": n_str_o1,
+            "power_sharing_inverter_id": int(vals.get("PowerSharingInverterId") or -1),
+            "before_pan": comp["source_pan"],
+            "before_ond": comp["source_ond"],
             "before": {
                 "pan": comp["source_pan"], "ond": comp["source_ond"],
                 "n_mod_serie": old_series, "n_string_ch": old_strings,
@@ -557,6 +464,23 @@ def _plan_repower(
             "dc_kw": est_dc_kw,
         })
 
+    # Validate compatible shared-inverter groups after per-subarray swaps
+    ps_groups: dict[int, list[dict]] = {}
+    for ps_sub in planned_subs:
+        ps_id = ps_sub["power_sharing_inverter_id"]
+        if ps_id >= 0:
+            ps_groups.setdefault(ps_id, []).append(ps_sub)
+    for ps_id, members in ps_groups.items():
+        if len({m["target_ond"].casefold() for m in members}) != 1:
+            raise ValueError(f"PowerSharingInverterId={ps_id}: all shared member subarrays must use the same target_ond")
+        m_ond_ports = members[0]["ond_meta"].get("nb_mppt")
+        grp_inv = members[0]["n_inverter"]
+        if m_ond_ports is not None and sum(m["n_inv_mppt"] for m in members) > grp_inv * int(m_ond_ports):
+            raise ValueError(
+                f"PowerSharingInverterId={ps_id}: total member NInvMPPT ({sum(m['n_inv_mppt'] for m in members)}) "
+                f"exceeds target OND physical ports ({grp_inv} x {m_ond_ports})"
+            )
+
     # Smart 3D Shading & pvModuleLayout Guard
     module_geo_changed = any(
         s["target_pan"] != s["source_pan"]
@@ -567,23 +491,32 @@ def _plan_repower(
     module_count_changed = any(s["modules"] != s["before"]["modules"] for s in planned_subs)
 
     if scene_info["shading_active"] and scene_info["collector_area_m2"] > 0 and module_geo_changed:
+        used_by_orient: dict[int, float] = {}
+        total_known_area = 0.0
+        for s in planned_subs:
+            area_val = s["area_m2"]
+            if area_val is None:
+                continue
+            total_known_area += float(area_val)
+            if s.get("orientation_id_2") is not None and s["n_string_ch"] > 0:
+                frac1 = s["n_str_orient_1"] / s["n_string_ch"]
+                used_by_orient[s["orientation_id"]] = used_by_orient.get(s["orientation_id"], 0.0) + float(area_val) * frac1
+                used_by_orient[s["orientation_id_2"]] = used_by_orient.get(s["orientation_id_2"], 0.0) + float(area_val) * (1.0 - frac1)
+            else:
+                used_by_orient[s["orientation_id"]] = used_by_orient.get(s["orientation_id"], 0.0) + float(area_val)
         by_orient_limits = scene_info["collector_area_by_orient_m2"]
-        if by_orient_limits:
-            for oid, limit_area in by_orient_limits.items():
-                subs_for_oid = [s for s in planned_subs if s["orientation_id"] == oid]
-                known = [s["area_m2"] for s in subs_for_oid if s["area_m2"] is not None]
-                if len(known) == len(subs_for_oid) and sum(known) > limit_area * 1.005:
-                    raise ValueError(
-                        f"Orientation {oid}: revised PV module area ({sum(known):.2f} m2) exceeds existing 3D shading collector area "
-                        f"({limit_area:.2f} m2). Set changes.auto_resize.fit_3d_area=True or reduce counts."
-                    )
-        else:
-            known_areas = [s["area_m2"] for s in planned_subs if s["area_m2"] is not None]
-            if len(known_areas) == len(planned_subs) and sum(known_areas) > scene_info["collector_area_m2"] * 1.005:
+        for oid, limit_area in by_orient_limits.items():
+            known_oid_area = used_by_orient.get(oid, 0.0)
+            if known_oid_area > limit_area * 1.005:
                 raise ValueError(
-                    f"Revised PV module area ({sum(known_areas):.2f} m2) exceeds existing 3D shading collector area "
-                    f"({scene_info['collector_area_m2']:.2f} m2). Set changes.auto_resize.fit_3d_area=True or reduce counts."
+                    f"Orientation {oid}: known revised PV module area ({known_oid_area:.2f} m2) exceeds existing 3D shading collector area "
+                    f"({limit_area:.2f} m2). Set changes.auto_resize.fit_3d_area=True or reduce counts."
                 )
+        if total_known_area > scene_info["collector_area_m2"] * 1.005:
+            raise ValueError(
+                f"Known revised PV module area ({total_known_area:.2f} m2) exceeds existing 3D shading collector area "
+                f"({scene_info['collector_area_m2']:.2f} m2). Set changes.auto_resize.fit_3d_area=True or reduce counts."
+            )
 
     strip_ml = False
     if scene_info["module_layout_present"] and module_geo_changed:
@@ -622,155 +555,6 @@ def _plan_repower(
     return plan
 
 
-def check_baseline_csv_binding(
-    store, baseline_csv_name: str, *, source_project: str, source_variant: str, site_name: str, meteo_name: str
-) -> dict[str, Any]:
-    """Verify imported baseline CSV context headers and check if a bound engineering run manifest exists."""
-    from pvsyst_auto.workflows.revision import load_engineering_run
-
-    safe_filename(baseline_csv_name, ".csv")
-    base_csv = workspace_file(store.workspace, "Results", baseline_csv_name, ".csv")
-    if not base_csv.is_file():
-        raise FileNotFoundError(f"Baseline CSV not found in Results: {baseline_csv_name}")
-    verify_native_csv_context(
-        base_csv,
-        {"Project": source_project, "Simulation variant": Path(source_project).stem + "." + source_variant,
-         "Geographical Site": site_name, "Weather data": meteo_name},
-        mismatch_message="baseline_csv_name does not match source project/variant/site/weather",
-    )
-    results_dir = workspace_file(store.workspace, "Results", "anchor.json", ".json").parent
-    verified_manifest: str | None = None
-    for mf in results_dir.glob("*.json"):
-        try:
-            loaded = load_engineering_run(store, mf.name, project=source_project, variant=source_variant, csv_name=baseline_csv_name)
-            if Path(loaded["artifacts"]["csv"]).name.casefold() == baseline_csv_name.casefold():
-                verified_manifest = mf.name
-                break
-        except (ValueError, OSError, KeyError):
-            continue
-    return {
-        "csv_path": base_csv,
-        "historical_input_binding_verified": verified_manifest is not None,
-        "manifest_name": verified_manifest,
-        "warning": (
-            None if verified_manifest is not None
-            else f"Baseline CSV '{baseline_csv_name}' was matched by CSV context headers only without a verified run manifest; historical input binding is unverified."
-        ),
-    }
-
-
-def build_baseline_comparison(
-    cli, store, *, source_project: str, source_variant: str, new_project: str, new_variant: str,
-    year: int, site_name: str, meteo_name: str, baseline_dc_kw: float, revised_dc_kw: float,
-    revised_metrics: dict, baseline_csv_name: str | None = None, economics: dict | None = None,
-    variables: list[str] | None = None,
-) -> dict[str, Any]:
-    """Compare baseline annual yield (existing CSV or simulated source inside new_project) vs revised."""
-    comp_warnings: list[str] = []
-    if baseline_csv_name:
-        binding = check_baseline_csv_binding(
-            store, baseline_csv_name,
-            source_project=source_project, source_variant=source_variant,
-            site_name=site_name, meteo_name=meteo_name,
-        )
-        base_csv = binding["csv_path"]
-        base_metrics = annual_summary(base_csv, year, baseline_dc_kw)
-        if binding["warning"]:
-            comp_warnings.append(binding["warning"])
-        base_source = {
-            "mode": "existing_csv", "csv": str(base_csv),
-            "historical_input_binding_verified": binding["historical_input_binding_verified"],
-            **({"manifest_name": binding["manifest_name"]} if binding["manifest_name"] else {}),
-        }
-    else:
-        stem = Path(new_project).stem
-        base_sfi = workspace_file(store.workspace, "Models", f"{stem}_baseline_{year}.SFI", ".SFI")
-        base_csv = workspace_file(store.workspace, "Results", f"{stem}_baseline_{year}.csv", ".csv")
-        base_pdf = workspace_file(store.workspace, "Results", f"{stem}_baseline_{year}.pdf", ".pdf")
-        if any(p.exists() for p in (base_sfi, base_csv, base_pdf)):
-            raise FileExistsError("Baseline comparison artifact already exists; choose a new project name")
-        build_sfi(base_sfi, list(variables or VAR_GROUPS["all_common"]))
-        cli.run_simulation(
-            new_project, source_variant, sfi=base_sfi, out_csv=base_csv, report_pdf=base_pdf,
-            site=workspace_file(store.workspace, "Sites", site_name, ".SIT"),
-            met=workspace_file(store.workspace, "Meteo", meteo_name, ".MET"),
-            time_step="hour", start_date=f"{year}.01.01", end_date=f"{year}.12.31", report_language="en", log_level=3,
-        )
-        verify_native_csv_context(
-            base_csv,
-            {"Project": new_project, "Simulation variant": stem + "." + source_variant,
-             "Geographical Site": site_name, "Weather data": meteo_name},
-            mismatch_message="Baseline simulation output context mismatch",
-        )
-        verify_pdf_header(base_pdf)
-        base_metrics = annual_summary(base_csv, year, baseline_dc_kw)
-        base_source = {"mode": "simulated_in_isolated_project", "csv": str(base_csv), "pdf": str(base_pdf), "historical_input_binding_verified": True}
-
-    b_grid, r_grid = float(base_metrics["grid_energy_kwh"]), float(revised_metrics["grid_energy_kwh"])
-    b_arr, r_arr = float(base_metrics.get("array_energy_kwh") or 0.0), float(revised_metrics.get("array_energy_kwh") or 0.0)
-    b_sy = b_grid / baseline_dc_kw if baseline_dc_kw > 0 else 0.0
-    r_sy = r_grid / revised_dc_kw if revised_dc_kw > 0 else 0.0
-    b_clip, r_clip = float(base_metrics.get("clipping_loss_kwh") or 0.0), float(revised_metrics.get("clipping_loss_kwh") or 0.0)
-    b_pr, r_pr = float(base_metrics.get("pr_percent") or 0.0), float(revised_metrics.get("pr_percent") or 0.0)
-
-    comp: dict[str, Any] = {
-        "source": base_source,
-        "warnings": comp_warnings,
-        "baseline": {"project": source_project, "variant": source_variant, "installed_dc_kw": round(baseline_dc_kw, 4), "specific_yield_kwh_per_kwp": round(b_sy, 2), "metrics": base_metrics},
-        "revised": {"project": new_project, "variant": new_variant, "installed_dc_kw": round(revised_dc_kw, 4), "specific_yield_kwh_per_kwp": round(r_sy, 2), "metrics": revised_metrics},
-        "deltas": {
-            "delta_grid_energy_kwh": round(r_grid - b_grid, 2),
-            "delta_grid_energy_pct": round(((r_grid - b_grid) / b_grid * 100.0) if b_grid > 0 else 0.0, 3),
-            "delta_array_energy_kwh": round(r_arr - b_arr, 2),
-            "delta_specific_yield_kwh_per_kwp": round(r_sy - b_sy, 2),
-            "delta_pr_percent": round(r_pr - b_pr, 3),
-            "delta_clipping_loss_kwh": round(r_clip - b_clip, 2),
-            "delta_installed_dc_kw": round(revised_dc_kw - baseline_dc_kw, 4),
-        },
-    }
-
-    if economics is not None:
-        fin = dict(economics["financial"])
-        if economics.get("capex_per_kw_dc") is not None and "capex_per_kw_dc" not in fin:
-            fin["capex_per_kw_dc"] = economics["capex_per_kw_dc"]
-        base_capex = float(economics.get("baseline_remaining_capex", 0.0))
-        if economics.get("repower_capex_total") is not None:
-            rev_capex = float(economics["repower_capex_total"])
-        elif fin.get("capex_per_kw_dc") is not None:
-            rev_capex = float(fin["capex_per_kw_dc"]) * revised_dc_kw
-        elif fin.get("capex_per_kw") is not None:
-            rev_capex = float(fin["capex_per_kw"]) * revised_dc_kw
-        else:
-            raise ValueError("economics requires repower_capex_total, capex_per_kw_dc, or financial.capex_per_kw")
-
-        b_sc: dict[str, Any] = {"label": "Baseline", "csv_path": base_csv, "installed_dc_kw": baseline_dc_kw, "capex_total": base_capex}
-        if economics.get("baseline_annual_opex") is not None:
-            b_sc["annual_opex"] = economics["baseline_annual_opex"]
-        rev_csv = revised_metrics.get("csv_path")
-        r_sc: dict[str, Any] = (
-            {"label": "Revised", "csv_path": Path(rev_csv), "installed_dc_kw": revised_dc_kw, "capex_total": rev_capex}
-            if rev_csv else {"label": "Revised", "annual_yield_kwh": r_grid, "installed_dc_kw": revised_dc_kw, "capex_total": rev_capex}
-        )
-        if economics.get("revised_annual_opex") is not None:
-            r_sc["annual_opex"] = economics["revised_annual_opex"]
-
-        econ = evaluate_economics(workspace=store.workspace, scenarios=[b_sc, r_sc], financial=fin, tariff=economics.get("tariff"))
-        by_lbl = {s["label"]: s for s in econ["scenarios"]}
-        inc_capex = rev_capex - base_capex
-        inc_y1_benefit = float(by_lbl["Revised"]["financials"]["year1_net_benefit"]) - float(by_lbl["Baseline"]["financials"]["year1_net_benefit"])
-        comp["economics_comparison"] = {
-            **econ,
-            "incremental": {
-                "incremental_capex": round(inc_capex, 2),
-                "annual_yield_gain_kwh": round(r_grid - b_grid, 2),
-                "year1_incremental_net_benefit": round(inc_y1_benefit, 2),
-                "incremental_npv": round(float(by_lbl["Revised"]["financials"]["npv"]) - float(by_lbl["Baseline"]["financials"]["npv"]), 2),
-                "simple_payback_on_incremental_capex_years": (round(inc_capex / inc_y1_benefit, 2) if (inc_capex > 0 and inc_y1_benefit > 0) else None),
-            },
-        }
-    return comp
-
-
 def execute_repower_revision(
     cli, store, *, source_project: str, source_variant: str, new_project: str, new_variant: str,
     objective: str, year: int, nominal_dc_power_kw: float, power_source: str, changes: dict,
@@ -790,6 +574,8 @@ def execute_repower_revision(
                 raise ValueError("Use a strict dry_run boolean")
             if type(compare_with_baseline) is not bool:
                 raise ValueError("compare_with_baseline must be a strict boolean")
+            if baseline_csv_name is not None and not compare_with_baseline:
+                raise ValueError("baseline_csv_name requires compare_with_baseline=True")
             if economics is not None and not compare_with_baseline:
                 raise ValueError("economics requires compare_with_baseline=True")
             if not isinstance(objective, str) or not objective.strip():
@@ -849,12 +635,15 @@ def execute_repower_revision(
             for k in sorted(set(changes) - {"components", "subarray_sizing", "auto_resize", "scene_conflict_policy"}):
                 record["changes"].append({"field": k, "before": "source", "after": changes[k]})
 
-            assets, db_refs = _collect_source_assets(store, original, source_project, source_variant, plan["subarrays"], comp_cache)
+            assets, db_refs, baseline_db_refs = _collect_source_assets(
+                store, original, source_project, source_variant, plan["subarrays"], comp_cache
+            )
             calendar = inspect_met_calendar(_asset_path(store, "Meteo", assets["meteo"]["name"], "workspace"), year)
             if calendar["issues"]:
                 raise ValueError("Weather calendar: " + "; ".join(calendar["issues"]))
             record["warnings"].extend(calendar["warnings"])
             record["input_assets"], record["database_references"] = assets, db_refs
+            record["baseline_database_references"] = baseline_db_refs
 
             prefix = f"{Path(new_project).stem}_engineering_{year}"
             paths = {
@@ -870,6 +659,7 @@ def execute_repower_revision(
                     source_project=source_project, source_variant=source_variant,
                     site_name=assets["site"]["name"], meteo_name=assets["meteo"]["name"],
                 )
+                annual_summary(b_check["csv_path"], year, plan["baseline_nominal_dc_kw"])
                 if b_check["warning"]:
                     record["warnings"].append(b_check["warning"])
             elif compare_with_baseline:
@@ -880,6 +670,30 @@ def execute_repower_revision(
                     workspace_file(store.workspace, "Results", f"{stem}_baseline_{year}.pdf", ".pdf"),
                 )):
                     raise FileExistsError("Baseline comparison artifact already exists; choose a new project name")
+            if economics is not None:
+                fin_pre = dict(economics["financial"])
+                if economics.get("capex_per_kw_dc") is not None and "capex_per_kw_dc" not in fin_pre:
+                    fin_pre["capex_per_kw_dc"] = economics["capex_per_kw_dc"]
+                if (
+                    economics.get("repower_capex_total") is None
+                    and fin_pre.get("capex_per_kw_dc") is None
+                    and fin_pre.get("capex_per_kw") is None
+                ):
+                    raise ValueError("economics requires repower_capex_total, capex_per_kw_dc, or financial.capex_per_kw")
+                rev_cap_pre = float(
+                    economics["repower_capex_total"]
+                    if economics.get("repower_capex_total") is not None
+                    else float(fin_pre.get("capex_per_kw_dc") or fin_pre.get("capex_per_kw")) * plan["revised_nominal_dc_kw"]
+                )
+                evaluate_economics(
+                    workspace=store.workspace,
+                    scenarios=[
+                        {"label": "Baseline", "annual_yield_kwh": 1000.0, "installed_dc_kw": plan["baseline_nominal_dc_kw"], "capex_total": float(economics.get("baseline_remaining_capex", 0.0))},
+                        {"label": "Revised", "annual_yield_kwh": 1000.0, "installed_dc_kw": plan["revised_nominal_dc_kw"], "capex_total": rev_cap_pre},
+                    ],
+                    financial=fin_pre,
+                    tariff=economics.get("tariff"),
+                )
 
             record.update(
                 status="ready", source_project=source_project, source_variant=source_variant,
@@ -918,6 +732,8 @@ def execute_repower_revision(
             cloned = store.clone(new_project, source_variant, new_variant)
             target_vc = store._path(new_project, new_variant)
             raw_vc = store._read(target_vc)
+            if hashlib.sha256(raw_vc).hexdigest() != cloned["sha256"]:
+                raise ValueError("Cloned target variant changed on disk before repowering write")
             _, vc_lines = store._text(raw_vc)
             updated_lines, mut_warnings = apply_repower_to_variant_lines(store, vc_lines, changes, plan)
             for w in mut_warnings:
@@ -968,6 +784,7 @@ def execute_repower_revision(
 
             if compare_with_baseline:
                 save("baseline_comparison")
+                _check_assets(store, record)
                 record["baseline_vs_revised"] = build_baseline_comparison(
                     cli, store,
                     source_project=source_project, source_variant=source_variant,
@@ -976,6 +793,7 @@ def execute_repower_revision(
                     baseline_dc_kw=plan["baseline_nominal_dc_kw"], revised_dc_kw=plan["revised_nominal_dc_kw"],
                     revised_metrics={**record["metrics"], "csv_path": str(paths["csv"])},
                     baseline_csv_name=baseline_csv_name, economics=economics, variables=variables,
+                    baseline_inputs_verified=(len(baseline_db_refs) == 0),
                 )
                 for w in record["baseline_vs_revised"].get("warnings", []):
                     if w not in record["warnings"]:
