@@ -683,12 +683,13 @@ def _maybe_autoload_active_tools() -> None:
     _AUTOLOAD_DONE = True
     try:
         load_active_tools()
-    except ImportError as exc:
+    except Exception as exc:
         _AUTOLOAD_DONE = False
-        # Concurrent first-import of context + a split api module triggers _DeadlockError;
-        # the sibling module's trailing _maybe_autoload_active_tools() finishes registration.
-        if "deadlock" not in str(exc).lower() and type(exc).__name__ != "_DeadlockError":
-            raise
+        # Concurrent first-import of context + a split api module triggers importlib._DeadlockError
+        # (a RuntimeError subclass in Python 3.12); the sibling module's trailing hook finishes registration.
+        if type(exc).__name__ == "_DeadlockError" or "deadlock" in str(exc).lower():
+            return
+        raise
     except BaseException:
         _AUTOLOAD_DONE = False
         raise

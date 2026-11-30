@@ -310,6 +310,7 @@ _COMPAT_EXPORTS = {
     **{
         k: "engineering"
         for k in (
+            "EngineeringBriefRequest",
             "EngineeringChanges",
             "EngineeringRevisionRequest",
             "EngineeringScenario",
@@ -358,6 +359,42 @@ _COMPAT_EXPORTS = {
             "pvsyst_read_rows",
             "pvsyst_read_batch_results",
             "pvsyst_diagnose_results",
+        )
+    },
+    **{
+        k: "schemas"
+        for k in (
+            "AgeingLossSpec",
+            "BatteryPackDesign",
+            "BifacialUpdates",
+            "EconomicsScenarioInput",
+            "EconomicsSensitivityConfig",
+            "EconomicsTouPeriod",
+            "FeasibilityBessSizingConfig",
+            "FeasibilityInlineComponent",
+            "FeasibilityReportConfig",
+            "GridAvailabilityProfile",
+            "GridStorageDesign",
+            "GridStorageUpdates",
+            "LossRequest",
+            "NativeLoadRequest",
+            "P50P90Spec",
+            "ReportScenarioInput",
+            "TrackingControls",
+            "TransformersConfig",
+        )
+    },
+    "DesignOptionsRequest": "schemas_design",
+    **{
+        k: "schemas_repower"
+        for k in (
+            "ACCablingUpdates",
+            "AutoResizeSpec",
+            "ComponentSwapSpec",
+            "DCCablingUpdates",
+            "RepowerEconomicsSpec",
+            "SubarrayComponentOverride",
+            "SubarraySizingOverride",
         )
     },
 }

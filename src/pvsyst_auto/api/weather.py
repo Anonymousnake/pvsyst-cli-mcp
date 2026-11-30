@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from typing import Literal
 
-from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import StrictBool, StrictInt, StrictStr
 
 from pvsyst_auto.api.context import (
@@ -12,6 +11,7 @@ from pvsyst_auto.api.context import (
     cli,
     workspace_path,
 )
+from mcp.server.mcpserver.exceptions import ToolError
 from pvsyst_auto.api.schemas import StrictNum
 from pvsyst_auto.native.cli import build_monthly_weather_csv
 from pvsyst_auto.weather.acquisition import download_weather, search_locations
