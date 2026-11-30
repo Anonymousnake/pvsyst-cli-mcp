@@ -52,7 +52,6 @@ def _seed_workspace(tmp_root: Path, dataro: Path) -> Path:
 
     from datetime import datetime, timedelta
     from pvsyst_auto.components.single_diode import (
-        synthesize_btr_from_datasheet,
         synthesize_ond_from_datasheet,
         synthesize_pan_from_datasheet,
     )
@@ -103,20 +102,11 @@ def _seed_workspace(tmp_root: Path, dataro: Path) -> Path:
         idc_max_a=260.0,
     )
 
-    btr_lfp, _ = synthesize_btr_from_datasheet(
-        manufacturer="SmokeLab",
-        model="LFP100",
-        chemistry="LFP",
-        energy_kwh=100.0,
-        nominal_voltage_v=512.0,
-    )
-
     for rel, txt in (
         ("ComposPV/PVmodules/Smoke_440W.PAN", pan_mono),
         ("ComposPV/PVmodules/Smoke_580W_Bifi.PAN", pan_bifi),
         ("ComposPV/Inverters/Smoke_50kW.OND", ond_50),
         ("ComposPV/Inverters/Smoke_100kW.OND", ond_100),
-        ("ComposPV/Batteries/Smoke_100kWh_LFP.BTR", btr_lfp),
     ):
         (ws / rel).write_text(txt, encoding="utf-8", newline="")
 
@@ -532,7 +522,7 @@ def run_smoke(*, cli_path: Path, dataro_path: Path, dry_run_only: bool = False) 
             store=store,
             baseline_csv=fixed_csv_name,
             installed_dc_kw=100.0,
-            bess_kwh_values=[100.0, 200.0],
+            bess_kwh_values=[120.0, 200.0],
             pcs_kw_values=[50.0],
             strategies=["tou_peak_shaving"],
             load_profile={"mode": "hourly_csv", "load_manifest_name": load_manifest},
@@ -554,8 +544,9 @@ def run_smoke(*, cli_path: Path, dataro_path: Path, dry_run_only: bool = False) 
             verify_config=None if dry_run_only else {
                 "project": "SmokeFixed.PRJ",
                 "source_variant": "VC0",
-                "battery_file_name": "Smoke_100kWh_LFP.BTR",
-                "battery_unit_kwh": 100.0,
+                "battery_file_name": "Generic_LI_Module_180Ah.BTR",
+                "battery_library": "builtin",
+                "battery_unit_kwh": 8.64,
                 "load_manifest_name": load_manifest,
             },
             dry_run=dry_run_only,
