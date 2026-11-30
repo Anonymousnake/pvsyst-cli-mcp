@@ -1,0 +1,350 @@
+"""Unit tests for Phase 2 greenfield multi-architecture design selector (pvsyst_compare_design_options)."""
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest import mock
+
+from pydantic import ValidationError
+
+from pvsyst_auto.api.schemas_design import DesignOptionsRequest
+from pvsyst_auto.components.editor import objects
+from pvsyst_auto.components.single_diode import synthesize_ond_from_datasheet, synthesize_pan_from_datasheet
+from pvsyst_auto.components.store import ComponentStore
+from pvsyst_auto.project.variants import VariantStore
+from pvsyst_auto.workflows.design_selector import compare_design_options
+from tests._fixtures import FakeCliBase, init_workspace, write_utf8_crlf
+
+
+def _write_pan_and_ond(ws: Path) -> None:
+    pan = synthesize_pan_from_datasheet(
+        manufacturer="TestMod", model="TM550M", pnom_w=550.0,
+        isc_a=14.0, voc_v=49.5, imp_a=13.2, vmp_v=41.7,
+        width_m=1.134, height_m=2.278,
+    )[0]
+    ond = synthesize_ond_from_datasheet(
+        manufacturer="TestInv", model="TI100K", pnom_ac_kw=100.0, pmax_ac_kw=110.0,
+        vmpp_min_v=500.0, vmpp_max_v=1300.0, vabs_max_v=1500.0,
+        nb_mppt=4, nb_inputs=8, idc_max_a=240.0, effic_max_pct=98.6, effic_euro_pct=98.2,
+    )[0]
+    write_utf8_crlf(ws / "ComposPV" / "PVmodules" / "TestMod_550W.PAN", pan)
+    write_utf8_crlf(ws / "ComposPV" / "Inverters" / "TestInv_100kW.OND", ond)
+
+
+def _write_site_and_met(ws: Path, site_name: str = "Shared.SIT", met_name: str = "Shared.MET") -> None:
+    write_utf8_crlf(
+        ws / "Sites" / site_name,
+        "PVObject_=pvSite\n  Version=8.1.7\n  Site=SharedSite\n  Country=DE\n  Latitude=48.1\n  Longitude=11.5\n  Altitude=520.0\n  TimeZone=1.0\nEnd of PVObject pvSite\n",
+    )
+    write_utf8_crlf(
+        ws / "Meteo" / met_name,
+        "PVObject_=pvMeteo\n  Version=8.1.7\n  Comment=Synthetic\n  Site=SharedSite\n  Year=2024\n"
+        + "\n".join(f"2024/{m:02d}/01 00:00,0,20" for m in range(1, 13))
+        + "\nEnd of PVObject pvMeteo\n",
+    )
+
+
+def _write_simple_dxf(path: Path) -> None:
+    def _lwpoly(layer: str, pts: list[tuple[float, float]]) -> list[str]:
+        out = ["0", "LWPOLYLINE", "8", layer, "90", str(len(pts)), "70", "1"]
+        for x, y in pts:
+            out.extend(["10", f"{x:.2f}", "20", f"{y:.2f}"])
+        return out
+
+    lines = ["0", "SECTION", "2", "ENTITIES"]
+    lines.extend(_lwpoly("BOUNDARY", [(0.0, 0.0), (140.0, 0.0), (140.0, 90.0), (0.0, 90.0)]))
+    lines.extend(_lwpoly("EXCLUSION", [(55.0, 35.0), (75.0, 35.0), (75.0, 50.0), (55.0, 50.0)]))
+    lines.extend(["0", "ENDSEC", "0", "EOF"])
+    write_utf8_crlf(path, "\n".join(lines) + "\n")
+
+
+class _DesignSelectorCli(FakeCliBase):
+    """Fake PVsystCLI generating realistic architecture-dependent hourly yields for Sheds/Tracker/Dome."""
+
+    def __init__(self, workspace: Path):
+        super().__init__(workspace, version="8.1.7")
+        self.simulated: list[tuple[str, str, str]] = []
+        self.convert_meteo_calls = 0
+
+    def convert_meteo(self, csv_path, site, met, *, log=None, allow_window_creation=None):
+        self.convert_meteo_calls += 1
+        _write_site_and_met(self.workspace, site.name, met.name)
+        return {"ok": True, "warnings": [], "site": site.name, "met": met.name}
+
+    def run_simulation(self, project, variant, *, sfi, out_csv, report_pdf, site=None, met=None,
+                       time_step="hour", start_date="2024.01.01", end_date="2024.12.31",
+                       report_language="en", report_pages=None, log_level=3, allow_window_creation=None, **kwargs):
+        vc_path = self.workspace / "Projects" / f"{Path(project).stem}.{variant}"
+        vc_text = vc_path.read_text(encoding="utf-8-sig")
+        dc_kw = 0.0
+        for blk in objects(vc_text):
+            if blk.object_type == "pvSubArray":
+                pan_name = blk.one("PVModule")[1]
+                pan_text = (self.workspace / "ComposPV" / "PVmodules" / pan_name).read_text(encoding="utf-8-sig")
+                pnom = float(next(b for b in objects(pan_text) if not b.path).one("PNom")[1])
+                dc_kw += pnom * int(blk.one("NModSerie")[1]) * int(blk.one("NStringCh")[1]) / 1000.0
+
+        # Distinguish architecture performance realistically: Tracker > Sheds > Dome in specific yield
+        lower = project.lower()
+        if "tracker" in lower:
+            pr, sp_scale = 0.85, 1.24
+            arch = "ground_tracker"
+        elif "dome" in lower:
+            pr, sp_scale = 0.81, 0.90
+            arch = "ground_dome"
+        else:
+            pr, sp_scale = 0.83, 1.05
+            arch = "ground_sheds"
+        self.simulated.append((project, arch, f"{dc_kw:.1f}"))
+
+        has_shd_elec = "viShdElec" in sfi.read_text(encoding="utf-8-sig")
+        import re
+        combined_txt = vc_text + "\n" + (
+            (self.workspace / "Projects" / project).read_text(encoding="utf-8-sig")
+            if (self.workspace / "Projects" / project).is_file() else ""
+        )
+        m_sit = re.search(r"([^\s=;]+\.sit)\b", combined_txt, re.I)
+        m_met = re.search(r"([^\s=;]+\.met)\b", combined_txt, re.I)
+        site_label = Path(site).name if site else (m_sit.group(1) if m_sit else "Shared.SIT")
+        met_label = Path(met).name if met else (m_met.group(1) if m_met else "Shared.MET")
+        cols = "date;E_Grid;EArray;GlobInc;GlobShd;IL_Pmax;PR" + (";ShdElec" if has_shd_elec else "")
+        units = ";kW;kW;W/m2;kW;kW;ratio" + (";kW" if has_shd_elec else "")
+        rows = [
+            "PVsyst export",
+            f"Project;{project}",
+            f"Simulation variant;{Path(project).stem}.{variant}",
+            f"Geographical Site;{site_label}",
+            f"Weather data;{met_label}",
+            "",
+            cols,
+            units,
+        ]
+        dt = datetime(2024, 1, 1)
+        end = datetime(2025, 1, 1)
+        while dt < end:
+            glob = 520.0 * sp_scale if 8 <= dt.hour <= 16 else 0.0
+            e_grid = round(dc_kw * (glob / 1000.0) * pr, 3)
+            e_arr = round(e_grid * 1.03, 3)
+            shd_loss = round(e_arr * 0.015, 3) if glob > 0 else 0.0
+            clip = 0.1 if glob > 0 else 0.0
+            pr_col = f"{pr:.2f}" if glob > 0 else "0.00"
+            line = f"{dt:%d/%m/%y %H:%M};{e_grid};{e_arr};{glob};{shd_loss};{clip};{pr_col}"
+            if has_shd_elec:
+                line += f";{round(shd_loss * 0.5, 3)}"
+            rows.append(line)
+            dt += timedelta(hours=1)
+        write_utf8_crlf(out_csv, "\n".join(rows) + "\n")
+        report_pdf.parent.mkdir(parents=True, exist_ok=True)
+        report_pdf.write_bytes(b"%PDF-1.4\n%Mock\n%%EOF\n")
+        return {"returncode": 0, "warnings": [], "stdout": "OK", "stderr": ""}
+
+
+def _base_spec(*, site: dict, **overrides) -> dict:
+    spec = {
+        "project_prefix": "SelSite",
+        "year": 2024,
+        "site": site,
+        "module": {"file_name": "TestMod_550W.PAN"},
+        "inverter": {"file_name": "TestInv_100kW.OND"},
+        "weather": {"mode": "existing", "sit_name": "Shared.SIT", "met_name": "Shared.MET"},
+        "financial": {
+            "currency": "USD",
+            "project_life_years": 25,
+            "discount_rate_pct": 6.5,
+            "capex_per_kw": 3200.0,
+            "degradation_rate_pct": 0.45,
+        },
+        "tariff": {"mode": "feed_in", "feed_in_tariff": 0.14},
+    }
+    spec.update(overrides)
+    return spec
+
+
+class DesignSelectorTests(unittest.TestCase):
+    def test_compare_three_architectures_site_polygon_and_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = init_workspace(Path(tmp) / "PVsyst8.1_Data")
+            _write_pan_and_ond(ws)
+            _write_site_and_met(ws)
+            cli = _DesignSelectorCli(ws)
+            store = VariantStore(ws, components=ComponentStore(ws))
+
+            spec = _base_spec(
+                site={"site_polygon": [[0, 0], [160, 0], [160, 90], [0, 90]], "setback_m": 2.0, "latitude_deg": 32.0},
+                include_density_variants=True,
+                grid_ac_limit_kw=1500.0,
+                architecture_costs={
+                    "ground_sheds": {"capex_per_kw_dc": 3000.0, "opex_per_kw_year": 40.0},
+                    "ground_tracker": {"capex_per_kw_dc": 3500.0, "opex_per_kw_year": 55.0},
+                    "ground_dome": {"capex_per_kw_dc": 2850.0, "opex_per_kw_year": 36.0},
+                },
+                rank_by="npv",
+                report={"output_name": "Greenfield_Compare.html", "title": "Greenfield Architecture Tradeoff"},
+            )
+            dry = compare_design_options(cli, store, spec=spec, dry_run=True, confirm=False)
+            self.assertEqual(dry["status"], "ready", dry)
+            self.assertEqual(len(dry["candidates"]), 5)  # 2 sheds + 2 tracker + 1 dome
+            self.assertEqual(len(cli.simulated), 0)
+
+            res = compare_design_options(cli, store, spec=spec, dry_run=False, confirm=True)
+            self.assertIn(res["status"], ("completed", "needs_review"), res)
+            self.assertEqual(len(cli.simulated), 5)
+            rows = res["comparison_table"]
+            self.assertEqual(len(rows), 5)
+            archs = {r["architecture"] for r in rows}
+            self.assertEqual(archs, {"ground_sheds", "ground_tracker", "ground_dome"})
+            self.assertEqual([r["rank"] for r in rows], [1, 2, 3, 4, 5])
+            # NPV descending check
+            self.assertGreaterEqual(rows[0]["npv"], rows[1]["npv"])
+            self.assertEqual(res["recommended_design"]["label"], rows[0]["label"])
+            # Differentiated CAPEX matches architecture unit cost
+            dome_row = next(r for r in rows if r["architecture"] == "ground_dome")
+            self.assertAlmostEqual(dome_row["capex_total"], dome_row["installed_dc_kw"] * 2850.0, places=0)
+            # AC cap enforced across all candidates
+            for r in rows:
+                self.assertLessEqual(r["installed_ac_kw"], 1500.0 + 1e-6)
+            # HTML report exists
+            rep = res["report"]
+            self.assertIsNotNone(rep)
+            self.assertEqual(rep["status"], "generated", rep)
+            self.assertTrue((ws / "Results" / "Greenfield_Compare.html").is_file())
+
+    def test_dxf_dimensions_and_area_site_inputs_and_shared_remote_weather_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = init_workspace(Path(tmp) / "PVsyst8.1_Data")
+            _write_pan_and_ond(ws)
+            _write_simple_dxf(ws / "UserData" / "parcel.dxf")
+            cli = _DesignSelectorCli(ws)
+            store = VariantStore(ws, components=ComponentStore(ws))
+
+            with (
+                mock.patch("pvsyst_auto.workflows.design_selector.download_weather") as m_dl,
+                mock.patch("pvsyst_auto.workflows.design_selector.prepare_weather") as m_prep,
+            ):
+                m_dl.return_value = {
+                    "status": "downloaded",
+                    "location": {"country_code": "DE"},
+                    "created_files": {"csv": {"name": "SelDxf_openmeteo.csv"}},
+                    "artifacts": {"csv": "Meteo/SelDxf_openmeteo.csv"},
+                    "warnings": [],
+                }
+
+                def _fake_prep(cli_arg, *, csv_name, year, sit_name, met_name, country_code, time_basis, dry_run=False, allow_window_creation=None):
+                    _write_site_and_met(ws, sit_name, met_name)
+                    return {"status": "created", "artifacts": {}, "warnings": []}
+
+                m_prep.side_effect = _fake_prep
+
+                dxf_spec = _base_spec(
+                    project_prefix="SelDxf",
+                    site={"dxf_name": "parcel.dxf", "dxf_layers": {"boundary": "BOUNDARY", "exclusions": "EXCLUSION"}},
+                    weather={"mode": "open_meteo", "latitude": 48.1, "longitude": 11.5},
+                    include_density_variants=False,
+                    architectures=["ground_sheds", "ground_tracker", "ground_dome"],
+                )
+                res = compare_design_options(cli, store, spec=dxf_spec, dry_run=False, confirm=True)
+                self.assertIn(res["status"], ("completed", "needs_review"), res)
+                self.assertEqual(res["site_summary"]["source_mode"], "dxf")
+                self.assertEqual(res["site_summary"]["exclusion_count"], 1)
+                self.assertEqual(m_dl.call_count, 1)
+                self.assertEqual(m_prep.call_count, 1)
+                self.assertEqual(len(cli.simulated), 3)
+
+            # Dimensions & area dry-run normalization checks
+            _write_site_and_met(ws)
+            dim_dry = compare_design_options(
+                cli, store, dry_run=True, confirm=False,
+                spec=_base_spec(site={"site_dimensions_m": {"length_m": 120.0, "width_m": 80.0}}),
+            )
+            self.assertEqual(dim_dry["status"], "ready", dim_dry)
+            self.assertEqual(dim_dry["site_summary"]["source_mode"], "site_dimensions_m")
+            self.assertAlmostEqual(dim_dry["site_summary"]["site_area_m2"], 9600.0, places=1)
+
+            area_dry = compare_design_options(
+                cli, store, dry_run=True, confirm=False,
+                spec=_base_spec(site={"site_area_m2": 10000.0}),
+            )
+            self.assertEqual(area_dry["status"], "ready", area_dry)
+            self.assertEqual(area_dry["site_summary"]["source_mode"], "site_area_m2")
+            self.assertAlmostEqual(area_dry["site_summary"]["site_area_m2"], 10000.0, places=1)
+
+    def test_reject_overflow_policy_constraints_and_budget_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = init_workspace(Path(tmp) / "PVsyst8.1_Data")
+            _write_pan_and_ond(ws)
+            _write_site_and_met(ws)
+            cli = _DesignSelectorCli(ws)
+            store = VariantStore(ws, components=ComponentStore(ws))
+
+            # Reject mode with tight grid_ac_limit -> all oversized candidates rejected cleanly
+            rej_ac = compare_design_options(
+                cli, store, dry_run=True, confirm=False,
+                spec=_base_spec(
+                    site={"site_dimensions_m": {"length_m": 200.0, "width_m": 120.0}},
+                    grid_ac_limit_kw=300.0,
+                    overflow_policy="reject",
+                ),
+            )
+            self.assertEqual(rej_ac["status"], "blocked")
+            self.assertTrue(all(r["code"] == "EXCEEDS_GRID_AC_LIMIT" for r in rej_ac["rejected_candidates"]))
+
+            # Reject mode when AC fits, but tight max_budget rejects high-CAPEX tracker while keeping lower-CAPEX dome if custom small
+            rej_budget = compare_design_options(
+                cli, store, dry_run=True, confirm=False,
+                spec=_base_spec(
+                    site={"site_dimensions_m": {"length_m": 120.0, "width_m": 80.0}},
+                    grid_ac_limit_kw=5000.0,
+                    max_budget=50000.0,
+                    overflow_policy="reject",
+                ),
+            )
+            self.assertEqual(rej_budget["status"], "blocked")
+            self.assertTrue(all(r["code"] == "OVER_BUDGET" for r in rej_budget["rejected_candidates"]))
+
+            # Cap mode with tight budget shrinks installed capacity & marks binding_constraint == "budget"
+            cap_budget = compare_design_options(
+                cli, store, dry_run=True, confirm=False,
+                spec=_base_spec(
+                    site={"site_dimensions_m": {"length_m": 160.0, "width_m": 100.0}},
+                    max_budget=1_000_000.0,
+                    overflow_policy="cap",
+                    include_density_variants=False,
+                ),
+            )
+            self.assertEqual(cap_budget["status"], "ready", cap_budget)
+            for c in cap_budget["candidates"]:
+                self.assertEqual(c["binding_constraint"], "budget")
+                self.assertLessEqual(c["capex_total"], 1_000_000.0 + 1e-6)
+
+    def test_strict_schema_and_confirmation_guards(self):
+        with self.assertRaises(ValidationError):
+            DesignOptionsRequest.model_validate(
+                _base_spec(site={"site_area_m2": 5000.0, "site_dimensions_m": {"length_m": 100.0, "width_m": 50.0}})
+            )
+        with self.assertRaises(ValidationError):
+            DesignOptionsRequest.model_validate(
+                _base_spec(site={"site_area_m2": 5000.0}, architectures=["ground_sheds", "ground_sheds"])
+            )
+        with self.assertRaises(ValidationError):
+            DesignOptionsRequest.model_validate(
+                _base_spec(
+                    site={"site_area_m2": 5000.0},
+                    custom_candidates=[{"label": f"C{i}", "architecture": "ground_sheds"} for i in range(13)],
+                )
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = init_workspace(Path(tmp) / "PVsyst8.1_Data")
+            res = compare_design_options(
+                _DesignSelectorCli(ws), VariantStore(ws, components=ComponentStore(ws)),
+                spec=_base_spec(site={"site_area_m2": 5000.0}),
+                dry_run=False, confirm=False,
+            )
+            self.assertEqual(res["status"], "blocked")
+            self.assertIn("confirm=true", res["issues"][0])
+
+
+if __name__ == "__main__":
+    unittest.main()

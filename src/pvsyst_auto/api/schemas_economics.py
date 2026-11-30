@@ -228,3 +228,9 @@ class FeasibilityBessSizingConfig(_StrictModel):
     rank_by: Literal["npv", "irr", "lcoe", "simple_payback_years", "discounted_payback_years"] = "npv"
     verify_top_k: Annotated[StrictInt, Field(ge=0, le=5)] = 0
     verify_config: BessVerifyConfig | None = None
+class FeasibilityReportConfig(_StrictModel):
+    title: StrictStr | None = None
+    output_name: StrictStr | None = None
+    language: Literal["zh", "en"] = "zh"
+    plotlyjs: Literal["cdn", "embed"] = "cdn"
+    overwrite: StrictBool = False

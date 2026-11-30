@@ -844,10 +844,10 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
     result["status"] = "needs_review" if inherited_review or simulation["status"] == "needs_review" else ("prepared" if prepare_only else "completed")
     result["stage"] = simulation.get("stage") or ("prepared" if prepare_only else "completed")
     return result
-def simulate_design(cli, store, *, spec: dict, dry_run=True, verbose=False):
+def simulate_design(cli, store, *, spec: dict, dry_run=True, allow_window_creation=None, verbose=False):
     """Run the unified single-project design flow for one workspace."""
     with store.lock:
-        return _design_flow(cli, store, spec, dry_run, verbose=verbose)
+        return _design_flow(cli, store, spec, dry_run, allow_window_creation=allow_window_creation, verbose=verbose)
 def prepare_design_project(cli, store, *, spec: dict, dry_run=True, source_context=None, allow_window_creation=None, verbose=False):
     """Prepare without an annual run; optional already-bound source provenance stays metadata."""
     with store.lock:

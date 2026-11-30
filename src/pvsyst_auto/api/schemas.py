@@ -20,6 +20,7 @@ from pvsyst_auto.api.schemas_economics import (
     EconomicsVatConfig,
     FeasibilityBessSizingConfig,
     FeasibilityInlineComponent,
+    FeasibilityReportConfig,
     P50P90Spec,
     ReportScenarioInput,
 )
@@ -489,7 +490,7 @@ class SourcedHouseTaskRequest(_StrictModel):
             raise ValueError("preserve_source_hardware reuses the existing source; sources/declarations/goals are a source rewrite and are rejected before any native query or write")
         return self
 _PROJECTS_MODELS = (
-    "ACCablingUpdates", "AgeingUpdates", "AuxiliaryUpdates", "DCCablingUpdates",
+    "AgeingUpdates", "AuxiliaryUpdates",
     "GeneratorUpdates", "GridLimitUpdates", "HorizonUpdates", "HouseSpec",
     "IamUpdates", "InverterTemperatureUpdates", "NativeEconomicsUpdates",
     "OrientationConvertParams", "P50P90Updates", "PVTableLayout",
@@ -501,11 +502,15 @@ _PROJECTS_MODELS = (
 _SIMULATION_MODELS = (
     "BatchSweepRequest", "EngineeringBlock", "EngineeringChanges",
     "EngineeringRevisionRequest", "EngineeringScenario",
-    "FeasibilityReportConfig", "FeasibilityStudyRequest",
+    "FeasibilityStudyRequest",
 )
 _REPOWER_MODELS = (
-    "AutoResizeSpec", "ComponentSwapSpec", "RepowerEconomicsSpec",
-    "SubarrayComponentOverride", "SubarraySizingOverride",
+    "ACCablingUpdates", "AutoResizeSpec", "ComponentSwapSpec", "DCCablingUpdates",
+    "RepowerEconomicsSpec", "SubarrayComponentOverride", "SubarraySizingOverride",
+)
+_DESIGN_MODELS = (
+    "DesignArchitectureCost", "DesignCandidateOverride", "DesignDimensionsSpec",
+    "DesignOptionsRequest", "DesignSelectorSiteSpec",
 )
 __all__ = sorted(
     {"StrictNum"}
@@ -513,9 +518,10 @@ __all__ = sorted(
     | set(_PROJECTS_MODELS)
     | set(_SIMULATION_MODELS)
     | set(_REPOWER_MODELS)
+    | set(_DESIGN_MODELS)
 )
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(_PROJECTS_MODELS) | set(_SIMULATION_MODELS) | set(_REPOWER_MODELS))
+    return sorted(set(globals()) | set(_PROJECTS_MODELS) | set(_SIMULATION_MODELS) | set(_REPOWER_MODELS) | set(_DESIGN_MODELS))
 def __getattr__(name: str):
     if name in _PROJECTS_MODELS:
         from . import projects
@@ -526,4 +532,7 @@ def __getattr__(name: str):
     if name in _REPOWER_MODELS:
         from . import schemas_repower
         return getattr(schemas_repower, name)
+    if name in _DESIGN_MODELS:
+        from . import schemas_design
+        return getattr(schemas_design, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

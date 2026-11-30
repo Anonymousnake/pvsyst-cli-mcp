@@ -64,6 +64,7 @@ TOOL_GROUPS = {
         "pvsyst_run_engineering_task", "pvsyst_compare_engineering_scenarios",
         "pvsyst_evaluate_economics", "pvsyst_generate_report",
         "pvsyst_export_engineering_delivery", "pvsyst_run_feasibility_study",
+        "pvsyst_compare_design_options",
     ),
     "Expert & Low-Level": (
         "pvsyst_list_variants", "pvsyst_create_project", "pvsyst_update_project_parameters",
@@ -227,6 +228,8 @@ def build_server_instructions(active_tools: Collection[str] | None = None) -> st
         ci_bullets.append("   - Evaluate fixed, TOU, and two-part demand-charge tariffs, battery replacement, sensitivity tornadoes, LCOE, NPV, IRR, and payback via `pvsyst_evaluate_economics`.")
     if _has("pvsyst_run_feasibility_study"):
         ci_bullets.append("   - Run a complete one-shot feasibility study (synthesis -> simulation/reuse -> diagnostics -> TOU/BESS sizing -> economics -> Plotly report) via `pvsyst_run_feasibility_study` (`dry_run=true` first, then `dry_run=false, confirm=true`).")
+    if _has("pvsyst_compare_design_options"):
+        ci_bullets.append("   - Compare greenfield PV architectures (`ground_sheds`, `ground_tracker`, `ground_dome`) on the same site polygon/DXF/area under shared weather, grid AC limit, and budget via `pvsyst_compare_design_options` (`dry_run=true` first, then `dry_run=false, confirm=true`).")
     report_delivery: list[str] = []
     if _has("pvsyst_generate_report"):
         report_delivery.append("Generate interactive Plotly HTML engineering reports (zh/en, with demand shaving, tornado, and BESS heatmap charts) via `pvsyst_generate_report`")

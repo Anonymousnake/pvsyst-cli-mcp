@@ -25,12 +25,12 @@ from pvsyst_auto.workflows.bess_optimize import optimize_bess_sizing
 from pvsyst_auto.workflows.design import simulate_design
 from pvsyst_auto.workflows.optimize import optimize_variant
 from pvsyst_auto.workflows.sourced_design import prepare_sourced_design
-from pvsyst_auto.api.projects import ACCablingUpdates, DCCablingUpdates
 from pvsyst_auto.api.schemas import (
     AgeingLossSpec, BatteryPackDesign, BessSizingParams, BessVerifyConfig,
     BifacialUpdates, ConstantNativeLoad, DailyNativeLoad,
     EconomicsFinancialConfig, EconomicsScenarioInput, EconomicsSensitivityConfig,
     EconomicsTariffConfig, EconomicsTouPeriod, FeasibilityBessSizingConfig, FeasibilityInlineComponent,
+    FeasibilityReportConfig,
     GridAvailabilityProfile, GridStorageDesign, GridStorageUpdates, HouseTaskRequest,
     LossRequest, NativeLoadRequest, P50P90Spec, ReportScenarioInput, SingleDesignRequest, StrictNum,
     SourceDeclarationRequest, SourceTextRequest, SourcedDesignGoals, SourcedHouseTaskRequest,
@@ -40,9 +40,12 @@ from pvsyst_auto.api.context import (
     _maybe_autoload_active_tools, categorized_tool, cli, components, optional_path, result_path,
     simulation_csv_path, variant_store, workspace_path,
 )
+from pvsyst_auto.api.schemas_design import DesignOptionsRequest
 from pvsyst_auto.api.schemas_repower import (
+    ACCablingUpdates,
     AutoResizeSpec,
     ComponentSwapSpec,
+    DCCablingUpdates,
     RepowerEconomicsSpec,
     SubarrayComponentOverride,
     SubarraySizingOverride,
@@ -110,12 +113,6 @@ class BatchSweepRequest(_StrictModel):
     export_hourly: StrictBool = False
     log_level: StrictInt | None = 3
     allow_window_creation: StrictBool | None = None
-class FeasibilityReportConfig(_StrictModel):
-    title: StrictStr | None = None
-    output_name: StrictStr | None = None
-    language: Literal["zh", "en"] = "zh"
-    plotlyjs: Literal["cdn", "embed"] = "cdn"
-    overwrite: StrictBool = False
 class FeasibilityStudyRequest(_StrictModel):
     """One-shot end-to-end PV & PV+BESS feasibility study request."""
     study_name: Annotated[StrictStr, Field(min_length=1, max_length=100)]
@@ -569,6 +566,27 @@ def pvsyst_run_feasibility_study(
     report generation. Defaults to dry_run=true; requires dry_run=false and confirm=true to write."""
     from pvsyst_auto.workflows.optimize import run_feasibility_study
     return run_feasibility_study(
+        cli(),
+        variant_store(),
+        spec=spec.model_dump(exclude_none=True),
+        dry_run=dry_run,
+        confirm=confirm,
+    )
+
+
+@categorized_tool()
+def pvsyst_compare_design_options(
+        spec: DesignOptionsRequest,
+        dry_run: StrictBool = True,
+        confirm: StrictBool = False) -> dict:
+    """Greenfield multi-architecture design selector: packs site geometry (polygon, DXF,
+    dimensions, or area) across fixed ground sheds, single-axis tracker, and east-west dome
+    layouts under shared weather, grid AC capacity, and budget constraints (<= 12 candidates),
+    simulates surviving designs, ranks LCOE/NPV/IRR/yield with architecture-specific CAPEX/OPEX,
+    and optionally renders a Plotly HTML report. Defaults to dry_run=true; requires dry_run=false
+    and confirm=true to write."""
+    from pvsyst_auto.workflows.design_selector import compare_design_options
+    return compare_design_options(
         cli(),
         variant_store(),
         spec=spec.model_dump(exclude_none=True),

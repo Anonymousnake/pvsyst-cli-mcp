@@ -1,0 +1,141 @@
+"""Strict wire request models for greenfield multi-architecture design selection."""
+from __future__ import annotations
+
+from typing import Annotated, Literal
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr, model_validator
+
+from pvsyst_auto.api.schemas import (
+    AutoSizingOptions,
+    EquipmentRequest,
+    LossRequest,
+    TerrainSpec,
+    TransformersConfig,
+    WeatherRequest,
+)
+from pvsyst_auto.api.schemas_economics import (
+    EconomicsFinancialConfig,
+    EconomicsTariffConfig,
+    FeasibilityReportConfig,
+)
+from pvsyst_auto.api.schemas_scene import BifacialUpdates, ObstacleSpec
+
+StrictNum = StrictInt | StrictFloat
+_STRICT_CONFIG = ConfigDict(extra="forbid", allow_inf_nan=False)
+ArchitectureType = Literal["ground_sheds", "ground_tracker", "ground_dome"]
+RankMetricType = Literal["npv", "irr", "lcoe", "annual_yield_kwh", "specific_yield", "simple_payback_years"]
+
+
+class _StrictModel(BaseModel):
+    model_config = _STRICT_CONFIG
+
+
+class DesignDimensionsSpec(_StrictModel):
+    """Rectangular parcel dimensions in meters."""
+
+    length_m: Annotated[StrictNum, Field(gt=5.0, le=50000.0)]
+    width_m: Annotated[StrictNum, Field(gt=5.0, le=50000.0)]
+
+
+class DesignSelectorSiteSpec(_StrictModel):
+    """Site geometry input: exactly one of site_polygon, dxf_name, site_dimensions_m, or site_area_m2."""
+
+    site_polygon: Annotated[list[list[StrictNum]], Field(min_length=3, max_length=64)] | None = None
+    dxf_name: StrictStr | None = None
+    dxf_layers: dict[StrictStr, StrictStr | list[StrictStr]] | None = None
+    dxf_unit_scale: Annotated[StrictNum, Field(gt=0.0, le=10000.0)] | None = None
+    site_dimensions_m: DesignDimensionsSpec | None = None
+    site_area_m2: Annotated[StrictNum, Field(gt=25.0, le=1_000_000_000.0)] | None = None
+    setback_m: Annotated[StrictNum, Field(ge=0.0, le=500.0)] = 2.0
+    exclusion_zones: Annotated[
+        list[Annotated[list[list[StrictNum]], Field(min_length=3, max_length=64)]],
+        Field(max_length=128),
+    ] | None = None
+    obstacles: Annotated[list[ObstacleSpec], Field(min_length=1, max_length=64)] | None = None
+    terrain: TerrainSpec | None = None
+    base_slope_deg: Annotated[StrictNum, Field(ge=-45.0, le=45.0)] = 0.0
+    latitude_deg: Annotated[StrictNum, Field(ge=-85.0, le=85.0)] | None = None
+
+    @model_validator(mode="after")
+    def _require_one_site_source(self):
+        provided = [
+            name
+            for name in ("site_polygon", "dxf_name", "site_dimensions_m", "site_area_m2")
+            if getattr(self, name) is not None
+        ]
+        if len(provided) != 1:
+            raise ValueError(
+                "site requires exactly one of: site_polygon, dxf_name, site_dimensions_m, or site_area_m2 "
+                f"(got {provided or 'none'})"
+            )
+        if self.dxf_name is None and (self.dxf_layers is not None or self.dxf_unit_scale is not None):
+            raise ValueError("dxf_layers and dxf_unit_scale require site.dxf_name")
+        return self
+
+
+class DesignArchitectureCost(_StrictModel):
+    """Architecture-specific CAPEX and OPEX unit assumptions for fair apples-to-apples comparison."""
+
+    capex_per_kw_dc: Annotated[StrictNum, Field(gt=0.0)]
+    opex_per_kw_year: Annotated[StrictNum, Field(ge=0.0)] = 0.0
+    opex_pct_capex: Annotated[StrictNum, Field(ge=0.0, le=50.0)] = 0.0
+    fixed_capex: Annotated[StrictNum, Field(ge=0.0)] = 0.0
+
+
+class DesignCandidateOverride(_StrictModel):
+    """Explicit candidate layout preset when overriding default architecture sweep."""
+
+    label: Annotated[StrictStr, Field(min_length=1, max_length=64)]
+    architecture: ArchitectureType
+    tilt_deg: Annotated[StrictNum, Field(ge=0.0, le=85.0)] | None = None
+    azimuth_deg: Annotated[StrictNum, Field(ge=-180.0, le=180.0)] | None = None
+    gcr: Annotated[StrictNum, Field(gt=0.1, lt=0.95)] | None = None
+    pitch_m: Annotated[StrictNum, Field(gt=0.5, le=100.0)] | None = None
+    module_rows: Annotated[StrictInt, Field(ge=1, le=20)] | None = None
+    module_orientation: Literal["portrait", "landscape"] | None = None
+    backtracking: StrictBool | None = None
+    top_spacing_m: Annotated[StrictNum, Field(ge=0.0, le=5.0)] | None = None
+    max_table_columns: Annotated[StrictInt, Field(ge=1, le=500)] | None = None
+
+
+class DesignOptionsRequest(_StrictModel):
+    """Multi-architecture greenfield design selector bounded to <= 12 candidates under shared weather & constraints."""
+
+    project_prefix: Annotated[StrictStr, Field(min_length=1, max_length=48)]
+    year: Annotated[StrictInt, Field(ge=1969, le=2068)]
+    site: DesignSelectorSiteSpec
+    module: EquipmentRequest
+    inverter: EquipmentRequest
+    weather: WeatherRequest
+    architectures: Annotated[list[ArchitectureType], Field(min_length=1, max_length=3)] = [
+        "ground_sheds",
+        "ground_tracker",
+        "ground_dome",
+    ]
+    include_density_variants: StrictBool = True
+    custom_candidates: Annotated[list[DesignCandidateOverride], Field(min_length=1, max_length=12)] | None = None
+    grid_ac_limit_kw: Annotated[StrictNum, Field(gt=0.0)] | None = None
+    max_budget: Annotated[StrictNum, Field(gt=0.0)] | None = None
+    overflow_policy: Literal["cap", "reject"] = "cap"
+    architecture_costs: dict[ArchitectureType, DesignArchitectureCost] | None = None
+    financial: EconomicsFinancialConfig
+    tariff: EconomicsTariffConfig
+    rank_by: RankMetricType = "npv"
+    bifacial: BifacialUpdates | None = None
+    transformers: TransformersConfig | None = None
+    losses: LossRequest | None = None
+    auto_sizing: AutoSizingOptions | None = None
+    report: FeasibilityReportConfig | None = None
+    report_language: Literal["en", "zh"] = "en"
+    allow_window_creation: StrictBool | None = None
+
+    @model_validator(mode="after")
+    def _validate_candidates_and_costs(self):
+        if len(set(self.architectures)) != len(self.architectures):
+            raise ValueError("architectures list must not contain duplicate entries")
+        if self.custom_candidates is not None:
+            labels = [c.label.strip().casefold() for c in self.custom_candidates]
+            if len(set(labels)) != len(labels):
+                raise ValueError("custom_candidates labels must be unique")
+        if any(ch in self.project_prefix for ch in "\\/:*?\"<>| "):
+            raise ValueError("project_prefix must be a clean filename stem without spaces or path characters")
+        return self
