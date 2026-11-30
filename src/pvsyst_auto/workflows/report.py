@@ -490,15 +490,19 @@ def generate_report(
     sweep_csv = batch_summary_csv or ageing_batch_csv
     fig_batch = _build_batch_sweep_figure(parse_batch_results(_resolve_batch_csv(workspace, sweep_csv), columns=None),
                                           palette=palette, opt_label=t["batch_opt_label"]) if sweep_csv else None
+    def _sc_yield(sc: dict[str, Any]) -> float:
+        e_row = econ_by_label.get(sc["label"])
+        return float(e_row["year1_energy_kwh"]) if e_row is not None else round(float(sc["stats"]["annual_e_grid_kwh"]), 2)
+
     if rank_by == "annual_yield_kwh":
-        best_label = max(parsed_scenarios, key=lambda sc: sc["stats"]["annual_e_grid_kwh"])["label"]
+        best_label = max(parsed_scenarios, key=_sc_yield)["label"]
     elif rank_by == "specific_yield":
         best_label = max(
             parsed_scenarios,
-            key=lambda sc: (sc["stats"]["annual_e_grid_kwh"] / sc["installed_dc_kw"]) if sc.get("installed_dc_kw") else 0.0,
+            key=lambda sc: (_sc_yield(sc) / sc["installed_dc_kw"]) if sc.get("installed_dc_kw") else 0.0,
         )["label"]
     else:
-        best_label = econ_result["best_scenario"] if econ_result is not None else max(parsed_scenarios, key=lambda sc: sc["stats"]["annual_e_grid_kwh"])["label"]
+        best_label = econ_result["best_scenario"] if econ_result is not None else max(parsed_scenarios, key=_sc_yield)["label"]
     primary = next((sc for sc in parsed_scenarios if sc["label"] == best_label), parsed_scenarios[0])
     primary_suffix = f" ({primary['label']})" if len(parsed_scenarios) > 1 else ""
     resolved_layout, eff_include_3d, layout_suffix = resolve_report_layout(

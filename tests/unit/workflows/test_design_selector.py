@@ -544,6 +544,15 @@ class DesignSelectorTests(unittest.TestCase):
             self.assertLess(time.perf_counter() - t0, 1.0)
             self.assertTrue(r64)
 
+            import math
+            poly16 = lambda cx, cy, r: [[cx + r * math.cos(2 * math.pi * k / 16), cy + r * math.sin(2 * math.pi * k / 16)] for k in range(16)]
+            ex128 = [poly16(20 + i * 50, 20 + j * 50, 5.0) for i in range(16) for j in range(8)]
+            t1 = time.perf_counter()
+            r128 = usable_rects_for_parcel([[0, 0], [900, 0], [900, 500], [0, 500]], setback_m=2.0, exclusions=ex128, is_rect=True, bbox_w=900.0, bbox_d=500.0)
+            self.assertLess(time.perf_counter() - t1, 1.0)
+            self.assertTrue(r128)
+            self.assertTrue(usable_rects_for_parcel([[0, 0], [60, 0], [60, 20], [20, 20], [20, 60], [0, 60]], setback_m=0.0, exclusions=None, is_rect=False, bbox_w=60.0, bbox_d=60.0))
+
             # 9) Tied annual_yield_kwh in generate_report keeps First scenario at #1 even when Second has better NPV
             csv1 = (ws / "Results" / "LcoeRank_01_Sheds_Standard_annual_2024.csv")
             write_utf8_crlf(ws / "Results" / "TieA.csv", csv1.read_text(encoding="utf-8-sig"))

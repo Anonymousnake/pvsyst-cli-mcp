@@ -180,13 +180,15 @@ def _validate_financial(financial: dict | None) -> dict:
     life = _int_range(raw.get("project_life_years", 25), "financial.project_life_years", 1, 50)
     bat_rep_year = raw.get("battery_replacement_year")
     if bat_rep_year is not None: bat_rep_year = _int_range(bat_rep_year, "financial.battery_replacement_year", 1, life)
+    cap_per_kw_dc = _opt_fin(raw, "capex_per_kw_dc", "financial.capex_per_kw_dc", minimum=0.0)
+    cap_per_kw = cap_per_kw_dc if cap_per_kw_dc is not None else _opt_fin(raw, "capex_per_kw", "financial.capex_per_kw", minimum=0.0)
     return {"currency": currency, "project_life_years": life,
         "discount_rate_pct": _finite(raw.get("discount_rate_pct", 6.0), "financial.discount_rate_pct", minimum=0.0, maximum=50.0),
         "first_year_degradation_pct": _finite(raw.get("first_year_degradation_pct", 1.0), "financial.first_year_degradation_pct", minimum=0.0, maximum=25.0),
         "annual_degradation_pct": _finite(raw.get("annual_degradation_pct", 0.4), "financial.annual_degradation_pct", minimum=0.0, maximum=10.0),
         "opex_escalation_pct": _finite(raw.get("opex_escalation_pct", 2.0), "financial.opex_escalation_pct", minimum=-10.0, maximum=20.0),
         "tariff_escalation_pct": _finite(raw.get("tariff_escalation_pct", 0.0), "financial.tariff_escalation_pct", minimum=-10.0, maximum=20.0),
-        "capex_per_kw": _opt_fin(raw, "capex_per_kw", "financial.capex_per_kw", minimum=0.0),
+        "capex_per_kw": cap_per_kw,
         "battery_capex_per_kwh": _opt_fin(raw, "battery_capex_per_kwh", "financial.battery_capex_per_kwh", minimum=0.0),
         "fixed_capex": _finite(raw.get("fixed_capex", 0.0), "financial.fixed_capex", minimum=0.0),
         "opex_per_kw_year": _finite(raw.get("opex_per_kw_year", 0.0), "financial.opex_per_kw_year", minimum=0.0),

@@ -162,6 +162,7 @@ def _pack_candidate(
             "layout": layout, "site_modules": site_modules, "face_mult": 2,
             "tilt_deg": tilt, "azimuth_deg": azim, "pitch_m": pitch, "top_spacing_m": gap,
             "table_depth_m": footprint, "cell_w_m": cell_w, "table_pitch_m": larg_shed,
+            "larg_shed_m": larg_shed, "pan_mw": pan_mw, "pan_ml": pan_ml,
             "module_rows": rows, "module_orientation": orient, "gcr_effective": round(layout.get("gcr", gcr), 4),
         }
 
@@ -179,6 +180,7 @@ def _pack_candidate(
             "layout": layout, "site_modules": int(layout["total_modules"]), "face_mult": 1,
             "tilt_deg": None, "azimuth_deg": axis_az, "pitch_m": pitch, "backtracking": bt,
             "table_depth_m": larg_shed, "cell_w_m": cell_w,
+            "larg_shed_m": larg_shed, "pan_mw": pan_mw, "pan_ml": pan_ml,
             "module_rows": rows, "module_orientation": orient, "gcr_effective": round(layout.get("gcr", gcr), 4),
         }
 
@@ -197,6 +199,7 @@ def _pack_candidate(
         "layout": layout, "site_modules": int(layout["total_modules"]), "face_mult": 1,
         "tilt_deg": tilt, "azimuth_deg": azim, "pitch_m": pitch,
         "table_depth_m": proj_d, "cell_w_m": cell_w,
+        "larg_shed_m": larg_shed, "pan_mw": pan_mw, "pan_ml": pan_ml,
         "module_rows": rows, "module_orientation": orient, "gcr_effective": round(layout.get("gcr", gcr), 4),
     }
 
@@ -290,6 +293,10 @@ def _build_ground_layout_spec(
         site_ctx["is_rectangle"] and not site_ctx["exclusion_zones"] and abs(ox_p) < 1e-6 and abs(oy_p) < 1e-6
     )
     usable_rects = site_ctx["usable_rects"] or []
+    slope_shift = 0.0
+    if arch != "ground_tracker" and site_ctx["base_slope_deg"] != 0.0:
+        tilt_rad = math.radians(float(pack.get("tilt_deg") or 0.0))
+        slope_shift = abs(float(pack["larg_shed_m"]) * math.sin(tilt_rad) * math.sin(math.radians(site_ctx["base_slope_deg"])))
     for x0, y0, x1, y1 in usable_rects:
         rw, rd = x1 - x0, y1 - y0
         row_along_x = (
@@ -300,7 +307,7 @@ def _build_ground_layout_spec(
         usable_row_span, usable_col_span = (rw, rd) if row_along_x else (rd, rw)
         factored = _factor_regular_3d_grid(
             per_face, preferred_rows=pack["module_rows"], preferred_cols=pref_cols, max_sheds=max(1, len(tables)),
-            usable_row_span_m=usable_row_span, usable_col_span_m=usable_col_span,
+            usable_row_span_m=usable_row_span, usable_col_span_m=max(0.0, usable_col_span - slope_shift),
             pitch_m=pack["pitch_m"], table_depth_m=pack["table_depth_m"], cell_w_m=pack["cell_w_m"],
             max_cols=eff_max_cols, tracker_series=int(n_mod_serie) if (arch == "ground_tracker" and n_mod_serie) else None,
         )
@@ -308,29 +315,46 @@ def _build_ground_layout_spec(
             continue
         sheds, rows, cols = factored
         req_row_span = (sheds - 1) * pack["pitch_m"] + pack["table_depth_m"]
-        req_col_span = cols * pack["cell_w_m"] + max(0, cols - 1) * 0.02
+        req_col_span = cols * pack["cell_w_m"] + max(0, cols - 1) * 0.02 + slope_shift
         span_x, span_y = (req_row_span, req_col_span) if row_along_x else (req_col_span, req_row_span)
-        axis_aligned_az = (abs(math.cos(az_rad)) < 1e-6 or abs(math.sin(az_rad)) < 1e-6)
-        if not origin_zero_rect and axis_aligned_az:
-            # Bind world sub-polygon cleanly at [x0, y0] so native 3D tables stay strictly inside offset/L-shaped/DXF parcel
-            sub_poly = [
-                [round(x0, 6), round(y0, 6)],
-                [round(x0 + span_x + 1e-3, 6), round(y0, 6)],
-                [round(x0 + span_x + 1e-3, 6), round(y0 + span_y + 1e-3, 6)],
-                [round(x0, 6), round(y0 + span_y + 1e-3, 6)],
-            ]
+        if span_x > rw + 1e-6 or span_y > rd + 1e-6:
+            continue
+        if not origin_zero_rect:
+            sub_x1 = min(x1, x0 + span_x)
+            sub_y1 = min(y1, y0 + span_y)
+            sub_poly = [[x0, y0], [sub_x1, y0], [sub_x1, sub_y1], [x0, sub_y1]]
+            if arch == "ground_tracker":
+                chk = plan_tracker_polygon_layout(
+                    sub_poly, axis_azimuth_deg=az_deg, pitch_ew_m=pack["pitch_m"],
+                    module_width_m=pack["pan_mw"], module_length_m=pack["pan_ml"],
+                    module_rows=rows, module_orientation=pack["module_orientation"],
+                    setback_m=0.0, max_table_columns=cols, n_mod_serie=n_mod_serie,
+                    exclusion_zones=site_ctx["exclusion_zones"],
+                )
+            else:
+                chk = plan_ground_polygon_layout(
+                    sub_poly, tilt_deg=float(pack["tilt_deg"]), azimuth_deg=az_deg, pitch_m=pack["pitch_m"],
+                    module_width_m=pack["pan_mw"], module_length_m=pack["pan_ml"],
+                    module_rows=rows, module_orientation=pack["module_orientation"],
+                    setback_m=0.0, max_table_columns=cols, base_slope_deg=site_ctx["base_slope_deg"],
+                    proj_depth_override_m=pack["table_depth_m"] if arch == "ground_dome" else None,
+                    exclusion_zones=site_ctx["exclusion_zones"],
+                )
+            if int(chk["total_modules"]) != per_face:
+                continue
             base["model_mode"] = "3d"
             base["site_polygon"] = sub_poly
             base["setback_m"] = 0.0
             base["module_rows"] = rows
             base["max_table_columns"] = cols
+            if site_ctx["exclusion_zones"] is not None:
+                base["exclusion_zones"] = site_ctx["exclusion_zones"]
             return base
-        if origin_zero_rect:
-            base["model_mode"] = "3d"
-            base["shed_count"] = sheds
-            base["module_rows"] = rows
-            base["module_columns"] = cols
-            return base
+        base["model_mode"] = "3d"
+        base["shed_count"] = sheds
+        base["module_rows"] = rows
+        base["module_columns"] = cols
+        return base
 
     # 3) For ground_sheds / ground_tracker, unlimited mode stays valid without overflowing polygon bounds
     if arch != "ground_dome":
@@ -341,32 +365,39 @@ def _build_ground_layout_spec(
 
     # 4) ground_dome always requires 3D; allow 1-row table only when anchored cleanly inside a usable sub-rectangle
     if 1 <= per_face <= eff_max_cols:
-        req_col_span = per_face * pack["cell_w_m"] + max(0, per_face - 1) * 0.02
+        req_col_span = per_face * pack["cell_w_m"] + max(0, per_face - 1) * 0.02 + slope_shift
         row_along_x = abs(math.sin(az_rad)) >= abs(math.cos(az_rad))
         for x0, y0, x1, y1 in usable_rects:
             rw, rd = x1 - x0, y1 - y0
             usable_row_span, usable_col_span = (rw, rd) if row_along_x else (rd, rw)
             if pack["table_depth_m"] <= usable_row_span + 1e-6 and req_col_span <= usable_col_span + 1e-6:
-                axis_aligned_az = (abs(math.cos(az_rad)) < 1e-6 or abs(math.sin(az_rad)) < 1e-6)
-                if not origin_zero_rect and axis_aligned_az:
-                    span_x, span_y = (pack["table_depth_m"], req_col_span) if row_along_x else (req_col_span, pack["table_depth_m"])
+                span_x, span_y = (pack["table_depth_m"], req_col_span) if row_along_x else (req_col_span, pack["table_depth_m"])
+                if not origin_zero_rect:
+                    sub_x1, sub_y1 = min(x1, x0 + span_x), min(y1, y0 + span_y)
+                    sub_poly = [[x0, y0], [sub_x1, y0], [sub_x1, sub_y1], [x0, sub_y1]]
+                    chk = plan_ground_polygon_layout(
+                        sub_poly, tilt_deg=float(pack["tilt_deg"]), azimuth_deg=az_deg, pitch_m=pack["pitch_m"],
+                        module_width_m=pack["pan_mw"], module_length_m=pack["pan_ml"],
+                        module_rows=1, module_orientation=pack["module_orientation"],
+                        setback_m=0.0, max_table_columns=per_face, base_slope_deg=site_ctx["base_slope_deg"],
+                        proj_depth_override_m=pack["table_depth_m"],
+                        exclusion_zones=site_ctx["exclusion_zones"],
+                    )
+                    if int(chk["total_modules"]) != per_face:
+                        continue
                     base["model_mode"] = "3d"
-                    base["site_polygon"] = [
-                        [round(x0, 6), round(y0, 6)],
-                        [round(x0 + span_x + 1e-3, 6), round(y0, 6)],
-                        [round(x0 + span_x + 1e-3, 6), round(y0 + span_y + 1e-3, 6)],
-                        [round(x0, 6), round(y0 + span_y + 1e-3, 6)],
-                    ]
+                    base["site_polygon"] = sub_poly
                     base["setback_m"] = 0.0
                     base["module_rows"] = 1
                     base["max_table_columns"] = per_face
+                    if site_ctx["exclusion_zones"] is not None:
+                        base["exclusion_zones"] = site_ctx["exclusion_zones"]
                     return base
-                if origin_zero_rect:
-                    base["model_mode"] = "3d"
-                    base["shed_count"] = 1
-                    base["module_rows"] = 1
-                    base["module_columns"] = per_face
-                    return base
+                base["model_mode"] = "3d"
+                base["shed_count"] = 1
+                base["module_rows"] = 1
+                base["module_columns"] = per_face
+                return base
     raise ValueError(f"Downsized dome array ({electrical_modules} modules) cannot fit cleanly into usable 3D parcel bounds")
 
 

@@ -849,7 +849,8 @@ class RepowerWorkflowTests(unittest.TestCase):
         )
         self.assertEqual(temp_ok["status"], "ready", temp_ok)
 
-        # 7) financial.capex_per_kw_dc accepted on wire schema & takes precedence over top-level capex_per_kw_dc
+        # 7) financial.capex_per_kw_dc accepted on wire schema, standalone evaluate_economics, & takes precedence over top-level
+        from pvsyst_auto.engineering.economics import evaluate_economics
         from pvsyst_auto.workflows.repower_baseline import resolve_revised_capex
         req_capex = EngineeringRevisionRequest.model_validate({
             "source_project": "VoltCheck.PRJ", "source_variant": "VC0",
@@ -867,6 +868,13 @@ class RepowerWorkflowTests(unittest.TestCase):
             ),
             100000.0,
         )
+        standalone_econ = evaluate_economics(
+            workspace=None,
+            scenarios=[{"label": "A", "installed_dc_kw": 100.0, "annual_yield_kwh": 150000.0}],
+            financial={"currency": "USD", "project_life_years": 25, "discount_rate_pct": 6.0, "capex_per_kw_dc": 1000.0},
+            tariff={"mode": "feed_in", "feed_in_tariff": 0.1},
+        )
+        self.assertEqual(standalone_econ["scenarios"][0]["financials"]["capex_total"], 100000.0)
 
 
 if __name__ == "__main__":

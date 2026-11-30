@@ -361,7 +361,25 @@ def _plan_repower(
             eff_cap_mods = max_mods_limit
             eff_target_dc = sub_target_dc
             sized = None
-            for _step in range(8):
+            fixed_used_2: dict[int, float] = {}
+            for o_sub in subarrays:
+                o_sid = o_sub["id"]
+                if o_sid in target_ids and o_sid not in sizing_ovr:
+                    continue
+                o_area = comp_targets[o_sid]["pan_meta"].get("area_m2")
+                if not o_area:
+                    continue
+                tot_a = src_mods_by_sub[o_sid] * float(o_area)
+                o_oid = int(o_sub["values"]["NoOrientation"])
+                o_oid2 = int(o_sub["values"]["NoOrientation2"]) if o_sub["values"].get("NoOrientation2") else None
+                if o_oid2 is not None:
+                    os1 = int(o_sub["values"].get("NStrOrient1") or max(1, int(o_sub["values"]["NStringCh"]) // 2))
+                    of1 = os1 / max(1, int(o_sub["values"]["NStringCh"]))
+                    fixed_used_2[o_oid] = fixed_used_2.get(o_oid, 0.0) + tot_a * of1
+                    fixed_used_2[o_oid2] = fixed_used_2.get(o_oid2, 0.0) + tot_a * (1.0 - of1)
+                else:
+                    fixed_used_2[o_oid] = fixed_used_2.get(o_oid, 0.0) + tot_a
+            for _step in range(16):
                 sized_cand = _run_suggest_sizing_with_fallback(
                     store, pan_name=comp["target_pan"], ond_name=comp["target_ond"],
                     target_dc_kw=eff_target_dc, auto_cfg=auto_cfg, allow_asymmetric=can_split_asym, max_modules=eff_cap_mods,
@@ -372,18 +390,20 @@ def _plan_repower(
                     break
                 c_series, c_strings = int(rec_c["series_modules"]), int(rec_c["string_count"])
                 c_oid2 = int(vals["NoOrientation2"])
-                a1_lim = scene_info["collector_area_by_orient_m2"].get(oid, 0.0) * (float(src_dc_by_sub[sid]) / max(1e-6, dc_by_orient.get(oid, float(src_dc_by_sub[sid]))))
-                a2_lim = scene_info["collector_area_by_orient_m2"].get(c_oid2, 0.0)
+                a1_lim = max(0.0, scene_info["collector_area_by_orient_m2"].get(oid, 0.0) - fixed_used_2.get(oid, 0.0))
+                a2_lim = max(0.0, scene_info["collector_area_by_orient_m2"].get(c_oid2, 0.0) - fixed_used_2.get(c_oid2, 0.0))
                 if a1_lim <= 0 or a2_lim <= 0 or c_strings < 2:
                     sized = sized_cand
                     break
                 c_old_o1 = int(vals.get("NStrOrient1") or max(1, old_strings // 2))
                 c_n1 = max(1, min(c_strings - 1, round(c_strings * (c_old_o1 / max(2, old_strings))))) if c_strings != old_strings else int(vals.get("NStrOrient1") or c_strings)
+                f1, f2 = max(1e-6, c_n1 / c_strings), max(1e-6, (c_strings - c_n1) / c_strings)
                 c_area = c_series * c_strings * float(mod_area)
-                if (c_area * (c_n1 / c_strings) <= a1_lim * 1.005) and (c_area * ((c_strings - c_n1) / c_strings) <= a2_lim * 1.005):
+                if (c_area * f1 <= a1_lim * 1.005) and (c_area * f2 <= a2_lim * 1.005):
                     sized = sized_cand
                     break
-                eff_cap_mods = max(1, (c_series * c_strings) - c_series)
+                face_cap = math.floor(min((a1_lim * 1.005) / (f1 * float(mod_area)), (a2_lim * 1.005) / (f2 * float(mod_area))))
+                eff_cap_mods = max(1, min((c_series * c_strings) - c_series, face_cap))
                 eff_target_dc = eff_cap_mods * (float(mod_w) / 1000.0)
             if sized is None:
                 sized = _run_suggest_sizing_with_fallback(
