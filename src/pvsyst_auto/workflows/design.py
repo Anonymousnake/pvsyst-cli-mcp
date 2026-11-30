@@ -482,7 +482,8 @@ def _native_preflight(cli, mode, *, prepare_only=False, allow_window_creation=No
         state["license"] = licence
         if not prepare_only and licence.get("status") == "TRIAL" and licence.get("remaining_executions") == 0:
             raise ValueError("PVsystCLI reports no remaining trial executions")
-    except (ValueError, OSError, PVsystError, subprocess.TimeoutExpired) as exc: return None, cli._redact(str(exc))
+    except (ValueError, OSError, PVsystError, subprocess.TimeoutExpired) as exc:
+        return state or None, cli._redact(str(exc))
     return state, None
 def _identity(selected):
     pan, ond = selected["PAN"], selected["OND"]
@@ -559,12 +560,13 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
         result["issues"] = issues
         return _stop(result, "outputs")
     native, error = _native_preflight(cli, mode, prepare_only=prepare_only, allow_window_creation=allow_window_creation)
+    if isinstance(native, dict):
+        result["preview"]["native"] = native
+        if native.get("profile_warning"):
+            result["warnings"].append(native["profile_warning"])
     if error is not None:
         _issue(result, "native_preflight", error)
         return _stop(result, "native_preflight")
-    result["preview"]["native"] = native
-    if isinstance(native, dict) and native.get("profile_warning"):
-        result["warnings"].append(native["profile_warning"])
     result["warnings"].append("Native capability and licence were checked read-only before any weather request; the measured design itself stays a declared-envelope plan")
     def discover(flat_capacity, project="", member=""):
         return discover_design_inputs(store, pan_name=module.get("file_name") or "", ond_name=inverter.get("file_name") or "",
