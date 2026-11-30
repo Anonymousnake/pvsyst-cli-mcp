@@ -414,3 +414,37 @@ def build_baseline_comparison(
             },
         }
     return comp
+
+
+def compute_fixed_orient_area(
+    subarrays: list[dict], comp_targets: dict[int, dict], target_ids: set[int], sizing_ovr: dict[int, dict],
+) -> dict[int, float]:
+    """Sum collector area occupied per orientation by unchanged or explicitly sized subarrays."""
+    fixed_used: dict[int, float] = {}
+    for o_sub in subarrays:
+        o_sid = o_sub["id"]
+        if o_sid in target_ids and o_sid not in sizing_ovr:
+            continue
+        o_area = comp_targets[o_sid]["pan_meta"].get("area_m2")
+        if not o_area:
+            continue
+        o_old_ser = int(o_sub["values"]["NModSerie"])
+        o_old_str = int(o_sub["values"]["NStringCh"])
+        if o_sid in sizing_ovr:
+            ovr_o = sizing_ovr[o_sid]
+            eff_ser = int(ovr_o.get("n_mod_serie") or o_old_ser)
+            eff_str = int(ovr_o.get("n_string_ch") or o_old_str)
+        else:
+            eff_ser, eff_str = o_old_ser, o_old_str
+        tot_a = eff_ser * eff_str * float(o_area)
+        o_oid = int(o_sub["values"]["NoOrientation"])
+        o_oid2 = int(o_sub["values"]["NoOrientation2"]) if o_sub["values"].get("NoOrientation2") else None
+        if o_oid2 is not None:
+            os1 = int(o_sub["values"].get("NStrOrient1") or max(1, o_old_str // 2))
+            eff_s1 = max(1, min(eff_str - 1, round(eff_str * (os1 / max(2, o_old_str))))) if (eff_str != o_old_str and eff_str >= 2) else os1
+            of1 = eff_s1 / max(1, eff_str)
+            fixed_used[o_oid] = fixed_used.get(o_oid, 0.0) + tot_a * of1
+            fixed_used[o_oid2] = fixed_used.get(o_oid2, 0.0) + tot_a * (1.0 - of1)
+        else:
+            fixed_used[o_oid] = fixed_used.get(o_oid, 0.0) + tot_a
+    return fixed_used

@@ -407,8 +407,13 @@ def usable_rects_for_parcel(
     for ex in excl_pts:
         exs_q = [q[0] for q in ex]
         eys_q = [q[1] for q in ex]
-        raw_xs.update((min(exs_q), max(exs_q)))
-        raw_ys.update((min(eys_q), max(eys_q)))
+        is_ex_r = len(ex) == 4 and len({round(x, 6) for x in exs_q}) == 2 and len({round(y, 6) for y in eys_q}) == 2
+        if not is_ex_r and len(excl_pts) <= 32:
+            raw_xs.update(exs_q)
+            raw_ys.update(eys_q)
+        else:
+            raw_xs.update((min(exs_q), max(exs_q)))
+            raw_ys.update((min(eys_q), max(eys_q)))
     cxs = sorted({round(v, 6) for v in raw_xs if min_px <= v <= max_px})
     cys = sorted({round(v, 6) for v in raw_ys if min_py <= v <= max_py})
     nx, ny = len(cxs) - 1, len(cys) - 1
@@ -462,7 +467,8 @@ def usable_rects_for_parcel(
             for j in range(jlo, jhi + 1):
                 if not ok[i][j] or cys[j + 1] <= ex_y0 + 1e-6 or cys[j] >= ex_y1 - 1e-6:
                     continue
-                ok[i][j] = False
+                if is_ex_rect or len(excl_pts) > 32 or rect_overlaps_polygon(cxs[i], cxs[i + 1], cys[j], cys[j + 1], ex, tol=1e-7):
+                    ok[i][j] = False
 
     # O(nx * ny) maximal histogram sweep
     heights = [0] * nx

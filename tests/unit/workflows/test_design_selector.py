@@ -553,6 +553,22 @@ class DesignSelectorTests(unittest.TestCase):
             self.assertTrue(r128)
             self.assertTrue(usable_rects_for_parcel([[0, 0], [60, 0], [60, 20], [20, 20], [20, 60], [0, 60]], setback_m=0.0, exclusions=None, is_rect=False, bbox_w=60.0, bbox_d=60.0))
 
+            # Concave L-shaped exclusion still leaves clear 26x26 buildable wing & rotated 45-deg sheds fall back cleanly
+            l_excl = usable_rects_for_parcel(
+                [[0, 0], [100, 0], [100, 100], [0, 100]], setback_m=2.0,
+                exclusions=[[[20, 20], [70, 20], [70, 40], [40, 40], [40, 70], [20, 70]]],
+                is_rect=True, bbox_w=100.0, bbox_d=100.0,
+            )
+            self.assertTrue(any((x1 - x0) >= 26.0 and (y1 - y0) >= 26.0 for x0, y0, x1, y1 in l_excl))
+            rot45 = compare_design_options(
+                cli, store, dry_run=True, confirm=False,
+                spec=_base_spec(
+                    site={"site_polygon": [[100, 100], [220, 100], [220, 180], [100, 180]], "setback_m": 2.0},
+                    custom_candidates=[{"label": "Rot45", "architecture": "ground_sheds", "azimuth_deg": 45.0}],
+                ),
+            )
+            self.assertEqual(rot45["status"], "ready", rot45)
+
             # 9) Tied annual_yield_kwh in generate_report keeps First scenario at #1 even when Second has better NPV
             csv1 = (ws / "Results" / "LcoeRank_01_Sheds_Standard_annual_2024.csv")
             write_utf8_crlf(ws / "Results" / "TieA.csv", csv1.read_text(encoding="utf-8-sig"))

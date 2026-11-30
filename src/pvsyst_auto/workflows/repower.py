@@ -41,6 +41,7 @@ from pvsyst_auto.workflows.repower_baseline import (
     _walk_nodes,
     build_baseline_comparison,
     check_baseline_csv_binding,
+    compute_fixed_orient_area,
     inspect_scene_limits,
     preflight_repower_economics,
 )
@@ -361,24 +362,7 @@ def _plan_repower(
             eff_cap_mods = max_mods_limit
             eff_target_dc = sub_target_dc
             sized = None
-            fixed_used_2: dict[int, float] = {}
-            for o_sub in subarrays:
-                o_sid = o_sub["id"]
-                if o_sid in target_ids and o_sid not in sizing_ovr:
-                    continue
-                o_area = comp_targets[o_sid]["pan_meta"].get("area_m2")
-                if not o_area:
-                    continue
-                tot_a = src_mods_by_sub[o_sid] * float(o_area)
-                o_oid = int(o_sub["values"]["NoOrientation"])
-                o_oid2 = int(o_sub["values"]["NoOrientation2"]) if o_sub["values"].get("NoOrientation2") else None
-                if o_oid2 is not None:
-                    os1 = int(o_sub["values"].get("NStrOrient1") or max(1, int(o_sub["values"]["NStringCh"]) // 2))
-                    of1 = os1 / max(1, int(o_sub["values"]["NStringCh"]))
-                    fixed_used_2[o_oid] = fixed_used_2.get(o_oid, 0.0) + tot_a * of1
-                    fixed_used_2[o_oid2] = fixed_used_2.get(o_oid2, 0.0) + tot_a * (1.0 - of1)
-                else:
-                    fixed_used_2[o_oid] = fixed_used_2.get(o_oid, 0.0) + tot_a
+            fixed_used_2 = compute_fixed_orient_area(subarrays, comp_targets, target_ids, sizing_ovr)
             for _step in range(16):
                 sized_cand = _run_suggest_sizing_with_fallback(
                     store, pan_name=comp["target_pan"], ond_name=comp["target_ond"],
