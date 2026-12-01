@@ -267,7 +267,8 @@ def _validate_pan_ond_envelope(
     inv_limits = read_ond_electrical_limits(components, ond_name)
     if inv_limits is None or not _is_readable_pan(components, pan_name):
         return inv_limits, n_mod_serie, (inv_limits["max_parallel_per_mppt"] if inv_limits else None)
-    eff_target = target_dc_kw if target_dc_kw is not None else round(max(1.0, inv_limits["pnom_ac_kw"] * 1.05), 2)
+    nominal_dc = round(max(1.0, inv_limits["pnom_ac_kw"] * 1.05), 2)
+    eff_target = nominal_dc if n_mod_serie is not None else (target_dc_kw if target_dc_kw is not None else nominal_dc)
     sizing = suggest_sizing(
         store,
         pan_name=pan_name,
@@ -471,14 +472,33 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
                     raise alloc_exc
             req["subarrays"] = subarrays_built
         else:
-            for sub in req["subarrays"]:
+            ond_groups: dict[str, tuple[dict[str, Any], int, list[dict[str, Any]]]] = {}
+            for idx_sub, sub in enumerate(req["subarrays"], start=1):
                 if not isinstance(sub, dict):
                     continue
                 sub_pan = sub.get("pan_name") or req.get("pan_name") or DEFAULT_PAN_NAME
                 sub_ond = sub.get("ond_name") or req.get("ond_name") or DEFAULT_OND_NAME
                 sub_series = int(sub.get("n_mod_serie") or n_mod_serie)
-                _validate_pan_ond_envelope(
+                sub_limits, _, sub_max_par = _validate_pan_ond_envelope(
                     store, components, pan_name=sub_pan, ond_name=sub_ond, n_mod_serie=sub_series,
+                )
+                if sub_limits is not None and sub_max_par is not None:
+                    norm_sub = {
+                        "subarray_id": sub.get("subarray_id") or f"Subarray_{idx_sub}",
+                        "n_inverter": int(sub.get("n_inverter") or 1),
+                        "n_inv_mppt": int(sub.get("n_inv_mppt") or 1),
+                        "n_string_ch": int(sub.get("n_string_ch") or 1),
+                        "independent_mppt": bool(sub.get("independent_mppt", False)),
+                        "power_sharing_inverter_id": int(sub.get("power_sharing_inverter_id", -1)),
+                    }
+                    prev = ond_groups.get(sub_ond)
+                    if prev is None:
+                        ond_groups[sub_ond] = (sub_limits, sub_max_par, [norm_sub])
+                    else:
+                        ond_groups[sub_ond] = (prev[0], min(prev[1], sub_max_par), [*prev[2], norm_sub])
+            for grp_limits, grp_par, grp_subs in ond_groups.values():
+                verify_roof_circuit(
+                    grp_subs, ond_ac_kw=grp_limits["pnom_ac_kw"], nb_mppt=grp_limits["nb_mppt"], max_parallel=grp_par,
                 )
         # Populate explicit orientations matched to auto_layout unless caller supplied them
         if req.get("orientations") is None:

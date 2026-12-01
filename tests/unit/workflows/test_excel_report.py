@@ -805,3 +805,98 @@ class ExcelReportTests(unittest.TestCase):
         xlsx_title = str(wb_conc["Assumptions"]["A1"].value)
         self.assertIn(xlsx_title, ("ConcAlpha", "ConcBeta"))
         self.assertIn(f"<title>{xlsx_title}</title>", html_txt)
+
+    def test_sol_r5_blank_grid_portfolio_equity_irr_cit_null_and_noclobber(self):
+        import subprocess, sys, time
+        from pathlib import Path as _P
+        # P1 #1: blank E_Grid cells alongside E_User must NOT fabricate self-consumption or demand savings
+        blank_csv = self.root / "Results" / "blank_grid.csv"
+        blank_csv.write_text(
+            "PVSYST 8.1.7\ndate;E_Grid;E_User\n;kWh;kWh\n01/06/24 12:00;;50\n01/06/24 13:00;;50\n",
+            encoding="utf-8",
+        )
+        amb_tariff = {"mode": "self_consumption_flat", "import_tariff": 1.0, "feed_in_tariff": 0.0, "demand_charge": {"demand_rate_per_kw_month": 10.0}}
+        eq_blank = evaluate_economics(
+            workspace=self.root,
+            scenarios=[{"label": "BlankG", "csv_name": "blank_grid.csv", "installed_dc_kw": 100.0, "capex_total": 1000.0}],
+            financial={"currency": "CNY", "project_life_years": 2}, tariff=amb_tariff,
+        )
+        sc_bl = eq_blank["scenarios"][0]
+        self.assertEqual(sc_bl["year1_energy_kwh"], 0.0)
+        self.assertEqual(sc_bl["financials"]["year1_demand_savings"], 0.0)
+        self.assertEqual(sc_bl["financials"]["year1_gross_benefit"], 0.0)
+        self.assertTrue(sc_bl["warnings"])
+        rep_bl = generate_report(
+            workspace=self.root, title="BlankG", output_name="blankg.html", excel_output_name="blankg.xlsx",
+            scenarios=[{"label": "BlankG", "csv_name": "blank_grid.csv", "installed_dc_kw": 100.0, "capex_total": 1000.0}],
+            financial={"currency": "CNY", "project_life_years": 2}, tariff=amb_tariff, language="en", dry_run=False,
+        )
+        wb_bl = load_workbook(rep_bl["excel_report_path"], data_only=False)
+        self.assertIsNone(wb_bl["Monthly_Energy"]["D7"].value)
+        self.assertIsNone(wb_bl["Monthly_Energy"]["H7"].value)
+
+        # P1 #2: portfolio member with verified signed E_Grid keeps its 90 kWh SC even when combined with ambiguous member
+        mem_ok = self.root / "Results" / "port_ok.csv"
+        mem_amb = self.root / "Results" / "port_amb.csv"
+        mem_ok.write_text("PVSYST 8.1.7\ndate;E_Grid;E_User\n;kWh;kWh\n01/06/24 12:00;-5;50\n01/06/24 13:00;-5;50\n", encoding="utf-8")
+        mem_amb.write_text("PVSYST 8.1.7\ndate;EToGrid;E_User\n;kWh;kWh\n01/06/24 12:00;0;60\n01/06/24 13:00;0;60\n", encoding="utf-8")
+        eq_port = evaluate_economics(
+            workspace=self.root,
+            scenarios=[{"label": "Port", "csv_names": ["port_ok.csv", "port_amb.csv"], "installed_dc_kw": 100.0, "capex_total": 1000.0}],
+            financial={"currency": "CNY", "project_life_years": 2}, tariff=amb_tariff,
+        )
+        sc_pt = eq_port["scenarios"][0]
+        self.assertAlmostEqual(sc_pt["settlement"]["energy_summary"]["self_consumed_kwh"], 90.0, places=2)
+        self.assertAlmostEqual(sc_pt["settlement"]["energy_summary"]["grid_import_kwh"], 10.0, places=2)
+        self.assertEqual(sc_pt["financials"]["year1_demand_savings"], 0.0)
+        self.assertTrue(sc_pt["warnings"])
+
+        # P2 #1: failing to unlink temp source after committing no-clobber destination does not roll back half a report
+        orig_unlink = _P.unlink
+        def _fail_tmp_unlink(p, missing_ok=False):
+            if ".xlsx.tmp" in p.name and (self.root / "Results" / "noclob.xlsx").exists():
+                raise PermissionError("temp unlink denied")
+            return orig_unlink(p, missing_ok=missing_ok)
+        with patch.object(_P, "unlink", _fail_tmp_unlink):
+            rep_nc = generate_report(
+                workspace=self.root, title="NoClob", output_name="noclob.html", excel_output_name="noclob.xlsx",
+                scenarios=[{"label": "Base", "csv_name": self.csv_pv.name, "installed_dc_kw": 100.0}],
+                overwrite=False, language="en", dry_run=False,
+            )
+        self.assertEqual(rep_nc["status"], "generated")
+        self.assertTrue((self.root / "Results" / "noclob.html").is_file())
+        self.assertTrue((self.root / "Results" / "noclob.xlsx").is_file())
+
+        # P2 #2: cross-process file lock serializes lock acquisition across OS processes
+        from pvsyst_auto.workflows.excel_report import _file_publish_lock
+        lock_dir = self.root / "Results"
+        proc = subprocess.Popen(
+            [sys.executable, "-c", f"import time, pathlib; from pvsyst_auto.workflows.excel_report import _file_publish_lock\nwith _file_publish_lock(pathlib.Path({str(lock_dir)!r})):\n    print('LOCKED', flush=True)\n    time.sleep(0.25)\n"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        assert proc.stdout is not None and proc.stdout.readline().strip() == "LOCKED"
+        t_start = time.monotonic()
+        with _file_publish_lock(lock_dir):
+            waited = time.monotonic() - t_start
+        proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0)
+        self.assertGreaterEqual(waited, 0.15)
+
+        # P2 #3 & P2 #5: rank_by="equity_irr" orders by equity IRR (not NPV), and cit.depreciation_years=None works
+        fin_eq = {
+            "currency": "CNY", "project_life_years": 5, "discount_rate_pct": 5.0,
+            "financing": {"equity_ratio_pct": 20.0, "loan_tenor_years": 5, "loan_interest_rate_pct": 4.0},
+            "cit": {"rate_pct": 25.0, "depreciation_years": None},
+        }
+        r_eq = generate_report(
+            workspace=self.root, title="EqIrr", output_name="eq_irr.html", excel_output_name="eq_irr.xlsx",
+            scenarios=[
+                {"label": "BigNPV", "csv_name": self.csv_opt.name, "installed_dc_kw": 200.0, "capex_total": 750000.0},
+                {"label": "BestEqIRR", "csv_name": self.csv_pv.name, "installed_dc_kw": 100.0, "capex_total": 350000.0},
+            ],
+            financial=fin_eq, tariff={"mode": "feed_in", "feed_in_tariff": 1.0},
+            rank_by="equity_irr", language="en", dry_run=False,
+        )
+        self.assertEqual(r_eq["best_scenario"], "BestEqIRR")
+        wb_eq = load_workbook(r_eq["excel_report_path"], data_only=False)
+        self.assertEqual(wb_eq["Scenario_Compare"]["B2"].value, "BestEqIRR")

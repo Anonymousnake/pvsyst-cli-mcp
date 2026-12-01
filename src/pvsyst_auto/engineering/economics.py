@@ -12,7 +12,7 @@ from pvsyst_auto.energy.ageing import load_ageing_batch_curve, normalize_yearly_
 from pvsyst_auto.energy.p50_p90 import compute_probabilistic_economics, resolve_p50_p90_config
 from pvsyst_auto.native.cli import parse_batch_results
 from pvsyst_auto.project.paths import safe_filename, workspace_file
-from pvsyst_auto.results import BATCH_ENERGY_TO_KWH, RegularResultCsv, iter_aligned_result_rows
+from pvsyst_auto.results import BATCH_ENERGY_TO_KWH, RegularResultCsv, iter_aligned_result_rows, resolve_load_step
 from pvsyst_auto.validation import finite_number as _finite
 _VALID_RANK_KEYS = ("npv", "irr", "equity_irr", "lcoe", "simple_payback_years", "discounted_payback_years", "year1_net_benefit")
 _VALID_SENSITIVITY_FACTORS = ("tariff", "capex", "yield", "degradation")
@@ -268,8 +268,9 @@ def _settle_multi_csv_year1(csv_paths: list[Path], weights: list[float], tariff:
     _tot_fields = ("pv_export_kwh", "grid_import_kwh", "load_kwh", "self_consumed_kwh", "battery_charge_kwh", "battery_discharge_kwh", "export_revenue", "baseline_grid_bill", "actual_grid_bill", "avoided_import_savings")
     totals = dict.fromkeys(_tot_fields, 0.0)
     per_meta: list[dict[str, Any]] = []
-    has_load = has_storage = False
-    infer_load_flows = True
+    has_load = has_storage = any_uninferable_load = False
+    month_uninferable = {m: False for m in range(1, 13)}
+    month_verified_load = {m: False for m in range(1, 13)}
     for stamp, dt_hours, items in iter_aligned_result_rows(readers,
         count_mismatch_message="Merged result CSVs have different row counts; all portfolio CSVs must span identical timestamps",
         detailed_timestamp_error=True):
@@ -279,32 +280,36 @@ def _settle_multi_csv_year1(csv_paths: list[Path], weights: list[float], tariff:
                 "has_signed_net": "E_Grid" in r.idx, "has_storage": ("EBatCh" in r.idx or "EBatDis" in r.idx)} for r in readers]
             has_load = any(m["has_load"] for m in per_meta)
             has_storage = any(m["has_storage"] for m in per_meta)
-            infer_load_flows = not (has_load and any(m["has_load"] and not m["has_import"] and not m["has_solar"] and not m["has_signed_net"] for m in per_meta))
-        self_cons = inferred_self_cons = e_exp = e_user = e_imp = e_bat_ch = e_bat_dis = 0.0
+            any_uninferable_load = any(m["has_load"] and not m["has_import"] and not m["has_solar"] and not m["has_signed_net"] for m in per_meta)
+        self_cons = inferred_self_cons = e_exp = e_user = billable_load = e_imp = e_bat_ch = e_bat_dis = 0.0
         for meta, w, (_, row, dt_k) in zip(per_meta, weights, items):
             idx, reader_k = meta["idx"], meta["reader"]
             raw_eg = reader_k.cell_kwh(row, meta["export_col"], dt_k)
             e_exp += w * max(0.0, raw_eg)
             e_user_k = max(0.0, reader_k.cell_kwh(row, "E_User", dt_k)) if meta["has_load"] else 0.0
             e_user += w * e_user_k
-            if meta["has_load"] and not infer_load_flows: e_imp_k = e_user_k
-            elif meta["has_import"]: e_imp_k = max(0.0, reader_k.cell_kwh(row, "EFrGrid", dt_k))
-            elif meta["has_load"] and meta["has_solar"]: e_imp_k = max(0.0, e_user_k - max(0.0, reader_k.cell_kwh(row, "E_Solar", dt_k)))
-            elif meta["has_signed_net"]: e_imp_k = max(0.0, -reader_k.cell_kwh(row, "E_Grid", dt_k))
-            elif raw_eg < 0: e_imp_k = -raw_eg
-            else: e_imp_k = 0.0
             if meta["has_load"]:
-                if infer_load_flows: self_cons += w * max(0.0, e_user_k - e_imp_k)
-            elif tariff["mode"] != "feed_in" and tariff["self_consumption_ratio"]:
-                inferred = w * max(0.0, raw_eg) * tariff["self_consumption_ratio"]
-                inferred_self_cons += inferred
-                self_cons += inferred
-                e_exp -= inferred
-            e_imp += w * e_imp_k
+                e_imp_k, e_sc_k, step_ok = resolve_load_step(reader_k, row, dt_k, has_import=meta["has_import"],
+                    has_solar=meta["has_solar"], has_signed_net=meta["has_signed_net"], e_user_k=e_user_k)
+                if step_ok:
+                    self_cons += w * e_sc_k
+                    e_imp += w * e_imp_k
+                    billable_load += w * e_user_k
+                    month_verified_load[stamp.month] = True
+                else:
+                    any_uninferable_load = True
+                    month_uninferable[stamp.month] = True
+            else:
+                e_imp += w * (max(0.0, reader_k.cell_kwh(row, "EFrGrid", dt_k)) if meta["has_import"] else (-raw_eg if raw_eg < 0 else 0.0))
+                if tariff["mode"] != "feed_in" and tariff["self_consumption_ratio"]:
+                    inferred = w * max(0.0, raw_eg) * tariff["self_consumption_ratio"]
+                    inferred_self_cons += inferred
+                    self_cons += inferred
+                    e_exp -= inferred
             if "EBatCh" in idx: e_bat_ch += w * max(0.0, reader_k.cell_kwh(row, "EBatCh", dt_k))
             if "EBatDis" in idx: e_bat_dis += w * max(0.0, reader_k.cell_kwh(row, "EBatDis", dt_k))
         p_name, imp_rate, exp_rate = _lookup_rate(stamp, tariff)
-        baseline_bill = (e_user + inferred_self_cons) * imp_rate
+        baseline_bill = (billable_load + inferred_self_cons) * imp_rate
         import_cost = e_imp * imp_rate
         export_rev = e_exp * exp_rate
         avoided = baseline_bill - import_cost
@@ -348,8 +353,8 @@ def _settle_multi_csv_year1(csv_paths: list[Path], weights: list[float], tariff:
     total_pv_utilized_kwh = totals["pv_export_kwh"] + totals["self_consumed_kwh"]
     year1_energy_benefit = totals["export_revenue"] + totals["avoided_import_savings"]
     warnings: list[str] = []
-    if has_load and not infer_load_flows:
-        warnings.append("CSV includes E_User with export-only EToGrid and no EFrGrid, E_Solar, or E_Grid; self-consumption, avoided import, and demand savings cannot be inferred and were excluded.")
+    if has_load and any_uninferable_load:
+        warnings.append("One or more CSVs include E_User without valid EFrGrid, E_Solar, or E_Grid readings; uninferable self-consumption, avoided import, and demand savings were excluded.")
     if not has_load and tariff["mode"] != "feed_in" and tariff["self_consumption_ratio"] is None:
         warnings.append("CSV has no E_User column and tariff.self_consumption_ratio was omitted; all PV generation was valued at export_rate.")
     demand_summary: dict[str, Any] | None = None
@@ -358,8 +363,8 @@ def _settle_multi_csv_year1(csv_paths: list[Path], weights: list[float], tariff:
     if dc_cfg is not None:
         if not has_load:
             warnings.append("tariff.demand_charge was configured, but the CSV has no E_User load column; monthly demand charges and peak shaving savings were skipped.")
-        elif not infer_load_flows:
-            warnings.append("tariff.demand_charge was configured, but CSV lacks EFrGrid/E_Solar/E_Grid alongside E_User; demand savings were skipped.")
+        elif any_uninferable_load:
+            warnings.append("tariff.demand_charge was configured, but one or more CSVs lack valid EFrGrid/E_Solar/E_Grid readings alongside E_User; demand savings were skipped.")
         else:
             rate, active_months = dc_cfg["demand_rate_per_kw_month"], dc_cfg["months"]
             monthly_demand: list[dict[str, Any]] = []
@@ -392,14 +397,14 @@ def _settle_multi_csv_year1(csv_paths: list[Path], weights: list[float], tariff:
                 "annual_capacity_charge": round(cap_charge, 2) if cap_charge is not None else None,
                 "annual_demand_savings": round(year1_demand_savings, 2), "monthly_peaks": monthly_demand}
     monthly_summary = [{"month": m, "pv_energy_kwh": round(r["e_grid"], 2),
-            "self_consumed_kwh": round(r["self_cons"], 2) if (not has_load or infer_load_flows) else None,
+            "self_consumed_kwh": None if (month_uninferable[m] and not month_verified_load[m]) else round(r["self_cons"], 2),
             "load_kwh": round(r["e_user"], 2),
-            "grid_import_kwh": round(r["e_from_grid"], 2) if (not has_load or infer_load_flows) else None,
+            "grid_import_kwh": None if month_uninferable[m] else round(r["e_from_grid"], 2),
             "battery_charge_kwh": round(r["e_bat_ch"], 2), "battery_discharge_kwh": round(r["e_bat_dis"], 2),
             "export_revenue": round(r["export_rev"], 2), "avoided_import_savings": round(r["baseline_bill"] - r["import_cost"], 2),
             "gross_benefit": round(r["export_rev"] + (r["baseline_bill"] - r["import_cost"]), 2),
             "baseline_peak_kw": round(r["baseline_peak_kw"], 3),
-            "actual_peak_kw": round(r["actual_peak_kw"], 3) if (not has_load or infer_load_flows) else None}
+            "actual_peak_kw": None if month_uninferable[m] else round(r["actual_peak_kw"], 3)}
         for m, r in sorted(monthly.items())]
     typical_day = [{"hour": h, "avg_pv_kw": round(r["e_grid"] / r["count"], 3) if r["count"] else 0.0,
             "avg_load_kw": round(r["e_user"] / r["count"], 3) if r["count"] else 0.0,

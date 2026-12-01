@@ -327,7 +327,7 @@ class BessTwoCycleDispatchTests(unittest.TestCase):
             )
         comp_const = res_const_s2["stage2_verification"]["verified_comparisons"][0]
         self.assertFalse(comp_const["annual_schedule_equivalence_verified"])
-        self.assertTrue(any("PowerShift" in w for w in comp_const["warnings"]))
+        self.assertTrue(any("powershift" in w.lower() or "power_shift" in w.lower() for w in comp_const["warnings"]))
 
         # Sol R4 P2 #3: empty TOU overrides + constant Stage 1 load without load_manifest_name passes REAL create_grid_storage_system preflight via peak_shaving fallback
         write_utf8_crlf(
@@ -382,6 +382,22 @@ class BessTwoCycleDispatchTests(unittest.TestCase):
             tariff=tar_cfg, bess_params=bp_sc1, charge_hours=frozenset(), discharge_hours=frozenset(),
         )
         self.assertLessEqual(sim_sc1["battery_discharge_kwh"], 100.0 + 1e-3)
+
+        # Sol R5 P1 #3: legacy peak_shaving with grid charging and no cycle cap discloses non-equivalence
+        with patch("pvsyst_auto.energy.system.create_grid_storage_system", return_value={"status": "created"}):
+            res_pk_grid = optimize_bess_sizing(
+                workspace=self.root, cli=fake_cli, store=store, baseline_csv=pv_csv.name,
+                installed_dc_kw=100.0, bess_kwh_values=[100.0], pcs_kw_values=[50.0],
+                strategies=["peak_shaving"], load_profile={"mode": "constant", "power_kw": 60.0},
+                tariff=_ci_two_cycle_tou(seasonal=False),
+                financial={"fixed_capex": 100000.0, "battery_capex_per_kwh": 900.0},
+                bess_params={"allow_grid_charging": True, "peak_shaving_limit_kw": 120.0},
+                verify_top_k=1, verify_config={"project": "CI_R2.PRJ", "source_variant": "VC0", "battery_file_name": "LFP.BTR", "battery_unit_kwh": 100.0, "variant_prefix": "VP"},
+                dry_run=False, confirm=True,
+            )
+        comp_pk = res_pk_grid["stage2_verification"]["verified_comparisons"][0]
+        self.assertFalse(comp_pk["annual_schedule_equivalence_verified"])
+        self.assertTrue(comp_pk["warnings"])
 
 
 if __name__ == "__main__":

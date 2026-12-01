@@ -1,11 +1,13 @@
 """Live-formula bilingual (zh/en) Excel (.xlsx) financial & energy workbook generator (openpyxl)."""
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 from pathlib import Path
 import tempfile
 import threading
+import time
 from typing import Any
 
 _PUBLISH_LOCK = threading.Lock()
@@ -244,31 +246,31 @@ def generate_excel_workbook(
 
     fin_loan = prim_fin.get("financing_summary") or fin_cfg.get("financing") or {}
     has_financing = bool(prim_fin.get("financing_summary") or fin_cfg.get("financing"))
-    eq_ratio_pct = float(fin_loan.get("equity_ratio_pct", 100.0))
-    loan_tenor = int(fin_loan.get("loan_tenor_years", 15)) if has_financing else 0
-    loan_grace = int(fin_loan.get("loan_grace_years", 0)) if has_financing else 0
-    loan_r_pct = float(fin_loan.get("loan_interest_rate_pct", 0.0)) if has_financing else 0.0
+    eq_ratio_pct = float(fin_loan["equity_ratio_pct"] if fin_loan.get("equity_ratio_pct") is not None else 100.0)
+    loan_tenor = (int(fin_loan["loan_tenor_years"]) if fin_loan.get("loan_tenor_years") is not None else 15) if has_financing else 0
+    loan_grace = (int(fin_loan["loan_grace_years"]) if fin_loan.get("loan_grace_years") is not None else 0) if has_financing else 0
+    loan_r_pct = (float(fin_loan["loan_interest_rate_pct"]) if fin_loan.get("loan_interest_rate_pct") is not None else 0.0) if has_financing else 0.0
     eq_disc_pct = float(fin_loan["equity_discount_rate_pct"]) if fin_loan.get("equity_discount_rate_pct") is not None else disc_pct
     repay_method = str(fin_loan.get("repayment_method") or "equal_principal")
     has_opex_tiers = bool(fin_cfg.get("opex_tiers"))
 
     vat_cfg = fin_cfg.get("vat") or {}
     has_vat = bool(fin_cfg.get("vat"))
-    vat_r = (float(vat_cfg.get("rate_pct", 0.0)) / 100.0) if has_vat else 0.0
-    vat_inc = 1 if vat_cfg.get("tariff_includes_vat", True) else 0
-    vat_surtax_r = (float(vat_cfg.get("surtax_pct", 0.0)) / 100.0) if has_vat else 0.0
-    vat_opex_r = (float(vat_cfg.get("opex_input_vat_pct", 0.0)) / 100.0) if has_vat else 0.0
+    vat_r = (float(vat_cfg["rate_pct"] if vat_cfg.get("rate_pct") is not None else 0.0) / 100.0) if has_vat else 0.0
+    vat_inc = 1 if (vat_cfg.get("tariff_includes_vat") is not False) else 0
+    vat_surtax_r = (float(vat_cfg["surtax_pct"] if vat_cfg.get("surtax_pct") is not None else 0.0) / 100.0) if has_vat else 0.0
+    vat_opex_r = (float(vat_cfg["opex_input_vat_pct"] if vat_cfg.get("opex_input_vat_pct") is not None else 0.0) / 100.0) if has_vat else 0.0
     fixed_vat_credit = float(vat_cfg["input_vat_credit"]) if (has_vat and vat_cfg.get("input_vat_credit") is not None) else None
     deduct_share = float(vat_cfg["deductible_capex_share"]) if (has_vat and vat_cfg.get("deductible_capex_share") is not None) else 0.0
 
     cit_cfg = fin_cfg.get("cit") or {}
     has_cit = bool(fin_cfg.get("cit"))
-    cit_r = (float(cit_cfg.get("rate_pct", 0.0)) / 100.0) if has_cit else 0.0
-    cit_exempt = int(cit_cfg.get("exempt_years", 0)) if has_cit else 0
-    cit_half = int(cit_cfg.get("half_rate_years", 0)) if has_cit else 0
-    dep_years = int(cit_cfg.get("depreciation_years", life)) if has_cit else life
-    dep_res = (float(cit_cfg.get("residual_value_pct", 0.0)) / 100.0) if has_cit else 0.0
-    loss_carry = int(cit_cfg.get("loss_carryforward_years", 5)) if has_cit else 0
+    cit_r = (float(cit_cfg["rate_pct"] if cit_cfg.get("rate_pct") is not None else 0.0) / 100.0) if has_cit else 0.0
+    cit_exempt = (int(cit_cfg["exempt_years"]) if cit_cfg.get("exempt_years") is not None else 0) if has_cit else 0
+    cit_half = (int(cit_cfg["half_rate_years"]) if cit_cfg.get("half_rate_years") is not None else 0) if has_cit else 0
+    dep_years = (int(cit_cfg["depreciation_years"]) if cit_cfg.get("depreciation_years") is not None else life) if has_cit else life
+    dep_res = (float(cit_cfg["residual_value_pct"] if cit_cfg.get("residual_value_pct") is not None else 0.0) / 100.0) if has_cit else 0.0
+    loss_carry = (int(cit_cfg["loss_carryforward_years"]) if cit_cfg.get("loss_carryforward_years") is not None else 5) if has_cit else 0
 
     # --- Sheet 1: Assumptions ---
     _set_text(ws_assump["A1"], title or t["title"]).font = _FONT_SECTION
@@ -647,11 +649,57 @@ def generate_excel_workbook(
     }
 
 
+@contextlib.contextmanager
+def _file_publish_lock(lock_dir: Path):
+    """Cross-process exclusive lock serializing paired HTML/XLSX commits on the same directory."""
+    lock_path = lock_dir / ".pvsyst_report_publish.lock"
+    with open(lock_path, "a+b") as lf:
+        lf.seek(0, os.SEEK_END)
+        if lf.tell() == 0:
+            lf.write(b"\0")
+            lf.flush()
+        lf.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            deadline = time.monotonic() + 30.0
+            while True:
+                try:
+                    msvcrt.locking(lf.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)
+            try:
+                yield
+            finally:
+                try:
+                    lf.seek(0)
+                    msvcrt.locking(lf.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        else:
+            import fcntl
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _safe_unlink(path: Path | None) -> None:
+    if path is not None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _publish_no_clobber(src: Path, dst: Path) -> None:
     """Atomically commit `src` to `dst` without overwriting any concurrent destination."""
     try:
         os.link(src, dst)
-        src.unlink(missing_ok=True)
+        _safe_unlink(src)
         return
     except FileExistsError:
         raise
@@ -673,9 +721,9 @@ def _publish_no_clobber(src: Path, dst: Path) -> None:
             with os.fdopen(fd, "wb") as out_f:
                 out_f.write(src.read_bytes())
         except BaseException:
-            dst.unlink(missing_ok=True)
+            _safe_unlink(dst)
             raise
-        src.unlink(missing_ok=True)
+        _safe_unlink(src)
 
 
 def publish_staged_report_files(
@@ -711,7 +759,7 @@ def publish_staged_report_files(
         pairs = [(tmp_html, html_path)]
         if tmp_xlsx is not None and excel_path is not None:
             pairs.append((tmp_xlsx, excel_path))
-        with _PUBLISH_LOCK:
+        with _PUBLISH_LOCK, _file_publish_lock(html_path.parent):
             try:
                 if overwrite:
                     for _, dst in pairs:
@@ -720,7 +768,7 @@ def publish_staged_report_files(
                                 dir=dst.parent, prefix=f".{dst.stem}.", suffix=f"{dst.suffix}.bak", delete=False,
                             ) as fb:
                                 bak = Path(fb.name)
-                            bak.unlink(missing_ok=True)
+                            _safe_unlink(bak)
                             os.replace(dst, bak)
                             backups.append((dst, bak))
                     for src, dst in pairs:
@@ -735,10 +783,7 @@ def publish_staged_report_files(
                 backed = {dst for dst, _ in backups}
                 for dst in committed:
                     if dst not in backed:
-                        try:
-                            dst.unlink(missing_ok=True)
-                        except OSError:
-                            pass
+                        _safe_unlink(dst)
                 for dst, bak in backups:
                     if bak.exists():
                         try:
@@ -747,13 +792,11 @@ def publish_staged_report_files(
                             pass
                 raise
     finally:
-        if tmp_html is not None:
-            tmp_html.unlink(missing_ok=True)
-        if tmp_xlsx is not None:
-            tmp_xlsx.unlink(missing_ok=True)
+        _safe_unlink(tmp_html)
+        _safe_unlink(tmp_xlsx)
         if publish_succeeded:
             for _, bak in backups:
-                bak.unlink(missing_ok=True)
+                _safe_unlink(bak)
     if excel_path is not None and excel_meta:
         excel_meta["excel_report_path"] = str(excel_path)
         excel_meta["excel_report_name"] = excel_path.name
