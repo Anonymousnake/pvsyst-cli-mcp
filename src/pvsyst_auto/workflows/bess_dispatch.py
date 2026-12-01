@@ -5,22 +5,127 @@ import csv
 import html
 import json
 import math
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from pvsyst_auto.energy.profiles import load_snapshot
 from pvsyst_auto.energy.storage import plan_tou_storage_schedule
 from pvsyst_auto.project.paths import safe_filename, workspace_file
 from pvsyst_auto.validation import finite_number as _finite
 
 _LOAD_COL_CANDIDATES = ("E_User", "P_Load", "P Load", "Load_kW", "Load", "Power_kW", "P_kW", "P_use")
+_ALLOWED_LOAD_FOLDERS = ("UserHourlyParams", "UserHourly", "LoadProfiles", "Results", "UserData")
+_MAX_LOAD_FILE_BYTES = 32 * 1024 * 1024
+_LOAD_DATE_FORMATS = (
+    "%Y-%m-%d %H:%M",
+    "%Y-%m-%d %H:%M:%S",
+    "%d.%m.%Y %H:%M",
+    "%d.%m.%Y %H:%M:%S",
+    "%d/%m/%Y %H:%M",
+    "%d/%m/%y %H:%M",
+    "%Y/%m/%d %H:%M",
+    "%Y/%m/%d %H:%M:%S",
+)
+
+
+def validate_bess_params(bess_params_raw: dict[str, Any] | None) -> dict[str, Any]:
+    """Validate and normalize BESS parameters once for both Stage 1 and Stage 2."""
+    bp_raw = dict(bess_params_raw or {})
+    bp = {
+        "soc_min": _finite(bp_raw.get("soc_min", 0.10), "bess_params.soc_min", minimum=0.0, maximum=0.9),
+        "soc_max": _finite(bp_raw.get("soc_max", 0.95), "bess_params.soc_max", minimum=0.1, maximum=1.0),
+        "initial_soc": _finite(bp_raw.get("initial_soc", 0.20), "bess_params.initial_soc", minimum=0.0, maximum=1.0),
+        "round_trip_efficiency": _finite(bp_raw.get("round_trip_efficiency", 0.88), "bess_params.round_trip_efficiency", minimum=0.5, maximum=1.0),
+        "allow_grid_charging": bool(bp_raw.get("allow_grid_charging", True)),
+        "cycles_per_day": int(bp_raw.get("cycles_per_day", 2)),
+        "min_spread": _finite(bp_raw.get("min_spread", 0.05), "bess_params.min_spread", minimum=0.0),
+        "peak_shaving_limit_kw": (
+            _finite(bp_raw["peak_shaving_limit_kw"], "bess_params.peak_shaving_limit_kw", minimum=0.0)
+            if bp_raw.get("peak_shaving_limit_kw") is not None else None
+        ),
+        "demand_reserve_soc": (
+            _finite(bp_raw["demand_reserve_soc"], "bess_params.demand_reserve_soc", minimum=0.0, maximum=1.0)
+            if bp_raw.get("demand_reserve_soc") is not None else None
+        ),
+        "max_daily_cycles": (
+            _finite(bp_raw["max_daily_cycles"], "bess_params.max_daily_cycles", minimum=0.01, maximum=4.0)
+            if bp_raw.get("max_daily_cycles") is not None else None
+        ),
+        "monthly_charge_hours": bp_raw.get("monthly_charge_hours"),
+        "monthly_discharge_hours": bp_raw.get("monthly_discharge_hours"),
+        "grid_charge_peak_margin": _finite(bp_raw.get("grid_charge_peak_margin", 0.98), "bess_params.grid_charge_peak_margin", minimum=0.5, maximum=1.0),
+    }
+    if bp["soc_min"] >= bp["soc_max"]:
+        raise ValueError("bess_params.soc_min must be < bess_params.soc_max")
+    reserve = bp["demand_reserve_soc"]
+    if reserve is not None and not (bp["soc_min"] <= reserve <= bp["soc_max"]):
+        raise ValueError(
+            f"bess_params.demand_reserve_soc ({reserve}) must lie within "
+            f"[soc_min={bp['soc_min']}, soc_max={bp['soc_max']}]"
+        )
+    return bp
+
+
+def _parse_load_timestamp(text: str) -> datetime | None:
+    raw = text.strip()
+    if not raw:
+        return None
+    for fmt in _LOAD_DATE_FORMATS:
+        try:
+            return datetime.strptime(raw, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def windows_vary_across_year(windows: dict[tuple[int, str], tuple[frozenset[int], frozenset[int]]]) -> bool:
+    """Return True if any month or weekday/weekend pair differs from the uniform annual schedule."""
+    return len({windows[(m, dt)] for m in range(1, 13) for dt in ("weekday", "weekend")}) > 1
+
+
+def _verify_load_alignment(
+    stamps: list[datetime],
+    values: list[float],
+    *,
+    expected_len: int,
+    pv_stamps: list[datetime] | None,
+    source_name: str,
+) -> list[float]:
+    if len(values) != expected_len:
+        raise ValueError(
+            f"Hourly load CSV row count ({len(values)}) does not match baseline PV CSV rows ({expected_len})"
+        )
+    for val in values:
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError(f"Load value must be finite and >= 0 in {source_name}")
+    if pv_stamps is not None:
+        if len(stamps) != len(pv_stamps):
+            raise ValueError(
+                f"Hourly load CSV {source_name} timestamp count ({len(stamps)}) does not match baseline PV rows ({len(pv_stamps)})"
+            )
+        for idx, (s_ld, s_pv) in enumerate(zip(stamps, pv_stamps)):
+            if idx > 0 and s_ld - stamps[idx - 1] != timedelta(hours=1):
+                raise ValueError(
+                    f"Hourly load CSV {source_name} has irregular interval at row {idx + 1}: "
+                    f"{stamps[idx - 1]:%Y-%m-%d %H:%M} -> {s_ld:%Y-%m-%d %H:%M}"
+                )
+            if s_ld != s_pv:
+                raise ValueError(
+                    f"Hourly load CSV {source_name} timestamp mismatch at row {idx + 1}: "
+                    f"load has {s_ld:%Y-%m-%d %H:%M}, PV baseline has {s_pv:%Y-%m-%d %H:%M}"
+                )
+    return values
 
 
 def resolve_hourly_csv_load(
     workspace: Path | None,
     load_profile: dict[str, Any],
     expected_len: int,
+    *,
+    pv_stamps: list[datetime] | None = None,
 ) -> list[float]:
-    """Load an external 8760/8784 hourly load CSV or load manifest aligned to baseline PV rows."""
+    """Load an external 8760/8784 hourly load CSV or load manifest aligned by timestamp to PV rows."""
     if workspace is None:
         raise ValueError("workspace is required when load_profile.mode='hourly_csv'")
     csv_path: Path | None = None
@@ -30,10 +135,22 @@ def resolve_hourly_csv_load(
     if manifest_name:
         if csv_name:
             raise ValueError("Specify either load_profile.load_manifest_name or csv_name, not both")
-        m_path = workspace_file(workspace, "Results", safe_filename(str(manifest_name), ".json"), ".json")
+        m_name = safe_filename(str(manifest_name), ".json")
+        m_path = workspace_file(workspace, "Results", m_name, ".json")
         if not m_path.is_file():
             raise FileNotFoundError(f"Load manifest not found in Results/: {m_path.name}")
+        if m_path.stat().st_size > _MAX_LOAD_FILE_BYTES:
+            raise ValueError(f"Load manifest exceeds 32MB read limit: {m_path.name}")
         manifest = json.loads(m_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(manifest, dict):
+            raise ValueError(f"Load manifest {m_path.name} must contain a JSON object")
+        if manifest.get("load_record_version") is not None:
+            _, profile, pairs = load_snapshot(workspace, m_name)
+            stamps = [st for st, _ in pairs]
+            values = [float(kw) for _, kw in pairs]
+            return _verify_load_alignment(stamps, values, expected_len=expected_len, pv_stamps=pv_stamps, source_name=profile.name)
+        if manifest.get("status") is not None and manifest.get("status") != "prepared":
+            raise ValueError(f"Load manifest {m_path.name} has non-prepared status: {manifest.get('status')!r}")
         ref = (
             manifest.get("normalized_csv")
             or manifest.get("prepared_csv")
@@ -46,26 +163,31 @@ def resolve_hourly_csv_load(
         ref_path = Path(ref)
         if ref_path.is_absolute():
             resolved = ref_path.resolve()
-            ws_root = workspace.resolve()
-            try:
-                resolved.relative_to(ws_root)
-            except ValueError as exc:
-                raise ValueError("Load manifest CSV resolves outside workspace") from exc
+            if resolved.suffix.lower() != ".csv":
+                raise ValueError(f"Load manifest CSV must have .csv extension: {resolved.name}")
+            allowed_dirs = {(workspace / folder).resolve() for folder in _ALLOWED_LOAD_FOLDERS}
+            if resolved.parent not in allowed_dirs:
+                raise ValueError("Load manifest CSV must reside in an allowed workspace load directory")
+            if not resolved.is_file():
+                raise FileNotFoundError(f"Load manifest CSV not found: {resolved}")
             csv_path = resolved
         else:
-            csv_name = ref_path.name
+            csv_name = safe_filename(ref_path.name, ".csv")
 
     if csv_path is None:
         if not isinstance(csv_name, str) or not csv_name.strip():
             raise ValueError("load_profile.mode='hourly_csv' requires csv_name or load_manifest_name")
         safe = safe_filename(csv_name, ".csv")
-        for folder in ("UserHourlyParams", "UserHourly", "LoadProfiles", "Results", "UserData"):
+        for folder in _ALLOWED_LOAD_FOLDERS:
             cand = workspace_file(workspace, folder, safe, ".csv")
             if cand.is_file():
                 csv_path = cand
                 break
         if csv_path is None:
             raise FileNotFoundError(f"Hourly load CSV not found in UserHourlyParams/UserHourly/LoadProfiles/Results/UserData: {safe}")
+
+    if csv_path.stat().st_size > _MAX_LOAD_FILE_BYTES:
+        raise ValueError(f"Hourly load CSV exceeds 32MB read limit: {csv_path.name}")
 
     raw_lines = [
         ln for ln in csv_path.read_text(encoding="utf-8-sig").splitlines()
@@ -77,7 +199,12 @@ def resolve_hourly_csv_load(
     rows = list(csv.reader(raw_lines, delimiter=delim))
     header = [c.strip() for c in rows[0]]
     col_idx: int | None = None
+    date_idx: int | None = None
     data_start = 1
+    for i, h in enumerate(header):
+        if h.casefold() in ("date", "date/time", "datetime", "timestamp", "time"):
+            date_idx = i
+            break
     for cand in _LOAD_COL_CANDIDATES:
         for i, h in enumerate(header):
             if h.casefold() == cand.casefold():
@@ -86,7 +213,6 @@ def resolve_hourly_csv_load(
         if col_idx is not None:
             break
     if col_idx is None:
-        # Try first numeric headerless or second column if date + value
         try:
             float(header[-1])
             col_idx = len(header) - 1
@@ -98,12 +224,15 @@ def resolve_hourly_csv_load(
                 col_idx = 0
             else:
                 raise ValueError(f"Could not detect load column in {csv_path.name}")
+    if date_idx is None and col_idx != 0 and len(header) >= 2:
+        date_idx = 0
 
     hdr_lower = header[col_idx].casefold()
     unit_scale = 0.001 if (data_start == 1 and ("[w]" in hdr_lower or "(w)" in hdr_lower)) else (
         1000.0 if (data_start == 1 and ("[mw]" in hdr_lower or "(mw)" in hdr_lower)) else 1.0
     )
     values: list[float] = []
+    stamps: list[datetime] = []
     for row_idx, row in enumerate(rows[data_start:], start=data_start + 1):
         if not row or col_idx >= len(row):
             continue
@@ -120,6 +249,13 @@ def resolve_hourly_csv_load(
                 elif unit_tok in ("kw", "kwh"):
                     unit_scale = 1.0
             continue
+        if pv_stamps is not None:
+            if date_idx is None or date_idx >= len(row):
+                raise ValueError(f"Hourly load CSV {csv_path.name} lacks a timestamp column required for PV alignment")
+            ts = _parse_load_timestamp(row[date_idx])
+            if ts is None:
+                raise ValueError(f"Invalid timestamp at row {row_idx} in {csv_path.name}: {row[date_idx]!r}")
+            stamps.append(ts)
         try:
             val = float(txt) * unit_scale
         except ValueError as exc:
@@ -128,11 +264,7 @@ def resolve_hourly_csv_load(
             raise ValueError(f"Load value must be finite and >= 0 at row {row_idx} in {csv_path.name}")
         values.append(val)
 
-    if len(values) != expected_len:
-        raise ValueError(
-            f"Hourly load CSV row count ({len(values)}) does not match baseline PV CSV rows ({expected_len})"
-        )
-    return values
+    return _verify_load_alignment(stamps, values, expected_len=expected_len, pv_stamps=pv_stamps, source_name=csv_path.name)
 
 
 def _parse_hour_list(raw: Any, label: str) -> frozenset[int]:
@@ -213,6 +345,18 @@ def resolve_monthly_tou_windows(
             windows[(m, "weekday")] = (cur_ch_w, cur_dis_w)
             windows[(m, "weekend")] = (cur_ch_e, cur_dis_e)
 
+        eff_ch, eff_dis = windows[(1, "weekday")]
+        if eff_ch or eff_dis:
+            ch_48 = [max_pcs if (slot // 2) in eff_ch else 0.0 for slot in range(48)]
+            dis_48 = [max_pcs if (slot // 2) in eff_dis else 0.0 for slot in range(48)]
+            rep_plan = {
+                **(rep_plan or {}),
+                "charging_schedule_48": ch_48,
+                "discharging_schedule_48": dis_48,
+                "planned_cycles_count": max((rep_plan or {}).get("planned_cycles_count", 0), 1 if (eff_ch and eff_dis) else 0),
+                "overridden_from_monthly_hours": True,
+            }
+
     return windows, rep_plan
 
 
@@ -242,7 +386,9 @@ def simulate_tou_peak_shaving(
     soc_max_f = bess_params["soc_max"]
     soc_init_f = bess_params["initial_soc"]
     reserve_f = bess_params.get("demand_reserve_soc")
-    reserve_f = soc_min_f if reserve_f is None else max(soc_min_f, min(soc_max_f, float(reserve_f)))
+    reserve_f = soc_min_f if reserve_f is None else float(reserve_f)
+    if not (soc_min_f <= reserve_f <= soc_max_f):
+        raise ValueError(f"bess_params.demand_reserve_soc ({reserve_f}) must lie within [soc_min={soc_min_f}, soc_max={soc_max_f}]")
     rte = bess_params["round_trip_efficiency"]
     allow_grid_ch = bess_params["allow_grid_charging"] if allow_grid_override is None else allow_grid_override
     peak_limit_cfg = bess_params.get("peak_shaving_limit_kw")
@@ -319,7 +465,7 @@ def simulate_tou_peak_shaving(
             # Priority 3: Valley charge (PV excess + anti-spike grid charging capped by monthly peak ceiling)
             elif h in ch_hours:
                 if allow_grid_ch and has_load:
-                    if dc_cfg is not None and base_month_peaks[m] > 0:
+                    if dc_cfg is not None:
                         base_ceil = base_month_peaks[m] * margin
                         eff_ceil = min(peak_limit, base_ceil) if peak_limit_cfg is not None else base_ceil
                     elif peak_limit_cfg is not None:
@@ -381,21 +527,9 @@ def simulate_tou_peak_shaving(
         actual_bill += a_bill
         export_rev += e_rev
 
-    y1_demand_savings = 0.0
-    avg_peak_red = 0.0
-    if dc_cfg is not None and has_load:
-        rate = dc_cfg["demand_rate_per_kw_month"]
-        active_months = dc_cfg["months"]
-        base_dc = sum(base_month_peaks[m] * rate for m in active_months)
-        act_dc = sum(act_month_peaks[m] * rate for m in active_months)
-        avg_peak_red = sum(base_month_peaks[m] - act_month_peaks[m] for m in active_months) / max(1, len(active_months))
-        if dc_cfg["billing_mode"] == "demand":
-            y1_demand_savings = base_dc - act_dc
-        elif dc_cfg["billing_mode"] == "capacity":
-            y1_demand_savings = 0.0
-        else:
-            cap_charge = len(active_months) * dc_cfg["contract_capacity_kva"] * dc_cfg["capacity_rate_per_kva_month"]
-            y1_demand_savings = min(base_dc, cap_charge) - min(act_dc, cap_charge)
+    y1_demand_savings, avg_peak_red = compute_demand_charge_savings(
+        dc_cfg, has_load, base_month_peaks, act_month_peaks,
+    )
 
     y1_energy_kwh = sum(pv_list) * dt
     y1_energy_benefit = export_rev + (baseline_bill - actual_bill)
@@ -461,6 +595,49 @@ def format_bess_accounting_html(bess_optimization: dict[str, Any], *, language: 
         + "</tbody></table>"
         + f"<p style='font-size:12px;color:#64748b;margin-top:8px'>{html.escape(note)}</p></div>"
     )
+
+
+def compute_demand_charge_savings(
+    dc_cfg: dict[str, Any] | None,
+    has_load: bool,
+    base_month_peaks: list[float],
+    act_month_peaks: list[float],
+) -> tuple[float, float]:
+    """Compute annual demand-charge savings and average monthly peak reduction across active billing months."""
+    if dc_cfg is None or not has_load:
+        return 0.0, 0.0
+    rate = dc_cfg["demand_rate_per_kw_month"]
+    active_months = dc_cfg["months"]
+    base_dc = sum(base_month_peaks[m] * rate for m in active_months)
+    act_dc = sum(act_month_peaks[m] * rate for m in active_months)
+    avg_peak_red = sum(base_month_peaks[m] - act_month_peaks[m] for m in active_months) / max(1, len(active_months))
+    if dc_cfg["billing_mode"] == "demand":
+        return base_dc - act_dc, avg_peak_red
+    if dc_cfg["billing_mode"] == "capacity":
+        return 0.0, avg_peak_red
+    cap_charge = len(active_months) * dc_cfg["contract_capacity_kva"] * dc_cfg["capacity_rate_per_kva_month"]
+    return min(base_dc, cap_charge) - min(act_dc, cap_charge), avg_peak_red
+
+
+def compute_pareto_frontier(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Non-dominated Pareto frontier minimizing CAPEX and maximizing NPV."""
+    ordered = sorted(candidates, key=lambda c: (c["capex_total"], -c["npv"]))
+    frontier: list[dict[str, Any]] = []
+    best_npv = -math.inf
+    for item in ordered:
+        if item["npv"] > best_npv + 1e-6:
+            best_npv = item["npv"]
+            frontier.append({
+                "label": item["label"],
+                "strategy": item["strategy"],
+                "bess_kwh": item["bess_kwh"],
+                "pcs_kw": item["pcs_kw"],
+                "capex_total": item["capex_total"],
+                "npv": item["npv"],
+                "irr_pct": item["irr_pct"],
+                "simple_payback_years": item["simple_payback_years"],
+            })
+    return frontier
 
 
 def build_accounting_breakdown(

@@ -24,6 +24,7 @@ from pvsyst_auto.scene.exclusions import rect_overlaps_polygon
 from pvsyst_auto.scene.roof_layout import plan_roof_auto_layout
 from pvsyst_auto.workflows.design_selector import compare_design_options
 from pvsyst_auto.workflows.house import run_house_task
+from pvsyst_auto.workflows.house_auto import hydrate_house_auto_layout
 from tests._fixtures import FakeCliBase, init_workspace, roof_mesh, write_utf8_crlf
 
 
@@ -312,6 +313,145 @@ class RoofAutoLayoutTests(unittest.TestCase):
             )
             self.assertEqual(off_res["house"]["meshes"][0]["name"], "OffsetFlat")
             self.assertTrue(all(10.0 <= t["origin_m"][0] <= 34.0 and 20.0 <= t["origin_m"][1] <= 36.0 for t in off_res["layout"]["tables"]))
+
+    def test_astra_r2_rooftop_sizing_geometry_and_selector_regressions(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws, comp, store, cli = _seed_roof_workspace(Path(td))
+            # P1 #1: 4-MPPT 50kW OND allocates 2 inverters (not 16) for ~84 kWp array
+            # P1 #2: Voltage-blocked OND (VAbsMax=200V) propagates electrical sizing failure instead of falling back to 18 modules
+            low_v_ond = synthesize_ond_from_datasheet(
+                manufacturer="RoofInv", model="LowV50K", pnom_ac_kw=50.0, pmax_ac_kw=55.0,
+                vmpp_min_v=100.0, vmpp_max_v=180.0, vabs_max_v=200.0,
+                nb_mppt=4, nb_inputs=8, idc_max_a=140.0, effic_max_pct=98.0, effic_euro_pct=97.5,
+            )[0]
+            write_utf8_crlf(ws / "ComposPV" / "Inverters" / "LowV_50kW.OND", low_v_ond)
+            base_auto_req = {
+                "site_name": "RoofSite.SIT", "met_name": "RoofSite.MET",
+                "pan_name": "RoofLab_450W.PAN", "ond_name": "RoofInv_50kW.OND",
+                "new_project": "AutoSize.PRJ", "variant_name": "Auto", "year": 2024,
+                "auto_layout": {
+                    "mode": "roof_flat_tilted",
+                    "roof": {"length_m": 32.0, "width_m": 22.0, "eave_height_m": 5.0},
+                    "tilt_deg": 15.0, "pitch_m": 2.3, "target_dc_kw": 86.4,
+                },
+            }
+            hydrated, _ = hydrate_house_auto_layout(store, comp, base_auto_req)
+            self.assertEqual(hydrated["subarrays"][0]["n_inverter"], 2)
+            with self.assertRaises(ValueError):
+                hydrate_house_auto_layout(store, comp, {**base_auto_req, "ond_name": "LowV_50kW.OND"})
+
+            # P1 #4: 50 km roof rejects immediately under grid work budget rather than allocating GBs
+            with self.assertRaisesRegex(ValueError, "planning budget"):
+                plan_roof_auto_layout(
+                    workspace=ws,
+                    auto_layout={"mode": "roof_flat_tilted", "roof": {"length_m": 50000.0, "width_m": 50000.0}, "tilt_deg": 15.0, "pitch_m": 2.5},
+                    module_geometry={"name": "RL450", "nom_power": 450.0, "width_m": 1.134, "length_m": 1.722, "depth_m": 0.03},
+                    modules_per_string=12,
+                )
+
+            # P1 #5 & P2 #5 & P2 #8: Narrow notch blocked, courtyard hole protected + mesh parapets + invalid index -> ValueError
+            notch_poly = [[0.0, 0.0], [20.0, 0.0], [20.0, 12.0], [10.4, 12.0], [10.0, 6.0], [9.6, 12.0], [0.0, 12.0]]
+            notch_plan = plan_roof_auto_layout(
+                workspace=ws,
+                auto_layout={"mode": "roof_flush", "roof": {"roof_polygon": notch_poly, "setback_m": 0.6}, "modules_per_string": 6},
+                module_geometry={"name": "M", "nom_power": 450.0, "width_m": 1.134, "length_m": 1.722, "depth_m": 0.03},
+                modules_per_string=6,
+            )
+            notch_cut = [(9.6, 6.0), (10.4, 6.0), (10.4, 12.0), (9.6, 12.0)]
+            for tbl in notch_plan["layout"]["tables"]:
+                ox, oy, _ = tbl["origin_m"]
+                span = tbl["module_columns"] * 1.134 + (tbl["module_columns"] - 1) * 0.02
+                along = tbl["module_rows"] * 1.722 + (tbl["module_rows"] - 1) * 0.02
+                self.assertFalse(rect_overlaps_polygon(ox, ox + span, oy, oy + along, notch_cut))
+
+            # Triangulated flat roof (24x24) with inner courtyard hole [8..16, 8..16]
+            verts = [
+                [0, 0, 4], [24, 0, 4], [24, 24, 4], [0, 24, 4],
+                [8, 8, 4], [16, 8, 4], [16, 16, 4], [8, 16, 4],
+            ]
+            tris = [
+                [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5],
+                [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7],
+            ]
+            hole_plan = plan_roof_auto_layout(
+                workspace=ws,
+                auto_layout={"mode": "roof_flat_tilted", "roof": {"roof_mesh": "CourtRoof", "parapet_height_m": 1.0, "parapet_thickness_m": 0.6, "setback_m": 0.05}, "tilt_deg": 10.0, "pitch_m": 2.2},
+                module_geometry={"name": "M", "nom_power": 450.0, "width_m": 1.134, "length_m": 1.722, "depth_m": 0.03},
+                modules_per_string=4,
+                existing_house={"kind": "mesh", "meshes": [{"name": "CourtRoof", "vertices": verts, "triangles": tris}]},
+            )
+            self.assertEqual(hole_plan["summary"]["parapet_wall_count"], 4)
+            courtyard = [(8.0, 8.0), (16.0, 8.0), (16.0, 16.0), (8.0, 16.0)]
+            for tbl in hole_plan["layout"]["tables"]:
+                ox, oy, _ = tbl["origin_m"]
+                span = tbl["module_columns"] * 1.134 + (tbl["module_columns"] - 1) * 0.02
+                self.assertFalse(rect_overlaps_polygon(ox, ox + span, oy, oy + 1.7, courtyard))
+                self.assertGreaterEqual(ox, 0.32 - 1e-6)
+            with self.assertRaises(ValueError):
+                plan_roof_auto_layout(
+                    workspace=ws, auto_layout={"mode": "roof_flush"},
+                    module_geometry={"name": "M", "nom_power": 450.0, "width_m": 1.134, "length_m": 1.722, "depth_m": 0.03},
+                    modules_per_string=4,
+                    existing_house={"kind": "mesh", "meshes": [{"name": "BadMesh", "vertices": [[0, 0, 4], [1, 0, 4], [1, 1, 4]], "triangles": [[0, 1, 99]]}]},
+                )
+
+            # P2 #6 & P2 #7 & P2 #9: RoofParapet_ user obstacle, gable ridge height, dome max_tables=1 rejection, guide request valid
+            obs_plan = plan_roof_auto_layout(
+                workspace=ws,
+                auto_layout={"mode": "roof_flat_tilted", "roof": {"length_m": 24.0, "width_m": 18.0, "eave_height_m": 6.0}, "tilt_deg": 12.0, "pitch_m": 2.4},
+                module_geometry={"name": "RL450", "nom_power": 450.0, "width_m": 1.134, "length_m": 1.722, "depth_m": 0.03},
+                modules_per_string=8,
+                existing_obstacles=[
+                    {"kind": "building", "name": "RoofParapet_Fake", "origin_m": [6.0, 6.0, 6.0], "length_m": 4.0, "width_m": 4.0, "height_m": 2.0},
+                    {"kind": "building", "name": "NeighborGable", "origin_m": [14.0, 6.0, 0.0], "length_m": 4.0, "width_m": 6.0, "height_m": 5.0, "roof": {"kind": "gable", "pitch_deg": 35.0}},
+                ],
+            )
+            fake_box = [(6.0, 6.0), (10.0, 6.0), (10.0, 10.0), (6.0, 10.0)]
+            gable_box = [(14.0, 6.0), (18.0, 6.0), (18.0, 12.0), (14.0, 12.0)]
+            for tbl in obs_plan["layout"]["tables"]:
+                ox, oy, _ = tbl["origin_m"]
+                span = tbl["module_columns"] * 1.134 + (tbl["module_columns"] - 1) * 0.02
+                self.assertFalse(rect_overlaps_polygon(ox, ox + span, oy, oy + 1.7, fake_box))
+                self.assertFalse(rect_overlaps_polygon(ox, ox + span, oy, oy + 1.7, gable_box))
+            with self.assertRaisesRegex(ValueError, "max_tables >= 2"):
+                plan_roof_auto_layout(
+                    workspace=ws, auto_layout={"mode": "roof_flat_dome", "roof": {"length_m": 24.0, "width_m": 18.0}, "max_tables": 1},
+                    module_geometry={"name": "RL450", "nom_power": 450.0, "width_m": 1.134, "length_m": 1.722, "depth_m": 0.03},
+                    modules_per_string=8,
+                )
+            HouseTaskRequest.model_validate({
+                "site_name": "RoofSite.SIT", "met_name": "RoofSite.MET", "new_project": "GuideEx.PRJ", "variant_name": "V1", "year": 2024,
+                "auto_layout": {"mode": "roof_flat_tilted", "roof": {"length_m": 30, "width_m": 20, "eave_height_m": 6.0, "parapet_height_m": 0.6}, "tilt_deg": 15.0, "row_spacing_m": 0.02},
+                "obstacles": [{"kind": "building", "name": "Skylight", "origin_m": [8, 8, 6], "length_m": 2, "width_m": 2, "height_m": 0.8}],
+            })
+
+            # P1 #3 & P2 #1 & P2 #2 & P2 #3 & P2 #4: Selector dome single-inverter sharing, losses forwarding, rejection codes
+            sel_base = {
+                "project_prefix": "SelR2", "year": 2024,
+                "site": {"site_dimensions_m": {"length_m": 28.0, "width_m": 20.0}, "setback_m": 0.8, "eave_height_m": 5.0},
+                "module": {"file_name": "RoofLab_450W.PAN"}, "inverter": {"file_name": "RoofInv_50kW.OND"},
+                "weather": {"mode": "existing", "sit_name": "RoofSite.SIT", "met_name": "RoofSite.MET"},
+                "architectures": ["roof_flat_dome", "roof_flat_tilted"], "include_density_variants": False,
+                "grid_ac_limit_kw": 55.0,
+                "losses": {"LIDLoss": 1.2, "PMismMPP": 1.8},
+                "financial": {"discount_rate_pct": 6.0, "project_life_years": 25},
+                "tariff": {"mode": "feed_in", "feed_in_tariff": 0.45},
+            }
+            cmp_one_inv = compare_design_options(cli, store, spec=sel_base, dry_run=True, confirm=False)
+            self.assertEqual(cmp_one_inv["status"], "ready", cmp_one_inv.get("issues"))
+            for c in cmp_one_inv["candidates"]:
+                self.assertEqual(c["inverter_count"], 1)
+                self.assertEqual(c["installed_ac_kw"], 50.0)
+            cmp_syn = compare_design_options(cli, store, spec={**sel_base, "weather": {"mode": "synthetic_from_site", "sit_name": "RoofSite.SIT"}}, dry_run=True, confirm=False)
+            self.assertEqual(cmp_syn["status"], "blocked")
+            self.assertTrue(all(r["code"] == "UNSUPPORTED_OPTION" for r in cmp_syn["rejected_candidates"]))
+            cmp_tx = compare_design_options(cli, store, spec={**sel_base, "transformers": {"iron_loss_kw": 0.2}}, dry_run=True, confirm=False)
+            self.assertTrue(all(r["code"] == "UNSUPPORTED_OPTION" for r in cmp_tx["rejected_candidates"]))
+            cmp_ac = compare_design_options(cli, store, spec={**sel_base, "grid_ac_limit_kw": 20.0, "overflow_policy": "reject"}, dry_run=True, confirm=False)
+            self.assertTrue(all(r["code"] == "EXCEEDS_GRID_AC_LIMIT" for r in cmp_ac["rejected_candidates"]))
+            no_cap = {k: v for k, v in sel_base.items() if k != "grid_ac_limit_kw"}
+            cmp_bgt = compare_design_options(cli, store, spec={**no_cap, "max_budget": 1000.0, "overflow_policy": "reject"}, dry_run=True, confirm=False)
+            self.assertTrue(all(r["code"] == "OVER_BUDGET" for r in cmp_bgt["rejected_candidates"]))
 
 
 if __name__ == "__main__":

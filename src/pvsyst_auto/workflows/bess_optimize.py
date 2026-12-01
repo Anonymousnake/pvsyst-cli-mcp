@@ -32,9 +32,13 @@ from pvsyst_auto.results import RegularResultCsv
 from pvsyst_auto.validation import finite_number as _finite
 from pvsyst_auto.workflows.bess_dispatch import (
     build_accounting_breakdown,
+    compute_demand_charge_savings,
+    compute_pareto_frontier,
     resolve_hourly_csv_load,
     resolve_monthly_tou_windows,
     simulate_tou_peak_shaving,
+    validate_bess_params,
+    windows_vary_across_year,
 )
 
 _VALID_STRATEGIES = ("self_consumption", "tou_arbitrage", "peak_shaving", "tou_peak_shaving")
@@ -92,12 +96,14 @@ def _load_baseline_series(
     hours: list[int] = []
     day_keys: list[tuple[int, int, int]] = []
     weekends: list[bool] = []
+    pv_stamps: list[Any] = []
     pv_kw: list[float] = []
     load_kw: list[float] = []
     imp_rates: list[float] = []
     exp_rates: list[float] = []
 
     for stamp, row, dt_hours in reader.iter_rows():
+        pv_stamps.append(stamp)
         if not idx:
             idx = reader.idx
             pv_col = "E_Grid" if "E_Grid" in idx else "EToGrid"
@@ -141,7 +147,12 @@ def _load_baseline_series(
         exp_rates.append(exp_r)
 
     if ext_mode == "hourly_csv":
-        load_kw = resolve_hourly_csv_load(workspace, load_profile, len(pv_kw))
+        if reader.step_minutes is not None and abs(reader.step_minutes - 60.0) > 1e-6:
+            raise ValueError(
+                f"load_profile.mode='hourly_csv' requires an hourly (60-minute) baseline PV CSV, "
+                f"got {reader.step_minutes}-minute cadence"
+            )
+        load_kw = resolve_hourly_csv_load(workspace, load_profile, len(pv_kw), pv_stamps=pv_stamps)
 
     return {
         "rows": reader.rows_count,
@@ -258,10 +269,10 @@ def _simulate_candidate_fast(
                     dis_ac_kw = min(net_load, eff_pcs, max_dis_by_soc)
                 elif h in charge_hours:
                     if allow_grid_ch and has_load:
-                        # Respect baseline peak ceiling if demand charge is active
+                        # Respect baseline peak ceiling if demand charge is active (including zero-load shutdown months)
                         grid_cap = (
                             max(0.0, base_month_peaks[m] * 0.98 - net_load)
-                            if (dc_cfg is not None and base_month_peaks[m] > 0)
+                            if dc_cfg is not None
                             else eff_pcs
                         )
                         desired_ch = min(eff_pcs, excess_pv + grid_cap)
@@ -318,22 +329,9 @@ def _simulate_candidate_fast(
         actual_bill += a_bill
         export_rev += e_rev
 
-    # Demand charge savings
-    y1_demand_savings = 0.0
-    avg_peak_red = 0.0
-    if dc_cfg is not None and has_load:
-        rate = dc_cfg["demand_rate_per_kw_month"]
-        active_months = dc_cfg["months"]
-        base_dc = sum(base_month_peaks[m] * rate for m in active_months)
-        act_dc = sum(act_month_peaks[m] * rate for m in active_months)
-        avg_peak_red = sum(base_month_peaks[m] - act_month_peaks[m] for m in active_months) / max(1, len(active_months))
-        if dc_cfg["billing_mode"] == "demand":
-            y1_demand_savings = base_dc - act_dc
-        elif dc_cfg["billing_mode"] == "capacity":
-            y1_demand_savings = 0.0
-        else:
-            cap_charge = len(active_months) * dc_cfg["contract_capacity_kva"] * dc_cfg["capacity_rate_per_kva_month"]
-            y1_demand_savings = min(base_dc, cap_charge) - min(act_dc, cap_charge)
+    y1_demand_savings, avg_peak_red = compute_demand_charge_savings(
+        dc_cfg, has_load, base_month_peaks, act_month_peaks,
+    )
 
     y1_energy_kwh = sum(pv_list) * dt
     y1_energy_benefit = export_rev + (baseline_bill - actual_bill)
@@ -359,27 +357,6 @@ def _simulate_candidate_fast(
     }
 
 
-def _compute_pareto_frontier(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Non-dominated Pareto frontier minimizing CAPEX and maximizing NPV."""
-    ordered = sorted(candidates, key=lambda c: (c["capex_total"], -c["npv"]))
-    frontier: list[dict[str, Any]] = []
-    best_npv = -math.inf
-    for item in ordered:
-        if item["npv"] > best_npv + 1e-6:
-            best_npv = item["npv"]
-            frontier.append({
-                "label": item["label"],
-                "strategy": item["strategy"],
-                "bess_kwh": item["bess_kwh"],
-                "pcs_kw": item["pcs_kw"],
-                "capex_total": item["capex_total"],
-                "npv": item["npv"],
-                "irr_pct": item["irr_pct"],
-                "simple_payback_years": item["simple_payback_years"],
-            })
-    return frontier
-
-
 def _run_stage2_verify(
     *,
     cli,
@@ -394,6 +371,7 @@ def _run_stage2_verify(
     pcs_capex_per_kw: float,
     bess_params: dict[str, Any],
     tou_plan: dict[str, Any] | None,
+    schedule_varies_by_month: bool = False,
 ) -> list[dict[str, Any]]:
     """Clone baseline variant for top-K candidates, install real AC storage, simulate via PVsystCLI, and reconcile."""
     from pvsyst_auto.energy.system import create_grid_storage_system
@@ -425,7 +403,15 @@ def _run_stage2_verify(
         # Map optimizer strategy -> PVsyst native storage strategy
         strat = cand["strategy"]
         native_grid_unsupported = strat == "tou_peak_shaving" or float(cand.get("grid_to_bat_kwh") or 0.0) > 1e-3
-        if strat in ("tou_arbitrage", "tou_peak_shaving") and tou_plan and tou_plan.get("planned_cycles_count", 0) > 0:
+        has_48_sched = bool(
+            tou_plan
+            and (
+                tou_plan.get("planned_cycles_count", 0) > 0
+                or any(v > 0.0 for v in (tou_plan.get("charging_schedule_48") or ()))
+                or any(v > 0.0 for v in (tou_plan.get("discharging_schedule_48") or ()))
+            )
+        )
+        if strat in ("tou_arbitrage", "tou_peak_shaving") and has_48_sched:
             storage_cfg = {
                 "coupling": "ac_coupled",
                 "strategy": "power_shift",
@@ -547,9 +533,19 @@ def _run_stage2_verify(
                 ),
             },
         }
-        if native_grid_unsupported:
-            comp_entry["pvsyst_native_grid_charge_unsupported"] = True
-            comp_entry["reconciliation_scope"] = "pvsyst_native_pv_only_baseline"
+        sched_non_equiv = (storage_cfg.get("strategy") == "power_shift") and schedule_varies_by_month
+        comp_entry["annual_schedule_equivalence_verified"] = not sched_non_equiv
+        if native_grid_unsupported or sched_non_equiv:
+            if native_grid_unsupported:
+                comp_entry["pvsyst_native_grid_charge_unsupported"] = True
+            comp_entry["reconciliation_scope"] = (
+                "pvsyst_native_pv_only_baseline" if native_grid_unsupported else "representative_daily_schedule_only"
+            )
+            if sched_non_equiv:
+                comp_entry["warnings"] = [
+                    *comp_entry["warnings"],
+                    "PVsyst native PowerShift uses a single fixed 48-slot daily schedule year-round and cannot reproduce monthly/day-type schedule overrides.",
+                ]
             if (acct := cand.get("accounting_breakdown")) and acct.get("extended_grid_charge_delta"):
                 comp_entry["extended_grid_charge_delta"] = acct["extended_grid_charge_delta"]
         comparisons.append(comp_entry)
@@ -613,51 +609,35 @@ def optimize_bess_sizing(
     if total_combos > 200:
         raise ValueError(f"Grid size {total_combos} exceeds maximum 200 combinations")
 
-    bp_raw = dict(bess_params or {})
-    bp = {
-        "soc_min": _finite(bp_raw.get("soc_min", 0.10), "bess_params.soc_min", minimum=0.0, maximum=0.9),
-        "soc_max": _finite(bp_raw.get("soc_max", 0.95), "bess_params.soc_max", minimum=0.1, maximum=1.0),
-        "initial_soc": _finite(bp_raw.get("initial_soc", 0.20), "bess_params.initial_soc", minimum=0.0, maximum=1.0),
-        "round_trip_efficiency": _finite(bp_raw.get("round_trip_efficiency", 0.88), "bess_params.round_trip_efficiency", minimum=0.5, maximum=1.0),
-        "allow_grid_charging": bool(bp_raw.get("allow_grid_charging", True)),
-        "cycles_per_day": int(bp_raw.get("cycles_per_day", 2)),
-        "min_spread": _finite(bp_raw.get("min_spread", 0.05), "bess_params.min_spread", minimum=0.0),
-        "peak_shaving_limit_kw": (
-            _finite(bp_raw["peak_shaving_limit_kw"], "bess_params.peak_shaving_limit_kw", minimum=0.0)
-            if bp_raw.get("peak_shaving_limit_kw") is not None else None
-        ),
-        "demand_reserve_soc": (
-            _finite(bp_raw["demand_reserve_soc"], "bess_params.demand_reserve_soc", minimum=0.0, maximum=1.0)
-            if bp_raw.get("demand_reserve_soc") is not None else None
-        ),
-        "max_daily_cycles": (
-            _finite(bp_raw["max_daily_cycles"], "bess_params.max_daily_cycles", minimum=0.01, maximum=4.0)
-            if bp_raw.get("max_daily_cycles") is not None else None
-        ),
-        "monthly_charge_hours": bp_raw.get("monthly_charge_hours"),
-        "monthly_discharge_hours": bp_raw.get("monthly_discharge_hours"),
-        "grid_charge_peak_margin": _finite(bp_raw.get("grid_charge_peak_margin", 0.98), "bess_params.grid_charge_peak_margin", minimum=0.5, maximum=1.0),
-    }
-    if bp["soc_min"] >= bp["soc_max"]:
-        raise ValueError("bess_params.soc_min must be < bess_params.soc_max")
+    bp = validate_bess_params(bess_params)
+    tou_windows, tou_plan = resolve_monthly_tou_windows(
+        tariff=tariff, tar_cfg=tar_cfg, bess_params=bp, max_pcs=max(pcs_grid),
+    )
+    sched_varies = windows_vary_across_year(tou_windows)
 
     uses_legacy_annual_tou = "tou_arbitrage" in strat_list or (
         "peak_shaving" in strat_list and bp["allow_grid_charging"]
     )
     all_months = frozenset(range(1, 13))
-    if tar_cfg["mode"] == "tou" and uses_legacy_annual_tou and any(
-        period["months"] not in (None, all_months) or period["day_type"] != "all"
-        for period in tar_cfg["tou_schedule"]
+    if uses_legacy_annual_tou and (
+        sched_varies
+        or bp.get("monthly_charge_hours") is not None
+        or bp.get("monthly_discharge_hours") is not None
+        or (
+            tar_cfg["mode"] == "tou"
+            and any(
+                period["months"] not in (None, all_months) or period["day_type"] != "all"
+                for period in tar_cfg["tou_schedule"]
+            )
+        )
     ):
-        raise ValueError("BESS TOU dispatch does not support month- or day-specific tariff windows")
+        raise ValueError(
+            "Legacy BESS strategies (tou_arbitrage / peak_shaving with grid charging) do not support "
+            "month- or day-specific TOU windows or monthly hour overrides; use strategy='tou_peak_shaving'"
+        )
 
     csv_path = _resolve_result_csv(workspace, baseline_csv)
     series = _load_baseline_series(csv_path, tariff=tar_cfg, load_profile=load_profile, workspace=workspace)
-
-    # Derive per-(month, day_type) TOU charge/discharge windows + representative plan
-    tou_windows, tou_plan = resolve_monthly_tou_windows(
-        tariff=tariff, tar_cfg=tar_cfg, bess_params=bp, max_pcs=max(pcs_grid),
-    )
     charge_hours, discharge_hours = tou_windows[(1, "weekday")]
 
     candidates: list[dict[str, Any]] = []
@@ -772,7 +752,7 @@ def optimize_bess_sizing(
         item["rank"] = r_i
 
     best = ranked[0]
-    pareto = _compute_pareto_frontier(ranked)
+    pareto = compute_pareto_frontier(ranked)
 
     # Build 2D heatmap for the winning non-zero strategy (or first requested strategy)
     hm_strategy = best["strategy"] if best["strategy"] in _VALID_STRATEGIES else strat_list[0]
@@ -872,6 +852,7 @@ def optimize_bess_sizing(
                 pcs_capex_per_kw=pcs_capex_kw,
                 bess_params=bp,
                 tou_plan=tou_plan,
+                schedule_varies_by_month=sched_varies,
             )
             stage2_status = "verified"
 

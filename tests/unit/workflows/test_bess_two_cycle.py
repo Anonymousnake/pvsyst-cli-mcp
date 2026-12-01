@@ -208,6 +208,75 @@ class BessTwoCycleDispatchTests(unittest.TestCase):
         self.assertEqual(comp["reconciliation_scope"], "pvsyst_native_pv_only_baseline")
         self.assertIn("extended_grid_charge_delta", comp)
 
+    def test_astra_r2_load_alignment_zero_peak_reserve_and_schedule_regressions(self):
+        pv_csv = _write_pv_csv(self.root / "Results" / "r2_pv.csv", days=3, start="2024-03-01")
+        t0 = datetime(2024, 3, 1)
+        # P1 #6: shifted timestamps of matching length must fail alignment
+        shifted_lines = ["Date,Load_kW"]
+        for i in range(72):
+            shifted_lines.append(f"{(t0 + timedelta(hours=i + 1)).strftime('%Y-%m-%d %H:%M')},50.0")
+        write_utf8_crlf(self.root / "LoadProfiles" / "shifted.csv", "\n".join(shifted_lines) + "\n", bom=False)
+        with self.assertRaisesRegex(ValueError, "timestamp mismatch"):
+            _load_baseline_series(pv_csv, tariff=_validate_tariff(_ci_two_cycle_tou()), load_profile={"mode": "hourly_csv", "csv_name": "shifted.csv"}, workspace=self.root)
+
+        # P2 #10: prepared v1 manifest with tampered/non-csv or outside-folder absolute ref fails cleanly
+        (self.root / "Results" / "bad_abs_manifest.json").write_text(
+            json.dumps({"normalized_csv": str(self.root / "Projects" / "not_load.txt")}), encoding="utf-8"
+        )
+        with self.assertRaises(ValueError):
+            _load_baseline_series(pv_csv, tariff=_validate_tariff(_ci_two_cycle_tou()), load_profile={"mode": "hourly_csv", "load_manifest_name": "bad_abs_manifest.json"}, workspace=self.root)
+
+        # P2 #11: zero-load shutdown month under demand tariff never creates new billed peak
+        shut_lines = ["Date,Load_kW"]
+        for i in range(72):
+            shut_lines.append(f"{(t0 + timedelta(hours=i)).strftime('%Y-%m-%d %H:%M')},0.0")
+        write_utf8_crlf(self.root / "LoadProfiles" / "shutdown.csv", "\n".join(shut_lines) + "\n", bom=False)
+        tariff_dc = _ci_two_cycle_tou(seasonal=False)
+        tar_cfg = _validate_tariff(tariff_dc)
+        shut_series = _load_baseline_series(pv_csv, tariff=tar_cfg, load_profile={"mode": "hourly_csv", "csv_name": "shutdown.csv"}, workspace=self.root)
+        bp = {"soc_min": 0.1, "soc_max": 0.95, "initial_soc": 0.2, "round_trip_efficiency": 0.88, "allow_grid_charging": True, "cycles_per_day": 2, "min_spread": 0.05}
+        win, _ = resolve_monthly_tou_windows(tariff=tariff_dc, tar_cfg=tar_cfg, bess_params=bp, max_pcs=50.0)
+        sim_shut = simulate_tou_peak_shaving(series=shut_series, bess_kwh=100.0, pcs_kw=50.0, tariff=tar_cfg, bess_params=bp, windows=win)
+        self.assertLessEqual(sim_shut["max_monthly_peak_increase_kw"], 0.0)
+
+        # P2 #13 & P2 #14: out-of-range demand_reserve_soc & monthly_*_hours on legacy tou_arbitrage fail consistently upfront
+        with self.assertRaisesRegex(ValueError, "demand_reserve_soc"):
+            optimize_bess_sizing(
+                workspace=self.root, baseline_csv=pv_csv.name, installed_dc_kw=100.0,
+                bess_kwh_values=[100.0], pcs_kw_values=[50.0], strategies=["tou_peak_shaving"],
+                load_profile={"mode": "constant", "power_kw": 60.0}, tariff=tariff_dc,
+                financial={"fixed_capex": 100000.0, "battery_capex_per_kwh": 900.0},
+                bess_params={"soc_min": 0.20, "soc_max": 0.90, "demand_reserve_soc": 0.05},
+            )
+        with self.assertRaisesRegex(ValueError, "monthly hour overrides"):
+            optimize_bess_sizing(
+                workspace=self.root, baseline_csv=pv_csv.name, installed_dc_kw=100.0,
+                bess_kwh_values=[100.0], pcs_kw_values=[50.0], strategies=["tou_arbitrage"],
+                load_profile={"mode": "constant", "power_kw": 60.0}, tariff=tariff_dc,
+                financial={"fixed_capex": 100000.0, "battery_capex_per_kwh": 900.0},
+                bess_params={"monthly_charge_hours": {"1": [0, 1], "7": [2, 3]}},
+            )
+
+        # P2 #12: Stage 2 discloses annual_schedule_equivalence_verified=False when seasonal windows vary across the year
+        (self.root / "Projects" / "CI_R2.PRJ").write_text("PVObject_=pvProject\n", encoding="utf-8")
+        (self.root / "Projects" / "CI_R2.VC0").write_text("PVObject_=pvVariant\n", encoding="utf-8")
+        fake_cli = MagicMock(workspace=self.root)
+        fake_cli.run_simulation.side_effect = lambda p, v, *, out_csv, **kw: (_write_pv_csv(Path(out_csv), days=3, start="2024-03-01"), {"warnings": []})[1]
+        store = VariantStore(self.root, ComponentStore(self.root))
+        with patch("pvsyst_auto.energy.system.create_grid_storage_system", return_value={"status": "created"}):
+            res_s2 = optimize_bess_sizing(
+                workspace=self.root, cli=fake_cli, store=store, baseline_csv=pv_csv.name,
+                installed_dc_kw=100.0, bess_kwh_values=[100.0], pcs_kw_values=[50.0],
+                strategies=["tou_peak_shaving"], load_profile={"mode": "constant", "power_kw": 60.0},
+                tariff=tariff_dc, financial={"fixed_capex": 100000.0, "battery_capex_per_kwh": 900.0},
+                bess_params={"monthly_charge_hours": {"1": [1, 2], "7": [13, 14]}},
+                verify_top_k=1, verify_config={"project": "CI_R2.PRJ", "source_variant": "VC0", "battery_file_name": "LFP.BTR", "battery_unit_kwh": 100.0},
+                dry_run=False, confirm=True,
+            )
+        comp_s2 = res_s2["stage2_verification"]["verified_comparisons"][0]
+        self.assertFalse(comp_s2["annual_schedule_equivalence_verified"])
+        self.assertTrue(any("48-slot" in w for w in comp_s2["warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main()

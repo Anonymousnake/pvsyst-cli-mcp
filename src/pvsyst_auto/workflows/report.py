@@ -135,6 +135,11 @@ def _summarize_multi_csv_for_report(csv_paths: list[Path], weights: list[float])
     per_meta: list[dict[str, Any]] = []
     has_load = False
     monthly_pv_kwh = dict.fromkeys(range(1, 13), 0.0)
+    monthly_sc_kwh = dict.fromkeys(range(1, 13), 0.0)
+    monthly_exp_kwh = dict.fromkeys(range(1, 13), 0.0)
+    monthly_imp_kwh = dict.fromkeys(range(1, 13), 0.0)
+    monthly_bpk_kw = dict.fromkeys(range(1, 13), 0.0)
+    monthly_apk_kw = dict.fromkeys(range(1, 13), 0.0)
     monthly_pr_num = dict.fromkeys(range(1, 13), 0.0)
     monthly_pr_den = dict.fromkeys(range(1, 13), 0.0)
     loss_cols = ("EArray", "E_Grid", "EToGrid", "IL_Pmax", "IL_Vmax", "IL_Vmin", "IL_Imax", "ShdElec", "EGrdLim", "EUnused")
@@ -156,6 +161,7 @@ def _summarize_multi_csv_for_report(csv_paths: list[Path], weights: list[float])
                         loss_kwh_sums.setdefault(lc, 0.0)
             has_load = any(m["has_load"] for m in per_meta)
 
+        step_load_kw, step_imp_kw = 0.0, 0.0
         for meta, w, (_, row_data, dt_k) in zip(per_meta, weights, items):
             idx, reader_k = meta["idx"], meta["reader"]
             for lc in loss_cols:
@@ -173,9 +179,16 @@ def _summarize_multi_csv_for_report(csv_paths: list[Path], weights: list[float])
                     e_imp = -raw_eg
                 else:
                     e_imp = 0.0
-                monthly_pv_kwh[stamp.month] += w * (e_exp + max(0.0, e_user - e_imp))
+                e_sc = max(0.0, e_user - e_imp)
+                monthly_pv_kwh[stamp.month] += w * (e_exp + e_sc)
+                monthly_sc_kwh[stamp.month] += w * e_sc
+                monthly_exp_kwh[stamp.month] += w * e_exp
+                monthly_imp_kwh[stamp.month] += w * e_imp
+                step_load_kw += w * (e_user / dt_k if dt_k > 0 else 0.0)
+                step_imp_kw += w * (e_imp / dt_k if dt_k > 0 else 0.0)
             else:
                 monthly_pv_kwh[stamp.month] += w * e_exp
+                monthly_exp_kwh[stamp.month] += w * e_exp
 
             if "PR" in idx and "GlobInc" in idx:
                 gi, pr = row_data[idx["GlobInc"]], row_data[idx["PR"]]
@@ -186,6 +199,9 @@ def _summarize_multi_csv_for_report(csv_paths: list[Path], weights: list[float])
                     weight = w * gi * info[0] * (dt_k if info[1] else 1.0)
                     monthly_pr_num[stamp.month] += weight * float(pr) * meta["pr_scale"]
                     monthly_pr_den[stamp.month] += weight
+        if has_load:
+            monthly_bpk_kw[stamp.month] = max(monthly_bpk_kw[stamp.month], step_load_kw)
+            monthly_apk_kw[stamp.month] = max(monthly_apk_kw[stamp.month], step_imp_kw)
 
     rows = readers[0].rows_count
     step_hours = (readers[0].step_minutes if readers[0].step_minutes else 60.0) / 60.0
@@ -194,6 +210,11 @@ def _summarize_multi_csv_for_report(csv_paths: list[Path], weights: list[float])
     return {
         "rows": rows, "step_minutes": step_hours * 60.0, "has_load": has_load,
         "monthly_kwh": [round(monthly_pv_kwh[m], 2) for m in range(1, 13)],
+        "monthly_self_consumed_kwh": [round(monthly_sc_kwh[m], 2) for m in range(1, 13)],
+        "monthly_export_kwh": [round(monthly_exp_kwh[m], 2) for m in range(1, 13)],
+        "monthly_grid_import_kwh": [round(monthly_imp_kwh[m], 2) for m in range(1, 13)],
+        "monthly_baseline_peak_kw": [round(monthly_bpk_kw[m], 2) for m in range(1, 13)],
+        "monthly_actual_peak_kw": [round(monthly_apk_kw[m], 2) for m in range(1, 13)],
         "monthly_pr_pct": [round((monthly_pr_num[m] / monthly_pr_den[m]) * 100.0, 2) if monthly_pr_den[m] > 0 else None for m in range(1, 13)],
         "overall_weighted_pr": round(overall_weighted_pr, 4) if overall_weighted_pr is not None else None,
         "losses_kwh": {col: round(loss_kwh_sums[col], 2) for col in loss_cols if col in loss_seen},
@@ -702,6 +723,7 @@ def generate_report(
     kpi_html = "".join(f'<div class="kpi"><div class="kpi-label">{html.escape(lbl)}</div><div class="kpi-val">{html.escape(val)}</div></div>' for lbl, val in kpis)
 
     ranking_rows_html = []
+    display_ranking: list[dict[str, Any]] | None = None
     if econ_result:
         label_order = {sc["label"]: idx for idx, sc in enumerate(parsed_scenarios)}
         if rank_by == "annual_yield_kwh":
@@ -724,6 +746,10 @@ def generate_report(
             ordered_ranking = econ_result["ranking"]
             has_winner = econ_result.get("best_scenario") is not None
             rank_labels = [(str(r["rank"]) if has_winner else "—") for r in ordered_ranking]
+        display_ranking = [
+            {**row, "rank": (int(dl) if dl.isdigit() else row.get("rank"))}
+            for dl, row in zip(rank_labels, ordered_ranking)
+        ]
         for disp_rank, row in zip(rank_labels, ordered_ranking):
             sc_match = next((s for s in parsed_scenarios if s["label"] == row["label"]), None)
             pr_val = (sc_match["diagnostics"]["weighted_pr"] * 100.0) if (sc_match and sc_match["diagnostics"].get("weighted_pr") is not None) else None
@@ -742,7 +768,19 @@ def generate_report(
             f"<tbody>{''.join(ranking_rows_html)}</tbody></table>"
         )
     else:
-        for i, sc in enumerate(sorted(parsed_scenarios, key=lambda s: -s["stats"]["annual_e_grid_kwh"]), start=1):
+        ordered_no_econ = sorted(
+            parsed_scenarios,
+            key=(
+                (lambda s: -(float(s["stats"]["annual_e_grid_kwh"]) / float(s["installed_dc_kw"])) if (s.get("installed_dc_kw") and s["installed_dc_kw"] > 0) else 0.0)
+                if rank_by == "specific_yield"
+                else (lambda s: -s["stats"]["annual_e_grid_kwh"])
+            ),
+        )
+        display_ranking = [
+            {"rank": i, "label": sc["label"], "year1_energy_kwh": sc["stats"]["annual_e_grid_kwh"], "capex_total": 0.0}
+            for i, sc in enumerate(ordered_no_econ, start=1)
+        ]
+        for i, sc in enumerate(ordered_no_econ, start=1):
             pr_val = (sc["diagnostics"]["weighted_pr"] * 100.0) if sc["diagnostics"].get("weighted_pr") is not None else None
             ranking_rows_html.append(f"<tr><td>#{i}</td><td><strong>{html.escape(sc['label'])}</strong></td><td>{_fmt_num(sc['stats']['annual_e_grid_kwh'], 1)}</td><td>{_fmt_num(pr_val, 2)}</td></tr>")
         ranking_table = f"<table><thead><tr><th>{t['col_rank']}</th><th>{t['col_scenario']}</th><th>{t['col_yield']}</th><th>{t['col_pr']}</th></tr></thead><tbody>{''.join(ranking_rows_html)}</tbody></table>"
@@ -816,16 +854,22 @@ def generate_report(
 </body>
 </html>
 """
-    excel_meta: dict[str, Any] = {}
-    if excel_path is not None:
-        from pvsyst_auto.workflows.excel_report import generate_excel_workbook
-        excel_meta = generate_excel_workbook(
-            output_path=excel_path, title=title, language=language,
-            parsed_scenarios=parsed_scenarios, primary=primary,
-            econ_result=econ_result, financial=financial, bess_optimization=bess_optimization,
-        )
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(doc, encoding="utf-8")
+    from pvsyst_auto.workflows.excel_report import publish_staged_report_files
+
+    excel_meta = publish_staged_report_files(
+        html_doc=doc,
+        html_path=out_path,
+        excel_path=excel_path,
+        overwrite=overwrite,
+        excel_kwargs=(
+            {
+                "title": title, "language": language, "parsed_scenarios": parsed_scenarios,
+                "primary": primary, "econ_result": econ_result, "financial": financial,
+                "bess_optimization": bess_optimization, "display_ranking": display_ranking,
+            }
+            if excel_path is not None else None
+        ),
+    )
     out_res = {
         "status": "generated", "dry_run": False, "report_path": str(out_path),
         "report_name": out_path.name, "bytes": out_path.stat().st_size, "language": language,

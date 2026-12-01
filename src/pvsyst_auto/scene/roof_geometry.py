@@ -126,6 +126,39 @@ def extrude_roof_prism(
     return {"name": name, "vertices": vertices, "triangles": faces}
 
 
+def parapet_walls_3d(
+    perimeter_3d: list[list[float]],
+    *,
+    parapet_height_m: float,
+    thickness_m: float,
+    max_walls: int = 32,
+) -> list[dict[str, Any]]:
+    """Build WallObstacle segments along an ordered 3D roof perimeter."""
+    if parapet_height_m <= 0.0:
+        return []
+    if len(perimeter_3d) > max_walls:
+        raise ValueError(
+            f"Roof perimeter has {len(perimeter_3d)} edges, exceeding {max_walls} parapet segments; "
+            "simplify roof_polygon vertices or omit parapet_height_m"
+        )
+    walls: list[dict[str, Any]] = []
+    n = len(perimeter_3d)
+    for idx in range(n):
+        p1 = perimeter_3d[idx]
+        p2 = perimeter_3d[(idx + 1) % n]
+        if math.hypot(p2[0] - p1[0], p2[1] - p1[1]) <= 0.05:
+            continue
+        walls.append({
+            "kind": "wall",
+            "name": f"RoofParapet_{len(walls) + 1:02d}",
+            "start_m": [round(float(p1[0]), 6), round(float(p1[1]), 6), round(float(p1[2]), 6)],
+            "end_m": [round(float(p2[0]), 6), round(float(p2[1]), 6), round(float(p2[2]), 6)],
+            "height_m": round(float(parapet_height_m), 6),
+            "thickness_m": round(float(thickness_m), 6),
+        })
+    return walls
+
+
 def parapet_walls(
     poly_ccw: list[tuple[float, float]],
     *,
@@ -139,30 +172,10 @@ def parapet_walls(
     if parapet_height_m <= 0.0:
         return []
     pts = ensure_ccw(poly_ccw)
-    if len(pts) > max_walls:
-        raise ValueError(
-            f"Roof perimeter has {len(pts)} edges, exceeding {max_walls} parapet segments; "
-            "simplify roof_polygon vertices or omit parapet_height_m"
-        )
     y_min = min(p[1] for p in pts)
     slope = math.tan(math.radians(roof_tilt_deg)) if roof_tilt_deg > 0 else 0.0
-    walls: list[dict[str, Any]] = []
-    for idx in range(len(pts)):
-        x1, y1 = pts[idx]
-        x2, y2 = pts[(idx + 1) % len(pts)]
-        if math.hypot(x2 - x1, y2 - y1) <= 0.05:
-            continue
-        z1 = round(eave_height_m + (y1 - y_min) * slope, 6)
-        z2 = round(eave_height_m + (y2 - y_min) * slope, 6)
-        walls.append({
-            "kind": "wall",
-            "name": f"RoofParapet_{len(walls) + 1:02d}",
-            "start_m": [round(x1, 6), round(y1, 6), z1],
-            "end_m": [round(x2, 6), round(y2, 6), z2],
-            "height_m": round(float(parapet_height_m), 6),
-            "thickness_m": round(float(thickness_m), 6),
-        })
-    return walls
+    perim = [[x, y, eave_height_m + (y - y_min) * slope] for x, y in pts]
+    return parapet_walls_3d(perim, parapet_height_m=parapet_height_m, thickness_m=thickness_m, max_walls=max_walls)
 
 
 def obstacle_cutout_polygons(
@@ -174,7 +187,7 @@ def obstacle_cutout_polygons(
     """Extract 2D XY exclusion boxes for obstacles overlapping/above roof surface."""
     cutouts: list[list[tuple[float, float]]] = []
     for obs in obstacles:
-        if not isinstance(obs, dict) or str(obs.get("name") or "").startswith("RoofParapet_"):
+        if not isinstance(obs, dict):
             continue
         kind = obs.get("kind")
         xs: list[float] = []
@@ -189,7 +202,13 @@ def obstacle_cutout_polygons(
                     rx, ry = rotate_xy(lx, ly, rot)
                     xs.append(ox + rx)
                     ys.append(oy + ry)
-            zs = [oz, oz + h_m]
+            roof = obs.get("roof")
+            ridge_rise = 0.0
+            if isinstance(roof, dict) and roof.get("kind") == "gable":
+                pitch = float(roof.get("pitch_deg", 0.0))
+                if 0.0 < pitch < 90.0:
+                    ridge_rise = 0.5 * w_m * math.tan(math.radians(pitch))
+            zs = [oz, oz + h_m + ridge_rise]
         elif kind == "wall":
             sx, sy, sz = (float(v) for v in obs["start_m"])
             ex, ey, ez = (float(v) for v in obs["end_m"])
@@ -227,6 +246,38 @@ def extract_mesh_roof_surface(
     roof_mesh_name: str | None = None,
 ) -> dict[str, Any]:
     """Extract upward planar basis, boundary polygon, tilt, and azimuth from an existing house.meshes surface."""
+    def _validated_mesh(part: Any) -> tuple[list[list[float]], list[list[int]]]:
+        if not isinstance(part, dict):
+            raise ValueError("Each house.meshes entry must be an object")
+        m_name = str(part.get("name") or "<unnamed>")
+        verts_raw = part.get("vertices")
+        tris_raw = part.get("triangles")
+        if not isinstance(verts_raw, list) or not verts_raw:
+            raise ValueError(f"Roof mesh {m_name!r} vertices must be a non-empty list")
+        verts: list[list[float]] = []
+        for vi, v in enumerate(verts_raw):
+            if not isinstance(v, (list, tuple)) or len(v) != 3:
+                raise ValueError(f"Roof mesh {m_name!r} vertex[{vi}] must have 3 coordinates")
+            coords: list[float] = []
+            for k, val in enumerate(v):
+                if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                    raise ValueError(f"Roof mesh {m_name!r} vertex[{vi}][{k}] must be finite")
+                coords.append(float(val))
+            verts.append(coords)
+        n_v = len(verts)
+        if not isinstance(tris_raw, list) or not tris_raw:
+            raise ValueError(f"Roof mesh {m_name!r} triangles must be a non-empty list")
+        tris: list[list[int]] = []
+        for ti, f in enumerate(tris_raw):
+            if (
+                not isinstance(f, (list, tuple))
+                or len(f) != 3
+                or any(type(idx) is not int or not 0 <= idx < n_v for idx in f)
+            ):
+                raise ValueError(f"Roof mesh {m_name!r} triangle[{ti}] has invalid/out-of-range vertex index")
+            tris.append([f[0], f[1], f[2]])
+        return verts, tris
+
     def _tri_normal(verts: list[list[float]], f: list[int]) -> tuple[float, float, float]:
         a, b, c = verts[f[0]], verts[f[1]], verts[f[2]]
         ux, uy, uz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
@@ -237,9 +288,9 @@ def extract_mesh_roof_surface(
 
     candidates: list[dict[str, Any]] = []
     for part in meshes:
-        if roof_mesh_name is not None and part["name"] != roof_mesh_name:
+        if roof_mesh_name is not None and isinstance(part, dict) and part.get("name") != roof_mesh_name:
             continue
-        verts, tris = part["vertices"], part["triangles"]
+        verts, tris = _validated_mesh(part)
         up_tris = [(f, n) for f in tris if (n := _tri_normal(verts, f))[2] > 1e-4]
         if not up_tris:
             continue
@@ -287,21 +338,56 @@ def extract_mesh_roof_surface(
             edge_counts[key] = edge_counts.get(key, 0) + 1
             dir_edges.append((e0, e1))
     boundary = [(e0, e1) for e0, e1 in dir_edges if edge_counts[(min(e0, e1), max(e0, e1))] == 1]
-    next_map = {e0: e1 for e0, e1 in boundary}
-    ring: list[int] = []
-    if boundary:
-        cur = boundary[0][0]
-        while cur not in ring and cur in next_map:
+    if any(cnt > 2 for cnt in edge_counts.values()):
+        raise ValueError(f"Roof mesh {part['name']!r} has non-manifold shared interior edge")
+    out_edges: dict[int, list[int]] = {}
+    for e0, e1 in boundary:
+        out_edges.setdefault(e0, []).append(e1)
+    if len(boundary) < 3 or any(len(nxts) != 1 for nxts in out_edges.values()):
+        raise ValueError(f"Roof mesh {part['name']!r} has non-manifold or pinched boundary topology")
+    next_map = {e0: nxts[0] for e0, nxts in out_edges.items()}
+    unvisited = set(next_map)
+    rings: list[list[int]] = []
+    while unvisited:
+        start = next(e0 for e0, _ in boundary if e0 in unvisited)
+        cur = start
+        ring: list[int] = []
+        ring_seen: set[int] = set()
+        while cur in unvisited and cur not in ring_seen:
+            unvisited.remove(cur)
+            ring_seen.add(cur)
             ring.append(cur)
-            cur = next_map[cur]
+            nxt = next_map.get(cur)
+            if nxt is None:
+                raise ValueError(f"Roof mesh {part['name']!r} boundary loop failed to close")
+            cur = nxt
+        if cur != start or len(ring) < 3:
+            raise ValueError(f"Roof mesh {part['name']!r} boundary loop failed to close cleanly")
+        rings.append(ring)
+
     origin_3d = verts[chosen["up_tris"][0][0]]
-    poly_uv = [
-        (
-            sum((verts[vi][k] - origin_3d[k]) * u_hat[k] for k in range(3)),
-            sum((verts[vi][k] - origin_3d[k]) * v_hat[k] for k in range(3)),
+    outer_loops: list[list[tuple[float, float]]] = []
+    hole_loops: list[list[tuple[float, float]]] = []
+    for ring in rings:
+        loop_uv = [
+            (
+                sum((verts[vi][k] - origin_3d[k]) * u_hat[k] for k in range(3)),
+                sum((verts[vi][k] - origin_3d[k]) * v_hat[k] for k in range(3)),
+            )
+            for vi in ring
+        ]
+        area_s = signed_area_2d(loop_uv)
+        if area_s > 1e-6:
+            outer_loops.append(loop_uv)
+        elif area_s < -1e-6:
+            hole_loops.append(ensure_ccw(loop_uv))
+        else:
+            raise ValueError(f"Roof mesh {part['name']!r} contains a degenerate boundary loop")
+
+    if len(outer_loops) != 1:
+        raise ValueError(
+            f"Roof mesh {part['name']!r} must form a single connected outer roof surface (found {len(outer_loops)} islands)"
         )
-        for vi in (ring if len(ring) >= 3 else range(len(verts)))
-    ]
     return {
         "mesh_name": part["name"],
         "origin_3d": origin_3d,
@@ -310,7 +396,8 @@ def extract_mesh_roof_surface(
         "normal": (nx, ny, nz),
         "tilt_deg": tilt_deg,
         "rotation_deg": rot_deg,
-        "polygon_uv": ensure_ccw(poly_uv),
+        "polygon_uv": ensure_ccw(outer_loops[0]),
+        "hole_polygons_uv": hole_loops,
         "z_floor": min(verts[vi][2] for f in chosen["up_tris"] for vi in f),
     }
 

@@ -9,8 +9,10 @@ from typing import Any
 from pvsyst_auto.scene.dxf_import import parse_ascii_dxf
 from pvsyst_auto.scene.exclusions import (
     point_in_polygon,
+    point_segment_distance,
     polygon_area,
     rect_overlaps_any_polygon,
+    segments_intersect,
     validate_exclusion_zones,
 )
 from pvsyst_auto.scene.reader import validate_site_polygon
@@ -21,6 +23,7 @@ from pvsyst_auto.scene.roof_geometry import (
     make_support_plane_mesh,
     obstacle_cutout_polygons,
     parapet_walls,
+    parapet_walls_3d,
     planar_roof_surface_mesh,
     rotate_obstacles_xy,
     rotate_xy,
@@ -29,6 +32,7 @@ from pvsyst_auto.validation import finite_number as _finite
 
 MAX_ROOF_TABLES = 64
 MAX_ROOF_OBSTACLES = 64
+_MAX_GRID_CELLS = 250_000
 _VALID_MODES = ("roof_flush", "roof_flat_tilted", "roof_flat_dome")
 _EPS = 1e-6
 
@@ -38,24 +42,49 @@ def _rect_inside_poly_with_setback(
     poly: list[tuple[float, float]], setback_m: float,
 ) -> bool:
     corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
-    mids = [((x0 + x1) * 0.5, y0), ((x0 + x1) * 0.5, y1), (x0, (y0 + y1) * 0.5), (x1, (y0 + y1) * 0.5)]
-    if not all(point_in_polygon(px, py, poly) for px, py in corners + mids):
+    cx, cy = (x0 + x1) * 0.5, (y0 + y1) * 0.5
+    if not all(point_in_polygon(px, py, poly) for px, py in [*corners, (cx, cy)]):
         return False
-    if setback_m <= 1e-9:
-        return True
     n = len(poly)
-    for px, py in corners + mids:
+    if setback_m <= 1e-9:
+        inset = min(1e-5, (x1 - x0) * 0.25, (y1 - y0) * 0.25)
+        rx0, rx1, ry0, ry1 = x0 + inset, x1 - inset, y0 + inset, y1 - inset
+        r_edges = [
+            (rx0, ry0, rx1, ry0),
+            (rx1, ry0, rx1, ry1),
+            (rx1, ry1, rx0, ry1),
+            (rx0, ry1, rx0, ry0),
+        ]
         for i in range(n):
             ax, ay = poly[i]
             bx, by = poly[(i + 1) % n]
-            dx, dy = bx - ax, by - ay
-            lsq = dx * dx + dy * dy
-            if lsq <= 1e-12:
-                dist = math.hypot(px - ax, py - ay)
-            else:
-                t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / lsq))
-                dist = math.hypot(px - (ax + t * dx), py - (ay + t * dy))
-            if dist < setback_m - 1e-6:
+            if rx0 <= ax <= rx1 and ry0 <= ay <= ry1:
+                return False
+            for e in r_edges:
+                if segments_intersect(e[0], e[1], e[2], e[3], ax, ay, bx, by):
+                    return False
+        return True
+
+    r_edges = [
+        (x0, y0, x1, y0),
+        (x1, y0, x1, y1),
+        (x1, y1, x0, y1),
+        (x0, y1, x0, y0),
+    ]
+    tol = setback_m - 1e-6
+    for i in range(n):
+        ax, ay = poly[i]
+        bx, by = poly[(i + 1) % n]
+        for px, py in corners:
+            if point_segment_distance(px, py, ax, ay, bx, by) < tol:
+                return False
+        for px, py in ((ax, ay), (bx, by)):
+            dx = max(x0 - px, 0.0, px - x1)
+            dy = max(y0 - py, 0.0, py - y1)
+            if math.hypot(dx, dy) < tol:
+                return False
+        for e in r_edges:
+            if segments_intersect(e[0], e[1], e[2], e[3], ax, ay, bx, by):
                 return False
     return True
 
@@ -84,6 +113,11 @@ def _pack_roof_grid(
     n_rows = int(math.floor((v_max - v_min + (row_pitch_m - cell_along) + _EPS) / row_pitch_m))
     if n_cols < 1 or n_rows < 1:
         return []
+    if n_cols * n_rows > _MAX_GRID_CELLS:
+        raise ValueError(
+            f"Roof auto_layout candidate grid ({n_cols} x {n_rows} = {n_cols * n_rows} cells) "
+            f"exceeds safe planning budget ({_MAX_GRID_CELLS}); split roof polygon or increase pitch"
+        )
 
     col_step = cell_w + column_spacing_m
     grid = [[False] * n_cols for _ in range(n_rows)]
@@ -234,7 +268,7 @@ def _target_modules_for_blocks(
     else:
         n_strings = max_avail // n_mod_serie
         if target_dc_kw is not None and module_wp > 0:
-            capped_strings = max(1, math.floor(float(target_dc_kw) * 1000.0 / (n_mod_serie * module_wp)))
+            capped_strings = max(1, math.floor((float(target_dc_kw) * 1000.0 + 1e-6) / (n_mod_serie * module_wp)))
             n_strings = min(n_strings, capped_strings)
         if n_strings < 1:
             raise ValueError(f"Usable roof area fits {max_avail} modules (< 1 string of {n_mod_serie})")
@@ -324,12 +358,14 @@ def plan_roof_auto_layout(
             f"Existing roof_mesh {mesh_ctx['mesh_name']!r} is sloped away from South (rotation_deg={mesh_ctx['rotation_deg']}); "
             "single-orientation roof_flush requires South-facing (+Y upslope) orientation alignment"
         )
+    parapet_half = (0.5 * parapet_t + 0.02) if parapet_h > 0.0 else 0.0
     raw_setback = roof_cfg.get("setback_m")
     setback_m = (
         _finite(raw_setback, "setback_m", minimum=0.0)
         if raw_setback is not None
-        else (max(0.5, round(parapet_h * 0.5, 3)) if parapet_h > 0.0 else 0.5)
+        else (max(0.5, round(max(parapet_h * 0.5, parapet_half), 3)) if parapet_h > 0.0 else 0.5)
     )
+    pack_setback_m = max(setback_m, parapet_half)
 
     roof_z_floor = (mesh_ctx["z_floor"] if mesh_ctx is not None else eave_h) - 0.1
     raw_cutouts = [*excl_polys, *obstacle_cutout_polygons(user_obstacles, roof_z_floor=roof_z_floor)]
@@ -347,6 +383,7 @@ def plan_roof_auto_layout(
             ]
             for poly in raw_cutouts
         ]
+        all_cutouts.extend(mesh_ctx.get("hole_polygons_uv") or ())
     else:
         all_cutouts = raw_cutouts
     cx = sum(p[0] for p in poly_world) / len(poly_world)
@@ -367,7 +404,7 @@ def plan_roof_auto_layout(
         row_pitch = (cell_along + row_sp) * cos_plan
         eff_pitch_m = cell_along + row_sp
         raw_blocks = _pack_roof_grid(
-            poly_world, cutouts=all_cutouts, setback_m=setback_m, cell_w=cell_w, cell_along=cell_along_pack,
+            poly_world, cutouts=all_cutouts, setback_m=pack_setback_m, cell_w=cell_w, cell_along=cell_along_pack,
             column_spacing_m=col_sp, row_pitch_m=row_pitch, merge_rows=True, max_table_columns=max_table_cols, max_tables=max_tables,
         )
         trimmed = _target_modules_for_blocks(
@@ -379,6 +416,8 @@ def plan_roof_auto_layout(
             house_out = existing_house
             target_mesh = mesh_ctx["mesh_name"]
             o3, u_hat, v_hat, n_vec = mesh_ctx["origin_3d"], mesh_ctx["u_hat"], mesh_ctx["v_hat"], mesh_ctx["normal"]
+            perim_3d = [[o3[k] + u * u_hat[k] + v * v_hat[k] for k in range(3)] for u, v in poly_world]
+            parapets = parapet_walls_3d(perim_3d, parapet_height_m=parapet_h, thickness_m=parapet_t)
             for idx, b in enumerate(trimmed, start=1):
                 orig = [
                     round(o3[k] + b["u0"] * u_hat[k] + b["v0"] * v_hat[k] + clearance_m * n_vec[k], 6)
@@ -435,7 +474,7 @@ def plan_roof_auto_layout(
         poly_arr = ensure_ccw([_to_arr_pt(p) for p in poly_world])
         cutouts_arr = [[_to_arr_pt(p) for p in poly] for poly in all_cutouts]
         raw_blocks = _pack_roof_grid(
-            poly_arr, cutouts=cutouts_arr, setback_m=setback_m, cell_w=cell_w, cell_along=down_m,
+            poly_arr, cutouts=cutouts_arr, setback_m=pack_setback_m, cell_w=cell_w, cell_along=down_m,
             column_spacing_m=col_sp, row_pitch_m=row_pitch, merge_rows=False, max_table_columns=max_table_cols, max_tables=max_tables,
         )
         trimmed = _target_modules_for_blocks(
@@ -466,6 +505,7 @@ def plan_roof_auto_layout(
                 for m_obj in base_meshes:
                     m_obj["vertices"] = [[round(cx_w + rotate_xy(v[0] - cx_w, v[1] - cy_w, rot_delta)[0], 6), round(cy_w + rotate_xy(v[0] - cx_w, v[1] - cy_w, rot_delta)[1], 6), v[2]] for v in m_obj["vertices"]]
             house_out = {"kind": "mesh", "meshes": [*base_meshes, *support_meshes]}
+            parapets = parapet_walls([(off_x + u, off_y + v) for u, v in poly_arr], eave_height_m=z_slab, parapet_height_m=parapet_h, thickness_m=parapet_t)
         else:
             slab = extrude_roof_prism("RoofSlab", poly_arr, eave_height_m=eave_h, roof_tilt_deg=0.0)
             parapets = parapet_walls(poly_arr, eave_height_m=eave_h, parapet_height_m=parapet_h, thickness_m=parapet_t)
@@ -500,11 +540,13 @@ def plan_roof_auto_layout(
             rx, ry = rotate_xy(pt[0] - cx, pt[1] - cy, rot_delta)
             return (cx + rx, cy + ry)
 
+        if max_tables < 2:
+            raise ValueError("roof_flat_dome requires max_tables >= 2 (one East-West pair = 2 tables)")
         poly_house = ensure_ccw([_to_dome_pt(p) for p in poly_world])
         cutouts_dome = [[_to_dome_pt(p) for p in poly] for poly in all_cutouts]
-        half_tables = max(1, max_tables // 2)
+        half_tables = max_tables // 2
         pair_blocks = _pack_roof_grid(
-            poly_house, cutouts=cutouts_dome, setback_m=setback_m, cell_w=cell_w, cell_along=pair_depth,
+            poly_house, cutouts=cutouts_dome, setback_m=pack_setback_m, cell_w=cell_w, cell_along=pair_depth,
             column_spacing_m=col_sp, row_pitch_m=pair_pitch, merge_rows=False, max_table_columns=max_table_cols, max_tables=half_tables,
         )
         exact_e = exact_modules_by_orient.get(1) if exact_modules_by_orient else None
@@ -554,6 +596,7 @@ def plan_roof_auto_layout(
                 for m_obj in base_meshes:
                     m_obj["vertices"] = [[round(cx_w + rotate_xy(v[0] - cx_w, v[1] - cy_w, rot_delta)[0], 6), round(cy_w + rotate_xy(v[0] - cx_w, v[1] - cy_w, rot_delta)[1], 6), v[2]] for v in m_obj["vertices"]]
             house_out = {"kind": "mesh", "meshes": [*base_meshes, *support_meshes]}
+            parapets = parapet_walls([(off_x + u, off_y + v) for u, v in poly_house], eave_height_m=z_slab, parapet_height_m=parapet_h, thickness_m=parapet_t)
         else:
             slab = extrude_roof_prism("RoofSlab", poly_house, eave_height_m=eave_h, roof_tilt_deg=0.0)
             parapets = parapet_walls(poly_house, eave_height_m=eave_h, parapet_height_m=parapet_h, thickness_m=parapet_t)
@@ -580,7 +623,7 @@ def plan_roof_auto_layout(
     roof_area = round(polygon_area(poly_world), 2)
     coll_area = round(total_modules * mod_w * mod_l, 2)
     summary = {
-        "mode": mode, "roof_source": source_kind, "roof_area_m2": roof_area, "setback_m": setback_m,
+        "mode": mode, "roof_source": source_kind, "roof_area_m2": roof_area, "setback_m": round(pack_setback_m, 3),
         "parapet_wall_count": len(parapets), "table_count": len(placed_tables),
         "total_modules": total_modules, "modules_per_string": n_mod_serie, "total_strings": total_modules // n_mod_serie,
         "installed_dc_kw": dc_kw_total, "collector_area_m2": coll_area,
