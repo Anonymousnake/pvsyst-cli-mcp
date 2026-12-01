@@ -103,6 +103,19 @@ class RegularResultCsv:
         self._required_any_of = required_any_of
         self._missing_required_message = missing_required_message
 
+    def cell_kwh_opt(self, row: list, col: str, dt_hours: float) -> float | None:
+        """Convert one finite CSV cell to kWh, returning None when column or cell value is blank."""
+        col_i = self.idx.get(col)
+        if col_i is None:
+            return None
+        factor, needs_dt = self.col_scale[col]
+        if factor == 0.0:
+            raise ValueError(f"{col} requires a power or energy unit, got {self.units.get(col, '')!r}")
+        raw = row[col_i]
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+            return None
+        return float(raw) * factor * (dt_hours if needs_dt else 1.0)
+
     def cell_kwh(self, row: list, col: str, dt_hours: float) -> float:
         """Convert one CSV cell to kWh, integrating power units over ``dt_hours``."""
         col_i = self.idx.get(col)
@@ -400,3 +413,20 @@ def compare_results(baseline, target, columns, *, include_key_periods=False):
     if include_key_periods:
         result["key_periods"] = [key_periods[name] for name in columns if name in key_periods]
     return result
+
+
+def resolve_load_step(
+    reader: RegularResultCsv, row: list, dt_k: float, *,
+    has_import: bool, has_solar: bool, has_signed_net: bool, e_user_k: float,
+) -> tuple[float, float, bool]:
+    """Return (grid_import_kwh, self_consumed_kwh, inferable) for one load CSV row."""
+    if has_import and (v := reader.cell_kwh_opt(row, "EFrGrid", dt_k)) is not None:
+        imp = max(0.0, v)
+        return imp, max(0.0, e_user_k - imp), True
+    if has_solar and (v := reader.cell_kwh_opt(row, "E_Solar", dt_k)) is not None:
+        imp = max(0.0, e_user_k - max(0.0, v))
+        return imp, max(0.0, e_user_k - imp), True
+    if has_signed_net and (v := reader.cell_kwh_opt(row, "E_Grid", dt_k)) is not None:
+        imp = max(0.0, -v)
+        return imp, max(0.0, e_user_k - imp), True
+    return 0.0, 0.0, False

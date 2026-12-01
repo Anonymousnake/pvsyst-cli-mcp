@@ -18,7 +18,7 @@ from pvsyst_auto.engineering.diagnostics import diagnose_simulation_csv
 from pvsyst_auto.engineering.economics import evaluate_economics
 from pvsyst_auto.native.cli import parse_batch_results
 from pvsyst_auto.project.paths import safe_filename, workspace_file
-from pvsyst_auto.results import IRRAD_UNIT_KIND, RegularResultCsv, iter_aligned_result_rows
+from pvsyst_auto.results import IRRAD_UNIT_KIND, RegularResultCsv, iter_aligned_result_rows, resolve_load_step
 from pvsyst_auto.validation import finite_number as _finite
 from pvsyst_auto.workflows.bess_dispatch import format_bess_accounting_html
 from pvsyst_auto.workflows.report_layout import build_layout_figures, resolve_report_layout
@@ -133,8 +133,9 @@ def _summarize_multi_csv_for_report(csv_paths: list[Path], weights: list[float])
         for p in csv_paths
     ]
     per_meta: list[dict[str, Any]] = []
-    has_load = False
-    infer_load_flows = True
+    has_load = any_uninferable = False
+    month_uninferable = dict.fromkeys(range(1, 13), False)
+    month_verified_load = dict.fromkeys(range(1, 13), False)
     stats_warnings: list[str] = []
     monthly_pv_kwh = dict.fromkeys(range(1, 13), 0.0)
     monthly_sc_kwh = dict.fromkeys(range(1, 13), 0.0)
@@ -163,8 +164,7 @@ def _summarize_multi_csv_for_report(csv_paths: list[Path], weights: list[float])
                         loss_kwh_sums.setdefault(lc, 0.0)
             has_load = any(m["has_load"] for m in per_meta)
             if has_load and any(m["has_load"] and not m["has_import"] and not m["has_solar"] and not m["has_signed_net"] for m in per_meta):
-                infer_load_flows = False
-                stats_warnings.append("CSV includes E_User with export-only EToGrid and no EFrGrid, E_Solar, or E_Grid; self-consumption, grid import, and actual peak are left blank.")
+                any_uninferable = True
 
         step_load_kw, step_imp_kw = 0.0, 0.0
         for meta, w, (_, row_data, dt_k) in zip(per_meta, weights, items):
@@ -177,19 +177,19 @@ def _summarize_multi_csv_for_report(csv_paths: list[Path], weights: list[float])
             if meta["has_load"]:
                 e_user = max(0.0, reader_k.cell_kwh(row_data, "E_User", dt_k))
                 step_load_kw += w * (e_user / dt_k if dt_k > 0 else 0.0)
-                if infer_load_flows:
-                    if meta["has_import"]:
-                        e_imp = max(0.0, reader_k.cell_kwh(row_data, "EFrGrid", dt_k))
-                    elif meta["has_solar"]:
-                        e_imp = max(0.0, e_user - max(0.0, reader_k.cell_kwh(row_data, "E_Solar", dt_k)))
-                    else:
-                        e_imp = max(0.0, -reader_k.cell_kwh(row_data, "E_Grid", dt_k))
-                    e_sc = max(0.0, e_user - e_imp)
+                e_imp, e_sc, step_ok = resolve_load_step(
+                    reader_k, row_data, dt_k, has_import=meta["has_import"],
+                    has_solar=meta["has_solar"], has_signed_net=meta["has_signed_net"], e_user_k=e_user,
+                )
+                if step_ok:
                     monthly_pv_kwh[stamp.month] += w * (e_exp + e_sc)
                     monthly_sc_kwh[stamp.month] += w * e_sc
                     monthly_imp_kwh[stamp.month] += w * e_imp
                     step_imp_kw += w * (e_imp / dt_k if dt_k > 0 else 0.0)
+                    month_verified_load[stamp.month] = True
                 else:
+                    any_uninferable = True
+                    month_uninferable[stamp.month] = True
                     monthly_pv_kwh[stamp.month] += w * e_exp
                 monthly_exp_kwh[stamp.month] += w * e_exp
             else:
@@ -207,9 +207,10 @@ def _summarize_multi_csv_for_report(csv_paths: list[Path], weights: list[float])
                     monthly_pr_den[stamp.month] += weight
         if has_load:
             monthly_bpk_kw[stamp.month] = max(monthly_bpk_kw[stamp.month], step_load_kw)
-            if infer_load_flows:
-                monthly_apk_kw[stamp.month] = max(monthly_apk_kw[stamp.month], step_imp_kw)
+            monthly_apk_kw[stamp.month] = max(monthly_apk_kw[stamp.month], step_imp_kw)
 
+    if has_load and any_uninferable:
+        stats_warnings.append("One or more CSVs include E_User without valid EFrGrid, E_Solar, or E_Grid readings; uninferable self-consumption, grid import, and actual peak are left blank.")
     rows = readers[0].rows_count
     step_hours = (readers[0].step_minutes if readers[0].step_minutes else 60.0) / 60.0
     total_pr_den = sum(monthly_pr_den.values())
@@ -217,11 +218,11 @@ def _summarize_multi_csv_for_report(csv_paths: list[Path], weights: list[float])
     return {
         "rows": rows, "step_minutes": step_hours * 60.0, "has_load": has_load, "warnings": stats_warnings,
         "monthly_kwh": [round(monthly_pv_kwh[m], 2) for m in range(1, 13)],
-        "monthly_self_consumed_kwh": [round(monthly_sc_kwh[m], 2) for m in range(1, 13)] if (not has_load or infer_load_flows) else [None] * 12,
+        "monthly_self_consumed_kwh": [None if (month_uninferable[m] and not month_verified_load[m]) else round(monthly_sc_kwh[m], 2) for m in range(1, 13)],
         "monthly_export_kwh": [round(monthly_exp_kwh[m], 2) for m in range(1, 13)],
-        "monthly_grid_import_kwh": [round(monthly_imp_kwh[m], 2) for m in range(1, 13)] if (not has_load or infer_load_flows) else [None] * 12,
+        "monthly_grid_import_kwh": [None if month_uninferable[m] else round(monthly_imp_kwh[m], 2) for m in range(1, 13)],
         "monthly_baseline_peak_kw": [round(monthly_bpk_kw[m], 2) for m in range(1, 13)],
-        "monthly_actual_peak_kw": [round(monthly_apk_kw[m], 2) for m in range(1, 13)] if (not has_load or infer_load_flows) else [None] * 12,
+        "monthly_actual_peak_kw": [None if month_uninferable[m] else round(monthly_apk_kw[m], 2) for m in range(1, 13)],
         "monthly_pr_pct": [round((monthly_pr_num[m] / monthly_pr_den[m]) * 100.0, 2) if monthly_pr_den[m] > 0 else None for m in range(1, 13)],
         "overall_weighted_pr": round(overall_weighted_pr, 4) if overall_weighted_pr is not None else None,
         "losses_kwh": {col: round(loss_kwh_sums[col], 2) for col in loss_cols if col in loss_seen},
@@ -495,7 +496,7 @@ def generate_report(
         econ_inputs.append(econ_entry)
 
     econ_rank = rank_by if rank_by in (
-        "npv", "irr", "lcoe", "simple_payback_years", "discounted_payback_years", "year1_net_benefit",
+        "npv", "irr", "equity_irr", "lcoe", "simple_payback_years", "discounted_payback_years", "year1_net_benefit",
     ) else "npv"
     econ_result = evaluate_economics(
         workspace=workspace, scenarios=econ_inputs, ageing_batch_csv=ageing_batch_csv, financial=financial, tariff=tariff,

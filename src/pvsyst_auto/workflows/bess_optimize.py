@@ -348,9 +348,8 @@ def _run_stage2_verify(
         }
         cleared_tou_fallback = strat in ("tou_arbitrage", "tou_peak_shaving") and not has_48_sched
         dispatch_rules_non_equiv = (
-            strat == "tou_peak_shaving"
+            native_grid_unsupported
             or bess_params.get("max_daily_cycles") is not None
-            or (strat == "tou_arbitrage" and native_grid_unsupported)
         )
         sched_non_equiv = (
             cleared_tou_fallback
@@ -370,7 +369,7 @@ def _run_stage2_verify(
                 elif schedule_varies_by_month and storage_cfg.get("strategy") == "power_shift":
                     msg = "PVsyst native PowerShift uses a single fixed 48-slot daily schedule year-round and cannot reproduce monthly/day-type schedule overrides or dynamic peak-shaving/cycle-cap dispatch."
                 else:
-                    msg = "PVsyst native PowerShift uses fixed PV-fraction charging and fixed-hour discharge and cannot reproduce Stage 1 dynamic peak-shaving, reserve-SOC, grid-charging, or max_daily_cycles rules."
+                    msg = f"PVsyst native {storage_cfg['strategy']} only supports PV-charged storage / fixed schedules and cannot reproduce Stage 1 grid-charging, dynamic peak-shaving, reserve-SOC, or max_daily_cycles rules."
                 comp_entry["warnings"] = [*comp_entry["warnings"], msg]
             if (acct := cand.get("accounting_breakdown")) and acct.get("extended_grid_charge_delta"):
                 comp_entry["extended_grid_charge_delta"] = acct["extended_grid_charge_delta"]

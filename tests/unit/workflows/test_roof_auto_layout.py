@@ -495,6 +495,31 @@ class RoofAutoLayoutTests(unittest.TestCase):
             sub_cur = hyd_cur["subarrays"][0]
             self.assertLessEqual(sub_cur["n_string_ch"] / max(1, sub_cur["n_inv_mppt"]), 1.0 + 1e-6)
 
+            # Sol R5 P1 #4: explicit subarrays exceeding electrical MPPT current cap (4 strings on 2x20A MPPT for 13A modules) rejected
+            with self.assertRaisesRegex(ValueError, "MPPT|limit|exceeds"):
+                hydrate_house_auto_layout(
+                    store, comp,
+                    {
+                        **base_auto_req, "pan_name": "RL450_13A.PAN", "ond_name": "CurLim_25kW.OND",
+                        "subarrays": [{
+                            "subarray_id": "Sub1", "orientation_id": 1,
+                            "pan_name": "RL450_13A.PAN", "ond_name": "CurLim_25kW.OND",
+                            "n_inverter": 1, "n_inv_mppt": 2, "independent_mppt": True,
+                            "n_mod_serie": 12, "n_string_ch": 4,
+                        }],
+                    },
+                )
+
+            # Sol R5 P2 #4: small target_dc_kw=5.4 with caller-specified valid modules_per_string=12 succeeds
+            hyd_small, _ = hydrate_house_auto_layout(
+                store, comp,
+                {
+                    **base_auto_req, "pan_name": "RL450_13A.PAN", "ond_name": "CurLim_25kW.OND",
+                    "auto_layout": {**base_auto_req["auto_layout"], "modules_per_string": 12, "target_dc_kw": 5.4},
+                },
+            )
+            self.assertEqual(hyd_small["subarrays"][0]["n_mod_serie"], 12)
+
 
 if __name__ == "__main__":
     unittest.main()
