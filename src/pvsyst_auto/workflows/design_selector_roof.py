@@ -8,7 +8,7 @@ from typing import Any
 from pvsyst_auto.engineering.sizing import suggest_sizing
 from pvsyst_auto.scene.roof_layout import plan_roof_auto_layout
 from pvsyst_auto.workflows.house_auto import (
-    allocate_roof_subarrays, read_ond_electrical_limits, verify_roof_circuit,
+    allocate_roof_subarrays, electrical_max_parallel_per_mppt, read_ond_electrical_limits, verify_roof_circuit,
 )
 
 ROOF_ARCHITECTURES = ("roof_flat_tilted", "roof_flat_dome", "roof_flush")
@@ -158,7 +158,7 @@ def build_roof_candidate(
     if probe_sizing.get("status") != "ready":
         raise ValueError(f"{label}: could not determine valid series string length: {probe_sizing.get('issues')}")
     n_mod_serie = int(probe_sizing["recommended"]["series_modules"])
-    eff_max_parallel = min(inv_limits["max_parallel_per_mppt"], int((probe_sizing.get("capacity") or {}).get("max_parallel_per_mppt") or inv_limits["max_parallel_per_mppt"]))
+    eff_max_parallel = electrical_max_parallel_per_mppt(probe_sizing, inv_limits["max_parallel_per_mppt"])
 
     roof_block: dict[str, Any] = {
         "roof_polygon": [[round(x, 6), round(y, 6)] for x, y in site_ctx["site_polygon"]],
@@ -262,7 +262,7 @@ def build_roof_candidate(
                 existing_obstacles=site_ctx.get("obstacles"),
                 exact_modules_by_orient=exact,
             )
-            eff_try_parallel = min(inv_limits["max_parallel_per_mppt"], int((attempt.get("capacity") or {}).get("max_parallel_per_mppt") or eff_max_parallel))
+            eff_try_parallel = electrical_max_parallel_per_mppt(attempt, eff_max_parallel)
             subs_try = allocate_roof_subarrays(
                 plan_try["subarrays"],
                 pan_name=pan_name,
