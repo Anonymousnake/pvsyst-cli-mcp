@@ -900,3 +900,56 @@ class ExcelReportTests(unittest.TestCase):
         self.assertEqual(r_eq["best_scenario"], "BestEqIRR")
         wb_eq = load_workbook(r_eq["excel_report_path"], data_only=False)
         self.assertEqual(wb_eq["Scenario_Compare"]["B2"].value, "BestEqIRR")
+
+    def test_sol_r6_no_load_signed_import_partial_totals_no_econ_capex_and_lock_symlink(self):
+        import os as _os, stat as _stat
+        # P1 #1: no-load CSV with both EToGrid=0 and signed E_Grid=-25 settles 50 kWh import cost
+        nl_csv = self.root / "Results" / "noload_signed.csv"
+        nl_csv.write_text("PVSYST 8.1.7\ndate;EToGrid;E_Grid\n;kWh;kWh\n01/06/24 12:00;0;-25\n01/06/24 13:00;0;-25\n", encoding="utf-8")
+        eq_nl = evaluate_economics(
+            workspace=self.root,
+            scenarios=[{"label": "NLS", "csv_name": "noload_signed.csv", "capex_total": 1000.0}],
+            financial={"currency": "CNY", "project_life_years": 2},
+            tariff={"mode": "self_consumption_flat", "import_tariff": 1.0, "feed_in_tariff": 0.0},
+        )
+        sc_nl = eq_nl["scenarios"][0]
+        self.assertAlmostEqual(sc_nl["settlement"]["energy_summary"]["grid_import_kwh"], 50.0, places=2)
+        self.assertAlmostEqual(sc_nl["financials"]["year1_gross_benefit"], -49.5, places=2)
+
+        # P2 #4: June-only blank E_Grid leaves Monthly_Energy Row 14 SC/Import/PeakShaved totals as "" and embeds warning in HTML + Excel
+        jb_csv = self.root / "Results" / "june_blank.csv"
+        jb_csv.write_text("PVSYST 8.1.7\ndate;E_Grid;E_User\n;kWh;kWh\n01/06/24 12:00;;50\n01/06/24 13:00;;50\n", encoding="utf-8")
+        rep_jb = generate_report(
+            workspace=self.root, title="JuneBlank", output_name="jb.html", excel_output_name="jb.xlsx",
+            scenarios=[{"label": "JB", "csv_name": "june_blank.csv", "installed_dc_kw": 100.0, "capex_total": 1000.0}],
+            financial={"currency": "CNY", "project_life_years": 2},
+            tariff={"mode": "self_consumption_flat", "import_tariff": 1.0, "feed_in_tariff": 0.0},
+            language="en", dry_run=False,
+        )
+        wb_jb = load_workbook(rep_jb["excel_report_path"], data_only=False)
+        ev_jb = _ExcelFormulaEvaluator(wb_jb)
+        self.assertEqual(ev_jb.eval_cell("Monthly_Energy", "D14"), "")
+        self.assertEqual(ev_jb.eval_cell("Monthly_Energy", "F14"), "")
+        self.assertEqual(ev_jb.eval_cell("Monthly_Energy", "H14"), "")
+        self.assertEqual(ev_jb.eval_cell("Monthly_Energy", "I14"), "")
+        self.assertIn("E_User without valid", str(wb_jb["Monthly_Energy"]["A16"].value))
+        self.assertIn("E_User without valid", (self.root / "Results" / "jb.html").read_text(encoding="utf-8"))
+
+        # P2 #5: Excel report without financial/tariff preserves scenario capex_total on Assumptions & Scenario_Compare
+        rep_nf = generate_report(
+            workspace=self.root, title="NoFinCapex", output_name="nf_capex.html", excel_output_name="nf_capex.xlsx",
+            scenarios=[{"label": "NF", "csv_name": self.csv_pv.name, "capex_total": 50.0}],
+            language="en", dry_run=False,
+        )
+        wb_nf = load_workbook(rep_nf["excel_report_path"], data_only=False)
+        self.assertEqual(wb_nf["Assumptions"]["B16"].value, 50.0)
+        self.assertEqual(wb_nf["Scenario_Compare"]["D2"].value, 50.0)
+
+        # P2 #6: symlink / reparse point lock target is refused before writing NUL byte
+        from pvsyst_auto.workflows.excel_report import _file_publish_lock
+        fake_st = _os.stat_result((_stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        real_lstat = _os.lstat
+        with patch("pvsyst_auto.workflows.excel_report.os.lstat", side_effect=lambda p: fake_st if ".pvsyst_report_publish.lock" in str(p) else real_lstat(p)):
+            with self.assertRaisesRegex(ValueError, "symlink or reparse point"):
+                with _file_publish_lock(self.root / "Results"):
+                    pass

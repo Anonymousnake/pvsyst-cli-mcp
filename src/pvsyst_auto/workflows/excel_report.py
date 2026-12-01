@@ -5,6 +5,7 @@ import contextlib
 import math
 import os
 from pathlib import Path
+import stat
 import tempfile
 import threading
 import time
@@ -203,6 +204,7 @@ def generate_excel_workbook(
     financial: dict[str, Any] | None,
     bess_optimization: dict[str, Any] | None = None,
     display_ranking: list[dict[str, Any]] | None = None,
+    report_warnings: list[str] | None = None,
 ) -> dict[str, Any]:
     """Build and save a 5-sheet live-formula .xlsx financial & engineering workbook."""
     t = _LABELS[language]
@@ -228,7 +230,7 @@ def generate_excel_workbook(
     o_esc_pct = float(fin_cfg.get("opex_escalation_pct", 2.0))
     salv_pct = float(fin_cfg.get("salvage_value_pct", 0.0))
     upfront_opex = float(fin_cfg.get("upfront_opex", prim_fin.get("upfront_opex", 0.0)) or 0.0)
-    capex_total = float(prim_fin.get("capex_total") or 0.0)
+    capex_total = float(prim_fin["capex_total"] if prim_fin.get("capex_total") is not None else (primary.get("capex_total") or 0.0))
     y1_e_raw = float((prim_econ or {}).get("year1_energy_kwh") or primary["stats"]["annual_e_grid_kwh"] or 0.0)
     y1_dsav = float(prim_fin.get("year1_demand_savings") or 0.0)
     custom_deg = bool(prim_econ and prim_econ.get("degradation_source") == "ageing_curve")
@@ -513,6 +515,7 @@ def generate_excel_workbook(
         m_apk_csv = [0.0] * 12
     settle_m = ((prim_econ or {}).get("settlement") or {}).get("monthly_summary") or []
     peaks_m = (((prim_econ or {}).get("settlement") or {}).get("demand_charge_summary") or {}).get("monthly_peaks") or []
+    blank_cols: set[int] = set()
     for m_idx in range(12):
         rr = m_idx + 2
         s_row = settle_m[m_idx] if m_idx < len(settle_m) else {}
@@ -540,6 +543,12 @@ def generate_excel_workbook(
             p_row["actual_peak_kw"] if p_row.get("actual_peak_kw") is not None
             else (s_row["actual_peak_kw"] if s_row.get("actual_peak_kw") is not None else m_apk_csv[m_idx])
         )
+        if sc_kwh is None:
+            blank_cols.add(4)
+        if grid_imp is None:
+            blank_cols.add(6)
+        if a_pk is None:
+            blank_cols.update((8, 9))
         _set_num(ws_month.cell(row=rr, column=4), round(float(sc_kwh), 2) if sc_kwh is not None else None, label="self_consumed_kwh", number_format="#,##0.0")
         _set_num(ws_month.cell(row=rr, column=5), round(float(pv_exp), 2) if pv_exp is not None else None, label="pv_export_kwh", number_format="#,##0.0")
         _set_num(ws_month.cell(row=rr, column=6), round(float(grid_imp), 2) if grid_imp is not None else None, label="grid_import_kwh", number_format="#,##0.0")
@@ -552,17 +561,24 @@ def generate_excel_workbook(
     ws_month.cell(row=tot_r, column=1, value=t["m_total"]).font = _FONT_BOLD
     for col_s in (2, 4, 5, 6):
         col_l = get_column_letter(col_s)
-        ws_month.cell(row=tot_r, column=col_s, value=f"=IF(COUNT({col_l}2:{col_l}13)>0,SUM({col_l}2:{col_l}13),\"\")").font = _FONT_BOLD
+        cond = "=12" if col_s in blank_cols else ">0"
+        ws_month.cell(row=tot_r, column=col_s, value=f"=IF(COUNT({col_l}2:{col_l}13){cond},SUM({col_l}2:{col_l}13),\"\")").font = _FONT_BOLD
         ws_month.cell(row=tot_r, column=col_s).number_format = "#,##0.0"
     ws_month.cell(row=tot_r, column=3, value="=IFERROR(AVERAGE(C2:C13),\"\")").font = _FONT_BOLD
     ws_month.cell(row=tot_r, column=3).number_format = "0.00"
     for col_m in (7, 8, 9):
         col_l = get_column_letter(col_m)
-        ws_month.cell(row=tot_r, column=col_m, value=f"=IF(COUNT({col_l}2:{col_l}13)>0,MAX({col_l}2:{col_l}13),\"\")").font = _FONT_BOLD
+        cond = "=12" if col_m in blank_cols else ">0"
+        ws_month.cell(row=tot_r, column=col_m, value=f"=IF(COUNT({col_l}2:{col_l}13){cond},MAX({col_l}2:{col_l}13),\"\")").font = _FONT_BOLD
         ws_month.cell(row=tot_r, column=col_m).number_format = "#,##0.00"
     for cc in range(1, 10):
         ws_month.cell(row=tot_r, column=cc).fill = _SUBHEADER_FILL
         ws_month.cell(row=tot_r, column=cc).border = _CELL_BORDER
+    warn_list = list(dict.fromkeys([*(report_warnings or ()), *(stats.get("warnings") or ())]))
+    if warn_list:
+        _set_text(ws_month.cell(row=16, column=1), "Warnings: " + " | ".join(warn_list)).font = Font(
+            name="Calibri", size=9, italic=True, color="92400E"
+        )
     ws_month.freeze_panes = "A2"
 
     # --- Sheet 4: Scenario_Compare ---
@@ -653,7 +669,15 @@ def generate_excel_workbook(
 def _file_publish_lock(lock_dir: Path):
     """Cross-process exclusive lock serializing paired HTML/XLSX commits on the same directory."""
     lock_path = lock_dir / ".pvsyst_report_publish.lock"
-    with open(lock_path, "a+b") as lf:
+    try:
+        st = os.lstat(lock_path)
+    except FileNotFoundError:
+        st = None
+    if st is not None and (stat.S_ISLNK(st.st_mode) or (getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))):
+        raise ValueError(f"Refusing to open symlink or reparse point publish lock: {lock_path.name}")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_path, flags, 0o666)
+    with os.fdopen(fd, "r+b") as lf:
         lf.seek(0, os.SEEK_END)
         if lf.tell() == 0:
             lf.write(b"\0")
