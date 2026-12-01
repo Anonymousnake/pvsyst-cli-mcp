@@ -158,6 +158,7 @@ def build_roof_candidate(
     if probe_sizing.get("status") != "ready":
         raise ValueError(f"{label}: could not determine valid series string length: {probe_sizing.get('issues')}")
     n_mod_serie = int(probe_sizing["recommended"]["series_modules"])
+    eff_max_parallel = min(inv_limits["max_parallel_per_mppt"], int((probe_sizing.get("capacity") or {}).get("max_parallel_per_mppt") or inv_limits["max_parallel_per_mppt"]))
 
     roof_block: dict[str, Any] = {
         "roof_polygon": [[round(x, 6), round(y, 6)] for x, y in site_ctx["site_polygon"]],
@@ -261,6 +262,7 @@ def build_roof_candidate(
                 existing_obstacles=site_ctx.get("obstacles"),
                 exact_modules_by_orient=exact,
             )
+            eff_try_parallel = min(inv_limits["max_parallel_per_mppt"], int((attempt.get("capacity") or {}).get("max_parallel_per_mppt") or eff_max_parallel))
             subs_try = allocate_roof_subarrays(
                 plan_try["subarrays"],
                 pan_name=pan_name,
@@ -268,7 +270,7 @@ def build_roof_candidate(
                 mod_wp=pan_w,
                 ond_ac_kw=ond_ac_kw,
                 nb_mppt=inv_limits["nb_mppt"],
-                max_parallel=inv_limits["max_parallel_per_mppt"],
+                max_parallel=eff_try_parallel,
                 sizing_rec=rec_try,
                 loss_overrides=loss_overrides,
             )
@@ -278,7 +280,7 @@ def build_roof_candidate(
                 expected_ac_kw=float(rec_try["installed_ac_kw"]),
                 ond_ac_kw=ond_ac_kw,
                 nb_mppt=inv_limits["nb_mppt"],
-                max_parallel=inv_limits["max_parallel_per_mppt"],
+                max_parallel=eff_try_parallel,
                 grid_ac_limit=grid_ac_limit,
             )
         except ValueError:
@@ -286,6 +288,7 @@ def build_roof_candidate(
         sized = attempt
         final_plan = plan_try
         house_subarrays = subs_try
+        eff_max_parallel = eff_try_parallel
         break
 
     if sized is None or final_plan is None or house_subarrays is None:
@@ -317,7 +320,7 @@ def build_roof_candidate(
         expected_ac_kw=ac_kw,
         ond_ac_kw=ond_ac_kw,
         nb_mppt=inv_limits["nb_mppt"],
-        max_parallel=inv_limits["max_parallel_per_mppt"],
+        max_parallel=eff_max_parallel,
         grid_ac_limit=grid_ac_limit,
     )
     house_orientations = [

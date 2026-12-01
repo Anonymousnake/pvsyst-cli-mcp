@@ -5,7 +5,10 @@ import math
 import os
 from pathlib import Path
 import tempfile
+import threading
 from typing import Any
+
+_PUBLISH_LOCK = threading.Lock()
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -233,7 +236,11 @@ def generate_excel_workbook(
         y1_eben_raw = float(prim_fin.get("year1_energy_benefit") or 0.0) / (1.0 - deg1_pct / 100.0)
     else:
         y1_eben_raw = float(prim_fin.get("year1_energy_benefit") or 0.0)
-    base_opex = float(prim_fin.get("year1_opex") or 0.0)
+    base_opex = float(
+        prim_fin["base_annual_opex"]
+        if prim_fin.get("base_annual_opex") is not None
+        else (prim_fin.get("year1_opex") or 0.0)
+    )
 
     fin_loan = prim_fin.get("financing_summary") or fin_cfg.get("financing") or {}
     has_financing = bool(prim_fin.get("financing_summary") or fin_cfg.get("financing"))
@@ -339,8 +346,8 @@ def generate_excel_workbook(
             c_val.font = _FONT_INPUT if editable else _FONT_BODY
         if nfmt:
             c_val.number_format = nfmt
-        ws_assump.cell(row=idx_r, column=3, value=unit).font = _FONT_BODY
-        ws_assump.cell(row=idx_r, column=4, value=fml if not fml.startswith("=") else "Formula").font = _FONT_BODY
+        _set_text(ws_assump.cell(row=idx_r, column=3), unit).font = _FONT_BODY
+        _set_text(ws_assump.cell(row=idx_r, column=4), fml if not fml.startswith("=") else "Formula").font = _FONT_BODY
         for cc in range(1, 5):
             ws_assump.cell(row=idx_r, column=cc).border = _CELL_BORDER
     ws_assump.freeze_panes = "A4"
@@ -651,6 +658,15 @@ def _publish_no_clobber(src: Path, dst: Path) -> None:
     except OSError as exc:
         if dst.exists():
             raise FileExistsError(f"Output already exists: {dst.name}") from exc
+        if os.name == "nt":
+            try:
+                os.rename(src, dst)
+                return
+            except FileExistsError:
+                raise
+            except OSError:
+                if dst.exists():
+                    raise FileExistsError(f"Output already exists: {dst.name}") from exc
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
         fd = os.open(dst, flags, 0o666)
         try:
@@ -676,6 +692,7 @@ def publish_staged_report_files(
     tmp_xlsx: Path | None = None
     backups: list[tuple[Path, Path]] = []
     committed: list[Path] = []
+    publish_succeeded = False
     excel_meta: dict[str, Any] = {}
     try:
         with tempfile.NamedTemporaryFile(
@@ -694,39 +711,49 @@ def publish_staged_report_files(
         pairs = [(tmp_html, html_path)]
         if tmp_xlsx is not None and excel_path is not None:
             pairs.append((tmp_xlsx, excel_path))
-        if overwrite:
-            for _, dst in pairs:
-                if dst.exists():
-                    with tempfile.NamedTemporaryFile(
-                        dir=dst.parent, prefix=f".{dst.stem}.", suffix=f"{dst.suffix}.bak", delete=False,
-                    ) as fb:
-                        bak = Path(fb.name)
-                    bak.unlink(missing_ok=True)
-                    os.replace(dst, bak)
-                    backups.append((dst, bak))
-            for src, dst in pairs:
-                os.replace(src, dst)
-                committed.append(dst)
-        else:
-            for src, dst in pairs:
-                _publish_no_clobber(src, dst)
-                committed.append(dst)
-    except BaseException:
-        backed = {dst for dst, _ in backups}
-        for dst in committed:
-            if dst not in backed:
-                dst.unlink(missing_ok=True)
-        for dst, bak in backups:
-            if bak.exists():
-                os.replace(bak, dst)
-        raise
+        with _PUBLISH_LOCK:
+            try:
+                if overwrite:
+                    for _, dst in pairs:
+                        if dst.exists():
+                            with tempfile.NamedTemporaryFile(
+                                dir=dst.parent, prefix=f".{dst.stem}.", suffix=f"{dst.suffix}.bak", delete=False,
+                            ) as fb:
+                                bak = Path(fb.name)
+                            bak.unlink(missing_ok=True)
+                            os.replace(dst, bak)
+                            backups.append((dst, bak))
+                    for src, dst in pairs:
+                        os.replace(src, dst)
+                        committed.append(dst)
+                else:
+                    for src, dst in pairs:
+                        _publish_no_clobber(src, dst)
+                        committed.append(dst)
+                publish_succeeded = True
+            except BaseException:
+                backed = {dst for dst, _ in backups}
+                for dst in committed:
+                    if dst not in backed:
+                        try:
+                            dst.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                for dst, bak in backups:
+                    if bak.exists():
+                        try:
+                            os.replace(bak, dst)
+                        except OSError:
+                            pass
+                raise
     finally:
         if tmp_html is not None:
             tmp_html.unlink(missing_ok=True)
         if tmp_xlsx is not None:
             tmp_xlsx.unlink(missing_ok=True)
-        for _, bak in backups:
-            bak.unlink(missing_ok=True)
+        if publish_succeeded:
+            for _, bak in backups:
+                bak.unlink(missing_ok=True)
     if excel_path is not None and excel_meta:
         excel_meta["excel_report_path"] = str(excel_path)
         excel_meta["excel_report_name"] = excel_path.name

@@ -31,6 +31,7 @@ from pvsyst_auto.project.paths import variant_id
 from pvsyst_auto.results import RegularResultCsv
 from pvsyst_auto.validation import finite_number as _finite
 from pvsyst_auto.workflows.bess_dispatch import (
+    _simulate_candidate_fast,
     build_accounting_breakdown,
     compute_demand_charge_savings,
     compute_pareto_frontier,
@@ -169,194 +170,6 @@ def _load_baseline_series(
     }
 
 
-def _simulate_candidate_fast(
-    *,
-    series: dict[str, Any],
-    bess_kwh: float,
-    pcs_kw: float,
-    strategy: str,
-    tariff: dict,
-    bess_params: dict[str, Any],
-    charge_hours: frozenset[int],
-    discharge_hours: frozenset[int],
-    allow_grid_override: bool | None = None,
-) -> dict[str, Any]:
-    """Deterministic hourly/sub-hourly AC-coupled BESS dispatch model with demand-charge tracking."""
-    dt = series["dt_hours"]
-    months = series["months"]
-    hours = series["hours"]
-    pv_list = series["pv_kw"]
-    ld_list = series["load_kw"]
-    imp_list = series["imp_rates"]
-    exp_list = series["exp_rates"]
-    has_load = series["has_load"]
-
-    soc_min_f = bess_params["soc_min"]
-    soc_max_f = bess_params["soc_max"]
-    soc_init_f = bess_params["initial_soc"]
-    rte = bess_params["round_trip_efficiency"]
-    allow_grid_ch = bess_params["allow_grid_charging"] if allow_grid_override is None else allow_grid_override
-    peak_limit_cfg = bess_params.get("peak_shaving_limit_kw")
-
-    eta_ch = math.sqrt(rte)
-    eta_dis = math.sqrt(rte)
-    e_min = bess_kwh * soc_min_f
-    e_max = bess_kwh * soc_max_f
-    usable_kwh = max(0.0, e_max - e_min)
-    soc_kwh = min(e_max, max(e_min, bess_kwh * soc_init_f)) if bess_kwh > 0 else 0.0
-
-    # Derive sensible peak limit for peak_shaving if omitted
-    max_load = max(ld_list) if ld_list else 0.0
-    if peak_limit_cfg is not None:
-        peak_limit = peak_limit_cfg
-    else:
-        peak_limit = max(0.0, max_load - 0.85 * pcs_kw)
-
-    # Demand ceiling for grid-charging in tou_arbitrage when demand_charge is active
-    # so overnight grid charging never exceeds the natural baseline peak demand!
-    dc_cfg = tariff.get("demand_charge")
-    base_month_peaks = [0.0] * 13
-    for m, l_kw in zip(months, ld_list):
-        if l_kw > base_month_peaks[m]:
-            base_month_peaks[m] = l_kw
-    act_month_peaks = [0.0] * 13
-
-    pv_export_kwh = 0.0
-    grid_import_kwh = 0.0
-    load_kwh = 0.0
-    self_cons_kwh = 0.0
-    bat_ch_ac_kwh = 0.0
-    bat_dis_ac_kwh = 0.0
-    grid_to_bat_kwh = 0.0
-    grid_charge_cost = 0.0
-    export_rev = 0.0
-    baseline_bill = 0.0
-    actual_bill = 0.0
-
-    eff_pcs = pcs_kw if bess_kwh > 0 else 0.0
-
-    for m, h, p_kw, l_kw, imp_r, exp_r in zip(months, hours, pv_list, ld_list, imp_list, exp_list):
-        # Step 1: Direct PV -> Load
-        direct_pv = min(p_kw, l_kw) if has_load else 0.0
-        excess_pv = max(0.0, p_kw - direct_pv)
-        net_load = max(0.0, l_kw - direct_pv) if has_load else 0.0
-
-        ch_ac_kw = 0.0
-        dis_ac_kw = 0.0
-
-        if eff_pcs > 0.0 and usable_kwh > 0.0:
-            max_ch_by_soc = max(0.0, (e_max - soc_kwh) / (eta_ch * dt))
-            max_dis_by_soc = max(0.0, (soc_kwh - e_min) * eta_dis / dt)
-
-            if strategy == "self_consumption":
-                if excess_pv > 0.0:
-                    ch_ac_kw = min(excess_pv, eff_pcs, max_ch_by_soc)
-                elif net_load > 0.0:
-                    dis_ac_kw = min(net_load, eff_pcs, max_dis_by_soc)
-
-            elif strategy == "peak_shaving":
-                if net_load > peak_limit:
-                    need_shave = net_load - peak_limit
-                    dis_ac_kw = min(need_shave, eff_pcs, max_dis_by_soc)
-                elif excess_pv > 0.0:
-                    ch_ac_kw = min(excess_pv, eff_pcs, max_ch_by_soc)
-                elif allow_grid_ch and has_load and net_load < peak_limit * 0.85 and (h in charge_hours or not charge_hours):
-                    headroom = max(0.0, peak_limit - net_load)
-                    ch_ac_kw = min(headroom, eff_pcs, max_ch_by_soc)
-
-            else:  # tou_arbitrage
-                if h in discharge_hours and net_load > 0.0:
-                    dis_ac_kw = min(net_load, eff_pcs, max_dis_by_soc)
-                elif h in charge_hours:
-                    if allow_grid_ch and has_load:
-                        # Respect baseline peak ceiling if demand charge is active (including zero-load shutdown months)
-                        grid_cap = (
-                            max(0.0, base_month_peaks[m] * 0.98 - net_load)
-                            if dc_cfg is not None
-                            else eff_pcs
-                        )
-                        desired_ch = min(eff_pcs, excess_pv + grid_cap)
-                        ch_ac_kw = min(desired_ch, eff_pcs, max_ch_by_soc)
-                    elif excess_pv > 0.0:
-                        ch_ac_kw = min(excess_pv, eff_pcs, max_ch_by_soc)
-                elif excess_pv > 0.0:
-                    # Outside explicit windows, still capture surplus PV if export tariff is lower than import
-                    ch_ac_kw = min(excess_pv, eff_pcs, max_ch_by_soc)
-
-            soc_kwh += (ch_ac_kw * eta_ch - dis_ac_kw / eta_dis) * dt
-            soc_kwh = min(e_max, max(e_min, soc_kwh))
-
-        # Power balance at grid meter
-        pv_to_bat = min(excess_pv, ch_ac_kw)
-        grid_to_bat = max(0.0, ch_ac_kw - pv_to_bat)
-        export_kw = max(0.0, excess_pv - pv_to_bat)
-        import_kw = max(0.0, net_load - dis_ac_kw) + grid_to_bat
-
-        if import_kw > act_month_peaks[m]:
-            act_month_peaks[m] = import_kw
-
-        e_exp = export_kw * dt
-        e_imp = import_kw * dt
-        e_ld = l_kw * dt
-
-        if has_load:
-            e_sc = (direct_pv + pv_to_bat) * dt
-            b_bill = e_ld * imp_r
-            a_bill = e_imp * imp_r
-            e_rev = e_exp * exp_r
-        else:
-            sc_ratio = (
-                tariff["self_consumption_ratio"]
-                if (tariff["mode"] != "feed_in" and tariff["self_consumption_ratio"] is not None)
-                else 0.0
-            )
-            e_sc = e_exp * sc_ratio
-            e_exp = e_exp - e_sc
-            b_bill = e_sc * imp_r
-            a_bill = e_imp * imp_r
-            e_rev = e_exp * exp_r
-
-        pv_export_kwh += e_exp
-        grid_import_kwh += e_imp
-        load_kwh += e_ld
-        self_cons_kwh += e_sc
-        bat_ch_ac_kwh += ch_ac_kw * dt
-        bat_dis_ac_kwh += dis_ac_kw * dt
-        grid_to_bat_kwh += grid_to_bat * dt
-        grid_charge_cost += grid_to_bat * dt * imp_r
-
-        baseline_bill += b_bill
-        actual_bill += a_bill
-        export_rev += e_rev
-
-    y1_demand_savings, avg_peak_red = compute_demand_charge_savings(
-        dc_cfg, has_load, base_month_peaks, act_month_peaks,
-    )
-
-    y1_energy_kwh = sum(pv_list) * dt
-    y1_energy_benefit = export_rev + (baseline_bill - actual_bill)
-    y1_gross_benefit = y1_energy_benefit + y1_demand_savings
-    eq_cycles = (bat_dis_ac_kwh / usable_kwh) if usable_kwh > 0 else 0.0
-    sc_rate_pct = (self_cons_kwh / y1_energy_kwh * 100.0) if y1_energy_kwh > 0 else 0.0
-
-    return {
-        "year1_energy_kwh": y1_energy_kwh,
-        "year1_energy_benefit": y1_energy_benefit,
-        "year1_demand_savings": y1_demand_savings,
-        "year1_gross_benefit": y1_gross_benefit,
-        "pv_export_kwh": round(pv_export_kwh, 2),
-        "grid_import_kwh": round(grid_import_kwh, 2),
-        "self_consumed_kwh": round(self_cons_kwh, 2),
-        "self_consumption_pct": round(sc_rate_pct, 2),
-        "battery_charge_kwh": round(bat_ch_ac_kwh, 2),
-        "battery_discharge_kwh": round(bat_dis_ac_kwh, 2),
-        "grid_to_bat_kwh": round(grid_to_bat_kwh, 2),
-        "grid_charge_cost": round(grid_charge_cost, 2),
-        "equivalent_full_cycles": round(eq_cycles, 1),
-        "avg_monthly_peak_reduction_kw": round(avg_peak_red, 2),
-    }
-
-
 def _run_stage2_verify(
     *,
     cli,
@@ -420,7 +233,7 @@ def _run_stage2_verify(
                 "discharging_schedule_48": [min(v, pcs_kw) for v in tou_plan["discharging_schedule_48"]],
                 **({"charging_pv_fraction": 1.0} if native_grid_unsupported else {"charging_schedule_48": [min(v, pcs_kw) for v in tou_plan["charging_schedule_48"]]}),
             }
-        elif strat == "peak_shaving":
+        elif strat == "peak_shaving" or (strat in ("tou_arbitrage", "tou_peak_shaving") and not has_48_sched and not load_manifest):
             storage_cfg = {
                 "coupling": "ac_coupled",
                 "strategy": "peak_shaving",
@@ -468,7 +281,7 @@ def _run_stage2_verify(
             new_variant=new_var,
             battery=battery_cfg,
             storage=storage_cfg,
-            load_manifest_name=None if strat == "peak_shaving" else load_manifest,
+            load_manifest_name=None if storage_cfg["strategy"] == "peak_shaving" else load_manifest,
             dry_run=False,
         )
         if creation.get("status") != "created":
@@ -533,9 +346,16 @@ def _run_stage2_verify(
                 ),
             },
         }
+        cleared_tou_fallback = strat in ("tou_arbitrage", "tou_peak_shaving") and not has_48_sched
+        dispatch_rules_non_equiv = (
+            strat == "tou_peak_shaving"
+            or bess_params.get("max_daily_cycles") is not None
+            or (strat == "tou_arbitrage" and native_grid_unsupported)
+        )
         sched_non_equiv = (
-            ((storage_cfg.get("strategy") == "power_shift") and schedule_varies_by_month)
-            or (strat in ("tou_arbitrage", "tou_peak_shaving") and not has_48_sched)
+            cleared_tou_fallback
+            or ((storage_cfg.get("strategy") == "power_shift") and schedule_varies_by_month)
+            or dispatch_rules_non_equiv
         )
         comp_entry["annual_schedule_equivalence_verified"] = not sched_non_equiv
         if native_grid_unsupported or sched_non_equiv:
@@ -545,11 +365,12 @@ def _run_stage2_verify(
                 "pvsyst_native_pv_only_baseline" if native_grid_unsupported else "representative_daily_schedule_only"
             )
             if sched_non_equiv:
-                msg = (
-                    "Stage 1 cleared charge/discharge windows so PVsyst ran native self_consumption baseline rather than Stage 1 TOU/peak-shaving schedule."
-                    if (strat in ("tou_arbitrage", "tou_peak_shaving") and not has_48_sched)
-                    else "PVsyst native PowerShift uses a single fixed 48-slot daily schedule year-round and cannot reproduce monthly/day-type schedule overrides."
-                )
+                if cleared_tou_fallback:
+                    msg = f"Stage 1 cleared charge/discharge windows so PVsyst ran native {storage_cfg['strategy']} fallback rather than Stage 1 TOU/peak-shaving schedule."
+                elif schedule_varies_by_month and storage_cfg.get("strategy") == "power_shift":
+                    msg = "PVsyst native PowerShift uses a single fixed 48-slot daily schedule year-round and cannot reproduce monthly/day-type schedule overrides or dynamic peak-shaving/cycle-cap dispatch."
+                else:
+                    msg = "PVsyst native PowerShift uses fixed PV-fraction charging and fixed-hour discharge and cannot reproduce Stage 1 dynamic peak-shaving, reserve-SOC, grid-charging, or max_daily_cycles rules."
                 comp_entry["warnings"] = [*comp_entry["warnings"], msg]
             if (acct := cand.get("accounting_breakdown")) and acct.get("extended_grid_charge_delta"):
                 comp_entry["extended_grid_charge_delta"] = acct["extended_grid_charge_delta"]

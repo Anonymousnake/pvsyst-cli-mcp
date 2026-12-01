@@ -230,7 +230,60 @@ def allocate_roof_subarrays(
     return built
 
 
-def _resolve_auto_layout_inputs(store: VariantStore, components, request: dict[str, Any]) -> tuple[dict[str, Any], int, dict[int, int] | None]:
+def _is_readable_pan(components, pan_name: str) -> bool:
+    for library in ("workspace", "builtin"):
+        if library == "builtin" and components.builtin is None:
+            continue
+        p = components._path("PAN", pan_name, library)
+        if p.is_file():
+            raw_pan = components._read(p)
+            inspected = components._inspect("PAN", raw_pan)
+            return inspected["format"] == "text" and not inspected["structural_errors"] and not inspected["known_value_errors"]
+    return False
+
+
+def _validate_pan_ond_envelope(
+    store: VariantStore,
+    components,
+    *,
+    pan_name: str,
+    ond_name: str,
+    n_mod_serie: int | None,
+    target_dc_kw: float | None = None,
+) -> tuple[dict[str, Any] | None, int | None, int | None]:
+    """Validate voltage/MPPT envelope via suggest_sizing and return (inv_limits, series_modules, eff_max_parallel)."""
+    inv_limits = read_ond_electrical_limits(components, ond_name)
+    if inv_limits is None or not _is_readable_pan(components, pan_name):
+        return inv_limits, n_mod_serie, (inv_limits["max_parallel_per_mppt"] if inv_limits else None)
+    eff_target = target_dc_kw if target_dc_kw is not None else round(max(1.0, inv_limits["pnom_ac_kw"] * 1.05), 2)
+    sizing = suggest_sizing(
+        store,
+        pan_name=pan_name,
+        ond_name=ond_name,
+        target_dc_kw=eff_target,
+        min_ambient_c=-10.0,
+        min_operating_c=0.0,
+        max_operating_c=65.0,
+        min_dc_ac_ratio=0.5,
+        max_dc_ac_ratio=1.6,
+        capacity_tolerance_pct=20.0,
+        allow_asymmetric_mppt=(n_mod_serie is not None),
+    )
+    if sizing.get("status") != "ready":
+        msgs = [str(i.get("message") or "") for i in (sizing.get("issues") or ())]
+        raise ValueError("Roof auto_layout electrical validation failed: " + ("; ".join(msgs) or "blocked"))
+    min_s, max_s = sizing["recommended"]["feasible_series_range"]
+    resolved_s = int(sizing["recommended"]["series_modules"]) if n_mod_serie is None else int(n_mod_serie)
+    if not (int(min_s) <= resolved_s <= int(max_s)):
+        raise ValueError(
+            f"auto_layout.modules_per_string ({resolved_s}) violates {pan_name}/{ond_name} voltage envelope [{int(min_s)}, {int(max_s)}]"
+        )
+    elec_parallel = int((sizing.get("capacity") or {}).get("max_parallel_per_mppt") or inv_limits["max_parallel_per_mppt"])
+    eff_parallel = min(inv_limits["max_parallel_per_mppt"], elec_parallel)
+    return inv_limits, resolved_s, eff_parallel
+
+
+def _resolve_auto_layout_inputs(store: VariantStore, components, request: dict[str, Any]) -> tuple[dict[str, Any], int, dict[int, int] | None, int | None]:
     """Resolve physical module dimensions, modules_per_string, and optional fixed source totals."""
     auto_cfg = request["auto_layout"]
     explicit_geom = caller_geometry(request.get("module_geometry"))
@@ -293,53 +346,23 @@ def _resolve_auto_layout_inputs(store: VariantStore, components, request: dict[s
         else:
             mod_geom = dict(explicit_geom)
 
-    inv_limits = read_ond_electrical_limits(components, ond_name) if (pan_readable and not source_proj) else None
-    if inferred_series is None:
-        if not pan_readable or inv_limits is None:
+    eff_max_parallel: int | None = None
+    if not source_proj:
+        raw_target = float(auto_cfg["target_dc_kw"]) if auto_cfg.get("target_dc_kw") is not None else None
+        inv_limits, inferred_series, eff_max_parallel = _validate_pan_ond_envelope(
+            store, components, pan_name=pan_name, ond_name=ond_name,
+            n_mod_serie=inferred_series, target_dc_kw=raw_target,
+        )
+        if inferred_series is None:
             raise ValueError(
                 "Specify auto_layout.modules_per_string when PAN or OND electrical specs are binary or unavailable"
             )
-        target_dc = float(auto_cfg["target_dc_kw"]) if auto_cfg.get("target_dc_kw") is not None else max(5.0, round(inv_limits["pnom_ac_kw"] * 1.1, 2))
-        sizing = suggest_sizing(
-            store,
-            pan_name=pan_name,
-            ond_name=ond_name,
-            target_dc_kw=target_dc,
-            min_ambient_c=-10.0,
-            min_operating_c=0.0,
-            max_operating_c=65.0,
-            min_dc_ac_ratio=0.5,
-            max_dc_ac_ratio=1.6,
-            capacity_tolerance_pct=20.0,
+    elif inferred_series is None:
+        raise ValueError(
+            "Specify auto_layout.modules_per_string when PAN or OND electrical specs are binary or unavailable"
         )
-        if sizing.get("status") != "ready":
-            msgs = [str(i.get("message") or "") for i in (sizing.get("issues") or ())]
-            raise ValueError("Roof auto_layout electrical sizing failed: " + ("; ".join(msgs) or "blocked"))
-        inferred_series = int(sizing["recommended"]["series_modules"])
-    elif pan_readable and inv_limits is not None:
-        sizing = suggest_sizing(
-            store,
-            pan_name=pan_name,
-            ond_name=ond_name,
-            target_dc_kw=round(max(1.0, inv_limits["pnom_ac_kw"] * 1.05), 2),
-            min_ambient_c=-10.0,
-            min_operating_c=0.0,
-            max_operating_c=65.0,
-            min_dc_ac_ratio=0.5,
-            max_dc_ac_ratio=1.6,
-            capacity_tolerance_pct=20.0,
-            allow_asymmetric_mppt=True,
-        )
-        if sizing.get("status") != "ready":
-            msgs = [str(i.get("message") or "") for i in (sizing.get("issues") or ())]
-            raise ValueError("Roof auto_layout electrical validation failed: " + ("; ".join(msgs) or "blocked"))
-        min_s, max_s = sizing["recommended"]["feasible_series_range"]
-        if not (int(min_s) <= inferred_series <= int(max_s)):
-            raise ValueError(
-                f"auto_layout.modules_per_string ({inferred_series}) violates PAN/OND voltage envelope [{int(min_s)}, {int(max_s)}]"
-            )
 
-    return mod_geom, inferred_series, exact_by_orient
+    return mod_geom, inferred_series, exact_by_orient, eff_max_parallel
 
 
 def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
@@ -357,7 +380,7 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
     orig_house = copy.deepcopy(req.get("house"))
     orig_obstacles = copy.deepcopy(req.get("obstacles"))
     orig_shading = req.get("shading_mode")
-    mod_geom, n_mod_serie, exact_by_orient = _resolve_auto_layout_inputs(store, components, req)
+    mod_geom, n_mod_serie, exact_by_orient, eff_max_parallel = _resolve_auto_layout_inputs(store, components, req)
     req.pop("auto_layout", None)
     planned = plan_roof_auto_layout(
         workspace=store.workspace,
@@ -389,11 +412,12 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
             inv_limits = read_ond_electrical_limits(components, ond_n) or {
                 "pnom_ac_kw": 50.0, "nb_mppt": 1, "nb_inputs": 1, "max_parallel_per_mppt": 1,
             }
+            max_parallel = eff_max_parallel if eff_max_parallel is not None else inv_limits["max_parallel_per_mppt"]
             subarrays_built: list[dict[str, Any]] | None = None
             try:
                 subarrays_built = allocate_roof_subarrays(
                     planned["subarrays"], pan_name=pan_n, ond_name=ond_n, mod_wp=mod_geom["nom_power"],
-                    ond_ac_kw=inv_limits["pnom_ac_kw"], nb_mppt=inv_limits["nb_mppt"], max_parallel=inv_limits["max_parallel_per_mppt"],
+                    ond_ac_kw=inv_limits["pnom_ac_kw"], nb_mppt=inv_limits["nb_mppt"], max_parallel=max_parallel,
                 )
             except ValueError as alloc_exc:
                 # When auto_layout freely sized strings without exact_by_orient, trim whole strings cleanly to match OND inputs
@@ -408,7 +432,7 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
                     try:
                         subarrays_built = allocate_roof_subarrays(
                             cand_subs, pan_name=pan_n, ond_name=ond_n, mod_wp=mod_geom["nom_power"],
-                            ond_ac_kw=inv_limits["pnom_ac_kw"], nb_mppt=inv_limits["nb_mppt"], max_parallel=inv_limits["max_parallel_per_mppt"],
+                            ond_ac_kw=inv_limits["pnom_ac_kw"], nb_mppt=inv_limits["nb_mppt"], max_parallel=max_parallel,
                         )
                     except ValueError:
                         continue
@@ -435,6 +459,16 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
                 if subarrays_built is None:
                     raise alloc_exc
             req["subarrays"] = subarrays_built
+        else:
+            for sub in req["subarrays"]:
+                if not isinstance(sub, dict):
+                    continue
+                sub_pan = sub.get("pan_name") or req.get("pan_name") or DEFAULT_PAN_NAME
+                sub_ond = sub.get("ond_name") or req.get("ond_name") or DEFAULT_OND_NAME
+                sub_series = int(sub.get("n_mod_serie") or n_mod_serie)
+                _validate_pan_ond_envelope(
+                    store, components, pan_name=sub_pan, ond_name=sub_ond, n_mod_serie=sub_series,
+                )
         # Populate explicit orientations matched to auto_layout unless caller supplied them
         if req.get("orientations") is None:
             req["orientations"] = [

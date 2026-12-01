@@ -177,6 +177,8 @@ def _validate_financial(financial: dict | None) -> dict:
     raw = dict(financial or {})
     currency = str(raw.get("currency") or "CNY").strip()
     if not currency or len(currency) > 12: raise ValueError("financial.currency must be 1..12 characters")
+    if currency[0] in "=+-@" or any(ord(c) < 32 for c in currency):
+        raise ValueError("financial.currency must not start with Excel formula characters (=, +, -, @) or contain control characters")
     life = _int_range(raw.get("project_life_years", 25), "financial.project_life_years", 1, 50)
     bat_rep_year = raw.get("battery_replacement_year")
     if bat_rep_year is not None: bat_rep_year = _int_range(bat_rep_year, "financial.battery_replacement_year", 1, life)
@@ -267,15 +269,17 @@ def _settle_multi_csv_year1(csv_paths: list[Path], weights: list[float], tariff:
     totals = dict.fromkeys(_tot_fields, 0.0)
     per_meta: list[dict[str, Any]] = []
     has_load = has_storage = False
+    infer_load_flows = True
     for stamp, dt_hours, items in iter_aligned_result_rows(readers,
         count_mismatch_message="Merged result CSVs have different row counts; all portfolio CSVs must span identical timestamps",
         detailed_timestamp_error=True):
         if not per_meta:
             per_meta = [{"reader": r, "idx": r.idx, "export_col": "EToGrid" if "EToGrid" in r.idx else "E_Grid",
-                "has_load": "E_User" in r.idx, "has_import": "EFrGrid" in r.idx,
-                "has_storage": ("EBatCh" in r.idx or "EBatDis" in r.idx)} for r in readers]
+                "has_load": "E_User" in r.idx, "has_import": "EFrGrid" in r.idx, "has_solar": "E_Solar" in r.idx,
+                "has_signed_net": "E_Grid" in r.idx, "has_storage": ("EBatCh" in r.idx or "EBatDis" in r.idx)} for r in readers]
             has_load = any(m["has_load"] for m in per_meta)
             has_storage = any(m["has_storage"] for m in per_meta)
+            infer_load_flows = not (has_load and any(m["has_load"] and not m["has_import"] and not m["has_solar"] and not m["has_signed_net"] for m in per_meta))
         self_cons = inferred_self_cons = e_exp = e_user = e_imp = e_bat_ch = e_bat_dis = 0.0
         for meta, w, (_, row, dt_k) in zip(per_meta, weights, items):
             idx, reader_k = meta["idx"], meta["reader"]
@@ -283,11 +287,14 @@ def _settle_multi_csv_year1(csv_paths: list[Path], weights: list[float], tariff:
             e_exp += w * max(0.0, raw_eg)
             e_user_k = max(0.0, reader_k.cell_kwh(row, "E_User", dt_k)) if meta["has_load"] else 0.0
             e_user += w * e_user_k
-            if meta["has_import"]: e_imp_k = max(0.0, reader_k.cell_kwh(row, "EFrGrid", dt_k))
-            elif meta["has_load"] and "E_Solar" in idx: e_imp_k = max(0.0, e_user_k - max(0.0, reader_k.cell_kwh(row, "E_Solar", dt_k)))
+            if meta["has_load"] and not infer_load_flows: e_imp_k = e_user_k
+            elif meta["has_import"]: e_imp_k = max(0.0, reader_k.cell_kwh(row, "EFrGrid", dt_k))
+            elif meta["has_load"] and meta["has_solar"]: e_imp_k = max(0.0, e_user_k - max(0.0, reader_k.cell_kwh(row, "E_Solar", dt_k)))
+            elif meta["has_signed_net"]: e_imp_k = max(0.0, -reader_k.cell_kwh(row, "E_Grid", dt_k))
             elif raw_eg < 0: e_imp_k = -raw_eg
             else: e_imp_k = 0.0
-            if meta["has_load"]: self_cons += w * max(0.0, e_user_k - e_imp_k)
+            if meta["has_load"]:
+                if infer_load_flows: self_cons += w * max(0.0, e_user_k - e_imp_k)
             elif tariff["mode"] != "feed_in" and tariff["self_consumption_ratio"]:
                 inferred = w * max(0.0, raw_eg) * tariff["self_consumption_ratio"]
                 inferred_self_cons += inferred
@@ -341,6 +348,8 @@ def _settle_multi_csv_year1(csv_paths: list[Path], weights: list[float], tariff:
     total_pv_utilized_kwh = totals["pv_export_kwh"] + totals["self_consumed_kwh"]
     year1_energy_benefit = totals["export_revenue"] + totals["avoided_import_savings"]
     warnings: list[str] = []
+    if has_load and not infer_load_flows:
+        warnings.append("CSV includes E_User with export-only EToGrid and no EFrGrid, E_Solar, or E_Grid; self-consumption, avoided import, and demand savings cannot be inferred and were excluded.")
     if not has_load and tariff["mode"] != "feed_in" and tariff["self_consumption_ratio"] is None:
         warnings.append("CSV has no E_User column and tariff.self_consumption_ratio was omitted; all PV generation was valued at export_rate.")
     demand_summary: dict[str, Any] | None = None
@@ -349,6 +358,8 @@ def _settle_multi_csv_year1(csv_paths: list[Path], weights: list[float], tariff:
     if dc_cfg is not None:
         if not has_load:
             warnings.append("tariff.demand_charge was configured, but the CSV has no E_User load column; monthly demand charges and peak shaving savings were skipped.")
+        elif not infer_load_flows:
+            warnings.append("tariff.demand_charge was configured, but CSV lacks EFrGrid/E_Solar/E_Grid alongside E_User; demand savings were skipped.")
         else:
             rate, active_months = dc_cfg["demand_rate_per_kw_month"], dc_cfg["months"]
             monthly_demand: list[dict[str, Any]] = []
@@ -380,12 +391,15 @@ def _settle_multi_csv_year1(csv_paths: list[Path], weights: list[float], tariff:
                 "baseline_annual_demand_charge": round(base_dc_total, 2), "actual_annual_demand_charge": round(act_dc_total, 2),
                 "annual_capacity_charge": round(cap_charge, 2) if cap_charge is not None else None,
                 "annual_demand_savings": round(year1_demand_savings, 2), "monthly_peaks": monthly_demand}
-    monthly_summary = [{"month": m, "pv_energy_kwh": round(r["e_grid"], 2), "self_consumed_kwh": round(r["self_cons"], 2),
-            "load_kwh": round(r["e_user"], 2), "grid_import_kwh": round(r["e_from_grid"], 2),
+    monthly_summary = [{"month": m, "pv_energy_kwh": round(r["e_grid"], 2),
+            "self_consumed_kwh": round(r["self_cons"], 2) if (not has_load or infer_load_flows) else None,
+            "load_kwh": round(r["e_user"], 2),
+            "grid_import_kwh": round(r["e_from_grid"], 2) if (not has_load or infer_load_flows) else None,
             "battery_charge_kwh": round(r["e_bat_ch"], 2), "battery_discharge_kwh": round(r["e_bat_dis"], 2),
             "export_revenue": round(r["export_rev"], 2), "avoided_import_savings": round(r["baseline_bill"] - r["import_cost"], 2),
             "gross_benefit": round(r["export_rev"] + (r["baseline_bill"] - r["import_cost"]), 2),
-            "baseline_peak_kw": round(r["baseline_peak_kw"], 3), "actual_peak_kw": round(r["actual_peak_kw"], 3)}
+            "baseline_peak_kw": round(r["baseline_peak_kw"], 3),
+            "actual_peak_kw": round(r["actual_peak_kw"], 3) if (not has_load or infer_load_flows) else None}
         for m, r in sorted(monthly.items())]
     typical_day = [{"hour": h, "avg_pv_kw": round(r["e_grid"] / r["count"], 3) if r["count"] else 0.0,
             "avg_load_kw": round(r["e_user"] / r["count"], 3) if r["count"] else 0.0,
@@ -621,6 +635,7 @@ def _compute_cashflow_metrics(*, year1_energy_kwh: float, year1_gross_benefit: f
     y1_gross_deg = y1_e_deg + year1_demand_savings
     y1_opex_act = schedule[0]["opex"] if schedule else round(base_annual_opex, 2)
     out: dict[str, Any] = {"currency": financial["currency"], "capex_total": round(capex_total, 2),
+        "base_annual_opex": round(base_annual_opex, 4),
         "year1_opex": round(y1_opex_act, 2), "year1_energy_benefit": round(y1_e_deg, 2),
         "year1_demand_savings": round(year1_demand_savings, 2), "year1_gross_benefit": round(y1_gross_deg, 2),
         "year1_net_benefit": round(y1_gross_deg - y1_opex_act, 2),

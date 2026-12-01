@@ -12,6 +12,7 @@ from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.engineering.economics import _validate_tariff
 from pvsyst_auto.project.variants import VariantStore
 from pvsyst_auto.workflows.bess_dispatch import (
+    _simulate_candidate_fast,
     format_bess_accounting_html,
     resolve_monthly_tou_windows,
     simulate_tou_peak_shaving,
@@ -313,6 +314,74 @@ class BessTwoCycleDispatchTests(unittest.TestCase):
         sim_rte50 = simulate_tou_peak_shaving(series=cyc_series, bess_kwh=100.0, pcs_kw=200.0, tariff=tar_cfg, bess_params=bp_rte50, windows=win_rte50)
         self.assertLessEqual(sim_rte50["max_daily_cycles_observed"], 1.0 + 1e-6)
         self.assertLessEqual(sim_rte50["battery_discharge_kwh"] / (0.50 ** 0.5), 100.0 + 1e-3)
+
+        # Sol R4 P1 #5: constant year-round TOU with tou_peak_shaving still discloses non-equivalence
+        with patch("pvsyst_auto.energy.system.create_grid_storage_system", return_value={"status": "created"}):
+            res_const_s2 = optimize_bess_sizing(
+                workspace=self.root, cli=fake_cli, store=store, baseline_csv=pv_csv.name,
+                installed_dc_kw=100.0, bess_kwh_values=[100.0], pcs_kw_values=[50.0],
+                strategies=["tou_peak_shaving"], load_profile={"mode": "constant", "power_kw": 60.0},
+                tariff=_ci_two_cycle_tou(seasonal=False), financial={"fixed_capex": 100000.0, "battery_capex_per_kwh": 900.0},
+                verify_top_k=1, verify_config={"project": "CI_R2.PRJ", "source_variant": "VC0", "battery_file_name": "LFP.BTR", "battery_unit_kwh": 100.0, "variant_prefix": "VC"},
+                dry_run=False, confirm=True,
+            )
+        comp_const = res_const_s2["stage2_verification"]["verified_comparisons"][0]
+        self.assertFalse(comp_const["annual_schedule_equivalence_verified"])
+        self.assertTrue(any("PowerShift" in w for w in comp_const["warnings"]))
+
+        # Sol R4 P2 #3: empty TOU overrides + constant Stage 1 load without load_manifest_name passes REAL create_grid_storage_system preflight via peak_shaving fallback
+        write_utf8_crlf(
+            self.root / "Projects" / "CI_R4.PRJ",
+            "PVObject_=pvProject\n  Version=8.1.7\n  Comment=CI_R4\nEnd of PVObject pvProject\n",
+            bom=False,
+        )
+        write_utf8_crlf(
+            self.root / "Projects" / "CI_R4.VC0",
+            (
+                "PVObject_=pvVCalcul\n  Comment=CI_R4\n  Version=8.1.7\n  Flags=$00\n"
+                "  PVObject_=pvSubArray\n    SubArrayId=1\n    NModSerie=10\n  End of PVObject pvSubArray\n"
+                "  PVObject_System=pvSystem\n    Flags=$00\n    SystemType=Grid\n  End of PVObject pvSystem\n"
+                "End of PVObject pvVCalcul\n"
+            ),
+            bom=False,
+        )
+        (self.root / "ComposPV" / "Batteries").mkdir(parents=True, exist_ok=True)
+        write_utf8_crlf(
+            self.root / "ComposPV" / "Batteries" / "LFP.BTR",
+            "PVObject_=pvBattery\n  Version=8.1.7\n  Flags=$00\n  BattTechnol=Pb_Sealed_AGM\n  CapNomC10=160\n  AlphaSOC=0.2\n  PVObject_Commercial=pvCommercial\n    Manufacturer=Fixture\n    Model=LFP100\n  End of PVObject pvCommercial\nEnd of PVObject pvBattery\n",
+            bom=False,
+        )
+        res_real_empty = optimize_bess_sizing(
+            workspace=self.root, cli=fake_cli, store=store, baseline_csv=pv_csv.name,
+            installed_dc_kw=100.0, bess_kwh_values=[100.0], pcs_kw_values=[50.0],
+            strategies=["tou_peak_shaving"], load_profile={"mode": "constant", "power_kw": 60.0},
+            tariff=tariff_dc, financial={"fixed_capex": 100000.0, "battery_capex_per_kwh": 900.0},
+            bess_params={"monthly_charge_hours": {"all": []}, "monthly_discharge_hours": {"all": []}},
+            verify_top_k=1, verify_config={"project": "CI_R4.PRJ", "source_variant": "VC0", "battery_file_name": "LFP.BTR", "battery_unit_kwh": 100.0, "variant_prefix": "VR"},
+            dry_run=False, confirm=True,
+        )
+        self.assertFalse(res_real_empty["stage2_verification"]["verified_comparisons"][0]["annual_schedule_equivalence_verified"])
+
+        # Sol R4 P2 #5: legacy self_consumption enforces max_daily_cycles=1.0
+        sc_pv = self.root / "Results" / "sc_cyc.csv"
+        sc_rows = ["Project;CI.PRJ", "Simulation variant;VC0", "date;E_Grid", ";kW"]
+        ld_rows = ["Date,Load_kW"]
+        for i in range(24):
+            dt_i = t_c + timedelta(hours=i)
+            pv_kw = 200.0 if (11 <= i <= 13) else 0.0
+            ld_kw = 200.0 if (1 <= i <= 3 or 19 <= i <= 21) else 0.0
+            sc_rows.append(f"{dt_i.strftime('%d/%m/%y %H:%M')};{pv_kw:.1f}")
+            ld_rows.append(f"{dt_i.strftime('%Y-%m-%d %H:%M')},{ld_kw:.1f}")
+        write_utf8_crlf(sc_pv, "\n".join(sc_rows) + "\n", bom=False)
+        write_utf8_crlf(self.root / "LoadProfiles" / "sc_ld.csv", "\n".join(ld_rows) + "\n", bom=False)
+        sc_series = _load_baseline_series(sc_pv, tariff=tar_cfg, load_profile={"mode": "hourly_csv", "csv_name": "sc_ld.csv"}, workspace=self.root)
+        bp_sc1 = {"soc_min": 0.0, "soc_max": 1.0, "initial_soc": 1.0, "round_trip_efficiency": 1.0,
+                  "allow_grid_charging": False, "cycles_per_day": 2, "min_spread": 0.05, "max_daily_cycles": 1.0}
+        sim_sc1 = _simulate_candidate_fast(
+            series=sc_series, bess_kwh=100.0, pcs_kw=200.0, strategy="self_consumption",
+            tariff=tar_cfg, bess_params=bp_sc1, charge_hours=frozenset(), discharge_hours=frozenset(),
+        )
+        self.assertLessEqual(sim_sc1["battery_discharge_kwh"], 100.0 + 1e-3)
 
 
 if __name__ == "__main__":

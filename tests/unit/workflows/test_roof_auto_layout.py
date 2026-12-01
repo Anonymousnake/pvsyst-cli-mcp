@@ -460,6 +460,41 @@ class RoofAutoLayoutTests(unittest.TestCase):
                     {**base_auto_req, "ond_name": "LowV_50kW.OND", "auto_layout": {**base_auto_req["auto_layout"], "modules_per_string": 12}},
                 )
 
+            # Sol R4 P1 #6: explicit subarrays referencing LowV_50kW.OND cannot bypass voltage envelope via top-level OND
+            with self.assertRaisesRegex(ValueError, "sizing|voltage|failed"):
+                hydrate_house_auto_layout(
+                    store, comp,
+                    {
+                        **base_auto_req,
+                        "subarrays": [{
+                            "subarray_id": "Sub1", "orientation_id": 1,
+                            "pan_name": "RoofLab_450W.PAN", "ond_name": "LowV_50kW.OND",
+                            "n_inverter": 1, "n_inv_mppt": 1, "independent_mppt": False,
+                            "n_mod_serie": 12, "n_string_ch": 4,
+                        }],
+                    },
+                )
+
+            # Sol R4 P1 #7: 13A module + CurLim OND (2 MPPT, 4 inputs, 40A total -> 20A/MPPT) caps parallel strings/MPPT at 1 (not 2 connectors)
+            pan_13a = synthesize_pan_from_datasheet(
+                manufacturer="RoofLab", model="RL450_13A", pnom_w=450.0,
+                isc_a=13.8, voc_v=41.0, imp_a=13.0, vmp_v=34.6,
+                width_m=1.134, height_m=1.722,
+            )[0]
+            ond_cur_lim = synthesize_ond_from_datasheet(
+                manufacturer="RoofInv", model="CurLim25K", pnom_ac_kw=25.0, pmax_ac_kw=28.0,
+                vmpp_min_v=200.0, vmpp_max_v=900.0, vabs_max_v=1100.0,
+                nb_mppt=2, nb_inputs=4, idc_max_a=40.0, effic_max_pct=98.5, effic_euro_pct=98.1,
+            )[0]
+            write_utf8_crlf(ws / "ComposPV" / "PVmodules" / "RL450_13A.PAN", pan_13a)
+            write_utf8_crlf(ws / "ComposPV" / "Inverters" / "CurLim_25kW.OND", ond_cur_lim)
+            hyd_cur, _ = hydrate_house_auto_layout(
+                store, comp,
+                {**base_auto_req, "pan_name": "RL450_13A.PAN", "ond_name": "CurLim_25kW.OND", "auto_layout": {**base_auto_req["auto_layout"], "target_dc_kw": 36.0}},
+            )
+            sub_cur = hyd_cur["subarrays"][0]
+            self.assertLessEqual(sub_cur["n_string_ch"] / max(1, sub_cur["n_inv_mppt"]), 1.0 + 1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

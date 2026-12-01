@@ -6,6 +6,7 @@ import re
 import tempfile
 import unittest
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,6 +15,7 @@ from openpyxl import load_workbook
 from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.engineering.economics import evaluate_economics
 from pvsyst_auto.project.variants import VariantStore
+from pvsyst_auto.workflows.excel_report import generate_excel_workbook
 from pvsyst_auto.workflows.report import generate_report
 from pvsyst_auto.workflows.revision import export_engineering_delivery
 from tests.unit.workflows.test_report import _write_report_csv
@@ -686,3 +688,120 @@ class ExcelReportTests(unittest.TestCase):
         self.assertIsNone(wb_a["Monthly_Energy"]["D7"].value)
         self.assertIsNone(wb_a["Monthly_Energy"]["H7"].value)
         self.assertIsNone(wb_a["Scenario_Compare"]["A2"].value)
+
+    def test_sol_r4_publish_rollback_currency_opex_ambig_and_partial_rank(self):
+        base_csv = self.root / "Results" / self.csv_pv.name
+        sc = [{"label": "Base", "csv_name": self.csv_pv.name, "installed_dc_kw": 100.0}]
+
+        # P1 #1: failure restoring HTML backup does not abort restoring XLSX backup, and finally preserves unrestored .bak
+        html_rb = self.root / "Results" / "r4_rb.html"
+        xlsx_rb = self.root / "Results" / "r4_rb.xlsx"
+        html_rb.write_text("OLD_HTML", encoding="utf-8")
+        xlsx_rb.write_bytes(b"OLD_XLSX")
+        import pvsyst_auto.workflows.excel_report as xr
+        real_replace = xr.os.replace
+        def _fail_xlsx_and_html_restore(src, dst):
+            sp, dp = Path(src), Path(dst)
+            if dp == xlsx_rb and ".tmp" in sp.name:
+                raise PermissionError("xlsx replace locked")
+            if dp == html_rb and ".bak" in sp.name:
+                raise PermissionError("html restore locked")
+            return real_replace(src, dst)
+        with patch("pvsyst_auto.workflows.excel_report.os.replace", side_effect=_fail_xlsx_and_html_restore):
+            with self.assertRaises(PermissionError):
+                generate_report(
+                    workspace=self.root, title="R4RB", output_name="r4_rb.html",
+                    excel_output_name="r4_rb.xlsx", scenarios=sc, overwrite=True, language="en", dry_run=False,
+                )
+        self.assertEqual(xlsx_rb.read_bytes(), b"OLD_XLSX")
+        self.assertTrue(any(p.name.startswith(".r4_rb.") and ".html.bak" in p.name for p in (self.root / "Results").iterdir()))
+
+        # P1 #2: currency rejected by validation and text-typed on direct workbook generation
+        with self.assertRaisesRegex(ValueError, "formula characters"):
+            generate_report(
+                workspace=self.root, title="BadCurr", output_name="badc.html", excel_output_name="badc.xlsx",
+                scenarios=sc, financial={"currency": "=1+1"}, tariff={"mode": "feed_in", "feed_in_tariff": 0.4},
+                language="en", dry_run=False,
+            )
+        from pvsyst_auto.workflows.report import _summarize_csv_for_report
+        direct_xlsx = self.root / "Results" / "direct_curr.xlsx"
+        parsed_s = [{"label": "Base", "installed_dc_kw": 100.0, "stats": _summarize_csv_for_report(base_csv), "diagnostics": {"findings": [], "weighted_pr": 0.8, "needs_review": False}}]
+        generate_excel_workbook(
+            output_path=direct_xlsx, title="DirCurr", language="en", parsed_scenarios=parsed_s, primary=parsed_s[0],
+            econ_result={"currency": "=1+1", "scenarios": [{"label": "Base", "year1_energy_kwh": 1000.0, "financials": {"capex_total": 100.0, "base_annual_opex": 10.0, "year1_opex": 10.0, "year1_energy_benefit": 100.0, "cashflow_schedule": []}}], "ranking": []},
+            financial={"currency": "=1+1", "project_life_years": 2},
+        )
+        wb_curr = load_workbook(direct_xlsx, data_only=False)
+        self.assertEqual(wb_curr["Assumptions"]["C14"].data_type, "s")
+        self.assertEqual(wb_curr["Assumptions"]["C16"].data_type, "s")
+
+        # P1 #3: year-1-only OPEX tier does not overwrite base OPEX for years 2..N
+        fin_y1_tier = {
+            "currency": "CNY", "project_life_years": 3, "discount_rate_pct": 0.0, "opex_escalation_pct": 0.0,
+            "fixed_capex": 100.0, "opex_per_kw_year": 1.0,
+            "opex_tiers": [{"start_year": 1, "end_year": 1, "opex_pct_capex": 10.0, "escalate": False}],
+        }
+        r_y1 = generate_report(
+            workspace=self.root, title="Y1Tier", output_name="y1t.html", excel_output_name="y1t.xlsx",
+            scenarios=sc, financial=fin_y1_tier, tariff={"mode": "feed_in", "feed_in_tariff": 0.4},
+            language="en", dry_run=False,
+        )
+        wb_y1 = load_workbook(r_y1["excel_report_path"], data_only=False)
+        ev_y1 = _ExcelFormulaEvaluator(wb_y1)
+        self.assertAlmostEqual(float(ev_y1.eval_cell("Cashflow", "E14")), 10.0, places=4)
+        self.assertAlmostEqual(float(ev_y1.eval_cell("Cashflow", "E15")), 100.0, places=4)
+        self.assertAlmostEqual(float(ev_y1.eval_cell("Cashflow", "E16")), 100.0, places=4)
+        wb_y1["Assumptions"]["B16"].value = 200.0
+        ev_y1_2 = _ExcelFormulaEvaluator(wb_y1)
+        self.assertAlmostEqual(float(ev_y1_2.eval_cell("Cashflow", "E14")), 20.0, places=4)
+        self.assertAlmostEqual(float(ev_y1_2.eval_cell("Cashflow", "E15")), 100.0, places=4)
+
+        # P1 #4: E_User + EToGrid without EFrGrid/E_Solar/E_Grid excludes fabricated energy & demand savings
+        amb_csv = self.root / "Results" / "ambig_load.csv"
+        amb_csv.write_text(
+            "PVSYST 8.1.7\ndate;EToGrid;E_User\n;kWh;kWh\n01/06/24 12:00;0;50\n01/06/24 13:00;0;50\n",
+            encoding="utf-8",
+        )
+        amb_tariff = {"mode": "self_consumption_flat", "import_tariff": 1.0, "feed_in_tariff": 0.0, "demand_charge": {"demand_rate_per_kw_month": 10.0}}
+        eq_amb = evaluate_economics(
+            workspace=self.root, scenarios=[{"label": "Ambig", "csv_name": "ambig_load.csv", "installed_dc_kw": 100.0, "capex_total": 1000.0}],
+            financial={"currency": "CNY", "project_life_years": 2}, tariff=amb_tariff,
+        )
+        sc_amb = eq_amb["scenarios"][0]
+        self.assertEqual(sc_amb["year1_energy_kwh"], 0.0)
+        self.assertEqual(sc_amb["financials"]["year1_demand_savings"], 0.0)
+        self.assertEqual(sc_amb["financials"]["year1_gross_benefit"], 0.0)
+        self.assertTrue(sc_amb["warnings"])
+
+        # P2 #4: mixed defined + undefined IRR blanks only the undefined scenario's rank
+        zero_csv = self.root / "Results" / "r4_zero.csv"
+        zero_csv.write_text("PVSYST 8.1.7\ndate;EToGrid\n;kWh\n01/06/24 12:00;0\n01/06/24 13:00;0\n", encoding="utf-8")
+        r_mix = generate_report(
+            workspace=self.root, title="MixRank", output_name="mix_rank.html", excel_output_name="mix_rank.xlsx",
+            scenarios=[
+                {"label": "Pos", "csv_name": self.csv_pv.name, "installed_dc_kw": 100.0, "capex_total": 400000.0},
+                {"label": "Zero", "csv_name": "r4_zero.csv", "installed_dc_kw": 100.0, "capex_total": 100000.0},
+            ],
+            financial={"currency": "CNY", "project_life_years": 5}, tariff={"mode": "feed_in", "feed_in_tariff": 1.0},
+            rank_by="irr", language="en", dry_run=False,
+        )
+        wb_mix = load_workbook(r_mix["excel_report_path"], data_only=False)
+        self.assertEqual(wb_mix["Scenario_Compare"]["A2"].value, 1)
+        self.assertIsNone(wb_mix["Scenario_Compare"]["A3"].value)
+
+        # P2 #1: concurrent overwrite=True calls preserve matched HTML/XLSX pair
+        def _pub(tag):
+            return generate_report(
+                workspace=self.root, title=tag, output_name="conc_pair.html", excel_output_name="conc_pair.xlsx",
+                scenarios=sc, overwrite=True, language="en", dry_run=False,
+            )
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_pub, "ConcAlpha")
+            f2 = pool.submit(_pub, "ConcBeta")
+            f1.result()
+            f2.result()
+        html_txt = (self.root / "Results" / "conc_pair.html").read_text(encoding="utf-8")
+        wb_conc = load_workbook(self.root / "Results" / "conc_pair.xlsx", data_only=False)
+        xlsx_title = str(wb_conc["Assumptions"]["A1"].value)
+        self.assertIn(xlsx_title, ("ConcAlpha", "ConcBeta"))
+        self.assertIn(f"<title>{xlsx_title}</title>", html_txt)
