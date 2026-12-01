@@ -643,6 +643,157 @@ def compute_pareto_frontier(candidates: list[dict[str, Any]]) -> list[dict[str, 
     return frontier
 
 
+def _simulate_candidate_fast(
+    *,
+    series: dict[str, Any],
+    bess_kwh: float,
+    pcs_kw: float,
+    strategy: str,
+    tariff: dict,
+    bess_params: dict[str, Any],
+    charge_hours: frozenset[int],
+    discharge_hours: frozenset[int],
+    allow_grid_override: bool | None = None,
+) -> dict[str, Any]:
+    """Deterministic hourly/sub-hourly AC-coupled BESS dispatch model with cycle-cap and demand-charge tracking."""
+    dt = series["dt_hours"]
+    day_keys = series.get("day_keys") or list(range(len(series["hours"])))
+    months = series["months"]
+    hours = series["hours"]
+    pv_list = series["pv_kw"]
+    ld_list = series["load_kw"]
+    imp_list = series["imp_rates"]
+    exp_list = series["exp_rates"]
+    has_load = series["has_load"]
+
+    soc_min_f = bess_params["soc_min"]
+    soc_max_f = bess_params["soc_max"]
+    soc_init_f = bess_params["initial_soc"]
+    rte = bess_params["round_trip_efficiency"]
+    allow_grid_ch = bess_params["allow_grid_charging"] if allow_grid_override is None else allow_grid_override
+    peak_limit_cfg = bess_params.get("peak_shaving_limit_kw")
+    max_daily_cycles = bess_params.get("max_daily_cycles")
+
+    eta_ch = math.sqrt(rte)
+    eta_dis = math.sqrt(rte)
+    e_min = bess_kwh * soc_min_f
+    e_max = bess_kwh * soc_max_f
+    usable_kwh = max(0.0, e_max - e_min)
+    soc_kwh = min(e_max, max(e_min, bess_kwh * soc_init_f)) if bess_kwh > 0 else 0.0
+    daily_cap_kwh = (usable_kwh * max_daily_cycles) if (max_daily_cycles is not None and usable_kwh > 0) else math.inf
+
+    max_load = max(ld_list) if ld_list else 0.0
+    peak_limit = peak_limit_cfg if peak_limit_cfg is not None else max(0.0, max_load - 0.85 * pcs_kw)
+
+    dc_cfg = tariff.get("demand_charge")
+    base_month_peaks = [0.0] * 13
+    for m, l_kw in zip(months, ld_list):
+        if l_kw > base_month_peaks[m]:
+            base_month_peaks[m] = l_kw
+    act_month_peaks = [0.0] * 13
+
+    cur_day = None
+    day_dis_kwh = 0.0
+    pv_export_kwh = grid_import_kwh = load_kwh = self_cons_kwh = 0.0
+    bat_ch_ac_kwh = bat_dis_ac_kwh = bat_dis_dc_kwh = 0.0
+    grid_to_bat_kwh = grid_charge_cost = export_rev = baseline_bill = actual_bill = 0.0
+    eff_pcs = pcs_kw if bess_kwh > 0 else 0.0
+
+    for dkey, m, h, p_kw, l_kw, imp_r, exp_r in zip(day_keys, months, hours, pv_list, ld_list, imp_list, exp_list):
+        if dkey != cur_day:
+            cur_day = dkey
+            day_dis_kwh = 0.0
+        direct_pv = min(p_kw, l_kw) if has_load else 0.0
+        excess_pv = max(0.0, p_kw - direct_pv)
+        net_load = max(0.0, l_kw - direct_pv) if has_load else 0.0
+        ch_ac_kw = dis_ac_kw = 0.0
+
+        if eff_pcs > 0.0 and usable_kwh > 0.0:
+            max_ch_by_soc = max(0.0, (e_max - soc_kwh) / (eta_ch * dt))
+            max_dis_by_soc = max(0.0, (soc_kwh - e_min) * eta_dis / dt)
+            max_dis_day = max(0.0, (daily_cap_kwh - day_dis_kwh) * eta_dis / dt) if math.isfinite(daily_cap_kwh) else math.inf
+
+            if strategy == "self_consumption":
+                if excess_pv > 0.0:
+                    ch_ac_kw = min(excess_pv, eff_pcs, max_ch_by_soc)
+                elif net_load > 0.0:
+                    dis_ac_kw = min(net_load, eff_pcs, max_dis_by_soc, max_dis_day)
+            elif strategy == "peak_shaving":
+                if net_load > peak_limit:
+                    dis_ac_kw = min(net_load - peak_limit, eff_pcs, max_dis_by_soc, max_dis_day)
+                elif excess_pv > 0.0:
+                    ch_ac_kw = min(excess_pv, eff_pcs, max_ch_by_soc)
+                elif allow_grid_ch and has_load and net_load < peak_limit * 0.85 and (h in charge_hours or not charge_hours):
+                    ch_ac_kw = min(max(0.0, peak_limit - net_load), eff_pcs, max_ch_by_soc)
+            else:  # tou_arbitrage
+                if h in discharge_hours and net_load > 0.0:
+                    dis_ac_kw = min(net_load, eff_pcs, max_dis_by_soc, max_dis_day)
+                elif h in charge_hours:
+                    if allow_grid_ch and has_load:
+                        grid_cap = max(0.0, base_month_peaks[m] * 0.98 - net_load) if dc_cfg is not None else eff_pcs
+                        ch_ac_kw = min(min(eff_pcs, excess_pv + grid_cap), eff_pcs, max_ch_by_soc)
+                    elif excess_pv > 0.0:
+                        ch_ac_kw = min(excess_pv, eff_pcs, max_ch_by_soc)
+                elif excess_pv > 0.0:
+                    ch_ac_kw = min(excess_pv, eff_pcs, max_ch_by_soc)
+
+            soc_kwh = min(e_max, max(e_min, soc_kwh + (ch_ac_kw * eta_ch - dis_ac_kw / eta_dis) * dt))
+
+        dis_bat_kwh = (dis_ac_kw / eta_dis) * dt
+        day_dis_kwh += dis_bat_kwh
+        bat_dis_dc_kwh += dis_bat_kwh
+        pv_to_bat = min(excess_pv, ch_ac_kw)
+        grid_to_bat = max(0.0, ch_ac_kw - pv_to_bat)
+        export_kw = max(0.0, excess_pv - pv_to_bat)
+        import_kw = max(0.0, net_load - dis_ac_kw) + grid_to_bat
+        if import_kw > act_month_peaks[m]:
+            act_month_peaks[m] = import_kw
+
+        e_exp, e_imp, e_ld = export_kw * dt, import_kw * dt, l_kw * dt
+        if has_load:
+            e_sc, b_bill, a_bill, e_rev = (direct_pv + pv_to_bat) * dt, e_ld * imp_r, e_imp * imp_r, e_exp * exp_r
+        else:
+            sc_ratio = tariff["self_consumption_ratio"] if (tariff["mode"] != "feed_in" and tariff["self_consumption_ratio"] is not None) else 0.0
+            e_sc = e_exp * sc_ratio
+            e_exp -= e_sc
+            b_bill, a_bill, e_rev = e_sc * imp_r, e_imp * imp_r, e_exp * exp_r
+
+        pv_export_kwh += e_exp
+        grid_import_kwh += e_imp
+        load_kwh += e_ld
+        self_cons_kwh += e_sc
+        bat_ch_ac_kwh += ch_ac_kw * dt
+        bat_dis_ac_kwh += dis_ac_kw * dt
+        grid_to_bat_kwh += grid_to_bat * dt
+        grid_charge_cost += grid_to_bat * dt * imp_r
+        baseline_bill += b_bill
+        actual_bill += a_bill
+        export_rev += e_rev
+
+    y1_demand_savings, avg_peak_red = compute_demand_charge_savings(dc_cfg, has_load, base_month_peaks, act_month_peaks)
+    y1_energy_kwh = sum(pv_list) * dt
+    y1_energy_benefit = export_rev + (baseline_bill - actual_bill)
+    eq_cycles = (bat_dis_dc_kwh / usable_kwh) if usable_kwh > 0 else 0.0
+    sc_rate_pct = (self_cons_kwh / y1_energy_kwh * 100.0) if y1_energy_kwh > 0 else 0.0
+
+    return {
+        "year1_energy_kwh": y1_energy_kwh,
+        "year1_energy_benefit": y1_energy_benefit,
+        "year1_demand_savings": y1_demand_savings,
+        "year1_gross_benefit": y1_energy_benefit + y1_demand_savings,
+        "pv_export_kwh": round(pv_export_kwh, 2),
+        "grid_import_kwh": round(grid_import_kwh, 2),
+        "self_consumed_kwh": round(self_cons_kwh, 2),
+        "self_consumption_pct": round(sc_rate_pct, 2),
+        "battery_charge_kwh": round(bat_ch_ac_kwh, 2),
+        "battery_discharge_kwh": round(bat_dis_ac_kwh, 2),
+        "grid_to_bat_kwh": round(grid_to_bat_kwh, 2),
+        "grid_charge_cost": round(grid_charge_cost, 2),
+        "equivalent_full_cycles": round(eq_cycles, 1),
+        "avg_monthly_peak_reduction_kw": round(avg_peak_red, 2),
+    }
+
+
 def build_accounting_breakdown(
     sim: dict[str, Any],
     fin_m: dict[str, Any],

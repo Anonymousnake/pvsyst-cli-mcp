@@ -155,16 +155,16 @@ def _summarize_multi_csv_for_report(csv_paths: list[Path], weights: list[float])
                 per_meta.append({
                     "reader": r, "idx": idx, "export_col": "EToGrid" if "EToGrid" in idx else "E_Grid",
                     "has_load": "E_User" in idx, "has_import": "EFrGrid" in idx, "has_solar": "E_Solar" in idx,
-                    "pr_scale": _PR_SCALE.get(r.units.get("PR", ""), 1.0),
+                    "has_signed_net": "E_Grid" in idx, "pr_scale": _PR_SCALE.get(r.units.get("PR", ""), 1.0),
                 })
                 for lc in loss_cols:
                     if lc in idx:
                         loss_seen.add(lc)
                         loss_kwh_sums.setdefault(lc, 0.0)
             has_load = any(m["has_load"] for m in per_meta)
-            if has_load and any(m["has_load"] and not m["has_import"] and not m["has_solar"] for m in per_meta):
+            if has_load and any(m["has_load"] and not m["has_import"] and not m["has_solar"] and not m["has_signed_net"] for m in per_meta):
                 infer_load_flows = False
-                stats_warnings.append("CSV includes E_User without EFrGrid or E_Solar; self-consumption, grid import, and actual peak are left blank.")
+                stats_warnings.append("CSV includes E_User with export-only EToGrid and no EFrGrid, E_Solar, or E_Grid; self-consumption, grid import, and actual peak are left blank.")
 
         step_load_kw, step_imp_kw = 0.0, 0.0
         for meta, w, (_, row_data, dt_k) in zip(per_meta, weights, items):
@@ -180,8 +180,10 @@ def _summarize_multi_csv_for_report(csv_paths: list[Path], weights: list[float])
                 if infer_load_flows:
                     if meta["has_import"]:
                         e_imp = max(0.0, reader_k.cell_kwh(row_data, "EFrGrid", dt_k))
-                    else:
+                    elif meta["has_solar"]:
                         e_imp = max(0.0, e_user - max(0.0, reader_k.cell_kwh(row_data, "E_Solar", dt_k)))
+                    else:
+                        e_imp = max(0.0, -reader_k.cell_kwh(row_data, "E_Grid", dt_k))
                     e_sc = max(0.0, e_user - e_imp)
                     monthly_pv_kwh[stamp.month] += w * (e_exp + e_sc)
                     monthly_sc_kwh[stamp.month] += w * e_sc
@@ -749,8 +751,11 @@ def generate_report(
             rank_labels = [str(i) for i in range(1, len(ordered_ranking) + 1)]
         else:
             ordered_ranking = econ_result["ranking"]
-            has_winner = econ_result.get("best_scenario") is not None
-            rank_labels = [(str(r["rank"]) if has_winner else "—") for r in ordered_ranking]
+            metric_key = {"irr": "irr_pct", "equity_irr": "equity_irr_pct"}.get(rank_by, rank_by)
+            def _row_ranked(r: dict[str, Any]) -> bool:
+                v = (econ_by_label.get(r["label"], {}).get("financials") or {}).get(metric_key) if metric_key == "equity_irr_pct" else r.get(metric_key)
+                return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+            rank_labels = [(str(r["rank"]) if _row_ranked(r) else "—") for r in ordered_ranking]
         display_ranking = [
             {**row, "rank": (int(dl) if dl.isdigit() else None)}
             for dl, row in zip(rank_labels, ordered_ranking)
@@ -884,7 +889,7 @@ def generate_report(
         "has_layout_2d": fig_layout_2d is not None, "has_layout_3d": fig_layout_3d is not None,
         "has_excel_report": excel_path is not None,
         "best_scenario": best_label,
-        **({"warnings": list(dict.fromkeys(w for sc in parsed_scenarios for w in (sc["stats"].get("warnings") or ())))} if any(sc["stats"].get("warnings") for sc in parsed_scenarios) else {}),
+        **({"warnings": all_w} if (all_w := list(dict.fromkeys([*(w for sc in parsed_scenarios for w in (sc["stats"].get("warnings") or ())), *(w for sc in parsed_scenarios for w in ((econ_by_label.get(sc["label"]) or {}).get("warnings") or ()))]))) else {}),
     }
     out_res.update(excel_meta)
     return out_res
