@@ -399,6 +399,22 @@ class BessTwoCycleDispatchTests(unittest.TestCase):
         self.assertFalse(comp_pk["annual_schedule_equivalence_verified"])
         self.assertTrue(comp_pk["warnings"])
 
+        # Sol R6 P1 #2: legacy peak_shaving with grid charging disabled and peak_shaving_limit_kw=0 discloses non-equivalence
+        with patch("pvsyst_auto.energy.system.create_grid_storage_system", return_value={"status": "created"}):
+            res_pk_zero = optimize_bess_sizing(
+                workspace=self.root, cli=fake_cli, store=store, baseline_csv=pv_csv.name,
+                installed_dc_kw=100.0, bess_kwh_values=[100.0], pcs_kw_values=[50.0],
+                strategies=["peak_shaving"], load_profile={"mode": "constant", "power_kw": 60.0},
+                tariff=_ci_two_cycle_tou(seasonal=False),
+                financial={"fixed_capex": 100000.0, "battery_capex_per_kwh": 900.0},
+                bess_params={"allow_grid_charging": False, "peak_shaving_limit_kw": 0.0},
+                verify_top_k=1, verify_config={"project": "CI_R2.PRJ", "source_variant": "VC0", "battery_file_name": "LFP.BTR", "battery_unit_kwh": 100.0, "variant_prefix": "VZ"},
+                dry_run=False, confirm=True,
+            )
+        comp_pz = res_pk_zero["stage2_verification"]["verified_comparisons"][0]
+        self.assertFalse(comp_pz["annual_schedule_equivalence_verified"])
+        self.assertTrue(comp_pz["warnings"])
+
 
 if __name__ == "__main__":
     unittest.main()

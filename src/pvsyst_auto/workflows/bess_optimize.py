@@ -234,12 +234,13 @@ def _run_stage2_verify(
                 **({"charging_pv_fraction": 1.0} if native_grid_unsupported else {"charging_schedule_48": [min(v, pcs_kw) for v in tou_plan["charging_schedule_48"]]}),
             }
         elif strat == "peak_shaving" or (strat in ("tou_arbitrage", "tou_peak_shaving") and not has_48_sched and not load_manifest):
+            raw_pk_lim = bess_params.get("peak_shaving_limit_kw")
             storage_cfg = {
                 "coupling": "ac_coupled",
                 "strategy": "peak_shaving",
                 "charging_strategy": "pv_to_grid_min",
                 "discharging_strategy": "after_sunset",
-                "grid_limit_kw": float(bess_params.get("peak_shaving_limit_kw") or max(1.0, installed_dc_kw * 0.5)),
+                "grid_limit_kw": float(raw_pk_lim) if (raw_pk_lim is not None and float(raw_pk_lim) > 0.0) else max(1.0, installed_dc_kw * 0.5),
             }
         else:
             storage_cfg = {
@@ -349,6 +350,7 @@ def _run_stage2_verify(
         cleared_tou_fallback = strat in ("tou_arbitrage", "tou_peak_shaving") and not has_48_sched
         dispatch_rules_non_equiv = (
             native_grid_unsupported
+            or strat == "peak_shaving"
             or bess_params.get("max_daily_cycles") is not None
         )
         sched_non_equiv = (
@@ -366,6 +368,8 @@ def _run_stage2_verify(
             if sched_non_equiv:
                 if cleared_tou_fallback:
                     msg = f"Stage 1 cleared charge/discharge windows so PVsyst ran native {storage_cfg['strategy']} fallback rather than Stage 1 TOU/peak-shaving schedule."
+                elif strat == "peak_shaving":
+                    msg = "Stage 2 omits load_manifest_name and maps legacy peak_shaving to PVsyst native after_sunset PV-export peak_shaving with positive grid_limit_kw rather than Stage 1 load-side peak shaving."
                 elif schedule_varies_by_month and storage_cfg.get("strategy") == "power_shift":
                     msg = "PVsyst native PowerShift uses a single fixed 48-slot daily schedule year-round and cannot reproduce monthly/day-type schedule overrides or dynamic peak-shaving/cycle-cap dispatch."
                 else:

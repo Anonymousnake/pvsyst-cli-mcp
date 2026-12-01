@@ -483,7 +483,7 @@ def generate_report(
         if sc.get("include_3d_layout") is not None and type(sc["include_3d_layout"]) is not bool:
             raise ValueError(f"scenarios[{idx_s}] ({label}): include_3d_layout must be a strict boolean")
         parsed_scenarios.append({
-            "label": label, "csv_name": csv_label, "project": proj, "variant": var,
+            "label": label, "csv_name": csv_label, "project": proj, "variant": var, "capex_total": sc.get("capex_total"),
             "installed_dc_kw": sc.get("installed_dc_kw"), "battery_kwh": sc.get("battery_kwh"),
             "layout_preview": sc.get("layout_preview"), "include_3d_layout": bool(sc.get("include_3d_layout", False)),
             "stats": csv_stats, "diagnostics": diag,
@@ -788,7 +788,7 @@ def generate_report(
             ),
         )
         display_ranking = [
-            {"rank": i, "label": sc["label"], "year1_energy_kwh": sc["stats"]["annual_e_grid_kwh"], "capex_total": 0.0}
+            {"rank": i, "label": sc["label"], "year1_energy_kwh": sc["stats"]["annual_e_grid_kwh"], "capex_total": float(sc["capex_total"]) if sc.get("capex_total") is not None else 0.0}
             for i, sc in enumerate(ordered_no_econ, start=1)
         ]
         for i, sc in enumerate(ordered_no_econ, start=1):
@@ -816,6 +816,8 @@ def generate_report(
     generated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     primary_meta = f" · {html.escape(t['primary_label'])}: {html.escape(primary['label'])}" if len(parsed_scenarios) > 1 else ""
 
+    all_w = list(dict.fromkeys([*(w for sc in parsed_scenarios for w in (sc["stats"].get("warnings") or ())), *(w for sc in parsed_scenarios for w in ((econ_by_label.get(sc["label"]) or {}).get("warnings") or ()))]))
+    warn_html = (f"<div class='card' style='border-left:4px solid #d97706;background:#fffbeb;'><strong>Warnings:</strong> {html.escape(' | '.join(all_w))}</div>") if all_w else ""
     doc = f"""<!DOCTYPE html>
 <html lang="{html.escape(language)}">
 <head>
@@ -858,6 +860,7 @@ def generate_report(
     <span class="badge {badge_cls}">{html.escape(badge_txt)}</span>
   </header>
   <div class="kpi-grid">{kpi_html}</div>
+  {warn_html}
   {charts_html}
   <section class="card"><h2>{html.escape(t["sec_ranking"])}</h2>{ranking_table}</section>
   <section class="card"><h2>{html.escape(t["sec_diag"])}</h2>{diag_html}</section>
@@ -876,7 +879,7 @@ def generate_report(
             {
                 "title": title, "language": language, "parsed_scenarios": parsed_scenarios,
                 "primary": primary, "econ_result": econ_result, "financial": financial,
-                "bess_optimization": bess_optimization, "display_ranking": display_ranking,
+                "bess_optimization": bess_optimization, "display_ranking": display_ranking, "report_warnings": all_w,
             }
             if excel_path is not None else None
         ),
@@ -890,7 +893,7 @@ def generate_report(
         "has_layout_2d": fig_layout_2d is not None, "has_layout_3d": fig_layout_3d is not None,
         "has_excel_report": excel_path is not None,
         "best_scenario": best_label,
-        **({"warnings": all_w} if (all_w := list(dict.fromkeys([*(w for sc in parsed_scenarios for w in (sc["stats"].get("warnings") or ())), *(w for sc in parsed_scenarios for w in ((econ_by_label.get(sc["label"]) or {}).get("warnings") or ()))]))) else {}),
+        **({"warnings": all_w} if all_w else {}),
     }
     out_res.update(excel_meta)
     return out_res

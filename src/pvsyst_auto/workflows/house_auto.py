@@ -5,7 +5,7 @@ import copy
 from typing import Any
 
 from pvsyst_auto.components.store import electrical_inventory
-from pvsyst_auto.engineering.sizing import suggest_sizing
+from pvsyst_auto.engineering.sizing import inspect_pan_ond_envelope, suggest_sizing
 from pvsyst_auto.scene.author import caller_geometry, module_profile
 from pvsyst_auto.scene.roof_layout import plan_roof_auto_layout
 from pvsyst_auto.pvobject import objects, pan_validation_fields
@@ -267,8 +267,19 @@ def _validate_pan_ond_envelope(
     inv_limits = read_ond_electrical_limits(components, ond_name)
     if inv_limits is None or not _is_readable_pan(components, pan_name):
         return inv_limits, n_mod_serie, (inv_limits["max_parallel_per_mppt"] if inv_limits else None)
-    nominal_dc = round(max(1.0, inv_limits["pnom_ac_kw"] * 1.05), 2)
-    eff_target = nominal_dc if n_mod_serie is not None else (target_dc_kw if target_dc_kw is not None else nominal_dc)
+    if n_mod_serie is not None:
+        env = inspect_pan_ond_envelope(store, pan_name=pan_name, ond_name=ond_name)
+        if env.get("status") != "ready":
+            msgs = [str(i.get("message") or "") for i in (env.get("issues") or ())]
+            raise ValueError("Roof auto_layout electrical validation failed: " + ("; ".join(msgs) or "blocked"))
+        min_s, max_s = env["feasible_series_range"]
+        if not (int(min_s) <= int(n_mod_serie) <= int(max_s)):
+            raise ValueError(
+                f"auto_layout.modules_per_string ({int(n_mod_serie)}) violates {pan_name}/{ond_name} voltage envelope [{int(min_s)}, {int(max_s)}]"
+            )
+        eff_parallel = min(inv_limits["max_parallel_per_mppt"], int(env["max_parallel_per_mppt"]))
+        return inv_limits, int(n_mod_serie), eff_parallel
+    eff_target = target_dc_kw if target_dc_kw is not None else round(max(1.0, inv_limits["pnom_ac_kw"] * 1.05), 2)
     sizing = suggest_sizing(
         store,
         pan_name=pan_name,
@@ -280,13 +291,13 @@ def _validate_pan_ond_envelope(
         min_dc_ac_ratio=0.5,
         max_dc_ac_ratio=1.6,
         capacity_tolerance_pct=20.0,
-        allow_asymmetric_mppt=(n_mod_serie is not None),
+        allow_asymmetric_mppt=False,
     )
     if sizing.get("status") != "ready":
         msgs = [str(i.get("message") or "") for i in (sizing.get("issues") or ())]
         raise ValueError("Roof auto_layout electrical validation failed: " + ("; ".join(msgs) or "blocked"))
     min_s, max_s = sizing["recommended"]["feasible_series_range"]
-    resolved_s = int(sizing["recommended"]["series_modules"]) if n_mod_serie is None else int(n_mod_serie)
+    resolved_s = int(sizing["recommended"]["series_modules"])
     if not (int(min_s) <= resolved_s <= int(max_s)):
         raise ValueError(
             f"auto_layout.modules_per_string ({resolved_s}) violates {pan_name}/{ond_name} voltage envelope [{int(min_s)}, {int(max_s)}]"
@@ -473,9 +484,19 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
             req["subarrays"] = subarrays_built
         else:
             ond_groups: dict[str, tuple[dict[str, Any], int, list[dict[str, Any]]]] = {}
+            orient_to_sid: dict[int, int] = {}
+            ambig_orient: set[int] = set()
             for idx_sub, sub in enumerate(req["subarrays"], start=1):
                 if not isinstance(sub, dict):
                     continue
+                oid = int(sub.get("orientation_id") or 1)
+                raw_sid = sub.get("subarray_id")
+                sid_int = raw_sid if type(raw_sid) is int else (int(raw_sid) if isinstance(raw_sid, str) and raw_sid.isdigit() else None)
+                if sid_int is not None:
+                    if oid in orient_to_sid:
+                        ambig_orient.add(oid)
+                    else:
+                        orient_to_sid[oid] = sid_int
                 sub_pan = sub.get("pan_name") or req.get("pan_name") or DEFAULT_PAN_NAME
                 sub_ond = sub.get("ond_name") or req.get("ond_name") or DEFAULT_OND_NAME
                 sub_series = int(sub.get("n_mod_serie") or n_mod_serie)
@@ -483,13 +504,17 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
                     store, components, pan_name=sub_pan, ond_name=sub_ond, n_mod_serie=sub_series,
                 )
                 if sub_limits is not None and sub_max_par is not None:
+                    n_inv = int(sub.get("n_inverter") or 1)
+                    n_str = int(sub.get("n_string_ch") or 1)
+                    ps_id = int(sub.get("power_sharing_inverter_id", -1))
+                    indep = sub.get("independent_mppt")
+                    if indep is None:
+                        indep = (ps_id >= 0) or (sub.get("n_inv_mppt") is not None)
+                    default_mppt = (n_str if n_str % n_inv == 0 else n_inv) if indep else 1
+                    n_mppt = int(sub["n_inv_mppt"]) if sub.get("n_inv_mppt") is not None else default_mppt
                     norm_sub = {
-                        "subarray_id": sub.get("subarray_id") or f"Subarray_{idx_sub}",
-                        "n_inverter": int(sub.get("n_inverter") or 1),
-                        "n_inv_mppt": int(sub.get("n_inv_mppt") or 1),
-                        "n_string_ch": int(sub.get("n_string_ch") or 1),
-                        "independent_mppt": bool(sub.get("independent_mppt", False)),
-                        "power_sharing_inverter_id": int(sub.get("power_sharing_inverter_id", -1)),
+                        "subarray_id": raw_sid if raw_sid is not None else idx_sub, "n_inverter": n_inv, "n_inv_mppt": n_mppt,
+                        "n_string_ch": n_str, "independent_mppt": bool(indep), "power_sharing_inverter_id": ps_id,
                     }
                     prev = ond_groups.get(sub_ond)
                     if prev is None:
@@ -500,6 +525,16 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
                 verify_roof_circuit(
                     grp_subs, ond_ac_kw=grp_limits["pnom_ac_kw"], nb_mppt=grp_limits["nb_mppt"], max_parallel=grp_par,
                 )
+            if isinstance(req.get("string_layout"), dict):
+                plan_sub_to_orient = {int(ps["subarray_id"]): int(ps["orientation_id"]) for ps in planned.get("subarrays") or ()}
+                sid_remap = {
+                    ps_id: orient_to_sid[oid]
+                    for ps_id, oid in plan_sub_to_orient.items()
+                    if oid in orient_to_sid and oid not in ambig_orient
+                }
+                for tbl in req["string_layout"].get("tables") or ():
+                    if tbl.get("subarray_id") in sid_remap:
+                        tbl["subarray_id"] = sid_remap[tbl["subarray_id"]]
         # Populate explicit orientations matched to auto_layout unless caller supplied them
         if req.get("orientations") is None:
             req["orientations"] = [

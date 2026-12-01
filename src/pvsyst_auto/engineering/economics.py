@@ -300,7 +300,7 @@ def _settle_multi_csv_year1(csv_paths: list[Path], weights: list[float], tariff:
                     any_uninferable_load = True
                     month_uninferable[stamp.month] = True
             else:
-                e_imp += w * (max(0.0, reader_k.cell_kwh(row, "EFrGrid", dt_k)) if meta["has_import"] else (-raw_eg if raw_eg < 0 else 0.0))
+                e_imp += w * (max(0.0, reader_k.cell_kwh(row, "EFrGrid", dt_k)) if meta["has_import"] else (max(0.0, -reader_k.cell_kwh(row, "E_Grid", dt_k)) if meta["has_signed_net"] else (-raw_eg if raw_eg < 0 else 0.0)))
                 if tariff["mode"] != "feed_in" and tariff["self_consumption_ratio"]:
                     inferred = w * max(0.0, raw_eg) * tariff["self_consumption_ratio"]
                     inferred_self_cons += inferred
