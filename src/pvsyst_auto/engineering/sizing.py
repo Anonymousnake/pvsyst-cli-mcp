@@ -807,7 +807,6 @@ def suggest_sizing(
         "voltage_standard": voltage_standard, "cold_voc_v": cold_voc, "cold_vmp_v": cold_vmp, "hot_vmp_v": hot_vmp,
         "module_max_operating_current_a": mod_op_a, "module_max_short_circuit_current_a": mod_sc_a,
         "mppt_max_operating_current_a": mppt_op_a, "mppt_max_short_circuit_current_a": mppt_sc_a,
-        "max_parallel_per_mppt": max_parallel,
         "design_min_temperature_c": t_min, "design_min_operating_temperature_c": t_op_min, "design_max_operating_temperature_c": t_op_max,
         "design_basis": f"Auto-estimated from {pan_path.name} ({pan_lib}) and {ond_path.name} ({ond_lib}): T=[{t_min:g}, {t_op_min:g}, {t_op_max:g}] degC, beta_voc={beta_voc:.2f}%/C, beta_vmp={beta_vmp:.2f}%/C, DC/AC in [{min_ratio:g}, {max_ratio:g}]",
     }

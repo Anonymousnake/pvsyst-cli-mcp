@@ -230,6 +230,18 @@ def allocate_roof_subarrays(
     return built
 
 
+def electrical_max_parallel_per_mppt(sizing: dict[str, Any] | None, fallback: int) -> int:
+    """Cap connector-based parallel strings/MPPT by electrical MPPT operating & Isc limits."""
+    cap = (sizing or {}).get("capacity") or {}
+    mod_op = float(cap.get("module_max_operating_current_a") or 0.0)
+    mod_sc = float(cap.get("module_max_short_circuit_current_a") or 0.0)
+    mppt_op = float(cap.get("mppt_max_operating_current_a") or 0.0)
+    mppt_sc = float(cap.get("mppt_max_short_circuit_current_a") or 0.0)
+    if mod_op > 0.0 and mod_sc > 0.0 and mppt_op > 0.0 and mppt_sc > 0.0:
+        return min(fallback, max(1, int(min(100, mppt_op / mod_op, mppt_sc / mod_sc))))
+    return fallback
+
+
 def _is_readable_pan(components, pan_name: str) -> bool:
     for library in ("workspace", "builtin"):
         if library == "builtin" and components.builtin is None:
@@ -278,8 +290,7 @@ def _validate_pan_ond_envelope(
         raise ValueError(
             f"auto_layout.modules_per_string ({resolved_s}) violates {pan_name}/{ond_name} voltage envelope [{int(min_s)}, {int(max_s)}]"
         )
-    elec_parallel = int((sizing.get("capacity") or {}).get("max_parallel_per_mppt") or inv_limits["max_parallel_per_mppt"])
-    eff_parallel = min(inv_limits["max_parallel_per_mppt"], elec_parallel)
+    eff_parallel = electrical_max_parallel_per_mppt(sizing, inv_limits["max_parallel_per_mppt"])
     return inv_limits, resolved_s, eff_parallel
 
 
