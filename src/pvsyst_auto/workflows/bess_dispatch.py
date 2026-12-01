@@ -346,16 +346,16 @@ def resolve_monthly_tou_windows(
             windows[(m, "weekend")] = (cur_ch_e, cur_dis_e)
 
         eff_ch, eff_dis = windows[(1, "weekday")]
-        if eff_ch or eff_dis:
-            ch_48 = [max_pcs if (slot // 2) in eff_ch else 0.0 for slot in range(48)]
-            dis_48 = [max_pcs if (slot // 2) in eff_dis else 0.0 for slot in range(48)]
-            rep_plan = {
-                **(rep_plan or {}),
-                "charging_schedule_48": ch_48,
-                "discharging_schedule_48": dis_48,
-                "planned_cycles_count": max((rep_plan or {}).get("planned_cycles_count", 0), 1 if (eff_ch and eff_dis) else 0),
-                "overridden_from_monthly_hours": True,
-            }
+        ch_48 = [max_pcs if (slot // 2) in eff_ch else 0.0 for slot in range(48)]
+        dis_48 = [max_pcs if (slot // 2) in eff_dis else 0.0 for slot in range(48)]
+        rep_plan = {
+            **(rep_plan or {}),
+            "cycles": [],
+            "charging_schedule_48": ch_48,
+            "discharging_schedule_48": dis_48,
+            "planned_cycles_count": 1 if (eff_ch and eff_dis) else 0,
+            "overridden_from_monthly_hours": True,
+        }
 
     return windows, rep_plan
 
@@ -425,6 +425,7 @@ def simulate_tou_peak_shaving(
     self_cons_kwh = 0.0
     bat_ch_ac_kwh = 0.0
     bat_dis_ac_kwh = 0.0
+    bat_dis_dc_kwh = 0.0
     pv_to_bat_kwh = 0.0
     grid_to_bat_kwh = 0.0
     grid_charge_cost = 0.0
@@ -453,7 +454,7 @@ def simulate_tou_peak_shaving(
             max_ch_soc = max(0.0, (e_max - soc_kwh) / (eta_ch * dt))
             max_dis_soc = max(0.0, (soc_kwh - e_min) * eta_dis / dt)
             max_tou_dis_soc = max(0.0, (soc_kwh - e_reserve) * eta_dis / dt)
-            max_dis_day = max(0.0, (daily_cap_kwh - day_dis_kwh) / dt) if math.isfinite(daily_cap_kwh) else math.inf
+            max_dis_day = max(0.0, (daily_cap_kwh - day_dis_kwh) * eta_dis / dt) if math.isfinite(daily_cap_kwh) else math.inf
 
             # Priority 1: Demand peak shaving whenever net_load exceeds peak_limit (can draw down to soc_min)
             if has_load and net_load > peak_limit:
@@ -483,7 +484,9 @@ def simulate_tou_peak_shaving(
             soc_kwh += (ch_ac_kw * eta_ch - dis_ac_kw / eta_dis) * dt
             soc_kwh = min(e_max, max(e_min, soc_kwh))
             if dis_ac_kw > 0.0:
-                day_dis_kwh += dis_ac_kw * dt
+                dis_bat_kwh = dis_ac_kw * dt / eta_dis
+                day_dis_kwh += dis_bat_kwh
+                bat_dis_dc_kwh += dis_bat_kwh
                 max_day_cycles_obs = max(max_day_cycles_obs, day_dis_kwh / usable_kwh)
 
         pv_to_bat = min(excess_pv, ch_ac_kw)
@@ -534,7 +537,7 @@ def simulate_tou_peak_shaving(
     y1_energy_kwh = sum(pv_list) * dt
     y1_energy_benefit = export_rev + (baseline_bill - actual_bill)
     y1_gross_benefit = y1_energy_benefit + y1_demand_savings
-    eq_cycles = (bat_dis_ac_kwh / usable_kwh) if usable_kwh > 0 else 0.0
+    eq_cycles = (bat_dis_dc_kwh / usable_kwh) if usable_kwh > 0 else 0.0
     sc_rate_pct = (self_cons_kwh / y1_energy_kwh * 100.0) if y1_energy_kwh > 0 else 0.0
 
     return {

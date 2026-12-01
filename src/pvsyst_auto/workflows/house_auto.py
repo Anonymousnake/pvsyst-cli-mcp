@@ -293,8 +293,8 @@ def _resolve_auto_layout_inputs(store: VariantStore, components, request: dict[s
         else:
             mod_geom = dict(explicit_geom)
 
+    inv_limits = read_ond_electrical_limits(components, ond_name) if (pan_readable and not source_proj) else None
     if inferred_series is None:
-        inv_limits = read_ond_electrical_limits(components, ond_name)
         if not pan_readable or inv_limits is None:
             raise ValueError(
                 "Specify auto_layout.modules_per_string when PAN or OND electrical specs are binary or unavailable"
@@ -316,6 +316,28 @@ def _resolve_auto_layout_inputs(store: VariantStore, components, request: dict[s
             msgs = [str(i.get("message") or "") for i in (sizing.get("issues") or ())]
             raise ValueError("Roof auto_layout electrical sizing failed: " + ("; ".join(msgs) or "blocked"))
         inferred_series = int(sizing["recommended"]["series_modules"])
+    elif pan_readable and inv_limits is not None:
+        sizing = suggest_sizing(
+            store,
+            pan_name=pan_name,
+            ond_name=ond_name,
+            target_dc_kw=round(max(1.0, inv_limits["pnom_ac_kw"] * 1.05), 2),
+            min_ambient_c=-10.0,
+            min_operating_c=0.0,
+            max_operating_c=65.0,
+            min_dc_ac_ratio=0.5,
+            max_dc_ac_ratio=1.6,
+            capacity_tolerance_pct=20.0,
+            allow_asymmetric_mppt=True,
+        )
+        if sizing.get("status") != "ready":
+            msgs = [str(i.get("message") or "") for i in (sizing.get("issues") or ())]
+            raise ValueError("Roof auto_layout electrical validation failed: " + ("; ".join(msgs) or "blocked"))
+        min_s, max_s = sizing["recommended"]["feasible_series_range"]
+        if not (int(min_s) <= inferred_series <= int(max_s)):
+            raise ValueError(
+                f"auto_layout.modules_per_string ({inferred_series}) violates PAN/OND voltage envelope [{int(min_s)}, {int(max_s)}]"
+            )
 
     return mod_geom, inferred_series, exact_by_orient
 

@@ -622,3 +622,67 @@ class ExcelReportTests(unittest.TestCase):
                 )
         self.assertFalse((self.root / "Results" / "failpair.html").exists())
         self.assertFalse((self.root / "Results" / "failpair.xlsx").exists())
+
+    def test_sol_r3_backup_rollback_injection_opex_tiers_missing_import_and_undefined_rank(self):
+        sc = [{"label": "Base", "csv_name": self.csv_pv.name, "installed_dc_kw": 100.0}]
+        # P0 #1: overwrite=True backup+restore keeps existing HTML and XLSX intact when second replacement fails
+        orig_html = self.root / "Results" / "pair_ov.html"
+        orig_xlsx = self.root / "Results" / "pair_ov.xlsx"
+        orig_html.write_text("OLD_HTML", encoding="utf-8")
+        orig_xlsx.write_bytes(b"OLD_XLSX")
+        import pvsyst_auto.workflows.excel_report as xr
+        real_replace = xr.os.replace
+        def _fail_xlsx_replace(src, dst):
+            if Path(dst) == orig_xlsx and ".tmp" in Path(src).name:
+                raise PermissionError("locked")
+            return real_replace(src, dst)
+        with patch("pvsyst_auto.workflows.excel_report.os.replace", side_effect=_fail_xlsx_replace):
+            with self.assertRaises(PermissionError):
+                generate_report(
+                    workspace=self.root, title="OvFail", output_name="pair_ov.html",
+                    excel_output_name="pair_ov.xlsx", scenarios=sc, overwrite=True, language="en", dry_run=False,
+                )
+        self.assertEqual(orig_html.read_text(encoding="utf-8"), "OLD_HTML")
+        self.assertEqual(orig_xlsx.read_bytes(), b"OLD_XLSX")
+
+        # P0 #2: caller-supplied formula string in BESS candidate numeric field fails validation
+        with self.assertRaisesRegex(ValueError, "bess_kwh must be a finite number"):
+            generate_report(
+                workspace=self.root, title="InjBess", output_name="injb.html", excel_output_name="injb.xlsx",
+                scenarios=sc, bess_optimization={"candidates": [{"label": "C1", "strategy": "tou", "bess_kwh": "=1+1", "pcs_kw": 50.0, "npv": 10.0}]},
+                language="en", dry_run=False,
+            )
+
+        # P1 #4: tiered OPEX responds dynamically to CAPEX edits on Assumptions
+        fin_tiers = {
+            "currency": "CNY", "project_life_years": 2, "discount_rate_pct": 0.0,
+            "fixed_capex": 100.0, "opex_tiers": [{"start_year": 1, "end_year": 2, "opex_pct_capex": 10.0, "escalate": False}],
+        }
+        r_tier = generate_report(
+            workspace=self.root, title="TierLive", output_name="tier.html", excel_output_name="tier.xlsx",
+            scenarios=sc, financial=fin_tiers, tariff={"mode": "feed_in", "feed_in_tariff": 0.4},
+            language="en", dry_run=False,
+        )
+        wb_t = load_workbook(r_tier["excel_report_path"], data_only=False)
+        wb_t["Assumptions"]["B16"].value = 200.0
+        ev_t = _ExcelFormulaEvaluator(wb_t)
+        self.assertAlmostEqual(float(ev_t.eval_cell("Cashflow", "E14")), 20.0, places=4)
+
+        # P1 #5 & P2 #1: CSV with E_User & EToGrid=0 (no EFrGrid/E_Solar) leaves SC/Import/ActualPeak blank; undefined IRR leaves rank blank
+        amb_csv = self.root / "Results" / "ambig_load.csv"
+        amb_csv.write_text(
+            "PVSYST 8.1.7\ndate;EToGrid;E_User\n;kWh;kWh\n01/06/24 12:00;0;50\n01/06/24 13:00;0;50\n",
+            encoding="utf-8",
+        )
+        r_amb = generate_report(
+            workspace=self.root, title="Ambig", output_name="amb.html", excel_output_name="amb.xlsx",
+            scenarios=[{"label": "A", "csv_name": "ambig_load.csv", "installed_dc_kw": 100.0}],
+            financial={"currency": "CNY", "project_life_years": 2, "fixed_capex": 100000.0},
+            tariff={"mode": "feed_in", "feed_in_tariff": 0.0},
+            rank_by="irr", language="en", dry_run=False,
+        )
+        self.assertTrue(r_amb.get("warnings"))
+        wb_a = load_workbook(r_amb["excel_report_path"], data_only=False)
+        self.assertIsNone(wb_a["Monthly_Energy"]["D7"].value)
+        self.assertIsNone(wb_a["Monthly_Energy"]["H7"].value)
+        self.assertIsNone(wb_a["Scenario_Compare"]["A2"].value)
