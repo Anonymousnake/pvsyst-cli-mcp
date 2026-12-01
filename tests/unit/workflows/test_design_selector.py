@@ -1,6 +1,7 @@
 """Unit tests for Phase 2 greenfield multi-architecture design selector (pvsyst_compare_design_options)."""
 from __future__ import annotations
 
+import functools
 import json
 import tempfile
 import unittest
@@ -61,6 +62,26 @@ def _write_simple_dxf(path: Path) -> None:
     write_utf8_crlf(path, "\n".join(lines) + "\n")
 
 
+@functools.lru_cache(maxsize=64)
+def _design_selector_csv_body(dc_kw: float, pr: float, sp_scale: float, has_shd_elec: bool) -> str:
+    glob_day = 520.0 * sp_scale
+    e_grid_day = round(dc_kw * (glob_day / 1000.0) * pr, 3)
+    e_arr_day = round(e_grid_day * 1.03, 3)
+    shd_day = round(e_arr_day * 0.015, 3)
+    day_tail = f"{e_grid_day};{e_arr_day};{glob_day};{shd_day};0.1;{pr:.2f}"
+    night_tail = "0.0;0.0;0.0;0.0;0.0;0.00"
+    if has_shd_elec:
+        day_tail += f";{round(shd_day * 0.5, 3)}"
+        night_tail += ";0.0"
+    rows: list[str] = []
+    dt = datetime(2024, 1, 1)
+    end = datetime(2025, 1, 1)
+    while dt < end:
+        rows.append(f"{dt:%d/%m/%y %H:%M};{day_tail if 8 <= dt.hour <= 16 else night_tail}")
+        dt += timedelta(hours=1)
+    return "\n".join(rows) + "\n"
+
+
 class _DesignSelectorCli(FakeCliBase):
     """Fake PVsystCLI generating realistic architecture-dependent hourly yields for Sheds/Tracker/Dome."""
 
@@ -112,7 +133,7 @@ class _DesignSelectorCli(FakeCliBase):
         met_label = Path(met).name if met else (m_met.group(1) if m_met else "Shared.MET")
         cols = "date;E_Grid;EArray;GlobInc;GlobShd;IL_Pmax;PR" + (";ShdElec" if has_shd_elec else "")
         units = ";kW;kW;W/m2;kW;kW;ratio" + (";kW" if has_shd_elec else "")
-        rows = [
+        header = "\n".join([
             "PVsyst export",
             f"Project;{project}",
             f"Simulation variant;{Path(project).stem}.{variant}",
@@ -121,22 +142,9 @@ class _DesignSelectorCli(FakeCliBase):
             "",
             cols,
             units,
-        ]
-        dt = datetime(2024, 1, 1)
-        end = datetime(2025, 1, 1)
-        while dt < end:
-            glob = 520.0 * sp_scale if 8 <= dt.hour <= 16 else 0.0
-            e_grid = round(dc_kw * (glob / 1000.0) * pr, 3)
-            e_arr = round(e_grid * 1.03, 3)
-            shd_loss = round(e_arr * 0.015, 3) if glob > 0 else 0.0
-            clip = 0.1 if glob > 0 else 0.0
-            pr_col = f"{pr:.2f}" if glob > 0 else "0.00"
-            line = f"{dt:%d/%m/%y %H:%M};{e_grid};{e_arr};{glob};{shd_loss};{clip};{pr_col}"
-            if has_shd_elec:
-                line += f";{round(shd_loss * 0.5, 3)}"
-            rows.append(line)
-            dt += timedelta(hours=1)
-        write_utf8_crlf(out_csv, "\n".join(rows) + "\n")
+        ]) + "\n"
+        body = _design_selector_csv_body(round(dc_kw, 6), pr, sp_scale, has_shd_elec)
+        write_utf8_crlf(out_csv, header + body)
         report_pdf.parent.mkdir(parents=True, exist_ok=True)
         report_pdf.write_bytes(b"%PDF-1.4\n%Mock\n%%EOF\n")
         return {"returncode": 0, "warnings": [], "stdout": "OK", "stderr": ""}

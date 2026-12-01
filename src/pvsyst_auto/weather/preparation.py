@@ -44,8 +44,11 @@ def parse_time_step_minutes(value: str | None) -> int | None:
     """Parse PVsyst #Time step metadata into a supported step in minutes (5, 10, 15, 30, 60)."""
     return _TIME_STEP_MINUTES.get(" ".join(value.strip().lower().split())) if isinstance(value, str) else None
 
-def number(value):
-    if not value or not re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", value):
+_NUMBER_RE = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+
+
+def number(value, _fullmatch=_NUMBER_RE.fullmatch):
+    if not value or not _fullmatch(value):
         raise ValueError("expected a finite decimal number")
     result = float(value)
     if not math.isfinite(result):
@@ -53,7 +56,7 @@ def number(value):
     return result
 
 def integer(value):
-    if not re.fullmatch(r"[0-9]{1,4}", value):
+    if not value or len(value) > 4 or not value.isascii() or not value.isdigit():
         raise ValueError("expected an integer date field")
     return int(value)
 

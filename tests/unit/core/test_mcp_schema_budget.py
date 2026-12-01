@@ -6,10 +6,20 @@ import json
 import re
 import unittest
 
-from pvsyst_auto.api.context import DEFAULT_TOOL_GROUPS, TOOL_CATEGORY, create_mcp_server
+from pvsyst_auto.api.context import (
+    DEFAULT_TOOL_GROUPS,
+    TOOL_CATEGORY,
+    TOOL_GROUPS,
+    create_mcp_server,
+    resolve_tool_groups,
+    tool_names_for_groups,
+)
 
 MAX_DEFAULT_TOOLS = 45
 EXPECTED_DEFAULT_TOOLS = 39
+EXPECTED_ALL_TOOLS = 76
+EXPECTED_ADMIN_TOOLS = 4
+EXPECTED_EXPERT_TOOLS = 33
 MAX_TOOLS_LIST_BYTES = 410_000
 MAX_DESCRIPTION_CHARS = 1500
 MAX_SCHEMA_DEPTH = 14
@@ -48,6 +58,14 @@ class McpSchemaBudgetTests(unittest.TestCase):
 
         # Every default category should stay populated after surface slimming.
         self.assertEqual(len(DEFAULT_TOOL_GROUPS), 8)
+        self.assertEqual(len(TOOL_GROUPS["Admin & Diagnostics"]), EXPECTED_ADMIN_TOOLS)
+        self.assertEqual(len(TOOL_GROUPS["Expert & Low-Level"]), EXPECTED_EXPERT_TOOLS)
+        self.assertEqual(
+            {grp: len(tool_names_for_groups(resolve_tool_groups(grp))) for grp in (None, "all", "admin", "expert")},
+            {None: EXPECTED_DEFAULT_TOOLS, "all": EXPECTED_ALL_TOOLS, "admin": EXPECTED_ADMIN_TOOLS, "expert": EXPECTED_EXPERT_TOOLS},
+        )
+        all_tools = asyncio.run(create_mcp_server(tool_groups="all").list_tools())
+        self.assertEqual(len(all_tools), EXPECTED_ALL_TOOLS)
 
         for tool in tools:
             desc = (tool.description or "").strip()

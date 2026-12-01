@@ -1,7 +1,6 @@
 """Offline unit tests for zero-template P50/P90 probabilistic yields, bankability, and opt-in PVGIS horizon."""
 from __future__ import annotations
 
-import asyncio
 import copy
 import email.message
 import io
@@ -15,7 +14,6 @@ from unittest.mock import patch
 
 from pydantic import ValidationError
 
-from pvsyst_auto.api.context import TOOL_GROUPS, create_mcp_server
 from pvsyst_auto.api.projects import P50P90Updates
 from pvsyst_auto.api.schemas import (
     EconomicsFinancialConfig,
@@ -779,14 +777,6 @@ class SchemaAndBudgetTests(unittest.TestCase):
         P50P90Spec(year_dev_from_aver_pct=-99.999)
         with self.assertRaises(ValidationError):
             EconomicsFinancialConfig(p50_p90={"evaluation_years": 1}, uncertainty={"evaluation_years": 1})
-
-        # Hard MCP tool budget check
-        self.assertEqual(len(TOOL_GROUPS["Admin & Diagnostics"]), 4)
-        self.assertEqual(len(TOOL_GROUPS["Expert & Low-Level"]), 33)
-        async def _counts():
-            return {grp: len(await create_mcp_server(tool_groups=grp).list_tools()) for grp in (None, "all", "admin", "expert")}
-        counts = asyncio.run(_counts())
-        self.assertEqual(counts, {None: 39, "all": 76, "admin": 4, "expert": 33})
 
 
 if __name__ == "__main__":

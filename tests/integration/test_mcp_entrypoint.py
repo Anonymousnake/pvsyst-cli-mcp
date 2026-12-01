@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import os
@@ -184,10 +185,21 @@ class PackageEntrypointTests(unittest.TestCase):
             "import pvsyst_auto.api.schemas as s, pvsyst_auto.api.context as c; assert 'PVTableLayout' in dir(s) and 'EngineeringChanges' in dir(s); ns = {}; exec('from pvsyst_auto.api.schemas import *', ns); assert 'PVTableLayout' in ns and 'EngineeringChanges' in ns and len(c._strict_arguments) == 39",
             "import runpy; from unittest.mock import patch; from mcp.server.mcpserver import MCPServer\nwith patch.object(MCPServer, 'run') as r:\n    runpy.run_module('pvsyst_auto.api.context', run_name='__main__')\nassert r.call_count == 1",
         )
-        for code in checks:
-            with self.subTest(code=code.splitlines()[0]):
-                proc = subprocess.run([sys.executable, "-c", code], cwd=str(REPO), env=env,
-                                      capture_output=True, text=True, timeout=30)
+        def _run_check(code: str) -> tuple[str, subprocess.CompletedProcess[str]]:
+            proc = subprocess.run(
+                [sys.executable, "-c", code],
+                cwd=str(REPO),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            return code.splitlines()[0], proc
+
+        with ThreadPoolExecutor(max_workers=min(8, len(checks))) as pool:
+            results = list(pool.map(_run_check, checks))
+        for label, proc in results:
+            with self.subTest(code=label):
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
 

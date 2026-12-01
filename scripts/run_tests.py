@@ -1,20 +1,32 @@
-"""Split test runner so changes only execute the relevant slice."""
+"""Split, parallel, and change-aware zero-dependency test runner."""
 from __future__ import annotations
 
 import argparse
+import ast
+from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
+import importlib.util
+import json
 import os
 from pathlib import Path
+import queue
+import subprocess
 import sys
+import threading
+import time
+import traceback
 import unittest
 
 REPO = Path(__file__).resolve().parents[1]
 
-SUITES = {
+SUITES: dict[str, list[str]] = {
     "core": ["tests/unit/core"],
     "energy": ["tests/unit/energy"],
     "weather": ["tests/unit/weather"],
     "workflows": ["tests/unit/workflows"],
     "unit": ["tests/unit"],
+    "fast": ["tests/unit"],
     "mcp": [
         "tests/integration/test_mcp_tools.py",
     ],
@@ -22,18 +34,62 @@ SUITES = {
     "e2e": ["tests/e2e"],
 }
 
+ALWAYS_GUARD_MODULES: tuple[str, ...] = (
+    "tests.unit.core.test_architecture_guards",
+    "tests.unit.core.test_mcp_schema_budget",
+)
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--suite",
-        choices=(*SUITES, "all"),
-        default="mcp",
-        help="Test slice to execute (default: mcp fast in-process slice)",
-    )
-    parser.add_argument("-v", "--verbose", action="store_true", help="Verbose unittest output")
-    args = parser.parse_args(argv)
+# Modules that explicitly assert real os.fsync durability/ordering behavior.
+REAL_FSYNC_MODULES: frozenset[str] = frozenset({
+    "tests.unit.core.test_pvsyst",
+})
 
+# Hub modules that re-export or register wide surfaces; do not traverse through them in --changed unless directly edited.
+DEPENDENCY_HUB_MODULES: frozenset[str] = frozenset({
+    "pvsyst_auto",
+    "pvsyst_auto.api",
+    "pvsyst_auto.api.context",
+    "pvsyst_auto.project.variants",
+})
+
+# Multi-class heavy modules sharded by TestCase class so they run across cores while keeping per-class cache locality.
+SHARD_BY_CLASS_MODULES: frozenset[str] = frozenset({
+    "tests.unit.weather.test_weather",
+    "tests.integration.test_mcp_entrypoint",
+    "tests.integration.test_mcp_tools",
+    "tests.unit.core.test_variants",
+})
+
+# Only shard mega-case single-class modules whose individual methods exceed 20s.
+SHARD_BY_METHOD_MODULES: frozenset[str] = frozenset({
+    "tests.unit.workflows.test_design_selector",
+})
+
+# Schedule heavier modules first to minimize parallel tail latency.
+HEAVY_MODULE_PRIORITY: dict[str, int] = {
+    "tests.unit.weather.test_weather": 105,
+    "tests.unit.workflows.test_design_selector": 102,
+    "tests.integration.test_mcp_entrypoint": 100,
+    "tests.integration.test_mcp_tools": 95,
+    "tests.unit.workflows.test_excel_report": 90,
+    "tests.unit.workflows.test_report": 85,
+    "tests.unit.core.test_variants": 80,
+    "tests.unit.core.test_pvsyst": 78,
+    "tests.unit.workflows.test_simulation": 76,
+    "tests.unit.workflows.test_optimize": 74,
+    "tests.unit.workflows.test_design_flow": 72,
+    "tests.unit.core.test_components": 70,
+    "tests.unit.core.test_bifacial_utility": 68,
+    "tests.unit.workflows.test_p50_and_horizon": 66,
+    "tests.unit.workflows.test_repower": 62,
+    "tests.unit.core.test_grid": 60,
+}
+
+_ORIG_DISCOVER = unittest.TestLoader.discover
+_ORIG_RUNNER_RUN = unittest.TextTestRunner.run
+
+
+def _configure_sys_path() -> None:
     if str(REPO) not in sys.path:
         sys.path.insert(0, str(REPO))
     if os.environ.get("PVSYST_TEST_INSTALLED") != "1":
@@ -41,18 +97,625 @@ def main(argv=None):
         if src in sys.path:
             sys.path.remove(src)
         sys.path.insert(0, src)
-    targets = ["tests/unit", "tests/integration"] if args.suite == "all" else SUITES[args.suite]
-    loader = unittest.TestLoader()
-    combined = unittest.TestSuite()
+
+
+def _path_to_module(path: Path) -> str:
+    return ".".join(path.resolve().relative_to(REPO).with_suffix("").parts)
+
+
+def discover_test_modules(targets: list[str]) -> list[str]:
+    seen: set[str] = set()
+    modules: list[str] = []
     for target in targets:
         path = REPO / target
         if path.is_file():
-            module = ".".join(path.with_suffix("").relative_to(REPO).parts)
-            combined.addTests(loader.loadTestsFromName(module))
+            mod = _path_to_module(path)
+            if mod not in seen:
+                seen.add(mod)
+                modules.append(mod)
+        elif path.is_dir():
+            for py in sorted(path.rglob("test_*.py")):
+                mod = _path_to_module(py)
+                if mod not in seen:
+                    seen.add(mod)
+                    modules.append(mod)
+    return modules
+
+
+def load_ci_excluded_classes() -> dict[str, set[str]]:
+    ci_path = REPO / "scripts" / "ci_checks.py"
+    if not ci_path.is_file():
+        return {}
+    spec = importlib.util.spec_from_file_location("_ci_checks_meta", ci_path)
+    if spec is None or spec.loader is None:
+        return {}
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    excluded: dict[str, set[str]] = defaultdict(set)
+    for entry in getattr(mod, "INTEGRATION_SUITES", ()):
+        if "." in entry:
+            mod_name, cls_name = entry.rsplit(".", 1)
+            excluded[mod_name].add(cls_name)
+    return dict(excluded)
+
+
+def _module_test_layout(module_name: str) -> dict[str, list[str]] | None:
+    rel = Path(*module_name.split(".")).with_suffix(".py")
+    file_path = REPO / rel
+    if not file_path.is_file():
+        return None
+    try:
+        tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
+    except (OSError, SyntaxError):
+        return None
+    layout: dict[str, list[str]] = {}
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            methods = [
+                item.name
+                for item in node.body
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test_")
+            ]
+            if methods:
+                layout[node.name] = methods
+    return layout
+
+
+def _module_test_classes(module_name: str) -> set[str] | None:
+    layout = _module_test_layout(module_name)
+    return set(layout) if layout is not None else None
+
+
+def filter_suite_excluding_classes(suite: unittest.TestSuite, excluded_classes: set[str]) -> unittest.TestSuite:
+    if not excluded_classes:
+        return suite
+    filtered = unittest.TestSuite()
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            sub = filter_suite_excluding_classes(item, excluded_classes)
+            if sub.countTestCases() > 0:
+                filtered.addTest(sub)
+        elif item.__class__.__name__ not in excluded_classes:
+            filtered.addTest(item)
+    return filtered
+
+
+def _iter_imported_modules(file_path: Path, pkg_name: str) -> set[str]:
+    try:
+        tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
+    except (OSError, SyntaxError):
+        return set()
+    imports: set[str] = set()
+    pkg_parts = pkg_name.split(".")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imports.add(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if node.level > 0:
+                prefix = pkg_parts[:-node.level] if node.level <= len(pkg_parts) else []
+                full_base = ".".join([*prefix, *([base] if base else [])])
+            else:
+                full_base = base
+            if full_base:
+                imports.add(full_base)
+                for alias in node.names:
+                    if alias.name != "*":
+                        imports.add(f"{full_base}.{alias.name}")
+    return imports
+
+
+@lru_cache(maxsize=1)
+def _build_dependency_index() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """Return (src_reverse_deps, src_to_tests) mapping module -> dependent modules."""
+    src_root = REPO / "src" / "pvsyst_auto"
+    src_modules: dict[str, Path] = {}
+    for py in src_root.rglob("*.py"):
+        rel = py.relative_to(REPO / "src").with_suffix("")
+        parts = list(rel.parts)
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        src_modules[".".join(parts)] = py
+
+    reverse_src: dict[str, set[str]] = defaultdict(set)
+    for mod, py in src_modules.items():
+        pkg = mod if py.name == "__init__.py" else mod.rsplit(".", 1)[0]
+        for target in _iter_imported_modules(py, pkg):
+            cur = target
+            while cur:
+                if cur in src_modules:
+                    reverse_src[cur].add(mod)
+                    break
+                if "." not in cur:
+                    break
+                cur = cur.rsplit(".", 1)[0]
+
+    src_to_tests: dict[str, set[str]] = defaultdict(set)
+    for base in ("tests/unit", "tests/integration"):
+        base_dir = REPO / base
+        if not base_dir.is_dir():
+            continue
+        for py in base_dir.rglob("test_*.py"):
+            tmod = _path_to_module(py)
+            pkg = tmod.rsplit(".", 1)[0]
+            for target in _iter_imported_modules(py, pkg):
+                cur = target
+                while cur:
+                    if cur in src_modules:
+                        src_to_tests[cur].add(tmod)
+                        break
+                    if "." not in cur:
+                        break
+                    cur = cur.rsplit(".", 1)[0]
+    return reverse_src, src_to_tests
+
+
+def get_changed_files(base_ref: str | None) -> list[str]:
+    changed: set[str] = set()
+
+    def _git(*cmd: str, preserve_indent: bool = False) -> list[str]:
+        proc = subprocess.run(
+            ["git", *cmd],
+            cwd=str(REPO),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return []
+        if preserve_indent:
+            return [line.rstrip("\r\n") for line in proc.stdout.splitlines() if line.strip()]
+        return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+    for line in _git("status", "--porcelain", preserve_indent=True):
+        path_part = line[3:].strip() if len(line) > 3 else ""
+        if " -> " in path_part:
+            path_part = path_part.split(" -> ", 1)[1].strip()
+        if path_part:
+            changed.add(path_part.replace("\\", "/"))
+    for line in _git("diff", "--name-only", "--cached"):
+        changed.add(line.replace("\\", "/"))
+    if base_ref and base_ref != "__AUTO__":
+        for line in _git("diff", "--name-only", f"{base_ref}...HEAD"):
+            changed.add(line.replace("\\", "/"))
+    elif not changed:
+        for line in _git("diff", "--name-only", "HEAD~1..HEAD"):
+            changed.add(line.replace("\\", "/"))
+    return sorted(changed)
+
+
+def select_changed_modules(changed_paths: list[str]) -> tuple[list[str], str]:
+    selected: set[str] = set(ALWAYS_GUARD_MODULES)
+    changed_src_mods: set[str] = set()
+
+    for rel in changed_paths:
+        norm = rel.replace("\\", "/")
+        if norm in ("tests/_fixtures.py", "pyproject.toml"):
+            return discover_test_modules(SUITES["fast"]), f"shared file changed ({norm}) -> fast suite"
+        if norm in ("scripts/run_tests.py", "scripts/ci_checks.py"):
+            selected.add("tests.unit.core.test_test_runner")
+            selected.add("tests.integration.test_mcp_entrypoint")
+        elif norm == "docs/tool-reference.md":
+            selected.add("tests.integration.test_mcp_entrypoint")
+        elif norm.startswith("tests/evals/"):
+            selected.add("tests.unit.core.test_tool_routing_eval")
+        elif norm.startswith("tests/") and not norm.startswith("tests/e2e/") and norm.endswith(".py"):
+            if Path(norm).name.startswith("test_") and (REPO / norm).is_file():
+                selected.add(_path_to_module(REPO / norm))
+        elif norm.startswith("src/pvsyst_auto/") and norm.endswith(".py"):
+            parts = list(Path(norm).relative_to("src").with_suffix("").parts)
+            if parts[-1] == "__init__":
+                parts = parts[:-1]
+            changed_src_mods.add(".".join(parts))
+
+    if changed_src_mods:
+        reverse_src, src_to_tests = _build_dependency_index()
+        impacted: set[str] = set()
+        queue: deque[tuple[str, int]] = deque((m, 0) for m in changed_src_mods)
+        while queue:
+            mod, depth = queue.popleft()
+            if mod in impacted:
+                continue
+            impacted.add(mod)
+            if depth >= 1:
+                continue
+            for dep in reverse_src.get(mod, ()):
+                if dep in impacted:
+                    continue
+                if (dep in DEPENDENCY_HUB_MODULES or dep.startswith("pvsyst_auto.api.")) and dep not in changed_src_mods:
+                    continue
+                queue.append((dep, depth + 1))
+        for mod in impacted:
+            selected.update(src_to_tests.get(mod, ()))
+
+    ordered = sorted(selected)
+    reason = f"{len(changed_paths)} changed path(s) -> {len(ordered)} impacted module(s)"
+    return ordered, reason
+
+
+def _parse_workers(raw: str, work_count: int) -> int:
+    if raw == "auto":
+        # Windows NTFS + Defender real-time scanning contends heavily above 6 concurrent writers.
+        cap = 6 if os.name == "nt" else 8
+        default = min(cap, max(1, os.cpu_count() or 1))
+        return max(1, min(default, max(1, work_count)))
+    try:
+        n = int(raw)
+    except ValueError as exc:
+        raise SystemExit(f"Invalid --workers value: {raw!r}") from exc
+    if n < 1:
+        raise SystemExit("--workers must be >= 1 or 'auto'")
+    return min(n, max(1, work_count))
+
+
+class _TimedResult(unittest.TestResult):
+    def __init__(self) -> None:
+        super().__init__()
+        self.timings: list[tuple[float, str]] = []
+        self._t0: float = 0.0
+
+    def startTest(self, test: unittest.TestCase) -> None:
+        super().startTest(test)
+        self._t0 = time.perf_counter()
+
+    def stopTest(self, test: unittest.TestCase) -> None:
+        self.timings.append((time.perf_counter() - self._t0, test.id()))
+        super().stopTest(test)
+
+
+_REAL_FSYNC_ORIG = os.fsync
+
+
+def _worker_init(real_fsync: bool) -> None:
+    _configure_sys_path()
+    if not real_fsync:
+        os.fsync = lambda _fd: None  # type: ignore[assignment]
+
+
+def _execute_target_in_worker(target_name: str, exclude_classes: tuple[str, ...], real_fsync: bool) -> dict:
+    _configure_sys_path()
+    is_real_fsync = real_fsync or any(
+        target_name == m or target_name.startswith(m + ".") for m in REAL_FSYNC_MODULES
+    )
+    prev_fsync = os.fsync
+    os.fsync = _REAL_FSYNC_ORIG if is_real_fsync else (lambda _fd: None)  # type: ignore[assignment]
+    t0 = time.perf_counter()
+    try:
+        loader = unittest.TestLoader()
+        suite = loader.loadTestsFromName(target_name)
+        if exclude_classes:
+            suite = filter_suite_excluding_classes(suite, set(exclude_classes))
+        res = _TimedResult()
+        suite.run(res)
+        return {
+            "module": target_name,
+            "elapsed": round(time.perf_counter() - t0, 4),
+            "tests_run": res.testsRun,
+            "failures": [(t.id(), tb) for t, tb in res.failures],
+            "errors": [(t.id(), tb) for t, tb in res.errors],
+            "skipped": [(t.id(), reason) for t, reason in res.skipped],
+            "timings": [(round(dt, 4), tid) for dt, tid in res.timings],
+        }
+    except BaseException:
+        return {
+            "module": target_name,
+            "elapsed": round(time.perf_counter() - t0, 4),
+            "tests_run": 0,
+            "failures": [],
+            "errors": [(target_name, traceback.format_exc())],
+            "skipped": [],
+            "timings": [],
+        }
+    finally:
+        os.fsync = prev_fsync
+
+
+def _run_worker_loop(real_fsync: bool) -> int:
+    _configure_sys_path()
+    # Detach JSON protocol stream onto a duplicated fd so tests keep real stdout/stderr filenos.
+    sys.stdout.flush()
+    proto_fd = os.dup(1)
+    devnull_fd = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull_fd, 1)
+    os.close(devnull_fd)
+    protocol_out = os.fdopen(proto_fd, "w", encoding="utf-8")
+    try:
+        for raw in sys.stdin:
+            line = raw.strip()
+            if not line:
+                continue
+            req = json.loads(line)
+            payload = _execute_target_in_worker(
+                req["target"],
+                tuple(req.get("exclude", ())),
+                bool(req.get("real_fsync", real_fsync)),
+            )
+            protocol_out.write(json.dumps(payload, ensure_ascii=True) + "\n")
+            protocol_out.flush()
+    finally:
+        protocol_out.close()
+    return 0
+
+
+def _run_worker(target_name: str, out_path: Path, exclude_classes: set[str], real_fsync: bool) -> int:
+    payload = _execute_target_in_worker(target_name, tuple(sorted(exclude_classes)), real_fsync)
+    out_path.write_text(json.dumps(payload), encoding="utf-8")
+    return 0
+
+
+def _print_timings(rows: list[dict], top_n: int) -> None:
+    if top_n <= 0:
+        return
+    print(f"\n--- Top {top_n} slowest modules ---")
+    for r in sorted(rows, key=lambda x: x["elapsed"], reverse=True)[:top_n]:
+        print(f"  {r['elapsed']:6.2f}s  ({r['tests_run']:2d} tests)  {r['module']}")
+    cases = sorted(
+        ((dt, tid) for r in rows for dt, tid in r.get("timings", ())),
+        reverse=True,
+    )
+    print(f"\n--- Top {top_n} slowest test cases ---")
+    for dt, tid in cases[:top_n]:
+        print(f"  {dt:6.2f}s  {tid}")
+
+
+def _run_parallel(
+    modules: list[str],
+    *,
+    workers: int,
+    excluded_map: dict[str, set[str]],
+    verbose: bool,
+    timings_n: int,
+    real_fsync: bool,
+) -> int:
+    # Skip modules whose every TestCase class is excluded, and shard heavy modules across workers.
+    work_items: list[tuple[str, set[str], int]] = []
+    skipped_modules = 0
+    for mod in modules:
+        excl = excluded_map.get(mod, set())
+        layout = _module_test_layout(mod)
+        if excl and layout is not None and set(layout).issubset(excl):
+            skipped_modules += 1
+            continue
+        prio = HEAVY_MODULE_PRIORITY.get(mod, 0)
+        if workers > 1 and layout and mod in SHARD_BY_METHOD_MODULES:
+            for cls_name, methods in layout.items():
+                if cls_name in excl:
+                    continue
+                for method in methods:
+                    work_items.append((f"{mod}.{cls_name}.{method}", set(), prio))
+        elif workers > 1 and layout and mod in SHARD_BY_CLASS_MODULES:
+            for cls_name in layout:
+                if cls_name in excl:
+                    continue
+                work_items.append((f"{mod}.{cls_name}", set(), prio))
         else:
-            combined.addTests(loader.discover(str(path), top_level_dir=str(REPO)))
-    result = unittest.TextTestRunner(verbosity=2 if args.verbose else 1).run(combined)
-    return 0 if result.wasSuccessful() and result.testsRun > 0 else 1
+            work_items.append((mod, excl, prio))
+
+    if not work_items:
+        print("No tests selected after filtering.")
+        return 1
+
+    work_items.sort(key=lambda item: (-item[2], item[0]))
+    effective_workers = min(workers, len(work_items))
+    t_wall = time.perf_counter()
+    rows: list[dict] = []
+
+    if effective_workers == 1:
+        for target, excl, _prio in work_items:
+            row = _execute_target_in_worker(target, tuple(sorted(excl)), real_fsync)
+            rows.append(row)
+            status = "OK" if not row["failures"] and not row["errors"] else "FAIL"
+            if verbose or status != "OK":
+                print(
+                    f"[{status}] {row['elapsed']:5.2f}s  ({row['tests_run']:2d} tests)  {row['module']}",
+                    flush=True,
+                )
+    else:
+        task_q: queue.Queue[tuple[str, set[str]]] = queue.Queue()
+        for target, excl, _prio in work_items:
+            task_q.put((target, excl))
+        print_lock = threading.Lock()
+        script_path = str(Path(__file__).resolve())
+        base_cmd = [sys.executable, script_path, "--_worker-loop"]
+        if real_fsync:
+            base_cmd.append("--real-fsync")
+        worker_env = os.environ.copy()
+
+        def _worker_thread() -> list[dict]:
+            local_rows: list[dict] = []
+            proc = subprocess.Popen(
+                base_cmd,
+                cwd=str(REPO),
+                env=worker_env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+            )
+            assert proc.stdin is not None and proc.stdout is not None
+            try:
+                while True:
+                    try:
+                        target, excl = task_q.get_nowait()
+                    except queue.Empty:
+                        break
+                    req = json.dumps(
+                        {"target": target, "exclude": sorted(excl), "real_fsync": real_fsync},
+                        ensure_ascii=True,
+                    )
+                    try:
+                        proc.stdin.write(req + "\n")
+                        proc.stdin.flush()
+                        resp_line = proc.stdout.readline()
+                        if not resp_line:
+                            raise RuntimeError(f"Worker exited unexpectedly (code={proc.poll()})")
+                        row = json.loads(resp_line)
+                    except BaseException as exc:
+                        row = {
+                            "module": target,
+                            "elapsed": 0.0,
+                            "tests_run": 0,
+                            "failures": [],
+                            "errors": [(target, f"Worker protocol error: {exc}\n{traceback.format_exc()}")],
+                            "skipped": [],
+                            "timings": [],
+                        }
+                        local_rows.append(row)
+                        break
+                    local_rows.append(row)
+                    status = "OK" if not row["failures"] and not row["errors"] else "FAIL"
+                    if verbose or status != "OK":
+                        with print_lock:
+                            print(
+                                f"[{status}] {row['elapsed']:5.2f}s  ({row['tests_run']:2d} tests)  {row['module']}",
+                                flush=True,
+                            )
+            finally:
+                for stream in (proc.stdin, proc.stdout):
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            return local_rows
+
+        with ThreadPoolExecutor(max_workers=effective_workers) as pool:
+            futs = [pool.submit(_worker_thread) for _ in range(effective_workers)]
+            for fut in futs:
+                rows.extend(fut.result())
+
+    wall = time.perf_counter() - t_wall
+    total_tests = sum(r["tests_run"] for r in rows)
+    total_failures = [item for r in rows for item in r["failures"]]
+    total_errors = [item for r in rows for item in r["errors"]]
+    total_skipped = [item for r in rows for item in r["skipped"]]
+
+    for label, tb in total_errors:
+        print(f"\n======================================================================\nERROR: {label}\n----------------------------------------------------------------------\n{tb}")
+    for label, tb in total_failures:
+        print(f"\n======================================================================\nFAIL: {label}\n----------------------------------------------------------------------\n{tb}")
+
+    if timings_n > 0:
+        _print_timings(rows, timings_n)
+
+    extra = f" (skipped {skipped_modules} CI-covered modules)" if skipped_modules else ""
+    skip_note = f", skipped={len(total_skipped)}" if total_skipped else ""
+    print(
+        f"\n----------------------------------------------------------------------\n"
+        f"Ran {total_tests} tests across {len(rows)} modules in {wall:.2f}s "
+        f"(workers={effective_workers}{skip_note}){extra}"
+    )
+    if total_failures or total_errors or total_tests == 0:
+        print(f"FAILED (failures={len(total_failures)}, errors={len(total_errors)})")
+        return 1
+    print("OK")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--suite",
+        choices=(*SUITES, "all"),
+        default="mcp",
+        help="Test slice to execute (default: mcp fast in-process slice)",
+    )
+    parser.add_argument(
+        "--workers",
+        "-j",
+        default="auto",
+        help="Parallel worker processes ('auto' or positive integer; 1 = serial in-process)",
+    )
+    parser.add_argument(
+        "--changed",
+        nargs="?",
+        const="__AUTO__",
+        default=None,
+        metavar="BASE_REF",
+        help="Run only tests impacted by git changes (optional BASE_REF like main)",
+    )
+    parser.add_argument(
+        "--exclude-ci-checks",
+        action="store_true",
+        help="Exclude TestCase classes already executed by scripts/ci_checks.py",
+    )
+    parser.add_argument(
+        "--timings",
+        nargs="?",
+        const=10,
+        default=0,
+        type=int,
+        metavar="N",
+        help="Print the top N slowest modules and test cases (default 10 when flag is passed)",
+    )
+    parser.add_argument(
+        "--real-fsync",
+        action="store_true",
+        help="Keep real os.fsync() calls inside worker processes",
+    )
+    parser.add_argument("-v", "--verbose", action="store_true", help="Verbose test output")
+    parser.add_argument("--_worker", dest="worker_module", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--_worker-out", dest="worker_out", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--_worker-loop", dest="worker_loop", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--_exclude-classes", dest="exclude_classes", default="", help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+
+    if args.worker_loop:
+        return _run_worker_loop(args.real_fsync)
+    if args.worker_module:
+        excl = {c for c in args.exclude_classes.split(",") if c}
+        return _run_worker(args.worker_module, Path(args.worker_out), excl, args.real_fsync)
+
+    _configure_sys_path()
+
+    # Preserve classic in-process unittest contract when monkeypatched or explicitly serial without extra filters.
+    is_mocked = (
+        unittest.TestLoader.discover is not _ORIG_DISCOVER
+        or unittest.TextTestRunner.run is not _ORIG_RUNNER_RUN
+    )
+    if is_mocked or (
+        args.workers == "1"
+        and args.changed is None
+        and not args.exclude_ci_checks
+        and args.timings == 0
+    ):
+        targets = ["tests/unit", "tests/integration"] if args.suite == "all" else SUITES[args.suite]
+        loader = unittest.TestLoader()
+        combined = unittest.TestSuite()
+        for target in targets:
+            path = REPO / target
+            if path.is_file():
+                module = ".".join(path.with_suffix("").relative_to(REPO).parts)
+                combined.addTests(loader.loadTestsFromName(module))
+            else:
+                combined.addTests(loader.discover(str(path), top_level_dir=str(REPO)))
+        result = unittest.TextTestRunner(verbosity=2 if args.verbose else 1).run(combined)
+        return 0 if result.wasSuccessful() and result.testsRun > 0 else 1
+
+    if args.changed is not None:
+        changed_paths = get_changed_files(args.changed)
+        modules, reason = select_changed_modules(changed_paths)
+        print(f"[--changed] {reason}", flush=True)
+    else:
+        targets = ["tests/unit", "tests/integration"] if args.suite == "all" else SUITES[args.suite]
+        modules = discover_test_modules(targets)
+
+    excluded_map = load_ci_excluded_classes() if args.exclude_ci_checks else {}
+    workers = _parse_workers(args.workers, max(len(modules), 12))
+    return _run_parallel(
+        modules,
+        workers=workers,
+        excluded_map=excluded_map,
+        verbose=args.verbose,
+        timings_n=args.timings,
+        real_fsync=args.real_fsync,
+    )
 
 
 if __name__ == "__main__":

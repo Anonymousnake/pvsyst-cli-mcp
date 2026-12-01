@@ -155,16 +155,17 @@
 
 ## 7. 测试、CI 验证与发版
 
-- **分层套件**：
-  - `tests/integration/`：快速无依赖集成测试（`--suite mcp` 约 <5s，`--suite integration` 全集成）。
-  - `tests/unit/<core|energy|weather|workflows>/`：离线单元测试（`python scripts/run_tests.py --suite <slice|unit|all> -v`）。
+- **分层套件（零依赖并行 + 变更感知）**：
+  - **日常改代码（推荐，`<10s`）**：`python scripts/run_tests.py --changed`（自动按 `git diff` + 静态 AST 导入图只跑受影响测试与架构/Schema 护栏；也可传基线分支如 `--changed main`）。
+  - **按切片快跑**：`python scripts/run_tests.py --suite <core|energy|weather|workflows|fast|mcp|integration> --workers auto`。
+  - **合并/发版前全量离线（`<30s`）**：`python scripts/run_tests.py --suite all --workers auto --timings 10`（默认测试期跳过非持久化模块的 `os.fsync()`；需要强制真实落盘时加 `--real-fsync`）。
   - `tests/e2e/test_mcp_full_workflows_e2e.py`：需连接真实 Windows `PVsystCLI.exe`（`PVSYST_E2E_REAL_NATIVE=1 PVSYST_E2E_CLI=... python -m unittest tests/e2e/test_mcp_full_workflows_e2e.py -v`），自动从 `DataRO\PVsyst8.1_Data` 播种并快照恢复 `PVsyst.ini`/`PVsystCLI.ini`。
 - **本地 Wheel 与 CI 校验**：
   ```sh
   python -m pip install build
   python -m build
   python -m pip install dist/pvsyst_cli_mcp-0.14.0-py3-none-any.whl
-  python scripts/ci_checks.py --report dist/ci-report.json
-  python scripts/run_tests.py --suite workflows -v
+  python scripts/ci_checks.py --workers auto --report dist/ci-report.json
+  python scripts/run_tests.py --suite unit --exclude-ci-checks --workers auto --timings 10
   ```
-- **CI/发布**：[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 在 Ubuntu 与 Windows（Python 3.10 / 3.12）运行离线构建、安装与零跳过集成+单元测试；打 `v<version>` tag 时校验与 `pyproject.toml` 一致并发布草稿 Release。
+- **CI/发布**：[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 在 Ubuntu 与 Windows（Python 3.10 / 3.12）运行离线构建、安装与去重并行校验（`ci_checks.py --workers auto` + `--suite unit --exclude-ci-checks --workers auto`）；打 `v<version>` tag 时校验与 `pyproject.toml` 一致并发布草稿 Release。
