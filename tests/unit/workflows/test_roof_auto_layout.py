@@ -453,6 +453,13 @@ class RoofAutoLayoutTests(unittest.TestCase):
             cmp_bgt = compare_design_options(cli, store, spec={**no_cap, "max_budget": 1000.0, "overflow_policy": "reject"}, dry_run=True, confirm=False)
             self.assertTrue(all(r["code"] == "OVER_BUDGET" for r in cmp_bgt["rejected_candidates"]))
 
+            # Sol R3 P1 #1: explicit modules_per_string=12 against 200V abs-max OND rejects voltage violation
+            with self.assertRaisesRegex(ValueError, "sizing|voltage|failed"):
+                hydrate_house_auto_layout(
+                    store, comp,
+                    {**base_auto_req, "ond_name": "LowV_50kW.OND", "auto_layout": {**base_auto_req["auto_layout"], "modules_per_string": 12}},
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

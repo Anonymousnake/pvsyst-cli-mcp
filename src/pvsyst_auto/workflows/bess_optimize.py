@@ -533,7 +533,10 @@ def _run_stage2_verify(
                 ),
             },
         }
-        sched_non_equiv = (storage_cfg.get("strategy") == "power_shift") and schedule_varies_by_month
+        sched_non_equiv = (
+            ((storage_cfg.get("strategy") == "power_shift") and schedule_varies_by_month)
+            or (strat in ("tou_arbitrage", "tou_peak_shaving") and not has_48_sched)
+        )
         comp_entry["annual_schedule_equivalence_verified"] = not sched_non_equiv
         if native_grid_unsupported or sched_non_equiv:
             if native_grid_unsupported:
@@ -542,10 +545,12 @@ def _run_stage2_verify(
                 "pvsyst_native_pv_only_baseline" if native_grid_unsupported else "representative_daily_schedule_only"
             )
             if sched_non_equiv:
-                comp_entry["warnings"] = [
-                    *comp_entry["warnings"],
-                    "PVsyst native PowerShift uses a single fixed 48-slot daily schedule year-round and cannot reproduce monthly/day-type schedule overrides.",
-                ]
+                msg = (
+                    "Stage 1 cleared charge/discharge windows so PVsyst ran native self_consumption baseline rather than Stage 1 TOU/peak-shaving schedule."
+                    if (strat in ("tou_arbitrage", "tou_peak_shaving") and not has_48_sched)
+                    else "PVsyst native PowerShift uses a single fixed 48-slot daily schedule year-round and cannot reproduce monthly/day-type schedule overrides."
+                )
+                comp_entry["warnings"] = [*comp_entry["warnings"], msg]
             if (acct := cand.get("accounting_breakdown")) and acct.get("extended_grid_charge_delta"):
                 comp_entry["extended_grid_charge_delta"] = acct["extended_grid_charge_delta"]
         comparisons.append(comp_entry)

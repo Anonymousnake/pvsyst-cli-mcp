@@ -1,6 +1,7 @@
 """Live-formula bilingual (zh/en) Excel (.xlsx) financial & energy workbook generator (openpyxl)."""
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 import tempfile
@@ -16,6 +17,57 @@ def _set_text(cell, value: Any) -> Any:
     cell.value = "" if value is None else str(value)
     cell.data_type = "s"
     return cell
+
+
+def _set_num(cell, value: Any, *, label: str = "value", number_format: str | None = None) -> Any:
+    """Validate an optional numeric value before writing to prevent caller-injected Excel formulas."""
+    if value is None:
+        cell.value = None
+    elif isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        raise ValueError(f"{label} must be a finite number or null, got {value!r}")
+    else:
+        cell.value = value
+    if number_format:
+        cell.number_format = number_format
+    return cell
+
+
+def _tiered_opex_formula(
+    yr: int,
+    row_idx: int,
+    *,
+    tiers: list[dict[str, Any]],
+    bopex_ref: str,
+    o_esc_ref: str,
+    dc_kw_ref: str,
+    capex_ref: str,
+    life_ref: str,
+) -> str:
+    """Build a live Excel OPEX formula for year `yr` matching _resolve_year_opex rules."""
+    esc = f"POWER(1+{o_esc_ref},A{row_idx}-1)"
+    base_expr: str | None = None
+    extra_parts: list[str] = []
+    for tier in tiers:
+        if not (int(tier["start_year"]) <= yr <= int(tier["end_year"])):
+            continue
+        t_esc = esc if tier.get("escalate") else "1"
+        has_base = any(tier.get(k) is not None for k in ("annual_opex", "opex_per_kw_year", "opex_pct_capex"))
+        if has_base:
+            parts: list[str] = []
+            if tier.get("annual_opex") is not None:
+                parts.append(str(float(tier["annual_opex"])))
+            if tier.get("opex_per_kw_year") is not None and float(tier["opex_per_kw_year"]) > 0.0:
+                parts.append(f"{dc_kw_ref}*{float(tier['opex_per_kw_year'])}")
+            if tier.get("opex_pct_capex") is not None and float(tier["opex_pct_capex"]) > 0.0:
+                parts.append(f"{capex_ref}*{float(tier['opex_pct_capex']) / 100.0}")
+            core = "+".join(parts) or "0"
+            base_expr = f"({core})*{t_esc}" if t_esc != "1" else f"({core})"
+        if tier.get("extra_annual_opex") is not None:
+            e_val = float(tier["extra_annual_opex"])
+            extra_parts.append(f"{e_val}*{t_esc}" if t_esc != "1" else str(e_val))
+    full_base = base_expr if base_expr is not None else f"{bopex_ref}*{esc}"
+    combined = "+".join([full_base, *extra_parts])
+    return f"=IF(A{row_idx}<={life_ref},{combined},0)"
 
 _HEADER_FILL = PatternFill("solid", fgColor="1E3A8A")
 _SUBHEADER_FILL = PatternFill("solid", fgColor="F1F5F9")
@@ -334,9 +386,15 @@ def generate_excel_workbook(
         ws_cf.cell(row=rr, column=2).number_format = "0.00000"
         ws_cf.cell(row=rr, column=3, value=f"=IF(A{rr}<={life_c},{cells['e1']}*B{rr},0)").number_format = "#,##0.0"
         ws_cf.cell(row=rr, column=4, value=f"=IF(A{rr}<={life_c},({cells['eben']}*B{rr}+{cells['dsav']})*POWER(1+{cells['t_esc']},A{rr}-1),0)").number_format = "#,##0.00"
-        if has_opex_tiers and sc_row.get("opex") is not None:
-            op_val = float(sc_row["opex"])
-            ws_cf.cell(row=rr, column=5, value=f"=IF(A{rr}<={life_c},{op_val},0)")
+        if has_opex_tiers:
+            ws_cf.cell(
+                row=rr, column=5,
+                value=_tiered_opex_formula(
+                    yr, rr, tiers=list(fin_cfg.get("opex_tiers") or ()),
+                    bopex_ref=cells["bopex"], o_esc_ref=cells["o_esc"],
+                    dc_kw_ref=cells["dc_kw"], capex_ref=cells["capex"], life_ref=life_c,
+                ),
+            )
         else:
             ws_cf.cell(row=rr, column=5, value=f"=IF(A{rr}<={life_c},{cells['bopex']}*POWER(1+{cells['o_esc']},A{rr}-1),0)")
         ws_cf.cell(row=rr, column=5).number_format = "#,##0.00"
@@ -429,52 +487,69 @@ def generate_excel_workbook(
     stats = primary["stats"]
     m_kwh = stats["monthly_kwh"]
     m_pr = stats["monthly_pr_pct"]
-    m_sc_csv = stats.get("monthly_self_consumed_kwh") or [0.0] * 12
-    m_exp_csv = stats.get("monthly_export_kwh") or m_kwh
-    m_imp_csv = stats.get("monthly_grid_import_kwh") or [0.0] * 12
-    m_bpk_csv = stats.get("monthly_baseline_peak_kw") or [0.0] * 12
-    m_apk_csv = stats.get("monthly_actual_peak_kw") or [0.0] * 12
+    m_sc_csv = stats.get("monthly_self_consumed_kwh")
+    if m_sc_csv is None:
+        m_sc_csv = [0.0] * 12
+    m_exp_csv = stats.get("monthly_export_kwh")
+    if m_exp_csv is None:
+        m_exp_csv = m_kwh
+    m_imp_csv = stats.get("monthly_grid_import_kwh")
+    if m_imp_csv is None:
+        m_imp_csv = [0.0] * 12
+    m_bpk_csv = stats.get("monthly_baseline_peak_kw")
+    if m_bpk_csv is None:
+        m_bpk_csv = [0.0] * 12
+    m_apk_csv = stats.get("monthly_actual_peak_kw")
+    if m_apk_csv is None:
+        m_apk_csv = [0.0] * 12
     settle_m = ((prim_econ or {}).get("settlement") or {}).get("monthly_summary") or []
     peaks_m = (((prim_econ or {}).get("settlement") or {}).get("demand_charge_summary") or {}).get("monthly_peaks") or []
     for m_idx in range(12):
         rr = m_idx + 2
         s_row = settle_m[m_idx] if m_idx < len(settle_m) else {}
         p_row = peaks_m[m_idx] if m_idx < len(peaks_m) else {}
-        ws_month.cell(row=rr, column=1, value=t["months"][m_idx])
-        ws_month.cell(row=rr, column=2, value=round(float(m_kwh[m_idx]), 2)).number_format = "#,##0.0"
-        ws_month.cell(row=rr, column=3, value=round(float(m_pr[m_idx]), 2) if m_pr[m_idx] is not None else None).number_format = "0.00"
-        sc_kwh = float(s_row["self_consumed_kwh"]) if s_row.get("self_consumed_kwh") is not None else float(m_sc_csv[m_idx])
+        _set_text(ws_month.cell(row=rr, column=1), t["months"][m_idx])
+        _set_num(ws_month.cell(row=rr, column=2), round(float(m_kwh[m_idx]), 2), label="monthly_kwh", number_format="#,##0.0")
+        _set_num(ws_month.cell(row=rr, column=3), round(float(m_pr[m_idx]), 2) if m_pr[m_idx] is not None else None, label="monthly_pr", number_format="0.00")
+        sc_kwh = None if (stats.get("has_load") and m_sc_csv[m_idx] is None) else (
+            float(s_row["self_consumed_kwh"]) if s_row.get("self_consumed_kwh") is not None else (float(m_sc_csv[m_idx]) if m_sc_csv[m_idx] is not None else None)
+        )
         pv_exp = s_row.get("pv_export_kwh")
         if pv_exp is None:
-            pv_exp = max(0.0, float(m_kwh[m_idx]) - sc_kwh) if s_row else float(m_exp_csv[m_idx])
-        grid_imp = s_row.get("grid_import_kwh") if s_row.get("grid_import_kwh") is not None else float(m_imp_csv[m_idx])
+            if s_row and sc_kwh is not None:
+                pv_exp = max(0.0, float(m_kwh[m_idx]) - sc_kwh)
+            else:
+                pv_exp = m_exp_csv[m_idx]
+        grid_imp = None if (stats.get("has_load") and m_imp_csv[m_idx] is None) else (
+            s_row["grid_import_kwh"] if s_row.get("grid_import_kwh") is not None else m_imp_csv[m_idx]
+        )
         b_pk = (
             p_row["baseline_peak_kw"] if p_row.get("baseline_peak_kw") is not None
-            else (s_row["baseline_peak_kw"] if s_row.get("baseline_peak_kw") is not None else float(m_bpk_csv[m_idx]))
+            else (s_row["baseline_peak_kw"] if s_row.get("baseline_peak_kw") is not None else m_bpk_csv[m_idx])
         )
-        a_pk = (
+        a_pk = None if (stats.get("has_load") and m_apk_csv[m_idx] is None) else (
             p_row["actual_peak_kw"] if p_row.get("actual_peak_kw") is not None
-            else (s_row["actual_peak_kw"] if s_row.get("actual_peak_kw") is not None else float(m_apk_csv[m_idx]))
+            else (s_row["actual_peak_kw"] if s_row.get("actual_peak_kw") is not None else m_apk_csv[m_idx])
         )
-        ws_month.cell(row=rr, column=4, value=round(sc_kwh, 2)).number_format = "#,##0.0"
-        ws_month.cell(row=rr, column=5, value=round(float(pv_exp), 2)).number_format = "#,##0.0"
-        ws_month.cell(row=rr, column=6, value=round(float(grid_imp), 2)).number_format = "#,##0.0"
-        ws_month.cell(row=rr, column=7, value=round(float(b_pk), 2)).number_format = "#,##0.00"
-        ws_month.cell(row=rr, column=8, value=round(float(a_pk), 2)).number_format = "#,##0.00"
-        ws_month.cell(row=rr, column=9, value=f"=G{rr}-H{rr}").number_format = "#,##0.00"
+        _set_num(ws_month.cell(row=rr, column=4), round(float(sc_kwh), 2) if sc_kwh is not None else None, label="self_consumed_kwh", number_format="#,##0.0")
+        _set_num(ws_month.cell(row=rr, column=5), round(float(pv_exp), 2) if pv_exp is not None else None, label="pv_export_kwh", number_format="#,##0.0")
+        _set_num(ws_month.cell(row=rr, column=6), round(float(grid_imp), 2) if grid_imp is not None else None, label="grid_import_kwh", number_format="#,##0.0")
+        _set_num(ws_month.cell(row=rr, column=7), round(float(b_pk), 2) if b_pk is not None else None, label="baseline_peak_kw", number_format="#,##0.00")
+        _set_num(ws_month.cell(row=rr, column=8), round(float(a_pk), 2) if a_pk is not None else None, label="actual_peak_kw", number_format="#,##0.00")
+        ws_month.cell(row=rr, column=9, value=f"=IF(AND(ISNUMBER(G{rr}),ISNUMBER(H{rr})),G{rr}-H{rr},\"\")").number_format = "#,##0.00"
         for cc in range(1, 10):
             ws_month.cell(row=rr, column=cc).border = _CELL_BORDER
     tot_r = 14
     ws_month.cell(row=tot_r, column=1, value=t["m_total"]).font = _FONT_BOLD
     for col_s in (2, 4, 5, 6):
         col_l = get_column_letter(col_s)
-        ws_month.cell(row=tot_r, column=col_s, value=f"=SUM({col_l}2:{col_l}13)").font = _FONT_BOLD
+        ws_month.cell(row=tot_r, column=col_s, value=f"=IF(COUNT({col_l}2:{col_l}13)>0,SUM({col_l}2:{col_l}13),\"\")").font = _FONT_BOLD
         ws_month.cell(row=tot_r, column=col_s).number_format = "#,##0.0"
     ws_month.cell(row=tot_r, column=3, value="=IFERROR(AVERAGE(C2:C13),\"\")").font = _FONT_BOLD
     ws_month.cell(row=tot_r, column=3).number_format = "0.00"
     for col_m in (7, 8, 9):
         col_l = get_column_letter(col_m)
-        ws_month.cell(row=tot_r, column=col_m, value=f"=MAX({col_l}2:{col_l}13)").font = _FONT_BOLD
+        ws_month.cell(row=tot_r, column=col_m, value=f"=IF(COUNT({col_l}2:{col_l}13)>0,MAX({col_l}2:{col_l}13),\"\")").font = _FONT_BOLD
         ws_month.cell(row=tot_r, column=col_m).number_format = "#,##0.00"
     for cc in range(1, 10):
         ws_month.cell(row=tot_r, column=cc).fill = _SUBHEADER_FILL
@@ -491,14 +566,15 @@ def generate_excel_workbook(
         ]
     )
     for idx_c, row in enumerate(ranking_rows, start=2):
-        ws_comp.cell(row=idx_c, column=1, value=row.get("rank", idx_c - 1))
+        rank_val = row["rank"] if "rank" in row else (idx_c - 1)
+        _set_num(ws_comp.cell(row=idx_c, column=1), rank_val, label=f"ranking[{idx_c - 2}].rank")
         _set_text(ws_comp.cell(row=idx_c, column=2), row["label"]).font = _FONT_BOLD
-        ws_comp.cell(row=idx_c, column=3, value=round(float(row.get("year1_energy_kwh") or 0.0), 2)).number_format = "#,##0.0"
-        ws_comp.cell(row=idx_c, column=4, value=round(float(row.get("capex_total") or 0.0), 2)).number_format = "#,##0.00"
-        ws_comp.cell(row=idx_c, column=5, value=row.get("lcoe")).number_format = "0.0000"
-        ws_comp.cell(row=idx_c, column=6, value=row.get("npv")).number_format = "#,##0.00"
-        ws_comp.cell(row=idx_c, column=7, value=row.get("irr_pct")).number_format = "0.00"
-        ws_comp.cell(row=idx_c, column=8, value=row.get("simple_payback_years")).number_format = "0.00"
+        _set_num(ws_comp.cell(row=idx_c, column=3), round(float(row["year1_energy_kwh"]), 2) if row.get("year1_energy_kwh") is not None else 0.0, label="year1_energy_kwh", number_format="#,##0.0")
+        _set_num(ws_comp.cell(row=idx_c, column=4), round(float(row["capex_total"]), 2) if row.get("capex_total") is not None else 0.0, label="capex_total", number_format="#,##0.00")
+        _set_num(ws_comp.cell(row=idx_c, column=5), row.get("lcoe"), label="lcoe", number_format="0.0000")
+        _set_num(ws_comp.cell(row=idx_c, column=6), row.get("npv"), label="npv", number_format="#,##0.00")
+        _set_num(ws_comp.cell(row=idx_c, column=7), row.get("irr_pct"), label="irr_pct", number_format="0.00")
+        _set_num(ws_comp.cell(row=idx_c, column=8), row.get("simple_payback_years"), label="simple_payback_years", number_format="0.00")
         ws_comp.cell(row=idx_c, column=9, value=f"=IF(AND(ISNUMBER(F{idx_c}),ISNUMBER($F$2)),F{idx_c}-$F$2,\"\")").number_format = "#,##0.00"
         for cc in range(1, 10):
             ws_comp.cell(row=idx_c, column=cc).border = _CELL_BORDER
@@ -516,13 +592,13 @@ def generate_excel_workbook(
             delta = acct.get("extended_grid_charge_delta") or {}
             _set_text(ws_comp.cell(row=rr, column=1), c.get("label"))
             _set_text(ws_comp.cell(row=rr, column=2), c.get("strategy"))
-            ws_comp.cell(row=rr, column=3, value=c.get("bess_kwh"))
-            ws_comp.cell(row=rr, column=4, value=c.get("pcs_kw"))
-            ws_comp.cell(row=rr, column=5, value=pv_only.get("year1_gross_benefit", c.get("year1_gross_benefit"))).number_format = "#,##0.00"
-            ws_comp.cell(row=rr, column=6, value=pv_only.get("npv", c.get("npv"))).number_format = "#,##0.00"
-            ws_comp.cell(row=rr, column=7, value=delta.get("grid_to_bat_kwh", 0.0)).number_format = "#,##0.0"
-            ws_comp.cell(row=rr, column=8, value=delta.get("incremental_year1_benefit", 0.0)).number_format = "#,##0.00"
-            ws_comp.cell(row=rr, column=9, value=c.get("npv")).number_format = "#,##0.00"
+            _set_num(ws_comp.cell(row=rr, column=3), c.get("bess_kwh"), label=f"bess[{offset}].bess_kwh")
+            _set_num(ws_comp.cell(row=rr, column=4), c.get("pcs_kw"), label=f"bess[{offset}].pcs_kw")
+            _set_num(ws_comp.cell(row=rr, column=5), pv_only.get("year1_gross_benefit", c.get("year1_gross_benefit")), label=f"bess[{offset}].pv_only_benefit", number_format="#,##0.00")
+            _set_num(ws_comp.cell(row=rr, column=6), pv_only.get("npv", c.get("npv")), label=f"bess[{offset}].pv_only_npv", number_format="#,##0.00")
+            _set_num(ws_comp.cell(row=rr, column=7), delta.get("grid_to_bat_kwh", 0.0), label=f"bess[{offset}].grid_to_bat_kwh", number_format="#,##0.0")
+            _set_num(ws_comp.cell(row=rr, column=8), delta.get("incremental_year1_benefit", 0.0), label=f"bess[{offset}].incremental_year1_benefit", number_format="#,##0.00")
+            _set_num(ws_comp.cell(row=rr, column=9), c.get("npv"), label=f"bess[{offset}].npv", number_format="#,##0.00")
             for cc in range(1, 10):
                 ws_comp.cell(row=rr, column=cc).border = _CELL_BORDER
     ws_comp.freeze_panes = "A2"
@@ -564,6 +640,28 @@ def generate_excel_workbook(
     }
 
 
+def _publish_no_clobber(src: Path, dst: Path) -> None:
+    """Atomically commit `src` to `dst` without overwriting any concurrent destination."""
+    try:
+        os.link(src, dst)
+        src.unlink(missing_ok=True)
+        return
+    except FileExistsError:
+        raise
+    except OSError as exc:
+        if dst.exists():
+            raise FileExistsError(f"Output already exists: {dst.name}") from exc
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+        fd = os.open(dst, flags, 0o666)
+        try:
+            with os.fdopen(fd, "wb") as out_f:
+                out_f.write(src.read_bytes())
+        except BaseException:
+            dst.unlink(missing_ok=True)
+            raise
+        src.unlink(missing_ok=True)
+
+
 def publish_staged_report_files(
     *,
     html_doc: str,
@@ -572,10 +670,11 @@ def publish_staged_report_files(
     overwrite: bool,
     excel_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Stage HTML (+ optional Excel) into temp files and publish atomically with rollback."""
+    """Stage HTML (+ optional Excel) into temp files and publish atomically with backup/rollback."""
     html_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_html: Path | None = None
     tmp_xlsx: Path | None = None
+    backups: list[tuple[Path, Path]] = []
     committed: list[Path] = []
     excel_meta: dict[str, Any] = {}
     try:
@@ -595,28 +694,39 @@ def publish_staged_report_files(
         pairs = [(tmp_html, html_path)]
         if tmp_xlsx is not None and excel_path is not None:
             pairs.append((tmp_xlsx, excel_path))
-        for src, dst in pairs:
-            if overwrite:
+        if overwrite:
+            for _, dst in pairs:
+                if dst.exists():
+                    with tempfile.NamedTemporaryFile(
+                        dir=dst.parent, prefix=f".{dst.stem}.", suffix=f"{dst.suffix}.bak", delete=False,
+                    ) as fb:
+                        bak = Path(fb.name)
+                    bak.unlink(missing_ok=True)
+                    os.replace(dst, bak)
+                    backups.append((dst, bak))
+            for src, dst in pairs:
                 os.replace(src, dst)
-            else:
-                try:
-                    os.link(src, dst)
-                    src.unlink(missing_ok=True)
-                except OSError as exc:
-                    if isinstance(exc, FileExistsError) or dst.exists():
-                        raise FileExistsError(f"Output already exists: {dst.name}") from exc
-                    os.replace(src, dst)
-            committed.append(dst)
+                committed.append(dst)
+        else:
+            for src, dst in pairs:
+                _publish_no_clobber(src, dst)
+                committed.append(dst)
     except BaseException:
-        if not overwrite:
-            for dst in committed:
+        backed = {dst for dst, _ in backups}
+        for dst in committed:
+            if dst not in backed:
                 dst.unlink(missing_ok=True)
+        for dst, bak in backups:
+            if bak.exists():
+                os.replace(bak, dst)
         raise
     finally:
         if tmp_html is not None:
             tmp_html.unlink(missing_ok=True)
         if tmp_xlsx is not None:
             tmp_xlsx.unlink(missing_ok=True)
+        for _, bak in backups:
+            bak.unlink(missing_ok=True)
     if excel_path is not None and excel_meta:
         excel_meta["excel_report_path"] = str(excel_path)
         excel_meta["excel_report_name"] = excel_path.name

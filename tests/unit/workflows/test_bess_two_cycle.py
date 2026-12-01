@@ -277,6 +277,43 @@ class BessTwoCycleDispatchTests(unittest.TestCase):
         self.assertFalse(comp_s2["annual_schedule_equivalence_verified"])
         self.assertTrue(any("48-slot" in w for w in comp_s2["warnings"]))
 
+        # Sol R3 P1 #2: both monthly overrides empty -> rebuilt empty 48-slot plan (no stale slots) & non-equivalent
+        bp_empty = {"soc_min": 0.1, "soc_max": 0.95, "initial_soc": 0.2, "round_trip_efficiency": 0.88, "allow_grid_charging": True,
+                    "cycles_per_day": 2, "min_spread": 0.05, "monthly_charge_hours": {"all": []}, "monthly_discharge_hours": {"all": []}}
+        _, empty_plan = resolve_monthly_tou_windows(tariff=tariff_dc, tar_cfg=tar_cfg, bess_params=bp_empty, max_pcs=50.0)
+        self.assertEqual(empty_plan["planned_cycles_count"], 0)
+        self.assertEqual(sum(empty_plan["charging_schedule_48"]), 0.0)
+        self.assertEqual(sum(empty_plan["discharging_schedule_48"]), 0.0)
+        with patch("pvsyst_auto.energy.system.create_grid_storage_system", return_value={"status": "created"}):
+            res_empty_s2 = optimize_bess_sizing(
+                workspace=self.root, cli=fake_cli, store=store, baseline_csv=pv_csv.name,
+                installed_dc_kw=100.0, bess_kwh_values=[100.0], pcs_kw_values=[50.0],
+                strategies=["tou_peak_shaving"], load_profile={"mode": "constant", "power_kw": 60.0},
+                tariff=tariff_dc, financial={"fixed_capex": 100000.0, "battery_capex_per_kwh": 900.0},
+                bess_params={"monthly_charge_hours": {"all": []}, "monthly_discharge_hours": {"all": []}},
+                verify_top_k=1, verify_config={"project": "CI_R2.PRJ", "source_variant": "VC0", "battery_file_name": "LFP.BTR", "battery_unit_kwh": 100.0, "variant_prefix": "VE"},
+                dry_run=False, confirm=True,
+            )
+        self.assertFalse(res_empty_s2["stage2_verification"]["verified_comparisons"][0]["annual_schedule_equivalence_verified"])
+
+        # Sol R3 P1 #3: daily cycle cap counts battery-side discharge (dis_ac / eta_dis), even at 50% RTE
+        cyc_pv = _write_pv_csv(self.root / "Results" / "cyc_50rte.csv", days=1, start="2024-04-01")
+        cyc_ld = ["Date,Load_kW"]
+        t_c = datetime(2024, 4, 1)
+        for i in range(24):
+            # Peak at 08-11 & 18-21, zero PV recharge window midday 12-13
+            kw = 200.0 if (8 <= i <= 10 or 18 <= i <= 21) else 0.0
+            cyc_ld.append(f"{(t_c + timedelta(hours=i)).strftime('%Y-%m-%d %H:%M')},{kw:.1f}")
+        write_utf8_crlf(self.root / "LoadProfiles" / "cyc_ld.csv", "\n".join(cyc_ld) + "\n", bom=False)
+        cyc_series = _load_baseline_series(cyc_pv, tariff=tar_cfg, load_profile={"mode": "hourly_csv", "csv_name": "cyc_ld.csv"}, workspace=self.root)
+        bp_rte50 = {"soc_min": 0.0, "soc_max": 1.0, "initial_soc": 1.0, "round_trip_efficiency": 0.50,
+                    "allow_grid_charging": True, "cycles_per_day": 2, "min_spread": 0.05,
+                    "peak_shaving_limit_kw": 0.0, "max_daily_cycles": 1.0}
+        win_rte50, _ = resolve_monthly_tou_windows(tariff=tariff_dc, tar_cfg=tar_cfg, bess_params=bp_rte50, max_pcs=200.0)
+        sim_rte50 = simulate_tou_peak_shaving(series=cyc_series, bess_kwh=100.0, pcs_kw=200.0, tariff=tar_cfg, bess_params=bp_rte50, windows=win_rte50)
+        self.assertLessEqual(sim_rte50["max_daily_cycles_observed"], 1.0 + 1e-6)
+        self.assertLessEqual(sim_rte50["battery_discharge_kwh"] / (0.50 ** 0.5), 100.0 + 1e-3)
+
 
 if __name__ == "__main__":
     unittest.main()

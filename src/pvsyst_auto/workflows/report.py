@@ -134,6 +134,8 @@ def _summarize_multi_csv_for_report(csv_paths: list[Path], weights: list[float])
     ]
     per_meta: list[dict[str, Any]] = []
     has_load = False
+    infer_load_flows = True
+    stats_warnings: list[str] = []
     monthly_pv_kwh = dict.fromkeys(range(1, 13), 0.0)
     monthly_sc_kwh = dict.fromkeys(range(1, 13), 0.0)
     monthly_exp_kwh = dict.fromkeys(range(1, 13), 0.0)
@@ -152,7 +154,7 @@ def _summarize_multi_csv_for_report(csv_paths: list[Path], weights: list[float])
                 idx = r.idx
                 per_meta.append({
                     "reader": r, "idx": idx, "export_col": "EToGrid" if "EToGrid" in idx else "E_Grid",
-                    "has_load": "E_User" in idx, "has_import": "EFrGrid" in idx,
+                    "has_load": "E_User" in idx, "has_import": "EFrGrid" in idx, "has_solar": "E_Solar" in idx,
                     "pr_scale": _PR_SCALE.get(r.units.get("PR", ""), 1.0),
                 })
                 for lc in loss_cols:
@@ -160,6 +162,9 @@ def _summarize_multi_csv_for_report(csv_paths: list[Path], weights: list[float])
                         loss_seen.add(lc)
                         loss_kwh_sums.setdefault(lc, 0.0)
             has_load = any(m["has_load"] for m in per_meta)
+            if has_load and any(m["has_load"] and not m["has_import"] and not m["has_solar"] for m in per_meta):
+                infer_load_flows = False
+                stats_warnings.append("CSV includes E_User without EFrGrid or E_Solar; self-consumption, grid import, and actual peak are left blank.")
 
         step_load_kw, step_imp_kw = 0.0, 0.0
         for meta, w, (_, row_data, dt_k) in zip(per_meta, weights, items):
@@ -171,21 +176,20 @@ def _summarize_multi_csv_for_report(csv_paths: list[Path], weights: list[float])
             e_exp = max(0.0, raw_eg)
             if meta["has_load"]:
                 e_user = max(0.0, reader_k.cell_kwh(row_data, "E_User", dt_k))
-                if meta["has_import"]:
-                    e_imp = max(0.0, reader_k.cell_kwh(row_data, "EFrGrid", dt_k))
-                elif "E_Solar" in idx:
-                    e_imp = max(0.0, e_user - max(0.0, reader_k.cell_kwh(row_data, "E_Solar", dt_k)))
-                elif raw_eg < 0:
-                    e_imp = -raw_eg
-                else:
-                    e_imp = 0.0
-                e_sc = max(0.0, e_user - e_imp)
-                monthly_pv_kwh[stamp.month] += w * (e_exp + e_sc)
-                monthly_sc_kwh[stamp.month] += w * e_sc
-                monthly_exp_kwh[stamp.month] += w * e_exp
-                monthly_imp_kwh[stamp.month] += w * e_imp
                 step_load_kw += w * (e_user / dt_k if dt_k > 0 else 0.0)
-                step_imp_kw += w * (e_imp / dt_k if dt_k > 0 else 0.0)
+                if infer_load_flows:
+                    if meta["has_import"]:
+                        e_imp = max(0.0, reader_k.cell_kwh(row_data, "EFrGrid", dt_k))
+                    else:
+                        e_imp = max(0.0, e_user - max(0.0, reader_k.cell_kwh(row_data, "E_Solar", dt_k)))
+                    e_sc = max(0.0, e_user - e_imp)
+                    monthly_pv_kwh[stamp.month] += w * (e_exp + e_sc)
+                    monthly_sc_kwh[stamp.month] += w * e_sc
+                    monthly_imp_kwh[stamp.month] += w * e_imp
+                    step_imp_kw += w * (e_imp / dt_k if dt_k > 0 else 0.0)
+                else:
+                    monthly_pv_kwh[stamp.month] += w * e_exp
+                monthly_exp_kwh[stamp.month] += w * e_exp
             else:
                 monthly_pv_kwh[stamp.month] += w * e_exp
                 monthly_exp_kwh[stamp.month] += w * e_exp
@@ -201,20 +205,21 @@ def _summarize_multi_csv_for_report(csv_paths: list[Path], weights: list[float])
                     monthly_pr_den[stamp.month] += weight
         if has_load:
             monthly_bpk_kw[stamp.month] = max(monthly_bpk_kw[stamp.month], step_load_kw)
-            monthly_apk_kw[stamp.month] = max(monthly_apk_kw[stamp.month], step_imp_kw)
+            if infer_load_flows:
+                monthly_apk_kw[stamp.month] = max(monthly_apk_kw[stamp.month], step_imp_kw)
 
     rows = readers[0].rows_count
     step_hours = (readers[0].step_minutes if readers[0].step_minutes else 60.0) / 60.0
     total_pr_den = sum(monthly_pr_den.values())
     overall_weighted_pr = (sum(monthly_pr_num.values()) / total_pr_den) if total_pr_den > 0 else None
     return {
-        "rows": rows, "step_minutes": step_hours * 60.0, "has_load": has_load,
+        "rows": rows, "step_minutes": step_hours * 60.0, "has_load": has_load, "warnings": stats_warnings,
         "monthly_kwh": [round(monthly_pv_kwh[m], 2) for m in range(1, 13)],
-        "monthly_self_consumed_kwh": [round(monthly_sc_kwh[m], 2) for m in range(1, 13)],
+        "monthly_self_consumed_kwh": [round(monthly_sc_kwh[m], 2) for m in range(1, 13)] if (not has_load or infer_load_flows) else [None] * 12,
         "monthly_export_kwh": [round(monthly_exp_kwh[m], 2) for m in range(1, 13)],
-        "monthly_grid_import_kwh": [round(monthly_imp_kwh[m], 2) for m in range(1, 13)],
+        "monthly_grid_import_kwh": [round(monthly_imp_kwh[m], 2) for m in range(1, 13)] if (not has_load or infer_load_flows) else [None] * 12,
         "monthly_baseline_peak_kw": [round(monthly_bpk_kw[m], 2) for m in range(1, 13)],
-        "monthly_actual_peak_kw": [round(monthly_apk_kw[m], 2) for m in range(1, 13)],
+        "monthly_actual_peak_kw": [round(monthly_apk_kw[m], 2) for m in range(1, 13)] if (not has_load or infer_load_flows) else [None] * 12,
         "monthly_pr_pct": [round((monthly_pr_num[m] / monthly_pr_den[m]) * 100.0, 2) if monthly_pr_den[m] > 0 else None for m in range(1, 13)],
         "overall_weighted_pr": round(overall_weighted_pr, 4) if overall_weighted_pr is not None else None,
         "losses_kwh": {col: round(loss_kwh_sums[col], 2) for col in loss_cols if col in loss_seen},
@@ -747,7 +752,7 @@ def generate_report(
             has_winner = econ_result.get("best_scenario") is not None
             rank_labels = [(str(r["rank"]) if has_winner else "—") for r in ordered_ranking]
         display_ranking = [
-            {**row, "rank": (int(dl) if dl.isdigit() else row.get("rank"))}
+            {**row, "rank": (int(dl) if dl.isdigit() else None)}
             for dl, row in zip(rank_labels, ordered_ranking)
         ]
         for disp_rank, row in zip(rank_labels, ordered_ranking):
@@ -879,6 +884,7 @@ def generate_report(
         "has_layout_2d": fig_layout_2d is not None, "has_layout_3d": fig_layout_3d is not None,
         "has_excel_report": excel_path is not None,
         "best_scenario": best_label,
+        **({"warnings": list(dict.fromkeys(w for sc in parsed_scenarios for w in (sc["stats"].get("warnings") or ())))} if any(sc["stats"].get("warnings") for sc in parsed_scenarios) else {}),
     }
     out_res.update(excel_meta)
     return out_res
