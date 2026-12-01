@@ -128,10 +128,10 @@ class _ExcelFormulaEvaluator:
             return tok
 
         def parse_cmp():
-            left = parse_add()
+            left = parse_concat()
             while peek() in ("=", "<>", "<", ">", "<=", ">="):
                 op = consume()
-                right = parse_add()
+                right = parse_concat()
                 if op == "=":
                     left = left == right
                 elif op == "<>":
@@ -144,6 +144,14 @@ class _ExcelFormulaEvaluator:
                     left = left <= right
                 elif op == ">=":
                     left = left >= right
+            return left
+
+        def parse_concat():
+            left = parse_add()
+            while peek() == "&":
+                consume()
+                right = parse_add()
+                left = str(left) + str(right)
             return left
 
         def parse_add():
@@ -234,12 +242,12 @@ class _ExcelFormulaEvaluator:
             elif s[i:i + 2] in ("<=", ">=", "<>"):
                 out.append(s[i:i + 2])
                 i += 2
-            elif s[i] in "+-*/^(),=<>":
+            elif s[i] in "+-*/^(),=<>&":
                 out.append(s[i])
                 i += 1
             else:
                 j = i
-                while j < len(s) and not s[j].isspace() and s[j] not in "+-*/^(),=<>":
+                while j < len(s) and not s[j].isspace() and s[j] not in "+-*/^(),=<>&":
                     j += 1
                 out.append(s[i:j])
                 i = j
@@ -286,6 +294,38 @@ class _ExcelFormulaEvaluator:
             return float(self._eval_toks(sheet, raw_args[0])) ** float(self._eval_toks(sheet, raw_args[1]))
         if fn == "ABS":
             return abs(float(self._eval_toks(sheet, raw_args[0])))
+        if fn == "COUNT":
+            return float(len(self._flatten_nums(sheet, raw_args)))
+        if fn == "SUMIF":
+            def _range_vals(arg_toks: list[str]) -> list[object]:
+                m_rng = _RANGE_REF_RE.fullmatch(arg_toks[0]) if len(arg_toks) == 1 else None
+                if m_rng:
+                    t_sheet = m_rng.group("sheet") or sheet
+                    return self._eval_range(t_sheet, m_rng.group("c1"), int(m_rng.group("r1")), m_rng.group("c2"), int(m_rng.group("r2")))
+                return [self._eval_toks(sheet, arg_toks)]
+
+            crit_vals = _range_vals(raw_args[0])
+            crit = str(self._eval_toks(sheet, raw_args[1]))
+            sum_vals = _range_vals(raw_args[2]) if len(raw_args) > 2 else crit_vals
+            op, rhs = "=", crit
+            for prefix in (">=", "<=", "<>", ">", "<", "="):
+                if crit.startswith(prefix):
+                    op, rhs = prefix, crit[len(prefix):]
+                    break
+            rhs_num = float(rhs)
+            total = 0.0
+            for cv, sv in zip(crit_vals, sum_vals):
+                if not isinstance(cv, (int, float)) or isinstance(cv, bool):
+                    continue
+                lhs = float(cv)
+                matched = (
+                    (lhs >= rhs_num) if op == ">=" else (lhs <= rhs_num) if op == "<="
+                    else (lhs != rhs_num) if op == "<>" else (lhs > rhs_num) if op == ">"
+                    else (lhs < rhs_num) if op == "<" else (lhs == rhs_num)
+                )
+                if matched and isinstance(sv, (int, float)) and not isinstance(sv, bool):
+                    total += float(sv)
+            return total
         if fn == "MIN":
             return min(self._flatten_nums(sheet, raw_args))
         if fn == "MAX":
@@ -356,7 +396,8 @@ class ExcelReportTests(unittest.TestCase):
         sc_y1 = float(ev.eval_cell("Monthly_Energy", "D2"))
         exp_y1 = float(ev.eval_cell("Monthly_Energy", "E2"))
         self.assertAlmostEqual(sc_y1 + exp_y1, pv_y1, delta=0.5)
-        self.assertLess(abs(float(ev.eval_cell("Sensitivity", "D2")) - xl_npv), 1e-6)
+        sens_base = float((prim_fin.get("sensitivity") or {}).get("base", {}).get("npv") or prim_fin["npv"])
+        self.assertLess(abs(float(ev.eval_cell("Sensitivity", "D2")) - sens_base), 0.02)
         self.assertTrue(math.isfinite(float(ev.eval_cell("Monthly_Energy", "B14"))))
         self.assertEqual(ev.eval_cell("Scenario_Compare", "I2"), 0.0)
 
@@ -495,3 +536,89 @@ class ExcelReportTests(unittest.TestCase):
             with zipfile.ZipFile(self.root / "Results" / "bundle.zip") as zf:
                 self.assertIn("Results/ci_bess.xlsx", zf.namelist())
                 self.assertEqual(zf.read("Results/ci_bess.xlsx"), b"PK\x03\x04fake-xlsx-payload")
+
+    def test_astra_r2_live_tax_horizon_injection_ranking_peaks_and_atomic_publish(self):
+        # P1 #7 & P1 #8 & P2 #16 & P2 #20 & P2 #18: 2-yr 25% CIT + grace=3 loan=8 + salvage=5%; double benefit & shorten horizon
+        fin_cit = {
+            "currency": "CNY", "project_life_years": 2, "discount_rate_pct": 0.0,
+            "first_year_degradation_pct": 0.0, "annual_degradation_pct": 0.0,
+            "tariff_escalation_pct": 0.0, "opex_escalation_pct": 0.0,
+            "fixed_capex": 10000.0, "annual_opex": 0.0, "salvage_value_pct": 0.0,
+            "cit": {"rate_pct": 25.0, "depreciation_years": 2, "residual_value_pct": 0.0},
+            "financing": {"equity_ratio_pct": 40.0, "loan_tenor_years": 8, "loan_grace_years": 3, "loan_interest_rate_pct": 5.0},
+        }
+        sc = [{"label": "Base", "csv_name": self.csv_pv.name, "installed_dc_kw": 100.0}]
+        tar_flat = {"mode": "feed_in", "feed_in_tariff": 0.50}
+        out = generate_report(
+            workspace=self.root, title="=1+1", output_name="cit2.html", excel_output_name="cit2.xlsx",
+            scenarios=sc, financial=fin_cit, tariff=tar_flat, sensitivity={"variation_pct": 10.0},
+            language="en", dry_run=False,
+        )
+        wb = load_workbook(out["excel_report_path"], data_only=False)
+        # P2 #15: formula injection prevented on title & label
+        self.assertEqual(wb["Assumptions"]["A1"].data_type, "s")
+        self.assertEqual(wb["Assumptions"]["A1"].value, "=1+1")
+        ev = _ExcelFormulaEvaluator(wb)
+        # P2 #16: Year 2 maturity repays full 6,000 debt principal even though loan_grace=3
+        self.assertAlmostEqual(float(ev.eval_cell("Cashflow", "O15")), 6000.0, places=2)
+        # P1 #7: double year-1 energy benefit on Assumptions!B14 & compare live Excel NPV against evaluate_economics
+        wb["Assumptions"]["B14"].value = float(wb["Assumptions"]["B14"].value) * 2.0
+        ev2 = _ExcelFormulaEvaluator(wb)
+        econ_double = evaluate_economics(
+            workspace=self.root,
+            scenarios=[{"label": "Base", "installed_dc_kw": 100.0, "annual_yield_kwh": float(ev2.eval_cell("Assumptions", "B13")),
+                        "capex_total": float(ev2.eval_cell("Assumptions", "B16")), "annual_opex": 0.0}],
+            financial=fin_cit,
+            tariff={"mode": "feed_in", "feed_in_tariff": float(ev2.eval_cell("Assumptions", "B14")) / max(1e-9, float(ev2.eval_cell("Assumptions", "B13")))},
+        )["scenarios"][0]["financials"]
+        xl_npv_2x = float(ev2.eval_cell("Cashflow", "B3"))
+        xl_eq_npv_2x = float(ev2.eval_cell("Cashflow", "B7"))
+        self.assertLess(abs(xl_npv_2x - econ_double["npv"]) / max(1.0, abs(econ_double["npv"])), 1e-4)
+        self.assertLess(abs(xl_eq_npv_2x - econ_double["financing_summary"]["equity_npv"]) / max(1.0, abs(econ_double["financing_summary"]["equity_npv"])), 1e-4)
+
+        # P1 #8: shorten project_life_years=1 & loan_tenor_years=1 (with grace=0) dynamically in workbook
+        wb["Assumptions"]["B7"].value = 1
+        wb["Assumptions"]["B23"].value = 1
+        wb["Assumptions"]["B24"].value = 0
+        ev_1yr = _ExcelFormulaEvaluator(wb)
+        econ_1yr = evaluate_economics(
+            workspace=self.root,
+            scenarios=[{"label": "Base", "installed_dc_kw": 100.0, "annual_yield_kwh": float(ev_1yr.eval_cell("Assumptions", "B13")),
+                        "capex_total": float(ev_1yr.eval_cell("Assumptions", "B16")), "annual_opex": 0.0}],
+            financial={**fin_cit, "project_life_years": 1, "financing": {**fin_cit["financing"], "loan_tenor_years": 1, "loan_grace_years": 0}},
+            tariff={"mode": "feed_in", "feed_in_tariff": float(ev_1yr.eval_cell("Assumptions", "B14")) / max(1e-9, float(ev_1yr.eval_cell("Assumptions", "B13")))},
+        )["scenarios"][0]["financials"]
+        self.assertAlmostEqual(float(ev_1yr.eval_cell("Cashflow", "B6")), econ_1yr["lifetime_energy_kwh"], delta=1.0)
+        self.assertLess(abs(float(ev_1yr.eval_cell("Cashflow", "B3")) - econ_1yr["npv"]) / max(1.0, abs(econ_1yr["npv"])), 1e-4)
+        self.assertLess(abs(float(ev_1yr.eval_cell("Cashflow", "B7")) - econ_1yr["financing_summary"]["equity_npv"]) / max(1.0, abs(econ_1yr["financing_summary"]["equity_npv"])), 1e-4)
+
+        # P2 #18: Sensitivity Low/Base/High stays internally consistent even after Assumptions edit
+        sens_d2 = float(ev_1yr.eval_cell("Sensitivity", "D2"))
+        sens_c2 = float(ev_1yr.eval_cell("Sensitivity", "C2"))
+        self.assertAlmostEqual(float(ev_1yr.eval_cell("Sensitivity", "F2")), sens_c2 - sens_d2, places=2)
+
+        # P2 #17 & P2 #19 & P2 #20: rank_by=annual_yield_kwh aligns Excel order; no-economics Monthly_Energy gets physical flows/peaks; unlevered Min DSCR is ""
+        rep_noecon = generate_report(
+            workspace=self.root, title="NoEcon", output_name="noecon.html", excel_output_name="noecon.xlsx",
+            scenarios=[
+                {"label": "BaseLow", "csv_name": self.csv_pv.name, "installed_dc_kw": 100.0},
+                {"label": "OptHigh", "csv_name": self.csv_opt.name, "installed_dc_kw": 100.0},
+            ],
+            rank_by="annual_yield_kwh", language="en", dry_run=False,
+        )
+        wb_ne = load_workbook(rep_noecon["excel_report_path"], data_only=False)
+        ev_ne = _ExcelFormulaEvaluator(wb_ne)
+        self.assertEqual(wb_ne["Scenario_Compare"]["B2"].value, "OptHigh")
+        self.assertEqual(ev_ne.eval_cell("Cashflow", "B9"), "")
+        self.assertGreater(float(ev_ne.eval_cell("Monthly_Energy", "D2")), 0.0)
+        self.assertGreater(float(ev_ne.eval_cell("Monthly_Energy", "G2")), 0.0)
+
+        # P2 #21: failing atomic Excel commit leaves neither HTML nor XLSX
+        with patch("pvsyst_auto.workflows.excel_report.generate_excel_workbook", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                generate_report(
+                    workspace=self.root, title="FailPair", output_name="failpair.html", excel_output_name="failpair.xlsx",
+                    scenarios=sc, language="en", dry_run=False,
+                )
+        self.assertFalse((self.root / "Results" / "failpair.html").exists())
+        self.assertFalse((self.root / "Results" / "failpair.xlsx").exists())

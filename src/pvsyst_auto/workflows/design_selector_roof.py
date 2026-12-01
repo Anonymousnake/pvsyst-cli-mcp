@@ -7,6 +7,9 @@ from typing import Any
 
 from pvsyst_auto.engineering.sizing import suggest_sizing
 from pvsyst_auto.scene.roof_layout import plan_roof_auto_layout
+from pvsyst_auto.workflows.house_auto import (
+    allocate_roof_subarrays, read_ond_electrical_limits, verify_roof_circuit,
+)
 
 ROOF_ARCHITECTURES = ("roof_flat_tilted", "roof_flat_dome", "roof_flush")
 
@@ -19,6 +22,44 @@ DEFAULT_ROOF_ARCH_COSTS: dict[str, dict[str, float]] = {
 
 def is_roof_architecture(arch: str) -> bool:
     return arch in ROOF_ARCHITECTURES
+
+
+def classify_roof_rejection(reason: str) -> tuple[str, str]:
+    """Preserve structured EXCEEDS_GRID_AC_LIMIT / OVER_BUDGET / UNSUPPORTED_OPTION codes."""
+    for code in ("EXCEEDS_GRID_AC_LIMIT", "OVER_BUDGET", "UNSUPPORTED_OPTION", "INSUFFICIENT_SITE_AREA"):
+        prefix = f"{code}: "
+        if reason.startswith(prefix):
+            return code, reason[len(prefix):]
+    return "INSUFFICIENT_SITE_AREA", reason
+
+
+def _roof_loss_overrides(
+    losses_cfg: dict[str, Any] | None,
+    transformers_cfg: dict[str, Any] | None,
+    bifacial_cfg: dict[str, Any] | None,
+    weather_mode: str,
+) -> dict[str, Any]:
+    if weather_mode == "synthetic_from_site":
+        raise ValueError(
+            "UNSUPPORTED_OPTION: Rooftop comparison architectures require explicit/CSV/remote hourly meteo "
+            "(weather.mode='synthetic_from_site' omits .MET needed by 3D house synthesis)"
+        )
+    if transformers_cfg is not None:
+        raise ValueError("UNSUPPORTED_OPTION: Rooftop comparison architectures do not support transformers overrides")
+    if bifacial_cfg is not None:
+        raise ValueError("UNSUPPORTED_OPTION: Rooftop comparison architectures do not support bifacial overrides")
+    out: dict[str, Any] = {}
+    if losses_cfg:
+        if losses_cfg.get("UFactor") is not None or losses_cfg.get("ageing") is not None:
+            raise ValueError(
+                "UNSUPPORTED_OPTION: Rooftop comparison architectures support LIDLoss, PMismMPP, and ModuleQualityLoss "
+                "(UFactor/ageing are unsupported)"
+            )
+        mapping = {"LIDLoss": "lid_loss", "PMismMPP": "pmism_mpp", "ModuleQualityLoss": "module_quality_loss"}
+        for src_k, dst_k in mapping.items():
+            if losses_cfg.get(src_k) is not None:
+                out[dst_k] = losses_cfg[src_k]
+    return out
 
 
 def default_roof_presets(architectures: list[str], include_density: bool, default_tilt: float) -> list[dict[str, Any]]:
@@ -83,26 +124,35 @@ def build_roof_candidate(
     overflow_policy: str,
     auto_cfg: dict[str, Any],
     report_language: str,
+    losses_cfg: dict[str, Any] | None = None,
+    transformers_cfg: dict[str, Any] | None = None,
+    bifacial_cfg: dict[str, Any] | None = None,
+    weather_mode: str = "existing",
 ) -> dict[str, Any]:
     """Pack, size, and construct a house_task execution spec for one rooftop candidate."""
     arch = preset["architecture"]
     label = str(preset["label"]).strip()
+    loss_overrides = _roof_loss_overrides(losses_cfg, transformers_cfg, bifacial_cfg, weather_mode)
+    inv_limits = read_ond_electrical_limits(store.components, ond_name) or {
+        "pnom_ac_kw": ond_ac_kw, "nb_mppt": 1, "nb_inputs": 1, "max_parallel_per_mppt": 1,
+    }
     orient = preset.get("module_orientation") or "portrait"
     mod_geom = {"name": pan_name, "nom_power": pan_w, "width_m": pan_mw, "length_m": pan_ml, "depth_m": 0.035}
 
-    # Initial sizing pass with representative roof density to determine valid string length NModSerie
+    # Initial sizing pass anchored to 1 inverter to validate component voltage limits & string length NModSerie
     probe_sizing = suggest_sizing(
         store,
         pan_name=pan_name,
         ond_name=ond_name,
-        target_dc_kw=max(5.0, round(site_ctx["site_area_m2"] * 0.12, 2)),
+        target_dc_kw=round(max(1.0, ond_ac_kw * 1.05), 2),
         voltage_standard=auto_cfg.get("voltage_standard", "IEC"),
         min_ambient_c=auto_cfg.get("min_ambient_c", -10.0),
         min_operating_c=auto_cfg.get("min_operating_c", 0.0),
         max_operating_c=auto_cfg.get("max_operating_c", 65.0),
-        min_dc_ac_ratio=float(auto_cfg.get("min_dc_ac_ratio", 0.85)),
-        max_dc_ac_ratio=float(auto_cfg.get("max_dc_ac_ratio", 1.25)),
-        allow_asymmetric_mppt=(arch != "roof_flat_dome"),
+        min_dc_ac_ratio=0.5,
+        max_dc_ac_ratio=1.6,
+        capacity_tolerance_pct=20.0,
+        allow_asymmetric_mppt=True,
         require_even_strings=(arch == "roof_flat_dome"),
     )
     if probe_sizing.get("status") != "ready":
@@ -130,6 +180,7 @@ def build_roof_candidate(
         **({"pitch_m": preset["pitch_m"]} if preset.get("pitch_m") is not None else {}),
         **({"gcr": preset["gcr"]} if preset.get("gcr") is not None else {}),
         **({"top_spacing_m": preset["top_spacing_m"]} if preset.get("top_spacing_m") is not None else {}),
+        **({"max_table_columns": preset["max_table_columns"]} if preset.get("max_table_columns") is not None else {}),
         **({"latitude_deg": site_spec["latitude_deg"]} if site_spec.get("latitude_deg") is not None else {}),
     }
 
@@ -159,10 +210,17 @@ def build_roof_candidate(
 
     eff_target_dc = min(site_max_dc_kw, ac_cap_dc_kw, budget_cap_dc_kw)
     if eff_target_dc <= 0:
-        raise ValueError("No positive capacity within grid_ac_limit / max_budget")
+        if grid_ac_limit is not None and ac_cap_dc_kw <= 0:
+            raise ValueError(f"EXCEEDS_GRID_AC_LIMIT: Whole-inverter AC exceeds limit ({grid_ac_limit:.1f} kW)")
+        if max_budget is not None and budget_cap_dc_kw <= 0:
+            raise ValueError(f"OVER_BUDGET: Fixed CAPEX leaves no budget within {max_budget:,.0f}")
+        raise ValueError("INSUFFICIENT_SITE_AREA: No positive capacity within site/AC/budget constraints")
 
     sized = None
     final_plan = None
+    house_subarrays: list[dict[str, Any]] | None = None
+    saw_ac_fail = False
+    saw_budget_fail = False
     for scale in (1.0, 0.96, 0.90, 0.82, 0.72, 0.60, 0.45):
         attempt = suggest_sizing(
             store,
@@ -183,9 +241,11 @@ def build_roof_candidate(
             continue
         rec_try = attempt["recommended"]
         if grid_ac_limit is not None and float(rec_try["installed_ac_kw"]) > grid_ac_limit + 1e-6:
+            saw_ac_fail = True
             continue
         capex_try = float(cost_cfg.get("fixed_capex", 0.0)) + float(rec_try["installed_dc_kw"]) * float(cost_cfg["capex_per_kw_dc"])
         if max_budget is not None and capex_try > max_budget + 1e-6:
+            saw_budget_fail = True
             continue
         if int(rec_try["module_count"]) > site_modules:
             continue
@@ -201,15 +261,39 @@ def build_roof_candidate(
                 existing_obstacles=site_ctx.get("obstacles"),
                 exact_modules_by_orient=exact,
             )
+            subs_try = allocate_roof_subarrays(
+                plan_try["subarrays"],
+                pan_name=pan_name,
+                ond_name=ond_name,
+                mod_wp=pan_w,
+                ond_ac_kw=ond_ac_kw,
+                nb_mppt=inv_limits["nb_mppt"],
+                max_parallel=inv_limits["max_parallel_per_mppt"],
+                sizing_rec=rec_try,
+                loss_overrides=loss_overrides,
+            )
+            verify_roof_circuit(
+                subs_try,
+                expected_inv_count=int(rec_try["inverter_count"]),
+                expected_ac_kw=float(rec_try["installed_ac_kw"]),
+                ond_ac_kw=ond_ac_kw,
+                nb_mppt=inv_limits["nb_mppt"],
+                max_parallel=inv_limits["max_parallel_per_mppt"],
+                grid_ac_limit=grid_ac_limit,
+            )
         except ValueError:
             continue
         sized = attempt
         final_plan = plan_try
-        auto_layout_spec = {**auto_layout_spec, "modules_per_string": ns_try, "target_dc_kw": float(rec_try["installed_dc_kw"])}
+        house_subarrays = subs_try
         break
 
-    if sized is None or final_plan is None:
-        raise ValueError(f"No discrete rooftop string/inverter layout satisfies constraints for {label}")
+    if sized is None or final_plan is None or house_subarrays is None:
+        if grid_ac_limit is not None and (ond_ac_kw > grid_ac_limit or saw_ac_fail or ac_cap_dc_kw <= 0):
+            raise ValueError(f"EXCEEDS_GRID_AC_LIMIT: No discrete inverter/string layout meets grid_ac_limit={grid_ac_limit:.1f} kW for {label}")
+        if max_budget is not None and (saw_budget_fail or budget_cap_dc_kw <= 0):
+            raise ValueError(f"OVER_BUDGET: No discrete rooftop layout fits within max_budget={max_budget:,.0f} for {label}")
+        raise ValueError(f"INSUFFICIENT_SITE_AREA: No discrete rooftop string/inverter layout satisfies constraints for {label}")
 
     rec = sized["recommended"]
     dc_kw = float(rec["installed_dc_kw"])
@@ -227,43 +311,33 @@ def build_roof_candidate(
     if abs(eff_target_dc - budget_cap_dc_kw) < 1e-6 and budget_cap_dc_kw < min(site_max_dc_kw, ac_cap_dc_kw) - 1e-6:
         binding = "budget"
 
-    n_inv_total = int(rec["inverter_count"])
-    plan_subs = final_plan["subarrays"]
-    if len(plan_subs) == 1:
-        s0 = plan_subs[0]
-        n_str = int(s0["n_string_ch"])
-        divisible = n_str % n_inv_total == 0
-        house_subarrays = [{
-            "subarray_id": s0["subarray_id"], "orientation_id": s0["orientation_id"],
-            "pan_name": pan_name, "ond_name": ond_name, "n_mod_serie": s0["n_mod_serie"],
-            "n_string_ch": n_str, "n_inverter": n_inv_total,
-            "n_inv_mppt": n_str if divisible else 1, "independent_mppt": divisible,
-        }]
-    else:
-        n_per_side = max(1, n_inv_total // len(plan_subs))
-        even_split = n_inv_total % len(plan_subs) == 0 and all(int(s["n_string_ch"]) % n_per_side == 0 for s in plan_subs)
-        house_subarrays = [
-            {
-                "subarray_id": s["subarray_id"], "orientation_id": s["orientation_id"],
-                "pan_name": pan_name, "ond_name": ond_name, "n_mod_serie": s["n_mod_serie"],
-                "n_string_ch": int(s["n_string_ch"]),
-                "n_inverter": n_per_side if even_split else 1,
-                "n_inv_mppt": int(s["n_string_ch"]) if even_split else 1,
-                "independent_mppt": even_split,
-            }
-            for s in plan_subs
-        ]
+    phys_inv_count, phys_ac_kw = verify_roof_circuit(
+        house_subarrays,
+        expected_inv_count=int(rec["inverter_count"]),
+        expected_ac_kw=ac_kw,
+        ond_ac_kw=ond_ac_kw,
+        nb_mppt=inv_limits["nb_mppt"],
+        max_parallel=inv_limits["max_parallel_per_mppt"],
+        grid_ac_limit=grid_ac_limit,
+    )
+    house_orientations = [
+        {"id": o["id"], "tilt_deg": o["tilt_deg"], "azimuth_deg": o["azimuth_deg"], "base_slope_deg": 0.0}
+        for o in final_plan["orientations"]
+    ]
     house_req: dict[str, Any] = {
         "new_project": proj_name,
         "variant_name": label,
         "year": year,
         "pan_name": pan_name,
         "ond_name": ond_name,
-        "auto_layout": copy.deepcopy(auto_layout_spec),
+        "house": copy.deepcopy(final_plan["house"]),
+        "layout": copy.deepcopy(final_plan["layout"]),
+        "orientations": house_orientations,
         "subarrays": house_subarrays,
         "shading_mode": final_plan["shading_mode"],
         "report_pdf": False,
-        **({"obstacles": copy.deepcopy(site_ctx["obstacles"])} if site_ctx.get("obstacles") else {}),
+        **({"obstacles": copy.deepcopy(final_plan["obstacles"])} if final_plan.get("obstacles") else {}),
+        **({"string_layout": copy.deepcopy(final_plan["string_layout"])} if final_plan.get("string_layout") is not None else {}),
     }
     return {
         "label": label,
@@ -276,10 +350,10 @@ def build_roof_candidate(
         "gcr": final_plan["summary"]["gcr"],
         "pitch_m": round(float(final_plan["summary"].get("pitch_m") or preset.get("pitch_m") or 0.0), 3),
         "installed_dc_kw": dc_kw,
-        "installed_ac_kw": ac_kw,
+        "installed_ac_kw": phys_ac_kw,
         "dc_ac_ratio": float(rec["dc_ac_ratio"]),
-        "module_count": int(rec["module_count"]),
-        "inverter_count": int(rec["inverter_count"]),
+        "module_count": int(final_plan["summary"]["total_modules"]),
+        "inverter_count": phys_inv_count,
         "capex_total": capex_total,
         "annual_opex": annual_opex,
         "house_request": house_req,
@@ -291,6 +365,11 @@ def preflight_roof_candidate(cli, store, cand: dict[str, Any], *, weather: dict[
     from pvsyst_auto.workflows.house import run_house_task
 
     w_mode = str(weather.get("mode") or "existing")
+    if w_mode == "synthetic_from_site":
+        return {
+            "status": "blocked",
+            "issues": ["Rooftop comparison requires explicit/CSV/remote hourly meteo (weather.mode='synthetic_from_site' omits .MET)"],
+        }
     if w_mode == "existing":
         req = {
             **cand["house_request"],
@@ -306,6 +385,12 @@ def preflight_roof_candidate(cli, store, cand: dict[str, Any], *, weather: dict[
 def execute_roof_candidate(cli, store, cand: dict[str, Any], *, shared_weather: dict[str, Any], allow_window_creation: bool | None) -> dict[str, Any]:
     """Execute one rooftop candidate simulation under shared weather and normalize output into selector format."""
     from pvsyst_auto.workflows.house import run_house_task
+
+    if not shared_weather.get("sit_name") or not shared_weather.get("met_name"):
+        return {
+            "status": "blocked",
+            "issues": ["Rooftop execution requires prepared shared .SIT and .MET files"],
+        }
 
     req = {
         **cand["house_request"],

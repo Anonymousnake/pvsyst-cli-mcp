@@ -1,12 +1,21 @@
 """Live-formula bilingual (zh/en) Excel (.xlsx) financial & energy workbook generator (openpyxl)."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import tempfile
 from typing import Any
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
+
+
+def _set_text(cell, value: Any) -> Any:
+    """Write caller/external text with explicit string data_type so leading '=' never becomes a formula."""
+    cell.value = "" if value is None else str(value)
+    cell.data_type = "s"
+    return cell
 
 _HEADER_FILL = PatternFill("solid", fgColor="1E3A8A")
 _SUBHEADER_FILL = PatternFill("solid", fgColor="F1F5F9")
@@ -33,6 +42,12 @@ _LABELS = {
         "upfront": "前置一次性费用", "bopex": "基准年运维费用 OPEX", "salv": "期末残值率",
         "eq_ratio": "资本金比例", "debt_p": "融资贷款本金", "eq_inv": "资本金初始投入",
         "tenor": "贷款期限", "grace": "宽限期", "loan_r": "贷款年利率", "eq_disc": "资本金折现率",
+        "vat_flag": "启用增值税", "vat_r": "销项增值税率", "vat_inc": "电价含增值税",
+        "vat_surtax_r": "附加税费率", "vat_opex_r": "运维进项税率", "vat_capex_share": "CAPEX可抵扣占比",
+        "vat_init": "初始进项留抵税额", "cit_flag": "启用所得税", "cit_r": "所得税税率",
+        "cit_exempt": "所得税免税期", "cit_half": "所得税减半期", "dep_years": "税法折旧年限",
+        "dep_res": "税法残值率", "loss_carry": "亏损结转年限", "dep_base": "固定资产折旧基数", "ann_dep": "年折旧额",
+        "sens_snapshot_note": "说明：敏感性分析为导出时刻按初始假设计算的静态快照；修改 Assumptions 后请重新生成报告以更新边界。",
         "kpi_block": "关键财务 KPI 汇总（全活公式）",
         "kpi_npv": "项目净现值 NPV", "kpi_irr": "项目 IRR (%)", "kpi_lcoe": "度电成本 LCOE",
         "kpi_life_e": "全生命周期总发电量", "kpi_eq_npv": "资本金 NPV", "kpi_eq_irr": "资本金 IRR (%)",
@@ -42,6 +57,9 @@ _LABELS = {
             "期末残值回收", "税金合计 (VAT+CIT)", "项目净现金流", "折现现金流",
             "累计名义现金流", "累计折现现金流", "年初贷款余额", "贷款利息", "贷款还本",
             "还本付息总额", "资本金净现金流", "DSCR",
+            "不含税收入", "销项增值税", "运维进项税", "不含税运维", "期初留抵税额", "期末留抵税额",
+            "应交增值税", "增值税附加", "税法折旧", "项目当期亏损", "项目期末未补亏损", "项目所得税",
+            "资本金当期亏损", "资本金期末未补亏损", "资本金所得税", "税后可供偿债现金流", "贷期内偿债现金流", "有效设备更换",
         ],
         "months": ["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月"],
         "m_cols": ["月份", "发电量 (kWh)", "PR (%)", "自发自用 (kWh)", "余电上网 (kWh)", "电网购电 (kWh)", "基准最大需量 (kW)", "实际最大需量 (kW)", "需量削峰降幅 (kW)"],
@@ -64,6 +82,12 @@ _LABELS = {
         "upfront": "Upfront OPEX", "bopex": "Base Annual OPEX", "salv": "Salvage Value Rate",
         "eq_ratio": "Equity Ratio", "debt_p": "Debt Principal", "eq_inv": "Initial Equity Outflow",
         "tenor": "Loan Tenor", "grace": "Grace Period", "loan_r": "Loan Interest Rate", "eq_disc": "Equity Discount Rate",
+        "vat_flag": "VAT Enabled (1/0)", "vat_r": "Output VAT Rate", "vat_inc": "Tariff Includes VAT (1/0)",
+        "vat_surtax_r": "VAT Surtax Rate", "vat_opex_r": "OPEX Input VAT Rate", "vat_capex_share": "Deductible CAPEX Share",
+        "vat_init": "Initial Input VAT Credit", "cit_flag": "CIT Enabled (1/0)", "cit_r": "CIT Rate",
+        "cit_exempt": "CIT Exempt Years", "cit_half": "CIT Half-Rate Years", "dep_years": "Tax Depreciation Life",
+        "dep_res": "Tax Residual Rate", "loss_carry": "Loss Carryforward Years", "dep_base": "Depreciable Base", "ann_dep": "Annual Tax Depreciation",
+        "sens_snapshot_note": "Note: Sensitivity rows reflect an export-time snapshot evaluated at initial assumptions; regenerate report to refresh bounds.",
         "kpi_block": "Financial KPI Summary (Live Formulas)",
         "kpi_npv": "Project NPV", "kpi_irr": "Project IRR", "kpi_lcoe": "LCOE",
         "kpi_life_e": "Lifetime Generation", "kpi_eq_npv": "Equity NPV", "kpi_eq_irr": "Equity IRR",
@@ -73,6 +97,9 @@ _LABELS = {
             "Salvage Value", "Total Taxes", "Net Project CF", "Discounted CF",
             "Cum. Nominal CF", "Cum. Discounted CF", "Beg. Debt Bal.", "Debt Interest", "Debt Principal",
             "Debt Service", "Equity Net CF", "DSCR",
+            "Rev ex-VAT", "Output VAT", "OPEX In VAT", "OPEX ex-VAT", "VAT Credit Beg", "VAT Credit End",
+            "VAT Payable", "VAT Surtax", "Depreciation", "Proj Loss Created", "Proj Loss End", "Proj CIT",
+            "Eq Loss Created", "Eq Loss End", "Eq CIT", "CFADS (Post-Tax)", "LLCR CFADS", "Active Repl.",
         ],
         "months": ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
         "m_cols": ["Month", "PV Yield (kWh)", "PR (%)", "Self-Consumed (kWh)", "Exported (kWh)", "Grid Import (kWh)", "Baseline Peak (kW)", "Actual Peak (kW)", "Peak Shaved (kW)"],
@@ -118,6 +145,7 @@ def generate_excel_workbook(
     econ_result: dict[str, Any] | None,
     financial: dict[str, Any] | None,
     bess_optimization: dict[str, Any] | None = None,
+    display_ranking: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build and save a 5-sheet live-formula .xlsx financial & engineering workbook."""
     t = _LABELS[language]
@@ -165,11 +193,27 @@ def generate_excel_workbook(
     repay_method = str(fin_loan.get("repayment_method") or "equal_principal")
     has_opex_tiers = bool(fin_cfg.get("opex_tiers"))
 
+    vat_cfg = fin_cfg.get("vat") or {}
+    has_vat = bool(fin_cfg.get("vat"))
+    vat_r = (float(vat_cfg.get("rate_pct", 0.0)) / 100.0) if has_vat else 0.0
+    vat_inc = 1 if vat_cfg.get("tariff_includes_vat", True) else 0
+    vat_surtax_r = (float(vat_cfg.get("surtax_pct", 0.0)) / 100.0) if has_vat else 0.0
+    vat_opex_r = (float(vat_cfg.get("opex_input_vat_pct", 0.0)) / 100.0) if has_vat else 0.0
+    fixed_vat_credit = float(vat_cfg["input_vat_credit"]) if (has_vat and vat_cfg.get("input_vat_credit") is not None) else None
+    deduct_share = float(vat_cfg["deductible_capex_share"]) if (has_vat and vat_cfg.get("deductible_capex_share") is not None) else 0.0
+
+    cit_cfg = fin_cfg.get("cit") or {}
+    has_cit = bool(fin_cfg.get("cit"))
+    cit_r = (float(cit_cfg.get("rate_pct", 0.0)) / 100.0) if has_cit else 0.0
+    cit_exempt = int(cit_cfg.get("exempt_years", 0)) if has_cit else 0
+    cit_half = int(cit_cfg.get("half_rate_years", 0)) if has_cit else 0
+    dep_years = int(cit_cfg.get("depreciation_years", life)) if has_cit else life
+    dep_res = (float(cit_cfg.get("residual_value_pct", 0.0)) / 100.0) if has_cit else 0.0
+    loss_carry = int(cit_cfg.get("loss_carryforward_years", 5)) if has_cit else 0
+
     # --- Sheet 1: Assumptions ---
-    ws_assump["A1"] = title or t["title"]
-    ws_assump["A1"].font = _FONT_SECTION
-    ws_assump["A2"] = t["editable_note"]
-    ws_assump["A2"].font = Font(name="Calibri", size=9, italic=True, color="0000FF")
+    _set_text(ws_assump["A1"], title or t["title"]).font = _FONT_SECTION
+    _set_text(ws_assump["A2"], t["editable_note"]).font = Font(name="Calibri", size=9, italic=True, color="0000FF")
     ws_assump.append([t["param"], t["value"], t["unit"], t["note"]])
     _style_header_row(ws_assump, 3, 4)
 
@@ -178,7 +222,7 @@ def generate_excel_workbook(
         ("label", t["primary_scenario"], primary["label"], "-", "", False, None),
         ("curr", t["currency"], curr, "-", "", False, None),
         ("dc_kw", t["dc_kw"], float(primary.get("installed_dc_kw") or 0.0), "kWp", "", True, "#,##0.00"),
-        ("life", t["life"], life, "yr", "", True, "0"),
+        ("life", t["life"], life, "yr", f"Max live horizon {life} yr", True, "0"),
         ("disc", t["disc"], disc_pct / 100.0, "%", "", True, "0.00%"),
         ("deg1", t["deg1"], deg1_pct / 100.0, "%", "", True, "0.00%"),
         ("deg_ann", t["deg_ann"], deg_ann_pct / 100.0, "%", "", True, "0.00%"),
@@ -192,23 +236,52 @@ def generate_excel_workbook(
         ("bopex", t["bopex"], round(base_opex, 4), f"{curr}/yr", "", True, "#,##0.00"),
         ("salv", t["salv"], salv_pct / 100.0, "%", "", True, "0.00%"),
         ("eq_ratio", t["eq_ratio"], eq_ratio_pct / 100.0, "%", "", True, "0.00%"),
-        ("debt_p", t["debt_p"], None, curr, "=Bcap*(1-Beq)", False, "#,##0.00"),
-        ("eq_inv", t["eq_inv"], None, curr, "=Bcap*Beq+Bupf", False, "#,##0.00"),
-        ("tenor", t["tenor"], loan_tenor, "yr", "", True, "0"),
+        ("debt_p", t["debt_p"], None, curr, "=capex*(1-eq)", False, "#,##0.00"),
+        ("eq_inv", t["eq_inv"], None, curr, "=capex*eq+upfront", False, "#,##0.00"),
+        ("tenor", t["tenor"], loan_tenor, "yr", f"Max live tenor {life} yr", True, "0"),
         ("grace", t["grace"], loan_grace, "yr", "", True, "0"),
         ("loan_r", t["loan_r"], loan_r_pct / 100.0, "%", "", True, "0.00%"),
         ("eq_disc", t["eq_disc"], eq_disc_pct / 100.0, "%", "", True, "0.00%"),
+        ("vat_flag", t["vat_flag"], 1 if has_vat else 0, "-", "", True, "0"),
+        ("vat_r", t["vat_r"], vat_r, "%", "", True, "0.00%"),
+        ("vat_inc", t["vat_inc"], vat_inc, "-", "", True, "0"),
+        ("vat_surtax_r", t["vat_surtax_r"], vat_surtax_r, "%", "", True, "0.00%"),
+        ("vat_opex_r", t["vat_opex_r"], vat_opex_r, "%", "", True, "0.00%"),
+        ("vat_capex_share", t["vat_capex_share"], deduct_share, "-", "", fixed_vat_credit is None, "0.00%"),
+        ("vat_init", t["vat_init"], round(fixed_vat_credit, 2) if fixed_vat_credit is not None else None, curr, "=Formula" if fixed_vat_credit is None else "Fixed", fixed_vat_credit is not None, "#,##0.00"),
+        ("cit_flag", t["cit_flag"], 1 if has_cit else 0, "-", "", True, "0"),
+        ("cit_r", t["cit_r"], cit_r, "%", "", True, "0.00%"),
+        ("cit_exempt", t["cit_exempt"], cit_exempt, "yr", "", True, "0"),
+        ("cit_half", t["cit_half"], cit_half, "yr", "", True, "0"),
+        ("dep_years", t["dep_years"], dep_years, "yr", "", True, "0"),
+        ("dep_res", t["dep_res"], dep_res, "%", "", True, "0.00%"),
+        ("loss_carry", t["loss_carry"], loss_carry, "yr", "", True, "0"),
+        ("dep_base", t["dep_base"], None, curr, "=Formula", False, "#,##0.00"),
+        ("ann_dep", t["ann_dep"], None, curr, "=Formula", False, "#,##0.00"),
     ]
     for idx_r, (key, pname, val, unit, fml, editable, nfmt) in enumerate(assump_rows, start=4):
         cells[key] = f"Assumptions!$B${idx_r}"
+    for idx_r, (key, pname, val, unit, fml, editable, nfmt) in enumerate(assump_rows, start=4):
         ws_assump.cell(row=idx_r, column=1, value=pname).font = _FONT_BODY
         c_val = ws_assump.cell(row=idx_r, column=2)
+        loc = lambda k: cells[k].split("!")[-1]
         if key == "debt_p":
-            c_val.value = f"={cells['capex'].split('!')[-1]}*(1-{cells['eq_ratio'].split('!')[-1]})"
+            c_val.value = f"={loc('capex')}*(1-{loc('eq_ratio')})"
             c_val.font = _FONT_BOLD
         elif key == "eq_inv":
-            c_val.value = f"={cells['capex'].split('!')[-1]}*{cells['eq_ratio'].split('!')[-1]}+{cells['upfront'].split('!')[-1]}"
+            c_val.value = f"={loc('capex')}*{loc('eq_ratio')}+{loc('upfront')}"
             c_val.font = _FONT_BOLD
+        elif key == "vat_init" and fixed_vat_credit is None:
+            c_val.value = f"=IF(AND({loc('vat_flag')}=1,{loc('vat_r')}>0),{loc('capex')}*{loc('vat_capex_share')}*({loc('vat_r')}/(1+{loc('vat_r')})),0)"
+            c_val.font = _FONT_BOLD
+        elif key == "dep_base":
+            c_val.value = f"=MAX(0,{loc('capex')}-{loc('vat_init')})"
+            c_val.font = _FONT_BOLD
+        elif key == "ann_dep":
+            c_val.value = f"=IF(AND({loc('cit_flag')}=1,{loc('dep_years')}>0),{loc('dep_base')}*(1-{loc('dep_res')})/{loc('dep_years')},0)"
+            c_val.font = _FONT_BOLD
+        elif isinstance(val, str):
+            _set_text(c_val, val).font = _FONT_INPUT if editable else _FONT_BODY
         else:
             c_val.value = val
             c_val.font = _FONT_INPUT if editable else _FONT_BODY
@@ -227,32 +300,30 @@ def generate_excel_workbook(
     r0 = 13
     r1 = r0 + 1
     rN = r0 + life
+    n_cf_cols = len(t["cf_cols"])
     for col_i, title_c in enumerate(t["cf_cols"], start=1):
         ws_cf.cell(row=header_row, column=col_i, value=title_c)
-    _style_header_row(ws_cf, header_row, len(t["cf_cols"]))
+    _style_header_row(ws_cf, header_row, n_cf_cols)
 
     # Year 0
     ws_cf.cell(row=r0, column=1, value=0).font = _FONT_BODY
-    for c_z in range(2, 9):
+    for c_z in range(2, n_cf_cols + 1):
         ws_cf.cell(row=r0, column=c_z, value=0.0).number_format = "#,##0.00"
     ws_cf.cell(row=r0, column=9, value=f"=-({cells['capex']}+{cells['upfront']})").number_format = "#,##0.00"
     ws_cf.cell(row=r0, column=10, value=f"=I{r0}").number_format = "#,##0.00"
     ws_cf.cell(row=r0, column=11, value=f"=I{r0}").number_format = "#,##0.00"
     ws_cf.cell(row=r0, column=12, value=f"=J{r0}").number_format = "#,##0.00"
-    ws_cf.cell(row=r0, column=13, value=0.0).number_format = "#,##0.00"
-    ws_cf.cell(row=r0, column=14, value=0.0).number_format = "#,##0.00"
-    ws_cf.cell(row=r0, column=15, value=0.0).number_format = "#,##0.00"
-    ws_cf.cell(row=r0, column=16, value=0.0).number_format = "#,##0.00"
     ws_cf.cell(row=r0, column=17, value=f"=-{cells['eq_inv']}").number_format = "#,##0.00"
     ws_cf.cell(row=r0, column=18, value="").number_format = "0.00"
-    for cc in range(1, 19):
+    for cc in range(1, n_cf_cols + 1):
         ws_cf.cell(row=r0, column=cc).border = _CELL_BORDER
 
-    # Years 1..life
+    # Years 1..life (Columns A..AJ: live horizon guards, live VAT/CIT/depreciation/loss-carryforward/shield)
     for yr in range(1, life + 1):
         rr = r0 + yr
         prev = rr - 1
         sc_row = sched[yr - 1] if yr - 1 < len(sched) else {}
+        life_c = cells["life"]
         ws_cf.cell(row=rr, column=1, value=yr)
         if custom_deg and sc_row.get("degradation_factor") is not None:
             ws_cf.cell(row=rr, column=2, value=float(sc_row["degradation_factor"])).font = _FONT_INPUT
@@ -261,71 +332,84 @@ def generate_excel_workbook(
         else:
             ws_cf.cell(row=rr, column=2, value=f"=B{prev}*(1-{cells['deg_ann']})")
         ws_cf.cell(row=rr, column=2).number_format = "0.00000"
-        ws_cf.cell(row=rr, column=3, value=f"={cells['e1']}*B{rr}").number_format = "#,##0.0"
-        ws_cf.cell(row=rr, column=4, value=f"=({cells['eben']}*B{rr}+{cells['dsav']})*POWER(1+{cells['t_esc']},A{rr}-1)").number_format = "#,##0.00"
+        ws_cf.cell(row=rr, column=3, value=f"=IF(A{rr}<={life_c},{cells['e1']}*B{rr},0)").number_format = "#,##0.0"
+        ws_cf.cell(row=rr, column=4, value=f"=IF(A{rr}<={life_c},({cells['eben']}*B{rr}+{cells['dsav']})*POWER(1+{cells['t_esc']},A{rr}-1),0)").number_format = "#,##0.00"
         if has_opex_tiers and sc_row.get("opex") is not None:
-            ws_cf.cell(row=rr, column=5, value=float(sc_row["opex"])).font = _FONT_INPUT
+            op_val = float(sc_row["opex"])
+            ws_cf.cell(row=rr, column=5, value=f"=IF(A{rr}<={life_c},{op_val},0)")
         else:
-            ws_cf.cell(row=rr, column=5, value=f"={cells['bopex']}*POWER(1+{cells['o_esc']},A{rr}-1)")
+            ws_cf.cell(row=rr, column=5, value=f"=IF(A{rr}<={life_c},{cells['bopex']}*POWER(1+{cells['o_esc']},A{rr}-1),0)")
         ws_cf.cell(row=rr, column=5).number_format = "#,##0.00"
         ws_cf.cell(row=rr, column=6, value=float(sc_row.get("replacement_cost") or 0.0)).font = _FONT_INPUT
         ws_cf.cell(row=rr, column=6).number_format = "#,##0.00"
-        ws_cf.cell(row=rr, column=7, value=f"=IF(A{rr}={cells['life']},{cells['capex']}*{cells['salv']},0)").number_format = "#,##0.00"
-        vat_cfg = fin_cfg.get("vat") or {}
-        extra_out_vat = (
-            float(sc_row.get("revenue_ex_vat") or 0.0) * (float(vat_cfg.get("rate_pct") or 0.0) / 100.0)
-            if (vat_cfg and not vat_cfg.get("tariff_includes_vat", True) and sc_row.get("revenue_ex_vat") is not None)
-            else 0.0
-        )
-        proj_tax = float(sc_row.get("vat_payable") or 0.0) + float(sc_row.get("vat_surtax") or 0.0) + float(sc_row.get("cit_project") or 0.0) - extra_out_vat
-        ws_cf.cell(row=rr, column=8, value=round(proj_tax, 4)).number_format = "#,##0.00"
-        ws_cf.cell(row=rr, column=9, value=f"=D{rr}-E{rr}-F{rr}+G{rr}-H{rr}").number_format = "#,##0.00"
+        ws_cf.cell(row=rr, column=36, value=f"=IF(A{rr}<={life_c},F{rr},0)").number_format = "#,##0.00"  # AJ: Active Repl.
+        ws_cf.cell(row=rr, column=7, value=f"=IF(A{rr}={life_c},{cells['capex']}*{cells['salv']},0)").number_format = "#,##0.00"
+
+        # VAT & Depreciation live formulas (S=19 .. AA=27)
+        ws_cf.cell(row=rr, column=19, value=f"=IF(A{rr}<={life_c},IF({cells['vat_flag']}=1,IF({cells['vat_inc']}=1,D{rr}/(1+{cells['vat_r']}),D{rr}),D{rr}),0)").number_format = "#,##0.00"
+        ws_cf.cell(row=rr, column=20, value=f"=IF(A{rr}<={life_c},IF({cells['vat_flag']}=1,IF({cells['vat_inc']}=1,D{rr}-S{rr},S{rr}*{cells['vat_r']}),0),0)").number_format = "#,##0.00"
+        ws_cf.cell(row=rr, column=21, value=f"=IF(A{rr}<={life_c},IF(AND({cells['vat_flag']}=1,{cells['vat_opex_r']}>0),E{rr}*({cells['vat_opex_r']}/(1+{cells['vat_opex_r']})),0),0)").number_format = "#,##0.00"
+        ws_cf.cell(row=rr, column=22, value=f"=IF(A{rr}<={life_c},E{rr}-U{rr},0)").number_format = "#,##0.00"
+        ws_cf.cell(row=rr, column=23, value=f"={cells['vat_init']}" if yr == 1 else f"=X{prev}").number_format = "#,##0.00"
+        ws_cf.cell(row=rr, column=24, value=f"=IF(A{rr}<={life_c},IF({cells['vat_flag']}=1,MAX(0,W{rr}-(T{rr}-U{rr})),0),W{rr})").number_format = "#,##0.00"
+        ws_cf.cell(row=rr, column=25, value=f"=IF(A{rr}<={life_c},IF({cells['vat_flag']}=1,MAX(0,(T{rr}-U{rr})-W{rr}),0),0)").number_format = "#,##0.00"
+        ws_cf.cell(row=rr, column=26, value=f"=IF(A{rr}<={life_c},Y{rr}*{cells['vat_surtax_r']},0)").number_format = "#,##0.00"
+        ws_cf.cell(row=rr, column=27, value=f"=IF(AND(A{rr}<={life_c},{cells['cit_flag']}=1,A{rr}<={cells['dep_years']}),{cells['ann_dep']},0)").number_format = "#,##0.00"
+
+        # Project CIT & FIFO Loss Carryforward (AB=28, AC=29, AD=30)
+        eff_cit = f"IF(A{rr}<={cells['cit_exempt']},0,IF(A{rr}<={cells['cit_exempt']}+{cells['cit_half']},0.5*{cells['cit_r']},{cells['cit_r']}))"
+        proj_ebit = f"(S{rr}-V{rr}-Z{rr}-AA{rr})"
+        proj_avail = "0" if yr == 1 else f"MIN(AC{prev},SUMIF($A${r1}:A{prev},\">=\"&(A{rr}-{cells['loss_carry']}),$AB${r1}:AB{prev}))"
+        ws_cf.cell(row=rr, column=28, value=f"=IF(AND(A{rr}<={life_c},{cells['cit_flag']}=1),MAX(0,-{proj_ebit}),0)").number_format = "#,##0.00"
+        ws_cf.cell(row=rr, column=29, value=f"=IF(AND(A{rr}<={life_c},{cells['cit_flag']}=1),MAX(0,{proj_avail}-{proj_ebit}),0)").number_format = "#,##0.00"
+        ws_cf.cell(row=rr, column=30, value=f"=IF(AND(A{rr}<={life_c},{cells['cit_flag']}=1),MAX(0,{proj_ebit}-{proj_avail})*{eff_cit},0)").number_format = "#,##0.00"
+
+        # Total Taxes (H=8), Net Project CF (I=9..L=12)
+        ws_cf.cell(row=rr, column=8, value=f"=Y{rr}+Z{rr}+AD{rr}").number_format = "#,##0.00"
+        ws_cf.cell(row=rr, column=9, value=f"=IF(A{rr}<={life_c},(S{rr}+T{rr})-E{rr}-AJ{rr}+G{rr}-H{rr},0)").number_format = "#,##0.00"
         ws_cf.cell(row=rr, column=10, value=f"=I{rr}/POWER(1+{cells['disc']},A{rr})").number_format = "#,##0.00"
         ws_cf.cell(row=rr, column=11, value=f"=K{prev}+I{rr}").number_format = "#,##0.00"
         ws_cf.cell(row=rr, column=12, value=f"=L{prev}+J{rr}").number_format = "#,##0.00"
 
-        # Debt schedule formulas
-        ws_cf.cell(row=rr, column=13, value=f"={cells['debt_p']}" if yr == 1 else f"=MAX(0,M{prev}-O{prev})").number_format = "#,##0.00"
-        ws_cf.cell(row=rr, column=14, value=f"=IF(AND(A{rr}>=1,A{rr}<={cells['tenor']},M{rr}>0.000001),M{rr}*{cells['loan_r']},0)").number_format = "#,##0.00"
+        # Debt schedule formulas (maturity checked BEFORE grace; horizon clamped by life_c)
+        ws_cf.cell(row=rr, column=13, value=f"=IF(A{rr}<={life_c},{cells['debt_p']},0)" if yr == 1 else f"=IF(A{rr}<={life_c},MAX(0,M{prev}-O{prev}),0)").number_format = "#,##0.00"
+        ws_cf.cell(row=rr, column=14, value=f"=IF(AND(A{rr}>=1,A{rr}<={life_c},A{rr}<={cells['tenor']},M{rr}>0.000001),M{rr}*{cells['loan_r']},0)").number_format = "#,##0.00"
         if repay_method == "equal_payment":
             ann_fml = (
                 f"IF({cells['loan_r']}>0,{cells['debt_p']}*{cells['loan_r']}/(1-POWER(1+{cells['loan_r']},-MAX(1,{cells['tenor']}-{cells['grace']}))),"
                 f"{cells['debt_p']}/MAX(1,{cells['tenor']}-{cells['grace']}))"
             )
-            ws_cf.cell(row=rr, column=15, value=f"=IF(OR(A{rr}>{cells['tenor']},A{rr}<={cells['grace']}),0,IF(A{rr}={cells['life']},M{rr},MIN(M{rr},MAX(0,{ann_fml}-N{rr}))))")
+            ws_cf.cell(row=rr, column=15, value=f"=IF(OR(A{rr}>{life_c},A{rr}>{cells['tenor']},M{rr}<=0.000001),0,IF(A{rr}={life_c},M{rr},IF(A{rr}<={cells['grace']},0,MIN(M{rr},MAX(0,{ann_fml}-N{rr})))))")
         else:
-            ws_cf.cell(row=rr, column=15, value=f"=IF(OR(A{rr}>{cells['tenor']},A{rr}<={cells['grace']}),0,IF(A{rr}={cells['life']},M{rr},MIN(M{rr},{cells['debt_p']}/MAX(1,{cells['tenor']}-{cells['grace']}))))")
+            ws_cf.cell(row=rr, column=15, value=f"=IF(OR(A{rr}>{life_c},A{rr}>{cells['tenor']},M{rr}<=0.000001),0,IF(A{rr}={life_c},M{rr},IF(A{rr}<={cells['grace']},0,MIN(M{rr},{cells['debt_p']}/MAX(1,{cells['tenor']}-{cells['grace']})))))")
         ws_cf.cell(row=rr, column=15).number_format = "#,##0.00"
         ws_cf.cell(row=rr, column=16, value=f"=N{rr}+O{rr}").number_format = "#,##0.00"
 
-        if sc_row.get("equity_cashflow") is not None and (fin_cfg.get("cit") or {}).get("rate_pct", 0.0) > 0:
-            # Exact post-interest-shield CFADS adjustment when both CIT and financing are enabled
-            eq_tax_diff = round(float(sc_row["equity_cashflow"]) + float(sc_row.get("debt_service") or 0.0) - float(sc_row.get("net_cashflow") or 0.0), 4)
-            ws_cf.cell(row=rr, column=17, value=f"=I{rr}{eq_tax_diff:+.4f}-P{rr}").number_format = "#,##0.00"
-            ws_cf.cell(row=rr, column=18, value=f"=IF(P{rr}>0.000001,(I{rr}{eq_tax_diff:+.4f})/P{rr},\"\")").number_format = "0.000"
-        else:
-            ws_cf.cell(row=rr, column=17, value=f"=I{rr}-P{rr}").number_format = "#,##0.00"
-            ws_cf.cell(row=rr, column=18, value=f"=IF(P{rr}>0.000001,I{rr}/P{rr},\"\")").number_format = "0.000"
+        # Equity CIT + live interest tax shield + CFADS (AE=31..AI=35)
+        eq_ebt = f"(S{rr}-V{rr}-Z{rr}-AA{rr}-N{rr})"
+        eq_avail = "0" if yr == 1 else f"MIN(AF{prev},SUMIF($A${r1}:A{prev},\">=\"&(A{rr}-{cells['loss_carry']}),$AE${r1}:AE{prev}))"
+        ws_cf.cell(row=rr, column=31, value=f"=IF(AND(A{rr}<={life_c},{cells['cit_flag']}=1),MAX(0,-{eq_ebt}),0)").number_format = "#,##0.00"
+        ws_cf.cell(row=rr, column=32, value=f"=IF(AND(A{rr}<={life_c},{cells['cit_flag']}=1),MAX(0,{eq_avail}-{eq_ebt}),0)").number_format = "#,##0.00"
+        ws_cf.cell(row=rr, column=33, value=f"=IF(AND(A{rr}<={life_c},{cells['cit_flag']}=1),MAX(0,{eq_ebt}-{eq_avail})*{eff_cit},0)").number_format = "#,##0.00"
+        ws_cf.cell(row=rr, column=34, value=f"=IF(A{rr}<={life_c},(S{rr}+T{rr})-E{rr}-AJ{rr}+G{rr}-Y{rr}-Z{rr}-AG{rr},0)").number_format = "#,##0.00"
+        ws_cf.cell(row=rr, column=35, value=f"=IF(AND(A{rr}>=1,A{rr}<=MIN({life_c},{cells['tenor']})),AH{rr},0)").number_format = "#,##0.00"
 
-        for cc in range(1, 19):
+        ws_cf.cell(row=rr, column=17, value=f"=IF(A{rr}<={life_c},AH{rr}-P{rr},0)").number_format = "#,##0.00"
+        ws_cf.cell(row=rr, column=18, value=f"=IF(AND(A{rr}<={life_c},P{rr}>0.000001),AH{rr}/P{rr},\"\")").number_format = "0.000"
+
+        for cc in range(1, n_cf_cols + 1):
             ws_cf.cell(row=rr, column=cc).border = _CELL_BORDER
 
-    # Summary KPI live formulas on Cashflow rows 3..10
-    tenor_end_row = r0 + max(1, min(life, loan_tenor))
-    has_cit_fin = has_financing and (fin_cfg.get("cit") or {}).get("rate_pct", 0.0) > 0
-    llcr_fml = (
-        f"=IF({cells['debt_p']}>0,IFERROR((NPV({cells['loan_r']},Q{r1}:Q{tenor_end_row})+NPV({cells['loan_r']},P{r1}:P{tenor_end_row}))/{cells['debt_p']},\"\"),\"\")"
-        if has_cit_fin
-        else f"=IF({cells['debt_p']}>0,IFERROR(NPV({cells['loan_r']},I{r1}:I{tenor_end_row})/{cells['debt_p']},\"\"),\"\")"
-    )
+    # Summary KPI live formulas on Cashflow rows 3..10 (respond dynamically to horizon/rate/CAPEX/tax edits)
+    llcr_fml = f"=IF({cells['debt_p']}>0,IFERROR(NPV({cells['loan_r']},AI{r1}:AI{rN})/{cells['debt_p']},\"\"),\"\")"
     kpi_rows = [
         (t["kpi_npv"], f"=NPV({cells['disc']},I{r1}:I{rN})+I{r0}", "#,##0.00"),
         (t["kpi_irr"], f"=IFERROR(IRR(I{r0}:I{rN}),\"\")", "0.00%"),
-        (t["kpi_lcoe"], f"=IFERROR(({cells['capex']}+{cells['upfront']}+NPV({cells['disc']},E{r1}:E{rN})+NPV({cells['disc']},F{r1}:F{rN})-NPV({cells['disc']},G{r1}:G{rN}))/NPV({cells['disc']},C{r1}:C{rN}),\"\")", "0.0000"),
+        (t["kpi_lcoe"], f"=IFERROR(({cells['capex']}+{cells['upfront']}+NPV({cells['disc']},E{r1}:E{rN})+NPV({cells['disc']},AJ{r1}:AJ{rN})-NPV({cells['disc']},G{r1}:G{rN}))/NPV({cells['disc']},C{r1}:C{rN}),\"\")", "0.0000"),
         (t["kpi_life_e"], f"=SUM(C{r1}:C{rN})", "#,##0.0"),
         (t["kpi_eq_npv"], f"=NPV({cells['eq_disc']},Q{r1}:Q{rN})+Q{r0}", "#,##0.00"),
         (t["kpi_eq_irr"], f"=IFERROR(IRR(Q{r0}:Q{rN}),\"\")", "0.00%"),
-        (t["kpi_dscr"], f"=IFERROR(MIN(R{r1}:R{rN}),\"\")", "0.000"),
+        (t["kpi_dscr"], f"=IF(COUNT(R{r1}:R{rN})>0,MIN(R{r1}:R{rN}),\"\")", "0.000"),
         (t["kpi_llcr"], llcr_fml, "0.000"),
     ]
     for kr, (klbl, kfml, kfmt) in enumerate(kpi_rows, start=3):
@@ -342,8 +426,14 @@ def generate_excel_workbook(
     # --- Sheet 3: Monthly_Energy ---
     ws_month.append(t["m_cols"])
     _style_header_row(ws_month, 1, len(t["m_cols"]))
-    m_kwh = primary["stats"]["monthly_kwh"]
-    m_pr = primary["stats"]["monthly_pr_pct"]
+    stats = primary["stats"]
+    m_kwh = stats["monthly_kwh"]
+    m_pr = stats["monthly_pr_pct"]
+    m_sc_csv = stats.get("monthly_self_consumed_kwh") or [0.0] * 12
+    m_exp_csv = stats.get("monthly_export_kwh") or m_kwh
+    m_imp_csv = stats.get("monthly_grid_import_kwh") or [0.0] * 12
+    m_bpk_csv = stats.get("monthly_baseline_peak_kw") or [0.0] * 12
+    m_apk_csv = stats.get("monthly_actual_peak_kw") or [0.0] * 12
     settle_m = ((prim_econ or {}).get("settlement") or {}).get("monthly_summary") or []
     peaks_m = (((prim_econ or {}).get("settlement") or {}).get("demand_charge_summary") or {}).get("monthly_peaks") or []
     for m_idx in range(12):
@@ -353,15 +443,24 @@ def generate_excel_workbook(
         ws_month.cell(row=rr, column=1, value=t["months"][m_idx])
         ws_month.cell(row=rr, column=2, value=round(float(m_kwh[m_idx]), 2)).number_format = "#,##0.0"
         ws_month.cell(row=rr, column=3, value=round(float(m_pr[m_idx]), 2) if m_pr[m_idx] is not None else None).number_format = "0.00"
-        sc_kwh = float(s_row["self_consumed_kwh"]) if s_row.get("self_consumed_kwh") is not None else 0.0
+        sc_kwh = float(s_row["self_consumed_kwh"]) if s_row.get("self_consumed_kwh") is not None else float(m_sc_csv[m_idx])
         pv_exp = s_row.get("pv_export_kwh")
         if pv_exp is None:
-            pv_exp = max(0.0, float(m_kwh[m_idx]) - sc_kwh) if s_row else float(m_kwh[m_idx])
+            pv_exp = max(0.0, float(m_kwh[m_idx]) - sc_kwh) if s_row else float(m_exp_csv[m_idx])
+        grid_imp = s_row.get("grid_import_kwh") if s_row.get("grid_import_kwh") is not None else float(m_imp_csv[m_idx])
+        b_pk = (
+            p_row["baseline_peak_kw"] if p_row.get("baseline_peak_kw") is not None
+            else (s_row["baseline_peak_kw"] if s_row.get("baseline_peak_kw") is not None else float(m_bpk_csv[m_idx]))
+        )
+        a_pk = (
+            p_row["actual_peak_kw"] if p_row.get("actual_peak_kw") is not None
+            else (s_row["actual_peak_kw"] if s_row.get("actual_peak_kw") is not None else float(m_apk_csv[m_idx]))
+        )
         ws_month.cell(row=rr, column=4, value=round(sc_kwh, 2)).number_format = "#,##0.0"
         ws_month.cell(row=rr, column=5, value=round(float(pv_exp), 2)).number_format = "#,##0.0"
-        ws_month.cell(row=rr, column=6, value=round(float(s_row.get("grid_import_kwh") or 0.0), 2)).number_format = "#,##0.0"
-        ws_month.cell(row=rr, column=7, value=round(float(p_row.get("baseline_peak_kw") or 0.0), 2)).number_format = "#,##0.00"
-        ws_month.cell(row=rr, column=8, value=round(float(p_row.get("actual_peak_kw") or 0.0), 2)).number_format = "#,##0.00"
+        ws_month.cell(row=rr, column=6, value=round(float(grid_imp), 2)).number_format = "#,##0.0"
+        ws_month.cell(row=rr, column=7, value=round(float(b_pk), 2)).number_format = "#,##0.00"
+        ws_month.cell(row=rr, column=8, value=round(float(a_pk), 2)).number_format = "#,##0.00"
         ws_month.cell(row=rr, column=9, value=f"=G{rr}-H{rr}").number_format = "#,##0.00"
         for cc in range(1, 10):
             ws_month.cell(row=rr, column=cc).border = _CELL_BORDER
@@ -385,13 +484,15 @@ def generate_excel_workbook(
     # --- Sheet 4: Scenario_Compare ---
     ws_comp.append(t["sc_cols"])
     _style_header_row(ws_comp, 1, len(t["sc_cols"]))
-    ranking_rows = (econ_result or {}).get("ranking") or [
-        {"rank": i, "label": s["label"], "year1_energy_kwh": s["stats"]["annual_e_grid_kwh"], "capex_total": s.get("capex_total") or 0.0}
-        for i, s in enumerate(parsed_scenarios, start=1)
-    ]
+    ranking_rows = display_ranking if display_ranking is not None else (
+        (econ_result or {}).get("ranking") or [
+            {"rank": i, "label": s["label"], "year1_energy_kwh": s["stats"]["annual_e_grid_kwh"], "capex_total": s.get("capex_total") or 0.0}
+            for i, s in enumerate(parsed_scenarios, start=1)
+        ]
+    )
     for idx_c, row in enumerate(ranking_rows, start=2):
         ws_comp.cell(row=idx_c, column=1, value=row.get("rank", idx_c - 1))
-        ws_comp.cell(row=idx_c, column=2, value=row["label"]).font = _FONT_BOLD
+        _set_text(ws_comp.cell(row=idx_c, column=2), row["label"]).font = _FONT_BOLD
         ws_comp.cell(row=idx_c, column=3, value=round(float(row.get("year1_energy_kwh") or 0.0), 2)).number_format = "#,##0.0"
         ws_comp.cell(row=idx_c, column=4, value=round(float(row.get("capex_total") or 0.0), 2)).number_format = "#,##0.00"
         ws_comp.cell(row=idx_c, column=5, value=row.get("lcoe")).number_format = "0.0000"
@@ -413,8 +514,8 @@ def generate_excel_workbook(
             acct = c.get("accounting_breakdown") or {}
             pv_only = acct.get("pvsyst_native_pv_only") or {}
             delta = acct.get("extended_grid_charge_delta") or {}
-            ws_comp.cell(row=rr, column=1, value=c.get("label"))
-            ws_comp.cell(row=rr, column=2, value=c.get("strategy"))
+            _set_text(ws_comp.cell(row=rr, column=1), c.get("label"))
+            _set_text(ws_comp.cell(row=rr, column=2), c.get("strategy"))
             ws_comp.cell(row=rr, column=3, value=c.get("bess_kwh"))
             ws_comp.cell(row=rr, column=4, value=c.get("pcs_kw"))
             ws_comp.cell(row=rr, column=5, value=pv_only.get("year1_gross_benefit", c.get("year1_gross_benefit"))).number_format = "#,##0.00"
@@ -426,23 +527,28 @@ def generate_excel_workbook(
                 ws_comp.cell(row=rr, column=cc).border = _CELL_BORDER
     ws_comp.freeze_panes = "A2"
 
-    # --- Sheet 5: Sensitivity ---
+    # --- Sheet 5: Sensitivity (internally consistent export-time snapshot) ---
     ws_sens.append(t["sens_cols"])
     _style_header_row(ws_sens, 1, len(t["sens_cols"]))
     sens_obj = (prim_econ or {}).get("sensitivity") or {}
     sens_factors = sens_obj.get("factors") or []
     var_pct = float(sens_obj.get("variation_pct") or 15.0)
+    sens_base_npv = float((sens_obj.get("base") or {}).get("npv") if isinstance(sens_obj.get("base"), dict) and (sens_obj.get("base") or {}).get("npv") is not None else (prim_fin.get("npv") or 0.0))
     for idx_s, f_row in enumerate(sens_factors, start=2):
-        ws_sens.cell(row=idx_s, column=1, value=t["factors"].get(f_row["factor"], f_row["factor"])).font = _FONT_BOLD
+        _set_text(ws_sens.cell(row=idx_s, column=1), t["factors"].get(f_row["factor"], f_row["factor"])).font = _FONT_BOLD
         ws_sens.cell(row=idx_s, column=2, value=f"+/- {var_pct:g}%")
         ws_sens.cell(row=idx_s, column=3, value=float(f_row["low"]["npv"])).number_format = "#,##0.00"
-        ws_sens.cell(row=idx_s, column=4, value=f"={t['sheets'][1]}!$B$3").number_format = "#,##0.00"
+        ws_sens.cell(row=idx_s, column=4, value=sens_base_npv).number_format = "#,##0.00"
         ws_sens.cell(row=idx_s, column=5, value=float(f_row["high"]["npv"])).number_format = "#,##0.00"
         ws_sens.cell(row=idx_s, column=6, value=f"=C{idx_s}-D{idx_s}").number_format = "#,##0.00"
         ws_sens.cell(row=idx_s, column=7, value=f"=E{idx_s}-D{idx_s}").number_format = "#,##0.00"
         ws_sens.cell(row=idx_s, column=8, value=f"=ABS(E{idx_s}-C{idx_s})").number_format = "#,##0.00"
         for cc in range(1, 9):
             ws_sens.cell(row=idx_s, column=cc).border = _CELL_BORDER
+    if sens_factors:
+        _set_text(ws_sens.cell(row=len(sens_factors) + 3, column=1), t["sens_snapshot_note"]).font = Font(
+            name="Calibri", size=9, italic=True, color="64748B"
+        )
     ws_sens.freeze_panes = "A2"
 
     for ws in (ws_assump, ws_cf, ws_month, ws_comp, ws_sens):
@@ -456,3 +562,63 @@ def generate_excel_workbook(
         "excel_bytes": output_path.stat().st_size,
         "excel_sheets": list(t["sheets"]),
     }
+
+
+def publish_staged_report_files(
+    *,
+    html_doc: str,
+    html_path: Path,
+    excel_path: Path | None,
+    overwrite: bool,
+    excel_kwargs: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Stage HTML (+ optional Excel) into temp files and publish atomically with rollback."""
+    html_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_html: Path | None = None
+    tmp_xlsx: Path | None = None
+    committed: list[Path] = []
+    excel_meta: dict[str, Any] = {}
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=html_path.parent,
+            prefix=f".{html_path.stem}.", suffix=".html.tmp", delete=False,
+        ) as fh:
+            fh.write(html_doc)
+            tmp_html = Path(fh.name)
+        if excel_path is not None:
+            excel_path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                dir=excel_path.parent, prefix=f".{excel_path.stem}.", suffix=".xlsx.tmp", delete=False,
+            ) as fx:
+                tmp_xlsx = Path(fx.name)
+            excel_meta = generate_excel_workbook(output_path=tmp_xlsx, **(excel_kwargs or {}))
+        pairs = [(tmp_html, html_path)]
+        if tmp_xlsx is not None and excel_path is not None:
+            pairs.append((tmp_xlsx, excel_path))
+        for src, dst in pairs:
+            if overwrite:
+                os.replace(src, dst)
+            else:
+                try:
+                    os.link(src, dst)
+                    src.unlink(missing_ok=True)
+                except OSError as exc:
+                    if isinstance(exc, FileExistsError) or dst.exists():
+                        raise FileExistsError(f"Output already exists: {dst.name}") from exc
+                    os.replace(src, dst)
+            committed.append(dst)
+    except BaseException:
+        if not overwrite:
+            for dst in committed:
+                dst.unlink(missing_ok=True)
+        raise
+    finally:
+        if tmp_html is not None:
+            tmp_html.unlink(missing_ok=True)
+        if tmp_xlsx is not None:
+            tmp_xlsx.unlink(missing_ok=True)
+    if excel_path is not None and excel_meta:
+        excel_meta["excel_report_path"] = str(excel_path)
+        excel_meta["excel_report_name"] = excel_path.name
+        excel_meta["excel_bytes"] = excel_path.stat().st_size
+    return excel_meta

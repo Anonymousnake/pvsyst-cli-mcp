@@ -19,7 +19,7 @@ from pvsyst_auto.weather.preparation import prepare_weather
 from pvsyst_auto.workflows._types import DesignSelectorResult
 from pvsyst_auto.workflows.design import REMOTE_WEATHER_MODES, simulate_design
 from pvsyst_auto.workflows.design_selector_roof import (
-    DEFAULT_ROOF_ARCH_COSTS, build_roof_candidate, default_roof_presets,
+    DEFAULT_ROOF_ARCH_COSTS, build_roof_candidate, classify_roof_rejection, default_roof_presets,
     execute_roof_candidate, is_roof_architecture, preflight_roof_candidate,
 )
 from pvsyst_auto.workflows.report import generate_report
@@ -569,9 +569,16 @@ def compare_design_options(
             cost_cfg = arch_costs[arch]
             if is_roof_architecture(arch):
                 try:
-                    surviving.append(build_roof_candidate(preset, idx_c=idx_c, prefix=prefix, year=year, site_spec=spec["site"], site_ctx=site_ctx, store=store, pan_name=pan_name, ond_name=ond_name, pan_mw=pan_mw, pan_ml=pan_ml, pan_w=pan_w, ond_ac_kw=ond_ac_kw, cost_cfg=cost_cfg, grid_ac_limit=grid_ac_limit, max_budget=max_budget, overflow_policy=overflow_policy, auto_cfg=auto_cfg, report_language=spec.get("report_language", "en")))
+                    surviving.append(build_roof_candidate(
+                        preset, idx_c=idx_c, prefix=prefix, year=year, site_spec=spec["site"], site_ctx=site_ctx, store=store,
+                        pan_name=pan_name, ond_name=ond_name, pan_mw=pan_mw, pan_ml=pan_ml, pan_w=pan_w, ond_ac_kw=ond_ac_kw,
+                        cost_cfg=cost_cfg, grid_ac_limit=grid_ac_limit, max_budget=max_budget, overflow_policy=overflow_policy,
+                        auto_cfg=auto_cfg, report_language=spec.get("report_language", "en"), losses_cfg=spec.get("losses"),
+                        transformers_cfg=spec.get("transformers"), bifacial_cfg=spec.get("bifacial"), weather_mode=spec["weather"].get("mode", "existing"),
+                    ))
                 except ValueError as exc:
-                    rejected.append({"label": label, "architecture": arch, "code": "INSUFFICIENT_SITE_AREA", "reason": str(exc)})
+                    rej_code, rej_reason = classify_roof_rejection(str(exc))
+                    rejected.append({"label": label, "architecture": arch, "code": rej_code, "reason": rej_reason})
                 continue
             try:
                 pack = _pack_candidate(preset, site_ctx=site_ctx, pan_mw=pan_mw, pan_ml=pan_ml)
@@ -862,15 +869,12 @@ def compare_design_options(
             if rep_scenarios:
                 try:
                     report_res = generate_report(
-                        workspace=store.workspace, store=store,
-                        output_name=out_name,
+                        workspace=store.workspace, store=store, output_name=out_name,
                         title=rep.get("title") or f"Greenfield Architecture Comparison ({prefix})",
                         scenarios=rep_scenarios, financial=spec["financial"], tariff=spec["tariff"],
                         language=rep.get("language", spec.get("report_language", "en")),
-                        plotlyjs=rep.get("plotlyjs", "cdn"),
-                        rank_by=rank_by,
-                        overwrite=bool(rep.get("overwrite", False)),
-                        dry_run=False,
+                        plotlyjs=rep.get("plotlyjs", "cdn"), rank_by=rank_by,
+                        overwrite=bool(rep.get("overwrite", False)), dry_run=False,
                         excel_output_name=rep.get("excel_output_name"),
                     )
                 except (ValueError, FileExistsError, FileNotFoundError, OSError, KeyError, TypeError) as rep_exc:
@@ -880,14 +884,9 @@ def compare_design_options(
 
         needs_rev = report_failed or any(row["sim_status"] == "needs_review" for row in table_rows)
         result.update(
-            status="needs_review" if needs_rev else "completed",
-            rank_by=rank_by,
-            currency=econ.get("currency"),
-            recommended_design=best,
-            comparison_table=table_rows,
-            economics_summary=econ,
-            report=report_res,
-            rejected_candidates=rejected,
+            status="needs_review" if needs_rev else "completed", rank_by=rank_by,
+            currency=econ.get("currency"), recommended_design=best, comparison_table=table_rows,
+            economics_summary=econ, report=report_res, rejected_candidates=rejected,
         )
         return result
     except (ValueError, FileNotFoundError, FileExistsError, OSError, KeyError, TypeError) as exc:
