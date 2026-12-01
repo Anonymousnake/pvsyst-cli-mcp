@@ -851,7 +851,8 @@ def provider_payload(year, *, offset=OFFSET, null_labels=(), timezone="GMT", utc
     return {"latitude": 40.0, "longitude": 116.5, "elevation": 47.0, "timezone": timezone, "utc_offset_seconds": utc_offset,
         "hourly_units": {"time": "iso8601", "shortwave_radiation": ghi_unit, "diffuse_radiation": ghi_unit, "temperature_2m": tam_unit},
         "hourly": {"time": [stamp.isoformat() for stamp in labels], "shortwave_radiation": ghi, "diffuse_radiation": dhi, "temperature_2m": tamb},}
-def csv_rows(year, *, offset=OFFSET, drop=None, tam_offset=0.0, negative_at=None):
+@lru_cache(maxsize=32)
+def _csv_rows_cached(year, offset, drop, tam_offset, negative_at):
     hours = year_hours(year)
     utc_start = datetime(year, 1, 1) - timedelta(hours=offset)
     utc_end = utc_start + timedelta(hours=hours)
@@ -868,7 +869,9 @@ def csv_rows(year, *, offset=OFFSET, drop=None, tam_offset=0.0, negative_at=None
         value = ghi[index[radiation]]
         if negative_at is not None and position == negative_at: value = -3.0
         rows.append((local, value, dhi[index[radiation]], mean))
-    return rows
+    return tuple(rows)
+def csv_rows(year, *, offset=OFFSET, drop=None, tam_offset=0.0, negative_at=None):
+    return list(_csv_rows_cached(year, offset, drop, tam_offset, negative_at))
 def _text(value):
     if isinstance(value, str): return value
     return str(int(value)) if float(value) == int(value) else f"{value:.6f}".rstrip("0").rstrip(".")

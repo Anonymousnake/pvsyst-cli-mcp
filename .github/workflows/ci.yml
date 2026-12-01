@@ -36,11 +36,11 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         run: python -c "import importlib.metadata, os; assert os.environ['GITHUB_REF_NAME'] == 'v' + importlib.metadata.version('pvsyst-cli-mcp'), 'Tag and package version differ'"
       - name: Integration tests (zero skips)
-        run: python scripts/ci_checks.py --report dist/ci-report.json
-      - name: Unit tests
+        run: python scripts/ci_checks.py --workers auto --report dist/ci-report.json
+      - name: Unit tests (deduplicated from CI checks)
         env:
           PVSYST_TEST_INSTALLED: '1'
-        run: python scripts/run_tests.py --suite unit -v
+        run: python scripts/run_tests.py --suite unit --exclude-ci-checks --workers auto --timings 10
       - uses: actions/upload-artifact@v7
         if: always()
         with:

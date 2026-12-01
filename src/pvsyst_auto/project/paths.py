@@ -60,10 +60,14 @@ def workspace_file(workspace: Path, folder: str, filename: str, extension: str) 
 
 
 def project_root(workspace: Path) -> Path:
-    root = workspace / "Projects"
-    if root.is_symlink() or root.resolve().parent != workspace.resolve():
+    ws = workspace.resolve()
+    root = ws / "Projects"
+    if root.is_symlink():
         raise ValueError("Projects directory resolves outside workspace")
-    return root.resolve()
+    resolved = root.resolve()
+    if resolved.parent != ws:
+        raise ValueError("Projects directory resolves outside workspace")
+    return resolved
 
 
 def project_path(workspace: Path, project: str, variant: str | None = None) -> Path:

@@ -1,7 +1,7 @@
 """Unit tests for PR 1: 3D ground partition-based electrical shading."""
 from __future__ import annotations
 
-import asyncio
+import functools
 import re
 import tempfile
 import unittest
@@ -11,7 +11,6 @@ from unittest.mock import patch
 
 from pydantic import ValidationError
 
-from pvsyst_auto.api.context import TOOL_GROUPS, create_mcp_server
 from pvsyst_auto.api.schemas import (
     ElectricalShadingSpec,
     GroundLayoutRequest,
@@ -64,6 +63,43 @@ FULL_CELL_PAN = UTILITY_PAN.replace(
 )
 
 
+@functools.lru_cache(maxsize=32)
+def _partition_annual_csv_body(
+    year: int,
+    nominal_dc_kw: float,
+    bifacial: bool,
+    shd_elec: bool,
+    shd_elec_kw: float,
+) -> str:
+    headers = ["date", "GlobInc", "GlobEff", "EArray", "E_Grid", "PR", "IL_Pmax", "GlobShd"]
+    units = ["", "W/m\u00b2", "W/m\u00b2", "kW", "kW", "ratio", "kW", "W/m\u00b2"]
+    if bifacial:
+        headers.extend(["GlobGnd", "DiffGnd", "GlobBak", "BeamBak", "DifSBak", "BmSFBak", "MismBak", "PRBifi"])
+        units.extend(["W/m\u00b2", "W/m\u00b2", "W/m\u00b2", "W/m\u00b2", "W/m\u00b2", "ratio", "kW", "ratio"])
+    if shd_elec:
+        headers.append("ShdElec")
+        units.append("kW")
+    lines = [";".join(headers), ";".join(units)]
+    cur = datetime(year, 1, 1)
+    end = datetime(year + 1, 1, 1)
+    pr_val = 0.88 if bifacial else 0.84
+    day_egrid = (500.0 * 0.001) * nominal_dc_kw * pr_val
+    day_earr = day_egrid * 1.02
+    day_tail = f"500.00;480.00;{day_earr:.3f};{day_egrid:.3f};{pr_val:.4f};0.000;490.00"
+    night_tail = "0.00;0.00;0.000;0.000;;0.000;0.00"
+    if bifacial:
+        day_tail += ";400.00;150.00;50.00;20.00;30.00;0.800;0.100;0.8200"
+        night_tail += ";0.00;0.00;0.00;0.00;0.00;0.000;0.000;"
+    if shd_elec:
+        day_tail += f";{shd_elec_kw:.3f}"
+        night_tail += ";0.000"
+    while cur < end:
+        stamp = cur.strftime("%d/%m/%y %H:%M")
+        lines.append(f"{stamp};{day_tail if 8 <= cur.hour <= 16 else night_tail}")
+        cur += timedelta(hours=1)
+    return "\r\n".join(lines) + "\r\n"
+
+
 def _write_partition_annual_csv(
     csv_path: Path,
     *,
@@ -77,46 +113,15 @@ def _write_partition_annual_csv(
     shd_elec: bool = False,
     shd_elec_kw: float = 2.5,
 ) -> None:
-    headers = ["date", "GlobInc", "GlobEff", "EArray", "E_Grid", "PR", "IL_Pmax", "GlobShd"]
-    units = ["", "W/m\u00b2", "W/m\u00b2", "kW", "kW", "ratio", "kW", "W/m\u00b2"]
-    if bifacial:
-        headers.extend(["GlobGnd", "DiffGnd", "GlobBak", "BeamBak", "DifSBak", "BmSFBak", "MismBak", "PRBifi"])
-        units.extend(["W/m\u00b2", "W/m\u00b2", "W/m\u00b2", "W/m\u00b2", "W/m\u00b2", "ratio", "kW", "ratio"])
-    if shd_elec:
-        headers.append("ShdElec")
-        units.append("kW")
-    lines = [
+    prefix = "\r\n".join([
         f"Project;{project}",
         f"Simulation variant;{Path(project).stem}.{variant}",
         f"Geographical Site;{site}",
         f"Weather data;{met}",
         "",
-        ";".join(headers),
-        ";".join(units),
-    ]
-    cur = datetime(year, 1, 1)
-    end = datetime(year + 1, 1, 1)
-    pr_val = 0.88 if bifacial else 0.84
-    while cur < end:
-        stamp = cur.strftime("%d/%m/%y %H:%M")
-        if 8 <= cur.hour <= 16:
-            gi, ge = 500.0, 480.0
-            egrid = (gi * 0.001) * nominal_dc_kw * pr_val
-            earr = egrid * 1.02
-            row = [stamp, f"{gi:.2f}", f"{ge:.2f}", f"{earr:.3f}", f"{egrid:.3f}", f"{pr_val:.4f}", "0.000", "490.00"]
-            if bifacial:
-                row.extend(["400.00", "150.00", "50.00", "20.00", "30.00", "0.800", "0.100", "0.8200"])
-            if shd_elec:
-                row.append(f"{shd_elec_kw:.3f}")
-        else:
-            row = [stamp, "0.00", "0.00", "0.000", "0.000", "", "0.000", "0.00"]
-            if bifacial:
-                row.extend(["0.00", "0.00", "0.00", "0.00", "0.00", "0.000", "0.000", ""])
-            if shd_elec:
-                row.append("0.000")
-        lines.append(";".join(row))
-        cur += timedelta(hours=1)
-    csv_path.write_bytes(("\ufeff" + "\r\n".join(lines) + "\r\n").encode("utf-8"))
+    ]) + "\r\n"
+    body = _partition_annual_csv_body(year, nominal_dc_kw, bifacial, shd_elec, shd_elec_kw)
+    csv_path.write_bytes(("\ufeff" + prefix + body).encode("utf-8"))
 
 
 class _PartitionFakeCLI(FakeCliBase):
@@ -715,24 +720,6 @@ class GroundPartitionShadingTests(unittest.TestCase):
             mva_res = simulate_design(cli_mva, self.store, spec=_spec("MvaSim.PRJ", "partition"), dry_run=False)
             self.assertEqual(mva_res["status"], "failed", mva_res)
             self.assertIn("Unsupported ShdElec unit", str(mva_res))
-
-    def test_repo_guards_line_count_and_mcp_tool_budget(self) -> None:
-        root = Path(__file__).resolve().parents[3]
-        for py in (root / "src" / "pvsyst_auto").rglob("*.py"):
-            n_lines = len(py.read_text(encoding="utf-8").splitlines())
-            self.assertLessEqual(n_lines, 900, f"{py} has {n_lines} lines (> 900)")
-
-        async def _counts() -> dict[str | None, int]:
-            out: dict[str | None, int] = {}
-            for grp in (None, "all", "admin", "expert"):
-                tools = await create_mcp_server(tool_groups=grp).list_tools()
-                out[grp] = len(tools)
-            return out
-
-        counts = asyncio.run(_counts())
-        self.assertEqual(counts, {None: 39, "all": 76, "admin": 4, "expert": 33})
-        self.assertEqual(len(TOOL_GROUPS["Admin & Diagnostics"]), 4)
-        self.assertEqual(len(TOOL_GROUPS["Expert & Low-Level"]), 33)
 
 
 if __name__ == "__main__":

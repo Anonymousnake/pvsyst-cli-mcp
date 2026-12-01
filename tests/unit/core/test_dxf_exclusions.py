@@ -1,13 +1,11 @@
 """Unit tests for PR 3: 2D exclusion zones, DXF BLOCKS/INSERT & curves, and 3-scope layout carving."""
 from __future__ import annotations
 
-import asyncio
 import math
 import tempfile
 import unittest
 from pathlib import Path
 
-from pvsyst_auto.api.context import create_mcp_server
 from pvsyst_auto.api.schemas import GroundLayoutRequest, SingleDesignRequest
 from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.project.variants import VariantStore
@@ -728,14 +726,6 @@ class ValidationSchemaAndBudgetTests(unittest.TestCase):
         # Verify strict schema accepts GroundLayoutRequest with exclusion_zones
         gl_model = GroundLayoutRequest(site_polygon=[[0, 0], [20, 0], [20, 20], [0, 20]], exclusion_zones=ex)
         self.assertEqual(gl_model.exclusion_zones, ex)
-
-        # Tool budget & max .py line count
-        async def _counts() -> dict[str | None, int]:
-            return {grp: len(await create_mcp_server(tool_groups=grp).list_tools()) for grp in (None, "all", "admin", "expert")}
-        self.assertEqual(asyncio.run(_counts()), {None: 39, "all": 76, "admin": 4, "expert": 33})
-        root = Path(__file__).resolve().parents[3]
-        for py in (root / "src" / "pvsyst_auto").rglob("*.py"):
-            self.assertLessEqual(len(py.read_text(encoding="utf-8").splitlines()), 900, f"{py} exceeds 900 lines")
 
 
 if __name__ == "__main__":
