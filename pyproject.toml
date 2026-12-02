@@ -35,6 +35,7 @@ geo = ["rasterio>=1.3"]
 
 [project.scripts]
 pvsyst-mcp = "pvsyst_auto.api.context:main"
+pvsyst-catalog = "pvsyst_auto.catalog.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/Anonymousnake/pvsyst-cli-mcp"

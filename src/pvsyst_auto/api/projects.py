@@ -544,10 +544,21 @@ def pvsyst_list_components(component_type: str, library: str = "workspace",
                            bifacial: StrictBool | None = None,
                            min_system_voltage_v: StrictNum | None = None,
                            min_mppt: StrictInt | None = None,
-                           manufacturer: StrictStr | None = None) -> dict:
-    """List PAN, OND, BTR, GEN or REV loose files in workspace or installed DataRO with
-    optional electrical filtering (power range, bifaciality, system voltage, MPPT count,
-    manufacturer) backed by an mtime-keyed metadata cache."""
+                           manufacturer: StrictStr | None = None,
+                           catalog_dir: StrictStr | None = None) -> dict:
+    """List PAN, OND, BTR, GEN or REV loose files in workspace, DataRO, or an independent
+    component catalog (library='catalog' or catalog_dir set) with optional electrical filtering."""
+    if library == "catalog" or catalog_dir is not None:
+        from pvsyst_auto.catalog.store import CatalogStore
+        rows = CatalogStore(catalog_dir).search(
+            component_type=component_type,
+            manufacturer=manufacturer,
+            query=query,
+            min_power_kw=(min_power_w / 1000.0) if min_power_w is not None else None,
+            max_power_kw=(max_power_w / 1000.0) if max_power_w is not None else None,
+        )
+        paged = rows[offset: offset + limit]
+        return {"library": "catalog", "catalog_dir": str(CatalogStore(catalog_dir).root), "total": len(rows), "items": paged}
     return components().list(
         component_type, library, query, offset, limit,
         min_power_w=min_power_w, max_power_w=max_power_w,
@@ -612,31 +623,65 @@ def pvsyst_build_sourced_component(
         template_name: StrictStr | None = None,
         chemistry: Literal["LFP", "NMC"] = "LFP",
         source_library: Literal["workspace", "builtin"] = "workspace", dry_run: StrictBool = True,
-        acknowledge_inherited_model: StrictBool = False) -> dict:
-    """Build a new user-defined PAN, OND, or Li-ion BTR from cited datasheet values: either derived
-    from a template (template_name set) or synthesized zero-template with single-diode / single- or
-    3-voltage Mode-1 OND / Li-ion LFP-NMC BTR derivation (template_name omitted). Requires
-    acknowledge_inherited_model=true when dry_run=false.
+        acknowledge_inherited_model: StrictBool = False,
+        strict_audit: StrictBool = False,
+        accepted_assumptions: list[StrictStr] | None = None,
+        catalog_dir: StrictStr | None = None) -> dict:
+    """Build a new user-defined PAN, OND, or Li-ion BTR from cited datasheet values (template-derived
+    or zero-template). Set strict_audit=true to enforce tiered missing-field questions, non-silent
+    Tier-3 assumption confirmation (accepted_assumptions), and cross-field physics error checks; set
+    catalog_dir to also persist into an independent component catalog.
 
-    Canonical declaration fields and allowed units (case-sensitive PVsyst keys):
-    - Common dimensions: Width (m|mm), Height (m|mm), Depth (m|mm), Weight (kg)
-    - PAN: PNom (W), ISC (A), Voc (V), Imp (A), Vmp (V), NCelS (count|cells), NCelP (count|strings),
-      NDiode (count), BifacialityFactor (ratio|%), VMaxIEC (V), VMaxUL (V),
-      MuISC (mA/degC|mA/C|A_per_degC|pct_per_degC), muVocSpec (mV/degC|mV/C|V_per_degC|pct_per_degC),
-      muPmpReq (pct_per_degC)
-    - OND: PNomConv (kW), PMaxOUT (kW), VMppMin (V), VMPPMax (V), VAbsMax (V), EfficMax (%),
-      EfficEuro (%), VOutConv (V), NbMPPT (count), NbInputs (count), IDCMax (A),
-      VNomEff1..3 (V), EfficMaxV1..3 (%), EfficEuroV1..3 (%)
-    - BTR: CapNomC10 (Ah), EnergyKWh (kWh), VNom (V), NCellSerie (count|cells),
-      NCellParall (count|strings), ResInterne (mOhm|Ohm), EfficI (ratio|%),
-      IMaxCharge (A), IMaxDischarge (A), CycleLife80DOD (count|cycles), SOHEOL (ratio|%), DureeVie20 (years|yr)."""
-    return build_sourced_component(
+    Canonical fields: Width/Height/Depth (m|mm), Weight (kg).
+    PAN: PNom (W), ISC/Imp (A), Voc/Vmp (V), NCelS/NCelP/NDiode (count), BifacialityFactor (ratio|%),
+    VMaxIEC/VMaxUL (V), MuISC (mA/degC|pct_per_degC), muVocSpec (mV/degC|pct_per_degC), muPmpReq (pct_per_degC).
+    OND: PNomConv/PMaxOUT (kW), VMppMin/VMPPMax/VAbsMax/VOutConv (V), EfficMax/EfficEuro (%),
+    NbMPPT/NbInputs (count), IDCMax (A), VNomEff1..3 (V), EfficMaxV1..3/EfficEuroV1..3 (%).
+    BTR: CapNomC10 (Ah), EnergyKWh (kWh), VNom (V), NCellSerie/NCellParall (count), ResInterne (mOhm|Ohm),
+    EfficI (ratio|%), IMaxCharge/IMaxDischarge (A), CycleLife80DOD (cycles), SOHEOL (ratio|%), DureeVie20 (yr)."""
+    src_dump = {key: entry.model_dump(exclude_none=True) for key, entry in sources.items()}
+    decl_dump = [entry.model_dump(exclude_none=True) for entry in declarations]
+    physics_audit = None
+    if template_name is None:
+        from pvsyst_auto.catalog.pipeline import audit_datasheet, build_catalog_component
+        from pvsyst_auto.catalog.specs import normalize_datasheet_fields
+        from pvsyst_auto.catalog.validator import validate_datasheet_physics
+        raw_fields = {d["field"]: d["value"] for d in decl_dump if "field" in d and "value" in d}
+        raw_units = {d["field"]: d["unit"] for d in decl_dump if "field" in d and d.get("unit")}
+        if component_type == "BTR":
+            raw_fields.setdefault("chemistry", chemistry)
+        cat_req = {
+            "component_type": component_type,
+            "manufacturer": manufacturer,
+            "model": model,
+            "native_filename": new_name,
+            "sources": src_dump,
+            "fields": raw_fields,
+            "units": raw_units,
+            "accepted_assumptions": accepted_assumptions,
+        }
+        if strict_audit:
+            audit_res = audit_datasheet(cat_req)
+            if audit_res["status"] != "ready":
+                return {**audit_res, "dry_run": dry_run, "component_created": False}
+            physics_audit = audit_res
+        else:
+            norm_vals, _, _ = normalize_datasheet_fields(component_type, raw_fields, raw_units)
+            physics_audit = validate_datasheet_physics(component_type, norm_vals)
+
+    res = build_sourced_component(
         components(), component_type=component_type, template_name=template_name, new_name=new_name,
-        manufacturer=manufacturer, model=model,
-        sources={key: entry.model_dump(exclude_none=True) for key, entry in sources.items()},
-        declarations=[entry.model_dump(exclude_none=True) for entry in declarations],
+        manufacturer=manufacturer, model=model, sources=src_dump, declarations=decl_dump,
         chemistry=chemistry, source_library=source_library, dry_run=dry_run,
         acknowledge_inherited_model=acknowledge_inherited_model)
+    if physics_audit is not None:
+        res["physics_audit"] = physics_audit
+    if catalog_dir is not None and template_name is None and res.get("status") != "blocked":
+        from pvsyst_auto.catalog.pipeline import build_catalog_component
+        res["catalog_result"] = build_catalog_component(
+            cat_req, catalog_dir=catalog_dir, dry_run=dry_run,
+        )
+    return res
 
 
 @categorized_tool()
