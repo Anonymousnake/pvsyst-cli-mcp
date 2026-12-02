@@ -770,68 +770,30 @@ def result_units(path: str | os.PathLike, *, strict: bool = False) -> dict[str, 
     raise ValueError("Missing SFI result header")
 
 
-_SFI_TIMESTAMP = re.compile(r"[0-9]{2}/[0-9]{2}/[0-9]{2} [0-9]{2}:[0-9]{2}")
+from ._csv_cache import (
+    _SFI_TIMESTAMP,
+    _iter_result_cells_stream,
+    _result_number,
+    _result_timestamp,
+    _rows_from_cells,
+    cached_iter_result_csv,
+)
 
-
-def _result_timestamp(value, _match=_SFI_TIMESTAMP.fullmatch):
-    if _match(value):
-        yy = int(value[6:8])
-        return datetime((1900 if yy >= 69 else 2000) + yy, int(value[3:5]), int(value[:2]), int(value[9:11]), int(value[12:14]))
-    return datetime.strptime(value, "%d/%m/%y %H:%M")
 
 def _iter_result_cells(path, *, strict=False):
     """Validate every timestamp and row shape before projecting numeric cells."""
     with open(path, "r", encoding=_csv_encoding(path), errors="replace", newline="") as stream:
-        for line in stream:
-            if re.match(r"^\s*date[;,]", line, re.IGNORECASE):
-                separator = line.lstrip()[4]
-                headers = [h.strip() for h in next(csv.reader([line], delimiter=separator))]
-                next(stream, None)
-                break
-        else:
-            raise ValueError("Missing SFI result header (date; or date,)")
-        n_headers = len(headers)
-        if n_headers < 2:
-            raise ValueError("SFI result has no numeric columns")
-        seen = False
-        for parts in csv.reader(stream, delimiter=separator):
-            if not parts:
-                continue
-            first = parts[0].strip()
-            if not first and not any(part.strip() for part in parts):
-                continue
-            try:
-                stamp = _result_timestamp(first)
-            except ValueError:
-                if strict:
-                    raise ValueError("Invalid timestamp or unexpected row after SFI header") from None
-                continue
-            if strict and len(parts) > n_headers:
-                raise ValueError("Result row contains more values than its header")
-            if len(parts) < n_headers:
-                parts.extend([""] * (n_headers - len(parts)))
-            seen = True
-            yield headers, stamp, parts[1:n_headers]
-    if not seen:
-        raise ValueError("Result CSV contains no simulation rows")
+        yield from _iter_result_cells_stream(stream, strict=strict)
 
-def _result_number(value):
-    try:
-        return float(value) if value else math.nan
-    except ValueError:
-        return math.nan
 
 def iter_result_csv(path: str | os.PathLike, *, strict: bool = False) -> Iterator[tuple[list[str], list]]:
     """Yield complete numeric SFI rows without loading the full file."""
-    from ._csv_cache import cached_iter_result_csv
-    def _stream():
-        _float, _nan = float, math.nan
-        for headers, stamp, values in _iter_result_cells(path, strict=strict):
-            try:
-                yield headers, [stamp] + [_float(v) if v else _nan for v in values]
-            except ValueError:
-                yield headers, [stamp] + [_result_number(v) for v in values]
-    return cached_iter_result_csv(path, strict=strict, stream_factory=_stream)
+    return cached_iter_result_csv(
+        path,
+        strict=strict,
+        stream_from_text=lambda s: _rows_from_cells(_iter_result_cells_stream(s, strict=strict)),
+        stream_from_path=lambda: _rows_from_cells(_iter_result_cells(path, strict=strict)),
+    )
 
 
 def _validate_result_columns(headers: list[str], columns) -> None:

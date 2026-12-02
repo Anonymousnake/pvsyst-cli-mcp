@@ -10,6 +10,7 @@ import queue
 import subprocess
 import sys
 import sysconfig
+import tempfile
 import threading
 import time
 import traceback
@@ -55,9 +56,27 @@ def _parse_workers(raw: str, suite_count: int) -> int:
     return min(n, max(1, suite_count))
 
 
+_ORIG_FSYNC = os.fsync
+DEFAULT_REQUEST_TIMEOUT_SEC = 300.0
+_STDERR_TAIL_BYTES = 4096
+
+
+def _read_stderr_tail(err_path: Path) -> str:
+    try:
+        with err_path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - _STDERR_TAIL_BYTES))
+            data = fh.read(_STDERR_TAIL_BYTES)
+        text = data.decode("utf-8", errors="replace").strip()
+        return f"\nWorker stderr tail:\n{text}" if text else ""
+    except OSError:
+        return ""
+
+
 def _exec_suite(suite_name: str, real_fsync: bool) -> dict:
-    if not real_fsync:
-        os.fsync = lambda _fd: None  # type: ignore[assignment]
+    prev_fsync = os.fsync
+    os.fsync = _ORIG_FSYNC if real_fsync else (lambda _fd: None)  # type: ignore[assignment]
     repo_root = str(Path(__file__).resolve().parents[1])
     if repo_root not in sys.path:
         sys.path.insert(0, repo_root)
@@ -72,6 +91,7 @@ def _exec_suite(suite_name: str, real_fsync: bool) -> dict:
             "tests_run": res.testsRun,
             "failures": [(t.id(), tb) for t, tb in res.failures],
             "errors": [(t.id(), tb) for t, tb in res.errors],
+            "unexpected_successes": [t.id() for t in res.unexpectedSuccesses],
             "skipped": [(t.id(), reason) for t, reason in res.skipped],
         }
     except BaseException:
@@ -81,20 +101,31 @@ def _exec_suite(suite_name: str, real_fsync: bool) -> dict:
             "tests_run": 0,
             "failures": [],
             "errors": [(suite_name, traceback.format_exc())],
+            "unexpected_successes": [],
             "skipped": [],
         }
+    finally:
+        os.fsync = prev_fsync
 
 
 def _run_worker_loop(real_fsync: bool) -> int:
     sys.stdout.flush()
-    proto_fd = os.dup(1)
-    devnull_fd = os.open(os.devnull, os.O_WRONLY)
-    os.dup2(devnull_fd, 1)
-    os.close(devnull_fd)
-    protocol_out = os.fdopen(proto_fd, "w", encoding="utf-8")
+    proto_in_fd = os.dup(0)
+    proto_out_fd = os.dup(1)
+    devnull_r = os.open(os.devnull, os.O_RDONLY)
+    devnull_w = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull_r, 0)
+    os.dup2(devnull_w, 1)
+    os.close(devnull_r)
+    os.close(devnull_w)
+    protocol_in = os.fdopen(proto_in_fd, "rb", buffering=0)
+    protocol_out = os.fdopen(proto_out_fd, "w", encoding="utf-8")
     try:
-        for raw in sys.stdin:
-            line = raw.strip()
+        while True:
+            raw_b = protocol_in.readline()
+            if not raw_b:
+                break
+            line = raw_b.decode("utf-8").strip()
             if not line:
                 continue
             req = json.loads(line)
@@ -102,7 +133,11 @@ def _run_worker_loop(real_fsync: bool) -> int:
             protocol_out.write(json.dumps(payload, ensure_ascii=True) + "\n")
             protocol_out.flush()
     finally:
-        protocol_out.close()
+        for stream in (protocol_in, protocol_out):
+            try:
+                stream.close()
+            except OSError:
+                pass
     return 0
 
 
@@ -176,80 +211,149 @@ def main(argv: list[str] | None = None) -> int:
             base_cmd.append("--real-fsync")
         worker_env = os.environ.copy()
 
-        def _worker_thread() -> list[dict]:
-            local_rows: list[dict] = []
-            proc = subprocess.Popen(
-                base_cmd,
-                cwd=str(repo_root),
-                env=worker_env,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                encoding="utf-8",
-            )
-            assert proc.stdin is not None and proc.stdout is not None
-            try:
-                while True:
+        with tempfile.TemporaryDirectory(prefix="pvsyst_ci_stderr_") as err_dir:
+            err_root = Path(err_dir)
+
+            def _worker_thread(worker_idx: int) -> list[dict]:
+                local_rows: list[dict] = []
+                err_path = err_root / f"ci_worker_{worker_idx:02d}.stderr.log"
+                err_fh = err_path.open("wb")
+                proc = subprocess.Popen(
+                    base_cmd,
+                    cwd=str(repo_root),
+                    env=worker_env,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=err_fh,
+                    text=True,
+                    encoding="utf-8",
+                )
+                assert proc.stdin is not None and proc.stdout is not None
+                protocol_failed = False
+                try:
+                    while True:
+                        try:
+                            suite_name = task_q.get_nowait()
+                        except queue.Empty:
+                            break
+                        timed_out = threading.Event()
+
+                        def _on_timeout() -> None:
+                            timed_out.set()
+                            try:
+                                proc.kill()
+                            except OSError:
+                                pass
+
+                        timer = threading.Timer(DEFAULT_REQUEST_TIMEOUT_SEC, _on_timeout)
+                        timer.daemon = True
+                        timer.start()
+                        try:
+                            proc.stdin.write(json.dumps({"suite": suite_name, "real_fsync": args.real_fsync}) + "\n")
+                            proc.stdin.flush()
+                            resp_line = proc.stdout.readline()
+                            timer.cancel()
+                            if timed_out.is_set():
+                                raise TimeoutError(f"CI worker timed out after {DEFAULT_REQUEST_TIMEOUT_SEC:g}s")
+                            if not resp_line:
+                                raise RuntimeError(f"Worker exited unexpectedly (code={proc.poll()})")
+                            row = json.loads(resp_line)
+                        except BaseException as exc:
+                            timer.cancel()
+                            protocol_failed = True
+                            err_fh.flush()
+                            tail = _read_stderr_tail(err_path)
+                            row = {
+                                "suite": suite_name,
+                                "elapsed": 0.0,
+                                "tests_run": 0,
+                                "failures": [],
+                                "errors": [(suite_name, f"Worker protocol error: {exc}\n{traceback.format_exc()}{tail}")],
+                                "unexpected_successes": [],
+                                "skipped": [],
+                            }
+                            local_rows.append(row)
+                            break
+                        local_rows.append(row)
+                        status = (
+                            "OK"
+                            if not row["failures"]
+                            and not row["errors"]
+                            and not row.get("unexpected_successes")
+                            and not row["skipped"]
+                            else "FAIL"
+                        )
+                        with print_lock:
+                            print(
+                                f"[{status}] {row['elapsed']:5.2f}s  ({row['tests_run']:2d} tests)  {row['suite']}",
+                                flush=True,
+                            )
+                finally:
+                    for stream in (proc.stdin, proc.stdout):
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+                    shutdown_timed_out = False
                     try:
-                        suite_name = task_q.get_nowait()
-                    except queue.Empty:
-                        break
+                        rc = proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        shutdown_timed_out = True
+                        proc.kill()
+                        rc = proc.wait()
                     try:
-                        proc.stdin.write(json.dumps({"suite": suite_name, "real_fsync": args.real_fsync}) + "\n")
-                        proc.stdin.flush()
-                        resp_line = proc.stdout.readline()
-                        if not resp_line:
-                            raise RuntimeError(f"Worker exited unexpectedly (code={proc.poll()})")
-                        row = json.loads(resp_line)
-                    except BaseException as exc:
-                        row = {
-                            "suite": suite_name,
+                        err_fh.close()
+                    except OSError:
+                        pass
+                    if not protocol_failed and (shutdown_timed_out or rc != 0):
+                        tail = _read_stderr_tail(err_path)
+                        msg = (
+                            f"CI worker #{worker_idx} shut down abnormally "
+                            f"(returncode={rc}, shutdown_timeout={shutdown_timed_out}){tail}"
+                        )
+                        local_rows.append({
+                            "suite": f"<ci-worker-{worker_idx}>",
                             "elapsed": 0.0,
                             "tests_run": 0,
                             "failures": [],
-                            "errors": [(suite_name, f"Worker protocol error: {exc}\n{traceback.format_exc()}")],
+                            "errors": [(f"<ci-worker-{worker_idx}>", msg)],
+                            "unexpected_successes": [],
                             "skipped": [],
-                        }
-                        local_rows.append(row)
-                        break
-                    local_rows.append(row)
-                    status = "OK" if not row["failures"] and not row["errors"] and not row["skipped"] else "FAIL"
-                    with print_lock:
-                        print(
-                            f"[{status}] {row['elapsed']:5.2f}s  ({row['tests_run']:2d} tests)  {row['suite']}",
-                            flush=True,
-                        )
-            finally:
-                for stream in (proc.stdin, proc.stdout):
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
-                try:
-                    proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
-            return local_rows
+                        })
+                return local_rows
 
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = [pool.submit(_worker_thread) for _ in range(workers)]
-            for fut in futs:
-                rows.extend(fut.result())
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = [pool.submit(_worker_thread, idx) for idx in range(workers)]
+                for fut in futs:
+                    rows.extend(fut.result())
+
+        while not task_q.empty():
+            leftover = task_q.get_nowait()
+            rows.append({
+                "suite": leftover,
+                "elapsed": 0.0,
+                "tests_run": 0,
+                "failures": [],
+                "errors": [(leftover, "CI suite did not run because worker pool terminated early")],
+                "unexpected_successes": [],
+                "skipped": [],
+            })
 
         wall = time.perf_counter() - t_wall
         tests_run = sum(r["tests_run"] for r in rows)
         all_failures = [item for r in rows for item in r["failures"]]
         all_errors = [item for r in rows for item in r["errors"]]
+        all_unexpected = [tid for r in rows for tid in r.get("unexpected_successes", ())]
         all_skipped = [item for r in rows for item in r["skipped"]]
-        failures_count = len(all_failures)
+        failures_count = len(all_failures) + len(all_unexpected)
         errors_count = len(all_errors)
         skipped_count = len(all_skipped)
         for label, tb in all_errors:
             print(f"\n======================================================================\nERROR: {label}\n----------------------------------------------------------------------\n{tb}")
         for label, tb in all_failures:
             print(f"\n======================================================================\nFAIL: {label}\n----------------------------------------------------------------------\n{tb}")
+        for tid in all_unexpected:
+            print(f"\n======================================================================\nUNEXPECTED SUCCESS: {tid}\n----------------------------------------------------------------------")
         for label, reason in all_skipped:
             print(f"\nSKIPPED (disallowed in CI): {label}: {reason}")
         passed = tests_run > 0 and failures_count == 0 and errors_count == 0 and skipped_count == 0
