@@ -349,7 +349,7 @@ class ExcelReportTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
-        self.root = Path(self._tmp.name)
+        self.root = Path(self._tmp.name).resolve()
         for sub in ("Results", "Projects", "ComposPV/PVmodules", "ComposPV/Inverters"):
             (self.root / sub).mkdir(parents=True, exist_ok=True)
         self.csv_pv = _write_report_csv(self.root / "Results" / "pv_base.csv", scale=1.0, pr=0.84, with_load_bess=True)
@@ -635,7 +635,7 @@ class ExcelReportTests(unittest.TestCase):
         import pvsyst_auto.workflows.excel_report as xr
         real_replace = xr.os.replace
         def _fail_xlsx_replace(src, dst):
-            if Path(dst) == orig_xlsx and ".tmp" in Path(src).name:
+            if Path(dst).resolve() == orig_xlsx.resolve() and ".tmp" in Path(src).name:
                 raise PermissionError("locked")
             return real_replace(src, dst)
         with patch("pvsyst_auto.workflows.excel_report.os.replace", side_effect=_fail_xlsx_replace):
@@ -701,10 +701,10 @@ class ExcelReportTests(unittest.TestCase):
         import pvsyst_auto.workflows.excel_report as xr
         real_replace = xr.os.replace
         def _fail_xlsx_and_html_restore(src, dst):
-            sp, dp = Path(src), Path(dst)
-            if dp == xlsx_rb and ".tmp" in sp.name:
+            sp, dp = Path(src), Path(dst).resolve()
+            if dp == xlsx_rb.resolve() and ".tmp" in sp.name:
                 raise PermissionError("xlsx replace locked")
-            if dp == html_rb and ".bak" in sp.name:
+            if dp == html_rb.resolve() and ".bak" in sp.name:
                 raise PermissionError("html restore locked")
             return real_replace(src, dst)
         with patch("pvsyst_auto.workflows.excel_report.os.replace", side_effect=_fail_xlsx_and_html_restore):
