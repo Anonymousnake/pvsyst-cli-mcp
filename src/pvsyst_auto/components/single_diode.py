@@ -339,10 +339,22 @@ def synthesize_ond_from_datasheet(
                         if pout < parsed_pts[-1][1]:
                             raise ValueError(f"{tag}[{p_i}] p_out must be non-decreasing")
                     parsed_pts.append((pin, pout))
+                if not any(pout > 0 for _, pout in parsed_pts):
+                    raise ValueError(f"{tag} must contain positive AC output points above PSeuil")
+                if parsed_pts[-1][1] + 1e-6 < pnom_w * 0.5:
+                    raise ValueError(
+                        f"{tag} peak output ({parsed_pts[-1][1]:.1f} W) is below 50% of PNomConv ({pnom_w:.1f} W)"
+                    )
                 v_curves[tag] = parsed_pts
             else:
                 v_curves[tag] = _build_ond_curve_points(pnom_w=pnom_w, p_seuil=p_seuil, effic_max_pct=emax_tri[idx_v], effic_euro_pct=eeuro_tri[idx_v])
         points = v_curves["ProfilPIOV2"]
+
+    if idc_max_a > 0 and points[-1][0] > (idc_max_a * vmpp_max_v) * 1.005 + 1.0:
+        raise ValueError(
+            f"Synthesized OND curve peak DC input ({points[-1][0]:.1f} W) exceeds declared DC limit "
+            f"IDCMax*VMPPMax ({idc_max_a * vmpp_max_v:.1f} W)"
+        )
 
     pos_pts = [pt for pt in points if pt[0] > 0 and pt[1] > 0]
     p_in_eff_max = float(max(pos_pts, key=lambda pt: pt[1] / pt[0])[0]) if pos_pts else float(points[-1][0])

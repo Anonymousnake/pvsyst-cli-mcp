@@ -46,13 +46,19 @@ MODEL_EDGE = re.compile(r"[0-9A-Za-z_./%²°\-]")
 
 # Explicit literal aliases only: nothing is rescaled and no unit is inferred.
 # mA is not A, kV is not V, % is not ratio.
+CASE_SENSITIVE_UNIT_FORMS = {
+    "MW": "MW",
+    "MWh": "MWh",
+    "mW": "mW",
+    "mWh": "mWh",
+}
 UNIT_FORMS = {
     "degc": "degC", "°c": "degC",
     "v": "V",
     "a": "A",
     "w": "W", "wp": "W",
     "w/m2": "W/m2",
-    "kw": "kW", "mw": "MW",
+    "kw": "kW",
     "ratio": "ratio",
     "%": "%", "pct": "%", "percent": "%",
     "pct_per_degc": "pct_per_degC", "%/°c": "pct_per_degC", "%/degc": "pct_per_degC", "%/c": "pct_per_degC",
@@ -61,7 +67,7 @@ UNIT_FORMS = {
     "ma/degc": "mA/degC", "ma/°c": "mA/degC", "ma/c": "mA/degC",
     "mv/degc": "mV/degC", "mv/°c": "mV/degC", "mv/c": "mV/degC",
     "mohm": "mOhm", "mω": "mOhm", "ohm": "Ohm", "ω": "Ohm",
-    "ah": "Ah", "kwh": "kWh", "mwh": "MWh", "wh": "Wh", "kg": "kg", "m": "m", "mm": "mm",
+    "ah": "Ah", "kwh": "kWh", "wh": "Wh", "kg": "kg", "m": "m", "mm": "mm",
     "count": "count", "cells": "cells", "strings": "strings", "cycles": "cycles",
     "years": "years", "yr": "yr",
 }
@@ -131,6 +137,8 @@ def _normalize_unit(token):
     if token is None:
         return None
     plain = str(token).strip().replace("²", "2").replace("℃", "°C")
+    if plain in CASE_SENSITIVE_UNIT_FORMS:
+        return CASE_SENSITIVE_UNIT_FORMS[plain]
     return UNIT_FORMS.get(plain.casefold(), plain)
 
 

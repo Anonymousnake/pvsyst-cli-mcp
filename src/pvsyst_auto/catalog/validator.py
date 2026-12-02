@@ -149,9 +149,11 @@ def _validate_pan(
                     f"Vmp*Imp ({vi_p:.2f} W) differs from PNom ({pnom:.2f} W) by {rel_diff * 100:.2f}% (> 1.5%); "
                     "check whether values were copied from different power-bin columns",
                 )
-                _suggest(suggestions, field="pnom_w", observed=pnom, suggested_value=round(vi_p, 1),
-                         suggested_unit="W", reason="Verify datasheet power-bin column alignment between Pnom, Vmp, and Imp",
-                         confidence="medium")
+                sug_vi = round(vi_p, 1)
+                if 10.0 <= sug_vi <= 2000.0:
+                    _suggest(suggestions, field="pnom_w", observed=pnom, suggested_value=sug_vi,
+                             suggested_unit="W", reason="Verify datasheet power-bin column alignment between Pnom, Vmp, and Imp",
+                             confidence="medium")
 
     if voc and isc and vmp and imp and voc > 0 and isc > 0:
         denom = voc * isc
@@ -376,8 +378,15 @@ def _validate_ond(
                  f"isc_max_per_mppt_a ({isc_per} A) cannot be less than per-MPPT operating current ({per_mppt:.2f} A)")
         eff_idc = min(idc_max, idc_per * nb_mppt) if (idc_per is not None and math.isfinite(idc_per * nb_mppt)) else idc_max
         eff_factor = (emax / 100.0) if (emax and 50.0 <= emax <= 99.8) else 1.0
+        p_seuil_w = float(v["p_seuil_w"]) if ("p_seuil_w" in v and v["p_seuil_w"] >= 0) else 0.0
+        eta_top = max(0.5, eff_factor - 0.4 * max(0.001, ((emax - eeuro) / 100.0) if (emax and eeuro) else 0.003))
+        shifted_pseuil = p_seuil_w > 0 and ((pnom * 1000.0 / eta_top) * 0.03 <= p_seuil_w + 1.0)
         dc_ceiling_kw = (eff_idc / 1000.0) * vmax
-        max_ac_from_dc_kw = dc_ceiling_kw * eff_factor
+        max_ac_from_dc_kw = (
+            max(0.0, (dc_ceiling_kw - p_seuil_w / 1000.0) * eta_top)
+            if shifted_pseuil
+            else dc_ceiling_kw * eff_factor
+        )
         if not (math.isfinite(dc_ceiling_kw) and math.isfinite(max_ac_from_dc_kw)):
             _err(errors, "idc_max_a", "numeric_overflow", "DC/AC power ceiling overflows float")
         else:

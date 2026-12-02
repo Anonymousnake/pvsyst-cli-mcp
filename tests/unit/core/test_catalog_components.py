@@ -1031,6 +1031,183 @@ class CatalogComponentsTests(unittest.TestCase):
                 self.assertEqual(mw_gap["status"], "needs_confirmation")
                 self.assertEqual(mw_gap["normalized_values"]["pnom_ac_kw"], 100.0)
 
+    def test_r3_hardening_regressions(self) -> None:
+        # R3 P1 #9: high-PSeuil 100 kW OND with IDCMax=102 A cannot reach 100 kW within DC limit.
+        o_hi = _ond_request()
+        del o_hi["fields"]["idc_max_per_mppt_a"]
+        o_hi["fields"].update({"pnom_ac_kw": 100.0, "pmax_ac_kw": 100.0, "idc_max_a": 102.0, "p_seuil_w": 24000.0})
+        self.assertEqual(audit_datasheet(o_hi)["status"], "blocked")
+        with self.assertRaises(ValueError):
+            synthesize_ond_from_datasheet(
+                manufacturer="HiBad", model="S100", pnom_ac_kw=100.0, pmax_ac_kw=100.0,
+                vmpp_min_v=200.0, vmpp_max_v=1000.0, vabs_max_v=1100.0,
+                effic_max_pct=98.7, effic_euro_pct=98.3, vout_ac_v=400.0, phases=3,
+                nb_mppt=9, nb_inputs=18, idc_max_a=102.0, p_seuil_w=24000.0, night_loss_w=10.0,
+            )
+
+        # R3 P1 #10: all-zero supplied 3V OND profile rejected.
+        with self.assertRaises(ValueError):
+            synthesize_ond_from_datasheet(
+                manufacturer="Zero3V", model="Z100", pnom_ac_kw=100.0, pmax_ac_kw=100.0,
+                vmpp_min_v=200.0, vmpp_max_v=1000.0, vabs_max_v=1100.0,
+                effic_max_pct=98.7, effic_euro_pct=98.3, vout_ac_v=400.0, phases=3,
+                nb_mppt=9, nb_inputs=18, idc_max_a=270.0, p_seuil_w=500.0, night_loss_w=10.0,
+                three_voltage_voltages=(400.0, 600.0, 800.0),
+                three_voltage_curves={"ProfilPIOV2": [[500.0, 0.0], [15000.0, 0.0], [70000.0, 0.0], [120000.0, 0.0]]},
+            )
+
+        # R3 P2 #3: 1e308 inputs in Tier-3 estimation never crash or emit NaN/Inf JSON.
+        b_huge = _bess_request()
+        b_huge["fields"]["rated_power_kw"] = 1e308
+        json.dumps(audit_datasheet(b_huge), allow_nan=False)
+        o_huge = _ond_request()
+        o_huge["fields"]["pnom_ac_kw"] = 1e308
+        json.dumps(audit_datasheet(o_huge), allow_nan=False)
+
+        # R3 P2 #4: CEC-to-Euro conversion preserves field citation.
+        o_cec = _ond_request()
+        del o_cec["fields"]["effic_euro_pct"]
+        o_cec["fields"]["effic_cec_pct"] = 98.1
+        o_cec["field_sources"] = {"effic_cec_pct": "DS2"}
+        cec_audit = audit_datasheet(o_cec)
+        self.assertIn("effic_euro_pct", cec_audit["cited_fields"])
+
+        # R3 P2 #6: PAN pnom_w suggestion suppressed when Vmp*Imp < 10 W.
+        p_tiny_vi = _pan_request()
+        p_tiny_vi["fields"]["imp_a"] = 0.1
+        self.assertFalse(any(s["field"] == "pnom_w" for s in audit_datasheet(p_tiny_vi)["correction_suggestions"]))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cat_dir = root / "cat"
+            ws_dir = init_workspace(root / "PVsyst8.1_Data")
+
+            # R3 P1 #4: untrusted journal targeting non-artifact file (.catalog.lock / unrelated) is rejected.
+            cat_dir.mkdir()
+            sentinel = cat_dir / "unrelated.txt"
+            sentinel.write_text("keep", encoding="utf-8")
+            (cat_dir / ".catalog.journal.json").write_text(
+                json.dumps({"schema_version": 1, "phase": "writing", "backups": {"unrelated.txt": None}, "superseded": []}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                CatalogStore(cat_dir).load_index()
+            self.assertTrue(sentinel.is_file())
+            (cat_dir / ".catalog.journal.json").unlink()
+
+            # R3 P1 #6: hashless legacy BESS sidecar altered from 100 kW to 999 kW is blocked by sync.
+            b_leg = _bess_request(component_id="BESS_LEG", native_filename="Leg.BTR")
+            b_leg["accepted_assumptions"] = audit_datasheet(b_leg)["confirmable_assumption_keys"]
+            b_res = build_catalog_component(b_leg, catalog_dir=cat_dir, dry_run=False)
+            idx_p = cat_dir / "catalog_index.json"
+            idx_d = json.loads(idx_p.read_text(encoding="utf-8"))
+            idx_d["components"]["BESS_LEG"].pop("bess_spec_sha256", None)
+            idx_p.write_text(json.dumps(idx_d), encoding="utf-8")
+            side_p = Path(b_res["artifacts"]["bess_spec_file"])
+            orig_side = side_p.read_text(encoding="utf-8")
+            tampered_side = json.loads(orig_side)
+            tampered_side["rated_power_kw"] = 999.0
+            side_p.write_text(json.dumps(tampered_side), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                CatalogStore(cat_dir).sync_to_workspace(ws_dir, component_ids=["BESS_LEG"], include_bess_specs=True)
+            side_p.write_text(orig_side, encoding="utf-8")
+
+            # R3 P2 #1: ordinary file at UserData/BessCatalog raises ValueError (not skipped_existing).
+            (ws_dir / "UserData").mkdir(parents=True, exist_ok=True)
+            bad_bess_dir = ws_dir / "UserData" / "BessCatalog"
+            bad_bess_dir.write_text("file-not-dir", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                CatalogStore(cat_dir).sync_to_workspace(ws_dir, component_ids=["BESS_LEG"], include_bess_specs=True)
+            bad_bess_dir.unlink()
+
+            # R3 P1 #7: overwrite batch preflight rejects directory occupying owned artifact path.
+            ond_r3 = _ond_request(component_id="OND_R3", native_filename="R3.OND")
+            ond_r3["accepted_assumptions"] = audit_datasheet(ond_r3)["confirmable_assumption_keys"]
+            build_catalog_component(ond_r3, catalog_dir=cat_dir, dry_run=False)
+            ond_file = cat_dir / "Inverters" / "R3.OND"
+            ond_file.unlink()
+            ond_file.mkdir()
+            p_fresh = _pan_request(component_id="PAN_FRESH_R3", model="FreshR3", native_filename="FreshR3.PAN")
+            bad_ow = build_catalog_batch([p_fresh, ond_r3], catalog_dir=cat_dir, dry_run=False, overwrite=True)
+            self.assertEqual(bad_ow["committed_count"], 0)
+            self.assertFalse((cat_dir / "PVmodules" / "FreshR3.PAN").exists())
+            ond_file.rmdir()
+
+            # R3 P2 #5: legacy PAN index row omitting vmax_ul_v still matches min_system_voltage_v=1500 via native fallback.
+            p_ul_leg = _pan_request(component_id="PAN_LEG_UL", model="LegUL", native_filename="LegUL.PAN")
+            p_ul_leg["fields"]["vmax_iec_v"] = 1000.0
+            p_ul_leg["fields"]["vmax_ul_v"] = 1500.0
+            build_catalog_component(p_ul_leg, catalog_dir=cat_dir, dry_run=False)
+            idx_d2 = json.loads(idx_p.read_text(encoding="utf-8"))
+            idx_d2["components"]["PAN_LEG_UL"]["specs"].pop("vmax_ul_v", None)
+            idx_p.write_text(json.dumps(idx_d2), encoding="utf-8")
+            self.assertIn("PAN_LEG_UL", [r["component_id"] for r in CatalogStore(cat_dir).search(component_type="PAN", min_system_voltage_v=1500.0)])
+
+            # R3 P1 #8: strict MCP rejects mW (never collapses mW -> MW).
+            import pvsyst_auto.api.projects as api_projects
+            from pvsyst_auto.api.schemas import SourceDeclarationRequest, SourceTextRequest
+            fake_cli = root / "PVsystCLI.exe"
+            fake_cli.write_bytes(b"stub")
+            with patch.dict(os.environ, {"PVSYST_WORKSPACE": str(ws_dir), "PVSYST_CLI": str(fake_cli)}, clear=False):
+                os.environ.pop("PVSYST_CATALOG_DIR", None)
+                mw_bad = api_projects.pvsyst_build_sourced_component(
+                    component_type="OND", new_name="BadMilli.OND", manufacturer="SungrowDemo", model="SG100mW",
+                    sources={"M1": SourceTextRequest(kind="manufacturer", title="DS", locator="p1", text="PNomConv 0.1 mW")},
+                    declarations=[SourceDeclarationRequest(
+                        field="PNomConv", value=0.1, unit="mW", source_id="M1",
+                        excerpt="PNomConv 0.1 mW", source_value_text="0.1", source_unit_text="mW",
+                    )],
+                    dry_run=True, strict_audit=True,
+                )
+                self.assertEqual(mw_bad["status"], "blocked")
+                self.assertTrue(mw_bad["issues"])
+
+            # R3 P1 #5: post-commit cleanup error preserves BOTH workspace and catalog artifacts in combined MCP apply.
+            import pvsyst_auto.catalog.store as cat_store_mod
+            pan_txt = (
+                "PNom 585 W Voc 51.6 V ISC 14.32 A Vmp 43.3 V Imp 13.51 A "
+                "Width 1134 mm Height 2278 mm Depth 30 mm Weight 32 kg "
+                "NCelS 72 cells NCelP 2 strings NDiode 3 count VMaxIEC 1500 V VMaxUL 1500 V "
+                "BifacialityFactor 80 % MuISC 0.045 pct_per_degC muVocSpec -0.25 pct_per_degC muPmpReq -0.30 pct_per_degC"
+            )
+            src_p = {"S1": SourceTextRequest(kind="manufacturer", title="DS", locator="p1", text=pan_txt)}
+            decls_p = [
+                SourceDeclarationRequest(field=f, value=v, unit=u, source_id="S1", excerpt=ex, source_value_text=vt, source_unit_text=ut)
+                for f, v, u, ex, vt, ut in (
+                    ("PNom", 585.0, "W", "PNom 585 W", "585", "W"),
+                    ("Voc", 51.6, "V", "Voc 51.6 V", "51.6", "V"),
+                    ("ISC", 14.32, "A", "ISC 14.32 A", "14.32", "A"),
+                    ("Vmp", 43.3, "V", "Vmp 43.3 V", "43.3", "V"),
+                    ("Imp", 13.51, "A", "Imp 13.51 A", "13.51", "A"),
+                    ("Width", 1134.0, "mm", "Width 1134 mm", "1134", "mm"),
+                    ("Height", 2278.0, "mm", "Height 2278 mm", "2278", "mm"),
+                    ("Depth", 30.0, "mm", "Depth 30 mm", "30", "mm"),
+                    ("Weight", 32.0, "kg", "Weight 32 kg", "32", "kg"),
+                    ("NCelS", 72, "cells", "NCelS 72 cells", "72", "cells"),
+                    ("NCelP", 2, "strings", "NCelP 2 strings", "2", "strings"),
+                    ("NDiode", 3, "count", "NDiode 3 count", "3", "count"),
+                    ("VMaxIEC", 1500.0, "V", "VMaxIEC 1500 V", "1500", "V"),
+                    ("VMaxUL", 1500.0, "V", "VMaxUL 1500 V", "1500", "V"),
+                    ("BifacialityFactor", 80.0, "%", "BifacialityFactor 80 %", "80", "%"),
+                    ("MuISC", 0.045, "pct_per_degC", "MuISC 0.045 pct_per_degC", "0.045", "pct_per_degC"),
+                    ("muVocSpec", -0.25, "pct_per_degC", "muVocSpec -0.25 pct_per_degC", "-0.25", "pct_per_degC"),
+                    ("muPmpReq", -0.30, "pct_per_degC", "muPmpReq -0.30 pct_per_degC", "-0.30", "pct_per_degC"),
+                )
+            ]
+            with patch.dict(os.environ, {"PVSYST_WORKSPACE": str(ws_dir), "PVSYST_CLI": str(fake_cli)}, clear=False):
+                os.environ.pop("PVSYST_CATALOG_DIR", None)
+                with patch.object(cat_store_mod, "clear_journal", side_effect=OSError("Simulated cleanup failure")):
+                    res_pc = api_projects.pvsyst_build_sourced_component(
+                        component_type="PAN", new_name="PostCommit.PAN", manufacturer="LongiDemo", model="PostC585",
+                        sources=src_p, declarations=decls_p, dry_run=False, acknowledge_inherited_model=True,
+                        strict_audit=True, accepted_assumptions=["technol"], catalog_dir="postcat",
+                    )
+                self.assertTrue(res_pc["component_created"])
+                self.assertTrue(res_pc["catalog_result"]["created"])
+                self.assertIn("cleanup_warning", res_pc["catalog_result"])
+                self.assertTrue((ws_dir / "ComposPV" / "PVmodules" / "PostCommit.PAN").is_file())
+                self.assertTrue(Path(res_pc["catalog_result"]["artifacts"]["native_file"]).is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
