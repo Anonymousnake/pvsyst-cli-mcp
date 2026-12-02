@@ -147,6 +147,15 @@ def pvsyst_suggest_sizing(
         from pvsyst_auto.engineering.catalog_selection import select_pv_inverter_from_catalog
 
         cfg = dict(catalog_selection)
+        allowed_keys = {
+            "catalog_dir", "pan_component_id", "meteo_csv", "min_ambient_c", "cold_safety_margin_c",
+            "min_operating_c", "max_operating_c", "ac_voltage_v", "phases", "orientation_count",
+            "bifacial_current_gain_override", "albedo", "manufacturer", "verified_only",
+            "scenario", "top_k", "fallback_to_workspace_generic",
+        }
+        unknown = sorted(set(cfg) - allowed_keys)
+        if unknown:
+            raise ValueError(f"Unknown catalog_selection parameter(s): {', '.join(unknown)}")
         cat_store = CatalogStore(cfg.pop("catalog_dir", None))
         pan_id = str(cfg.pop("pan_component_id", pan_name))
         return select_pv_inverter_from_catalog(

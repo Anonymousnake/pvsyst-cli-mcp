@@ -441,7 +441,22 @@ class TestCatalogBessSelection(unittest.TestCase):
             # Discrete paired units only (1, 2, 3 cabinets -> exactly 3 nonzero candidates, zero cross-paired!)
             self.assertEqual(len(nonzero), 3)
             self.assertTrue(all("discrete_units" in c and "eol_net_ac_deliverable_kwh" in c for c in nonzero))
+            # Verify dispatch used nameplate rated_bess_kwh (no DoD/RTE double-counting)
+            self.assertTrue(all(abs(c["bess_kwh"] - c["rated_bess_kwh"]) < 1e-6 for c in nonzero))
             self.assertTrue(any((c.get("accounting_breakdown") or {}).get("strict_isolation_enforced") for c in nonzero))
+
+            # Unknown catalog_bess key must raise clean ValueError (not TypeError)
+            with self.assertRaises(ValueError):
+                optimize_bess_sizing(
+                    workspace=ws,
+                    baseline_csv="base.csv",
+                    installed_dc_kw=200.0,
+                    bess_kwh_values=[200.0],
+                    pcs_kw_values=[100.0],
+                    tariff={"mode": "feed_in", "feed_in_tariff": 0.4},
+                    financial={"currency": "CNY", "capex_per_kw": 3500.0},
+                    catalog_bess={"catalog_dir": str(cat_dir), "bogus_key": 123},
+                )
 
 
 if __name__ == "__main__":

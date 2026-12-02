@@ -162,6 +162,10 @@
   pvsyst-catalog list --catalog-dir ./pvsyst_catalog --type OND --ac-voltage 400
   pvsyst-catalog sync --catalog-dir ./pvsyst_catalog --workspace C:\PVsyst8.1_Data
   ```
+- **器件库驱动选型与仿真后可信度闭环（v0.16 + v0.17）**：
+  - **光伏/逆变器硬门禁自动选型**（`pvsyst_suggest_sizing(..., catalog_selection=...)` / `engineering/catalog_selection.py`）：强制从气象 8760 CSV 提取逐时最低温叠加安全裕度（或要求显式提供极端低温，缺失即阻断追问）；双面组件按 `1 + 0.15 * BF` 校核 MPPT `Idc_max`/`Isc_max`；多维评分返回 Top 3 候选及全部淘汰原因，无匹配时硬拦截输出结构化缺口规格（仅显式 `fallback_to_workspace_generic=True` 才允许带红警回退 Generic）。
+  - **离散标准储能柜选型与双轨台账**（`pvsyst_optimize_bess_sizing(..., catalog_bess=...)` / `engineering/catalog_bess_selection.py`）：按整数台数匹配首年净交流可交付能量（同步披露第 10 年 / EOL 剩余容量，支持 `guarantee_eol_capacity=True` 按 EOL 反推台数），严格校验交直流耦合拓扑电压窗，并强制隔离 `pvsyst_native_pv_only` 与 `extended_grid_charge_delta` 双轨财务台账。
+  - **仿真后红/黄灯体检、有界 1 轮 A/B 纠偏与可信度闸门**（`engineering/verification_gate.py`、`workflows/closed_loop_verify.py`，已接入 `pvsyst_diagnose_results`、`pvsyst_run_feasibility_study` 与 HTML/Excel 报告）：按 `engineering_grade` / `preliminary_with_assumptions` / `blocked_diagnostic_only` 三级放行；仅对 `IL_Vmax` / `IL_Imax` / `IL_Pmax` 触发最多 1 轮可逆 A/B 纠偏；命中红灯或未认证 Generic 回退时自动屏蔽推荐投资与 IRR/NPV 主结论。
 - **分层套件（零依赖并行 + 变更感知）**：
   - **日常改代码（推荐，`<10s`）**：`python scripts/run_tests.py --changed`（自动按 `git diff` + 静态 AST 导入图只跑受影响测试与架构/Schema 护栏；也可传基线分支如 `--changed main`）。
   - **按切片快跑**：`python scripts/run_tests.py --suite <core|energy|weather|workflows|fast|mcp|integration> --workers auto`。
