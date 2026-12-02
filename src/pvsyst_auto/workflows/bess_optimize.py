@@ -456,6 +456,7 @@ def optimize_bess_sizing(
                 "status": "blocked_no_match",
                 "dry_run": dry_run,
                 "installed_dc_kw": dc_kw,
+                "evaluated_count": 0,
                 "catalog_bess_selection": catalog_bess_meta,
                 "candidates": [],
                 "best": None,
