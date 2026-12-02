@@ -5,10 +5,11 @@ from dataclasses import dataclass
 import math
 from typing import Any
 
+from pvsyst_auto.components.single_diode import _VALID_TECHNOLS as VALID_TECHNOLS
+
 CATALOG_TYPES = ("PAN", "OND", "BESS")
 VALID_COUPLING_TYPES = ("ac_cabinet", "dc_hybrid", "central_container")
 VALID_CHEMISTRIES = ("LFP", "NMC")
-VALID_TECHNOLS = ("mtSiMono", "mtSiPoly", "mtSiHJT", "mtSiTOPCon")
 
 
 @dataclass(frozen=True)
@@ -48,17 +49,20 @@ PAN_SPECS: tuple[FieldSpec, ...] = (
               "组件内部并联电池串数 NCelP 是多少？（常规半片组件为 2，整片为 1）",
               "What is the number of internal parallel cell strings NCelP? (2 for half-cut, 1 for full-cell)",
               "2", value_kind="int"),
-    FieldSpec("mu_voc_mv_per_c", 1, "mV/degC", ("mV/degC", "mV/C", "V/degC", "V/C", "%/degC", "%/C", "pct_per_degC"),
+    FieldSpec("mu_voc_mv_per_c", 1, "mV/degC", ("mV/degC", "mV/C", "V/degC", "V/C", "V_per_degC", "%/degC", "%/C", "pct_per_degC"),
               "组件开路电压温度系数 β_Voc 是多少？（如 -0.25 %/°C 或 -129 mV/°C，注意带负号）",
               "What is the Voc temperature coefficient (e.g. -0.25 %/degC or -129 mV/degC)?", "-0.25 %/degC"),
     FieldSpec("mu_pmp_pct_per_c", 1, "%/degC", ("%/degC", "%/C", "pct_per_degC"),
               "组件峰值功率温度系数 γ_Pmp 是多少？（如 -0.30 %/°C，注意带负号）",
               "What is the Pmax temperature coefficient (%/degC, negative)?", "-0.30 %/degC"),
-    FieldSpec("mu_isc_ma_per_c", 1, "mA/degC", ("mA/degC", "mA/C", "A/degC", "A/C", "%/degC", "%/C", "pct_per_degC"),
+    FieldSpec("mu_isc_ma_per_c", 1, "mA/degC", ("mA/degC", "mA/C", "A/degC", "A/C", "A_per_degC", "%/degC", "%/C", "pct_per_degC"),
               "组件短路电流温度系数 α_Isc 是多少？（如 +0.045 %/°C 或 +6.4 mA/°C）",
               "What is the Isc temperature coefficient (e.g. +0.045 %/degC or +6.4 mA/degC)?", "+0.045 %/degC"),
     FieldSpec("vmax_iec_v", 1, "V", ("V",), "组件最大系统电压 VMaxIEC 是多少？（如 1500 V 或 1000 V）",
               "What is the maximum IEC system voltage VMaxIEC (e.g. 1500 V or 1000 V)?", "1500 V"),
+    FieldSpec("is_bifacial", 3, "bool", ("bool",), "该组件是否为双面组件？（true / false）",
+              "Is this module bifacial (true / false)?", "false",
+              value_kind="bool", default_value=False, default_note="Assumed monofacial when bifacial status is not declared"),
     FieldSpec("depth_m", 3, "m", ("m", "mm"), "组件边框厚度（mm 或 m）是多少？",
               "What is the module frame thickness/depth (mm or m)?", "30 mm",
               default_value=0.030, default_note="Standard 30 mm anodized aluminum frame"),
@@ -68,19 +72,21 @@ PAN_SPECS: tuple[FieldSpec, ...] = (
     FieldSpec("n_diode", 3, "count", ("count",), "接线盒旁路二极管数量是多少？（常规 3 个）",
               "How many bypass diodes are in the junction box (typically 3)?", "3",
               value_kind="int", default_value=3, default_note="Standard 3 bypass diodes"),
-    FieldSpec("vmax_ul_v", 3, "V", ("V",), "组件 UL 最大系统电压 VMaxUL 是多少？（若仅按 IEC 可与 VMaxIEC 一致）",
-              "What is VMaxUL (V)? (Can mirror VMaxIEC if UL not listed)", "1500 V",
-              default_value=None, default_note="Mirror VMaxIEC when UL rating is absent"),
-    FieldSpec("technol", 3, "enum", ("enum",), "电池技术类型是什么？（mtSiMono / mtSiPoly / mtSiHJT / mtSiTOPCon）",
-              "What is the cell technology (mtSiMono / mtSiPoly / mtSiHJT / mtSiTOPCon)?", "mtSiMono",
-              value_kind="str", default_value="mtSiMono", default_note="PVsyst crystalline mono-Si default"),
+    FieldSpec("vmax_ul_v", 3, "V", ("V",), "组件 UL 最大系统电压 VMaxUL 是多少？（若无 UL 认证可确认模型占位值与 VMaxIEC 相同）",
+              "What is VMaxUL (V)? (If no UL listing, confirm model placeholder mirroring VMaxIEC)", "1500 V",
+              default_value=None, default_note="Model placeholder mirroring VMaxIEC (not a sourced UL certification)"),
+    FieldSpec("technol", 3, "enum", ("enum",),
+              f"电池技术类型是什么？（PVsyst 支持枚举: {' / '.join(VALID_TECHNOLS)}，单晶 TOPCon/HJT 选 mtSiMono）",
+              f"What is the PVsyst cell technology ({', '.join(VALID_TECHNOLS)}; mono TOPCon/HJT uses mtSiMono)?",
+              "mtSiMono", value_kind="str", default_value="mtSiMono", default_note="PVsyst crystalline mono-Si default"),
 )
 
 OND_SPECS: tuple[FieldSpec, ...] = (
     FieldSpec("pnom_ac_kw", 1, "kW", ("kW", "W", "MW"), "逆变器额定交流输出有功功率 Pnom_AC（kW）是多少？",
               "What is the inverter nominal AC active power Pnom_AC (kW)?", "100 kW"),
-    FieldSpec("pmax_ac_kw", 1, "kW", ("kW", "W", "MW", "kVA"), "逆变器最大交流输出功率 Pmax_AC（kW/kVA）是多少？",
-              "What is the inverter maximum AC output power Pmax_AC (kW)?", "110 kW"),
+    FieldSpec("pmax_ac_kw", 1, "kW", ("kW", "W", "MW"),
+              "逆变器最大交流输出有功功率 Pmax_AC（kW）是多少？（若手册仅标 kVA，请乘以对应功率因数换算为 kW）",
+              "What is the inverter maximum AC active power Pmax_AC (kW)? (Do not pass kVA without power factor)", "110 kW"),
     FieldSpec("vout_ac_v", 1, "V", ("V",), "逆变器额定并网交流电压（V）是多少？（如 230V / 400V / 800V）",
               "What is the nominal AC grid voltage VOutConv (e.g. 230 V, 400 V, 800 V)?", "400 V"),
     FieldSpec("phases", 1, "count", ("count",), "逆变器是单相还是三相？（1 = 单相，3 = 三相）",
@@ -154,14 +160,22 @@ BESS_SPECS: tuple[FieldSpec, ...] = (
               "电池簇/包内电芯并联支路数 NCellParall 是多少？（默认 1）",
               "What is the number of parallel cell strings NCellParall?", "1",
               value_kind="int", default_value=1, default_note="Single parallel string per module/rack"),
+    FieldSpec("max_charge_current_a", 3, "A", ("A",),
+              "电池直流侧最大充电电流 IMaxCharge（A）是多少？",
+              "What is the battery DC-side maximum charge current IMaxCharge (A)?", "130 A",
+              default_value=None, default_note="Estimated as rated_power_kw * 1000 / nominal_voltage_v"),
+    FieldSpec("max_discharge_current_a", 3, "A", ("A",),
+              "电池直流侧最大放电电流 IMaxDischarge（A）是多少？",
+              "What is the battery DC-side maximum discharge current IMaxDischarge (A)?", "130 A",
+              default_value=None, default_note="Estimated as rated_power_kw * 1000 / nominal_voltage_v"),
     FieldSpec("aux_power_kw", 3, "kW", ("kW", "W"),
               "储能系统温控空调/液冷+BMS 辅助用电平均功率（kW）是多少？",
               "What is the average auxiliary power consumption (HVAC/liquid cooling + BMS, kW)?", "1.5 kW",
               default_value=None, default_note="Estimated as 1.5% of rated_power_kw (cabinet/container) or 0.05 kW (dc_hybrid)"),
     FieldSpec("internal_resistance_mohm", 3, "mOhm", ("mOhm", "Ohm"),
-              "单体/等效电池内阻（mOhm）是多少？",
-              "What is the cell internal resistance (mOhm)?", "0.5 mOhm",
-              default_value=None, default_note="Chemistry-typical LFP/NMC I10 voltage drop model"),
+              "单体等效内阻（mOhm）是多少？",
+              "What is the per-cell internal resistance (mOhm)?", "0.5 mOhm",
+              default_value=None, default_note="Chemistry-typical LFP/NMC per-string I10 voltage drop model"),
     FieldSpec("coulombic_efficiency", 3, "ratio", ("ratio", "%"),
               "电芯直流库仑效率 EfficI（0.88–0.99）是多少？",
               "What is the cell DC coulombic efficiency EfficI (0.88–0.99)?", "0.97",
@@ -194,29 +208,39 @@ FIELD_SPECS: dict[str, dict[str, FieldSpec]] = {
     "BESS": {s.key: s for s in BESS_SPECS},
 }
 
-# Optional / conditional extra keys recognized without triggering unknown-field errors.
-EXTRA_ALLOWED_KEYS: dict[str, set[str]] = {
-    "PAN": {"is_bifacial", "bifaciality_factor"},
+# Optional / conditional extra fields with explicit (canonical_unit, allowed_units) contracts.
+EXTRA_FIELD_UNITS: dict[str, dict[str, tuple[str, tuple[str, ...]]]] = {
+    "PAN": {
+        "bifaciality_factor": ("ratio", ("ratio", "%")),
+    },
     "OND": {
-        "idc_max_per_mppt_a",
-        "vnom_dc_v",
-        "effic_cec_pct",
-        "three_voltage_voltages",
-        "three_voltage_effic_max",
-        "three_voltage_effic_euro",
-        "three_voltage_curves",
+        "idc_max_per_mppt_a": ("A", ("A",)),
+        "vnom_dc_v": ("V", ("V",)),
+        "effic_cec_pct": ("%", ("%", "ratio")),
+        "v_nom_eff_1": ("V", ("V",)),
+        "v_nom_eff_2": ("V", ("V",)),
+        "v_nom_eff_3": ("V", ("V",)),
+        "effic_max_v_1": ("%", ("%", "ratio")),
+        "effic_max_v_2": ("%", ("%", "ratio")),
+        "effic_max_v_3": ("%", ("%", "ratio")),
+        "effic_euro_v_1": ("%", ("%", "ratio")),
+        "effic_euro_v_2": ("%", ("%", "ratio")),
+        "effic_euro_v_3": ("%", ("%", "ratio")),
+        "three_voltage_voltages": ("list", ()),
+        "three_voltage_effic_max": ("list", ()),
+        "three_voltage_effic_euro": ("list", ()),
+        "three_voltage_curves": ("dict", ()),
     },
     "BESS": {
-        "ac_voltage_v",
-        "capacity_ah",
-        "max_charge_current_a",
-        "max_discharge_current_a",
-        "usable_energy_kwh",
-        "pcs_efficiency_pct",
+        "ac_voltage_v": ("V", ("V",)),
+        "capacity_ah": ("Ah", ("Ah",)),
+        "usable_energy_kwh": ("kWh", ("kWh", "MWh", "Wh")),
+        "pcs_efficiency_pct": ("%", ("%", "ratio")),
     },
 }
 
-# Mapping from legacy PVsyst declaration keys (used in pvsyst_build_sourced_component) to catalog keys.
+EXTRA_ALLOWED_KEYS: dict[str, set[str]] = {k: set(v) for k, v in EXTRA_FIELD_UNITS.items()}
+
 LEGACY_TO_CATALOG_KEY: dict[str, dict[str, str]] = {
     "PAN": {
         "PNom": "pnom_w", "Voc": "voc_v", "ISC": "isc_a", "Vmp": "vmp_v", "Imp": "imp_a",
@@ -230,6 +254,9 @@ LEGACY_TO_CATALOG_KEY: dict[str, dict[str, str]] = {
         "VMppMin": "vmpp_min_v", "VMPPMax": "vmpp_max_v", "VAbsMax": "vabs_max_v",
         "EfficMax": "effic_max_pct", "EfficEuro": "effic_euro_pct",
         "NbMPPT": "nb_mppt", "NbInputs": "nb_inputs", "IDCMax": "idc_max_a",
+        "VNomEff1": "v_nom_eff_1", "VNomEff2": "v_nom_eff_2", "VNomEff3": "v_nom_eff_3",
+        "EfficMaxV1": "effic_max_v_1", "EfficMaxV2": "effic_max_v_2", "EfficMaxV3": "effic_max_v_3",
+        "EfficEuroV1": "effic_euro_v_1", "EfficEuroV2": "effic_euro_v_2", "EfficEuroV3": "effic_euro_v_3",
         "Width": "width_m", "Height": "height_m", "Depth": "depth_m", "Weight": "weight_kg",
     },
     "BESS": {
@@ -244,10 +271,18 @@ LEGACY_TO_CATALOG_KEY: dict[str, dict[str, str]] = {
 
 
 def _finite_number(val: Any, key: str, errors: list[dict[str, Any]]) -> float | None:
-    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
         errors.append({"field": key, "code": "invalid_number", "message": f"{key} must be a finite number, got {val!r}"})
         return None
-    return float(val)
+    try:
+        num = float(val)
+    except OverflowError:
+        errors.append({"field": key, "code": "numeric_overflow", "message": f"{key} overflows IEEE-754 float"})
+        return None
+    if not math.isfinite(num):
+        errors.append({"field": key, "code": "non_finite", "message": f"{key} must be finite, got {val!r}"})
+        return None
+    return num
 
 
 def _convert_unit(
@@ -256,83 +291,92 @@ def _convert_unit(
     unit: str | None,
     *,
     canonical_unit: str,
+    allowed_units: tuple[str, ...],
     context_vals: dict[str, Any],
     conversions: list[dict[str, Any]],
     errors: list[dict[str, Any]],
 ) -> float | None:
-    u = (unit or canonical_unit).strip()
+    u = canonical_unit if unit is None else unit.strip()
+    if allowed_units and u not in allowed_units:
+        hint = " (convert kVA to active kW using rated power factor)" if (key == "pmax_ac_kw" and u == "kVA") else ""
+        errors.append({
+            "field": key,
+            "code": "unsupported_unit",
+            "message": f"Unsupported unit {u!r} for {key}; allowed: {list(allowed_units)}{hint}",
+        })
+        return None
+    out: float | None = None
     if u == canonical_unit or (canonical_unit == "W" and u == "Wp") or (canonical_unit == "cycles" and u == "count"):
-        return raw_val
-    if canonical_unit == "m" and u == "mm":
+        out = raw_val
+    elif canonical_unit == "m" and u == "mm":
         conversions.append({"field": key, "from": "mm", "to": "m", "factor": 0.001})
-        return raw_val * 0.001
-    if canonical_unit == "W" and u == "kW":
+        out = raw_val * 0.001
+    elif canonical_unit == "W" and u == "kW":
         conversions.append({"field": key, "from": "kW", "to": "W", "factor": 1000.0})
-        return raw_val * 1000.0
-    if canonical_unit == "kW" and u == "W":
+        out = raw_val * 1000.0
+    elif canonical_unit == "kW" and u == "W":
         conversions.append({"field": key, "from": "W", "to": "kW", "factor": 0.001})
-        return raw_val * 0.001
-    if canonical_unit == "kW" and u == "MW":
+        out = raw_val * 0.001
+    elif canonical_unit == "kW" and u == "MW":
         conversions.append({"field": key, "from": "MW", "to": "kW", "factor": 1000.0})
-        return raw_val * 1000.0
-    if canonical_unit == "kW" and u == "kVA" and key == "pmax_ac_kw":
-        conversions.append({"field": key, "from": "kVA", "to": "kW", "factor": 1.0, "note": "Assumed PF=1.0 at Pmax"})
-        return raw_val
-    if canonical_unit == "kWh" and u == "MWh":
+        out = raw_val * 1000.0
+    elif canonical_unit == "kWh" and u == "MWh":
         conversions.append({"field": key, "from": "MWh", "to": "kWh", "factor": 1000.0})
-        return raw_val * 1000.0
-    if canonical_unit == "kWh" and u == "Wh":
+        out = raw_val * 1000.0
+    elif canonical_unit == "kWh" and u == "Wh":
         conversions.append({"field": key, "from": "Wh", "to": "kWh", "factor": 0.001})
-        return raw_val * 0.001
-    if canonical_unit == "%" and u == "ratio":
+        out = raw_val * 0.001
+    elif canonical_unit == "%" and u == "ratio":
         conversions.append({"field": key, "from": "ratio", "to": "%", "factor": 100.0})
-        return raw_val * 100.0
-    if canonical_unit == "ratio" and u == "%":
+        out = raw_val * 100.0
+    elif canonical_unit == "ratio" and u == "%":
         conversions.append({"field": key, "from": "%", "to": "ratio", "factor": 0.01})
-        return raw_val * 0.01
-    if canonical_unit == "mOhm" and u == "Ohm":
+        out = raw_val * 0.01
+    elif canonical_unit == "mOhm" and u == "Ohm":
         conversions.append({"field": key, "from": "Ohm", "to": "mOhm", "factor": 1000.0})
-        return raw_val * 1000.0
-    if canonical_unit == "years" and u == "yr":
-        return raw_val
-    if canonical_unit == "%/degC" and u in ("%/C", "pct_per_degC"):
-        return raw_val
-    if canonical_unit == "mV/degC":
+        out = raw_val * 1000.0
+    elif canonical_unit == "years" and u == "yr":
+        out = raw_val
+    elif canonical_unit == "%/degC" and u in ("%/C", "pct_per_degC"):
+        out = raw_val
+    elif canonical_unit == "count" and u in ("cells", "strings", "cycles"):
+        out = raw_val
+    elif canonical_unit == "mV/degC":
         if u == "mV/C":
-            return raw_val
-        if u in ("V/degC", "V/C", "V_per_degC"):
+            out = raw_val
+        elif u in ("V/degC", "V/C", "V_per_degC"):
             conversions.append({"field": key, "from": u, "to": "mV/degC", "factor": 1000.0})
-            return raw_val * 1000.0
-        if u in ("%/degC", "%/C", "pct_per_degC"):
+            out = raw_val * 1000.0
+        elif u in ("%/degC", "%/C", "pct_per_degC"):
             voc = context_vals.get("voc_v")
             if isinstance(voc, (int, float)) and voc > 0:
-                converted = round((raw_val / 100.0) * voc * 1000.0, 4)
+                out = round((raw_val / 100.0) * voc * 1000.0, 4)
                 conversions.append({"field": key, "from": u, "to": "mV/degC", "reference": f"Voc={voc}V"})
-                return converted
-            errors.append({"field": key, "code": "missing_reference", "message": "Converting mu_voc from %/degC requires valid voc_v"})
-            return None
-    if canonical_unit == "mA/degC":
+            else:
+                errors.append({"field": key, "code": "missing_reference", "message": "Converting mu_voc from %/degC requires valid voc_v"})
+                return None
+    elif canonical_unit == "mA/degC":
         if u == "mA/C":
-            return raw_val
-        if u in ("A/degC", "A/C", "A_per_degC"):
+            out = raw_val
+        elif u in ("A/degC", "A/C", "A_per_degC"):
             conversions.append({"field": key, "from": u, "to": "mA/degC", "factor": 1000.0})
-            return raw_val * 1000.0
-        if u in ("%/degC", "%/C", "pct_per_degC"):
+            out = raw_val * 1000.0
+        elif u in ("%/degC", "%/C", "pct_per_degC"):
             isc = context_vals.get("isc_a")
             if isinstance(isc, (int, float)) and isc > 0:
-                converted = round((raw_val / 100.0) * isc * 1000.0, 4)
+                out = round((raw_val / 100.0) * isc * 1000.0, 4)
                 conversions.append({"field": key, "from": u, "to": "mA/degC", "reference": f"Isc={isc}A"})
-                return converted
-            errors.append({"field": key, "code": "missing_reference", "message": "Converting mu_isc from %/degC requires valid isc_a"})
-            return None
-    if canonical_unit == "count" and u in ("cells", "strings", "cycles"):
-        return raw_val
-    errors.append({
-        "field": key,
-        "code": "unsupported_unit",
-        "message": f"Unsupported unit {u!r} for {key} (expected {canonical_unit!r})",
-    })
-    return None
+            else:
+                errors.append({"field": key, "code": "missing_reference", "message": "Converting mu_isc from %/degC requires valid isc_a"})
+                return None
+    else:
+        errors.append({"field": key, "code": "unsupported_unit", "message": f"Unsupported unit {u!r} for {key}"})
+        return None
+
+    if out is None or not math.isfinite(out):
+        errors.append({"field": key, "code": "numeric_overflow", "message": f"Converted value for {key} is non-finite"})
+        return None
+    return out
 
 
 def normalize_datasheet_fields(
@@ -340,10 +384,7 @@ def normalize_datasheet_fields(
     raw_fields: dict[str, Any],
     units: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Normalize field names and units without guessing missing fields.
-
-    Returns ``(normalized_values, conversions, errors)``.
-    """
+    """Normalize field names and units without guessing missing fields."""
     ctype = str(component_type or "").strip().upper()
     if ctype == "BTR":
         ctype = "BESS"
@@ -351,9 +392,8 @@ def normalize_datasheet_fields(
         return {}, [], [{"field": "component_type", "code": "invalid_type", "message": f"Use PAN, OND, or BESS (got {component_type!r})"}]
 
     specs = FIELD_SPECS[ctype]
-    extras = EXTRA_ALLOWED_KEYS[ctype]
+    extra_units = EXTRA_FIELD_UNITS[ctype]
     aliases = LEGACY_TO_CATALOG_KEY[ctype]
-    unit_map = {aliases.get(k, k): v for k, v in (units or {}).items()}
     errors: list[dict[str, Any]] = []
     conversions: list[dict[str, Any]] = []
 
@@ -362,7 +402,7 @@ def normalize_datasheet_fields(
         if raw_v is None:
             continue
         k = aliases.get(raw_k, raw_k)
-        if k not in specs and k not in extras:
+        if k not in specs and k not in extra_units:
             errors.append({"field": raw_k, "code": "unknown_field", "message": f"Unknown datasheet field {raw_k!r} for {ctype}"})
             continue
         if k in mapped:
@@ -370,7 +410,27 @@ def normalize_datasheet_fields(
             continue
         mapped[k] = raw_v
 
-    # Pass 1: parse reference scalars (voc_v, isc_a, nb_mppt, enums, booleans) before dependent conversions.
+    unit_map: dict[str, str] = {}
+    if units is not None:
+        if not isinstance(units, dict):
+            errors.append({"field": "units", "code": "invalid_units_map", "message": "units must be a JSON object"})
+        else:
+            for raw_uk, raw_uv in units.items():
+                if not isinstance(raw_uk, str) or not isinstance(raw_uv, str) or not raw_uv.strip():
+                    errors.append({"field": f"units.{raw_uk}", "code": "invalid_unit_value", "message": f"Unit for {raw_uk!r} must be a non-empty string"})
+                    continue
+                uk = aliases.get(raw_uk, raw_uk)
+                if uk not in specs and uk not in extra_units:
+                    errors.append({"field": f"units.{raw_uk}", "code": "unknown_unit_field", "message": f"Unit supplied for unknown field {raw_uk!r}"})
+                    continue
+                if uk not in mapped:
+                    errors.append({"field": f"units.{raw_uk}", "code": "orphaned_unit", "message": f"Unit supplied for {raw_uk!r} without a corresponding field value"})
+                    continue
+                if uk in unit_map and unit_map[uk] != raw_uv.strip():
+                    errors.append({"field": uk, "code": "duplicate_unit_alias", "message": f"Conflicting units supplied for {uk!r}: {unit_map[uk]!r} vs {raw_uv.strip()!r}"})
+                    continue
+                unit_map[uk] = raw_uv.strip()
+
     normalized: dict[str, Any] = {}
     deferred: list[tuple[str, Any]] = []
     for k, val in mapped.items():
@@ -379,35 +439,36 @@ def normalize_datasheet_fields(
             continue
         spec = specs.get(k)
         if spec is not None and spec.value_kind == "str":
+            if k in unit_map and unit_map[k] not in spec.allowed_units:
+                errors.append({"field": k, "code": "unsupported_unit", "message": f"Unsupported unit {unit_map[k]!r} for string enum {k}"})
+                continue
             if not isinstance(val, str) or not val.strip():
                 errors.append({"field": k, "code": "invalid_string", "message": f"{k} must be a non-empty string"})
             else:
                 normalized[k] = val.strip()
-        elif k == "is_bifacial":
+        elif spec is not None and spec.value_kind == "bool":
+            if k in unit_map and unit_map[k] not in spec.allowed_units:
+                errors.append({"field": k, "code": "unsupported_unit", "message": f"Unsupported unit {unit_map[k]!r} for boolean {k}"})
+                continue
             if type(val) is not bool:
-                errors.append({"field": k, "code": "invalid_bool", "message": "is_bifacial must be a strict boolean"})
+                errors.append({"field": k, "code": "invalid_bool", "message": f"{k} must be a strict boolean"})
             else:
                 normalized[k] = val
         elif k in ("three_voltage_voltages", "three_voltage_effic_max", "three_voltage_effic_euro", "three_voltage_curves"):
+            if k in unit_map:
+                errors.append({"field": k, "code": "unsupported_unit", "message": f"Unit override is not supported for structured field {k}"})
+                continue
             normalized[k] = val
         else:
             num = _finite_number(val, k, errors)
             if num is None:
                 continue
-            target_unit = spec.canonical_unit if spec is not None else {
-                "bifaciality_factor": "ratio",
-                "idc_max_per_mppt_a": "A",
-                "vnom_dc_v": "V",
-                "effic_cec_pct": "%",
-                "ac_voltage_v": "V",
-                "capacity_ah": "Ah",
-                "max_charge_current_a": "A",
-                "max_discharge_current_a": "A",
-                "usable_energy_kwh": "kWh",
-                "pcs_efficiency_pct": "%",
-            }.get(k, "")
+            if spec is not None:
+                target_unit, allowed = spec.canonical_unit, spec.allowed_units
+            else:
+                target_unit, allowed = extra_units[k]
             conv = _convert_unit(
-                k, num, unit_map.get(k), canonical_unit=target_unit,
+                k, num, unit_map.get(k), canonical_unit=target_unit, allowed_units=allowed,
                 context_vals=normalized, conversions=conversions, errors=errors,
             )
             if conv is None:
@@ -420,29 +481,46 @@ def normalize_datasheet_fields(
             else:
                 normalized[k] = conv
 
-    # Pass 2: dependent temperature-coefficient conversions (% -> mV/degC or mA/degC).
     for k, val in deferred:
         spec = specs[k]
         num = _finite_number(val, k, errors)
         if num is None:
             continue
         conv = _convert_unit(
-            k, num, unit_map.get(k), canonical_unit=spec.canonical_unit,
+            k, num, unit_map.get(k), canonical_unit=spec.canonical_unit, allowed_units=spec.allowed_units,
             context_vals=normalized, conversions=conversions, errors=errors,
         )
         if conv is not None:
             normalized[k] = conv
 
-    # Clean deterministic derivations that do NOT guess missing datasheet info:
+    # Reassemble legacy scalar 3-voltage OND declarations into structured tuples when supplied.
     if ctype == "OND":
+        for prefix, target_key in (
+            ("v_nom_eff_", "three_voltage_voltages"),
+            ("effic_max_v_", "three_voltage_effic_max"),
+            ("effic_euro_v_", "three_voltage_effic_euro"),
+        ):
+            present = [f"{prefix}{i}" for i in (1, 2, 3) if f"{prefix}{i}" in normalized]
+            if present:
+                if len(present) != 3:
+                    errors.append({"field": target_key, "code": "incomplete_three_voltage", "message": f"Supply all 3 keys {prefix}1..3 together"})
+                elif target_key in normalized:
+                    errors.append({"field": target_key, "code": "duplicate_field", "message": f"Do not mix {target_key} with {prefix}1..3"})
+                else:
+                    normalized[target_key] = [normalized.pop(f"{prefix}{i}") for i in (1, 2, 3)]
+
         if "idc_max_a" not in normalized and "idc_max_per_mppt_a" in normalized and "nb_mppt" in normalized:
-            normalized["idc_max_a"] = round(normalized["idc_max_per_mppt_a"] * normalized["nb_mppt"], 3)
-            conversions.append({
-                "field": "idc_max_a",
-                "from": "idc_max_per_mppt_a * nb_mppt",
-                "to": "A",
-                "value": normalized["idc_max_a"],
-            })
+            prod = normalized["idc_max_per_mppt_a"] * normalized["nb_mppt"]
+            if not math.isfinite(prod):
+                errors.append({"field": "idc_max_a", "code": "numeric_overflow", "message": "Derived total idc_max_a overflows float"})
+            else:
+                normalized["idc_max_a"] = round(prod, 3)
+                conversions.append({
+                    "field": "idc_max_a",
+                    "from": "idc_max_per_mppt_a * nb_mppt",
+                    "to": "A",
+                    "value": normalized["idc_max_a"],
+                })
         if "effic_euro_pct" not in normalized and "effic_cec_pct" in normalized:
             normalized["effic_euro_pct"] = normalized["effic_cec_pct"]
             conversions.append({
@@ -452,6 +530,11 @@ def normalize_datasheet_fields(
                 "note": "Used datasheet CEC weighted efficiency as EfficEuro",
             })
 
+    if ctype == "PAN" and "is_bifacial" not in normalized and "bifaciality_factor" in normalized:
+        bf = normalized["bifaciality_factor"]
+        if isinstance(bf, (int, float)) and math.isfinite(bf):
+            normalized["is_bifacial"] = bf > 0.0
+
     return normalized, conversions, errors
 
 
@@ -460,12 +543,7 @@ def compute_missing_and_confirmable(
     values: dict[str, Any],
     accepted_assumptions: set[str],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Classify missing fields into Tier-1 blocking questions and Tier-3 confirmable gaps.
-
-    Returns ``(missing_questions, confirmable_gaps, resolved_assumptions)``.
-    Tier-3 defaults are NEVER applied silently: they only populate ``resolved_assumptions``
-    when the caller explicitly lists the field key in ``accepted_assumptions``.
-    """
+    """Classify missing fields into Tier-1 blocking questions and Tier-3 confirmable gaps."""
     ctype = "BESS" if component_type.upper() == "BTR" else component_type.upper()
     specs = FIELD_SPECS[ctype]
     missing_questions: list[dict[str, Any]] = []
@@ -506,7 +584,6 @@ def compute_missing_and_confirmable(
                     "how_to_confirm": f"Supply {key} from datasheet, or include {key!r} in accepted_assumptions",
                 })
 
-    # Conditional Tier-1 requirements:
     if ctype == "PAN" and values.get("is_bifacial") is True and "bifaciality_factor" not in values:
         missing_questions.append({
             "field": "bifaciality_factor",
@@ -553,6 +630,8 @@ def _estimate_tier3_reference(ctype: str, key: str, values: dict[str, Any], spec
         v_cell = 3.2 if chem == "LFP" else 3.65
         if key == "n_cells_s" and values.get("nominal_voltage_v"):
             return max(1, int(round(float(values["nominal_voltage_v"]) / v_cell)))
+        if key in ("max_charge_current_a", "max_discharge_current_a") and values.get("rated_power_kw") and values.get("nominal_voltage_v"):
+            return round((float(values["rated_power_kw"]) * 1000.0) / float(values["nominal_voltage_v"]), 2)
         if key == "aux_power_kw" and values.get("rated_power_kw"):
             if values.get("coupling_type") == "dc_hybrid":
                 return 0.05
@@ -563,6 +642,8 @@ def _estimate_tier3_reference(ctype: str, key: str, values: dict[str, Any], spec
             return 15.0 if chem == "LFP" else 12.0
         if key == "internal_resistance_mohm" and values.get("rated_energy_kwh") and values.get("nominal_voltage_v"):
             cap_ah = (float(values["rated_energy_kwh"]) * 1000.0) / float(values["nominal_voltage_v"])
+            n_par = max(1, int(values.get("n_cells_p") or 1))
+            per_str_i10 = (cap_ah / n_par) / 10.0
             ir_mv = 15.0 if chem == "LFP" else 18.0
-            return round(max(0.1, ir_mv / max(0.1, cap_ah / 10.0)), 3)
+            return round(max(0.1, ir_mv / max(0.1, per_str_i10)), 3)
     return None

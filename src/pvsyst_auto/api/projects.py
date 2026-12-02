@@ -546,19 +546,24 @@ def pvsyst_list_components(component_type: str, library: str = "workspace",
                            min_mppt: StrictInt | None = None,
                            manufacturer: StrictStr | None = None,
                            catalog_dir: StrictStr | None = None) -> dict:
-    """List PAN, OND, BTR, GEN or REV loose files in workspace, DataRO, or an independent
-    component catalog (library='catalog' or catalog_dir set) with optional electrical filtering."""
+    """List PAN, OND, BTR, GEN or REV loose files in workspace, DataRO, or the server-approved
+    independent component catalog (library='catalog' or catalog_dir set) with electrical filtering."""
     if library == "catalog" or catalog_dir is not None:
-        from pvsyst_auto.catalog.store import CatalogStore
-        rows = CatalogStore(catalog_dir).search(
+        from pvsyst_auto.catalog.mcp_bridge import list_mcp_catalog_components
+        return list_mcp_catalog_components(
+            components().workspace,
             component_type=component_type,
-            manufacturer=manufacturer,
             query=query,
-            min_power_kw=(min_power_w / 1000.0) if min_power_w is not None else None,
-            max_power_kw=(max_power_w / 1000.0) if max_power_w is not None else None,
+            offset=offset,
+            limit=limit,
+            min_power_w=min_power_w,
+            max_power_w=max_power_w,
+            bifacial=bifacial,
+            min_system_voltage_v=min_system_voltage_v,
+            min_mppt=min_mppt,
+            manufacturer=manufacturer,
+            catalog_dir=catalog_dir,
         )
-        paged = rows[offset: offset + limit]
-        return {"library": "catalog", "catalog_dir": str(CatalogStore(catalog_dir).root), "total": len(rows), "items": paged}
     return components().list(
         component_type, library, query, offset, limit,
         min_power_w=min_power_w, max_power_w=max_power_w,
@@ -626,62 +631,41 @@ def pvsyst_build_sourced_component(
         acknowledge_inherited_model: StrictBool = False,
         strict_audit: StrictBool = False,
         accepted_assumptions: list[StrictStr] | None = None,
-        catalog_dir: StrictStr | None = None) -> dict:
+        catalog_dir: StrictStr | None = None,
+        catalog_attributes: dict[StrictStr, StrictStr | StrictBool] | None = None) -> dict:
     """Build a new user-defined PAN, OND, or Li-ion BTR from cited datasheet values (template-derived
     or zero-template). Set strict_audit=true to enforce tiered missing-field questions, non-silent
-    Tier-3 assumption confirmation (accepted_assumptions), and cross-field physics error checks; set
-    catalog_dir to also persist into an independent component catalog.
+    Tier-3 assumption confirmation (accepted_assumptions), and cross-field physics checks; set
+    catalog_dir (relative/contained under the approved catalog root) to also persist into the catalog.
 
     Canonical fields: Width/Height/Depth (m|mm), Weight (kg).
     PAN: PNom (W), ISC/Imp (A), Voc/Vmp (V), NCelS/NCelP/NDiode (count), BifacialityFactor (ratio|%),
     VMaxIEC/VMaxUL (V), MuISC (mA/degC|pct_per_degC), muVocSpec (mV/degC|pct_per_degC), muPmpReq (pct_per_degC).
     OND: PNomConv/PMaxOUT (kW), VMppMin/VMPPMax/VAbsMax/VOutConv (V), EfficMax/EfficEuro (%),
-    NbMPPT/NbInputs (count), IDCMax (A), VNomEff1..3 (V), EfficMaxV1..3/EfficEuroV1..3 (%).
+    NbMPPT/NbInputs/phases (count), IDCMax (A), VNomEff1..3 (V), EfficMaxV1..3/EfficEuroV1..3 (%).
     BTR: CapNomC10 (Ah), EnergyKWh (kWh), VNom (V), NCellSerie/NCellParall (count), ResInterne (mOhm|Ohm),
     EfficI (ratio|%), IMaxCharge/IMaxDischarge (A), CycleLife80DOD (cycles), SOHEOL (ratio|%), DureeVie20 (yr)."""
+    from pvsyst_auto.catalog.mcp_bridge import build_mcp_sourced_component
     src_dump = {key: entry.model_dump(exclude_none=True) for key, entry in sources.items()}
     decl_dump = [entry.model_dump(exclude_none=True) for entry in declarations]
-    physics_audit = None
-    if template_name is None:
-        from pvsyst_auto.catalog.pipeline import audit_datasheet, build_catalog_component
-        from pvsyst_auto.catalog.specs import normalize_datasheet_fields
-        from pvsyst_auto.catalog.validator import validate_datasheet_physics
-        raw_fields = {d["field"]: d["value"] for d in decl_dump if "field" in d and "value" in d}
-        raw_units = {d["field"]: d["unit"] for d in decl_dump if "field" in d and d.get("unit")}
-        if component_type == "BTR":
-            raw_fields.setdefault("chemistry", chemistry)
-        cat_req = {
-            "component_type": component_type,
-            "manufacturer": manufacturer,
-            "model": model,
-            "native_filename": new_name,
-            "sources": src_dump,
-            "fields": raw_fields,
-            "units": raw_units,
-            "accepted_assumptions": accepted_assumptions,
-        }
-        if strict_audit:
-            audit_res = audit_datasheet(cat_req)
-            if audit_res["status"] != "ready":
-                return {**audit_res, "dry_run": dry_run, "component_created": False}
-            physics_audit = audit_res
-        else:
-            norm_vals, _, _ = normalize_datasheet_fields(component_type, raw_fields, raw_units)
-            physics_audit = validate_datasheet_physics(component_type, norm_vals)
-
-    res = build_sourced_component(
-        components(), component_type=component_type, template_name=template_name, new_name=new_name,
-        manufacturer=manufacturer, model=model, sources=src_dump, declarations=decl_dump,
-        chemistry=chemistry, source_library=source_library, dry_run=dry_run,
-        acknowledge_inherited_model=acknowledge_inherited_model)
-    if physics_audit is not None:
-        res["physics_audit"] = physics_audit
-    if catalog_dir is not None and template_name is None and res.get("status") != "blocked":
-        from pvsyst_auto.catalog.pipeline import build_catalog_component
-        res["catalog_result"] = build_catalog_component(
-            cat_req, catalog_dir=catalog_dir, dry_run=dry_run,
-        )
-    return res
+    return build_mcp_sourced_component(
+        components(),
+        component_type=component_type,
+        new_name=new_name,
+        manufacturer=manufacturer,
+        model=model,
+        sources=src_dump,
+        declarations=decl_dump,
+        template_name=template_name,
+        chemistry=chemistry,
+        source_library=source_library,
+        dry_run=dry_run,
+        acknowledge_inherited_model=acknowledge_inherited_model,
+        strict_audit=strict_audit,
+        accepted_assumptions=accepted_assumptions,
+        catalog_dir=catalog_dir,
+        catalog_attributes=catalog_attributes,
+    )
 
 
 @categorized_tool()

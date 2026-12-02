@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from pvsyst_auto.catalog.specs import VALID_CHEMISTRIES, VALID_COUPLING_TYPES, VALID_TECHNOLS
+from pvsyst_auto.catalog.specs import FIELD_SPECS, VALID_CHEMISTRIES, VALID_COUPLING_TYPES, VALID_TECHNOLS
 
 
 def _err(errors: list[dict[str, Any]], field: str, code: str, message: str) -> None:
@@ -37,6 +37,49 @@ def _suggest(
     suggestions.append(item)
 
 
+def _sanitize_for_physics(ctype: str, values: dict[str, Any], errors: list[dict[str, Any]]) -> dict[str, Any]:
+    """Validate direct caller types & finiteness so validator never crashes on bool/NaN/Inf/str."""
+    specs = FIELD_SPECS[ctype]
+    clean: dict[str, Any] = {}
+    structured_keys = {"three_voltage_voltages", "three_voltage_effic_max", "three_voltage_effic_euro", "three_voltage_curves"}
+    for k, val in (values or {}).items():
+        if val is None:
+            continue
+        spec = specs.get(k)
+        if spec is not None and spec.value_kind == "str":
+            if not isinstance(val, str) or not val.strip():
+                _err(errors, k, "invalid_string", f"{k} must be a non-empty string")
+            else:
+                clean[k] = val.strip()
+        elif spec is not None and spec.value_kind == "bool":
+            if type(val) is not bool:
+                _err(errors, k, "invalid_bool", f"{k} must be a strict boolean")
+            else:
+                clean[k] = val
+        elif k in structured_keys:
+            clean[k] = val
+        else:
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                _err(errors, k, "invalid_number", f"{k} must be a finite number, got {val!r}")
+                continue
+            try:
+                fval = float(val)
+            except OverflowError:
+                _err(errors, k, "numeric_overflow", f"{k} overflows IEEE-754 float")
+                continue
+            if not math.isfinite(fval):
+                _err(errors, k, "non_finite", f"{k} must be finite, got {val!r}")
+                continue
+            if spec is not None and spec.value_kind == "int":
+                if not fval.is_integer():
+                    _err(errors, k, "invalid_int", f"{k} must be an integer, got {val!r}")
+                    continue
+                clean[k] = int(fval)
+            else:
+                clean[k] = fval
+    return clean
+
+
 def _validate_pan(
     v: dict[str, Any],
     errors: list[dict[str, Any]],
@@ -53,10 +96,18 @@ def _validate_pan(
     height = v.get("height_m")
     ncels = v.get("n_cells_s")
     ncelp = v.get("n_cells_p")
+    ndiode = v.get("n_diode")
 
     for k in ("pnom_w", "voc_v", "isc_a", "vmp_v", "imp_a", "width_m", "height_m", "depth_m", "weight_kg", "vmax_iec_v", "vmax_ul_v"):
         if k in v and v[k] <= 0:
             _err(errors, k, "non_positive", f"{k} must be strictly positive, got {v[k]}")
+
+    if ncels is not None and not 1 <= ncels <= 500:
+        _err(errors, "n_cells_s", "out_of_range", f"n_cells_s must be in 1..500, got {ncels}")
+    if ncelp is not None and not 1 <= ncelp <= 16:
+        _err(errors, "n_cells_p", "out_of_range", f"n_cells_p must be in 1..16, got {ncelp}")
+    if ndiode is not None and not 1 <= ndiode <= 12:
+        _err(errors, "n_diode", "out_of_range", f"n_diode must be in 1..12, got {ndiode}")
 
     if pnom is not None and 0 < pnom < 10.0:
         _err(errors, "pnom_w", "implausible_power", f"pnom_w={pnom} W is implausibly small for a PV module")
@@ -80,41 +131,51 @@ def _validate_pan(
 
     if pnom and vmp and imp and pnom > 0:
         vi_p = vmp * imp
-        rel_diff = abs(vi_p - pnom) / pnom
-        metrics["vmp_x_imp_w"] = round(vi_p, 3)
-        metrics["pnom_vi_deviation_pct"] = round(rel_diff * 100.0, 3)
-        if rel_diff > 0.015:
-            _err(
-                errors, "pnom_w", "pnom_vi_mismatch",
-                f"Vmp*Imp ({vi_p:.2f} W) differs from PNom ({pnom:.2f} W) by {rel_diff * 100:.2f}% (> 1.5%); "
-                "check whether values were copied from different power-bin columns",
-            )
-            _suggest(suggestions, field="pnom_w", observed=pnom, suggested_value=round(vi_p, 1),
-                     suggested_unit="W", reason="Verify datasheet power-bin column alignment between Pnom, Vmp, and Imp",
-                     confidence="medium")
+        if not math.isfinite(vi_p):
+            _err(errors, "pnom_w", "numeric_overflow", "Vmp * Imp overflows float")
+        else:
+            rel_diff = abs(vi_p - pnom) / pnom
+            metrics["vmp_x_imp_w"] = round(vi_p, 3)
+            metrics["pnom_vi_deviation_pct"] = round(rel_diff * 100.0, 3)
+            if rel_diff > 0.015:
+                _err(
+                    errors, "pnom_w", "pnom_vi_mismatch",
+                    f"Vmp*Imp ({vi_p:.2f} W) differs from PNom ({pnom:.2f} W) by {rel_diff * 100:.2f}% (> 1.5%); "
+                    "check whether values were copied from different power-bin columns",
+                )
+                _suggest(suggestions, field="pnom_w", observed=pnom, suggested_value=round(vi_p, 1),
+                         suggested_unit="W", reason="Verify datasheet power-bin column alignment between Pnom, Vmp, and Imp",
+                         confidence="medium")
 
     if voc and isc and vmp and imp and voc > 0 and isc > 0:
-        ff = (vmp * imp) / (voc * isc)
-        metrics["fill_factor"] = round(ff, 4)
-        if not 0.65 <= ff <= 0.89:
-            _err(errors, "vmp_v", "implausible_fill_factor",
-                 f"Computed Fill Factor {ff:.4f} is outside physical range [0.65, 0.89]")
-        elif not 0.72 <= ff <= 0.86:
-            _warn(warnings, "vmp_v", "unusual_fill_factor", f"Fill Factor {ff:.4f} is outside typical Si range [0.72, 0.86]")
+        denom = voc * isc
+        if denom > 0 and math.isfinite(denom):
+            ff = (vmp * imp) / denom
+            if math.isfinite(ff):
+                metrics["fill_factor"] = round(ff, 4)
+                if not 0.65 <= ff <= 0.89:
+                    _err(errors, "vmp_v", "implausible_fill_factor",
+                         f"Computed Fill Factor {ff:.4f} is outside physical range [0.65, 0.89]")
+                elif not 0.72 <= ff <= 0.86:
+                    _warn(warnings, "vmp_v", "unusual_fill_factor", f"Fill Factor {ff:.4f} is outside typical Si range [0.72, 0.86]")
 
-    if pnom and width and height and width > 0 and height > 0 and width <= 10.0 and height <= 10.0:
+    if pnom and width and height and 0 < width <= 10.0 and 0 < height <= 10.0:
         area_m2 = width * height
-        eta = pnom / (area_m2 * 1000.0)
-        metrics["module_area_m2"] = round(area_m2, 4)
-        metrics["stc_efficiency_pct"] = round(eta * 100.0, 2)
-        if not 0.10 <= eta <= 0.32:
-            _err(errors, "pnom_w", "implausible_efficiency",
-                 f"Computed STC efficiency {eta * 100:.2f}% (Pnom={pnom}W, area={area_m2:.3f}m2) is outside [10%, 32%]")
+        if area_m2 <= 0.0:
+            _err(errors, "width_m", "implausible_dimension", "Module area width_m * height_m underflowed to zero")
+        else:
+            eta = pnom / (area_m2 * 1000.0)
+            metrics["module_area_m2"] = round(area_m2, 4)
+            metrics["stc_efficiency_pct"] = round(eta * 100.0, 2)
+            if not 0.10 <= eta <= 0.32:
+                _err(errors, "pnom_w", "implausible_efficiency",
+                     f"Computed STC efficiency {eta * 100:.2f}% (Pnom={pnom}W, area={area_m2:.3f}m2) is outside [10%, 32%]")
 
     if voc and ncels and ncels > 0:
         voc_cell = voc / ncels
         metrics["voc_per_cell_v"] = round(voc_cell, 4)
-        if voc_cell < 0.45 and ncels % 2 == 0 and (ncelp is None or ncelp == 1):
+        half_voc = voc / (ncels // 2) if (ncels % 2 == 0 and ncels >= 2) else 0.0
+        if voc_cell < 0.45 and ncels % 2 == 0 and (ncelp is None or ncelp == 1) and 0.50 <= half_voc <= 0.85:
             _err(errors, "n_cells_s", "half_cut_cell_count_trap",
                  f"Voc/NCelS = {voc_cell:.3f} V/cell is too low; a {ncels}-cell half-cut module has "
                  f"NCelS={ncels // 2} and NCelP=2")
@@ -131,8 +192,9 @@ def _validate_pan(
         mu_v = v["mu_voc_mv_per_c"]
         if mu_v >= 0:
             _err(errors, "mu_voc_mv_per_c", "positive_temp_coeff", f"mu_voc_mv_per_c ({mu_v}) must be negative")
-            _suggest(suggestions, field="mu_voc_mv_per_c", observed=mu_v, suggested_value=-abs(mu_v),
-                     suggested_unit="mV/degC", reason="Datasheet Voc temperature coefficient is negative; minus sign likely omitted")
+            if mu_v > 0:
+                _suggest(suggestions, field="mu_voc_mv_per_c", observed=mu_v, suggested_value=-abs(mu_v),
+                         suggested_unit="mV/degC", reason="Datasheet Voc temperature coefficient is negative; minus sign likely omitted")
         elif voc and voc > 0:
             mu_v_pct = (mu_v / 1000.0) / voc * 100.0
             metrics["mu_voc_pct_per_c"] = round(mu_v_pct, 4)
@@ -144,8 +206,9 @@ def _validate_pan(
         mu_p = v["mu_pmp_pct_per_c"]
         if mu_p >= 0:
             _err(errors, "mu_pmp_pct_per_c", "positive_temp_coeff", f"mu_pmp_pct_per_c ({mu_p}) must be negative")
-            _suggest(suggestions, field="mu_pmp_pct_per_c", observed=mu_p, suggested_value=-abs(mu_p),
-                     suggested_unit="%/degC", reason="Datasheet Pmax temperature coefficient is negative; minus sign likely omitted")
+            if mu_p > 0:
+                _suggest(suggestions, field="mu_pmp_pct_per_c", observed=mu_p, suggested_value=-abs(mu_p),
+                         suggested_unit="%/degC", reason="Datasheet Pmax temperature coefficient is negative; minus sign likely omitted")
         elif -0.01 < mu_p < 0:
             _err(errors, "mu_pmp_pct_per_c", "decimal_instead_of_pct",
                  f"mu_pmp_pct_per_c={mu_p} looks like a fractional ratio instead of %/degC")
@@ -174,12 +237,20 @@ def _validate_pan(
 
     if "vmax_iec_v" in v and not 600.0 <= v["vmax_iec_v"] <= 2000.0:
         _err(errors, "vmax_iec_v", "implausible_vmax", f"VMaxIEC={v['vmax_iec_v']} V is outside [600, 2000] V")
-    if "bifaciality_factor" in v and not 0.0 <= v["bifaciality_factor"] <= 1.0:
-        _err(errors, "bifaciality_factor", "out_of_range", f"bifaciality_factor={v['bifaciality_factor']} must be in [0, 1]")
-        if 1.0 < v["bifaciality_factor"] <= 100.0:
-            _suggest(suggestions, field="bifaciality_factor", observed=v["bifaciality_factor"],
-                     suggested_value=round(v["bifaciality_factor"] / 100.0, 4), suggested_unit="ratio",
-                     reason="Percentage value supplied without '%' unit")
+
+    is_bifi = v.get("is_bifacial")
+    bf = v.get("bifaciality_factor")
+    if bf is not None:
+        if not 0.0 <= bf <= 1.0:
+            _err(errors, "bifaciality_factor", "out_of_range", f"bifaciality_factor={bf} must be in [0, 1]")
+            if 1.0 < bf <= 100.0:
+                _suggest(suggestions, field="bifaciality_factor", observed=bf,
+                         suggested_value=round(bf / 100.0, 4), suggested_unit="ratio",
+                         reason="Percentage value supplied without '%' unit")
+        elif is_bifi is True and bf == 0.0:
+            _err(errors, "bifaciality_factor", "bifacial_conflict", "is_bifacial=true requires bifaciality_factor > 0")
+        elif is_bifi is False and bf > 0.0:
+            _err(errors, "is_bifacial", "bifacial_conflict", f"is_bifacial=false conflicts with bifaciality_factor={bf} > 0")
     if "technol" in v and v["technol"] not in VALID_TECHNOLS:
         _err(errors, "technol", "invalid_enum", f"technol must be one of {VALID_TECHNOLS}")
 
@@ -201,12 +272,18 @@ def _validate_ond(
     nb_mppt = v.get("nb_mppt")
     nb_inputs = v.get("nb_inputs")
     idc_max = v.get("idc_max_a")
+    idc_per = v.get("idc_max_per_mppt_a")
+    isc_per = v.get("isc_max_per_mppt_a")
     emax = v.get("effic_max_pct")
     eeuro = v.get("effic_euro_pct")
 
-    for k in ("pnom_ac_kw", "pmax_ac_kw", "vout_ac_v", "vmpp_min_v", "vmpp_max_v", "vabs_max_v", "idc_max_a", "effic_max_pct", "effic_euro_pct"):
+    for k in ("pnom_ac_kw", "pmax_ac_kw", "vout_ac_v", "vmpp_min_v", "vmpp_max_v", "vabs_max_v",
+              "idc_max_a", "idc_max_per_mppt_a", "isc_max_per_mppt_a", "effic_max_pct", "effic_euro_pct",
+              "p_seuil_w", "width_m", "height_m", "depth_m", "weight_kg"):
         if k in v and v[k] <= 0:
             _err(errors, k, "non_positive", f"{k} must be strictly positive, got {v[k]}")
+    if "night_loss_w" in v and v["night_loss_w"] < 0:
+        _err(errors, "night_loss_w", "negative_value", f"night_loss_w cannot be negative, got {v['night_loss_w']}")
 
     if pnom is not None and pnom > 10000.0:
         _err(errors, "pnom_ac_kw", "implausible_power", f"pnom_ac_kw={pnom} kW (>10 MW) looks like W entered as kW")
@@ -217,8 +294,10 @@ def _validate_ond(
             _err(errors, "pmax_ac_kw", "pmax_lt_pnom", f"Pmax_AC ({pmax} kW) cannot be less than Pnom_AC ({pnom} kW)")
         elif pmax > pnom * 1.35:
             _warn(warnings, "pmax_ac_kw", "high_overload_ratio", f"Pmax_AC / Pnom_AC = {pmax / pnom:.2f} (> 1.35)")
+    if pnom and "p_seuil_w" in v and v["p_seuil_w"] >= pnom * 1000.0 * 0.25:
+        _err(errors, "p_seuil_w", "p_seuil_too_high", f"p_seuil_w ({v['p_seuil_w']} W) must be < 25% of Pnom_AC")
 
-    if vmin and vmax and vabs:
+    if vmin is not None and vmax is not None and vabs is not None:
         if not (vmin < vmax <= vabs):
             _err(errors, "vmpp_max_v", "voltage_order",
                  f"Require VMppMin ({vmin} V) < VMppMax ({vmax} V) <= VAbsMax ({vabs} V)")
@@ -237,9 +316,11 @@ def _validate_ond(
                 _err(errors, "vout_ac_v", "phase_voltage_mismatch",
                      f"Three-phase inverter AC voltage {vout} V is outside [190, 1500] V")
 
-    if nb_mppt is not None and nb_mppt < 1:
-        _err(errors, "nb_mppt", "invalid_mppt", "nb_mppt must be >= 1")
-    if nb_mppt and nb_inputs and nb_inputs < nb_mppt:
+    if nb_mppt is not None and not 1 <= nb_mppt <= 64:
+        _err(errors, "nb_mppt", "invalid_mppt", f"nb_mppt must be in 1..64, got {nb_mppt}")
+    if nb_inputs is not None and not 1 <= nb_inputs <= 256:
+        _err(errors, "nb_inputs", "invalid_inputs", f"nb_inputs must be in 1..256, got {nb_inputs}")
+    if nb_mppt is not None and nb_inputs is not None and nb_mppt >= 1 and nb_inputs < nb_mppt:
         _err(errors, "nb_inputs", "inputs_lt_mppt", f"nb_inputs ({nb_inputs}) cannot be less than nb_mppt ({nb_mppt})")
 
     if emax is not None:
@@ -247,8 +328,8 @@ def _validate_ond(
             _err(errors, "effic_max_pct", "ratio_as_pct", f"effic_max_pct={emax} looks like a ratio instead of %")
             _suggest(suggestions, field="effic_max_pct", observed=emax, suggested_value=round(emax * 100.0, 2),
                      suggested_unit="%", reason="Efficiency <= 1.0 looks like ratio (e.g. 0.986 -> 98.6%)")
-        elif not 80.0 <= emax <= 99.6:
-            _err(errors, "effic_max_pct", "implausible_efficiency", f"EfficMax ({emax}%) is outside [80.0, 99.6]%")
+        elif not 50.0 <= emax <= 99.8:
+            _err(errors, "effic_max_pct", "implausible_efficiency", f"EfficMax ({emax}%) is outside [50.0, 99.8]%")
     if eeuro is not None:
         if 0 < eeuro <= 1.0:
             _err(errors, "effic_euro_pct", "ratio_as_pct", f"effic_euro_pct={eeuro} looks like a ratio instead of %")
@@ -259,18 +340,31 @@ def _validate_ond(
         elif emax and emax - eeuro > 5.0:
             _warn(warnings, "effic_euro_pct", "wide_efficiency_gap", f"EfficMax - EfficEuro = {emax - eeuro:.2f}% (> 5%)")
 
-    if idc_max and vmax and pnom and nb_mppt:
-        per_mppt = idc_max / nb_mppt
+    if idc_max is not None and idc_per is not None and nb_mppt and nb_mppt >= 1:
+        expected_total = idc_per * nb_mppt
+        if expected_total > 0 and abs(idc_max - expected_total) / expected_total > 0.05:
+            _err(
+                errors, "idc_max_a", "idc_total_per_mppt_conflict",
+                f"idc_max_a ({idc_max} A) conflicts with idc_max_per_mppt_a * nb_mppt ({expected_total:.2f} A)",
+            )
+
+    if idc_max and vmax and pnom and nb_mppt and nb_mppt >= 1:
+        per_mppt = idc_per if idc_per is not None else (idc_max / nb_mppt)
         metrics["idc_max_per_mppt_a"] = round(per_mppt, 3)
-        max_dc_kw = (idc_max * vmax) / 1000.0
-        metrics["max_dc_power_at_vmpp_max_kw"] = round(max_dc_kw, 2)
-        if max_dc_kw < pnom * 0.90:
+        if isc_per is not None and isc_per < per_mppt:
+            _err(errors, "isc_max_per_mppt_a", "isc_lt_idc",
+                 f"isc_max_per_mppt_a ({isc_per} A) cannot be less than per-MPPT operating current ({per_mppt:.2f} A)")
+        eff_factor = (emax / 100.0) if (emax and 50.0 <= emax <= 99.8) else 1.0
+        max_ac_from_dc_kw = (idc_max * vmax / 1000.0) * eff_factor
+        metrics["max_dc_power_at_vmpp_max_kw"] = round((idc_max * vmax) / 1000.0, 2)
+        metrics["max_ac_from_dc_ceiling_kw"] = round(max_ac_from_dc_kw, 2)
+        if max_ac_from_dc_kw + 1e-6 < pnom:
             _err(
                 errors, "idc_max_a", "idc_too_low_for_pnom",
-                f"Total idc_max_a ({idc_max} A) * VMppMax ({vmax} V) = {max_dc_kw:.1f} kW < 90% of Pnom ({pnom} kW); "
-                "did you enter per-MPPT current instead of total DC current?",
+                f"Total idc_max_a ({idc_max} A) * VMppMax ({vmax} V) * eta ({eff_factor:.3f}) = {max_ac_from_dc_kw:.2f} kW "
+                f"< Pnom_AC ({pnom} kW); inverter cannot physically deliver rated AC power",
             )
-            if nb_mppt > 1 and (idc_max * nb_mppt * vmax) / 1000.0 >= pnom * 0.90:
+            if nb_mppt > 1 and (idc_max * nb_mppt * vmax / 1000.0) * eff_factor >= pnom:
                 _suggest(
                     suggestions, field="idc_max_a", observed=idc_max,
                     suggested_value=round(idc_max * nb_mppt, 2), suggested_unit="A",
@@ -302,23 +396,40 @@ def _validate_bess(
     dod = v.get("dod_max_pct")
     cycles = v.get("cycle_life_80dod")
     ncels = v.get("n_cells_s")
+    ncelp = v.get("n_cells_p")
 
     if coupling is not None and coupling not in VALID_COUPLING_TYPES:
         _err(errors, "coupling_type", "invalid_enum", f"coupling_type must be one of {VALID_COUPLING_TYPES}")
     if "chemistry" in v and chem not in VALID_CHEMISTRIES:
         _err(errors, "chemistry", "invalid_enum", f"chemistry must be one of {VALID_CHEMISTRIES}")
 
-    for k in ("rated_energy_kwh", "rated_power_kw", "nominal_voltage_v", "dod_max_pct", "ac_voltage_v", "capacity_ah"):
+    for k in ("rated_energy_kwh", "rated_power_kw", "nominal_voltage_v", "dod_max_pct", "ac_voltage_v",
+              "capacity_ah", "usable_energy_kwh", "max_charge_current_a", "max_discharge_current_a",
+              "internal_resistance_mohm", "lifetime_years_20c", "width_m", "height_m", "depth_m", "weight_kg"):
         if k in v and v[k] <= 0:
             _err(errors, k, "non_positive", f"{k} must be strictly positive, got {v[k]}")
+    if "aux_power_kw" in v:
+        if v["aux_power_kw"] < 0:
+            _err(errors, "aux_power_kw", "negative_value", f"aux_power_kw cannot be negative, got {v['aux_power_kw']}")
+        elif power and v["aux_power_kw"] >= power * 0.25:
+            _err(errors, "aux_power_kw", "implausible_aux_power", f"aux_power_kw ({v['aux_power_kw']} kW) exceeds 25% of rated_power_kw")
+    if "pcs_efficiency_pct" in v:
+        pe = v["pcs_efficiency_pct"]
+        if not 80.0 <= pe <= 99.6:
+            _err(errors, "pcs_efficiency_pct", "implausible_pcs_efficiency", f"pcs_efficiency_pct ({pe}%) must be in [80.0, 99.6]%")
+    if ncels is not None and not 1 <= ncels <= 500:
+        _err(errors, "n_cells_s", "out_of_range", f"n_cells_s must be in 1..500, got {ncels}")
+    if ncelp is not None and not 1 <= ncelp <= 200:
+        _err(errors, "n_cells_p", "out_of_range", f"n_cells_p must be in 1..200, got {ncelp}")
 
     if energy and power and energy > 0:
         c_rate = power / energy
         metrics["c_rate"] = round(c_rate, 3)
         metrics["duration_hours"] = round(energy / power, 2)
-        if not 0.05 <= c_rate <= 4.0:
-            _err(errors, "rated_power_kw", "implausible_c_rate",
-                 f"C-rate P/E = {c_rate:.2f}C is outside [0.05C, 4.0C]; check kW/kWh units")
+        if c_rate > 10.0:
+            _err(errors, "rated_power_kw", "implausible_c_rate", f"C-rate P/E = {c_rate:.2f}C exceeds 10C; check kW/kWh units")
+        elif c_rate < 0.05:
+            _warn(warnings, "rated_power_kw", "long_duration_bess", f"C-rate {c_rate:.3f}C (> 20h duration); verify kW/kWh units")
         elif c_rate > 1.05:
             _warn(warnings, "rated_power_kw", "high_c_rate", f"C-rate {c_rate:.2f}C exceeds typical 1C stationary BESS")
 
@@ -327,10 +438,17 @@ def _validate_bess(
         metrics["derived_capacity_ah"] = round(derived_ah, 2)
         if "capacity_ah" in v and v["capacity_ah"] > 0:
             rel_diff = abs(v["capacity_ah"] * vnom / 1000.0 - energy) / energy
-            if rel_diff > 0.03:
+            if rel_diff > 0.01:
                 _err(errors, "capacity_ah", "energy_ah_mismatch",
                      f"capacity_ah*Vnom/1000 ({v['capacity_ah'] * vnom / 1000.0:.2f} kWh) differs from "
-                     f"rated_energy_kwh ({energy:.2f} kWh) by {rel_diff * 100:.1f}% (> 3%)")
+                     f"rated_energy_kwh ({energy:.2f} kWh) by {rel_diff * 100:.2f}% (> 1%)")
+
+    if power and vnom and vnom > 0:
+        min_req_i = (power * 1000.0) / vnom
+        for ik in ("max_charge_current_a", "max_discharge_current_a"):
+            if ik in v and v[ik] > 0 and v[ik] < min_req_i * 0.85:
+                _err(errors, ik, "current_too_low_for_power",
+                     f"{ik} ({v[ik]} A) * Vnom ({vnom} V) = {v[ik] * vnom / 1000.0:.2f} kW < 85% of rated_power_kw ({power} kW)")
 
     if vnom and ncels and ncels > 0 and chem in VALID_CHEMISTRIES:
         v_cell = vnom / ncels
@@ -340,8 +458,9 @@ def _validate_bess(
             _err(errors, "n_cells_s", "cell_voltage_out_of_range",
                  f"VNom/NCellSerie ({v_cell:.3f} V/cell) is outside {chem} window ({lo}, {hi}) V")
             rec_ns = max(1, int(round(vnom / (3.2 if chem == "LFP" else 3.65))))
-            _suggest(suggestions, field="n_cells_s", observed=ncels, suggested_value=rec_ns,
-                     reason=f"For {chem} at {vnom} V, expected ~{rec_ns} series cells")
+            if lo < (vnom / rec_ns) < hi:
+                _suggest(suggestions, field="n_cells_s", observed=ncels, suggested_value=rec_ns,
+                         reason=f"For {chem} at {vnom} V, expected ~{rec_ns} series cells")
 
     if rte is not None:
         if 0 < rte <= 1.0:
@@ -357,7 +476,17 @@ def _validate_bess(
     if dod is not None and not 50.0 <= dod <= 100.0:
         _err(errors, "dod_max_pct", "implausible_dod", f"dod_max_pct ({dod}%) must be in [50%, 100%]")
     if energy and dod:
-        metrics["usable_energy_kwh"] = round(energy * (dod / 100.0), 3)
+        expected_usable = round(energy * (dod / 100.0), 3)
+        if "usable_energy_kwh" in v:
+            u_e = v["usable_energy_kwh"]
+            if u_e > energy * 1.001:
+                _err(errors, "usable_energy_kwh", "usable_gt_rated", f"usable_energy_kwh ({u_e}) cannot exceed rated_energy_kwh ({energy})")
+            elif abs(u_e - expected_usable) / energy > 0.03:
+                _err(errors, "usable_energy_kwh", "usable_dod_mismatch",
+                     f"usable_energy_kwh ({u_e} kWh) diverges from rated_energy_kwh * DoD ({expected_usable} kWh) by > 3%")
+            metrics["usable_energy_kwh"] = round(u_e, 3)
+        else:
+            metrics["usable_energy_kwh"] = expected_usable
     if cycles is not None and not 500 <= cycles <= 30000:
         _err(errors, "cycle_life_80dod", "implausible_cycles", f"cycle_life_80dod ({cycles}) must be in [500, 30000]")
     if "coulombic_efficiency" in v and not 0.88 <= v["coulombic_efficiency"] <= 0.99:
@@ -365,11 +494,13 @@ def _validate_bess(
     if "soh_eol" in v and not 0.50 <= v["soh_eol"] <= 0.95:
         _err(errors, "soh_eol", "implausible_soh_eol", "soh_eol must be in [0.50, 0.95]")
     if "internal_resistance_mohm" in v and "derived_capacity_ah" in metrics:
-        drop_mv = (metrics["derived_capacity_ah"] / 10.0) * v["internal_resistance_mohm"]
+        n_par = max(1, int(ncelp or 1))
+        per_str_i10 = (metrics["derived_capacity_ah"] / n_par) / 10.0
+        drop_mv = per_str_i10 * v["internal_resistance_mohm"]
         metrics["ir_drop_i10_mv"] = round(drop_mv, 2)
         if drop_mv > 40.0:
             _err(errors, "internal_resistance_mohm", "excessive_ir_drop",
-                 f"Per-cell internal resistance {v['internal_resistance_mohm']} mOhm yields {drop_mv:.1f} mV drop at I10 (> 40 mV)")
+                 f"Per-cell internal resistance {v['internal_resistance_mohm']} mOhm yields {drop_mv:.1f} mV drop at per-string I10 (> 40 mV)")
 
 
 def validate_datasheet_physics(component_type: str, values: dict[str, Any]) -> dict[str, Any]:
@@ -380,14 +511,16 @@ def validate_datasheet_physics(component_type: str, values: dict[str, Any]) -> d
     suggestions: list[dict[str, Any]] = []
     metrics: dict[str, Any] = {}
 
-    if ctype == "PAN":
-        _validate_pan(values, errors, warnings, suggestions, metrics)
-    elif ctype == "OND":
-        _validate_ond(values, errors, warnings, suggestions, metrics)
-    elif ctype == "BESS":
-        _validate_bess(values, errors, warnings, suggestions, metrics)
-    else:
+    if ctype not in FIELD_SPECS:
         _err(errors, "component_type", "invalid_type", f"Unsupported component_type {component_type!r}")
+    else:
+        clean = _sanitize_for_physics(ctype, values, errors)
+        if ctype == "PAN":
+            _validate_pan(clean, errors, warnings, suggestions, metrics)
+        elif ctype == "OND":
+            _validate_ond(clean, errors, warnings, suggestions, metrics)
+        elif ctype == "BESS":
+            _validate_bess(clean, errors, warnings, suggestions, metrics)
 
     return {
         "valid": len(errors) == 0,

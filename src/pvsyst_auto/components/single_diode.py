@@ -203,12 +203,20 @@ def _build_ond_curve_points(*, pnom_w: float, p_seuil: float, effic_max_pct: flo
         for frac, floor, drop in ((0.03, 0.85, 4.5), (0.05, 0.88, 3.0), (0.10, 0.92, 1.6),
                                   (0.20, 0.94, 0.6), (0.30, 0.95, 0.2), (0.50, 0.98, 0.0), (1.00, 0.94, 0.4))
     )
-    points: list[tuple[int, int]] = [(int(round(p_seuil)), 0)]
-    p_in_max = pnom_w / fracs_and_etas[-1][1]
+    p0 = int(round(p_seuil))
+    points: list[tuple[int, int]] = [(p0, 0)]
+    p_in_max = max(p0 + len(fracs_and_etas), int(round(pnom_w / fracs_and_etas[-1][1])))
+    use_shifted = p_in_max * fracs_and_etas[0][0] <= p0 + 1
+    span = max(len(fracs_and_etas), p_in_max - p0)
     for frac, eta in fracs_and_etas:
-        p_in = max(points[-1][0] + 1, int(round(p_in_max * frac)))
-        p_out_cap = min(p_in, int(math.floor(p_in * eta_max + 1e-9)))
-        points.append((p_in, max(points[-1][1] + 1, min(p_out_cap, int(round(p_in * eta))))))
+        raw_in = int(round(p0 + span * frac)) if use_shifted else int(round(p_in_max * frac))
+        p_in = max(points[-1][0] + 1, raw_in)
+        net_cap = max(1, int(math.floor((p_in - p0) * eta_max + 1e-9)))
+        eff_cap = min(p_in, int(math.floor(p_in * eta_max + 1e-9)))
+        target_out = min(eff_cap, int(round(p_in * eta)))
+        if use_shifted or p_in < p0 * 5:
+            target_out = min(target_out, net_cap)
+        points.append((p_in, max(points[-1][1] + 1, min(eff_cap, target_out))))
     return points
 
 
@@ -313,18 +321,23 @@ def synthesize_ond_from_datasheet(
                     pout = _pos_finite(pt[1], f"{tag}[{p_i}][1]", allow_zero=True)
                     if pout > pin + 1e-6:
                         raise ValueError(f"{tag}[{p_i}] p_out ({pout}) cannot exceed p_in ({pin})")
+                    if pin > 0 and (pout / pin) * 100.0 > emax_tri[idx_v] + 0.05:
+                        raise ValueError(f"{tag}[{p_i}] efficiency exceeds declared EfficMaxV[{idx_v}] ({emax_tri[idx_v]}%)")
                     if parsed_pts:
                         if pin <= parsed_pts[-1][0]:
                             raise ValueError(f"{tag}[{p_i}] p_in must be strictly increasing")
                         if pout < parsed_pts[-1][1]:
                             raise ValueError(f"{tag}[{p_i}] p_out must be non-decreasing")
+                    elif pin + 1e-6 < p_seuil and pout > 0:
+                        raise ValueError(f"{tag}[0] positive output below PSeuil ({p_seuil} W)")
                     parsed_pts.append((pin, pout))
                 v_curves[tag] = parsed_pts
             else:
                 v_curves[tag] = _build_ond_curve_points(pnom_w=pnom_w, p_seuil=p_seuil, effic_max_pct=emax_tri[idx_v], effic_euro_pct=eeuro_tri[idx_v])
         points = v_curves["ProfilPIOV2"]
 
-    p_in_eff_max = float(points[min(6, len(points) - 1)][0])
+    pos_pts = [pt for pt in points if pt[0] > 0 and pt[1] > 0]
+    p_in_eff_max = float(max(pos_pts, key=lambda pt: pt[1] / pt[0])[0]) if pos_pts else float(points[-1][0])
     i_nom_ac = round(pnom_w / (v_out if phases == 1 else math.sqrt(3.0) * v_out), 3)
     night_loss = (
         _pos_finite(night_loss_w, "Night_Loss", allow_zero=True)
@@ -410,13 +423,14 @@ def synthesize_btr_from_datasheet(
         )
     eff_energy_kwh = round((cap_ah * eff_vnom) / 1000.0, 3)
 
+    per_string_i10 = (cap_ah / n_cells_p) / 10.0
     if internal_resistance_mohm is not None:
         res_ohm = _pos_finite(internal_resistance_mohm, "ResInterne") / 1000.0
-        drop_mv = (cap_ah / 10.0) * res_ohm * 1000.0
+        drop_mv = per_string_i10 * res_ohm * 1000.0
         if drop_mv > 40.0:
-            raise ValueError(f"Per-cell internal resistance {internal_resistance_mohm} mOhm produces {drop_mv:.1f} mV drop at I10, exceeding 40 mV/cell")
+            raise ValueError(f"Per-cell internal resistance {internal_resistance_mohm} mOhm produces {drop_mv:.1f} mV drop at per-string I10, exceeding 40 mV/cell")
     else:
-        res_ohm = max(0.0001, round((chem["ir_drop_i10_mv"] / 1000.0) / max(0.1, cap_ah / 10.0), 5))
+        res_ohm = max(0.0001, round((chem["ir_drop_i10_mv"] / 1000.0) / max(0.1, per_string_i10), 5))
 
     eff_i = _pos_finite(coulombic_efficiency, "EfficI") if coulombic_efficiency is not None else chem["coulombic_eff"]
     if not 0.88 <= eff_i <= 0.99:
