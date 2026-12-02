@@ -201,14 +201,16 @@ def select_bess_from_catalog(
     )
     if coupling_type is not None and coupling_type not in VALID_COUPLING_TYPES:
         raise ValueError(f"coupling_type must be one of {VALID_COUPLING_TYPES}")
+    if grid_ac_voltage_v is not None:
+        grid_ac_voltage_v = _finite_float(grid_ac_voltage_v, "grid_ac_voltage_v", minimum=50.0, maximum=100_000.0)
     if hybrid_battery_v_range is not None:
-        if len(hybrid_battery_v_range) != 2:
+        if not isinstance(hybrid_battery_v_range, (list, tuple)) or len(hybrid_battery_v_range) != 2:
             raise ValueError("hybrid_battery_v_range must be a (v_min, v_max) pair")
         v_lo = _finite_float(hybrid_battery_v_range[0], "hybrid_battery_v_range[0]", minimum=12.0, maximum=2000.0)
         v_hi = _finite_float(hybrid_battery_v_range[1], "hybrid_battery_v_range[1]", minimum=v_lo, maximum=2000.0)
         hybrid_battery_v_range = (v_lo, v_hi)
-    if type(guarantee_eol_capacity) is not bool:
-        raise ValueError("guarantee_eol_capacity must be a strict boolean")
+    if type(guarantee_eol_capacity) is not bool or type(verified_only) is not bool:
+        raise ValueError("guarantee_eol_capacity and verified_only must be strict booleans")
     if type(max_units) is not int or not 1 <= max_units <= 500:
         raise ValueError("max_units must be an integer in 1..500")
     if type(top_k) is not int or not 1 <= top_k <= 10:

@@ -780,23 +780,23 @@ def select_pv_inverter_from_catalog(
     tol_pct = _finite_float(capacity_tolerance_pct, "capacity_tolerance_pct", minimum=0.5, maximum=50.0)
     if voltage_standard not in ("IEC", "UL"):
         raise ValueError("voltage_standard must be 'IEC' or 'UL'")
+    if ac_voltage_v is not None:
+        ac_voltage_v = _finite_float(ac_voltage_v, "ac_voltage_v", minimum=50.0, maximum=100_000.0)
+    if phases is not None and (type(phases) is not int or phases not in (1, 3)):
+        raise ValueError("phases must be integer 1 or 3")
     if type(orientation_count) is not int or not 1 <= orientation_count <= 32:
         raise ValueError("orientation_count must be an integer in 1..32")
     if type(top_k) is not int or not 1 <= top_k <= 10:
         raise ValueError("top_k must be an integer in 1..10")
-    if type(fallback_to_workspace_generic) is not bool:
-        raise ValueError("fallback_to_workspace_generic must be a strict boolean")
+    if type(verified_only) is not bool or type(fallback_to_workspace_generic) is not bool:
+        raise ValueError("verified_only and fallback_to_workspace_generic must be strict booleans")
 
     temp_plan = resolve_design_temperatures(
         meteo_csv=meteo_csv, min_ambient_c=min_ambient_c, cold_safety_margin_c=cold_safety_margin_c,
         min_operating_c=min_operating_c, max_operating_c=max_operating_c,
     )
     if not temp_plan.get("ready"):
-        return {
-            "status": "needs_input", "pan_component_id": pan_component_id,
-            "missing_inputs": temp_plan["missing_inputs"], "questions": temp_plan["questions"],
-            "top_candidates": [], "rejected_candidates": [],
-        }
+        return {"status": "needs_input", "pan_component_id": pan_component_id, "missing_inputs": temp_plan["missing_inputs"], "questions": temp_plan["questions"], "top_candidates": [], "rejected_candidates": []}
 
     pan_rec = catalog.get(pan_component_id)
     pan_entry = pan_rec["entry"]
@@ -894,7 +894,4 @@ def select_pv_inverter_from_catalog(
                     "Final investment conclusion MUST be blocked until verified datasheet equipment is ingested."
                 ],
             }
-    return {
-        "status": "blocked_no_match", **base_meta, "recommended": None, "top_candidates": [],
-        "rejected_candidates": rejected, "gap_specification": gap_spec, "used_generic_fallback": False,
-    }
+    return {"status": "blocked_no_match", **base_meta, "recommended": None, "top_candidates": [], "rejected_candidates": rejected, "gap_specification": gap_spec, "used_generic_fallback": False}

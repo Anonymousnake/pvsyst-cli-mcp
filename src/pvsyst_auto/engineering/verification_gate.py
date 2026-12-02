@@ -104,18 +104,28 @@ def audit_bess_energy_balance(
         })
 
     observed_rte_pct = round((dis / ch) * 100.0, 2)
-    if observed_rte_pct > 100.5:
+    soc_delta = _opt_float(bess_metrics.get("soc_delta_kwh"))
+    enough_cycling = ch >= max(10.0 * soc_margin, 500.0)
+    if soc_delta is not None:
+        eff_dis = max(0.0, dis - soc_delta)
+        eval_rte_pct = round((eff_dis / ch) * 100.0, 2)
+        check_rte = True
+    else:
+        eval_rte_pct = observed_rte_pct
+        check_rte = enough_cycling
+
+    if check_rte and eval_rte_pct > 100.5:
         findings.append({
             "code": "BESS_ENERGY_IMBALANCE",
             "light": "red",
             "metric": "observed_rte_pct",
-            "observed": observed_rte_pct,
+            "observed": eval_rte_pct,
             "threshold": 100.0,
             "unit": "%",
-            "message": f"Simulated BESS RTE ({observed_rte_pct:.1f}%) exceeds physical 100% bound.",
+            "message": f"Simulated BESS RTE ({eval_rte_pct:.1f}%) exceeds physical 100% bound.",
         })
-    elif expected_rte_pct is not None and math.isfinite(expected_rte_pct):
-        diff_pp = abs(observed_rte_pct - float(expected_rte_pct))
+    elif check_rte and expected_rte_pct is not None and math.isfinite(expected_rte_pct):
+        diff_pp = abs(eval_rte_pct - float(expected_rte_pct))
         if diff_pp > RED_BESS_RTE_DIVERGENCE_PP:
             findings.append({
                 "code": "BESS_RTE_DIVERGENCE",
@@ -125,7 +135,7 @@ def audit_bess_energy_balance(
                 "threshold": RED_BESS_RTE_DIVERGENCE_PP,
                 "unit": "pp",
                 "message": (
-                    f"Simulated BESS RTE ({observed_rte_pct:.1f}%) diverges by {diff_pp:.1f} pp "
+                    f"Simulated BESS RTE ({eval_rte_pct:.1f}%) diverges by {diff_pp:.1f} pp "
                     f"from catalog/declared RTE ({expected_rte_pct:.1f}%)."
                 ),
             })
@@ -411,9 +421,9 @@ def evaluate_verification_gate(
         step_min = diagnostics.get("step_minutes")
         if isinstance(rows, int) and isinstance(step_min, (int, float)) and step_min > 0:
             sim_hours = rows * (float(step_min) / 60.0)
-            if 0 < sim_hours < 8000.0:
+            if 0 < sim_hours < 8736.0:
                 assumptions_disclosure.append(
-                    f"Simulation CSV covers {sim_hours:.1f} hours (< 8000h full-year threshold); yield is preliminary."
+                    f"Simulation CSV covers {sim_hours:.1f} hours (< 8736h full-year threshold); yield is preliminary."
                 )
 
     assumptions_disclosure = list(dict.fromkeys(assumptions_disclosure))
