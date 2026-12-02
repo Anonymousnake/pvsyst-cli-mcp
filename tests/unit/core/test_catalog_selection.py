@@ -459,5 +459,30 @@ class TestCatalogBessSelection(unittest.TestCase):
                 )
 
 
+        # Verify MCP pvsyst_suggest_sizing rejects path traversal in catalog_dir / meteo_csv
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from pvsyst_auto.api.engineering import pvsyst_suggest_sizing
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            (ws / "UserData" / "ComponentCatalog").mkdir(parents=True)
+            with patch("pvsyst_auto.api.engineering.cli", return_value=SimpleNamespace(workspace=ws)):
+                with self.assertRaises(ValueError):
+                    pvsyst_suggest_sizing(
+                        pan_name="PAN_X",
+                        ond_name="auto",
+                        target_dc_kw=100.0,
+                        catalog_selection={"catalog_dir": "../outside_dir", "min_ambient_c": -10.0},
+                    )
+                with self.assertRaises(ValueError):
+                    pvsyst_suggest_sizing(
+                        pan_name="PAN_X",
+                        ond_name="auto",
+                        target_dc_kw=100.0,
+                        catalog_selection={"meteo_csv": "../outside.csv"},
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -430,6 +430,7 @@ def optimize_bess_sizing(
         from pvsyst_auto.engineering.catalog_bess_selection import select_bess_from_catalog
 
         cb_cfg = dict(catalog_bess)
+        allowed_root_raw = cb_cfg.pop("_allowed_root", None)
         allowed_cb_keys = {
             "catalog_dir", "target_net_ac_kwh", "target_ac_power_kw", "coupling_type",
             "grid_ac_voltage_v", "hybrid_battery_v_range", "guarantee_eol_capacity",
@@ -438,7 +439,10 @@ def optimize_bess_sizing(
         unknown_cb = sorted(set(cb_cfg) - allowed_cb_keys)
         if unknown_cb:
             raise ValueError(f"Unknown catalog_bess parameter(s): {', '.join(unknown_cb)}")
-        cat_store = CatalogStore(cb_cfg.pop("catalog_dir", None))
+        cat_store = CatalogStore(
+            cb_cfg.pop("catalog_dir", None),
+            allowed_root=Path(allowed_root_raw) if allowed_root_raw is not None else None,
+        )
         target_kwh = float(cb_cfg.pop("target_net_ac_kwh", max((v for v in bess_grid if v > 0), default=100.0)))
         target_kw = cb_cfg.pop("target_ac_power_kw", None)
         catalog_bess_meta = select_bess_from_catalog(
