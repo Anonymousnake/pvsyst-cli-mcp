@@ -321,8 +321,8 @@ class RoofAutoLayoutTests(unittest.TestCase):
             # P1 #2: Voltage-blocked OND (VAbsMax=200V) propagates electrical sizing failure instead of falling back to 18 modules
             low_v_ond = synthesize_ond_from_datasheet(
                 manufacturer="RoofInv", model="LowV50K", pnom_ac_kw=50.0, pmax_ac_kw=55.0,
-                vmpp_min_v=100.0, vmpp_max_v=180.0, vabs_max_v=200.0,
-                nb_mppt=4, nb_inputs=8, idc_max_a=140.0, effic_max_pct=98.0, effic_euro_pct=97.5,
+                vmpp_min_v=160.0, vmpp_max_v=180.0, vabs_max_v=200.0,
+                nb_mppt=4, nb_inputs=8, idc_max_a=300.0, effic_max_pct=98.0, effic_euro_pct=97.5,
             )[0]
             write_utf8_crlf(ws / "ComposPV" / "Inverters" / "LowV_50kW.OND", low_v_ond)
             base_auto_req = {
@@ -541,7 +541,7 @@ class RoofAutoLayoutTests(unittest.TestCase):
             narrow_ond = synthesize_ond_from_datasheet(
                 manufacturer="RoofInv", model="Narrow600_25K", pnom_ac_kw=25.0, pmax_ac_kw=28.0,
                 vmpp_min_v=200.0, vmpp_max_v=550.0, vabs_max_v=600.0,
-                nb_mppt=2, nb_inputs=4, idc_max_a=40.0, effic_max_pct=98.5, effic_euro_pct=98.1,
+                nb_mppt=2, nb_inputs=4, idc_max_a=50.0, effic_max_pct=98.5, effic_euro_pct=98.1,
             )[0]
             write_utf8_crlf(ws / "ComposPV" / "Inverters" / "Narrow600_25kW.OND", narrow_ond)
             hyd_nar, _ = hydrate_house_auto_layout(
