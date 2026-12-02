@@ -458,7 +458,54 @@ def normalize_datasheet_fields(
             if k in unit_map:
                 errors.append({"field": k, "code": "unsupported_unit", "message": f"Unit override is not supported for structured field {k}"})
                 continue
-            normalized[k] = val
+            if k == "three_voltage_curves":
+                if not isinstance(val, dict) or not val:
+                    errors.append({"field": k, "code": "invalid_structure", "message": f"{k} must be a non-empty dict of ProfilPIOV1..3 curves"})
+                    continue
+                valid_curves: dict[str, list[list[float]]] = {}
+                bad_curve = False
+                for tag, pts in val.items():
+                    if tag not in ("ProfilPIOV1", "ProfilPIOV2", "ProfilPIOV3") or not isinstance(pts, list) or not 4 <= len(pts) <= 11:
+                        errors.append({"field": k, "code": "invalid_structure", "message": f"{k}.{tag} must be ProfilPIOV1..3 with 4..11 [p_in, p_out] points"})
+                        bad_curve = True
+                        break
+                    clean_pts: list[list[float]] = []
+                    for idx_p, pt in enumerate(pts):
+                        if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+                            errors.append({"field": k, "code": "invalid_structure", "message": f"{k}.{tag}[{idx_p}] must be a [p_in, p_out] pair"})
+                            bad_curve = True
+                            break
+                        px = _finite_number(pt[0], f"{k}.{tag}[{idx_p}][0]", errors)
+                        py = _finite_number(pt[1], f"{k}.{tag}[{idx_p}][1]", errors)
+                        if px is None or py is None:
+                            bad_curve = True
+                            break
+                        clean_pts.append([px, py])
+                    if bad_curve:
+                        break
+                    valid_curves[tag] = clean_pts
+                if not bad_curve:
+                    normalized[k] = valid_curves
+            else:
+                if not isinstance(val, (list, tuple)) or len(val) != 3:
+                    errors.append({"field": k, "code": "invalid_structure", "message": f"{k} must be a list of exactly 3 finite numbers"})
+                    continue
+                nums: list[float] = []
+                bad_seq = False
+                for idx_i, item in enumerate(val):
+                    n = _finite_number(item, f"{k}[{idx_i}]", errors)
+                    if n is None:
+                        bad_seq = True
+                        break
+                    nums.append(n)
+                if not bad_seq:
+                    if k == "three_voltage_voltages" and not (nums[0] < nums[1] < nums[2] and nums[0] > 0):
+                        errors.append({"field": k, "code": "invalid_order", "message": "three_voltage_voltages must be 3 strictly increasing positive voltages"})
+                        continue
+                    if k != "three_voltage_voltages" and any(not 50.0 <= n <= 99.8 for n in nums):
+                        errors.append({"field": k, "code": "out_of_range", "message": f"{k} values must be in [50.0, 99.8] %"})
+                        continue
+                    normalized[k] = nums
         else:
             num = _finite_number(val, k, errors)
             if num is None:
@@ -507,7 +554,19 @@ def normalize_datasheet_fields(
                 elif target_key in normalized:
                     errors.append({"field": target_key, "code": "duplicate_field", "message": f"Do not mix {target_key} with {prefix}1..3"})
                 else:
-                    normalized[target_key] = [normalized.pop(f"{prefix}{i}") for i in (1, 2, 3)]
+                    vals3 = [normalized.pop(f"{prefix}{i}") for i in (1, 2, 3)]
+                    if target_key == "three_voltage_voltages" and not (vals3[0] < vals3[1] < vals3[2] and vals3[0] > 0):
+                        errors.append({"field": target_key, "code": "invalid_order", "message": "three_voltage_voltages must be 3 strictly increasing positive voltages"})
+                    elif target_key != "three_voltage_voltages" and any(not 50.0 <= n <= 99.8 for n in vals3):
+                        errors.append({"field": target_key, "code": "out_of_range", "message": f"{target_key} values must be in [50.0, 99.8] %"})
+                    else:
+                        normalized[target_key] = vals3
+                        conversions.append({
+                            "field": target_key,
+                            "from": f"{prefix}1..3",
+                            "to": target_key,
+                            "derived_from": [f"{prefix}1", f"{prefix}2", f"{prefix}3"],
+                        })
 
         if "idc_max_a" not in normalized and "idc_max_per_mppt_a" in normalized and "nb_mppt" in normalized:
             prod = normalized["idc_max_per_mppt_a"] * normalized["nb_mppt"]
@@ -534,6 +593,12 @@ def normalize_datasheet_fields(
         bf = normalized["bifaciality_factor"]
         if isinstance(bf, (int, float)) and math.isfinite(bf):
             normalized["is_bifacial"] = bf > 0.0
+            conversions.append({
+                "field": "is_bifacial",
+                "from": "bifaciality_factor",
+                "to": "bool",
+                "derived_from": ["bifaciality_factor"],
+            })
 
     return normalized, conversions, errors
 
@@ -630,8 +695,19 @@ def _estimate_tier3_reference(ctype: str, key: str, values: dict[str, Any], spec
         v_cell = 3.2 if chem == "LFP" else 3.65
         if key == "n_cells_s" and values.get("nominal_voltage_v"):
             return max(1, int(round(float(values["nominal_voltage_v"]) / v_cell)))
-        if key in ("max_charge_current_a", "max_discharge_current_a") and values.get("rated_power_kw") and values.get("nominal_voltage_v"):
-            return round((float(values["rated_power_kw"]) * 1000.0) / float(values["nominal_voltage_v"]), 2)
+        if key == "max_discharge_current_a" and values.get("rated_power_kw") and values.get("nominal_voltage_v"):
+            p_kw = float(values["rated_power_kw"])
+            v_nom = float(values["nominal_voltage_v"])
+            if "aux_power_kw" in values and values["aux_power_kw"] is not None:
+                aux_kw = float(values["aux_power_kw"])
+            else:
+                aux_kw = 0.05 if values.get("coupling_type") == "dc_hybrid" else round(max(0.2, 0.015 * p_kw), 3)
+            eta_pcs = (float(values["pcs_efficiency_pct"]) / 100.0) if values.get("pcs_efficiency_pct") else 1.0
+            return math.ceil((((p_kw + max(0.0, aux_kw)) / max(0.5, eta_pcs)) * 1000.0 / v_nom) * 100.0) / 100.0
+        if key == "max_charge_current_a" and values.get("rated_power_kw") and values.get("nominal_voltage_v"):
+            p_kw = float(values["rated_power_kw"])
+            v_nom = float(values["nominal_voltage_v"])
+            return math.ceil(((p_kw * 1000.0) / v_nom) * 100.0) / 100.0
         if key == "aux_power_kw" and values.get("rated_power_kw"):
             if values.get("coupling_type") == "dc_hybrid":
                 return 0.05

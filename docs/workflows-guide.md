@@ -155,7 +155,7 @@
 
 ## 7. 测试、CI 验证与发版
 
-- **独立器件库模块（`pvsyst-catalog`）**：支持基于厂家产品手册提取的 JSON 生成 PVsyst 8.1.7 `.PAN`/`.OND`/`.BTR` 与储能系统级整柜 `.bess.json`（含三级缺失字段追问、不静默填默认值、跨字段物理一致性硬拦截与笔误纠错建议、可选 `--verify-native` 真机校验及一键同步至工作区 `ComposPV/`）：
+- **独立器件库模块（`pvsyst-catalog`）**：支持基于厂家产品手册提取的 JSON 生成 PVsyst 8.1.7 `.PAN`/`.OND`/`.BTR` 与储能系统级整柜 `.bess.json`（含三级缺失字段追问、不静默填默认值、跨字段物理一致性硬拦截与笔误纠错建议、可选 `--verify-native` CLI 可用性探测与隔离 `ComponentStore` 校验，以及一键同步至工作区 `ComposPV/`）：
   ```sh
   pvsyst-catalog audit datasheet.json
   pvsyst-catalog build datasheet.json --catalog-dir ./pvsyst_catalog --apply

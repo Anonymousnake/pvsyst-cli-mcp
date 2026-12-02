@@ -159,7 +159,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return _run_command(args)
-    except (json.JSONDecodeError, ValueError, FileExistsError, FileNotFoundError, OSError, RuntimeError, TimeoutError) as exc:
+    except (json.JSONDecodeError, ValueError, TypeError, FileExistsError, FileNotFoundError, OSError, RuntimeError, TimeoutError) as exc:
         _print_json({
             "status": "error",
             "command": args.command,

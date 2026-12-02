@@ -210,10 +210,9 @@ def _resolve_identifiers(
 ) -> tuple[str | None, str | None]:
     cid: str | None = None
     fname: str | None = None
-    raw_cid = request.get("component_id")
-    if raw_cid is not None and raw_cid != "":
+    if "component_id" in request and request["component_id"] is not None:
         try:
-            cid = validate_component_id(raw_cid)
+            cid = validate_component_id(request["component_id"])
         except ValueError as exc:
             errors.append({"field": "component_id", "code": "invalid_component_id", "message": str(exc)})
     elif mfr and model:
@@ -222,10 +221,9 @@ def _resolve_identifiers(
         except ValueError as exc:
             errors.append({"field": "component_id", "code": "invalid_component_id", "message": str(exc)})
 
-    raw_fname = request.get("native_filename")
-    if raw_fname is not None and raw_fname != "":
+    if "native_filename" in request and request["native_filename"] is not None:
         try:
-            fname = validate_explicit_native_filename(ctype, raw_fname)
+            fname = validate_explicit_native_filename(ctype, request["native_filename"])
         except ValueError as exc:
             errors.append({"field": "native_filename", "code": "invalid_native_filename", "message": str(exc)})
     elif mfr and model:
@@ -294,28 +292,21 @@ def audit_datasheet(request: dict[str, Any]) -> dict[str, Any]:
     physics = validate_datasheet_physics(ctype, effective_values)
     all_errors = [*id_errors, *acc_errors, *norm_errors, *physics["errors"]]
 
-    # Propagate field-level citation provenance to fields deterministically derived from cited inputs.
-    if (
-        ctype == "PAN"
-        and "is_bifacial" in normalized
-        and "is_bifacial" not in clean_field_sources
-        and "bifaciality_factor" in clean_field_sources
-    ):
-        clean_field_sources["is_bifacial"] = {
-            "source_id": clean_field_sources["bifaciality_factor"]["source_id"],
-            "derived_from": ["bifaciality_factor"],
-        }
-    if (
-        ctype == "OND"
-        and "idc_max_a" in normalized
-        and "idc_max_a" not in clean_field_sources
-        and "idc_max_per_mppt_a" in clean_field_sources
-        and "nb_mppt" in clean_field_sources
-    ):
-        clean_field_sources["idc_max_a"] = {
-            "source_id": clean_field_sources["idc_max_per_mppt_a"]["source_id"],
-            "derived_from": ["idc_max_per_mppt_a", "nb_mppt"],
-        }
+    # Propagate field-level citations ONLY to fields genuinely derived/assembled during normalization.
+    for conv in conversions:
+        target_f = conv.get("field")
+        if not isinstance(target_f, str) or target_f not in normalized or target_f in clean_field_sources:
+            continue
+        derived_from = conv.get("derived_from")
+        if not derived_from and target_f == "idc_max_a" and conv.get("from") == "idc_max_per_mppt_a * nb_mppt":
+            derived_from = ["idc_max_per_mppt_a", "nb_mppt"]
+        if isinstance(derived_from, list) and derived_from and all(k in clean_field_sources for k in derived_from):
+            src_ids = sorted({clean_field_sources[k]["source_id"] for k in derived_from})
+            clean_field_sources[target_f] = {
+                "source_id": src_ids[0],
+                "source_ids": src_ids,
+                "derived_from": list(derived_from),
+            }
 
     cited_fields = sorted(k for k in normalized if k in clean_field_sources)
     uncited_fields = sorted(k for k in normalized if k not in clean_field_sources)
@@ -422,7 +413,9 @@ def _synthesize_native_text(
         "btr_capacity_ah": meta["capacity_ah"], "usable_energy_kwh": usable_kwh,
         "rated_power_kw": power_kw, "c_rate": round(power_kw / energy_kwh, 3),
         "duration_hours": round(energy_kwh / power_kw, 2), "nominal_voltage_v": vnom,
-        "ac_voltage_v": values.get("ac_voltage_v"), "max_charge_current_a": i_ch, "max_discharge_current_a": i_dis,
+        "ac_voltage_v": values.get("ac_voltage_v"),
+        "max_charge_current_a": meta["max_charge_current_a"],
+        "max_discharge_current_a": meta["max_discharge_current_a"],
         "round_trip_efficiency_pct": values["round_trip_efficiency_pct"],
         "pcs_efficiency_pct": values.get("pcs_efficiency_pct"), "dod_max_pct": values["dod_max_pct"],
         "aux_power_kw": values["aux_power_kw"], "cycle_life_80dod": values["cycle_life_80dod"],
@@ -523,11 +516,13 @@ def _build_index_entry(
     accepted_assumptions: dict[str, dict[str, Any]],
     citation_coverage: str,
     native_verified: bool,
+    native_cli_loaded: bool = False,
+    synth_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     summary_specs: dict[str, Any] = {}
     if ctype == "PAN":
         for k in ("pnom_w", "voc_v", "isc_a", "vmp_v", "imp_a", "width_m", "height_m", "n_cells_s", "n_cells_p",
-                  "vmax_iec_v", "bifaciality_factor", "technol"):
+                  "vmax_iec_v", "vmax_ul_v", "bifaciality_factor", "technol"):
             if k in values:
                 summary_specs[k] = values[k]
         summary_specs["bifacial"] = bool(values.get("is_bifacial") or (values.get("bifaciality_factor") or 0) > 0)
@@ -547,6 +542,10 @@ def _build_index_entry(
                   "cycle_life_80dod", "soh_eol", "lifetime_years_20c"):
             if k in values:
                 summary_specs[k] = values[k]
+        if synth_meta:
+            for k in ("max_charge_current_a", "max_discharge_current_a"):
+                if k in synth_meta:
+                    summary_specs[k] = synth_meta[k]
         for k in ("c_rate", "duration_hours", "usable_energy_kwh"):
             if k in derived_metrics:
                 summary_specs[k] = derived_metrics[k]
@@ -559,6 +558,7 @@ def _build_index_entry(
         "trust_tier": "datasheet_verified_with_assumptions" if accepted_assumptions else "datasheet_verified",
         "citation_coverage": citation_coverage,
         "native_verified": native_verified,
+        "native_cli_loaded": native_cli_loaded,
         "assumption_fields": sorted(accepted_assumptions),
         "specs": summary_specs,
         "updated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -590,7 +590,7 @@ def synthesize_audited_candidate(
             derived_metrics=audit["derived_metrics"],
             source_note=source_note,
         )
-    except ValueError as exc:
+    except (ValueError, TypeError) as exc:
         return {
             "ok": False,
             "error": {"field": "synthesis", "code": "synthesis_failed", "message": str(exc)},
@@ -646,6 +646,8 @@ def synthesize_audited_candidate(
         accepted_assumptions=audit["accepted_assumptions"],
         citation_coverage=audit["citation_coverage"],
         native_verified=bool(native_verify_report.get("native_verified")),
+        native_cli_loaded=bool(native_verify_report.get("native_cli_loaded")),
+        synth_meta=synth_meta,
     )
     provenance_record = {
         "schema_version": 1,

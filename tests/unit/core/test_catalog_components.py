@@ -389,18 +389,18 @@ class CatalogComponentsTests(unittest.TestCase):
                 )
             btr_path.write_bytes(saved_btr_bytes)
 
-            # Simulated failure on second file write rolls back .BTR cleanly.
+            # Simulated failure on second file write rolls back .BTR cleanly (overwrite=False uses publish_new).
             import pvsyst_auto.catalog.store as cat_store_mod
-            real_replace = cat_store_mod.atomic_replace
+            real_publish = cat_store_mod.publish_new
             calls = {"n": 0}
 
-            def _fail_second_replace(path, data, verify=None):
+            def _fail_second_publish(path, data):
                 calls["n"] += 1
                 if calls["n"] == 2:
                     raise OSError("Simulated disk full on sidecar write")
-                return real_replace(path, data, verify)
+                return real_publish(path, data)
 
-            with patch.object(cat_store_mod, "atomic_replace", side_effect=_fail_second_replace):
+            with patch.object(cat_store_mod, "publish_new", side_effect=_fail_second_publish):
                 with self.assertRaises(OSError):
                     CatalogStore(cat_dir).sync_to_workspace(
                         ws_dir, component_ids=["BESS_SYNC"], include_bess_specs=True,
@@ -814,6 +814,222 @@ class CatalogComponentsTests(unittest.TestCase):
                 )
                 self.assertEqual(btr_prev["status"], "needs_review")
                 self.assertEqual(btr_prev["physics_audit"]["effective_values"]["coupling_type"], "ac_cabinet")
+
+    def test_r2_hardening_regressions(self) -> None:
+        # R2 P1 #8: BESS discharge current must sustain rated AC output after PCS eff + aux; exact current parity.
+        b_insuff = _bess_request()
+        b_insuff["fields"].update({
+            "pcs_efficiency_pct": 90.0,
+            "aux_power_kw": 2.0,
+            "max_discharge_current_a": 112.1234,
+            "max_charge_current_a": 135.0,
+        })
+        b_insuff["accepted_assumptions"] = audit_datasheet(b_insuff)["confirmable_assumption_keys"]
+        b_insuff_res = audit_datasheet(b_insuff)
+        self.assertEqual(b_insuff_res["status"], "blocked")
+        self.assertTrue(any(e["code"] == "current_too_low_for_power" for e in b_insuff_res["errors"]))
+
+        b_exact = _bess_request()
+        b_exact["fields"].update({
+            "pcs_efficiency_pct": 95.0,
+            "aux_power_kw": 1.0,
+            "max_discharge_current_a": 150.1234,
+            "max_charge_current_a": 140.5678,
+        })
+        b_exact["accepted_assumptions"] = audit_datasheet(b_exact)["confirmable_assumption_keys"]
+        b_exact_prev = build_catalog_component(b_exact, dry_run=True)
+        self.assertEqual(b_exact_prev["status"], "preview")
+        self.assertIn("IMaxDischarge=150.1234", b_exact_prev["diff"])
+        self.assertEqual(b_exact_prev["bess_spec"]["max_discharge_current_a"], 150.1234)
+        self.assertEqual(b_exact_prev["index_entry"]["specs"]["max_discharge_current_a"], 150.1234)
+
+        # R2 P1 #9: OND DC ceiling checks pmax_ac_kw and tighter per-MPPT sum.
+        o_pmax = _ond_request()
+        o_pmax["fields"].update({"pnom_ac_kw": 100.0, "pmax_ac_kw": 120.0, "nb_mppt": 9, "idc_max_per_mppt_a": 12.0})
+        self.assertTrue(any(e["code"] == "idc_too_low_for_pmax" for e in audit_datasheet(o_pmax)["errors"]))
+
+        o_tight = _ond_request()
+        o_tight["fields"].update({
+            "pnom_ac_kw": 100.0, "pmax_ac_kw": 100.0, "nb_mppt": 10,
+            "idc_max_per_mppt_a": 10.0, "idc_max_a": 104.0,  # within 5%, but per-MPPT sum = 100 A -> 98.7 kW < 100 kW
+        })
+        self.assertTrue(any(e["code"] == "idc_too_low_for_pnom" for e in audit_datasheet(o_tight)["errors"]))
+
+        # R2 P1 #10: high-PSeuil 100 kW inverter still reaches full nominal 100 kW at top of curve.
+        ond_hi_text, _ = synthesize_ond_from_datasheet(
+            manufacturer="HiSeuil", model="S100K", pnom_ac_kw=100.0, pmax_ac_kw=100.0,
+            vmpp_min_v=200.0, vmpp_max_v=1000.0, vabs_max_v=1100.0,
+            effic_max_pct=98.7, effic_euro_pct=98.3, vout_ac_v=400.0, phases=3,
+            nb_mppt=9, nb_inputs=18, idc_max_a=270.0, p_seuil_w=24000.0, night_loss_w=10.0,
+        )
+        hi_pts = []
+        for line in ond_hi_text.splitlines():
+            s = line.strip()
+            if s.startswith("Point_") and "=" in s:
+                px, py = (float(x) for x in s.split("=", 1)[1].split(","))
+                if px > 0 or py > 0:
+                    hi_pts.append((px, py))
+        self.assertGreaterEqual(hi_pts[-1][1], 99990.0)
+
+        # R2 P1 #11: supplied 3V OND profile rejects positive output below PSeuil on non-first point.
+        with self.assertRaises(ValueError):
+            synthesize_ond_from_datasheet(
+                manufacturer="Bad3V", model="S100K", pnom_ac_kw=100.0, pmax_ac_kw=100.0,
+                vmpp_min_v=200.0, vmpp_max_v=1000.0, vabs_max_v=1100.0,
+                effic_max_pct=98.7, effic_euro_pct=98.3, vout_ac_v=400.0, phases=3,
+                nb_mppt=9, nb_inputs=18, idc_max_a=270.0, p_seuil_w=500.0, night_loss_w=10.0,
+                three_voltage_voltages=(400.0, 600.0, 800.0),
+                three_voltage_curves={"ProfilPIOV2": [[100.0, 0.0], [200.0, 100.0], [600.0, 300.0], [120000.0, 100000.0]]},
+            )
+
+        # R2 P2 #3, #4, #5, #7, #8: malformed 3V, overflow JSON safety, citation accuracy, suggestion bounds, empty IDs.
+        o_bad3v = _ond_request()
+        o_bad3v["fields"]["three_voltage_voltages"] = 7
+        self.assertEqual(audit_datasheet(o_bad3v)["status"], "blocked")
+
+        ov = validate_datasheet_physics("BESS", {"rated_energy_kwh": 1e308, "nominal_voltage_v": 1.0})
+        self.assertFalse(ov["valid"])
+        json.dumps(ov, allow_nan=False)
+
+        o_exp_idc = _ond_request()
+        o_exp_idc["fields"]["idc_max_a"] = 270.0
+        o_exp_idc["field_sources"] = {"idc_max_per_mppt_a": "DS2", "nb_mppt": "DS2"}
+        exp_audit = audit_datasheet(o_exp_idc)
+        self.assertIn("idc_max_a", exp_audit["uncited_fields"])
+
+        o_100 = _ond_request()
+        o_100["fields"]["effic_max_pct"] = 1.0
+        self.assertFalse(any(s["field"] == "effic_max_pct" for s in audit_datasheet(o_100)["correction_suggestions"]))
+        b_2kv = _bess_request()
+        b_2kv["fields"].update({"nominal_voltage_v": 2000.0, "n_cells_s": 100})
+        self.assertFalse(any(s["field"] == "n_cells_s" for s in audit_datasheet(b_2kv)["correction_suggestions"]))
+        p_m009 = _pan_request()
+        p_m009["fields"]["mu_pmp_pct_per_c"] = -0.009
+        self.assertFalse(any(s["field"] == "mu_pmp_pct_per_c" for s in audit_datasheet(p_m009)["correction_suggestions"]))
+
+        self.assertEqual(audit_datasheet(_pan_request(component_id=""))["status"], "blocked")
+        self.assertEqual(audit_datasheet(_pan_request(native_filename=""))["status"], "blocked")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cat_dir = root / "cat"
+            ws_dir = init_workspace(root / "PVsyst8.1_Data")
+
+            # R2 P2 #1: read/preview on existing empty directory does NOT create .catalog.lock.
+            ro_dir = root / "ro_cat"
+            ro_dir.mkdir()
+            self.assertEqual(CatalogStore(ro_dir).load_index()["components"], {})
+            self.assertFalse((ro_dir / ".catalog.lock").exists())
+
+            # R2 P1 #6: non-directory Inverters file blocks batch at preflight -> 0 commits (PAN not committed).
+            bad_cat = root / "bad_cat"
+            bad_cat.mkdir()
+            (bad_cat / "Inverters").write_text("not-a-dir", encoding="utf-8")
+            ond_ok = _ond_request()
+            ond_ok["accepted_assumptions"] = audit_datasheet(ond_ok)["confirmable_assumption_keys"]
+            bad_batch = build_catalog_batch([_pan_request(), ond_ok], catalog_dir=bad_cat, dry_run=False)
+            self.assertEqual(bad_batch["committed_count"], 0)
+            self.assertFalse((bad_cat / "PVmodules").exists())
+
+            # R2 P1 #2: journal recovery restores pre-transaction native bytes after simulated interrupted write.
+            p_orig = _pan_request(component_id="PAN_JRN", native_filename="Jrn.PAN")
+            res_j = build_catalog_component(p_orig, catalog_dir=cat_dir, dry_run=False)
+            native_p = Path(res_j["artifacts"]["native_file"])
+            orig_bytes = native_p.read_bytes()
+            txn_dir = cat_dir / ".catalog_txn"
+            txn_dir.mkdir(exist_ok=True)
+            (txn_dir / "bak_0.bin").write_bytes(orig_bytes)
+            native_p.write_bytes(b"CORRUPTED_PARTIAL_WRITE")
+            (cat_dir / ".catalog.journal.json").write_text(
+                json.dumps({"schema_version": 1, "phase": "writing", "backups": {"PVmodules/Jrn.PAN": ".catalog_txn/bak_0.bin"}, "superseded": []}),
+                encoding="utf-8",
+            )
+            CatalogStore(cat_dir).load_index()
+            self.assertEqual(native_p.read_bytes(), orig_bytes)
+            self.assertFalse((cat_dir / ".catalog.journal.json").exists())
+
+            # R2 P1 #3: rename of A does NOT unlink Shared.PAN if legacy entry B still references it.
+            idx_p = cat_dir / "catalog_index.json"
+            idx_data = json.loads(idx_p.read_text(encoding="utf-8"))
+            legacy_b = dict(idx_data["components"]["PAN_JRN"])
+            legacy_b["provenance_relpath"] = "Provenance/PAN_LEGACY_B.provenance.json"
+            idx_data["components"]["PAN_LEGACY_B"] = legacy_b
+            idx_p.write_text(json.dumps(idx_data), encoding="utf-8")
+            p_ren = _pan_request(component_id="PAN_JRN", native_filename="Jrn_Renamed.PAN")
+            build_catalog_component(p_ren, catalog_dir=cat_dir, dry_run=False, overwrite=True)
+            self.assertTrue(native_p.is_file(), "Shared native file still referenced by PAN_LEGACY_B must not be deleted")
+
+            # R2 P1 #5: BESS sync rejects mismatched sidecar (both sha256 and pairing).
+            b_sync = _bess_request(component_id="BESS_PAIR", native_filename="Pair.BTR")
+            b_sync["accepted_assumptions"] = audit_datasheet(b_sync)["confirmable_assumption_keys"]
+            b_res = build_catalog_component(b_sync, catalog_dir=cat_dir, dry_run=False)
+            sidecar_p = Path(b_res["artifacts"]["bess_spec_file"])
+            orig_side = sidecar_p.read_text(encoding="utf-8")
+            bad_side = json.loads(orig_side)
+            bad_side["btr_file_name"] = "Other.BTR"
+            sidecar_p.write_text(json.dumps(bad_side), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                CatalogStore(cat_dir).sync_to_workspace(ws_dir, component_ids=["BESS_PAIR"], include_bess_specs=True)
+            # Even without stored bess_spec_sha256, pairing check still blocks mismatched sidecar.
+            idx_d2 = json.loads(idx_p.read_text(encoding="utf-8"))
+            idx_d2["components"]["BESS_PAIR"].pop("bess_spec_sha256", None)
+            idx_p.write_text(json.dumps(idx_d2), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                CatalogStore(cat_dir).sync_to_workspace(ws_dir, component_ids=["BESS_PAIR"], include_bess_specs=True)
+            sidecar_p.write_text(orig_side, encoding="utf-8")
+
+            # R2 P1 #7: legacy native_verified=True row (without native_cli_loaded=True) does NOT match verified_only.
+            idx_d3 = json.loads(idx_p.read_text(encoding="utf-8"))
+            idx_d3["components"]["PAN_JRN"]["native_verified"] = True
+            idx_d3["components"]["PAN_JRN"].pop("native_cli_loaded", None)
+            idx_p.write_text(json.dumps(idx_d3), encoding="utf-8")
+            self.assertEqual(CatalogStore(cat_dir).search(verified_only=True), [])
+
+            # R2 P2 #6: PAN min_system_voltage_v uses max(VMaxIEC, VMaxUL).
+            p_ul = _pan_request(component_id="PAN_UL1500", model="UL1500", native_filename="UL1500.PAN")
+            p_ul["fields"]["vmax_iec_v"] = 1000.0
+            p_ul["fields"]["vmax_ul_v"] = 1500.0
+            build_catalog_component(p_ul, catalog_dir=cat_dir, dry_run=False)
+            self.assertIn("PAN_UL1500", [r["component_id"] for r in CatalogStore(cat_dir).search(component_type="PAN", min_system_voltage_v=1500.0)])
+
+            # R2 P2 #2 & #4: MCP strict OND accepts MW + lowercase kw/percent; huge min_power_w raises ValueError.
+            import pvsyst_auto.api.projects as api_projects
+            from pvsyst_auto.api.schemas import SourceDeclarationRequest, SourceTextRequest
+            fake_cli = root / "PVsystCLI.exe"
+            fake_cli.write_bytes(b"stub")
+            with patch.dict(os.environ, {"PVSYST_WORKSPACE": str(ws_dir), "PVSYST_CLI": str(fake_cli)}, clear=False):
+                os.environ.pop("PVSYST_CATALOG_DIR", None)
+                with self.assertRaises(ValueError):
+                    api_projects.pvsyst_list_components(component_type="OND", library="catalog", min_power_w=10**310)
+                mw_txt = (
+                    "PNomConv 0.1 MW PMaxOUT 110 kw VOutConv 400 V phases 3 count "
+                    "VMppMin 200 V VMPPMax 1000 V VAbsMax 1100 V NbMPPT 9 count NbInputs 18 count "
+                    "IDCMax 270 A EfficMax 98.7 percent EfficEuro 98.3 %"
+                )
+                mw_src = {"M1": SourceTextRequest(kind="manufacturer", title="MW DS", locator="p1", text=mw_txt)}
+                mw_decls = [
+                    SourceDeclarationRequest(field=f, value=v, unit=u, source_id="M1", excerpt=ex, source_value_text=vt, source_unit_text=ut)
+                    for f, v, u, ex, vt, ut in (
+                        ("PNomConv", 0.1, "MW", "PNomConv 0.1 MW", "0.1", "MW"),
+                        ("PMaxOUT", 110.0, "kw", "PMaxOUT 110 kw", "110", "kw"),
+                        ("VOutConv", 400.0, "V", "VOutConv 400 V", "400", "V"),
+                        ("phases", 3, "count", "phases 3 count", "3", "count"),
+                        ("VMppMin", 200.0, "V", "VMppMin 200 V", "200", "V"),
+                        ("VMPPMax", 1000.0, "V", "VMPPMax 1000 V", "1000", "V"),
+                        ("VAbsMax", 1100.0, "V", "VAbsMax 1100 V", "1100", "V"),
+                        ("NbMPPT", 9, "count", "NbMPPT 9 count", "9", "count"),
+                        ("NbInputs", 18, "count", "NbInputs 18 count", "18", "count"),
+                        ("IDCMax", 270.0, "A", "IDCMax 270 A", "270", "A"),
+                        ("EfficMax", 98.7, "percent", "EfficMax 98.7 percent", "98.7", "percent"),
+                        ("EfficEuro", 98.3, "%", "EfficEuro 98.3 %", "98.3", "%"),
+                    )
+                ]
+                mw_gap = api_projects.pvsyst_build_sourced_component(
+                    component_type="OND", new_name="StrictMW.OND", manufacturer="SungrowDemo", model="SG100MW",
+                    sources=mw_src, declarations=mw_decls, dry_run=True, strict_audit=True,
+                )
+                self.assertEqual(mw_gap["status"], "needs_confirmation")
+                self.assertEqual(mw_gap["normalized_values"]["pnom_ac_kw"], 100.0)
 
 
 if __name__ == "__main__":
