@@ -464,12 +464,19 @@ def optimize_bess_sizing(
         rec_bess = catalog_bess_meta["recommended"]
         rec_bess_cid = rec_bess["component_id"]
         rec_bess_coupling = str(rec_bess.get("coupling_type") or "ac_cabinet")
+        if verify_top_k > 0 and rec_bess_coupling == "dc_hybrid":
+            raise ValueError(
+                "Stage 2 PVsystCLI native storage verification models AC-coupled storage only; "
+                f"catalog selection returned dc_hybrid ({rec_bess_cid}), which cannot be marked verified via AC Stage 2"
+            )
         rec_unit_specs = rec_bess["unit_specs"]
         # Pass nameplate rated DC energy to dispatch (which applies DoD & RTE internally without double-counting)
         u_rated_kwh = float(rec_unit_specs["rated_energy_kwh"])
         u_net_kw = float(rec_unit_specs["year1_net_ac_power_kw"])
         rec_units = int(rec_bess["unit_count"])
-        unit_counts = sorted({u for u in (max(1, rec_units - 1), rec_units, rec_units + 1) if u >= 1})
+        max_units_cap = int(catalog_bess.get("max_units", 50))
+        # Only test discrete counts >= rec_units (and <= max_units) so constraints & EOL guarantees are never violated
+        unit_counts = sorted({u for u in (rec_units, rec_units + 1, rec_units + 2) if 1 <= u <= max_units_cap})
         discrete_pairs = {(round(u * u_rated_kwh, 2), round(u * u_net_kw, 2)): u for u in unit_counts}
         bess_grid = sorted({0.0, *(k[0] for k in discrete_pairs)})
         pcs_grid = sorted({k[1] for k in discrete_pairs})
@@ -576,7 +583,8 @@ def optimize_bess_sizing(
                     pcs_capex_per_kw=pcs_capex_kw,
                 )
                 aux_annual_kwh = (unit_cnt * float(rec_unit_specs["aux_power_kw"]) * 8760.0 * 0.35) if (unit_cnt > 0 and rec_unit_specs) else 0.0
-                aux_rate = float(tar_cfg.get("import_tariff") or 0.0)
+                imp_rates = series.get("imp_rates") or []
+                aux_rate = (sum(imp_rates) / len(imp_rates)) if imp_rates else float(tar_cfg.get("import_tariff") or 0.0)
                 aux_annual_cost = aux_annual_kwh * max(0.0, aux_rate)
                 opex = capex * (fin_cfg["opex_pct_capex"] / 100.0) + dc_kw * fin_cfg["opex_per_kw_year"] + aux_annual_cost
 

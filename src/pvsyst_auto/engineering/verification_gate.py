@@ -33,12 +33,17 @@ _ALWAYS_RED_CODES = frozenset({
     "INVERTER_UNDERVOLTAGE",
     "LOAD_NOT_ENABLED",
     "IRRADIANCE_OUTPUT_PHASE_MISMATCH",
+    "E_GRID_EXCEEDS_EARRAY",
 })
 _HIGH_SEVERITY_RED_CODES = frozenset({
+    "PR_TOO_LOW",
+    "PR_TOO_HIGH",
     "PR_ANOMALY",
     "HIGH_IRRADIANCE_ZERO_OUTPUT",
     "UNMET_LOAD_HIGH",
+    "NIGHTTIME_EXPORT",
     "NIGHT_EXPORT_ANOMALY",
+    "STANDALONE_LOL_HIGH",
 })
 _SYNTHETIC_WEATHER_SOURCES = frozenset({"synthetic_template", "monthly_synthetic", "synthetic", "unknown"})
 _SYNTHETIC_LOAD_SOURCES = frozenset({"synthetic_template", "constant", "daily_template", "synthetic"})
@@ -391,6 +396,26 @@ def evaluate_verification_gate(
         if isinstance(raw_a, str) and raw_a.strip():
             assumptions_disclosure.append(raw_a.strip())
 
+    # 3b. Evidence completeness checks: engineering_grade requires verified provenance & full-year/covered diagnostics
+    if not (prov.get("components") or ()):
+        assumptions_disclosure.append(
+            "Component provenance was not supplied; downgraded from engineering_grade to preliminary_with_assumptions."
+        )
+    if diagnostics is not None:
+        eval_cnt = diagnostics.get("evaluated_rule_count")
+        if isinstance(eval_cnt, int) and eval_cnt == 0:
+            assumptions_disclosure.append(
+                "Zero physics diagnostic rules were evaluated (missing SFI columns); downgraded to preliminary_with_assumptions."
+            )
+        rows = diagnostics.get("rows")
+        step_min = diagnostics.get("step_minutes")
+        if isinstance(rows, int) and isinstance(step_min, (int, float)) and step_min > 0:
+            sim_hours = rows * (float(step_min) / 60.0)
+            if 0 < sim_hours < 8000.0:
+                assumptions_disclosure.append(
+                    f"Simulation CSV covers {sim_hours:.1f} hours (< 8000h full-year threshold); yield is preliminary."
+                )
+
     assumptions_disclosure = list(dict.fromkeys(assumptions_disclosure))
 
     # 4. Roll up traffic light & conclusion confidence tier
@@ -437,4 +462,73 @@ def evaluate_verification_gate(
         "assumptions_disclosure": assumptions_disclosure,
         "bess_audit": bess_audit,
         "bounded_retry_proposal": retry_proposal,
+    }
+
+
+def merge_verification_gates(
+    server_gate: dict[str, Any],
+    supplied_gate: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Monotonically merge a caller-supplied gate onto server_gate (can only tighten, never relax)."""
+    if not isinstance(supplied_gate, dict):
+        return server_gate
+    red_flags = list(server_gate.get("red_flags") or ())
+    yellow_flags = list(server_gate.get("yellow_flags") or ())
+    assumptions = list(server_gate.get("assumptions_disclosure") or ())
+
+    seen_r = {(str(r.get("code")), str(r.get("message"))) for r in red_flags}
+    for r in supplied_gate.get("red_flags") or ():
+        if isinstance(r, dict):
+            key = (str(r.get("code") or "SUPPLIED_RED"), str(r.get("message") or ""))
+            if key not in seen_r:
+                seen_r.add(key)
+                red_flags.append({"code": key[0], "source": str(r.get("source") or "supplied"), "message": key[1]})
+
+    seen_y = {(str(y.get("code")), str(y.get("message"))) for y in yellow_flags}
+    for y in supplied_gate.get("yellow_flags") or ():
+        if isinstance(y, dict):
+            key = (str(y.get("code") or "SUPPLIED_YELLOW"), str(y.get("message") or ""))
+            if key not in seen_y:
+                seen_y.add(key)
+                yellow_flags.append({"code": key[0], "source": str(y.get("source") or "supplied"), "message": key[1]})
+
+    for a in supplied_gate.get("assumptions_disclosure") or ():
+        if isinstance(a, str) and a.strip():
+            assumptions.append(a.strip())
+    assumptions = list(dict.fromkeys(assumptions))
+
+    # Caller requesting blocked_diagnostic_only is respected; caller can NEVER downgrade a server red gate
+    if supplied_gate.get("confidence_tier") == "blocked_diagnostic_only" and not red_flags:
+        red_flags.append({
+            "code": "SUPPLIED_BLOCKED_GATE",
+            "source": "supplied",
+            "message": str(supplied_gate.get("verdict_en") or "Caller marked verification gate as blocked_diagnostic_only."),
+        })
+
+    if red_flags:
+        traffic_light, tier, allow_inv, suppress = "red", "blocked_diagnostic_only", False, True
+        v_zh = "红灯阻断（仅限诊断）：存在未消除的电气/储能异常或未认证 Generic 器件，已屏蔽推荐投资与 IRR 主结论。"
+        v_en = "BLOCKED (Diagnostic Only): Unresolved red electrical/BESS anomalies or unverified Generic fallback; headline investment recommendation and IRR suppressed."
+    elif yellow_flags or assumptions or supplied_gate.get("confidence_tier") == "preliminary_with_assumptions":
+        traffic_light, tier, allow_inv, suppress = "yellow", "preliminary_with_assumptions", True, False
+        v_zh = "黄灯初筛（含假设披露）：无硬性电气红灯，但包含假设器件、模板数据或黄灯告警，报告顶部已集中披露全部假设。"
+        v_en = "PRELIMINARY (With Assumptions): No red blockers, but contains assumed component fields, template inputs, or yellow warnings; all assumptions disclosed upfront."
+    else:
+        traffic_light, tier, allow_inv, suppress = "green", "engineering_grade", True, False
+        v_zh = server_gate["verdict_zh"]
+        v_en = server_gate["verdict_en"]
+
+    return {
+        **server_gate,
+        "traffic_light": traffic_light,
+        "confidence_tier": tier,
+        "allow_investment_conclusion": allow_inv,
+        "suppress_headline_economics": suppress,
+        "verdict_zh": v_zh,
+        "verdict_en": v_en,
+        "red_count": len(red_flags),
+        "yellow_count": len(yellow_flags),
+        "red_flags": red_flags,
+        "yellow_flags": yellow_flags,
+        "assumptions_disclosure": assumptions,
     }
