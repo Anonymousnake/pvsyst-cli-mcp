@@ -227,9 +227,10 @@ def _emit_cubic_profile(name: str, points: list[tuple[float, float]] | list[list
 def synthesize_ond_from_datasheet(
     *, manufacturer: str, model: str, pnom_ac_kw: float, pmax_ac_kw: float | None = None,
     vmpp_min_v: float, vmpp_max_v: float, vabs_max_v: float, effic_max_pct: float = 98.5,
-    effic_euro_pct: float | None = None, vout_ac_v: float | None = None, nb_mppt: int = 2,
-    nb_inputs: int | None = None, idc_max_a: float = 0.0, width_m: float = 0.70,
-    height_m: float = 0.65, depth_m: float = 0.35, weight_kg: float = 75.0,
+    effic_euro_pct: float | None = None, vout_ac_v: float | None = None, phases: int = 3,
+    nb_mppt: int = 2, nb_inputs: int | None = None, idc_max_a: float = 0.0,
+    p_seuil_w: float | None = None, night_loss_w: float | None = None,
+    width_m: float = 0.70, height_m: float = 0.65, depth_m: float = 0.35, weight_kg: float = 75.0,
     three_voltage_voltages: tuple[float, float, float] | list[float] | None = None,
     three_voltage_effic_max: tuple[float, float, float] | list[float] | None = None,
     three_voltage_effic_euro: tuple[float, float, float] | list[float] | None = None,
@@ -253,13 +254,23 @@ def synthesize_ond_from_datasheet(
     nb_mppt = _int_range(nb_mppt, "NbMPPT", 1, 64)
     eff_inputs = _int_range(nb_inputs if nb_inputs is not None else nb_mppt * 2, "NbInputs", nb_mppt, 256)
     idc_max_a = _pos_finite(idc_max_a, "IDCMax", allow_zero=True)
-    v_out = _pos_finite(vout_ac_v, "VOutConv") if vout_ac_v is not None else (800.0 if pnom_ac_kw >= 100.0 else 400.0)
+    if type(phases) is not int or phases not in (1, 3):
+        raise ValueError("phases must be 1 (single-phase) or 3 (three-phase)")
+    v_out = _pos_finite(vout_ac_v, "VOutConv") if vout_ac_v is not None else (
+        230.0 if phases == 1 else (800.0 if pnom_ac_kw >= 100.0 else 400.0)
+    )
 
     is_3v = any(x is not None for x in (three_voltage_voltages, three_voltage_effic_max, three_voltage_effic_euro, three_voltage_curves))
     v_tri = emax_tri = eeuro_tri = None
     v_curves: dict[str, list[tuple[float, float]]] = {}
     pnom_w = pnom_ac_kw * 1000.0
-    p_seuil = round(max(5.0, 0.005 * pnom_w), 2)
+    p_seuil = (
+        _pos_finite(p_seuil_w, "PSeuil")
+        if p_seuil_w is not None
+        else round(max(5.0, 0.005 * pnom_w), 2)
+    )
+    if p_seuil >= pnom_w * 0.25:
+        raise ValueError("PSeuil must be less than 25% of PNomConv")
     points = _build_ond_curve_points(pnom_w=pnom_w, p_seuil=p_seuil, effic_max_pct=effic_max_pct, effic_euro_pct=eff_euro)
 
     if is_3v:
@@ -314,8 +325,13 @@ def synthesize_ond_from_datasheet(
         points = v_curves["ProfilPIOV2"]
 
     p_in_eff_max = float(points[min(6, len(points) - 1)][0])
-    i_nom_ac = round(pnom_w / (math.sqrt(3.0) * v_out), 3)
-    night_loss = round(max(1.0, 0.0001 * pnom_w), 2)
+    i_nom_ac = round(pnom_w / (v_out if phases == 1 else math.sqrt(3.0) * v_out), 3)
+    night_loss = (
+        _pos_finite(night_loss_w, "Night_Loss", allow_zero=True)
+        if night_loss_w is not None
+        else round(max(1.0, 0.0001 * pnom_w), 2)
+    )
+    mono_tri = "Mono" if phases == 1 else "Tri"
     flags_str = "$1560" if is_3v else "$0570"
 
     lines = [
@@ -325,7 +341,7 @@ def synthesize_ond_from_datasheet(
         f"    PNomConv={pnom_ac_kw:.3f}", f"    PMaxOUT={pmax_ac_kw:.3f}", f"    VOutConv={v_out:.1f}",
         f"    VMppMin={vmpp_min_v:.1f}", f"    VMPPMax={vmpp_max_v:.1f}", f"    VAbsMax={vabs_max_v:.1f}",
         f"    PSeuil={p_seuil:.2f}", f"    EfficMax={effic_max_pct:.2f}", f"    EfficEuro={eff_euro:.2f}",
-        "    FResNorm=3.00", "    ModeOper=MPPT", "    CompPMax=Lim", "    CompVMax=Lim", "    MonoTri=Tri",
+        f"    FResNorm=3.00", "    ModeOper=MPPT", "    CompPMax=Lim", "    CompVMax=Lim", f"    MonoTri={mono_tri}",
         "    ModeAffEnum=Efficf_PIn", "    UnitAffEnum=kW", f"    IDCMax={idc_max_a:.3f}", f"    INomAC={i_nom_ac:.3f}",
         "    TPNom=50.0", "    TPMax=60.0", "    TPLim1=60.0", f"    PInEffMax={p_in_eff_max:.3f}",
         f"    PThreshEff={round(p_seuil * 0.5, 2):.2f}", "    HasdefaultPThresh=True",
