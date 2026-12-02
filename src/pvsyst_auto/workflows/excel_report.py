@@ -647,11 +647,15 @@ def generate_excel_workbook(
             _set_text(ws_comp.cell(row=rr, column=2), c.get("strategy"))
             _set_num(ws_comp.cell(row=rr, column=3), c.get("bess_kwh"), label=f"bess[{offset}].bess_kwh")
             _set_num(ws_comp.cell(row=rr, column=4), c.get("pcs_kw"), label=f"bess[{offset}].pcs_kw")
-            _set_num(ws_comp.cell(row=rr, column=5), pv_only.get("year1_gross_benefit", c.get("year1_gross_benefit")), label=f"bess[{offset}].pv_only_benefit", number_format="#,##0.00")
-            _set_num(ws_comp.cell(row=rr, column=6), pv_only.get("npv", c.get("npv")), label=f"bess[{offset}].pv_only_npv", number_format="#,##0.00")
-            _set_num(ws_comp.cell(row=rr, column=7), delta.get("grid_to_bat_kwh", 0.0), label=f"bess[{offset}].grid_to_bat_kwh", number_format="#,##0.0")
-            _set_num(ws_comp.cell(row=rr, column=8), delta.get("incremental_year1_benefit", 0.0), label=f"bess[{offset}].incremental_year1_benefit", number_format="#,##0.00")
-            _set_num(ws_comp.cell(row=rr, column=9), c.get("npv"), label=f"bess[{offset}].npv", number_format="#,##0.00")
+            if gate_blocked:
+                for bcol in range(5, 10):
+                    _set_text(ws_comp.cell(row=rr, column=bcol), "BLOCKED (Diagnostic Only)").font = Font(name="Calibri", size=9, italic=True, color="991B1B")
+            else:
+                _set_num(ws_comp.cell(row=rr, column=5), pv_only.get("year1_gross_benefit", c.get("year1_gross_benefit")), label=f"bess[{offset}].pv_only_benefit", number_format="#,##0.00")
+                _set_num(ws_comp.cell(row=rr, column=6), pv_only.get("npv", c.get("npv")), label=f"bess[{offset}].pv_only_npv", number_format="#,##0.00")
+                _set_num(ws_comp.cell(row=rr, column=7), delta.get("grid_to_bat_kwh", 0.0), label=f"bess[{offset}].grid_to_bat_kwh", number_format="#,##0.0")
+                _set_num(ws_comp.cell(row=rr, column=8), delta.get("incremental_year1_benefit", 0.0), label=f"bess[{offset}].incremental_year1_benefit", number_format="#,##0.00")
+                _set_num(ws_comp.cell(row=rr, column=9), c.get("npv"), label=f"bess[{offset}].npv", number_format="#,##0.00")
             for cc in range(1, 10):
                 ws_comp.cell(row=rr, column=cc).border = _CELL_BORDER
     ws_comp.freeze_panes = "A2"

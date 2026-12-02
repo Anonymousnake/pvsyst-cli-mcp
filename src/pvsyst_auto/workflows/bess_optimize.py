@@ -481,11 +481,15 @@ def optimize_bess_sizing(
         bess_grid = sorted({0.0, *(k[0] for k in discrete_pairs)})
         pcs_grid = sorted({k[1] for k in discrete_pairs})
         dod_frac = max(0.10, min(0.98, float(rec_unit_specs["dod_max_pct"]) / 100.0))
-        soc_margin = round((1.0 - dod_frac) * 0.5, 4)
+        usable_frac = min(dod_frac, float(rec_unit_specs["usable_dc_kwh"]) / max(1e-6, u_rated_kwh))
+        soc_margin = round((1.0 - usable_frac) * 0.5, 4)
         merged_bp = dict(bess_params or {})
         merged_bp.setdefault("soc_min", soc_margin)
         merged_bp.setdefault("soc_max", round(1.0 - soc_margin, 4))
-        merged_bp.setdefault("initial_soc", max(merged_bp["soc_min"], min(merged_bp["soc_max"], 0.20)))
+        # Cap dispatch SOC span strictly to catalog usable_dc_kwh / DoD even when MCP defaults were serialized
+        if float(merged_bp["soc_max"]) - float(merged_bp["soc_min"]) > usable_frac + 1e-6:
+            merged_bp["soc_min"] = round(max(0.0, float(merged_bp["soc_max"]) - usable_frac), 4)
+        merged_bp["initial_soc"] = max(float(merged_bp["soc_min"]), min(float(merged_bp["soc_max"]), float(merged_bp.get("initial_soc", 0.20))))
         merged_bp["round_trip_efficiency"] = round(float(rec_unit_specs["round_trip_efficiency_pct"]) / 100.0, 4)
         bess_params = merged_bp
 
@@ -791,6 +795,12 @@ def optimize_bess_sizing(
             )
             stage2_status = "verified"
 
+    stage2_hw_mode = None
+    if catalog_bess_meta is not None and verify_top_k > 0 and isinstance(verify_config, dict):
+        rec_btr = str((catalog_bess_meta.get("recommended") or {}).get("native_filename") or "")
+        cfg_btr = str(verify_config.get("battery_file_name") or "")
+        stage2_hw_mode = "catalog_hardware_matched" if (rec_btr and cfg_btr.casefold() == rec_btr.casefold()) else "proxy_battery_hardware"
+
     out_payload: dict[str, Any] = {
         "status": "verified" if stage2_status == "verified" else ("ready" if dry_run and verify_top_k > 0 else "completed"),
         "dry_run": dry_run,
@@ -807,6 +817,7 @@ def optimize_bess_sizing(
         "stage2_verification": {
             "status": stage2_status,
             "verify_top_k": verify_top_k,
+            **({"verification_mode": stage2_hw_mode} if stage2_hw_mode else {}),
             "planned_variants": stage2_plan,
             "verified_comparisons": verified_comparisons,
         },

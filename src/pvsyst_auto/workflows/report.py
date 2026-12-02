@@ -480,6 +480,7 @@ def generate_report(
                 raise ValueError(f"scenarios[{idx_s}] ({label}): csv_weights requires csv_names")
             csv_path = _resolve_csv(workspace, csv_name)
             diag = diagnose_simulation_csv(csv_path, store=store if (proj and var) else None, project=proj, variant=var, thresholds=thresholds)
+            strict_diag = diagnose_simulation_csv(csv_path, store=store if (proj and var) else None, project=proj, variant=var) if thresholds else diag
             csv_stats, csv_label, econ_entry = _summarize_csv_for_report(csv_path), csv_path.name, {"label": label, "csv_path": csv_path}
         if sc.get("layout_preview") is not None and not isinstance(sc["layout_preview"], dict):
             raise ValueError(f"scenarios[{idx_s}] ({label}): layout_preview must be an object")
@@ -489,7 +490,7 @@ def generate_report(
             "label": label, "csv_name": csv_label, "project": proj, "variant": var, "capex_total": sc.get("capex_total"),
             "installed_dc_kw": sc.get("installed_dc_kw"), "battery_kwh": sc.get("battery_kwh"),
             "layout_preview": sc.get("layout_preview"), "include_3d_layout": bool(sc.get("include_3d_layout", False)),
-            "stats": csv_stats, "diagnostics": diag,
+            "stats": csv_stats, "diagnostics": diag, "strict_diagnostics": strict_diag if not csv_names else diag,
         })
         for k in ("installed_dc_kw", "battery_kwh", "capex_total", "annual_opex", "replacement_events", "uncertainty"):
             if sc.get(k) is not None:
@@ -704,7 +705,11 @@ def generate_report(
     curr = econ_result["currency"] if econ_result else ""
     from pvsyst_auto.engineering.verification_gate import evaluate_verification_gate, merge_verification_gates
     from pvsyst_auto.workflows.closed_loop_verify import render_ab_retry_html, render_confidence_gate_html, render_dual_accounting_html
-    server_gate = evaluate_verification_gate(primary_diag, provenance=provenance)
+    sc_red_labels = {
+        sc["label"] for sc in parsed_scenarios
+        if evaluate_verification_gate(sc.get("strict_diagnostics") or sc["diagnostics"], provenance=provenance)["red_count"] > 0
+    }
+    server_gate = evaluate_verification_gate(primary.get("strict_diagnostics") or primary_diag, provenance=provenance)
     if verification_gate is not None or provenance is not None or server_gate["red_count"] > 0:
         active_gate = merge_verification_gates(server_gate, verification_gate)
     else:
@@ -775,14 +780,21 @@ def generate_report(
         for disp_rank, row in zip(rank_labels, ordered_ranking):
             sc_match = next((s for s in parsed_scenarios if s["label"] == row["label"]), None)
             pr_val = (sc_match["diagnostics"]["weighted_pr"] * 100.0) if (sc_match and sc_match["diagnostics"].get("weighted_pr") is not None) else None
-            rank_cell = f"#{disp_rank}" if disp_rank != "—" else "—"
-            ranking_rows_html.append(
-                f"<tr><td>{rank_cell}</td><td><strong>{html.escape(row['label'])}</strong></td>"
-                f"<td>{_fmt_num(row['year1_energy_kwh'], 1)}</td><td>{_fmt_num(pr_val, 2)}</td>"
-                f"<td>{_fmt_num(row['capex_total'], 0)}</td><td>{_fmt_num(row['lcoe'], 4)}</td>"
-                f"<td>{_fmt_num(row['npv'], 0)}</td><td>{_fmt_num(row['irr_pct'], 2)}</td>"
-                f"<td>{_fmt_num(row['simple_payback_years'], 2)}</td></tr>"
-            )
+            if row["label"] in sc_red_labels:
+                ranking_rows_html.append(
+                    f"<tr><td><span class='badge badge-high'>BLOCKED</span></td><td><strong>{html.escape(row['label'])}</strong></td>"
+                    f"<td>{_fmt_num(row['year1_energy_kwh'], 1)}</td><td>{_fmt_num(pr_val, 2)}</td>"
+                    f"<td colspan='5'><em>Diagnostic Only — Red gate blocker; investment KPIs suppressed.</em></td></tr>"
+                )
+            else:
+                rank_cell = f"#{disp_rank}" if disp_rank != "—" else "—"
+                ranking_rows_html.append(
+                    f"<tr><td>{rank_cell}</td><td><strong>{html.escape(row['label'])}</strong></td>"
+                    f"<td>{_fmt_num(row['year1_energy_kwh'], 1)}</td><td>{_fmt_num(pr_val, 2)}</td>"
+                    f"<td>{_fmt_num(row['capex_total'], 0)}</td><td>{_fmt_num(row['lcoe'], 4)}</td>"
+                    f"<td>{_fmt_num(row['npv'], 0)}</td><td>{_fmt_num(row['irr_pct'], 2)}</td>"
+                    f"<td>{_fmt_num(row['simple_payback_years'], 2)}</td></tr>"
+                )
         ranking_table = (
             f"<table><thead><tr><th>{t['col_rank']}</th><th>{t['col_scenario']}</th><th>{t['col_yield']}</th>"
             f"<th>{t['col_pr']}</th><th>{t['col_capex']} ({html.escape(curr)})</th><th>{t['col_lcoe']} ({html.escape(curr)}/kWh)</th>"
@@ -831,7 +843,7 @@ def generate_report(
     warn_html = (f"<div class='card' style='border-left:4px solid #d97706;background:#fffbeb;'><strong>Warnings:</strong> {html.escape(' | '.join(all_w))}</div>") if all_w else ""
     gate_html = render_confidence_gate_html(active_gate, language=language)
     ab_html = render_ab_retry_html(closed_loop_verification, language=language)
-    dual_acct_html = render_dual_accounting_html(((bess_optimization or {}).get("best") or {}).get("accounting_breakdown"), language=language)
+    dual_acct_html = "" if suppress_econ else render_dual_accounting_html(((bess_optimization or {}).get("best") or {}).get("accounting_breakdown"), language=language)
     ranking_section = (
         f"<section class='card'><h2>{html.escape(t['sec_ranking'])}</h2><p class='badge badge-high'>Diagnostic Only — Headline investment ranking suppressed due to red gate blockers.</p></section>"
         if suppress_econ else f"<section class='card'><h2>{html.escape(t['sec_ranking'])}</h2>{ranking_table}</section>"

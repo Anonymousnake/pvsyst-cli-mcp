@@ -616,8 +616,12 @@ def run_feasibility_study(
             baseline_csv_path, store=store if (proj_name and var_name) else None,
             project=proj_name, variant=var_name, thresholds=spec.get("thresholds"),
         )
+        strict_gate_diag = (
+            diagnose_simulation_csv(baseline_csv_path, store=store if (proj_name and var_name) else None, project=proj_name, variant=var_name)
+            if spec.get("thresholds") else diag_result
+        )
         verification_gate = evaluate_verification_gate(
-            diag_result,
+            strict_gate_diag,
             provenance=spec.get("provenance"),
             selection_meta=spec.get("selection_meta"),
         )
@@ -675,7 +679,7 @@ def run_feasibility_study(
                     bp_rte = (bess_cfg.get("bess_params") or {}).get("round_trip_efficiency")
                     exp_rte = float(bp_rte) * 100.0 if bp_rte is not None else None
                 verification_gate = evaluate_verification_gate(
-                    diag_result,
+                    strict_gate_diag,
                     bess_metrics=bess_result["best"],
                     expected_bess_rte_pct=float(exp_rte) if exp_rte is not None else None,
                     usable_bess_kwh=float(bess_result["best"].get("bess_kwh") or 0.0),
@@ -817,11 +821,16 @@ def run_feasibility_study(
         if isinstance(bank := top_p50.get("financing_bankability"), dict):
             exec_summary.update({"p90_min_dscr": bank.get("p90_min_dscr"), "p90_llcr": bank.get("p90_llcr")})
     if not gate_blocked and bess_result and bess_result.get("best"):
-        exec_summary["recommended_bess"] = {k: bess_result["best"][k] for k in ("label", "strategy", "bess_kwh", "pcs_kw", "npv", "irr_pct")}
+        if float(bess_result["best"].get("bess_kwh") or 0.0) > 0.0:
+            exec_summary["recommended_bess"] = {k: bess_result["best"][k] for k in ("label", "strategy", "bess_kwh", "pcs_kw", "npv", "irr_pct")}
+        else:
+            exec_summary["recommended_bess"] = None
+            exec_summary["bess_recommendation_note"] = "PV-only baseline outperformed evaluated BESS configurations on rank metric."
     if report_result and not dry_run:
         exec_summary["report_path"] = report_result.get("report_path")
 
-    final_status = "blocked" if diag_blocked else ("ready" if dry_run else ("needs_review" if combined_needs_review else "completed"))
+    bess_blocked = bool(bess_result and bess_result.get("status") == "blocked_no_match")
+    final_status = "blocked" if (diag_blocked or bess_blocked) else ("ready" if dry_run else ("needs_review" if combined_needs_review else "completed"))
     out = {
         "status": final_status, "dry_run": dry_run, "study_name": study_name, "stages": stages,
         "executive_summary": exec_summary, "synthesized_components": synth_results,

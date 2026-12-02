@@ -97,18 +97,7 @@ def pvsyst_diagnose_results(
         variant=variant,
         thresholds=thresholds,
     )
-    gate_diag = diag
-    if thresholds:
-        strict_relaxed = (
-            float(thresholds.get("current_limit_loss_max_pct", 1.0)) > 1.0
-            or float(thresholds.get("undervoltage_loss_max_pct", 1.5)) > 1.5
-            or float(thresholds.get("overvoltage_loss_max_kwh", 0.0)) > 0.0
-            or float(thresholds.get("pr_min", 0.65)) < 0.65
-            or float(thresholds.get("pr_max", 0.94)) > 0.94
-            or float(thresholds.get("night_export_max_kwh", 1.0)) > 1.0
-        )
-        if strict_relaxed:
-            gate_diag = diagnose_simulation_csv(target, store=store, project=project, variant=variant)
+    gate_diag = diagnose_simulation_csv(target, store=store, project=project, variant=variant) if thresholds else diag
     diag["verification_gate"] = evaluate_verification_gate(gate_diag, provenance=provenance)
     return diag
 
