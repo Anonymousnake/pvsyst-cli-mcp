@@ -10,7 +10,7 @@ from typing import Any
 
 from pvsyst_auto.catalog.pipeline import audit_datasheet, synthesize_audited_candidate
 from pvsyst_auto.catalog.specs import EXTRA_FIELD_UNITS, FIELD_SPECS, LEGACY_TO_CATALOG_KEY
-from pvsyst_auto.catalog.store import CatalogStore, assert_no_reparse_ancestors
+from pvsyst_auto.catalog.store import CatalogPostCommitError, CatalogStore, assert_no_reparse_ancestors
 from pvsyst_auto.components.builder import (
     _commit_sourced_component,
     _validate_candidate_bytes,
@@ -19,7 +19,12 @@ from pvsyst_auto.components.builder import (
 )
 from pvsyst_auto.components.editor import curve_inventory
 from pvsyst_auto.project.paths import is_reparse_point, workspace_file
-from pvsyst_auto.workflows.sourced_design import UNIT_FORMS, bind_source_values
+from pvsyst_auto.workflows.sourced_design import (
+    CASE_SENSITIVE_UNIT_FORMS,
+    UNIT_FORMS,
+    _normalize_unit,
+    bind_source_values,
+)
 
 _LEGACY_3V_UNITS: dict[str, tuple[str, ...]] = {
     "VNomEff1": ("V",), "VNomEff2": ("V",), "VNomEff3": ("V",),
@@ -159,7 +164,10 @@ def _strict_binder_field_specs(component_type: str) -> dict[str, tuple[tuple[str
     def _norm_units(raw_units: tuple[str, ...]) -> tuple[str, ...]:
         units: list[str] = []
         for u in raw_units:
-            norm = UNIT_FORMS.get(u.casefold())
+            if u in CASE_SENSITIVE_UNIT_FORMS:
+                norm = CASE_SENSITIVE_UNIT_FORMS[u]
+            else:
+                norm = UNIT_FORMS.get(u.casefold())
             if norm and norm not in units:
                 units.append(norm)
         return tuple(units)
@@ -397,7 +405,7 @@ def _build_unified_strict_component(
         if dry_run or not committed.get("component_created") or cat_store is None:
             return committed
 
-        # Persist the exact same bytes and filename to the catalog; roll back workspace on failure.
+        # Persist the exact same bytes and filename to the catalog; roll back workspace ONLY on pre-commit failure.
         try:
             cat_artifacts = cat_store.save_component(
                 component_id=cand["component_id"],
@@ -409,6 +417,17 @@ def _build_unified_strict_component(
                 bess_spec=cand["bess_spec"],
                 overwrite=False,
             )
+        except CatalogPostCommitError as exc:
+            # Both workspace and catalog committed; keep both intact and surface the cleanup error explicitly.
+            committed["catalog_result"].update(
+                status="created",
+                dry_run=False,
+                created=True,
+                artifacts=exc.artifacts,
+                cleanup_warning=str(exc),
+            )
+            committed["warnings"] = [*committed.get("warnings", []), {"field": "catalog", "message": str(exc)}]
+            return committed
         except BaseException as exc:
             rb_errs: list[str] = []
             for wp in (target, manifest):

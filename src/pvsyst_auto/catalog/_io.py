@@ -7,6 +7,7 @@ from ctypes import wintypes
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import threading
@@ -19,6 +20,15 @@ LOCK_FILENAME = ".catalog.lock"
 SYNC_LOCK_FILENAME = ".catalog_sync.lock"
 JOURNAL_FILENAME = ".catalog.journal.json"
 TXN_BACKUP_DIR = ".catalog_txn"
+
+_ALLOWED_LIVE_SUBDIRS: dict[str, str] = {
+    "PVmodules": ".PAN",
+    "Inverters": ".OND",
+    "Batteries": ".BTR",
+    "Provenance": ".json",
+    "BessSystems": ".json",
+}
+_BACKUP_REL_RE = re.compile(r"^\.catalog_txn/bak_[0-9]+\.bin$")
 
 _PROCESS_LOCKS_GUARD = threading.Lock()
 _PROCESS_LOCKS: dict[str, threading.RLock] = {}
@@ -52,120 +62,170 @@ def assert_no_reparse_ancestors(path: Path, *, label: str = "Path") -> None:
             raise ValueError(f"{label} cannot traverse a symlink or reparse point: {cur}")
 
 
+def _is_within_pinned(candidate: Path, pinned_root: Path) -> bool:
+    if os.name == "nt":
+        c_norm = os.path.normcase(str(candidate))
+        r_norm = os.path.normcase(str(pinned_root))
+        return c_norm == r_norm or c_norm.startswith(r_norm.rstrip("\\") + "\\")
+    return candidate == pinned_root or pinned_root in candidate.parents
+
+
 def assert_within_allowed_root(resolved_dir: Path, allowed_root: Path | None) -> None:
-    """Enforce containment inside an operator-approved root directory."""
+    """Enforce containment inside an already-pinned operator-approved root directory."""
     if allowed_root is None:
         return
-    assert_no_reparse_ancestors(allowed_root, label="Approved catalog root")
-    approved = allowed_root.resolve()
-    if resolved_dir != approved and approved not in resolved_dir.parents:
-        raise ValueError(f"Catalog path {resolved_dir} resolves outside approved root {approved}")
+    if not _is_within_pinned(resolved_dir, allowed_root):
+        raise ValueError(f"Catalog path {resolved_dir} resolves outside approved root {allowed_root}")
 
 
-def _windows_read_regular_anchored(path: Path, expected_parent: Path) -> bytes:
-    """Open `path` on Windows with FILE_FLAG_OPEN_REPARSE_POINT and verify the opened handle itself."""
-    import msvcrt
+def _win_kernel32():
+    return ctypes.WinDLL("kernel32", use_last_error=True)
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
-    class _FILETIME(ctypes.Structure):
-        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+class _FILETIME(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
 
-    class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
-        _fields_ = [
-            ("dwFileAttributes", wintypes.DWORD),
-            ("ftCreationTime", _FILETIME),
-            ("ftLastAccessTime", _FILETIME),
-            ("ftLastWriteTime", _FILETIME),
-            ("dwVolumeSerialNumber", wintypes.DWORD),
-            ("nFileSizeHigh", wintypes.DWORD),
-            ("nFileSizeLow", wintypes.DWORD),
-            ("nNumberOfLinks", wintypes.DWORD),
-            ("nFileIndexHigh", wintypes.DWORD),
-            ("nFileIndexLow", wintypes.DWORD),
-        ]
 
+class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("dwFileAttributes", wintypes.DWORD),
+        ("ftCreationTime", _FILETIME),
+        ("ftLastAccessTime", _FILETIME),
+        ("ftLastWriteTime", _FILETIME),
+        ("dwVolumeSerialNumber", wintypes.DWORD),
+        ("nFileSizeHigh", wintypes.DWORD),
+        ("nFileSizeLow", wintypes.DWORD),
+        ("nNumberOfLinks", wintypes.DWORD),
+        ("nFileIndexHigh", wintypes.DWORD),
+        ("nFileIndexLow", wintypes.DWORD),
+    ]
+
+
+class _OVERLAPPED(ctypes.Structure):
+    _fields_ = [
+        ("Internal", ctypes.c_size_t),
+        ("InternalHigh", ctypes.c_size_t),
+        ("Offset", wintypes.DWORD),
+        ("OffsetHigh", wintypes.DWORD),
+        ("hEvent", wintypes.HANDLE),
+    ]
+
+
+def _win_final_path(kernel32, handle) -> Path:
+    get_final = kernel32.GetFinalPathNameByHandleW
+    get_final.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    get_final.restype = wintypes.DWORD
+    buf_len = 512
+    while True:
+        buf = ctypes.create_unicode_buffer(buf_len)
+        needed = get_final(handle, buf, buf_len, 0)
+        if needed == 0:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if needed < buf_len:
+            final_raw = buf.value
+            break
+        buf_len = needed + 1
+    if final_raw.startswith("\\\\?\\UNC\\"):
+        return Path("\\\\" + final_raw[8:])
+    if final_raw.startswith("\\\\?\\"):
+        return Path(final_raw[4:])
+    return Path(final_raw)
+
+
+def _win_open_handle(path: Path, access: int, creation: int, flags: int):
+    kernel32 = _win_kernel32()
     create_file = kernel32.CreateFileW
     create_file.argtypes = [
         wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
         wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
     ]
     create_file.restype = wintypes.HANDLE
+    invalid_handle = ctypes.c_void_p(-1).value
+    handle = create_file(os.fspath(path), access, 0x00000007, None, creation, flags, None)
+    if handle == invalid_handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return kernel32, handle
 
+
+def _win_close_handle(kernel32, handle) -> None:
+    close_h = kernel32.CloseHandle
+    close_h.argtypes = [wintypes.HANDLE]
+    close_h.restype = wintypes.BOOL
+    close_h(handle)
+
+
+def _win_file_attributes(kernel32, handle) -> int:
     get_info = kernel32.GetFileInformationByHandle
     get_info.argtypes = [wintypes.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION)]
     get_info.restype = wintypes.BOOL
-
-    get_final = kernel32.GetFinalPathNameByHandleW
-    get_final.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
-    get_final.restype = wintypes.DWORD
-
-    close_handle = kernel32.CloseHandle
-    close_handle.argtypes = [wintypes.HANDLE]
-    close_handle.restype = wintypes.BOOL
-
-    invalid_handle = ctypes.c_void_p(-1).value
-    handle = create_file(
-        os.fspath(path),
-        0x80000000,  # GENERIC_READ
-        0x00000007,  # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
-        None,
-        3,           # OPEN_EXISTING
-        0x00200000 | 0x00000080,  # FILE_FLAG_OPEN_REPARSE_POINT | FILE_ATTRIBUTE_NORMAL
-        None,
-    )
-    if handle == invalid_handle:
+    info = _BY_HANDLE_FILE_INFORMATION()
+    if not get_info(handle, ctypes.byref(info)):
         raise ctypes.WinError(ctypes.get_last_error())
+    return int(info.dwFileAttributes)
 
+
+def verify_dir_handle_contained(dir_path: Path, *, expected_dir: Path, allowed_root: Path | None = None) -> None:
+    """Verify an existing directory handle is non-reparse, matches pinned expected_dir, and stays inside allowed_root."""
+    if not dir_path.exists():
+        return
+    if os.name == "nt":
+        # FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+        kernel32, handle = _win_open_handle(dir_path, 0x00000080, 3, 0x02000000 | 0x00200000)
+        try:
+            attrs = _win_file_attributes(kernel32, handle)
+            if attrs & 0x0400:
+                raise ValueError(f"Directory cannot be a symlink or reparse point: {dir_path.name}")
+            if not (attrs & 0x0010):
+                raise ValueError(f"Expected directory, got non-directory: {dir_path.name}")
+            final_p = _win_final_path(kernel32, handle)
+            if os.path.normcase(str(final_p)) != os.path.normcase(str(expected_dir)):
+                raise ValueError(f"Directory handle resolves outside expected path: {dir_path.name}")
+            assert_within_allowed_root(final_p, allowed_root)
+        finally:
+            _win_close_handle(kernel32, handle)
+    else:
+        assert_no_reparse_ancestors(dir_path, label="Directory")
+        resolved = dir_path.resolve()
+        if resolved != expected_dir:
+            raise ValueError(f"Directory resolves outside expected path: {dir_path.name}")
+        assert_within_allowed_root(resolved, allowed_root)
+
+
+def _windows_read_regular_anchored(path: Path, expected_parent: Path, allowed_root: Path | None = None) -> bytes:
+    """Open `path` with FILE_FLAG_OPEN_REPARSE_POINT and verify against PINNED expected_parent & allowed_root."""
+    import msvcrt
+
+    kernel32, handle = _win_open_handle(path, 0x80000000, 3, 0x00200000 | 0x00000080)
     fd = -1
     try:
-        info = _BY_HANDLE_FILE_INFORMATION()
-        if not get_info(handle, ctypes.byref(info)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        if info.dwFileAttributes & 0x0400:  # FILE_ATTRIBUTE_REPARSE_POINT
+        attrs = _win_file_attributes(kernel32, handle)
+        if attrs & 0x0400:
             raise ValueError(f"Refusing to read symlink or reparse point: {path.name}")
-        if info.dwFileAttributes & 0x0010:  # FILE_ATTRIBUTE_DIRECTORY
+        if attrs & 0x0010:
             raise ValueError(f"Expected regular file, got directory: {path.name}")
-
-        buf_len = 512
-        while True:
-            buf = ctypes.create_unicode_buffer(buf_len)
-            needed = get_final(handle, buf, buf_len, 0)
-            if needed == 0:
-                raise ctypes.WinError(ctypes.get_last_error())
-            if needed < buf_len:
-                final_raw = buf.value
-                break
-            buf_len = needed + 1
-
-        if final_raw.startswith("\\\\?\\UNC\\"):
-            final_norm = "\\\\" + final_raw[8:]
-        elif final_raw.startswith("\\\\?\\"):
-            final_norm = final_raw[4:]
-        else:
-            final_norm = final_raw
-
-        final_path = Path(final_norm)
-        exp_parent = expected_parent.resolve()
-        if os.path.normcase(str(final_path.parent)) != os.path.normcase(str(exp_parent)):
+        final_path = _win_final_path(kernel32, handle)
+        # Compare strictly against ALREADY-pinned expected_parent (never re-resolving expected_parent).
+        if os.path.normcase(str(final_path.parent)) != os.path.normcase(str(expected_parent)):
             raise ValueError(f"Opened handle resolves outside validated directory: {path.name}")
         if final_path.name.casefold() != path.name.casefold():
             raise ValueError(f"Opened handle filename mismatch: {path.name}")
+        assert_within_allowed_root(final_path, allowed_root)
 
         fd = msvcrt.open_osfhandle(int(handle), os.O_RDONLY | os.O_BINARY)
-        handle = None  # ownership transferred to fd
+        handle = None
         with os.fdopen(fd, "rb") as stream:
             fd = -1
             return stream.read()
     finally:
         if fd >= 0:
             os.close(fd)
-        elif handle is not None and handle != invalid_handle:
-            close_handle(handle)
+        elif handle is not None:
+            _win_close_handle(kernel32, handle)
 
 
-def _posix_read_regular_anchored(path: Path, expected_parent: Path) -> bytes:
+def _posix_read_regular_anchored(path: Path, expected_parent: Path, allowed_root: Path | None = None) -> bytes:
     """Open `path` on POSIX by walking directory FDs with O_DIRECTORY | O_NOFOLLOW."""
+    assert_within_allowed_root(expected_parent, allowed_root)
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     parent_abs = Path(os.path.abspath(str(expected_parent)))
@@ -194,73 +254,171 @@ def _posix_read_regular_anchored(path: Path, expected_parent: Path) -> bytes:
         os.close(cur_fd)
 
 
-def read_regular_file_anchored(path: Path, expected_parent: Path) -> bytes:
+def read_regular_file_anchored(path: Path, expected_parent: Path, *, allowed_root: Path | None = None) -> bytes:
     """Handle-bound regular-file read rejecting symlinks, junctions, and directory swaps."""
     if is_reparse_point(path):
         raise ValueError(f"Refusing to read symlink or reparse point: {path.name}")
     if os.name == "nt":
-        return _windows_read_regular_anchored(path, expected_parent)
-    return _posix_read_regular_anchored(path, expected_parent)
+        return _windows_read_regular_anchored(path, expected_parent, allowed_root=allowed_root)
+    return _posix_read_regular_anchored(path, expected_parent, allowed_root=allowed_root)
 
 
-def _acquire_exclusive_lockfile(lock_path: Path, timeout_s: float = 30.0) -> int:
+def _win_lock_handle(lock_path: Path, *, exclusive: bool, timeout_s: float = 30.0) -> tuple[Any, Any]:
+    """Acquire a Win32 LockFileEx shared (read-only) or exclusive (read-write) cross-process lock."""
+    access = (0x80000000 | 0x40000000) if exclusive else 0x80000000  # GENERIC_READ [| GENERIC_WRITE]
+    creation = 4 if exclusive else 3  # OPEN_ALWAYS vs OPEN_EXISTING
+    kernel32, handle = _win_open_handle(lock_path, access, creation, 0x00200000 | 0x00000080)
+    try:
+        attrs = _win_file_attributes(kernel32, handle)
+        if attrs & 0x0400 or attrs & 0x0010:
+            raise ValueError(f"Lock file cannot be a symlink, reparse point, or directory: {lock_path.name}")
+        lock_ex = kernel32.LockFileEx
+        lock_ex.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+            wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_OVERLAPPED),
+        ]
+        lock_ex.restype = wintypes.BOOL
+        flags = (0x00000002 if exclusive else 0) | 0x00000001  # [LOCKFILE_EXCLUSIVE_LOCK |] LOCKFILE_FAIL_IMMEDIATELY
+        ov = _OVERLAPPED()
+        deadline = time.monotonic() + timeout_s
+        while True:
+            if lock_ex(handle, flags, 0, 1, 0, ctypes.byref(ov)):
+                return kernel32, handle
+            err = ctypes.get_last_error()
+            if err != 33:  # ERROR_LOCK_VIOLATION
+                raise ctypes.WinError(err)
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out waiting for lock: {lock_path}")
+            time.sleep(0.015)
+    except BaseException:
+        _win_close_handle(kernel32, handle)
+        raise
+
+
+def _win_unlock_handle(kernel32, handle) -> None:
+    try:
+        unlock_ex = kernel32.UnlockFileEx
+        unlock_ex.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_OVERLAPPED)]
+        unlock_ex.restype = wintypes.BOOL
+        ov = _OVERLAPPED()
+        unlock_ex(handle, 0, 1, 0, ctypes.byref(ov))
+    finally:
+        _win_close_handle(kernel32, handle)
+
+
+def _acquire_exclusive_lockfile(lock_path: Path, timeout_s: float = 30.0) -> Any:
     if is_reparse_point(lock_path):
         raise ValueError(f"Lock file cannot be a symlink or reparse point: {lock_path.name}")
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    if os.name == "nt":
+        return _win_lock_handle(lock_path, exclusive=True, timeout_s=timeout_s)
+    import fcntl
+
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(os.fspath(lock_path), flags, 0o600)
     try:
-        if os.name == "nt":
-            import msvcrt
-
-            if os.fstat(fd).st_size == 0:
-                os.write(fd, b"\0")
-            deadline = time.monotonic() + timeout_s
-            while True:
-                os.lseek(fd, 0, os.SEEK_SET)
-                try:
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(f"Timed out waiting for lock: {lock_path}")
-                    time.sleep(0.02)
-        else:
-            import fcntl
-
-            fcntl.flock(fd, fcntl.LOCK_EX)
+        fcntl.flock(fd, fcntl.LOCK_EX)
         return fd
     except BaseException:
         os.close(fd)
         raise
 
 
-def _release_exclusive_lockfile(fd: int) -> None:
+def _release_exclusive_lockfile(token: Any) -> None:
+    if os.name == "nt":
+        kernel32, handle = token
+        _win_unlock_handle(kernel32, handle)
+        return
+    import fcntl
+
     try:
-        if os.name == "nt":
-            import msvcrt
-
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(fd, fcntl.LOCK_UN)
+        fcntl.flock(token, fcntl.LOCK_UN)
     finally:
+        os.close(token)
+
+
+def _acquire_shared_lockfile_if_exists(lock_path: Path) -> Any | None:
+    """Acquire cross-process shared lock on an EXISTING lockfile without ever creating or writing it."""
+    if not lock_path.exists():
+        return None
+    if is_reparse_point(lock_path):
+        raise ValueError(f"Lock file cannot be a symlink or reparse point: {lock_path.name}")
+    if os.name == "nt":
+        try:
+            return _win_lock_handle(lock_path, exclusive=False)
+        except FileNotFoundError:
+            return None
+    import fcntl
+
+    try:
+        fd = os.open(os.fspath(lock_path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        return fd
+    except BaseException:
         os.close(fd)
+        raise
 
 
-def _safe_journal_relpath(root_dir: Path, relpath: str) -> Path:
+def _release_shared_lockfile(token: Any | None) -> None:
+    if token is None:
+        return
+    if os.name == "nt":
+        kernel32, handle = token
+        _win_unlock_handle(kernel32, handle)
+        return
+    import fcntl
+
+    try:
+        fcntl.flock(token, fcntl.LOCK_UN)
+    finally:
+        os.close(token)
+
+
+def _validate_live_relpath(root_dir: Path, relpath: Any) -> Path:
+    """Strictly restrict journal live targets to catalog_index.json or allowed artifact subdirs."""
     if not isinstance(relpath, str) or not relpath or "\\" in relpath or relpath.startswith("/"):
-        raise ValueError(f"Invalid journal path: {relpath!r}")
+        raise ValueError(f"Invalid journal live path: {relpath!r}")
+    if relpath == "catalog_index.json":
+        target = root_dir / "catalog_index.json"
+        if is_reparse_point(target):
+            raise ValueError("Journal target catalog_index.json cannot be a reparse point")
+        resolved = target.resolve()
+        if resolved.parent != root_dir or resolved.name != "catalog_index.json":
+            raise ValueError("Journal target catalog_index.json resolves outside catalog root")
+        return resolved
     parts = relpath.split("/")
-    if any(p in ("", ".", "..") for p in parts) or len(parts) > 2:
-        raise ValueError(f"Invalid journal relative path: {relpath!r}")
-    target = root_dir.joinpath(*parts)
+    if len(parts) != 2 or parts[0] not in _ALLOWED_LIVE_SUBDIRS:
+        raise ValueError(f"Journal live path outside catalog artifact write set: {relpath!r}")
+    sub, fname = parts
+    safe_filename(fname, _ALLOWED_LIVE_SUBDIRS[sub])
+    sub_dir = root_dir / sub
+    if is_reparse_point(sub_dir):
+        raise ValueError(f"Journal target subdir cannot be a reparse point: {sub}")
+    target = sub_dir / fname
     if is_reparse_point(target):
-        raise ValueError(f"Journal target cannot be a symlink or reparse point: {relpath}")
+        raise ValueError(f"Journal target cannot be a reparse point: {relpath}")
     resolved = target.resolve()
-    if resolved != root_dir and root_dir not in resolved.parents:
-        raise ValueError(f"Journal target resolves outside catalog root: {relpath}")
+    if resolved.parent != sub_dir.resolve() or resolved.name != fname:
+        raise ValueError(f"Journal target resolves outside {sub!r}: {relpath}")
+    return resolved
+
+
+def _validate_backup_relpath(root_dir: Path, bak_relpath: Any) -> Path:
+    """Strictly restrict journal backup sources to `.catalog_txn/bak_<digits>.bin`."""
+    if not isinstance(bak_relpath, str) or not _BACKUP_REL_RE.fullmatch(bak_relpath):
+        raise ValueError(f"Invalid journal backup path: {bak_relpath!r}")
+    txn_dir = root_dir / TXN_BACKUP_DIR
+    if is_reparse_point(txn_dir):
+        raise ValueError("Catalog transaction backup dir cannot be a reparse point")
+    fname = bak_relpath.split("/", 1)[1]
+    bak = txn_dir / fname
+    if is_reparse_point(bak):
+        raise ValueError(f"Journal backup file cannot be a reparse point: {bak_relpath}")
+    resolved = bak.resolve()
+    if resolved.parent != txn_dir.resolve() or resolved.name != fname:
+        raise ValueError(f"Journal backup resolves outside {TXN_BACKUP_DIR}: {bak_relpath}")
     return resolved
 
 
@@ -289,7 +447,7 @@ def clear_journal(root_dir: Path) -> None:
         shutil.rmtree(txn_dir, ignore_errors=True)
 
 
-def stage_journal_backups(root_dir: Path, target_relpaths: list[str]) -> dict[str, str | None]:
+def stage_journal_backups(root_dir: Path, target_relpaths: list[str], *, allowed_root: Path | None = None) -> dict[str, str | None]:
     """Persist pre-transaction copies of live target files on disk before mutating them."""
     txn_dir = root_dir / TXN_BACKUP_DIR
     if is_reparse_point(txn_dir):
@@ -300,9 +458,9 @@ def stage_journal_backups(root_dir: Path, target_relpaths: list[str]) -> dict[st
 
     backups: dict[str, str | None] = {}
     for idx, rel in enumerate(target_relpaths):
-        live = _safe_journal_relpath(root_dir, rel)
+        live = _validate_live_relpath(root_dir, rel)
         if live.exists():
-            raw = read_regular_file_anchored(live, live.parent)
+            raw = read_regular_file_anchored(live, live.parent, allowed_root=allowed_root)
             bname = safe_filename(f"bak_{idx}.bin", ".bin")
             atomic_replace(txn_dir / bname, raw)
             backups[rel] = f"{TXN_BACKUP_DIR}/{bname}"
@@ -311,8 +469,8 @@ def stage_journal_backups(root_dir: Path, target_relpaths: list[str]) -> dict[st
     return backups
 
 
-def recover_journal_if_present(root_dir: Path, *, allow_write: bool) -> None:
-    """Recover an interrupted write transaction before exposing catalog state."""
+def recover_journal_if_present(root_dir: Path, *, allow_write: bool, allowed_root: Path | None = None) -> None:
+    """Strictly validate and recover an interrupted write transaction before exposing catalog state."""
     jpath = root_dir / JOURNAL_FILENAME
     if not jpath.exists():
         return
@@ -323,42 +481,56 @@ def recover_journal_if_present(root_dir: Path, *, allow_write: bool) -> None:
             "Interrupted catalog write transaction (.catalog.journal.json) detected on read-only catalog; "
             "open with write access to recover automatically"
         )
-    data = json.loads(read_regular_file_anchored(jpath, root_dir).decode("utf-8"))
-    if not isinstance(data, dict) or data.get("phase") not in ("writing", "committed"):
-        raise ValueError("Corrupted catalog journal")
-    phase = data["phase"]
-    if phase == "writing":
-        backups = data.get("backups") or {}
-        for rel, bak_rel in reversed(list(backups.items())):
-            live = _safe_journal_relpath(root_dir, rel)
-            if bak_rel is None:
-                live.unlink(missing_ok=True)
+    data = json.loads(read_regular_file_anchored(jpath, root_dir, allowed_root=allowed_root).decode("utf-8"))
+    if (
+        not isinstance(data, dict)
+        or set(data.keys()) != {"schema_version", "phase", "backups", "superseded"}
+        or data.get("schema_version") != 1
+        or data.get("phase") not in ("writing", "committed")
+        or not isinstance(data.get("backups"), dict)
+        or not isinstance(data.get("superseded"), list)
+    ):
+        raise ValueError("Corrupted or untrusted catalog journal schema")
+
+    # Validate ALL targets and backup sources BEFORE mutating anything on disk.
+    validated_backups: list[tuple[Path, Path | None]] = []
+    for rel, bak_rel in data["backups"].items():
+        live_p = _validate_live_relpath(root_dir, rel)
+        bak_p = None if bak_rel is None else _validate_backup_relpath(root_dir, bak_rel)
+        if bak_p is not None and not bak_p.is_file():
+            raise RuntimeError(f"Missing journal backup for {rel}: {bak_rel}")
+        validated_backups.append((live_p, bak_p))
+    validated_superseded: list[tuple[str, Path]] = []
+    for rel in data["superseded"]:
+        validated_superseded.append((rel, _validate_live_relpath(root_dir, rel)))
+
+    if data["phase"] == "writing":
+        for live_p, bak_p in reversed(validated_backups):
+            if bak_p is None:
+                live_p.unlink(missing_ok=True)
             else:
-                bak = _safe_journal_relpath(root_dir, bak_rel)
-                if not bak.exists():
-                    raise RuntimeError(f"Missing journal backup for {rel}: {bak_rel}")
-                live.parent.mkdir(parents=True, exist_ok=True)
-                atomic_replace(live, read_regular_file_anchored(bak, bak.parent))
-    elif phase == "committed":
+                live_p.parent.mkdir(parents=True, exist_ok=True)
+                atomic_replace(live_p, read_regular_file_anchored(bak_p, bak_p.parent, allowed_root=allowed_root))
+    else:
         idx_path = root_dir / "catalog_index.json"
-        still_ref: set[str] = set()
+        exact_refs: set[str] = set()
         if idx_path.exists():
-            idx_data = json.loads(read_regular_file_anchored(idx_path, root_dir).decode("utf-8"))
+            idx_data = json.loads(read_regular_file_anchored(idx_path, root_dir, allowed_root=allowed_root).decode("utf-8"))
             for entry in (idx_data.get("components") or {}).values():
                 for rk in ("native_relpath", "provenance_relpath", "bess_spec_relpath"):
                     rv = entry.get(rk)
                     if isinstance(rv, str):
-                        still_ref.add(rv.casefold())
-        for rel in data.get("superseded") or []:
-            if isinstance(rel, str) and rel.casefold() not in still_ref:
-                old_p = _safe_journal_relpath(root_dir, rel)
+                        exact_refs.add(rv if os.name != "nt" else rv.casefold())
+        for rel, old_p in validated_superseded:
+            key = rel if os.name != "nt" else rel.casefold()
+            if key not in exact_refs:
                 old_p.unlink(missing_ok=True)
     clear_journal(root_dir)
 
 
 @contextmanager
 def catalog_read_lock(root: Path, *, allowed_root: Path | None = None) -> Iterator[Path]:
-    """Read-only lock that NEVER creates `.catalog.lock` or requires directory write access."""
+    """Cross-process shared read lock (zero file creation on read-only dirs; deadlock-free recovery)."""
     assert_no_reparse_ancestors(root, label="Catalog root")
     if root.exists() and not root.is_dir():
         raise ValueError(f"Catalog root is not a directory: {root}")
@@ -368,34 +540,25 @@ def catalog_read_lock(root: Path, *, allowed_root: Path | None = None) -> Iterat
     key = _lock_key(resolved_root)
     proc_lock = _get_process_lock(key)
     with proc_lock:
-        sh_fd: int | None = None
+        sh_token: Any | None = None
         try:
             if resolved_root.exists():
-                if os.name != "nt":
-                    lock_p = resolved_root / LOCK_FILENAME
-                    if lock_p.exists() and not is_reparse_point(lock_p):
-                        import fcntl
-
-                        sh_fd = os.open(os.fspath(lock_p), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-                        fcntl.flock(sh_fd, fcntl.LOCK_SH)
-                jpath = resolved_root / JOURNAL_FILENAME
-                if jpath.exists():
-                    # Try recovering if writable; otherwise raise clear read-only recovery error.
-                    writable = os.access(resolved_root, os.W_OK)
-                    if writable:
+                for _attempt in range(2):
+                    sh_token = _acquire_shared_lockfile_if_exists(resolved_root / LOCK_FILENAME)
+                    jpath = resolved_root / JOURNAL_FILENAME
+                    if not jpath.exists():
+                        break
+                    # Release shared lock BEFORE acquiring exclusive write lock to avoid self-deadlock.
+                    _release_shared_lockfile(sh_token)
+                    sh_token = None
+                    if os.access(resolved_root, os.W_OK):
                         with catalog_write_lock(resolved_root, create=False, allowed_root=allowed_root):
                             pass
                     else:
-                        recover_journal_if_present(resolved_root, allow_write=False)
+                        recover_journal_if_present(resolved_root, allow_write=False, allowed_root=allowed_root)
             yield resolved_root
         finally:
-            if sh_fd is not None:
-                try:
-                    import fcntl
-
-                    fcntl.flock(sh_fd, fcntl.LOCK_UN)
-                finally:
-                    os.close(sh_fd)
+            _release_shared_lockfile(sh_token)
 
 
 @contextmanager
@@ -410,6 +573,8 @@ def catalog_write_lock(root: Path, *, create: bool = True, allowed_root: Path | 
         root.mkdir(parents=True, exist_ok=True)
     resolved_root = root.resolve()
     assert_within_allowed_root(resolved_root, allowed_root)
+    if resolved_root.exists():
+        verify_dir_handle_contained(resolved_root, expected_dir=resolved_root, allowed_root=allowed_root)
 
     key = _lock_key(resolved_root)
     proc_lock = _get_process_lock(key)
@@ -421,16 +586,16 @@ def catalog_write_lock(root: Path, *, create: bool = True, allowed_root: Path | 
     with proc_lock:
         depth = depths.get(key, 0)
         depths[key] = depth + 1
-        os_fd: int | None = None
+        os_token: Any | None = None
         try:
             if depth == 0 and resolved_root.exists():
-                os_fd = _acquire_exclusive_lockfile(resolved_root / LOCK_FILENAME)
-                recover_journal_if_present(resolved_root, allow_write=True)
+                os_token = _acquire_exclusive_lockfile(resolved_root / LOCK_FILENAME)
+                recover_journal_if_present(resolved_root, allow_write=True, allowed_root=allowed_root)
             yield resolved_root
         finally:
             try:
-                if os_fd is not None:
-                    _release_exclusive_lockfile(os_fd)
+                if os_token is not None:
+                    _release_exclusive_lockfile(os_token)
             finally:
                 new_depth = depths.get(key, 1) - 1
                 if new_depth <= 0:
@@ -449,8 +614,8 @@ def workspace_sync_lock(workspace_resolved: Path) -> Iterator[None]:
     key = "ws_sync:" + _lock_key(workspace_resolved)
     proc_lock = _get_process_lock(key)
     with proc_lock:
-        os_fd = _acquire_exclusive_lockfile(compos / SYNC_LOCK_FILENAME)
+        os_token = _acquire_exclusive_lockfile(compos / SYNC_LOCK_FILENAME)
         try:
             yield
         finally:
-            _release_exclusive_lockfile(os_fd)
+            _release_exclusive_lockfile(os_token)

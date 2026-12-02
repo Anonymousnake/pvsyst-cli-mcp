@@ -586,6 +586,7 @@ def normalize_datasheet_fields(
                 "field": "effic_euro_pct",
                 "from": "effic_cec_pct",
                 "to": "%",
+                "derived_from": ["effic_cec_pct"],
                 "note": "Used datasheet CEC weighted efficiency as EfficEuro",
             })
 
@@ -676,10 +677,22 @@ def compute_missing_and_confirmable(
 def _estimate_tier3_reference(ctype: str, key: str, values: dict[str, Any], spec: FieldSpec) -> Any:
     if spec.default_value is not None:
         return spec.default_value
+    try:
+        res = _estimate_tier3_reference_raw(ctype, key, values)
+    except (OverflowError, ZeroDivisionError, ValueError, TypeError):
+        return None
+    if isinstance(res, float) and not math.isfinite(res):
+        return None
+    return res
+
+
+def _estimate_tier3_reference_raw(ctype: str, key: str, values: dict[str, Any]) -> Any:
     if ctype == "PAN" and key == "vmax_ul_v":
         return values.get("vmax_iec_v", 1500.0)
     if ctype == "OND":
         pnom_w = float(values.get("pnom_ac_kw", 0.0) or 0.0) * 1000.0
+        if not math.isfinite(pnom_w):
+            return None
         if key == "p_seuil_w" and pnom_w > 0:
             return round(max(5.0, 0.005 * pnom_w), 2)
         if key == "night_loss_w" and pnom_w > 0:
@@ -694,7 +707,10 @@ def _estimate_tier3_reference(ctype: str, key: str, values: dict[str, Any], spec
         chem = str(values.get("chemistry") or "LFP").upper()
         v_cell = 3.2 if chem == "LFP" else 3.65
         if key == "n_cells_s" and values.get("nominal_voltage_v"):
-            return max(1, int(round(float(values["nominal_voltage_v"]) / v_cell)))
+            ns_est = float(values["nominal_voltage_v"]) / v_cell
+            if not math.isfinite(ns_est):
+                return None
+            return max(1, int(round(ns_est)))
         if key == "max_discharge_current_a" and values.get("rated_power_kw") and values.get("nominal_voltage_v"):
             p_kw = float(values["rated_power_kw"])
             v_nom = float(values["nominal_voltage_v"])
@@ -703,11 +719,17 @@ def _estimate_tier3_reference(ctype: str, key: str, values: dict[str, Any], spec
             else:
                 aux_kw = 0.05 if values.get("coupling_type") == "dc_hybrid" else round(max(0.2, 0.015 * p_kw), 3)
             eta_pcs = (float(values["pcs_efficiency_pct"]) / 100.0) if values.get("pcs_efficiency_pct") else 1.0
-            return math.ceil((((p_kw + max(0.0, aux_kw)) / max(0.5, eta_pcs)) * 1000.0 / v_nom) * 100.0) / 100.0
+            i_raw = ((p_kw + max(0.0, aux_kw)) / max(0.5, eta_pcs)) * (1000.0 / v_nom)
+            if not math.isfinite(i_raw) or not math.isfinite(i_raw * 100.0):
+                return None
+            return math.ceil(i_raw * 100.0) / 100.0
         if key == "max_charge_current_a" and values.get("rated_power_kw") and values.get("nominal_voltage_v"):
             p_kw = float(values["rated_power_kw"])
             v_nom = float(values["nominal_voltage_v"])
-            return math.ceil(((p_kw * 1000.0) / v_nom) * 100.0) / 100.0
+            i_raw = p_kw * (1000.0 / v_nom)
+            if not math.isfinite(i_raw) or not math.isfinite(i_raw * 100.0):
+                return None
+            return math.ceil(i_raw * 100.0) / 100.0
         if key == "aux_power_kw" and values.get("rated_power_kw"):
             if values.get("coupling_type") == "dc_hybrid":
                 return 0.05
@@ -717,7 +739,9 @@ def _estimate_tier3_reference(ctype: str, key: str, values: dict[str, Any], spec
         if key == "lifetime_years_20c":
             return 15.0 if chem == "LFP" else 12.0
         if key == "internal_resistance_mohm" and values.get("rated_energy_kwh") and values.get("nominal_voltage_v"):
-            cap_ah = (float(values["rated_energy_kwh"]) * 1000.0) / float(values["nominal_voltage_v"])
+            cap_ah = (float(values["rated_energy_kwh"]) / float(values["nominal_voltage_v"])) * 1000.0
+            if not math.isfinite(cap_ah):
+                return None
             n_par = max(1, int(values.get("n_cells_p") or 1))
             per_str_i10 = (cap_ah / n_par) / 10.0
             ir_mv = 15.0 if chem == "LFP" else 18.0

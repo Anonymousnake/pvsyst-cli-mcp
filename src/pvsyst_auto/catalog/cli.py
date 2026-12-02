@@ -34,7 +34,7 @@ def _resolve_optional_cli() -> Any | None:
 
 
 def _print_json(payload: Any) -> None:
-    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    print(json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False))
 
 
 def _status_exit_code(status: str) -> int:
