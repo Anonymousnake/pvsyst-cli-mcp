@@ -499,6 +499,8 @@ def _evaluate_ond_candidate(
             lo_str = max(1, int(math.floor(ideal_str_per_inv)) - 2)
             hi_str = min(max_strings_per_inv, int(math.ceil(ideal_str_per_inv)) + 2)
             for n_str in range(lo_str, hi_str + 1):
+                if n_inv * n_str < orientation_count:
+                    continue
                 dc_total_kw = n_inv * n_str * str_kw
                 cap_err_pct = abs(dc_total_kw - target_dc_kw) / target_dc_kw * 100.0
                 if cap_err_pct > capacity_tolerance_pct + 1e-9:
