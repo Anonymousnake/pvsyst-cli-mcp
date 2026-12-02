@@ -205,6 +205,7 @@ def generate_excel_workbook(
     bess_optimization: dict[str, Any] | None = None,
     display_ranking: list[dict[str, Any]] | None = None,
     report_warnings: list[str] | None = None,
+    verification_gate: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build and save a 5-sheet live-formula .xlsx financial & engineering workbook."""
     t = _LABELS[language]
@@ -356,9 +357,25 @@ def generate_excel_workbook(
             ws_assump.cell(row=idx_r, column=cc).border = _CELL_BORDER
     ws_assump.freeze_panes = "A4"
 
+    if isinstance(verification_gate, dict):
+        gate_r = len(assump_rows) + 5
+        tier = str(verification_gate.get("confidence_tier") or "")
+        verdict = str(verification_gate.get("verdict_zh" if language == "zh" else "verdict_en") or "")
+        _set_text(ws_assump.cell(row=gate_r, column=1), "Conclusion Confidence Gate").font = _FONT_SECTION
+        _set_text(ws_assump.cell(row=gate_r, column=2), tier).font = Font(
+            name="Calibri", size=10, bold=True,
+            color="991B1B" if tier == "blocked_diagnostic_only" else ("92400E" if tier == "preliminary_with_assumptions" else "166534"),
+        )
+        _set_text(ws_assump.cell(row=gate_r + 1, column=1), "Verdict").font = _FONT_BOLD
+        _set_text(ws_assump.cell(row=gate_r + 1, column=2), verdict).font = _FONT_BODY
+        for a_i, assump_txt in enumerate(verification_gate.get("assumptions_disclosure") or (), start=2):
+            _set_text(ws_assump.cell(row=gate_r + a_i, column=1), f"Assumption #{a_i - 1}").font = _FONT_BODY
+            _set_text(ws_assump.cell(row=gate_r + a_i, column=2), str(assump_txt)).font = _FONT_BODY
+
     # --- Sheet 2: Cashflow ---
-    ws_cf["A1"] = t["kpi_block"]
-    ws_cf["A1"].font = _FONT_SECTION
+    gate_blocked = bool(verification_gate and verification_gate.get("suppress_headline_economics"))
+    ws_cf["A1"] = f"{t['kpi_block']} [DIAGNOSTIC ONLY - INVESTMENT CONCLUSION BLOCKED]" if gate_blocked else t["kpi_block"]
+    ws_cf["A1"].font = Font(name="Calibri", size=11, bold=True, color="991B1B") if gate_blocked else _FONT_SECTION
     header_row = 12
     r0 = 13
     r1 = r0 + 1

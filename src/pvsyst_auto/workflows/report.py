@@ -396,6 +396,9 @@ def generate_report(
     language: str = "zh", plotlyjs: str = "cdn", thresholds: dict[str, float] | None = None,
     rank_by: str = "npv", overwrite: bool = False, dry_run: bool = False,
     excel_output_name: str | None = None,
+    provenance: dict[str, Any] | None = None,
+    verification_gate: dict[str, Any] | None = None,
+    closed_loop_verification: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Generate an interactive Plotly HTML engineering report under workspace/Results."""
     if language not in ("zh", "en"):
@@ -699,14 +702,18 @@ def generate_report(
     primary_pr = (primary_diag["weighted_pr"] * 100.0) if primary_diag.get("weighted_pr") is not None else None
     specific_yield = (primary_yield / primary_dc) if (primary_dc and primary_dc > 0) else None
     curr = econ_result["currency"] if econ_result else ""
-    primary_needs_review = bool(primary_diag["needs_review"] or primary_diag.get("status") == "blocked")
+    from pvsyst_auto.engineering.verification_gate import evaluate_verification_gate
+    from pvsyst_auto.workflows.closed_loop_verify import render_ab_retry_html, render_confidence_gate_html, render_dual_accounting_html
+    active_gate = verification_gate or (evaluate_verification_gate(primary_diag, provenance=provenance) if provenance is not None else None)
+    suppress_econ = bool(active_gate and active_gate.get("suppress_headline_economics"))
+    primary_needs_review = bool(primary_diag["needs_review"] or primary_diag.get("status") == "blocked" or suppress_econ)
     kpis = [
         (t["kpi_yield"], _fmt_num(primary_yield, 1, " kWh")),
         (t["kpi_specific"], _fmt_num(specific_yield, 1, " kWh/kWp")),
         (t["kpi_pr"], _fmt_num(primary_pr, 2, " %")),
         (t["kpi_diag"], f"{t['status_review']} ({primary_diag['finding_count']})" if primary_needs_review else f"{t['status_ok']} ({primary_diag['finding_count']})"),
     ]
-    if primary_econ:
+    if primary_econ and not suppress_econ:
         pf = primary_econ["financials"]
         kpis.extend([
             (t["kpi_lcoe"], _fmt_num(pf.get("lcoe"), 4, f" {curr}/kWh")),
@@ -818,71 +825,38 @@ def generate_report(
 
     all_w = list(dict.fromkeys([*(w for sc in parsed_scenarios for w in (sc["stats"].get("warnings") or ())), *(w for sc in parsed_scenarios for w in ((econ_by_label.get(sc["label"]) or {}).get("warnings") or ()))]))
     warn_html = (f"<div class='card' style='border-left:4px solid #d97706;background:#fffbeb;'><strong>Warnings:</strong> {html.escape(' | '.join(all_w))}</div>") if all_w else ""
-    doc = f"""<!DOCTYPE html>
-<html lang="{html.escape(language)}">
-<head>
-<meta charset="utf-8"/>
-<meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>{html.escape(title)}</title>
+    gate_html = render_confidence_gate_html(active_gate, language=language)
+    ab_html = render_ab_retry_html(closed_loop_verification, language=language)
+    dual_acct_html = render_dual_accounting_html(((bess_optimization or {}).get("best") or {}).get("accounting_breakdown"), language=language)
+    ranking_section = (
+        f"<section class='card'><h2>{html.escape(t['sec_ranking'])}</h2><p class='badge badge-high'>Diagnostic Only — Headline investment ranking suppressed due to red gate blockers.</p></section>"
+        if suppress_econ else f"<section class='card'><h2>{html.escape(t['sec_ranking'])}</h2>{ranking_table}</section>"
+    )
+    doc = f"""<!DOCTYPE html><html lang="{html.escape(language)}"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/><title>{html.escape(title)}</title>
 <style>
   :root {{ --bg:#f8fafc; --card:#ffffff; --text:#0f172a; --muted:#64748b; --border:#e2e8f0; --accent:#2563eb; }}
   * {{ box-sizing:border-box; }}
   body {{ margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif; background:var(--bg); color:var(--text); line-height:1.5; }}
   .wrap {{ max-width:1200px; margin:0 auto; padding:24px; }}
   header {{ background:linear-gradient(135deg,#0f172a,#1e3a8a); color:#fff; padding:28px 32px; border-radius:14px; margin-bottom:20px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; }}
-  header h1 {{ margin:0 0 4px 0; font-size:24px; }}
-  header .sub {{ color:#cbd5e1; font-size:13px; }}
+  header h1 {{ margin:0 0 4px 0; font-size:24px; }} header .sub {{ color:#cbd5e1; font-size:13px; }}
   .kpi-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:14px; margin-bottom:20px; }}
   .kpi {{ background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px 18px; box-shadow:0 1px 2px rgba(15,23,42,.04); }}
-  .kpi-label {{ font-size:12px; color:var(--muted); text-transform:uppercase; letter-spacing:.03em; }}
-  .kpi-val {{ font-size:20px; font-weight:700; margin-top:4px; color:var(--text); }}
+  .kpi-label {{ font-size:12px; color:var(--muted); text-transform:uppercase; letter-spacing:.03em; }} .kpi-val {{ font-size:20px; font-weight:700; margin-top:4px; color:var(--text); }}
   .card {{ background:var(--card); border:1px solid var(--border); border-radius:12px; padding:20px 24px; margin-bottom:20px; box-shadow:0 1px 3px rgba(15,23,42,.04); }}
   .card h2 {{ margin:0 0 14px 0; font-size:17px; border-left:4px solid var(--accent); padding-left:10px; }}
-  table {{ width:100%; border-collapse:collapse; font-size:13px; }}
-  th, td {{ border-bottom:1px solid var(--border); padding:9px 10px; text-align:left; vertical-align:top; }}
-  th {{ background:#f1f5f9; font-weight:600; color:#334155; }}
-  .badge {{ display:inline-block; padding:3px 9px; border-radius:999px; font-size:11px; font-weight:700; }}
-  .badge-ok {{ background:#dcfce7; color:#166534; }}
-  .badge-info {{ background:#dbeafe; color:#1e40af; }}
-  .badge-medium {{ background:#fef3c7; color:#92400e; }}
-  .badge-high, .badge-critical {{ background:#fee2e2; color:#991b1b; }}
+  table {{ width:100%; border-collapse:collapse; font-size:13px; }} th, td {{ border-bottom:1px solid var(--border); padding:9px 10px; text-align:left; vertical-align:top; }} th {{ background:#f1f5f9; font-weight:600; color:#334155; }}
+  .badge {{ display:inline-block; padding:3px 9px; border-radius:999px; font-size:11px; font-weight:700; }} .badge-ok {{ background:#dcfce7; color:#166534; }} .badge-info {{ background:#dbeafe; color:#1e40af; }} .badge-medium {{ background:#fef3c7; color:#92400e; }} .badge-high, .badge-critical {{ background:#fee2e2; color:#991b1b; }}
   .ok-note {{ color:#166534; background:#f0fdf4; border:1px solid #bbf7d0; padding:10px 14px; border-radius:8px; margin:0; }}
   @media print {{ body {{ background:#fff; }} .card {{ break-inside:avoid; box-shadow:none; }} }}
-</style>
-</head>
-<body>
-<div class="wrap">
-  <header>
-    <div>
-      <h1>{html.escape(title)}</h1>
-      <div class="sub">{html.escape(t["subtitle"])} · {html.escape(t["generated_at"])}: {generated} · {html.escape(t["scenarios_count"])}: {len(parsed_scenarios)}{primary_meta}</div>
-    </div>
-    <span class="badge {badge_cls}">{html.escape(badge_txt)}</span>
-  </header>
-  <div class="kpi-grid">{kpi_html}</div>
-  {warn_html}
-  {charts_html}
-  <section class="card"><h2>{html.escape(t["sec_ranking"])}</h2>{ranking_table}</section>
-  <section class="card"><h2>{html.escape(t["sec_diag"])}</h2>{diag_html}</section>
-</div>
-</body>
-</html>
-"""
+</style></head><body><div class="wrap">
+  <header><div><h1>{html.escape(title)}</h1><div class="sub">{html.escape(t["subtitle"])} · {html.escape(t["generated_at"])}: {generated} · {html.escape(t["scenarios_count"])}: {len(parsed_scenarios)}{primary_meta}</div></div><span class="badge {badge_cls}">{html.escape(badge_txt)}</span></header>
+  {gate_html}{ab_html}<div class="kpi-grid">{kpi_html}</div>{warn_html}{dual_acct_html}{charts_html}{ranking_section}<section class="card"><h2>{html.escape(t["sec_diag"])}</h2>{diag_html}</section>
+</div></body></html>"""
     from pvsyst_auto.workflows.excel_report import publish_staged_report_files
-
     excel_meta = publish_staged_report_files(
-        html_doc=doc,
-        html_path=out_path,
-        excel_path=excel_path,
-        overwrite=overwrite,
-        excel_kwargs=(
-            {
-                "title": title, "language": language, "parsed_scenarios": parsed_scenarios,
-                "primary": primary, "econ_result": econ_result, "financial": financial,
-                "bess_optimization": bess_optimization, "display_ranking": display_ranking, "report_warnings": all_w,
-            }
-            if excel_path is not None else None
-        ),
+        html_doc=doc, html_path=out_path, excel_path=excel_path, overwrite=overwrite,
+        excel_kwargs=({"title": title, "language": language, "parsed_scenarios": parsed_scenarios, "primary": primary, "econ_result": econ_result, "financial": financial, "bess_optimization": bess_optimization, "display_ranking": display_ranking, "report_warnings": all_w, "verification_gate": active_gate} if excel_path is not None else None),
     )
     out_res = {
         "status": "generated", "dry_run": False, "report_path": str(out_path),
@@ -892,7 +866,8 @@ def generate_report(
         "has_p50_p90": fig_p50 is not None,
         "has_layout_2d": fig_layout_2d is not None, "has_layout_3d": fig_layout_3d is not None,
         "has_excel_report": excel_path is not None,
-        "best_scenario": best_label,
+        "best_scenario": None if suppress_econ else best_label,
+        **({"confidence_tier": active_gate["confidence_tier"], "allow_investment_conclusion": active_gate["allow_investment_conclusion"]} if active_gate else {}),
         **({"warnings": all_w} if all_w else {}),
     }
     out_res.update(excel_meta)
