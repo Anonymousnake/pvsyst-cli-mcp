@@ -821,11 +821,11 @@ def run_feasibility_study(
         if isinstance(bank := top_p50.get("financing_bankability"), dict):
             exec_summary.update({"p90_min_dscr": bank.get("p90_min_dscr"), "p90_llcr": bank.get("p90_llcr")})
     if not gate_blocked and bess_result and bess_result.get("best"):
-        if float(bess_result["best"].get("bess_kwh") or 0.0) > 0.0:
-            exec_summary["recommended_bess"] = {k: bess_result["best"][k] for k in ("label", "strategy", "bess_kwh", "pcs_kw", "npv", "irr_pct")}
-        else:
+        if bess_result.get("catalog_bess_selection") is not None and float(bess_result["best"].get("bess_kwh") or 0.0) <= 0.0:
             exec_summary["recommended_bess"] = None
-            exec_summary["bess_recommendation_note"] = "PV-only baseline outperformed evaluated BESS configurations on rank metric."
+            exec_summary["bess_recommendation_note"] = "PV-only baseline outperformed evaluated catalog BESS configurations on rank metric."
+        else:
+            exec_summary["recommended_bess"] = {k: bess_result["best"][k] for k in ("label", "strategy", "bess_kwh", "pcs_kw", "npv", "irr_pct")}
     if report_result and not dry_run:
         exec_summary["report_path"] = report_result.get("report_path")
 
