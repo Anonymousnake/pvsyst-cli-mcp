@@ -13,6 +13,7 @@ from pathlib import Path
 import queue
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -194,7 +195,13 @@ def _iter_imported_modules(file_path: Path, pkg_name: str) -> set[str]:
         elif isinstance(node, ast.ImportFrom):
             base = node.module or ""
             if node.level > 0:
-                prefix = pkg_parts[:-node.level] if node.level <= len(pkg_parts) else []
+                trim = node.level - 1
+                if trim == 0:
+                    prefix = pkg_parts
+                elif trim <= len(pkg_parts):
+                    prefix = pkg_parts[:-trim]
+                else:
+                    prefix = []
                 full_base = ".".join([*prefix, *([base] if base else [])])
             else:
                 full_base = base
@@ -251,37 +258,65 @@ def _build_dependency_index() -> tuple[dict[str, set[str]], dict[str, set[str]]]
     return reverse_src, src_to_tests
 
 
+def _parse_porcelain_z(raw: bytes) -> list[str]:
+    """Parse `git status --porcelain=v1 -z -uall` output, retaining both rename/copy paths."""
+    paths: list[str] = []
+    tokens = raw.split(b"\0")
+    i = 0
+    while i < len(tokens):
+        entry = tokens[i]
+        i += 1
+        if not entry or len(entry) < 4:
+            continue
+        status = entry[:2].decode("ascii", errors="replace")
+        path_a = entry[3:].decode("utf-8", errors="surrogateescape").replace("\\", "/")
+        if path_a:
+            paths.append(path_a)
+        if ("R" in status or "C" in status) and i < len(tokens):
+            path_b = tokens[i].decode("utf-8", errors="surrogateescape").replace("\\", "/")
+            i += 1
+            if path_b:
+                paths.append(path_b)
+    return paths
+
+
 def get_changed_files(base_ref: str | None) -> list[str]:
     changed: set[str] = set()
 
-    def _git(*cmd: str, preserve_indent: bool = False) -> list[str]:
+    def _git_bytes(*cmd: str, required: bool = False, label: str = "") -> bytes:
         proc = subprocess.run(
             ["git", *cmd],
             cwd=str(REPO),
             capture_output=True,
-            text=True,
             check=False,
         )
         if proc.returncode != 0:
-            return []
-        if preserve_indent:
-            return [line.rstrip("\r\n") for line in proc.stdout.splitlines() if line.strip()]
-        return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+            if required:
+                err = proc.stderr.decode("utf-8", errors="replace").strip()
+                raise SystemExit(f"git {' '.join(cmd)} failed{f' ({label})' if label else ''}: {err or proc.returncode}")
+            return b""
+        return proc.stdout
 
-    for line in _git("status", "--porcelain", preserve_indent=True):
-        path_part = line[3:].strip() if len(line) > 3 else ""
-        if " -> " in path_part:
-            path_part = path_part.split(" -> ", 1)[1].strip()
-        if path_part:
-            changed.add(path_part.replace("\\", "/"))
-    for line in _git("diff", "--name-only", "--cached"):
-        changed.add(line.replace("\\", "/"))
+    def _nul_paths(raw: bytes) -> list[str]:
+        return [
+            tok.decode("utf-8", errors="surrogateescape").replace("\\", "/")
+            for tok in raw.split(b"\0")
+            if tok
+        ]
+
+    changed.update(_parse_porcelain_z(_git_bytes("status", "--porcelain=v1", "-z", "-uall", required=True)))
+    changed.update(_nul_paths(_git_bytes("diff", "--name-only", "-z", "--cached", "--no-renames", required=True)))
     if base_ref and base_ref != "__AUTO__":
-        for line in _git("diff", "--name-only", f"{base_ref}...HEAD"):
-            changed.add(line.replace("\\", "/"))
+        changed.update(
+            _nul_paths(
+                _git_bytes(
+                    "diff", "--name-only", "-z", "--no-renames", f"{base_ref}...HEAD",
+                    required=True, label=f"base_ref={base_ref!r}",
+                )
+            )
+        )
     elif not changed:
-        for line in _git("diff", "--name-only", "HEAD~1..HEAD"):
-            changed.add(line.replace("\\", "/"))
+        changed.update(_nul_paths(_git_bytes("diff", "--name-only", "-z", "--no-renames", "HEAD~1..HEAD")))
     return sorted(changed)
 
 
@@ -304,6 +339,8 @@ def select_changed_modules(changed_paths: list[str]) -> tuple[list[str], str]:
             if Path(norm).name.startswith("test_") and (REPO / norm).is_file():
                 selected.add(_path_to_module(REPO / norm))
         elif norm.startswith("src/pvsyst_auto/") and norm.endswith(".py"):
+            if not (REPO / norm).is_file():
+                return discover_test_modules(SUITES["fast"]), f"deleted source module ({norm}) -> fast suite"
             parts = list(Path(norm).relative_to("src").with_suffix("").parts)
             if parts[-1] == "__init__":
                 parts = parts[:-1]
@@ -312,22 +349,26 @@ def select_changed_modules(changed_paths: list[str]) -> tuple[list[str], str]:
     if changed_src_mods:
         reverse_src, src_to_tests = _build_dependency_index()
         impacted: set[str] = set()
-        queue: deque[tuple[str, int]] = deque((m, 0) for m in changed_src_mods)
-        while queue:
-            mod, depth = queue.popleft()
+        queue_bfs: deque[str] = deque(changed_src_mods)
+        while queue_bfs:
+            mod = queue_bfs.popleft()
             if mod in impacted:
                 continue
             impacted.add(mod)
-            if depth >= 1:
-                continue
             for dep in reverse_src.get(mod, ()):
                 if dep in impacted:
                     continue
                 if (dep in DEPENDENCY_HUB_MODULES or dep.startswith("pvsyst_auto.api.")) and dep not in changed_src_mods:
                     continue
-                queue.append((dep, depth + 1))
+                queue_bfs.append(dep)
+        src_hits: set[str] = set()
         for mod in impacted:
-            selected.update(src_to_tests.get(mod, ()))
+            src_hits.update(src_to_tests.get(mod, ()))
+        if not src_hits:
+            return discover_test_modules(SUITES["fast"]), (
+                f"{len(changed_paths)} changed path(s) had no non-hub test edges -> fast suite"
+            )
+        selected.update(src_hits)
 
     ordered = sorted(selected)
     reason = f"{len(changed_paths)} changed path(s) -> {len(ordered)} impacted module(s)"
@@ -394,6 +435,7 @@ def _execute_target_in_worker(target_name: str, exclude_classes: tuple[str, ...]
             "tests_run": res.testsRun,
             "failures": [(t.id(), tb) for t, tb in res.failures],
             "errors": [(t.id(), tb) for t, tb in res.errors],
+            "unexpected_successes": [t.id() for t in res.unexpectedSuccesses],
             "skipped": [(t.id(), reason) for t, reason in res.skipped],
             "timings": [(round(dt, 4), tid) for dt, tid in res.timings],
         }
@@ -404,6 +446,7 @@ def _execute_target_in_worker(target_name: str, exclude_classes: tuple[str, ...]
             "tests_run": 0,
             "failures": [],
             "errors": [(target_name, traceback.format_exc())],
+            "unexpected_successes": [],
             "skipped": [],
             "timings": [],
         }
@@ -413,16 +456,24 @@ def _execute_target_in_worker(target_name: str, exclude_classes: tuple[str, ...]
 
 def _run_worker_loop(real_fsync: bool) -> int:
     _configure_sys_path()
-    # Detach JSON protocol stream onto a duplicated fd so tests keep real stdout/stderr filenos.
+    # Detach JSON protocol stdin/stdout onto duplicated fds so tests keep real filenos and cannot read protocol stdin.
     sys.stdout.flush()
-    proto_fd = os.dup(1)
-    devnull_fd = os.open(os.devnull, os.O_WRONLY)
-    os.dup2(devnull_fd, 1)
-    os.close(devnull_fd)
-    protocol_out = os.fdopen(proto_fd, "w", encoding="utf-8")
+    proto_in_fd = os.dup(0)
+    proto_out_fd = os.dup(1)
+    devnull_r = os.open(os.devnull, os.O_RDONLY)
+    devnull_w = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull_r, 0)
+    os.dup2(devnull_w, 1)
+    os.close(devnull_r)
+    os.close(devnull_w)
+    protocol_in = os.fdopen(proto_in_fd, "rb", buffering=0)
+    protocol_out = os.fdopen(proto_out_fd, "w", encoding="utf-8")
     try:
-        for raw in sys.stdin:
-            line = raw.strip()
+        while True:
+            raw_b = protocol_in.readline()
+            if not raw_b:
+                break
+            line = raw_b.decode("utf-8").strip()
             if not line:
                 continue
             req = json.loads(line)
@@ -434,7 +485,11 @@ def _run_worker_loop(real_fsync: bool) -> int:
             protocol_out.write(json.dumps(payload, ensure_ascii=True) + "\n")
             protocol_out.flush()
     finally:
-        protocol_out.close()
+        for stream in (protocol_in, protocol_out):
+            try:
+                stream.close()
+            except OSError:
+                pass
     return 0
 
 
@@ -459,6 +514,23 @@ def _print_timings(rows: list[dict], top_n: int) -> None:
         print(f"  {dt:6.2f}s  {tid}")
 
 
+DEFAULT_REQUEST_TIMEOUT_SEC = 300.0
+_STDERR_TAIL_BYTES = 4096
+
+
+def _read_stderr_tail(err_path: Path) -> str:
+    try:
+        with err_path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - _STDERR_TAIL_BYTES))
+            data = fh.read(_STDERR_TAIL_BYTES)
+        text = data.decode("utf-8", errors="replace").strip()
+        return f"\nWorker stderr tail:\n{text}" if text else ""
+    except OSError:
+        return ""
+
+
 def _run_parallel(
     modules: list[str],
     *,
@@ -467,6 +539,7 @@ def _run_parallel(
     verbose: bool,
     timings_n: int,
     real_fsync: bool,
+    request_timeout: float = DEFAULT_REQUEST_TIMEOUT_SEC,
 ) -> int:
     # Skip modules whose every TestCase class is excluded, and shard heavy modules across workers.
     work_items: list[tuple[str, set[str], int]] = []
@@ -505,7 +578,11 @@ def _run_parallel(
         for target, excl, _prio in work_items:
             row = _execute_target_in_worker(target, tuple(sorted(excl)), real_fsync)
             rows.append(row)
-            status = "OK" if not row["failures"] and not row["errors"] else "FAIL"
+            status = (
+                "OK"
+                if not row["failures"] and not row["errors"] and not row.get("unexpected_successes")
+                else "FAIL"
+            )
             if verbose or status != "OK":
                 print(
                     f"[{status}] {row['elapsed']:5.2f}s  ({row['tests_run']:2d} tests)  {row['module']}",
@@ -522,84 +599,152 @@ def _run_parallel(
             base_cmd.append("--real-fsync")
         worker_env = os.environ.copy()
 
-        def _worker_thread() -> list[dict]:
-            local_rows: list[dict] = []
-            proc = subprocess.Popen(
-                base_cmd,
-                cwd=str(REPO),
-                env=worker_env,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                encoding="utf-8",
-            )
-            assert proc.stdin is not None and proc.stdout is not None
-            try:
-                while True:
+        with tempfile.TemporaryDirectory(prefix="pvsyst_test_stderr_") as err_dir:
+            err_root = Path(err_dir)
+
+            def _worker_thread(worker_idx: int) -> list[dict]:
+                local_rows: list[dict] = []
+                err_path = err_root / f"worker_{worker_idx:02d}.stderr.log"
+                err_fh = err_path.open("wb")
+                proc = subprocess.Popen(
+                    base_cmd,
+                    cwd=str(REPO),
+                    env=worker_env,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=err_fh,
+                    text=True,
+                    encoding="utf-8",
+                )
+                assert proc.stdin is not None and proc.stdout is not None
+                protocol_failed = False
+                try:
+                    while True:
+                        try:
+                            target, excl = task_q.get_nowait()
+                        except queue.Empty:
+                            break
+                        req = json.dumps(
+                            {"target": target, "exclude": sorted(excl), "real_fsync": real_fsync},
+                            ensure_ascii=True,
+                        )
+                        timed_out = threading.Event()
+
+                        def _on_timeout() -> None:
+                            timed_out.set()
+                            try:
+                                proc.kill()
+                            except OSError:
+                                pass
+
+                        timer = threading.Timer(request_timeout, _on_timeout)
+                        timer.daemon = True
+                        timer.start()
+                        try:
+                            proc.stdin.write(req + "\n")
+                            proc.stdin.flush()
+                            resp_line = proc.stdout.readline()
+                            timer.cancel()
+                            if timed_out.is_set():
+                                raise TimeoutError(f"Worker request timed out after {request_timeout:g}s")
+                            if not resp_line:
+                                raise RuntimeError(f"Worker exited unexpectedly (code={proc.poll()})")
+                            row = json.loads(resp_line)
+                        except BaseException as exc:
+                            timer.cancel()
+                            protocol_failed = True
+                            err_fh.flush()
+                            tail = _read_stderr_tail(err_path)
+                            row = {
+                                "module": target,
+                                "elapsed": 0.0,
+                                "tests_run": 0,
+                                "failures": [],
+                                "errors": [(target, f"Worker protocol error: {exc}\n{traceback.format_exc()}{tail}")],
+                                "unexpected_successes": [],
+                                "skipped": [],
+                                "timings": [],
+                            }
+                            local_rows.append(row)
+                            break
+                        local_rows.append(row)
+                        status = (
+                            "OK"
+                            if not row["failures"] and not row["errors"] and not row.get("unexpected_successes")
+                            else "FAIL"
+                        )
+                        if verbose or status != "OK":
+                            with print_lock:
+                                print(
+                                    f"[{status}] {row['elapsed']:5.2f}s  ({row['tests_run']:2d} tests)  {row['module']}",
+                                    flush=True,
+                                )
+                finally:
+                    for stream in (proc.stdin, proc.stdout):
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+                    shutdown_timed_out = False
                     try:
-                        target, excl = task_q.get_nowait()
-                    except queue.Empty:
-                        break
-                    req = json.dumps(
-                        {"target": target, "exclude": sorted(excl), "real_fsync": real_fsync},
-                        ensure_ascii=True,
-                    )
+                        rc = proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        shutdown_timed_out = True
+                        proc.kill()
+                        rc = proc.wait()
                     try:
-                        proc.stdin.write(req + "\n")
-                        proc.stdin.flush()
-                        resp_line = proc.stdout.readline()
-                        if not resp_line:
-                            raise RuntimeError(f"Worker exited unexpectedly (code={proc.poll()})")
-                        row = json.loads(resp_line)
-                    except BaseException as exc:
-                        row = {
-                            "module": target,
+                        err_fh.close()
+                    except OSError:
+                        pass
+                    if not protocol_failed and (shutdown_timed_out or rc != 0):
+                        tail = _read_stderr_tail(err_path)
+                        msg = (
+                            f"Worker process #{worker_idx} shut down abnormally "
+                            f"(returncode={rc}, shutdown_timeout={shutdown_timed_out}){tail}"
+                        )
+                        local_rows.append({
+                            "module": f"<worker-{worker_idx}>",
                             "elapsed": 0.0,
                             "tests_run": 0,
                             "failures": [],
-                            "errors": [(target, f"Worker protocol error: {exc}\n{traceback.format_exc()}")],
+                            "errors": [(f"<worker-{worker_idx}>", msg)],
+                            "unexpected_successes": [],
                             "skipped": [],
                             "timings": [],
-                        }
-                        local_rows.append(row)
-                        break
-                    local_rows.append(row)
-                    status = "OK" if not row["failures"] and not row["errors"] else "FAIL"
-                    if verbose or status != "OK":
-                        with print_lock:
-                            print(
-                                f"[{status}] {row['elapsed']:5.2f}s  ({row['tests_run']:2d} tests)  {row['module']}",
-                                flush=True,
-                            )
-            finally:
-                for stream in (proc.stdin, proc.stdout):
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
-                try:
-                    proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
-            return local_rows
+                        })
+                return local_rows
 
-        with ThreadPoolExecutor(max_workers=effective_workers) as pool:
-            futs = [pool.submit(_worker_thread) for _ in range(effective_workers)]
-            for fut in futs:
-                rows.extend(fut.result())
+            with ThreadPoolExecutor(max_workers=effective_workers) as pool:
+                futs = [pool.submit(_worker_thread, idx) for idx in range(effective_workers)]
+                for fut in futs:
+                    rows.extend(fut.result())
+
+        while not task_q.empty():
+            leftover, _ = task_q.get_nowait()
+            rows.append({
+                "module": leftover,
+                "elapsed": 0.0,
+                "tests_run": 0,
+                "failures": [],
+                "errors": [(leftover, "Task did not run because worker pool terminated early")],
+                "unexpected_successes": [],
+                "skipped": [],
+                "timings": [],
+            })
 
     wall = time.perf_counter() - t_wall
     total_tests = sum(r["tests_run"] for r in rows)
     total_failures = [item for r in rows for item in r["failures"]]
     total_errors = [item for r in rows for item in r["errors"]]
+    total_unexpected = [tid for r in rows for tid in r.get("unexpected_successes", ())]
     total_skipped = [item for r in rows for item in r["skipped"]]
 
     for label, tb in total_errors:
         print(f"\n======================================================================\nERROR: {label}\n----------------------------------------------------------------------\n{tb}")
     for label, tb in total_failures:
         print(f"\n======================================================================\nFAIL: {label}\n----------------------------------------------------------------------\n{tb}")
+    for tid in total_unexpected:
+        print(f"\n======================================================================\nUNEXPECTED SUCCESS: {tid}\n----------------------------------------------------------------------")
 
     if timings_n > 0:
         _print_timings(rows, timings_n)
@@ -611,8 +756,9 @@ def _run_parallel(
         f"Ran {total_tests} tests across {len(rows)} modules in {wall:.2f}s "
         f"(workers={effective_workers}{skip_note}){extra}"
     )
-    if total_failures or total_errors or total_tests == 0:
-        print(f"FAILED (failures={len(total_failures)}, errors={len(total_errors)})")
+    if total_failures or total_errors or total_unexpected or total_tests == 0:
+        unexp_note = f", unexpected_successes={len(total_unexpected)}" if total_unexpected else ""
+        print(f"FAILED (failures={len(total_failures)}, errors={len(total_errors)}{unexp_note})")
         return 1
     print("OK")
     return 0

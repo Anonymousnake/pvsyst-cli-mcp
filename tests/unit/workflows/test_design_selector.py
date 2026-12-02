@@ -143,7 +143,7 @@ class _DesignSelectorCli(FakeCliBase):
             cols,
             units,
         ]) + "\n"
-        body = _design_selector_csv_body(round(dc_kw, 6), pr, sp_scale, has_shd_elec)
+        body = _design_selector_csv_body(dc_kw, pr, sp_scale, has_shd_elec)
         write_utf8_crlf(out_csv, header + body)
         report_pdf.parent.mkdir(parents=True, exist_ok=True)
         report_pdf.write_bytes(b"%PDF-1.4\n%Mock\n%%EOF\n")
