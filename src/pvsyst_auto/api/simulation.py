@@ -143,6 +143,7 @@ def pvsyst_optimize_bess_sizing(
         rank_by: Literal["npv", "irr", "lcoe", "simple_payback_years", "discounted_payback_years"] = "npv",
         verify_top_k: Annotated[StrictInt, Field(ge=0, le=5)] = 0,
         verify_config: BessVerifyConfig | None = None,
+        catalog_bess: dict[StrictStr, Any] | None = None,
         dry_run: StrictBool = True,
         confirm: StrictBool = False) -> dict:
     """Use to optimize hybrid PV+BESS battery energy (kWh), PCS power (kW), and dispatch strategy economics (use pvsyst_run_batch_sweep for general PV physical sweeps).
@@ -165,6 +166,7 @@ def pvsyst_optimize_bess_sizing(
         rank_by=rank_by,
         verify_top_k=verify_top_k,
         verify_config=verify_config.model_dump(exclude_none=True) if verify_config is not None else None,
+        catalog_bess=catalog_bess,
         dry_run=dry_run,
         confirm=confirm,
     )

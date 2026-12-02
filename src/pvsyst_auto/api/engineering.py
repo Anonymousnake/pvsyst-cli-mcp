@@ -118,6 +118,8 @@ class FeasibilityStudyRequest(_StrictModel):
     ageing_years: Annotated[list[Annotated[StrictInt, Field(ge=1, le=50)]], Field(min_length=2, max_length=20)] | None = None
     p50_p90: P50P90Spec | None = None
     thresholds: dict[StrictStr, StrictNum] | None = None
+    provenance: dict[StrictStr, Any] | None = None
+    selection_meta: dict[StrictStr, Any] | None = None
 
 
 @categorized_tool()
@@ -136,9 +138,31 @@ def pvsyst_suggest_sizing(
     beta_vmp_pct_per_c: StrictNum | None = None,
     alpha_isc_pct_per_c: StrictNum | None = None,
     allow_asymmetric_mppt: StrictBool = True,
+    catalog_selection: dict[StrictStr, Any] | None = None,
 ) -> dict:
     """Read-only sizing assistant: derive recommended series/parallel/inverter counts and a drop-in
-    capacity envelope from readable PAN/OND files with explicit assumptions (requires engineering review)."""
+    capacity envelope from readable PAN/OND files or catalog-driven inverter selection (requires engineering review)."""
+    if catalog_selection is not None:
+        from pvsyst_auto.catalog.store import CatalogStore
+        from pvsyst_auto.engineering.catalog_selection import select_pv_inverter_from_catalog
+
+        cfg = dict(catalog_selection)
+        cat_store = CatalogStore(cfg.pop("catalog_dir", None))
+        pan_id = str(cfg.pop("pan_component_id", pan_name))
+        return select_pv_inverter_from_catalog(
+            cat_store,
+            pan_component_id=pan_id,
+            target_dc_kw=target_dc_kw,
+            voltage_standard=voltage_standard,
+            min_dc_ac_ratio=min_dc_ac_ratio,
+            max_dc_ac_ratio=max_dc_ac_ratio,
+            capacity_tolerance_pct=capacity_tolerance_pct,
+            beta_voc_pct_per_c=beta_voc_pct_per_c,
+            beta_vmp_pct_per_c=beta_vmp_pct_per_c,
+            alpha_isc_pct_per_c=alpha_isc_pct_per_c,
+            workspace_store=variant_store() if cfg.get("fallback_to_workspace_generic") else None,
+            **cfg,
+        )
     return suggest_sizing(
         variant_store(),
         pan_name=pan_name,
@@ -290,6 +314,8 @@ def pvsyst_generate_report(
     overwrite: StrictBool = False,
     dry_run: StrictBool = False,
     excel_output_name: StrictStr | None = None,
+    provenance: dict[StrictStr, Any] | None = None,
+    verification_gate: dict[StrictStr, Any] | None = None,
 ) -> dict:
     """Use to render an interactive bilingual Plotly HTML engineering report from finished CSVs (use pvsyst_export_engineering_delivery for a ZIP archive).
     Includes monthly yield/PR combo, loss waterfall, typical 24h PV/load/BESS/TOU profile, monthly peak demand shaving, 25-year cumulative cashflow, sensitivity tornado, optional BESS heatmap/Pareto, batch sweep curves, 2D/3D layout maps, diagnostics, print-ready CSS, and optional live-formula .xlsx workbook."""
@@ -316,6 +342,8 @@ def pvsyst_generate_report(
         overwrite=overwrite,
         dry_run=dry_run,
         excel_output_name=excel_output_name,
+        provenance=provenance,
+        verification_gate=verification_gate,
     )
 
 

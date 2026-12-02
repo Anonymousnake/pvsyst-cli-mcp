@@ -1,7 +1,7 @@
 """Simulation CSV results inspection, paging, batch parsing, and physics diagnostics."""
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import StrictInt, StrictStr
 
@@ -14,6 +14,7 @@ from pvsyst_auto.api.context import (
 )
 from pvsyst_auto.api.schemas import StrictNum
 from pvsyst_auto.engineering.diagnostics import diagnose_simulation_csv
+from pvsyst_auto.engineering.verification_gate import evaluate_verification_gate
 from pvsyst_auto.native.cli import (
     is_batch_summary_name,
     parse_batch_results,
@@ -84,17 +85,20 @@ def pvsyst_diagnose_results(
     project: StrictStr | None = None,
     variant: StrictStr | None = None,
     thresholds: dict[str, StrictNum] | None = None,
+    provenance: dict[StrictStr, Any] | None = None,
 ) -> dict:
     """Use to audit an SFI simulation CSV for PR anomalies, inverter clipping, voltage/current limits, shading/curtailment, and VC0 root causes (follow up with pvsyst_optimize_variant to auto-remediate)."""
     target = result_path(folder, csv_name)
     store = variant_store() if (project or variant) else None
-    return diagnose_simulation_csv(
+    diag = diagnose_simulation_csv(
         target,
         store=store,
         project=project,
         variant=variant,
         thresholds=thresholds,
     )
+    diag["verification_gate"] = evaluate_verification_gate(diag, provenance=provenance)
+    return diag
 
 
 _TOOLS_READY = True

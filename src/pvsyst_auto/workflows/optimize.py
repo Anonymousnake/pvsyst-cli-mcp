@@ -609,14 +609,21 @@ def run_feasibility_study(
 
     diag_result: dict[str, Any] | None = None
     diag_blocked = False
+    verification_gate: dict[str, Any] | None = None
     if baseline_csv_path is not None and baseline_csv_path.is_file():
+        from pvsyst_auto.engineering.verification_gate import evaluate_verification_gate
         diag_result = diagnose_simulation_csv(
             baseline_csv_path, store=store if (proj_name and var_name) else None,
             project=proj_name, variant=var_name, thresholds=spec.get("thresholds"),
         )
+        verification_gate = evaluate_verification_gate(
+            diag_result,
+            provenance=spec.get("provenance"),
+            selection_meta=spec.get("selection_meta"),
+        )
         diag_blocked = diag_result.get("status") == "blocked"
         diag_stage_status = "blocked" if diag_blocked else ("needs_review" if diag_result.get("needs_review") else "ok")
-        stages.append({"stage": "diagnostics", "status": diag_stage_status, "finding_count": diag_result.get("finding_count", 0)})
+        stages.append({"stage": "diagnostics", "status": diag_stage_status, "finding_count": diag_result.get("finding_count", 0), "confidence_tier": verification_gate["confidence_tier"]})
     else:
         stages.append({"stage": "diagnostics", "status": "planned"})
 
@@ -656,7 +663,8 @@ def run_feasibility_study(
                 strategies=bess_cfg.get("strategies"), load_profile=bess_cfg.get("load_profile"),
                 bess_params=bess_cfg.get("bess_params"), pcs_capex_per_kw=pcs_capex_kw,
                 rank_by=bess_cfg.get("rank_by") or "npv", verify_top_k=verify_k,
-                verify_config=bess_cfg.get("verify_config"), dry_run=dry_run, confirm=confirm,
+                verify_config=bess_cfg.get("verify_config"), catalog_bess=bess_cfg.get("catalog_bess"),
+                dry_run=dry_run, confirm=confirm,
             )
             stages.append({"stage": "bess_optimization", "status": bess_result["status"], "evaluated_count": bess_result["evaluated_count"], "best": (bess_result.get("best") or {}).get("label")})
         else:
@@ -750,7 +758,7 @@ def run_feasibility_study(
                 p50_p90=study_p50_pass, bess_optimization=bess_result,
                 language=report_cfg.get("language", "zh"), plotlyjs=report_cfg.get("plotlyjs", "cdn"),
                 thresholds=spec.get("thresholds"), overwrite=bool(report_cfg.get("overwrite", False)), dry_run=dry_run,
-                excel_output_name=excel_name,
+                excel_output_name=excel_name, provenance=spec.get("provenance"), verification_gate=verification_gate,
             )
             stages.append({"stage": "report", "status": report_result["status"], "report_path": report_result["report_path"]})
             if report_result.get("excel_report_path"):
@@ -768,7 +776,15 @@ def run_feasibility_study(
         exec_summary.update(weighted_pr=diag_result.get("weighted_pr"), needs_review=combined_needs_review, finding_count=diag_result.get("finding_count"))
     elif sim_needs_review:
         exec_summary["needs_review"] = True
-    if econ_result and econ_result.get("scenarios"):
+    gate_blocked = bool(verification_gate and verification_gate.get("suppress_headline_economics"))
+    if verification_gate is not None:
+        exec_summary["confidence_tier"] = verification_gate["confidence_tier"]
+        exec_summary["traffic_light"] = verification_gate["traffic_light"]
+        exec_summary["allow_investment_conclusion"] = verification_gate["allow_investment_conclusion"]
+    if gate_blocked:
+        exec_summary["investment_conclusion_blocked"] = True
+        exec_summary["diagnostic_only_notice"] = verification_gate["verdict_zh"]
+    elif econ_result and econ_result.get("scenarios"):
         sc0 = econ_result["scenarios"][0]
         f0 = sc0["financials"]
         exec_summary.update({
@@ -785,7 +801,7 @@ def run_feasibility_study(
         })
         if isinstance(bank := top_p50.get("financing_bankability"), dict):
             exec_summary.update({"p90_min_dscr": bank.get("p90_min_dscr"), "p90_llcr": bank.get("p90_llcr")})
-    if bess_result and bess_result.get("best"):
+    if not gate_blocked and bess_result and bess_result.get("best"):
         exec_summary["recommended_bess"] = {k: bess_result["best"][k] for k in ("label", "strategy", "bess_kwh", "pcs_kw", "npv", "irr_pct")}
     if report_result and not dry_run:
         exec_summary["report_path"] = report_result.get("report_path")
@@ -797,6 +813,8 @@ def run_feasibility_study(
         "simulation": sim_result, "diagnostics": diag_result, "tou_schedule": tou_result,
         "bess_optimization": bess_result, "economics": econ_result, "report": report_result,
     }
+    if verification_gate is not None:
+        out["verification_gate"] = verification_gate
     if ageing_sweep_result is not None:
         out["ageing_sweep"] = ageing_sweep_result
     if top_p50 is not None:

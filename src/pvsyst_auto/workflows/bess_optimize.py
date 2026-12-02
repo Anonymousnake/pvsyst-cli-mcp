@@ -399,6 +399,7 @@ def optimize_bess_sizing(
     rank_by: str = "npv",
     verify_top_k: int = 0,
     verify_config: dict[str, Any] | None = None,
+    catalog_bess: dict[str, Any] | None = None,
     dry_run: bool = True,
     confirm: bool = False,
 ) -> dict[str, Any]:
@@ -418,6 +419,50 @@ def optimize_bess_sizing(
         raise ValueError("pcs_kw_values must contain 1..15 numbers")
     bess_grid = sorted({_finite(v, "bess_kwh_values[]", minimum=0.0) for v in bess_kwh_values})
     pcs_grid = sorted({_finite(v, "pcs_kw_values[]", minimum=0.01) for v in pcs_kw_values})
+
+    catalog_bess_meta: dict[str, Any] | None = None
+    discrete_pairs: dict[tuple[float, float], int] | None = None
+    rec_unit_specs: dict[str, Any] | None = None
+    rec_bess_cid: str | None = None
+    rec_bess_coupling: str = "ac_cabinet"
+    if catalog_bess is not None:
+        from pvsyst_auto.catalog.store import CatalogStore
+        from pvsyst_auto.engineering.catalog_bess_selection import select_bess_from_catalog
+
+        cb_cfg = dict(catalog_bess)
+        cat_store = CatalogStore(cb_cfg.pop("catalog_dir", None))
+        target_kwh = float(cb_cfg.pop("target_net_ac_kwh", max((v for v in bess_grid if v > 0), default=100.0)))
+        target_kw = cb_cfg.pop("target_ac_power_kw", None)
+        catalog_bess_meta = select_bess_from_catalog(
+            cat_store,
+            target_net_ac_kwh=target_kwh,
+            target_ac_power_kw=float(target_kw) if target_kw is not None else None,
+            **cb_cfg,
+        )
+        if catalog_bess_meta.get("status") == "blocked_no_match":
+            return {
+                "status": "blocked_no_match",
+                "dry_run": dry_run,
+                "installed_dc_kw": dc_kw,
+                "catalog_bess_selection": catalog_bess_meta,
+                "candidates": [],
+                "best": None,
+            }
+        rec_bess = catalog_bess_meta["recommended"]
+        rec_bess_cid = rec_bess["component_id"]
+        rec_bess_coupling = str(rec_bess.get("coupling_type") or "ac_cabinet")
+        rec_unit_specs = rec_bess["unit_specs"]
+        u_net_kwh = float(rec_unit_specs["eol_net_ac_deliverable_kwh"] if catalog_bess_meta["guarantee_eol_capacity"] else rec_unit_specs["year1_net_ac_deliverable_kwh"])
+        u_net_kw = float(rec_unit_specs["year1_net_ac_power_kw"])
+        rec_units = int(rec_bess["unit_count"])
+        unit_counts = sorted({u for u in (max(1, rec_units - 1), rec_units, rec_units + 1) if u >= 1})
+        discrete_pairs = {(round(u * u_net_kwh, 2), round(u * u_net_kw, 2)): u for u in unit_counts}
+        bess_grid = sorted({0.0, *(k[0] for k in discrete_pairs)})
+        pcs_grid = sorted({k[1] for k in discrete_pairs})
+        bess_params = {
+            **(bess_params or {}),
+            "round_trip_efficiency": round(float(rec_unit_specs["round_trip_efficiency_pct"]) / 100.0, 4),
+        }
 
     fin_cfg = _validate_financial(financial)
     tar_cfg = _validate_tariff(tariff)
@@ -480,9 +525,16 @@ def optimize_bess_sizing(
                     seen_zero = True
                     eff_pcs = 0.0
                     lbl = "PV_Only_0kWh"
+                    unit_cnt = 0
                 else:
+                    if discrete_pairs is not None and (b_kwh, p_kw) not in discrete_pairs:
+                        continue
+                    unit_cnt = discrete_pairs[(b_kwh, p_kw)] if discrete_pairs is not None else 0
                     eff_pcs = p_kw
-                    lbl = f"{strat}_{int(round(b_kwh))}kWh_{int(round(eff_pcs))}kW"
+                    lbl = (
+                        f"{strat}_{unit_cnt}x_{int(round(b_kwh))}kWhNet_{int(round(eff_pcs))}kW"
+                        if unit_cnt > 0 else f"{strat}_{int(round(b_kwh))}kWh_{int(round(eff_pcs))}kW"
+                    )
 
                 if strat == "tou_peak_shaving":
                     sim = simulate_tou_peak_shaving(
@@ -495,20 +547,25 @@ def optimize_bess_sizing(
                         tariff=tar_cfg, bess_params=bp, charge_hours=charge_hours, discharge_hours=discharge_hours,
                     )
 
-                # Compute total CAPEX & OPEX & battery replacement
+                # Compute total CAPEX & OPEX & battery replacement (use nameplate rated kWh/kW for discrete catalog cabinets)
+                capex_bess_kwh = (unit_cnt * float(rec_unit_specs["rated_energy_kwh"])) if (unit_cnt > 0 and rec_unit_specs) else b_kwh
+                capex_pcs_kw = (unit_cnt * float(rec_unit_specs["rated_power_kw"])) if (unit_cnt > 0 and rec_unit_specs) else eff_pcs
                 capex = _resolve_system_capex(
                     fin_cfg,
                     dc_kw=dc_kw,
-                    battery_kwh=b_kwh,
-                    pcs_kw=eff_pcs,
+                    battery_kwh=capex_bess_kwh,
+                    pcs_kw=capex_pcs_kw,
                     pcs_capex_per_kw=pcs_capex_kw,
                 )
-                opex = capex * (fin_cfg["opex_pct_capex"] / 100.0) + dc_kw * fin_cfg["opex_per_kw_year"]
+                aux_annual_kwh = (unit_cnt * float(rec_unit_specs["aux_power_kw"]) * 8760.0 * 0.35) if (unit_cnt > 0 and rec_unit_specs) else 0.0
+                aux_rate = float(tar_cfg.get("import_tariff") or 0.0)
+                aux_annual_cost = aux_annual_kwh * max(0.0, aux_rate)
+                opex = capex * (fin_cfg["opex_pct_capex"] / 100.0) + dc_kw * fin_cfg["opex_per_kw_year"] + aux_annual_cost
 
                 reps = list(fin_cfg["replacement_events"])
                 bat_rep_ev = _battery_replacement_event(
                     fin_cfg,
-                    battery_kwh=b_kwh,
+                    battery_kwh=capex_bess_kwh,
                     is_pv_only=(b_kwh <= 0.0),
                     label="battery_replacement",
                 )
@@ -545,7 +602,11 @@ def optimize_bess_sizing(
                     "avg_monthly_peak_reduction_kw": sim["avg_monthly_peak_reduction_kw"],
                     **({"grid_to_bat_kwh": sim["grid_to_bat_kwh"]} if "grid_to_bat_kwh" in sim else {}),
                 }
-                if b_kwh > 0.0 and (strat == "tou_peak_shaving" or sim.get("grid_to_bat_kwh", 0.0) > 1e-3):
+                if b_kwh > 0.0 and (
+                    strat == "tou_peak_shaving"
+                    or sim.get("grid_to_bat_kwh", 0.0) > 1e-3
+                    or (unit_cnt > 0 and rec_unit_specs is not None)
+                ):
                     sim_pv = (
                         simulate_tou_peak_shaving(
                             series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs,
@@ -565,6 +626,25 @@ def optimize_bess_sizing(
                         capex_total=capex, base_annual_opex=opex, replacement_events=reps, financial=fin_cfg, dc_kw=dc_kw,
                     )
                     cand_row["accounting_breakdown"] = build_accounting_breakdown(sim, fin_m, sim_pv, fin_pv)
+                    if unit_cnt > 0 and rec_unit_specs is not None:
+                        from pvsyst_auto.engineering.catalog_bess_selection import build_dual_bess_accounting
+                        cand_row["accounting_breakdown"] = build_dual_bess_accounting(
+                            pvsyst_native_pv_only=cand_row["accounting_breakdown"]["pvsyst_native_pv_only"],
+                            extended_grid_charge_delta=cand_row["accounting_breakdown"]["extended_grid_charge_delta"],
+                            pcs_efficiency_pct=float(rec_unit_specs["pcs_efficiency_pct"]),
+                            aux_annual_kwh=aux_annual_kwh,
+                            aux_tariff_rate=aux_rate,
+                            coupling_type=rec_bess_coupling,
+                        )
+                if unit_cnt > 0 and rec_unit_specs is not None:
+                    cand_row["catalog_component_id"] = rec_bess_cid
+                    cand_row["coupling_type"] = rec_bess_coupling
+                    cand_row["discrete_units"] = unit_cnt
+                    cand_row["rated_bess_kwh"] = round(capex_bess_kwh, 2)
+                    cand_row["year1_net_ac_deliverable_kwh"] = round(unit_cnt * float(rec_unit_specs["year1_net_ac_deliverable_kwh"]), 2)
+                    cand_row["year10_net_ac_deliverable_kwh"] = round(unit_cnt * float(rec_unit_specs["year10_net_ac_deliverable_kwh"]), 2)
+                    cand_row["eol_net_ac_deliverable_kwh"] = round(unit_cnt * float(rec_unit_specs["eol_net_ac_deliverable_kwh"]), 2)
+                    cand_row["aux_annual_kwh"] = round(aux_annual_kwh, 1)
                 candidates.append(cand_row)
 
     lower_is_better = rank_by in ("lcoe", "simple_payback_years", "discounted_payback_years")
@@ -685,7 +765,7 @@ def optimize_bess_sizing(
             )
             stage2_status = "verified"
 
-    return {
+    out_payload: dict[str, Any] = {
         "status": "verified" if stage2_status == "verified" else ("ready" if dry_run and verify_top_k > 0 else "completed"),
         "dry_run": dry_run,
         "baseline_csv": csv_path.name,
@@ -705,3 +785,6 @@ def optimize_bess_sizing(
             "verified_comparisons": verified_comparisons,
         },
     }
+    if catalog_bess_meta is not None:
+        out_payload["catalog_bess_selection"] = catalog_bess_meta
+    return out_payload
