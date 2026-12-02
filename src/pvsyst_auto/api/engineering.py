@@ -143,8 +143,10 @@ def pvsyst_suggest_sizing(
     """Read-only sizing assistant: derive recommended series/parallel/inverter counts and a drop-in
     capacity envelope from readable PAN/OND files or catalog-driven inverter selection (requires engineering review)."""
     if catalog_selection is not None:
+        from pvsyst_auto.catalog.mcp_bridge import _approved_mcp_catalog_root, resolve_mcp_catalog_dir
         from pvsyst_auto.catalog.store import CatalogStore
         from pvsyst_auto.engineering.catalog_selection import select_pv_inverter_from_catalog
+        from pvsyst_auto.project.paths import safe_filename, workspace_file
 
         cfg = dict(catalog_selection)
         allowed_keys = {
@@ -156,7 +158,18 @@ def pvsyst_suggest_sizing(
         unknown = sorted(set(cfg) - allowed_keys)
         if unknown:
             raise ValueError(f"Unknown catalog_selection parameter(s): {', '.join(unknown)}")
-        cat_store = CatalogStore(cfg.pop("catalog_dir", None))
+        ws = cli().workspace
+        approved_root = _approved_mcp_catalog_root(ws)
+        resolved_cat = resolve_mcp_catalog_dir(ws, cfg.pop("catalog_dir", None))
+        cat_store = CatalogStore(resolved_cat, allowed_root=approved_root)
+        if cfg.get("meteo_csv") is not None:
+            raw_m = str(cfg["meteo_csv"])
+            safe_m = safe_filename(raw_m, ".csv")
+            resolved_m = next(
+                (p for folder in ("UserData", "Meteo", "Results") if (p := workspace_file(ws, folder, safe_m, ".csv")).is_file()),
+                workspace_file(ws, "UserData", safe_m, ".csv"),
+            )
+            cfg["meteo_csv"] = resolved_m
         pan_id = str(cfg.pop("pan_component_id", pan_name))
         return select_pv_inverter_from_catalog(
             cat_store,
@@ -388,10 +401,20 @@ def pvsyst_run_feasibility_study(
     Defaults to dry_run=true; requires dry_run=false and confirm=true to write."""
     from pvsyst_auto.workflows.optimize import run_feasibility_study
 
+    dumped = spec.model_dump(exclude_none=True)
+    if isinstance((dumped.get("bess_sizing") or {}).get("catalog_bess"), dict):
+        from pvsyst_auto.catalog.mcp_bridge import _approved_mcp_catalog_root, resolve_mcp_catalog_dir
+        ws = cli().workspace
+        cb = dict(dumped["bess_sizing"]["catalog_bess"])
+        if "_allowed_root" in cb:
+            raise ValueError("Unknown catalog_bess parameter(s): _allowed_root")
+        cb["catalog_dir"] = str(resolve_mcp_catalog_dir(ws, cb.get("catalog_dir")))
+        cb["_allowed_root"] = str(_approved_mcp_catalog_root(ws))
+        dumped["bess_sizing"] = {**dumped["bess_sizing"], "catalog_bess": cb}
     return run_feasibility_study(
         cli(),
         variant_store(),
-        spec=spec.model_dump(exclude_none=True),
+        spec=dumped,
         dry_run=dry_run,
         confirm=confirm,
     )
