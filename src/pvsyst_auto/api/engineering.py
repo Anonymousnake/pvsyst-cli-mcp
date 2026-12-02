@@ -163,12 +163,14 @@ def pvsyst_suggest_sizing(
         resolved_cat = resolve_mcp_catalog_dir(ws, cfg.pop("catalog_dir", None))
         cat_store = CatalogStore(resolved_cat, allowed_root=approved_root)
         if cfg.get("meteo_csv") is not None:
+            from pvsyst_auto.catalog.store import assert_no_reparse_ancestors
             raw_m = str(cfg["meteo_csv"])
             safe_m = safe_filename(raw_m, ".csv")
             resolved_m = next(
                 (p for folder in ("UserData", "Meteo", "Results") if (p := workspace_file(ws, folder, safe_m, ".csv")).is_file()),
                 workspace_file(ws, "UserData", safe_m, ".csv"),
             )
+            assert_no_reparse_ancestors(resolved_m, label="meteo_csv")
             cfg["meteo_csv"] = resolved_m
         pan_id = str(cfg.pop("pan_component_id", pan_name))
         return select_pv_inverter_from_catalog(

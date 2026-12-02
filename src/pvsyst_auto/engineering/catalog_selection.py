@@ -321,6 +321,7 @@ def _evaluate_ond_candidate(
     phases: int | None,
     orientation_count: int,
     scenario: str,
+    require_explicit_isc_limit: bool = False,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     """Run zero-compromise hard gates and compute scenario-aware score for one OND."""
     specs = ond_entry.get("specs") or {}
@@ -383,7 +384,7 @@ def _evaluate_ond_candidate(
     assert pnom_ac_kw is not None and vmpp_min is not None and vmpp_max is not None
     assert vabs_max is not None and nb_mppt is not None and nb_inputs is not None and idc_per_mppt is not None
 
-    b_voc, b_vmp, _a_isc = pan_temps
+    b_voc, b_vmp, a_isc = pan_temps
     pnom_w = float(pan_specs["pnom_w"])
     voc_v = float(pan_specs["voc_v"])
     vmp_v = float(pan_specs["vmp_v"])
@@ -430,9 +431,18 @@ def _evaluate_ond_candidate(
 
     bi_factor = float(bifacial_info["current_factor"])
     imp_eff = imp_a * bi_factor
-    isc_eff = isc_a * bi_factor
+    isc_temp_factor = 1.0 + max(0.0, a_isc / 100.0) * max(0.0, t_op_max - 25.0)
+    isc_eff = isc_a * bi_factor * isc_temp_factor
     isc_assumed = False
     if isc_per_mppt is None or isc_per_mppt <= 0:
+        if require_explicit_isc_limit:
+            reject(
+                "MISSING_OND_ISC_LIMIT",
+                "Inverter omits datasheet isc_max_per_mppt_a; cannot pass strict verified_only current check",
+                observed=isc_per_mppt,
+                limit=round(isc_eff, 2),
+            )
+            return None, rejections
         isc_per_mppt = round(1.25 * idc_per_mppt, 2)
         isc_assumed = True
 
@@ -822,7 +832,7 @@ def select_pv_inverter_from_catalog(
             ond_norm=ond_norm, temp_plan=temp_plan, bifacial_info=bi_info, target_dc_kw=target_kw,
             voltage_standard=voltage_standard, min_dc_ac_ratio=min_ratio, max_dc_ac_ratio=max_ratio,
             capacity_tolerance_pct=tol_pct, ac_voltage_v=ac_voltage_v, phases=phases,
-            orientation_count=orientation_count, scenario=scenario,
+            orientation_count=orientation_count, scenario=scenario, require_explicit_isc_limit=verified_only,
         )
         if cand is not None:
             cand["assumptions"] = list(dict.fromkeys([*pan_assumptions, *cand["assumptions"]]))

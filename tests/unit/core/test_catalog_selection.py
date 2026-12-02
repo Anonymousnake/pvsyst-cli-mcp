@@ -438,12 +438,15 @@ class TestCatalogBessSelection(unittest.TestCase):
             )
             self.assertIn("catalog_bess_selection", res)
             nonzero = [c for c in res["candidates"] if c["bess_kwh"] > 0]
-            # Discrete paired units only (1, 2, 3 cabinets -> exactly 3 nonzero candidates, zero cross-paired!)
+            # Discrete paired units >= rec_units (2, 3, 4 cabinets -> never violates 320 kWh min with 1 unit!)
             self.assertEqual(len(nonzero), 3)
+            self.assertEqual(sorted(c["discrete_units"] for c in nonzero), [2, 3, 4])
             self.assertTrue(all("discrete_units" in c and "eol_net_ac_deliverable_kwh" in c for c in nonzero))
             # Verify dispatch used nameplate rated_bess_kwh (no DoD/RTE double-counting)
             self.assertTrue(all(abs(c["bess_kwh"] - c["rated_bess_kwh"]) < 1e-6 for c in nonzero))
             self.assertTrue(any((c.get("accounting_breakdown") or {}).get("strict_isolation_enforced") for c in nonzero))
+            # Verify TOU auxiliary energy is priced using interval rates (positive cost even when flat import_tariff=0)
+            self.assertTrue(all((c.get("accounting_breakdown") or {}).get("pvsyst_native_pv_only", {}).get("aux_annual_cost", 0.0) > 0 for c in nonzero))
 
             # Unknown catalog_bess key must raise clean ValueError (not TypeError)
             with self.assertRaises(ValueError):

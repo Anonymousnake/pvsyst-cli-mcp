@@ -503,9 +503,13 @@ def generate_excel_workbook(
         c1.font = _FONT_BOLD
         c1.fill = _ACCENT_FILL
         c1.border = _CELL_BORDER
-        c2 = ws_cf.cell(row=kr, column=2, value=kfml)
-        c2.font = _FONT_BOLD
-        c2.number_format = kfmt
+        if gate_blocked and klbl != t["kpi_life_e"]:
+            c2 = _set_text(ws_cf.cell(row=kr, column=2), "BLOCKED (Diagnostic Only)")
+            c2.font = Font(name="Calibri", size=10, bold=True, color="991B1B")
+        else:
+            c2 = ws_cf.cell(row=kr, column=2, value=kfml)
+            c2.font = _FONT_BOLD
+            c2.number_format = kfmt
         c2.border = _CELL_BORDER
     ws_cf.freeze_panes = f"A{r0}"
 
@@ -609,15 +613,22 @@ def generate_excel_workbook(
     )
     for idx_c, row in enumerate(ranking_rows, start=2):
         rank_val = row["rank"] if "rank" in row else (idx_c - 1)
-        _set_num(ws_comp.cell(row=idx_c, column=1), rank_val, label=f"ranking[{idx_c - 2}].rank")
-        _set_text(ws_comp.cell(row=idx_c, column=2), row["label"]).font = _FONT_BOLD
-        _set_num(ws_comp.cell(row=idx_c, column=3), round(float(row["year1_energy_kwh"]), 2) if row.get("year1_energy_kwh") is not None else 0.0, label="year1_energy_kwh", number_format="#,##0.0")
-        _set_num(ws_comp.cell(row=idx_c, column=4), round(float(row["capex_total"]), 2) if row.get("capex_total") is not None else 0.0, label="capex_total", number_format="#,##0.00")
-        _set_num(ws_comp.cell(row=idx_c, column=5), row.get("lcoe"), label="lcoe", number_format="0.0000")
-        _set_num(ws_comp.cell(row=idx_c, column=6), row.get("npv"), label="npv", number_format="#,##0.00")
-        _set_num(ws_comp.cell(row=idx_c, column=7), row.get("irr_pct"), label="irr_pct", number_format="0.00")
-        _set_num(ws_comp.cell(row=idx_c, column=8), row.get("simple_payback_years"), label="simple_payback_years", number_format="0.00")
-        ws_comp.cell(row=idx_c, column=9, value=f"=IF(AND(ISNUMBER(F{idx_c}),ISNUMBER($F$2)),F{idx_c}-$F$2,\"\")").number_format = "#,##0.00"
+        if gate_blocked:
+            _set_text(ws_comp.cell(row=idx_c, column=1), "BLOCKED").font = Font(name="Calibri", size=10, bold=True, color="991B1B")
+            _set_text(ws_comp.cell(row=idx_c, column=2), row["label"]).font = _FONT_BOLD
+            _set_num(ws_comp.cell(row=idx_c, column=3), round(float(row["year1_energy_kwh"]), 2) if row.get("year1_energy_kwh") is not None else 0.0, label="year1_energy_kwh", number_format="#,##0.0")
+            for bcol in range(4, 10):
+                _set_text(ws_comp.cell(row=idx_c, column=bcol), "BLOCKED (Diagnostic Only)").font = Font(name="Calibri", size=9, italic=True, color="991B1B")
+        else:
+            _set_num(ws_comp.cell(row=idx_c, column=1), rank_val, label=f"ranking[{idx_c - 2}].rank")
+            _set_text(ws_comp.cell(row=idx_c, column=2), row["label"]).font = _FONT_BOLD
+            _set_num(ws_comp.cell(row=idx_c, column=3), round(float(row["year1_energy_kwh"]), 2) if row.get("year1_energy_kwh") is not None else 0.0, label="year1_energy_kwh", number_format="#,##0.0")
+            _set_num(ws_comp.cell(row=idx_c, column=4), round(float(row["capex_total"]), 2) if row.get("capex_total") is not None else 0.0, label="capex_total", number_format="#,##0.00")
+            _set_num(ws_comp.cell(row=idx_c, column=5), row.get("lcoe"), label="lcoe", number_format="0.0000")
+            _set_num(ws_comp.cell(row=idx_c, column=6), row.get("npv"), label="npv", number_format="#,##0.00")
+            _set_num(ws_comp.cell(row=idx_c, column=7), row.get("irr_pct"), label="irr_pct", number_format="0.00")
+            _set_num(ws_comp.cell(row=idx_c, column=8), row.get("simple_payback_years"), label="simple_payback_years", number_format="0.00")
+            ws_comp.cell(row=idx_c, column=9, value=f"=IF(AND(ISNUMBER(F{idx_c}),ISNUMBER($F$2)),F{idx_c}-$F$2,\"\")").number_format = "#,##0.00"
         for cc in range(1, 10):
             ws_comp.cell(row=idx_c, column=cc).border = _CELL_BORDER
 

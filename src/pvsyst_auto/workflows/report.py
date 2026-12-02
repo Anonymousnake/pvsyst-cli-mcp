@@ -702,9 +702,13 @@ def generate_report(
     primary_pr = (primary_diag["weighted_pr"] * 100.0) if primary_diag.get("weighted_pr") is not None else None
     specific_yield = (primary_yield / primary_dc) if (primary_dc and primary_dc > 0) else None
     curr = econ_result["currency"] if econ_result else ""
-    from pvsyst_auto.engineering.verification_gate import evaluate_verification_gate
+    from pvsyst_auto.engineering.verification_gate import evaluate_verification_gate, merge_verification_gates
     from pvsyst_auto.workflows.closed_loop_verify import render_ab_retry_html, render_confidence_gate_html, render_dual_accounting_html
-    active_gate = verification_gate or (evaluate_verification_gate(primary_diag, provenance=provenance) if provenance is not None else None)
+    server_gate = evaluate_verification_gate(primary_diag, provenance=provenance)
+    if verification_gate is not None or provenance is not None or server_gate["red_count"] > 0:
+        active_gate = merge_verification_gates(server_gate, verification_gate)
+    else:
+        active_gate = None
     suppress_econ = bool(active_gate and active_gate.get("suppress_headline_economics"))
     primary_needs_review = bool(primary_diag["needs_review"] or primary_diag.get("status") == "blocked" or suppress_econ)
     kpis = [

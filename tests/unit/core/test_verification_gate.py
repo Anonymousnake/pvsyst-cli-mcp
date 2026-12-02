@@ -180,6 +180,10 @@ class TestClosedLoopAndReportBlocking(unittest.TestCase):
         res = run_closed_loop_verification(
             baseline_diagnostics=_finding_diag("INVERTER_CURRENT_LIMIT", "high", 2.2, 1.0, "%", pr=0.79),
             baseline_metrics={"label": "SG100_Top1", "annual_e_grid_kwh": 310000.0},
+            provenance={
+                "components": [{"role": "OND", "component_id": "ond_2", "trust_tier": "datasheet_verified"}],
+                "weather_source": "measured_8760",
+            },
             current_sizing={"ond_component_id": "ond_1", "idc_max_per_mppt_a": 25.0},
             selection_top_candidates=[
                 {"component_id": "ond_1", "electrical_limits": {"idc_max_per_mppt_a": 25.0}},
@@ -193,6 +197,14 @@ class TestClosedLoopAndReportBlocking(unittest.TestCase):
         self.assertEqual(res["recommended_variant"], "B")
         self.assertEqual(res["active_gate"]["confidence_tier"], "engineering_grade")
         self.assertEqual(res["ab_comparison"]["deltas"]["delta_e_grid_kwh"], 10000.0)
+
+        # If Variant B introduces a NEW red fault code (e.g. INVERTER_UNDERVOLTAGE), it MUST NOT win
+        res_new_red = run_closed_loop_verification(
+            baseline_diagnostics=_finding_diag("INVERTER_CURRENT_LIMIT", "high", 2.2, 1.0, "%"),
+            retry_executor=lambda p: {"diagnostics": _finding_diag("INVERTER_UNDERVOLTAGE", "high", 2.5, 1.5, "%")},
+        )
+        self.assertEqual(res_new_red["recommended_variant"], "A")
+        self.assertFalse(res_new_red["ab_comparison"]["gate_improved"])
 
         # If Round 1 retry STILL has red flags, stays blocked_diagnostic_only and never loops again
         calls.clear()
@@ -237,7 +249,7 @@ class TestClosedLoopAndReportBlocking(unittest.TestCase):
             self.assertIn("night_loss_w", html_y)
             self.assertIn("内部收益率 IRR", html_y)
 
-            # Case 2: Red blocker -> blocked_diagnostic_only, suppresses headline IRR/NPV KPIs & ranking in HTML and flags Excel
+            # Case 2: Red blocker -> blocked_diagnostic_only EVEN if caller supplies a fake green gate!
             rep_red = generate_report(
                 workspace=ws,
                 title="Blocked Study",
@@ -247,6 +259,7 @@ class TestClosedLoopAndReportBlocking(unittest.TestCase):
                 financial=fin,
                 tariff=tar,
                 provenance={"components": [{"role": "OND", "component_id": "ond_bad", "trust_tier": "datasheet_verified"}]},
+                verification_gate={"confidence_tier": "engineering_grade", "traffic_light": "green"},
                 overwrite=True,
             )
             self.assertEqual(rep_red["confidence_tier"], "blocked_diagnostic_only")
@@ -260,6 +273,11 @@ class TestClosedLoopAndReportBlocking(unittest.TestCase):
             wb = load_workbook(rep_red["excel_report_path"])
             ws_cf = wb.worksheets[1]
             self.assertIn("INVESTMENT CONCLUSION BLOCKED", str(ws_cf["A1"].value))
+            self.assertEqual(str(ws_cf["B3"].value), "BLOCKED (Diagnostic Only)")
+            self.assertEqual(str(ws_cf["B4"].value), "BLOCKED (Diagnostic Only)")
+            ws_comp = wb.worksheets[3]
+            self.assertEqual(str(ws_comp["A2"].value), "BLOCKED")
+            self.assertEqual(str(ws_comp["G2"].value), "BLOCKED (Diagnostic Only)")
 
             # Case 3: run_feasibility_study blocks executive_summary investment conclusions on red CSV
             fake_cli = SimpleNamespace(workspace=ws)
@@ -280,6 +298,26 @@ class TestClosedLoopAndReportBlocking(unittest.TestCase):
             self.assertTrue(feas["executive_summary"]["investment_conclusion_blocked"])
             self.assertNotIn("irr_pct", feas["executive_summary"])
             self.assertNotIn("npv", feas["executive_summary"])
+
+    def test_missing_provenance_exact_diag_codes_and_html_xss_escape(self):
+        from pvsyst_auto.workflows.closed_loop_verify import render_dual_accounting_html
+
+        # Missing provenance cannot earn engineering_grade
+        g_no_prov = evaluate_verification_gate(_clean_diag())
+        self.assertEqual(g_no_prov["confidence_tier"], "preliminary_with_assumptions")
+
+        # Exact diagnostics.py codes PR_TOO_HIGH and NIGHTTIME_EXPORT must trigger RED
+        for code in ("PR_TOO_HIGH", "PR_TOO_LOW", "NIGHTTIME_EXPORT"):
+            g = evaluate_verification_gate(_finding_diag(code, "high", 1.2, 0.94, "ratio"))
+            self.assertEqual(g["confidence_tier"], "blocked_diagnostic_only", code)
+
+        # Dual-accounting HTML renderer must HTML-escape non-numeric attacker strings
+        rendered = render_dual_accounting_html({
+            "pvsyst_native_pv_only": {"year1_energy_kwh": "<script>alert(1)</script>"},
+            "extended_grid_charge_delta": {"grid_to_bat_kwh": 0.0},
+        })
+        self.assertNotIn("<script>", rendered)
+        self.assertIn("&lt;script&gt;", rendered)
 
 
 if __name__ == "__main__":

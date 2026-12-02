@@ -667,6 +667,21 @@ def run_feasibility_study(
                 dry_run=dry_run, confirm=confirm,
             )
             stages.append({"stage": "bess_optimization", "status": bess_result["status"], "evaluated_count": bess_result["evaluated_count"], "best": (bess_result.get("best") or {}).get("label")})
+            if diag_result is not None and isinstance(bess_result.get("best"), dict) and float(bess_result["best"].get("bess_kwh") or 0.0) > 0:
+                from pvsyst_auto.engineering.verification_gate import evaluate_verification_gate
+                cat_bess_sel = bess_result.get("catalog_bess_selection") or {}
+                exp_rte = (((cat_bess_sel.get("recommended") or {}).get("unit_specs") or {}).get("round_trip_efficiency_pct"))
+                if exp_rte is None:
+                    bp_rte = (bess_cfg.get("bess_params") or {}).get("round_trip_efficiency")
+                    exp_rte = float(bp_rte) * 100.0 if bp_rte is not None else None
+                verification_gate = evaluate_verification_gate(
+                    diag_result,
+                    bess_metrics=bess_result["best"],
+                    expected_bess_rte_pct=float(exp_rte) if exp_rte is not None else None,
+                    usable_bess_kwh=float(bess_result["best"].get("bess_kwh") or 0.0),
+                    provenance=spec.get("provenance"),
+                    selection_meta=spec.get("selection_meta"),
+                )
         else:
             stages.append({"stage": "bess_optimization", "status": "planned", "grid_bess_kwh": bess_cfg["bess_kwh_values"], "grid_pcs_kw": bess_cfg["pcs_kw_values"], "verify_top_k": verify_k})
 

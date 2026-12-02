@@ -31,9 +31,9 @@ def _fmt_opt(val: Any, decimals: int = 2, suffix: str = "") -> str:
     if val is None:
         return "—"
     try:
-        return f"{float(val):,.{decimals}f}{suffix}"
+        return html.escape(f"{float(val):,.{decimals}f}{suffix}")
     except (TypeError, ValueError):
-        return str(val)
+        return html.escape(str(val))
 
 
 def run_closed_loop_verification(
@@ -119,7 +119,11 @@ def run_closed_loop_verification(
     trig_a = _extract_loss_pct(baseline_diagnostics, trigger) if trigger else None
     trig_b = _extract_loss_pct(retry_diag, trigger) if trigger else None
 
-    gate_improved = (
+    base_red_codes = {str(r.get("code") or "") for r in gate_a.get("red_flags") or ()}
+    retry_red_codes = {str(r.get("code") or "") for r in gate_b.get("red_flags") or ()}
+    introduced_new_red = bool(retry_red_codes - base_red_codes)
+
+    gate_improved = (not introduced_new_red) and (
         (gate_b["red_count"] < gate_a["red_count"])
         or (gate_b["red_count"] == gate_a["red_count"] and gate_b["yellow_count"] < gate_a["yellow_count"])
         or (
