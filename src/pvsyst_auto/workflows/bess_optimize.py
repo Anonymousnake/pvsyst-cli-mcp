@@ -430,6 +430,14 @@ def optimize_bess_sizing(
         from pvsyst_auto.engineering.catalog_bess_selection import select_bess_from_catalog
 
         cb_cfg = dict(catalog_bess)
+        allowed_cb_keys = {
+            "catalog_dir", "target_net_ac_kwh", "target_ac_power_kw", "coupling_type",
+            "grid_ac_voltage_v", "hybrid_battery_v_range", "guarantee_eol_capacity",
+            "cycles_per_day", "max_units", "manufacturer", "verified_only", "top_k",
+        }
+        unknown_cb = sorted(set(cb_cfg) - allowed_cb_keys)
+        if unknown_cb:
+            raise ValueError(f"Unknown catalog_bess parameter(s): {', '.join(unknown_cb)}")
         cat_store = CatalogStore(cb_cfg.pop("catalog_dir", None))
         target_kwh = float(cb_cfg.pop("target_net_ac_kwh", max((v for v in bess_grid if v > 0), default=100.0)))
         target_kw = cb_cfg.pop("target_ac_power_kw", None)
@@ -452,17 +460,22 @@ def optimize_bess_sizing(
         rec_bess_cid = rec_bess["component_id"]
         rec_bess_coupling = str(rec_bess.get("coupling_type") or "ac_cabinet")
         rec_unit_specs = rec_bess["unit_specs"]
-        u_net_kwh = float(rec_unit_specs["eol_net_ac_deliverable_kwh"] if catalog_bess_meta["guarantee_eol_capacity"] else rec_unit_specs["year1_net_ac_deliverable_kwh"])
+        # Pass nameplate rated DC energy to dispatch (which applies DoD & RTE internally without double-counting)
+        u_rated_kwh = float(rec_unit_specs["rated_energy_kwh"])
         u_net_kw = float(rec_unit_specs["year1_net_ac_power_kw"])
         rec_units = int(rec_bess["unit_count"])
         unit_counts = sorted({u for u in (max(1, rec_units - 1), rec_units, rec_units + 1) if u >= 1})
-        discrete_pairs = {(round(u * u_net_kwh, 2), round(u * u_net_kw, 2)): u for u in unit_counts}
+        discrete_pairs = {(round(u * u_rated_kwh, 2), round(u * u_net_kw, 2)): u for u in unit_counts}
         bess_grid = sorted({0.0, *(k[0] for k in discrete_pairs)})
         pcs_grid = sorted({k[1] for k in discrete_pairs})
-        bess_params = {
-            **(bess_params or {}),
-            "round_trip_efficiency": round(float(rec_unit_specs["round_trip_efficiency_pct"]) / 100.0, 4),
-        }
+        dod_frac = max(0.10, min(0.98, float(rec_unit_specs["dod_max_pct"]) / 100.0))
+        soc_margin = round((1.0 - dod_frac) * 0.5, 4)
+        merged_bp = dict(bess_params or {})
+        merged_bp.setdefault("soc_min", soc_margin)
+        merged_bp.setdefault("soc_max", round(1.0 - soc_margin, 4))
+        merged_bp.setdefault("initial_soc", max(merged_bp["soc_min"], min(merged_bp["soc_max"], 0.20)))
+        merged_bp["round_trip_efficiency"] = round(float(rec_unit_specs["round_trip_efficiency_pct"]) / 100.0, 4)
+        bess_params = merged_bp
 
     fin_cfg = _validate_financial(financial)
     tar_cfg = _validate_tariff(tariff)
