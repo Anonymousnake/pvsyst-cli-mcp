@@ -14,7 +14,10 @@ from pvsyst_auto.project.circuit import circuit_nodes, inventory as grid_invento
 from pvsyst_auto.project.paths import project_path, variant_id, workspace_file, workspace_state_dir, write_json
 from pvsyst_auto.pvobject import ASSIGNMENT, direct_fields, one, pan_validation_fields, root_block
 from pvsyst_auto.weather.preparation import load_weather_manifest, compare_native_weather, inspect_met_calendar
-from pvsyst_auto.results import annual_summary, fingerprint, verify_native_csv_context, verify_pdf_header
+from pvsyst_auto.results import (
+    annual_summary, fingerprint, resolve_csv_calendar_year, verify_native_csv_context, verify_pdf_header,
+)
+from pvsyst_auto.project.synthesize import rebind_synthetic_meteo
 from pvsyst_auto.project.tracking import create_tracking_variant
 from pvsyst_auto.validation import CLI_TRACKING_BUILDS, NATIVE_TEXT_OR_SEED, SEED_LABEL
 
@@ -102,7 +105,19 @@ def verify_and_read_simulation_results(
     if not synthetic_weather:
         expected_context["Weather data"] = met_name
     result["native_context"] = verify_native_csv_context(csv_path, expected_context)
-    result["metrics"] = annual_summary(csv_path, year, nominal_dc_kw)
+    is_generic_ref = (not synthetic_weather) and (result.get("meteo_calendar") or {}).get("coverage") == "generic_reference"
+    summary_year = 1990 if is_generic_ref else (resolve_csv_calendar_year(csv_path, year) if synthetic_weather else year)
+    result["metrics"] = annual_summary(csv_path, summary_year, nominal_dc_kw)
+    if (synthetic_weather or is_generic_ref) and summary_year != year:
+        result["metrics"]["requested_year"] = year
+        if synthetic_weather:
+            result["warnings"].append(
+                f"PVsyst synthetic weather generated calendar year {summary_year} (requested year={year})."
+            )
+        else:
+            result["warnings"].append(
+                f"Generic reference MET simulated calendar year {summary_year} (requested year={year})."
+            )
     if validate_output is not None:
         validate_output()
     if result["metrics"]["sha256"] != output_snapshot:
@@ -509,8 +524,12 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
         sources = store.update_project_sources(
             new_project, site_name, "" if synthetic_weather else met_name, cloned["files"],
             allow_synthetic_met=synthetic_weather,
+            cli_exe=getattr(cli, "cli", None) or getattr(cli, "exe", None),
         )
         transaction("update_project_sources", sources)
+        if prepare_only and synthetic_weather and sources.get("meteo"):
+            result["request"]["met_name"] = sources["meteo"]
+            result["preparation_context"]["bootstrap_met"] = sources["meteo"]
         if not tracking_mode:
             stage("components")
             edited = store.update(new_project, variant, {"PAN": pan_name, "OND": ond_name},
@@ -589,9 +608,12 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
             native_inputs = native_cli_weather_inputs(
                 assets, synthetic_weather=synthetic_weather, weather_report=weather_report,
             )
+            omit_dates = synthetic_weather or (result.get("meteo_calendar") or {}).get("coverage") == "generic_reference"
             run = cli.run_simulation(new_project, variant, sfi=paths["sfi"], out_csv=paths["csv"],
-                                     report_pdf=paths["pdf"], time_step="hour", start_date=f"{year}.01.01",
-                                     end_date=f"{year}.12.31", report_language=report_language, log_level=3,
+                                     report_pdf=paths["pdf"], time_step="hour",
+                                     start_date=None if omit_dates else f"{year}.01.01",
+                                     end_date=None if omit_dates else f"{year}.12.31",
+                                     report_language=report_language, log_level=3,
                                      report_pages=report_pages, **native_inputs)
             result["run"] = run
             result["warnings"].extend(run.get("warnings", []))
@@ -627,6 +649,11 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
                 weather_report=weather_report,
                 validate_output=_validate_tracking,
             )
+            rebound_ok = True
+            if synthetic_weather:
+                rebound_ok = rebind_synthetic_meteo(
+                    store, new_project, site_name, paths["csv"], result, bootstrap_met=sources.get("meteo") or "",
+                )
             if p50_cfg is not None and isinstance(result.get("metrics"), dict) and "grid_energy_kwh" in result["metrics"]:
                 from pvsyst_auto.energy.p50_p90 import compute_p50_p90_yields
                 p50_res = compute_p50_p90_yields(result["metrics"]["grid_energy_kwh"], p50_cfg, installed_dc_kw=nominal)
@@ -635,7 +662,7 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
             flags = result["metrics"]["diagnostic_flags"]
             review = (tracking_mode or run.get("warnings") or flags or weather_warnings
                       or result.get("weather_comparison", {}).get("needs_review", False)
-                      or diag_needs_review)
+                      or diag_needs_review or not rebound_ok)
             result.update(status="needs_review" if review else "completed", stage="completed")
     except BaseException as exc:
         if record_workflow_failure(result, cli, exc, save):

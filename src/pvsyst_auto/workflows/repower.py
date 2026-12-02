@@ -22,7 +22,7 @@ from pvsyst_auto.native.cli import (
     validate_report_pages,
 )
 from pvsyst_auto.project.circuit import circuit_nodes, inventory as circuit_inventory
-from pvsyst_auto.project.paths import workspace_file, write_json
+from pvsyst_auto.project.paths import assert_no_pending_synthetic_bootstrap, workspace_file, write_json
 from pvsyst_auto.project.tracking import WRITABLE as TRACKING_WRITABLE
 from pvsyst_auto.project.variant_updates import ALLOWED_ORIENTATION
 from pvsyst_auto.project.variants import VariantStore
@@ -652,6 +652,7 @@ def execute_repower_revision(
                 validate_report_pages(report_pages)
 
             original = store.inspect_project(source_project)
+            assert_no_pending_synthetic_bootstrap(store, source_project)
             if source_variant not in original["variants"]:
                 raise ValueError("Source variant is missing")
             if new_variant in original["variants"]:
@@ -716,6 +717,8 @@ def execute_repower_revision(
             }
             if any(p.exists() for p in paths.values()):
                 raise FileExistsError("An engineering output already exists; choose a new project name")
+            is_generic_ref = calendar.get("coverage") == "generic_reference"
+            expected_sim_year = 1990 if is_generic_ref else year
             if baseline_csv_name:
                 b_check = check_baseline_csv_binding(
                     store, baseline_csv_name,
@@ -723,7 +726,7 @@ def execute_repower_revision(
                     site_name=assets["site"]["name"], meteo_name=assets["meteo"]["name"],
                 )
                 try:
-                    annual_summary(b_check["csv_path"], year, plan["baseline_nominal_dc_kw"])
+                    annual_summary(b_check["csv_path"], expected_sim_year, plan["baseline_nominal_dc_kw"])
                 except csv.Error as exc:
                     raise ValueError(f"Malformed baseline CSV '{baseline_csv_name}': {exc}") from exc
                 if b_check["warning"]:
@@ -804,7 +807,8 @@ def execute_repower_revision(
             run = cli.run_simulation(
                 new_project, new_variant, sfi=paths["sfi"], out_csv=paths["csv"], report_pdf=paths["pdf"],
                 site=site_path, met=met_path, time_step="hour",
-                start_date=f"{year}.01.01", end_date=f"{year}.12.31",
+                start_date=None if is_generic_ref else f"{year}.01.01",
+                end_date=None if is_generic_ref else f"{year}.12.31",
                 report_language="en", report_pages=report_pages, log_level=3,
             )
             record["run"] = run
@@ -815,7 +819,10 @@ def execute_repower_revision(
                  "Geographical Site": assets["site"]["name"], "Weather data": assets["meteo"]["name"]},
                 mismatch_message="Native output identifies a different project/variant/site/weather",
             )
-            record["metrics"] = annual_summary(paths["csv"], year, plan["revised_nominal_dc_kw"])
+            record["metrics"] = annual_summary(paths["csv"], expected_sim_year, plan["revised_nominal_dc_kw"])
+            if is_generic_ref and expected_sim_year != year:
+                record["metrics"]["requested_year"] = year
+                record["simulated_year"] = expected_sim_year
             count, headers = 0, []
             for headers, row in iter_result_csv(paths["csv"], strict=True):
                 if any(not isinstance(v, (int, float)) or not math.isfinite(v) for v in row[1:]):
@@ -838,6 +845,7 @@ def execute_repower_revision(
                     revised_metrics={**record["metrics"], "csv_path": str(paths["csv"])},
                     baseline_csv_name=baseline_csv_name, economics=economics, variables=variables,
                     baseline_inputs_verified=(len(baseline_db_refs) == 0),
+                    generic_reference=is_generic_ref,
                 )
                 for w in record["baseline_vs_revised"].get("warnings", []):
                     if w not in record["warnings"]:

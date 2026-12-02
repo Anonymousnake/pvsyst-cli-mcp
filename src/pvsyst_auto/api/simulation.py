@@ -226,10 +226,24 @@ def pvsyst_run_simulation(project: str, variant: str,
         )
         # Pure filename/path/date/output checks run before any license query or help launch.
         current.preflight_run_simulation(project, variant, **options)
+        from pvsyst_auto.project.paths import read_pending_synthetic_bootstrap
+        pending = read_pending_synthetic_bootstrap(current.workspace, project) if synthetic_weather else None
+        should_rebind = bool(
+            synthetic_weather and pending is not None and site_name
+            and (not pending.get("site") or pending["site"].casefold() == site_name.casefold())
+        )
+        if should_rebind and not csv_name:
+            raise ValueError(
+                f"Finalizing pending synthetic project {project} requires csv_name so generated weather can be verified and rebound"
+            )
         license_state = current.license_info(allow_window_creation=allow_window_creation)
         if license_state.get("status") == "TRIAL" and license_state.get("remaining_executions") == 0:
             raise ValueError("PVsystCLI reports no remaining trial executions")
         sim_result = current.run_simulation(project, variant, **options)
+        if should_rebind and sim_result.get("csv"):
+            from pvsyst_auto.project.synthesize import rebind_synthetic_meteo
+            if not rebind_synthetic_meteo(variant_store(), project, site_name, Path(sim_result["csv"]), sim_result):
+                sim_result["status"] = "needs_review"
         if sim_result.get("csv") and not options.get("batch_params"):
             from pvsyst_auto.engineering.diagnostics import compact_diagnostics_summary, diagnose_simulation_csv
 

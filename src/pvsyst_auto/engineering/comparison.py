@@ -593,9 +593,10 @@ def compare_engineering_scenarios(store, *, objective, scenarios, output_name, d
                     for key, kind in (("Geographical Site", "site"), ("Weather data", "meteo")):
                         if context[key].casefold() != str(source[kind]["name"]).casefold():
                             raise ValueError(f"{label}: native CSV weather context differs from the bound inputs")
-                    if year is not None and binding["year"] != year:
+                    sim_year = binding.get("simulated_year") or (binding.get("metrics") or {}).get("year") or binding["year"]
+                    if year is not None and year not in (binding["year"], sim_year):
                         raise ValueError(f"{label}: declared year differs from the bound run")
-                    year = binding["year"]
+                    year = sim_year
                 for review in handoff.get("review_items", []):
                     result["review_items"].append(f"{label}：{review}")
                 if handoff.get("status") != "ready":

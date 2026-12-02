@@ -413,6 +413,9 @@ def read_object_prefix(path, limit=MET_HEADER_LIMIT):
             section = "root"
             continue
         if "=" not in text:
+            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", text) and text != "EndTags":
+                segments[section].setdefault(text, []).append({"line": index, "value": ""})
+                continue
             stop = {"line": index, "reason": "first non owning-field line: " + text[:60]}
             break
         key, _, value = text.partition("=")

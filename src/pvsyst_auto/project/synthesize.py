@@ -8,7 +8,10 @@ from pathlib import Path
 from pvsyst_auto.components.store import FIELD
 from pvsyst_auto.project.bifacial import render_bifacial_block
 from pvsyst_auto.project.circuit import MAX_COUNT, inventory as grid_inventory
-from pvsyst_auto.project.paths import safe_filename, workspace_file
+from pvsyst_auto.project.paths import (
+    assert_no_pending_synthetic_bootstrap, clear_pending_synthetic_bootstrap,
+    mark_pending_synthetic_bootstrap, safe_filename, workspace_file,
+)
 from pvsyst_auto.validation import SYNTH_VERSION, clean_line_text as _clean_text, finite_number as _finite, pos_int as _pos_int
 from pvsyst_auto.weather.preparation import read_object_prefix
 
@@ -148,6 +151,103 @@ def load_meteo_header(met_path: Path, site_identity: str, site_body: list[str]) 
         *(f"      {line}" for line in site_lines),
         "    End of PVObject pvSite", "  End of PVObject pvMeteo",
     ]
+
+
+_BUILTIN_BOOTSTRAP_METS = ("Geneva_MN90_SYN.MET", "Geneva_MN82_SYN.MET", "Geneva_MN81_SYN.MET")
+
+
+def resolve_synthetic_bootstrap_met(workspace: Path | None, sit_name: str, *, cli_exe: Path | None = None) -> str:
+    """Return a verified loadable .MET name so PVsystCLI loads the project before -s/-swg runs."""
+    stem = Path(sit_name).stem
+    if workspace is not None:
+        meteo_dir = Path(workspace) / "Meteo"
+        if meteo_dir.is_dir():
+            for cand in (f"{stem}__SYN.MET", f"{stem}_SYN.MET", f"{stem}.MET"):
+                cand_path = meteo_dir / cand
+                if cand_path.is_file() and _is_pvmeteo_file(cand_path):
+                    return cand
+            for p in sorted(meteo_dir.iterdir(), key=lambda x: x.name.casefold()):
+                if p.is_file() and p.suffix.lower() == ".met" and _is_pvmeteo_file(p):
+                    return p.name
+    if cli_exe is not None:
+        cli_path = Path(cli_exe)
+        dataro = cli_path.parent / "DataRO"
+        if dataro.is_dir():
+            from pvsyst_auto.native.profile import DEFAULT_PROFILE
+            import re as _re
+            pat = _re.compile(DEFAULT_PROFILE.data_ro_pattern, _re.I)
+            dirs = [p for p in dataro.iterdir() if p.is_dir() and pat.fullmatch(p.name)]
+            if not dirs:
+                dirs = sorted((p for p in dataro.iterdir() if p.is_dir()), reverse=True)
+            for sub in sorted(dirs, key=lambda x: x.name.casefold(), reverse=True):
+                m_dir = sub / "Meteo"
+                if not m_dir.is_dir():
+                    continue
+                for pref in _BUILTIN_BOOTSTRAP_METS:
+                    if (m_dir / pref).is_file() and _is_pvmeteo_file(m_dir / pref):
+                        return pref
+                for p in sorted(m_dir.iterdir(), key=lambda x: x.name.casefold()):
+                    if p.is_file() and p.suffix.lower() == ".met" and _is_pvmeteo_file(p):
+                        return p.name
+        if cli_path.is_file():
+            raise FileNotFoundError(
+                f"No loadable bootstrap .MET file found in workspace Meteo/ or {dataro} for synthetic weather preflight"
+            )
+    return _BUILTIN_BOOTSTRAP_METS[0]
+
+
+def rebind_synthetic_meteo(
+    store, project: str, site_name: str, csv_path: Path, result: dict, *, bootstrap_met: str = ""
+) -> bool:
+    """Verify and rebind PRJ/VC0 from bootstrap MET to the real synthetic .MET PVsystCLI generated."""
+    from pvsyst_auto.results import fingerprint, read_native_csv_weather_data
+    from pvsyst_auto.weather.preparation import declared_fields, inspect_met_calendar
+
+    def _fail(reason: str) -> bool:
+        result["synthetic_rebind_verified"] = False
+        result.setdefault("warnings", []).append(
+            f"Could not verify/rebind generated synthetic .MET for {site_name} ({reason}); "
+            f"{project} may still reference bootstrap weather ({bootstrap_met or 'unknown'}) and must not be reused without rebinding."
+        )
+        return False
+
+    try:
+        generated = read_native_csv_weather_data(csv_path)
+    except (ValueError, OSError) as exc:
+        return _fail(str(exc))
+    if not generated or not generated.lower().endswith(".met"):
+        return _fail("CSV lacks a valid Weather data .MET header")
+    try:
+        met_path = workspace_file(store.workspace, "Meteo", generated, ".MET")
+    except ValueError as exc:
+        return _fail(str(exc))
+    if not met_path.is_file():
+        return _fail(f"generated MET {generated} not found in workspace Meteo/")
+    if not _is_pvmeteo_file(met_path):
+        return _fail(f"generated MET {met_path.name} is not a valid pvMeteo object")
+    segments, _ = read_object_prefix(met_path)
+    root_f = declared_fields(segments, "root", ("NomF", "NomFSource"))
+    site_f = declared_fields(segments, "SiteMet", ("NomF",))
+    nom_f = root_f.get("NomF") or []
+    src_sit = root_f.get("NomFSource") or []
+    emb_sit = site_f.get("NomF") or []
+    if len(nom_f) != 1 or nom_f[0]["value"].casefold() != met_path.name.casefold():
+        return _fail(f"MET {met_path.name} lacks a unique matching NomF header")
+    if len(src_sit) != 1 or src_sit[0]["value"].casefold() != site_name.casefold():
+        return _fail(f"MET {met_path.name} lacks a unique NomFSource matching {site_name}")
+    if len(emb_sit) != 1 or emb_sit[0]["value"].casefold() != site_name.casefold():
+        return _fail(f"MET {met_path.name} lacks a unique embedded SiteMet NomF matching {site_name}")
+    cal = inspect_met_calendar(met_path, 1990)
+    if cal["issues"] or cal.get("coverage") not in ("declared", "generic_reference"):
+        return _fail("MET calendar invalid or unverified: " + "; ".join(cal["issues"] or [str(cal.get("coverage"))]))
+    rebound = store.update_project_sources(project, site_name, met_path.name)
+    clear_pending_synthetic_bootstrap(store.workspace, project)
+    result.setdefault("transactions", []).append({"tool": "rebind_synthetic_meteo", "result": rebound})
+    result["generated_meteo"] = met_path.name
+    result["generated_meteo_sha256"] = fingerprint(met_path)
+    result["synthetic_rebind_verified"] = True
+    result["working_files"] = store.inspect_project(project)["files"]
+    return True
 
 
 def synthesize_meteo_from_site(met_name: str, site_identity: str, site_body: list[str], *, pas_accum: int = 60) -> list[str]:

@@ -44,6 +44,33 @@ def verify_native_csv_context(
     return context
 
 
+def read_native_csv_weather_data(csv_path: Path) -> str | None:
+    """Read the unique `Weather data` filename from a native PVsyst result CSV lead-in."""
+    found: str | None = None
+    with Path(csv_path).open(encoding="utf-8-sig", errors="replace", newline="") as stream:
+        for row in csv.reader(stream, delimiter=";"):
+            if row and row[0].strip().lower() == "date":
+                break
+            if len(row) >= 2 and row[0].strip() == "Weather data":
+                if found is not None:
+                    raise ValueError("Duplicate native result context: Weather data")
+                found = row[1].strip() or ""
+    return found or None
+
+
+def resolve_csv_calendar_year(csv_path: Path, requested_year: int) -> int:
+    """Return the first data row's calendar year from a native result CSV, falling back to requested_year."""
+    first_entry = next(iter_result_csv(csv_path, strict=True), None)
+    if first_entry is not None:
+        first_stamp = first_entry[1][0]
+        if hasattr(first_stamp, "year"):
+            return first_stamp.year
+        if isinstance(first_stamp, str):
+            from pvsyst_auto.native.cli import parse_result_timestamp
+            return parse_result_timestamp(first_stamp).year
+    return requested_year
+
+
 def verify_pdf_header(pdf_path: Path, *, message: str = "Native report is not a PDF") -> None:
     """Ensure a generated native PDF report begins with the %PDF- magic header."""
     with Path(pdf_path).open("rb") as stream:

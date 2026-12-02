@@ -603,7 +603,13 @@ class VariantStore:
                 data = self._read(source)
                 self._project_text(data) if source == sources[0] else self._sections(self._text(data)[1])
                 snapshots.append((target_prj if source == sources[0] else self._path(new_project, source.suffix[1:]), data))
-            return {**self._create_project_files(new_project, snapshots), "source_project": source_project}
+            created = self._create_project_files(new_project, snapshots)
+            if (pending := paths.read_pending_synthetic_bootstrap(self.workspace, source_project)) is not None:
+                paths.mark_pending_synthetic_bootstrap(
+                    self.workspace, new_project,
+                    site_name=pending.get("site") or "", bootstrap_met=pending.get("bootstrap_met") or "",
+                )
+            return {**created, "source_project": source_project}
 
     def clone(self, project: str, source_variant: str, new_variant: str, updates: dict[str, str] | None = None,
               subarray_id: int = 1, source_project: str | None = None) -> dict:
@@ -795,7 +801,7 @@ class VariantStore:
             return result if (dry_run or candidate == data) else {**result, **self._commit_project_files(project, originals, candidates)}
 
     def update_project_sources(self, project: str, site_name: str, met_name: str, expected_files: dict[str, str] | None = None,
-                               *, allow_synthetic_met: bool = False) -> dict:
+                               *, allow_synthetic_met: bool = False, cli_exe: Path | None = None) -> dict:
         with self.lock:
             _, originals = self._project_files_snapshot(project, expected_files, "Project files changed since inspection or has no variants")
             if len(originals) < 2:
@@ -804,7 +810,11 @@ class VariantStore:
             if allow_synthetic_met and not met_name:
                 if not site_ref["workspace_file"]:
                     raise ValueError("SIT must be an existing workspace file")
-                effective_met_name, met_exists = f"{Path(site_name).stem}_Synthetic.MET", False
+                from pvsyst_auto.project.synthesize import resolve_synthetic_bootstrap_met
+                builtin_root = getattr(self.components, "builtin", None)
+                cli_hint = cli_exe or ((Path(builtin_root).parents[2] / "PVsystCLI.exe") if builtin_root and len(Path(builtin_root).parents) >= 3 else None)
+                effective_met_name = resolve_synthetic_bootstrap_met(self.workspace, site_name, cli_exe=cli_hint)
+                met_exists = self._workspace_asset("Meteo", effective_met_name)["workspace_file"]
             else:
                 if not site_ref["workspace_file"] or not self._workspace_asset("Meteo", met_name)["workspace_file"]:
                     raise ValueError("SIT and MET must be existing workspace files")
@@ -853,4 +863,14 @@ class VariantStore:
                 candidate = (b"\xef\xbb\xbf" if data.startswith(b"\xef\xbb\xbf") else b"") + "".join(lines).encode("utf-8")
                 self._project_text(candidate) if path.name == project else self._sections(self._text(candidate)[1])
                 candidates[path] = candidate
-            return {"project": project, "site": site_name, "meteo": met_name, **self._commit_project_files(project, originals, candidates)}
+            if allow_synthetic_met and not met_name:
+                paths.mark_pending_synthetic_bootstrap(self.workspace, project, site_name=site_name, bootstrap_met=effective_met_name)
+                try:
+                    committed = self._commit_project_files(project, originals, candidates)
+                except BaseException:
+                    paths.clear_pending_synthetic_bootstrap(self.workspace, project)
+                    raise
+            else:
+                committed = self._commit_project_files(project, originals, candidates)
+                paths.clear_pending_synthetic_bootstrap(self.workspace, project)
+            return {"project": project, "site": site_name, "meteo": effective_met_name, **committed}
