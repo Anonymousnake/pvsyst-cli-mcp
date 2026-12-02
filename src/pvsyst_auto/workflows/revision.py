@@ -15,7 +15,7 @@ import zipfile
 from pvsyst_auto.native.cli import PVsystError, VAR_GROUPS, build_sfi, iter_result_csv, result_units, validate_report_pages
 from pvsyst_auto.pvobject import objects
 from pvsyst_auto.engineering.comparison import build_project_handoff
-from pvsyst_auto.project.paths import project_name, safe_filename, variant_id, workspace_file, write_json
+from pvsyst_auto.project.paths import assert_no_pending_synthetic_bootstrap, project_name, safe_filename, variant_id, workspace_file, write_json
 from pvsyst_auto.results import annual_summary, fingerprint, verify_native_csv_context, verify_pdf_header
 from pvsyst_auto.project.tracking import create_tracking_variant
 from pvsyst_auto.scene.reader import shading_state
@@ -135,9 +135,12 @@ def _check_house_run(store, record, path, project, variant):
             or variant_id(imported["variant"]) != variant
             or Path(imported["file"]).resolve() != expected["native_variant"]):
         raise ValueError("House checkpoint lacks a verified native save for this variant")
-    expected_rows = 8784 if calendar.isleap(year) else 8760
+    sim_year = record.get("simulated_year") or year
+    if type(sim_year) is not int or (sim_year != year and not (sim_year == 1990 and record["metrics"].get("requested_year") == year)):
+        raise ValueError("House simulated_year disagrees with the recorded request year")
+    expected_rows = 8784 if calendar.isleap(sim_year) else 8760
     if (record.get("hourly_rows") != expected_rows or record["metrics"].get("rows") != expected_rows
-            or record["metrics"].get("year") != year or record["metrics"].get("complete_year") is not True
+            or record["metrics"].get("year") != sim_year or record["metrics"].get("complete_year") is not True
             or record["metrics"].get("sha256") != record["result_files"]["csv"]):
         raise ValueError("House annual result evidence is incomplete or differs from the recorded CSV")
     expected_context = {"Project": project, "Simulation variant": selected, "Geographical Site": plan["site"], "Weather data": plan["met"]}
@@ -222,6 +225,7 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
                 raise ValueError("Use supported explicit orientation, loss, tracking, storage, or brownfield repower changes")
             if report_pages is not None: validate_report_pages(report_pages)
             original = store.inspect_project(source_project)
+            assert_no_pending_synthetic_bootstrap(store, source_project)
             if source_variant not in original["variants"]: raise ValueError("Source variant is missing")
             if new_variant in original["variants"]: raise ValueError("Choose a new variant absent from the source project")
             if any(store._belongs_to_project(p, new_project) for p in store._root().iterdir()):
@@ -339,6 +343,10 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
             calendar = inspect_met_calendar(_asset_path(store, assets["meteo"]), year)
             if calendar["issues"]: raise ValueError("Weather calendar: " + "; ".join(calendar["issues"]))
             record["warnings"].extend(calendar["warnings"])
+            if storage_mode and calendar.get("coverage") == "generic_reference" and year != 1990:
+                raise ValueError("Native AC storage revision requires a MET calendar matching the declared load/year (generic 1990 reference MET cannot be aligned with a different request year)")
+            is_generic_ref = (not storage_mode) and calendar.get("coverage") == "generic_reference"
+            expected_sim_year = 1990 if is_generic_ref else year
             if storage_preparation is not None:
                 site_blocks = objects(_asset_path(store, assets["site"]).read_text(encoding="utf-8-sig"))
                 sites = [block for block in site_blocks if block.object_type == "pvSite" and not block.path]
@@ -362,7 +370,7 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
                     site_name=assets["site"]["name"], meteo_name=assets["meteo"]["name"],
                 )
                 try:
-                    annual_summary(b_check["csv_path"], year, float(nominal_dc_power_kw))
+                    annual_summary(b_check["csv_path"], expected_sim_year, float(nominal_dc_power_kw))
                 except csv.Error as exc:
                     raise ValueError(f"Malformed baseline CSV '{baseline_csv_name}': {exc}") from exc
                 if b_check["warning"]:
@@ -431,7 +439,8 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
             build_sfi(paths["sfi"], variables)
             run = cli.run_simulation(new_project, new_variant, sfi=paths["sfi"], out_csv=paths["csv"],
                 report_pdf=paths["pdf"], site=_asset_path(store, assets["site"]), met=_asset_path(store, assets["meteo"]),
-                time_step="hour", start_date=f"{year}.01.01", end_date=f"{year}.12.31",
+                time_step="hour", start_date=None if is_generic_ref else f"{year}.01.01",
+                end_date=None if is_generic_ref else f"{year}.12.31",
                 report_language="en", report_pages=report_pages, log_level=3)
             record["run"] = run
             save("results")
@@ -440,7 +449,11 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
                 record.update(read_storage_year(paths["csv"], paths["pdf"], year,
                     storage_preparation["load_record"], storage_preparation["load_values"], storage_preparation["after"]))
                 record["metrics"]["sha256"] = fingerprint(paths["csv"])
-            else: record["metrics"] = annual_summary(paths["csv"], year, nominal_dc_power_kw)
+            else:
+                record["metrics"] = annual_summary(paths["csv"], expected_sim_year, nominal_dc_power_kw)
+                if is_generic_ref and expected_sim_year != year:
+                    record["metrics"]["requested_year"] = year
+                    record["simulated_year"] = expected_sim_year
             count = 0
             for headers, row in iter_result_csv(paths["csv"], strict=True):
                 if any(not isinstance(value, (int, float)) or not math.isfinite(value) for value in row[1:]):
@@ -464,6 +477,7 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
                     revised_metrics={**record["metrics"], "csv_path": str(paths["csv"])},
                     baseline_csv_name=baseline_csv_name, economics=economics, variables=variables,
                     baseline_inputs_verified=(not any(r["kind"] in ("PAN", "OND") for r in record["database_references"])),
+                    generic_reference=is_generic_ref,
                 )
                 for w in record["baseline_vs_revised"].get("warnings", []):
                     if w not in record["warnings"]:

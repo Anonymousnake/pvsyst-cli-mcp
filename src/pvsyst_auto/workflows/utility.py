@@ -16,6 +16,7 @@ from pvsyst_auto.project.paths import project_path, workspace_file, write_json
 from pvsyst_auto.project.template import synthesize_utility_project
 from pvsyst_auto.results import IRRAD_UNIT_KIND, POWER_UNIT_KIND, fingerprint
 from pvsyst_auto.weather.preparation import inspect_met_calendar
+from pvsyst_auto.project.synthesize import rebind_synthetic_meteo
 from pvsyst_auto.workflows.simulation import (
     collect_simulation_weather_assets,
     native_cli_weather_inputs,
@@ -349,6 +350,7 @@ def run_utility_design(
         "native_consumption_verified": False,
     }
     if prepare_only:
+        from pvsyst_auto.project.synthesize import resolve_synthetic_bootstrap_met
         req = {
             "year": year,
             "new_project": new_project,
@@ -356,13 +358,16 @@ def run_utility_design(
             "pan_name": pan_name,
             "ond_name": ond_name,
             "site_name": sit_name,
-            "met_name": f"{Path(sit_name).stem}_Synthetic.MET" if synthetic_weather else met_name,
+            "met_name": resolve_synthetic_bootstrap_met(store.workspace, sit_name, cli_exe=getattr(cli, "cli", None) or getattr(cli, "exe", None)) if synthetic_weather else met_name,
         }
         for opt_key in ("tilt", "azimuth", "losses"):
             if spec.get(opt_key) is not None:
                 req[opt_key] = spec[opt_key]
+        prep_ctx = dict(preparation_context or {})
+        if synthetic_weather:
+            prep_ctx["bootstrap_met"] = req["met_name"]
         result.update(operation="prepare_project", prepared=False, simulated=False,
-                      request=req, preparation_context=preparation_context or {})
+                      request=req, preparation_context=prep_ctx)
 
     def issue(field: str, message) -> None:
         result["issues"].append({"field": field, "message": str(message)})
@@ -407,7 +412,8 @@ def run_utility_design(
     nominal_dc_kw = float(capacity_plan["installed_dc_kw"])
     result["nominal_dc_power_kw"] = nominal_dc_kw
     if not result["issues"]:
-        effective_met = f"{Path(sit_name).stem}_Synthetic.MET" if synthetic_weather else met_name
+        from pvsyst_auto.project.synthesize import resolve_synthetic_bootstrap_met
+        effective_met = resolve_synthetic_bootstrap_met(store.workspace, sit_name, cli_exe=getattr(cli, "cli", None) or getattr(cli, "exe", None)) if synthetic_weather else met_name
         synth_preview, synth_issues, synth_warnings = preflight_utility_synthesis(
             store,
             spec=spec,
@@ -447,7 +453,16 @@ def run_utility_design(
         stage("synthesize")
         vc0_text = synth_preview["vc0_text"]
         trf_spec = spec.get("transformers")
-        created = store.create_project(new_project, synth_preview["prj_text"], {variant: vc0_text})
+        if synthetic_weather:
+            from pvsyst_auto.project.paths import clear_pending_synthetic_bootstrap, mark_pending_synthetic_bootstrap
+            mark_pending_synthetic_bootstrap(store.workspace, new_project, site_name=sit_name, bootstrap_met=effective_met)
+            try:
+                created = store.create_project(new_project, synth_preview["prj_text"], {variant: vc0_text})
+            except BaseException:
+                clear_pending_synthetic_bootstrap(store.workspace, new_project)
+                raise
+        else:
+            created = store.create_project(new_project, synth_preview["prj_text"], {variant: vc0_text})
         result["transactions"].append({"tool": "create_project", "result": created})
         result["working_files"] = store.inspect_project(new_project)["files"]
         validated = store.validate_structure(new_project, variant)
@@ -485,14 +500,15 @@ def run_utility_design(
             native_inputs = native_cli_weather_inputs(
                 assets, synthetic_weather=synthetic_weather, weather_report=weather_report,
             )
+            omit_dates = synthetic_weather or (result.get("meteo_calendar") or {}).get("coverage") == "generic_reference"
             run = cli.run_simulation(
                 new_project, variant,
                 sfi=paths["sfi"],
                 out_csv=paths["csv"],
                 report_pdf=paths["pdf"],
                 time_step="hour",
-                start_date=f"{year}.01.01",
-                end_date=f"{year}.12.31",
+                start_date=None if omit_dates else f"{year}.01.01",
+                end_date=None if omit_dates else f"{year}.12.31",
                 report_language=report_language,
                 log_level=3,
                 report_pages=spec.get("report_pages"),
@@ -551,6 +567,10 @@ def run_utility_design(
                 weather_report=weather_report,
                 validate_output=_validate_utility,
             )
+            rebound_ok = (
+                rebind_synthetic_meteo(store, new_project, sit_name, paths["csv"], result, bootstrap_met=effective_met)
+                if synthetic_weather else True
+            )
             if spec.get("p50_p90") is not None and isinstance(result.get("metrics"), dict) and "grid_energy_kwh" in result["metrics"]:
                 from pvsyst_auto.energy.p50_p90 import compute_p50_p90_yields, resolve_p50_p90_config
                 if (p50_cfg := resolve_p50_p90_config(spec["p50_p90"])) is not None:
@@ -561,12 +581,12 @@ def run_utility_design(
             review = bool(
                 run.get("warnings") or flags or weather_warnings
                 or result.get("weather_comparison", {}).get("needs_review", False)
-                or diag_needs_review
+                or diag_needs_review or not rebound_ok
             )
             result.update(
                 status="needs_review" if review else "completed",
                 stage="completed",
-                native_consumption_verified=True,
+                native_consumption_verified=(not synthetic_weather or rebound_ok),
                 working_project=new_project,
                 working_variant=variant,
             )

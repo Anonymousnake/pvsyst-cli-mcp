@@ -14,9 +14,9 @@ from pvsyst_auto.results import annual_summary, fingerprint, verify_native_csv_c
 from pvsyst_auto.scene.author import create_house_pv_scene, house_profile, obstacle_profiles, table_profiles, check_tables
 from pvsyst_auto.scene.reader import read_house_pv_scene
 from pvsyst_auto.native.headless import _source_snapshot, _source_snapshot_bytes, _verify_new
-from pvsyst_auto.project.paths import project_name, safe_filename, variant_id, workspace_file, write_json as _save
+from pvsyst_auto.project.paths import assert_no_pending_synthetic_bootstrap, project_name, safe_filename, variant_id, workspace_file, write_json as _save
 from pvsyst_auto.project.synthesize import synthesize_house_source
-from pvsyst_auto.weather.preparation import load_weather_manifest
+from pvsyst_auto.weather.preparation import inspect_met_calendar, load_weather_manifest
 from pvsyst_auto.workflows.design import _native_preflight, _prune_empty, prepare_design_project
 from pvsyst_auto.workflows.house_auto import hydrate_house_auto_layout
 
@@ -38,7 +38,16 @@ def _public(record):
     return public
 
 
-def _annual(csv_path, pdf_path, request, plan, variant, *, require_pdf=True):
+def _is_generic_ref_met(met_path: Path | None, year: int) -> bool:
+    if met_path is None:
+        return False
+    try:
+        return inspect_met_calendar(met_path, year).get("coverage") == "generic_reference"
+    except (ValueError, OSError):
+        return False
+
+
+def _annual(csv_path, pdf_path, request, plan, variant, *, require_pdf=True, generic_reference=False):
     expected = {"Project": request["new_project"], "Simulation variant": Path(request["new_project"]).stem + "." + variant,
                 "Geographical Site": plan["site"], "Weather data": plan["met"]}
     context = verify_native_csv_context(
@@ -46,7 +55,10 @@ def _annual(csv_path, pdf_path, request, plan, variant, *, require_pdf=True):
         expected,
         mismatch_message="Native output does not identify the requested house project/variant/site/weather",
     )
-    metrics = annual_summary(csv_path, request["year"], plan["nominal_dc_kw"])
+    summary_year = 1990 if generic_reference else request["year"]
+    metrics = annual_summary(csv_path, summary_year, plan["nominal_dc_kw"])
+    if generic_reference and summary_year != request["year"]:
+        metrics["requested_year"] = request["year"]
     units = result_units(csv_path, strict=True)
     if not units.get("GlobShd"):
         raise ValueError("Native house output lacks the requested GlobShd column/unit")
@@ -65,6 +77,7 @@ def _annual(csv_path, pdf_path, request, plan, variant, *, require_pdf=True):
     diagnostics = compact_diagnostics_summary(diagnose_simulation_csv(csv_path))
     return {"metrics": metrics, "diagnostics": diagnostics, "native_context": context,
             "numeric_columns": len(headers) - 1, **electrical,
+            **({"simulated_year": summary_year} if generic_reference and summary_year != request["year"] else {}),
             "hourly_rows": rows, "shading_output": {"column": "GlobShd", "unit": units["GlobShd"]}}
 
 
@@ -97,6 +110,8 @@ def _prepare(store, components, request, *, resume=False):
                     or any(item.get("source_subarray_id") is not None for item in entries)))
 
     synth_payload = None
+    if not zero_template:
+        assert_no_pending_synthetic_bootstrap(store, request["source_project"])
     if zero_template:
         for index, orient in enumerate(request.get("orientations") or ()):
             if isinstance(orient, dict) and orient.get("base_slope_deg") is not None:
@@ -511,10 +526,12 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                     attempt["pdf"] = pdf_path.name
                 record["runs"].append(attempt)
                 _save(paths["manifest"], record)
+                is_generic_ref = _is_generic_ref_met(paths["met"], request["year"])
                 run = cli.run_simulation(request["new_project"], record["variant"], sfi=paths["sfi"],
                     out_csv=csv_path, report_pdf=pdf_path if require_pdf else None, site=paths["site"],
                     met=paths["met"], time_step="hour",
-                    start_date=f"{request['year']}.01.01", end_date=f"{request['year']}.12.31",
+                    start_date=None if is_generic_ref else f"{request['year']}.01.01",
+                    end_date=None if is_generic_ref else f"{request['year']}.12.31",
                     report_language="en" if require_pdf else None,
                     report_pages=request.get("report_pages") if require_pdf else None,
                     recompute_shading=True, log_level=3,
@@ -539,7 +556,9 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                     if (current_guards != record["output_guards"]
                             or attempt["csv"] != csv_path.name or (require_pdf and attempt.get("pdf") != pdf_path.name) or attempt["status"] != "returned"):
                         raise ValueError("Recorded native outputs changed or do not match this task attempt")
-                verified = _annual(csv_path, pdf_path, request, plan, record["variant"], require_pdf=require_pdf)
+                is_gen_ref = _is_generic_ref_met(paths.get("met"), request["year"])
+                verified = _annual(csv_path, pdf_path, request, plan, record["variant"], require_pdf=require_pdf,
+                                   **({"generic_reference": True} if is_gen_ref else {}))
                 diag_needs_review = bool((verified.get("diagnostics") or {}).get("needs_review"))
                 record.update(verified, native_consumption_verified=True,
                                status="needs_review" if (attempt["native"]["warnings"] or verified["metrics"]["diagnostic_flags"]

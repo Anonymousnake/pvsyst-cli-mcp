@@ -309,9 +309,11 @@ def build_baseline_comparison(
     year: int, site_name: str, meteo_name: str, baseline_dc_kw: float, revised_dc_kw: float,
     revised_metrics: dict, baseline_csv_name: str | None = None, economics: dict | None = None,
     variables: list[str] | None = None, baseline_inputs_verified: bool = True,
+    generic_reference: bool = False,
 ) -> dict[str, Any]:
     """Compare baseline annual yield (existing CSV or simulated source inside new_project) vs revised."""
     comp_warnings: list[str] = []
+    expected_year = 1990 if generic_reference else year
     if baseline_csv_name:
         binding = check_baseline_csv_binding(
             store, baseline_csv_name,
@@ -319,7 +321,9 @@ def build_baseline_comparison(
             site_name=site_name, meteo_name=meteo_name,
         )
         base_csv = binding["csv_path"]
-        base_metrics = annual_summary(base_csv, year, baseline_dc_kw)
+        base_metrics = annual_summary(base_csv, expected_year, baseline_dc_kw)
+        if generic_reference and expected_year != year:
+            base_metrics["requested_year"] = year
         if binding["warning"]:
             comp_warnings.append(binding["warning"])
         base_source = {
@@ -339,7 +343,10 @@ def build_baseline_comparison(
             new_project, source_variant, sfi=base_sfi, out_csv=base_csv, report_pdf=base_pdf,
             site=workspace_file(store.workspace, "Sites", site_name, ".SIT"),
             met=workspace_file(store.workspace, "Meteo", meteo_name, ".MET"),
-            time_step="hour", start_date=f"{year}.01.01", end_date=f"{year}.12.31", report_language="en", log_level=3,
+            time_step="hour",
+            start_date=None if generic_reference else f"{year}.01.01",
+            end_date=None if generic_reference else f"{year}.12.31",
+            report_language="en", log_level=3,
         )
         verify_native_csv_context(
             base_csv,
@@ -348,7 +355,9 @@ def build_baseline_comparison(
             mismatch_message="Baseline simulation output context mismatch",
         )
         verify_pdf_header(base_pdf)
-        base_metrics = annual_summary(base_csv, year, baseline_dc_kw)
+        base_metrics = annual_summary(base_csv, expected_year, baseline_dc_kw)
+        if generic_reference and expected_year != year:
+            base_metrics["requested_year"] = year
         if not baseline_inputs_verified:
             comp_warnings.append("Baseline variant references uninspected native database PAN/OND component(s); input binding is unverified.")
         base_source = {
@@ -357,6 +366,14 @@ def build_baseline_comparison(
             "pdf": str(base_pdf),
             "historical_input_binding_verified": baseline_inputs_verified,
         }
+
+    if (revised_metrics.get("year") is not None and base_metrics.get("year") != revised_metrics.get("year")) or (
+        revised_metrics.get("rows") is not None and base_metrics.get("rows") != revised_metrics.get("rows")
+    ):
+        raise ValueError(
+            f"Baseline ({base_metrics.get('year')}/{base_metrics.get('rows')} rows) and revised "
+            f"({revised_metrics.get('year')}/{revised_metrics.get('rows')} rows) outputs do not share the same calendar year and cadence"
+        )
 
     b_grid, r_grid = float(base_metrics["grid_energy_kwh"]), float(revised_metrics["grid_energy_kwh"])
     b_arr, r_arr = float(base_metrics.get("array_energy_kwh") or 0.0), float(revised_metrics.get("array_energy_kwh") or 0.0)

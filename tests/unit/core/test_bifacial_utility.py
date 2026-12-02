@@ -484,6 +484,161 @@ class BifacialAndUtilityTests(unittest.TestCase):
         self.assertTrue(call["synthetic_weather"])
         self.assertEqual(Path(call["site"]).name, "TestSite.SIT")
         self.assertIsNone(call.get("met"))
+        self.assertIsNone(call.get("start_date"))
+        self.assertIsNone(call.get("end_date"))
+        prj_txt = (self.root / "Projects" / "SynthWeather.PRJ").read_text(encoding="utf-8-sig")
+        self.assertNotIn("TestSite_Synthetic.MET", prj_txt)
+        self.assertIn("MeteoFileName=", prj_txt)
+
+    def test_synthetic_from_site_accepts_1990_csv_when_caller_requests_2025(self):
+        cli = self._seed_multi_orientation_assets()
+        cli.year = 1990  # PVsyst -swg always emits 1990 calendar year
+        spec = {"scope": "ground_sheds", "new_project": "SynthYear1990.PRJ", "year": 2025,
+            "target_dc_kw": 360.0, "tilt": 22.0, "azimuth": 0.0, "module": {"file_name": "TestSolar_TS600.PAN"},
+            "inverter": {"file_name": "TestInv_300K.OND"}, "sizing_mode": "auto_from_components",
+            "weather": {"mode": "synthetic_from_site", "sit_name": "TestSite.SIT"}}
+        sim = simulate_design(cli, self.store, spec=spec, dry_run=False)
+        self.assertIn(sim["status"], ("completed", "needs_review"), sim)
+        self.assertEqual(sim["metrics"]["year"], 1990)
+        self.assertEqual(sim["metrics"]["requested_year"], 2025)
+
+    def test_synthetic_from_site_rebinds_prj_to_generated_met(self):
+        from pvsyst_auto.project.synthesize import assert_no_pending_synthetic_bootstrap
+        cli = self._seed_multi_orientation_assets()
+        cli.year = 1990
+        gen_met = "TestSite__SYN.MET"
+        cli.met = gen_met
+        cli.synthetic_met = gen_met
+        for p in (self.root / "Meteo").glob("*.MET"):
+            p.unlink()
+        orig_run = cli.run_simulation
+        real_swg_met = (
+            "PVObject_=pvMeteo\n  Comment=TestSite;;Synthetic\n  Version=8.1.7\n  Flags=$84E1\n"
+            f"  NomF={gen_met}\n  SiteM=TestSite\n  SourceM\n  TypeM=Synthetic\n  NomFSource=TestSite.SIT\n"
+            "  DateDebF=01/01/90 00:00\n  DateFinF=31/12/90 23:00\n  PasAccum=60\n\n"
+            "  PVObject_SiteMet=pvSite\n    NomF=TestSite.SIT\n    Site=TestSite\n    Latitude=30.0444\n  End of PVObject pvSite\n"
+            "End of PVObject pvMeteo\n"
+        )
+
+        def _run_and_emit_met(*args, **kwargs):
+            write_utf8_crlf(self.root / "Meteo" / gen_met, real_swg_met)
+            return orig_run(*args, **kwargs)
+
+        cli.run_simulation = _run_and_emit_met
+        spec = {"scope": "ground_sheds", "new_project": "SynthRebind.PRJ", "year": 2025,
+            "target_dc_kw": 360.0, "tilt": 22.0, "azimuth": 0.0, "module": {"file_name": "TestSolar_TS600.PAN"},
+            "inverter": {"file_name": "TestInv_300K.OND"}, "sizing_mode": "auto_from_components",
+            "weather": {"mode": "synthetic_from_site", "sit_name": "TestSite.SIT"}}
+        sim = simulate_design(cli, self.store, spec=spec, dry_run=False)
+        self.assertIn(sim["status"], ("completed", "needs_review"), sim)
+        self.assertEqual(sim.get("generated_meteo"), gen_met)
+        self.assertTrue(sim.get("generated_meteo_sha256"))
+        self.assertTrue(sim.get("synthetic_rebind_verified"))
+        self.assertTrue(sim.get("native_consumption_verified"))
+        prj_txt = (self.root / "Projects" / "SynthRebind.PRJ").read_text(encoding="utf-8-sig")
+        self.assertIn(f"MeteoFileName={gen_met}", prj_txt)
+        vc0_txt = (self.root / "Projects" / "SynthRebind.VC0").read_text(encoding="utf-8-sig")
+        self.assertIn(f"NomF={gen_met}", vc0_txt)
+        self.assertIn("Latitude=30.0444", vc0_txt)
+        assert_no_pending_synthetic_bootstrap(self.store, "SynthRebind.PRJ")
+
+    def test_synthetic_rebind_fails_closed_on_missing_or_wrong_site_met(self):
+        from pvsyst_auto.project.paths import assert_no_pending_synthetic_bootstrap
+        from pvsyst_auto.project.synthesize import rebind_synthetic_meteo
+        cli = self._seed_multi_orientation_assets()
+        cli.year = 1990
+        wrong_met = "Geneva_MN90_SYN.MET"
+        cli.met = wrong_met
+        cli.synthetic_met = wrong_met
+        write_utf8_crlf(
+            self.root / "Meteo" / wrong_met,
+            "PVObject_=pvMeteo\n  Flags=$84E1\n  NomF=Geneva_MN90_SYN.MET\n  SiteM=Geneva\n"
+            "  NomFSource=Geneva_MN90.SIT\n  DateDebF=01/01/90 00:00\n  DateFinF=31/12/90 23:00\n"
+            "  PVObject_SiteMet=pvSite\n    NomF=Geneva_MN90.SIT\n    Site=Geneva\n  End of PVObject pvSite\n"
+            "End of PVObject pvMeteo\n",
+        )
+        spec = {"scope": "ground_sheds", "new_project": "SynthWrongSite.PRJ", "year": 2025,
+            "target_dc_kw": 360.0, "tilt": 22.0, "azimuth": 0.0, "module": {"file_name": "TestSolar_TS600.PAN"},
+            "inverter": {"file_name": "TestInv_300K.OND"}, "sizing_mode": "auto_from_components",
+            "weather": {"mode": "synthetic_from_site", "sit_name": "TestSite.SIT"}}
+        sim = simulate_design(cli, self.store, spec=spec, dry_run=False)
+        self.assertEqual(sim["status"], "needs_review")
+        self.assertFalse(sim.get("synthetic_rebind_verified"))
+        self.assertFalse(sim.get("native_consumption_verified"))
+        # Marker stays pending even though bootstrap MET exists inside workspace Meteo/!
+        with self.assertRaises(ValueError):
+            assert_no_pending_synthetic_bootstrap(self.root, "SynthWrongSite.PRJ")
+        # Also verify malformed / missing-identity / duplicate-identity METs fail closed
+        csv_p = Path(sim["artifacts"]["simulate"]["csv"])
+        for bad_name, bad_body in (
+            ("BadNonObj.MET", "not a pvMeteo object\n"),
+            ("BadMissingSrc.MET", "PVObject_=pvMeteo\n  NomF=BadMissingSrc.MET\n  DateDebF=01/01/90 00:00\n  DateFinF=31/12/90 23:00\nEnd of PVObject pvMeteo\n"),
+            ("BadDupSrc.MET", "PVObject_=pvMeteo\n  NomF=BadDupSrc.MET\n  NomFSource=TestSite.SIT\n  NomFSource=Other.SIT\n  DateDebF=01/01/90 00:00\n  DateFinF=31/12/90 23:00\n  PVObject_SiteMet=pvSite\n    NomF=TestSite.SIT\n  End of PVObject pvSite\nEnd of PVObject pvMeteo\n"),
+        ):
+            write_utf8_crlf(self.root / "Meteo" / bad_name, bad_body)
+            csv_copy = self.root / "Results" / f"{Path(bad_name).stem}.csv"
+            csv_copy.write_text(f"Weather data;{bad_name}\ndate;E_Grid\n", encoding="utf-8")
+            rec: dict = {"warnings": []}
+            self.assertFalse(rebind_synthetic_meteo(self.store, "SynthWrongSite.PRJ", "TestSite.SIT", csv_copy, rec), bad_name)
+            self.assertFalse(rec["synthetic_rebind_verified"])
+
+    def test_existing_generic_1990_met_omits_dates_when_caller_requests_2025(self):
+        cli = self._seed_multi_orientation_assets()
+        cli.year = 1990
+        met_1990 = "Generic1990.MET"
+        cli.met = met_1990
+        met_body = (
+            "PVObject_=pvMeteo\n  Flags=$010084E1\n  NomF=Generic1990.MET\n  SiteM=TestSite\n  SourceM\n"
+            "  DateDebF=01/01/90 00:00\n  DateFinF=31/12/90 23:00\n  PasAccum=60\nEnd of PVObject pvMeteo\n"
+        )
+        write_utf8_crlf(self.root / "Meteo" / met_1990, met_body)
+        spec = {"scope": "ground_sheds", "new_project": "Exist1990.PRJ", "year": 2025,
+            "target_dc_kw": 360.0, "tilt": 22.0, "azimuth": 0.0, "module": {"file_name": "TestSolar_TS600.PAN"},
+            "inverter": {"file_name": "TestInv_300K.OND"}, "sizing_mode": "auto_from_components",
+            "weather": {"mode": "existing", "sit_name": "TestSite.SIT", "met_name": met_1990}}
+        sim = simulate_design(cli, self.store, spec=spec, dry_run=False)
+        self.assertIn(sim["status"], ("completed", "needs_review"), sim)
+        self.assertIsNone(cli.runs[0].get("start_date"))
+        self.assertIsNone(cli.runs[0].get("end_date"))
+        self.assertEqual(sim["metrics"]["year"], 1990)
+        self.assertEqual(sim["metrics"]["requested_year"], 2025)
+
+    def test_prepare_and_review_synthetic_from_site_both_scopes(self):
+        from pvsyst_auto.engineering.review import review_project_inputs
+        from pvsyst_auto.project.synthesize import assert_no_pending_synthetic_bootstrap
+        cli = self._seed_multi_orientation_assets()
+        for p in (self.root / "Meteo").glob("*.MET"):
+            p.unlink()
+        for scope, prj in (("fixed_unshaded_grid", "PrepFixedSyn.PRJ"), ("ground_sheds", "PrepUtilSyn.PRJ")):
+            spec = {"scope": scope, "new_project": prj, "year": 2025,
+                "target_dc_kw": 360.0, "tilt": 22.0, "azimuth": 0.0, "module": {"file_name": "TestSolar_TS600.PAN"},
+                "inverter": {"file_name": "TestInv_300K.OND"}, "sizing_mode": "auto_from_components",
+                "weather": {"mode": "synthetic_from_site", "sit_name": "TestSite.SIT"}}
+            prep = prepare_design_project(cli, self.store, spec=spec, dry_run=False)
+            self.assertTrue(prep.get("prepared"), (scope, prep.get("issues")))
+            pp = prep["prepared_project"]
+            self.assertTrue(pp.get("synthetic_weather"))
+            self.assertTrue(pp.get("bootstrap_met"))
+            with self.assertRaises(ValueError):
+                assert_no_pending_synthetic_bootstrap(self.store, prj)
+            rev = review_project_inputs(self.store, project=prj, variant=pp["variant"],
+                                        preparation_manifest_name=Path(pp["manifest"]).name)
+            self.assertIn(rev["status"], ("matches", "needs_review"), (scope, rev))
+            self.assertEqual(rev["issues"], [])
+
+    def test_non_transient_cli_errors_do_not_retry(self):
+        from pvsyst_auto.native.cli import _is_transient_simulation_abort
+        # Test each deterministic pattern in isolation (no overlapping phrases)
+        for msg in (
+            "Loading project Foo.PRJ...\nSimulation can not be run.",
+            "Loading project Foo.PRJ...\nNo weather data file assigned to the project.",
+            "Loading variant VC0...\nInvalid simulation dates, DateBeg = 2025.01.01",
+            "Loading project Foo failed",
+            "Loading site Bar.SIT...\nThe site \"Bar.SIT\" is not valid :",
+        ):
+            self.assertFalse(_is_transient_simulation_abort(msg), msg)
+        # Benign startup text without fatal domain message remains retryable
+        self.assertTrue(_is_transient_simulation_abort("Checking license...\nLoading variant VC0...\nNote: cache is not valid"))
     def test_compact_preview_folds_rejected_templates_unless_verbose(self):
         init_full_workspace(self.root.parent)
         for idx in range(5): (self.root / "Projects" / f"_DEMO_Junk_{idx}.PRJ").write_text("not a valid prj", encoding="utf-8")

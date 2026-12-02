@@ -184,3 +184,70 @@ def write_json(path: Path, record, first: bool = False) -> None:
             stream.write(payload)
         return
     atomic_replace(path, payload.encode("utf-8"))
+
+
+_BUILTIN_BOOTSTRAP_METS_CF = frozenset({"geneva_mn90_syn.met", "geneva_mn82_syn.met", "geneva_mn81_syn.met"})
+
+
+def _pending_synthetic_marker(workspace: Path, project: str, *, create_dir: bool = False) -> Path:
+    project_name(project)
+    ws = Path(workspace).resolve()
+    folder = ws / "Projects" / ".mcp-synthetic-pending"
+    if create_dir:
+        folder.mkdir(parents=True, exist_ok=True)
+    return folder / f"{Path(project).stem.casefold()}.pending.json"
+
+
+def mark_pending_synthetic_bootstrap(workspace: Path, project: str, *, site_name: str, bootstrap_met: str) -> None:
+    """Persist a pending synthetic-bootstrap marker cleared only after verified weather binding."""
+    marker = _pending_synthetic_marker(workspace, project, create_dir=True)
+    write_json(marker, {"project": project, "site": site_name, "bootstrap_met": bootstrap_met}, first=False)
+
+
+def read_pending_synthetic_bootstrap(workspace: Path, project: str) -> dict | None:
+    """Read an active pending synthetic-bootstrap marker if present."""
+    marker = _pending_synthetic_marker(workspace, project, create_dir=False)
+    if not marker.is_file():
+        return None
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {"project": project, "site": "", "bootstrap_met": ""}
+    except (OSError, ValueError):
+        return {"project": project, "site": "", "bootstrap_met": ""}
+
+
+def clear_pending_synthetic_bootstrap(workspace: Path, project: str) -> None:
+    """Remove any pending synthetic-bootstrap marker after verified weather rebinding."""
+    _pending_synthetic_marker(workspace, project, create_dir=False).unlink(missing_ok=True)
+
+
+def assert_no_pending_synthetic_bootstrap(workspace_or_store, project: str) -> None:
+    """Block ordinary simulations on a project still holding pending synthetic bootstrap weather."""
+    ws = Path(getattr(workspace_or_store, "workspace", workspace_or_store)).resolve()
+    if (pending := read_pending_synthetic_bootstrap(ws, project)) is not None:
+        site = pending.get("site") or "<site>.SIT"
+        boot = pending.get("bootstrap_met") or "bootstrap .MET"
+        raise ValueError(
+            f"Project {project} still references pending synthetic bootstrap weather ({boot}) for site {site}; "
+            f"run a single simulation with site_name='{site}' and synthetic_weather=True (or bind a real .MET) first."
+        )
+    # Legacy fallback for prepared projects created before markers existed
+    try:
+        prj = project_path(ws, project)
+        if not prj.is_file():
+            return
+        text = prj.read_bytes().decode("utf-8-sig", errors="replace")
+    except (OSError, ValueError):
+        return
+    met_m = re.search(r"(?m)^\s*MeteoFileName=([^\r\n]+)", text)
+    site_m = re.search(r"(?s)PVObject_SitePrj=pvSite.*?^\s*NomF=([^\r\n]+).*?End of PVObject pvSite", text)
+    if not met_m or not site_m:
+        return
+    met_name, site_name = met_m.group(1).strip(), site_m.group(1).strip()
+    if (met_name.casefold() in _BUILTIN_BOOTSTRAP_METS_CF
+            and not (ws / "Meteo" / met_name).is_file()
+            and site_name and not site_name.lower().startswith("geneva")):
+        raise ValueError(
+            f"Project {project} still references bootstrap weather ({met_name}) for site {site_name}; "
+            f"pass site_name='{site_name}' and synthetic_weather=True (or an explicit met_name) instead."
+        )

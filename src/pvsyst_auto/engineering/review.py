@@ -53,7 +53,7 @@ _UTILITY_FIELD_TYPES = {
 }
 
 
-def _reconstruct_utility_request(baseline: dict, prep_req: dict) -> dict:
+def _reconstruct_utility_request(baseline: dict, prep_req: dict, workspace: Path | None = None) -> dict:
     inputs = baseline.get("inputs") or {}
     weather = prep_req.get("weather") or {}
     selected = (baseline.get("preparation_context") or {}).get("selected") or {}
@@ -72,11 +72,15 @@ def _reconstruct_utility_request(baseline: dict, prep_req: dict) -> dict:
     site_name = _asset_name(("site_name", "site", "SIT"), Path(weather.get("sit_name") or "").name)
     if not site_name and prep_req.get("new_project"):
         site_name = f"{Path(prep_req['new_project']).stem}.SIT"
-    default_met = (
-        f"{Path(site_name).stem}_Synthetic.MET"
-        if weather.get("mode") == "synthetic_from_site" and site_name
-        else Path(weather.get("met_name") or "").name
-    )
+    if weather.get("mode") == "synthetic_from_site" and site_name:
+        recorded_boot = (baseline.get("preparation_context") or {}).get("bootstrap_met")
+        if isinstance(recorded_boot, str) and recorded_boot:
+            default_met = Path(recorded_boot).name
+        else:
+            from pvsyst_auto.project.synthesize import resolve_synthetic_bootstrap_met
+            default_met = resolve_synthetic_bootstrap_met(workspace, site_name)
+    else:
+        default_met = Path(weather.get("met_name") or "").name
     met_name = _asset_name(("met_name", "meteo", "MET"), default_met)
     req = {
         "year": prep_req.get("year"),
@@ -114,7 +118,7 @@ def review_project_inputs(store, *, project, variant, preparation_manifest_name)
                 prep_req = baseline["preparation_context"].get("request")
                 if not is_utility or not isinstance(prep_req, dict):
                     raise ValueError("Require a completed source-preparation baseline, not an annual/job result")
-                request = _reconstruct_utility_request(baseline, prep_req)
+                request = _reconstruct_utility_request(baseline, prep_req, workspace=store.workspace)
             source, member = project_name(baseline["working_project"]), variant_id(baseline["working_variant"])
             year = request["year"]
             if type(year) is not int or not 1969 <= year <= 2068:

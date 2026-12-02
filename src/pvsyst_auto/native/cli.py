@@ -19,7 +19,10 @@ from pathlib import Path
 from typing import Iterator
 
 from pvsyst_auto.native import _winlaunch
-from pvsyst_auto.project.paths import VARIANT_ID_RE, project_name, project_root, safe_filename, variant_id, workspace_file, workspace_folder
+from pvsyst_auto.project.paths import (
+    VARIANT_ID_RE, assert_no_pending_synthetic_bootstrap, project_name, project_root,
+    safe_filename, variant_id, workspace_file, workspace_folder,
+)
 
 VERIFIED_VARIABLES = (
     "viGlobInc", "viGlobEff", "viEArray", "viE_Grid", "viPR",
@@ -184,8 +187,10 @@ def _serialized(method):
 
 _NON_TRANSIENT_SIM_RE = re.compile(
     r"(?i)(no license|license expired|invalid command syntax|unknown command|unknown command line option|"
-    r"simulation cannot be run|is in error|cannot be opened|does not exist|not found|failed to load|"
-    r"\berror\s*:|you must define|should define)"
+    r"simulation can\s*not be run|no weather data file assigned|invalid simulation dates|"
+    r"loading project .* failed|the site .* is not valid|the weather .* is not valid|"
+    r"is in error|cannot be opened|does not exist|not found|"
+    r"failed to load|\berror\s*:|you must define|should define)"
 )
 _STARTUP_PROGRESS_RE = re.compile(
     r"(?i)(checking license|loading workspace|loading project|loading variant|loading sfi|checking va|simulation from)"
@@ -470,8 +475,12 @@ class PVsystCLI:
             raise ValueError("Request a CSV and/or a PDF output")
         if batch_rvt and not batch_params:
             raise ValueError("Batch RVT requires a batch parameters file")
+        if synthetic_weather and batch_params:
+            raise ValueError("Synthetic weather cannot be combined with batch_params; run a single simulation first to generate and bind the synthetic .MET")
         if synthetic_weather and (not site or met):
             raise ValueError("Synthetic weather requires a site and no MET input")
+        if not synthetic_weather and met is None:
+            assert_no_pending_synthetic_bootstrap(self.workspace, project)
         if time_step and time_step not in ("hour", "subhour"):
             raise ValueError("Time step must be hour or subhour")
         formats = ((r"[0-9]{2}\.[0-9]{2}", "%m.%d"), (r"[0-9]{2}\.[0-9]{2}\.[0-9]{2}", "%y.%m.%d"),

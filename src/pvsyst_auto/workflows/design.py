@@ -857,7 +857,8 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
     result["preview"][phase_name] = simulation
     result["artifacts"]["project_preparation" if prepare_only else "simulate"] = dict(simulation.get("artifacts") or {})
     result["metrics"] = simulation.get("metrics")
-    for k in ("diagnostics", "bifacial_metrics", "electrical_shading_metrics", "utility_summary", "p50_p90"):
+    for k in ("diagnostics", "bifacial_metrics", "electrical_shading_metrics", "utility_summary", "p50_p90",
+              "generated_meteo", "generated_meteo_sha256", "synthetic_rebind_verified"):
         if simulation.get(k) is not None: result[k] = simulation[k]
     result["recovery"] = list(simulation.get("recovery") or [])
     _inherit(result, simulation, phase_name)
@@ -869,7 +870,10 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
     if dry_run: return _stop(result, simulation.get("stage") or "preflight", "ready")
     if prepare_only:
         result["prepared"] = simulation.get("prepared", False)
-        result["prepared_project"] = {"project": new_project, "variant": variant, "year": year, "site": sit_name, "met": met_name, "manifest": simulation["artifacts"].get("manifest")}
+        result["prepared_project"] = {"project": new_project, "variant": variant, "year": year, "site": sit_name, "met": met_name, "manifest": simulation["artifacts"].get("manifest"),
+            **({"synthetic_weather": True, "bootstrap_met": (simulation.get("request") or {}).get("met_name") or ""} if synthetic_weather else {})}
+        if synthetic_weather:
+            result["warnings"].append(f"Prepared project holds a bootstrap .MET until synthetic weather runs; invoke pvsyst_run_simulation with site_name='{sit_name}' and synthetic_weather=True (omit start_date/end_date).")
     elif is_utility: result["native_consumption_verified"] = bool(simulation.get("native_consumption_verified", False))
     result["status"] = "needs_review" if inherited_review or simulation["status"] == "needs_review" else ("prepared" if prepare_only else "completed")
     result["stage"] = simulation.get("stage") or ("prepared" if prepare_only else "completed")
