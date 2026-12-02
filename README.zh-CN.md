@@ -6,7 +6,7 @@
 
 [English](README.md) | **简体中文**
 
-Windows 下配合本地 PVsyst 8 使用的 **100% 纯无头化（Headless）** MCP 服务端与 Python 封装库（彻底移除 Win32 GUI 点击自动化）。它一方面封装了官方 `PVsystCLI.exe` 的仿真、气象转换和许可查询命令；另一方面提供全套原生文本解析与零模板合成引擎（`.PRJ`、`.VCx`、`.PAN`、`.OND`、`.BTR`、`.GEN`、`.SIT`），全面覆盖并网（含多朝向无限棚架）与 **Stand-Alone 离网光储柴微网**、符合 PVsyst 8.1.7 原生校验规则的中高压 MV/HV 多级变压器网络、3D DEM 连续地形贴合、跨朝向原地转换、光谱修正、原生 PDF 财务页、3D 住宅与遮挡物、规格书单二极管组件合成、多源气象一键制备、物理异常诊断与有界自动优化、TOU 经济性与可组合项目融资（债务/税务/折旧/DSCR/股权 IRR）评估以及 Plotly 交互式 HTML 工程报告。
+Windows 下配合本地 PVsyst 8 使用的 **100% 纯无头化（Headless）** MCP 服务端、独立器件库 CLI（`pvsyst-catalog`）与 Python 封装库（彻底移除 Win32 GUI 点击自动化）。它一方面封装了官方 `PVsystCLI.exe` 的仿真、气象转换和许可查询命令；另一方面提供全套原生文本解析与零模板合成引擎（`.PRJ`、`.VCx`、`.PAN`、`.OND`、`.BTR`、`.GEN`、`.SIT`），全面覆盖**产品手册驱动的独立器件库构建**（三级缺失字段追问、物理纠错与 `.bess.json` 双层储能档案）、**器件库硬门禁自动选型**（低温安全裕度、双面电流校核、离散储能柜首年净交流能量与 EOL 披露）、**仿真后红/黄灯体检与结论可信度闸门**（有界 1 轮 A/B 纠偏与红灯禁发投资结论）、并网（含多朝向无限棚架）与 **Stand-Alone 离网光储柴微网**、符合 PVsyst 8.1.7 原生校验规则的中高压 MV/HV 多级变压器网络、3D DEM 连续地形贴合、跨朝向原地转换、光谱修正、原生 PDF 财务页、3D 住宅与工商业屋面自动排布、多源气象一键制备、TOU 经济性与可组合项目融资（债务/税务/折旧/DSCR/股权 IRR）评估以及 Plotly 交互式 HTML + 5 工作表活公式 Excel 工程报告。
 
 运行本项目需要本机已安装 PVsyst 并配置好有效许可证。
 
@@ -14,13 +14,14 @@ Windows 下配合本地 PVsyst 8 使用的 **100% 纯无头化（Headless）** M
 
 | 要做的事 | 入口工具 | 详细文档 |
 |---|---|---|
-| 零模板执行固定倾角、地面光伏棚架/跟踪器（单/双面、多朝向 `sub_orientations`、有限 3D 地块/障碍物/坡度/**3D DEM 地形 `terrain`**、MV/HV 变压器、多语种 PDF `report_language`、精简预检）或 **Stand-Alone 离网光储柴微网（`scope="stand_alone"`）** | `pvsyst_simulate_design`、`pvsyst_suggest_sizing` | [单方案设计输入](docs/workflows-guide.md#1-单方案设计输入与全年流程) |
+| 基于厂家产品手册构建独立器件库（`.PAN`/`.OND`/`.BTR` + `.bess.json`），支持三级缺失字段主动追问、不静默填默认值、跨字段物理一致性校验与笔误纠错建议，以及一键同步至工作区 `ComposPV/` | `pvsyst-catalog` CLI（`audit` / `build` / `list` / `sync`） | [独立器件库说明](docs/workflows-guide.md#7-测试ci-验证与发版) |
+| 基于器件库执行光伏/逆变器硬门禁自动选型（气象 8760 极端低温+安全裕度、双面 `1 + 0.15 * BF` 与高温 `Isc` MPPT 电流校核、五维 Top 3 排序、无匹配输出缺口规格），或零模板执行固定倾角、地面棚架/跟踪器（多朝向、3D 地块/DEM 地形、MV/HV 变压器）及 **Stand-Alone 离网光储柴微网（`scope="stand_alone"`）** | `pvsyst_suggest_sizing`（`catalog_selection`）、`pvsyst_simulate_design` | [单方案设计输入](docs/workflows-guide.md#1-单方案设计输入与全年流程) |
 | 配置多级 MV/HV 变压器与 ISO 60228 集电线缆（内置 PVsyst 8.1.7 `PNomInvAC` 损耗基准、80%–200% 容量区间、≤1% 铁损 / ≤5% 铜损与 HV ≥ MV 电压校验）、原地跨朝向转换（固定/季节/棚架/单轴/双轴），或写入光谱修正、随机故障与原生 `TEcoEvaluation` PDF 财务页 | `pvsyst_configure_transformers`、`pvsyst_convert_orientation`、`pvsyst_update_variant_parameters` | [工具参考](docs/tool-reference.md) |
 | 按电气参数筛选工作区/内置组件，或按规格书无模板合成自定义 `.PAN`/`.OND`（单/三电压）/ 锂电 `.BTR`（附带选型来源提示，支持已有 `.PAN` 改参可选单二极管重拟合） | `pvsyst_list_components`、`pvsyst_build_sourced_component`、`pvsyst_update_component` | [规格书组件构建](docs/workflows-guide.md#2-基于规格书引用创建自定义-pan--ond--btr-组件) |
 | 拉取权威气象数据（`Open-Meteo ERA5`、`PVGIS v5.3 TMY`、`NASA POWER`）并支持单次调用一键制备 `.SIT`/`.MET`（`prepare=true`） | `pvsyst_resolve_location`、`pvsyst_acquire_weather`、`pvsyst_prepare_weather` | [气象文件制备](docs/workflows-guide.md#3-站点与标准逐时亚小时气象制备pvsyst_prepare_weather) |
 | 单次 CLI 批量参数扫描（倾角、间距、反照率、积灰、限发、MPPT）并输出曲线数据与自动排序 | `pvsyst_run_batch_sweep` | [工具参考](docs/tool-reference.md) |
-| 对仿真结果 CSV（及 `.VC0` 归因）做物理损失链诊断，并基于克隆变体执行有界“诊断 → 修正 → 重仿”闭环 | `pvsyst_diagnose_results`、`pvsyst_optimize_variant` | [工具参考](docs/tool-reference.md) |
-| 按 TOU 电价自动派生 `PowerShift` 48 槽两充两放策略，并运行两阶段混合 PV+BESS 容量寻优（含 Stage 1 工商业两充两放+需量防倒升、8760 逐时负荷、纯光充 vs 电网充电双口径拆分与 Stage 2 实机校验） | `pvsyst_plan_tou_storage_schedule`、`pvsyst_optimize_bess_sizing` | [工具参考](docs/tool-reference.md) |
+| 对仿真结果 CSV（及 `.VC0` 归因）执行物理损失链诊断与**红/黄灯结论可信度闸门**（`engineering_grade` / `preliminary_with_assumptions` / `blocked_diagnostic_only`），并支持有界 1 轮可逆 A/B 纠偏及克隆变体自动优化 | `pvsyst_diagnose_results`、`pvsyst_optimize_variant` | [工具参考](docs/tool-reference.md) |
+| 按 TOU 电价派生 `PowerShift` 48 槽两充两放策略，并运行两阶段混合 PV+BESS 容量寻优（支持器件库离散标准储能柜整数台数配容、首年净交流可交付能量与第 10 年/EOL 披露、`guarantee_eol_capacity`、交直流拓扑电压门禁、8760 逐时负荷、`pvsyst_native_pv_only` vs `extended_grid_charge_delta` 双轨台账严格隔离与 Stage 2 实机校验） | `pvsyst_plan_tou_storage_schedule`、`pvsyst_optimize_bess_sizing`（`catalog_bess`） | [工具参考](docs/tool-reference.md) |
 | 评估固定/分时（TOU）/两部制需量电价、电池中途更换、可组合项目融资（债务、税务、折旧、通胀、残值、营运资金、DSCR/LLCR 与股权 IRR）、敏感性龙卷风分析、25 年现金流、LCOE、NPV、IRR 与回收期 | `pvsyst_evaluate_economics` | [工具参考](docs/tool-reference.md) |
 | 一站式运行端到端光伏/光储可研（组件合成 → 仿真/断点复用 → 诊断 → 光储寻优 → 经济性 → 中英双语 Plotly 交互报告 + 可选 5 工作表活公式 `.xlsx` 底稿）或交付打包 | `pvsyst_run_feasibility_study`、`pvsyst_generate_report`、`pvsyst_export_engineering_delivery` | [工程修订与交付](docs/workflows-guide.md#6-多方案对比简报预审与工程交付打包) |
 | 生成屋顶光伏与周边遮挡 3D 场景（支持显式坐标或工商业屋面一键自动排布 `auto_layout` + 自动编串）、原生导入并跑全年阴影仿真（`linear` 或 `module_layout`） | `pvsyst_run_house_task` | [住宅建模任务](docs/workflows-guide.md#4-住宅-3d-场景端到端任务pvsyst_run_house_task) |
@@ -130,14 +131,16 @@ $env:PVSYST_WORKSPACE = 'C:\path\to\PVsyst8.1_Data'
 | `stage=completed` 且 `native_consumption_verified=true` | PVsyst 已跑完仿真，且输出文件、全年时间轴和数值列检查通过 |
 | `needs_review` | 流程跑通了，但带有需要人工过目的复核项（例如部分参数沿用了模板默认值、气象时间基准有提示、或未填全工程依据出处） |
 | `blocked` / `failed` | 前置检查未过或仿真报错；现场工程与清单会保留在工作区，排查 `issues` 后换个新工程名重试即可，工具不会自动覆盖已有文件 |
+| `confidence_tier`（`engineering_grade` / `preliminary_with_assumptions` / `blocked_diagnostic_only`） | 仿真后**结论可信度闸门**：综合电气/储能诊断、器件 `trust_tier` 与气象/负荷来源分级放行；含假设器件或模板数据时强制在报告顶部集中披露，命中红灯或未认证 Generic 回退时自动屏蔽 HTML、Excel 与可研摘要中的投资推荐与 IRR/NPV 主结论 |
 
 ## 目录结构
 
 ```text
 src/pvsyst_auto/
 ├── api/          # MCP 服务注册、协议引导（Prompt/Resource）、严格参数校验、8 个工具组入口
-├── workflows/    # 端到端业务流（统一设计、地面 3D、批处理扫描、自动优化、住宅任务、Plotly 交互报告、交付打包）
-├── engineering/  # 自动选型、物理诊断、财务/TOU 经济性评估、工程输入交接、可研简报与多方案对比
+├── catalog/      # 独立器件库模块（.PAN/.OND/.BTR + .bess.json）、三级缺失追问、物理校验纠错与 `pvsyst-catalog` CLI
+├── workflows/    # 端到端业务流（统一设计、地面 3D、批处理扫描、自动优化、有界 A/B 闭环校验、住宅任务、Plotly HTML/Excel 报告、交付打包）
+├── engineering/  # 器件库 PV/OND/BESS 自动选型、仿真后可信度闸门、容量预估、物理诊断、财务/TOU 经济性、交接与多方案对比
 ├── project/      # .PRJ/.VCx 解析、零模板合成器、pvBiFacial 双面模型、子阵电路树与朝向控制
 ├── components/   # .PAN/.OND/.BTR/.GEN 管理 + mtime 索引缓存、曲线编辑、规格书单二极管/Mode-1 无模板合成
 ├── scene/        # PVCollada (.pvc2) 3D 房屋、3D DEM 地形三角网贴合与有限 3D 地面排布及阴影构建

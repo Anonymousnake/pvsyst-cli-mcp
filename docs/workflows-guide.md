@@ -175,7 +175,7 @@
   ```sh
   python -m pip install build
   python -m build
-  python -m pip install dist/pvsyst_cli_mcp-0.14.0-py3-none-any.whl
+  python -m pip install dist/pvsyst_cli_mcp-0.15.0-py3-none-any.whl
   python scripts/ci_checks.py --workers auto --report dist/ci-report.json
   python scripts/run_tests.py --suite unit --exclude-ci-checks --workers auto --timings 10
   ```
