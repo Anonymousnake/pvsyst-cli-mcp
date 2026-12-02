@@ -52,7 +52,7 @@ UNIT_FORMS = {
     "a": "A",
     "w": "W", "wp": "W",
     "w/m2": "W/m2",
-    "kw": "kW",
+    "kw": "kW", "mw": "MW",
     "ratio": "ratio",
     "%": "%", "pct": "%", "percent": "%",
     "pct_per_degc": "pct_per_degC", "%/°c": "pct_per_degC", "%/degc": "pct_per_degC", "%/c": "pct_per_degC",
@@ -61,7 +61,7 @@ UNIT_FORMS = {
     "ma/degc": "mA/degC", "ma/°c": "mA/degC", "ma/c": "mA/degC",
     "mv/degc": "mV/degC", "mv/°c": "mV/degC", "mv/c": "mV/degC",
     "mohm": "mOhm", "mω": "mOhm", "ohm": "Ohm", "ω": "Ohm",
-    "ah": "Ah", "kwh": "kWh", "kg": "kg", "m": "m", "mm": "mm",
+    "ah": "Ah", "kwh": "kWh", "mwh": "MWh", "wh": "Wh", "kg": "kg", "m": "m", "mm": "mm",
     "count": "count", "cells": "cells", "strings": "strings", "cycles": "cycles",
     "years": "years", "yr": "yr",
 }

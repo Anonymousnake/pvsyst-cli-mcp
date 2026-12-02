@@ -1,18 +1,25 @@
 """Independent file-backed component catalog store, index search, and PVsyst workspace sync."""
 from __future__ import annotations
 
-from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import stat
-import threading
-import time
-from typing import Any, Iterator
+from typing import Any
 
-from pvsyst_auto.project.paths import atomic_replace, is_reparse_point, safe_filename
+from pvsyst_auto.catalog._io import (
+    assert_no_reparse_ancestors,
+    assert_within_allowed_root,
+    catalog_read_lock,
+    catalog_write_lock,
+    clear_journal,
+    read_regular_file_anchored,
+    stage_journal_backups,
+    workspace_sync_lock,
+    write_journal,
+)
+from pvsyst_auto.project.paths import atomic_replace, is_reparse_point, publish_new, safe_filename
 
 INDEX_SCHEMA_VERSION = 1
 CATALOG_SUBDIRS: dict[str, tuple[str, str]] = {
@@ -23,14 +30,9 @@ CATALOG_SUBDIRS: dict[str, tuple[str, str]] = {
 BESS_SPEC_DIR = "BessSystems"
 PROVENANCE_DIR = "Provenance"
 INDEX_FILENAME = "catalog_index.json"
-LOCK_FILENAME = ".catalog.lock"
 _SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _COMPONENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
 _OTHER_COMPONENT_EXTS = {".pan", ".ond", ".btr", ".json"}
-
-_PROCESS_LOCKS_GUARD = threading.Lock()
-_PROCESS_LOCKS: dict[str, threading.RLock] = {}
-_THREAD_LOCK_DEPTH = threading.local()
 
 
 def default_catalog_dir() -> Path:
@@ -98,42 +100,21 @@ def validate_explicit_native_filename(component_type: str, filename: Any) -> str
     return safe_filename(candidate, ext)
 
 
-def assert_no_reparse_ancestors(path: Path, *, label: str = "Path") -> None:
-    """Reject any symlink or Windows reparse point on `path` or any existing ancestor component."""
-    abs_path = Path(os.path.abspath(str(path.expanduser())))
-    parts = abs_path.parts
-    if not parts:
-        return
-    cur = Path(parts[0])
-    for part in parts[1:]:
-        cur = cur / part
-        if is_reparse_point(cur):
-            raise ValueError(f"{label} cannot traverse a symlink or reparse point: {cur}")
-
-
-def _check_safe_dir(root: Path, sub: str | None = None, *, create: bool = False) -> Path:
-    assert_no_reparse_ancestors(root, label="Catalog root")
-    if root.exists() and not root.is_dir():
-        raise ValueError(f"Catalog root is not a directory: {root}")
-    if create:
-        root.mkdir(parents=True, exist_ok=True)
-    resolved_root = root.resolve()
-    if sub is None:
-        return resolved_root
-    target = resolved_root / sub
+def _check_safe_subdir(root_dir: Path, sub: str, *, create: bool = False) -> Path:
+    target = root_dir / sub
     if is_reparse_point(target):
         raise ValueError(f"Catalog folder {sub!r} cannot be a symlink or reparse point")
     if target.exists() and not target.is_dir():
-        raise ValueError(f"Catalog folder {sub!r} is not a directory")
+        raise ValueError(f"Catalog folder {sub!r} exists and is not a directory")
     if create:
         target.mkdir(parents=True, exist_ok=True)
     resolved_target = target.resolve()
-    if resolved_target.parent != resolved_root or resolved_target.name != sub:
+    if resolved_target.parent != root_dir or resolved_target.name != sub:
         raise ValueError(f"Catalog folder {sub!r} resolves outside catalog root")
     return resolved_target
 
 
-def _safe_catalog_child(root_dir: Path, expected_subdir: str, relpath: Any, expected_ext: str) -> Path:
+def _safe_catalog_child(root_dir: Path, expected_subdir: str, relpath: Any, expected_ext: str) -> tuple[Path, Path]:
     """Validate an index relpath strictly stays as `<expected_subdir>/<safe_filename>` with zero reparse points."""
     if not isinstance(relpath, str) or not relpath or "\\" in relpath or relpath.startswith("/"):
         raise ValueError(f"Invalid catalog relative path: {relpath!r}")
@@ -141,32 +122,14 @@ def _safe_catalog_child(root_dir: Path, expected_subdir: str, relpath: Any, expe
     if len(parts) != 2 or parts[0] != expected_subdir:
         raise ValueError(f"Catalog path {relpath!r} must lie directly under {expected_subdir!r}")
     fname = safe_filename(parts[1], expected_ext)
-    sub_dir = _check_safe_dir(root_dir, expected_subdir, create=False)
+    sub_dir = _check_safe_subdir(root_dir, expected_subdir, create=False)
     child = sub_dir / fname
     if is_reparse_point(child):
         raise ValueError(f"Catalog artifact cannot be a symlink or reparse point: {relpath}")
     resolved_child = child.resolve()
     if resolved_child.parent != sub_dir or resolved_child.name != fname:
         raise ValueError(f"Catalog artifact resolves outside {expected_subdir!r}: {relpath}")
-    return resolved_child
-
-
-def _read_regular_file_bytes(path: Path) -> bytes:
-    """Read a regular file without following symlinks or reparse points."""
-    if is_reparse_point(path):
-        raise ValueError(f"Refusing to read symlink or reparse point: {path.name}")
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(os.fspath(path), flags)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"Expected regular file, got non-regular entry: {path.name}")
-        with os.fdopen(fd, "rb") as stream:
-            fd = -1
-            return stream.read()
-    finally:
-        if fd >= 0:
-            os.close(fd)
+    return resolved_child, sub_dir
 
 
 def _casefold_collision(folder: Path, filename: str) -> Path | None:
@@ -177,92 +140,6 @@ def _casefold_collision(folder: Path, filename: str) -> Path | None:
         if entry.name.casefold() == target_cf:
             return entry
     return None
-
-
-def _get_process_lock(key: str) -> threading.RLock:
-    with _PROCESS_LOCKS_GUARD:
-        lock = _PROCESS_LOCKS.get(key)
-        if lock is None:
-            lock = threading.RLock()
-            _PROCESS_LOCKS[key] = lock
-        return lock
-
-
-def _acquire_os_file_lock(lock_path: Path, timeout_s: float = 30.0) -> int:
-    if is_reparse_point(lock_path):
-        raise ValueError("Catalog lock file cannot be a symlink or reparse point")
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(os.fspath(lock_path), flags, 0o600)
-    try:
-        if os.name == "nt":
-            import msvcrt
-
-            if os.fstat(fd).st_size == 0:
-                os.write(fd, b"\0")
-            deadline = time.monotonic() + timeout_s
-            while True:
-                os.lseek(fd, 0, os.SEEK_SET)
-                try:
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(f"Timed out waiting for catalog lock: {lock_path}")
-                    time.sleep(0.02)
-        else:
-            import fcntl
-
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
-
-
-def _release_os_file_lock(fd: int) -> None:
-    try:
-        if os.name == "nt":
-            import msvcrt
-
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
-
-
-@contextmanager
-def _catalog_lock(root: Path, *, create: bool = False) -> Iterator[Path]:
-    """Serialize catalog operations across both threads/instances and OS processes."""
-    resolved_root = _check_safe_dir(root, create=create)
-    lock_key = str(resolved_root).casefold() if os.name == "nt" else str(resolved_root)
-    proc_lock = _get_process_lock(lock_key)
-    depths: dict[str, int] = getattr(_THREAD_LOCK_DEPTH, "depths", None)
-    if depths is None:
-        depths = {}
-        _THREAD_LOCK_DEPTH.depths = depths
-
-    with proc_lock:
-        depth = depths.get(lock_key, 0)
-        depths[lock_key] = depth + 1
-        os_fd: int | None = None
-        try:
-            if depth == 0 and resolved_root.exists():
-                os_fd = _acquire_os_file_lock(resolved_root / LOCK_FILENAME)
-            yield resolved_root
-        finally:
-            try:
-                if os_fd is not None:
-                    _release_os_file_lock(os_fd)
-            finally:
-                new_depth = depths.get(lock_key, 1) - 1
-                if new_depth <= 0:
-                    depths.pop(lock_key, None)
-                else:
-                    depths[lock_key] = new_depth
 
 
 def _same_file_safe(a: Path, b: Path) -> bool:
@@ -288,30 +165,65 @@ def _rollback_snapshots(snapshots: list[tuple[Path, bytes | None]], original_exc
         ) from original_exc
 
 
-class CatalogStore:
-    """Process-safe, symlink-guarded independent PVsyst component library."""
+def _referenced_relpaths(index_data: dict[str, Any]) -> set[str]:
+    refs: set[str] = set()
+    for entry in index_data.get("components", {}).values():
+        for rk in ("native_relpath", "provenance_relpath", "bess_spec_relpath"):
+            val = entry.get(rk)
+            if isinstance(val, str):
+                refs.add(val.casefold())
+    return refs
 
-    def __init__(self, root: Path | str | None = None) -> None:
+
+def _verify_bess_sidecar_pairing(cid: str, entry: dict[str, Any], native_name: str, parsed_bess: dict[str, Any]) -> None:
+    if parsed_bess.get("component_id") != cid:
+        raise ValueError(
+            f"Catalog BESS sidecar component_id mismatch for {cid}: got {parsed_bess.get('component_id')!r}"
+        )
+    if parsed_bess.get("btr_file_name") != native_name:
+        raise ValueError(
+            f"Catalog BESS sidecar btr_file_name mismatch for {cid}: expected {native_name!r}, got {parsed_bess.get('btr_file_name')!r}"
+        )
+    for k in ("manufacturer", "model"):
+        if parsed_bess.get(k) != entry.get(k):
+            raise ValueError(f"Catalog BESS sidecar {k} mismatch for {cid}")
+    idx_vnom = (entry.get("specs") or {}).get("nominal_voltage_v")
+    if idx_vnom is not None:
+        side_vnom = parsed_bess.get("nominal_voltage_v")
+        if not isinstance(side_vnom, (int, float)) or isinstance(side_vnom, bool) or abs(float(side_vnom) - float(idx_vnom)) > 1e-6:
+            raise ValueError(f"Catalog BESS sidecar nominal_voltage_v mismatch for {cid}")
+
+
+class CatalogStore:
+    """Process-safe, handle-guarded, crash-recoverable independent PVsyst component library."""
+
+    def __init__(self, root: Path | str | None = None, *, allowed_root: Path | None = None) -> None:
         self.root = Path(root) if root is not None else default_catalog_dir()
+        self.allowed_root = Path(allowed_root) if allowed_root is not None else None
+        if self.allowed_root is not None:
+            assert_no_reparse_ancestors(self.root, label="Catalog root")
+            assert_within_allowed_root(self.root.resolve(), self.allowed_root)
 
     def _index_path_in(self, root_dir: Path) -> Path:
         idx = root_dir / INDEX_FILENAME
         if is_reparse_point(idx):
             raise ValueError("catalog_index.json cannot be a symlink or reparse point")
+        if idx.exists() and not idx.is_file():
+            raise ValueError("catalog_index.json exists and is not a regular file")
         return idx
 
     def _load_index_unlocked(self, root_dir: Path) -> dict[str, Any]:
         idx = self._index_path_in(root_dir)
         if not idx.exists():
             return {"schema_version": INDEX_SCHEMA_VERSION, "components": {}}
-        raw = _read_regular_file_bytes(idx)
+        raw = read_regular_file_anchored(idx, root_dir)
         data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict) or not isinstance(data.get("components"), dict):
             raise ValueError("Corrupted catalog_index.json")
         return data
 
     def load_index(self) -> dict[str, Any]:
-        with _catalog_lock(self.root, create=False) as root_dir:
+        with catalog_read_lock(self.root, allowed_root=self.allowed_root) as root_dir:
             return self._load_index_unlocked(root_dir)
 
     def _save_index_unlocked(self, root_dir: Path, index_data: dict[str, Any]) -> Path:
@@ -329,7 +241,7 @@ class CatalogStore:
         has_bess_spec: bool = False,
         overwrite: bool = False,
     ) -> dict[str, Any]:
-        """Validate target catalog paths and ownership/collision rules without mutating disk."""
+        """Validate target catalog paths, folder types, and ownership/collision rules without mutating disk."""
         cid = validate_component_id(component_id)
         ctype = _normalize_ctype(component_type)
         subdir, ext = CATALOG_SUBDIRS[ctype]
@@ -337,7 +249,7 @@ class CatalogStore:
         safe_prov = safe_filename(f"{cid}.provenance.json", ".json")
         safe_bess = safe_filename(f"{cid}.bess.json", ".json") if has_bess_spec else None
 
-        with _catalog_lock(self.root, create=False) as root_dir:
+        with catalog_read_lock(self.root, allowed_root=self.allowed_root) as root_dir:
             index_data = self._load_index_unlocked(root_dir)
             existing_id_match = next(
                 (k for k in index_data["components"] if k.casefold() == cid.casefold()),
@@ -374,6 +286,7 @@ class CatalogStore:
         safe_bess: str | None,
         overwrite: bool,
     ) -> None:
+        self._index_path_in(root_dir)
         target_rels = {
             f"{subdir}/{safe_native}".casefold(): f"{subdir}/{safe_native}",
             f"{PROVENANCE_DIR}/{safe_prov}".casefold(): f"{PROVENANCE_DIR}/{safe_prov}",
@@ -381,7 +294,6 @@ class CatalogStore:
         if safe_bess is not None:
             target_rels[f"{BESS_SPEC_DIR}/{safe_bess}".casefold()] = f"{BESS_SPEC_DIR}/{safe_bess}"
 
-        # Always enforce artifact ownership against OTHER catalog entries, even when overwrite=True.
         for other_id, other_entry in index_data["components"].items():
             if other_id == existing_id_match:
                 continue
@@ -413,6 +325,8 @@ class CatalogStore:
                 continue
             if is_reparse_point(folder):
                 raise ValueError(f"Catalog folder {folder_name!r} cannot be a symlink or reparse point")
+            if not folder.is_dir():
+                raise ValueError(f"Catalog folder {folder_name!r} exists and is not a directory")
             collision = _casefold_collision(folder, fname)
             if collision is not None:
                 if is_reparse_point(collision):
@@ -437,7 +351,7 @@ class CatalogStore:
         bess_spec: dict[str, Any] | None = None,
         overwrite: bool = False,
     ) -> dict[str, str]:
-        """Atomically persist native file, optional BESS spec, provenance, and index entry."""
+        """Journal-backed atomic persistence of native file, optional BESS spec, provenance, and index."""
         cid = validate_component_id(component_id)
         ctype = _normalize_ctype(component_type)
         subdir, ext = CATALOG_SUBDIRS[ctype]
@@ -445,7 +359,7 @@ class CatalogStore:
         safe_prov = safe_filename(f"{cid}.provenance.json", ".json")
         safe_bess = safe_filename(f"{cid}.bess.json", ".json") if bess_spec is not None else None
 
-        with _catalog_lock(self.root, create=True) as root_dir:
+        with catalog_write_lock(self.root, create=True, allowed_root=self.allowed_root) as root_dir:
             index_data = self._load_index_unlocked(root_dir)
             existing_id_match = next(
                 (k for k in index_data["components"] if k.casefold() == cid.casefold()),
@@ -463,9 +377,9 @@ class CatalogStore:
                 overwrite=overwrite,
             )
 
-            native_dir = _check_safe_dir(root_dir, subdir, create=True)
-            prov_dir = _check_safe_dir(root_dir, PROVENANCE_DIR, create=True)
-            bess_dir = _check_safe_dir(root_dir, BESS_SPEC_DIR, create=True) if safe_bess else None
+            native_dir = _check_safe_subdir(root_dir, subdir, create=True)
+            prov_dir = _check_safe_subdir(root_dir, PROVENANCE_DIR, create=True)
+            bess_dir = _check_safe_subdir(root_dir, BESS_SPEC_DIR, create=True) if safe_bess else None
 
             native_path = native_dir / safe_native
             prov_path = prov_dir / safe_prov
@@ -475,8 +389,33 @@ class CatalogStore:
                 if p is not None and is_reparse_point(p):
                     raise ValueError(f"Target catalog file cannot be a symlink or reparse point: {p.name}")
 
-            # Collect any prior artifact paths owned by existing_id_match that will be superseded by a rename.
-            superseded: list[tuple[Path, Path | None]] = []
+            prov_bytes = (json.dumps(provenance_record, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+            bess_bytes = (
+                (json.dumps(bess_spec, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+                if (bess_path is not None and bess_spec is not None)
+                else None
+            )
+
+            entry_copy = dict(index_entry)
+            entry_copy["sha256"] = hashlib.sha256(native_bytes).hexdigest()
+            entry_copy["provenance_sha256"] = hashlib.sha256(prov_bytes).hexdigest()
+            entry_copy["native_relpath"] = f"{subdir}/{safe_native}"
+            entry_copy["provenance_relpath"] = f"{PROVENANCE_DIR}/{safe_prov}"
+            if bess_bytes is not None and safe_bess is not None:
+                entry_copy["bess_spec_relpath"] = f"{BESS_SPEC_DIR}/{safe_bess}"
+                entry_copy["bess_spec_sha256"] = hashlib.sha256(bess_bytes).hexdigest()
+            else:
+                entry_copy.pop("bess_spec_relpath", None)
+                entry_copy.pop("bess_spec_sha256", None)
+
+            new_index_data = {**index_data, "components": dict(index_data["components"])}
+            if existing_id_match and existing_id_match != cid:
+                del new_index_data["components"][existing_id_match]
+            new_index_data["components"][cid] = entry_copy
+
+            # Compute superseded old artifacts ONLY if no entry in the new index still references them.
+            still_referenced = _referenced_relpaths(new_index_data)
+            superseded: list[tuple[str, Path, Path | None]] = []
             if existing_id_match is not None:
                 old_entry = index_data["components"][existing_id_match]
                 old_ctype = old_entry.get("component_type", ctype)
@@ -487,52 +426,56 @@ class CatalogStore:
                     ("bess_spec_relpath", BESS_SPEC_DIR, ".json", bess_path),
                 ):
                     old_rel = old_entry.get(rel_key)
-                    if isinstance(old_rel, str):
+                    if isinstance(old_rel, str) and old_rel.casefold() not in still_referenced:
                         try:
-                            old_p = _safe_catalog_child(root_dir, exp_sub, old_rel, exp_ext)
+                            old_p, _ = _safe_catalog_child(root_dir, exp_sub, old_rel, exp_ext)
                         except ValueError:
                             continue
                         if old_p != new_p:
-                            superseded.append((old_p, new_p))
+                            superseded.append((old_rel, old_p, new_p))
+
+            target_rels = [f"{subdir}/{safe_native}", f"{PROVENANCE_DIR}/{safe_prov}"]
+            if safe_bess is not None:
+                target_rels.append(f"{BESS_SPEC_DIR}/{safe_bess}")
+            target_rels.append(INDEX_FILENAME)
 
             snapshots: list[tuple[Path, bytes | None]] = []
             for p in (native_path, prov_path, bess_path):
                 if p is not None:
-                    snapshots.append((p, _read_regular_file_bytes(p) if p.exists() else None))
+                    snapshots.append((p, read_regular_file_anchored(p, p.parent) if p.exists() else None))
             idx_path = self._index_path_in(root_dir)
-            snapshots.append((idx_path, _read_regular_file_bytes(idx_path) if idx_path.exists() else None))
+            snapshots.append((idx_path, read_regular_file_anchored(idx_path, root_dir) if idx_path.exists() else None))
+
+            # Durable write-ahead journal on disk before mutating any live file.
+            backups = stage_journal_backups(root_dir, target_rels)
+            superseded_rels = [rel for rel, _, _ in superseded]
+            write_journal(root_dir, phase="writing", backups=backups, superseded=superseded_rels)
 
             try:
                 atomic_replace(native_path, native_bytes)
-                prov_bytes = (json.dumps(provenance_record, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
                 atomic_replace(prov_path, prov_bytes)
-                if bess_path is not None and bess_spec is not None:
-                    bess_bytes = (json.dumps(bess_spec, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+                if bess_path is not None and bess_bytes is not None:
                     atomic_replace(bess_path, bess_bytes)
-
-                entry_copy = dict(index_entry)
-                entry_copy["sha256"] = hashlib.sha256(native_bytes).hexdigest()
-                entry_copy["native_relpath"] = f"{subdir}/{safe_native}"
-                entry_copy["provenance_relpath"] = f"{PROVENANCE_DIR}/{safe_prov}"
-                if bess_path is not None and safe_bess is not None:
-                    entry_copy["bess_spec_relpath"] = f"{BESS_SPEC_DIR}/{safe_bess}"
-                else:
-                    entry_copy.pop("bess_spec_relpath", None)
-                if existing_id_match and existing_id_match != cid:
-                    del index_data["components"][existing_id_match]
-                index_data["components"][cid] = entry_copy
-                self._save_index_unlocked(root_dir, index_data)
+                self._save_index_unlocked(root_dir, new_index_data)
             except BaseException as exc:
                 _rollback_snapshots(snapshots, exc)
+                clear_journal(root_dir)
                 raise
 
-            # Clean up superseded renamed artifacts only after the index commit succeeded.
-            for old_p, new_p in superseded:
+            # Index commit succeeded: advance journal to committed before cleanup.
+            write_journal(root_dir, phase="committed", backups={}, superseded=superseded_rels)
+            cleanup_errors: list[str] = []
+            for rel, old_p, new_p in superseded:
                 if old_p.exists() and (new_p is None or not _same_file_safe(old_p, new_p)):
                     try:
-                        old_p.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                        old_p.unlink()
+                    except OSError as exc:
+                        cleanup_errors.append(f"{rel}: {exc}")
+            if cleanup_errors:
+                raise RuntimeError(
+                    f"Committed {cid!r}, but failed to remove superseded catalog artifact(s): {'; '.join(cleanup_errors)}"
+                )
+            clear_journal(root_dir)
 
             out = {
                 "native_file": str(native_path),
@@ -544,7 +487,7 @@ class CatalogStore:
             return out
 
     def get(self, component_id: str) -> dict[str, Any]:
-        with _catalog_lock(self.root, create=False) as root_dir:
+        with catalog_read_lock(self.root, allowed_root=self.allowed_root) as root_dir:
             index_data = self._load_index_unlocked(root_dir)
             entry = index_data["components"].get(component_id)
             if entry is None:
@@ -553,14 +496,14 @@ class CatalogStore:
             subdir, ext = CATALOG_SUBDIRS[ctype]
             _safe_catalog_child(root_dir, subdir, entry.get("native_relpath"), ext)
 
-            prov_path = _safe_catalog_child(root_dir, PROVENANCE_DIR, entry.get("provenance_relpath"), ".json")
-            prov = json.loads(_read_regular_file_bytes(prov_path).decode("utf-8")) if prov_path.exists() else None
+            prov_path, prov_dir = _safe_catalog_child(root_dir, PROVENANCE_DIR, entry.get("provenance_relpath"), ".json")
+            prov = json.loads(read_regular_file_anchored(prov_path, prov_dir).decode("utf-8")) if prov_path.exists() else None
 
             bess = None
             if entry.get("bess_spec_relpath") is not None:
-                bp = _safe_catalog_child(root_dir, BESS_SPEC_DIR, entry["bess_spec_relpath"], ".json")
+                bp, b_dir = _safe_catalog_child(root_dir, BESS_SPEC_DIR, entry["bess_spec_relpath"], ".json")
                 if bp.exists():
-                    bess = json.loads(_read_regular_file_bytes(bp).decode("utf-8"))
+                    bess = json.loads(read_regular_file_anchored(bp, b_dir).decode("utf-8"))
             return {"component_id": component_id, "entry": entry, "provenance": prov, "bess_spec": bess}
 
     def search(
@@ -595,7 +538,7 @@ class CatalogStore:
                 hay = f"{cid} {entry.get('manufacturer', '')} {entry.get('model', '')} {entry.get('native_filename', '')}".casefold()
                 if q not in hay:
                     continue
-            if verified_only and not entry.get("native_verified", False):
+            if verified_only and not (entry.get("native_verified") is True and entry.get("native_cli_loaded") is True):
                 continue
             specs = entry.get("specs", {})
             p_kw = specs.get("pnom_ac_kw") or specs.get("rated_power_kw") or (
@@ -626,7 +569,8 @@ class CatalogStore:
                     continue
             if min_system_voltage_v is not None:
                 if entry_type == "PAN":
-                    vmax = specs.get("vmax_iec_v")
+                    v_cands = [float(v) for v in (specs.get("vmax_iec_v"), specs.get("vmax_ul_v")) if v is not None]
+                    vmax = max(v_cands) if v_cands else None
                 elif entry_type == "OND":
                     vmax = specs.get("vabs_max_v")
                 else:
@@ -648,7 +592,7 @@ class CatalogStore:
         overwrite: bool = False,
         include_bess_specs: bool = False,
     ) -> dict[str, Any]:
-        """Copy catalog .PAN/.OND/.BTR files (and optional BESS specs) into a PVsyst workspace."""
+        """Copy catalog .PAN/.OND/.BTR files (and verified BESS specs) into a PVsyst workspace."""
         ws = Path(workspace)
         assert_no_reparse_ancestors(ws, label="Workspace")
         if not ws.is_dir():
@@ -659,7 +603,7 @@ class CatalogStore:
             raise ValueError("Workspace ComposPV directory cannot be a symlink or reparse point")
         compos.mkdir(parents=True, exist_ok=True)
 
-        with _catalog_lock(self.root, create=False) as root_dir:
+        with catalog_read_lock(self.root, allowed_root=self.allowed_root) as root_dir, workspace_sync_lock(ws_resolved):
             index_data = self._load_index_unlocked(root_dir)
             all_items = index_data["components"]
             if component_ids is not None:
@@ -676,10 +620,10 @@ class CatalogStore:
             for cid, entry in selected:
                 ctype = _normalize_ctype(entry.get("component_type", ""))
                 subdir, ext = CATALOG_SUBDIRS[ctype]
-                src = _safe_catalog_child(root_dir, subdir, entry.get("native_relpath"), ext)
+                src, src_dir = _safe_catalog_child(root_dir, subdir, entry.get("native_relpath"), ext)
                 if not src.exists():
                     raise FileNotFoundError(f"Catalog native file missing for {cid}: {entry.get('native_relpath')}")
-                native_bytes = _read_regular_file_bytes(src)
+                native_bytes = read_regular_file_anchored(src, src_dir)
                 expected_sha = entry.get("sha256")
                 if not isinstance(expected_sha, str) or hashlib.sha256(native_bytes).hexdigest() != expected_sha:
                     raise ValueError(f"Catalog integrity check failed for {cid}: native file SHA-256 mismatch")
@@ -690,16 +634,19 @@ class CatalogStore:
                     b_rel = entry.get("bess_spec_relpath")
                     if not b_rel:
                         raise FileNotFoundError(f"Catalog BESS spec path missing in index for {cid}")
-                    b_src = _safe_catalog_child(root_dir, BESS_SPEC_DIR, b_rel, ".json")
+                    b_src, b_src_dir = _safe_catalog_child(root_dir, BESS_SPEC_DIR, b_rel, ".json")
                     if not b_src.exists():
                         raise FileNotFoundError(f"Catalog BESS spec file missing for {cid}: {b_rel}")
-                    bess_bytes = _read_regular_file_bytes(b_src)
+                    bess_bytes = read_regular_file_anchored(b_src, b_src_dir)
+                    expected_bsha = entry.get("bess_spec_sha256")
+                    if isinstance(expected_bsha, str) and hashlib.sha256(bess_bytes).hexdigest() != expected_bsha:
+                        raise ValueError(f"Catalog integrity check failed for {cid}: BESS spec SHA-256 mismatch")
                     parsed_bess = json.loads(bess_bytes.decode("utf-8"))
                     if not isinstance(parsed_bess, dict):
                         raise ValueError(f"Corrupted BESS spec JSON for {cid}")
+                    _verify_bess_sidecar_pairing(cid, entry, src.name, parsed_bess)
                     b_fname = safe_filename(b_src.name, ".json")
 
-                # Preflight BOTH target directories and files before writing anything.
                 dest_dir = compos / subdir
                 if is_reparse_point(dest_dir):
                     raise ValueError(f"Workspace ComposPV/{subdir} cannot be a symlink or reparse point")
@@ -737,11 +684,35 @@ class CatalogStore:
                     skipped_existing.append(skip_rec)
                     continue
 
+                if not overwrite:
+                    # Atomic non-overwriting publication (`publish_new`) eliminates TOCTOU races.
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    created_native = False
+                    try:
+                        publish_new(dest, native_bytes)
+                        created_native = True
+                        record = {"component_id": cid, "component_type": ctype, "destination": str(dest)}
+                        if b_dir is not None and b_dest is not None and bess_bytes is not None:
+                            b_dir.mkdir(parents=True, exist_ok=True)
+                            publish_new(b_dest, bess_bytes)
+                            record["bess_spec_destination"] = str(b_dest)
+                    except FileExistsError:
+                        if created_native:
+                            dest.unlink(missing_ok=True)
+                        skipped_existing.append({"component_id": cid, "destination": str(dest)})
+                        continue
+                    except BaseException as exc:
+                        if created_native:
+                            _rollback_snapshots([(dest, None)], exc)
+                        raise
+                    copied.append(record)
+                    continue
+
                 snapshots: list[tuple[Path, bytes | None]] = [
-                    (dest, _read_regular_file_bytes(dest) if dest.exists() else None)
+                    (dest, read_regular_file_anchored(dest, dest_dir) if dest.exists() else None)
                 ]
-                if b_dest is not None:
-                    snapshots.append((b_dest, _read_regular_file_bytes(b_dest) if b_dest.exists() else None))
+                if b_dest is not None and b_dir is not None:
+                    snapshots.append((b_dest, read_regular_file_anchored(b_dest, b_dir) if b_dest.exists() else None))
 
                 try:
                     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -755,13 +726,9 @@ class CatalogStore:
                     _rollback_snapshots(snapshots, exc)
                     raise
 
-                # On case-sensitive FS, remove differently-cased superseded collision after overwrite.
                 for coll, new_target in ((native_collision, dest), (bess_collision, b_dest)):
                     if coll is not None and new_target is not None and coll.exists() and not _same_file_safe(coll, new_target):
-                        try:
-                            coll.unlink(missing_ok=True)
-                        except OSError:
-                            pass
+                        coll.unlink()
 
                 copied.append(record)
 

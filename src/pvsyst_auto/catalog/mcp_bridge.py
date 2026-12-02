@@ -28,6 +28,23 @@ _LEGACY_3V_UNITS: dict[str, tuple[str, ...]] = {
 }
 
 
+def _approved_mcp_catalog_root(workspace: Path) -> Path:
+    env_root = os.environ.get("PVSYST_CATALOG_DIR", "").strip()
+    if env_root:
+        raw_approved = Path(env_root).expanduser()
+        assert_no_reparse_ancestors(raw_approved, label="PVSYST_CATALOG_DIR")
+        return raw_approved.resolve()
+    assert_no_reparse_ancestors(workspace, label="Workspace")
+    ws_resolved = workspace.resolve(strict=True)
+    ud = ws_resolved / "UserData"
+    if is_reparse_point(ud):
+        raise ValueError("Workspace UserData directory cannot be a symlink or reparse point")
+    approved_root = ud / "ComponentCatalog"
+    if is_reparse_point(approved_root):
+        raise ValueError("Workspace ComponentCatalog directory cannot be a symlink or reparse point")
+    return approved_root.resolve()
+
+
 def resolve_mcp_catalog_dir(workspace: Path, catalog_dir: str | None) -> Path:
     """Resolve an MCP catalog selector strictly inside the server-approved catalog root.
 
@@ -35,21 +52,7 @@ def resolve_mcp_catalog_dir(workspace: Path, catalog_dir: str | None) -> Path:
     otherwise `<workspace>/UserData/ComponentCatalog`. Caller-supplied paths may select
     either the approved root itself or a safe relative/contained subdirectory under it.
     """
-    env_root = os.environ.get("PVSYST_CATALOG_DIR", "").strip()
-    if env_root:
-        raw_approved = Path(env_root).expanduser()
-        assert_no_reparse_ancestors(raw_approved, label="PVSYST_CATALOG_DIR")
-        approved_root = raw_approved.resolve()
-    else:
-        assert_no_reparse_ancestors(workspace, label="Workspace")
-        ws_resolved = workspace.resolve(strict=True)
-        ud = ws_resolved / "UserData"
-        if is_reparse_point(ud):
-            raise ValueError("Workspace UserData directory cannot be a symlink or reparse point")
-        approved_root = ud / "ComponentCatalog"
-        if is_reparse_point(approved_root):
-            raise ValueError("Workspace ComponentCatalog directory cannot be a symlink or reparse point")
-        approved_root = approved_root.resolve()
+    approved_root = _approved_mcp_catalog_root(workspace)
 
     if catalog_dir is None:
         return approved_root
@@ -109,8 +112,15 @@ def list_mcp_catalog_components(
         ("max_power_w", max_power_w),
         ("min_system_voltage_v", min_system_voltage_v),
     ):
-        if fval is not None and (isinstance(fval, bool) or not isinstance(fval, (int, float)) or not math.isfinite(fval) or fval < 0):
-            raise ValueError(f"{fname} must be a non-negative finite number")
+        if fval is not None:
+            if isinstance(fval, bool) or not isinstance(fval, (int, float)):
+                raise ValueError(f"{fname} must be a non-negative finite number")
+            try:
+                fv = float(fval)
+            except OverflowError as exc:
+                raise ValueError(f"{fname} must be a non-negative finite number") from exc
+            if not math.isfinite(fv) or fv < 0:
+                raise ValueError(f"{fname} must be a non-negative finite number")
     if min_power_w is not None and max_power_w is not None and min_power_w > max_power_w:
         raise ValueError("min_power_w must be <= max_power_w")
     if bifacial is not None and type(bifacial) is not bool:
@@ -118,8 +128,9 @@ def list_mcp_catalog_components(
     if min_mppt is not None and (type(min_mppt) is not int or min_mppt < 1):
         raise ValueError("min_mppt must be a positive integer")
 
+    approved_root = _approved_mcp_catalog_root(workspace)
     resolved_dir = resolve_mcp_catalog_dir(workspace, catalog_dir)
-    rows = CatalogStore(resolved_dir).search(
+    rows = CatalogStore(resolved_dir, allowed_root=approved_root).search(
         component_type=raw_type,
         manufacturer=manufacturer,
         query=query,
@@ -238,8 +249,10 @@ def _build_unified_strict_component(
     if result["issues"]:
         return result
 
+    approved_root: Path | None = None
     resolved_cat_dir: Path | None = None
     if catalog_dir is not None:
+        approved_root = _approved_mcp_catalog_root(store.workspace)
         resolved_cat_dir = resolve_mcp_catalog_dir(store.workspace, catalog_dir)
 
     field_specs = _strict_binder_field_specs(component_type)
@@ -254,13 +267,14 @@ def _build_unified_strict_component(
         result["allowed_fields"] = {k: list(v[0]) for k, v in sorted(field_specs.items())}
         return result
 
-    # Build catalog audit request ONCE from the verified bound declarations.
+    # Build catalog audit request ONCE from the verified bound declarations (using normalized binder units).
+    norm_units_by_field = {rec["field"]: rec["unit"] for rec in binding["provenance"] if "field" in rec and "unit" in rec}
     raw_fields: dict[str, Any] = {}
     raw_units: dict[str, str] = {}
     for decl in declarations:
         fk = decl["field"]
         raw_fields[fk] = decl["value"]
-        raw_units[fk] = decl["unit"]
+        raw_units[fk] = norm_units_by_field.get(fk, decl["unit"])
     if component_type == "BTR":
         raw_fields.setdefault("chemistry", chemistry)
     if catalog_attributes:
@@ -318,7 +332,7 @@ def _build_unified_strict_component(
                 raise FileExistsError("Choose new component and source-record names; already exists: " + path.name)
 
         # Preflight catalog collisions BEFORE committing workspace.
-        cat_store = CatalogStore(resolved_cat_dir) if resolved_cat_dir is not None else None
+        cat_store = CatalogStore(resolved_cat_dir, allowed_root=approved_root) if resolved_cat_dir is not None else None
         if cat_store is not None:
             cat_store.preflight_save(
                 component_id=cand["component_id"],

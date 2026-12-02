@@ -205,17 +205,25 @@ def _build_ond_curve_points(*, pnom_w: float, p_seuil: float, effic_max_pct: flo
     )
     p0 = int(round(p_seuil))
     points: list[tuple[int, int]] = [(p0, 0)]
-    p_in_max = max(p0 + len(fracs_and_etas), int(round(pnom_w / fracs_and_etas[-1][1])))
-    use_shifted = p_in_max * fracs_and_etas[0][0] <= p0 + 1
+    base_p_in_max = max(p0 + len(fracs_and_etas), int(round(pnom_w / fracs_and_etas[-1][1])))
+    use_shifted = base_p_in_max * fracs_and_etas[0][0] <= p0 + 1
+    p_in_max = (
+        max(p0 + len(fracs_and_etas), int(math.ceil(p0 + pnom_w / fracs_and_etas[-1][1])))
+        if use_shifted
+        else base_p_in_max
+    )
     span = max(len(fracs_and_etas), p_in_max - p0)
     for frac, eta in fracs_and_etas:
         raw_in = int(round(p0 + span * frac)) if use_shifted else int(round(p_in_max * frac))
         p_in = max(points[-1][0] + 1, raw_in)
         net_cap = max(1, int(math.floor((p_in - p0) * eta_max + 1e-9)))
         eff_cap = min(p_in, int(math.floor(p_in * eta_max + 1e-9)))
-        target_out = min(eff_cap, int(round(p_in * eta)))
-        if use_shifted or p_in < p0 * 5:
-            target_out = min(target_out, net_cap)
+        if use_shifted:
+            target_out = min(eff_cap, net_cap, int(round((p_in - p0) * eta)))
+        else:
+            target_out = min(eff_cap, int(round(p_in * eta)))
+            if p_in < p0 * 5:
+                target_out = min(target_out, net_cap)
         points.append((p_in, max(points[-1][1] + 1, min(eff_cap, target_out))))
     return points
 
@@ -323,13 +331,13 @@ def synthesize_ond_from_datasheet(
                         raise ValueError(f"{tag}[{p_i}] p_out ({pout}) cannot exceed p_in ({pin})")
                     if pin > 0 and (pout / pin) * 100.0 > emax_tri[idx_v] + 0.05:
                         raise ValueError(f"{tag}[{p_i}] efficiency exceeds declared EfficMaxV[{idx_v}] ({emax_tri[idx_v]}%)")
+                    if pin + 1e-6 < p_seuil and pout > 0:
+                        raise ValueError(f"{tag}[{p_i}] positive output ({pout} W) below PSeuil ({p_seuil} W)")
                     if parsed_pts:
                         if pin <= parsed_pts[-1][0]:
                             raise ValueError(f"{tag}[{p_i}] p_in must be strictly increasing")
                         if pout < parsed_pts[-1][1]:
                             raise ValueError(f"{tag}[{p_i}] p_out must be non-decreasing")
-                    elif pin + 1e-6 < p_seuil and pout > 0:
-                        raise ValueError(f"{tag}[0] positive output below PSeuil ({p_seuil} W)")
                     parsed_pts.append((pin, pout))
                 v_curves[tag] = parsed_pts
             else:
@@ -449,6 +457,14 @@ def synthesize_btr_from_datasheet(
     cycle_curve = [(10.0, round(cyc_80 * 4.5, 0)), (20.0, round(cyc_80 * 2.8, 0)), (50.0, round(cyc_80 * 1.5, 0)),
                    (80.0, float(cyc_80)), (90.0, round(cyc_80 * 0.82, 0)), (100.0, round(cyc_80 * 0.65, 0))]
 
+    def _fmt_amp(val: float) -> str:
+        r2 = round(val, 2)
+        if abs(val - r2) < 1e-9:
+            return f"{r2:.2f}"
+        return f"{round(val, 4):.4f}".rstrip("0").rstrip(".")
+
+    i_ch_str = _fmt_amp(i_max_ch)
+    i_dis_str = _fmt_amp(i_max_dis)
     lines = [
         *_component_commercial_header("pvBattery", manufacturer=manufacturer, model=model, source_note=source_note,
                                       flags="$0000", width_m=width_m, height_m=height_m, depth_m=depth_m, weight_kg=weight_kg),
@@ -459,7 +475,7 @@ def synthesize_btr_from_datasheet(
         "  BattTempRef=25.0", "  BattCoeffTemp=-0.0005", f"  ResInterne={res_ohm:.5f}", f"  EfficI={eff_i:.4f}",
         "  SOCLD=0.10", "  DVDech=0.15", "  SOCLG=0.95",
         f"  VMax_Charge={chem['v_max_charge_cell']:.3f}", f"  VMinDischarge={chem['v_min_discharge_cell']:.3f}",
-        f"  IMaxCharge={i_max_ch:.2f}", f"  IMaxDischarge={i_max_dis:.2f}",
+        f"  IMaxCharge={i_ch_str}", f"  IMaxDischarge={i_dis_str}",
         "  TempMinCharge=0.0", "  TempMinDisch=-10.0", "  ActivE_ResInt=0.0", "  IAutoDech=0.001",
         f"  DureeVie20={life_yr:.1f}", f"  SOHEOL={soh_end:.2f}",
         *_emit_cubic_profile("CapaCourant", capa_curve, indent="  "),
@@ -471,5 +487,5 @@ def synthesize_btr_from_datasheet(
         "chemistry": chem_key, "batt_technol": chem["batt_technol"], "n_cells_s": eff_ns, "n_cells_p": n_cells_p,
         "nominal_voltage_v": round(eff_vnom, 2), "capacity_ah": round(cap_ah, 2), "energy_kwh": eff_energy_kwh,
         "internal_resistance_ohm": round(res_ohm, 5), "coulombic_efficiency": eff_i,
-        "max_charge_current_a": i_max_ch, "max_discharge_current_a": i_max_dis, "cycle_life_80dod": cyc_80,
+        "max_charge_current_a": float(i_ch_str), "max_discharge_current_a": float(i_dis_str), "cycle_life_80dod": cyc_80,
     }
