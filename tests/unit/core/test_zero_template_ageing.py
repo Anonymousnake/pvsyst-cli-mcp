@@ -307,7 +307,7 @@ class ZeroTemplateAgeingTests(unittest.TestCase):
         self.assertEqual(standalone["scenarios"][0]["financials"]["cashflow_schedule"][9]["energy_kwh"], 95000.0)
         self.assertEqual(standalone["scenarios"][0]["financials"]["cashflow_schedule"][24]["energy_kwh"], 87500.0)
 
-        tou_csv = _make_tou_sfi_csv(self.ws / "Results" / "tou_base.csv", days=10)
+        tou_csv = _make_tou_sfi_csv(self.ws / "Results" / "tou_base.csv", days=365)
         tou_cfg = {
             "mode": "tou", "import_tariff": 0.70, "feed_in_tariff": 0.35,
             "tou_schedule": [
@@ -339,7 +339,7 @@ class ZeroTemplateAgeingTests(unittest.TestCase):
                 evaluate_economics(workspace=self.ws, financial={"project_life_years": 25}, **bad_kw)
 
     def test_feasibility_study_ageing_years_dry_run_and_execute(self) -> None:
-        base_csv = _make_tou_sfi_csv(self.ws / "Results" / "fs_base.csv", days=36)
+        base_csv = _make_tou_sfi_csv(self.ws / "Results" / "fs_base.csv", days=365)
         from pvsyst_auto.project.synthesize import synthesize_project_and_variant
         synth = synthesize_project_and_variant(
             self.store, site_name="Geneva_MN90.SIT", met_name="Geneva_MN90_SYN.MET",

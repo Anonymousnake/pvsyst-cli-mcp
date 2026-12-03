@@ -25,13 +25,13 @@ GROUND_LAYOUT_KEYS = frozenset((
     "site_polygon", "exclusion_zones", "setback_m", "ground_clearance_m", "max_table_columns",
     "obstacles", "base_slope_deg", "terrain", "sub_orientations",
     "top_spacing_m", "dome_wiring",
-    "pvc_name", "pvc_subset", "pvc_orientation_tolerance_deg",
+    "pvc_name", "pvc_subset", "pvc_orientation_tolerance_deg", "pvc_coordinate_system",
     "dxf_name", "dxf_layers", "dxf_unit_scale",
     "electrical_shading",
 ))
 SUB_ORIENTATION_KEYS = frozenset((
     "label", "tilt", "azimuth", "target_dc_kw", "weight",
-    "pitch_m", "collector_width_m", "shed_count",
+    "pitch_m", "collector_width_m", "shed_count", "module_rows", "module_columns",
     "inactive_band_width_1_m", "inactive_band_width_2_m",
     "electrical_effect", "shading_factor", "cell_width_m", "base_slope_deg",
 ))
@@ -140,9 +140,12 @@ def validate_utility_spec(spec: dict, scope: str, issues: list[dict]) -> None:
     if sub_orientations is not None:
         if scope != "ground_sheds":
             bad("ground_layout.sub_orientations", "sub_orientations is only supported for scope='ground_sheds'")
-        elif mode != "unlimited" or layout.get("site_polygon") is not None or bool(layout.get("exclusion_zones")) or layout.get("obstacles") or layout.get("terrain") is not None:
+        elif layout.get("site_polygon") is not None or bool(layout.get("exclusion_zones")) or layout.get("terrain") is not None:
             bad("ground_layout.sub_orientations",
-                "sub_orientations requires scope='ground_sheds' with model_mode='unlimited' (no 3D scene/polygon/terrain)")
+                "sub_orientations cannot be combined with site_polygon, exclusion_zones, or terrain")
+        elif mode == "unlimited" and layout.get("obstacles"):
+            bad("ground_layout.sub_orientations",
+                "obstacles with sub_orientations requires ground_layout.model_mode='3d'")
         elif not isinstance(sub_orientations, list) or not 1 <= len(sub_orientations) <= 16:
             bad("ground_layout.sub_orientations", "Provide 1..16 sub_orientations entries")
         else:
@@ -162,10 +165,12 @@ def validate_utility_spec(spec: dict, scope: str, issues: list[dict]) -> None:
                     bad(f"{prefix}.azimuth", "Use finite PVsyst azimuth in -180..180 degrees, zero south and west positive")
                 has_tdc = item.get("target_dc_kw") is not None
                 has_w = item.get("weight") is not None
+                has_explicit_sub = spec.get("subarrays") is not None
                 if has_tdc and has_w:
                     bad(prefix, "Specify either target_dc_kw or weight, not both")
                 elif not has_tdc and not has_w:
-                    bad(prefix, "Specify either positive target_dc_kw or positive weight")
+                    if not has_explicit_sub:
+                        bad(prefix, "Specify either positive target_dc_kw or positive weight")
                 elif has_tdc:
                     share_modes.add("target_dc_kw")
                     if not _is_number(item["target_dc_kw"]) or item["target_dc_kw"] <= 0:
@@ -184,6 +189,10 @@ def validate_utility_spec(spec: dict, scope: str, issues: list[dict]) -> None:
                     bad(f"{prefix}.pitch_m", "pitch_m must exceed collector_width_m (GCR < 1.0)")
                 if item.get("shed_count") is not None and (not _is_int(item["shed_count"]) or not 1 <= item["shed_count"] <= 1000):
                     bad(f"{prefix}.shed_count", "shed_count must be an integer in 1..1000")
+                if item.get("module_rows") is not None and (not _is_int(item["module_rows"]) or not 1 <= item["module_rows"] <= 20):
+                    bad(f"{prefix}.module_rows", "module_rows must be an integer in 1..20")
+                if item.get("module_columns") is not None and (not _is_int(item["module_columns"]) or not 1 <= item["module_columns"] <= 500):
+                    bad(f"{prefix}.module_columns", "module_columns must be an integer in 1..500")
                 for key in ("inactive_band_width_1_m", "inactive_band_width_2_m"):
                     if item.get(key) is not None and (not _is_number(item[key]) or item[key] < 0):
                         bad(f"{prefix}.{key}", f"{key} must be a nonnegative finite number")
@@ -195,8 +204,8 @@ def validate_utility_spec(spec: dict, scope: str, issues: list[dict]) -> None:
                     bad(f"{prefix}.cell_width_m", "cell_width_m must be >= 0.01 m")
                 if item.get("base_slope_deg") is not None and (not _is_number(item["base_slope_deg"]) or not -45 <= item["base_slope_deg"] <= 45):
                     bad(f"{prefix}.base_slope_deg", "base_slope_deg must lie in -45..45 degrees")
-                elif item.get("base_slope_deg"):
-                    bad(f"{prefix}.base_slope_deg", "Nonzero base_slope_deg requires a 3D ground-sheds layout")
+                elif item.get("base_slope_deg") and mode != "3d":
+                    bad(f"{prefix}.base_slope_deg", "Nonzero base_slope_deg requires a 3D ground-sheds layout (model_mode='3d')")
             if len(share_modes) > 1:
                 bad("ground_layout.sub_orientations",
                     "Use either target_dc_kw on all sub_orientations or weight on all sub_orientations, not a mix")
@@ -400,46 +409,56 @@ def _apportion_sub_orientations(sub_orientations: list[dict], plan: dict) -> lis
     mppt_per_inv = int(plan["mppt_per_inverter"])
     total_strings = int(plan["string_count"])
     n_mod_serie = int(plan["series_modules"])
-    if total_inv < count:
-        raise ValueError(
-            f"Total inverter_count ({total_inv}) must be at least the number of sub_orientations ({count}) "
-            "so every orientation subarray owns at least 1 dedicated inverter"
-        )
-    if total_strings % (total_inv * mppt_per_inv) != 0:
-        raise ValueError(
-            f"Total string_count ({total_strings}) must be divisible by inverter_count * mppt_per_inverter "
-            f"({total_inv * mppt_per_inv}) to split cleanly across sub_orientations"
-        )
-    str_per_inv = total_strings // total_inv
+    total_mppt = total_inv * mppt_per_inv
     weights = [
         float(item["target_dc_kw"]) if item.get("target_dc_kw") is not None else float(item["weight"])
         for item in sub_orientations
     ]
     total_w = sum(weights)
-    ideals = [(w / total_w) * total_inv for w in weights]
-    alloc = [max(1, int(math.floor(q))) for q in ideals]
-    while sum(alloc) < total_inv:
-        best_i = max(range(count), key=lambda i: ideals[i] - alloc[i])
-        alloc[best_i] += 1
-    while sum(alloc) > total_inv:
-        candidates = [i for i in range(count) if alloc[i] > 1]
-        best_i = max(candidates, key=lambda i: alloc[i] - ideals[i])
-        alloc[best_i] -= 1
+    if total_inv >= count:
+        if total_strings % total_mppt != 0:
+            raise ValueError(
+                f"Total string_count ({total_strings}) must be divisible by inverter_count * mppt_per_inverter "
+                f"({total_mppt}) to split cleanly across sub_orientations"
+            )
+        str_per_inv = total_strings // total_inv
+        ideals = [(w / total_w) * total_inv for w in weights]
+        alloc = [max(1, int(math.floor(q))) for q in ideals]
+        while sum(alloc) < total_inv:
+            alloc[max(range(count), key=lambda i: ideals[i] - alloc[i])] += 1
+        while sum(alloc) > total_inv:
+            alloc[max((i for i in range(count) if alloc[i] > 1), key=lambda i: alloc[i] - ideals[i])] -= 1
+        split_specs = [(inv_k, inv_k * mppt_per_inv, inv_k * str_per_inv, -1) for inv_k in alloc]
+    elif mppt_per_inv >= count and total_strings % total_mppt == 0:
+        str_per_mppt = total_strings // total_mppt
+        ideals = [(w / total_w) * mppt_per_inv for w in weights]
+        per_inv_alloc = [max(1, int(math.floor(q))) for q in ideals]
+        while sum(per_inv_alloc) < mppt_per_inv:
+            per_inv_alloc[max(range(count), key=lambda i: ideals[i] - per_inv_alloc[i])] += 1
+        while sum(per_inv_alloc) > mppt_per_inv:
+            per_inv_alloc[max((i for i in range(count) if per_inv_alloc[i] > 1), key=lambda i: per_inv_alloc[i] - ideals[i])] -= 1
+        mppt_alloc = [m * total_inv for m in per_inv_alloc]
+        split_specs = [(total_inv, m_k, m_k * str_per_mppt, 0) for m_k in mppt_alloc]
+    else:
+        raise ValueError(
+            f"Total inverter_count ({total_inv}) and MPPTs ({total_mppt}) cannot split cleanly across {count} sub_orientations"
+        )
 
     resolved: list[dict] = []
-    for item, inv_k in zip(sub_orientations, alloc):
+    for item, (inv_k, mppt_k, str_k, ps_id) in zip(sub_orientations, split_specs):
         entry = {
             "tilt_deg": float(item["tilt"]),
             "azimuth_deg": float(item["azimuth"]),
             "n_mod_serie": n_mod_serie,
             "n_inverter": inv_k,
-            "n_inv_mppt": inv_k * mppt_per_inv,
-            "n_string_ch": inv_k * str_per_inv,
+            "n_inv_mppt": mppt_k,
+            "n_string_ch": str_k,
+            "power_sharing_inverter_id": ps_id,
         }
         if item.get("label") is not None:
             entry["label"] = item["label"]
         for opt_key in (
-            "pitch_m", "collector_width_m", "shed_count",
+            "pitch_m", "collector_width_m", "shed_count", "module_rows", "module_columns",
             "inactive_band_width_1_m", "inactive_band_width_2_m",
             "electrical_effect", "shading_factor", "cell_width_m", "base_slope_deg",
         ):

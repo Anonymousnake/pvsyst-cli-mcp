@@ -173,6 +173,12 @@ def build_server_instructions(active_tools: Collection[str] | None = None) -> st
         )
     if comp_parts:
         sections.append("Components: " + "; ".join(comp_parts) + ".")
+    sections.append(
+        "Proactive datasheet & spec lookup: When a user brief only names a brand/model or omits electrical/mechanical/tariff "
+        "details—or whenever a tool returns `defaulted_fields`, `missing_fields`, or `recommended_web_queries`—proactively "
+        "search the web for the official manufacturer datasheet (PDF/spec sheet) and local tariff/grid rules instead of relying "
+        "on silent defaults or asking the user to manually transcribe specs, then pass cited excerpts into `pvsyst_build_sourced_component`."
+    )
 
     if _has("pvsyst_resolve_location", "pvsyst_acquire_weather", "pvsyst_simulate_design"):
         sections.append(
@@ -492,7 +498,7 @@ def register_guidance(server, active_tools: Collection[str] | None = None) -> No
             return (
                 f"Run a complete C&I PV+BESS feasibility study for a {target_dc_kw} kWp plant at {location} (language={language}):\n"
                 "1. Inspect workspace readiness with `pvsyst_capabilities`, `pvsyst_license_info`, and resources `pvsyst://workspace/components` and `pvsyst://workspace/projects`.\n"
-                "2. Resolve location (`pvsyst_resolve_location`) and select or synthesize commercial PAN/OND/BTR components via `pvsyst_list_components` or zero-template `pvsyst_build_sourced_component`.\n"
+                "2. Resolve location (`pvsyst_resolve_location`) and select commercial PAN/OND/BTR components via `pvsyst_list_components`; if a named model is missing or specs are incomplete, proactively search the web for the official manufacturer datasheet (PDF/spec sheet) and synthesize cited files via zero-template `pvsyst_build_sourced_component` (re-check any `defaulted_fields` / `recommended_web_queries`).\n"
                 "3. Plan two-charge/two-discharge TOU windows with `pvsyst_plan_tou_storage_schedule`.\n"
                 "4. Run `pvsyst_run_feasibility_study(spec=..., dry_run=True)` to preview the full execution graph (weather, PV/BESS simulation, diagnostics, two-part demand + TOU economics, sensitivity tornado, optional BESS sizing sweep, and interactive Plotly HTML report), then execute with `dry_run=False, confirm=True`.\n"
                 "5. Present annual yield, PR, demand peak shaving savings, NPV, IRR, LCOE, payback, sensitivity drivers, and the generated HTML report path."

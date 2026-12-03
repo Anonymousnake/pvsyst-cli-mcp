@@ -164,6 +164,7 @@ class HorizonRequest(_StrictModel):
     latitude: StrictNum | None = None
     longitude: StrictNum | None = None
     timeout_seconds: StrictNum | None = None
+    on_error: Literal["fail", "warn_flat"] | None = None
 
     @model_validator(mode="after")
     def _validate_horizon(self):
@@ -229,7 +230,7 @@ class TerrainSpec(_StrictModel):
     max_base_slope_deg: Annotated[StrictNum, Field(ge=0.0, le=45.0)] = 20.0
     max_axis_tilt_deg: Annotated[StrictNum, Field(ge=0.0, le=30.0)] = 15.0
 class GroundSubOrientationSpec(_StrictModel):
-    """One slope/aspect orientation in a multi-orientation unlimited ground_sheds plant."""
+    """One slope/aspect orientation in a multi-orientation ground_sheds plant (2D unlimited or 3D)."""
     label: StrictStr | None = None
     tilt: StrictNum
     azimuth: StrictNum
@@ -238,12 +239,25 @@ class GroundSubOrientationSpec(_StrictModel):
     pitch_m: StrictNum | None = None
     collector_width_m: StrictNum | None = None
     shed_count: Annotated[StrictInt, Field(ge=1, le=1000)] | None = None
+    module_rows: Annotated[StrictInt, Field(ge=1, le=20)] | None = None
+    module_columns: Annotated[StrictInt, Field(ge=1, le=500)] | None = None
     inactive_band_width_1_m: StrictNum | None = None
     inactive_band_width_2_m: StrictNum | None = None
     electrical_effect: StrictBool | None = None
     shading_factor: StrictNum | None = None
     cell_width_m: StrictNum | None = None
     base_slope_deg: StrictNum | None = None
+
+
+class ExplicitSubarraySpec(_StrictModel):
+    """Explicit subarray electrical wiring (supports mixed/asymmetric string lengths on shared multi-MPPT inverters)."""
+    label: StrictStr | None = None
+    n_mod_serie: Annotated[StrictInt, Field(ge=1, le=200)]
+    n_string_ch: Annotated[StrictInt, Field(ge=1, le=100000)]
+    n_inv_mppt: Annotated[StrictInt, Field(ge=1, le=100000)]
+    n_inverter: Annotated[StrictInt, Field(ge=1, le=10000)] = 1
+    orientation_id: Annotated[StrictInt, Field(ge=1, le=16)] = 1
+    power_sharing_inverter_id: Annotated[StrictInt, Field(ge=-1, le=1000)] = -1
 class GroundLayoutRequest(_StrictModel):
     """Ground multi-row fixed sheds or horizontal N-S single-axis tracker geometry."""
     model_mode: Literal["unlimited", "3d"] | None = None
@@ -287,6 +301,7 @@ class GroundLayoutRequest(_StrictModel):
     pvc_name: StrictStr | None = None
     pvc_subset: Literal["fixed", "tracker"] | None = None
     pvc_orientation_tolerance_deg: StrictNum | None = None
+    pvc_coordinate_system: Literal["gis_enu", "pvsyst"] | None = None
     dxf_name: StrictStr | None = None
     dxf_layers: dict[StrictStr, StrictStr | list[StrictStr]] | None = None
     dxf_unit_scale: StrictNum | None = None
@@ -430,6 +445,7 @@ class SingleDesignRequest(_StrictModel):
     standalone: StandaloneDesignSpec | None = None
     p50_p90: P50P90Spec | None = None
     horizon: HorizonRequest | None = None
+    subarrays: Annotated[list[ExplicitSubarraySpec], Field(min_length=1, max_length=32)] | None = None
 class SourceTextRequest(_StrictModel):
     """One caller-declared source; its text is checked here and never returned."""
     kind: Literal["manufacturer", "site", "assumption"]

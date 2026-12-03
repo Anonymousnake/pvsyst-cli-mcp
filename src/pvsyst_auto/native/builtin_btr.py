@@ -1,0 +1,210 @@
+"""Verified PVsyst 8.1.7 embedded built-in .BTR catalog and battery bank power-limit preflight."""
+from __future__ import annotations
+
+import math
+import re
+from pathlib import Path
+from typing import Any
+
+_FIELD_RE = re.compile(r"^\s*([A-Za-z0-9_]+)\s*=\s*(.*?)\s*$")
+_CHARGE_MARGIN = 1.01
+_DISCHARGE_MARGIN = 1.00
+_POWER_TOL_KW = 0.05
+
+# Verified against PVsystCLI 8.1.7 embedded database.
+BUILTIN_BTR_CATALOG: dict[str, dict[str, Any]] = {
+    "Generic_LI_Module_180Ah.BTR": {
+        "name": "Generic_LI_Module_180Ah.BTR",
+        "manufacturer": "Generic",
+        "model": "Generic Li-ion Module 51.2V 180Ah (LFP)",
+        "batt_technol": "btLi_LFP",
+        "v_nom_cell": 3.2,
+        "n_cell_serie": 16,
+        "n_cell_parall": 1,
+        "n_block_serie": 1,
+        "n_block_parall": 1,
+        "v_nom_v": 51.2,
+        "cap_nom_ah": 180.0,
+        "energy_kwh": 9.216,
+        "i_max_charge_a": 87.0,
+        "i_max_discharge_a": 174.0,
+        "max_charge_kw_per_module": 4.50,
+        "max_discharge_kw_per_module": 8.90625,
+        "power_limit_verified": True,
+        "source": "PVsyst 8.1.7 embedded database (verified via PVsystCLI 16S1P: 72.0 kW chg / 142.5 kW dis)",
+    },
+    "Generic_Solar_12V160Ah.BTR": {
+        "name": "Generic_Solar_12V160Ah.BTR",
+        "manufacturer": "Generic",
+        "model": "Generic Lead-Acid Solar 12V 160Ah",
+        "batt_technol": "btLeadAcid",
+        "v_nom_cell": 2.0,
+        "n_cell_serie": 6,
+        "n_cell_parall": 1,
+        "n_block_serie": 1,
+        "n_block_parall": 1,
+        "v_nom_v": 12.0,
+        "cap_nom_ah": 160.0,
+        "energy_kwh": 1.92,
+        "i_max_charge_a": 32.0,
+        "i_max_discharge_a": 80.0,
+        "max_charge_kw_per_module": None,
+        "max_discharge_kw_per_module": None,
+        "power_limit_verified": False,
+        "source": "PVsyst 8.1.7 embedded database (referenced by _DEMO_StandAlone)",
+    },
+}
+
+_BUILTIN_BTR_BY_LOWER = {k.casefold(): v for k, v in BUILTIN_BTR_CATALOG.items()}
+
+
+def lookup_builtin_btr(filename: str) -> dict[str, Any] | None:
+    """Case-insensitive lookup in the verified PVsyst embedded .BTR catalog."""
+    if not isinstance(filename, str):
+        return None
+    entry = _BUILTIN_BTR_BY_LOWER.get(filename.strip().casefold())
+    return dict(entry) if entry is not None else None
+
+
+def list_builtin_btr_entries() -> list[dict[str, Any]]:
+    """Return all curated embedded built-in .BTR entries sorted by filename."""
+    return [dict(BUILTIN_BTR_CATALOG[k]) for k in sorted(BUILTIN_BTR_CATALOG, key=str.casefold)]
+
+
+def _parse_float(raw: str | None) -> float | None:
+    if raw is None:
+        return None
+    try:
+        val = float(raw.strip())
+        return val if math.isfinite(val) else None
+    except ValueError:
+        return None
+
+
+def parse_btr_electrical(text: str | bytes) -> dict[str, Any]:
+    """Parse key electrical specs and per-module AC power ceilings from UTF-8 .BTR text or bytes."""
+    if isinstance(text, (bytes, bytearray)):
+        text = bytes(text).decode("utf-8-sig", errors="replace")
+    fields: dict[str, str] = {}
+    for line in text.splitlines():
+        if m := _FIELD_RE.match(line):
+            fields.setdefault(m[1], m[2])
+    v_cell = _parse_float(fields.get("VNomCell"))
+    n_cs = _parse_float(fields.get("NCellSerie"))
+    n_cp = _parse_float(fields.get("NCellParall"))
+    n_bs = _parse_float(fields.get("NBlockSerie"))
+    n_bp = _parse_float(fields.get("NBlockParall"))
+    cap = _parse_float(fields.get("CapNomC10") or fields.get("CapaRef"))
+    i_ch = _parse_float(fields.get("IMaxCharge"))
+    i_dis = _parse_float(fields.get("IMaxDischarge"))
+
+    n_cs_i = int(n_cs) if n_cs is not None and n_cs >= 1 else None
+    n_cp_i = int(n_cp) if n_cp is not None and n_cp >= 1 else 1
+    n_bs_i = int(n_bs) if n_bs is not None and n_bs >= 1 else 1
+    n_bp_i = int(n_bp) if n_bp is not None and n_bp >= 1 else 1
+
+    v_nom = round(v_cell * n_cs_i * n_bs_i, 3) if (v_cell is not None and v_cell > 0 and n_cs_i is not None) else None
+    energy_kwh = round((v_nom * cap * n_bp_i) / 1000.0, 3) if (v_nom is not None and cap is not None and cap > 0) else None
+    max_ch_kw = (
+        round(_CHARGE_MARGIN * v_nom * i_ch * n_bp_i / 1000.0, 4)
+        if (v_nom is not None and i_ch is not None and i_ch > 0)
+        else None
+    )
+    max_dis_kw = (
+        round(_DISCHARGE_MARGIN * v_nom * i_dis * n_bp_i / 1000.0, 4)
+        if (v_nom is not None and i_dis is not None and i_dis > 0)
+        else None
+    )
+    out: dict[str, Any] = {}
+    if fields.get("BattTechnol"):
+        out["batt_technol"] = fields["BattTechnol"]
+    if cap is not None:
+        out["cap_nom_ah"] = cap
+    if v_cell is not None:
+        out["v_nom_cell"] = v_cell
+    if n_cs_i is not None:
+        out["n_cell_serie"] = n_cs_i
+        out["n_block_serie"] = n_bs_i
+        out["n_cells_s_total"] = n_cs_i * n_bs_i
+    out["n_cell_parall"] = n_cp_i
+    out["n_block_parall"] = n_bp_i
+    if v_nom is not None:
+        out["v_nom_v"] = v_nom
+    if energy_kwh is not None:
+        out["energy_kwh"] = energy_kwh
+    if i_ch is not None:
+        out["i_max_charge_a"] = i_ch
+    if i_dis is not None:
+        out["i_max_discharge_a"] = i_dis
+    if max_ch_kw is not None:
+        out["max_charge_kw_per_module"] = max_ch_kw
+    if max_dis_kw is not None:
+        out["max_discharge_kw_per_module"] = max_dis_kw
+    out["power_limit_verified"] = bool(max_ch_kw is not None or max_dis_kw is not None)
+    return out
+
+
+def resolve_btr_electrical(workspace: Path, filename: str, *, library: str = "workspace", builtin_root: Path | None = None) -> dict[str, Any] | None:
+    """Resolve battery electrical metadata from workspace/DataRO .BTR file or curated builtin catalog."""
+    if not isinstance(filename, str) or not filename or any(c in filename for c in ("/", "\\", "..")):
+        return None
+    # PVsystCLI resolves workspace ComposPV/Batteries/<name> before DataRO builtin regardless of library label.
+    candidates: list[Path] = [workspace / "ComposPV" / "Batteries" / filename]
+    if builtin_root is not None:
+        # ComponentStore.builtin points to DataRO/.../ComposPV, so Batteries/ is a direct child;
+        # also accept a workspace-shaped root containing ComposPV/Batteries/.
+        candidates.append(builtin_root / "Batteries" / filename)
+        candidates.append(builtin_root / "ComposPV" / "Batteries" / filename)
+    max_bytes = 2 * 1024 * 1024
+    for path in candidates:
+        try:
+            if not path.is_file() or path.is_symlink():
+                continue
+            if path.stat().st_size > max_bytes:
+                continue
+            text = path.read_bytes().decode("utf-8-sig")
+            if "PVObject_=pvBattery" in text:
+                return parse_btr_electrical(text)
+        except (OSError, UnicodeDecodeError):
+            continue
+    if library == "builtin" or not (workspace / "ComposPV" / "Batteries" / filename).is_file():
+        return lookup_builtin_btr(filename)
+    return None
+
+
+def check_battery_power_limits(
+    btr_info: dict[str, Any] | None,
+    *,
+    battery_name: str,
+    series_count: int,
+    parallel_count: int,
+    max_charge_ac_kw: float | None,
+    max_discharge_ac_kw: float | None,
+) -> dict[str, Any] | None:
+    """Preflight check matching PVsystCLI 8.1.7 battery bank charge/discharge current ceilings."""
+    if not isinstance(btr_info, dict) or not btr_info.get("power_limit_verified"):
+        return None
+    scale = series_count * parallel_count
+    ch_per_mod = btr_info.get("max_charge_kw_per_module")
+    dis_per_mod = btr_info.get("max_discharge_kw_per_module")
+    pack_ch_kw = round(float(ch_per_mod) * scale, 2) if ch_per_mod is not None else None
+    pack_dis_kw = round(float(dis_per_mod) * scale, 2) if dis_per_mod is not None else None
+    if max_charge_ac_kw is not None and pack_ch_kw is not None and max_charge_ac_kw > pack_ch_kw + _POWER_TOL_KW:
+        raise ValueError(
+            f"max_charge_ac_kw ({max_charge_ac_kw:.2f} kW) exceeds battery current limitation "
+            f"({pack_ch_kw:.1f} kW for {battery_name} {series_count}Sx{parallel_count}P). "
+            f"Reduce max_charge_ac_kw to <= {pack_ch_kw:.1f} kW or increase battery series/parallel count."
+        )
+    if max_discharge_ac_kw is not None and pack_dis_kw is not None and max_discharge_ac_kw > pack_dis_kw + _POWER_TOL_KW:
+        raise ValueError(
+            f"max_discharge_ac_kw ({max_discharge_ac_kw:.2f} kW) exceeds battery current limitation "
+            f"({pack_dis_kw:.1f} kW for {battery_name} {series_count}Sx{parallel_count}P). "
+            f"Reduce max_discharge_ac_kw to <= {pack_dis_kw:.1f} kW or increase battery series/parallel count."
+        )
+    return {
+        "battery_name": battery_name,
+        "series_count": series_count,
+        "parallel_count": parallel_count,
+        "pack_max_charge_kw": pack_ch_kw,
+        "pack_max_discharge_kw": pack_dis_kw,
+    }

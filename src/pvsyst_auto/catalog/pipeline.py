@@ -359,6 +359,8 @@ def _synthesize_native_text(
     values: dict[str, Any],
     derived_metrics: dict[str, Any],
     source_note: str,
+    cell_technology: str = "auto",
+    iam_preset: str = "auto",
 ) -> tuple[str, dict[str, Any], dict[str, Any] | None]:
     if ctype == "PAN":
         bif_val = values.get("bifaciality_factor") if values.get("is_bifacial") else None
@@ -370,7 +372,7 @@ def _synthesize_native_text(
             technol=values["technol"], mu_isc_ma_per_c=values["mu_isc_ma_per_c"],
             mu_voc_mv_per_c=values["mu_voc_mv_per_c"], mu_pmp_pct_per_c=values["mu_pmp_pct_per_c"],
             bifaciality_factor=bif_val, vmax_iec_v=values["vmax_iec_v"], vmax_ul_v=values["vmax_ul_v"],
-            source_note=source_note,
+            cell_technology=cell_technology, iam_preset=iam_preset, source_note=source_note,
         )
         return text, meta, None
 
@@ -570,6 +572,8 @@ def synthesize_audited_candidate(
     *,
     verify_native: bool = False,
     cli: Any | None = None,
+    cell_technology: str = "auto",
+    iam_preset: str = "auto",
 ) -> dict[str, Any]:
     """Synthesize and validate native PVsyst bytes directly from a ready `audit_datasheet` result."""
     ctype = audit["component_type"]
@@ -589,6 +593,8 @@ def synthesize_audited_candidate(
             values=values,
             derived_metrics=audit["derived_metrics"],
             source_note=source_note,
+            cell_technology=cell_technology,
+            iam_preset=iam_preset,
         )
     except (ValueError, TypeError) as exc:
         return {

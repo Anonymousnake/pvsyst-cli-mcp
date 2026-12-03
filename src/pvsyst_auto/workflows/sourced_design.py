@@ -71,6 +71,16 @@ UNIT_FORMS = {
     "count": "count", "cells": "cells", "strings": "strings", "cycles": "cycles",
     "years": "years", "yr": "yr",
 }
+_RELAXED_CN_UNITS = {
+    "路": ("count", "strings"), "串": ("count", "strings", "cells"), "个": ("count",), "组": ("count",),
+    "片": ("count", "cells"), "块": ("count", "cells"), "节": ("count", "cells"), "颗": ("count", "cells"),
+    "支": ("count",), "台": ("count",), "通道": ("count",), "次": ("cycles",), "循环": ("cycles",),
+    "年": ("years", "yr"), "瓦": ("W",), "千瓦": ("kW",), "兆瓦": ("MW",), "伏": ("V",), "伏特": ("V",),
+    "安": ("A",), "安培": ("A",), "安时": ("Ah",), "千瓦时": ("kWh",), "度": ("kWh",), "瓦时": ("Wh",),
+    "毫欧": ("mOhm",), "欧": ("Ohm",), "欧姆": ("Ohm",), "毫米": ("mm",), "米": ("m",),
+    "千克": ("kg",), "公斤": ("kg",), "摄氏度": ("degC",),
+}
+_DIM_CHAIN_RE = re.compile(r"^\s*(?:[×xX*]\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*)+$")
 
 FIELD_SPECS = {
     "temperatures.min_ambient_c": (("degC",), ("temperatures", "min_ambient_c")),
@@ -142,7 +152,7 @@ def _normalize_unit(token):
     return UNIT_FORMS.get(plain.casefold(), plain)
 
 
-def _unit_matches(expected, token):
+def _unit_matches(expected, token, *, strict_lexer: bool = True):
     """A unit token matches only by explicit literal alias; nothing is converted.
 
     An empty unit token carries no evidence and is never accepted as
@@ -151,7 +161,11 @@ def _unit_matches(expected, token):
     normalized = _normalize_unit(token)
     if not normalized:
         return False
-    return normalized == expected
+    if normalized == expected:
+        return True
+    if not strict_lexer and normalized in _RELAXED_CN_UNITS:
+        return expected in _RELAXED_CN_UNITS[normalized]
+    return False
 
 
 def _contains_token(text, token, edge):
@@ -206,14 +220,34 @@ def _contains_number_token(text, token):
     return bool(_number_token_positions(text, token))
 
 
-def _unit_token_follows_number(text, value_token, unit_token):
+_LENGTH_UNITS = ("mm", "m")
+_CN_LONGER_PREFIX = {
+    u: tuple(k for k in _RELAXED_CN_UNITS if len(k) > len(u) and k.startswith(u))
+    for u in _RELAXED_CN_UNITS
+}
+_CN_LONGER_SUFFIX = {
+    u: tuple(k for k in _RELAXED_CN_UNITS if len(k) > len(u) and k.endswith(u))
+    for u in _RELAXED_CN_UNITS
+}
+
+
+def _unit_token_follows_number(text, value_token, unit_token, *, strict_lexer: bool = True, expected_unit: str | None = None):
     """The unit must be its own word and written right after the cited number.
 
     '-0.25%/℃' and '30 A' both pass; 'mA' never yields 'A' and 'kV' never
-    yields 'V', because those units start with a letter.
+    yields 'V', because those units start with a letter. When strict_lexer=False,
+    shared trailing length units like '2382 × 1134 × 30 mm' also pass.
     """
     if not unit_token:
         return False
+    norm_tok = _normalize_unit(unit_token)
+    allow_dim_chain = (
+        not strict_lexer
+        and norm_tok in _LENGTH_UNITS
+        and (expected_unit is None or expected_unit in _LENGTH_UNITS)
+    )
+    longer_pref = _CN_LONGER_PREFIX.get(unit_token, ())
+    longer_suff = _CN_LONGER_SUFFIX.get(unit_token, ())
     starts = []
     start = 0
     while True:
@@ -222,14 +256,26 @@ def _unit_token_follows_number(text, value_token, unit_token):
             break
         left = text[index - 1] if index else ""
         right = text[index + len(unit_token)] if index + len(unit_token) < len(text) else ""
-        if not UNIT_EDGE_LEFT.match(left) and not UNIT_EDGE_RIGHT.match(right):
+        cn_blocked = (
+            any(text.startswith(longer, index) for longer in longer_pref)
+            or any(index >= (len(longer) - len(unit_token)) and text.startswith(longer, index - (len(longer) - len(unit_token))) for longer in longer_suff)
+        )
+        if not UNIT_EDGE_LEFT.match(left) and not UNIT_EDGE_RIGHT.match(right) and not cn_blocked:
             starts.append(index)
         start = index + 1
     if not starts:
         return False
     ends = _number_token_positions(text, value_token)
-    return any(unit_start >= end and not text[end:unit_start].strip()
-               for unit_start in starts for end in ends)
+    for unit_start in starts:
+        for end in ends:
+            if unit_start < end:
+                continue
+            gap = text[end:unit_start]
+            if not gap.strip():
+                return True
+            if allow_dim_chain and _DIM_CHAIN_RE.fullmatch(gap):
+                return True
+    return False
 
 
 def _contains_model(text, model):
@@ -273,7 +319,7 @@ def _source_label(source_id, source, page, excerpt):
     return " ".join(parts)[:LABEL_LIMIT]
 
 
-def bind_source_values(*, manufacturer_model, sources, declarations, field_specs=FIELD_SPECS):
+def bind_source_values(*, manufacturer_model, sources, declarations, field_specs=FIELD_SPECS, strict_lexer=True):
     """Bind numeric excerpts for a caller-owned field allowlist; never infer or fit values."""
     result = {"status": "blocked", "issues": [], "warnings": [], "values": {},
               "needs_review": False, "provenance": []}
@@ -416,10 +462,10 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
         if not _contains_number_token(excerpt_norm, value_token):
             _issue(result, field, "source_value_text does not occur in the excerpt as a standalone numeric token")
             continue
-        if not _unit_token_follows_number(excerpt_norm, value_token, unit_token):
+        if not _unit_token_follows_number(excerpt_norm, value_token, unit_token, strict_lexer=strict_lexer, expected_unit=unit):
             _issue(result, field, "source_unit_text is not a standalone unit written after the cited number token")
             continue
-        if not _unit_matches(unit, unit_token):
+        if not _unit_matches(unit, unit_token, strict_lexer=strict_lexer):
             _issue(result, field, "source_unit_text " + repr(unit_token) + " does not map to the declared unit "
                    + unit + "; no unit conversion is inferred")
             continue

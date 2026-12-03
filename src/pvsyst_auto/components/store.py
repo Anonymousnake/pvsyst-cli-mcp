@@ -34,6 +34,7 @@ from pvsyst_auto.components.editor import (
     replace_curves,
     replace_value,
 )
+from pvsyst_auto.native.builtin_btr import list_builtin_btr_entries, lookup_builtin_btr, parse_btr_electrical
 from pvsyst_auto.project.paths import is_reparse_point, project_name, project_path, replace_checked, variant_id, workspace_state_dir, write_json
 
 KINDS = {
@@ -276,6 +277,10 @@ class ComponentStore:
         numeric = (NUMERIC | {"NCelS", "NCelP", "NDiode", "LargApp", "LongApp", "GRef", "Absorb", "CapaRef"}) & fields.keys()
         if kind == "PAN":
             numeric |= {"Width", "Height"} & fields.keys()
+        if kind == "BTR":
+            numeric |= {"NCellSerie", "NCellParall", "NBlockSerie", "NBlockParall", "VNomCell",
+                        "VMinDischarge", "VMax_Charge", "IMaxCharge", "IMaxDischarge",
+                        "ResInterne", "EfficI", "SOHEOL", "DureeVie20"} & fields.keys()
         values = {}
         for fld in numeric:
             try:
@@ -289,15 +294,32 @@ class ComponentStore:
                 errors.append(f"{fld} must be one finite number")
         positive = {"PAN": ("PNom", "ISC", "Voc", "Imp", "Vmp", "NCelS", "NCelP", "NDiode", "LargApp", "LongApp", "Width", "Height", "GRef"),
                     "OND": ("PNomConv", "PMaxOUT", "VMppMin", "VMPPMax", "VAbsMax"),
-                    "BTR": ("CapNomC10",), "GEN": ("PNomGen", "CFuelHor")}.get(kind, ())
+                    "BTR": ("CapNomC10", "NCellSerie", "NCellParall", "NBlockSerie", "NBlockParall",
+                            "VNomCell", "VMinDischarge", "VMax_Charge", "IMaxCharge", "IMaxDischarge",
+                            "ResInterne", "DureeVie20"),
+                    "GEN": ("PNomGen", "CFuelHor")}.get(kind, ())
         for fld in positive:
             if fld in values and values[fld] <= 0:
                 errors.append(f"{fld} must be greater than zero")
-        if kind == "BTR" and "AlphaSOC" in values:
-            technol = (fields.get("BattTechnol") or [""])[0].casefold().removeprefix("bt")
-            lo_a, hi_a = (0.12, 0.90) if technol.startswith("li_") else (0.16, 0.22)
-            if not lo_a <= values["AlphaSOC"] <= hi_a:
-                errors.append(f"AlphaSOC must be between {lo_a:.2f} and {hi_a:.2f}")
+        if kind == "BTR":
+            if "Flags" in fields and not re.fullmatch(r"\$[0-9A-Fa-f]+", fields["Flags"][0].strip()):
+                errors.append("Flags must be a hexadecimal PVsyst flag such as $0000")
+            for int_fld in ("NCellSerie", "NCellParall", "NBlockSerie", "NBlockParall"):
+                if int_fld in values and not values[int_fld].is_integer():
+                    errors.append(f"{int_fld} must be an integer")
+            if "NCellSerie" in values and values["NCellSerie"] > 48:
+                errors.append("NCellSerie must be <= 48 per block for PVsyst 8.1 CLI compatibility (factor higher series counts with NBlockSerie)")
+            if "AlphaSOC" in values:
+                technol = (fields.get("BattTechnol") or [""])[0].casefold().removeprefix("bt")
+                lo_a, hi_a = (0.12, 0.90) if technol.startswith("li_") else (0.16, 0.22)
+                if not lo_a <= values["AlphaSOC"] <= hi_a:
+                    errors.append(f"AlphaSOC must be between {lo_a:.2f} and {hi_a:.2f}")
+            if all(k in values for k in ("VMinDischarge", "VNomCell", "VMax_Charge")):
+                if not (values["VMinDischarge"] < values["VNomCell"] < values["VMax_Charge"]):
+                    errors.append("Battery cell voltages must satisfy VMinDischarge < VNomCell < VMax_Charge")
+            for frac_fld in ("EfficI", "SOHEOL"):
+                if frac_fld in values and not (0.0 < values[frac_fld] <= 1.0):
+                    errors.append(f"{frac_fld} must be within (0, 1]")
         if kind == "PAN":
             errors.extend(f"{f} must be an integer" for f in ("NCelS", "NCelP", "NDiode") if f in values and not values[f].is_integer())
             errors.extend(f"{hi} must be greater than {lo}" for hi, lo in (("Voc", "Vmp"), ("ISC", "Imp"))
@@ -326,6 +348,27 @@ class ComponentStore:
             raise ValueError("CSV curve export supports OND and BTR only")
         if offset < 0 or not 1 <= limit <= 200:
             raise ValueError("Offset must be >= 0 and limit between 1 and 200")
+        if kind == "BTR" and library == "builtin":
+            try:
+                has_file = self._path(kind, name, library).is_file()
+            except ValueError:
+                has_file = False
+            if not has_file and (builtin_entry := lookup_builtin_btr(name)) is not None:
+                specs = {k: builtin_entry[k] for k in (
+                    "batt_technol", "v_nom_cell", "n_cell_serie", "n_block_serie", "n_cell_parall",
+                    "n_block_parall", "v_nom_v", "cap_nom_ah", "energy_kwh", "i_max_charge_a",
+                    "i_max_discharge_a", "max_charge_kw_per_module", "max_discharge_kw_per_module",
+                    "power_limit_verified",
+                ) if k in builtin_entry}
+                return {
+                    "type": "BTR", "format": "embedded_builtin", "name": builtin_entry["name"],
+                    "library": "builtin", "manufacturer": builtin_entry["manufacturer"],
+                    "model": builtin_entry["model"], "specs": specs, "electrical": specs,
+                    "source": builtin_entry["source"], "structural_errors": [], "known_value_errors": [],
+                    "warnings": ["Embedded PVsyst built-in battery catalog entry (resolved by PVsystCLI at simulation time)."],
+                    "editable_fields": [], "fields": {}, "field_count": 0, "fields_truncated": False,
+                    "total_lines": 0, "lines": [], "line_truncated": False, "page_truncated": False, "lines_truncated": False,
+                }
         data = self._read(self._path(kind, name, library))
         result = self._inspect(kind, data)
         result.update({"name": name, "library": library})
@@ -395,8 +438,7 @@ class ComponentStore:
             if (mppt := self._parse_float(fields.get("NbMPPT"))) is not None:
                 specs["nb_mppt"] = int(mppt)
         elif kind == "BTR":
-            if (cap := self._parse_float(fields.get("CapNomC10") or fields.get("CapaRef"))) is not None:
-                specs["cap_nom_ah"] = cap
+            specs.update(parse_btr_electrical(text))
         elif kind == "GEN":
             if (pgen := self._parse_float(fields.get("PNomGen"))) is not None:
                 specs["pnom_gen_kva"] = pgen
@@ -457,9 +499,15 @@ class ComponentStore:
             raise ValueError("min_mppt must be a positive integer")
         has_elec_filter = any(v is not None for v in (min_power_w, max_power_w, bifacial, min_system_voltage_v, min_mppt, manufacturer))
 
-        folder = self._folder(kind, library)
+        try:
+            folder = self._folder(kind, library)
+        except ValueError:
+            if kind == "BTR" and library == "builtin":
+                folder = None
+            else:
+                raise
         files = sorted((p for p in folder.iterdir() if p.is_file() and not p.is_symlink() and p.suffix.upper() == f".{kind}"),
-                       key=lambda p: p.name.casefold()) if folder.is_dir() else []
+                       key=lambda p: p.name.casefold()) if (folder is not None and folder.is_dir()) else []
         all_indexed, matched = [], []
         for path in files:
             try:
@@ -485,6 +533,25 @@ class ComponentStore:
             except (ValueError, FileNotFoundError):
                 if not has_elec_filter and not query:
                     matched.append({"name": path.name, "format": "unrecognized"})
+        if kind == "BTR" and library == "builtin":
+            seen_names = {item["name"].casefold() for item in matched}
+            for btr in list_builtin_btr_entries():
+                if btr["name"].casefold() in seen_names:
+                    continue
+                if query and query.casefold() not in " ".join((btr["name"], btr["manufacturer"], btr["model"], btr["batt_technol"])).casefold():
+                    continue
+                if manufacturer and manufacturer.casefold() not in btr["manufacturer"].casefold():
+                    continue
+                if has_elec_filter and any(v is not None for v in (min_power_w, max_power_w, bifacial, min_system_voltage_v, min_mppt)):
+                    continue
+                specs = {k: btr[k] for k in (
+                    "batt_technol", "v_nom_v", "cap_nom_ah", "energy_kwh", "n_cell_serie", "n_block_serie",
+                    "i_max_charge_a", "i_max_discharge_a", "max_charge_kw_per_module", "max_discharge_kw_per_module",
+                ) if k in btr}
+                matched.append({
+                    "name": btr["name"], "format": "embedded_builtin",
+                    "manufacturer": btr["manufacturer"], "model": btr["model"], "specs": specs,
+                })
         if persist_index and library == "workspace" and all_indexed:
             self._persist_workspace_index(kind, all_indexed)
         return {"total": len(matched), "offset": offset, "items": matched[offset:offset + limit]}

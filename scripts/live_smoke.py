@@ -554,6 +554,50 @@ def run_smoke(*, cli_path: Path, dataro_path: Path, dry_run_only: bool = False) 
         )
         _record("optimize_bess_sizing.two_cycle", bess_res)
 
+        # Case 6: Zero-template HV 768V / 240S .BTR -> PVsystCLI grid storage e2e
+        from pvsyst_auto.components.single_diode import synthesize_btr_from_datasheet
+        from pvsyst_auto.energy.system import create_grid_storage_system
+
+        btr_txt, _ = synthesize_btr_from_datasheet(
+            manufacturer="SmokeLab", model="HV240S_150kWh", chemistry="LFP",
+            nominal_voltage_v=768.0, n_cells_s=240, energy_kwh=150.0,
+        )
+        (ws / "ComposPV" / "Batteries" / "Smoke_LFP_240S.BTR").write_text(btr_txt, encoding="utf-8", newline="")
+        btr_source = "SmokeFixed.PRJ" if not dry_run_only else "DemoHouse.PRJ"
+        btr_sys = create_grid_storage_system(
+            store, project=btr_source, source_variant="VC0", new_variant="VC9",
+            battery={
+                "file_name": "Smoke_LFP_240S.BTR", "library": "workspace",
+                "series_count": 1, "parallel_count": 1, "monthly_temperature_c": [20.0] * 12,
+                "cycle_sow": 0.8, "static_sow": 0.8,
+            },
+            storage={
+                "strategy": "peak_shaving", "grid_limit_kw": 70.0,
+                "soc_min": 0.2, "soc_max": 0.9, "initial_soc": 0.5, "reserve_soc": 0.2,
+                "max_charge_ac_kw": 65.0, "max_discharge_ac_kw": 65.0,
+                "charger_max_efficiency_pct": 96.0, "charger_euro_efficiency_pct": 95.0,
+                "battery_inverter_max_efficiency_pct": 96.0, "battery_inverter_euro_efficiency_pct": 95.0,
+            },
+            dry_run=dry_run_only,
+        )
+        if not dry_run_only and btr_sys.get("status") == "created":
+            pdf_out = ws / "Results" / "smoke_btr240s.pdf"
+            try:
+                sim_btr = cli.run_simulation(btr_source, "VC9", report_pdf=str(pdf_out), log_level=3)
+                ok_sim = pdf_out.is_file() and not sim_btr.get("error")
+                raw_diag = sim_btr.get("diagnostics")
+                diag_list = [raw_diag[:400]] if isinstance(raw_diag, str) and raw_diag.strip() else [str(d) for d in (raw_diag or ())[:3]]
+            except Exception as exc:
+                ok_sim = False
+                diag_list = [str(exc)[:400]]
+            btr_sys = {
+                **btr_sys,
+                "status": "completed" if ok_sim else "failed",
+                "native_consumption_verified": ok_sim,
+                "issues": [] if ok_sim else diag_list,
+            }
+        _record("zero_template_btr_240s.grid_storage", btr_sys)
+
     failed = [c for c in cases if not c["passed"]]
     return {
         "cli": str(cli_path),

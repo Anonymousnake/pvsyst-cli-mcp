@@ -38,6 +38,7 @@ from pvsyst_auto.weather.acquisition import download_weather
 from pvsyst_auto.weather.preparation import prepare_weather
 from pvsyst_auto.project.standalone import STANDALONE_SCOPE, run_standalone_design
 from pvsyst_auto.workflows._types import DesignFlowResult
+from pvsyst_auto.workflows.design_helpers import SUBARRAY_ENV_KEYS, compact_design_response, compact_discovery as _compact_discovery
 from pvsyst_auto.workflows.utility import UTILITY_SCOPES, plan_utility_capacity, preflight_utility_synthesis, run_utility_design, validate_utility_spec
 SCOPE = "fixed_unshaded_grid"
 SUPPORTED_SCOPES = (SCOPE, *UTILITY_SCOPES, STANDALONE_SCOPE)
@@ -55,7 +56,7 @@ ISO_COUNTRY = re.compile(r"[A-Z]{2}")
 SPEC_KEYS = frozenset(("scope", "sizing_mode", "auto_sizing", "new_project", "year", "target_dc_kw", "tilt", "azimuth",
     "module", "inverter", "template_project", "variant", "capacity", "electrical_design", "losses",
     "weather", "report_pages", "report_language", "ground_layout", "bifacial", "transformers", "standalone",
-    "p50_p90", "horizon"))
+    "p50_p90", "horizon", "subarrays"))
 SIZING_MODES = ("strict", "auto_from_components")
 AUTO_SIZING_KEYS = frozenset(("voltage_standard", "min_ambient_c", "min_operating_c", "max_operating_c",
     "min_dc_ac_ratio", "max_dc_ac_ratio", "capacity_tolerance_pct", "beta_voc_pct_per_c", "beta_vmp_pct_per_c", "alpha_isc_pct_per_c",
@@ -264,13 +265,15 @@ def _validate_spec(spec) -> list[dict]:
     _check_equipment(spec.get("inverter"), "inverter", issues)
     sizing_mode = spec.get("sizing_mode", "strict")
     if sizing_mode not in SIZING_MODES: _bad(issues, "sizing_mode", "Choose 'strict' or 'auto_from_components'")
-    auto_sizing = spec.get("auto_sizing")
+    auto_sizing, raw_subarrays = spec.get("auto_sizing"), spec.get("subarrays")
     if auto_sizing is not None:
-        if sizing_mode != "auto_from_components":
-            _bad(issues, "auto_sizing", "auto_sizing options require sizing_mode='auto_from_components'")
+        if sizing_mode != "auto_from_components" and raw_subarrays is None:
+            _bad(issues, "auto_sizing", "auto_sizing options require sizing_mode='auto_from_components' (or site-envelope keys with spec.subarrays)")
         elif not isinstance(auto_sizing, dict): _bad(issues, "auto_sizing", "Provide auto_sizing as an object")
         else:
-            for key in sorted(set(auto_sizing) - AUTO_SIZING_KEYS): _bad(issues, f"auto_sizing.{key}", "Unknown auto_sizing option")
+            allowed_as = AUTO_SIZING_KEYS if sizing_mode == "auto_from_components" else SUBARRAY_ENV_KEYS
+            for key in sorted(set(auto_sizing) - allowed_as):
+                _bad(issues, f"auto_sizing.{key}", "Unknown auto_sizing option" if key not in AUTO_SIZING_KEYS else "Only site temperature, voltage_standard, and coefficient keys in auto_sizing are supported with spec.subarrays")
             if "allow_asymmetric_mppt" in auto_sizing and auto_sizing["allow_asymmetric_mppt"] is not None and type(auto_sizing["allow_asymmetric_mppt"]) is not bool:
                 _bad(issues, "auto_sizing.allow_asymmetric_mppt", "Use a strict boolean for allow_asymmetric_mppt")
     capacity, design = spec.get("capacity"), spec.get("electrical_design")
@@ -282,7 +285,15 @@ def _validate_spec(spec) -> list[dict]:
         _bad(issues, "auto_sizing.allow_asymmetric_mppt", "allow_asymmetric_mppt is only supported for single-orientation ground_sheds and ground_tracker")
     if isinstance(capacity, dict) and capacity.get("allow_asymmetric_mppt") is True and not asym_supported:
         _bad(issues, "capacity.allow_asymmetric_mppt", "allow_asymmetric_mppt is only supported for single-orientation ground_sheds and ground_tracker")
-    if sizing_mode == "auto_from_components":
+    if raw_subarrays is not None:
+        if scope not in ("ground_sheds", "ground_tracker"):
+            _bad(issues, "subarrays", "Explicit spec.subarrays is only supported for scope='ground_sheds' or 'ground_tracker'")
+        elif not isinstance(raw_subarrays, list) or not 1 <= len(raw_subarrays) <= 32:
+            _bad(issues, "subarrays", "spec.subarrays must contain 1..32 subarray entries")
+    if raw_subarrays is not None:
+        if sizing_mode == "auto_from_components" or capacity is not None or design is not None:
+            _bad(issues, "subarrays", "spec.subarrays cannot be combined with capacity, electrical_design, or sizing_mode='auto_from_components'")
+    elif sizing_mode == "auto_from_components":
         if capacity is not None or design is not None:
             _bad(issues, "sizing_mode", "sizing_mode='auto_from_components' cannot be combined with explicit capacity or electrical_design")
     else:
@@ -492,23 +503,6 @@ def _identity(selected):
         if not _is_text(item.get("manufacturer")) or not _is_text(item.get("model")):
             return None, f"The selected {kind} declares no manufacturer/model; the unified entry binds one explicit identity label or nothing"
     return f"{pan['manufacturer']} {pan['model']} / {ond['manufacturer']} {ond['model']}", None
-def _compact_discovery(discovery: dict | None) -> dict | None:
-    """Fold verbose per-template scan rejection lists into concise counts unless verbose=True."""
-    if not isinstance(discovery, dict): return discovery
-    out = dict(discovery)
-    out.pop("selection_rule", None)
-    candidates = out.get("candidates")
-    if isinstance(candidates, dict) and isinstance(candidates.get("templates"), list):
-        templates = candidates["templates"]
-        eligible = [item for item in templates if isinstance(item, dict) and item.get("valid")]
-        rejected_count = len(templates) - len(eligible)
-        sel_tpl = (out.get("selected") or {}).get("template")
-        summary: dict = {"scanned_count": len(templates), "eligible_count": len(eligible), "rejected_count": rejected_count,
-            "selected_template": {"project": sel_tpl.get("project"), "variant": sel_tpl.get("variant")} if isinstance(sel_tpl, dict) else None,
-            "truncated": rejected_count > 0}
-        if rejected_count > 0: summary["hint"] = "Pass verbose=true to expand per-template scan rejection details."
-        out["candidates"] = {**candidates, "templates": {"summary": summary, "eligible": eligible}}
-    return out
 def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_context=None, allow_window_creation=None, verbose=False) -> DesignFlowResult:
     result = {"status": "blocked", "stage": "spec", "dry_run": dry_run,
         "execution_preflight_complete": False, "issues": [], "warnings": [], "selected": None,
@@ -609,7 +603,11 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
         _issue(result, "module.inverter", label_issue)
         return _stop(result, "discovery")
     sizing_mode, auto_sizing_review = spec.get("sizing_mode", "strict"), False
-    if sizing_mode == "auto_from_components":
+    explicit_subarrays = spec.get("subarrays")
+    if explicit_subarrays is not None:
+        flat_capacity = None
+        result["preview"]["envelope"] = {"status": "explicit_subarrays", "subarray_count": len(explicit_subarrays)}
+    elif sizing_mode == "auto_from_components":
         auto_opts = dict(spec.get("auto_sizing") or {})
         gl_flow = spec.get("ground_layout")
         asym_supported = scope in ("ground_sheds", "ground_tracker") and not (
@@ -647,8 +645,17 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
         result["preview"]["envelope"] = {"status": "supplied", "capacity": dict(direct)}
     utility_plan = None
     if is_utility:
-        utility_plan, stopped = _phase(result, "template_capacity", lambda: plan_utility_capacity(
-            store, components["PAN"], components["OND"], flat_capacity, require_even_strings=(scope == "ground_dome")))
+        if explicit_subarrays is not None:
+            from pvsyst_auto.workflows.design_helpers import build_explicit_subarrays_plan
+            gl_sub = (spec.get("ground_layout") or {}).get("sub_orientations")
+            env_opts = {k: v for k, v in (spec.get("auto_sizing") or {}).items() if k in SUBARRAY_ENV_KEYS and v is not None}
+            utility_plan, stopped = _phase(result, "template_capacity", lambda: build_explicit_subarrays_plan(
+                store, components["PAN"], components["OND"], explicit_subarrays, target_dc_kw=target,
+                orientations_count=(len(gl_sub) if isinstance(gl_sub, list) else None),
+                sub_orientations=(gl_sub if isinstance(gl_sub, list) else None), **env_opts))
+        else:
+            utility_plan, stopped = _phase(result, "template_capacity", lambda: plan_utility_capacity(
+                store, components["PAN"], components["OND"], flat_capacity, require_even_strings=(scope == "ground_dome")))
         if stopped is not None: return stopped
         result["preview"]["utility_capacity"] = utility_plan
         _inherit(result, utility_plan, "template_capacity")
@@ -881,9 +888,9 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
 def simulate_design(cli, store, *, spec: dict, dry_run=True, allow_window_creation=None, verbose=False) -> DesignFlowResult:
     """Run the unified single-project design flow for one workspace."""
     with store.lock:
-        return _design_flow(cli, store, spec, dry_run, allow_window_creation=allow_window_creation, verbose=verbose)
+        return compact_design_response(_design_flow(cli, store, spec, dry_run, allow_window_creation=allow_window_creation, verbose=verbose), verbose=verbose)
 def prepare_design_project(cli, store, *, spec: dict, dry_run=True, source_context=None, allow_window_creation=None, verbose=False) -> DesignFlowResult:
     """Prepare without an annual run; optional already-bound source provenance stays metadata."""
     with store.lock:
-        return _design_flow(cli, store, spec, dry_run, prepare_only=True, source_context=source_context,
-                            allow_window_creation=allow_window_creation, verbose=verbose)
+        return compact_design_response(_design_flow(cli, store, spec, dry_run, prepare_only=True, source_context=source_context,
+                            allow_window_creation=allow_window_creation, verbose=verbose), verbose=verbose)

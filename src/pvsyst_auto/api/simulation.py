@@ -74,11 +74,11 @@ def pvsyst_build_sfi(filename: str, variables: str = "all_common", time_step: st
 def pvsyst_run_batch_sweep(
     spec: BatchSweepRequest | None = None,
     dry_run: StrictBool = True,
-    background: StrictBool = False,
+    background: StrictBool | None = None,
     job_id: StrictStr | None = None,
 ) -> dict:
     """Use for parametric multi-variable PVsystCLI sweeps (tilt, pitch, albedo, soiling, MPPT, <=100 scenarios) on an existing project/variant (use pvsyst_optimize_bess_sizing for fast BESS capacity sweeps).
-    Generates UserBatch <sweep_name>_BatchParams.CSV and <sweep_name>_BatchVariables.RVT, runs one PVsystCLI batch simulation, and returns ranked scenario results with baseline deltas."""
+    When background is omitted, sweeps with >=4 scenarios automatically run in the background (poll with job_id) to avoid MCP timeouts; pass background=false to force synchronous execution."""
     if job_id is not None:
         if spec is not None:
             raise ValueError("Provide either job_id (to poll an existing background sweep) or spec, not both")

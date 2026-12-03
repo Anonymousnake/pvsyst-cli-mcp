@@ -15,6 +15,7 @@ from pvsyst_auto.components.builder import (
     _commit_sourced_component,
     _validate_candidate_bytes,
     battery_curve_inventory,
+    build_datasheet_web_queries,
     build_sourced_component,
 )
 from pvsyst_auto.components.editor import curve_inventory
@@ -228,6 +229,8 @@ def _build_unified_strict_component(
     accepted_assumptions: list[str] | None,
     catalog_dir: str | None,
     catalog_attributes: dict[str, Any] | None,
+    cell_technology: str = "auto",
+    iam_preset: str = "auto",
 ) -> dict[str, Any]:
     """Single-bind, single-audit, single-synthesis, dual-preflight MCP build path."""
     result: dict[str, Any] = {
@@ -309,8 +312,15 @@ def _build_unified_strict_component(
         }
         audit_res = audit_datasheet(cat_req)
         if audit_res["status"] != "ready":
+            missing_keys = [
+                *(m.get("field", "") for m in (audit_res.get("missing_required") or ()) if isinstance(m, dict)),
+                *(m.get("field", "") for m in (audit_res.get("missing_recommended") or ()) if isinstance(m, dict)),
+                *(m.get("field", "") for m in (audit_res.get("pending_assumptions") or ()) if isinstance(m, dict)),
+            ]
+            web_queries = build_datasheet_web_queries(component_type, manufacturer, model, missing_keys)
             return {
                 **audit_res,
+                **({"recommended_web_queries": web_queries} if web_queries else {}),
                 "stage": "audit",
                 "dry_run": dry_run,
                 "component_created": False,
@@ -318,7 +328,9 @@ def _build_unified_strict_component(
                 "artifacts": {},
             }
 
-        cand = synthesize_audited_candidate(audit_res)
+        cand = synthesize_audited_candidate(
+            audit_res, cell_technology=cell_technology, iam_preset=iam_preset,
+        )
         if not cand["ok"]:
             return {
                 **audit_res,
@@ -468,6 +480,8 @@ def build_mcp_sourced_component(
     accepted_assumptions: list[str] | None = None,
     catalog_dir: str | None = None,
     catalog_attributes: dict[str, Any] | None = None,
+    cell_technology: str = "auto",
+    iam_preset: str = "auto",
 ) -> dict[str, Any]:
     """MCP entrypoint coordinating legacy template/zero-template builds with strict catalog mode."""
     has_catalog_opts = bool(
@@ -524,6 +538,8 @@ def build_mcp_sourced_component(
             accepted_assumptions=accepted_assumptions,
             catalog_dir=catalog_dir,
             catalog_attributes=catalog_attributes,
+            cell_technology=cell_technology,
+            iam_preset=iam_preset,
         )
 
     # Pure legacy zero-template path (no strict_audit / no catalog_dir): keep behavior + attach advisory physics check.
@@ -540,6 +556,9 @@ def build_mcp_sourced_component(
         source_library=source_library,
         dry_run=dry_run,
         acknowledge_inherited_model=acknowledge_inherited_model,
+        strict_lexer=strict_audit,
+        cell_technology=cell_technology,
+        iam_preset=iam_preset,
     )
     from pvsyst_auto.catalog.specs import normalize_datasheet_fields
     from pvsyst_auto.catalog.validator import validate_datasheet_physics

@@ -108,6 +108,7 @@ def run_new_variant_transaction(
     source_changed_error: str = "Source variant changed before creation",
     write_failure_warning: str = "The new variant may contain a partial artifact; inspect the disclosed path before retrying. Original template is retained.",
     extra_exceptions: tuple[type[Exception], ...] = (), include_bom_added: bool = True, uppercase_variant: bool = True,
+    max_diff_chars: int = 32000,
 ) -> dict:
     """Preview or atomically create a new VC variant under `store.lock`."""
     result = {
@@ -145,7 +146,7 @@ def run_new_variant_transaction(
             result.update(
                 status="ready", project=project, source_variant=source_variant,
                 variant=target.suffix[1:].upper() if uppercase_variant else new_variant,
-                diff=diff[:32000], diff_truncated=len(diff) > 32000,
+                diff=diff[:max_diff_chars], diff_truncated=len(diff) > max_diff_chars,
             )
             result.setdefault("artifacts", {})["variant"] = str(target)
             if include_bom_added:
@@ -225,6 +226,11 @@ def replace_native_economics(lines: list[str], updates: dict[str, Any]) -> dict[
     start = next((i for i, ln in enumerate(lines) if ln.strip() == "EconomicEval=TEcoEvaluation"), None)
     end = next((i for i, ln in enumerate(lines) if ln.strip() == "End of TEcoEvaluation"), None)
     had_block = start is not None and end is not None and start < end
+    if mode == "none" and not had_block:
+        return {
+            "mode": mode, "previously_configured": False, "configured": False,
+            "currency": None, "capex_total": None, "project_life_years": None,
+        }
     cand = list(lines)
     eco_lines = format_native_economics_block(updates, eol) if mode == "set" else []
     if had_block:
@@ -232,6 +238,15 @@ def replace_native_economics(lines: list[str], updates: dict[str, Any]) -> dict[
     elif mode == "set":
         anchor = next((i for i, ln in enumerate(cand) if ln.strip() in ("SimulPlots=Start", "End of PVObject pvVCalcul")), len(cand) - 1)
         cand[anchor:anchor] = [eol, *eco_lines, eol]
+    first_child = next((i for i, ln in enumerate(cand[1:], 1) if ln.strip().startswith("PVObject_")), len(cand))
+    for idx in range(1, first_child):
+        if (m := FIELD.fullmatch(cand[idx].rstrip("\r\n"))) and m[1] == "Flags" and re.fullmatch(r"\$[0-9A-Fa-f]{1,8}", m[2]):
+            cur_flags = int(m[2][1:], 16)
+            # Bit 17 ($00020000) is the TEcoEvaluation object-creation flag; preserve bit 26 ($04000000) on removal
+            # because non-economic DataRO variants (e.g. _DEMO_Commercial.VC2) may legitimately carry bit 26.
+            new_flags = (cur_flags | 0x04020000) if mode == "set" else (cur_flags & ~0x00020000)
+            cand[idx] = replace_value(cand[idx], f"${new_flags:08X}")
+            break
     lines[:] = cand
     return {
         "mode": mode, "previously_configured": had_block, "configured": mode == "set",

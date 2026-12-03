@@ -269,11 +269,15 @@ class EconomicsEngineTests(unittest.TestCase):
         b = _write_sfi_csv(base / "b.csv", [("GlobInc", "kW/m2"), ("PR", "%"), ("E_Grid", "kWh")], [[stamp, 1, 60, -5]])
         self.assertEqual(_summarize_multi_csv_for_report([a, b], [1, 1])["overall_weighted_pr"], 0.7)
         result = evaluate_economics(workspace=self.root, scenarios=[{"csv_names": [a.name, b.name], "csv_weights": [1, 1], "capex_total": 100}],
-                                    financial={"project_life_years": 1, "financing": {"equity_ratio_pct": 20,
-                                               "loan_tenor_years": 10}}, include_cashflow_schedule=True)
+                                    financial={"project_life_years": 1}, include_cashflow_schedule=True)
         scenario = result["scenarios"][0]
         self.assertEqual(scenario["year1_energy_kwh"], 10)
-        self.assertEqual(scenario["financials"]["cashflow_schedule"][0]["debt_principal"], 80)
+        self.assertEqual(scenario["evaluation_scope"], "interval_settlement_only")
+        self.assertIsNone(scenario["financials"]["npv"])
+        exit_res = evaluate_economics(scenarios=[{"annual_yield_kwh": 10, "capex_total": 100}],
+                                      financial={"project_life_years": 1, "financing": {"equity_ratio_pct": 20, "loan_tenor_years": 10}},
+                                      include_cashflow_schedule=True)
+        self.assertEqual(exit_res["scenarios"][0]["financials"]["cashflow_schedule"][0]["debt_principal"], 80)
     def test_composable_vat_cit_financing_and_staged_opex(self):
         base_scenario = [{"label": "Utility_100MW", "annual_yield_kwh": 150_000_000.0, "installed_dc_kw": 100_000.0, "capex_total": 350_000_000.0}]
         tariff = {"mode": "feed_in", "feed_in_tariff": 0.35}

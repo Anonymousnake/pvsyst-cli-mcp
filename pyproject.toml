@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pvsyst-cli-mcp"
-version = "0.15.1"
+version = "0.15.2"
 description = "100% headless workspace-scoped MCP server, datasheet component catalog CLI, and Python engineering adapter for PVsyst 8 (Grid + Off-Grid PV+BESS+Genset, catalog-driven selection & post-sim verification gate, MV/HV transformers, 3D DEM terrain, TOU economics, and Plotly/Excel reports)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -35,6 +35,7 @@ geo = ["rasterio>=1.3"]
 
 [project.scripts]
 pvsyst-mcp = "pvsyst_auto.api.context:main"
+pvsyst-cli-mcp = "pvsyst_auto.api.context:main"
 pvsyst-catalog = "pvsyst_auto.catalog.cli:main"
 
 [project.urls]

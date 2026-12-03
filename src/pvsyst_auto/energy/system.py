@@ -766,15 +766,32 @@ def create_grid_storage_system(store, *, project, source_variant, new_variant, b
         controls = resolve_storage_controls(storage_clean, inherited_limit=inherited_limit)
         state = {**base_state, **controls}
         validate_storage(state, allow_weak=weak)
+        effective_btr_text: str | None = None
+        ws_btr_path = store.components._path("BTR", battery["file_name"])
         if batt_lib == "workspace":
-            component_path = store.components._path("BTR", battery["file_name"])
-            store.components._require_valid(store.components._inspect("BTR", store.components._read(component_path)), complete=True)
-            battery_artifact = str(component_path)
+            btr_text = store.components._read(ws_btr_path)
+            store.components._require_valid(store.components._inspect("BTR", btr_text), complete=True)
+            effective_btr_text = btr_text
+            battery_artifact = str(ws_btr_path)
         else:
-            store.components._path("BTR", battery["file_name"])
+            if ws_btr_path.is_file():
+                # PVsystCLI resolves ComposPV/Batteries/<name> in workspace before DataRO builtin;
+                # validate power limits against the exact file PVsyst will load at runtime.
+                effective_btr_text = store.components._read(ws_btr_path)
+                store.components._require_valid(store.components._inspect("BTR", effective_btr_text), complete=True)
             if store.components.builtin is not None and (bp := store.components._path("BTR", battery["file_name"], "builtin")).is_file():
-                store.components._require_valid(store.components._inspect("BTR", store.components._read(bp)), complete=True)
+                btr_text = store.components._read(bp)
+                store.components._require_valid(store.components._inspect("BTR", btr_text), complete=True)
+                if effective_btr_text is None:
+                    effective_btr_text = btr_text
             battery_artifact = f"builtin:{battery['file_name']}"
+        from pvsyst_auto.native.builtin_btr import check_battery_power_limits, lookup_builtin_btr, parse_btr_electrical
+        btr_info = parse_btr_electrical(effective_btr_text) if effective_btr_text is not None else lookup_builtin_btr(battery["file_name"])
+        check_battery_power_limits(
+            btr_info, battery_name=battery["file_name"],
+            series_count=battery["series_count"], parallel_count=battery["parallel_count"],
+            max_charge_ac_kw=state.get("max_charge_ac_kw"), max_discharge_ac_kw=state.get("max_discharge_ac_kw"),
+        )
         newline = "\r\n" if "\r\n" in text else "\n"
         load_record, load_profile, load_values = load_snapshot(store.workspace, load_manifest_name) if load_manifest_name is not None else (None, None, None)
         grid_profile = ""
@@ -840,5 +857,5 @@ def create_grid_storage_system(store, *, project, source_variant, new_variant, b
         initial_fields={"backend": "pvsyst_native_ac_coupled"}, exists_prefix="Choose a new storage system variant: ",
         source_changed_error="A source battery/load/template changed before creation",
         write_failure_warning="Inspect the disclosed new variant artifact before retrying; original PV template and input files remain preserved.",
-        extra_exceptions=(csv.Error,), uppercase_variant=False,
+        extra_exceptions=(csv.Error,), uppercase_variant=False, max_diff_chars=4000,
     )

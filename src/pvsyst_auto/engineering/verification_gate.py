@@ -47,6 +47,8 @@ _HIGH_SEVERITY_RED_CODES = frozenset({
 })
 _SYNTHETIC_WEATHER_SOURCES = frozenset({"synthetic_template", "monthly_synthetic", "synthetic", "unknown"})
 _SYNTHETIC_LOAD_SOURCES = frozenset({"synthetic_template", "constant", "daily_template", "synthetic"})
+_VERIFIED_TRUST_TIERS = frozenset({"datasheet_verified", "manufacturer_verified", "verified"})
+MIN_ENGINEERING_GRADE_RULES = 3
 
 
 def _opt_float(val: Any) -> float | None:
@@ -360,12 +362,11 @@ def evaluate_verification_gate(
     sel = selection_meta or {}
     used_generic = bool(sel.get("used_generic_fallback"))
 
-    for comp in prov.get("components") or ():
-        if not isinstance(comp, dict):
-            continue
+    comp_entries = [c for c in (prov.get("components") or ()) if isinstance(c, dict)]
+    for comp in comp_entries:
         role = str(comp.get("role") or "component")
         cid = str(comp.get("component_id") or comp.get("name") or role)
-        tier = str(comp.get("trust_tier") or "")
+        tier = str(comp.get("trust_tier") or "").strip().lower()
         is_gen = bool(comp.get("is_generic")) or tier == "unverified_workspace_fallback" or cid.lower().startswith("generic")
         if is_gen:
             used_generic = True
@@ -381,6 +382,9 @@ def evaluate_verification_gate(
             msg = f"{role} ({cid}) is datasheet_verified_with_assumptions{detail}."
             add_flag(yellow_flags, "ASSUMED_COMPONENT_SPECS", "provenance", msg)
             assumptions_disclosure.append(msg)
+        elif tier not in _VERIFIED_TRUST_TIERS:
+            msg = f"{role} ({cid}) lacks a verified trust_tier (got {tier or 'missing'!r}); downgraded from engineering_grade to preliminary_with_assumptions."
+            assumptions_disclosure.append(msg)
 
     if used_generic and not any(r["code"] == "UNVERIFIED_GENERIC_COMPONENT" for r in red_flags):
         add_flag(
@@ -395,6 +399,10 @@ def evaluate_verification_gate(
         msg = f"Weather input uses non-measured source '{weather_src}'; treat yield as preliminary."
         add_flag(yellow_flags, "SYNTHETIC_WEATHER_SOURCE", "provenance", msg)
         assumptions_disclosure.append(msg)
+    elif not weather_src:
+        assumptions_disclosure.append(
+            "Weather source provenance was not supplied; downgraded from engineering_grade to preliminary_with_assumptions."
+        )
 
     load_src = str(prov.get("load_source") or "").strip().lower()
     if load_src in _SYNTHETIC_LOAD_SOURCES:
@@ -406,22 +414,32 @@ def evaluate_verification_gate(
         if isinstance(raw_a, str) and raw_a.strip():
             assumptions_disclosure.append(raw_a.strip())
 
-    # 3b. Evidence completeness checks: engineering_grade requires verified provenance & full-year/covered diagnostics
-    if not (prov.get("components") or ()):
+    # 3b. Positive-evidence checks: engineering_grade requires verified components,
+    # non-synthetic weather provenance, adequate diagnostic rule coverage, and full-year proof.
+    if not comp_entries:
         assumptions_disclosure.append(
             "Component provenance was not supplied; downgraded from engineering_grade to preliminary_with_assumptions."
         )
-    if diagnostics is not None:
+    if diagnostics is None:
+        assumptions_disclosure.append(
+            "Post-simulation diagnostics were not supplied; downgraded from engineering_grade to preliminary_with_assumptions."
+        )
+    else:
         eval_cnt = diagnostics.get("evaluated_rule_count")
-        if isinstance(eval_cnt, int) and eval_cnt == 0:
+        if not isinstance(eval_cnt, int) or isinstance(eval_cnt, bool) or eval_cnt < MIN_ENGINEERING_GRADE_RULES:
+            got_cnt = eval_cnt if (isinstance(eval_cnt, int) and not isinstance(eval_cnt, bool)) else "missing"
             assumptions_disclosure.append(
-                "Zero physics diagnostic rules were evaluated (missing SFI columns); downgraded to preliminary_with_assumptions."
+                f"Insufficient physics diagnostic rule coverage ({got_cnt} evaluated < {MIN_ENGINEERING_GRADE_RULES} required); downgraded to preliminary_with_assumptions."
             )
         rows = diagnostics.get("rows")
         step_min = diagnostics.get("step_minutes")
-        if isinstance(rows, int) and isinstance(step_min, (int, float)) and step_min > 0:
+        if not (isinstance(rows, int) and not isinstance(rows, bool) and rows > 0 and isinstance(step_min, (int, float)) and not isinstance(step_min, bool) and step_min > 0):
+            assumptions_disclosure.append(
+                "Diagnostic summary lacks row/step_minutes coverage metadata proving full-year (>= 8736h) simulation; downgraded to preliminary_with_assumptions."
+            )
+        else:
             sim_hours = rows * (float(step_min) / 60.0)
-            if 0 < sim_hours < 8736.0:
+            if sim_hours < 8736.0:
                 assumptions_disclosure.append(
                     f"Simulation CSV covers {sim_hours:.1f} hours (< 8736h full-year threshold); yield is preliminary."
                 )

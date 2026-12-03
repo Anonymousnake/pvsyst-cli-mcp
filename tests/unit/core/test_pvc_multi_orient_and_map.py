@@ -46,8 +46,9 @@ def _fixed_geom_and_inst(
     c_az, s_az = math.cos(az_rad), math.sin(az_rad)
 
     def _to_world(du: float, dv: float, dz: float) -> tuple[float, float, float]:
-        wx = cx + du * c_az + dv * s_az
-        wy = cy - du * s_az + dv * c_az
+        # Standard GIS/PVcase ENU (+X=East, +Y=North) is rotated 180 deg in XY relative to PVsyst native (+X=West, +Y=South).
+        wx = -(cx + du * c_az + dv * s_az)
+        wy = -(cy - du * s_az + dv * c_az)
         return (wx, wy, z_base + dz)
 
     top = [

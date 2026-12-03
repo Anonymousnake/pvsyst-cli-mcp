@@ -455,15 +455,38 @@ def diagnose_simulation_csv(
 
     earray_kwh = _to_kwh(sums["EArray"], units.get("EArray", ""), step_hours) if "EArray" in idx else None
     egrid_kwh = _to_kwh(sums["E_Grid"], units.get("E_Grid", ""), step_hours) if "E_Grid" in idx else None
+    esolar_kwh = _to_kwh(sums["E_Solar"], units.get("E_Solar", ""), step_hours) if "E_Solar" in idx else None
     globinc_kwh_m2 = _to_kwh_m2(sums["GlobInc"], units.get("GlobInc", ""), step_hours) if "GlobInc" in idx else None
     base_kwh = earray_kwh if (earray_kwh is not None and earray_kwh > 0) else egrid_kwh
     base_denom_col = "EArray" if (earray_kwh is not None and earray_kwh > 0) else "E_Grid"
+    delivered_kwh = (
+        (max(0.0, egrid_kwh) if egrid_kwh is not None else 0.0)
+        + (max(0.0, esolar_kwh) if esolar_kwh is not None else 0.0)
+    ) if (egrid_kwh is not None or esolar_kwh is not None) else None
 
     def _base_denom_skip() -> tuple[str, list[str]]:
         bad = [c for c in ("EArray", "E_Grid") if c in idx and _to_kwh(sums[c], units.get(c, ""), step_hours) is None]
         return ("unrecognized_unit", bad) if (bad and base_kwh is None) else ("no_denominator", ["EArray", "E_Grid"])
 
     # --- 1. PR & Energy Integrity ---
+    sys_flags_raw = ((vc_info or {}).get("system_parameters") or {}).get("Flags") or ""
+    sys_zero_export = bool(re.fullmatch(r"\$[0-9A-Fa-f]{1,8}", sys_flags_raw) and (int(sys_flags_raw[1:], 16) & 0x08000000))
+    gs_info = (vc_info or {}).get("grid_storage") if isinstance((vc_info or {}).get("grid_storage"), dict) else {}
+    is_zero_export = bool(sys_zero_export or gs_info.get("allow_grid_export") is False)
+    curt_candidates = [
+        (c, val) for c in ("EGrdLim", "EUnused")
+        if c in idx and (val := _to_kwh(sums[c], units.get(c, ""), step_hours)) is not None
+    ]
+    pre_curt_col, pre_curt_kwh = max(curt_candidates, key=lambda pair: abs(pair[1])) if curt_candidates else (None, None)
+    curt_abs_kwh = abs(pre_curt_kwh) if (pre_curt_kwh is not None and abs(pre_curt_kwh) > 0.0) else 0.0
+    curt_share_pct = (
+        (curt_abs_kwh / (delivered_kwh + curt_abs_kwh)) * 100.0
+        if (delivered_kwh is not None and delivered_kwh > 0.0 and curt_abs_kwh > 0.0)
+        else None
+    )
+    high_curtailment = curt_share_pct is not None and curt_share_pct > 10.0
+    effective_pr_uncurtailed: float | None = None
+
     weighted_pr = (weighted_pr_num / weighted_pr_den) if weighted_pr_den > 0 else None
     if weighted_pr is not None:
         record_coverage("PR_TOO_LOW", True, ["PR", "GlobInc"])
@@ -472,11 +495,28 @@ def diagnose_simulation_csv(
         pr_max = cfg["bifacial_pr_max"] if is_bifacial else cfg["pr_max"]
         if weighted_pr < pr_min:
             ctx = f" (NModSerie={sub0.get('NModSerie')}, NStringCh={sub0.get('NStringCh')})" if sub0 else ""
-            add("PR_TOO_LOW", "critical" if weighted_pr < 0.50 else "high", "pr_integrity", "PR", weighted_pr, pr_min, "ratio",
-                f"Irradiance-weighted PR ({weighted_pr:.4f}) is below expected minimum ({pr_min:.2f}){ctx}.",
-                "Severe inverter clipping/overvoltage, heavy shading, curtailment, or mis-sized strings/MPPT.",
-                ["Inspect IL_Vmax, IL_Pmax, GlobShd/ShdElec, and EGrdLim columns.",
-                 "Check string length (NModSerie), DC/AC ratio, and shading geometry in .VC0."])
+            if high_curtailment and delivered_kwh is not None and delivered_kwh > 0.0 and curt_abs_kwh > 0.0:
+                effective_pr_uncurtailed = weighted_pr * (delivered_kwh + curt_abs_kwh) / delivered_kwh
+                ze_prefix = "zero-export mode (allow_grid_export=false) and " if is_zero_export else ""
+                if effective_pr_uncurtailed >= pr_min:
+                    add("PR_TOO_LOW", "info", "shading_soiling_curtailment", "PR", weighted_pr, pr_min, "ratio",
+                        f"Apparent PR ({weighted_pr:.4f}) is reduced by {ze_prefix}{curt_share_pct:.1f}% curtailment ({pre_curt_col}); "
+                        f"effective uncurtailed PR is ~{effective_pr_uncurtailed:.4f} (normal >= {pr_min:.2f}){ctx}.",
+                        "Expected apparent PR reduction under zero-export or high grid/battery curtailment, not a string-sizing or shading fault.",
+                        ["Review GRID_CURTAILMENT_HIGH and evaluate larger storage capacity, load shifting, or partial grid export."])
+                else:
+                    add("PR_TOO_LOW", "critical" if effective_pr_uncurtailed < 0.50 else "high", "pr_integrity", "PR", weighted_pr, pr_min, "ratio",
+                        f"Apparent PR ({weighted_pr:.4f}) is reduced by {ze_prefix}{curt_share_pct:.1f}% curtailment ({pre_curt_col}), "
+                        f"and effective uncurtailed PR (~{effective_pr_uncurtailed:.4f}) remains below {pr_min:.2f}{ctx}.",
+                        "Combined grid/zero-export curtailment plus underlying inverter, shading, or sizing losses.",
+                        ["Review GRID_CURTAILMENT_HIGH first, then inspect IL_Vmax, IL_Pmax, and GlobShd/ShdElec."])
+            else:
+                ze_note = " (zero-export mode is active, but no significant curtailment was measured in EUnused/EGrdLim)" if is_zero_export else ""
+                add("PR_TOO_LOW", "critical" if weighted_pr < 0.50 else "high", "pr_integrity", "PR", weighted_pr, pr_min, "ratio",
+                    f"Irradiance-weighted PR ({weighted_pr:.4f}) is below expected minimum ({pr_min:.2f}){ze_note}{ctx}.",
+                    "Severe inverter clipping/overvoltage, heavy shading, curtailment, or mis-sized strings/MPPT.",
+                    ["Inspect IL_Vmax, IL_Pmax, GlobShd/ShdElec, and EUnused/EGrdLim columns.",
+                     "Check string length (NModSerie), DC/AC ratio, and shading geometry in .VC0."])
         elif weighted_pr > pr_max:
             add("PR_TOO_HIGH", "high", "pr_integrity", "PR", weighted_pr, pr_max, "ratio",
                 f"Irradiance-weighted PR ({weighted_pr:.4f}) exceeds physical upper bound ({pr_max:.2f}).",
@@ -634,8 +674,8 @@ def diagnose_simulation_csv(
     if not present_curt:
         record_coverage("GRID_CURTAILMENT_HIGH", False, ["EGrdLim", "EUnused"], reason="missing_column")
     else:
-        curt_col = next((c for c in present_curt if _to_kwh(sums[c], units.get(c, ""), step_hours) is not None), present_curt[0])
-        curt_kwh = _to_kwh(sums[curt_col], units.get(curt_col, ""), step_hours)
+        curt_col = pre_curt_col if pre_curt_col is not None else present_curt[0]
+        curt_kwh = pre_curt_kwh if pre_curt_col is not None else _to_kwh(sums[curt_col], units.get(curt_col, ""), step_hours)
         if curt_kwh is None:
             record_coverage("GRID_CURTAILMENT_HIGH", False, present_curt, reason="unrecognized_unit")
         elif not (base_kwh and base_kwh > 0):
@@ -651,6 +691,8 @@ def diagnose_simulation_csv(
                             f"{grid_limit_context['active_dispatch_cap_kw']:.2f} kW "
                             f"(not {grid_limit_context['configured_limit']:g} kW); native EApGrid can "
                             f"legitimately exceed {grid_limit_context['configured_limit']:g} kVA.")
+                elif is_zero_export:
+                    hint = "Zero-export mode (allow_grid_export=false) curtails PV surplus when local load and battery are saturated."
                 else:
                     hint = "Active grid injection limit (PLimGrid) or full battery preventing PV export."
                 add("GRID_CURTAILMENT_HIGH", "medium", "shading_soiling_curtailment", f"{curt_col} / EArray", pct, cfg["curtailment_max_pct"], "%",

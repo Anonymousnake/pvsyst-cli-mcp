@@ -7,9 +7,8 @@ from decimal import Decimal
 from typing import Any
 
 from pvsyst_auto.pvobject import ASSIGNMENT, Profile, direct_fields, finite, objects, one, pan_validation_fields, replace_value, root_block
-from pvsyst_auto.energy.system import _layout
 from pvsyst_auto.native.headless import strip_result_cache
-from pvsyst_auto.project.circuit import inventory as grid_inventory
+from pvsyst_auto.project.circuit import circuit_nodes as circuit_roots, inventory as grid_inventory
 from pvsyst_auto.project.variant_updates import run_new_variant_transaction
 from pvsyst_auto.validation import NATIVE_TEXT, NATIVE_TEXT_OR_SEED, SEED_LABEL, TEXT_LABEL
 
@@ -155,7 +154,28 @@ def _resolve_pan_stc(components, pan_name: str) -> dict | None:
     return None
 
 
-def _parse_string_node(lines, node):
+def _dc_layout(lines):
+    blocks = objects("".join(lines))
+    mains = [b for b in blocks if b.object_type == "pvMainArray"]
+    subs = [b for b in blocks if b.object_type == "pvSubArray"]
+    circuits = [b for b in blocks if b.object_type == "pvCircuit"]
+    if (len(mains) != 1 or mains[0].path != "PVObject_PVMainArray" or not mains[0].end_line
+            or not subs or any(not s.end_line or s.path != "PVObject_PVMainArray/PVObject_" for s in subs)
+            or len(circuits) != 1 or circuits[0].path != "PVObject_PVMainArray/PVObject_SystemCircuit" or not circuits[0].end_line):
+        raise ValueError("Requires one complete owning main array, at least one subarray, and native circuit")
+    subs_by_id: dict[int, Any] = {}
+    for sub in subs:
+        sid_raw = sub.one("SubArrayId")[1]
+        if not sid_raw.isdigit() or int(sid_raw) < 1:
+            raise ValueError("SubArrayId must be a positive integer")
+        sid = int(sid_raw)
+        if sid in subs_by_id:
+            raise ValueError(f"Duplicate SubArrayId {sid}")
+        subs_by_id[sid] = sub
+    return mains[0], subs_by_id, circuit_roots(lines), circuits[0]
+
+
+def _parse_string_node(lines, node, valid_sub_ids: set[int] | None = None):
     stack, spans, sub_id_line, sub_id = [], [], None, None
     for index in range(node.line, node.end_line - 1):
         if not (raw := lines[index].rstrip("\r\n")).strip():
@@ -182,47 +202,73 @@ def _parse_string_node(lines, node):
             sub_id_line, sub_id = index, int(value)
         else:
             raise ValueError(f"Unsupported StringNode field: {key}")
-    if stack or len(spans) > 1 or sub_id_line is None or sub_id != 1:
-        raise ValueError("Requires uniform StringNode geometry belonging to SubArrayId=1")
+    allowed = valid_sub_ids if valid_sub_ids is not None else {1}
+    if stack or len(spans) > 1 or sub_id_line is None or sub_id not in allowed:
+        raise ValueError("Requires uniform StringNode geometry referencing a declared SubArrayId")
     if not spans:
-        return {"node": node, "sub_id_line": sub_id_line, "res_line": None, "resistance": None}
+        return {"node": node, "sub_id": sub_id, "sub_id_line": sub_id_line, "res_line": None, "resistance": None}
     inner = [(i, lines[i].strip()) for i in range(spans[0][0] + 1, spans[0][1]) if lines[i].strip()]
     if len(inner) != 1:
         raise ValueError("StringNode CableDefinition must carry only Resistance")
     if not (res_match := _RES_LINE.fullmatch(inner[0][1])):
         raise ValueError("Requires native mOhm resistance records")
-    return {"node": node, "sub_id_line": sub_id_line, "res_line": inner[0][0], "resistance": _number(res_match[1])}
+    return {"node": node, "sub_id": sub_id, "sub_id_line": sub_id_line, "res_line": inner[0][0], "resistance": _number(res_match[1])}
 
 
-def _state(lines):
-    layout = _layout(lines)
-    sub = layout[2]
+def _subarray_dc_state(sub, nodes_for_sub: list[dict]) -> dict:
     if not _HEX_FLAG.fullmatch(flags := sub.one("Flags")[1]):
         raise ValueError("Unsupported native DC mode flags")
     resistance, percent = _number(sub.one("RSCablageCh")[1]), _number(sub.one("RSCablagePC")[1])
-    parsed_nodes, stack = [], list(layout[3])
-    while stack:
-        node = stack.pop(0)
-        if node.kind == "StringNode":
-            parsed_nodes.append(_parse_string_node(lines, node))
-        stack[:0] = list(node.children)
-    if not parsed_nodes:
-        raise ValueError("Requires at least one StringNode in the circuit")
-    has_cables = [item["resistance"] is not None for item in parsed_nodes]
+    if not nodes_for_sub:
+        raise ValueError("Requires at least one StringNode for each subarray in the circuit")
+    has_cables = [item["resistance"] is not None for item in nodes_for_sub]
     if any(has_cables) and not all(has_cables):
         raise ValueError("StringNode cable definitions must be uniform across the subarray")
-    circuit_res = parsed_nodes[0]["resistance"] if all(has_cables) else None
-    if circuit_res is not None and any(item["resistance"] != circuit_res for item in parsed_nodes):
+    circuit_res = nodes_for_sub[0]["resistance"] if all(has_cables) else None
+    if circuit_res is not None and any(item["resistance"] != circuit_res for item in nodes_for_sub):
         raise ValueError("StringNode resistances must agree across the subarray")
     state = {
         "mode": "percent" if (int(flags[1:], 16) & 0x01) else "resistance",
         "resistance_mohm": str(resistance), "loss_percent": str(percent),
         "circuit_resistance_mohm": str(circuit_res) if circuit_res is not None else None,
-        "cable_definition_present": circuit_res is not None, "string_groups": len(parsed_nodes),
+        "cable_definition_present": circuit_res is not None, "string_groups": len(nodes_for_sub),
     }
     if circuit_res is not None and circuit_res.quantize(Decimal("0.001")) != resistance:
         state.update(resistance_difference_mohm=str(abs(circuit_res - resistance)), issues=["Native StringNode resistance and subarray summary must agree"])
-    return state, layout, parsed_nodes
+    return state
+
+
+def _state(lines):
+    main, subs_by_id, roots, circuit = _dc_layout(lines)
+    valid_ids = set(subs_by_id)
+    parsed_nodes, stack = [], list(roots)
+    while stack:
+        node = stack.pop(0)
+        if node.kind == "StringNode":
+            parsed_nodes.append(_parse_string_node(lines, node, valid_ids))
+        stack[:0] = list(node.children)
+    if not parsed_nodes:
+        raise ValueError("Requires at least one StringNode in the circuit")
+    by_sub: dict[int, list[dict]] = {sid: [] for sid in subs_by_id}
+    for item in parsed_nodes:
+        by_sub[item["sub_id"]].append(item)
+    sub_states = {sid: _subarray_dc_state(subs_by_id[sid], by_sub[sid]) for sid in sorted(subs_by_id)}
+    layout = (main, subs_by_id, roots, circuit)
+    if len(sub_states) == 1:
+        only_state = next(iter(sub_states.values()))
+        return only_state, layout, by_sub
+    modes = {s["mode"] for s in sub_states.values()}
+    issues = [f"SubArray {sid}: {msg}" for sid, s in sub_states.items() for msg in s.get("issues", ())]
+    agg = {
+        "mode": next(iter(modes)) if len(modes) == 1 else "mixed",
+        "multi_subarray": True,
+        "subarray_count": len(sub_states),
+        "string_groups": len(parsed_nodes),
+        "cable_definition_present": all(s["cable_definition_present"] for s in sub_states.values()),
+        "subarrays": [{"subarray_id": sid, **s} for sid, s in sub_states.items()],
+        **({"issues": issues} if issues else {}),
+    }
+    return agg, layout, by_sub
 
 
 def dc_cabling_state(lines):
@@ -232,15 +278,17 @@ def dc_cabling_state(lines):
         return {"mode": "unsupported", "issues": [str(exc)]}
 
 
-def _dc_profile(store, lines):
+def _dc_profile(store, lines, target_subarray_id: int | None = None):
     root = root_block(lines)
     if root.one("Version")[1] not in NATIVE_TEXT_OR_SEED:
         raise ValueError(f"Requires a native {SEED_LABEL} variant")
     if not _HEX_FLAG.fullmatch(root.one("Flags")[1]):
         raise ValueError("Root Flags must be hexadecimal")
     arrays, system = store._sections(lines)
-    if system is None or len(arrays) != 1:
-        raise ValueError("Requires one pvSystem and one subarray")
+    if system is None or not arrays:
+        raise ValueError("Requires one pvSystem and at least one subarray")
+    if target_subarray_id is not None and target_subarray_id not in arrays:
+        raise ValueError(f"SubArrayId {target_subarray_id} does not exist (available: {sorted(arrays)})")
     sys_root = root_block(lines, system)
     if sys_root.one("SystemType")[1] != "Grid":
         raise ValueError("Requires Grid pvSystem for DC cabling")
@@ -250,33 +298,44 @@ def _dc_profile(store, lines):
         raise ValueError("A pvMainArray section is required")
     main_root = root_block(lines, main)
     m_flags, m_flags2 = main_root.one("Flags")[1], main_root.one("Flags2")[1]
-    if not _HEX_FLAG.fullmatch(m_flags) or not _HEX_FLAG.fullmatch(m_flags2) or int(m_flags2[1:], 16) != 0x082A:
+    if not _HEX_FLAG.fullmatch(m_flags) or not _HEX_FLAG.fullmatch(m_flags2) or (int(m_flags2[1:], 16) & ~0x00100000) != 0x082A:
         raise ValueError("Main array requires native hex Flags and Flags2=$082A")
-    sub_root = root_block(lines, next(iter(arrays.values())))
-    s_flags2 = sub_root.one("Flags2")[1]
-    if (sub_root.one("Version")[1] not in NATIVE_TEXT_OR_SEED or not _HEX_FLAG.fullmatch(sub_root.one("Flags")[1])
-            or not _HEX_FLAG.fullmatch(s_flags2) or int(s_flags2[1:], 16) != 0x20):
-        raise ValueError(f"Subarray requires native {SEED_LABEL} hex Flags and Flags2=$20")
-    strings, mod_serie = sub_root.one("NStringCh")[1], sub_root.one("NModSerie")[1]
-    if (sub_root.one("NoOrientation")[1] != "1" or not strings.isdigit() or int(strings) < 1
-            or not mod_serie.isdigit() or int(mod_serie) < 1 or sub_root.one("NStrOrient1")[1] != strings):
-        raise ValueError("Requires all strings on orientation 1 with positive NModSerie and NStrOrient1 == NStringCh")
-    if any(k.startswith("NStrOrient") and k != "NStrOrient1" and sub_root.one(k)[1] != "0" for k in sub_root.fields):
-        raise ValueError("Every other NStrOrient* must be zero")
-    store._orientation_list(lines)
-    store._ordinary_fixed_plane(lines, store._orientation(lines, 1), allow_missing_flags=True, allow_sheds=True)
+    target_ids = [target_subarray_id] if target_subarray_id is not None else sorted(arrays)
+    _, orient_groups = store._orientation_list(lines)
+    valid_orient_ids = {g[2] for g in orient_groups}
+    for sid in target_ids:
+        sub_root = root_block(lines, arrays[sid])
+        s_flags2 = sub_root.one("Flags2")[1]
+        if (sub_root.one("Version")[1] not in NATIVE_TEXT_OR_SEED or not _HEX_FLAG.fullmatch(sub_root.one("Flags")[1])
+                or not _HEX_FLAG.fullmatch(s_flags2) or int(s_flags2[1:], 16) not in (0x20, 0x21)):
+            raise ValueError(f"Subarray {sid} requires native {SEED_LABEL} hex Flags and Flags2=$20/$21")
+        strings, mod_serie = sub_root.one("NStringCh")[1], sub_root.one("NModSerie")[1]
+        no_orient = sub_root.one("NoOrientation")[1]
+        if (not no_orient.isdigit() or int(no_orient) not in valid_orient_ids
+                or not strings.isdigit() or int(strings) < 1 or not mod_serie.isdigit() or int(mod_serie) < 1):
+            raise ValueError(f"Subarray {sid} requires valid NoOrientation and positive NModSerie/NStringCh")
+        if len(arrays) == 1 and int(no_orient) == 1 and "NoOrientation2" not in sub_root.fields:
+            if sub_root.one("NStrOrient1")[1] != strings:
+                raise ValueError("Requires all strings on orientation 1 with positive NModSerie and NStrOrient1 == NStringCh")
+            if any(k.startswith("NStrOrient") and k != "NStrOrient1" and sub_root.one(k)[1] != "0" for k in sub_root.fields):
+                raise ValueError("Every other NStrOrient* must be zero")
+    if len(arrays) == 1 and len(valid_orient_ids) == 1 and 1 in valid_orient_ids:
+        ori_blk = store._orientation(lines, 1)
+        ft = next((m[4] for ln in lines[ori_blk[0]:ori_blk[1]] if (m := ASSIGNMENT.fullmatch(ln.rstrip("\r\n"))) and m[2] == "FieldType"), None)
+        if ft not in ("TrackHorizNSAxis", "UnlimTracking", "Dome", "DomeBackfaces"):
+            store._ordinary_fixed_plane(lines, ori_blk, allow_missing_flags=True, allow_sheds=True)
     if any(b.object_type in ("pvLoad", "pvGridStorage") for b in objects("".join(lines))):
         raise ValueError("Load and storage objects are outside DC cabling scope")
     if any(re.match(r"\s*(?:P50_P90|PVObject_Horizon)\s*=", line) for line in lines):
         raise ValueError("P50/P90 and saved horizon objects are outside DC cabling scope")
     if grid_inventory(lines, arrays)["counts_valid"] is not True:
         raise ValueError("Requires complete consistent native grid counts")
-    state, layout, parsed_nodes = _state(lines)
+    state, layout, nodes_by_sub = _state(lines)
     if state.get("issues"):
         raise ValueError("; ".join(state["issues"]))
-    if layout[6].one("Version")[1] not in NATIVE_TEXT_OR_SEED or layout[6].one("Flags")[1] != "$00":
+    if layout[3].one("Version")[1] not in NATIVE_TEXT_OR_SEED or layout[3].one("Flags")[1] != "$00":
         raise ValueError(f"Requires native {SEED_LABEL} circuit Flags=$00")
-    return state, layout, parsed_nodes
+    return state, layout, nodes_by_sub
 
 
 def _format_res(value: Decimal) -> str:
@@ -287,14 +346,17 @@ def _format_res(value: Decimal) -> str:
 
 
 def create_dc_cabling_variant(store, *, project, source_variant, new_variant, dc, dry_run=True, variant_name=None, add_utf8_bom=False):
-    """Preview or create a NEW VC configuring DC cabling resistance (mOhm) or STC loss (%)."""
+    """Preview or create a NEW VC configuring DC cabling resistance (mOhm) or STC loss (%) on one or all subarrays."""
     parsed = {}
 
     def preflight():
-        if not isinstance(dc, dict) or set(dc) != {"mode", "value"} or dc["mode"] not in ("resistance", "percent"):
-            raise ValueError("DC input requires only mode ('resistance' or 'percent') and value")
+        if not isinstance(dc, dict) or not {"mode", "value"} <= set(dc) or (set(dc) - {"mode", "value", "subarray_id"}) or dc["mode"] not in ("resistance", "percent"):
+            raise ValueError("DC input requires mode ('resistance' or 'percent'), value, and optional subarray_id")
         if type(dc["value"]) not in (int, float):
             raise ValueError("DC value must be a strict finite number")
+        sub_id = dc.get("subarray_id")
+        if sub_id is not None and (type(sub_id) is not int or sub_id < 1):
+            raise ValueError("DC subarray_id must be a positive integer")
         value = _number(dc["value"])
         if len(format(value, "f")) > 20:
             raise ValueError("DC value exceeds 20 characters")
@@ -302,60 +364,82 @@ def create_dc_cabling_variant(store, *, project, source_variant, new_variant, dc
             raise ValueError("DC loss percent must be in [0, 99) with at most 0.01 precision (PVsystCLI simulation limit <99%)")
         if dc["mode"] == "resistance" and value != value.quantize(Decimal("0.001")):
             raise ValueError("DC resistance (mOhm) supports at most 0.001 precision")
-        parsed.update(mode=dc["mode"], value=value)
+        parsed.update(mode=dc["mode"], value=value, subarray_id=sub_id)
 
     def build(*, text, lines, **_):
-        mode, value = parsed["mode"], parsed["value"]
-        _, layout, parsed_nodes = _dc_profile(store, lines)
-        main, sub = layout[1], layout[2]
-        n_mod_serie, n_string_ch, pan_name = int(sub.one("NModSerie")[1]), int(sub.one("NStringCh")[1]), sub.one("PVModule")[1]
-        pan_info = _resolve_pan_stc(store.components, pan_name)
-        warnings = []
-        if pan_info is not None:
-            r_array_stc_mohm = (n_mod_serie * pan_info["vmp_stc"] / (n_string_ch * pan_info["imp_stc"])) * 1000.0
-            if mode == "percent":
-                res_decimal = Decimal("0") if value == 0 else Decimal(f"{(float(value) / 100.0) * r_array_stc_mohm:.12g}")
-                pct_decimal = value.quantize(Decimal("0.01"))
-            else:
-                res_decimal = value
-                pct_decimal = Decimal(f"{(float(value) / r_array_stc_mohm) * 100.0:.2f}")
-                if pct_decimal >= 99:
-                    raise ValueError(f"Resistance {value} mOhm corresponds to {pct_decimal:.2f}% STC loss, which exceeds PVsystCLI simulation limit (<99%).")
-        else:
-            if mode == "percent":
-                raise ValueError(f"Module {pan_name!r} is a built-in encrypted or unreadable .PAN reference: percent mode requires readable STC Vmp/Imp. Use mode='resistance' (mOhm) instead.")
-            res_decimal, pct_decimal = value, Decimal("0.00")
-            warnings.append(f"Module {pan_name!r} has no readable local text .PAN; RSCablagePC is stored as 0.00 and PVsystCLI evaluates DC ohmic loss directly from StringNode Resistance (mOhm).")
-        res_str, ch_str, pc_str = _format_res(res_decimal), f"{res_decimal:.3f}", f"{pct_decimal:.2f}"
+        mode, value, target_sid = parsed["mode"], parsed["value"], parsed["subarray_id"]
+        _, layout, nodes_by_sub = _dc_profile(store, lines, target_subarray_id=target_sid)
+        main, subs_by_id = layout[0], layout[1]
+        target_ids = [target_sid] if target_sid is not None else sorted(subs_by_id)
         main_flags_int = int(main.one("Flags")[1][1:], 16) | 0x01800000
-        sub_flags_int = int(sub.one("Flags")[1][1:], 16)
-        sub_flags_int = (sub_flags_int | 0x01800005) if mode == "percent" else ((sub_flags_int | 0x01800000) & ~0x00000005)
         newline = "\r\n" if "\r\n" in text else "\n"
-        edits = [(idx, idx + 1, [replace_value(lines[idx], val)]) for idx, val in (
-            (main.one("Flags")[0], f"${main_flags_int:08X}"), (sub.one("Flags")[0], f"${sub_flags_int:08X}"),
-            (sub.one("RSCablageCh")[0], ch_str), (sub.one("RSCablagePC")[0], pc_str),
-        )]
-        for item in parsed_nodes:
-            if item["res_line"] is not None:
-                idx = item["res_line"]
-                edits.append((idx, idx + 1, [replace_value(lines[idx], f"{res_str} m\u03a9")]))
+        edits = [(main.one("Flags")[0], main.one("Flags")[0] + 1, [replace_value(lines[main.one("Flags")[0]], f"${main_flags_int:08X}")])]
+        warnings: list[str] = []
+        pan_cache: dict[str, dict | None] = {}
+        expected_by_sub: dict[int, tuple[Decimal, Decimal]] = {}
+        first_pan_info = None
+        for sid in target_ids:
+            sub = subs_by_id[sid]
+            n_mod_serie, n_string_ch, pan_name = int(sub.one("NModSerie")[1]), int(sub.one("NStringCh")[1]), sub.one("PVModule")[1]
+            if pan_name not in pan_cache:
+                pan_cache[pan_name] = _resolve_pan_stc(store.components, pan_name)
+            pan_info = pan_cache[pan_name]
+            if first_pan_info is None and pan_info is not None:
+                first_pan_info = pan_info
+            if pan_info is not None:
+                r_array_stc_mohm = (n_mod_serie * pan_info["vmp_stc"] / (n_string_ch * pan_info["imp_stc"])) * 1000.0
+                if mode == "percent":
+                    res_decimal = Decimal("0") if value == 0 else Decimal(f"{(float(value) / 100.0) * r_array_stc_mohm:.12g}")
+                    pct_decimal = value.quantize(Decimal("0.01"))
+                else:
+                    res_decimal = value
+                    pct_decimal = Decimal(f"{(float(value) / r_array_stc_mohm) * 100.0:.2f}")
+                    if pct_decimal >= 99:
+                        raise ValueError(f"Subarray {sid}: Resistance {value} mOhm corresponds to {pct_decimal:.2f}% STC loss, which exceeds PVsystCLI simulation limit (<99%).")
             else:
-                idx = item["sub_id_line"]
-                indent = re.match(r"[ \t]*", lines[idx]).group(0)
-                edits.append((idx, idx, [f"{indent}CableDefinition=Start{newline}", f"{indent}    Resistance={res_str} m\u03a9{newline}", f"{indent}CableDefinition=End{newline}"]))
+                if mode == "percent":
+                    raise ValueError(f"Module {pan_name!r} is a built-in encrypted or unreadable .PAN reference: percent mode requires readable STC Vmp/Imp. Use mode='resistance' (mOhm) instead.")
+                res_decimal, pct_decimal = value, Decimal("0.00")
+                warn_msg = f"Module {pan_name!r} has no readable local text .PAN; RSCablagePC is stored as 0.00 and PVsystCLI evaluates DC ohmic loss directly from StringNode Resistance (mOhm)."
+                if warn_msg not in warnings:
+                    warnings.append(warn_msg)
+            expected_by_sub[sid] = (res_decimal, pct_decimal)
+            res_str, ch_str, pc_str = _format_res(res_decimal), f"{res_decimal:.3f}", f"{pct_decimal:.2f}"
+            sub_flags_int = int(sub.one("Flags")[1][1:], 16)
+            sub_flags_int = (sub_flags_int | 0x01800005) if mode == "percent" else ((sub_flags_int | 0x01800000) & ~0x00000005)
+            for idx, val in ((sub.one("Flags")[0], f"${sub_flags_int:08X}"), (sub.one("RSCablageCh")[0], ch_str), (sub.one("RSCablagePC")[0], pc_str)):
+                edits.append((idx, idx + 1, [replace_value(lines[idx], val)]))
+            for item in nodes_by_sub[sid]:
+                if item["res_line"] is not None:
+                    idx = item["res_line"]
+                    edits.append((idx, idx + 1, [replace_value(lines[idx], f"{res_str} m\u03a9")]))
+                else:
+                    idx = item["sub_id_line"]
+                    indent = re.match(r"[ \t]*", lines[idx]).group(0)
+                    edits.append((idx, idx, [f"{indent}CableDefinition=Start{newline}", f"{indent}    Resistance={res_str} m\u03a9{newline}", f"{indent}CableDefinition=End{newline}"]))
         candidate_lines = list(lines)
         for start, end, replacement in sorted(edits, key=lambda pair: pair[0], reverse=True):
             candidate_lines[start:end] = replacement
         candidate_lines, _ = strip_result_cache(candidate_lines)
 
         def verify(checked, _, res):
-            verified, _, _ = _dc_profile(store, checked)
-            if (verified["mode"] != mode or not verified["cable_definition_present"]
-                    or Decimal(verified["resistance_mohm"]) != res_decimal.quantize(Decimal("0.001"))
-                    or Decimal(verified["loss_percent"]) != pct_decimal.quantize(Decimal("0.01"))):
-                raise ValueError("Candidate DC cabling fields did not read back the requested values")
+            verified, _, _ = _dc_profile(store, checked, target_subarray_id=target_sid)
+            if verified.get("multi_subarray"):
+                by_id = {s["subarray_id"]: s for s in verified["subarrays"]}
+                for sid, (exp_res, exp_pct) in expected_by_sub.items():
+                    got = by_id[sid]
+                    if (got["mode"] != mode or not got["cable_definition_present"]
+                            or Decimal(got["resistance_mohm"]) != exp_res.quantize(Decimal("0.001"))
+                            or Decimal(got["loss_percent"]) != exp_pct.quantize(Decimal("0.01"))):
+                        raise ValueError(f"Candidate DC cabling fields on subarray {sid} did not read back the requested values")
+            else:
+                exp_res, exp_pct = next(iter(expected_by_sub.values()))
+                if (verified["mode"] != mode or not verified["cable_definition_present"]
+                        or Decimal(verified["resistance_mohm"]) != exp_res.quantize(Decimal("0.001"))
+                        or Decimal(verified["loss_percent"]) != exp_pct.quantize(Decimal("0.01"))):
+                    raise ValueError("Candidate DC cabling fields did not read back the requested values")
             res["dc"] = verified
-            res["pan_stc"] = ({**{k: pan_info[k] for k in ("pan", "library", "source")}, "vmp_stc": round(pan_info["vmp_stc"], 6), "imp_stc": round(pan_info["imp_stc"], 6)} if pan_info is not None else None)
+            res["pan_stc"] = ({**{k: first_pan_info[k] for k in ("pan", "library", "source")}, "vmp_stc": round(first_pan_info["vmp_stc"], 6), "imp_stc": round(first_pan_info["imp_stc"], 6)} if first_pan_info is not None else None)
             res["warnings"].extend([*warnings, "Only pvMainArray/pvSubArray DC cabling flags, RSCablageCh/PC, and StringNode CableDefinition records change; other hardware, topology, shading, and source files stay inherited."])
 
         return {"candidate_lines": candidate_lines, "verify": verify}

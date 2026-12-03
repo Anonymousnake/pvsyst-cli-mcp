@@ -88,6 +88,9 @@ def filter_pvc_subset(parsed: dict[str, Any], pvc_subset: str | None) -> dict[st
     terrain_pts = list(parsed.get("terrain_points") or ())
     filtered: dict[str, Any] = {
         "format": parsed.get("format", "pvc_1.4.1"),
+        "coordinate_system": parsed.get("coordinate_system", "gis_enu"),
+        "xy_rotated_180_to_pvsyst": parsed.get("xy_rotated_180_to_pvsyst", True),
+        "hemisphere": parsed.get("hemisphere", "north"),
         "file_name": parsed.get("file_name", ""),
         "scene_kind": pvc_subset,
         "pvc_subset": pvc_subset,
@@ -117,6 +120,7 @@ def filter_pvc_subset(parsed: dict[str, Any], pvc_subset: str | None) -> dict[st
         "obstacles": obstacles,
         "terrain_points": terrain_pts,
     }
+    is_south = parsed.get("hemisphere") == "south"
     if pvc_subset == "fixed":
         weights = [float(t["long_shed_m"]) * float(t["larg_shed_m"]) for t in selected]
         total_w = sum(weights) or 1.0
@@ -125,7 +129,7 @@ def filter_pvc_subset(parsed: dict[str, Any], pvc_subset: str | None) -> dict[st
         filtered.update(
             dominant_tilt_deg=round(dom_t, 2),
             dominant_azimuth_deg=round(dom_a, 2),
-            pitch_estimate_m=estimate_pvc_pitch(selected, tracker=False, az_deg=dom_a),
+            pitch_estimate_m=estimate_pvc_pitch(selected, tracker=False, az_deg=(-dom_a if is_south else dom_a)),
         )
     else:
         weights = [float(t["long_shed_m"]) * float(t["larg_shed_m"]) for t in selected]
@@ -134,7 +138,7 @@ def filter_pvc_subset(parsed: dict[str, Any], pvc_subset: str | None) -> dict[st
             dominant_axis_azimuth_deg=round(dom_ax, 2),
             min_phi_deg=min(float(t["min_phi_deg"]) for t in selected),
             max_phi_deg=max(float(t["max_phi_deg"]) for t in selected),
-            pitch_estimate_m=estimate_pvc_pitch(selected, tracker=True, az_deg=dom_ax),
+            pitch_estimate_m=estimate_pvc_pitch(selected, tracker=True, az_deg=(-dom_ax if is_south else dom_ax)),
         )
     return filtered
 
@@ -158,6 +162,7 @@ def cluster_fixed_pvc_orientations(
     tolerance_deg: float,
     *,
     max_orientations: int = MAX_PVC_ORIENTATIONS,
+    is_south: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Cluster fixed .pvc tables by circular azimuth + tilt distance into 1..max_orientations Orientations."""
     if not tables:
@@ -293,7 +298,7 @@ def cluster_fixed_pvc_orientations(
             "collector_area_m2": round(cl["area"], 2),
             "max_angular_spread_deg": round(max_spread, 3),
             "share_pct": round((cl["mods"] / total_mods) * 100.0, 2) if total_mods > 0 else 0.0,
-            "pitch_estimate_m": estimate_pvc_pitch(cl_tables, tracker=False, az_deg=az_r),
+            "pitch_estimate_m": estimate_pvc_pitch(cl_tables, tracker=False, az_deg=(-az_r if is_south else az_r)),
         })
     return tagged, summaries
 

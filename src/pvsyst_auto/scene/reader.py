@@ -641,7 +641,7 @@ def build_ground_3d_shading(
                 long_shed_m=float(tbl["long_shed_m"]), larg_shed_m=float(tbl["larg_shed_m"]),
                 module_rows=int(tbl["module_rows"]), module_columns=int(tbl["module_columns"]),
                 module_orient=tbl_mod_orient, is_tracker=False, electrical_shading=cfg,
-                series_modules=series_modules, is_half_cut=is_half_cut,
+                series_modules=tbl.get("series_modules", series_modules), is_half_cut=is_half_cut,
             )
             part_lines = [f"      DXModule={dx_mod:.3f}", f"      DYModule={dy_mod:.3f}"]
         lines.extend([

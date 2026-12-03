@@ -60,6 +60,7 @@ def _norm(v: tuple[float, float, float]) -> tuple[float, float, float] | None:
 
 
 def _clamp(val: float, lo: float, hi: float) -> float: return max(lo, min(hi, val))
+def _mat_flip_xy() -> list[list[float]]: return [[-1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
 def _mat_identity() -> list[list[float]]: return [[1.0 if i == j else 0.0 for j in range(4)] for i in range(4)]
 def _mat_mul(a: list[list[float]], b: list[list[float]]) -> list[list[float]]: return [[sum(a[i][k] * b[k][j] for k in range(4)) for j in range(4)] for i in range(4)]
 
@@ -250,7 +251,8 @@ def _extract_top_quad(wpts: list[tuple[float, float, float]], tris: list[list[in
 
 
 def _fixed_table_from_pvc(
-    name: str, wpts: list[tuple[float, float, float]], tris: list[list[int]], params: dict[str, Any], m: list[list[float]] | None = None,
+    name: str, wpts: list[tuple[float, float, float]], tris: list[list[int]], params: dict[str, Any],
+    m: list[list[float]] | None = None, *, is_south: bool = False,
 ) -> dict[str, Any]:
     quad, n = _extract_top_quad(wpts, tris)
     slope_dir = (n[0], n[1], n[2]) if math.hypot(n[0], n[1]) > 1e-6 else (0.0, 1.0, 0.0)
@@ -275,7 +277,8 @@ def _fixed_table_from_pvc(
         assert e_long is not None
         horiz = math.hypot(e_long[0], e_long[1])
         bs = _clamp(math.degrees(math.atan2(e_long[2], horiz)) if horiz > 1e-6 else 0.0, -45.0, 45.0)
-        az = round(normalize_azimuth_deg(math.degrees(math.atan2(-e_long[1], e_long[0]))), 3) if horiz > 1e-6 else 0.0
+        raw_az = math.degrees(math.atan2(-e_long[1], e_long[0])) if horiz > 1e-6 else 0.0
+        az = round(normalize_azimuth_deg(-raw_az if is_south else raw_az), 3)
         az = 0.0 if abs(az) < 1e-9 else az
         tlt = round(math.degrees(math.atan2(max(0.0, e_up[2]), max(0.0, n[2]))), 3)
         return {"long_len": long_len, "larg_len": larg_len, "sin_chord": sc, "origin_m": origin_m, "long_shed": long_s,
@@ -379,7 +382,10 @@ def _fixed_table_from_pvc(
     return tbl
 
 
-def _tracker_table_from_pvc(name: str, wpts: list[tuple[float, float, float]], tris: list[list[int]], params: dict[str, Any], m: list[list[float]]) -> dict[str, Any]:
+def _tracker_table_from_pvc(
+    name: str, wpts: list[tuple[float, float, float]], tris: list[list[int]], params: dict[str, Any],
+    m: list[list[float]], *, is_south: bool = False,
+) -> dict[str, Any]:
     quad, _ = _extract_top_quad(wpts, tris)
     av_raw = params.get("axis_vertices") or []
     if len(av_raw) >= 2:
@@ -397,7 +403,8 @@ def _tracker_table_from_pvc(name: str, wpts: list[tuple[float, float, float]], t
     if axis_len <= 1e-6:
         raise ValueError(f"Tracker {name!r} has degenerate axis length")
     d_unit = (d[0] / axis_len, d[1] / axis_len, d[2] / axis_len)
-    axis_az = round(math.degrees(math.atan2(d_unit[0], d_unit[1])), 3)
+    raw_ax = math.degrees(math.atan2(d_unit[0], d_unit[1]))
+    axis_az = round(normalize_azimuth_deg(-raw_ax if is_south else raw_ax), 3)
     horiz = math.hypot(d_unit[0], d_unit[1])
     axis_tilt = _clamp(math.degrees(math.atan2(d_unit[2], horiz)) if horiz > 1e-6 else 0.0, -45.0, 45.0)
     origin_m = tuple(0.5 * (a1[ax] + a2[ax]) for ax in range(3))
@@ -419,8 +426,15 @@ def _tracker_table_from_pvc(name: str, wpts: list[tuple[float, float, float]], t
     }
 
 
-def parse_pvc_141(workspace: Path, pvc_name: str, *, pvc_subset: str | None = None) -> dict[str, Any]:
-    """Parse a UserData/*.pvc COLLADA 1.4.1 file (PVcase) into tables, obstacles, and terrain."""
+def parse_pvc_141(
+    workspace: Path, pvc_name: str, *, pvc_subset: str | None = None,
+    coordinate_system: str = "gis_enu", site_latitude: float | None = None,
+) -> dict[str, Any]:
+    """Parse a UserData/*.pvc COLLADA 1.4.1 file (PVcase) into PVsyst native 3D tables, obstacles, and terrain."""
+    if coordinate_system not in ("gis_enu", "pvsyst"):
+        raise ValueError("coordinate_system must be 'gis_enu' or 'pvsyst'")
+    is_south = site_latitude is not None and float(site_latitude) < 0.0
+    flip_180 = (coordinate_system == "gis_enu") and (not is_south)
     _, raw = read_bounded_cad_bytes(workspace, pvc_name, ".pvc")
     text = raw.decode("utf-8-sig")
     if re.search(r"<!DOCTYPE|<!ENTITY", text, re.I):
@@ -486,9 +500,9 @@ def parse_pvc_141(workspace: Path, pvc_name: str, *, pvc_subset: str | None = No
                 wpts = [_mat_apply(m, p) for p in geom["points"]]
                 base_name = f"{node_label}_{gid}" if len(node_label) < 60 else gid
                 if geom["kind"] == "fixed":
-                    fixed_tables.append(_fixed_table_from_pvc(base_name, wpts, geom["triangles"], geom["params"], m))
+                    fixed_tables.append(_fixed_table_from_pvc(base_name, wpts, geom["triangles"], geom["params"], m, is_south=is_south))
                 elif geom["kind"] == "tracker":
-                    tracker_tables.append(_tracker_table_from_pvc(base_name, wpts, geom["triangles"], geom["params"], m))
+                    tracker_tables.append(_tracker_table_from_pvc(base_name, wpts, geom["triangles"], geom["params"], m, is_south=is_south))
                 else:
                     if is_terrain:
                         terrain_pts.extend(wpts)
@@ -515,18 +529,20 @@ def parse_pvc_141(workspace: Path, pvc_name: str, *, pvc_subset: str | None = No
             elif tag == "node":
                 _walk(ch, m, depth + 1)
 
+    init_m = _mat_flip_xy() if flip_180 else _mat_identity()
     for top_node in vis_scene.findall("c:node", ns):
-        _walk(top_node, _mat_identity(), 0)
+        _walk(top_node, init_m, 0)
 
     scene_kind = "mixed" if (fixed_tables and tracker_tables) else ("fixed" if fixed_tables else ("tracker" if tracker_tables else None))
     if scene_kind is None:
         raise ValueError(f"No PV <frame_parameters> or <tracker_parameters> geometries found in {pvc_name}")
     tables = fixed_tables if scene_kind == "fixed" else (tracker_tables if scene_kind == "tracker" else [*fixed_tables, *tracker_tables])
     xs, ys, zs = [t["origin_m"][0] for t in tables], [t["origin_m"][1] for t in tables], [t["origin_m"][2] for t in tables]
-    rep = tables[0]
-    ambiguous_notes = [t["axis_ambiguity_note"] for t in fixed_tables if t.get("axis_ambiguity_note")]
+    rep, ambiguous_notes = tables[0], [t["axis_ambiguity_note"] for t in fixed_tables if t.get("axis_ambiguity_note")]
     summary: dict[str, Any] = {
         "format": "pvc_1.4.1", "file_name": pvc_name, "scene_kind": scene_kind, "unit_name": unit_name, "unit_meter": unit_meter,
+        "coordinate_system": coordinate_system, "xy_rotated_180_to_pvsyst": flip_180,
+        "hemisphere": "south" if is_south else "north",
         "table_count": len(tables), "fixed_count": len(fixed_tables), "tracker_count": len(tracker_tables),
         "inferred_module_count": sum(t["module_count"] for t in tables),
         "collector_area_m2": round(sum(t["long_shed_m"] * t["larg_shed_m"] for t in tables), 2),
@@ -542,13 +558,14 @@ def parse_pvc_141(workspace: Path, pvc_name: str, *, pvc_subset: str | None = No
         sx_n, sy_n = sum(t["normal_xy"][0] * t["long_shed_m"] * t["larg_shed_m"] for t in fixed_tables), sum(t["normal_xy"][1] * t["long_shed_m"] * t["larg_shed_m"] for t in fixed_tables)
         dom_a = math.degrees(math.atan2(sx_n, sy_n)) if math.hypot(sx_n, sy_n) > 1e-6 else 0.0
         summary.update(dominant_tilt_deg=round(dom_t, 2), dominant_azimuth_deg=round(dom_a, 2),
-                       pitch_estimate_m=_estimate_pvc_pitch(fixed_tables, tracker=False, az_deg=dom_a))
+                       pitch_estimate_m=_estimate_pvc_pitch(fixed_tables, tracker=False, az_deg=(-dom_a if is_south else dom_a)))
     if tracker_tables:
         sx_a = sum(math.sin(math.radians(t["axis_azimuth_deg"])) * t["long_shed_m"] * t["larg_shed_m"] for t in tracker_tables)
         sy_a = sum(math.cos(math.radians(t["axis_azimuth_deg"])) * t["long_shed_m"] * t["larg_shed_m"] for t in tracker_tables)
         dom_ax = math.degrees(math.atan2(sx_a, sy_a)) if math.hypot(sx_a, sy_a) > 1e-6 else 0.0
         summary.update(dominant_axis_azimuth_deg=round(dom_ax, 2), min_phi_deg=min(t["min_phi_deg"] for t in tracker_tables),
-                       max_phi_deg=max(t["max_phi_deg"] for t in tracker_tables), pitch_estimate_m=_estimate_pvc_pitch(tracker_tables, tracker=True, az_deg=dom_ax))
+                       max_phi_deg=max(t["max_phi_deg"] for t in tracker_tables),
+                       pitch_estimate_m=_estimate_pvc_pitch(tracker_tables, tracker=True, az_deg=(-dom_ax if is_south else dom_ax)))
     return filter_pvc_subset(summary, pvc_subset) if pvc_subset is not None else summary
 
 
@@ -625,6 +642,12 @@ def validate_cad_ground_layout(layout: dict, scope: str, mode: str, bad: Any) ->
             bad("ground_layout.pvc_subset", "pvc_subset='fixed' requires scope='ground_sheds'")
         elif pvc_subset == "tracker" and scope != "ground_tracker":
             bad("ground_layout.pvc_subset", "pvc_subset='tracker' requires scope='ground_tracker'")
+    pvc_cs = layout.get("pvc_coordinate_system")
+    if pvc_cs is not None:
+        if pvc_name is None:
+            bad("ground_layout.pvc_coordinate_system", "pvc_coordinate_system requires ground_layout.pvc_name")
+        elif pvc_cs not in ("gis_enu", "pvsyst"):
+            bad("ground_layout.pvc_coordinate_system", "pvc_coordinate_system must be 'gis_enu' or 'pvsyst'")
     tol = layout.get("pvc_orientation_tolerance_deg")
     if tol is not None:
         if pvc_name is None:
@@ -677,6 +700,7 @@ def resolve_cad_synthesis_inputs(
     exclusion_zones: list[list[list[float]]] | None = None, terrain: dict[str, Any] | None = None,
     module_name: str, electrical_shading: Any = None, series_modules: int | None = None, is_half_cut: bool = False,
     version: str, pvc_subset: str | None = None, pvc_orientation_tolerance_deg: float | None = None,
+    pvc_coordinate_system: str | None = None, site_latitude: float | None = None,
 ) -> dict[str, Any]:
     """Resolve .pvc 1.4.1 or ASCII .dxf inputs for synthesize_utility_project."""
     ws = getattr(getattr(store, "components", None), "workspace", None)
@@ -699,7 +723,7 @@ def resolve_cad_synthesis_inputs(
     assert pvc_name is not None
     if exclusion_zones:
         raise ValueError("pvc_name supplies pre-placed PV tables and cannot be combined with exclusion_zones")
-    parsed = parse_pvc_141(ws, pvc_name, pvc_subset=pvc_subset)
+    parsed = parse_pvc_141(ws, pvc_name, pvc_subset=pvc_subset, coordinate_system=pvc_coordinate_system or "gis_enu", site_latitude=site_latitude)
     if parsed["scene_kind"] == "mixed":
         raise ValueError(
             f"{pvc_name} mixes fixed tables and trackers; pass ground_layout.pvc_subset='fixed' or 'tracker', "
@@ -714,7 +738,7 @@ def resolve_cad_synthesis_inputs(
     if pvc_orientation_tolerance_deg is not None:
         if parsed["scene_kind"] != "fixed":
             raise ValueError("pvc_orientation_tolerance_deg is only supported for fixed .pvc tables")
-        tagged_tables, pvc_clusters = cluster_fixed_pvc_orientations(parsed["tables"], pvc_orientation_tolerance_deg)
+        tagged_tables, pvc_clusters = cluster_fixed_pvc_orientations(parsed["tables"], pvc_orientation_tolerance_deg, is_south=(parsed.get("hemisphere") == "south"))
         parsed = {**parsed, "tables": tagged_tables}
 
     eff_tilt, eff_azim, eff_axis = tilt_deg, azimuth_deg, axis_azimuth_deg
@@ -747,36 +771,23 @@ def resolve_cad_synthesis_inputs(
         eff_terrain_mesh = build_terrain_mesh({"name": f"PVC_{Path(pvc_name).stem}"[:40], "points": parsed["terrain_points"], "drape_tables": False}, workspace=ws)
         terrain_summary = eff_terrain_mesh.summary()
 
-    shading_lines = build_pvc_3d_shading(
-        parsed, module_name=module_name, obstacles=eff_obs, terrain_mesh=eff_terrain_mesh,
-        electrical_shading=electrical_shading, series_modules=series_modules, is_half_cut=is_half_cut, version=version,
-    )
+    shading_lines = build_pvc_3d_shading(parsed, module_name=module_name, obstacles=eff_obs, terrain_mesh=eff_terrain_mesh,
+                                         electrical_shading=electrical_shading, series_modules=series_modules, is_half_cut=is_half_cut, version=version)
     rep = parsed["module_spec"]
     chord_mod = rep["module_length_m"] if rep["module_orient"] == "moPortrait" else rep["module_width_m"]
     coll_w = round(rep["module_rows"] * chord_mod + max(0, rep["module_rows"] - 1) * rep["spacing_y_m"], 3)
-    raw_pitch = parsed.get("pitch_estimate_m")
-    if raw_pitch is None and pvc_clusters:
-        raw_pitch = pvc_clusters[0].get("pitch_estimate_m")
+    raw_pitch = parsed.get("pitch_estimate_m") or (pvc_clusters[0].get("pitch_estimate_m") if pvc_clusters else None)
     eff_pitch = raw_pitch if (raw_pitch is not None and raw_pitch > coll_w) else max(pitch_m, coll_w + 0.5)
-    cad_summary = {
-        k: parsed[k] for k in ("format", "file_name", "scene_kind", "unit_name", "unit_meter", "table_count",
-                               "inferred_module_count", "collector_area_m2", "bounds_m", "pitch_estimate_m", "module_spec")
-    } | {"obstacle_count": len(parsed["obstacles"]), "terrain_point_count": len(parsed["terrain_points"]),
-         "dominant_tilt_deg": eff_tilt if parsed["scene_kind"] == "fixed" else 0.0,
-         "dominant_azimuth_deg": eff_azim if parsed["scene_kind"] == "fixed" else eff_axis,
-         "warnings": list(parsed.get("warnings") or ())}
+    cad_summary = {k: parsed[k] for k in ("format", "file_name", "scene_kind", "unit_name", "unit_meter", "coordinate_system",
+                                          "xy_rotated_180_to_pvsyst", "hemisphere", "table_count", "inferred_module_count",
+                                          "collector_area_m2", "bounds_m", "pitch_estimate_m", "module_spec")} | {
+        "obstacle_count": len(parsed["obstacles"]), "terrain_point_count": len(parsed["terrain_points"]),
+        "dominant_tilt_deg": eff_tilt if parsed["scene_kind"] == "fixed" else 0.0,
+        "dominant_azimuth_deg": eff_azim if parsed["scene_kind"] == "fixed" else eff_axis, "warnings": list(parsed.get("warnings") or ())}
     if pvc_subset is not None:
-        cad_summary.update(
-            pvc_subset=pvc_subset,
-            original_scene_kind=parsed.get("original_scene_kind"),
-            filtered_out_table_count=parsed.get("filtered_out_table_count", 0),
-        )
+        cad_summary.update(pvc_subset=pvc_subset, original_scene_kind=parsed.get("original_scene_kind"), filtered_out_table_count=parsed.get("filtered_out_table_count", 0))
     if pvc_clusters is not None:
-        cad_summary.update(
-            orientation_tolerance_deg=float(pvc_orientation_tolerance_deg),
-            orientation_count=len(pvc_clusters),
-            orientations=pvc_clusters,
-        )
+        cad_summary.update(orientation_tolerance_deg=float(pvc_orientation_tolerance_deg), orientation_count=len(pvc_clusters), orientations=pvc_clusters)
     return {
         "mode": "pvc", "shading_lines": shading_lines, "tilt_deg": eff_tilt, "azimuth_deg": eff_azim, "axis_azimuth_deg": eff_axis,
         "pitch_m": max(eff_pitch, 0.2), "collector_width_m": coll_w, "shed_count": parsed["table_count"],

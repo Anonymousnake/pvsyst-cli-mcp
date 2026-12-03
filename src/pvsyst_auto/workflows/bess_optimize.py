@@ -340,7 +340,10 @@ def _run_stage2_verify(
                 "year1_energy_kwh": sc_exact["year1_energy_kwh"],
             },
             "deltas": {
-                "npv_diff": round(ef["npv"] - fast_ref["npv"], 2),
+                "npv_diff": (
+                    round(ef["npv"] - fast_ref["npv"], 2)
+                    if (ef["npv"] is not None and fast_ref["npv"] is not None) else None
+                ),
                 "irr_diff_pct": (
                     round(ef["irr_pct"] - fast_ref["irr_pct"], 3)
                     if (ef["irr_pct"] is not None and fast_ref["irr_pct"] is not None) else None

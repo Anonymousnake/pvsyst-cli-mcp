@@ -631,7 +631,7 @@ def generate_report(
         fig_day.update_yaxes(title_text=f"{t['tariff_axis']} ({econ_result['currency']}/kWh)", secondary_y=True)
         chart_sections.append((f"{t['sec_typical_day']}{primary_suffix}", _plotly_div(fig_day, include_js=next_js())))
 
-    if econ_result:
+    if econ_result and any(sc_e["financials"].get("cashflow_schedule") for sc_e in econ_result["scenarios"]):
         fig_cf = go.Figure()
         for i, sc_e in enumerate(econ_result["scenarios"]):
             if not (sched := sc_e["financials"].get("cashflow_schedule") or []):
@@ -722,6 +722,13 @@ def generate_report(
         (t["kpi_pr"], _fmt_num(primary_pr, 2, " %")),
         (t["kpi_diag"], f"{t['status_review']} ({primary_diag['finding_count']})" if primary_needs_review else f"{t['status_ok']} ({primary_diag['finding_count']})"),
     ]
+    if primary_econ and primary_econ.get("night_auxiliary_import_kwh") is not None and float(primary_econ["night_auxiliary_import_kwh"]) > 0.5:
+        lbls = ("正向上网电量", "净上网电量", "夜间空载/厂用耗电") if language == "zh" else ("Gross Export", "Net Grid Energy", "Night Aux / No-Load Draw")
+        kpis.extend([
+            (lbls[0], _fmt_num(float(primary_econ.get("gross_export_kwh") or 0.0), 1, " kWh")),
+            (lbls[1], _fmt_num(float(primary_econ.get("net_grid_energy_kwh") or 0.0), 1, " kWh")),
+            (lbls[2], _fmt_num(float(primary_econ["night_auxiliary_import_kwh"]), 1, " kWh")),
+        ])
     if primary_econ and not suppress_econ:
         pf = primary_econ["financials"]
         kpis.extend([
@@ -772,7 +779,7 @@ def generate_report(
             def _row_ranked(r: dict[str, Any]) -> bool:
                 v = (econ_by_label.get(r["label"], {}).get("financials") or {}).get(metric_key) if metric_key == "equity_irr_pct" else r.get(metric_key)
                 return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
-            rank_labels = [(str(r["rank"]) if _row_ranked(r) else "—") for r in ordered_ranking]
+            rank_labels = [(str(r["rank"]) if (r.get("rank") is not None and _row_ranked(r)) else "—") for r in ordered_ranking]
         display_ranking = [
             {**row, "rank": (int(dl) if dl.isdigit() else None)}
             for dl, row in zip(rank_labels, ordered_ranking)

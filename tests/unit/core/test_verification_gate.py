@@ -25,6 +25,9 @@ def _clean_diag(weighted_pr: float = 0.83) -> dict:
         "finding_count": 0,
         "needs_review": False,
         "weighted_pr": weighted_pr,
+        "rows": 8760,
+        "step_minutes": 60.0,
+        "evaluated_rule_count": 6,
         "findings": [],
     }
 

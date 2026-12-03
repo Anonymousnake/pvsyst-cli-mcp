@@ -24,9 +24,10 @@ class ACCablingUpdates(_StrictModel):
 
 
 class DCCablingUpdates(_StrictModel):
-    """DC wiring target: resistance (mOhm) or STC loss percentage."""
+    """DC wiring target: resistance (mOhm) or STC loss percentage, optionally scoped to one subarray_id."""
     mode: Literal["resistance", "percent"]
     value: StrictNum
+    subarray_id: Annotated[StrictInt, Field(ge=1)] | None = None
 
 
 class SubarrayComponentOverride(_StrictModel):

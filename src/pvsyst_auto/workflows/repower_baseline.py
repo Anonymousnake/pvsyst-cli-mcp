@@ -418,16 +418,30 @@ def build_baseline_comparison(
 
         econ = evaluate_economics(workspace=store.workspace, scenarios=[b_sc, r_sc], financial=fin, tariff=economics.get("tariff"))
         by_lbl = {s["label"]: s for s in econ["scenarios"]}
+        r_fin, b_fin = by_lbl["Revised"]["financials"], by_lbl["Baseline"]["financials"]
         inc_capex = rev_capex - base_capex
-        inc_y1_benefit = float(by_lbl["Revised"]["financials"]["year1_net_benefit"]) - float(by_lbl["Baseline"]["financials"]["year1_net_benefit"])
+        inc_y1_benefit = (
+            float(r_fin["year1_net_benefit"]) - float(b_fin["year1_net_benefit"])
+            if (r_fin.get("year1_net_benefit") is not None and b_fin.get("year1_net_benefit") is not None)
+            else None
+        )
+        inc_npv = (
+            round(float(r_fin["npv"]) - float(b_fin["npv"]), 2)
+            if (r_fin.get("npv") is not None and b_fin.get("npv") is not None)
+            else None
+        )
         comp["economics_comparison"] = {
             **econ,
             "incremental": {
                 "incremental_capex": round(inc_capex, 2),
                 "annual_yield_gain_kwh": round(r_grid - b_grid, 2),
-                "year1_incremental_net_benefit": round(inc_y1_benefit, 2),
-                "incremental_npv": round(float(by_lbl["Revised"]["financials"]["npv"]) - float(by_lbl["Baseline"]["financials"]["npv"]), 2),
-                "simple_payback_on_incremental_capex_years": (round(inc_capex / inc_y1_benefit, 2) if (inc_capex > 0 and inc_y1_benefit > 0) else None),
+                "year1_incremental_net_benefit": round(inc_y1_benefit, 2) if inc_y1_benefit is not None else None,
+                "incremental_npv": inc_npv,
+                "simple_payback_on_incremental_capex_years": (
+                    round(inc_capex / inc_y1_benefit, 2)
+                    if (inc_capex > 0 and inc_y1_benefit is not None and inc_y1_benefit > 0)
+                    else None
+                ),
             },
         }
     return comp

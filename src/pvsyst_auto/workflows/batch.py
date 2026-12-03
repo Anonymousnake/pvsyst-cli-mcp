@@ -22,7 +22,7 @@ from pvsyst_auto.native.cli import (
 from pvsyst_auto.project.paths import project_name, safe_filename, variant_id, workspace_file
 
 MAX_BATCH_SCENARIOS = 100
-ASYNC_RECOMMENDED_THRESHOLD = 8
+ASYNC_RECOMMENDED_THRESHOLD = 4
 DEFAULT_BATCH_RESULT_VARS = ("GlobInc", "GlobEff", "EArray", "E_Grid", "PR", "IL_Pmax")
 
 _BATCH_JOBS_LOCK = threading.Lock()
@@ -583,14 +583,14 @@ def run_batch_sweep(
     sort_descending: bool = True,
     export_hourly: bool = False,
     dry_run: bool = True,
-    background: bool = False,
+    background: bool | None = False,
     log_level: int | None = 3,
     allow_window_creation: bool | None = None,
 ) -> dict[str, Any]:
     """Preview or execute a parametric PVsyst batch sweep in ONE PVsystCLI call (sync or background)."""
     if (type(dry_run) is not bool or type(sort_descending) is not bool
-            or type(export_hourly) is not bool or type(background) is not bool):
-        raise ValueError("dry_run, sort_descending, export_hourly, and background must be strict booleans")
+            or type(export_hourly) is not bool or (background is not None and type(background) is not bool)):
+        raise ValueError("dry_run, sort_descending, export_hourly, and background must be strict booleans (or background=None for auto)")
     if not isinstance(sweep_name, str) or not _SWEEP_STEM_RE.fullmatch(sweep_name):
         raise ValueError("sweep_name must be 1..64 ASCII letters/digits/_/- starting with an alphanumeric character")
 
@@ -639,10 +639,15 @@ def run_batch_sweep(
                     "Decimal albedo values in (0, 1] were converted to [%] for PVsyst UserBatch CSV: "
                     + ", ".join(dict.fromkeys(albedo_notes))
                 )
-            if dry_run and len(expanded) > ASYNC_RECOMMENDED_THRESHOLD:
+            eff_background = (len(expanded) >= ASYNC_RECOMMENDED_THRESHOLD) if background is None else background
+            if dry_run and len(expanded) >= ASYNC_RECOMMENDED_THRESHOLD:
                 preflight_warnings.append(
-                    f"Batch sweep has {len(expanded)} scenarios (>{ASYNC_RECOMMENDED_THRESHOLD}), which may exceed "
-                    "synchronous MCP client timeouts; consider background=True and polling with job_id."
+                    f"Batch sweep has {len(expanded)} scenarios (>={ASYNC_RECOMMENDED_THRESHOLD}), which may exceed "
+                    "synchronous MCP client timeouts; use background=True (or omit background in MCP for auto-async) and poll with job_id."
+                )
+            elif not dry_run and background is None and eff_background:
+                preflight_warnings.append(
+                    f"Auto-enabled background=True for {len(expanded)} scenarios (>={ASYNC_RECOMMENDED_THRESHOLD}) to avoid synchronous MCP timeouts; poll completion with job_id='{sweep_name}'."
                 )
 
             params_filename = f"{sweep_name}_BatchParams.CSV"
@@ -680,6 +685,8 @@ def run_batch_sweep(
                 sort_by=sort_metric,
                 sort_descending=sort_descending,
                 scenario_count=len(expanded),
+                recommended_background=len(expanded) >= ASYNC_RECOMMENDED_THRESHOLD,
+                estimated_seconds=len(expanded) * 35,
                 warnings=preflight_warnings,
                 planned_scenarios=[
                     {
@@ -714,7 +721,7 @@ def run_batch_sweep(
             with rvt_path.open("xb") as fh:
                 fh.write(rvt_bytes)
 
-            if background:
+            if eff_background:
                 job_id = sweep_name
                 job_path = workspace_file(cli.workspace, "UserBatch", f"{job_id}_job.json", ".json")
                 base_snapshot = dict(result)

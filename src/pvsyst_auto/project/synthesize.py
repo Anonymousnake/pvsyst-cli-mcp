@@ -719,6 +719,24 @@ def synthesize_project_and_variant(
             "n_string_ch": n_string_ch, "n_inverter": n_inverter, "n_inv_mppt": sub_mppt,
             "independent_mppt": independent_mppt, "pnom_ac_in_mppt": pnom_ac_in_mppt,
         }]
+    if store is not None and getattr(store, "components", None) is not None:
+        from pvsyst_auto.energy.dc import _resolve_pan_stc
+        pan_cache: dict[str, dict | None] = {}
+        enriched_subs: list[dict] = []
+        for sub in subarrays:
+            item = dict(sub)
+            res_mohm = float(item.get("dc_wiring_resistance_mohm", 0.0) or 0.0)
+            loss_pct = float(item.get("dc_wiring_loss_pct", 1.5))
+            if res_mohm == 0.0 and loss_pct > 0.0:
+                sp_name = item.get("pan_name") or resolved_pan
+                if sp_name not in pan_cache:
+                    pan_cache[sp_name] = _resolve_pan_stc(store.components, sp_name)
+                if (pinfo := pan_cache[sp_name]) is not None:
+                    n_ms, n_sc = int(item.get("n_mod_serie", n_mod_serie)), int(item.get("n_string_ch", n_string_ch))
+                    if n_ms >= 1 and n_sc >= 1:
+                        item["dc_wiring_resistance_mohm"] = round(((n_ms * pinfo["vmp_stc"]) / (n_sc * pinfo["imp_stc"])) * (loss_pct / 100.0) * 1000.0, 3)
+            enriched_subs.append(item)
+        subarrays = enriched_subs
 
     prj_text = synthesize_project_text(project_comment=project_comment, met_name=resolved_met, site_body=site_body, version=version, with_bom=with_bom)
     vc0_text = synthesize_variant_text(

@@ -265,7 +265,7 @@ class InteractiveReportTests(unittest.TestCase):
                 n_inverter=1, n_inv_mppt=2, pnom_ac_in_mppt=25.0,
             )
             store.create_project("FsRpt.PRJ", synth["prj_text"], {"VC0": synth["vc0_text"]})
-            base_csv = _make_tou_sfi_csv(ws / "Results" / "fs_base.csv", days=36)
+            base_csv = _make_tou_sfi_csv(ws / "Results" / "fs_base.csv", days=365)
             fake_cli_exe = Path(tmp) / "PVsystCLI.exe"
             fake_cli_exe.write_bytes(b"stub")
             cli = PVsystCLI(fake_cli_exe, ws)

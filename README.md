@@ -50,7 +50,7 @@ pip install pvsyst-cli-mcp
 Or run zero-install via [`uv`](https://docs.astral.sh/uv/):
 
 ```powershell
-uvx pvsyst-cli-mcp
+uvx --from pvsyst-cli-mcp pvsyst-mcp
 ```
 
 ### From source (development)
@@ -76,7 +76,7 @@ Dependencies (`mcp` 2.x, `pydantic` 2.x, `plotly` for interactive HTML reports, 
   "mcpServers": {
     "pvsyst": {
       "command": "uvx",
-      "args": ["pvsyst-cli-mcp"],
+      "args": ["--from", "pvsyst-cli-mcp", "pvsyst-mcp"],
       "env": {
         "PVSYST_CLI": "C:/Program Files/PVsyst8.1.7/PVsystCLI.exe",
         "PVSYST_WORKSPACE": "C:/path/to/PVsyst8.1_Data"

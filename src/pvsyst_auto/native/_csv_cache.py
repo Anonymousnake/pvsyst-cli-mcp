@@ -88,13 +88,29 @@ def _result_number(value):
         return math.nan
 
 
-def _rows_from_cells(cell_iter):
+def _rows_from_cells(cell_iter, *, strict: bool = False):
     _float, _nan = float, math.nan
     for headers, stamp, values in cell_iter:
         try:
             yield headers, [stamp] + [_float(v) if v else _nan for v in values]
         except ValueError:
-            yield headers, [stamp] + [_result_number(v) for v in values]
+            if not strict:
+                yield headers, [stamp] + [_result_number(v) for v in values]
+                continue
+            parsed: list[float] = []
+            for idx, raw in enumerate(values):
+                text = raw.strip()
+                if not text:
+                    parsed.append(_nan)
+                    continue
+                try:
+                    parsed.append(_float(text))
+                except ValueError:
+                    col_name = headers[idx + 1] if (idx + 1) < len(headers) else f"col_{idx + 1}"
+                    raise ValueError(
+                        f"Non-numeric value {raw!r} in column '{col_name}' at timestamp {stamp}"
+                    ) from None
+            yield headers, [stamp] + parsed
 
 
 def clear_csv_cache() -> None:

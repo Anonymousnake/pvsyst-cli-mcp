@@ -68,7 +68,7 @@ SCALAR_UNITS = {
     "OND": {
         "PNomConv": ("kW",), "PMaxOUT": ("kW",), "VMppMin": ("V",), "VMPPMax": ("V",), "VAbsMax": ("V",),
         "EfficMax": ("%",), "EfficEuro": ("%",), "VOutConv": ("V",), "NbMPPT": ("count",),
-        "NbInputs": ("count",), "IDCMax": ("A",),
+        "NbInputs": ("count",), "IDCMax": ("A",), "PSeuil": ("W",), "Night_Loss": ("W",), "phases": ("count",),
         "VNomEff1": ("V",), "VNomEff2": ("V",), "VNomEff3": ("V",),
         "EfficMaxV1": ("%",), "EfficMaxV2": ("%",), "EfficMaxV3": ("%",),
         "EfficEuroV1": ("%",), "EfficEuroV2": ("%",), "EfficEuroV3": ("%",),
@@ -382,7 +382,38 @@ def replace_commercial(kind, text, updates, remarks=None):
 # Sourced component synthesis / template derivation
 # ---------------------------------------------------------------------------
 
-def _build_zero_template_candidate(component_type, *, manufacturer, model, values, source_note, chemistry="LFP"):
+def build_datasheet_web_queries(
+    component_type: str, manufacturer: str, model: str, fields: list[str] | tuple[str, ...],
+) -> list[dict[str, Any]]:
+    """Build actionable web search queries so MCP clients proactively fetch official datasheets."""
+    ctype_label = {"PAN": "solar module", "OND": "inverter", "BTR": "battery"}.get(component_type, "PV component")
+    cn_label = {"PAN": "光伏组件", "OND": "逆变器", "BTR": "储能电池"}.get(component_type, "光伏设备")
+    mfr = (manufacturer or "").strip()
+    mdl = (model or "").strip()
+    ident = f"{mfr} {mdl}".strip()
+    uniq_fields = list(dict.fromkeys(str(f) for f in fields if str(f).strip()))
+    if not ident:
+        return []
+    focus_terms = " ".join(uniq_fields[:6])
+    queries = [
+        {
+            "query": f'"{ident}" {ctype_label} datasheet PDF {focus_terms}'.strip(),
+            "purpose": f"Retrieve official {manufacturer} {model} datasheet to verify missing/defaulted fields",
+            "target_fields": uniq_fields,
+        },
+        {
+            "query": f'"{ident}" {cn_label} 规格书 参数表 PDF',
+            "purpose": "Chinese manufacturer datasheet fallback for electrical/mechanical specifications",
+            "target_fields": uniq_fields,
+        },
+    ]
+    return queries
+
+
+def _build_zero_template_candidate(
+    component_type, *, manufacturer, model, values, source_note, chemistry="LFP",
+    cell_technology="auto", iam_preset="auto",
+):
     """Synthesize a complete PVsyst 8.1.7 PAN, OND, or BTR directly from cited datasheet values."""
     conversions = []
     parsed: dict[str, tuple[float, str]] = {}
@@ -410,6 +441,11 @@ def _build_zero_template_candidate(component_type, *, manufacturer, model, value
 
     opt = lambda key, default=None: parsed[key][0] if key in parsed else default
     opt_int = lambda key, default=None: int(round(parsed[key][0])) if key in parsed else default
+    defaulted: dict[str, dict[str, Any]] = {}
+
+    def _mark_default(field: str, value: Any, unit: str, impact: str, reason: str) -> None:
+        if field not in parsed:
+            defaulted[field] = {"value": value, "unit": unit, "impact": impact, "reason": reason}
 
     if component_type == "BTR":
         text, meta = synthesize_btr_from_datasheet(
@@ -422,6 +458,18 @@ def _build_zero_template_candidate(component_type, *, manufacturer, model, value
             lifetime_years_20c=opt("DureeVie20"), width_m=opt("Width", 0.60), height_m=opt("Height", 0.25),
             depth_m=opt("Depth", 0.55), weight_kg=opt("Weight", 85.0), source_note=source_note,
         )
+        _mark_default("VNom", meta["nominal_voltage_v"], "V", "electrical", "derived from cell count x nominal cell voltage")
+        _mark_default("NCellSerie", meta["n_cells_s"], "count", "electrical", "derived from VNom or default module series count")
+        _mark_default("NCellParall", meta["n_cells_p"], "count", "electrical", "default 1 parallel cell string")
+        _mark_default("ResInterne", round(meta["internal_resistance_ohm"] * 1000.0, 3), "mOhm", "electrical", "chemistry default I10 IR drop")
+        _mark_default("EfficI", meta["coulombic_efficiency"], "ratio", "electrical", f"{meta['chemistry']} default coulombic efficiency")
+        _mark_default("IMaxCharge", meta["max_charge_current_a"], "A", "electrical", "default 0.5C charge current ceiling")
+        _mark_default("IMaxDischarge", meta["max_discharge_current_a"], "A", "electrical", "default 1.0C discharge current ceiling")
+        _mark_default("CycleLife80DOD", meta["cycle_life_80dod"], "cycles", "electrical", f"{meta['chemistry']} default cycle life at 80% DOD")
+        _mark_default("SOHEOL", 0.80, "ratio", "electrical", "default 80% end-of-life SOH")
+        _mark_default("DureeVie20", 15.0 if meta["chemistry"] == "LFP" else 12.0, "years", "electrical", "chemistry default calendar lifetime")
+        for f, v, u in (("Width", 0.60, "m"), ("Height", 0.25, "m"), ("Depth", 0.55, "m"), ("Weight", 85.0, "kg")):
+            _mark_default(f, v, u, "mechanical", "default battery module physical envelope")
     elif component_type == "PAN":
         isc, voc = req("ISC"), req("Voc")
         def _temp_coeff(key, target_unit, scale_pct, ref_val):
@@ -444,22 +492,49 @@ def _build_zero_template_candidate(component_type, *, manufacturer, model, value
             mu_isc_ma_per_c=_temp_coeff("MuISC", "mA/degC", ("A_per_degC",), isc),
             mu_voc_mv_per_c=_temp_coeff("muVocSpec", "mV/degC", ("V_per_degC",), voc),
             mu_pmp_pct_per_c=opt("muPmpReq", -0.32), bifaciality_factor=opt("BifacialityFactor"),
-            vmax_iec_v=opt("VMaxIEC", 1500.0), vmax_ul_v=opt("VMaxUL", 1500.0), source_note=source_note,
+            vmax_iec_v=opt("VMaxIEC", 1500.0), vmax_ul_v=opt("VMaxUL", 1500.0),
+            cell_technology=cell_technology, iam_preset=iam_preset, source_note=source_note,
         )
+        _mark_default("NCelS", 72, "count", "electrical", "default 72 series cells per half-cut string")
+        _mark_default("NCelP", 2, "count", "electrical", "default 2 parallel twin half-cell strings")
+        _mark_default("NDiode", 3, "count", "electrical", "default 3 bypass diodes")
+        _mark_default("MuISC", meta["mu_isc_ma_per_c"], "mA/degC", "electrical", "default +0.045%/degC Isc temperature coefficient")
+        _mark_default("muVocSpec", meta["mu_voc_mv_per_c"], "mV/degC", "electrical", "default -0.26%/degC Voc temperature coefficient")
+        _mark_default("muPmpReq", meta["mu_pmp_pct_per_c"], "pct_per_degC", "electrical", "default -0.32%/degC Pmp temperature coefficient")
+        _mark_default("VMaxIEC", 1500.0, "V", "electrical", "default 1500 V IEC system voltage rating")
+        _mark_default("VMaxUL", 1500.0, "V", "electrical", "default 1500 V UL system voltage rating")
+        for f, v, u in (("Depth", 0.035, "m"), ("Weight", 28.0, "kg")):
+            _mark_default(f, v, u, "mechanical", "default PV module mechanical thickness/weight")
     else:
         tri = lambda prefix: (tuple(parsed[f"{prefix}{i}"][0] for i in (1, 2, 3))
                               if all(f"{prefix}{i}" in parsed for i in (1, 2, 3)) else None)
+        pnom_kw = req("PNomConv")
+        eff_max = opt("EfficMax", 98.5)
         text, meta = synthesize_ond_from_datasheet(
-            manufacturer=manufacturer, model=model, pnom_ac_kw=req("PNomConv"), pmax_ac_kw=opt("PMaxOUT"),
+            manufacturer=manufacturer, model=model, pnom_ac_kw=pnom_kw, pmax_ac_kw=opt("PMaxOUT"),
             vmpp_min_v=req("VMppMin"), vmpp_max_v=req("VMPPMax"), vabs_max_v=req("VAbsMax"),
-            effic_max_pct=opt("EfficMax", 98.5), effic_euro_pct=opt("EfficEuro"), vout_ac_v=opt("VOutConv"),
-            nb_mppt=opt_int("NbMPPT", 2), nb_inputs=opt_int("NbInputs"), idc_max_a=opt("IDCMax", 0.0),
+            effic_max_pct=eff_max, effic_euro_pct=opt("EfficEuro"), vout_ac_v=opt("VOutConv"),
+            phases=opt_int("phases", 3), nb_mppt=opt_int("NbMPPT", 2), nb_inputs=opt_int("NbInputs"),
+            idc_max_a=opt("IDCMax", 0.0), p_seuil_w=opt("PSeuil"), night_loss_w=opt("Night_Loss"),
             width_m=opt("Width", 0.70), height_m=opt("Height", 0.65), depth_m=opt("Depth", 0.35),
             weight_kg=opt("Weight", 75.0), three_voltage_voltages=tri("VNomEff"),
             three_voltage_effic_max=tri("EfficMaxV"), three_voltage_effic_euro=tri("EfficEuroV"),
             source_note=source_note,
         )
-    return text, meta, conversions, {k: str(v[0]) for k, v in parsed.items()}
+        pnom_w = pnom_kw * 1000.0
+        _mark_default("PMaxOUT", pnom_kw, "kW", "electrical", "defaulted equal to PNomConv")
+        _mark_default("EfficMax", eff_max, "%", "electrical", "default 98.5% peak inverter efficiency")
+        _mark_default("EfficEuro", round(eff_max - 0.3, 2), "%", "electrical", "default EfficMax - 0.3% European efficiency")
+        _mark_default("VOutConv", meta["vout_ac_v"], "V", "electrical", "default nominal AC grid voltage by power/phase")
+        _mark_default("phases", 3, "count", "electrical", "default 3-phase inverter")
+        _mark_default("NbMPPT", meta["nb_mppt"], "count", "electrical", "default 2 MPPT trackers")
+        _mark_default("NbInputs", meta["nb_inputs"], "count", "electrical", "default 2 DC inputs per MPPT")
+        _mark_default("IDCMax", 0.0, "A", "electrical", "0 A (no DC current clipping limit declared)")
+        _mark_default("PSeuil", round(max(5.0, 0.005 * pnom_w), 2), "W", "electrical", "default 0.5% PNom startup threshold")
+        _mark_default("Night_Loss", round(max(1.0, 0.0001 * pnom_w), 2), "W", "electrical", "default 0.01% PNom standby night loss")
+        for f, v, u in (("Width", 0.70, "m"), ("Height", 0.65, "m"), ("Depth", 0.35, "m"), ("Weight", 75.0, "kg")):
+            _mark_default(f, v, u, "mechanical", "default inverter physical envelope (0.70x0.65x0.35 m, 75 kg)")
+    return text, meta, conversions, {k: str(v[0]) for k, v in parsed.items()}, defaulted
 
 
 def _validate_candidate_bytes(store, component_type: str, candidate: str, *, bom: bool) -> tuple[bytes, dict, dict]:
@@ -478,6 +553,13 @@ def _commit_sourced_component(
     acknowledge_inherited_model: bool, ack_message: str, dry_run: bool, issue, before_commit=None,
 ) -> dict:
     if dry_run:
+        if not acknowledge_inherited_model:
+            result["requires_acknowledgement"] = True
+            result["next_step"] = "Re-run with dry_run=false and acknowledge_inherited_model=true to create the component."
+            result["warnings"].append({
+                "field": "acknowledge_inherited_model",
+                "message": f"{ack_message} (pass acknowledge_inherited_model=true when calling with dry_run=false).",
+            })
         return result
     if not acknowledge_inherited_model:
         issue("acknowledge_inherited_model", ack_message)
@@ -505,7 +587,8 @@ def _commit_sourced_component(
 
 def build_sourced_component(store, *, component_type, new_name, manufacturer, model, sources, declarations,
                             template_name=None, chemistry="LFP", source_library="workspace",
-                            dry_run=True, acknowledge_inherited_model=False):
+                            dry_run=True, acknowledge_inherited_model=False, strict_lexer=False,
+                            cell_technology="auto", iam_preset="auto"):
     """Preview or create a new component from cited values (template-derived or zero-template)."""
     result = {"status": "blocked", "stage": "preflight", "dry_run": dry_run, "issues": [], "warnings": [],
               "provenance": [], "component_created": False, "artifacts": {}, "model_refitted": False}
@@ -529,7 +612,7 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
     fields.update({k: (u, ("commercial", k)) for k, u in DIMENSION_UNITS.items()})
     from pvsyst_auto.workflows.sourced_design import bind_source_values
     binding = bind_source_values(manufacturer_model=f"{manufacturer} {model}", sources=sources,
-                      declarations=declarations, field_specs=fields)
+                      declarations=declarations, field_specs=fields, strict_lexer=strict_lexer)
     result.update(issues=binding["issues"], warnings=binding["warnings"], provenance=binding["provenance"])
     if result["issues"]:
         result["allowed_fields"] = {k: list(v[0]) for k, v in sorted(fields.items())}
@@ -546,23 +629,45 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
 
             if not template_name:
                 source_note = ("Zero-template datasheet synthesis; cited " + ", ".join(source_ids))[:1000]
-                candidate, synth_meta, conversions, requested = _build_zero_template_candidate(
+                candidate, synth_meta, conversions, requested, defaulted_fields = _build_zero_template_candidate(
                     component_type, manufacturer=manufacturer, model=model, values=binding["values"],
                     source_note=source_note, chemistry=chemistry,
+                    cell_technology=cell_technology, iam_preset=iam_preset,
                 )
                 bom = not candidate.isascii()
                 data, validation, _ = _validate_candidate_bytes(store, component_type, candidate, bom=bom)
                 diff = "".join(difflib.unified_diff([], candidate.splitlines(keepends=True), fromfile="<zero-template>", tofile=new_name))
                 curves = battery_curve_inventory(candidate) if component_type == "BTR" else curve_inventory(component_type, candidate)
+                elec_defaults = [f"{k}={v['value']} {v['unit']}" for k, v in defaulted_fields.items() if v["impact"] == "electrical"]
+                mech_defaults = [f"{k}={v['value']} {v['unit']}" for k, v in defaulted_fields.items() if v["impact"] == "mechanical"]
+                if elec_defaults:
+                    result["warnings"].append({
+                        "field": "defaulted_fields",
+                        "message": (
+                            f"Electrical parameters were not declared and auto-filled with defaults: {', '.join(elec_defaults)}. "
+                            "Proactively search the official manufacturer datasheet online and supply cited values before final engineering sign-off."
+                        ),
+                    })
+                if mech_defaults:
+                    result["warnings"].append({
+                        "field": "defaulted_fields",
+                        "message": f"Mechanical dimensions/weight were not declared and auto-filled with defaults: {', '.join(mech_defaults)}.",
+                    })
+                web_queries = (
+                    build_datasheet_web_queries(component_type, manufacturer, model, list(defaulted_fields.keys()))
+                    if defaulted_fields else []
+                )
                 result.update(
                     status="needs_review", stage="preview", model_refitted=(component_type == "PAN"),
                     synthesized=True, synthesized_metadata=synth_meta,
+                    defaulted_fields=defaulted_fields,
+                    **({"recommended_web_queries": web_queries} if web_queries else {}),
                     artifacts={"component": str(target), "source_record": str(manifest)},
                     template=None, requested_fields=requested, identity={"manufacturer": manufacturer, "model": model},
                     unit_conversions=conversions, utf8_bom=bom, acknowledgement=acknowledge_inherited_model,
                     inherited_fields={}, inherited_curves=curves,
                     validation={k: validation[k] for k in ("structural_errors", "warnings", "known_value_errors")},
-                    diff=diff[:32000], diff_truncated=len(diff) > 32000,
+                    diff=diff[:4000], diff_truncated=len(diff) > 4000,
                 )
                 return _commit_sourced_component(
                     store, component_type, new_name, data, manifest, result,
@@ -678,7 +783,7 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
             )
             diff = "".join(difflib.unified_diff(text.splitlines(keepends=True), candidate.splitlines(keepends=True),
                                                 fromfile=template_name, tofile=new_name))
-            result.update(diff=diff[:32000], diff_truncated=len(diff) > 32000)
+            result.update(diff=diff[:4000], diff_truncated=len(diff) > 4000)
 
             def _ensure_unchanged():
                 if store._read(original_path) != original:

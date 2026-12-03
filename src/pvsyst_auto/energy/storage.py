@@ -10,6 +10,7 @@ from typing import Any
 
 from pvsyst_auto.pvobject import ASSIGNMENT, direct_fields, finite, objects, one, replace_value
 from pvsyst_auto.energy.profiles import PEAK_SHAVING_LOAD_ERROR, has_peak_shaving_storage, native_availability
+from pvsyst_auto.native.builtin_btr import check_battery_power_limits, resolve_btr_electrical
 from pvsyst_auto.native.headless import strip_result_cache
 from pvsyst_auto.project.variant_updates import run_new_variant_transaction
 from pvsyst_auto.validation import pos_finite as _pos_finite
@@ -592,6 +593,25 @@ def create_grid_storage_variant(store, *, project, source_variant, new_variant, 
 
         if after["strategy"] == "PeakShaving" and has_user_load(lines):
             raise ValueError(PEAK_SHAVING_LOAD_ERROR)
+        from pvsyst_auto.native.builtin_btr import lookup_builtin_btr, parse_btr_electrical
+        btr_info = None
+        for b_lib in ("workspace", "builtin"):
+            if b_lib == "builtin" and getattr(store.components, "builtin", None) is None:
+                continue
+            try:
+                bp = store.components._path("BTR", after["battery_file"], b_lib)
+                if bp.is_file():
+                    btr_info = parse_btr_electrical(store.components._read(bp))
+                    break
+            except (ValueError, OSError):
+                continue
+        if btr_info is None:
+            btr_info = lookup_builtin_btr(after["battery_file"])
+        check_battery_power_limits(
+            btr_info, battery_name=after["battery_file"],
+            series_count=after["pack_counts"]["NBattSerie"], parallel_count=after["pack_counts"]["NBattParall"],
+            max_charge_ac_kw=after.get("max_charge_ac_kw"), max_discharge_ac_kw=after.get("max_discharge_ac_kw"),
+        )
         if (availability is not None) != weak:
             raise ValueError("Supply a fresh complete availability declaration exactly when configuring WeakGrid")
 

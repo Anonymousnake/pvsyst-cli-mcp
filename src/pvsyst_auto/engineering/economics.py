@@ -10,6 +10,11 @@ from pathlib import Path
 from typing import Any
 from pvsyst_auto.energy.ageing import load_ageing_batch_curve, normalize_yearly_energy_anchors, yearly_degradation_factors
 from pvsyst_auto.energy.p50_p90 import compute_probabilistic_economics, resolve_p50_p90_config
+from pvsyst_auto.engineering._economics_helpers import (
+    FULL_YEAR_MIN_HOURS, apply_loss_carryforward as _apply_loss_carryforward, build_withheld_financials,
+    compute_sensitivity as _compute_sensitivity_helper, format_multi_root_warning, resolve_irr,
+    resolve_year_opex as _resolve_year_opex, summarize_economics_status,
+)
 from pvsyst_auto.native.cli import parse_batch_results
 from pvsyst_auto.project.paths import safe_filename, workspace_file
 from pvsyst_auto.results import BATCH_ENERGY_TO_KWH, RegularResultCsv, iter_aligned_result_rows, resolve_load_step
@@ -265,12 +270,19 @@ def _settle_multi_csv_year1(csv_paths: list[Path], weights: list[float], tariff:
     _h_fields = ("e_grid", "e_user", "e_from_grid", "e_bat_ch", "e_bat_dis", "import_rate_sum", "export_rate_sum")
     hourly_prof = {h: {"count": 0, **dict.fromkeys(_h_fields, 0.0)} for h in range(24)}
     tou_breakdown: dict[str, dict[str, float]] = {}
-    _tot_fields = ("pv_export_kwh", "grid_import_kwh", "load_kwh", "self_consumed_kwh", "battery_charge_kwh", "battery_discharge_kwh", "export_revenue", "baseline_grid_bill", "actual_grid_bill", "avoided_import_savings")
+    _tot_fields = ("pv_export_kwh", "gross_export_kwh", "net_grid_energy_kwh", "night_auxiliary_import_kwh", "grid_import_kwh", "load_kwh", "self_consumed_kwh", "battery_charge_kwh", "battery_discharge_kwh", "export_revenue", "baseline_grid_bill", "actual_grid_bill", "avoided_import_savings")
     totals = dict.fromkeys(_tot_fields, 0.0)
     per_meta: list[dict[str, Any]] = []
     has_load = has_storage = any_uninferable_load = False
     month_uninferable = {m: False for m in range(1, 13)}
     month_verified_load = {m: False for m in range(1, 13)}
+    missing_data_cells: dict[str, int] = {}
+    def _read_cell(reader_k: RegularResultCsv, row: list, col: str, dt_k: float) -> float:
+        val = reader_k.cell_kwh_opt(row, col, dt_k)
+        if val is None:
+            missing_data_cells[col] = missing_data_cells.get(col, 0) + 1
+            return 0.0
+        return val
     for stamp, dt_hours, items in iter_aligned_result_rows(readers,
         count_mismatch_message="Merged result CSVs have different row counts; all portfolio CSVs must span identical timestamps",
         detailed_timestamp_error=True):
@@ -281,42 +293,46 @@ def _settle_multi_csv_year1(csv_paths: list[Path], weights: list[float], tariff:
             has_load = any(m["has_load"] for m in per_meta)
             has_storage = any(m["has_storage"] for m in per_meta)
             any_uninferable_load = any(m["has_load"] and not m["has_import"] and not m["has_solar"] and not m["has_signed_net"] for m in per_meta)
-        self_cons = inferred_self_cons = e_exp = e_user = billable_load = e_imp = e_bat_ch = e_bat_dis = 0.0
+        self_cons = inferred_self_cons = e_exp = gross_exp = net_grid = night_aux = e_user = billable_load = e_imp = e_bat_ch = e_bat_dis = 0.0
         for meta, w, (_, row, dt_k) in zip(per_meta, weights, items):
             idx, reader_k = meta["idx"], meta["reader"]
-            raw_eg = reader_k.cell_kwh(row, meta["export_col"], dt_k)
-            e_exp += w * max(0.0, raw_eg)
-            e_user_k = max(0.0, reader_k.cell_kwh(row, "E_User", dt_k)) if meta["has_load"] else 0.0
+            raw_eg = _read_cell(reader_k, row, meta["export_col"], dt_k)
+            e_fr_k = max(0.0, _read_cell(reader_k, row, "EFrGrid", dt_k)) if meta["has_import"] else 0.0
+            e_grid_k = raw_eg if meta["export_col"] == "E_Grid" else (_read_cell(reader_k, row, "E_Grid", dt_k) if meta["has_signed_net"] else raw_eg)
+            if meta["has_import"] and (e_fr_k > 0.0 or not meta["has_signed_net"]):
+                signed_eg = max(0.0, raw_eg) - e_fr_k
+            elif meta["has_signed_net"]:
+                signed_eg = e_grid_k
+            else:
+                signed_eg = raw_eg
+            e_exp += w * max(0.0, raw_eg); gross_exp += w * max(0.0, raw_eg); net_grid += w * signed_eg
+            e_user_k = max(0.0, _read_cell(reader_k, row, "E_User", dt_k)) if meta["has_load"] else 0.0
             e_user += w * e_user_k
             if meta["has_load"]:
+                if meta["has_solar"] and not meta["has_import"] and reader_k.cell_kwh_opt(row, "E_Solar", dt_k) is None:
+                    missing_data_cells["E_Solar"] = missing_data_cells.get("E_Solar", 0) + 1
                 e_imp_k, e_sc_k, step_ok = resolve_load_step(reader_k, row, dt_k, has_import=meta["has_import"],
                     has_solar=meta["has_solar"], has_signed_net=meta["has_signed_net"], e_user_k=e_user_k)
                 if step_ok:
-                    self_cons += w * e_sc_k
-                    e_imp += w * e_imp_k
-                    billable_load += w * e_user_k
-                    month_verified_load[stamp.month] = True
+                    self_cons += w * e_sc_k; e_imp += w * e_imp_k; billable_load += w * e_user_k; month_verified_load[stamp.month] = True
                 else:
-                    any_uninferable_load = True
-                    month_uninferable[stamp.month] = True
+                    any_uninferable_load = True; month_uninferable[stamp.month] = True
             else:
-                e_imp += w * (max(0.0, reader_k.cell_kwh(row, "EFrGrid", dt_k)) if meta["has_import"] else (max(0.0, -reader_k.cell_kwh(row, "E_Grid", dt_k)) if meta["has_signed_net"] else (-raw_eg if raw_eg < 0 else 0.0)))
+                aux_k = e_fr_k if meta["has_import"] else (max(0.0, -signed_eg) if signed_eg < 0 else 0.0)
+                e_imp += w * aux_k
+                if not meta["has_storage"] and ((meta["has_signed_net"] and signed_eg < 0) or (meta["has_import"] and raw_eg <= 0)):
+                    night_aux += w * aux_k
                 if tariff["mode"] != "feed_in" and tariff["self_consumption_ratio"]:
                     inferred = w * max(0.0, raw_eg) * tariff["self_consumption_ratio"]
-                    inferred_self_cons += inferred
-                    self_cons += inferred
-                    e_exp -= inferred
-            if "EBatCh" in idx: e_bat_ch += w * max(0.0, reader_k.cell_kwh(row, "EBatCh", dt_k))
-            if "EBatDis" in idx: e_bat_dis += w * max(0.0, reader_k.cell_kwh(row, "EBatDis", dt_k))
+                    inferred_self_cons += inferred; self_cons += inferred; e_exp -= inferred
+            if "EBatCh" in idx: e_bat_ch += w * max(0.0, _read_cell(reader_k, row, "EBatCh", dt_k))
+            if "EBatDis" in idx: e_bat_dis += w * max(0.0, _read_cell(reader_k, row, "EBatDis", dt_k))
         p_name, imp_rate, exp_rate = _lookup_rate(stamp, tariff)
-        baseline_bill = (billable_load + inferred_self_cons) * imp_rate
-        import_cost = e_imp * imp_rate
-        export_rev = e_exp * exp_rate
+        baseline_bill, import_cost, export_rev = (billable_load + inferred_self_cons) * imp_rate, e_imp * imp_rate, e_exp * exp_rate
         avoided = baseline_bill - import_cost
-        for k, delta in (("pv_export_kwh", e_exp), ("grid_import_kwh", e_imp), ("load_kwh", e_user),
-            ("self_consumed_kwh", self_cons), ("battery_charge_kwh", e_bat_ch),
-            ("battery_discharge_kwh", e_bat_dis), ("export_revenue", export_rev),
-            ("baseline_grid_bill", baseline_bill), ("actual_grid_bill", import_cost), ("avoided_import_savings", avoided)):
+        for k, delta in (("pv_export_kwh", e_exp), ("gross_export_kwh", gross_exp), ("net_grid_energy_kwh", net_grid), ("night_auxiliary_import_kwh", night_aux),
+            ("grid_import_kwh", e_imp), ("load_kwh", e_user), ("self_consumed_kwh", self_cons), ("battery_charge_kwh", e_bat_ch),
+            ("battery_discharge_kwh", e_bat_dis), ("export_revenue", export_rev), ("baseline_grid_bill", baseline_bill), ("actual_grid_bill", import_cost), ("avoided_import_savings", avoided)):
             totals[k] += delta
         tb = tou_breakdown.setdefault(p_name, {"import_rate": imp_rate, "export_rate": exp_rate, "hours": 0.0, "export_kwh": 0.0,
             "import_kwh": 0.0, "self_consumed_kwh": 0.0, "battery_charge_kwh": 0.0,
@@ -350,13 +366,23 @@ def _settle_multi_csv_year1(csv_paths: list[Path], weights: list[float], tariff:
         h_rec["export_rate_sum"] += exp_rate
     rows = readers[0].rows_count
     eff_step_min = readers[0].step_minutes if readers[0].step_minutes is not None else 60.0
+    coverage_hours = round(rows * (eff_step_min / 60.0), 2)
+    is_full_year = coverage_hours >= FULL_YEAR_MIN_HOURS
+    data_complete = not missing_data_cells
     total_pv_utilized_kwh = totals["pv_export_kwh"] + totals["self_consumed_kwh"]
     year1_energy_benefit = totals["export_revenue"] + totals["avoided_import_savings"]
     warnings: list[str] = []
+    if not data_complete:
+        miss_desc = ", ".join(f"{col}={cnt}" for col, cnt in sorted(missing_data_cells.items()))
+        warnings.append(f"Result CSV contains missing or non-finite numeric cells ({miss_desc}); interval totals exclude missing cells and annual financial projection (NPV, IRR, LCOE, ranking) was withheld.")
+    if not is_full_year:
+        warnings.append(f"Result CSV covers {coverage_hours:g} hours (< {FULL_YEAR_MIN_HOURS:g}h full-year threshold); interval settlement was computed, but annual multi-year financial projection (NPV, IRR, LCOE, ranking) was withheld.")
     if has_load and any_uninferable_load:
         warnings.append("One or more CSVs include E_User without valid EFrGrid, E_Solar, or E_Grid readings; uninferable self-consumption, avoided import, and demand savings were excluded.")
     if not has_load and tariff["mode"] != "feed_in" and tariff["self_consumption_ratio"] is None:
         warnings.append("CSV has no E_User column and tariff.self_consumption_ratio was omitted; all PV generation was valued at export_rate.")
+    if not has_load and totals["night_auxiliary_import_kwh"] > 0.5 and tariff["mode"] == "feed_in" and tariff["import_tariff"] == 0.0:
+        warnings.append(f"Night auxiliary / transformer no-load consumption ({totals['night_auxiliary_import_kwh']:.1f} kWh) separates gross_export_kwh ({totals['gross_export_kwh']:.1f} kWh) from PVsyst net_grid_energy_kwh ({totals['net_grid_energy_kwh']:.1f} kWh); feed_in mode with import_tariff=0 values positive export only.")
     demand_summary: dict[str, Any] | None = None
     year1_demand_savings = 0.0
     dc_cfg = tariff.get("demand_charge")
@@ -415,7 +441,9 @@ def _settle_multi_csv_year1(csv_paths: list[Path], weights: list[float], tariff:
             "avg_export_rate": round(r["export_rate_sum"] / r["count"], 4) if r["count"] else 0.0}
         for h, r in sorted(hourly_prof.items())]
     merged_sources = [{"csv_name": p.name, "weight": round(w, 6)} for p, w in zip(csv_paths, weights)] if len(csv_paths) > 1 else None
-    return {"rows": rows, "step_minutes": eff_step_min, "has_load": has_load, "has_storage": has_storage,
+    return {"rows": rows, "step_minutes": eff_step_min, "coverage_hours": coverage_hours, "is_full_year": is_full_year,
+        "data_complete": data_complete, "missing_data_cells": dict(sorted(missing_data_cells.items())),
+        "has_load": has_load, "has_storage": has_storage,
         "year1_energy_kwh": total_pv_utilized_kwh, "year1_energy_benefit": year1_energy_benefit,
         "year1_demand_savings": year1_demand_savings, "year1_gross_benefit": year1_energy_benefit + year1_demand_savings,
         "energy_summary": {k: round(v, 2) for k, v in totals.items()}, "demand_charge_summary": demand_summary,
@@ -423,64 +451,8 @@ def _settle_multi_csv_year1(csv_paths: list[Path], weights: list[float], tariff:
         "monthly_summary": monthly_summary, "typical_day_profile": typical_day, "warnings": warnings,
         **({"merged_sources": merged_sources} if merged_sources is not None else {})}
 def _compute_irr(cashflows: list[float]) -> float | None:
-    """Compute exact Internal Rate of Return (as decimal, e.g. 0.12 = 12%) or None if unsolvable."""
-    if not cashflows or len(cashflows) < 2 or not (any(c < 0 for c in cashflows) and any(c > 0 for c in cashflows)): return None
-    npv_at = lambda rate: sum(cf / ((1.0 + rate) ** t) for t, cf in enumerate(cashflows))
-    grid = [-0.95, -0.75, -0.5, -0.25, -0.1, 0.0, 0.02, 0.05, 0.08, 0.12, 0.18, 0.25, 0.4, 0.7, 1.0, 2.0, 5.0, 10.0]
-    bracket = None
-    prev_r, prev_v = grid[0], npv_at(grid[0])
-    for r in grid[1:]:
-        v = npv_at(r)
-        if v == 0: return r
-        if (prev_v > 0 and v < 0) or (prev_v < 0 and v > 0):
-            bracket = (prev_r, r, prev_v, v)
-            break
-        prev_r, prev_v = r, v
-    if bracket is None: return None
-    lo, hi, f_lo, _ = bracket
-    for _ in range(100):
-        mid = 0.5 * (lo + hi)
-        f_mid = npv_at(mid)
-        if f_mid == 0 or abs(hi - lo) < 1e-10: return mid
-        if (f_lo > 0 and f_mid > 0) or (f_lo < 0 and f_mid < 0): lo, f_lo = mid, f_mid
-        else: hi = mid
-    return 0.5 * (lo + hi)
-def _apply_loss_carryforward(ebt: float, year: int, carry_years: int, losses: list[list[float]]) -> float:
-    """Apply FIFO operating tax-loss carryforward and return taxable income (>= 0)."""
-    if carry_years <= 0:
-        losses.clear()
-        return max(0.0, ebt)
-    while losses and (year - int(losses[0][0])) > carry_years:
-        losses.pop(0)
-    if ebt < 0.0:
-        losses.append([float(year), -ebt])
-        return 0.0
-    remaining = ebt
-    while remaining > 0.0 and losses:
-        used = min(losses[0][1], remaining)
-        remaining -= used
-        losses[0][1] -= used
-        if losses[0][1] <= 1e-9: losses.pop(0)
-    return max(0.0, remaining)
-def _resolve_year_opex(year: int, *, base_annual_opex: float, opex_esc: float,
-    opex_tiers: list[dict], capex_total: float, dc_kw: float | None) -> float:
-    """Resolve annual OPEX for a given operating year (1..life) with optional staged tiers."""
-    esc_factor = (1.0 + opex_esc) ** (year - 1)
-    base_override: float | None = None
-    extra_sum = 0.0
-    for tier in opex_tiers:
-        if not (tier["start_year"] <= year <= tier["end_year"]): continue
-        tier_esc = esc_factor if tier["escalate"] else 1.0
-        if any(tier[k] is not None for k in ("annual_opex", "opex_per_kw_year", "opex_pct_capex")):
-            amt = float(tier["annual_opex"] or 0.0)
-            if tier["opex_per_kw_year"] is not None and tier["opex_per_kw_year"] > 0:
-                if dc_kw is None:
-                    raise ValueError(f"installed_dc_kw is required when financial.opex_tiers ({tier['label']}) sets opex_per_kw_year > 0")
-                amt += dc_kw * tier["opex_per_kw_year"]
-            if tier["opex_pct_capex"] is not None and tier["opex_pct_capex"] > 0: amt += capex_total * (tier["opex_pct_capex"] / 100.0)
-            base_override = amt * tier_esc
-        if tier["extra_annual_opex"] is not None: extra_sum += tier["extra_annual_opex"] * tier_esc
-    return (base_override if base_override is not None else base_annual_opex * esc_factor) + extra_sum
+    """Compute unique Internal Rate of Return (as decimal) or None if unsolvable or multi-root."""
+    return resolve_irr(cashflows)[0]
 def _compute_cashflow_metrics(*, year1_energy_kwh: float, year1_gross_benefit: float, capex_total: float,
     base_annual_opex: float, replacement_events: list[dict], financial: dict,
     year1_demand_savings: float = 0.0, dc_kw: float | None = None,
@@ -634,7 +606,8 @@ def _compute_cashflow_metrics(*, year1_energy_kwh: float, year1_gross_benefit: f
         schedule.append(row_item)
     primary_cfs = post_tax_cfs if has_cit else pre_tax_cfs
     npv = sum(cf / ((1.0 + r) ** t) for t, cf in enumerate(primary_cfs))
-    irr = _compute_irr(primary_cfs)
+    irr, irr_roots, irr_multi = resolve_irr(primary_cfs)
+    irr_warnings: list[str] = []
     lcoe = (pv_costs / pv_energy) if pv_energy > 0 else None
     y1_e_deg = year1_energy_benefit * (yearly_deg_factors[1] if yearly_deg_factors is not None else (1.0 - deg1))
     y1_gross_deg = y1_e_deg + year1_demand_savings
@@ -650,10 +623,14 @@ def _compute_cashflow_metrics(*, year1_energy_kwh: float, year1_gross_benefit: f
         "simple_payback_years": round(simple_payback, 2) if simple_payback is not None else None,
         "discounted_payback_years": round(discounted_payback, 2) if discounted_payback is not None else None,
         "cashflow_schedule": schedule}
+    if irr_multi:
+        out["irr_multiple_roots"] = True
+        out["irr_roots_pct"] = [round(x * 100.0, 3) for x in irr_roots]
+        irr_warnings.append(format_multi_root_warning("project IRR", irr_roots, financial["discount_rate_pct"]))
     if upfront_opex > 0: out["upfront_opex"] = round(upfront_opex, 2)
     if has_vat or has_cit:
-        pre_npv, pre_irr = sum(cf / ((1.0 + r) ** t) for t, cf in enumerate(pre_tax_cfs)), _compute_irr(pre_tax_cfs)
-        post_npv, post_irr = sum(cf / ((1.0 + r) ** t) for t, cf in enumerate(post_tax_cfs)), _compute_irr(post_tax_cfs)
+        pre_npv, (pre_irr, pre_roots, pre_multi) = sum(cf / ((1.0 + r) ** t) for t, cf in enumerate(pre_tax_cfs)), resolve_irr(pre_tax_cfs)
+        post_npv, (post_irr, post_roots, post_multi) = sum(cf / ((1.0 + r) ** t) for t, cf in enumerate(post_tax_cfs)), resolve_irr(post_tax_cfs)
         out.update({"pre_tax_project_npv": round(pre_npv, 2),
             "pre_tax_project_irr_pct": round(pre_irr * 100.0, 3) if pre_irr is not None else None,
             "post_tax_project_npv": round(post_npv, 2),
@@ -662,9 +639,15 @@ def _compute_cashflow_metrics(*, year1_energy_kwh: float, year1_gross_benefit: f
                 "vat_credit_remaining_end": round(vat_credit_rem, 2), "lifetime_vat_payable": round(lifetime_vat_payable, 2),
                 "lifetime_vat_surtax": round(lifetime_vat_surtax, 2), "depreciable_base": round(depreciable_base, 2),
                 "lifetime_cit_project": round(lifetime_cit_project, 2)}})
+        if pre_multi:
+            out["pre_tax_project_irr_multiple_roots"] = True
+            out["pre_tax_project_irr_roots_pct"] = [round(x * 100.0, 3) for x in pre_roots]
+        if post_multi:
+            out["post_tax_project_irr_multiple_roots"] = True
+            out["post_tax_project_irr_roots_pct"] = [round(x * 100.0, 3) for x in post_roots]
     if has_financing:
         eq_npv = sum(cf / ((1.0 + eq_disc_r) ** t) for t, cf in enumerate(equity_cfs))
-        eq_irr = _compute_irr(equity_cfs)
+        eq_irr, eq_roots, eq_multi = resolve_irr(equity_cfs)
         eq_irr_pct = round(eq_irr * 100.0, 3) if eq_irr is not None else None
         out["equity_irr_pct"] = eq_irr_pct
         out["financing_summary"] = {"equity_ratio_pct": fin_loan["equity_ratio_pct"], "equity_investment": round(equity_investment, 2),
@@ -676,39 +659,17 @@ def _compute_cashflow_metrics(*, year1_energy_kwh: float, year1_gross_benefit: f
             "min_dscr": round(min(dscr_values), 3) if dscr_values else None,
             "avg_dscr": round(sum(dscr_values) / len(dscr_values), 3) if dscr_values else None,
             "lifetime_interest": round(lifetime_interest, 2), "lifetime_cit_equity": round(lifetime_cit_equity, 2)}
+        if eq_multi:
+            eq_roots_pct = [round(x * 100.0, 3) for x in eq_roots]
+            out["equity_irr_multiple_roots"] = True
+            out["equity_irr_roots_pct"] = eq_roots_pct
+            out["financing_summary"]["equity_irr_multiple_roots"] = True
+            out["financing_summary"]["equity_irr_roots_pct"] = eq_roots_pct
+            irr_warnings.append(format_multi_root_warning("equity IRR", eq_roots, round(eq_disc_r * 100.0, 3)))
+    if irr_warnings: out["_irr_warnings"] = irr_warnings
     return out
-def _compute_sensitivity(*, sens_cfg: dict, base_metrics: dict, year1_energy_kwh: float, year1_energy_benefit: float,
-    year1_demand_savings: float, capex_total: float, base_annual_opex: float,
-    replacement_events: list[dict], financial: dict, dc_kw: float | None = None,
-    yearly_deg_factors: dict[int, float] | None = None) -> dict:
-    """Deterministic +/- variation_pct one-at-a-time sensitivity sweep sorted for tornado plotting."""
-    var_pct = sens_cfg["variation_pct"]
-    frac = var_pct / 100.0
-    def _run_case(factor: str, sign: float) -> dict:
-        scale = 1.0 + sign * frac
-        e_kwh, e_ben, d_sav, capex, fin, scen_deg = year1_energy_kwh, year1_energy_benefit, year1_demand_savings, capex_total, financial, yearly_deg_factors
-        if factor == "tariff": e_ben, d_sav = year1_energy_benefit * scale, year1_demand_savings * scale
-        elif factor == "capex": capex = capex_total * scale
-        elif factor == "yield": e_kwh, e_ben = year1_energy_kwh * scale, year1_energy_benefit * scale
-        elif factor == "degradation":
-            if yearly_deg_factors is not None:
-                scen_deg = {y: max(0.0, 1.0 - (1.0 - f) * scale) for y, f in yearly_deg_factors.items()}
-            else:
-                fin = dict(financial)
-                fin["first_year_degradation_pct"] = max(0.0, min(25.0, financial["first_year_degradation_pct"] * scale))
-                fin["annual_degradation_pct"] = max(0.0, min(10.0, financial["annual_degradation_pct"] * scale))
-        m = _compute_cashflow_metrics(year1_energy_kwh=e_kwh, year1_gross_benefit=e_ben + d_sav, year1_demand_savings=d_sav,
-            capex_total=capex, base_annual_opex=base_annual_opex, replacement_events=replacement_events, financial=fin, dc_kw=dc_kw, yearly_deg_factors=scen_deg)
-        return {k: m[k] for k in ("npv", "irr_pct", "lcoe", "simple_payback_years")}
-    rows: list[dict] = []
-    for factor in sens_cfg["factors"]:
-        low, high = _run_case(factor, -1.0), _run_case(factor, +1.0)
-        irr_swing = round(abs(high["irr_pct"] - low["irr_pct"]), 3) if (low["irr_pct"] is not None and high["irr_pct"] is not None) else None
-        rows.append({"factor": factor, "low_label": f"-{var_pct:g}%", "high_label": f"+{var_pct:g}%",
-            "low": low, "high": high, "npv_swing": round(abs(high["npv"] - low["npv"]), 2), "irr_swing_pct": irr_swing})
-    rows.sort(key=lambda item: -item["npv_swing"])
-    return {"variation_pct": var_pct,
-        "base": {k: base_metrics[k] for k in ("npv", "irr_pct", "lcoe", "simple_payback_years")}, "factors": rows}
+def _compute_sensitivity(**kwargs) -> dict:
+    return _compute_sensitivity_helper(**kwargs, compute_cashflow_fn=_compute_cashflow_metrics)
 def evaluate_economics(*, workspace: Path | None = None, scenarios: list[dict] | None = None,
     batch_summary_csv: str | None = None, ageing_batch_csv: str | None = None, financial: dict | None = None,
     tariff: dict | None = None, sensitivity: dict | None = None, p50_p90: dict | None = None,
@@ -817,29 +778,47 @@ def evaluate_economics(*, workspace: Path | None = None, scenarios: list[dict] |
             if tar_cfg.get("demand_charge") is not None:
                 sc_warnings.append(f"{summary_src} summary input has no hourly profile; demand_charge was skipped.")
         else: raise ValueError(f"scenarios[{index}] ({label}) must provide csv_name, csv_names, csv_path, annual_yield_kwh, or ageing_batch_csv/yearly_energy_kwh")
-        metrics = _compute_cashflow_metrics(
-            year1_energy_kwh=y1_energy, year1_gross_benefit=y1_benefit, year1_demand_savings=y1_demand_savings,
-            capex_total=capex, base_annual_opex=opex, replacement_events=sc_replacements, financial=fin_cfg, dc_kw=dc_kw,
-            yearly_deg_factors=sc_deg_factors)
-        sens_result = _compute_sensitivity(sens_cfg=sens_cfg, base_metrics=metrics, year1_energy_kwh=y1_energy,
-            year1_energy_benefit=y1_benefit - y1_demand_savings, year1_demand_savings=y1_demand_savings,
-            capex_total=capex, base_annual_opex=opex, replacement_events=sc_replacements, financial=fin_cfg, dc_kw=dc_kw,
-            yearly_deg_factors=sc_deg_factors) if sens_cfg is not None else None
-        sc_p50 = (
-            resolve_p50_p90_config(sc.get("p50_p90"), sc.get("uncertainty"))
-            if (sc.get("p50_p90") is not None or sc.get("uncertainty") is not None)
-            else (top_p50 if top_p50_explicit else fin_cfg["p50_p90"])
-        )
-        p50_res = compute_probabilistic_economics(
-            year1_energy_kwh=y1_energy, p50_spec=sc_p50, base_metrics=metrics, installed_dc_kw=dc_kw, financial=fin_cfg,
-            run_cashflow_for_scale=lambda s: _compute_cashflow_metrics(
-                year1_energy_kwh=y1_energy * s, year1_gross_benefit=(y1_benefit - y1_demand_savings) * s + y1_demand_savings,
-                year1_demand_savings=y1_demand_savings, capex_total=capex, base_annual_opex=opex,
-                replacement_events=sc_replacements, financial=fin_cfg, dc_kw=dc_kw, yearly_deg_factors=sc_deg_factors),
-        ) if sc_p50 is not None else None
-        if not include_cashflow_schedule: metrics.pop("cashflow_schedule", None)
-        entry: dict[str, Any] = {"label": label, "installed_dc_kw": dc_kw, "battery_kwh": bat_kwh if bat_kwh else None,
-            "specific_yield_kwh_per_kwp": round(y1_energy / dc_kw, 2) if (dc_kw and dc_kw > 0) else None,
+        eval_scope, withhold_reason = "annual_projection", None
+        if settlement is not None:
+            if not settlement["data_complete"]:
+                eval_scope = "incomplete_data_settlement_only"
+                withhold_reason = f"incomplete_data ({settlement['missing_data_cells']})"
+            elif not settlement["is_full_year"]:
+                eval_scope = "interval_settlement_only"
+                withhold_reason = f"partial_period ({settlement['coverage_hours']:g}h < {FULL_YEAR_MIN_HOURS:g}h)"
+        if eval_scope == "annual_projection":
+            metrics = _compute_cashflow_metrics(
+                year1_energy_kwh=y1_energy, year1_gross_benefit=y1_benefit, year1_demand_savings=y1_demand_savings,
+                capex_total=capex, base_annual_opex=opex, replacement_events=sc_replacements, financial=fin_cfg, dc_kw=dc_kw,
+                yearly_deg_factors=sc_deg_factors)
+            sc_warnings.extend(metrics.pop("_irr_warnings", ()))
+            sens_result = _compute_sensitivity(sens_cfg=sens_cfg, base_metrics=metrics, year1_energy_kwh=y1_energy,
+                year1_energy_benefit=y1_benefit - y1_demand_savings, year1_demand_savings=y1_demand_savings,
+                capex_total=capex, base_annual_opex=opex, replacement_events=sc_replacements, financial=fin_cfg, dc_kw=dc_kw,
+                yearly_deg_factors=sc_deg_factors) if sens_cfg is not None else None
+            sc_p50 = (
+                resolve_p50_p90_config(sc.get("p50_p90"), sc.get("uncertainty"))
+                if (sc.get("p50_p90") is not None or sc.get("uncertainty") is not None)
+                else (top_p50 if top_p50_explicit else fin_cfg["p50_p90"])
+            )
+            p50_res = compute_probabilistic_economics(
+                year1_energy_kwh=y1_energy, p50_spec=sc_p50, base_metrics=metrics, installed_dc_kw=dc_kw, financial=fin_cfg,
+                run_cashflow_for_scale=lambda s: _compute_cashflow_metrics(
+                    year1_energy_kwh=y1_energy * s, year1_gross_benefit=(y1_benefit - y1_demand_savings) * s + y1_demand_savings,
+                    year1_demand_savings=y1_demand_savings, capex_total=capex, base_annual_opex=opex,
+                    replacement_events=sc_replacements, financial=fin_cfg, dc_kw=dc_kw, yearly_deg_factors=sc_deg_factors),
+            ) if sc_p50 is not None else None
+            if not include_cashflow_schedule: metrics.pop("cashflow_schedule", None)
+        else:
+            metrics = build_withheld_financials(
+                currency=fin_cfg["currency"], capex_total=capex, base_annual_opex=opex,
+                year1_energy_benefit=y1_benefit - y1_demand_savings, year1_demand_savings=y1_demand_savings,
+                first_year_degradation_pct=fin_cfg["first_year_degradation_pct"], reason=withhold_reason or eval_scope,
+                include_cashflow_schedule=include_cashflow_schedule)
+            sens_result = p50_res = None
+        entry: dict[str, Any] = {"label": label, "evaluation_scope": eval_scope, "installed_dc_kw": dc_kw,
+            "battery_kwh": bat_kwh if bat_kwh else None,
+            "specific_yield_kwh_per_kwp": round(y1_energy / dc_kw, 2) if (eval_scope == "annual_projection" and dc_kw and dc_kw > 0) else None,
             "year1_energy_kwh": round(y1_energy, 2), "financials": metrics, "warnings": sc_warnings}
         if p50_res is not None: entry["p50_p90"] = p50_res
         if sc_anchors is not None:
@@ -848,22 +827,28 @@ def evaluate_economics(*, workspace: Path | None = None, scenarios: list[dict] |
         if sens_result is not None: entry["sensitivity"] = sens_result
         if sc.get("batch_parameters"): entry["batch_parameters"] = sc["batch_parameters"]
         if settlement is not None:
+            esum = settlement["energy_summary"]
+            entry.update(net_grid_energy_kwh=esum["net_grid_energy_kwh"], gross_export_kwh=esum["gross_export_kwh"], night_auxiliary_import_kwh=esum["night_auxiliary_import_kwh"])
             entry["settlement"] = {
-                **{k: settlement[k] for k in ("rows", "step_minutes", "has_load", "has_storage", "energy_summary", "demand_charge_summary", "tou_breakdown", "monthly_summary", "typical_day_profile")},
+                **{k: settlement[k] for k in ("rows", "step_minutes", "coverage_hours", "is_full_year", "data_complete", "missing_data_cells", "has_load", "has_storage", "energy_summary", "demand_charge_summary", "tou_breakdown", "monthly_summary", "typical_day_profile")},
                 **({"merged_sources": settlement["merged_sources"]} if settlement.get("merged_sources") else {})}
         results.append(entry)
     lower_is_better = rank_by in ("lcoe", "simple_payback_years", "discounted_payback_years")
     metric_key = {"irr": "irr_pct", "equity_irr": "equity_irr_pct"}.get(rank_by, rank_by)
     def _sort_key(item: dict) -> tuple[int, float]:
+        if item.get("evaluation_scope") != "annual_projection": return (1, 0.0)
         val = item["financials"].get(metric_key)
         return (1, 0.0) if (val is None or not math.isfinite(val)) else (0, float(val) if lower_is_better else -float(val))
     ranked = sorted(results, key=_sort_key)
-    ranking_table = [{"rank": i, "label": item["label"], "year1_energy_kwh": item["year1_energy_kwh"],
+    ranking_table = [{"rank": (i if _sort_key(item)[0] == 0 else None), "label": item["label"],
+         "evaluation_scope": item["evaluation_scope"], "year1_energy_kwh": item["year1_energy_kwh"],
          **{k: item["financials"][k] for k in ("capex_total", "lcoe", "npv", "irr_pct", "simple_payback_years", "discounted_payback_years", "year1_net_benefit")}}
         for i, item in enumerate(ranked, start=1)]
-    return {"status": "ok", "currency": fin_cfg["currency"], "project_life_years": fin_cfg["project_life_years"],
-        "discount_rate_pct": fin_cfg["discount_rate_pct"], "tariff_mode": tar_cfg["mode"],
-        "rank_by": rank_by, "best_scenario": ranked[0]["label"] if _sort_key(ranked[0])[0] == 0 else None,
+    top_status, top_scope = summarize_economics_status(results)
+    return {"status": top_status, "evaluation_scope": top_scope, "currency": fin_cfg["currency"],
+        "project_life_years": fin_cfg["project_life_years"], "discount_rate_pct": fin_cfg["discount_rate_pct"],
+        "tariff_mode": tar_cfg["mode"], "rank_by": rank_by,
+        "best_scenario": ranked[0]["label"] if _sort_key(ranked[0])[0] == 0 else None,
         "scenario_count": len(results), "ranking": ranking_table, "scenarios": results}
 def evaluate_standalone_economics(energy_balance: dict[str, float], *, capex_total: float, annual_om_opex: float = 0.0,
     fuel_price_per_liter: float = 1.50, genset_opex_per_hour: float = 0.0,

@@ -492,12 +492,25 @@ def review_engineering_brief(brief: EngineeringBriefRequest | dict) -> dict:
     if conflicts:
         next_actions.insert(0, "逐项解决引用冲突和整数／容量差异，明确采信值；不自动选章节或凑整。")
     next_actions += [item["action"] for item in review_items if "action" in item]
+    missing_fields = {item["field"] for item in missing}
+    web_queries: list[dict[str, Any]] = []
+    if missing_fields & {"pan_file", "ond_file", "module_power_w", "inverter_power_kw", "storage_power_kw", "storage_energy_kwh"}:
+        next_actions.append("若方案仅给出品牌/型号或缺少规格书参数，请主动联网检索原厂官方规格书（PDF/参数表），提取带出处引用的真实电气与尺寸参数后再构建组件。")
+        for s in brief.sources[:3]:
+            title_clean = s.title.strip()
+            if title_clean:
+                web_queries.append({
+                    "query": f'"{title_clean}" datasheet PDF electrical mechanical specifications',
+                    "purpose": "Verify missing component specifications from official manufacturer datasheet",
+                    "target_fields": sorted(missing_fields & {"pan_file", "ond_file", "module_power_w", "inverter_power_kw", "storage_power_kw", "storage_energy_kwh"}),
+                })
     next_actions.append("核对原文及工程依据；精确资产声明和数量一致后仍需受支持的原生工程准备／运行验证。")
     return {"operation": "engineering_brief_review", "schema_version": 1, "status": "blocked" if conflicts or missing else "needs_review",
             "readonly": True, "simulated": False, "native_consumption_verified": False,
             "sources": [s.model_dump() for s in brief.sources], "facts": [c.model_dump() for c in brief.claims],
             "blocks": [b.model_dump() for b in brief.blocks], "checks": checks, "conflicts": conflicts,
-            "missing": missing, "review_items": review_items, "next_actions": list(dict.fromkeys(next_actions))}
+            "missing": missing, "review_items": review_items, "next_actions": list(dict.fromkeys(next_actions)),
+            **({"recommended_web_queries": web_queries} if web_queries else {})}
 
 # --------------------------------------------------------------------- design input discovery
 SELECTION_RULE = (

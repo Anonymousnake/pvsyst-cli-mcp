@@ -88,14 +88,16 @@ def _pvgis_horizon_payload(profile: list[dict[str, float]]) -> bytes:
     }).encode("utf-8")
 
 
-def _sample_sfi_csv(path: Path, *, kw_day: float = 125.0) -> Path:
+def _sample_sfi_csv(path: Path, *, kw_day: float = 125.0, days: int = 365) -> Path:
+    from datetime import datetime, timedelta
     rows = []
-    for day in range(1, 11):
-        for hr in range(24):
-            is_day = 8 <= hr < 16
-            stamp = f"{day:02d}/06/24 {hr:02d}:00"
-            rows.append([stamp, 600.0 if is_day else 0.0, kw_day * 1.04 if is_day else 0.0,
-                         kw_day if is_day else 0.0, 0.84 if is_day else 0.0])
+    start = datetime(2024, 1, 1, 0, 0)
+    for idx in range(days * 24):
+        dt = start + timedelta(hours=idx)
+        is_day = 8 <= dt.hour < 16
+        stamp = dt.strftime("%d/%m/%y %H:%M")
+        rows.append([stamp, 600.0 if is_day else 0.0, kw_day * 1.04 if is_day else 0.0,
+                     kw_day if is_day else 0.0, 0.84 if is_day else 0.0])
     return write_sfi_csv(
         path,
         [("GlobInc", "W/m²"), ("EArray", "kW"), ("E_Grid", "kW"), ("PR", "ratio")],
@@ -574,6 +576,11 @@ class OptInAndWorkflowWiringTests(unittest.TestCase):
         self.assertIn("P50_P90=TP50_P90", vc0_text)
 
         # 3) weather.fetch_horizon=True alias + flat all-zero PVGIS response -> mode='none' warning, no PVObject_Horizon
+        # Clear local horizon cache from step 2 so the flat mock response is exercised at the same coordinates.
+        import shutil
+        from pvsyst_auto.weather.horizon import _resolve_workspace_horizon_cache
+        if (hz_cache := _resolve_workspace_horizon_cache(self.root)) is not None and hz_cache.exists():
+            shutil.rmtree(hz_cache, ignore_errors=True)
         flat_payload = _pvgis_horizon_payload([{"A": a, "H_hor": 0.0} for a in (-180, -90, 0, 90, 180)])
         fetch_flag_spec = {
             **base_spec,

@@ -50,7 +50,7 @@ pip install pvsyst-cli-mcp
 或配合 [`uv`](https://docs.astral.sh/uv/) 免安装运行：
 
 ```powershell
-uvx pvsyst-cli-mcp
+uvx --from pvsyst-cli-mcp pvsyst-mcp
 ```
 
 ### 从源码安装（本地开发）
@@ -76,7 +76,7 @@ $env:PVSYST_WORKSPACE = 'C:\path\to\PVsyst8.1_Data'
   "mcpServers": {
     "pvsyst": {
       "command": "uvx",
-      "args": ["pvsyst-cli-mcp"],
+      "args": ["--from", "pvsyst-cli-mcp", "pvsyst-mcp"],
       "env": {
         "PVSYST_CLI": "C:/Program Files/PVsyst8.1.7/PVsystCLI.exe",
         "PVSYST_WORKSPACE": "C:/path/to/PVsyst8.1_Data"

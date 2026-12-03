@@ -37,8 +37,8 @@ def _make_pvc_fixed(*, rows: int = 2, cols: int = 2, xx_doctype: bool = False) -
             idx += 1
             x0 = c * (w_in + 1.0 / inch_to_m)
             x1 = x0 + w_in
-            z_bot = -(r * pitch_in + y_drop_in)
-            z_top = -(r * pitch_in)
+            z_bot = -(r * pitch_in)
+            z_top = -(r * pitch_in + y_drop_in)
             y_top = y0_in + z_rise_in
             y_bot = y0_in
             # 8 corners: top quad 0..3, thin bottom quad 4..7
@@ -133,8 +133,8 @@ def _make_pvc_tracker(*, count: int = 6) -> str:
           <module_x_spacing>20</module_x_spacing><module_y_spacing>20</module_y_spacing>
           <tracker_type>single_axis_trackers</tracker_type>
           <axis_vertices>
-            <float_array count="3">{xc:.2f} {y_elev:.2f} {z0:.2f}</float_array>
-            <float_array count="3">{xc:.2f} {y_elev + 300.0:.2f} {z1:.2f}</float_array>
+            <float_array count="3">{xc:.2f} {y_elev + 300.0:.2f} {z0:.2f}</float_array>
+            <float_array count="3">{xc:.2f} {y_elev:.2f} {z1:.2f}</float_array>
           </axis_vertices>
           <min_phi>-30</min_phi><max_phi>30</max_phi>
         </tracker_parameters>
@@ -223,9 +223,9 @@ class CadPvcDxfImportTests(unittest.TestCase):
         pyproj = (root / "pyproject.toml").read_text(encoding="utf-8")
         m = re.search(r'^version\s*=\s*"([^"]+)"', pyproj, re.MULTILINE)
         self.assertIsNotNone(m)
-        self.assertEqual(m.group(1), "0.15.1")
+        self.assertEqual(m.group(1), "0.15.2")
         guide = (root / "docs" / "workflows-guide.md").read_text(encoding="utf-8")
-        self.assertIn("pvsyst_cli_mcp-0.15.1-py3-none-any.whl", guide)
+        self.assertIn("pvsyst_cli_mcp-0.15.2-py3-none-any.whl", guide)
         all_tools = {name for grp in TOOL_GROUPS.values() for name in grp}
         default_tools = all_tools - set(TOOL_GROUPS["Admin & Diagnostics"]) - set(TOOL_GROUPS["Expert & Low-Level"])
         self.assertEqual(len(default_tools), 39)

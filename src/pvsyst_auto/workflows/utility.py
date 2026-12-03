@@ -52,7 +52,9 @@ def _build_utility_kwargs(spec: dict, *, pan_name: str, ond_name: str, site_name
     shed_count = int(layout.get("shed_count", 10))
     module_rows = int(layout.get("module_rows", 1 if scope == "ground_dome" else 2))
     module_columns = int(layout.get("module_columns", 25))
-    if include_3d and layout.get("site_polygon") is None and layout.get("pvc_name") is None and layout.get("dxf_name") is None:
+    raw_sub_orients = layout.get("sub_orientations")
+    if (include_3d and not raw_sub_orients and layout.get("site_polygon") is None
+            and layout.get("pvc_name") is None and layout.get("dxf_name") is None):
         face_mult = 2 if scope == "ground_dome" else 1
         scene_modules = face_mult * shed_count * module_rows * module_columns
         electrical_modules = int(plan["module_count"])
@@ -83,11 +85,20 @@ def _build_utility_kwargs(spec: dict, *, pan_name: str, ond_name: str, site_name
     n_mppt_total = n_inv * mppt_per_inv
     pnom_per_mppt = pnom_ac / mppt_per_inv
 
-    raw_sub_orients = layout.get("sub_orientations")
-    resolved_sub_orients = (
-        _apportion_sub_orientations(raw_sub_orients, plan)
-        if raw_sub_orients else None
-    )
+    if raw_sub_orients and plan.get("explicit_subarrays"):
+        resolved_sub_orients = [
+            {
+                "tilt_deg": float(item["tilt"]), "azimuth_deg": float(item["azimuth"]),
+                "n_mod_serie": int(plan["series_modules"]), "n_inverter": 1, "n_inv_mppt": 1, "n_string_ch": 1,
+                **({"label": item["label"]} if item.get("label") is not None else {}),
+                **{k: item[k] for k in ("pitch_m", "collector_width_m", "shed_count", "module_rows", "module_columns",
+                                        "inactive_band_width_1_m", "inactive_band_width_2_m", "electrical_effect",
+                                        "shading_factor", "cell_width_m", "base_slope_deg") if item.get(k) is not None},
+            }
+            for item in raw_sub_orients
+        ]
+    else:
+        resolved_sub_orients = _apportion_sub_orientations(raw_sub_orients, plan) if raw_sub_orients else None
     default_tilt = (
         float(spec["tilt"]) if spec.get("tilt") is not None
         else (resolved_sub_orients[0]["tilt_deg"] if resolved_sub_orients else 20.0)
@@ -160,6 +171,9 @@ def _build_utility_kwargs(spec: dict, *, pan_name: str, ond_name: str, site_name
         "pvc_name": layout.get("pvc_name"),
         "pvc_subset": layout.get("pvc_subset"),
         "pvc_orientation_tolerance_deg": layout.get("pvc_orientation_tolerance_deg"),
+        "pvc_coordinate_system": layout.get("pvc_coordinate_system"),
+        "site_latitude": (float(w_lat) if isinstance((w_lat := (spec.get("weather") or {}).get("latitude")), (int, float))
+                          and not isinstance(w_lat, bool) and math.isfinite(w_lat) else None),
         "dxf_name": layout.get("dxf_name"),
         "dxf_layers": layout.get("dxf_layers"),
         "dxf_unit_scale": layout.get("dxf_unit_scale"),

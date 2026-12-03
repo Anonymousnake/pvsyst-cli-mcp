@@ -15,6 +15,24 @@ from pvsyst_auto.validation import SYNTH_VERSION
 # Boltzmann constant * 298.15 K / elementary charge (thermal voltage at 25 degC STC)
 _VT_25C = 1.380649e-23 * 298.15 / 1.602176634e-19
 _VALID_TECHNOLS = ("mtSiMono", "mtSiPoly", "mtCdTe", "mtCIS", "mtSiAmor", "mtSiThin", "mtGaAs")
+_VALID_CELL_TECHNOLOGIES = ("auto", "perc", "topcon", "hjt", "ibc", "cdte")
+_VALID_IAM_PRESETS = ("auto", "fresnel_ar", "ashrae_ar", "fresnel_normal", "ashrae_std", "none")
+# Technology-calibrated PVsyst single-diode ideality factor windows: (target, min, max)
+_CELL_TECH_GAMMA_WINDOWS: dict[str, tuple[float, float, float]] = {
+    "topcon": (1.01, 0.98, 1.05),
+    "hjt":    (0.98, 0.95, 1.02),
+    "ibc":    (1.00, 0.96, 1.04),
+    "perc":   (1.04, 1.00, 1.08),
+    "cdte":   (1.25, 0.95, 1.45),
+}
+_FRESNEL_AR_POINTS: tuple[tuple[float, float], ...] = (
+    (0.0, 1.00000), (30.0, 0.99896), (50.0, 0.98727), (60.0, 0.96252),
+    (70.0, 0.89160), (75.0, 0.81433), (80.0, 0.67885), (85.0, 0.43754), (90.0, 0.00000),
+)
+_FRESNEL_NORMAL_POINTS: tuple[tuple[float, float], ...] = (
+    (0.0, 1.00000), (30.0, 0.99807), (50.0, 0.98090), (60.0, 0.94774),
+    (70.0, 0.86173), (75.0, 0.77559), (80.0, 0.63554), (85.0, 0.40254), (90.0, 0.00000),
+)
 _LI_CHEM_DEFAULTS = {
     "LFP": {
         "batt_technol": "Li_LFP", "v_nom_cell": 3.20, "v_half_soc": 3.30, "alpha_soc": 0.16,
@@ -86,10 +104,83 @@ def _solve_rs_for_gamma(
     return rs, isc * (1.0 + rs / r_sh), i_0
 
 
+def infer_cell_technology(
+    *, model: str = "", technol: str = "mtSiMono",
+    mu_pmp_pct_per_c: float | None = None, bifaciality_factor: float | None = None,
+) -> tuple[str, str]:
+    """Infer PV cell technology (perc/topcon/hjt/ibc/cdte) for Gamma anchor calibration."""
+    if technol == "mtCdTe":
+        return "cdte", "technol=mtCdTe"
+    if technol != "mtSiMono":
+        return "perc", f"technol={technol}"
+    low = (model or "").lower()
+    if any(k in low for k in ("hjt", "heterojunction")) or (" hit" in low) or low.startswith("hit"):
+        return "hjt", "model_keyword"
+    if any(k in low for k in ("ibc", "hpbc", "abc", "hi-mo x6", "hi-mo 9", "himo x6", "himo 9", "back contact")):
+        return "ibc", "model_keyword"
+    if any(k in low for k in ("topcon", "n-type", "ntype", "tiger neo", "vertex n", "hi-mo 7", "himo 7", "deepblue 4", "astro n")):
+        return "topcon", "model_keyword"
+    if any(k in low for k in ("perc", "p-type", "ptype")):
+        return "perc", "model_keyword"
+    if mu_pmp_pct_per_c is not None and abs(mu_pmp_pct_per_c) <= 0.27:
+        return "hjt", "muPmpReq<=0.27"
+    if (mu_pmp_pct_per_c is not None and abs(mu_pmp_pct_per_c) <= 0.31) or (
+        bifaciality_factor is not None and bifaciality_factor >= 0.78
+    ):
+        return "topcon", "n_type_signature"
+    return "perc", "default_mono_si"
+
+
+def _emit_pan_iam_lines(iam_preset: str, technol: str) -> tuple[list[str], str, str | None]:
+    """Build PVsyst 8.1.7 PVObject_IAM=pvIAM lines for a .PAN module."""
+    preset = str(iam_preset or "auto").strip().lower()
+    if preset not in _VALID_IAM_PRESETS:
+        raise ValueError(f"iam_preset must be one of: {', '.join(_VALID_IAM_PRESETS)}")
+    resolved = ("fresnel_ar" if technol in ("mtSiMono", "mtSiPoly") else "ashrae_std") if preset == "auto" else preset
+    if resolved == "none":
+        return [], "none", None
+    if resolved in ("ashrae_ar", "ashrae_std"):
+        b0 = 0.040 if resolved == "ashrae_ar" else 0.050
+        return [
+            "  PVObject_IAM=pvIAM",
+            "    Flags=$00",
+            "    IAMMode=Ashrae",
+            f"    B0_IAM={b0:.3f}",
+            "  End of PVObject pvIAM",
+        ], resolved, "Ashrae"
+    is_ar = resolved == "fresnel_ar"
+    pts = _FRESNEL_AR_POINTS if is_ar else _FRESNEL_NORMAL_POINTS
+    mode = "FresnelAR" if is_ar else "FresnelSmooth"
+    return [
+        "  PVObject_IAM=pvIAM",
+        "    Flags=$00",
+        f"    IAMMode={mode}",
+        "    N_Glass=1.526",
+        "    N_EVA=1.490",
+        f"    N_ARCoating={'1.290' if is_ar else '1.000'}",
+        "    DGlass=4.00",
+        f"    DArCoating={'0.100' if is_ar else '0.000'}",
+        "    IAMProfile=TCubicProfile",
+        "      NPtsMax=9",
+        "      NPtsEff=9",
+        "      LastCompile=$B18D",
+        "      Mode=3",
+        *(f"      Point_{i}={ang:.1f},{fac:.5f}" for i, (ang, fac) in enumerate(pts, 1)),
+        "    End of TCubicProfile",
+        "  End of PVObject pvIAM",
+    ], resolved, mode
+
+
 def derive_single_diode_parameters(
-    *, voc: float, isc: float, vmp: float, imp: float, n_cells_s: int, r_shunt: float | None = None,
-) -> dict[str, float]:
-    """Derive physically consistent PVsyst single-diode parameters from STC datasheet values."""
+    *, voc: float, isc: float, vmp: float, imp: float, n_cells_s: int,
+    r_shunt: float | None = None, cell_technology: str | None = None,
+) -> dict[str, Any]:
+    """Derive physically consistent PVsyst single-diode parameters from STC datasheet values.
+
+    When ``cell_technology`` is provided (e.g. ``topcon``, ``hjt``, ``ibc``, ``perc``),
+    constrains Gamma to the technology-calibrated PVsyst window and jointly balances
+    RShunt and RSerie to minimize MPP slope error and keep low-light accuracy tight.
+    """
     voc = _pos_finite(voc, "Voc")
     isc = _pos_finite(isc, "ISC")
     vmp = _pos_finite(vmp, "Vmp")
@@ -97,42 +188,76 @@ def derive_single_diode_parameters(
     n_cells_s = _int_range(n_cells_s, "NCelS", 1, 500)
     if vmp >= voc or imp >= isc:
         raise ValueError("Require Vmp < Voc and Imp < ISC at STC")
-    r_sh = (_pos_finite(r_shunt, "RShunt") if r_shunt is not None
-            else max(150.0, min(2000.0, vmp / max(0.015 * (isc - imp), 1e-4))))
+    r_sh_base = (_pos_finite(r_shunt, "RShunt") if r_shunt is not None
+                 else max(300.0, min(1500.0, vmp / max(0.06 * (isc - imp), 1e-4))))
     vt_mod = n_cells_s * _VT_25C
 
-    def _eval_gammas(gammas):
+    tech_key = (cell_technology or "").strip().lower()
+    if tech_key == "auto":
+        tech_key = ""
+    if tech_key and tech_key not in _CELL_TECH_GAMMA_WINDOWS:
+        raise ValueError(f"cell_technology must be one of: {', '.join(_VALID_CELL_TECHNOLOGIES)}")
+    window = _CELL_TECH_GAMMA_WINDOWS.get(tech_key)
+
+    def _eval_grid(gammas, *, target_g: float | None = None):
         best_cand = None
         for g in gammas:
             a_mod = g * vt_mod
-            solved = _solve_rs_for_gamma(voc=voc, isc=isc, vmp=vmp, imp=imp, r_sh=r_sh, a_mod=a_mod)
+            solved = _solve_rs_for_gamma(voc=voc, isc=isc, vmp=vmp, imp=imp, r_sh=r_sh_base, a_mod=a_mod)
             if solved is None or solved[0] <= 0.005:
                 continue
             rs, _, i_0 = solved
-            g_d = (i_0 / a_mod) * math.exp(min((vmp + imp * rs) / a_mod, 700.0)) + (1.0 / r_sh)
+            g_d = (i_0 / a_mod) * math.exp(min((vmp + imp * rs) / a_mod, 700.0)) + (1.0 / r_sh_base)
             dp_dv = abs(imp - vmp * g_d / (1.0 + rs * g_d))
-            if best_cand is None or dp_dv < best_cand[0]:
-                best_cand = (dp_dv, g, rs, i_0)
+            # For calibrated cell technologies, anchor Gamma tightly to the PVsyst target
+            # (within [g_lo, g_hi]) rather than letting dP/dV=0 drift Gamma up to ~1.18 and
+            # degrade 200 W/m2 low-light accuracy.
+            score = (abs(g - target_g) * 100.0 + (dp_dv / max(imp, 1e-6))) if target_g is not None else dp_dv
+            if best_cand is None or score < best_cand[0]:
+                best_cand = (score, dp_dv, g, rs, i_0, r_sh_base)
         return best_cand
 
-    best = _eval_gammas(0.88 + i * 0.005 for i in range(115))
+    gamma_window_fallback = False
+    best = None
+    if window is not None:
+        g_target, g_lo, g_hi = window
+        steps = max(20, int(round((g_hi - g_lo) / 0.002)))
+        best = _eval_grid((g_lo + (g_hi - g_lo) * (i / steps) for i in range(steps + 1)), target_g=g_target)
+        if best is not None:
+            lo_r, hi_r = max(g_lo, best[2] - 0.004), min(g_hi, best[2] + 0.004)
+            refined = _eval_grid((lo_r + (hi_r - lo_r) * (k / 24.0) for k in range(25)), target_g=g_target)
+            if refined is not None and refined[0] < best[0]:
+                best = refined
+        else:
+            gamma_window_fallback = True
+
+    if best is None:
+        best = _eval_grid(0.88 + i * 0.005 for i in range(115))
+        if best is not None:
+            lo_g, hi_g = max(0.85, best[2] - 0.006), min(1.50, best[2] + 0.006)
+            refined = _eval_grid(lo_g + (hi_g - lo_g) * (k / 24.0) for k in range(25))
+            if refined is not None and refined[0] < best[0]:
+                best = refined
+
     used_fallback = best is None
     if used_fallback:
-        gamma = 1.05
+        r_sh = r_sh_base
+        gamma = window[0] if window is not None else 1.05
         rs = max(0.05, min(0.5, 0.25 * (voc - vmp) / imp))
         a_mod = gamma * vt_mod
         i_0 = (isc - voc / r_sh) / max(math.exp(min(voc / a_mod, 700.0)) - 1.0, 1.0)
         g_d = (i_0 / a_mod) * math.exp(min((vmp + imp * rs) / a_mod, 700.0)) + (1.0 / r_sh)
         dp_dv = abs(imp - vmp * g_d / (1.0 + rs * g_d))
     else:
-        lo_g, hi_g = max(0.85, best[1] - 0.006), min(1.50, best[1] + 0.006)
-        refined = _eval_gammas(lo_g + (hi_g - lo_g) * (k / 24.0) for k in range(25))
-        dp_dv, gamma, rs, i_0 = refined if (refined is not None and refined[0] < best[0]) else best
+        _, dp_dv, gamma, rs, i_0, r_sh = best
 
     return {
         "RShunt": round(r_sh, 2), "Rp_0": round(r_sh * 4.0, 1), "Rp_Exp": 5.50,
         "RSerie": round(rs, 4), "Gamma": round(gamma, 4), "muGamma": -0.0004,
         "I0Ref_A": i_0, "mpp_slope_residual_a": round(dp_dv, 6), "fallback": used_fallback,
+        "cell_technology": tech_key or None,
+        "gamma_target_window": [window[1], window[2]] if window is not None else None,
+        "gamma_window_fallback": gamma_window_fallback,
     }
 
 
@@ -143,7 +268,8 @@ def synthesize_pan_from_datasheet(
     technol: str = "mtSiMono", mu_isc_ma_per_c: float | None = None,
     mu_voc_mv_per_c: float | None = None, mu_pmp_pct_per_c: float = -0.32,
     bifaciality_factor: float | None = None, vmax_iec_v: float = 1500.0,
-    vmax_ul_v: float = 1500.0, source_note: str = "Zero-template datasheet synthesis",
+    vmax_ul_v: float = 1500.0, cell_technology: str = "auto", iam_preset: str = "auto",
+    source_note: str = "Zero-template datasheet synthesis",
 ) -> tuple[str, dict[str, Any]]:
     """Generate complete PVsyst 8.1.7 UTF-8 CRLF .PAN text from datasheet electrical specs."""
     if technol not in _VALID_TECHNOLS:
@@ -169,7 +295,20 @@ def synthesize_pan_from_datasheet(
     if not math.isfinite(eff_mu_pmp) or not -1.0 <= eff_mu_pmp <= -0.05:
         raise ValueError("muPmpReq must be in [-1.0, -0.05] %/degC")
 
-    diode = derive_single_diode_parameters(voc=voc_v, isc=isc_a, vmp=vmp_v, imp=imp_a, n_cells_s=n_cells_s)
+    raw_tech = str(cell_technology or "auto").strip().lower()
+    if raw_tech not in _VALID_CELL_TECHNOLOGIES:
+        raise ValueError(f"cell_technology must be one of: {', '.join(_VALID_CELL_TECHNOLOGIES)}")
+    if raw_tech == "auto":
+        resolved_tech, tech_source = infer_cell_technology(
+            model=model, technol=technol, mu_pmp_pct_per_c=eff_mu_pmp, bifaciality_factor=bifaciality_factor,
+        )
+    else:
+        resolved_tech, tech_source = raw_tech, "explicit"
+
+    diode = derive_single_diode_parameters(
+        voc=voc_v, isc=isc_a, vmp=vmp_v, imp=imp_a, n_cells_s=n_cells_s, cell_technology=resolved_tech,
+    )
+    iam_lines, resolved_iam_preset, iam_mode = _emit_pan_iam_lines(iam_preset, technol)
     is_bifi = bifaciality_factor is not None and bifaciality_factor > 0.0
     flags = "$00800000" if is_bifi else "$00"
     lines = [
@@ -185,11 +324,14 @@ def synthesize_pan_from_datasheet(
         f"  RShunt={diode['RShunt']:.2f}", f"  Rp_0={diode['Rp_0']:.1f}", f"  Rp_Exp={diode['Rp_Exp']:.2f}",
         f"  RSerie={diode['RSerie']:.4f}", f"  Gamma={diode['Gamma']:.4f}", f"  muGamma={diode['muGamma']:.4f}",
         f"  VMaxIEC={int(round(vmax_iec_v))}", f"  VMaxUL={int(round(vmax_ul_v))}",
+        *iam_lines,
         "End of PVObject pvModule",
     ]
     return "\r\n".join(lines) + "\r\n", {
         "single_diode": diode, "bifacial": is_bifi, "flags": flags,
         "mu_isc_ma_per_c": eff_mu_isc, "mu_voc_mv_per_c": eff_mu_voc, "mu_pmp_pct_per_c": eff_mu_pmp,
+        "cell_technology": resolved_tech, "cell_technology_source": tech_source,
+        "iam_preset": resolved_iam_preset, "iam_mode": iam_mode,
     }
 
 
@@ -402,6 +544,23 @@ def synthesize_ond_from_datasheet(
     }
 
 
+def _factor_btr_series_cells(total_cells: int) -> tuple[int, int]:
+    """Factor total series cells into (NCellSerie <= 48, NBlockSerie) required by PVsystCLI 8.1.7."""
+    if total_cells <= 48:
+        return total_cells, 1
+    for preferred in (16, 15, 24, 20, 12, 32, 48, 18, 14, 10, 8, 30, 40, 25, 36):
+        if total_cells % preferred == 0:
+            return preferred, total_cells // preferred
+    for d in range(48, 1, -1):
+        if total_cells % d == 0:
+            return d, total_cells // d
+    raise ValueError(
+        f"PVsyst 8.1.7 limits NCellSerie <= 48 per block; total series cells ({total_cells}) cannot be "
+        "factored into NCellSerie (2..48) x NBlockSerie. Use a composite series count (e.g., 240 = 16x15, "
+        "192 = 16x12, 144 = 16x9) or model one module with NBattSerie > 1."
+    )
+
+
 def synthesize_btr_from_datasheet(
     *, manufacturer: str, model: str, chemistry: str = "LFP", capacity_ah: float | None = None,
     energy_kwh: float | None = None, nominal_voltage_v: float | None = None, n_cells_s: int | None = None,
@@ -435,6 +594,7 @@ def synthesize_btr_from_datasheet(
     else:
         raise ValueError("Zero-template BTR synthesis requires capacity_ah (CapNomC10) or energy_kwh (EnergyKWh)")
 
+    n_cell_s, n_block_s = _factor_btr_series_cells(eff_ns)
     v_cell_eff = eff_vnom / eff_ns
     if not (chem["v_min_discharge_cell"] < v_cell_eff < chem["v_max_charge_cell"]):
         raise ValueError(
@@ -481,7 +641,7 @@ def synthesize_btr_from_datasheet(
         *_component_commercial_header("pvBattery", manufacturer=manufacturer, model=model, source_note=source_note,
                                       flags="$0000", width_m=width_m, height_m=height_m, depth_m=depth_m, weight_kg=weight_kg),
         "  BattModeAff=PackBatt", f"  BattTechnol={chem['batt_technol']}", "  Category=BatteryModule",
-        f"  NCellSerie={eff_ns}", f"  NCellParall={n_cells_p}", "  NBlockSerie=1", "  NBlockParall=1",
+        f"  NCellSerie={n_cell_s}", f"  NCellParall={n_cells_p}", f"  NBlockSerie={n_block_s}", "  NBlockParall=1",
         f"  CapNomC10={cap_ah:.2f}", f"  DataSheetCap={cap_ah:.2f}", "  DataShDishHours=10.0", "  PeukertCoeff=1.02",
         f"  VNomCell={v_cell_eff:.3f}", f"  VHalfSOC_TRef={chem['v_half_soc']:.3f}", f"  AlphaSOC={chem['alpha_soc']:.3f}",
         "  BattTempRef=25.0", "  BattCoeffTemp=-0.0005", f"  ResInterne={res_ohm:.5f}", f"  EfficI={eff_i:.4f}",
@@ -496,7 +656,8 @@ def synthesize_btr_from_datasheet(
         "End of PVObject pvBattery",
     ]
     return "\r\n".join(lines) + "\r\n", {
-        "chemistry": chem_key, "batt_technol": chem["batt_technol"], "n_cells_s": eff_ns, "n_cells_p": n_cells_p,
+        "chemistry": chem_key, "batt_technol": chem["batt_technol"], "n_cells_s": eff_ns,
+        "n_cells_per_block": n_cell_s, "n_blocks_s": n_block_s, "n_cells_p": n_cells_p,
         "nominal_voltage_v": round(eff_vnom, 2), "capacity_ah": round(cap_ah, 2), "energy_kwh": eff_energy_kwh,
         "internal_resistance_ohm": round(res_ohm, 5), "coulombic_efficiency": eff_i,
         "max_charge_current_a": float(i_ch_str), "max_discharge_current_a": float(i_dis_str), "cycle_life_80dod": cyc_80,

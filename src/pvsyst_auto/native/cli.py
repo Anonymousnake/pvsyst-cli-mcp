@@ -800,8 +800,8 @@ def iter_result_csv(path: str | os.PathLike, *, strict: bool = False) -> Iterato
     return cached_iter_result_csv(
         path,
         strict=strict,
-        stream_from_text=lambda s: _rows_from_cells(_iter_result_cells_stream(s, strict=strict)),
-        stream_from_path=lambda: _rows_from_cells(_iter_result_cells(path, strict=strict)),
+        stream_from_text=lambda s: _rows_from_cells(_iter_result_cells_stream(s, strict=strict), strict=strict),
+        stream_from_path=lambda: _rows_from_cells(_iter_result_cells(path, strict=strict), strict=strict),
     )
 
 

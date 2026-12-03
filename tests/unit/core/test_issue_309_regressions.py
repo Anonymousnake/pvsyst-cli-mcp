@@ -40,7 +40,7 @@ def _make_sloped_pvc(
             ox = c * (long_s + 2.0) + 0.5 * long_s
             oy = r * pitch + 5.0
             oz = 0.8
-            corners = _table_corners_3d({
+            corners = [(-x, -y, z) for x, y, z in _table_corners_3d({
                 "kind": "fixed",
                 "origin_m": [ox, oy, oz],
                 "long_shed_m": long_s,
@@ -49,7 +49,7 @@ def _make_sloped_pvc(
                 "azimuth_deg": azimuth_deg,
                 "base_slope_deg": base_slope_deg,
                 "type_origine": 2,
-            })
+            })]
             bot = [(x, y, z - 0.05) for x, y, z in corners]
             flt = " ".join(f"{v:.6f}" for p in (*corners, *bot) for v in p)
             geoms.append(f"""

@@ -412,7 +412,7 @@ def pvsyst_create_dc_cabling_variant(project: StrictStr, source_variant: StrictS
     built-in encrypted .PAN modules support mode='resistance' and reject mode='percent'."""
     from pvsyst_auto.energy.dc import create_dc_cabling_variant
     return create_dc_cabling_variant(variant_store(), project=project, source_variant=source_variant,
-        new_variant=new_variant, dc=dc.model_dump(), dry_run=dry_run,
+        new_variant=new_variant, dc=dc.model_dump(exclude_none=True), dry_run=dry_run,
         variant_name=variant_name, add_utf8_bom=add_utf8_bom)
 
 @categorized_tool()
@@ -536,8 +536,13 @@ def pvsyst_prepare_design_project(spec: SingleDesignRequest, dry_run: StrictBool
                                   dry_run=dry_run, verbose=verbose)
 
 
+_ComponentTypeAll = Literal["PAN", "OND", "BTR", "GEN", "REV"]
+_ComponentLibrary = Literal["workspace", "builtin"]
+_ListComponentLibrary = Literal["workspace", "builtin", "catalog"]
+
+
 @categorized_tool()
-def pvsyst_list_components(component_type: str, library: str = "workspace",
+def pvsyst_list_components(component_type: _ComponentTypeAll, library: _ListComponentLibrary = "workspace",
                            query: str = "", offset: StrictInt = 0, limit: StrictInt = 100,
                            min_power_w: StrictNum | None = None,
                            max_power_w: StrictNum | None = None,
@@ -572,26 +577,26 @@ def pvsyst_list_components(component_type: str, library: str = "workspace",
     )
 
 @categorized_tool()
-def pvsyst_get_component(component_type: str, filename: str,
-                         library: str = "workspace", offset: StrictInt = 0,
+def pvsyst_get_component(component_type: _ComponentTypeAll, filename: str,
+                         library: _ComponentLibrary = "workspace", offset: StrictInt = 0,
                          limit: StrictInt = 100, include_curve_csv: StrictBool = False) -> dict:
     """Read paged UTF-8 text, editable scalar allowlist, SHA-256, OND/BTR curves,
     commercial fields, and remarks for a PAN, OND, BTR, GEN, or REV component."""
     return component_call("inspect", component_type, filename, library, offset, limit, include_curve_csv)
 
 @categorized_tool()
-def pvsyst_validate_component(component_type: str, filename: str,
-                              library: str = "workspace") -> dict:
-    """Validate structure, required fields, and numeric bounds of a component file."""
+def pvsyst_validate_component(component_type: _ComponentTypeAll, filename: str,
+                              library: _ComponentLibrary = "workspace") -> dict:
+    """Validate structure, required fields, and numeric bounds of a PAN, OND, BTR, GEN, or REV file."""
     return component_call("validate", component_type, filename, library)
 
 @categorized_tool()
-def pvsyst_create_component(component_type: str, filename: str, content: str) -> dict:
+def pvsyst_create_component(component_type: _ComponentTypeAll, filename: str, content: str) -> dict:
     """Create a new PAN, OND, BTR, GEN, or REV file in the workspace from UTF-8 PVObject_ text."""
     return component_call("create", component_type, filename, content)
 
 @categorized_tool()
-def pvsyst_update_component(component_type: str, filename: str,
+def pvsyst_update_component(component_type: _ComponentTypeAll, filename: str,
                            updates: dict[str, str],
                            expected_sha256: str | None = None, dry_run: StrictBool = False,
                            curve_updates: dict[str, list[list[StrictNum]]] | None = None,
@@ -609,8 +614,8 @@ def pvsyst_update_component(component_type: str, filename: str,
                           commercial_updates, remarks, curve_csv, refit_single_diode)
 
 @categorized_tool()
-def pvsyst_compare_components(component_type: str, first: str, second: str,
-                              second_library: str = "workspace") -> dict:
+def pvsyst_compare_components(component_type: _ComponentTypeAll, first: str, second: str,
+                              second_library: _ComponentLibrary = "workspace") -> dict:
     """Compare two same-type components by text diff or binary SHA-256."""
     return component_call("compare", component_type, first, second, second_library)
 
@@ -632,17 +637,20 @@ def pvsyst_build_sourced_component(
         strict_audit: StrictBool = False,
         accepted_assumptions: list[StrictStr] | None = None,
         catalog_dir: StrictStr | None = None,
-        catalog_attributes: dict[StrictStr, StrictStr | StrictBool] | None = None) -> dict:
-    """Build a new user-defined PAN, OND, or Li-ion BTR from cited datasheet values (template-derived
-    or zero-template). Set strict_audit=true to enforce tiered missing-field questions, non-silent
-    Tier-3 assumption confirmation (accepted_assumptions), and cross-field physics checks; set
-    catalog_dir (relative/contained under the approved catalog root) to also persist into the catalog.
+        catalog_attributes: dict[StrictStr, StrictStr | StrictBool] | None = None,
+        cell_technology: Literal["auto", "perc", "topcon", "hjt", "ibc", "cdte"] = "auto",
+        iam_preset: Literal["auto", "fresnel_ar", "ashrae_ar", "fresnel_normal", "ashrae_std", "none"] = "auto") -> dict:
+    """Build a user-defined PAN, OND, or Li-ion BTR from cited datasheet values (template-derived
+    or zero-template). If user inputs are incomplete or defaulted_fields/recommended_web_queries
+    are returned, proactively search the web for the official manufacturer datasheet before finalizing.
+    Set strict_audit=true for tiered missing-field gates and accepted_assumptions confirmation.
 
     Canonical fields: Width/Height/Depth (m|mm), Weight (kg).
     PAN: PNom (W), ISC/Imp (A), Voc/Vmp (V), NCelS/NCelP/NDiode (count), BifacialityFactor (ratio|%),
-    VMaxIEC/VMaxUL (V), MuISC (mA/degC|pct_per_degC), muVocSpec (mV/degC|pct_per_degC), muPmpReq (pct_per_degC).
+    VMaxIEC/VMaxUL (V), MuISC (mA/degC|pct_per_degC), muVocSpec (mV/degC|pct_per_degC), muPmpReq (pct_per_degC);
+    cell_technology calibrates Gamma (TOPCon/HJT/IBC/PERC) and iam_preset adds AR-coated glass IAM.
     OND: PNomConv/PMaxOUT (kW), VMppMin/VMPPMax/VAbsMax/VOutConv (V), EfficMax/EfficEuro (%),
-    NbMPPT/NbInputs/phases (count), IDCMax (A), VNomEff1..3 (V), EfficMaxV1..3/EfficEuroV1..3 (%).
+    NbMPPT/NbInputs/phases (count), IDCMax (A), PSeuil/Night_Loss (W), VNomEff1..3/EfficMaxV1..3/EfficEuroV1..3.
     BTR: CapNomC10 (Ah), EnergyKWh (kWh), VNom (V), NCellSerie/NCellParall (count), ResInterne (mOhm|Ohm),
     EfficI (ratio|%), IMaxCharge/IMaxDischarge (A), CycleLife80DOD (cycles), SOHEOL (ratio|%), DureeVie20 (yr)."""
     from pvsyst_auto.catalog.mcp_bridge import build_mcp_sourced_component
@@ -665,6 +673,8 @@ def pvsyst_build_sourced_component(
         accepted_assumptions=accepted_assumptions,
         catalog_dir=catalog_dir,
         catalog_attributes=catalog_attributes,
+        cell_technology=cell_technology,
+        iam_preset=iam_preset,
     )
 
 

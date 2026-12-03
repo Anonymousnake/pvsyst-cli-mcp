@@ -23,7 +23,7 @@ MAX_RESPONSE_BYTES = 1 * 1024 * 1024
 MAX_ERROR_BODY_BYTES = 16 * 1024
 HORIZON_MIN_POINTS = 4
 HORIZON_MAX_POINTS = 100
-_HORIZON_SPEC_KEYS = frozenset(("mode", "points", "profile_name", "latitude", "longitude", "timeout_seconds"))
+_HORIZON_SPEC_KEYS = frozenset(("mode", "points", "profile_name", "latitude", "longitude", "timeout_seconds", "on_error"))
 
 
 class HorizonFetchError(RuntimeError):
@@ -219,6 +219,115 @@ def _default_pvgis_profile_name(latitude: float, longitude: float) -> str:
     return label
 
 
+def _horizon_cache_file(cache_dir: Path | None, latitude: float, longitude: float) -> Path | None:
+    if cache_dir is None:
+        return None
+    return cache_dir / f"pvgis_v53_{latitude:.4f}_{longitude:.4f}.json"
+
+
+def _is_contained_cache_dir(candidate: Path, boundary: Path) -> bool:
+    """Verify ``candidate`` stays inside ``boundary`` with no symlink/junction ancestor."""
+    from pvsyst_auto.project.paths import is_reparse_point
+    try:
+        if boundary.is_symlink() or is_reparse_point(boundary):
+            return False
+        root_resolved = boundary.resolve()
+        cand_resolved = candidate.resolve(strict=False)
+        if not cand_resolved.is_relative_to(root_resolved):
+            return False
+        rel_parts = candidate.relative_to(boundary).parts
+        cur = boundary
+        for part in rel_parts:
+            cur = cur / part
+            if cur.is_symlink() or is_reparse_point(cur):
+                return False
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _resolve_workspace_horizon_cache_with_boundary(workspace: Path) -> tuple[Path | None, Path | None]:
+    try:
+        from pvsyst_auto.project.paths import workspace_state_dir
+        state_dir = workspace_state_dir(workspace, create=True)
+        if state_dir is not None:
+            cand = state_dir / "horizon-cache"
+            return (cand, state_dir) if _is_contained_cache_dir(cand, state_dir) else (None, None)
+    except Exception:
+        pass
+    ud = workspace / "UserData"
+    cand = ud / ".horizon_cache"
+    if ud.is_dir() and _is_contained_cache_dir(cand, workspace):
+        return cand, workspace
+    return None, None
+
+
+def _resolve_workspace_horizon_cache(workspace: Path) -> Path | None:
+    return _resolve_workspace_horizon_cache_with_boundary(workspace)[0]
+
+
+def _safe_cache_read(cache_dir: Path, cache_file: Path, max_bytes: int, *, boundary: Path | None = None) -> dict[str, Any] | None:
+    from pvsyst_auto.project.paths import is_reparse_point
+    try:
+        if boundary is not None and not _is_contained_cache_dir(cache_dir, boundary):
+            return None
+        if cache_dir.parent.is_symlink() or is_reparse_point(cache_dir.parent):
+            return None
+        if cache_dir.is_symlink() or is_reparse_point(cache_dir):
+            return None
+        if not cache_file.is_file() or cache_file.is_symlink() or is_reparse_point(cache_file):
+            return None
+        if cache_file.resolve().parent != cache_dir.resolve():
+            return None
+        with cache_file.open("rb") as fh:
+            raw = fh.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            return None
+        cached = json.loads(raw.decode("utf-8"))
+        return cached if isinstance(cached, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _safe_cache_write(cache_dir: Path, cache_file: Path, payload: dict[str, Any], *, boundary: Path | None = None) -> None:
+    import os
+    import tempfile
+    from pvsyst_auto.project.paths import is_reparse_point
+    tmp_path: Path | None = None
+    try:
+        if boundary is not None and not _is_contained_cache_dir(cache_dir, boundary):
+            return
+        if cache_dir.parent.is_symlink() or is_reparse_point(cache_dir.parent):
+            return
+        if cache_dir.exists() and (cache_dir.is_symlink() or is_reparse_point(cache_dir)):
+            return
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        if boundary is not None and not _is_contained_cache_dir(cache_dir, boundary):
+            return
+        if cache_dir.is_symlink() or is_reparse_point(cache_dir):
+            return
+        if (cache_file.exists() or cache_file.is_symlink()) and (cache_file.is_symlink() or is_reparse_point(cache_file)):
+            return
+        dir_resolved = cache_dir.resolve()
+        if cache_file.parent.resolve() != dir_resolved:
+            return
+        fd, tmp_name = tempfile.mkstemp(prefix=".pvgis_hz_", suffix=".tmp", dir=str(dir_resolved))
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+        if cache_file.is_symlink() or is_reparse_point(cache_file):
+            tmp_path.unlink(missing_ok=True)
+            return
+        os.replace(tmp_path, dir_resolved / cache_file.name)
+        tmp_path = None
+    except OSError:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def fetch_pvgis_horizon(
     latitude: float,
     longitude: float,
@@ -226,8 +335,10 @@ def fetch_pvgis_horizon(
     profile_name: str | None = None,
     timeout: float = REQUEST_TIMEOUT_SECONDS,
     max_bytes: int = MAX_RESPONSE_BYTES,
+    cache_dir: Path | None = None,
+    cache_boundary: Path | None = None,
 ) -> dict[str, Any]:
-    """Fetch far-horizon profile from PVGIS v5.3 printhorizon and normalize for pvHorizon."""
+    """Fetch far-horizon profile from PVGIS v5.3 printhorizon (with optional local disk cache)."""
     lat = finite_number(latitude, "latitude", minimum=-90.0, maximum=90.0)
     lon = finite_number(longitude, "longitude", minimum=-180.0, maximum=180.0)
     req_timeout = finite_number(timeout, "timeout", minimum=1.0, maximum=60.0)
@@ -236,6 +347,15 @@ def fetch_pvgis_horizon(
     resolved_name = _horizon_check_name(
         profile_name if profile_name is not None else _default_pvgis_profile_name(lat, lon)
     )
+    cache_file = _horizon_cache_file(cache_dir, lat, lon)
+    if cache_dir is not None and cache_file is not None:
+        cached = _safe_cache_read(cache_dir, cache_file, max_bytes, boundary=cache_boundary)
+        if isinstance(cached, dict) and cached.get("mode") in ("profile", "none"):
+            cached = dict(cached)
+            if cached["mode"] == "profile":
+                cached["profile_name"] = resolved_name
+            cached["cache_hit"] = True
+            return cached
     params = {"lat": _num_text(lat), "lon": _num_text(lon), "outputformat": "json"}
     payload, request_url = _pvgis_horizon_get(
         PVGIS_HORIZON_URL, params, timeout=req_timeout, max_bytes=max_bytes,
@@ -246,7 +366,7 @@ def fetch_pvgis_horizon(
     points = convert_pvgis_horizon_points(outputs["horizon_profile"], latitude=lat)
     heights = [pt[1] for pt in points]
     if not any(h > 0.0 for h in heights):
-        return {
+        res: dict[str, Any] = {
             "mode": "none",
             "is_flat": True,
             "profile_name": None,
@@ -258,23 +378,29 @@ def fetch_pvgis_horizon(
             "latitude": lat,
             "longitude": lon,
             "request_url": request_url,
+            "cache_hit": False,
             "warnings": ["PVGIS returned an all-zero flat horizon; no PVObject_Horizon block was written."],
         }
-    _horizon_check_points(points)
-    return {
-        "mode": "profile",
-        "is_flat": False,
-        "profile_name": resolved_name,
-        "points": points,
-        "point_count": len(points),
-        "max_elevation_deg": round(max(heights), 1),
-        "mean_elevation_deg": round(sum(heights) / len(heights), 2),
-        "source": "pvgis_v5_3",
-        "latitude": lat,
-        "longitude": lon,
-        "request_url": request_url,
-        "warnings": [],
-    }
+    else:
+        _horizon_check_points(points)
+        res = {
+            "mode": "profile",
+            "is_flat": False,
+            "profile_name": resolved_name,
+            "points": points,
+            "point_count": len(points),
+            "max_elevation_deg": round(max(heights), 1),
+            "mean_elevation_deg": round(sum(heights) / len(heights), 2),
+            "source": "pvgis_v5_3",
+            "latitude": lat,
+            "longitude": lon,
+            "request_url": request_url,
+            "cache_hit": False,
+            "warnings": [],
+        }
+    if cache_dir is not None and cache_file is not None:
+        _safe_cache_write(cache_dir, cache_file, res, boundary=cache_boundary)
+    return res
 
 
 def read_site_coordinates(site_path: Path) -> tuple[float, float] | None:
@@ -317,7 +443,7 @@ def normalize_horizon_spec(raw: Any) -> dict[str, Any]:
             raise ValueError("horizon.mode='none' accepts no additional fields")
         return {"mode": "none", "source": "none", "profile_name": None, "points": []}
     if mode == "points":
-        for bad in ("latitude", "longitude", "timeout_seconds"):
+        for bad in ("latitude", "longitude", "timeout_seconds", "on_error"):
             if bad in raw:
                 raise ValueError(f"horizon.{bad} is only valid for mode='pvgis'")
         raw_points = raw.get("points")
@@ -343,6 +469,9 @@ def normalize_horizon_spec(raw: Any) -> dict[str, Any]:
         finite_number(raw["timeout_seconds"], "horizon.timeout_seconds", minimum=1.0, maximum=60.0)
         if raw.get("timeout_seconds") is not None else float(REQUEST_TIMEOUT_SECONDS)
     )
+    on_error = raw.get("on_error")
+    if on_error is not None and on_error not in ("fail", "warn_flat"):
+        raise ValueError("horizon.on_error must be 'fail' or 'warn_flat'")
     return {
         "mode": "pvgis",
         "source": "pvgis_v5_3",
@@ -350,6 +479,7 @@ def normalize_horizon_spec(raw: Any) -> dict[str, Any]:
         "longitude": lon,
         "profile_name": profile_name,
         "timeout_seconds": timeout,
+        "on_error": on_error or "fail",
     }
 
 
@@ -413,11 +543,32 @@ def resolve_design_horizon(
 
     profile_name = norm.get("profile_name") if norm is not None else None
     timeout = float(norm.get("timeout_seconds") or REQUEST_TIMEOUT_SECONDS) if norm is not None else float(REQUEST_TIMEOUT_SECONDS)
+    on_error = (norm.get("on_error") or "fail") if norm is not None else "warn_flat"
     if (lat is None or lon is None) and (not dry_run or weather_spec.get("mode", "existing") in ("existing", "synthetic_from_site")):
         raise HorizonFetchError("Could not resolve site latitude/longitude for PVGIS horizon fetch")
     if dry_run:
         return None, build_pvgis_horizon_plan(lat, lon, profile_name=profile_name, coordinate_source=coord_source)
-    fetched = fetch_pvgis_horizon(lat, lon, profile_name=profile_name, timeout=timeout)
+    cache_dir, cache_boundary = _resolve_workspace_horizon_cache_with_boundary(workspace)
+    try:
+        fetched = fetch_pvgis_horizon(lat, lon, profile_name=profile_name, timeout=timeout, cache_dir=cache_dir, cache_boundary=cache_boundary)
+    except HorizonFetchError as exc:
+        if on_error != "warn_flat":
+            raise
+        fallback = {
+            "mode": "none",
+            "is_flat": True,
+            "fallback_used": True,
+            "profile_name": None,
+            "points": [],
+            "point_count": 0,
+            "source": "pvgis_v5_3_fallback_flat",
+            "latitude": lat,
+            "longitude": lon,
+            "warnings": [
+                f"PVGIS horizon fetch failed ({exc}); degraded gracefully to flat horizon (no PVObject_Horizon written)."
+            ],
+        }
+        return {"mode": "none"}, fallback
     return (fetched if fetched["mode"] == "profile" else {"mode": "none"}), fetched
 
 
