@@ -620,7 +620,7 @@ class FeasibilityStudyTests(unittest.TestCase):
         self.cli = PVsystCLI(self.fake_cli_exe, self.root)
         self.comp = ComponentStore(self.root)
         self.store = VariantStore(self.root, self.comp)
-        self.base_csv = _write_pv_load_csv(self.root / "Results" / "suzhou_base.csv", days=36)
+        self.base_csv = _write_pv_load_csv(self.root / "Results" / "suzhou_base.csv", days=365)
     def _sample_spec(self) -> dict:
         return {"study_name": "Suzhou_120kW_CI", "existing_csv": self.base_csv.name, "installed_dc_kw": 120.0,
             "synthesize_components": [{"component_type": "BTR", "new_name": "Study_LFP200.BTR", "manufacturer": "CellPower", "model": "LFP-51V200Ah",

@@ -358,7 +358,7 @@ def compare_results(baseline, target, columns, *, include_key_periods=False):
     first = last = previous = step = None
     regular = True
     count = 0
-    with closing(iter_result_csv(paths[0], strict=True)) as left, closing(iter_result_csv(paths[1], strict=True)) as right:
+    with closing(iter_result_csv(paths[0], strict=True, strict_numeric=False)) as left, closing(iter_result_csv(paths[1], strict=True, strict_numeric=False)) as right:
         for pair in zip_longest(left, right):
             if any(item is None for item in pair):
                 raise ValueError("Results have different row counts")

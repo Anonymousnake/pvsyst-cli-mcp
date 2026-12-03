@@ -19,7 +19,7 @@ _MAX_ENTRY_CELLS = 500_000
 _MAX_CACHE_CELLS = 1_500_000
 _LOCK = threading.Lock()
 # value = (headers_tuple, rows_tuple, cell_count)
-_CACHE: OrderedDict[tuple[bytes, bool], tuple[tuple[str, ...], tuple[tuple, ...], int]] = OrderedDict()
+_CACHE: OrderedDict[tuple[bytes, bool, bool], tuple[tuple[str, ...], tuple[tuple, ...], int]] = OrderedDict()
 _TOTAL_CELLS = 0
 
 
@@ -121,7 +121,7 @@ def clear_csv_cache() -> None:
         _TOTAL_CELLS = 0
 
 
-def _store_entry(key: tuple[bytes, bool], headers_t: tuple[str, ...], rows_t: tuple[tuple, ...], cells: int) -> None:
+def _store_entry(key: tuple[bytes, bool, bool], headers_t: tuple[str, ...], rows_t: tuple[tuple, ...], cells: int) -> None:
     global _TOTAL_CELLS
     if cells > _MAX_ENTRY_CELLS or cells > _MAX_CACHE_CELLS:
         return
@@ -140,6 +140,7 @@ def cached_iter_result_csv(
     path: str | os.PathLike,
     *,
     strict: bool,
+    strict_numeric: bool | None = None,
     stream_from_text: Callable[[io.StringIO], Iterator[tuple[list[str], list]]],
     stream_from_path: Callable[[], Iterator[tuple[list[str], list]]],
 ) -> Iterator[tuple[list[str], list]]:
@@ -163,7 +164,8 @@ def cached_iter_result_csv(
         yield from stream_from_path()
         return
 
-    key = (hashlib.blake2b(raw, digest_size=16).digest(), bool(strict))
+    eff_strict_num = bool(strict) if strict_numeric is None else bool(strict_numeric)
+    key = (hashlib.blake2b(raw, digest_size=16).digest(), bool(strict), eff_strict_num)
     with _LOCK:
         hit = _CACHE.get(key)
         if hit is not None:

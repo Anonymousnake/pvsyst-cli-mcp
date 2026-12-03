@@ -795,13 +795,17 @@ def _iter_result_cells(path, *, strict=False):
         yield from _iter_result_cells_stream(stream, strict=strict)
 
 
-def iter_result_csv(path: str | os.PathLike, *, strict: bool = False) -> Iterator[tuple[list[str], list]]:
+def iter_result_csv(
+    path: str | os.PathLike, *, strict: bool = False, strict_numeric: bool | None = None,
+) -> Iterator[tuple[list[str], list]]:
     """Yield complete numeric SFI rows without loading the full file."""
+    eff_strict_num = strict if strict_numeric is None else strict_numeric
     return cached_iter_result_csv(
         path,
         strict=strict,
-        stream_from_text=lambda s: _rows_from_cells(_iter_result_cells_stream(s, strict=strict), strict=strict),
-        stream_from_path=lambda: _rows_from_cells(_iter_result_cells(path, strict=strict), strict=strict),
+        strict_numeric=eff_strict_num,
+        stream_from_text=lambda s: _rows_from_cells(_iter_result_cells_stream(s, strict=strict), strict=eff_strict_num),
+        stream_from_path=lambda: _rows_from_cells(_iter_result_cells(path, strict=strict), strict=eff_strict_num),
     )
 
 
