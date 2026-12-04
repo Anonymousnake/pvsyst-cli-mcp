@@ -9,7 +9,14 @@ from datetime import datetime, timedelta
 from itertools import zip_longest
 from pathlib import Path
 
-from pvsyst_auto.native.cli import iter_result_csv, result_units
+from pvsyst_auto.native.cli import (
+    ColumnarResultTable,
+    get_cached_result_table,
+    iter_result_csv,
+    result_units,
+)
+
+_DEFAULT_ITER_RESULT_CSV = iter_result_csv
 
 
 def fingerprint(path):
@@ -166,6 +173,46 @@ class RegularResultCsv:
         raw = row[col_i]
         val = float(raw) if isinstance(raw, (int, float)) and math.isfinite(raw) else 0.0
         return val * factor if is_power else (val * factor / dt_hours)
+
+    def load_columnar(self) -> tuple[ColumnarResultTable, float] | None:
+        """Return ``(table, dt_hours)`` from the columnar cache when available and unpatched."""
+        if iter_result_csv is not _DEFAULT_ITER_RESULT_CSV:
+            return None
+        table = get_cached_result_table(self.csv_path, strict=True)
+        if table is None:
+            return None
+        if table.n_rows == 0:
+            raise ValueError(self._empty_message)
+        self.headers = list(table.headers)
+        self.idx = {name: i for i, name in enumerate(table.headers) if i > 0}
+        self.col_scale = {col: energy_unit_scale(self.units.get(col, "")) for col in self.idx}
+        if self._required_any_of and not any(c in self.idx for c in self._required_any_of):
+            raise ValueError(
+                self._missing_required_message
+                or f"Result CSV must include one of: {', '.join(self._required_any_of)}"
+            )
+        self.rows_count = table.n_rows
+        if table.n_rows == 1:
+            self.step_minutes = 60.0
+            return table, 1.0
+        if table.regular_step_sec is None or table.regular_step_sec <= 0:
+            raise ValueError(self._irregular_message)
+        self.step_minutes = table.regular_step_sec / 60.0
+        return table, self.step_minutes / 60.0
+
+    def col_kwh_scale(self, col: str, dt_hours: float) -> float:
+        """Return multiplicative scale converting raw column values to kWh (raises on invalid unit)."""
+        factor, needs_dt = self.col_scale[col]
+        if factor == 0.0:
+            raise ValueError(f"{col} requires a power or energy unit, got {self.units.get(col, '')!r}")
+        return factor * (dt_hours if needs_dt else 1.0)
+
+    def col_kw_scale(self, col: str, dt_hours: float) -> float:
+        """Return multiplicative scale converting raw column values to kW (raises on invalid unit)."""
+        factor, is_power = self.col_scale[col]
+        if factor == 0.0:
+            raise ValueError(f"{col} requires a power or energy unit, got {self.units.get(col, '')!r}")
+        return factor if is_power else (factor / dt_hours)
 
     def iter_rows(self, *, validate_all_rows: bool = False):
         """Optionally validate and count remaining CSV rows before raising for cadence."""

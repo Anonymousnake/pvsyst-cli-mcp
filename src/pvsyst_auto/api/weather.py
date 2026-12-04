@@ -9,14 +9,26 @@ from pvsyst_auto.api.context import (
     _maybe_autoload_active_tools,
     categorized_tool,
     cli,
+    resolve_lazy_attr,
     workspace_path,
 )
 from mcp.server.mcpserver.exceptions import ToolError
 from pvsyst_auto.api.schemas import StrictNum
 from pvsyst_auto.native.cli import build_monthly_weather_csv
-from pvsyst_auto.weather.acquisition import download_weather, search_locations
-from pvsyst_auto.weather.preparation import inspect_weather_csv, prepare_weather
-from pvsyst_auto.weather.review import review_weather
+
+_LAZY_EXPORTS = {
+    "download_weather": "pvsyst_auto.weather.acquisition",
+    "search_locations": "pvsyst_auto.weather.acquisition",
+    "inspect_weather_csv": "pvsyst_auto.weather.preparation",
+    "prepare_weather": "pvsyst_auto.weather.preparation",
+    "review_weather": "pvsyst_auto.weather.review",
+}
+
+
+def __getattr__(name: str):
+    if mod_path := _LAZY_EXPORTS.get(name):
+        return resolve_lazy_attr(globals(), name, mod_path)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @categorized_tool()
@@ -28,7 +40,7 @@ def pvsyst_inspect_weather_csv(
     """Validate a PVsyst standard hourly or sub-hourly (5/10/15/30/60 min) weather CSV in
     workspace/Meteo (headers, explicit units, full-year calendar including leap day, and monthly summaries)."""
     try:
-        return inspect_weather_csv(
+        return resolve_lazy_attr(globals(), "inspect_weather_csv", "pvsyst_auto.weather.preparation")(
             workspace_path("Meteo", csv_name, ".csv"),
             expected_year,
             step_minutes=step_minutes,
@@ -51,7 +63,7 @@ def pvsyst_prepare_weather(
     """Use when you already have a local hourly or sub-hourly CSV in workspace/Meteo to convert into SIT/MET (use pvsyst_acquire_weather for remote Open-Meteo/PVGIS/NASA downloads).
     Convert a validated full-year hourly or sub-hourly (5/10/15/30/60 min) weather CSV into
     new SIT and MET files and write a provenance manifest under workspace/Results."""
-    return prepare_weather(
+    return resolve_lazy_attr(globals(), "prepare_weather", "pvsyst_auto.weather.preparation")(
         cli(),
         csv_name=csv_name,
         year=year,
@@ -68,7 +80,7 @@ def pvsyst_prepare_weather(
 def pvsyst_resolve_location(query: StrictStr, country_code: StrictStr = "") -> dict:
     """Query Open-Meteo geocoding for a place name (2..100 chars) and return candidates
     with location_id, coordinates, ISO alpha-2 country code, and IANA timezone."""
-    return search_locations(query, country_code)
+    return resolve_lazy_attr(globals(), "search_locations", "pvsyst_auto.weather.acquisition")(query, country_code)
 
 
 @categorized_tool()
@@ -97,7 +109,7 @@ def pvsyst_acquire_weather(
     is clamped to DHI = GHI with a manifest warning; pass strict_dhi=true to reject instead."""
     current = cli()
     with current._lock:
-        acquired = download_weather(
+        acquired = resolve_lazy_attr(globals(), "download_weather", "pvsyst_auto.weather.acquisition")(
             current.workspace,
             csv_name=csv_name,
             year=year,
@@ -128,7 +140,7 @@ def pvsyst_acquire_weather(
                 "time_basis": "local_standard_interval_start",
             }
         elif acquired.get("status") == "prepared":
-            acquired["preparation"] = prepare_weather(
+            acquired["preparation"] = resolve_lazy_attr(globals(), "prepare_weather", "pvsyst_auto.weather.preparation")(
                 current,
                 csv_name=csv_name,
                 year=effective_year,
@@ -153,7 +165,7 @@ def pvsyst_review_weather(
 ) -> dict:
     """Compare a prepared hourly weather CSV in Meteo against exported simulation hourly
     values in Results and inspect the associated SIT/MET header metadata."""
-    return review_weather(
+    return resolve_lazy_attr(globals(), "review_weather", "pvsyst_auto.weather.review")(
         cli().workspace,
         csv_name=csv_name,
         native_csv_name=native_csv_name,

@@ -4,11 +4,6 @@ from __future__ import annotations
 import re
 from typing import Annotated, Literal
 from pydantic import Field, StrictBool, StrictInt, StrictStr, model_validator
-from pvsyst_auto.components.builder import build_sourced_component
-from pvsyst_auto.workflows.design import prepare_design_project
-from pvsyst_auto.project.tracking import create_tracking_variant
-from pvsyst_auto.scene.author import create_house_pv_scene
-from pvsyst_auto.scene.reader import read_house_pv_scene
 from pvsyst_auto.api.schemas import (
     BifacialUpdates, HvTransformerSpec, MeshHouseSpec, ModuleGeometry, MvTransformerSpec,
     NamedPVTablesLayout, ObstacleSpec, PlacedPVTableLayout, SingleDesignRequest,
@@ -16,7 +11,21 @@ from pvsyst_auto.api.schemas import (
     TrackingControls, _StrictModel, RoofSpec,
 )
 from pvsyst_auto.api.schemas_repower import ACCablingUpdates, DCCablingUpdates
-from pvsyst_auto.api.context import _maybe_autoload_active_tools, categorized_tool, cli, component_call, components, variant_call, variant_store
+from pvsyst_auto.api.context import _maybe_autoload_active_tools, categorized_tool, cli, component_call, components, resolve_lazy_attr, variant_call, variant_store
+
+_LAZY_EXPORTS = {
+    "build_sourced_component": "pvsyst_auto.components.builder",
+    "prepare_design_project": "pvsyst_auto.workflows.design",
+    "create_tracking_variant": "pvsyst_auto.project.tracking",
+    "create_house_pv_scene": "pvsyst_auto.scene.author",
+    "read_house_pv_scene": "pvsyst_auto.scene.reader",
+}
+
+
+def __getattr__(name: str):
+    if mod_path := _LAZY_EXPORTS.get(name):
+        return resolve_lazy_attr(globals(), name, mod_path)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 class GeneratorUpdates(_StrictModel):
     enabled: StrictBool | None = None
     filename: str | None = None
@@ -385,7 +394,8 @@ def pvsyst_create_tracking_variant(project: StrictStr, source_variant: StrictStr
     """Create a new variant updating tracking parameters (UnlimTracking, TrackHorizNSAxis,
     TrackTiltedAxis, TrackVertAxis, TrackSunShield, TrackHorizAxis, TrackTwoAxis, TrackFrameNS,
     or TrackFrameEW) on an existing tracking template."""
-    return create_tracking_variant(variant_store(), project=project, source_variant=source_variant,
+    fn = resolve_lazy_attr(globals(), "create_tracking_variant", "pvsyst_auto.project.tracking")
+    return fn(variant_store(), project=project, source_variant=source_variant,
                                    new_variant=new_variant, tracking=tracking.model_dump(exclude_none=True),
                                    dry_run=dry_run, variant_name=variant_name,
                                    add_utf8_bom=add_utf8_bom)
@@ -475,7 +485,8 @@ def pvsyst_create_house_pv_scene(project: StrictStr, variant: StrictStr, output_
     and optional environment obstacles (building, tree, wall, mesh) into a PVCollada 2.0 (.pvc2)
     scene in workspace/UserData."""
     store = variant_store()
-    return create_house_pv_scene(store, store.components, project=project, variant=variant,
+    fn = resolve_lazy_attr(globals(), "create_house_pv_scene", "pvsyst_auto.scene.author")
+    return fn(store, store.components, project=project, variant=variant,
                                  output_name=output_name, house=house.model_dump(),
                                  layout=layout.model_dump(exclude_none=True), dry_run=dry_run,
                                  module_geometry=(module_geometry.model_dump()
@@ -488,7 +499,8 @@ def pvsyst_create_house_pv_scene(project: StrictStr, variant: StrictStr, output_
 @categorized_tool()
 def pvsyst_read_house_pv_scene(scene_name: StrictStr) -> dict:
     """Parse a UserData/*.pvc2 scene or external CAD (.pvc 1.4.1 / ASCII .dxf) into structured geometry and design arguments."""
-    return read_house_pv_scene(components(), scene_name)
+    fn = resolve_lazy_attr(globals(), "read_house_pv_scene", "pvsyst_auto.scene.reader")
+    return fn(components(), scene_name)
 
 @categorized_tool()
 def pvsyst_import_house_pv_scene(scene_name: StrictStr, variant_name: StrictStr,
@@ -512,7 +524,8 @@ def pvsyst_import_house_pv_scene(scene_name: StrictStr, variant_name: StrictStr,
             # A scene whose recipe carries an explicit binding must not be fed to the linear
             # importer, which would silently ignore per-cell wiring. Detect it on the recipe and
             # stop before any write.
-            recovered = read_house_pv_scene(store.components, scene_name)
+            fn = resolve_lazy_attr(globals(), "read_house_pv_scene", "pvsyst_auto.scene.reader")
+            recovered = fn(store.components, scene_name)
             binding = (recovered.get("create_arguments") or {}).get("string_layout")
             if binding is not None:
                 return {"status": "blocked", "stage": "preflight", "method": method,
@@ -532,7 +545,8 @@ def pvsyst_prepare_design_project(spec: SingleDesignRequest, dry_run: StrictBool
     """Run component lookup, weather preparation, and project configuration (fixed_unshaded_grid,
     ground_sheds, or ground_tracker with optional ground_layout/bifacial) without launching an annual simulation.
     Set verbose=true to expand per-template discovery rejection details."""
-    return prepare_design_project(cli(), variant_store(), spec=spec.model_dump(exclude_none=True),
+    fn = resolve_lazy_attr(globals(), "prepare_design_project", "pvsyst_auto.workflows.design")
+    return fn(cli(), variant_store(), spec=spec.model_dump(exclude_none=True),
                                   dry_run=dry_run, verbose=verbose)
 
 

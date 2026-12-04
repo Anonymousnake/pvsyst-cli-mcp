@@ -65,7 +65,22 @@ $env:PVSYST_WORKSPACE = 'C:\path\to\PVsyst8.1_Data'
 .\.venv\Scripts\python.exe -m pvsyst_auto
 ```
 
-包依赖（MCP SDK 2.x、`pydantic` 2.x、交互图表库 `plotly`、Excel 活公式底稿库 `openpyxl` 3.x 与 Windows 时区库 `tzdata`）统一定义在 `pyproject.toml` 中。开发模式请运行 `pip install -e .`，常规安装用 `pip install .`。
+包依赖（MCP SDK 2.x、`pydantic` 2.x、交互图表库 `plotly`、Excel 活公式底稿库 `openpyxl` 3.x 与 Windows 时区库 `tzdata`）统一定义在 `pyproject.toml` 中。PyPI 发布的 Windows x64 与 Linux x64 预编译 `cp310-abi3` 轮子已内置 Rust 原生加速扩展（`pvsyst_auto._core_rs`），通过 `pip install pvsyst-cli-mcp` 或 `uvx` 安装**无需本地安装 Rust 工具链**。如从源码编译安装（`pip install -e .` / `pip install .`），需通过 `rustup` 安装稳定版 Rust 工具链供 `maturin` 构建；任意时刻可设置 `PVSYST_DISABLE_RUST=1` 强制切换至纯 Python 回退实现。
+
+## 性能与原生 Rust 加速内核（`v0.16.0`）
+
+`v0.16.0` 引入不可变列式 SFI CSV 缓存（底层 `bytes` + O(1) 等步长时间戳，支持完整 5 分钟 10.5 万行年报缓存）、624 槽位 O(1) TOU 查表、MCP 后端按需懒加载，以及可选原生 Rust（`PyO3` / `abi3-py310` / `rayon`）加速内核（`rust/pvsyst_core_rs/`），与纯 Python 回退实现保持 `< 1e-9` 数值一致。由 `python scripts/benchmark.py` 实测（Windows x64, Python 3.12）：
+
+| 压测场景 | 基线（`v0.15.2`） | Phase 1 纯 Python | `v0.16.0` Rust 混合 | 总提速 / 降幅 |
+|---|---:|---:|---:|---:|
+| 3D DEM 地形 Delaunay 三角剖分（500 点） | 263.5 ms | 147.1 ms | **2.57 ms** | **102.5×** (-99.0%) |
+| 3D 地形插值采样（1,000 次查询） | 89.1 ms | 43.5 ms | **0.91 ms** | **97.9×** (-99.0%) |
+| BESS Stage-1 36 方案寻优（15 分钟 / 35,040 行） | 16,115.0 ms | 2,142.0 ms | **170.2 ms** | **94.7×** (-98.9%) |
+| BESS Stage-1 36 方案寻优（小时级 / 8,760 行） | 4,418.6 ms | 409.4 ms | **66.4 ms** | **66.6×** (-98.5%) |
+| TOU + 两部制需量经济性结算（8,760h 冷跑） | 599.7 ms | 82.0 ms | **50.2 ms** | **11.9×** (-91.6%) |
+| `.pvc` 固定支架朝向聚类（3,000 张） | 24,401.3 ms | 14,339.7 ms | **2,486.2 ms** | **9.8×** (-89.8%) |
+| SFI CSV 解析（8,760 × 25 冷跑）/ 缓存内存 | 1,374 ms / 7.49 MB | 812 ms / 1.71 MB | **153 ms / 1.80 MB** | **9.0× / -76% 内存** |
+| SFI CSV 5 分钟年报（105,120 × 25, 14.3 MB） | 13.85 s（未命中） | 8.75 s（热 0.92 s） | **1.70 s（命中缓存）** | **8.2×–8.8×** |
 
 ## 接入 MCP 客户端
 
@@ -146,8 +161,11 @@ src/pvsyst_auto/
 ├── scene/        # PVCollada (.pvc2) 3D 房屋、3D DEM 地形三角网贴合与有限 3D 地面排布及阴影构建
 ├── energy/       # MV/HV 变压器、逐时负荷、AC 耦合储能、光谱修正/停电故障、详细损失与并网限发
 ├── weather/      # Open-Meteo ERA5 / PVGIS v5.3 TMY / NASA POWER 下载、亚小时 CSV 与 .SIT/.MET 转换
-├── native/       # PVsystCLI.exe 进程封装、私有桌面启动隔离与免 GUI 原生写入器
+├── native/       # PVsystCLI.exe 进程封装、私有桌面启动隔离、列式 CSV 缓存与免 GUI 原生写入器
+├── _accel.py     # 可选 Rust `_core_rs` 原生加速加载器与纯 Python 透明回退（支持 `PVSYST_DISABLE_RUST=1`）
 └── results.py    # 仿真结果 CSV 解析与逐时/亚小时指标汇总
+
+rust/pvsyst_core_rs/  # 可选 PyO3/abi3/rayon Rust 加速内核（字节级 CSV 解析、多核并行 BESS 寻优、3D 地形三角网/采样与 PVC 聚类）
 ```
 
 各子模块的详细职责与旧版扁平模块导入路径对照见[软件包结构](docs/architecture.md)，PVsyst 各功能点的支持情况见[功能入口地图](docs/native-entry-map.md)。

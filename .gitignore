@@ -29,3 +29,6 @@ __pycache__/
 build/
 dist/
 *.egg-info/
+*.pyd
+*.so
+rust/*/target/

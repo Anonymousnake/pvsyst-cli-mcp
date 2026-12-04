@@ -65,7 +65,22 @@ $env:PVSYST_WORKSPACE = 'C:\path\to\PVsyst8.1_Data'
 .\.venv\Scripts\python.exe -m pvsyst_auto
 ```
 
-Dependencies (`mcp` 2.x, `pydantic` 2.x, `plotly` for interactive HTML reports, `openpyxl` 3.x for live-formula Excel workbooks, and `tzdata` for Windows IANA timezones) are declared in `pyproject.toml`. Use `pip install -e .` for an editable development install or `pip install .` for a regular install.
+Dependencies (`mcp` 2.x, `pydantic` 2.x, `plotly` for interactive HTML reports, `openpyxl` 3.x for live-formula Excel workbooks, and `tzdata` for Windows IANA timezones) are declared in `pyproject.toml`. Precompiled `cp310-abi3` wheels on PyPI bundle the native Rust accelerator (`pvsyst_auto._core_rs`) for Windows x64 and Linux x64 so `pip install pvsyst-cli-mcp` / `uvx` requires **no Rust toolchain**. Building from source (`pip install -e .` or `pip install .`) uses `maturin` and requires a stable Rust toolchain (`rustup`). Set `PVSYST_DISABLE_RUST=1` to force the pure-Python fallback at any time.
+
+## Performance & native Rust accelerator (`v0.16.0`)
+
+`v0.16.0` introduces an immutable columnar CSV cache (`bytes` + O(1) cadence timestamps, supporting full-year 5-minute 105k-row CSVs), O(1) TOU/calendar settlement tables, lazy MCP backend imports, and an optional native Rust (`PyO3` / `abi3-py310` / `rayon`) accelerator (`rust/pvsyst_core_rs/`) with `< 1e-9` numerical parity against the pure-Python fallback. Measured with `python scripts/benchmark.py` (Windows x64, Python 3.12):
+
+| Workload | Baseline (`v0.15.2`) | Pure Python (Phase 1) | Hybrid Rust (`v0.16.0`) | Speedup / Reduction |
+|---|---:|---:|---:|---:|
+| 3D DEM Delaunay TIN (500 pts) | 263.5 ms | 147.1 ms | **2.57 ms** | **102.5×** (-99.0%) |
+| 3D terrain sampling (1,000 queries) | 89.1 ms | 43.5 ms | **0.91 ms** | **97.9×** (-99.0%) |
+| BESS Stage-1 36-candidate sweep (15-min / 35,040 rows) | 16,115.0 ms | 2,142.0 ms | **170.2 ms** | **94.7×** (-98.9%) |
+| BESS Stage-1 36-candidate sweep (hourly / 8,760 rows) | 4,418.6 ms | 409.4 ms | **66.4 ms** | **66.6×** (-98.5%) |
+| TOU + demand-charge economics (8,760h cold) | 599.7 ms | 82.0 ms | **50.2 ms** | **11.9×** (-91.6%) |
+| Fixed `.pvc` orientation clustering (3,000 tables) | 24,401.3 ms | 14,339.7 ms | **2,486.2 ms** | **9.8×** (-89.8%) |
+| SFI CSV parse (8,760 × 25 cold) / cache RAM | 1,374 ms / 7.49 MB | 812 ms / 1.71 MB | **153 ms / 1.80 MB** | **9.0× / -76% RAM** |
+| SFI CSV 5-min annual (105,120 × 25, 14.3 MB) | 13.85 s (cache miss) | 8.75 s (warm 0.92 s) | **1.70 s (cached)** | **8.2×–8.8×** |
 
 ## MCP client configuration
 
@@ -145,8 +160,11 @@ src/pvsyst_auto/
 ├── scene/        # PVCollada (.pvc2) 3D house mesh, 3D DEM terrain TIN draping & finite ground polygon shading builder
 ├── energy/       # MV/HV transformers, load profiles, AC-coupled storage, spectral/outage models, loss scalars & grid limits
 ├── weather/      # Open-Meteo ERA5, PVGIS v5.3 TMY & NASA POWER downloaders, sub-hourly CSV & .SIT/.MET conversion
-├── native/       # Subprocess wrapper for PVsystCLI.exe, private-desktop process launcher, and headless native writers
+├── native/       # Subprocess wrapper for PVsystCLI.exe, private-desktop process launcher, columnar CSV cache, and headless native writers
+├── _accel.py     # Optional Rust `_core_rs` accelerator loader with transparent pure-Python fallback (`PVSYST_DISABLE_RUST=1`)
 └── results.py    # Result CSV parser and hourly/sub-hourly aggregation
+
+rust/pvsyst_core_rs/  # Optional PyO3/abi3/rayon Rust crate (byte-level CSV parser, parallel BESS sweep, 3D TIN/sampling, PVC clustering)
 ```
 
 See [architecture.md](docs/architecture.md) for module responsibilities and old-to-new import paths, and [native-entry-map.md](docs/native-entry-map.md) for the support matrix across PVsyst features.

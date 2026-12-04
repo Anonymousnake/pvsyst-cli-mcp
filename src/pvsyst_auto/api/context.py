@@ -17,10 +17,8 @@ from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent
-from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.native.cli import PVsystCLI, PVsystError, REPORT_PAGES, VAR_GROUPS
 from pvsyst_auto.project.paths import VARIANT_ID_RE, workspace_file
-from pvsyst_auto.project.variants import VariantStore
 
 _cli: PVsystCLI | None = None
 _cli_key: tuple[str | None, str | None] | None = None
@@ -173,12 +171,13 @@ def build_server_instructions(active_tools: Collection[str] | None = None) -> st
         )
     if comp_parts:
         sections.append("Components: " + "; ".join(comp_parts) + ".")
-    sections.append(
-        "Proactive datasheet & spec lookup: When a user brief only names a brand/model or omits electrical/mechanical/tariff "
-        "details—or whenever a tool returns `defaulted_fields`, `missing_fields`, or `recommended_web_queries`—proactively "
-        "search the web for the official manufacturer datasheet (PDF/spec sheet) and local tariff/grid rules instead of relying "
-        "on silent defaults or asking the user to manually transcribe specs, then pass cited excerpts into `pvsyst_build_sourced_component`."
-    )
+    if _has("pvsyst_build_sourced_component"):
+        sections.append(
+            "Proactive datasheet & spec lookup: When a user brief only names a brand/model or omits electrical/mechanical/tariff "
+            "details—or whenever a tool returns `defaulted_fields`, `missing_fields`, or `recommended_web_queries`—proactively "
+            "search the web for the official manufacturer datasheet (PDF/spec sheet) and local tariff/grid rules instead of relying "
+            "on silent defaults or asking the user to manually transcribe specs, then pass cited excerpts into `pvsyst_build_sourced_component`."
+        )
 
     if _has("pvsyst_resolve_location", "pvsyst_acquire_weather", "pvsyst_simulate_design"):
         sections.append(
@@ -465,6 +464,7 @@ def register_guidance(server, active_tools: Collection[str] | None = None) -> No
         ws = _active_workspace()
         if ws is None:
             return json.dumps({"configured": False, "components": {}}, ensure_ascii=False, indent=2)
+        from pvsyst_auto.components.store import ComponentStore
         comp = ComponentStore(ws)
         catalog = {}
         for kind in ("PAN", "OND", "BTR", "GEN"):
@@ -524,6 +524,35 @@ register_guidance(mcp, active_tools=ACTIVE_TOOL_NAMES)
 
 _strict_arguments: dict[str, frozenset[str]] = {}
 _tool_registry: dict[str, tuple[str, Any, frozenset[str]]] = {}
+_tool_object_cache: dict[tuple[str, str, Any], Any] = {}
+
+
+def resolve_lazy_attr(mod_globals: dict[str, Any], name: str, module_path: str) -> Any:
+    """Resolve a lazily imported attribute while honoring both API-module and source-module mocks."""
+    if name in mod_globals:
+        return mod_globals[name]
+    return getattr(import_module(module_path), name)
+
+
+def _register_tool_cached(server: MCPServer, name: str, description: str, guarded: Any) -> None:
+    """Register a tool onto ``server``, cloning a cached MCP Tool/JSON-Schema so servers stay isolated."""
+    cache_key = (name, description, guarded)
+    cached_tool = _tool_object_cache.get(cache_key)
+    tool_mgr = getattr(server, "_tool_manager", None)
+    tools_map = getattr(tool_mgr, "_tools", None)
+    if cached_tool is not None and isinstance(tools_map, dict):
+        if cached_tool.name not in tools_map:
+            tools_map[cached_tool.name] = cached_tool.model_copy(deep=True)
+        return
+    # Ensure lazily imported type annotations for opt-in expert tools are present before schema generation.
+    wrapped = getattr(guarded, "__wrapped__", guarded)
+    if name == "pvsyst_review_engineering_brief":
+        wrapped.__globals__["EngineeringBriefRequest"] = getattr(
+            import_module("pvsyst_auto.engineering.review"), "EngineeringBriefRequest"
+        )
+    server.tool(description=description)(guarded)
+    if isinstance(tools_map, dict) and name in tools_map:
+        _tool_object_cache[cache_key] = tools_map[name].model_copy(deep=True)
 
 
 def make_strict_middleware(strict_map: Mapping[str, frozenset[str]], *, ensure_autoload: bool = False):
@@ -573,7 +602,7 @@ def categorized_tool():
         _tool_registry[func.__name__] = (description, guarded, params)
         if func.__name__ in ACTIVE_TOOL_NAMES:
             _strict_arguments[func.__name__] = params
-            mcp.tool(description=description)(guarded)
+            _register_tool_cached(mcp, func.__name__, description, guarded)
         return func
 
     return register
@@ -594,7 +623,7 @@ def create_mcp_server(tool_groups: str | None = None) -> MCPServer:
     for name in sorted(names):
         description, guarded, params = _tool_registry[name]
         strict_map[name] = params
-        server.tool(description=description)(guarded)
+        _register_tool_cached(server, name, description, guarded)
     return server
 
 
@@ -610,7 +639,8 @@ def cli() -> PVsystCLI:
         return _cli
 
 
-def components() -> ComponentStore:
+def components():
+    from pvsyst_auto.components.store import ComponentStore
     current = cli()
     if configured := os.environ.get("PVSYST_BUILTIN_COMPONENTS"):
         builtin = Path(configured).resolve(strict=True)
@@ -632,7 +662,8 @@ def component_call(method: str, *args, **kwargs) -> dict:
         raise _tool_error(exc) from None
 
 
-def variant_store() -> VariantStore:
+def variant_store():
+    from pvsyst_auto.project.variants import VariantStore
     store = components()
     return VariantStore(store.workspace, store, store.lock)
 

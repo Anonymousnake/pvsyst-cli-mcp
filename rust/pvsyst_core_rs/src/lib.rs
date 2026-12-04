@@ -1,0 +1,20 @@
+//! Native Rust (`PyO3`/`abi3`) accelerator kernels for `pvsyst_auto`.
+
+mod bess;
+mod csv_parser;
+mod terrain;
+
+use pyo3::prelude::*;
+
+#[pymodule]
+fn _core_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    m.add_function(wrap_pyfunction!(csv_parser::parse_sfi_csv_columnar, m)?)?;
+    m.add_function(wrap_pyfunction!(bess::dispatch_tou_peak_shaving_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(bess::dispatch_candidate_fast_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(bess::sweep_bess_batch_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(terrain::triangulate_2d_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(terrain::cluster_pvc_orientations_rs, m)?)?;
+    m.add_class::<terrain::TerrainGridIndex>()?;
+    Ok(())
+}

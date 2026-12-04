@@ -11,6 +11,7 @@ from pvsyst_auto.api.context import (
     cli,
     components,
     optional_path,
+    resolve_lazy_attr,
     simulation_csv_path,
     variant_store,
     workspace_path,
@@ -32,13 +33,23 @@ from pvsyst_auto.api.schemas import (
     StrictNum,
     _StrictModel,
 )
-from pvsyst_auto.components.editor import sourced_component
 from pvsyst_auto.native.cli import VAR_GROUPS, build_sfi
-from pvsyst_auto.workflows.batch import poll_batch_sweep_job, run_batch_sweep
-from pvsyst_auto.workflows.bess_optimize import optimize_bess_sizing
-from pvsyst_auto.workflows.design import simulate_design
-from pvsyst_auto.workflows.optimize import optimize_variant
-from pvsyst_auto.workflows.sourced_design import prepare_sourced_design
+
+_LAZY_EXPORTS = {
+    "sourced_component": "pvsyst_auto.components.editor",
+    "poll_batch_sweep_job": "pvsyst_auto.workflows.batch",
+    "run_batch_sweep": "pvsyst_auto.workflows.batch",
+    "optimize_bess_sizing": "pvsyst_auto.workflows.bess_optimize",
+    "simulate_design": "pvsyst_auto.workflows.design",
+    "optimize_variant": "pvsyst_auto.workflows.optimize",
+    "prepare_sourced_design": "pvsyst_auto.workflows.sourced_design",
+}
+
+
+def __getattr__(name: str):
+    if mod_path := _LAZY_EXPORTS.get(name):
+        return resolve_lazy_attr(globals(), name, mod_path)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class BatchSweepRequest(_StrictModel):
@@ -82,10 +93,10 @@ def pvsyst_run_batch_sweep(
     if job_id is not None:
         if spec is not None:
             raise ValueError("Provide either job_id (to poll an existing background sweep) or spec, not both")
-        return poll_batch_sweep_job(cli(), job_id)
+        return resolve_lazy_attr(globals(), "poll_batch_sweep_job", "pvsyst_auto.workflows.batch")(cli(), job_id)
     if spec is None:
         raise ValueError("Provide spec to start/preview a batch sweep, or job_id to poll a running background sweep")
-    return run_batch_sweep(
+    return resolve_lazy_attr(globals(), "run_batch_sweep", "pvsyst_auto.workflows.batch")(
         cli(),
         project=spec.project,
         variant=spec.variant,
@@ -117,7 +128,7 @@ def pvsyst_optimize_variant(
         confirm: StrictBool = False) -> dict:
     """Use after pvsyst_diagnose_results to automatically clone, patch, and re-simulate an existing variant to resolve anomalies (use pvsyst_run_engineering_task for deliberate design revisions/repowering).
     Default dry_run=true returns deterministic remediation actions and diffs; dry_run=false with confirm=true clones sequential variants up to max_iterations (1..5)."""
-    return optimize_variant(
+    return resolve_lazy_attr(globals(), "optimize_variant", "pvsyst_auto.workflows.optimize")(
         cli(), variant_store(),
         project=project, variant=variant, csv_name=csv_name,
         max_iterations=max_iterations, allow_resize=allow_resize,
@@ -157,7 +168,7 @@ def pvsyst_optimize_bess_sizing(
             raise ValueError("Unknown catalog_bess parameter(s): _allowed_root")
         bounded_cb["catalog_dir"] = str(resolve_mcp_catalog_dir(current.workspace, bounded_cb.get("catalog_dir")))
         bounded_cb["_allowed_root"] = str(_approved_mcp_catalog_root(current.workspace))
-    return optimize_bess_sizing(
+    return resolve_lazy_attr(globals(), "optimize_bess_sizing", "pvsyst_auto.workflows.bess_optimize")(
         workspace=current.workspace,
         cli=current,
         store=variant_store(),
@@ -270,7 +281,7 @@ def pvsyst_simulate_design(spec: SingleDesignRequest, dry_run: StrictBool = True
                            verbose: StrictBool = False) -> dict:
     """Use as the default end-to-end entry for ONE new greenfield project (fixed_unshaded_grid, ground_sheds, ground_tracker, ground_dome, or stand_alone off-grid; use pvsyst_compare_design_options to rank multiple architectures or pvsyst_run_house_task for 3D rooftop houses).
     Combines component lookup, zero-template synthesis, sizing, optional 3D terrain/bifacial/MV-HV transformers, weather acquisition/preparation, and full-year simulation."""
-    return simulate_design(cli(), variant_store(), spec=spec.model_dump(exclude_none=True),
+    return resolve_lazy_attr(globals(), "simulate_design", "pvsyst_auto.workflows.design")(cli(), variant_store(), spec=spec.model_dump(exclude_none=True),
                            dry_run=dry_run, verbose=verbose)
 
 @categorized_tool()
@@ -282,9 +293,10 @@ def pvsyst_prepare_sourced_design(pan_name: StrictStr, ond_name: StrictStr,
     an electrical_design envelope request."""
     selected = {}
     store = components()
+    _sourced_component = resolve_lazy_attr(globals(), "sourced_component", "pvsyst_auto.components.editor")
     with store.lock:  # one lock for both reads: a concurrent workspace update cannot split them
         for kind, filename in (("PAN", pan_name), ("OND", ond_name)):
-            field, message, payload = sourced_component(store, kind, filename)
+            field, message, payload = _sourced_component(store, kind, filename)
             if payload is None:
                 return {"status": "blocked", "stage": "components",
                         "issues": [{"field": field, "message": message}], "warnings": [],
@@ -293,7 +305,7 @@ def pvsyst_prepare_sourced_design(pan_name: StrictStr, ond_name: StrictStr,
             selected[kind] = payload
     label = (f"{selected['PAN']['manufacturer']} {selected['PAN']['model']} / "
              f"{selected['OND']['manufacturer']} {selected['OND']['model']}")
-    return prepare_sourced_design(
+    return resolve_lazy_attr(globals(), "prepare_sourced_design", "pvsyst_auto.workflows.sourced_design")(
         selected["PAN"]["electrical"], selected["OND"]["electrical"], manufacturer_model=label,
         sources={key: entry.model_dump(exclude_none=True) for key, entry in sources.items()},
         declarations=[entry.model_dump(exclude_none=True) for entry in declarations],

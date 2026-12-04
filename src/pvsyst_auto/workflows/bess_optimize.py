@@ -11,6 +11,7 @@ baseline variant for the top-K candidates, installs real AC-coupled storage hard
 """
 from __future__ import annotations
 
+from array import array
 import math
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,10 @@ from pvsyst_auto.native.cli import build_sfi
 from pvsyst_auto.project.paths import variant_id
 from pvsyst_auto.results import RegularResultCsv
 from pvsyst_auto.validation import finite_number as _finite
+from pvsyst_auto.workflows._bess_kernels import (
+    load_baseline_series as _load_baseline_series_impl,
+    sweep_bess_batch_opt,
+)
 from pvsyst_auto.workflows.bess_dispatch import (
     _simulate_candidate_fast,
     build_accounting_breakdown,
@@ -53,121 +58,14 @@ def _load_baseline_series(
     load_profile: dict | None,
     workspace: Path | None = None,
 ) -> dict[str, Any]:
-    """Stream baseline PV (+ optional E_User load) CSV once into flat arrays for fast BESS sweeps."""
-    # Validate optional external load profile
-    ext_mode = None
-    ext_const_kw = 0.0
-    ext_daily_kw: list[float] = []
-    if load_profile is not None:
-        if not isinstance(load_profile, dict):
-            raise ValueError("load_profile must be an object")
-        ext_mode = load_profile.get("mode")
-        if ext_mode == "constant":
-            ext_const_kw = _finite(load_profile.get("power_kw"), "load_profile.power_kw", minimum=0.0)
-        elif ext_mode == "daily":
-            arr = load_profile.get("daily_power_kw")
-            if not isinstance(arr, list) or len(arr) != 24:
-                raise ValueError("load_profile.daily_power_kw must contain exactly 24 numbers")
-            ext_daily_kw = [_finite(v, f"load_profile.daily_power_kw[{i}]", minimum=0.0) for i, v in enumerate(arr)]
-        elif ext_mode == "hourly_csv":
-            if workspace is None:
-                workspace = csv_path.parents[1] if csv_path.parent.name in ("Results", "UserHourly") else None
-        else:
-            raise ValueError("load_profile.mode must be 'constant', 'daily', or 'hourly_csv'")
-
-    reader = RegularResultCsv(
+    """Load baseline PV (+ optional E_User load) CSV once into flat array buffers for fast BESS sweeps."""
+    return _load_baseline_series_impl(
         csv_path,
-        empty_message="Baseline CSV contains no rows",
-        irregular_message=(
-            "Baseline CSV timestamps do not have a regular cadence (missing, duplicate, or out-of-order rows); "
-            "cannot simulate BESS dispatch reliably"
-        ),
-        required_any_of=("E_Grid", "EToGrid"),
-        missing_required_message="Baseline CSV must contain E_Grid or EToGrid",
+        tariff=tariff,
+        load_profile=load_profile,
+        workspace=workspace,
+        resolve_hourly_csv_load=resolve_hourly_csv_load,
     )
-
-    idx: dict[str, int] = {}
-    pv_col: str | None = None
-    has_load_col = False
-    has_etogrid = False
-    has_esolar = False
-    has_efrgrid = False
-
-    months: list[int] = []
-    hours: list[int] = []
-    day_keys: list[tuple[int, int, int]] = []
-    weekends: list[bool] = []
-    pv_stamps: list[Any] = []
-    pv_kw: list[float] = []
-    load_kw: list[float] = []
-    imp_rates: list[float] = []
-    exp_rates: list[float] = []
-
-    for stamp, row, dt_hours in reader.iter_rows():
-        pv_stamps.append(stamp)
-        if not idx:
-            idx = reader.idx
-            pv_col = "E_Grid" if "E_Grid" in idx else "EToGrid"
-            has_load_col = "E_User" in idx
-            has_etogrid = "EToGrid" in idx
-            has_esolar = "E_Solar" in idx
-            has_efrgrid = "EFrGrid" in idx
-
-        csv_l_kw = max(0.0, reader.cell_kw(row, "E_User", dt_hours)) if has_load_col else 0.0
-        if has_etogrid and (has_esolar or has_load_col):
-            # True PVsyst self-consumption/storage export: reconstruct total AC PV = export + self-consumed PV
-            exp_kw = max(0.0, reader.cell_kw(row, "EToGrid", dt_hours))
-            if has_esolar:
-                sc_kw = max(0.0, reader.cell_kw(row, "E_Solar", dt_hours))
-            elif has_efrgrid:
-                sc_kw = max(0.0, csv_l_kw - max(0.0, reader.cell_kw(row, "EFrGrid", dt_hours)))
-            else:
-                sc_kw = 0.0
-            p_kw = exp_kw + sc_kw
-        elif has_esolar:
-            p_kw = max(0.0, reader.cell_kw(row, pv_col, dt_hours)) + max(0.0, reader.cell_kw(row, "E_Solar", dt_hours))
-        else:
-            p_kw = max(0.0, reader.cell_kw(row, pv_col, dt_hours))
-
-        if ext_mode == "constant":
-            l_kw = max(0.0, ext_const_kw)
-        elif ext_mode == "daily":
-            l_kw = max(0.0, ext_daily_kw[stamp.hour])
-        elif has_load_col:
-            l_kw = csv_l_kw
-        else:
-            l_kw = 0.0
-        _, imp_r, exp_r = _lookup_rate(stamp, tariff)
-        months.append(stamp.month)
-        hours.append(stamp.hour)
-        day_keys.append((stamp.year, stamp.month, stamp.day))
-        weekends.append(stamp.weekday() >= 5)
-        pv_kw.append(p_kw)
-        load_kw.append(l_kw)
-        imp_rates.append(imp_r)
-        exp_rates.append(exp_r)
-
-    if ext_mode == "hourly_csv":
-        if reader.step_minutes is not None and abs(reader.step_minutes - 60.0) > 1e-6:
-            raise ValueError(
-                f"load_profile.mode='hourly_csv' requires an hourly (60-minute) baseline PV CSV, "
-                f"got {reader.step_minutes}-minute cadence"
-            )
-        load_kw = resolve_hourly_csv_load(workspace, load_profile, len(pv_kw), pv_stamps=pv_stamps)
-
-    return {
-        "rows": reader.rows_count,
-        "dt_hours": (reader.step_minutes if reader.step_minutes is not None else 60.0) / 60.0,
-        "has_load": has_load_col or (ext_mode is not None),
-        "months": months,
-        "hours": hours,
-        "day_keys": day_keys,
-        "weekends": weekends,
-        "pv_kw": pv_kw,
-        "load_kw": load_kw,
-        "imp_rates": imp_rates,
-        "exp_rates": exp_rates,
-    }
 
 
 def _run_stage2_verify(
@@ -546,7 +444,7 @@ def optimize_bess_sizing(
     series = _load_baseline_series(csv_path, tariff=tar_cfg, load_profile=load_profile, workspace=workspace)
     charge_hours, discharge_hours = tou_windows[(1, "weekday")]
 
-    candidates: list[dict[str, Any]] = []
+    grid_specs: list[tuple[str, float, float, str, int]] = []
     seen_zero = False
     for strat in strat_list:
         for b_kwh in bess_grid:
@@ -567,118 +465,158 @@ def optimize_bess_sizing(
                         f"{strat}_{unit_cnt}x_{int(round(b_kwh))}kWhNet_{int(round(eff_pcs))}kW"
                         if unit_cnt > 0 else f"{strat}_{int(round(b_kwh))}kWh_{int(round(eff_pcs))}kW"
                     )
+                grid_specs.append((strat, b_kwh, eff_pcs, lbl, unit_cnt))
 
-                if strat == "tou_peak_shaving":
-                    sim = simulate_tou_peak_shaving(
+    # Execute all Stage-1 grid candidates (+ PV-only dual-accounting baselines) in parallel via Rust rayon when active.
+    allow_grid_default = bool(bp["allow_grid_charging"])
+    batch_jobs: list[tuple[float, float, str, bool]] = []
+    pv_job_indices: list[int | None] = []
+    for strat, b_kwh, eff_pcs, _lbl, unit_cnt in grid_specs:
+        batch_jobs.append((b_kwh, eff_pcs, strat, allow_grid_default))
+        need_pv_baseline = b_kwh > 0.0 and (
+            strat == "tou_peak_shaving"
+            or allow_grid_default
+            or (unit_cnt > 0 and rec_unit_specs is not None)
+        )
+        if need_pv_baseline:
+            pv_job_indices.append(len(batch_jobs))
+            batch_jobs.append((b_kwh, eff_pcs, strat, False))
+        else:
+            pv_job_indices.append(None)
+
+    batch_sims = sweep_bess_batch_opt(
+        series=series,
+        tariff=tar_cfg,
+        bess_params=bp,
+        windows=tou_windows,
+        charge_hours=charge_hours,
+        discharge_hours=discharge_hours,
+        jobs=batch_jobs,
+        compute_demand_charge_savings=compute_demand_charge_savings,
+    )
+
+    imp_rates = series.get("imp_rates") or []
+    aux_rate = (sum(imp_rates) / len(imp_rates)) if imp_rates else float(tar_cfg.get("import_tariff") or 0.0)
+
+    candidates: list[dict[str, Any]] = []
+    main_job_cursor = 0
+    for spec_idx, (strat, b_kwh, eff_pcs, lbl, unit_cnt) in enumerate(grid_specs):
+        pv_idx = pv_job_indices[spec_idx]
+        if batch_sims is not None:
+            sim = batch_sims[main_job_cursor]
+            main_job_cursor += 2 if pv_idx is not None else 1
+        elif strat == "tou_peak_shaving":
+            sim = simulate_tou_peak_shaving(
+                series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs,
+                tariff=tar_cfg, bess_params=bp, windows=tou_windows,
+            )
+        else:
+            sim = _simulate_candidate_fast(
+                series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs, strategy=strat,
+                tariff=tar_cfg, bess_params=bp, charge_hours=charge_hours, discharge_hours=discharge_hours,
+            )
+
+        # Compute total CAPEX & OPEX & battery replacement (use nameplate rated kWh/kW for discrete catalog cabinets)
+        capex_bess_kwh = (unit_cnt * float(rec_unit_specs["rated_energy_kwh"])) if (unit_cnt > 0 and rec_unit_specs) else b_kwh
+        capex_pcs_kw = (unit_cnt * float(rec_unit_specs["rated_power_kw"])) if (unit_cnt > 0 and rec_unit_specs) else eff_pcs
+        capex = _resolve_system_capex(
+            fin_cfg,
+            dc_kw=dc_kw,
+            battery_kwh=capex_bess_kwh,
+            pcs_kw=capex_pcs_kw,
+            pcs_capex_per_kw=pcs_capex_kw,
+        )
+        aux_annual_kwh = (unit_cnt * float(rec_unit_specs["aux_power_kw"]) * 8760.0 * 0.35) if (unit_cnt > 0 and rec_unit_specs) else 0.0
+        aux_annual_cost = aux_annual_kwh * max(0.0, aux_rate)
+        opex = capex * (fin_cfg["opex_pct_capex"] / 100.0) + dc_kw * fin_cfg["opex_per_kw_year"] + aux_annual_cost
+
+        reps = list(fin_cfg["replacement_events"])
+        bat_rep_ev = _battery_replacement_event(
+            fin_cfg,
+            battery_kwh=capex_bess_kwh,
+            is_pv_only=(b_kwh <= 0.0),
+            label="battery_replacement",
+        )
+        if bat_rep_ev is not None:
+            reps.append(bat_rep_ev)
+
+        fin_m = _compute_cashflow_metrics(
+            year1_energy_kwh=sim["year1_energy_kwh"],
+            year1_gross_benefit=sim["year1_gross_benefit"],
+            year1_demand_savings=sim["year1_demand_savings"],
+            capex_total=capex,
+            base_annual_opex=opex,
+            replacement_events=reps,
+            financial=fin_cfg,
+            dc_kw=dc_kw,
+        )
+        cand_row: dict[str, Any] = {
+            "label": lbl,
+            "strategy": "pv_only" if b_kwh == 0.0 else strat,
+            "bess_kwh": b_kwh,
+            "pcs_kw": eff_pcs,
+            "capex_total": fin_m["capex_total"],
+            "year1_gross_benefit": fin_m["year1_gross_benefit"],
+            "year1_demand_savings": fin_m["year1_demand_savings"],
+            "npv": fin_m["npv"],
+            "irr_pct": fin_m["irr_pct"],
+            "lcoe": fin_m["lcoe"],
+            "simple_payback_years": fin_m["simple_payback_years"],
+            "discounted_payback_years": fin_m["discounted_payback_years"],
+            "self_consumption_pct": sim["self_consumption_pct"],
+            "battery_charge_kwh": sim["battery_charge_kwh"],
+            "battery_discharge_kwh": sim["battery_discharge_kwh"],
+            "equivalent_full_cycles": sim["equivalent_full_cycles"],
+            "avg_monthly_peak_reduction_kw": sim["avg_monthly_peak_reduction_kw"],
+            **({"grid_to_bat_kwh": sim["grid_to_bat_kwh"]} if "grid_to_bat_kwh" in sim else {}),
+        }
+        if b_kwh > 0.0 and (
+            strat == "tou_peak_shaving"
+            or sim.get("grid_to_bat_kwh", 0.0) > 1e-3
+            or (unit_cnt > 0 and rec_unit_specs is not None)
+        ):
+            if batch_sims is not None and pv_idx is not None:
+                sim_pv = batch_sims[pv_idx]
+            else:
+                sim_pv = (
+                    simulate_tou_peak_shaving(
                         series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs,
-                        tariff=tar_cfg, bess_params=bp, windows=tou_windows,
+                        tariff=tar_cfg, bess_params=bp, windows=tou_windows, allow_grid_override=False,
                     )
-                else:
-                    sim = _simulate_candidate_fast(
+                    if strat == "tou_peak_shaving"
+                    else _simulate_candidate_fast(
                         series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs, strategy=strat,
                         tariff=tar_cfg, bess_params=bp, charge_hours=charge_hours, discharge_hours=discharge_hours,
+                        allow_grid_override=False,
                     )
-
-                # Compute total CAPEX & OPEX & battery replacement (use nameplate rated kWh/kW for discrete catalog cabinets)
-                capex_bess_kwh = (unit_cnt * float(rec_unit_specs["rated_energy_kwh"])) if (unit_cnt > 0 and rec_unit_specs) else b_kwh
-                capex_pcs_kw = (unit_cnt * float(rec_unit_specs["rated_power_kw"])) if (unit_cnt > 0 and rec_unit_specs) else eff_pcs
-                capex = _resolve_system_capex(
-                    fin_cfg,
-                    dc_kw=dc_kw,
-                    battery_kwh=capex_bess_kwh,
-                    pcs_kw=capex_pcs_kw,
-                    pcs_capex_per_kw=pcs_capex_kw,
                 )
-                aux_annual_kwh = (unit_cnt * float(rec_unit_specs["aux_power_kw"]) * 8760.0 * 0.35) if (unit_cnt > 0 and rec_unit_specs) else 0.0
-                imp_rates = series.get("imp_rates") or []
-                aux_rate = (sum(imp_rates) / len(imp_rates)) if imp_rates else float(tar_cfg.get("import_tariff") or 0.0)
-                aux_annual_cost = aux_annual_kwh * max(0.0, aux_rate)
-                opex = capex * (fin_cfg["opex_pct_capex"] / 100.0) + dc_kw * fin_cfg["opex_per_kw_year"] + aux_annual_cost
-
-                reps = list(fin_cfg["replacement_events"])
-                bat_rep_ev = _battery_replacement_event(
-                    fin_cfg,
-                    battery_kwh=capex_bess_kwh,
-                    is_pv_only=(b_kwh <= 0.0),
-                    label="battery_replacement",
+            fin_pv = _compute_cashflow_metrics(
+                year1_energy_kwh=sim_pv["year1_energy_kwh"],
+                year1_gross_benefit=sim_pv["year1_gross_benefit"],
+                year1_demand_savings=sim_pv["year1_demand_savings"],
+                capex_total=capex, base_annual_opex=opex, replacement_events=reps, financial=fin_cfg, dc_kw=dc_kw,
+            )
+            cand_row["accounting_breakdown"] = build_accounting_breakdown(sim, fin_m, sim_pv, fin_pv)
+            if unit_cnt > 0 and rec_unit_specs is not None:
+                from pvsyst_auto.engineering.catalog_bess_selection import build_dual_bess_accounting
+                cand_row["accounting_breakdown"] = build_dual_bess_accounting(
+                    pvsyst_native_pv_only=cand_row["accounting_breakdown"]["pvsyst_native_pv_only"],
+                    extended_grid_charge_delta=cand_row["accounting_breakdown"]["extended_grid_charge_delta"],
+                    pcs_efficiency_pct=float(rec_unit_specs["pcs_efficiency_pct"]),
+                    aux_annual_kwh=aux_annual_kwh,
+                    aux_tariff_rate=aux_rate,
+                    coupling_type=rec_bess_coupling,
                 )
-                if bat_rep_ev is not None:
-                    reps.append(bat_rep_ev)
-
-                fin_m = _compute_cashflow_metrics(
-                    year1_energy_kwh=sim["year1_energy_kwh"],
-                    year1_gross_benefit=sim["year1_gross_benefit"],
-                    year1_demand_savings=sim["year1_demand_savings"],
-                    capex_total=capex,
-                    base_annual_opex=opex,
-                    replacement_events=reps,
-                    financial=fin_cfg,
-                    dc_kw=dc_kw,
-                )
-                cand_row: dict[str, Any] = {
-                    "label": lbl,
-                    "strategy": "pv_only" if b_kwh == 0.0 else strat,
-                    "bess_kwh": b_kwh,
-                    "pcs_kw": eff_pcs,
-                    "capex_total": fin_m["capex_total"],
-                    "year1_gross_benefit": fin_m["year1_gross_benefit"],
-                    "year1_demand_savings": fin_m["year1_demand_savings"],
-                    "npv": fin_m["npv"],
-                    "irr_pct": fin_m["irr_pct"],
-                    "lcoe": fin_m["lcoe"],
-                    "simple_payback_years": fin_m["simple_payback_years"],
-                    "discounted_payback_years": fin_m["discounted_payback_years"],
-                    "self_consumption_pct": sim["self_consumption_pct"],
-                    "battery_charge_kwh": sim["battery_charge_kwh"],
-                    "battery_discharge_kwh": sim["battery_discharge_kwh"],
-                    "equivalent_full_cycles": sim["equivalent_full_cycles"],
-                    "avg_monthly_peak_reduction_kw": sim["avg_monthly_peak_reduction_kw"],
-                    **({"grid_to_bat_kwh": sim["grid_to_bat_kwh"]} if "grid_to_bat_kwh" in sim else {}),
-                }
-                if b_kwh > 0.0 and (
-                    strat == "tou_peak_shaving"
-                    or sim.get("grid_to_bat_kwh", 0.0) > 1e-3
-                    or (unit_cnt > 0 and rec_unit_specs is not None)
-                ):
-                    sim_pv = (
-                        simulate_tou_peak_shaving(
-                            series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs,
-                            tariff=tar_cfg, bess_params=bp, windows=tou_windows, allow_grid_override=False,
-                        )
-                        if strat == "tou_peak_shaving"
-                        else _simulate_candidate_fast(
-                            series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs, strategy=strat,
-                            tariff=tar_cfg, bess_params=bp, charge_hours=charge_hours, discharge_hours=discharge_hours,
-                            allow_grid_override=False,
-                        )
-                    )
-                    fin_pv = _compute_cashflow_metrics(
-                        year1_energy_kwh=sim_pv["year1_energy_kwh"],
-                        year1_gross_benefit=sim_pv["year1_gross_benefit"],
-                        year1_demand_savings=sim_pv["year1_demand_savings"],
-                        capex_total=capex, base_annual_opex=opex, replacement_events=reps, financial=fin_cfg, dc_kw=dc_kw,
-                    )
-                    cand_row["accounting_breakdown"] = build_accounting_breakdown(sim, fin_m, sim_pv, fin_pv)
-                    if unit_cnt > 0 and rec_unit_specs is not None:
-                        from pvsyst_auto.engineering.catalog_bess_selection import build_dual_bess_accounting
-                        cand_row["accounting_breakdown"] = build_dual_bess_accounting(
-                            pvsyst_native_pv_only=cand_row["accounting_breakdown"]["pvsyst_native_pv_only"],
-                            extended_grid_charge_delta=cand_row["accounting_breakdown"]["extended_grid_charge_delta"],
-                            pcs_efficiency_pct=float(rec_unit_specs["pcs_efficiency_pct"]),
-                            aux_annual_kwh=aux_annual_kwh,
-                            aux_tariff_rate=aux_rate,
-                            coupling_type=rec_bess_coupling,
-                        )
-                if unit_cnt > 0 and rec_unit_specs is not None:
-                    cand_row["catalog_component_id"] = rec_bess_cid
-                    cand_row["coupling_type"] = rec_bess_coupling
-                    cand_row["discrete_units"] = unit_cnt
-                    cand_row["rated_bess_kwh"] = round(capex_bess_kwh, 2)
-                    cand_row["year1_net_ac_deliverable_kwh"] = round(unit_cnt * float(rec_unit_specs["year1_net_ac_deliverable_kwh"]), 2)
-                    cand_row["year10_net_ac_deliverable_kwh"] = round(unit_cnt * float(rec_unit_specs["year10_net_ac_deliverable_kwh"]), 2)
-                    cand_row["eol_net_ac_deliverable_kwh"] = round(unit_cnt * float(rec_unit_specs["eol_net_ac_deliverable_kwh"]), 2)
-                    cand_row["aux_annual_kwh"] = round(aux_annual_kwh, 1)
-                candidates.append(cand_row)
+        if unit_cnt > 0 and rec_unit_specs is not None:
+            cand_row["catalog_component_id"] = rec_bess_cid
+            cand_row["coupling_type"] = rec_bess_coupling
+            cand_row["discrete_units"] = unit_cnt
+            cand_row["rated_bess_kwh"] = round(capex_bess_kwh, 2)
+            cand_row["year1_net_ac_deliverable_kwh"] = round(unit_cnt * float(rec_unit_specs["year1_net_ac_deliverable_kwh"]), 2)
+            cand_row["year10_net_ac_deliverable_kwh"] = round(unit_cnt * float(rec_unit_specs["year10_net_ac_deliverable_kwh"]), 2)
+            cand_row["eol_net_ac_deliverable_kwh"] = round(unit_cnt * float(rec_unit_specs["eol_net_ac_deliverable_kwh"]), 2)
+            cand_row["aux_annual_kwh"] = round(aux_annual_kwh, 1)
+        candidates.append(cand_row)
 
     lower_is_better = rank_by in ("lcoe", "simple_payback_years", "discounted_payback_years")
     metric_key = "irr_pct" if rank_by == "irr" else rank_by

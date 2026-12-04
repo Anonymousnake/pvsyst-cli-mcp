@@ -780,12 +780,14 @@ def result_units(path: str | os.PathLike, *, strict: bool = False) -> dict[str, 
 
 
 from ._csv_cache import (
+    ColumnarResultTable,
     _SFI_TIMESTAMP,
     _iter_result_cells_stream,
     _result_number,
     _result_timestamp,
     _rows_from_cells,
     cached_iter_result_csv,
+    get_cached_result_table,
 )
 
 

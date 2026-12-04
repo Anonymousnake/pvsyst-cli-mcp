@@ -15,6 +15,7 @@ from pvsyst_auto.engineering._economics_helpers import (
     compute_sensitivity as _compute_sensitivity_helper, format_multi_root_warning, resolve_irr,
     resolve_year_opex as _resolve_year_opex, summarize_economics_status,
 )
+from pvsyst_auto.engineering._settlement_fast import compile_tou_rate_table, settle_columnar_year1
 from pvsyst_auto.native.cli import parse_batch_results
 from pvsyst_auto.project.paths import safe_filename, workspace_file
 from pvsyst_auto.results import BATCH_ENERGY_TO_KWH, RegularResultCsv, iter_aligned_result_rows, resolve_load_step
@@ -265,105 +266,114 @@ def _settle_multi_csv_year1(csv_paths: list[Path], weights: list[float], tariff:
             irregular_message=f"Result CSV {p.name} timestamps do not have a regular cadence (missing, duplicate, or out-of-order rows); cannot settle energy or tariffs reliably",
             required_any_of=("EToGrid", "E_Grid"),
             missing_required_message=f"Result CSV {p.name} must include E_Grid or EToGrid for financial evaluation") for p in csv_paths]
-    _m_fields = ("e_grid", "e_user", "e_from_grid", "e_bat_ch", "e_bat_dis", "export_rev", "baseline_bill", "import_cost", "self_cons", "baseline_peak_kw", "actual_peak_kw")
-    monthly = {m: dict.fromkeys(_m_fields, 0.0) for m in range(1, 13)}
-    _h_fields = ("e_grid", "e_user", "e_from_grid", "e_bat_ch", "e_bat_dis", "import_rate_sum", "export_rate_sum")
-    hourly_prof = {h: {"count": 0, **dict.fromkeys(_h_fields, 0.0)} for h in range(24)}
-    tou_breakdown: dict[str, dict[str, float]] = {}
-    _tot_fields = ("pv_export_kwh", "gross_export_kwh", "net_grid_energy_kwh", "night_auxiliary_import_kwh", "grid_import_kwh", "load_kwh", "self_consumed_kwh", "battery_charge_kwh", "battery_discharge_kwh", "export_revenue", "baseline_grid_bill", "actual_grid_bill", "avoided_import_savings")
-    totals = dict.fromkeys(_tot_fields, 0.0)
-    per_meta: list[dict[str, Any]] = []
-    has_load = has_storage = any_uninferable_load = False
-    month_uninferable = {m: False for m in range(1, 13)}
-    month_verified_load = {m: False for m in range(1, 13)}
-    missing_data_cells: dict[str, int] = {}
-    def _read_cell(reader_k: RegularResultCsv, row: list, col: str, dt_k: float) -> float:
-        val = reader_k.cell_kwh_opt(row, col, dt_k)
-        if val is None:
-            missing_data_cells[col] = missing_data_cells.get(col, 0) + 1
-            return 0.0
-        return val
-    for stamp, dt_hours, items in iter_aligned_result_rows(readers,
-        count_mismatch_message="Merged result CSVs have different row counts; all portfolio CSVs must span identical timestamps",
-        detailed_timestamp_error=True):
-        if not per_meta:
-            per_meta = [{"reader": r, "idx": r.idx, "export_col": "EToGrid" if "EToGrid" in r.idx else "E_Grid",
-                "has_load": "E_User" in r.idx, "has_import": "EFrGrid" in r.idx, "has_solar": "E_Solar" in r.idx,
-                "has_signed_net": "E_Grid" in r.idx, "has_storage": ("EBatCh" in r.idx or "EBatDis" in r.idx)} for r in readers]
-            has_load = any(m["has_load"] for m in per_meta)
-            has_storage = any(m["has_storage"] for m in per_meta)
-            any_uninferable_load = any(m["has_load"] and not m["has_import"] and not m["has_solar"] and not m["has_signed_net"] for m in per_meta)
-        self_cons = inferred_self_cons = e_exp = gross_exp = net_grid = night_aux = e_user = billable_load = e_imp = e_bat_ch = e_bat_dis = 0.0
-        for meta, w, (_, row, dt_k) in zip(per_meta, weights, items):
-            idx, reader_k = meta["idx"], meta["reader"]
-            raw_eg = _read_cell(reader_k, row, meta["export_col"], dt_k)
-            e_fr_k = max(0.0, _read_cell(reader_k, row, "EFrGrid", dt_k)) if meta["has_import"] else 0.0
-            e_grid_k = raw_eg if meta["export_col"] == "E_Grid" else (_read_cell(reader_k, row, "E_Grid", dt_k) if meta["has_signed_net"] else raw_eg)
-            if meta["has_import"] and (e_fr_k > 0.0 or not meta["has_signed_net"]):
-                signed_eg = max(0.0, raw_eg) - e_fr_k
-            elif meta["has_signed_net"]:
-                signed_eg = e_grid_k
-            else:
-                signed_eg = raw_eg
-            e_exp += w * max(0.0, raw_eg); gross_exp += w * max(0.0, raw_eg); net_grid += w * signed_eg
-            e_user_k = max(0.0, _read_cell(reader_k, row, "E_User", dt_k)) if meta["has_load"] else 0.0
-            e_user += w * e_user_k
-            if meta["has_load"]:
-                if meta["has_solar"] and not meta["has_import"] and reader_k.cell_kwh_opt(row, "E_Solar", dt_k) is None:
-                    missing_data_cells["E_Solar"] = missing_data_cells.get("E_Solar", 0) + 1
-                e_imp_k, e_sc_k, step_ok = resolve_load_step(reader_k, row, dt_k, has_import=meta["has_import"],
-                    has_solar=meta["has_solar"], has_signed_net=meta["has_signed_net"], e_user_k=e_user_k)
-                if step_ok:
-                    self_cons += w * e_sc_k; e_imp += w * e_imp_k; billable_load += w * e_user_k; month_verified_load[stamp.month] = True
+    col_loaded = [r.load_columnar() for r in readers]
+    if all(item is not None for item in col_loaded):
+        settled = settle_columnar_year1(readers, [item[0] for item in col_loaded], weights, col_loaded[0][1], tariff)
+        monthly, hourly_prof, tou_breakdown, totals = settled["monthly"], settled["hourly_prof"], settled["tou_breakdown"], settled["totals"]
+        has_load, has_storage, any_uninferable_load = settled["has_load"], settled["has_storage"], settled["any_uninferable_load"]
+        month_uninferable, month_verified_load, missing_data_cells = settled["month_uninferable"], settled["month_verified_load"], settled["missing_data_cells"]
+    else:
+        for r in readers:
+            r.rows_count, r.step_minutes = 0, None
+        _m_fields = ("e_grid", "e_user", "e_from_grid", "e_bat_ch", "e_bat_dis", "export_rev", "baseline_bill", "import_cost", "self_cons", "baseline_peak_kw", "actual_peak_kw")
+        monthly = {m: dict.fromkeys(_m_fields, 0.0) for m in range(1, 13)}
+        _h_fields = ("e_grid", "e_user", "e_from_grid", "e_bat_ch", "e_bat_dis", "import_rate_sum", "export_rate_sum")
+        hourly_prof = {h: {"count": 0, **dict.fromkeys(_h_fields, 0.0)} for h in range(24)}
+        tou_breakdown = {}
+        _tot_fields = ("pv_export_kwh", "gross_export_kwh", "net_grid_energy_kwh", "night_auxiliary_import_kwh", "grid_import_kwh", "load_kwh", "self_consumed_kwh", "battery_charge_kwh", "battery_discharge_kwh", "export_revenue", "baseline_grid_bill", "actual_grid_bill", "avoided_import_savings")
+        totals = dict.fromkeys(_tot_fields, 0.0)
+        per_meta: list[dict[str, Any]] = []
+        has_load = has_storage = any_uninferable_load = False
+        month_uninferable = {m: False for m in range(1, 13)}
+        month_verified_load = {m: False for m in range(1, 13)}
+        missing_data_cells: dict[str, int] = {}
+        def _read_cell(reader_k: RegularResultCsv, row: list, col: str, dt_k: float) -> float:
+            val = reader_k.cell_kwh_opt(row, col, dt_k)
+            if val is None:
+                missing_data_cells[col] = missing_data_cells.get(col, 0) + 1
+                return 0.0
+            return val
+        for stamp, dt_hours, items in iter_aligned_result_rows(readers,
+            count_mismatch_message="Merged result CSVs have different row counts; all portfolio CSVs must span identical timestamps",
+            detailed_timestamp_error=True):
+            if not per_meta:
+                per_meta = [{"reader": r, "idx": r.idx, "export_col": "EToGrid" if "EToGrid" in r.idx else "E_Grid",
+                    "has_load": "E_User" in r.idx, "has_import": "EFrGrid" in r.idx, "has_solar": "E_Solar" in r.idx,
+                    "has_signed_net": "E_Grid" in r.idx, "has_storage": ("EBatCh" in r.idx or "EBatDis" in r.idx)} for r in readers]
+                has_load = any(m["has_load"] for m in per_meta)
+                has_storage = any(m["has_storage"] for m in per_meta)
+                any_uninferable_load = any(m["has_load"] and not m["has_import"] and not m["has_solar"] and not m["has_signed_net"] for m in per_meta)
+            self_cons = inferred_self_cons = e_exp = gross_exp = net_grid = night_aux = e_user = billable_load = e_imp = e_bat_ch = e_bat_dis = 0.0
+            for meta, w, (_, row, dt_k) in zip(per_meta, weights, items):
+                idx, reader_k = meta["idx"], meta["reader"]
+                raw_eg = _read_cell(reader_k, row, meta["export_col"], dt_k)
+                e_fr_k = max(0.0, _read_cell(reader_k, row, "EFrGrid", dt_k)) if meta["has_import"] else 0.0
+                e_grid_k = raw_eg if meta["export_col"] == "E_Grid" else (_read_cell(reader_k, row, "E_Grid", dt_k) if meta["has_signed_net"] else raw_eg)
+                if meta["has_import"] and (e_fr_k > 0.0 or not meta["has_signed_net"]):
+                    signed_eg = max(0.0, raw_eg) - e_fr_k
+                elif meta["has_signed_net"]:
+                    signed_eg = e_grid_k
                 else:
-                    any_uninferable_load = True; month_uninferable[stamp.month] = True
-            else:
-                aux_k = e_fr_k if meta["has_import"] else (max(0.0, -signed_eg) if signed_eg < 0 else 0.0)
-                e_imp += w * aux_k
-                if not meta["has_storage"] and ((meta["has_signed_net"] and signed_eg < 0) or (meta["has_import"] and raw_eg <= 0)):
-                    night_aux += w * aux_k
-                if tariff["mode"] != "feed_in" and tariff["self_consumption_ratio"]:
-                    inferred = w * max(0.0, raw_eg) * tariff["self_consumption_ratio"]
-                    inferred_self_cons += inferred; self_cons += inferred; e_exp -= inferred
-            if "EBatCh" in idx: e_bat_ch += w * max(0.0, _read_cell(reader_k, row, "EBatCh", dt_k))
-            if "EBatDis" in idx: e_bat_dis += w * max(0.0, _read_cell(reader_k, row, "EBatDis", dt_k))
-        p_name, imp_rate, exp_rate = _lookup_rate(stamp, tariff)
-        baseline_bill, import_cost, export_rev = (billable_load + inferred_self_cons) * imp_rate, e_imp * imp_rate, e_exp * exp_rate
-        avoided = baseline_bill - import_cost
-        for k, delta in (("pv_export_kwh", e_exp), ("gross_export_kwh", gross_exp), ("net_grid_energy_kwh", net_grid), ("night_auxiliary_import_kwh", night_aux),
-            ("grid_import_kwh", e_imp), ("load_kwh", e_user), ("self_consumed_kwh", self_cons), ("battery_charge_kwh", e_bat_ch),
-            ("battery_discharge_kwh", e_bat_dis), ("export_revenue", export_rev), ("baseline_grid_bill", baseline_bill), ("actual_grid_bill", import_cost), ("avoided_import_savings", avoided)):
-            totals[k] += delta
-        tb = tou_breakdown.setdefault(p_name, {"import_rate": imp_rate, "export_rate": exp_rate, "hours": 0.0, "export_kwh": 0.0,
-            "import_kwh": 0.0, "self_consumed_kwh": 0.0, "battery_charge_kwh": 0.0,
-            "battery_discharge_kwh": 0.0, "export_revenue": 0.0, "avoided_import_savings": 0.0})
-        for k, delta in (("hours", dt_hours), ("export_kwh", e_exp), ("import_kwh", e_imp), ("self_consumed_kwh", self_cons),
-            ("battery_charge_kwh", e_bat_ch), ("battery_discharge_kwh", e_bat_dis),
-            ("export_revenue", export_rev), ("avoided_import_savings", avoided)):
-            tb[k] += delta
-        m_rec = monthly[stamp.month]
-        m_rec["e_grid"] += e_exp + self_cons
-        m_rec["e_user"] += e_user
-        m_rec["e_from_grid"] += e_imp
-        m_rec["e_bat_ch"] += e_bat_ch
-        m_rec["e_bat_dis"] += e_bat_dis
-        m_rec["export_rev"] += export_rev
-        m_rec["baseline_bill"] += baseline_bill
-        m_rec["import_cost"] += import_cost
-        m_rec["self_cons"] += self_cons
-        if dt_hours > 0:
-            m_rec["baseline_peak_kw"] = max(m_rec["baseline_peak_kw"], e_user / dt_hours)
-            m_rec["actual_peak_kw"] = max(m_rec["actual_peak_kw"], e_imp / dt_hours)
-        h_rec = hourly_prof[stamp.hour]
-        h_rec["count"] += 1
-        inv_dt = (1.0 / dt_hours) if dt_hours > 0 else 0.0
-        h_rec["e_grid"] += (e_exp + self_cons) * inv_dt
-        h_rec["e_user"] += e_user * inv_dt
-        h_rec["e_from_grid"] += e_imp * inv_dt
-        h_rec["e_bat_ch"] += e_bat_ch * inv_dt
-        h_rec["e_bat_dis"] += e_bat_dis * inv_dt
-        h_rec["import_rate_sum"] += imp_rate
-        h_rec["export_rate_sum"] += exp_rate
+                    signed_eg = raw_eg
+                e_exp += w * max(0.0, raw_eg); gross_exp += w * max(0.0, raw_eg); net_grid += w * signed_eg
+                e_user_k = max(0.0, _read_cell(reader_k, row, "E_User", dt_k)) if meta["has_load"] else 0.0
+                e_user += w * e_user_k
+                if meta["has_load"]:
+                    if meta["has_solar"] and not meta["has_import"] and reader_k.cell_kwh_opt(row, "E_Solar", dt_k) is None:
+                        missing_data_cells["E_Solar"] = missing_data_cells.get("E_Solar", 0) + 1
+                    e_imp_k, e_sc_k, step_ok = resolve_load_step(reader_k, row, dt_k, has_import=meta["has_import"],
+                        has_solar=meta["has_solar"], has_signed_net=meta["has_signed_net"], e_user_k=e_user_k)
+                    if step_ok:
+                        self_cons += w * e_sc_k; e_imp += w * e_imp_k; billable_load += w * e_user_k; month_verified_load[stamp.month] = True
+                    else:
+                        any_uninferable_load = True; month_uninferable[stamp.month] = True
+                else:
+                    aux_k = e_fr_k if meta["has_import"] else (max(0.0, -signed_eg) if signed_eg < 0 else 0.0)
+                    e_imp += w * aux_k
+                    if not meta["has_storage"] and ((meta["has_signed_net"] and signed_eg < 0) or (meta["has_import"] and raw_eg <= 0)):
+                        night_aux += w * aux_k
+                    if tariff["mode"] != "feed_in" and tariff["self_consumption_ratio"]:
+                        inferred = w * max(0.0, raw_eg) * tariff["self_consumption_ratio"]
+                        inferred_self_cons += inferred; self_cons += inferred; e_exp -= inferred
+                if "EBatCh" in idx: e_bat_ch += w * max(0.0, _read_cell(reader_k, row, "EBatCh", dt_k))
+                if "EBatDis" in idx: e_bat_dis += w * max(0.0, _read_cell(reader_k, row, "EBatDis", dt_k))
+            p_name, imp_rate, exp_rate = _lookup_rate(stamp, tariff)
+            baseline_bill, import_cost, export_rev = (billable_load + inferred_self_cons) * imp_rate, e_imp * imp_rate, e_exp * exp_rate
+            avoided = baseline_bill - import_cost
+            for k, delta in (("pv_export_kwh", e_exp), ("gross_export_kwh", gross_exp), ("net_grid_energy_kwh", net_grid), ("night_auxiliary_import_kwh", night_aux),
+                ("grid_import_kwh", e_imp), ("load_kwh", e_user), ("self_consumed_kwh", self_cons), ("battery_charge_kwh", e_bat_ch),
+                ("battery_discharge_kwh", e_bat_dis), ("export_revenue", export_rev), ("baseline_grid_bill", baseline_bill), ("actual_grid_bill", import_cost), ("avoided_import_savings", avoided)):
+                totals[k] += delta
+            tb = tou_breakdown.setdefault(p_name, {"import_rate": imp_rate, "export_rate": exp_rate, "hours": 0.0, "export_kwh": 0.0,
+                "import_kwh": 0.0, "self_consumed_kwh": 0.0, "battery_charge_kwh": 0.0,
+                "battery_discharge_kwh": 0.0, "export_revenue": 0.0, "avoided_import_savings": 0.0})
+            for k, delta in (("hours", dt_hours), ("export_kwh", e_exp), ("import_kwh", e_imp), ("self_consumed_kwh", self_cons),
+                ("battery_charge_kwh", e_bat_ch), ("battery_discharge_kwh", e_bat_dis),
+                ("export_revenue", export_rev), ("avoided_import_savings", avoided)):
+                tb[k] += delta
+            m_rec = monthly[stamp.month]
+            m_rec["e_grid"] += e_exp + self_cons
+            m_rec["e_user"] += e_user
+            m_rec["e_from_grid"] += e_imp
+            m_rec["e_bat_ch"] += e_bat_ch
+            m_rec["e_bat_dis"] += e_bat_dis
+            m_rec["export_rev"] += export_rev
+            m_rec["baseline_bill"] += baseline_bill
+            m_rec["import_cost"] += import_cost
+            m_rec["self_cons"] += self_cons
+            if dt_hours > 0:
+                m_rec["baseline_peak_kw"] = max(m_rec["baseline_peak_kw"], e_user / dt_hours)
+                m_rec["actual_peak_kw"] = max(m_rec["actual_peak_kw"], e_imp / dt_hours)
+            h_rec = hourly_prof[stamp.hour]
+            h_rec["count"] += 1
+            inv_dt = (1.0 / dt_hours) if dt_hours > 0 else 0.0
+            h_rec["e_grid"] += (e_exp + self_cons) * inv_dt
+            h_rec["e_user"] += e_user * inv_dt
+            h_rec["e_from_grid"] += e_imp * inv_dt
+            h_rec["e_bat_ch"] += e_bat_ch * inv_dt
+            h_rec["e_bat_dis"] += e_bat_dis * inv_dt
+            h_rec["import_rate_sum"] += imp_rate
+            h_rec["export_rate_sum"] += exp_rate
     rows = readers[0].rows_count
     eff_step_min = readers[0].step_minutes if readers[0].step_minutes is not None else 60.0
     coverage_hours = round(rows * (eff_step_min / 60.0), 2)

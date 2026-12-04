@@ -21,6 +21,7 @@ from pvsyst_auto.scene.exclusions import (
     point_segment_distance,
     rect_overlaps_any_polygon,
 )
+from pvsyst_auto._accel import get_rust_core
 from pvsyst_auto.validation import finite_number as _finite
 from pvsyst_auto.validation import SEED_RECORD_VERSION, SYNTH_VERSION
 
@@ -80,7 +81,10 @@ def _circumcircle_contains(ax: float, ay: float, bx: float, by: float, cx: float
 
 
 def triangulate_2d(points: list[tuple[float, float, float]]) -> list[tuple[int, int, int]]:
-    """Pure-Python Bowyer-Watson 2D Delaunay triangulation returning CCW triangle index tuples."""
+    """Bowyer-Watson 2D Delaunay triangulation returning CCW triangle index tuples (Rust-accelerated when available)."""
+    rs = get_rust_core()
+    if rs is not None:
+        return rs.triangulate_2d_rs(points)
     n = len(points)
     if n < 3:
         raise ValueError("Terrain triangulation requires at least 3 non-collinear points")
@@ -167,27 +171,37 @@ class TerrainMesh:
             "min_y": min(ys), "max_y": max(ys),
             "min_z": min(zs), "max_z": max(zs),
         }
-        # Precompute per-triangle bounding boxes & normals for fast sampling
-        self._tri_meta: list[tuple[float, float, float, float, tuple[float, float, float]]] = []
-        for a, b, c in triangles:
-            va, vb, vc = vertices[a], vertices[b], vertices[c]
-            ux, uy, uz = vb[0] - va[0], vb[1] - va[1], vb[2] - va[2]
-            vx, vy, vz = vc[0] - va[0], vc[1] - va[1], vc[2] - va[2]
-            nx = uy * vz - uz * vy
-            ny = uz * vx - ux * vz
-            nz = ux * vy - uy * vx
-            norm = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
-            nx, ny, nz = nx / norm, ny / norm, nz / norm
-            if nz < 0:
-                nx, ny, nz = -nx, -ny, -nz
-            self._tri_meta.append((
-                min(va[0], vb[0], vc[0]), max(va[0], vb[0], vc[0]),
-                min(va[1], vb[1], vc[1]), max(va[1], vb[1], vc[1]),
-                (nx, ny, nz),
-            ))
+        self._rs_index = None
+        rs = get_rust_core()
+        if rs is not None and triangles:
+            self._rs_index = rs.TerrainGridIndex(vertices, triangles)
+            self._tri_meta: list[tuple[float, float, float, float, tuple[float, float, float]]] = []
+        else:
+            # Precompute per-triangle bounding boxes & normals for fast pure-Python sampling
+            self._tri_meta = []
+            for a, b, c in triangles:
+                va, vb, vc = vertices[a], vertices[b], vertices[c]
+                ux, uy, uz = vb[0] - va[0], vb[1] - va[1], vb[2] - va[2]
+                vx, vy, vz = vc[0] - va[0], vc[1] - va[1], vc[2] - va[2]
+                nx = uy * vz - uz * vy
+                ny = uz * vx - ux * vz
+                nz = ux * vy - uy * vx
+                norm = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
+                nx, ny, nz = nx / norm, ny / norm, nz / norm
+                if nz < 0:
+                    nx, ny, nz = -nx, -ny, -nz
+                self._tri_meta.append((
+                    min(va[0], vb[0], vc[0]), max(va[0], vb[0], vc[0]),
+                    min(va[1], vb[1], vc[1]), max(va[1], vb[1], vc[1]),
+                    (nx, ny, nz),
+                ))
 
     def sample(self, x: float, y: float) -> tuple[float, tuple[float, float, float]]:
         """Return (z_m, unit_normal=(nx, ny, nz)) at (x, y) via barycentric interpolation."""
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise ValueError("Terrain sample coordinates must be finite")
+        if self._rs_index is not None:
+            return self._rs_index.sample(float(x), float(y))
         for (a, b, c), (minx, maxx, miny, maxy, normal) in zip(self.triangles, self._tri_meta):
             if x < minx - 1e-6 or x > maxx + 1e-6 or y < miny - 1e-6 or y > maxy + 1e-6:
                 continue

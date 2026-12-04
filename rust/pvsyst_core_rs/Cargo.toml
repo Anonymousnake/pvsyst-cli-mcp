@@ -1,0 +1,21 @@
+[package]
+name = "pvsyst_core_rs"
+version = "0.16.0"
+edition = "2021"
+description = "Optional native Rust (PyO3/abi3) accelerator kernels for pvsyst-cli-mcp"
+license = "MIT"
+
+[lib]
+name = "_core_rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+fast-float2 = "0.2"
+pyo3 = { version = "0.24", features = ["extension-module", "abi3-py310", "generate-import-lib"] }
+rayon = "1.10"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

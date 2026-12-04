@@ -8,20 +8,30 @@ from pydantic import StrictInt, StrictStr
 from pvsyst_auto.api.context import (
     _maybe_autoload_active_tools,
     categorized_tool,
+    resolve_lazy_attr,
     result_path,
     variant_store,
     workspace_path,
 )
 from pvsyst_auto.api.schemas import StrictNum
-from pvsyst_auto.engineering.diagnostics import diagnose_simulation_csv
-from pvsyst_auto.engineering.verification_gate import evaluate_verification_gate
 from pvsyst_auto.native.cli import (
     is_batch_summary_name,
     parse_batch_results,
     read_result_page,
     summarize_results,
 )
-from pvsyst_auto.results import compare_results
+
+_LAZY_EXPORTS = {
+    "diagnose_simulation_csv": "pvsyst_auto.engineering.diagnostics",
+    "evaluate_verification_gate": "pvsyst_auto.engineering.verification_gate",
+    "compare_results": "pvsyst_auto.results",
+}
+
+
+def __getattr__(name: str):
+    if mod_path := _LAZY_EXPORTS.get(name):
+        return resolve_lazy_attr(globals(), name, mod_path)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @categorized_tool()
@@ -38,7 +48,7 @@ def pvsyst_read_results(
         raise ValueError("Select 1..64 distinct numeric columns")
     if compare_to:
         baseline_folder = folder if compare_folder is None else compare_folder
-        result = compare_results(
+        result = resolve_lazy_attr(globals(), "compare_results", "pvsyst_auto.results")(
             result_path(baseline_folder, compare_to),
             result_path(folder, csv_name),
             requested,
@@ -90,15 +100,18 @@ def pvsyst_diagnose_results(
     """Use to audit an SFI simulation CSV for PR anomalies, inverter clipping, voltage/current limits, shading/curtailment, and VC0 root causes (follow up with pvsyst_optimize_variant to auto-remediate)."""
     target = result_path(folder, csv_name)
     store = variant_store() if (project or variant) else None
-    diag = diagnose_simulation_csv(
+    _diagnose = resolve_lazy_attr(globals(), "diagnose_simulation_csv", "pvsyst_auto.engineering.diagnostics")
+    diag = _diagnose(
         target,
         store=store,
         project=project,
         variant=variant,
         thresholds=thresholds,
     )
-    gate_diag = diagnose_simulation_csv(target, store=store, project=project, variant=variant) if thresholds else diag
-    diag["verification_gate"] = evaluate_verification_gate(gate_diag, provenance=provenance)
+    gate_diag = _diagnose(target, store=store, project=project, variant=variant) if thresholds else diag
+    diag["verification_gate"] = resolve_lazy_attr(
+        globals(), "evaluate_verification_gate", "pvsyst_auto.engineering.verification_gate"
+    )(gate_diag, provenance=provenance)
     return diag
 
 

@@ -9,6 +9,7 @@ from pvsyst_auto.api.context import (
     _maybe_autoload_active_tools,
     categorized_tool,
     cli,
+    resolve_lazy_attr,
     variant_store,
 )
 from pvsyst_auto.api.schemas import (
@@ -41,8 +42,17 @@ from pvsyst_auto.api.schemas_repower import (
     RepowerEconomicsSpec,
     SubarraySizingOverride,
 )
-from pvsyst_auto.engineering.review import EngineeringBriefRequest, review_engineering_brief
-from pvsyst_auto.engineering.sizing import suggest_sizing
+_LAZY_EXPORTS = {
+    "EngineeringBriefRequest": "pvsyst_auto.engineering.review",
+    "review_engineering_brief": "pvsyst_auto.engineering.review",
+    "suggest_sizing": "pvsyst_auto.engineering.sizing",
+}
+
+
+def __getattr__(name: str):
+    if mod_path := _LAZY_EXPORTS.get(name):
+        return resolve_lazy_attr(globals(), name, mod_path)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class EngineeringChanges(_StrictModel):
@@ -187,7 +197,7 @@ def pvsyst_suggest_sizing(
             workspace_store=variant_store() if cfg.get("fallback_to_workspace_generic") else None,
             **cfg,
         )
-    return suggest_sizing(
+    return resolve_lazy_attr(globals(), "suggest_sizing", "pvsyst_auto.engineering.sizing")(
         variant_store(),
         pan_name=pan_name,
         ond_name=ond_name,
@@ -232,7 +242,7 @@ def pvsyst_prepare_block_project(
 def pvsyst_review_engineering_brief(brief: EngineeringBriefRequest) -> dict:
     """Check structured feasibility claims (module/inverter counts, strings, block schedules,
     and required PAN/OND/weather filenames) for internal consistency and missing inputs."""
-    return review_engineering_brief(brief)
+    return resolve_lazy_attr(globals(), "review_engineering_brief", "pvsyst_auto.engineering.review")(brief)
 
 
 @categorized_tool()

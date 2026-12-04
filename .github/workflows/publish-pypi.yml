@@ -18,18 +18,64 @@ permissions:
   contents: read
 
 jobs:
+  build-wheels:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            manylinux: auto
+          - os: windows-latest
+            manylinux: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release --locked --out dist
+          manylinux: ${{ matrix.manylinux }}
+      - name: Install and smoke-test built wheel
+        shell: bash
+        run: |
+          python -m pip install --force-reinstall dist/*.whl
+          python -c "from pvsyst_auto._accel import rust_accelerator_info; info = rust_accelerator_info(); print(info); assert info['enabled'], info"
+          PVSYST_TEST_INSTALLED=1 python -m unittest tests.unit.core.test_rust_parity
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.os }}
+          path: dist/*.whl
+          if-no-files-found: error
+
   build:
+    needs: build-wheels
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - name: Build wheel and sdist
+      - name: Build sdist and assemble release distributions
         run: |
-          python -m pip install build twine
-          python -m build
-          python -m twine check dist/*
+          python -m pip install maturin twine
+          maturin sdist --out dist
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify sdist builds a clean wheel
+        env:
+          MATURIN_PEP517_ARGS: "--locked"
+        run: |
+          mkdir -p sdist-wheel-check
+          python -m pip wheel --no-deps --no-build-isolation -w sdist-wheel-check dist/*.tar.gz
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: wheel-*
+          merge-multiple: true
+          path: dist
+      - name: Validate distributions
+        run: python -m twine check dist/*
       - uses: actions/upload-artifact@v7
         with:
           name: pypi-distributions

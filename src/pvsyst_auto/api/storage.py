@@ -9,6 +9,7 @@ from pvsyst_auto.api.context import (
     _maybe_autoload_active_tools,
     categorized_tool,
     cli,
+    resolve_lazy_attr,
     variant_store,
 )
 from pvsyst_auto.api.schemas import (
@@ -20,10 +21,20 @@ from pvsyst_auto.api.schemas import (
     NativeLoadRequest,
     StrictNum,
 )
-from pvsyst_auto.energy.profiles import prepare_load_profile
-from pvsyst_auto.energy.storage import create_grid_storage_variant, plan_tou_storage_schedule
-from pvsyst_auto.energy.system import create_grid_storage_system
-from pvsyst_auto.native.load import create_native_load_variant
+
+_LAZY_EXPORTS = {
+    "prepare_load_profile": "pvsyst_auto.energy.profiles",
+    "create_grid_storage_variant": "pvsyst_auto.energy.storage",
+    "plan_tou_storage_schedule": "pvsyst_auto.energy.storage",
+    "create_grid_storage_system": "pvsyst_auto.energy.system",
+    "create_native_load_variant": "pvsyst_auto.native.load",
+}
+
+
+def __getattr__(name: str):
+    if mod_path := _LAZY_EXPORTS.get(name):
+        return resolve_lazy_attr(globals(), name, mod_path)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @categorized_tool()
@@ -40,7 +51,7 @@ def pvsyst_prepare_load_profile(
 ) -> dict:
     """Validate a complete 8760/8784-hour load CSV in workspace/UserData and emit a
     normalized kW CSV in UserHourlyParams plus a provenance manifest in Results."""
-    return prepare_load_profile(
+    return resolve_lazy_attr(globals(), "prepare_load_profile", "pvsyst_auto.energy.profiles")(
         cli(),
         csv_name=csv_name,
         year=year,
@@ -65,7 +76,7 @@ def pvsyst_create_native_load_variant(
     add_utf8_bom: StrictBool = False,
 ) -> dict:
     """Create a PV-only self-consumption variant with constant, monthly, daily, household, probability, or hourly manifest load (use pvsyst_create_grid_storage_system to add AC battery storage)."""
-    return create_native_load_variant(
+    return resolve_lazy_attr(globals(), "create_native_load_variant", "pvsyst_auto.native.load")(
         variant_store(),
         project=project,
         source_variant=source_variant,
@@ -88,7 +99,7 @@ def pvsyst_create_grid_storage_variant(
     allow_grid_export: StrictBool | None = None,
 ) -> dict:
     """Modify SOC thresholds, AC charge/discharge limits, or schedules on a variant that already has pvGridStorage (use pvsyst_create_grid_storage_system on PV-only variants)."""
-    return create_grid_storage_variant(
+    return resolve_lazy_attr(globals(), "create_grid_storage_variant", "pvsyst_auto.energy.storage")(
         variant_store(),
         project=project,
         source_variant=source_variant,
@@ -114,7 +125,7 @@ def pvsyst_create_grid_storage_system(
 ) -> dict:
     """Use to configure centralized AC-coupled battery storage (SelfConsumption, WeakGrid, PeakShaving, or PowerShift) on a PV-only variant (use pvsyst_optimize_bess_sizing for automated sizing sweeps).
     Selects workspace or builtin battery pack hardware, SOC/power/efficiency parameters, optional 48-slot schedules or grid limit, and optional hourly load."""
-    return create_grid_storage_system(
+    return resolve_lazy_attr(globals(), "create_grid_storage_system", "pvsyst_auto.energy.system")(
         variant_store(),
         project=project,
         source_variant=source_variant,
@@ -145,7 +156,7 @@ def pvsyst_plan_tou_storage_schedule(
 ) -> dict:
     """Deterministically convert a time-of-use (TOU) tariff schedule into PVsyst PowerShift 48-slot
     half-hourly charge/discharge schedules (1 or 2 cycles/day) and a drop-in storage_updates dict."""
-    return plan_tou_storage_schedule(
+    return resolve_lazy_attr(globals(), "plan_tou_storage_schedule", "pvsyst_auto.energy.storage")(
         tou_schedule=[p.model_dump(exclude_none=True) for p in tou_schedule],
         charge_power_kw=charge_power_kw,
         discharge_power_kw=discharge_power_kw,

@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
 
 [project]
 name = "pvsyst-cli-mcp"
-version = "0.15.2"
+version = "0.16.0"
 description = "100% headless workspace-scoped MCP server, datasheet component catalog CLI, and Python engineering adapter for PVsyst 8 (Grid + Off-Grid PV+BESS+Genset, catalog-driven selection & post-sim verification gate, MV/HV transformers, 3D DEM terrain, TOU economics, and Plotly/Excel reports)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -44,6 +44,13 @@ Repository = "https://github.com/Anonymousnake/pvsyst-cli-mcp"
 Issues = "https://github.com/Anonymousnake/pvsyst-cli-mcp/issues"
 Releases = "https://github.com/Anonymousnake/pvsyst-cli-mcp/releases"
 
-[tool.setuptools.packages.find]
-where = ["src"]
-include = ["pvsyst_auto*"]
+[tool.maturin]
+manifest-path = "rust/pvsyst_core_rs/Cargo.toml"
+python-source = "src"
+module-name = "pvsyst_auto._core_rs"
+bindings = "pyo3"
+features = ["pyo3/extension-module"]
+include = [
+    { path = "LICENSE*", format = "sdist" },
+    { path = "README*.md", format = "sdist" },
+]
