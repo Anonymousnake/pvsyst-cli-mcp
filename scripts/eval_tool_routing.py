@@ -86,6 +86,9 @@ _ZH_CONCEPTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("缺失项", ("missing", "handoff")),
     ("推荐", ("recommended", "suggest_sizing")),
     ("串并联", ("series", "parallel", "strings", "sizing")),
+    ("蒙特卡洛", ("monte_carlo", "economics", "npv", "irr", "tornado")),
+    ("增值税", ("vat", "economics", "npv", "irr")),
+    ("所得税", ("cit", "economics", "npv", "irr")),
 )
 
 _TOKEN_RE = re.compile(r"[a-z0-9_+-]+|[\u4e00-\u9fff]+")

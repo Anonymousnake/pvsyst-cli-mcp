@@ -415,6 +415,275 @@ class RustParityTests(unittest.TestCase):
             self.assertEqual(api_weather.pvsyst_resolve_location("MockCity"), sentinel)
         self.assertNotIn("search_locations", api_weather.__dict__)
 
+    def test_rust_settlement_monte_carlo_and_state_dir_parity(self) -> None:
+        rs = get_rust_core()
+        if rs is None:
+            self.skipTest("Rust _core_rs extension not compiled in this environment")
+        from datetime import datetime, timedelta
+        from pvsyst_auto.engineering.economics import evaluate_economics
+        from pvsyst_auto.project.paths import (
+            clear_pending_synthetic_bootstrap,
+            mark_pending_synthetic_bootstrap,
+            read_pending_synthetic_bootstrap,
+        )
+
+        # 1) Rust vs Python Year-1 TOU settlement parity (including seasonal duplicate names, weekend rules, battery & NaN cell)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "tou_full.csv"
+            lines = [
+                "PVsyst Simulated Data;ParityTest",
+                "date;E_Grid;E_User;EFrGrid;EToGrid;EBatCh;EBatDis",
+                ";kW;kW;kW;kW;kW;kW",
+            ]
+            # Leap year 2024 spans Feb 29 + weekend transitions
+            cur = datetime(2024, 1, 1, 0, 0)
+            for i in range(8784):
+                h = cur.hour
+                pv = max(0.0, 420.0 * math.sin(math.pi * (h - 6) / 12.0)) if 6 <= h <= 18 else -1.5
+                load = 180.0 + (70.0 if 8 <= h <= 20 else 0.0)
+                if i == 123:
+                    # Missing cell to verify missing_data_cells parity
+                    lines.append(f"{cur.strftime('%d/%m/%y %H:%M')};;{load:.2f};0.00;0.00;0.00;0.00")
+                else:
+                    eto = max(0.0, pv - load)
+                    efr = max(0.0, load - max(0.0, pv))
+                    bch = 25.0 if 10 <= h <= 14 else 0.0
+                    bdis = 20.0 if 18 <= h <= 21 else 0.0
+                    lines.append(f"{cur.strftime('%d/%m/%y %H:%M')};{pv:.3f};{load:.3f};{efr:.3f};{eto:.3f};{bch:.3f};{bdis:.3f}")
+                cur += timedelta(hours=1)
+            p.write_bytes(("\r\n".join(lines) + "\r\n").encode("utf-8"))
+
+            tariff = {
+                "mode": "tou",
+                "import_tariff": 0.70,
+                "feed_in_tariff": 0.35,
+                "tou_schedule": [
+                    {"name": "peak_summer", "hours": [9, 10, 11, 18, 19, 20], "months": [6, 7, 8], "day_type": "weekday", "import_rate": 1.35, "export_rate": 0.38},
+                    {"name": "peak", "hours": [9, 10, 11, 18, 19, 20], "day_type": "weekday", "import_rate": 1.10, "export_rate": 0.35},
+                    {"name": "valley", "hours": [0, 1, 2, 3, 4, 5, 6], "import_rate": 0.30, "export_rate": 0.32},
+                ],
+                "demand_charge": {"billing_mode": "demand", "demand_rate_per_kw_month": 40.0},
+            }
+            fin = {
+                "capex_per_kw": 3300.0,
+                "battery_capex_per_kwh": 900.0,
+                "opex_pct_capex": 1.5,
+                "discount_rate_pct": 6.5,
+                "project_life_years": 25,
+                "annual_degradation_pct": 0.45,
+                "battery_replacement_year": 12,
+                "battery_replacement_cost_ratio": 0.55,
+                "opex_tiers": [
+                    {"start_year": 1, "end_year": 5, "opex_pct_capex": 1.2, "extra_annual_opex": 12000.0, "escalate": True, "label": "warranty"},
+                ],
+                "vat": {"rate_pct": 13.0, "tariff_includes_vat": True, "deductible_capex_share": 0.85, "surtax_pct": 12.0, "opex_input_vat_pct": 6.0},
+                "cit": {"rate_pct": 25.0, "exempt_years": 3, "half_rate_years": 3, "depreciation_years": 20, "residual_value_pct": 5.0},
+                "financing": {"equity_ratio_pct": 30.0, "loan_tenor_years": 12, "loan_grace_years": 1, "loan_interest_rate_pct": 4.6, "repayment_method": "equal_payment"},
+            }
+            _csv_cache.clear_csv_cache()
+            rs_settle = evaluate_economics(
+                scenarios=[{"label": "full", "csv_path": str(p), "installed_dc_kw": 500.0, "battery_kwh": 200.0}],
+                tariff=tariff,
+                financial=fin,
+            )
+            _csv_cache.clear_csv_cache()
+            with patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
+                py_settle = evaluate_economics(
+                    scenarios=[{"label": "full", "csv_path": str(p), "installed_dc_kw": 500.0, "battery_kwh": 200.0}],
+                    tariff=tariff,
+                    financial=fin,
+                )
+            self.assertEqual(rs_settle["scenarios"][0]["settlement"], py_settle["scenarios"][0]["settlement"])
+
+            # 2) Rust vs Python Monte-Carlo + Tornado exact parity (normal & triangular, full VAT/CIT/financing/OPEX tiers)
+            for dist in ("normal", "triangular"):
+                mc_cfg = {
+                    "trials": 400,
+                    "seed": 12345,
+                    "distribution": dist,
+                    "yield_std_pct": 6.0,
+                    "capex_std_pct": 9.0,
+                    "tariff_std_pct": 7.0,
+                    "opex_std_pct": 10.0,
+                    "degradation_std_pp": 0.15,
+                    "discount_rate_std_pp": 0.6,
+                    "hurdle_irr_pct": 7.5,
+                    "min_dscr_threshold": 1.25,
+                }
+                rs_mc_res = evaluate_economics(
+                    scenarios=[{"label": "mc", "annual_yield_kwh": 780_000.0, "installed_dc_kw": 500.0, "battery_kwh": 200.0}],
+                    tariff={"mode": "feed_in", "feed_in_tariff": 0.48},
+                    financial=fin,
+                    monte_carlo=mc_cfg,
+                )
+                with patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
+                    py_mc_res = evaluate_economics(
+                        scenarios=[{"label": "mc", "annual_yield_kwh": 780_000.0, "installed_dc_kw": 500.0, "battery_kwh": 200.0}],
+                        tariff={"mode": "feed_in", "feed_in_tariff": 0.48},
+                        financial=fin,
+                        monte_carlo=mc_cfg,
+                    )
+                rs_mc = rs_mc_res["scenarios"][0]["monte_carlo"]
+                py_mc = py_mc_res["scenarios"][0]["monte_carlo"]
+                self.assertEqual(rs_mc["backend"], "rust_rayon")
+                self.assertEqual(py_mc["backend"], "python")
+                self.assertEqual(rs_mc["probabilities"], py_mc["probabilities"])
+                for metric_key in ("npv", "irr_pct", "lcoe", "simple_payback_years", "discounted_payback_years", "equity_irr_pct", "min_dscr"):
+                    for stat_key in ("valid_trials", "mean", "std", "p05", "p10", "p25", "p50", "p75", "p90", "p95"):
+                        v_rs = rs_mc["metrics"][metric_key][stat_key]
+                        v_py = py_mc["metrics"][metric_key][stat_key]
+                        if v_rs is None or v_py is None:
+                            self.assertEqual(v_rs, v_py)
+                        else:
+                            self.assertAlmostEqual(v_rs, v_py, delta=1e-2 if metric_key == "npv" else 1e-3, msg=f"{dist} {metric_key}.{stat_key}")
+                self.assertEqual([t["factor"] for t in rs_mc["tornado_npv"]], [t["factor"] for t in py_mc["tornado_npv"]])
+                for t_rs, t_py in zip(rs_mc["tornado_npv"], py_mc["tornado_npv"]):
+                    self.assertAlmostEqual(t_rs["rank_correlation"], t_py["rank_correlation"], delta=1e-3)
+                    self.assertAlmostEqual(t_rs["rank_importance_pct"], t_py["rank_importance_pct"], delta=0.05)
+
+            # 3) Non-finite direct Rust calls raise ValueError
+            with self.assertRaises(ValueError):
+                rs.run_monte_carlo_economics_rs(
+                    100, 1, False, float("nan"), 5.0, 5.0, 5.0, 0.1, 0.5, None, 1.2,
+                    25, 6.0, 1.0, 0.4, 2.0, 0.0, 0.0, 0.0, 100000.0, 50000.0, 0.0, 500000.0, 5000.0, 0.0, 100.0,
+                    [0.0] * 26, None, [], False, 0.0, True, None, None, 0.0, 0.0,
+                    False, 0.0, 0, 0, 25, 0.0, 0, False, 100.0, 0, 0, 0.0, False, None,
+                )
+
+            # 4) Codex R1 regressions: close multi-root IRR, CAPEX->opex_pct_capex linkage, exact hurdle boundary,
+            #    SplitMix64 disjointness, strict key allowlist, aggregate trial cap, and read-only legacy marker tombstone.
+            from pvsyst_auto.engineering._economics_helpers import compute_irr_roots, resolve_irr
+            from pvsyst_auto.engineering._monte_carlo import _normal_pair, validate_monte_carlo
+
+            # 4a) Close roots at 10.1%, 10.2%, 30% AND grid-endpoint root + close root (10.0%, 10.4%) must be withheld
+            close_cfs = [-100000.0, 350300.0, -407720.20, 157729.26]
+            py_roots = compute_irr_roots(close_cfs)
+            self.assertEqual(len(py_roots), 3, f"expected 3 close roots, got {py_roots}")
+            self.assertIsNone(resolve_irr(close_cfs)[0])
+            grid_hit_cfs = [-100000.0, 220400.0, -121440.0]
+            self.assertEqual(len(compute_irr_roots(grid_hit_cfs)), 2)
+            self.assertIsNone(resolve_irr(grid_hit_cfs)[0])
+            grid_hit_fin = {
+                "project_life_years": 2, "discount_rate_pct": 5.0, "first_year_degradation_pct": 0.0,
+                "annual_degradation_pct": 0.0, "opex_escalation_pct": 0.0, "tariff_escalation_pct": 0.0,
+                "replacement_events": [{"year": 2, "cost": 341840.0}],
+            }
+            rs_grid_hit = evaluate_economics(
+                scenarios=[{"label": "gh", "annual_yield_kwh": 220400.0, "capex_total": 100000.0}],
+                tariff={"mode": "feed_in", "feed_in_tariff": 1.0}, financial=grid_hit_fin,
+                monte_carlo={
+                    "trials": 100, "seed": 7, "yield_std_pct": 0.0, "capex_std_pct": 0.0, "tariff_std_pct": 0.0,
+                    "opex_std_pct": 0.0, "degradation_std_pp": 0.0, "discount_rate_std_pp": 0.0, "hurdle_irr_pct": 10.0,
+                },
+            )["scenarios"][0]["monte_carlo"]
+            self.assertEqual(rs_grid_hit["metrics"]["irr_pct"]["valid_trials"], 0)
+            close_mc_fin = {
+                "project_life_years": 3, "discount_rate_pct": 5.0, "first_year_degradation_pct": 0.0,
+                "annual_degradation_pct": 0.0, "opex_escalation_pct": 0.0, "tariff_escalation_pct": 0.0,
+                "replacement_events": [{"year": 2, "cost": 758020.20}, {"year": 3, "cost": 192570.74}],
+            }
+            zero_var_mc = {
+                "trials": 100, "seed": 7, "yield_std_pct": 0.0, "capex_std_pct": 0.0, "tariff_std_pct": 0.0,
+                "opex_std_pct": 0.0, "degradation_std_pp": 0.0, "discount_rate_std_pp": 0.0, "hurdle_irr_pct": 20.0,
+            }
+            rs_close = evaluate_economics(
+                scenarios=[{"label": "c", "annual_yield_kwh": 350300.0, "capex_total": 100000.0}],
+                tariff={"mode": "feed_in", "feed_in_tariff": 1.0}, financial=close_mc_fin, monte_carlo=zero_var_mc,
+            )["scenarios"][0]["monte_carlo"]
+            self.assertEqual(rs_close["metrics"]["irr_pct"]["valid_trials"], 0)
+            self.assertEqual(rs_close["probabilities"]["irr_above_hurdle_pct"], 0.0)
+
+            # 4b) Base opex_pct_capex matches equivalent all-years opex_tiers under CAPEX variance
+            capex_var_mc = {
+                "trials": 300, "seed": 99, "yield_std_pct": 0.0, "capex_std_pct": 25.0, "tariff_std_pct": 0.0,
+                "opex_std_pct": 0.0, "degradation_std_pp": 0.0, "discount_rate_std_pp": 0.0,
+            }
+            fin_base_pct = {
+                "project_life_years": 20, "discount_rate_pct": 6.0, "first_year_degradation_pct": 0.0,
+                "annual_degradation_pct": 0.0, "opex_escalation_pct": 0.0, "opex_pct_capex": 10.0,
+            }
+            fin_tier_pct = {
+                **fin_base_pct, "opex_pct_capex": 0.0,
+                "opex_tiers": [{"start_year": 1, "end_year": 20, "opex_pct_capex": 10.0, "escalate": False, "label": "all"}],
+            }
+            mc_base = evaluate_economics(
+                scenarios=[{"label": "b", "annual_yield_kwh": 246148.0, "capex_total": 1_000_000.0}],
+                tariff={"mode": "feed_in", "feed_in_tariff": 1.0}, financial=fin_base_pct, monte_carlo=capex_var_mc,
+            )["scenarios"][0]["monte_carlo"]
+            mc_tier = evaluate_economics(
+                scenarios=[{"label": "t", "annual_yield_kwh": 246148.0, "capex_total": 1_000_000.0}],
+                tariff={"mode": "feed_in", "feed_in_tariff": 1.0}, financial=fin_tier_pct, monte_carlo=capex_var_mc,
+            )["scenarios"][0]["monte_carlo"]
+            self.assertAlmostEqual(mc_base["metrics"]["npv"]["p05"], mc_tier["metrics"]["npv"]["p05"], delta=1e-2)
+            self.assertAlmostEqual(mc_base["metrics"]["npv"]["p50"], mc_tier["metrics"]["npv"]["p50"], delta=1e-2)
+
+            # 4c) Exact IRR hurdle boundary parity ([-100000, 110000] -> exact 10.0% IRR vs hurdle 10.0%)
+            exact_fin = {
+                "project_life_years": 1, "discount_rate_pct": 5.0, "first_year_degradation_pct": 0.0,
+                "annual_degradation_pct": 0.0, "opex_escalation_pct": 0.0,
+            }
+            exact_mc = {**zero_var_mc, "hurdle_irr_pct": 10.0}
+            rs_ex = evaluate_economics(
+                scenarios=[{"label": "e", "annual_yield_kwh": 110000.0, "capex_total": 100000.0}],
+                tariff={"mode": "feed_in", "feed_in_tariff": 1.0}, financial=exact_fin, monte_carlo=exact_mc,
+            )["scenarios"][0]["monte_carlo"]
+            with patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
+                py_ex = evaluate_economics(
+                    scenarios=[{"label": "e", "annual_yield_kwh": 110000.0, "capex_total": 100000.0}],
+                    tariff={"mode": "feed_in", "feed_in_tariff": 1.0}, financial=exact_fin, monte_carlo=exact_mc,
+                )["scenarios"][0]["monte_carlo"]
+            self.assertEqual(rs_ex["probabilities"]["irr_above_hurdle_pct"], 100.0)
+            self.assertEqual(py_ex["probabilities"]["irr_above_hurdle_pct"], 100.0)
+
+            # 4d) Disjoint SplitMix64 streams (seed=0 & seed=42): 400 trials x 3 pairs = 1200 distinct pairs
+            for s_val in (0, 42):
+                seen_pairs = set()
+                for t_idx in range(400):
+                    st = (s_val + ((t_idx * 16) * 0x9E3779B97F4A7C15)) & 0xFFFFFFFFFFFFFFFF
+                    for _ in range(3):
+                        st, a, b = _normal_pair(st)
+                        seen_pairs.add((a, b))
+                self.assertEqual(len(seen_pairs), 1200)
+
+            # 4e) Strict key allowlist & aggregate Monte-Carlo trial cap
+            with self.assertRaises(ValueError):
+                validate_monte_carlo({"trialls": 5000})
+            with self.assertRaises(ValueError):
+                evaluate_economics(
+                    scenarios=[{"label": f"s{i}", "annual_yield_kwh": 100000.0, "capex_total": 100000.0} for i in range(3)],
+                    tariff={"mode": "feed_in", "feed_in_tariff": 0.5},
+                    financial=exact_fin,
+                    monte_carlo={"trials": 40000},
+                )
+
+            # 5) PVSYST_STATE_DIR keeps workspace clean & tombstones undeletable read-only legacy markers
+            ws = Path(tmp) / "ws"
+            (ws / "Projects").mkdir(parents=True)
+            ext_state = Path(tmp) / "ext_state"
+            with patch.dict(os.environ, {"PVSYST_STATE_DIR": str(ext_state)}):
+                mark_pending_synthetic_bootstrap(ws, "Demo.PRJ", site_name="City.SIT", bootstrap_met="Geneva_MN90_SYN.MET")
+                self.assertFalse((ws / "Projects" / ".mcp-synthetic-pending").exists())
+                rec = read_pending_synthetic_bootstrap(ws, "Demo.PRJ")
+                self.assertIsNotNone(rec)
+                self.assertEqual(rec["site"], "City.SIT")
+                clear_pending_synthetic_bootstrap(ws, "Demo.PRJ")
+                self.assertIsNone(read_pending_synthetic_bootstrap(ws, "Demo.PRJ"))
+
+                # Simulate an undeletable read-only legacy marker; clearing writes authoritative external tombstone.
+                leg_dir = ws / "Projects" / ".mcp-synthetic-pending"
+                leg_dir.mkdir(parents=True)
+                leg_file = leg_dir / "roproj.pending.json"
+                leg_file.write_text('{"project":"RoProj.PRJ","site":"Old.SIT","bootstrap_met":"Geneva_MN90_SYN.MET"}', encoding="utf-8")
+                self.assertIsNotNone(read_pending_synthetic_bootstrap(ws, "RoProj.PRJ"))
+                orig_unlink = Path.unlink
+                def _deny_legacy_unlink(self_path, *args, **kwargs):
+                    if self_path == leg_file:
+                        raise PermissionError("read-only legacy marker")
+                    return orig_unlink(self_path, *args, **kwargs)
+                with patch.object(Path, "unlink", _deny_legacy_unlink):
+                    clear_pending_synthetic_bootstrap(ws, "RoProj.PRJ")
+                self.assertIsNone(read_pending_synthetic_bootstrap(ws, "RoProj.PRJ"))
+
 
 if __name__ == "__main__":
     unittest.main()

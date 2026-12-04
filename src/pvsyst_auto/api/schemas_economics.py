@@ -74,6 +74,20 @@ class EconomicsSensitivityConfig(_StrictModel):
     enabled: StrictBool = True
     factors: list[Literal["tariff", "capex", "yield", "degradation"]] | None = None
     variation_pct: StrictNum = 15.0
+class EconomicsMonteCarloConfig(_StrictModel):
+    """Probabilistic multi-factor Monte-Carlo & Tornado financial risk analysis."""
+    enabled: StrictBool = True
+    trials: Annotated[StrictInt, Field(ge=100, le=50000)] = 2000
+    seed: Annotated[StrictInt, Field(ge=0, le=2147483647)] = 42
+    distribution: Literal["normal", "triangular"] = "normal"
+    yield_std_pct: Annotated[StrictNum, Field(ge=0.0, le=50.0)] = 5.0
+    capex_std_pct: Annotated[StrictNum, Field(ge=0.0, le=50.0)] = 8.0
+    tariff_std_pct: Annotated[StrictNum, Field(ge=0.0, le=50.0)] = 6.0
+    opex_std_pct: Annotated[StrictNum, Field(ge=0.0, le=50.0)] = 10.0
+    degradation_std_pp: Annotated[StrictNum, Field(ge=0.0, le=5.0)] = 0.15
+    discount_rate_std_pp: Annotated[StrictNum, Field(ge=0.0, le=10.0)] = 0.5
+    hurdle_irr_pct: Annotated[StrictNum, Field(ge=-50.0, le=100.0)] | None = None
+    min_dscr_threshold: Annotated[StrictNum, Field(ge=0.5, le=5.0)] = 1.2
 class EconomicsTariffConfig(_StrictModel):
     mode: Literal["feed_in", "self_consumption_flat", "tou"] = "feed_in"
     feed_in_tariff: StrictNum = 0.0

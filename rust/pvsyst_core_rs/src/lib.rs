@@ -2,6 +2,7 @@
 
 mod bess;
 mod csv_parser;
+mod economics;
 mod terrain;
 
 use pyo3::prelude::*;
@@ -13,6 +14,8 @@ fn _core_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(bess::dispatch_tou_peak_shaving_rs, m)?)?;
     m.add_function(wrap_pyfunction!(bess::dispatch_candidate_fast_rs, m)?)?;
     m.add_function(wrap_pyfunction!(bess::sweep_bess_batch_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(economics::settle_columnar_single_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(economics::run_monte_carlo_economics_rs, m)?)?;
     m.add_function(wrap_pyfunction!(terrain::triangulate_2d_rs, m)?)?;
     m.add_function(wrap_pyfunction!(terrain::cluster_pvc_orientations_rs, m)?)?;
     m.add_class::<terrain::TerrainGridIndex>()?;

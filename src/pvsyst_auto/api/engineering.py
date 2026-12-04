@@ -16,6 +16,7 @@ from pvsyst_auto.api.schemas import (
     AgeingLossSpec,
     BifacialUpdates,
     EconomicsFinancialConfig,
+    EconomicsMonteCarloConfig,
     EconomicsScenarioInput,
     EconomicsSensitivityConfig,
     EconomicsTariffConfig,
@@ -300,6 +301,7 @@ def pvsyst_evaluate_economics(
     financial: EconomicsFinancialConfig | None = None,
     tariff: EconomicsTariffConfig | None = None,
     sensitivity: EconomicsSensitivityConfig | None = None,
+    monte_carlo: EconomicsMonteCarloConfig | None = None,
     p50_p90: P50P90Spec | None = None,
     rank_by: Literal[
         "npv", "irr", "equity_irr", "lcoe", "simple_payback_years",
@@ -307,11 +309,11 @@ def pvsyst_evaluate_economics(
     ] = "npv",
     include_cashflow_schedule: StrictBool = True,
 ) -> dict:
-    """Pure-Python PV and PV+BESS financial evaluator: streams single or weighted multi-CSV
-    hourly/sub-hourly SFI CSVs (or UserBatch summary CSVs) under fixed, TOU, or two-part
-    demand-charge tariffs to compute LCOE, NPV, pre/post-tax project IRR, levered Equity IRR
-    and DSCR (via optional composable VAT, CIT, loan financing, and staged OPEX tiers),
-    payback, sensitivity sweeps, and scenario rankings."""
+    """PV and PV+BESS financial evaluator: streams single or weighted multi-CSV hourly/sub-hourly
+    SFI CSVs (or UserBatch summary CSVs) under fixed, TOU, or two-part demand-charge tariffs to
+    compute LCOE, NPV, pre/post-tax project IRR, levered Equity IRR and DSCR (via optional VAT,
+    CIT, loan financing, and staged OPEX tiers), payback, sensitivity sweeps, optional Rust-accelerated
+    Monte-Carlo & Tornado risk distributions, and scenario rankings."""
     from pvsyst_auto.engineering.economics import evaluate_economics
 
     return evaluate_economics(
@@ -322,6 +324,7 @@ def pvsyst_evaluate_economics(
         financial=financial.model_dump(exclude_none=True) if financial is not None else None,
         tariff=tariff.model_dump(exclude_none=True) if tariff is not None else None,
         sensitivity=sensitivity.model_dump(exclude_none=True) if sensitivity is not None else None,
+        monte_carlo=monte_carlo.model_dump(exclude_none=True) if monte_carlo is not None else None,
         p50_p90=p50_p90.model_dump(exclude_none=True) if p50_p90 is not None else None,
         rank_by=rank_by,
         include_cashflow_schedule=include_cashflow_schedule,

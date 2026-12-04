@@ -43,6 +43,33 @@ def compute_irr_roots(cashflows: list[float]) -> list[float]:
             total += cf / (base ** t)
         return total
 
+    def _npv_and_deriv(rate: float) -> tuple[float, float]:
+        base = 1.0 + rate
+        if base <= 0.0:
+            return math.nan, math.nan
+        inv = 1.0 / base
+        pow_inv = 1.0
+        total = 0.0
+        deriv = 0.0
+        for t, cf in enumerate(scaled):
+            total += cf * pow_inv
+            if t > 0:
+                deriv -= t * cf * pow_inv * inv
+            pow_inv *= inv
+        return total, deriv
+
+    def _bisect_root(lo: float, hi: float, f_lo: float) -> float:
+        for _ in range(100):
+            mid = 0.5 * (lo + hi)
+            f_mid = _npv(mid)
+            if not math.isfinite(f_mid) or abs(f_mid) <= zero_tol or abs(hi - lo) < 1e-11:
+                return mid
+            if (f_lo > 0.0 and f_mid > 0.0) or (f_lo < 0.0 and f_mid < 0.0):
+                lo, f_lo = mid, f_mid
+            else:
+                hi = mid
+        return 0.5 * (lo + hi)
+
     roots: list[float] = []
 
     def _record(r: float) -> None:
@@ -54,31 +81,49 @@ def compute_irr_roots(cashflows: list[float]) -> list[float]:
         roots.append(r)
 
     prev_r = _IRR_GRID[0]
-    prev_v = _npv(prev_r)
+    prev_v, prev_d = _npv_and_deriv(prev_r)
     if math.isfinite(prev_v) and abs(prev_v) <= zero_tol:
         _record(prev_r)
 
     for r in _IRR_GRID[1:]:
-        v = _npv(r)
+        v, d = _npv_and_deriv(r)
         if not math.isfinite(v):
-            prev_r, prev_v = r, v
+            prev_r, prev_v, prev_d = r, v, d
             continue
         if abs(v) <= zero_tol:
             _record(r)
         elif math.isfinite(prev_v) and abs(prev_v) > zero_tol and ((prev_v > 0.0 and v < 0.0) or (prev_v < 0.0 and v > 0.0)):
-            lo, hi, f_lo = prev_r, r, prev_v
-            for _ in range(100):
-                mid = 0.5 * (lo + hi)
-                f_mid = _npv(mid)
-                if not math.isfinite(f_mid) or abs(f_mid) <= zero_tol or abs(hi - lo) < 1e-11:
-                    lo = hi = mid
+            _record(_bisect_root(prev_r, r, prev_v))
+        if (
+            math.isfinite(prev_v)
+            and math.isfinite(prev_d)
+            and math.isfinite(d)
+            and ((prev_d > 0.0 and d < 0.0) or (prev_d < 0.0 and d > 0.0))
+        ):
+            # Rolle's theorem: derivative sign change inside [prev_r, r] may hide close roots
+            # (including when an endpoint is itself a root).
+            d_lo, d_hi, fd_lo = prev_r, r, prev_d
+            for _ in range(80):
+                mid = 0.5 * (d_lo + d_hi)
+                _, fd_mid = _npv_and_deriv(mid)
+                if not math.isfinite(fd_mid) or abs(fd_mid) <= 1e-13 or abs(d_hi - d_lo) < 1e-11:
+                    d_lo = d_hi = mid
                     break
-                if (f_lo > 0.0 and f_mid > 0.0) or (f_lo < 0.0 and f_mid < 0.0):
-                    lo, f_lo = mid, f_mid
+                if (fd_lo > 0.0 and fd_mid > 0.0) or (fd_lo < 0.0 and fd_mid < 0.0):
+                    d_lo, fd_lo = mid, fd_mid
                 else:
-                    hi = mid
-            _record(0.5 * (lo + hi))
-        prev_r, prev_v = r, v
+                    d_hi = mid
+            r_ext = 0.5 * (d_lo + d_hi)
+            v_ext = _npv(r_ext)
+            if math.isfinite(v_ext):
+                if abs(v_ext) <= zero_tol:
+                    _record(r_ext)
+                else:
+                    if abs(prev_v) > zero_tol and ((prev_v > 0.0 and v_ext < 0.0) or (prev_v < 0.0 and v_ext > 0.0)):
+                        _record(_bisect_root(prev_r, r_ext, prev_v))
+                    if abs(v) > zero_tol and ((v_ext > 0.0 and v < 0.0) or (v_ext < 0.0 and v > 0.0)):
+                        _record(_bisect_root(r_ext, r, v_ext))
+        prev_r, prev_v, prev_d = r, v, d
 
     roots.sort()
     return roots

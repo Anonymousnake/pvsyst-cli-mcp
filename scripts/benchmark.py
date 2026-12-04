@@ -277,6 +277,36 @@ def _bench_economics_and_bess(hourly_csv: Path, qtr_csv: Path) -> dict[str, Any]
     t2 = time.perf_counter()
     assert res_econ_cold["scenarios"][0]["financials"]["npv"] == res_econ_warm["scenarios"][0]["financials"]["npv"]
 
+    _csv_cache.clear_csv_cache()
+    evaluate_economics(
+        scenarios=[{"label": "qtr_warm", "csv_path": str(qtr_csv), "installed_dc_kw": 500.0}],
+        tariff=tariff,
+        financial=financial,
+    )
+    t_q0 = time.perf_counter()
+    evaluate_economics(
+        scenarios=[{"label": "qtr_warm", "csv_path": str(qtr_csv), "installed_dc_kw": 500.0}],
+        tariff=tariff,
+        financial=financial,
+    )
+    t_q1 = time.perf_counter()
+
+    bankable_fin = {
+        **financial,
+        "vat": {"rate_pct": 13.0, "tariff_includes_vat": True, "deductible_capex_share": 0.85, "surtax_pct": 12.0},
+        "cit": {"rate_pct": 25.0, "exempt_years": 3, "half_rate_years": 3, "depreciation_years": 20},
+        "financing": {"equity_ratio_pct": 30.0, "loan_tenor_years": 12, "loan_interest_rate_pct": 4.5, "repayment_method": "equal_payment"},
+    }
+    t_mc0 = time.perf_counter()
+    res_mc = evaluate_economics(
+        scenarios=[{"label": "mc_5000", "annual_yield_kwh": 750_000.0, "installed_dc_kw": 500.0}],
+        tariff={"mode": "feed_in", "feed_in_tariff": 0.45},
+        financial=bankable_fin,
+        monte_carlo={"trials": 5000, "seed": 42, "hurdle_irr_pct": 8.0},
+    )
+    t_mc1 = time.perf_counter()
+    mc_block = res_mc["scenarios"][0]["monte_carlo"]
+
     bess_grid = [0.0, 200.0, 400.0, 600.0, 800.0, 1000.0]
     pcs_grid = [100.0, 200.0, 400.0]
     strats = ["tou_arbitrage", "tou_peak_shaving"]
@@ -310,6 +340,10 @@ def _bench_economics_and_bess(hourly_csv: Path, qtr_csv: Path) -> dict[str, Any]
     return {
         "economics_8760_cold_ms": round((t1 - t0) * 1000, 2),
         "economics_8760_warm_ms": round((t2 - t1) * 1000, 2),
+        "economics_35040_warm_ms": round((t_q1 - t_q0) * 1000, 2),
+        "monte_carlo_5000_ms": round((t_mc1 - t_mc0) * 1000, 2),
+        "monte_carlo_backend": mc_block["backend"],
+        "monte_carlo_npv_p50": mc_block["metrics"]["npv"]["p50"],
         "bess_sweep_8760_ms": round((t4 - t3) * 1000, 2),
         "bess_sweep_8760_candidates": res_8760["evaluated_count"],
         "bess_sweep_8760_best_npv": res_8760["best"]["npv"],
@@ -402,10 +436,13 @@ def _print_report(results: dict[str, Any], baseline: dict[str, Any] | None = Non
         ]:
             print(f"  {k:28s}: {_fmt(sec, k, u)}")
 
-    print("[3] Economics & Stage-1 BESS Sweep")
+    print("[3] Economics, Monte-Carlo & Stage-1 BESS Sweep")
     for k, u in [
         ("economics_8760_cold_ms", " ms"),
         ("economics_8760_warm_ms", " ms"),
+        ("economics_35040_warm_ms", " ms"),
+        ("monte_carlo_5000_ms", " ms"),
+        ("monte_carlo_backend", ""),
         ("bess_sweep_8760_ms", " ms"),
         ("bess_sweep_35040_ms", " ms"),
         ("bess_sweep_8760_best_npv", ""),

@@ -215,5 +215,19 @@
     "category": "report",
     "prompt": "Generate a bilingual interactive HTML report along with a 5-sheet live-formula .xlsx financial workbook (Assumptions, Cashflow, Sensitivity)",
     "expected_tool": "pvsyst_generate_report"
+  },
+  {
+    "id": "zh_monte_carlo_economics",
+    "lang": "zh",
+    "category": "economics",
+    "prompt": "基于已有 8760 小时仿真 CSV 和分时电价，计算含增值税、所得税三免三减半和贷款融资的 NPV、IRR、DSCR，并执行 5000 次蒙特卡洛风险分布与龙卷风敏感性评估",
+    "expected_tool": "pvsyst_evaluate_economics"
+  },
+  {
+    "id": "en_monte_carlo_economics",
+    "lang": "en",
+    "category": "economics",
+    "prompt": "Evaluate TOU tariff economics with VAT, CIT, loan DSCR, and run a 5000-trial Monte-Carlo & Tornado risk simulation on NPV and IRR",
+    "expected_tool": "pvsyst_evaluate_economics"
   }
 ]

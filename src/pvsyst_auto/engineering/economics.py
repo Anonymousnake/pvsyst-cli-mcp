@@ -15,6 +15,7 @@ from pvsyst_auto.engineering._economics_helpers import (
     compute_sensitivity as _compute_sensitivity_helper, format_multi_root_warning, resolve_irr,
     resolve_year_opex as _resolve_year_opex, summarize_economics_status,
 )
+from pvsyst_auto.engineering._monte_carlo import MAX_AGGREGATE_MONTE_CARLO_TRIALS, compute_monte_carlo, validate_monte_carlo
 from pvsyst_auto.engineering._settlement_fast import compile_tou_rate_table, settle_columnar_year1
 from pvsyst_auto.native.cli import parse_batch_results
 from pvsyst_auto.project.paths import safe_filename, workspace_file
@@ -682,12 +683,13 @@ def _compute_sensitivity(**kwargs) -> dict:
     return _compute_sensitivity_helper(**kwargs, compute_cashflow_fn=_compute_cashflow_metrics)
 def evaluate_economics(*, workspace: Path | None = None, scenarios: list[dict] | None = None,
     batch_summary_csv: str | None = None, ageing_batch_csv: str | None = None, financial: dict | None = None,
-    tariff: dict | None = None, sensitivity: dict | None = None, p50_p90: dict | None = None,
-    uncertainty: dict | None = None, rank_by: str = "npv", include_cashflow_schedule: bool = True) -> dict:
-    """Evaluate single or multi-scenario PV/PV+BESS financial KPIs, TOU/demand settlement, sensitivity, and rankings."""
+    tariff: dict | None = None, sensitivity: dict | None = None, monte_carlo: dict | None = None,
+    p50_p90: dict | None = None, uncertainty: dict | None = None, rank_by: str = "npv",
+    include_cashflow_schedule: bool = True) -> dict:
+    """Evaluate single or multi-scenario PV/PV+BESS financial KPIs, TOU/demand settlement, sensitivity, Monte-Carlo, and rankings."""
     if rank_by not in _VALID_RANK_KEYS: raise ValueError(f"rank_by must be one of: {', '.join(_VALID_RANK_KEYS)}")
     if type(include_cashflow_schedule) is not bool: raise ValueError("include_cashflow_schedule must be a strict boolean")
-    fin_cfg, tar_cfg, sens_cfg = _validate_financial(financial), _validate_tariff(tariff), _validate_sensitivity(sensitivity)
+    fin_cfg, tar_cfg, sens_cfg, mc_cfg = _validate_financial(financial), _validate_tariff(tariff), _validate_sensitivity(sensitivity), validate_monte_carlo(monte_carlo)
     top_p50_explicit = p50_p90 is not None or uncertainty is not None
     top_p50 = resolve_p50_p90_config(p50_p90, uncertainty)
     top_anchors: dict[int, float] | None = None
@@ -719,6 +721,8 @@ def evaluate_economics(*, workspace: Path | None = None, scenarios: list[dict] |
         resolved_scenarios.append({"label": Path(ageing_batch_csv).stem, "yearly_energy_kwh": top_anchors})
     if not resolved_scenarios: raise ValueError("Provide at least one scenario in scenarios, batch_summary_csv, or ageing_batch_csv")
     if len(resolved_scenarios) > 100: raise ValueError("At most 100 scenarios can be evaluated in one call")
+    if mc_cfg is not None and len(resolved_scenarios) * mc_cfg["trials"] > MAX_AGGREGATE_MONTE_CARLO_TRIALS:
+        raise ValueError(f"Aggregate Monte-Carlo trials ({len(resolved_scenarios)} x {mc_cfg['trials']}) exceed limit {MAX_AGGREGATE_MONTE_CARLO_TRIALS}")
     any_has_battery = any(isinstance(item, dict) and isinstance(item.get("battery_kwh"), (int, float))
         and not isinstance(item.get("battery_kwh"), bool) and float(item["battery_kwh"]) > 0.0 for item in resolved_scenarios)
     results: list[dict] = []
@@ -729,13 +733,15 @@ def evaluate_economics(*, workspace: Path | None = None, scenarios: list[dict] |
         bat_kwh = _finite(sc["battery_kwh"], f"scenarios[{index}].battery_kwh", minimum=0.0) if sc.get("battery_kwh") is not None else 0.0
         capex = (_finite(sc["capex_total"], f"scenarios[{index}].capex_total", minimum=0.0) if sc.get("capex_total") is not None else
             _resolve_system_capex(fin_cfg, dc_kw=dc_kw, battery_kwh=bat_kwh, context=f"scenarios[{index}] ({label})"))
-        if sc.get("annual_opex") is not None: opex = _finite(sc["annual_opex"], f"scenarios[{index}].annual_opex", minimum=0.0)
+        if sc.get("annual_opex") is not None:
+            opex_fixed, opex_pct_capex = _finite(sc["annual_opex"], f"scenarios[{index}].annual_opex", minimum=0.0), 0.0
+            opex = opex_fixed
         else:
-            opex = capex * (fin_cfg["opex_pct_capex"] / 100.0)
+            opex_pct_capex, opex_fixed = fin_cfg["opex_pct_capex"], 0.0
             if fin_cfg["opex_per_kw_year"] > 0:
-                if dc_kw is None:
-                    raise ValueError(f"scenarios[{index}] ({label}): installed_dc_kw is required when financial.opex_per_kw_year > 0")
-                opex += dc_kw * fin_cfg["opex_per_kw_year"]
+                if dc_kw is None: raise ValueError(f"scenarios[{index}] ({label}): installed_dc_kw is required when financial.opex_per_kw_year > 0")
+                opex_fixed = dc_kw * fin_cfg["opex_per_kw_year"]
+            opex = capex * (opex_pct_capex / 100.0) + opex_fixed
         sc_replacements = list(fin_cfg["replacement_events"])
         bat_rep_ev = _battery_replacement_event(fin_cfg, battery_kwh=bat_kwh,
             is_pv_only=(bat_kwh == 0.0) and (sc.get("battery_kwh") is not None or any_has_battery),
@@ -806,26 +812,23 @@ def evaluate_economics(*, workspace: Path | None = None, scenarios: list[dict] |
                 year1_energy_benefit=y1_benefit - y1_demand_savings, year1_demand_savings=y1_demand_savings,
                 capex_total=capex, base_annual_opex=opex, replacement_events=sc_replacements, financial=fin_cfg, dc_kw=dc_kw,
                 yearly_deg_factors=sc_deg_factors) if sens_cfg is not None else None
-            sc_p50 = (
-                resolve_p50_p90_config(sc.get("p50_p90"), sc.get("uncertainty"))
-                if (sc.get("p50_p90") is not None or sc.get("uncertainty") is not None)
-                else (top_p50 if top_p50_explicit else fin_cfg["p50_p90"])
-            )
-            p50_res = compute_probabilistic_economics(
-                year1_energy_kwh=y1_energy, p50_spec=sc_p50, base_metrics=metrics, installed_dc_kw=dc_kw, financial=fin_cfg,
-                run_cashflow_for_scale=lambda s: _compute_cashflow_metrics(
-                    year1_energy_kwh=y1_energy * s, year1_gross_benefit=(y1_benefit - y1_demand_savings) * s + y1_demand_savings,
-                    year1_demand_savings=y1_demand_savings, capex_total=capex, base_annual_opex=opex,
-                    replacement_events=sc_replacements, financial=fin_cfg, dc_kw=dc_kw, yearly_deg_factors=sc_deg_factors),
-            ) if sc_p50 is not None else None
+            mc_result = compute_monte_carlo(mc_cfg=mc_cfg, year1_energy_kwh=y1_energy, year1_energy_benefit=y1_benefit - y1_demand_savings,
+                year1_demand_savings=y1_demand_savings, capex_total=capex, base_fixed_opex=opex_fixed, base_opex_pct_capex=opex_pct_capex,
+                replacement_events=sc_replacements, financial=fin_cfg, dc_kw=dc_kw, yearly_deg_factors=sc_deg_factors) if mc_cfg is not None else None
+            sc_p50 = (resolve_p50_p90_config(sc.get("p50_p90"), sc.get("uncertainty"))
+                if (sc.get("p50_p90") is not None or sc.get("uncertainty") is not None) else (top_p50 if top_p50_explicit else fin_cfg["p50_p90"]))
+            p50_res = compute_probabilistic_economics(year1_energy_kwh=y1_energy, p50_spec=sc_p50, base_metrics=metrics, installed_dc_kw=dc_kw, financial=fin_cfg,
+                run_cashflow_for_scale=lambda s: _compute_cashflow_metrics(year1_energy_kwh=y1_energy * s,
+                    year1_gross_benefit=(y1_benefit - y1_demand_savings) * s + y1_demand_savings, year1_demand_savings=y1_demand_savings,
+                    capex_total=capex, base_annual_opex=opex, replacement_events=sc_replacements, financial=fin_cfg, dc_kw=dc_kw,
+                    yearly_deg_factors=sc_deg_factors)) if sc_p50 is not None else None
             if not include_cashflow_schedule: metrics.pop("cashflow_schedule", None)
         else:
-            metrics = build_withheld_financials(
-                currency=fin_cfg["currency"], capex_total=capex, base_annual_opex=opex,
+            metrics = build_withheld_financials(currency=fin_cfg["currency"], capex_total=capex, base_annual_opex=opex,
                 year1_energy_benefit=y1_benefit - y1_demand_savings, year1_demand_savings=y1_demand_savings,
                 first_year_degradation_pct=fin_cfg["first_year_degradation_pct"], reason=withhold_reason or eval_scope,
                 include_cashflow_schedule=include_cashflow_schedule)
-            sens_result = p50_res = None
+            sens_result = p50_res = mc_result = None
         entry: dict[str, Any] = {"label": label, "evaluation_scope": eval_scope, "installed_dc_kw": dc_kw,
             "battery_kwh": bat_kwh if bat_kwh else None,
             "specific_yield_kwh_per_kwp": round(y1_energy / dc_kw, 2) if (eval_scope == "annual_projection" and dc_kw and dc_kw > 0) else None,
@@ -835,6 +838,7 @@ def evaluate_economics(*, workspace: Path | None = None, scenarios: list[dict] |
             entry["degradation_source"] = "ageing_curve"
             entry["ageing_anchors_kwh"] = {str(y): round(v, 2) for y, v in sorted(sc_anchors.items())}
         if sens_result is not None: entry["sensitivity"] = sens_result
+        if mc_result is not None: entry["monte_carlo"] = mc_result
         if sc.get("batch_parameters"): entry["batch_parameters"] = sc["batch_parameters"]
         if settlement is not None:
             esum = settlement["energy_summary"]

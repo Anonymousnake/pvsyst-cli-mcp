@@ -6,6 +6,8 @@ from datetime import datetime, timedelta
 import math
 from typing import Any
 
+from pvsyst_auto._accel import get_rust_core
+
 _EPOCH_ORDINAL = 719163  # datetime(1970, 1, 1).toordinal()
 
 
@@ -220,6 +222,149 @@ def settle_columnar_year1(
     # Single-reader fast specialization (handles 98% of calls without inner list loop).
     if n_readers == 1:
         pr = per_reader[0]
+        rust_mod = get_rust_core()
+        if rust_mod is not None and hasattr(rust_mod, "settle_columnar_single_rs"):
+            period_key_to_id: dict[tuple[str, float, float], int] = {}
+            period_meta: list[tuple[str, float, float]] = []
+            rate_period_ids: list[int] = []
+            for p_name, imp_r, exp_r in rate_table:
+                key = (p_name, imp_r, exp_r)
+                pid = period_key_to_id.get(key)
+                if pid is None:
+                    pid = len(period_meta)
+                    period_key_to_id[key] = pid
+                    period_meta.append(key)
+                rate_period_ids.append(pid)
+
+            def _to_f64_bytes(arr_obj: Any) -> bytes | None:
+                if arr_obj is None:
+                    return None
+                return arr_obj.tobytes() if hasattr(arr_obj, "tobytes") else memoryview(arr_obj).tobytes()
+
+            rs_out = rust_mod.settle_columnar_single_rs(
+                n_rows,
+                start_sec0,
+                step_sec0,
+                dt_hours,
+                float(pr["w"]),
+                float(tar_sc_ratio),
+                rate_period_ids,
+                [m_rec[1] for m_rec in period_meta],
+                [m_rec[2] for m_rec in period_meta],
+                _to_f64_bytes(pr["exp_arr"]),
+                float(pr["exp_scale"]),
+                bool(pr["same_exp_egrid"]),
+                _to_f64_bytes(pr["imp_arr"]),
+                float(pr["imp_scale"]),
+                _to_f64_bytes(pr["egrid_arr"]),
+                float(pr["egrid_scale"]),
+                _to_f64_bytes(pr["user_arr"]),
+                float(pr["user_scale"]),
+                _to_f64_bytes(pr["solar_arr"]),
+                float(pr["solar_scale"]) if pr["solar_scale"] is not None else None,
+                _to_f64_bytes(pr["bch_arr"]),
+                float(pr["bch_scale"]),
+                _to_f64_bytes(pr["bdis_arr"]),
+                float(pr["bdis_scale"]),
+                bool(pr["has_storage"]),
+            )
+            if rs_out is not None:
+                tou_dict_rs: dict[str, dict[str, float]] = {}
+                for pid, acc in rs_out["period_rows"]:
+                    p_name, imp_r, exp_r = period_meta[pid]
+                    existing = tou_dict_rs.get(p_name)
+                    if existing is None:
+                        tou_dict_rs[p_name] = {
+                            "import_rate": imp_r,
+                            "export_rate": exp_r,
+                            "hours": acc[0],
+                            "export_kwh": acc[1],
+                            "import_kwh": acc[2],
+                            "self_consumed_kwh": acc[3],
+                            "battery_charge_kwh": acc[4],
+                            "battery_discharge_kwh": acc[5],
+                            "export_revenue": acc[6],
+                            "avoided_import_savings": acc[7],
+                        }
+                    else:
+                        existing["hours"] += acc[0]
+                        existing["export_kwh"] += acc[1]
+                        existing["import_kwh"] += acc[2]
+                        existing["self_consumed_kwh"] += acc[3]
+                        existing["battery_charge_kwh"] += acc[4]
+                        existing["battery_discharge_kwh"] += acc[5]
+                        existing["export_revenue"] += acc[6]
+                        existing["avoided_import_savings"] += acc[7]
+
+                miss_c = rs_out["missing_counts"]
+                miss_dict: dict[str, int] = {}
+                for col_label, cnt in (
+                    (pr["export_col"], miss_c[0]),
+                    ("EFrGrid", miss_c[1]),
+                    ("E_Grid", miss_c[2]),
+                    ("E_User", miss_c[3]),
+                    ("E_Solar", miss_c[4]),
+                    ("EBatCh", miss_c[5]),
+                    ("EBatDis", miss_c[6]),
+                ):
+                    if cnt > 0:
+                        miss_dict[col_label] = int(cnt)
+
+                tots = rs_out["totals"]
+                return {
+                    "monthly": {
+                        m: {
+                            "e_grid": rs_out["m_e_grid"][m],
+                            "e_user": rs_out["m_e_user"][m],
+                            "e_from_grid": rs_out["m_e_from_grid"][m],
+                            "e_bat_ch": rs_out["m_e_bat_ch"][m],
+                            "e_bat_dis": rs_out["m_e_bat_dis"][m],
+                            "export_rev": rs_out["m_export_rev"][m],
+                            "baseline_bill": rs_out["m_baseline_bill"][m],
+                            "import_cost": rs_out["m_import_cost"][m],
+                            "self_cons": rs_out["m_self_cons"][m],
+                            "baseline_peak_kw": rs_out["m_base_peak"][m],
+                            "actual_peak_kw": rs_out["m_act_peak"][m],
+                        }
+                        for m in range(1, 13)
+                    },
+                    "hourly_prof": {
+                        h: {
+                            "count": int(rs_out["h_count"][h]),
+                            "e_grid": rs_out["h_e_grid"][h],
+                            "e_user": rs_out["h_e_user"][h],
+                            "e_from_grid": rs_out["h_e_from_grid"][h],
+                            "e_bat_ch": rs_out["h_e_bat_ch"][h],
+                            "e_bat_dis": rs_out["h_e_bat_dis"][h],
+                            "import_rate_sum": rs_out["h_imp_rate_sum"][h],
+                            "export_rate_sum": rs_out["h_exp_rate_sum"][h],
+                        }
+                        for h in range(24)
+                    },
+                    "tou_breakdown": tou_dict_rs,
+                    "totals": {
+                        "pv_export_kwh": tots[0],
+                        "gross_export_kwh": tots[1],
+                        "net_grid_energy_kwh": tots[2],
+                        "night_auxiliary_import_kwh": tots[3],
+                        "grid_import_kwh": tots[4],
+                        "load_kwh": tots[5],
+                        "self_consumed_kwh": tots[6],
+                        "battery_charge_kwh": tots[7],
+                        "battery_discharge_kwh": tots[8],
+                        "export_revenue": tots[9],
+                        "baseline_grid_bill": tots[10],
+                        "actual_grid_bill": tots[11],
+                        "avoided_import_savings": tots[12],
+                    },
+                    "has_load": has_load_any,
+                    "has_storage": has_storage_any,
+                    "any_uninferable_load": bool(rs_out["any_uninferable_load"]),
+                    "month_uninferable": {m: bool(rs_out["m_uninferable"][m]) for m in range(1, 13)},
+                    "month_verified_load": {m: bool(rs_out["m_verified_load"][m]) for m in range(1, 13)},
+                    "missing_data_cells": miss_dict,
+                }
+
         w = pr["w"]
         export_col = pr["export_col"]
         same_exp_egrid = pr["same_exp_egrid"]

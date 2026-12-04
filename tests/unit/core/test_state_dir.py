@@ -92,6 +92,15 @@ class StateDirIsolationTests(unittest.TestCase):
                 v1._backup(ws1 / "Projects" / "StateProj.VC0", synth["vc0_text"].encode("utf-8"))
                 self.assertEqual(len(list((sdir1 / "variant-backups").glob("*.bak"))), 1)
 
+                # 4b. Pending synthetic bootstrap markers also redirect outside workspace.
+                paths.mark_pending_synthetic_bootstrap(
+                    ws1, "StateProj.PRJ", site_name="City.SIT", bootstrap_met="Geneva_MN90_SYN.MET"
+                )
+                self.assertTrue((sdir1 / "synthetic-pending" / "stateproj.pending.json").is_file())
+                self.assertEqual(paths.read_pending_synthetic_bootstrap(ws1, "StateProj.PRJ")["site"], "City.SIT")
+                paths.clear_pending_synthetic_bootstrap(ws1, "StateProj.PRJ")
+                self.assertIsNone(paths.read_pending_synthetic_bootstrap(ws1, "StateProj.PRJ"))
+
                 # 5. Zero hidden .mcp-* artifacts inside ws1 or ws2.
                 self.assertEqual(list(ws1.rglob(".mcp-*")), [])
                 self.assertEqual(list(ws2.rglob(".mcp-*")), [])
