@@ -395,7 +395,7 @@ def generate_report(
     layout_preview: dict[StrictStr, Any] | None = None, include_3d_layout: bool = False,
     language: str = "zh", plotlyjs: str = "cdn", thresholds: dict[str, float] | None = None,
     rank_by: str = "npv", overwrite: bool = False, dry_run: bool = False,
-    excel_output_name: str | None = None,
+    excel_output_name: str | None = None, interactive_3d_name: str | None = None,
     provenance: dict[str, Any] | None = None,
     verification_gate: dict[str, Any] | None = None,
     closed_loop_verification: dict[str, Any] | None = None,
@@ -414,18 +414,15 @@ def generate_report(
     if layout_preview is not None and not isinstance(layout_preview, dict):
         raise ValueError("layout_preview must be an object")
 
-    safe_out = safe_filename(output_name, ".html")
-    out_path = workspace_file(workspace, "Results", safe_out, ".html") if workspace is not None else Path(output_name)
-    if out_path.exists() and not overwrite:
-        raise FileExistsError(f"Report already exists: {out_path.name}; choose a new output_name or set overwrite=true")
+    out_path = workspace_file(workspace, "Results", safe_filename(output_name, ".html"), ".html") if workspace is not None else Path(output_name)
+    if out_path.exists() and not overwrite: raise FileExistsError(f"Report already exists: {out_path.name}; choose a new output_name or set overwrite=true")
     excel_path: Path | None = None
     if excel_output_name is not None:
-        if not isinstance(excel_output_name, str) or not excel_output_name.strip():
-            raise ValueError("excel_output_name must be a non-empty string when provided")
-        safe_excel = safe_filename(excel_output_name, ".xlsx")
-        excel_path = workspace_file(workspace, "Results", safe_excel, ".xlsx") if workspace is not None else Path(excel_output_name)
-        if excel_path.exists() and not overwrite:
-            raise FileExistsError(f"Excel report already exists: {excel_path.name}; choose a new excel_output_name or set overwrite=true")
+        if not isinstance(excel_output_name, str) or not excel_output_name.strip(): raise ValueError("excel_output_name must be a non-empty string when provided")
+        excel_path = workspace_file(workspace, "Results", safe_filename(excel_output_name, ".xlsx"), ".xlsx") if workspace is not None else Path(excel_output_name)
+        if excel_path.exists() and not overwrite: raise FileExistsError(f"Excel report already exists: {excel_path.name}; choose a new excel_output_name or set overwrite=true")
+    from pvsyst_auto.workflows.preview_html import resolve_report_preview_path
+    preview_3d_path = resolve_report_preview_path(interactive_3d_name=interactive_3d_name, workspace=workspace, report_path=out_path, excel_path=excel_path, overwrite=overwrite)
 
     import plotly.graph_objects as go
     from plotly.subplots import make_subplots
@@ -487,9 +484,9 @@ def generate_report(
         if sc.get("include_3d_layout") is not None and type(sc["include_3d_layout"]) is not bool:
             raise ValueError(f"scenarios[{idx_s}] ({label}): include_3d_layout must be a strict boolean")
         parsed_scenarios.append({
-            "label": label, "csv_name": csv_label, "project": proj, "variant": var, "capex_total": sc.get("capex_total"),
-            "installed_dc_kw": sc.get("installed_dc_kw"), "battery_kwh": sc.get("battery_kwh"),
-            "layout_preview": sc.get("layout_preview"), "include_3d_layout": bool(sc.get("include_3d_layout", False)),
+            "label": label, "csv_name": csv_label, "csv_paths": csv_paths if csv_names else [csv_path], "csv_weights": weights if csv_names else None,
+            "project": proj, "variant": var, "capex_total": sc.get("capex_total"), "installed_dc_kw": sc.get("installed_dc_kw"),
+            "battery_kwh": sc.get("battery_kwh"), "layout_preview": sc.get("layout_preview"), "include_3d_layout": bool(sc.get("include_3d_layout", False)),
             "stats": csv_stats, "diagnostics": diag, "strict_diagnostics": strict_diag if not csv_names else diag,
         })
         for k in ("installed_dc_kw", "battery_kwh", "capex_total", "annual_opex", "replacement_events", "uncertainty"):
@@ -551,7 +548,7 @@ def generate_report(
     resolved_layout, eff_include_3d, layout_suffix = resolve_report_layout(
         primary_scenario=primary, all_scenarios=parsed_scenarios,
         top_layout_preview=layout_preview, top_include_3d=include_3d_layout,
-        store=store, workspace=workspace,
+        store=store, workspace=workspace, dry_run=dry_run,
     )
     fig_layout_2d, fig_layout_3d = build_layout_figures(
         resolved_layout, language=language, include_3d=eff_include_3d, palette=palette,
@@ -877,10 +874,14 @@ def generate_report(
   {gate_html}{ab_html}<div class="kpi-grid">{kpi_html}</div>{warn_html}{dual_acct_html}{charts_html}{ranking_section}<section class="card"><h2>{html.escape(t["sec_diag"])}</h2>{diag_html}</section>
 </div></body></html>"""
     from pvsyst_auto.workflows.excel_report import publish_staged_report_files
+    from pvsyst_auto.workflows.preview_html import render_report_preview_html_staged
+    prev_doc, prev_meta = render_report_preview_html_staged(preview_path=preview_3d_path, workspace=workspace, title=title, layout_preview=(resolved_layout or layout_preview), primary_csv_paths=primary.get("csv_paths"), primary_csv_weights=primary.get("csv_weights"), language=language, gate_blocked=suppress_econ)
     excel_meta = publish_staged_report_files(
         html_doc=doc, html_path=out_path, excel_path=excel_path, overwrite=overwrite,
         excel_kwargs=({"title": title, "language": language, "parsed_scenarios": parsed_scenarios, "primary": primary, "econ_result": econ_result, "financial": financial, "bess_optimization": bess_optimization, "display_ranking": display_ranking, "report_warnings": all_w, "verification_gate": active_gate} if excel_path is not None else None),
     )
+    if prev_doc is not None and preview_3d_path is not None:
+        preview_3d_path.parent.mkdir(parents=True, exist_ok=True); preview_3d_path.write_text(prev_doc, encoding="utf-8")
     out_res = {
         "status": "generated", "dry_run": False, "report_path": str(out_path),
         "report_name": out_path.name, "bytes": out_path.stat().st_size, "language": language,
@@ -893,5 +894,5 @@ def generate_report(
         **({"confidence_tier": active_gate["confidence_tier"], "allow_investment_conclusion": active_gate["allow_investment_conclusion"]} if active_gate else {}),
         **({"warnings": all_w} if all_w else {}),
     }
-    out_res.update(excel_meta)
+    out_res.update(excel_meta); out_res.update(prev_meta)
     return out_res

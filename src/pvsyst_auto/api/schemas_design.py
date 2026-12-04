@@ -37,12 +37,17 @@ class DesignDimensionsSpec(_StrictModel):
 
 
 class DesignSelectorSiteSpec(_StrictModel):
-    """Site geometry input: exactly one of site_polygon, dxf_name, site_dimensions_m, or site_area_m2."""
+    """Site geometry input: exactly one of site_polygon, dxf_name, gis_name, site_dimensions_m, or site_area_m2."""
 
     site_polygon: Annotated[list[list[StrictNum]], Field(min_length=3, max_length=64)] | None = None
     dxf_name: StrictStr | None = None
     dxf_layers: dict[StrictStr, StrictStr | list[StrictStr]] | None = None
     dxf_unit_scale: Annotated[StrictNum, Field(gt=0.0, le=10000.0)] | None = None
+    gis_name: StrictStr | None = None
+    gis_exclusion_keywords: list[StrictStr] | None = None
+    auto_dem: StrictBool = False
+    dem_grid_dim: Annotated[StrictInt, Field(ge=3, le=15)] = 9
+    offline_dem: StrictBool = False
     site_dimensions_m: DesignDimensionsSpec | None = None
     site_area_m2: Annotated[StrictNum, Field(gt=25.0, le=1_000_000_000.0)] | None = None
     setback_m: Annotated[StrictNum, Field(ge=0.0, le=500.0)] = 2.0
@@ -63,16 +68,18 @@ class DesignSelectorSiteSpec(_StrictModel):
     def _require_one_site_source(self):
         provided = [
             name
-            for name in ("site_polygon", "dxf_name", "site_dimensions_m", "site_area_m2")
+            for name in ("site_polygon", "dxf_name", "gis_name", "site_dimensions_m", "site_area_m2")
             if getattr(self, name) is not None
         ]
         if len(provided) != 1:
             raise ValueError(
-                "site requires exactly one of: site_polygon, dxf_name, site_dimensions_m, or site_area_m2 "
+                "site requires exactly one of: site_polygon, dxf_name, gis_name, site_dimensions_m, or site_area_m2 "
                 f"(got {provided or 'none'})"
             )
         if self.dxf_name is None and (self.dxf_layers is not None or self.dxf_unit_scale is not None):
             raise ValueError("dxf_layers and dxf_unit_scale require site.dxf_name")
+        if self.gis_name is None and (self.gis_exclusion_keywords is not None or self.auto_dem or self.offline_dem):
+            raise ValueError("gis_exclusion_keywords, auto_dem, and offline_dem require site.gis_name")
         return self
 
 

@@ -541,13 +541,27 @@ def pvsyst_import_house_pv_scene(scene_name: StrictStr, variant_name: StrictStr,
 
 @categorized_tool()
 def pvsyst_prepare_design_project(spec: SingleDesignRequest, dry_run: StrictBool = True,
-                                  verbose: StrictBool = False) -> dict:
+                                  verbose: StrictBool = False,
+                                  preview_html_name: StrictStr | None = None) -> dict:
     """Run component lookup, weather preparation, and project configuration (fixed_unshaded_grid,
-    ground_sheds, or ground_tracker with optional ground_layout/bifacial) without launching an annual simulation.
+    ground_sheds, or ground_tracker with optional ground_layout/bifacial/gis_name/auto_dem) without launching an annual simulation.
+    Set preview_html_name (e.g. 'site_3d.html') to emit a zero-server interactive 3D terrain/array/shadow HTML preview under workspace/Results.
     Set verbose=true to expand per-template discovery rejection details."""
     fn = resolve_lazy_attr(globals(), "prepare_design_project", "pvsyst_auto.workflows.design")
-    return fn(cli(), variant_store(), spec=spec.model_dump(exclude_none=True),
-                                  dry_run=dry_run, verbose=verbose)
+    spec_dict = spec.model_dump(exclude_none=True)
+    ws = cli().workspace
+    if preview_html_name is not None:
+        from pvsyst_auto.project.paths import safe_filename, workspace_file
+        prev_target = workspace_file(ws, "Results", safe_filename(preview_html_name, ".html"), ".html")
+        if not dry_run and prev_target.exists():
+            raise FileExistsError(f"Preview HTML already exists: {prev_target.name}; choose a new preview_html_name")
+    res = fn(cli(), variant_store(), spec=spec_dict, dry_run=dry_run, verbose=verbose)
+    if preview_html_name is not None and not dry_run and res.get("status") not in ("blocked", "error", "failed"):
+        from pvsyst_auto.workflows.preview_html import maybe_write_design_preview_html
+        res.update(maybe_write_design_preview_html(
+            preview_html_name=preview_html_name, workspace=ws, spec=spec_dict, prep_result=res, overwrite=False,
+        ))
+    return res
 
 
 _ComponentTypeAll = Literal["PAN", "OND", "BTR", "GEN", "REV"]

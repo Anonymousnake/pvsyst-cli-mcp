@@ -43,7 +43,8 @@ def project_lonlat_to_enu(
     cos_lat0 = math.cos(math.radians(lat0))
     out: list[tuple[float, float, float]] = []
     for lon, lat, z in points_lonlatz:
-        x = math.radians(lon - lon0) * _EARTH_R_M * cos_lat0
+        dlon = ((lon - lon0 + 180.0) % 360.0) - 180.0
+        x = math.radians(dlon) * _EARTH_R_M * cos_lat0
         y = math.radians(lat - lat0) * _EARTH_R_M
         out.append((x, y, z))
     return out
@@ -332,8 +333,31 @@ def build_terrain_mesh(terrain_spec: dict[str, Any], *, workspace: Path | None =
     has_points = terrain_spec.get("points") is not None
     has_csv = terrain_spec.get("csv_name") is not None
     has_tif = terrain_spec.get("geotiff_name") is not None
-    if sum(bool(x) for x in (has_points, has_csv, has_tif)) != 1:
-        raise ValueError("Specify exactly one terrain source: points, csv_name, or geotiff_name")
+    has_auto_dem = bool(terrain_spec.get("auto_dem"))
+    if sum(bool(x) for x in (has_points, has_csv, has_tif, has_auto_dem)) != 1:
+        raise ValueError("Specify exactly one terrain source: points, csv_name, geotiff_name, or auto_dem=True")
+
+    if has_auto_dem:
+        from pvsyst_auto.scene.gis_import import fetch_open_meteo_dem_grid
+        lat = _finite(terrain_spec.get("latitude"), "terrain.latitude")
+        lon = _finite(terrain_spec.get("longitude"), "terrain.longitude")
+        ext = _finite(terrain_spec.get("extent_m", 200.0), "terrain.extent_m")
+        if ext < 10.0 or ext > 20000.0:
+            raise ValueError("terrain.extent_m must be in [10, 20000] meters")
+        half = 0.5 * ext
+        grid_dim = int(terrain_spec.get("dem_grid_dim", 9))
+        offline = bool(terrain_spec.get("offline", False))
+        dem = fetch_open_meteo_dem_grid(
+            origin_lon=lon, origin_lat=lat,
+            min_x_m=-half, max_x_m=half, min_y_m=-half, max_y_m=half,
+            grid_dim=grid_dim, offline=offline,
+        )
+        if not dem["ok"]:
+            raise ValueError(dem.get("warning") or "Auto-DEM fetch failed")
+        raw_pts = [(float(p[0]), float(p[1]), float(p[2])) for p in dem["points"]]
+        verts = _dedup_points(raw_pts)
+        tris = triangulate_2d(verts)
+        return TerrainMesh(verts, tris, name=name)
 
     if has_tif:
         tif_name = str(terrain_spec["geotiff_name"])

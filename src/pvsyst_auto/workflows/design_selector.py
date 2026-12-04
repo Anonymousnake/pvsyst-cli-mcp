@@ -33,7 +33,7 @@ DEFAULT_ARCH_COSTS: dict[str, dict[str, float]] = {
 MAX_CANDIDATES = 12
 
 
-def _normalize_site(workspace: Path, site: dict[str, Any]) -> dict[str, Any]:
+def _normalize_site(workspace: Path, site: dict[str, Any], *, dry_run: bool = False) -> dict[str, Any]:
     exclusions = list(site.get("exclusion_zones") or [])
     obstacles = list(site.get("obstacles") or [])
     terrain = copy.deepcopy(site.get("terrain")) if site.get("terrain") is not None else None
@@ -61,6 +61,10 @@ def _normalize_site(workspace: Path, site: dict[str, Any]) -> dict[str, Any]:
                 "follow_slope": True,
             }
         source_mode = "dxf"
+    elif site.get("gis_name") is not None:
+        from pvsyst_auto.scene.gis_import import apply_gis_to_selector_site
+        raw_poly, exclusions, terrain, site, source_mode = apply_gis_to_selector_site(workspace, site, exclusions, terrain, dry_run=dry_run)
+        poly = validate_site_polygon(raw_poly)
     elif site.get("site_dimensions_m") is not None:
         dims = site["site_dimensions_m"]
         L, W = float(dims["length_m"]), float(dims["width_m"])
@@ -98,6 +102,8 @@ def _normalize_site(workspace: Path, site: dict[str, Any]) -> dict[str, Any]:
         "terrain": terrain,
         "base_slope_deg": float(site.get("base_slope_deg", 0.0)),
         "default_tilt_deg": default_tilt,
+        "gis_warnings": list(site.get("_gis_warnings") or ()),
+        "dropped_parcel_count": int(site.get("_gis_dropped_parcels") or 0),
     }
 
 
@@ -371,6 +377,7 @@ def _build_ground_layout_spec(
 
     # 3) For ground_sheds / ground_tracker, unlimited mode stays valid without overflowing polygon bounds
     if arch != "ground_dome":
+        base.pop("terrain", None); base.pop("obstacles", None)
         base["model_mode"] = "unlimited"
         base["shed_count"] = max(2, pack["layout"].get("row_count", 10))
         base["module_columns"] = min(eff_max_cols, max(4, pref_cols))
@@ -498,13 +505,12 @@ def compare_design_options(
         prefix = spec["project_prefix"]
         year = int(spec["year"])
         overflow_policy = spec.get("overflow_policy", "cap")
-        site_ctx = _normalize_site(store.workspace, spec["site"])
+        site_ctx = _normalize_site(store.workspace, spec["site"], dry_run=dry_run)
+        result["warnings"].extend(site_ctx.get("gis_warnings") or ())
         result["site_summary"] = {
-            "source_mode": site_ctx["source_mode"],
-            "site_area_m2": site_ctx["site_area_m2"],
-            "setback_m": site_ctx["setback_m"],
-            "exclusion_count": len(site_ctx["exclusion_zones"] or ()),
-            "obstacle_count": len(site_ctx["obstacles"] or ()),
+            "source_mode": site_ctx["source_mode"], "site_area_m2": site_ctx["site_area_m2"], "setback_m": site_ctx["setback_m"],
+            "exclusion_count": len(site_ctx["exclusion_zones"] or ()), "obstacle_count": len(site_ctx["obstacles"] or ()),
+            **({"dropped_parcel_count": site_ctx["dropped_parcel_count"]} if site_ctx.get("dropped_parcel_count") else {}),
         }
 
         # Discover module and inverter once

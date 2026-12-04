@@ -682,7 +682,7 @@ def _comparison_report(store, comparison_name, load_run):
         bindings.append({"run_manifest_name": manifest, "project": project, "variant": variant,
                          "csv_name": csv_name, "label": scenario.get("label", project + "/" + variant), "task": task})
     return report, files, data, bindings
-def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=True, comparison_name="", excel_name=""):
+def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=True, comparison_name="", excel_name="", preview_html_name=""):
     """Export a bound native run and an optional recorded comparison without changing their review states."""
     result = {"status": "blocked", "dry_run": dry_run, "issues": [], "included_files": [], "external_dependencies": [],
               "native_consumption_verified": False, "task_native_consumption_verified": False, "artifact": None}
@@ -692,6 +692,7 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
             if type(dry_run) is not bool: raise ValueError("Use a strict dry_run boolean")
             if not isinstance(comparison_name, str): raise ValueError("comparison_name must be an optional Results JSON filename")
             if not isinstance(excel_name, str): raise ValueError("excel_name must be an optional Results XLSX filename")
+            if not isinstance(preview_html_name, str): raise ValueError("preview_html_name must be an optional Results HTML filename")
             safe_filename(manifest_name, ".json")
             output = workspace_file(store.workspace, "Results", output_name, ".zip")
             if output.name.casefold() != output_name.casefold(): raise ValueError("Delivery filename resolves to a different file")
@@ -745,6 +746,12 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
                 if (existing := next((k for k in sources if k.casefold() == ex_key.casefold()), None)) is not None:
                     if sources[existing] != excel_path: raise ValueError("Excel report conflicts with another delivery file name")
                 else: sources[ex_key] = excel_path
+            if preview_html_name:
+                prev_path = _delivery_result_path(store, preview_html_name, ".html")
+                pv_key = "Results/" + prev_path.name
+                if (existing := next((k for k in sources if k.casefold() == pv_key.casefold()), None)) is not None:
+                    if sources[existing] != prev_path: raise ValueError("Preview HTML conflicts with another delivery file name")
+                else: sources[pv_key] = prev_path
             before = {name: _stamp(path) for name, path in sources.items()}
             handoff = task["input_handoff"]
             review = (any(item["task"]["status"] == "needs_review" or item["task"]["input_handoff"].get("status") == "needs_review" for item in bindings)

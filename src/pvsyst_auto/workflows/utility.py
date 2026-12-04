@@ -41,9 +41,35 @@ from pvsyst_auto.workflows.utility_validation import (
 
 def _build_utility_kwargs(spec: dict, *, pan_name: str, ond_name: str, site_name: str, met_name: str,
                           plan: dict, pnom_ac: float, allow_missing_met: bool = False,
-                          allow_missing_site: bool = False, horizon: dict | None = None) -> dict:
+                          allow_missing_site: bool = False, horizon: dict | None = None,
+                          workspace: Path | None = None, dry_run: bool = False,
+                          gis_warnings: list[str] | None = None) -> dict:
     scope = spec["scope"]
     layout = dict(spec.get("ground_layout") or {})
+    gis_lat_override: float | None = None
+    if layout.get("gis_name") is not None:
+        if any(layout.get(k) is not None for k in ("site_polygon", "dxf_name", "pvc_name")):
+            raise ValueError("ground_layout.gis_name is mutually exclusive with site_polygon, dxf_name, and pvc_name")
+        from pvsyst_auto.scene.gis_import import parse_gis_site
+        parsed_gis = parse_gis_site(
+            workspace, layout["gis_name"],
+            exclusion_keywords=layout.get("gis_exclusion_keywords"),
+            auto_dem=bool(layout.get("auto_dem", False)),
+            dem_grid_dim=int(layout.get("dem_grid_dim", 9)),
+            offline=bool(layout.get("offline_dem", False)) or bool(dry_run),
+        )
+        if gis_warnings is not None:
+            gis_warnings.extend(parsed_gis.get("warnings") or ())
+        layout["site_polygon"] = parsed_gis["site_polygon"]
+        if parsed_gis["exclusion_zones"]:
+            layout["exclusion_zones"] = [*parsed_gis["exclusion_zones"], *list(layout.get("exclusion_zones") or [])]
+        if layout.get("terrain") is None and len(parsed_gis.get("terrain_points") or ()) >= 3:
+            layout["terrain"] = {
+                "name": f"GIS_{Path(layout['gis_name']).stem}"[:40],
+                "points": parsed_gis["terrain_points"],
+                "drape_tables": True, "follow_slope": True,
+            }
+        gis_lat_override = parsed_gis["centroid_lat"]
     field_type, include_3d = resolve_utility_field_type(scope, layout)
     losses = dict(spec.get("losses") or {})
 
@@ -167,13 +193,17 @@ def _build_utility_kwargs(spec: dict, *, pan_name: str, ond_name: str, site_name
         "max_table_columns": layout.get("max_table_columns"),
         "obstacles": layout.get("obstacles"),
         "base_slope_deg": float(layout.get("base_slope_deg", 0.0)),
-        "terrain": layout.get("terrain"),
+        "terrain": (
+            {**layout["terrain"], "offline": True}
+            if (dry_run and isinstance(layout.get("terrain"), dict) and layout["terrain"].get("auto_dem"))
+            else layout.get("terrain")
+        ),
         "pvc_name": layout.get("pvc_name"),
         "pvc_subset": layout.get("pvc_subset"),
         "pvc_orientation_tolerance_deg": layout.get("pvc_orientation_tolerance_deg"),
         "pvc_coordinate_system": layout.get("pvc_coordinate_system"),
         "site_latitude": (float(w_lat) if isinstance((w_lat := (spec.get("weather") or {}).get("latitude")), (int, float))
-                          and not isinstance(w_lat, bool) and math.isfinite(w_lat) else None),
+                          and not isinstance(w_lat, bool) and math.isfinite(w_lat) else gis_lat_override),
         "dxf_name": layout.get("dxf_name"),
         "dxf_layers": layout.get("dxf_layers"),
         "dxf_unit_scale": layout.get("dxf_unit_scale"),
@@ -256,6 +286,7 @@ def preflight_utility_synthesis(
     allow_missing_site: bool = False,
     allow_missing_met: bool = False,
     horizon: dict | None = None,
+    dry_run: bool = False,
 ) -> tuple[dict | None, list[dict], list[str]]:
     """Run deterministic in-memory utility synthesis and geometry/electrical/transformer validation."""
     issues: list[dict] = []
@@ -272,6 +303,9 @@ def preflight_utility_synthesis(
             allow_missing_met=allow_missing_met,
             allow_missing_site=allow_missing_site,
             horizon=horizon,
+            workspace=getattr(store, "workspace", None),
+            dry_run=dry_run,
+            gis_warnings=warnings,
         )
         synth_preview = synthesize_utility_project(store, **kwargs)
         ground_3d = synth_preview["utility_summary"].get("ground_3d_layout")
@@ -438,6 +472,7 @@ def run_utility_design(
             met_name=effective_met,
             allow_missing_met=synthetic_weather,
             horizon=horizon,
+            dry_run=dry_run,
         )
         result["issues"].extend(synth_issues)
         result["warnings"].extend(synth_warnings)

@@ -352,6 +352,7 @@ def pvsyst_generate_report(
     overwrite: StrictBool = False,
     dry_run: StrictBool = False,
     excel_output_name: StrictStr | None = None,
+    interactive_3d_name: StrictStr | None = None,
     provenance: dict[StrictStr, Any] | None = None,
     verification_gate: dict[StrictStr, Any] | None = None,
 ) -> dict:
@@ -381,6 +382,7 @@ def pvsyst_generate_report(
         overwrite=overwrite,
         dry_run=dry_run,
         excel_output_name=excel_output_name,
+        interactive_3d_name=interactive_3d_name,
         provenance=provenance,
         verification_gate=verification_gate,
     )
@@ -393,8 +395,9 @@ def pvsyst_export_engineering_delivery(
     dry_run: StrictBool = True,
     comparison_name: StrictStr = "",
     excel_name: StrictStr = "",
+    preview_html_name: StrictStr = "",
 ) -> dict:
-    """Bundle a completed engineering run (and optional scenario comparison/Excel workbook) with its PRJ/VC,
+    """Bundle a completed engineering run (and optional scenario comparison/Excel workbook/3D HTML preview) with its PRJ/VC,
     result CSV/PDF, and Markdown handoff summary into a ZIP archive under workspace/Results."""
     from pvsyst_auto.workflows.revision import export_engineering_delivery
 
@@ -405,6 +408,7 @@ def pvsyst_export_engineering_delivery(
         dry_run=dry_run,
         comparison_name=comparison_name,
         excel_name=excel_name,
+        preview_html_name=preview_html_name,
     )
 
 

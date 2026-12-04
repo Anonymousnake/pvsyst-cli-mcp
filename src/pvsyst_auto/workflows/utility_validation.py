@@ -27,6 +27,7 @@ GROUND_LAYOUT_KEYS = frozenset((
     "top_spacing_m", "dome_wiring",
     "pvc_name", "pvc_subset", "pvc_orientation_tolerance_deg", "pvc_coordinate_system",
     "dxf_name", "dxf_layers", "dxf_unit_scale",
+    "gis_name", "gis_exclusion_keywords", "auto_dem", "dem_grid_dim", "offline_dem",
     "electrical_shading",
 ))
 SUB_ORIENTATION_KEYS = frozenset((
@@ -60,6 +61,7 @@ def resolve_utility_field_type(scope: str, ground_layout: dict | None) -> tuple[
         or layout.get("terrain") is not None
         or layout.get("pvc_name") is not None
         or layout.get("dxf_name") is not None
+        or layout.get("gis_name") is not None
         or is_partition_shading_requested(layout.get("electrical_shading"))
     )
     if scope == "ground_sheds":
@@ -95,8 +97,8 @@ def validate_utility_spec(spec: dict, scope: str, issues: list[dict]) -> None:
 
     if scope == "ground_dome" and layout.get("model_mode") == "unlimited":
         bad("ground_layout.model_mode", "scope='ground_dome' requires 3D paired dome shading (model_mode='3d')")
-    elif layout.get("model_mode") == "unlimited" and (layout.get("site_polygon") is not None or bool(layout.get("exclusion_zones")) or layout.get("obstacles") or layout.get("terrain") is not None):
-        bad("ground_layout.model_mode", "site_polygon, exclusion_zones, obstacles, and terrain require 3D layout (omit model_mode or set model_mode='3d')")
+    elif layout.get("model_mode") == "unlimited" and (layout.get("site_polygon") is not None or layout.get("gis_name") is not None or bool(layout.get("exclusion_zones")) or layout.get("obstacles") or layout.get("terrain") is not None):
+        bad("ground_layout.model_mode", "site_polygon, gis_name, exclusion_zones, obstacles, and terrain require 3D layout (omit model_mode or set model_mode='3d')")
     elif mode == "unlimited" and scope == "ground_tracker":
         for key in ("central_gap_m", "pitch_slope_deg", "wind_stow", "wind_stow_speed_ms", "wind_stow_position_deg"):
             if key in layout:
@@ -303,8 +305,8 @@ def validate_utility_spec(spec: dict, scope: str, issues: list[dict]) -> None:
         from pvsyst_auto.scene.exclusions import validate_exclusion_zones
         try:
             validated_ex = validate_exclusion_zones(layout["exclusion_zones"])
-            if validated_ex and layout.get("site_polygon") is None and layout.get("dxf_name") is None and layout.get("pvc_name") is None:
-                bad("ground_layout.exclusion_zones", "exclusion_zones requires ground_layout.site_polygon or ground_layout.dxf_name")
+            if validated_ex and layout.get("site_polygon") is None and layout.get("dxf_name") is None and layout.get("pvc_name") is None and layout.get("gis_name") is None:
+                bad("ground_layout.exclusion_zones", "exclusion_zones requires ground_layout.site_polygon, dxf_name, or gis_name")
         except ValueError as exc:
             bad("ground_layout.exclusion_zones", exc)
     if layout.get("obstacles") is not None:

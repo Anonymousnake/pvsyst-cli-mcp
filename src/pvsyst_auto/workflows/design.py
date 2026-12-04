@@ -664,7 +664,7 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
             upreflight, up_issues, up_warnings = preflight_utility_synthesis(
                 store, spec=spec, pan_info=components["PAN"], ond_info=components["OND"],
                 capacity_plan=utility_plan, sit_name=sit_name, met_name=met_name,
-                allow_missing_site=True, allow_missing_met=True, horizon=None,
+                allow_missing_site=True, allow_missing_met=True, horizon=None, dry_run=dry_run,
             )
             if up_issues:
                 result["issues"].extend(up_issues)

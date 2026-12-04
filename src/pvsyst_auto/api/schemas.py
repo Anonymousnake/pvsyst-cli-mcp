@@ -220,12 +220,18 @@ class DesignEnvelopeRequest(_StrictModel):
     effective_irradiance: EffectiveIrradianceRequest | None = None
     design_basis_extra: StrictStr | None = None
 class TerrainSpec(_StrictModel):
-    """3D terrain DEM specification (inline XYZ points, workspace CSV, or optional GeoTIFF .tif)."""
+    """3D terrain DEM specification (inline XYZ points, workspace CSV, optional GeoTIFF .tif, or zero-key auto_dem)."""
     name: StrictStr = "Terrain_DEM"
     coordinate_system: Literal["local_m", "lonlat"] = "local_m"
     points: Annotated[list[list[StrictNum]], Field(min_length=3, max_length=2500)] | None = None
     csv_name: StrictStr | None = None
     geotiff_name: StrictStr | None = None
+    auto_dem: StrictBool = False
+    latitude: Annotated[StrictNum, Field(ge=-85.0, le=85.0)] | None = None
+    longitude: Annotated[StrictNum, Field(ge=-180.0, le=180.0)] | None = None
+    extent_m: Annotated[StrictNum, Field(ge=10.0, le=20000.0)] = 200.0
+    dem_grid_dim: Annotated[StrictInt, Field(ge=3, le=15)] = 9
+    offline: StrictBool = False
     max_grid_dim: Annotated[StrictInt, Field(ge=4, le=60)] = 25
     drape_tables: StrictBool = True
     follow_slope: StrictBool = True
@@ -307,6 +313,11 @@ class GroundLayoutRequest(_StrictModel):
     dxf_name: StrictStr | None = None
     dxf_layers: dict[StrictStr, StrictStr | list[StrictStr]] | None = None
     dxf_unit_scale: StrictNum | None = None
+    gis_name: StrictStr | None = None
+    gis_exclusion_keywords: list[StrictStr] | None = None
+    auto_dem: StrictBool = False
+    dem_grid_dim: Annotated[StrictInt, Field(ge=3, le=15)] = 9
+    offline_dem: StrictBool = False
     electrical_shading: Literal["linear", "partition"] | ElectricalShadingSpec | None = None
 class AutoSizingOptions(_StrictModel):
     """Optional bounds used when sizing_mode='auto_from_components' derives capacity from PAN/OND."""

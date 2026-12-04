@@ -507,6 +507,7 @@ def resolve_report_layout(
     top_include_3d: bool,
     store: Any,
     workspace: Path | None,
+    dry_run: bool = False,
 ) -> tuple[dict[str, Any] | None, bool, str]:
     """Merge explicit layout_preview and optional VCx pvShading auto-extraction for the primary scenario."""
     include_3d = bool(top_include_3d or primary_scenario.get("include_3d_layout"))
@@ -553,7 +554,8 @@ def resolve_report_layout(
 
     if merged.get("terrain_mesh") is None and isinstance(merged.get("terrain"), dict) and merged["terrain"]:
         try:
-            mesh = build_terrain_mesh(merged["terrain"], workspace=workspace)
+            terr_spec = {**merged["terrain"], "offline": True} if (dry_run and merged["terrain"].get("auto_dem")) else merged["terrain"]
+            mesh = build_terrain_mesh(terr_spec, workspace=workspace)
             merged["terrain_mesh"] = {
                 "name": mesh.name,
                 "vertices": [[v[0], v[1], v[2]] for v in mesh.vertices],
