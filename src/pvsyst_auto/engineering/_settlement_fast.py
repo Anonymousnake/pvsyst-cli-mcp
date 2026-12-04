@@ -129,6 +129,8 @@ def settle_columnar_year1(
     per_reader: list[dict[str, Any]] = []
     has_load_any = False
     has_storage_any = False
+    has_bdis_any = False
+    has_storage_missing_bdis = False
     any_uninferable_load = False
     for r, tbl, w in zip(readers, tables, weights):
         idx = r.idx
@@ -144,6 +146,10 @@ def settle_columnar_year1(
             has_load_any = True
         if has_storage:
             has_storage_any = True
+            if not has_bdis:
+                has_storage_missing_bdis = True
+        if has_bdis:
+            has_bdis_any = True
         if has_load and not has_import and not has_solar and not has_signed_net:
             any_uninferable_load = True
 
@@ -359,6 +365,7 @@ def settle_columnar_year1(
                     },
                     "has_load": has_load_any,
                     "has_storage": has_storage_any,
+                    "has_battery_discharge": has_bdis_any and not has_storage_missing_bdis,
                     "any_uninferable_load": bool(rs_out["any_uninferable_load"]),
                     "month_uninferable": {m: bool(rs_out["m_uninferable"][m]) for m in range(1, 13)},
                     "month_verified_load": {m: bool(rs_out["m_verified_load"][m]) for m in range(1, 13)},
@@ -861,6 +868,7 @@ def settle_columnar_year1(
         "totals": totals,
         "has_load": has_load_any,
         "has_storage": has_storage_any,
+        "has_battery_discharge": has_bdis_any and not has_storage_missing_bdis,
         "any_uninferable_load": any_uninferable_load,
         "month_uninferable": {m: m_uninferable[m] for m in range(1, 13)},
         "month_verified_load": {m: m_verified_load[m] for m in range(1, 13)},

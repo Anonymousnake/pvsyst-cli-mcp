@@ -721,6 +721,10 @@ def generate_excel_workbook(
 
     for ws in (ws_assump, ws_cf, ws_month, ws_comp, ws_sens):
         _auto_fit(ws)
+    from pvsyst_auto.workflows._excel_bankable import append_bankable_sheets
+    extra_sheets = append_bankable_sheets(
+        wb, prim_econ=prim_econ, prim_fin=prim_fin, language=language, gate_blocked=gate_blocked, auto_fit_fn=_auto_fit,
+    )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(output_path)
@@ -728,7 +732,7 @@ def generate_excel_workbook(
         "excel_report_path": str(output_path),
         "excel_report_name": output_path.name,
         "excel_bytes": output_path.stat().st_size,
-        "excel_sheets": list(t["sheets"]),
+        "excel_sheets": list(t["sheets"]) + extra_sheets,
     }
 
 

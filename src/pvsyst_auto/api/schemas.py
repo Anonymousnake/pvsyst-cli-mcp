@@ -11,6 +11,7 @@ from pvsyst_auto.api.schemas_economics import (
     EconomicsDemandChargeConfig,
     EconomicsFinancialConfig,
     EconomicsFinancingConfig,
+    EconomicsBessAugmentationConfig,
     EconomicsMonteCarloConfig,
     EconomicsOpexTier,
     EconomicsReplacementEvent,

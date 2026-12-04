@@ -9,6 +9,13 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from pvsyst_auto.components._physics_calib import (
+    calibrate_low_light_200_rserie,
+    calibrate_mu_gamma_for_pmp,
+    emit_user_iam_profile,
+    resolve_ond_thermal_derating,
+    validate_btr_curve,
+)
 from pvsyst_auto.validation import pos_finite as _pos_finite
 from pvsyst_auto.validation import SYNTH_VERSION
 
@@ -269,6 +276,9 @@ def synthesize_pan_from_datasheet(
     mu_voc_mv_per_c: float | None = None, mu_pmp_pct_per_c: float = -0.32,
     bifaciality_factor: float | None = None, vmax_iec_v: float = 1500.0,
     vmax_ul_v: float = 1500.0, cell_technology: str = "auto", iam_preset: str = "auto",
+    iam_profile_points: list[tuple[float, float]] | list[list[float]] | None = None,
+    low_light_200_rel_eff_pct: float | None = None,
+    calibrate_mu_gamma: bool = False,
     source_note: str = "Zero-template datasheet synthesis",
 ) -> tuple[str, dict[str, Any]]:
     """Generate complete PVsyst 8.1.7 UTF-8 CRLF .PAN text from datasheet electrical specs."""
@@ -308,7 +318,40 @@ def synthesize_pan_from_datasheet(
     diode = derive_single_diode_parameters(
         voc=voc_v, isc=isc_a, vmp=vmp_v, imp=imp_a, n_cells_s=n_cells_s, cell_technology=resolved_tech,
     )
-    iam_lines, resolved_iam_preset, iam_mode = _emit_pan_iam_lines(iam_preset, technol)
+    low_light_meta: dict[str, Any] | None = None
+    if low_light_200_rel_eff_pct is not None:
+        if isinstance(low_light_200_rel_eff_pct, bool):
+            raise ValueError("low_light_200_rel_eff_pct must be a finite number, not bool")
+        ll = calibrate_low_light_200_rserie(
+            target_rel_eff_200_pct=float(low_light_200_rel_eff_pct),
+            voc=voc_v, isc=isc_a, vmp=vmp_v, imp=imp_a, n_cells_s=n_cells_s,
+            r_sh=diode["RShunt"], rp_0=diode["Rp_0"], rp_exp=diode["Rp_Exp"],
+            mu_isc_a_per_c=eff_mu_isc / 1000.0, solve_rs_fn=_solve_rs_for_gamma, vt_25c=_VT_25C,
+        )
+        if ll is not None:
+            diode["Gamma"] = ll["Gamma"]
+            diode["RSerie"] = ll["RSerie"]
+            diode["I0Ref_A"] = ll["I0Ref_A"]
+            low_light_meta = {
+                "target_rel_eff_200_pct": float(low_light_200_rel_eff_pct),
+                "simulated_rel_eff_200_pct": ll["low_light_200_rel_eff_sim_pct"],
+                "residual_pct": ll["low_light_200_residual_pct"],
+            }
+    mu_gamma_sim_pmp: float | None = None
+    if calibrate_mu_gamma:
+        mg_val, mu_gamma_sim_pmp = calibrate_mu_gamma_for_pmp(
+            target_mu_pmp_pct_per_c=eff_mu_pmp,
+            voc=voc_v, isc=isc_a, n_cells_s=n_cells_s,
+            gamma_ref=diode["Gamma"], rs=diode["RSerie"], r_sh=diode["RShunt"],
+            rp_0=diode["Rp_0"], rp_exp=diode["Rp_Exp"], i_0_ref=diode["I0Ref_A"],
+            mu_isc_a_per_c=eff_mu_isc / 1000.0,
+        )
+        diode["muGamma"] = mg_val
+    if iam_profile_points is not None:
+        iam_lines = emit_user_iam_profile(iam_profile_points)
+        resolved_iam_preset, iam_mode = "user_profile", "UserProfile"
+    else:
+        iam_lines, resolved_iam_preset, iam_mode = _emit_pan_iam_lines(iam_preset, technol)
     is_bifi = bifaciality_factor is not None and bifaciality_factor > 0.0
     flags = "$00800000" if is_bifi else "$00"
     lines = [
@@ -332,6 +375,8 @@ def synthesize_pan_from_datasheet(
         "mu_isc_ma_per_c": eff_mu_isc, "mu_voc_mv_per_c": eff_mu_voc, "mu_pmp_pct_per_c": eff_mu_pmp,
         "cell_technology": resolved_tech, "cell_technology_source": tech_source,
         "iam_preset": resolved_iam_preset, "iam_mode": iam_mode,
+        **({"low_light_calibration": low_light_meta} if low_light_meta is not None else {}),
+        **({"mu_gamma_calibrated_pmp_pct_per_c": mu_gamma_sim_pmp} if mu_gamma_sim_pmp is not None else {}),
     }
 
 
@@ -393,6 +438,7 @@ def synthesize_ond_from_datasheet(
     three_voltage_effic_max: tuple[float, float, float] | list[float] | None = None,
     three_voltage_effic_euro: tuple[float, float, float] | list[float] | None = None,
     three_voltage_curves: dict[str, list[list[float]]] | None = None,
+    thermal_derating: dict[str, Any] | None = None,
     source_note: str = "Zero-template datasheet synthesis",
 ) -> tuple[str, dict[str, Any]]:
     """Generate complete PVsyst 8.1.7 UTF-8 CRLF .OND text (single-voltage or 3-voltage Mode-1 ProfilPIO)."""
@@ -507,7 +553,22 @@ def synthesize_ond_from_datasheet(
         else round(max(1.0, 0.0001 * pnom_w), 2)
     )
     mono_tri = "Mono" if phases == 1 else "Tri"
-    flags_str = "$1560" if is_3v else "$0570"
+    td = resolve_ond_thermal_derating(thermal_derating, pnom_ac_kw=pnom_ac_kw, pmax_ac_kw=pmax_ac_kw)
+    base_flags = 0x1560 if is_3v else 0x0570
+    combined_flags = base_flags | td["extra_flags"]
+    flags_str = f"${combined_flags:08X}" if combined_flags > 0xFFFF else f"${combined_flags:04X}"
+
+    td_lines = [
+        f"    TPNom={td['tp_nom_c']:.1f}",
+        f"    TPMax={td['tp_max_c']:.1f}",
+        f"    TPLim1={td['tp_lim1_c']:.1f}",
+    ]
+    if td["enabled"]:
+        td_lines.extend([
+            f"    TPLimAbs={td['tp_lim_abs_c']:.1f}",
+            f"    PLim1={td['p_lim1_kw']:.3f}",
+            f"    PLimAbs={td['p_lim_abs_kw']:.3f}",
+        ])
 
     lines = [
         *_component_commercial_header("pvGInverter", manufacturer=manufacturer, model=model, source_note=source_note,
@@ -518,7 +579,7 @@ def synthesize_ond_from_datasheet(
         f"    PSeuil={p_seuil:.2f}", f"    EfficMax={effic_max_pct:.2f}", f"    EfficEuro={eff_euro:.2f}",
         f"    FResNorm=3.00", "    ModeOper=MPPT", "    CompPMax=Lim", "    CompVMax=Lim", f"    MonoTri={mono_tri}",
         "    ModeAffEnum=Efficf_PIn", "    UnitAffEnum=kW", f"    IDCMax={idc_max_a:.3f}", f"    INomAC={i_nom_ac:.3f}",
-        "    TPNom=50.0", "    TPMax=60.0", "    TPLim1=60.0", f"    PInEffMax={p_in_eff_max:.3f}",
+        *td_lines, f"    PInEffMax={p_in_eff_max:.3f}",
         f"    PThreshEff={round(p_seuil * 0.5, 2):.2f}", "    HasdefaultPThresh=True",
         *_emit_cubic_profile("ProfilPIO", points),
     ]
@@ -541,6 +602,7 @@ def synthesize_ond_from_datasheet(
         "v_nom_eff": list(v_tri) if v_tri else None,
         "effic_max_v": list(emax_tri) if emax_tri else None,
         "effic_euro_v": list(eeuro_tri) if eeuro_tri else None,
+        "thermal_derating": td if td["enabled"] else None,
     }
 
 
@@ -567,6 +629,11 @@ def synthesize_btr_from_datasheet(
     n_cells_p: int = 1, internal_resistance_mohm: float | None = None, coulombic_efficiency: float | None = None,
     max_charge_current_a: float | None = None, max_discharge_current_a: float | None = None,
     cycle_life_80dod: int | None = None, soh_eol: float = 0.80, lifetime_years_20c: float | None = None,
+    soc_min: float = 0.10, soc_max: float = 0.95, temp_min_charge_c: float = 0.0, temp_min_disch_c: float = -10.0,
+    peukert_coeff: float = 1.02, activ_e_res_int: float = 0.0,
+    capa_courant_points: list[tuple[float, float]] | list[list[float]] | None = None,
+    capa_temper_points: list[tuple[float, float]] | list[list[float]] | None = None,
+    nb_cycle_max_points: list[tuple[float, float]] | list[list[float]] | None = None,
     width_m: float = 0.60, height_m: float = 0.25, depth_m: float = 0.55, weight_kg: float = 85.0,
     source_note: str = "Zero-template datasheet synthesis",
 ) -> tuple[str, dict[str, Any]]:
@@ -624,10 +691,39 @@ def synthesize_btr_from_datasheet(
     cyc_80 = _int_range(cycle_life_80dod if cycle_life_80dod is not None else int(chem["cycle_life_80dod"]),
                         "cycle_life_80dod", 500, 30000)
 
-    capa_curve = [(0.5, 0.94), (1.0, 0.97), (2.0, 0.99), (5.0, 1.00), (10.0, 1.00), (20.0, 1.01), (100.0, 1.02)]
-    temp_curve = [(-10.0, 0.72), (0.0, 0.85), (10.0, 0.95), (20.0, 1.00), (25.0, 1.00), (45.0, 1.01)]
-    cycle_curve = [(10.0, round(cyc_80 * 4.5, 0)), (20.0, round(cyc_80 * 2.8, 0)), (50.0, round(cyc_80 * 1.5, 0)),
-                   (80.0, float(cyc_80)), (90.0, round(cyc_80 * 0.82, 0)), (100.0, round(cyc_80 * 0.65, 0))]
+    soc_lo = _pos_finite(soc_min, "SOCLD", allow_zero=True)
+    soc_hi = _pos_finite(soc_max, "SOCLG")
+    if not (0.0 <= soc_lo < soc_hi <= 1.0) or round(soc_hi, 2) <= round(soc_lo, 2):
+        raise ValueError("Require 0.0 <= soc_min < soc_max <= 1.0 with distinct 0.01 SOC bounds")
+    if isinstance(temp_min_charge_c, bool) or isinstance(temp_min_disch_c, bool):
+        raise ValueError("temp_min_charge_c and temp_min_disch_c must be finite numbers, not bool")
+    t_ch_min = float(temp_min_charge_c)
+    t_dis_min = float(temp_min_disch_c)
+    if not (math.isfinite(t_ch_min) and math.isfinite(t_dis_min) and -40.0 <= t_dis_min <= 40.0 and -40.0 <= t_ch_min <= 40.0):
+        raise ValueError("temp_min_charge_c and temp_min_disch_c must be in [-40, 40] degC")
+    peukert = _pos_finite(peukert_coeff, "PeukertCoeff")
+    if not 1.0 <= peukert <= 1.4:
+        raise ValueError("peukert_coeff must be in [1.0, 1.4]")
+    act_e_res = _pos_finite(activ_e_res_int, "ActivE_ResInt", allow_zero=True)
+    if act_e_res > 100.0:
+        raise ValueError("activ_e_res_int must be in [0.0, 100.0]")
+
+    capa_curve = (
+        validate_btr_curve(capa_courant_points, name="capa_courant_points", x_min=0.1, x_max=200.0, y_min=0.4, y_max=1.3, monotonic_y="non_decreasing")
+        if capa_courant_points is not None
+        else [(0.5, 0.94), (1.0, 0.97), (2.0, 0.99), (5.0, 1.00), (10.0, 1.00), (20.0, 1.01), (100.0, 1.02)]
+    )
+    temp_curve = (
+        validate_btr_curve(capa_temper_points, name="capa_temper_points", x_min=-40.0, x_max=70.0, y_min=0.2, y_max=1.2)
+        if capa_temper_points is not None
+        else [(-10.0, 0.72), (0.0, 0.85), (10.0, 0.95), (20.0, 1.00), (25.0, 1.00), (45.0, 1.01)]
+    )
+    cycle_curve = (
+        validate_btr_curve(nb_cycle_max_points, name="nb_cycle_max_points", x_min=5.0, x_max=100.0, y_min=100.0, y_max=200000.0, monotonic_y="non_increasing")
+        if nb_cycle_max_points is not None
+        else [(10.0, round(cyc_80 * 4.5, 0)), (20.0, round(cyc_80 * 2.8, 0)), (50.0, round(cyc_80 * 1.5, 0)),
+              (80.0, float(cyc_80)), (90.0, round(cyc_80 * 0.82, 0)), (100.0, round(cyc_80 * 0.65, 0))]
+    )
 
     def _fmt_amp(val: float) -> str:
         r2 = round(val, 2)
@@ -642,13 +738,13 @@ def synthesize_btr_from_datasheet(
                                       flags="$0000", width_m=width_m, height_m=height_m, depth_m=depth_m, weight_kg=weight_kg),
         "  BattModeAff=PackBatt", f"  BattTechnol={chem['batt_technol']}", "  Category=BatteryModule",
         f"  NCellSerie={n_cell_s}", f"  NCellParall={n_cells_p}", f"  NBlockSerie={n_block_s}", "  NBlockParall=1",
-        f"  CapNomC10={cap_ah:.2f}", f"  DataSheetCap={cap_ah:.2f}", "  DataShDishHours=10.0", "  PeukertCoeff=1.02",
+        f"  CapNomC10={cap_ah:.2f}", f"  DataSheetCap={cap_ah:.2f}", "  DataShDishHours=10.0", f"  PeukertCoeff={peukert:.2f}",
         f"  VNomCell={v_cell_eff:.3f}", f"  VHalfSOC_TRef={chem['v_half_soc']:.3f}", f"  AlphaSOC={chem['alpha_soc']:.3f}",
         "  BattTempRef=25.0", "  BattCoeffTemp=-0.0005", f"  ResInterne={res_ohm:.5f}", f"  EfficI={eff_i:.4f}",
-        "  SOCLD=0.10", "  DVDech=0.15", "  SOCLG=0.95",
+        f"  SOCLD={soc_lo:.2f}", "  DVDech=0.15", f"  SOCLG={soc_hi:.2f}",
         f"  VMax_Charge={chem['v_max_charge_cell']:.3f}", f"  VMinDischarge={chem['v_min_discharge_cell']:.3f}",
         f"  IMaxCharge={i_ch_str}", f"  IMaxDischarge={i_dis_str}",
-        "  TempMinCharge=0.0", "  TempMinDisch=-10.0", "  ActivE_ResInt=0.0", "  IAutoDech=0.001",
+        f"  TempMinCharge={t_ch_min:.1f}", f"  TempMinDisch={t_dis_min:.1f}", f"  ActivE_ResInt={act_e_res:.3f}", "  IAutoDech=0.001",
         f"  DureeVie20={life_yr:.1f}", f"  SOHEOL={soh_end:.2f}",
         *_emit_cubic_profile("CapaCourant", capa_curve, indent="  "),
         *_emit_cubic_profile("CapaTemper", temp_curve, indent="  "),

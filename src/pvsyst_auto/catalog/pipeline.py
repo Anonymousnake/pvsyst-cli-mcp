@@ -25,6 +25,7 @@ from pvsyst_auto.catalog.store import (
     validate_explicit_native_filename,
 )
 from pvsyst_auto.catalog.validator import validate_datasheet_physics
+from pvsyst_auto.components._physics_calib import extract_advanced_physics_kwargs
 from pvsyst_auto.components.single_diode import (
     synthesize_btr_from_datasheet,
     synthesize_ond_from_datasheet,
@@ -352,16 +353,11 @@ def audit_datasheet(request: dict[str, Any]) -> dict[str, Any]:
 
 
 def _synthesize_native_text(
-    ctype: str,
-    *,
-    manufacturer: str,
-    model: str,
-    values: dict[str, Any],
-    derived_metrics: dict[str, Any],
-    source_note: str,
-    cell_technology: str = "auto",
-    iam_preset: str = "auto",
+    ctype: str, *, manufacturer: str, model: str, values: dict[str, Any], derived_metrics: dict[str, Any],
+    source_note: str, cell_technology: str = "auto", iam_preset: str = "auto",
+    advanced_physics: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any], dict[str, Any] | None]:
+    adv_kwargs = extract_advanced_physics_kwargs(ctype, advanced_physics)
     if ctype == "PAN":
         bif_val = values.get("bifaciality_factor") if values.get("is_bifacial") else None
         text, meta = synthesize_pan_from_datasheet(
@@ -372,7 +368,7 @@ def _synthesize_native_text(
             technol=values["technol"], mu_isc_ma_per_c=values["mu_isc_ma_per_c"],
             mu_voc_mv_per_c=values["mu_voc_mv_per_c"], mu_pmp_pct_per_c=values["mu_pmp_pct_per_c"],
             bifaciality_factor=bif_val, vmax_iec_v=values["vmax_iec_v"], vmax_ul_v=values["vmax_ul_v"],
-            cell_technology=cell_technology, iam_preset=iam_preset, source_note=source_note,
+            cell_technology=cell_technology, iam_preset=iam_preset, source_note=source_note, **adv_kwargs,
         )
         return text, meta, None
 
@@ -387,7 +383,7 @@ def _synthesize_native_text(
             three_voltage_voltages=values.get("three_voltage_voltages"),
             three_voltage_effic_max=values.get("three_voltage_effic_max"),
             three_voltage_effic_euro=values.get("three_voltage_effic_euro"),
-            three_voltage_curves=values.get("three_voltage_curves"), source_note=source_note,
+            three_voltage_curves=values.get("three_voltage_curves"), source_note=source_note, **adv_kwargs,
         )
         return text, meta, None
 
@@ -406,7 +402,7 @@ def _synthesize_native_text(
         max_charge_current_a=i_ch, max_discharge_current_a=i_dis, cycle_life_80dod=values["cycle_life_80dod"],
         soh_eol=values["soh_eol"], lifetime_years_20c=values["lifetime_years_20c"],
         width_m=values["width_m"], height_m=values["height_m"], depth_m=values["depth_m"], weight_kg=values["weight_kg"],
-        source_note=source_note,
+        source_note=source_note, **adv_kwargs,
     )
     bess_spec = {
         "schema_version": 1, "manufacturer": manufacturer, "model": model,
@@ -568,12 +564,8 @@ def _build_index_entry(
 
 
 def synthesize_audited_candidate(
-    audit: dict[str, Any],
-    *,
-    verify_native: bool = False,
-    cli: Any | None = None,
-    cell_technology: str = "auto",
-    iam_preset: str = "auto",
+    audit: dict[str, Any], *, verify_native: bool = False, cli: Any | None = None,
+    cell_technology: str = "auto", iam_preset: str = "auto", advanced_physics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Synthesize and validate native PVsyst bytes directly from a ready `audit_datasheet` result."""
     ctype = audit["component_type"]
@@ -587,14 +579,9 @@ def synthesize_audited_candidate(
 
     try:
         native_text, synth_meta, bess_spec = _synthesize_native_text(
-            ctype,
-            manufacturer=mfr,
-            model=model,
-            values=values,
-            derived_metrics=audit["derived_metrics"],
-            source_note=source_note,
-            cell_technology=cell_technology,
-            iam_preset=iam_preset,
+            ctype, manufacturer=mfr, model=model, values=values, derived_metrics=audit["derived_metrics"],
+            source_note=source_note, cell_technology=cell_technology, iam_preset=iam_preset,
+            advanced_physics=advanced_physics,
         )
     except (ValueError, TypeError) as exc:
         return {

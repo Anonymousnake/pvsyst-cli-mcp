@@ -788,3 +788,349 @@ pub fn sweep_bess_batch_rs(
             .collect()
     }))
 }
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_dc_coupled_rs(
+    py: Python<'_>,
+    dt: f64,
+    day_keys: &Bound<'_, PyAny>,
+    weekends: &Bound<'_, PyAny>,
+    months: &Bound<'_, PyAny>,
+    hours: &Bound<'_, PyAny>,
+    pv_kw: &Bound<'_, PyAny>,
+    clipped_kw: &Bound<'_, PyAny>,
+    load_kw: &Bound<'_, PyAny>,
+    imp_rates: &Bound<'_, PyAny>,
+    exp_rates: &Bound<'_, PyAny>,
+    has_load: bool,
+    bess_kwh: f64,
+    pcs_kw: f64,
+    soc_min_f: f64,
+    soc_max_f: f64,
+    soc_init_f: f64,
+    reserve_f: f64,
+    rte: f64,
+    dc_dc_eff: f64,
+    inv_eff: f64,
+    ac_limit_kw: f64,
+    allow_grid_ch: bool,
+    peak_limit_cfg: Option<f64>,
+    max_daily_cycles: Option<f64>,
+    margin: f64,
+    has_dc: bool,
+    sc_ratio_no_load: f64,
+    win_flags: &[u8],
+    base_month_peaks: Vec<f64>,
+    max_load: f64,
+    strat_code: u8,
+) -> PyResult<(Vec<f64>, Vec<f64>)> {
+    if win_flags.len() < 624 || base_month_peaks.len() < 13 {
+        return Err(PyValueError::new_err("Invalid win_flags or base_month_peaks length"));
+    }
+    if strat_code > 3 {
+        return Err(PyValueError::new_err("strat_code must be in 0..=3"));
+    }
+    if !dc_dc_eff.is_finite() || !(0.5..=1.0).contains(&dc_dc_eff)
+        || !inv_eff.is_finite() || !(0.5..=1.0).contains(&inv_eff)
+        || !ac_limit_kw.is_finite() || ac_limit_kw < 0.0
+        || !margin.is_finite() || margin <= 0.0
+        || !sc_ratio_no_load.is_finite() || !(0.0..=1.0).contains(&sc_ratio_no_load)
+        || !max_load.is_finite() || max_load < 0.0
+    {
+        return Err(PyValueError::new_err("Scalar control parameters must be finite and in valid bounds"));
+    }
+    if let Some(pl) = peak_limit_cfg {
+        if !pl.is_finite() || pl < 0.0 {
+            return Err(PyValueError::new_err("peak_limit_cfg must be finite and >= 0"));
+        }
+    }
+    if let Some(mdc) = max_daily_cycles {
+        if !mdc.is_finite() || mdc <= 0.0 {
+            return Err(PyValueError::new_err("max_daily_cycles must be finite and > 0"));
+        }
+    }
+    if base_month_peaks.iter().any(|v| !v.is_finite() || *v < 0.0) {
+        return Err(PyValueError::new_err("base_month_peaks must contain finite non-negative numbers"));
+    }
+    let dk = extract_u32_vec(day_keys)?;
+    let wk = extract_u8_vec(weekends)?;
+    let mo = extract_u8_vec(months)?;
+    let hr = extract_u8_vec(hours)?;
+    let pv = extract_f64_vec(pv_kw)?;
+    let cl = extract_f64_vec(clipped_kw)?;
+    let ld = extract_f64_vec(load_kw)?;
+    let ir = extract_f64_vec(imp_rates)?;
+    let er = extract_f64_vec(exp_rates)?;
+    let n = pv.len();
+    if dk.len() != n || wk.len() != n || mo.len() != n || hr.len() != n
+        || cl.len() != n || ld.len() != n || ir.len() != n || er.len() != n
+    {
+        return Err(PyValueError::new_err("Series length mismatch"));
+    }
+    if pv.iter().any(|v| !v.is_finite() || *v < 0.0)
+        || cl.iter().any(|v| !v.is_finite() || *v < 0.0)
+        || ld.iter().any(|v| !v.is_finite() || *v < 0.0)
+        || ir.iter().any(|v| !v.is_finite())
+        || er.iter().any(|v| !v.is_finite())
+    {
+        return Err(PyValueError::new_err("Input series arrays must contain finite values (and non-negative power)"));
+    }
+    validate_bess_common(dt, rte, soc_min_f, soc_max_f, soc_init_f, reserve_f, &mo, &hr)?;
+    validate_hardware_pair(bess_kwh, pcs_kw)?;
+    let wf = win_flags.to_vec();
+
+    Ok(py.allow_threads(move || {
+        let eta_bat = rte.sqrt();
+        let eta_dc_ch = dc_dc_eff * eta_bat;
+        let eta_dc_dis = eta_bat * dc_dc_eff * inv_eff;
+        let eta_grid_ch = inv_eff * dc_dc_eff * eta_bat;
+
+        let e_min = bess_kwh * soc_min_f;
+        let e_max = bess_kwh * soc_max_f;
+        let usable_kwh = (e_max - e_min).max(0.0);
+        let reserve_kwh = bess_kwh * reserve_f;
+        let mut soc_kwh = (bess_kwh * soc_init_f).max(e_min).min(e_max);
+        let mut soc_pv_kwh = 0.0f64;
+
+        let peak_limit = match peak_limit_cfg {
+            Some(v) => v,
+            None => if has_load && max_load > 0.0 { (max_load - 0.5 * pcs_kw).max(0.0) } else { 0.0 },
+        };
+        let daily_dis_cap = match max_daily_cycles {
+            Some(c) if usable_kwh > 0.0 => c * usable_kwh,
+            _ => f64::INFINITY,
+        };
+
+        let mut pv_export_kwh = 0.0f64;
+        let mut grid_import_kwh = 0.0f64;
+        let mut self_cons_kwh = 0.0f64;
+        let mut bat_ch_dc_kwh = 0.0f64;
+        let mut bat_dis_ac_kwh = 0.0f64;
+        let mut bat_dis_dc_kwh = 0.0f64;
+        let mut pv_to_bat_kwh = 0.0f64;
+        let mut clipping_recovered_kwh = 0.0f64;
+        let mut baseline_clipped_kwh = 0.0f64;
+        let mut grid_to_bat_kwh = 0.0f64;
+        let mut grid_charge_cost = 0.0f64;
+        let mut export_rev = 0.0f64;
+        let mut baseline_bill = 0.0f64;
+        let mut actual_bill = 0.0f64;
+        let mut max_day_dis_kwh = 0.0f64;
+        let mut act_month_peaks = [0.0f64; 13];
+        let mut cur_day: i64 = -1;
+        let mut day_dis_kwh = 0.0f64;
+        let use_tou = strat_code == 1 || strat_code == 3;
+        let use_peak = strat_code == 2 || strat_code == 3;
+
+        for i in 0..n {
+            let d = dk[i] as i64;
+            if d != cur_day {
+                if day_dis_kwh > max_day_dis_kwh {
+                    max_day_dis_kwh = day_dis_kwh;
+                }
+                cur_day = d;
+                day_dis_kwh = 0.0;
+            }
+            let m = mo[i] as usize;
+            let h = hr[i] as usize;
+            let flag = wf[m * 48 + (if wk[i] != 0 { 24 } else { 0 }) + h];
+            let in_ch_win = (flag & 1) != 0;
+            let in_dis_win = (flag & 2) != 0;
+
+            let pv_ac_raw = pv[i];
+            let clip_dc_raw = cl[i];
+            let l_kw = if has_load { ld[i] } else { 0.0 };
+            let imp_r = ir[i];
+            let exp_r = er[i];
+
+            // Enforce shared hybrid inverter forward AC ceiling; route excess PV DC into clipping pool,
+            // and route any recoverable DC through available inverter headroom before clipping recovery.
+            let (mut pv_ac, mut clip_dc) = if pv_ac_raw > ac_limit_kw {
+                (ac_limit_kw, clip_dc_raw + (pv_ac_raw - ac_limit_kw) / inv_eff)
+            } else {
+                (pv_ac_raw, clip_dc_raw)
+            };
+            if clip_dc > 0.0 && pv_ac < ac_limit_kw {
+                let dc_to_ac = clip_dc.min((ac_limit_kw - pv_ac) / inv_eff);
+                pv_ac += dc_to_ac * inv_eff;
+                clip_dc -= dc_to_ac;
+            }
+            baseline_clipped_kwh += clip_dc * dt;
+
+            let direct_pv = if has_load { pv_ac.min(l_kw) } else { 0.0 };
+            let surplus_ac = (pv_ac - direct_pv).max(0.0);
+            let net_load = (l_kw - direct_pv).max(0.0);
+
+            let mut p_clip_dc = 0.0f64;
+            let mut p_pv_dc = 0.0f64;
+            let mut p_grid_ac = 0.0f64;
+            let mut p_dis_ac = 0.0f64;
+            let mut pv_dis_ac = 0.0f64;
+            let mut export_ac = surplus_ac;
+
+            if bess_kwh > 0.0 && pcs_kw > 0.0 {
+                if clip_dc > 0.0 && soc_kwh < e_max {
+                    let room_dc_kw = (e_max - soc_kwh) / (dt * eta_dc_ch);
+                    p_clip_dc = clip_dc.min(pcs_kw).min(room_dc_kw);
+                    let added_e = p_clip_dc * dt * eta_dc_ch;
+                    soc_kwh = (soc_kwh + added_e).min(e_max);
+                    soc_pv_kwh = (soc_pv_kwh + added_e).min(soc_kwh);
+                }
+                let mut rem_pcs = (pcs_kw - p_clip_dc).max(0.0);
+
+                let want_pv_ch = (surplus_ac > 0.0) && ((!use_tou) || in_ch_win || (has_load && !in_dis_win));
+                if want_pv_ch && rem_pcs > 0.0 && soc_kwh < e_max {
+                    let surplus_dc = surplus_ac / inv_eff;
+                    let room_dc_kw = (e_max - soc_kwh) / (dt * eta_dc_ch);
+                    p_pv_dc = surplus_dc.min(rem_pcs).min(room_dc_kw);
+                    let added_e = p_pv_dc * dt * eta_dc_ch;
+                    soc_kwh = (soc_kwh + added_e).min(e_max);
+                    soc_pv_kwh = (soc_pv_kwh + added_e).min(soc_kwh);
+                    rem_pcs = (rem_pcs - p_pv_dc).max(0.0);
+                }
+
+                let pv_ac_after_ch = (pv_ac - p_pv_dc * inv_eff).max(0.0);
+                export_ac = (surplus_ac - p_pv_dc * inv_eff).max(0.0);
+
+                if use_tou && allow_grid_ch && in_ch_win && rem_pcs > 0.0 && soc_kwh < e_max
+                    && p_pv_dc <= 1e-9 && p_clip_dc <= 1e-9 && pv_ac_after_ch <= 1e-9
+                {
+                    let room_ac_kw = (e_max - soc_kwh) / (dt * eta_grid_ch);
+                    let mut max_g_kw = rem_pcs.min(ac_limit_kw).min(room_ac_kw);
+                    if has_load && (has_dc || peak_limit_cfg.is_some()) {
+                        let base_pk = base_month_peaks[m];
+                        let cap_pk = if peak_limit_cfg.is_some() && base_pk > 0.0 {
+                            peak_limit.min(base_pk)
+                        } else if peak_limit_cfg.is_some() {
+                            peak_limit
+                        } else {
+                            base_pk
+                        };
+                        let headroom = (cap_pk * margin - net_load).max(0.0);
+                        max_g_kw = max_g_kw.min(headroom);
+                    }
+                    if max_g_kw > 0.0 {
+                        p_grid_ac = max_g_kw;
+                        soc_kwh = (soc_kwh + p_grid_ac * dt * eta_grid_ch).min(e_max);
+                    }
+                }
+
+                if p_grid_ac <= 1e-9 && p_pv_dc <= 1e-9 && p_clip_dc <= 1e-9
+                    && soc_kwh > e_min && day_dis_kwh < daily_dis_cap
+                {
+                    let inv_headroom = (ac_limit_kw - pv_ac_after_ch).max(0.0);
+                    let cyc_ac_cap = if daily_dis_cap.is_finite() {
+                        ((daily_dis_cap - day_dis_kwh) * eta_dc_dis / dt).max(0.0)
+                    } else {
+                        pcs_kw
+                    };
+                    let max_dis_all = pcs_kw
+                        .min(inv_headroom)
+                        .min((soc_kwh - e_min) * eta_dc_dis / dt)
+                        .min(cyc_ac_cap);
+                    let max_dis_res = pcs_kw
+                        .min(inv_headroom)
+                        .min((soc_kwh - reserve_kwh).max(0.0) * eta_dc_dis / dt)
+                        .min(cyc_ac_cap);
+
+                    if has_load && net_load > 0.0 {
+                        if use_peak && net_load > peak_limit {
+                            let need_peak = net_load - peak_limit;
+                            p_dis_ac = need_peak.min(max_dis_all);
+                            if use_tou && in_dis_win && p_dis_ac < net_load {
+                                let extra = (net_load - p_dis_ac).min((max_dis_res - p_dis_ac).max(0.0));
+                                p_dis_ac += extra;
+                            }
+                        } else if (!use_peak) && ((!use_tou) || in_dis_win) {
+                            p_dis_ac = net_load.min(max_dis_res);
+                        } else if use_peak && use_tou && in_dis_win {
+                            p_dis_ac = net_load.min(max_dis_res);
+                        }
+                    } else if (!has_load) && use_tou && in_dis_win {
+                        p_dis_ac = max_dis_res;
+                    }
+
+                    if p_dis_ac > 0.0 {
+                        let dis_bat_kwh = p_dis_ac * dt / eta_dc_dis;
+                        let pv_frac = if soc_kwh > 1e-12 {
+                            (soc_pv_kwh / soc_kwh).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        pv_dis_ac = p_dis_ac * pv_frac;
+                        soc_kwh = (soc_kwh - dis_bat_kwh).max(e_min);
+                        soc_pv_kwh = (soc_pv_kwh - dis_bat_kwh * pv_frac).max(0.0).min(soc_kwh);
+                        day_dis_kwh += dis_bat_kwh;
+                        bat_dis_dc_kwh += dis_bat_kwh;
+                    }
+                }
+            }
+
+            let import_ac = if !has_load {
+                p_grid_ac
+            } else {
+                (net_load - p_dis_ac).max(0.0) + p_grid_ac
+            };
+
+            if import_ac > act_month_peaks[m] {
+                act_month_peaks[m] = import_ac;
+            }
+
+            let e_imp = import_ac * dt;
+            let (e_exp_pv, e_sc_pv, b_bill, a_bill, e_rev) = if has_load {
+                (
+                    export_ac * dt,
+                    (direct_pv + net_load.min(pv_dis_ac)) * dt,
+                    l_kw * dt * imp_r,
+                    e_imp * imp_r,
+                    export_ac * dt * exp_r,
+                )
+            } else {
+                let pv_tot = (export_ac + pv_dis_ac) * dt;
+                let grid_dis_tot = (p_dis_ac - pv_dis_ac).max(0.0) * dt;
+                let sc_pv = pv_tot * sc_ratio_no_load;
+                let exp_pv = pv_tot - sc_pv;
+                (exp_pv, sc_pv, sc_pv * imp_r, e_imp * imp_r, (exp_pv + grid_dis_tot) * exp_r)
+            };
+
+            pv_export_kwh += e_exp_pv;
+            grid_import_kwh += e_imp;
+            self_cons_kwh += e_sc_pv;
+            bat_ch_dc_kwh += (p_clip_dc + p_pv_dc) * dt + p_grid_ac * inv_eff * dt;
+            bat_dis_ac_kwh += p_dis_ac * dt;
+            pv_to_bat_kwh += (p_clip_dc + p_pv_dc) * dt;
+            clipping_recovered_kwh += p_clip_dc * dt;
+            let g2b_kwh = p_grid_ac * dt;
+            grid_to_bat_kwh += g2b_kwh;
+            grid_charge_cost += g2b_kwh * imp_r;
+            baseline_bill += b_bill;
+            actual_bill += a_bill;
+            export_rev += e_rev;
+        }
+        if day_dis_kwh > max_day_dis_kwh {
+            max_day_dis_kwh = day_dis_kwh;
+        }
+
+        (
+            vec![
+                pv_export_kwh,
+                grid_import_kwh,
+                self_cons_kwh,
+                bat_ch_dc_kwh,
+                bat_dis_ac_kwh,
+                bat_dis_dc_kwh,
+                pv_to_bat_kwh,
+                clipping_recovered_kwh,
+                baseline_clipped_kwh,
+                grid_to_bat_kwh,
+                grid_charge_cost,
+                export_rev,
+                baseline_bill,
+                actual_bill,
+                max_day_dis_kwh,
+            ],
+            act_month_peaks.to_vec(),
+        )
+    }))
+}

@@ -56,6 +56,7 @@ class EconomicsReplacementEvent(_StrictModel):
     year: Annotated[StrictInt, Field(ge=1, le=50)]
     cost: StrictNum
     label: StrictStr | None = None
+    replaces_battery: StrictBool = False
 class EconomicsTouPeriod(_StrictModel):
     name: StrictStr
     hours: Annotated[list[StrictInt], Field(min_length=1, max_length=24)]
@@ -129,6 +130,19 @@ class EconomicsOpexTier(_StrictModel):
     extra_annual_opex: StrictNum | None = None
     escalate: StrictBool = False
     label: StrictStr | None = None
+class EconomicsBessAugmentationConfig(_StrictModel):
+    """Optional 25-year BESS SOH degradation, capacity augmentation tranches, and LCOS schedule."""
+    enabled: StrictBool = True
+    calendar_fade_pct_per_year: Annotated[StrictNum, Field(ge=0.0, le=15.0)] = 2.0
+    cycle_fade_pct_per_1000_efc: Annotated[StrictNum, Field(ge=0.0, le=25.0)] = 3.0
+    min_soh_threshold: Annotated[StrictNum, Field(ge=0.50, le=0.98)] = 0.80
+    target_soh: Annotated[StrictNum, Field(ge=0.60, le=1.05)] = 1.00
+    augmentation_cost_per_kwh: Annotated[StrictNum, Field(ge=0.0)] | None = None
+    annual_cost_decline_pct: Annotated[StrictNum, Field(ge=-10.0, le=25.0)] = 4.0
+    augmentation_years: list[Annotated[StrictInt, Field(ge=1, le=50)]] | None = None
+    annual_efc: Annotated[StrictNum, Field(ge=0.0, le=1500.0)] | None = None
+    bess_opex_pct_capex: Annotated[StrictNum, Field(ge=0.0, le=20.0)] = 1.5
+    charging_cost_per_kwh: Annotated[StrictNum, Field(ge=0.0)] = 0.0
 class EconomicsFinancialConfig(_StrictModel):
     currency: StrictStr = "CNY"
     project_life_years: Annotated[StrictInt, Field(ge=1, le=50)] = 25
@@ -153,6 +167,7 @@ class EconomicsFinancialConfig(_StrictModel):
     battery_replacement_cost_ratio: StrictNum | None = None
     battery_replacement_cost: StrictNum | None = None
     replacement_events: list[EconomicsReplacementEvent] | None = None
+    bess_augmentation: EconomicsBessAugmentationConfig | None = None
     p50_p90: P50P90Spec | None = None
     uncertainty: P50P90Spec | None = None
 
@@ -225,6 +240,10 @@ class BessSizingParams(_StrictModel):
     monthly_charge_hours: dict[StrictStr, Annotated[list[StrictInt], Field(max_length=24)]] | None = None
     monthly_discharge_hours: dict[StrictStr, Annotated[list[StrictInt], Field(max_length=24)]] | None = None
     grid_charge_peak_margin: Annotated[StrictNum, Field(gt=0.5, le=1.0)] = 0.98
+    coupling: Literal["ac_coupled", "analytical_dc_coupled"] = "ac_coupled"
+    dc_dc_efficiency: Annotated[StrictNum, Field(ge=0.5, le=1.0)] = 0.98
+    inverter_efficiency: Annotated[StrictNum, Field(ge=0.5, le=1.0)] = 0.98
+    inverter_ac_limit_kw: Annotated[StrictNum, Field(ge=0.0)] | None = None
 class BessVerifyConfig(_StrictModel):
     project: StrictStr
     source_variant: StrictStr

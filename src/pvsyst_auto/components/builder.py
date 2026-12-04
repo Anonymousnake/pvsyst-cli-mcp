@@ -24,6 +24,7 @@ from pvsyst_auto.components.editor import (
     replace_value,
     write_points,
 )
+from pvsyst_auto.components._physics_calib import extract_advanced_physics_kwargs
 from pvsyst_auto.components.single_diode import (
     synthesize_btr_from_datasheet,
     synthesize_ond_from_datasheet,
@@ -412,7 +413,7 @@ def build_datasheet_web_queries(
 
 def _build_zero_template_candidate(
     component_type, *, manufacturer, model, values, source_note, chemistry="LFP",
-    cell_technology="auto", iam_preset="auto",
+    cell_technology="auto", iam_preset="auto", advanced_physics=None,
 ):
     """Synthesize a complete PVsyst 8.1.7 PAN, OND, or BTR directly from cited datasheet values."""
     conversions = []
@@ -447,6 +448,8 @@ def _build_zero_template_candidate(
         if field not in parsed:
             defaulted[field] = {"value": value, "unit": unit, "impact": impact, "reason": reason}
 
+    adv_kwargs = extract_advanced_physics_kwargs(component_type, advanced_physics)
+
     if component_type == "BTR":
         text, meta = synthesize_btr_from_datasheet(
             manufacturer=manufacturer, model=model, chemistry=chemistry,
@@ -457,6 +460,7 @@ def _build_zero_template_candidate(
             cycle_life_80dod=opt_int("CycleLife80DOD"), soh_eol=opt("SOHEOL", 0.80),
             lifetime_years_20c=opt("DureeVie20"), width_m=opt("Width", 0.60), height_m=opt("Height", 0.25),
             depth_m=opt("Depth", 0.55), weight_kg=opt("Weight", 85.0), source_note=source_note,
+            **adv_kwargs,
         )
         _mark_default("VNom", meta["nominal_voltage_v"], "V", "electrical", "derived from cell count x nominal cell voltage")
         _mark_default("NCellSerie", meta["n_cells_s"], "count", "electrical", "derived from VNom or default module series count")
@@ -494,6 +498,7 @@ def _build_zero_template_candidate(
             mu_pmp_pct_per_c=opt("muPmpReq", -0.32), bifaciality_factor=opt("BifacialityFactor"),
             vmax_iec_v=opt("VMaxIEC", 1500.0), vmax_ul_v=opt("VMaxUL", 1500.0),
             cell_technology=cell_technology, iam_preset=iam_preset, source_note=source_note,
+            **adv_kwargs,
         )
         _mark_default("NCelS", 72, "count", "electrical", "default 72 series cells per half-cut string")
         _mark_default("NCelP", 2, "count", "electrical", "default 2 parallel twin half-cell strings")
@@ -519,7 +524,7 @@ def _build_zero_template_candidate(
             width_m=opt("Width", 0.70), height_m=opt("Height", 0.65), depth_m=opt("Depth", 0.35),
             weight_kg=opt("Weight", 75.0), three_voltage_voltages=tri("VNomEff"),
             three_voltage_effic_max=tri("EfficMaxV"), three_voltage_effic_euro=tri("EfficEuroV"),
-            source_note=source_note,
+            source_note=source_note, **adv_kwargs,
         )
         pnom_w = pnom_kw * 1000.0
         _mark_default("PMaxOUT", pnom_kw, "kW", "electrical", "defaulted equal to PNomConv")
@@ -588,7 +593,7 @@ def _commit_sourced_component(
 def build_sourced_component(store, *, component_type, new_name, manufacturer, model, sources, declarations,
                             template_name=None, chemistry="LFP", source_library="workspace",
                             dry_run=True, acknowledge_inherited_model=False, strict_lexer=False,
-                            cell_technology="auto", iam_preset="auto"):
+                            cell_technology="auto", iam_preset="auto", advanced_physics=None):
     """Preview or create a new component from cited values (template-derived or zero-template)."""
     result = {"status": "blocked", "stage": "preflight", "dry_run": dry_run, "issues": [], "warnings": [],
               "provenance": [], "component_created": False, "artifacts": {}, "model_refitted": False}
@@ -633,6 +638,7 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
                     component_type, manufacturer=manufacturer, model=model, values=binding["values"],
                     source_note=source_note, chemistry=chemistry,
                     cell_technology=cell_technology, iam_preset=iam_preset,
+                    advanced_physics=advanced_physics,
                 )
                 bom = not candidate.isascii()
                 data, validation, _ = _validate_candidate_bytes(store, component_type, candidate, bom=bom)
@@ -660,6 +666,7 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
                 result.update(
                     status="needs_review", stage="preview", model_refitted=(component_type == "PAN"),
                     synthesized=True, synthesized_metadata=synth_meta,
+                    **({"advanced_physics": advanced_physics} if advanced_physics else {}),
                     defaulted_fields=defaulted_fields,
                     **({"recommended_web_queries": web_queries} if web_queries else {}),
                     artifacts={"component": str(target), "source_record": str(manifest)},
@@ -676,6 +683,8 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
                     dry_run=dry_run, issue=issue,
                 )
 
+            if advanced_physics:
+                raise ValueError("advanced_physics is only supported in zero-template synthesis (omit template_name)")
             original_path = store._path(component_type, template_name, source_library)
             original = store._read(original_path)
             text = store._text(component_type, original)[1]

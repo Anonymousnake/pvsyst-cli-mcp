@@ -56,7 +56,16 @@ def validate_bess_params(bess_params_raw: dict[str, Any] | None) -> dict[str, An
         "monthly_charge_hours": bp_raw.get("monthly_charge_hours"),
         "monthly_discharge_hours": bp_raw.get("monthly_discharge_hours"),
         "grid_charge_peak_margin": _finite(bp_raw.get("grid_charge_peak_margin", 0.98), "bess_params.grid_charge_peak_margin", minimum=0.5, maximum=1.0),
+        "coupling": str(bp_raw.get("coupling", "ac_coupled")).strip(),
+        "dc_dc_efficiency": _finite(bp_raw.get("dc_dc_efficiency", 0.98), "bess_params.dc_dc_efficiency", minimum=0.5, maximum=1.0),
+        "inverter_efficiency": _finite(bp_raw.get("inverter_efficiency", 0.98), "bess_params.inverter_efficiency", minimum=0.5, maximum=1.0),
+        "inverter_ac_limit_kw": (
+            _finite(bp_raw["inverter_ac_limit_kw"], "bess_params.inverter_ac_limit_kw", minimum=0.0)
+            if bp_raw.get("inverter_ac_limit_kw") is not None else None
+        ),
     }
+    if bp["coupling"] not in ("ac_coupled", "analytical_dc_coupled"):
+        raise ValueError("bess_params.coupling must be 'ac_coupled' or 'analytical_dc_coupled'")
     if bp["soc_min"] >= bp["soc_max"]:
         raise ValueError("bess_params.soc_min must be < bess_params.soc_max")
     reserve = bp["demand_reserve_soc"]

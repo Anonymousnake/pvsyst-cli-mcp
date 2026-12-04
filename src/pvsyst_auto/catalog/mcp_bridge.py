@@ -231,6 +231,7 @@ def _build_unified_strict_component(
     catalog_attributes: dict[str, Any] | None,
     cell_technology: str = "auto",
     iam_preset: str = "auto",
+    advanced_physics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Single-bind, single-audit, single-synthesis, dual-preflight MCP build path."""
     result: dict[str, Any] = {
@@ -330,6 +331,7 @@ def _build_unified_strict_component(
 
         cand = synthesize_audited_candidate(
             audit_res, cell_technology=cell_technology, iam_preset=iam_preset,
+            advanced_physics=advanced_physics,
         )
         if not cand["ok"]:
             return {
@@ -482,6 +484,7 @@ def build_mcp_sourced_component(
     catalog_attributes: dict[str, Any] | None = None,
     cell_technology: str = "auto",
     iam_preset: str = "auto",
+    advanced_physics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """MCP entrypoint coordinating legacy template/zero-template builds with strict catalog mode."""
     has_catalog_opts = bool(
@@ -491,7 +494,7 @@ def build_mcp_sourced_component(
         or catalog_attributes is not None
     )
     if template_name is not None:
-        if has_catalog_opts:
+        if has_catalog_opts or advanced_physics:
             return {
                 "status": "blocked",
                 "stage": "preflight",
@@ -500,7 +503,7 @@ def build_mcp_sourced_component(
                 "issues": [{
                     "field": "template_name",
                     "message": (
-                        "strict_audit, accepted_assumptions, catalog_dir, and catalog_attributes "
+                        "strict_audit, accepted_assumptions, catalog_dir, catalog_attributes, and advanced_physics "
                         "are only supported in zero-template mode (omit template_name)"
                     ),
                 }],
@@ -540,6 +543,7 @@ def build_mcp_sourced_component(
             catalog_attributes=catalog_attributes,
             cell_technology=cell_technology,
             iam_preset=iam_preset,
+            advanced_physics=advanced_physics,
         )
 
     # Pure legacy zero-template path (no strict_audit / no catalog_dir): keep behavior + attach advisory physics check.
@@ -559,6 +563,7 @@ def build_mcp_sourced_component(
         strict_lexer=strict_audit,
         cell_technology=cell_technology,
         iam_preset=iam_preset,
+        advanced_physics=advanced_physics,
     )
     from pvsyst_auto.catalog.specs import normalize_datasheet_fields
     from pvsyst_auto.catalog.validator import validate_datasheet_physics

@@ -14,7 +14,10 @@ from pvsyst_auto.engineering._economics_helpers import (
     FULL_YEAR_MIN_HOURS, apply_loss_carryforward as _apply_loss_carryforward, build_withheld_financials,
     compute_sensitivity as _compute_sensitivity_helper, format_multi_root_warning, resolve_irr,
     resolve_year_opex as _resolve_year_opex, summarize_economics_status,
+    validate_cit_config as _validate_cit, validate_financing_config as _validate_financing,
+    validate_vat_config as _validate_vat,
 )
+from pvsyst_auto.engineering._bess_augmentation import build_bess_augmentation_plan, validate_bess_augmentation
 from pvsyst_auto.engineering._monte_carlo import MAX_AGGREGATE_MONTE_CARLO_TRIALS, compute_monte_carlo, validate_monte_carlo
 from pvsyst_auto.engineering._settlement_fast import compile_tou_rate_table, settle_columnar_year1
 from pvsyst_auto.native.cli import parse_batch_results
@@ -32,48 +35,6 @@ def _strict_bool(raw: dict, key: str, label: str, default: bool) -> bool:
     return val
 def _opt_fin(raw: dict, key: str, label: str, **kw) -> float | None:
     return _finite(raw[key], label, **kw) if raw.get(key) is not None else None
-def _validate_vat(raw_vat: dict | None) -> dict | None:
-    if raw_vat is None: return None
-    if not isinstance(raw_vat, dict): raise ValueError("financial.vat must be an object")
-    rate_pct = _finite(raw_vat.get("rate_pct", 0.0), "financial.vat.rate_pct", minimum=0.0, maximum=50.0)
-    includes_vat = _strict_bool(raw_vat, "tariff_includes_vat", "financial.vat.tariff_includes_vat", True)
-    input_credit = _opt_fin(raw_vat, "input_vat_credit", "financial.vat.input_vat_credit", minimum=0.0)
-    ded_share = _opt_fin(raw_vat, "deductible_capex_share", "financial.vat.deductible_capex_share", minimum=0.0, maximum=1.0)
-    if input_credit is not None and ded_share is not None:
-        raise ValueError("financial.vat: specify either input_vat_credit or deductible_capex_share, not both")
-    return {"rate_pct": rate_pct, "tariff_includes_vat": includes_vat, "input_vat_credit": input_credit,
-        "deductible_capex_share": ded_share,
-        "surtax_pct": _finite(raw_vat.get("surtax_pct", 0.0), "financial.vat.surtax_pct", minimum=0.0, maximum=50.0),
-        "opex_input_vat_pct": _finite(raw_vat.get("opex_input_vat_pct", 0.0), "financial.vat.opex_input_vat_pct", minimum=0.0, maximum=50.0),
-    }
-def _validate_cit(raw_cit: dict | None, life: int) -> dict | None:
-    if raw_cit is None: return None
-    if not isinstance(raw_cit, dict): raise ValueError("financial.cit must be an object")
-    dep_raw = raw_cit.get("depreciation_years")
-    dep_years = life if dep_raw is None else _int_range(dep_raw, "financial.cit.depreciation_years", 1, 50)
-    return {"rate_pct": _finite(raw_cit.get("rate_pct", 0.0), "financial.cit.rate_pct", minimum=0.0, maximum=60.0),
-        "exempt_years": _int_range(raw_cit.get("exempt_years", 0), "financial.cit.exempt_years", 0, 30),
-        "half_rate_years": _int_range(raw_cit.get("half_rate_years", 0), "financial.cit.half_rate_years", 0, 30),
-        "depreciation_years": dep_years,
-        "residual_value_pct": _finite(raw_cit.get("residual_value_pct", 0.0), "financial.cit.residual_value_pct", minimum=0.0, maximum=50.0),
-        "loss_carryforward_years": _int_range(raw_cit.get("loss_carryforward_years", 5), "financial.cit.loss_carryforward_years", 0, 50),
-    }
-def _validate_financing(raw_fin: dict | None) -> dict | None:
-    if raw_fin is None: return None
-    if not isinstance(raw_fin, dict): raise ValueError("financial.financing must be an object")
-    tenor = _int_range(raw_fin.get("loan_tenor_years", 15), "financial.financing.loan_tenor_years", 1, 50)
-    grace = _int_range(raw_fin.get("loan_grace_years", 0), "financial.financing.loan_grace_years", 0, 10)
-    if grace >= tenor: raise ValueError("financial.financing.loan_grace_years must be strictly less than loan_tenor_years")
-    method = raw_fin.get("repayment_method", "equal_principal")
-    if method not in ("equal_principal", "equal_payment"):
-        raise ValueError("financial.financing.repayment_method must be 'equal_principal' or 'equal_payment'")
-    return {
-        "equity_ratio_pct": _finite(raw_fin.get("equity_ratio_pct", 100.0), "financial.financing.equity_ratio_pct", minimum=1.0, maximum=100.0),
-        "loan_tenor_years": tenor, "loan_grace_years": grace,
-        "loan_interest_rate_pct": _finite(raw_fin.get("loan_interest_rate_pct", 0.0), "financial.financing.loan_interest_rate_pct", minimum=0.0, maximum=30.0),
-        "repayment_method": method,
-        "equity_discount_rate_pct": _opt_fin(raw_fin, "equity_discount_rate_pct", "financial.financing.equity_discount_rate_pct", minimum=0.0, maximum=50.0),
-    }
 def _validate_opex_tiers(raw_tiers: list | None, life: int) -> list[dict]:
     if not raw_tiers: return []
     if not isinstance(raw_tiers, list): raise ValueError("financial.opex_tiers must be a list of tier objects")
@@ -177,8 +138,11 @@ def _parse_replacement_events(raw_events: Any, life: int, prefix: str, *, scenar
             if type(yr) is not int or not 1 <= yr <= life:
                 raise ValueError(f"{prefix}.replacement_events[{idx}].year out of project life")
         else: yr = _int_range(yr, f"{prefix}.replacement_events[{idx}].year", 1, life)
+        replaces_bat = ev.get("replaces_battery", False)
+        if type(replaces_bat) is not bool:
+            raise ValueError(f"{prefix}.replacement_events[{idx}].replaces_battery must be a boolean")
         events.append({"year": yr, "cost": _finite(ev.get("cost"), f"{prefix}.replacement_events[{idx}].cost", minimum=0.0),
-            "label": str(ev.get("label") or f"replacement_year_{yr}").strip()})
+            "label": str(ev.get("label") or f"replacement_year_{yr}").strip(), "replaces_battery": replaces_bat})
     return events
 def _validate_financial(financial: dict | None) -> dict:
     raw = dict(financial or {})
@@ -210,6 +174,7 @@ def _validate_financial(financial: dict | None) -> dict:
         "battery_replacement_cost_ratio": _opt_fin(raw, "battery_replacement_cost_ratio", "financial.battery_replacement_cost_ratio", minimum=0.0, maximum=2.0),
         "battery_replacement_cost": _opt_fin(raw, "battery_replacement_cost", "financial.battery_replacement_cost", minimum=0.0),
         "replacement_events": _parse_replacement_events(raw.get("replacement_events"), life, "financial"),
+        "bess_augmentation": validate_bess_augmentation(raw.get("bess_augmentation"), life),
         "p50_p90": resolve_p50_p90_config(raw.get("p50_p90"), raw.get("uncertainty"))}
 def _lookup_rate(stamp, tariff: dict) -> tuple[str, float, float]:
     """Return (period_name, import_rate, export_rate) for a given timestamp."""
@@ -271,7 +236,7 @@ def _settle_multi_csv_year1(csv_paths: list[Path], weights: list[float], tariff:
     if all(item is not None for item in col_loaded):
         settled = settle_columnar_year1(readers, [item[0] for item in col_loaded], weights, col_loaded[0][1], tariff)
         monthly, hourly_prof, tou_breakdown, totals = settled["monthly"], settled["hourly_prof"], settled["tou_breakdown"], settled["totals"]
-        has_load, has_storage, any_uninferable_load = settled["has_load"], settled["has_storage"], settled["any_uninferable_load"]
+        has_load, has_storage, has_bdis, any_uninferable_load = settled["has_load"], settled["has_storage"], settled["has_battery_discharge"], settled["any_uninferable_load"]
         month_uninferable, month_verified_load, missing_data_cells = settled["month_uninferable"], settled["month_verified_load"], settled["missing_data_cells"]
     else:
         for r in readers:
@@ -284,7 +249,7 @@ def _settle_multi_csv_year1(csv_paths: list[Path], weights: list[float], tariff:
         _tot_fields = ("pv_export_kwh", "gross_export_kwh", "net_grid_energy_kwh", "night_auxiliary_import_kwh", "grid_import_kwh", "load_kwh", "self_consumed_kwh", "battery_charge_kwh", "battery_discharge_kwh", "export_revenue", "baseline_grid_bill", "actual_grid_bill", "avoided_import_savings")
         totals = dict.fromkeys(_tot_fields, 0.0)
         per_meta: list[dict[str, Any]] = []
-        has_load = has_storage = any_uninferable_load = False
+        has_load = has_storage = has_bdis = any_uninferable_load = False
         month_uninferable = {m: False for m in range(1, 13)}
         month_verified_load = {m: False for m in range(1, 13)}
         missing_data_cells: dict[str, int] = {}
@@ -300,9 +265,10 @@ def _settle_multi_csv_year1(csv_paths: list[Path], weights: list[float], tariff:
             if not per_meta:
                 per_meta = [{"reader": r, "idx": r.idx, "export_col": "EToGrid" if "EToGrid" in r.idx else "E_Grid",
                     "has_load": "E_User" in r.idx, "has_import": "EFrGrid" in r.idx, "has_solar": "E_Solar" in r.idx,
-                    "has_signed_net": "E_Grid" in r.idx, "has_storage": ("EBatCh" in r.idx or "EBatDis" in r.idx)} for r in readers]
+                    "has_signed_net": "E_Grid" in r.idx, "has_storage": ("EBatCh" in r.idx or "EBatDis" in r.idx), "has_bdis": "EBatDis" in r.idx} for r in readers]
                 has_load = any(m["has_load"] for m in per_meta)
                 has_storage = any(m["has_storage"] for m in per_meta)
+                has_bdis = any(m["has_bdis"] for m in per_meta) and all(m["has_bdis"] for m in per_meta if m["has_storage"])
                 any_uninferable_load = any(m["has_load"] and not m["has_import"] and not m["has_solar"] and not m["has_signed_net"] for m in per_meta)
             self_cons = inferred_self_cons = e_exp = gross_exp = net_grid = night_aux = e_user = billable_load = e_imp = e_bat_ch = e_bat_dis = 0.0
             for meta, w, (_, row, dt_k) in zip(per_meta, weights, items):
@@ -454,7 +420,7 @@ def _settle_multi_csv_year1(csv_paths: list[Path], weights: list[float], tariff:
     merged_sources = [{"csv_name": p.name, "weight": round(w, 6)} for p, w in zip(csv_paths, weights)] if len(csv_paths) > 1 else None
     return {"rows": rows, "step_minutes": eff_step_min, "coverage_hours": coverage_hours, "is_full_year": is_full_year,
         "data_complete": data_complete, "missing_data_cells": dict(sorted(missing_data_cells.items())),
-        "has_load": has_load, "has_storage": has_storage,
+        "has_load": has_load, "has_storage": has_storage, "has_battery_discharge": has_bdis,
         "year1_energy_kwh": total_pv_utilized_kwh, "year1_energy_benefit": year1_energy_benefit,
         "year1_demand_savings": year1_demand_savings, "year1_gross_benefit": year1_energy_benefit + year1_demand_savings,
         "energy_summary": {k: round(v, 2) for k, v in totals.items()}, "demand_charge_summary": demand_summary,
@@ -802,7 +768,19 @@ def evaluate_economics(*, workspace: Path | None = None, scenarios: list[dict] |
             elif not settlement["is_full_year"]:
                 eval_scope = "interval_settlement_only"
                 withhold_reason = f"partial_period ({settlement['coverage_hours']:g}h < {FULL_YEAR_MIN_HOURS:g}h)"
+        bess_aug_plan: dict | None = None
         if eval_scope == "annual_projection":
+            if fin_cfg["bess_augmentation"] is not None and bat_kwh > 0.0:
+                bat_full_repls = [ev for ev in sc_replacements if (ev is bat_rep_ev or ev.get("replaces_battery") is True)]
+                aug_evs, bess_aug_plan = build_bess_augmentation_plan(aug_cfg=fin_cfg["bess_augmentation"], battery_kwh=bat_kwh,
+                    battery_capex_per_kwh=fin_cfg["battery_capex_per_kwh"], life=fin_cfg["project_life_years"],
+                    discount_rate_pct=fin_cfg["discount_rate_pct"], currency=fin_cfg["currency"],
+                    annual_discharge_kwh=(settlement["energy_summary"].get("battery_discharge_kwh") if settlement else None),
+                    has_measured_discharge=bool(settlement and settlement.get("has_battery_discharge")),
+                    full_replacement_events=bat_full_repls)
+                sc_replacements.extend(aug_evs)
+                if sc_anchors is None and bess_aug_plan.get("enabled") and any(min(r["soh_pre_augmentation"], r["soh_end"]) < 0.90 for r in bess_aug_plan["schedule"]):
+                    sc_warnings.append("bess_augmentation books augmentation/replacement CAPEX into project cashflows and derates standalone LCOS throughput by SOH; combined Year-1 revenues follow the PV degradation curve unless yearly_energy_kwh anchors are supplied.")
             metrics = _compute_cashflow_metrics(
                 year1_energy_kwh=y1_energy, year1_gross_benefit=y1_benefit, year1_demand_savings=y1_demand_savings,
                 capex_total=capex, base_annual_opex=opex, replacement_events=sc_replacements, financial=fin_cfg, dc_kw=dc_kw,
@@ -839,6 +817,7 @@ def evaluate_economics(*, workspace: Path | None = None, scenarios: list[dict] |
             entry["ageing_anchors_kwh"] = {str(y): round(v, 2) for y, v in sorted(sc_anchors.items())}
         if sens_result is not None: entry["sensitivity"] = sens_result
         if mc_result is not None: entry["monte_carlo"] = mc_result
+        if bess_aug_plan is not None and bess_aug_plan.get("enabled"): entry["bess_augmentation"] = bess_aug_plan
         if sc.get("batch_parameters"): entry["batch_parameters"] = sc["batch_parameters"]
         if settlement is not None:
             esum = settlement["energy_summary"]

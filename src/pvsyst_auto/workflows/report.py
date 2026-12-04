@@ -388,7 +388,7 @@ def _build_p50_exceedance_figure(p50_entries: list[tuple[str, dict[str, Any]]], 
 def generate_report(
     *, workspace: Path | None = None, store=None, title: str, output_name: str,
     scenarios: list[dict[str, Any]], financial: dict[str, Any] | None = None,
-    tariff: dict[str, Any] | None = None, sensitivity: dict[str, Any] | None = None,
+    tariff: dict[str, Any] | None = None, sensitivity: dict[str, Any] | None = None, monte_carlo: dict[str, Any] | None = None,
     p50_p90: dict[str, Any] | None = None, uncertainty: dict[str, Any] | None = None,
     bess_optimization: dict[str, Any] | None = None, batch_summary_csv: str | None = None,
     ageing_batch_csv: str | None = None,
@@ -504,7 +504,7 @@ def generate_report(
     ) else "npv"
     econ_result = evaluate_economics(
         workspace=workspace, scenarios=econ_inputs, ageing_batch_csv=ageing_batch_csv, financial=financial, tariff=tariff,
-        sensitivity=sensitivity, p50_p90=p50_p90, uncertainty=uncertainty, rank_by=econ_rank, include_cashflow_schedule=True,
+        sensitivity=sensitivity, monte_carlo=monte_carlo, p50_p90=p50_p90, uncertainty=uncertainty, rank_by=econ_rank, include_cashflow_schedule=True,
     ) if (financial is not None or tariff is not None) else None
     econ_by_label = {s["label"]: s for s in (econ_result["scenarios"] if econ_result else ())}
 

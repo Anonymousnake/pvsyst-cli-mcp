@@ -4,6 +4,85 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from pvsyst_auto.validation import finite_number as _finite
+
+def _int_range_h(val: Any, label: str, lo: int, hi: int) -> int:
+    if type(val) is not int or not lo <= val <= hi:
+        raise ValueError(f"{label} must be an integer in {lo}..{hi}")
+    return val
+
+
+def _strict_bool_h(raw: dict, key: str, label: str, default: bool) -> bool:
+    val = raw.get(key, default)
+    if type(val) is not bool:
+        raise ValueError(f"{label} must be a strict boolean")
+    return val
+
+
+def _opt_fin_h(raw: dict, key: str, label: str, **kw) -> float | None:
+    return _finite(raw[key], label, **kw) if raw.get(key) is not None else None
+
+
+def validate_vat_config(raw_vat: dict | None) -> dict | None:
+    if raw_vat is None:
+        return None
+    if not isinstance(raw_vat, dict):
+        raise ValueError("financial.vat must be an object")
+    rate_pct = _finite(raw_vat.get("rate_pct", 0.0), "financial.vat.rate_pct", minimum=0.0, maximum=50.0)
+    includes_vat = _strict_bool_h(raw_vat, "tariff_includes_vat", "financial.vat.tariff_includes_vat", True)
+    input_credit = _opt_fin_h(raw_vat, "input_vat_credit", "financial.vat.input_vat_credit", minimum=0.0)
+    ded_share = _opt_fin_h(raw_vat, "deductible_capex_share", "financial.vat.deductible_capex_share", minimum=0.0, maximum=1.0)
+    if input_credit is not None and ded_share is not None:
+        raise ValueError("financial.vat: specify either input_vat_credit or deductible_capex_share, not both")
+    return {
+        "rate_pct": rate_pct,
+        "tariff_includes_vat": includes_vat,
+        "input_vat_credit": input_credit,
+        "deductible_capex_share": ded_share,
+        "surtax_pct": _finite(raw_vat.get("surtax_pct", 0.0), "financial.vat.surtax_pct", minimum=0.0, maximum=50.0),
+        "opex_input_vat_pct": _finite(raw_vat.get("opex_input_vat_pct", 0.0), "financial.vat.opex_input_vat_pct", minimum=0.0, maximum=50.0),
+    }
+
+
+def validate_cit_config(raw_cit: dict | None, life: int) -> dict | None:
+    if raw_cit is None:
+        return None
+    if not isinstance(raw_cit, dict):
+        raise ValueError("financial.cit must be an object")
+    dep_raw = raw_cit.get("depreciation_years")
+    dep_years = life if dep_raw is None else _int_range_h(dep_raw, "financial.cit.depreciation_years", 1, 50)
+    return {
+        "rate_pct": _finite(raw_cit.get("rate_pct", 0.0), "financial.cit.rate_pct", minimum=0.0, maximum=60.0),
+        "exempt_years": _int_range_h(raw_cit.get("exempt_years", 0), "financial.cit.exempt_years", 0, 30),
+        "half_rate_years": _int_range_h(raw_cit.get("half_rate_years", 0), "financial.cit.half_rate_years", 0, 30),
+        "depreciation_years": dep_years,
+        "residual_value_pct": _finite(raw_cit.get("residual_value_pct", 0.0), "financial.cit.residual_value_pct", minimum=0.0, maximum=50.0),
+        "loss_carryforward_years": _int_range_h(raw_cit.get("loss_carryforward_years", 5), "financial.cit.loss_carryforward_years", 0, 50),
+    }
+
+
+def validate_financing_config(raw_fin: dict | None) -> dict | None:
+    if raw_fin is None:
+        return None
+    if not isinstance(raw_fin, dict):
+        raise ValueError("financial.financing must be an object")
+    tenor = _int_range_h(raw_fin.get("loan_tenor_years", 15), "financial.financing.loan_tenor_years", 1, 50)
+    grace = _int_range_h(raw_fin.get("loan_grace_years", 0), "financial.financing.loan_grace_years", 0, 10)
+    if grace >= tenor:
+        raise ValueError("financial.financing.loan_grace_years must be strictly less than loan_tenor_years")
+    method = raw_fin.get("repayment_method", "equal_principal")
+    if method not in ("equal_principal", "equal_payment"):
+        raise ValueError("financial.financing.repayment_method must be 'equal_principal' or 'equal_payment'")
+    return {
+        "equity_ratio_pct": _finite(raw_fin.get("equity_ratio_pct", 100.0), "financial.financing.equity_ratio_pct", minimum=1.0, maximum=100.0),
+        "loan_tenor_years": tenor,
+        "loan_grace_years": grace,
+        "loan_interest_rate_pct": _finite(raw_fin.get("loan_interest_rate_pct", 0.0), "financial.financing.loan_interest_rate_pct", minimum=0.0, maximum=30.0),
+        "repayment_method": method,
+        "equity_discount_rate_pct": _opt_fin_h(raw_fin, "equity_discount_rate_pct", "financial.financing.equity_discount_rate_pct", minimum=0.0, maximum=50.0),
+    }
+
+
 FULL_YEAR_MIN_HOURS: float = 8736.0  # 364 full days (matches verification_gate.py)
 
 # Dense sorted grid spanning (-100%, +1000%] to catch multiple real IRR roots

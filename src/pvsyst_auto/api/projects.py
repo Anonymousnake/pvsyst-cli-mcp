@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from pydantic import Field, StrictBool, StrictInt, StrictStr, model_validator
 from pvsyst_auto.api.schemas import (
     BifacialUpdates, HvTransformerSpec, MeshHouseSpec, ModuleGeometry, MvTransformerSpec,
@@ -653,11 +653,16 @@ def pvsyst_build_sourced_component(
         catalog_dir: StrictStr | None = None,
         catalog_attributes: dict[StrictStr, StrictStr | StrictBool] | None = None,
         cell_technology: Literal["auto", "perc", "topcon", "hjt", "ibc", "cdte"] = "auto",
-        iam_preset: Literal["auto", "fresnel_ar", "ashrae_ar", "fresnel_normal", "ashrae_std", "none"] = "auto") -> dict:
+        iam_preset: Literal["auto", "fresnel_ar", "ashrae_ar", "fresnel_normal", "ashrae_std", "none"] = "auto",
+        advanced_physics: dict[str, Any] | None = None) -> dict:
     """Build a user-defined PAN, OND, or Li-ion BTR from cited datasheet values (template-derived
     or zero-template). If user inputs are incomplete or defaulted_fields/recommended_web_queries
     are returned, proactively search the web for the official manufacturer datasheet before finalizing.
     Set strict_audit=true for tiered missing-field gates and accepted_assumptions confirmation.
+    Optional advanced_physics (zero-template only) accepts PAN (iam_profile_points,
+    low_light_200_rel_eff_pct, calibrate_mu_gamma), OND (thermal_derating), and BTR
+    (capa_courant_points, capa_temper_points, nb_cycle_max_points, soc_min/max, temp_min_charge/disch_c,
+    peukert_coeff, activ_e_res_int).
 
     Canonical fields: Width/Height/Depth (m|mm), Weight (kg).
     PAN: PNom (W), ISC/Imp (A), Voc/Vmp (V), NCelS/NCelP/NDiode (count), BifacialityFactor (ratio|%),
@@ -689,6 +694,7 @@ def pvsyst_build_sourced_component(
         catalog_attributes=catalog_attributes,
         cell_technology=cell_technology,
         iam_preset=iam_preset,
+        advanced_physics=advanced_physics,
     )
 
 

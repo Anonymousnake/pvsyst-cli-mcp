@@ -31,6 +31,7 @@ from pvsyst_auto.native.cli import build_sfi
 from pvsyst_auto.project.paths import variant_id
 from pvsyst_auto.results import RegularResultCsv
 from pvsyst_auto.validation import finite_number as _finite
+from pvsyst_auto.workflows._bess_dc import simulate_dc_coupled_dispatch
 from pvsyst_auto.workflows._bess_kernels import (
     load_baseline_series as _load_baseline_series_impl,
     sweep_bess_batch_opt,
@@ -57,6 +58,7 @@ def _load_baseline_series(
     tariff: dict,
     load_profile: dict | None,
     workspace: Path | None = None,
+    load_clipping: bool = False,
 ) -> dict[str, Any]:
     """Load baseline PV (+ optional E_User load) CSV once into flat array buffers for fast BESS sweeps."""
     return _load_baseline_series_impl(
@@ -65,6 +67,7 @@ def _load_baseline_series(
         load_profile=load_profile,
         workspace=workspace,
         resolve_hourly_csv_load=resolve_hourly_csv_load,
+        load_clipping=load_clipping,
     )
 
 
@@ -414,6 +417,12 @@ def optimize_bess_sizing(
         raise ValueError(f"Grid size {total_combos} exceeds maximum 200 combinations")
 
     bp = validate_bess_params(bess_params)
+    is_dc_coupled = bp["coupling"] == "analytical_dc_coupled"
+    if is_dc_coupled and verify_top_k > 0:
+        raise ValueError(
+            "Stage 2 PVsystCLI native storage verification supports AC-coupled storage only; "
+            "set verify_top_k=0 for coupling='analytical_dc_coupled' post-processing"
+        )
     tou_windows, tou_plan = resolve_monthly_tou_windows(
         tariff=tariff, tar_cfg=tar_cfg, bess_params=bp, max_pcs=max(pcs_grid),
     )
@@ -441,7 +450,13 @@ def optimize_bess_sizing(
         )
 
     csv_path = _resolve_result_csv(workspace, baseline_csv)
-    series = _load_baseline_series(csv_path, tariff=tar_cfg, load_profile=load_profile, workspace=workspace)
+    series = _load_baseline_series(
+        csv_path,
+        tariff=tar_cfg,
+        load_profile=load_profile,
+        workspace=workspace,
+        load_clipping=is_dc_coupled,
+    )
     charge_hours, discharge_hours = tou_windows[(1, "weekday")]
 
     grid_specs: list[tuple[str, float, float, str, int]] = []
@@ -484,7 +499,7 @@ def optimize_bess_sizing(
         else:
             pv_job_indices.append(None)
 
-    batch_sims = sweep_bess_batch_opt(
+    batch_sims = None if is_dc_coupled else sweep_bess_batch_opt(
         series=series,
         tariff=tar_cfg,
         bess_params=bp,
@@ -502,7 +517,13 @@ def optimize_bess_sizing(
     main_job_cursor = 0
     for spec_idx, (strat, b_kwh, eff_pcs, lbl, unit_cnt) in enumerate(grid_specs):
         pv_idx = pv_job_indices[spec_idx]
-        if batch_sims is not None:
+        if is_dc_coupled:
+            sim = simulate_dc_coupled_dispatch(
+                series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs, strategy=strat,
+                tariff=tar_cfg, bess_params=bp, windows=tou_windows,
+                compute_demand_charge_savings=compute_demand_charge_savings,
+            )
+        elif batch_sims is not None:
             sim = batch_sims[main_job_cursor]
             main_job_cursor += 2 if pv_idx is not None else 1
         elif strat == "tou_peak_shaving":
@@ -569,13 +590,26 @@ def optimize_bess_sizing(
             "equivalent_full_cycles": sim["equivalent_full_cycles"],
             "avg_monthly_peak_reduction_kw": sim["avg_monthly_peak_reduction_kw"],
             **({"grid_to_bat_kwh": sim["grid_to_bat_kwh"]} if "grid_to_bat_kwh" in sim else {}),
+            **({
+                "backend": sim["backend"],
+                "coupling": sim["coupling"],
+                "clipping_recovered_kwh": sim["clipping_recovered_kwh"],
+                "baseline_clipped_kwh": sim["baseline_clipped_kwh"],
+                "clipping_recovery_pct": sim["clipping_recovery_pct"],
+            } if is_dc_coupled else {}),
         }
         if b_kwh > 0.0 and (
             strat == "tou_peak_shaving"
             or sim.get("grid_to_bat_kwh", 0.0) > 1e-3
             or (unit_cnt > 0 and rec_unit_specs is not None)
         ):
-            if batch_sims is not None and pv_idx is not None:
+            if is_dc_coupled:
+                sim_pv = simulate_dc_coupled_dispatch(
+                    series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs, strategy=strat,
+                    tariff=tar_cfg, bess_params=bp, windows=tou_windows,
+                    compute_demand_charge_savings=compute_demand_charge_savings, allow_grid_override=False,
+                )
+            elif batch_sims is not None and pv_idx is not None:
                 sim_pv = batch_sims[pv_idx]
             else:
                 sim_pv = (

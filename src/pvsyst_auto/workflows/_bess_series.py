@@ -18,6 +18,7 @@ def load_baseline_series(
     load_profile: dict | None,
     workspace: Path | None = None,
     resolve_hourly_csv_load=None,
+    load_clipping: bool = False,
 ) -> dict[str, Any]:
     """Load baseline PV (+ optional E_User load) CSV into flat array('d') / array('B') buffers."""
     ext_mode = None
@@ -61,15 +62,24 @@ def load_baseline_series(
         has_etogrid = "EToGrid" in idx
         has_esolar = "E_Solar" in idx
         has_efrgrid = "EFrGrid" in idx
+        has_clipping_col = bool(load_clipping and "IL_Pmax" in idx)
         n_rows = table.n_rows
         step_sec = table.regular_step_sec if table.regular_step_sec is not None else 3600
         months, hours, weekends, day_keys = build_regular_calendar(table.start_sec, step_sec, n_rows)
 
         _isfinite = math.isfinite
         pv_kw = array("d", [0.0]) * n_rows
+        clipped_kw = array("d", [0.0]) * n_rows
         load_kw = array("d", [0.0]) * n_rows
         imp_rates = array("d", [0.0]) * n_rows
         exp_rates = array("d", [0.0]) * n_rows
+        if has_clipping_col:
+            clip_arr = table.column("IL_Pmax")
+            clip_scale = reader.col_kw_scale("IL_Pmax", dt_hours)
+            for i in range(n_rows):
+                cv = clip_arr[i]
+                if _isfinite(cv) and cv > 0.0:
+                    clipped_kw[i] = cv * clip_scale
 
         user_arr = table.column("E_User") if has_load_col else None
         user_scale = reader.col_kw_scale("E_User", dt_hours) if has_load_col else 0.0
@@ -157,13 +167,14 @@ def load_baseline_series(
     else:
         idx = {}
         pv_col = None
-        has_load_col = has_etogrid = has_esolar = has_efrgrid = False
+        has_load_col = has_etogrid = has_esolar = has_efrgrid = has_clipping_col = False
         months = array("B")
         hours = array("B")
         day_keys = array("I")
         weekends = array("B")
         pv_stamps = []
         pv_kw = array("d")
+        clipped_kw = array("d")
         load_kw = array("d")
         imp_rates = array("d")
         exp_rates = array("d")
@@ -177,6 +188,7 @@ def load_baseline_series(
                 has_etogrid = "EToGrid" in idx
                 has_esolar = "E_Solar" in idx
                 has_efrgrid = "EFrGrid" in idx
+                has_clipping_col = bool(load_clipping and "IL_Pmax" in idx)
 
             csv_l_kw = max(0.0, reader.cell_kw(row, "E_User", dt_hours)) if has_load_col else 0.0
             if has_etogrid and (has_esolar or has_load_col):
@@ -208,6 +220,7 @@ def load_baseline_series(
             day_keys.append(stamp.toordinal())
             weekends.append(is_wknd)
             pv_kw.append(p_kw)
+            clipped_kw.append(max(0.0, reader.cell_kw(row, "IL_Pmax", dt_hours)) if has_clipping_col else 0.0)
             load_kw.append(l_kw)
             imp_rates.append(imp_r)
             exp_rates.append(exp_r)
@@ -229,16 +242,20 @@ def load_baseline_series(
         if l_kw > max_load:
             max_load = l_kw
     y1_energy_kwh = sum(pv_kw) * dt_h
+    peak_pv_ac_kw = max(pv_kw) if pv_kw else 0.0
 
     return {
         "rows": reader.rows_count,
         "dt_hours": dt_h,
         "has_load": has_load_col or (ext_mode is not None),
+        "has_clipping_col": has_clipping_col,
+        "peak_pv_ac_kw": peak_pv_ac_kw,
         "months": months,
         "hours": hours,
         "day_keys": day_keys,
         "weekends": weekends,
         "pv_kw": pv_kw,
+        "clipped_kw": clipped_kw,
         "load_kw": load_kw,
         "imp_rates": imp_rates,
         "exp_rates": exp_rates,
