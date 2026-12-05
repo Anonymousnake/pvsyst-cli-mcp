@@ -11,6 +11,10 @@ from pvsyst_auto.api.schemas_scene import (
     _StrictModel,
 )
 from pvsyst_auto.energy.p50_p90 import normalize_p50_spec
+from pvsyst_auto.engineering._revenue_stacking import (
+    validate_revenue_stacking_config,
+    validate_spot_price_config,
+)
 
 
 class P50P90Spec(_StrictModel):
@@ -90,12 +94,21 @@ class EconomicsMonteCarloConfig(_StrictModel):
     hurdle_irr_pct: Annotated[StrictNum, Field(ge=-50.0, le=100.0)] | None = None
     min_dscr_threshold: Annotated[StrictNum, Field(ge=0.5, le=5.0)] = 1.2
 class EconomicsTariffConfig(_StrictModel):
-    mode: Literal["feed_in", "self_consumption_flat", "tou"] = "feed_in"
+    mode: Literal["feed_in", "self_consumption_flat", "tou", "spot"] = "feed_in"
     feed_in_tariff: StrictNum = 0.0
     import_tariff: StrictNum = 0.0
     self_consumption_ratio: StrictNum | None = None
     tou_schedule: list[EconomicsTouPeriod] | None = None
+    spot_price: dict[StrictStr, Any] | None = None
     demand_charge: EconomicsDemandChargeConfig | None = None
+
+    @model_validator(mode="after")
+    def _validate_spot(self):
+        if self.spot_price is not None:
+            validate_spot_price_config(self.spot_price, allow_csv_path=False)
+        if self.mode == "spot" and self.spot_price is None:
+            raise ValueError("tariff.spot_price is required when tariff.mode='spot'")
+        return self
 class EconomicsVatConfig(_StrictModel):
     """Optional region-neutral value-added tax (VAT) and fixed-asset input VAT credit rules."""
     rate_pct: Annotated[StrictNum, Field(ge=0.0, le=50.0)] = 0.0
@@ -168,6 +181,7 @@ class EconomicsFinancialConfig(_StrictModel):
     battery_replacement_cost: StrictNum | None = None
     replacement_events: list[EconomicsReplacementEvent] | None = None
     bess_augmentation: EconomicsBessAugmentationConfig | None = None
+    revenue_stacking: dict[StrictStr, Any] | None = None
     p50_p90: P50P90Spec | None = None
     uncertainty: P50P90Spec | None = None
 
@@ -175,6 +189,8 @@ class EconomicsFinancialConfig(_StrictModel):
     def _validate_financial_p50(self):
         if self.p50_p90 is not None and self.uncertainty is not None:
             raise ValueError("Specify either p50_p90 or uncertainty, not both")
+        if self.revenue_stacking is not None:
+            validate_revenue_stacking_config(self.revenue_stacking, self.project_life_years)
         return self
 class EconomicsScenarioInput(_StrictModel):
     label: StrictStr
@@ -186,6 +202,7 @@ class EconomicsScenarioInput(_StrictModel):
     ageing_batch_csv: StrictStr | None = None
     installed_dc_kw: StrictNum | None = None
     battery_kwh: StrictNum | None = None
+    pcs_kw: StrictNum | None = None
     capex_total: StrictNum | None = None
     annual_opex: StrictNum | None = None
     replacement_events: list[EconomicsReplacementEvent] | None = None
@@ -206,6 +223,7 @@ class ReportScenarioInput(_StrictModel):
     variant: StrictStr | None = None
     installed_dc_kw: StrictNum | None = None
     battery_kwh: StrictNum | None = None
+    pcs_kw: StrictNum | None = None
     capex_total: StrictNum | None = None
     annual_opex: StrictNum | None = None
     replacement_events: list[EconomicsReplacementEvent] | None = None
@@ -244,6 +262,10 @@ class BessSizingParams(_StrictModel):
     dc_dc_efficiency: Annotated[StrictNum, Field(ge=0.5, le=1.0)] = 0.98
     inverter_efficiency: Annotated[StrictNum, Field(ge=0.5, le=1.0)] = 0.98
     inverter_ac_limit_kw: Annotated[StrictNum, Field(ge=0.0)] | None = None
+    degradation_cost_per_kwh: Annotated[StrictNum, Field(ge=0.0)] = 0.0
+    dp_soc_steps: Annotated[StrictInt, Field(ge=11, le=201)] = 51
+    rolling_horizon_hours: Annotated[StrictInt, Field(ge=4, le=168)] = 24
+    rolling_step_hours: Annotated[StrictInt, Field(ge=1, le=24)] = 6
 class BessVerifyConfig(_StrictModel):
     project: StrictStr
     source_variant: StrictStr
@@ -265,7 +287,7 @@ class FeasibilityInlineComponent(_StrictModel):
 class FeasibilityBessSizingConfig(_StrictModel):
     bess_kwh_values: Annotated[list[StrictNum], Field(min_length=1, max_length=20)]
     pcs_kw_values: Annotated[list[StrictNum], Field(min_length=1, max_length=15)]
-    strategies: list[Literal["self_consumption", "tou_arbitrage", "peak_shaving", "tou_peak_shaving"]] | None = None
+    strategies: list[Literal["self_consumption", "tou_arbitrage", "peak_shaving", "tou_peak_shaving", "spot_dp", "spot_rolling"]] | None = None
     load_profile: ConstantNativeLoad | DailyNativeLoad | HourlyCsvBessLoad | None = None
     bess_params: BessSizingParams | None = None
     pcs_capex_per_kw: StrictNum = 0.0

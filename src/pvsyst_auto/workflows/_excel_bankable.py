@@ -270,4 +270,79 @@ def append_bankable_sheets(
             auto_fit_fn(ws)
         added_sheets.append(title_s8)
 
+    # --- Sheet 9: Spot Price & Multi-Layer Revenue Stacking ---
+    stack_obj = (prim_econ or {}).get("revenue_stacking") or {}
+    spot_sum = ((prim_econ or {}).get("settlement") or {}).get("spot_price_summary") or {}
+    eng_sum = ((prim_econ or {}).get("settlement") or {}).get("energy_summary") or {}
+    if stack_obj.get("enabled") or spot_sum:
+        title_s9 = "现货与收益叠加" if is_zh else "Spot_Revenue_Stacking"
+        ws = wb.create_sheet(title_s9)
+        ws["A1"] = (
+            ("现货电价负价规避与多路收益叠加（容量 / 辅助服务 / PPA-CfD）" if is_zh else "Spot Market & Multi-Layer Revenue Stacking (Capacity / Ancillary / PPA-CfD)")
+            + (" [DIAGNOSTIC ONLY]" if gate_blocked else "")
+        )
+        ws["A1"].font = _FONT_SECTION
+        r_cur = 3
+        if spot_sum:
+            ws.cell(row=r_cur, column=1, value="现货电价数据源:" if is_zh else "Spot Price Source:").font = _FONT_BOLD
+            ws.cell(row=r_cur, column=2, value=_safe_text(spot_sum.get("source"))).font = _FONT_BODY
+            ws.cell(row=r_cur, column=3, value="负电价时段数:" if is_zh else "Negative Price Steps:").font = _FONT_BOLD
+            ws.cell(row=r_cur, column=4, value=int(spot_sum.get("negative_export_steps") or 0)).font = _FONT_BODY
+            ws.cell(row=r_cur, column=5, value="负价弃光电量 (kWh):" if is_zh else "Neg-Price Curtailed (kWh):").font = _FONT_BOLD
+            c_curt = ws.cell(row=r_cur, column=6, value=float(eng_sum.get("negative_price_curtailed_kwh") or 0.0))
+            c_curt.number_format = "#,##0.0"
+            ws.cell(row=r_cur, column=7, value=f"负价规避损失 ({currency}):" if is_zh else f"Avoided Neg Loss ({currency}):").font = _FONT_BOLD
+            c_av = ws.cell(row=r_cur, column=8, value="BLOCKED" if gate_blocked else float(eng_sum.get("negative_price_avoided_loss") or 0.0))
+            if not gate_blocked:
+                c_av.number_format = "#,##0.00"
+            r_cur += 2
+        sched = stack_obj.get("schedule") or []
+        if sched:
+            headers = (
+                ["年份", f"容量租赁/电价 ({currency})", f"辅助服务预留 ({currency})", f"PPA/CfD 差价结算 ({currency})", f"年度叠加合计 ({currency})", "PPA/CfD 有效"]
+                if is_zh
+                else ["Year", f"Capacity Lease ({currency})", f"Ancillary Reserve ({currency})", f"PPA/CfD Settlement ({currency})", f"Annual Stacked Total ({currency})", "PPA/CfD Active"]
+            )
+            for col, h_txt in enumerate(headers, 1):
+                ws.cell(row=r_cur, column=col, value=h_txt)
+            _style_header(ws, r_cur, len(headers))
+            start_r = r_cur + 1
+            for idx, rec in enumerate(sched, start=start_r):
+                ws.cell(row=idx, column=1, value=int(rec["year"])).font = _FONT_BODY
+                for col, key in ((2, "capacity_revenue"), (3, "ancillary_revenue"), (4, "ppa_cfd_delta")):
+                    c = ws.cell(row=idx, column=col, value="BLOCKED" if gate_blocked else float(rec.get(key) or 0.0))
+                    if not gate_blocked:
+                        c.number_format = "#,##0.00"
+                    c.font = _FONT_BODY
+                c_sum = ws.cell(row=idx, column=5, value="BLOCKED" if gate_blocked else f"=B{idx}+C{idx}+D{idx}")
+                if not gate_blocked:
+                    c_sum.number_format = "#,##0.00"
+                c_sum.font = _FONT_BOLD
+                ws.cell(row=idx, column=6, value="YES" if rec.get("ppa_active") else "MERCHANT").font = _FONT_BODY
+                for cc in range(1, 7):
+                    ws.cell(row=idx, column=cc).border = _BORDER
+            end_r = start_r + len(sched) - 1
+            tot_r = end_r + 1
+            ws.cell(row=tot_r, column=1, value="全周期合计" if is_zh else "Lifetime Total").font = _FONT_BOLD
+            for col, col_let in ((2, "B"), (3, "C"), (4, "D"), (5, "E")):
+                c = ws.cell(row=tot_r, column=col, value="BLOCKED" if gate_blocked else f"=SUM({col_let}{start_r}:{col_let}{end_r})")
+                if not gate_blocked:
+                    c.number_format = "#,##0.00"
+                c.font = _FONT_BOLD
+            for cc in range(1, 7):
+                ws.cell(row=tot_r, column=cc).fill = _FILL_TOTAL
+                ws.cell(row=tot_r, column=cc).border = _BORDER
+            # Link Sheet 2 (Cashflow) Column D revenue formula to Sheet 9 annual stacked total E{idx}
+            if not gate_blocked and len(wb.worksheets) >= 2:
+                ws_cf = wb.worksheets[1]
+                sheet_ref = f"'{title_s9}'"
+                for yr_i, s9_row in enumerate(range(start_r, end_r + 1), start=1):
+                    cf_cell = ws_cf.cell(row=13 + yr_i, column=4)
+                    if isinstance(cf_cell.value, str) and cf_cell.value.startswith("=IF("):
+                        cf_cell.value = f"{cf_cell.value}+{sheet_ref}!E{s9_row}"
+        ws.freeze_panes = "A4"
+        if auto_fit_fn:
+            auto_fit_fn(ws)
+        added_sheets.append(title_s9)
+
     return added_sheets

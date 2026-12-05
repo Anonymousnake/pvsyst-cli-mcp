@@ -63,7 +63,17 @@ def validate_bess_params(bess_params_raw: dict[str, Any] | None) -> dict[str, An
             _finite(bp_raw["inverter_ac_limit_kw"], "bess_params.inverter_ac_limit_kw", minimum=0.0)
             if bp_raw.get("inverter_ac_limit_kw") is not None else None
         ),
+        "degradation_cost_per_kwh": _finite(bp_raw.get("degradation_cost_per_kwh", 0.0), "bess_params.degradation_cost_per_kwh", minimum=0.0),
+        "dp_soc_steps": int(bp_raw.get("dp_soc_steps", 51)),
+        "rolling_horizon_hours": int(bp_raw.get("rolling_horizon_hours", 24)),
+        "rolling_step_hours": int(bp_raw.get("rolling_step_hours", 6)),
     }
+    if not (11 <= bp["dp_soc_steps"] <= 201):
+        raise ValueError("bess_params.dp_soc_steps must be in 11..201")
+    if not (4 <= bp["rolling_horizon_hours"] <= 168):
+        raise ValueError("bess_params.rolling_horizon_hours must be in 4..168")
+    if not (1 <= bp["rolling_step_hours"] <= 24):
+        raise ValueError("bess_params.rolling_step_hours must be in 1..24")
     if bp["coupling"] not in ("ac_coupled", "analytical_dc_coupled"):
         raise ValueError("bess_params.coupling must be 'ac_coupled' or 'analytical_dc_coupled'")
     if bp["soc_min"] >= bp["soc_max"]:

@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 from typing import Any
 
+from pvsyst_auto.engineering._revenue_stacking import load_spot_price_series
 from pvsyst_auto.engineering._settlement_fast import build_regular_calendar, compile_tou_rate_table
 from pvsyst_auto.results import RegularResultCsv
 from pvsyst_auto.validation import finite_number as _finite
@@ -65,6 +66,8 @@ def load_baseline_series(
         has_clipping_col = bool(load_clipping and "IL_Pmax" in idx)
         n_rows = table.n_rows
         step_sec = table.regular_step_sec if table.regular_step_sec is not None else 3600
+        start_sec_meta = table.start_sec
+        step_sec_meta = step_sec
         months, hours, weekends, day_keys = build_regular_calendar(table.start_sec, step_sec, n_rows)
 
         _isfinite = math.isfinite
@@ -166,6 +169,8 @@ def load_baseline_series(
             load_kw = array("d", resolve_hourly_csv_load(workspace, load_profile, n_rows, pv_stamps=pv_stamps))
     else:
         idx = {}
+        start_sec_meta = None
+        step_sec_meta = None
         pv_col = None
         has_load_col = has_etogrid = has_esolar = has_efrgrid = has_clipping_col = False
         months = array("B")
@@ -233,6 +238,16 @@ def load_baseline_series(
                 )
             load_kw = array("d", resolve_hourly_csv_load(workspace, load_profile, len(pv_kw), pv_stamps=pv_stamps))
 
+    spot_stats: dict[str, Any] | None = None
+    if tariff.get("spot_price") is not None:
+        imp_rates, exp_rates, spot_stats = load_spot_price_series(
+            tariff["spot_price"],
+            n_rows=len(pv_kw),
+            workspace=workspace,
+            expected_start_sec=start_sec_meta,
+            expected_step_sec=step_sec_meta,
+        )
+
     dt_h = (reader.step_minutes if reader.step_minutes is not None else 60.0) / 60.0
     base_month_peaks = [0.0] * 13
     max_load = 0.0
@@ -262,4 +277,5 @@ def load_baseline_series(
         "base_month_peaks": base_month_peaks,
         "max_load": max_load,
         "y1_energy_kwh": y1_energy_kwh,
+        **({"spot_price_summary": spot_stats} if spot_stats is not None else {}),
     }

@@ -312,6 +312,47 @@ def resolve_report_preview_path(
     return prev_path
 
 
+def _normalize_spot_dispatch_payload(raw: Any) -> dict[str, Any] | None:
+    """Validate optional spot-price + BESS dispatch telemetry before embedding into offline HTML."""
+    if not isinstance(raw, dict):
+        return None
+    exp = raw.get("exp_rates")
+    if not isinstance(exp, list) or not exp:
+        return None
+    dt_h = raw.get("dt_hours", 1.0)
+    if isinstance(dt_h, bool) or not isinstance(dt_h, (int, float)) or not math.isfinite(dt_h) or dt_h <= 0.0:
+        return None
+    n = len(exp)
+
+    def _clean_series(seq: Any, *, required: bool = False) -> list[float] | None:
+        if seq is None:
+            return None if not required else None
+        if not isinstance(seq, list) or len(seq) != n:
+            return None
+        out: list[float] = []
+        for v in seq:
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                return None
+            out.append(float(v))
+        return out
+
+    exp_c = _clean_series(exp, required=True)
+    if exp_c is None:
+        return None
+    pw_c = _clean_series(raw.get("bess_power_kw")) if raw.get("bess_power_kw") is not None else [0.0] * n
+    soc_c = _clean_series(raw.get("soc_pct")) if raw.get("soc_pct") is not None else [0.0] * n
+    if pw_c is None or soc_c is None:
+        return None
+    return {
+        "label": str(raw.get("label") or "BESS"),
+        "strategy": str(raw.get("strategy") or "spot"),
+        "dt_hours": float(dt_h),
+        "exp_rates": exp_c,
+        "bess_power_kw": pw_c,
+        "soc_pct": soc_c,
+    }
+
+
 def generate_interactive_preview_html(
     *,
     output_path: Path | None = None,
@@ -321,6 +362,7 @@ def generate_interactive_preview_html(
     scene: dict[str, Any] | None = None,
     csv_path: Path | list[Path] | None = None,
     csv_weights: list[float] | None = None,
+    spot_dispatch: dict[str, Any] | None = None,
     language: str = "zh",
     gate_blocked: bool = False,
     overwrite: bool = True,
@@ -343,9 +385,11 @@ def generate_interactive_preview_html(
     telemetry = _extract_8760_telemetry(valid_csvs, csv_weights=csv_weights) if valid_csvs else {"available": False, "metrics": []}
     is_zh = language == "zh"
 
+    spot_payload = _normalize_spot_dispatch_payload(spot_dispatch)
     payload_json = _safe_json_for_script({
         "scene": scene_data,
         "telemetry": telemetry,
+        "spot": spot_payload,
         "lang": language,
         "gate_blocked": bool(gate_blocked),
     })
@@ -356,6 +400,7 @@ def generate_interactive_preview_html(
     )
     t_3d = "3D 地形、阵列与实时日照阴影" if is_zh else "3D Site, Terrain & Solar Shadows"
     t_8760 = "8760h 全年发电与储能热力图" if is_zh else "8760h Generation & BESS Heatmap"
+    t_spot = "现货电价与储能调度" if is_zh else "Spot Price & BESS Dispatch"
     t_month = "月份" if is_zh else "Month"
     t_hour = "太阳时" if is_zh else "Solar Hour"
     t_color = "地形着色" if is_zh else "Terrain Color"
@@ -391,6 +436,7 @@ def generate_interactive_preview_html(
   <div class="tabs">
     <button class="tab-btn active" onclick="switchTab('tab3d', this)">{html.escape(t_3d)}</button>
     <button class="tab-btn" id="btn8760" onclick="switchTab('tab8760', this)">{html.escape(t_8760)}</button>
+    <button class="tab-btn" id="btnSpot" onclick="switchTab('tabSpot', this)">{html.escape(t_spot)}</button>
   </div>
 </header>{banner}
 <section id="tab3d" class="pane active">
@@ -416,13 +462,20 @@ def generate_interactive_preview_html(
     <div class="card"><h3>Annual Energy Balance &amp; Losses</h3><canvas id="wfCanvas" width="440" height="270"></canvas></div>
   </div>
 </section>
+<section id="tabSpot" class="pane">
+  <div class="toolbar">
+    <label><span id="lblSpotDayRange">Day (1-365)</span>: <input id="slSpotDay" type="range" min="1" max="365" value="1" oninput="renderSpot()"/><span id="lblSpotDay">1</span></label>
+    <span id="lblSpotInfo" style="color:#94a3b8"></span>
+  </div>
+  <div class="card"><h3>Hourly Spot Price, Signed BESS Power (kW) &amp; SOC (%)</h3><canvas id="spotCanvas" width="1100" height="360" style="width:100%;display:block;background:#0f172a;border-radius:8px"></canvas><div class="tip" id="spotTip">Coral bars mark negative spot prices; green=discharge, blue=charge, yellow=SOC%.</div></div>
+</section>
 <script>
 const DATA = {payload_json};
 function switchTab(id, btn) {{
   document.querySelectorAll('.pane').forEach(p => p.classList.remove('active'));
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
   document.getElementById(id).classList.add('active'); btn.classList.add('active');
-  if (id === 'tab8760') render8760(); else render3D();
+  if (id === 'tab8760') render8760(); else if (id === 'tabSpot') renderSpot(); else render3D();
 }}
 // --- 3D Orbit Camera & Solar Shadow Engine (pure offline Canvas 2D, textContent-only HUD) ---
 const sc = DATA.scene;
@@ -587,6 +640,46 @@ function render8760() {{
     wctx.fillText(item.label, x, wcv.height - 18); wctx.fillText((item.kwh/1000).toFixed(1) + ' MWh', x, wcv.height - 42 - bh);
   }});
 }}
+// --- Spot Price & BESS Dispatch Day Viewer ---
+const spotD = DATA.spot;
+if (!spotD) {{ document.getElementById('btnSpot').style.display = 'none'; }}
+function renderSpot() {{
+  if (!spotD) return;
+  const spStep = Math.max(1, Math.round(24 / (spotD.dt_hours || 1)));
+  const maxDay = Math.max(1, Math.ceil((spotD.exp_rates || []).length / spStep));
+  const sl = document.getElementById('slSpotDay'); sl.max = String(maxDay);
+  document.getElementById('lblSpotDayRange').textContent = `Day (1-${{maxDay}})`;
+  const day = Math.min(maxDay, Math.max(1, parseInt(sl.value, 10) || 1));
+  document.getElementById('lblSpotDay').textContent = String(day);
+  const i0 = (day - 1) * spStep, i1 = Math.min((spotD.exp_rates || []).length, i0 + spStep);
+  const exp = spotD.exp_rates.slice(i0, i1), pw = (spotD.bess_power_kw || []).slice(i0, i1), soc = (spotD.soc_pct || []).slice(i0, i1);
+  const cv = document.getElementById('spotCanvas'), ctx = cv.getContext('2d');
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  const W = cv.width, H = cv.height, pL = 56, pR = 54, pT = 26, pB = 34, pwW = W - pL - pR, pwH = H - pT - pB;
+  const n = Math.max(1, exp.length), dx = pwW / n;
+  const pMin = Math.min(0, ...exp), pMax = Math.max(0.05, ...exp), pRng = Math.max(1e-6, pMax - pMin);
+  const kwMax = Math.max(1, ...pw.map(v => Math.abs(v)));
+  const y0P = pT + pwH * (pMax / pRng), yMidKw = pT + pwH * 0.5;
+  ctx.strokeStyle = '#334155'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(pL, y0P); ctx.lineTo(W - pR, y0P); ctx.stroke();
+  for (let i = 0; i < n; i++) {{
+    const x = pL + i * dx;
+    if (exp[i] < 0) {{ ctx.fillStyle = 'rgba(244,63,94,0.22)'; ctx.fillRect(x, pT, Math.ceil(dx), pwH); }}
+    const bkw = pw[i] || 0;
+    const bh = (Math.abs(bkw) / kwMax) * (pwH * 0.42);
+    ctx.fillStyle = bkw >= 0 ? 'rgba(16,185,129,0.72)' : 'rgba(56,189,248,0.72)';
+    ctx.fillRect(x + dx * 0.16, bkw >= 0 ? (yMidKw - bh) : yMidKw, Math.max(2, dx * 0.68), bh);
+  }}
+  ctx.strokeStyle = '#f8fafc'; ctx.lineWidth = 2.2; ctx.beginPath();
+  exp.forEach((v, i) => {{ const x = pL + (i + 0.5) * dx, y = pT + ((pMax - v) / pRng) * pwH; i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }});
+  ctx.stroke();
+  ctx.strokeStyle = '#facc15'; ctx.lineWidth = 2.0; ctx.beginPath();
+  soc.forEach((v, i) => {{ const x = pL + (i + 0.5) * dx, y = pT + (1 - Math.min(100, Math.max(0, v)) / 100) * pwH; i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }});
+  ctx.stroke();
+  ctx.fillStyle = '#cbd5e1'; ctx.font = '11px sans-serif';
+  ctx.fillText(`Price [${{pMin.toFixed(2)}}..${{pMax.toFixed(2)}}]`, 6, 16);
+  ctx.fillText('SOC %', W - 46, 16);
+  document.getElementById('lblSpotInfo').textContent = `${{spotD.label || 'BESS'}} (${{spotD.strategy || 'spot'}}) | Max |P|=${{kwMax.toFixed(1)}} kW`;
+}}
 render3D();
 </script></body></html>"""
 
@@ -621,6 +714,7 @@ def render_report_preview_html_staged(
     layout_preview: dict[str, Any] | None,
     primary_csv_paths: list[Path] | None,
     primary_csv_weights: list[float] | None,
+    spot_dispatch: dict[str, Any] | None = None,
     language: str,
     gate_blocked: bool,
 ) -> tuple[str | None, dict[str, Any]]:
@@ -641,6 +735,7 @@ def render_report_preview_html_staged(
             scene=layout_preview,
             csv_path=valid_csvs or None,
             csv_weights=primary_csv_weights,
+            spot_dispatch=spot_dispatch,
             language=language,
             gate_blocked=gate_blocked,
             overwrite=True,

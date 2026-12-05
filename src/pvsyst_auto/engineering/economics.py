@@ -19,6 +19,7 @@ from pvsyst_auto.engineering._economics_helpers import (
 )
 from pvsyst_auto.engineering._bess_augmentation import build_bess_augmentation_plan, validate_bess_augmentation
 from pvsyst_auto.engineering._monte_carlo import MAX_AGGREGATE_MONTE_CARLO_TRIALS, compute_monte_carlo, validate_monte_carlo
+from pvsyst_auto.engineering._revenue_stacking import resolve_scenario_revenue_stacking, scale_stacking_revenues, settle_spot_multi_csv_year1, validate_revenue_stacking_config, validate_spot_price_config
 from pvsyst_auto.engineering._settlement_fast import compile_tou_rate_table, settle_columnar_year1
 from pvsyst_auto.native.cli import parse_batch_results
 from pvsyst_auto.project.paths import safe_filename, workspace_file
@@ -98,8 +99,11 @@ def _validate_sensitivity(raw_sens: dict | None) -> dict | None:
 def _validate_tariff(tariff: dict | None) -> dict:
     raw = dict(tariff or {})
     mode = raw.get("mode", "feed_in")
-    if mode not in ("feed_in", "self_consumption_flat", "tou"):
-        raise ValueError("tariff.mode must be 'feed_in', 'self_consumption_flat', or 'tou'")
+    if mode not in ("feed_in", "self_consumption_flat", "tou", "spot"):
+        raise ValueError("tariff.mode must be 'feed_in', 'self_consumption_flat', 'tou', or 'spot'")
+    spot_cfg = validate_spot_price_config(raw.get("spot_price"))
+    if mode == "spot" and spot_cfg is None:
+        raise ValueError("tariff.spot_price is required when tariff.mode='spot'")
     feed_in = _finite(raw.get("feed_in_tariff", 0.0), "tariff.feed_in_tariff", minimum=0.0)
     import_rate = _finite(raw.get("import_tariff", 0.0), "tariff.import_tariff", minimum=0.0)
     sc_ratio = _opt_fin(raw, "self_consumption_ratio", "tariff.self_consumption_ratio", minimum=0.0, maximum=1.0)
@@ -128,7 +132,8 @@ def _validate_tariff(tariff: dict | None) -> dict:
             periods.append({"name": name, "hours": frozenset(hours), "months": frozenset(months) if months is not None else None,
                 "day_type": day_type, "import_rate": p_import, "export_rate": p_export})
     return {"mode": mode, "feed_in_tariff": feed_in, "import_tariff": import_rate,
-        "self_consumption_ratio": sc_ratio, "tou_schedule": periods, "demand_charge": _validate_demand_charge(raw.get("demand_charge"))}
+        "self_consumption_ratio": sc_ratio, "tou_schedule": periods, "spot_price": spot_cfg,
+        "demand_charge": _validate_demand_charge(raw.get("demand_charge"))}
 def _parse_replacement_events(raw_events: Any, life: int, prefix: str, *, scenario_mode: bool = False) -> list[dict]:
     events: list[dict] = []
     for idx, ev in enumerate(raw_events or ()):
@@ -175,6 +180,7 @@ def _validate_financial(financial: dict | None) -> dict:
         "battery_replacement_cost": _opt_fin(raw, "battery_replacement_cost", "financial.battery_replacement_cost", minimum=0.0),
         "replacement_events": _parse_replacement_events(raw.get("replacement_events"), life, "financial"),
         "bess_augmentation": validate_bess_augmentation(raw.get("bess_augmentation"), life),
+        "revenue_stacking": validate_revenue_stacking_config(raw.get("revenue_stacking"), life),
         "p50_p90": resolve_p50_p90_config(raw.get("p50_p90"), raw.get("uncertainty"))}
 def _lookup_rate(stamp, tariff: dict) -> tuple[str, float, float]:
     """Return (period_name, import_rate, export_rate) for a given timestamp."""
@@ -221,10 +227,10 @@ def _battery_replacement_event(fin_cfg: dict, *, battery_kwh: float, is_pv_only:
         cost = battery_kwh * fin_cfg["battery_capex_per_kwh"] * ratio
     else: return None
     return None if cost <= 0 else {"year": year, "cost": cost, "label": label or f"battery_replacement_year_{year}"}
-def _settle_csv_year1(csv_path: Path, tariff: dict) -> dict:
+def _settle_csv_year1(csv_path: Path, tariff: dict, *, workspace: Path | None = None) -> dict:
     """Single-pass streaming settlement over an hourly or sub-hourly PVsyst SFI CSV."""
-    return _settle_multi_csv_year1([csv_path], [1.0], tariff)
-def _settle_multi_csv_year1(csv_paths: list[Path], weights: list[float], tariff: dict) -> dict:
+    return _settle_multi_csv_year1([csv_path], [1.0], tariff, workspace=workspace)
+def _settle_multi_csv_year1(csv_paths: list[Path], weights: list[float], tariff: dict, *, workspace: Path | None = None) -> dict:
     """Single-pass streaming settlement over one or more timestamp-aligned SFI CSVs."""
     if not csv_paths or len(csv_paths) != len(weights):
         raise ValueError("csv_paths and weights must be non-empty lists of identical length")
@@ -233,6 +239,10 @@ def _settle_multi_csv_year1(csv_paths: list[Path], weights: list[float], tariff:
             required_any_of=("EToGrid", "E_Grid"),
             missing_required_message=f"Result CSV {p.name} must include E_Grid or EToGrid for financial evaluation") for p in csv_paths]
     col_loaded = [r.load_columnar() for r in readers]
+    if tariff.get("mode") == "spot":
+        if not all(item is not None for item in col_loaded):
+            raise ValueError("tariff.mode='spot' requires regular-cadence hourly/sub-hourly result CSVs")
+        return settle_spot_multi_csv_year1(readers=readers, tables=[item[0] for item in col_loaded], weights=weights, dt_hours=col_loaded[0][1], tariff=tariff, workspace=workspace)
     if all(item is not None for item in col_loaded):
         settled = settle_columnar_year1(readers, [item[0] for item in col_loaded], weights, col_loaded[0][1], tariff)
         monthly, hourly_prof, tou_breakdown, totals = settled["monthly"], settled["hourly_prof"], settled["tou_breakdown"], settled["totals"]
@@ -433,7 +443,7 @@ def _compute_irr(cashflows: list[float]) -> float | None:
 def _compute_cashflow_metrics(*, year1_energy_kwh: float, year1_gross_benefit: float, capex_total: float,
     base_annual_opex: float, replacement_events: list[dict], financial: dict,
     year1_demand_savings: float = 0.0, dc_kw: float | None = None,
-    yearly_deg_factors: dict[int, float] | None = None) -> dict:
+    yearly_deg_factors: dict[int, float] | None = None, extra_annual_revenues: list[float] | None = None) -> dict:
     life, r = financial["project_life_years"], financial["discount_rate_pct"] / 100.0
     deg1, deg_ann = financial["first_year_degradation_pct"] / 100.0, financial["annual_degradation_pct"] / 100.0
     opex_esc, tariff_esc = financial["opex_escalation_pct"] / 100.0, financial["tariff_escalation_pct"] / 100.0
@@ -495,7 +505,7 @@ def _compute_cashflow_metrics(*, year1_energy_kwh: float, year1_gross_benefit: f
     for year in range(1, life + 1):
         deg_factor = yearly_deg_factors[year] if yearly_deg_factors is not None else ((1.0 - deg1) * ((1.0 - deg_ann) ** (year - 1)))
         energy_y = year1_energy_kwh * deg_factor
-        gross_y = (year1_energy_benefit * deg_factor + year1_demand_savings) * ((1.0 + tariff_esc) ** (year - 1))
+        gross_y = (year1_energy_benefit * deg_factor + year1_demand_savings) * ((1.0 + tariff_esc) ** (year - 1)) + (extra_annual_revenues[year] if extra_annual_revenues is not None else 0.0)
         opex_y = _resolve_year_opex(year, base_annual_opex=base_annual_opex, opex_esc=opex_esc, opex_tiers=opex_tiers, capex_total=capex_total, dc_kw=dc_kw)
         rep_y = rep_by_year.get(year, 0.0)
         salvage_y = capex_total * salvage_pct if year == life else 0.0
@@ -587,7 +597,8 @@ def _compute_cashflow_metrics(*, year1_energy_kwh: float, year1_gross_benefit: f
     irr_warnings: list[str] = []
     lcoe = (pv_costs / pv_energy) if pv_energy > 0 else None
     y1_e_deg = year1_energy_benefit * (yearly_deg_factors[1] if yearly_deg_factors is not None else (1.0 - deg1))
-    y1_gross_deg = y1_e_deg + year1_demand_savings
+    y1_extra = float(extra_annual_revenues[1]) if (extra_annual_revenues is not None and len(extra_annual_revenues) > 1) else 0.0
+    y1_gross_deg = y1_e_deg + year1_demand_savings + y1_extra
     y1_opex_act = schedule[0]["opex"] if schedule else round(base_annual_opex, 2)
     out: dict[str, Any] = {"currency": financial["currency"], "capex_total": round(capex_total, 2),
         "base_annual_opex": round(base_annual_opex, 4),
@@ -697,6 +708,7 @@ def evaluate_economics(*, workspace: Path | None = None, scenarios: list[dict] |
         label = str(sc.get("label") or f"scenario_{index + 1}").strip()
         dc_kw = _opt_fin(sc, "installed_dc_kw", f"scenarios[{index}].installed_dc_kw", minimum=0.0)
         bat_kwh = _finite(sc["battery_kwh"], f"scenarios[{index}].battery_kwh", minimum=0.0) if sc.get("battery_kwh") is not None else 0.0
+        pcs_kw = _finite(sc["pcs_kw"], f"scenarios[{index}].pcs_kw", minimum=0.0) if sc.get("pcs_kw") is not None else 0.0
         capex = (_finite(sc["capex_total"], f"scenarios[{index}].capex_total", minimum=0.0) if sc.get("capex_total") is not None else
             _resolve_system_capex(fin_cfg, dc_kw=dc_kw, battery_kwh=bat_kwh, context=f"scenarios[{index}] ({label})"))
         if sc.get("annual_opex") is not None:
@@ -743,13 +755,14 @@ def evaluate_economics(*, workspace: Path | None = None, scenarios: list[dict] |
                     if not isinstance(raw_weights, list) or len(raw_weights) != len(resolved_paths):
                         raise ValueError(f"scenarios[{index}].csv_weights length must match csv_names ({len(resolved_paths)})")
                     weights = [_finite(w, f"scenarios[{index}].csv_weights[{wi}]", minimum=1e-9) for wi, w in enumerate(raw_weights)]
-                settlement = _settle_multi_csv_year1(resolved_paths, weights, tar_cfg)
+                settlement = _settle_multi_csv_year1(resolved_paths, weights, tar_cfg, workspace=workspace)
             else:
                 if sc.get("csv_weights") is not None: raise ValueError(f"scenarios[{index}] ({label}): csv_weights requires csv_names")
-                settlement = _settle_csv_year1(_resolve_result_csv(workspace, sc.get("csv_path") or sc["csv_name"]), tar_cfg)
+                settlement = _settle_csv_year1(_resolve_result_csv(workspace, sc.get("csv_path") or sc["csv_name"]), tar_cfg, workspace=workspace)
             y1_energy, y1_demand_savings, y1_benefit = settlement["year1_energy_kwh"], settlement["year1_demand_savings"], settlement["year1_gross_benefit"]
             sc_warnings = list(settlement["warnings"])
         elif sc.get("annual_yield_kwh") is not None or yearly_kwh_map is not None:
+            if tar_cfg["mode"] == "spot": raise ValueError(f"scenarios[{index}] ({label}): tariff.mode='spot' requires hourly/sub-hourly result CSVs")
             summary_src = "annual_yield_kwh" if sc.get("annual_yield_kwh") is not None else "ageing_batch_csv / yearly_energy_kwh"
             y1_energy = _finite(sc["annual_yield_kwh"], f"scenarios[{index}].annual_yield_kwh", minimum=0.0) if sc.get("annual_yield_kwh") is not None else yearly_kwh_map[1]
             sc_ratio = tar_cfg["self_consumption_ratio"] if (tar_cfg["mode"] != "feed_in" and tar_cfg["self_consumption_ratio"] is not None) else 0.0
@@ -769,6 +782,7 @@ def evaluate_economics(*, workspace: Path | None = None, scenarios: list[dict] |
                 eval_scope = "interval_settlement_only"
                 withhold_reason = f"partial_period ({settlement['coverage_hours']:g}h < {FULL_YEAR_MIN_HOURS:g}h)"
         bess_aug_plan: dict | None = None
+        stack_plan: dict | None = None
         if eval_scope == "annual_projection":
             if fin_cfg["bess_augmentation"] is not None and bat_kwh > 0.0:
                 bat_full_repls = [ev for ev in sc_replacements if (ev is bat_rep_ev or ev.get("replaces_battery") is True)]
@@ -781,25 +795,19 @@ def evaluate_economics(*, workspace: Path | None = None, scenarios: list[dict] |
                 sc_replacements.extend(aug_evs)
                 if sc_anchors is None and bess_aug_plan.get("enabled") and any(min(r["soh_pre_augmentation"], r["soh_end"]) < 0.90 for r in bess_aug_plan["schedule"]):
                     sc_warnings.append("bess_augmentation books augmentation/replacement CAPEX into project cashflows and derates standalone LCOS throughput by SOH; combined Year-1 revenues follow the PV degradation curve unless yearly_energy_kwh anchors are supplied.")
-            metrics = _compute_cashflow_metrics(
-                year1_energy_kwh=y1_energy, year1_gross_benefit=y1_benefit, year1_demand_savings=y1_demand_savings,
-                capex_total=capex, base_annual_opex=opex, replacement_events=sc_replacements, financial=fin_cfg, dc_kw=dc_kw,
-                yearly_deg_factors=sc_deg_factors)
+            sb = resolve_scenario_revenue_stacking(stack_cfg=fin_cfg["revenue_stacking"], fin_cfg=fin_cfg, tar_cfg=tar_cfg, settlement=settlement, y1_energy=y1_energy, pcs_kw=pcs_kw, bat_kwh=bat_kwh, dc_kw=dc_kw, sc_deg_factors=sc_deg_factors, bess_aug_plan=bess_aug_plan)
+            stack_plan = sb["plan"]
+            metrics = _compute_cashflow_metrics(year1_energy_kwh=y1_energy, year1_gross_benefit=y1_benefit, year1_demand_savings=y1_demand_savings, capex_total=capex, base_annual_opex=opex, replacement_events=sc_replacements, financial=fin_cfg, dc_kw=dc_kw, yearly_deg_factors=sc_deg_factors, extra_annual_revenues=sb["extra_total"])
             sc_warnings.extend(metrics.pop("_irr_warnings", ()))
-            sens_result = _compute_sensitivity(sens_cfg=sens_cfg, base_metrics=metrics, year1_energy_kwh=y1_energy,
-                year1_energy_benefit=y1_benefit - y1_demand_savings, year1_demand_savings=y1_demand_savings,
-                capex_total=capex, base_annual_opex=opex, replacement_events=sc_replacements, financial=fin_cfg, dc_kw=dc_kw,
-                yearly_deg_factors=sc_deg_factors) if sens_cfg is not None else None
-            mc_result = compute_monte_carlo(mc_cfg=mc_cfg, year1_energy_kwh=y1_energy, year1_energy_benefit=y1_benefit - y1_demand_savings,
-                year1_demand_savings=y1_demand_savings, capex_total=capex, base_fixed_opex=opex_fixed, base_opex_pct_capex=opex_pct_capex,
-                replacement_events=sc_replacements, financial=fin_cfg, dc_kw=dc_kw, yearly_deg_factors=sc_deg_factors) if mc_cfg is not None else None
+            sens_result = _compute_sensitivity(sens_cfg=sens_cfg, base_metrics=metrics, year1_energy_kwh=y1_energy, year1_energy_benefit=y1_benefit - y1_demand_savings, year1_demand_savings=y1_demand_savings, capex_total=capex, base_annual_opex=opex, replacement_events=sc_replacements, financial=fin_cfg, dc_kw=dc_kw, yearly_deg_factors=sc_deg_factors, stack_bundle=sb) if sens_cfg is not None else None
+            mc_result = compute_monte_carlo(mc_cfg=mc_cfg, year1_energy_kwh=y1_energy, year1_energy_benefit=y1_benefit - y1_demand_savings, year1_demand_savings=y1_demand_savings, capex_total=capex, base_fixed_opex=opex_fixed, base_opex_pct_capex=opex_pct_capex, replacement_events=sc_replacements, financial=fin_cfg, dc_kw=dc_kw, yearly_deg_factors=sc_deg_factors, extra_fixed_rev_by_year=sb["extra_fixed"], extra_energy_rev_by_year=sb["extra_energy"], covered_merch_rev_by_year=sb["covered_merch"], covered_strike_rev_by_year=sb["covered_strike"]) if mc_cfg is not None else None
             sc_p50 = (resolve_p50_p90_config(sc.get("p50_p90"), sc.get("uncertainty"))
                 if (sc.get("p50_p90") is not None or sc.get("uncertainty") is not None) else (top_p50 if top_p50_explicit else fin_cfg["p50_p90"]))
             p50_res = compute_probabilistic_economics(year1_energy_kwh=y1_energy, p50_spec=sc_p50, base_metrics=metrics, installed_dc_kw=dc_kw, financial=fin_cfg,
                 run_cashflow_for_scale=lambda s: _compute_cashflow_metrics(year1_energy_kwh=y1_energy * s,
                     year1_gross_benefit=(y1_benefit - y1_demand_savings) * s + y1_demand_savings, year1_demand_savings=y1_demand_savings,
                     capex_total=capex, base_annual_opex=opex, replacement_events=sc_replacements, financial=fin_cfg, dc_kw=dc_kw,
-                    yearly_deg_factors=sc_deg_factors)) if sc_p50 is not None else None
+                    yearly_deg_factors=sc_deg_factors, extra_annual_revenues=scale_stacking_revenues(sb, yield_scale=s, tariff_esc_pct=fin_cfg["tariff_escalation_pct"]))) if sc_p50 is not None else None
             if not include_cashflow_schedule: metrics.pop("cashflow_schedule", None)
         else:
             metrics = build_withheld_financials(currency=fin_cfg["currency"], capex_total=capex, base_annual_opex=opex,
@@ -818,12 +826,14 @@ def evaluate_economics(*, workspace: Path | None = None, scenarios: list[dict] |
         if sens_result is not None: entry["sensitivity"] = sens_result
         if mc_result is not None: entry["monte_carlo"] = mc_result
         if bess_aug_plan is not None and bess_aug_plan.get("enabled"): entry["bess_augmentation"] = bess_aug_plan
+        if stack_plan is not None and stack_plan.get("enabled"): entry["revenue_stacking"] = stack_plan
         if sc.get("batch_parameters"): entry["batch_parameters"] = sc["batch_parameters"]
         if settlement is not None:
             esum = settlement["energy_summary"]
             entry.update(net_grid_energy_kwh=esum["net_grid_energy_kwh"], gross_export_kwh=esum["gross_export_kwh"], night_auxiliary_import_kwh=esum["night_auxiliary_import_kwh"])
             entry["settlement"] = {
                 **{k: settlement[k] for k in ("rows", "step_minutes", "coverage_hours", "is_full_year", "data_complete", "missing_data_cells", "has_load", "has_storage", "energy_summary", "demand_charge_summary", "tou_breakdown", "monthly_summary", "typical_day_profile")},
+                **({"spot_price_summary": settlement["spot_price_summary"]} if settlement.get("spot_price_summary") else {}),
                 **({"merged_sources": settlement["merged_sources"]} if settlement.get("merged_sources") else {})}
         results.append(entry)
     lower_is_better = rank_by in ("lcoe", "simple_payback_years", "discounted_payback_years")

@@ -22,6 +22,9 @@ def compile_tou_rate_table(tariff: dict) -> tuple[tuple[str, float, float], ...]
     if mode == "self_consumption_flat":
         entry = ("flat", imp_def, exp_def)
         return (entry,) * 624
+    if mode == "spot":
+        entry = ("spot", imp_def, exp_def)
+        return (entry,) * 624
     schedule = tariff["tou_schedule"]
     table: list[tuple[str, float, float]] = [("default", imp_def, exp_def)] * 624
     for m in range(1, 13):

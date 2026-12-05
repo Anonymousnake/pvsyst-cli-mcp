@@ -3,6 +3,7 @@
 mod bess;
 mod csv_parser;
 mod economics;
+mod spot_dp;
 mod terrain;
 
 use pyo3::prelude::*;
@@ -15,6 +16,8 @@ fn _core_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(bess::dispatch_candidate_fast_rs, m)?)?;
     m.add_function(wrap_pyfunction!(bess::dispatch_dc_coupled_rs, m)?)?;
     m.add_function(wrap_pyfunction!(bess::sweep_bess_batch_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(spot_dp::dispatch_spot_dp_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(spot_dp::sweep_spot_bess_batch_rs, m)?)?;
     m.add_function(wrap_pyfunction!(economics::settle_columnar_single_rs, m)?)?;
     m.add_function(wrap_pyfunction!(economics::run_monte_carlo_economics_rs, m)?)?;
     m.add_function(wrap_pyfunction!(terrain::triangulate_2d_rs, m)?)?;

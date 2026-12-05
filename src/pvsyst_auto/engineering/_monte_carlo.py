@@ -217,6 +217,10 @@ def _run_monte_carlo_python(
     financial: dict,
     dc_kw: float,
     yearly_deg_factors: list[float] | None,
+    extra_fixed_rev_by_year: list[float] | None = None,
+    extra_energy_rev_by_year: list[float] | None = None,
+    covered_merch_rev_by_year: list[float] | None = None,
+    covered_strike_rev_by_year: list[float] | None = None,
 ) -> dict[str, Any]:
     trials = mc_cfg["trials"]
     seed = mc_cfg["seed"]
@@ -348,7 +352,16 @@ def _run_monte_carlo_python(
                 deg_factor = (1.0 - deg1) * ((1.0 - deg_ann) ** (year - 1))
 
             energy_y = y1_energy_t * deg_factor
-            gross_y = (y1_energy_ben_t * deg_factor + y1_demand_t) * ((1.0 + tariff_esc) ** (year - 1))
+            base_deg_f = yearly_deg_factors[year] if yearly_deg_factors is not None else ((1.0 - deg1) * ((1.0 - deg_ann_base) ** (year - 1)))
+            deg_ratio = (deg_factor / base_deg_f) if base_deg_f > 1e-12 else 0.0
+            esc_m = (1.0 + tariff_esc) ** (year - 1)
+            extra_fix_y = extra_fixed_rev_by_year[year] if extra_fixed_rev_by_year is not None else 0.0
+            extra_eng_y = (extra_energy_rev_by_year[year] * yield_mult * deg_ratio) if extra_energy_rev_by_year is not None else 0.0
+            cfd_hedge_y = (
+                (covered_strike_rev_by_year[year] - covered_merch_rev_by_year[year] * tariff_mult * esc_m) * yield_mult * deg_ratio
+                if (covered_merch_rev_by_year is not None and covered_strike_rev_by_year is not None) else 0.0
+            )
+            gross_y = (y1_energy_ben_t * deg_factor + y1_demand_t) * esc_m + extra_fix_y + extra_eng_y + cfd_hedge_y
             opex_y = resolve_year_opex(
                 year,
                 base_annual_opex=base_annual_opex_t,
@@ -495,6 +508,10 @@ def compute_monte_carlo(
     financial: dict,
     dc_kw: float | None = None,
     yearly_deg_factors: dict[int, float] | None = None,
+    extra_fixed_rev_by_year: list[float] | None = None,
+    extra_energy_rev_by_year: list[float] | None = None,
+    covered_merch_rev_by_year: list[float] | None = None,
+    covered_strike_rev_by_year: list[float] | None = None,
 ) -> dict[str, Any]:
     """Run Monte-Carlo & Tornado financial risk simulation via Rust rayon or pure-Python fallback."""
     life = financial["project_life_years"]
@@ -585,6 +602,10 @@ def compute_monte_carlo(
             float(fin_loan["loan_interest_rate_pct"]) if has_financing else 0.0,
             bool(has_financing and fin_loan["repayment_method"] == "equal_payment"),
             float(fin_loan["equity_discount_rate_pct"]) if (has_financing and fin_loan["equity_discount_rate_pct"] is not None) else None,
+            extra_fixed_rev_by_year,
+            extra_energy_rev_by_year,
+            covered_merch_rev_by_year,
+            covered_strike_rev_by_year,
         )
         backend = "rust_rayon"
     else:
@@ -600,6 +621,10 @@ def compute_monte_carlo(
             financial=financial,
             dc_kw=dc_kw_val,
             yearly_deg_factors=ydf_list,
+            extra_fixed_rev_by_year=extra_fixed_rev_by_year,
+            extra_energy_rev_by_year=extra_energy_rev_by_year,
+            covered_merch_rev_by_year=covered_merch_rev_by_year,
+            covered_strike_rev_by_year=covered_strike_rev_by_year,
         )
         backend = "python"
 

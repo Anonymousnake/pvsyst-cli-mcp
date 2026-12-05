@@ -489,7 +489,7 @@ def generate_report(
             "battery_kwh": sc.get("battery_kwh"), "layout_preview": sc.get("layout_preview"), "include_3d_layout": bool(sc.get("include_3d_layout", False)),
             "stats": csv_stats, "diagnostics": diag, "strict_diagnostics": strict_diag if not csv_names else diag,
         })
-        for k in ("installed_dc_kw", "battery_kwh", "capex_total", "annual_opex", "replacement_events", "uncertainty"):
+        for k in ("installed_dc_kw", "battery_kwh", "pcs_kw", "capex_total", "annual_opex", "replacement_events", "uncertainty"):
             if sc.get(k) is not None:
                 econ_entry[k] = sc[k]
         if isinstance(sc.get("p50_p90"), dict) and not ("yields_kwh" in sc["p50_p90"] and "exceedance_curve" in sc["p50_p90"]):
@@ -875,7 +875,7 @@ def generate_report(
 </div></body></html>"""
     from pvsyst_auto.workflows.excel_report import publish_staged_report_files
     from pvsyst_auto.workflows.preview_html import render_report_preview_html_staged
-    prev_doc, prev_meta = render_report_preview_html_staged(preview_path=preview_3d_path, workspace=workspace, title=title, layout_preview=(resolved_layout or layout_preview), primary_csv_paths=primary.get("csv_paths"), primary_csv_weights=primary.get("csv_weights"), language=language, gate_blocked=suppress_econ)
+    prev_doc, prev_meta = render_report_preview_html_staged(preview_path=preview_3d_path, workspace=workspace, title=title, layout_preview=(resolved_layout or layout_preview), primary_csv_paths=primary.get("csv_paths"), primary_csv_weights=primary.get("csv_weights"), spot_dispatch=(bess_optimization.get("spot_dispatch_telemetry") if isinstance(bess_optimization, dict) else None), language=language, gate_blocked=suppress_econ)
     excel_meta = publish_staged_report_files(
         html_doc=doc, html_path=out_path, excel_path=excel_path, overwrite=overwrite,
         excel_kwargs=({"title": title, "language": language, "parsed_scenarios": parsed_scenarios, "primary": primary, "econ_result": econ_result, "financial": financial, "bess_optimization": bess_optimization, "display_ranking": display_ranking, "report_warnings": all_w, "verification_gate": active_gate} if excel_path is not None else None),

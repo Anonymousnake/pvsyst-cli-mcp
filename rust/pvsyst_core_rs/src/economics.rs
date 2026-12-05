@@ -1070,7 +1070,11 @@ fn spearman_and_decile_npv(factor_vals: &[f64], npv_vals: &[f64], npv_ranks: &[f
     loan_grace,
     loan_rate_pct,
     equal_payment,
-    eq_disc_rate_pct
+    eq_disc_rate_pct,
+    extra_fixed_rev_by_year = None,
+    extra_energy_rev_by_year = None,
+    covered_merch_rev_by_year = None,
+    covered_strike_rev_by_year = None
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn run_monte_carlo_economics_rs(
@@ -1125,6 +1129,10 @@ pub fn run_monte_carlo_economics_rs(
     loan_rate_pct: f64,
     equal_payment: bool,
     eq_disc_rate_pct: Option<f64>,
+    extra_fixed_rev_by_year: Option<Vec<f64>>,
+    extra_energy_rev_by_year: Option<Vec<f64>>,
+    covered_merch_rev_by_year: Option<Vec<f64>>,
+    covered_strike_rev_by_year: Option<Vec<f64>>,
 ) -> PyResult<Py<PyDict>> {
     if trials == 0 || trials > 100_000 {
         return Err(PyValueError::new_err("trials must be in 1..=100000"));
@@ -1145,6 +1153,34 @@ pub fn run_monte_carlo_economics_rs(
         }
         if ydf.iter().any(|v| !v.is_finite()) {
             return Err(PyValueError::new_err("yearly_deg_factors must be finite"));
+        }
+    }
+    if let Some(ref ef) = extra_fixed_rev_by_year {
+        if ef.len() != life + 1 || ef.iter().any(|v| !v.is_finite()) {
+            return Err(PyValueError::new_err(
+                "extra_fixed_rev_by_year must have length life + 1 and be finite",
+            ));
+        }
+    }
+    if let Some(ref ee) = extra_energy_rev_by_year {
+        if ee.len() != life + 1 || ee.iter().any(|v| !v.is_finite()) {
+            return Err(PyValueError::new_err(
+                "extra_energy_rev_by_year must have length life + 1 and be finite",
+            ));
+        }
+    }
+    if let Some(ref cm) = covered_merch_rev_by_year {
+        if cm.len() != life + 1 || cm.iter().any(|v| !v.is_finite()) {
+            return Err(PyValueError::new_err(
+                "covered_merch_rev_by_year must have length life + 1 and be finite",
+            ));
+        }
+    }
+    if let Some(ref cs) = covered_strike_rev_by_year {
+        if cs.len() != life + 1 || cs.iter().any(|v| !v.is_finite()) {
+            return Err(PyValueError::new_err(
+                "covered_strike_rev_by_year must have length life + 1 and be finite",
+            ));
         }
     }
     let scalars_ok = [
@@ -1351,8 +1387,28 @@ pub fn run_monte_carlo_economics_rs(
                     };
 
                     let energy_y = y1_energy_t * deg_factor;
-                    let gross_y = (y1_energy_ben_t * deg_factor + y1_demand_t)
-                        * (1.0 + tariff_esc).powi((year - 1) as i32);
+                    let base_deg_factor = match yearly_deg_factors {
+                        Some(ref ydf) => ydf[year],
+                        None => (1.0 - deg1) * (1.0 - deg_ann_base).powi((year - 1) as i32),
+                    };
+                    let deg_ratio = if base_deg_factor > 1e-12 {
+                        deg_factor / base_deg_factor
+                    } else {
+                        0.0
+                    };
+                    let esc_m = (1.0 + tariff_esc).powi((year - 1) as i32);
+                    let extra_fix_y = extra_fixed_rev_by_year.as_ref().map_or(0.0, |v| v[year]);
+                    let extra_eng_y = extra_energy_rev_by_year.as_ref().map_or(0.0, |v| {
+                        v[year] * yield_mult * deg_ratio
+                    });
+                    let cfd_hedge_y = match (&covered_merch_rev_by_year, &covered_strike_rev_by_year) {
+                        (Some(cm), Some(cs)) => (cs[year] - cm[year] * tariff_mult * esc_m) * yield_mult * deg_ratio,
+                        _ => 0.0,
+                    };
+                    let gross_y = (y1_energy_ben_t * deg_factor + y1_demand_t) * esc_m
+                        + extra_fix_y
+                        + extra_eng_y
+                        + cfd_hedge_y;
                     let opex_y = resolve_year_opex_rs(
                         year,
                         base_annual_opex_t,

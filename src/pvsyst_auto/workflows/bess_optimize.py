@@ -36,6 +36,13 @@ from pvsyst_auto.workflows._bess_kernels import (
     load_baseline_series as _load_baseline_series_impl,
     sweep_bess_batch_opt,
 )
+from pvsyst_auto.workflows._bess_spot import (
+    build_bess_candidate_stacking,
+    check_spot_sweep_budget,
+    simulate_spot_dp_dispatch,
+    sweep_spot_bess_batch_opt,
+    validate_spot_optimizer_guards,
+)
 from pvsyst_auto.workflows.bess_dispatch import (
     _simulate_candidate_fast,
     build_accounting_breakdown,
@@ -48,7 +55,8 @@ from pvsyst_auto.workflows.bess_dispatch import (
     windows_vary_across_year,
 )
 
-_VALID_STRATEGIES = ("self_consumption", "tou_arbitrage", "peak_shaving", "tou_peak_shaving")
+_VALID_STRATEGIES = ("self_consumption", "tou_arbitrage", "peak_shaving", "tou_peak_shaving", "spot_dp", "spot_rolling")
+_SPOT_STRATEGIES = frozenset(("spot_dp", "spot_rolling"))
 _VALID_RANK_BY = ("npv", "irr", "lcoe", "simple_payback_years", "discounted_payback_years")
 
 
@@ -401,7 +409,12 @@ def optimize_bess_sizing(
     tar_cfg = _validate_tariff(tariff)
 
     if strategies is None:
-        strat_list = ["tou_arbitrage"] if tar_cfg["mode"] == "tou" else ["self_consumption"]
+        if tar_cfg["mode"] == "spot":
+            strat_list = ["spot_dp", "spot_rolling"]
+        elif tar_cfg["mode"] == "tou":
+            strat_list = ["tou_arbitrage"]
+        else:
+            strat_list = ["self_consumption"]
     else:
         if not isinstance(strategies, list) or not strategies:
             raise ValueError("strategies must be a non-empty list")
@@ -423,6 +436,7 @@ def optimize_bess_sizing(
             "Stage 2 PVsystCLI native storage verification supports AC-coupled storage only; "
             "set verify_top_k=0 for coupling='analytical_dc_coupled' post-processing"
         )
+    validate_spot_optimizer_guards(tar_cfg=tar_cfg, fin_cfg=fin_cfg, bp=bp, strat_list=strat_list, verify_top_k=verify_top_k)
     tou_windows, tou_plan = resolve_monthly_tou_windows(
         tariff=tariff, tar_cfg=tar_cfg, bess_params=bp, max_pcs=max(pcs_grid),
     )
@@ -482,50 +496,71 @@ def optimize_bess_sizing(
                     )
                 grid_specs.append((strat, b_kwh, eff_pcs, lbl, unit_cnt))
 
-    # Execute all Stage-1 grid candidates (+ PV-only dual-accounting baselines) in parallel via Rust rayon when active.
+    # Execute Stage-1 grid candidates in parallel via Rust rayon (split between legacy TOU and spot DP).
+    stack_cfg = fin_cfg.get("revenue_stacking")
     allow_grid_default = bool(bp["allow_grid_charging"])
-    batch_jobs: list[tuple[float, float, str, bool]] = []
-    pv_job_indices: list[int | None] = []
+    legacy_jobs: list[tuple[float, float, str, bool]] = []
+    spot_jobs: list[tuple[float, float, str, bool]] = []
+    main_job_refs: list[tuple[str, int]] = []
+    pv_job_refs: list[tuple[str, int] | None] = []
     for strat, b_kwh, eff_pcs, _lbl, unit_cnt in grid_specs:
-        batch_jobs.append((b_kwh, eff_pcs, strat, allow_grid_default))
-        need_pv_baseline = b_kwh > 0.0 and (
-            strat == "tou_peak_shaving"
-            or allow_grid_default
-            or (unit_cnt > 0 and rec_unit_specs is not None)
-        )
-        if need_pv_baseline:
-            pv_job_indices.append(len(batch_jobs))
-            batch_jobs.append((b_kwh, eff_pcs, strat, False))
+        is_spot = strat in _SPOT_STRATEGIES
+        if is_spot:
+            main_job_refs.append(("spot", len(spot_jobs)))
+            spot_jobs.append((b_kwh, eff_pcs, strat, allow_grid_default))
         else:
-            pv_job_indices.append(None)
+            main_job_refs.append(("legacy", len(legacy_jobs)))
+            legacy_jobs.append((b_kwh, eff_pcs, strat, allow_grid_default))
+        need_pv_baseline = b_kwh > 0.0 and allow_grid_default
+        if need_pv_baseline:
+            if is_spot:
+                pv_job_refs.append(("spot", len(spot_jobs)))
+                spot_jobs.append((b_kwh, eff_pcs, strat, False))
+            else:
+                pv_job_refs.append(("legacy", len(legacy_jobs)))
+                legacy_jobs.append((b_kwh, eff_pcs, strat, False))
+        else:
+            pv_job_refs.append(None)
 
-    batch_sims = None if is_dc_coupled else sweep_bess_batch_opt(
-        series=series,
-        tariff=tar_cfg,
-        bess_params=bp,
-        windows=tou_windows,
-        charge_hours=charge_hours,
-        discharge_hours=discharge_hours,
-        jobs=batch_jobs,
-        compute_demand_charge_savings=compute_demand_charge_savings,
+    batch_sims = None if (is_dc_coupled or not legacy_jobs) else sweep_bess_batch_opt(
+        series=series, tariff=tar_cfg, bess_params=bp, windows=tou_windows,
+        charge_hours=charge_hours, discharge_hours=discharge_hours,
+        jobs=legacy_jobs, compute_demand_charge_savings=compute_demand_charge_savings,
     )
+    spot_batch_sims = None
+    if spot_jobs:
+        check_spot_sweep_budget(
+            n_rows=len(series["pv_kw"]), dt_hours=float(series["dt_hours"]), bess_params=bp,
+            jobs=spot_jobs, stack_cfg=stack_cfg, project_life_years=fin_cfg["project_life_years"],
+        )
+        spot_batch_sims = sweep_spot_bess_batch_opt(
+            series=series, tariff=tar_cfg, bess_params=bp, jobs=spot_jobs,
+            compute_demand_charge_savings=compute_demand_charge_savings, stack_cfg=stack_cfg,
+            project_life_years=fin_cfg["project_life_years"],
+        )
 
     imp_rates = series.get("imp_rates") or []
     aux_rate = (sum(imp_rates) / len(imp_rates)) if imp_rates else float(tar_cfg.get("import_tariff") or 0.0)
 
     candidates: list[dict[str, Any]] = []
-    main_job_cursor = 0
     for spec_idx, (strat, b_kwh, eff_pcs, lbl, unit_cnt) in enumerate(grid_specs):
-        pv_idx = pv_job_indices[spec_idx]
-        if is_dc_coupled:
+        j_kind, j_idx = main_job_refs[spec_idx]
+        pv_ref = pv_job_refs[spec_idx]
+        is_spot = j_kind == "spot"
+        if is_spot:
+            sim = spot_batch_sims[j_idx] if spot_batch_sims is not None else simulate_spot_dp_dispatch(
+                series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs, strategy=strat,
+                tariff=tar_cfg, bess_params=bp, compute_demand_charge_savings=compute_demand_charge_savings,
+                stack_cfg=stack_cfg,
+            )
+        elif is_dc_coupled:
             sim = simulate_dc_coupled_dispatch(
                 series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs, strategy=strat,
                 tariff=tar_cfg, bess_params=bp, windows=tou_windows,
                 compute_demand_charge_savings=compute_demand_charge_savings,
             )
         elif batch_sims is not None:
-            sim = batch_sims[main_job_cursor]
-            main_job_cursor += 2 if pv_idx is not None else 1
+            sim = batch_sims[j_idx]
         elif strat == "tou_peak_shaving":
             sim = simulate_tou_peak_shaving(
                 series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs,
@@ -561,6 +596,12 @@ def optimize_bess_sizing(
         if bat_rep_ev is not None:
             reps.append(bat_rep_ev)
 
+        stack_plan = build_bess_candidate_stacking(
+            stack_cfg=stack_cfg, fin_cfg=fin_cfg, tar_cfg=tar_cfg, series=series, bp=bp, sim=sim,
+            strat=strat, bess_kwh=b_kwh, pcs_kw=eff_pcs, capex_bess_kwh=capex_bess_kwh, capex_pcs_kw=capex_pcs_kw,
+            dc_kw=dc_kw, allow_grid_override=None, compute_demand_charge_savings=compute_demand_charge_savings,
+        )
+        extra_revs = stack_plan["extra_total_by_year"] if stack_plan is not None else None
         fin_m = _compute_cashflow_metrics(
             year1_energy_kwh=sim["year1_energy_kwh"],
             year1_gross_benefit=sim["year1_gross_benefit"],
@@ -570,6 +611,7 @@ def optimize_bess_sizing(
             replacement_events=reps,
             financial=fin_cfg,
             dc_kw=dc_kw,
+            extra_annual_revenues=extra_revs,
         )
         cand_row: dict[str, Any] = {
             "label": lbl,
@@ -597,39 +639,75 @@ def optimize_bess_sizing(
                 "baseline_clipped_kwh": sim["baseline_clipped_kwh"],
                 "clipping_recovery_pct": sim["clipping_recovery_pct"],
             } if is_dc_coupled else {}),
+            **({
+                "backend": sim["backend"],
+                "dispatch_mode": sim["dispatch_mode"],
+                "cycling_shadow_cost": sim["cycling_shadow_cost"],
+                "negative_price_curtailed_kwh": sim["negative_price_curtailed_kwh"],
+                "negative_price_avoided_loss": sim["negative_price_avoided_loss"],
+                "initial_soc_kwh": sim["initial_soc_kwh"],
+                "terminal_soc_kwh": sim["terminal_soc_kwh"],
+                **({"ppa_cfd_year1": sim["ppa_cfd_year1"]} if sim.get("ppa_cfd_year1") else {}),
+            } if is_spot else {}),
+            **({
+                "revenue_stacking": {
+                    k: stack_plan[k]
+                    for k in ("year1_capacity_revenue", "year1_ancillary_revenue", "year1_ppa_cfd_delta", "year1_stacked_total", "lifetime_stacked_total", "ancillary_reserved_kw")
+                }
+            } if stack_plan is not None else {}),
         }
         if b_kwh > 0.0 and (
             strat == "tou_peak_shaving"
+            or is_spot
             or sim.get("grid_to_bat_kwh", 0.0) > 1e-3
             or (unit_cnt > 0 and rec_unit_specs is not None)
         ):
-            if is_dc_coupled:
-                sim_pv = simulate_dc_coupled_dispatch(
-                    series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs, strategy=strat,
-                    tariff=tar_cfg, bess_params=bp, windows=tou_windows,
-                    compute_demand_charge_savings=compute_demand_charge_savings, allow_grid_override=False,
-                )
-            elif batch_sims is not None and pv_idx is not None:
-                sim_pv = batch_sims[pv_idx]
+            if not allow_grid_default:
+                sim_pv, fin_pv = sim, fin_m
             else:
-                sim_pv = (
-                    simulate_tou_peak_shaving(
-                        series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs,
-                        tariff=tar_cfg, bess_params=bp, windows=tou_windows, allow_grid_override=False,
+                if is_spot:
+                    sim_pv = (
+                        spot_batch_sims[pv_ref[1]]
+                        if (spot_batch_sims is not None and pv_ref is not None)
+                        else simulate_spot_dp_dispatch(
+                            series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs, strategy=strat,
+                            tariff=tar_cfg, bess_params=bp, compute_demand_charge_savings=compute_demand_charge_savings,
+                            stack_cfg=stack_cfg, allow_grid_override=False,
+                        )
                     )
-                    if strat == "tou_peak_shaving"
-                    else _simulate_candidate_fast(
+                elif is_dc_coupled:
+                    sim_pv = simulate_dc_coupled_dispatch(
                         series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs, strategy=strat,
-                        tariff=tar_cfg, bess_params=bp, charge_hours=charge_hours, discharge_hours=discharge_hours,
-                        allow_grid_override=False,
+                        tariff=tar_cfg, bess_params=bp, windows=tou_windows,
+                        compute_demand_charge_savings=compute_demand_charge_savings, allow_grid_override=False,
                     )
+                elif batch_sims is not None and pv_ref is not None:
+                    sim_pv = batch_sims[pv_ref[1]]
+                else:
+                    sim_pv = (
+                        simulate_tou_peak_shaving(
+                            series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs,
+                            tariff=tar_cfg, bess_params=bp, windows=tou_windows, allow_grid_override=False,
+                        )
+                        if strat == "tou_peak_shaving"
+                        else _simulate_candidate_fast(
+                            series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs, strategy=strat,
+                            tariff=tar_cfg, bess_params=bp, charge_hours=charge_hours, discharge_hours=discharge_hours,
+                            allow_grid_override=False,
+                        )
+                    )
+                pv_stack = build_bess_candidate_stacking(
+                    stack_cfg=stack_cfg, fin_cfg=fin_cfg, tar_cfg=tar_cfg, series=series, bp=bp, sim=sim_pv,
+                    strat=strat, bess_kwh=b_kwh, pcs_kw=eff_pcs, capex_bess_kwh=capex_bess_kwh, capex_pcs_kw=capex_pcs_kw,
+                    dc_kw=dc_kw, allow_grid_override=False, compute_demand_charge_savings=compute_demand_charge_savings,
                 )
-            fin_pv = _compute_cashflow_metrics(
-                year1_energy_kwh=sim_pv["year1_energy_kwh"],
-                year1_gross_benefit=sim_pv["year1_gross_benefit"],
-                year1_demand_savings=sim_pv["year1_demand_savings"],
-                capex_total=capex, base_annual_opex=opex, replacement_events=reps, financial=fin_cfg, dc_kw=dc_kw,
-            )
+                fin_pv = _compute_cashflow_metrics(
+                    year1_energy_kwh=sim_pv["year1_energy_kwh"],
+                    year1_gross_benefit=sim_pv["year1_gross_benefit"],
+                    year1_demand_savings=sim_pv["year1_demand_savings"],
+                    capex_total=capex, base_annual_opex=opex, replacement_events=reps, financial=fin_cfg, dc_kw=dc_kw,
+                    extra_annual_revenues=(pv_stack["extra_total_by_year"] if pv_stack is not None else None),
+                )
             cand_row["accounting_breakdown"] = build_accounting_breakdown(sim, fin_m, sim_pv, fin_pv)
             if unit_cnt > 0 and rec_unit_specs is not None:
                 from pvsyst_auto.engineering.catalog_bess_selection import build_dual_bess_accounting
@@ -799,4 +877,22 @@ def optimize_bess_sizing(
     }
     if catalog_bess_meta is not None:
         out_payload["catalog_bess_selection"] = catalog_bess_meta
+    if series.get("spot_price_summary") is not None:
+        out_payload["spot_price_summary"] = series["spot_price_summary"]
+    if best.get("strategy") in _SPOT_STRATEGIES and best["bess_kwh"] > 0.0:
+        best_trace = simulate_spot_dp_dispatch(
+            series=series, bess_kwh=best["bess_kwh"], pcs_kw=best["pcs_kw"], strategy=best["strategy"],
+            tariff=tar_cfg, bess_params=bp, compute_demand_charge_savings=compute_demand_charge_savings,
+            stack_cfg=stack_cfg, return_series=True,
+        )
+        sd = best_trace.get("spot_dispatch_series")
+        if sd:
+            out_payload["spot_dispatch_telemetry"] = {
+                "label": best["label"], "strategy": best["strategy"], "dt_hours": series["dt_hours"],
+                "imp_rates": [round(v, 5) for v in series["imp_rates"]],
+                "exp_rates": [round(v, 5) for v in series["exp_rates"]],
+                "bess_power_kw": [round(v, 3) for v in sd["bess_power_kw"]],
+                "soc_pct": [round(v, 2) for v in sd["soc_pct"]],
+                "curtailed_kw": [round(v, 3) for v in sd["curtailed_kw"]],
+            }
     return out_payload

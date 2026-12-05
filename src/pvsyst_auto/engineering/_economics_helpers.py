@@ -360,23 +360,55 @@ def compute_sensitivity(
     financial: dict,
     dc_kw: float | None = None,
     yearly_deg_factors: dict[int, float] | None = None,
+    stack_bundle: dict[str, Any] | None = None,
     compute_cashflow_fn: Any,
 ) -> dict:
     """Deterministic +/- variation_pct one-at-a-time sensitivity sweep sorted for tornado plotting."""
     var_pct = sens_cfg["variation_pct"]
     frac = var_pct / 100.0
+    life = financial["project_life_years"]
+    tar_esc = financial["tariff_escalation_pct"] / 100.0
+
+    def _stacked_for(y_scale: float, t_scale: float) -> list[float] | None:
+        if not stack_bundle or stack_bundle.get("extra_total") is None:
+            return None
+        ef = stack_bundle["extra_fixed"]
+        ee = stack_bundle["extra_energy"]
+        cm = stack_bundle.get("covered_merch")
+        cs = stack_bundle.get("covered_strike")
+        cspec = stack_bundle.get("collar_spec")
+        out = [0.0] * (life + 1)
+        if cspec is not None and abs(t_scale - 1.0) > 1e-12:
+            from pvsyst_auto.engineering._revenue_stacking import _compute_collar_delta_escalated
+            ek_s, er_s, pcfg = cspec["ek"], cspec["er"], cspec["ppa_cfg"]
+            p_term, p_esc, deg_list = cspec["term"], cspec["ppa_esc"], cspec["deg_list"]
+            for yr in range(1, life + 1):
+                if yr <= p_term:
+                    esc_m = ((1.0 + tar_esc) ** (yr - 1)) * t_scale
+                    esc_p = (1.0 + p_esc) ** (yr - 1)
+                    col_y = _compute_collar_delta_escalated(ek_s, er_s, pcfg, esc_m=esc_m, esc_p=esc_p) * deg_list[yr]
+                    out[yr] = ef[yr] + col_y * y_scale
+                else:
+                    out[yr] = ef[yr] + ee[yr] * y_scale
+            return out
+        for yr in range(1, life + 1):
+            esc_m = (1.0 + tar_esc) ** (yr - 1)
+            cfd_y = ((cs[yr] - cm[yr] * t_scale * esc_m) * y_scale) if (cm is not None and cs is not None) else 0.0
+            out[yr] = ef[yr] + ee[yr] * y_scale + cfd_y
+        return out
 
     def _run_case(factor: str, sign: float) -> dict:
         scale = 1.0 + sign * frac
         e_kwh, e_ben, d_sav, capex, fin, scen_deg = (
             year1_energy_kwh, year1_energy_benefit, year1_demand_savings, capex_total, financial, yearly_deg_factors,
         )
+        y_sc, t_sc = 1.0, 1.0
         if factor == "tariff":
-            e_ben, d_sav = year1_energy_benefit * scale, year1_demand_savings * scale
+            e_ben, d_sav, t_sc = year1_energy_benefit * scale, year1_demand_savings * scale, scale
         elif factor == "capex":
             capex = capex_total * scale
         elif factor == "yield":
-            e_kwh, e_ben = year1_energy_kwh * scale, year1_energy_benefit * scale
+            e_kwh, e_ben, y_sc = year1_energy_kwh * scale, year1_energy_benefit * scale, scale
         elif factor == "degradation":
             if yearly_deg_factors is not None:
                 scen_deg = {y: max(0.0, 1.0 - (1.0 - f) * scale) for y, f in yearly_deg_factors.items()}
@@ -388,6 +420,7 @@ def compute_sensitivity(
             year1_energy_kwh=e_kwh, year1_gross_benefit=e_ben + d_sav, year1_demand_savings=d_sav,
             capex_total=capex, base_annual_opex=base_annual_opex, replacement_events=replacement_events,
             financial=fin, dc_kw=dc_kw, yearly_deg_factors=scen_deg,
+            extra_annual_revenues=_stacked_for(y_sc, t_sc),
         )
         return {k: m[k] for k in ("npv", "irr_pct", "lcoe", "simple_payback_years")}
 

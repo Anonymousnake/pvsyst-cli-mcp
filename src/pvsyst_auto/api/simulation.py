@@ -147,7 +147,7 @@ def pvsyst_optimize_bess_sizing(
         pcs_kw_values: Annotated[list[StrictNum], Field(min_length=1, max_length=15)],
         tariff: EconomicsTariffConfig,
         financial: EconomicsFinancialConfig,
-        strategies: list[Literal["self_consumption", "tou_arbitrage", "peak_shaving", "tou_peak_shaving"]] | None = None,
+        strategies: list[Literal["self_consumption", "tou_arbitrage", "peak_shaving", "tou_peak_shaving", "spot_dp", "spot_rolling"]] | None = None,
         load_profile: ConstantNativeLoad | DailyNativeLoad | HourlyCsvBessLoad | None = None,
         bess_params: BessSizingParams | None = None,
         pcs_capex_per_kw: StrictNum = 0.0,
