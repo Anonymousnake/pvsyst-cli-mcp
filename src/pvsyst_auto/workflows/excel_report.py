@@ -207,7 +207,7 @@ def generate_excel_workbook(
     bess_optimization: dict[str, Any] | None = None,
     display_ranking: list[dict[str, Any]] | None = None,
     report_warnings: list[str] | None = None,
-    verification_gate: dict[str, Any] | None = None,
+    verification_gate: dict[str, Any] | None = None, electrical_bom: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build and save a 5-sheet live-formula .xlsx financial & engineering workbook."""
     t = _LABELS[language]
@@ -723,7 +723,7 @@ def generate_excel_workbook(
         _auto_fit(ws)
     from pvsyst_auto.workflows._excel_bankable import append_bankable_sheets
     extra_sheets = append_bankable_sheets(
-        wb, prim_econ=prim_econ, prim_fin=prim_fin, language=language, gate_blocked=gate_blocked, auto_fit_fn=_auto_fit,
+        wb, prim_econ=prim_econ, prim_fin=prim_fin, language=language, gate_blocked=gate_blocked, auto_fit_fn=_auto_fit, electrical_bom=electrical_bom,
     )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)

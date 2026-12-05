@@ -542,11 +542,15 @@ def pvsyst_import_house_pv_scene(scene_name: StrictStr, variant_name: StrictStr,
 @categorized_tool()
 def pvsyst_prepare_design_project(spec: SingleDesignRequest, dry_run: StrictBool = True,
                                   verbose: StrictBool = False,
-                                  preview_html_name: StrictStr | None = None) -> dict:
+                                  preview_html_name: StrictStr | None = None,
+                                  dxf_output_name: StrictStr | None = None,
+                                  sld_output_name: StrictStr | None = None,
+                                  apply_cabling_feedback: StrictBool = False,
+                                  cabling_options: dict[StrictStr, Any] | None = None) -> dict:
     """Run component lookup, weather preparation, and project configuration (fixed_unshaded_grid,
     ground_sheds, or ground_tracker with optional ground_layout/bifacial/gis_name/auto_dem) without launching an annual simulation.
-    Set preview_html_name (e.g. 'site_3d.html') to emit a zero-server interactive 3D terrain/array/shadow HTML preview under workspace/Results.
-    Set verbose=true to expand per-template discovery rejection details."""
+    Optionally emit a 3D HTML preview (preview_html_name), AutoCAD DXF general arrangement (dxf_output_name),
+    vector SLD (sld_output_name .svg/.dxf), and apply 3D cable-routing DC/AC loss feedback (apply_cabling_feedback=true)."""
     fn = resolve_lazy_attr(globals(), "prepare_design_project", "pvsyst_auto.workflows.design")
     spec_dict = spec.model_dump(exclude_none=True)
     ws = cli().workspace
@@ -555,12 +559,24 @@ def pvsyst_prepare_design_project(spec: SingleDesignRequest, dry_run: StrictBool
         prev_target = workspace_file(ws, "Results", safe_filename(preview_html_name, ".html"), ".html")
         if not dry_run and prev_target.exists():
             raise FileExistsError(f"Preview HTML already exists: {prev_target.name}; choose a new preview_html_name")
+    if dxf_output_name is not None or sld_output_name is not None:
+        from pvsyst_auto.workflows._cabling_feedback import preflight_design_cad_targets
+        preflight_design_cad_targets(workspace=ws, dxf_output_name=dxf_output_name, sld_output_name=sld_output_name, dry_run=dry_run)
     res = fn(cli(), variant_store(), spec=spec_dict, dry_run=dry_run, verbose=verbose)
-    if preview_html_name is not None and not dry_run and res.get("status") not in ("blocked", "error", "failed"):
-        from pvsyst_auto.workflows.preview_html import maybe_write_design_preview_html
-        res.update(maybe_write_design_preview_html(
-            preview_html_name=preview_html_name, workspace=ws, spec=spec_dict, prep_result=res, overwrite=False,
-        ))
+    if res.get("status") not in ("blocked", "error", "failed"):
+        if preview_html_name is not None and not dry_run:
+            from pvsyst_auto.workflows.preview_html import maybe_write_design_preview_html
+            res.update(maybe_write_design_preview_html(
+                preview_html_name=preview_html_name, workspace=ws, spec=spec_dict, prep_result=res, overwrite=False,
+            ))
+        if dxf_output_name or sld_output_name or apply_cabling_feedback:
+            from pvsyst_auto.workflows._cabling_feedback import maybe_run_design_cad_and_cabling
+            res.update(maybe_run_design_cad_and_cabling(
+                cli=cli(), store=variant_store(), spec=spec_dict, result=res,
+                dxf_output_name=dxf_output_name, sld_output_name=sld_output_name,
+                apply_cabling_feedback=apply_cabling_feedback, cabling_options=cabling_options,
+                resimulate=False, dry_run=dry_run,
+            ))
     return res
 
 

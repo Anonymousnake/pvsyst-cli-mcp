@@ -38,6 +38,7 @@ def append_bankable_sheets(
     language: str = "zh",
     gate_blocked: bool = False,
     auto_fit_fn: Any = None,
+    electrical_bom: dict[str, Any] | None = None,
 ) -> list[str]:
     """Append Bankable DSCR, BESS Augmentation/LCOS, and Monte-Carlo Risk sheets when data is present."""
     added_sheets: list[str] = []
@@ -344,5 +345,67 @@ def append_bankable_sheets(
         if auto_fit_fn:
             auto_fit_fn(ws)
         added_sheets.append(title_s9)
+
+    # --- Sheet 10: Electrical BOM & Cable Schedule ---
+    bom_items = (electrical_bom or {}).get("bom_items") or []
+    bom_sum = (electrical_bom or {}).get("summary") or {}
+    if bom_items or bom_sum:
+        title_s10 = "电气BOM与电缆清册" if is_zh else "Electrical_BOM_Cables"
+        ws = wb.create_sheet(title_s10)
+        ws["A1"] = "电气设备清单（BOM）与 3D 电缆选型核算表" if is_zh else "Electrical Bill of Materials (BOM) & 3D Cable Schedule"
+        ws["A1"].font = _FONT_SECTION
+        r_cur = 3
+        if bom_sum:
+            kpi_pairs = [
+                ("装机直流容量 (kWp):" if is_zh else "Installed DC (kWp):", float(bom_sum.get("installed_dc_kw") or 0.0), "#,##0.00"),
+                ("等效直流电阻 (mOhm):" if is_zh else "Eq. DC Resistance (mOhm):", float(bom_sum.get("r_dc_array_mohm") or 0.0), "#,##0.000"),
+                ("直流 STC 线损 (%):" if is_zh else "DC STC Loss (%):", float(bom_sum.get("dc_loss_stc_pct") or 0.0), "0.000"),
+                ("交流集电线损 (%):" if is_zh else "AC Collection Loss (%):", float(bom_sum.get("ac_loss_pct") or 0.0), "0.000"),
+            ]
+            for idx_k, (lbl, val, fmt) in enumerate(kpi_pairs):
+                c_col = 1 + idx_k * 2
+                ws.cell(row=r_cur, column=c_col, value=lbl).font = _FONT_BOLD
+                cv = ws.cell(row=r_cur, column=c_col + 1, value=val)
+                cv.number_format = fmt
+                cv.font = _FONT_BODY
+            r_cur += 2
+        headers = (
+            ["序号", "专业分类", "设备 / 材料名称", "规格型号", "单位", "数量", "备注说明"]
+            if is_zh
+            else ["#", "Category", "Item", "Specification", "Unit", "Quantity", "Engineering Note"]
+        )
+        for col, h_txt in enumerate(headers, 1):
+            ws.cell(row=r_cur, column=col, value=h_txt)
+        _style_header(ws, r_cur, len(headers))
+        start_r = r_cur + 1
+        for idx_b, item in enumerate(bom_items, start=start_r):
+            ws.cell(row=idx_b, column=1, value=idx_b - start_r + 1).font = _FONT_BODY
+            ws.cell(row=idx_b, column=2, value=_safe_text(item.get("category"))).font = _FONT_BODY
+            ws.cell(row=idx_b, column=3, value=_safe_text(item.get("item"))).font = _FONT_BOLD
+            ws.cell(row=idx_b, column=4, value=_safe_text(item.get("spec"))).font = _FONT_BODY
+            ws.cell(row=idx_b, column=5, value=_safe_text(item.get("unit"))).font = _FONT_BODY
+            cq = ws.cell(row=idx_b, column=6, value=float(item.get("quantity") or 0.0))
+            cq.number_format = "#,##0.0"
+            cq.font = _FONT_BODY
+            ws.cell(row=idx_b, column=7, value=_safe_text(item.get("note"))).font = _FONT_BODY
+            for cc in range(1, 8):
+                ws.cell(row=idx_b, column=cc).border = _BORDER
+        end_r = start_r + len(bom_items) - 1
+        if bom_items:
+            tot_r = end_r + 1
+            ws.cell(row=tot_r, column=1, value="合计" if is_zh else "Totals").font = _FONT_BOLD
+            ws.cell(row=tot_r, column=3, value="电缆总米数（按单位='m'汇总）" if is_zh else "Total Cable Length (unit='m')").font = _FONT_BOLD
+            ws.cell(row=tot_r, column=5, value="m").font = _FONT_BOLD
+            c_tot_m = ws.cell(row=tot_r, column=6, value=f'=SUMIF(E{start_r}:E{end_r},"m",F{start_r}:F{end_r})')
+            c_tot_m.number_format = "#,##0.0"
+            c_tot_m.font = _FONT_BOLD
+            ws.cell(row=tot_r, column=7, value=f'=COUNTA(C{start_r}:C{end_r})&" line items"').font = _FONT_BODY
+            for cc in range(1, 8):
+                ws.cell(row=tot_r, column=cc).fill = _FILL_TOTAL
+                ws.cell(row=tot_r, column=cc).border = _BORDER
+        ws.freeze_panes = "A6"
+        if auto_fit_fn:
+            auto_fit_fn(ws)
+        added_sheets.append(title_s10)
 
     return added_sheets

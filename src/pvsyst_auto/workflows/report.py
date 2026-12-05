@@ -398,7 +398,7 @@ def generate_report(
     excel_output_name: str | None = None, interactive_3d_name: str | None = None,
     provenance: dict[str, Any] | None = None,
     verification_gate: dict[str, Any] | None = None,
-    closed_loop_verification: dict[str, Any] | None = None,
+    closed_loop_verification: dict[str, Any] | None = None, electrical_bom: dict[str, Any] | None = None, sld_output_name: str | None = None,
 ) -> dict[str, Any]:
     """Generate an interactive Plotly HTML engineering report under workspace/Results."""
     if language not in ("zh", "en"):
@@ -878,7 +878,7 @@ def generate_report(
     prev_doc, prev_meta = render_report_preview_html_staged(preview_path=preview_3d_path, workspace=workspace, title=title, layout_preview=(resolved_layout or layout_preview), primary_csv_paths=primary.get("csv_paths"), primary_csv_weights=primary.get("csv_weights"), spot_dispatch=(bess_optimization.get("spot_dispatch_telemetry") if isinstance(bess_optimization, dict) else None), language=language, gate_blocked=suppress_econ)
     excel_meta = publish_staged_report_files(
         html_doc=doc, html_path=out_path, excel_path=excel_path, overwrite=overwrite,
-        excel_kwargs=({"title": title, "language": language, "parsed_scenarios": parsed_scenarios, "primary": primary, "econ_result": econ_result, "financial": financial, "bess_optimization": bess_optimization, "display_ranking": display_ranking, "report_warnings": all_w, "verification_gate": active_gate} if excel_path is not None else None),
+        excel_kwargs=({"title": title, "language": language, "parsed_scenarios": parsed_scenarios, "primary": primary, "econ_result": econ_result, "financial": financial, "bess_optimization": bess_optimization, "display_ranking": display_ranking, "report_warnings": all_w, "verification_gate": active_gate, "electrical_bom": electrical_bom} if excel_path is not None else None),
     )
     if prev_doc is not None and preview_3d_path is not None:
         preview_3d_path.parent.mkdir(parents=True, exist_ok=True); preview_3d_path.write_text(prev_doc, encoding="utf-8")
@@ -894,5 +894,6 @@ def generate_report(
         **({"confidence_tier": active_gate["confidence_tier"], "allow_investment_conclusion": active_gate["allow_investment_conclusion"]} if active_gate else {}),
         **({"warnings": all_w} if all_w else {}),
     }
-    out_res.update(excel_meta); out_res.update(prev_meta)
+    from pvsyst_auto.workflows.sld_export import maybe_export_report_sld
+    out_res.update(excel_meta); out_res.update(prev_meta); out_res.update(maybe_export_report_sld(workspace=workspace, sld_output_name=sld_output_name, title=title, electrical_bom=electrical_bom, overwrite=overwrite))
     return out_res

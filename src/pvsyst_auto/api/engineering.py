@@ -355,6 +355,8 @@ def pvsyst_generate_report(
     interactive_3d_name: StrictStr | None = None,
     provenance: dict[StrictStr, Any] | None = None,
     verification_gate: dict[StrictStr, Any] | None = None,
+    electrical_bom: dict[StrictStr, Any] | None = None,
+    sld_output_name: StrictStr | None = None,
 ) -> dict:
     """Use to render an interactive bilingual Plotly HTML engineering report from finished CSVs (use pvsyst_export_engineering_delivery for a ZIP archive).
     Includes monthly yield/PR combo, loss waterfall, typical 24h PV/load/BESS/TOU profile, monthly peak demand shaving, 25-year cumulative cashflow, sensitivity tornado, optional BESS heatmap/Pareto, batch sweep curves, 2D/3D layout maps, diagnostics, print-ready CSS, and optional live-formula .xlsx workbook."""
@@ -385,6 +387,8 @@ def pvsyst_generate_report(
         interactive_3d_name=interactive_3d_name,
         provenance=provenance,
         verification_gate=verification_gate,
+        electrical_bom=electrical_bom,
+        sld_output_name=sld_output_name,
     )
 
 
@@ -396,8 +400,10 @@ def pvsyst_export_engineering_delivery(
     comparison_name: StrictStr = "",
     excel_name: StrictStr = "",
     preview_html_name: StrictStr = "",
+    dxf_name: StrictStr = "",
+    sld_name: StrictStr = "",
 ) -> dict:
-    """Bundle a completed engineering run (and optional scenario comparison/Excel workbook/3D HTML preview) with its PRJ/VC,
+    """Bundle a completed engineering run (and optional comparison/Excel/3D HTML preview/DXF layout/SLD schematic) with its PRJ/VC,
     result CSV/PDF, and Markdown handoff summary into a ZIP archive under workspace/Results."""
     from pvsyst_auto.workflows.revision import export_engineering_delivery
 
@@ -409,6 +415,8 @@ def pvsyst_export_engineering_delivery(
         comparison_name=comparison_name,
         excel_name=excel_name,
         preview_html_name=preview_html_name,
+        dxf_name=dxf_name,
+        sld_name=sld_name,
     )
 
 

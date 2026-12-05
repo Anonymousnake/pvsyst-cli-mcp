@@ -278,11 +278,30 @@ def pvsyst_run_simulation(project: str, variant: str,
 
 @categorized_tool()
 def pvsyst_simulate_design(spec: SingleDesignRequest, dry_run: StrictBool = True,
-                           verbose: StrictBool = False) -> dict:
+                           verbose: StrictBool = False,
+                           dxf_output_name: StrictStr | None = None,
+                           sld_output_name: StrictStr | None = None,
+                           apply_cabling_feedback: StrictBool = False,
+                           cabling_options: dict[StrictStr, Any] | None = None) -> dict:
     """Use as the default end-to-end entry for ONE new greenfield project (fixed_unshaded_grid, ground_sheds, ground_tracker, ground_dome, or stand_alone off-grid; use pvsyst_compare_design_options to rank multiple architectures or pvsyst_run_house_task for 3D rooftop houses).
-    Combines component lookup, zero-template synthesis, sizing, optional 3D terrain/bifacial/MV-HV transformers, weather acquisition/preparation, and full-year simulation."""
-    return resolve_lazy_attr(globals(), "simulate_design", "pvsyst_auto.workflows.design")(cli(), variant_store(), spec=spec.model_dump(exclude_none=True),
-                           dry_run=dry_run, verbose=verbose)
+    Combines component lookup, zero-template synthesis, sizing, optional 3D terrain/bifacial/MV-HV transformers, weather acquisition/preparation, full-year simulation, and optional AutoCAD DXF/SLD export with 3D cabling-loss closed-loop re-simulation (apply_cabling_feedback=true)."""
+    spec_dict = spec.model_dump(exclude_none=True)
+    ws = cli().workspace
+    if dxf_output_name is not None or sld_output_name is not None:
+        from pvsyst_auto.workflows._cabling_feedback import preflight_design_cad_targets
+        preflight_design_cad_targets(workspace=ws, dxf_output_name=dxf_output_name, sld_output_name=sld_output_name, dry_run=dry_run)
+    res = resolve_lazy_attr(globals(), "simulate_design", "pvsyst_auto.workflows.design")(
+        cli(), variant_store(), spec=spec_dict, dry_run=dry_run, verbose=verbose,
+    )
+    if res.get("status") not in ("blocked", "error", "failed") and (dxf_output_name or sld_output_name or apply_cabling_feedback):
+        from pvsyst_auto.workflows._cabling_feedback import maybe_run_design_cad_and_cabling
+        res.update(maybe_run_design_cad_and_cabling(
+            cli=cli(), store=variant_store(), spec=spec_dict, result=res,
+            dxf_output_name=dxf_output_name, sld_output_name=sld_output_name,
+            apply_cabling_feedback=apply_cabling_feedback, cabling_options=cabling_options,
+            resimulate=True, dry_run=dry_run,
+        ))
+    return res
 
 @categorized_tool()
 def pvsyst_prepare_sourced_design(pan_name: StrictStr, ond_name: StrictStr,
