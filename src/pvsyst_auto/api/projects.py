@@ -688,6 +688,7 @@ def pvsyst_build_sourced_component(
         datasheet_text: StrictStr | None = None,
         datasheet_name: StrictStr | None = None) -> dict:
     """Build a user-defined PAN, OND, or Li-ion BTR from cited datasheet values or raw datasheet_text / workspace UserData datasheet_name (.pdf/.txt/.md).
+    Canonical fields: PAN (PNom, Vmp, Imp, Voc, ISC, MuISC, muVocSpec, muPmpReq), OND (PNomConv, VOutConv, VMppMin, VMPPMax, VAbsMax, VNomEff1..3), BTR (CapNomC10, EnergyKWh, VNom).
     If user inputs are incomplete or defaulted_fields/recommended_web_queries are returned, proactively search the web for the official manufacturer datasheet before finalizing.
     Set strict_audit=true for tiered missing-field gates and accepted_assumptions confirmation.
     Optional advanced_physics (zero-template only) accepts PAN (iam_profile_points,
