@@ -266,6 +266,7 @@ class BessSizingParams(_StrictModel):
     dp_soc_steps: Annotated[StrictInt, Field(ge=11, le=201)] = 51
     rolling_horizon_hours: Annotated[StrictInt, Field(ge=4, le=168)] = 24
     rolling_step_hours: Annotated[StrictInt, Field(ge=1, le=24)] = 6
+    transformer_limit_kw: Annotated[StrictNum, Field(ge=0.0)] | None = None
 class BessVerifyConfig(_StrictModel):
     project: StrictStr
     source_variant: StrictStr
@@ -287,7 +288,7 @@ class FeasibilityInlineComponent(_StrictModel):
 class FeasibilityBessSizingConfig(_StrictModel):
     bess_kwh_values: Annotated[list[StrictNum], Field(min_length=1, max_length=20)]
     pcs_kw_values: Annotated[list[StrictNum], Field(min_length=1, max_length=15)]
-    strategies: list[Literal["self_consumption", "tou_arbitrage", "peak_shaving", "tou_peak_shaving", "spot_dp", "spot_rolling"]] | None = None
+    strategies: list[Literal["self_consumption", "tou_arbitrage", "peak_shaving", "tou_peak_shaving", "spot_dp", "spot_rolling", "multi_constraint", "spot_demand_coupled"]] | None = None
     load_profile: ConstantNativeLoad | DailyNativeLoad | HourlyCsvBessLoad | None = None
     bess_params: BessSizingParams | None = None
     pcs_capex_per_kw: StrictNum = 0.0

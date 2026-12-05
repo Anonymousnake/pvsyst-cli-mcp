@@ -72,6 +72,7 @@ def check_spot_sweep_budget(
     extra_solves: int = 1,
     stack_cfg: dict[str, Any] | None = None,
     project_life_years: int = 25,
+    tariff: dict[str, Any] | None = None,
 ) -> None:
     """Enforce a hard compute budget on synchronous spot DP sweeps (including expiry regime & telemetry replays)."""
     m_states = int(bess_params.get("dp_soc_steps") or 51)
@@ -80,16 +81,34 @@ def check_spot_sweep_budget(
     s_steps = max(1, min(h_steps, int(bess_params.get("rolling_step_hours") or 6) * steps_per_h))
     rolling_mult = max(1.0, h_steps / s_steps)
     rust_mod = get_rust_core()
-    use_rust = rust_mod is not None and hasattr(rust_mod, "sweep_spot_bess_batch_rs")
+    has_mc_jobs = any(s in ("multi_constraint", "spot_demand_coupled") for _, _, s, _ in jobs)
+    use_rust = rust_mod is not None and (
+        hasattr(rust_mod, "sweep_multi_constraint_bess_batch_rs") if has_mc_jobs else hasattr(rust_mod, "sweep_spot_bess_batch_rs")
+    )
     limit = _MAX_RUST_DP_TRANSITIONS if use_rust else _MAX_PYTHON_DP_TRANSITIONS
     n_extra_regimes = _count_extra_expiry_regimes(stack_cfg, life=project_life_years)
+
+    # Exact multi-constraint pass estimate: 1 pass for non-demand months, up to 16 passes for active demand months
+    dc_cfg = (tariff or {}).get("demand_charge")
+    if dc_cfg and float(dc_cfg.get("demand_rate_per_kw_month") or 0.0) > 1e-6 and str(dc_cfg.get("billing_mode") or "demand") in ("demand", "compare"):
+        active_m = bin(_months_mask(dc_cfg)).count("1")
+        mc_mult = 1.0 + (active_m / 12.0) * 15.0
+    elif tariff is None:
+        mc_mult = 16.0
+    else:
+        mc_mult = 1.0
 
     total_est = 0.0
     max_single = 0.0
     for b_kwh, p_kw, strat, _ag in jobs:
         if b_kwh <= _EPS or p_kw <= _EPS:
             continue
-        mult = rolling_mult if strat == "spot_rolling" else 1.0
+        if strat in ("multi_constraint", "spot_demand_coupled"):
+            mult = mc_mult
+        elif strat == "spot_rolling":
+            mult = rolling_mult
+        else:
+            mult = 1.0
         cost = n_rows * m_states * m_states * mult
         total_est += cost * (1 + n_extra_regimes)
         if cost > max_single:
@@ -248,8 +267,17 @@ def simulate_spot_dp_dispatch(
     allow_grid_override: bool | None = None,
     return_series: bool = False,
 ) -> dict[str, Any]:
-    """Run deterministic DP spot-price dispatch for one candidate via Rust or Python fallback."""
+    """Run deterministic DP spot-price or multi-constraint coupled dispatch for one candidate."""
     cfg = _extract_spot_dispatch_settings(series=series, tariff=tariff, bess_params=bess_params, stack_cfg=stack_cfg)
+    from pvsyst_auto.workflows._bess_multi import MULTI_CONSTRAINT_STRATEGIES, simulate_multi_constraint_dispatch
+    if strategy in MULTI_CONSTRAINT_STRATEGIES:
+        return simulate_multi_constraint_dispatch(
+            series=series, bess_kwh=bess_kwh, pcs_kw=pcs_kw, strategy=strategy, tariff=tariff,
+            bess_params=bess_params, compute_demand_charge_savings=compute_demand_charge_savings,
+            cfg=cfg, format_fn=_format_spot_sim_result, resolve_reserve_fn=resolve_ancillary_reserve,
+            buf_arg_fn=_buf_arg, stack_cfg=stack_cfg, allow_grid_override=allow_grid_override,
+            return_series=return_series,
+        )
     allow_grid = bool(bess_params["allow_grid_charging"]) if allow_grid_override is None else bool(allow_grid_override)
     res_kw, res_soc = resolve_ancillary_reserve(
         stack_cfg, pcs_kw=pcs_kw, bess_kwh=bess_kwh, soc_min=float(bess_params["soc_min"]), soc_max=float(bess_params["soc_max"]),
@@ -310,9 +338,49 @@ def sweep_spot_bess_batch_opt(
     stack_cfg: dict[str, Any] | None = None,
     project_life_years: int = 25,
 ) -> list[dict[str, Any]] | None:
-    """Execute a batch of spot DP candidates in parallel via Rust rayon when active."""
+    """Execute a batch of spot DP or multi-constraint candidates in parallel via Rust rayon when active."""
     if not jobs:
         return []
+    from pvsyst_auto.workflows._bess_multi import MULTI_CONSTRAINT_STRATEGIES, sweep_multi_constraint_batch
+    if any(strat in MULTI_CONSTRAINT_STRATEGIES for _, _, strat, _ in jobs):
+        cfg = _extract_spot_dispatch_settings(series=series, tariff=tariff, bess_params=bess_params, stack_cfg=stack_cfg)
+        if all(strat in MULTI_CONSTRAINT_STRATEGIES for _, _, strat, _ in jobs):
+            return sweep_multi_constraint_batch(
+                series=series, tariff=tariff, bess_params=bess_params, jobs=jobs,
+                compute_demand_charge_savings=compute_demand_charge_savings, cfg=cfg,
+                format_fn=_format_spot_sim_result, resolve_reserve_fn=resolve_ancillary_reserve,
+                buf_arg_fn=_buf_arg, stack_cfg=stack_cfg,
+            )
+        # Mixed batch of spot_dp/spot_rolling + multi_constraint: split cleanly and preserve order
+        out: list[dict[str, Any] | None] = [None] * len(jobs)
+        mc_idx = [i for i, j in enumerate(jobs) if j[2] in MULTI_CONSTRAINT_STRATEGIES]
+        sp_idx = [i for i, j in enumerate(jobs) if j[2] not in MULTI_CONSTRAINT_STRATEGIES]
+        mc_res = sweep_multi_constraint_batch(
+            series=series, tariff=tariff, bess_params=bess_params, jobs=[jobs[i] for i in mc_idx],
+            compute_demand_charge_savings=compute_demand_charge_savings, cfg=cfg,
+            format_fn=_format_spot_sim_result, resolve_reserve_fn=resolve_ancillary_reserve,
+            buf_arg_fn=_buf_arg, stack_cfg=stack_cfg,
+        )
+        for i, r in zip(mc_idx, mc_res):
+            out[i] = r
+        sp_jobs = [jobs[i] for i in sp_idx]
+        sp_res = sweep_spot_bess_batch_opt(
+            series=series, tariff=tariff, bess_params=bess_params, jobs=sp_jobs,
+            compute_demand_charge_savings=compute_demand_charge_savings, stack_cfg=stack_cfg,
+            project_life_years=project_life_years,
+        )
+        if sp_res is None:
+            sp_res = [
+                simulate_spot_dp_dispatch(
+                    series=series, bess_kwh=bk, pcs_kw=pk, strategy=st, tariff=tariff,
+                    bess_params=bess_params, compute_demand_charge_savings=compute_demand_charge_savings,
+                    stack_cfg=stack_cfg, allow_grid_override=ag,
+                )
+                for bk, pk, st, ag in sp_jobs
+            ]
+        for i, r in zip(sp_idx, sp_res):
+            out[i] = r
+        return out  # type: ignore[return-value]
     check_spot_sweep_budget(
         n_rows=len(series["pv_kw"]), dt_hours=float(series["dt_hours"]), bess_params=bess_params,
         jobs=jobs, stack_cfg=stack_cfg, project_life_years=project_life_years,
@@ -359,9 +427,21 @@ def validate_spot_optimizer_guards(
     verify_top_k: int,
 ) -> None:
     """Validate tariff, strategy, ancillary reserve, and BESS parameter compatibility for spot optimization."""
-    spot_strats = frozenset(("spot_dp", "spot_rolling"))
+    spot_strats = frozenset(("spot_dp", "spot_rolling", "multi_constraint", "spot_demand_coupled"))
     has_spot = any(s in spot_strats for s in strat_list)
     has_legacy = any(s not in spot_strats for s in strat_list)
+    if any(s in ("multi_constraint", "spot_demand_coupled") for s in strat_list) and bp.get("coupling") == "analytical_dc_coupled":
+        raise ValueError(
+            "multi_constraint / spot_demand_coupled strategies currently support coupling='ac_coupled' only"
+        )
+    stack_cfg_check = fin_cfg.get("revenue_stacking")
+    if any(s in ("multi_constraint", "spot_demand_coupled") for s in strat_list) and stack_cfg_check is not None:
+        res_pct = float(stack_cfg_check.get("ancillary_soc_reserve_pct") or 0.0) / 100.0
+        if res_pct > 0.0 and (float(bp["soc_min"]) + res_pct >= float(bp["soc_max"]) - res_pct - 1e-9):
+            raise ValueError(
+                f"revenue_stacking.ancillary_soc_reserve_pct ({res_pct * 100.0:.1f}% each side) exceeds usable "
+                f"SOC window [{bp['soc_min']}, {bp['soc_max']}]"
+            )
     if has_spot and verify_top_k > 0:
         raise ValueError(
             "Stage 2 PVsystCLI native storage verification supports static TOU schedules only; "
@@ -428,7 +508,7 @@ def build_bess_candidate_stacking(
     annual_disp_delta: list[float] | None = None
     annual_dem_delta: list[float] | None = None
     annual_cfd_override: dict[int, tuple[float, float, float]] | None = None
-    if strat in ("spot_dp", "spot_rolling") and bess_kwh > 0.0 and (anc_active_y1 or has_ppa):
+    if strat in ("spot_dp", "spot_rolling", "multi_constraint", "spot_demand_coupled") and bess_kwh > 0.0 and (anc_active_y1 or has_ppa):
         y1_regime = (anc_active_y1, has_ppa)
         regime_cache: dict[tuple[bool, bool], dict[str, Any]] = {y1_regime: sim}
         disp_deltas = [0.0] * (life + 1)
@@ -471,8 +551,19 @@ def build_bess_candidate_stacking(
             if cfd_ov:
                 annual_cfd_override = cfd_ov
 
+    eff_stack_cfg = stack_cfg
+    xfmr_cap = float(bp.get("transformer_limit_kw") or 0.0)
+    if anc_active_y1 and xfmr_cap > 0.0 and isinstance(sim.get("multi_constraint_audit"), dict):
+        audit = sim["multi_constraint_audit"]
+        max_sched = max(float(audit.get("max_grid_import_kw") or 0.0), float(audit.get("max_grid_export_kw") or 0.0))
+        avail_headroom = max(0.0, xfmr_cap - max_sched)
+        orig_anc = float(stack_cfg.get("ancillary_reserve_kw") or 0.0)
+        if avail_headroom < orig_anc - 1e-3:
+            eff_stack_cfg = dict(stack_cfg)
+            eff_stack_cfg["ancillary_reserve_kw"] = round(avail_headroom, 6)
+
     return build_revenue_stacking_schedule(
-        stack_cfg=stack_cfg, life=life, pcs_kw=capex_pcs_kw, bess_kwh=capex_bess_kwh, installed_dc_kw=dc_kw,
+        stack_cfg=eff_stack_cfg, life=life, pcs_kw=capex_pcs_kw, bess_kwh=capex_bess_kwh, installed_dc_kw=dc_kw,
         year1_cfd_delta=float(cfd.get("ppa_cfd_settlement_delta") or 0.0),
         year1_covered_merchant_rev=cfd.get("covered_merchant_revenue") if has_ppa else None,
         year1_covered_strike_rev=cfd.get("covered_strike_revenue") if has_ppa else None,

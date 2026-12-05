@@ -55,8 +55,8 @@ from pvsyst_auto.workflows.bess_dispatch import (
     windows_vary_across_year,
 )
 
-_VALID_STRATEGIES = ("self_consumption", "tou_arbitrage", "peak_shaving", "tou_peak_shaving", "spot_dp", "spot_rolling")
-_SPOT_STRATEGIES = frozenset(("spot_dp", "spot_rolling"))
+_VALID_STRATEGIES = ("self_consumption", "tou_arbitrage", "peak_shaving", "tou_peak_shaving", "spot_dp", "spot_rolling", "multi_constraint", "spot_demand_coupled")
+_SPOT_STRATEGIES = frozenset(("spot_dp", "spot_rolling", "multi_constraint", "spot_demand_coupled"))
 _VALID_RANK_BY = ("npv", "irr", "lcoe", "simple_payback_years", "discounted_payback_years")
 
 
@@ -531,7 +531,7 @@ def optimize_bess_sizing(
     if spot_jobs:
         check_spot_sweep_budget(
             n_rows=len(series["pv_kw"]), dt_hours=float(series["dt_hours"]), bess_params=bp,
-            jobs=spot_jobs, stack_cfg=stack_cfg, project_life_years=fin_cfg["project_life_years"],
+            jobs=spot_jobs, stack_cfg=stack_cfg, project_life_years=fin_cfg["project_life_years"], tariff=tar_cfg,
         )
         spot_batch_sims = sweep_spot_bess_batch_opt(
             series=series, tariff=tar_cfg, bess_params=bp, jobs=spot_jobs,
@@ -648,6 +648,7 @@ def optimize_bess_sizing(
                 "initial_soc_kwh": sim["initial_soc_kwh"],
                 "terminal_soc_kwh": sim["terminal_soc_kwh"],
                 **({"ppa_cfd_year1": sim["ppa_cfd_year1"]} if sim.get("ppa_cfd_year1") else {}),
+                **({"multi_constraint_audit": sim["multi_constraint_audit"]} if sim.get("multi_constraint_audit") else {}),
             } if is_spot else {}),
             **({
                 "revenue_stacking": {

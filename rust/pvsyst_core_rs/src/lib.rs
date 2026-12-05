@@ -1,9 +1,11 @@
 //! Native Rust (`PyO3`/`abi3`) accelerator kernels for `pvsyst_auto`.
 
 mod bess;
+mod bvh_shadow;
 mod csv_parser;
 mod economics;
 mod layout3d;
+mod multi_bess;
 mod parser;
 mod physics_lm;
 mod spot_dp;
@@ -37,6 +39,10 @@ fn _core_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(physics_lm::calibrate_low_light_200_rs, m)?)?;
     m.add_function(wrap_pyfunction!(physics_lm::calibrate_mu_gamma_rs, m)?)?;
     m.add_function(wrap_pyfunction!(physics_lm::fit_single_diode_iec61853_lm_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(bvh_shadow::raycast_bvh_shading_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(bvh_shadow::prescreen_pv_candidates_bvh_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(multi_bess::dispatch_multi_constraint_bess_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(multi_bess::sweep_multi_constraint_bess_batch_rs, m)?)?;
     m.add_class::<terrain::TerrainGridIndex>()?;
     Ok(())
 }

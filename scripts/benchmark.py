@@ -520,6 +520,54 @@ def _bench_parser_and_lm(tmp_dir: Path) -> dict[str, Any]:
     }
 
 
+def _bench_bvh_and_multi_bess(hourly_csv: Path) -> dict[str, Any]:
+    from pvsyst_auto.workflows._bvh_surrogate import generate_clear_sky_meteo, prescreen_pv_candidates_bvh
+    from pvsyst_auto.workflows.bess_optimize import optimize_bess_sizing
+
+    # 1. 36-candidate 3D SAH-BVH 8760h physical pre-screening sweep
+    ghi, dhi, tamb = generate_clear_sky_meteo(35.0, n_hours=8760)
+    cands = [
+        {"tilt_deg": t, "pitch_m": p, "azimuth_deg": az, "collector_width_m": 2.3, "dc_kw": 1000.0}
+        for t in (15.0, 25.0, 35.0, 45.0)
+        for p in (4.5, 6.0, 8.0)
+        for az in (-15.0, 0.0, 15.0)
+    ]
+    t0 = time.perf_counter()
+    preds, bvh_bk = prescreen_pv_candidates_bvh(latitude_deg=35.0, candidates=cands, ghi_8760=ghi, dhi_8760=dhi, tamb_8760=tamb)
+    t1 = time.perf_counter()
+
+    # 2. Multi-constraint coupled 8760h BESS sweep (6 candidates x spot + demand + transformer cap + reserve)
+    tariff = _ci_tariff()
+    financial = {
+        **_ci_financial(),
+        "revenue_stacking": {
+            "ancillary_reserve_kw": 20.0,
+            "ancillary_soc_reserve_pct": 5.0,
+            "ancillary_revenue_per_kw_year": 120.0,
+        },
+    }
+    t2 = time.perf_counter()
+    res_mc = optimize_bess_sizing(
+        baseline_csv=hourly_csv,
+        installed_dc_kw=500.0,
+        bess_kwh_values=[200.0, 400.0, 600.0],
+        pcs_kw_values=[100.0, 200.0],
+        tariff=tariff,
+        financial=financial,
+        strategies=["multi_constraint"],
+        bess_params={"allow_grid_charging": True, "dp_soc_steps": 31, "transformer_limit_kw": 350.0},
+    )
+    t3 = time.perf_counter()
+    return {
+        "bvh_prescreen_36_ms": round((t1 - t0) * 1000, 2),
+        "bvh_per_candidate_ms": round((t1 - t0) * 1000 / max(len(preds), 1), 2),
+        "bvh_backend": bvh_bk,
+        "multi_bess_6_ms": round((t3 - t2) * 1000, 2),
+        "multi_bess_best_npv": res_mc["best"]["npv"],
+        "multi_bess_backend": res_mc["best"].get("backend"),
+    }
+
+
 def _print_report(results: dict[str, Any], baseline: dict[str, Any] | None = None) -> None:
     def _fmt(section: str, key: str, unit: str = "") -> str:
         val = results[section][key]
@@ -592,6 +640,17 @@ def _print_report(results: dict[str, Any], baseline: dict[str, Any] | None = Non
     ]:
         print(f"  {k:28s}: {_fmt('parser_lm', k, u)}")
 
+    print("[6] 3D SAH-BVH Physics Pre-Screening & Multi-Constraint BESS (v0.25.0)")
+    for k, u in [
+        ("bvh_prescreen_36_ms", " ms"),
+        ("bvh_per_candidate_ms", " ms"),
+        ("bvh_backend", ""),
+        ("multi_bess_6_ms", " ms"),
+        ("multi_bess_best_npv", ""),
+        ("multi_bess_backend", ""),
+    ]:
+        print(f"  {k:28s}: {_fmt('bvh_multi_bess', k, u)}")
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run pvsyst-cli-mcp performance benchmarks.")
@@ -620,6 +679,7 @@ def main() -> int:
             "bess_economics": _bench_economics_and_bess(csv_8760, csv_35040),
             "scene_3d": _bench_3d_scene(),
             "parser_lm": _bench_parser_and_lm(tmp_dir),
+            "bvh_multi_bess": _bench_bvh_and_multi_bess(csv_8760),
         }
 
     _print_report(results, baseline)

@@ -67,6 +67,10 @@ def validate_bess_params(bess_params_raw: dict[str, Any] | None) -> dict[str, An
         "dp_soc_steps": int(bp_raw.get("dp_soc_steps", 51)),
         "rolling_horizon_hours": int(bp_raw.get("rolling_horizon_hours", 24)),
         "rolling_step_hours": int(bp_raw.get("rolling_step_hours", 6)),
+        "transformer_limit_kw": (
+            _finite(bp_raw["transformer_limit_kw"], "bess_params.transformer_limit_kw", minimum=0.0)
+            if bp_raw.get("transformer_limit_kw") is not None else None
+        ),
     }
     if not (11 <= bp["dp_soc_steps"] <= 201):
         raise ValueError("bess_params.dp_soc_steps must be in 11..201")

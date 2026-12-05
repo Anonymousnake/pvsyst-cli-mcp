@@ -588,6 +588,7 @@ def run_batch_sweep(
     allow_window_creation: bool | None = None,
     use_cache: bool = False,
     surrogate_top_k: int | None = None,
+    surrogate_mode: str = "rbf",
     _already_normalized: bool = False,
 ) -> dict[str, Any]:
     """Preview or execute a parametric PVsyst batch sweep in ONE PVsystCLI call (sync or background), with optional PVSYST_STATE_DIR sweep caching & two-stage surrogate coarse screening."""
@@ -596,6 +597,8 @@ def run_batch_sweep(
         raise ValueError("dry_run, sort_descending, export_hourly, use_cache, and background must be strict booleans (or background=None for auto)")
     if surrogate_top_k is not None and (type(surrogate_top_k) is not int or not 1 <= surrogate_top_k <= 50):
         raise ValueError("surrogate_top_k must be an integer in 1..50 when provided")
+    if surrogate_mode not in ("rbf", "physics_bvh"):
+        raise ValueError("surrogate_mode must be 'rbf' or 'physics_bvh'")
     if not isinstance(sweep_name, str) or not _SWEEP_STEM_RE.fullmatch(sweep_name):
         raise ValueError("sweep_name must be 1..64 ASCII letters/digits/_/- starting with an alphanumeric character")
 
@@ -745,6 +748,13 @@ def run_batch_sweep(
                         if r:
                             rows_out.append({**r, "id": orig_sc["id"]})
                     return rows_out
+                if surrogate_mode == "physics_bvh":
+                    from pvsyst_auto.workflows._bvh_surrogate import run_physics_bvh_batch_sweep
+                    return run_physics_bvh_batch_sweep(
+                        cli=cli, proj=proj, var=var, run_subset_fn=_run_subset, expanded=expanded,
+                        sort_metric=sort_metric, sort_descending=sort_descending, surrogate_top_k=surrogate_top_k,
+                        base_result=result, preflight_warnings=preflight_warnings, rank_fn=rank_batch_scenarios,
+                    )
                 return run_surrogate_batch_sweep(
                     run_subset_fn=_run_subset, expanded=expanded, sort_metric=sort_metric,
                     sort_descending=sort_descending, surrogate_top_k=surrogate_top_k,

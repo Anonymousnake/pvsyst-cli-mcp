@@ -68,6 +68,7 @@ class BatchSweepRequest(_StrictModel):
     allow_window_creation: StrictBool | None = None
     use_cache: StrictBool = False
     surrogate_top_k: Annotated[StrictInt, Field(ge=1, le=50)] | None = None
+    surrogate_mode: Literal["rbf", "physics_bvh"] = "rbf"
 
 
 @categorized_tool()
@@ -115,6 +116,7 @@ def pvsyst_run_batch_sweep(
         allow_window_creation=spec.allow_window_creation,
         use_cache=spec.use_cache,
         surrogate_top_k=spec.surrogate_top_k,
+        surrogate_mode=spec.surrogate_mode,
     )
 
 @categorized_tool()
@@ -151,7 +153,7 @@ def pvsyst_optimize_bess_sizing(
         pcs_kw_values: Annotated[list[StrictNum], Field(min_length=1, max_length=15)],
         tariff: EconomicsTariffConfig,
         financial: EconomicsFinancialConfig,
-        strategies: list[Literal["self_consumption", "tou_arbitrage", "peak_shaving", "tou_peak_shaving", "spot_dp", "spot_rolling"]] | None = None,
+        strategies: list[Literal["self_consumption", "tou_arbitrage", "peak_shaving", "tou_peak_shaving", "spot_dp", "spot_rolling", "multi_constraint", "spot_demand_coupled"]] | None = None,
         load_profile: ConstantNativeLoad | DailyNativeLoad | HourlyCsvBessLoad | None = None,
         bess_params: BessSizingParams | None = None,
         pcs_capex_per_kw: StrictNum = 0.0,
