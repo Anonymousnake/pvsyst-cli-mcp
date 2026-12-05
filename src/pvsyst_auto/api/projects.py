@@ -564,18 +564,24 @@ def pvsyst_prepare_design_project(spec: SingleDesignRequest, dry_run: StrictBool
         preflight_design_cad_targets(workspace=ws, dxf_output_name=dxf_output_name, sld_output_name=sld_output_name, dry_run=dry_run)
     res = fn(cli(), variant_store(), spec=spec_dict, dry_run=dry_run, verbose=verbose)
     if res.get("status") not in ("blocked", "error", "failed"):
-        if preview_html_name is not None and not dry_run:
-            from pvsyst_auto.workflows.preview_html import maybe_write_design_preview_html
-            res.update(maybe_write_design_preview_html(
-                preview_html_name=preview_html_name, workspace=ws, spec=spec_dict, prep_result=res, overwrite=False,
+        want_bom = bool(
+            dxf_output_name or sld_output_name or apply_cabling_feedback
+            or (preview_html_name is not None and isinstance(cabling_options, dict) and any(
+                cabling_options.get(k) for k in ("mv_collection", "grading_piles", "n_mv_transformers", "mv_transformer_ac_kw")
             ))
-        if dxf_output_name or sld_output_name or apply_cabling_feedback:
+        )
+        if want_bom:
             from pvsyst_auto.workflows._cabling_feedback import maybe_run_design_cad_and_cabling
             res.update(maybe_run_design_cad_and_cabling(
                 cli=cli(), store=variant_store(), spec=spec_dict, result=res,
                 dxf_output_name=dxf_output_name, sld_output_name=sld_output_name,
                 apply_cabling_feedback=apply_cabling_feedback, cabling_options=cabling_options,
                 resimulate=False, dry_run=dry_run,
+            ))
+        if preview_html_name is not None and not dry_run:
+            from pvsyst_auto.workflows.preview_html import maybe_write_design_preview_html
+            res.update(maybe_write_design_preview_html(
+                preview_html_name=preview_html_name, workspace=ws, spec=spec_dict, prep_result=res, overwrite=False,
             ))
     return res
 

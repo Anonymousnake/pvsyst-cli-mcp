@@ -43,7 +43,12 @@ def _normalize_topology(topology: dict[str, Any], electrical_bom: dict[str, Any]
         has_mv = bool(bom_sum["has_mv_transformer"])
     else:
         has_mv = dc_kw >= 500.0
-    mv_kv = float(topology.get("mv_voltage_kv") or bom_sum.get("mv_voltage_kv") or (10.0 if dc_kw < 5000.0 else 35.0))
+    mv_col = (electrical_bom or {}).get("mv_collection") or {}
+    if mv_col.get("mv_voltage_kv") is not None:
+        mv_kv = float(mv_col["mv_voltage_kv"])
+        has_mv = True
+    else:
+        mv_kv = float(topology.get("mv_voltage_kv") or bom_sum.get("mv_voltage_kv") or (10.0 if dc_kw < 5000.0 else 35.0))
     hv_raw = topology.get("hv_voltage_kv") if topology.get("hv_voltage_kv") is not None else bom_sum.get("hv_voltage_kv")
     hv_kv = float(hv_raw) if hv_raw is not None else None
     bess_kwh = float(topology.get("bess_kwh") if topology.get("bess_kwh") is not None else (bom_sum.get("bess_kwh") or 0.0))
@@ -51,6 +56,10 @@ def _normalize_topology(topology: dict[str, Any], electrical_bom: dict[str, Any]
     dc_sec_map = bom_sum.get("dc_cable_by_section_m") or {}
     dc_sec_label = ", ".join(f"{k} ({v:.0f}m)" for k, v in dc_sec_map.items()) if dc_sec_map else "PV1-F 4/6mm2 Cu"
     ac_sec_label = f"{pvs_ac.get('section', 'ISO60228_50')} {pvs_ac.get('metal', 'Copper')} ({bom_sum.get('total_ac_cable_m', 0.0):.0f}m)" if pvs_ac else "AC XLPE Cable"
+    mv_sf_cnt = int(mv_col.get("subfield_count") or bom_sum.get("mv_subfield_count") or (1 if has_mv else 0))
+    mv_fdr_cnt = int(mv_col.get("feeder_count") or bom_sum.get("mv_feeder_count") or 0)
+    mv_cable_m = float(mv_col.get("total_mv_cable_m") or bom_sum.get("total_mv_cable_m") or 0.0)
+    mv_loss_pct = float(mv_col.get("mv_loss_pct") or bom_sum.get("mv_loss_pct") or 0.0)
     return {
         "project": str(topology.get("project") or bom_sum.get("project") or "PV System"),
         "module_name": str(topology.get("module_name") or bom_sum.get("module_name") or "PV Module"),
@@ -73,6 +82,10 @@ def _normalize_topology(topology: dict[str, Any], electrical_bom: dict[str, Any]
         "ac_cable_label": ac_sec_label,
         "has_mv_transformer": has_mv,
         "mv_voltage_kv": mv_kv,
+        "mv_subfield_count": mv_sf_cnt,
+        "mv_feeder_count": mv_fdr_cnt,
+        "total_mv_cable_m": mv_cable_m,
+        "mv_loss_pct": mv_loss_pct,
         "hv_voltage_kv": hv_kv,
         "bess_kwh": bess_kwh,
         "bess_pcs_kw": bess_pcs_kw,
@@ -166,7 +179,8 @@ def render_sld_svg(
     parts.append(f'<rect x="{bx - 7:.1f}" y="{y_main - 7:.1f}" width="14" height="14" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.8"/>')
     # Vertical LV Busbar
     line(x_bus, y_main - 70, x_bus, y_main + (135 if has_bess else 70), "#0f172a", 4.5)
-    parts.append(f'<text x="{x_bus:.1f}" y="{y_main - 78:.1f}" fill="#0f172a" font-size="11" font-weight="700" text-anchor="middle">LV AC BUS ({t["v_ac_ll_v"]:.0f}V)</text>')
+    lv_bus_lbl = f"SUBFIELD LV BUSES x{t['mv_subfield_count']} ({t['v_ac_ll_v']:.0f}V)" if t.get("mv_subfield_count", 1) > 1 else f"LV AC BUS ({t['v_ac_ll_v']:.0f}V)"
+    parts.append(f'<text x="{x_bus:.1f}" y="{y_main - 78:.1f}" fill="#0f172a" font-size="11" font-weight="700" text-anchor="middle">{esc(lv_bus_lbl)}</text>')
 
     # 5. Optional BESS branch (DC-Coupled on DC bus before Inverter; AC-Coupled on LV AC bus)
     is_dc_bess = has_bess and ("dc" in t["bess_coupling"].lower())
@@ -198,8 +212,14 @@ def render_sld_svg(
         line(x_bus, y_main, x_tx - 38, y_main, "#1d4ed8")
         parts.append(f'<circle cx="{x_tx - 14:.1f}" cy="{y_main:.1f}" r="24" fill="#f8fafc" stroke="#0f172a" stroke-width="2.2"/>')
         parts.append(f'<circle cx="{x_tx + 14:.1f}" cy="{y_main:.1f}" r="24" fill="none" stroke="#dc2626" stroke-width="2.2"/>')
-        tx_hdr = "MV/HV TRANSFORMERS" if hv_kv else "MV TRANSFORMER"
+        tx_hdr = (
+            f"MV TRANSFORMERS x{t['mv_subfield_count']}"
+            if t.get("mv_subfield_count", 1) > 1
+            else ("MV/HV TRANSFORMERS" if hv_kv else "MV TRANSFORMER")
+        )
         tx_sub = f"{t['v_ac_ll_v'] / 1000.0:.2f} / {t['mv_voltage_kv']:g} / {hv_kv:g} kV" if hv_kv else f"{t['v_ac_ll_v'] / 1000.0:.2f} / {t['mv_voltage_kv']:g} kV"
+        if t.get("mv_feeder_count", 0) > 0:
+            tx_sub += f" ({t['mv_feeder_count']}F, {t['total_mv_cable_m']:.0f}m, {t['mv_loss_pct']:.2f}%)"
         parts.append(f'<text x="{x_tx:.1f}" y="{y_main - 34:.1f}" fill="#0f172a" font-size="12" font-weight="700" text-anchor="middle">{esc(tx_hdr)}</text>')
         parts.append(f'<text x="{x_tx:.1f}" y="{y_main + 42:.1f}" fill="#334155" font-size="11" text-anchor="middle">{esc(tx_sub)}</text>')
         line(x_tx + 38, y_main, x_grid - 65, y_main, "#dc2626")
@@ -276,7 +296,8 @@ def render_sld_dxf(
     w.add_line("SLD_AC", (x_inv + 16.0, y, 0.0), (x_bus, y, 0.0))
     # LV Busbar
     w.add_line("SLD_AC", (x_bus, y - 22.0, 0.0), (x_bus, y + 18.0, 0.0))
-    w.add_text("SLD_TEXT", f"LV BUS {t['v_ac_ll_v']:.0f}V", x_bus - 8.0, y + 20.0, height=1.8)
+    lv_dxf_lbl = f"SF LV BUS x{t['mv_subfield_count']} {t['v_ac_ll_v']:.0f}V" if t.get("mv_subfield_count", 1) > 1 else f"LV BUS {t['v_ac_ll_v']:.0f}V"
+    w.add_text("SLD_TEXT", lv_dxf_lbl, x_bus - 8.0, y + 20.0, height=1.8)
 
     is_dc_bess = has_bess and ("dc" in t["bess_coupling"].lower())
     if has_bess:
@@ -296,7 +317,11 @@ def render_sld_dxf(
         w.add_line("SLD_AC", (x_bus, y, 0.0), (x_tx - 9.0, y, 0.0))
         w.add_circle("SLD_AC", x_tx - 3.5, y, 5.5)
         w.add_circle("SLD_GRID", x_tx + 3.5, y, 5.5)
-        tx_lbl = f"TX {t['mv_voltage_kv']:g}/{hv_kv:g}kV" if hv_kv else f"MV TX {t['mv_voltage_kv']:g}kV"
+        tx_lbl = (
+            f"MV TX x{t['mv_subfield_count']} {t['mv_voltage_kv']:g}kV ({t['mv_feeder_count']}F)"
+            if t.get("mv_subfield_count", 1) > 1
+            else (f"TX {t['mv_voltage_kv']:g}/{hv_kv:g}kV" if hv_kv else f"MV TX {t['mv_voltage_kv']:g}kV")
+        )
         w.add_text("SLD_TEXT", tx_lbl, x_tx - 10.0, y + 8.5, height=1.8)
         w.add_line("SLD_GRID", (x_tx + 9.0, y, 0.0), (204.0, y, 0.0))
     else:

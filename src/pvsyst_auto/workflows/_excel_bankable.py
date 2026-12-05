@@ -39,6 +39,7 @@ def append_bankable_sheets(
     gate_blocked: bool = False,
     auto_fit_fn: Any = None,
     electrical_bom: dict[str, Any] | None = None,
+    grading_piles: dict[str, Any] | None = None,
 ) -> list[str]:
     """Append Bankable DSCR, BESS Augmentation/LCOS, and Monte-Carlo Risk sheets when data is present."""
     added_sheets: list[str] = []
@@ -407,5 +408,71 @@ def append_bankable_sheets(
         if auto_fit_fn:
             auto_fit_fn(ws)
         added_sheets.append(title_s10)
+
+    # --- Sheet 11: 3D Terrain Grading (Cut/Fill) & Pile Length BOM (v0.29.0) ---
+    gr_obj = grading_piles or (electrical_bom or {}).get("grading_piles") or {}
+    if gr_obj.get("enabled"):
+        title_s11 = "土方桩基工程量" if is_zh else "Grading_Pile_BOM"
+        ws = wb.create_sheet(title_s11)
+        ws["A1"] = (
+            "3D 场平土方（零场平 vs 挖填平衡）与桩基用钢工程量对比"
+            if is_zh
+            else "3D Terrain Grading (Zero-Grading vs Balanced Cut-and-Fill) & Pile Steel BOM"
+        )
+        ws["A1"].font = _FONT_SECTION
+        ws["A2"] = ("推荐方案:" if is_zh else "Recommended Strategy:")
+        ws["A2"].font = _FONT_BOLD
+        ws["B2"] = _safe_text(gr_obj.get("recommended_strategy"))
+        ws["D2"] = ("支架排数 / 总桩数:" if is_zh else "Rows / Total Piles:")
+        ws["D2"].font = _FONT_BOLD
+        ws["E2"] = f"{int(gr_obj.get('row_count') or 0)} / {int(gr_obj.get('total_piles') or 0)}"
+        headers = (
+            ["方案模式", "最大外露高度 (m)", "超限桩数", "挖方 Cut (m³)", "填方 Fill (m³)", "总土方 (m³)", "净土方 (m³)", "桩基用钢 (t)", "预估 BOS 造价 (USD)"]
+            if is_zh
+            else ["Strategy Mode", "Max Reveal (m)", "Overlimit Piles", "Cut (m3)", "Fill (m3)", "Total Earthwork (m3)", "Net Earthwork (m3)", "Pile Steel (t)", "Est. BOS Cost (USD)"]
+        )
+        for col, h_txt in enumerate(headers, 1):
+            ws.cell(row=4, column=col, value=h_txt)
+        _style_header(ws, 4, len(headers))
+        zg = gr_obj.get("zero_grading") or {}
+        cf = gr_obj.get("balanced_cut_fill") or {}
+        comp_rows = [
+            ("零场平 (仅调整桩长)" if is_zh else "Zero-Grading (Pile-Only)",
+             float(zg.get("max_reveal_m") or 0.0), int(zg.get("overlimit_piles") or 0),
+             0.0, 0.0, 0.0, 0.0, float(zg.get("steel_ton") or 0.0), float(zg.get("estimated_bos_usd") or 0.0)),
+            ("挖填平衡场平" if is_zh else "Balanced Cut-and-Fill",
+             float(cf.get("max_reveal_m") or 0.0), 0,
+             float(cf.get("cut_m3") or 0.0), float(cf.get("fill_m3") or 0.0),
+             float(cf.get("total_earthwork_m3") or 0.0), float(cf.get("net_earthwork_m3") or 0.0),
+             float(cf.get("steel_ton") or 0.0), float(cf.get("estimated_bos_usd") or 0.0)),
+        ]
+        for r_i, row_v in enumerate(comp_rows, start=5):
+            ws.cell(row=r_i, column=1, value=row_v[0]).font = _FONT_BOLD
+            for col_i, fmt in ((2, "0.000"), (3, "#,##0"), (4, "#,##0.00"), (5, "#,##0.00"), (6, "#,##0.00"), (7, "#,##0.00"), (8, "#,##0.000"), (9, "#,##0.00")):
+                c = ws.cell(row=r_i, column=col_i, value=row_v[col_i - 1])
+                c.number_format = fmt
+                c.font = _FONT_BODY
+            for cc in range(1, 10):
+                ws.cell(row=r_i, column=cc).border = _BORDER
+        # Pile reveal histogram
+        ws.cell(row=8, column=1, value="桩基外露高度分布直方图 (Zero-Grading)" if is_zh else "Pile Reveal Histogram (Zero-Grading)").font = _FONT_SECTION
+        for col, h_txt in enumerate((["外露高度区间", "桩基数量 (根)", "占比 (%)"] if is_zh else ["Reveal Bin", "Pile Count", "Share (%)"]), 1):
+            ws.cell(row=9, column=col, value=h_txt)
+        _style_header(ws, 9, 3)
+        hist = gr_obj.get("pile_reveal_histogram") or {}
+        h_start = 10
+        h_end = h_start + max(1, len(hist)) - 1
+        for hi, (bin_k, bin_v) in enumerate(hist.items(), start=h_start):
+            ws.cell(row=hi, column=1, value=_safe_text(bin_k)).font = _FONT_BOLD
+            c_cnt = ws.cell(row=hi, column=2, value=int(bin_v))
+            c_cnt.number_format = "#,##0"
+            c_sh = ws.cell(row=hi, column=3, value=f"=IF(SUM($B${h_start}:$B${h_end})>0,B{hi}/SUM($B${h_start}:$B${h_end}),0)")
+            c_sh.number_format = "0.0%"
+            for cc in range(1, 4):
+                ws.cell(row=hi, column=cc).border = _BORDER
+        ws.freeze_panes = "A5"
+        if auto_fit_fn:
+            auto_fit_fn(ws)
+        added_sheets.append(title_s11)
 
     return added_sheets

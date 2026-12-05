@@ -443,6 +443,22 @@ def export_pv_layout_dxf(
         writer.add_polyline_3d("PV_CABLES_AC", pts)
         counts["ac_routes"] += 1
 
+    mv_txs = routes.get("mv_transformers") or []
+    mv_rts = routes.get("mv_routes") or []
+    if mv_txs:
+        counts["mv_transformers"] = 0
+        for mtx in mv_txs:
+            mx, my, mz = float(mtx["x"]), float(mtx["y"]), float(mtx.get("z") or 0.0)
+            writer.add_lwpolyline("PV_CABLES_AC", [(mx - 2.0, my - 1.5), (mx + 2.0, my - 1.5), (mx + 2.0, my + 1.5), (mx - 2.0, my + 1.5)], closed=True, elevation=mz)
+            writer.add_text("PV_CABLES_AC", f"{mtx.get('id', 'MV-TX')} ({mtx.get('rated_kva', 0)}kVA)", mx + 2.4, my, height=1.2, z=mz)
+            counts["mv_transformers"] += 1
+    if mv_rts:
+        counts["mv_routes"] = 0
+        for mr in mv_rts:
+            pts = [(float(p[0]), float(p[1]), float(p[2])) for p in mr.get("points") or []]
+            writer.add_polyline_3d("PV_CABLES_AC", pts)
+            counts["mv_routes"] += 1
+
     summary_rows = [
         ("DC Capacity", f"{bom_sum.get('installed_dc_kw', 0.0):.2f} kWp" if bom_sum else f"{counts['tables']} tables"),
         ("AC Capacity", f"{bom_sum.get('installed_ac_kw', 0.0):.2f} kW ({counts['inverters']} INV)" if bom_sum else "N/A"),

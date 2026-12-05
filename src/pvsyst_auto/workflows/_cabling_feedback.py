@@ -447,25 +447,40 @@ def maybe_run_design_cad_and_cabling(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Optionally compute 3D electrical BOM, export DXF/SLD, and run PVsyst cabling feedback."""
-    if not (dxf_output_name or sld_output_name or apply_cabling_feedback):
+    has_preview_opts = isinstance(cabling_options, dict) and any(
+        cabling_options.get(k) for k in ("mv_collection", "grading_piles", "n_mv_transformers", "mv_transformer_ac_kw")
+    )
+    if not (dxf_output_name or sld_output_name or apply_cabling_feedback or has_preview_opts):
         return {}
     ws = cli.workspace
     scene, electrical = _extract_design_context(store=store, workspace=ws, spec=spec, result=result)
+    eff_opts = dict(cabling_options or {})
+    if scene.get("exclusion_zones"):
+        eff_opts["exclusion_zones"] = [*list(scene["exclusion_zones"]), *list(eff_opts.get("exclusion_zones") or ())]
     bom = compute_electrical_bom_and_routing(
-        electrical=electrical, tables=scene["tables"], terrain=scene["terrain_mesh"], options=cabling_options,
+        electrical=electrical, tables=scene["tables"], terrain=scene["terrain_mesh"], options=eff_opts,
     )
     out: dict[str, Any] = {"electrical_bom": bom}
     if dry_run:
         return out
 
     title = f"{electrical['project']} — General Arrangement"
+    mv_unroutable = (bom.get("mv_collection") or {}).get("all_routable") is False
     if dxf_output_name:
-        out["dxf_export"] = export_pv_layout_dxf(
-            workspace=ws, output_name=dxf_output_name, title=title,
-            site_polygon=scene["site_polygon"], exclusion_zones=scene["exclusion_zones"],
-            terrain_points=scene["terrain_points"], tables=scene["tables"],
-            electrical_bom=bom, overwrite=False,
-        )
+        if mv_unroutable:
+            out["dxf_export"] = {
+                "status": "blocked",
+                "reason": "MV collection routing has unroutable hops or blocked transformer pads across exclusion zones",
+                "unroutable_hops": (bom.get("mv_collection") or {}).get("unroutable_hops") or [],
+                "pad_conflicts": (bom.get("mv_collection") or {}).get("pad_conflicts") or [],
+            }
+        else:
+            out["dxf_export"] = export_pv_layout_dxf(
+                workspace=ws, output_name=dxf_output_name, title=title,
+                site_polygon=scene["site_polygon"], exclusion_zones=scene["exclusion_zones"],
+                terrain_points=scene["terrain_points"], tables=scene["tables"],
+                electrical_bom=bom, overwrite=False,
+            )
     if sld_output_name:
         out["sld_export"] = export_sld(
             workspace=ws, output_name=sld_output_name,

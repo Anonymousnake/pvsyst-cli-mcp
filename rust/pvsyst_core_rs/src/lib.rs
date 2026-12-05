@@ -6,6 +6,7 @@ mod csv_parser;
 mod economics;
 mod layout3d;
 mod multi_bess;
+mod mv_grading;
 mod parser;
 mod physics_lm;
 mod roof_pack;
@@ -60,6 +61,8 @@ fn _core_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(sizing_excel::find_best_ond_config_rs, m)?)?;
     m.add_function(wrap_pyfunction!(sizing_excel::search_catalog_inverter_sizing_rs, m)?)?;
     m.add_function(wrap_pyfunction!(sizing_excel::build_xlsx_sheet_xml_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(mv_grading::plan_mv_collection_network_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(mv_grading::optimize_terrain_grading_and_piles_rs, m)?)?;
     m.add_class::<terrain::TerrainGridIndex>()?;
     Ok(())
 }

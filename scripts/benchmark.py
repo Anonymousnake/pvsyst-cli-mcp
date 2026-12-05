@@ -804,6 +804,39 @@ def _bench_v028_horizon_sizing_excel() -> dict[str, Any]:
     }
 
 
+def _bench_v029_mv_grading() -> dict[str, Any]:
+    from pvsyst_auto.engineering._mv_collection import plan_mv_collection_network
+    from pvsyst_auto.scene._grading_piles import optimize_terrain_grading_and_piles
+    from pvsyst_auto.scene.terrain import TerrainMesh, triangulate_2d
+
+    invs = [{"id": f"INV-{i + 1:03d}", "x": float((i % 20) * 65.0), "y": float((i // 20) * 55.0), "z": 100.0} for i in range(400)]
+    excl = [[[320.0, 220.0], [520.0, 220.0], [520.0, 460.0], [320.0, 460.0]]]
+    t0 = time.perf_counter()
+    mv = plan_mv_collection_network(
+        inverters=invs, inv_ac_kw=250.0, substation=(650.0, -40.0, 100.0),
+        exclusions=excl, mv_voltage_kv=35.0, target_tx_ac_kw=3125.0, topology_mode="daisy_chain",
+    )
+    t1 = time.perf_counter()
+
+    pts = [(ix * 50.0, iy * 50.0, 100.0 + 4.0 * math.sin(ix * 0.5) + 3.0 * math.cos(iy * 0.4)) for iy in range(21) for ix in range(21)]
+    mesh = TerrainMesh(pts, triangulate_2d(pts))
+    tbls = [
+        {"origin_m": [20.0 + (i % 20) * 48.0, 20.0 + (i // 20) * 24.0, 101.0],
+         "long_shed_m": 44.0, "larg_shed_m": 4.4, "tilt_deg": 20.0, "azimuth_deg": 0.0}
+        for i in range(800)
+    ]
+    t2 = time.perf_counter()
+    gr = optimize_terrain_grading_and_piles(tables=tbls, terrain=mesh, max_reveal_m=2.0, max_slope_deg=8.0)
+    t3 = time.perf_counter()
+    return {
+        "mv_100mw_400inv_32tx_ms": round((t1 - t0) * 1000.0, 2),
+        "mv_subfields": mv["subfield_count"],
+        "grading_800rows_tin_ms": round((t3 - t2) * 1000.0, 2),
+        "grading_piles_total": gr["total_piles"],
+        "v029_backend": str(mv.get("backend", "unknown")),
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run pvsyst-cli-mcp performance benchmarks.")
     parser.add_argument("--json", type=Path, default=None, help="Save benchmark metrics to JSON file.")
@@ -835,6 +868,7 @@ def main() -> int:
             "scene_bvh_mppt": _bench_v026_scene_bvh_mppt(),
             "roof_pack_dxf": _bench_v027_roof_pack_dxf_shd(tmp_dir),
             "horizon_sizing_excel": _bench_v028_horizon_sizing_excel(),
+            "mv_grading_piles": _bench_v029_mv_grading(),
         }
 
     _print_report(results, baseline)

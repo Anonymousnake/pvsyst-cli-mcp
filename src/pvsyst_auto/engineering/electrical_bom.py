@@ -539,25 +539,71 @@ def compute_electrical_bom_and_routing(
     r_dc_array_mohm = (total_dc_power_loss_w / (i_array_stc ** 2)) * 1000.0 if i_array_stc > 1e-6 else 0.0
     dc_loss_stc_pct = (total_dc_power_loss_w / (p_dc_stc_kw * 1000.0)) * 100.0 if p_dc_stc_kw > 1e-6 else 0.0
 
-    # 4. Route AC Inverter -> Transformer / POI & compute exact resistance-preserving PVsyst AC equivalent
+    # 4. Optional Multi-Transformer MV Subfield Zoning & A* Collector Network (v0.29.0)
+    mv_opt = opts.get("mv_collection")
+    use_mv_net = bool(mv_opt) or (opts.get("n_mv_transformers") is not None) or (opts.get("mv_transformer_ac_kw") is not None)
+    mv_plan: dict[str, Any] | None = None
+    tx_pt = (transformer["x"], transformer["y"], transformer["z"])
+    if use_mv_net:
+        from pvsyst_auto.engineering._mv_collection import plan_mv_collection_network
+        mv_cfg = mv_opt if isinstance(mv_opt, dict) else {}
+        merged_excl = [
+            *list(opts.get("exclusion_zones") or ()),
+            *list(mv_cfg.get("exclusion_zones") or ()),
+        ]
+        mv_plan = plan_mv_collection_network(
+            inverters=inverters,
+            inv_ac_kw=inv_ac_kw,
+            substation=tx_pt,
+            exclusions=merged_excl or None,
+            mv_voltage_kv=float(mv_cfg.get("mv_voltage_kv") or mv_voltage_kv),
+            target_tx_ac_kw=float(mv_cfg.get("target_tx_ac_kw") or opts.get("mv_transformer_ac_kw") or 3125.0),
+            n_subfields=mv_cfg.get("n_subfields", opts.get("n_mv_transformers")),
+            topology_mode=str(mv_cfg.get("topology_mode") or opts.get("mv_topology_mode") or "daisy_chain"),
+            max_tx_per_feeder=int(mv_cfg.get("max_tx_per_feeder") if mv_cfg.get("max_tx_per_feeder") is not None else (opts.get("max_tx_per_feeder") if opts.get("max_tx_per_feeder") is not None else 4)),
+            mv_metal=str(mv_cfg.get("mv_metal") or opts.get("mv_metal") or "Aluminum"),
+            max_mv_vdrop_pct=float(mv_cfg.get("max_mv_vdrop_pct") if mv_cfg.get("max_mv_vdrop_pct") is not None else 2.0),
+            slack=float(mv_cfg.get("slack") if mv_cfg.get("slack") is not None else 1.05),
+        )
+        has_mv_tx = True
+        mv_voltage_kv = float(mv_plan["mv_voltage_kv"])
+        transformer["id"] = "MV-SUB-POI"
+        transformer["mv_voltage_kv"] = mv_voltage_kv
+        sf_tx_map = {t["subfield_id"]: t for t in mv_plan["mv_transformers"]}
+        for inv, sf_id in zip(inverters, mv_plan["inverter_subfield_ids"]):
+            inv["subfield_id"] = sf_id
+            inv["mv_transformer_id"] = sf_tx_map[sf_id]["id"]
+
+    # 4b. Route AC Inverter -> Subfield Transformer / POI & compute exact resistance-preserving PVsyst AC equivalent
     ac_routes: list[dict[str, Any]] = []
     ac_cable_meters_by_iso: dict[str, float] = {}
     i_inv_ac = (inv_ac_kw * 1000.0) / (math.sqrt(3.0) * v_ac_ll * pf)
-    tx_pt = (transformer["x"], transformer["y"], transformer["z"])
     total_ac_loss_w = 0.0
     max_ac_vdrop_pct = 0.0
     ac_vdrop_compliant = True
     ac_sections_used: list[tuple[str, float, int, float]] = []
 
+    if mv_plan is not None:
+        sf_tx_map = {t["subfield_id"]: t for t in mv_plan["mv_transformers"]}
+        ac_targets = [
+            ((sf_tx_map[inv["subfield_id"]]["x"], sf_tx_map[inv["subfield_id"]]["y"], sf_tx_map[inv["subfield_id"]]["z"]),
+             sf_tx_map[inv["subfield_id"]]["id"],
+             max(1, int(sf_tx_map[inv["subfield_id"]]["inverter_count"])))
+            for inv in inverters
+        ]
+    else:
+        ac_targets = [(tx_pt, transformer["id"], n_inverters) for _ in inverters]
+
     ac_paths = _batch_manhattan_3d(
-        [((inv["x"], inv["y"], inv["z"]), tx_pt, False) for inv in inverters], terrain=terrain,
+        [((inv["x"], inv["y"], inv["z"]), tgt_pt, False) for inv, (tgt_pt, _, _) in zip(inverters, ac_targets)],
+        terrain=terrain,
     )
-    for inv, (a_pts, a_glen) in zip(inverters, ac_paths):
+    for inv, (_, tgt_id, trench_n), (a_pts, a_glen) in zip(inverters, ac_targets, ac_paths):
         a_l1w = max(5.0, a_glen * slack)
         iso_id, a_mm2, a_par, r_ph, a_vd, a_ok = _size_ac_cable(
             length_1way_m=a_l1w, i_ac_a=i_inv_ac, v_ac_ll_v=v_ac_ll, metal=ac_metal,
             max_vdrop_pct=ac_max_vdrop, rho_ac=rho_ac, temp_factor=temp_f, base_group_factor=group_f,
-            shared_trench_circuits=n_inverters, explicit_grouping=explicit_grouping,
+            shared_trench_circuits=trench_n, explicit_grouping=explicit_grouping,
         )
         total_ac_loss_w += 3.0 * (i_inv_ac ** 2) * r_ph
         max_ac_vdrop_pct = max(max_ac_vdrop_pct, a_vd)
@@ -565,7 +611,7 @@ def compute_electrical_bom_and_routing(
         ac_sections_used.append((iso_id, a_mm2, a_par, a_l1w))
         ac_cable_meters_by_iso[iso_id] = ac_cable_meters_by_iso.get(iso_id, 0.0) + a_l1w * a_par
         ac_routes.append({
-            "from": inv["id"], "to": transformer["id"], "points": a_pts,
+            "from": inv["id"], "to": tgt_id, "points": a_pts,
             "length_1way_m": round(a_l1w, 2), "iso_section": iso_id, "section_mm2": a_mm2,
             "parallel": a_par, "metal": ac_metal, "vdrop_pct": round(a_vd, 3), "vdrop_compliant": a_ok,
         })
@@ -620,13 +666,48 @@ def compute_electrical_bom_and_routing(
             "spec": f"{iso_id} ({ac_metal}, 0.6/1kV XLPE)", "unit": "m",
             "quantity": round(ac_cable_meters_by_iso[iso_id], 1), "note": ac_vd_note,
         })
-    if has_mv_tx:
+    if mv_plan is not None:
+        max_tx_kva = max((t["rated_kva"] for t in mv_plan["mv_transformers"]), default=3500)
+        bom_items.append({
+            "category": "MV Substation", "item": "MV Step-Up Transformer Stations (Subfields)",
+            "spec": f"{max_tx_kva} kVA {v_ac_ll / 1000.0:.2f}/{mv_voltage_kv:g} kV ({mv_plan['topology_mode']})",
+            "unit": "units", "quantity": mv_plan["subfield_count"],
+            "note": f"{mv_plan['feeder_count']} MV feeders, max Vdrop {mv_plan['max_mv_vdrop_pct']:.2f}%, loss {mv_plan['mv_loss_pct']:.2f}%",
+        })
+        for sec_lbl, sec_m in mv_plan["mv_cable_by_section_m"].items():
+            bom_items.append({
+                "category": "MV Cabling", "item": f"MV Collector Cable 3x{sec_lbl} ({mv_plan['mv_metal']})",
+                "spec": f"{mv_voltage_kv:g} kV XLPE Armored ({mv_plan['mv_metal']})",
+                "unit": "m", "quantity": sec_m,
+                "note": f"{mv_plan['feeder_count']} feeders ({mv_plan['topology_mode']}), A* exclusion-avoiding",
+            })
+        if not mv_plan["all_routable"]:
+            warnings.append(f"MV collection network has unroutable hops ({mv_plan['unroutable_hops']}) or blocked transformer pads ({mv_plan['pad_conflicts']}); export blocked.")
+        if not mv_plan["mv_ampacity_compliant"]:
+            warnings.append("MV collection feeder current exceeds maximum standard cable ampacity.")
+        if not mv_plan["mv_vdrop_compliant"]:
+            warnings.append(f"MV collection network max cumulative feeder voltage drop ({mv_plan['max_mv_vdrop_pct']:.3f}%) exceeds target limit.")
+    elif has_mv_tx:
         tx_kva = int(math.ceil(p_ac_total_kw * 1.10 / 50.0) * 50)
         bom_items.append({
             "category": "MV Substation", "item": "MV Step-Up Transformer Station",
             "spec": f"{tx_kva} kVA {v_ac_ll / 1000.0:.2f}/{mv_voltage_kv:g} kV",
             "unit": "units", "quantity": 1, "note": "Includes LV/MV switchgear & protection",
         })
+
+    grading_piles: dict[str, Any] | None = None
+    gr_opt = opts.get("grading_piles")
+    if gr_opt and tables and terrain is not None:
+        from pvsyst_auto.scene._grading_piles import optimize_terrain_grading_and_piles
+        gr_cfg = gr_opt if isinstance(gr_opt, dict) else {}
+        grading_piles = optimize_terrain_grading_and_piles(
+            tables=tables,
+            terrain=terrain,
+            **{k: v for k, v in gr_cfg.items() if k in {
+                "pile_spacing_m", "min_reveal_m", "max_reveal_m", "embedment_m",
+                "max_slope_deg", "pile_steel_kg_per_m", "earthwork_unit_cost_usd_m3", "steel_unit_cost_usd_ton",
+            }},
+        )
     if bess_kwh > 0.0:
         bom_items.append({
             "category": "BESS", "item": "Battery Energy Storage System",
@@ -679,8 +760,18 @@ def compute_electrical_bom_and_routing(
             "v_string_mp_v": round(v_str_mp, 2),
             "v_string_oc_v": round(n_mod_ser * voc_stc, 2),
             "v_ac_ll_v": v_ac_ll,
+            **({
+                "mv_subfield_count": mv_plan["subfield_count"],
+                "mv_feeder_count": mv_plan["feeder_count"],
+                "total_mv_cable_m": mv_plan["total_mv_cable_m"],
+                "mv_loss_pct": mv_plan["mv_loss_pct"],
+                "max_mv_vdrop_pct": mv_plan["max_mv_vdrop_pct"],
+                "mv_vdrop_compliant": mv_plan["mv_vdrop_compliant"],
+            } if mv_plan is not None else {}),
         },
         **({"warnings": warnings} if warnings else {}),
+        **({"mv_collection": mv_plan} if mv_plan is not None else {}),
+        **({"grading_piles": grading_piles} if grading_piles is not None else {}),
         "bom_items": bom_items,
         "routes": {
             "strings": string_assignments,
@@ -689,5 +780,9 @@ def compute_electrical_bom_and_routing(
             "transformer": transformer,
             "dc_routes": dc_routes,
             "ac_routes": ac_routes,
+            **({
+                "mv_transformers": mv_plan["mv_transformers"],
+                "mv_routes": mv_plan["mv_routes"],
+            } if mv_plan is not None else {}),
         },
     }

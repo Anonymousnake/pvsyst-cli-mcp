@@ -231,6 +231,7 @@ def _normalize_3d_scene_payload(scene: dict[str, Any] | None, *, workspace: Path
     tables: list[dict[str, Any]] = []
     shd_list = sc.get("table_shading_pct") if isinstance(sc.get("table_shading_pct"), list) else None
     grp_list = sc.get("table_mppt_group") if isinstance(sc.get("table_mppt_group"), list) else None
+    grd_list = sc.get("table_grading_m") if isinstance(sc.get("table_grading_m"), list) else None
     for t_idx, tbl in enumerate(sc.get("tables") or ()):
         if not isinstance(tbl, dict):
             continue
@@ -238,19 +239,11 @@ def _normalize_3d_scene_payload(scene: dict[str, Any] | None, *, workspace: Path
         if is_native:
             corners_3d = _table_corners_3d(tbl, t_idx)
         else:
-            tx = float(tbl.get("x", tbl.get("x_m", 0.0)))
-            ty = float(tbl.get("y", tbl.get("y_m", 0.0)))
-            tz = float(tbl.get("z", tbl.get("z_m", 0.8)))
-            tw = float(tbl.get("width_m", tbl.get("length_m", tbl.get("w", 10.0))))
-            td = float(tbl.get("depth_m", tbl.get("chord_m", tbl.get("d", 3.5))))
-            tilt = float(tbl.get("tilt_deg", tbl.get("tilt", 20.0)))
-            azim = float(tbl.get("azimuth_deg", tbl.get("azimuth", 0.0)))
+            tx, ty, tz = float(tbl.get("x", tbl.get("x_m", 0.0))), float(tbl.get("y", tbl.get("y_m", 0.0))), float(tbl.get("z", tbl.get("z_m", 0.8)))
+            tw, td = float(tbl.get("width_m", tbl.get("length_m", tbl.get("w", 10.0)))), float(tbl.get("depth_m", tbl.get("chord_m", tbl.get("d", 3.5))))
             corners_3d = _table_corners_3d({
-                "origin_m": [tx + 0.5 * tw, ty, tz],
-                "long_shed_m": tw,
-                "larg_shed_m": td,
-                "tilt_deg": tilt,
-                "azimuth_deg": azim,
+                "origin_m": [tx + 0.5 * tw, ty, tz], "long_shed_m": tw, "larg_shed_m": td,
+                "tilt_deg": float(tbl.get("tilt_deg", tbl.get("tilt", 20.0))), "azimuth_deg": float(tbl.get("azimuth_deg", tbl.get("azimuth", 0.0))),
             }, t_idx)
         entry_t: dict[str, Any] = {"corners": [[round(c[0], 3), round(c[1], 3), round(c[2], 3)] for c in corners_3d]}
         if "axis_azimuth_deg" in tbl or "axis_tilt_deg" in tbl:
@@ -261,6 +254,9 @@ def _normalize_3d_scene_payload(scene: dict[str, Any] | None, *, workspace: Path
         gv = tbl.get("mppt_group", tbl.get("group", grp_list[t_idx] if (grp_list and t_idx < len(grp_list)) else None))
         if isinstance(gv, int) and not isinstance(gv, bool) and gv >= 0:
             entry_t["group"] = int(gv)
+        grv = tbl.get("grading_m", grd_list[t_idx] if (grd_list and t_idx < len(grd_list)) else None)
+        if isinstance(grv, (int, float)) and not isinstance(grv, bool) and math.isfinite(float(grv)):
+            entry_t["grading_m"] = round(float(grv), 3)
         tables.append(entry_t)
 
     obstacles: list[dict[str, Any]] = []
@@ -280,21 +276,16 @@ def _normalize_3d_scene_payload(scene: dict[str, Any] | None, *, workspace: Path
     lat_raw = sc.get("latitude_deg")
     lat = float(lat_raw) if (isinstance(lat_raw, (int, float)) and not isinstance(lat_raw, bool) and math.isfinite(float(lat_raw))) else 35.0
     return {
-        "site_polygon": site_poly,
-        "exclusion_zones": exclusions,
-        "terrain_verts": terrain_verts,
-        "terrain_tris": terrain_tris,
-        "terrain_slopes": terrain_slopes,
-        "elev_range": elev_range,
-        "tables": tables,
-        "obstacles": obstacles,
-        "latitude_deg": round(lat, 4),
-        "installed_dc_kw": _finite_opt(sc.get("installed_dc_kw")),
-        "area_m2": _finite_opt(sc.get("area_m2")),
+        "site_polygon": site_poly, "exclusion_zones": exclusions,
+        "terrain_verts": terrain_verts, "terrain_tris": terrain_tris, "terrain_slopes": terrain_slopes, "elev_range": elev_range,
+        "tables": tables, "obstacles": obstacles, "latitude_deg": round(lat, 4),
+        "installed_dc_kw": _finite_opt(sc.get("installed_dc_kw")), "area_m2": _finite_opt(sc.get("area_m2")),
         "max_slope_deg": round(max(terrain_slopes), 2) if terrain_slopes else 0.0,
-        "has_shading_data": any("shade" in t for t in tables),
-        "has_mppt_groups": any("group" in t for t in tables),
+        "has_shading_data": any("shade" in t for t in tables), "has_mppt_groups": any("group" in t for t in tables),
+        "has_grading_data": any("grading_m" in t for t in tables),
         "shade_mppt_summary": sc.get("shade_mppt_summary") if isinstance(sc.get("shade_mppt_summary"), dict) else None,
+        "mv_routes": sc.get("mv_routes") if isinstance(sc.get("mv_routes"), list) else [],
+        "mv_transformers": sc.get("mv_transformers") if isinstance(sc.get("mv_transformers"), list) else [],
     }
 
 
@@ -455,7 +446,7 @@ def generate_interactive_preview_html(
     <label>{html.escape("日期" if is_zh else "Day")}: <input id="slDay" type="range" min="1" max="365" value="172" oninput="render3D()"/><span id="lblDay">Jun 21</span></label>
     <label>{html.escape(t_hour)}: <input id="slHour" type="range" min="5" max="19" step="0.5" value="10" oninput="render3D()"/><span id="lblHour">10.0</span></label>
     <label>{html.escape(t_color)}: <select id="selColor" onchange="render3D()"><option value="elev">Elevation (m)</option><option value="slope">Slope (deg)</option></select></label>
-    <label>{html.escape("阵列着色" if is_zh else "Array Color")}: <select id="selTableColor" onchange="render3D()"><option value="array">Array</option><option value="shadow_heatmap">Shadow Heatmap (%)</option><option value="mppt_cluster">MPPT Cluster</option></select></label>
+    <label>{html.escape("阵列着色" if is_zh else "Array Color")}: <select id="selTableColor" onchange="render3D()"><option value="array">Array</option><option value="shadow_heatmap">Shadow Heatmap (%)</option><option value="mppt_cluster">MPPT Cluster</option><option value="grading_cutfill">Cut/Fill Grading (m)</option></select></label>
     <label><input id="chkShadows" type="checkbox" checked onchange="render3D()"/> Shadows</label>
     <label><input id="chkTin" type="checkbox" checked onchange="render3D()"/> DEM TIN</label>
     <label>Engine: <select id="selEngine" onchange="render3D()"><option value="auto">Auto (WebGL2)</option><option value="webgl2">WebGL2 GPU</option><option value="canvas2d">Canvas 2D</option></select></label>
@@ -544,6 +535,7 @@ function solarVec(doy, hour, latDeg) {{
   return {{ alt, az, sx: -Math.cos(alt) * Math.sin(az), sy: -Math.cos(alt) * Math.cos(az), sz: Math.sin(alt) }};
 }}
 function tableFill2D(t, mode) {{
+  if (mode === 'grading_cutfill' && typeof t.grading_m === 'number') return t.grading_m > 0.02 ? '#dc2626' : (t.grading_m < -0.02 ? '#2563eb' : '#64748b');
   if (mode === 'mppt_cluster' && typeof t.group === 'number') return ['#0ea5e9','#10b981','#f59e0b','#ef4444','#a855f7','#ec4899','#14b8a6','#f97316','#84cc16','#6366f1','#eab308','#06b6d4'][t.group % 12];
   if (mode === 'shadow_heatmap' && typeof t.shade === 'number') return ramp(Math.min(1, t.shade / 35.0));
   return '#1d4ed8';
@@ -620,6 +612,8 @@ function render3D() {{
   faces.forEach(f => drawPoly(f.pts, f.fill, f.stroke, 0.8));
   if (sc.site_polygon.length >= 3) drawPoly(sc.site_polygon.map(p => [p[0], p[1], baseZ + 0.05]), null, '#22c55e', 2.2);
   (sc.exclusion_zones || []).forEach(ex => drawPoly(ex.map(p => [p[0], p[1], baseZ + 0.08]), 'rgba(239,68,68,0.28)', '#ef4444', 1.8));
+  (sc.mv_routes || []).forEach(rt => {{ const pts = (rt.points || []).map(project); if (pts.length >= 2) {{ ctx3.beginPath(); pts.forEach((p, i) => i ? ctx3.lineTo(p[0], p[1]) : ctx3.moveTo(p[0], p[1])); ctx3.strokeStyle = '#f97316'; ctx3.lineWidth = 2.0; ctx3.stroke(); }} }});
+  (sc.mv_transformers || []).forEach(tx => drawPoly([[tx.x-2,tx.y-1.5,tx.z||baseZ],[tx.x+2,tx.y-1.5,tx.z||baseZ],[tx.x+2,tx.y+1.5,tx.z||baseZ],[tx.x-2,tx.y+1.5,tx.z||baseZ]], 'rgba(250,204,21,0.5)', '#facc15', 1.6));
   const dt2d = performance.now() - t2d0;
   document.getElementById('hud3d').textContent = `Renderer: Canvas 2D (${{dt2d.toFixed(1)}} ms) | Site: ${{areaTxt}} | Tables: ${{sc.tables.length}} | Exclusions: ${{sc.exclusion_zones.length}}\nDEM: ${{sc.terrain_tris.length}} tris (${{sc.elev_range[0]}}-${{sc.elev_range[1]}} m, max slope ${{sc.max_slope_deg}} deg)\nSun: Alt ${{(sun.alt*180/Math.PI).toFixed(1)}} deg / Az ${{(sun.az*180/Math.PI).toFixed(1)}} deg (Lat ${{latDeg}} deg)${{shdNote}}`;
 }}
@@ -882,19 +876,16 @@ def maybe_write_design_preview_html(
             scene["tables"] = shd_mppt["analyzed_tables"]
         scene["table_shading_pct"], scene["table_mppt_group"] = shd_mppt.get("table_shading_pct"), shd_mppt.get("table_mppt_group")
         scene["shade_mppt_summary"] = {k: shd_mppt.get(k) for k in ("overall_beam_loss_pct", "group_count", "variance_reduction_pct")}
+    ebom = prep_result.get("electrical_bom") if isinstance(prep_result.get("electrical_bom"), dict) else None
+    if ebom:
+        rts = ebom.get("routes") or {}
+        if rts.get("mv_routes"):
+            scene["mv_routes"] = rts["mv_routes"]
+        if rts.get("mv_transformers"):
+            scene["mv_transformers"] = rts["mv_transformers"]
+        gp = ebom.get("grading_piles") or {}
+        if gp.get("enabled") and isinstance(gp.get("table_grading_m"), list) and len(gp["table_grading_m"]) == len(scene.get("tables") or []):
+            scene["table_grading_m"] = gp["table_grading_m"]
     scene["installed_dc_kw"] = prev.get("installed_dc_kw") or spec.get("target_dc_kw")
-    res = generate_interactive_preview_html(
-        workspace=workspace,
-        output_name=preview_html_name,
-        title=f"{spec.get('new_project', 'PV Design')} — 3D Pre-Sim Preview",
-        scene=scene,
-        overwrite=overwrite,
-    )
-    return {
-        "preview_html_path": res["preview_html_path"],
-        "preview_html_name": res["preview_html_name"],
-        "preview_html_bytes": res["bytes"],
-        "preview_html_table_count": res["table_count"],
-        "mcp_app_resource_uri": f"ui://pvsyst/preview/{res['preview_html_name']}",
-        "_meta": {"ui": {"resourceUri": f"ui://pvsyst/preview/{res['preview_html_name']}"}},
-    }
+    res = generate_interactive_preview_html(workspace=workspace, output_name=preview_html_name, title=f"{spec.get('new_project', 'PV Design')} — 3D Pre-Sim Preview", scene=scene, overwrite=overwrite)
+    return {"preview_html_path": res["preview_html_path"], "preview_html_name": res["preview_html_name"], "preview_html_bytes": res["bytes"], "preview_html_table_count": res["table_count"], "mcp_app_resource_uri": f"ui://pvsyst/preview/{res['preview_html_name']}", "_meta": {"ui": {"resourceUri": f"ui://pvsyst/preview/{res['preview_html_name']}"}}}

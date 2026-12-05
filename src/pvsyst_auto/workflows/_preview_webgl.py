@@ -100,6 +100,7 @@ function createWebGL2Renderer(canvas, sc, bounds) {
     layout(location=5) in float aKind;
     layout(location=6) in float aShade;
     layout(location=7) in float aGroup;
+    layout(location=8) in float aGrade;
     uniform vec3 uSunDir;
     uniform float uShadowMode;
     uniform float uBaseZ;
@@ -107,6 +108,11 @@ function createWebGL2Renderer(canvas, sc, bounds) {
     ${CAM_GLSL}
     out vec4 vCol;
     out vec2 vUv;
+    vec3 gradingHeatmapRgb(float dz) {
+      if (dz > 0.02) return mix(vec3(0.95, 0.65, 0.45), vec3(0.86, 0.12, 0.18), clamp(dz / 1.0, 0.0, 1.0));
+      if (dz < -0.02) return mix(vec3(0.45, 0.72, 0.96), vec3(0.10, 0.28, 0.88), clamp(-dz / 1.0, 0.0, 1.0));
+      return vec3(0.45, 0.58, 0.56);
+    }
     vec3 shadeHeatmapRgb(float pct) {
       float t = clamp(pct / 35.0, 0.0, 1.0);
       if (t < 0.33) return mix(vec3(0.06, 0.72, 0.50), vec3(0.92, 0.82, 0.14), t / 0.33);
@@ -142,7 +148,9 @@ function createWebGL2Renderer(canvas, sc, bounds) {
         if (n.z < 0.0) n = -n;
         float ndl = max(0.0, dot(n, normalize(uSunDir)));
         vec3 base = (aKind > 0.5) ? vec3(0.06, 0.46, 0.88) : vec3(0.11, 0.30, 0.85);
-        if (uTableColorMode > 1.5 && aGroup >= 0.0) {
+        if (uTableColorMode > 2.5 && aGrade > -900.0) {
+          base = gradingHeatmapRgb(aGrade);
+        } else if (uTableColorMode > 1.5 && aGroup >= 0.0) {
           base = mpptPaletteRgb(aGroup);
         } else if (uTableColorMode > 0.5 && aShade >= 0.0) {
           base = shadeHeatmapRgb(aShade);
@@ -354,20 +362,33 @@ function createWebGL2Renderer(canvas, sc, bounds) {
       });
     });
   });
+  (sc.mv_routes || []).forEach(rt => {
+    const pts = rt.points || [];
+    for (let i = 0; i + 1 < pts.length; i++) {
+      const a = pts[i], b = pts[i + 1];
+      const za = (a[2] !== undefined ? a[2] : z0) + 0.35, zb = (b[2] !== undefined ? b[2] : z0) + 0.35;
+      lineData.push(a[0], a[1], za, 0, 0, 1, 0.98, 0.48, 0.08, 1, 0.98, 0.48, 0.08, 1);
+      lineData.push(b[0], b[1], zb, 0, 0, 1, 0.98, 0.48, 0.08, 1, 0.98, 0.48, 0.08, 1);
+    }
+  });
+  (sc.mv_transformers || []).forEach(tx => {
+    const tz = (tx.z !== undefined ? tx.z : z0) + 0.4;
+    pushPolyLines([[tx.x - 2.0, tx.y - 1.5], [tx.x + 2.0, tx.y - 1.5], [tx.x + 2.0, tx.y + 1.5], [tx.x - 2.0, tx.y + 1.5]], tz, 0.98, 0.82, 0.08);
+  });
   const lineMesh = makeMeshVao(lineData);
   const exclFillMesh = makeMeshVao(exclFillData);
 
   // Build instanced PV quad buffer (exact 4-corner quads) + ear-clipped buffer for 3-vertex / >=5-vertex concave/convex footprints
   // Separate visible-table shadow buffer excludes fully buried tables below DEM terraces!
   // Build instanced PV buffer: exact 4-corner quads AND ear-clipped non-quad triangles (as degenerate quads)
-  // so ALL table shapes support Array / Shadow Heatmap / 12-Color MPPT Cluster shader modes identically!
+  // so ALL table shapes support Array / Shadow Heatmap / 12-Color MPPT Cluster / Cut-Fill Grading shader modes identically!
   const tblList = sc.tables || [];
-  const INST_FLOATS = 15;
+  const INST_FLOATS = 16;
   const instRaw = [];
   const shdQuadRaw = [];
   const extraShadowQuads = [...obsTopQuads];
-  function pushQuadInst(arr, c0, c1, c2, c3, isTrk, shdPct, mpptGrp) {
-    arr.push(c0[0], c0[1], c0[2], c1[0], c1[1], c1[2], c2[0], c2[1], c2[2], c3[0], c3[1], c3[2], isTrk, shdPct, mpptGrp);
+  function pushQuadInst(arr, c0, c1, c2, c3, isTrk, shdPct, mpptGrp, grM) {
+    arr.push(c0[0], c0[1], c0[2], c1[0], c1[1], c1[2], c2[0], c2[1], c2[2], c3[0], c3[1], c3[2], isTrk, shdPct, mpptGrp, grM);
   }
   for (let i = 0; i < tblList.length; i++) {
     const cs = tblList[i].corners;
@@ -375,14 +396,15 @@ function createWebGL2Renderer(canvas, sc, bounds) {
     const isTrk = tblList[i].tracker ? 1.0 : 0.0;
     const shdPct = (typeof tblList[i].shade === 'number') ? tblList[i].shade : -1.0;
     const mpptGrp = (typeof tblList[i].group === 'number') ? tblList[i].group : -1.0;
+    const grM = (typeof tblList[i].grading_m === 'number') ? tblList[i].grading_m : -999.0;
     const buried = isBuriedBelowTerrain(cs);
     if (cs.length === 4) {
-      pushQuadInst(instRaw, cs[0], cs[1], cs[2], cs[3], isTrk, shdPct, mpptGrp);
-      if (!buried) pushQuadInst(shdQuadRaw, cs[0], cs[1], cs[2], cs[3], isTrk, shdPct, mpptGrp);
+      pushQuadInst(instRaw, cs[0], cs[1], cs[2], cs[3], isTrk, shdPct, mpptGrp, grM);
+      if (!buried) pushQuadInst(shdQuadRaw, cs[0], cs[1], cs[2], cs[3], isTrk, shdPct, mpptGrp, grM);
     } else {
       earClipTriangulate(cs).forEach(([ia, ib, ic]) => {
         const p0 = cs[ia], p1 = cs[ib], p2 = cs[ic];
-        pushQuadInst(instRaw, p0, p1, p2, p2, isTrk, shdPct, mpptGrp);
+        pushQuadInst(instRaw, p0, p1, p2, p2, isTrk, shdPct, mpptGrp, grM);
         if (!buried) extraShadowQuads.push([p0, p1, p2, p2]);
       });
     }
@@ -410,7 +432,7 @@ function createWebGL2Renderer(canvas, sc, bounds) {
       gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, iStride, (loc - 1) * 12);
       gl.vertexAttribDivisor(loc, 1);
     }
-    for (let loc = 5; loc <= 7; loc++) {
+    for (let loc = 5; loc <= 8; loc++) {
       gl.enableVertexAttribArray(loc);
       gl.vertexAttribPointer(loc, 1, gl.FLOAT, false, iStride, 48 + (loc - 5) * 4);
       gl.vertexAttribDivisor(loc, 1);
@@ -559,7 +581,7 @@ function createWebGL2Renderer(canvas, sc, bounds) {
         gl.uniform3f(uTbl.sun, sunArr[0], sunArr[1], sunArr[2]);
         gl.uniform1f(uTbl.baseZ, z0);
         gl.uniform1f(uTbl.shd, 0.0);
-        const tcm = opts.tblColorMode === 'mppt_cluster' ? 2.0 : (opts.tblColorMode === 'shadow_heatmap' ? 1.0 : 0.0);
+        const tcm = opts.tblColorMode === 'grading_cutfill' ? 3.0 : (opts.tblColorMode === 'mppt_cluster' ? 2.0 : (opts.tblColorMode === 'shadow_heatmap' ? 1.0 : 0.0));
         gl.uniform1f(uTbl.tblColMode, tcm);
         gl.bindVertexArray(tblInst.vao);
         gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, tblInst.count);
