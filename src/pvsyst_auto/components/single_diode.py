@@ -13,6 +13,7 @@ from pvsyst_auto.components._physics_calib import (
     calibrate_low_light_200_rserie,
     calibrate_mu_gamma_for_pmp,
     emit_user_iam_profile,
+    fit_single_diode_iec61853_lm,
     resolve_ond_thermal_derating,
     validate_btr_curve,
 )
@@ -279,6 +280,7 @@ def synthesize_pan_from_datasheet(
     iam_profile_points: list[tuple[float, float]] | list[list[float]] | None = None,
     low_light_200_rel_eff_pct: float | None = None,
     calibrate_mu_gamma: bool = False,
+    iec61853_matrix: list[Any] | None = None,
     source_note: str = "Zero-template datasheet synthesis",
 ) -> tuple[str, dict[str, Any]]:
     """Generate complete PVsyst 8.1.7 UTF-8 CRLF .PAN text from datasheet electrical specs."""
@@ -299,8 +301,12 @@ def synthesize_pan_from_datasheet(
         if bifaciality_factor > 1.0:
             raise ValueError("BifacialityFactor must be in [0, 1]")
 
-    eff_mu_isc = mu_isc_ma_per_c if mu_isc_ma_per_c is not None else round(isc_a * 0.00045 * 1000.0, 2)
-    eff_mu_voc = mu_voc_mv_per_c if mu_voc_mv_per_c is not None else round(-0.0026 * voc_v * 1000.0, 2)
+    if mu_isc_ma_per_c is not None and (isinstance(mu_isc_ma_per_c, bool) or not math.isfinite(float(mu_isc_ma_per_c))):
+        raise ValueError("mu_isc_ma_per_c must be a finite number")
+    if mu_voc_mv_per_c is not None and (isinstance(mu_voc_mv_per_c, bool) or not math.isfinite(float(mu_voc_mv_per_c))):
+        raise ValueError("mu_voc_mv_per_c must be a finite number")
+    eff_mu_isc = float(mu_isc_ma_per_c) if mu_isc_ma_per_c is not None else round(isc_a * 0.00045 * 1000.0, 2)
+    eff_mu_voc = float(mu_voc_mv_per_c) if mu_voc_mv_per_c is not None else round(-0.0026 * voc_v * 1000.0, 2)
     eff_mu_pmp = float(mu_pmp_pct_per_c)
     if not math.isfinite(eff_mu_pmp) or not -1.0 <= eff_mu_pmp <= -0.05:
         raise ValueError("muPmpReq must be in [-1.0, -0.05] %/degC")
@@ -347,6 +353,30 @@ def synthesize_pan_from_datasheet(
             mu_isc_a_per_c=eff_mu_isc / 1000.0,
         )
         diode["muGamma"] = mg_val
+    iec61853_meta: dict[str, Any] | None = None
+    if iec61853_matrix is not None:
+        if low_light_200_rel_eff_pct is not None or calibrate_mu_gamma:
+            raise ValueError(
+                "iec61853_matrix jointly fits (RSerie, RShunt, Gamma, muGamma) and cannot be combined with "
+                "single-point low_light_200_rel_eff_pct or calibrate_mu_gamma"
+            )
+        lm = fit_single_diode_iec61853_lm(
+            voc_stc=voc_v, isc_stc=isc_a, vmp_stc=vmp_v, imp_stc=imp_a, n_cells_s=n_cells_s,
+            mu_isc_a_per_c=eff_mu_isc / 1000.0, iec61853_matrix=iec61853_matrix,
+            mu_pmp_pct_per_c=eff_mu_pmp, r_sh_init=diode["RShunt"], gamma_init=diode["Gamma"],
+            rs_init=diode["RSerie"], mu_gamma_init=diode["muGamma"], rp_exp=diode["Rp_Exp"],
+        )
+        if not lm["converged"] or lm["rmse_pct"] > 5.0 or abs(lm["stc_pmp_err_pct"]) > 2.5:
+            raise ValueError(
+                f"IEC 61853 LM fit failed quality gate (converged={lm['converged']}, "
+                f"rmse={lm['rmse_pct']:.3f}%, stc_err={lm['stc_pmp_err_pct']:.3f}%): "
+                "matrix operating points are physically inconsistent with the STC datasheet"
+            )
+        for k in ("RSerie", "RShunt", "Rp_0", "Rp_Exp", "Gamma", "muGamma", "I0Ref_A"):
+            diode[k] = lm[k]
+        iec61853_meta = {
+            k: lm[k] for k in ("rmse_pct", "max_abs_err_pct", "stc_pmp_err_pct", "iterations", "converged", "points_fitted", "per_point_errors_pct", "backend")
+        }
     if iam_profile_points is not None:
         iam_lines = emit_user_iam_profile(iam_profile_points)
         resolved_iam_preset, iam_mode = "user_profile", "UserProfile"
@@ -365,7 +395,7 @@ def synthesize_pan_from_datasheet(
         f"  ISC={isc_a:.3f}", f"  Voc={voc_v:.2f}", f"  Imp={imp_a:.3f}", f"  Vmp={vmp_v:.2f}",
         f"  MuISC={eff_mu_isc:.2f}", f"  muVocSpec={eff_mu_voc:.2f}", f"  muPmpReq={eff_mu_pmp:.3f}",
         f"  RShunt={diode['RShunt']:.2f}", f"  Rp_0={diode['Rp_0']:.1f}", f"  Rp_Exp={diode['Rp_Exp']:.2f}",
-        f"  RSerie={diode['RSerie']:.4f}", f"  Gamma={diode['Gamma']:.4f}", f"  muGamma={diode['muGamma']:.4f}",
+        f"  RSerie={diode['RSerie']:.4f}", f"  Gamma={diode['Gamma']:.4f}", f"  muGamma={diode['muGamma']:.5f}",
         f"  VMaxIEC={int(round(vmax_iec_v))}", f"  VMaxUL={int(round(vmax_ul_v))}",
         *iam_lines,
         "End of PVObject pvModule",
@@ -377,6 +407,7 @@ def synthesize_pan_from_datasheet(
         "iam_preset": resolved_iam_preset, "iam_mode": iam_mode,
         **({"low_light_calibration": low_light_meta} if low_light_meta is not None else {}),
         **({"mu_gamma_calibrated_pmp_pct_per_c": mu_gamma_sim_pmp} if mu_gamma_sim_pmp is not None else {}),
+        **({"iec61853_lm_fit": iec61853_meta} if iec61853_meta is not None else {}),
     }
 
 

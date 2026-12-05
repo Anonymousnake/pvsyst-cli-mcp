@@ -4,10 +4,12 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from pvsyst_auto._accel import get_rust_core
 from pvsyst_auto.validation import pos_finite as _pos_finite
 
 _Q_OVER_K = 11604.518121550082  # q / k_B in K/V
 _T_REF_K = 298.15  # 25 degC
+_VT_25C = 1.380649e-23 * 298.15 / 1.602176634e-19
 _EG_SI_EV = 1.12
 
 
@@ -55,6 +57,13 @@ def simulate_single_diode_pmp(
     eg_ev: float = _EG_SI_EV,
 ) -> tuple[float, float, float]:
     """Compute single-diode MPP ``(pmp_w, vmp_v, imp_a)`` at ``(g_wm2, temp_c)`` using PVsyst's Rp(G) & Gamma(T) model."""
+    rs_mod = get_rust_core()
+    if rs_mod is not None and hasattr(rs_mod, "simulate_single_diode_pmp_rs"):
+        return rs_mod.simulate_single_diode_pmp_rs(
+            float(g_wm2), float(temp_c), float(voc_stc), float(isc_stc), int(n_cells_s),
+            float(gamma_ref), float(mu_gamma), float(rs), float(r_sh_stc), float(rp_0),
+            float(rp_exp), float(i_0_ref), float(mu_isc_a_per_c), float(eg_ev),
+        )
     t_k = temp_c + 273.15
     dt = temp_c - 25.0
     g_ratio = max(1e-4, g_wm2 / 1000.0)
@@ -116,6 +125,19 @@ def calibrate_low_light_200_rserie(
     """Solve ``(Gamma, RSerie, I0Ref)`` matching STC ``(Voc, Isc, Vmp, Imp)`` and IEC 61853 200 W/m2 relative efficiency."""
     if not math.isfinite(target_rel_eff_200_pct) or not -15.0 <= target_rel_eff_200_pct <= 5.0:
         raise ValueError("low_light_200_rel_eff_pct must be in [-15.0, +5.0] % (e.g. -2.5 for -2.5% relative efficiency)")
+    rs_mod = get_rust_core()
+    if rs_mod is not None and hasattr(rs_mod, "calibrate_low_light_200_rs"):
+        gamma, rs_val, i_0, rel_eff_sim, err = rs_mod.calibrate_low_light_200_rs(
+            float(target_rel_eff_200_pct), float(voc), float(isc), float(vmp), float(imp),
+            int(n_cells_s), float(r_sh), float(rp_0), float(rp_exp), float(mu_isc_a_per_c),
+        )
+        return {
+            "Gamma": round(gamma, 4),
+            "RSerie": round(rs_val, 4),
+            "I0Ref_A": i_0,
+            "low_light_200_rel_eff_sim_pct": round(rel_eff_sim, 3),
+            "low_light_200_residual_pct": round(err, 4),
+        }
     vt_mod = n_cells_s * vt_25c
     p_stc_ref = vmp * imp
 
@@ -181,6 +203,14 @@ def calibrate_mu_gamma_for_pmp(
     mu_isc_a_per_c: float,
 ) -> tuple[float, float]:
     """Bisect PVsyst ``muGamma`` in ``[-0.004, +0.004]`` so simulated 25->50 degC dPmp/dT matches ``muPmpReq``."""
+    rs_mod = get_rust_core()
+    if rs_mod is not None and hasattr(rs_mod, "calibrate_mu_gamma_rs"):
+        mg_val, sim_pmp = rs_mod.calibrate_mu_gamma_rs(
+            float(target_mu_pmp_pct_per_c), float(voc), float(isc), int(n_cells_s),
+            float(gamma_ref), float(rs), float(r_sh), float(rp_0), float(rp_exp),
+            float(i_0_ref), float(mu_isc_a_per_c),
+        )
+        return round(mg_val, 5), round(sim_pmp, 4)
     p25, _, _ = simulate_single_diode_pmp(
         g_wm2=1000.0, temp_c=25.0, voc_stc=voc, isc_stc=isc, n_cells_s=n_cells_s,
         gamma_ref=gamma_ref, mu_gamma=0.0, rs=rs, r_sh_stc=r_sh, rp_0=rp_0, rp_exp=rp_exp,
@@ -379,8 +409,292 @@ def validate_btr_curve(
     return parsed
 
 
+def _parse_iec61853_matrix(raw_matrix: Any) -> list[tuple[float, float, float, float | None, float | None]]:
+    """Validate IEC 61853 operating matrix points: dicts or [g_wm2, temp_c, pmp_w, (vmp_v?), (imp_a?)]."""
+    if not isinstance(raw_matrix, (list, tuple)) or not 1 <= len(raw_matrix) <= 200:
+        raise ValueError("iec61853_matrix must contain 1..200 operating points")
+    parsed: list[tuple[float, float, float, float | None, float | None]] = []
+    for idx, row in enumerate(raw_matrix):
+        if isinstance(row, dict):
+            g_raw = row.get("g_wm2", row.get("irradiance_wm2", row.get("G")))
+            t_raw = row.get("temp_c", row.get("t_cell_c", row.get("T")))
+            p_raw = row.get("pmp_w", row.get("Pmp"))
+            v_raw = row.get("vmp_v", row.get("Vmp"))
+            i_raw = row.get("imp_a", row.get("Imp"))
+        elif isinstance(row, (list, tuple)) and 3 <= len(row) <= 5:
+            g_raw, t_raw, p_raw = row[0], row[1], row[2]
+            v_raw = row[3] if len(row) >= 4 else None
+            i_raw = row[4] if len(row) >= 5 else None
+        else:
+            raise ValueError(f"iec61853_matrix[{idx}] must be a dict or [g_wm2, temp_c, pmp_w(, vmp_v, imp_a)]")
+        for label, val in (("g_wm2", g_raw), ("temp_c", t_raw), ("pmp_w", p_raw)):
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                raise ValueError(f"iec61853_matrix[{idx}].{label} must be a finite number")
+        g, t, p = float(g_raw), float(t_raw), float(p_raw)
+        if not 20.0 <= g <= 1500.0:
+            raise ValueError(f"iec61853_matrix[{idx}].g_wm2 must be in [20, 1500] W/m2")
+        if not -40.0 <= t <= 100.0:
+            raise ValueError(f"iec61853_matrix[{idx}].temp_c must be in [-40, 100] degC")
+        if p <= 0.0:
+            raise ValueError(f"iec61853_matrix[{idx}].pmp_w must be positive")
+        vo = io = None
+        if v_raw is not None:
+            if isinstance(v_raw, bool) or not isinstance(v_raw, (int, float)) or not math.isfinite(float(v_raw)) or float(v_raw) <= 0.0:
+                raise ValueError(f"iec61853_matrix[{idx}].vmp_v must be a positive finite number")
+            vo = float(v_raw)
+        if i_raw is not None:
+            if isinstance(i_raw, bool) or not isinstance(i_raw, (int, float)) or not math.isfinite(float(i_raw)) or float(i_raw) <= 0.0:
+                raise ValueError(f"iec61853_matrix[{idx}].imp_a must be a positive finite number")
+            io = float(i_raw)
+        parsed.append((g, t, p, vo, io))
+    return parsed
+
+
+def _solve_4x4_py(a: list[list[float]], b: list[float]) -> list[float] | None:
+    mat = [row[:] for row in a]
+    rhs = b[:]
+    for col in range(4):
+        piv_row = max(range(col, 4), key=lambda r: abs(mat[r][col]))
+        if abs(mat[piv_row][col]) < 1e-18 or not math.isfinite(mat[piv_row][col]):
+            return None
+        if piv_row != col:
+            mat[col], mat[piv_row] = mat[piv_row], mat[col]
+            rhs[col], rhs[piv_row] = rhs[piv_row], rhs[col]
+        piv = mat[col][col]
+        for row in range(col + 1, 4):
+            f = mat[row][col] / piv
+            mat[row][col] = 0.0
+            for k in range(col + 1, 4):
+                mat[row][k] -= f * mat[col][k]
+            rhs[row] -= f * rhs[col]
+    x = [0.0] * 4
+    for i in range(3, -1, -1):
+        s = rhs[i] - sum(mat[i][k] * x[k] for k in range(i + 1, 4))
+        v = s / mat[i][i]
+        if not math.isfinite(v):
+            return None
+        x[i] = v
+    return x
+
+
+def fit_single_diode_iec61853_lm(
+    *,
+    voc_stc: float,
+    isc_stc: float,
+    vmp_stc: float,
+    imp_stc: float,
+    n_cells_s: int,
+    mu_isc_a_per_c: float,
+    iec61853_matrix: Any,
+    mu_pmp_pct_per_c: float | None = None,
+    r_sh_init: float = 500.0,
+    gamma_init: float = 1.02,
+    rs_init: float = 0.25,
+    mu_gamma_init: float = -0.0004,
+    rp_exp: float = 5.50,
+    eg_ev: float = _EG_SI_EV,
+    max_iter: int = 80,
+    tol: float = 1e-9,
+) -> dict[str, Any]:
+    """Jointly fit PVsyst single-diode ``(RSerie, RShunt, Gamma, muGamma)`` against an IEC 61853 (G, T, Pmp) matrix."""
+    voc_stc = _pos_finite(voc_stc, "voc_stc")
+    isc_stc = _pos_finite(isc_stc, "isc_stc")
+    vmp_stc = _pos_finite(vmp_stc, "vmp_stc")
+    imp_stc = _pos_finite(imp_stc, "imp_stc")
+    if vmp_stc >= voc_stc or imp_stc >= isc_stc:
+        raise ValueError("Require Vmp < Voc and Imp < ISC at STC")
+    if type(n_cells_s) is not int or not 1 <= n_cells_s <= 500:
+        raise ValueError("n_cells_s must be an integer in 1..500")
+    for name, val in (
+        ("mu_isc_a_per_c", mu_isc_a_per_c), ("mu_gamma_init", mu_gamma_init), ("rp_exp", rp_exp),
+    ):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise ValueError(f"{name} must be a finite number")
+    if mu_pmp_pct_per_c is not None and (isinstance(mu_pmp_pct_per_c, bool) or not isinstance(mu_pmp_pct_per_c, (int, float)) or not math.isfinite(float(mu_pmp_pct_per_c))):
+        raise ValueError("mu_pmp_pct_per_c must be a finite number")
+    r_sh_init = _pos_finite(r_sh_init, "r_sh_init")
+    gamma_init = _pos_finite(gamma_init, "gamma_init")
+    rs_init = _pos_finite(rs_init, "rs_init")
+    eg_ev = _pos_finite(eg_ev, "eg_ev")
+    tol = _pos_finite(tol, "tol")
+    if type(max_iter) is not int or not 1 <= max_iter <= 500:
+        raise ValueError("max_iter must be an integer in 1..500")
+    pts = _parse_iec61853_matrix(iec61853_matrix)
+    rs_mod = get_rust_core()
+    if rs_mod is not None and hasattr(rs_mod, "fit_single_diode_iec61853_lm_rs"):
+        params, metrics, iters, conv, per_pt = rs_mod.fit_single_diode_iec61853_lm_rs(
+            float(voc_stc), float(isc_stc), float(vmp_stc), float(imp_stc), int(n_cells_s),
+            float(mu_isc_a_per_c), pts,
+            None if mu_pmp_pct_per_c is None else float(mu_pmp_pct_per_c),
+            float(r_sh_init), float(gamma_init), float(rs_init), float(mu_gamma_init),
+            float(rp_exp), float(eg_ev), int(max_iter), float(tol),
+        )
+        rs_v, r_sh_v, rp_0_v, rp_exp_v, gamma_v, mg_v, i_0_v = params
+        rmse_pct, max_abs_pct, stc_err_pct = metrics
+        return {
+            "RSerie": round(rs_v, 4), "RShunt": round(r_sh_v, 2), "Rp_0": round(rp_0_v, 1),
+            "Rp_Exp": round(rp_exp_v, 2), "Gamma": round(gamma_v, 4), "muGamma": round(mg_v, 5),
+            "I0Ref_A": i_0_v, "rmse_pct": round(rmse_pct, 4), "max_abs_err_pct": round(max_abs_pct, 4),
+            "stc_pmp_err_pct": round(stc_err_pct, 4), "iterations": int(iters), "converged": bool(conv),
+            "points_fitted": len(pts), "per_point_errors_pct": [round(e, 4) for e in per_pt],
+            "backend": "rust_lm",
+        }
+
+    # Pure-Python damped Levenberg-Marquardt fallback matching physics_lm.rs
+    p_stc = vmp_stc * imp_stc
+    rsh_lo = max(50.0, voc_stc / (0.85 * isc_stc))
+    lb = [0.005, rsh_lo, 0.80, -0.004]
+    ub = [max(0.05, 0.90 * (voc_stc - vmp_stc) / imp_stc, 0.0051), max(10000.0, rsh_lo * 2.0), 1.50, 0.004]
+    step_h = [1e-5, 1e-2, 1e-5, 1e-6]
+    temps = [pt[1] for pt in pts]
+    use_mu_anchor = mu_pmp_pct_per_c is not None and (max(temps) - min(temps)) < 5.0
+
+    def _i0_ref(g_ref: float, r_sh_v: float) -> float | None:
+        a_mod = g_ref * n_cells_s * _VT_25C
+        exp_voc = math.exp(min(voc_stc / a_mod, 700.0))
+        if exp_voc <= 1.0 + 1e-12 or isc_stc <= voc_stc / r_sh_v:
+            return None
+        val = (isc_stc - voc_stc / r_sh_v) / (exp_voc - 1.0)
+        return val if (val > 0.0 and math.isfinite(val)) else None
+
+    def _eval(x: list[float]) -> tuple[list[float], float] | None:
+        rs_v, r_sh_v, g_v, mg_v = x
+        rp0_v = r_sh_v * 4.0
+        i0 = _i0_ref(g_v, r_sh_v)
+        if i0 is None:
+            return None
+        p_s, v_s, i_s = simulate_single_diode_pmp(
+            g_wm2=1000.0, temp_c=25.0, voc_stc=voc_stc, isc_stc=isc_stc, n_cells_s=n_cells_s,
+            gamma_ref=g_v, mu_gamma=mg_v, rs=rs_v, r_sh_stc=r_sh_v, rp_0=rp0_v, rp_exp=rp_exp,
+            i_0_ref=i0, mu_isc_a_per_c=mu_isc_a_per_c, eg_ev=eg_ev,
+        )
+        res = [3.0 * (p_s - p_stc) / p_stc, 3.0 * (v_s - vmp_stc) / vmp_stc, 3.0 * (i_s - imp_stc) / imp_stc]
+        for g_m, t_m, p_m, v_m, i_m in pts:
+            pm, vm, im = simulate_single_diode_pmp(
+                g_wm2=g_m, temp_c=t_m, voc_stc=voc_stc, isc_stc=isc_stc, n_cells_s=n_cells_s,
+                gamma_ref=g_v, mu_gamma=mg_v, rs=rs_v, r_sh_stc=r_sh_v, rp_0=rp0_v, rp_exp=rp_exp,
+                i_0_ref=i0, mu_isc_a_per_c=mu_isc_a_per_c, eg_ev=eg_ev,
+            )
+            res.append((pm - p_m) / max(p_m, 1e-6))
+            if v_m is not None:
+                res.append(0.5 * (vm - v_m) / max(v_m, 1e-6))
+            if i_m is not None:
+                res.append(0.5 * (im - i_m) / max(i_m, 1e-6))
+        if use_mu_anchor and mu_pmp_pct_per_c is not None:
+            p50, _, _ = simulate_single_diode_pmp(
+                g_wm2=1000.0, temp_c=50.0, voc_stc=voc_stc, isc_stc=isc_stc, n_cells_s=n_cells_s,
+                gamma_ref=g_v, mu_gamma=mg_v, rs=rs_v, r_sh_stc=r_sh_v, rp_0=rp0_v, rp_exp=rp_exp,
+                i_0_ref=i0, mu_isc_a_per_c=mu_isc_a_per_c, eg_ev=eg_ev,
+            )
+            sim_mu = ((p50 - p_s) / (25.0 * max(p_s, 1e-6))) * 100.0
+            res.append((sim_mu - mu_pmp_pct_per_c) / max(abs(mu_pmp_pct_per_c), 0.1))
+        cost = sum(r * r for r in res)
+        return (res, cost) if math.isfinite(cost) else None
+
+    def _clamp(x: list[float]) -> list[float]:
+        return [max(lb[k], min(ub[k], x[k])) for k in range(4)]
+
+    starts = [
+        _clamp([rs_init, r_sh_init, gamma_init, mu_gamma_init]),
+        _clamp([rs_init * 0.85, min(r_sh_init * 1.4, ub[1]), max(gamma_init - 0.05, lb[2]), mu_gamma_init]),
+        _clamp([rs_init * 1.15, max(r_sh_init * 0.65, lb[1]), min(gamma_init + 0.05, ub[2]), mu_gamma_init]),
+    ]
+    best: tuple[list[float], float, int, bool] | None = None
+    for x0 in starts:
+        x = x0[:]
+        ev0 = _eval(x)
+        if ev0 is None:
+            continue
+        r_cur, cost = ev0
+        lam, conv, iters_done = 1e-3, False, 0
+        for it in range(max_iter):
+            iters_done = it + 1
+            m = len(r_cur)
+            jac = [[0.0] * m for _ in range(4)]
+            ok_j = True
+            for col in range(4):
+                xp_v = min(x[col] + step_h[col], ub[col])
+                xm_v = max(x[col] - step_h[col], lb[col])
+                den = xp_v - xm_v
+                if den <= 1e-15:
+                    continue
+                xp, xm = x[:], x[:]
+                xp[col], xm[col] = xp_v, xm_v
+                ep, em = _eval(xp), _eval(xm)
+                if ep is None or em is None:
+                    ok_j = False
+                    break
+                jac[col] = [(ep[0][r] - em[0][r]) / den for r in range(m)]
+            if not ok_j:
+                break
+            jtj = [[sum(jac[i][r] * jac[j][r] for r in range(m)) for j in range(4)] for i in range(4)]
+            jtr = [-sum(jac[i][r] * r_cur[r] for r in range(m)) for i in range(4)]
+            if max(abs(v) for v in jtr) < tol:
+                conv = True
+                break
+            accepted = False
+            for _ in range(12):
+                amat = [[jtj[i][j] + (lam * max(jtj[i][i], 1e-6) if i == j else 0.0) for j in range(4)] for i in range(4)]
+                dx = _solve_4x4_py(amat, jtr)
+                if dx is None:
+                    lam = min(lam * 10.0, 1e12)
+                    continue
+                x_new = _clamp([x[k] + dx[k] for k in range(4)])
+                step_norm = max(abs(x_new[k] - x[k]) / max(step_h[k], 1e-9) for k in range(4))
+                ev_try = _eval(x_new)
+                if ev_try is not None and ev_try[1] < cost:
+                    rel_imp = (cost - ev_try[1]) / max(cost, 1e-12)
+                    x, (r_cur, cost) = x_new, ev_try
+                    lam = max(lam * 0.33, 1e-9)
+                    accepted = True
+                    if rel_imp < tol or step_norm < 1e-4:
+                        conv = True
+                    break
+                lam = min(lam * 3.0, 1e12)
+            if conv or not accepted:
+                if not accepted and cost < 1e-6:
+                    conv = True
+                break
+        if best is None or cost < best[1]:
+            best = (x, cost, iters_done, conv)
+    if best is None:
+        raise ValueError("IEC 61853 Levenberg-Marquardt solver failed to find a valid physical solution")
+    x_best, _, iters_b, conv_b = best
+    rs_v = round(x_best[0], 4)
+    r_sh_v = round(x_best[1], 2)
+    rp0_v = round(r_sh_v * 4.0, 1)
+    rp_exp_r = round(rp_exp, 2)
+    g_v = round(x_best[2], 4)
+    mg_v = round(x_best[3], 5)
+    i0_b = _i0_ref(g_v, r_sh_v)
+    if i0_b is None:
+        raise ValueError("Invalid I0Ref at fitted parameters")
+    p_stc_s, _, _ = simulate_single_diode_pmp(
+        g_wm2=1000.0, temp_c=25.0, voc_stc=voc_stc, isc_stc=isc_stc, n_cells_s=n_cells_s,
+        gamma_ref=g_v, mu_gamma=mg_v, rs=rs_v, r_sh_stc=r_sh_v, rp_0=rp0_v, rp_exp=rp_exp_r,
+        i_0_ref=i0_b, mu_isc_a_per_c=mu_isc_a_per_c, eg_ev=eg_ev,
+    )
+    per_pt_err: list[float] = []
+    for g_m, t_m, p_m, _, _ in pts:
+        pm, _, _ = simulate_single_diode_pmp(
+            g_wm2=g_m, temp_c=t_m, voc_stc=voc_stc, isc_stc=isc_stc, n_cells_s=n_cells_s,
+            gamma_ref=g_v, mu_gamma=mg_v, rs=rs_v, r_sh_stc=r_sh_v, rp_0=rp0_v, rp_exp=rp_exp_r,
+            i_0_ref=i0_b, mu_isc_a_per_c=mu_isc_a_per_c, eg_ev=eg_ev,
+        )
+        per_pt_err.append(((pm - p_m) / p_m) * 100.0)
+    rmse = math.sqrt(sum(e * e for e in per_pt_err) / max(len(per_pt_err), 1))
+    return {
+        "RSerie": rs_v, "RShunt": r_sh_v, "Rp_0": rp0_v,
+        "Rp_Exp": rp_exp_r, "Gamma": g_v, "muGamma": mg_v,
+        "I0Ref_A": i0_b, "rmse_pct": round(rmse, 4), "max_abs_err_pct": round(max(abs(e) for e in per_pt_err), 4),
+        "stc_pmp_err_pct": round(((p_stc_s - p_stc) / p_stc) * 100.0, 4), "iterations": iters_b,
+        "converged": conv_b, "points_fitted": len(pts), "per_point_errors_pct": [round(e, 4) for e in per_pt_err],
+        "backend": "python_lm",
+    }
+
+
 _ADVANCED_PHYSICS_KEYS: dict[str, frozenset[str]] = {
-    "PAN": frozenset(("iam_profile_points", "low_light_200_rel_eff_pct", "calibrate_mu_gamma")),
+    "PAN": frozenset(("iam_profile_points", "low_light_200_rel_eff_pct", "calibrate_mu_gamma", "iec61853_matrix")),
     "OND": frozenset(("thermal_derating",)),
     "BTR": frozenset((
         "capa_courant_points", "capa_temper_points", "nb_cycle_max_points",

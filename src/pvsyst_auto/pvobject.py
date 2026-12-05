@@ -6,6 +6,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
+from pvsyst_auto._accel import get_rust_core
 from pvsyst_auto.validation import NATIVE_TEXT, NATIVE_TEXT_OR_SEED, SEED_LABEL, TEXT_LABEL
 
 ASSIGNMENT = re.compile(r"^([ \t]*)([A-Za-z_][A-Za-z0-9_#]*)([ \t]*=[ \t]*)(.*?)([ \t]*)$")
@@ -142,6 +143,15 @@ class Profile(ObjectBlock):
 
 def objects(text: str, *, include_private: bool = False) -> list[ObjectBlock]:
     """Keep each field in its owning object, including root and nested Flags."""
+    rs = get_rust_core()
+    if rs is not None and hasattr(rs, "parse_pvobjects_rs"):
+        raw_blocks = rs.parse_pvobjects_rs(text, include_private)
+        return [
+            (Profile if obj_type == "TCubicProfile" else ObjectBlock)(
+                path, line_no, obj_type, fields, problems, end_line
+            )
+            for path, line_no, obj_type, end_line, problems, fields in raw_blocks
+        ]
     stack: list[tuple[str, ObjectBlock]] = []
     result = []
     for index, line in enumerate(text.splitlines()):

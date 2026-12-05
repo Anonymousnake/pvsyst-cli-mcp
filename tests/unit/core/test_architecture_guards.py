@@ -167,7 +167,7 @@ class ArchitectureGuardTests(unittest.TestCase):
         bad = []
         for imp in imports:
             top = imp.split(".")[0]
-            if imp == "pvsyst_auto.validation" or imp.startswith("pvsyst_auto.validation."):
+            if imp in ("pvsyst_auto.validation", "pvsyst_auto._accel") or imp.startswith(("pvsyst_auto.validation.", "pvsyst_auto._accel.")):
                 continue
             if top not in STDLIB_NAMES:
                 bad.append(imp)

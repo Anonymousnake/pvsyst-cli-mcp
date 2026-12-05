@@ -12,6 +12,7 @@ import threading
 import uuid
 from pathlib import Path
 
+from pvsyst_auto._accel import get_rust_core
 from pvsyst_auto.pvobject import FIELD
 from pvsyst_auto.components.builder import (
     battery_curve_inventory,
@@ -506,12 +507,37 @@ class ComponentStore:
                 folder = None
             else:
                 raise
-        files = sorted((p for p in folder.iterdir() if p.is_file() and not p.is_symlink() and p.suffix.upper() == f".{kind}"),
-                       key=lambda p: p.name.casefold()) if (folder is not None and folder.is_dir()) else []
+        files_with_stat: list[tuple[Path, tuple[str, int, int]]] = []
+        if folder is not None and folder.is_dir():
+            ext_upper = f".{kind}"
+            with os.scandir(folder) as it:
+                for de in it:
+                    if not de.name.upper().endswith(ext_upper) or de.is_symlink() or not de.is_file(follow_symlinks=False):
+                        continue
+                    try:
+                        st = de.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    p = Path(de.path)
+                    files_with_stat.append((p, (de.path, st.st_mtime_ns, st.st_size)))
+            files_with_stat.sort(key=lambda item: item[0].name.casefold())
+        if len(files_with_stat) >= 2 and (rs := get_rust_core()) is not None and hasattr(rs, "scan_components_dir_rs"):
+            uncached = [
+                (p, ckey) for p, ckey in files_with_stat
+                if ckey not in self._meta_cache and len(p.name) <= 180 and p.name.rstrip(" .") == p.name
+                and not any(c in p.name for c in "\\/:*?\"<>|") and not any(ord(c) < 32 for c in p.name)
+            ]
+            if uncached:
+                scanned = rs.scan_components_dir_rs(kind, KINDS[kind][2], [ckey[0] for _, ckey in uncached])
+                for (p, ckey), item in zip(uncached, scanned):
+                    if item is not None:
+                        fmt, mfr, mdl, specs = item
+                        self._meta_cache[ckey] = {"name": p.name, "format": fmt, "manufacturer": mfr, "model": mdl, "specs": specs}
         all_indexed, matched = [], []
-        for path in files:
+        for path, ckey in files_with_stat:
             try:
-                entry = self._cached_summary(kind, path, library)
+                cached = self._meta_cache.get(ckey)
+                entry = dict(cached) if cached is not None else self._cached_summary(kind, path, library)
                 all_indexed.append(entry)
                 if query and query.casefold() not in " ".join((path.name, entry.get("manufacturer") or "", entry.get("model") or "")).casefold():
                     continue

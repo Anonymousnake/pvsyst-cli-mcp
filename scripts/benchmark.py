@@ -430,6 +430,96 @@ def _bench_3d_scene() -> dict[str, Any]:
     }
 
 
+def _bench_parser_and_lm(tmp_dir: Path) -> dict[str, Any]:
+    from pvsyst_auto.components._physics_calib import fit_single_diode_iec61853_lm, simulate_single_diode_pmp
+    from pvsyst_auto.components.single_diode import _VT_25C, synthesize_pan_from_datasheet
+    from pvsyst_auto.components.store import ComponentStore
+    from pvsyst_auto.pvobject import objects
+    from pvsyst_auto.scene.dxf_import import parse_ascii_dxf
+
+    # 1. 10,000-object .VC0 parse
+    vc_lines = ["PVObject_=pvVCalcul", "  Version=8.1.7", "  PVObject_Ombrage=pvShading"]
+    for i in range(10_000):
+        vc_lines.extend([f"    PVObject_O{i}=pvShdObj", f"      PosX={i * 2.5:.2f}", f"      PosY={(i % 50) * 6.0:.2f}", "      Tilt=25.0", "    End of PVObject pvShdObj"])
+    vc_lines.extend(["  End of PVObject pvShading", "End of PVObject pvVCalcul"])
+    vc_text = "\r\n".join(vc_lines) + "\r\n"
+    t0 = time.perf_counter()
+    blks = objects(vc_text)
+    t1 = time.perf_counter()
+
+    # 2. 10,000-entity ASCII DXF parse
+    dxf_ws = tmp_dir / "dxf_bench_ws"
+    (dxf_ws / "UserData").mkdir(parents=True, exist_ok=True)
+    dxf_parts = [
+        "0", "SECTION", "2", "HEADER", "9", "$INSUNITS", "70", "6", "0", "ENDSEC",
+        "0", "SECTION", "2", "ENTITIES",
+        "0", "LWPOLYLINE", "8", "SITE_BOUNDARY", "70", "1", "38", "0",
+        "10", "0", "20", "0", "10", "1000", "20", "0", "10", "1000", "20", "1000", "10", "0", "20", "1000",
+    ]
+    for i in range(10_000):
+        dxf_parts.extend(["0", "POINT", "8", "TERRAIN", "10", f"{(i % 100) * 10.0:.2f}", "20", f"{(i // 100) * 10.0:.2f}", "30", f"{10.0 + 0.01 * i:.3f}"])
+    dxf_parts.extend(["0", "ENDSEC", "0", "EOF"])
+    (dxf_ws / "UserData" / "large_10k.dxf").write_text("\n".join(dxf_parts) + "\n", encoding="utf-8")
+    t2 = time.perf_counter()
+    dxf_res = parse_ascii_dxf(dxf_ws, "large_10k.dxf")
+    t3 = time.perf_counter()
+
+    # 3. 500-component ComposPV parallel cold scan
+    comp_ws = tmp_dir / "comp_bench_ws"
+    pan_dir = comp_ws / "ComposPV" / "PVmodules"
+    pan_dir.mkdir(parents=True, exist_ok=True)
+    pan_txt, _ = synthesize_pan_from_datasheet(
+        manufacturer="BenchSolar", model="Bench-580W", pnom_w=580.0, isc_a=14.2, voc_v=51.5,
+        imp_a=13.5, vmp_v=43.0, width_m=1.134, height_m=2.278, n_cells_s=72, bifaciality_factor=0.80,
+    )
+    for i in range(500):
+        (pan_dir / f"bench_pan_{i:04d}.PAN").write_text(pan_txt, encoding="utf-8")
+    store = ComponentStore(comp_ws)
+    t4 = time.perf_counter()
+    listed = store.list("PAN", limit=200)
+    t5 = time.perf_counter()
+
+    # 4. IEC 61853 19-point Levenberg-Marquardt single-diode fit
+    voc, isc, n_cs = 51.8, 14.25, 72
+    t_rs, t_rsh, t_g, t_mg = 0.215, 620.0, 1.015, -0.00065
+    i0 = (isc - voc / t_rsh) / (math.exp(voc / (t_g * n_cs * _VT_25C)) - 1.0)
+    _, vmp_stc, imp_stc = simulate_single_diode_pmp(
+        g_wm2=1000.0, temp_c=25.0, voc_stc=voc, isc_stc=isc, n_cells_s=n_cs,
+        gamma_ref=t_g, mu_gamma=t_mg, rs=t_rs, r_sh_stc=t_rsh, rp_0=t_rsh * 4.0, rp_exp=5.5,
+        i_0_ref=i0, mu_isc_a_per_c=0.0064,
+    )
+    matrix = []
+    for g in (200.0, 400.0, 600.0, 800.0, 1000.0):
+        for tc in (15.0, 25.0, 50.0, 75.0):
+            if g == 200.0 and tc > 50.0:
+                continue
+            pm, vm, im = simulate_single_diode_pmp(
+                g_wm2=g, temp_c=tc, voc_stc=voc, isc_stc=isc, n_cells_s=n_cs,
+                gamma_ref=t_g, mu_gamma=t_mg, rs=t_rs, r_sh_stc=t_rsh, rp_0=t_rsh * 4.0, rp_exp=5.5,
+                i_0_ref=i0, mu_isc_a_per_c=0.0064,
+            )
+            matrix.append((g, tc, pm, vm, im))
+    t6 = time.perf_counter()
+    lm = fit_single_diode_iec61853_lm(
+        voc_stc=voc, isc_stc=isc, vmp_stc=vmp_stc, imp_stc=imp_stc, n_cells_s=n_cs,
+        mu_isc_a_per_c=0.0064, iec61853_matrix=matrix, mu_pmp_pct_per_c=-0.29,
+        r_sh_init=450.0, gamma_init=1.06, rs_init=0.28, mu_gamma_init=-0.0002,
+    )
+    t7 = time.perf_counter()
+
+    return {
+        "vc0_parse_10k_ms": round((t1 - t0) * 1000, 2),
+        "vc0_blocks": len(blks),
+        "dxf_parse_10k_ms": round((t3 - t2) * 1000, 2),
+        "dxf_terrain_pts": len(dxf_res["terrain_points"]),
+        "compos_scan_500_ms": round((t5 - t4) * 1000, 2),
+        "compos_total": listed["total"],
+        "iec61853_lm_fit_ms": round((t7 - t6) * 1000, 2),
+        "iec61853_lm_rmse_pct": lm["rmse_pct"],
+        "iec61853_lm_backend": lm["backend"],
+    }
+
+
 def _print_report(results: dict[str, Any], baseline: dict[str, Any] | None = None) -> None:
     def _fmt(section: str, key: str, unit: str = "") -> str:
         val = results[section][key]
@@ -491,6 +581,17 @@ def _print_report(results: dict[str, Any], baseline: dict[str, Any] | None = Non
     ]:
         print(f"  {k:28s}: {_fmt('scene_3d', k, u)}")
 
+    print("[5] Zero-Copy Parsers & IEC 61853 LM Physics Fit (v0.24.0)")
+    for k, u in [
+        ("vc0_parse_10k_ms", " ms"),
+        ("dxf_parse_10k_ms", " ms"),
+        ("compos_scan_500_ms", " ms"),
+        ("iec61853_lm_fit_ms", " ms"),
+        ("iec61853_lm_rmse_pct", " %"),
+        ("iec61853_lm_backend", ""),
+    ]:
+        print(f"  {k:28s}: {_fmt('parser_lm', k, u)}")
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run pvsyst-cli-mcp performance benchmarks.")
@@ -518,6 +619,7 @@ def main() -> int:
             "csv_105120": _bench_csv(csv_105120, "5min_105120x25"),
             "bess_economics": _bench_economics_and_bess(csv_8760, csv_35040),
             "scene_3d": _bench_3d_scene(),
+            "parser_lm": _bench_parser_and_lm(tmp_dir),
         }
 
     _print_report(results, baseline)

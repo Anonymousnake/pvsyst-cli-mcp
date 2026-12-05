@@ -4,6 +4,8 @@ mod bess;
 mod csv_parser;
 mod economics;
 mod layout3d;
+mod parser;
+mod physics_lm;
 mod spot_dp;
 mod terrain;
 
@@ -28,6 +30,13 @@ fn _core_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(layout3d::drape_tracker_tables_rs, m)?)?;
     m.add_function(wrap_pyfunction!(layout3d::analyze_tracker_terrain_rs, m)?)?;
     m.add_function(wrap_pyfunction!(layout3d::route_manhattan_3d_batch_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(parser::parse_pvobjects_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(parser::parse_dxf_document_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(parser::scan_components_dir_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(physics_lm::simulate_single_diode_pmp_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(physics_lm::calibrate_low_light_200_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(physics_lm::calibrate_mu_gamma_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(physics_lm::fit_single_diode_iec61853_lm_rs, m)?)?;
     m.add_class::<terrain::TerrainGridIndex>()?;
     Ok(())
 }

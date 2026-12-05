@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from pvsyst_auto._accel import get_rust_core
 from pvsyst_auto.project.paths import workspace_file
 from pvsyst_auto.scene.author import MAX_OBSTACLES, obstacle_profiles
 from pvsyst_auto.scene.dxf_geometry import (
@@ -418,7 +419,12 @@ def parse_ascii_dxf(workspace: Path, dxf_name: str, *, dxf_layers: dict[str, Any
         raise ValueError(f"Binary DXF is not supported ({dxf_name}); save or export as ASCII DXF")
     role_map = normalize_dxf_layers(dxf_layers)
     scale_override = _finite(unit_scale, "dxf_unit_scale", positive=True) if unit_scale is not None else None
-    insunits_code, blocks, raw_entities = _read_dxf_document(_dxf_pairs(raw.decode("utf-8-sig", errors="replace")))
+    text = raw.decode("utf-8-sig", errors="replace")
+    rs = get_rust_core()
+    if rs is not None and hasattr(rs, "parse_dxf_document_rs"):
+        insunits_code, blocks, raw_entities = rs.parse_dxf_document_rs(text)
+    else:
+        insunits_code, blocks, raw_entities = _read_dxf_document(_dxf_pairs(text))
     entities, entity_counts = _expand_dxf_entities(raw_entities, blocks)
     scale = scale_override if scale_override is not None else _INSUNITS_TO_M.get(insunits_code, 1.0)
 
