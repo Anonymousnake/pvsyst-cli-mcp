@@ -115,6 +115,7 @@ def _format_param_value(
     *,
     mppt_per_inverter: int = 1,
     notes: list[str] | None = None,
+    already_normalized: bool = False,
 ) -> tuple[Any, str]:
     """Validate one parameter value and format it for PVsyst UserBatch CSV."""
     if spec.kind == "bool":
@@ -140,7 +141,7 @@ def _format_param_value(
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
             raise ValueError(f"{spec.key} requires a finite number")
         fval = float(value)
-        if spec.key == "albedo" and 0.0 < fval <= 1.0:
+        if spec.key == "albedo" and not already_normalized and 0.0 < fval <= 1.0:
             pct = round(fval * 100.0, 6)
             if notes is not None:
                 notes.append(f"albedo={fval:g} -> {pct:g}%")
@@ -206,6 +207,7 @@ def _expand_scenarios(
     export_hourly: bool,
     sweep_stem: str,
     mppt_per_inverter: int = 1,
+    already_normalized: bool = False,
 ) -> tuple[list[str], list[dict[str, Any]], list[str]]:
     """Expand Cartesian grid or explicit scenario rows into validated SIM_1..SIM_N entries."""
     if (grid is None) == (scenarios is None):
@@ -297,10 +299,8 @@ def _expand_scenarios(
             params_text = {}
             for key in param_keys:
                 norm, formatted = _format_param_value(
-                    BATCH_PARAMETERS[key],
-                    entry[key],
-                    mppt_per_inverter=mppt_per_inverter,
-                    notes=albedo_notes,
+                    BATCH_PARAMETERS[key], entry[key],
+                    mppt_per_inverter=mppt_per_inverter, notes=albedo_notes, already_normalized=already_normalized,
                 )
                 params_norm[key] = norm
                 params_text[key] = formatted
@@ -586,11 +586,16 @@ def run_batch_sweep(
     background: bool | None = False,
     log_level: int | None = 3,
     allow_window_creation: bool | None = None,
+    use_cache: bool = False,
+    surrogate_top_k: int | None = None,
+    _already_normalized: bool = False,
 ) -> dict[str, Any]:
-    """Preview or execute a parametric PVsyst batch sweep in ONE PVsystCLI call (sync or background)."""
-    if (type(dry_run) is not bool or type(sort_descending) is not bool
+    """Preview or execute a parametric PVsyst batch sweep in ONE PVsystCLI call (sync or background), with optional PVSYST_STATE_DIR sweep caching & two-stage surrogate coarse screening."""
+    if (type(dry_run) is not bool or type(sort_descending) is not bool or type(use_cache) is not bool
             or type(export_hourly) is not bool or (background is not None and type(background) is not bool)):
-        raise ValueError("dry_run, sort_descending, export_hourly, and background must be strict booleans (or background=None for auto)")
+        raise ValueError("dry_run, sort_descending, export_hourly, use_cache, and background must be strict booleans (or background=None for auto)")
+    if surrogate_top_k is not None and (type(surrogate_top_k) is not int or not 1 <= surrogate_top_k <= 50):
+        raise ValueError("surrogate_top_k must be an integer in 1..50 when provided")
     if not isinstance(sweep_name, str) or not _SWEEP_STEM_RE.fullmatch(sweep_name):
         raise ValueError("sweep_name must be 1..64 ASCII letters/digits/_/- starting with an alphanumeric character")
 
@@ -620,11 +625,8 @@ def run_batch_sweep(
 
             mppt_ratio = _inspect_variant_mppt_ratio(cli, proj, var)
             param_keys, expanded, albedo_notes = _expand_scenarios(
-                grid=grid,
-                scenarios=scenarios,
-                export_hourly=export_hourly,
-                sweep_stem=sweep_name,
-                mppt_per_inverter=mppt_ratio,
+                grid=grid, scenarios=scenarios, export_hourly=export_hourly,
+                sweep_stem=sweep_name, mppt_per_inverter=mppt_ratio, already_normalized=_already_normalized,
             )
 
             preflight_warnings: list[str] = []
@@ -639,7 +641,10 @@ def run_batch_sweep(
                     "Decimal albedo values in (0, 1] were converted to [%] for PVsyst UserBatch CSV: "
                     + ", ".join(dict.fromkeys(albedo_notes))
                 )
-            eff_background = (len(expanded) >= ASYNC_RECOMMENDED_THRESHOLD) if background is None else background
+            will_surrogate = surrogate_top_k is not None and surrogate_top_k < len(expanded) and not export_hourly
+            if will_surrogate and background is True:
+                raise ValueError("surrogate_top_k cannot be combined with background=True; set background=False or omit background")
+            eff_background = False if (will_surrogate and background is None) else ((len(expanded) >= ASYNC_RECOMMENDED_THRESHOLD) if background is None else background)
             if dry_run and len(expanded) >= ASYNC_RECOMMENDED_THRESHOLD:
                 preflight_warnings.append(
                     f"Batch sweep has {len(expanded)} scenarios (>={ASYNC_RECOMMENDED_THRESHOLD}), which may exceed "
@@ -709,6 +714,43 @@ def run_batch_sweep(
             if dry_run:
                 return result
 
+            # Optional cross-run SHA-256 sweep cache lookup under PVSYST_STATE_DIR/sweep_cache
+            cache_fps: list[str] = []
+            if use_cache and not export_hourly:
+                from pvsyst_auto.workflows._sweep_cache import try_serve_cached_sweep
+                cached_res, cache_fps = try_serve_cached_sweep(
+                    cli, proj=proj, var=var, expanded=expanded, res_vars=res_vars,
+                    sort_metric=sort_metric, sort_descending=sort_descending,
+                    base_result=result, preflight_warnings=preflight_warnings, rank_fn=rank_batch_scenarios,
+                )
+                if cached_res is not None:
+                    return cached_res
+
+            # Optional two-stage surrogate coarse screening -> Top-K real CLI verification
+            if will_surrogate and not eff_background:
+                from pvsyst_auto.workflows._sweep_cache import run_surrogate_batch_sweep
+                def _run_subset(sub_expanded: list[dict[str, Any]], tag: str) -> list[dict[str, Any]]:
+                    sub_res = run_batch_sweep(
+                        cli, project=proj, variant=var, sweep_name=f"{sweep_name[:48]}_{tag}",
+                        scenarios=[sc["parameters"] for sc in sub_expanded], result_variables=res_vars,
+                        sort_by=sort_metric, sort_descending=sort_descending, export_hourly=False,
+                        dry_run=False, background=False, log_level=log_level,
+                        allow_window_creation=allow_window_creation, use_cache=use_cache, surrogate_top_k=None,
+                        _already_normalized=True,
+                    )
+                    rows_out = []
+                    by_sub = {str(r.get("id")): r for r in [*(sub_res.get("ranked_scenarios") or []), *(sub_res.get("failed_scenarios") or [])]}
+                    for k_i, orig_sc in enumerate(sub_expanded, start=1):
+                        r = by_sub.get(f"SIM_{k_i}")
+                        if r:
+                            rows_out.append({**r, "id": orig_sc["id"]})
+                    return rows_out
+                return run_surrogate_batch_sweep(
+                    run_subset_fn=_run_subset, expanded=expanded, sort_metric=sort_metric,
+                    sort_descending=sort_descending, surrogate_top_k=surrogate_top_k,
+                    base_result=result, preflight_warnings=preflight_warnings, rank_fn=rank_batch_scenarios,
+                )
+
             # Check license before writing workspace files.
             license_state = cli.license_info(allow_window_creation=allow_window_creation)
             if license_state.get("status") == "TRIAL" and license_state.get("remaining_executions") == 0:
@@ -766,14 +808,12 @@ def run_batch_sweep(
                                 allow_window_creation=allow_window_creation,
                             )
                         final_res = _finalize_batch_result(
-                            base_snapshot,
-                            sim=sim_bg,
-                            res_vars=res_vars,
-                            expanded=expanded,
-                            sort_metric=sort_metric,
-                            sort_descending=sort_descending,
-                            extra_warnings=preflight_warnings,
+                            base_snapshot, sim=sim_bg, res_vars=res_vars, expanded=expanded,
+                            sort_metric=sort_metric, sort_descending=sort_descending, extra_warnings=preflight_warnings,
                         )
+                        if use_cache and cache_fps and not export_hourly:
+                            from pvsyst_auto.workflows._sweep_cache import persist_sweep_cache
+                            final_res["cache_stored"] = persist_sweep_cache(Path(cli.workspace), fingerprints=cache_fps, final_result=final_res, expanded=expanded)
                     except (ValueError, OSError, PVsystError) as exc:
                         final_res = dict(base_snapshot)
                         final_res["status"] = "failed"
@@ -819,7 +859,7 @@ def run_batch_sweep(
                 log_level=log_level,
                 allow_window_creation=allow_window_creation,
             )
-            return _finalize_batch_result(
+            final_res = _finalize_batch_result(
                 result,
                 sim=sim,
                 res_vars=res_vars,
@@ -828,6 +868,10 @@ def run_batch_sweep(
                 sort_descending=sort_descending,
                 extra_warnings=preflight_warnings,
             )
+            if use_cache and cache_fps and not export_hourly:
+                from pvsyst_auto.workflows._sweep_cache import persist_sweep_cache
+                final_res["cache_stored"] = persist_sweep_cache(Path(cli.workspace), fingerprints=cache_fps, final_result=final_res, expanded=expanded)
+            return final_res
         except (ValueError, OSError, PVsystError) as exc:
             result["issues"].append(str(exc))
             result["status"] = "failed" if result["stage"] != "preflight" else "blocked"

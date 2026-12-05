@@ -539,7 +539,7 @@ def pvsyst_import_house_pv_scene(scene_name: StrictStr, variant_name: StrictStr,
         return import_house_pv_scene_native(store, store.components, scene_name, variant_name,
                                             dry_run=dry_run, confirm=confirm, shading_mode=shading_mode)
 
-@categorized_tool()
+@categorized_tool(meta={"ui": {"resourceUri": "ui://pvsyst/preview/latest"}})
 def pvsyst_prepare_design_project(spec: SingleDesignRequest, dry_run: StrictBool = True,
                                   verbose: StrictBool = False,
                                   preview_html_name: StrictStr | None = None,
@@ -672,10 +672,10 @@ def pvsyst_project_components(project: str, variant: str) -> dict:
 def pvsyst_build_sourced_component(
         component_type: Literal["PAN", "OND", "BTR"], new_name: StrictStr,
         manufacturer: StrictStr, model: StrictStr,
-        sources: Annotated[dict[str, SourceTextRequest], Field(min_length=1, max_length=16)],
-        declarations: Annotated[list[SourceDeclarationRequest], Field(min_length=1, max_length=32)],
+        sources: Annotated[dict[str, SourceTextRequest], Field(min_length=1, max_length=16)] | None = None,
+        declarations: Annotated[list[SourceDeclarationRequest], Field(min_length=1, max_length=32)] | None = None,
         template_name: StrictStr | None = None,
-        chemistry: Literal["LFP", "NMC"] = "LFP",
+        chemistry: Literal["LFP", "NMC"] | None = None,
         source_library: Literal["workspace", "builtin"] = "workspace", dry_run: StrictBool = True,
         acknowledge_inherited_model: StrictBool = False,
         strict_audit: StrictBool = False,
@@ -684,28 +684,54 @@ def pvsyst_build_sourced_component(
         catalog_attributes: dict[StrictStr, StrictStr | StrictBool] | None = None,
         cell_technology: Literal["auto", "perc", "topcon", "hjt", "ibc", "cdte"] = "auto",
         iam_preset: Literal["auto", "fresnel_ar", "ashrae_ar", "fresnel_normal", "ashrae_std", "none"] = "auto",
-        advanced_physics: dict[str, Any] | None = None) -> dict:
-    """Build a user-defined PAN, OND, or Li-ion BTR from cited datasheet values (template-derived
-    or zero-template). If user inputs are incomplete or defaulted_fields/recommended_web_queries
-    are returned, proactively search the web for the official manufacturer datasheet before finalizing.
+        advanced_physics: dict[str, Any] | None = None,
+        datasheet_text: StrictStr | None = None,
+        datasheet_name: StrictStr | None = None) -> dict:
+    """Build a user-defined PAN, OND, or Li-ion BTR from cited datasheet values or raw datasheet_text / workspace UserData datasheet_name (.pdf/.txt/.md).
+    If user inputs are incomplete or defaulted_fields/recommended_web_queries are returned, proactively search the web for the official manufacturer datasheet before finalizing.
     Set strict_audit=true for tiered missing-field gates and accepted_assumptions confirmation.
     Optional advanced_physics (zero-template only) accepts PAN (iam_profile_points,
     low_light_200_rel_eff_pct, calibrate_mu_gamma), OND (thermal_derating), and BTR
     (capa_courant_points, capa_temper_points, nb_cycle_max_points, soc_min/max, temp_min_charge/disch_c,
-    peukert_coeff, activ_e_res_int).
-
-    Canonical fields: Width/Height/Depth (m|mm), Weight (kg).
-    PAN: PNom (W), ISC/Imp (A), Voc/Vmp (V), NCelS/NCelP/NDiode (count), BifacialityFactor (ratio|%),
-    VMaxIEC/VMaxUL (V), MuISC (mA/degC|pct_per_degC), muVocSpec (mV/degC|pct_per_degC), muPmpReq (pct_per_degC);
-    cell_technology calibrates Gamma (TOPCon/HJT/IBC/PERC) and iam_preset adds AR-coated glass IAM.
-    OND: PNomConv/PMaxOUT (kW), VMppMin/VMPPMax/VAbsMax/VOutConv (V), EfficMax/EfficEuro (%),
-    NbMPPT/NbInputs/phases (count), IDCMax (A), PSeuil/Night_Loss (W), VNomEff1..3/EfficMaxV1..3/EfficEuroV1..3.
-    BTR: CapNomC10 (Ah), EnergyKWh (kWh), VNom (V), NCellSerie/NCellParall (count), ResInterne (mOhm|Ohm),
-    EfficI (ratio|%), IMaxCharge/IMaxDischarge (A), CycleLife80DOD (cycles), SOHEOL (ratio|%), DureeVie20 (yr)."""
+    peukert_coeff, activ_e_res_int)."""
     from pvsyst_auto.catalog.mcp_bridge import build_mcp_sourced_component
-    src_dump = {key: entry.model_dump(exclude_none=True) for key, entry in sources.items()}
-    decl_dump = [entry.model_dump(exclude_none=True) for entry in declarations]
-    return build_mcp_sourced_component(
+    src_dump = {key: entry.model_dump(exclude_none=True) for key, entry in sources.items()} if sources else {}
+    decl_dump = [entry.model_dump(exclude_none=True) for entry in declarations] if declarations else []
+    extract_meta: dict[str, Any] | None = None
+    if datasheet_text is not None or datasheet_name is not None:
+        from pvsyst_auto.catalog.datasheet_extract import extract_datasheet_draft
+        from pvsyst_auto.project.paths import safe_filename, workspace_file
+        ds_path = None
+        if datasheet_name is not None:
+            ext = Path(datasheet_name).suffix.lower()
+            if ext not in (".pdf", ".txt", ".md"):
+                raise ValueError("datasheet_name must end with .pdf, .txt, or .md under workspace UserData")
+            ds_path = workspace_file(cli().workspace, "UserData", safe_filename(datasheet_name, ext), ext)
+        draft = extract_datasheet_draft(
+            component_type=component_type, datasheet_text=datasheet_text, datasheet_path=ds_path,
+            manufacturer=manufacturer, model=model,
+        )
+        extract_meta = {
+            "status": draft["status"], "extracted_count": draft.get("extracted_count", 0),
+            "missing_required_fields": draft.get("missing_required_fields", []),
+            "physics_issues": draft.get("physics_issues", []),
+        }
+        if draft["status"] == "needs_ocr_or_vision" and not decl_dump:
+            return draft
+        for sk, sv in (draft.get("sources") or {}).items():
+            src_dump.setdefault(sk, sv)
+        existing_fields = {d["field"] for d in decl_dump}
+        for d in draft.get("declarations") or []:
+            if d["field"] not in existing_fields:
+                decl_dump.append(d)
+        if cell_technology == "auto" and (draft.get("metadata") or {}).get("cell_technology"):
+            cell_technology = draft["metadata"]["cell_technology"]
+        if chemistry is None and (draft.get("metadata") or {}).get("chemistry") in ("LFP", "NMC"):
+            chemistry = draft["metadata"]["chemistry"]
+    eff_chemistry = chemistry or "LFP"
+    if not src_dump or not decl_dump:
+        raise ValueError("Provide sources + declarations, or pass datasheet_text / datasheet_name to extract them")
+    res = build_mcp_sourced_component(
         components(),
         component_type=component_type,
         new_name=new_name,
@@ -714,7 +740,7 @@ def pvsyst_build_sourced_component(
         sources=src_dump,
         declarations=decl_dump,
         template_name=template_name,
-        chemistry=chemistry,
+        chemistry=eff_chemistry,
         source_library=source_library,
         dry_run=dry_run,
         acknowledge_inherited_model=acknowledge_inherited_model,
@@ -726,6 +752,9 @@ def pvsyst_build_sourced_component(
         iam_preset=iam_preset,
         advanced_physics=advanced_physics,
     )
+    if extract_meta is not None:
+        res["datasheet_extraction"] = extract_meta
+    return res
 
 
 @categorized_tool()
@@ -738,7 +767,14 @@ def pvsyst_capabilities(command: StrictStr | None = None) -> dict:
             raise ValueError("command must be a valid PVsystCLI subcommand name (e.g. 'run-simulation')")
     current = cli()
     commands = current.capabilities() if cmd is None else current.capabilities(cmd)
-    return {"version": current.version(), "commands": commands}
+    return {
+        "version": current.version(),
+        "commands": commands,
+        "storage_coupling_support": {
+            "native_pvGridStorage": "AC-coupled (BattRect/BattInv) verified on PVsystCLI 8.1.7 rev49382",
+            "dc_coupled_hybrid_bess": "Use pvsyst_optimize_bess_sizing(bess_params={'coupling': 'analytical_dc_coupled'}) for DC-bus clipping recovery",
+        },
+    }
 
 @categorized_tool()
 def pvsyst_license_info() -> dict:

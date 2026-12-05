@@ -237,6 +237,9 @@ class TerrainSpec(_StrictModel):
     follow_slope: StrictBool = True
     max_base_slope_deg: Annotated[StrictNum, Field(ge=0.0, le=45.0)] = 20.0
     max_axis_tilt_deg: Annotated[StrictNum, Field(ge=0.0, le=30.0)] = 15.0
+    articulated_segments: Annotated[StrictInt, Field(ge=1, le=8)] = 1
+    max_joint_angle_deg: Annotated[StrictNum, Field(ge=0.1, le=15.0)] = 2.0
+    avoid_exceeding_slope: StrictBool = False
 class GroundSubOrientationSpec(_StrictModel):
     """One slope/aspect orientation in a multi-orientation ground_sheds plant (2D unlimited or 3D)."""
     label: StrictStr | None = None

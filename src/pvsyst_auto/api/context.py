@@ -491,6 +491,77 @@ def register_guidance(server, active_tools: Collection[str] | None = None) -> No
         entries.sort(key=lambda item: -item["mtime"])
         return json.dumps({"configured": True, "workspace": str(ws), "files": entries[:100]}, ensure_ascii=False, indent=2)
 
+    # Zero-new-tool MCP App interactive 3D / 8760h preview resources (SEP-1865)
+    _MCP_APP_MIME = "text/html;profile=mcp-app"
+    _MCP_APP_RES_META = {"ui": {"prefersBorder": False}}
+    _EMPTY_PREVIEW_HTML = (
+        "<!DOCTYPE html><html><head><meta charset='utf-8'><title>PVsyst 3D Preview</title></head>"
+        "<body style='font-family:system-ui,sans-serif;padding:24px;color:#334155;'>"
+        "<div id='mcpRefreshBanner' style='display:none;background:#0ea5e9;color:#082f49;padding:6px 12px;border-radius:6px;margin-bottom:12px;font-weight:600;'></div>"
+        "<h3>PVsyst Interactive 3D &amp; 8760h Preview</h3>"
+        "<p>Run <code>pvsyst_prepare_design_project(..., preview_html_name=...)</code> or "
+        "<code>pvsyst_generate_report(..., interactive_3d_name=...)</code> to populate this MCP App view.</p>"
+        "<script>if(window.parent&&window.parent!==window){window.addEventListener('message',e=>{const m=e&&e.data;if(!m||m.jsonrpc!=='2.0')return;"
+        "if(m.id===1&&m.result)window.parent.postMessage({jsonrpc:'2.0',method:'ui/notifications/initialized',params:{}},'*');"
+        "else if(m.method==='ping'&&m.id!==undefined)window.parent.postMessage({jsonrpc:'2.0',id:m.id,result:{}},'*');"
+        "else if(m.method==='ui/notifications/tool-result'&&m.params){const sc=m.params.structuredContent||{};const u=(m.params._meta&&m.params._meta.ui&&m.params._meta.ui.resourceUri)||sc.mcp_app_resource_uri||sc.preview_html_name||sc.interactive_3d_preview_name||'';"
+        "const b=document.getElementById('mcpRefreshBanner');if(b&&u){b.style.display='block';b.setAttribute('data-mcp-resource-uri',String(u));b.textContent='Preview ready: '+u+' (re-read resource to render)';}}});"
+        "window.parent.postMessage({jsonrpc:'2.0',id:1,method:'ui/initialize',params:{protocolVersion:'2026-01-26',appInfo:{name:'pvsyst-preview',version:'0.22.0'},appCapabilities:{}}},'*');}</script>"
+        "</body></html>"
+    )
+
+    def _read_preview_html_safe(preview_name: str | None = None) -> str:
+        ws = _active_workspace()
+        if ws is None:
+            return _EMPTY_PREVIEW_HTML
+        res_raw = ws / "Results"
+        if res_raw.is_symlink() or not res_raw.is_dir():
+            return _EMPTY_PREVIEW_HTML
+        res_dir = res_raw.resolve()
+        if not res_dir.is_relative_to(ws):
+            return _EMPTY_PREVIEW_HTML
+        if preview_name is not None:
+            from pvsyst_auto.project.paths import safe_filename, workspace_file
+            try:
+                target = workspace_file(ws, "Results", safe_filename(preview_name, ".html"), ".html")
+                if not target.is_symlink() and target.is_file() and target.resolve().is_relative_to(res_dir) and target.stat().st_size <= 10 * 1024 * 1024:
+                    txt = target.read_text(encoding="utf-8", errors="replace")
+                    if 'id="view3d"' in txt and "render3D()" in txt:
+                        return txt
+            except (ValueError, OSError):
+                pass
+            return _EMPTY_PREVIEW_HTML
+        # Strictly serve only workspace-confined standalone 3D/8760h preview HTMLs (never symlinks or arbitrary reports)
+        htmls = sorted(
+            (
+                p for p in res_dir.iterdir()
+                if not p.is_symlink() and p.is_file() and p.suffix.lower() == ".html"
+                and p.resolve().is_relative_to(res_dir) and p.stat().st_size <= 10 * 1024 * 1024
+            ),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for p in htmls[:15]:
+            try:
+                txt = p.read_text(encoding="utf-8", errors="replace")
+                if 'id="view3d"' in txt and "render3D()" in txt:
+                    return txt
+            except OSError:
+                continue
+        return _EMPTY_PREVIEW_HTML
+
+    @server.resource("ui://pvsyst/preview/latest", name="pvsyst_preview_latest", title="PVsyst 3D & 8760h Interactive Preview",
+                     description="Self-contained zero-CDN interactive 3D terrain/shadow & 8760h energy/spot-BESS preview rendered as an MCP App.",
+                     mime_type=_MCP_APP_MIME, meta=_MCP_APP_RES_META)
+    def preview_latest_app() -> str:
+        return _read_preview_html_safe(None)
+
+    @server.resource("ui://pvsyst/preview/{preview_name}", name="pvsyst_preview_by_name", title="PVsyst Named 3D & 8760h Preview",
+                     description="Serve a specific workspace/Results/*.html standalone preview inside an MCP App frame.",
+                     mime_type=_MCP_APP_MIME, meta=_MCP_APP_RES_META)
+    def preview_named_app(preview_name: str) -> str:
+        return _read_preview_html_safe(preview_name)
+
     if _prompt_enabled("ci_bess_feasibility_study"):
         @server.prompt(name="ci_bess_feasibility_study",
                        description="End-to-end C&I PV+BESS feasibility workflow with two-part demand tariff, TOU PowerShift scheduling, sizing optimization, sensitivity analysis, and bilingual Plotly HTML report.")
@@ -534,9 +605,10 @@ def resolve_lazy_attr(mod_globals: dict[str, Any], name: str, module_path: str) 
     return getattr(import_module(module_path), name)
 
 
-def _register_tool_cached(server: MCPServer, name: str, description: str, guarded: Any) -> None:
+def _register_tool_cached(server: MCPServer, name: str, description: str, guarded: Any, meta: dict[str, Any] | None = None) -> None:
     """Register a tool onto ``server``, cloning a cached MCP Tool/JSON-Schema so servers stay isolated."""
-    cache_key = (name, description, guarded)
+    meta_key = json.dumps(meta, sort_keys=True) if meta is not None else None
+    cache_key = (name, description, guarded, meta_key)
     cached_tool = _tool_object_cache.get(cache_key)
     tool_mgr = getattr(server, "_tool_manager", None)
     tools_map = getattr(tool_mgr, "_tools", None)
@@ -550,7 +622,7 @@ def _register_tool_cached(server: MCPServer, name: str, description: str, guarde
         wrapped.__globals__["EngineeringBriefRequest"] = getattr(
             import_module("pvsyst_auto.engineering.review"), "EngineeringBriefRequest"
         )
-    server.tool(description=description)(guarded)
+    server.tool(description=description, meta=meta)(guarded)
     if isinstance(tools_map, dict) and name in tools_map:
         _tool_object_cache[cache_key] = tools_map[name].model_copy(deep=True)
 
@@ -585,7 +657,7 @@ def _tool_error(exc: Exception) -> ToolError:
     return ToolError(f"{type(exc).__name__}: {exc}")
 
 
-def categorized_tool():
+def categorized_tool(meta: dict[str, Any] | None = None):
     """Label MCP descriptions without changing established wire-level tool names."""
     def register(func):
         category = TOOL_CATEGORY[func.__name__]
@@ -599,10 +671,10 @@ def categorized_tool():
                 raise _tool_error(exc) from None
 
         description = f"[{category}] {inspect.getdoc(func)}"
-        _tool_registry[func.__name__] = (description, guarded, params)
+        _tool_registry[func.__name__] = (description, guarded, params, meta)
         if func.__name__ in ACTIVE_TOOL_NAMES:
             _strict_arguments[func.__name__] = params
-            _register_tool_cached(mcp, func.__name__, description, guarded)
+            _register_tool_cached(mcp, func.__name__, description, guarded, meta=meta)
         return func
 
     return register
@@ -621,9 +693,9 @@ def create_mcp_server(tool_groups: str | None = None) -> MCPServer:
     strict_map: dict[str, frozenset[str]] = {}
     server.middleware.append(make_strict_middleware(strict_map))
     for name in sorted(names):
-        description, guarded, params = _tool_registry[name]
+        description, guarded, params, meta = _tool_registry[name]
         strict_map[name] = params
-        _register_tool_cached(server, name, description, guarded)
+        _register_tool_cached(server, name, description, guarded, meta=meta)
     return server
 
 

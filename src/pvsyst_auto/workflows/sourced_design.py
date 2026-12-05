@@ -221,6 +221,8 @@ def _contains_number_token(text, token):
 
 
 _LENGTH_UNITS = ("mm", "m")
+_RANGE_UNITS = ("V", "A", "W", "kW", "kVA", "Hz")
+_RANGE_CHAIN_RE = re.compile(r"^\s*(?:[-~–—]|to)\s*\d+(?:\.\d+)?\s*$", re.I)
 _CN_LONGER_PREFIX = {
     u: tuple(k for k in _RELAXED_CN_UNITS if len(k) > len(u) and k.startswith(u))
     for u in _RELAXED_CN_UNITS
@@ -245,6 +247,11 @@ def _unit_token_follows_number(text, value_token, unit_token, *, strict_lexer: b
         not strict_lexer
         and norm_tok in _LENGTH_UNITS
         and (expected_unit is None or expected_unit in _LENGTH_UNITS)
+    )
+    allow_range_chain = (
+        not strict_lexer
+        and norm_tok in _RANGE_UNITS
+        and (expected_unit is None or expected_unit in _RANGE_UNITS)
     )
     longer_pref = _CN_LONGER_PREFIX.get(unit_token, ())
     longer_suff = _CN_LONGER_SUFFIX.get(unit_token, ())
@@ -274,6 +281,8 @@ def _unit_token_follows_number(text, value_token, unit_token, *, strict_lexer: b
             if not gap.strip():
                 return True
             if allow_dim_chain and _DIM_CHAIN_RE.fullmatch(gap):
+                return True
+            if allow_range_chain and _RANGE_CHAIN_RE.fullmatch(gap):
                 return True
     return False
 

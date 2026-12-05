@@ -670,6 +670,9 @@ def build_terrain_tracker_shading(
     ground_clearance_m: float = 1.5,
     follow_slope: bool = True,
     max_axis_tilt_deg: float = 15.0,
+    articulated_segments: int = 1,
+    max_joint_angle_deg: float = 2.0,
+    avoid_exceeding_slope: bool = False,
     obstacles: list[dict[str, Any]] | None = None,
     electrical_shading: Any = None,
     series_modules: int | None = None,
@@ -694,6 +697,37 @@ def build_terrain_tracker_shading(
         dim_across_axis = module_length_m
     long_shed = module_rows * dim_across_axis + max(0, module_rows - 1) * spacing_y_m
     larg_shed = module_columns * dim_along_axis + max(0, module_columns - 1) * spacing_x_m
+    if int(articulated_segments) > 1 or avoid_exceeding_slope:
+        from pvsyst_auto.scene.tracker_layout import build_tracker_3d_shading
+        cx0 = 0.5 * (mesh.bounds["min_x"] + mesh.bounds["max_x"])
+        cy0 = 0.5 * (mesh.bounds["min_y"] + mesh.bounds["max_y"])
+        az_rad = math.radians(axis_azimuth_deg)
+        step_dx, step_dy = math.cos(az_rad), -math.sin(az_rad)
+        start_offset = -0.5 * (tracker_count - 1) * pitch_ew_m
+        reg_tables = [{
+            "name": f"TrackerRow{t_i + 1:02d}_T01", "row_index": t_i + 1,
+            "module_rows": module_rows, "module_columns": module_columns, "module_count": module_rows * module_columns,
+            "long_shed_m": long_shed, "larg_shed_m": larg_shed, "axis_azimuth_deg": axis_azimuth_deg, "axis_tilt_deg": 0.0,
+            "origin_m": [cx0 + (start_offset + t_i * pitch_ew_m) * step_dx, cy0 + (start_offset + t_i * pitch_ew_m) * step_dy, ground_clearance_m],
+        } for t_i in range(tracker_count)]
+        lines_art, sum_art = build_tracker_3d_shading(
+            reg_tables, module_name=module_name, module_width_m=module_width_m, module_length_m=module_length_m,
+            module_orient=module_orient, spacing_x_m=spacing_x_m, spacing_y_m=spacing_y_m,
+            ground_clearance_m=ground_clearance_m, obstacles=obstacles, terrain_mesh=mesh,
+            terrain_opts={
+                "drape_tables": True, "follow_slope": follow_slope, "max_axis_tilt_deg": max_axis_tilt_deg,
+                "articulated_segments": articulated_segments, "max_joint_angle_deg": max_joint_angle_deg,
+                "avoid_exceeding_slope": avoid_exceeding_slope, "pitch_m": pitch_ew_m,
+            },
+            electrical_shading=electrical_shading, series_modules=series_modules, is_half_cut=is_half_cut, version=version,
+        )
+        kept_mods = sum(int(t["module_columns"]) * module_rows for t in (sum_art or {}).get("trackers", []))
+        if avoid_exceeding_slope and kept_mods != tracker_count * module_rows * module_columns:
+            raise ValueError(
+                f"avoid_exceeding_slope pruned regular DEM trackers ({kept_mods} of {tracker_count * module_rows * module_columns} modules remain); "
+                "adjust max_axis_tilt_deg, max_joint_angle_deg, or target capacity to match terrain"
+            )
+        return lines_art, (sum_art or {})
     if cfg["mode"] == "partition":
         dx_mod, dy_mod, _, _ = compute_table_partition_dims(
             long_shed_m=long_shed,

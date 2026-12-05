@@ -46,6 +46,20 @@ def _status_exit_code(status: str) -> int:
 
 
 def _run_command(args: argparse.Namespace) -> int:
+    if args.command == "extract":
+        from pvsyst_auto.catalog.datasheet_extract import extract_datasheet_draft
+        draft = extract_datasheet_draft(
+            component_type=args.component_type,
+            datasheet_path=args.datasheet_file,
+            manufacturer=args.manufacturer,
+            model=args.model,
+        )
+        if args.output_json is not None:
+            args.output_json.parent.mkdir(parents=True, exist_ok=True)
+            args.output_json.write_text(json.dumps(draft, indent=2, ensure_ascii=False), encoding="utf-8")
+        _print_json(draft)
+        return 0 if draft["status"] == "ready" else (2 if draft["status"] in ("incomplete", "needs_review", "needs_ocr_or_vision") else 1)
+
     if args.command == "audit":
         loaded = _load_spec_json(args.spec_json)
         if isinstance(loaded, list):
@@ -123,6 +137,13 @@ def main(argv: list[str] | None = None) -> int:
         description="Standalone datasheet-to-PVsyst component library builder (PAN, OND, BTR + BESS Spec).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_extract = sub.add_parser("extract", help="Extract a physics-checked component draft from a PDF or text datasheet")
+    p_extract.add_argument("datasheet_file", type=Path, help="Path to manufacturer datasheet (.pdf, .txt, or .md)")
+    p_extract.add_argument("--type", dest="component_type", choices=("PAN", "OND", "BTR"), required=True)
+    p_extract.add_argument("--manufacturer", default=None)
+    p_extract.add_argument("--model", default=None)
+    p_extract.add_argument("--output-json", type=Path, default=None, help="Optional path to save extracted draft JSON")
 
     p_audit = sub.add_parser("audit", help="Audit extracted datasheet JSON for missing fields and physics errors")
     p_audit.add_argument("spec_json", type=Path, help="Path to extracted datasheet JSON file")

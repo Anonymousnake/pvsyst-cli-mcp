@@ -66,6 +66,8 @@ class BatchSweepRequest(_StrictModel):
     export_hourly: StrictBool = False
     log_level: StrictInt | None = 3
     allow_window_creation: StrictBool | None = None
+    use_cache: StrictBool = False
+    surrogate_top_k: Annotated[StrictInt, Field(ge=1, le=50)] | None = None
 
 
 @categorized_tool()
@@ -111,6 +113,8 @@ def pvsyst_run_batch_sweep(
         background=background,
         log_level=spec.log_level,
         allow_window_creation=spec.allow_window_creation,
+        use_cache=spec.use_cache,
+        surrogate_top_k=spec.surrogate_top_k,
     )
 
 @categorized_tool()

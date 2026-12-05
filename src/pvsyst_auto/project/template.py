@@ -573,40 +573,38 @@ def synthesize_utility_project(
                 )
         elif field_type in ("TrackHorizNSAxis", "UnlimTracking"):
             if site_polygon is not None:
-                from pvsyst_auto.scene.tracker_layout import (
-                    build_tracker_3d_shading,
-                    drape_tracker_tables_on_terrain,
-                    plan_tracker_polygon_layout,
-                )
+                from pvsyst_auto.scene.tracker_layout import build_tracker_3d_shading, drape_tracker_tables_on_terrain, plan_tracker_polygon_layout
                 ground_3d_layout = plan_tracker_polygon_layout(
-                    site_polygon, axis_azimuth_deg=axis_azimuth_deg, pitch_ew_m=resolved_pitch,
-                    module_width_m=mw, module_length_m=ml, module_rows=n_rows,
-                    module_orientation="landscape" if module_orient == "moLandscape" else "portrait",
-                    spacing_x_m=sx, spacing_y_m=sy, setback_m=setback_m,
-                    ground_clearance_m=ground_clearance_m, max_table_columns=max_table_columns, n_mod_serie=n_mod_serie,
-                    exclusion_zones=exclusion_zones,
+                    site_polygon, axis_azimuth_deg=axis_azimuth_deg, pitch_ew_m=resolved_pitch, module_width_m=mw,
+                    module_length_m=ml, module_rows=n_rows, module_orientation="landscape" if module_orient == "moLandscape" else "portrait",
+                    spacing_x_m=sx, spacing_y_m=sy, setback_m=setback_m, ground_clearance_m=ground_clearance_m,
+                    max_table_columns=max_table_columns, n_mod_serie=n_mod_serie, exclusion_zones=exclusion_zones,
                 )
                 if terrain_mesh is not None and bool((terrain or {}).get("drape_tables", True)):
+                    t_cfg = terrain or {}
                     draped_tables = drape_tracker_tables_on_terrain(
-                        ground_3d_layout["tables"],
-                        terrain_mesh,
-                        ground_clearance_m=ground_clearance_m,
-                        follow_slope=bool((terrain or {}).get("follow_slope", True)),
-                        max_axis_tilt_deg=float((terrain or {}).get("max_axis_tilt_deg", 15.0)),
+                        ground_3d_layout["tables"], terrain_mesh, ground_clearance_m=ground_clearance_m,
+                        follow_slope=bool(t_cfg.get("follow_slope", True)), max_axis_tilt_deg=float(t_cfg.get("max_axis_tilt_deg", 15.0)),
+                        articulated_segments=int(t_cfg.get("articulated_segments", 1)), max_joint_angle_deg=float(t_cfg.get("max_joint_angle_deg", 2.0)),
+                        avoid_exceeding_slope=bool(t_cfg.get("avoid_exceeding_slope", False)),
                     )
-                    ground_3d_layout["tables"] = draped_tables
+                    if not draped_tables:
+                        raise ValueError("All tracker tables exceeded max_axis_tilt_deg under avoid_exceeding_slope=True")
+                    ground_3d_layout.update(
+                        tables=draped_tables, table_count=len(draped_tables), tracker_count=len(draped_tables),
+                        total_modules=sum(int(t.get("module_count") or 0) for t in draped_tables),
+                        total_strings=(sum(int(t.get("module_count") or 0) for t in draped_tables) // n_mod_serie) if n_mod_serie else None,
+                    )
                     shading_lines, trk_terrain = build_tracker_3d_shading(
-                        draped_tables, module_name=resolved_mod_name,
-                        module_width_m=mw, module_length_m=ml, module_orient=module_orient,
-                        spacing_x_m=sx, spacing_y_m=sy, ground_clearance_m=ground_clearance_m,
+                        draped_tables, module_name=resolved_mod_name, module_width_m=mw, module_length_m=ml,
+                        module_orient=module_orient, spacing_x_m=sx, spacing_y_m=sy, ground_clearance_m=ground_clearance_m,
                         obstacles=obstacles, terrain_mesh=terrain_mesh,
-                        terrain_opts={**(terrain or {}), "drape_tables": False}, version=version, **es_kw,
+                        terrain_opts={**t_cfg, "drape_tables": False, "pitch_m": resolved_pitch}, version=version, **es_kw,
                     )
                 else:
                     shading_lines, trk_terrain = build_tracker_3d_shading(
-                        ground_3d_layout["tables"], module_name=resolved_mod_name,
-                        module_width_m=mw, module_length_m=ml, module_orient=module_orient,
-                        spacing_x_m=sx, spacing_y_m=sy, ground_clearance_m=ground_clearance_m,
+                        ground_3d_layout["tables"], module_name=resolved_mod_name, module_width_m=mw, module_length_m=ml,
+                        module_orient=module_orient, spacing_x_m=sx, spacing_y_m=sy, ground_clearance_m=ground_clearance_m,
                         obstacles=obstacles, terrain_mesh=terrain_mesh, terrain_opts=terrain, version=version, **es_kw,
                     )
                 if trk_terrain is not None:
@@ -616,7 +614,10 @@ def synthesize_utility_project(
                 shading_lines, terrain_summary = build_terrain_tracker_shading(
                     terrain_mesh, tracker_count=shed_count, pitch_ew_m=resolved_pitch, axis_azimuth_deg=axis_azimuth_deg,
                     ground_clearance_m=ground_clearance_m, follow_slope=bool(terrain.get("follow_slope", True)),
-                    max_axis_tilt_deg=float(terrain.get("max_axis_tilt_deg", 15.0)), obstacles=obstacles, **mod_kw,
+                    max_axis_tilt_deg=float(terrain.get("max_axis_tilt_deg", 15.0)),
+                    articulated_segments=int(terrain.get("articulated_segments", 1)),
+                    max_joint_angle_deg=float(terrain.get("max_joint_angle_deg", 2.0)),
+                    avoid_exceeding_slope=bool(terrain.get("avoid_exceeding_slope", False)), obstacles=obstacles, **mod_kw,
                 )
             else:
                 clearance = _finite(ground_clearance_m, "ground_clearance_m", minimum=0.0)

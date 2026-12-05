@@ -331,7 +331,7 @@ def pvsyst_evaluate_economics(
     )
 
 
-@categorized_tool()
+@categorized_tool(meta={"ui": {"resourceUri": "ui://pvsyst/preview/latest"}})
 def pvsyst_generate_report(
     title: StrictStr,
     output_name: StrictStr,

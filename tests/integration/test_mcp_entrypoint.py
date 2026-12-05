@@ -74,7 +74,7 @@ class PackageEntrypointTests(unittest.TestCase):
                     self.assertEqual(resources, {
                         "pvsyst://guide/workflows", "pvsyst://guide/variables",
                         "pvsyst://workspace/projects", "pvsyst://workspace/components",
-                        "pvsyst://workspace/results",
+                        "pvsyst://workspace/results", "ui://pvsyst/preview/latest",
                     })
                     tools = (await session.list_tools()).tools
                     names = {tool.name for tool in tools}

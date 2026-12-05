@@ -681,6 +681,38 @@ function renderSpot() {{
   document.getElementById('lblSpotInfo').textContent = `${{spotD.label || 'BESS'}} (${{spotD.strategy || 'spot'}}) | Max |P|=${{kwMax.toFixed(1)}} kW`;
 }}
 render3D();
+// Zero-dep SEP-1865 MCP Apps JSON-RPC postMessage bridge (view-initiated handshake; no-op in standalone browser)
+if (window.parent && window.parent !== window) {{
+  const selfName = {json.dumps(output_path.name)};
+  window.addEventListener('message', (ev) => {{
+    const msg = ev && ev.data;
+    if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0') return;
+    if (msg.id === 1 && msg.result) {{
+      window.parent.postMessage({{ jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {{}} }}, '*');
+    }} else if (msg.method === 'ping' && msg.id !== undefined) {{
+      window.parent.postMessage({{ jsonrpc: '2.0', id: msg.id, result: {{}} }}, '*');
+    }} else if (msg.method === 'ui/notifications/tool-result' && msg.params) {{
+      const scRes = msg.params.structuredContent || {{}};
+      const uri = (msg.params._meta && msg.params._meta.ui && msg.params._meta.ui.resourceUri) || scRes.mcp_app_resource_uri || '';
+      const freshName = scRes.preview_html_name || scRes.interactive_3d_preview_name || '';
+      if (freshName && freshName !== selfName) {{
+        let b = document.getElementById('mcpRefreshBanner');
+        if (!b) {{
+          b = document.createElement('div');
+          b.id = 'mcpRefreshBanner';
+          b.style.cssText = 'background:#0ea5e9;color:#082f49;padding:6px 14px;font-size:12px;font-weight:600;';
+          document.body.insertBefore(b, document.body.firstChild);
+        }}
+        b.setAttribute('data-mcp-resource-uri', String(uri || freshName));
+        b.textContent = `Updated preview ready: ${{uri || freshName}} (re-read resource to refresh)`;
+      }}
+    }}
+  }});
+  window.parent.postMessage({{
+    jsonrpc: '2.0', id: 1, method: 'ui/initialize',
+    params: {{ protocolVersion: '2026-01-26', appInfo: {{ name: 'pvsyst-preview', version: '0.22.0' }}, appCapabilities: {{}} }},
+  }}, '*');
+}}
 </script></body></html>"""
 
     return _commit_or_return_preview(
@@ -787,6 +819,8 @@ def maybe_write_report_preview_html(
         "interactive_3d_has_8760_telemetry": res["has_8760_telemetry"],
         "interactive_3d_table_count": res["table_count"],
         "interactive_3d_exclusion_count": res["exclusion_count"],
+        "mcp_app_resource_uri": f"ui://pvsyst/preview/{res['preview_html_name']}",
+        "_meta": {"ui": {"resourceUri": f"ui://pvsyst/preview/{res['preview_html_name']}"}},
     }
 
 
@@ -850,4 +884,6 @@ def maybe_write_design_preview_html(
         "preview_html_name": res["preview_html_name"],
         "preview_html_bytes": res["bytes"],
         "preview_html_table_count": res["table_count"],
+        "mcp_app_resource_uri": f"ui://pvsyst/preview/{res['preview_html_name']}",
+        "_meta": {"ui": {"resourceUri": f"ui://pvsyst/preview/{res['preview_html_name']}"}},
     }

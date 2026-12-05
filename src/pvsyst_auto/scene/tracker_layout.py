@@ -181,6 +181,55 @@ def plan_tracker_polygon_layout(
     }
 
 
+def _sample_z_val(terrain_mesh: Any, x: float, y: float) -> float:
+    res = terrain_mesh.sample(x, y)
+    return float(res[0]) if isinstance(res, (tuple, list)) else float(res)
+
+
+def analyze_tracker_terrain_following(
+    tables: list[dict[str, Any]],
+    terrain_mesh: Any,
+    *,
+    pitch_m: float | None = None,
+    max_axis_tilt_deg: float = 15.0,
+) -> dict[str, Any]:
+    """Compute east-west cross-slope anti-shading pitch metrics & slope-exceedance audit for 3D trackers."""
+    if not tables or terrain_mesh is None:
+        return {"tracker_count": len(tables), "exceeding_axis_slope_count": 0, "max_abs_axis_tilt_deg": 0.0, "max_abs_cross_slope_deg": 0.0, "slope_shading_risk": "low"}
+    max_ax = 0.0
+    max_cross = 0.0
+    exceed_cnt = 0
+    chord_w = max(float(t.get("long_shed_m") or 2.2) for t in tables)
+    est_pitch = float(pitch_m) if (pitch_m is not None and pitch_m > 0) else (chord_w * 2.5)
+    for tbl in tables:
+        ox, oy, _ = [float(v) for v in tbl["origin_m"]]
+        az_rad = math.radians(float(tbl.get("axis_azimuth_deg", 0.0)))
+        span = float(tbl.get("larg_shed_m") or 20.0)
+        raw_ax = abs(float(terrain_mesh.slope_deg_along_direction(ox, oy, math.sin(az_rad), math.cos(az_rad), span_m=span)))
+        # East-west cross-slope perpendicular to tracker axis
+        cross = abs(float(terrain_mesh.slope_deg_along_direction(ox, oy, math.cos(az_rad), -math.sin(az_rad), span_m=est_pitch)))
+        max_ax = max(max_ax, raw_ax)
+        max_cross = max(max_cross, cross)
+        if raw_ax > max_axis_tilt_deg + 1e-6:
+            exceed_cnt += 1
+    # Horizontal pitch_m is already in XY plan; cross-slope beta increases slope distance to pitch/cos(beta)
+    # and introduces a vertical inter-row step delta_z = pitch * tan(beta) that increases cross-slope shading!
+    rad_c = math.radians(max_cross)
+    slope_dist = est_pitch / max(0.1, math.cos(rad_c))
+    vert_step = est_pitch * math.tan(rad_c)
+    risk = "high" if max_cross >= 10.0 else ("moderate" if max_cross >= 5.0 else "low")
+    return {
+        "tracker_count": len(tables),
+        "exceeding_axis_slope_count": exceed_cnt,
+        "max_abs_axis_tilt_deg": round(max_ax, 3),
+        "max_abs_cross_slope_deg": round(max_cross, 3),
+        "nominal_horizontal_pitch_m": round(est_pitch, 3),
+        "slope_plane_pitch_m": round(slope_dist, 3),
+        "inter_row_vertical_step_m": round(vert_step, 3),
+        "slope_shading_risk": risk,
+    }
+
+
 def drape_tracker_tables_on_terrain(
     tables: list[dict[str, Any]],
     terrain_mesh: Any,
@@ -188,26 +237,124 @@ def drape_tracker_tables_on_terrain(
     ground_clearance_m: float = 1.5,
     follow_slope: bool = True,
     max_axis_tilt_deg: float = 15.0,
+    articulated_segments: int = 1,
+    max_joint_angle_deg: float = 2.0,
+    avoid_exceeding_slope: bool = False,
 ) -> list[dict[str, Any]]:
-    """Drape tracker tables onto terrain elevation and optional axis slope without mutating inputs."""
+    """Drape tracker tables onto 3D DEM terrain with continuous articulated terrain-following & exact DC module conservation."""
     clearance = _finite(ground_clearance_m, "ground_clearance_m", minimum=0.0)
     max_tilt = _finite(max_axis_tilt_deg, "max_axis_tilt_deg", minimum=0.0, maximum=45.0)
+    n_seg_req = max(1, min(8, int(articulated_segments)))
+    joint_lim = _finite(max_joint_angle_deg, "max_joint_angle_deg", minimum=0.1, maximum=15.0)
     draped: list[dict[str, Any]] = []
     for tbl in tables:
+        ox, oy, _ = [float(v) for v in tbl["origin_m"]]
+        axis_az = float(tbl.get("axis_azimuth_deg", 0.0))
+        az_rad = math.radians(axis_az)
+        dx_a, dy_a = math.sin(az_rad), math.cos(az_rad)
+        total_len = float(tbl["larg_shed_m"])
+
+        # Continuous endpoint-connected articulated terrain-following segments (zero vertical gap, exact module conservation!)
+        if n_seg_req > 1 and follow_slope:
+            tot_cols = int(tbl.get("module_columns") or 0)
+            tot_mods = int(tbl.get("module_count") or 0)
+            mod_rows = int(tbl.get("module_rows") or 1)
+            n_seg = min(n_seg_req, max(1, tot_cols)) if tot_cols > 0 else n_seg_req
+            col_q, col_r = divmod(tot_cols, n_seg) if tot_cols > 0 else (0, 0)
+            mod_q, mod_r = divmod(tot_mods, n_seg) if tot_mods > 0 else (0, 0)
+            seg_lens = [
+                (total_len * ((col_q + (1 if s_i < col_r else 0)) / tot_cols)) if tot_cols > 0 else (total_len / n_seg)
+                for s_i in range(n_seg)
+            ]
+            # Start at south end of tracker along axis
+            s_cur = -0.5 * total_len
+            start_x, start_y = ox + s_cur * dx_a, oy + s_cur * dy_a
+            z_joint = _sample_z_val(terrain_mesh, start_x, start_y) + clearance
+            prev_tilt: float | None = None
+            exceeded_any = False
+            seg_entries: list[dict[str, Any]] = []
+            for s_i in range(n_seg):
+                sl = seg_lens[s_i]
+                s_end = s_cur + sl
+                s_mid = 0.5 * (s_cur + s_end)
+                sx_s, sy_s = ox + s_cur * dx_a, oy + s_cur * dy_a
+                ex, ey = ox + s_end * dx_a, oy + s_end * dy_a
+                mx, my = ox + s_mid * dx_a, oy + s_mid * dy_a
+                zg_start = _sample_z_val(terrain_mesh, sx_s, sy_s)
+                zg_mid = _sample_z_val(terrain_mesh, mx, my)
+                zg_end = _sample_z_val(terrain_mesh, ex, ey)
+                z_target_end = zg_end + clearance
+                raw_tilt = math.degrees(math.atan2(z_target_end - z_joint, max(1e-6, sl)))
+                if abs(raw_tilt) > max_tilt + 1e-6:
+                    exceeded_any = True
+                clamped_tilt = max(-max_tilt, min(max_tilt, raw_tilt))
+                joint_deg = abs(clamped_tilt - prev_tilt) if prev_tilt is not None else 0.0
+                if prev_tilt is not None and joint_deg > joint_lim:
+                    clamped_tilt = prev_tilt + math.copysign(joint_lim, clamped_tilt - prev_tilt)
+                    joint_deg = joint_lim
+                dz_seg = sl * math.tan(math.radians(clamped_tilt))
+                z_mid = z_joint + 0.5 * dz_seg
+                z_joint_next = z_joint + dz_seg
+                # Sample 5 points along segment axis (including interior quarter/mid points) to catch ridge collisions
+                min_clr = min(
+                    (z_joint + (k / 4.0) * dz_seg) - _sample_z_val(terrain_mesh, ox + (s_cur + (k / 4.0) * sl) * dx_a, oy + (s_cur + (k / 4.0) * sl) * dy_a)
+                    for k in range(5)
+                )
+                ground_collision = min_clr < 0.0
+                if ground_collision:
+                    exceeded_any = True
+                prev_tilt = clamped_tilt
+                s_cur = s_end
+
+                seg = dict(tbl)
+                seg["name"] = f"{tbl.get('name', 'Tracker')}_S{s_i + 1}"
+                seg["segment_index"] = s_i + 1
+                seg["segment_count"] = n_seg
+                seg["larg_shed_m"] = round(sl, 6)
+                if tot_cols > 0:
+                    scols = col_q + (1 if s_i < col_r else 0)
+                    seg["module_columns"] = scols
+                    seg["module_count"] = scols * mod_rows if tot_mods == tot_cols * mod_rows else (mod_q + (1 if s_i < mod_r else 0))
+                elif tot_mods > 0:
+                    seg["module_count"] = mod_q + (1 if s_i < mod_r else 0)
+                seg["origin_m"] = [round(mx, 6), round(my, 6), round(z_mid, 6)]
+                seg["axis_tilt_deg"] = round(clamped_tilt, 3)
+                seg["raw_terrain_slope_deg"] = round(raw_tilt, 3)
+                seg["joint_angle_deg"] = round(joint_deg, 3)
+                seg["joint_z_start_m"] = round(z_joint, 4)
+                seg["joint_z_end_m"] = round(z_joint_next, 4)
+                seg["min_clearance_m"] = round(min_clr, 4)
+                seg["ground_collision"] = ground_collision
+                seg["slope_exceeded"] = abs(raw_tilt) > max_tilt + 1e-6 or ground_collision
+                seg_entries.append(seg)
+                z_joint = z_joint_next
+            if avoid_exceeding_slope and exceeded_any:
+                continue
+            draped.extend(seg_entries)
+            continue
+
         entry = dict(tbl)
-        ox, oy, _ = [float(v) for v in entry["origin_m"]]
-        axis_az = float(entry.get("axis_azimuth_deg", 0.0))
         axis_tilt = float(entry.get("axis_tilt_deg", 0.0))
-        z_g, _ = terrain_mesh.sample(ox, oy)
+        z_g = _sample_z_val(terrain_mesh, ox, oy)
         oz = z_g + clearance
+        raw_slope = 0.0
         if follow_slope:
-            az_rad = math.radians(axis_az)
-            axis_tilt = terrain_mesh.slope_deg_along_direction(
-                ox, oy, math.sin(az_rad), math.cos(az_rad), span_m=float(entry["larg_shed_m"])
-            )
-            axis_tilt = max(-max_tilt, min(max_tilt, axis_tilt))
+            raw_slope = float(terrain_mesh.slope_deg_along_direction(ox, oy, dx_a, dy_a, span_m=total_len))
+            axis_tilt = max(-max_tilt, min(max_tilt, raw_slope))
+        tan_t = math.tan(math.radians(axis_tilt))
+        min_clr_1 = min(
+            (oz + ((-0.5 + k / 4.0) * total_len) * tan_t) - _sample_z_val(terrain_mesh, ox + ((-0.5 + k / 4.0) * total_len) * dx_a, oy + ((-0.5 + k / 4.0) * total_len) * dy_a)
+            for k in range(5)
+        )
+        collision_1 = min_clr_1 < 0.0
+        if avoid_exceeding_slope and (abs(raw_slope) > max_tilt + 1e-6 or collision_1):
+            continue
         entry["origin_m"] = [round(ox, 6), round(oy, 6), round(oz, 6)]
         entry["axis_tilt_deg"] = round(axis_tilt, 3)
+        entry["raw_terrain_slope_deg"] = round(raw_slope, 3)
+        entry["min_clearance_m"] = round(min_clr_1, 4)
+        entry["ground_collision"] = collision_1
+        entry["slope_exceeded"] = abs(raw_slope) > max_tilt + 1e-6 or collision_1
         draped.append(entry)
     return draped
 
@@ -238,11 +385,11 @@ def build_tracker_3d_shading(
     clearance = _finite(ground_clearance_m, "ground_clearance_m", minimum=0.0)
     max_axis_tilt = _finite((terrain_opts or {}).get("max_axis_tilt_deg", 15.0), "max_axis_tilt_deg", minimum=0.0, maximum=45.0)
     parsed_obs = obstacle_profiles(obstacles) if obstacles else []
-    total_objs = len(tables) + len(parsed_obs) + (1 if terrain_mesh is not None else 0)
-    lines = pv_shading_header("Finite 3D N-S tracker polygon shading scene", total_objs, **shading_header_kwargs(cfg))
-
     drape = terrain_mesh is not None and bool((terrain_opts or {}).get("drape_tables", True))
     follow_slope = bool((terrain_opts or {}).get("follow_slope", True))
+    art_seg = int((terrain_opts or {}).get("articulated_segments", 1))
+    max_joint = float((terrain_opts or {}).get("max_joint_angle_deg", 2.0))
+    avoid_slope = bool((terrain_opts or {}).get("avoid_exceeding_slope", False))
     if drape:
         work_tables = drape_tracker_tables_on_terrain(
             tables,
@@ -250,9 +397,16 @@ def build_tracker_3d_shading(
             ground_clearance_m=clearance,
             follow_slope=follow_slope,
             max_axis_tilt_deg=max_axis_tilt,
+            articulated_segments=art_seg,
+            max_joint_angle_deg=max_joint,
+            avoid_exceeding_slope=avoid_slope,
         )
+        if not work_tables:
+            raise ValueError("All tracker tables exceeded max_axis_tilt_deg under avoid_exceeding_slope=True")
     else:
         work_tables = [dict(t) for t in tables]
+    total_objs = len(work_tables) + len(parsed_obs) + (1 if terrain_mesh is not None else 0)
+    lines = pv_shading_header("Finite 3D N-S tracker polygon shading scene", total_objs, **shading_header_kwargs(cfg))
     flags = "        Flags=$02208064" if terrain_mesh is not None else "        Flags=$02200074"
     tracker_summaries: list[dict[str, Any]] = []
 
@@ -328,7 +482,12 @@ def build_tracker_3d_shading(
         lines.extend(emit_pvshd_ground(terrain_mesh, object_index=obj_idx, version=SEED_RECORD_VERSION))
         terrain_summary = {
             "terrain": terrain_mesh.summary(),
-            "tracker_count": len(tables),
+            "tracker_count": len(work_tables),
+            "input_tracker_count": len(tables),
+            "articulated_segments": art_seg,
+            "terrain_following_audit": analyze_tracker_terrain_following(
+                work_tables, terrain_mesh, pitch_m=(terrain_opts or {}).get("pitch_m"), max_axis_tilt_deg=max_axis_tilt,
+            ),
             "trackers": tracker_summaries,
         }
     lines.extend(emit_shading_obstacles(parsed_obs, start_index=obj_idx + 1))
