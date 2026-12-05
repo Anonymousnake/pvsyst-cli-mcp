@@ -309,6 +309,15 @@ def _validate_pan_ond_envelope(
 def _resolve_auto_layout_inputs(store: VariantStore, components, request: dict[str, Any]) -> tuple[dict[str, Any], int, dict[int, int] | None, int | None]:
     """Resolve physical module dimensions, modules_per_string, and optional fixed source totals."""
     auto_cfg = request["auto_layout"]
+    if auto_cfg.get("auto_optimize_azimuth") and (
+        request.get("source_project") is not None
+        or request.get("source_variant") is not None
+        or request.get("orientations") is not None
+    ):
+        raise ValueError(
+            "auto_layout.auto_optimize_azimuth=True cannot be combined with source_project/source_variant or explicit orientations; "
+            "omit them for zero-template synthesis so the optimized azimuth governs both 3D geometry and electrical orientation"
+        )
     explicit_geom = caller_geometry(request.get("module_geometry"))
     source_proj = request.get("source_project")
     source_var = request.get("source_variant")

@@ -402,6 +402,10 @@ def usable_rects_for_parcel(
         return [(x0, y0, x1, y1)] if (x1 - x0) >= 0.5 and (y1 - y0) >= 0.5 else []
 
     excl_pts = [[(float(q[0]), float(q[1])) for q in ex] for ex in (exclusions or ())]
+    from pvsyst_auto.scene._roof_rust import usable_rects_for_parcel_fast
+    fast_rects = usable_rects_for_parcel_fast(pts, setback_m=setback_m, excl_pts=excl_pts, is_rect=is_rect)
+    if fast_rects is not None:
+        return fast_rects
     raw_xs = {p[0] for p in pts} | {p[0] + setback_m for p in pts} | {p[0] - setback_m for p in pts}
     raw_ys = {p[1] for p in pts} | {p[1] + setback_m for p in pts} | {p[1] - setback_m for p in pts}
     for ex in excl_pts:
@@ -493,7 +497,7 @@ def usable_rects_for_parcel(
 
     # Keep non-dominated (non-nested) clear rectangles across aspect ratios without truncating feasible wings
     verified: list[tuple[float, float, float, float]] = []
-    for rect, _ in sorted(candidates.items(), key=lambda kv: -kv[1]):
+    for rect, _ in sorted(candidates.items(), key=lambda kv: (-kv[1], kv[0])):
         rx0, ry0, rx1, ry1 = rect
         if any(vx0 <= rx0 + 1e-6 and vy0 <= ry0 + 1e-6 and vx1 >= rx1 - 1e-6 and vy1 >= ry1 - 1e-6 for vx0, vy0, vx1, vy1 in verified):
             continue

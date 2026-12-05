@@ -196,6 +196,8 @@ class RoofAutoLayoutSpec(_StrictModel):
     max_table_columns: Annotated[StrictInt, Field(ge=1, le=200)] | None = None
     target_dc_kw: Annotated[StrictNum, Field(gt=0.0)] | None = None
     latitude_deg: Annotated[StrictNum, Field(ge=-85.0, le=85.0)] | None = None
+    auto_optimize_azimuth: StrictBool = False
+    offset_search_steps: Annotated[StrictInt, Field(ge=1, le=6)] = 3
 class HouseTaskRequest(_StrictModel):
     """3D house task specification: authored house mesh, PV layout (or auto_layout), optional source variant, and run options."""
     source_project: StrictStr | None = None

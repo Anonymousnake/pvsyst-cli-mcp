@@ -660,6 +660,17 @@ def _print_report(results: dict[str, Any], baseline: dict[str, Any] | None = Non
     ]:
         print(f"  {k:28s}: {_fmt('scene_bvh_mppt', k, u)}")
 
+    print("[8] Complex Roof Packing, Azimuth Opt & Streaming DXF/SHD (v0.27.0)")
+    for k, u in [
+        ("roof_opt_complex_ms", " ms"),
+        ("roof_opt_candidates", ""),
+        ("roof_opt_modules", ""),
+        ("dxf_export_2000_tables_ms", " ms"),
+        ("shd_export_2000_tables_ms", " ms"),
+        ("roof_pack_backend", ""),
+    ]:
+        print(f"  {k:28s}: {_fmt('roof_pack_dxf', k, u)}")
+
 
 def _bench_v026_scene_bvh_mppt() -> dict[str, Any]:
     from pvsyst_auto.workflows._shade_mppt import plan_shade_aware_mppt_grouping
@@ -682,6 +693,60 @@ def _bench_v026_scene_bvh_mppt() -> dict[str, Any]:
         "scene_bvh_per_table_ms": round(dt_ms / len(tables), 3),
         "scene_bvh_var_red_pct": plan["variance_reduction_pct"],
         "scene_bvh_backend": plan["backend"],
+    }
+
+
+def _bench_v027_roof_pack_dxf_shd(tmp_dir: Path) -> dict[str, Any]:
+    from pvsyst_auto.scene.dxf_export import export_pv_layout_dxf
+    from pvsyst_auto.scene.reader import build_ground_3d_shading
+    from pvsyst_auto.scene.roof_layout import plan_roof_auto_layout
+
+    base = [(0.0, 0.0), (140.0, 0.0), (140.0, 55.0), (70.0, 55.0), (70.0, 110.0), (0.0, 110.0)]
+    r_rad = math.radians(27.0)
+    ca, sa = math.cos(r_rad), math.sin(r_rad)
+    rot_poly = [[x * ca - y * sa, x * sa + y * ca] for x, y in base]
+    excls = [
+        [[(15.0 + 14.0 * k) * ca - 15.0 * sa, (15.0 + 14.0 * k) * sa + 15.0 * ca],
+         [(21.0 + 14.0 * k) * ca - 15.0 * sa, (21.0 + 14.0 * k) * sa + 15.0 * ca],
+         [(21.0 + 14.0 * k) * ca - 21.0 * sa, (21.0 + 14.0 * k) * sa + 21.0 * ca],
+         [(15.0 + 14.0 * k) * ca - 21.0 * sa, (15.0 + 14.0 * k) * sa + 21.0 * ca]]
+        for k in range(6)
+    ]
+    t0 = time.perf_counter()
+    res = plan_roof_auto_layout(
+        workspace=tmp_dir,
+        auto_layout={
+            "mode": "roof_flat_tilted", "orientation": "portrait", "tilt_deg": 15.0, "pitch_m": 3.5,
+            "auto_optimize_azimuth": True, "offset_search_steps": 3,
+            "roof": {"roof_polygon": rot_poly, "exclusion_zones": excls, "eave_height_m": 9.0, "setback_m": 1.0},
+        },
+        module_geometry={"width_m": 1.134, "length_m": 2.278, "nom_power": 580.0},
+        modules_per_string=16,
+    )
+    t1 = time.perf_counter()
+
+    tables_2k = [
+        {
+            "name": f"T_{i:04d}", "origin_m": [float((i % 50) * 14.0), float((i // 50) * 8.0), 0.8],
+            "long_shed_m": 12.0, "larg_shed_m": 4.6, "tilt_deg": 20.0, "azimuth_deg": 0.0,
+            "module_rows": 2, "module_columns": 10,
+        }
+        for i in range(2000)
+    ]
+    (tmp_dir / "Results").mkdir(exist_ok=True)
+    t2 = time.perf_counter()
+    export_pv_layout_dxf(workspace=tmp_dir, output_name="bench_2k.dxf", tables=tables_2k, overwrite=True)
+    t3 = time.perf_counter()
+    build_ground_3d_shading(tables_2k, module_name="Generic_580W.PAN", module_width_m=1.134, module_length_m=2.278)
+    t4 = time.perf_counter()
+    az_opt = res["summary"].get("azimuth_optimization") or {}
+    return {
+        "roof_opt_complex_ms": round((t1 - t0) * 1000.0, 2),
+        "roof_opt_candidates": int(az_opt.get("evaluated_candidates", 0)),
+        "roof_opt_modules": int(res["summary"]["total_modules"]),
+        "dxf_export_2000_tables_ms": round((t3 - t2) * 1000.0, 2),
+        "shd_export_2000_tables_ms": round((t4 - t3) * 1000.0, 2),
+        "roof_pack_backend": str(az_opt.get("backend", "unknown")),
     }
 
 
@@ -714,6 +779,7 @@ def main() -> int:
             "parser_lm": _bench_parser_and_lm(tmp_dir),
             "bvh_multi_bess": _bench_bvh_and_multi_bess(csv_8760),
             "scene_bvh_mppt": _bench_v026_scene_bvh_mppt(),
+            "roof_pack_dxf": _bench_v027_roof_pack_dxf_shd(tmp_dir),
         }
 
     _print_report(results, baseline)

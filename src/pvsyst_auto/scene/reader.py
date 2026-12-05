@@ -644,37 +644,56 @@ def build_ground_3d_shading(
     total_objs = len(tables) + len(parsed_obstacles) + (1 if terrain_mesh is not None else 0)
     lines = pv_shading_header("Finite 3D ground polygon shading scene", total_objs, **shading_header_kwargs(cfg))
     obj_idx = 0
+    shd_tuples: list[tuple[Any, ...]] = []
     for tbl in tables:
-        obj_idx += 1
         ox, oy, oz = tbl["origin_m"]
         tbl_mod_orient = str(tbl.get("module_orient") or module_orient)
         raw_oid = tbl.get("orientation_id")
         tbl_orient_id = orientation_id if raw_oid is None else raw_oid
         if type(tbl_orient_id) is not int or tbl_orient_id < 1:
             raise ValueError("Table orientation_id must be a positive integer")
-        part_lines: list[str] = []
+        dx_mod_opt: float | None = None
+        dy_mod_opt: float | None = None
         if cfg["mode"] == "partition":
-            dx_mod, dy_mod, _, _ = compute_table_partition_dims(
+            dx_mod_opt, dy_mod_opt, _, _ = compute_table_partition_dims(
                 long_shed_m=float(tbl["long_shed_m"]), larg_shed_m=float(tbl["larg_shed_m"]),
                 module_rows=int(tbl["module_rows"]), module_columns=int(tbl["module_columns"]),
                 module_orient=tbl_mod_orient, is_tracker=False, electrical_shading=cfg,
                 series_modules=tbl.get("series_modules", series_modules), is_half_cut=is_half_cut,
             )
-            part_lines = [f"      DXModule={dx_mod:.3f}", f"      DYModule={dy_mod:.3f}"]
-        lines.extend([
-            f"      PVObject_{obj_idx}=pvShdArrayTable", f"        Comment={tbl['name']}",
-            f"        Version={version}", "        Flags=$02200074", f"        NoObjCreated={obj_idx}",
-            "        NPElemRes=1", "        ColorTechn=$00FF0000", "        ColorSurf=$00FF9999",
-            "        ColorBord=$00505050", f"        DOrigine={ox:.6f},{oy:.6f},{oz:.6f}",
-            f"        DInclin={tbl['tilt_deg']:.6f}", f"        BaseSlope={tbl.get('base_slope_deg', 0.0):.6f}",
-            f"        DAzimut={tbl['azimuth_deg']:.6f}", "        Source=osPVCollada", "      NElemChamps=1",
-            f"      NoOrient={tbl_orient_id}", f"      PanneauPVName={module_name};{module_width_m:.3f};{module_length_m:.3f}",
-            f"      ModSpacingX={spacing_x_m:.3f}", f"      ModSpacingY={spacing_y_m:.3f}",
-            f"      NModInHeight={tbl['module_rows']}", f"      NModInWidth={tbl['module_columns']}",
-            f"      ModuleOrient={tbl_mod_orient}", *part_lines, f"        LongShed={tbl['long_shed_m']:.6f}",
-            f"        LargShed={tbl['larg_shed_m']:.6f}", "        Cadre=0.000,0.000,0.000,0.000,",
-            "      TypeOrigine=2", "      End of PVObject pvShdArrayTable",
-        ])
+        part_dims = (float(dx_mod_opt), float(dy_mod_opt)) if dx_mod_opt is not None and dy_mod_opt is not None else None
+        shd_tuples.append((
+            str(tbl["name"]), (float(ox), float(oy), float(oz)),
+            (float(tbl["tilt_deg"]), float(tbl.get("base_slope_deg", 0.0)), float(tbl["azimuth_deg"])),
+            (int(tbl_orient_id), int(tbl["module_rows"]), int(tbl["module_columns"])),
+            tbl_mod_orient, (float(tbl["long_shed_m"]), float(tbl["larg_shed_m"])), part_dims,
+        ))
+    from pvsyst_auto.scene._roof_rust import serialize_shd_tables_fast
+    fast_shd = serialize_shd_tables_fast(
+        shd_tuples, module_name=module_name, module_width_m=module_width_m, module_length_m=module_length_m,
+        spacing_x_m=spacing_x_m, spacing_y_m=spacing_y_m, start_obj_idx=1, version=version,
+    )
+    if fast_shd is not None:
+        lines.extend(fast_shd)
+        obj_idx = len(tables)
+    else:
+        for name, (ox, oy, oz), (tilt, bslope, azim), (tbl_orient_id, mrows, mcols), tbl_mod_orient, (lshed, wshed), pdims in shd_tuples:
+            obj_idx += 1
+            part_lines = [f"      DXModule={pdims[0]:.3f}", f"      DYModule={pdims[1]:.3f}"] if pdims is not None else []
+            lines.extend([
+                f"      PVObject_{obj_idx}=pvShdArrayTable", f"        Comment={name}",
+                f"        Version={version}", "        Flags=$02200074", f"        NoObjCreated={obj_idx}",
+                "        NPElemRes=1", "        ColorTechn=$00FF0000", "        ColorSurf=$00FF9999",
+                "        ColorBord=$00505050", f"        DOrigine={ox:.6f},{oy:.6f},{oz:.6f}",
+                f"        DInclin={tilt:.6f}", f"        BaseSlope={bslope:.6f}",
+                f"        DAzimut={azim:.6f}", "        Source=osPVCollada", "      NElemChamps=1",
+                f"      NoOrient={tbl_orient_id}", f"      PanneauPVName={module_name};{module_width_m:.3f};{module_length_m:.3f}",
+                f"      ModSpacingX={spacing_x_m:.3f}", f"      ModSpacingY={spacing_y_m:.3f}",
+                f"      NModInHeight={mrows}", f"      NModInWidth={mcols}",
+                f"      ModuleOrient={tbl_mod_orient}", *part_lines, f"        LongShed={lshed:.6f}",
+                f"        LargShed={wshed:.6f}", "        Cadre=0.000,0.000,0.000,0.000,",
+                "      TypeOrigine=2", "      End of PVObject pvShdArrayTable",
+            ])
     if terrain_mesh is not None:
         from pvsyst_auto.scene.terrain import emit_pvshd_ground
         obj_idx += 1

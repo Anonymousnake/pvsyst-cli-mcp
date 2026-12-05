@@ -101,11 +101,22 @@ def _pack_roof_grid(
     merge_rows: bool,
     max_table_columns: int | None,
     max_tables: int,
+    u_offset: float = 0.0,
+    v_offset: float = 0.0,
 ) -> list[dict[str, Any]]:
+    from pvsyst_auto.scene._roof_rust import pack_roof_grid_fast
+
+    fast_res = pack_roof_grid_fast(
+        poly_2d, cutouts=cutouts, setback_m=setback_m, cell_w=cell_w, cell_along=cell_along,
+        column_spacing_m=column_spacing_m, row_pitch_m=row_pitch_m, merge_rows=merge_rows,
+        max_table_columns=max_table_columns, max_tables=max_tables, u_offset=u_offset, v_offset=v_offset,
+    )
+    if fast_res is not None:
+        return fast_res[0]
     us = [p[0] for p in poly_2d]
     vs = [p[1] for p in poly_2d]
-    u_min, u_max = min(us) + setback_m, max(us) - setback_m
-    v_min, v_max = min(vs) + setback_m, max(vs) - setback_m
+    u_min, u_max = min(us) + setback_m + u_offset, max(us) - setback_m
+    v_min, v_max = min(vs) + setback_m + v_offset, max(vs) - setback_m
     if u_max - u_min < cell_w - _EPS or v_max - v_min < cell_along - _EPS:
         return []
 
@@ -397,6 +408,9 @@ def plan_roof_auto_layout(
     parapets: list[dict[str, Any]] = []
     col_step_u = cell_w + col_sp
     eff_pitch_m = 0.0
+    az_opt_summary: dict[str, Any] | None = None
+    auto_opt_az = bool(auto_layout.get("auto_optimize_azimuth", False))
+    opt_steps = int(auto_layout.get("offset_search_steps", 3))
 
     if mode == "roof_flush":
         cos_plan = math.cos(math.radians(roof_tilt)) if (mesh_ctx is None and roof_tilt > 1e-3) else 1.0
@@ -464,6 +478,18 @@ def plan_roof_auto_layout(
             row_pitch = round(down_m + max(0.3, drop_m / math.tan(math.radians(sol_alt))), 3)
         eff_pitch_m = row_pitch
 
+        if auto_opt_az:
+            from pvsyst_auto.scene._roof_rust import optimize_roof_packing
+            opt = optimize_roof_packing(
+                poly_world, cutouts_world=all_cutouts, roof_azim=roof_azim, setback_m=pack_setback_m,
+                cell_w=cell_w, cell_along=down_m, column_spacing_m=col_sp, row_pitch_m=row_pitch,
+                merge_rows=False, max_table_columns=max_table_cols, max_tables=max_tables,
+                pack_fn_py=_pack_roof_grid, azimuth_offset_deg=0.0, offset_steps=opt_steps, symmetric_180=False,
+            )
+            arr_azim = float(opt["best_azimuth_deg"])
+            raw_blocks = opt["blocks"]
+            az_opt_summary = {k: opt[k] for k in ("best_azimuth_deg", "best_u_offset_m", "best_v_offset_m", "best_total_modules", "evaluated_candidates", "backend")}
+
         rot_delta = arr_azim - roof_azim
         def _to_arr_pt(pt: tuple[float, float]) -> tuple[float, float]:
             if abs(rot_delta) <= 1e-6:
@@ -473,10 +499,11 @@ def plan_roof_auto_layout(
 
         poly_arr = ensure_ccw([_to_arr_pt(p) for p in poly_world])
         cutouts_arr = [[_to_arr_pt(p) for p in poly] for poly in all_cutouts]
-        raw_blocks = _pack_roof_grid(
-            poly_arr, cutouts=cutouts_arr, setback_m=pack_setback_m, cell_w=cell_w, cell_along=down_m,
-            column_spacing_m=col_sp, row_pitch_m=row_pitch, merge_rows=False, max_table_columns=max_table_cols, max_tables=max_tables,
-        )
+        if not auto_opt_az:
+            raw_blocks = _pack_roof_grid(
+                poly_arr, cutouts=cutouts_arr, setback_m=pack_setback_m, cell_w=cell_w, cell_along=down_m,
+                column_spacing_m=col_sp, row_pitch_m=row_pitch, merge_rows=False, max_table_columns=max_table_cols, max_tables=max_tables,
+            )
         trimmed = _target_modules_for_blocks(
             raw_blocks, n_mod_serie=n_mod_serie,
             exact_total=(exact_modules_by_orient.get(1) if exact_modules_by_orient else None),
@@ -531,6 +558,21 @@ def plan_roof_auto_layout(
             pair_pitch = max(pair_depth + 0.45, round((2.0 * cell_along) / gcr_val, 3))
         eff_pitch_m = pair_pitch
 
+        if max_tables < 2:
+            raise ValueError("roof_flat_dome requires max_tables >= 2 (one East-West pair = 2 tables)")
+        half_tables = max_tables // 2
+        if auto_opt_az:
+            from pvsyst_auto.scene._roof_rust import optimize_roof_packing
+            opt = optimize_roof_packing(
+                poly_world, cutouts_world=all_cutouts, roof_azim=roof_azim, setback_m=pack_setback_m,
+                cell_w=cell_w, cell_along=pair_depth, column_spacing_m=col_sp, row_pitch_m=pair_pitch,
+                merge_rows=False, max_table_columns=max_table_cols, max_tables=half_tables,
+                pack_fn_py=_pack_roof_grid, azimuth_offset_deg=-90.0, offset_steps=opt_steps, symmetric_180=True,
+            )
+            anchor_azim = float(opt["best_azimuth_deg"])
+            pair_blocks = opt["blocks"]
+            az_opt_summary = {k: opt[k] for k in ("best_azimuth_deg", "best_u_offset_m", "best_v_offset_m", "best_total_modules", "evaluated_candidates", "backend")}
+
         east_az = ((anchor_azim - 90.0 + 180.0) % 360.0) - 180.0
         west_az = ((anchor_azim + 90.0 + 180.0) % 360.0) - 180.0
         rot_delta = east_az - roof_azim
@@ -540,15 +582,13 @@ def plan_roof_auto_layout(
             rx, ry = rotate_xy(pt[0] - cx, pt[1] - cy, rot_delta)
             return (cx + rx, cy + ry)
 
-        if max_tables < 2:
-            raise ValueError("roof_flat_dome requires max_tables >= 2 (one East-West pair = 2 tables)")
         poly_house = ensure_ccw([_to_dome_pt(p) for p in poly_world])
         cutouts_dome = [[_to_dome_pt(p) for p in poly] for poly in all_cutouts]
-        half_tables = max_tables // 2
-        pair_blocks = _pack_roof_grid(
-            poly_house, cutouts=cutouts_dome, setback_m=pack_setback_m, cell_w=cell_w, cell_along=pair_depth,
-            column_spacing_m=col_sp, row_pitch_m=pair_pitch, merge_rows=False, max_table_columns=max_table_cols, max_tables=half_tables,
-        )
+        if not auto_opt_az:
+            pair_blocks = _pack_roof_grid(
+                poly_house, cutouts=cutouts_dome, setback_m=pack_setback_m, cell_w=cell_w, cell_along=pair_depth,
+                column_spacing_m=col_sp, row_pitch_m=pair_pitch, merge_rows=False, max_table_columns=max_table_cols, max_tables=half_tables,
+            )
         exact_e = exact_modules_by_orient.get(1) if exact_modules_by_orient else None
         exact_w = exact_modules_by_orient.get(2) if exact_modules_by_orient else None
         if exact_e is not None and exact_w is not None and exact_e != exact_w:
@@ -630,6 +670,8 @@ def plan_roof_auto_layout(
         "pitch_m": round(float(eff_pitch_m), 3),
         "gcr": round(coll_area / roof_area, 4) if roof_area > 0 else 0.0, "shading_mode": resolved_shading,
     }
+    if az_opt_summary is not None:
+        summary["azimuth_optimization"] = az_opt_summary
     return {
         "house": house_out,
         "layout": {"tables": placed_tables},

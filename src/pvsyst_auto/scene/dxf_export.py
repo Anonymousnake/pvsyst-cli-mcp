@@ -45,6 +45,7 @@ class DxfWriter:
     def __init__(self, layers: tuple[tuple[str, int, str], ...] = _STANDARD_LAYERS) -> None:
         self._layers = layers
         self._entities: list[str] = []
+        self._queue: list[tuple[int, str, list[tuple[float, float, float]], float, int, str]] = []
         self._handle = 0x100
         self._min_x = math.inf
         self._min_y = math.inf
@@ -75,10 +76,75 @@ class DxfWriter:
     def _emit(self, pairs: list[tuple[int, Any]]) -> None:
         for code, val in pairs:
             if isinstance(val, float):
-                s_val = f"{val:.6f}".rstrip("0").rstrip(".") or "0"
+                v = 0.0 if abs(val) < 5e-7 else val
+                s_val = f"{v:.6f}".rstrip("0").rstrip(".") or "0"
             else:
                 s_val = str(val)
             self._entities.append(f"{code}\n{s_val}\n")
+
+    def _flush_queue(self) -> None:
+        if not self._queue:
+            return
+        from pvsyst_auto.scene._roof_rust import serialize_dxf_entities_fast
+        fast = serialize_dxf_entities_fast(self._queue, self._handle)
+        if fast is not None:
+            ent_str, next_h, *_ = fast
+            self._entities.append(ent_str)
+            self._handle = next_h
+            self._queue.clear()
+            return
+        for kind, layer, pts, scalar, flag, text in self._queue:
+            if kind == 0:
+                closed = bool(flag)
+                pairs: list[tuple[int, Any]] = [
+                    (0, "LWPOLYLINE"), (5, self._next_handle()), (330, _MODEL_SPACE_OWNER),
+                    (100, "AcDbEntity"), (8, layer), (100, "AcDbPolyline"),
+                    (90, len(pts)), (70, 1 if closed else 0),
+                ]
+                if abs(scalar) > 1e-9:
+                    pairs.append((38, float(scalar)))
+                for x, y, _ in pts:
+                    pairs.extend([(10, float(x)), (20, float(y))])
+                self._emit(pairs)
+            elif kind == 1:
+                p0, p1 = pts[0], pts[1]
+                self._emit([
+                    (0, "LINE"), (5, self._next_handle()), (330, _MODEL_SPACE_OWNER),
+                    (100, "AcDbEntity"), (8, layer), (100, "AcDbLine"),
+                    (10, float(p0[0])), (20, float(p0[1])), (30, float(p0[2])),
+                    (11, float(p1[0])), (21, float(p1[1])), (31, float(p1[2])),
+                ])
+            elif kind == 2:
+                x, y, z = pts[0]
+                self._emit([
+                    (0, "POINT"), (5, self._next_handle()), (330, _MODEL_SPACE_OWNER),
+                    (100, "AcDbEntity"), (8, layer), (100, "AcDbPoint"),
+                    (10, float(x)), (20, float(y)), (30, float(z)),
+                ])
+            elif kind == 3:
+                cx, cy, cz = pts[0]
+                self._emit([
+                    (0, "CIRCLE"), (5, self._next_handle()), (330, _MODEL_SPACE_OWNER),
+                    (100, "AcDbEntity"), (8, layer), (100, "AcDbCircle"),
+                    (10, float(cx)), (20, float(cy)), (30, float(cz)), (40, float(scalar)),
+                ])
+            elif kind == 4:
+                pairs = [
+                    (0, "3DFACE"), (5, self._next_handle()), (330, _MODEL_SPACE_OWNER),
+                    (100, "AcDbEntity"), (8, layer), (100, "AcDbFace"),
+                ]
+                for idx, (x, y, z) in enumerate(pts):
+                    pairs.extend([(10 + idx, float(x)), (20 + idx, float(y)), (30 + idx, float(z))])
+                self._emit(pairs)
+            elif kind == 5:
+                x, y, z = pts[0]
+                self._emit([
+                    (0, "TEXT"), (5, self._next_handle()), (330, _MODEL_SPACE_OWNER),
+                    (100, "AcDbEntity"), (8, layer), (100, "AcDbText"),
+                    (10, float(x)), (20, float(y)), (30, float(z)),
+                    (40, max(0.1, float(scalar))), (1, text), (7, "STANDARD"),
+                ])
+        self._queue.clear()
 
     def add_lwpolyline(
         self,
@@ -95,33 +161,20 @@ class DxfWriter:
             clean = clean[:-1]
         if len(clean) < 2:
             return
-        pairs: list[tuple[int, Any]] = [
-            (0, "LWPOLYLINE"),
-            (5, self._next_handle()),
-            (330, _MODEL_SPACE_OWNER),
-            (100, "AcDbEntity"),
-            (8, layer),
-            (100, "AcDbPolyline"),
-            (90, len(clean)),
-            (70, 1 if closed else 0),
-        ]
-        if abs(elevation) > 1e-9:
-            pairs.append((38, float(elevation)))
+        elev = float(elevation)
+        pts3 = []
         for x, y in clean:
-            self._track(x, y, elevation)
-            pairs.append((10, float(x)))
-            pairs.append((20, float(y)))
-        self._emit(pairs)
+            fx, fy = float(x), float(y)
+            self._track(fx, fy, elev)
+            pts3.append((fx, fy, elev))
+        self._queue.append((0, layer, pts3, elev, 1 if closed else 0, ""))
 
     def add_line(self, layer: str, p0: tuple[float, float, float], p1: tuple[float, float, float]) -> None:
-        self._track(*p0)
-        self._track(*p1)
-        self._emit([
-            (0, "LINE"), (5, self._next_handle()), (330, _MODEL_SPACE_OWNER),
-            (100, "AcDbEntity"), (8, layer), (100, "AcDbLine"),
-            (10, float(p0[0])), (20, float(p0[1])), (30, float(p0[2])),
-            (11, float(p1[0])), (21, float(p1[1])), (31, float(p1[2])),
-        ])
+        a = (float(p0[0]), float(p0[1]), float(p0[2]))
+        b = (float(p1[0]), float(p1[1]), float(p1[2]))
+        self._track(*a)
+        self._track(*b)
+        self._queue.append((1, layer, [a, b], 0.0, 0, ""))
 
     def add_polyline_3d(self, layer: str, pts: list[tuple[float, float, float]]) -> None:
         if len(pts) < 2:
@@ -130,49 +183,33 @@ class DxfWriter:
             self.add_line(layer, a, b)
 
     def add_point(self, layer: str, x: float, y: float, z: float = 0.0) -> None:
-        self._track(x, y, z)
-        self._emit([
-            (0, "POINT"), (5, self._next_handle()), (330, _MODEL_SPACE_OWNER),
-            (100, "AcDbEntity"), (8, layer), (100, "AcDbPoint"),
-            (10, float(x)), (20, float(y)), (30, float(z)),
-        ])
+        p = (float(x), float(y), float(z))
+        self._track(*p)
+        self._queue.append((2, layer, [p], 0.0, 0, ""))
 
     def add_circle(self, layer: str, cx: float, cy: float, radius: float, cz: float = 0.0) -> None:
-        self._track(cx - radius, cy - radius, cz)
-        self._track(cx + radius, cy + radius, cz)
-        self._emit([
-            (0, "CIRCLE"), (5, self._next_handle()), (330, _MODEL_SPACE_OWNER),
-            (100, "AcDbEntity"), (8, layer), (100, "AcDbCircle"),
-            (10, float(cx)), (20, float(cy)), (30, float(cz)), (40, float(radius)),
-        ])
+        fx, fy, fz, fr = float(cx), float(cy), float(cz), float(radius)
+        self._track(fx - fr, fy - fr, fz)
+        self._track(fx + fr, fy + fr, fz)
+        self._queue.append((3, layer, [(fx, fy, fz)], fr, 0, ""))
 
     def add_3dface(self, layer: str, corners: list[tuple[float, float, float]]) -> None:
         if len(corners) < 3:
             return
-        c4 = list(corners[:4])
+        c4 = [(float(pt[0]), float(pt[1]), float(pt[2])) for pt in corners[:4]]
         while len(c4) < 4:
             c4.append(c4[-1])
         for pt in c4:
             self._track(*pt)
-        pairs: list[tuple[int, Any]] = [
-            (0, "3DFACE"), (5, self._next_handle()), (330, _MODEL_SPACE_OWNER),
-            (100, "AcDbEntity"), (8, layer), (100, "AcDbFace"),
-        ]
-        for idx, (x, y, z) in enumerate(c4):
-            pairs.extend([(10 + idx, float(x)), (20 + idx, float(y)), (30 + idx, float(z))])
-        self._emit(pairs)
+        self._queue.append((4, layer, c4, 0.0, 0, ""))
 
     def add_text(self, layer: str, text: str, x: float, y: float, height: float = 1.2, z: float = 0.0) -> None:
         clean = _clean_dxf_text(text)
         if not clean:
             return
-        self._track(x, y, z)
-        self._emit([
-            (0, "TEXT"), (5, self._next_handle()), (330, _MODEL_SPACE_OWNER),
-            (100, "AcDbEntity"), (8, layer), (100, "AcDbText"),
-            (10, float(x)), (20, float(y)), (30, float(z)),
-            (40, max(0.1, float(height))), (1, clean), (7, "STANDARD"),
-        ])
+        p = (float(x), float(y), float(z))
+        self._track(*p)
+        self._queue.append((5, layer, [p], max(0.1, float(height)), 0, clean))
 
     def bounds(self) -> tuple[float, float, float, float]:
         if not math.isfinite(self._min_x):
@@ -180,6 +217,7 @@ class DxfWriter:
         return (self._min_x, self._min_y, self._max_x, self._max_y)
 
     def to_string(self) -> str:
+        self._flush_queue()
         min_x = 0.0 if not math.isfinite(self._min_x) else self._min_x
         min_y = 0.0 if not math.isfinite(self._min_y) else self._min_y
         min_z = 0.0 if not math.isfinite(self._min_z) else self._min_z

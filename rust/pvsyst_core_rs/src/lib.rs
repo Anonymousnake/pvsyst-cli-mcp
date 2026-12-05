@@ -8,6 +8,7 @@ mod layout3d;
 mod multi_bess;
 mod parser;
 mod physics_lm;
+mod roof_pack;
 mod spot_dp;
 mod terrain;
 
@@ -45,6 +46,11 @@ fn _core_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(bvh_shadow::cluster_shade_aware_mppt_rs, m)?)?;
     m.add_function(wrap_pyfunction!(multi_bess::dispatch_multi_constraint_bess_rs, m)?)?;
     m.add_function(wrap_pyfunction!(multi_bess::sweep_multi_constraint_bess_batch_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(roof_pack::pack_roof_grid_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(roof_pack::optimize_roof_packing_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(roof_pack::usable_rects_for_parcel_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(roof_pack::serialize_dxf_entities_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(roof_pack::serialize_shd_tables_rs, m)?)?;
     m.add_class::<terrain::TerrainGridIndex>()?;
     Ok(())
 }
