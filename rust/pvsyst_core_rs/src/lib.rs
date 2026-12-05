@@ -9,8 +9,10 @@ mod multi_bess;
 mod parser;
 mod physics_lm;
 mod roof_pack;
+mod sizing_excel;
 mod spot_dp;
 mod terrain;
+mod weather_opt;
 
 use pyo3::prelude::*;
 
@@ -51,6 +53,13 @@ fn _core_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(roof_pack::usable_rects_for_parcel_rs, m)?)?;
     m.add_function(wrap_pyfunction!(roof_pack::serialize_dxf_entities_rs, m)?)?;
     m.add_function(wrap_pyfunction!(roof_pack::serialize_shd_tables_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(weather_opt::extract_dem_horizon_360_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(weather_opt::erbs_decompose_weather_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(weather_opt::select_maximin_anchors_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(weather_opt::fit_rbf_and_rank_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(sizing_excel::find_best_ond_config_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(sizing_excel::search_catalog_inverter_sizing_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(sizing_excel::build_xlsx_sheet_xml_rs, m)?)?;
     m.add_class::<terrain::TerrainGridIndex>()?;
     Ok(())
 }

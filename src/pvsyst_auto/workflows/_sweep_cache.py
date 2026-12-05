@@ -180,17 +180,33 @@ def select_surrogate_anchor_indices(scenarios: list[dict[str, Any]], *, n_anchor
         step = max(1, n // max(1, n_anchors))
         return sorted(set([0, n - 1, *range(0, n, step)]))[:n_anchors]
 
+    from pvsyst_auto._accel import get_rust_core
+    rs = get_rust_core()
+    if rs is not None and hasattr(rs, "select_maximin_anchors_rs"):
+        return [int(i) for i in rs.select_maximin_anchors_rs(mat, int(n_anchors))]
+
     # Start with point closest to centroid (center anchor) + farthest corner
     dim = len(mat[0])
     centroid = [sum(r[d] for r in mat) / n for d in range(dim)]
-    first = min(range(n), key=lambda i: sum((mat[i][d] - centroid[d]) ** 2 for d in range(dim)))
+    first, best_c_d2 = 0, math.inf
+    for i in range(n):
+        d2 = sum((mat[i][d] - centroid[d]) ** 2 for d in range(dim))
+        if d2 < best_c_d2 - 1e-12:
+            best_c_d2, first = d2, i
     chosen = [first]
     chosen_set = {first}
+    min_d2 = [math.inf] * n
     while len(chosen) < n_anchors:
-        best_i = max(
-            (i for i in range(n) if i not in chosen_set),
-            key=lambda i: min(sum((mat[i][d] - mat[j][d]) ** 2 for d in range(dim)) for j in chosen),
-        )
+        last = chosen[-1]
+        best_i, best_d = 0, -1.0
+        for i in range(n):
+            if i in chosen_set:
+                continue
+            d2 = sum((mat[i][d] - mat[last][d]) ** 2 for d in range(dim))
+            if d2 < min_d2[i]:
+                min_d2[i] = d2
+            if min_d2[i] > best_d + 1e-12:
+                best_d, best_i = min_d2[i], i
         chosen.append(best_i)
         chosen_set.add(best_i)
     return sorted(chosen)
@@ -230,6 +246,11 @@ def fit_and_rank_surrogate(
     _, mat = _numeric_feature_matrix(scenarios)
     obs_idx = sorted(observed_values)
     y_obs = [float(observed_values[i]) for i in obs_idx]
+    from pvsyst_auto._accel import get_rust_core
+    rs = get_rust_core()
+    if rs is not None and hasattr(rs, "fit_rbf_and_rank_rs") and mat and mat[0]:
+        raw_r = rs.fit_rbf_and_rank_rs(mat, obs_idx, y_obs, bool(descending), float(length_scale), float(ridge))
+        return [{"scenario_index": int(i), "predicted_score": float(s), "observed": bool(o)} for i, s, o in raw_r]
     mean_y = sum(y_obs) / len(y_obs)
     k = len(obs_idx)
     if k == 1 or not mat or not mat[0]:

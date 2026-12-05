@@ -23,7 +23,10 @@ MAX_RESPONSE_BYTES = 1 * 1024 * 1024
 MAX_ERROR_BODY_BYTES = 16 * 1024
 HORIZON_MIN_POINTS = 4
 HORIZON_MAX_POINTS = 100
-_HORIZON_SPEC_KEYS = frozenset(("mode", "points", "profile_name", "latitude", "longitude", "timeout_seconds", "on_error"))
+_HORIZON_SPEC_KEYS = frozenset((
+    "mode", "points", "profile_name", "latitude", "longitude", "timeout_seconds", "on_error",
+    "terrain_points", "n_sectors", "max_radius_m", "earth_curvature", "pvsyst_frame",
+))
 
 
 class HorizonFetchError(RuntimeError):
@@ -436,16 +439,16 @@ def normalize_horizon_spec(raw: Any) -> dict[str, Any]:
     if extra := sorted(set(raw) - _HORIZON_SPEC_KEYS):
         raise ValueError(f"Unknown horizon field(s): {', '.join(extra)}")
     mode = raw.get("mode", "points")
-    if mode not in ("none", "points", "pvgis"):
-        raise ValueError("horizon.mode must be 'none', 'points', or 'pvgis'")
+    if mode not in ("none", "points", "pvgis", "dem_local", "auto"):
+        raise ValueError("horizon.mode must be 'none', 'points', 'pvgis', 'dem_local', or 'auto'")
     if mode == "none":
         if set(raw) - {"mode"}:
             raise ValueError("horizon.mode='none' accepts no additional fields")
         return {"mode": "none", "source": "none", "profile_name": None, "points": []}
     if mode == "points":
-        for bad in ("latitude", "longitude", "timeout_seconds", "on_error"):
+        for bad in ("latitude", "longitude", "timeout_seconds", "on_error", "terrain_points", "n_sectors", "max_radius_m"):
             if bad in raw:
-                raise ValueError(f"horizon.{bad} is only valid for mode='pvgis'")
+                raise ValueError(f"horizon.{bad} is not valid for mode='points'")
         raw_points = raw.get("points")
         if raw_points is None:
             raise ValueError("horizon.mode='points' requires points")
@@ -459,6 +462,49 @@ def normalize_horizon_spec(raw: Any) -> dict[str, Any]:
         }
     if "points" in raw:
         raise ValueError("horizon.points is only valid for mode='points'")
+    if mode in ("dem_local", "auto"):
+        raw_tpts = raw.get("terrain_points")
+        tpts_norm = None
+        if raw_tpts is not None:
+            if not isinstance(raw_tpts, (list, tuple)) or len(raw_tpts) < 3:
+                raise ValueError("horizon.terrain_points must contain at least 3 [x, y, z] points")
+            tpts_norm = [
+                [finite_number(p[0], "terrain_points.x"), finite_number(p[1], "terrain_points.y"), finite_number(p[2], "terrain_points.z")]
+                for p in raw_tpts if isinstance(p, (list, tuple)) and len(p) >= 3
+            ]
+            if len(tpts_norm) < 3:
+                raise ValueError("horizon.terrain_points entries must be [x, y, z] triples")
+        n_sec = int(raw.get("n_sectors", 36))
+        if not 4 <= n_sec <= 96:
+            raise ValueError("horizon.n_sectors must be in 4..96")
+        max_r = finite_number(raw.get("max_radius_m", 50_000.0), "horizon.max_radius_m", minimum=10.0, maximum=200_000.0)
+        profile_name = _horizon_check_name(raw["profile_name"]) if raw.get("profile_name") is not None else None
+        has_lat, has_lon = "latitude" in raw, "longitude" in raw
+        if has_lat != has_lon:
+            raise ValueError("horizon.latitude and horizon.longitude must be supplied together")
+        lat = finite_number(raw["latitude"], "horizon.latitude", minimum=-90.0, maximum=90.0) if has_lat else None
+        lon = finite_number(raw["longitude"], "horizon.longitude", minimum=-180.0, maximum=180.0) if has_lon else None
+        timeout = (
+            finite_number(raw["timeout_seconds"], "horizon.timeout_seconds", minimum=1.0, maximum=60.0)
+            if raw.get("timeout_seconds") is not None else float(REQUEST_TIMEOUT_SECONDS)
+        )
+        on_error = raw.get("on_error")
+        if on_error is not None and on_error not in ("fail", "warn_flat"):
+            raise ValueError("horizon.on_error must be 'fail' or 'warn_flat'")
+        return {
+            "mode": mode,
+            "source": "dem_local" if mode == "dem_local" else "auto_dem_first",
+            "terrain_points": tpts_norm,
+            "n_sectors": n_sec,
+            "max_radius_m": max_r,
+            "earth_curvature": bool(raw.get("earth_curvature", True)),
+            "pvsyst_frame": bool(raw.get("pvsyst_frame", False)),
+            "latitude": lat,
+            "longitude": lon,
+            "profile_name": profile_name,
+            "timeout_seconds": timeout,
+            "on_error": on_error or "fail",
+        }
     has_lat, has_lon = "latitude" in raw, "longitude" in raw
     if has_lat != has_lon:
         raise ValueError("horizon.latitude and horizon.longitude must be supplied together")
@@ -518,6 +564,7 @@ def resolve_design_horizon(
     sit_name: str,
     acquired_location: dict[str, Any] | None = None,
     dry_run: bool = True,
+    terrain_points: list[list[float]] | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Resolve optional horizon config for design flows; zero network calls unless opt-in and live."""
     fetch_flag = bool(weather_spec.get("fetch_horizon"))
@@ -528,6 +575,24 @@ def resolve_design_horizon(
         return norm, norm
     if norm is not None and norm["mode"] == "profile":
         return norm, norm
+    if norm is not None and norm["mode"] in ("dem_local", "auto"):
+        dem_pts = norm.get("terrain_points") or terrain_points
+        if dem_pts and len(dem_pts) >= 3:
+            from pvsyst_auto.weather._horizon_dem import extract_dem_horizon_360
+            dem_res = extract_dem_horizon_360(
+                dem_pts,
+                n_sectors=int(norm.get("n_sectors", 36)),
+                max_radius_m=float(norm.get("max_radius_m", 50_000.0)),
+                earth_curvature=bool(norm.get("earth_curvature", True)),
+                pvsyst_frame=bool(norm.get("pvsyst_frame", False)),
+                profile_name=str(norm.get("profile_name") or "Local DEM Horizon"),
+            )
+            if dem_res.get("usable_samples", 0) > 0:
+                return (dem_res if dem_res["mode"] == "profile" else {"mode": "none"}), dem_res
+            if norm["mode"] == "dem_local":
+                raise HorizonFetchError("horizon.mode='dem_local' found zero far-field DEM points within [min_radius_m, max_radius_m]")
+        if norm["mode"] == "dem_local":
+            raise HorizonFetchError("horizon.mode='dem_local' requires horizon.terrain_points or ground_layout terrain points")
 
     lat = lon = None
     coord_source = "unresolved"

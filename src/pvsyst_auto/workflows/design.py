@@ -725,9 +725,11 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
         if spec.get("horizon") is None and weather.get("fetch_horizon") is not True:
             return None, None
         from pvsyst_auto.weather.horizon import resolve_design_horizon
+        gl_t = (spec.get("ground_layout") or {}).get("terrain")
+        gl_tpts = gl_t.get("points") if isinstance(gl_t, dict) and gl_t.get("coordinate_system", "local_xy") != "lonlat" else None
         pair, stopped_hz = _phase(result, "horizon", lambda: resolve_design_horizon(
             workspace=cli.workspace, horizon_spec=spec.get("horizon"), weather_spec=weather,
-            sit_name=sit_name, acquired_location=acq_loc, dry_run=dry_run))
+            sit_name=sit_name, acquired_location=acq_loc, dry_run=dry_run, terrain_points=gl_tpts))
         if stopped_hz is not None: return None, stopped_hz
         hz_val, hz_info = pair
         if hz_info is not None:

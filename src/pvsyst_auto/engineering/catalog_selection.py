@@ -497,56 +497,16 @@ def _evaluate_ond_candidate(
     target_dc_ac = 1.15 if scenario in ("utility", "ground") else 1.10
     target_dc_ac = max(min_dc_ac_ratio, min(max_dc_ac_ratio, target_dc_ac))
 
-    best_cfg: dict[str, Any] | None = None
-    best_cfg_cost = float("inf")
-    for n_inv in range(n_inv_min, n_inv_max + 1):
-        ac_total_kw = n_inv * pnom_ac_kw
-        if ac_total_kw <= 0:
-            continue
-        for n_ser in range(n_series_min, n_series_max + 1):
-            str_kw = (n_ser * pnom_w) / 1000.0
-            ideal_str_per_inv = (target_dc_kw / n_inv) / str_kw
-            lo_str = max(1, int(math.floor(ideal_str_per_inv)) - 2)
-            hi_str = min(max_strings_per_inv, int(math.ceil(ideal_str_per_inv)) + 2)
-            for n_str in range(lo_str, hi_str + 1):
-                if n_inv * n_str < orientation_count:
-                    continue
-                dc_total_kw = n_inv * n_str * str_kw
-                cap_err_pct = abs(dc_total_kw - target_dc_kw) / target_dc_kw * 100.0
-                if cap_err_pct > capacity_tolerance_pct + 1e-9:
-                    continue
-                dc_ac = dc_total_kw / ac_total_kw
-                if dc_ac < min_dc_ac_ratio - 1e-9 or dc_ac > max_dc_ac_ratio + 1e-9:
-                    continue
-                vmp_stc_str = n_ser * vmp_v
-                v_err = abs(vmp_stc_str - vnom_eff) / max(1.0, vnom_eff)
-                ratio_err = abs(dc_ac - target_dc_ac) / max(0.1, target_dc_ac)
-                cap_err = cap_err_pct / max(1.0, capacity_tolerance_pct)
-                # Prefer clean string distribution across MPPTs
-                asym_pen = 0.05 if (n_str % nb_mppt != 0 and n_str > nb_mppt) else 0.0
-                cost = 0.45 * v_err + 0.30 * cap_err + 0.20 * ratio_err + asym_pen
-                if cost < best_cfg_cost:
-                    best_cfg_cost = cost
-                    best_cfg = {
-                        "n_inverters": n_inv,
-                        "n_series": n_ser,
-                        "n_strings_per_inverter": n_str,
-                        "total_strings": n_inv * n_str,
-                        "total_modules": n_inv * n_str * n_ser,
-                        "actual_dc_kw": round(dc_total_kw, 3),
-                        "actual_ac_kw": round(ac_total_kw, 3),
-                        "dc_ac_ratio": round(dc_ac, 4),
-                        "capacity_error_pct": round(cap_err_pct, 2),
-                        "string_voc_cold_v": round(n_ser * voc_cold, 2),
-                        "string_vmp_stc_v": round(vmp_stc_str, 2),
-                        "string_vmp_hot_v": round(n_ser * vmp_hot, 2),
-                        "string_vmp_cold_v": round(n_ser * vmp_cold, 2),
-                        "vnom_eff_v": round(vnom_eff, 1),
-                        "effective_imp_a": round(imp_eff, 2),
-                        "effective_isc_a": round(isc_eff, 2),
-                        "max_strings_per_mppt": max_str_per_mppt,
-                        "used_strings_per_mppt_max": int(math.ceil(n_str / nb_mppt)),
-                    }
+    from pvsyst_auto.engineering._sizing_rust import find_best_ond_config
+    best_cfg = find_best_ond_config(
+        n_inv_min=n_inv_min, n_inv_max=n_inv_max, n_series_min=n_series_min, n_series_max=n_series_max,
+        max_strings_per_inv=max_strings_per_inv, nb_mppt=nb_mppt, pnom_ac_kw=pnom_ac_kw, pnom_w=pnom_w,
+        vmp_v=vmp_v, vnom_eff=vnom_eff, target_dc_kw=target_dc_kw, target_dc_ac=target_dc_ac,
+        min_dc_ac_ratio=min_dc_ac_ratio, max_dc_ac_ratio=max_dc_ac_ratio,
+        capacity_tolerance_pct=capacity_tolerance_pct, orientation_count=orientation_count,
+        voc_cold=voc_cold, vmp_hot=vmp_hot, vmp_cold=vmp_cold, imp_eff=imp_eff, isc_eff=isc_eff,
+        max_str_per_mppt=max_str_per_mppt,
+    )
 
     if best_cfg is None:
         reject(

@@ -159,9 +159,12 @@ class WeatherRequest(_StrictModel):
     strict_dhi: StrictBool = False
     fetch_horizon: StrictBool = False
 class HorizonRequest(_StrictModel):
-    """Opt-in far-horizon specification (explicit points, PVGIS v5.3 fetch, or none)."""
-    mode: Literal["none", "points", "pvgis"] = "points"
+    """Opt-in far-horizon specification (explicit points, PVGIS v5.3 fetch, offline DEM ray-marching, auto, or none)."""
+    mode: Literal["none", "points", "pvgis", "dem_local", "auto"] = "points"
     points: list[list[StrictNum]] | None = None
+    terrain_points: list[list[StrictNum]] | None = None
+    n_sectors: Annotated[StrictInt, Field(ge=4, le=96)] | None = None
+    max_radius_m: Annotated[StrictNum, Field(gt=10.0, le=200000.0)] | None = None
     profile_name: StrictStr | None = None
     latitude: StrictNum | None = None
     longitude: StrictNum | None = None

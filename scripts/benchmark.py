@@ -671,6 +671,16 @@ def _print_report(results: dict[str, Any], baseline: dict[str, Any] | None = Non
     ]:
         print(f"  {k:28s}: {_fmt('roof_pack_dxf', k, u)}")
 
+    print("[9] Offline DEM Horizon, Erbs 15m, Catalog Sizing & OpenXML Excel (v0.28.0)")
+    for k, u in [
+        ("dem_horizon_50k_pts_ms", " ms"),
+        ("erbs_35040_15min_ms", " ms"),
+        ("catalog_sizing_500_ond_ms", " ms"),
+        ("xlsx_xml_35040x8_ms", " ms"),
+        ("v028_backend", ""),
+    ]:
+        print(f"  {k:28s}: {_fmt('horizon_sizing_excel', k, u)}")
+
 
 def _bench_v026_scene_bvh_mppt() -> dict[str, Any]:
     from pvsyst_auto.workflows._shade_mppt import plan_shade_aware_mppt_grouping
@@ -750,6 +760,50 @@ def _bench_v027_roof_pack_dxf_shd(tmp_dir: Path) -> dict[str, Any]:
     }
 
 
+def _bench_v028_horizon_sizing_excel() -> dict[str, Any]:
+    from pvsyst_auto.engineering._sizing_rust import search_catalog_inverter_sizing_batch
+    from pvsyst_auto.weather._horizon_dem import erbs_decompose_weather, extract_dem_horizon_360
+    from pvsyst_auto.workflows._bvh_surrogate import generate_clear_sky_meteo
+    from pvsyst_auto.workflows._excel_fast import build_xlsx_sheet_xml
+
+    rng = random.Random(42)
+    dem_pts = [(rng.uniform(-4000.0, 4000.0), rng.uniform(-4000.0, 4000.0), 100.0 + 350.0 * rng.random()) for _ in range(50_000)]
+    t0 = time.perf_counter()
+    hz = extract_dem_horizon_360(dem_pts, origin=(0.0, 0.0, 100.0), n_sectors=72)
+    t1 = time.perf_counter()
+
+    ghi_h, _, _ = generate_clear_sky_meteo(35.0, n_hours=8760)
+    ghi_35k = [g for g in ghi_h for _ in range(4)]
+    t2 = time.perf_counter()
+    erbs_decompose_weather(ghi_35k, latitude_deg=35.0, step_minutes=15)
+    t3 = time.perf_counter()
+
+    cands = [
+        (rng.choice([50.0, 100.0, 125.0, 250.0, 320.0]), 500.0, 1300.0, 1500.0, 1080.0,
+         rng.choice([6, 8, 12]), rng.choice([12, 16, 24]), 40.0, 55.0, None)
+        for _ in range(500)
+    ]
+    t4 = time.perf_counter()
+    search_catalog_inverter_sizing_batch(
+        candidates=cands, pnom_w=580.0, voc_cold=56.5, vmp_cold=48.0, vmp_hot=39.0,
+        vmp_stc=43.8, vmax_std=1500.0, imp_eff=14.2, isc_eff=15.5, target_dc_kw=5000.0,
+    )
+    t5 = time.perf_counter()
+
+    rows_35k = [[f"2025-01-01 {i}", float(i % 96), 450.2, 82.1, 21.5, 0.84, 380.4, f"=C{i + 1}*0.85"] for i in range(35_040)]
+    t6 = time.perf_counter()
+    build_xlsx_sheet_xml(rows_35k, freeze_row=1)
+    t7 = time.perf_counter()
+
+    return {
+        "dem_horizon_50k_pts_ms": round((t1 - t0) * 1000.0, 2),
+        "erbs_35040_15min_ms": round((t3 - t2) * 1000.0, 2),
+        "catalog_sizing_500_ond_ms": round((t5 - t4) * 1000.0, 2),
+        "xlsx_xml_35040x8_ms": round((t7 - t6) * 1000.0, 2),
+        "v028_backend": str(hz.get("backend", "unknown")),
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run pvsyst-cli-mcp performance benchmarks.")
     parser.add_argument("--json", type=Path, default=None, help="Save benchmark metrics to JSON file.")
@@ -780,6 +834,7 @@ def main() -> int:
             "bvh_multi_bess": _bench_bvh_and_multi_bess(csv_8760),
             "scene_bvh_mppt": _bench_v026_scene_bvh_mppt(),
             "roof_pack_dxf": _bench_v027_roof_pack_dxf_shd(tmp_dir),
+            "horizon_sizing_excel": _bench_v028_horizon_sizing_excel(),
         }
 
     _print_report(results, baseline)
