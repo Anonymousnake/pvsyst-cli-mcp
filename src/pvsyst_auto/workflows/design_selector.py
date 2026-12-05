@@ -704,16 +704,10 @@ def compare_design_options(
                 "max_dc_ac_ratio": round(min(3.0, ratio_rec + 0.002), 4),
             }
             cand_spec: dict[str, Any] = {
-                "scope": arch,
-                "new_project": proj_name,
-                "year": year,
-                "target_dc_kw": dc_kw,
-                "sizing_mode": "strict",
-                "capacity": pinned_cap,
-                "module": mod,
-                "inverter": inv,
-                "ground_layout": ground_layout,
-                "report_language": spec.get("report_language", "en"),
+                "scope": arch, "new_project": proj_name, "year": year, "target_dc_kw": dc_kw,
+                "sizing_mode": "strict", "capacity": pinned_cap, "module": mod, "inverter": inv,
+                "ground_layout": ground_layout, "report_language": spec.get("report_language", "en"),
+                **({"shade_aware_mppt": True, **({"shade_mppt_groups": spec["shade_mppt_groups"]} if spec.get("shade_mppt_groups") else {})} if spec.get("shade_aware_mppt") else {}),
             }
             if eff_pack.get("tilt_deg") is not None:
                 cand_spec["tilt"] = eff_pack["tilt_deg"]

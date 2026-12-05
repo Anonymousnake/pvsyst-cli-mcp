@@ -308,6 +308,12 @@ def preflight_utility_synthesis(
             gis_warnings=warnings,
         )
         synth_preview = synthesize_utility_project(store, **kwargs)
+        if spec.get("shade_aware_mppt"):
+            from pvsyst_auto.workflows._shade_mppt import maybe_apply_shade_aware_mppt_synthesis
+            synth_preview = maybe_apply_shade_aware_mppt_synthesis(
+                store, kwargs=kwargs, synth_preview=synth_preview, capacity_plan=capacity_plan,
+                ond_info=ond_info, spec=spec, synthesize_fn=synthesize_utility_project,
+            )
         ground_3d = synth_preview["utility_summary"].get("ground_3d_layout")
         if isinstance(ground_3d, dict) and "total_modules" in ground_3d:
             scene_modules = int(ground_3d["total_modules"])

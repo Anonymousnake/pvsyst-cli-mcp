@@ -400,6 +400,14 @@ def _extract_variant_site_context(workspace: Path, proj: str, var: str) -> dict[
                             ctx["phi_max_deg"] = fv
                 except ValueError:
                     continue
+        ctx["obstacle_tris"] = []
+        try:
+            from pvsyst_auto.workflows._shade_mppt import extract_variant_3d_obstacles
+            # Convert PVsyst native (+X West, +Y South) obstacle triangles into ENU (+X East, +Y North) for prescreen_pv_candidates_bvh
+            raw_obs = extract_variant_3d_obstacles(workspace, proj, var, center_on_array=True)
+            ctx["obstacle_tris"] = [((-a[0], -a[1], a[2]), (-b[0], -b[1], b[2]), (-c[0], -c[1], c[2])) for a, b, c in raw_obs]
+        except Exception:
+            ctx["obstacle_tris"] = []
     except OSError:
         pass
     return ctx
@@ -479,7 +487,10 @@ def run_physics_bvh_batch_sweep(
                 c["grid_limit_kw"] = float(params[gk])
         cands.append(c)
 
-    preds, backend = prescreen_pv_candidates_bvh(latitude_deg=base_ctx["latitude_deg"], candidates=cands)
+    obs_tris = list(base_ctx.get("obstacle_tris") or [])
+    preds, backend = prescreen_pv_candidates_bvh(
+        latitude_deg=base_ctx["latitude_deg"], candidates=cands, obstacle_tris=obs_tris or None,
+    )
     metric_key = _METRIC_MAP[sort_metric]
     for item in preds:
         item["predicted_score"] = item[metric_key]
@@ -531,6 +542,7 @@ def run_physics_bvh_batch_sweep(
             "enabled": True,
             "surrogate_mode": "physics_bvh",
             "physics_backend": backend,
+            "scene_obstacle_triangles": len(obs_tris),
             "total_candidates": n_total,
             "anchors_evaluated": 0,
             "topk_verified_additional": len(top_indices) - len(failed_top),

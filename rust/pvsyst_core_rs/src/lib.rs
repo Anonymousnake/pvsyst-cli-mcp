@@ -41,6 +41,8 @@ fn _core_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(physics_lm::fit_single_diode_iec61853_lm_rs, m)?)?;
     m.add_function(wrap_pyfunction!(bvh_shadow::raycast_bvh_shading_rs, m)?)?;
     m.add_function(wrap_pyfunction!(bvh_shadow::prescreen_pv_candidates_bvh_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(bvh_shadow::raycast_scene_annual_shading_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(bvh_shadow::cluster_shade_aware_mppt_rs, m)?)?;
     m.add_function(wrap_pyfunction!(multi_bess::dispatch_multi_constraint_bess_rs, m)?)?;
     m.add_function(wrap_pyfunction!(multi_bess::sweep_multi_constraint_bess_batch_rs, m)?)?;
     m.add_class::<terrain::TerrainGridIndex>()?;

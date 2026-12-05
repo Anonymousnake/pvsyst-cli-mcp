@@ -146,6 +146,8 @@ class DesignOptionsRequest(_StrictModel):
     report: FeasibilityReportConfig | None = None
     report_language: Literal["en", "zh"] = "en"
     allow_window_creation: StrictBool | None = None
+    shade_aware_mppt: StrictBool = False
+    shade_mppt_groups: Annotated[StrictInt, Field(ge=2, le=12)] | None = None
 
     @model_validator(mode="after")
     def _validate_candidates_and_costs(self):

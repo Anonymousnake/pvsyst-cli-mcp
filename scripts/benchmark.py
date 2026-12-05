@@ -651,6 +651,39 @@ def _print_report(results: dict[str, Any], baseline: dict[str, Any] | None = Non
     ]:
         print(f"  {k:28s}: {_fmt('bvh_multi_bess', k, u)}")
 
+    print("[7] Real-Scene 3D BVH Annual Shading & Shade-Aware MPPT (v0.26.0)")
+    for k, u in [
+        ("scene_bvh_500_tables_ms", " ms"),
+        ("scene_bvh_per_table_ms", " ms"),
+        ("scene_bvh_var_red_pct", " %"),
+        ("scene_bvh_backend", ""),
+    ]:
+        print(f"  {k:28s}: {_fmt('scene_bvh_mppt', k, u)}")
+
+
+def _bench_v026_scene_bvh_mppt() -> dict[str, Any]:
+    from pvsyst_auto.workflows._shade_mppt import plan_shade_aware_mppt_grouping
+
+    tables = [
+        {"x": c * 8.0, "y": r * 7.0, "z": 1.0, "width_m": 6.0, "depth_m": 2.3, "tilt_deg": 25.0, "azimuth_deg": 0.0}
+        for r in range(25) for c in range(20)
+    ]
+    obstacles = [
+        {"kind": "building", "x": 165.0, "y": 85.0, "z": 0.0, "w": 12.0, "d": 180.0, "h": 24.0},
+        {"kind": "building", "x": 80.0, "y": -14.0, "z": 0.0, "w": 160.0, "d": 8.0, "h": 14.0},
+    ]
+    t0 = time.perf_counter()
+    plan = plan_shade_aware_mppt_grouping(
+        tables=tables, obstacles=obstacles, latitude_deg=35.0, n_groups=4, samples_per_table=5,
+    )
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    return {
+        "scene_bvh_500_tables_ms": round(dt_ms, 2),
+        "scene_bvh_per_table_ms": round(dt_ms / len(tables), 3),
+        "scene_bvh_var_red_pct": plan["variance_reduction_pct"],
+        "scene_bvh_backend": plan["backend"],
+    }
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run pvsyst-cli-mcp performance benchmarks.")
@@ -680,6 +713,7 @@ def main() -> int:
             "scene_3d": _bench_3d_scene(),
             "parser_lm": _bench_parser_and_lm(tmp_dir),
             "bvh_multi_bess": _bench_bvh_and_multi_bess(csv_8760),
+            "scene_bvh_mppt": _bench_v026_scene_bvh_mppt(),
         }
 
     _print_report(results, baseline)

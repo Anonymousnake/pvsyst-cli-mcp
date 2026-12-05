@@ -775,3 +775,493 @@ pub fn prescreen_pv_candidates_bvh_rs(
             .collect()
     }))
 }
+
+/// Rayon-parallel per-table 8760h SAH-BVH shading over real 3D tables, obstacles, and DEM TIN meshes.
+///
+/// `pvsyst_frame = true` interprets coordinates in PVsyst native frame (`+X West, +Y South, +Z Up`);
+/// `pvsyst_frame = false` uses ENU (`+X East, +Y North, +Z Up`).
+/// Optional `tracker_meta`: per-table `(is_tracker, gcr, phi_max_deg, backtracking)` for dynamic hourly rotation.
+/// Returns `(annual_loss_pct_per_table, profiles_24d_per_table, overall_beam_loss_pct)`.
+#[pyfunction]
+#[pyo3(signature = (latitude_deg, ghi, dhi, table_quads, obstacle_tris, samples_per_table = 5, pvsyst_frame = true, tracker_meta = None))]
+#[allow(clippy::type_complexity)]
+pub fn raycast_scene_annual_shading_rs(
+    py: Python<'_>,
+    latitude_deg: f64,
+    ghi: Vec<f64>,
+    dhi: Vec<f64>,
+    table_quads: Vec<([f64; 3], [f64; 3], [f64; 3], [f64; 3], i32)>,
+    obstacle_tris: Vec<([f64; 3], [f64; 3], [f64; 3])>,
+    samples_per_table: usize,
+    pvsyst_frame: bool,
+    tracker_meta: Option<Vec<(bool, f64, f64, bool)>>,
+) -> PyResult<(Vec<f64>, Vec<Vec<f64>>, f64)> {
+    validate_finite(latitude_deg, "latitude_deg")?;
+    if !(-89.0..=89.0).contains(&latitude_deg) {
+        return Err(PyValueError::new_err("latitude_deg must be in [-89, 89]"));
+    }
+    let n_hours = ghi.len();
+    if n_hours == 0 || dhi.len() != n_hours {
+        return Err(PyValueError::new_err("ghi and dhi must have matching non-zero length"));
+    }
+    for (i, (c0, c1, c2, c3, _)) in table_quads.iter().enumerate() {
+        for v in [c0, c1, c2, c3] {
+            if !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() {
+                return Err(PyValueError::new_err(format!("table_quads[{i}] contains non-finite coordinate")));
+            }
+        }
+    }
+    for (i, (v0, v1, v2)) in obstacle_tris.iter().enumerate() {
+        for v in [v0, v1, v2] {
+            if !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() {
+                return Err(PyValueError::new_err(format!("obstacle_tris[{i}] contains non-finite coordinate")));
+            }
+        }
+    }
+    if let Some(ref tm) = tracker_meta {
+        if tm.len() != table_quads.len() {
+            return Err(PyValueError::new_err("tracker_meta length must match table_quads length"));
+        }
+    }
+    if table_quads.is_empty() {
+        return Ok((Vec::new(), Vec::new(), 0.0));
+    }
+
+    let uv_grid: Vec<(f64, f64)> = match samples_per_table {
+        0 | 1 => vec![(0.5, 0.5)],
+        2..=6 => vec![(0.5, 0.5), (0.2, 0.2), (0.8, 0.2), (0.8, 0.8), (0.2, 0.8)],
+        _ => {
+            let mut g = Vec::with_capacity(9);
+            for &v in &[0.15, 0.5, 0.85] {
+                for &u in &[0.15, 0.5, 0.85] {
+                    g.push((u, v));
+                }
+            }
+            g
+        }
+    };
+    let trk_vec: Vec<(bool, f64, f64, bool)> = tracker_meta.unwrap_or_else(|| vec![(false, 0.35, 55.0, true); table_quads.len()]);
+
+    Ok(py.allow_threads(|| {
+        // Static BVH includes static obstacles + fixed tables (trackers use dynamic row shading + obstacle BVH)
+        let mut all_tris: Vec<Tri> = Vec::with_capacity(table_quads.len() * 2 + obstacle_tris.len());
+        for (idx, &(c0, c1, c2, c3, oid)) in table_quads.iter().enumerate() {
+            if trk_vec[idx].0 {
+                continue;
+            }
+            let p0 = Vec3(c0);
+            let p1 = Vec3(c1);
+            let p2 = Vec3(c2);
+            let p3 = Vec3(c3);
+            all_tris.push(Tri::new(p0, p1, p2, oid));
+            all_tris.push(Tri::new(p0, p2, p3, oid));
+        }
+        for (v0, v1, v2) in obstacle_tris {
+            all_tris.push(Tri::new(Vec3(v0), Vec3(v1), Vec3(v2), i32::MIN));
+        }
+        let bvh = BvhTree::build(all_tris);
+
+        let lat_rad = latitude_deg * DEG2RAD;
+        let mut daylight: Vec<(usize, Vec3, Vec3, f64)> = Vec::with_capacity(n_hours / 2 + 1);
+        for h in 0..n_hours {
+            let g_hor = ghi[h].max(0.0);
+            if g_hor <= 1.0 {
+                continue;
+            }
+            let (sun_enu, sin_alt, _) = solar_vector_hour(lat_rad, h);
+            if sin_alt <= 0.0175 {
+                continue;
+            }
+            let d_hor = dhi[h].clamp(0.0, g_hor);
+            let dni = ((g_hor - d_hor) / sin_alt).clamp(0.0, 1200.0);
+            if dni <= 1.0 {
+                continue;
+            }
+            let sun_scene = if pvsyst_frame {
+                // PVsyst native frame: +X = West (-ENU_X), +Y = South (-ENU_Y), +Z = Up
+                Vec3::new(-sun_enu.0[0], -sun_enu.0[1], sun_enu.0[2])
+            } else {
+                sun_enu
+            };
+            let day = (h / 24) % 365;
+            let season = (day * 4 / 365).min(3);
+            let slot = ((h % 24) / 4).min(5);
+            daylight.push((season * 6 + slot, sun_scene, sun_enu, dni));
+        }
+
+        let n_samp = uv_grid.len() as f64;
+        let n_trackers = trk_vec.iter().filter(|t| t.0).count();
+        let per_table: Vec<(f64, Vec<f64>, f64, f64)> = table_quads
+            .par_iter()
+            .enumerate()
+            .map(|(idx, &(c0, c1, c2, c3, oid))| {
+                let p0 = Vec3(c0);
+                let p1 = Vec3(c1);
+                let p2 = Vec3(c2);
+                let p3 = Vec3(c3);
+                let (is_trk, gcr_raw, phi_max_deg, bt) = trk_vec[idx];
+                let gcr = gcr_raw.clamp(0.05, 0.98);
+                let phi_max_rad = phi_max_deg.clamp(5.0, 85.0) * DEG2RAD;
+
+                let mut n_raw = p1.sub(p0).cross(p3.sub(p0));
+                if n_raw.dot(n_raw) <= 1e-12 {
+                    n_raw = p2.sub(p0).cross(p3.sub(p0));
+                }
+                let n_len = n_raw.dot(n_raw).sqrt();
+                let mut n_vec = if n_len > 1e-12 {
+                    n_raw.scale(1.0 / n_len)
+                } else {
+                    Vec3::new(0.0, 0.0, 1.0)
+                };
+                if n_vec.0[2] < 0.0 {
+                    n_vec = n_vec.scale(-1.0);
+                }
+
+                let pts_static: Vec<Vec3> = uv_grid
+                    .iter()
+                    .map(|&(u, v)| {
+                        let bot = p0.scale(1.0 - u).add(p1.scale(u));
+                        let top = p3.scale(1.0 - u).add(p2.scale(u));
+                        bot.scale(1.0 - v).add(top.scale(v)).add(n_vec.scale(2e-3))
+                    })
+                    .collect();
+
+                let mut beam_raw = 0.0_f64;
+                let mut beam_shd = 0.0_f64;
+                let mut bin_raw = [0.0_f64; 24];
+                let mut bin_shd = [0.0_f64; 24];
+                for &(bin, sun_dir, sun_enu, dni) in &daylight {
+                    let (cos_aoi, f_row) = if !is_trk {
+                        (sun_dir.dot(n_vec), 0.0_f64)
+                    } else {
+                        let phi_true = sun_enu.0[0].atan2(sun_enu.0[2]);
+                        let mut phi = phi_true.clamp(-phi_max_rad, phi_max_rad);
+                        let mut row_shd = 0.0_f64;
+                        let cos_pt = phi_true.cos().abs();
+                        if n_trackers >= 2 && cos_pt < gcr {
+                            if bt {
+                                let bt_d = (cos_pt / gcr).clamp(-1.0, 1.0).acos();
+                                phi = (phi_true - phi_true.signum() * bt_d).clamp(-phi_max_rad, phi_max_rad);
+                            } else {
+                                let tan_p = (sun_enu.0[0].abs() / sun_enu.0[2].max(1e-4)).min(50.0);
+                                let pw = phi.cos().abs() + phi.sin().abs() * tan_p;
+                                row_shd = ((gcr * pw - 1.0) / (gcr * pw).max(1e-6)).clamp(0.0, 1.0);
+                            }
+                        }
+                        let pn_enu = Vec3::new(phi.sin(), 0.0, phi.cos());
+                        (sun_enu.dot(pn_enu), row_shd)
+                    };
+                    if cos_aoi <= 1e-4 {
+                        continue;
+                    }
+                    let gb = dni * cos_aoi;
+                    let mut f_bvh = 0.0_f64;
+                    if !bvh.nodes.is_empty() {
+                        let mut hits = 0_usize;
+                        for &pt in &pts_static {
+                            if bvh.any_hit(pt, sun_dir, oid) {
+                                hits += 1;
+                            }
+                        }
+                        f_bvh = (hits as f64) / n_samp;
+                    }
+                    let f_hit = (1.0 - (1.0 - f_bvh) * (1.0 - f_row)).clamp(0.0, 1.0);
+                    let shd = gb * f_hit;
+                    beam_raw += gb;
+                    beam_shd += shd;
+                    bin_raw[bin] += gb;
+                    bin_shd[bin] += shd;
+                }
+                let loss_pct = if beam_raw > 1.0 { (beam_shd / beam_raw) * 100.0 } else { 0.0 };
+                let mut prof = Vec::with_capacity(24);
+                for b in 0..24 {
+                    prof.push(if bin_raw[b] > 1.0 { bin_shd[b] / bin_raw[b] } else { 0.0 });
+                }
+                (loss_pct, prof, beam_raw, beam_shd)
+            })
+            .collect();
+
+        let mut losses = Vec::with_capacity(per_table.len());
+        let mut profiles = Vec::with_capacity(per_table.len());
+        let mut tot_raw = 0.0_f64;
+        let mut tot_shd = 0.0_f64;
+        for (l_pct, prof, br, bs) in per_table {
+            losses.push(l_pct);
+            profiles.push(prof);
+            tot_raw += br;
+            tot_shd += bs;
+        }
+        let overall = if tot_raw > 1.0 { (tot_shd / tot_raw) * 100.0 } else { 0.0 };
+        (losses, profiles, overall)
+    }))
+}
+
+/// Deterministic capacity-balanced shade-aware MPPT / subarray clustering.
+///
+/// Groups tables with correlated 24-dim spatiotemporal shading profiles + spatial contiguity
+/// into `K` MPPT/subarray clusters sorted from least shaded (`0`) to most shaded (`K-1`).
+/// Returns `(assignments, group_mean_loss_pct, baseline_variance, clustered_variance, variance_reduction_pct)`.
+#[pyfunction]
+#[pyo3(signature = (centroids, annual_loss_pct, shading_profiles, n_groups, spatial_weight = 0.15, max_imbalance_ratio = 1.25))]
+pub fn cluster_shade_aware_mppt_rs(
+    centroids: Vec<[f64; 2]>,
+    annual_loss_pct: Vec<f64>,
+    shading_profiles: Vec<Vec<f64>>,
+    n_groups: usize,
+    spatial_weight: f64,
+    max_imbalance_ratio: f64,
+) -> PyResult<(Vec<usize>, Vec<f64>, f64, f64, f64)> {
+    let n = centroids.len();
+    if n == 0 || annual_loss_pct.len() != n || shading_profiles.len() != n {
+        return Err(PyValueError::new_err("centroids, annual_loss_pct, shading_profiles must have matching non-zero length"));
+    }
+    if n_groups == 0 {
+        return Err(PyValueError::new_err("n_groups must be >= 1"));
+    }
+    if !spatial_weight.is_finite() || spatial_weight < 0.0 {
+        return Err(PyValueError::new_err("spatial_weight must be non-negative finite"));
+    }
+    if !max_imbalance_ratio.is_finite() || (max_imbalance_ratio > 0.0 && max_imbalance_ratio < 1.0) {
+        return Err(PyValueError::new_err("max_imbalance_ratio must be 0 (disabled) or >= 1.0"));
+    }
+    let prof_dim = shading_profiles[0].len();
+    for (i, p) in shading_profiles.iter().enumerate() {
+        if p.len() != prof_dim {
+            return Err(PyValueError::new_err(format!("shading_profiles[{i}] length mismatch")));
+        }
+        if !centroids[i][0].is_finite() || !centroids[i][1].is_finite() || !annual_loss_pct[i].is_finite() {
+            return Err(PyValueError::new_err(format!("non-finite input at index {i}")));
+        }
+        if p.iter().any(|v| !v.is_finite()) {
+            return Err(PyValueError::new_err(format!("non-finite shading profile at index {i}")));
+        }
+    }
+
+    let k = n_groups.min(n);
+    let mut x_min = f64::INFINITY;
+    let mut x_max = f64::NEG_INFINITY;
+    let mut y_min = f64::INFINITY;
+    let mut y_max = f64::NEG_INFINITY;
+    for &[x, y] in &centroids {
+        x_min = x_min.min(x);
+        x_max = x_max.max(x);
+        y_min = y_min.min(y);
+        y_max = y_max.max(y);
+    }
+    let span = (x_max - x_min).max(y_max - y_min).max(1e-6);
+    let dim = prof_dim + 2;
+    let mut feats: Vec<Vec<f64>> = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut f = Vec::with_capacity(dim);
+        f.extend_from_slice(&shading_profiles[i]);
+        f.push(((centroids[i][0] - x_min) / span) * spatial_weight);
+        f.push(((centroids[i][1] - y_min) / span) * spatial_weight);
+        feats.push(f);
+    }
+
+    let sq_dist = |a: &[f64], b: &[f64]| -> f64 {
+        let mut s = 0.0_f64;
+        for j in 0..a.len() {
+            let d = a[j] - b[j];
+            s += d * d;
+        }
+        s
+    };
+
+    // Deterministic farthest-point seeding starting from least-shaded table
+    let mut first_seed = 0_usize;
+    for i in 1..n {
+        if annual_loss_pct[i] < annual_loss_pct[first_seed] {
+            first_seed = i;
+        }
+    }
+    let mut centers: Vec<Vec<f64>> = Vec::with_capacity(k);
+    centers.push(feats[first_seed].clone());
+    let mut min_d2 = vec![f64::INFINITY; n];
+    for _ in 1..k {
+        let last_c = centers.last().unwrap();
+        let mut far_idx = 0_usize;
+        let mut far_val = -1.0_f64;
+        for i in 0..n {
+            let d2 = sq_dist(&feats[i], last_c);
+            if d2 < min_d2[i] {
+                min_d2[i] = d2;
+            }
+            if min_d2[i] > far_val {
+                far_val = min_d2[i];
+                far_idx = i;
+            }
+        }
+        centers.push(feats[far_idx].clone());
+    }
+
+    let mut assign = vec![0_usize; n];
+    for _iter in 0..25 {
+        let mut changed = false;
+        for i in 0..n {
+            let mut best_c = 0_usize;
+            let mut best_d = sq_dist(&feats[i], &centers[0]);
+            for c in 1..k {
+                let d = sq_dist(&feats[i], &centers[c]);
+                if d < best_d {
+                    best_d = d;
+                    best_c = c;
+                }
+            }
+            if assign[i] != best_c {
+                assign[i] = best_c;
+                changed = true;
+            }
+        }
+        let mut sums = vec![vec![0.0_f64; dim]; k];
+        let mut counts = vec![0_usize; k];
+        for i in 0..n {
+            let c = assign[i];
+            counts[c] += 1;
+            for j in 0..dim {
+                sums[c][j] += feats[i][j];
+            }
+        }
+        for c in 0..k {
+            if counts[c] > 0 {
+                let inv = 1.0 / (counts[c] as f64);
+                for j in 0..dim {
+                    centers[c][j] = sums[c][j] * inv;
+                }
+            } else {
+                // Re-seed empty cluster with table farthest from its current center
+                let mut far_i = 0_usize;
+                let mut far_d = -1.0_f64;
+                for i in 0..n {
+                    let d = sq_dist(&feats[i], &centers[assign[i]]);
+                    if d > far_d {
+                        far_d = d;
+                        far_i = i;
+                    }
+                }
+                centers[c] = feats[far_i].clone();
+                assign[far_i] = c;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Optional capacity balancing so MPPT/subarray string counts remain balanced
+    if max_imbalance_ratio >= 1.0 && k > 1 {
+        let avg = (n as f64) / (k as f64);
+        let max_sz = ((avg * max_imbalance_ratio).ceil() as usize).max(n.div_ceil(k));
+        let min_sz = ((avg / max_imbalance_ratio).floor() as usize).min(n / k);
+        let mut counts = vec![0_usize; k];
+        for &c in &assign {
+            counts[c] += 1;
+        }
+        for _ in 0..(n * 2) {
+            if let Some(over_c) = (0..k).find(|&c| counts[c] > max_sz) {
+                let mut best_move: Option<(usize, usize, f64)> = None;
+                for i in 0..n {
+                    if assign[i] != over_c {
+                        continue;
+                    }
+                    let d_cur = sq_dist(&feats[i], &centers[over_c]);
+                    for tc in 0..k {
+                        if tc == over_c || counts[tc] >= max_sz {
+                            continue;
+                        }
+                        let delta = sq_dist(&feats[i], &centers[tc]) - d_cur;
+                        if best_move.map_or(true, |bm| delta < bm.2) {
+                            best_move = Some((i, tc, delta));
+                        }
+                    }
+                }
+                if let Some((i, tc, _)) = best_move {
+                    counts[over_c] -= 1;
+                    counts[tc] += 1;
+                    assign[i] = tc;
+                    continue;
+                }
+            }
+            if let Some(under_c) = (0..k).find(|&c| counts[c] < min_sz) {
+                let mut best_move: Option<(usize, usize, f64)> = None;
+                for i in 0..n {
+                    let sc = assign[i];
+                    if sc == under_c || counts[sc] <= min_sz {
+                        continue;
+                    }
+                    let delta = sq_dist(&feats[i], &centers[under_c]) - sq_dist(&feats[i], &centers[sc]);
+                    if best_move.map_or(true, |bm| delta < bm.2) {
+                        best_move = Some((i, sc, delta));
+                    }
+                }
+                if let Some((i, sc, _)) = best_move {
+                    counts[sc] -= 1;
+                    counts[under_c] += 1;
+                    assign[i] = under_c;
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+
+    // Relabel non-empty clusters by ascending mean annual shading loss (0 = cleanest MPPT)
+    let mut grp_stats: Vec<(usize, f64, usize, usize)> = Vec::new();
+    for c in 0..k {
+        let mut cnt = 0_usize;
+        let mut s_loss = 0.0_f64;
+        let mut first_idx = usize::MAX;
+        for i in 0..n {
+            if assign[i] == c {
+                cnt += 1;
+                s_loss += annual_loss_pct[i];
+                if i < first_idx {
+                    first_idx = i;
+                }
+            }
+        }
+        if cnt > 0 {
+            grp_stats.push((c, s_loss / (cnt as f64), first_idx, cnt));
+        }
+    }
+    grp_stats.sort_by(|a, b| {
+        a.1.total_cmp(&b.1).then_with(|| a.2.cmp(&b.2))
+    });
+    let mut remap = vec![0_usize; k];
+    let mut group_means = Vec::with_capacity(grp_stats.len());
+    for (new_id, &(old_id, mean_l, _, _)) in grp_stats.iter().enumerate() {
+        remap[old_id] = new_id;
+        group_means.push(mean_l);
+    }
+    for a in &mut assign {
+        *a = remap[*a];
+    }
+
+    // Compute baseline vs within-cluster annual shading variance
+    let mut mean_all = 0.0_f64;
+    for &l in &annual_loss_pct {
+        mean_all += l;
+    }
+    mean_all /= n as f64;
+    let mut base_var = 0.0_f64;
+    for &l in &annual_loss_pct {
+        let d = l - mean_all;
+        base_var += d * d;
+    }
+    base_var /= n as f64;
+
+    let mut clus_var = 0.0_f64;
+    for i in 0..n {
+        let d = annual_loss_pct[i] - group_means[assign[i]];
+        clus_var += d * d;
+    }
+    clus_var /= n as f64;
+    let var_red_pct = if base_var > 1e-12 {
+        (((base_var - clus_var) / base_var) * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+
+    Ok((assign, group_means, base_var, clus_var, var_red_pct))
+}

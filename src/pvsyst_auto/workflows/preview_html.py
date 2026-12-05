@@ -229,6 +229,8 @@ def _normalize_3d_scene_payload(scene: dict[str, Any] | None, *, workspace: Path
     from pvsyst_auto.workflows.report_layout import _table_corners_3d
 
     tables: list[dict[str, Any]] = []
+    shd_list = sc.get("table_shading_pct") if isinstance(sc.get("table_shading_pct"), list) else None
+    grp_list = sc.get("table_mppt_group") if isinstance(sc.get("table_mppt_group"), list) else None
     for t_idx, tbl in enumerate(sc.get("tables") or ()):
         if not isinstance(tbl, dict):
             continue
@@ -253,6 +255,12 @@ def _normalize_3d_scene_payload(scene: dict[str, Any] | None, *, workspace: Path
         entry_t: dict[str, Any] = {"corners": [[round(c[0], 3), round(c[1], 3), round(c[2], 3)] for c in corners_3d]}
         if "axis_azimuth_deg" in tbl or "axis_tilt_deg" in tbl:
             entry_t["tracker"] = True
+        sv = tbl.get("shade", shd_list[t_idx] if (shd_list and t_idx < len(shd_list)) else None)
+        if isinstance(sv, (int, float)) and not isinstance(sv, bool) and math.isfinite(float(sv)):
+            entry_t["shade"] = round(float(sv), 3)
+        gv = tbl.get("mppt_group", tbl.get("group", grp_list[t_idx] if (grp_list and t_idx < len(grp_list)) else None))
+        if isinstance(gv, int) and not isinstance(gv, bool) and gv >= 0:
+            entry_t["group"] = int(gv)
         tables.append(entry_t)
 
     obstacles: list[dict[str, Any]] = []
@@ -284,6 +292,9 @@ def _normalize_3d_scene_payload(scene: dict[str, Any] | None, *, workspace: Path
         "installed_dc_kw": _finite_opt(sc.get("installed_dc_kw")),
         "area_m2": _finite_opt(sc.get("area_m2")),
         "max_slope_deg": round(max(terrain_slopes), 2) if terrain_slopes else 0.0,
+        "has_shading_data": any("shade" in t for t in tables),
+        "has_mppt_groups": any("group" in t for t in tables),
+        "shade_mppt_summary": sc.get("shade_mppt_summary") if isinstance(sc.get("shade_mppt_summary"), dict) else None,
     }
 
 
@@ -403,14 +414,9 @@ def generate_interactive_preview_html(
     )
     from pvsyst_auto.workflows._preview_webgl import MCP_APP_BRIDGE_JS, WEBGL2_RENDERER_JS as webgl2_js
     mcp_bridge_js = MCP_APP_BRIDGE_JS.replace("__PVSYST_SELF_NAME__", json.dumps(output_path.name))
-    t_3d = "3D 地形、阵列与实时日照阴影" if is_zh else "3D Site, Terrain & Solar Shadows"
-    t_8760 = "8760h 全年发电与储能热力图" if is_zh else "8760h Generation & BESS Heatmap"
-    t_spot = "现货电价与储能调度" if is_zh else "Spot Price & BESS Dispatch"
-    t_month = "月份" if is_zh else "Month"
-    t_hour = "太阳时" if is_zh else "Solar Hour"
-    t_color = "地形着色" if is_zh else "Terrain Color"
-    t_reset = "重置视角" if is_zh else "Reset View"
-    t_top = "顶视" if is_zh else "Top"
+    t_3d, t_8760 = ("3D 地形、阵列与实时日照阴影", "8760h 全年发电与储能热力图") if is_zh else ("3D Site, Terrain & Solar Shadows", "8760h Generation & BESS Heatmap")
+    t_spot, t_hour = ("现货电价与储能调度", "太阳时") if is_zh else ("Spot Price & BESS Dispatch", "Solar Hour")
+    t_color, t_reset, t_top = ("地形着色", "重置视角", "顶视") if is_zh else ("Terrain Color", "Reset View", "Top")
 
     html_doc = f"""<!DOCTYPE html>
 <html lang="{html.escape(language)}"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
@@ -446,9 +452,10 @@ def generate_interactive_preview_html(
 </header>{banner}
 <section id="tab3d" class="pane active">
   <div class="toolbar">
-    <label>{html.escape(t_month)}: <input id="slMonth" type="range" min="1" max="12" value="6" oninput="render3D()"/><span id="lblMonth">6</span></label>
+    <label>{html.escape("日期" if is_zh else "Day")}: <input id="slDay" type="range" min="1" max="365" value="172" oninput="render3D()"/><span id="lblDay">Jun 21</span></label>
     <label>{html.escape(t_hour)}: <input id="slHour" type="range" min="5" max="19" step="0.5" value="10" oninput="render3D()"/><span id="lblHour">10.0</span></label>
     <label>{html.escape(t_color)}: <select id="selColor" onchange="render3D()"><option value="elev">Elevation (m)</option><option value="slope">Slope (deg)</option></select></label>
+    <label>{html.escape("阵列着色" if is_zh else "Array Color")}: <select id="selTableColor" onchange="render3D()"><option value="array">Array</option><option value="shadow_heatmap">Shadow Heatmap (%)</option><option value="mppt_cluster">MPPT Cluster</option></select></label>
     <label><input id="chkShadows" type="checkbox" checked onchange="render3D()"/> Shadows</label>
     <label><input id="chkTin" type="checkbox" checked onchange="render3D()"/> DEM TIN</label>
     <label>Engine: <select id="selEngine" onchange="render3D()"><option value="auto">Auto (WebGL2)</option><option value="webgl2">WebGL2 GPU</option><option value="canvas2d">Canvas 2D</option></select></label>
@@ -521,8 +528,11 @@ window.addEventListener('mousemove', e => {{
   render3D();
 }});
 
-function solarVec(month, hour, latDeg) {{
-  const doy = Math.round((month - 0.5) * 30.4);
+function doyToLabel(doy) {{
+  const d = new Date(Date.UTC(2025, 0, Math.max(1, Math.min(365, doy))));
+  return `${{['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][d.getUTCMonth()]}} ${{d.getUTCDate()}}`;
+}}
+function solarVec(doy, hour, latDeg) {{
   const decl = 23.44 * Math.PI / 180 * Math.sin(2 * Math.PI * (284 + doy) / 365);
   const lat = latDeg * Math.PI / 180, ha = (hour - 12) * 15 * Math.PI / 180;
   const sinAlt = Math.sin(lat) * Math.sin(decl) + Math.cos(lat) * Math.cos(decl) * Math.cos(ha);
@@ -530,7 +540,13 @@ function solarVec(month, hour, latDeg) {{
   const cosAz = (Math.sin(decl) - Math.sin(lat) * sinAlt) / Math.max(1e-6, Math.cos(lat) * Math.cos(alt));
   let az = Math.acos(Math.max(-1, Math.min(1, cosAz)));
   if (hour > 12) az = 2 * Math.PI - az;
-  return {{ alt, az, sx: Math.cos(alt) * Math.sin(az), sy: Math.cos(alt) * Math.cos(az), sz: Math.sin(alt) }};
+  // PVsyst native horizontal frame: +X = West (-East), +Y = South (-North), +Z = Up
+  return {{ alt, az, sx: -Math.cos(alt) * Math.sin(az), sy: -Math.cos(alt) * Math.cos(az), sz: Math.sin(alt) }};
+}}
+function tableFill2D(t, mode) {{
+  if (mode === 'mppt_cluster' && typeof t.group === 'number') return ['#0ea5e9','#10b981','#f59e0b','#ef4444','#a855f7','#ec4899','#14b8a6','#f97316','#84cc16','#6366f1','#eab308','#06b6d4'][t.group % 12];
+  if (mode === 'shadow_heatmap' && typeof t.shade === 'number') return ramp(Math.min(1, t.shade / 35.0));
+  return '#1d4ed8';
 }}
 function project(p) {{
   const x = p[0] - cx, y = p[1] - cy, z = p[2] - cz;
@@ -551,19 +567,22 @@ function drawPoly(pts3, fill, stroke, lw=1) {{
   if (fill) {{ ctx3.fillStyle = fill; ctx3.fill(); }}
   if (stroke) {{ ctx3.strokeStyle = stroke; ctx3.lineWidth = lw; ctx3.stroke(); }}
 }}
+if (sc.has_shading_data && document.getElementById('selTableColor')) document.getElementById('selTableColor').value = 'shadow_heatmap';
 function render3D() {{
-  const m = +document.getElementById('slMonth').value, h = +document.getElementById('slHour').value;
-  document.getElementById('lblMonth').textContent = m; document.getElementById('lblHour').textContent = h.toFixed(1);
+  const doy = +document.getElementById('slDay').value, h = +document.getElementById('slHour').value;
+  document.getElementById('lblDay').textContent = doyToLabel(doy); document.getElementById('lblHour').textContent = h.toFixed(1);
   const latDeg = sc.latitude_deg ?? 35;
-  const sun = solarVec(m, h, latDeg), colMode = document.getElementById('selColor').value;
+  const sun = solarVec(doy, h, latDeg), colMode = document.getElementById('selColor').value;
+  const tblColorMode = (document.getElementById('selTableColor') || {{ value: 'array' }}).value;
   const showShd = document.getElementById('chkShadows').checked && sun.sz > 0.04, showTin = document.getElementById('chkTin').checked;
   const areaTxt = sc.area_m2 !== null && sc.area_m2 !== undefined ? `${{sc.area_m2}} m2` : '-', shdNote = sc.terrain_tris.length ? ' (flat-ground shadow proj.)' : '';
+  const shdSum = sc.shade_mppt_summary ? `\nBVH Shading: ${{sc.shade_mppt_summary.overall_beam_loss_pct}}% avg | MPPT groups: ${{sc.shade_mppt_summary.group_count}} (var -${{sc.shade_mppt_summary.variance_reduction_pct}}%)` : '';
   const engReq = (document.getElementById('selEngine') || {{ value: 'auto' }}).value;
   if (glRenderer && engReq !== 'canvas2d') {{
     cv3.style.display = 'none'; cv3Gl.style.display = 'block';
-    const dtMs = glRenderer.render(cam, sun, {{ showTin, showShadows: showShd, colMode }});
+    const dtMs = glRenderer.render(cam, sun, {{ showTin, showShadows: showShd, colMode, tblColorMode }});
     const fps = Math.min(240, Math.round(1000 / Math.max(0.5, dtMs)));
-    document.getElementById('hud3d').textContent = `Renderer: WebGL2 GPU (${{dtMs.toFixed(1)}} ms · ~${{fps}} fps) | Site: ${{areaTxt}} | Tables: ${{sc.tables.length}} | Exclusions: ${{sc.exclusion_zones.length}}\nDEM: ${{sc.terrain_tris.length}} tris (${{sc.elev_range[0]}}-${{sc.elev_range[1]}} m, max slope ${{sc.max_slope_deg}} deg)\nSun: Alt ${{(sun.alt*180/Math.PI).toFixed(1)}} deg / Az ${{(sun.az*180/Math.PI).toFixed(1)}} deg (Lat ${{latDeg}} deg)${{shdNote}}`;
+    document.getElementById('hud3d').textContent = `Renderer: WebGL2 GPU (${{dtMs.toFixed(1)}} ms · ~${{fps}} fps) | Site: ${{areaTxt}} | Tables: ${{sc.tables.length}} | Exclusions: ${{sc.exclusion_zones.length}}\nDEM: ${{sc.terrain_tris.length}} tris (${{sc.elev_range[0]}}-${{sc.elev_range[1]}} m, max slope ${{sc.max_slope_deg}} deg)\nSun (${{doyToLabel(doy)}} ${{h.toFixed(1)}}h): Alt ${{(sun.alt*180/Math.PI).toFixed(1)}} deg / Az ${{(sun.az*180/Math.PI).toFixed(1)}} deg (Lat ${{latDeg}} deg)${{shdNote}}${{shdSum}}`;
     return;
   }}
   if (cv3Gl) cv3Gl.style.display = 'none';
@@ -588,7 +607,7 @@ function render3D() {{
   (sc.tables || []).forEach(t => {{
     const pts = tableCorners(t);
     if (showShd) faces.push({{ pts: castShadow(pts), depth: -500, fill: 'rgba(2,6,23,0.42)', stroke: null }});
-    faces.push({{ pts, depth: pts.reduce((a,p)=>a+project(p)[2],0)/4, fill: '#1d4ed8', stroke: '#93c5fd' }});
+    faces.push({{ pts, depth: pts.reduce((a,p)=>a+project(p)[2],0)/4, fill: tableFill2D(t, tblColorMode), stroke: '#93c5fd' }});
   }});
   (sc.obstacles || []).forEach(o => {{
     const x0 = o.x - o.w/2, x1 = o.x + o.w/2, y0 = o.y - o.d/2, y1 = o.y + o.d/2, z0 = o.z, z1 = o.z + o.h;
@@ -857,6 +876,12 @@ def maybe_write_design_preview_html(
         scene["tables"] = g3d["tables"]
     elif isinstance(prev.get("tables"), list):
         scene["tables"] = prev["tables"]
+    shd_mppt = u_sum.get("shade_aware_mppt") if isinstance(u_sum, dict) else None
+    if isinstance(shd_mppt, dict) and shd_mppt.get("enabled"):
+        if not scene.get("tables") and isinstance(shd_mppt.get("analyzed_tables"), list):
+            scene["tables"] = shd_mppt["analyzed_tables"]
+        scene["table_shading_pct"], scene["table_mppt_group"] = shd_mppt.get("table_shading_pct"), shd_mppt.get("table_mppt_group")
+        scene["shade_mppt_summary"] = {k: shd_mppt.get(k) for k in ("overall_beam_loss_pct", "group_count", "variance_reduction_pct")}
     scene["installed_dc_kw"] = prev.get("installed_dc_kw") or spec.get("target_dc_kw")
     res = generate_interactive_preview_html(
         workspace=workspace,

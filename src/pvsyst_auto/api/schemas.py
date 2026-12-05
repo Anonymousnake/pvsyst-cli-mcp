@@ -462,6 +462,8 @@ class SingleDesignRequest(_StrictModel):
     p50_p90: P50P90Spec | None = None
     horizon: HorizonRequest | None = None
     subarrays: Annotated[list[ExplicitSubarraySpec], Field(min_length=1, max_length=32)] | None = None
+    shade_aware_mppt: StrictBool = False
+    shade_mppt_groups: Annotated[StrictInt, Field(ge=2, le=12)] | None = None
 class SourceTextRequest(_StrictModel):
     """One caller-declared source; its text is checked here and never returned."""
     kind: Literal["manufacturer", "site", "assumption"]
