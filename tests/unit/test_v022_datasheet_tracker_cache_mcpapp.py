@@ -231,7 +231,7 @@ class TestV022DatasheetTrackerCacheMcpApp(unittest.TestCase):
             cli = _FakeCli()
             with patch.dict(os.environ, {"PVSYST_STATE_DIR": str(state_dir)}):
                 cdir = get_sweep_cache_dir(ws)
-                self.assertTrue(str(cdir).startswith(str(state_dir)))
+                self.assertTrue(cdir.resolve().is_relative_to(state_dir.resolve()))
                 self.assertFalse((ws / "sweep_cache").exists())
 
                 # Real batch.py expanded schema (id / parameters / comment) + real rank_batch_scenarios!
