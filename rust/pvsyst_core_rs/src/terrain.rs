@@ -280,7 +280,7 @@ pub struct TerrainGridIndex {
 
 impl TerrainGridIndex {
     #[inline]
-    fn sample_inner(&self, x: f64, y: f64) -> (f64, (f64, f64, f64)) {
+    pub(crate) fn sample_inner(&self, x: f64, y: f64) -> (f64, (f64, f64, f64)) {
         let gx_f = (x - self.min_x) * self.inv_cell_x;
         let gy_f = (y - self.min_y) * self.inv_cell_y;
         if gx_f >= -1.0 && gy_f >= -1.0 {
@@ -321,6 +321,27 @@ impl TerrainGridIndex {
             }
         }
         (best_z, best_normal)
+    }
+
+    #[inline]
+    pub(crate) fn slope_deg_along_direction_inner(
+        &self,
+        x: f64,
+        y: f64,
+        dx: f64,
+        dy: f64,
+        span_m: f64,
+    ) -> f64 {
+        let mag = dx.hypot(dy);
+        if mag <= 1e-9 {
+            return 0.0;
+        }
+        let ux = dx / mag;
+        let uy = dy / mag;
+        let half = (0.5 * span_m).max(0.5);
+        let z0 = self.sample_inner(x - ux * half, y - uy * half).0;
+        let z1 = self.sample_inner(x + ux * half, y + uy * half).0;
+        (z1 - z0).atan2(2.0 * half).to_degrees()
     }
 }
 

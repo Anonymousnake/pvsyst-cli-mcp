@@ -531,46 +531,63 @@ def plan_ground_polygon_layout(
     min_width_u = cell_w * cs + slope_shift
     poly_rot = [_rotate(x, y, rot_rad) for x, y in poly_world]
     excl_rot = [[_rotate(x, y, rot_rad) for x, y in p] for p in excl_world]
-    vs = [p[1] for p in poly_rot]
-    v, v_max = min(vs) + setback, max(vs) - setback
     tables: list[dict[str, Any]] = []
     row_idx = 0
-    while v + proj_depth <= v_max + 1e-6:
-        scan_offset = min(1e-4, proj_depth / 2)
-        front_iv = _scanline_intervals(v + scan_offset, poly_rot)
-        back_iv = _scanline_intervals(v + proj_depth - scan_offset, poly_rot)
-        overlaps = [(lo, hi) for a0, a1 in front_iv for b0, b1 in back_iv
-                    if (hi := min(a1, b1) - setback) - (lo := max(a0, b0) + setback) >= min_width_u - 1e-6]
-        if excl_rot:
-            overlaps = subtract_exclusions_from_intervals(overlaps, excl_rot, v, v + proj_depth, min_length=min_width_u - 1e-6)
-        row_tables = 0
-        for seg_lo, seg_hi in overlaps:
-            u = seg_lo
-            while u + min_width_u <= seg_hi + 1e-6:
-                avail_u = seg_hi - u - slope_shift + spacing_x_m * cs + 1e-6
-                max_avail = int(math.floor(avail_u / (col_step * cs))) if avail_u > 0 else 0
-                if max_table_columns is not None:
-                    max_avail = min(max_avail, max_table_columns)
-                fitted = next((k for k in range(max_avail, 0, -1)
-                               if _rect_inside_polygon(u, u + (k * cell_w + (k - 1) * spacing_x_m) * cs + slope_shift, v, v + proj_depth, poly_rot, setback)
-                               and (not excl_rot or not rect_overlaps_any_polygon(u, u + (k * cell_w + (k - 1) * spacing_x_m) * cs + slope_shift, v, v + proj_depth, excl_rot))), 0)
-                if fitted > 0:
-                    span = fitted * cell_w + (fitted - 1) * spacing_x_m
-                    wx, wy = _rotate(u + 0.5 * span * cs + left_bias, v + proj_depth, -rot_rad)
-                    row_tables += 1
-                    tables.append({
-                        "name": f"GroundRow{row_idx + 1:02d}_T{row_tables:02d}", "row_index": row_idx + 1,
-                        "module_rows": module_rows, "module_columns": fitted, "module_count": module_rows * fitted,
-                        "long_shed_m": round(span, 6), "larg_shed_m": round(larg_shed, 6),
-                        "origin_m": [round(wx, 6), round(wy, 6), round(clearance, 6)],
-                        "tilt_deg": tilt, "azimuth_deg": azim, "base_slope_deg": base_slope,
-                    })
-                    u += span * cs + slope_shift + max(spacing_x_m, 0.5)
-                else:
-                    u += col_step * cs
-        if row_tables > 0:
-            row_idx += 1
-        v += pitch
+    from pvsyst_auto._accel import get_rust_core
+    rs = get_rust_core()
+    if rs is not None and hasattr(rs, "plan_ground_polygon_layout_rs"):
+        rs_rows = rs.plan_ground_polygon_layout_rs(
+            poly_world, excl_world, azim, pitch, cell_w, spacing_x_m,
+            setback, proj_depth, base_slope, rise_z, max_table_columns,
+        )
+        for r_i, t_i, fitted, span, wx, wy in rs_rows:
+            row_idx = r_i
+            tables.append({
+                "name": f"GroundRow{r_i:02d}_T{t_i:02d}", "row_index": r_i,
+                "module_rows": module_rows, "module_columns": fitted, "module_count": module_rows * fitted,
+                "long_shed_m": round(span, 6), "larg_shed_m": round(larg_shed, 6),
+                "origin_m": [round(wx, 6), round(wy, 6), round(clearance, 6)],
+                "tilt_deg": tilt, "azimuth_deg": azim, "base_slope_deg": base_slope,
+            })
+    else:
+        vs = [p[1] for p in poly_rot]
+        v, v_max = min(vs) + setback, max(vs) - setback
+        while v + proj_depth <= v_max + 1e-6:
+            scan_offset = min(1e-4, proj_depth / 2)
+            front_iv = _scanline_intervals(v + scan_offset, poly_rot)
+            back_iv = _scanline_intervals(v + proj_depth - scan_offset, poly_rot)
+            overlaps = [(lo, hi) for a0, a1 in front_iv for b0, b1 in back_iv
+                        if (hi := min(a1, b1) - setback) - (lo := max(a0, b0) + setback) >= min_width_u - 1e-6]
+            if excl_rot:
+                overlaps = subtract_exclusions_from_intervals(overlaps, excl_rot, v, v + proj_depth, min_length=min_width_u - 1e-6)
+            row_tables = 0
+            for seg_lo, seg_hi in overlaps:
+                u = seg_lo
+                while u + min_width_u <= seg_hi + 1e-6:
+                    avail_u = seg_hi - u - slope_shift + spacing_x_m * cs + 1e-6
+                    max_avail = int(math.floor(avail_u / (col_step * cs))) if avail_u > 0 else 0
+                    if max_table_columns is not None:
+                        max_avail = min(max_avail, max_table_columns)
+                    fitted = next((k for k in range(max_avail, 0, -1)
+                                   if _rect_inside_polygon(u, u + (k * cell_w + (k - 1) * spacing_x_m) * cs + slope_shift, v, v + proj_depth, poly_rot, setback)
+                                   and (not excl_rot or not rect_overlaps_any_polygon(u, u + (k * cell_w + (k - 1) * spacing_x_m) * cs + slope_shift, v, v + proj_depth, excl_rot))), 0)
+                    if fitted > 0:
+                        span = fitted * cell_w + (fitted - 1) * spacing_x_m
+                        wx, wy = _rotate(u + 0.5 * span * cs + left_bias, v + proj_depth, -rot_rad)
+                        row_tables += 1
+                        tables.append({
+                            "name": f"GroundRow{row_idx + 1:02d}_T{row_tables:02d}", "row_index": row_idx + 1,
+                            "module_rows": module_rows, "module_columns": fitted, "module_count": module_rows * fitted,
+                            "long_shed_m": round(span, 6), "larg_shed_m": round(larg_shed, 6),
+                            "origin_m": [round(wx, 6), round(wy, 6), round(clearance, 6)],
+                            "tilt_deg": tilt, "azimuth_deg": azim, "base_slope_deg": base_slope,
+                        })
+                        u += span * cs + slope_shift + max(spacing_x_m, 0.5)
+                    else:
+                        u += col_step * cs
+            if row_tables > 0:
+                row_idx += 1
+            v += pitch
     if not tables:
         raise ValueError("No PV tables fit inside site_polygon with the requested pitch_m, tilt, and setback_m")
     site_area = polygon_area(poly_world)

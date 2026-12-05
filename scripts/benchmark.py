@@ -390,6 +390,29 @@ def _bench_3d_scene() -> dict[str, Any]:
     _tagged, orients = cluster_fixed_pvc_orientations(tables, tolerance_deg=4.0, max_orientations=8)
     t5 = time.perf_counter()
 
+    # Utility-scale 3D polygon tracker layout + 3-segment articulated DEM draping + 3D cable routing (v0.23.0)
+    from pvsyst_auto.engineering.electrical_bom import compute_electrical_bom_and_routing
+    from pvsyst_auto.scene.tracker_layout import drape_tracker_tables_on_terrain, plan_tracker_polygon_layout
+    site_u = [[0.0, 0.0], [1000.0, 0.0], [1000.0, 500.0], [650.0, 500.0], [650.0, 800.0], [0.0, 800.0]]
+    excl_u = [[[120.0 + 90.0 * k, 120.0 + 45.0 * (k % 3)], [155.0 + 90.0 * k, 120.0 + 45.0 * (k % 3)],
+               [155.0 + 90.0 * k, 155.0 + 45.0 * (k % 3)], [120.0 + 90.0 * k, 155.0 + 45.0 * (k % 3)]] for k in range(8)]
+    t6 = time.perf_counter()
+    lay_u = plan_tracker_polygon_layout(
+        site_u, axis_azimuth_deg=5.0, pitch_ew_m=6.5, module_width_m=1.134, module_length_m=2.278,
+        module_rows=1, setback_m=3.0, max_table_columns=56, n_mod_serie=28, exclusion_zones=excl_u,
+    )
+    t7 = time.perf_counter()
+    draped_u = drape_tracker_tables_on_terrain(
+        lay_u["tables"], mesh, ground_clearance_m=1.5, follow_slope=True,
+        max_axis_tilt_deg=15.0, articulated_segments=3, max_joint_angle_deg=2.5,
+    )
+    t8 = time.perf_counter()
+    bom_u = compute_electrical_bom_and_routing(
+        electrical={"n_inverters": 40, "n_strings_total": lay_u["total_strings"], "modules_per_string": 28, "vmp_stc": 44.12, "imp_stc": 13.6, "inverter_ac_kw": 250.0},
+        tables=lay_u["tables"], terrain=mesh, options={"use_combiners": True, "strings_per_combiner": 16},
+    )
+    t9 = time.perf_counter()
+
     return {
         "terrain_triangulate_500_ms": round((t1 - t0) * 1000, 2),
         "terrain_triangles": len(tris),
@@ -398,6 +421,12 @@ def _bench_3d_scene() -> dict[str, Any]:
         "terrain_z_checksum": round(z_sum, 3),
         "pvc_cluster_3000_ms": round((t5 - t4) * 1000, 2),
         "pvc_orientations": len(orients),
+        "utility_tracker_layout_ms": round((t7 - t6) * 1000, 2),
+        "utility_tracker_count": lay_u["tracker_count"],
+        "utility_drape_3seg_ms": round((t8 - t7) * 1000, 2),
+        "utility_drape_segments": len(draped_u),
+        "utility_3d_routing_ms": round((t9 - t8) * 1000, 2),
+        "utility_dc_routes": len(bom_u["routes"]["dc_routes"]),
     }
 
 
@@ -456,6 +485,9 @@ def _print_report(results: dict[str, Any], baseline: dict[str, Any] | None = Non
         ("terrain_mesh_init_ms", " ms"),
         ("terrain_sample_1000_ms", " ms"),
         ("pvc_cluster_3000_ms", " ms"),
+        ("utility_tracker_layout_ms", " ms"),
+        ("utility_drape_3seg_ms", " ms"),
+        ("utility_3d_routing_ms", " ms"),
     ]:
         print(f"  {k:28s}: {_fmt('scene_3d', k, u)}")
 

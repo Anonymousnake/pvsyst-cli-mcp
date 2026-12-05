@@ -250,7 +250,10 @@ def _normalize_3d_scene_payload(scene: dict[str, Any] | None, *, workspace: Path
                 "tilt_deg": tilt,
                 "azimuth_deg": azim,
             }, t_idx)
-        tables.append({"corners": [[round(c[0], 3), round(c[1], 3), round(c[2], 3)] for c in corners_3d]})
+        entry_t: dict[str, Any] = {"corners": [[round(c[0], 3), round(c[1], 3), round(c[2], 3)] for c in corners_3d]}
+        if "axis_azimuth_deg" in tbl or "axis_tilt_deg" in tbl:
+            entry_t["tracker"] = True
+        tables.append(entry_t)
 
     obstacles: list[dict[str, Any]] = []
     for obs in (sc.get("obstacles") or ()):
@@ -398,6 +401,8 @@ def generate_interactive_preview_html(
         "<div class='gate-banner'>[DIAGNOSTIC ONLY] Verification Gate blocked — for engineering layout/diagnostic review only.</div>"
         if gate_blocked else ""
     )
+    from pvsyst_auto.workflows._preview_webgl import MCP_APP_BRIDGE_JS, WEBGL2_RENDERER_JS as webgl2_js
+    mcp_bridge_js = MCP_APP_BRIDGE_JS.replace("__PVSYST_SELF_NAME__", json.dumps(output_path.name))
     t_3d = "3D 地形、阵列与实时日照阴影" if is_zh else "3D Site, Terrain & Solar Shadows"
     t_8760 = "8760h 全年发电与储能热力图" if is_zh else "8760h Generation & BESS Heatmap"
     t_spot = "现货电价与储能调度" if is_zh else "Spot Price & BESS Dispatch"
@@ -446,10 +451,11 @@ def generate_interactive_preview_html(
     <label>{html.escape(t_color)}: <select id="selColor" onchange="render3D()"><option value="elev">Elevation (m)</option><option value="slope">Slope (deg)</option></select></label>
     <label><input id="chkShadows" type="checkbox" checked onchange="render3D()"/> Shadows</label>
     <label><input id="chkTin" type="checkbox" checked onchange="render3D()"/> DEM TIN</label>
+    <label>Engine: <select id="selEngine" onchange="render3D()"><option value="auto">Auto (WebGL2)</option><option value="webgl2">WebGL2 GPU</option><option value="canvas2d">Canvas 2D</option></select></label>
     <button onclick="resetCam(false)">{html.escape(t_reset)}</button>
     <button onclick="resetCam(true)">{html.escape(t_top)}</button>
   </div>
-  <div class="canvas-box"><canvas id="view3d" width="1200" height="620"></canvas><div class="hud" id="hud3d"></div></div>
+  <div class="canvas-box"><canvas id="view3d" width="1200" height="620"></canvas><canvas id="view3dGl" width="1200" height="620" style="width:100%;height:620px;display:none;cursor:grab"></canvas><div class="hud" id="hud3d"></div></div>
 </section>
 <section id="tab8760" class="pane">
   <div class="toolbar">
@@ -497,10 +503,15 @@ function tableCorners(t) {{
   }}
 }})();
 function resetCam(top) {{ cam = top ? {{ yaw:0, pitch:1.52, zoom:1.05, panX:0, panY:0 }} : {{ yaw:-0.65, pitch:0.62, zoom:1.0, panX:0, panY:0 }}; render3D(); }}
-const cv3 = document.getElementById('view3d'), ctx3 = cv3.getContext('2d');
+const cv3 = document.getElementById('view3d'), ctx3 = cv3.getContext('2d'), cv3Gl = document.getElementById('view3dGl');
+{webgl2_js}
+const glRenderer = (typeof createWebGL2Renderer === 'function' && cv3Gl) ? createWebGL2Renderer(cv3Gl, sc, {{ cx, cy, cz, span }}) : null;
 let dragMode = null, lx = 0, ly = 0;
-cv3.addEventListener('contextmenu', e => e.preventDefault());
-cv3.addEventListener('mousedown', e => {{ dragMode = (e.button === 2 || e.shiftKey) ? 'pan' : 'orbit'; lx = e.clientX; ly = e.clientY; }});
+[cv3, cv3Gl].filter(Boolean).forEach(el => {{
+  el.addEventListener('contextmenu', e => e.preventDefault());
+  el.addEventListener('mousedown', e => {{ dragMode = (e.button === 2 || e.shiftKey) ? 'pan' : 'orbit'; lx = e.clientX; ly = e.clientY; }});
+  el.addEventListener('wheel', e => {{ e.preventDefault(); cam.zoom = Math.max(0.25, Math.min(8.0, cam.zoom * (e.deltaY > 0 ? 0.9 : 1.11))); render3D(); }}, {{ passive:false }});
+}});
 window.addEventListener('mouseup', () => dragMode = null);
 window.addEventListener('mousemove', e => {{
   if (!dragMode) return;
@@ -509,7 +520,6 @@ window.addEventListener('mousemove', e => {{
   else {{ cam.panX += dx; cam.panY += dy; }}
   render3D();
 }});
-cv3.addEventListener('wheel', e => {{ e.preventDefault(); cam.zoom = Math.max(0.25, Math.min(6.0, cam.zoom * (e.deltaY > 0 ? 0.9 : 1.11))); render3D(); }}, {{ passive:false }});
 
 function solarVec(month, hour, latDeg) {{
   const doy = Math.round((month - 0.5) * 30.4);
@@ -546,8 +556,19 @@ function render3D() {{
   document.getElementById('lblMonth').textContent = m; document.getElementById('lblHour').textContent = h.toFixed(1);
   const latDeg = sc.latitude_deg ?? 35;
   const sun = solarVec(m, h, latDeg), colMode = document.getElementById('selColor').value;
-  const showShd = document.getElementById('chkShadows').checked && sun.sz > 0.04;
-  const showTin = document.getElementById('chkTin').checked;
+  const showShd = document.getElementById('chkShadows').checked && sun.sz > 0.04, showTin = document.getElementById('chkTin').checked;
+  const areaTxt = sc.area_m2 !== null && sc.area_m2 !== undefined ? `${{sc.area_m2}} m2` : '-', shdNote = sc.terrain_tris.length ? ' (flat-ground shadow proj.)' : '';
+  const engReq = (document.getElementById('selEngine') || {{ value: 'auto' }}).value;
+  if (glRenderer && engReq !== 'canvas2d') {{
+    cv3.style.display = 'none'; cv3Gl.style.display = 'block';
+    const dtMs = glRenderer.render(cam, sun, {{ showTin, showShadows: showShd, colMode }});
+    const fps = Math.min(240, Math.round(1000 / Math.max(0.5, dtMs)));
+    document.getElementById('hud3d').textContent = `Renderer: WebGL2 GPU (${{dtMs.toFixed(1)}} ms · ~${{fps}} fps) | Site: ${{areaTxt}} | Tables: ${{sc.tables.length}} | Exclusions: ${{sc.exclusion_zones.length}}\nDEM: ${{sc.terrain_tris.length}} tris (${{sc.elev_range[0]}}-${{sc.elev_range[1]}} m, max slope ${{sc.max_slope_deg}} deg)\nSun: Alt ${{(sun.alt*180/Math.PI).toFixed(1)}} deg / Az ${{(sun.az*180/Math.PI).toFixed(1)}} deg (Lat ${{latDeg}} deg)${{shdNote}}`;
+    return;
+  }}
+  if (cv3Gl) cv3Gl.style.display = 'none';
+  cv3.style.display = 'block';
+  const t2d0 = performance.now();
   ctx3.clearRect(0, 0, cv3.width, cv3.height);
   const faces = [];
   if (showTin && sc.terrain_tris.length) {{
@@ -580,12 +601,8 @@ function render3D() {{
   faces.forEach(f => drawPoly(f.pts, f.fill, f.stroke, 0.8));
   if (sc.site_polygon.length >= 3) drawPoly(sc.site_polygon.map(p => [p[0], p[1], baseZ + 0.05]), null, '#22c55e', 2.2);
   (sc.exclusion_zones || []).forEach(ex => drawPoly(ex.map(p => [p[0], p[1], baseZ + 0.08]), 'rgba(239,68,68,0.28)', '#ef4444', 1.8));
-  const areaTxt = sc.area_m2 !== null && sc.area_m2 !== undefined ? `${{sc.area_m2}} m2` : '-';
-  const shdNote = sc.terrain_tris.length ? ' (flat-ground shadow proj.)' : '';
-  document.getElementById('hud3d').textContent =
-    `Site: ${{areaTxt}} | Tables: ${{sc.tables.length}} | Exclusions: ${{sc.exclusion_zones.length}}\n` +
-    `DEM: ${{sc.terrain_tris.length}} tris (${{sc.elev_range[0]}}-${{sc.elev_range[1]}} m, max slope ${{sc.max_slope_deg}} deg)\n` +
-    `Sun: Alt ${{(sun.alt*180/Math.PI).toFixed(1)}} deg / Az ${{(sun.az*180/Math.PI).toFixed(1)}} deg (Lat ${{latDeg}} deg)${{shdNote}}`;
+  const dt2d = performance.now() - t2d0;
+  document.getElementById('hud3d').textContent = `Renderer: Canvas 2D (${{dt2d.toFixed(1)}} ms) | Site: ${{areaTxt}} | Tables: ${{sc.tables.length}} | Exclusions: ${{sc.exclusion_zones.length}}\nDEM: ${{sc.terrain_tris.length}} tris (${{sc.elev_range[0]}}-${{sc.elev_range[1]}} m, max slope ${{sc.max_slope_deg}} deg)\nSun: Alt ${{(sun.alt*180/Math.PI).toFixed(1)}} deg / Az ${{(sun.az*180/Math.PI).toFixed(1)}} deg (Lat ${{latDeg}} deg)${{shdNote}}`;
 }}
 // --- 8760h Heatmap, Seasonal Typical Day & Loss Waterfall ---
 const tel = DATA.telemetry;
@@ -681,38 +698,7 @@ function renderSpot() {{
   document.getElementById('lblSpotInfo').textContent = `${{spotD.label || 'BESS'}} (${{spotD.strategy || 'spot'}}) | Max |P|=${{kwMax.toFixed(1)}} kW`;
 }}
 render3D();
-// Zero-dep SEP-1865 MCP Apps JSON-RPC postMessage bridge (view-initiated handshake; no-op in standalone browser)
-if (window.parent && window.parent !== window) {{
-  const selfName = {json.dumps(output_path.name)};
-  window.addEventListener('message', (ev) => {{
-    const msg = ev && ev.data;
-    if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0') return;
-    if (msg.id === 1 && msg.result) {{
-      window.parent.postMessage({{ jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {{}} }}, '*');
-    }} else if (msg.method === 'ping' && msg.id !== undefined) {{
-      window.parent.postMessage({{ jsonrpc: '2.0', id: msg.id, result: {{}} }}, '*');
-    }} else if (msg.method === 'ui/notifications/tool-result' && msg.params) {{
-      const scRes = msg.params.structuredContent || {{}};
-      const uri = (msg.params._meta && msg.params._meta.ui && msg.params._meta.ui.resourceUri) || scRes.mcp_app_resource_uri || '';
-      const freshName = scRes.preview_html_name || scRes.interactive_3d_preview_name || '';
-      if (freshName && freshName !== selfName) {{
-        let b = document.getElementById('mcpRefreshBanner');
-        if (!b) {{
-          b = document.createElement('div');
-          b.id = 'mcpRefreshBanner';
-          b.style.cssText = 'background:#0ea5e9;color:#082f49;padding:6px 14px;font-size:12px;font-weight:600;';
-          document.body.insertBefore(b, document.body.firstChild);
-        }}
-        b.setAttribute('data-mcp-resource-uri', String(uri || freshName));
-        b.textContent = `Updated preview ready: ${{uri || freshName}} (re-read resource to refresh)`;
-      }}
-    }}
-  }});
-  window.parent.postMessage({{
-    jsonrpc: '2.0', id: 1, method: 'ui/initialize',
-    params: {{ protocolVersion: '2026-01-26', appInfo: {{ name: 'pvsyst-preview', version: '0.22.0' }}, appCapabilities: {{}} }},
-  }}, '*');
-}}
+{mcp_bridge_js}
 </script></body></html>"""
 
     return _commit_or_return_preview(

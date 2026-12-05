@@ -275,21 +275,52 @@ def _extract_string_anchors(
     if sum(counts) == 0:
         counts[0] = n_strings_total
 
+    rs_idx = getattr(terrain, "_rs_index", None)
+    active_tables = [(orig_i, g, cnt) for (orig_i, g), cnt in zip(indexed, counts) if cnt > 0]
+    if rs_idx is not None and active_tables:
+        ctr_zs = [z for z, _ in rs_idx.sample_batch([(g["x"], g["y"]) for _, g, _ in active_tables])]
+        table_base_zs = [float(zv) if math.isfinite(float(zv)) else g["z"] for (_, g, _), zv in zip(active_tables, ctr_zs)]
+    else:
+        table_base_zs = [_sample_z(g["x"], g["y"], terrain, g["z"]) for _, g, _ in active_tables]
+
     str_idx = 0
-    for (orig_i, g), cnt in zip(indexed, counts):
-        if cnt <= 0:
-            continue
-        tx, ty, tz = g["x"], g["y"], _sample_z(g["x"], g["y"], terrain, g["z"])
+    raw_anchors: list[tuple[int, int, float, float, float]] = []
+    for (orig_i, g, cnt), tz in zip(active_tables, table_base_zs):
+        tx, ty = g["x"], g["y"]
         az_rad = math.radians(g["azimuth_deg"])
         dx_dir, dy_dir = math.cos(az_rad), -math.sin(az_rad)
         for s_i in range(cnt):
             frac = ((s_i + 0.5) / cnt) - 0.5 if cnt > 1 else 0.0
             sx = tx + frac * g["width_m"] * 0.8 * dx_dir
             sy = ty + frac * g["width_m"] * 0.8 * dy_dir
-            sz = _sample_z(sx, sy, terrain, tz)
             str_idx += 1
-            anchors.append({"string_index": str_idx, "table_index": orig_i + 1, "x": sx, "y": sy, "z": sz})
+            raw_anchors.append((str_idx, orig_i + 1, sx, sy, tz))
+    if rs_idx is not None and raw_anchors:
+        zs = [z for z, _ in rs_idx.sample_batch([(a[2], a[3]) for a in raw_anchors])]
+        for (si, ti, sx, sy, def_z), z_val in zip(raw_anchors, zs):
+            sz = float(z_val) if math.isfinite(float(z_val)) else def_z
+            anchors.append({"string_index": si, "table_index": ti, "x": sx, "y": sy, "z": sz})
+    else:
+        for si, ti, sx, sy, def_z in raw_anchors:
+            anchors.append({"string_index": si, "table_index": ti, "x": sx, "y": sy, "z": _sample_z(sx, sy, terrain, def_z)})
     return anchors, len(norm_tables)
+
+
+def _batch_manhattan_3d(
+    segments: list[tuple[tuple[float, float, float], tuple[float, float, float], bool]],
+    *,
+    terrain: Any = None,
+) -> list[tuple[list[tuple[float, float, float]], float]]:
+    """Compute a batch of 3D Manhattan terrain-sampled polylines via Rust when available."""
+    if not segments:
+        return []
+    from pvsyst_auto._accel import get_rust_core
+    rs = get_rust_core()
+    rs_idx = getattr(terrain, "_rs_index", None)
+    if rs is not None and hasattr(rs, "route_manhattan_3d_batch_rs") and (terrain is None or rs_idx is not None):
+        flat_segs = [(p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], rf) for p0, p1, rf in segments]
+        return rs.route_manhattan_3d_batch_rs(flat_segs, rs_idx)
+    return [_manhattan_3d_path(p0, p1, terrain=terrain, row_first=rf) for p0, p1, rf in segments]
 
 
 def _validate_position(pos: Any, name: str, terrain: Any) -> tuple[float, float, float]:
@@ -452,8 +483,10 @@ def compute_electrical_bom_and_routing(
                 combiners.append({"id": cb_id, "inverter_id": inv["id"], "string_count": len(cgrp), "x": cb_pt[0], "y": cb_pt[1], "z": cb_pt[2]})
 
                 max_str_vd = 0.0
-                for anc in cgrp:
-                    pts, g_len = _manhattan_3d_path((anc["x"], anc["y"], anc["z"]), cb_pt, terrain=terrain)
+                str_paths = _batch_manhattan_3d(
+                    [((anc["x"], anc["y"], anc["z"]), cb_pt, True) for anc in cgrp], terrain=terrain,
+                )
+                for anc, (pts, g_len) in zip(cgrp, str_paths):
                     l_1w = max(2.0, g_len * slack)
                     mm2, par, r_rt, vd_pct, ok_vd = _size_dc_cable(
                         length_1way_m=l_1w, i_design_a=1.25 * isc_stc, i_mp_a=imp_stc, v_mp_v=v_str_mp,
@@ -483,8 +516,10 @@ def compute_electrical_bom_and_routing(
                 dc_cable_meters_by_mm2[h_mm2] = dc_cable_meters_by_mm2.get(h_mm2, 0.0) + 2.0 * h_l1w * h_par
                 dc_routes.append({"kind": "homerun", "from": cb_id, "to": inv["id"], "points": h_pts, "length_1way_m": round(h_l1w, 2), "section_mm2": h_mm2, "parallel": h_par, "vdrop_pct": round(h_vd, 3), "vdrop_compliant": h_ok})
         else:
-            for anc in grp:
-                pts, g_len = _manhattan_3d_path((anc["x"], anc["y"], anc["z"]), inv_pt, terrain=terrain)
+            str_paths = _batch_manhattan_3d(
+                [((anc["x"], anc["y"], anc["z"]), inv_pt, True) for anc in grp], terrain=terrain,
+            )
+            for anc, (pts, g_len) in zip(grp, str_paths):
                 l_1w = max(2.0, g_len * slack)
                 mm2, par, r_rt, vd_pct, ok_vd = _size_dc_cable(
                     length_1way_m=l_1w, i_design_a=1.25 * isc_stc, i_mp_a=imp_stc, v_mp_v=v_str_mp,
@@ -514,9 +549,10 @@ def compute_electrical_bom_and_routing(
     ac_vdrop_compliant = True
     ac_sections_used: list[tuple[str, float, int, float]] = []
 
-    for inv in inverters:
-        inv_pt = (inv["x"], inv["y"], inv["z"])
-        a_pts, a_glen = _manhattan_3d_path(inv_pt, tx_pt, terrain=terrain, row_first=False)
+    ac_paths = _batch_manhattan_3d(
+        [((inv["x"], inv["y"], inv["z"]), tx_pt, False) for inv in inverters], terrain=terrain,
+    )
+    for inv, (a_pts, a_glen) in zip(inverters, ac_paths):
         a_l1w = max(5.0, a_glen * slack)
         iso_id, a_mm2, a_par, r_ph, a_vd, a_ok = _size_ac_cable(
             length_1way_m=a_l1w, i_ac_a=i_inv_ac, v_ac_ll_v=v_ac_ll, metal=ac_metal,

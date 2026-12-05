@@ -3,6 +3,7 @@
 mod bess;
 mod csv_parser;
 mod economics;
+mod layout3d;
 mod spot_dp;
 mod terrain;
 
@@ -22,6 +23,11 @@ fn _core_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(economics::run_monte_carlo_economics_rs, m)?)?;
     m.add_function(wrap_pyfunction!(terrain::triangulate_2d_rs, m)?)?;
     m.add_function(wrap_pyfunction!(terrain::cluster_pvc_orientations_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(layout3d::plan_ground_polygon_layout_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(layout3d::plan_tracker_polygon_layout_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(layout3d::drape_tracker_tables_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(layout3d::analyze_tracker_terrain_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(layout3d::route_manhattan_3d_batch_rs, m)?)?;
     m.add_class::<terrain::TerrainGridIndex>()?;
     Ok(())
 }
