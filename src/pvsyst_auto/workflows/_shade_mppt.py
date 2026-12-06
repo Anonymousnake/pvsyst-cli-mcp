@@ -425,6 +425,9 @@ def plan_shade_aware_mppt_grouping(
     spatial_weight: float = 0.15,
     max_imbalance_ratio: float = 1.25,
     pvsyst_frame: bool = True,
+    mismatch_weighted: bool = False,
+    cell_layout: str = "half_cut",
+    mlpe_eta: float = 0.988,
 ) -> dict[str, Any]:
     """End-to-end real-scene BVH shading + shade-aware MPPT/subarray grouping plan."""
     quads, centroids, obs_tris, trk_meta, src_idxs = extract_spec_3d_scene_geometry(
@@ -462,14 +465,59 @@ def plan_shade_aware_mppt_grouping(
         losses, profs, cents_use = losses_q, profs_q, centroids
 
     rs = get_rust_core()
+    mism_out: dict[str, Any] | None = None
+    losses_for_cluster, profs_for_cluster = losses, profs
+    if mismatch_weighted:
+        from pvsyst_auto.workflows._shade_mismatch import simulate_string_electrical_mismatch
+        pre_mism = simulate_string_electrical_mismatch(
+            latitude_deg=latitude_deg, table_quads=quads, obstacle_tris=obs_tris,
+            mppt_groups=[0] * len(quads), ghi_8760=ghi, dhi_8760=dhi,
+            cell_layout=cell_layout, pvsyst_frame=pvsyst_frame, mlpe_eta=mlpe_eta,
+            tracker_meta=trk_meta, skip_string_compare=True,
+        )
+        el_q = pre_mism["table_electrical_loss_pct"]
+        ep_q = pre_mism["table_mismatch_profiles_24d"]
+        if len(src_idxs) != len(tables):
+            n_src = len(tables)
+            agg_el = [0.0] * n_src
+            agg_ep = [[0.0] * 24 for _ in range(n_src)]
+            agg_en = [0] * n_src
+            for qi, si in enumerate(src_idxs):
+                agg_el[si] += el_q[qi]
+                for b in range(24):
+                    agg_ep[si][b] += ep_q[qi][b]
+                agg_en[si] += 1
+            valid_s = [i for i in range(n_src) if agg_en[i] > 0]
+            losses_for_cluster = [agg_el[i] / agg_en[i] for i in valid_s]
+            profs_for_cluster = [[agg_ep[i][b] / agg_en[i] for b in range(24)] for i in valid_s]
+        else:
+            losses_for_cluster = el_q
+            profs_for_cluster = ep_q
+
     if rs is not None and hasattr(rs, "cluster_shade_aware_mppt_rs"):
         assign, grp_means, b_var, c_var, v_red = rs.cluster_shade_aware_mppt_rs(
-            cents_use, losses, profs, int(n_groups), float(spatial_weight), float(max_imbalance_ratio),
+            cents_use, losses_for_cluster, profs_for_cluster, int(n_groups), float(spatial_weight), float(max_imbalance_ratio),
         )
     else:
         assign, grp_means, b_var, c_var, v_red = _cluster_mppt_py(
-            cents_use, losses, profs, int(n_groups), float(spatial_weight), float(max_imbalance_ratio),
+            cents_use, losses_for_cluster, profs_for_cluster, int(n_groups), float(spatial_weight), float(max_imbalance_ratio),
         )
+
+    if mismatch_weighted:
+        from pvsyst_auto.workflows._shade_mismatch import simulate_string_electrical_mismatch
+        if len(src_idxs) != len(tables):
+            valid_s = sorted(set(src_idxs))
+            s_to_pos = {si: pos for pos, si in enumerate(valid_s)}
+            quad_groups = [int(assign[s_to_pos[si]]) for si in src_idxs]
+        else:
+            quad_groups = [int(a) for a in assign]
+        mism_out = simulate_string_electrical_mismatch(
+            latitude_deg=latitude_deg, table_quads=quads, obstacle_tris=obs_tris,
+            mppt_groups=quad_groups, ghi_8760=ghi, dhi_8760=dhi,
+            cell_layout=cell_layout, pvsyst_frame=pvsyst_frame, mlpe_eta=mlpe_eta,
+            tracker_meta=trk_meta, skip_string_compare=False,
+        )
+        mism_out.pop("table_mismatch_profiles_24d", None)
 
     k_eff = len(grp_means)
     summary: list[dict[str, Any]] = []
@@ -498,6 +546,7 @@ def plan_shade_aware_mppt_grouping(
         "group_summary": summary,
         "table_shading_pct": [round(float(x), 3) for x in losses],
         "table_mppt_group": [int(a) for a in assign],
+        **({"electrical_mismatch": mism_out} if mism_out is not None else {}),
     }
 
 

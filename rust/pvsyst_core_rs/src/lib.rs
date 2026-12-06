@@ -1,6 +1,7 @@
 //! Native Rust (`PyO3`/`abi3`) accelerator kernels for `pvsyst_auto`.
 
 mod bess;
+mod bifacial_mismatch;
 mod bvh_shadow;
 mod csv_parser;
 mod economics;
@@ -63,6 +64,8 @@ fn _core_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(sizing_excel::build_xlsx_sheet_xml_rs, m)?)?;
     m.add_function(wrap_pyfunction!(mv_grading::plan_mv_collection_network_rs, m)?)?;
     m.add_function(wrap_pyfunction!(mv_grading::optimize_terrain_grading_and_piles_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(bifacial_mismatch::compute_bifacial_view_factor_3d_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(bifacial_mismatch::simulate_string_electrical_mismatch_rs, m)?)?;
     m.add_class::<terrain::TerrainGridIndex>()?;
     Ok(())
 }

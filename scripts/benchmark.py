@@ -837,6 +837,40 @@ def _bench_v029_mv_grading() -> dict[str, Any]:
     }
 
 
+def _bench_v030_bifacial_mismatch() -> dict[str, Any]:
+    from pvsyst_auto.workflows._bifacial_vf import compute_bifacial_view_factor_3d
+    from pvsyst_auto.workflows._bvh_surrogate import generate_clear_sky_meteo
+    from pvsyst_auto.workflows._shade_mppt import plan_shade_aware_mppt_grouping
+
+    ghi, dhi, _ = generate_clear_sky_meteo(32.0, n_hours=8760)
+    cands = [
+        {"tilt_deg": 15.0 + (i % 6) * 4.0, "pitch_m": 6.0 + (i // 6) * 0.8, "hub_height_m": 1.2 + (i % 3) * 0.4, "albedo": 0.25, "bifaciality": 0.78}
+        for i in range(24)
+    ]
+    t0 = time.perf_counter()
+    b_res, b_be = compute_bifacial_view_factor_3d(latitude_deg=32.0, candidates=cands, ghi_8760=ghi, dhi_8760=dhi)
+    t1 = time.perf_counter()
+
+    tables = [
+        {"origin_m": [float((i % 10) * 14.0), float((i // 10) * 9.0), 1.0], "long_shed_m": 11.0, "larg_shed_m": 4.2, "tilt_deg": 22.0, "azimuth_deg": 0.0}
+        for i in range(60)
+    ]
+    obs = [{"kind": "box", "x": 45.0, "y": 50.0, "z": 0.0, "width_m": 30.0, "depth_m": 6.0, "height_m": 15.0}]
+    t2 = time.perf_counter()
+    m_res = plan_shade_aware_mppt_grouping(
+        tables=tables, obstacles=obs, latitude_deg=32.0, n_groups=4,
+        ghi=ghi, dhi=dhi, mismatch_weighted=True, cell_layout="half_cut",
+    )
+    t3 = time.perf_counter()
+    return {
+        "bifacial_vf_24cand_8760h_ms": round((t1 - t0) * 1000.0, 2),
+        "bifacial_vf_backend": b_be,
+        "bifacial_gain_sample_pct": b_res[0]["bifacial_gain_pct"],
+        "diode_mismatch_60t_8760h_ms": round((t3 - t2) * 1000.0, 2),
+        "diode_mismatch_backend": m_res["electrical_mismatch"]["backend"],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run pvsyst-cli-mcp performance benchmarks.")
     parser.add_argument("--json", type=Path, default=None, help="Save benchmark metrics to JSON file.")
@@ -869,6 +903,7 @@ def main() -> int:
             "roof_pack_dxf": _bench_v027_roof_pack_dxf_shd(tmp_dir),
             "horizon_sizing_excel": _bench_v028_horizon_sizing_excel(),
             "mv_grading_piles": _bench_v029_mv_grading(),
+            "bifacial_mismatch": _bench_v030_bifacial_mismatch(),
         }
 
     _print_report(results, baseline)

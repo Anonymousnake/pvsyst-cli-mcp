@@ -337,15 +337,41 @@ def prescreen_pv_candidates_bvh(
         backend = "python_bvh"
 
     results: list[dict[str, Any]] = []
+    has_bifi = any(float(c.get("bifaciality") or 0.0) > 0.0 for c in candidates)
+    bifi_res: list[dict[str, Any]] | None = None
+    bifi_backend: str | None = None
+    if has_bifi:
+        from pvsyst_auto.workflows._bifacial_vf import compute_bifacial_view_factor_3d
+        bifi_res, bifi_backend = compute_bifacial_view_factor_3d(
+            latitude_deg=latitude_deg, candidates=candidates,
+            ghi_8760=ghi_8760, dhi_8760=dhi_8760, tamb_8760=tamb_8760, obstacle_tris=obs or None,
+        )
+
     for idx, (e_grid, e_array, glob_inc, glob_eff, shd_pct, pr) in enumerate(raw):
+        eg_f, ea_f, gi_f, ge_f, pr_f = float(e_grid), float(e_array), float(glob_inc), float(glob_eff), float(pr)
+        extra_bifi: dict[str, Any] = {}
+        if bifi_res is not None and float(candidates[idx].get("bifaciality") or 0.0) > 0.0:
+            br = bifi_res[idx]
+            bg_pct = float(br["bifacial_gain_pct"])
+            # Use exact hourly-clipped DC/AC bifacial energy (never exceeds inverter/grid cap!)
+            eg_f = float(br["e_grid_bifacial_kwh"])
+            ea_f = float(br["e_array_bifacial_kwh"])
+            ge_f = float(br["glob_eff_bifacial_kwh_m2"])
+            pr_f = (eg_f / (float(candidates[idx].get("dc_kw", 1000.0)) * gi_f)) if gi_f > 1.0 else pr_f
+            extra_bifi = {
+                "RearIrrad_pred_kwh_m2": br["rear_eff_kwh_m2"],
+                "BifacialGain_pred_pct": bg_pct,
+                "bifacial_vf_backend": bifi_backend,
+            }
         results.append({
             "scenario_index": idx,
-            "E_Grid_pred_kwh": round(float(e_grid), 2),
-            "EArray_pred_kwh": round(float(e_array), 2),
-            "GlobInc_pred_kwh_m2": round(float(glob_inc), 2),
-            "GlobEff_pred_kwh_m2": round(float(glob_eff), 2),
+            "E_Grid_pred_kwh": round(eg_f, 2),
+            "EArray_pred_kwh": round(ea_f, 2),
+            "GlobInc_pred_kwh_m2": round(gi_f, 2),
+            "GlobEff_pred_kwh_m2": round(ge_f, 2),
             "ShdBeamLoss_pred_pct": round(float(shd_pct), 3),
-            "PR_pred": round(float(pr), 4),
+            "PR_pred": round(pr_f, 4),
+            **extra_bifi,
         })
     return results, backend
 
@@ -398,8 +424,31 @@ def _extract_variant_site_context(workspace: Path, proj: str, var: str) -> dict[
                         fv = float(v_str)
                         if 5.0 <= fv <= 85.0:
                             ctx["phi_max_deg"] = fv
+                    elif k == "BiFacialityFactor" and "pvBiFacial" in txt:
+                        fv = float(v_str)
+                        if 0.0 < fv <= 1.0:
+                            ctx["bifaciality"] = fv
+                    elif k == "GroundAlbedo" and "pvBiFacial" in txt:
+                        fv = float(v_str)
+                        if 0.0 <= fv <= 0.95:
+                            ctx["albedo"] = fv
+                    elif k == "RearShdFactor" and "pvBiFacial" in txt:
+                        fv = float(v_str)
+                        if 0.0 <= fv <= 0.5:
+                            ctx["rear_structure_shading_frac"] = fv
+                    elif k == "MismatchLossFactor" and "pvBiFacial" in txt:
+                        fv = float(v_str)
+                        if 0.0 <= fv <= 0.5:
+                            ctx["rear_mismatch_frac"] = fv
+                    elif k == "HeightGr" and "pvBiFacial" in txt:
+                        fv = float(v_str)
+                        if fv > 0.0:
+                            ctx["height_over_ground"] = fv
                 except ValueError:
                     continue
+        if "height_over_ground" in ctx and "hub_height_m" not in ctx:
+            hg = float(ctx["height_over_ground"])
+            ctx["hub_height_m"] = hg if ctx["is_tracker"] else (hg + 0.5 * ctx["collector_width_m"] * math.sin(math.radians(ctx["tilt_deg"])))
         ctx["obstacle_tris"] = []
         try:
             from pvsyst_auto.workflows._shade_mppt import extract_variant_3d_obstacles
@@ -485,6 +534,17 @@ def run_physics_bvh_batch_sweep(
         for gk in ("grid_limitation_kw", "grid_limit_kw"):
             if gk in params and float(params[gk]) > 0.0:
                 c["grid_limit_kw"] = float(params[gk])
+        for bk in ("bifaciality", "bifaciality_factor"):
+            if bk in params:
+                c["bifaciality"] = float(params[bk])
+        for hk in ("height_over_ground", "height_above_ground", "ground_clearance_m"):
+            if hk in params and float(params[hk]) > 0.0:
+                hg = float(params[hk])
+                c["hub_height_m"] = hg if c["is_tracker"] else (hg + 0.5 * c["collector_width_m"] * math.sin(math.radians(c["tilt_deg"])))
+        if "hub_height_m" in params and float(params["hub_height_m"]) > 0.0:
+            c["hub_height_m"] = float(params["hub_height_m"])
+        if "cross_slope_deg" in params:
+            c["cross_slope_deg"] = float(params["cross_slope_deg"])
         cands.append(c)
 
     obs_tris = list(base_ctx.get("obstacle_tris") or [])
