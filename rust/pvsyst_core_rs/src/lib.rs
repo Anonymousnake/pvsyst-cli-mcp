@@ -17,6 +17,7 @@ mod shading_table;
 mod sizing_excel;
 mod spot_dp;
 mod terrain;
+mod tmy_stow;
 mod weather_opt;
 mod weather_qa;
 
@@ -77,6 +78,8 @@ fn _core_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(powerflow_civil::plan_site_roads_and_fence_rs, m)?)?;
     m.add_function(wrap_pyfunction!(shading_table::compute_shading_factor_table_rs, m)?)?;
     m.add_function(wrap_pyfunction!(shading_table::evaluate_8760_from_shading_table_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(tmy_stow::synthesize_tmy_multiyear_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(tmy_stow::simulate_wind_stow_and_snow_rs, m)?)?;
     m.add_class::<terrain::TerrainGridIndex>()?;
     Ok(())
 }

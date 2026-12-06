@@ -1012,6 +1012,50 @@ def _bench_v033_shading_table() -> dict[str, Any]:
     }
 
 
+def _bench_v034_tmy_stow() -> dict[str, Any]:
+    import calendar
+    from pvsyst_auto.weather._tmy_stow import simulate_wind_stow_and_snow, synthesize_bankable_tmy
+    from pvsyst_auto.workflows._bvh_surrogate import generate_clear_sky_meteo
+
+    base_ghi, base_dhi, base_tamb = generate_clear_sky_meteo(35.0, n_hours=8760)
+    years, months, days, hours, ghi, dhi, tamb, wind = [], [], [], [], [], [], [], []
+    mdays_std = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+    for yi in range(15):
+        y = 2009 + yi
+        scale = 0.90 + 0.015 * yi
+        h_idx = 0
+        for m in range(1, 13):
+            d_max = 29 if (m == 2 and calendar.isleap(y)) else mdays_std[m - 1]
+            for d in range(1, d_max + 1):
+                for h in range(24):
+                    si = min(8759, h_idx)
+                    g = base_ghi[si] * scale
+                    years.append(y); months.append(m); days.append(d); hours.append(h)
+                    ghi.append(g); dhi.append(min(g, base_dhi[si] * scale)); tamb.append(base_tamb[si])
+                    wind.append(18.0 if (m == 11 and d == 10 and h == 12) else 4.5 + (h % 6) * 0.5)
+                    if not (m == 2 and d == 29):
+                        h_idx += 1
+    t0 = time.perf_counter()
+    tmy = synthesize_bankable_tmy(years=years, months=months, days=days, hours=hours, ghi=ghi, dhi=dhi, tamb=tamb, wind_vel=wind)
+    t1 = time.perf_counter()
+    snow_mm = [3.5 if (h in (120, 121, 300, 301, 500, 501)) else 0.0 for h in range(8760)]
+    w_arr = [17.0 if (h % 300 == 12) else 4.0 for h in range(8760)]
+    st = simulate_wind_stow_and_snow(
+        latitude_deg=42.0, ghi=base_ghi, dhi=base_dhi,
+        tamb=[t - 10.0 if h < 1400 else t for h, t in enumerate(base_tamb)],
+        wind_vel=w_arr, is_tracker=True, snow_precip_mm=snow_mm,
+    )
+    t2 = time.perf_counter()
+    return {
+        "tmy_15y_131k_ms": round((t1 - t0) * 1000.0, 2),
+        "tmy_backend": tmy["backend"],
+        "tmy_iav_pct": tmy["bankable_resource"]["measured_iav_pct"],
+        "wind_stow_snow_8760h_ms": round((t2 - t1) * 1000.0, 2),
+        "wind_stow_backend": st["backend"],
+        "total_weather_derate_loss_pct": st["total_weather_derate_loss_pct"],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run pvsyst-cli-mcp performance benchmarks.")
     parser.add_argument("--json", type=Path, default=None, help="Save benchmark metrics to JSON file.")
@@ -1048,6 +1092,7 @@ def main() -> int:
             "weather_excel_scene": _bench_v031_weather_excel_scene(tmp_dir),
             "cable_tco_civil": _bench_v032_tco_civil(),
             "shading_factor_table": _bench_v033_shading_table(),
+            "tmy_wind_stow_snow": _bench_v034_tmy_stow(),
         }
 
     _print_report(results, baseline)

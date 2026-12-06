@@ -428,7 +428,7 @@ def fetch_open_meteo_dem_grid(
             })
             req = urllib.request.Request(
                 f"{_OPEN_METEO_ELEV_URL}?{params}",
-                headers={"User-Agent": "pvsyst-cli-mcp/0.33.0 (auto-dem)"},
+                headers={"User-Agent": "pvsyst-cli-mcp/0.34.0 (auto-dem)"},
             )
             try:
                 with urllib.request.urlopen(req, timeout=timeout_s) as resp:
