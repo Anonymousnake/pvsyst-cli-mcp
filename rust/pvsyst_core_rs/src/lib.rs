@@ -5,6 +5,7 @@ mod bifacial_mismatch;
 mod bvh_shadow;
 mod csv_parser;
 mod economics;
+mod electrical_ops;
 mod geom_clash;
 mod grid_hydro;
 mod layout3d;
@@ -96,6 +97,10 @@ fn _core_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(scene_geom::batch_table_corners_3d_rs, m)?)?;
     m.add_function(wrap_pyfunction!(scene_geom::convex_hull_2d_rs, m)?)?;
     m.add_function(wrap_pyfunction!(scene_geom::extract_pvc_top_quads_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(electrical_ops::solve_pan_stc_mpp_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(electrical_ops::evaluate_single_diode_matrix_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(electrical_ops::simulate_transformer_thermal_ageing_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(electrical_ops::diagnose_scada_iec61724_rs, m)?)?;
     m.add_class::<terrain::TerrainGridIndex>()?;
     Ok(())
 }

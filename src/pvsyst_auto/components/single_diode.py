@@ -269,6 +269,9 @@ def derive_single_diode_parameters(
     }
 
 
+from pvsyst_auto.components._single_diode_matrix import evaluate_single_diode_matrix  # noqa: E402,F401
+
+
 def synthesize_pan_from_datasheet(
     *, manufacturer: str, model: str, pnom_w: float, isc_a: float, voc_v: float,
     imp_a: float, vmp_v: float, width_m: float, height_m: float, depth_m: float = 0.035,

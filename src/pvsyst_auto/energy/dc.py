@@ -79,6 +79,16 @@ def _solve_pan_stc_mpp(pan_text: str) -> dict | None:
         return None
     fallback = {"vmp_stc": vmp, "imp_stc": imp, "source": "pan_nominal_fallback"}
 
+    from pvsyst_auto._accel import get_rust_core
+
+    rs_core = get_rust_core()
+    if rs_core is not None and hasattr(rs_core, "solve_pan_stc_mpp_rs"):
+        solved_rs = rs_core.solve_pan_stc_mpp_rs(float(isc), float(voc), float(imp), float(vmp), float(ncels), float(rs), float(rsh))
+        if solved_rs is None:
+            return fallback
+        v_peak, i_peak, gamma = solved_rs
+        return {"vmp_stc": v_peak, "imp_stc": i_peak, "gamma": gamma, "source": "one_diode_stc"}
+
     def diode_eval(gamma: float):
         vt = gamma * ncels * _VT_CELL
         if vt <= 0 or (denom := math.exp(min(voc / vt, 700.0)) - math.exp(min((isc * rs) / vt, 700.0))) <= 0:

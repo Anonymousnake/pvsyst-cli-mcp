@@ -1184,6 +1184,42 @@ def _bench_v038_scene_geom() -> dict[str, Any]:
     }
 
 
+def _bench_v039_electrical_ops() -> dict[str, Any]:
+    from pvsyst_auto.components.single_diode import evaluate_single_diode_matrix
+    from pvsyst_auto.engineering._scada_diag import diagnose_scada_iec61724
+    from pvsyst_auto.engineering._tx_thermal import simulate_transformer_thermal_ageing
+    from pvsyst_auto.workflows._bvh_surrogate import generate_clear_sky_meteo
+
+    ghi, _, tamb = generate_clear_sky_meteo(35.0, n_hours=8760)
+    conds = [(g, t + g / 29.0) for g, t in zip(ghi, tamb)]
+    load_kva = [min(3350.0, max(0.0, g * 3.45)) for g in ghi]
+    poa = [g * 1.08 for g in ghi]
+    base_p = [min(300.0, 350.0 * (p / 1000.0) * 0.86) if p > 1.0 else 0.0 for p in poa]
+    inv_p = [base_p for _ in range(64)]
+
+    t0 = time.perf_counter()
+    sd = evaluate_single_diode_matrix(
+        isc_ref=13.95, voc_ref=49.80, rs=0.22, rsh=650.0, gamma=1.02,
+        mu_isc_a_per_c=0.006, ncels=72, conditions=conds,
+    )
+    t1 = time.perf_counter()
+    tx = simulate_transformer_thermal_ageing(load_kva=load_kva, tamb_c=tamb, rated_kva=3150.0)
+    t2 = time.perf_counter()
+    sc = diagnose_scada_iec61724(
+        poa_wm2=poa, tamb_c=tamb, inv_power_kw=inv_p,
+        inv_rated_dc_kw=[350.0] * 64, inv_rated_ac_kw=[300.0] * 64,
+    )
+    t3 = time.perf_counter()
+    return {
+        "single_diode_8760_ms": round((t1 - t0) * 1000.0, 2),
+        "tx_thermal_8760_ms": round((t2 - t1) * 1000.0, 2),
+        "scada_64inv_8760_ms": round((t3 - t2) * 1000.0, 2),
+        "sd_backend": sd["backend"],
+        "tx_peak_hotspot_c": tx["peak_hotspot_c"],
+        "scada_site_pr_pct": sc["site_temp_corrected_pr_pct"],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run pvsyst-cli-mcp performance benchmarks.")
     parser.add_argument("--json", type=Path, default=None, help="Save benchmark metrics to JSON file.")
@@ -1225,6 +1261,7 @@ def main() -> int:
             "mv_loadflow_hydrology": _bench_v036_grid_hydro(),
             "pareto_predesign_opt": _bench_v037_pareto(),
             "scene_geom_cad": _bench_v038_scene_geom(),
+            "electrical_ops_scada": _bench_v039_electrical_ops(),
         }
 
     _print_report(results, baseline)
