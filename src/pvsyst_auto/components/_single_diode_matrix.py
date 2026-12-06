@@ -54,7 +54,8 @@ def evaluate_single_diode_matrix(
         if not (math.isfinite(i0_ref) and i0_ref > 0.0):
             raise ValueError("Inconsistent reference parameters: non-positive I0_ref")
         il_ref = i0_ref * (math.exp(min(voc_ref / vt_ref, 700.0)) - 1.0) + voc_ref / rsh
-        rp_base = (rsh - rp0_val * math.exp(-rp_exp)) / max(1e-9, 1.0 - math.exp(-rp_exp))
+        flat_rp = rp_exp <= 1e-9
+        rp_base = rsh if flat_rp else (rsh - rp0_val * math.exp(-rp_exp)) / (1.0 - math.exp(-rp_exp))
         phi = (math.sqrt(5.0) - 1.0) * 0.5
         rows = []
         for g, tc in cond_f:
@@ -69,7 +70,7 @@ def evaluate_single_diode_matrix(
             if il_t <= 1e-12 or not math.isfinite(i0_t) or i0_t <= 0.0:
                 rows.append((0.0, 0.0, 0.0, 0.0, 0.0))
                 continue
-            rsh_g = max(rsh, rp_base + (rp0_val - rp_base) * math.exp(-rp_exp * (g / 1000.0)))
+            rsh_g = rsh if flat_rp else max(1e-3, rp_base + (rp0_val - rp_base) * math.exp(-rp_exp * (g / 1000.0)))
             v_lo, v_hi = 0.0, max(1.0, voc_ref * 1.5)
             while il_t - i0_t * (math.exp(min(v_hi / vt_t, 700.0)) - 1.0) - v_hi / rsh_g > 0.0 and v_hi < voc_ref * 4.0:
                 v_hi *= 1.5

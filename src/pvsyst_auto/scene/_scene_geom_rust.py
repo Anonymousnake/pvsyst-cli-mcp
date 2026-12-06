@@ -288,12 +288,31 @@ def extract_pvc_instances_top_quads(
             raise ValueError(f"PV frame geometry {ii} has no valid inclined or horizontal surface")
         if best_n[2] < 0.0:
             best_n = (-best_n[0], -best_n[1], -best_n[2])
+        ref = (1.0, 0.0, 0.0) if abs(best_n[0]) < 0.9 else (0.0, 1.0, 0.0)
+        ux = best_n[1] * ref[2] - best_n[2] * ref[1]
+        uy = best_n[2] * ref[0] - best_n[0] * ref[2]
+        uz = best_n[0] * ref[1] - best_n[1] * ref[0]
+        ulen = math.sqrt(ux * ux + uy * uy + uz * uz)
+        u_ax = (ux / ulen, uy / ulen, uz / ulen)
+        v_ax = (
+            best_n[1] * u_ax[2] - best_n[2] * u_ax[1],
+            best_n[2] * u_ax[0] - best_n[0] * u_ax[2],
+            best_n[0] * u_ax[1] - best_n[1] * u_ax[0],
+        )
         dots = [p[0] * best_n[0] + p[1] * best_n[1] + p[2] * best_n[2] for p in wpts]
         max_d = max(dots)
+        band = [
+            (p, d, p[0] * u_ax[0] + p[1] * u_ax[1] + p[2] * u_ax[2], p[0] * v_ax[0] + p[1] * v_ax[1] + p[2] * v_ax[2])
+            for p, d in zip(wpts, dots)
+            if d >= max_d - 0.01
+        ]
+        band.sort(key=lambda item: (-item[1], item[2], item[3]))
         top_pts: list[tuple[float, float, float]] = []
-        for p, d in zip(wpts, dots):
-            if d >= max_d - 0.01 and not any(math.dist(p, q) <= 1e-4 for q in top_pts):
+        top_uv: list[tuple[float, float]] = []
+        for p, _d, pu, pv in band:
+            if not any(math.hypot(pu - qu, pv - qv) <= 1e-3 for qu, qv in top_uv):
                 top_pts.append(p)
+                top_uv.append((pu, pv))
         if len(top_pts) < 4:
             dedup: list[tuple[float, float, float]] = []
             for p in wpts:
@@ -307,17 +326,6 @@ def extract_pvc_instances_top_quads(
         cx = sum(p[0] for p in top_pts) / len(top_pts)
         cy = sum(p[1] for p in top_pts) / len(top_pts)
         cz = sum(p[2] for p in top_pts) / len(top_pts)
-        ref = (1.0, 0.0, 0.0) if abs(best_n[0]) < 0.9 else (0.0, 1.0, 0.0)
-        ux = best_n[1] * ref[2] - best_n[2] * ref[1]
-        uy = best_n[2] * ref[0] - best_n[0] * ref[2]
-        uz = best_n[0] * ref[1] - best_n[1] * ref[0]
-        ulen = math.sqrt(ux * ux + uy * uy + uz * uz)
-        u_ax = (ux / ulen, uy / ulen, uz / ulen)
-        v_ax = (
-            best_n[1] * u_ax[2] - best_n[2] * u_ax[1],
-            best_n[2] * u_ax[0] - best_n[0] * u_ax[2],
-            best_n[0] * u_ax[1] - best_n[1] * u_ax[0],
-        )
         pts2 = [
             (
                 (p[0] - cx) * u_ax[0] + (p[1] - cy) * u_ax[1] + (p[2] - cz) * u_ax[2],
@@ -326,11 +334,21 @@ def extract_pvc_instances_top_quads(
             for p in top_pts
         ]
         hull_idx = _strict_hull_2d_indices_py(pts2)
+        while len(hull_idx) > 4:
+            hm = len(hull_idx)
+            min_k = 0
+            min_area = math.inf
+            for k in range(hm):
+                pa = pts2[hull_idx[(k - 1) % hm]]
+                pb = pts2[hull_idx[k]]
+                pc = pts2[hull_idx[(k + 1) % hm]]
+                area2 = abs((pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0]))
+                if area2 < min_area:
+                    min_area = area2
+                    min_k = k
+            hull_idx.pop(min_k)
         if len(hull_idx) == 4:
             quad = [top_pts[i] for i in hull_idx]
-        elif len(hull_idx) > 4:
-            hlen = len(hull_idx)
-            quad = [top_pts[hull_idx[0]], top_pts[hull_idx[hlen // 4]], top_pts[hull_idx[hlen // 2]], top_pts[hull_idx[(3 * hlen) // 4]]]
         else:
             ordered = [p for _, p in sorted(zip([math.atan2(v, u) for u, v in pts2], top_pts), key=lambda kv: kv[0])]
             if len(ordered) > 4:

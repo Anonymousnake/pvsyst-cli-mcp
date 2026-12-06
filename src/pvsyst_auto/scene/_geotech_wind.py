@@ -28,13 +28,13 @@ _ZONE_NAMES: tuple[str, ...] = ("interior", "perimeter", "corner")
 
 
 def _kz_asce7_22_py(z_m: float, exp_code: int) -> float:
-    z = max(4.57, z_m)
+    z = max(4.6, z_m)
     if exp_code == 0:
-        alpha, zg, min_kz = 7.5, 975.36, 0.57
+        alpha, zg, min_kz = 7.5, 1000.0, 0.57
     elif exp_code == 1:
-        alpha, zg, min_kz = 9.8, 755.90, 0.85
+        alpha, zg, min_kz = 9.8, 750.0, 0.85
     else:
-        alpha, zg, min_kz = 11.5, 640.08, 1.03
+        alpha, zg, min_kz = 11.5, 590.0, 1.03
     return max(min_kz, 2.41 * ((min(z, zg) / zg) ** (2.0 / alpha)))
 
 
@@ -50,16 +50,28 @@ def _soil_params_py(soil_code: int) -> tuple[float, float, float, float, float, 
 
 
 def _audit_geotech_py(
-    tbl_tuples: list[tuple[float, float, float, float, float, float, int]],
+    tbl_tuples: list[tuple[float, float, float, float, float, float, float, int]],
     v_design_ms: float, ground_snow_kn_m2: float, dead_load_kn_m2: float,
     exp_code: int, k_zt: float, k_d: float, k_e: float, soil_code: int,
-    pile_width_m: float, pile_kg_per_m: float, pile_yield_moment_knm: float,
+    pile_width_m: float, pile_kg_per_m: float, pile_yield_moment_knm: float | None,
     is_tracker: bool, validated_tracker_v_crit_ms: float | None, zone_edge_depth_m: float,
+    leg_spacing_m: float | None = None, snow_exposure_factor: float = 0.9, snow_thermal_factor: float = 1.2,
 ):
-    min_x = min(t[0] - 0.5 * t[2] for t in tbl_tuples)
-    max_x = max(t[0] + 0.5 * t[2] for t in tbl_tuples)
-    min_y = min(t[1] - 0.5 * t[3] for t in tbl_tuples)
-    max_y = max(t[1] + 0.5 * t[3] for t in tbl_tuples)
+    az_ref = tbl_tuples[0][5] * _DEG2RAD
+    s_ref, c_ref = math.sin(az_ref), math.cos(az_ref)
+    min_u = min_v = math.inf
+    max_u = max_v = -math.inf
+    local_geom: list[tuple[float, float, float, float]] = []
+    for cx, cy, w, l, _tlt, az_deg, _hub, _np in tbl_tuples:
+        u_c = cx * c_ref - cy * s_ref
+        v_c = cx * s_ref + cy * c_ref
+        d_az = az_deg * _DEG2RAD - az_ref
+        sd, cd = abs(math.sin(d_az)), abs(math.cos(d_az))
+        hu = 0.5 * (w * cd + l * sd)
+        hv = 0.5 * (w * sd + l * cd)
+        min_u, max_u = min(min_u, u_c - hu), max(max_u, u_c + hu)
+        min_v, max_v = min(min_v, v_c - hv), max(max_v, v_c + hv)
+        local_geom.append((u_c, v_c, hu, hv))
 
     cu, gamma_s, kp, fs, qb, min_emb = _soil_params_py(soil_code)
     perim = 4.0 * pile_width_m
@@ -70,13 +82,14 @@ def _audit_geotech_py(
     n_int = n_per = n_cor = n_aero = n_bend = total_piles = 0
     max_up = max_comp = max_emb = sum_emb = total_steel_kg = 0.0
 
-    for i, (cx, cy, w, l, tlt_deg, hub_m, n_piles) in enumerate(tbl_tuples):
-        dx_edge = max(0.0, min(cx - min_x, max_x - cx))
-        dy_edge = max(0.0, min(cy - min_y, max_y - cy))
-        if dx_edge < zone_edge_depth_m and dy_edge < zone_edge_depth_m:
+    for i, (_cx, _cy, w, l, tlt_deg, _az_deg, hub_m, n_piles) in enumerate(tbl_tuples):
+        u_c, v_c, hu, hv = local_geom[i]
+        du_edge = max(0.0, min((u_c - hu) - min_u, max_u - (u_c + hu)))
+        dv_edge = max(0.0, min((v_c - hv) - min_v, max_v - (v_c + hv)))
+        if du_edge < zone_edge_depth_m and dv_edge < zone_edge_depth_m:
             zone, z_mult = 2, 1.65
             n_cor += 1
-        elif dx_edge < zone_edge_depth_m or dy_edge < zone_edge_depth_m:
+        elif du_edge < zone_edge_depth_m or dv_edge < zone_edge_depth_m:
             zone, z_mult = 1, 1.35
             n_per += 1
         else:
@@ -85,6 +98,7 @@ def _audit_geotech_py(
 
         kz = _kz_asce7_22_py(hub_m, exp_code)
         q_z = 0.000613 * kz * k_zt * k_e * v_design_ms * v_design_ms
+        v_hub_ms = v_design_ms * math.sqrt(kz * k_zt)
         beta_abs = abs(tlt_deg)
         beta_rad = beta_abs * _DEG2RAD
         sin_b_eff = math.sin(max(5.0, beta_abs) * _DEG2RAD)
@@ -96,10 +110,11 @@ def _audit_geotech_py(
         w_horiz = max(p_wind_up, p_wind_down) * max(0.18, math.sin(beta_rad))
 
         cs_snow = 1.0 if beta_abs <= 15.0 else (0.0 if beta_abs >= 70.0 else (70.0 - beta_abs) / 55.0)
-        p_snow_v = 0.7 * ground_snow_kn_m2 * cs_snow
+        p_snow_h = 0.7 * snow_exposure_factor * snow_thermal_factor * ground_snow_kn_m2 * cs_snow
 
         a_pile = (w * l) / n_piles
-        d_kn, s_kn = dead_load_kn_m2 * a_pile, p_snow_v * a_pile
+        d_kn = dead_load_kn_m2 * a_pile
+        s_kn = p_snow_h * a_pile * math.cos(beta_rad)
         w_down_kn, w_up_kn = w_down_v * a_pile, w_up_v * a_pile
         h_shear_kn = w_horiz * a_pile
 
@@ -107,7 +122,11 @@ def _audit_geotech_py(
         ecc_m = (0.12 if is_tracker else 0.15) * chord_m
         m_aero_knm = max(w_up_kn, w_down_kn) * ecc_m
         m0_knm = h_shear_kn * hub_m + m_aero_knm
-        leg_ot_delta = (m_aero_knm / max(0.5, 0.55 * chord_m)) if (not is_tracker and n_piles >= 2) else 0.0
+        if not is_tracker and n_piles >= 2:
+            leg_span = leg_spacing_m if leg_spacing_m is not None else max(0.5, 0.55 * chord_m)
+            leg_ot_delta = (2.0 * m0_knm) / leg_span
+        else:
+            leg_ot_delta = 0.0
 
         p_comp_kn = max(
             1.4 * d_kn,
@@ -121,10 +140,12 @@ def _audit_geotech_py(
         if cu <= 0.0:
             c_sand = 0.5 * phi_l * gamma_s * pile_width_m * kp
             hi = 4.0
-            while c_sand * hi * hi * hi < h_shear_kn * hi + m0_knm and hi < 60.0:
+            while c_sand * hi * hi * hi < h_shear_kn * hi + m0_knm and hi < 256.0:
                 hi *= 2.0
+            if c_sand * hi * hi * hi < h_shear_kn * hi + m0_knm:
+                raise ValueError(f"Broms sand lateral embedment at table {i} exceeds 256 m bracket")
             lo = 0.2
-            for _ in range(42):
+            for _ in range(46):
                 mid = 0.5 * (lo + hi)
                 if c_sand * mid * mid * mid >= h_shear_kn * mid + m0_knm:
                     hi = mid
@@ -143,18 +164,22 @@ def _audit_geotech_py(
         embed_m = max(min_emb, l_up, l_comp, l_lat)
         total_len_m = embed_m + hub_m + 0.15
         steel_kg = n_piles * total_len_m * pile_kg_per_m
-        bending_util = m_max_knm / pile_yield_moment_knm
-        bending_overstressed = bending_util > 1.0
+        if pile_yield_moment_knm is not None:
+            bending_util = m_max_knm / pile_yield_moment_knm
+            bending_overstressed = bending_util > 1.0
+        else:
+            bending_util = math.nan
+            bending_overstressed = False
         if bending_overstressed:
             n_bend += 1
 
         if is_tracker:
             if validated_tracker_v_crit_ms is not None:
-                aero_sf = validated_tracker_v_crit_ms / v_design_ms
+                aero_sf = validated_tracker_v_crit_ms / v_hub_ms
                 aero_flag = aero_sf < 1.15
             else:
                 v_scr = (68.0 - 0.55 * min(55.0, beta_abs)) * math.sqrt(2.2 / max(1.0, chord_m)) / math.sqrt(z_mult)
-                aero_sf = v_scr / v_design_ms
+                aero_sf = v_scr / v_hub_ms
                 aero_flag = True
         else:
             aero_sf, aero_flag = 9.99, False
@@ -172,6 +197,13 @@ def _audit_geotech_py(
     return (n_int, n_per, n_cor, n_aero, n_bend, max_up, max_comp, max_emb, sum_emb / len(rows), total_piles, total_steel_kg / 1000.0, rows)
 
 
+def _table_looks_like_tracker(t: dict[str, Any]) -> bool:
+    if any(k in t for k in ("tracker_width_m", "axis_length_m", "axis_azimuth_deg", "axis_tilt_deg", "stow_tilt_deg", "max_phi_deg")):
+        return True
+    kind = str(t.get("table_type") or t.get("kind") or t.get("type") or "").strip().lower()
+    return "tracker" in kind or kind == "sat"
+
+
 def audit_wind_foundation_geotech(
     *,
     tables: list[dict[str, Any]],
@@ -185,10 +217,13 @@ def audit_wind_foundation_geotech(
     soil_class: str = "medium_sand",
     pile_width_m: float = 0.15,
     pile_kg_per_m: float = 13.4,
-    pile_yield_moment_knm: float = 35.0,
-    is_tracker: bool = False,
+    pile_yield_moment_knm: float | None = None,
+    is_tracker: bool | None = None,
     validated_tracker_v_crit_ms: float | None = None,
     zone_edge_depth_m: float = 15.0,
+    leg_spacing_m: float | None = None,
+    snow_exposure_factor: float = 0.9,
+    snow_thermal_factor: float = 1.2,
     include_per_table: bool = True,
 ) -> dict[str, Any]:
     """Run ASCE 7-22 structural wind zoning & Broms geotechnical pile foundation audit."""
@@ -202,6 +237,8 @@ def audit_wind_foundation_geotech(
         raise ValueError(f"Unknown soil_class {soil_class!r}; expected one of {tuple(_SOIL_MAP)}")
     exp_code, soil_code = _EXPOSURE_MAP[exp_key], _SOIL_MAP[soil_key]
 
+    eff_is_tracker = any(_table_looks_like_tracker(t) for t in tables if isinstance(t, dict)) if is_tracker is None else bool(is_tracker)
+
     for name, val, lo, hi in (
         ("v_design_ms", v_design_ms, 10.0, 90.0),
         ("ground_snow_kn_m2", ground_snow_kn_m2, 0.0, 15.0),
@@ -211,71 +248,101 @@ def audit_wind_foundation_geotech(
         ("k_e", k_e, 0.6, 1.05),
         ("pile_width_m", pile_width_m, 0.06, 0.50),
         ("pile_kg_per_m", pile_kg_per_m, 3.0, 80.0),
-        ("pile_yield_moment_knm", pile_yield_moment_knm, 2.0, 500.0),
         ("zone_edge_depth_m", zone_edge_depth_m, 1.0, 100.0),
+        ("snow_exposure_factor", snow_exposure_factor, 0.7, 1.2),
+        ("snow_thermal_factor", snow_thermal_factor, 0.85, 1.3),
     ):
         if isinstance(val, bool) or not (math.isfinite(float(val)) and lo <= float(val) <= hi):
             raise ValueError(f"Invalid wind/geotech parameter {name}")
+    my_opt: float | None = None
+    if pile_yield_moment_knm is not None:
+        if isinstance(pile_yield_moment_knm, bool) or not (math.isfinite(float(pile_yield_moment_knm)) and 2.0 <= float(pile_yield_moment_knm) <= 500.0):
+            raise ValueError("pile_yield_moment_knm must be in [2, 500] kN*m")
+        my_opt = float(pile_yield_moment_knm)
+    ls_opt: float | None = None
+    if leg_spacing_m is not None:
+        if isinstance(leg_spacing_m, bool) or not (math.isfinite(float(leg_spacing_m)) and 0.3 <= float(leg_spacing_m) <= 20.0):
+            raise ValueError("leg_spacing_m must be in [0.3, 20] m")
+        ls_opt = float(leg_spacing_m)
     vc_opt: float | None = None
     if validated_tracker_v_crit_ms is not None:
         if isinstance(validated_tracker_v_crit_ms, bool) or not (math.isfinite(float(validated_tracker_v_crit_ms)) and 10.0 <= float(validated_tracker_v_crit_ms) <= 150.0):
             raise ValueError("validated_tracker_v_crit_ms must be in [10, 150] m/s")
         vc_opt = float(validated_tracker_v_crit_ms)
 
-    tbl_tuples: list[tuple[float, float, float, float, float, float, int]] = []
+    tbl_tuples: list[tuple[float, float, float, float, float, float, float, int]] = []
     for i, t in enumerate(tables):
         g = normalize_table_geom(t)
         if g is not None:
-            cx, cy, w, l = g["x"], g["y"], g["width_m"], g["length_m"]
-            default_tlt = g["tilt_deg"] if ("tilt_deg" in t or not is_tracker) else float(t.get("stow_tilt_deg", 10.0))
+            cx, cy = g["x"], g["y"]
+            # Preserve explicit tracker / shed dimension aliases even when x/y coordinates are also present
+            w = float(t["width_m"]) if "width_m" in t else (
+                float(t["tracker_width_m"]) if "tracker_width_m" in t else (
+                    float(t["long_shed_m"]) if "long_shed_m" in t else g["width_m"]
+                )
+            )
+            l = float(t["length_m"]) if "length_m" in t else (
+                float(t["axis_length_m"]) if "axis_length_m" in t else (
+                    float(t["larg_shed_m"]) if "larg_shed_m" in t else g["length_m"]
+                )
+            )
+            az = float(t.get("azimuth_deg", g.get("azimuth_deg", 0.0)))
+            default_tlt = g["tilt_deg"] if ("tilt_deg" in t or not eff_is_tracker) else float(t.get("stow_tilt_deg", 10.0))
         else:
             orig = t.get("origin_m")
             cx = float(t["x"]) if "x" in t else (float(orig[0]) if isinstance(orig, (list, tuple)) and len(orig) >= 2 else 0.0)
             cy = float(t["y"]) if "y" in t else (float(orig[1]) if isinstance(orig, (list, tuple)) and len(orig) >= 2 else 0.0)
             w = float(t.get("width_m", t.get("tracker_width_m", t.get("long_shed_m", 4.0))))
             l = float(t.get("length_m", t.get("axis_length_m", t.get("larg_shed_m", 2.2))))
-            default_tlt = 10.0 if is_tracker else 22.0
+            az = float(t.get("azimuth_deg", t.get("axis_azimuth_deg", 0.0)))
+            default_tlt = 10.0 if eff_is_tracker else 22.0
         tlt = float(t.get("tilt_deg", t.get("stow_tilt_deg", default_tlt)))
-        hub = float(t.get("hub_height_m", 1.8 if is_tracker else 1.5))
+        hub = float(t.get("hub_height_m", 1.8 if eff_is_tracker else 1.5))
         np_raw = t.get("n_piles", max(2, int(round(max(w, l) / 5.0))))
         if isinstance(np_raw, bool) or not isinstance(np_raw, int) or np_raw < 1:
             raise ValueError(f"Invalid n_piles at table {i}")
-        if not (math.isfinite(cx) and math.isfinite(cy) and math.isfinite(w) and w > 0.0 and math.isfinite(l) and l > 0.0 and math.isfinite(tlt) and -70.0 <= tlt <= 70.0 and math.isfinite(hub) and 0.3 <= hub <= 10.0):
+        if not (math.isfinite(cx) and math.isfinite(cy) and math.isfinite(w) and w > 0.0 and math.isfinite(l) and l > 0.0 and math.isfinite(tlt) and -70.0 <= tlt <= 70.0 and math.isfinite(az) and -360.0 <= az <= 360.0 and math.isfinite(hub) and 0.3 <= hub <= 10.0):
             raise ValueError(f"Invalid table specification at index {i}")
-        tbl_tuples.append((cx, cy, w, l, tlt, hub, np_raw))
+        tbl_tuples.append((cx, cy, w, l, tlt, az, hub, np_raw))
 
     rs = get_rust_core()
     if rs is not None and hasattr(rs, "audit_wind_foundation_geotech_rs"):
         res = rs.audit_wind_foundation_geotech_rs(
             tbl_tuples, float(v_design_ms), float(ground_snow_kn_m2), float(dead_load_kn_m2),
             exp_code, float(k_zt), float(k_d), float(k_e), soil_code,
-            float(pile_width_m), float(pile_kg_per_m), float(pile_yield_moment_knm),
-            bool(is_tracker), vc_opt, float(zone_edge_depth_m),
+            float(pile_width_m), float(pile_kg_per_m), my_opt,
+            eff_is_tracker, vc_opt, float(zone_edge_depth_m),
+            ls_opt, float(snow_exposure_factor), float(snow_thermal_factor),
         )
         backend = "rust_geotech_wind"
     else:
         res = _audit_geotech_py(
             tbl_tuples, float(v_design_ms), float(ground_snow_kn_m2), float(dead_load_kn_m2),
             exp_code, float(k_zt), float(k_d), float(k_e), soil_code,
-            float(pile_width_m), float(pile_kg_per_m), float(pile_yield_moment_knm),
-            bool(is_tracker), vc_opt, float(zone_edge_depth_m),
+            float(pile_width_m), float(pile_kg_per_m), my_opt,
+            eff_is_tracker, vc_opt, float(zone_edge_depth_m),
+            ls_opt, float(snow_exposure_factor), float(snow_thermal_factor),
         )
         backend = "python_geotech_wind"
 
     aero_basis = (
-        "not_applicable_fixed" if not is_tracker
-        else ("validated_v_crit" if vc_opt is not None else "unverified_requires_wind_tunnel_v_crit")
+        "not_applicable_fixed" if not eff_is_tracker
+        else ("validated_hub_gust_v_crit" if vc_opt is not None else "unverified_requires_wind_tunnel_v_crit")
     )
+    bending_verified = my_opt is not None
     out: dict[str, Any] = {
         "backend": backend,
         "table_count": len(tbl_tuples),
+        "is_tracker": eff_is_tracker,
         "exposure_category": exp_key.upper(),
         "soil_class": soil_key,
         "v_design_ms": round(float(v_design_ms), 2),
         "zone_counts": {"interior": int(res[0]), "perimeter": int(res[1]), "corner": int(res[2])},
         "aeroelastic_check_basis": aero_basis,
         "aeroelastic_unstable_count": int(res[3]),
+        "bending_capacity_verified": bending_verified,
         "bending_overstressed_count": int(res[4]),
+        "foundation_section_feasible": bending_verified and int(res[4]) == 0,
         "max_pile_uplift_kn": round(float(res[5]), 2),
         "max_pile_compression_kn": round(float(res[6]), 2),
         "max_embed_depth_m": round(float(res[7]), 3),
@@ -301,7 +368,7 @@ def audit_wind_foundation_geotech(
                 "total_pile_length_m": round(float(v[8]), 3),
                 "steel_kg": round(float(v[9]), 2),
                 "aero_safety_factor": round(float(v[10]), 3),
-                "pile_bending_utilization": round(float(v[11]), 3),
+                "pile_bending_utilization": None if not math.isfinite(float(v[11])) else round(float(v[11]), 3),
                 "x": round(tbl_tuples[int(idx)][0], 3),
                 "y": round(tbl_tuples[int(idx)][1], 3),
             }

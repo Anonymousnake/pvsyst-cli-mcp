@@ -34,21 +34,30 @@ def _diagnose_scada_py(
     poa_wm2: list[float], tamb_c: list[float], inv_power_kw: list[list[float]],
     inv_rated_dc_kw: list[float], inv_rated_ac_kw: list[float], tmod_c: list[float] | None,
     dt_hours: float, gamma_p_per_c: float, poa_min_wm2: float, t_ref_c: float,
+    curtailment_limit_kw: float | None = None,
 ):
     n_h, n_inv = len(poa_wm2), len(inv_power_kw)
     tmod = list(tmod_c) if tmod_c is not None else [tamb_c[h] + poa_wm2[h] / 29.0 for h in range(n_h)]
     poa_day_sum = poa_tmod_sum = 0.0
     daytime_steps = 0
     for h in range(n_h):
-        if poa_wm2[h] >= poa_min_wm2:
+        if poa_wm2[h] > 0.0 and poa_wm2[h] >= poa_min_wm2:
             poa_day_sum += poa_wm2[h]
             poa_tmod_sum += poa_wm2[h] * tmod[h]
             daytime_steps += 1
     t_mod_avg = poa_tmod_sum / poa_day_sum if poa_day_sum > 1e-6 else 25.0
 
+    if curtailment_limit_kw is not None:
+        site_curtailed = [
+            sum(inv_power_kw[m][h] for m in range(n_inv) if not math.isnan(inv_power_kw[m][h]) and inv_power_kw[m][h] > 0.0) >= 0.985 * curtailment_limit_kw
+            for h in range(n_h)
+        ]
+    else:
+        site_curtailed = [False] * n_h
+
     peer_med_spec = [0.0] * n_h
     for h in range(n_h):
-        if poa_wm2[h] < poa_min_wm2:
+        if poa_wm2[h] <= 0.0 or poa_wm2[h] < poa_min_wm2:
             continue
         specs = [
             inv_power_kw[m][h] / inv_rated_dc_kw[m]
@@ -70,7 +79,7 @@ def _diagnose_scada_py(
         day_ref = [0.0] * max_days
         for h in range(n_h):
             g = poa_wm2[h]
-            if g < poa_min_wm2:
+            if g <= 0.0 or g < poa_min_wm2:
                 continue
             p_raw = series[h]
             if math.isnan(p_raw):
@@ -97,7 +106,7 @@ def _diagnose_scada_py(
             peer_exp = min(p_ac_r, peer_med_spec[h] * p_dc)
             if peer_exp > p_pos:
                 peer_loss += (peer_exp - p_pos) * dt_hours
-            if g >= 400.0 and p_pos > 0.005 * p_ac_r and not is_clipped:
+            if g >= 400.0 and p_pos > 0.005 * p_ac_r and not is_clipped and not site_curtailed[h]:
                 d = day_idx[h]
                 day_e[d] += e_step
                 day_ref[d] += ref_step * tf_ref
@@ -173,6 +182,7 @@ def diagnose_scada_iec61724(
     gamma_p_per_c: float = -0.0035,
     poa_min_wm2: float = 50.0,
     t_ref_c: float | None = None,
+    curtailment_limit_kw: float | None = None,
 ) -> dict[str, Any]:
     """Run IEC 61724-1:2021 multi-inverter SCADA QA, PR, soiling drift & fault diagnosis."""
     n_h = len(poa_wm2)
@@ -191,6 +201,9 @@ def diagnose_scada_iec61724(
     tref_val = tref_opt if tref_opt is not None else 25.0
     if not (math.isfinite(tref_val) and -40.0 <= tref_val <= 85.0):
         raise ValueError("t_ref_c must be finite in [-40, 85]")
+    curt_opt = float(curtailment_limit_kw) if curtailment_limit_kw is not None else None
+    if curt_opt is not None and (isinstance(curtailment_limit_kw, bool) or not (math.isfinite(curt_opt) and curt_opt > 0.0)):
+        raise ValueError("curtailment_limit_kw must be finite and > 0")
 
     names = [str(inv_names[m]) for m in range(n_inv)] if (inv_names is not None and len(inv_names) == n_inv) else [f"INV-{m + 1:03d}" for m in range(n_inv)]
 
@@ -198,7 +211,7 @@ def diagnose_scada_iec61724(
     if rs is not None and hasattr(rs, "diagnose_scada_iec61724_rs"):
         res = rs.diagnose_scada_iec61724_rs(
             poa_wm2, tamb_c, inv_power_kw, inv_rated_dc_kw, inv_rated_ac_kw,
-            tmod_c, float(dt_hours), float(gamma_p_per_c), float(poa_min_wm2), tref_opt,
+            tmod_c, float(dt_hours), float(gamma_p_per_c), float(poa_min_wm2), tref_opt, curt_opt,
         )
         backend = "rust_scada_iec61724"
     else:
@@ -230,7 +243,7 @@ def diagnose_scada_iec61724(
                     raise ValueError(f"Infinite power at inverter {m} step {h}")
             pwr_f.append(row_f)
         res = _diagnose_scada_py(
-            poa_f, tamb_f, pwr_f, dc_f, ac_f, tmod_f, float(dt_hours), float(gamma_p_per_c), float(poa_min_wm2), tref_val,
+            poa_f, tamb_f, pwr_f, dc_f, ac_f, tmod_f, float(dt_hours), float(gamma_p_per_c), float(poa_min_wm2), tref_val, curt_opt,
         )
         backend = "python_scada_iec61724"
 

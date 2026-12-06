@@ -53,8 +53,8 @@ def normalize_table_geom(tbl: dict[str, Any]) -> dict[str, float] | None:
         x = float(tbl["x"])
         y = float(tbl["y"])
         z = float(tbl.get("z") or 0.0)
-        w = float(tbl.get("width_m") or tbl.get("w") or tbl.get("long_shed_m") or 10.0)
-        l = float(tbl.get("length_m") or tbl.get("l") or tbl.get("larg_shed_m") or 3.0)
+        w = float(tbl.get("width_m") or tbl.get("w") or tbl.get("tracker_width_m") or tbl.get("long_shed_m") or 10.0)
+        l = float(tbl.get("length_m") or tbl.get("l") or tbl.get("axis_length_m") or tbl.get("larg_shed_m") or 3.0)
         tilt_deg = float(tbl["tilt_deg"]) if tbl.get("tilt_deg") is not None else (0.0 if is_tracker else 20.0)
         az_deg = float(tbl["azimuth_deg"]) if tbl.get("azimuth_deg") is not None else float(tbl.get("axis_azimuth_deg") or 0.0)
     elif isinstance(tbl.get("origin_m"), (list, tuple)) and len(tbl["origin_m"]) >= 2:

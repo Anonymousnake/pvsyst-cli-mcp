@@ -596,6 +596,13 @@ def audit_site_layout_clashes(
         backend = "python_ga_clash_audit"
 
     tot = sum(counts)
+    quad_centers = {
+        int(q[4]): (
+            round(0.25 * sum(float(p[0]) for p in q[:4]), 3),
+            round(0.25 * sum(float(p[1]) for p in q[:4]), 3),
+        )
+        for q in table_quads
+    }
     return {
         "backend": backend,
         "table_count": len(table_quads),
@@ -608,6 +615,8 @@ def audit_site_layout_clashes(
         "clashes": [
             {
                 "table_id": int(r[0]),
+                "x": quad_centers[int(r[0])][0] if int(r[0]) in quad_centers else None,
+                "y": quad_centers[int(r[0])][1] if int(r[0]) in quad_centers else None,
                 "category": _CLASH_LABELS[int(r[1])],
                 "target_id": int(r[2]),
                 "measured_dist_m": round(float(r[3]), 4),

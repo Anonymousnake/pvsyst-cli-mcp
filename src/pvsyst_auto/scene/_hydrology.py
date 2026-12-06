@@ -226,11 +226,13 @@ def analyze_dem_hydrology(
         "asset_risks": [
             {
                 "asset_id": int(r[0]),
+                "x": round(float(pt[0]), 3),
+                "y": round(float(pt[1]), 3),
                 "in_bounds": int(r[3]) != 3,
                 "depression_depth_m": None if int(r[3]) == 3 else round(float(r[1]), 4),
                 "contributing_area_m2": None if int(r[3]) == 3 else round(float(r[2]), 2),
                 "risk_level": _RISK_LABELS[int(r[3])],
             }
-            for r in risks
+            for (pt, _aid), r in zip(assets, risks)
         ],
     }

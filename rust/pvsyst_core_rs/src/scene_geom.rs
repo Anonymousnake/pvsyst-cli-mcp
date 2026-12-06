@@ -680,12 +680,29 @@ pub fn extract_pvc_top_quads_rs(
                     n = (-n.0, -n.1, -n.2);
                 }
 
+                let ref_v = if n.0.abs() < 0.9 { (1.0, 0.0, 0.0) } else { (0.0, 1.0, 0.0) };
+                let u_raw = v3_cross(n, ref_v);
+                let u_len = v3_dot(u_raw, u_raw).sqrt();
+                let u_ax = (u_raw.0 / u_len, u_raw.1 / u_len, u_raw.2 / u_len);
+                let v_ax = v3_cross(n, u_ax);
+
                 let dots: Vec<f64> = wpts.iter().map(|&p| v3_dot(p, n)).collect();
                 let max_d = dots.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                // Sort top-band candidates by descending normal projection so upper face always beats lower face
+                let mut band: Vec<((f64, f64, f64), f64, f64, f64)> = wpts
+                    .iter()
+                    .zip(dots.iter())
+                    .filter(|(_, &d)| d >= max_d - 0.01)
+                    .map(|(&p, &d)| (p, d, v3_dot(p, u_ax), v3_dot(p, v_ax)))
+                    .collect();
+                band.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.2.total_cmp(&b.2)).then_with(|| a.3.total_cmp(&b.3)));
+
                 let mut top_pts: Vec<(f64, f64, f64)> = Vec::with_capacity(8);
-                for (&p, &d) in wpts.iter().zip(dots.iter()) {
-                    if d >= max_d - 0.01 && !top_pts.iter().any(|&q| v3_dist(p, q) <= 1e-4) {
+                let mut top_uv: Vec<(f64, f64)> = Vec::with_capacity(8);
+                for (p, _d, pu, pv) in band {
+                    if !top_uv.iter().any(|&(qu, qv)| (pu - qu).hypot(pv - qv) <= 1e-3) {
                         top_pts.push(p);
+                        top_uv.push((pu, pv));
                     }
                 }
                 if top_pts.len() < 4 {
@@ -710,11 +727,6 @@ pub fn extract_pvc_top_quads_rs(
                     top_pts.iter().map(|p| p.1).sum::<f64>() * inv_len,
                     top_pts.iter().map(|p| p.2).sum::<f64>() * inv_len,
                 );
-                let ref_v = if n.0.abs() < 0.9 { (1.0, 0.0, 0.0) } else { (0.0, 1.0, 0.0) };
-                let u_raw = v3_cross(n, ref_v);
-                let u_len = v3_dot(u_raw, u_raw).sqrt();
-                let u_ax = (u_raw.0 / u_len, u_raw.1 / u_len, u_raw.2 / u_len);
-                let v_ax = v3_cross(n, u_ax);
 
                 // Project onto tangent plane and compute strict 2D convex hull to drop collinear edge subdivisions
                 let pts2: Vec<(f64, f64)> = top_pts
@@ -724,17 +736,26 @@ pub fn extract_pvc_top_quads_rs(
                         (v3_dot(d, u_ax), v3_dot(d, v_ax))
                     })
                     .collect();
-                let hull_idx = strict_hull_2d_indices(&pts2);
+                let mut hull_idx = strict_hull_2d_indices(&pts2);
+                // Iteratively prune smallest-area sliver vertices (e.g. 0.1 mm rounded edge midpoints) down to 4 corners
+                while hull_idx.len() > 4 {
+                    let m = hull_idx.len();
+                    let mut min_k = 0usize;
+                    let mut min_area = f64::INFINITY;
+                    for k in 0..m {
+                        let a = pts2[hull_idx[(k + m - 1) % m]];
+                        let b = pts2[hull_idx[k]];
+                        let c = pts2[hull_idx[(k + 1) % m]];
+                        let area2 = cross_2d(a, b, c).abs();
+                        if area2 < min_area {
+                            min_area = area2;
+                            min_k = k;
+                        }
+                    }
+                    hull_idx.remove(min_k);
+                }
                 let quad = if hull_idx.len() == 4 {
                     [top_pts[hull_idx[0]], top_pts[hull_idx[1]], top_pts[hull_idx[2]], top_pts[hull_idx[3]]]
-                } else if hull_idx.len() > 4 {
-                    let hlen = hull_idx.len();
-                    [
-                        top_pts[hull_idx[0]],
-                        top_pts[hull_idx[hlen / 4]],
-                        top_pts[hull_idx[hlen / 2]],
-                        top_pts[hull_idx[(3 * hlen) / 4]],
-                    ]
                 } else {
                     let mut keyed: Vec<(f64, (f64, f64, f64))> = top_pts
                         .iter()

@@ -217,12 +217,61 @@ class TestV039ElectricalOpsRust(unittest.TestCase):
                 )
                 self.assertEqual(s_clip["inverters"][0]["fault_status"], "healthy")
 
-                # P2: Night-only window classifies as 'unassessed', never 'outage_or_trip'
+                # P2: Night-only window classifies as 'unassessed', never 'outage_or_trip' (even at poa_min_wm2=0)
                 s_night = diagnose_scada_iec61724(
                     poa_wm2=[0.0] * 24, tamb_c=[15.0] * 24, inv_power_kw=[[0.0] * 24],
-                    inv_rated_dc_kw=[100.0], inv_rated_ac_kw=[100.0],
+                    inv_rated_dc_kw=[100.0], inv_rated_ac_kw=[100.0], poa_min_wm2=0.0,
                 )
                 self.assertEqual(s_night["inverters"][0]["fault_status"], "unassessed")
+
+                # R2/R3 P1: Large >100 MVA (3-phase) or >33.33 MVA (1-phase) transformer defaults to IEC Table 3 1.30 pu cap
+                tx_200 = simulate_transformer_thermal_ageing(
+                    load_kva=[200_000.0] * 48, tamb_c=[-25.0] * 48, rated_kva=200_000.0, cooling_mode="ONAN",
+                )
+                self.assertEqual(tx_200["max_current_pu_limit"], 1.3)
+                self.assertLessEqual(tx_200["overload_headroom_pu"], 1.3)
+                tx_50_1ph = simulate_transformer_thermal_ageing(
+                    load_kva=[70_000.0] * 48, tamb_c=[-25.0] * 48, rated_kva=50_000.0, phases=1, cooling_mode="ONAN",
+                )
+                self.assertEqual(tx_50_1ph["max_current_pu_limit"], 1.3)
+                self.assertFalse(tx_50_1ph["thermal_compliance"])
+
+                # R2 P1: Applying reported overload_headroom_pu must satisfy thermal_compliance (including <=365 d/yr ageing)
+                tx_base = simulate_transformer_thermal_ageing(
+                    load_kva=[8000.0] * 48, tamb_c=[30.0] * 48, rated_kva=10_000.0, cooling_mode="ONAN",
+                )
+                alpha_hd = tx_base["overload_headroom_pu"]
+                tx_scaled = simulate_transformer_thermal_ageing(
+                    load_kva=[8000.0 * alpha_hd * 0.999] * 48, tamb_c=[30.0] * 48, rated_kva=10_000.0, cooling_mode="ONAN",
+                )
+                self.assertTrue(tx_scaled["thermal_compliance"])
+                self.assertLessEqual(tx_scaled["annual_ageing_days"], 365.0)
+
+                # R2 P2: Warm-up cadence invariance (hourly vs 5-min identical profile) & k21_override
+                prof_1h = [400.0] * 12 + [1200.0] * 12
+                prof_5m = [x for x in prof_1h for _ in range(12)]
+                tx_h = simulate_transformer_thermal_ageing(load_kva=prof_1h, tamb_c=[35.0] * 24, rated_kva=1000.0, dt_hours=1.0)
+                tx_5 = simulate_transformer_thermal_ageing(load_kva=prof_5m, tamb_c=[35.0] * 288, rated_kva=1000.0, dt_hours=1.0 / 12.0)
+                self.assertAlmostEqual(tx_h["annual_ageing_days"], tx_5["annual_ageing_days"], delta=2.0)
+                tx_k21 = simulate_transformer_thermal_ageing(load_kva=prof_1h, tamb_c=[35.0] * 24, rated_kva=1000.0, k21_override=3.0)
+                self.assertGreater(tx_k21["peak_hotspot_c"], tx_h["peak_hotspot_c"])
+
+                # R2 P2: rp_exp=0 reproduces exact STC anchors and G>1000 smoothly continues Rp(G) curve
+                m_flat = evaluate_single_diode_matrix(
+                    isc_ref=13.95, voc_ref=49.80, rs=0.22, rsh=650.0, gamma=1.02,
+                    mu_isc_a_per_c=0.006, ncels=72, conditions=[(1000.0, 25.0)], rp_0=2600.0, rp_exp=0.0,
+                )["points"][0]
+                self.assertAlmostEqual(m_flat["voc_v"], 49.80, places=3)
+                self.assertAlmostEqual(m_flat["isc_a"], 13.95, places=3)
+
+                # R2 P2: Plant curtailment_limit_kw excludes grid-curtailed steps from false soiling_drift
+                p_curt = [min(65.0, 100.0 * (g / 1000.0) * 0.85) for g in poa_rise]
+                s_curt = diagnose_scada_iec61724(
+                    poa_wm2=poa_rise, tamb_c=[25.0] * len(poa_rise), tmod_c=[25.0] * len(poa_rise),
+                    inv_power_kw=[p_curt, p_curt], inv_rated_dc_kw=[100.0, 100.0], inv_rated_ac_kw=[100.0, 100.0],
+                    curtailment_limit_kw=130.0,
+                )
+                self.assertEqual(s_curt["inverters"][0]["fault_status"], "healthy")
 
     def test_validation_parity_both_backends(self) -> None:
         for dis in ("0", "1"):

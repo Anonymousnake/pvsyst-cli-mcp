@@ -97,6 +97,8 @@ class TestV038SceneGeomRust(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "0"}):
             rs_mod = get_rust_core()
+            if os.environ.get("PVSYST_TEST_INSTALLED") == "1":
+                self.assertIsNotNone(rs_mod, "Rust extension must be active when PVSYST_TEST_INSTALLED=1")
             if rs_mod is not None:
                 for sym in (
                     "triangulate_polygon_2d_rs",
@@ -157,6 +159,32 @@ class TestV038SceneGeomRust(unittest.TestCase):
         self.assertAlmostEqual(edges[0], math.sqrt(20.0), places=5)
         self.assertAlmostEqual(edges[2], 8.0, places=5)
         self.assertAlmostEqual(math.degrees(math.acos(n_rs[2])), math.degrees(math.atan2(2.0, 4.0)), places=4)
+
+        # R2 P1 regression: 45-deg rotated subdivided rack rounded to 0.1 mm (producing 5+ hull vertices)
+        # must still recover exact 4 true corners (8.0 m x 4.472 m, 26.565 deg tilt), never edge midpoint
+        a45 = math.radians(45.0)
+        c45, s45 = math.cos(a45), math.sin(a45)
+        rot_pts = [(round(c45 * x - s45 * y, 4), round(s45 * x + c45 * y, 4), z) for x, y, z in subdiv_pts]
+        ident = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+        for dis in ("0", "1"):
+            with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": dis}):
+                qr, nr = extract_pvc_top_quads_batch([(rot_pts, subdiv_tris, ident)])[0]
+                ed = sorted(math.dist(qr[i], qr[(i + 1) % 4]) for i in range(4))
+                self.assertAlmostEqual(ed[0], math.sqrt(20.0), places=3)
+                self.assertAlmostEqual(ed[2], 8.0, places=3)
+                self.assertAlmostEqual(math.degrees(math.acos(nr[2])), math.degrees(math.atan2(2.0, 4.0)), places=3)
+
+        # R2 P2 regression: thin 8 mm flat slab (both faces within 10 mm band) must select ONLY upper face (z=1.008)
+        slab_pts = [
+            (0.0, 0.0, 1.000), (8.0, 0.0, 1.000), (8.0, 4.0, 1.000), (0.0, 4.0, 1.000),
+            (0.0, 0.0, 1.008), (8.0, 0.0, 1.008), (8.0, 4.0, 1.008), (0.0, 4.0, 1.008),
+        ]
+        slab_tris = [(4, 5, 6), (4, 6, 7), (0, 2, 1), (0, 3, 2)]
+        for dis in ("0", "1"):
+            with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": dis}):
+                qs, _ns = extract_pvc_top_quads_batch([(slab_pts, slab_tris, ident)])[0]
+                for pt in qs:
+                    self.assertAlmostEqual(pt[2], 1.008, places=6)
 
     def test_validation_parity_both_backends(self) -> None:
         for dis in ("0", "1"):

@@ -213,7 +213,12 @@ pub fn evaluate_single_diode_matrix_rs(
         return Err(PyValueError::new_err("Inconsistent reference parameters: non-positive I0_ref"));
     }
     let il_ref = i0_ref * ((voc_ref / vt_ref).min(700.0).exp() - 1.0) + voc_ref / rsh;
-    let rp_base = (rsh - rp0_val * (-rp_exp).exp()) / (1.0 - (-rp_exp).exp()).max(1e-9);
+    let flat_rp = rp_exp <= 1e-9;
+    let rp_base = if flat_rp {
+        rsh
+    } else {
+        (rsh - rp0_val * (-rp_exp).exp()) / (1.0 - (-rp_exp).exp())
+    };
 
     Ok(py.allow_threads(move || {
         let phi = (5.0_f64.sqrt() - 1.0) * 0.5;
@@ -234,8 +239,12 @@ pub fn evaluate_single_diode_matrix_rs(
                 if il_t <= 1e-12 || !i0_t.is_finite() || i0_t <= 0.0 {
                     return (0.0, 0.0, 0.0, 0.0, 0.0);
                 }
-                // PVsyst irradiance-dependent exponential shunt resistance Rp(G)
-                let rsh_g = (rp_base + (rp0_val - rp_base) * (-rp_exp * (g / 1000.0)).exp()).max(rsh);
+                // PVsyst irradiance-dependent exponential shunt resistance Rp(G) (smooth above 1000 W/m^2, flat when rp_exp=0)
+                let rsh_g = if flat_rp {
+                    rsh
+                } else {
+                    (rp_base + (rp0_val - rp_base) * (-rp_exp * (g / 1000.0)).exp()).max(1e-3)
+                };
 
                 let mut v_lo = 0.0_f64;
                 let mut v_hi = (voc_ref * 1.5).max(1.0);
@@ -362,8 +371,8 @@ fn run_tx_thermal_pass(
     record_series: bool,
 ) -> (f64, f64, f64, f64, f64, f64, f64, Vec<f64>, Vec<f64>) {
     let n = load_kva.len();
-    // Sub-step to <= 5 min analytical exponential intervals to accurately integrate within-step ageing & peaks
-    let n_sub = (dt_min / 5.0).ceil().clamp(1.0, 60.0) as usize;
+    // Sub-step to <= 5 min analytical exponential intervals across full dt_hours <= 24h range
+    let n_sub = (dt_min / 5.0).ceil().clamp(1.0, 288.0) as usize;
     let sub_dt = dt_min / (n_sub as f64);
     let sub_dt_h = sub_dt / 60.0;
     let e_o = (-sub_dt / (k11 * tau_o)).exp();
@@ -376,7 +385,8 @@ fn run_tx_thermal_pass(
     let mut d_h1 = k21 * ky0;
     let mut d_h2 = (k21 - 1.0) * ky0;
 
-    let warm_n = n.min(24);
+    // Cadence-invariant 24-hour thermal warm-up (independent of 5-min vs 1-hr sampling)
+    let warm_n = ((24.0 * 60.0 / dt_min).ceil() as usize).clamp(1, n);
     for idx in (n - warm_n)..n {
         let k = (load_kva[idx].max(0.0) * scale_alpha) / rated_kva;
         let d_ult = tamb_c[idx] + d_theta_or * ((1.0 + k * k * loss_ratio_r) / (1.0 + loss_ratio_r)).powf(x);
@@ -451,9 +461,11 @@ pub type TxThermalResult = (f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, Ve
     design_life_years=30.0,
     max_hotspot_limit_c=120.0,
     max_top_oil_limit_c=105.0,
-    max_current_pu=1.5,
+    max_current_pu=None,
     rated_top_oil_rise_k=None,
     rated_hotspot_gradient_k=None,
+    k21_override=None,
+    phases=3,
     return_series=false
 ))]
 #[allow(clippy::too_many_arguments)]
@@ -469,15 +481,23 @@ pub fn simulate_transformer_thermal_ageing_rs(
     design_life_years: f64,
     max_hotspot_limit_c: f64,
     max_top_oil_limit_c: f64,
-    max_current_pu: f64,
+    max_current_pu: Option<f64>,
     rated_top_oil_rise_k: Option<f64>,
     rated_hotspot_gradient_k: Option<f64>,
+    k21_override: Option<f64>,
+    phases: u8,
     return_series: bool,
 ) -> PyResult<TxThermalResult> {
     let n = load_kva.len();
     if n == 0 || tamb_c.len() != n {
         return Err(PyValueError::new_err("load_kva and tamb_c must have matching non-zero length"));
     }
+    if phases != 1 && phases != 3 {
+        return Err(PyValueError::new_err("phases must be 1 or 3"));
+    }
+    // IEC 60076-7 §3.3 & Table 3: large power transformer is >100 MVA (3-phase) or >33.33 MVA (1-phase)
+    let large_cutoff_kva = if phases == 1 { 100_000.0 / 3.0 } else { 100_000.0 };
+    let eff_max_cur = max_current_pu.unwrap_or(if rated_kva > large_cutoff_kva { 1.30 } else { 1.50 });
     if !(rated_kva.is_finite() && rated_kva > 0.0
         && dt_hours.is_finite() && dt_hours > 0.0 && dt_hours <= 24.0
         && cooling_mode <= 4
@@ -486,7 +506,7 @@ pub fn simulate_transformer_thermal_ageing_rs(
         && design_life_years.is_finite() && design_life_years > 0.0 && design_life_years <= 100.0
         && max_hotspot_limit_c.is_finite() && (60.0..=180.0).contains(&max_hotspot_limit_c)
         && max_top_oil_limit_c.is_finite() && (50.0..=140.0).contains(&max_top_oil_limit_c)
-        && max_current_pu.is_finite() && (0.5..=2.5).contains(&max_current_pu))
+        && eff_max_cur.is_finite() && (0.5..=2.5).contains(&eff_max_cur))
     {
         return Err(PyValueError::new_err("Invalid IEC 60076-7 transformer thermal parameter"));
     }
@@ -500,6 +520,11 @@ pub fn simulate_transformer_thermal_ageing_rs(
             return Err(PyValueError::new_err("rated_hotspot_gradient_k must be in [5, 60] K"));
         }
     }
+    if let Some(v) = k21_override {
+        if !(v.is_finite() && (1.0..=5.0).contains(&v)) {
+            return Err(PyValueError::new_err("k21_override must be in [1.0, 5.0]"));
+        }
+    }
     for i in 0..n {
         if !(load_kva[i].is_finite() && load_kva[i] >= 0.0) {
             return Err(PyValueError::new_err(format!("Invalid load_kva at step {i}")));
@@ -510,7 +535,8 @@ pub fn simulate_transformer_thermal_ageing_rs(
     }
 
     Ok(py.allow_threads(move || {
-        let (x, y, k11, k21, k22, tau_o, tau_w, d_or_def, h_gr_def) = iec60076_7_defaults(cooling_mode);
+        let (x, y, k11, k21_def, k22, tau_o, tau_w, d_or_def, h_gr_def) = iec60076_7_defaults(cooling_mode);
+        let k21 = k21_override.unwrap_or(k21_def);
         let d_theta_or = rated_top_oil_rise_k.unwrap_or(d_or_def);
         let h_gr = rated_hotspot_gradient_k.unwrap_or(h_gr_def);
         let dt_min = dt_hours * 60.0;
@@ -525,18 +551,19 @@ pub fn simulate_transformer_thermal_ageing_rs(
             100.0
         };
 
-        // Bisect overload headroom multiplier alpha satisfying ALL IEC 60076-7 Table 3 limits:
-        // peak_hotspot <= max_hotspot_limit_c, peak_top_oil <= max_top_oil_limit_c, and peak_load_pu * alpha <= max_current_pu
+        // Bisect overload headroom multiplier alpha satisfying ALL IEC 60076-7 compliance limits:
+        // peak_top_oil <= max_top_oil_limit_c, peak_hotspot <= max_hotspot_limit_c,
+        // peak_load_pu * alpha <= eff_max_cur, AND annual_ageing_days <= 365.0 (mean_v <= 1.0)
         let headroom = if peak_k <= 1e-9 {
-            max_current_pu
+            eff_max_cur
         } else {
-            let alpha_cur_cap = (max_current_pu / peak_k).min(5.0);
+            let alpha_cur_cap = (eff_max_cur / peak_k).min(5.0);
             let check_ok = |alpha: f64| -> bool {
-                let (po, ph, ..) = run_tx_thermal_pass(
+                let (po, ph, _, _, _, _, mv, _, _) = run_tx_thermal_pass(
                     &load_kva, &tamb_c, rated_kva, alpha, dt_min, loss_ratio_r,
                     x, y, k11, k21, k22, tau_o, tau_w, d_theta_or, h_gr, insulation_type, max_hotspot_limit_c, false,
                 );
-                po <= max_top_oil_limit_c && ph <= max_hotspot_limit_c
+                po <= max_top_oil_limit_c && ph <= max_hotspot_limit_c && mv <= 1.0
             };
             if !check_ok(0.0) {
                 0.0
@@ -606,7 +633,8 @@ pub type ScadaDiagResult = (f64, f64, f64, f64, f64, f64, f64, f64, Vec<ScadaInv
     dt_hours=1.0,
     gamma_p_per_c=-0.0035,
     poa_min_wm2=50.0,
-    t_ref_c=None
+    t_ref_c=None,
+    curtailment_limit_kw=None
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn diagnose_scada_iec61724_rs(
@@ -621,6 +649,7 @@ pub fn diagnose_scada_iec61724_rs(
     gamma_p_per_c: f64,
     poa_min_wm2: f64,
     t_ref_c: Option<f64>,
+    curtailment_limit_kw: Option<f64>,
 ) -> PyResult<ScadaDiagResult> {
     let n_h = poa_wm2.len();
     let n_inv = inv_power_kw.len();
@@ -637,6 +666,11 @@ pub fn diagnose_scada_iec61724_rs(
         && tref.is_finite() && (-40.0..=85.0).contains(&tref))
     {
         return Err(PyValueError::new_err("Invalid SCADA diagnostic parameter"));
+    }
+    if let Some(cl) = curtailment_limit_kw {
+        if !(cl.is_finite() && cl > 0.0) {
+            return Err(PyValueError::new_err("curtailment_limit_kw must be finite and > 0"));
+        }
     }
     if let Some(ref tm) = tmod_c {
         if tm.len() != n_h {
@@ -679,7 +713,7 @@ pub fn diagnose_scada_iec61724_rs(
         let mut poa_tmod_sum = 0.0_f64;
         let mut daytime_steps = 0usize;
         for h in 0..n_h {
-            if poa_wm2[h] >= poa_min_wm2 {
+            if poa_wm2[h] > 0.0 && poa_wm2[h] >= poa_min_wm2 {
                 poa_day_sum += poa_wm2[h];
                 poa_tmod_sum += poa_wm2[h] * tmod[h];
                 daytime_steps += 1;
@@ -687,11 +721,28 @@ pub fn diagnose_scada_iec61724_rs(
         }
         let t_mod_avg = if poa_day_sum > 1e-6 { poa_tmod_sum / poa_day_sum } else { 25.0 };
 
+        // Optional site-level grid curtailment flag (plant export ceiling below inverter nameplate)
+        let site_curtailed: Vec<bool> = match curtailment_limit_kw {
+            Some(lim) => (0..n_h)
+                .map(|h| {
+                    let mut sp = 0.0_f64;
+                    for m in 0..n_inv {
+                        let p = inv_power_kw[m][h];
+                        if !p.is_nan() && p > 0.0 {
+                            sp += p;
+                        }
+                    }
+                    sp >= 0.985 * lim
+                })
+                .collect(),
+            None => vec![false; n_h],
+        };
+
         // Fleet peer median specific AC power (kW_ac / kWp_dc) at each daytime step in parallel
         let peer_med_spec: Vec<f64> = (0..n_h)
             .into_par_iter()
             .map(|h| {
-                if poa_wm2[h] < poa_min_wm2 {
+                if poa_wm2[h] <= 0.0 || poa_wm2[h] < poa_min_wm2 {
                     return 0.0;
                 }
                 let mut specs: Vec<f64> = Vec::with_capacity(n_inv);
@@ -734,7 +785,7 @@ pub fn diagnose_scada_iec61724_rs(
 
                 for h in 0..n_h {
                     let g = poa_wm2[h];
-                    if g < poa_min_wm2 {
+                    if g <= 0.0 || g < poa_min_wm2 {
                         continue;
                     }
                     let p_raw = series[h];
@@ -769,8 +820,8 @@ pub fn diagnose_scada_iec61724_rs(
                     if peer_exp > p_pos {
                         peer_loss_kwh += (peer_exp - p_pos) * dt_hours;
                     }
-                    // Exclude AC-clipped steps from daily soiling regression (IEC 61724-1 Annex C)
-                    if g >= 400.0 && p_pos > 0.005 * p_ac_r && !is_clipped {
+                    // Exclude AC-clipped and grid-curtailed steps from daily soiling regression (IEC 61724-1 Annex C)
+                    if g >= 400.0 && p_pos > 0.005 * p_ac_r && !is_clipped && !site_curtailed[h] {
                         let d = day_idx[h];
                         day_e[d] += e_step;
                         day_ref[d] += ref_step * tf_ref;

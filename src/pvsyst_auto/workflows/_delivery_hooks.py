@@ -7,6 +7,8 @@ OpenXML streaming ``inject_fast_sheets_into_xlsx``) and AC1015 DXF general arran
 """
 from __future__ import annotations
 
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -66,13 +68,17 @@ def build_preconstruction_excel_sheets(
             ])
         if isinstance(geotech_wind, dict):
             zc = geotech_wind.get("zone_counts") or {}
+            bend_ver = bool(geotech_wind.get("bending_capacity_verified", False))
+            bend_lbl = str(geotech_wind.get("bending_overstressed_count", 0)) if bend_ver else "Unverified"
+            sec_feas = "Yes" if geotech_wind.get("foundation_section_feasible", False) else ("No (Unverified)" if not bend_ver else "No (Overstressed)")
             rows.extend([
                 ["ASCE 7-22 Geotech", "Design Wind Speed", f"{geotech_wind.get('v_design_ms', 0.0)} m/s ({geotech_wind.get('exposure_category', 'C')})"],
                 ["ASCE 7-22 Geotech", "Soil Class", geotech_wind.get("soil_class", "")],
                 ["ASCE 7-22 Geotech", "Zones (Int/Per/Cor)", f"{zc.get('interior', 0)} / {zc.get('perimeter', 0)} / {zc.get('corner', 0)}"],
                 ["ASCE 7-22 Geotech", "Max Pile Uplift / Comp", f"{geotech_wind.get('max_pile_uplift_kn', 0.0)} / {geotech_wind.get('max_pile_compression_kn', 0.0)} kN"],
                 ["ASCE 7-22 Geotech", "Max / Mean Embed Depth", f"{geotech_wind.get('max_embed_depth_m', 0.0)} / {geotech_wind.get('mean_embed_depth_m', 0.0)} m"],
-                ["ASCE 7-22 Geotech", "Bending Overstressed / Aero Flags", f"{geotech_wind.get('bending_overstressed_count', 0)} / {geotech_wind.get('aeroelastic_unstable_count', 0)}"],
+                ["ASCE 7-22 Geotech", "Bending Overstressed / Aero Flags", f"{bend_lbl} / {geotech_wind.get('aeroelastic_unstable_count', 0)}"],
+                ["ASCE 7-22 Geotech", "Section Feasible", sec_feas],
                 ["ASCE 7-22 Geotech", "Total Foundation Steel", f"{geotech_wind.get('total_foundation_steel_tonnes', 0.0)} t ({geotech_wind.get('total_piles', 0)} piles)"],
             ])
         sheets.append({"name": "Civil_Hydro_Geotech", "rows": rows})
@@ -105,17 +111,40 @@ def build_preconstruction_excel_sheets(
     return sheets
 
 
+def _merge_domain_sheet_rows(ws: Any, new_rows: list[list[Any]]) -> list[list[Any]]:
+    """Preserve existing domain sections in a shared audit sheet when updating a subset of domains."""
+    if not new_rows:
+        return new_rows
+    header = new_rows[0]
+    if not header or header[0] != "Domain":
+        return new_rows
+    updated_domains = {str(r[0]) for r in new_rows[1:] if r}
+    preserved: list[list[Any]] = []
+    for row_idx, row in enumerate(ws.iter_rows(values_only=True)):
+        if row_idx == 0:
+            continue
+        vals = list(row)
+        if not any(v is not None for v in vals):
+            continue
+        if str(vals[0]) not in updated_domains:
+            preserved.append(vals[: len(header)])
+    return [header, *preserved, *new_rows[1:]]
+
+
 def inject_preconstruction_sheets_into_xlsx(
     xlsx_path: Path,
+    *,
+    replace_shared_sheets: bool = False,
     **audit_payloads: Any,
 ) -> dict[str, Any]:
-    """Stream-inject pre-construction & O&M audit sheets into an existing or new `.xlsx` workbook."""
+    """Stream-inject pre-construction & O&M audit sheets atomically into an existing or new `.xlsx`."""
     import openpyxl
 
     sheets = build_preconstruction_excel_sheets(**audit_payloads)
     if not sheets:
         return {"injected_sheets": [], "sheet_count": 0, "backend": "none"}
     target = Path(xlsx_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
     if target.is_file():
         wb = openpyxl.load_workbook(target)
     else:
@@ -125,10 +154,20 @@ def inject_preconstruction_sheets_into_xlsx(
     fast_map: dict[str, dict[str, Any]] = {}
     for s in sheets:
         name = s["name"]
+        rows = s["rows"]
+        if name in wb.sheetnames and not replace_shared_sheets and name in ("Civil_Hydro_Geotech", "SCADA_TX_Audit"):
+            rows = _merge_domain_sheet_rows(wb[name], rows)
         if name not in wb.sheetnames:
             wb.create_sheet(title=name)
-        fast_map[name] = {"rows": s["rows"], "freeze_row": 1}
-    meta = save_workbook_with_fast_sheets(wb, target, fast_map)
+        fast_map[name] = {"rows": rows, "freeze_row": 1}
+
+    with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".xlsx.stage.tmp", delete=False) as tf:
+        stage_path = Path(tf.name)
+    try:
+        meta = save_workbook_with_fast_sheets(wb, stage_path, fast_map)
+        os.replace(stage_path, target)
+    finally:
+        stage_path.unlink(missing_ok=True)
     return {
         "injected_sheets": meta["injected_sheets"],
         "sheet_count": len(meta["injected_sheets"]),
