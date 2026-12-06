@@ -756,6 +756,16 @@ def run_feasibility_study(
         else:
             stages.append({"stage": "economics", "status": "planned"})
 
+    tmy_result: dict[str, Any] | None = None
+    pareto_result: dict[str, Any] | None = None
+    if spec.get("tmy_synthesis") is not None or spec.get("pareto") is not None:
+        from pvsyst_auto.workflows._feasibility_advanced import run_feasibility_pareto_and_tmy
+
+        tmy_result, pareto_result, adv_stages = run_feasibility_pareto_and_tmy(
+            ws, spec, baseline_csv_path=baseline_csv_path, installed_dc_kw=installed_dc_kw, dry_run=dry_run,
+        )
+        stages.extend(adv_stages)
+
     report_cfg = spec.get("report")
     report_result: dict[str, Any] | None = None
     if report_cfg:
@@ -779,6 +789,15 @@ def run_feasibility_study(
                 thresholds=spec.get("thresholds"), overwrite=bool(report_cfg.get("overwrite", False)), dry_run=dry_run,
                 excel_output_name=excel_name, provenance=spec.get("provenance"), verification_gate=verification_gate,
             )
+            eff_rep_gate = (
+                report_result.get("verification_gate")
+                if isinstance(report_result, dict) and isinstance(report_result.get("verification_gate"), dict)
+                else verification_gate
+            )
+            if not dry_run and not (eff_rep_gate and eff_rep_gate.get("suppress_headline_economics")) and pareto_result and pareto_result.get("pareto_front") and report_result.get("excel_report_path"):
+                from pvsyst_auto.workflows._delivery_hooks import inject_preconstruction_sheets_into_xlsx
+
+                inject_preconstruction_sheets_into_xlsx(Path(report_result["excel_report_path"]), pareto_opt=pareto_result)
             stages.append({"stage": "report", "status": report_result["status"], "report_path": report_result["report_path"]})
             if report_result.get("excel_report_path"):
                 stages[-1]["excel_report_path"] = report_result["excel_report_path"]
@@ -795,7 +814,12 @@ def run_feasibility_study(
         exec_summary.update(weighted_pr=diag_result.get("weighted_pr"), needs_review=combined_needs_review, finding_count=diag_result.get("finding_count"))
     elif sim_needs_review:
         exec_summary["needs_review"] = True
-    gate_blocked = bool(verification_gate and verification_gate.get("suppress_headline_economics"))
+    eff_gate = (
+        report_result.get("verification_gate")
+        if isinstance(report_result, dict) and isinstance(report_result.get("verification_gate"), dict)
+        else verification_gate
+    )
+    gate_blocked = bool(eff_gate and eff_gate.get("suppress_headline_economics"))
     if verification_gate is not None:
         exec_summary["confidence_tier"] = verification_gate["confidence_tier"]
         exec_summary["traffic_light"] = verification_gate["traffic_light"]
@@ -826,6 +850,8 @@ def run_feasibility_study(
             exec_summary["bess_recommendation_note"] = "PV-only baseline outperformed evaluated catalog BESS configurations on rank metric."
         else:
             exec_summary["recommended_bess"] = {k: bess_result["best"][k] for k in ("label", "strategy", "bess_kwh", "pcs_kw", "npv", "irr_pct")}
+    if not gate_blocked and pareto_result and pareto_result.get("champions"):
+        exec_summary["pareto_champions"] = pareto_result["champions"]
     if report_result and not dry_run:
         exec_summary["report_path"] = report_result.get("report_path")
 
@@ -837,6 +863,18 @@ def run_feasibility_study(
         "simulation": sim_result, "diagnostics": diag_result, "tou_schedule": tou_result,
         "bess_optimization": bess_result, "economics": econ_result, "report": report_result,
     }
+    if tmy_result is not None:
+        out["tmy_synthesis"] = tmy_result
+    if pareto_result is not None:
+        if gate_blocked and not dry_run:
+            out["pareto_optimization"] = {
+                "status": "suppressed_by_verification_gate",
+                "evaluated_count": pareto_result.get("evaluated_count", 0),
+                "pareto_front_count": pareto_result.get("pareto_front_count", 0),
+                "reason": eff_gate["verdict_zh"] if eff_gate else "Verification gate blocked headline economics",
+            }
+        else:
+            out["pareto_optimization"] = pareto_result
     if verification_gate is not None:
         out["verification_gate"] = verification_gate
     if ageing_sweep_result is not None:

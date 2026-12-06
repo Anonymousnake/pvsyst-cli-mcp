@@ -96,8 +96,10 @@ def pvsyst_diagnose_results(
     variant: StrictStr | None = None,
     thresholds: dict[str, StrictNum] | None = None,
     provenance: dict[StrictStr, Any] | None = None,
+    scada_audit: dict[StrictStr, Any] | None = None,
+    tx_thermal: dict[StrictStr, Any] | None = None,
 ) -> dict:
-    """Use to audit an SFI simulation CSV for PR anomalies, inverter clipping, voltage/current limits, shading/curtailment, and VC0 root causes (follow up with pvsyst_optimize_variant to auto-remediate)."""
+    """Use to audit an SFI simulation CSV for PR anomalies, inverter clipping, voltage/current limits, shading/curtailment, VC0 root causes, and optional IEC 60076-7 transformer thermal or IEC 61724-1 SCADA diagnostics."""
     target = result_path(folder, csv_name)
     store = variant_store() if (project or variant) else None
     _diagnose = resolve_lazy_attr(globals(), "diagnose_simulation_csv", "pvsyst_auto.engineering.diagnostics")
@@ -109,6 +111,19 @@ def pvsyst_diagnose_results(
         thresholds=thresholds,
     )
     gate_diag = _diagnose(target, store=store, project=project, variant=variant) if thresholds else diag
+    if scada_audit is not None or tx_thermal is not None:
+        from pvsyst_auto.engineering._om_bridge import enrich_diagnostics_with_om
+
+        ws = variant_store().workspace
+        diag = enrich_diagnostics_with_om(
+            diag, csv_path=target, workspace=ws, scada_audit=scada_audit, tx_thermal=tx_thermal,
+        )
+        if thresholds:
+            gate_diag = enrich_diagnostics_with_om(
+                gate_diag, csv_path=target, workspace=ws, scada_audit=scada_audit, tx_thermal=tx_thermal,
+            )
+        else:
+            gate_diag = diag
     diag["verification_gate"] = resolve_lazy_attr(
         globals(), "evaluate_verification_gate", "pvsyst_auto.engineering.verification_gate"
     )(gate_diag, provenance=provenance)

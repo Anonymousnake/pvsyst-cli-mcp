@@ -682,7 +682,7 @@ def _comparison_report(store, comparison_name, load_run):
         bindings.append({"run_manifest_name": manifest, "project": project, "variant": variant,
                          "csv_name": csv_name, "label": scenario.get("label", project + "/" + variant), "task": task})
     return report, files, data, bindings
-def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=True, comparison_name="", excel_name="", preview_html_name="", dxf_name="", sld_name=""):
+def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=True, comparison_name="", excel_name="", preview_html_name="", dxf_name="", sld_name="", engineering_audits=None):
     """Export a bound native run and an optional recorded comparison without changing their review states."""
     result = {"status": "blocked", "dry_run": dry_run, "issues": [], "included_files": [], "external_dependencies": [],
               "native_consumption_verified": False, "task_native_consumption_verified": False, "artifact": None}
@@ -742,6 +742,7 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
             if comparison:
                 sources.update({"comparison.json": comparison_files["json"], "comparison.csv": comparison_files["csv"], "comparison.md": comparison_files["markdown"]})
                 payloads["comparison.json"] = comparison_bytes
+            excel_path = None
             if excel_name:
                 excel_path = _delivery_result_path(store, excel_name, ".xlsx")
                 ex_key = "Results/" + excel_path.name
@@ -769,20 +770,31 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
                 else: sources[sl_key] = sld_path
             before = {name: _stamp(path) for name, path in sources.items()}
             handoff = task["input_handoff"]
+            audit_pack = None
+            if engineering_audits is not None:
+                from pvsyst_auto.workflows._delivery_audit_pack import prepare_delivery_audit_pack
+
+                audit_pack = prepare_delivery_audit_pack(
+                    store, task, audits_cfg=engineering_audits, excel_source_path=excel_path, dry_run=dry_run,
+                )
             review = (any(item["task"]["status"] == "needs_review" or item["task"]["input_handoff"].get("status") == "needs_review" for item in bindings)
-                      or bool(comparison and (comparison["status"] == "needs_review" or comparison.get("review_items"))))
+                      or bool(comparison and (comparison["status"] == "needs_review" or comparison.get("review_items")))
+                      or bool(audit_pack and audit_pack.get("review_required")))
             summary = _summary(task, handoff, manifest_name, comparison, review,
                                house_runs=[b["task"] for b in bindings if b["task"].get("operation") == "engineering_house"])
+            if audit_pack and audit_pack.get("markdown_section"):
+                summary += audit_pack["markdown_section"]
             inputs = _inputs(handoff, task)
             documented = {manifest_name.casefold()}
             for binding in bindings:
                 if binding["run_manifest_name"].casefold() not in documented:
                     inputs += "\n---\n\n" + _inputs(binding["task"]["input_handoff"], binding["task"])
                     documented.add(binding["run_manifest_name"].casefold())
+            audit_files = list(audit_pack.get("planned_files", ())) if audit_pack else []
             result.update(
                 status="ready", task_status=task["status"], task_stage=task["stage"],
                 task_native_consumption_verified=task.get("native_consumption_verified") is True,
-                included_files=["summary.md", "inputs.md", *sources], external_dependencies=external_dependencies,
+                included_files=["summary.md", "inputs.md", *sources, *audit_files], external_dependencies=external_dependencies,
                 review_required=review, comparison_status=comparison["status"] if comparison else None,
                 comparison_name=comparison_name,
                 scenarios=[{k: v for k, v in b.items() if k != "task"} | {"task_status": b["task"]["status"]} for b in bindings],
@@ -790,6 +802,15 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
                 scope="Recorded engineering runs and an optional bound comparison; selected variants retain embedded geometry. "
                       "House runs also include their bound scene, SFI and original manifest; model, weather and load files are external dependencies",
             )
+            if audit_pack is not None:
+                result["engineering_audits"] = {
+                    "status": audit_pack["status"],
+                    "domains": audit_pack["domains"],
+                    "files": audit_files,
+                    "review_required": audit_pack.get("review_required", False),
+                    "review_reasons": audit_pack.get("review_reasons", []),
+                    "results": audit_pack["audit_results"],
+                }
             if dry_run: return result
             output.parent.mkdir(parents=True, exist_ok=True)
             with zipfile.ZipFile(output, "x", compression=zipfile.ZIP_DEFLATED) as archive:
@@ -799,6 +820,9 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
                 for name, path in sources.items():
                     if name in payloads: archive.writestr(name, payloads[name])
                     else: archive.write(path, name)
+                if audit_pack:
+                    for a_name, a_bytes in audit_pack["extra_payloads"].items():
+                        archive.writestr(a_name, a_bytes)
             if (any(_stamp(path) != before[name] for name, path in sources.items())
                     or any(path.read_bytes() != payloads[name] for name, path in sources.items() if name in payloads)):
                 raise ValueError("Delivery inputs changed while packaging; retained ZIP is not accepted for delivery")

@@ -131,6 +131,8 @@ class FeasibilityStudyRequest(_StrictModel):
     thresholds: dict[StrictStr, StrictNum] | None = None
     provenance: dict[StrictStr, Any] | None = None
     selection_meta: dict[StrictStr, Any] | None = None
+    pareto: dict[StrictStr, Any] | None = None
+    tmy_synthesis: dict[StrictStr, Any] | None = None
 
 
 @categorized_tool()
@@ -402,8 +404,9 @@ def pvsyst_export_engineering_delivery(
     preview_html_name: StrictStr = "",
     dxf_name: StrictStr = "",
     sld_name: StrictStr = "",
+    engineering_audits: dict[StrictStr, Any] | None = None,
 ) -> dict:
-    """Bundle a completed engineering run (and optional comparison/Excel/3D HTML preview/DXF layout/SLD schematic) with its PRJ/VC,
+    """Bundle a completed engineering run (and optional comparison/Excel/3D HTML preview/DXF layout/SLD schematic/pre-construction audits) with its PRJ/VC,
     result CSV/PDF, and Markdown handoff summary into a ZIP archive under workspace/Results."""
     from pvsyst_auto.workflows.revision import export_engineering_delivery
 
@@ -417,6 +420,7 @@ def pvsyst_export_engineering_delivery(
         preview_html_name=preview_html_name,
         dxf_name=dxf_name,
         sld_name=sld_name,
+        engineering_audits=engineering_audits,
     )
 
 
