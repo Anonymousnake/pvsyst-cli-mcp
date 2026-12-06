@@ -1088,6 +1088,40 @@ def _bench_v035_geom_clash() -> dict[str, Any]:
     }
 
 
+def _bench_v036_grid_hydro() -> dict[str, Any]:
+    from pvsyst_auto.engineering._mv_powerflow import simulate_mv_loadflow_and_short_circuit
+    from pvsyst_auto.scene._hydrology import analyze_dem_hydrology
+
+    # 32 MV transformers across 8 radial 35 kV feeders (100.8 MW) x 8,760h
+    edges = []
+    for f in range(8):
+        prev = 0
+        for s in range(4):
+            bus = f * 4 + s + 1
+            edges.append((prev, bus, 0.22, 0.17, 70.0, 350.0 - s * 40.0))
+            prev = bus
+    bus_kw = [0.0] + [3150.0] * 32
+    hourly_p = [max(0.0, math.sin((h % 24 - 6) / 12.0 * math.pi)) if 6 <= (h % 24) <= 18 else 0.0 for h in range(8760)]
+    t0 = time.perf_counter()
+    lf = simulate_mv_loadflow_and_short_circuit(edges=edges, bus_rated_kw=bus_kw, hourly_pu_p=hourly_p, v_nom_kv=35.0, tx_s_mva=120.0)
+    t1 = time.perf_counter()
+
+    nx, ny = 120, 120
+    z_grid = [20.0 + 0.12 * y + 0.18 * abs(x - 60) + 1.2 * math.sin(x * 0.15) * math.cos(y * 0.15) for y in range(ny) for x in range(nx)]
+    assets = [((100.0 + (i % 8) * 120.0, 100.0 + (i // 8) * 200.0), i) for i in range(32)]
+    t2 = time.perf_counter()
+    hy = analyze_dem_hydrology(z_grid=z_grid, nx=nx, ny=ny, cell_size_m=10.0, asset_points=assets)
+    t3 = time.perf_counter()
+    return {
+        "mv_loadflow_32tx_8760h_ms": round((t1 - t0) * 1000.0, 2),
+        "mv_loadflow_backend": lf["backend"],
+        "mv_svg_mvar": lf["reactive_svg_sizing"]["recommended_svg_rating_mvar"],
+        "dem_hydrology_120x120_ms": round((t3 - t2) * 1000.0, 2),
+        "dem_hydrology_backend": hy["backend"],
+        "dem_drainage_m": hy["total_drainage_length_m"],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run pvsyst-cli-mcp performance benchmarks.")
     parser.add_argument("--json", type=Path, default=None, help="Save benchmark metrics to JSON file.")
@@ -1126,6 +1160,7 @@ def main() -> int:
             "shading_factor_table": _bench_v033_shading_table(),
             "tmy_wind_stow_snow": _bench_v034_tmy_stow(),
             "geom_clash_audit": _bench_v035_geom_clash(),
+            "mv_loadflow_hydrology": _bench_v036_grid_hydro(),
         }
 
     _print_report(results, baseline)
