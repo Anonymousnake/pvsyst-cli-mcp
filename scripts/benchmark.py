@@ -987,6 +987,31 @@ def _bench_v032_tco_civil() -> dict[str, Any]:
     }
 
 
+def _bench_v033_shading_table() -> dict[str, Any]:
+    from pvsyst_auto.workflows._bvh_surrogate import generate_clear_sky_meteo
+    from pvsyst_auto.workflows._shading_table import compute_shading_factor_table, evaluate_8760_from_shading_table
+
+    quads = [
+        (((i % 10) * 12.0, (i // 10) * 8.0, 1.0), ((i % 10) * 12.0 + 10.0, (i // 10) * 8.0, 1.0),
+         ((i % 10) * 12.0 + 10.0, (i // 10) * 8.0 + 3.5, 2.2), ((i % 10) * 12.0, (i // 10) * 8.0 + 3.5, 2.2), i)
+        for i in range(100)
+    ]
+    obs = [((20.0, 50.0, 0.0), (80.0, 50.0, 0.0), (80.0, 50.0, 16.0)), ((20.0, 50.0, 0.0), (80.0, 50.0, 16.0), (20.0, 50.0, 16.0))]
+    ghi, dhi, _ = generate_clear_sky_meteo(35.0, n_hours=8760)
+    t0 = time.perf_counter()
+    tbl = compute_shading_factor_table(table_quads=quads, obstacle_tris=obs, cell_layout="half_cut", pvsyst_frame=True)
+    t1 = time.perf_counter()
+    ev = evaluate_8760_from_shading_table(shading_table=tbl, latitude_deg=35.0, tilt_deg=20.0, azimuth_deg=0.0, ghi_8760=ghi, dhi_8760=dhi)
+    t2 = time.perf_counter()
+    return {
+        "shading_table_100t_11x19_ms": round((t1 - t0) * 1000.0, 2),
+        "shading_table_backend": tbl["backend"],
+        "shading_table_eval_8760h_ms": round((t2 - t1) * 1000.0, 2),
+        "shading_table_eval_backend": ev["backend"],
+        "total_elec_loss_pct": ev["total_electrical_loss_pct"],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run pvsyst-cli-mcp performance benchmarks.")
     parser.add_argument("--json", type=Path, default=None, help="Save benchmark metrics to JSON file.")
@@ -1022,6 +1047,7 @@ def main() -> int:
             "bifacial_mismatch": _bench_v030_bifacial_mismatch(),
             "weather_excel_scene": _bench_v031_weather_excel_scene(tmp_dir),
             "cable_tco_civil": _bench_v032_tco_civil(),
+            "shading_factor_table": _bench_v033_shading_table(),
         }
 
     _print_report(results, baseline)

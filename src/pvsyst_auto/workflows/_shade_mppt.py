@@ -428,6 +428,7 @@ def plan_shade_aware_mppt_grouping(
     mismatch_weighted: bool = False,
     cell_layout: str = "half_cut",
     mlpe_eta: float = 0.988,
+    include_shading_table: bool = False,
 ) -> dict[str, Any]:
     """End-to-end real-scene BVH shading + shade-aware MPPT/subarray grouping plan."""
     quads, centroids, obs_tris, trk_meta, src_idxs = extract_spec_3d_scene_geometry(
@@ -531,6 +532,19 @@ def plan_shade_aware_mppt_grouping(
             "table_share": round(cnt / len(assign), 4),
             "mean_annual_shading_pct": round(float(grp_means[g]), 3),
         })
+    shd_tbl_out: dict[str, Any] | None = None
+    if include_shading_table:
+        if trk_meta and any(m[0] > 0.5 for m in trk_meta):
+            shd_tbl_out = {
+                "enabled": False,
+                "reason": "Static 2D (altitude x azimuth) shading factor tables apply to fixed-tilt scenes; tracker scenes use dynamic hourly tracker raycasting",
+            }
+        else:
+            from pvsyst_auto.workflows._shading_table import compute_orientation_shading_tables
+            shd_tbl_out = compute_orientation_shading_tables(
+                table_quads=quads, obstacle_tris=obs_tris, cell_layout=cell_layout, pvsyst_frame=pvsyst_frame,
+            )
+
     return {
         "enabled": True,
         "backend": backend,
@@ -547,6 +561,7 @@ def plan_shade_aware_mppt_grouping(
         "table_shading_pct": [round(float(x), 3) for x in losses],
         "table_mppt_group": [int(a) for a in assign],
         **({"electrical_mismatch": mism_out} if mism_out is not None else {}),
+        **({"shading_factor_table": shd_tbl_out} if shd_tbl_out is not None else {}),
     }
 
 

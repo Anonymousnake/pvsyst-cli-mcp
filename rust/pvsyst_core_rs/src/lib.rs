@@ -13,6 +13,7 @@ mod physics_lm;
 mod powerflow_civil;
 mod roof_pack;
 mod scene_prep;
+mod shading_table;
 mod sizing_excel;
 mod spot_dp;
 mod terrain;
@@ -74,6 +75,8 @@ fn _core_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(scene_prep::pack_webgl_instances_rs, m)?)?;
     m.add_function(wrap_pyfunction!(powerflow_civil::optimize_cable_tco_8760_rs, m)?)?;
     m.add_function(wrap_pyfunction!(powerflow_civil::plan_site_roads_and_fence_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(shading_table::compute_shading_factor_table_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(shading_table::evaluate_8760_from_shading_table_rs, m)?)?;
     m.add_class::<terrain::TerrainGridIndex>()?;
     Ok(())
 }
