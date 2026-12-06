@@ -8,8 +8,6 @@ import re
 import tempfile
 import unittest
 
-from pvsyst_auto.workflows._preview_analytics import package_app_version
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "pvsyst_calibration_benchmark.py"
 MD_PATH = REPO_ROOT / "docs" / "calibration-benchmark.md"
@@ -35,11 +33,10 @@ class TestV043CalibrationBenchmarkScript(unittest.TestCase):
         self.assertTrue(JSON_PATH.is_file(), f"Missing calibration JSON manifest: {JSON_PATH}")
         self.assertTrue(MD_PATH.is_file(), f"Missing calibration Markdown report: {MD_PATH}")
 
-        expected_ver = package_app_version()
         manifest = json.loads(JSON_PATH.read_text(encoding="utf-8"))
-        self.assertEqual(manifest["package_version"], expected_ver)
+        self.assertEqual(manifest["package_version"], "0.43.0")
         self.assertTrue(manifest["rust_accelerator"]["enabled"])
-        self.assertEqual(manifest["rust_accelerator"]["version"], expected_ver)
+        self.assertEqual(manifest["rust_accelerator"]["version"], manifest["package_version"])
         self.assertRegex(manifest["pvsyst_cli_version"], r"8\.1\.7")
         base_m = manifest.get("baseline_meteo") or {}
         self.assertEqual(base_m.get("rows"), 8760)

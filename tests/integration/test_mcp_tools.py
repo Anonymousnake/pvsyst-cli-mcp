@@ -123,7 +123,7 @@ class McpToolIntegrationTests(unittest.IsolatedAsyncioTestCase):
             unindexed = "_DEMO_BatchResults.CSV"
             for name in (indexed, unindexed, "notes.csv"):
                 (batch / name).write_text(BATCH_SUMMARY, encoding="utf-8")
-            async with mcp_session(root, cli) as session:
+            async with mcp_session(root, cli, tool_groups="all") as session:
                 for name in ("semicolon.csv", "comma.csv"):
                     err, page = decode_reply(await session.call_tool("pvsyst_read_rows", {"csv_name": name, "offset": 1, "limit": 2}))
                     self.assertFalse(err, page)
@@ -422,7 +422,7 @@ class SceneComponentTests(unittest.IsolatedAsyncioTestCase):
             (sellers / "Retailer.REV").write_bytes(REV_FIXTURE.encode("utf-8"))
             cli = root / "PVsystCLI.exe"
             cli.write_bytes(b"fake")
-            async with mcp_session(root, cli) as session:
+            async with mcp_session(root, cli, tool_groups="all") as session:
                 err, listed = decode_reply(await session.call_tool("pvsyst_list_components", {"component_type": "REV"}))
                 self.assertFalse(err, listed)
                 self.assertIn("Retailer.REV", {i["name"] for i in listed["items"]})
@@ -593,7 +593,7 @@ class VariantIOTests(unittest.IsolatedAsyncioTestCase):
             (root / "Projects" / "D.VC0").write_bytes(BOM + vc.encode("utf-8"))
             cli = root / "PVsystCLI.exe"
             cli.write_bytes(b"fake")
-            async with mcp_session(root, cli) as session:
+            async with mcp_session(root, cli, tool_groups="all") as session:
                 err, default = decode_reply(await session.call_tool("pvsyst_get_variant_parameters", {"project": "D.PRJ", "variant": "VC0"}))
                 self.assertFalse(err, default)
                 self.assertNotIn("saved_results", default)
@@ -646,7 +646,7 @@ class VariantIOTests(unittest.IsolatedAsyncioTestCase):
             (root / "Projects" / "E.VC2").write_text(econ_vc.replace("End of List InvestmentCosts\n", ""), encoding="utf-8")
             cli = root / "PVsystCLI.exe"
             cli.write_bytes(b"fake")
-            async with mcp_session(root, cli) as session:
+            async with mcp_session(root, cli, tool_groups="all") as session:
                 err, data = decode_reply(await session.call_tool("pvsyst_get_variant_parameters", {
                     "project": "E.PRJ", "variant": "VC0", "include_economics": True, "include_topology": True}))
                 self.assertFalse(err, data)

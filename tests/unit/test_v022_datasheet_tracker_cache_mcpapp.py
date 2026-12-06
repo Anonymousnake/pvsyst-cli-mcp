@@ -338,7 +338,7 @@ class TestV022DatasheetTrackerCacheMcpApp(unittest.TestCase):
                     return len(tools), meta_map, res_list, latest_txt, named_txt, blocked_non_preview
 
                 n_tools, meta_map, res_list, latest_txt, named_txt, blocked_non_preview = asyncio.run(_inspect())
-                self.assertEqual(n_tools, 39)  # Strict 39-tool default budget preserved!
+                self.assertEqual(n_tools, 28)  # Strict 28-tool default budget preserved!
                 self.assertEqual((meta_map["pvsyst_generate_report"] or {}).get("ui", {}).get("resourceUri"), "ui://pvsyst/preview/latest")
                 self.assertIn(("ui://pvsyst/preview/latest", "text/html;profile=mcp-app"), res_list)
                 self.assertIn("MCP App Test", latest_txt)

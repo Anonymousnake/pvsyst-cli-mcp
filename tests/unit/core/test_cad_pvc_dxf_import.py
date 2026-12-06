@@ -223,12 +223,12 @@ class CadPvcDxfImportTests(unittest.TestCase):
         pyproj = (root / "pyproject.toml").read_text(encoding="utf-8")
         m = re.search(r'^version\s*=\s*"([^"]+)"', pyproj, re.MULTILINE)
         self.assertIsNotNone(m)
-        self.assertEqual(m.group(1), "0.43.0")
+        self.assertEqual(m.group(1), "0.44.0")
         guide = (root / "docs" / "workflows-guide.md").read_text(encoding="utf-8")
-        self.assertIn("pvsyst_cli_mcp-0.43.0-cp310-abi3-", guide)
+        self.assertIn("pvsyst_cli_mcp-0.44.0-cp310-abi3-", guide)
         all_tools = {name for grp in TOOL_GROUPS.values() for name in grp}
         default_tools = all_tools - set(TOOL_GROUPS["Admin & Diagnostics"]) - set(TOOL_GROUPS["Expert & Low-Level"])
-        self.assertEqual(len(default_tools), 39)
+        self.assertEqual(len(default_tools), 28)
         self.assertEqual(len(all_tools), 76)
         for py in (root / "src" / "pvsyst_auto").rglob("*.py"):
             self.assertLessEqual(len(py.read_text(encoding="utf-8").splitlines()), 900, f"{py} exceeds 900 lines")

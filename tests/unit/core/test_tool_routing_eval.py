@@ -17,7 +17,7 @@ class ToolRoutingEvalTests(unittest.TestCase):
         self.assertEqual(langs, {"zh", "en"})
 
         report = eval_tool_routing.evaluate(mode="offline", min_accuracy=0.95)
-        self.assertEqual(report["tool_count"], 39)
+        self.assertEqual(report["tool_count"], 28)
         self.assertGreaterEqual(report["top1_accuracy"], 0.95, report["misses"])
         self.assertTrue(report["passed"], report["misses"])
 

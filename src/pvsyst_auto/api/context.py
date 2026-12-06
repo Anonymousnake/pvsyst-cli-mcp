@@ -17,6 +17,7 @@ from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent
+from pvsyst_auto.api._schema_compact import compact_tool_schema, register_schema_resources
 from pvsyst_auto.native.cli import PVsystCLI, PVsystError, REPORT_PAGES, VAR_GROUPS
 from pvsyst_auto.project.paths import VARIANT_ID_RE, workspace_file
 
@@ -32,18 +33,15 @@ TOOL_GROUPS = {
         "pvsyst_license_sync", "pvsyst_export_logs",
     ),
     "Projects & Variants": (
-        "pvsyst_list_projects", "pvsyst_inspect_project",
-        "pvsyst_clone_variant", "pvsyst_get_variant_parameters", "pvsyst_update_variant_parameters",
+        "pvsyst_list_projects", "pvsyst_get_variant_parameters",
     ),
     "Components": (
-        "pvsyst_list_components", "pvsyst_get_component",
-        "pvsyst_create_component", "pvsyst_update_component", "pvsyst_build_sourced_component",
+        "pvsyst_list_components", "pvsyst_build_sourced_component",
     ),
     "Sites & Weather": (
         "pvsyst_resolve_location", "pvsyst_acquire_weather", "pvsyst_prepare_weather",
     ),
     "Loads & Storage": (
-        "pvsyst_prepare_load_profile", "pvsyst_create_native_load_variant",
         "pvsyst_create_grid_storage_system", "pvsyst_plan_tou_storage_schedule",
     ),
     "Simulation": (
@@ -51,15 +49,15 @@ TOOL_GROUPS = {
         "pvsyst_simulate_design", "pvsyst_run_house_task",
         "pvsyst_optimize_variant", "pvsyst_optimize_bess_sizing",
     ),
-    "Results": ("pvsyst_read_results", "pvsyst_read_rows", "pvsyst_read_batch_results", "pvsyst_diagnose_results"),
+    "Results": ("pvsyst_read_results", "pvsyst_diagnose_results"),
     "Engineering": (
         "pvsyst_suggest_sizing", "pvsyst_project_handoff",
-        "pvsyst_run_engineering_task", "pvsyst_compare_engineering_scenarios",
-        "pvsyst_evaluate_economics", "pvsyst_generate_report",
-        "pvsyst_export_engineering_delivery", "pvsyst_run_feasibility_study",
-        "pvsyst_compare_design_options",
+        "pvsyst_run_engineering_task", "pvsyst_evaluate_economics",
+        "pvsyst_generate_report", "pvsyst_export_engineering_delivery",
+        "pvsyst_run_feasibility_study", "pvsyst_compare_design_options",
     ),
     "Expert & Low-Level": (
+        "pvsyst_inspect_project", "pvsyst_clone_variant", "pvsyst_update_variant_parameters",
         "pvsyst_list_variants", "pvsyst_create_project", "pvsyst_update_project_parameters",
         "pvsyst_update_project_sources", "pvsyst_get_variant_components",
         "pvsyst_update_variant_components", "pvsyst_validate_variant_structure",
@@ -69,10 +67,14 @@ TOOL_GROUPS = {
         "pvsyst_create_dc_cabling_variant", "pvsyst_configure_transformers",
         "pvsyst_convert_orientation",
         "pvsyst_create_house_pv_scene", "pvsyst_read_house_pv_scene", "pvsyst_import_house_pv_scene",
+        "pvsyst_get_component", "pvsyst_create_component", "pvsyst_update_component",
         "pvsyst_validate_component", "pvsyst_compare_components", "pvsyst_project_components",
         "pvsyst_inspect_weather_csv", "pvsyst_build_monthly_weather",
         "pvsyst_create_site", "pvsyst_convert_meteo", "pvsyst_review_weather",
+        "pvsyst_prepare_load_profile", "pvsyst_create_native_load_variant",
         "pvsyst_create_grid_storage_variant",
+        "pvsyst_read_rows", "pvsyst_read_batch_results",
+        "pvsyst_compare_engineering_scenarios",
         "pvsyst_prepare_sourced_design", "pvsyst_run_sourced_house_task",
         "pvsyst_prepare_block_project", "pvsyst_review_engineering_brief",
     ),
@@ -100,11 +102,21 @@ DEFAULT_TOOL_GROUPS = (
     "setup", "projects", "components", "weather",
     "storage", "simulation", "results", "engineering",
 )
+CORE_TOOL_NAMES = frozenset({
+    "pvsyst_capabilities", "pvsyst_license_info",
+    "pvsyst_list_projects",
+    "pvsyst_list_components", "pvsyst_build_sourced_component",
+    "pvsyst_resolve_location", "pvsyst_acquire_weather",
+    "pvsyst_simulate_design", "pvsyst_run_house_task",
+    "pvsyst_diagnose_results",
+    "pvsyst_evaluate_economics", "pvsyst_run_feasibility_study",
+})
 GROUP_IMPORT_MODULES = {
     "setup": ("projects",), "admin": ("projects",), "projects": ("projects",), "components": ("projects",),
     "weather": ("weather",), "storage": ("storage",), "results": ("results",),
     "simulation": ("simulation",), "engineering": ("engineering",),
-    "expert": ("projects", "simulation", "weather", "storage", "engineering"),
+    "core": ("projects", "weather", "simulation", "results", "engineering"),
+    "expert": ("projects", "simulation", "weather", "storage", "results", "engineering"),
 }
 
 _EXPERT_DIRECT_WRITERS = ("pvsyst_create_site", "pvsyst_build_monthly_weather", "pvsyst_convert_meteo")
@@ -117,13 +129,21 @@ def resolve_tool_groups(requested: str | None) -> tuple[str, ...]:
     groups = [group.strip() for group in requested.split(",")]
     if groups == ["all"]:
         return tuple(GROUP_MODULES)
+    if groups == ["core"]:
+        return ("core",)
     if any(group not in GROUP_MODULES for group in groups) or len(set(groups)) != len(groups):
-        raise ValueError("PVSYST_TOOL_GROUPS requires 'all' or distinct nonempty keys from: " + ", ".join(GROUP_MODULES))
+        raise ValueError("PVSYST_TOOL_GROUPS requires 'all', 'core', or distinct nonempty keys from: " + ", ".join(GROUP_MODULES))
     return tuple(group for group in GROUP_MODULES if group in groups)
 
 
 def tool_names_for_groups(groups: tuple[str, ...]) -> frozenset[str]:
-    return frozenset(name for group in groups for name in TOOL_GROUPS[GROUP_MODULES[group]])
+    names: set[str] = set()
+    for group in groups:
+        if group == "core":
+            names.update(CORE_TOOL_NAMES)
+        else:
+            names.update(TOOL_GROUPS[GROUP_MODULES[group]])
+    return frozenset(names)
 
 
 def import_modules_for_groups(groups: tuple[str, ...]) -> tuple[str, ...]:
@@ -259,7 +279,7 @@ def build_server_instructions(active_tools: Collection[str] | None = None) -> st
     lines.append(f"   - For mutating tools whose schema declares a `dry_run` parameter{dry_note}, always preview with `dry_run=true` before executing `dry_run=false`.")
     if direct_writers := _any("pvsyst_build_sfi", "pvsyst_clone_variant", "pvsyst_create_component", "pvsyst_run_simulation", *_EXPERT_DIRECT_WRITERS):
         lines.append("   - Direct writers without a `dry_run` parameter (" + ", ".join(f"`{t}`" for t in direct_writers) + ") write immediately; never overwrite existing projects/outputs and always pick fresh output filenames.")
-    lines.append("   - Consult on-demand resources `pvsyst://guide/workflows`, `pvsyst://guide/variables`, `pvsyst://workspace/projects`, `pvsyst://workspace/components`, and `pvsyst://workspace/results` for live workspace state, SFI variables, and multi-step recipes.")
+    lines.append("   - Consult on-demand resources `pvsyst://schemas/index` & `pvsyst://schemas/{schema_name}` (full nested sub-model JSON Schemas), `pvsyst://guide/workflows`, `pvsyst://guide/variables`, `pvsyst://workspace/projects`, `pvsyst://workspace/components`, and `pvsyst://workspace/results` for live workspace state, deep parameter schemas, SFI variables, and multi-step recipes.")
     return "\n".join(lines) + "\n"
 
 
@@ -284,7 +304,7 @@ WORKFLOW_GUIDE_MD = """# PVsyst CLI MCP — Agent Workflow Playbook
 
 ## 3. Existing Project + AC Storage / Load / Cabling / MV-HV Transformers / Orientation
 1. `pvsyst_project_handoff(project=..., variant=...)` to inspect equipment, counts, weather, load, and storage
-2. Load (skip for `peak_shaving`): `pvsyst_create_native_load_variant` (`constant` / `monthly` / `daily` / `household` / `probability`) or `pvsyst_prepare_load_profile` (hourly CSV in `UserData`; required for `self_consumption` and `weak_grid`)
+2. Load (skip for `peak_shaving`): enable `PVSYST_TOOL_GROUPS=all` (or `expert`) to author native loads via `pvsyst_create_native_load_variant` or prepare an hourly load manifest via `pvsyst_prepare_load_profile` (required for `self_consumption` and `weak_grid`)
 3. Storage: `pvsyst_create_grid_storage_system` (`self_consumption` / `weak_grid` require `load_manifest_name`; `peak_shaving` requires a source variant without `pvLoad` and must omit `load_manifest_name`; `power_shift` accepts either; `weak_grid` also supports deterministic `mode="generated"` outage schedules)
 4. Revisions & Transformers vs Orientation Conversion: `pvsyst_run_engineering_task` applies isolated revisions (angles/losses, PAN/OND swaps, sizing, cabling, MV/HV transformers, AC storage); opt-in `expert` `pvsyst_convert_orientation` converts an existing variant's orientation type in-place (`fixed`/`seasonal`/`sheds`/`tracker_ns`/`tracker_2axis`/`dome`)
 5. Simulate & read: `pvsyst_build_sfi(variables="grid_storage" | "transformers" | "stand_alone")` -> `pvsyst_run_simulation` -> `pvsyst_read_results`
@@ -324,14 +344,13 @@ _PROMPT_REQUIRED_TOOLS = {
         "pvsyst_acquire_weather", "pvsyst_prepare_weather", "pvsyst_list_components", "pvsyst_run_house_task",
     }),
     "design_pv_with_storage": frozenset({
-        "pvsyst_project_handoff", "pvsyst_list_components", "pvsyst_prepare_load_profile",
+        "pvsyst_project_handoff", "pvsyst_list_components",
         "pvsyst_create_grid_storage_system", "pvsyst_build_sfi", "pvsyst_run_simulation",
-        "pvsyst_read_results", "pvsyst_compare_engineering_scenarios",
+        "pvsyst_read_results",
     }),
     "diagnose_and_optimize_simulation": frozenset({
         "pvsyst_get_variant_parameters", "pvsyst_project_handoff", "pvsyst_read_results",
-        "pvsyst_diagnose_results", "pvsyst_optimize_variant", "pvsyst_clone_variant",
-        "pvsyst_update_variant_parameters", "pvsyst_run_batch_sweep",
+        "pvsyst_diagnose_results", "pvsyst_optimize_variant", "pvsyst_run_batch_sweep",
     }),
     "ci_bess_feasibility_study": frozenset({
         "pvsyst_capabilities", "pvsyst_license_info", "pvsyst_resolve_location",
@@ -348,6 +367,9 @@ def register_guidance(server, active_tools: Collection[str] | None = None) -> No
 
     def _prompt_enabled(name: str) -> bool:
         return active_set is None or _PROMPT_REQUIRED_TOOLS[name] <= active_set
+
+    def _has_tool(name: str) -> bool:
+        return active_set is None or name in active_set
 
     if _prompt_enabled("design_fixed_or_utility_pv"):
         @server.prompt(name="design_fixed_or_utility_pv",
@@ -382,6 +404,12 @@ def register_guidance(server, active_tools: Collection[str] | None = None) -> No
                        description="Step-by-step workflow to add load profiles and AC-coupled battery storage to a PV project and compare strategies.")
         def design_pv_with_storage(project: str, variant: str = "VC0", storage_strategy: str = "peak_shaving") -> str:
             strategy = storage_strategy.strip().lower()
+            compare_step = (
+                "`pvsyst_read_results(compare_to=...)` or `pvsyst_compare_engineering_scenarios`"
+                if _has_tool("pvsyst_compare_engineering_scenarios")
+                else "`pvsyst_read_results(compare_to=...)`"
+            )
+            has_load_prep = _has_tool("pvsyst_prepare_load_profile")
             if strategy == "peak_shaving":
                 return (
                     f"Add AC-coupled battery storage ({storage_strategy}) to {project}/{variant}:\n"
@@ -390,36 +418,54 @@ def register_guidance(server, active_tools: Collection[str] | None = None) -> No
                     "and list batteries via `pvsyst_list_components(component_type='BTR', library='builtin')`.\n"
                     "2. Do not attach a load profile and omit `load_manifest_name` when creating `peak_shaving` storage.\n"
                     "3. Create the storage variant via `pvsyst_create_grid_storage_system` (`storage={'strategy': 'peak_shaving', ...}`, omitting `load_manifest_name`; preview with `dry_run=True` then execute with `dry_run=False`).\n"
-                    "4. Build a storage SFI with `pvsyst_build_sfi(variables='grid_storage')`, run `pvsyst_run_simulation`, and compare against baseline using `pvsyst_read_results(compare_to=...)` or `pvsyst_compare_engineering_scenarios`."
+                    f"4. Build a storage SFI with `pvsyst_build_sfi(variables='grid_storage')`, run `pvsyst_run_simulation`, and compare against baseline using {compare_step}."
                 )
             if strategy in ("self_consumption", "weak_grid"):
                 extra = " and supply a matching `availability` profile" if strategy == "weak_grid" else ""
+                load_step = (
+                    f"2. Prepare an hourly load profile via `pvsyst_prepare_load_profile` (hourly CSV in `UserData` -> manifest in `Results`) and record its `load_manifest_name` (required for `{strategy}`{extra}).\n"
+                    if has_load_prep
+                    else f"2. `{strategy}` requires an existing `load_manifest_name` in `Results`{extra}; if no manifest exists yet, enable `PVSYST_TOOL_GROUPS=all` (or include `expert`) to run `pvsyst_prepare_load_profile` first (or use `peak_shaving` / `power_shift` directly on default tools).\n"
+                )
                 return (
                     f"Add load and AC-coupled battery storage ({storage_strategy}) to {project}/{variant}:\n"
                     "1. Inspect the baseline via `pvsyst_project_handoff(project, variant)` and available batteries via `pvsyst_list_components(component_type='BTR', library='builtin')`.\n"
-                    f"2. Prepare an hourly load profile via `pvsyst_prepare_load_profile` (hourly CSV in `UserData`) and record its `load_manifest_name` (required for `{strategy}`{extra}).\n"
+                    f"{load_step}"
                     "3. Create the storage variant via `pvsyst_create_grid_storage_system` passing `load_manifest_name` (`dry_run=True` then `dry_run=False`).\n"
-                    "4. Build a storage SFI with `pvsyst_build_sfi(variables='grid_storage')`, run `pvsyst_run_simulation`, and compare against baseline using `pvsyst_read_results(compare_to=...)` or `pvsyst_compare_engineering_scenarios`."
+                    f"4. Build a storage SFI with `pvsyst_build_sfi(variables='grid_storage')`, run `pvsyst_run_simulation`, and compare against baseline using {compare_step}."
                 )
+            load_hint = (
+                "prepare an hourly load via `pvsyst_prepare_load_profile` and pass `load_manifest_name`"
+                if has_load_prep
+                else "pass an existing `load_manifest_name` (enable `PVSYST_TOOL_GROUPS=all`/`expert` for `pvsyst_prepare_load_profile` if creating a new one)"
+            )
             return (
                 f"Add AC-coupled battery storage ({storage_strategy}) to {project}/{variant}:\n"
                 "1. Inspect the baseline via `pvsyst_project_handoff(project, variant)` and available batteries via `pvsyst_list_components(component_type='BTR', library='builtin')`.\n"
-                "2. Load binding depends on strategy: for `self_consumption` or `weak_grid`, prepare an hourly load via `pvsyst_prepare_load_profile` and pass `load_manifest_name`; for `peak_shaving`, use a source variant without `pvLoad` and omit `load_manifest_name`; for `power_shift`, a load is optional.\n"
+                f"2. Load binding depends on strategy: for `self_consumption` or `weak_grid`, {load_hint}; for `peak_shaving`, use a source variant without `pvLoad` and omit `load_manifest_name`; for `power_shift`, a load is optional.\n"
                 "3. Create the storage variant via `pvsyst_create_grid_storage_system` (`dry_run=True` then `dry_run=False`).\n"
-                "4. Build a storage SFI with `pvsyst_build_sfi(variables='grid_storage')`, run `pvsyst_run_simulation`, and compare against baseline using `pvsyst_read_results(compare_to=...)` or `pvsyst_compare_engineering_scenarios`."
+                f"4. Build a storage SFI with `pvsyst_build_sfi(variables='grid_storage')`, run `pvsyst_run_simulation`, and compare against baseline using {compare_step}."
             )
 
     if _prompt_enabled("diagnose_and_optimize_simulation"):
         @server.prompt(name="diagnose_and_optimize_simulation",
                        description="Audit a completed simulation CSV + variant parameters for anomalies (clipping, overvoltage, shading, storage) and propose targeted fixes.")
         def diagnose_and_optimize_simulation(project: str, variant: str, csv_name: str) -> str:
+            remedy_tools = ["`pvsyst_optimize_variant`"]
+            if _has_tool("pvsyst_run_engineering_task"):
+                remedy_tools.append("`pvsyst_run_engineering_task`")
+            if _has_tool("pvsyst_clone_variant") and _has_tool("pvsyst_update_variant_parameters"):
+                remedy_tools.append("`pvsyst_clone_variant` / `pvsyst_update_variant_parameters`")
+            remedy_tools.append("`pvsyst_run_batch_sweep`")
             return (
                 f"Audit simulation results `{csv_name}` for `{project}/{variant}`:\n"
                 "1. Read variant state with `pvsyst_get_variant_parameters` or `pvsyst_project_handoff`.\n"
                 "2. Summarize key columns with `pvsyst_read_results` and run `pvsyst_diagnose_results` to inspect PR, inverter limits (`IL_Vmax`, `IL_Vmin`, `IL_Pmax`, `IL_Imax`), shading (`GlobShd`, `ShdElec`), and grid/storage losses.\n"
                 "3. Map each anomaly back to concrete `.VC0` parameters (e.g., `NModSerie`, DC/AC ratio, pitch/tilt, storage schedule).\n"
-                "4. Propose and verify an isolated revised variant (`pvsyst_optimize_variant`, `pvsyst_clone_variant` / `pvsyst_update_variant_parameters`, or `pvsyst_run_batch_sweep`) and compare before/after performance."
+                f"4. Propose and verify an isolated revised variant ({', '.join(remedy_tools)}) and compare before/after performance."
             )
+
+    register_schema_resources(server)
 
     @server.resource("pvsyst://guide/workflows", name="pvsyst_workflows_guide", title="PVsyst CLI MCP Workflow Playbook",
                      description="End-to-end recipes for fixed, utility ground/bifacial, 3D rooftop, and storage simulations.", mime_type="text/markdown")
@@ -625,7 +671,10 @@ def _register_tool_cached(server: MCPServer, name: str, description: str, guarde
         )
     server.tool(description=description, meta=meta)(guarded)
     if isinstance(tools_map, dict) and name in tools_map:
-        _tool_object_cache[cache_key] = tools_map[name].model_copy(deep=True)
+        tool_obj = tools_map[name]
+        if isinstance(getattr(tool_obj, "parameters", None), dict):
+            tool_obj.parameters = compact_tool_schema(tool_obj.parameters)
+        _tool_object_cache[cache_key] = tool_obj.model_copy(deep=True)
 
 
 def make_strict_middleware(strict_map: Mapping[str, frozenset[str]], *, ensure_autoload: bool = False):

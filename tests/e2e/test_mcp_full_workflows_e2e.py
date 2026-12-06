@@ -539,6 +539,7 @@ End of PVObject pvModule
                     self.assertEqual(
                         resources,
                         {
+                            "pvsyst://schemas/index",
                             "pvsyst://guide/workflows",
                             "pvsyst://guide/variables",
                             "pvsyst://workspace/projects",
@@ -548,7 +549,7 @@ End of PVObject pvModule
                         },
                     )
                     tools = {item.name for item in (await session.list_tools()).tools}
-                    self.assertEqual(len(tools), 39)
+                    self.assertEqual(len(tools), 28)
 
                     # 1. Read-only sizing recommendation (0 CLI execs)
                     err, sizing = _decode(await session.call_tool("pvsyst_suggest_sizing", {
