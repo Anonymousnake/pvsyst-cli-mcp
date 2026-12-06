@@ -506,7 +506,7 @@ def register_guidance(server, active_tools: Collection[str] | None = None) -> No
         "else if(m.method==='ping'&&m.id!==undefined)window.parent.postMessage({jsonrpc:'2.0',id:m.id,result:{}},'*');"
         "else if(m.method==='ui/notifications/tool-result'&&m.params){const sc=m.params.structuredContent||{};const u=(m.params._meta&&m.params._meta.ui&&m.params._meta.ui.resourceUri)||sc.mcp_app_resource_uri||sc.preview_html_name||sc.interactive_3d_preview_name||'';"
         "const b=document.getElementById('mcpRefreshBanner');if(b&&u){b.style.display='block';b.setAttribute('data-mcp-resource-uri',String(u));b.textContent='Preview ready: '+u+' (re-read resource to render)';}}});"
-        "window.parent.postMessage({jsonrpc:'2.0',id:1,method:'ui/initialize',params:{protocolVersion:'2026-01-26',appInfo:{name:'pvsyst-preview',version:'0.39.0'},appCapabilities:{}}},'*');}</script>"
+        "window.parent.postMessage({jsonrpc:'2.0',id:1,method:'ui/initialize',params:{protocolVersion:'2026-01-26',appInfo:{name:'pvsyst-preview',version:'0.40.0'},appCapabilities:{}}},'*');}</script>"
         "</body></html>"
     )
 

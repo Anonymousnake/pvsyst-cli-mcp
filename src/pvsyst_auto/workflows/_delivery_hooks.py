@@ -1,0 +1,136 @@
+"""End-to-end delivery wiring for v0.30.0–v0.40.0 Rust pre-construction & O&M engines (v0.40.0).
+
+Connects GA clash audit, DEM hydrology, ASCE 7-22 wind/geotech pile audit, MV load-flow &
+IEC 60909 short-circuit, full-stack Pareto optimization, IEC 60076-7 transformer thermal
+ageing, and IEC 61724-1 SCADA diagnostics directly into Bankable Excel workbooks (via Rust
+OpenXML streaming ``inject_fast_sheets_into_xlsx``) and AC1015 DXF general arrangement drawings.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from pvsyst_auto.workflows._excel_fast import save_workbook_with_fast_sheets
+
+
+def build_preconstruction_excel_sheets(
+    *,
+    mv_powerflow: dict[str, Any] | None = None,
+    hydrology: dict[str, Any] | None = None,
+    clash_audit: dict[str, Any] | None = None,
+    geotech_wind: dict[str, Any] | None = None,
+    pareto_opt: dict[str, Any] | None = None,
+    tx_thermal: dict[str, Any] | None = None,
+    scada_diag: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Build Rust-streamable OpenXML worksheet payloads from v0.35–v0.40 audit outputs."""
+    sheets: list[dict[str, Any]] = []
+
+    if isinstance(mv_powerflow, dict):
+        en = mv_powerflow.get("energy") or mv_powerflow
+        vt = mv_powerflow.get("voltage_thermal") or mv_powerflow
+        rq = mv_powerflow.get("reactive_svg_sizing") or mv_powerflow
+        sc = mv_powerflow.get("iec60909_short_circuit") or mv_powerflow
+        svg_ind = rq.get("required_svg_inductive_mvar", mv_powerflow.get("poi_svg_inductive_mvar", 0.0))
+        svg_cap = rq.get("required_svg_capacitive_mvar", mv_powerflow.get("poi_svg_capacitive_mvar", 0.0))
+        rows: list[list[Any]] = [
+            ["Metric", "Value", "Unit / Notes"],
+            ["Backend", mv_powerflow.get("backend", ""), "Rust rayon BFS + IEC 60909"],
+            ["Annual MV Cable Loss", en.get("annual_mv_loss_mwh", 0.0), "MWh"],
+            ["Annual MV Loss Ratio", en.get("annual_mv_loss_pct", 0.0), "%"],
+            ["Max Bus Voltage", vt.get("max_bus_v_pu", 0.0), "pu"],
+            ["Min Bus Voltage", vt.get("min_bus_v_pu", 0.0), "pu"],
+            ["POI SVG Inductive / Capacitive", f"{svg_ind} / {svg_cap}", "MVAr"],
+            ["Recommended SVG Rating", rq.get("recommended_svg_rating_mvar", 0.0), "MVAr"],
+            ["Max 3-Phase Ik3''", sc.get("max_ik3_ka", mv_powerflow.get("max_bus_ik3_ka", 0.0)), "kA"],
+            ["Recommended Switchgear Icu", sc.get("recommended_switchgear_icu_ka", 0.0), "kA"],
+        ]
+        sheets.append({"name": "MV_PowerFlow_SC", "rows": rows})
+
+    if any(isinstance(x, dict) for x in (hydrology, clash_audit, geotech_wind)):
+        rows = [["Domain", "Metric", "Value"]]
+        if isinstance(clash_audit, dict):
+            tot_cl = clash_audit.get("total_clashes", clash_audit.get("clash_count", 0))
+            comp_ok = clash_audit.get("compliance_pass", clash_audit.get("passed", False))
+            rows.extend([
+                ["GA Clash Audit", "Total Clashes", tot_cl],
+                ["GA Clash Audit", "Compliance Pass", str(comp_ok)],
+            ])
+        if isinstance(hydrology, dict):
+            poly_cnt = hydrology.get("drainage_polyline_count", len(hydrology.get("drainage_polylines") or hydrology.get("drainage_gullies") or []))
+            hi_cnt = hydrology.get("high_risk_asset_count", hydrology.get("high_risk_count", 0))
+            rows.extend([
+                ["DEM Hydrology", "SCS-CN Storm Runoff", f"{hydrology.get('scs_cn_runoff_mm', 0.0)} mm ({hydrology.get('total_storm_runoff_m3', 0.0)} m3)"],
+                ["DEM Hydrology", "Drainage Polylines / Length", f"{poly_cnt} ({hydrology.get('total_drainage_length_m', 0.0)} m)"],
+                ["DEM Hydrology", "High-Risk Assets", hi_cnt],
+            ])
+        if isinstance(geotech_wind, dict):
+            zc = geotech_wind.get("zone_counts") or {}
+            rows.extend([
+                ["ASCE 7-22 Geotech", "Design Wind Speed", f"{geotech_wind.get('v_design_ms', 0.0)} m/s ({geotech_wind.get('exposure_category', 'C')})"],
+                ["ASCE 7-22 Geotech", "Soil Class", geotech_wind.get("soil_class", "")],
+                ["ASCE 7-22 Geotech", "Zones (Int/Per/Cor)", f"{zc.get('interior', 0)} / {zc.get('perimeter', 0)} / {zc.get('corner', 0)}"],
+                ["ASCE 7-22 Geotech", "Max Pile Uplift / Comp", f"{geotech_wind.get('max_pile_uplift_kn', 0.0)} / {geotech_wind.get('max_pile_compression_kn', 0.0)} kN"],
+                ["ASCE 7-22 Geotech", "Max / Mean Embed Depth", f"{geotech_wind.get('max_embed_depth_m', 0.0)} / {geotech_wind.get('mean_embed_depth_m', 0.0)} m"],
+                ["ASCE 7-22 Geotech", "Bending Overstressed / Aero Flags", f"{geotech_wind.get('bending_overstressed_count', 0)} / {geotech_wind.get('aeroelastic_unstable_count', 0)}"],
+                ["ASCE 7-22 Geotech", "Total Foundation Steel", f"{geotech_wind.get('total_foundation_steel_tonnes', 0.0)} t ({geotech_wind.get('total_piles', 0)} piles)"],
+            ])
+        sheets.append({"name": "Civil_Hydro_Geotech", "rows": rows})
+
+    if isinstance(pareto_opt, dict) and pareto_opt.get("pareto_front"):
+        rows = [["RankIdx", "Architecture", "GCR", "DC/AC", "BESS_kWh", "Y1_MWh", "LCOE", "IRR_pct", "NPV"]]
+        for c in pareto_opt["pareto_front"]:
+            rows.append([
+                c.get("candidate_index"), c.get("architecture"), c.get("gcr"), c.get("dc_ac_ratio"),
+                c.get("bess_kwh"), c.get("y1_export_mwh"), c.get("lcoe"), c.get("irr_pct"), c.get("npv"),
+            ])
+        sheets.append({"name": "Pareto_Front", "rows": rows})
+
+    if isinstance(tx_thermal, dict) or isinstance(scada_diag, dict):
+        rows = [["Domain", "Metric", "Value"]]
+        if isinstance(tx_thermal, dict):
+            rows.extend([
+                ["IEC 60076-7 TX", "Peak Top-Oil / Hot-Spot", f"{tx_thermal.get('peak_top_oil_c', 0.0)} / {tx_thermal.get('peak_hotspot_c', 0.0)} C"],
+                ["IEC 60076-7 TX", "Annual Ageing / Est Life", f"{tx_thermal.get('annual_ageing_days', 0.0)} d/yr / {tx_thermal.get('estimated_thermal_life_years', 0.0)} yr"],
+                ["IEC 60076-7 TX", "Overload Headroom", f"{tx_thermal.get('overload_headroom_pu', 0.0)} pu (compliant={tx_thermal.get('thermal_compliance')})"],
+            ])
+        if isinstance(scada_diag, dict):
+            rows.extend([
+                ["IEC 61724-1 SCADA", "Site Yield / Temp-Corr PR", f"{scada_diag.get('site_yield_mwh', 0.0)} MWh / {scada_diag.get('site_temp_corrected_pr_pct', 0.0)}%"],
+                ["IEC 61724-1 SCADA", "Availability / Completeness", f"{scada_diag.get('site_availability_pct', 0.0)}% / {scada_diag.get('site_data_completeness_pct', 0.0)}%"],
+                ["IEC 61724-1 SCADA", "Fault Summary", str(scada_diag.get("fault_summary", {}))],
+            ])
+        sheets.append({"name": "SCADA_TX_Audit", "rows": rows})
+
+    return sheets
+
+
+def inject_preconstruction_sheets_into_xlsx(
+    xlsx_path: Path,
+    **audit_payloads: Any,
+) -> dict[str, Any]:
+    """Stream-inject pre-construction & O&M audit sheets into an existing or new `.xlsx` workbook."""
+    import openpyxl
+
+    sheets = build_preconstruction_excel_sheets(**audit_payloads)
+    if not sheets:
+        return {"injected_sheets": [], "sheet_count": 0, "backend": "none"}
+    target = Path(xlsx_path)
+    if target.is_file():
+        wb = openpyxl.load_workbook(target)
+    else:
+        wb = openpyxl.Workbook()
+        if wb.active is not None:
+            wb.remove(wb.active)
+    fast_map: dict[str, dict[str, Any]] = {}
+    for s in sheets:
+        name = s["name"]
+        if name not in wb.sheetnames:
+            wb.create_sheet(title=name)
+        fast_map[name] = {"rows": s["rows"], "freeze_row": 1}
+    meta = save_workbook_with_fast_sheets(wb, target, fast_map)
+    return {
+        "injected_sheets": meta["injected_sheets"],
+        "sheet_count": len(meta["injected_sheets"]),
+        "backend": meta["backend"],
+    }

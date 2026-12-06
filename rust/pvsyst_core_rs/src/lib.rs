@@ -3,6 +3,7 @@
 mod bess;
 mod bifacial_mismatch;
 mod bvh_shadow;
+mod civil_geotech;
 mod csv_parser;
 mod economics;
 mod electrical_ops;
@@ -101,6 +102,7 @@ fn _core_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(electrical_ops::evaluate_single_diode_matrix_rs, m)?)?;
     m.add_function(wrap_pyfunction!(electrical_ops::simulate_transformer_thermal_ageing_rs, m)?)?;
     m.add_function(wrap_pyfunction!(electrical_ops::diagnose_scada_iec61724_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(civil_geotech::audit_wind_foundation_geotech_rs, m)?)?;
     m.add_class::<terrain::TerrainGridIndex>()?;
     Ok(())
 }

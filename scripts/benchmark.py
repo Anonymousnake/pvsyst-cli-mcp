@@ -1220,6 +1220,27 @@ def _bench_v039_electrical_ops() -> dict[str, Any]:
     }
 
 
+def _bench_v040_geotech_wind() -> dict[str, Any]:
+    from pvsyst_auto.scene._geotech_wind import audit_wind_foundation_geotech
+
+    tables = [
+        {"x": float(r * 14.0), "y": float(c * 8.0), "width_m": 12.0, "length_m": 4.2, "tilt_deg": 25.0, "hub_height_m": 1.8, "n_piles": 4}
+        for r in range(50)
+        for c in range(60)
+    ]
+    t0 = time.perf_counter()
+    res = audit_wind_foundation_geotech(
+        tables=tables, v_design_ms=45.0, ground_snow_kn_m2=0.8, soil_class="medium_sand", include_per_table=False,
+    )
+    t1 = time.perf_counter()
+    return {
+        "geotech_3000_tables_ms": round((t1 - t0) * 1000.0, 2),
+        "geotech_backend": res["backend"],
+        "max_embed_m": res["max_embed_depth_m"],
+        "total_steel_tonnes": res["total_foundation_steel_tonnes"],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run pvsyst-cli-mcp performance benchmarks.")
     parser.add_argument("--json", type=Path, default=None, help="Save benchmark metrics to JSON file.")
@@ -1262,6 +1283,7 @@ def main() -> int:
             "pareto_predesign_opt": _bench_v037_pareto(),
             "scene_geom_cad": _bench_v038_scene_geom(),
             "electrical_ops_scada": _bench_v039_electrical_ops(),
+            "geotech_wind_audit": _bench_v040_geotech_wind(),
         }
 
     _print_report(results, baseline)

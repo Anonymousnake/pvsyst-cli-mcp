@@ -369,6 +369,9 @@ def export_pv_layout_dxf(
     tables: list[dict[str, Any]] | None = None,
     electrical_bom: dict[str, Any] | None = None,
     civil_roads: dict[str, Any] | None = None,
+    hydrology: dict[str, Any] | None = None,
+    clash_audit: dict[str, Any] | None = None,
+    geotech_wind: dict[str, Any] | None = None,
     overwrite: bool = False,
 ) -> dict[str, Any]:
     """Export a construction-grade AC1015 ASCII DXF layout under workspace/Results/."""
@@ -376,11 +379,16 @@ def export_pv_layout_dxf(
     if target.exists() and not overwrite:
         raise FileExistsError(f"DXF output already exists: {target.name}; set overwrite=True or use a new filename")
 
-    active_layers = (
-        _STANDARD_LAYERS + (("PV_ROADS", 9, "CONTINUOUS"), ("PV_FENCE", 40, "DASHED"))
-        if civil_roads
-        else _STANDARD_LAYERS
-    )
+    extra_layers: list[tuple[str, int, str]] = []
+    if civil_roads:
+        extra_layers.extend([("PV_ROADS", 9, "CONTINUOUS"), ("PV_FENCE", 40, "DASHED")])
+    if hydrology:
+        extra_layers.append(("PV_DRAINAGE", 150, "DASHED"))
+    if clash_audit:
+        extra_layers.append(("PV_CLASH", 1, "CONTINUOUS"))
+    if geotech_wind:
+        extra_layers.append(("PV_WIND_ZONES", 30, "DASHED"))
+    active_layers = _STANDARD_LAYERS + tuple(extra_layers)
     writer = DxfWriter(layers=active_layers)
     counts = {
         "boundary": 0, "exclusions": 0, "terrain_points": 0,
@@ -486,6 +494,66 @@ def export_pv_layout_dxf(
         if len(f_poly) >= 3:
             writer.add_lwpolyline("PV_FENCE", [(float(p[0]), float(p[1])) for p in f_poly], closed=True)
             counts["fence"] = 1
+
+    if isinstance(hydrology, dict):
+        counts["drainage_gullies"] = 0
+        # Real producer key is `drainage_polylines` (list of [[x,y], ...]); also accept legacy `drainage_gullies`
+        raw_lines = hydrology.get("drainage_polylines") or hydrology.get("drainage_gullies") or []
+        for g in raw_lines:
+            pts_src = g.get("points") if isinstance(g, dict) else g
+            pts = [(float(p[0]), float(p[1]), float(p[2]) if len(p) >= 3 else 0.0) for p in (pts_src or [])]
+            if len(pts) >= 2:
+                writer.add_polyline_3d("PV_DRAINAGE", pts)
+                counts["drainage_gullies"] += 1
+        tbl_by_id = {idx: g for idx, g in enumerate(norm_tables)}
+        for idx, raw_t in enumerate(tables or []):
+            if isinstance(raw_t, dict) and idx < len(norm_tables):
+                for k in ("id", "table_id", "asset_id"):
+                    if k in raw_t and isinstance(raw_t[k], int):
+                        tbl_by_id[int(raw_t[k])] = norm_tables[idx]
+        for a in hydrology.get("asset_risks") or []:
+            if a.get("risk_level") not in ("high", "medium"):
+                continue
+            ax = a.get("x")
+            ay = a.get("y")
+            if (ax is None or ay is None) and isinstance(a.get("asset_id"), int):
+                ref_g = tbl_by_id.get(int(a["asset_id"]))
+                if ref_g is not None:
+                    ax, ay = ref_g["x"], ref_g["y"]
+            if ax is not None and ay is not None:
+                writer.add_circle("PV_DRAINAGE", float(ax), float(ay), 1.8)
+                writer.add_text("PV_DRAINAGE", f"FLOOD:{str(a['risk_level']).upper()}", float(ax) + 2.0, float(ay), height=0.8)
+
+    if isinstance(clash_audit, dict):
+        counts["clashes"] = 0
+        tbl_by_id = {idx: g for idx, g in enumerate(norm_tables)}
+        for idx, raw_t in enumerate(tables or []):
+            if isinstance(raw_t, dict) and idx < len(norm_tables):
+                for k in ("id", "table_id"):
+                    if k in raw_t and isinstance(raw_t[k], int):
+                        tbl_by_id[int(raw_t[k])] = norm_tables[idx]
+        for cl in clash_audit.get("clashes") or []:
+            cx = cl.get("x")
+            cy = cl.get("y")
+            if (cx is None or cy is None) and isinstance(cl.get("table_id"), int):
+                tid = int(cl["table_id"])
+                ref_g = tbl_by_id.get(tid) or tbl_by_id.get(tid - 1) or (norm_tables[0] if norm_tables else None)
+                if ref_g is not None:
+                    cx, cy = ref_g["x"], ref_g["y"]
+            if cx is not None and cy is not None:
+                lbl = cl.get("category") or cl.get("rule") or "CLASH"
+                writer.add_circle("PV_CLASH", float(cx), float(cy), 1.5)
+                writer.add_text("PV_CLASH", str(lbl), float(cx) + 1.8, float(cy), height=0.8)
+                counts["clashes"] += 1
+
+    if isinstance(geotech_wind, dict):
+        counts["wind_zone_markers"] = 0
+        for wt in geotech_wind.get("tables") or []:
+            if wt.get("wind_zone") in ("corner", "perimeter") and "x" in wt and "y" in wt:
+                wx, wy = float(wt["x"]), float(wt["y"])
+                rad = 1.2 if wt["wind_zone"] == "corner" else 0.8
+                writer.add_circle("PV_WIND_ZONES", wx, wy, rad)
+                counts["wind_zone_markers"] += 1
 
     summary_rows = [
         ("DC Capacity", f"{bom_sum.get('installed_dc_kw', 0.0):.2f} kWp" if bom_sum else f"{counts['tables']} tables"),
