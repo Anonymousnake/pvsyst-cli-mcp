@@ -35,10 +35,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from mcp import ClientSession
-from mcp.client.stdio import StdioServerParameters, stdio_client
-
 REPO = Path(__file__).resolve().parents[2]
+
+
+def _mcp_client_types():
+    from mcp import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+    return ClientSession, StdioServerParameters, stdio_client
 _DEFAULT_STORAGE_BOUNDS = {
     "soc_min": 0.2,
     "soc_max": 0.95,
@@ -112,12 +115,27 @@ class RealMcpServerWorkflowsE2E(unittest.TestCase):
             (self.ws / "Projects" / dst_name).write_bytes(txt.encode("utf-8-sig"))
 
     def _restore_inis(self):
+        errors: list[str] = []
         for p, raw in self.snapshots.items():
-            if raw is None:
-                p.unlink(missing_ok=True)
-            else:
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_bytes(raw)
+            try:
+                cur = p.read_bytes() if p.exists() else None
+                if cur == raw:
+                    continue
+                if raw is None:
+                    p.unlink(missing_ok=True)
+                else:
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    with tempfile.NamedTemporaryFile(dir=p.parent, suffix=".ini.restore.tmp", delete=False) as tf:
+                        tmp_p = Path(tf.name)
+                        tf.write(raw)
+                    try:
+                        os.replace(tmp_p, p)
+                    finally:
+                        tmp_p.unlink(missing_ok=True)
+            except OSError as exc:
+                errors.append(f"{p}: {exc}")
+        if errors:
+            raise RuntimeError(f"Failed to restore PVsyst INI snapshot(s): {'; '.join(errors)}")
 
     def _assert_plain_csv_result(self, sim: dict, csv_name: str) -> None:
         expected = self.ws / "Results" / csv_name
@@ -145,6 +163,7 @@ class RealMcpServerWorkflowsE2E(unittest.TestCase):
             env.pop("PVSYST_TOOL_GROUPS", None)
         else:
             env["PVSYST_TOOL_GROUPS"] = tool_groups
+        _ClientSession, StdioServerParameters, _stdio_client = _mcp_client_types()
         return StdioServerParameters(
             command=sys.executable,
             args=[str(REPO / "pvsyst_mcp_server.py")],
@@ -241,6 +260,7 @@ class RealMcpServerWorkflowsE2E(unittest.TestCase):
                 "shading_mode": "module_layout",
                 "report_pdf": False,
             }
+            ClientSession, _StdioServerParameters, stdio_client = _mcp_client_types()
             async with stdio_client(self._mcp_params()) as (read, write):
                 async with ClientSession(read, write) as session:
                     await session.initialize()
@@ -277,6 +297,7 @@ class RealMcpServerWorkflowsE2E(unittest.TestCase):
 
     def test_mcp_dc_cabling_unavail_and_storage_combo_e2e(self):
         async def run():
+            ClientSession, _StdioServerParameters, stdio_client = _mcp_client_types()
             async with stdio_client(self._mcp_params(tool_groups="all")) as (read, write):
                 async with ClientSession(read, write) as session:
                     await session.initialize()
@@ -502,6 +523,7 @@ End of PVObject pvModule
     def test_mcp_v030_utility_tracker_bifacial_auto_sizing_and_batch_sweep_e2e(self):
         async def run():
             self._stage_bifacial_pan()
+            ClientSession, _StdioServerParameters, stdio_client = _mcp_client_types()
             async with stdio_client(self._mcp_params()) as (read, write):
                 async with ClientSession(read, write) as session:
                     init = await session.initialize()
@@ -522,6 +544,7 @@ End of PVObject pvModule
                             "pvsyst://workspace/projects",
                             "pvsyst://workspace/components",
                             "pvsyst://workspace/results",
+                            "ui://pvsyst/preview/latest",
                         },
                     )
                     tools = {item.name for item in (await session.list_tools()).tools}
@@ -627,6 +650,7 @@ End of PVObject pvModule
                     err, sdone = _decode(await session.call_tool("pvsyst_run_batch_sweep", {
                         "spec": sweep_spec,
                         "dry_run": False,
+                        "background": False,
                     }))
                     self.assertFalse(err, sdone)
                     self.assertIn(sdone["status"], ("completed", "needs_review"), sdone)
@@ -644,6 +668,7 @@ End of PVObject pvModule
     def test_mcp_v030_subhourly_15min_weather_and_peak_shaving_storage_e2e(self):
         async def run():
             self._stage_15min_weather_csv("Geneva_2023_15min.csv", year=2023)
+            ClientSession, _StdioServerParameters, stdio_client = _mcp_client_types()
             async with stdio_client(self._mcp_params()) as (read, write):
                 async with ClientSession(read, write) as session:
                     await session.initialize()
@@ -785,6 +810,176 @@ End of PVObject pvModule
                     self.assertFalse(err, diag15)
                     self.assertEqual(diag15["step_minutes"], 15.0)
                     self.assertEqual(diag15["rows"], 7 * 96)
+
+        asyncio.run(run())
+
+    def test_mcp_v043_feasibility_pareto_delivery_and_om_e2e(self):
+        """Real stdio MCP E2E across v0.41-v0.43: real PVsyst 8.1.7 -> real-weather Rust Pareto + MCP App preview -> TX Thermal Diagnose -> Audited Delivery ZIP."""
+        import zipfile
+
+        def _extract_html_data(doc: str) -> dict:
+            m = re.search(r"const DATA = (\{.*?\});\r?\nfunction switchTab", doc, flags=re.S)
+            self.assertIsNotNone(m, "Embedded DATA JSON missing in preview HTML")
+            return json.loads(m.group(1))
+
+        async def run():
+            t = math.radians(25.0)
+            down, drop = 8.0 * math.cos(t), 8.0 * math.sin(t)
+            house_spec = {
+                "source_project": "DemoHouse.PRJ",
+                "source_variant": "VC0",
+                "new_project": "V043E2E.PRJ",
+                "variant_name": "v043 E2E Roof",
+                "year": 1990,
+                "house": {
+                    "kind": "mesh",
+                    "meshes": [{
+                        "name": "SouthRoof",
+                        "vertices": [[0.0, 0.0, 4.0], [18.0, 0.0, 4.0], [18.0, down, 4.0 + drop], [0.0, down, 4.0 + drop]],
+                        "triangles": [[0, 1, 2], [0, 2, 3]],
+                    }],
+                },
+                "layout": {
+                    "tables": [{
+                        "name": "SouthPortrait", "module_rows": 2, "module_columns": 12,
+                        "orientation": "portrait", "row_spacing_m": 0.03, "column_spacing_m": 0.04,
+                        "origin_m": [1.0, 0.5, 4.0 + 0.5 * math.tan(t) + 0.15], "roof_mesh": "SouthRoof",
+                    }],
+                },
+                "string_layout": {
+                    "tables": [{
+                        "name": "SouthPortrait", "subarray_id": 1,
+                        "cells": [{"row": r, "col": c, "global_string": r} for r in (1, 2) for c in range(1, 13)],
+                    }],
+                },
+                "module_geometry": {
+                    "model_name": "Mono 440 Wp Twin 144 half-cells", "nom_power_wp": 440.0,
+                    "width_m": 1.052, "length_m": 2.115, "geometry_depth_m": 0.035,
+                },
+                "shading_mode": "module_layout",
+                "report_pdf": False,
+            }
+            ClientSession, _StdioServerParameters, stdio_client = _mcp_client_types()
+            async with stdio_client(self._mcp_params()) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    # 1. Execute real PVsyst 8.1.7 8,760h simulation + engineering run manifest
+                    err, house_done = _decode(await session.call_tool(
+                        "pvsyst_run_house_task", {"spec": house_spec, "dry_run": False, "confirm": True}
+                    ))
+                    self.assertFalse(err, house_done)
+                    self.assertEqual(house_done["phase"], "completed", house_done)
+                    manifest_name = Path(house_done["artifacts"]["manifest"]).name
+
+                    # 1b. Build weather-complete SFI + run real PVsyst 8.1.7 8,760h CSV with GlobHor/DiffHor/T_Amb/WindVel
+                    err, sfi_w = _decode(await session.call_tool("pvsyst_build_sfi", {
+                        "filename": "v043_meteo_full.SFI",
+                        "variables": "viGlobHor,viDiffHor,viT_Amb,viWindVel,viGlobInc,viGlobEff,viEArray,viE_Grid,viPR",
+                    }))
+                    self.assertFalse(err, sfi_w)
+                    err, sim_w = _decode(await session.call_tool("pvsyst_run_simulation", {
+                        "project": "V043E2E.PRJ",
+                        "variant": house_done["working_variant"],
+                        "sfi_name": "v043_meteo_full.SFI",
+                        "csv_name": "v043_meteo_8760.csv",
+                        "met_name": "Geneva_MN90_SYN.MET",
+                        "site_name": "Geneva_MN90.SIT",
+                        "time_step": "hour",
+                        "allow_window_creation": False,
+                    }))
+                    self.assertFalse(err, sim_w)
+                    self._assert_plain_csv_result(sim_w, "v043_meteo_8760.csv")
+
+                    # 2. Diagnose real 8,760h weather-complete CSV + IEC 60076-7 transformer thermal ageing
+                    err, diag = _decode(await session.call_tool("pvsyst_diagnose_results", {
+                        "csv_name": "v043_meteo_8760.csv",
+                        "project": "V043E2E.PRJ",
+                        "variant": house_done["working_variant"],
+                        "tx_thermal": {"rated_kva": 15.0, "cooling_mode": "ONAN", "return_series": True},
+                    }))
+                    self.assertFalse(err, diag)
+                    self.assertEqual(diag["rows"], 8760)
+                    self.assertIn("transformer_thermal", diag)
+                    self.assertEqual(diag["transformer_thermal"]["backend"], "rust_iec60076_7")
+                    self.assertGreater(diag["transformer_thermal"]["peak_hotspot_c"], 20.0)
+
+                    # 3. Feasibility study reusing real 8,760h CSV (NO clear-sky fallback!) + Rust Pareto + MCP App preview
+                    feas_spec = {
+                        "study_name": "V043_Feas",
+                        "existing_csv": "v043_meteo_8760.csv",
+                        "installed_dc_kw": 10.56,
+                        "tariff": {"mode": "feed_in", "feed_in_tariff": 0.09},
+                        "financial": {
+                            "currency": "USD",
+                            "capex_per_kw": 900.0, "opex_per_kw_year": 15.0,
+                            "discount_rate_pct": 7.0, "project_life_years": 25,
+                        },
+                        "pareto": {
+                            "enabled": True,
+                            "latitude_deg": 46.24,
+                            "usable_site_area_m2": 200.0,
+                            "architectures": ["fixed_sheds", "single_axis_tracker"],
+                            "gcr_values": [0.35, 0.45],
+                            "dc_ac_ratios": [1.15, 1.3],
+                        },
+                        "report": {
+                            "output_name": "v043_feas.html",
+                            "excel_output_name": "v043_feas.xlsx",
+                            "interactive_3d_name": "v043_feas_preview.html",
+                            "language": "en",
+                            "overwrite": True,
+                        },
+                    }
+                    err, feas = _decode(await session.call_tool(
+                        "pvsyst_run_feasibility_study", {"spec": feas_spec, "dry_run": False, "confirm": True}
+                    ))
+                    self.assertFalse(err, feas)
+                    po = feas["pareto_optimization"]
+                    self.assertEqual(po["weather_source"], "baseline_sfi_csv")
+                    self.assertEqual(po["backend"], "rust_pareto_predesign")
+                    self.assertGreater(po["pareto_front_count"], 0)
+                    rep = feas["report"]
+                    self.assertEqual(rep.get("mcp_app_resource_uri"), "ui://pvsyst/preview/v043_feas_preview.html")
+                    prev_res = await session.read_resource("ui://pvsyst/preview/v043_feas_preview.html")
+                    prev_html = "\n".join(c.text for c in prev_res.contents if hasattr(c, "text"))
+                    self.assertNotIn("https://", prev_html)
+                    prev_data = _extract_html_data(prev_html)
+                    self.assertIsNotNone(prev_data["pareto"])
+                    self.assertGreater(len(prev_data["pareto"]["front"]), 0)
+
+                    # 4. Export audited engineering delivery ZIP + verify actual embedded payloads in ZIP & MCP resource
+                    sample_tables = [
+                        {"x": float(i * 12), "y": 0.0, "z": 0.5, "width_m": 10.0, "height_m": 4.0, "tilt_deg": 25.0, "azimuth_deg": 0.0}
+                        for i in range(4)
+                    ]
+                    err, deliv = _decode(await session.call_tool("pvsyst_export_engineering_delivery", {
+                        "manifest_name": manifest_name,
+                        "output_name": "v043_audited_delivery.zip",
+                        "engineering_audits": {
+                            "tables": sample_tables,
+                            "geotech_wind": {"v_design_ms": 34.0, "exposure_category": "C", "soil_class": "medium_sand"},
+                            "tx_thermal": {"rated_kva": 15.0, "cooling_mode": "ONAN", "return_series": True},
+                            "pareto_opt": po,
+                        },
+                        "dry_run": False,
+                    }))
+                    self.assertFalse(err, deliv)
+                    self.assertEqual(deliv["status"], "exported", deliv)
+                    self.assertTrue(str(deliv.get("mcp_app_resource_uri", "")).startswith("ui://pvsyst/preview/"))
+                    with zipfile.ZipFile(deliv["artifact"]["zip"], "r") as zf:
+                        names = set(zf.namelist())
+                        zip_prev_html = zf.read("audits/interactive_preview.html").decode("utf-8")
+                    self.assertIn("audits/audit_summary.json", names)
+                    self.assertIn("audits/preconstruction_audits.xlsx", names)
+                    self.assertIn("audits/layout_with_audits.dxf", names)
+                    zip_data = _extract_html_data(zip_prev_html)
+                    self.assertGreater(len(zip_data["overlays"]["wind_zones"]), 0)
+                    self.assertGreater(len(zip_data["pareto"]["front"]), 0)
+                    self.assertGreater(zip_data["om"]["tx"]["peak_hot_c"], 20.0)
+                    aud_res = await session.read_resource(deliv["mcp_app_resource_uri"])
+                    aud_html = "\n".join(c.text for c in aud_res.contents if hasattr(c, "text"))
+                    aud_data = _extract_html_data(aud_html)
+                    self.assertEqual(aud_data["om"]["tx"]["peak_hot_c"], zip_data["om"]["tx"]["peak_hot_c"])
 
         asyncio.run(run())
 
