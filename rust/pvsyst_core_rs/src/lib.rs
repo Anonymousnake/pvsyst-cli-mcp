@@ -10,6 +10,7 @@ mod multi_bess;
 mod mv_grading;
 mod parser;
 mod physics_lm;
+mod powerflow_civil;
 mod roof_pack;
 mod scene_prep;
 mod sizing_excel;
@@ -71,6 +72,8 @@ fn _core_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(weather_qa::inspect_weather_csv_rows_rs, m)?)?;
     m.add_function(wrap_pyfunction!(scene_prep::stitch_open_loops_rs, m)?)?;
     m.add_function(wrap_pyfunction!(scene_prep::pack_webgl_instances_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(powerflow_civil::optimize_cable_tco_8760_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(powerflow_civil::plan_site_roads_and_fence_rs, m)?)?;
     m.add_class::<terrain::TerrainGridIndex>()?;
     Ok(())
 }

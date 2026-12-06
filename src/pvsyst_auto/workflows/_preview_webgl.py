@@ -375,6 +375,16 @@ function createWebGL2Renderer(canvas, sc, bounds) {
     const tz = (tx.z !== undefined ? tx.z : z0) + 0.4;
     pushPolyLines([[tx.x - 2.0, tx.y - 1.5], [tx.x + 2.0, tx.y - 1.5], [tx.x + 2.0, tx.y + 1.5], [tx.x - 2.0, tx.y + 1.5]], tz, 0.98, 0.82, 0.08);
   });
+  (sc.civil_roads || []).forEach(rd => {
+    const pts = rd.points || [];
+    for (let i = 0; i + 1 < pts.length; i++) {
+      const a = pts[i], b = pts[i + 1];
+      const za = (a[2] !== undefined ? a[2] : z0) + 0.22, zb = (b[2] !== undefined ? b[2] : z0) + 0.22;
+      lineData.push(a[0], a[1], za, 0, 0, 1, 0.75, 0.78, 0.82, 1, 0.75, 0.78, 0.82, 1);
+      lineData.push(b[0], b[1], zb, 0, 0, 1, 0.75, 0.78, 0.82, 1, 0.75, 0.78, 0.82, 1);
+    }
+  });
+  if (sc.civil_fence && sc.civil_fence.length >= 3) pushPolyLines(sc.civil_fence, z0 + 0.25, 0.96, 0.72, 0.14);
   const lineMesh = makeMeshVao(lineData);
   const exclFillMesh = makeMeshVao(exclFillData);
 

@@ -950,6 +950,43 @@ def _bench_v031_weather_excel_scene(tmp_dir: Path) -> dict[str, Any]:
     }
 
 
+def _bench_v032_tco_civil() -> dict[str, Any]:
+    from pvsyst_auto.engineering._cable_tco import optimize_cable_tco_8760
+    from pvsyst_auto.scene._civil_roads import plan_site_roads_and_fence
+    from pvsyst_auto.scene.terrain import build_terrain_mesh
+
+    # 1. 400-feeder 8,760h IEC 60287 thermal power-flow & 25-year TCO sizing
+    feeders = [
+        {"id": f"F-{i}", "length_1way_m": 60.0 + (i % 20) * 15.0, "i_rated_a": 14.0 if i % 4 else 180.0,
+         "v_nom_v": 1100.0 if i % 4 else 800.0, "is_three_phase": (i % 4 == 0), "metal": "Copper" if i % 4 else "Aluminium",
+         "burial_mode": "air" if i % 4 else "direct_buried"}
+        for i in range(400)
+    ]
+    t0 = time.perf_counter()
+    tco = optimize_cable_tco_8760(feeders=feeders, electricity_price_usd_kwh=0.09)
+    t1 = time.perf_counter()
+
+    # 2. DEM slope-constrained site road network (16 MV pads + 4 exclusions)
+    site = [[0.0, 0.0], [800.0, 0.0], [800.0, 600.0], [0.0, 600.0]]
+    excls = [[[200.0, 150.0], [280.0, 150.0], [280.0, 230.0], [200.0, 230.0]],
+             [[500.0, 320.0], [590.0, 320.0], [590.0, 410.0], [500.0, 410.0]]]
+    dem_pts = [[float(x), float(y), 10.0 + 4.5 * math.sin(x / 120.0) + 3.0 * math.cos(y / 100.0)] for x in range(-20, 821, 40) for y in range(-20, 621, 40)]
+    mesh = build_terrain_mesh({"points": dem_pts})
+    pads = [[120.0 + (i % 4) * 180.0, 90.0 + (i // 4) * 140.0] for i in range(16)]
+    t2 = time.perf_counter()
+    civ = plan_site_roads_and_fence(site_polygon=site, exclusion_zones=excls, terrain=mesh, substation_pt=[20.0, 20.0], pad_points=pads)
+    t3 = time.perf_counter()
+
+    return {
+        "cable_tco_400f_8760h_ms": round((t1 - t0) * 1000.0, 2),
+        "cable_tco_backend": tco["backend"],
+        "cable_tco_savings_usd": tco["total_tco_savings_usd"],
+        "civil_roads_16pads_ms": round((t3 - t2) * 1000.0, 2),
+        "civil_roads_backend": civ["backend"],
+        "civil_roads_total_m": civ["total_road_length_m"],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run pvsyst-cli-mcp performance benchmarks.")
     parser.add_argument("--json", type=Path, default=None, help="Save benchmark metrics to JSON file.")
@@ -984,6 +1021,7 @@ def main() -> int:
             "mv_grading_piles": _bench_v029_mv_grading(),
             "bifacial_mismatch": _bench_v030_bifacial_mismatch(),
             "weather_excel_scene": _bench_v031_weather_excel_scene(tmp_dir),
+            "cable_tco_civil": _bench_v032_tco_civil(),
         }
 
     _print_report(results, baseline)

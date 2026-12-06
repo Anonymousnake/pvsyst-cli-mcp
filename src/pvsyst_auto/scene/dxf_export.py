@@ -368,6 +368,7 @@ def export_pv_layout_dxf(
     terrain_points: list[list[float]] | None = None,
     tables: list[dict[str, Any]] | None = None,
     electrical_bom: dict[str, Any] | None = None,
+    civil_roads: dict[str, Any] | None = None,
     overwrite: bool = False,
 ) -> dict[str, Any]:
     """Export a construction-grade AC1015 ASCII DXF layout under workspace/Results/."""
@@ -375,7 +376,12 @@ def export_pv_layout_dxf(
     if target.exists() and not overwrite:
         raise FileExistsError(f"DXF output already exists: {target.name}; set overwrite=True or use a new filename")
 
-    writer = DxfWriter()
+    active_layers = (
+        _STANDARD_LAYERS + (("PV_ROADS", 9, "CONTINUOUS"), ("PV_FENCE", 40, "DASHED"))
+        if civil_roads
+        else _STANDARD_LAYERS
+    )
+    writer = DxfWriter(layers=active_layers)
     counts = {
         "boundary": 0, "exclusions": 0, "terrain_points": 0,
         "tables": 0, "strings": 0, "combiners": 0, "inverters": 0,
@@ -459,6 +465,22 @@ def export_pv_layout_dxf(
             writer.add_polyline_3d("PV_CABLES_AC", pts)
             counts["mv_routes"] += 1
 
+    if isinstance(civil_roads, dict):
+        counts["roads"] = 0
+        counts["fence"] = 0
+        for rd in civil_roads.get("roads") or []:
+            pts = [(float(p[0]), float(p[1]), float(p[2])) for p in rd.get("points") or []]
+            if len(pts) >= 2:
+                writer.add_polyline_3d("PV_ROADS", pts)
+                counts["roads"] += 1
+        for poly in (civil_roads.get("corridor_polygons") or []) + (civil_roads.get("turning_pad_polygons") or []):
+            if len(poly) >= 3:
+                writer.add_lwpolyline("PV_ROADS", [(float(p[0]), float(p[1])) for p in poly], closed=True)
+        f_poly = civil_roads.get("fence_polygon") or []
+        if len(f_poly) >= 3:
+            writer.add_lwpolyline("PV_FENCE", [(float(p[0]), float(p[1])) for p in f_poly], closed=True)
+            counts["fence"] = 1
+
     summary_rows = [
         ("DC Capacity", f"{bom_sum.get('installed_dc_kw', 0.0):.2f} kWp" if bom_sum else f"{counts['tables']} tables"),
         ("AC Capacity", f"{bom_sum.get('installed_ac_kw', 0.0):.2f} kW ({counts['inverters']} INV)" if bom_sum else "N/A"),
@@ -477,6 +499,6 @@ def export_pv_layout_dxf(
         "bytes": target.stat().st_size,
         "dxf_version": "AC1015",
         "units": "meters",
-        "layers": [row[0] for row in _STANDARD_LAYERS],
+        "layers": [row[0] for row in active_layers],
         "entity_counts": counts,
     }

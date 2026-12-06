@@ -720,6 +720,56 @@ def compute_electrical_bom_and_routing(
         "unit": "pairs", "quantity": n_strings * 2, "note": "String positive/negative terminations",
     })
 
+    tco_plan: dict[str, Any] | None = None
+    tco_opt = opts.get("optimize_tco")
+    if tco_opt:
+        from pvsyst_auto.engineering._cable_tco import optimize_cable_tco_8760
+        tco_cfg = tco_opt if isinstance(tco_opt, dict) else {}
+        comb_str_cnt = {cb["id"]: int(cb["string_count"]) for cb in combiners}
+        ac_pf = float(tco_cfg.get("power_factor", opts.get("ac_power_factor", 0.98)))
+        tco_feeders: list[dict[str, Any]] = []
+        for dr in dc_routes:
+            is_str = dr["kind"] == "string"
+            n_s_leg = 1 if is_str else comb_str_cnt.get(dr["from"], max(1, strings_per_comb))
+            vd_lim = dc_max_vdrop * (0.65 if (is_str and combiners) else (0.35 if not is_str else 1.0))
+            tco_feeders.append({
+                "id": f"DC:{dr['from']}->{dr['to']}",
+                "length_1way_m": float(dr["length_1way_m"]),
+                "i_rated_a": float(imp_stc * n_s_leg),
+                "i_design_a": float(1.25 * isc_stc * n_s_leg),
+                "v_nom_v": float(v_str_mp),
+                "is_three_phase": False,
+                "metal": "Copper",
+                "parallel_runs": int(dr.get("parallel", 1)),
+                "max_vdrop_pct": float(vd_lim),
+                "burial_mode": "air" if is_str else "direct_buried",
+                "min_section_mm2": 4.0 if is_str else 16.0,
+            })
+        for ar in ac_routes:
+            i_ac_real = float(inv_ac_kw * 1000.0 / (math.sqrt(3.0) * v_ac_ll * max(0.5, abs(ac_pf))))
+            tco_feeders.append({
+                "id": f"AC:{ar['from']}->{ar['to']}",
+                "length_1way_m": float(ar["length_1way_m"]),
+                "i_rated_a": i_ac_real,
+                "i_design_a": i_ac_real * 1.25,
+                "v_nom_v": float(v_ac_ll),
+                "is_three_phase": True,
+                "metal": ac_metal,
+                "parallel_runs": int(ar.get("parallel", 1)),
+                "power_factor": ac_pf,
+                "max_vdrop_pct": float(ac_max_vdrop),
+                "burial_mode": "direct_buried",
+                "min_section_mm2": 10.0,
+            })
+        tco_plan = optimize_cable_tco_8760(
+            feeders=tco_feeders,
+            derating=derate,
+            **{k: v for k, v in tco_cfg.items() if k in {
+                "load_frac_8760", "tamb_8760", "ghi_8760", "soil_rho_km_w",
+                "electricity_price_usd_kwh", "discount_rate", "project_life_years", "annual_degradation",
+            }},
+        )
+
     return {
         "summary": {
             "project": str(electrical.get("project") or "PV System"),
@@ -772,6 +822,7 @@ def compute_electrical_bom_and_routing(
         **({"warnings": warnings} if warnings else {}),
         **({"mv_collection": mv_plan} if mv_plan is not None else {}),
         **({"grading_piles": grading_piles} if grading_piles is not None else {}),
+        **({"cable_tco": tco_plan} if tco_plan is not None else {}),
         "bom_items": bom_items,
         "routes": {
             "strings": string_assignments,

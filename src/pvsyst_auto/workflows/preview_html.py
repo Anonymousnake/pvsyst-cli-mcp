@@ -288,6 +288,8 @@ def _normalize_3d_scene_payload(scene: dict[str, Any] | None, *, workspace: Path
         "shade_mppt_summary": sc.get("shade_mppt_summary") if isinstance(sc.get("shade_mppt_summary"), dict) else None,
         "mv_routes": sc.get("mv_routes") if isinstance(sc.get("mv_routes"), list) else [],
         "mv_transformers": sc.get("mv_transformers") if isinstance(sc.get("mv_transformers"), list) else [],
+        "civil_roads": sc.get("civil_roads") if isinstance(sc.get("civil_roads"), list) else [],
+        "civil_fence": sc.get("civil_fence") if isinstance(sc.get("civil_fence"), list) else [],
     }
 
 
