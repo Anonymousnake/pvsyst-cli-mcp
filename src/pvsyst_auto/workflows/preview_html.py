@@ -12,6 +12,7 @@ from pvsyst_auto.native.cli import result_units
 from pvsyst_auto.project.paths import safe_filename, workspace_file
 from pvsyst_auto.results import IRRAD_UNIT_KIND, POWER_UNIT_KIND
 from pvsyst_auto.scene.terrain import build_terrain_mesh
+from pvsyst_auto.workflows._preview_analytics import _normalize_spot_dispatch_payload
 
 
 def _safe_json_for_script(obj: Any) -> str:
@@ -321,47 +322,6 @@ def resolve_report_preview_path(
     return prev_path
 
 
-def _normalize_spot_dispatch_payload(raw: Any) -> dict[str, Any] | None:
-    """Validate optional spot-price + BESS dispatch telemetry before embedding into offline HTML."""
-    if not isinstance(raw, dict):
-        return None
-    exp = raw.get("exp_rates")
-    if not isinstance(exp, list) or not exp:
-        return None
-    dt_h = raw.get("dt_hours", 1.0)
-    if isinstance(dt_h, bool) or not isinstance(dt_h, (int, float)) or not math.isfinite(dt_h) or dt_h <= 0.0:
-        return None
-    n = len(exp)
-
-    def _clean_series(seq: Any, *, required: bool = False) -> list[float] | None:
-        if seq is None:
-            return None if not required else None
-        if not isinstance(seq, list) or len(seq) != n:
-            return None
-        out: list[float] = []
-        for v in seq:
-            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
-                return None
-            out.append(float(v))
-        return out
-
-    exp_c = _clean_series(exp, required=True)
-    if exp_c is None:
-        return None
-    pw_c = _clean_series(raw.get("bess_power_kw")) if raw.get("bess_power_kw") is not None else [0.0] * n
-    soc_c = _clean_series(raw.get("soc_pct")) if raw.get("soc_pct") is not None else [0.0] * n
-    if pw_c is None or soc_c is None:
-        return None
-    return {
-        "label": str(raw.get("label") or "BESS"),
-        "strategy": str(raw.get("strategy") or "spot"),
-        "dt_hours": float(dt_h),
-        "exp_rates": exp_c,
-        "bess_power_kw": pw_c,
-        "soc_pct": soc_c,
-    }
-
-
 def generate_interactive_preview_html(
     *,
     output_path: Path | None = None,
@@ -372,6 +332,10 @@ def generate_interactive_preview_html(
     csv_path: Path | list[Path] | None = None,
     csv_weights: list[float] | None = None,
     spot_dispatch: dict[str, Any] | None = None,
+    overlays: dict[str, Any] | None = None,
+    pareto_opt: dict[str, Any] | None = None,
+    scada_diag: dict[str, Any] | None = None,
+    tx_thermal: dict[str, Any] | None = None,
     language: str = "zh",
     gate_blocked: bool = False,
     overwrite: bool = True,
@@ -394,13 +358,18 @@ def generate_interactive_preview_html(
     telemetry = _extract_8760_telemetry(valid_csvs, csv_weights=csv_weights) if valid_csvs else {"available": False, "metrics": []}
     is_zh = language == "zh"
 
+    from pvsyst_auto.workflows._preview_analytics import (
+        ANALYTICS_RENDER_JS, analytics_overlay_controls_html, analytics_panes_html, analytics_tab_buttons_html,
+        normalize_om_payload, normalize_pareto_payload, normalize_site_overlays, package_app_version,
+    )
     spot_payload = _normalize_spot_dispatch_payload(spot_dispatch)
+    ov_payload = normalize_site_overlays(overlays)
+    par_payload = normalize_pareto_payload(pareto_opt, gate_blocked=bool(gate_blocked))
+    om_payload = normalize_om_payload(scada_diag=scada_diag, tx_thermal=tx_thermal)
     payload_json = _safe_json_for_script({
-        "scene": scene_data,
-        "telemetry": telemetry,
-        "spot": spot_payload,
-        "lang": language,
-        "gate_blocked": bool(gate_blocked),
+        "scene": scene_data, "telemetry": telemetry, "spot": spot_payload,
+        "overlays": ov_payload, "pareto": par_payload, "om": om_payload,
+        "lang": language, "gate_blocked": bool(gate_blocked),
     })
 
     banner = (
@@ -408,7 +377,10 @@ def generate_interactive_preview_html(
         if gate_blocked else ""
     )
     from pvsyst_auto.workflows._preview_webgl import MCP_APP_BRIDGE_JS, WEBGL2_RENDERER_JS as webgl2_js
-    mcp_bridge_js = MCP_APP_BRIDGE_JS.replace("__PVSYST_SELF_NAME__", json.dumps(output_path.name))
+    mcp_bridge_js = (
+        MCP_APP_BRIDGE_JS.replace("__PVSYST_APP_VERSION__", json.dumps(package_app_version()))
+        .replace("__PVSYST_SELF_NAME__", json.dumps(output_path.name))
+    )
     t_3d, t_8760 = ("3D 地形、阵列与实时日照阴影", "8760h 全年发电与储能热力图") if is_zh else ("3D Site, Terrain & Solar Shadows", "8760h Generation & BESS Heatmap")
     t_spot, t_hour = ("现货电价与储能调度", "太阳时") if is_zh else ("Spot Price & BESS Dispatch", "Solar Hour")
     t_color, t_reset, t_top = ("地形着色", "重置视角", "顶视") if is_zh else ("Terrain Color", "Reset View", "Top")
@@ -443,6 +415,7 @@ def generate_interactive_preview_html(
     <button class="tab-btn active" onclick="switchTab('tab3d', this)">{html.escape(t_3d)}</button>
     <button class="tab-btn" id="btn8760" onclick="switchTab('tab8760', this)">{html.escape(t_8760)}</button>
     <button class="tab-btn" id="btnSpot" onclick="switchTab('tabSpot', this)">{html.escape(t_spot)}</button>
+    {analytics_tab_buttons_html(is_zh)}
   </div>
 </header>{banner}
 <section id="tab3d" class="pane active">
@@ -453,11 +426,12 @@ def generate_interactive_preview_html(
     <label>{html.escape("阵列着色" if is_zh else "Array Color")}: <select id="selTableColor" onchange="render3D()"><option value="array">Array</option><option value="shadow_heatmap">Shadow Heatmap (%)</option><option value="mppt_cluster">MPPT Cluster</option><option value="grading_cutfill">Cut/Fill Grading (m)</option></select></label>
     <label><input id="chkShadows" type="checkbox" checked onchange="render3D()"/> Shadows</label>
     <label><input id="chkTin" type="checkbox" checked onchange="render3D()"/> DEM TIN</label>
+    {analytics_overlay_controls_html(is_zh)}
     <label>Engine: <select id="selEngine" onchange="render3D()"><option value="auto">Auto (WebGL2)</option><option value="webgl2">WebGL2 GPU</option><option value="canvas2d">Canvas 2D</option></select></label>
     <button onclick="resetCam(false)">{html.escape(t_reset)}</button>
     <button onclick="resetCam(true)">{html.escape(t_top)}</button>
   </div>
-  <div class="canvas-box"><canvas id="view3d" width="1200" height="620"></canvas><canvas id="view3dGl" width="1200" height="620" style="width:100%;height:620px;display:none;cursor:grab"></canvas><div class="hud" id="hud3d"></div></div>
+  <div class="canvas-box"><canvas id="view3d" width="1200" height="620"></canvas><canvas id="view3dGl" width="1200" height="620" style="width:100%;height:620px;display:none;cursor:grab"></canvas><canvas id="view3dOverlay" width="1200" height="620" style="position:absolute;inset:0;width:100%;height:620px;pointer-events:none"></canvas><div class="hud" id="hud3d"></div></div>
 </section>
 <section id="tab8760" class="pane">
   <div class="toolbar">
@@ -476,14 +450,14 @@ def generate_interactive_preview_html(
     <span id="lblSpotInfo" style="color:#94a3b8"></span>
   </div>
   <div class="card"><h3>Hourly Spot Price, Signed BESS Power (kW) &amp; SOC (%)</h3><canvas id="spotCanvas" width="1100" height="360" style="width:100%;display:block;background:#0f172a;border-radius:8px"></canvas><div class="tip" id="spotTip">Coral bars mark negative spot prices; green=discharge, blue=charge, yellow=SOC%.</div></div>
-</section>
+</section>{analytics_panes_html(is_zh)}
 <script>
 const DATA = {payload_json};
 function switchTab(id, btn) {{
   document.querySelectorAll('.pane').forEach(p => p.classList.remove('active'));
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
   document.getElementById(id).classList.add('active'); btn.classList.add('active');
-  if (id === 'tab8760') render8760(); else if (id === 'tabSpot') renderSpot(); else render3D();
+  if (id === 'tab8760') render8760(); else if (id === 'tabSpot') renderSpot(); else if (id === 'tabPareto') renderPareto(); else if (id === 'tabOm') renderOm(); else render3D();
 }}
 // --- 3D Orbit Camera & Solar Shadow Engine (pure offline Canvas 2D, textContent-only HUD) ---
 const sc = DATA.scene;
@@ -493,15 +467,28 @@ function tableCorners(t) {{
   return t.corners || [];
 }}
 (function initBounds() {{
-  const xs = [], ys = [], zs = [0];
-  (sc.site_polygon || []).forEach(p => {{ xs.push(p[0]); ys.push(p[1]); }});
-  (sc.terrain_verts || []).forEach(v => {{ xs.push(v[0]); ys.push(v[1]); zs.push(v[2]); }});
-  (sc.tables || []).forEach(t => tableCorners(t).forEach(p => {{ xs.push(p[0]); ys.push(p[1]); zs.push(p[2]); }}));
-  (sc.obstacles || []).forEach(o => {{ xs.push(o.x - o.w/2, o.x + o.w/2); ys.push(o.y - o.d/2, o.y + o.d/2); zs.push(o.z + o.h); }});
-  if (xs.length) {{
-    cx = (Math.min(...xs) + Math.max(...xs)) / 2; cy = (Math.min(...ys) + Math.max(...ys)) / 2;
-    cz = (Math.min(...zs) + Math.max(...zs)) / 2;
-    span = Math.max(20, Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = 0, maxZ = 0, hasXY = false;
+  function addXY(x, y, z) {{
+    if (typeof x === 'number' && Number.isFinite(x) && typeof y === 'number' && Number.isFinite(y)) {{
+      if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y; hasXY = true;
+    }}
+    if (typeof z === 'number' && Number.isFinite(z)) {{ if (z < minZ) minZ = z; if (z > maxZ) maxZ = z; }}
+  }}
+  (sc.site_polygon || []).forEach(p => addXY(p[0], p[1]));
+  (sc.terrain_verts || []).forEach(v => addXY(v[0], v[1], v[2]));
+  (sc.tables || []).forEach(t => tableCorners(t).forEach(p => addXY(p[0], p[1], p[2])));
+  (sc.obstacles || []).forEach(o => {{ addXY(o.x - o.w/2, o.y - o.d/2, o.z); addXY(o.x + o.w/2, o.y + o.d/2, o.z + o.h); }});
+  const ov0 = DATA.overlays;
+  if (ov0) {{
+    const addLn = ln => ln.forEach(p => addXY(p[0], p[1], p.length >= 3 ? p[2] : null));
+    (ov0.drainage || []).forEach(addLn); (ov0.roads || []).forEach(addLn); (ov0.fence || []).forEach(p => addXY(p[0], p[1], p.length >= 3 ? p[2] : null));
+    (ov0.flood_markers || []).forEach(m => addXY(m.x, m.y, m.z));
+    (ov0.clashes || []).forEach(m => addXY(m.x, m.y, m.z));
+    (ov0.wind_zones || []).forEach(m => addXY(m.x, m.y, m.elev));
+  }}
+  if (hasXY) {{
+    cx = (minX + maxX) / 2; cy = (minY + maxY) / 2; cz = (minZ + maxZ) / 2;
+    span = Math.max(20, maxX - minX, maxY - minY);
   }}
 }})();
 function resetCam(top) {{ cam = top ? {{ yaw:0, pitch:1.52, zoom:1.05, panX:0, panY:0 }} : {{ yaw:-0.65, pitch:0.62, zoom:1.0, panX:0, panY:0 }}; render3D(); }}
@@ -579,6 +566,7 @@ function render3D() {{
     const dtMs = glRenderer.render(cam, sun, {{ showTin, showShadows: showShd, colMode, tblColorMode }});
     const fps = Math.min(240, Math.round(1000 / Math.max(0.5, dtMs)));
     document.getElementById('hud3d').textContent = `Renderer: WebGL2 GPU (${{dtMs.toFixed(1)}} ms · ~${{fps}} fps) | Site: ${{areaTxt}} | Tables: ${{sc.tables.length}} | Exclusions: ${{sc.exclusion_zones.length}}\nDEM: ${{sc.terrain_tris.length}} tris (${{sc.elev_range[0]}}-${{sc.elev_range[1]}} m, max slope ${{sc.max_slope_deg}} deg)\nSun (${{doyToLabel(doy)}} ${{h.toFixed(1)}}h): Alt ${{(sun.alt*180/Math.PI).toFixed(1)}} deg / Az ${{(sun.az*180/Math.PI).toFixed(1)}} deg (Lat ${{latDeg}} deg)${{shdNote}}${{shdSum}}`;
+    if (typeof renderSiteOverlays === 'function') renderSiteOverlays();
     return;
   }}
   if (cv3Gl) cv3Gl.style.display = 'none';
@@ -620,6 +608,7 @@ function render3D() {{
   (sc.mv_transformers || []).forEach(tx => drawPoly([[tx.x-2,tx.y-1.5,tx.z||baseZ],[tx.x+2,tx.y-1.5,tx.z||baseZ],[tx.x+2,tx.y+1.5,tx.z||baseZ],[tx.x-2,tx.y+1.5,tx.z||baseZ]], 'rgba(250,204,21,0.5)', '#facc15', 1.6));
   const dt2d = performance.now() - t2d0;
   document.getElementById('hud3d').textContent = `Renderer: Canvas 2D (${{dt2d.toFixed(1)}} ms) | Site: ${{areaTxt}} | Tables: ${{sc.tables.length}} | Exclusions: ${{sc.exclusion_zones.length}}\nDEM: ${{sc.terrain_tris.length}} tris (${{sc.elev_range[0]}}-${{sc.elev_range[1]}} m, max slope ${{sc.max_slope_deg}} deg)\nSun: Alt ${{(sun.alt*180/Math.PI).toFixed(1)}} deg / Az ${{(sun.az*180/Math.PI).toFixed(1)}} deg (Lat ${{latDeg}} deg)${{shdNote}}`;
+  if (typeof renderSiteOverlays === 'function') renderSiteOverlays();
 }}
 // --- 8760h Heatmap, Seasonal Typical Day & Loss Waterfall ---
 const tel = DATA.telemetry;
@@ -714,17 +703,20 @@ function renderSpot() {{
   ctx.fillText('SOC %', W - 46, 16);
   document.getElementById('lblSpotInfo').textContent = `${{spotD.label || 'BESS'}} (${{spotD.strategy || 'spot'}}) | Max |P|=${{kwMax.toFixed(1)}} kW`;
 }}
+{ANALYTICS_RENDER_JS}
 render3D();
 {mcp_bridge_js}
 </script></body></html>"""
 
     return _commit_or_return_preview(
         html_doc=html_doc, output_path=output_path, scene_data=scene_data, telemetry=telemetry, write=True,
+        has_site_overlays=bool(ov_payload), has_pareto_panel=bool(par_payload), has_om_panel=bool(om_payload),
     )
 
 
 def _commit_or_return_preview(
     *, html_doc: str, output_path: Path, scene_data: dict[str, Any], telemetry: dict[str, Any], write: bool,
+    has_site_overlays: bool = False, has_pareto_panel: bool = False, has_om_panel: bool = False,
 ) -> dict[str, Any]:
     if write:
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -736,6 +728,9 @@ def _commit_or_return_preview(
         "bytes": len(html_doc.encode("utf-8")),
         "has_terrain_tin": bool(scene_data["terrain_tris"]),
         "has_8760_telemetry": bool(telemetry["available"]),
+        "has_site_overlays": bool(has_site_overlays),
+        "has_pareto_panel": bool(has_pareto_panel),
+        "has_om_panel": bool(has_om_panel),
         "table_count": len(scene_data["tables"]),
         "exclusion_count": len(scene_data["exclusion_zones"]),
     }
@@ -750,15 +745,17 @@ def render_report_preview_html_staged(
     primary_csv_paths: list[Path] | None,
     primary_csv_weights: list[float] | None,
     spot_dispatch: dict[str, Any] | None = None,
+    overlays: dict[str, Any] | None = None,
+    pareto_opt: dict[str, Any] | None = None,
+    scada_diag: dict[str, Any] | None = None,
+    tx_thermal: dict[str, Any] | None = None,
     language: str,
     gate_blocked: bool,
 ) -> tuple[str | None, dict[str, Any]]:
     """Render companion 3D/8760h preview HTML fully in memory BEFORE publishing main report files."""
     if preview_path is None:
         return None, {}
-    scene_data = _normalize_3d_scene_payload(layout_preview, workspace=workspace)
     valid_csvs = [Path(p) for p in (primary_csv_paths or ()) if Path(p).is_file()]
-    telemetry = _extract_8760_telemetry(valid_csvs, csv_weights=primary_csv_weights) if valid_csvs else {"available": False, "metrics": []}
     # Reuse generate_interactive_preview_html rendering via dry-build path by rendering into memory
     import tempfile as _tf
     with _tf.TemporaryDirectory(prefix="pvsyst_prev_stage_") as td:
@@ -771,6 +768,10 @@ def render_report_preview_html_staged(
             csv_path=valid_csvs or None,
             csv_weights=primary_csv_weights,
             spot_dispatch=spot_dispatch,
+            overlays=overlays,
+            pareto_opt=pareto_opt,
+            scada_diag=scada_diag,
+            tx_thermal=tx_thermal,
             language=language,
             gate_blocked=gate_blocked,
             overwrite=True,

@@ -7,12 +7,52 @@ OpenXML streaming ``inject_fast_sheets_into_xlsx``) and AC1015 DXF general arran
 """
 from __future__ import annotations
 
+import math
 import os
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
 from pvsyst_auto.workflows._excel_fast import save_workbook_with_fast_sheets
+
+
+def _literal_cell(val: Any) -> Any:
+    """Force audit text cells to literal OOXML inline strings so leading '=' never emits a formula."""
+    if val is None or val == "":
+        return ""
+    if isinstance(val, bool):
+        return (4, 1.0 if val else 0.0, "", 0)
+    if isinstance(val, (int, float)):
+        try:
+            fv = float(val)
+        except OverflowError:
+            return (2, 0.0, str(val), 0)
+        return (1, fv, "", 0) if math.isfinite(fv) else ""
+    return (2, 0.0, str(val), 0)
+
+
+def _literal_num(val: Any) -> Any:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return ""
+    try:
+        fv = float(val)
+    except OverflowError:
+        return ""
+    return (1, fv, "", 0) if math.isfinite(fv) else ""
+
+
+def _sanitize_audit_rows(rows: list[list[Any]], *, numeric_cols: set[int] | None = None) -> list[list[Any]]:
+    out: list[list[Any]] = []
+    for r_i, row in enumerate(rows):
+        if r_i == 0:
+            out.append([_literal_cell(str(v)) for v in row])
+        else:
+            out.append([
+                _literal_num(v) if (numeric_cols and c_i in numeric_cols) else _literal_cell(v)
+                for c_i, v in enumerate(row)
+            ])
+    return out
 
 
 def build_preconstruction_excel_sheets(
@@ -83,14 +123,17 @@ def build_preconstruction_excel_sheets(
             ])
         sheets.append({"name": "Civil_Hydro_Geotech", "rows": rows})
 
-    if isinstance(pareto_opt, dict) and pareto_opt.get("pareto_front"):
+    if isinstance(pareto_opt, dict) and pareto_opt.get("status") != "suppressed_by_verification_gate" and pareto_opt.get("pareto_front"):
         rows = [["RankIdx", "Architecture", "GCR", "DC/AC", "BESS_kWh", "Y1_MWh", "LCOE", "IRR_pct", "NPV"]]
         for c in pareto_opt["pareto_front"]:
+            if not isinstance(c, dict):
+                continue
             rows.append([
                 c.get("candidate_index"), c.get("architecture"), c.get("gcr"), c.get("dc_ac_ratio"),
                 c.get("bess_kwh"), c.get("y1_export_mwh"), c.get("lcoe"), c.get("irr_pct"), c.get("npv"),
             ])
-        sheets.append({"name": "Pareto_Front", "rows": rows})
+        if len(rows) > 1:
+            sheets.append({"name": "Pareto_Front", "rows": rows})
 
     if isinstance(tx_thermal, dict) or isinstance(scada_diag, dict):
         rows = [["Domain", "Metric", "Value"]]
@@ -131,19 +174,32 @@ def _merge_domain_sheet_rows(ws: Any, new_rows: list[list[Any]]) -> list[list[An
     return [header, *preserved, *new_rows[1:]]
 
 
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    for attempt in range(4):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == 3:
+                raise
+            time.sleep(0.03 * (attempt + 1))
+
+
 def inject_preconstruction_sheets_into_xlsx(
     xlsx_path: Path,
     *,
     replace_shared_sheets: bool = False,
+    strip_sheets: tuple[str, ...] = (),
     **audit_payloads: Any,
 ) -> dict[str, Any]:
     """Stream-inject pre-construction & O&M audit sheets atomically into an existing or new `.xlsx`."""
     import openpyxl
 
     sheets = build_preconstruction_excel_sheets(**audit_payloads)
-    if not sheets:
-        return {"injected_sheets": [], "sheet_count": 0, "backend": "none"}
+    strip_set = set(strip_sheets)
     target = Path(xlsx_path)
+    if not sheets and not (strip_set and target.is_file()):
+        return {"injected_sheets": [], "sheet_count": 0, "backend": "none"}
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.is_file():
         wb = openpyxl.load_workbook(target)
@@ -151,6 +207,27 @@ def inject_preconstruction_sheets_into_xlsx(
         wb = openpyxl.Workbook()
         if wb.active is not None:
             wb.remove(wb.active)
+    stripped: list[str] = []
+    for sname in list(wb.sheetnames):
+        if sname in strip_set:
+            wb.remove(wb[sname])
+            stripped.append(sname)
+    if not sheets:
+        if not stripped:
+            wb.close()
+            return {"injected_sheets": [], "sheet_count": 0, "backend": "none"}
+        if not wb.sheetnames:
+            ws_info = wb.create_sheet(title="Gate_Notice")
+            ws_info.append(["Notice", "Suppressed by verification gate"])
+        with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".xlsx.stage.tmp", delete=False) as tf:
+            stage_path = Path(tf.name)
+        try:
+            wb.save(stage_path)
+            wb.close()
+            _replace_with_retry(stage_path, target)
+        finally:
+            stage_path.unlink(missing_ok=True)
+        return {"injected_sheets": [], "stripped_sheets": stripped, "sheet_count": 0, "backend": "openpyxl_strip"}
     fast_map: dict[str, dict[str, Any]] = {}
     for s in sheets:
         name = s["name"]
@@ -159,17 +236,20 @@ def inject_preconstruction_sheets_into_xlsx(
             rows = _merge_domain_sheet_rows(wb[name], rows)
         if name not in wb.sheetnames:
             wb.create_sheet(title=name)
-        fast_map[name] = {"rows": rows, "freeze_row": 1}
+        num_cols = {0, 2, 3, 4, 5, 6, 7, 8} if name == "Pareto_Front" else None
+        fast_map[name] = {"rows": _sanitize_audit_rows(rows, numeric_cols=num_cols), "freeze_row": 1}
 
     with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".xlsx.stage.tmp", delete=False) as tf:
         stage_path = Path(tf.name)
     try:
         meta = save_workbook_with_fast_sheets(wb, stage_path, fast_map)
-        os.replace(stage_path, target)
+        wb.close()
+        _replace_with_retry(stage_path, target)
     finally:
         stage_path.unlink(missing_ok=True)
     return {
         "injected_sheets": meta["injected_sheets"],
+        "stripped_sheets": stripped,
         "sheet_count": len(meta["injected_sheets"]),
         "backend": meta["backend"],
     }

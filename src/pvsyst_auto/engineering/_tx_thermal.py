@@ -223,6 +223,8 @@ def simulate_transformer_thermal_ageing(
         "cooling_mode": cm_key.upper(),
         "insulation_type": "kraft" if ins_code == 0 else "thermally_upgraded",
         "rated_kva": round(float(rated_kva), 2),
+        "max_top_oil_limit_c": round(float(max_top_oil_limit_c), 2),
+        "max_hotspot_limit_c": round(float(max_hotspot_limit_c), 2),
         "max_current_pu_limit": round(eff_max_cur, 4),
         "peak_top_oil_c": round(float(res[0]), 2),
         "peak_hotspot_c": round(float(res[1]), 2),

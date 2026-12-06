@@ -300,6 +300,7 @@ class FeasibilityReportConfig(_StrictModel):
     title: StrictStr | None = None
     output_name: StrictStr | None = None
     excel_output_name: StrictStr | None = None
+    interactive_3d_name: StrictStr | None = None
     language: Literal["zh", "en"] = "zh"
     plotlyjs: Literal["cdn", "embed"] = "cdn"
     overwrite: StrictBool = False

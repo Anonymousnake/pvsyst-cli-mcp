@@ -663,7 +663,7 @@ if (window.parent && window.parent !== window) {
   });
   window.parent.postMessage({
     jsonrpc: '2.0', id: 1, method: 'ui/initialize',
-    params: { protocolVersion: '2026-01-26', appInfo: { name: 'pvsyst-preview', version: '0.23.0' }, appCapabilities: {} },
+    params: { protocolVersion: '2026-01-26', appInfo: { name: 'pvsyst-preview', version: __PVSYST_APP_VERSION__ }, appCapabilities: {} },
   }, '*');
 }
 """

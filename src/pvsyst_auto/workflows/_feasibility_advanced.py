@@ -350,3 +350,60 @@ def run_feasibility_pareto_and_tmy(
             })
 
     return tmy_result, pareto_result, extra_stages
+
+
+def preflight_feasibility_analytics_preview(workspace: Path, report_cfg: dict[str, Any]) -> Path | None:
+    """Validate optional report.interactive_3d_name destination before any study report writes."""
+    raw_name = report_cfg.get("interactive_3d_name")
+    if not raw_name:
+        return None
+    from pvsyst_auto.project.paths import safe_filename, workspace_file
+
+    out_path = workspace_file(workspace, "Results", safe_filename(str(raw_name), ".html"), ".html")
+    if out_path.exists() and not report_cfg.get("overwrite", False):
+        raise FileExistsError(
+            f"Interactive 3D preview already exists: {out_path.name}; choose a new interactive_3d_name or set overwrite=true"
+        )
+    return out_path
+
+
+def publish_feasibility_analytics_preview(
+    workspace: Path,
+    *,
+    report_cfg: dict[str, Any],
+    report_result: dict[str, Any],
+    title: str,
+    csv_path: Path | None,
+    bess_result: dict[str, Any] | None,
+    pareto_result: dict[str, Any] | None,
+    gate_blocked: bool,
+) -> None:
+    """Publish standalone workspace interactive preview HTML with Pareto/Spot/8760h analytics for MCP App."""
+    raw_name = report_cfg.get("interactive_3d_name")
+    if not raw_name:
+        return
+    from pvsyst_auto.project.paths import safe_filename, workspace_file
+    from pvsyst_auto.workflows.preview_html import generate_interactive_preview_html
+
+    out_path = workspace_file(workspace, "Results", safe_filename(str(raw_name), ".html"), ".html")
+    res = generate_interactive_preview_html(
+        output_path=out_path,
+        workspace=workspace,
+        title=f"{title} — Interactive Analytics Preview",
+        csv_path=csv_path,
+        spot_dispatch=(bess_result.get("spot_dispatch_telemetry") if isinstance(bess_result, dict) else None),
+        pareto_opt=pareto_result,
+        language=str(report_cfg.get("language", "zh")),
+        gate_blocked=bool(gate_blocked),
+        overwrite=bool(report_cfg.get("overwrite", True)),
+    )
+    uri = f"ui://pvsyst/preview/{res['preview_html_name']}"
+    report_result.update({
+        "has_interactive_3d_preview": True,
+        "interactive_3d_preview_path": res["preview_html_path"],
+        "interactive_3d_preview_name": res["preview_html_name"],
+        "interactive_3d_preview_bytes": res["bytes"],
+        "has_pareto_panel": res["has_pareto_panel"],
+        "mcp_app_resource_uri": uri,
+        "_meta": {"ui": {"resourceUri": uri}},
+    })

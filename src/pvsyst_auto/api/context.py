@@ -492,6 +492,7 @@ def register_guidance(server, active_tools: Collection[str] | None = None) -> No
         return json.dumps({"configured": True, "workspace": str(ws), "files": entries[:100]}, ensure_ascii=False, indent=2)
 
     # Zero-new-tool MCP App interactive 3D / 8760h preview resources (SEP-1865)
+    from pvsyst_auto.workflows._preview_analytics import package_app_version as _pkg_ver
     _MCP_APP_MIME = "text/html;profile=mcp-app"
     _MCP_APP_RES_META = {"ui": {"prefersBorder": False}}
     _EMPTY_PREVIEW_HTML = (
@@ -506,7 +507,7 @@ def register_guidance(server, active_tools: Collection[str] | None = None) -> No
         "else if(m.method==='ping'&&m.id!==undefined)window.parent.postMessage({jsonrpc:'2.0',id:m.id,result:{}},'*');"
         "else if(m.method==='ui/notifications/tool-result'&&m.params){const sc=m.params.structuredContent||{};const u=(m.params._meta&&m.params._meta.ui&&m.params._meta.ui.resourceUri)||sc.mcp_app_resource_uri||sc.preview_html_name||sc.interactive_3d_preview_name||'';"
         "const b=document.getElementById('mcpRefreshBanner');if(b&&u){b.style.display='block';b.setAttribute('data-mcp-resource-uri',String(u));b.textContent='Preview ready: '+u+' (re-read resource to render)';}}});"
-        "window.parent.postMessage({jsonrpc:'2.0',id:1,method:'ui/initialize',params:{protocolVersion:'2026-01-26',appInfo:{name:'pvsyst-preview',version:'0.41.0'},appCapabilities:{}}},'*');}</script>"
+        f"window.parent.postMessage({{jsonrpc:'2.0',id:1,method:'ui/initialize',params:{{protocolVersion:'2026-01-26',appInfo:{{name:'pvsyst-preview',version:{json.dumps(_pkg_ver())}}},appCapabilities:{{}}}}}},'*');}}</script>"
         "</body></html>"
     )
 

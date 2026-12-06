@@ -1,7 +1,8 @@
-"""Pre-construction & O&M audit bundle assembly for pvsyst_export_engineering_delivery (v0.41.0)."""
+"""Pre-construction & O&M audit bundle assembly for pvsyst_export_engineering_delivery (v0.41.0-v0.42.0)."""
 from __future__ import annotations
 
 import json
+import math
 import shutil
 import tempfile
 from pathlib import Path
@@ -9,6 +10,7 @@ from typing import Any
 
 from pvsyst_auto.engineering._mv_powerflow import simulate_mv_loadflow_and_short_circuit
 from pvsyst_auto.engineering._om_bridge import run_scada_audit_from_config, run_tx_thermal_from_config
+from pvsyst_auto.project.paths import safe_filename, workspace_file
 from pvsyst_auto.scene._geom_clash import audit_site_layout_clashes
 from pvsyst_auto.scene._geotech_wind import audit_wind_foundation_geotech
 from pvsyst_auto.scene._hydrology import analyze_dem_hydrology
@@ -19,7 +21,7 @@ from pvsyst_auto.workflows._pareto_opt import optimize_predesign_pareto
 _ALLOWED_AUDIT_KEYS = frozenset({
     "geotech_wind", "hydrology", "clash_audit", "mv_powerflow",
     "tx_thermal", "scada_diag", "pareto_opt",
-    "tables", "title", "asset_positions", "include_excel", "include_dxf",
+    "tables", "title", "asset_positions", "include_excel", "include_dxf", "include_preview_html", "preview_html_name",
 })
 
 
@@ -32,6 +34,11 @@ _REQUIRED_PRECOMPUTED: dict[str, tuple[str, ...]] = {
     "tx_thermal": ("peak_top_oil_c", "peak_hotspot_c", "annual_ageing_days", "thermal_compliance"),
     "scada_diag": ("site_temp_corrected_pr_pct", "site_availability_pct", "fault_summary"),
 }
+
+
+def _check_list_field(name: str, raw: dict[str, Any], key: str) -> None:
+    if key in raw and raw[key] is not None and not isinstance(raw[key], list):
+        raise ValueError(f"Invalid precomputed engineering_audits.{name}.{key}: expected a list")
 
 
 def _validate_precomputed(name: str, raw: dict[str, Any]) -> dict[str, Any]:
@@ -56,7 +63,89 @@ def _validate_precomputed(name: str, raw: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(
                 "Incomplete precomputed engineering_audits.mv_powerflow nested energy/voltage_thermal/iec60909_short_circuit fields"
             )
+    elif name == "hydrology":
+        _check_list_field(name, raw, "drainage_polylines")
+        _check_list_field(name, raw, "asset_risks")
+    elif name == "clash_audit":
+        _check_list_field(name, raw, "clashes")
+    elif name == "geotech_wind":
+        _check_list_field(name, raw, "tables")
+    elif name == "pareto_opt":
+        _check_list_field(name, raw, "pareto_front")
+        _check_list_field(name, raw, "all_candidates")
+        if raw.get("champions") is not None and not isinstance(raw["champions"], dict):
+            raise ValueError("Invalid precomputed engineering_audits.pareto_opt.champions: expected an object")
+    elif name == "scada_diag":
+        _check_list_field(name, raw, "inverters")
+    elif name == "tx_thermal":
+        _check_list_field(name, raw, "top_oil_series_c")
+        _check_list_field(name, raw, "hotspot_series_c")
     return dict(raw)
+
+
+def _is_gate_blocked(task: dict[str, Any], resolved: dict[str, dict[str, Any]]) -> bool:
+    """Canonical verification-gate check honoring evaluate_verification_gate() fields & TX thermal compliance."""
+    if task.get("status") == "blocked":
+        return True
+    gates: list[dict[str, Any]] = []
+    if isinstance(task.get("verification_gate"), dict):
+        gates.append(task["verification_gate"])
+    diag = task.get("diagnostics")
+    if isinstance(diag, dict) and isinstance(diag.get("verification_gate"), dict):
+        gates.append(diag["verification_gate"])
+    for vg in gates:
+        if (
+            vg.get("suppress_headline_economics") is True
+            or str(vg.get("traffic_light") or "").strip().lower() == "red"
+            or str(vg.get("status") or "").strip().lower() == "red"
+            or vg.get("passed") is False
+        ):
+            return True
+    if (resolved.get("tx_thermal") or {}).get("thermal_compliance") is False:
+        return True
+    return False
+
+
+def _safe_nonneg_int(val: Any) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return 0
+    try:
+        fv = float(val)
+    except OverflowError:
+        return 0
+    return max(0, int(fv)) if math.isfinite(fv) else 0
+
+
+def _sanitize_json_finite(obj: Any) -> Any:
+    if isinstance(obj, bool) or obj is None or isinstance(obj, str):
+        return obj
+    if isinstance(obj, (int, float)):
+        try:
+            fv = float(obj)
+        except OverflowError:
+            return None
+        return obj if math.isfinite(fv) else None
+    if isinstance(obj, list):
+        return [_sanitize_json_finite(x) for x in obj]
+    if isinstance(obj, dict):
+        return {str(k): _sanitize_json_finite(v) for k, v in obj.items()}
+    return obj
+
+
+def _apply_gated_projection(resolved: dict[str, dict[str, Any]], *, gate_blocked: bool) -> dict[str, dict[str, Any]]:
+    """Single gated projection applied before JSON, Markdown, Excel, and HTML serialization."""
+    projected = dict(resolved)
+    po = projected.get("pareto_opt")
+    if isinstance(po, dict) and (gate_blocked or po.get("status") == "suppressed_by_verification_gate"):
+        projected["pareto_opt"] = {
+            "status": "suppressed_by_verification_gate",
+            "evaluated_count": _safe_nonneg_int(po.get("evaluated_count", 0)),
+            "pareto_front_count": 0,
+            "pareto_front": [],
+            "champions": {},
+            "suppression_reason": "verification_gate_red" if gate_blocked else str(po.get("reason") or "suppressed_by_verification_gate"),
+        }
+    return projected
 
 
 def _audit_review_reasons(resolved: dict[str, dict[str, Any]]) -> list[str]:
@@ -155,11 +244,16 @@ def _audit_markdown_section(resolved: dict[str, dict[str, Any]]) -> str:
             f"availability {sc.get('site_availability_pct', 0.0)}%, faults={sc.get('fault_summary', {})}."
         )
     if (po := resolved.get("pareto_opt")) is not None:
-        ch = (po.get("champions") or {}).get("min_lcoe") or {}
-        lines.append(
-            f"- **Pareto Front**: {po.get('pareto_front_count', 0)} non-dominated / {po.get('evaluated_count', 0)} evaluated "
-            f"(min LCOE={ch.get('lcoe')}, IRR={ch.get('irr_pct')}%)."
-        )
+        if po.get("status") == "suppressed_by_verification_gate":
+            lines.append(
+                f"- **Pareto Front**: suppressed by verification gate (evaluated={po.get('evaluated_count', 0)}; headline economics omitted)."
+            )
+        else:
+            ch = (po.get("champions") or {}).get("min_lcoe") or {}
+            lines.append(
+                f"- **Pareto Front**: {po.get('pareto_front_count', 0)} non-dominated / {po.get('evaluated_count', 0)} evaluated "
+                f"(min LCOE={ch.get('lcoe')}, IRR={ch.get('irr_pct')}%)."
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -169,6 +263,9 @@ def prepare_delivery_audit_pack(
     *,
     audits_cfg: dict[str, Any] | None,
     excel_source_path: Path | None = None,
+    output_name: str | None = None,
+    protected_paths: set[Path] | None = None,
+    defer_workspace_publish: bool = False,
     dry_run: bool = True,
 ) -> dict[str, Any]:
     """Validate and optionally stage in-memory ZIP audit artifacts without mutating workspace files."""
@@ -193,6 +290,27 @@ def prepare_delivery_audit_pack(
 
     include_excel = bool(audits_cfg.get("include_excel", True))
     include_dxf = bool(audits_cfg.get("include_dxf", any(k in domain_keys for k in ("hydrology", "clash_audit", "geotech_wind"))))
+    include_preview = bool(audits_cfg.get("include_preview_html", True))
+
+    pub_path: Path | None = None
+    if include_preview:
+        raw_pub = audits_cfg.get("preview_html_name") or (
+            f"{Path(output_name).stem}_audit_preview.html" if output_name else None
+        )
+        if raw_pub:
+            safe_pub = safe_filename(str(raw_pub), ".html")
+            pub_path = workspace_file(store.workspace, "Results", safe_pub, ".html")
+            pub_res = pub_path.resolve(strict=False)
+            for prot in (protected_paths or ()):
+                pr = prot.resolve(strict=False)
+                if pub_res == pr or str(pub_res).casefold() == str(pr).casefold():
+                    raise ValueError(
+                        f"engineering_audits.preview_html_name ({pub_path.name}) collides with a delivery input file; choose a distinct name"
+                    )
+            if pub_path.exists():
+                raise FileExistsError(
+                    f"Workspace audit preview already exists: {pub_path.name}; choose a new engineering_audits.preview_html_name or output_name"
+                )
 
     csv_art = (task.get("artifacts") or {}).get("csv")
     sfi_csv_path = Path(csv_art) if csv_art and Path(csv_art).is_file() else None
@@ -206,6 +324,8 @@ def prepare_delivery_audit_pack(
         planned_members.append("audits/preconstruction_audits.xlsx")
     if include_dxf:
         planned_members.append("audits/layout_with_audits.dxf")
+    if include_preview:
+        planned_members.append("audits/interactive_preview.html")
 
     if dry_run:
         for k in domain_keys:
@@ -236,9 +356,19 @@ def prepare_delivery_audit_pack(
             tables_fallback=tables_fallback,
         )
 
+    effective_gate_blocked = _is_gate_blocked(task, resolved)
+    projected = _apply_gated_projection(resolved, gate_blocked=effective_gate_blocked)
+    pareto_suppressed = effective_gate_blocked or (
+        isinstance(projected.get("pareto_opt"), dict)
+        and projected["pareto_opt"].get("status") == "suppressed_by_verification_gate"
+    )
+
     extra_payloads: dict[str, bytes] = {
-        "audits/audit_summary.json": json.dumps(resolved, ensure_ascii=False, indent=2).encode("utf-8"),
+        "audits/audit_summary.json": json.dumps(_sanitize_json_finite(projected), ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8"),
     }
+    ws_preview_name: str | None = None
+    ws_preview_path: str | None = None
+    pending_ws_preview: tuple[Path, bytes] | None = None
     with tempfile.TemporaryDirectory(prefix="pvsyst_delivery_audits_") as td:
         td_path = Path(td)
         if include_excel:
@@ -247,15 +377,16 @@ def prepare_delivery_audit_pack(
                 shutil.copy2(excel_source_path, xlsx_tmp)
             inj = inject_preconstruction_sheets_into_xlsx(
                 xlsx_tmp,
-                mv_powerflow=resolved.get("mv_powerflow"),
-                hydrology=resolved.get("hydrology"),
-                clash_audit=resolved.get("clash_audit"),
-                geotech_wind=resolved.get("geotech_wind"),
-                pareto_opt=resolved.get("pareto_opt"),
-                tx_thermal=resolved.get("tx_thermal"),
-                scada_diag=resolved.get("scada_diag"),
+                strip_sheets=("Pareto_Front",) if pareto_suppressed else (),
+                mv_powerflow=projected.get("mv_powerflow"),
+                hydrology=projected.get("hydrology"),
+                clash_audit=projected.get("clash_audit"),
+                geotech_wind=projected.get("geotech_wind"),
+                pareto_opt=None if pareto_suppressed else projected.get("pareto_opt"),
+                tx_thermal=projected.get("tx_thermal"),
+                scada_diag=projected.get("scada_diag"),
             )
-            if inj["sheet_count"] > 0 and xlsx_tmp.is_file():
+            if (inj["sheet_count"] > 0 or inj.get("stripped_sheets")) and xlsx_tmp.is_file():
                 extra_payloads["audits/preconstruction_audits.xlsx"] = xlsx_tmp.read_bytes()
 
         if include_dxf:
@@ -266,23 +397,65 @@ def prepare_delivery_audit_pack(
                 output_name="layout_with_audits.dxf",
                 title=str(audits_cfg.get("title") or f"{task.get('working_project', 'PV')} Audited GA Layout"),
                 tables=tables_fallback,
-                hydrology=resolved.get("hydrology"),
-                clash_audit=resolved.get("clash_audit"),
-                geotech_wind=resolved.get("geotech_wind"),
+                hydrology=projected.get("hydrology"),
+                clash_audit=projected.get("clash_audit"),
+                geotech_wind=projected.get("geotech_wind"),
                 asset_positions=audits_cfg.get("asset_positions"),
                 overwrite=True,
             )
             extra_payloads["audits/layout_with_audits.dxf"] = Path(dxf_meta["dxf_path"]).read_bytes()
 
-    reasons = _audit_review_reasons(resolved)
-    return {
+        if include_preview:
+            from pvsyst_auto.workflows.preview_html import generate_interactive_preview_html
+
+            prev_tmp = td_path / "interactive_preview.html"
+            scene_in = {"tables": tables_fallback} if tables_fallback else None
+            generate_interactive_preview_html(
+                output_path=prev_tmp,
+                title=str(audits_cfg.get("title") or f"{task.get('working_project', 'PV')} Audited Interactive Preview"),
+                scene=scene_in,
+                csv_path=sfi_csv_path,
+                overlays={
+                    "hydrology": projected.get("hydrology"),
+                    "clash_audit": projected.get("clash_audit"),
+                    "geotech_wind": projected.get("geotech_wind"),
+                },
+                pareto_opt=None if pareto_suppressed else projected.get("pareto_opt"),
+                scada_diag=projected.get("scada_diag"),
+                tx_thermal=projected.get("tx_thermal"),
+                gate_blocked=effective_gate_blocked,
+                overwrite=True,
+            )
+            prev_bytes = prev_tmp.read_bytes()
+            extra_payloads["audits/interactive_preview.html"] = prev_bytes
+            if pub_path is not None:
+                ws_preview_name = pub_path.name
+                ws_preview_path = str(pub_path)
+                if defer_workspace_publish:
+                    pending_ws_preview = (pub_path, prev_bytes)
+                else:
+                    pub_path.parent.mkdir(parents=True, exist_ok=True)
+                    pub_path.write_bytes(prev_bytes)
+
+    reasons = _audit_review_reasons(projected)
+    out_pack: dict[str, Any] = {
         "enabled": True,
         "status": "completed",
         "domains": domain_keys,
         "planned_files": list(extra_payloads.keys()),
         "extra_payloads": extra_payloads,
-        "markdown_section": _audit_markdown_section(resolved),
-        "audit_results": resolved,
-        "review_required": bool(reasons),
+        "markdown_section": _audit_markdown_section(projected),
+        "audit_results": projected,
+        "gate_blocked": effective_gate_blocked,
+        "pareto_suppressed": pareto_suppressed,
+        "review_required": bool(reasons) or effective_gate_blocked,
         "review_reasons": reasons,
     }
+    if ws_preview_name and ws_preview_path:
+        out_pack["workspace_preview_name"] = ws_preview_name
+        out_pack["workspace_preview_path"] = ws_preview_path
+        out_pack["mcp_app_resource_uri"] = f"ui://pvsyst/preview/{ws_preview_name}"
+        out_pack["_meta"] = {"ui": {"resourceUri": f"ui://pvsyst/preview/{ws_preview_name}"}}
+    if pending_ws_preview is not None:
+        out_pack["_pending_workspace_preview"] = pending_ws_preview
+    return out_pack

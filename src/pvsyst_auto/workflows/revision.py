@@ -770,18 +770,44 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
                 else: sources[sl_key] = sld_path
             before = {name: _stamp(path) for name, path in sources.items()}
             handoff = task["input_handoff"]
-            audit_pack = None
-            if engineering_audits is not None:
-                from pvsyst_auto.workflows._delivery_audit_pack import prepare_delivery_audit_pack
+            from pvsyst_auto.workflows._delivery_audit_pack import _is_gate_blocked, prepare_delivery_audit_pack
 
+            audit_pack = None
+            gated_overrides: dict[str, bytes] = {}
+            omitted_red_artifacts: list[str] = []
+            if engineering_audits is not None:
                 audit_pack = prepare_delivery_audit_pack(
-                    store, task, audits_cfg=engineering_audits, excel_source_path=excel_path, dry_run=dry_run,
+                    store, task, audits_cfg=engineering_audits, excel_source_path=excel_path,
+                    output_name=output_name, protected_paths=set(sources.values()),
+                    defer_workspace_publish=True, dry_run=dry_run,
                 )
+            exporter_gate_blocked = bool(_is_gate_blocked(task, {}) or (audit_pack and audit_pack.get("gate_blocked")))
+            pareto_suppressed = bool(exporter_gate_blocked or (audit_pack and audit_pack.get("pareto_suppressed")))
+            if pareto_suppressed:
+                if not dry_run and excel_path is not None and ("Results/" + excel_path.name) in sources:
+                    import shutil as _sh, tempfile as _tf
+                    from pvsyst_auto.workflows._delivery_hooks import inject_preconstruction_sheets_into_xlsx
+
+                    with _tf.TemporaryDirectory(prefix="pvsyst_gate_xlsx_") as _td:
+                        _st = Path(_td) / excel_path.name
+                        _sh.copy2(excel_path, _st)
+                        inject_preconstruction_sheets_into_xlsx(_st, strip_sheets=("Pareto_Front",))
+                        gated_overrides["Results/" + excel_path.name] = _st.read_bytes()
+                if preview_html_name and ("Results/" + prev_path.name) in sources:
+                    if not dry_run and audit_pack and "audits/interactive_preview.html" in audit_pack["extra_payloads"]:
+                        gated_overrides["Results/" + prev_path.name] = audit_pack["extra_payloads"]["audits/interactive_preview.html"]
+                    elif not audit_pack or "audits/interactive_preview.html" not in audit_pack.get("planned_files", ()):
+                        sources.pop("Results/" + prev_path.name, None)
+                        before.pop("Results/" + prev_path.name, None)
+                        omitted_red_artifacts.append(prev_path.name)
             review = (any(item["task"]["status"] == "needs_review" or item["task"]["input_handoff"].get("status") == "needs_review" for item in bindings)
                       or bool(comparison and (comparison["status"] == "needs_review" or comparison.get("review_items")))
+                      or exporter_gate_blocked
                       or bool(audit_pack and audit_pack.get("review_required")))
             summary = _summary(task, handoff, manifest_name, comparison, review,
                                house_runs=[b["task"] for b in bindings if b["task"].get("operation") == "engineering_house"])
+            if omitted_red_artifacts:
+                summary += f"\n> Verification Gate (RED): omitted ungated preview artifact(s): {', '.join(omitted_red_artifacts)}\n"
             if audit_pack and audit_pack.get("markdown_section"):
                 summary += audit_pack["markdown_section"]
             inputs = _inputs(handoff, task)
@@ -807,10 +833,16 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
                     "status": audit_pack["status"],
                     "domains": audit_pack["domains"],
                     "files": audit_files,
+                    "gate_blocked": audit_pack.get("gate_blocked", False),
                     "review_required": audit_pack.get("review_required", False),
                     "review_reasons": audit_pack.get("review_reasons", []),
                     "results": audit_pack["audit_results"],
                 }
+                if audit_pack.get("mcp_app_resource_uri"):
+                    result["interactive_3d_preview_name"] = audit_pack["workspace_preview_name"]
+                    result["interactive_3d_preview_path"] = audit_pack["workspace_preview_path"]
+                    result["mcp_app_resource_uri"] = audit_pack["mcp_app_resource_uri"]
+                    result["_meta"] = audit_pack["_meta"]
             if dry_run: return result
             output.parent.mkdir(parents=True, exist_ok=True)
             with zipfile.ZipFile(output, "x", compression=zipfile.ZIP_DEFLATED) as archive:
@@ -818,7 +850,8 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
                 archive.writestr("summary.md", summary)
                 archive.writestr("inputs.md", inputs)
                 for name, path in sources.items():
-                    if name in payloads: archive.writestr(name, payloads[name])
+                    if name in gated_overrides: archive.writestr(name, gated_overrides[name])
+                    elif name in payloads: archive.writestr(name, payloads[name])
                     else: archive.write(path, name)
                 if audit_pack:
                     for a_name, a_bytes in audit_pack["extra_payloads"].items():
@@ -826,6 +859,10 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
             if (any(_stamp(path) != before[name] for name, path in sources.items())
                     or any(path.read_bytes() != payloads[name] for name, path in sources.items() if name in payloads)):
                 raise ValueError("Delivery inputs changed while packaging; retained ZIP is not accepted for delivery")
+            if audit_pack and "_pending_workspace_preview" in audit_pack:
+                _pub_p, _pub_b = audit_pack["_pending_workspace_preview"]
+                _pub_p.parent.mkdir(parents=True, exist_ok=True)
+                _pub_p.write_bytes(_pub_b)
             result["status"] = "exported"
             return result
         except (ValueError, OSError, KeyError, TypeError, RuntimeError, zipfile.BadZipFile) as exc:

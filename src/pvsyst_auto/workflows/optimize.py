@@ -779,6 +779,9 @@ def run_feasibility_study(
             ex_path = workspace_file(ws, "Results", safe_filename(excel_name, ".xlsx"), ".xlsx")
             if ex_path.exists() and not report_cfg.get("overwrite", False):
                 raise FileExistsError(f"Excel report already exists: {ex_path.name}; choose a new excel_output_name or set overwrite=true")
+        if report_cfg.get("interactive_3d_name"):
+            from pvsyst_auto.workflows._feasibility_advanced import preflight_feasibility_analytics_preview
+            preflight_feasibility_analytics_preview(ws, report_cfg)
         if report_scenarios:
             report_result = generate_report(
                 workspace=ws, store=store, title=report_cfg.get("title") or f"{study_name} Feasibility Report",
@@ -794,10 +797,20 @@ def run_feasibility_study(
                 if isinstance(report_result, dict) and isinstance(report_result.get("verification_gate"), dict)
                 else verification_gate
             )
-            if not dry_run and not (eff_rep_gate and eff_rep_gate.get("suppress_headline_economics")) and pareto_result and pareto_result.get("pareto_front") and report_result.get("excel_report_path"):
+            eff_rep_blocked = bool(eff_rep_gate and eff_rep_gate.get("suppress_headline_economics"))
+            if not dry_run and not eff_rep_blocked and pareto_result and pareto_result.get("pareto_front") and report_result.get("excel_report_path"):
                 from pvsyst_auto.workflows._delivery_hooks import inject_preconstruction_sheets_into_xlsx
 
                 inject_preconstruction_sheets_into_xlsx(Path(report_result["excel_report_path"]), pareto_opt=pareto_result)
+            if not dry_run and report_cfg.get("interactive_3d_name"):
+                from pvsyst_auto.workflows._feasibility_advanced import publish_feasibility_analytics_preview
+
+                publish_feasibility_analytics_preview(
+                    ws, report_cfg=report_cfg, report_result=report_result,
+                    title=report_cfg.get("title") or f"{study_name} Feasibility Report",
+                    csv_path=baseline_csv_path, bess_result=bess_result,
+                    pareto_result=pareto_result, gate_blocked=eff_rep_blocked,
+                )
             stages.append({"stage": "report", "status": report_result["status"], "report_path": report_result["report_path"]})
             if report_result.get("excel_report_path"):
                 stages[-1]["excel_report_path"] = report_result["excel_report_path"]
