@@ -40,6 +40,8 @@ def append_bankable_sheets(
     auto_fit_fn: Any = None,
     electrical_bom: dict[str, Any] | None = None,
     grading_piles: dict[str, Any] | None = None,
+    fast_sheets_out: dict[str, dict[str, Any]] | None = None,
+    bess_optimization: dict[str, Any] | None = None,
 ) -> list[str]:
     """Append Bankable DSCR, BESS Augmentation/LCOS, and Monte-Carlo Risk sheets when data is present."""
     added_sheets: list[str] = []
@@ -474,5 +476,34 @@ def append_bankable_sheets(
         if auto_fit_fn:
             auto_fit_fn(ws)
         added_sheets.append(title_s11)
+
+    # --- Sheet 12 (Optional High-Row-Count Telemetry / Spot Dispatch Stream via Rust OpenXML, v0.31.0) ---
+    telem_rows = (prim_econ or {}).get("hourly_telemetry_rows")
+    if not (isinstance(telem_rows, list) and len(telem_rows) >= 2):
+        spot_tel = (bess_optimization or {}).get("spot_dispatch_telemetry") if isinstance(bess_optimization, dict) else None
+        if isinstance(spot_tel, dict) and isinstance(spot_tel.get("exp_rates"), list) and len(spot_tel["exp_rates"]) >= 24:
+            exp_r = spot_tel["exp_rates"]
+            n_st = len(exp_r)
+            dt_h = float(spot_tel.get("dt_hours") or 1.0)
+            b_pw = spot_tel.get("bess_power_kw") if isinstance(spot_tel.get("bess_power_kw"), list) and len(spot_tel["bess_power_kw"]) == n_st else [0.0] * n_st
+            b_soc = spot_tel.get("soc_pct") if isinstance(spot_tel.get("soc_pct"), list) and len(spot_tel["soc_pct"]) == n_st else [0.0] * n_st
+            hdr = (
+                ["步长序号", "年累计小时 (h)", f"上网电价 ({currency}/kWh)", "储能功率 (kW)", "储能 SOC (%)"]
+                if is_zh
+                else ["Step", "Elapsed Hour (h)", f"Export Price ({currency}/kWh)", "BESS Power (kW)", "BESS SOC (%)"]
+            )
+            telem_rows = [hdr] + [
+                [i + 1, round(i * dt_h, 3), float(exp_r[i]), float(b_pw[i]), float(b_soc[i])]
+                for i in range(n_st)
+            ]
+    if isinstance(telem_rows, list) and len(telem_rows) >= 2 and fast_sheets_out is not None:
+        title_s12 = "逐时运行数据" if is_zh else "Hourly_Telemetry"
+        wb.create_sheet(title_s12)
+        fast_sheets_out[title_s12] = {
+            "rows": telem_rows,
+            "col_widths": [16.0] * len(telem_rows[0]),
+            "freeze_row": 1,
+        }
+        added_sheets.append(title_s12)
 
     return added_sheets

@@ -341,6 +341,11 @@ def _stitch_open_loops(
     chains: list[tuple[list[tuple[float, float, float]], tuple[float, float, float]]], tol: float = 1e-3, *, match_3d: bool = False,
 ) -> list[tuple[list[tuple[float, float, float]], tuple[float, float, float]]]:
     """Stitch connected open polylines endpoint-to-endpoint into closed loops, preserving 3D Z and extrusion metadata."""
+    from pvsyst_auto._accel import get_rust_core
+
+    rs = get_rust_core()
+    if rs is not None and hasattr(rs, "stitch_open_loops_rs"):
+        return rs.stitch_open_loops_rs(chains, float(tol), bool(match_3d))
     pool = [(list(pts), ext) for pts, ext in chains if len(pts) >= 2]
     if not pool:
         return []

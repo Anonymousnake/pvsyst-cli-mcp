@@ -11,10 +11,12 @@ mod mv_grading;
 mod parser;
 mod physics_lm;
 mod roof_pack;
+mod scene_prep;
 mod sizing_excel;
 mod spot_dp;
 mod terrain;
 mod weather_opt;
+mod weather_qa;
 
 use pyo3::prelude::*;
 
@@ -66,6 +68,9 @@ fn _core_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(mv_grading::optimize_terrain_grading_and_piles_rs, m)?)?;
     m.add_function(wrap_pyfunction!(bifacial_mismatch::compute_bifacial_view_factor_3d_rs, m)?)?;
     m.add_function(wrap_pyfunction!(bifacial_mismatch::simulate_string_electrical_mismatch_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(weather_qa::inspect_weather_csv_rows_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(scene_prep::stitch_open_loops_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(scene_prep::pack_webgl_instances_rs, m)?)?;
     m.add_class::<terrain::TerrainGridIndex>()?;
     Ok(())
 }

@@ -1,6 +1,6 @@
 [package]
 name = "pvsyst_core_rs"
-version = "0.30.0"
+version = "0.31.0"
 edition = "2021"
 description = "Optional native Rust (PyO3/abi3) accelerator kernels for pvsyst-cli-mcp"
 license = "MIT"

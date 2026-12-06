@@ -202,3 +202,126 @@ def write_fast_tabular_xlsx(
         "bytes": output_path.stat().st_size,
         "backend": backend,
     }
+
+
+def inject_fast_sheets_into_xlsx(
+    xlsx_path: Path,
+    fast_sheets: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Inject one or more Rust-streamed OpenXML `<worksheet>` sheets into a multi-sheet `.xlsx` ZIP.
+
+    Preserves 100% of existing `openpyxl` worksheets, formulas, styles, charts, and shared strings
+    on all other sheets while accelerating large tabular sheets (8,760h/35,040-row telemetry or BOM).
+    """
+    if not fast_sheets:
+        return {"injected_sheets": [], "backend": "none"}
+    if not xlsx_path.is_file():
+        raise FileNotFoundError(f"Workbook not found for OpenXML injection: {xlsx_path}")
+
+    sheet_xml_by_name: dict[str, bytes] = {}
+    backends: set[str] = set()
+    for s_name, spec in fast_sheets.items():
+        xml_str, backend = build_xlsx_sheet_xml(
+            spec["rows"],
+            col_widths=spec.get("col_widths"),
+            freeze_row=int(spec.get("freeze_row", 1)),
+            freeze_col=int(spec.get("freeze_col", 0)),
+            header_style_idx=int(spec.get("header_style_idx", 0)),
+            body_style_idx=int(spec.get("body_style_idx", 0)),
+        )
+        sheet_xml_by_name[s_name] = xml_str.encode("utf-8")
+        backends.add(backend)
+
+    with tempfile.NamedTemporaryFile(dir=xlsx_path.parent, suffix=".xlsx.fast.tmp", delete=False) as tf:
+        tmp_out = Path(tf.name)
+    try:
+        with zipfile.ZipFile(xlsx_path, "r") as zin:
+            member_map: dict[str, bytes] = {}
+            for s_name, xml_bytes in sheet_xml_by_name.items():
+                member_map[_resolve_sheet_zip_target(zin, s_name)] = xml_bytes
+            replaced: set[str] = set()
+            with zipfile.ZipFile(tmp_out, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+                for item in zin.infolist():
+                    if item.filename in member_map:
+                        zout.writestr(item, member_map[item.filename])
+                        replaced.add(item.filename)
+                    else:
+                        zout.writestr(item, zin.read(item.filename))
+            missing = set(member_map) - replaced
+            if missing:
+                raise KeyError(f"Target worksheet archive member(s) not found in workbook ZIP: {sorted(missing)}")
+        for attempt in range(6):
+            try:
+                os.replace(tmp_out, xlsx_path)
+                break
+            except PermissionError:
+                if attempt == 5:
+                    raise
+                import time
+                time.sleep(0.03 * (attempt + 1))
+    finally:
+        try:
+            tmp_out.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return {
+        "injected_sheets": list(fast_sheets.keys()),
+        "backend": next(iter(backends)) if len(backends) == 1 else "mixed",
+        "bytes": xlsx_path.stat().st_size,
+    }
+
+
+def save_workbook_with_fast_sheets(
+    wb: Any,
+    output_path: Path,
+    fast_sheets: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Save an `openpyxl` workbook and stream any registered high-row-count sheets via Rust OpenXML."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if not fast_sheets:
+        wb.save(output_path)
+        wb.close()
+        return {"injected_sheets": [], "backend": "openpyxl"}
+
+    sheet_xml_by_name: dict[str, bytes] = {}
+    backends: set[str] = set()
+    for s_name, spec in fast_sheets.items():
+        xml_str, backend = build_xlsx_sheet_xml(
+            spec["rows"],
+            col_widths=spec.get("col_widths"),
+            freeze_row=int(spec.get("freeze_row", 1)),
+            freeze_col=int(spec.get("freeze_col", 0)),
+            header_style_idx=int(spec.get("header_style_idx", 0)),
+            body_style_idx=int(spec.get("body_style_idx", 0)),
+        )
+        sheet_xml_by_name[s_name] = xml_str.encode("utf-8")
+        backends.add(backend)
+
+    with tempfile.NamedTemporaryFile(dir=output_path.parent, suffix=".xlsx.skel.tmp", delete=False) as tf:
+        tmp_skel = Path(tf.name)
+    try:
+        wb.save(tmp_skel)
+        wb.close()
+        with zipfile.ZipFile(tmp_skel, "r") as zin:
+            member_map = {_resolve_sheet_zip_target(zin, s_name): xb for s_name, xb in sheet_xml_by_name.items()}
+            replaced: set[str] = set()
+            with zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+                for item in zin.infolist():
+                    if item.filename in member_map:
+                        zout.writestr(item, member_map[item.filename])
+                        replaced.add(item.filename)
+                    else:
+                        zout.writestr(item, zin.read(item.filename))
+            missing = set(member_map) - replaced
+            if missing:
+                raise KeyError(f"Target worksheet archive member(s) not found in workbook ZIP: {sorted(missing)}")
+    finally:
+        try:
+            tmp_skel.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return {
+        "injected_sheets": list(fast_sheets.keys()),
+        "backend": next(iter(backends)) if len(backends) == 1 else "mixed",
+        "bytes": output_path.stat().st_size,
+    }

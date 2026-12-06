@@ -871,6 +871,85 @@ def _bench_v030_bifacial_mismatch() -> dict[str, Any]:
     }
 
 
+def _bench_v031_weather_excel_scene(tmp_dir: Path) -> dict[str, Any]:
+    import datetime as dt
+    import openpyxl
+    from pvsyst_auto.scene._scene_prep_rust import pack_webgl_instances
+    from pvsyst_auto.scene.dxf_geometry import _stitch_open_loops
+    from pvsyst_auto.weather.preparation import inspect_weather_csv
+    from pvsyst_auto.workflows._excel_fast import save_workbook_with_fast_sheets
+
+    # 1. 105,120-row (5-min) weather CSV QA
+    w_csv = tmp_dir / "bench_weather_5min.csv"
+    lines = [
+        "#Weather data sub-hourly data", "#Site;Bench", "#Country;CN", "#Data Source;Synth",
+        "#Time step;5 min", "#Latitude;35.0", "#Longitude;120.0", "#Altitude;50", "#Time Zone;8",
+        "Year;Month;Day;Hour;Minute;GHI;DHI;Tamb;WindVel", ";;;;;W/m2;W/m2;deg.C;m/s",
+    ]
+    start = dt.datetime(2023, 1, 1)
+    for i in range(105_120):
+        ts = start + dt.timedelta(minutes=5 * i)
+        g = 0.0 if (ts.hour < 6 or ts.hour > 18) else 500.0 + (i % 100)
+        lines.append(f"{ts.year};{ts.month};{ts.day};{ts.hour};{ts.minute};{g:.1f};{g * 0.25:.1f};22.5;3.0")
+    w_csv.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    t0 = time.perf_counter()
+    w_res = inspect_weather_csv(w_csv)
+    t1 = time.perf_counter()
+
+    # 2. Multi-sheet Bankable Excel + 35,040-row telemetry OpenXML injection
+    wb = openpyxl.Workbook()
+    ws0 = wb.active
+    assert ws0 is not None
+    ws0.title = "Summary"
+    ws0["A1"] = "=SUM(Telemetry!C2:C35041)"
+    wb.create_sheet("Telemetry")
+    t_rows = [["Step", "GHI", "E_Grid", "Tamb", "SOC"]] + [[i, 450.0, 120.5, 24.0, 50.0] for i in range(1, 35_041)]
+    x_out = tmp_dir / "bench_bankable_35k.xlsx"
+    t2 = time.perf_counter()
+    x_meta = save_workbook_with_fast_sheets(wb, x_out, {"Telemetry": {"rows": t_rows, "freeze_row": 1}})
+    t3 = time.perf_counter()
+
+    # 3. 2,000-loop DXF stitching + 10,000-table WebGL2 GPU instance pre-packing
+    chains = []
+    for k in range(2000):
+        x0, y0 = float((k % 50) * 12.0), float((k // 50) * 10.0)
+        chains.append(([(x0, y0, 0.0), (x0 + 6.0, y0, 0.0)], (0.0, 0.0, 1.0)))
+        chains.append(([(x0 + 6.0, y0, 0.0), (x0 + 6.0, y0 + 4.0, 0.0)], (0.0, 0.0, 0.0)))
+        chains.append(([(x0 + 6.0, y0 + 4.0, 0.0), (x0, y0 + 4.0, 0.0)], (0.0, 0.0, 0.0)))
+        chains.append(([(x0, y0 + 4.0, 0.0), (x0, y0, 0.0)], (0.0, 0.0, 0.0)))
+    t4 = time.perf_counter()
+    loops = _stitch_open_loops(chains, tol=1e-3, match_3d=False)
+    t5 = time.perf_counter()
+
+    t_verts = [[float(ix * 50), float(iy * 50), 2.0 + 0.02 * ix] for iy in range(11) for ix in range(11)]
+    t_tris = []
+    for iy in range(10):
+        for ix in range(10):
+            a = iy * 11 + ix
+            t_tris.append([a, a + 1, a + 12])
+            t_tris.append([a, a + 12, a + 11])
+    tables_10k = [
+        {"corners": [[(i % 100) * 5.0, (i // 100) * 5.0, 4.0], [(i % 100) * 5.0 + 3.0, (i // 100) * 5.0, 4.0],
+                     [(i % 100) * 5.0 + 3.0, (i // 100) * 5.0 + 2.0, 4.7], [(i % 100) * 5.0, (i // 100) * 5.0 + 2.0, 4.7]],
+         "shade": float(i % 20), "group": i % 12}
+        for i in range(10_000)
+    ]
+    t6 = time.perf_counter()
+    pk = pack_webgl_instances(tables_10k, t_verts, t_tris)
+    t7 = time.perf_counter()
+
+    return {
+        "weather_qa_105k_ms": round((t1 - t0) * 1000.0, 2),
+        "weather_qa_valid": w_res["valid"],
+        "bankable_excel_35k_ms": round((t3 - t2) * 1000.0, 2),
+        "bankable_excel_backend": x_meta["backend"],
+        "dxf_stitch_2000_ms": round((t5 - t4) * 1000.0, 2),
+        "dxf_loops_found": len(loops),
+        "webgl_pack_10k_ms": round((t7 - t6) * 1000.0, 2),
+        "webgl_pack_backend": pk["backend"],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run pvsyst-cli-mcp performance benchmarks.")
     parser.add_argument("--json", type=Path, default=None, help="Save benchmark metrics to JSON file.")
@@ -904,6 +983,7 @@ def main() -> int:
             "horizon_sizing_excel": _bench_v028_horizon_sizing_excel(),
             "mv_grading_piles": _bench_v029_mv_grading(),
             "bifacial_mismatch": _bench_v030_bifacial_mismatch(),
+            "weather_excel_scene": _bench_v031_weather_excel_scene(tmp_dir),
         }
 
     _print_report(results, baseline)

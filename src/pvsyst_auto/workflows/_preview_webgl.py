@@ -378,41 +378,82 @@ function createWebGL2Renderer(canvas, sc, bounds) {
   const lineMesh = makeMeshVao(lineData);
   const exclFillMesh = makeMeshVao(exclFillData);
 
-  // Build instanced PV quad buffer (exact 4-corner quads) + ear-clipped buffer for 3-vertex / >=5-vertex concave/convex footprints
-  // Separate visible-table shadow buffer excludes fully buried tables below DEM terraces!
-  // Build instanced PV buffer: exact 4-corner quads AND ear-clipped non-quad triangles (as degenerate quads)
-  // so ALL table shapes support Array / Shadow Heatmap / 12-Color MPPT Cluster / Cut-Fill Grading shader modes identically!
+  // Build instanced PV buffer: use Rust pre-packed Float32 buffers when provided (O(1) load for 10,000+ tables!),
+  // falling back to JS ear-clipping + DEM burial loop identically when absent.
   const tblList = sc.tables || [];
   const INST_FLOATS = 16;
-  const instRaw = [];
-  const shdQuadRaw = [];
-  const extraShadowQuads = [...obsTopQuads];
-  function pushQuadInst(arr, c0, c1, c2, c3, isTrk, shdPct, mpptGrp, grM) {
-    arr.push(c0[0], c0[1], c0[2], c1[0], c1[1], c1[2], c2[0], c2[1], c2[2], c3[0], c3[1], c3[2], isTrk, shdPct, mpptGrp, grM);
+  function decodeF32B64(b64) {
+    if (!b64) return new Float32Array(0);
+    const bin = atob(b64);
+    const u8 = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    return new Float32Array(u8.buffer);
   }
-  for (let i = 0; i < tblList.length; i++) {
-    const cs = tblList[i].corners;
-    if (!cs || cs.length < 3) continue;
-    const isTrk = tblList[i].tracker ? 1.0 : 0.0;
-    const shdPct = (typeof tblList[i].shade === 'number') ? tblList[i].shade : -1.0;
-    const mpptGrp = (typeof tblList[i].group === 'number') ? tblList[i].group : -1.0;
-    const grM = (typeof tblList[i].grading_m === 'number') ? tblList[i].grading_m : -999.0;
-    const buried = isBuriedBelowTerrain(cs);
-    if (cs.length === 4) {
-      pushQuadInst(instRaw, cs[0], cs[1], cs[2], cs[3], isTrk, shdPct, mpptGrp, grM);
-      if (!buried) pushQuadInst(shdQuadRaw, cs[0], cs[1], cs[2], cs[3], isTrk, shdPct, mpptGrp, grM);
-    } else {
-      earClipTriangulate(cs).forEach(([ia, ib, ic]) => {
-        const p0 = cs[ia], p1 = cs[ib], p2 = cs[ic];
-        pushQuadInst(instRaw, p0, p1, p2, p2, isTrk, shdPct, mpptGrp, grM);
-        if (!buried) extraShadowQuads.push([p0, p1, p2, p2]);
-      });
+  let instCount = 0;
+  let shdQuadCount = 0;
+  let instData;
+  let shdQuadData;
+  let extraShdArr;
+  let extraShdCount = 0;
+  if (sc.webgl_packed && typeof sc.webgl_packed.inst_b64 === 'string') {
+    instData = decodeF32B64(sc.webgl_packed.inst_b64);
+    shdQuadData = decodeF32B64(sc.webgl_packed.shd_quad_b64);
+    const preExtra = decodeF32B64(sc.webgl_packed.extra_shd_b64);
+    instCount = Math.floor(instData.length / INST_FLOATS);
+    shdQuadCount = Math.floor(shdQuadData.length / INST_FLOATS);
+    const preExtraCnt = Math.floor(preExtra.length / INST_FLOATS);
+    extraShdCount = preExtraCnt + obsTopQuads.length;
+    extraShdArr = new Float32Array(extraShdCount * INST_FLOATS);
+    if (preExtra.length) extraShdArr.set(preExtra, 0);
+    obsTopQuads.forEach((q, idx) => {
+      const off = (preExtraCnt + idx) * INST_FLOATS;
+      for (let k = 0; k < 4; k++) {
+        extraShdArr[off + k * 3] = q[k][0];
+        extraShdArr[off + k * 3 + 1] = q[k][1];
+        extraShdArr[off + k * 3 + 2] = q[k][2];
+      }
+    });
+  } else {
+    const instRaw = [];
+    const shdQuadRaw = [];
+    const extraShadowQuads = [...obsTopQuads];
+    function pushQuadInst(arr, c0, c1, c2, c3, isTrk, shdPct, mpptGrp, grM) {
+      arr.push(c0[0], c0[1], c0[2], c1[0], c1[1], c1[2], c2[0], c2[1], c2[2], c3[0], c3[1], c3[2], isTrk, shdPct, mpptGrp, grM);
     }
+    for (let i = 0; i < tblList.length; i++) {
+      const cs = tblList[i].corners;
+      if (!cs || cs.length < 3) continue;
+      const isTrk = tblList[i].tracker ? 1.0 : 0.0;
+      const shdPct = (typeof tblList[i].shade === 'number') ? tblList[i].shade : -1.0;
+      const mpptGrp = (typeof tblList[i].group === 'number') ? tblList[i].group : -1.0;
+      const grM = (typeof tblList[i].grading_m === 'number') ? tblList[i].grading_m : -999.0;
+      const buried = isBuriedBelowTerrain(cs);
+      if (cs.length === 4) {
+        pushQuadInst(instRaw, cs[0], cs[1], cs[2], cs[3], isTrk, shdPct, mpptGrp, grM);
+        if (!buried) pushQuadInst(shdQuadRaw, cs[0], cs[1], cs[2], cs[3], isTrk, shdPct, mpptGrp, grM);
+      } else {
+        earClipTriangulate(cs).forEach(([ia, ib, ic]) => {
+          const p0 = cs[ia], p1 = cs[ib], p2 = cs[ic];
+          pushQuadInst(instRaw, p0, p1, p2, p2, isTrk, shdPct, mpptGrp, grM);
+          if (!buried) extraShadowQuads.push([p0, p1, p2, p2]);
+        });
+      }
+    }
+    instCount = instRaw.length / INST_FLOATS;
+    shdQuadCount = shdQuadRaw.length / INST_FLOATS;
+    instData = new Float32Array(instRaw);
+    shdQuadData = new Float32Array(shdQuadRaw);
+    extraShdCount = extraShadowQuads.length;
+    extraShdArr = new Float32Array(extraShdCount * INST_FLOATS);
+    extraShadowQuads.forEach((q, idx) => {
+      const off = idx * INST_FLOATS;
+      for (let k = 0; k < 4; k++) {
+        extraShdArr[off + k * 3] = q[k][0];
+        extraShdArr[off + k * 3 + 1] = q[k][1];
+        extraShdArr[off + k * 3 + 2] = q[k][2];
+      }
+    });
   }
-  const instCount = instRaw.length / INST_FLOATS;
-  const shdQuadCount = shdQuadRaw.length / INST_FLOATS;
-  const instData = new Float32Array(instRaw);
-  const shdQuadData = new Float32Array(shdQuadRaw);
   const polyTblMesh = { vao: null, count: 0 };
 
   function makeInstVao(arr, count) {
@@ -442,16 +483,7 @@ function createWebGL2Renderer(canvas, sc, bounds) {
   }
   const tblInst = makeInstVao(instData, instCount);
   const shdQuadInst = makeInstVao(shdQuadData, shdQuadCount);
-  const extraShdArr = new Float32Array(extraShadowQuads.length * INST_FLOATS);
-  extraShadowQuads.forEach((q, idx) => {
-    const off = idx * INST_FLOATS;
-    for (let k = 0; k < 4; k++) {
-      extraShdArr[off + k * 3] = q[k][0];
-      extraShdArr[off + k * 3 + 1] = q[k][1];
-      extraShdArr[off + k * 3 + 2] = q[k][2];
-    }
-  });
-  const extraShdInst = makeInstVao(extraShdArr, extraShadowQuads.length);
+  const extraShdInst = makeInstVao(extraShdArr, extraShdCount);
 
   const uMesh = {
     center: gl.getUniformLocation(progMesh, 'uCenter'),

@@ -273,12 +273,14 @@ def _normalize_3d_scene_payload(scene: dict[str, Any] | None, *, workspace: Path
             "h": round(float(obs.get("height_m", obs.get("height", obs.get("dz", 5.0)))), 2),
         })
 
+    from pvsyst_auto.scene._scene_prep_rust import pack_webgl_instances_if_rust
+    webgl_packed = pack_webgl_instances_if_rust(tables, terrain_verts, terrain_tris)
     lat_raw = sc.get("latitude_deg")
     lat = float(lat_raw) if (isinstance(lat_raw, (int, float)) and not isinstance(lat_raw, bool) and math.isfinite(float(lat_raw))) else 35.0
     return {
         "site_polygon": site_poly, "exclusion_zones": exclusions,
         "terrain_verts": terrain_verts, "terrain_tris": terrain_tris, "terrain_slopes": terrain_slopes, "elev_range": elev_range,
-        "tables": tables, "obstacles": obstacles, "latitude_deg": round(lat, 4),
+        "tables": tables, "obstacles": obstacles, "latitude_deg": round(lat, 4), "webgl_packed": webgl_packed,
         "installed_dc_kw": _finite_opt(sc.get("installed_dc_kw")), "area_m2": _finite_opt(sc.get("area_m2")),
         "max_slope_deg": round(max(terrain_slopes), 2) if terrain_slopes else 0.0,
         "has_shading_data": any("shade" in t for t in tables), "has_mppt_groups": any("group" in t for t in tables),

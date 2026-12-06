@@ -199,7 +199,23 @@ def _inspect_weather(path: Path, expected_year, *, fingerprint_result: bool, ste
         first = last = None
         month_stats = {m: {"rows": 0, "GHI": [], "DHI": [], "Tamb": []} for m in range(1, 13)}
         numeric_columns = set(headers) & (IRRADIANCE | set(OTHER_UNITS))
-        for row in reader:
+        from pvsyst_auto.weather._qa_rust import try_inspect_weather_rows_rust
+        rust_qa = try_inspect_weather_rows_rust(
+            text=text, skip_lines=reader.line_num, separator=separator, headers=headers,
+            unit_map=unit_map, scales=scales, numeric_columns=numeric_columns,
+            irradiance_cols=IRRADIANCE, other_units=OTHER_UNITS, max_rows=MAX_ROWS,
+            resolved_step=resolved_step, meta_year=meta_year, expected_year=expected_year,
+            issues=issues, issue_count=issue_count,
+        )
+        if rust_qa is not None:
+            issue_count = rust_qa["issue_count"]
+            rows = rust_qa["rows"]
+            duplicates = rust_qa["duplicates"]
+            out_of_order = rust_qa["out_of_order"]
+            off_grid = rust_qa["off_grid"]
+            invalid_dates = rust_qa["invalid_dates"]
+        else:
+          for row in reader:
             if not any(v.strip() for v in row):
                 continue
             rows += 1
@@ -259,40 +275,54 @@ def _inspect_weather(path: Path, expected_year, *, fingerprint_result: bool, ste
                         stats[name].append(numbers[name] * scales.get(name, 1))
     except csv.Error as exc:
         raise ValueError(f"Invalid weather CSV: {exc}") from None
-    year = expected_year if expected_year is not None else (next(iter(years)) if meta_year is None and len(years) == 1 else meta_year)
+    if rust_qa is not None:
+        year = rust_qa["year"]
+        expected_rows = rust_qa["expected_rows"]
+        missing_count = rust_qa["missing_count"]
+        unexpected_count = rust_qa["unexpected_count"]
+        missing_examples = rust_qa["missing_examples"]
+        first_str, last_str = rust_qa["first_str"], rust_qa["last_str"]
+        months = rust_qa["months"]
+        tamb_extreme = rust_qa["tamb_extreme"]
+    else:
+        year = expected_year if expected_year is not None else (next(iter(years)) if meta_year is None and len(years) == 1 else meta_year)
+        expected = set()
+        if year is not None:
+            start, days = datetime(year, 1, 1), 366 if calendar.isleap(year) else 365
+            expected = {start + timedelta(minutes=resolved_step * i) for i in range(days * (1440 // resolved_step))}
+        missing_set, unexpected_set = expected - timestamps, timestamps - expected
+        expected_rows, missing_count, unexpected_count = len(expected), len(missing_set), len(unexpected_set)
+        missing_examples = [str(s) for s in sorted(missing_set)[:12]]
+        first_str, last_str = (str(first) if first else None), (str(last) if last else None)
+        tamb_extreme = any(v < -60 or v > 60 for stats in month_stats.values() for v in stats["Tamb"])
+        months = []
+        for month, stats in month_stats.items():
+            monthly = {"month": month, "rows": stats["rows"]}
+            for name in ("GHI", "DHI", "Tamb"):
+                values = stats[name]
+                try:
+                    value = math.fsum(values) if values else None
+                except OverflowError:
+                    raise ValueError("Monthly arithmetic exceeds finite numeric range") from None
+                if value is not None and not math.isfinite(value):
+                    raise ValueError("Monthly arithmetic exceeds finite numeric range")
+                if name == "Tamb" and value is not None:
+                    value /= len(values)
+                monthly[name] = {"finite_samples": len(values), "observed_mean_degC" if name == "Tamb" else "observed_kwh_m2": value}
+            months.append(monthly)
     if year is None:
         issue("Cannot determine one expected year; supply expected_year")
-    expected = set()
-    if year is not None:
-        start, days = datetime(year, 1, 1), 366 if calendar.isleap(year) else 365
-        expected = {start + timedelta(minutes=resolved_step * i) for i in range(days * (1440 // resolved_step))}
-    missing, unexpected = expected - timestamps, timestamps - expected
-    coverage = bool(expected) and not (missing or unexpected or duplicates or out_of_order or invalid_dates)
+    coverage = bool(expected_rows) and not (missing_count or unexpected_count or duplicates or out_of_order or invalid_dates)
     if not coverage:
         cadence_label = "hourly" if resolved_step == 60 else f"{resolved_step}-minute sub-hourly"
-        issue(f"Incomplete raw full-year {cadence_label} coverage: missing={len(missing)}, unexpected={len(unexpected)}, "
+        issue(f"Incomplete raw full-year {cadence_label} coverage: missing={missing_count}, unexpected={unexpected_count}, "
               f"duplicates={duplicates}, nonincreasing={out_of_order}, invalid_dates={invalid_dates}")
     if off_grid:
         warnings.append(f"{off_grid} records are not aligned to the {resolved_step}-minute grid; verify the provider's interval label convention")
     if "DHI" not in headers and "DNI" not in headers:
         warnings.append("No measured diffuse/direct column; native diffuse estimation needs separate review")
-    if any(v < -60 or v > 60 for stats in month_stats.values() for v in stats["Tamb"]):
+    if tamb_extreme:
         warnings.append("Ambient temperatures outside -60..60 deg.C need source/units review")
-    months = []
-    for month, stats in month_stats.items():
-        monthly = {"month": month, "rows": stats["rows"]}
-        for name in ("GHI", "DHI", "Tamb"):
-            values = stats[name]
-            try:
-                value = math.fsum(values) if values else None
-            except OverflowError:
-                raise ValueError("Monthly arithmetic exceeds finite numeric range") from None
-            if value is not None and not math.isfinite(value):
-                raise ValueError("Monthly arithmetic exceeds finite numeric range")
-            if name == "Tamb" and value is not None:
-                value /= len(values)
-            monthly[name] = {"finite_samples": len(values), "observed_mean_degC" if name == "Tamb" else "observed_kwh_m2": value}
-        months.append(monthly)
     if read_bytes(path) != data:
         raise ValueError("Weather CSV changed during inspection; retry with a stable file")
     return {
@@ -303,10 +333,10 @@ def _inspect_weather(path: Path, expected_year, *, fingerprint_result: bool, ste
         "valid": False if issue_count else None if unchecked else True,
         "issues": issues, "issue_count": issue_count, "issues_truncated": issue_count > len(issues),
         "warnings": warnings, "checks_complete": not unchecked, "unchecked_checks": unchecked, "rows": rows,
-        "expected_year": year, "expected_rows": len(expected), "raw_hourly_coverage_complete": coverage,
-        "first": str(first) if first else None, "last": str(last) if last else None,
-        "missing_hours": len(missing), "unexpected_timestamps": len(unexpected),
-        "missing_examples": [str(s) for s in sorted(missing)[:12]],
+        "expected_year": year, "expected_rows": expected_rows, "raw_hourly_coverage_complete": coverage,
+        "first": first_str, "last": last_str,
+        "missing_hours": missing_count, "unexpected_timestamps": unexpected_count,
+        "missing_examples": missing_examples,
         "duplicate_timestamps": duplicates, "nonincreasing_timestamps": out_of_order,
         "invalid_dates": invalid_dates, "nonzero_minute_records": off_grid, "months": months,
     }
