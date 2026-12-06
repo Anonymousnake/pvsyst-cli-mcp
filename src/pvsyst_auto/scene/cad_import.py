@@ -213,48 +213,18 @@ def _pvc_module_params(params: dict[str, Any]) -> tuple[float, float, float, flo
 
 
 def _extract_top_quad(wpts: list[tuple[float, float, float]], tris: list[list[int]]) -> tuple[list[tuple[float, float, float]], tuple[float, float, float]]:
-    best_n: tuple[float, float, float] | None = None
-    best_area = 0.0
-    for a, b, c in tris:
-        cr = _cross(_sub(wpts[b], wpts[a]), _sub(wpts[c], wpts[a]))
-        area = math.sqrt(_dot(cr, cr))
-        if area > best_area and abs(cr[2]) >= 0.05 * area:
-            best_area = area
-            best_n = (cr[0] / area, cr[1] / area, cr[2] / area)
-    if best_n is None:
-        raise ValueError("PV frame geometry has no valid inclined or horizontal surface")
-    if best_n[2] < 0.0:
-        best_n = (-best_n[0], -best_n[1], -best_n[2])
-    dots = [_dot(p, best_n) for p in wpts]
-    max_d = max(dots)
-    top_pts: list[tuple[float, float, float]] = []
-    for p, d in zip(wpts, dots):
-        if d >= max_d - 0.01 and not any(math.dist(p, q) <= 1e-4 for q in top_pts):
-            top_pts.append(p)
-    if len(top_pts) < 4:
-        dedup: list[tuple[float, float, float]] = []
-        for p in wpts:
-            if not any(math.dist(p, q) <= 1e-4 for q in dedup):
-                dedup.append(p)
-        top_pts = dedup[:4]
-    if len(top_pts) < 4:
-        raise ValueError("PV frame geometry requires at least 4 distinct vertices")
-    center = tuple(sum(p[ax] for p in top_pts) / len(top_pts) for ax in range(3))
-    ref = (1.0, 0.0, 0.0) if abs(best_n[0]) < 0.9 else (0.0, 1.0, 0.0)
-    u_ax = _norm(_cross(best_n, ref))
-    assert u_ax is not None
-    v_ax = _cross(best_n, u_ax)
-    ordered = sorted(top_pts, key=lambda p: math.atan2(_dot(_sub(p, center), v_ax), _dot(_sub(p, center), u_ax)))
-    if len(ordered) > 4:
-        ordered = [ordered[0], ordered[len(ordered) // 4], ordered[len(ordered) // 2], ordered[(3 * len(ordered)) // 4]]
-    return ordered, best_n
+    from pvsyst_auto.scene._scene_geom_rust import extract_pvc_top_quads_batch
+
+    ident = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    return extract_pvc_top_quads_batch([(wpts, [(t[0], t[1], t[2]) for t in tris], ident)])[0]
 
 
 def _fixed_table_from_pvc(
     name: str, wpts: list[tuple[float, float, float]], tris: list[list[int]], params: dict[str, Any],
     m: list[list[float]] | None = None, *, is_south: bool = False,
+    precomputed_top: tuple[list[tuple[float, float, float]], tuple[float, float, float]] | None = None,
 ) -> dict[str, Any]:
-    quad, n = _extract_top_quad(wpts, tris)
+    quad, n = precomputed_top if precomputed_top is not None else _extract_top_quad(wpts, tris)
     slope_dir = (n[0], n[1], n[2]) if math.hypot(n[0], n[1]) > 1e-6 else (0.0, 1.0, 0.0)
 
     def _pair_pose(pair: tuple[tuple[tuple[float, float, float], tuple[float, float, float]], tuple[tuple[float, float, float], tuple[float, float, float]]], flip: bool = False):
@@ -385,8 +355,9 @@ def _fixed_table_from_pvc(
 def _tracker_table_from_pvc(
     name: str, wpts: list[tuple[float, float, float]], tris: list[list[int]], params: dict[str, Any],
     m: list[list[float]], *, is_south: bool = False,
+    precomputed_top: tuple[list[tuple[float, float, float]], tuple[float, float, float]] | None = None,
 ) -> dict[str, Any]:
-    quad, _ = _extract_top_quad(wpts, tris)
+    quad, _ = precomputed_top if precomputed_top is not None else _extract_top_quad(wpts, tris)
     av_raw = params.get("axis_vertices") or []
     if len(av_raw) >= 2:
         a1, a2 = _mat_apply(m, av_raw[0]), _mat_apply(m, av_raw[1])
@@ -456,6 +427,7 @@ def parse_pvc_141(
         raise ValueError("Missing library_visual_scenes/visual_scene in .pvc file")
 
     fixed_tables, tracker_tables, obstacles, terrain_pts, used_names = [], [], [], [], set()
+    pending_frames: list[tuple[str, str, dict[str, Any], list[list[float]]]] = []
     instance_count = [0]
 
     def _walk(node: ET.Element, parent_m: list[list[float]], depth: int = 0) -> None:
@@ -490,20 +462,18 @@ def parse_pvc_141(
                 instance_count[0] += 1
                 if instance_count[0] > MAX_PVC_INSTANCES:
                     raise ValueError(f".pvc instance count exceeds ceiling ({MAX_PVC_INSTANCES})")
-                if len(fixed_tables) + len(tracker_tables) >= MAX_CAD_TABLES:
+                if len(pending_frames) >= MAX_CAD_TABLES:
                     raise ValueError(f".pvc table count exceeds ceiling ({MAX_CAD_TABLES})")
                 bound_names = [materials.get((im.get("target") or "").lstrip("#"), im.get("symbol", "")) for im in ch.findall(".//c:instance_material", ns)]
                 label_all = " ".join([gid, geom["name"], node_label, *bound_names, *geom["material_symbols"]])
                 is_terrain = geom["kind"] not in ("fixed", "tracker") and bool(_TERRAIN_RE.search(label_all))
                 if is_terrain and len(terrain_pts) + len(geom["points"]) > MAX_PVC_TERRAIN_POINTS:
                     raise ValueError(f".pvc terrain point count exceeds ceiling ({MAX_PVC_TERRAIN_POINTS})")
-                wpts = [_mat_apply(m, p) for p in geom["points"]]
                 base_name = f"{node_label}_{gid}" if len(node_label) < 60 else gid
-                if geom["kind"] == "fixed":
-                    fixed_tables.append(_fixed_table_from_pvc(base_name, wpts, geom["triangles"], geom["params"], m, is_south=is_south))
-                elif geom["kind"] == "tracker":
-                    tracker_tables.append(_tracker_table_from_pvc(base_name, wpts, geom["triangles"], geom["params"], m, is_south=is_south))
+                if geom["kind"] in ("fixed", "tracker"):
+                    pending_frames.append((geom["kind"], base_name, geom, m))
                 else:
+                    wpts = [_mat_apply(m, p) for p in geom["points"]]
                     if is_terrain:
                         terrain_pts.extend(wpts)
                     elif geom["triangles"] and len(obstacles) < MAX_OBSTACLES:
@@ -532,6 +502,27 @@ def parse_pvc_141(
     init_m = _mat_flip_xy() if flip_180 else _mat_identity()
     for top_node in vis_scene.findall("c:node", ns):
         _walk(top_node, init_m, 0)
+
+    if pending_frames:
+        from pvsyst_auto.scene._scene_geom_rust import extract_pvc_instances_top_quads
+
+        geom_map: dict[int, int] = {}
+        geom_templates: list[tuple[list[tuple[float, float, float]], list[tuple[int, int, int]]]] = []
+        inst_list: list[tuple[int, list[float]]] = []
+        for _, _, g, mat in pending_frames:
+            gid_key = id(g)
+            gi = geom_map.get(gid_key)
+            if gi is None:
+                gi = len(geom_templates)
+                geom_map[gid_key] = gi
+                geom_templates.append((g["points"], [(t[0], t[1], t[2]) for t in g["triangles"]]))
+            inst_list.append((gi, [v for row in mat for v in row]))
+        top_quads = extract_pvc_instances_top_quads(geom_templates, inst_list)
+        for (fkind, base_name, geom, mat), top_qn in zip(pending_frames, top_quads):
+            if fkind == "fixed":
+                fixed_tables.append(_fixed_table_from_pvc(base_name, [], [], geom["params"], mat, is_south=is_south, precomputed_top=top_qn))
+            else:
+                tracker_tables.append(_tracker_table_from_pvc(base_name, [], [], geom["params"], mat, is_south=is_south, precomputed_top=top_qn))
 
     scene_kind = "mixed" if (fixed_tables and tracker_tables) else ("fixed" if fixed_tables else ("tracker" if tracker_tables else None))
     if scene_kind is None:

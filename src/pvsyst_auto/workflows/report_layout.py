@@ -291,21 +291,9 @@ def _rotate_local_to_world(ox: float, oy: float, du: float, dv: float, azim_deg:
 
 
 def _convex_hull_2d(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
-    unique = sorted(set((round(x, 6), round(y, 6)) for x, y in pts))
-    if len(unique) <= 2:
-        return unique
-    cross = lambda o, a, b: (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
-    lower: list[tuple[float, float]] = []
-    for p in unique:
-        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
-            lower.pop()
-        lower.append(p)
-    upper: list[tuple[float, float]] = []
-    for p in reversed(unique):
-        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
-            upper.pop()
-        upper.append(p)
-    return lower[:-1] + upper[:-1]
+    from pvsyst_auto.scene._scene_geom_rust import convex_hull_2d_fast
+
+    return convex_hull_2d_fast(pts)
 
 
 def _as_pt2(pt: Any, label: str) -> tuple[float, float]:
@@ -416,6 +404,58 @@ def _table_corners_3d(tbl: Any, idx: int = 0) -> list[tuple[float, float, float]
     dz0, dz1 = (-0.5 * rise_z, 0.5 * rise_z) if type_orig == 7 else (0.0, rise_z)
     local = [(u0, v0, dz0), (u1, v0, dz0), (u1, v1, dz1), (u0, v1, dz1)]
     return [_place(du, dv, dz) for du, dv, dz in local]
+
+
+def _batch_all_table_corners_3d(tables: list[Any]) -> list[list[tuple[float, float, float]]]:
+    if not tables:
+        return []
+    out: list[list[tuple[float, float, float]] | None] = [None] * len(tables)
+    batch_idx: list[int] = []
+    batch_specs: list[tuple[int, float, float, float, float, float, float, float, float, int, float, bool]] = []
+    for i, tbl in enumerate(tables):
+        if not isinstance(tbl, dict) or tbl.get("footprint") is not None or tbl.get("polygon") is not None:
+            out[i] = _table_corners_3d(tbl, i)
+            continue
+        pfx = f"layout_preview.tables[{i}]"
+        orig_raw = tbl.get("origin_m")
+        if orig_raw is not None:
+            if not isinstance(orig_raw, (list, tuple)) or len(orig_raw) < 2:
+                raise ValueError(f"{pfx}.origin_m must be [x, y] or [x, y, z]")
+            ox, oy = _finite(orig_raw[0], f"{pfx}.origin_m[0]"), _finite(orig_raw[1], f"{pfx}.origin_m[1]")
+            oz = _finite(orig_raw[2], f"{pfx}.origin_m[2]") if len(orig_raw) >= 3 else 0.0
+        else:
+            ox = oy = oz = 0.0
+        long_s = _finite(tbl.get("long_shed_m", 4.0) if tbl.get("long_shed_m") is not None else 4.0, f"{pfx}.long_shed_m", positive=True)
+        larg_s = _finite(tbl.get("larg_shed_m", 2.0) if tbl.get("larg_shed_m") is not None else 2.0, f"{pfx}.larg_shed_m", positive=True)
+        kind = tbl.get("kind") or ("tracker" if "axis_azimuth_deg" in tbl else "fixed")
+        if kind == "tracker":
+            az = _finite(tbl.get("axis_azimuth_deg", tbl.get("azimuth_deg", 0.0)), f"{pfx}.axis_azimuth_deg")
+            at = _finite(tbl.get("axis_tilt_deg", 0.0), f"{pfx}.axis_tilt_deg")
+            torig = tbl.get("type_origine", 7)
+            if type(torig) is not int:
+                raise ValueError(f"{pfx}.type_origine must be an integer")
+            batch_specs.append((1, ox, oy, oz, long_s, larg_s, at, az, 0.0, torig, 0.0, False))
+        elif kind == "dome":
+            tlt = _finite(tbl.get("tilt_deg", 20.0), f"{pfx}.tilt_deg")
+            az = _finite(tbl.get("azimuth_deg", 0.0), f"{pfx}.azimuth_deg")
+            slp = _finite(tbl.get("base_slope_deg", 0.0), f"{pfx}.base_slope_deg")
+            tsp = _finite(tbl.get("top_spacing_m", 0.2), f"{pfx}.top_spacing_m", minimum=0.0)
+            batch_specs.append((2, ox, oy, oz, long_s, larg_s, tlt, az, slp, 2, tsp, tbl.get("dome_face") == "back"))
+        else:
+            tlt = _finite(tbl.get("tilt_deg", 20.0), f"{pfx}.tilt_deg")
+            az = _finite(tbl.get("azimuth_deg", 0.0), f"{pfx}.azimuth_deg")
+            slp = _finite(tbl.get("base_slope_deg", 0.0), f"{pfx}.base_slope_deg")
+            torig = tbl.get("type_origine", 2)
+            if type(torig) is not int:
+                raise ValueError(f"{pfx}.type_origine must be an integer")
+            batch_specs.append((0, ox, oy, oz, long_s, larg_s, tlt, az, slp, torig, 0.0, False))
+        batch_idx.append(i)
+    if batch_specs:
+        from pvsyst_auto.scene._scene_geom_rust import batch_table_corners_3d
+
+        for idx, quad in zip(batch_idx, batch_table_corners_3d(batch_specs)):
+            out[idx] = quad
+    return [q for q in out if q is not None]
 
 
 def _normalize_zones(raw_zones: Any) -> list[dict[str, Any]]:
@@ -646,7 +686,7 @@ def build_layout_figures(
 
     has_2d_content = bool(len(site_poly) >= 3 or exclusions or tables or obstacles)
     has_terrain = bool((terrain_mesh and terrain_mesh.get("vertices")) or len(terrain_pts) >= 3)
-    all_table_corners = [_table_corners_3d(tbl, i) for i, tbl in enumerate(tables)]
+    all_table_corners = _batch_all_table_corners_3d(tables)
     z_vals = [c[2] for corners in all_table_corners for c in corners]
     has_z_relief = len(z_vals) >= 2 and (max(z_vals) - min(z_vals) > 1e-3)
     has_3d_site = any(isinstance(p, (list, tuple)) and len(p) >= 3 for p in site_poly)

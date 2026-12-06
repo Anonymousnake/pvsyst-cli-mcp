@@ -404,10 +404,16 @@ def export_pv_layout_dxf(
             writer.add_point("PV_TERRAIN_CONTOURS", float(pt[0]), float(pt[1]), float(pt[2]))
             counts["terrain_points"] += 1
 
-    for tbl in tables or []:
-        g = normalize_table_geom(tbl)
-        if g is not None:
-            corners = _table_3d_corners(g)
+    norm_tables = [g for tbl in (tables or []) if (g := normalize_table_geom(tbl)) is not None]
+    if norm_tables:
+        from pvsyst_auto.scene._scene_geom_rust import batch_table_corners_3d
+
+        specs = [
+            (3, g["x"], g["y"], g["z"], g["width_m"], g["length_m"], g["tilt_deg"], g["azimuth_deg"], 0.0, 0, 0.0, False)
+            for g in norm_tables
+        ]
+        all_corners = batch_table_corners_3d(specs)
+        for g, corners in zip(norm_tables, all_corners):
             writer.add_3dface("PV_TABLES", corners)
             writer.add_lwpolyline("PV_TABLES", [(c[0], c[1]) for c in corners], closed=True, elevation=g["z"])
             counts["tables"] += 1

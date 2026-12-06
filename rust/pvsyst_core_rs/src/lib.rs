@@ -15,6 +15,7 @@ mod parser;
 mod physics_lm;
 mod powerflow_civil;
 mod roof_pack;
+mod scene_geom;
 mod scene_prep;
 mod shading_table;
 mod sizing_excel;
@@ -89,6 +90,12 @@ fn _core_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(grid_hydro::simulate_mv_loadflow_and_sc_rs, m)?)?;
     m.add_function(wrap_pyfunction!(grid_hydro::analyze_dem_hydrology_rs, m)?)?;
     m.add_function(wrap_pyfunction!(pareto_opt::optimize_predesign_pareto_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(scene_geom::triangulate_polygon_2d_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(scene_geom::batch_rect_overlaps_polygons_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(scene_geom::check_polygons_self_intersecting_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(scene_geom::batch_table_corners_3d_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(scene_geom::convex_hull_2d_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(scene_geom::extract_pvc_top_quads_rs, m)?)?;
     m.add_class::<terrain::TerrainGridIndex>()?;
     Ok(())
 }

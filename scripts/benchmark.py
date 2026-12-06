@@ -1150,6 +1150,40 @@ def _bench_v037_pareto() -> dict[str, Any]:
     }
 
 
+def _bench_v038_scene_geom() -> dict[str, Any]:
+    from pvsyst_auto.scene._scene_geom_rust import (
+        batch_rect_overlaps_polygons,
+        batch_table_corners_3d,
+        extract_pvc_top_quads_batch,
+    )
+
+    excls = [
+        [(10.0 + i * 18.0, 10.0 + (i % 5) * 25.0), (22.0 + i * 18.0, 10.0 + (i % 5) * 25.0),
+         (20.0 + i * 18.0, 22.0 + (i % 5) * 25.0), (11.0 + i * 18.0, 19.0 + (i % 5) * 25.0)]
+        for i in range(40)
+    ]
+    rects = [(i * 1.5, i * 1.5 + 4.0, (i % 80) * 2.0, (i % 80) * 2.0 + 2.0) for i in range(5000)]
+    specs = [(i % 4, float(i % 100) * 8.0, float(i // 100) * 6.0, 2.0, 12.0, 4.0, 22.0, 10.0, 2.0, 2, 0.2, bool(i % 2)) for i in range(5000)]
+    box_pts = [(-5.0, -2.0, 0.0), (5.0, -2.0, 0.0), (5.0, 2.0, 1.4), (-5.0, 2.0, 1.4),
+               (-5.0, -2.0, -0.1), (5.0, -2.0, -0.1), (5.0, 2.0, 1.3), (-5.0, 2.0, 1.3)]
+    box_tris = [(0, 1, 2), (0, 2, 3), (4, 6, 5), (4, 7, 6)]
+    mat = [0.95, -0.31, 0.0, 120.0, 0.31, 0.95, 0.0, 250.0, 0.0, 0.0, 1.0, 15.0, 0.0, 0.0, 0.0, 1.0]
+    meshes = [(box_pts, box_tris, mat) for _ in range(2000)]
+    t0 = time.perf_counter()
+    ov = batch_rect_overlaps_polygons(rects, excls)
+    t1 = time.perf_counter()
+    _ = batch_table_corners_3d(specs)
+    t2 = time.perf_counter()
+    _ = extract_pvc_top_quads_batch(meshes)
+    t3 = time.perf_counter()
+    return {
+        "rect_overlap_5000x40_ms": round((t1 - t0) * 1000.0, 2),
+        "table_corners_5000_ms": round((t2 - t1) * 1000.0, 2),
+        "pvc_top_quads_2000_ms": round((t3 - t2) * 1000.0, 2),
+        "rect_overlap_hits": sum(1 for x in ov if x),
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run pvsyst-cli-mcp performance benchmarks.")
     parser.add_argument("--json", type=Path, default=None, help="Save benchmark metrics to JSON file.")
@@ -1190,6 +1224,7 @@ def main() -> int:
             "geom_clash_audit": _bench_v035_geom_clash(),
             "mv_loadflow_hydrology": _bench_v036_grid_hydro(),
             "pareto_predesign_opt": _bench_v037_pareto(),
+            "scene_geom_cad": _bench_v038_scene_geom(),
         }
 
     _print_report(results, baseline)

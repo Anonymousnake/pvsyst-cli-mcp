@@ -52,35 +52,9 @@ def _point_in_tri_2d(p: tuple[float, float], a: tuple[float, float], b: tuple[fl
 def triangulate_polygon_2d(poly: list[tuple[float, float]]) -> list[tuple[int, int, int]]:
     """Ear-clipping triangulation of a simple 2D polygon returning CCW triangle index triples."""
     pts = ensure_ccw(poly)
-    n = len(pts)
-    if n < 3:
-        raise ValueError("Roof polygon needs at least 3 distinct vertices")
-    if n == 3:
-        return [(0, 1, 2)]
+    from pvsyst_auto.scene._scene_geom_rust import triangulate_polygon_2d_fast
 
-    rem = list(range(n))
-    tris: list[tuple[int, int, int]] = []
-    guard = n * n * 2
-    idx = 0
-    while len(rem) > 3 and guard > 0:
-        guard -= 1
-        m = len(rem)
-        i_prev, i_cur, i_next = rem[(idx - 1) % m], rem[idx % m], rem[(idx + 1) % m]
-        a, b, c = pts[i_prev], pts[i_cur], pts[i_next]
-        cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
-        if cross > 1e-9 and not any(
-            k not in (i_prev, i_cur, i_next) and _point_in_tri_2d(pts[k], a, b, c) for k in rem
-        ):
-            tris.append((i_prev, i_cur, i_next))
-            rem.pop(idx % m)
-            idx = idx % len(rem)
-            continue
-        idx = (idx + 1) % m
-    if len(rem) == 3:
-        tris.append((rem[0], rem[1], rem[2]))
-    if len(tris) < n - 2:
-        raise ValueError("Could not triangulate roof polygon; check for self-intersection or duplicate edges")
-    return tris
+    return triangulate_polygon_2d_fast(pts)
 
 
 def planar_roof_surface_mesh(

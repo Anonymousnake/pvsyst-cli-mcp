@@ -151,7 +151,7 @@ def rect_overlaps_any_polygon(
     return any(rect_overlaps_polygon(u0, u1, v0, v1, poly, tol=tol) for poly in polys)
 
 
-def is_self_intersecting_polygon(pts: list[tuple[float, float]]) -> bool:
+def _is_self_intersecting_polygon_py(pts: list[tuple[float, float]]) -> bool:
     """Return True if a closed polygon has zero-length/fold-back edges or self-intersecting non-adjacent edges."""
     n = len(pts)
     if n < 3:
@@ -178,6 +178,25 @@ def is_self_intersecting_polygon(pts: list[tuple[float, float]]) -> bool:
             if segments_intersect(ax, ay, bx, by, cx, cy, dx, dy):
                 return True
     return False
+
+
+def is_self_intersecting_polygon(pts: list[tuple[float, float]]) -> bool:
+    """Return True if a closed polygon has zero-length/fold-back edges or self-intersecting non-adjacent edges."""
+    from pvsyst_auto.scene._scene_geom_rust import check_polygons_self_intersecting
+
+    return check_polygons_self_intersecting([pts])[0]
+
+
+def batch_rect_overlaps_any_polygon(
+    rects: list[tuple[float, float, float, float]],
+    polys: list[list[tuple[float, float]]],
+    *,
+    tol: float = 1e-7,
+) -> list[bool]:
+    """Batch-test rectangles against exclusion polygons using Rust ``rayon`` when enabled."""
+    from pvsyst_auto.scene._scene_geom_rust import batch_rect_overlaps_polygons
+
+    return batch_rect_overlaps_polygons(rects, polys, tol=tol)
 
 
 def round_closed_polygon(pts: list[tuple[float, float]], decimals: int = 4) -> list[list[float]]:
@@ -216,9 +235,14 @@ def validate_exclusion_zones(exclusion_zones: Any) -> list[list[tuple[float, flo
             pts.pop()
         if len(pts) < 3 or polygon_area(pts) <= 1e-3:
             raise ValueError(f"exclusion_zones[{z_idx}] must enclose a positive non-degenerate area")
-        if is_self_intersecting_polygon(pts):
-            raise ValueError(f"exclusion_zones[{z_idx}] must be a simple (non-self-intersecting) polygon")
         out.append(pts)
+    if out:
+        from pvsyst_auto.scene._scene_geom_rust import check_polygons_self_intersecting
+
+        flags = check_polygons_self_intersecting(out)
+        for z_idx, is_bad in enumerate(flags):
+            if is_bad:
+                raise ValueError(f"exclusion_zones[{z_idx}] must be a simple (non-self-intersecting) polygon")
     return out
 
 
