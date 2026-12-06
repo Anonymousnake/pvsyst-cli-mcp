@@ -1122,6 +1122,34 @@ def _bench_v036_grid_hydro() -> dict[str, Any]:
     }
 
 
+def _bench_v037_pareto() -> dict[str, Any]:
+    from pvsyst_auto.workflows._bvh_surrogate import generate_clear_sky_meteo
+    from pvsyst_auto.workflows._pareto_opt import optimize_predesign_pareto
+
+    ghi, dhi, tamb = generate_clear_sky_meteo(35.0, n_hours=8760)
+    tariff = [0.18 if 17 <= (h % 24) <= 21 else (0.04 if 10 <= (h % 24) <= 14 else 0.09) for h in range(8760)]
+    wind = [17.0 if (h % 400 == 12) else 3.5 for h in range(8760)]
+    cands = []
+    for arch, cpx, opx in (("fixed_sheds", 500.0, 9.0), ("single_axis_tracker", 560.0, 12.0), ("east_west_dome", 470.0, 8.5)):
+        for tilt in (10.0, 18.0, 25.0, 32.0):
+            for gcr in (0.30, 0.38, 0.46, 0.55):
+                for dc_ac in (1.10, 1.25, 1.40):
+                    for bh, bpr in ((0.0, 0.0), (2.0, 0.25), (4.0, 0.35)):
+                        cands.append({"architecture": arch, "tilt_deg": tilt, "gcr": min(0.85, gcr + (0.25 if arch == "east_west_dome" else 0.0)), "dc_ac_ratio": dc_ac, "bess_hours": bh, "bess_power_ratio": bpr, "capex_per_kw_dc": cpx, "opex_per_kw_yr": opx})
+    t0 = time.perf_counter()
+    res = optimize_predesign_pareto(
+        candidates=cands, latitude_deg=35.0, usable_site_area_m2=100000.0,
+        ghi=ghi, dhi=dhi, tamb=tamb, wind_vel=wind, tariff_hourly=tariff, grid_export_limit_kw=8000.0,
+    )
+    t1 = time.perf_counter()
+    return {
+        "pareto_432_cands_8760h_ms": round((t1 - t0) * 1000.0, 2),
+        "pareto_backend": res["backend"],
+        "pareto_front_count": res["pareto_front_count"],
+        "pareto_best_lcoe": res["champions"]["min_lcoe"]["lcoe"],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run pvsyst-cli-mcp performance benchmarks.")
     parser.add_argument("--json", type=Path, default=None, help="Save benchmark metrics to JSON file.")
@@ -1161,6 +1189,7 @@ def main() -> int:
             "tmy_wind_stow_snow": _bench_v034_tmy_stow(),
             "geom_clash_audit": _bench_v035_geom_clash(),
             "mv_loadflow_hydrology": _bench_v036_grid_hydro(),
+            "pareto_predesign_opt": _bench_v037_pareto(),
         }
 
     _print_report(results, baseline)

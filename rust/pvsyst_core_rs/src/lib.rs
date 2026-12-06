@@ -10,6 +10,7 @@ mod grid_hydro;
 mod layout3d;
 mod multi_bess;
 mod mv_grading;
+mod pareto_opt;
 mod parser;
 mod physics_lm;
 mod powerflow_civil;
@@ -87,6 +88,7 @@ fn _core_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(geom_clash::audit_site_layout_clashes_rs, m)?)?;
     m.add_function(wrap_pyfunction!(grid_hydro::simulate_mv_loadflow_and_sc_rs, m)?)?;
     m.add_function(wrap_pyfunction!(grid_hydro::analyze_dem_hydrology_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(pareto_opt::optimize_predesign_pareto_rs, m)?)?;
     m.add_class::<terrain::TerrainGridIndex>()?;
     Ok(())
 }
