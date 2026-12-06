@@ -5,6 +5,7 @@ mod bifacial_mismatch;
 mod bvh_shadow;
 mod csv_parser;
 mod economics;
+mod geom_clash;
 mod layout3d;
 mod multi_bess;
 mod mv_grading;
@@ -80,6 +81,9 @@ fn _core_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(shading_table::evaluate_8760_from_shading_table_rs, m)?)?;
     m.add_function(wrap_pyfunction!(tmy_stow::synthesize_tmy_multiyear_rs, m)?)?;
     m.add_function(wrap_pyfunction!(tmy_stow::simulate_wind_stow_and_snow_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(geom_clash::offset_polygon_2d_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(geom_clash::clip_polygon_2d_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(geom_clash::audit_site_layout_clashes_rs, m)?)?;
     m.add_class::<terrain::TerrainGridIndex>()?;
     Ok(())
 }

@@ -1056,6 +1056,38 @@ def _bench_v034_tmy_stow() -> dict[str, Any]:
     }
 
 
+def _bench_v035_geom_clash() -> dict[str, Any]:
+    from pvsyst_auto.scene._geom_clash import audit_site_layout_clashes, clip_polygon_2d, offset_polygon_2d
+
+    site = [[0.0, 0.0], [1000.0, 0.0], [1000.0, 600.0], [600.0, 600.0], [600.0, 900.0], [0.0, 900.0]]
+    excls = [[[120.0 + k * 90.0, 140.0 + (k % 3) * 160.0], [160.0 + k * 90.0, 140.0 + (k % 3) * 160.0],
+              [160.0 + k * 90.0, 180.0 + (k % 3) * 160.0], [120.0 + k * 90.0, 180.0 + (k % 3) * 160.0]] for k in range(8)]
+    roads = [((0.0, 300.0), (1000.0, 300.0), 3.0), ((300.0, 0.0), (300.0, 900.0), 3.0)]
+    pads = [((150.0 + (i % 4) * 200.0, 100.0 + (i // 4) * 200.0), 3.5, 2.5) for i in range(12)]
+    quads = [
+        (((i % 60) * 15.0 + 10.0, (i // 60) * 12.0 + 10.0), ((i % 60) * 15.0 + 22.0, (i // 60) * 12.0 + 10.0),
+         ((i % 60) * 15.0 + 22.0, (i // 60) * 12.0 + 14.2), ((i % 60) * 15.0 + 10.0, (i // 60) * 12.0 + 14.2), i)
+        for i in range(3000)
+    ]
+    t0 = time.perf_counter()
+    for _ in range(50):
+        offset_polygon_2d(site, -5.0)
+        clip_polygon_2d(site, excls[0], mode="difference")
+    t1 = time.perf_counter()
+    aud = audit_site_layout_clashes(
+        table_quads=quads, site_polygon=site, boundary_setback_m=5.0,
+        exclusion_polygons=excls, exclusion_clearance_m=1.0,
+        road_segments=roads, road_clearance_m=1.0, pad_boxes=pads, pad_clearance_m=1.5, min_table_gap_m=0.3,
+    )
+    t2 = time.perf_counter()
+    return {
+        "geom_offset_clip_50x_ms": round((t1 - t0) * 1000.0, 2),
+        "ga_clash_audit_3000t_ms": round((t2 - t1) * 1000.0, 2),
+        "ga_clash_backend": aud["backend"],
+        "ga_total_clashes": aud["total_clashes"],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run pvsyst-cli-mcp performance benchmarks.")
     parser.add_argument("--json", type=Path, default=None, help="Save benchmark metrics to JSON file.")
@@ -1093,6 +1125,7 @@ def main() -> int:
             "cable_tco_civil": _bench_v032_tco_civil(),
             "shading_factor_table": _bench_v033_shading_table(),
             "tmy_wind_stow_snow": _bench_v034_tmy_stow(),
+            "geom_clash_audit": _bench_v035_geom_clash(),
         }
 
     _print_report(results, baseline)
