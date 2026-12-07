@@ -572,7 +572,7 @@ def diagnose_simulation_csv(
             add("NIGHTTIME_EXPORT", "high", "pr_integrity", "E_Grid(night)", night_kwh, cfg["night_export_max_kwh"], "kWh",
                 f"Positive grid export ({night_kwh:.2f} kWh across {night_export_count} samples) occurred at zero irradiance.",
                 "Weather file timezone/timestamp misalignment or unlogged battery/generator discharge.",
-                ["Run pvsyst_review_weather to verify MET timezone/LegalTime alignment."],
+                ["Verify MET timezone/LegalTime alignment and re-acquire weather via pvsyst_acquire_weather(prepare=True) if shifted."],
                 affected_samples=night_export_count, sample_timestamps=night_export_stamps)
 
     # --- 2. Inverter Limit Losses ---
@@ -710,7 +710,7 @@ def diagnose_simulation_csv(
             add("LOAD_NOT_ENABLED", "high", "storage_balance", "root_flags_bit19", 0.0, 1.0, "flag",
                 f"Variant embeds PVObject_UserNeeds=pvLoad, but root pvVCalcul.Flags ({load_ctx.get('root_flags')}) has bit 19 ($00080000) clear and no load energy was consumed.",
                 "PVsystCLI ignores PVObject_UserNeeds=pvLoad unless root pvVCalcul.Flags sets bit 19 ($00080000).",
-                ["Rebind the hourly load via pvsyst_create_native_load_variant (sets bit 19 $00080000) and re-run."])
+                ["Ensure root pvVCalcul.Flags sets bit 19 ($00080000) when binding hourly load (e.g. bind a load manifest on a clean PV-only variant via pvsyst_create_grid_storage_system, or re-create the variant)."])
 
     if "E_Miss" not in idx:
         record_coverage("UNMET_LOAD_HIGH", False, ["E_Miss"], reason="missing_column")
@@ -774,7 +774,7 @@ def diagnose_simulation_csv(
         )
         add("HIGH_IRRADIANCE_ZERO_OUTPUT", sev, "time_series", "zero_output_hours", zero_out_hours, cfg["zero_output_max_hours"], "hours",
             f"{zero_out_hours:.1f} hours had GlobInc >= {cfg['zero_output_irrad_min_w_m2']:g} W/m2 with zero output.", hint,
-            ["Inspect sample_timestamps via pvsyst_read_rows alongside IL_Vmax, IL_Vmin, and SystemUnavail."],
+            ["Inspect sample_timestamps in the result CSV alongside IL_Vmax, IL_Vmin, and SystemUnavail."],
             affected_samples=zero_out_count, sample_timestamps=zero_out_stamps)
 
     phase_out_col = "EArray" if "EArray" in idx else ("E_Grid" if "E_Grid" in idx else None)
@@ -795,7 +795,7 @@ def diagnose_simulation_csv(
             add("IRRADIANCE_OUTPUT_PHASE_MISMATCH", "high", "time_series", "solar_centroid_lag", lag, cfg["phase_lag_max_hours"], "hours",
                 f"Output solar centroid ({power_center:.2f}h) differs from GlobInc centroid ({irrad_center:.2f}h) by {lag:.2f} hours.",
                 "Possible extreme asymmetric shading, tracker stall, or weather/load timestamp shift.",
-                ["Inspect hourly profile with pvsyst_read_rows and run pvsyst_review_weather."])
+                ["Inspect the hourly profile in the result CSV and verify MET timezone/LegalTime alignment."])
 
     counts_by_sev = {"critical": 0, "high": 0, "medium": 0, "info": 0}
     max_sev = "none"

@@ -484,65 +484,20 @@ class SourceDeclarationRequest(_StrictModel):
     source_value_text: StrictStr
     source_unit_text: StrictStr
     page: StrictInt | None = None
-class SourcedDesignGoals(_StrictModel):
-    """Explicit engineering goals only; no envelope, coefficient or limit is injected here."""
-    target_dc_kw: StrictNum | None = None
-    max_dc_ac_ratio: StrictNum | None = None
-    capacity_tolerance_pct: StrictNum | None = None
-    voltage_standard: Literal["IEC", "UL"] | None = None
-    design_basis_extra: StrictStr | None = None
-class SourcedHouseTaskRequest(_StrictModel):
-    """Cited source inputs plus house geometry, layout, and optional prepare_mode."""
-    design: SingleDesignRequest
-    new_project: StrictStr
-    variant_name: StrictStr
-    house: MeshHouseSpec
-    layout: NamedPVTablesLayout | PlacedPVTableLayout
-    obstacles: Annotated[list[ObstacleSpec], Field(min_length=1, max_length=64)] | None = None
-    string_layout: StringLayoutBinding | None = None
-    sources: dict[str, SourceTextRequest] = Field(default_factory=dict)
-    declarations: list[SourceDeclarationRequest] = Field(default_factory=list)
-    goals: SourcedDesignGoals | None = None
-    module_geometry: ModuleGeometry | None = None
-    report_pdf: StrictBool | None = None
-    shading_mode: Literal["linear", "module_layout"] | None = None
-    scene_import_method: Literal["native"] | None = None
-    allow_window_creation: StrictBool | None = None
-    prepare_mode: Literal["preserve_source_hardware"] | None = None
-    source_project: StrictStr | None = None
-    source_variant: StrictStr | None = None
-
-    @model_validator(mode="after")
-    def _validate_preserve_source_hardware(self):
-        """Ensure preserve_source_hardware provides a source project/variant, and legacy calls do not."""
-        if self.prepare_mode != "preserve_source_hardware":
-            if self.source_project is not None or self.source_variant is not None:
-                raise ValueError("source_project/source_variant require prepare_mode='preserve_source_hardware'; a legacy request never silently ignores them")
-            return self
-        if not (self.source_project or "").strip() or not (self.source_variant or "").strip():
-            raise ValueError("preserve_source_hardware requires non-empty source_project and source_variant")
-        extra = set(self.design.model_fields_set) - {"year", "report_pages"}
-        if extra:
-            raise ValueError(f"preserve_source_hardware keeps the source hardware verbatim and accepts only design.year and design.report_pages; remove {sorted(extra)}")
-        if self.design.year is None:
-            raise ValueError("preserve_source_hardware requires an explicit design.year in 1969..2068")
-        if self.sources or self.declarations or self.goals is not None:
-            raise ValueError("preserve_source_hardware reuses the existing source; sources/declarations/goals are a source rewrite and are rejected before any native query or write")
-        return self
 _PROJECTS_MODELS = (
     "AgeingUpdates", "AuxiliaryUpdates",
-    "GeneratorUpdates", "GridLimitUpdates", "HorizonUpdates", "HouseSpec",
+    "GeneratorUpdates", "GridLimitUpdates", "HorizonUpdates",
     "IamUpdates", "InverterTemperatureUpdates", "NativeEconomicsUpdates",
-    "OrientationConvertParams", "P50P90Updates", "PVTableLayout",
+    "P50P90Updates",
     "PowerControlLimitUpdates", "PowerControlsUpdates", "PowerFactorUpdates",
-    "SeasonalUpdates", "ShedGeometryUpdates", "SoilingUpdates",
+    "SeasonalUpdates", "SoilingUpdates",
     "SpectralUpdates", "StringMismatchUpdates", "SystemUnavailabilityUpdates",
     "UnavailabilityPeriod",
 )
 _SIMULATION_MODELS = ("BatchSweepRequest",)
 _ENGINEERING_MODELS = (
-    "EngineeringBlock", "EngineeringChanges",
-    "EngineeringRevisionRequest", "EngineeringScenario",
+    "EngineeringChanges",
+    "EngineeringRevisionRequest",
     "FeasibilityStudyRequest",
 )
 _REPOWER_MODELS = (

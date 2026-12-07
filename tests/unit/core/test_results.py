@@ -157,7 +157,7 @@ class ResultComparisonTests(unittest.TestCase):
                     direct = summarize_results(path, ("E_Grid",))
                     item = direct["summary"]["E_Grid"]
                     self.assertEqual((item["complete"], direct["step_minutes"], item["energy_kwh"]), (complete, step, None))
-    def test_zero_row_iterators_raise_value_error_and_block_comparison(self):
+    def test_zero_row_iterators_raise_value_error(self):
         header_only = ("Project;Alpha.PRJ\nSimulation variant;Alpha.VC0\n"
             "Geographical Site;Site.SIT\nWeather data;Weather.MET\n" "date;E_Grid;GlobInc\n;kW;W/m2\n")
         self.a.write_text(header_only, encoding="utf-8")
@@ -165,22 +165,6 @@ class ResultComparisonTests(unittest.TestCase):
         with patch.object(results, "iter_result_csv", side_effect=lambda *_a, **_k: (_ for _ in ())), \
                 self.assertRaisesRegex(ValueError, "no simulation rows"):
             self.compare()
-        with patch.object(eng_comparison, "iter_result_csv", side_effect=lambda *_a, **_k: (_ for _ in ())), \
-                self.assertRaisesRegex(ValueError, "no simulation rows"):
-            eng_comparison._scan_result(self.a, {"E_Grid": "kW", "GlobInc": "W/m2"}, 2024)
-        (self.root / "Results").mkdir(exist_ok=True)
-        for name, proj in (("base0.csv", "Alpha"), ("cand0.csv", "Beta")):
-            (self.root / "Results" / name).write_text(header_only.replace("Alpha", proj), encoding="utf-8")
-        store = type("Store", (), {"lock": threading.RLock(), "workspace": self.root})()
-        handoff = {"status": "ready", "review_items": [], "saved": {"project": {"values": {}}, "system": {"SystemType": "Grid"},
-                             "sources": {"variant": {"site": {"name": "Site.SIT"}, "meteo": {"name": "Weather.MET"}}}}}
-        scenarios = [{"label": "baseline", "project": "Alpha.PRJ", "variant": "VC0", "csv_name": "base0.csv", "declared_changes": []},
-            {"label": "candidate", "project": "Beta.PRJ", "variant": "VC0", "csv_name": "cand0.csv", "declared_changes": ["system"]}]
-        with patch("pvsyst_auto.engineering.comparison.build_project_handoff", return_value=handoff):
-            blocked = eng_comparison.compare_engineering_scenarios(
-                store, objective="Header-only CSV guard", scenarios=scenarios, output_name="zero.json", dry_run=True)
-        self.assertEqual(blocked["status"], "blocked")
-        self.assertTrue(any("no simulation rows" in issue for issue in blocked["issues"]), blocked["issues"])
     def test_energy_and_irradiation_units_in_compare_and_annual_summary(self):
         for unit, expected in (("Wh", 3.0), ("kWh", 3000.0), ("Wh/m2", None), ("Wh/m\u00b2", None), ("kWh/m2", None), ("kWh/m\u00b2", None)):
             self.write(self.a, [100, 200, 300], unit=unit, times=["00:00", "00:01", "00:02"])

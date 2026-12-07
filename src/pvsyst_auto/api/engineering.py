@@ -43,9 +43,8 @@ from pvsyst_auto.api.schemas_repower import (
     RepowerEconomicsSpec,
     SubarraySizingOverride,
 )
+
 _LAZY_EXPORTS = {
-    "EngineeringBriefRequest": "pvsyst_auto.engineering.review",
-    "review_engineering_brief": "pvsyst_auto.engineering.review",
     "suggest_sizing": "pvsyst_auto.engineering.sizing",
 }
 
@@ -90,24 +89,6 @@ class EngineeringRevisionRequest(_StrictModel):
     compare_with_baseline: StrictBool = False
     baseline_csv_name: StrictStr | None = None
     economics: RepowerEconomicsSpec | None = None
-
-
-class EngineeringScenario(_StrictModel):
-    label: StrictStr
-    project: StrictStr
-    variant: StrictStr
-    csv_name: StrictStr
-    declared_changes: list[StrictStr]
-    run_manifest_name: StrictStr = ""
-    year: StrictInt | None = None
-    nominal_dc_power_kw: StrictNum | None = None
-    assumptions: list[StrictStr] | None = None
-
-
-class EngineeringBlock(_StrictModel):
-    id: Annotated[StrictStr, Field(min_length=1, max_length=100)]
-    source_subarray_id: Annotated[StrictInt, Field(ge=1, le=2147483647)]
-    count: Annotated[StrictInt, Field(ge=1, le=100)]
 
 
 class FeasibilityStudyRequest(_StrictModel):
@@ -220,35 +201,6 @@ def pvsyst_suggest_sizing(
 
 
 @categorized_tool()
-def pvsyst_prepare_block_project(
-    source_project: StrictStr,
-    source_variant: StrictStr,
-    new_project: StrictStr,
-    blocks: Annotated[list[EngineeringBlock], Field(min_length=1, max_length=100)],
-    dry_run: StrictBool = True,
-) -> dict:
-    """Assemble a new project by repeating fixed subarray blocks from a template project
-    by integer counts (1..100 total blocks covering every source subarray)."""
-    from pvsyst_auto.workflows.simulation import prepare_block_project
-
-    return prepare_block_project(
-        variant_store(),
-        source_project=source_project,
-        source_variant=source_variant,
-        new_project=new_project,
-        blocks=[block.model_dump() for block in blocks],
-        dry_run=dry_run,
-    )
-
-
-@categorized_tool()
-def pvsyst_review_engineering_brief(brief: EngineeringBriefRequest) -> dict:
-    """Check structured feasibility claims (module/inverter counts, strings, block schedules,
-    and required PAN/OND/weather filenames) for internal consistency and missing inputs."""
-    return resolve_lazy_attr(globals(), "review_engineering_brief", "pvsyst_auto.engineering.review")(brief)
-
-
-@categorized_tool()
 def pvsyst_project_handoff(
     project: StrictStr,
     variant: StrictStr,
@@ -273,26 +225,6 @@ def pvsyst_run_engineering_task(spec: EngineeringRevisionRequest, dry_run: Stric
     from pvsyst_auto.workflows.revision import run_engineering_task
 
     return run_engineering_task(cli(), variant_store(), **spec.model_dump(exclude_none=True), dry_run=dry_run)
-
-
-@categorized_tool()
-def pvsyst_compare_engineering_scenarios(
-    objective: StrictStr,
-    scenarios: list[EngineeringScenario],
-    output_name: StrictStr,
-    dry_run: StrictBool = True,
-) -> dict:
-    """Compare two or three completed simulation runs against a baseline scenario and write
-    JSON, CSV, and Markdown comparison reports under workspace/Results."""
-    from pvsyst_auto.engineering.comparison import compare_engineering_scenarios
-
-    return compare_engineering_scenarios(
-        variant_store(),
-        objective=objective,
-        scenarios=[scenario.model_dump(exclude_none=True) for scenario in scenarios],
-        output_name=output_name,
-        dry_run=dry_run,
-    )
 
 
 @categorized_tool()
@@ -430,7 +362,7 @@ def pvsyst_run_feasibility_study(
     dry_run: StrictBool = True,
     confirm: StrictBool = False,
 ) -> dict:
-    """Use for a one-shot end-to-end C&I PV or PV+BESS feasibility study chaining synthesis, simulation/reuse, diagnostics, TOU/BESS sizing, economics, and Plotly HTML report (use pvsyst_compare_design_options to select among PV mounting architectures).
+    """Use for a one-shot end-to-end C&I PV or PV+BESS feasibility study chaining synthesis, simulation/reuse, diagnostics, TOU/BESS sizing, economics, and Plotly HTML report.
     Defaults to dry_run=true; requires dry_run=false and confirm=true to write."""
     from pvsyst_auto.workflows.optimize import run_feasibility_study
 

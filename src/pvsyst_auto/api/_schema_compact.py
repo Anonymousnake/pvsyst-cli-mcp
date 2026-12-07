@@ -31,13 +31,9 @@ KEEP_ROOT_DEFS: frozenset[str] = frozenset({
     "SingleDesignRequest",
     "FeasibilityStudyRequest",
     "HouseTaskRequest",
-    "DesignCompareRequest",
-    "EngineeringTaskRequest",
-    "SourcedHouseTaskRequest",
-    "BlockProjectRequest",
-    "EngineeringBriefRequest",
-    "HouseSceneRequest",
-    "SourcedDesignRequest",
+    "DesignOptionsRequest",
+    "EngineeringRevisionRequest",
+    "BatchSweepRequest",
 })
 
 SCHEMA_BUNDLES: dict[str, tuple[str, ...]] = {
@@ -66,7 +62,6 @@ _SCHEMA_SOURCE_MODULES: tuple[str, ...] = (
     "pvsyst_auto.api.schemas_economics",
     "pvsyst_auto.api.schemas_repower",
     "pvsyst_auto.api.schemas_scene",
-    "pvsyst_auto.engineering.review",
     "pvsyst_auto.api.projects",
     "pvsyst_auto.api.weather",
     "pvsyst_auto.api.storage",

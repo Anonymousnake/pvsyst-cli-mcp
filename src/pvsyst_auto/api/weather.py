@@ -1,4 +1,4 @@
-"""Weather MCP operations: location geocoding, remote download, CSV prep, and SIT/MET creation."""
+"""Weather MCP operations: location geocoding, remote download, and CSV-to-SIT/MET prep."""
 from __future__ import annotations
 
 from typing import Literal
@@ -10,18 +10,13 @@ from pvsyst_auto.api.context import (
     categorized_tool,
     cli,
     resolve_lazy_attr,
-    workspace_path,
 )
-from mcp.server.mcpserver.exceptions import ToolError
 from pvsyst_auto.api.schemas import StrictNum
-from pvsyst_auto.native.cli import build_monthly_weather_csv
 
 _LAZY_EXPORTS = {
     "download_weather": "pvsyst_auto.weather.acquisition",
     "search_locations": "pvsyst_auto.weather.acquisition",
-    "inspect_weather_csv": "pvsyst_auto.weather.preparation",
     "prepare_weather": "pvsyst_auto.weather.preparation",
-    "review_weather": "pvsyst_auto.weather.review",
 }
 
 
@@ -29,24 +24,6 @@ def __getattr__(name: str):
     if mod_path := _LAZY_EXPORTS.get(name):
         return resolve_lazy_attr(globals(), name, mod_path)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-@categorized_tool()
-def pvsyst_inspect_weather_csv(
-    csv_name: str,
-    expected_year: StrictInt | None = None,
-    step_minutes: StrictInt | None = None,
-) -> dict:
-    """Validate a PVsyst standard hourly or sub-hourly (5/10/15/30/60 min) weather CSV in
-    workspace/Meteo (headers, explicit units, full-year calendar including leap day, and monthly summaries)."""
-    try:
-        return resolve_lazy_attr(globals(), "inspect_weather_csv", "pvsyst_auto.weather.preparation")(
-            workspace_path("Meteo", csv_name, ".csv"),
-            expected_year,
-            step_minutes=step_minutes,
-        )
-    except (ValueError, OSError) as exc:
-        raise ToolError(str(exc)) from None
 
 
 @categorized_tool()
@@ -102,7 +79,7 @@ def pvsyst_acquire_weather(
     met_name: StrictStr = "",
     dry_run: StrictBool = True,
 ) -> dict:
-    """Use to download remote ERA5/PVGIS/NASA weather (set prepare=true to emit SIT/MET in one step; use pvsyst_prepare_weather for pre-staged CSVs).
+    """Use to download remote ERA5/PVGIS/NASA weather (set prepare=true to emit SIT/MET in one step).
     Download a full-year hourly weather dataset from Open-Meteo ERA5, PVGIS v5.3 TMY, or
     NASA POWER aligned to local winter standard time, saving raw JSON, CSV, and manifest.
     By default, small twilight satellite inversion excess (0 < GHI < 30 W/m2 and DHI - GHI <= 15 W/m2)
@@ -153,90 +130,6 @@ def pvsyst_acquire_weather(
             if acquired["preparation"]["status"] != "prepared":
                 acquired.update(status=acquired["preparation"]["status"], stage="preparation")
     return acquired
-
-
-@categorized_tool()
-def pvsyst_review_weather(
-    csv_name: StrictStr,
-    native_csv_name: StrictStr,
-    year: StrictInt,
-    acquisition_manifest_name: StrictStr = "",
-    weather_manifest_name: StrictStr = "",
-) -> dict:
-    """Compare a prepared hourly weather CSV in Meteo against exported simulation hourly
-    values in Results and inspect the associated SIT/MET header metadata."""
-    return resolve_lazy_attr(globals(), "review_weather", "pvsyst_auto.weather.review")(
-        cli().workspace,
-        csv_name=csv_name,
-        native_csv_name=native_csv_name,
-        year=year,
-        acquisition_manifest_name=acquisition_manifest_name,
-        weather_manifest_name=weather_manifest_name,
-    )
-
-
-@categorized_tool()
-def pvsyst_build_monthly_weather(
-    filename: str,
-    global_h: list[StrictNum],
-    temperature: list[StrictNum],
-    diffuse_h: list[StrictNum] | None = None,
-    wind_velocity: list[StrictNum] | None = None,
-) -> dict:
-    """Create the 14-row monthly weather CSV for create-site in workspace/Meteo."""
-    with cli()._lock:
-        target = workspace_path("Meteo", filename, ".csv")
-        build_monthly_weather_csv(target, global_h, temperature, diffuse_h, wind_velocity)
-    return {"weather_csv": str(target)}
-
-
-@categorized_tool()
-def pvsyst_create_site(
-    site_name: str,
-    latitude: StrictNum,
-    longitude: StrictNum,
-    weather_csv_name: str,
-    sit_name: str,
-    altitude: StrictNum | None = None,
-    timezone: StrictNum | None = None,
-    country_code: str = "",
-    region: Literal[
-        "", "africa", "antarctica", "asia", "australia",
-        "europe", "north_america", "pacific", "south_america",
-    ] = "",
-    source: str = "",
-    albedo: StrictNum | None = None,
-    log_level: StrictInt | None = None,
-) -> dict:
-    """Use CLI create-site to create a NEW SIT in workspace/Sites (8.1+).
-    Stage or generate monthly weather CSV in workspace/Meteo. Allowed region values:
-    africa, antarctica, asia, australia, europe, north_america, pacific, south_america (lowercase).
-    If altitude, timezone or country are omitted, the CLI may query an external service."""
-    weather = workspace_path("Meteo", weather_csv_name, ".csv")
-    target = workspace_path("Sites", sit_name, ".sit")
-    output = cli().create_site(
-        site_name, latitude, longitude, weather, target,
-        altitude=altitude, timezone=timezone, country_code=country_code,
-        region=region, source=source, albedo=albedo, log_level=log_level,
-    )
-    return {"site": str(output)}
-
-
-@categorized_tool()
-def pvsyst_convert_meteo(
-    csv_name: str,
-    mef_name: str,
-    sit_name: str,
-    met_name: str,
-    timeshift: StrictInt = 0,
-    log_level: StrictInt | None = None,
-) -> dict:
-    """Convert a staged CSV + MEF in Meteo and SIT in Sites to a NEW MET."""
-    source = workspace_path("Meteo", csv_name, ".csv")
-    mef = workspace_path("Meteo", mef_name, ".mef")
-    sit = workspace_path("Sites", sit_name, ".sit")
-    target = workspace_path("Meteo", met_name, ".met")
-    return {"met": str(cli().convert_meteo(source, mef, sit, target, timeshift, log_level=log_level))}
 
 
 _TOOLS_READY = True

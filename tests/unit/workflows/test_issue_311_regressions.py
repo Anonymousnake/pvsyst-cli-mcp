@@ -15,7 +15,6 @@ from pvsyst_auto.api import context as api_context
 from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.energy.profiles import prepare_load_profile
 from pvsyst_auto.energy.system import create_grid_storage_system
-from pvsyst_auto.engineering.review import review_project_inputs
 from pvsyst_auto.native.cli import PVsystCLI
 from pvsyst_auto.project.circuit_branches import clone_subarray
 from pvsyst_auto.project.paths import variant_id
@@ -220,7 +219,7 @@ class Issue311RegressionsTests(unittest.TestCase):
         rem_shed = propose_remediations(self.store, "ShedsOpt.PRJ", "VC0", {"findings": [{"code": "SHADING_LOSS_HIGH", "message": "high shading"}]})
         self.assertFalse(rem_shed["has_executable_patch"])
         self.assertEqual(rem_shed["actions"], [])
-        self.assertIn("pvsyst_create_shed_geometry_variant", rem_shed["advisories"][0]["message"])
+        self.assertIn("pvsyst_simulate_design", rem_shed["advisories"][0]["message"])
 
         # 2. 3D scene with CLIPPING_LOSS_HIGH -> catches ValueError and emits advisory
         prep_3d = prepare_design_project(
@@ -244,104 +243,6 @@ class Issue311RegressionsTests(unittest.TestCase):
         self.assertFalse(rem_3d["has_executable_patch"])
         self.assertEqual(rem_3d["diff_preview"], "")
         self.assertEqual(rem_3d["advisories"][0]["action"], "manual_review")
-
-    def test_review_project_inputs_utility_manifests_and_losses_ageing(self) -> None:
-        prep = prepare_design_project(
-            self.cli, self.store, dry_run=False,
-            spec={
-                "scope": "ground_sheds",
-                "new_project": "UtilRev.PRJ",
-                "year": 2024,
-                "target_dc_kw": 52.8,
-                "tilt": 20.0,
-                "azimuth": 0.0,
-                "losses": {"LIDLoss": 1.0, "ageing": {"simulation_year": 10, "annual_module_degradation_percent": 0.45}},
-                "module": {"file_name": "Mono440.PAN"},
-                "inverter": {"file_name": "Inv50_2MPPT.OND"},
-                "capacity": _capacity_spec(target_dc_kw=52.8),
-                "weather": {"mode": "existing", "sit_name": "Geneva_MN90.SIT", "met_name": "Geneva_MN90_SYN.MET"},
-                "ground_layout": {"model_mode": "unlimited", "pitch_m": 6.0, "shed_count": 4, "module_rows": 2, "module_columns": 15},
-            },
-        )
-        self.assertIn("request", prep["preview"]["project_preparation"])
-        saved_manifest = json.loads((self.ws / "Results" / "UtilRev_prepare_2024.json").read_text(encoding="utf-8"))
-        self.assertIn("request", saved_manifest)
-        rev = review_project_inputs(self.store, project="UtilRev.PRJ", variant="VC0", preparation_manifest_name="UtilRev_prepare_2024.json")
-        self.assertEqual(rev["status"], "needs_review", rev)
-        cmp_map = {row["field"]: row["status"] for row in rev["comparisons"]}
-        self.assertEqual(cmp_map["ageing.enabled"], "matches")
-        self.assertEqual(cmp_map["ageing.simulation_year"], "matches")
-        self.assertEqual(cmp_map["ageing.annual_module_degradation_percent"], "matches")
-        self.assertEqual(cmp_map["NModSerie"], "matches")
-
-        # Legacy utility manifest missing top-level "request" also succeeds on tracker without tilt
-        trk = prepare_design_project(
-            self.cli, self.store, dry_run=False,
-            spec={
-                "scope": "ground_tracker",
-                "new_project": "TrkRev.PRJ",
-                "year": 2024,
-                "target_dc_kw": 52.8,
-                "azimuth": 0.0,
-                "module": {"file_name": "Mono440.PAN"},
-                "inverter": {"file_name": "Inv50_2MPPT.OND"},
-                "capacity": _capacity_spec(target_dc_kw=52.8),
-                "weather": {"mode": "existing", "sit_name": "Geneva_MN90.SIT", "met_name": "Geneva_MN90_SYN.MET"},
-                "ground_layout": {"model_mode": "unlimited", "pitch_m": 8.0, "shed_count": 4, "module_rows": 1, "module_columns": 30},
-            },
-        )
-        mpath = self.ws / "Results" / "TrkRev_prepare_2024.json"
-        legacy = json.loads(mpath.read_text(encoding="utf-8"))
-        legacy.pop("request", None)
-        mpath.write_text(json.dumps(legacy), encoding="utf-8")
-        rev_trk = review_project_inputs(self.store, project="TrkRev.PRJ", variant="VC0", preparation_manifest_name="TrkRev_prepare_2024.json")
-        self.assertEqual(rev_trk["status"], "reviewed", rev_trk)
-
-        # Dual-face dome sharing inverters counts physical inverter groups and inspects rear subarray component/loss
-        dome_prep = prepare_design_project(
-            self.cli, self.store, dry_run=False,
-            spec={
-                "scope": "ground_dome",
-                "new_project": "DomeRev.PRJ",
-                "year": 2024,
-                "target_dc_kw": 52.8,
-                "tilt": 12.0,
-                "azimuth": 90.0,
-                "losses": {"LIDLoss": 1.0},
-                "module": {"file_name": "Mono440.PAN"},
-                "inverter": {"file_name": "Inv50_2MPPT.OND"},
-                "capacity": _capacity_spec(target_dc_kw=52.8),
-                "weather": {"mode": "existing", "sit_name": "Geneva_MN90.SIT", "met_name": "Geneva_MN90_SYN.MET"},
-                "ground_layout": {"pitch_m": 6.0, "shed_count": 3, "module_rows": 1, "module_columns": 20},
-            },
-        )
-        self.assertIn(dome_prep["status"], ("prepared", "needs_review"), dome_prep)
-        rev_dome = review_project_inputs(self.store, project="DomeRev.PRJ", variant="VC0", preparation_manifest_name="DomeRev_prepare_2024.json")
-        self.assertEqual(rev_dome["status"], "needs_review", rev_dome)
-        inv_rows = [r for r in rev_dome["comparisons"] if r["field"] == "NInverter"]
-        self.assertEqual(inv_rows[0]["status"], "matches", inv_rows)
-
-        # Mutate subarray:2 PAN and LIDLoss -> review_project_inputs detects rear-face diffs
-        (self.ws / "ComposPV" / "PVmodules" / "Alt440.PAN").write_text(UTILITY_MONO_PAN, encoding="utf-8")
-        vc_dome_path = self.ws / "Projects" / "DomeRev.VC0"
-        txt = vc_dome_path.read_text(encoding="utf-8-sig")
-        head_s, sa2, tail_s = txt.partition("Comment=Dome Back Face")
-        sa2 = sa2 + re.sub(r"LIDLoss=[^\r\n]+", "LIDLoss=2.50", tail_s.replace("PVModule=Mono440.PAN", "PVModule=Alt440.PAN", 1), count=1)
-        vc_dome_path.write_text(head_s + sa2, encoding="utf-8-sig")
-        rev_dome2 = review_project_inputs(self.store, project="DomeRev.PRJ", variant="VC0", preparation_manifest_name="DomeRev_prepare_2024.json")
-        sa2_diffs = {r["field"]: r["status"] for r in rev_dome2["comparisons"] if r["owner"] == "subarray:2"}
-        self.assertEqual(sa2_diffs["pan_name"], "differs")
-        self.assertEqual(sa2_diffs["LIDLoss"], "differs")
-
-        # Round-2 Low #2: mixed NModSerie across subarrays does not abort before pan/loss checks
-        mixed_ser = head_s + sa2.replace("NModSerie=20", "NModSerie=18", 1)
-        vc_dome_path.write_text(mixed_ser, encoding="utf-8-sig")
-        rev_mixed_ser = review_project_inputs(self.store, project="DomeRev.PRJ", variant="VC0", preparation_manifest_name="DomeRev_prepare_2024.json")
-        self.assertEqual(rev_mixed_ser["status"], "needs_review", rev_mixed_ser)
-        sa2_mix = {r["field"]: r["status"] for r in rev_mixed_ser["comparisons"] if r["owner"] == "subarray:2"}
-        self.assertEqual(sa2_mix["NModSerie"], "differs")
-        self.assertEqual(sa2_mix["pan_name"], "differs")
-        self.assertEqual(sa2_mix["LIDLoss"], "differs")
 
     def test_revision_weak_grid_generated_availability_and_missing_csv_name(self) -> None:
         _seed_fixed_template(self.store, name="Stor.PRJ", with_bom=True)

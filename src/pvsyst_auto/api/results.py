@@ -1,9 +1,9 @@
-"""Simulation CSV results inspection, paging, batch parsing, and physics diagnostics."""
+"""Simulation CSV results inspection and physics diagnostics."""
 from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import StrictInt, StrictStr
+from pydantic import StrictStr
 
 from pvsyst_auto.api.context import (
     _maybe_autoload_active_tools,
@@ -11,15 +11,9 @@ from pvsyst_auto.api.context import (
     resolve_lazy_attr,
     result_path,
     variant_store,
-    workspace_path,
 )
 from pvsyst_auto.api.schemas import StrictNum
-from pvsyst_auto.native.cli import (
-    is_batch_summary_name,
-    parse_batch_results,
-    read_result_page,
-    summarize_results,
-)
+from pvsyst_auto.native.cli import summarize_results
 
 _LAZY_EXPORTS = {
     "diagnose_simulation_csv": "pvsyst_auto.engineering.diagnostics",
@@ -42,7 +36,7 @@ def pvsyst_read_results(
     compare_to: str = "",
     compare_folder: str | None = None,
 ) -> dict:
-    """Summarize or diff hourly/sub-hourly SFI result CSVs (use pvsyst_read_rows to page raw rows, pvsyst_diagnose_results for physics loss-chain anomalies, or pvsyst_compare_engineering_scenarios for multi-run reports)."""
+    """Summarize or diff hourly/sub-hourly SFI result CSVs (use pvsyst_diagnose_results for physics loss-chain anomalies)."""
     requested = tuple(column.strip() for column in columns.split(",") if column.strip())
     if not 1 <= len(requested) <= 64 or len(set(requested)) != len(requested):
         raise ValueError("Select 1..64 distinct numeric columns")
@@ -59,33 +53,6 @@ def pvsyst_read_results(
     if compare_folder is not None:
         raise ValueError("compare_folder requires compare_to")
     return summarize_results(result_path(folder, csv_name), requested)
-
-
-@categorized_tool()
-def pvsyst_read_rows(
-    csv_name: str,
-    columns: str = "E_Grid,PR",
-    offset: StrictInt = 0,
-    limit: StrictInt = 100,
-    folder: str = "Results",
-) -> dict:
-    """Read a bounded page of timestamped rows from Results or batch UserHourly CSVs (use pvsyst_read_results for summary totals)."""
-    if offset < 0 or not 1 <= limit <= 500:
-        raise ValueError("Offset must be >= 0 and limit between 1 and 500")
-    selected = [s.strip() for s in columns.split(",") if s.strip()]
-    return read_result_page(result_path(folder, csv_name), selected, offset, limit)
-
-
-@categorized_tool()
-def pvsyst_read_batch_results(summary_name: str, columns: str = "E_Grid,PR") -> dict:
-    """Read SIM_* scenario values from a UserBatch/*Results[_<n>].CSV summary."""
-    if not is_batch_summary_name(summary_name):
-        raise ValueError("Expected a batch Results.CSV filename")
-    target = workspace_path("UserBatch", summary_name, ".csv")
-    requested = tuple(s.strip() for s in columns.split(",") if s.strip())
-    if not requested:
-        raise ValueError("Select at least one batch result column")
-    return parse_batch_results(target, requested)
 
 
 @categorized_tool()

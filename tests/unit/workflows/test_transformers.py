@@ -49,21 +49,17 @@ class TransformersTests(unittest.TestCase):
         self.assertEqual((summary["stc_ref_power_source"], summary["stc_ref_power_kw"]), ("pan_subarray_stc", 88))
         self.assertAlmostEqual(summary["mv"]["stc_iron_loss_frac"], 0.6 / 88, places=5)
     def test_public_tool_requires_reference_when_source_has_none(self) -> None:
-        from unittest.mock import patch
-        from pvsyst_auto.api.projects import pvsyst_configure_transformers
-        from pvsyst_auto.api.schemas import MvTransformerSpec
         source = self.root / "Projects" / "TrfTest.VC0"
         text = (source.read_text(encoding="utf-8-sig")
             .replace("      PNomSizing=440.0\n", "") .replace("      PVModule=Lab440.PAN\n", "      PVModule=Missing.PAN\n"))
         source.write_text(text, encoding="utf-8")
-        with patch("pvsyst_auto.api.projects.variant_store", return_value=self.store):
-            result = pvsyst_configure_transformers("TrfTest.PRJ", "VC0", "VC1", mv=MvTransformerSpec(), dry_run=False)
-            self.assertEqual(result["status"], "blocked")
-            self.assertIn("stc_ref_power_kw", " ".join(result["issues"]))
-            self.assertFalse((self.root / "Projects" / "TrfTest.VC1").exists())
-            result = pvsyst_configure_transformers("TrfTest.PRJ", "VC0", "VC1", mv=MvTransformerSpec(stc_ref_power_kw=500), dry_run=False)
-            self.assertEqual(result["status"], "created")
-            self.assertEqual(result["transformers"]["mv"]["stc_ref_power_kw"], 500)
+        result = configure_transformers(self.store, project="TrfTest.PRJ", source_variant="VC0", new_variant="VC1", mv={}, dry_run=False)
+        self.assertEqual(result["status"], "blocked")
+        self.assertIn("stc_ref_power_kw", " ".join(result["issues"]))
+        self.assertFalse((self.root / "Projects" / "TrfTest.VC1").exists())
+        result = configure_transformers(self.store, project="TrfTest.PRJ", source_variant="VC0", new_variant="VC1", mv={"stc_ref_power_kw": 500}, dry_run=False)
+        self.assertEqual(result["status"], "created")
+        self.assertEqual(result["transformers"]["mv"]["stc_ref_power_kw"], 500)
     def test_shared_inverter_nameplate_fallback_counts_parent_once(self) -> None:
         subs = [dict(subarray_id=i, orientation_id=i, n_mod_serie=20, n_string_ch=5,
                      n_inverter=1, n_inv_mppt=1, independent_mppt=True,
@@ -86,12 +82,8 @@ class TransformersTests(unittest.TestCase):
             self.assertEqual(result["transformers"]["inverter_ac_power_kw"], 50)
             self.assertEqual(result["transformers"]["mv"]["iron_loss_kw"], 0.05)
     def test_public_hv_fraction_matches_generated_datasheet(self) -> None:
-        from unittest.mock import patch
-        from pvsyst_auto.api.projects import pvsyst_configure_transformers
-        from pvsyst_auto.api.schemas import HvTransformerSpec, MvTransformerSpec
-        with patch("pvsyst_auto.api.projects.variant_store", return_value=self.store):
-            result = pvsyst_configure_transformers("TrfTest.PRJ", "VC0", "VC1", mv=MvTransformerSpec(stc_ref_power_kw=1000),
-                hv=HvTransformerSpec(stc_ref_power_kw=1000, nominal_power_kva=800, iron_loss_frac=0.005, copper_loss_frac=0.01), dry_run=False)
+        result = configure_transformers(self.store, project="TrfTest.PRJ", source_variant="VC0", new_variant="VC1", mv={"stc_ref_power_kw": 1000},
+            hv={"stc_ref_power_kw": 1000, "nominal_power_kva": 800, "iron_loss_frac": 0.005, "copper_loss_frac": 0.01}, dry_run=False)
         self.assertEqual(result["status"], "created")
         hv = result["transformers"]["hv"]
         self.assertAlmostEqual(hv["ds_iron_loss"] / hv["stc_ref_power_kw"], hv["iron_loss_frac"])
@@ -150,9 +142,6 @@ class TransformersTests(unittest.TestCase):
         self.assertEqual(transformer_state(vc3_lines)["count"], 0)
         self.assertEqual(self.store.validate_structure("TrfTest.PRJ", "VC3")["valid"], True)
     def test_public_tool_clears_saved_results(self) -> None:
-        from unittest.mock import patch
-        from pvsyst_auto.api.projects import pvsyst_configure_transformers
-        from pvsyst_auto.api.schemas import MvTransformerSpec
         source = self.root / "Projects" / "TrfTest.VC0"
         text = source.read_text(encoding="utf-8-sig")
         root_flags = text.splitlines()[3]
@@ -160,8 +149,7 @@ class TransformersTests(unittest.TestCase):
         cache = ("  VarList, list of=1 TVarSimul\n    VarSimul_1=E_Grid\n" "    End of VarSimul=E_Grid\n  End of the List VarList\n")
         text = text.replace("End of PVObject pvVCalcul", cache + "End of PVObject pvVCalcul")
         source.write_text(text, encoding="utf-8")
-        with patch("pvsyst_auto.api.projects.variant_store", return_value=self.store):
-            result = pvsyst_configure_transformers("TrfTest.PRJ", "VC0", "VC1", mv=MvTransformerSpec(), dry_run=False)
+        result = configure_transformers(self.store, project="TrfTest.PRJ", source_variant="VC0", new_variant="VC1", mv={}, dry_run=False)
         self.assertEqual(result["status"], "created")
         output = (self.root / "Projects" / "TrfTest.VC1").read_text(encoding="utf-8-sig")
         self.assertNotIn("VarList, list of=", output)
@@ -412,9 +400,6 @@ class TransformersTests(unittest.TestCase):
     def test_in_place_single_mv_night_disconnect_preserves_flags_wire_section_and_stc(self) -> None:
         """Issue #274: night_disconnect-only update preserves cable section, bits 23/24, and STC ref."""
         import re
-        from unittest.mock import patch
-        from pvsyst_auto.api.projects import pvsyst_configure_transformers
-        from pvsyst_auto.api.schemas import MvTransformerSpec
         init_res = configure_transformers(self.store, project="TrfTest.PRJ", source_variant="VC0",
             new_variant="VC1", mv={"count": 1, "output_voltage_kv": 20.0,
                 "stc_ref_power_kw": 440.0, "night_disconnect": False, "cable": {"length_m": 450.0, "metal": "Copper", "section_mm2": 150}}, dry_run=False)
@@ -425,26 +410,21 @@ class TransformersTests(unittest.TestCase):
         vc_mv = vc_mv.replace("NightDisconnect=False", "MVWireNoSect=2\r\n          NightDisconnect=False", 1)
         mv_path.write_text("\ufeff" + vc_mv, encoding="utf-8")
         stc_before = [line.strip() for line in vc_mv.splitlines() if "STC" in line]
-        with patch("pvsyst_auto.api.projects.variant_store", return_value=self.store):
-            on_res = pvsyst_configure_transformers("TrfTest.PRJ", "VC1", "VC2", mv=MvTransformerSpec(night_disconnect=True), dry_run=False)
-            self.assertEqual(on_res["status"], "created", on_res)
-            vc_on = (self.root / "Projects" / "TrfTest.VC2").read_text(encoding="utf-8-sig")
-            self.assertIn("Flags=$21F00400", vc_on)
-            self.assertIn("MVWireNoSect=2", vc_on)
-            self.assertIn("NightDisconnect=True", vc_on)
-            self.assertEqual([line.strip() for line in vc_on.splitlines() if "STC" in line], stc_before)
-            off_res = pvsyst_configure_transformers("TrfTest.PRJ", "VC2", "VC3", mv=MvTransformerSpec(night_disconnect=False), dry_run=False)
-            self.assertEqual(off_res["status"], "created", off_res)
-            vc_off = (self.root / "Projects" / "TrfTest.VC3").read_text(encoding="utf-8-sig")
-            self.assertIn("Flags=$01F00400", vc_off)
-            self.assertIn("MVWireNoSect=2", vc_off)
-            self.assertIn("NightDisconnect=False", vc_off)
-            self.assertEqual([line.strip() for line in vc_off.splitlines() if "STC" in line], stc_before)
+        on_res = configure_transformers(self.store, project="TrfTest.PRJ", source_variant="VC1", new_variant="VC2", mv={"night_disconnect": True}, dry_run=False)
+        self.assertEqual(on_res["status"], "created", on_res)
+        vc_on = (self.root / "Projects" / "TrfTest.VC2").read_text(encoding="utf-8-sig")
+        self.assertIn("Flags=$21F00400", vc_on)
+        self.assertIn("MVWireNoSect=2", vc_on)
+        self.assertIn("NightDisconnect=True", vc_on)
+        self.assertEqual([line.strip() for line in vc_on.splitlines() if "STC" in line], stc_before)
+        off_res = configure_transformers(self.store, project="TrfTest.PRJ", source_variant="VC2", new_variant="VC3", mv={"night_disconnect": False}, dry_run=False)
+        self.assertEqual(off_res["status"], "created", off_res)
+        vc_off = (self.root / "Projects" / "TrfTest.VC3").read_text(encoding="utf-8-sig")
+        self.assertIn("Flags=$01F00400", vc_off)
+        self.assertIn("MVWireNoSect=2", vc_off)
+        self.assertIn("NightDisconnect=False", vc_off)
+        self.assertEqual([line.strip() for line in vc_off.splitlines() if "STC" in line], stc_before)
     def test_in_place_cascaded_mv_hv_night_disconnect_preserves_hv_and_custom_mv(self) -> None:
-        from unittest.mock import patch
-        from pvsyst_auto.api.projects import pvsyst_configure_transformers
-        from pvsyst_auto.api.schemas import MvTransformerSpec
-
         init_res = configure_transformers(
             self.store, project="TrfTest.PRJ", source_variant="VC0", new_variant="VC1",
             mv={"count": 2, "output_voltage_kv": 35.0, "stc_ref_power_kw": 440.0,
@@ -456,10 +436,9 @@ class TransformersTests(unittest.TestCase):
             dry_run=False,
         )
         self.assertEqual(init_res["status"], "created", init_res)
-        with patch("pvsyst_auto.api.projects.variant_store", return_value=self.store):
-            on_res = pvsyst_configure_transformers(
-                "TrfTest.PRJ", "VC1", "VC2", mv=MvTransformerSpec(night_disconnect=True), dry_run=False,
-            )
+        on_res = configure_transformers(
+            self.store, project="TrfTest.PRJ", source_variant="VC1", new_variant="VC2", mv={"night_disconnect": True}, dry_run=False,
+        )
         self.assertEqual(on_res["status"], "created", on_res)
         trf = on_res["transformers"]
         self.assertEqual(trf["layers"], 2)

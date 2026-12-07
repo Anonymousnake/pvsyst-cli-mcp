@@ -1,7 +1,7 @@
-"""Loads and AC-coupled grid storage MCP operations."""
+"""Loads, AC-coupled grid storage, and hybrid BESS sizing MCP operations."""
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import Field, StrictBool, StrictInt, StrictStr
 
@@ -14,20 +14,22 @@ from pvsyst_auto.api.context import (
 )
 from pvsyst_auto.api.schemas import (
     BatteryPackDesign,
-    EconomicsTouPeriod,
+    BessSizingParams,
+    BessVerifyConfig,
+    ConstantNativeLoad,
+    DailyNativeLoad,
+    EconomicsFinancialConfig,
+    EconomicsTariffConfig,
     GridAvailabilityProfile,
     GridStorageDesign,
-    GridStorageUpdates,
-    NativeLoadRequest,
+    HourlyCsvBessLoad,
     StrictNum,
 )
 
 _LAZY_EXPORTS = {
     "prepare_load_profile": "pvsyst_auto.energy.profiles",
-    "create_grid_storage_variant": "pvsyst_auto.energy.storage",
-    "plan_tou_storage_schedule": "pvsyst_auto.energy.storage",
     "create_grid_storage_system": "pvsyst_auto.energy.system",
-    "create_native_load_variant": "pvsyst_auto.native.load",
+    "optimize_bess_sizing": "pvsyst_auto.workflows.bess_optimize",
 }
 
 
@@ -66,52 +68,6 @@ def pvsyst_prepare_load_profile(
 
 
 @categorized_tool()
-def pvsyst_create_native_load_variant(
-    project: StrictStr,
-    source_variant: StrictStr,
-    new_variant: StrictStr,
-    load: NativeLoadRequest,
-    dry_run: StrictBool = True,
-    variant_name: StrictStr | None = None,
-    add_utf8_bom: StrictBool = False,
-) -> dict:
-    """Create a PV-only self-consumption variant with constant, monthly, daily, household, probability, or hourly manifest load (use pvsyst_create_grid_storage_system to add AC battery storage)."""
-    return resolve_lazy_attr(globals(), "create_native_load_variant", "pvsyst_auto.native.load")(
-        variant_store(),
-        project=project,
-        source_variant=source_variant,
-        new_variant=new_variant,
-        load=load.model_dump(),
-        dry_run=dry_run,
-        variant_name=variant_name,
-        add_utf8_bom=add_utf8_bom,
-    )
-
-
-@categorized_tool()
-def pvsyst_create_grid_storage_variant(
-    project: StrictStr,
-    source_variant: StrictStr,
-    new_variant: StrictStr,
-    updates: GridStorageUpdates,
-    dry_run: StrictBool = True,
-    availability: GridAvailabilityProfile | None = None,
-    allow_grid_export: StrictBool | None = None,
-) -> dict:
-    """Modify SOC thresholds, AC charge/discharge limits, or schedules on a variant that already has pvGridStorage (use pvsyst_create_grid_storage_system on PV-only variants)."""
-    return resolve_lazy_attr(globals(), "create_grid_storage_variant", "pvsyst_auto.energy.storage")(
-        variant_store(),
-        project=project,
-        source_variant=source_variant,
-        new_variant=new_variant,
-        updates=updates.model_dump(exclude_none=True),
-        dry_run=dry_run,
-        availability=availability.model_dump(exclude_none=True) if availability else None,
-        allow_grid_export=allow_grid_export,
-    )
-
-
-@categorized_tool()
 def pvsyst_create_grid_storage_system(
     project: StrictStr,
     source_variant: StrictStr,
@@ -140,35 +96,55 @@ def pvsyst_create_grid_storage_system(
 
 
 @categorized_tool()
-def pvsyst_plan_tou_storage_schedule(
-    tou_schedule: Annotated[list[EconomicsTouPeriod], Field(min_length=1, max_length=48)],
-    charge_power_kw: StrictNum,
-    discharge_power_kw: StrictNum | None = None,
-    usable_energy_kwh: StrictNum | None = None,
-    cycles_per_day: Annotated[StrictInt, Field(ge=1, le=2)] = 2,
-    round_trip_efficiency: StrictNum = 0.88,
-    min_spread: StrictNum = 0.05,
-    month: Annotated[StrictInt, Field(ge=1, le=12)] = 7,
-    day_type: Literal["all", "weekday", "weekend"] = "weekday",
-    charging_strategy: Literal["spec_charg_power", "pv_prod_fraction"] = "spec_charg_power",
-    default_import_rate: StrictNum = 0.0,
-    default_export_rate: StrictNum = 0.0,
+def pvsyst_optimize_bess_sizing(
+    baseline_csv: StrictStr,
+    installed_dc_kw: StrictNum,
+    bess_kwh_values: Annotated[list[StrictNum], Field(min_length=1, max_length=20)],
+    pcs_kw_values: Annotated[list[StrictNum], Field(min_length=1, max_length=15)],
+    tariff: EconomicsTariffConfig,
+    financial: EconomicsFinancialConfig,
+    strategies: list[Literal["self_consumption", "tou_arbitrage", "peak_shaving", "tou_peak_shaving", "spot_dp", "spot_rolling", "multi_constraint", "spot_demand_coupled"]] | None = None,
+    load_profile: ConstantNativeLoad | DailyNativeLoad | HourlyCsvBessLoad | None = None,
+    bess_params: BessSizingParams | None = None,
+    pcs_capex_per_kw: StrictNum = 0.0,
+    rank_by: Literal["npv", "irr", "lcoe", "simple_payback_years", "discounted_payback_years"] = "npv",
+    verify_top_k: Annotated[StrictInt, Field(ge=0, le=5)] = 0,
+    verify_config: BessVerifyConfig | None = None,
+    catalog_bess: dict[StrictStr, Any] | None = None,
+    dry_run: StrictBool = True,
+    confirm: StrictBool = False,
 ) -> dict:
-    """Deterministically convert a time-of-use (TOU) tariff schedule into PVsyst PowerShift 48-slot
-    half-hourly charge/discharge schedules (1 or 2 cycles/day) and a drop-in storage_updates dict."""
-    return resolve_lazy_attr(globals(), "plan_tou_storage_schedule", "pvsyst_auto.energy.storage")(
-        tou_schedule=[p.model_dump(exclude_none=True) for p in tou_schedule],
-        charge_power_kw=charge_power_kw,
-        discharge_power_kw=discharge_power_kw,
-        usable_energy_kwh=usable_energy_kwh,
-        cycles_per_day=cycles_per_day,
-        round_trip_efficiency=round_trip_efficiency,
-        min_spread=min_spread,
-        month=month,
-        day_type=day_type,
-        charging_strategy=charging_strategy,
-        default_import_rate=default_import_rate,
-        default_export_rate=default_export_rate,
+    """Use to optimize hybrid PV+BESS battery energy (kWh), PCS power (kW), and dispatch strategy economics (use pvsyst_run_batch_sweep for general PV physical sweeps).
+    Stage 1 runs a Rust-accelerated grid sweep with Pareto frontier and heatmap; optional Stage 2 (verify_top_k 1..5 with dry_run=false and confirm=true) runs PVsystCLI to reconcile exact KPIs."""
+    current = cli()
+    bounded_cb = None
+    if catalog_bess is not None:
+        from pvsyst_auto.catalog.mcp_bridge import _approved_mcp_catalog_root, resolve_mcp_catalog_dir
+        bounded_cb = dict(catalog_bess)
+        if "_allowed_root" in bounded_cb:
+            raise ValueError("Unknown catalog_bess parameter(s): _allowed_root")
+        bounded_cb["catalog_dir"] = str(resolve_mcp_catalog_dir(current.workspace, bounded_cb.get("catalog_dir")))
+        bounded_cb["_allowed_root"] = str(_approved_mcp_catalog_root(current.workspace))
+    return resolve_lazy_attr(globals(), "optimize_bess_sizing", "pvsyst_auto.workflows.bess_optimize")(
+        workspace=current.workspace,
+        cli=current,
+        store=variant_store(),
+        baseline_csv=baseline_csv,
+        installed_dc_kw=installed_dc_kw,
+        bess_kwh_values=bess_kwh_values,
+        pcs_kw_values=pcs_kw_values,
+        tariff=tariff.model_dump(exclude_none=True),
+        financial=financial.model_dump(exclude_none=True),
+        strategies=strategies,
+        load_profile=load_profile.model_dump(exclude_none=True) if load_profile is not None else None,
+        bess_params=bess_params.model_dump(exclude_none=True) if bess_params is not None else None,
+        pcs_capex_per_kw=pcs_capex_per_kw,
+        rank_by=rank_by,
+        verify_top_k=verify_top_k,
+        verify_config=verify_config.model_dump(exclude_none=True) if verify_config is not None else None,
+        catalog_bess=bounded_cb,
+        dry_run=dry_run,
+        confirm=confirm,
     )
 
 

@@ -401,28 +401,16 @@ class ZeroTemplateSynthesizerTests(unittest.TestCase):
         """Issue #274: v0.7.0 scene_import_method='native' and phase='gui_closed' resume cleanly."""
         import json
         from unittest.mock import patch
-        from pvsyst_auto.api.projects import pvsyst_import_house_pv_scene
-        from pvsyst_auto.api.schemas import SourcedHouseTaskRequest
-        from pvsyst_auto.api.simulation import pvsyst_run_house_task, pvsyst_run_sourced_house_task
+        from pvsyst_auto.api.simulation import pvsyst_run_house_task
         from pvsyst_auto.native.cli import PVsystError
         house, layout = _south_roof_house_and_layout()
-        # 1. Schemas accept scene_import_method='native' and reject legacy non-native values.
+        # 1. Schema accepts scene_import_method='native' and rejects legacy non-native values.
         model_native = HouseTaskRequest(site_name="Geneva_MN90.SIT", met_name="Geneva_MN90_SYN.MET", pan_name="Lab440.PAN",
             ond_name="Lab50.OND", new_project="V070House.PRJ", variant_name="V070 Compat", year=1990,
             house=house, layout=layout, scene_import_method="native", report_pdf=False, shading_mode="linear")
-        sourced_native = SourcedHouseTaskRequest(prepare_mode="preserve_source_hardware", source_project="V070House.PRJ", source_variant="VC0",
-            design={"year": 1990}, new_project="V070Sourced.PRJ", variant_name="V070 Sourced", house=house,
-            layout=layout, scene_import_method="native", report_pdf=False, shading_mode="linear")
         self.assertEqual(model_native.scene_import_method, "native")
-        self.assertEqual(sourced_native.scene_import_method, "native")
         with self.assertRaises(ValidationError): HouseTaskRequest(**{**model_native.model_dump(exclude_none=True), "scene_import_method": "gui"})
-        with self.assertRaises(ValidationError): SourcedHouseTaskRequest(**{**sourced_native.model_dump(exclude_none=True), "scene_import_method": "gui"})
-        # 2. pvsyst_import_house_pv_scene accepts method='native' and rejects non-native.
-        cli = FakeCLI(self.root / "PVsystCLI.exe", self.root)
-        with patch("pvsyst_auto.api.projects.variant_store", return_value=self.store), \
-             patch("pvsyst_auto.api.projects.cli", return_value=cli):
-            with self.assertRaisesRegex(ValueError, "native"): pvsyst_import_house_pv_scene("Missing.pvc2", "Var1", dry_run=True, method="gui")
-        # 3. Create checkpoint at simulation boundary, rewrite as v0.7.0 phase='gui_closed', and resume.
+        # 2. Create checkpoint at simulation boundary, rewrite as v0.7.0 phase='gui_closed', and resume.
         class RefusingCLI(FakeCLI):
             def run_simulation(self, *args, **kwargs):
                 raise PVsystError("Interrupted before run")
@@ -476,12 +464,4 @@ class ZeroTemplateSynthesizerTests(unittest.TestCase):
             self.assertIn(resumed_native["status"], ("completed", "needs_review"), resumed_native)
             self.assertEqual(resumed_native["phase"], "completed")
             self.assertEqual(len(run_cli.sim_calls), 2)
-            # pvsyst_run_sourced_house_task preserves native scene_import_method cleanly.
-            sourced_dry = pvsyst_run_sourced_house_task(sourced_native, dry_run=True)
-            self.assertEqual(sourced_dry["status"], "ready", sourced_dry)
-            self.assertFalse(sourced_dry["house"]["plan"]["synthesized"])
-        with patch("pvsyst_auto.api.projects.variant_store", return_value=self.store):
-            imp_ok = pvsyst_import_house_pv_scene(saved["plan"]["scene_name"], "V070 Import", dry_run=True, method="native")
-            self.assertEqual(imp_ok["method"], "native", imp_ok)
-            self.assertEqual(imp_ok["status"], "ready_to_import", imp_ok)
 if __name__ == "__main__": unittest.main()

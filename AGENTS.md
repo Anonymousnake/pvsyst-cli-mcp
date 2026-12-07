@@ -27,5 +27,5 @@ Do not run the full test suite or live PVsyst smoke tests on every small edit. U
 ## Hard Invariants
 
 - Every `.py` file under `src/pvsyst_auto/` must stay `<= 900` lines (`tests/unit/core/test_architecture_guards.py`).
-- Default MCP tool surface is `28` tools (`12` in `core` preset, `76` total across all groups); do not duplicate repo-wide line-count or MCP tool-budget checks in feature test files—keep them in `test_architecture_guards.py` and `test_mcp_schema_budget.py`.
+- Default MCP tool surface is `24` tools (`12` in `core` preset, `34` total across all groups); do not duplicate repo-wide line-count or MCP tool-budget checks in feature test files—keep them in `test_architecture_guards.py` and `test_mcp_schema_budget.py`.
 - Keep tests zero-dependency (`unittest` stdlib only) and isolate filesystem state per test (`tempfile.TemporaryDirectory`) so parallel workers never collide.

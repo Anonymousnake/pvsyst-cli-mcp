@@ -232,8 +232,6 @@ class PVsystTests(unittest.TestCase):
                                            batch_rvt=rvt)
             command.assert_called_once()
         self.assertEqual(parse_batch_results(summary)["scenarios"][1]["values"]["PR"], 0.8)
-        server._cli = self.client
-        self.assertEqual(len(api_results.pvsyst_read_batch_results(summary.name)["scenarios"]), 2)
     def test_batch_custom_result_variables_need_no_grid_or_pr(self):
         self.client._help_cache["run-simulation"] += "\n --batch-params-file|-bpf:"
         batch_dir = self.workspace / "UserBatch"
@@ -357,11 +355,10 @@ class PVsystTests(unittest.TestCase):
         with patch.object(self.client, "_run", side_effect=run): self.assertEqual(self.client.export_logs(folder).name, "logs.zip")
         result = folder / "result.csv"
         result.write_text(CSV_TEXT, encoding="utf-8")
-        server._cli = self.client
-        page = api_results.pvsyst_read_rows("result.csv", offset=1, limit=1)
+        from pvsyst_auto.native.cli import read_result_page
+        page = read_result_page(result, ["E_Grid", "PR"], 1, 1)
         self.assertEqual(page["rows"][0][1:], [4.5, 0.8])
         self.assertEqual(page["total"], 2)
-        with self.assertRaises(ValueError): api_results.pvsyst_read_rows("result.csv", limit=501)
     def test_timeout_redaction_empty_version_and_case_insensitive_variants(self):
         self.client._help_cache["run-simulation"] += "\n --batch-params-file|-bpf:"
         timeout = subprocess.TimeoutExpired(
@@ -491,15 +488,15 @@ class PVsystTests(unittest.TestCase):
         (self.workspace / "Results" / "locked.csv").write_text("date;E_Grid\n;kW\n01/01/90 00:00;10\n", encoding="utf-8")
         cases = (
             (PermissionError(13, "Permission denied", "locked.csv"), "PermissionError: [Errno 13] Permission denied: 'locked.csv'"),
-            (FileNotFoundError("gone.csv"), "pvsyst_read_rows: gone.csv"),
+            (FileNotFoundError("gone.csv"), "pvsyst_read_results: gone.csv"),
         )
         all_srv = server.create_mcp_server("all")
         with patch.object(server, "_cli", self.client):
             for error, message in cases:
                 with self.subTest(error=type(error).__name__), \
-                        patch.object(api_results, "read_result_page", side_effect=error), \
+                        patch.object(api_results, "summarize_results", side_effect=error), \
                         self.assertRaises(ToolError) as raised:
-                    asyncio.run(all_srv.call_tool("pvsyst_read_rows", {"csv_name": "locked.csv"}))
+                    asyncio.run(all_srv.call_tool("pvsyst_read_results", {"csv_name": "locked.csv"}))
                 self.assertIn(message, str(raised.exception))
     def test_centralized_version_allowlists_stay_explicit_and_reject_unverified(self):
         from pvsyst_auto import validation as versions

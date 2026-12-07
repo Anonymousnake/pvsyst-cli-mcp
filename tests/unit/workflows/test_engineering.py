@@ -10,18 +10,13 @@ from textwrap import indent
 from unittest.mock import Mock, patch
 from pvsyst_auto.components.editor import objects
 from pvsyst_auto.components.store import ComponentStore
-from pvsyst_auto.engineering.comparison import RUN_FIELDS, compare_engineering_scenarios
 from pvsyst_auto.engineering.comparison import _load_records, build_project_handoff
 from pvsyst_auto.engineering.review import discover_design_inputs
-from pvsyst_auto.engineering.review import review_project_inputs
 from pvsyst_auto.project.variants import VariantStore
 from pvsyst_auto.results import fingerprint
 from pvsyst_auto.scene.author import house_profile, source_profile
 from pvsyst_auto.scene.mapping import verify_grouped_hardware
-from pvsyst_auto.workflows import house as house_flow
 from pvsyst_auto.workflows.simulation import prepare_block_project
-from pvsyst_auto.workflows.design import _prune_empty
-from pvsyst_auto.workflows.house import run_sourced_house_task
 from tests._fixtures import FakeCliBase
 from tests.unit.workflows.test_design_flow import FakeComponents, FakeVariants, template_spec
 CSV = """PVsyst export
@@ -166,36 +161,6 @@ class EngineeringTests(unittest.TestCase):
         self.assertFalse(result["prepared"])
         self.assertIn("cannot access", result["issues"][0])
         self.assertEqual(sorted(str(p.relative_to(root)) for p in root.rglob("*")), before)
-    def test_comparison_keeps_needs_review_and_blocks_unbound_handoff(self):
-        root = self.workspace()
-        store = type("Store", (), {"lock": threading.RLock(), "workspace": root})()
-        scenarios = []
-        for label, project, variant, values, changes in (("baseline", "Alpha.PRJ", "VC0", (1.5, 2.5), []),
-                                                          ("candidate", "Beta.PRJ", "VC1", (2.0, 3.0), ["system"])):
-            name = label + ".csv"
-            (root / "Results" / name).write_text(CSV.format(project=project, stem=Path(project).stem, variant=variant, first=values[0], second=values[1]),
-                encoding="utf-8", newline="\r\n")
-            scenarios.append({"label": label, "project": project, "variant": variant, "csv_name": name, "declared_changes": changes})
-        with patch("pvsyst_auto.engineering.comparison.build_project_handoff", side_effect=lambda *a, **k: json.loads(json.dumps(HANDOFF))):
-            preview = compare_engineering_scenarios(store, objective="Compare two roofs", scenarios=scenarios, output_name="cmp.json", dry_run=True)
-            self.assertEqual((preview["status"], preview["created"]), ("needs_review", False))
-            written = compare_engineering_scenarios(store, objective="Compare two roofs", scenarios=scenarios, output_name="cmp.json", dry_run=False)
-            self.assertEqual((written["status"], written["created"]), ("needs_review", True))
-            self.assertTrue(written["review_items"])
-            self.assertEqual(written["written_artifacts"], ["csv", "markdown", "json"])
-            recorded = json.loads((root / "Results" / "cmp.json").read_text(encoding="utf-8"))
-            self.assertEqual((recorded["status"], recorded["created"], recorded["written_artifacts"]), ("needs_review", True, ["csv", "markdown", "json"]))
-            manifest = {key: None for key in RUN_FIELDS}
-            manifest["operation"] = "engineering_revision"
-            (root / "Results" / "run0.json").write_text(json.dumps(manifest), encoding="utf-8")
-            binding = {"operation": "engineering_revision", "status": "completed", "stage": "completed", "year": 2024, "input_assets": {},
-                       "input_handoff": {"status": "ready", "saved": {"project": {"values": {}}}}}
-            with patch("pvsyst_auto.workflows.revision.load_engineering_run", return_value=binding):
-                blocked = compare_engineering_scenarios(store, objective="Compare two roofs",
-                    scenarios=[dict(scenarios[0], run_manifest_name="run0.json"), scenarios[1]], output_name="bound.json", dry_run=False)
-            self.assertEqual((blocked["status"], blocked["created"]), ("blocked", False))
-            self.assertTrue(blocked["issues"])
-            self.assertFalse((root / "Results" / "bound.json").exists())
     def test_handoff_daily_profile_is_kept_and_hourly_cache_omitted(self):
         text = ("PVObject_UserNeeds=pvLoad\n  Comment=Daily\n  LoadType=DailyProfile\n"
                 "  ValHour_1=1.000,2.000,3.000,6,\n  Day_1=1,2,3\nEnd of PVObject pvLoad\n")
@@ -297,60 +262,6 @@ class EngineeringTests(unittest.TestCase):
             template = rejected["candidates"]["templates"][0]
             self.assertFalse(template["valid"])
             self.assertIn("NInverter", "; ".join(template["reasons"]))
-    def test_review_saved_angles_compare_within_editor_precision(self):
-        root = self.workspace()
-        for declared, saved, expected in ((30.0005, "30.0005", "matches"), (30, "29.99999999", "matches"),
-                                          (30.0004, "30.000", "matches"), (30, "30.0006", "differs"), (30, "1e1000000", "differs")):
-            with self.subTest(declared=declared, saved=saved):
-                baseline = {"operation": "prepare_project", "status": "prepared", "prepared": True,
-                            "simulated": False, "metrics": None, "working_project": "Work.PRJ", "working_variant": "VC0",
-                            "request": {"year": 2024, "new_project": "Work.PRJ", "variant": "VC0", "pan_name": "Module.PAN", "ond_name": "Inverter.OND",
-                                        "site_name": "Site.SIT", "met_name": "Weather.MET", "tilt": declared, "azimuth": 0.0},
-                            "preparation_context": {"request": {}, "review_required": False},
-                            "capacity_plan": {"status": "ready", "series_modules": 10, "string_count": 2, "inverter_count": 1}}
-                (root / "Results" / "Work_prepare_2024.json").write_text(json.dumps(baseline), encoding="utf-8")
-                store = ReviewStore(root, {"FieldTilt": saved, "FieldAzim": "0.000"})
-                result = review_project_inputs(store, project="Work.PRJ", variant="VC0", preparation_manifest_name="Work_prepare_2024.json")
-                rows = {row["field"]: row for row in result["comparisons"]}
-                self.assertEqual((rows["tilt"]["status"], rows["azimuth"]["status"]), (expected, "matches"))
-                self.assertEqual(result["status"], "reviewed" if expected == "matches" else "needs_review")
-    def test_sourced_house_blocks_malformed_inputs_and_incomplete_resume_weather(self):
-        root = self.workspace()
-        (root / "Components").mkdir()
-        for name in ("module.PAN", "inverter.OND"): (root / "Components" / name).write_bytes(b"component")
-        (root / "Sites" / "Site.SIT").write_bytes(b"site")
-        (root / "Meteo" / "Weather.MET").write_bytes(b"met")
-        components = type("Components", (), {"builtin": None})()
-        components._path = lambda kind, name, library="workspace": root / "Components" / name
-        store = type("Store", (), {"lock": threading.RLock(), "workspace": root, "components": components})()
-        store._path = lambda project, variant=None: root / "Projects" / project
-        store.inspect_project = lambda project: {"files": {"Source.PRJ": "1", "Source.VC0": "2"}}
-        design = {"new_project": "Source.PRJ", "year": 2024, "tilt": 20, "azimuth": 0,
-                  "module": {"file_name": "module.PAN"}, "inverter": {"file_name": "inverter.OND"},
-                  "weather": {"mode": "existing", "sit_name": "Site.SIT", "met_name": "Weather.MET", "weather_manifest_name": "Weather_weather.json"}}
-        binding = {"status": "ready", "needs_review": False, "electrical_design": {"target_dc_kw": 10.0}}
-        def run_task(request=None, custom_binding=None, **flags):
-            req = request if request is not None else {"design": dict(design), "new_project": "Final.PRJ",
-                                                       "variant_name": "House", "house": {}, "layout": {}}
-            return run_sourced_house_task(store, None, None, request=req, binding=binding if custom_binding is None else custom_binding, **flags)
-        for req, custom_binding in ((None, "not-a-binding"), ({"design": "not-a-design", "new_project": "Final.PRJ"}, None),
-                                    ({"design": dict(design, module="module.PAN"), "new_project": "Final.PRJ"}, None)):
-            with self.subTest(request=req, binding=custom_binding):
-                blocked = run_task(req, custom_binding)
-                self.assertEqual(blocked["status"], "blocked", blocked)
-                self.assertTrue(blocked["issues"])
-        pruned = _prune_empty(dict(design, target_dc_kw=10.0, electrical_design=binding["electrical_design"]))
-        checkpoint = {"operation": "prepare_project", "status": "prepared", "prepared": True, "simulated": False,
-                      "native_consumption_verified": False, "metrics": None, "working_project": "Source.PRJ",
-                      "working_variant": "VC0", "request": {"variant": "VC0"}, "working_files": {"Source.PRJ": "1", "Source.VC0": "2"},
-                      "preparation_context": {"request": pruned, "source_binding": binding}}
-        (root / "Results" / "Source_prepare_2024.json").write_text(json.dumps(checkpoint), encoding="utf-8")
-        for error in (AttributeError("'NoneType' object has no attribute 'casefold'"), KeyError("created_files")):
-            with self.subTest(error=type(error).__name__):
-                with patch("pvsyst_auto.workflows.house.load_weather_manifest", side_effect=error): resumed = run_task(resume=True)
-                self.assertEqual(resumed["status"], "blocked", resumed)
-                self.assertEqual(resumed["issues"], ["Incomplete weather preparation manifest: Weather_weather.json"])
-                self.assertFalse(resumed["native_consumption_verified"])
     def test_grouped_hardware_six_decimal_angles_and_rejection_reasons(self):
         source = {"orientations": [{"id": p["id"], "module_total": 18, "tilt_deg": p["tilt"], "field_azimuth_deg": p["azimuth"]} for p in PLANES]}
         native_tables = (("30.123457", "-12.300000"), ("20.000000", "90.000000"))
@@ -382,83 +293,7 @@ class EngineeringTests(unittest.TestCase):
         for latitude, pattern in (("-33.9", "northern hemisphere"), ("-91", "Latitude must be >= -90")):
             with self.subTest(latitude=latitude):
                 with self.assertRaisesRegex(ValueError, pattern): profile(latitude)
-    def test_preserve_source_hardware_checks_trial_exhaustion_in_preflight(self):
-        root = self.workspace()
-        store = VariantStore(root, ComponentStore(root))
-        exhausted_cli = FakeCliBase(version="8.1.7", license_status="TRIAL", remaining_executions=0)
-        req = {"prepare_mode": "preserve_source_hardware", "source_project": "Src.PRJ", "source_variant": "VC0",
-            "new_project": "Out.PRJ", "variant_name": "Preserved", "design": {"year": 2024},
-            "house": {"kind": "mesh", "meshes": [{"name": "r", "vertices": [[0, 0, 0], [4, 0, 0], [0, 4, 0]], "triangles": [[0, 1, 2]]}]},
-            "layout": {"module_rows": 1, "module_columns": 1, "orientation": "landscape",
-                       "row_spacing_m": 0.0, "column_spacing_m": 0.0, "origin_m": [0.0, 0.0, 0.0], "roof_mesh": "r"}}
-        res = run_sourced_house_task(store, store.components, exhausted_cli, request=req, dry_run=True)
-        self.assertEqual(res["status"], "blocked")
-        self.assertEqual(res["stage"], "native_preflight")
-        self.assertIn("no remaining trial executions", res["issues"][0])
-    def test_preserve_source_hardware_resume_only_checks_quota_for_new_attempts(self):
-        request = {"prepare_mode": "preserve_source_hardware", "source_project": "Src.PRJ",
-            "source_variant": "VC0", "new_project": "Out.PRJ", "variant_name": "Preserved",
-            "design": {"year": 2024}, "report_pdf": False, "allow_window_creation": False,
-            "house": {"kind": "mesh", "meshes": [{"name": "r", "vertices": [[0, 0, 0], [4, 0, 0], [0, 4, 0]], "triangles": [[0, 1, 2]]}]},
-            "layout": {"module_rows": 1, "module_columns": 1, "orientation": "landscape",
-                       "row_spacing_m": 0.0, "column_spacing_m": 0.0, "origin_m": [0.0, 0.0, 0.0], "roof_mesh": "r"}}
-        plan = {"scene_name": "house.pvc2", "obstacles": [], "house_parts": [], "pv_tables": [], "source": {"module_total": 1}, "shading_mode": "linear"}
-        scene = {"status": "ready", "create_arguments": {"project": "Out.PRJ", "variant": "VC0",
-                 "house": house_profile(request["house"]), "layout": request["layout"]}}
-        for phase, corrupt in (("simulated", False), ("completed", False), ("completed", True), ("native_saved", False)):
-            with self.subTest(phase=phase, corrupt=corrupt):
-                current = {**request, "allow_window_creation": phase == "native_saved"}
-                child = {key: value for key, value in current.items() if key not in ("prepare_mode", "design")}
-                child["year"] = 2024
-                root = self.workspace()
-                store = VariantStore(root, ComponentStore(root))
-                cli = Mock()
-                cli.version.return_value = "8.1.7"
-                cli.license_info.return_value = {"status": "TRIAL", "remaining_executions": 0}
-                cli._redact.side_effect = str
-                cli.run_simulation.side_effect = AssertionError("No new simulation should run")
-                paths = {"working_project": root / "Projects" / "Out.PRJ", "working_variant": root / "Projects" / "Out.VC0",
-                         "native_variant": root / "Projects" / "Out.VC1", "scene": root / "house.pvc2", "sfi": root / "house.SFI"}
-                for key, path in paths.items(): path.write_text(key, encoding="utf-8")
-                guards = {key: fingerprint(path) for key, path in paths.items()}
-                manifest = paths["manifest"] = root / "Results" / "Out_house_task.json"
-                output = root / "Results" / "Out_house_run01.csv"
-                record = {"schema": 1, "request": child, "phase": phase, "status": "completed" if phase == "completed" else "needs_attention",
-                          "issues": [], "guards": guards, "artifacts": {}, "warnings": [], "variant": "VC1",
-                          "runs": [{"number": 1, "status": "running", "csv": output.name}]}
-                if phase != "native_saved":
-                    output.write_text("recorded output", encoding="utf-8")
-                    record["runs"][0].update(status="returned", native={"warnings": []})
-                    record["output_guards"] = {"csv": fingerprint(output)}
-                manifest.write_text(json.dumps(record), encoding="utf-8")
-                before = manifest.read_bytes()
-                if corrupt: output.write_text("changed output", encoding="utf-8")
-                with patch.object(house_flow, "_prepare", return_value=(paths, plan)), \
-                        patch.object(house_flow, "read_house_pv_scene", return_value=scene), \
-                        patch.object(house_flow, "_verify_new"), \
-                        patch.object(house_flow, "_annual", return_value={"metrics": {"diagnostic_flags": []}}) as annual:
-                    result = run_sourced_house_task(store, store.components, cli, request=current, dry_run=False,
-                                                    confirm=True, resume=True, retry_simulation=phase == "native_saved")
-                cli.run_simulation.assert_not_called()
-                self.assertIsNotNone(result["house"], result)
-                self.assertEqual(result["house"]["runs"], record["runs"], result)
-                if phase == "native_saved":
-                    self.assertEqual(result["status"], "needs_attention", result)
-                    self.assertIn("no remaining trial executions", result["house"]["issues"][0])
-                    cli.version.assert_called_once_with(allow_window_creation=True)
-                    cli.license_info.assert_called_once_with(allow_window_creation=True)
-                    annual.assert_not_called()
-                else:
-                    cli.version.assert_not_called()
-                    cli.license_info.assert_not_called()
-                    if phase == "completed": self.assertEqual(manifest.read_bytes(), before)
-                    else: self.assertEqual(json.loads(manifest.read_bytes())["phase"], "completed")
-                    if corrupt:
-                        self.assertFalse(result["native_consumption_verified"])
-                        self.assertIn("Recorded native outputs changed", result["house"]["issues"][0])
-                        annual.assert_not_called()
-                    else:
-                        self.assertEqual((result["status"], result["stage"]), ("completed", "completed"), result)
-                        self.assertTrue(result["native_consumption_verified"])
-                        annual.assert_called_once_with(output, output.with_suffix(".pdf"), child, plan, "VC1", require_pdf=False)
-if __name__ == "__main__": unittest.main()
+
+
+if __name__ == "__main__":
+    unittest.main()

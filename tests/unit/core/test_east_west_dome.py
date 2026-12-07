@@ -72,8 +72,8 @@ class EastWestDomeTests(unittest.TestCase):
     def test_tool_budget_preserved(self) -> None:
         all_tools = {name for group in TOOL_GROUPS.values() for name in group}
         default_tools = all_tools - set(TOOL_GROUPS["Admin & Diagnostics"]) - set(TOOL_GROUPS["Expert & Low-Level"])
-        self.assertEqual(len(default_tools), 28)
-        self.assertEqual(len(all_tools), 76)
+        self.assertEqual(len(default_tools), 24)
+        self.assertEqual(len(all_tools), 34)
 
     def test_opposite_azimuth_and_paired_dome_orientation_validation(self) -> None:
         self.assertEqual(opposite_azimuth_deg(90.0), -90.0)

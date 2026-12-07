@@ -943,10 +943,10 @@ class SpecialLoadsAndOutagesTests(unittest.TestCase):
         import os
         from pathlib import Path
         import tempfile
-        from unittest.mock import patch
-        from pvsyst_auto.api import context as api_context
         from pvsyst_auto.api.schemas import GridAvailabilityProfile, GridStorageUpdates
-        from pvsyst_auto.api.storage import pvsyst_create_grid_storage_variant
+        from pvsyst_auto.components.store import ComponentStore
+        from pvsyst_auto.energy.storage import create_grid_storage_variant
+        from pvsyst_auto.project.variants import VariantStore
         with tempfile.TemporaryDirectory() as td:
             ws = Path(td) / "ws"
             (ws / "Projects").mkdir(parents=True)
@@ -955,16 +955,13 @@ class SpecialLoadsAndOutagesTests(unittest.TestCase):
             (ws / "Projects" / "Fixture.VC0").write_bytes((ROOT.format(root_flags="$00080000") + ARRAY + STORAGE_SYSTEM + SNAPSHOT_LOAD
                  + GRID_STORAGE.format(strategy="WeakGrid", unavail=OLD_UNAVAIL) + CLOSE) .replace("\n", "\r\n").encode("utf-8"))
             (ws / "ComposPV" / "Batteries" / "Fixture.BTR").write_text(BTR, encoding="utf-8", newline="")
-            stub_cli = Path(td) / "PVsystCLI.exe"
-            stub_cli.write_bytes(b"stub")
             declaration = GridAvailabilityProfile(mode="generated", year=2023, outage_count=4)
-            api_context._cli = None
-            try:
-                with patch.dict(os.environ, {"PVSYST_WORKSPACE": str(ws), "PVSYST_CLI": str(stub_cli)}):
-                    result = pvsyst_create_grid_storage_variant("Fixture.PRJ", "VC0", "VC1", GridStorageUpdates(strategy="weak_grid"),
-                        dry_run=False, availability=declaration)
-            finally:
-                api_context._cli = None
+            store = VariantStore(ws, ComponentStore(ws))
+            result = create_grid_storage_variant(
+                store, project="Fixture.PRJ", source_variant="VC0", new_variant="VC1",
+                updates=GridStorageUpdates(strategy="weak_grid").model_dump(exclude_none=True),
+                dry_run=False, availability=declaration.model_dump(exclude_none=True),
+            )
         self.assertEqual((result["status"], result["grid_availability"]["outage_count"], result["grid_availability"]["seed"]), ("created", 4, 42))
     def test_generated_weak_grid_outage_availability_is_deterministic(self) -> None:
         decl = {"mode": "generated", "year": 2024, "outage_count": 20,

@@ -15,8 +15,8 @@ Windows 下配合本地 PVsyst 8 使用的 **100% 纯无头化（Headless）** M
 | 要做的事 | 入口工具 | 详细文档 |
 |---|---|---|
 | 基于厂家产品手册构建独立器件库（`.PAN`/`.OND`/`.BTR` + `.bess.json`），支持 **PDF/文本混合规格书解析（`pvsyst-catalog extract`，可选 `[pdf]` `pypdf` 及扫描件 LLM 视觉接力）**、三级缺失字段主动追问、不静默填默认值、跨字段物理一致性校验与笔误纠错建议，以及一键同步至工作区 `ComposPV/` | `pvsyst-catalog` CLI（`extract` / `audit` / `build` / `list` / `sync`） | [独立器件库说明](docs/workflows-guide.md#7-测试ci-验证与发版) |
-| 基于器件库执行光伏/逆变器硬门禁自动选型，或零模板执行固定倾角、地面棚架/跟踪器（多朝向、3D 地块 / DXF / **KML·KMZ·GeoJSON 红线 `gis_name`**、**免 Key Open-Meteo `auto_dem` + 离线磁盘缓存**、MV/HV 变压器）及 **Stand-Alone 离网光储柴微网（`scope="stand_alone"`）**，支持仿真前 3D HTML 预览（`preview_html_name`）、**施工图级原生 AutoCAD R2000 `.DXF` 总平导出（`dxf_output_name`）、矢量 SVG/DXF 电气一次单线图（`sld_output_name`）、3D 电缆路由与 IEC 选径 BOM 以及可选 PVsyst 交直流线损闭环回填（`apply_cabling_feedback=true`）** | `pvsyst_suggest_sizing`（`catalog_selection`）、`pvsyst_prepare_design_project`、`pvsyst_simulate_design` | [单方案设计输入](docs/workflows-guide.md#1-单方案设计输入与全年流程) |
-| 配置多级 MV/HV 变压器与 ISO 60228 集电线缆（内置 PVsyst 8.1.7 `PNomInvAC` 损耗基准、80%–200% 容量区间、≤1% 铁损 / ≤5% 铜损与 HV ≥ MV 电压校验）、原地跨朝向转换（固定/季节/棚架/单轴/双轴），或写入光谱修正、随机故障与原生 `TEcoEvaluation` PDF 财务页 | `pvsyst_configure_transformers`、`pvsyst_convert_orientation`、`pvsyst_update_variant_parameters` | [工具参考](docs/tool-reference.md) |
+| 基于器件库执行光伏/逆变器硬门禁自动选型，或零模板执行固定倾角、地面棚架/跟踪器（多朝向、3D 地块 / DXF / **KML·KMZ·GeoJSON 红线 `gis_name`**、**免 Key Open-Meteo `auto_dem` + 离线磁盘缓存**、MV/HV 变压器）及 **Stand-Alone 离网光储柴微网（`scope="stand_alone"`）**，支持生成离线 3D HTML 预览（`preview_html_name`）、**施工图级原生 AutoCAD R2000 `.DXF` 总平导出（`dxf_output_name`）、矢量 SVG/DXF 电气一次单线图（`sld_output_name`）、3D 电缆路由与 IEC 选径 BOM 以及可选 PVsyst 交直流线损闭环回填（`apply_cabling_feedback=true`）** | `pvsyst_suggest_sizing`（`catalog_selection`）、`pvsyst_simulate_design` | [单方案设计输入](docs/workflows-guide.md#1-单方案设计输入与全年流程) |
+| 配置多级 MV/HV 变压器与 ISO 60228 集电线缆（内置 PVsyst 8.1.7 `PNomInvAC` 损耗基准、80%–200% 容量区间、≤1% 铁损 / ≤5% 铜损与 HV ≥ MV 电压校验），或写入光谱修正、随机故障与原生 `TEcoEvaluation` PDF 财务页 | `pvsyst_simulate_design`、`pvsyst_run_engineering_task`、`pvsyst_update_variant_parameters` | [工具参考](docs/tool-reference.md) |
 | 按电气参数筛选工作区/内置组件，或按规格书无模板合成自定义 `.PAN`（支持 `TOPCon`/`HJT`/`IBC`/`PERC` 技术 Gamma 锚点、AR 镀膜 IAM 预设或自定义 `IAMMode=UserProfile`、IEC 61853 200 W/m² 低辐照 `RSerie`/`Gamma` 校准与 `muGamma` 温度系数标定）/ `.OND`（单/三电压 + 温控降额与过载 `Flags` bit 18/19）/ 锂电 `.BTR`（`NCellSerie <= 48` 分块 + 自定义倍率/温度/循环曲线与 SOC/温限），全部支持通过 `advanced_physics` 传入 | `pvsyst_list_components`、`pvsyst_build_sourced_component`、`pvsyst_update_component` | [规格书组件构建](docs/workflows-guide.md#2-基于规格书引用创建自定义-pan--ond--btr-组件) |
 | 拉取权威气象数据（`Open-Meteo ERA5`、`PVGIS v5.3 TMY`、`NASA POWER`）并支持单次调用一键制备 `.SIT`/`.MET`（`prepare=true`） | `pvsyst_resolve_location`、`pvsyst_acquire_weather`、`pvsyst_prepare_weather` | [气象文件制备](docs/workflows-guide.md#3-站点与标准逐时亚小时气象制备pvsyst_prepare_weather) |
 | 单次 CLI 批量参数扫描（倾角、间距、反照率、积灰、限发、MPPT），支持**跨运行隔离 SHA-256 缓存（`use_cache=true`）**与**两阶段 RBF 代理模型粗筛 + Top-K 实机复核（`surrogate_top_k`）**，输出曲线数据与自动排序 | `pvsyst_run_batch_sweep` | [工具参考](docs/tool-reference.md) |
@@ -25,12 +25,11 @@ Windows 下配合本地 PVsyst 8 使用的 **100% 纯无头化（Headless）** M
 | 评估固定/分时（TOU）/**8760h 及 15 分钟现货电价（`mode="spot"`）**/两部制需量电价、**多路收益叠加 `revenue_stacking`（容量电价/租赁、辅助服务功率与 SOC 预留带、固定 PPA / 双向 CfD / Floor-Collar 精确对冲与尾期现货衔接）**、25 年储能 SOH 衰减/分批补容与独立度电成本 LCOS（`bess_augmentation`）、可组合项目融资（增值税/所得税/贷款/DSCR/LLCR/股权 IRR）、Rust `rayon` 蒙特卡洛与龙卷风风险分析、敏感性、25 年现金流、LCOE、NPV、多根 IRR 与回收期 | `pvsyst_evaluate_economics` | [工具参考](docs/tool-reference.md) |
 | 一站式运行端到端光伏/光储可研（组件合成 → 仿真/断点复用 → 诊断 → 光储寻优 → 经济性 → 中英双语 Plotly 交互报告 + 活公式 `.xlsx` 底稿含 `Bankable_DSCR` / `BESS_Augmentation_LCOS` / `Monte_Carlo_Risk` / `Spot_Revenue_Stacking` / **`Electrical_BOM_Cables`** 银行级伴随工作表 + **离线单文件 3D 地形阴影、8760h 热力图与现货储能调度 HTML 预览** + **DXF/SLD** ZIP 交付打包） | `pvsyst_run_feasibility_study`、`pvsyst_generate_report`、`pvsyst_export_engineering_delivery` | [工程修订与交付](docs/workflows-guide.md#6-多方案对比简报预审与工程交付打包) |
 | 生成屋顶光伏与周边遮挡 3D 场景（支持显式坐标或工商业屋面一键自动排布 `auto_layout` + 自动编串）、原生导入并跑全年阴影仿真（`linear` 或 `module_layout`） | `pvsyst_run_house_task` | [住宅建模任务](docs/workflows-guide.md#4-住宅-3d-场景端到端任务pvsyst_run_house_task) |
-| 准备逐时或亚小时（`5/10/15/30 min`）气象、配置家用电器/概率分布负荷或弱电网停电序列，并评估 AC 耦合光储方案 | `pvsyst_prepare_weather`、`pvsyst_create_native_load_variant`、`pvsyst_create_grid_storage_system` | [AC 光储评估](docs/workflows-guide.md#5-ac-耦合光储工程pvsyst_run_engineering_task--engineering-storage) |
-| 在同一场地（地面 `ground_sheds`/`ground_tracker`/`ground_dome` 或工商业屋面 `roof_flush`/`roof_flat_tilted`/`roof_flat_dome`）与统一气象约束下，自动对比排布、限容淘汰并输出排名与 HTML/Excel 报告 | `pvsyst_compare_design_options` | [工具参考](docs/tool-reference.md) |
-| 读取现有工程参数、执行存量电站改造（更换组件/逆变器、重配组串、DC/AC 线缆、MV/HV 变压器、双面/老化与基线 A/B 对比）或多方案结果横评 | `pvsyst_project_handoff`、`pvsyst_run_engineering_task`、`pvsyst_compare_engineering_scenarios` | [多方案对比](docs/workflows-guide.md#6-多方案对比简报预审与工程交付打包) |
-| 可研简报核对与固定分块拼装（需 `expert` 组） | `pvsyst_review_engineering_brief`、`pvsyst_prepare_block_project` | [工程简报预审](docs/workflows-guide.md#6-多方案对比简报预审与工程交付打包) |
+| 准备逐时或亚小时（`5/10/15/30 min`）气象（`expert`）并配置 `WeakGrid` / `PeakShaving` / `PowerShift` AC 耦合光储方案 | `pvsyst_acquire_weather`、`pvsyst_create_grid_storage_system` | [AC 光储评估](docs/workflows-guide.md#5-ac-耦合光储工程pvsyst_run_engineering_task--engineering-storage) |
+| 在同一场地（地面 `ground_sheds`/`ground_tracker`/`ground_dome` 或工商业屋面 `roof_flush`/`roof_flat_tilted`/`roof_flat_dome`）与统一气象约束下，自动对比排布与经济性（`expert`） | `pvsyst_compare_design_options` | [工具参考](docs/tool-reference.md) |
+| 读取现有工程参数、执行存量电站改造（更换组件/逆变器、重配组串、DC/AC 线缆、MV/HV 变压器、双面/老化与基线 A/B 对比）或对比结果 CSV | `pvsyst_project_handoff`、`pvsyst_run_engineering_task`、`pvsyst_read_results` | [工程修订与交付](docs/workflows-guide.md#6-多方案对比简报预审与工程交付打包) |
 
-服务默认仅注册 **8 个默认核心组共 28 个高频工具**（经无损压缩与深层 `$defs` 渐进式披露后仅 ~41 KB / ~1.03 万 tokens，降幅 -89.5%，深层嵌套字段可通过 `pvsyst://schemas/index` 与 `pvsyst://schemas/{schema_name}` 按需读取，运行时仍保持 100% 完整 Pydantic 强校验）；`PVSYST_TOOL_GROUPS` 支持预设或显式组列表：设为 `core` 加载 12 个超精简旗舰入口（~21 KB），单独设置 `admin` 或 `expert` 只加载对应组，设置 `PVSYST_TOOL_GROUPS=all` 可加载全部 **76 个工具**（~87 KB）；若要保留默认组并追加 `expert`，请完整写成 `setup,projects,components,weather,storage,simulation,results,engineering,expert`。从 `v0.1.0` 升级的完整迁移说明见[工具参考中的升级小节](docs/tool-reference.md#upgrading-from-v010)。
+服务默认仅注册 **8 个默认核心组共 24 个高频工具**（经无损压缩与深层 `$defs` 渐进式披露后仅 ~42 KB / ~1.05 万 tokens，较 `v0.43` 降幅 -89.3%，深层嵌套字段可通过 `pvsyst://schemas/index` 与 `pvsyst://schemas/{schema_name}` 按需读取，运行时仍保持 100% 完整 Pydantic 强校验）；`PVSYST_TOOL_GROUPS` 支持预设或显式组列表：设为 `core` 加载 12 个超精简旗舰入口（~23 KB），单独设置 `admin` 或 `expert` 只加载对应组，设置 `PVSYST_TOOL_GROUPS=all` 可加载全部 **34 个工具**（~60 KB）；若要保留默认组并追加 `expert`，请完整写成 `setup,projects,components,weather,storage,simulation,results,engineering,expert`。详见[工具参考](docs/tool-reference.md)。
 
 ## 安装与环境准备
 
@@ -155,12 +154,12 @@ $env:PVSYST_WORKSPACE = 'C:\path\to\PVsyst8.1_Data'
 
 ### 按需调整暴露的工具组
 
-未配置 `PVSYST_TOOL_GROUPS` 时，服务默认仅暴露 **28 个高频核心工具**（涵盖 `setup`、`projects`、`components`、`weather`、`storage`、`simulation`、`results`、`engineering` 八个默认组，线上精简 Schema 仅 ~41 KB），大幅减少 LLM 上下文占用。可通过 `env` 中的 `PVSYST_TOOL_GROUPS` 精确控制；显式列出的组会替换默认组：
+未配置 `PVSYST_TOOL_GROUPS` 时，服务默认仅暴露 **24 个高频核心工具**（涵盖 `setup`、`projects`、`components`、`weather`、`storage`、`simulation`、`results`、`engineering` 八个默认组，线上精简 Schema 仅 ~42 KB），大幅减少 LLM 上下文占用。可通过 `env` 中的 `PVSYST_TOOL_GROUPS` 精确控制；显式列出的组会替换默认组：
 
-- `"PVSYST_TOOL_GROUPS": "core"`：超精简预设，仅加载 12 个最高频旗舰入口（~21 KB）。
-- `"PVSYST_TOOL_GROUPS": "all"`：加载全部 **76 个工具**（包含默认组及 `admin`、`expert`，精简后 ~87 KB）。
-- `"PVSYST_TOOL_GROUPS": "setup,projects,components,weather,storage,simulation,results,engineering,expert"`：保留默认组并追加 `expert`，共 72 个工具。
-- `"PVSYST_TOOL_GROUPS": "setup,engineering,results"`：只加载这三组的 12 个工具。
+- `"PVSYST_TOOL_GROUPS": "core"`：超精简预设，仅加载 12 个最高频旗舰入口（~23 KB）。
+- `"PVSYST_TOOL_GROUPS": "all"`：加载全部 **34 个工具**（包含默认组及 `admin`、`expert`，精简后 ~60 KB）。
+- `"PVSYST_TOOL_GROUPS": "setup,projects,components,weather,storage,simulation,results,engineering,expert"`：保留默认组并追加 `expert`，共 30 个工具。
+- `"PVSYST_TOOL_GROUPS": "setup,engineering,results"`：只加载这三组的 11 个工具。
 
 合法的组名（区分大小写）：`setup`、`projects`、`components`、`weather`、`storage`、`simulation`、`results`、`engineering`、`admin`、`expert`（或预设 `core` / `all`）。传了空项、重复项或拼错的组名会在启动时直接报错退出，免得静默漏挂工具。
 - 可选环境变量 `"PVSYST_STATE_DIR": "C:/path/to/pvsyst-mcp-state"`：设置后将 `.mcp-component-index.json`、组件备份及变体备份隔离存储到工作区外按路径哈希命名的独立目录（不设时默认保持写入工作区内，完全向后兼容）。

@@ -333,7 +333,7 @@ class TouPlannerAndBessOptimizeTests(unittest.TestCase):
                 tariff = EconomicsTariffConfig(mode="tou", import_tariff=0.5, tou_schedule=[
                     {"name": "valley", "hours": list(range(8)), "import_rate": 0.1, **restriction},
                     {"name": "peak", "hours": list(range(16, 24)), "import_rate": 1.0}])
-                with patch("pvsyst_auto.api.simulation.cli") as mock_cli, patch("pvsyst_auto.api.simulation.variant_store"):
+                with patch("pvsyst_auto.api.storage.cli") as mock_cli, patch("pvsyst_auto.api.storage.variant_store"):
                     mock_cli.return_value.workspace = self.root
                     with self.assertRaisesRegex(ValueError, "month.*day"):
                         pvsyst_optimize_bess_sizing(baseline_csv=csv_path.name, installed_dc_kw=120, bess_kwh_values=[100],
@@ -393,8 +393,8 @@ class TouPlannerAndBessOptimizeTests(unittest.TestCase):
                       pcs_kw_values=[50], tariff=EconomicsTariffConfig(mode="self_consumption_flat", import_tariff=1),
                       financial=EconomicsFinancialConfig(fixed_capex=1000), verify_top_k=2,
                       verify_config=BessVerifyConfig(project="Demo.PRJ", source_variant="VC0", battery_file_name="Cell.BTR", battery_unit_kwh=100))
-        with patch("pvsyst_auto.api.simulation.cli", return_value=fake_cli), \
-             patch("pvsyst_auto.api.simulation.variant_store", return_value=store), \
+        with patch("pvsyst_auto.api.storage.cli", return_value=fake_cli), \
+             patch("pvsyst_auto.api.storage.variant_store", return_value=store), \
              patch("pvsyst_auto.energy.system.create_grid_storage_system", return_value={"status": "created"}) as create:
             preview = pvsyst_optimize_bess_sizing(**kwargs)
             result = pvsyst_optimize_bess_sizing(**kwargs, dry_run=False, confirm=True)
@@ -491,8 +491,8 @@ class TouPlannerAndBessOptimizeTests(unittest.TestCase):
         csv_path = _write_pv_load_csv(self.root / "Results" / "blocked.csv", days=2)
         fake_cli = MagicMock(workspace=self.root)
         fake_cli.run_simulation.side_effect = RuntimeError("unexpected simulation")
-        with patch("pvsyst_auto.api.simulation.cli", return_value=fake_cli), \
-             patch("pvsyst_auto.api.simulation.variant_store"), \
+        with patch("pvsyst_auto.api.storage.cli", return_value=fake_cli), \
+             patch("pvsyst_auto.api.storage.variant_store"), \
              patch("pvsyst_auto.energy.system.create_grid_storage_system", return_value={"status": "blocked", "issues": ["battery missing"]}):
             with self.assertRaisesRegex(ValueError, "battery missing"):
                 pvsyst_optimize_bess_sizing(baseline_csv=csv_path.name, installed_dc_kw=100, bess_kwh_values=[100], pcs_kw_values=[50],
@@ -577,8 +577,8 @@ class TouPlannerAndBessOptimizeTests(unittest.TestCase):
         proj_dir.mkdir(exist_ok=True)
         (proj_dir / "Demo.VC1").write_text("existing\n", encoding="utf-8")
         fake_cli = MagicMock(workspace=self.root)
-        with patch("pvsyst_auto.api.simulation.cli", return_value=fake_cli), \
-             patch("pvsyst_auto.api.simulation.variant_store"):
+        with patch("pvsyst_auto.api.storage.cli", return_value=fake_cli), \
+             patch("pvsyst_auto.api.storage.variant_store"):
             with self.assertRaisesRegex(FileExistsError, "already exists"):
                 pvsyst_optimize_bess_sizing(baseline_csv=csv_path.name, installed_dc_kw=100, bess_kwh_values=[100], pcs_kw_values=[50],
                     tariff=EconomicsTariffConfig(mode="self_consumption_flat", import_tariff=1),
@@ -598,8 +598,8 @@ class TouPlannerAndBessOptimizeTests(unittest.TestCase):
             return {}
         fake_cli2 = MagicMock(workspace=self.root)
         fake_cli2.run_simulation.side_effect = fake_run
-        with patch("pvsyst_auto.api.simulation.cli", return_value=fake_cli2), \
-             patch("pvsyst_auto.api.simulation.variant_store", return_value=VariantStore(self.root, ComponentStore(self.root))), \
+        with patch("pvsyst_auto.api.storage.cli", return_value=fake_cli2), \
+             patch("pvsyst_auto.api.storage.variant_store", return_value=VariantStore(self.root, ComponentStore(self.root))), \
              patch("pvsyst_auto.energy.system.create_grid_storage_system", return_value={"status": "created"}):
             res2 = pvsyst_optimize_bess_sizing(baseline_csv=csv_path.name, installed_dc_kw=100, bess_kwh_values=[100], pcs_kw_values=[50],
                 tariff=EconomicsTariffConfig(mode="self_consumption_flat", import_tariff=1),

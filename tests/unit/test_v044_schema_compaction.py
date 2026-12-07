@@ -140,7 +140,7 @@ class TestV044SchemaCompaction(unittest.TestCase):
             "p50_p90": None,
         })
 
-        # 3. Discriminated unions (wall obstacle, household & probability loads) validate cleanly under Draft 2020-12
+        # 3. Discriminated unions (wall obstacle) validate cleanly under Draft 2020-12
         jsonschema.Draft202012Validator(tools["pvsyst_run_house_task"]).validate({
             "spec": {
                 "new_project": "House.PRJ",
@@ -150,18 +150,6 @@ class TestV044SchemaCompaction(unittest.TestCase):
                 "layout": {"tables": []},
                 "obstacles": [{"kind": "wall", "name": "W1", "start_m": [0, 0, 0], "end_m": [5, 0, 0], "height_m": 2.0}],
             }
-        })
-        jsonschema.Draft202012Validator(tools["pvsyst_create_native_load_variant"]).validate({
-            "project": "Demo.PRJ",
-            "source_variant": "VC0",
-            "new_variant": "VC1",
-            "load": {"mode": "household", "appliances": []},
-        })
-        jsonschema.Draft202012Validator(tools["pvsyst_create_native_load_variant"]).validate({
-            "project": "Demo.PRJ",
-            "source_variant": "VC0",
-            "new_variant": "VC1",
-            "load": {"mode": "probability", "daily_energy_kwh": 12.0},
         })
 
     def test_recursive_root_and_self_referencing_defs_resolve_cleanly(self) -> None:
@@ -218,8 +206,8 @@ class TestV044SchemaCompaction(unittest.TestCase):
         async def _check() -> None:
             for srv, expected_count, max_wire_bytes in (
                 (core_srv, 12, 32_000),
-                (def_srv, 28, 65_000),
-                (all_srv, 76, 130_000),
+                (def_srv, 24, 55_000),
+                (all_srv, 34, 75_000),
             ):
                 tools = await srv.list_tools()
                 self.assertEqual(len(tools), expected_count)
@@ -233,7 +221,7 @@ class TestV044SchemaCompaction(unittest.TestCase):
             idx_core = json.loads((await core_srv.read_resource("pvsyst://schemas/index"))[0].content)
             idx_all = json.loads((await all_srv.read_resource("pvsyst://schemas/index"))[0].content)
             self.assertEqual(idx_core["count"], idx_all["count"])
-            self.assertGreaterEqual(idx_core["count"], 120)
+            self.assertGreaterEqual(idx_core["count"], 100)
 
             # Full schema resource preserves Draft 2020-12 nullability (including const/Literal|None) & resolves all transitive $defs
             fin = json.loads((await def_srv.read_resource("pvsyst://schemas/EconomicsFinancialConfig"))[0].content)

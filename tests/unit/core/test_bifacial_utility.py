@@ -603,8 +603,7 @@ class BifacialAndUtilityTests(unittest.TestCase):
         self.assertEqual(sim["metrics"]["year"], 1990)
         self.assertEqual(sim["metrics"]["requested_year"], 2025)
 
-    def test_prepare_and_review_synthetic_from_site_both_scopes(self):
-        from pvsyst_auto.engineering.review import review_project_inputs
+    def test_prepare_synthetic_from_site_both_scopes(self):
         from pvsyst_auto.project.synthesize import assert_no_pending_synthetic_bootstrap
         cli = self._seed_multi_orientation_assets()
         for p in (self.root / "Meteo").glob("*.MET"):
@@ -621,10 +620,6 @@ class BifacialAndUtilityTests(unittest.TestCase):
             self.assertTrue(pp.get("bootstrap_met"))
             with self.assertRaises(ValueError):
                 assert_no_pending_synthetic_bootstrap(self.store, prj)
-            rev = review_project_inputs(self.store, project=prj, variant=pp["variant"],
-                                        preparation_manifest_name=Path(pp["manifest"]).name)
-            self.assertIn(rev["status"], ("matches", "needs_review"), (scope, rev))
-            self.assertEqual(rev["issues"], [])
 
     def test_non_transient_cli_errors_do_not_retry(self):
         from pvsyst_auto.native.cli import _is_transient_simulation_abort

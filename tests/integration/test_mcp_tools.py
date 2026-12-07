@@ -17,7 +17,6 @@ from pvsyst_auto.api.schemas import (
     HouseTaskRequest,
     SingleDesignRequest,
     SoilingUpdates,
-    SourcedHouseTaskRequest,
 )
 from tests._fixtures import build_grid_vc0, init_workspace, roof_mesh, write_utf8_crlf
 from tests.integration._session import decode_reply, mcp_session
@@ -125,60 +124,29 @@ class McpToolIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 (batch / name).write_text(BATCH_SUMMARY, encoding="utf-8")
             async with mcp_session(root, cli, tool_groups="all") as session:
                 for name in ("semicolon.csv", "comma.csv"):
-                    err, page = decode_reply(await session.call_tool("pvsyst_read_rows", {"csv_name": name, "offset": 1, "limit": 2}))
-                    self.assertFalse(err, page)
-                    self.assertEqual(page["total"], 5)
-                    self.assertEqual(page["rows"], [["2024-01-01 01:00:00", 2.0, 0.6], ["2024-02-29 23:59:00", None, 0.7]])
                     err, summary = decode_reply(await session.call_tool("pvsyst_read_results", {"csv_name": name}))
                     self.assertFalse(err, summary)
                     self.assertEqual((summary["rows"], summary["summary"]["E_Grid"]["sum"], summary["summary"]["E_Grid"]["missing_samples"]), (5, 10, 1))
                 err, msg = decode_reply(await session.call_tool("pvsyst_read_results", {"csv_name": "strict-a.csv", "compare_to": "strict-b.csv"}))
                 self.assertTrue(err)
                 self.assertIn("Invalid timestamp", msg)
-                for name in (indexed, unindexed):
-                    err, data = decode_reply(await session.call_tool("pvsyst_read_batch_results", {"summary_name": name}))
-                    self.assertFalse(err, data)
-                    self.assertEqual([r["id"] for r in data["scenarios"]], ["SIM_1", "SIM_2"])
-                for bad in ("notes.csv", "_DEMO_BatchParams_0.CSV", "../" + indexed):
-                    err, _ = decode_reply(await session.call_tool("pvsyst_read_batch_results", {"summary_name": bad}))
-                    self.assertTrue(err)
-
-    async def test_engineering_brief_and_sourced_preserve_boundaries(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            cli = root / "PVsystCLI.exe"
-            cli.write_bytes(b"fake")
-            brief = {
-                "sources": [{"id": "report", "title": "120MW Brief", "locator": "p14"}],
-                "claims": [
-                    {"id": "m", "field": "module_count", "scope": "project", "value": 218690, "unit": "count", "source_id": "report", "pdf_page": 15, "excerpt": "218690"},
-                    {"id": "s", "field": "modules_per_string", "scope": "project", "value": 26, "unit": "count", "source_id": "report", "pdf_page": 15, "excerpt": "26"},
-                    {"id": "p", "field": "module_power_w", "scope": "project", "value": 550, "unit": "W", "source_id": "report", "pdf_page": 15, "excerpt": "550"},
-                    {"id": "i", "field": "inverter_count", "scope": "project", "value": 320, "unit": "count", "source_id": "report", "pdf_page": 15, "excerpt": "320"},
-                    {"id": "u", "field": "inverter_power_kw", "scope": "project", "value": 300, "unit": "kW", "source_id": "report", "pdf_page": 15, "excerpt": "300"},
-                ],
-                "blocks": [{"id": "b1", "count": 24, "strings_per_block": 270, "inverters_per_block": 10, "source_id": "report", "pdf_page": 105, "excerpt": "24 x 270 x 10"}],
-            }
-            house = {"kind": "mesh", "meshes": [{"name": "m", "vertices": [[0, 0, 0], [1, 0, 0], [1, 1, 0]], "triangles": [[0, 1, 2]]}]}
-            layout = {"module_rows": 1, "module_columns": 1, "orientation": "portrait", "row_spacing_m": 0, "column_spacing_m": 0, "origin_m": [0, 0, 0], "roof_mesh": "m"}
-            async with mcp_session(root, cli, tool_groups="all") as session:
-                err, data = decode_reply(await session.call_tool("pvsyst_review_engineering_brief", {"brief": copy.deepcopy(brief)}))
-                self.assertFalse(err, data)
-                self.assertEqual(data["status"], "blocked")
-                checks = {item["code"]: item for item in data["checks"]}
-                self.assertEqual(checks["whole_strings"]["full_strings"], 8411)
-                self.assertEqual(checks["module_dc_capacity"]["calculated"], 120279.5)
-                self.assertNotIn("engineering_certified", data)
-                # Preserve source hardware mode reaches native_preflight and writes nothing
-                spec = {"new_project": "House.PRJ", "variant_name": "v", "house": house, "layout": layout,
-                        "prepare_mode": "preserve_source_hardware", "source_project": "Src.PRJ", "source_variant": "Src.VC0", "design": {"year": 1990}}
-                err, preserve = decode_reply(await session.call_tool("pvsyst_run_sourced_house_task", {"spec": spec, "dry_run": True}))
-                self.assertFalse(err, preserve)
-                self.assertEqual((preserve["status"], preserve["stage"]), ("blocked", "native_preflight"))
-                self.assertEqual(list(root.iterdir()), [cli])
+            from pvsyst_auto.native.cli import is_batch_summary_name, parse_batch_results, read_result_page
+            for name in ("semicolon.csv", "comma.csv"):
+                page = read_result_page(results / name, ["E_Grid", "PR"], 1, 2)
+                self.assertEqual(page["total"], 5)
+                self.assertEqual(page["rows"], [["2024-01-01 01:00:00", 2.0, 0.6], ["2024-02-29 23:59:00", None, 0.7]])
+            for name in (indexed, unindexed):
+                self.assertTrue(is_batch_summary_name(name))
+                data = parse_batch_results(batch / name)
+                self.assertEqual([r["id"] for r in data["scenarios"]], ["SIM_1", "SIM_2"])
+            from pvsyst_auto.project.paths import safe_filename
+            for bad in ("notes.csv", "_DEMO_BatchParams_0.CSV"):
+                self.assertFalse(is_batch_summary_name(bad))
+            with self.assertRaises(ValueError):
+                safe_filename("../" + indexed, ".csv")
 
     def test_window_policy_and_obstacle_schemas(self):
-        for model in (HouseTaskRequest, SourcedHouseTaskRequest):
+        for model in (HouseTaskRequest,):
             self.assertIsNone(model.model_fields["allow_window_creation"].default)
             self.assertIsNone(model.model_fields["report_pdf"].default)
             self.assertEqual(model.model_construct(allow_window_creation=False).model_dump(exclude_none=True)["allow_window_creation"], False)
@@ -273,10 +241,9 @@ class McpToolIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 rejected_calls = (
                     ("pvsyst_license_activate", {"key": "k", "confirm": 1}),
                     ("pvsyst_run_simulation", {"project": "A.PRJ", "variant": "VC0", "csv_name": "out", "allow_window_creation": "false"}),
-                    ("pvsyst_read_rows", {"csv_name": "sample.csv", "offset": True}),
-                    ("pvsyst_read_rows", {"csv_name": "sample.csv", "limit": 10.0}),
-                    ("pvsyst_create_site", {"site_name": "S", "latitude": True, "longitude": 10, "weather_csv_name": "m.csv", "sit_name": "s.sit"}),
-                    ("pvsyst_build_monthly_weather", {"filename": "m.csv", "global_h": [True] * 12, "temperature": [20] * 12}),
+                    ("pvsyst_list_components", {"component_type": "PAN", "offset": True}),
+                    ("pvsyst_list_components", {"component_type": "PAN", "limit": 10.0}),
+                    ("pvsyst_acquire_weather", {"csv_name": "w.csv", "year": 2024, "latitude": True, "longitude": 10}),
                     ("pvsyst_update_component", {"component_type": "OND", "filename": "a.OND", "updates": {},
                                                  "curve_updates": {"Converter/ProfilPIO": [[True, 0], [1, 1], [2, 2], [3, 3]]}}),
                     ("pvsyst_update_variant_parameters", {"project": "A.PRJ", "variant": "VC0",
@@ -287,13 +254,6 @@ class McpToolIntegrationTests(unittest.IsolatedAsyncioTestCase):
                         err, msg = decode_reply(await session.call_tool(tool_name, arguments))
                         self.assertTrue(err, msg)
 
-                # Integer values in StrictNum parameters pass schema validation cleanly
-                err, monthly = decode_reply(await session.call_tool("pvsyst_build_monthly_weather", {
-                    "filename": "monthly_int.csv", "global_h": [100] * 12, "temperature": [20] * 12,
-                }))
-                self.assertFalse(err, monthly)
-                self.assertTrue((root / "Meteo" / "monthly_int.csv").is_file())
-
                 err, sfi = decode_reply(await session.call_tool("pvsyst_build_sfi", {"filename": "check.sfi"}))
                 self.assertFalse(err, sfi)
                 self.assertTrue((root / "Models" / "check.sfi").is_file())
@@ -301,11 +261,11 @@ class McpToolIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 # Verify workspace RLock is held across multi-step operations
                 current_cli = api_context.cli()
                 lock_states = []
-                with patch("pvsyst_auto.api.projects.read_house_pv_scene",
+                with patch("pvsyst_auto.api.weather.download_weather",
                            side_effect=lambda *_a, **_k: (lock_states.append(current_cli._lock._is_owned()),
-                                                          {"create_arguments": {"string_layout": {"tables": []}}})[1]):
-                    err, blocked = decode_reply(await session.call_tool("pvsyst_import_house_pv_scene", {
-                        "scene_name": "s.pvc2", "variant_name": "V", "shading_mode": "linear",
+                                                          {"status": "blocked", "issues": ["mock"]})[1]):
+                    err, blocked = decode_reply(await session.call_tool("pvsyst_acquire_weather", {
+                        "csv_name": "w.csv", "year": 2024, "latitude": 35.0, "longitude": 120.0,
                     }))
                 self.assertFalse(err, blocked)
                 self.assertEqual(blocked["status"], "blocked")
@@ -332,13 +292,15 @@ class McpToolIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(err, sfi)
                 self.assertIn("viGlobBak", sfi["variables"])
 
-                # 2) Prepare a zero-template 3D ground_tracker + bifacial project via MCP
+                # 2) Prepare a zero-template 3D ground_tracker + bifacial project via backend & verify MCP inspect/update
+                from pvsyst_auto.workflows.design import prepare_design_project
                 fake_cal = {"issues": [], "warnings": [], "year": 2024, "rows": 8784}
                 with patch("pvsyst_auto.native.cli.PVsystCLI.version", return_value="8.1.7"), \
                      patch("pvsyst_auto.native.cli.PVsystCLI.license_info", return_value={"status": "LICENSED"}), \
                      patch("pvsyst_auto.workflows.utility.inspect_met_calendar", return_value=fake_cal):
-                    err, prep = decode_reply(await session.call_tool("pvsyst_prepare_design_project", {
-                        "spec": {
+                    prep = prepare_design_project(
+                        api_context.cli(), api_context.variant_store(),
+                        spec={
                             "scope": "ground_tracker",
                             "new_project": "McpTracker.PRJ",
                             "year": 2024,
@@ -351,9 +313,8 @@ class McpToolIntegrationTests(unittest.IsolatedAsyncioTestCase):
                                               "min_phi_deg": -55.0, "max_phi_deg": 55.0, "backtracking": True},
                             "bifacial": {"ground_albedo": 0.30, "bifaciality_factor": 0.80, "height_above_ground_m": 2.4},
                         },
-                        "dry_run": False,
-                    }))
-                self.assertFalse(err, prep)
+                        dry_run=False,
+                    )
                 self.assertEqual((prep["status"], prep["stage"], prep["prepared"]), ("prepared", "prepared", True))
                 self.assertEqual(prep["utility_summary"]["field_type"], "TrackHorizNSAxis")
 
@@ -426,8 +387,7 @@ class SceneComponentTests(unittest.IsolatedAsyncioTestCase):
                 err, listed = decode_reply(await session.call_tool("pvsyst_list_components", {"component_type": "REV"}))
                 self.assertFalse(err, listed)
                 self.assertIn("Retailer.REV", {i["name"] for i in listed["items"]})
-                err, got = decode_reply(await session.call_tool("pvsyst_get_component", {"component_type": "REV", "filename": "Retailer.REV"}))
-                self.assertFalse(err, got)
+                got = api_context.components().inspect("REV", "Retailer.REV", "workspace")
                 self.assertEqual(got["fields"]["Person"], ["Alice Example"])
                 self.assertEqual(got["curves"]["items"], [])
                 err, _ = decode_reply(await session.call_tool("pvsyst_update_component", {
@@ -465,29 +425,30 @@ class SceneComponentTests(unittest.IsolatedAsyncioTestCase):
                  "module_geometry": {"model_name": "Mono 440", "nom_power_wp": 440.0, "width_m": 1.052, "length_m": 2.115, "geometry_depth_m": 0.035}},
             ]
             house = {"kind": "mesh", "meshes": [_roof_mesh("roof_1", 0, 0, 25.0, 0.0), _roof_mesh("roof_2", 20, 0, 25.0, 90.0)]}
+            from pvsyst_auto.native.headless import import_house_pv_scene_native
+            from pvsyst_auto.scene.author import create_house_pv_scene
+            from pvsyst_auto.scene.reader import read_house_pv_scene
             async with mcp_session(root, cli, tool_groups="all") as session:
-                err, created = decode_reply(await session.call_tool("pvsyst_create_house_pv_scene", {
-                    "project": "Demo.PRJ", "variant": "VC1", "output_name": "Mixed.pvc2",
-                    "house": house, "layout": {"tables": het_tables}, "dry_run": False}))
-                self.assertFalse(err, created)
+                store = api_context.variant_store()
+                created = create_house_pv_scene(
+                    store, store.components, project="Demo.PRJ", variant="VC1", output_name="Mixed.pvc2",
+                    house=house, layout={"tables": het_tables}, dry_run=False,
+                )
                 self.assertEqual(created["status"], "created", created)
-                err, read_scene = decode_reply(await session.call_tool("pvsyst_read_house_pv_scene", {"scene_name": "Mixed.pvc2"}))
-                self.assertFalse(err, read_scene)
+                read_scene = read_house_pv_scene(store.components, "Mixed.pvc2")
                 self.assertEqual([t["module_geometry"]["model_name"] for t in read_scene["create_arguments"]["layout"]["tables"]], ["Mono 300", "Mono 440"])
-                err, imp = decode_reply(await session.call_tool("pvsyst_import_house_pv_scene", {
-                    "scene_name": "Mixed.pvc2", "variant_name": "MixedOut", "dry_run": True}))
-                self.assertFalse(err, imp)
+                imp = import_house_pv_scene_native(store, store.components, "Mixed.pvc2", "MixedOut", dry_run=True)
                 self.assertEqual(imp["status"], "ready_to_import", imp)
 
                 same_tables = [
                     {k: v for k, v in het_tables[0].items() if k != "module_geometry"} | {"orientation_id": 1, "module_rows": 18, "module_columns": 2},
                     {k: v for k, v in het_tables[1].items() if k != "module_geometry"} | {"orientation_id": 1, "module_rows": 18, "module_columns": 2, "origin_m": [10, 0, 0]},
                 ]
-                err, blocked = decode_reply(await session.call_tool("pvsyst_create_house_pv_scene", {
-                    "project": "Demo.PRJ", "variant": "VC2", "output_name": "Amb.pvc2",
-                    "house": house, "layout": {"tables": same_tables},
-                    "module_geometry": copy.deepcopy(het_tables[0]["module_geometry"]), "dry_run": False}))
-                self.assertFalse(err, blocked)
+                blocked = create_house_pv_scene(
+                    store, store.components, project="Demo.PRJ", variant="VC2", output_name="Amb.pvc2",
+                    house=house, layout={"tables": same_tables},
+                    module_geometry=copy.deepcopy(het_tables[0]["module_geometry"]), dry_run=False,
+                )
                 self.assertEqual(blocked["status"], "blocked")
                 self.assertIn("ambiguous", " ".join(blocked["issues"]).lower())
 
@@ -533,22 +494,24 @@ class SceneComponentTests(unittest.IsolatedAsyncioTestCase):
                  "trunk_height_m": 2.0, "crown_diameter_m": 4.5, "trunk_diameter_m": 0.4},
                 {"kind": "wall", "name": "Wall1", "start_m": [0.0, -4.0, 0.0], "end_m": [10.0, -4.0, 0.0], "height_m": 1.5},
             ]
+            from pvsyst_auto.energy.dc import create_dc_cabling_variant
+            from pvsyst_auto.native.headless import import_house_pv_scene_native
+            from pvsyst_auto.scene.author import create_house_pv_scene
             async with mcp_session(root, cli, tool_groups="all") as session:
                 tool_names = {t.name for t in (await session.list_tools()).tools}
-                self.assertIn("pvsyst_create_dc_cabling_variant", tool_names)
+                self.assertIn("pvsyst_run_engineering_task", tool_names)
                 self.assertNotIn("pvsyst_create_native_dc_cabling_variant", tool_names)
 
-                err, sc = decode_reply(await session.call_tool("pvsyst_create_house_pv_scene", {
-                    "project": "Demo.PRJ", "variant": "VC0", "output_name": "ObsScene.pvc2",
-                    "house": house, "layout": layout, "obstacles": obstacles,
-                    "module_geometry": {"model_name": "Mono600", "nom_power_wp": 600.0, "width_m": 1.134, "length_m": 2.465, "geometry_depth_m": 0.03},
-                    "dry_run": False}))
-                self.assertFalse(err, sc)
+                store = api_context.variant_store()
+                sc = create_house_pv_scene(
+                    store, store.components, project="Demo.PRJ", variant="VC0", output_name="ObsScene.pvc2",
+                    house=house, layout=layout, obstacles=obstacles,
+                    module_geometry={"model_name": "Mono600", "nom_power_wp": 600.0, "width_m": 1.134, "length_m": 2.465, "geometry_depth_m": 0.03},
+                    dry_run=False,
+                )
                 self.assertEqual(sc["status"], "created", sc)
 
-                err, imp = decode_reply(await session.call_tool("pvsyst_import_house_pv_scene", {
-                    "scene_name": "ObsScene.pvc2", "variant_name": "WithObs", "dry_run": False, "confirm": True}))
-                self.assertFalse(err, imp)
+                imp = import_house_pv_scene_native(store, store.components, "ObsScene.pvc2", "WithObs", dry_run=False, confirm=True)
                 self.assertEqual((imp["status"], imp["method"]), ("native_variant_created", "native"), imp)
                 self.assertEqual((imp["obstacle_count"], imp["tree_count"], imp["obstacle_mesh_count"]), (2, 1, 1))
 
@@ -556,10 +519,10 @@ class SceneComponentTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(err, params)
                 self.assertIn("pvShdElemObject", params["shading_scene"]["object_types"])
 
-                err, dc = decode_reply(await session.call_tool("pvsyst_create_dc_cabling_variant", {
-                    "project": "Demo.PRJ", "source_variant": "VC0", "new_variant": "VC2",
-                    "dc": {"mode": "percent", "value": 1.5}, "dry_run": False, "variant_name": "DC 1.5pct"}))
-                self.assertFalse(err, dc)
+                dc = create_dc_cabling_variant(
+                    store, project="Demo.PRJ", source_variant="VC0", new_variant="VC2",
+                    dc={"mode": "percent", "value": 1.5}, dry_run=False, variant_name="DC 1.5pct",
+                )
                 self.assertEqual((dc["status"], dc["dc"]["mode"], dc["dc"]["loss_percent"]), ("created", "percent", "1.50"))
 
 
@@ -712,9 +675,7 @@ class VariantIOTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Flags=$050A0000", text)
                 self.assertNotIn("VarList, list of=", text)
 
-                err, renamed = decode_reply(await session.call_tool("pvsyst_update_project_parameters", {
-                    "project": "U.PRJ", "project_name": "Updated Title"}))
-                self.assertFalse(err, renamed)
+                renamed = api_context.variant_store().update_project_parameters("U.PRJ", None, "Updated Title", False, False)
                 self.assertEqual(renamed["name_change"]["after"], "Updated Title")
 
 

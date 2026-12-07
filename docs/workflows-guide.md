@@ -6,7 +6,7 @@
 
 ## 1. 单方案设计输入与全年流程
 
-`pvsyst_simulate_design(spec, dry_run=True)` 是面向单方案设计（固定倾角、地面棚架/跟踪器及离网系统）的最高层一站式入口。它把组件查找、零模板合成或模板筛选、串并联整数容量规划、天气下载/转换以及全年仿真打包在一个统一的 `spec` 里执行。如果只想把工程文件配好落盘、暂不跑全年仿真（例如后面还要导 3D 房屋场景），可以把完全相同的 `spec` 传给 [`pvsyst_prepare_design_project`](tool-reference.md)（注意：`scope="stand_alone"` 离网光储柴仅支持 `pvsyst_simulate_design`，`pvsyst_prepare_design_project` 会直接 `blocked` 拦截）。
+`pvsyst_simulate_design(spec, dry_run=True)` 是面向单方案设计（固定倾角、地面棚架/跟踪器/东西向双坡及离网系统）的最高层一站式入口。它把组件查找、零模板合成或模板筛选、串并联整数容量规划、天气下载/转换以及全年仿真打包在一个统一的 `spec` 里执行：`dry_run=True` 用于只读预检，确认无误后设 `dry_run=False` 执行写盘、全年仿真以及可选的 3D HTML 预览（`preview_html_name`）/ DXF / SLD 导出。
 
 ### `spec` 顶层字段
 
@@ -108,7 +108,7 @@
 
 ## 4. 住宅 3D 场景端到端任务（`pvsyst_run_house_task`）
 
-`pvsyst_run_house_task(spec, dry_run=True, confirm=False, resume=False, retry_simulation=False)` 全程无桌面 GUI 自动化，串联工作工程克隆、`.pvc2` 生成（含屋顶网格与 `building`/`tree`/`wall`/`mesh` 四类 `obstacles`）、免头写入含 3D 阴影/组件布局的 `.VCx`，再调 `PVsystCLI.exe` 跑全年仿真并支持断点续跑；正式执行（`dry_run=False`）与断点续跑（`resume=True`）都必须同时传入 `confirm=True`（未确认时返回 `status="confirmation_required"`）。若需同时绑定规格书，可用 `pvsyst_run_sourced_house_task`（正式执行时需在审核完规格书绑定后显式传入 `accept_source_review=true`）。
+`pvsyst_run_house_task(spec, dry_run=True, confirm=False, resume=False, retry_simulation=False)` 全程无桌面 GUI 自动化，串联工作工程克隆、`.pvc2` 生成（含屋顶网格与 `building`/`tree`/`wall`/`mesh` 四类 `obstacles`）、免头写入含 3D 阴影/组件布局的 `.VCx`，再调 `PVsystCLI.exe` 跑全年仿真并支持断点续跑；正式执行（`dry_run=False`）与断点续跑（`resume=True`）都必须同时传入 `confirm=True`（未确认时返回 `status="confirmation_required"`）。若需使用自定义规格书组件，请先用 `pvsyst_build_sourced_component` 生成 `.PAN`/`.OND`，再将其文件名传入 `pvsyst_run_house_task`。
 
 ### 关键特性与边界
 
@@ -175,7 +175,7 @@
   ```sh
   python -m pip install build
   python -m build
-  python -m pip install dist/pvsyst_cli_mcp-0.45.0-cp310-abi3-*.whl
+  python -m pip install dist/pvsyst_cli_mcp-0.46.0-cp310-abi3-*.whl
   python scripts/ci_checks.py --workers auto --report dist/ci-report.json
   python scripts/run_tests.py --suite unit --exclude-ci-checks --workers auto --timings 10
   ```

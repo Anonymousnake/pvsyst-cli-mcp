@@ -21,20 +21,6 @@
     "expected_tool": "pvsyst_simulate_design"
   },
   {
-    "id": "zh_compare_arch_site",
-    "lang": "zh",
-    "category": "design_selector",
-    "prompt": "同一块 200m x 150m 场地、统一气象和 3 MW 并网容量上限下，自动对比固定棚架 ground_sheds、单轴跟踪 ground_tracker 和东西向双坡 ground_dome 哪种方案收益最高",
-    "expected_tool": "pvsyst_compare_design_options"
-  },
-  {
-    "id": "en_compare_arch_dxf",
-    "lang": "en",
-    "category": "design_selector",
-    "prompt": "Compare greenfield PV mounting architectures (sheds vs tracker vs dome) on the same DXF site polygon under shared grid AC limit and max budget constraints",
-    "expected_tool": "pvsyst_compare_design_options"
-  },
-  {
     "id": "zh_brownfield_repower",
     "lang": "zh",
     "category": "repower",
@@ -91,13 +77,6 @@
     "expected_tool": "pvsyst_optimize_bess_sizing"
   },
   {
-    "id": "zh_tou_schedule",
-    "lang": "zh",
-    "category": "storage",
-    "prompt": "根据峰平谷分时电价表自动生成两充两放 PVsyst PowerShift 48 槽半小时充放电时段表",
-    "expected_tool": "pvsyst_plan_tou_storage_schedule"
-  },
-  {
     "id": "zh_add_grid_storage",
     "lang": "zh",
     "category": "storage",
@@ -117,13 +96,6 @@
     "category": "results",
     "prompt": "Audit an SFI simulation CSV for PR anomalies, inverter clipping, overvoltage losses, shading curtailment, and VC0 root causes",
     "expected_tool": "pvsyst_diagnose_results"
-  },
-  {
-    "id": "zh_auto_remediate",
-    "lang": "zh",
-    "category": "optimization",
-    "prompt": "在诊断发现问题后，自动克隆新变体修补串并联并重跑仿真，最多迭代 3 轮直到严重物理告警清零",
-    "expected_tool": "pvsyst_optimize_variant"
   },
   {
     "id": "zh_batch_sweep",
@@ -152,13 +124,6 @@
     "category": "weather",
     "prompt": "从 Open-Meteo ERA5 或 PVGIS TMY 远程下载指定经纬度的全年逐时气象并一步生成 .SIT 和 .MET 文件",
     "expected_tool": "pvsyst_acquire_weather"
-  },
-  {
-    "id": "zh_prepare_local_weather",
-    "lang": "zh",
-    "category": "weather",
-    "prompt": "我已经在 Meteo 目录放好了本地实测 15 分钟亚小时气象 CSV，请校验并转换成 PVsyst .SIT 和 .MET",
-    "expected_tool": "pvsyst_prepare_weather"
   },
   {
     "id": "en_evaluate_economics",

@@ -2,7 +2,7 @@
 
 For setup instructions and package layout, see [README.md](../README.md) or [README.zh-CN.md](../README.zh-CN.md).
 
-By default the MCP server exposes **28 core workflow tools across 8 default groups** (~41 KB compact wire JSON Schema with on-demand `pvsyst://schemas/index` & `pvsyst://schemas/{schema_name}` resources while keeping full runtime Pydantic validation). `PVSYST_TOOL_GROUPS` is an explicit group list or preset: use `core` for the 12-tool ultra-lean profile (~21 KB), setting `admin` or `expert` alone replaces the defaults and exposes only that group, set `PVSYST_TOOL_GROUPS=all` to expose all **76 tools** across 10 groups, or use a complete list such as `setup,projects,components,weather,storage,simulation,results,engineering,expert` to keep the defaults and add `expert`. Every tool description starts with its `[Category]` prefix so clients that flatten the catalog can still tell which workflow a tool belongs to. Restart the server after pulling code or schema updates.
+By default the MCP server exposes **24 core workflow tools across 8 default groups** (~42 KB compact wire JSON Schema with on-demand `pvsyst://schemas/index` & `pvsyst://schemas/{schema_name}` resources while keeping full runtime Pydantic validation). `PVSYST_TOOL_GROUPS` is an explicit group list or preset: use `core` for the 12-tool ultra-lean profile (~23 KB), setting `admin` or `expert` alone replaces the defaults and exposes only that group, set `PVSYST_TOOL_GROUPS=all` to expose all **34 tools** across 10 groups, or use a complete list such as `setup,projects,components,weather,storage,simulation,results,engineering,expert` to keep the defaults and add `expert`. Every tool description starts with its `[Category]` prefix so clients that flatten the catalog can still tell which workflow a tool belongs to. Restart the server after pulling code or schema updates.
 
 ## PVsystCLI version differences
 
@@ -36,20 +36,19 @@ Two CLI flags are intentionally omitted from the MCP surface: `-cof` (options fi
 | `pvsyst_license_activate`, `pvsyst_license_deactivate`, `pvsyst_license_sync` | Activate, deactivate, or sync the CLI license (`confirm=true` required) |
 | `pvsyst_export_logs` | Export PVsyst diagnostic logs to a new ZIP archive under `Results` |
 
-### Engineering (`engineering`, default: 8)
+### Engineering (`engineering`, default: 7)
 
 | Tool | What it does |
 |---|---|
 | `pvsyst_suggest_sizing` | Read-only sizing assistant deriving recommended string/MPPT/inverter counts and a drop-in capacity envelope from readable `.PAN`/`.OND` files with explicit assumptions |
 | `pvsyst_project_handoff` | Read saved equipment, counts, orientation/circuit relationships, weather, load, and storage settings alongside caller declarations and missing inputs |
 | `pvsyst_run_engineering_task` | Apply an isolated revision (fixed angles/losses, `UnlimTracking` parameters, centralized AC storage with hourly load, or brownfield repowering with `.PAN`/`.OND` swap, string/MPPT sizing, DC/AC cabling, MV/HV transformers, bifacial, ageing, 3D Smart Guard, and baseline A/B comparison) in a new project and run a full-year simulation |
-| `pvsyst_compare_design_options` | Greenfield & C&I rooftop multi-architecture design selector: packs ground (`ground_sheds`, `ground_tracker`, `ground_dome`) or rooftop (`roof_flush`, `roof_flat_tilted`, `roof_flat_dome`) geometry (`site_polygon`, `dxf_name`, `site_dimensions_m`, or `site_area_m2`) under shared weather, `grid_ac_limit_kw`, and `max_budget` constraints (`<= 12` candidates), simulates surviving candidates, ranks LCOE/NPV/IRR/yield, and optionally exports Plotly HTML + live-formula `.xlsx` reports (`dry_run=true` default; requires `confirm=true`) |
-| `pvsyst_evaluate_economics` | Pure-Python PV and PV+BESS financial evaluator computing fixed, TOU, and two-part demand-charge tariff settlement, battery replacement cashflows, composable project finance (`debt`, `tax`, `depreciation`, `inflation`, `salvage`, `working_capital`, DSCR/LLCR, levered equity IRR), sensitivity tornadoes, 25-year degraded cashflows, LCOE, NPV, IRR, payback, and multi-scenario rankings over SFI or batch CSVs |
-| `pvsyst_generate_report` | Generate a single- or multi-scenario interactive Plotly HTML engineering report (plus optional 5-sheet live-formula `.xlsx` financial workbook via `excel_output_name`) under `Results` (monthly yield/PR, loss waterfall, typical 24h TOU/storage profile, monthly demand peak shaving, 25-year cashflow, sensitivity tornado, optional BESS dual accounting/heatmap/Pareto, diagnostics, zh/en) |
-| `pvsyst_export_engineering_delivery` | Bundle a completed engineering run (and optional scenario comparison or controlled `.xlsx` workbook via `excel_name`) with its `.PRJ`/`.VCx`, result CSV/PDF, and Markdown handoff summary into a ZIP archive under `Results` |
+| `pvsyst_evaluate_economics` | Rust-accelerated PV and PV+BESS financial evaluator computing fixed, TOU, and two-part demand-charge tariff settlement, battery replacement cashflows, composable project finance (`debt`, `tax`, `depreciation`, `inflation`, `salvage`, `working_capital`, DSCR/LLCR, levered equity IRR), Monte-Carlo & Tornado risk analysis, 25-year degraded cashflows, LCOE, NPV, IRR, payback, and multi-scenario rankings over SFI or batch CSVs |
+| `pvsyst_generate_report` | Generate a single- or multi-scenario interactive Plotly HTML engineering report (plus optional live-formula `.xlsx` financial workbook via `excel_output_name` and interactive 3D WebGL preview) under `Results` |
+| `pvsyst_export_engineering_delivery` | Bundle a completed engineering run (and optional Excel/3D preview/DXF/SLD/pre-construction audits) with its `.PRJ`/`.VCx`, result CSV/PDF, and Markdown handoff summary into a ZIP archive under `Results` |
 | `pvsyst_run_feasibility_study` | One-shot end-to-end PV/PV+BESS feasibility study orchestrator chaining optional zero-template component synthesis, simulation (or `existing_csv` reuse), diagnostics, TOU 48-slot planning, two-stage BESS sizing, economics/sensitivity, and interactive Plotly HTML report generation (`dry_run=true` default; requires `confirm=true`) |
 
-Detailed guides: [engineering delivery, scenario comparison, AC storage, and brief review](workflows-guide.md#5-ac-耦合光储工程pvsyst_run_engineering_task--engineering-storage).
+Detailed guides: [engineering delivery & AC storage](workflows-guide.md#5-ac-耦合光储工程pvsyst_run_engineering_task--engineering-storage).
 
 ### Projects & Variants (`projects`, default: 2)
 
@@ -64,18 +63,17 @@ Detailed matrix: [feature entry map](native-entry-map.md).
 
 | Tool | What it does |
 |---|---|
-| `pvsyst_list_components` | List workspace or builtin `.PAN`, `.OND`, `.BTR`, `.GEN`, and `.REV` components with electrical filters (power range, bifaciality, system voltage, MPPT count, manufacturer, backed by an mtime metadata index cache) |
-| `pvsyst_build_sourced_component` | Build a new `.PAN`, `.OND` (single- or 3-voltage), or Li-ion `.BTR` (`LFP`/`NMC`) from cited datasheet values: either derived from a template (`template_name` set) or synthesized zero-template (`template_name` omitted) |
+| `pvsyst_list_components` | List workspace or builtin `.PAN`, `.OND`, `.BTR`, `.GEN`, and `.REV` components with electrical filters (power range, bifaciality, system voltage, MPPT count, manufacturer) |
+| `pvsyst_build_sourced_component` | Build a new `.PAN`, `.OND` (single- or 3-voltage), or Li-ion `.BTR` (`LFP`/`NMC`) from cited datasheet values or raw `datasheet_text`/`datasheet_name` (omit `template_name` for zero-template synthesis) |
 
 Detailed guide: [sourced components](workflows-guide.md#2-基于规格书引用创建自定义-pan--ond--btr-组件).
 
-### Sites & Weather (`weather`, default: 3)
+### Sites & Weather (`weather`, default: 2)
 
 | Tool | What it does |
 |---|---|
 | `pvsyst_resolve_location` | Query Open-Meteo geocoding for a place name and return all candidates with `location_id`, coordinates, ISO country code, and IANA timezone |
 | `pvsyst_acquire_weather` | Download full-year hourly or TMY weather from `open_meteo_era5`, `pvgis_tmy` (PVGIS v5.3 TMY), or `nasa_power`, aligned to local winter standard time (`LegalTime`), with optional one-step `prepare=true` chaining into `.SIT`/`.MET` |
-| `pvsyst_prepare_weather` | Convert a validated hourly or sub-hourly (`5/10/15/30/60 min`) CSV into new `.SIT`/`.MET` files and record a provenance manifest |
 
 Detailed guide: [weather preparation](workflows-guide.md#3-站点与标准逐时亚小时气象制备pvsyst_prepare_weather).
 
@@ -84,11 +82,11 @@ Detailed guide: [weather preparation](workflows-guide.md#3-站点与标准逐时
 | Tool | What it does |
 |---|---|
 | `pvsyst_create_grid_storage_system` | Add workspace or built-in battery hardware and centralized AC-coupled `SelfConsumption`, `WeakGrid` (with explicit or deterministic `mode="generated"` outage schedules), `PeakShaving`, or `PowerShift` storage (plus optional hourly load and grid-availability bindings) to a PV-only grid variant |
-| `pvsyst_plan_tou_storage_schedule` | Deterministically convert a TOU tariff schedule into PVsyst `PowerShift` 48-slot half-hourly charge/discharge schedules (1 or 2 cycles/day) and a drop-in `storage_updates` payload |
+| `pvsyst_optimize_bess_sizing` | Two-stage hybrid PV+BESS capacity optimizer: Stage 1 Rust-accelerated grid sweep (`bess_kwh × pcs_kw × strategy`, including C&I `tou_peak_shaving`, `spot_dp`, `multi_constraint`, `spot_demand_coupled`, and DC-coupled clipping recovery) with Pareto frontier & 2D heatmap; optional Stage 2 (`verify_top_k` 1..5, `dry_run=false`, `confirm=true`) runs `PVsystCLI` to reconcile exact KPIs |
 
 Detailed guide: [AC storage engineering](workflows-guide.md#5-ac-耦合光储工程pvsyst_run_engineering_task--engineering-storage) and [feature entry map](native-entry-map.md).
 
-### Simulation (`simulation`, default: 7)
+### Simulation (`simulation`, default: 5)
 
 | Tool | What it does |
 |---|---|
@@ -96,9 +94,7 @@ Detailed guide: [AC storage engineering](workflows-guide.md#5-ac-耦合光储工
 | `pvsyst_run_simulation` | Run a single or batch simulation via `PVsystCLI.exe` with optional date range, `.SFI`, `.RVT`, `time_step="hour" | "subhour"`, report page selection (`-rp`), shading recomputation (`-rst`), and automatic transient-abort retry |
 | `pvsyst_run_batch_sweep` | Generate `UserBatch/<name>_BatchParams.CSV` + `_BatchVariables.RVT` from a Cartesian grid or explicit scenario rows (<=100 scenarios; supports tilt, pitch, albedo, soiling, grid limit, and MPPT sweeps), run one `PVsystCLI` batch call, and return extracted curves and ranked scenario results with baseline deltas |
 | `pvsyst_run_house_task` | End-to-end 3D house/C&I rooftop + obstacles workflow: accepts explicit geometry or `auto_layout` (`roof_flush`/`roof_flat_tilted`/`roof_flat_dome`, parapets, obstacle avoidance, integer stringing), generates `.pvc2`, builds headless native `.VCx` (`linear` or `module_layout`), and runs a full-year CLI simulation with checkpoint resume |
-| `pvsyst_simulate_design` | Unified single-design workflow (`fixed_unshaded_grid`, `ground_sheds`, `ground_tracker`, `ground_dome`, or `stand_alone` off-grid PV+BESS+Genset) combining component lookup, zero-template synthesis, sizing (`capacity`/`electrical_design`/`auto_from_components`), optional `sub_orientations`, `ground_layout` (3D `site_polygon`/`obstacles`/`base_slope_deg`/3D DEM `terrain`), `bifacial`, MV/HV `transformers`, localized PDF `report_language`, compact preview, weather acquisition/preparation (`open_meteo`, `pvgis_tmy`, `nasa_power`, `csv`, `existing`), annual simulation, automatic diagnostics, and off-grid diesel economics |
-| `pvsyst_optimize_variant` | Bounded Diagnose -> Clone -> Patch -> Re-simulate loop (`dry_run=true` default previews deterministic fixes and diffs; `confirm=true` iterates up to `max_iterations` 1..5 on cloned variants without mutating baseline) |
-| `pvsyst_optimize_bess_sizing` | Two-stage hybrid PV+BESS capacity optimizer: Stage 1 fast pure-Python grid sweep (`bess_kwh × pcs_kw × strategy`, including C&I `tou_peak_shaving` two-cycle arbitrage with peak-demand ceiling, 8760 `hourly_csv` load, and native PV-only vs grid-charge dual accounting) with Pareto frontier & 2D heatmap; optional Stage 2 (`verify_top_k` 1..5, `dry_run=false`, `confirm=true`) runs `PVsystCLI` to reconcile exact KPIs |
+| `pvsyst_simulate_design` | Unified single-design workflow (`fixed_unshaded_grid`, `ground_sheds`, `ground_tracker`, `ground_dome`, or `stand_alone` off-grid PV+BESS+Genset) combining component lookup, zero-template synthesis, sizing, optional `sub_orientations`, `ground_layout` (3D `site_polygon`/`obstacles`/`base_slope_deg`/3D DEM `terrain`), `bifacial`, MV/HV `transformers`, weather acquisition/preparation, annual simulation, optional 3D WebGL preview (`preview_html_name`), AutoCAD DXF/SLD export, and 3D cabling-loss closed-loop re-simulation |
 
 Detailed guides: [single-design inputs](workflows-guide.md#1-单方案设计输入与全年流程) and [native house task](workflows-guide.md#4-住宅-3d-场景端到端任务pvsyst_run_house_task).
 
@@ -109,24 +105,18 @@ Detailed guides: [single-design inputs](workflows-guide.md#1-单方案设计输�
 | `pvsyst_read_results` | Parse simulation CSV metadata, units, and summary statistics (with optional baseline `compare_to` diff) |
 | `pvsyst_diagnose_results` | Run deterministic physics loss-chain and time-series anomaly diagnostics on an SFI result CSV with optional `.VC0` root-cause attribution, IEC 61724-1 SCADA audit, and IEC 60076-7 transformer thermal check |
 
-### Expert & Low-Level (`expert`, opt-in: 44)
+### Expert & Low-Level (`expert`, opt-in: 6)
 
 Enable with `PVSYST_TOOL_GROUPS=expert` or `PVSYST_TOOL_GROUPS=all`:
-- **Projects, single-step builders & scene primitives (23)**: `pvsyst_inspect_project`, `pvsyst_clone_variant`, `pvsyst_update_variant_parameters`, `pvsyst_list_variants`, `pvsyst_create_project`, `pvsyst_update_project_parameters`, `pvsyst_update_project_sources`, `pvsyst_get_variant_components`, `pvsyst_update_variant_components`, `pvsyst_validate_variant_structure`, `pvsyst_clone_subarray`, `pvsyst_remove_subarray`, `pvsyst_review_project_inputs`, `pvsyst_prepare_design_project`, `pvsyst_create_tracking_variant`, `pvsyst_create_shed_geometry_variant`, `pvsyst_create_ac_cabling_variant`, `pvsyst_create_dc_cabling_variant`, `pvsyst_configure_transformers`, `pvsyst_convert_orientation`, `pvsyst_create_house_pv_scene`, `pvsyst_read_house_pv_scene`, `pvsyst_import_house_pv_scene`
-- **Components (6)**: `pvsyst_get_component`, `pvsyst_create_component`, `pvsyst_update_component`, `pvsyst_validate_component`, `pvsyst_compare_components`, `pvsyst_project_components`
-- **Weather primitives (5)**: `pvsyst_inspect_weather_csv`, `pvsyst_build_monthly_weather`, `pvsyst_create_site`, `pvsyst_convert_meteo`, `pvsyst_review_weather`
-- **Loads, storage, results & engineering primitives (10)**: `pvsyst_prepare_load_profile`, `pvsyst_create_native_load_variant`, `pvsyst_create_grid_storage_variant`, `pvsyst_read_rows`, `pvsyst_read_batch_results`, `pvsyst_compare_engineering_scenarios`, `pvsyst_prepare_sourced_design`, `pvsyst_run_sourced_house_task`, `pvsyst_prepare_block_project`, `pvsyst_review_engineering_brief`
 
-**Batch summary naming.** `pvsyst_read_batch_results` accepts both the indexed and the legacy (unindexed) summary names derived from a batch-parameters file: `<name>BatchParams[_<n>].CSV` yields `<name>BatchResults[_<n>].CSV`, where the optional index `n` is a non-negative integer (including `0`). Malformed names, subdirectory paths and path escapes are rejected, and only `UserBatch` is read. The same shared predicate drives the production `pvsyst_run_simulation` batch completion scan: its pre-run snapshot and post-run "exactly one new summary" check both enumerate `UserBatch` with `is_batch_summary_name`, so an indexed `<prefix>Results_<n>.CSV` produced by the run is detected instead of being missed by a legacy `*Results.CSV` glob. Existing summaries still block the run (no overwrite) and pre-existing summaries are excluded from the "new" set. In the original control the summary is written next to its batch-parameters file (the `.CSV` named by `ParamsFileName`), while ordinary product runs place it under `UserBatch`; the two locations differ.
-
-## Parameter & variant guides
-
-`pvsyst_update_variant_parameters` applies one domain update per transaction (optionally paired with `variant_name`) so flag mutations stay isolated (see [feature entry map](native-entry-map.md) for underlying field mappings):
-- Detailed losses: string mismatch, constant/profile auxiliary power, IAM & ageing, PV-system outage periods & removal, spectral correction
-- Orientation & horizon: seasonal tilt, far horizon profile
-- Energy management: inverter temperature, power factor & PNom, grid injection limit, combined PF + power controls, P50/P90 parameters
-
-Dedicated variant-creation tools handle structural or multi-object changes (AC/headless DC cabling, `pvsyst_configure_transformers`, tracking controls, sheds & sun-shields, `pvsyst_convert_orientation`, and [engineering delivery](workflows-guide.md#6-多方案对比简报预审与工程交付打包)).
+| Tool | What it does |
+|---|---|
+| `pvsyst_update_variant_parameters` | Precisely edit existing `.VCx` scalars, losses, spectral correction, random unavailability, P50/P90, and native `TEcoEvaluation` PDF financials with SHA-256 optimistic locking |
+| `pvsyst_update_component` | Precisely edit `.PAN`/`.OND`/`.BTR` fields, curves, remarks, and optional single-diode refit (`refit_single_diode=true`) |
+| `pvsyst_prepare_weather` | Convert a local validated 5/10/15/30/60-min CSV in `Meteo/` into new `.SIT`/`.MET` files with provenance manifest |
+| `pvsyst_prepare_load_profile` | Validate a complete 8760/8784h load CSV in `UserData/` and emit normalized `UserHourlyParams/` CSV + `load_manifest_name` |
+| `pvsyst_optimize_variant` | Bounded Diagnose -> Clone -> Patch -> Re-simulate remediation loop (`dry_run=true` default; `confirm=true` iterates 1..5 rounds) |
+| `pvsyst_compare_design_options` | Greenfield & rooftop multi-architecture auto-layout comparison (`ground_sheds`/`ground_tracker`/`ground_dome` or `roof_*`) under shared weather, grid AC limit, and budget |
 
 ## Workspace directories and conventions
 
@@ -149,82 +139,6 @@ General conventions across all tools:
 - **Date format**: PVsyst CLI dates use dots (`MM.DD`, `YY.MM.DD`, or `YYYY.MM.DD`, e.g. `2024.01.01`), never hyphens.
 - **Strict arguments**: Every tool validates its top-level argument names and types before running; unknown keys return an immediate MCP `ToolError` listing the accepted parameter names.
 
-## Upgrading from v0.1.0
+## Consolidation history (`v0.46.0`)
 
-The `v0.1.0` release exposed 82 MCP tools. Today the server registers **28 tools by default** across 8 core groups (plus a 12-tool `core` ultra-lean preset) and **76 tools** with `PVSYST_TOOL_GROUPS=all`, while compressing default `tools/list` schemas by ~89% via progressive disclosure and on-demand `pvsyst://schemas/{schema_name}` resources (preserving 100% strict runtime Pydantic validation). `PVSYST_TOOL_GROUPS` is an explicit allow-list: an explicit value replaces the default groups. To retain all defaults and add `expert`, use `setup,projects,components,weather,storage,simulation,results,engineering,expert`.
-
-The following table lists the 48 tools that remain available in opt-in groups (`admin` and `expert`):
-
-| Tool | Group |
-|---|---|
-| `pvsyst_export_logs` | `admin` |
-| `pvsyst_license_activate` | `admin` |
-| `pvsyst_license_deactivate` | `admin` |
-| `pvsyst_license_sync` | `admin` |
-| `pvsyst_build_monthly_weather` | `expert` |
-| `pvsyst_clone_subarray` | `expert` |
-| `pvsyst_clone_variant` | `expert` |
-| `pvsyst_compare_components` | `expert` |
-| `pvsyst_compare_engineering_scenarios` | `expert` |
-| `pvsyst_configure_transformers` | `expert` |
-| `pvsyst_convert_meteo` | `expert` |
-| `pvsyst_convert_orientation` | `expert` |
-| `pvsyst_create_ac_cabling_variant` | `expert` |
-| `pvsyst_create_component` | `expert` |
-| `pvsyst_create_dc_cabling_variant` | `expert` |
-| `pvsyst_create_grid_storage_variant` | `expert` |
-| `pvsyst_create_house_pv_scene` | `expert` |
-| `pvsyst_create_native_load_variant` | `expert` |
-| `pvsyst_create_project` | `expert` |
-| `pvsyst_create_shed_geometry_variant` | `expert` |
-| `pvsyst_create_site` | `expert` |
-| `pvsyst_create_tracking_variant` | `expert` |
-| `pvsyst_get_component` | `expert` |
-| `pvsyst_get_variant_components` | `expert` |
-| `pvsyst_import_house_pv_scene` | `expert` |
-| `pvsyst_inspect_project` | `expert` |
-| `pvsyst_inspect_weather_csv` | `expert` |
-| `pvsyst_list_variants` | `expert` |
-| `pvsyst_prepare_block_project` | `expert` |
-| `pvsyst_prepare_design_project` | `expert` |
-| `pvsyst_prepare_load_profile` | `expert` |
-| `pvsyst_prepare_sourced_design` | `expert` |
-| `pvsyst_project_components` | `expert` |
-| `pvsyst_read_batch_results` | `expert` |
-| `pvsyst_read_house_pv_scene` | `expert` |
-| `pvsyst_read_rows` | `expert` |
-| `pvsyst_remove_subarray` | `expert` |
-| `pvsyst_review_engineering_brief` | `expert` |
-| `pvsyst_review_project_inputs` | `expert` |
-| `pvsyst_review_weather` | `expert` |
-| `pvsyst_run_sourced_house_task` | `expert` |
-| `pvsyst_update_component` | `expert` |
-| `pvsyst_update_project_parameters` | `expert` |
-| `pvsyst_update_project_sources` | `expert` |
-| `pvsyst_update_variant_components` | `expert` |
-| `pvsyst_update_variant_parameters` | `expert` |
-| `pvsyst_validate_component` | `expert` |
-| `pvsyst_validate_variant_structure` | `expert` |
-
-The following 18 legacy entry points were removed. The paths below follow the consolidated APIs documented above; where no current MCP tool provides the old operation, the entry is marked explicitly.
-
-| Legacy tool | Migration path |
-|---|---|
-| `pvsyst_archive_component` | No direct replacement (removed) |
-| `pvsyst_archive_project` | No direct replacement (removed) |
-| `pvsyst_archive_variant` | No direct replacement (removed) |
-| `pvsyst_backup_component` | `pvsyst_update_component` creates an automatic backup during an update; there is no standalone backup call |
-| `pvsyst_clone_component` | `pvsyst_build_sourced_component` for PAN/OND template derivation; generic component cloning was removed |
-| `pvsyst_clone_project` | `pvsyst_clone_variant` can clone an individual VC; whole-project cloning has no direct replacement (removed) |
-| `pvsyst_copy_component` | `pvsyst_build_sourced_component` for PAN/OND template derivation; generic component copying was removed |
-| `pvsyst_create_dome_allocation_variant` | Use `pvsyst_convert_orientation(target_type="dome")` on existing variants or `pvsyst_simulate_design(scope="ground_dome")` for zero-template E-W dome synthesis |
-| `pvsyst_create_load_variant` | `pvsyst_create_native_load_variant` with `mode="hourly"` and a prepared load manifest |
-| `pvsyst_create_mv_night_disconnect_variant` | `pvsyst_configure_transformers` with `mv={"night_disconnect": ...}` (toggles `NightDisconnect` and bit 29 in-place on an existing MV variant; rebuilds MV settings when other `mv`/`hv` fields are given) |
-| `pvsyst_create_peak_shaving_variant` | `pvsyst_create_grid_storage_variant` with the `PeakShaving` limits or discharge-timing updates |
-| `pvsyst_open_native_project` | No direct replacement (removed) |
-| `pvsyst_restore_archived_component` | No direct replacement (removed) |
-| `pvsyst_restore_component` | No direct replacement (removed) |
-| `pvsyst_restore_project_archive` | No direct replacement (removed) |
-| `pvsyst_restore_project_sources` | No direct replacement (removed) |
-| `pvsyst_restore_variant` | No direct replacement (removed) |
-| `pvsyst_simulate_template` | `pvsyst_simulate_design` is the documented unified design workflow with template matching and annual simulation |
+In `v0.46.0`, 42 redundant low-level/single-step `expert` primitives were retired in favor of the flagship end-to-end workflows (`pvsyst_simulate_design`, `pvsyst_run_house_task`, `pvsyst_run_engineering_task`, `pvsyst_run_feasibility_study`, `pvsyst_optimize_bess_sizing`, `pvsyst_acquire_weather(prepare=true)`, and `pvsyst_build_sourced_component`), consolidating the MCP surface from **76 → 34 total tools** (**24 default** / **12 `core`** / **4 `admin`** / **6 `expert`**).

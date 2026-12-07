@@ -82,9 +82,9 @@ class _StubCli:
 class TestV041McpFlagshipWiring(unittest.TestCase):
     def test_mcp_schema_budget_zero_new_default_tools(self) -> None:
         tools = asyncio.run(create_mcp_server().list_tools())
-        self.assertEqual(len(tools), 28)
+        self.assertEqual(len(tools), 24)
         raw = json.dumps([t.model_dump() for t in tools], ensure_ascii=False).encode("utf-8")
-        self.assertLessEqual(len(raw), 80_000)
+        self.assertLessEqual(len(raw), 55_000)
         by_name = {t.name: (getattr(t, "input_schema", None) or t.model_dump().get("inputSchema") or {}) for t in tools}
         # Verify new optional fields exist on the 3 flagship tools
         feas_schema = json.dumps(by_name["pvsyst_run_feasibility_study"])

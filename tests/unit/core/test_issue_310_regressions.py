@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from pvsyst_auto.api.projects import OrientationConvertParams, pvsyst_convert_orientation
+from pvsyst_auto.project.tracking import convert_orientation
 
 from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.energy.dc import create_dc_cabling_variant, dc_cabling_state
@@ -472,12 +472,11 @@ class Issue310RegressionsTests(unittest.TestCase):
         )
         self.store.create_project("DualDiff.PRJ", dual_diff["prj_text"], {"VC0": dual_diff["vc0_text"]})
         self.assertEqual(convert_orientation(self.store, project="DualDiff.PRJ", source_variant="VC0", new_variant="VCE", target_type="dome", params={"tilt_deg": 10.0, "azimuth_deg": 90.0}, dry_run=False)["status"], "blocked")
-        with patch("pvsyst_auto.api.projects.variant_store", return_value=self.store):
-            mcp_res = pvsyst_convert_orientation(
-                "DualDiff.PRJ", "VC0", "VC1", target_type="dome",
-                params=OrientationConvertParams(tilt_deg=10.0, azimuth_deg=90.0, module_width_m=1.0, module_length_m=2.0, module_columns=10),
-                dry_run=False,
-            )
+        mcp_res = convert_orientation(
+            self.store, project="DualDiff.PRJ", source_variant="VC0", new_variant="VC1", target_type="dome",
+            params={"tilt_deg": 10.0, "azimuth_deg": 90.0, "module_width_m": 1.0, "module_length_m": 2.0, "module_columns": 10},
+            dry_run=False,
+        )
         self.assertEqual(mcp_res["status"], "created", mcp_res)
 
         # Medium #1: 20 blank lines before root Flags still updates root shading bit ($1)

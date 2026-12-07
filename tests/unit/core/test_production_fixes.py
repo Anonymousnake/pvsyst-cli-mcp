@@ -907,7 +907,6 @@ class ProductionFixesTests(unittest.TestCase):
         from pvsyst_auto.api.context import ACTIVE_TOOL_NAMES, build_server_instructions, mcp
         from pvsyst_auto.components.builder import build_sourced_component
         from pvsyst_auto.components.single_diode import synthesize_pan_from_datasheet
-        from pvsyst_auto.engineering.review import review_engineering_brief
         import asyncio
 
         # 1. BTR validator catches PVsyst 8.1.7 CLI-breaking constraints before simulation
@@ -1049,15 +1048,10 @@ class ProductionFixesTests(unittest.TestCase):
         self.assertIn("withheld", str(ws_cf_sh["A13"].value).lower())
         self.assertIsNone(ws_cf_sh["C14"].value)
 
-        # 5. Proactive web datasheet lookup instructions in MCP server instructions & engineering brief review
+        # 5. Proactive web datasheet lookup instructions in MCP server instructions
         instr = build_server_instructions(ACTIVE_TOOL_NAMES)
         self.assertIn("Proactive datasheet", instr)
         self.assertIn("recommended_web_queries", instr)
-        brief_res = review_engineering_brief({
-            "sources": [{"id": "S1", "title": "Longi Hi-MO 7 590W Proposal", "locator": "p1"}],
-            "claims": [{"id": "C1", "source_id": "S1", "pdf_page": 1, "scope": "project", "field": "module_count", "value": 100, "unit": "count", "excerpt": "100 modules"}],
-        })
-        self.assertTrue(brief_res.get("recommended_web_queries"))
 
 
 if __name__ == "__main__":

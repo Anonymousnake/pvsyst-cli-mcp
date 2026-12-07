@@ -210,7 +210,7 @@ def propose_remediations(
                 cur_pitch = _parse_float(ovals.get("Pitch"))
                 if cur_pitch is not None and cur_pitch > 0:
                     new_pitch = round(cur_pitch * 1.15, 2)
-                    tool_name = "pvsyst_create_tracking_variant" if ft == "UnlimTracking" else "pvsyst_create_shed_geometry_variant"
+                    tool_name = "pvsyst_simulate_design"
                     advisories.append({
                         "finding_code": code,
                         "action": "manual_tool_call",
@@ -233,7 +233,7 @@ def propose_remediations(
             advisories.append({
                 "finding_code": code,
                 "action": "manual_tool_call",
-                "message": "Rebind hourly load via pvsyst_create_native_load_variant so root pvVCalcul.Flags bit 19 ($00080000) is enabled.",
+                "message": "Rebind hourly load so root pvVCalcul.Flags bit 19 ($00080000) is enabled.",
             })
         elif code in ("SOILING_LOSS_HIGH", "GRID_CURTAILMENT_HIGH", "UNMET_LOAD_HIGH",
                       "SOC_PINNED_LOW", "SOC_PINNED_HIGH", "NIGHTTIME_EXPORT",

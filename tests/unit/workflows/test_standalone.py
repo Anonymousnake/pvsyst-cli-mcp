@@ -77,15 +77,14 @@ class StandAloneTests(unittest.TestCase):
         self.assertAlmostEqual(float(info["fields"]["PNomGen"][0]), 5.0)
         self.assertAlmostEqual(float(info["fields"]["CFuelHor"][0]), 1.6)
     def test_prepare_design_project_blocks_standalone_before_simulation(self) -> None:
-        from unittest.mock import Mock, patch
-        from pvsyst_auto.api import projects
+        from unittest.mock import Mock
+        from pvsyst_auto.workflows.design import prepare_design_project
         cli = Mock()
         cli.run_simulation.side_effect = ValueError("native runner stub")
         request = SingleDesignRequest(new_project="Cabin.PRJ", scope="stand_alone", module={"file_name": "Lab440.PAN"},
             weather={"sit_name": "Geneva_MN90.SIT", "met_name": "Geneva_MN90_SYN.MET"}, standalone={"battery_file": "Generic_Solar_12V160Ah.BTR"})
-        with patch.multiple(projects, cli=lambda: cli, variant_store=lambda: self.store):
-            result = projects.pvsyst_prepare_design_project(request, dry_run=False)
-            preview = projects.pvsyst_prepare_design_project(request, dry_run=True)
+        result = prepare_design_project(cli, self.store, spec=request.model_dump(exclude_none=True), dry_run=False)
+        preview = prepare_design_project(cli, self.store, spec=request.model_dump(exclude_none=True), dry_run=True)
         cli.run_simulation.assert_not_called()
         self.assertEqual(result["status"], "blocked")
         self.assertEqual(preview["status"], "blocked")

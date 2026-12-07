@@ -875,20 +875,14 @@ class OrientationSpectralAndNativeEcoTests(unittest.TestCase):
                 self.assertNotIn("ListeObjets", txt)
                 self.assertFalse(res["orientation_conversion"]["stripped_3d_shading"])
     def test_public_convert_orientation_dome_and_paired_subarray_guards(self) -> None:
-        from typing import get_args, get_type_hints
-        from pvsyst_auto.api.projects import OrientationConvertParams, pvsyst_convert_orientation
-        with self.subTest(case="schema_includes_dome"):
-            hints = get_type_hints(pvsyst_convert_orientation)
-            self.assertIn("dome", get_args(hints["target_type"]))
         source = self.ws / "Projects" / "Phase5Test.VC0"
         blocked_vc = self.ws / "Projects" / "Phase5Test.VC9"
-        with patch("pvsyst_auto.api.projects.variant_store", return_value=self.store):
-            to_dome = pvsyst_convert_orientation(self.project, "VC0", "VC6", target_type="dome", params=OrientationConvertParams(tilt_deg=12.0, azimuth_deg=90.0), dry_run=False)
-            self.assertEqual(to_dome["orientation_conversion"]["target_type"], "dome")
-            self.assertTrue(self.store.validate_structure(self.project, "VC6")["valid"])
-            back_fixed = pvsyst_convert_orientation(self.project, "VC6", "VC7", target_type="fixed", params=OrientationConvertParams(tilt_deg=25.0, azimuth_deg=0.0), dry_run=False)
-            self.assertEqual(back_fixed["orientation_conversion"]["target_type"], "fixed")
-            self.assertTrue(self.store.validate_structure(self.project, "VC7")["valid"])
+        to_dome = convert_orientation(self.store, project=self.project, source_variant="VC0", new_variant="VC6", target_type="dome", params={"tilt_deg": 12.0, "azimuth_deg": 90.0}, dry_run=False)
+        self.assertEqual(to_dome["orientation_conversion"]["target_type"], "dome")
+        self.assertTrue(self.store.validate_structure(self.project, "VC6")["valid"])
+        back_fixed = convert_orientation(self.store, project=self.project, source_variant="VC6", new_variant="VC7", target_type="fixed", params={"tilt_deg": 25.0, "azimuth_deg": 0.0}, dry_run=False)
+        self.assertEqual(back_fixed["orientation_conversion"]["target_type"], "fixed")
+        self.assertTrue(self.store.validate_structure(self.project, "VC7")["valid"])
         dome_vc = (self.ws / "Projects" / "Phase5Test.VC6").read_text(encoding="latin-1")
         self.assertIn("PVObject_=pvDomeOrient", dome_vc)
         self.assertIn("NoOrientation2=2", dome_vc)
@@ -903,8 +897,7 @@ class OrientationSpectralAndNativeEcoTests(unittest.TestCase):
             with self.subTest(case=case):
                 blocked_vc.unlink(missing_ok=True)
                 source.write_text(mutated, encoding="utf-8")
-                with patch("pvsyst_auto.api.projects.variant_store", return_value=self.store):
-                    result = pvsyst_convert_orientation(self.project, "VC0", "VC9", target_type=target_type, dry_run=False)
+                result = convert_orientation(self.store, project=self.project, source_variant="VC0", new_variant="VC9", target_type=target_type, dry_run=False)
                 self.assertEqual(result["status"], "blocked")
                 self.assertFalse(blocked_vc.exists())
     def test_identical_economics_preserves_saved_results(self) -> None:

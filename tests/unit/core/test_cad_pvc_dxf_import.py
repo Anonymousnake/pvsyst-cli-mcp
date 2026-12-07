@@ -8,7 +8,6 @@ import unittest
 from pathlib import Path
 
 from pvsyst_auto.api.context import TOOL_GROUPS
-from pvsyst_auto.api.projects import pvsyst_import_house_pv_scene, pvsyst_read_house_pv_scene
 from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.project.variants import VariantStore
 from pvsyst_auto.scene.cad_import import COLLADA_141_NS, parse_pvc_141
@@ -223,13 +222,13 @@ class CadPvcDxfImportTests(unittest.TestCase):
         pyproj = (root / "pyproject.toml").read_text(encoding="utf-8")
         m = re.search(r'^version\s*=\s*"([^"]+)"', pyproj, re.MULTILINE)
         self.assertIsNotNone(m)
-        self.assertEqual(m.group(1), "0.45.0")
+        self.assertEqual(m.group(1), "0.46.0")
         guide = (root / "docs" / "workflows-guide.md").read_text(encoding="utf-8")
-        self.assertIn("pvsyst_cli_mcp-0.45.0-cp310-abi3-", guide)
+        self.assertIn("pvsyst_cli_mcp-0.46.0-cp310-abi3-", guide)
         all_tools = {name for grp in TOOL_GROUPS.values() for name in grp}
         default_tools = all_tools - set(TOOL_GROUPS["Admin & Diagnostics"]) - set(TOOL_GROUPS["Expert & Low-Level"])
-        self.assertEqual(len(default_tools), 28)
-        self.assertEqual(len(all_tools), 76)
+        self.assertEqual(len(default_tools), 24)
+        self.assertEqual(len(all_tools), 34)
         for py in (root / "src" / "pvsyst_auto").rglob("*.py"):
             self.assertLessEqual(len(py.read_text(encoding="utf-8").splitlines()), 900, f"{py} exceeds 900 lines")
 
@@ -380,13 +379,8 @@ class CadPvcDxfImportTests(unittest.TestCase):
             res = prepare_design_project(self.cli, self.store, dry_run=True, spec=_design_spec("BadGL.PRJ", scope="ground_sheds", target_kw=20.0, ground_layout=bad_gl))
             self.assertEqual(res["status"], "blocked", bad_gl)
 
-        from unittest.mock import patch
-        with patch("pvsyst_auto.api.projects.components", return_value=self.components):
-            prev_pvc = pvsyst_read_house_pv_scene("Ok.pvc")
-            self.assertEqual(prev_pvc["status"], "ready")
-        with patch("pvsyst_auto.api.projects.variant_store", return_value=self.store):
-            blk = pvsyst_import_house_pv_scene("Ok.pvc", "VC9", dry_run=True)
-            self.assertEqual(blk["status"], "blocked")
+        prev_pvc = read_house_pv_scene(self.components, "Ok.pvc")
+        self.assertEqual(prev_pvc["status"], "ready")
 
     def test_cad_double_sided_obstacle_dedup_and_staggered_pitch(self) -> None:
         # 1. Double-sided obstacle mesh in .pvc (duplicate reversed triangles) must be deduplicated cleanly

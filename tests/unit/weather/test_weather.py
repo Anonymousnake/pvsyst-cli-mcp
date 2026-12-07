@@ -24,13 +24,11 @@ import pvsyst_auto.weather.acquisition as acquisition
 import pvsyst_auto.weather.preparation as pvsyst_weather
 import pvsyst_auto.weather.preparation as preparation
 from pvsyst_auto.api import context as server
-from pvsyst_auto.api.weather import pvsyst_create_site
 from pvsyst_auto.native.cli import PVsystCLI, PVsystError, build_monthly_weather_csv, build_sfi, summarize_results
 from pvsyst_auto.results import annual_summary
 from pvsyst_auto.weather.acquisition import WeatherAcquisitionError, download_weather, search_locations
 from pvsyst_auto.weather.preparation import (MEF_TEMPLATE, check_generated_met, compare_native_weather, inspect_weather_csv, inspect_weather_values, load_weather_manifest,
     normalized_rows, prepare_weather, render_mef,)
-from pvsyst_auto.weather.review import review_weather
 @functools.lru_cache(maxsize=32)
 def _weather_text_cached(year=2023, separator=";", skip=None, diffuse=True, unit="W/m2", extra=()):
     extra_cols = list(extra)
@@ -233,11 +231,7 @@ class WeatherTests(unittest.TestCase):
         with patch.object(pvsyst_weather, "MAX_BYTES", 100):
             with self.assertRaisesRegex(ValueError, "reader limit"): inspect_weather_csv(self.path)
         self.path.write_text(weather_text(), encoding="utf-8")
-        with patch.object(server, "_cli", PVsystCLI(sys.executable, self.root)):
-            self.assertTrue(api_weather.pvsyst_inspect_weather_csv("weather.csv", 2023)["valid"])
-            for name in ("../weather.csv", "weather.MET", "C:\\outside.csv"):
-                with self.subTest(name=name):
-                    with self.assertRaisesRegex(ToolError, "filename"): api_weather.pvsyst_inspect_weather_csv(name)
+        self.assertTrue(inspect_weather_csv(self.path, 2023)["valid"])
         for year in (True, 0, 9999, "2023", 2023.0):
             with self.subTest(expected_year=year):
                 with self.assertRaises(ValueError): inspect_weather_csv(self.path, year)
@@ -955,80 +949,6 @@ class ReviewFixture(unittest.TestCase):
         arguments = {"csv_name": self.csv_name, "native_csv_name": self.native_name, "year": self.year}
         arguments.update(overrides)
         return review_weather(self.root, **arguments)
-class WeatherReviewTests(ReviewFixture):
-    def test_value_inspector_complete_year_and_gap(self):
-        report = inspect_weather_values(self.root / "Meteo" / self.csv_name, self.year)
-        self.assertIs(report["valid"], True)
-        self.assertEqual((report["rows"], report["missing_hours"], report["delimiter"]), (8784, 0, ";"))
-        self.assertEqual((report["units"]["GHI"], report["metadata"]["#Time Zone"]), ("W/m2", "8"))
-        self.assertAlmostEqual(report["months"][1]["GHI"]["observed_kwh_m2"], 23.2, places=6)
-        self.assertAlmostEqual(sum(m["GHI"]["observed_kwh_m2"] for m in report["months"]), 366 * 0.8, places=6)
-        self.write_csv(rows=csv_rows(self.year, drop=datetime(self.year, 6, 1, 12)))
-        gapped = inspect_weather_values(self.root / "Meteo" / self.csv_name, self.year)
-        self.assertIs(gapped["valid"], False)
-        self.assertEqual(gapped["missing_hours"], 1)
-        self.assertIn("2024-06-01 12:00:00", gapped["missing_examples"])
-    def test_complete_year_trailing_csv_native_delta_and_compare_stats(self):
-        report = self.review(acquisition_manifest_name="fixture_acquisition.json")
-        self.assertEqual((report["status"], report["issues"]), ("needs_review", []))
-        self.assertNotIn("scope", report)
-        self.assertTrue((report["csv_to_native"]["timestamps_match"], report["provider_to_csv"]["matches"]) == (True, True))
-        self.assertEqual(report["provider_to_csv"]["rows_compared"], year_hours(self.year))
-        trailed = "".join(line + ";\n" for line in self._base_csv.decode("utf-8-sig").splitlines())
-        (self.root / "Meteo" / self.csv_name).write_text(trailed, encoding="utf-8-sig")
-        trailed_report = self.review(acquisition_manifest_name="fixture_acquisition.json")
-        self.assertTrue(trailed_report["provider_to_csv"]["matches"])
-        self.assertEqual(trailed_report["csv_to_native"]["rows"], year_hours(self.year))
-        self._reset_baseline()
-        self.write_native(glob_delta=0.5)
-        delta_report = self.review()
-        self.assertGreater(delta_report["csv_to_native"]["columns"]["GlobHor"]["outside_review_threshold"], 0)
-        self.assertTrue(any("csv_to_native" in item for item in delta_report["review_items"]))
-        source = self.root / "Meteo" / self.csv_name
-        rep = inspect_weather_values(source, self.year)
-        comp = compare_native_weather(self.root / "Results" / self.native_name, source, rep)
-        self.assertTrue(comp["needs_review"])
-        self.assertEqual(len(comp["monthly"]), 12)
-        for col in comp["columns"].values():
-            self.assertAlmostEqual(col["max_abs_delta"], col["max_abs"])
-            self.assertAlmostEqual(col["mean_signed"], col["signed_delta_sum"] / col["samples"])
-    def test_blocked_sources_units_and_arguments(self):
-        for mutator, expected in ((lambda: self.write_native(shift_hours=1), "Native weather labels"),
-            (lambda: self.write_native(units=("kW/m\u00b2", "W/m\u00b2", "\u00b0C")), "W/m2"), (lambda: self.write_native(units=("W/m\u00b2", "W/m\u00b2", "K")), "degrees C"),
-            (lambda: self.write_csv(rows=csv_rows(self.year, negative_at=200)), "negative"),
-            (lambda: self.write_csv(extra_metadata=("#Time Shift;15",)), "#Time Shift"),
-        ):
-            self._reset_baseline()
-            mutator()
-            rep = self.review()
-            self.assertEqual(rep["status"], "blocked")
-            self.assertTrue(any(expected in issue for issue in rep["issues"]), rep["issues"])
-        for kwargs in ({"csv_name": "../escape.csv"}, {"csv_name": "escape.txt"}, {"native_csv_name": "absent.csv"},
-                       {"year": True}, {"year": 2024.0}, {"year": 1900}, {"year": None}):
-            self.assertEqual(self.review(**kwargs)["status"], "blocked")
-    def test_provider_evidence_validation_and_mismatch(self):
-        self.assertIsNone(self.review()["provider_to_csv"])
-        self.write_provider(payload=provider_payload(self.year, null_labels=(datetime(self.year, 3, 1, 9),)))
-        null_rep = self.review(acquisition_manifest_name="fixture_acquisition.json")
-        self.assertGreater(null_rep["provider_to_csv"]["rows_without_a_provider_row"], 0)
-        for change, msg in ((lambda: self.write_provider(payload=provider_payload(self.year, timezone="Europe/Paris", utc_offset=3600)), "GMT"),
-            (lambda: self.write_provider(manifest=acquisition_manifest(self.year, manifest_year=self.year - 1)), "year"),
-            (lambda: self.write_provider(manifest=acquisition_manifest(self.year, method="instantaneous")), "method"),
-            (lambda: (self.root / "Meteo" / "fixture_raw.json").write_text("[1,2]"), "not a JSON object"),):
-            self._reset_baseline()
-            change()
-            rep = self.review(acquisition_manifest_name="fixture_acquisition.json")
-            self.assertIsNone(rep["provider_to_csv"])
-            self.assertTrue(any(msg in item for item in rep["review_items"]), rep["review_items"])
-        self._reset_baseline()
-        broken = list(self.rows)
-        stamp, ghi, dhi, tamb = broken[5000]
-        broken[5000] = (stamp, ghi + 40.0, dhi, tamb)
-        self.write_csv(rows=broken)
-        self.write_native(rows=broken)
-        mismatch = self.review(acquisition_manifest_name="fixture_acquisition.json")
-        self.assertFalse(mismatch["provider_to_csv"]["matches"])
-        self.assertGreater(mismatch["provider_to_csv"]["columns"]["GHI"]["max_abs_delta"], 30.0)
 class TimeBasisAndMetTests(ReviewFixture):
     def write_time_basis(self, *, met_hleg="False", sit_hleg="True", site="Fixture Site", var_meteo=True, end_of_data=True, unknown_object=False,
                          date_deb="01/01/24 00:00", native_met="FIXTURE.MET", native_context=True):
@@ -1037,27 +957,6 @@ class TimeBasisAndMetTests(ReviewFixture):
         (self.root / "Sites" / "FIXTURE.SIT").write_text(sit_text(sit_hleg), encoding="utf-8-sig")
         (self.root / "Results" / "fixture_weather.json").write_text(json.dumps(weather_manifest()), encoding="utf-8")
         self.write_native(context=native_context, met=native_met)
-    def test_time_basis_binding_header_markers_and_conflicts(self):
-        self.assertIsNone(self.review()["time_basis"]["context_matches"])
-        self.write_time_basis(site="\u5317\u4eac\u6d4b\u8bd5\u7ad9")
-        rep = self.review(weather_manifest_name="fixture_weather.json")
-        basis = rep["time_basis"]
-        self.assertTrue((basis["reviewed"], basis["context_matches"]) == (True, True))
-        self.assertEqual((basis["consumed_met"], basis["declared_source_year"]), ("FIXTURE.MET", 2024))
-        self.assertEqual(basis["met_site_fields"]["Site"][0]["value"], "\u5317\u4eac\u6d4b\u8bd5\u7ad9")
-        self.assertNotIn("HLeg", basis["met_fields"])
-        self.assertNotIn("VarSimul_1", basis["met_fields"])
-        self.assertTrue(any("HLeg" in item for item in rep["review_items"]))
-        for kwargs, reason in (({"var_meteo": False, "end_of_data": False}, "end of the pvMeteo object"), ({"var_meteo": False, "end_of_data": True}, "End of Data"),
-            ({"var_meteo": False, "end_of_data": False, "unknown_object": True}, "unknown nested object"),):
-            self.write_time_basis(**kwargs)
-            stop = self.review(weather_manifest_name="fixture_weather.json")["time_basis"]["met_header_read_stop"]
-            self.assertIn(reason, stop["reason"])
-        for kwargs, msg in (({"native_met": "OTHER.MET"}, "does not name the manifest"), ({"native_context": False}, "does not name the manifest"),
-            ({"date_deb": "01/01/19 00:00"}, "declares its own data year"),):
-            self.write_time_basis(**kwargs)
-            conflicts = self.review(weather_manifest_name="fixture_weather.json")["time_basis"]["conflicts"]
-            self.assertTrue(any(msg in item for item in conflicts), conflicts)
     def test_generated_met_declarations_and_mef_template(self):
         met = self.root / "Meteo" / "GEN.MET"
         met.write_text(met_text("True"), encoding="utf-8-sig")
@@ -1354,9 +1253,6 @@ class MultiProviderWeatherTests(unittest.TestCase):
         with patch.object(cli, "_require", return_value=None):
             with self.assertRaisesRegex(ValueError, "Unknown region.*asia.*europe"):
                 cli.create_site_details("S", 30.0, 120.0, self.root / "Meteo" / "m.csv", self.root / "s.sit", region="Asia")
-        ann = pvsyst_create_site.__annotations__["region"]
-        self.assertIn("asia", str(ann))
-        self.assertIn("north_america", str(ann))
     def test_nasa_power_twilight_dhi_tolerance_and_strict_opt_out(self):
         year, offset_hours = 2022, 8
         utc_start = datetime(year, 1, 1, 0, 0) - timedelta(hours=offset_hours)

@@ -338,8 +338,9 @@ class TestV022DatasheetTrackerCacheMcpApp(unittest.TestCase):
                     return len(tools), meta_map, res_list, latest_txt, named_txt, blocked_non_preview
 
                 n_tools, meta_map, res_list, latest_txt, named_txt, blocked_non_preview = asyncio.run(_inspect())
-                self.assertEqual(n_tools, 28)  # Strict 28-tool default budget preserved!
+                self.assertEqual(n_tools, 24)  # Strict 24-tool default budget preserved!
                 self.assertEqual((meta_map["pvsyst_generate_report"] or {}).get("ui", {}).get("resourceUri"), "ui://pvsyst/preview/latest")
+                self.assertEqual((meta_map["pvsyst_simulate_design"] or {}).get("ui", {}).get("resourceUri"), "ui://pvsyst/preview/latest")
                 self.assertIn(("ui://pvsyst/preview/latest", "text/html;profile=mcp-app"), res_list)
                 self.assertIn("MCP App Test", latest_txt)
                 self.assertIn("MCP App Test", named_txt)
@@ -347,12 +348,12 @@ class TestV022DatasheetTrackerCacheMcpApp(unittest.TestCase):
                 self.assertIn("ui/notifications/tool-result", latest_txt)
                 self.assertTrue(blocked_non_preview)
 
-                # Also verify full 76-tool server exposes pvsyst_prepare_design_project MCP App _meta
+                # Also verify full 34-tool server exposes pvsyst_simulate_design MCP App _meta
                 all_srv = create_mcp_server("all")
                 all_tools = asyncio.run(all_srv.list_tools())
-                self.assertEqual(len(all_tools), 76)
+                self.assertEqual(len(all_tools), 34)
                 all_meta = {t.name: t.meta for t in all_tools}
-                self.assertEqual((all_meta["pvsyst_prepare_design_project"] or {}).get("ui", {}).get("resourceUri"), "ui://pvsyst/preview/latest")
+                self.assertEqual((all_meta["pvsyst_simulate_design"] or {}).get("ui", {}).get("resourceUri"), "ui://pvsyst/preview/latest")
 
     def test_codex_r2_regressions(self) -> None:
         # 1. Datasheet model override mismatch MUST NOT certify wrong model as ready

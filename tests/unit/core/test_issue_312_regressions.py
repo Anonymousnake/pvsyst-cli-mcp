@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from pvsyst_auto.api import context as api_context
-from pvsyst_auto.api.projects import IamUpdates, OrientationConvertParams, SpectralUpdates, pvsyst_convert_orientation
+from pvsyst_auto.api.projects import IamUpdates, SpectralUpdates
 from pvsyst_auto.api.schemas import SingleDesignRequest
 from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.project.variants import VariantStore
