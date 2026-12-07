@@ -155,13 +155,7 @@
 
 ## 7. 测试、CI 验证与发版
 
-- **独立器件库模块（`pvsyst-catalog`）**：支持基于厂家产品手册提取的 JSON 生成 PVsyst 8.1.7 `.PAN`/`.OND`/`.BTR` 与储能系统级整柜 `.bess.json`（含三级缺失字段追问、不静默填默认值、跨字段物理一致性硬拦截与笔误纠错建议、可选 `--verify-native` CLI 可用性探测与隔离 `ComponentStore` 校验，以及一键同步至工作区 `ComposPV/`）：
-  ```sh
-  pvsyst-catalog audit datasheet.json
-  pvsyst-catalog build datasheet.json --catalog-dir ./pvsyst_catalog --apply
-  pvsyst-catalog list --catalog-dir ./pvsyst_catalog --type OND --ac-voltage 400
-  pvsyst-catalog sync --catalog-dir ./pvsyst_catalog --workspace C:\PVsyst8.1_Data
-  ```
+- **工作区规格书组件合成与 PDF/文本提取**：`pvsyst_build_sourced_component` 直接内置 `components/datasheet_extract.py`（支持 `datasheet_text` 或工作区 `UserData` 下 `.pdf`/`.txt`/`.md` 文件，可选 `[pdf]` `pypdf` 依赖及扫描件 LLM 视觉接力），零模板合成 PVsyst 8.1.7 `.PAN`/`.OND`/`.BTR` 并自动生成 `Results/<name>.sources.json` 来源清单；离散储能柜选型读取 `ComposPV/Batteries/*.bess.json` 伴随规格文件。
 - **器件库驱动选型与仿真后可信度闭环（v0.16 + v0.17）**：
   - **光伏/逆变器硬门禁自动选型**（`pvsyst_suggest_sizing(..., catalog_selection=...)` / `engineering/catalog_selection.py`）：强制从气象 8760 CSV 提取逐时最低温叠加安全裕度（或要求显式提供极端低温，缺失即阻断追问）；双面组件按 `1 + 0.15 * BF` 校核 MPPT `Idc_max`/`Isc_max`；多维评分返回 Top 3 候选及全部淘汰原因，无匹配时硬拦截输出结构化缺口规格（仅显式 `fallback_to_workspace_generic=True` 才允许带红警回退 Generic）。
   - **离散标准储能柜选型与双轨台账**（`pvsyst_optimize_bess_sizing(..., catalog_bess=...)` / `engineering/catalog_bess_selection.py`）：按整数台数匹配首年净交流可交付能量（同步披露第 10 年 / EOL 剩余容量，支持 `guarantee_eol_capacity=True` 按 EOL 反推台数），严格校验交直流耦合拓扑电压窗，并强制隔离 `pvsyst_native_pv_only` 与 `extended_grid_charge_delta` 双轨财务台账。
@@ -175,7 +169,7 @@
   ```sh
   python -m pip install build
   python -m build
-  python -m pip install dist/pvsyst_cli_mcp-0.46.0-cp310-abi3-*.whl
+  python -m pip install dist/pvsyst_cli_mcp-0.47.0-cp310-abi3-*.whl
   python scripts/ci_checks.py --workers auto --report dist/ci-report.json
   python scripts/run_tests.py --suite unit --exclude-ci-checks --workers auto --timings 10
   ```

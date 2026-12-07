@@ -573,7 +573,9 @@ def _commit_sourced_component(
     if before_commit is not None:
         before_commit()
     manifest.parent.mkdir(parents=True, exist_ok=True)
+    import hashlib
     record = {k: v for k, v in result.items() if k not in ("diff", "stage", "component_created", "dry_run")}
+    record["sha256"] = hashlib.sha256(data).hexdigest()
     encoded_record = json.dumps(record, ensure_ascii=False, indent=2, allow_nan=False)
     result["stage"] = "creation"
     created = False
@@ -587,6 +589,10 @@ def _commit_sourced_component(
             manifest.unlink(missing_ok=True)
         raise
     result.update(stage="created", component_created=True)
+    if component_type in ("PAN", "OND", "BTR"):
+        notes = list(result.get("notes") or ())
+        notes.append("If PVsyst GUI is currently open, restart PVsyst GUI to detect newly created ComposPV/ components.")
+        result["notes"] = notes
     return result
 
 

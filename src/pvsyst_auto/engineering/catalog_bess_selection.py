@@ -10,11 +10,15 @@ separating PVsyst-native PV-only storage from extended grid-charge arbitrage.
 """
 from __future__ import annotations
 
+import json
 import math
+from pathlib import Path
 from typing import Any
 
-from pvsyst_auto.catalog.specs import VALID_COUPLING_TYPES
-from pvsyst_auto.catalog.store import CatalogStore
+from pvsyst_auto.components.store import ComponentStore
+from pvsyst_auto.project.paths import is_reparse_point
+
+VALID_COUPLING_TYPES = ("ac_cabinet", "dc_hybrid", "central_container")
 
 
 def _finite_float(val: Any, label: str, *, minimum: float | None = None, maximum: float | None = None) -> float:
@@ -177,8 +181,98 @@ def _validate_bess_coupling_gate(
     return rejections, assumptions
 
 
+def _safe_contained_dir(root: Path, *parts: str) -> Path | None:
+    """Walk root/parts checking every segment for symlinks/junctions and strict containment."""
+    if not root.is_dir() or is_reparse_point(root):
+        return None
+    root_res = root.resolve()
+    cur = root
+    for seg in parts:
+        cur = cur / seg
+        if not cur.is_dir() or is_reparse_point(cur):
+            return None
+        cur_res = cur.resolve()
+        if cur_res != root_res and root_res not in cur_res.parents:
+            return None
+    return cur
+
+
+def _load_workspace_bess_entries(
+    store: Any, *, manufacturer: str | None = None, verified_only: bool = False,
+) -> list[dict[str, Any]]:
+    """Scan workspace ComposPV/Batteries/*.bess.json and legacy UserData/BessCatalog/*.bess.json."""
+    comp = store.components if hasattr(store, "components") else store
+    scan_dirs: list[tuple[Path, Path]] = []
+    if isinstance(comp, ComponentStore):
+        ws_root = comp.workspace
+        for rel in (("ComposPV", "Batteries"), ("UserData", "BessCatalog")):
+            if (d := _safe_contained_dir(ws_root, *rel)) is not None:
+                scan_dirs.append((ws_root.resolve(), d))
+    elif isinstance(comp, (str, Path)):
+        p = Path(comp)
+        if not is_reparse_point(p) and p.is_dir():
+            p_res = p.resolve()
+            found_sub = False
+            for rel in (("ComposPV", "Batteries"), ("UserData", "BessCatalog")):
+                if (d := _safe_contained_dir(p, *rel)) is not None:
+                    scan_dirs.append((p_res, d))
+                    found_sub = True
+            if not found_sub:
+                scan_dirs.append((p_res, p))
+    else:
+        raise ValueError("Expected a ComponentStore, VariantStore, or workspace Path")
+    if not scan_dirs:
+        return []
+    mfg_filter = manufacturer.strip().casefold() if manufacturer else None
+    out: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for root_res, batt_dir in scan_dirs:
+        for path in sorted(batt_dir.glob("*.bess.json"), key=lambda p: p.name.casefold()):
+            if not path.is_file() or is_reparse_point(path):
+                continue
+            p_res = path.resolve()
+            if root_res not in p_res.parents:
+                continue
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(raw, dict):
+                continue
+            stem = path.name[:-len(".bess.json")]
+            cid = str(raw.get("component_id") or stem)
+            if cid.casefold() in seen_ids:
+                continue
+            mfg = str(raw.get("manufacturer") or "Workspace")
+            if mfg_filter and mfg_filter not in mfg.casefold():
+                continue
+            trust_tier = str(raw.get("trust_tier") or "workspace_local")
+            native_verified = bool(raw.get("native_verified", False))
+            if verified_only and not (trust_tier == "datasheet_verified" and native_verified):
+                continue
+            btr_name = str(raw.get("native_filename") or raw.get("btr_file_name") or raw.get("btr_filename") or f"{stem}.BTR")
+            specs = dict(raw.get("specs") or {})
+            merged = {
+                k: v for k, v in raw.items()
+                if k not in ("specs", "component_id", "manufacturer", "model", "native_filename", "btr_file_name", "btr_filename", "trust_tier", "native_verified", "assumption_fields")
+            }
+            merged.update(specs)
+            seen_ids.add(cid.casefold())
+            out.append({
+                "component_id": cid,
+                "manufacturer": mfg,
+                "model": str(raw.get("model") or stem),
+                "native_filename": btr_name,
+                "trust_tier": trust_tier,
+                "native_verified": native_verified,
+                "assumption_fields": list(raw.get("assumption_fields") or ()),
+                "specs": merged,
+            })
+    return out
+
+
 def select_bess_from_catalog(
-    catalog: CatalogStore,
+    store: Any,
     *,
     target_net_ac_kwh: float,
     target_ac_power_kw: float | None = None,
@@ -192,7 +286,7 @@ def select_bess_from_catalog(
     verified_only: bool = False,
     top_k: int = 3,
 ) -> dict[str, Any]:
-    """Select Top-K discrete integer counts of standard catalog BESS cabinets/containers."""
+    """Select Top-K discrete integer counts of workspace BESS cabinets/containers (*.bess.json)."""
     req_kwh = _finite_float(target_net_ac_kwh, "target_net_ac_kwh", minimum=1.0, maximum=10_000_000.0)
     req_kw = (
         _finite_float(target_ac_power_kw, "target_ac_power_kw", minimum=0.5, maximum=5_000_000.0)
@@ -216,8 +310,8 @@ def select_bess_from_catalog(
     if type(top_k) is not int or not 1 <= top_k <= 10:
         raise ValueError("top_k must be an integer in 1..10")
 
-    entries = catalog.search(
-        component_type="BESS",
+    entries = _load_workspace_bess_entries(
+        store,
         manufacturer=manufacturer,
         verified_only=verified_only,
     )
@@ -227,14 +321,7 @@ def select_bess_from_catalog(
 
     for item in entries:
         cid = item["component_id"]
-        specs = item.get("specs") or {}
-        try:
-            full_rec = catalog.get(cid)
-            bess_spec = full_rec.get("bess_spec") or {}
-        except (FileNotFoundError, ValueError, OSError):
-            bess_spec = {}
-
-        merged_specs = {**bess_spec, **specs}
+        merged_specs = dict(item.get("specs") or {})
         rej, coup_assumptions = _validate_bess_coupling_gate(
             merged_specs,
             required_coupling_type=coupling_type,
@@ -392,7 +479,7 @@ def select_bess_from_catalog(
             "max_units": max_units,
             "action_required": (
                 "No catalog BESS hardware satisfied topology, voltage, and discrete-unit gates. "
-                "Ingest a compliant BESS cabinet/container/hybrid pack via pvsyst-catalog."
+                "Add a compliant BESS cabinet/container/hybrid *.bess.json sidecar under ComposPV/Batteries."
             ),
         },
     }

@@ -119,6 +119,8 @@ def filter_pvc_subset(parsed: dict[str, Any], pvc_subset: str | None) -> dict[st
         "tables": selected,
         "obstacles": obstacles,
         "terrain_points": terrain_pts,
+        **({"terrain_mesh_vertices": list(parsed["terrain_mesh_vertices"])} if parsed.get("terrain_mesh_vertices") else {}),
+        **({"terrain_triangles": list(parsed["terrain_triangles"])} if parsed.get("terrain_triangles") else {}),
     }
     is_south = parsed.get("hemisphere") == "south"
     if pvc_subset == "fixed":
@@ -182,9 +184,15 @@ def cluster_fixed_pvc_orientations(
     ]
 
     if len(clusters) > max_orientations:
+        clusters.sort(key=lambda c: (-c["mods"], -c["area"], round(c["tilt"], 3), round(c["az"], 3)))
+        preview = "; ".join(
+            f"#{i}(tilt={round(c['tilt'], 2)}°, azim={round(normalize_azimuth_deg(c['az']), 2)}°, "
+            f"tables={len(c['indices'])}, area={round(c['area'], 2)}m², mods={c['mods']})"
+            for i, c in enumerate(clusters, start=1)
+        )
         raise ValueError(
             f"Fixed .pvc tables cluster into {len(clusters)} orientations at tolerance {tol:g} deg, "
-            f"exceeding the maximum of {max_orientations}; increase ground_layout.pvc_orientation_tolerance_deg"
+            f"exceeding the maximum of {max_orientations} [{preview}]; increase ground_layout.pvc_orientation_tolerance_deg"
         )
 
     clusters.sort(key=lambda c: (-c["mods"], -c["area"], round(c["tilt"], 3), round(c["az"], 3)))
@@ -252,6 +260,27 @@ def _capacitated_hamilton_allocate(
         return _hamilton_allocate(weights, total, max_caps=max_caps)
     except ValueError:
         return None
+
+
+def format_pvc_cluster_details(
+    clusters: list[dict[str, Any]], *, module_area_m2: float | None = None,
+) -> str:
+    """Format compact per-orientation summary (oid, tilt, azim, table_count, area_m2, max_modules)."""
+    parts: list[str] = []
+    for cl in clusters:
+        oid = int(cl["orientation_id"])
+        area = float(cl.get("collector_area_m2") or 0.0)
+        if module_area_m2 is not None and module_area_m2 > 0.0 and area > 0.0:
+            max_mods = int(math.floor((area * 1.001 + 1e-9) / float(module_area_m2)))
+        else:
+            max_mods = int(cl.get("module_count") or 0)
+        tilt_s = f"{float(cl['tilt_deg']):g}°" if cl.get("tilt_deg") is not None else "?"
+        az_s = f"{float(cl['azimuth_deg']):g}°" if cl.get("azimuth_deg") is not None else "?"
+        parts.append(
+            f"#{oid}(tilt={tilt_s}, azim={az_s}, "
+            f"tables={int(cl.get('table_count') or 0)}, area={area:.1f}m², max_modules={max_mods})"
+        )
+    return "; ".join(parts)
 
 
 def _within_cluster_area_limit(cl: dict[str, Any], modules: int, module_area_m2: float | None) -> bool:
@@ -355,15 +384,17 @@ def apportion_pvc_orientations(
                 ]
 
     if dedicated_plan is None and shared_plan is None:
+        details = format_pvc_cluster_details(clusters, module_area_m2=module_area_m2)
         if had_topology and area_check:
             raise ValueError(
                 f"Cannot apportion {k} .pvc orientations across {n_inverter} inverter(s) and {n_inv_mppt} MPPT input(s) "
-                f"within per-orientation 3D collector area limits; adjust target_dc_kw, inverter MPPT granularity, "
-                f"or pvc_orientation_tolerance_deg"
+                f"within per-orientation 3D collector area limits [{details}]; adjust target_dc_kw, inverter MPPT granularity, "
+                f"pass explicit spec.subarrays, or adjust pvc_orientation_tolerance_deg"
             )
         raise ValueError(
-            f"Cannot apportion {k} .pvc orientations across {n_inverter} inverter(s) and {n_inv_mppt} MPPT input(s); "
-            f"require at least {k} inverters or {k} MPPT inputs per inverter with divisible strings"
+            f"Cannot apportion {k} .pvc orientations across {n_inverter} inverter(s) and {n_inv_mppt} MPPT input(s) "
+            f"[{details}]; require at least {k} inverters or {k} MPPT inputs per inverter with divisible strings, "
+            f"or pass explicit spec.subarrays"
         )
     if shared_plan is not None and (dedicated_plan is None or shared_err + 0.05 < dedicated_err):
         return shared_plan
@@ -460,3 +491,108 @@ def build_pvc_multi_orient_synthesis_blocks(
             "share_pct": round((elec_mods / total_elec_mods) * 100.0, 2) if total_elec_mods > 0 else 0.0,
         })
     return orientations, subarrays, summaries
+
+
+def build_pvc_explicit_subarray_blocks(
+    clusters: list[dict[str, Any]],
+    subarray_allocations: list[dict[str, Any]],
+    *,
+    field_type: str,
+    pan_name: str,
+    ond_name: str,
+    independent_mppt: bool,
+    pnom_ac_in_mppt: float,
+    lid_loss: float,
+    pmism_mpp: float | None,
+    module_quality_loss: float | None,
+    dc_wiring_loss_pct: float,
+    dc_wiring_resistance_mohm: float,
+    bifacial: dict[str, Any] | None = None,
+    module_area_m2: float | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Bind explicit user subarrays onto clustered .pvc orientations, validating per-orientation collector area."""
+    if not clusters:
+        raise ValueError("clusters must be non-empty")
+    if not independent_mppt:
+        raise ValueError("subarray_allocations requires independent_mppt=True")
+    cluster_by_oid = {int(cl["orientation_id"]): cl for cl in clusters}
+    details = format_pvc_cluster_details(clusters, module_area_m2=module_area_m2)
+
+    mods_by_oid: dict[int, int] = {oid: 0 for oid in cluster_by_oid}
+    strings_by_oid: dict[int, int] = {oid: 0 for oid in cluster_by_oid}
+    mppts_by_oid: dict[int, int] = {oid: 0 for oid in cluster_by_oid}
+    invs_by_oid: dict[int, int] = {oid: 0 for oid in cluster_by_oid}
+    subarrays: list[dict[str, Any]] = []
+    resolved_allocs: list[dict[str, Any]] = []
+
+    for idx_a, alloc in enumerate(subarray_allocations, start=1):
+        pfx = f"subarray_allocations[{idx_a - 1}]"
+        if not isinstance(alloc, dict):
+            raise ValueError(f"{pfx} must be an object")
+        sid = int(alloc.get("subarray_id", idx_a))
+        oid_a = int(alloc.get("orientation_id", 1))
+        if oid_a not in cluster_by_oid:
+            raise ValueError(f"{pfx}.orientation_id ({oid_a}) does not match any .pvc orientation [{details}]")
+        snm, sns = int(alloc["n_mod_serie"]), int(alloc["n_string_ch"])
+        sni, snp = int(alloc["n_inverter"]), int(alloc["n_inv_mppt"])
+        ps_raw = int(alloc.get("power_sharing_inverter_id", -1))
+        pnom_sub = float(alloc.get("pnom_ac_in_mppt", pnom_ac_in_mppt))
+        cmt = _clean_text(alloc.get("comment") or f"Sub-array #{sid}", f"{pfx}.comment")
+        mods_by_oid[oid_a] += snm * sns
+        strings_by_oid[oid_a] += sns
+        mppts_by_oid[oid_a] += snp
+        invs_by_oid[oid_a] += sni
+        subarrays.append({
+            "subarray_id": sid, "orientation_id": oid_a, "comment": cmt,
+            "pan_name": pan_name, "ond_name": ond_name,
+            "n_mod_serie": snm, "n_string_ch": sns, "n_inverter": sni, "n_inv_mppt": snp,
+            "independent_mppt": independent_mppt, "power_sharing_inverter_id": ps_raw,
+            "pnom_ac_in_mppt": pnom_sub, "lid_loss": lid_loss,
+            **({"pmism_mpp": pmism_mpp} if pmism_mpp is not None else {}),
+            **({"module_quality_loss": module_quality_loss} if module_quality_loss is not None else {}),
+            "dc_wiring_loss_pct": dc_wiring_loss_pct, "dc_wiring_resistance_mohm": dc_wiring_resistance_mohm,
+        })
+        resolved_allocs.append({
+            "subarray_id": sid, "orientation_id": oid_a, "comment": cmt,
+            "n_mod_serie": snm, "n_string_ch": sns, "n_inverter": sni, "n_inv_mppt": snp,
+            "power_sharing_inverter_id": ps_raw, "pnom_ac_in_mppt": pnom_sub,
+        })
+
+    if module_area_m2 is not None and module_area_m2 > 0.0:
+        for oid, cl in cluster_by_oid.items():
+            elec_mods = mods_by_oid[oid]
+            if elec_mods > 0 and not _within_cluster_area_limit(cl, elec_mods, module_area_m2):
+                elec_a = elec_mods * float(module_area_m2)
+                cl_a = float(cl["collector_area_m2"])
+                max_mods = int(math.floor((cl_a * 1.001 + 1e-9) / float(module_area_m2)))
+                raise ValueError(
+                    f"Explicit subarrays assign {elec_mods} modules ({elec_a:.2f} m2) to .pvc orientation #{oid}, "
+                    f"exceeding its 3D collector area ({cl_a:.2f} m2, max_modules={max_mods}) [{details}]"
+                )
+
+    orientations: list[dict[str, Any]] = []
+    summaries: list[dict[str, Any]] = []
+    total_elec_mods = sum(mods_by_oid.values())
+    for cl in clusters:
+        oid = int(cl["orientation_id"])
+        tilt, azim = float(cl["tilt_deg"]), float(cl["azimuth_deg"])
+        slope = float(cl.get("base_slope_deg", 0.0))
+        label = _clean_text(cl.get("label") or f"PVC_Orient_{oid}", f"pvc_orientations[{oid - 1}].label")
+        orientations.append({
+            "id": oid, "field_type": field_type, "tilt_deg": tilt, "azimuth_deg": azim,
+            "base_slope_deg": slope,
+            "comment": f"{label}, Tilt {_fmt_angle(tilt)} deg, Azim. {_fmt_angle(azim)} deg",
+            "bifacial": bifacial,
+        })
+        em = mods_by_oid[oid]
+        summaries.append({
+            "orientation_id": oid, "label": label, "tilt_deg": tilt, "azimuth_deg": azim,
+            "base_slope_deg": slope, "table_count": int(cl["table_count"]),
+            "scene_module_count": int(cl["module_count"]),
+            "collector_area_m2": float(cl["collector_area_m2"]),
+            "max_angular_spread_deg": float(cl.get("max_angular_spread_deg", 0.0)),
+            "inverter_count": invs_by_oid[oid], "mppt_count": mppts_by_oid[oid],
+            "string_count": strings_by_oid[oid], "module_count": em,
+            "share_pct": round((em / total_elec_mods) * 100.0, 2) if total_elec_mods > 0 else 0.0,
+        })
+    return orientations, subarrays, resolved_allocs, summaries

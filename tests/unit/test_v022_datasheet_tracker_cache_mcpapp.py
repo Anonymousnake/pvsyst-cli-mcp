@@ -10,8 +10,8 @@ import unittest
 from unittest.mock import patch
 
 from pvsyst_auto.api.context import create_mcp_server
-from pvsyst_auto.catalog.cli import main as catalog_cli_main
-from pvsyst_auto.catalog.datasheet_extract import extract_datasheet_draft
+from pvsyst_auto.components.builder import build_sourced_component
+from pvsyst_auto.components.datasheet_extract import extract_datasheet_draft
 from pvsyst_auto.scene.terrain import build_terrain_mesh
 from pvsyst_auto.scene.tracker_layout import (
     analyze_tracker_terrain_following,
@@ -30,7 +30,6 @@ from pvsyst_auto.workflows._sweep_cache import (
     try_serve_cached_sweep,
 )
 from pvsyst_auto.workflows.batch import rank_batch_scenarios
-from pvsyst_auto.catalog.mcp_bridge import build_mcp_sourced_component
 from pvsyst_auto.workflows.preview_html import generate_interactive_preview_html
 
 _SAMPLE_PAN_TEXT = """
@@ -110,15 +109,16 @@ class TestV022DatasheetTrackerCacheMcpApp(unittest.TestCase):
         self.assertNotIn("EfficI", btr["extracted_fields"])
         self.assertAlmostEqual(btr["metadata"]["round_trip_efficiency_pct"], 94.5)
 
-        # End-to-end strict provenance verification through build_mcp_sourced_component(dry_run=True) for PAN/OND/BTR
+        # End-to-end strict provenance verification through build_sourced_component(dry_run=True) for PAN/OND/BTR
         from pvsyst_auto.components.store import ComponentStore
         with tempfile.TemporaryDirectory() as td:
             ws = Path(td)
             for sub in ("PVmodules", "Inverters", "Batteries"):
                 (ws / "ComposPV" / sub).mkdir(parents=True)
+            (ws / "Results").mkdir(parents=True)
             store = ComponentStore(ws)
             for ctype, draft in (("PAN", pan), ("OND", ond), ("BTR", btr)):
-                built = build_mcp_sourced_component(
+                built = build_sourced_component(
                     store,
                     component_type=ctype,
                     new_name=f"test_{ctype.lower()}.{ctype}",
@@ -146,14 +146,11 @@ class TestV022DatasheetTrackerCacheMcpApp(unittest.TestCase):
         self.assertIn("llm_vision_handoff", scanned)
         self.assertEqual(scanned["missing_required_fields"], ["PNom", "Vmp", "Imp", "Voc", "ISC"])
 
-        # CLI pvsyst-catalog extract works end-to-end
+        # File-based datasheet extraction works end-to-end
         with tempfile.TemporaryDirectory() as td:
             ds_file = Path(td) / "longi.md"
-            out_json = Path(td) / "draft.json"
             ds_file.write_text(_SAMPLE_PAN_TEXT, encoding="utf-8")
-            rc = catalog_cli_main(["extract", str(ds_file), "--type", "PAN", "--output-json", str(out_json)])
-            self.assertEqual(rc, 0)
-            saved = json.loads(out_json.read_text(encoding="utf-8"))
+            saved = extract_datasheet_draft(component_type="PAN", datasheet_path=ds_file)
             self.assertEqual(saved["status"], "ready")
             self.assertAlmostEqual(saved["extracted_fields"]["PNom"]["value"], 600.0)
 

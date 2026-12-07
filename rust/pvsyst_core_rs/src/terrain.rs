@@ -231,7 +231,11 @@ pub fn triangulate_2d_rs(
             let (bx, by) = coords[tri.b];
             let (cx, cy) = coords[tri.c];
             let area2 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
-            if area2.abs() <= 1e-8 {
+            let e_ab = (bx - ax) * (bx - ax) + (by - ay) * (by - ay);
+            let e_bc = (cx - bx) * (cx - bx) + (cy - by) * (cy - by);
+            let e_ca = (ax - cx) * (ax - cx) + (ay - cy) * (ay - cy);
+            let max_edge_sq = e_ab.max(e_bc).max(e_ca);
+            if area2.abs() <= 1e-8 || area2.abs() <= 1e-5 * max_edge_sq {
                 continue;
             }
             if area2 > 0.0 {
@@ -623,7 +627,8 @@ pub fn cluster_pvc_orientations_rs(
             .map(|(&w, &a)| w * a.to_radians().cos())
             .collect();
 
-        // Preserve insertion order of (round(t, 3), round(norm_az, 3)) bins matching Python dict.
+        // Order-independent canonical sorting of (round(t, 3), round(norm_az, 3)) bins
+        // so XML table permutation never alters tie-breaking or cluster count.
         let mut bin_order: Vec<(i64, i64)> = Vec::new();
         let mut bins: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
         for idx in 0..n {
@@ -637,12 +642,22 @@ pub fn cluster_pvc_orientations_rs(
                 })
                 .push(idx);
         }
+        bin_order.sort_unstable();
 
         let mut clusters: Vec<ClusterState> = Vec::with_capacity(bin_order.len() * 2);
         let mut alive_ids: Vec<usize> = Vec::with_capacity(bin_order.len());
 
         for key in bin_order {
-            let indices = bins.remove(&key).unwrap();
+            let mut indices = bins.remove(&key).unwrap();
+            indices.sort_by(|&a, &b| {
+                tilts[a]
+                    .total_cmp(&tilts[b])
+                    .then_with(|| azims[a].total_cmp(&azims[b]))
+                    .then_with(|| weights[a].total_cmp(&weights[b]))
+                    .then_with(|| slopes[a].total_cmp(&slopes[b]))
+                    .then_with(|| mods_arr[a].cmp(&mods_arr[b]))
+                    .then_with(|| areas_arr[a].total_cmp(&areas_arr[b]))
+            });
             let mut w_sum = 0.0;
             let mut tilt_wsum = 0.0;
             let mut sin_wsum = 0.0;

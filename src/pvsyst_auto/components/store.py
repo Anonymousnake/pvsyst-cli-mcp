@@ -309,7 +309,15 @@ class ComponentStore:
                 if int_fld in values and not values[int_fld].is_integer():
                     errors.append(f"{int_fld} must be an integer")
             if "NCellSerie" in values and values["NCellSerie"] > 48:
-                errors.append("NCellSerie must be <= 48 per block for PVsyst 8.1 CLI compatibility (factor higher series counts with NBlockSerie)")
+                errors.append("NCellSerie must be <= 48 per block for PVsyst 8.1 CLI compatibility (factor higher series counts with NBlockSerie or use a <=48S module + variant NBattSerie)")
+            cat_val = (fields.get("Category") or [""])[0].strip()
+            if cat_val.casefold() == "batterymodule" and "NCellSerie" in values and "VNomCell" in values:
+                blk_v = values["VNomCell"] * values["NCellSerie"]
+                if blk_v > 160.0 + 1e-6:
+                    errors.append(
+                        f"Category=BatteryModule single-block voltage ({blk_v:.1f} V = {int(values['NCellSerie'])}S * {values['VNomCell']:.2f} V) "
+                        "exceeds 160 V for PVsyst 8.1 CLI compatibility; model a <=48S (<=160 V) module and use NBlockSerie or variant NBattSerie"
+                    )
             if "AlphaSOC" in values:
                 technol = (fields.get("BattTechnol") or [""])[0].casefold().removeprefix("bt")
                 lo_a, hi_a = (0.12, 0.90) if technol.startswith("li_") else (0.16, 0.22)
@@ -357,7 +365,8 @@ class ComponentStore:
             if not has_file and (builtin_entry := lookup_builtin_btr(name)) is not None:
                 specs = {k: builtin_entry[k] for k in (
                     "batt_technol", "v_nom_cell", "n_cell_serie", "n_block_serie", "n_cell_parall",
-                    "n_block_parall", "v_nom_v", "cap_nom_ah", "energy_kwh", "i_max_charge_a",
+                    "n_block_parall", "v_nom_v", "module_voltage_v", "cap_nom_ah", "energy_kwh",
+                    "nominal_energy_kwh", "usable_energy_kwh", "i_max_charge_a",
                     "i_max_discharge_a", "max_charge_kw_per_module", "max_discharge_kw_per_module",
                     "power_limit_verified",
                 ) if k in builtin_entry}
@@ -572,7 +581,8 @@ class ComponentStore:
                 if has_elec_filter and any(v is not None for v in (min_power_w, max_power_w, bifacial, min_system_voltage_v, min_mppt)):
                     continue
                 specs = {k: btr[k] for k in (
-                    "batt_technol", "v_nom_v", "cap_nom_ah", "energy_kwh", "n_cell_serie", "n_block_serie",
+                    "batt_technol", "v_nom_v", "module_voltage_v", "cap_nom_ah", "energy_kwh",
+                    "nominal_energy_kwh", "usable_energy_kwh", "n_cell_serie", "n_block_serie",
                     "i_max_charge_a", "i_max_discharge_a", "max_charge_kw_per_module", "max_discharge_kw_per_module",
                 ) if k in btr}
                 matched.append({
@@ -652,7 +662,10 @@ class ComponentStore:
             raise FileExistsError(name)
         with path.open("xb") as stream:
             stream.write(data)
-        return {"name": name, "type": kind, "format": result["format"], "sha256": hashlib.sha256(data).hexdigest()}
+        out = {"name": name, "type": kind, "format": result["format"], "sha256": hashlib.sha256(data).hexdigest()}
+        if kind in ("PAN", "OND", "BTR"):
+            out["notes"] = ["If PVsyst GUI is currently open, restart PVsyst GUI to detect newly created ComposPV/ components."]
+        return out
 
     def create(self, kind: str, name: str, content: str) -> dict:
         """Create from complete UTF-8 PVObject_ text, without needing a template."""

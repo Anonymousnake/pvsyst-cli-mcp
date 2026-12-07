@@ -457,34 +457,34 @@ def synthesize_utility_project(
     is_half_cut = bool(pan_dims and pan_dims.get("is_half_cut"))
     es_pass = es_cfg if es_cfg["mode"] == "partition" else "linear"
     es_kw = {"electrical_shading": es_pass, "series_modules": n_mod_serie, "is_half_cut": is_half_cut}
-
+    sm_by_oid: dict[int, int] | None = None
+    if subarray_allocations:
+        sm_by_oid = {}
+        for a in subarray_allocations:
+            if isinstance(a, dict) and isinstance(a.get("n_mod_serie"), int):
+                oid_k = int(a.get("orientation_id", 1))
+                sm_by_oid[oid_k] = min(sm_by_oid.get(oid_k, a["n_mod_serie"]), a["n_mod_serie"])
     cad_resolved = cad_summary = None
     if pvc_name is not None or dxf_name is not None:
         from pvsyst_auto.scene.cad_import import resolve_cad_synthesis_inputs
         eff_lat = site_latitude
         if eff_lat is None and (ws_dir := getattr(store, "workspace", None)) is not None and site_name:
             from pvsyst_auto.weather.horizon import read_site_coordinates
-            if (sc := read_site_coordinates(ws_dir / "Sites" / site_name)) is not None:
-                eff_lat = sc[0]
+            if (sc := read_site_coordinates(ws_dir / "Sites" / site_name)) is not None: eff_lat = sc[0]
         cad_resolved = resolve_cad_synthesis_inputs(
-            store, field_type=field_type, pvc_name=pvc_name, dxf_name=dxf_name, dxf_layers=dxf_layers,
-            dxf_unit_scale=dxf_unit_scale, tilt_deg=tilt_deg, azimuth_deg=azimuth_deg, axis_azimuth_deg=axis_azimuth_deg,
-            pitch_m=pitch_m, tilt_explicit=tilt_explicit, azimuth_explicit=azimuth_explicit,
-            obstacles=obstacles, exclusion_zones=exclusion_zones, terrain=terrain,
-            module_name=resolved_mod_name, version=version, pvc_subset=pvc_subset,
+            store, field_type=field_type, pvc_name=pvc_name, dxf_name=dxf_name, dxf_layers=dxf_layers, dxf_unit_scale=dxf_unit_scale,
+            tilt_deg=tilt_deg, azimuth_deg=azimuth_deg, axis_azimuth_deg=axis_azimuth_deg, pitch_m=pitch_m,
+            tilt_explicit=tilt_explicit, azimuth_explicit=azimuth_explicit, obstacles=obstacles, exclusion_zones=exclusion_zones,
+            terrain=terrain, module_name=resolved_mod_name, version=version, pvc_subset=pvc_subset,
             pvc_orientation_tolerance_deg=pvc_orientation_tolerance_deg, pvc_coordinate_system=pvc_coordinate_system,
-            site_latitude=eff_lat, **es_kw,
-        )
-        cad_summary = cad_resolved["cad_summary"]
-        obstacles = cad_resolved.get("obstacles", obstacles)
+            site_latitude=eff_lat, series_modules_by_orientation=sm_by_oid, **es_kw)
+        cad_summary, obstacles = cad_resolved["cad_summary"], cad_resolved.get("obstacles", obstacles)
         if cad_resolved["mode"] == "dxf":
-            site_polygon, terrain = cad_resolved["site_polygon"], cad_resolved["terrain"]
-            exclusion_zones = cad_resolved.get("exclusion_zones")
+            site_polygon, terrain, exclusion_zones = cad_resolved["site_polygon"], cad_resolved["terrain"], cad_resolved.get("exclusion_zones")
         else:
             tilt_deg, azimuth_deg, axis_azimuth_deg = cad_resolved["tilt_deg"], cad_resolved["azimuth_deg"], cad_resolved["axis_azimuth_deg"]
-            pitch_m, shed_count = cad_resolved["pitch_m"], cad_resolved["shed_count"]
+            pitch_m, shed_count, min_phi_deg, max_phi_deg = cad_resolved["pitch_m"], cad_resolved["shed_count"], cad_resolved["min_phi_deg"], cad_resolved["max_phi_deg"]
             module_rows, module_columns, module_orient = cad_resolved["module_rows"], cad_resolved["module_columns"], cad_resolved["module_orient"]
-            min_phi_deg, max_phi_deg = cad_resolved["min_phi_deg"], cad_resolved["max_phi_deg"]
 
     n_rows, n_cols = _pos_int(module_rows, "module_rows"), _pos_int(module_columns, "module_columns")
     sx, sy = _finite(spacing_x_m, "spacing_x_m", minimum=0.0), _finite(spacing_y_m, "spacing_y_m", minimum=0.0)
@@ -699,7 +699,7 @@ def synthesize_utility_project(
         }
 
     pvc_clusters = cad_resolved.get("pvc_orientations") if (cad_resolved and cad_resolved["mode"] == "pvc") else None
-    if subarray_allocations and (field_type == "Dome" or (pvc_clusters and len(pvc_clusters) >= 2)):
+    if subarray_allocations and field_type == "Dome":
         raise ValueError("subarray_allocations is only supported for ground_sheds and ground_tracker")
     sub_orient_summaries: list[dict] | None = None
     resolved_allocs: list[dict] | None = None
@@ -810,36 +810,38 @@ def synthesize_utility_project(
                 module_orient=module_orient, spacing_x_m=sx, spacing_y_m=sy, obstacles=obstacles,
                 version=version, **es_kw,
             )
-    elif pvc_clusters and len(pvc_clusters) >= 2:
-        from pvsyst_auto.scene.pvc_clustering import build_pvc_multi_orient_synthesis_blocks
-        orientations_list, subarrays, sub_orient_summaries = build_pvc_multi_orient_synthesis_blocks(
-            pvc_clusters, field_type=field_type, pan_name=pan_name, ond_name=ond_name,
-            n_mod_serie=n_mod_serie, n_string_ch=n_string_ch, n_inverter=n_inverter,
-            n_inv_mppt=n_inv_mppt if n_inv_mppt is not None else (n_string_ch if independent_mppt else 1),
-            independent_mppt=independent_mppt, pnom_ac_in_mppt=pnom_ac_in_mppt,
-            lid_loss=lid_loss, pmism_mpp=pmism_mpp, module_quality_loss=module_quality_loss,
-            dc_wiring_loss_pct=dc_wiring_loss_pct, dc_wiring_resistance_mohm=dc_wiring_resistance_mohm,
-            bifacial=bifacial, module_area_m2=mw * ml,
-        )
+    elif pvc_clusters and (len(pvc_clusters) >= 2 or subarray_allocations):
+        from pvsyst_auto.scene.pvc_clustering import build_pvc_explicit_subarray_blocks, build_pvc_multi_orient_synthesis_blocks
+        pvc_kw = dict(field_type=field_type, pan_name=pan_name, ond_name=ond_name, independent_mppt=independent_mppt,
+                      pnom_ac_in_mppt=pnom_ac_in_mppt, lid_loss=lid_loss, pmism_mpp=pmism_mpp,
+                      module_quality_loss=module_quality_loss, dc_wiring_loss_pct=dc_wiring_loss_pct,
+                      dc_wiring_resistance_mohm=dc_wiring_resistance_mohm, bifacial=bifacial, module_area_m2=mw * ml)
+        if subarray_allocations:
+            orientations_list, subarrays, resolved_allocs, sub_orient_summaries = build_pvc_explicit_subarray_blocks(pvc_clusters, subarray_allocations, **pvc_kw)
+        else:
+            orientations_list, subarrays, sub_orient_summaries = build_pvc_multi_orient_synthesis_blocks(
+                pvc_clusters, n_mod_serie=n_mod_serie, n_string_ch=n_string_ch, n_inverter=n_inverter,
+                n_inv_mppt=n_inv_mppt if n_inv_mppt is not None else (n_string_ch if independent_mppt else 1), **pvc_kw)
     elif subarray_allocations:
         if not independent_mppt:
             raise ValueError("subarray_allocations requires independent_mppt=True")
+        if cad_resolved and cad_resolved["mode"] == "pvc":
+            pvc_area = float((cad_resolved.get("cad_summary") or {}).get("collector_area_m2") or 0.0)
+            tot_m = sum(int(a["n_mod_serie"]) * int(a["n_string_ch"]) for a in subarray_allocations if isinstance(a, dict))
+            if pvc_area > 0.0 and tot_m * (mw * ml) > pvc_area * 1.001 + 1e-9:
+                raise ValueError(f"Explicit subarrays assign {tot_m} modules ({tot_m * mw * ml:.2f} m2), exceeding .pvc collector area ({pvc_area:.2f} m2)")
         orientations_list, subarrays, resolved_allocs = [orient_spec], [], []
         for idx_a, alloc in enumerate(subarray_allocations, start=1):
             pfx = f"subarray_allocations[{idx_a - 1}]"
-            if not isinstance(alloc, dict):
-                raise ValueError(f"{pfx} must be an object")
+            if not isinstance(alloc, dict): raise ValueError(f"{pfx} must be an object")
             sid = _pos_int(alloc.get("subarray_id", idx_a), f"{pfx}.subarray_id")
             snm, sns = _pos_int(alloc["n_mod_serie"], f"{pfx}.n_mod_serie"), _pos_int(alloc["n_string_ch"], f"{pfx}.n_string_ch")
             sni, snp = _pos_int(alloc["n_inverter"], f"{pfx}.n_inverter"), _pos_int(alloc["n_inv_mppt"], f"{pfx}.n_inv_mppt")
             ps_raw = alloc.get("power_sharing_inverter_id", -1)
-            if type(ps_raw) is not int or ps_raw < -1:
-                raise ValueError(f"{pfx}.power_sharing_inverter_id must be -1 or a non-negative integer")
+            if type(ps_raw) is not int or ps_raw < -1: raise ValueError(f"{pfx}.power_sharing_inverter_id must be -1 or a non-negative integer")
             pnom_sub = _finite(alloc.get("pnom_ac_in_mppt", pnom_ac_in_mppt), f"{pfx}.pnom_ac_in_mppt", positive=True)
-            cmt = _clean_text(alloc.get("comment") or f"Sub-array #{sid}", f"{pfx}.comment")
-            oid_a = _pos_int(alloc.get("orientation_id", 1), f"{pfx}.orientation_id")
-            subarrays.append(_subarray_entry(sid, cmt, snm, sns, sni, snp, orientation_id=oid_a,
-                                             power_sharing_inverter_id=ps_raw, pnom_override=pnom_sub))
+            cmt, oid_a = _clean_text(alloc.get("comment") or f"Sub-array #{sid}", f"{pfx}.comment"), _pos_int(alloc.get("orientation_id", 1), f"{pfx}.orientation_id")
+            subarrays.append(_subarray_entry(sid, cmt, snm, sns, sni, snp, orientation_id=oid_a, power_sharing_inverter_id=ps_raw, pnom_override=pnom_sub))
             resolved_allocs.append({"subarray_id": sid, "orientation_id": oid_a, "comment": cmt, "n_mod_serie": snm, "n_string_ch": sns,
                                     "n_inverter": sni, "n_inv_mppt": snp, "power_sharing_inverter_id": ps_raw, "pnom_ac_in_mppt": pnom_sub})
     else:

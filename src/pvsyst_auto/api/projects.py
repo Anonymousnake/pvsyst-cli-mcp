@@ -275,7 +275,7 @@ def pvsyst_update_variant_parameters(
 
 
 _ComponentTypeAll = Literal["PAN", "OND", "BTR", "GEN", "REV"]
-_ListComponentLibrary = Literal["workspace", "builtin", "catalog"]
+_ListComponentLibrary = Literal["workspace", "builtin"]
 
 
 @categorized_tool()
@@ -291,26 +291,8 @@ def pvsyst_list_components(
     min_system_voltage_v: StrictNum | None = None,
     min_mppt: StrictInt | None = None,
     manufacturer: StrictStr | None = None,
-    catalog_dir: StrictStr | None = None,
 ) -> dict:
-    """List PAN, OND, BTR, GEN or REV loose files in workspace, DataRO, or the server-approved
-    independent component catalog (library='catalog' or catalog_dir set) with electrical filtering."""
-    if library == "catalog" or catalog_dir is not None:
-        from pvsyst_auto.catalog.mcp_bridge import list_mcp_catalog_components
-        return list_mcp_catalog_components(
-            components().workspace,
-            component_type=component_type,
-            query=query,
-            offset=offset,
-            limit=limit,
-            min_power_w=min_power_w,
-            max_power_w=max_power_w,
-            bifacial=bifacial,
-            min_system_voltage_v=min_system_voltage_v,
-            min_mppt=min_mppt,
-            manufacturer=manufacturer,
-            catalog_dir=catalog_dir,
-        )
+    """List PAN, OND, BTR, GEN or REV loose files in workspace or DataRO builtin libraries with electrical filtering."""
     return components().list(
         component_type, library, query, offset, limit,
         min_power_w=min_power_w, max_power_w=max_power_w,
@@ -354,10 +336,6 @@ def pvsyst_build_sourced_component(
     chemistry: Literal["LFP", "NMC"] | None = None,
     source_library: Literal["workspace", "builtin"] = "workspace", dry_run: StrictBool = True,
     acknowledge_inherited_model: StrictBool = False,
-    strict_audit: StrictBool = False,
-    accepted_assumptions: list[StrictStr] | None = None,
-    catalog_dir: StrictStr | None = None,
-    catalog_attributes: dict[StrictStr, StrictStr | StrictBool] | None = None,
     cell_technology: Literal["auto", "perc", "topcon", "hjt", "ibc", "cdte"] = "auto",
     iam_preset: Literal["auto", "fresnel_ar", "ashrae_ar", "fresnel_normal", "ashrae_std", "none"] = "auto",
     advanced_physics: dict[str, Any] | None = None,
@@ -366,18 +344,17 @@ def pvsyst_build_sourced_component(
 ) -> dict:
     """Build a user-defined PAN, OND, or Li-ion BTR from cited datasheet values or raw datasheet_text / workspace UserData datasheet_name (.pdf/.txt/.md).
     Canonical fields: PAN (PNom, Vmp, Imp, Voc, ISC, MuISC, muVocSpec, muPmpReq), OND (PNomConv, VOutConv, VMppMin, VMPPMax, VAbsMax, VNomEff1..3), BTR (CapNomC10, EnergyKWh, VNom).
-    If user inputs are incomplete or defaulted_fields/recommended_web_queries are returned, proactively search the web for the official manufacturer datasheet before finalizing.
-    Set strict_audit=true for tiered missing-field gates and accepted_assumptions confirmation.
+    If user inputs are incomplete or defaulted_fields/recommended_web_queries are returned, proactively search the official manufacturer datasheet before finalizing.
     Optional advanced_physics (zero-template only) accepts PAN (iam_profile_points,
     low_light_200_rel_eff_pct, calibrate_mu_gamma), OND (thermal_derating), and BTR
     (capa_courant_points, capa_temper_points, nb_cycle_max_points, soc_min/max, temp_min_charge/disch_c,
     peukert_coeff, activ_e_res_int)."""
-    from pvsyst_auto.catalog.mcp_bridge import build_mcp_sourced_component
+    from pvsyst_auto.components.builder import build_sourced_component
     src_dump = {key: entry.model_dump(exclude_none=True) for key, entry in sources.items()} if sources else {}
     decl_dump = [entry.model_dump(exclude_none=True) for entry in declarations] if declarations else []
     extract_meta: dict[str, Any] | None = None
     if datasheet_text is not None or datasheet_name is not None:
-        from pvsyst_auto.catalog.datasheet_extract import extract_datasheet_draft
+        from pvsyst_auto.components.datasheet_extract import extract_datasheet_draft
         from pvsyst_auto.project.paths import safe_filename, workspace_file
         ds_path = None
         if datasheet_name is not None:
@@ -409,7 +386,7 @@ def pvsyst_build_sourced_component(
     eff_chemistry = chemistry or "LFP"
     if not src_dump or not decl_dump:
         raise ValueError("Provide sources + declarations, or pass datasheet_text / datasheet_name to extract them")
-    res = build_mcp_sourced_component(
+    res = build_sourced_component(
         components(),
         component_type=component_type,
         new_name=new_name,
@@ -422,10 +399,6 @@ def pvsyst_build_sourced_component(
         source_library=source_library,
         dry_run=dry_run,
         acknowledge_inherited_model=acknowledge_inherited_model,
-        strict_audit=strict_audit,
-        accepted_assumptions=accepted_assumptions,
-        catalog_dir=catalog_dir,
-        catalog_attributes=catalog_attributes,
         cell_technology=cell_technology,
         iam_preset=iam_preset,
         advanced_physics=advanced_physics,

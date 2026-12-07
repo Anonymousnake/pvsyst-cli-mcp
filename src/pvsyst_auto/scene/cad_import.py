@@ -426,7 +426,7 @@ def parse_pvc_141(
     if vis_scene is None:
         raise ValueError("Missing library_visual_scenes/visual_scene in .pvc file")
 
-    fixed_tables, tracker_tables, obstacles, terrain_pts, used_names = [], [], [], [], set()
+    fixed_tables, tracker_tables, obstacles, terrain_pts, terrain_tris, used_names = [], [], [], [], [], set()
     pending_frames: list[tuple[str, str, dict[str, Any], list[list[float]]]] = []
     instance_count = [0]
 
@@ -475,7 +475,9 @@ def parse_pvc_141(
                 else:
                     wpts = [_mat_apply(m, p) for p in geom["points"]]
                     if is_terrain:
+                        t_off = len(terrain_pts)
                         terrain_pts.extend(wpts)
+                        terrain_tris.extend((t_off + a, t_off + b, t_off + c) for a, b, c in (geom.get("triangles") or ()))
                     elif geom["triangles"] and len(obstacles) < MAX_OBSTACLES:
                         uniq, suffix = base_name, 1
                         while uniq.casefold() in used_names:
@@ -541,6 +543,8 @@ def parse_pvc_141(
         "bounds_m": {"min_x": round(min(xs), 3), "max_x": round(max(xs), 3), "min_y": round(min(ys), 3), "max_y": round(max(ys), 3), "min_z": round(min(zs), 3), "max_z": round(max(zs), 3)},
         "module_spec": {k: rep[k] for k in ("module_width_m", "module_length_m", "module_orient", "spacing_x_m", "spacing_y_m", "module_rows", "module_columns")},
         "tables": tables, "obstacles": obstacles, "terrain_points": downsample_xyz_points(terrain_pts) if len(terrain_pts) >= 3 else [],
+        **({"terrain_mesh_vertices": t_mesh[0], "terrain_triangles": t_mesh[1]}
+           if (t_mesh := (__import__("pvsyst_auto.scene.terrain", fromlist=["dedup_indexed_terrain_mesh"]).dedup_indexed_terrain_mesh(terrain_pts, terrain_tris))) is not None else {}),
         "warnings": ambiguous_notes,
     }
     if fixed_tables:
@@ -689,8 +693,9 @@ def resolve_cad_synthesis_inputs(
     dxf_unit_scale: float | None, tilt_deg: float, azimuth_deg: float, axis_azimuth_deg: float, pitch_m: float,
     tilt_explicit: bool, azimuth_explicit: bool, obstacles: list[dict[str, Any]] | None,
     exclusion_zones: list[list[list[float]]] | None = None, terrain: dict[str, Any] | None = None,
-    module_name: str, electrical_shading: Any = None, series_modules: int | None = None, is_half_cut: bool = False,
-    version: str, pvc_subset: str | None = None, pvc_orientation_tolerance_deg: float | None = None,
+    module_name: str, electrical_shading: Any = None, series_modules: int | None = None,
+    series_modules_by_orientation: dict[int, int] | None = None, is_half_cut: bool = False,
+    version: str = "", pvc_subset: str | None = None, pvc_orientation_tolerance_deg: float | None = None,
     pvc_coordinate_system: str | None = None, site_latitude: float | None = None,
 ) -> dict[str, Any]:
     """Resolve .pvc 1.4.1 or ASCII .dxf inputs for synthesize_utility_project."""
@@ -730,6 +735,10 @@ def resolve_cad_synthesis_inputs(
         if parsed["scene_kind"] != "fixed":
             raise ValueError("pvc_orientation_tolerance_deg is only supported for fixed .pvc tables")
         tagged_tables, pvc_clusters = cluster_fixed_pvc_orientations(parsed["tables"], pvc_orientation_tolerance_deg, is_south=(parsed.get("hemisphere") == "south"))
+        if series_modules_by_orientation:
+            for tbl in tagged_tables:
+                if (sm := series_modules_by_orientation.get(int(tbl.get("orientation_id") or 1))) is not None:
+                    tbl["series_modules"] = sm
         parsed = {**parsed, "tables": tagged_tables}
 
     eff_tilt, eff_azim, eff_axis = tilt_deg, azimuth_deg, axis_azimuth_deg
@@ -757,6 +766,10 @@ def resolve_cad_synthesis_inputs(
     eff_terrain_mesh = terrain_summary = None
     if terrain is not None:
         eff_terrain_mesh = build_terrain_mesh(terrain, workspace=ws)
+        terrain_summary = eff_terrain_mesh.summary()
+    elif parsed.get("terrain_triangles") and parsed.get("terrain_mesh_vertices"):
+        from pvsyst_auto.scene.terrain import TerrainMesh
+        eff_terrain_mesh = TerrainMesh(parsed["terrain_mesh_vertices"], parsed["terrain_triangles"], name=f"PVC_{Path(pvc_name).stem}"[:40])
         terrain_summary = eff_terrain_mesh.summary()
     elif len(parsed["terrain_points"]) >= 3:
         eff_terrain_mesh = build_terrain_mesh({"name": f"PVC_{Path(pvc_name).stem}"[:40], "points": parsed["terrain_points"], "drape_tables": False}, workspace=ws)

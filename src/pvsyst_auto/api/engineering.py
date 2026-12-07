@@ -137,14 +137,12 @@ def pvsyst_suggest_sizing(
     """Read-only sizing assistant: derive recommended series/parallel/inverter counts and a drop-in
     capacity envelope from readable PAN/OND files or catalog-driven inverter selection (requires engineering review)."""
     if catalog_selection is not None:
-        from pvsyst_auto.catalog.mcp_bridge import _approved_mcp_catalog_root, resolve_mcp_catalog_dir
-        from pvsyst_auto.catalog.store import CatalogStore
         from pvsyst_auto.engineering.catalog_selection import select_pv_inverter_from_catalog
-        from pvsyst_auto.project.paths import safe_filename, workspace_file
+        from pvsyst_auto.project.paths import is_reparse_point, safe_filename, workspace_file
 
         cfg = dict(catalog_selection)
         allowed_keys = {
-            "catalog_dir", "pan_component_id", "meteo_csv", "min_ambient_c", "cold_safety_margin_c",
+            "pan_name", "pan_component_id", "meteo_csv", "min_ambient_c", "cold_safety_margin_c",
             "min_operating_c", "max_operating_c", "ac_voltage_v", "phases", "orientation_count",
             "bifacial_current_gain_override", "albedo", "manufacturer", "verified_only",
             "scenario", "top_k", "fallback_to_workspace_generic",
@@ -153,23 +151,21 @@ def pvsyst_suggest_sizing(
         if unknown:
             raise ValueError(f"Unknown catalog_selection parameter(s): {', '.join(unknown)}")
         ws = cli().workspace
-        approved_root = _approved_mcp_catalog_root(ws)
-        resolved_cat = resolve_mcp_catalog_dir(ws, cfg.pop("catalog_dir", None))
-        cat_store = CatalogStore(resolved_cat, allowed_root=approved_root)
         if cfg.get("meteo_csv") is not None:
-            from pvsyst_auto.catalog.store import assert_no_reparse_ancestors
             raw_m = str(cfg["meteo_csv"])
             safe_m = safe_filename(raw_m, ".csv")
             resolved_m = next(
                 (p for folder in ("UserData", "Meteo", "Results") if (p := workspace_file(ws, folder, safe_m, ".csv")).is_file()),
                 workspace_file(ws, "UserData", safe_m, ".csv"),
             )
-            assert_no_reparse_ancestors(resolved_m, label="meteo_csv")
+            if is_reparse_point(resolved_m):
+                raise ValueError("meteo_csv cannot be a symlink or reparse point")
             cfg["meteo_csv"] = resolved_m
-        pan_id = str(cfg.pop("pan_component_id", pan_name))
+        pan_id = str(cfg.pop("pan_name", cfg.pop("pan_component_id", pan_name)))
+        store = variant_store()
         return select_pv_inverter_from_catalog(
-            cat_store,
-            pan_component_id=pan_id,
+            store,
+            pan_name=pan_id,
             target_dc_kw=target_dc_kw,
             voltage_standard=voltage_standard,
             min_dc_ac_ratio=min_dc_ac_ratio,
@@ -178,7 +174,7 @@ def pvsyst_suggest_sizing(
             beta_voc_pct_per_c=beta_voc_pct_per_c,
             beta_vmp_pct_per_c=beta_vmp_pct_per_c,
             alpha_isc_pct_per_c=alpha_isc_pct_per_c,
-            workspace_store=variant_store() if cfg.get("fallback_to_workspace_generic") else None,
+            workspace_store=store if cfg.get("fallback_to_workspace_generic") else None,
             **cfg,
         )
     return resolve_lazy_attr(globals(), "suggest_sizing", "pvsyst_auto.engineering.sizing")(
@@ -367,15 +363,6 @@ def pvsyst_run_feasibility_study(
     from pvsyst_auto.workflows.optimize import run_feasibility_study
 
     dumped = spec.model_dump(exclude_none=True)
-    if isinstance((dumped.get("bess_sizing") or {}).get("catalog_bess"), dict):
-        from pvsyst_auto.catalog.mcp_bridge import _approved_mcp_catalog_root, resolve_mcp_catalog_dir
-        ws = cli().workspace
-        cb = dict(dumped["bess_sizing"]["catalog_bess"])
-        if "_allowed_root" in cb:
-            raise ValueError("Unknown catalog_bess parameter(s): _allowed_root")
-        cb["catalog_dir"] = str(resolve_mcp_catalog_dir(ws, cb.get("catalog_dir")))
-        cb["_allowed_root"] = str(_approved_mcp_catalog_root(ws))
-        dumped["bess_sizing"] = {**dumped["bess_sizing"], "catalog_bess": cb}
     return run_feasibility_study(
         cli(),
         variant_store(),

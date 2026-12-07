@@ -14,7 +14,11 @@ import math
 from pathlib import Path
 from typing import Any
 
-from pvsyst_auto.catalog.store import CatalogStore
+from pvsyst_auto.engineering._workspace_catalog import (
+    list_ond_candidates,
+    load_workspace_pan_record,
+    resolve_comp_store,
+)
 
 _TEMP_COL_CANDIDATES = (
     "t_amb", "tamb", "temp", "temperature", "temperature_2m", "t2m", "ambient_temp", "ta",
@@ -352,6 +356,9 @@ def _evaluate_ond_candidate(
         if req_v is None or req_v <= 0:
             reject("INCOMPLETE_OND_SPECS", f"Missing required positive spec {req_k}", observed=req_v)
 
+    for asym_msg in ond_entry.get("asymmetric_mppt_issues") or ():
+        reject("ASYMMETRIC_MPPT_LIMITS", str(asym_msg))
+
     if ac_voltage_v is not None:
         tol_v = max(15.0, 0.05 * ac_voltage_v)
         if ond_v_ac is None or abs(ond_v_ac - ac_voltage_v) > tol_v:
@@ -646,82 +653,15 @@ def _build_gap_specification(
         "evaluated_catalog_inverters": len(rejected_candidates),
         "rejection_reason_counts": reason_counts,
         "action_required": (
-            "No catalog inverter passed hard electrical gates. Ingest a compliant inverter datasheet "
-            "via pvsyst-catalog (meeting the voltage/current/power envelope above), or explicitly pass "
-            "fallback_to_workspace_generic=True to evaluate unverified workspace Generic inverters."
+            "No workspace inverter passed hard electrical gates. Build a compliant inverter datasheet "
+            "via pvsyst_build_sourced_component (meeting the voltage/current/power envelope above), or explicitly pass "
+            "fallback_to_workspace_generic=True to evaluate unverified/builtin Generic inverters."
         ),
     }
 
 
-def _evaluate_workspace_generic_fallback(
-    *, workspace_store: Any, pan_specs: dict[str, Any], pan_temps: tuple[float, float, float],
-    temp_plan: dict[str, Any], bifacial_info: dict[str, Any], target_dc_kw: float,
-    voltage_standard: str, min_dc_ac_ratio: float, max_dc_ac_ratio: float,
-    capacity_tolerance_pct: float, ac_voltage_v: float | None, phases: int | None,
-    orientation_count: int, scenario: str, top_k: int,
-) -> list[dict[str, Any]]:
-    from pvsyst_auto.components.store import ComponentStore
-    comp_store = workspace_store.components if hasattr(workspace_store, "components") else workspace_store
-    if not isinstance(comp_store, ComponentStore):
-        return []
-    listed = comp_store.list("OND", library="workspace", limit=200)
-    passing: list[dict[str, Any]] = []
-    for item in listed.get("items") or ():
-        name = item.get("name") or item.get("file_name")
-        if not name:
-            continue
-        try:
-            raw = comp_store._read(comp_store._path("OND", name, "workspace"))
-            _fmt, text = comp_store._text("OND", raw)
-            if not text:
-                continue
-            raw_fields = comp_store._fields(text)
-        except (ValueError, OSError, FileNotFoundError):
-            continue
-        def _f(key: str) -> str | None:
-            vals = raw_fields.get(key)
-            return vals[0] if vals else None
-        nb_mppt = int(_as_optional_float(_f("NbMPPT")) or 1)
-        nb_inputs = int(_as_optional_float(_f("NbInputs")) or nb_mppt)
-        idc_max = _as_optional_float(_f("IDCMax"))
-        vout_ac = _as_optional_float(_f("VOutConv"))
-        ond_entry = {
-            "manufacturer": str(_f("Manufacturer") or "Workspace"),
-            "model": str(_f("Model") or name),
-            "native_filename": name,
-            "trust_tier": "unverified_workspace_fallback",
-            "native_verified": False,
-            "assumption_fields": ["workspace_generic_fallback"],
-            "specs": {
-                "pnom_ac_kw": _as_optional_float(_f("PNomConv")),
-                "pmax_ac_kw": _as_optional_float(_f("PMaxOUT")),
-                "vout_ac_v": vout_ac,
-                "phases": 3 if (vout_ac or 400.0) >= 350.0 else 1,
-                "vmpp_min_v": _as_optional_float(_f("VMppMin")),
-                "vmpp_max_v": _as_optional_float(_f("VMPPMax")),
-                "vabs_max_v": _as_optional_float(_f("VAbsMax")),
-                "nb_mppt": nb_mppt, "nb_inputs": nb_inputs, "idc_max_a": idc_max,
-                "idc_max_per_mppt_a": (idc_max / nb_mppt) if idc_max and nb_mppt > 0 else None,
-                "effic_max_pct": _as_optional_float(_f("EfficMax")),
-                "effic_euro_pct": _as_optional_float(_f("EfficEuro")),
-            },
-        }
-        cand, _rej = _evaluate_ond_candidate(
-            pan_specs=pan_specs, pan_temps=pan_temps, ond_id=f"workspace:{name}", ond_entry=ond_entry, ond_norm={},
-            temp_plan=temp_plan, bifacial_info=bifacial_info, target_dc_kw=target_dc_kw,
-            voltage_standard=voltage_standard, min_dc_ac_ratio=min_dc_ac_ratio, max_dc_ac_ratio=max_dc_ac_ratio,
-            capacity_tolerance_pct=capacity_tolerance_pct, ac_voltage_v=ac_voltage_v, phases=phases,
-            orientation_count=orientation_count, scenario=scenario,
-        )
-        if cand is not None:
-            cand["is_generic_fallback"] = True
-            passing.append(cand)
-    passing.sort(key=lambda c: (-c["score"], c["component_id"]))
-    return passing[:top_k]
-
-
 def select_pv_inverter_from_catalog(
-    catalog: CatalogStore, *, pan_component_id: str, target_dc_kw: float,
+    store: Any, *, pan_component_id: str | None = None, pan_name: str | None = None, target_dc_kw: float,
     meteo_csv: str | Path | None = None, min_ambient_c: float | None = None,
     cold_safety_margin_c: float = _DEFAULT_COLD_MARGIN_C, min_operating_c: float | None = None,
     max_operating_c: float = 65.0, voltage_standard: str = "IEC",
@@ -733,7 +673,11 @@ def select_pv_inverter_from_catalog(
     verified_only: bool = False, scenario: str = "ci", top_k: int = 3,
     fallback_to_workspace_generic: bool = False, workspace_store: Any | None = None,
 ) -> dict[str, Any]:
-    """Select Top-K compliant catalog inverters for a catalog PV module under hard electrical gates."""
+    """Select Top-K compliant workspace inverters for a PV module under hard electrical gates."""
+    comp_store = resolve_comp_store(store)
+    pan_ref = pan_name or pan_component_id
+    if not pan_ref:
+        raise ValueError("Specify pan_name or pan_component_id")
     target_kw = _finite_float(target_dc_kw, "target_dc_kw", minimum=0.5, maximum=5_000_000.0)
     min_ratio = _finite_float(min_dc_ac_ratio, "min_dc_ac_ratio", minimum=0.5, maximum=2.5)
     max_ratio = _finite_float(max_dc_ac_ratio, "max_dc_ac_ratio", minimum=min_ratio, maximum=2.5)
@@ -756,37 +700,28 @@ def select_pv_inverter_from_catalog(
         min_operating_c=min_operating_c, max_operating_c=max_operating_c,
     )
     if not temp_plan.get("ready"):
-        return {"status": "needs_input", "pan_component_id": pan_component_id, "missing_inputs": temp_plan["missing_inputs"], "questions": temp_plan["questions"], "top_candidates": [], "rejected_candidates": []}
+        return {"status": "needs_input", "pan_component_id": pan_ref, "missing_inputs": temp_plan["missing_inputs"], "questions": temp_plan["questions"], "top_candidates": [], "rejected_candidates": []}
 
-    pan_rec = catalog.get(pan_component_id)
+    pan_rec = load_workspace_pan_record(comp_store, pan_ref)
     pan_entry = pan_rec["entry"]
-    if pan_entry.get("component_type") != "PAN":
-        raise ValueError(f"Component {pan_component_id!r} is {pan_entry.get('component_type')}, expected PAN")
     pan_specs = pan_entry.get("specs") or {}
 
     b_voc, b_vmp, a_isc, pan_assumptions = _extract_pan_temp_coeffs(
         pan_rec, beta_voc_pct_per_c=beta_voc_pct_per_c, beta_vmp_pct_per_c=beta_vmp_pct_per_c,
         alpha_isc_pct_per_c=alpha_isc_pct_per_c,
     )
-    for af in pan_entry.get("assumption_fields") or ():
-        pan_assumptions.append(f"PAN {pan_component_id} carries Tier-3 catalog assumption on field '{af}'.")
-
     bi_info = compute_bifacial_current_factor(
         pan_specs, bifacial_current_gain_override=bifacial_current_gain_override, albedo=albedo,
     )
     if bi_info.get("assumption"):
         pan_assumptions.append(bi_info["assumption"])
 
-    ond_entries = catalog.search(component_type="OND", manufacturer=manufacturer, verified_only=verified_only)
+    ond_entries = list_ond_candidates(comp_store, library="workspace", manufacturer=manufacturer, verified_only=verified_only)
     passing: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
 
-    for ond_item in ond_entries:
+    for ond_item, ond_norm in ond_entries:
         ond_id = ond_item["component_id"]
-        try:
-            ond_norm = (catalog.get(ond_id).get("provenance") or {}).get("normalized_values") or {}
-        except (FileNotFoundError, ValueError, OSError):
-            ond_norm = {}
         cand, reasons = _evaluate_ond_candidate(
             pan_specs=pan_specs, pan_temps=(b_voc, b_vmp, a_isc), ond_id=ond_id, ond_entry=ond_item,
             ond_norm=ond_norm, temp_plan=temp_plan, bifacial_info=bi_info, target_dc_kw=target_kw,
@@ -811,7 +746,7 @@ def select_pv_inverter_from_catalog(
 
     base_meta = {
         "pan": {
-            "component_id": pan_component_id, "manufacturer": pan_entry.get("manufacturer", ""),
+            "component_id": pan_entry["component_id"], "manufacturer": pan_entry.get("manufacturer", ""),
             "model": pan_entry.get("model", ""), "native_filename": pan_entry.get("native_filename", ""),
             "trust_tier": pan_entry.get("trust_tier", ""), "pnom_w": pan_specs.get("pnom_w"),
             "bifacial": bi_info["is_bifacial"],
@@ -833,14 +768,30 @@ def select_pv_inverter_from_catalog(
         max_dc_ac_ratio=max_ratio, ac_voltage_v=ac_voltage_v, phases=phases,
         orientation_count=orientation_count, rejected_candidates=rejected,
     )
-    if fallback_to_workspace_generic and workspace_store is not None:
-        generic_cands = _evaluate_workspace_generic_fallback(
-            workspace_store=workspace_store, pan_specs=pan_specs, pan_temps=(b_voc, b_vmp, a_isc),
-            temp_plan=temp_plan, bifacial_info=bi_info, target_dc_kw=target_kw, voltage_standard=voltage_standard,
-            min_dc_ac_ratio=min_ratio, max_dc_ac_ratio=max_ratio, capacity_tolerance_pct=tol_pct,
-            ac_voltage_v=ac_voltage_v, phases=phases, orientation_count=orientation_count,
-            scenario=scenario, top_k=top_k,
-        )
+    if fallback_to_workspace_generic:
+        fb_store = resolve_comp_store(workspace_store) if workspace_store is not None else comp_store
+        generic_cands: list[dict[str, Any]] = []
+        for fb_pool in (
+            list_ond_candidates(fb_store, library="workspace", unverified_only=True, include_generic=True),
+            list_ond_candidates(fb_store, library="builtin", include_generic=True),
+        ):
+            for ond_item, ond_norm in fb_pool:
+                ond_item["trust_tier"] = "unverified_workspace_fallback"
+                ond_item["assumption_fields"] = ["workspace_generic_fallback"]
+                cand, _rej = _evaluate_ond_candidate(
+                    pan_specs=pan_specs, pan_temps=(b_voc, b_vmp, a_isc), ond_id=f"workspace:{ond_item['native_filename']}",
+                    ond_entry=ond_item, ond_norm=ond_norm, temp_plan=temp_plan, bifacial_info=bi_info,
+                    target_dc_kw=target_kw, voltage_standard=voltage_standard, min_dc_ac_ratio=min_ratio,
+                    max_dc_ac_ratio=max_ratio, capacity_tolerance_pct=tol_pct, ac_voltage_v=ac_voltage_v,
+                    phases=phases, orientation_count=orientation_count, scenario=scenario,
+                )
+                if cand is not None:
+                    cand["is_generic_fallback"] = True
+                    generic_cands.append(cand)
+            if generic_cands:
+                break
+        generic_cands.sort(key=lambda c: (-c["score"], c["component_id"]))
+        generic_cands = generic_cands[:top_k]
         if generic_cands:
             for rank, cand in enumerate(generic_cands, start=1):
                 cand["rank"] = rank
@@ -849,9 +800,9 @@ def select_pv_inverter_from_catalog(
                 "top_candidates": generic_cands, "rejected_candidates": rejected, "gap_specification": gap_spec,
                 "used_generic_fallback": True,
                 "red_warnings": [
-                    "RED WARNING: Zero catalog inverters met hard electrical gates; fell back to unverified "
-                    "workspace Generic inverter per explicit fallback_to_workspace_generic=True. "
-                    "Final investment conclusion MUST be blocked until verified datasheet equipment is ingested."
+                    "RED WARNING: Zero verified workspace inverters met hard electrical gates; fell back to unverified "
+                    "Generic inverter per explicit fallback_to_workspace_generic=True. "
+                    "Final investment conclusion MUST be blocked until verified datasheet equipment is built."
                 ],
             }
     return {"status": "blocked_no_match", **base_meta, "recommended": None, "top_candidates": [], "rejected_candidates": rejected, "gap_specification": gap_spec, "used_generic_fallback": False}

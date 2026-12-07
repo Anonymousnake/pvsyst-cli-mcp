@@ -153,7 +153,9 @@ class ProductionFixesTests(unittest.TestCase):
         self.assertIn("Generic_LI_Module_180Ah.BTR", names)
         detail = self.components.inspect("BTR", "Generic_LI_Module_180Ah.BTR", library="builtin")
         self.assertEqual(detail["format"], "embedded_builtin")
-        self.assertAlmostEqual(detail["specs"]["v_nom_v"], 51.2)
+        self.assertAlmostEqual(detail["specs"]["v_nom_v"], 25.6)
+        self.assertAlmostEqual(detail["specs"]["module_voltage_v"], 25.6)
+        self.assertAlmostEqual(detail["specs"]["nominal_energy_kwh"], 4.608)
         self.assertAlmostEqual(detail["specs"]["max_charge_kw_per_module"], 4.5)
 
         prepare_design_project(self.cli, self.store, dry_run=False, spec={
@@ -186,6 +188,10 @@ class ProductionFixesTests(unittest.TestCase):
         )
         self.assertEqual(ok["status"], "created", ok)
         self.assertLessEqual(len(ok["diff"]), 4000)
+        self.assertAlmostEqual(ok["battery_bank"]["module_voltage_v"], 25.6)
+        self.assertAlmostEqual(ok["battery_bank"]["pack_voltage_v"], 409.6)
+        self.assertAlmostEqual(ok["battery_bank"]["nominal_energy_kwh"], 73.728)
+        self.assertAlmostEqual(ok["battery_bank"]["usable_energy_kwh"], round(73.728 * 0.7, 3))
 
         blk_upd = create_grid_storage_variant(
             self.store, project="BtrCeil.PRJ", source_variant="VC1", new_variant="VC2",
@@ -1052,6 +1058,97 @@ class ProductionFixesTests(unittest.TestCase):
         instr = build_server_instructions(ACTIVE_TOOL_NAMES)
         self.assertIn("Proactive datasheet", instr)
         self.assertIn("recommended_web_queries", instr)
+
+    def test_v047_real_project_p0_p1_p2_and_r1_regressions(self) -> None:
+        from pvsyst_auto.engineering._workspace_catalog import load_workspace_pan_record, parse_ond_entry
+        from pvsyst_auto.scene.pvc_clustering import (
+            apportion_pvc_orientations,
+            build_pvc_explicit_subarray_blocks,
+            cluster_fixed_pvc_orientations,
+        )
+        from pvsyst_auto.scene.terrain import dedup_indexed_terrain_mesh
+        from pvsyst_auto.workflows.design_helpers import compact_design_response
+
+        # 1. P1-2: .pvc clustering is 100% invariant to XML table order & error lists every cluster
+        base_tables = [
+            {"tilt_deg": 12.0, "azimuth_deg": a, "module_count": 14, "long_shed_m": 15.0, "larg_shed_m": 2.3, "origin_m": [float(i * 10), 0.0, 0.0]}
+            for i, a in enumerate((-45.0, -44.2, -45.5, 45.0, 46.0, 135.0, 134.5, -135.0, -134.0))
+        ]
+        _, cl_fwd = cluster_fixed_pvc_orientations(base_tables, 3.0)
+        _, cl_rev = cluster_fixed_pvc_orientations(list(reversed(base_tables)), 3.0)
+        self.assertEqual([(c["tilt_deg"], c["azimuth_deg"], c["table_count"]) for c in cl_fwd],
+                         [(c["tilt_deg"], c["azimuth_deg"], c["table_count"]) for c in cl_rev])
+        with self.assertRaises(ValueError) as ctx:
+            apportion_pvc_orientations(cl_fwd, n_mod_serie=14, n_string_ch=3, n_inverter=1, n_inv_mppt=2, independent_mppt=True, module_area_m2=2.5)
+        self.assertIn("max_modules=", str(ctx.exception))
+        self.assertIn("#1(", str(ctx.exception))
+
+        # 2. P0-1: .pvc explicit subarrays allow unequal string lengths across clustered orientations & check area
+        orients, subs, allocs, sums = build_pvc_explicit_subarray_blocks(
+            cl_fwd,
+            [
+                {"subarray_id": 1, "orientation_id": 1, "n_mod_serie": 14, "n_string_ch": 2, "n_inverter": 1, "n_inv_mppt": 2, "power_sharing_inverter_id": 0},
+                {"subarray_id": 2, "orientation_id": 2, "n_mod_serie": 7, "n_string_ch": 2, "n_inverter": 1, "n_inv_mppt": 2, "power_sharing_inverter_id": 0},
+            ],
+            field_type="RegularSheds", pan_name="TS590.PAN", ond_name="TI100.OND", independent_mppt=True,
+            pnom_ac_in_mppt=10.0, lid_loss=1.5, pmism_mpp=None, module_quality_loss=None,
+            dc_wiring_loss_pct=1.0, dc_wiring_resistance_mohm=0.0, module_area_m2=2.5,
+        )
+        self.assertEqual(len(orients), len(cl_fwd))
+        self.assertEqual([s["n_mod_serie"] for s in subs], [14, 7])
+        with self.assertRaisesRegex(ValueError, "exceeding its 3D collector area"):
+            build_pvc_explicit_subarray_blocks(
+                cl_fwd,
+                [{"subarray_id": 1, "orientation_id": 1, "n_mod_serie": 20, "n_string_ch": 10, "n_inverter": 1, "n_inv_mppt": 2, "power_sharing_inverter_id": -1}],
+                field_type="RegularSheds", pan_name="TS590.PAN", ond_name="TI100.OND", independent_mppt=True,
+                pnom_ac_in_mppt=10.0, lid_loss=1.5, pmism_mpp=None, module_quality_loss=None,
+                dc_wiring_loss_pct=1.0, dc_wiring_resistance_mohm=0.0, module_area_m2=2.5,
+            )
+
+        # 3. P1-3: Concave L-shaped .pvc terrain preserves original triangles without convex-hull bridge spike
+        l_pts = [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (10.0, 10.0, 0.0), (20.0, 10.0, 0.0), (20.0, 20.0, 0.0), (0.0, 20.0, 0.0)]
+        l_tris = [(0, 1, 2), (0, 2, 5), (2, 3, 4), (2, 4, 5)]
+        deduped = dedup_indexed_terrain_mesh(l_pts, l_tris)
+        self.assertIsNotNone(deduped)
+        assert deduped is not None
+        self.assertEqual(len(deduped[1]), 4)  # No extra concave-notch bridge triangle (1, 3, 2)!
+
+        # 4. P1-1 + P2: BTR 160V BatteryModule guardrail + GUI hot-cache reminder note
+        nmc_txt, nmc_meta = synthesize_btr_from_datasheet(
+            manufacturer="CellCo", model="NMC48", chemistry="NMC", n_cells_s=48, capacity_ah=100.0,
+        )
+        self.assertLessEqual(nmc_meta["n_cells_per_block"] * 3.7, 160.0 + 1e-6)
+        self.assertIn("module_series_hint", nmc_meta)
+        bad_hv = nmc_txt.replace(f"NCellSerie={nmc_meta['n_cells_per_block']}", "NCellSerie=48")
+        hv_rep = self.components._inspect("BTR", bad_hv.encode("utf-8"))
+        self.assertTrue(any("exceeds 160 V" in e for e in hv_rep["known_value_errors"]))
+        created = self.components.create("BTR", "GuiNoteTest.BTR", nmc_txt)
+        self.assertTrue(any("restart PVsyst GUI" in n for n in created.get("notes", [])))
+
+        # 5. P2: compact_design_response drops duplicate preview.horizon and prioritizes status/issues/metrics
+        comp = compact_design_response({
+            "preview": {"horizon": {"points": [[0, 1]] * 49}, "project_preparation": {"status": "ok", "horizon": {"points": [[0, 1]] * 49}}},
+            "horizon": {"points": [[0, 1]] * 49},
+            "metrics": {"e_grid": 100.0},
+            "issues": [],
+            "status": "completed",
+        })
+        self.assertNotIn("horizon", comp["preview"])
+        self.assertNotIn("horizon", comp["preview"]["project_preparation"])
+        self.assertEqual(list(comp.keys())[:3], ["status", "issues", "metrics"])
+
+        # 6. Codex R1: Unit-aware PAN muVocSpec (V/degC) + OND MonoTri phases
+        import re as _re
+        pan_v = _re.sub(r"muVocSpec=[^\r\n]+", "muVocSpec=-0.135", (self.ws / "ComposPV" / "PVmodules" / "TS590.PAN").read_text(encoding="utf-8"))
+        (self.ws / "ComposPV" / "PVmodules" / "TS590_V.PAN").write_text(pan_v, encoding="utf-8")
+        pan_rec = load_workspace_pan_record(self.components, "TS590_V.PAN")
+        self.assertAlmostEqual(pan_rec["entry"]["specs"]["mu_voc_mv_per_c"], -135.0, places=1)
+        ond_208 = (self.ws / "ComposPV" / "Inverters" / "TI100.OND").read_text(encoding="utf-8").replace("VOutConv=400.0", "VOutConv=208.0")
+        (self.ws / "ComposPV" / "Inverters" / "TI100_208.OND").write_text(ond_208, encoding="utf-8")
+        parsed_ond = parse_ond_entry(self.components, "TI100_208.OND")
+        self.assertIsNotNone(parsed_ond)
+        assert parsed_ond is not None
+        self.assertEqual(parsed_ond[0]["specs"]["phases"], 3)
 
 
 if __name__ == "__main__":

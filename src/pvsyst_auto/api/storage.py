@@ -117,14 +117,6 @@ def pvsyst_optimize_bess_sizing(
     """Use to optimize hybrid PV+BESS battery energy (kWh), PCS power (kW), and dispatch strategy economics (use pvsyst_run_batch_sweep for general PV physical sweeps).
     Stage 1 runs a Rust-accelerated grid sweep with Pareto frontier and heatmap; optional Stage 2 (verify_top_k 1..5 with dry_run=false and confirm=true) runs PVsystCLI to reconcile exact KPIs."""
     current = cli()
-    bounded_cb = None
-    if catalog_bess is not None:
-        from pvsyst_auto.catalog.mcp_bridge import _approved_mcp_catalog_root, resolve_mcp_catalog_dir
-        bounded_cb = dict(catalog_bess)
-        if "_allowed_root" in bounded_cb:
-            raise ValueError("Unknown catalog_bess parameter(s): _allowed_root")
-        bounded_cb["catalog_dir"] = str(resolve_mcp_catalog_dir(current.workspace, bounded_cb.get("catalog_dir")))
-        bounded_cb["_allowed_root"] = str(_approved_mcp_catalog_root(current.workspace))
     return resolve_lazy_attr(globals(), "optimize_bess_sizing", "pvsyst_auto.workflows.bess_optimize")(
         workspace=current.workspace,
         cli=current,
@@ -142,7 +134,7 @@ def pvsyst_optimize_bess_sizing(
         rank_by=rank_by,
         verify_top_k=verify_top_k,
         verify_config=verify_config.model_dump(exclude_none=True) if verify_config is not None else None,
-        catalog_bess=bounded_cb,
+        catalog_bess=dict(catalog_bess) if catalog_bess is not None else None,
         dry_run=dry_run,
         confirm=confirm,
     )

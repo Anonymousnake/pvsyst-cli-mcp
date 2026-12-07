@@ -640,20 +640,22 @@ def synthesize_ond_from_datasheet(
     }
 
 
-def _factor_btr_series_cells(total_cells: int) -> tuple[int, int]:
-    """Factor total series cells into (NCellSerie <= 48, NBlockSerie) required by PVsystCLI 8.1.7."""
-    if total_cells <= 48:
+def _factor_btr_series_cells(total_cells: int, v_cell: float = 3.2) -> tuple[int, int]:
+    """Factor total series cells into (NCellSerie <= min(48, floor(160/v_cell)), NBlockSerie) for PVsystCLI 8.1.7."""
+    max_per_block = min(48, max(2, int(160.0 / max(0.5, float(v_cell)))))
+    if total_cells <= max_per_block:
         return total_cells, 1
     for preferred in (16, 15, 24, 20, 12, 32, 48, 18, 14, 10, 8, 30, 40, 25, 36):
-        if total_cells % preferred == 0:
+        if preferred <= max_per_block and total_cells % preferred == 0:
             return preferred, total_cells // preferred
-    for d in range(48, 1, -1):
+    for d in range(max_per_block, 1, -1):
         if total_cells % d == 0:
             return d, total_cells // d
     raise ValueError(
-        f"PVsyst 8.1.7 limits NCellSerie <= 48 per block; total series cells ({total_cells}) cannot be "
-        "factored into NCellSerie (2..48) x NBlockSerie. Use a composite series count (e.g., 240 = 16x15, "
-        "192 = 16x12, 144 = 16x9) or model one module with NBattSerie > 1."
+        f"PVsyst 8.1.7 Category=BatteryModule limits NCellSerie <= 48 and single-block voltage <= 160 V "
+        f"(<= {max_per_block}S at {v_cell:.2f} V/cell); total series cells ({total_cells}) cannot be "
+        "factored cleanly. Use a composite series count (e.g., 240 = 16x15, 192 = 16x12, 144 = 16x9) "
+        "or model a single <=48S (<=160 V) module and set variant NBattSerie > 1."
     )
 
 
@@ -695,13 +697,13 @@ def synthesize_btr_from_datasheet(
     else:
         raise ValueError("Zero-template BTR synthesis requires capacity_ah (CapNomC10) or energy_kwh (EnergyKWh)")
 
-    n_cell_s, n_block_s = _factor_btr_series_cells(eff_ns)
     v_cell_eff = eff_vnom / eff_ns
     if not (chem["v_min_discharge_cell"] < v_cell_eff < chem["v_max_charge_cell"]):
         raise ValueError(
             f"Per-cell nominal voltage VNom/NCellSerie ({v_cell_eff:.3f} V) must lie strictly within "
             f"({chem['v_min_discharge_cell']:.2f}, {chem['v_max_charge_cell']:.2f}) V for {chem_key}"
         )
+    n_cell_s, n_block_s = _factor_btr_series_cells(eff_ns, v_cell_eff)
     eff_energy_kwh = round((cap_ah * eff_vnom) / 1000.0, 3)
 
     per_string_i10 = (cap_ah / n_cells_p) / 10.0
@@ -785,10 +787,18 @@ def synthesize_btr_from_datasheet(
         *_emit_cubic_profile("NbCycleMax", cycle_curve, indent="  "),
         "End of PVObject pvBattery",
     ]
-    return "\r\n".join(lines) + "\r\n", {
+    meta_out = {
         "chemistry": chem_key, "batt_technol": chem["batt_technol"], "n_cells_s": eff_ns,
         "n_cells_per_block": n_cell_s, "n_blocks_s": n_block_s, "n_cells_p": n_cells_p,
-        "nominal_voltage_v": round(eff_vnom, 2), "capacity_ah": round(cap_ah, 2), "energy_kwh": eff_energy_kwh,
+        "nominal_voltage_v": round(eff_vnom, 2), "module_voltage_v": round(eff_vnom, 2),
+        "capacity_ah": round(cap_ah, 2), "energy_kwh": eff_energy_kwh,
+        "nominal_energy_kwh": eff_energy_kwh, "usable_energy_kwh": round(eff_energy_kwh * (soc_hi - soc_lo), 3),
         "internal_resistance_ohm": round(res_ohm, 5), "coulombic_efficiency": eff_i,
         "max_charge_current_a": float(i_ch_str), "max_discharge_current_a": float(i_dis_str), "cycle_life_80dod": cyc_80,
     }
+    if n_block_s > 1:
+        meta_out["module_series_hint"] = (
+            f"Pack {eff_ns}S ({round(eff_vnom, 1)} V) factored into NCellSerie={n_cell_s} x NBlockSerie={n_block_s}; "
+            f"alternatively model a single {n_cell_s}S ({round(n_cell_s * v_cell_eff, 1)} V) module and set variant NBattSerie={n_block_s}."
+        )
+    return "\r\n".join(lines) + "\r\n", meta_out

@@ -338,27 +338,22 @@ def optimize_bess_sizing(
     rec_bess_cid: str | None = None
     rec_bess_coupling: str = "ac_cabinet"
     if catalog_bess is not None:
-        from pvsyst_auto.catalog.store import CatalogStore
         from pvsyst_auto.engineering.catalog_bess_selection import select_bess_from_catalog
 
         cb_cfg = dict(catalog_bess)
-        allowed_root_raw = cb_cfg.pop("_allowed_root", None)
         allowed_cb_keys = {
-            "catalog_dir", "target_net_ac_kwh", "target_ac_power_kw", "coupling_type",
+            "target_net_ac_kwh", "target_ac_power_kw", "coupling_type",
             "grid_ac_voltage_v", "hybrid_battery_v_range", "guarantee_eol_capacity",
             "cycles_per_day", "max_units", "manufacturer", "verified_only", "top_k",
         }
         unknown_cb = sorted(set(cb_cfg) - allowed_cb_keys)
         if unknown_cb:
             raise ValueError(f"Unknown catalog_bess parameter(s): {', '.join(unknown_cb)}")
-        cat_store = CatalogStore(
-            cb_cfg.pop("catalog_dir", None),
-            allowed_root=Path(allowed_root_raw) if allowed_root_raw is not None else None,
-        )
+        bess_store = store if store is not None else workspace
         target_kwh = float(cb_cfg.pop("target_net_ac_kwh", max((v for v in bess_grid if v > 0), default=100.0)))
         target_kw = cb_cfg.pop("target_ac_power_kw", None)
         catalog_bess_meta = select_bess_from_catalog(
-            cat_store,
+            bess_store,
             target_net_ac_kwh=target_kwh,
             target_ac_power_kw=float(target_kw) if target_kw is not None else None,
             **cb_cfg,

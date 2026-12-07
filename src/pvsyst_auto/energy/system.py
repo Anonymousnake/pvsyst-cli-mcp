@@ -785,12 +785,22 @@ def create_grid_storage_system(store, *, project, source_variant, new_variant, b
                 if effective_btr_text is None:
                     effective_btr_text = btr_text
             battery_artifact = f"builtin:{battery['file_name']}"
-        from pvsyst_auto.native.builtin_btr import check_battery_power_limits, lookup_builtin_btr, parse_btr_electrical
+        from pvsyst_auto.native.builtin_btr import (
+            check_battery_power_limits,
+            compute_battery_bank_summary,
+            lookup_builtin_btr,
+            parse_btr_electrical,
+        )
         btr_info = parse_btr_electrical(effective_btr_text) if effective_btr_text is not None else lookup_builtin_btr(battery["file_name"])
         check_battery_power_limits(
             btr_info, battery_name=battery["file_name"],
             series_count=battery["series_count"], parallel_count=battery["parallel_count"],
             max_charge_ac_kw=state.get("max_charge_ac_kw"), max_discharge_ac_kw=state.get("max_discharge_ac_kw"),
+        )
+        bank_summary = compute_battery_bank_summary(
+            btr_info, file_name=battery["file_name"],
+            series_count=battery["series_count"], parallel_count=battery["parallel_count"],
+            soc_min=state.get("soc_min"), soc_max=state.get("soc_max"),
         )
         newline = "\r\n" if "\r\n" in text else "\n"
         load_record, load_profile, load_values = load_snapshot(store.workspace, load_manifest_name) if load_manifest_name is not None else (None, None, None)
@@ -842,8 +852,8 @@ def create_grid_storage_system(store, *, project, source_variant, new_variant, b
             validate_storage(configured, allow_weak=weak)
             warn_schedule_quantization(state, configured, res["warnings"])
             artifacts = {"battery": battery_artifact, **({"load_csv": str(load_profile)} if load_profile is not None else {})}
-            res.update(artifacts=artifacts, battery_library=batt_lib, configuration=configured,
-                       battery_temperature_monthly_c=temps, cycle_sow=cycle, static_sow=static)
+            res.update(artifacts=artifacts, battery_library=batt_lib, battery_bank=bank_summary,
+                       configuration=configured, battery_temperature_monthly_c=temps, cycle_sow=cycle, static_sow=static)
             if encoding is not None:
                 res.update(load_encoding=encoding, year=load_record["year"], utc_offset_hours=load_record["utc_offset_hours"])
             if batt_lib == "builtin":

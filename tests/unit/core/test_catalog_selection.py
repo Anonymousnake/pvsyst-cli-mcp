@@ -1,12 +1,18 @@
-"""Unit tests for catalog-driven PV/inverter and discrete BESS selection engines."""
+"""Unit tests for workspace-driven PV/inverter and discrete BESS selection engines."""
 from __future__ import annotations
 
+import hashlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from pvsyst_auto.catalog.pipeline import build_catalog_component
-from pvsyst_auto.catalog.store import CatalogStore
+from pvsyst_auto.components.single_diode import (
+    synthesize_ond_from_datasheet,
+    synthesize_pan_from_datasheet,
+)
 from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.engineering.catalog_bess_selection import (
     build_dual_bess_accounting,
@@ -22,48 +28,49 @@ from pvsyst_auto.engineering.catalog_selection import (
 from pvsyst_auto.workflows.bess_optimize import optimize_bess_sizing
 
 
-def _seed_pan(store: CatalogStore, *, model: str = "HiMO7-600BD", bifacial: bool = True, imp_a: float = 14.1, isc_a: float = 14.95) -> str:
-    fields = {
-        "pnom_w": 600.0,
-        "voc_v": 51.8,
-        "isc_a": isc_a,
-        "vmp_v": 42.6,
-        "imp_a": imp_a,
-        "width_m": 1.134,
-        "height_m": 2.278,
-        "n_cells_s": 72,
-        "n_cells_p": 2,
-        "mu_voc_mv_per_c": -129.5,
-        "mu_pmp_pct_per_c": -0.29,
-        "mu_isc_ma_per_c": 6.7,
-        "vmax_iec_v": 1500.0,
-        "vmax_ul_v": 1500.0,
-        "is_bifacial": bifacial,
-        "depth_m": 0.030,
-        "weight_kg": 32.0,
-        "n_diode": 3,
-        "technol": "mtSiMono",
-    }
-    if bifacial:
-        fields["bifaciality_factor"] = 0.80
-    res = build_catalog_component(
-        {
-            "component_type": "PAN",
-            "manufacturer": "LONGi",
-            "model": model,
-            "sources": {"DS1": {"title": f"{model} Datasheet", "page": 1}},
-            "fields": fields,
-            "field_sources": {k: {"source_id": "DS1", "page": 1} for k in fields},
-        },
-        catalog_dir=store.root,
-        dry_run=False,
+def _init_ws(root: Path) -> ComponentStore:
+    for sub in ("PVmodules", "Inverters", "Batteries"):
+        (root / "ComposPV" / sub).mkdir(parents=True, exist_ok=True)
+    (root / "Results").mkdir(parents=True, exist_ok=True)
+    return ComponentStore(root)
+
+
+def _seed_pan(store: ComponentStore, *, model: str = "HiMO7-600BD", bifacial: bool = True, imp_a: float = 14.1, isc_a: float = 14.95) -> str:
+    text, _meta = synthesize_pan_from_datasheet(
+        manufacturer="LONGi",
+        model=model,
+        pnom_w=600.0,
+        voc_v=51.8,
+        isc_a=isc_a,
+        vmp_v=42.6,
+        imp_a=imp_a,
+        width_m=1.134,
+        height_m=2.278,
+        depth_m=0.030,
+        weight_kg=32.0,
+        n_cells_s=72,
+        n_cells_p=2,
+        n_diode=3,
+        technol="mtSiMono",
+        mu_voc_mv_per_c=-129.5,
+        mu_pmp_pct_per_c=-0.29,
+        mu_isc_ma_per_c=6.7,
+        vmax_iec_v=1500.0,
+        vmax_ul_v=1500.0,
+        bifaciality_factor=0.80 if bifacial else None,
     )
-    assert res["status"] == "created", res
-    return res["component_id"]
+    fname = f"LONGi_{model}.PAN"
+    pan_path = store.workspace / "ComposPV" / "PVmodules" / fname
+    pan_path.write_text(text, encoding="utf-8")
+    (store.workspace / "Results" / f"{fname}.sources.json").write_text(
+        json.dumps({"sha256": hashlib.sha256(pan_path.read_bytes()).hexdigest(), "sources": {"DS1": {"title": f"{model} Datasheet", "page": 1}}}),
+        encoding="utf-8",
+    )
+    return fname
 
 
 def _seed_ond(
-    store: CatalogStore,
+    store: ComponentStore,
     *,
     manufacturer: str = "Sungrow",
     model: str = "SG110CX",
@@ -81,54 +88,46 @@ def _seed_ond(
     effic_max_pct: float = 98.7,
     effic_euro_pct: float = 98.3,
     assume_tier3: bool = False,
+    verified: bool = True,
 ) -> str:
-    fields = {
-        "pnom_ac_kw": pnom_ac_kw,
-        "pmax_ac_kw": pmax_ac_kw,
-        "vout_ac_v": vout_ac_v,
-        "phases": phases,
-        "vmpp_min_v": vmpp_min_v,
-        "vmpp_max_v": vmpp_max_v,
-        "vabs_max_v": vabs_max_v,
-        "nb_mppt": nb_mppt,
-        "nb_inputs": nb_inputs,
-        "idc_max_a": idc_max_a,
-        "effic_max_pct": effic_max_pct,
-        "effic_euro_pct": effic_euro_pct,
-    }
-    tier3 = {
-        "p_seuil_w": 500.0,
-        "night_loss_w": 10.0,
-        "isc_max_per_mppt_a": isc_max_per_mppt_a,
-        "width_m": 1.05,
-        "height_m": 0.66,
-        "depth_m": 0.36,
-        "weight_kg": 87.0,
-    }
-    accepted: list[str] = []
-    if assume_tier3:
-        accepted = list(tier3.keys())
-    else:
-        fields.update(tier3)
-    res = build_catalog_component(
-        {
-            "component_type": "OND",
-            "manufacturer": manufacturer,
-            "model": model,
-            "sources": {"DS1": {"title": f"{model} Datasheet", "page": 2}},
-            "fields": fields,
-            "field_sources": {k: {"source_id": "DS1", "page": 2} for k in fields},
-            "accepted_assumptions": accepted,
-        },
-        catalog_dir=store.root,
-        dry_run=False,
+    text, _meta = synthesize_ond_from_datasheet(
+        manufacturer=manufacturer,
+        model=model,
+        pnom_ac_kw=pnom_ac_kw,
+        pmax_ac_kw=pmax_ac_kw,
+        vout_ac_v=vout_ac_v,
+        phases=phases,
+        vmpp_min_v=vmpp_min_v,
+        vmpp_max_v=vmpp_max_v,
+        vabs_max_v=vabs_max_v,
+        nb_mppt=nb_mppt,
+        nb_inputs=nb_inputs,
+        idc_max_a=idc_max_a,
+        effic_max_pct=effic_max_pct,
+        effic_euro_pct=effic_euro_pct,
     )
-    assert res["status"] == "created", res
-    return res["component_id"]
+    fname = f"{manufacturer}_{model}.OND"
+    ond_path = store.workspace / "ComposPV" / "Inverters" / fname
+    ond_path.write_text(text, encoding="utf-8")
+    extra: dict = {"phases": phases, "isc_max_per_mppt_a": isc_max_per_mppt_a}
+    if assume_tier3:
+        extra["trust_tier"] = "preliminary_with_assumptions"
+        extra["assumption_fields"] = ["isc_max_per_mppt_a"]
+    elif verified:
+        extra["trust_tier"] = "datasheet_verified"
+        extra["native_verified"] = True
+        (store.workspace / "Results" / f"{fname}.sources.json").write_text(
+            json.dumps({"sha256": hashlib.sha256(ond_path.read_bytes()).hexdigest(), "sources": {"DS1": {"title": f"{model} Datasheet", "page": 2}}}),
+            encoding="utf-8",
+        )
+    else:
+        extra["trust_tier"] = "workspace_local"
+    ond_path.with_suffix(".ond.json").write_text(json.dumps(extra), encoding="utf-8")
+    return fname
 
 
 def _seed_bess(
-    store: CatalogStore,
+    store: ComponentStore,
     *,
     manufacturer: str = "Sungrow",
     model: str = "PowerStack215",
@@ -144,7 +143,14 @@ def _seed_bess(
     cycle_life: int = 6000,
     soh_eol: float = 0.80,
 ) -> str:
-    fields = {
+    cid = f"{manufacturer}_{model}"
+    payload = {
+        "component_id": cid,
+        "manufacturer": manufacturer,
+        "model": model,
+        "native_filename": f"{cid}.BTR",
+        "trust_tier": "datasheet_verified",
+        "native_verified": True,
         "coupling_type": coupling_type,
         "chemistry": "LFP",
         "rated_energy_kwh": rated_energy_kwh,
@@ -154,36 +160,16 @@ def _seed_bess(
         "pcs_efficiency_pct": pcs_eff_pct,
         "dod_max_pct": dod_max_pct,
         "cycle_life_80dod": cycle_life,
-        "n_cells_s": max(1, int(round(nominal_voltage_v / 3.2))),
-        "n_cells_p": 1,
-        "max_charge_current_a": round(((rated_power_kw + aux_power_kw) / (pcs_eff_pct / 100.0)) * 1000.0 / nominal_voltage_v * 1.10, 1),
-        "max_discharge_current_a": round(((rated_power_kw + aux_power_kw) / (pcs_eff_pct / 100.0)) * 1000.0 / nominal_voltage_v * 1.10, 1),
         "aux_power_kw": aux_power_kw,
-        "internal_resistance_mohm": 0.5,
-        "coulombic_efficiency": 0.97,
         "soh_eol": soh_eol,
         "lifetime_years_20c": 15.0,
-        "width_m": 1.3,
-        "height_m": 2.35,
-        "depth_m": 1.3,
-        "weight_kg": 2400.0,
     }
     if ac_voltage_v is not None:
-        fields["ac_voltage_v"] = ac_voltage_v
-    res = build_catalog_component(
-        {
-            "component_type": "BESS",
-            "manufacturer": manufacturer,
-            "model": model,
-            "sources": {"DS1": {"title": f"{model} Datasheet", "page": 1}},
-            "fields": fields,
-            "field_sources": {k: {"source_id": "DS1", "page": 1} for k in fields},
-        },
-        catalog_dir=store.root,
-        dry_run=False,
+        payload["ac_voltage_v"] = ac_voltage_v
+    (store.workspace / "ComposPV" / "Batteries" / f"{cid}.bess.json").write_text(
+        json.dumps(payload, indent=2), encoding="utf-8"
     )
-    assert res["status"] == "created", res
-    return res["component_id"]
+    return cid
 
 
 def _write_weather_csv(path: Path, min_temp: float = -8.5) -> Path:
@@ -209,9 +195,9 @@ def _write_baseline_sfi_csv(path: Path) -> Path:
 class TestCatalogPvInverterSelection(unittest.TestCase):
     def test_missing_temperature_blocks_and_asks(self):
         with tempfile.TemporaryDirectory() as td:
-            cat = CatalogStore(Path(td) / "cat")
-            pan_id = _seed_pan(cat)
-            res = select_pv_inverter_from_catalog(cat, pan_component_id=pan_id, target_dc_kw=220.0)
+            store = _init_ws(Path(td) / "ws")
+            pan_id = _seed_pan(store)
+            res = select_pv_inverter_from_catalog(store, pan_component_id=pan_id, target_dc_kw=220.0)
             self.assertEqual(res["status"], "needs_input")
             self.assertIn("min_ambient_c_or_meteo_csv", res["missing_inputs"])
             self.assertEqual(len(res["questions"]), 1)
@@ -227,37 +213,36 @@ class TestCatalogPvInverterSelection(unittest.TestCase):
 
     def test_bifacial_current_factor_rejects_under_rated_mppt_and_ranks_top3(self):
         with tempfile.TemporaryDirectory() as td:
-            cat = CatalogStore(Path(td) / "cat")
-            pan_id = _seed_pan(cat, bifacial=True, imp_a=14.1, isc_a=14.95)
-            # Effective Imp = 14.1 * (1 + 0.15 * 0.80) = 15.792 A; Effective Isc = 14.95 * 1.12 = 16.744 A
+            store = _init_ws(Path(td) / "ws")
+            pan_id = _seed_pan(store, bifacial=True, imp_a=14.1, isc_a=14.95)
             bi = compute_bifacial_current_factor({"bifacial": True, "bifaciality_factor": 0.80})
             self.assertAlmostEqual(bi["current_factor"], 1.12, places=4)
 
             # OND #1: 15 A per MPPT -> MUST be rejected due to bifacial rear-gain current!
             low_curr_id = _seed_ond(
-                cat, model="LowCurr100K", pnom_ac_kw=100.0, nb_mppt=10, nb_inputs=20,
+                store, model="LowCurr100K", pnom_ac_kw=100.0, nb_mppt=10, nb_inputs=20,
                 idc_max_a=150.0, isc_max_per_mppt_a=20.0,
             )
             # OND #2: 36 A per MPPT (2 strings/MPPT feasible), verified, high efficiency -> ranks #1
             good_hi_id = _seed_ond(
-                cat, model="SG110CX-Pro", pnom_ac_kw=100.0, nb_mppt=9, nb_inputs=18,
+                store, model="SG110CX-Pro", pnom_ac_kw=100.0, nb_mppt=9, nb_inputs=18,
                 idc_max_a=324.0, isc_max_per_mppt_a=45.0, effic_max_pct=98.8, effic_euro_pct=98.5,
             )
             # OND #3: 36 A per MPPT, Tier-3 assumptions, lower efficiency -> ranks below #2
             good_assumed_id = _seed_ond(
-                cat, model="SG100CX-Assumed", pnom_ac_kw=100.0, nb_mppt=8, nb_inputs=16,
+                store, model="SG100CX-Assumed", pnom_ac_kw=100.0, nb_mppt=8, nb_inputs=16,
                 idc_max_a=288.0, isc_max_per_mppt_a=45.0, effic_max_pct=98.2, effic_euro_pct=97.8,
                 assume_tier3=True,
             )
             # OND #4: 36 A per MPPT, 50 kW -> also passes for 220 kW (4 inverters)
             good_50_id = _seed_ond(
-                cat, model="SG50CX", pnom_ac_kw=50.0, pmax_ac_kw=55.0, nb_mppt=5, nb_inputs=10,
+                store, model="SG50CX", pnom_ac_kw=50.0, pmax_ac_kw=55.0, nb_mppt=5, nb_inputs=10,
                 idc_max_a=180.0, isc_max_per_mppt_a=45.0, effic_max_pct=98.6, effic_euro_pct=98.2,
             )
 
             wcsv = _write_weather_csv(Path(td) / "weather.csv", min_temp=-10.0)
             res = select_pv_inverter_from_catalog(
-                cat,
+                store,
                 pan_component_id=pan_id,
                 target_dc_kw=220.0,
                 meteo_csv=wcsv,
@@ -278,15 +263,15 @@ class TestCatalogPvInverterSelection(unittest.TestCase):
     def test_no_match_hard_blocks_with_gap_spec_and_opt_in_generic_fallback(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            cat = CatalogStore(root / "cat")
-            pan_id = _seed_pan(cat, bifacial=True, imp_a=14.1, isc_a=14.95)
-            # Only a mismatched 230V single-phase 10 kW inverter in catalog
+            store = _init_ws(root / "ws")
+            pan_id = _seed_pan(store, bifacial=True, imp_a=14.1, isc_a=14.95)
+            # Only a mismatched 230V single-phase 10 kW inverter in workspace
             _seed_ond(
-                cat, model="Small10K", pnom_ac_kw=10.0, pmax_ac_kw=11.0, vout_ac_v=230.0,
+                store, model="Small10K", pnom_ac_kw=10.0, pmax_ac_kw=11.0, vout_ac_v=230.0,
                 phases=1, nb_mppt=2, nb_inputs=2, idc_max_a=24.0, isc_max_per_mppt_a=15.0,
             )
             blocked = select_pv_inverter_from_catalog(
-                cat, pan_component_id=pan_id, target_dc_kw=220.0, min_ambient_c=-10.0, ac_voltage_v=400.0, phases=3,
+                store, pan_component_id=pan_id, target_dc_kw=220.0, min_ambient_c=-10.0, ac_voltage_v=400.0, phases=3,
             )
             self.assertEqual(blocked["status"], "blocked_no_match")
             self.assertIsNone(blocked["recommended"])
@@ -294,26 +279,22 @@ class TestCatalogPvInverterSelection(unittest.TestCase):
             self.assertGreater(blocked["gap_specification"]["required_min_idc_per_mppt_a"], 15.0)
             self.assertFalse(blocked["used_generic_fallback"])
 
-            # Create a workspace with a Generic 100kW OND and explicitly opt in to fallback
-            ws = root / "ws"
-            (ws / "ComposPV" / "Inverters").mkdir(parents=True)
-            cat_tmp = CatalogStore(root / "cat_tmp")
-            gen_id = _seed_ond(
-                cat_tmp, manufacturer="Generic", model="Generic_100kW", pnom_ac_kw=100.0,
+            # Add an unverified workspace Generic 100kW OND and test verified_only + opt-in fallback
+            _seed_ond(
+                store, manufacturer="Generic", model="Generic_100kW", pnom_ac_kw=100.0,
                 nb_mppt=9, nb_inputs=18, idc_max_a=324.0, isc_max_per_mppt_a=45.0,
+                verified=False,
             )
-            cat_tmp.sync_to_workspace(ws, component_ids=[gen_id])
-            ws_comp = ComponentStore(ws)
-
             fb = select_pv_inverter_from_catalog(
-                cat,
+                store,
                 pan_component_id=pan_id,
                 target_dc_kw=220.0,
                 min_ambient_c=-10.0,
                 ac_voltage_v=400.0,
                 phases=3,
+                verified_only=True,
                 fallback_to_workspace_generic=True,
-                workspace_store=ws_comp,
+                workspace_store=store,
             )
             self.assertEqual(fb["status"], "fallback_generic_warning")
             self.assertTrue(fb["used_generic_fallback"])
@@ -324,9 +305,9 @@ class TestCatalogPvInverterSelection(unittest.TestCase):
 class TestCatalogBessSelection(unittest.TestCase):
     def test_net_ac_deliverable_year10_eol_and_eol_guarantee_upsizing(self):
         with tempfile.TemporaryDirectory() as td:
-            cat = CatalogStore(Path(td) / "cat")
+            store = _init_ws(Path(td) / "ws")
             _seed_bess(
-                cat, model="PowerStack215", coupling_type="ac_cabinet",
+                store, model="PowerStack215", coupling_type="ac_cabinet",
                 rated_energy_kwh=215.0, rated_power_kw=100.0, ac_voltage_v=400.0,
                 rte_pct=88.0, pcs_eff_pct=97.0, dod_max_pct=90.0, aux_power_kw=1.5, soh_eol=0.80,
             )
@@ -335,14 +316,12 @@ class TestCatalogBessSelection(unittest.TestCase):
                 "round_trip_efficiency_pct": 88.0, "pcs_efficiency_pct": 97.0,
                 "aux_power_kw": 1.5, "soh_eol": 0.80, "cycle_life_80dod": 6000, "lifetime_years_20c": 15.0,
             })
-            # usable_dc = 193.5; * 0.97 = 187.695; - 1.5 * 2.15 (3.225) = 184.47 kWh Year-1 net AC
             self.assertAlmostEqual(unit["year1_net_ac_deliverable_kwh"], 184.47, places=1)
             self.assertLess(unit["year10_net_ac_deliverable_kwh"], unit["year1_net_ac_deliverable_kwh"])
             self.assertLess(unit["eol_net_ac_deliverable_kwh"], unit["year10_net_ac_deliverable_kwh"])
 
-            # Target 320 kWh net AC: 2 units satisfy Year-1 (368.94 kWh), but EOL is ~293.8 kWh (< 320 kWh) -> needs 3 units!
             res_y1 = select_bess_from_catalog(
-                cat, target_net_ac_kwh=320.0, coupling_type="ac_cabinet", grid_ac_voltage_v=400.0,
+                store, target_net_ac_kwh=320.0, coupling_type="ac_cabinet", grid_ac_voltage_v=400.0,
                 guarantee_eol_capacity=False,
             )
             self.assertEqual(res_y1["status"], "selected")
@@ -351,7 +330,7 @@ class TestCatalogBessSelection(unittest.TestCase):
             self.assertIn("eol_net_ac_deliverable_kwh", res_y1["recommended"]["totals"])
 
             res_eol = select_bess_from_catalog(
-                cat, target_net_ac_kwh=320.0, coupling_type="ac_cabinet", grid_ac_voltage_v=400.0,
+                store, target_net_ac_kwh=320.0, coupling_type="ac_cabinet", grid_ac_voltage_v=400.0,
                 guarantee_eol_capacity=True,
             )
             self.assertEqual(res_eol["status"], "selected")
@@ -360,34 +339,31 @@ class TestCatalogBessSelection(unittest.TestCase):
 
     def test_coupling_topology_hard_gates_dc_hybrid_and_ac_voltage(self):
         with tempfile.TemporaryDirectory() as td:
-            cat = CatalogStore(Path(td) / "cat")
+            store = _init_ws(Path(td) / "ws")
             dc_id = _seed_bess(
-                cat, model="HybridHV20", coupling_type="dc_hybrid",
+                store, model="HybridHV20", coupling_type="dc_hybrid",
                 rated_energy_kwh=20.0, rated_power_kw=10.0, nominal_voltage_v=384.0,
                 ac_voltage_v=None, aux_power_kw=0.05,
             )
             ac_id = _seed_bess(
-                cat, model="AC215_400V", coupling_type="ac_cabinet",
+                store, model="AC215_400V", coupling_type="ac_cabinet",
                 rated_energy_kwh=215.0, rated_power_kw=100.0, ac_voltage_v=400.0,
             )
-            # DC hybrid voltage outside inverter window [150, 300] V -> blocked
             bad_dc = select_bess_from_catalog(
-                cat, target_net_ac_kwh=15.0, coupling_type="dc_hybrid", hybrid_battery_v_range=(150.0, 300.0),
+                store, target_net_ac_kwh=15.0, coupling_type="dc_hybrid", hybrid_battery_v_range=(150.0, 300.0),
             )
             self.assertEqual(bad_dc["status"], "blocked_no_match")
             rej_map = {r["component_id"]: r["rejected_reasons"] for r in bad_dc["rejected_candidates"]}
             self.assertTrue(any(x["code"] == "DC_HYBRID_BATTERY_VOLTAGE_MISMATCH" for x in rej_map[dc_id]))
 
-            # DC hybrid inside [200, 500] V -> passes
             ok_dc = select_bess_from_catalog(
-                cat, target_net_ac_kwh=15.0, coupling_type="dc_hybrid", hybrid_battery_v_range=(200.0, 500.0),
+                store, target_net_ac_kwh=15.0, coupling_type="dc_hybrid", hybrid_battery_v_range=(200.0, 500.0),
             )
             self.assertEqual(ok_dc["status"], "selected")
             self.assertEqual(ok_dc["recommended"]["component_id"], dc_id)
 
-            # AC cabinet with 800V bus requested -> blocked
             bad_ac = select_bess_from_catalog(
-                cat, target_net_ac_kwh=150.0, coupling_type="ac_cabinet", grid_ac_voltage_v=800.0,
+                store, target_net_ac_kwh=150.0, coupling_type="ac_cabinet", grid_ac_voltage_v=800.0,
             )
             self.assertEqual(bad_ac["status"], "blocked_no_match")
             rej_ac = {r["component_id"]: r["rejected_reasons"] for r in bad_ac["rejected_candidates"]}
@@ -407,12 +383,9 @@ class TestCatalogBessSelection(unittest.TestCase):
         self.assertAlmostEqual(acct["pvsyst_native_pv_only"]["year1_net_benefit_after_aux"], 77300.0, places=2)
 
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            cat_dir = root / "cat"
-            cat = CatalogStore(cat_dir)
-            _seed_bess(cat, model="PowerStack215", coupling_type="ac_cabinet", rated_energy_kwh=215.0, rated_power_kw=100.0)
-            ws = root / "ws"
-            (ws / "Results").mkdir(parents=True)
+            ws = Path(td) / "ws"
+            store = _init_ws(ws)
+            _seed_bess(store, model="PowerStack215", coupling_type="ac_cabinet", rated_energy_kwh=215.0, rated_power_kw=100.0)
             _write_baseline_sfi_csv(ws / "Results" / "base.csv")
 
             res = optimize_bess_sizing(
@@ -433,19 +406,16 @@ class TestCatalogBessSelection(unittest.TestCase):
                 financial={"currency": "CNY", "capex_per_kw": 3500.0, "battery_capex_per_kwh": 900.0},
                 strategies=["tou_arbitrage"],
                 load_profile={"mode": "constant", "power_kw": 80.0},
-                catalog_bess={"catalog_dir": str(cat_dir), "target_net_ac_kwh": 320.0, "coupling_type": "ac_cabinet", "grid_ac_voltage_v": 400.0},
+                catalog_bess={"target_net_ac_kwh": 320.0, "coupling_type": "ac_cabinet", "grid_ac_voltage_v": 400.0},
                 dry_run=True,
             )
             self.assertIn("catalog_bess_selection", res)
             nonzero = [c for c in res["candidates"] if c["bess_kwh"] > 0]
-            # Discrete paired units >= rec_units (2, 3, 4 cabinets -> never violates 320 kWh min with 1 unit!)
             self.assertEqual(len(nonzero), 3)
             self.assertEqual(sorted(c["discrete_units"] for c in nonzero), [2, 3, 4])
             self.assertTrue(all("discrete_units" in c and "eol_net_ac_deliverable_kwh" in c for c in nonzero))
-            # Verify dispatch used nameplate rated_bess_kwh (no DoD/RTE double-counting)
             self.assertTrue(all(abs(c["bess_kwh"] - c["rated_bess_kwh"]) < 1e-6 for c in nonzero))
             self.assertTrue(any((c.get("accounting_breakdown") or {}).get("strict_isolation_enforced") for c in nonzero))
-            # Verify TOU auxiliary energy is priced using interval rates (positive cost even when flat import_tariff=0)
             self.assertTrue(all((c.get("accounting_breakdown") or {}).get("pvsyst_native_pv_only", {}).get("aux_annual_cost", 0.0) > 0 for c in nonzero))
 
             # Unknown catalog_bess key must raise clean ValueError (not TypeError)
@@ -458,18 +428,15 @@ class TestCatalogBessSelection(unittest.TestCase):
                     pcs_kw_values=[100.0],
                     tariff={"mode": "feed_in", "feed_in_tariff": 0.4},
                     financial={"currency": "CNY", "capex_per_kw": 3500.0},
-                    catalog_bess={"catalog_dir": str(cat_dir), "bogus_key": 123},
+                    catalog_bess={"bogus_key": 123},
                 )
 
-
-        # Verify MCP pvsyst_suggest_sizing rejects path traversal in catalog_dir / meteo_csv
-        from unittest.mock import patch
-        from types import SimpleNamespace
+        # Verify MCP pvsyst_suggest_sizing rejects path traversal in meteo_csv and unknown keys
         from pvsyst_auto.api.engineering import pvsyst_suggest_sizing
 
         with tempfile.TemporaryDirectory() as td:
             ws = Path(td) / "ws"
-            (ws / "UserData" / "ComponentCatalog").mkdir(parents=True)
+            _init_ws(ws)
             with patch("pvsyst_auto.api.engineering.cli", return_value=SimpleNamespace(workspace=ws)):
                 with self.assertRaises(ValueError):
                     pvsyst_suggest_sizing(

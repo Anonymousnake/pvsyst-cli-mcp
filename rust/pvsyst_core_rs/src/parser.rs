@@ -1803,8 +1803,25 @@ fn scan_one_component(kind: &str, root_type: &str, path_str: &str) -> Option<Sca
             }
             specs.push(("n_cell_parall", SpecVal::Int(n_cp_i)));
             specs.push(("n_block_parall", SpecVal::Int(n_bp_i)));
-            if let Some(vn) = v_nom { specs.push(("v_nom_v", SpecVal::Float(vn))); }
-            if let Some(ek) = energy_kwh { specs.push(("energy_kwh", SpecVal::Float(ek))); }
+            if let Some(vn) = v_nom {
+                specs.push(("v_nom_v", SpecVal::Float(vn)));
+                specs.push(("module_voltage_v", SpecVal::Float(vn)));
+            }
+            if let Some(ek) = energy_kwh {
+                specs.push(("energy_kwh", SpecVal::Float(ek)));
+                specs.push(("nominal_energy_kwh", SpecVal::Float(ek)));
+                let dod = match (pf("SOCLD"), pf("SOCLG")) {
+                    (Some(lo), Some(hi)) if (0.0..=1.0).contains(&lo) && hi > lo && hi <= 1.0 => hi - lo,
+                    _ => {
+                        let is_li = btr_fields
+                            .get("BattTechnol")
+                            .map(|s| s.to_ascii_lowercase().contains("li"))
+                            .unwrap_or(false);
+                        if is_li { 0.85 } else { 0.50 }
+                    }
+                };
+                specs.push(("usable_energy_kwh", SpecVal::Float(round_n(ek * dod, 3))));
+            }
             if let Some(ic) = i_ch { specs.push(("i_max_charge_a", SpecVal::Float(ic))); }
             if let Some(id) = i_dis { specs.push(("i_max_discharge_a", SpecVal::Float(id))); }
             if let Some(mc) = max_ch_kw { specs.push(("max_charge_kw_per_module", SpecVal::Float(mc))); }

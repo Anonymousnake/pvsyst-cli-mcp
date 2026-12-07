@@ -6,7 +6,7 @@
 
 [English](README.md) | **简体中文**
 
-Windows 下配合本地 PVsyst 8 使用的 **100% 纯无头化（Headless）** MCP 服务端、独立器件库 CLI（`pvsyst-catalog`）与 Python 封装库（彻底移除 Win32 GUI 点击自动化）。它一方面封装了官方 `PVsystCLI.exe` 的仿真、气象转换和许可查询命令；另一方面提供全套原生文本解析与零模板合成引擎（`.PRJ`、`.VCx`、`.PAN`、`.OND`、`.BTR`、`.GEN`、`.SIT`），全面覆盖**产品手册驱动的独立器件库构建**（三级缺失字段追问、物理纠错与 `.bess.json` 双层储能档案）、**器件库硬门禁自动选型**（低温安全裕度、双面电流校核、离散储能柜首年净交流能量与 EOL 披露）、**仿真后红/黄灯体检与结论可信度闸门**（有界 1 轮 A/B 纠偏与红灯禁发投资结论）、并网（含多朝向无限棚架）与 **Stand-Alone 离网光储柴微网**、符合 PVsyst 8.1.7 原生校验规则的中高压 MV/HV 多级变压器网络、3D DEM 连续地形贴合、跨朝向原地转换、光谱修正、原生 PDF 财务页、3D 住宅与工商业屋面自动排布、多源气象一键制备、TOU 经济性与可组合项目融资（债务/税务/折旧/DSCR/股权 IRR）评估以及 Plotly 交互式 HTML + 5 工作表活公式 Excel 工程报告。
+Windows 下配合本地 PVsyst 8 使用的 **100% 纯无头化（Headless）** MCP 服务端与 Python 封装库（彻底移除 Win32 GUI 点击自动化）。它一方面封装了官方 `PVsystCLI.exe` 的仿真、气象转换和许可查询命令；另一方面提供全套原生文本解析与零模板合成引擎（`.PRJ`、`.VCx`、`.PAN`、`.OND`、`.BTR`、`.GEN`、`.SIT`），全面覆盖**规格书驱动的组件零模板合成**（内置 PDF/文本混合提取与 `.bess.json` 储能柜伴随档案）、**工作区硬门禁自动选型**（低温安全裕度、双面电流校核、离散储能柜首年净交流能量与 EOL 披露）、**仿真后红/黄灯体检与结论可信度闸门**（有界 1 轮 A/B 纠偏与红灯禁发投资结论）、并网（含多朝向无限棚架）与 **Stand-Alone 离网光储柴微网**、符合 PVsyst 8.1.7 原生校验规则的中高压 MV/HV 多级变压器网络、3D DEM 连续地形贴合、跨朝向原地转换、光谱修正、原生 PDF 财务页、3D 住宅与工商业屋面自动排布、多源气象一键制备、TOU/现货经济性与可组合项目融资（债务/税务/折旧/DSCR/股权 IRR）评估以及 Plotly 交互式 HTML + 5 工作表活公式 Excel 工程报告。
 
 运行本项目需要本机已安装 PVsyst 并配置好有效许可证。
 
@@ -14,7 +14,7 @@ Windows 下配合本地 PVsyst 8 使用的 **100% 纯无头化（Headless）** M
 
 | 要做的事 | 入口工具 | 详细文档 |
 |---|---|---|
-| 基于厂家产品手册构建独立器件库（`.PAN`/`.OND`/`.BTR` + `.bess.json`），支持 **PDF/文本混合规格书解析（`pvsyst-catalog extract`，可选 `[pdf]` `pypdf` 及扫描件 LLM 视觉接力）**、三级缺失字段主动追问、不静默填默认值、跨字段物理一致性校验与笔误纠错建议，以及一键同步至工作区 `ComposPV/` | `pvsyst-catalog` CLI（`extract` / `audit` / `build` / `list` / `sync`） | [独立器件库说明](docs/workflows-guide.md#7-测试ci-验证与发版) |
+| 基于厂家规格书零模板合成 `.PAN`/`.OND`/`.BTR` 组件，内置 **PDF/文本混合解析（`datasheet_text` / `datasheet_name`，可选 `[pdf]` `pypdf` 及扫描件 LLM 视觉接力）** 与 `.sources.json` 来源存证 | `pvsyst_build_sourced_component` | [规格书组件构建](docs/workflows-guide.md#2-基于规格书引用创建自定义-pan--ond--btr-组件) |
 | 基于器件库执行光伏/逆变器硬门禁自动选型，或零模板执行固定倾角、地面棚架/跟踪器（多朝向、3D 地块 / DXF / **KML·KMZ·GeoJSON 红线 `gis_name`**、**免 Key Open-Meteo `auto_dem` + 离线磁盘缓存**、MV/HV 变压器）及 **Stand-Alone 离网光储柴微网（`scope="stand_alone"`）**，支持生成离线 3D HTML 预览（`preview_html_name`）、**施工图级原生 AutoCAD R2000 `.DXF` 总平导出（`dxf_output_name`）、矢量 SVG/DXF 电气一次单线图（`sld_output_name`）、3D 电缆路由与 IEC 选径 BOM 以及可选 PVsyst 交直流线损闭环回填（`apply_cabling_feedback=true`）** | `pvsyst_suggest_sizing`（`catalog_selection`）、`pvsyst_simulate_design` | [单方案设计输入](docs/workflows-guide.md#1-单方案设计输入与全年流程) |
 | 配置多级 MV/HV 变压器与 ISO 60228 集电线缆（内置 PVsyst 8.1.7 `PNomInvAC` 损耗基准、80%–200% 容量区间、≤1% 铁损 / ≤5% 铜损与 HV ≥ MV 电压校验），或写入光谱修正、随机故障与原生 `TEcoEvaluation` PDF 财务页 | `pvsyst_simulate_design`、`pvsyst_run_engineering_task`、`pvsyst_update_variant_parameters` | [工具参考](docs/tool-reference.md) |
 | 按电气参数筛选工作区/内置组件，或按规格书无模板合成自定义 `.PAN`（支持 `TOPCon`/`HJT`/`IBC`/`PERC` 技术 Gamma 锚点、AR 镀膜 IAM 预设或自定义 `IAMMode=UserProfile`、IEC 61853 200 W/m² 低辐照 `RSerie`/`Gamma` 校准与 `muGamma` 温度系数标定）/ `.OND`（单/三电压 + 温控降额与过载 `Flags` bit 18/19）/ 锂电 `.BTR`（`NCellSerie <= 48` 分块 + 自定义倍率/温度/循环曲线与 SOC/温限），全部支持通过 `advanced_physics` 传入 | `pvsyst_list_components`、`pvsyst_build_sourced_component`、`pvsyst_update_component` | [规格书组件构建](docs/workflows-guide.md#2-基于规格书引用创建自定义-pan--ond--btr-组件) |
@@ -182,11 +182,10 @@ $env:PVSYST_WORKSPACE = 'C:\path\to\PVsyst8.1_Data'
 ```text
 src/pvsyst_auto/
 ├── api/          # MCP 服务注册、协议引导（Prompt/Resource）、严格参数校验、8 个工具组入口
-├── catalog/      # 独立器件库模块（.PAN/.OND/.BTR + .bess.json）、三级缺失追问、物理校验纠错与 `pvsyst-catalog` CLI
 ├── workflows/    # 端到端业务流（统一设计、地面 3D、批处理扫描、自动优化、有界 A/B 闭环校验、住宅任务、Plotly HTML/Excel 报告、交付打包）
-├── engineering/  # 器件库 PV/OND/BESS 自动选型、仿真后可信度闸门、容量预估、物理诊断、财务/TOU 经济性、交接与多方案对比
+├── engineering/  # 工作区 PV/OND/BESS 自动选型、仿真后可信度闸门、容量预估、物理诊断、财务/TOU 经济性、交接与多方案对比
 ├── project/      # .PRJ/.VCx 解析、零模板合成器、pvBiFacial 双面模型、子阵电路树与朝向控制
-├── components/   # .PAN/.OND/.BTR/.GEN 管理 + mtime 索引缓存、曲线编辑、规格书单二极管/Mode-1 无模板合成
+├── components/   # .PAN/.OND/.BTR/.GEN 管理 + mtime 索引缓存、曲线编辑、PDF/文本规格书解析与单二极管/Mode-1 无模板合成
 ├── scene/        # PVCollada (.pvc2) 3D 房屋、3D DEM 地形三角网贴合与有限 3D 地面排布及阴影构建
 ├── energy/       # MV/HV 变压器、逐时负荷、AC 耦合储能、光谱修正/停电故障、详细损失与并网限发
 ├── weather/      # Open-Meteo ERA5 / PVGIS v5.3 TMY / NASA POWER 下载、亚小时 CSV 与 .SIT/.MET 转换

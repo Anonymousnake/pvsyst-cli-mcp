@@ -16,22 +16,25 @@ BUILTIN_BTR_CATALOG: dict[str, dict[str, Any]] = {
     "Generic_LI_Module_180Ah.BTR": {
         "name": "Generic_LI_Module_180Ah.BTR",
         "manufacturer": "Generic",
-        "model": "Generic Li-ion Module 51.2V 180Ah (LFP)",
+        "model": "Generic Li-ion Module 25.6V 180Ah (LFP)",
         "batt_technol": "btLi_LFP",
         "v_nom_cell": 3.2,
-        "n_cell_serie": 16,
+        "n_cell_serie": 8,
         "n_cell_parall": 1,
         "n_block_serie": 1,
         "n_block_parall": 1,
-        "v_nom_v": 51.2,
+        "v_nom_v": 25.6,
+        "module_voltage_v": 25.6,
         "cap_nom_ah": 180.0,
-        "energy_kwh": 9.216,
-        "i_max_charge_a": 87.0,
-        "i_max_discharge_a": 174.0,
+        "energy_kwh": 4.608,
+        "nominal_energy_kwh": 4.608,
+        "usable_energy_kwh": 3.917,
+        "i_max_charge_a": 174.0,
+        "i_max_discharge_a": 348.0,
         "max_charge_kw_per_module": 4.50,
         "max_discharge_kw_per_module": 8.90625,
         "power_limit_verified": True,
-        "source": "PVsyst 8.1.7 embedded database (verified via PVsystCLI 16S1P: 72.0 kW chg / 142.5 kW dis)",
+        "source": "PVsyst 8.1.7 embedded database (verified via PVsystCLI 16S1P: 409.6 V, 73.7 kWh, 72.0 kW chg / 142.5 kW dis)",
     },
     "Generic_Solar_12V160Ah.BTR": {
         "name": "Generic_Solar_12V160Ah.BTR",
@@ -44,8 +47,11 @@ BUILTIN_BTR_CATALOG: dict[str, dict[str, Any]] = {
         "n_block_serie": 1,
         "n_block_parall": 1,
         "v_nom_v": 12.0,
+        "module_voltage_v": 12.0,
         "cap_nom_ah": 160.0,
         "energy_kwh": 1.92,
+        "nominal_energy_kwh": 1.92,
+        "usable_energy_kwh": 0.96,
         "i_max_charge_a": 32.0,
         "i_max_discharge_a": 80.0,
         "max_charge_kw_per_module": None,
@@ -130,8 +136,18 @@ def parse_btr_electrical(text: str | bytes) -> dict[str, Any]:
     out["n_block_parall"] = n_bp_i
     if v_nom is not None:
         out["v_nom_v"] = v_nom
+        out["module_voltage_v"] = v_nom
     if energy_kwh is not None:
         out["energy_kwh"] = energy_kwh
+        out["nominal_energy_kwh"] = energy_kwh
+        soc_ld = _parse_float(fields.get("SOCLD"))
+        soc_lg = _parse_float(fields.get("SOCLG"))
+        if soc_ld is not None and soc_lg is not None and 0.0 <= soc_ld < soc_lg <= 1.0:
+            dod = soc_lg - soc_ld
+        else:
+            bt = (fields.get("BattTechnol") or "").casefold()
+            dod = 0.85 if "li" in bt else 0.50
+        out["usable_energy_kwh"] = round(energy_kwh * dod, 3)
     if i_ch is not None:
         out["i_max_charge_a"] = i_ch
     if i_dis is not None:
@@ -208,3 +224,45 @@ def check_battery_power_limits(
         "pack_max_charge_kw": pack_ch_kw,
         "pack_max_discharge_kw": pack_dis_kw,
     }
+
+
+def compute_battery_bank_summary(
+    btr_info: dict[str, Any] | None,
+    *,
+    file_name: str,
+    series_count: int,
+    parallel_count: int,
+    soc_min: float | None = None,
+    soc_max: float | None = None,
+) -> dict[str, Any]:
+    """Compute explicit pack voltage, nominal kWh, and usable kWh for a configured NBattSerie x NBattParall bank."""
+    info = btr_info if isinstance(btr_info, dict) else {}
+    v_mod = info.get("module_voltage_v") if info.get("module_voltage_v") is not None else info.get("v_nom_v")
+    e_mod = info.get("nominal_energy_kwh") if info.get("nominal_energy_kwh") is not None else info.get("energy_kwh")
+    cap_mod = info.get("cap_nom_ah")
+    total_mods = int(series_count) * int(parallel_count)
+    pack_v = round(float(v_mod) * int(series_count), 2) if v_mod is not None else None
+    nom_kwh = round(float(e_mod) * total_mods, 3) if e_mod is not None else None
+    if soc_min is not None and soc_max is not None and 0.0 <= float(soc_min) < float(soc_max) <= 1.0:
+        dod = float(soc_max) - float(soc_min)
+        soc_win = [round(float(soc_min), 4), round(float(soc_max), 4)]
+    else:
+        dod = (float(info["usable_energy_kwh"]) / float(e_mod)) if (info.get("usable_energy_kwh") and e_mod) else 0.85
+        soc_win = None
+    usable_kwh = round(nom_kwh * dod, 3) if nom_kwh is not None else None
+    out: dict[str, Any] = {
+        "file_name": file_name,
+        "series_count": int(series_count),
+        "parallel_count": int(parallel_count),
+        "total_modules": total_mods,
+        "module_voltage_v": round(float(v_mod), 3) if v_mod is not None else None,
+        "pack_voltage_v": pack_v,
+        "module_energy_kwh": round(float(e_mod), 3) if e_mod is not None else None,
+        "nominal_energy_kwh": nom_kwh,
+        "usable_energy_kwh": usable_kwh,
+    }
+    if cap_mod is not None:
+        out["pack_capacity_ah"] = round(float(cap_mod) * int(parallel_count), 2)
+    if soc_win is not None:
+        out["soc_window"] = soc_win
+    return out

@@ -59,6 +59,58 @@ def _dedup_points(points: list[tuple[float, float, float]]) -> list[tuple[float,
     return list(seen.values())
 
 
+def dedup_indexed_terrain_mesh(
+    points: list[tuple[float, float, float]],
+    triangles: list[tuple[int, int, int]],
+    *,
+    max_vertices: int = 4000,
+) -> tuple[list[tuple[float, float, float]], list[tuple[int, int, int]]] | None:
+    """Deduplicate vertices (1 cm XY) and preserve original CCW terrain triangles without convex-hull bridging."""
+    if len(points) < 3 or not triangles:
+        return None
+    key_to_idx: dict[tuple[int, int], int] = {}
+    verts: list[tuple[float, float, float]] = []
+    remap: list[int] = []
+    for x, y, z in points:
+        key = (round(x * 100.0), round(y * 100.0))
+        idx = key_to_idx.get(key)
+        if idx is None:
+            idx = len(verts)
+            key_to_idx[key] = idx
+            verts.append((float(x), float(y), float(z)))
+        remap.append(idx)
+    if len(verts) < 3 or len(verts) > max_vertices:
+        return None
+    seen: set[tuple[int, int, int]] = set()
+    clean_tris: list[tuple[int, int, int]] = []
+    n_raw = len(remap)
+    for a, b, c in triangles:
+        if not (0 <= a < n_raw and 0 <= b < n_raw and 0 <= c < n_raw):
+            continue
+        ia, ib, ic = remap[a], remap[b], remap[c]
+        if ia == ib or ib == ic or ic == ia:
+            continue
+        ax, ay, _ = verts[ia]
+        bx, by, _ = verts[ib]
+        cx, cy, _ = verts[ic]
+        area2 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+        e_max_sq = max(
+            (bx - ax) ** 2 + (by - ay) ** 2,
+            (cx - bx) ** 2 + (cy - by) ** 2,
+            (ax - cx) ** 2 + (ay - cy) ** 2,
+        )
+        if abs(area2) <= 1e-8 or abs(area2) <= 1e-5 * e_max_sq:
+            continue
+        tri = (ia, ib, ic) if area2 > 0.0 else (ia, ic, ib)
+        tkey = tuple(sorted(tri))
+        if tkey not in seen:
+            seen.add(tkey)
+            clean_tris.append(tri)
+    if not clean_tris:
+        return None
+    return verts, clean_tris
+
+
 def triangulate_2d(points: list[tuple[float, float, float]]) -> list[tuple[int, int, int]]:
     """Bowyer-Watson 2D Delaunay triangulation returning CCW triangle index tuples via Rust."""
     return require_rust_core().triangulate_2d_rs(points)

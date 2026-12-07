@@ -465,18 +465,18 @@ def compact_design_response(result: dict[str, Any], *, verbose: bool = False) ->
                 compact_sel[k] = v
         result["selected"] = compact_sel
     prev = result.get("preview")
+    has_top_horizon = result.get("horizon") is not None
     if isinstance(prev, dict):
         compact_prev: dict[str, Any] = {}
         for key, val in prev.items():
-            if val is None:
+            if val is None or (key == "horizon" and has_top_horizon):
                 continue
             if key in ("simulation", "project_preparation") and isinstance(val, dict):
-                compact_prev[key] = {
-                    k: val[k] for k in (
-                        "status", "stage", "project", "variant", "prepared", "native_consumption_verified",
-                        "request", "capacity_plan", "weather", "horizon", "report",
-                    ) if k in val and val[k] is not None
-                }
+                keep_keys = (
+                    "status", "stage", "project", "variant", "prepared", "native_consumption_verified",
+                    "request", "capacity_plan", "weather", "report",
+                ) + (() if has_top_horizon else ("horizon",))
+                compact_prev[key] = {k: val[k] for k in keep_keys if k in val and val[k] is not None}
             elif key in ("discovery", "discovery_confirmed", "seed_confirmed") and isinstance(val, dict):
                 tpl_blk = val["candidates"].get("templates") if isinstance(val.get("candidates"), dict) else None
                 compact_prev[key] = {
@@ -502,4 +502,15 @@ def compact_design_response(result: dict[str, Any], *, verbose: bool = False) ->
             else:
                 compact_prev[key] = val
         result["preview"] = compact_prev
+    # Surface highest-signal keys first so truncated views always expose status, issues, metrics, orientations.
+    priority = (
+        "status", "stage", "issues", "warnings", "metrics", "orientations",
+        "utility_summary", "physical_diagnostics", "artifacts", "selected", "horizon", "preview",
+    )
+    ordered = {k: result[k] for k in priority if k in result}
+    for k, v in result.items():
+        if k not in ordered:
+            ordered[k] = v
+    result.clear()
+    result.update(ordered)
     return result
