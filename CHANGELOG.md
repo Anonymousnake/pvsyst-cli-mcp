@@ -1,0 +1,65 @@
+# Changelog
+
+All notable changes to `pvsyst-cli-mcp` are documented here.
+
+## v0.48.0 — Docs, Test Suite & Package Hygiene + Live E2E Verification
+- Extracted full `v0.16.0`–`v0.48.0` release history into `CHANGELOG.md` and slimmed `README.md` / `README.zh-CN.md` to ~10 KB.
+- Removed obsolete `docs/architecture-roadmap.md` and slimmed `scripts/benchmark.py` (`1,298 → ~240 LOC`) to a clean Rust-required benchmark runner.
+- Consolidated all 25 root-level `tests/unit/test_v0*.py` suites into domain packages (`core/`, `energy/`, `weather/`, `workflows/`).
+- Updated and verified live Windows `PVsystCLI.exe 8.1.7` E2E regression suite against the consolidated 34-tool MCP surface.
+
+## v0.47.0 — Catalog Consolidation & Real-Project Production Fixes
+- Consolidated `src/pvsyst_auto/catalog/` (~4,470 LOC) into `components/datasheet_extract.py` and workspace `ComponentStore` selection (`engineering/_workspace_catalog.py`), removing the redundant `pvsyst-catalog` CLI and `CatalogStore` mirror layer (`-5,029` net LOC).
+- Enabled explicit `spec.subarrays` on multi-orientation `.pvc` 3D scenes with per-orientation 3D collector-area validation and per-orientation string-length electrical shading partitions.
+- Fixed verified `Generic_LI_Module_180Ah.BTR` specs (`25.6 V / 8S / 4.608 kWh`) and added explicit `module_voltage_v`, `pack_voltage_v`, `nominal_energy_kwh`, and `usable_energy_kwh` outputs in BTR listings and `pvsyst_create_grid_storage_system`.
+- Enforced `Category=BatteryModule` single-block voltage `<= 160 V` guardrail in `.BTR` synthesis & validation.
+- Made `.pvc` multi-orientation clustering 100% invariant to XML table order with detailed per-cluster diagnostics in errors, preserved native `.pvc` terrain `<triangles>` to prevent convex-hull boundary spikes, deduplicated `preview.horizon`, prioritized high-signal keys in `pvsyst_simulate_design`, and added PVsyst GUI restart notes on new `ComposPV/` writes.
+
+## v0.46.0 — MCP Tool Surface Consolidation (`76 → 34` Tools)
+- Consolidated the MCP surface from 76 to **34 tools** (**24 default** across 8 groups / **12 `core`** / 4 `admin` / 6 `expert`; ~42 KB default wire schema, `-89.3%` vs `v0.43`) while keeping 100% of underlying Python/Rust engines intact (`-3,439` net LOC).
+- Retired 42 low-level/single-step wrapper tools, deleted `weather/review.py`, and pruned orphaned wrapper paths while routing 3D WebGL preview (`preview_html_name`) & BOM overlays directly onto `pvsyst_simulate_design`.
+
+## v0.45.0 — Rust-Required Core
+- Promoted the compiled PyO3/abi3/rayon Rust engine (`pvsyst_auto._core_rs`, 27 native modules) to required, deleting ~10,531 LOC of duplicated pure-Python fallback loops (`-10,531` net LOC) while publishing precompiled wheels on PyPI for Windows x64, Linux `manylinux` x64, and macOS `arm64`.
+- Added cross-`sys.path` wheel loader and exact `EXPECTED_RUST_CORE_VERSION` mismatch guard in `_accel.py`.
+
+## v0.44.0 — MCP Schema Compaction & Progressive `$defs` Disclosure
+- Cut default MCP `tools/list` JSON Schema wire size by **-89.5%** via lossless compaction and on-demand `pvsyst://schemas/index` & `pvsyst://schemas/{schema_name}` resources while preserving 100% strict runtime Pydantic validation.
+
+## v0.43.0 — Real `PVsystCLI.exe 8.1.7` Calibration Benchmark & Full-Stack E2E
+- Benchmarked Rust pre-design & audit engines against live Windows `PVsystCLI.exe 8.1.7` 8,760h simulations across 4 archetypes ([docs/calibration-benchmark.md](docs/calibration-benchmark.md)) and added the 5th real stdio MCP full-stack E2E test.
+
+## v0.41.0–v0.42.0 — Flagship MCP Wiring & Upgraded MCP App Preview
+- Wired pre-construction, MV load-flow, hydrology, GA clash, ASCE 7-22 wind/geotech, IEC 60076-7 thermal, and IEC 61724-1 SCADA Rust engines into existing flagship MCP tools with red-gate enforcement.
+- Upgraded the zero-server HTML5 / MCP App (`ui://pvsyst/preview/...`) with 3D/2D site audit overlays, interactive Pareto Frontier scatter tab, and SCADA/TX thermal analytics.
+
+## v0.30.0–v0.40.0 — Full-Stack Native Rust Engineering Engines
+- **v0.40.0**: ASCE 7-22 wind-pressure zoning, Broms pile foundation audit (`civil_geotech.rs`), and end-to-end AC1015 DXF / Excel OpenXML delivery hooks.
+- **v0.39.0**: Single-diode `(G, T)` matrix with PVsyst `Rp(G)`, IEC 60076-7:2018 transformer thermal ageing, and IEC 61724-1:2021 multi-inverter SCADA diagnostics (`electrical_ops.rs`).
+- **v0.38.0**: Rust 3D scene geometry, ear-clipping triangulation, Sutherland-Hodgman overlap/self-intersection, and shared `.PVC` top-quad pose extraction (`scene_geom.rs`).
+- **v0.37.0**: Multi-objective pre-design PV+BESS Pareto optimization across Fixed/Tracker/Dome (`pareto_opt.rs`).
+- **v0.36.0**: 8,760h radial MV Backward-Forward Sweep load-flow + IEC 60909-0 short-circuit & DEM Priority-Flood/D8/SCS-CN hydrology (`grid_hydro.rs`).
+- **v0.35.0**: 2D polygon offset, Boolean clipping, and 6-rule GA clash & setback audit (`geom_clash.rs`).
+- **v0.34.0**: Multi-year bankable TMY synthesis (Finkelstein–Schafer + Gumbel wind) and 8,760h tracker wind-stow hysteresis + Marion snow-shedding (`tmy_stow.rs`).
+- **v0.33.0**: PVsyst-grade 2D Shading Factor Table (`altitude × azimuth`) + 8,760h bilinear interpolation shading evaluation.
+- **v0.32.0**: 8,760h IEC 60287 dynamic thermal cable power-flow & 25-year TCO cross-section optimization + DEM slope-constrained access roads & fence planning.
+- **v0.31.0**: Zero-copy 105k-row weather CSV QA (Shewchuk `fsum`), multi-sheet OpenXML Excel streaming injection, and DXF loop stitching + WebGL2 GPU instance pre-packing.
+- **v0.30.0**: 3D segmented ground-shadow bifacial view-factor irradiance and 3-bypass-diode string electrical mismatch & MPPT/MLPE comparison.
+
+## v0.20.0–v0.29.0 — 3D WebGL2, AutoCAD DXF/SLD, Spot DP & SAH-BVH
+- **v0.29.0**: 3D multi-transformer MV subfield zoning + exclusion-avoiding A* routing and 3D per-row terrain grading & pile BOM (`mv_grading.rs`).
+- **v0.28.0**: Offline DEM 360° far-horizon ray-marching, 15-min Erbs decomposition, full-library combinatorial sizing, and OpenXML Excel streaming (`weather_opt.rs`, `sizing_excel.rs`).
+- **v0.27.0**: Complex irregular roof/dome/ground packing with `rayon` multi-azimuth/offset optimization (`roof_pack.rs`).
+- **v0.26.0**: Real-scene `.VC0`/`.SHD` 3D obstacles/DEM SAH-BVH shading & Shade-Aware MPPT clustering (`shade_aware_mppt=True`).
+- **v0.25.0**: 3D SAH-BVH shading pre-screening surrogate (`bvh_shadow.rs`) and multi-constraint coupled BESS optimizer (`multi_bess.rs`).
+- **v0.24.0**: Rust streaming `PVObject`/`.VC0`/`.pvc`/`.DXF` parser, parallel `ComposPV/` library scan (`parser.rs`), and IEC 61853 Levenberg–Marquardt single-diode fitter (`physics_lm.rs`).
+- **v0.23.0**: `rayon`-parallel 100 MW 3D layout, articulated DEM tracker draping, and inline WebGL2 GPU instanced 3D HTML preview (`layout3d.rs`).
+- **v0.22.0**: Hybrid PDF/text datasheet extractor (`[pdf]` optional extra + vision handoff), continuous articulated terrain-following trackers, SHA-256 sweep cache + RBF surrogate, and MCP App `ui://pvsyst/preview/...` resources.
+- **v0.21.0**: AutoCAD R2000 (`AC1015`) `.DXF` general arrangement export, 3D Manhattan cable routing & IEC Electrical BOM, closed-loop cabling backfill, and SVG/DXF Single-Line Diagrams.
+- **v0.20.0**: Deterministic DP 8,760h spot-price BESS dispatch (`spot_dp` / `spot_rolling`) and multi-layer `revenue_stacking` (PPA / CfD / Floor-Collar / capacity / ancillary).
+
+## v0.16.0–v0.19.0 — Columnar Cache, Hybrid Rust Foundation & Bankable Finance
+- **v0.19.0**: Zero-dependency KML/KMZ/GeoJSON import (`gis_name`), zero-key Open-Meteo Auto-DEM (`auto_dem`), and standalone offline 3D terrain/8,760h HTML previews.
+- **v0.18.0**: Analytical DC-coupled hybrid BESS clipping recovery, reverse-engineered `.PAN`/`.OND`/`.BTR` `advanced_physics` calibration, 25-year BESS augmentation/LCOS, and bankable Excel companion sheets.
+- **v0.17.0**: Rust Year-1 TOU/demand settlement, `rayon` Monte-Carlo & Tornado risk analysis, and `PVSYST_STATE_DIR` workspace isolation.
+- **v0.16.0**: Immutable columnar SFI CSV cache, lazy MCP backend loading, and initial PyO3/abi3 Rust accelerator foundation.

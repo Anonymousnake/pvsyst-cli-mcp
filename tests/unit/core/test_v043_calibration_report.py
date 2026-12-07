@@ -8,7 +8,7 @@ import re
 import tempfile
 import unittest
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "pvsyst_calibration_benchmark.py"
 MD_PATH = REPO_ROOT / "docs" / "calibration-benchmark.md"
 JSON_PATH = REPO_ROOT / "docs" / "calibration-benchmark.json"

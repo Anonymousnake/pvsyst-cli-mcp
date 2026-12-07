@@ -302,27 +302,18 @@ class RealMcpServerWorkflowsE2E(unittest.TestCase):
                 async with ClientSession(read, write) as session:
                     await session.initialize()
 
-                    # 1. DC cabling resistance edit on DemoHouse.VC0 -> VC1
-                    err, dc = _decode(await session.call_tool("pvsyst_create_dc_cabling_variant", {
+                    # 1. Inspect DemoHouse.VC0 via pvsyst_project_handoff
+                    err, handoff = _decode(await session.call_tool("pvsyst_project_handoff", {
                         "project": "DemoHouse.PRJ",
-                        "source_variant": "VC0",
-                        "new_variant": "VC1",
-                        "dc": {"mode": "resistance", "value": 450.0},
-                        "dry_run": False,
+                        "variant": "VC0",
                     }))
-                    self.assertFalse(err, dc)
-                    self.assertEqual(dc["status"], "created", dc)
+                    self.assertFalse(err, handoff)
+                    self.assertEqual(handoff["project"], "DemoHouse.PRJ", handoff)
 
-                    # 2. SystemUnavail periods edit on VC1 -> VC2 (without touching geometry)
-                    err, params = _decode(await session.call_tool("pvsyst_get_variant_parameters", {
-                        "project": "DemoHouse.PRJ",
-                        "variant": "VC1",
-                    }))
-                    self.assertFalse(err, params)
+                    # 2. SystemUnavail periods edit on VC0 (without touching geometry)
                     err, unavail = _decode(await session.call_tool("pvsyst_update_variant_parameters", {
                         "project": "DemoHouse.PRJ",
-                        "variant": "VC1",
-                        "expected_sha256": params["sha256"],
+                        "variant": "VC0",
                         "system_unavailability_updates": {
                             "mode": "periods",
                             "periods": [{"date_beg": "03/06/90 00:00", "duration_hours": 48}],
@@ -332,7 +323,7 @@ class RealMcpServerWorkflowsE2E(unittest.TestCase):
                     self.assertFalse(err, unavail)
                     self.assertTrue(unavail["changed"], unavail)
 
-                    # 3. Create PowerShift storage from scratch with builtin Li-ion BTR on VC1 -> VC2
+                    # 3. Create PowerShift storage from scratch with builtin Li-ion BTR on VC0 -> VC2
                     batt = {
                         "file_name": "Generic_LI_Module_180Ah.BTR",
                         "library": "builtin",
@@ -344,7 +335,7 @@ class RealMcpServerWorkflowsE2E(unittest.TestCase):
                     }
                     err, ps = _decode(await session.call_tool("pvsyst_create_grid_storage_system", {
                         "project": "DemoHouse.PRJ",
-                        "source_variant": "VC1",
+                        "source_variant": "VC0",
                         "new_variant": "VC2",
                         "battery": batt,
                         "storage": {
@@ -363,6 +354,8 @@ class RealMcpServerWorkflowsE2E(unittest.TestCase):
                     }))
                     self.assertFalse(err, ps)
                     self.assertEqual(ps["status"], "created", ps)
+                    self.assertAlmostEqual(ps["battery_bank"]["pack_voltage_v"], 25.6, places=1)
+                    self.assertAlmostEqual(ps["battery_bank"]["nominal_energy_kwh"], 9.216, places=2)
 
                     # 4. Switch to PeakShaving on 3D+ML _DEMO_Residential.VC3 -> VC7 -> VC8
                     err, pk = _decode(await session.call_tool("pvsyst_create_grid_storage_system", {
@@ -527,12 +520,14 @@ End of PVObject pvModule
             async with stdio_client(self._mcp_params()) as (read, write):
                 async with ClientSession(read, write) as session:
                     init = await session.initialize()
-                    # Verify MCP guidance surface & exact 39-tool default budget
+                    # Verify MCP guidance surface & exact 24-tool default budget
                     self.assertTrue(init.instructions and "pvsyst_run_batch_sweep" in init.instructions)
                     self.assertIn("pvsyst_evaluate_economics", init.instructions)
                     self.assertIn("pvsyst_generate_report", init.instructions)
                     self.assertIn("pvsyst_run_feasibility_study", init.instructions)
-                    self.assertIn("pvsyst_compare_design_options", init.instructions)
+                    self.assertIn("pvsyst_simulate_design", init.instructions)
+                    self.assertIn("pvsyst_optimize_bess_sizing", init.instructions)
+                    self.assertNotIn("pvsyst_compare_design_options", init.instructions)
                     prompts = {item.name for item in (await session.list_prompts()).prompts}
                     self.assertEqual(len(prompts), 6)
                     resources = {str(item.uri) for item in (await session.list_resources()).resources}
@@ -549,7 +544,7 @@ End of PVObject pvModule
                         },
                     )
                     tools = {item.name for item in (await session.list_tools()).tools}
-                    self.assertEqual(len(tools), 28)
+                    self.assertEqual(len(tools), 24)
 
                     # 1. Read-only sizing recommendation (0 CLI execs)
                     err, sizing = _decode(await session.call_tool("pvsyst_suggest_sizing", {
@@ -670,7 +665,7 @@ End of PVObject pvModule
         async def run():
             self._stage_15min_weather_csv("Geneva_2023_15min.csv", year=2023)
             ClientSession, _StdioServerParameters, stdio_client = _mcp_client_types()
-            async with stdio_client(self._mcp_params()) as (read, write):
+            async with stdio_client(self._mcp_params(tool_groups="all")) as (read, write):
                 async with ClientSession(read, write) as session:
                     await session.initialize()
 
