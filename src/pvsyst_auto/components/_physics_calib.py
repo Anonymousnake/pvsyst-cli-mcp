@@ -4,39 +4,10 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from pvsyst_auto._accel import get_rust_core
+from pvsyst_auto._accel import require_rust_core
 from pvsyst_auto.validation import pos_finite as _pos_finite
 
-_Q_OVER_K = 11604.518121550082  # q / k_B in K/V
-_T_REF_K = 298.15  # 25 degC
-_VT_25C = 1.380649e-23 * 298.15 / 1.602176634e-19
 _EG_SI_EV = 1.12
-
-
-def _eval_iv_current(
-    v: float,
-    *,
-    i_ph: float,
-    i_0: float,
-    a_mod: float,
-    rs: float,
-    r_sh: float,
-) -> float:
-    """Solve implicit single-diode equation I = Iph - I0*(exp((V+I*Rs)/a)-1) - (V+I*Rs)/Rsh via Newton-Raphson."""
-    if v < 0.0:
-        return i_ph
-    i_val = max(0.0, i_ph - v / r_sh)
-    for _ in range(30):
-        arg = min((v + i_val * rs) / a_mod, 700.0)
-        exp_term = math.exp(arg)
-        f = i_ph - i_0 * (exp_term - 1.0) - (v + i_val * rs) / r_sh - i_val
-        df = -i_0 * (rs / a_mod) * exp_term - (rs / r_sh) - 1.0
-        step = f / df
-        i_next = i_val - step
-        if abs(i_next - i_val) <= 1e-10 * max(1.0, abs(i_val)):
-            return i_next
-        i_val = i_next
-    return i_val
 
 
 def simulate_single_diode_pmp(
@@ -57,54 +28,11 @@ def simulate_single_diode_pmp(
     eg_ev: float = _EG_SI_EV,
 ) -> tuple[float, float, float]:
     """Compute single-diode MPP ``(pmp_w, vmp_v, imp_a)`` at ``(g_wm2, temp_c)`` using PVsyst's Rp(G) & Gamma(T) model."""
-    rs_mod = get_rust_core()
-    if rs_mod is not None and hasattr(rs_mod, "simulate_single_diode_pmp_rs"):
-        return rs_mod.simulate_single_diode_pmp_rs(
-            float(g_wm2), float(temp_c), float(voc_stc), float(isc_stc), int(n_cells_s),
-            float(gamma_ref), float(mu_gamma), float(rs), float(r_sh_stc), float(rp_0),
-            float(rp_exp), float(i_0_ref), float(mu_isc_a_per_c), float(eg_ev),
-        )
-    t_k = temp_c + 273.15
-    dt = temp_c - 25.0
-    g_ratio = max(1e-4, g_wm2 / 1000.0)
-    gamma_t = max(0.5, gamma_ref + mu_gamma * dt)
-    a_mod_t = gamma_t * n_cells_s * (t_k / _Q_OVER_K)
-    exp_1 = math.exp(-rp_exp)
-    rp_base = (r_sh_stc - rp_0 * exp_1) / (1.0 - exp_1) if abs(1.0 - exp_1) > 1e-9 else r_sh_stc
-    r_sh_g = max(1e-3, rp_base + (rp_0 - rp_base) * math.exp(-rp_exp * g_ratio))
-    i_ph_ref = isc_stc * (1.0 + rs / r_sh_stc)
-    i_ph = g_ratio * max(1e-6, i_ph_ref + mu_isc_a_per_c * dt)
-
-    # PVsyst reverse saturation current temperature law (T/Tref)^3 * exp((q*Eg/(k*Gamma))*(1/Tref - 1/T))
-    exp_arg = max(-500.0, min(500.0, (_Q_OVER_K * eg_ev / gamma_t) * (1.0 / _T_REF_K - 1.0 / t_k)))
-    i_0_t = i_0_ref * ((t_k / _T_REF_K) ** 3) * math.exp(exp_arg)
-
-    # Find approximate Voc(G, T) upper bracket where I(V) <= 0
-    v_hi = voc_stc * (1.0 + 0.004 * max(0.0, -dt)) + 2.0
-    while v_hi > 0.5 and _eval_iv_current(v_hi, i_ph=i_ph, i_0=i_0_t, a_mod=a_mod_t, rs=rs, r_sh=r_sh_g) < 0.0:
-        if _eval_iv_current(0.5 * v_hi, i_ph=i_ph, i_0=i_0_t, a_mod=a_mod_t, rs=rs, r_sh=r_sh_g) < 0.0:
-            v_hi *= 0.5
-        else:
-            break
-    # Golden-section search for MPP in [0.0, v_hi]
-    phi = 0.6180339887498949
-    a, b = 0.0, max(1.0, v_hi)
-    c = b - phi * (b - a)
-    d = a + phi * (b - a)
-    fc = c * max(0.0, _eval_iv_current(c, i_ph=i_ph, i_0=i_0_t, a_mod=a_mod_t, rs=rs, r_sh=r_sh_g))
-    fd = d * max(0.0, _eval_iv_current(d, i_ph=i_ph, i_0=i_0_t, a_mod=a_mod_t, rs=rs, r_sh=r_sh_g))
-    for _ in range(42):
-        if fc < fd:
-            a, c, fc = c, d, fd
-            d = a + phi * (b - a)
-            fd = d * max(0.0, _eval_iv_current(d, i_ph=i_ph, i_0=i_0_t, a_mod=a_mod_t, rs=rs, r_sh=r_sh_g))
-        else:
-            b, d, fd = d, c, fc
-            c = b - phi * (b - a)
-            fc = c * max(0.0, _eval_iv_current(c, i_ph=i_ph, i_0=i_0_t, a_mod=a_mod_t, rs=rs, r_sh=r_sh_g))
-    v_mp = 0.5 * (a + b)
-    i_mp = max(0.0, _eval_iv_current(v_mp, i_ph=i_ph, i_0=i_0_t, a_mod=a_mod_t, rs=rs, r_sh=r_sh_g))
-    return v_mp * i_mp, v_mp, i_mp
+    return require_rust_core().simulate_single_diode_pmp_rs(
+        float(g_wm2), float(temp_c), float(voc_stc), float(isc_stc), int(n_cells_s),
+        float(gamma_ref), float(mu_gamma), float(rs), float(r_sh_stc), float(rp_0),
+        float(rp_exp), float(i_0_ref), float(mu_isc_a_per_c), float(eg_ev),
+    )
 
 
 def calibrate_low_light_200_rserie(
@@ -119,69 +47,20 @@ def calibrate_low_light_200_rserie(
     rp_0: float,
     rp_exp: float,
     mu_isc_a_per_c: float,
-    solve_rs_fn: Any,
-    vt_25c: float,
+    solve_rs_fn: Any = None,
+    vt_25c: float = 0.0,
 ) -> dict[str, Any] | None:
     """Solve ``(Gamma, RSerie, I0Ref)`` matching STC ``(Voc, Isc, Vmp, Imp)`` and IEC 61853 200 W/m2 relative efficiency."""
+    del solve_rs_fn, vt_25c
     if not math.isfinite(target_rel_eff_200_pct) or not -15.0 <= target_rel_eff_200_pct <= 5.0:
         raise ValueError("low_light_200_rel_eff_pct must be in [-15.0, +5.0] % (e.g. -2.5 for -2.5% relative efficiency)")
-    rs_mod = get_rust_core()
-    if rs_mod is not None and hasattr(rs_mod, "calibrate_low_light_200_rs"):
-        gamma, rs_val, i_0, rel_eff_sim, err = rs_mod.calibrate_low_light_200_rs(
-            float(target_rel_eff_200_pct), float(voc), float(isc), float(vmp), float(imp),
-            int(n_cells_s), float(r_sh), float(rp_0), float(rp_exp), float(mu_isc_a_per_c),
-        )
-        return {
-            "Gamma": round(gamma, 4),
-            "RSerie": round(rs_val, 4),
-            "I0Ref_A": i_0,
-            "low_light_200_rel_eff_sim_pct": round(rel_eff_sim, 3),
-            "low_light_200_residual_pct": round(err, 4),
-        }
-    vt_mod = n_cells_s * vt_25c
-    p_stc_ref = vmp * imp
-
-    def _eval_gamma(g: float) -> tuple[float, float, float, float] | None:
-        a_mod = g * vt_mod
-        solved = solve_rs_fn(voc=voc, isc=isc, vmp=vmp, imp=imp, r_sh=r_sh, a_mod=a_mod)
-        if solved is None or solved[0] <= 0.005:
-            return None
-        rs, _, i_0 = solved
-        p200, _, _ = simulate_single_diode_pmp(
-            g_wm2=200.0, temp_c=25.0, voc_stc=voc, isc_stc=isc, n_cells_s=n_cells_s,
-            gamma_ref=g, mu_gamma=-0.0004, rs=rs, r_sh_stc=r_sh, rp_0=rp_0, rp_exp=rp_exp,
-            i_0_ref=i_0, mu_isc_a_per_c=mu_isc_a_per_c,
-        )
-        rel_eff = ((p200 / (0.2 * p_stc_ref)) - 1.0) * 100.0
-        return abs(rel_eff - target_rel_eff_200_pct), rel_eff, rs, i_0
-
-    best = None
-    for idx in range(101):
-        g = 0.85 + 0.005 * idx
-        cand = _eval_gamma(g)
-        if cand is not None and (best is None or cand[0] < best[0]):
-            best = (cand[0], cand[1], g, cand[2], cand[3])
-    if best is None:
-        raise ValueError(
-            f"Requested low_light_200_rel_eff_pct={target_rel_eff_200_pct:.2f}% has no valid single-diode solution "
-            "(RSerie > 0.005 Ohm) for this STC curve"
-        )
-    # Fine local refinement around best Gamma
-    lo_g, hi_g = max(0.82, best[2] - 0.006), min(1.40, best[2] + 0.006)
-    for k in range(25):
-        g = lo_g + (hi_g - lo_g) * (k / 24.0)
-        cand = _eval_gamma(g)
-        if cand is not None and cand[0] < best[0]:
-            best = (cand[0], cand[1], g, cand[2], cand[3])
-    err, rel_eff_sim, gamma, rs, i_0 = best
-    if err > 0.5:
-        raise ValueError(
-            f"Requested low_light_200_rel_eff_pct={target_rel_eff_200_pct:.2f}% is unreachable for this STC curve "
-            f"(closest achievable: {rel_eff_sim:.2f}%, residual {err:.2f} pp > 0.50 pp tolerance)"
-        )
+    gamma, rs_val, i_0, rel_eff_sim, err = require_rust_core().calibrate_low_light_200_rs(
+        float(target_rel_eff_200_pct), float(voc), float(isc), float(vmp), float(imp),
+        int(n_cells_s), float(r_sh), float(rp_0), float(rp_exp), float(mu_isc_a_per_c),
+    )
     return {
         "Gamma": round(gamma, 4),
-        "RSerie": round(rs, 4),
+        "RSerie": round(rs_val, 4),
         "I0Ref_A": i_0,
         "low_light_200_rel_eff_sim_pct": round(rel_eff_sim, 3),
         "low_light_200_residual_pct": round(err, 4),
@@ -203,48 +82,12 @@ def calibrate_mu_gamma_for_pmp(
     mu_isc_a_per_c: float,
 ) -> tuple[float, float]:
     """Bisect PVsyst ``muGamma`` in ``[-0.004, +0.004]`` so simulated 25->50 degC dPmp/dT matches ``muPmpReq``."""
-    rs_mod = get_rust_core()
-    if rs_mod is not None and hasattr(rs_mod, "calibrate_mu_gamma_rs"):
-        mg_val, sim_pmp = rs_mod.calibrate_mu_gamma_rs(
-            float(target_mu_pmp_pct_per_c), float(voc), float(isc), int(n_cells_s),
-            float(gamma_ref), float(rs), float(r_sh), float(rp_0), float(rp_exp),
-            float(i_0_ref), float(mu_isc_a_per_c),
-        )
-        return round(mg_val, 5), round(sim_pmp, 4)
-    p25, _, _ = simulate_single_diode_pmp(
-        g_wm2=1000.0, temp_c=25.0, voc_stc=voc, isc_stc=isc, n_cells_s=n_cells_s,
-        gamma_ref=gamma_ref, mu_gamma=0.0, rs=rs, r_sh_stc=r_sh, rp_0=rp_0, rp_exp=rp_exp,
-        i_0_ref=i_0_ref, mu_isc_a_per_c=mu_isc_a_per_c,
+    mg_val, sim_pmp = require_rust_core().calibrate_mu_gamma_rs(
+        float(target_mu_pmp_pct_per_c), float(voc), float(isc), int(n_cells_s),
+        float(gamma_ref), float(rs), float(r_sh), float(rp_0), float(rp_exp),
+        float(i_0_ref), float(mu_isc_a_per_c),
     )
-    if p25 <= 0.0:
-        return -0.0004, target_mu_pmp_pct_per_c
-
-    def _sim_mu_pmp(mg: float) -> float:
-        p50, _, _ = simulate_single_diode_pmp(
-            g_wm2=1000.0, temp_c=50.0, voc_stc=voc, isc_stc=isc, n_cells_s=n_cells_s,
-            gamma_ref=gamma_ref, mu_gamma=mg, rs=rs, r_sh_stc=r_sh, rp_0=rp_0, rp_exp=rp_exp,
-            i_0_ref=i_0_ref, mu_isc_a_per_c=mu_isc_a_per_c,
-        )
-        return ((p50 - p25) / (25.0 * p25)) * 100.0
-
-    lo, hi = -0.004, 0.004
-    f_lo = _sim_mu_pmp(lo) - target_mu_pmp_pct_per_c
-    f_hi = _sim_mu_pmp(hi) - target_mu_pmp_pct_per_c
-    if (f_lo > 0.0 and f_hi > 0.0) or (f_lo < 0.0 and f_hi < 0.0):
-        chosen = lo if abs(f_lo) <= abs(f_hi) else hi
-        return round(chosen, 5), round(_sim_mu_pmp(chosen), 4)
-
-    for _ in range(32):
-        mid = 0.5 * (lo + hi)
-        f_mid = _sim_mu_pmp(mid) - target_mu_pmp_pct_per_c
-        if abs(f_mid) <= 1e-5 or abs(hi - lo) <= 1e-6:
-            return round(mid, 5), round(target_mu_pmp_pct_per_c + f_mid, 4)
-        if (f_lo > 0.0 and f_mid > 0.0) or (f_lo < 0.0 and f_mid < 0.0):
-            lo, f_lo = mid, f_mid
-        else:
-            hi = mid
-    mid = 0.5 * (lo + hi)
-    return round(mid, 5), round(_sim_mu_pmp(mid), 4)
+    return round(mg_val, 5), round(sim_pmp, 4)
 
 
 def emit_user_iam_profile(points: list[tuple[float, float]] | list[list[float]]) -> list[str]:
@@ -450,33 +293,6 @@ def _parse_iec61853_matrix(raw_matrix: Any) -> list[tuple[float, float, float, f
     return parsed
 
 
-def _solve_4x4_py(a: list[list[float]], b: list[float]) -> list[float] | None:
-    mat = [row[:] for row in a]
-    rhs = b[:]
-    for col in range(4):
-        piv_row = max(range(col, 4), key=lambda r: abs(mat[r][col]))
-        if abs(mat[piv_row][col]) < 1e-18 or not math.isfinite(mat[piv_row][col]):
-            return None
-        if piv_row != col:
-            mat[col], mat[piv_row] = mat[piv_row], mat[col]
-            rhs[col], rhs[piv_row] = rhs[piv_row], rhs[col]
-        piv = mat[col][col]
-        for row in range(col + 1, 4):
-            f = mat[row][col] / piv
-            mat[row][col] = 0.0
-            for k in range(col + 1, 4):
-                mat[row][k] -= f * mat[col][k]
-            rhs[row] -= f * rhs[col]
-    x = [0.0] * 4
-    for i in range(3, -1, -1):
-        s = rhs[i] - sum(mat[i][k] * x[k] for k in range(i + 1, 4))
-        v = s / mat[i][i]
-        if not math.isfinite(v):
-            return None
-        x[i] = v
-    return x
-
-
 def fit_single_diode_iec61853_lm(
     *,
     voc_stc: float,
@@ -520,176 +336,22 @@ def fit_single_diode_iec61853_lm(
     if type(max_iter) is not int or not 1 <= max_iter <= 500:
         raise ValueError("max_iter must be an integer in 1..500")
     pts = _parse_iec61853_matrix(iec61853_matrix)
-    rs_mod = get_rust_core()
-    if rs_mod is not None and hasattr(rs_mod, "fit_single_diode_iec61853_lm_rs"):
-        params, metrics, iters, conv, per_pt = rs_mod.fit_single_diode_iec61853_lm_rs(
-            float(voc_stc), float(isc_stc), float(vmp_stc), float(imp_stc), int(n_cells_s),
-            float(mu_isc_a_per_c), pts,
-            None if mu_pmp_pct_per_c is None else float(mu_pmp_pct_per_c),
-            float(r_sh_init), float(gamma_init), float(rs_init), float(mu_gamma_init),
-            float(rp_exp), float(eg_ev), int(max_iter), float(tol),
-        )
-        rs_v, r_sh_v, rp_0_v, rp_exp_v, gamma_v, mg_v, i_0_v = params
-        rmse_pct, max_abs_pct, stc_err_pct = metrics
-        return {
-            "RSerie": round(rs_v, 4), "RShunt": round(r_sh_v, 2), "Rp_0": round(rp_0_v, 1),
-            "Rp_Exp": round(rp_exp_v, 2), "Gamma": round(gamma_v, 4), "muGamma": round(mg_v, 5),
-            "I0Ref_A": i_0_v, "rmse_pct": round(rmse_pct, 4), "max_abs_err_pct": round(max_abs_pct, 4),
-            "stc_pmp_err_pct": round(stc_err_pct, 4), "iterations": int(iters), "converged": bool(conv),
-            "points_fitted": len(pts), "per_point_errors_pct": [round(e, 4) for e in per_pt],
-            "backend": "rust_lm",
-        }
-
-    # Pure-Python damped Levenberg-Marquardt fallback matching physics_lm.rs
-    p_stc = vmp_stc * imp_stc
-    rsh_lo = max(50.0, voc_stc / (0.85 * isc_stc))
-    lb = [0.005, rsh_lo, 0.80, -0.004]
-    ub = [max(0.05, 0.90 * (voc_stc - vmp_stc) / imp_stc, 0.0051), max(10000.0, rsh_lo * 2.0), 1.50, 0.004]
-    step_h = [1e-5, 1e-2, 1e-5, 1e-6]
-    temps = [pt[1] for pt in pts]
-    use_mu_anchor = mu_pmp_pct_per_c is not None and (max(temps) - min(temps)) < 5.0
-
-    def _i0_ref(g_ref: float, r_sh_v: float) -> float | None:
-        a_mod = g_ref * n_cells_s * _VT_25C
-        exp_voc = math.exp(min(voc_stc / a_mod, 700.0))
-        if exp_voc <= 1.0 + 1e-12 or isc_stc <= voc_stc / r_sh_v:
-            return None
-        val = (isc_stc - voc_stc / r_sh_v) / (exp_voc - 1.0)
-        return val if (val > 0.0 and math.isfinite(val)) else None
-
-    def _eval(x: list[float]) -> tuple[list[float], float] | None:
-        rs_v, r_sh_v, g_v, mg_v = x
-        rp0_v = r_sh_v * 4.0
-        i0 = _i0_ref(g_v, r_sh_v)
-        if i0 is None:
-            return None
-        p_s, v_s, i_s = simulate_single_diode_pmp(
-            g_wm2=1000.0, temp_c=25.0, voc_stc=voc_stc, isc_stc=isc_stc, n_cells_s=n_cells_s,
-            gamma_ref=g_v, mu_gamma=mg_v, rs=rs_v, r_sh_stc=r_sh_v, rp_0=rp0_v, rp_exp=rp_exp,
-            i_0_ref=i0, mu_isc_a_per_c=mu_isc_a_per_c, eg_ev=eg_ev,
-        )
-        res = [3.0 * (p_s - p_stc) / p_stc, 3.0 * (v_s - vmp_stc) / vmp_stc, 3.0 * (i_s - imp_stc) / imp_stc]
-        for g_m, t_m, p_m, v_m, i_m in pts:
-            pm, vm, im = simulate_single_diode_pmp(
-                g_wm2=g_m, temp_c=t_m, voc_stc=voc_stc, isc_stc=isc_stc, n_cells_s=n_cells_s,
-                gamma_ref=g_v, mu_gamma=mg_v, rs=rs_v, r_sh_stc=r_sh_v, rp_0=rp0_v, rp_exp=rp_exp,
-                i_0_ref=i0, mu_isc_a_per_c=mu_isc_a_per_c, eg_ev=eg_ev,
-            )
-            res.append((pm - p_m) / max(p_m, 1e-6))
-            if v_m is not None:
-                res.append(0.5 * (vm - v_m) / max(v_m, 1e-6))
-            if i_m is not None:
-                res.append(0.5 * (im - i_m) / max(i_m, 1e-6))
-        if use_mu_anchor and mu_pmp_pct_per_c is not None:
-            p50, _, _ = simulate_single_diode_pmp(
-                g_wm2=1000.0, temp_c=50.0, voc_stc=voc_stc, isc_stc=isc_stc, n_cells_s=n_cells_s,
-                gamma_ref=g_v, mu_gamma=mg_v, rs=rs_v, r_sh_stc=r_sh_v, rp_0=rp0_v, rp_exp=rp_exp,
-                i_0_ref=i0, mu_isc_a_per_c=mu_isc_a_per_c, eg_ev=eg_ev,
-            )
-            sim_mu = ((p50 - p_s) / (25.0 * max(p_s, 1e-6))) * 100.0
-            res.append((sim_mu - mu_pmp_pct_per_c) / max(abs(mu_pmp_pct_per_c), 0.1))
-        cost = sum(r * r for r in res)
-        return (res, cost) if math.isfinite(cost) else None
-
-    def _clamp(x: list[float]) -> list[float]:
-        return [max(lb[k], min(ub[k], x[k])) for k in range(4)]
-
-    starts = [
-        _clamp([rs_init, r_sh_init, gamma_init, mu_gamma_init]),
-        _clamp([rs_init * 0.85, min(r_sh_init * 1.4, ub[1]), max(gamma_init - 0.05, lb[2]), mu_gamma_init]),
-        _clamp([rs_init * 1.15, max(r_sh_init * 0.65, lb[1]), min(gamma_init + 0.05, ub[2]), mu_gamma_init]),
-    ]
-    best: tuple[list[float], float, int, bool] | None = None
-    for x0 in starts:
-        x = x0[:]
-        ev0 = _eval(x)
-        if ev0 is None:
-            continue
-        r_cur, cost = ev0
-        lam, conv, iters_done = 1e-3, False, 0
-        for it in range(max_iter):
-            iters_done = it + 1
-            m = len(r_cur)
-            jac = [[0.0] * m for _ in range(4)]
-            ok_j = True
-            for col in range(4):
-                xp_v = min(x[col] + step_h[col], ub[col])
-                xm_v = max(x[col] - step_h[col], lb[col])
-                den = xp_v - xm_v
-                if den <= 1e-15:
-                    continue
-                xp, xm = x[:], x[:]
-                xp[col], xm[col] = xp_v, xm_v
-                ep, em = _eval(xp), _eval(xm)
-                if ep is None or em is None:
-                    ok_j = False
-                    break
-                jac[col] = [(ep[0][r] - em[0][r]) / den for r in range(m)]
-            if not ok_j:
-                break
-            jtj = [[sum(jac[i][r] * jac[j][r] for r in range(m)) for j in range(4)] for i in range(4)]
-            jtr = [-sum(jac[i][r] * r_cur[r] for r in range(m)) for i in range(4)]
-            if max(abs(v) for v in jtr) < tol:
-                conv = True
-                break
-            accepted = False
-            for _ in range(12):
-                amat = [[jtj[i][j] + (lam * max(jtj[i][i], 1e-6) if i == j else 0.0) for j in range(4)] for i in range(4)]
-                dx = _solve_4x4_py(amat, jtr)
-                if dx is None:
-                    lam = min(lam * 10.0, 1e12)
-                    continue
-                x_new = _clamp([x[k] + dx[k] for k in range(4)])
-                step_norm = max(abs(x_new[k] - x[k]) / max(step_h[k], 1e-9) for k in range(4))
-                ev_try = _eval(x_new)
-                if ev_try is not None and ev_try[1] < cost:
-                    rel_imp = (cost - ev_try[1]) / max(cost, 1e-12)
-                    x, (r_cur, cost) = x_new, ev_try
-                    lam = max(lam * 0.33, 1e-9)
-                    accepted = True
-                    if rel_imp < tol or step_norm < 1e-4:
-                        conv = True
-                    break
-                lam = min(lam * 3.0, 1e12)
-            if conv or not accepted:
-                if not accepted and cost < 1e-6:
-                    conv = True
-                break
-        if best is None or cost < best[1]:
-            best = (x, cost, iters_done, conv)
-    if best is None:
-        raise ValueError("IEC 61853 Levenberg-Marquardt solver failed to find a valid physical solution")
-    x_best, _, iters_b, conv_b = best
-    rs_v = round(x_best[0], 4)
-    r_sh_v = round(x_best[1], 2)
-    rp0_v = round(r_sh_v * 4.0, 1)
-    rp_exp_r = round(rp_exp, 2)
-    g_v = round(x_best[2], 4)
-    mg_v = round(x_best[3], 5)
-    i0_b = _i0_ref(g_v, r_sh_v)
-    if i0_b is None:
-        raise ValueError("Invalid I0Ref at fitted parameters")
-    p_stc_s, _, _ = simulate_single_diode_pmp(
-        g_wm2=1000.0, temp_c=25.0, voc_stc=voc_stc, isc_stc=isc_stc, n_cells_s=n_cells_s,
-        gamma_ref=g_v, mu_gamma=mg_v, rs=rs_v, r_sh_stc=r_sh_v, rp_0=rp0_v, rp_exp=rp_exp_r,
-        i_0_ref=i0_b, mu_isc_a_per_c=mu_isc_a_per_c, eg_ev=eg_ev,
+    params, metrics, iters, conv, per_pt = require_rust_core().fit_single_diode_iec61853_lm_rs(
+        float(voc_stc), float(isc_stc), float(vmp_stc), float(imp_stc), int(n_cells_s),
+        float(mu_isc_a_per_c), pts,
+        None if mu_pmp_pct_per_c is None else float(mu_pmp_pct_per_c),
+        float(r_sh_init), float(gamma_init), float(rs_init), float(mu_gamma_init),
+        float(rp_exp), float(eg_ev), int(max_iter), float(tol),
     )
-    per_pt_err: list[float] = []
-    for g_m, t_m, p_m, _, _ in pts:
-        pm, _, _ = simulate_single_diode_pmp(
-            g_wm2=g_m, temp_c=t_m, voc_stc=voc_stc, isc_stc=isc_stc, n_cells_s=n_cells_s,
-            gamma_ref=g_v, mu_gamma=mg_v, rs=rs_v, r_sh_stc=r_sh_v, rp_0=rp0_v, rp_exp=rp_exp_r,
-            i_0_ref=i0_b, mu_isc_a_per_c=mu_isc_a_per_c, eg_ev=eg_ev,
-        )
-        per_pt_err.append(((pm - p_m) / p_m) * 100.0)
-    rmse = math.sqrt(sum(e * e for e in per_pt_err) / max(len(per_pt_err), 1))
+    rs_v, r_sh_v, rp_0_v, rp_exp_v, gamma_v, mg_v, i_0_v = params
+    rmse_pct, max_abs_pct, stc_err_pct = metrics
     return {
-        "RSerie": rs_v, "RShunt": r_sh_v, "Rp_0": rp0_v,
-        "Rp_Exp": rp_exp_r, "Gamma": g_v, "muGamma": mg_v,
-        "I0Ref_A": i0_b, "rmse_pct": round(rmse, 4), "max_abs_err_pct": round(max(abs(e) for e in per_pt_err), 4),
-        "stc_pmp_err_pct": round(((p_stc_s - p_stc) / p_stc) * 100.0, 4), "iterations": iters_b,
-        "converged": conv_b, "points_fitted": len(pts), "per_point_errors_pct": [round(e, 4) for e in per_pt_err],
-        "backend": "python_lm",
+        "RSerie": round(rs_v, 4), "RShunt": round(r_sh_v, 2), "Rp_0": round(rp_0_v, 1),
+        "Rp_Exp": round(rp_exp_v, 2), "Gamma": round(gamma_v, 4), "muGamma": round(mg_v, 5),
+        "I0Ref_A": i_0_v, "rmse_pct": round(rmse_pct, 4), "max_abs_err_pct": round(max_abs_pct, 4),
+        "stc_pmp_err_pct": round(stc_err_pct, 4), "iterations": int(iters), "converged": bool(conv),
+        "points_fitted": len(pts), "per_point_errors_pct": [round(e, 4) for e in per_pt],
+        "backend": "rust_lm",
     }
 
 

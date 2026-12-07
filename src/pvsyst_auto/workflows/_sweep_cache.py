@@ -171,7 +171,7 @@ def _numeric_feature_matrix(scenarios: list[dict[str, Any]]) -> tuple[list[str],
 
 
 def select_surrogate_anchor_indices(scenarios: list[dict[str, Any]], *, n_anchors: int) -> list[int]:
-    """Select well-spread space-filling anchor scenario indices via deterministic farthest-point sampling."""
+    """Select well-spread space-filling anchor scenario indices via Rust deterministic farthest-point sampling."""
     n = len(scenarios)
     if n_anchors >= n:
         return list(range(n))
@@ -180,56 +180,9 @@ def select_surrogate_anchor_indices(scenarios: list[dict[str, Any]], *, n_anchor
         step = max(1, n // max(1, n_anchors))
         return sorted(set([0, n - 1, *range(0, n, step)]))[:n_anchors]
 
-    from pvsyst_auto._accel import get_rust_core
-    rs = get_rust_core()
-    if rs is not None and hasattr(rs, "select_maximin_anchors_rs"):
-        return [int(i) for i in rs.select_maximin_anchors_rs(mat, int(n_anchors))]
-
-    # Start with point closest to centroid (center anchor) + farthest corner
-    dim = len(mat[0])
-    centroid = [sum(r[d] for r in mat) / n for d in range(dim)]
-    first, best_c_d2 = 0, math.inf
-    for i in range(n):
-        d2 = sum((mat[i][d] - centroid[d]) ** 2 for d in range(dim))
-        if d2 < best_c_d2 - 1e-12:
-            best_c_d2, first = d2, i
-    chosen = [first]
-    chosen_set = {first}
-    min_d2 = [math.inf] * n
-    while len(chosen) < n_anchors:
-        last = chosen[-1]
-        best_i, best_d = 0, -1.0
-        for i in range(n):
-            if i in chosen_set:
-                continue
-            d2 = sum((mat[i][d] - mat[last][d]) ** 2 for d in range(dim))
-            if d2 < min_d2[i]:
-                min_d2[i] = d2
-            if min_d2[i] > best_d + 1e-12:
-                best_d, best_i = min_d2[i], i
-        chosen.append(best_i)
-        chosen_set.add(best_i)
-    return sorted(chosen)
-
-
-def _solve_linear_system(a: list[list[float]], b: list[float]) -> list[float]:
-    """Gaussian elimination with partial pivoting for small dense systems."""
-    n = len(b)
-    m = [row[:] + [b[i]] for i, row in enumerate(a)]
-    for col in range(n):
-        piv = max(range(col, n), key=lambda r: abs(m[r][col]))
-        if abs(m[piv][col]) < 1e-12:
-            continue
-        m[col], m[piv] = m[piv], m[col]
-        diag = m[col][col]
-        for j in range(col, n + 1):
-            m[col][j] /= diag
-        for r in range(n):
-            if r != col and abs(m[r][col]) > 1e-15:
-                fac = m[r][col]
-                for j in range(col, n + 1):
-                    m[r][j] -= fac * m[col][j]
-    return [m[i][n] for i in range(n)]
+    from pvsyst_auto._accel import require_rust_core
+    rs = require_rust_core()
+    return [int(i) for i in rs.select_maximin_anchors_rs(mat, int(n_anchors))]
 
 
 def fit_and_rank_surrogate(
@@ -240,43 +193,23 @@ def fit_and_rank_surrogate(
     length_scale: float = 0.65,
     ridge: float = 1e-3,
 ) -> list[dict[str, Any]]:
-    """Fit a Gaussian RBF + linear-mean ridge surrogate on observed anchors and rank all scenarios."""
+    """Fit a Gaussian RBF + linear-mean ridge surrogate on observed anchors via Rust and rank all scenarios."""
     if not observed_values:
         raise ValueError("fit_and_rank_surrogate requires at least one observed anchor")
     _, mat = _numeric_feature_matrix(scenarios)
     obs_idx = sorted(observed_values)
     y_obs = [float(observed_values[i]) for i in obs_idx]
-    from pvsyst_auto._accel import get_rust_core
-    rs = get_rust_core()
-    if rs is not None and hasattr(rs, "fit_rbf_and_rank_rs") and mat and mat[0]:
+    if mat and mat[0]:
+        from pvsyst_auto._accel import require_rust_core
+        rs = require_rust_core()
         raw_r = rs.fit_rbf_and_rank_rs(mat, obs_idx, y_obs, bool(descending), float(length_scale), float(ridge))
         return [{"scenario_index": int(i), "predicted_score": float(s), "observed": bool(o)} for i, s, o in raw_r]
+
     mean_y = sum(y_obs) / len(y_obs)
-    k = len(obs_idx)
-    if k == 1 or not mat or not mat[0]:
-        preds = [observed_values.get(i, mean_y) for i in range(len(scenarios))]
-    else:
-        inv_2l2 = 1.0 / (2.0 * length_scale * length_scale)
-
-        def kernel(u: list[float], v: list[float]) -> float:
-            d2 = sum((a - b) ** 2 for a, b in zip(u, v))
-            return math.exp(-d2 * inv_2l2)
-
-        gram = [[kernel(mat[obs_idx[i]], mat[obs_idx[j]]) + (ridge if i == j else 0.0) for j in range(k)] for i in range(k)]
-        rhs = [y - mean_y for y in y_obs]
-        weights = _solve_linear_system(gram, rhs)
-        preds = []
-        for idx in range(len(scenarios)):
-            if idx in observed_values:
-                preds.append(float(observed_values[idx]))
-            else:
-                val = mean_y + sum(weights[j] * kernel(mat[idx], mat[obs_idx[j]]) for j in range(k))
-                preds.append(val)
-
     ranked = [
         {
             "scenario_index": i,
-            "predicted_score": round(preds[i], 6),
+            "predicted_score": round(float(observed_values.get(i, mean_y)), 6),
             "observed": i in observed_values,
         }
         for i in range(len(scenarios))

@@ -49,11 +49,6 @@ jobs:
         env:
           PVSYST_TEST_INSTALLED: '1'
         run: python scripts/run_tests.py --suite unit --exclude-ci-checks --workers auto --timings 10
-      - name: Verify pure-Python fallback path (PVSYST_DISABLE_RUST=1)
-        env:
-          PVSYST_TEST_INSTALLED: '1'
-          PVSYST_DISABLE_RUST: '1'
-        run: python -m unittest tests.unit.core.test_rust_parity tests.unit.core.test_results tests.unit.workflows.test_bess_two_cycle tests.unit.workflows.test_economics
       - uses: actions/upload-artifact@v7
         if: always()
         with:

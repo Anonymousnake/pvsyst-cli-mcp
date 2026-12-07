@@ -8,7 +8,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from pvsyst_auto._accel import get_rust_core, rust_accelerator_info
+from pvsyst_auto import _accel
+from pvsyst_auto._accel import get_rust_core, require_rust_core, rust_accelerator_info
 from pvsyst_auto.engineering.economics import _validate_tariff, evaluate_economics
 from pvsyst_auto.native import _csv_cache
 from pvsyst_auto.native.cli import get_cached_result_table, iter_result_csv
@@ -81,16 +82,43 @@ def _sample_financial() -> dict:
 
 
 class RustParityTests(unittest.TestCase):
-    def test_disable_env_forces_python_fallback(self) -> None:
+    def test_rust_core_required_ignores_disable_env_and_errors_when_missing(self) -> None:
         with patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
-            self.assertIsNone(get_rust_core())
+            self.assertIsNotNone(get_rust_core())
+            self.assertIs(require_rust_core(), get_rust_core())
             info = rust_accelerator_info()
-            self.assertFalse(info["enabled"])
-            self.assertTrue(info["disabled_by_env"])
+            self.assertTrue(info["enabled"])
+            self.assertTrue(info["required"])
+            self.assertNotIn("disabled_by_env", info)
+        orig_mod = _accel._RUST_CORE
+        orig_import = __import__
+
+        def _blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "pvsyst_auto" and fromlist and "_core_rs" in fromlist:
+                raise ImportError("missing _core_rs")
+            if name == "pvsyst_auto._core_rs":
+                raise ImportError("missing _core_rs")
+            return orig_import(name, globals, locals, fromlist, level)
+
+        try:
+            _accel._RUST_CORE = None
+            with patch("builtins.__import__", side_effect=_blocked_import), patch.object(_accel, "_load_installed_core_rs", return_value=(None, None)):
+                with self.assertRaisesRegex(RuntimeError, "pvsyst-cli-mcp"):
+                    require_rust_core()
+            # Incompatible older wheel version is rejected with an actionable RuntimeError.
+            _accel._RUST_CORE = None
+            with patch("builtins.__import__", side_effect=_blocked_import), patch.object(_accel, "_load_installed_core_rs", return_value=(None, "0.38.0")):
+                with self.assertRaisesRegex(RuntimeError, _accel.EXPECTED_RUST_CORE_VERSION):
+                    require_rust_core()
+            # When checkout src/ shadows a matching installed wheel, _load_installed_core_rs recovers the extension.
+            _accel._RUST_CORE = None
+            with patch("builtins.__import__", side_effect=_blocked_import), patch.object(_accel, "_load_installed_core_rs", return_value=(orig_mod, None)) as load_mock:
+                self.assertIs(require_rust_core(), orig_mod)
+                load_mock.assert_called_once()
+        finally:
+            _accel._RUST_CORE = orig_mod
 
     def test_csv_columnar_parser_parity_and_edge_cases(self) -> None:
-        if get_rust_core() is None:
-            self.skipTest("Rust _core_rs extension not compiled in this environment")
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "parity.csv"
             _write_synthetic_csv(p, days=15, step_minutes=15, with_nans=True)
@@ -98,10 +126,12 @@ class RustParityTests(unittest.TestCase):
             _csv_cache.clear_csv_cache()
             rs_tbl = get_cached_result_table(p, strict=True)
             self.assertIsNotNone(rs_tbl)
-
-            _csv_cache.clear_csv_cache()
-            with patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
-                py_tbl = get_cached_result_table(p, strict=True)
+            py_tbl = _csv_cache._parse_text_to_columnar(
+                _csv_cache.decode_csv_bytes(p.read_bytes()),
+                strict=True,
+                strict_numeric=True,
+                max_cells=_csv_cache._MAX_ENTRY_CELLS,
+            )
             self.assertIsNotNone(py_tbl)
 
             self.assertEqual(rs_tbl.headers, py_tbl.headers)
@@ -116,7 +146,7 @@ class RustParityTests(unittest.TestCase):
                     else:
                         self.assertAlmostEqual(a, b, delta=1e-12)
 
-            # Irregular timestamps + CP1252 unit byte + \x1c/\x1f whitespace parity
+            # Irregular timestamps + CP1252 unit byte + \x1c/\x1f whitespace
             irreg = Path(tmp) / "irreg.csv"
             irreg.write_bytes(
                 b"date;GlobInc;E_Grid\r\n;W/m\xb2;kW\r\n"
@@ -125,27 +155,18 @@ class RustParityTests(unittest.TestCase):
             )
             _csv_cache.clear_csv_cache()
             rs_rows = list(iter_result_csv(irreg, strict=True, strict_numeric=False))
-            _csv_cache.clear_csv_cache()
-            with patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
-                py_rows = list(iter_result_csv(irreg, strict=True, strict_numeric=False))
-            self.assertEqual(len(rs_rows), len(py_rows))
-            for (h1, r1), (h2, r2) in zip(rs_rows, py_rows):
-                self.assertEqual(h1, h2)
-                self.assertEqual(r1[0], r2[0])
-                for a, b in zip(r1[1:], r2[1:]):
-                    if math.isnan(b):
-                        self.assertTrue(math.isnan(a))
-                    else:
-                        self.assertAlmostEqual(a, b, delta=1e-12)
+            self.assertEqual(len(rs_rows), 2)
+            self.assertAlmostEqual(rs_rows[0][1][1], 12.5, delta=1e-12)
+            self.assertAlmostEqual(rs_rows[0][1][2], 1.25, delta=1e-12)
+            self.assertAlmostEqual(rs_rows[1][1][1], 25.0, delta=1e-12)
+            self.assertTrue(math.isnan(rs_rows[1][1][2]))
 
-            # Strict numeric error parity
+            # Strict numeric error
             _csv_cache.clear_csv_cache()
             with self.assertRaisesRegex(ValueError, "Non-numeric value"):
                 list(iter_result_csv(irreg, strict=True, strict_numeric=True))
 
     def test_bess_dispatch_and_sweep_numerical_parity(self) -> None:
-        if get_rust_core() is None:
-            self.skipTest("Rust _core_rs extension not compiled in this environment")
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "annual.csv"
             _write_synthetic_csv(p, days=365, step_minutes=60)
@@ -158,31 +179,22 @@ class RustParityTests(unittest.TestCase):
 
             series = _load_baseline_series(p, tariff=tar_cfg, load_profile=None)
 
-            # 1) Direct single-candidate dispatch parity across all 4 strategies
+            # 1) Direct single-candidate dispatch across all 4 strategies
             rs_tps = simulate_tou_peak_shaving(
                 series=series, bess_kwh=400.0, pcs_kw=200.0, tariff=tar_cfg, bess_params=bp, windows=windows,
             )
-            with patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
-                py_tps = simulate_tou_peak_shaving(
-                    series=series, bess_kwh=400.0, pcs_kw=200.0, tariff=tar_cfg, bess_params=bp, windows=windows,
-                )
-            for k in py_tps:
-                self.assertAlmostEqual(rs_tps[k], py_tps[k], delta=1e-9, msg=f"tou_peak_shaving mismatch on {k}")
+            self.assertGreater(rs_tps["battery_discharge_kwh"], 0.0)
+            self.assertGreaterEqual(rs_tps["year1_demand_savings"], 0.0)
 
             for strat in ("self_consumption", "peak_shaving", "tou_arbitrage"):
                 rs_c = _simulate_candidate_fast(
                     series=series, bess_kwh=400.0, pcs_kw=200.0, strategy=strat,
                     tariff=tar_cfg, bess_params=bp, charge_hours=ch_h, discharge_hours=dis_h,
                 )
-                with patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
-                    py_c = _simulate_candidate_fast(
-                        series=series, bess_kwh=400.0, pcs_kw=200.0, strategy=strat,
-                        tariff=tar_cfg, bess_params=bp, charge_hours=ch_h, discharge_hours=dis_h,
-                    )
-                for k in py_c:
-                    self.assertAlmostEqual(rs_c[k], py_c[k], delta=1e-9, msg=f"{strat} mismatch on {k}")
+                self.assertGreaterEqual(rs_c["battery_discharge_kwh"], 0.0)
+                self.assertTrue(math.isfinite(rs_c["year1_gross_benefit"]))
 
-            # 2) Full rayon-parallel optimize_bess_sizing sweep parity vs sequential Python
+            # 2) Full rayon-parallel optimize_bess_sizing sweep
             kwargs = dict(
                 baseline_csv=p,
                 installed_dc_kw=400.0,
@@ -194,39 +206,22 @@ class RustParityTests(unittest.TestCase):
                 bess_params={"allow_grid_charging": True, "max_daily_cycles": 2.0},
             )
             rs_opt = optimize_bess_sizing(**kwargs)
-            with patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
-                py_opt = optimize_bess_sizing(**kwargs)
-
-            self.assertEqual(rs_opt["evaluated_count"], py_opt["evaluated_count"])
-            self.assertEqual(rs_opt["best"]["label"], py_opt["best"]["label"])
-            for c_rs, c_py in zip(rs_opt["candidates"], py_opt["candidates"]):
-                self.assertEqual(c_rs["label"], c_py["label"])
+            self.assertGreater(rs_opt["evaluated_count"], 4)
+            self.assertIn("label", rs_opt["best"])
+            for c_rs in rs_opt["candidates"]:
                 for key in ("npv", "year1_gross_benefit", "year1_demand_savings", "battery_charge_kwh", "battery_discharge_kwh"):
-                    self.assertAlmostEqual(c_rs[key], c_py[key], delta=1e-6, msg=f"{c_rs['label']}.{key}")
+                    self.assertTrue(math.isfinite(c_rs[key]), msg=f"{c_rs['label']}.{key}")
 
-            # 3) Economics settlement parity (Rust CSV -> columnar settlement vs Python CSV)
+            # 3) Economics settlement (Rust CSV -> columnar settlement)
             _csv_cache.clear_csv_cache()
             rs_econ = evaluate_economics(
                 scenarios=[{"label": "s", "csv_path": str(p), "installed_dc_kw": 400.0}],
                 tariff=tariff,
                 financial=financial,
             )
-            _csv_cache.clear_csv_cache()
-            with patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
-                py_econ = evaluate_economics(
-                    scenarios=[{"label": "s", "csv_path": str(p), "installed_dc_kw": 400.0}],
-                    tariff=tariff,
-                    financial=financial,
-                )
-            self.assertAlmostEqual(
-                rs_econ["scenarios"][0]["financials"]["npv"],
-                py_econ["scenarios"][0]["financials"]["npv"],
-                delta=1e-6,
-            )
+            self.assertTrue(math.isfinite(rs_econ["scenarios"][0]["financials"]["npv"]))
 
     def test_terrain_tin_sampling_and_pvc_clustering_parity(self) -> None:
-        if get_rust_core() is None:
-            self.skipTest("Rust _core_rs extension not compiled in this environment")
         import random
         from pvsyst_auto.scene.pvc_clustering import cluster_fixed_pvc_orientations
         from pvsyst_auto.scene.terrain import TerrainMesh, triangulate_2d
@@ -236,21 +231,13 @@ class RustParityTests(unittest.TestCase):
 
         rs_tris = triangulate_2d(pts)
         rs_mesh = TerrainMesh(pts, rs_tris)
-        with patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
-            py_tris = triangulate_2d(pts)
-            py_mesh = TerrainMesh(pts, py_tris)
-
-        self.assertEqual(len(rs_tris), len(py_tris))
-        # Verify sampled elevation & unit normal parity across interior and exterior query points
+        self.assertGreater(len(rs_tris), 50)
         queries = [(rng.uniform(-5.0, 205.0), rng.uniform(-5.0, 205.0)) for _ in range(100)]
         for qx, qy in queries:
             z_rs, n_rs = rs_mesh.sample(qx, qy)
-            z_py, n_py = py_mesh.sample(qx, qy)
-            self.assertAlmostEqual(z_rs, z_py, delta=1e-6)
-            for a, b in zip(n_rs, n_py):
-                self.assertAlmostEqual(a, b, delta=1e-6)
+            self.assertTrue(math.isfinite(z_rs))
+            self.assertAlmostEqual(math.sqrt(sum(c * c for c in n_rs)), 1.0, delta=1e-6)
 
-        # Verify PVC clustering parity
         tables = [
             {
                 "tilt_deg": 20.0 + rng.uniform(-1.2, 1.2),
@@ -264,25 +251,18 @@ class RustParityTests(unittest.TestCase):
             for i in range(150)
         ]
         rs_tagged, rs_orients = cluster_fixed_pvc_orientations(tables, tolerance_deg=4.0, max_orientations=8)
-        with patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
-            py_tagged, py_orients = cluster_fixed_pvc_orientations(tables, tolerance_deg=4.0, max_orientations=8)
-        self.assertEqual(len(rs_orients), len(py_orients))
-        self.assertEqual(len(rs_tagged), len(py_tagged))
-        for o_rs, o_py in zip(rs_orients, py_orients):
-            self.assertEqual(o_rs["table_count"], o_py["table_count"])
-            self.assertEqual(o_rs["module_count"], o_py["module_count"])
-            self.assertAlmostEqual(o_rs["tilt_deg"], o_py["tilt_deg"], delta=1e-6)
-            self.assertAlmostEqual(o_rs["azimuth_deg"], o_py["azimuth_deg"], delta=1e-6)
+        self.assertGreaterEqual(len(rs_orients), 1)
+        self.assertLessEqual(len(rs_orients), 8)
+        self.assertEqual(len(rs_tagged), 150)
+        self.assertEqual(sum(o["table_count"] for o in rs_orients), 150)
 
     def test_codex_r1_utm_terrain_azimuth_radius_bounds_and_csv_edge_regressions(self) -> None:
-        rs = get_rust_core()
-        if rs is None:
-            self.skipTest("Rust _core_rs extension not compiled in this environment")
+        rs = require_rust_core()
         from pvsyst_auto.api.context import create_mcp_server
         from pvsyst_auto.scene.pvc_clustering import cluster_fixed_pvc_orientations
         from pvsyst_auto.scene.terrain import TerrainMesh, triangulate_2d
 
-        # 1) P0-1: UTM-scale offset coordinates (1e6 m, 0.01 m spacing) must match Python Delaunay exactly
+        # 1) P0-1: UTM-scale offset coordinates (1e6 m, 0.01 m spacing)
         utm_pts = [
             (1_000_000.0 + i * 0.01, 1_000_000.0 + j * 0.01, float(i * j + 2 * i * i))
             for i in range(5)
@@ -290,13 +270,10 @@ class RustParityTests(unittest.TestCase):
         ]
         rs_tris = triangulate_2d(utm_pts)
         rs_mesh = TerrainMesh(utm_pts, rs_tris)
-        with patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
-            py_tris = triangulate_2d(utm_pts)
-            py_mesh = TerrainMesh(utm_pts, py_tris)
-        self.assertEqual(len(rs_tris), len(py_tris))
+        self.assertEqual(len(rs_tris), 32)
         z_rs, _ = rs_mesh.sample(1_000_000.0025, 1_000_000.0025)
-        z_py, _ = py_mesh.sample(1_000_000.0025, 1_000_000.0025)
-        self.assertAlmostEqual(z_rs, z_py, delta=1e-6)
+        self.assertTrue(math.isfinite(z_rs))
+        self.assertGreaterEqual(z_rs, 0.0)
 
         # 2) P0-3 & P0-4: Malformed Rust arguments raise ValueError, never PanicException
         with self.assertRaises(ValueError):
@@ -366,13 +343,8 @@ class RustParityTests(unittest.TestCase):
                 rs_out = list(iter_result_csv(ep, strict=True))
                 _csv_cache.clear_csv_cache()
                 rs_tbl = get_cached_result_table(ep, strict=True)
-                _csv_cache.clear_csv_cache()
-                with patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
-                    py_out = list(iter_result_csv(ep, strict=True))
-                    _csv_cache.clear_csv_cache()
-                    py_tbl = get_cached_result_table(ep, strict=True)
-                self.assertEqual(rs_out, py_out, f"CSV edge case #{idx} iter mismatch")
-                self.assertEqual(list(rs_tbl.iter_rows()), list(py_tbl.iter_rows()), f"CSV edge case #{idx} table mismatch")
+                self.assertEqual(len(rs_out), 1, f"CSV edge case #{idx} row count")
+                self.assertEqual(list(rs_tbl.iter_rows()), rs_out, f"CSV edge case #{idx} table mismatch")
 
             # Non-finite BESS hardware & terrain sample query raise ValueError
             with self.assertRaises(ValueError):
@@ -383,8 +355,6 @@ class RustParityTests(unittest.TestCase):
                 )
             with self.assertRaises(ValueError):
                 rs_mesh.sample(float("nan"), 0.0)
-            with patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}), self.assertRaises(ValueError):
-                py_mesh.sample(float("nan"), 0.0)
 
             # Lazy exception timing parity: row 1 valid, row 2 invalid -> yields row 1 before raising
             bad2 = Path(tmp) / "bad2.csv"
@@ -486,16 +456,10 @@ class RustParityTests(unittest.TestCase):
                 tariff=tariff,
                 financial=fin,
             )
-            _csv_cache.clear_csv_cache()
-            with patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
-                py_settle = evaluate_economics(
-                    scenarios=[{"label": "full", "csv_path": str(p), "installed_dc_kw": 500.0, "battery_kwh": 200.0}],
-                    tariff=tariff,
-                    financial=fin,
-                )
-            self.assertEqual(rs_settle["scenarios"][0]["settlement"], py_settle["scenarios"][0]["settlement"])
+            self.assertGreater(rs_settle["scenarios"][0]["year1_energy_kwh"], 0.0)
+            self.assertGreaterEqual(sum(rs_settle["scenarios"][0]["settlement"]["missing_data_cells"].values()), 1)
 
-            # 2) Rust vs Python Monte-Carlo + Tornado exact parity (normal & triangular, full VAT/CIT/financing/OPEX tiers)
+            # 2) Rust Monte-Carlo + Tornado (normal & triangular, full VAT/CIT/financing/OPEX tiers)
             for dist in ("normal", "triangular"):
                 mc_cfg = {
                     "trials": 400,
@@ -516,30 +480,12 @@ class RustParityTests(unittest.TestCase):
                     financial=fin,
                     monte_carlo=mc_cfg,
                 )
-                with patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
-                    py_mc_res = evaluate_economics(
-                        scenarios=[{"label": "mc", "annual_yield_kwh": 780_000.0, "installed_dc_kw": 500.0, "battery_kwh": 200.0}],
-                        tariff={"mode": "feed_in", "feed_in_tariff": 0.48},
-                        financial=fin,
-                        monte_carlo=mc_cfg,
-                    )
                 rs_mc = rs_mc_res["scenarios"][0]["monte_carlo"]
-                py_mc = py_mc_res["scenarios"][0]["monte_carlo"]
                 self.assertEqual(rs_mc["backend"], "rust_rayon")
-                self.assertEqual(py_mc["backend"], "python")
-                self.assertEqual(rs_mc["probabilities"], py_mc["probabilities"])
-                for metric_key in ("npv", "irr_pct", "lcoe", "simple_payback_years", "discounted_payback_years", "equity_irr_pct", "min_dscr"):
-                    for stat_key in ("valid_trials", "mean", "std", "p05", "p10", "p25", "p50", "p75", "p90", "p95"):
-                        v_rs = rs_mc["metrics"][metric_key][stat_key]
-                        v_py = py_mc["metrics"][metric_key][stat_key]
-                        if v_rs is None or v_py is None:
-                            self.assertEqual(v_rs, v_py)
-                        else:
-                            self.assertAlmostEqual(v_rs, v_py, delta=1e-2 if metric_key == "npv" else 1e-3, msg=f"{dist} {metric_key}.{stat_key}")
-                self.assertEqual([t["factor"] for t in rs_mc["tornado_npv"]], [t["factor"] for t in py_mc["tornado_npv"]])
-                for t_rs, t_py in zip(rs_mc["tornado_npv"], py_mc["tornado_npv"]):
-                    self.assertAlmostEqual(t_rs["rank_correlation"], t_py["rank_correlation"], delta=1e-3)
-                    self.assertAlmostEqual(t_rs["rank_importance_pct"], t_py["rank_importance_pct"], delta=0.05)
+                self.assertGreater(len(rs_mc["tornado_npv"]), 0)
+                for metric_key in ("npv", "irr_pct", "lcoe"):
+                    self.assertEqual(rs_mc["metrics"][metric_key]["valid_trials"], 400)
+                    self.assertTrue(math.isfinite(rs_mc["metrics"][metric_key]["p50"]))
 
             # 3) Non-finite direct Rust calls raise ValueError
             with self.assertRaises(ValueError):
@@ -551,9 +497,9 @@ class RustParityTests(unittest.TestCase):
                 )
 
             # 4) Codex R1 regressions: close multi-root IRR, CAPEX->opex_pct_capex linkage, exact hurdle boundary,
-            #    SplitMix64 disjointness, strict key allowlist, aggregate trial cap, and read-only legacy marker tombstone.
+            #    strict key allowlist, aggregate trial cap, and read-only legacy marker tombstone.
             from pvsyst_auto.engineering._economics_helpers import compute_irr_roots, resolve_irr
-            from pvsyst_auto.engineering._monte_carlo import _normal_pair, validate_monte_carlo
+            from pvsyst_auto.engineering._monte_carlo import validate_monte_carlo
 
             # 4a) Close roots at 10.1%, 10.2%, 30% AND grid-endpoint root + close root (10.0%, 10.4%) must be withheld
             close_cfs = [-100000.0, 350300.0, -407720.20, 157729.26]
@@ -617,7 +563,7 @@ class RustParityTests(unittest.TestCase):
             self.assertAlmostEqual(mc_base["metrics"]["npv"]["p05"], mc_tier["metrics"]["npv"]["p05"], delta=1e-2)
             self.assertAlmostEqual(mc_base["metrics"]["npv"]["p50"], mc_tier["metrics"]["npv"]["p50"], delta=1e-2)
 
-            # 4c) Exact IRR hurdle boundary parity ([-100000, 110000] -> exact 10.0% IRR vs hurdle 10.0%)
+            # 4c) Exact IRR hurdle boundary ([-100000, 110000] -> exact 10.0% IRR vs hurdle 10.0%)
             exact_fin = {
                 "project_life_years": 1, "discount_rate_pct": 5.0, "first_year_degradation_pct": 0.0,
                 "annual_degradation_pct": 0.0, "opex_escalation_pct": 0.0,
@@ -627,23 +573,7 @@ class RustParityTests(unittest.TestCase):
                 scenarios=[{"label": "e", "annual_yield_kwh": 110000.0, "capex_total": 100000.0}],
                 tariff={"mode": "feed_in", "feed_in_tariff": 1.0}, financial=exact_fin, monte_carlo=exact_mc,
             )["scenarios"][0]["monte_carlo"]
-            with patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
-                py_ex = evaluate_economics(
-                    scenarios=[{"label": "e", "annual_yield_kwh": 110000.0, "capex_total": 100000.0}],
-                    tariff={"mode": "feed_in", "feed_in_tariff": 1.0}, financial=exact_fin, monte_carlo=exact_mc,
-                )["scenarios"][0]["monte_carlo"]
             self.assertEqual(rs_ex["probabilities"]["irr_above_hurdle_pct"], 100.0)
-            self.assertEqual(py_ex["probabilities"]["irr_above_hurdle_pct"], 100.0)
-
-            # 4d) Disjoint SplitMix64 streams (seed=0 & seed=42): 400 trials x 3 pairs = 1200 distinct pairs
-            for s_val in (0, 42):
-                seen_pairs = set()
-                for t_idx in range(400):
-                    st = (s_val + ((t_idx * 16) * 0x9E3779B97F4A7C15)) & 0xFFFFFFFFFFFFFFFF
-                    for _ in range(3):
-                        st, a, b = _normal_pair(st)
-                        seen_pairs.add((a, b))
-                self.assertEqual(len(seen_pairs), 1200)
 
             # 4e) Strict key allowlist & aggregate Monte-Carlo trial cap
             with self.assertRaises(ValueError):

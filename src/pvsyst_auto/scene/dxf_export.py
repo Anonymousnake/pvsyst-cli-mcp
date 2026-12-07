@@ -73,77 +73,13 @@ class DxfWriter:
             if z > self._max_z:
                 self._max_z = z
 
-    def _emit(self, pairs: list[tuple[int, Any]]) -> None:
-        for code, val in pairs:
-            if isinstance(val, float):
-                v = 0.0 if abs(val) < 5e-7 else val
-                s_val = f"{v:.6f}".rstrip("0").rstrip(".") or "0"
-            else:
-                s_val = str(val)
-            self._entities.append(f"{code}\n{s_val}\n")
-
     def _flush_queue(self) -> None:
         if not self._queue:
             return
         from pvsyst_auto.scene._roof_rust import serialize_dxf_entities_fast
-        fast = serialize_dxf_entities_fast(self._queue, self._handle)
-        if fast is not None:
-            ent_str, next_h, *_ = fast
-            self._entities.append(ent_str)
-            self._handle = next_h
-            self._queue.clear()
-            return
-        for kind, layer, pts, scalar, flag, text in self._queue:
-            if kind == 0:
-                closed = bool(flag)
-                pairs: list[tuple[int, Any]] = [
-                    (0, "LWPOLYLINE"), (5, self._next_handle()), (330, _MODEL_SPACE_OWNER),
-                    (100, "AcDbEntity"), (8, layer), (100, "AcDbPolyline"),
-                    (90, len(pts)), (70, 1 if closed else 0),
-                ]
-                if abs(scalar) > 1e-9:
-                    pairs.append((38, float(scalar)))
-                for x, y, _ in pts:
-                    pairs.extend([(10, float(x)), (20, float(y))])
-                self._emit(pairs)
-            elif kind == 1:
-                p0, p1 = pts[0], pts[1]
-                self._emit([
-                    (0, "LINE"), (5, self._next_handle()), (330, _MODEL_SPACE_OWNER),
-                    (100, "AcDbEntity"), (8, layer), (100, "AcDbLine"),
-                    (10, float(p0[0])), (20, float(p0[1])), (30, float(p0[2])),
-                    (11, float(p1[0])), (21, float(p1[1])), (31, float(p1[2])),
-                ])
-            elif kind == 2:
-                x, y, z = pts[0]
-                self._emit([
-                    (0, "POINT"), (5, self._next_handle()), (330, _MODEL_SPACE_OWNER),
-                    (100, "AcDbEntity"), (8, layer), (100, "AcDbPoint"),
-                    (10, float(x)), (20, float(y)), (30, float(z)),
-                ])
-            elif kind == 3:
-                cx, cy, cz = pts[0]
-                self._emit([
-                    (0, "CIRCLE"), (5, self._next_handle()), (330, _MODEL_SPACE_OWNER),
-                    (100, "AcDbEntity"), (8, layer), (100, "AcDbCircle"),
-                    (10, float(cx)), (20, float(cy)), (30, float(cz)), (40, float(scalar)),
-                ])
-            elif kind == 4:
-                pairs = [
-                    (0, "3DFACE"), (5, self._next_handle()), (330, _MODEL_SPACE_OWNER),
-                    (100, "AcDbEntity"), (8, layer), (100, "AcDbFace"),
-                ]
-                for idx, (x, y, z) in enumerate(pts):
-                    pairs.extend([(10 + idx, float(x)), (20 + idx, float(y)), (30 + idx, float(z))])
-                self._emit(pairs)
-            elif kind == 5:
-                x, y, z = pts[0]
-                self._emit([
-                    (0, "TEXT"), (5, self._next_handle()), (330, _MODEL_SPACE_OWNER),
-                    (100, "AcDbEntity"), (8, layer), (100, "AcDbText"),
-                    (10, float(x)), (20, float(y)), (30, float(z)),
-                    (40, max(0.1, float(scalar))), (1, text), (7, "STANDARD"),
-                ])
+        ent_str, next_h, *_ = serialize_dxf_entities_fast(self._queue, self._handle)
+        self._entities.append(ent_str)
+        self._handle = next_h
         self._queue.clear()
 
     def add_lwpolyline(

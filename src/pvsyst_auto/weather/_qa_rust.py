@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pvsyst_auto._accel import get_rust_core
+from pvsyst_auto._accel import require_rust_core
 
 
 def try_inspect_weather_rows_rust(
@@ -24,12 +24,10 @@ def try_inspect_weather_rows_rust(
     issues: list[str],
     issue_count: int,
 ) -> dict[str, Any] | None:
-    """Run Rust single-pass CSV QA kernel when available; return None to fall back to Python csv.reader."""
-    rs = get_rust_core()
-    if rs is None or not hasattr(rs, "inspect_weather_csv_rows_rs"):
-        return None
+    """Run Rust single-pass CSV QA kernel (returns None only for multi-char separator or Rust bailout)."""
     if len(separator) != 1:
         return None
+    rs = require_rust_core()
 
     col_idx = {name: i for i, name in enumerate(headers)}
     year_col = col_idx.get("Year")

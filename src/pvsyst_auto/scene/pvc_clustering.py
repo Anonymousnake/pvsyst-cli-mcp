@@ -1,13 +1,12 @@
 """Mixed .pvc subset filtering, fixed-table multi-orientation clustering, and electrical apportionment."""
 from __future__ import annotations
 
-import heapq
 import math
 import statistics
 from typing import Any
 
 from pvsyst_auto.project.synthesize import _clean_text, _fmt_angle
-from pvsyst_auto._accel import get_rust_core
+from pvsyst_auto._accel import require_rust_core
 from pvsyst_auto.validation import finite_number as _finite
 
 MAX_PVC_ORIENTATIONS = 8
@@ -144,20 +143,6 @@ def filter_pvc_subset(parsed: dict[str, Any], pvc_subset: str | None) -> dict[st
     return filtered
 
 
-def _centroid_from_sums(
-    w_sum: float, tilt_wsum: float, sin_wsum: float, cos_wsum: float, slope_wsum: float, fallback_az: float
-) -> tuple[float, float, float]:
-    inv_w = 1.0 / (w_sum or 1.0)
-    tilt = tilt_wsum * inv_w
-    az = (
-        normalize_azimuth_deg(math.degrees(math.atan2(sin_wsum, cos_wsum)))
-        if math.hypot(sin_wsum, cos_wsum) > 1e-9
-        else normalize_azimuth_deg(fallback_az)
-    )
-    slope = max(-45.0, min(45.0, slope_wsum * inv_w))
-    return tilt, az, slope
-
-
 def cluster_fixed_pvc_orientations(
     tables: list[dict[str, Any]],
     tolerance_deg: float,
@@ -184,100 +169,17 @@ def cluster_fixed_pvc_orientations(
     mods_arr = [int(tbl.get("module_count", 0)) for tbl in tables]
     areas_arr = [float(tbl["long_shed_m"]) * float(tbl["larg_shed_m"]) for tbl in tables]
 
-    rs = get_rust_core()
-    if rs is not None:
-        raw_clusters = rs.cluster_pvc_orientations_rs(
-            tilts, azims, weights, slopes, mods_arr, areas_arr, float(tol),
-        )
-        clusters = [
-            {
-                "indices": idxs, "tilt": ct, "az": ca, "slope": cs,
-                "mods": mods, "area": area, "w_sum": w_sum, "max_spread": spread,
-            }
-            for idxs, ct, ca, cs, mods, area, w_sum, spread in raw_clusters
-        ]
-    else:
-        sin_az = [w * math.sin(math.radians(a)) for w, a in zip(weights, azims)]
-        cos_az = [w * math.cos(math.radians(a)) for w, a in zip(weights, azims)]
-
-        bins: dict[tuple[float, float], list[int]] = {}
-        for idx, (t, a) in enumerate(zip(tilts, azims)):
-            key = (round(t, 3), round(normalize_azimuth_deg(a), 3))
-            bins.setdefault(key, []).append(idx)
-
-        active: dict[int, dict[str, Any]] = {}
-        next_id = 0
-        for indices in bins.values():
-            w_sum = sum(weights[i] for i in indices)
-            tilt_wsum = sum(tilts[i] * weights[i] for i in indices)
-            sin_wsum = sum(sin_az[i] for i in indices)
-            cos_wsum = sum(cos_az[i] for i in indices)
-            slope_wsum = sum(slopes[i] * weights[i] for i in indices)
-            fallback_az = azims[indices[0]]
-            ct, ca, cs = _centroid_from_sums(w_sum, tilt_wsum, sin_wsum, cos_wsum, slope_wsum, fallback_az)
-            max_spread = max(orientation_distance_deg(tilts[k], azims[k], ct, ca) for k in indices)
-            active[next_id] = {
-                "indices": list(indices), "w_sum": w_sum, "tilt_wsum": tilt_wsum,
-                "sin_wsum": sin_wsum, "cos_wsum": cos_wsum, "slope_wsum": slope_wsum,
-                "mods": sum(mods_arr[i] for i in indices), "area": sum(areas_arr[i] for i in indices),
-                "fallback_az": fallback_az, "tilt": ct, "az": ca, "slope": cs, "max_spread": max_spread,
-            }
-            next_id += 1
-
-        heap: list[tuple[float, int, int]] = []
-        init_ids = list(active)
-        for pos_a in range(len(init_ids)):
-            id_a = init_ids[pos_a]
-            ca = active[id_a]
-            for pos_b in range(pos_a + 1, len(init_ids)):
-                id_b = init_ids[pos_b]
-                cb = active[id_b]
-                if abs(ca["tilt"] - cb["tilt"]) > tol + 1e-9:
-                    continue
-                dist = orientation_distance_deg(ca["tilt"], ca["az"], cb["tilt"], cb["az"])
-                if dist <= tol + 1e-9:
-                    heapq.heappush(heap, (dist, id_a, id_b))
-
-        while len(active) > 1 and heap:
-            _, id_a, id_b = heapq.heappop(heap)
-            if (ca := active.get(id_a)) is None or (cb := active.get(id_b)) is None:
-                continue
-            w_sum = ca["w_sum"] + cb["w_sum"]
-            tilt_wsum = ca["tilt_wsum"] + cb["tilt_wsum"]
-            sin_wsum = ca["sin_wsum"] + cb["sin_wsum"]
-            cos_wsum = ca["cos_wsum"] + cb["cos_wsum"]
-            slope_wsum = ca["slope_wsum"] + cb["slope_wsum"]
-            fallback_az = ca["fallback_az"]
-            mt, ma, ms = _centroid_from_sums(w_sum, tilt_wsum, sin_wsum, cos_wsum, slope_wsum, fallback_az)
-            shift_a = orientation_distance_deg(ca["tilt"], ca["az"], mt, ma)
-            shift_b = orientation_distance_deg(cb["tilt"], cb["az"], mt, ma)
-            ub = max(ca["max_spread"] + shift_a, cb["max_spread"] + shift_b)
-            merged_idx = ca["indices"] + cb["indices"]
-            if ub <= tol + 1e-9:
-                new_spread = ub
-            else:
-                exact_spread = max(orientation_distance_deg(tilts[k], azims[k], mt, ma) for k in merged_idx)
-                if exact_spread > tol + 1e-9:
-                    continue
-                new_spread = exact_spread
-
-            del active[id_a], active[id_b]
-            new_id = next_id
-            next_id += 1
-            merged = {
-                "indices": merged_idx, "w_sum": w_sum, "tilt_wsum": tilt_wsum,
-                "sin_wsum": sin_wsum, "cos_wsum": cos_wsum, "slope_wsum": slope_wsum,
-                "mods": ca["mods"] + cb["mods"], "area": ca["area"] + cb["area"],
-                "fallback_az": fallback_az, "tilt": mt, "az": ma, "slope": ms, "max_spread": new_spread,
-            }
-            for oid, other in active.items():
-                if abs(other["tilt"] - mt) <= tol + 1e-9:
-                    d_new = orientation_distance_deg(other["tilt"], other["az"], mt, ma)
-                    if d_new <= tol + 1e-9:
-                        heapq.heappush(heap, (d_new, min(oid, new_id), max(oid, new_id)))
-            active[new_id] = merged
-
-        clusters = list(active.values())
+    rs = require_rust_core()
+    raw_clusters = rs.cluster_pvc_orientations_rs(
+        tilts, azims, weights, slopes, mods_arr, areas_arr, float(tol),
+    )
+    clusters = [
+        {
+            "indices": idxs, "tilt": ct, "az": ca, "slope": cs,
+            "mods": mods, "area": area, "w_sum": w_sum, "max_spread": spread,
+        }
+        for idxs, ct, ca, cs, mods, area, w_sum, spread in raw_clusters
+    ]
 
     if len(clusters) > max_orientations:
         raise ValueError(

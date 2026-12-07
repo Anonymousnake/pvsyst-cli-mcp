@@ -22,7 +22,6 @@ from pvsyst_auto.engineering._revenue_stacking import (
 from pvsyst_auto.engineering.economics import evaluate_economics
 from pvsyst_auto.workflows._bess_spot import (
     build_bess_candidate_stacking,
-    dispatch_spot_dp_py,
     simulate_spot_dp_dispatch,
     sweep_spot_bess_batch_opt,
 )
@@ -124,11 +123,7 @@ def _make_series(n_hours: int = 168, *, include_negative: bool = True, has_load:
 
 
 class TestV020SpotAndRevenueStacking(unittest.TestCase):
-    def test_rust_vs_python_parity_ac_dc_and_rolling(self) -> None:
-        rust_mod = get_rust_core()
-        if rust_mod is None or not hasattr(rust_mod, "dispatch_spot_dp_rs"):
-            self.skipTest("Rust _core_rs spot_dp not compiled in this environment")
-
+    def test_rust_ac_dc_and_rolling_dispatch(self) -> None:
         series = _make_series(168, include_negative=True, has_load=True, with_clipping=True)
         tariff = {
             "mode": "spot",
@@ -162,26 +157,10 @@ class TestV020SpotAndRevenueStacking(unittest.TestCase):
                     tariff=tariff, bess_params=bp, compute_demand_charge_savings=compute_demand_charge_savings,
                     stack_cfg=stack_cfg, return_series=True,
                 )
-                with patch("pvsyst_auto.workflows._bess_spot.get_rust_core", return_value=None):
-                    res_py = simulate_spot_dp_dispatch(
-                        series=series, bess_kwh=800.0, pcs_kw=250.0, strategy=strat,
-                        tariff=tariff, bess_params=bp, compute_demand_charge_savings=compute_demand_charge_savings,
-                        stack_cfg=stack_cfg, return_series=True,
-                    )
                 self.assertEqual(res_rs["backend"], "rust")
-                self.assertEqual(res_py["backend"], "python")
-                for key in (
-                    "year1_energy_kwh", "year1_energy_benefit", "year1_post_cfd_energy_benefit",
-                    "year1_demand_savings", "year1_gross_benefit", "cycling_shadow_cost",
-                    "battery_charge_kwh", "battery_discharge_kwh", "grid_to_bat_kwh",
-                    "negative_price_curtailed_kwh", "negative_price_avoided_loss",
-                    "clipping_recovered_kwh", "initial_soc_kwh", "terminal_soc_kwh",
-                ):
-                    self.assertAlmostEqual(
-                        res_rs[key], res_py[key], places=6,
-                        msg=f"Parity mismatch on {coupling}/{strat}/{key}: rs={res_rs[key]} vs py={res_py[key]}",
-                    )
-                self.assertEqual(res_rs["ppa_cfd_year1"], res_py["ppa_cfd_year1"])
+                self.assertGreater(res_rs["battery_discharge_kwh"], 0.0)
+                self.assertAlmostEqual(res_rs["terminal_soc_kwh"], res_rs["initial_soc_kwh"], places=6)
+                self.assertIn("ppa_cfd_settlement_delta", res_rs["ppa_cfd_year1"])
 
     def test_perfect_foresight_bounds_rolling_and_wear_reduces_cycles(self) -> None:
         series = _make_series(168, include_negative=True, has_load=False)
@@ -290,13 +269,12 @@ class TestV020SpotAndRevenueStacking(unittest.TestCase):
                 )
 
             # 2) Full 8760h spot DP + rolling sweep
-            is_py_only = os.environ.get("PVSYST_DISABLE_RUST", "").strip().lower() in ("1", "true", "yes")
             opt = optimize_bess_sizing(
                 workspace=ws, baseline_csv="spot_base.csv", installed_dc_kw=500.0,
-                bess_kwh_values=[0, 800] if is_py_only else [0, 400, 800], pcs_kw_values=[200],
+                bess_kwh_values=[0, 400, 800], pcs_kw_values=[200],
                 strategies=["spot_dp", "spot_rolling"],
                 tariff=tariff, financial=financial,
-                bess_params={"degradation_cost_per_kwh": 0.05, "dp_soc_steps": 11 if is_py_only else 21, "rolling_horizon_hours": 24, "rolling_step_hours": 6},
+                bess_params={"degradation_cost_per_kwh": 0.05, "dp_soc_steps": 21, "rolling_horizon_hours": 24, "rolling_step_hours": 6},
             )
             self.assertEqual(opt["status"], "completed")
             self.assertIn("spot_price_summary", opt)
@@ -304,25 +282,19 @@ class TestV020SpotAndRevenueStacking(unittest.TestCase):
             self.assertEqual(len(opt["spot_dispatch_telemetry"]["bess_power_kw"]), 8760)
             self.assertIn("revenue_stacking", opt["best"])
 
-            # 3) evaluate_economics with mode="spot", revenue_stacking, and Monte-Carlo (Rust vs Python parity)
+            # 3) evaluate_economics with mode="spot", revenue_stacking, and Monte-Carlo
             mc = {"enabled": True, "trials": 300, "seed": 123}
             econ_rs = evaluate_economics(
                 workspace=ws,
                 scenarios=[{"label": "Spot_PV_BESS", "csv_name": "spot_base.csv", "installed_dc_kw": 500.0, "battery_kwh": 800.0, "pcs_kw": 200.0}],
                 tariff=tariff, financial=financial, monte_carlo=mc,
             )
-            with patch("pvsyst_auto.engineering._monte_carlo.get_rust_core", return_value=None):
-                econ_py = evaluate_economics(
-                    workspace=ws,
-                    scenarios=[{"label": "Spot_PV_BESS", "csv_name": "spot_base.csv", "installed_dc_kw": 500.0, "battery_kwh": 800.0, "pcs_kw": 200.0}],
-                    tariff=tariff, financial=financial, monte_carlo=mc,
-                )
             self.assertEqual(econ_rs["tariff_mode"], "spot")
             sc_rs = econ_rs["scenarios"][0]
-            sc_py = econ_py["scenarios"][0]
             self.assertIn("revenue_stacking", sc_rs)
             self.assertIn("spot_price_summary", sc_rs["settlement"])
-            self.assertAlmostEqual(sc_rs["monte_carlo"]["metrics"]["npv"]["p50"], sc_py["monte_carlo"]["metrics"]["npv"]["p50"], places=2)
+            self.assertEqual(sc_rs["monte_carlo"]["backend"], "rust_rayon")
+            self.assertTrue(math.isfinite(sc_rs["monte_carlo"]["metrics"]["npv"]["p50"]))
 
             # 4) Real generate_report -> Bankable Excel Sheet 9 + Offline HTML Spot & BESS tab
             rep_ok = generate_report(

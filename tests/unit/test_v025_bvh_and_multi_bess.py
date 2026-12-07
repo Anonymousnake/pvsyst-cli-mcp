@@ -11,13 +11,10 @@
 from __future__ import annotations
 
 import math
-import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
-from pvsyst_auto import _accel
 from pvsyst_auto.workflows._bvh_surrogate import (
     generate_clear_sky_meteo,
     prescreen_pv_candidates_bvh,
@@ -53,16 +50,10 @@ def _write_synthetic_pv_load_csv(path: Path, n_hours: int = 8760) -> None:
 
 
 class TestV025BvhAndMultiConstraintBess(unittest.TestCase):
-    def _run_with_backend(self, disable_rust: bool, fn):
-        with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1" if disable_rust else "0"}):
-            return fn()
-
-    def test_bvh_raycast_shading_rust_python_exact_parity(self) -> None:
-        # Horizontal collector at z=1.0 with an east-west wall at y=-5.0 rising to z=6.0
+    def test_bvh_raycast_shading_rust_native(self) -> None:
         wall_tris = [
             ((-10.0, -5.0, 0.0), (10.0, -5.0, 0.0), (10.0, -5.0, 6.0), 1),
             ((-10.0, -5.0, 0.0), (10.0, -5.0, 6.0), (-10.0, -5.0, 6.0), 1),
-            # Own panel triangle (obj_id=0) must be excluded from self-shading
             ((-2.0, 0.0, 1.0), (2.0, 0.0, 1.0), (2.0, 2.0, 1.0), 0),
         ]
         samples = [
@@ -71,29 +62,22 @@ class TestV025BvhAndMultiConstraintBess(unittest.TestCase):
             ((1.0, 0.0, 1.01), 0),
             ((0.0, 2.0, 1.01), 0),
         ]
-        # Low southern sun (blocked by wall), high southern sun (clears wall), northern sun (clear), night
         sun_dirs = [
             (0.0, -0.95, 0.31),
             (0.0, -0.40, 0.916),
             (0.0, 0.80, 0.60),
             (0.0, -1.0, -0.10),
         ]
-        py_shd, py_bk = self._run_with_backend(True, lambda: raycast_bvh_shading(wall_tris, samples, sun_dirs))
-        rs_shd, rs_bk = self._run_with_backend(False, lambda: raycast_bvh_shading(wall_tris, samples, sun_dirs))
-        self.assertEqual(py_bk, "python_bvh")
-        if _accel.get_rust_core() is not None:
-            self.assertEqual(rs_bk, "rust_bvh")
-        self.assertEqual(len(rs_shd), len(py_shd))
-        for r_v, p_v in zip(rs_shd, py_shd):
-            self.assertAlmostEqual(r_v, p_v, delta=1e-9)
-        self.assertGreater(rs_shd[0], 0.99)   # low south sun blocked by wall
-        self.assertLess(rs_shd[1], 0.01)      # high south sun clears wall
-        self.assertLess(rs_shd[2], 0.01)      # north sun unobstructed
-        self.assertEqual(rs_shd[3], 1.0)      # night
+        rs_shd, rs_bk = raycast_bvh_shading(wall_tris, samples, sun_dirs)
+        self.assertEqual(rs_bk, "rust_bvh")
+        self.assertEqual(len(rs_shd), 4)
+        self.assertGreater(rs_shd[0], 0.99)
+        self.assertLess(rs_shd[1], 0.01)
+        self.assertLess(rs_shd[2], 0.01)
+        self.assertEqual(rs_shd[3], 1.0)
 
     def test_physics_bvh_prescreening_and_batch_sweep_integration(self) -> None:
         ghi, dhi, tamb = generate_clear_sky_meteo(35.0, n_hours=8760)
-        # Compare tight pitch (high shading) vs wide pitch (low shading), and optimal tilt vs extreme tilt
         cands = [
             {"tilt_deg": 5.0, "pitch_m": 3.0, "collector_width_m": 2.3, "dc_kw": 1000.0},
             {"tilt_deg": 30.0, "pitch_m": 3.0, "collector_width_m": 2.3, "dc_kw": 1000.0},
@@ -101,24 +85,12 @@ class TestV025BvhAndMultiConstraintBess(unittest.TestCase):
             {"tilt_deg": 65.0, "pitch_m": 8.0, "collector_width_m": 2.3, "dc_kw": 1000.0},
             {"tilt_deg": 0.0, "pitch_m": 7.0, "collector_width_m": 2.3, "is_tracker": True, "backtracking": True, "dc_kw": 1000.0},
         ]
-        rs_preds, rs_bk = self._run_with_backend(
-            False, lambda: prescreen_pv_candidates_bvh(latitude_deg=35.0, candidates=cands, ghi_8760=ghi, dhi_8760=dhi, tamb_8760=tamb)
-        )
-        py_preds, py_bk = self._run_with_backend(
-            True, lambda: prescreen_pv_candidates_bvh(latitude_deg=35.0, candidates=cands, ghi_8760=ghi, dhi_8760=dhi, tamb_8760=tamb)
-        )
-        self.assertEqual(py_bk, "python_bvh")
-        if _accel.get_rust_core() is not None:
-            self.assertEqual(rs_bk, "rust_bvh")
-        # Wide pitch at 30 deg must beat tight pitch at 30 deg & extreme 65 deg tilt, and tracker beats fixed
+        rs_preds, rs_bk = prescreen_pv_candidates_bvh(latitude_deg=35.0, candidates=cands, ghi_8760=ghi, dhi_8760=dhi, tamb_8760=tamb)
+        self.assertEqual(rs_bk, "rust_bvh")
         self.assertGreater(rs_preds[2]["E_Grid_pred_kwh"], rs_preds[1]["E_Grid_pred_kwh"])
         self.assertGreater(rs_preds[2]["E_Grid_pred_kwh"], rs_preds[3]["E_Grid_pred_kwh"])
         self.assertGreater(rs_preds[4]["E_Grid_pred_kwh"], rs_preds[2]["E_Grid_pred_kwh"])
         self.assertLess(rs_preds[2]["ShdBeamLoss_pred_pct"], rs_preds[1]["ShdBeamLoss_pred_pct"])
-        # Python fallback agrees on the top-2 winner order
-        rs_top2 = [r["scenario_index"] for r in sorted(rs_preds, key=lambda x: x["E_Grid_pred_kwh"], reverse=True)[:2]]
-        py_top2 = [r["scenario_index"] for r in sorted(py_preds, key=lambda x: x["E_Grid_pred_kwh"], reverse=True)[:2]]
-        self.assertEqual(rs_top2, py_top2)
 
         # Verify run_physics_bvh_batch_sweep routes Top-K to run_subset_fn and reports CLI savings
         with tempfile.TemporaryDirectory() as td:
@@ -181,31 +153,25 @@ class TestV025BvhAndMultiConstraintBess(unittest.TestCase):
                     "ancillary_revenue_per_kw_year": 120.0,
                 },
             }
-            from pvsyst_auto._accel import get_rust_core as _grc
             xfmr_cap = 390.0
             bess_params = {
                 "soc_min": 0.10, "soc_max": 0.95, "initial_soc": 0.30,
                 "round_trip_efficiency": 0.88, "allow_grid_charging": True,
-                "degradation_cost_per_kwh": 0.02, "dp_soc_steps": 31 if _grc() is not None else 21,
+                "degradation_cost_per_kwh": 0.02, "dp_soc_steps": 31,
                 "transformer_limit_kw": xfmr_cap,
             }
 
-            # Compare multi_constraint vs uncoupled spot_dp on the exact same C&I tariff+demand+xfmr scenario
-            res_both = self._run_with_backend(
-                False,
-                lambda: optimize_bess_sizing(
-                    baseline_csv=csv_p, installed_dc_kw=500.0,
-                    bess_kwh_values=[0.0, 400.0], pcs_kw_values=[150.0],
-                    tariff=tariff, financial=financial,
-                    strategies=["multi_constraint", "spot_dp"],
-                    bess_params=bess_params,
-                ),
+            res_both = optimize_bess_sizing(
+                baseline_csv=csv_p, installed_dc_kw=500.0,
+                bess_kwh_values=[0.0, 400.0], pcs_kw_values=[150.0],
+                tariff=tariff, financial=financial,
+                strategies=["multi_constraint", "spot_dp"],
+                bess_params=bess_params,
             )
             by_strat = {c["strategy"]: c for c in res_both["candidates"]}
             mc = by_strat["multi_constraint"]
             sp = by_strat["spot_dp"]
 
-            # 1. Hard constraint zero-violation audit
             audit = mc["multi_constraint_audit"]
             self.assertEqual(audit["transformer_violations"], 0)
             self.assertEqual(audit["bess_induced_transformer_violations"], 0)
@@ -216,11 +182,8 @@ class TestV025BvhAndMultiConstraintBess(unittest.TestCase):
             self.assertEqual(len(audit["optimal_month_peak_caps_kw"]), 12)
             self.assertGreater(mc["negative_price_curtailed_kwh"], 0.0)
             self.assertGreater(mc["year1_demand_savings"], 0.0)
-
-            # 2. Joint multi-constraint optimizer achieves strictly higher Year-1 gross benefit than uncoupled spot_dp
             self.assertGreater(mc["year1_gross_benefit"], sp["year1_gross_benefit"])
 
-            # 3. Rust vs PVSYST_DISABLE_RUST=1 pure-Python exact numerical parity (on 10-day slice for speed)
             csv_short = Path(td) / "ci_short_240.CSV"
             _write_synthetic_pv_load_csv(csv_short, n_hours=240)
             tariff_short = {
@@ -232,63 +195,37 @@ class TestV025BvhAndMultiConstraintBess(unittest.TestCase):
                 ],
                 "demand_charge": {"billing_mode": "demand", "demand_rate_per_kw_month": 50.0},
             }
-            rs_par = self._run_with_backend(
-                False,
-                lambda: optimize_bess_sizing(
-                    baseline_csv=csv_short, installed_dc_kw=500.0,
-                    bess_kwh_values=[300.0], pcs_kw_values=[120.0],
-                    tariff=tariff_short, financial=financial,
-                    strategies=["spot_demand_coupled"],
-                    bess_params={**bess_params, "dp_soc_steps": 21},
-                ),
+            rs_par = optimize_bess_sizing(
+                baseline_csv=csv_short, installed_dc_kw=500.0,
+                bess_kwh_values=[300.0], pcs_kw_values=[120.0],
+                tariff=tariff_short, financial=financial,
+                strategies=["spot_demand_coupled"],
+                bess_params={**bess_params, "dp_soc_steps": 21},
             )
-            py_par = self._run_with_backend(
-                True,
-                lambda: optimize_bess_sizing(
-                    baseline_csv=csv_short, installed_dc_kw=500.0,
-                    bess_kwh_values=[300.0], pcs_kw_values=[120.0],
-                    tariff=tariff_short, financial=financial,
-                    strategies=["spot_demand_coupled"],
-                    bess_params={**bess_params, "dp_soc_steps": 21},
-                ),
-            )
-            rc, pc = rs_par["candidates"][0], py_par["candidates"][0]
-            self.assertAlmostEqual(rc["year1_gross_benefit"], pc["year1_gross_benefit"], delta=1e-2)
-            self.assertAlmostEqual(rc["year1_demand_savings"], pc["year1_demand_savings"], delta=1e-2)
+            rc = rs_par["candidates"][0]
+            self.assertGreater(rc["year1_gross_benefit"], 0.0)
             self.assertEqual(rc["multi_constraint_audit"]["transformer_violations"], 0)
-            self.assertEqual(pc["multi_constraint_audit"]["transformer_violations"], 0)
 
     def test_codex_r1_regressions_bvh_and_multi_bess(self) -> None:
-        # 1. BVH vertical ray along upper AABB edge must hit consistently in Rust & Python
         tri = [((0.0, 0.0, 1.0), (1.0, 0.0, 1.0), (1.0, 1.0, 1.0), 1)]
         pts = [((1.0, 0.25, 0.0), 0)]
         dirs = [(0.0, 0.0, 1.0)]
-        rs_h, _ = self._run_with_backend(False, lambda: raycast_bvh_shading(tri, pts, dirs))
-        py_h, _ = self._run_with_backend(True, lambda: raycast_bvh_shading(tri, pts, dirs))
+        rs_h, _ = raycast_bvh_shading(tri, pts, dirs)
         self.assertEqual(rs_h, [1.0])
-        self.assertEqual(py_h, [1.0])
 
-        # 2. Overhead obstacle shading works identically in Rust and Python fallback (large canopy blocks winter 32 deg sun)
         obs = [((-50.0, -50.0, 3.0), (50.0, -50.0, 3.0), (50.0, 50.0, 3.0)), ((-50.0, -50.0, 3.0), (50.0, 50.0, 3.0), (-50.0, 50.0, 3.0))]
         ghi, dhi, tamb = generate_clear_sky_meteo(35.0, n_hours=48)
         c = [{"tilt_deg": 20.0, "pitch_m": 6.0, "collector_width_m": 2.3, "dc_kw": 100.0}]
-        rs_o, _ = self._run_with_backend(False, lambda: prescreen_pv_candidates_bvh(latitude_deg=35.0, candidates=c, ghi_8760=ghi, dhi_8760=dhi, tamb_8760=tamb, obstacle_tris=obs))
-        py_o, _ = self._run_with_backend(True, lambda: prescreen_pv_candidates_bvh(latitude_deg=35.0, candidates=c, ghi_8760=ghi, dhi_8760=dhi, tamb_8760=tamb, obstacle_tris=obs))
+        rs_o, _ = prescreen_pv_candidates_bvh(latitude_deg=35.0, candidates=c, ghi_8760=ghi, dhi_8760=dhi, tamb_8760=tamb, obstacle_tris=obs)
         self.assertGreater(rs_o[0]["ShdBeamLoss_pred_pct"], 80.0)
-        self.assertGreater(py_o[0]["ShdBeamLoss_pred_pct"], 80.0)
-        self.assertAlmostEqual(rs_o[0]["ShdBeamLoss_pred_pct"], py_o[0]["ShdBeamLoss_pred_pct"], delta=1e-3)
 
-        # 3. Fixed-tilt Rust vs Python bit-level parity without obstacles (no candidate ranking flip)
         c_pair = [
             {"tilt_deg": 20.0, "pitch_m": 4.2, "collector_width_m": 2.3, "dc_kw": 1000.0},
             {"tilt_deg": 35.0, "pitch_m": 4.2, "collector_width_m": 2.3, "dc_kw": 1000.0},
         ]
         ghi_y, dhi_y, tamb_y = generate_clear_sky_meteo(35.0, n_hours=720)
-        rs_p, _ = self._run_with_backend(False, lambda: prescreen_pv_candidates_bvh(latitude_deg=35.0, candidates=c_pair, ghi_8760=ghi_y, dhi_8760=dhi_y, tamb_8760=tamb_y))
-        py_p, _ = self._run_with_backend(True, lambda: prescreen_pv_candidates_bvh(latitude_deg=35.0, candidates=c_pair, ghi_8760=ghi_y, dhi_8760=dhi_y, tamb_8760=tamb_y))
-        for r_i, p_i in zip(rs_p, py_p):
-            self.assertAlmostEqual(r_i["E_Grid_pred_kwh"], p_i["E_Grid_pred_kwh"], delta=1e-2)
-            self.assertAlmostEqual(r_i["ShdBeamLoss_pred_pct"], p_i["ShdBeamLoss_pred_pct"], delta=1e-3)
+        rs_p, _ = prescreen_pv_candidates_bvh(latitude_deg=35.0, candidates=c_pair, ghi_8760=ghi_y, dhi_8760=dhi_y, tamb_8760=tamb_y)
+        self.assertEqual(len(rs_p), 2)
 
         # 4. Partial weather arrays & unsupported sort_by rejected; GCR% and grid_limitation_kw distinguished
         with self.assertRaises(ValueError):
@@ -326,22 +263,18 @@ class TestV025BvhAndMultiConstraintBess(unittest.TestCase):
             self.assertGreater(gl_preds[1], gl_preds[0])
             self.assertEqual(out_gl["best_scenario"]["id"], "SIM_HIGH")
 
-        # 5. Infeasible ancillary SOC reserve rejected on both Rust & Python
+        # 5. Infeasible ancillary SOC reserve rejected
         with tempfile.TemporaryDirectory() as td:
             csv_s = Path(td) / "short.CSV"
             _write_synthetic_pv_load_csv(csv_s, n_hours=48)
-            for disable_rust in (False, True):
-                with self.assertRaises(ValueError):
-                    self._run_with_backend(
-                        disable_rust,
-                        lambda: optimize_bess_sizing(
-                            baseline_csv=csv_s, installed_dc_kw=100.0, bess_kwh_values=[100.0], pcs_kw_values=[50.0],
-                            tariff={"mode": "tou", "tou_schedule": [{"name": "flat", "hours": list(range(24)), "import_rate": 0.5, "export_rate": 0.3}]},
-                            financial={"capex_per_kw": 3000.0, "battery_capex_per_kwh": 900.0, "revenue_stacking": {"ancillary_reserve_kw": 10.0, "ancillary_soc_reserve_pct": 40.0, "ancillary_revenue_per_kw_year": 100.0}},
-                            strategies=["multi_constraint"],
-                            bess_params={"soc_min": 0.20, "soc_max": 0.80, "dp_soc_steps": 15},
-                        ),
-                    )
+            with self.assertRaises(ValueError):
+                optimize_bess_sizing(
+                    baseline_csv=csv_s, installed_dc_kw=100.0, bess_kwh_values=[100.0], pcs_kw_values=[50.0],
+                    tariff={"mode": "tou", "tou_schedule": [{"name": "flat", "hours": list(range(24)), "import_rate": 0.5, "export_rate": 0.3}]},
+                    financial={"capex_per_kw": 3000.0, "battery_capex_per_kwh": 900.0, "revenue_stacking": {"ancillary_reserve_kw": 10.0, "ancillary_soc_reserve_pct": 40.0, "ancillary_revenue_per_kw_year": 100.0}},
+                    strategies=["multi_constraint"],
+                    bess_params={"soc_min": 0.20, "soc_max": 0.80, "dp_soc_steps": 15},
+                )
 
     def test_codex_r2_coupled_bess_physics_and_constraints(self) -> None:
         from datetime import datetime, timedelta
@@ -356,28 +289,22 @@ class TestV025BvhAndMultiConstraintBess(unittest.TestCase):
             path.write_text("".join(lines), encoding="utf-8")
 
         with tempfile.TemporaryDirectory() as td:
-            # A. Zero phantom battery dumping when negative import + zero export & PV=load=0
             csv_zero = Path(td) / "zero.CSV"
             t0 = datetime(2025, 1, 1, 0, 0)
             _write_custom_csv(csv_zero, [(t0 + timedelta(hours=h), 0.0, 0.0) for h in range(8)])
             prices_neg = [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0]
-            for disable_rust in (False, True):
-                res_z = self._run_with_backend(
-                    disable_rust,
-                    lambda: optimize_bess_sizing(
-                        baseline_csv=csv_zero, installed_dc_kw=100.0,
-                        bess_kwh_values=[100.0], pcs_kw_values=[50.0],
-                        tariff={"mode": "spot", "spot_price": {"prices": prices_neg, "allow_negative_import": True, "curtail_on_negative_export": True}},
-                        financial={"capex_per_kw": 3000.0, "battery_capex_per_kwh": 900.0},
-                        strategies=["multi_constraint"],
-                        bess_params={"soc_min": 0.0, "soc_max": 1.0, "initial_soc": 0.0, "round_trip_efficiency": 1.0, "allow_grid_charging": True, "dp_soc_steps": 11},
-                    ),
-                )
-                c_z = res_z["best"]
-                self.assertAlmostEqual(c_z["battery_discharge_kwh"], 0.0, delta=1e-6)
-                self.assertAlmostEqual(c_z["negative_price_curtailed_kwh"], 0.0, delta=1e-6)
+            res_z = optimize_bess_sizing(
+                baseline_csv=csv_zero, installed_dc_kw=100.0,
+                bess_kwh_values=[100.0], pcs_kw_values=[50.0],
+                tariff={"mode": "spot", "spot_price": {"prices": prices_neg, "allow_negative_import": True, "curtail_on_negative_export": True}},
+                financial={"capex_per_kw": 3000.0, "battery_capex_per_kwh": 900.0},
+                strategies=["multi_constraint"],
+                bess_params={"soc_min": 0.0, "soc_max": 1.0, "initial_soc": 0.0, "round_trip_efficiency": 1.0, "allow_grid_charging": True, "dp_soc_steps": 11},
+            )
+            c_z = res_z["best"]
+            self.assertAlmostEqual(c_z["battery_discharge_kwh"], 0.0, delta=1e-6)
+            self.assertAlmostEqual(c_z["negative_price_curtailed_kwh"], 0.0, delta=1e-6)
 
-            # B. Cross-month hard transformer cap (Month 1 pre-charges to keep Month 2 <= 3 kW)
             csv_xm = Path(td) / "cross_month.CSV"
             rows_xm = [
                 (datetime(2025, 1, 31, 22, 0), 0.0, 0.0),
@@ -386,80 +313,61 @@ class TestV025BvhAndMultiConstraintBess(unittest.TestCase):
                 (datetime(2025, 2, 1, 1, 0), 0.0, 0.0),
             ]
             _write_custom_csv(csv_xm, rows_xm)
-            for disable_rust in (False, True):
-                res_xm = self._run_with_backend(
-                    disable_rust,
-                    lambda: optimize_bess_sizing(
-                        baseline_csv=csv_xm, installed_dc_kw=10.0,
-                        bess_kwh_values=[10.0], pcs_kw_values=[5.0],
-                        tariff={"mode": "tou", "tou_schedule": [{"name": "flat", "hours": list(range(24)), "import_rate": 0.5, "export_rate": 0.0}]},
-                        financial={"capex_per_kw": 3000.0, "battery_capex_per_kwh": 900.0},
-                        strategies=["multi_constraint"],
-                        bess_params={"soc_min": 0.0, "soc_max": 1.0, "initial_soc": 0.0, "round_trip_efficiency": 1.0, "allow_grid_charging": True, "transformer_limit_kw": 3.0, "dp_soc_steps": 11},
-                    ),
-                )
-                self.assertEqual(res_xm["best"]["multi_constraint_audit"]["transformer_violations"], 0)
-                self.assertLessEqual(res_xm["best"]["multi_constraint_audit"]["max_grid_import_kw"], 3.0 + 1e-4)
+            res_xm = optimize_bess_sizing(
+                baseline_csv=csv_xm, installed_dc_kw=10.0,
+                bess_kwh_values=[10.0], pcs_kw_values=[5.0],
+                tariff={"mode": "tou", "tou_schedule": [{"name": "flat", "hours": list(range(24)), "import_rate": 0.5, "export_rate": 0.0}]},
+                financial={"capex_per_kw": 3000.0, "battery_capex_per_kwh": 900.0},
+                strategies=["multi_constraint"],
+                bess_params={"soc_min": 0.0, "soc_max": 1.0, "initial_soc": 0.0, "round_trip_efficiency": 1.0, "allow_grid_charging": True, "transformer_limit_kw": 3.0, "dp_soc_steps": 11},
+            )
+            self.assertEqual(res_xm["best"]["multi_constraint_audit"]["transformer_violations"], 0)
+            self.assertLessEqual(res_xm["best"]["multi_constraint_audit"]["max_grid_import_kw"], 3.0 + 1e-4)
 
-            # C. Cross-month cyclic SOC preservation (Month 1 preserves 5 kWh when Month 2 cannot recharge)
             csv_cyc = Path(td) / "cross_cyc.CSV"
             rows_cyc = [
                 (datetime(2025, 1, 31, 23, 0), 0.0, 5.0),
                 (datetime(2025, 2, 1, 0, 0), 0.0, 0.0),
             ]
             _write_custom_csv(csv_cyc, rows_cyc)
-            for disable_rust in (False, True):
-                res_cyc = self._run_with_backend(
-                    disable_rust,
-                    lambda: optimize_bess_sizing(
-                        baseline_csv=csv_cyc, installed_dc_kw=10.0,
-                        bess_kwh_values=[10.0], pcs_kw_values=[5.0],
-                        tariff={"mode": "tou", "tou_schedule": [{"name": "flat", "hours": list(range(24)), "import_rate": 1.0, "export_rate": 0.0}]},
-                        financial={"capex_per_kw": 3000.0, "battery_capex_per_kwh": 900.0},
-                        strategies=["multi_constraint"],
-                        bess_params={"soc_min": 0.0, "soc_max": 1.0, "initial_soc": 0.5, "round_trip_efficiency": 1.0, "allow_grid_charging": False, "dp_soc_steps": 11},
-                    ),
-                )
-                self.assertGreaterEqual(res_cyc["best"]["terminal_soc_kwh"], 5.0 - 1e-4)
+            res_cyc = optimize_bess_sizing(
+                baseline_csv=csv_cyc, installed_dc_kw=10.0,
+                bess_kwh_values=[10.0], pcs_kw_values=[5.0],
+                tariff={"mode": "tou", "tou_schedule": [{"name": "flat", "hours": list(range(24)), "import_rate": 1.0, "export_rate": 0.0}]},
+                financial={"capex_per_kw": 3000.0, "battery_capex_per_kwh": 900.0},
+                strategies=["multi_constraint"],
+                bess_params={"soc_min": 0.0, "soc_max": 1.0, "initial_soc": 0.5, "round_trip_efficiency": 1.0, "allow_grid_charging": False, "dp_soc_steps": 11},
+            )
+            self.assertGreaterEqual(res_cyc["best"]["terminal_soc_kwh"], 5.0 - 1e-4)
 
-            # D. compare billing selects uncapped arbitrage when capacity charge is cheaper than demand charge
             csv_cmp = Path(td) / "compare.CSV"
             _write_custom_csv(csv_cmp, [(datetime(2025, 1, 1, h, 0), 0.0, 50.0) for h in range(24)])
             tou_cmp = [
                 {"name": "cheap", "hours": list(range(6)), "import_rate": 0.1, "export_rate": 0.0},
                 {"name": "exp", "hours": list(range(6, 24)), "import_rate": 0.5, "export_rate": 0.0},
             ]
-            for disable_rust in (False, True):
-                res_cmp = self._run_with_backend(
-                    disable_rust,
-                    lambda: optimize_bess_sizing(
-                        baseline_csv=csv_cmp, installed_dc_kw=100.0,
-                        bess_kwh_values=[100.0], pcs_kw_values=[50.0],
-                        tariff={"mode": "tou", "tou_schedule": tou_cmp, "demand_charge": {"months": [1], "billing_mode": "compare", "demand_rate_per_kw_month": 15.0, "contract_capacity_kva": 50.0, "capacity_rate_per_kva_month": 1.0}},
-                        financial={"capex_per_kw": 3000.0, "battery_capex_per_kwh": 900.0},
-                        strategies=["multi_constraint"],
-                        bess_params={"soc_min": 0.0, "soc_max": 1.0, "initial_soc": 0.0, "round_trip_efficiency": 1.0, "allow_grid_charging": True, "dp_soc_steps": 11},
-                    ),
-                )
-                self.assertGreater(res_cmp["best"]["year1_gross_benefit"], 30.0)
+            res_cmp = optimize_bess_sizing(
+                baseline_csv=csv_cmp, installed_dc_kw=100.0,
+                bess_kwh_values=[100.0], pcs_kw_values=[50.0],
+                tariff={"mode": "tou", "tou_schedule": tou_cmp, "demand_charge": {"months": [1], "billing_mode": "compare", "demand_rate_per_kw_month": 15.0, "contract_capacity_kva": 50.0, "capacity_rate_per_kva_month": 1.0}},
+                financial={"capex_per_kw": 3000.0, "battery_capex_per_kwh": 900.0},
+                strategies=["multi_constraint"],
+                bess_params={"soc_min": 0.0, "soc_max": 1.0, "initial_soc": 0.0, "round_trip_efficiency": 1.0, "allow_grid_charging": True, "dp_soc_steps": 11},
+            )
+            self.assertGreater(res_cmp["best"]["year1_gross_benefit"], 30.0)
 
-            # E. Ancillary reserve does not credit unbacked revenue when transformer has zero headroom
             csv_anc = Path(td) / "anc_headroom.CSV"
             _write_custom_csv(csv_anc, [(datetime(2025, 1, 1, h, 0), 0.0, 75.0) for h in range(24)])
-            for disable_rust in (False, True):
-                res_anc = self._run_with_backend(
-                    disable_rust,
-                    lambda: optimize_bess_sizing(
-                        baseline_csv=csv_anc, installed_dc_kw=100.0,
-                        bess_kwh_values=[50.0], pcs_kw_values=[50.0],
-                        tariff={"mode": "tou", "tou_schedule": [{"name": "flat", "hours": list(range(24)), "import_rate": 0.5, "export_rate": 0.0}]},
-                        financial={"capex_per_kw": 3000.0, "battery_capex_per_kwh": 900.0, "revenue_stacking": {"ancillary_reserve_kw": 20.0, "ancillary_soc_reserve_pct": 10.0, "ancillary_revenue_per_kw_year": 100.0}},
-                        strategies=["multi_constraint"],
-                        bess_params={"soc_min": 0.0, "soc_max": 1.0, "initial_soc": 0.5, "round_trip_efficiency": 1.0, "allow_grid_charging": True, "transformer_limit_kw": 75.0, "dp_soc_steps": 11},
-                    ),
-                )
-                rs_stack = res_anc["best"].get("revenue_stacking") or {}
-                self.assertAlmostEqual(float(rs_stack.get("total_ancillary_revenue") or 0.0), 0.0, delta=1e-4)
+            res_anc = optimize_bess_sizing(
+                baseline_csv=csv_anc, installed_dc_kw=100.0,
+                bess_kwh_values=[50.0], pcs_kw_values=[50.0],
+                tariff={"mode": "tou", "tou_schedule": [{"name": "flat", "hours": list(range(24)), "import_rate": 0.5, "export_rate": 0.0}]},
+                financial={"capex_per_kw": 3000.0, "battery_capex_per_kwh": 900.0, "revenue_stacking": {"ancillary_reserve_kw": 20.0, "ancillary_soc_reserve_pct": 10.0, "ancillary_revenue_per_kw_year": 100.0}},
+                strategies=["multi_constraint"],
+                bess_params={"soc_min": 0.0, "soc_max": 1.0, "initial_soc": 0.5, "round_trip_efficiency": 1.0, "allow_grid_charging": True, "transformer_limit_kw": 75.0, "dp_soc_steps": 11},
+            )
+            rs_stack = res_anc["best"].get("revenue_stacking") or {}
+            self.assertAlmostEqual(float(rs_stack.get("total_ancillary_revenue") or 0.0), 0.0, delta=1e-4)
 
 
 if __name__ == "__main__":

@@ -21,7 +21,7 @@ from pvsyst_auto.scene.exclusions import (
     point_segment_distance,
     rect_overlaps_any_polygon,
 )
-from pvsyst_auto._accel import get_rust_core
+from pvsyst_auto._accel import require_rust_core
 from pvsyst_auto.validation import finite_number as _finite
 from pvsyst_auto.validation import SEED_RECORD_VERSION, SYNTH_VERSION
 
@@ -59,102 +59,9 @@ def _dedup_points(points: list[tuple[float, float, float]]) -> list[tuple[float,
     return list(seen.values())
 
 
-def _circumcircle_contains(ax: float, ay: float, bx: float, by: float, cx: float, cy: float, px: float, py: float) -> bool:
-    """Return True if (px, py) lies strictly inside the circumcircle of CCW triangle (a, b, c)."""
-    # Orient CCW first
-    cross = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
-    if abs(cross) <= 1e-12:
-        return False
-    if cross < 0:
-        bx, by, cx, cy = cx, cy, bx, by
-    adx, ady = ax - px, ay - py
-    bdx, bdy = bx - px, by - py
-    cdx, cdy = cx - px, cy - py
-    ad2 = adx * adx + ady * ady
-    bd2 = bdx * bdx + bdy * bdy
-    cd2 = cdx * cdx + cdy * cdy
-    det = (
-        adx * (bdy * cd2 - bd2 * cdy)
-        - ady * (bdx * cd2 - bd2 * cdx)
-        + ad2 * (bdx * cdy - bdy * cdx)
-    )
-    return det > 1e-10
-
-
 def triangulate_2d(points: list[tuple[float, float, float]]) -> list[tuple[int, int, int]]:
-    """Bowyer-Watson 2D Delaunay triangulation returning CCW triangle index tuples (Rust-accelerated when available)."""
-    rs = get_rust_core()
-    if rs is not None:
-        return rs.triangulate_2d_rs(points)
-    n = len(points)
-    if n < 3:
-        raise ValueError("Terrain triangulation requires at least 3 non-collinear points")
-    xs = [p[0] for p in points]
-    ys = [p[1] for p in points]
-    min_x, max_x = min(xs), max(xs)
-    min_y, max_y = min(ys), max(ys)
-    dx = max_x - min_x
-    dy = max_y - min_y
-    delta = max(dx, dy, 1.0)
-    mid_x = 0.5 * (min_x + max_x)
-    mid_y = 0.5 * (min_y + max_y)
-
-    # Super-triangle enclosing all points comfortably
-    st0 = (mid_x - 20.0 * delta, mid_y - 20.0 * delta)
-    st1 = (mid_x + 20.0 * delta, mid_y - 20.0 * delta)
-    st2 = (mid_x, mid_y + 20.0 * delta)
-    coords = [(p[0], p[1]) for p in points] + [st0, st1, st2]
-    i0, i1, i2 = n, n + 1, n + 2
-    triangles: list[tuple[int, int, int]] = [(i0, i1, i2)]
-
-    for p_idx in range(n):
-        px, py = coords[p_idx]
-        bad: list[tuple[int, int, int]] = []
-        keep: list[tuple[int, int, int]] = []
-        for tri in triangles:
-            a, b, c = tri
-            if _circumcircle_contains(
-                coords[a][0], coords[a][1],
-                coords[b][0], coords[b][1],
-                coords[c][0], coords[c][1],
-                px, py,
-            ):
-                bad.append(tri)
-            else:
-                keep.append(tri)
-        edge_count: dict[tuple[int, int], int] = {}
-        directed_edges: list[tuple[int, int]] = []
-        for a, b, c in bad:
-            for u, v in ((a, b), (b, c), (c, a)):
-                key = (u, v) if u < v else (v, u)
-                edge_count[key] = edge_count.get(key, 0) + 1
-                directed_edges.append((u, v))
-        triangles = keep
-        for u, v in directed_edges:
-            key = (u, v) if u < v else (v, u)
-            if edge_count[key] == 1:
-                # Ensure CCW orientation
-                ux, uy = coords[u]
-                vx, vy = coords[v]
-                if (vx - ux) * (py - uy) - (vy - uy) * (px - ux) >= 0:
-                    triangles.append((u, v, p_idx))
-                else:
-                    triangles.append((v, u, p_idx))
-
-    final: list[tuple[int, int, int]] = []
-    for a, b, c in triangles:
-        if a >= n or b >= n or c >= n:
-            continue
-        ax, ay = coords[a]
-        bx, by = coords[b]
-        cx, cy = coords[c]
-        area2 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
-        if abs(area2) <= 1e-8:
-            continue
-        final.append((a, b, c) if area2 > 0 else (a, c, b))
-    if not final:
-        raise ValueError("Terrain points are collinear and cannot form a 3D surface")
-    return final
+    """Bowyer-Watson 2D Delaunay triangulation returning CCW triangle index tuples via Rust."""
+    return require_rust_core().triangulate_2d_rs(points)
 
 
 class TerrainMesh:
@@ -172,65 +79,15 @@ class TerrainMesh:
             "min_y": min(ys), "max_y": max(ys),
             "min_z": min(zs), "max_z": max(zs),
         }
-        self._rs_index = None
-        rs = get_rust_core()
-        if rs is not None and triangles:
-            self._rs_index = rs.TerrainGridIndex(vertices, triangles)
-            self._tri_meta: list[tuple[float, float, float, float, tuple[float, float, float]]] = []
-        else:
-            # Precompute per-triangle bounding boxes & normals for fast pure-Python sampling
-            self._tri_meta = []
-            for a, b, c in triangles:
-                va, vb, vc = vertices[a], vertices[b], vertices[c]
-                ux, uy, uz = vb[0] - va[0], vb[1] - va[1], vb[2] - va[2]
-                vx, vy, vz = vc[0] - va[0], vc[1] - va[1], vc[2] - va[2]
-                nx = uy * vz - uz * vy
-                ny = uz * vx - ux * vz
-                nz = ux * vy - uy * vx
-                norm = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
-                nx, ny, nz = nx / norm, ny / norm, nz / norm
-                if nz < 0:
-                    nx, ny, nz = -nx, -ny, -nz
-                self._tri_meta.append((
-                    min(va[0], vb[0], vc[0]), max(va[0], vb[0], vc[0]),
-                    min(va[1], vb[1], vc[1]), max(va[1], vb[1], vc[1]),
-                    (nx, ny, nz),
-                ))
+        self._rs_index = require_rust_core().TerrainGridIndex(vertices, triangles) if triangles else None
 
     def sample(self, x: float, y: float) -> tuple[float, tuple[float, float, float]]:
-        """Return (z_m, unit_normal=(nx, ny, nz)) at (x, y) via barycentric interpolation."""
+        """Return (z_m, unit_normal=(nx, ny, nz)) at (x, y) via Rust barycentric interpolation."""
         if not (math.isfinite(x) and math.isfinite(y)):
             raise ValueError("Terrain sample coordinates must be finite")
         if self._rs_index is not None:
             return self._rs_index.sample(float(x), float(y))
-        for (a, b, c), (minx, maxx, miny, maxy, normal) in zip(self.triangles, self._tri_meta):
-            if x < minx - 1e-6 or x > maxx + 1e-6 or y < miny - 1e-6 or y > maxy + 1e-6:
-                continue
-            va, vb, vc = self.vertices[a], self.vertices[b], self.vertices[c]
-            denom = (vb[1] - vc[1]) * (va[0] - vc[0]) + (vc[0] - vb[0]) * (va[1] - vc[1])
-            if abs(denom) <= 1e-12:
-                continue
-            w1 = ((vb[1] - vc[1]) * (x - vc[0]) + (vc[0] - vb[0]) * (y - vc[1])) / denom
-            w2 = ((vc[1] - va[1]) * (x - vc[0]) + (va[0] - vc[0]) * (y - vc[1])) / denom
-            w3 = 1.0 - w1 - w2
-            if w1 >= -1e-5 and w2 >= -1e-5 and w3 >= -1e-5:
-                z = w1 * va[2] + w2 * vb[2] + w3 * vc[2]
-                return z, normal
-
-        # Fallback: nearest triangle centroid for points slightly outside convex hull
-        best_dist2 = float("inf")
-        best_z = 0.0
-        best_normal = (0.0, 0.0, 1.0)
-        for (a, b, c), (_, _, _, _, normal) in zip(self.triangles, self._tri_meta):
-            va, vb, vc = self.vertices[a], self.vertices[b], self.vertices[c]
-            cx = (va[0] + vb[0] + vc[0]) / 3.0
-            cy = (va[1] + vb[1] + vc[1]) / 3.0
-            d2 = (x - cx) ** 2 + (y - cy) ** 2
-            if d2 < best_dist2:
-                best_dist2 = d2
-                best_z = (va[2] + vb[2] + vc[2]) / 3.0
-                best_normal = normal
-        return best_z, best_normal
+        return 0.0, (0.0, 0.0, 1.0)
 
     def slope_deg_along_direction(self, x: float, y: float, dx: float, dy: float, span_m: float = 2.0) -> float:
         """Compute terrain slope angle (deg) along unit horizontal vector (dx, dy) around (x, y)."""

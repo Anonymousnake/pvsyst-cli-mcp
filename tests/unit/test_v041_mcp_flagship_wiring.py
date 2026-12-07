@@ -112,27 +112,19 @@ class TestV041McpFlagshipWiring(unittest.TestCase):
                     scada_audit={"csv_name": "../outside.csv", "inv_rated_dc_kw": 110.0, "inv_rated_ac_kw": 100.0},
                 )
 
-            out_by_mode: dict[str, dict] = {}
-            for dis in ("0", "1"):
-                with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": dis}):
-                    d = diagnose_simulation_csv(sfi)
-                    # Undersized 300 kVA transformer on ~474 kVA winter peak (>1.5 pu) triggers thermal/current non-compliance!
-                    enriched = enrich_diagnostics_with_om(
-                        d,
-                        csv_path=sfi,
-                        workspace=ws,
-                        tx_thermal={"rated_kva": 300.0, "cooling_mode": "ONAN"},
-                        scada_audit={"csv_name": "site_scada.csv", "inv_rated_dc_kw": 110.0, "inv_rated_ac_kw": 100.0},
-                    )
-                    out_by_mode[dis] = enriched
-
-            self.assertEqual(out_by_mode["0"]["transformer_thermal"]["peak_hotspot_c"], out_by_mode["1"]["transformer_thermal"]["peak_hotspot_c"])
-            self.assertEqual(out_by_mode["0"]["scada_diagnostics"]["fault_summary"], out_by_mode["1"]["scada_diagnostics"]["fault_summary"])
-            self.assertFalse(out_by_mode["0"]["transformer_thermal"]["thermal_compliance"])
-            codes = {f["code"] for f in out_by_mode["0"]["findings"]}
+            d = diagnose_simulation_csv(sfi)
+            enriched = enrich_diagnostics_with_om(
+                d,
+                csv_path=sfi,
+                workspace=ws,
+                tx_thermal={"rated_kva": 300.0, "cooling_mode": "ONAN"},
+                scada_audit={"csv_name": "site_scada.csv", "inv_rated_dc_kw": 110.0, "inv_rated_ac_kw": 100.0},
+            )
+            self.assertFalse(enriched["transformer_thermal"]["thermal_compliance"])
+            codes = {f["code"] for f in enriched["findings"]}
             self.assertIn("TRANSFORMER_THERMAL_NONCOMPLIANT", codes)
             self.assertIn("SCADA_FLEET_FAULTS_DETECTED", codes)
-            self.assertTrue(out_by_mode["0"]["needs_review"])
+            self.assertTrue(enriched["needs_review"])
 
     def test_feasibility_study_pareto_dry_run_and_execute_with_excel(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

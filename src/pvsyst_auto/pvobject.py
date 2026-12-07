@@ -6,7 +6,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
-from pvsyst_auto._accel import get_rust_core
+from pvsyst_auto._accel import require_rust_core
 from pvsyst_auto.validation import NATIVE_TEXT, NATIVE_TEXT_OR_SEED, SEED_LABEL, TEXT_LABEL
 
 ASSIGNMENT = re.compile(r"^([ \t]*)([A-Za-z_][A-Za-z0-9_#]*)([ \t]*=[ \t]*)(.*?)([ \t]*)$")
@@ -143,57 +143,13 @@ class Profile(ObjectBlock):
 
 def objects(text: str, *, include_private: bool = False) -> list[ObjectBlock]:
     """Keep each field in its owning object, including root and nested Flags."""
-    rs = get_rust_core()
-    if rs is not None and hasattr(rs, "parse_pvobjects_rs"):
-        raw_blocks = rs.parse_pvobjects_rs(text, include_private)
-        return [
-            (Profile if obj_type == "TCubicProfile" else ObjectBlock)(
-                path, line_no, obj_type, fields, problems, end_line
-            )
-            for path, line_no, obj_type, end_line, problems, fields in raw_blocks
-        ]
-    stack: list[tuple[str, ObjectBlock]] = []
-    result = []
-    for index, line in enumerate(text.splitlines()):
-        owner = stack[-1][1].object_type if stack else None
-        closer = PRIVATE_CLOSE.get(owner)
-        stripped = line.strip()
-        if closer and (stripped == closer or (owner == "TVarSimul" and stripped.startswith(closer))):
-            stack.pop()[1].end_line = index + 1
-            continue
-        end = OBJECT_CLOSE.fullmatch(line)
-        if end:
-            kind = OBJECT_CLOSE_ALIAS.get(end[1], end[1])
-            if owner != kind:
-                raise ValueError(f"Unmatched object closing tag at line {index + 1}")
-            stack.pop()[1].end_line = index + 1
-            continue
-        match = ASSIGNMENT.fullmatch(line)
-        if not match:
-            continue
-        name, value = match[2], match[4]
-        pipe = (owner, name) == ("pvHydrCircuit", "Pipe") and value.isdecimal()
-        private = pipe or ((owner, name, value) in PRIVATE_OPEN and (value != "TBatchSimul" or len(stack) == 1))
-        if pipe:
-            value = "TPipe"
-        opens_object = (name.startswith("PVObject_") and re.fullmatch(r"pv\w+", value)) or value in ("TConverter", "TCubicProfile")
-        if owner == "TBatchSimul" and (opens_object or private or (name, value) == ("BatchSimul", "TBatchSimul")):
-            raise ValueError(f"Unclosed BatchSimul before line {index + 1}")
-        if opens_object or private:
-            if len(stack) >= 64:
-                raise ValueError("Object nesting exceeds 64 supported levels")
-            if stack and isinstance(stack[-1][1], Profile):
-                stack[-1][1].problems.append("Nested objects inside curves are unsupported")
-            path = "/".join([item[0] for item in stack[1:]] + [name]) if stack else ""
-            block = (Profile if value == "TCubicProfile" else ObjectBlock)(path, index + 1, value)
-            if not private or include_private:
-                result.append(block)
-            stack.append((name, block))
-        elif stack:
-            stack[-1][1].fields.setdefault(name, []).append((index, value))
-    if stack:
-        raise ValueError("Unclosed component object")
-    return result
+    raw_blocks = require_rust_core().parse_pvobjects_rs(text, include_private)
+    return [
+        (Profile if obj_type == "TCubicProfile" else ObjectBlock)(
+            path, line_no, obj_type, fields, problems, end_line
+        )
+        for path, line_no, obj_type, end_line, problems, fields in raw_blocks
+    ]
 
 
 def root_block(text_or_lines: str | list[str], bounds: tuple[int, int] | None = None) -> ObjectBlock:

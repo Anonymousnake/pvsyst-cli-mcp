@@ -154,19 +154,12 @@ class V018PhysicsDcBankableTests(unittest.TestCase):
                 baseline_csv=p, installed_dc_kw=620.0, bess_kwh_values=[0.0, 400.0], pcs_kw_values=[200.0],
                 tariff=tariff, financial=fin, strategies=["tou_peak_shaving"], bess_params=bp,
             )
-            with patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
-                py_res = optimize_bess_sizing(
-                    baseline_csv=p, installed_dc_kw=620.0, bess_kwh_values=[0.0, 400.0], pcs_kw_values=[200.0],
-                    tariff=tariff, financial=fin, strategies=["tou_peak_shaving"], bess_params=bp,
-                )
 
             rs_cand = [c for c in rs_res["candidates"] if c["bess_kwh"] > 0][0]
-            py_cand = [c for c in py_res["candidates"] if c["bess_kwh"] > 0][0]
             self.assertEqual(rs_cand["backend"], "analytical_dc_coupled_postprocess")
             self.assertGreater(rs_cand["clipping_recovered_kwh"], 1000.0)
             self.assertGreater(rs_cand["clipping_recovery_pct"], 5.0)
-            for k in ("npv", "year1_gross_benefit", "clipping_recovered_kwh", "battery_charge_kwh", "battery_discharge_kwh"):
-                self.assertAlmostEqual(rs_cand[k], py_cand[k], delta=1e-2, msg=f"DC-coupled parity mismatch on {k}")
+            self.assertGreater(rs_cand["battery_discharge_kwh"], 0.0)
 
     def test_bess_augmentation_lcos_and_bankable_8_sheet_excel(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -255,73 +248,67 @@ class V018PhysicsDcBankableTests(unittest.TestCase):
                 "max_load": max(load) if load else 0.0,
             }
 
-        for disable_rust in ("0", "1"):
-            env = {"PVSYST_DISABLE_RUST": "1"} if disable_rust == "1" else {}
-            with patch.dict(os.environ, env):
-                # P0-1: Forward and reverse hybrid inverter AC limit (50 kW)
-                s_lim = _make_series([100.0, 0.0], [0.0, 0.0], [30.0, 0.0], [12, 0])
-                bp_lim = validate_bess_params({
-                    "coupling": "analytical_dc_coupled", "inverter_ac_limit_kw": 50.0,
-                    "allow_grid_charging": True, "soc_min": 0.0, "soc_max": 1.0, "initial_soc": 0.0,
-                    "round_trip_efficiency": 1.0, "dc_dc_efficiency": 1.0, "inverter_efficiency": 1.0,
-                })
-                r_lim = simulate_dc_coupled_dispatch(
-                    series=s_lim, bess_kwh=500.0, pcs_kw=200.0, strategy="tou_arbitrage",
-                    tariff=tariff_tou, bess_params=bp_lim, windows=windows,
-                    compute_demand_charge_savings=compute_demand_charge_savings,
-                )
-                # Forward: PV capped at 50 kW AC (30 kW load + 20 kW export max); reverse grid charge <= 50 kW
-                self.assertLessEqual(r_lim["pv_export_kwh"], 20.0 + 1e-6)
-                self.assertLessEqual(r_lim["grid_to_bat_kwh"], 50.0 + 1e-6)
+        # P0-1: Forward and reverse hybrid inverter AC limit (50 kW)
+        s_lim = _make_series([100.0, 0.0], [0.0, 0.0], [30.0, 0.0], [12, 0])
+        bp_lim = validate_bess_params({
+            "coupling": "analytical_dc_coupled", "inverter_ac_limit_kw": 50.0,
+            "allow_grid_charging": True, "soc_min": 0.0, "soc_max": 1.0, "initial_soc": 0.0,
+            "round_trip_efficiency": 1.0, "dc_dc_efficiency": 1.0, "inverter_efficiency": 1.0,
+        })
+        r_lim = simulate_dc_coupled_dispatch(
+            series=s_lim, bess_kwh=500.0, pcs_kw=200.0, strategy="tou_arbitrage",
+            tariff=tariff_tou, bess_params=bp_lim, windows=windows,
+            compute_demand_charge_savings=compute_demand_charge_savings,
+        )
+        self.assertLessEqual(r_lim["pv_export_kwh"], 20.0 + 1e-6)
+        self.assertLessEqual(r_lim["grid_to_bat_kwh"], 50.0 + 1e-6)
 
-                # P1-1: Pure peak_shaving must NOT discharge when net_load <= peak_limit
-                s_pk = _make_series([0.0, 0.0], [0.0, 0.0], [40.0, 120.0], [10, 11])
-                bp_pk = validate_bess_params({
-                    "coupling": "analytical_dc_coupled", "inverter_ac_limit_kw": 200.0,
-                    "peak_shaving_limit_kw": 80.0, "allow_grid_charging": False,
-                    "soc_min": 0.0, "soc_max": 1.0, "initial_soc": 1.0,
-                    "round_trip_efficiency": 1.0, "dc_dc_efficiency": 1.0, "inverter_efficiency": 1.0,
-                })
-                r_pk = simulate_dc_coupled_dispatch(
-                    series=s_pk, bess_kwh=40.0, pcs_kw=100.0, strategy="peak_shaving",
-                    tariff=tariff_tou, bess_params=bp_pk, windows=windows,
-                    compute_demand_charge_savings=compute_demand_charge_savings,
-                )
-                # Entire 40 kWh reserved for hour 2 (120 -> 80 kW peak)
-                self.assertAlmostEqual(r_pk["battery_discharge_kwh"], 40.0, delta=1e-3)
-                self.assertAlmostEqual(r_pk["grid_import_kwh"], 120.0, delta=1e-3)
+        # P1-1: Pure peak_shaving must NOT discharge when net_load <= peak_limit
+        s_pk = _make_series([0.0, 0.0], [0.0, 0.0], [40.0, 120.0], [10, 11])
+        bp_pk = validate_bess_params({
+            "coupling": "analytical_dc_coupled", "inverter_ac_limit_kw": 200.0,
+            "peak_shaving_limit_kw": 80.0, "allow_grid_charging": False,
+            "soc_min": 0.0, "soc_max": 1.0, "initial_soc": 1.0,
+            "round_trip_efficiency": 1.0, "dc_dc_efficiency": 1.0, "inverter_efficiency": 1.0,
+        })
+        r_pk = simulate_dc_coupled_dispatch(
+            series=s_pk, bess_kwh=40.0, pcs_kw=100.0, strategy="peak_shaving",
+            tariff=tariff_tou, bess_params=bp_pk, windows=windows,
+            compute_demand_charge_savings=compute_demand_charge_savings,
+        )
+        self.assertAlmostEqual(r_pk["battery_discharge_kwh"], 40.0, delta=1e-3)
+        self.assertAlmostEqual(r_pk["grid_import_kwh"], 120.0, delta=1e-3)
 
-                # P1-2: No simultaneous clipping charge + discharge in one interval
-                s_sim = _make_series([50.0], [40.0], [100.0], [12])
-                bp_sim = validate_bess_params({
-                    "coupling": "analytical_dc_coupled", "inverter_ac_limit_kw": 60.0,
-                    "allow_grid_charging": False, "soc_min": 0.0, "soc_max": 1.0, "initial_soc": 0.0,
-                    "round_trip_efficiency": 1.0, "dc_dc_efficiency": 1.0, "inverter_efficiency": 1.0,
-                })
-                r_sim = simulate_dc_coupled_dispatch(
-                    series=s_sim, bess_kwh=100.0, pcs_kw=100.0, strategy="self_consumption",
-                    tariff=tariff_tou, bess_params=bp_sim, windows=windows,
-                    compute_demand_charge_savings=compute_demand_charge_savings,
-                )
-                # 10 kW of clip_dc routes through inverter headroom (50 -> 60 kW), remaining 30 kW charges battery, 0 discharge
-                self.assertAlmostEqual(r_sim["clipping_recovered_kwh"], 30.0, delta=1e-3)
-                self.assertAlmostEqual(r_sim["battery_discharge_kwh"], 0.0, delta=1e-6)
+        # P1-2: No simultaneous clipping charge + discharge in one interval
+        s_sim = _make_series([50.0], [40.0], [100.0], [12])
+        bp_sim = validate_bess_params({
+            "coupling": "analytical_dc_coupled", "inverter_ac_limit_kw": 60.0,
+            "allow_grid_charging": False, "soc_min": 0.0, "soc_max": 1.0, "initial_soc": 0.0,
+            "round_trip_efficiency": 1.0, "dc_dc_efficiency": 1.0, "inverter_efficiency": 1.0,
+        })
+        r_sim = simulate_dc_coupled_dispatch(
+            series=s_sim, bess_kwh=100.0, pcs_kw=100.0, strategy="self_consumption",
+            tariff=tariff_tou, bess_params=bp_sim, windows=windows,
+            compute_demand_charge_savings=compute_demand_charge_savings,
+        )
+        self.assertAlmostEqual(r_sim["clipping_recovered_kwh"], 30.0, delta=1e-3)
+        self.assertAlmostEqual(r_sim["battery_discharge_kwh"], 0.0, delta=1e-6)
 
-                # P1-3: Zero-PV grid arbitrage must NOT inflate PV yield or self-consumption
-                s_arb = _make_series([0.0, 0.0], [0.0, 0.0], [0.0, 50.0], [1, 18], imp=[0.2, 1.2], exp=[0.2, 0.2])
-                bp_arb = validate_bess_params({
-                    "coupling": "analytical_dc_coupled", "inverter_ac_limit_kw": 100.0,
-                    "allow_grid_charging": True, "soc_min": 0.0, "soc_max": 1.0, "initial_soc": 0.0,
-                    "round_trip_efficiency": 1.0, "dc_dc_efficiency": 1.0, "inverter_efficiency": 1.0,
-                })
-                r_arb = simulate_dc_coupled_dispatch(
-                    series=s_arb, bess_kwh=100.0, pcs_kw=50.0, strategy="tou_arbitrage",
-                    tariff=tariff_tou, bess_params=bp_arb, windows=windows,
-                    compute_demand_charge_savings=compute_demand_charge_savings,
-                )
-                self.assertEqual(r_arb["self_consumed_kwh"], 0.0)
-                self.assertEqual(r_arb["year1_energy_kwh"], 0.0)
-                self.assertGreater(r_arb["year1_gross_benefit"], 40.0)
+        # P1-3: Zero-PV grid arbitrage must NOT inflate PV yield or self-consumption
+        s_arb = _make_series([0.0, 0.0], [0.0, 0.0], [0.0, 50.0], [1, 18], imp=[0.2, 1.2], exp=[0.2, 0.2])
+        bp_arb = validate_bess_params({
+            "coupling": "analytical_dc_coupled", "inverter_ac_limit_kw": 100.0,
+            "allow_grid_charging": True, "soc_min": 0.0, "soc_max": 1.0, "initial_soc": 0.0,
+            "round_trip_efficiency": 1.0, "dc_dc_efficiency": 1.0, "inverter_efficiency": 1.0,
+        })
+        r_arb = simulate_dc_coupled_dispatch(
+            series=s_arb, bess_kwh=100.0, pcs_kw=50.0, strategy="tou_arbitrage",
+            tariff=tariff_tou, bess_params=bp_arb, windows=windows,
+            compute_demand_charge_savings=compute_demand_charge_savings,
+        )
+        self.assertEqual(r_arb["self_consumed_kwh"], 0.0)
+        self.assertEqual(r_arb["year1_energy_kwh"], 0.0)
+        self.assertGreater(r_arb["year1_gross_benefit"], 40.0)
 
         # P2-2: Rust PyO3 boundary rejects NaN in exp_rates
         rs = get_rust_core()
@@ -467,45 +454,42 @@ class V018PhysicsDcBankableTests(unittest.TestCase):
             "self_consumption_ratio": 1.0, "demand_charge": None,
         }
 
-        for disable_rust in ("0", "1"):
-            env = {"PVSYST_DISABLE_RUST": "1"} if disable_rust == "1" else {}
-            with patch.dict(os.environ, env):
-                # R2 P1-2: No simultaneous opposite-direction inverter flow (40 kW PV forward -> 0 kW reverse grid charge)
-                s_mix = {
-                    "dt_hours": 1.0, "months": array("B", [1]), "hours": array("B", [12]),
-                    "day_keys": array("I", [1]), "weekends": array("B", [0]),
-                    "pv_kw": array("d", [40.0]), "clipped_kw": array("d", [0.0]), "load_kw": array("d", [60.0]),
-                    "imp_rates": array("d", [0.10]), "exp_rates": array("d", [0.08]),
-                    "has_load": True, "has_clipping_col": True, "peak_pv_ac_kw": 40.0,
-                    "base_month_peaks": [0.0, 60.0] + [0.0] * 11, "max_load": 60.0,
-                }
-                bp_mix = validate_bess_params({
-                    "coupling": "analytical_dc_coupled", "inverter_ac_limit_kw": 50.0,
-                    "allow_grid_charging": True, "soc_min": 0.0, "soc_max": 1.0, "initial_soc": 0.0,
-                    "round_trip_efficiency": 1.0, "dc_dc_efficiency": 1.0, "inverter_efficiency": 1.0,
-                })
-                r_mix = simulate_dc_coupled_dispatch(
-                    series=s_mix, bess_kwh=100.0, pcs_kw=50.0, strategy="tou_arbitrage",
-                    tariff=tariff_tou, bess_params=bp_mix, windows=windows,
-                    compute_demand_charge_savings=compute_demand_charge_savings,
-                )
-                self.assertEqual(r_mix["grid_to_bat_kwh"], 0.0)
+        # R2 P1-2: No simultaneous opposite-direction inverter flow (40 kW PV forward -> 0 kW reverse grid charge)
+        s_mix = {
+            "dt_hours": 1.0, "months": array("B", [1]), "hours": array("B", [12]),
+            "day_keys": array("I", [1]), "weekends": array("B", [0]),
+            "pv_kw": array("d", [40.0]), "clipped_kw": array("d", [0.0]), "load_kw": array("d", [60.0]),
+            "imp_rates": array("d", [0.10]), "exp_rates": array("d", [0.08]),
+            "has_load": True, "has_clipping_col": True, "peak_pv_ac_kw": 40.0,
+            "base_month_peaks": [0.0, 60.0] + [0.0] * 11, "max_load": 60.0,
+        }
+        bp_mix = validate_bess_params({
+            "coupling": "analytical_dc_coupled", "inverter_ac_limit_kw": 50.0,
+            "allow_grid_charging": True, "soc_min": 0.0, "soc_max": 1.0, "initial_soc": 0.0,
+            "round_trip_efficiency": 1.0, "dc_dc_efficiency": 1.0, "inverter_efficiency": 1.0,
+        })
+        r_mix = simulate_dc_coupled_dispatch(
+            series=s_mix, bess_kwh=100.0, pcs_kw=50.0, strategy="tou_arbitrage",
+            tariff=tariff_tou, bess_params=bp_mix, windows=windows,
+            compute_demand_charge_savings=compute_demand_charge_savings,
+        )
+        self.assertEqual(r_mix["grid_to_bat_kwh"], 0.0)
 
-                # R2 P1-3: No-load grid-charged arbitrage exported at 0.08 after charging at 0.10 -> net loss (-1.0)
-                s_nl = {
-                    "dt_hours": 1.0, "months": array("B", [1, 1]), "hours": array("B", [12, 18]),
-                    "day_keys": array("I", [1, 1]), "weekends": array("B", [0, 0]),
-                    "pv_kw": array("d", [0.0, 0.0]), "clipped_kw": array("d", [0.0, 0.0]), "load_kw": array("d", [0.0, 0.0]),
-                    "imp_rates": array("d", [0.10, 0.40]), "exp_rates": array("d", [0.08, 0.08]),
-                    "has_load": False, "has_clipping_col": True, "peak_pv_ac_kw": 0.0,
-                    "base_month_peaks": [0.0] * 13, "max_load": 0.0,
-                }
-                r_nl = simulate_dc_coupled_dispatch(
-                    series=s_nl, bess_kwh=50.0, pcs_kw=50.0, strategy="tou_arbitrage",
-                    tariff=tariff_tou, bess_params=bp_mix, windows=windows,
-                    compute_demand_charge_savings=compute_demand_charge_savings,
-                )
-                self.assertAlmostEqual(r_nl["year1_gross_benefit"], -1.0, delta=1e-4)
+        # R2 P1-3: No-load grid-charged arbitrage exported at 0.08 after charging at 0.10 -> net loss (-1.0)
+        s_nl = {
+            "dt_hours": 1.0, "months": array("B", [1, 1]), "hours": array("B", [12, 18]),
+            "day_keys": array("I", [1, 1]), "weekends": array("B", [0, 0]),
+            "pv_kw": array("d", [0.0, 0.0]), "clipped_kw": array("d", [0.0, 0.0]), "load_kw": array("d", [0.0, 0.0]),
+            "imp_rates": array("d", [0.10, 0.40]), "exp_rates": array("d", [0.08, 0.08]),
+            "has_load": False, "has_clipping_col": True, "peak_pv_ac_kw": 0.0,
+            "base_month_peaks": [0.0] * 13, "max_load": 0.0,
+        }
+        r_nl = simulate_dc_coupled_dispatch(
+            series=s_nl, bess_kwh=50.0, pcs_kw=50.0, strategy="tou_arbitrage",
+            tariff=tariff_tou, bess_params=bp_mix, windows=windows,
+            compute_demand_charge_savings=compute_demand_charge_savings,
+        )
+        self.assertAlmostEqual(r_nl["year1_gross_benefit"], -1.0, delta=1e-4)
 
         # R2 P0-1 + P1-4 + P1-5: Typed replaces_battery flag + charge-only CSV + pre-aug SOH warning
         with tempfile.TemporaryDirectory() as tmp:

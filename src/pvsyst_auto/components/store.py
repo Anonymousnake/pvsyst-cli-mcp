@@ -12,7 +12,7 @@ import threading
 import uuid
 from pathlib import Path
 
-from pvsyst_auto._accel import get_rust_core
+from pvsyst_auto._accel import require_rust_core
 from pvsyst_auto.pvobject import FIELD
 from pvsyst_auto.components.builder import (
     battery_curve_inventory,
@@ -521,7 +521,8 @@ class ComponentStore:
                     p = Path(de.path)
                     files_with_stat.append((p, (de.path, st.st_mtime_ns, st.st_size)))
             files_with_stat.sort(key=lambda item: item[0].name.casefold())
-        if len(files_with_stat) >= 2 and (rs := get_rust_core()) is not None and hasattr(rs, "scan_components_dir_rs"):
+        if len(files_with_stat) >= 2:
+            rs = require_rust_core()
             uncached = [
                 (p, ckey) for p, ckey in files_with_stat
                 if ckey not in self._meta_cache and len(p.name) <= 180 and p.name.rstrip(" .") == p.name

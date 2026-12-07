@@ -15,7 +15,7 @@ import threading
 from types import MappingProxyType
 from typing import Callable, Iterator
 
-from pvsyst_auto._accel import get_rust_core
+from pvsyst_auto._accel import require_rust_core
 
 _SFI_TIMESTAMP = re.compile(r"[0-9]{2}/[0-9]{2}/[0-9]{2} [0-9]{2}:[0-9]{2}")
 _HEADER_RE = re.compile(r"^\s*date[;,]", re.IGNORECASE)
@@ -169,10 +169,7 @@ def _parse_raw_via_rust(
 ) -> ColumnarResultTable | None:
     if decode_csv_bytes is not _DEFAULT_DECODE_CSV_BYTES or max_cells <= 0:
         return None
-    rs = get_rust_core()
-    if rs is None:
-        return None
-    parsed = rs.parse_sfi_csv_columnar(raw, bool(strict), bool(strict_numeric), int(max_cells))
+    parsed = require_rust_core().parse_sfi_csv_columnar(raw, bool(strict), bool(strict_numeric), int(max_cells))
     if parsed is None:
         return None
     headers, col_bytes, n_rows, start_sec, step_sec, ts_bytes = parsed
@@ -598,8 +595,7 @@ def get_cached_result_table(
             decode_csv_bytes(raw), strict=bool(strict), strict_numeric=eff_strict_num, max_cells=max_cells,
         )
 
-    rs_active = get_rust_core() is not None
-    key = (hashlib.blake2b(raw, digest_size=16).digest(), bool(strict), eff_strict_num, rs_active)
+    key = (hashlib.blake2b(raw, digest_size=16).digest(), bool(strict), eff_strict_num, True)
     with _LOCK:
         hit = _CACHE.get(key)
         if hit is not None:
@@ -646,8 +642,7 @@ def cached_iter_result_csv(
         yield from stream_from_text(text_stream)
         return
 
-    rs_active = get_rust_core() is not None
-    key = (hashlib.blake2b(raw, digest_size=16).digest(), bool(strict), eff_strict_num, rs_active)
+    key = (hashlib.blake2b(raw, digest_size=16).digest(), bool(strict), eff_strict_num, True)
     with _LOCK:
         hit = _CACHE.get(key)
         if hit is not None:

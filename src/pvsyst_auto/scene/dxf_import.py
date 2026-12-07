@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from pvsyst_auto._accel import get_rust_core
+from pvsyst_auto._accel import require_rust_core
 from pvsyst_auto.project.paths import workspace_file
 from pvsyst_auto.scene.author import MAX_OBSTACLES, obstacle_profiles
 from pvsyst_auto.scene.dxf_geometry import (
@@ -43,18 +43,6 @@ _BOUNDARY_RE = re.compile(r"(?:bound|site|parcel|perimet|fence|property|pv_?area
 _OBSTACLE_RE = re.compile(r"(?:obst|bldg|build|shade|shadow|tree|struct|wall)", re.I)
 _TERRAIN_RE = re.compile(r"(?:topo|terrain|dtm|dem|contour|elev|ground|grade|surf)", re.I)
 _DXF_LAYER_ROLES = frozenset(("boundary", "obstacles", "terrain", "exclusions"))
-
-_FLOAT_FIELDS: dict[str, dict[int, str]] = {
-    "VERTEX": {10: "x", 20: "y", 30: "z", 42: "bulge"},
-    "LWPOLYLINE": {210: "nx", 220: "ny", 230: "nz"},
-    "POLYLINE": {30: "z0", 39: "thick", 210: "nx", 220: "ny", 230: "nz"},
-    "POINT": {10: "x", 20: "y", 30: "z"},
-    "CIRCLE": {10: "cx", 20: "cy", 30: "cz", 39: "thick", 40: "r", 210: "nx", 220: "ny", 230: "nz"},
-    "ARC": {10: "cx", 20: "cy", 30: "cz", 39: "thick", 40: "r", 50: "start", 51: "end", 210: "nx", 220: "ny", 230: "nz"},
-    "ELLIPSE": {10: "cx", 20: "cy", 30: "cz", 11: "mx", 21: "my", 31: "mz", 40: "ratio", 41: "start", 42: "end", 210: "nx", 220: "ny", 230: "nz"},
-    "LINE": {10: "x1", 20: "y1", 30: "z1", 11: "x2", 21: "y2", 31: "z2"},
-    "INSERT": {10: "x", 20: "y", 30: "z", 41: "sx", 42: "sy", 43: "sz", 50: "rot", 44: "col_sp", 45: "row_sp", 210: "nx", 220: "ny", 230: "nz"},
-}
 
 
 def read_bounded_cad_bytes(workspace: Path, filename: str, expected_ext: str) -> tuple[Path, bytes]:
@@ -104,20 +92,6 @@ def normalize_dxf_layers(dxf_layers: dict[str, Any] | None) -> dict[str, set[str
     return out
 
 
-def _dxf_pairs(text: str) -> list[tuple[int, str]]:
-    lines = text.splitlines()
-    pairs: list[tuple[int, str]] = []
-    i = 0
-    while i + 1 < len(lines):
-        try:
-            code = int(lines[i].strip())
-        except ValueError as exc:
-            raise ValueError(f"Invalid DXF group code at line {i + 1}: {lines[i]!r}") from exc
-        pairs.append((code, lines[i + 1].strip()))
-        i += 2
-    return pairs
-
-
 def _classify_layer(layer: str, role_map: dict[str, set[str]]) -> str | None:
     lf = layer.casefold()
     for role in ("boundary", "exclusions", "obstacles", "terrain"):
@@ -130,197 +104,6 @@ def _classify_layer(layer: str, role_map: dict[str, set[str]]) -> str | None:
         if role not in role_map and pattern.search(layer):
             return role
     return None
-
-
-def _new_entity(et: str) -> dict[str, Any] | None:
-    if et == "LWPOLYLINE":
-        return {"type": "LWPOLYLINE", "layer": "0", "closed": False, "z0": 0.0, "thick": 0.0, "pts": [], "_cur": [None, None, 0.0]}
-    if et == "3DFACE":
-        return {"type": "3DFACE", "layer": "0", "coords": {}}
-    if et == "POINT":
-        return {"type": "POINT", "layer": "0", "x": 0.0, "y": 0.0, "z": 0.0}
-    if et == "CIRCLE":
-        return {"type": "CIRCLE", "layer": "0", "cx": 0.0, "cy": 0.0, "cz": 0.0, "r": 0.0, "thick": 0.0}
-    if et == "ARC":
-        return {"type": "ARC", "layer": "0", "cx": 0.0, "cy": 0.0, "cz": 0.0, "r": 0.0, "start": 0.0, "end": 360.0, "thick": 0.0}
-    if et == "ELLIPSE":
-        return {"type": "ELLIPSE", "layer": "0", "cx": 0.0, "cy": 0.0, "cz": 0.0,
-                "mx": 0.0, "my": 0.0, "mz": 0.0, "ratio": 1.0, "start": 0.0, "end": 2.0 * math.pi,
-                "nx": 0.0, "ny": 0.0, "nz": 1.0}
-    if et == "LINE":
-        return {"type": "LINE", "layer": "0", "x1": 0.0, "y1": 0.0, "z1": 0.0, "x2": 0.0, "y2": 0.0, "z2": 0.0}
-    if et == "SPLINE":
-        return {"type": "SPLINE", "layer": "0", "flag": 0, "degree": 3, "knots": [], "weights": [],
-                "ctrl_pts": [], "fit_pts": [], "_c_cur": [None, None, None], "_f_cur": [None, None, None]}
-    if et == "INSERT":
-        return {"type": "INSERT", "layer": "0", "name": "", "x": 0.0, "y": 0.0, "z": 0.0,
-                "sx": 1.0, "sy": 1.0, "sz": 1.0, "rot": 0.0, "cols": 1, "rows": 1, "col_sp": 0.0, "row_sp": 0.0,
-                "nx": 0.0, "ny": 0.0, "nz": 1.0}
-    return None
-
-
-def _flush_spline_cur(ent: dict[str, Any], cur_key: str, dst_key: str) -> None:
-    cur = ent[cur_key]
-    if cur[0] is not None and cur[1] is not None:
-        ent[dst_key].append((cur[0], cur[1], 0.0 if cur[2] is None else cur[2]))
-    ent[cur_key] = [None, None, None]
-
-
-def _push_spline_coord(ent: dict[str, Any], cur_key: str, dst_key: str, slot: int, val: float) -> None:
-    cur = ent[cur_key]
-    if cur[slot] is not None or (slot == 0 and cur[0] is not None and cur[1] is not None):
-        _flush_spline_cur(ent, cur_key, dst_key)
-        cur = ent[cur_key]
-    cur[slot] = val
-    if cur[0] is not None and cur[1] is not None and cur[2] is not None:
-        _flush_spline_cur(ent, cur_key, dst_key)
-
-
-def _apply_entity_code(entity: dict[str, Any], active_poly: dict[str, Any] | None, code: int, val: str) -> None:
-    t = entity["type"]
-    if t == "VERTEX" and (active_poly is None or entity is not active_poly["vertices"][-1]):
-        return
-    if code == 8 and t != "VERTEX":
-        entity["layer"] = val or "0"
-        return
-    if (fmap := _FLOAT_FIELDS.get(t)) is not None and code in fmap:
-        entity[fmap[code]] = float(val)
-        return
-    if t == "VERTEX":
-        if code == 70:
-            entity["flag"] = int(val)
-        elif code in (71, 72, 73, 74):
-            entity["idx"].append(int(val))
-    elif t == "LWPOLYLINE":
-        if code == 70:
-            entity["closed"] = bool(int(val) & 1)
-        elif code == 38:
-            entity["z0"] = float(val)
-        elif code == 39:
-            entity["thick"] = float(val)
-        elif code in (10, 20):
-            cur, slot = entity["_cur"], 0 if code == 10 else 1
-            if cur[slot] is not None and cur[0] is not None and cur[1] is not None:
-                entity["pts"].append([cur[0], cur[1], cur[2]])
-                cur[:] = [None, None, 0.0]
-            cur[slot] = float(val)
-            if cur[0] is not None and cur[1] is not None:
-                entity["pts"].append([cur[0], cur[1], cur[2]])
-                cur[:] = [None, None, 0.0]
-        elif code == 42:
-            if entity["_cur"][0] is not None or entity["_cur"][1] is not None:
-                entity["_cur"][2] = float(val)
-            elif entity["pts"]:
-                entity["pts"][-1][2] = float(val)
-    elif t == "POLYLINE" and code == 70:
-        entity["flag"] = int(val)
-    elif t == "3DFACE" and code in (10, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33):
-        entity["coords"][code] = float(val)
-    elif t == "SPLINE":
-        if code in (70, 71):
-            entity["flag" if code == 70 else "degree"] = int(val)
-        elif code in (40, 41):
-            entity["knots" if code == 40 else "weights"].append(float(val))
-        elif code in (10, 20, 30):
-            _push_spline_coord(entity, "_c_cur", "ctrl_pts", {10: 0, 20: 1, 30: 2}[code], float(val))
-        elif code in (11, 21, 31):
-            _flush_spline_cur(entity, "_c_cur", "ctrl_pts")
-            _push_spline_coord(entity, "_f_cur", "fit_pts", {11: 0, 21: 1, 31: 2}[code], float(val))
-    elif t == "INSERT":
-        if code == 2:
-            entity["name"] = val
-        elif code in (70, 71):
-            cnt = int(val)
-            if cnt < 0:
-                raise ValueError("DXF INSERT rows/cols cannot be negative")
-            entity["cols" if code == 70 else "rows"] = max(1, cnt)
-
-
-def _read_dxf_document(pairs: list[tuple[int, str]]) -> tuple[int, dict[str, dict[str, Any]], list[dict[str, Any]]]:
-    insunits_code, section, in_insunits = 6, None, False
-    entity: dict[str, Any] | None = None
-    active_poly: dict[str, Any] | None = None
-    current_block: dict[str, Any] | None = None
-    in_block_hdr = False
-    blocks: dict[str, dict[str, Any]] = {}
-    entities: list[dict[str, Any]] = []
-
-    def _dest() -> list[dict[str, Any]]:
-        return current_block["entities"] if (section == "BLOCKS" and current_block is not None) else entities
-
-    def _flush() -> None:
-        nonlocal entity
-        if entity is not None and active_poly is None:
-            if entity["type"] == "SPLINE":
-                _flush_spline_cur(entity, "_c_cur", "ctrl_pts")
-                _flush_spline_cur(entity, "_f_cur", "fit_pts")
-            _dest().append(entity)
-        entity = None
-
-    idx = 0
-    while idx < len(pairs):
-        code, val = pairs[idx]
-        idx += 1
-        if code == 0 and val.upper() == "SECTION":
-            if idx < len(pairs) and pairs[idx][0] == 2:
-                section = pairs[idx][1].upper()
-                idx += 1
-            continue
-        if code == 0 and val.upper() == "ENDSEC":
-            _flush()
-            if active_poly is not None:
-                _dest().append(active_poly)
-                active_poly = None
-            section, in_insunits, current_block, in_block_hdr = None, False, None, False
-            continue
-        if section == "HEADER":
-            if code == 9:
-                in_insunits = val.upper() == "$INSUNITS"
-            elif in_insunits and code == 70:
-                insunits_code, in_insunits = int(val), False
-            continue
-        if section not in ("BLOCKS", "ENTITIES"):
-            continue
-        if code == 0:
-            _flush()
-            et = val.upper()
-            if section == "BLOCKS":
-                if et == "BLOCK":
-                    active_poly, current_block, in_block_hdr = None, {"name": "", "base": [0.0, 0.0, 0.0], "entities": []}, True
-                    continue
-                if et == "ENDBLK":
-                    if active_poly is not None and current_block is not None:
-                        current_block["entities"].append(active_poly)
-                    active_poly = None
-                    if current_block is not None and current_block["name"]:
-                        blocks[current_block["name"].casefold()] = current_block
-                    current_block, in_block_hdr = None, False
-                    continue
-                if current_block is None:
-                    continue
-                in_block_hdr = False
-            if et == "VERTEX" and active_poly is not None:
-                entity = {"type": "VERTEX", "x": 0.0, "y": 0.0, "z": active_poly.get("z0", 0.0), "bulge": 0.0, "flag": 0, "idx": []}
-                active_poly["vertices"].append(entity)
-            elif et == "SEQEND" and active_poly is not None:
-                _dest().append(active_poly)
-                active_poly = None
-            elif et == "POLYLINE":
-                active_poly = {"type": "POLYLINE", "layer": "0", "flag": 0, "z0": 0.0, "thick": 0.0, "vertices": []}
-                entity = active_poly
-            else:
-                entity = _new_entity(et)
-            continue
-        if section == "BLOCKS" and in_block_hdr and current_block is not None:
-            if code == 2 or (code == 3 and not current_block["name"]):
-                current_block["name"] = val
-            elif code in (10, 20, 30):
-                current_block["base"][{10: 0, 20: 1, 30: 2}[code]] = float(val)
-            continue
-        if entity is not None:
-            _apply_entity_code(entity, active_poly, code, val)
-    _flush()
-    return insunits_code, blocks, entities
 
 
 def _expand_dxf_entities(raw_entities: list[dict[str, Any]], blocks: dict[str, dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, int]]:
@@ -420,11 +203,7 @@ def parse_ascii_dxf(workspace: Path, dxf_name: str, *, dxf_layers: dict[str, Any
     role_map = normalize_dxf_layers(dxf_layers)
     scale_override = _finite(unit_scale, "dxf_unit_scale", positive=True) if unit_scale is not None else None
     text = raw.decode("utf-8-sig", errors="replace")
-    rs = get_rust_core()
-    if rs is not None and hasattr(rs, "parse_dxf_document_rs"):
-        insunits_code, blocks, raw_entities = rs.parse_dxf_document_rs(text)
-    else:
-        insunits_code, blocks, raw_entities = _read_dxf_document(_dxf_pairs(text))
+    insunits_code, blocks, raw_entities = require_rust_core().parse_dxf_document_rs(text)
     entities, entity_counts = _expand_dxf_entities(raw_entities, blocks)
     scale = scale_override if scale_override is not None else _INSUNITS_TO_M.get(insunits_code, 1.0)
 

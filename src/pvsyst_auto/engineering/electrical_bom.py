@@ -311,13 +311,13 @@ def _batch_manhattan_3d(
     *,
     terrain: Any = None,
 ) -> list[tuple[list[tuple[float, float, float]], float]]:
-    """Compute a batch of 3D Manhattan terrain-sampled polylines via Rust when available."""
+    """Compute a batch of 3D Manhattan terrain-sampled polylines via the native Rust engine."""
     if not segments:
         return []
-    from pvsyst_auto._accel import get_rust_core
-    rs = get_rust_core()
+    from pvsyst_auto._accel import require_rust_core
+    rs = require_rust_core()
     rs_idx = getattr(terrain, "_rs_index", None)
-    if rs is not None and hasattr(rs, "route_manhattan_3d_batch_rs") and (terrain is None or rs_idx is not None):
+    if terrain is None or rs_idx is not None:
         flat_segs = [(p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], rf) for p0, p1, rf in segments]
         return rs.route_manhattan_3d_batch_rs(flat_segs, rs_idx)
     return [_manhattan_3d_path(p0, p1, terrain=terrain, row_first=rf) for p0, p1, rf in segments]

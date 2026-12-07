@@ -8,6 +8,7 @@ import xml.etree.ElementTree as ET
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from pvsyst_auto._accel import require_rust_core
 from pvsyst_auto.pvobject import ASSIGNMENT, objects
 from pvsyst_auto.project.paths import project_name, safe_filename, variant_id, workspace_file
 from pvsyst_auto.validation import SEED_RECORD_VERSION, SYNTH_VERSION, clean_line_text as _clean_text, pos_int as _pos_int
@@ -19,8 +20,6 @@ from pvsyst_auto.scene.exclusions import (
     point_in_polygon as _point_in_polygon,
     point_segment_distance as _point_segment_distance,
     polygon_area,
-    rect_overlaps_any_polygon,
-    subtract_exclusions_from_intervals,
     validate_exclusion_zones,
 )
 from pvsyst_auto.scene.mapping import PV_TABLE_SOURCES, assess_module_layout
@@ -475,16 +474,6 @@ def _rotate(x: float, y: float, angle_rad: float) -> tuple[float, float]:
     c, s = math.cos(angle_rad), math.sin(angle_rad)
     return x * c - y * s, x * s + y * c
 
-def _scanline_intervals(y: float, poly: list[tuple[float, float]]) -> list[tuple[float, float]]:
-    xs, n = [], len(poly)
-    for i in range(n):
-        x1, y1 = poly[i]
-        x2, y2 = poly[(i + 1) % n]
-        if (y1 <= y < y2) or (y2 <= y < y1):
-            xs.append(x1 + (y - y1) * (x2 - x1) / (y2 - y1))
-    xs.sort()
-    return [(xs[i], xs[i + 1]) for i in range(0, len(xs) - 1, 2)]
-
 def plan_ground_polygon_layout(
     site_polygon: list[list[float]], *, tilt_deg: float, azimuth_deg: float = 0.0, pitch_m: float,
     module_width_m: float, module_length_m: float, module_rows: int = 2, module_orientation: str = "portrait",
@@ -524,70 +513,22 @@ def plan_ground_polygon_layout(
     )
     if pitch <= proj_depth:
         raise ValueError(f"pitch_m ({pitch:.3f} m) must exceed horizontal table depth ({proj_depth:.3f} m)")
-    col_step, rot_rad = cell_w + spacing_x_m, math.radians(azim)
-    cs, ss = math.cos(math.radians(base_slope)), math.sin(math.radians(base_slope))
     rise_z = larg_shed * math.sin(math.radians(tilt))
-    slope_shift, left_bias = abs(rise_z * ss), max(0.0, rise_z * ss)
-    min_width_u = cell_w * cs + slope_shift
-    poly_rot = [_rotate(x, y, rot_rad) for x, y in poly_world]
-    excl_rot = [[_rotate(x, y, rot_rad) for x, y in p] for p in excl_world]
     tables: list[dict[str, Any]] = []
     row_idx = 0
-    from pvsyst_auto._accel import get_rust_core
-    rs = get_rust_core()
-    if rs is not None and hasattr(rs, "plan_ground_polygon_layout_rs"):
-        rs_rows = rs.plan_ground_polygon_layout_rs(
-            poly_world, excl_world, azim, pitch, cell_w, spacing_x_m,
-            setback, proj_depth, base_slope, rise_z, max_table_columns,
-        )
-        for r_i, t_i, fitted, span, wx, wy in rs_rows:
-            row_idx = r_i
-            tables.append({
-                "name": f"GroundRow{r_i:02d}_T{t_i:02d}", "row_index": r_i,
-                "module_rows": module_rows, "module_columns": fitted, "module_count": module_rows * fitted,
-                "long_shed_m": round(span, 6), "larg_shed_m": round(larg_shed, 6),
-                "origin_m": [round(wx, 6), round(wy, 6), round(clearance, 6)],
-                "tilt_deg": tilt, "azimuth_deg": azim, "base_slope_deg": base_slope,
-            })
-    else:
-        vs = [p[1] for p in poly_rot]
-        v, v_max = min(vs) + setback, max(vs) - setback
-        while v + proj_depth <= v_max + 1e-6:
-            scan_offset = min(1e-4, proj_depth / 2)
-            front_iv = _scanline_intervals(v + scan_offset, poly_rot)
-            back_iv = _scanline_intervals(v + proj_depth - scan_offset, poly_rot)
-            overlaps = [(lo, hi) for a0, a1 in front_iv for b0, b1 in back_iv
-                        if (hi := min(a1, b1) - setback) - (lo := max(a0, b0) + setback) >= min_width_u - 1e-6]
-            if excl_rot:
-                overlaps = subtract_exclusions_from_intervals(overlaps, excl_rot, v, v + proj_depth, min_length=min_width_u - 1e-6)
-            row_tables = 0
-            for seg_lo, seg_hi in overlaps:
-                u = seg_lo
-                while u + min_width_u <= seg_hi + 1e-6:
-                    avail_u = seg_hi - u - slope_shift + spacing_x_m * cs + 1e-6
-                    max_avail = int(math.floor(avail_u / (col_step * cs))) if avail_u > 0 else 0
-                    if max_table_columns is not None:
-                        max_avail = min(max_avail, max_table_columns)
-                    fitted = next((k for k in range(max_avail, 0, -1)
-                                   if _rect_inside_polygon(u, u + (k * cell_w + (k - 1) * spacing_x_m) * cs + slope_shift, v, v + proj_depth, poly_rot, setback)
-                                   and (not excl_rot or not rect_overlaps_any_polygon(u, u + (k * cell_w + (k - 1) * spacing_x_m) * cs + slope_shift, v, v + proj_depth, excl_rot))), 0)
-                    if fitted > 0:
-                        span = fitted * cell_w + (fitted - 1) * spacing_x_m
-                        wx, wy = _rotate(u + 0.5 * span * cs + left_bias, v + proj_depth, -rot_rad)
-                        row_tables += 1
-                        tables.append({
-                            "name": f"GroundRow{row_idx + 1:02d}_T{row_tables:02d}", "row_index": row_idx + 1,
-                            "module_rows": module_rows, "module_columns": fitted, "module_count": module_rows * fitted,
-                            "long_shed_m": round(span, 6), "larg_shed_m": round(larg_shed, 6),
-                            "origin_m": [round(wx, 6), round(wy, 6), round(clearance, 6)],
-                            "tilt_deg": tilt, "azimuth_deg": azim, "base_slope_deg": base_slope,
-                        })
-                        u += span * cs + slope_shift + max(spacing_x_m, 0.5)
-                    else:
-                        u += col_step * cs
-            if row_tables > 0:
-                row_idx += 1
-            v += pitch
+    rs_rows = require_rust_core().plan_ground_polygon_layout_rs(
+        poly_world, excl_world, azim, pitch, cell_w, spacing_x_m,
+        setback, proj_depth, base_slope, rise_z, max_table_columns,
+    )
+    for r_i, t_i, fitted, span, wx, wy in rs_rows:
+        row_idx = r_i
+        tables.append({
+            "name": f"GroundRow{r_i:02d}_T{t_i:02d}", "row_index": r_i,
+            "module_rows": module_rows, "module_columns": fitted, "module_count": module_rows * fitted,
+            "long_shed_m": round(span, 6), "larg_shed_m": round(larg_shed, 6),
+            "origin_m": [round(wx, 6), round(wy, 6), round(clearance, 6)],
+            "tilt_deg": tilt, "azimuth_deg": azim, "base_slope_deg": base_slope,
+        })
     if not tables:
         raise ValueError("No PV tables fit inside site_polygon with the requested pitch_m, tilt, and setback_m")
     site_area = polygon_area(poly_world)
@@ -669,31 +610,11 @@ def build_ground_3d_shading(
             tbl_mod_orient, (float(tbl["long_shed_m"]), float(tbl["larg_shed_m"])), part_dims,
         ))
     from pvsyst_auto.scene._roof_rust import serialize_shd_tables_fast
-    fast_shd = serialize_shd_tables_fast(
+    lines.extend(serialize_shd_tables_fast(
         shd_tuples, module_name=module_name, module_width_m=module_width_m, module_length_m=module_length_m,
         spacing_x_m=spacing_x_m, spacing_y_m=spacing_y_m, start_obj_idx=1, version=version,
-    )
-    if fast_shd is not None:
-        lines.extend(fast_shd)
-        obj_idx = len(tables)
-    else:
-        for name, (ox, oy, oz), (tilt, bslope, azim), (tbl_orient_id, mrows, mcols), tbl_mod_orient, (lshed, wshed), pdims in shd_tuples:
-            obj_idx += 1
-            part_lines = [f"      DXModule={pdims[0]:.3f}", f"      DYModule={pdims[1]:.3f}"] if pdims is not None else []
-            lines.extend([
-                f"      PVObject_{obj_idx}=pvShdArrayTable", f"        Comment={name}",
-                f"        Version={version}", "        Flags=$02200074", f"        NoObjCreated={obj_idx}",
-                "        NPElemRes=1", "        ColorTechn=$00FF0000", "        ColorSurf=$00FF9999",
-                "        ColorBord=$00505050", f"        DOrigine={ox:.6f},{oy:.6f},{oz:.6f}",
-                f"        DInclin={tilt:.6f}", f"        BaseSlope={bslope:.6f}",
-                f"        DAzimut={azim:.6f}", "        Source=osPVCollada", "      NElemChamps=1",
-                f"      NoOrient={tbl_orient_id}", f"      PanneauPVName={module_name};{module_width_m:.3f};{module_length_m:.3f}",
-                f"      ModSpacingX={spacing_x_m:.3f}", f"      ModSpacingY={spacing_y_m:.3f}",
-                f"      NModInHeight={mrows}", f"      NModInWidth={mcols}",
-                f"      ModuleOrient={tbl_mod_orient}", *part_lines, f"        LongShed={lshed:.6f}",
-                f"        LargShed={wshed:.6f}", "        Cadre=0.000,0.000,0.000,0.000,",
-                "      TypeOrigine=2", "      End of PVObject pvShdArrayTable",
-            ])
+    ))
+    obj_idx = len(tables)
     if terrain_mesh is not None:
         from pvsyst_auto.scene.terrain import emit_pvshd_ground
         obj_idx += 1

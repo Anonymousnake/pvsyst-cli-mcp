@@ -1,8 +1,8 @@
-"""Zero-crate pure-Rust OpenXML `<worksheet>` / `<sheetData>` streaming Excel sheet accelerator (v0.28.0).
+"""Zero-crate pure-Rust OpenXML `<worksheet>` / `<sheetData>` streaming Excel sheet accelerator.
 
 Accelerates high-row-count (8,760h / 35,040-row) tabular sheets by streaming RFC-valid OOXML XML
 directly in Rust and injecting it cleanly into an `openpyxl`-authored `.xlsx` ZIP package,
-preserving 100% of `openpyxl` styles, formulas, and charts (with exact pure-Python fallback).
+preserving 100% of `openpyxl` styles, formulas, and charts.
 """
 from __future__ import annotations
 
@@ -15,40 +15,10 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from pvsyst_auto._accel import get_rust_core
+from pvsyst_auto._accel import require_rust_core
 
 _XML_NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 _XML_NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
-
-
-def _col_letters(col_1based: int) -> str:
-    chars: list[str] = []
-    c = col_1based
-    while c > 0:
-        c, rem = divmod(c - 1, 26)
-        chars.append(chr(ord("A") + rem))
-    return "".join(reversed(chars))
-
-
-def _xml_escape(s: str) -> str:
-    out: list[str] = []
-    for ch in s:
-        o = ord(ch)
-        if ch == "&":
-            out.append("&amp;")
-        elif ch == "<":
-            out.append("&lt;")
-        elif ch == ">":
-            out.append("&gt;")
-        elif ch == '"':
-            out.append("&quot;")
-        elif ch == "'":
-            out.append("&apos;")
-        elif (o < 0x20 and ch not in ("\t", "\n", "\r")) or o in (0xFFFE, 0xFFFF):
-            continue
-        else:
-            out.append(ch)
-    return "".join(out)
 
 
 def _normalize_cell_tuple(val: Any, style_idx: int = 0) -> tuple[int, float, str, int]:
@@ -74,7 +44,7 @@ def build_xlsx_sheet_xml(
     header_style_idx: int = 0,
     body_style_idx: int = 0,
 ) -> tuple[str, str]:
-    """Serialize tabular rows to OOXML `<worksheet>` XML using Rust (or exact Python fallback)."""
+    """Serialize tabular rows to OOXML `<worksheet>` XML using the native Rust engine."""
     typed_rows: list[list[tuple[int, float, str, int]]] = []
     for r_i, row in enumerate(rows):
         s_idx = header_style_idx if r_i == 0 else body_style_idx
@@ -83,58 +53,9 @@ def build_xlsx_sheet_xml(
             else _normalize_cell_tuple(cell, s_idx)
             for cell in row
         ])
-    rs = get_rust_core()
-    if rs is not None and hasattr(rs, "build_xlsx_sheet_xml_rs"):
-        xml_str = rs.build_xlsx_sheet_xml_rs(typed_rows, col_widths, int(freeze_row), int(freeze_col))
-        return xml_str, "rust_ooxml"
-
-    parts = [
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
-        f'<worksheet xmlns="{_XML_NS_MAIN}">',
-    ]
-    if freeze_row > 0 or freeze_col > 0:
-        attrs = []
-        if freeze_col > 0:
-            attrs.append(f'xSplit="{freeze_col}"')
-        if freeze_row > 0:
-            attrs.append(f'ySplit="{freeze_row}"')
-        tl = f"{_col_letters(freeze_col + 1)}{freeze_row + 1}"
-        parts.append(
-            f'<sheetViews><sheetView workbookViewId="0"><pane {" ".join(attrs)} '
-            f'topLeftCell="{tl}" activePane="bottomRight" state="frozen"/></sheetView></sheetViews>'
-        )
-    if col_widths:
-        cols_xml = "".join(
-            f'<col min="{i + 1}" max="{i + 1}" width="{w:.2f}" customWidth="1"/>'
-            for i, w in enumerate(col_widths) if math.isfinite(w) and w > 0.0
-        )
-        if cols_xml:
-            parts.append(f"<cols>{cols_xml}</cols>")
-    parts.append("<sheetData>")
-    for r_i, row in enumerate(typed_rows, start=1):
-        row_chunks = [f'<row r="{r_i}">']
-        for c_i, (kind, num_v, txt_v, s_idx) in enumerate(row, start=1):
-            if kind == 0 and s_idx == 0:
-                continue
-            ref = f"{_col_letters(c_i)}{r_i}"
-            s_attr = f' s="{s_idx}"' if s_idx > 0 else ""
-            if kind == 1 and math.isfinite(num_v):
-                v = 0.0 if num_v == 0.0 else num_v
-                v_str = str(int(v)) if v.is_integer() and abs(v) < 1e15 else repr(v)
-                row_chunks.append(f'<c r="{ref}"{s_attr}><v>{v_str}</v></c>')
-            elif kind == 2:
-                row_chunks.append(f'<c r="{ref}"{s_attr} t="inlineStr"><is><t xml:space="preserve">{_xml_escape(txt_v)}</t></is></c>')
-            elif kind == 3:
-                f_clean = txt_v[1:] if txt_v.startswith("=") else txt_v
-                row_chunks.append(f'<c r="{ref}"{s_attr}><f>{_xml_escape(f_clean)}</f></c>')
-            elif kind == 4:
-                row_chunks.append(f'<c r="{ref}"{s_attr} t="b"><v>{"1" if num_v != 0.0 else "0"}</v></c>')
-            else:
-                row_chunks.append(f'<c r="{ref}"{s_attr}/>')
-        row_chunks.append("</row>")
-        parts.append("".join(row_chunks))
-    parts.append("</sheetData></worksheet>")
-    return "".join(parts), "python_ooxml"
+    rs = require_rust_core()
+    xml_str = rs.build_xlsx_sheet_xml_rs(typed_rows, col_widths, int(freeze_row), int(freeze_col))
+    return xml_str, "rust_ooxml"
 
 
 def _resolve_sheet_zip_target(zf: zipfile.ZipFile, sheet_name: str) -> str:

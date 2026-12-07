@@ -293,10 +293,8 @@ def _validate_baseline_meteo_csv(csv_path: Path) -> dict[str, Any]:
 def run_calibration_benchmark(
     cli_path: Path,
     dataro_path: Path,
-    *,
-    allow_python_fallback: bool = False,
 ) -> dict[str, Any]:
-    from pvsyst_auto._accel import rust_accelerator_info
+    from pvsyst_auto._accel import EXPECTED_RUST_CORE_VERSION, rust_accelerator_info
     from pvsyst_auto.components.store import ComponentStore
     from pvsyst_auto.energy.system import create_grid_storage_system
     from pvsyst_auto.engineering._om_bridge import run_tx_thermal_from_config
@@ -315,11 +313,14 @@ def run_calibration_benchmark(
 
     pkg_ver = package_app_version()
     rust_info = rust_accelerator_info()
-    if not allow_python_fallback:
-        if not rust_info.get("enabled"):
-            raise RuntimeError("Native Rust accelerator (_core_rs) is not active; pass --allow-python-fallback to run pure-Python mode.")
-        if str(rust_info.get("version") or "") != pkg_ver:
-            raise RuntimeError(f"Rust extension version {rust_info.get('version')!r} does not match package version {pkg_ver!r}")
+    if str(rust_info.get("version") or "") != EXPECTED_RUST_CORE_VERSION:
+        raise RuntimeError(
+            f"Rust extension version {rust_info.get('version')!r} does not match expected {EXPECTED_RUST_CORE_VERSION!r}"
+        )
+    if pkg_ver != EXPECTED_RUST_CORE_VERSION:
+        raise RuntimeError(
+            f"Installed package metadata version {pkg_ver!r} does not match source checkout version {EXPECTED_RUST_CORE_VERSION!r}"
+        )
 
     prev_state_dir = os.environ.get("PVSYST_STATE_DIR")
     prev_builtin_env = os.environ.get("PVSYST_BUILTIN_COMPONENTS")
@@ -331,8 +332,6 @@ def run_calibration_benchmark(
     restore_errors: list[str] = []
 
     def _assert_rust_backends(stage: str, backends: list[str]) -> None:
-        if allow_python_fallback:
-            return
         for bk in backends:
             if not str(bk).startswith("rust"):
                 raise RuntimeError(f"{stage} fell back to non-Rust backend {bk!r} while Rust enforcement is active")
@@ -900,7 +899,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dataro", help="Path to DataRO\\PVsyst8.1_Data (inferred from --cli if omitted)")
     parser.add_argument("--out", help="Write Markdown report to this path (e.g. docs/calibration-benchmark.md)")
     parser.add_argument("--json", dest="json_out", help="Write raw JSON manifest to this path (e.g. docs/calibration-benchmark.json)")
-    parser.add_argument("--allow-python-fallback", action="store_true", help="Permit running when _core_rs is disabled")
     args = parser.parse_args(argv)
 
     if os.name != "nt":
@@ -915,7 +913,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"DataRO workspace not found at {dataro_path}", file=sys.stderr)
         return 2
 
-    report = run_calibration_benchmark(cli_path, dataro_path, allow_python_fallback=bool(args.allow_python_fallback))
+    report = run_calibration_benchmark(cli_path, dataro_path)
     md = render_calibration_markdown(report)
     if args.out:
         out_p = Path(args.out)

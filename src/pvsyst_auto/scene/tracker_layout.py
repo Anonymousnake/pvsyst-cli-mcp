@@ -4,21 +4,15 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from pvsyst_auto._accel import require_rust_core
 from pvsyst_auto.scene.author import obstacle_profiles
-from pvsyst_auto.scene.exclusions import (
-    rect_overlaps_any_polygon,
-    subtract_exclusions_from_intervals,
-    validate_exclusion_zones,
-)
+from pvsyst_auto.scene.exclusions import validate_exclusion_zones
 from pvsyst_auto.scene.partition import (
     compute_table_partition_dims,
     normalize_electrical_shading,
     shading_header_kwargs,
 )
 from pvsyst_auto.scene.reader import (
-    _rect_inside_polygon,
-    _rotate,
-    _scanline_intervals,
     emit_shading_obstacles,
     polygon_area,
     pv_shading_header,
@@ -84,100 +78,29 @@ def plan_tracker_polygon_layout(
     if pitch_ew <= long_shed:
         raise ValueError(f"pitch_m ({pitch_ew:.3f} m) must exceed tracker chord width ({long_shed:.3f} m)")
 
-    len_step = length_mod + sx
-    min_span = col_quantum * length_mod + max(0, col_quantum - 1) * sx
-    rot_rad = math.radians(axis_azim)
     tables: list[dict[str, Any]] = []
     row_idx = 0
-    from pvsyst_auto._accel import get_rust_core
-    rs = get_rust_core()
-    if rs is not None and hasattr(rs, "plan_tracker_polygon_layout_rs"):
-        rs_rows = rs.plan_tracker_polygon_layout_rs(
-            poly_world, excl_world, axis_azim, pitch_ew, length_mod, sx,
-            setback, long_shed, col_quantum, max_table_columns,
-        )
-        for r_i, t_i, fitted, span, wx, wy in rs_rows:
-            row_idx = r_i
-            mod_cnt = module_rows * fitted
-            tables.append({
-                "name": f"TrackerRow{r_i:02d}_T{t_i:02d}",
-                "row_index": r_i,
-                "module_rows": module_rows,
-                "module_columns": fitted,
-                "module_count": mod_cnt,
-                "string_count": (mod_cnt // n_mod_serie) if n_mod_serie is not None else None,
-                "long_shed_m": round(long_shed, 6),
-                "larg_shed_m": round(span, 6),
-                "origin_m": [round(wx, 6), round(wy, 6), round(clearance, 6)],
-                "axis_azimuth_deg": axis_azim,
-                "axis_tilt_deg": 0.0,
-            })
-    else:
-        poly_rot = [_rotate(x, y, rot_rad) for x, y in poly_world]
-        poly_uv_swapped = [(y, x) for x, y in poly_rot]
-        excl_rot = [[_rotate(x, y, rot_rad) for x, y in p] for p in excl_world]
-        excl_uv_swapped = [[(y, x) for x, y in p] for p in excl_rot]
-        us = [p[0] for p in poly_rot]
-        u, u_max = min(us) + setback, max(us) - setback
-        while u + long_shed <= u_max + 1e-6:
-            scan_eps = min(1e-4, 0.5 * long_shed)
-            left_iv = _scanline_intervals(u + scan_eps, poly_uv_swapped)
-            right_iv = _scanline_intervals(u + long_shed - scan_eps, poly_uv_swapped)
-            overlaps = [
-                (lo, hi) for a0, a1 in left_iv for b0, b1 in right_iv
-                if (hi := min(a1, b1) - setback) - (lo := max(a0, b0) + setback) >= min_span - 1e-6
-            ]
-            if excl_uv_swapped:
-                overlaps = subtract_exclusions_from_intervals(
-                    overlaps, excl_uv_swapped, u, u + long_shed, min_length=min_span - 1e-6
-                )
-            row_tables = 0
-            for seg_lo, seg_hi in overlaps:
-                v = seg_lo
-                while v + min_span <= seg_hi + 1e-6:
-                    max_avail = int(math.floor((seg_hi - v + sx + 1e-6) / len_step))
-                    if max_table_columns is not None:
-                        max_avail = min(max_avail, max_table_columns)
-                    max_mult = (max_avail // col_quantum) * col_quantum
-                    fitted = next(
-                        (
-                            k for k in range(max_mult, col_quantum - 1, -col_quantum)
-                            if _rect_inside_polygon(
-                                u, u + long_shed, v, v + (k * length_mod + (k - 1) * sx), poly_rot, setback
-                            )
-                            and (
-                                not excl_rot
-                                or not rect_overlaps_any_polygon(
-                                    u, u + long_shed, v, v + (k * length_mod + (k - 1) * sx), excl_rot
-                                )
-                            )
-                        ),
-                        0,
-                    )
-                    if fitted > 0:
-                        span = fitted * length_mod + (fitted - 1) * sx
-                        wx, wy = _rotate(u + 0.5 * long_shed, v + 0.5 * span, -rot_rad)
-                        row_tables += 1
-                        mod_cnt = module_rows * fitted
-                        tables.append({
-                            "name": f"TrackerRow{row_idx + 1:02d}_T{row_tables:02d}",
-                            "row_index": row_idx + 1,
-                            "module_rows": module_rows,
-                            "module_columns": fitted,
-                            "module_count": mod_cnt,
-                            "string_count": (mod_cnt // n_mod_serie) if n_mod_serie is not None else None,
-                            "long_shed_m": round(long_shed, 6),
-                            "larg_shed_m": round(span, 6),
-                            "origin_m": [round(wx, 6), round(wy, 6), round(clearance, 6)],
-                            "axis_azimuth_deg": axis_azim,
-                            "axis_tilt_deg": 0.0,
-                        })
-                        v += span + max(sx, 1.0)
-                    else:
-                        v += len_step
-            if row_tables > 0:
-                row_idx += 1
-            u += pitch_ew
+    rs = require_rust_core()
+    rs_rows = rs.plan_tracker_polygon_layout_rs(
+        poly_world, excl_world, axis_azim, pitch_ew, length_mod, sx,
+        setback, long_shed, col_quantum, max_table_columns,
+    )
+    for r_i, t_i, fitted, span, wx, wy in rs_rows:
+        row_idx = r_i
+        mod_cnt = module_rows * fitted
+        tables.append({
+            "name": f"TrackerRow{r_i:02d}_T{t_i:02d}",
+            "row_index": r_i,
+            "module_rows": module_rows,
+            "module_columns": fitted,
+            "module_count": mod_cnt,
+            "string_count": (mod_cnt // n_mod_serie) if n_mod_serie is not None else None,
+            "long_shed_m": round(long_shed, 6),
+            "larg_shed_m": round(span, 6),
+            "origin_m": [round(wx, 6), round(wy, 6), round(clearance, 6)],
+            "axis_azimuth_deg": axis_azim,
+            "axis_tilt_deg": 0.0,
+        })
 
     if not tables:
         raise ValueError(
@@ -204,11 +127,6 @@ def plan_tracker_polygon_layout(
     }
 
 
-def _sample_z_val(terrain_mesh: Any, x: float, y: float) -> float:
-    res = terrain_mesh.sample(x, y)
-    return float(res[0]) if isinstance(res, (tuple, list)) else float(res)
-
-
 def analyze_tracker_terrain_following(
     tables: list[dict[str, Any]],
     terrain_mesh: Any,
@@ -217,34 +135,17 @@ def analyze_tracker_terrain_following(
     max_axis_tilt_deg: float = 15.0,
 ) -> dict[str, Any]:
     """Compute east-west cross-slope anti-shading pitch metrics & slope-exceedance audit for 3D trackers."""
-    if not tables or terrain_mesh is None:
+    rs_idx = getattr(terrain_mesh, "_rs_index", None)
+    if not tables or terrain_mesh is None or rs_idx is None:
         return {"tracker_count": len(tables), "exceeding_axis_slope_count": 0, "max_abs_axis_tilt_deg": 0.0, "max_abs_cross_slope_deg": 0.0, "slope_shading_risk": "low"}
-    max_ax = 0.0
-    max_cross = 0.0
-    exceed_cnt = 0
     chord_w = max(float(t.get("long_shed_m") or 2.2) for t in tables)
     est_pitch = float(pitch_m) if (pitch_m is not None and pitch_m > 0) else (chord_w * 2.5)
-    from pvsyst_auto._accel import get_rust_core
-    rs = get_rust_core()
-    rs_idx = getattr(terrain_mesh, "_rs_index", None)
-    if rs is not None and rs_idx is not None and hasattr(rs, "analyze_tracker_terrain_rs"):
-        rs_inp = [
-            (float(t["origin_m"][0]), float(t["origin_m"][1]), float(t.get("axis_azimuth_deg", 0.0)), float(t.get("larg_shed_m") or 20.0))
-            for t in tables
-        ]
-        exceed_cnt, max_ax, max_cross = rs.analyze_tracker_terrain_rs(rs_idx, rs_inp, est_pitch, max_axis_tilt_deg)
-    else:
-        for tbl in tables:
-            ox, oy, _ = [float(v) for v in tbl["origin_m"]]
-            az_rad = math.radians(float(tbl.get("axis_azimuth_deg", 0.0)))
-            span = float(tbl.get("larg_shed_m") or 20.0)
-            raw_ax = abs(float(terrain_mesh.slope_deg_along_direction(ox, oy, math.sin(az_rad), math.cos(az_rad), span_m=span)))
-            # East-west cross-slope perpendicular to tracker axis
-            cross = abs(float(terrain_mesh.slope_deg_along_direction(ox, oy, math.cos(az_rad), -math.sin(az_rad), span_m=est_pitch)))
-            max_ax = max(max_ax, raw_ax)
-            max_cross = max(max_cross, cross)
-            if raw_ax > max_axis_tilt_deg + 1e-6:
-                exceed_cnt += 1
+    rs = require_rust_core()
+    rs_inp = [
+        (float(t["origin_m"][0]), float(t["origin_m"][1]), float(t.get("axis_azimuth_deg", 0.0)), float(t.get("larg_shed_m") or 20.0))
+        for t in tables
+    ]
+    exceed_cnt, max_ax, max_cross = rs.analyze_tracker_terrain_rs(rs_idx, rs_inp, est_pitch, max_axis_tilt_deg)
     # Horizontal pitch_m is already in XY plan; cross-slope beta increases slope distance to pitch/cos(beta)
     # and introduces a vertical inter-row step delta_z = pitch * tan(beta) that increases cross-slope shading!
     rad_c = math.radians(max_cross)
@@ -279,156 +180,47 @@ def drape_tracker_tables_on_terrain(
     max_tilt = _finite(max_axis_tilt_deg, "max_axis_tilt_deg", minimum=0.0, maximum=45.0)
     n_seg_req = max(1, min(8, int(articulated_segments)))
     joint_lim = _finite(max_joint_angle_deg, "max_joint_angle_deg", minimum=0.1, maximum=15.0)
-    from pvsyst_auto._accel import get_rust_core
-    rs = get_rust_core()
+    if not tables:
+        return []
     rs_idx = getattr(terrain_mesh, "_rs_index", None)
-    if rs is not None and rs_idx is not None and hasattr(rs, "drape_tracker_tables_rs"):
-        rs_in = [
-            (
-                float(t["origin_m"][0]), float(t["origin_m"][1]), float(t["larg_shed_m"]),
-                float(t.get("axis_azimuth_deg", 0.0)), float(t.get("axis_tilt_deg", 0.0)),
-                int(t.get("module_rows") or 1), int(t.get("module_columns") or 0), int(t.get("module_count") or 0),
-            )
-            for t in tables
-        ]
-        rs_out = rs.drape_tracker_tables_rs(
-            rs_idx, rs_in, clearance, follow_slope, max_tilt, n_seg_req, joint_lim, avoid_exceeding_slope,
+    if rs_idx is None:
+        raise ValueError("terrain_mesh must be a compiled TerrainMesh with a Rust spatial index")
+    rs = require_rust_core()
+    rs_in = [
+        (
+            float(t["origin_m"][0]), float(t["origin_m"][1]), float(t["larg_shed_m"]),
+            float(t.get("axis_azimuth_deg", 0.0)), float(t.get("axis_tilt_deg", 0.0)),
+            int(t.get("module_rows") or 1), int(t.get("module_columns") or 0), int(t.get("module_count") or 0),
         )
-        draped_rs: list[dict[str, Any]] = []
-        for ((src_i, seg_i, seg_cnt, scols, smods), (sl, rx, ry, rz, atilt, rslope, jdeg, jz0, jz1, mclr), (gcol, sexc)) in rs_out:
-            base = dict(tables[src_i])
-            if seg_i > 0:
-                base["name"] = f"{base.get('name', 'Tracker')}_S{seg_i}"
-                base["segment_index"] = seg_i
-                base["segment_count"] = seg_cnt
-                base["larg_shed_m"] = round(sl, 6)
-                if int(tables[src_i].get("module_columns") or 0) > 0:
-                    base["module_columns"] = scols
-                    base["module_count"] = smods
-                elif int(tables[src_i].get("module_count") or 0) > 0:
-                    base["module_count"] = smods
-                base["joint_angle_deg"] = round(jdeg, 3)
-                base["joint_z_start_m"] = round(jz0, 4)
-                base["joint_z_end_m"] = round(jz1, 4)
-            base["origin_m"] = [round(rx, 6), round(ry, 6), round(rz, 6)]
-            base["axis_tilt_deg"] = round(atilt, 3)
-            base["raw_terrain_slope_deg"] = round(rslope, 3)
-            base["min_clearance_m"] = round(mclr, 4)
-            base["ground_collision"] = gcol
-            base["slope_exceeded"] = sexc
-            draped_rs.append(base)
-        return draped_rs
-    draped: list[dict[str, Any]] = []
-    for tbl in tables:
-        ox, oy, _ = [float(v) for v in tbl["origin_m"]]
-        axis_az = float(tbl.get("axis_azimuth_deg", 0.0))
-        az_rad = math.radians(axis_az)
-        dx_a, dy_a = math.sin(az_rad), math.cos(az_rad)
-        total_len = float(tbl["larg_shed_m"])
-
-        # Continuous endpoint-connected articulated terrain-following segments (zero vertical gap, exact module conservation!)
-        if n_seg_req > 1 and follow_slope:
-            tot_cols = int(tbl.get("module_columns") or 0)
-            tot_mods = int(tbl.get("module_count") or 0)
-            mod_rows = int(tbl.get("module_rows") or 1)
-            n_seg = min(n_seg_req, max(1, tot_cols)) if tot_cols > 0 else n_seg_req
-            col_q, col_r = divmod(tot_cols, n_seg) if tot_cols > 0 else (0, 0)
-            mod_q, mod_r = divmod(tot_mods, n_seg) if tot_mods > 0 else (0, 0)
-            seg_lens = [
-                (total_len * ((col_q + (1 if s_i < col_r else 0)) / tot_cols)) if tot_cols > 0 else (total_len / n_seg)
-                for s_i in range(n_seg)
-            ]
-            # Start at south end of tracker along axis
-            s_cur = -0.5 * total_len
-            start_x, start_y = ox + s_cur * dx_a, oy + s_cur * dy_a
-            z_joint = _sample_z_val(terrain_mesh, start_x, start_y) + clearance
-            prev_tilt: float | None = None
-            exceeded_any = False
-            seg_entries: list[dict[str, Any]] = []
-            for s_i in range(n_seg):
-                sl = seg_lens[s_i]
-                s_end = s_cur + sl
-                s_mid = 0.5 * (s_cur + s_end)
-                sx_s, sy_s = ox + s_cur * dx_a, oy + s_cur * dy_a
-                ex, ey = ox + s_end * dx_a, oy + s_end * dy_a
-                mx, my = ox + s_mid * dx_a, oy + s_mid * dy_a
-                zg_start = _sample_z_val(terrain_mesh, sx_s, sy_s)
-                zg_mid = _sample_z_val(terrain_mesh, mx, my)
-                zg_end = _sample_z_val(terrain_mesh, ex, ey)
-                z_target_end = zg_end + clearance
-                raw_tilt = math.degrees(math.atan2(z_target_end - z_joint, max(1e-6, sl)))
-                if abs(raw_tilt) > max_tilt + 1e-6:
-                    exceeded_any = True
-                clamped_tilt = max(-max_tilt, min(max_tilt, raw_tilt))
-                joint_deg = abs(clamped_tilt - prev_tilt) if prev_tilt is not None else 0.0
-                if prev_tilt is not None and joint_deg > joint_lim:
-                    clamped_tilt = prev_tilt + math.copysign(joint_lim, clamped_tilt - prev_tilt)
-                    joint_deg = joint_lim
-                dz_seg = sl * math.tan(math.radians(clamped_tilt))
-                z_mid = z_joint + 0.5 * dz_seg
-                z_joint_next = z_joint + dz_seg
-                # Sample 5 points along segment axis (including interior quarter/mid points) to catch ridge collisions
-                min_clr = min(
-                    (z_joint + (k / 4.0) * dz_seg) - _sample_z_val(terrain_mesh, ox + (s_cur + (k / 4.0) * sl) * dx_a, oy + (s_cur + (k / 4.0) * sl) * dy_a)
-                    for k in range(5)
-                )
-                ground_collision = min_clr < 0.0
-                if ground_collision:
-                    exceeded_any = True
-                prev_tilt = clamped_tilt
-                s_cur = s_end
-
-                seg = dict(tbl)
-                seg["name"] = f"{tbl.get('name', 'Tracker')}_S{s_i + 1}"
-                seg["segment_index"] = s_i + 1
-                seg["segment_count"] = n_seg
-                seg["larg_shed_m"] = round(sl, 6)
-                if tot_cols > 0:
-                    scols = col_q + (1 if s_i < col_r else 0)
-                    seg["module_columns"] = scols
-                    seg["module_count"] = scols * mod_rows if tot_mods == tot_cols * mod_rows else (mod_q + (1 if s_i < mod_r else 0))
-                elif tot_mods > 0:
-                    seg["module_count"] = mod_q + (1 if s_i < mod_r else 0)
-                seg["origin_m"] = [round(mx, 6), round(my, 6), round(z_mid, 6)]
-                seg["axis_tilt_deg"] = round(clamped_tilt, 3)
-                seg["raw_terrain_slope_deg"] = round(raw_tilt, 3)
-                seg["joint_angle_deg"] = round(joint_deg, 3)
-                seg["joint_z_start_m"] = round(z_joint, 4)
-                seg["joint_z_end_m"] = round(z_joint_next, 4)
-                seg["min_clearance_m"] = round(min_clr, 4)
-                seg["ground_collision"] = ground_collision
-                seg["slope_exceeded"] = abs(raw_tilt) > max_tilt + 1e-6 or ground_collision
-                seg_entries.append(seg)
-                z_joint = z_joint_next
-            if avoid_exceeding_slope and exceeded_any:
-                continue
-            draped.extend(seg_entries)
-            continue
-
-        entry = dict(tbl)
-        axis_tilt = float(entry.get("axis_tilt_deg", 0.0))
-        z_g = _sample_z_val(terrain_mesh, ox, oy)
-        oz = z_g + clearance
-        raw_slope = 0.0
-        if follow_slope:
-            raw_slope = float(terrain_mesh.slope_deg_along_direction(ox, oy, dx_a, dy_a, span_m=total_len))
-            axis_tilt = max(-max_tilt, min(max_tilt, raw_slope))
-        tan_t = math.tan(math.radians(axis_tilt))
-        min_clr_1 = min(
-            (oz + ((-0.5 + k / 4.0) * total_len) * tan_t) - _sample_z_val(terrain_mesh, ox + ((-0.5 + k / 4.0) * total_len) * dx_a, oy + ((-0.5 + k / 4.0) * total_len) * dy_a)
-            for k in range(5)
-        )
-        collision_1 = min_clr_1 < 0.0
-        if avoid_exceeding_slope and (abs(raw_slope) > max_tilt + 1e-6 or collision_1):
-            continue
-        entry["origin_m"] = [round(ox, 6), round(oy, 6), round(oz, 6)]
-        entry["axis_tilt_deg"] = round(axis_tilt, 3)
-        entry["raw_terrain_slope_deg"] = round(raw_slope, 3)
-        entry["min_clearance_m"] = round(min_clr_1, 4)
-        entry["ground_collision"] = collision_1
-        entry["slope_exceeded"] = abs(raw_slope) > max_tilt + 1e-6 or collision_1
-        draped.append(entry)
-    return draped
+        for t in tables
+    ]
+    rs_out = rs.drape_tracker_tables_rs(
+        rs_idx, rs_in, clearance, follow_slope, max_tilt, n_seg_req, joint_lim, avoid_exceeding_slope,
+    )
+    draped_rs: list[dict[str, Any]] = []
+    for ((src_i, seg_i, seg_cnt, scols, smods), (sl, rx, ry, rz, atilt, rslope, jdeg, jz0, jz1, mclr), (gcol, sexc)) in rs_out:
+        base = dict(tables[src_i])
+        if seg_i > 0:
+            base["name"] = f"{base.get('name', 'Tracker')}_S{seg_i}"
+            base["segment_index"] = seg_i
+            base["segment_count"] = seg_cnt
+            base["larg_shed_m"] = round(sl, 6)
+            if int(tables[src_i].get("module_columns") or 0) > 0:
+                base["module_columns"] = scols
+                base["module_count"] = smods
+            elif int(tables[src_i].get("module_count") or 0) > 0:
+                base["module_count"] = smods
+            base["joint_angle_deg"] = round(jdeg, 3)
+            base["joint_z_start_m"] = round(jz0, 4)
+            base["joint_z_end_m"] = round(jz1, 4)
+        base["origin_m"] = [round(rx, 6), round(ry, 6), round(rz, 6)]
+        base["axis_tilt_deg"] = round(atilt, 3)
+        base["raw_terrain_slope_deg"] = round(rslope, 3)
+        base["min_clearance_m"] = round(mclr, 4)
+        base["ground_collision"] = gcol
+        base["slope_exceeded"] = sexc
+        draped_rs.append(base)
+    return draped_rs
 
 
 def build_tracker_3d_shading(

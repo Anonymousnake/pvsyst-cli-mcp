@@ -4,15 +4,13 @@ ASCE 7-22 Structural Wind Zoning + Broms Geotechnical Pile Foundation + Real Pro
 from __future__ import annotations
 
 import math
-import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest import mock
 
 import openpyxl
 
-from pvsyst_auto._accel import get_rust_core
+from pvsyst_auto._accel import require_rust_core
 import pvsyst_auto.engineering as eng_pkg
 import pvsyst_auto.scene as scene_pkg
 import pvsyst_auto.weather as weather_pkg
@@ -30,34 +28,22 @@ class TestV040GeotechWindAndDeliveryWiring(unittest.TestCase):
             for c in range(10)
         ]
 
-        with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "0"}):
-            rs_mod = get_rust_core()
-            if rs_mod is not None:
-                self.assertTrue(hasattr(rs_mod, "audit_wind_foundation_geotech_rs"))
-            g_rs = audit_wind_foundation_geotech(
-                tables=tables, v_design_ms=45.0, ground_snow_kn_m2=0.8,
-                exposure_category="C", soil_class="medium_sand",
-            )
-            g_soft = audit_wind_foundation_geotech(
-                tables=tables, v_design_ms=45.0, ground_snow_kn_m2=0.8,
-                exposure_category="C", soil_class="soft_clay",
-            )
-            g_rock = audit_wind_foundation_geotech(
-                tables=tables, v_design_ms=45.0, ground_snow_kn_m2=0.8,
-                exposure_category="C", soil_class="weathered_rock",
-            )
-        with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
-            g_py = audit_wind_foundation_geotech(
-                tables=tables, v_design_ms=45.0, ground_snow_kn_m2=0.8,
-                exposure_category="C", soil_class="medium_sand",
-            )
+        rs_mod = require_rust_core()
+        self.assertTrue(hasattr(rs_mod, "audit_wind_foundation_geotech_rs"))
+        g_rs = audit_wind_foundation_geotech(
+            tables=tables, v_design_ms=45.0, ground_snow_kn_m2=0.8,
+            exposure_category="C", soil_class="medium_sand",
+        )
+        g_soft = audit_wind_foundation_geotech(
+            tables=tables, v_design_ms=45.0, ground_snow_kn_m2=0.8,
+            exposure_category="C", soil_class="soft_clay",
+        )
+        g_rock = audit_wind_foundation_geotech(
+            tables=tables, v_design_ms=45.0, ground_snow_kn_m2=0.8,
+            exposure_category="C", soil_class="weathered_rock",
+        )
 
-        self.assertEqual(g_rs["zone_counts"], g_py["zone_counts"])
-        self.assertEqual(g_rs["max_pile_uplift_kn"], g_py["max_pile_uplift_kn"])
-        self.assertEqual(g_rs["max_embed_depth_m"], g_py["max_embed_depth_m"])
-        self.assertEqual(g_rs["total_foundation_steel_tonnes"], g_py["total_foundation_steel_tonnes"])
-        self.assertEqual(g_rs["tables"], g_py["tables"])
-
+        self.assertEqual(g_rs["backend"], "rust_geotech_wind")
         self.assertGreater(g_rs["zone_counts"]["interior"], 0)
         self.assertGreater(g_rs["zone_counts"]["perimeter"], 0)
         self.assertGreater(g_rs["zone_counts"]["corner"], 0)
@@ -67,82 +53,72 @@ class TestV040GeotechWindAndDeliveryWiring(unittest.TestCase):
         self.assertGreater(g_soft["max_embed_depth_m"], g_rock["max_embed_depth_m"])
 
     def test_r1_geotech_asce7_22_and_broms_regressions(self) -> None:
-        for dis in ("0", "1"):
-            with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": dis}):
-                # R2 P2: ASCE 7-22 SI constants (B/C/D: 1000/750/590 m, 4.6 m floor); Exposure D @ 10m, 42 m/s = 1.282 kPa
-                g_qz_c = audit_wind_foundation_geotech(
-                    tables=[{"x": 0.0, "y": 0.0, "width_m": 4.0, "length_m": 2.0, "hub_height_m": 1.8}],
-                    v_design_ms=42.0, exposure_category="C", k_zt=1.0, k_e=1.0,
-                )
-                self.assertAlmostEqual(g_qz_c["tables"][0]["q_z_kpa"], 0.919, places=2)
-                g_qz_d = audit_wind_foundation_geotech(
-                    tables=[{"x": 0.0, "y": 0.0, "width_m": 4.0, "length_m": 2.0, "hub_height_m": 10.0}],
-                    v_design_ms=42.0, exposure_category="D", k_zt=1.0, k_e=1.0,
-                )
-                self.assertAlmostEqual(g_qz_d["tables"][0]["q_z_kpa"], 1.282, places=3)
+        g_qz_c = audit_wind_foundation_geotech(
+            tables=[{"x": 0.0, "y": 0.0, "width_m": 4.0, "length_m": 2.0, "hub_height_m": 1.8}],
+            v_design_ms=42.0, exposure_category="C", k_zt=1.0, k_e=1.0,
+        )
+        self.assertAlmostEqual(g_qz_c["tables"][0]["q_z_kpa"], 0.919, places=2)
+        g_qz_d = audit_wind_foundation_geotech(
+            tables=[{"x": 0.0, "y": 0.0, "width_m": 4.0, "length_m": 2.0, "hub_height_m": 10.0}],
+            v_design_ms=42.0, exposure_category="D", k_zt=1.0, k_e=1.0,
+        )
+        self.assertAlmostEqual(g_qz_d["tables"][0]["q_z_kpa"], 1.282, places=3)
 
-                # R2 P1: Native tracker fields with BOTH x/y AND origin_m must match; is_tracker=None auto-infers tracker
-                raw_trk = {"origin_m": [0.0, 0.0, 0.0], "tracker_width_m": 4.4, "axis_length_m": 60.0, "axis_azimuth_deg": 0.0, "stow_tilt_deg": 10.0, "n_piles": 6}
-                xy_trk = {"x": 0.0, "y": 0.0, "tracker_width_m": 4.4, "axis_length_m": 60.0, "stow_tilt_deg": 10.0, "n_piles": 6}
-                exp_trk = {**raw_trk, "width_m": 4.4, "length_m": 60.0}
-                a_raw = audit_wind_foundation_geotech(tables=[raw_trk])
-                a_xy = audit_wind_foundation_geotech(tables=[xy_trk])
-                a_exp = audit_wind_foundation_geotech(tables=[exp_trk], is_tracker=True)
-                self.assertTrue(a_raw["is_tracker"])
-                self.assertTrue(a_xy["is_tracker"])
-                self.assertEqual(a_raw["max_pile_uplift_kn"], a_exp["max_pile_uplift_kn"])
-                self.assertEqual(a_xy["max_pile_uplift_kn"], a_exp["max_pile_uplift_kn"])
-                self.assertGreater(a_raw["max_pile_uplift_kn"], 30.0)
+        raw_trk = {"origin_m": [0.0, 0.0, 0.0], "tracker_width_m": 4.4, "axis_length_m": 60.0, "axis_azimuth_deg": 0.0, "stow_tilt_deg": 10.0, "n_piles": 6}
+        xy_trk = {"x": 0.0, "y": 0.0, "tracker_width_m": 4.4, "axis_length_m": 60.0, "stow_tilt_deg": 10.0, "n_piles": 6}
+        exp_trk = {**raw_trk, "width_m": 4.4, "length_m": 60.0}
+        a_raw = audit_wind_foundation_geotech(tables=[raw_trk])
+        a_xy = audit_wind_foundation_geotech(tables=[xy_trk])
+        a_exp = audit_wind_foundation_geotech(tables=[exp_trk], is_tracker=True)
+        self.assertTrue(a_raw["is_tracker"])
+        self.assertTrue(a_xy["is_tracker"])
+        self.assertEqual(a_raw["max_pile_uplift_kn"], a_exp["max_pile_uplift_kn"])
+        self.assertEqual(a_xy["max_pile_uplift_kn"], a_exp["max_pile_uplift_kn"])
+        self.assertGreater(a_raw["max_pile_uplift_kn"], 30.0)
 
-                # R2/R3 P1: 45-deg and 90-deg layout rotations must preserve exact interior/perimeter/corner counts
-                grid_0 = [
-                    {"x": float(r * 16.0), "y": float(c * 9.0), "width_m": 12.0, "length_m": 4.2, "azimuth_deg": 0.0, "n_piles": 4}
-                    for r in range(6) for c in range(6)
-                ]
-                zc_0 = audit_wind_foundation_geotech(tables=grid_0)["zone_counts"]
-                for ang in (45.0, 90.0):
-                    rad = math.radians(ang)
-                    ca, sa = math.cos(rad), math.sin(rad)
-                    grid_rot = [
-                        {"x": t["x"] * ca + t["y"] * sa, "y": -t["x"] * sa + t["y"] * ca, "width_m": t["width_m"], "length_m": t["length_m"], "azimuth_deg": ang, "n_piles": 4}
-                        for t in grid_0
-                    ]
-                    self.assertEqual(zc_0, audit_wind_foundation_geotech(tables=grid_rot)["zone_counts"])
+        grid_0 = [
+            {"x": float(r * 16.0), "y": float(c * 9.0), "width_m": 12.0, "length_m": 4.2, "azimuth_deg": 0.0, "n_piles": 4}
+            for r in range(6) for c in range(6)
+        ]
+        zc_0 = audit_wind_foundation_geotech(tables=grid_0)["zone_counts"]
+        for ang in (45.0, 90.0):
+            rad = math.radians(ang)
+            ca, sa = math.cos(rad), math.sin(rad)
+            grid_rot = [
+                {"x": t["x"] * ca + t["y"] * sa, "y": -t["x"] * sa + t["y"] * ca, "width_m": t["width_m"], "length_m": t["length_m"], "azimuth_deg": ang, "n_piles": 4}
+                for t in grid_0
+            ]
+            self.assertEqual(zc_0, audit_wind_foundation_geotech(tables=grid_rot)["zone_counts"])
 
-                # R3 P1: Native plan_tracker_polygon_layout keys (axis_azimuth_deg / axis_tilt_deg) auto-infer tracker
-                trk_native = {"origin_m": [0.0, 0.0, 0.0], "long_shed_m": 4.4, "larg_shed_m": 40.0, "axis_azimuth_deg": 0.0, "axis_tilt_deg": 0.0, "n_piles": 6}
-                a_nat = audit_wind_foundation_geotech(tables=[trk_native])
-                self.assertTrue(a_nat["is_tracker"])
-                self.assertEqual(a_nat["aeroelastic_unstable_count"], 1)
+        trk_native = {"origin_m": [0.0, 0.0, 0.0], "long_shed_m": 4.4, "larg_shed_m": 40.0, "axis_azimuth_deg": 0.0, "axis_tilt_deg": 0.0, "n_piles": 6}
+        a_nat = audit_wind_foundation_geotech(tables=[trk_native])
+        self.assertTrue(a_nat["is_tracker"])
+        self.assertEqual(a_nat["aeroelastic_unstable_count"], 1)
 
-                # R3 P1: Air-density K_e must NOT shrink physical hub gust speed v_hub
-                a_ke_hi = audit_wind_foundation_geotech(tables=[raw_trk], v_design_ms=42.0, exposure_category="D", k_zt=1.5, k_e=1.0, validated_tracker_v_crit_ms=55.0)
-                a_ke_lo = audit_wind_foundation_geotech(tables=[raw_trk], v_design_ms=42.0, exposure_category="D", k_zt=1.5, k_e=0.74, validated_tracker_v_crit_ms=55.0)
-                self.assertEqual(a_ke_hi["tables"][0]["aero_safety_factor"], a_ke_lo["tables"][0]["aero_safety_factor"])
-                self.assertEqual(a_ke_lo["aeroelastic_unstable_count"], 1)
+        a_ke_hi = audit_wind_foundation_geotech(tables=[raw_trk], v_design_ms=42.0, exposure_category="D", k_zt=1.5, k_e=1.0, validated_tracker_v_crit_ms=55.0)
+        a_ke_lo = audit_wind_foundation_geotech(tables=[raw_trk], v_design_ms=42.0, exposure_category="D", k_zt=1.5, k_e=0.74, validated_tracker_v_crit_ms=55.0)
+        self.assertEqual(a_ke_hi["tables"][0]["aero_safety_factor"], a_ke_lo["tables"][0]["aero_safety_factor"])
+        self.assertEqual(a_ke_lo["aeroelastic_unstable_count"], 1)
 
-                # R2 P2: Lateral-governed (NOT uplift-governed!) Broms sand embedment > 12.0 m
-                g_lat = audit_wind_foundation_geotech(
-                    tables=[{"x": 0.0, "y": 0.0, "width_m": 10.0, "length_m": 4.0, "tilt_deg": 55.0, "hub_height_m": 5.5, "n_piles": 1}],
-                    v_design_ms=70.0, dead_load_kn_m2=1.8, soil_class="medium_sand", is_tracker=False, pile_yield_moment_knm=35.0,
-                )
-                self.assertGreater(g_lat["max_embed_depth_m"], 12.0)
-                self.assertGreater(g_lat["bending_overstressed_count"], 0)
-                self.assertFalse(g_lat["foundation_section_feasible"])
+        g_lat = audit_wind_foundation_geotech(
+            tables=[{"x": 0.0, "y": 0.0, "width_m": 10.0, "length_m": 4.0, "tilt_deg": 55.0, "hub_height_m": 5.5, "n_piles": 1}],
+            v_design_ms=70.0, dead_load_kn_m2=1.8, soil_class="medium_sand", is_tracker=False, pile_yield_moment_knm=35.0,
+        )
+        self.assertGreater(g_lat["max_embed_depth_m"], 12.0)
+        self.assertGreater(g_lat["bending_overstressed_count"], 0)
+        self.assertFalse(g_lat["foundation_section_feasible"])
 
-                # R2 P1: Omitting pile_yield_moment_knm must NOT silently pass section feasibility
-                self.assertFalse(a_raw["bending_capacity_verified"])
-                self.assertFalse(a_raw["foundation_section_feasible"])
-                self.assertIsNone(a_raw["tables"][0]["pile_bending_utilization"])
+        self.assertFalse(a_raw["bending_capacity_verified"])
+        self.assertFalse(a_raw["foundation_section_feasible"])
+        self.assertIsNone(a_raw["tables"][0]["pile_bending_utilization"])
 
-                # R2 P1: Validated tracker critical speed compares against hub-height gust v_hub (Exposure D + K_zt=2 -> ~60 m/s > 55 m/s fails!)
-                self.assertEqual(a_raw["aeroelastic_check_basis"], "unverified_requires_wind_tunnel_v_crit")
-                self.assertEqual(a_raw["aeroelastic_unstable_count"], 1)
-                a_val_ok = audit_wind_foundation_geotech(tables=[raw_trk], v_design_ms=42.0, exposure_category="C", k_zt=1.0, validated_tracker_v_crit_ms=55.0)
-                self.assertEqual(a_val_ok["aeroelastic_check_basis"], "validated_hub_gust_v_crit")
-                self.assertEqual(a_val_ok["aeroelastic_unstable_count"], 0)
-                a_val_hill = audit_wind_foundation_geotech(tables=[raw_trk], v_design_ms=42.0, exposure_category="D", k_zt=2.0, validated_tracker_v_crit_ms=55.0)
-                self.assertEqual(a_val_hill["aeroelastic_unstable_count"], 1)
+        self.assertEqual(a_raw["aeroelastic_check_basis"], "unverified_requires_wind_tunnel_v_crit")
+        self.assertEqual(a_raw["aeroelastic_unstable_count"], 1)
+        a_val_ok = audit_wind_foundation_geotech(tables=[raw_trk], v_design_ms=42.0, exposure_category="C", k_zt=1.0, validated_tracker_v_crit_ms=55.0)
+        self.assertEqual(a_val_ok["aeroelastic_check_basis"], "validated_hub_gust_v_crit")
+        self.assertEqual(a_val_ok["aeroelastic_unstable_count"], 0)
+        a_val_hill = audit_wind_foundation_geotech(tables=[raw_trk], v_design_ms=42.0, exposure_category="D", k_zt=2.0, validated_tracker_v_crit_ms=55.0)
+        self.assertEqual(a_val_hill["aeroelastic_unstable_count"], 1)
 
     def test_end_to_end_real_producer_dxf_excel_and_package_wiring(self) -> None:
         # Verify all v0.30-v0.40 Rust engines are exported cleanly from canonical packages
@@ -233,17 +209,15 @@ class TestV040GeotechWindAndDeliveryWiring(unittest.TestCase):
             self.assertIn("Unverified", str(civ_u[("ASCE 7-22 Geotech", "Bending Overstressed / Aero Flags")]))
             self.assertEqual(civ_u[("ASCE 7-22 Geotech", "Section Feasible")], "No (Unverified)")
 
-    def test_validation_parity_both_backends(self) -> None:
-        for dis in ("0", "1"):
-            with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": dis}):
-                with self.assertRaises(ValueError):
-                    audit_wind_foundation_geotech(tables=[])
-                with self.assertRaises(ValueError):
-                    audit_wind_foundation_geotech(tables=[{"x": 0.0, "y": 0.0}], v_design_ms=5.0)
-                with self.assertRaises(ValueError):
-                    audit_wind_foundation_geotech(tables=[{"x": 0.0, "y": 0.0}], soil_class="quicksand")
-                with self.assertRaises(ValueError):
-                    audit_wind_foundation_geotech(tables=[{"x": 0.0, "y": 0.0, "n_piles": 0}])
+    def test_validation_guards(self) -> None:
+        with self.assertRaises(ValueError):
+            audit_wind_foundation_geotech(tables=[])
+        with self.assertRaises(ValueError):
+            audit_wind_foundation_geotech(tables=[{"x": 0.0, "y": 0.0}], v_design_ms=5.0)
+        with self.assertRaises(ValueError):
+            audit_wind_foundation_geotech(tables=[{"x": 0.0, "y": 0.0}], soil_class="quicksand")
+        with self.assertRaises(ValueError):
+            audit_wind_foundation_geotech(tables=[{"x": 0.0, "y": 0.0, "n_piles": 0}])
 
 
 if __name__ == "__main__":

@@ -4,11 +4,8 @@ and fast 8,760h bilinear interpolation shading evaluator.
 """
 from __future__ import annotations
 
-import os
 import unittest
-from unittest import mock
 
-from pvsyst_auto._accel import get_rust_core
 from pvsyst_auto.workflows._bvh_surrogate import generate_clear_sky_meteo
 from pvsyst_auto.workflows._shade_mppt import plan_shade_aware_mppt_grouping
 from pvsyst_auto.workflows._shading_table import (
@@ -31,56 +28,28 @@ class TestV033ShadingFactorTable(unittest.TestCase):
         alts = [5.0, 15.0, 30.0, 50.0, 75.0]
         azs = [-120.0, -60.0, 0.0, 60.0, 120.0]
 
-        with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "0"}):
-            has_rs = get_rust_core() is not None
-            t_hc_rs = compute_shading_factor_table(table_quads=quads, obstacle_tris=wall, altitudes_deg=alts, azimuths_deg=azs, cell_layout="half_cut", pvsyst_frame=False)
-            t_fc_rs = compute_shading_factor_table(table_quads=quads, obstacle_tris=wall, altitudes_deg=alts, azimuths_deg=azs, cell_layout="full_cell", pvsyst_frame=False)
-        with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
-            t_hc_py = compute_shading_factor_table(table_quads=quads, obstacle_tris=wall, altitudes_deg=alts, azimuths_deg=azs, cell_layout="half_cut", pvsyst_frame=False)
-            t_fc_py = compute_shading_factor_table(table_quads=quads, obstacle_tris=wall, altitudes_deg=alts, azimuths_deg=azs, cell_layout="full_cell", pvsyst_frame=False)
-
-        if has_rs:
-            self.assertEqual(t_hc_rs["backend"], "rust_shading_table")
-        self.assertEqual(t_hc_py["backend"], "python_shading_table")
-        self.assertEqual(t_hc_rs["linear_table"], t_hc_py["linear_table"])
-        self.assertEqual(t_hc_rs["electrical_table"], t_hc_py["electrical_table"])
-        self.assertEqual(t_hc_rs["diffuse_shading_factor"], t_hc_py["diffuse_shading_factor"])
-        self.assertEqual(t_hc_rs["albedo_shading_factor"], t_hc_py["albedo_shading_factor"])
-        self.assertEqual(t_fc_rs["electrical_table"], t_fc_py["electrical_table"])
-
-        # Physics: due South (az=0, idx 2) at low alt (5 deg, idx 0) is heavily shaded, high alt (75 deg, idx 4) is unshaded
+        t_hc_rs = compute_shading_factor_table(table_quads=quads, obstacle_tris=wall, altitudes_deg=alts, azimuths_deg=azs, cell_layout="half_cut", pvsyst_frame=False)
+        t_fc_rs = compute_shading_factor_table(table_quads=quads, obstacle_tris=wall, altitudes_deg=alts, azimuths_deg=azs, cell_layout="full_cell", pvsyst_frame=False)
+        self.assertEqual(t_hc_rs["backend"], "rust_shading_table")
         self.assertGreater(t_hc_rs["linear_table"][0][2], 0.5)
         self.assertEqual(t_hc_rs["linear_table"][4][2], 0.0)
-        # Half-cut electrical shading loss <= full-cell electrical shading loss across every cell
         for r in range(len(alts)):
             for c in range(len(azs)):
                 self.assertLessEqual(t_hc_rs["electrical_table"][r][c], t_fc_rs["electrical_table"][r][c] + 1e-5)
 
-        # Fast 8,760h bilinear interpolation evaluation Rust vs Python exact parity
         ghi, dhi, _ = generate_clear_sky_meteo(35.0, n_hours=8760)
-        with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "0"}):
-            e_rs = evaluate_8760_from_shading_table(shading_table=t_hc_rs, latitude_deg=35.0, tilt_deg=20.0, azimuth_deg=0.0, ghi_8760=ghi, dhi_8760=dhi)
-        with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
-            e_py = evaluate_8760_from_shading_table(shading_table=t_hc_py, latitude_deg=35.0, tilt_deg=20.0, azimuth_deg=0.0, ghi_8760=ghi, dhi_8760=dhi)
-        if has_rs:
-            self.assertEqual(e_rs["backend"], "rust_shading_table_eval")
-        self.assertEqual(e_py["backend"], "python_shading_table_eval")
-        self.assertEqual(e_rs["total_linear_loss_pct"], e_py["total_linear_loss_pct"])
-        self.assertEqual(e_rs["total_electrical_loss_pct"], e_py["total_electrical_loss_pct"])
-        self.assertEqual(e_rs["glob_inc_kwh_m2"], e_py["glob_inc_kwh_m2"])
+        e_rs = evaluate_8760_from_shading_table(shading_table=t_hc_rs, latitude_deg=35.0, tilt_deg=20.0, azimuth_deg=0.0, ghi_8760=ghi, dhi_8760=dhi)
+        self.assertEqual(e_rs["backend"], "rust_shading_table_eval")
         self.assertGreaterEqual(e_rs["total_electrical_loss_pct"], e_rs["total_linear_loss_pct"])
         self.assertGreater(e_rs["total_linear_loss_pct"], 1.0)
 
     def test_r1_physics_regressions(self) -> None:
-        # 1. Unobstructed steep plane has ZERO phantom shading (behind-plane cells masked during interpolation)
         steep = [((0.0, 0.0, 2.0), (4.0, 0.0, 2.0), (4.0, 1.0, 3.732), (0.0, 1.0, 3.732), 0)]
         ghi10, dhi10, _ = generate_clear_sky_meteo(10.0, n_hours=8760)
-        for dis in ("0", "1"):
-            with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": dis}):
-                t_clear = compute_shading_factor_table(table_quads=steep, pvsyst_frame=False)
-                ev_clear = evaluate_8760_from_shading_table(shading_table=t_clear, latitude_deg=10.0, tilt_deg=60.0, azimuth_deg=0.0, ghi_8760=ghi10, dhi_8760=dhi10)
-                self.assertEqual(ev_clear["total_linear_loss_pct"], 0.0)
-                self.assertEqual(ev_clear["total_electrical_loss_pct"], 0.0)
+        t_clear = compute_shading_factor_table(table_quads=steep, pvsyst_frame=False)
+        ev_clear = evaluate_8760_from_shading_table(shading_table=t_clear, latitude_deg=10.0, tilt_deg=60.0, azimuth_deg=0.0, ghi_8760=ghi10, dhi_8760=dhi10)
+        self.assertEqual(ev_clear["total_linear_loss_pct"], 0.0)
+        self.assertEqual(ev_clear["total_electrical_loss_pct"], 0.0)
 
         # 2. Split-invariance of physical electrical partitions (10m shed == two 5m sheds)
         shade = [((-1.0, -1.0, 2.0), (5.0, -1.0, 2.0), (5.0, 3.0, 2.0)), ((-1.0, -1.0, 2.0), (5.0, 3.0, 2.0), (-1.0, 3.0, 2.0))]
@@ -122,14 +91,12 @@ class TestV033ShadingFactorTable(unittest.TestCase):
         self.assertEqual(len(mp_fix["shading_factor_table"]["linear_table"]), 11)
 
         bad_one_row = {"altitudes_deg": [20.0], "azimuths_deg": [-90.0, 90.0], "linear_table": [[0.1, 0.2]], "electrical_table": [[0.1, 0.2]]}
-        for dis in ("0", "1"):
-            with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": dis}):
-                with self.assertRaises(ValueError):
-                    compute_shading_factor_table(table_quads=steep, altitudes_deg=[30.0, 10.0])
-                with self.assertRaises(ValueError):
-                    evaluate_8760_from_shading_table(shading_table=bad_one_row, latitude_deg=35.0, ghi_8760=[500.0], dhi_8760=[100.0])
-                with self.assertRaises(ValueError):
-                    evaluate_8760_from_shading_table(shading_table=t_high, latitude_deg=35.0, ghi_8760=[float("nan")], dhi_8760=[10.0])
+        with self.assertRaises(ValueError):
+            compute_shading_factor_table(table_quads=steep, altitudes_deg=[30.0, 10.0])
+        with self.assertRaises(ValueError):
+            evaluate_8760_from_shading_table(shading_table=bad_one_row, latitude_deg=35.0, ghi_8760=[500.0], dhi_8760=[100.0])
+        with self.assertRaises(ValueError):
+            evaluate_8760_from_shading_table(shading_table=t_high, latitude_deg=35.0, ghi_8760=[float("nan")], dhi_8760=[10.0])
 
 
 if __name__ == "__main__":

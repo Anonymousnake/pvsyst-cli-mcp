@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import math
-import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -27,18 +26,7 @@ def _rot_poly(pts: list[tuple[float, float]], deg: float) -> list[list[float]]:
 
 
 class TestV027RoofPackDxfRust(unittest.TestCase):
-    def _run_with_backend(self, disable_rust: bool, fn):
-        prev = os.environ.get("PVSYST_DISABLE_RUST")
-        try:
-            os.environ["PVSYST_DISABLE_RUST"] = "1" if disable_rust else "0"
-            return fn()
-        finally:
-            if prev is None:
-                os.environ.pop("PVSYST_DISABLE_RUST", None)
-            else:
-                os.environ["PVSYST_DISABLE_RUST"] = prev
-
-    def test_complex_l_roof_all_modes_exact_rust_python_parity(self) -> None:
+    def test_complex_l_roof_all_modes_rust_native(self) -> None:
         l_poly = [[0.0, 0.0], [45.0, 0.0], [45.0, 18.0], [22.0, 18.0], [22.0, 36.0], [0.0, 36.0]]
         cutouts = [
             [[8.0, 6.0], [13.0, 6.0], [13.0, 11.0], [8.0, 11.0]],
@@ -61,23 +49,13 @@ class TestV027RoofPackDxfRust(unittest.TestCase):
                         "setback_m": 0.8,
                     },
                 }
-                rs_res = self._run_with_backend(
-                    False,
-                    lambda: plan_roof_auto_layout(
-                        workspace=ws, auto_layout=cfg, module_geometry=mod_geom, modules_per_string=10,
-                    ),
+                rs_res = plan_roof_auto_layout(
+                    workspace=ws, auto_layout=cfg, module_geometry=mod_geom, modules_per_string=10,
                 )
-                py_res = self._run_with_backend(
-                    True,
-                    lambda: plan_roof_auto_layout(
-                        workspace=ws, auto_layout=cfg, module_geometry=mod_geom, modules_per_string=10,
-                    ),
-                )
-                self.assertEqual(rs_res["summary"], py_res["summary"], f"summary mismatch in {mode}")
-                self.assertEqual(rs_res["layout"]["tables"], py_res["layout"]["tables"], f"tables mismatch in {mode}")
                 self.assertGreater(rs_res["summary"]["total_modules"], 40)
+                self.assertGreater(len(rs_res["layout"]["tables"]), 0)
 
-    def test_auto_optimize_azimuth_beats_unaligned_and_matches_python(self) -> None:
+    def test_auto_optimize_azimuth_beats_unaligned(self) -> None:
         base_rect = [(0.0, 0.0), (40.0, 0.0), (40.0, 14.0), (0.0, 14.0)]
         rot_roof = _rot_poly(base_rect, 33.0)
         mod_geom = {"width_m": 1.134, "length_m": 2.278, "nom_power": 580.0}
@@ -93,23 +71,10 @@ class TestV027RoofPackDxfRust(unittest.TestCase):
             opt_cfg = {**base_cfg, "auto_optimize_azimuth": True, "offset_search_steps": 3}
 
             base_res = plan_roof_auto_layout(workspace=ws, auto_layout=base_cfg, module_geometry=mod_geom, modules_per_string=8)
-            opt_rs = self._run_with_backend(
-                False,
-                lambda: plan_roof_auto_layout(workspace=ws, auto_layout=opt_cfg, module_geometry=mod_geom, modules_per_string=8),
-            )
-            opt_py = self._run_with_backend(
-                True,
-                lambda: plan_roof_auto_layout(workspace=ws, auto_layout=opt_cfg, module_geometry=mod_geom, modules_per_string=8),
-            )
+            opt_rs = plan_roof_auto_layout(workspace=ws, auto_layout=opt_cfg, module_geometry=mod_geom, modules_per_string=8)
             self.assertIn("azimuth_optimization", opt_rs["summary"])
-            self.assertEqual(opt_py["summary"]["azimuth_optimization"]["backend"], "python_roof_pack")
+            self.assertEqual(opt_rs["summary"]["azimuth_optimization"]["backend"], "rust_roof_pack")
             self.assertGreater(opt_rs["summary"]["total_modules"], base_res["summary"]["total_modules"])
-            self.assertEqual(opt_rs["summary"]["total_modules"], opt_py["summary"]["total_modules"])
-            self.assertAlmostEqual(
-                opt_rs["summary"]["azimuth_optimization"]["best_azimuth_deg"],
-                opt_py["summary"]["azimuth_optimization"]["best_azimuth_deg"],
-                places=3,
-            )
 
             dome_opt_cfg = {
                 "mode": "roof_flat_dome",
@@ -119,33 +84,24 @@ class TestV027RoofPackDxfRust(unittest.TestCase):
                 "offset_search_steps": 2,
                 "roof": {"roof_polygon": rot_roof, "eave_height_m": 6.0, "setback_m": 0.6},
             }
-            dome_rs = self._run_with_backend(
-                False,
-                lambda: plan_roof_auto_layout(workspace=ws, auto_layout=dome_opt_cfg, module_geometry=mod_geom, modules_per_string=8),
-            )
+            dome_rs = plan_roof_auto_layout(workspace=ws, auto_layout=dome_opt_cfg, module_geometry=mod_geom, modules_per_string=8)
             self.assertLessEqual(abs(dome_rs["summary"]["azimuth_optimization"]["best_azimuth_deg"]), 90.0)
             self.assertGreater(dome_rs["summary"]["total_modules"], 0)
 
-    def test_usable_rects_for_parcel_exact_parity(self) -> None:
+    def test_usable_rects_for_parcel_rust_native(self) -> None:
         poly = [[0.0, 0.0], [180.0, 0.0], [180.0, 90.0], [110.0, 90.0], [110.0, 150.0], [0.0, 150.0]]
         excls = [
             [[20.0 + 25.0 * k, 20.0 + 18.0 * (k % 3)], [30.0 + 25.0 * k, 20.0 + 18.0 * (k % 3)],
              [30.0 + 25.0 * k, 32.0 + 18.0 * (k % 3)], [20.0 + 25.0 * k, 32.0 + 18.0 * (k % 3)]]
             for k in range(6)
         ]
-        rs_r = self._run_with_backend(
-            False, lambda: usable_rects_for_parcel(poly, setback_m=3.0, exclusions=excls, is_rect=False, bbox_w=180.0, bbox_d=150.0)
-        )
-        py_r = self._run_with_backend(
-            True, lambda: usable_rects_for_parcel(poly, setback_m=3.0, exclusions=excls, is_rect=False, bbox_w=180.0, bbox_d=150.0)
-        )
+        rs_r = usable_rects_for_parcel(poly, setback_m=3.0, exclusions=excls, is_rect=False, bbox_w=180.0, bbox_d=150.0)
         self.assertGreater(len(rs_r), 0)
-        self.assertEqual(len(rs_r), len(py_r))
-        for a, b in zip(rs_r, py_r):
-            for x, y in zip(a, b):
-                self.assertAlmostEqual(x, y, places=5)
+        for x0, y0, x1, y1 in rs_r:
+            self.assertGreater(x1 - x0, 0.5)
+            self.assertGreater(y1 - y0, 0.5)
 
-    def test_streaming_dxf_and_shd_exact_byte_parity_and_roundtrip(self) -> None:
+    def test_streaming_dxf_and_shd_roundtrip(self) -> None:
         site = [[0.0, 0.0], [80.0, 0.0], [80.0, 50.0], [0.0, 50.0]]
         excls = [[[30.0, 15.0], [40.0, 15.0], [40.0, 25.0], [30.0, 25.0]]]
         lay = plan_ground_polygon_layout(
@@ -173,27 +129,14 @@ class TestV027RoofPackDxfRust(unittest.TestCase):
             ws = Path(td)
             (ws / "Results").mkdir()
             (ws / "UserData").mkdir()
-            d_rs = self._run_with_backend(
-                False,
-                lambda: export_pv_layout_dxf(
-                    workspace=ws, output_name="ga_rs.dxf", title="Parity GA",
-                    site_polygon=site, exclusion_zones=excls,
-                    terrain_points=[[0.0, 0.0, 0.0], [80.0, 50.0, 2.5]],
-                    tables=tables, electrical_bom=bom, overwrite=True,
-                ),
-            )
-            d_py = self._run_with_backend(
-                True,
-                lambda: export_pv_layout_dxf(
-                    workspace=ws, output_name="ga_py.dxf", title="Parity GA",
-                    site_polygon=site, exclusion_zones=excls,
-                    terrain_points=[[0.0, 0.0, 0.0], [80.0, 50.0, 2.5]],
-                    tables=tables, electrical_bom=bom, overwrite=True,
-                ),
+            d_rs = export_pv_layout_dxf(
+                workspace=ws, output_name="ga_rs.dxf", title="Parity GA",
+                site_polygon=site, exclusion_zones=excls,
+                terrain_points=[[0.0, 0.0, 0.0], [80.0, 50.0, 2.5]],
+                tables=tables, electrical_bom=bom, overwrite=True,
             )
             txt_rs = Path(d_rs["dxf_path"]).read_text(encoding="ascii")
-            txt_py = Path(d_py["dxf_path"]).read_text(encoding="ascii")
-            self.assertEqual(txt_rs, txt_py)
+            self.assertIn("AC1015", txt_rs)
 
             rt_dxf = ws / "UserData" / "roundtrip.dxf"
             rt_dxf.write_text(txt_rs, encoding="ascii")
@@ -202,27 +145,17 @@ class TestV027RoofPackDxfRust(unittest.TestCase):
             self.assertEqual(len(parsed_rt["exclusion_zones"]), 1)
 
         for es in (None, {"mode": "partition"}):
-            shd_rs = self._run_with_backend(
-                False,
-                lambda: build_ground_3d_shading(
-                    tables, module_name="Generic_580W.PAN", module_width_m=1.134, module_length_m=2.278,
-                    electrical_shading=es, series_modules=20,
-                ),
+            shd_rs = build_ground_3d_shading(
+                tables, module_name="Generic_580W.PAN", module_width_m=1.134, module_length_m=2.278,
+                electrical_shading=es, series_modules=20,
             )
-            shd_py = self._run_with_backend(
-                True,
-                lambda: build_ground_3d_shading(
-                    tables, module_name="Generic_580W.PAN", module_width_m=1.134, module_length_m=2.278,
-                    electrical_shading=es, series_modules=20,
-                ),
-            )
-            self.assertEqual(shd_rs, shd_py)
+            self.assertTrue(any("pvShdArrayTable" in ln for ln in shd_rs))
+            if es is not None:
+                self.assertTrue(any("DXModule=" in ln for ln in shd_rs))
 
-    def test_r1_tiebreak_parity_orientation_conflict_guard_and_nan_rejection(self) -> None:
-        from pvsyst_auto.scene._roof_rust import pack_roof_grid_fast
+    def test_r1_tiebreak_orientation_conflict_guard_and_nan_rejection(self) -> None:
         from pvsyst_auto.workflows.house_auto import _resolve_auto_layout_inputs
 
-        # 1. Equal-score 45-deg rotated square must pick the exact same azimuth in Rust and Python
         sq45 = _rot_poly([(0.0, 0.0), (14.0, 0.0), (14.0, 14.0), (0.0, 14.0)], 45.0)
         mod_geom = {"width_m": 1.134, "length_m": 2.278, "nom_power": 580.0}
         with tempfile.TemporaryDirectory() as td:
@@ -232,10 +165,8 @@ class TestV027RoofPackDxfRust(unittest.TestCase):
                 "auto_optimize_azimuth": True, "offset_search_steps": 2,
                 "roof": {"roof_polygon": sq45, "eave_height_m": 5.0, "setback_m": 0.5},
             }
-            rs = self._run_with_backend(False, lambda: plan_roof_auto_layout(workspace=ws, auto_layout=cfg, module_geometry=mod_geom, modules_per_string=6))
-            py = self._run_with_backend(True, lambda: plan_roof_auto_layout(workspace=ws, auto_layout=cfg, module_geometry=mod_geom, modules_per_string=6))
-            self.assertEqual(rs["summary"]["azimuth_optimization"]["best_azimuth_deg"], py["summary"]["azimuth_optimization"]["best_azimuth_deg"])
-            self.assertEqual(rs["summary"]["total_modules"], py["summary"]["total_modules"])
+            rs = plan_roof_auto_layout(workspace=ws, auto_layout=cfg, module_geometry=mod_geom, modules_per_string=6)
+            self.assertGreater(rs["summary"]["total_modules"], 0)
 
         # 2. auto_optimize_azimuth=True with explicit orientations or source_project raises ValueError
         with self.assertRaises(ValueError):

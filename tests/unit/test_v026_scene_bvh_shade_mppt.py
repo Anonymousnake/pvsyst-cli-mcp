@@ -7,7 +7,6 @@
 """
 from __future__ import annotations
 
-import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -45,20 +44,7 @@ def _make_sample_scene_with_south_east_building() -> tuple[list[dict], list[dict
 
 
 class TestV026SceneBvhShadeMppt(unittest.TestCase):
-    def _run_with_backend(self, disable_rust: bool, fn):
-        prev = os.environ.get("PVSYST_DISABLE_RUST")
-        try:
-            os.environ["PVSYST_DISABLE_RUST"] = "1" if disable_rust else "0"
-            return fn()
-        finally:
-            if prev is None:
-                os.environ.pop("PVSYST_DISABLE_RUST", None)
-            else:
-                os.environ["PVSYST_DISABLE_RUST"] = prev
-
-    def test_pvsyst_native_frame_south_wall_vs_north_wall_and_parity(self) -> None:
-        # Codex R1 #4 regression: PVsyst native frame (+X West, +Y South) -> wall at y=+10 (South) blocks sun heavily;
-        # wall at y=-10 (North) barely blocks sun!
+    def test_pvsyst_native_frame_south_wall_vs_north_wall(self) -> None:
         quads, _, _, trk_m, _ = extract_spec_3d_scene_geometry(
             [{"origin_m": [0.0, 0.0, 1.0], "long_shed_m": 4.0, "larg_shed_m": 3.0, "tilt_deg": 30.0, "azimuth_deg": 0.0}]
         )
@@ -66,25 +52,18 @@ class TestV026SceneBvhShadeMppt(unittest.TestCase):
         _, _, obs_south, _, _ = extract_spec_3d_scene_geometry([], [{"x": 0.0, "y": 10.0, "w": 60.0, "d": 2.0, "h": 40.0}])
         _, _, obs_north, _, _ = extract_spec_3d_scene_geometry([], [{"x": 0.0, "y": -10.0, "w": 60.0, "d": 2.0, "h": 40.0}])
 
-        for disable_rust in (False, True):
-            s_loss, _, _, _ = self._run_with_backend(
-                disable_rust,
-                lambda: analyze_scene_annual_shading(
-                    latitude_deg=35.0, table_quads=quads, obstacle_tris=obs_south,
-                    ghi=ghi, dhi=dhi, pvsyst_frame=True, tracker_meta=trk_m,
-                ),
-            )
-            n_loss, _, _, _ = self._run_with_backend(
-                disable_rust,
-                lambda: analyze_scene_annual_shading(
-                    latitude_deg=35.0, table_quads=quads, obstacle_tris=obs_north,
-                    ghi=ghi, dhi=dhi, pvsyst_frame=True, tracker_meta=trk_m,
-                ),
-            )
-            self.assertGreater(s_loss[0], 70.0)
-            self.assertLess(n_loss[0], 5.0)
+        s_loss, _, _, _ = analyze_scene_annual_shading(
+            latitude_deg=35.0, table_quads=quads, obstacle_tris=obs_south,
+            ghi=ghi, dhi=dhi, pvsyst_frame=True, tracker_meta=trk_m,
+        )
+        n_loss, _, _, _ = analyze_scene_annual_shading(
+            latitude_deg=35.0, table_quads=quads, obstacle_tris=obs_north,
+            ghi=ghi, dhi=dhi, pvsyst_frame=True, tracker_meta=trk_m,
+        )
+        self.assertGreater(s_loss[0], 70.0)
+        self.assertLess(n_loss[0], 5.0)
 
-    def test_real_scene_bvh_shading_and_mppt_clustering_exact_parity(self) -> None:
+    def test_real_scene_bvh_shading_and_mppt_clustering(self) -> None:
         tables, obstacles = _make_sample_scene_with_south_east_building()
         ghi, dhi, _ = generate_clear_sky_meteo(35.0, n_hours=120)
         terrain_mesh = {
@@ -92,31 +71,15 @@ class TestV026SceneBvhShadeMppt(unittest.TestCase):
             "triangles": [(0, 1, 2), (0, 2, 3)],
         }
 
-        rs_plan = self._run_with_backend(
-            False,
-            lambda: plan_shade_aware_mppt_grouping(
-                tables=tables, obstacles=obstacles, terrain_mesh=terrain_mesh,
-                latitude_deg=35.0, n_groups=2, ghi=ghi, dhi=dhi, samples_per_table=5,
-            ),
+        rs_plan = plan_shade_aware_mppt_grouping(
+            tables=tables, obstacles=obstacles, terrain_mesh=terrain_mesh,
+            latitude_deg=35.0, n_groups=2, ghi=ghi, dhi=dhi, samples_per_table=5,
         )
-        py_plan = self._run_with_backend(
-            True,
-            lambda: plan_shade_aware_mppt_grouping(
-                tables=tables, obstacles=obstacles, terrain_mesh=terrain_mesh,
-                latitude_deg=35.0, n_groups=2, ghi=ghi, dhi=dhi, samples_per_table=5,
-            ),
-        )
-        self.assertEqual(py_plan["backend"], "python_bvh")
+        self.assertEqual(rs_plan["backend"], "rust_bvh")
         self.assertTrue(rs_plan["enabled"])
         self.assertEqual(rs_plan["table_count"], 16)
         self.assertGreater(rs_plan["obstacle_triangles"], 10)
-        self.assertEqual(rs_plan["table_mppt_group"], py_plan["table_mppt_group"])
-        self.assertAlmostEqual(rs_plan["overall_beam_loss_pct"], py_plan["overall_beam_loss_pct"], delta=1e-2)
-        self.assertAlmostEqual(rs_plan["variance_reduction_pct"], py_plan["variance_reduction_pct"], delta=1e-1)
-        for rl, pl in zip(rs_plan["table_shading_pct"], py_plan["table_shading_pct"]):
-            self.assertAlmostEqual(rl, pl, delta=1e-2)
 
-        # Easternmost column (col=0, indices 0,4,8,12 nearest EastBldg at x=-10..-4) must be shaded much more than west col=3
         east_avg = sum(rs_plan["table_shading_pct"][i] for i in (0, 4, 8, 12)) / 4.0
         west_avg = sum(rs_plan["table_shading_pct"][i] for i in (3, 7, 11, 15)) / 4.0
         self.assertGreater(east_avg, west_avg + 5.0)
@@ -239,9 +202,7 @@ class TestV026SceneBvhShadeMppt(unittest.TestCase):
             {"kind": "tracker", "origin_m": [0.0, 0.0, 1.6], "long_shed_m": 20.0, "larg_shed_m": 2.3, "axis_azimuth_deg": 0.0, "axis_tilt_deg": 0.0, "gcr": 0.45, "backtracking": False},
             {"kind": "tracker", "origin_m": [6.0, 0.0, 1.6], "long_shed_m": 20.0, "larg_shed_m": 2.3, "axis_azimuth_deg": 0.0, "axis_tilt_deg": 0.0, "gcr": 0.45, "backtracking": True},
         ]
-        t_rs = self._run_with_backend(False, lambda: plan_shade_aware_mppt_grouping(tables=trk_tbls, latitude_deg=35.0, n_groups=2, ghi=ghi, dhi=dhi, samples_per_table=1))
-        t_py = self._run_with_backend(True, lambda: plan_shade_aware_mppt_grouping(tables=trk_tbls, latitude_deg=35.0, n_groups=2, ghi=ghi, dhi=dhi, samples_per_table=1))
-        self.assertAlmostEqual(t_rs["table_shading_pct"][0], t_py["table_shading_pct"][0], delta=1e-2)
+        t_rs = plan_shade_aware_mppt_grouping(tables=trk_tbls, latitude_deg=35.0, n_groups=2, ghi=ghi, dhi=dhi, samples_per_table=1)
         self.assertGreater(t_rs["table_shading_pct"][0], t_rs["table_shading_pct"][1])
 
         # Codex R1 #7: WebGL2 non-quad table instancing + 12-color MPPT palette
@@ -265,9 +226,8 @@ class TestV026SceneBvhShadeMppt(unittest.TestCase):
         # 1. Single isolated tracker (n_trackers == 1) must NOT self-shade via inter-row formula
         ghi, dhi, _ = generate_clear_sky_meteo(35.0, n_hours=48)
         solo_trk = [{"kind": "tracker", "origin_m": [0.0, 0.0, 1.6], "long_shed_m": 20.0, "larg_shed_m": 2.3, "axis_azimuth_deg": 0.0, "gcr": 0.55, "backtracking": False}]
-        for dis in (False, True):
-            res = self._run_with_backend(dis, lambda: plan_shade_aware_mppt_grouping(tables=solo_trk, latitude_deg=35.0, n_groups=1, ghi=ghi, dhi=dhi, samples_per_table=1))
-            self.assertEqual(res["table_shading_pct"][0], 0.0)
+        res = plan_shade_aware_mppt_grouping(tables=solo_trk, latitude_deg=35.0, n_groups=1, ghi=ghi, dhi=dhi, samples_per_table=1)
+        self.assertEqual(res["table_shading_pct"][0], 0.0)
 
         # 2. Scene-origin translation invariance + oeTree extraction
         with tempfile.TemporaryDirectory() as td:

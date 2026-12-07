@@ -8,11 +8,7 @@ from typing import Any
 
 from pvsyst_auto.scene.dxf_import import parse_ascii_dxf
 from pvsyst_auto.scene.exclusions import (
-    point_in_polygon,
-    point_segment_distance,
     polygon_area,
-    rect_overlaps_any_polygon,
-    segments_intersect,
     validate_exclusion_zones,
 )
 from pvsyst_auto.scene.reader import validate_site_polygon
@@ -32,61 +28,8 @@ from pvsyst_auto.validation import finite_number as _finite
 
 MAX_ROOF_TABLES = 64
 MAX_ROOF_OBSTACLES = 64
-_MAX_GRID_CELLS = 250_000
 _VALID_MODES = ("roof_flush", "roof_flat_tilted", "roof_flat_dome")
 _EPS = 1e-6
-
-
-def _rect_inside_poly_with_setback(
-    x0: float, x1: float, y0: float, y1: float,
-    poly: list[tuple[float, float]], setback_m: float,
-) -> bool:
-    corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
-    cx, cy = (x0 + x1) * 0.5, (y0 + y1) * 0.5
-    if not all(point_in_polygon(px, py, poly) for px, py in [*corners, (cx, cy)]):
-        return False
-    n = len(poly)
-    if setback_m <= 1e-9:
-        inset = min(1e-5, (x1 - x0) * 0.25, (y1 - y0) * 0.25)
-        rx0, rx1, ry0, ry1 = x0 + inset, x1 - inset, y0 + inset, y1 - inset
-        r_edges = [
-            (rx0, ry0, rx1, ry0),
-            (rx1, ry0, rx1, ry1),
-            (rx1, ry1, rx0, ry1),
-            (rx0, ry1, rx0, ry0),
-        ]
-        for i in range(n):
-            ax, ay = poly[i]
-            bx, by = poly[(i + 1) % n]
-            if rx0 <= ax <= rx1 and ry0 <= ay <= ry1:
-                return False
-            for e in r_edges:
-                if segments_intersect(e[0], e[1], e[2], e[3], ax, ay, bx, by):
-                    return False
-        return True
-
-    r_edges = [
-        (x0, y0, x1, y0),
-        (x1, y0, x1, y1),
-        (x1, y1, x0, y1),
-        (x0, y1, x0, y0),
-    ]
-    tol = setback_m - 1e-6
-    for i in range(n):
-        ax, ay = poly[i]
-        bx, by = poly[(i + 1) % n]
-        for px, py in corners:
-            if point_segment_distance(px, py, ax, ay, bx, by) < tol:
-                return False
-        for px, py in ((ax, ay), (bx, by)):
-            dx = max(x0 - px, 0.0, px - x1)
-            dy = max(y0 - py, 0.0, py - y1)
-            if math.hypot(dx, dy) < tol:
-                return False
-        for e in r_edges:
-            if segments_intersect(e[0], e[1], e[2], e[3], ax, ay, bx, by):
-                return False
-    return True
 
 
 def _pack_roof_grid(
@@ -106,89 +49,11 @@ def _pack_roof_grid(
 ) -> list[dict[str, Any]]:
     from pvsyst_auto.scene._roof_rust import pack_roof_grid_fast
 
-    fast_res = pack_roof_grid_fast(
+    return pack_roof_grid_fast(
         poly_2d, cutouts=cutouts, setback_m=setback_m, cell_w=cell_w, cell_along=cell_along,
         column_spacing_m=column_spacing_m, row_pitch_m=row_pitch_m, merge_rows=merge_rows,
         max_table_columns=max_table_columns, max_tables=max_tables, u_offset=u_offset, v_offset=v_offset,
-    )
-    if fast_res is not None:
-        return fast_res[0]
-    us = [p[0] for p in poly_2d]
-    vs = [p[1] for p in poly_2d]
-    u_min, u_max = min(us) + setback_m + u_offset, max(us) - setback_m
-    v_min, v_max = min(vs) + setback_m + v_offset, max(vs) - setback_m
-    if u_max - u_min < cell_w - _EPS or v_max - v_min < cell_along - _EPS:
-        return []
-
-    n_cols = int(math.floor((u_max - u_min + column_spacing_m + _EPS) / (cell_w + column_spacing_m)))
-    n_rows = int(math.floor((v_max - v_min + (row_pitch_m - cell_along) + _EPS) / row_pitch_m))
-    if n_cols < 1 or n_rows < 1:
-        return []
-    if n_cols * n_rows > _MAX_GRID_CELLS:
-        raise ValueError(
-            f"Roof auto_layout candidate grid ({n_cols} x {n_rows} = {n_cols * n_rows} cells) "
-            f"exceeds safe planning budget ({_MAX_GRID_CELLS}); split roof polygon or increase pitch"
-        )
-
-    col_step = cell_w + column_spacing_m
-    grid = [[False] * n_cols for _ in range(n_rows)]
-    for r in range(n_rows):
-        v0, v1 = v_min + r * row_pitch_m, v_min + r * row_pitch_m + cell_along
-        for c in range(n_cols):
-            u0, u1 = u_min + c * col_step, u_min + c * col_step + cell_w
-            if _rect_inside_poly_with_setback(u0, u1, v0, v1, poly_2d, setback_m) and (
-                not cutouts or not rect_overlaps_any_polygon(u0, u1, v0, v1, cutouts)
-            ):
-                grid[r][c] = True
-
-    runs_by_row: dict[int, list[tuple[int, int]]] = {}
-    col_cap = max_table_columns or n_cols
-    for r in range(n_rows):
-        c = 0
-        while c < n_cols:
-            if not grid[r][c]:
-                c += 1
-                continue
-            start = c
-            while c < n_cols and grid[r][c] and (c - start) < col_cap:
-                c += 1
-            runs_by_row.setdefault(r, []).append((start, c - 1))
-
-    blocks: list[dict[str, Any]] = []
-    if merge_rows:
-        active: dict[tuple[int, int], dict[str, int]] = {}
-        for r in range(n_rows):
-            cur_runs = set(runs_by_row.get(r, []))
-            for key in list(active):
-                if key not in cur_runs:
-                    blocks.append(active.pop(key))
-            for key in sorted(cur_runs):
-                if key in active:
-                    active[key]["r1"] = r
-                else:
-                    active[key] = {"r0": r, "r1": r, "c0": key[0], "c1": key[1]}
-        blocks.extend(active.values())
-    else:
-        for r, segs in sorted(runs_by_row.items()):
-            for c0, c1 in segs:
-                blocks.append({"r0": r, "r1": r, "c0": c0, "c1": c1})
-
-    blocks.sort(key=lambda b: (b["r0"], b["c0"]))
-    out = [
-        {
-            "u0": u_min + b["c0"] * col_step,
-            "v0": v_min + b["r0"] * row_pitch_m,
-            "rows": b["r1"] - b["r0"] + 1,
-            "cols": b["c1"] - b["c0"] + 1,
-            "modules": (b["r1"] - b["r0"] + 1) * (b["c1"] - b["c0"] + 1),
-        }
-        for b in blocks
-    ]
-    if len(out) > max_tables:
-        out.sort(key=lambda item: (-item["modules"], item["v0"], item["u0"]))
-        out = out[:max_tables]
-        out.sort(key=lambda item: (item["v0"], item["u0"]))
-    return out
+    )[0]
 
 
 def _trim_blocks_to_exact_modules(

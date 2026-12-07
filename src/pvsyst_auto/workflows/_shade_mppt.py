@@ -15,16 +15,13 @@ import re
 from pathlib import Path
 from typing import Any
 
-from pvsyst_auto._accel import get_rust_core
+from pvsyst_auto._accel import require_rust_core
 from pvsyst_auto.workflows._bvh_surrogate import _DEG2RAD, generate_clear_sky_meteo
-from pvsyst_auto.workflows._shade_mppt_py import (
-    Quad5,
-    TrackerMeta,
-    Tri3,
-    Vec3,
-    cluster_mppt_py as _cluster_mppt_py,
-    raycast_scene_annual_py as _raycast_scene_annual_py,
-)
+
+Vec3 = tuple[float, float, float]
+Tri3 = tuple[Vec3, Vec3, Vec3]
+Quad5 = tuple[Vec3, Vec3, Vec3, Vec3, int]
+TrackerMeta = tuple[bool, float, float, bool]
 
 
 def _box_to_tris(
@@ -400,16 +397,11 @@ def analyze_scene_annual_shading(
     if ghi is None or dhi is None:
         ghi, dhi, _ = generate_clear_sky_meteo(latitude_deg)
     obs = list(obstacle_tris or [])
-    rs = get_rust_core()
-    if rs is not None and hasattr(rs, "raycast_scene_annual_shading_rs"):
-        losses, profs, overall = rs.raycast_scene_annual_shading_rs(
-            float(latitude_deg), ghi, dhi, table_quads, obs, int(samples_per_table), bool(pvsyst_frame), tracker_meta,
-        )
-        return list(losses), [list(p) for p in profs], float(overall), "rust_bvh"
-    losses, profs, overall = _raycast_scene_annual_py(
+    rs = require_rust_core()
+    losses, profs, overall = rs.raycast_scene_annual_shading_rs(
         float(latitude_deg), ghi, dhi, table_quads, obs, int(samples_per_table), bool(pvsyst_frame), tracker_meta,
     )
-    return losses, profs, overall, "python_bvh"
+    return list(losses), [list(p) for p in profs], float(overall), "rust_bvh"
 
 
 def plan_shade_aware_mppt_grouping(
@@ -465,7 +457,7 @@ def plan_shade_aware_mppt_grouping(
     else:
         losses, profs, cents_use = losses_q, profs_q, centroids
 
-    rs = get_rust_core()
+    rs = require_rust_core()
     mism_out: dict[str, Any] | None = None
     losses_for_cluster, profs_for_cluster = losses, profs
     if mismatch_weighted:
@@ -495,14 +487,9 @@ def plan_shade_aware_mppt_grouping(
             losses_for_cluster = el_q
             profs_for_cluster = ep_q
 
-    if rs is not None and hasattr(rs, "cluster_shade_aware_mppt_rs"):
-        assign, grp_means, b_var, c_var, v_red = rs.cluster_shade_aware_mppt_rs(
-            cents_use, losses_for_cluster, profs_for_cluster, int(n_groups), float(spatial_weight), float(max_imbalance_ratio),
-        )
-    else:
-        assign, grp_means, b_var, c_var, v_red = _cluster_mppt_py(
-            cents_use, losses_for_cluster, profs_for_cluster, int(n_groups), float(spatial_weight), float(max_imbalance_ratio),
-        )
+    assign, grp_means, b_var, c_var, v_red = rs.cluster_shade_aware_mppt_rs(
+        cents_use, losses_for_cluster, profs_for_cluster, int(n_groups), float(spatial_weight), float(max_imbalance_ratio),
+    )
 
     if mismatch_weighted:
         from pvsyst_auto.workflows._shade_mismatch import simulate_string_electrical_mismatch

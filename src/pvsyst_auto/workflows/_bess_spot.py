@@ -1,19 +1,17 @@
-"""Spot-price DP dispatch bridge (Rust kernel + Python fallback), sweep budget, and multi-regime stacking."""
+"""Spot-price DP dispatch bridge (native Rust kernel), sweep budget, and multi-regime stacking."""
 from __future__ import annotations
 
 from array import array
 from typing import Any
 
-from pvsyst_auto._accel import get_rust_core
+from pvsyst_auto._accel import require_rust_core
 from pvsyst_auto.engineering._revenue_stacking import (
     build_revenue_stacking_schedule,
     compute_dispatch_export_rates,
     resolve_ancillary_reserve,
 )
-from pvsyst_auto.workflows._bess_spot_py import dispatch_spot_dp_py
 
 __all__ = [
-    "dispatch_spot_dp_py",
     "check_spot_sweep_budget",
     "simulate_spot_dp_dispatch",
     "sweep_spot_bess_batch_opt",
@@ -23,7 +21,6 @@ __all__ = [
 
 _EPS = 1.0e-9
 _MAX_RUST_DP_TRANSITIONS = 3_000_000_000
-_MAX_PYTHON_DP_TRANSITIONS = 300_000_000
 
 
 def _buf_arg(seq: Any) -> Any:
@@ -80,12 +77,7 @@ def check_spot_sweep_budget(
     h_steps = max(1, int(bess_params.get("rolling_horizon_hours") or 24) * steps_per_h)
     s_steps = max(1, min(h_steps, int(bess_params.get("rolling_step_hours") or 6) * steps_per_h))
     rolling_mult = max(1.0, h_steps / s_steps)
-    rust_mod = get_rust_core()
-    has_mc_jobs = any(s in ("multi_constraint", "spot_demand_coupled") for _, _, s, _ in jobs)
-    use_rust = rust_mod is not None and (
-        hasattr(rust_mod, "sweep_multi_constraint_bess_batch_rs") if has_mc_jobs else hasattr(rust_mod, "sweep_spot_bess_batch_rs")
-    )
-    limit = _MAX_RUST_DP_TRANSITIONS if use_rust else _MAX_PYTHON_DP_TRANSITIONS
+    limit = _MAX_RUST_DP_TRANSITIONS
     n_extra_regimes = _count_extra_expiry_regimes(stack_cfg, life=project_life_years)
 
     # Exact multi-constraint pass estimate: 1 pass for non-demand months, up to 16 passes for active demand months
@@ -287,36 +279,18 @@ def simulate_spot_dp_dispatch(
     if clipped_arr is None:
         clipped_arr = array("d")
 
-    rust_mod = get_rust_core()
-    if rust_mod is not None and hasattr(rust_mod, "dispatch_spot_dp_rs"):
-        raw = rust_mod.dispatch_spot_dp_rs(
-            cfg["dt"], _buf_arg(series["months"]), _buf_arg(series["pv_kw"]), _buf_arg(clipped_arr),
-            _buf_arg(series["load_kw"]), _buf_arg(series["imp_rates"]), _buf_arg(series["exp_rates"]),
-            _buf_arg(cfg["disp_exp_rates"]), float(bess_kwh), float(pcs_kw),
-            float(bess_params["soc_min"]), float(bess_params["soc_max"]), float(bess_params["initial_soc"]),
-            float(bess_params["round_trip_efficiency"]), cfg["is_dc_coupled"], cfg["eta_dcdc"], cfg["eta_inv"],
-            cfg["ac_limit_kw"], allow_grid, bool(series["has_load"]), cfg["sc_ratio_no_load"], cfg["curtail_neg"],
-            cfg["deg_cost_per_kwh"], cfg["peak_limit_kw"], cfg["demand_penalty_per_kw"], cfg["active_demand_months_mask"],
-            res_kw, res_soc, mode_rolling, cfg["dp_soc_steps"], cfg["rolling_horizon_steps"], cfg["rolling_step_steps"], return_series,
-        )
-        backend = "rust"
-    else:
-        raw = dispatch_spot_dp_py(
-            dt=cfg["dt"], months=series["months"], pv_kw=series["pv_kw"], clipped_kw=clipped_arr,
-            load_kw=series["load_kw"], imp_rates=series["imp_rates"], exp_rates=series["exp_rates"],
-            disp_exp_rates=cfg["disp_exp_rates"], bess_kwh=float(bess_kwh), pcs_kw=float(pcs_kw),
-            soc_min_f=float(bess_params["soc_min"]), soc_max_f=float(bess_params["soc_max"]),
-            soc_init_f=float(bess_params["initial_soc"]), rte=float(bess_params["round_trip_efficiency"]),
-            is_dc_coupled=cfg["is_dc_coupled"], eta_dcdc=cfg["eta_dcdc"], eta_inv=cfg["eta_inv"],
-            ac_limit_kw=cfg["ac_limit_kw"], allow_grid_ch=allow_grid, has_load=bool(series["has_load"]),
-            sc_ratio_no_load=cfg["sc_ratio_no_load"], curtail_neg=cfg["curtail_neg"],
-            deg_cost_per_kwh=cfg["deg_cost_per_kwh"], peak_limit_kw=cfg["peak_limit_kw"],
-            demand_penalty_per_kw=cfg["demand_penalty_per_kw"], active_demand_months_mask=cfg["active_demand_months_mask"],
-            reserve_power_kw=res_kw, reserve_soc_frac=res_soc, mode_rolling=mode_rolling,
-            dp_soc_steps=cfg["dp_soc_steps"], rolling_horizon_steps=cfg["rolling_horizon_steps"],
-            rolling_step_steps=cfg["rolling_step_steps"], return_series=return_series,
-        )
-        backend = "python"
+    rust_mod = require_rust_core()
+    raw = rust_mod.dispatch_spot_dp_rs(
+        cfg["dt"], _buf_arg(series["months"]), _buf_arg(series["pv_kw"]), _buf_arg(clipped_arr),
+        _buf_arg(series["load_kw"]), _buf_arg(series["imp_rates"]), _buf_arg(series["exp_rates"]),
+        _buf_arg(cfg["disp_exp_rates"]), float(bess_kwh), float(pcs_kw),
+        float(bess_params["soc_min"]), float(bess_params["soc_max"]), float(bess_params["initial_soc"]),
+        float(bess_params["round_trip_efficiency"]), cfg["is_dc_coupled"], cfg["eta_dcdc"], cfg["eta_inv"],
+        cfg["ac_limit_kw"], allow_grid, bool(series["has_load"]), cfg["sc_ratio_no_load"], cfg["curtail_neg"],
+        cfg["deg_cost_per_kwh"], cfg["peak_limit_kw"], cfg["demand_penalty_per_kw"], cfg["active_demand_months_mask"],
+        res_kw, res_soc, mode_rolling, cfg["dp_soc_steps"], cfg["rolling_horizon_steps"], cfg["rolling_step_steps"], return_series,
+    )
+    backend = "rust"
 
     res = _format_spot_sim_result(
         raw, series=series, tariff=tariff, bess_kwh=bess_kwh, pcs_kw=pcs_kw, strategy=strategy,
@@ -385,9 +359,7 @@ def sweep_spot_bess_batch_opt(
         n_rows=len(series["pv_kw"]), dt_hours=float(series["dt_hours"]), bess_params=bess_params,
         jobs=jobs, stack_cfg=stack_cfg, project_life_years=project_life_years,
     )
-    rust_mod = get_rust_core()
-    if rust_mod is None or not hasattr(rust_mod, "sweep_spot_bess_batch_rs"):
-        return None
+    rust_mod = require_rust_core()
     cfg = _extract_spot_dispatch_settings(series=series, tariff=tariff, bess_params=bess_params, stack_cfg=stack_cfg)
     clipped_arr = series.get("clipped_kw") if cfg["is_dc_coupled"] else array("d")
     if clipped_arr is None:

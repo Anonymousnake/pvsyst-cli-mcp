@@ -1,12 +1,10 @@
-"""Dual-backend Rust vs pure-Python parity tests & 10,000-table WebGL2 GPU preview tests for v0.23.0."""
+"""Rust 3D layout/draping/routing & 10,000-table WebGL2 GPU preview tests for v0.23.0."""
 from __future__ import annotations
 
 import math
-import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
 
 import pvsyst_auto._accel as accel
 from pvsyst_auto.engineering.electrical_bom import compute_electrical_bom_and_routing
@@ -18,12 +16,6 @@ from pvsyst_auto.scene.tracker_layout import (
     plan_tracker_polygon_layout,
 )
 from pvsyst_auto.workflows.preview_html import generate_interactive_preview_html
-
-
-def _with_backend(enable_rust: bool):
-    """Context manager toggling PVSYST_DISABLE_RUST cleanly."""
-    val = "0" if enable_rust else "1"
-    return patch.dict(os.environ, {"PVSYST_DISABLE_RUST": val})
 
 
 class TestV023RustLayout3DAndWebGL2(unittest.TestCase):
@@ -48,7 +40,7 @@ class TestV023RustLayout3DAndWebGL2(unittest.TestCase):
         ]
         return site, exclusions, pts
 
-    def test_ground_polygon_layout_rust_python_parity(self) -> None:
+    def test_ground_polygon_layout_rust_native(self) -> None:
         site, exclusions, _ = self._sample_site_and_terrain()
         kwargs = dict(
             tilt_deg=22.0, azimuth_deg=15.0, pitch_m=8.5,
@@ -58,23 +50,16 @@ class TestV023RustLayout3DAndWebGL2(unittest.TestCase):
             ground_clearance_m=0.8, max_table_columns=28,
             base_slope_deg=4.5, exclusion_zones=exclusions,
         )
-        with _with_backend(True):
-            res_rs = plan_ground_polygon_layout(site, **kwargs)
-        with _with_backend(False):
-            res_py = plan_ground_polygon_layout(site, **kwargs)
+        res_rs = plan_ground_polygon_layout(site, **kwargs)
+        self.assertGreater(res_rs["table_count"], 10)
+        self.assertGreater(res_rs["row_count"], 5)
+        self.assertGreater(res_rs["total_modules"], 500)
+        self.assertGreater(res_rs["collector_area_m2"], 1000.0)
+        for tr in res_rs["tables"]:
+            self.assertGreater(tr["module_columns"], 0)
+            self.assertGreater(tr["long_shed_m"], 0.0)
 
-        self.assertEqual(res_rs["table_count"], res_py["table_count"])
-        self.assertEqual(res_rs["row_count"], res_py["row_count"])
-        self.assertEqual(res_rs["total_modules"], res_py["total_modules"])
-        self.assertAlmostEqual(res_rs["collector_area_m2"], res_py["collector_area_m2"], places=5)
-        for tr, tp in zip(res_rs["tables"], res_py["tables"]):
-            self.assertEqual(tr["name"], tp["name"])
-            self.assertEqual(tr["module_columns"], tp["module_columns"])
-            self.assertAlmostEqual(tr["long_shed_m"], tp["long_shed_m"], places=6)
-            for a, b in zip(tr["origin_m"], tp["origin_m"]):
-                self.assertAlmostEqual(a, b, places=5)
-
-    def test_tracker_layout_draping_and_audit_rust_python_parity(self) -> None:
+    def test_tracker_layout_draping_and_audit_rust_native(self) -> None:
         site, exclusions, pts = self._sample_site_and_terrain()
         tkw = dict(
             axis_azimuth_deg=8.0, pitch_ew_m=6.5,
@@ -84,98 +69,53 @@ class TestV023RustLayout3DAndWebGL2(unittest.TestCase):
             ground_clearance_m=1.5, max_table_columns=56,
             n_mod_serie=28, exclusion_zones=exclusions,
         )
-        with _with_backend(True):
-            lay_rs = plan_tracker_polygon_layout(site, **tkw)
-            mesh_rs = build_terrain_mesh({"points": pts})
-            draped1_rs = drape_tracker_tables_on_terrain(
-                lay_rs["tables"], mesh_rs, ground_clearance_m=1.5, follow_slope=True,
-                max_axis_tilt_deg=12.0, articulated_segments=1, avoid_exceeding_slope=True,
-            )
-            draped3_rs = drape_tracker_tables_on_terrain(
-                lay_rs["tables"], mesh_rs, ground_clearance_m=1.5, follow_slope=True,
-                max_axis_tilt_deg=12.0, articulated_segments=3, max_joint_angle_deg=2.5,
-                avoid_exceeding_slope=False,
-            )
-            audit_rs = analyze_tracker_terrain_following(lay_rs["tables"], mesh_rs, pitch_m=6.5, max_axis_tilt_deg=12.0)
+        lay_rs = plan_tracker_polygon_layout(site, **tkw)
+        mesh_rs = build_terrain_mesh({"points": pts})
+        draped1_rs = drape_tracker_tables_on_terrain(
+            lay_rs["tables"], mesh_rs, ground_clearance_m=1.5, follow_slope=True,
+            max_axis_tilt_deg=12.0, articulated_segments=1, avoid_exceeding_slope=True,
+        )
+        draped3_rs = drape_tracker_tables_on_terrain(
+            lay_rs["tables"], mesh_rs, ground_clearance_m=1.5, follow_slope=True,
+            max_axis_tilt_deg=12.0, articulated_segments=3, max_joint_angle_deg=2.5,
+            avoid_exceeding_slope=False,
+        )
+        audit_rs = analyze_tracker_terrain_following(lay_rs["tables"], mesh_rs, pitch_m=6.5, max_axis_tilt_deg=12.0)
 
-        with _with_backend(False):
-            lay_py = plan_tracker_polygon_layout(site, **tkw)
-            mesh_py = build_terrain_mesh({"points": pts})
-            draped1_py = drape_tracker_tables_on_terrain(
-                lay_py["tables"], mesh_py, ground_clearance_m=1.5, follow_slope=True,
-                max_axis_tilt_deg=12.0, articulated_segments=1, avoid_exceeding_slope=True,
-            )
-            draped3_py = drape_tracker_tables_on_terrain(
-                lay_py["tables"], mesh_py, ground_clearance_m=1.5, follow_slope=True,
-                max_axis_tilt_deg=12.0, articulated_segments=3, max_joint_angle_deg=2.5,
-                avoid_exceeding_slope=False,
-            )
-            audit_py = analyze_tracker_terrain_following(lay_py["tables"], mesh_py, pitch_m=6.5, max_axis_tilt_deg=12.0)
+        self.assertGreater(lay_rs["tracker_count"], 5)
+        self.assertEqual(len(draped3_rs), lay_rs["tracker_count"] * 3)
+        self.assertLessEqual(len(draped1_rs), lay_rs["tracker_count"])
+        self.assertEqual(sum(s["module_count"] for s in draped3_rs), lay_rs["total_modules"])
+        self.assertEqual(audit_rs["tracker_count"], lay_rs["tracker_count"])
+        self.assertGreaterEqual(audit_rs["max_abs_cross_slope_deg"], 0.0)
 
-        self.assertEqual(lay_rs["tracker_count"], lay_py["tracker_count"])
-        self.assertEqual(lay_rs["total_modules"], lay_py["total_modules"])
-        self.assertEqual(len(draped1_rs), len(draped1_py))
-        self.assertEqual(len(draped3_rs), len(draped3_py))
-        self.assertEqual(audit_rs, audit_py)
-
-        for sr, sp in zip(draped3_rs, draped3_py):
-            self.assertEqual(sr["name"], sp["name"])
-            self.assertEqual(sr["module_columns"], sp["module_columns"])
-            self.assertEqual(sr["module_count"], sp["module_count"])
-            self.assertEqual(sr["ground_collision"], sp["ground_collision"])
-            self.assertEqual(sr["slope_exceeded"], sp["slope_exceeded"])
-            self.assertAlmostEqual(sr["axis_tilt_deg"], sp["axis_tilt_deg"], places=3)
-            self.assertAlmostEqual(sr["min_clearance_m"], sp["min_clearance_m"], places=3)
-            for a, b in zip(sr["origin_m"], sp["origin_m"]):
-                self.assertAlmostEqual(a, b, places=4)
-
-    def test_electrical_bom_3d_routing_rust_python_parity(self) -> None:
+    def test_electrical_bom_3d_routing_rust_native(self) -> None:
         site, exclusions, pts = self._sample_site_and_terrain()
-        with _with_backend(True):
-            lay = plan_tracker_polygon_layout(
-                site, axis_azimuth_deg=0.0, pitch_ew_m=6.5,
-                module_width_m=1.134, module_length_m=2.278,
-                module_rows=1, setback_m=2.0, max_table_columns=56,
-                n_mod_serie=28, exclusion_zones=exclusions,
-            )
-            mesh_rs = build_terrain_mesh({"points": pts})
-            elec = {
-                "n_inverters": 6,
-                "n_strings_total": lay["total_strings"],
-                "modules_per_string": 28,
-                "vmp_stc": 44.12,
-                "imp_stc": 13.60,
-                "inverter_ac_kw": 250.0,
-                "inverter_v_ac": 800.0,
-            }
-            bom_rs = compute_electrical_bom_and_routing(
-                electrical=elec, tables=lay["tables"], terrain=mesh_rs,
-                options={"use_combiners": True, "strings_per_combiner": 12},
-            )
-        with _with_backend(False):
-            mesh_py = build_terrain_mesh({"points": pts})
-            bom_py = compute_electrical_bom_and_routing(
-                electrical=elec, tables=lay["tables"], terrain=mesh_py,
-                options={"use_combiners": True, "strings_per_combiner": 12},
-            )
-
-        self.assertEqual(len(bom_rs["routes"]["dc_routes"]), len(bom_py["routes"]["dc_routes"]))
-        self.assertEqual(len(bom_rs["routes"]["ac_routes"]), len(bom_py["routes"]["ac_routes"]))
-        self.assertAlmostEqual(
-            bom_rs["summary"]["r_dc_array_mohm"],
-            bom_py["summary"]["r_dc_array_mohm"],
-            places=4,
+        lay = plan_tracker_polygon_layout(
+            site, axis_azimuth_deg=0.0, pitch_ew_m=6.5,
+            module_width_m=1.134, module_length_m=2.278,
+            module_rows=1, setback_m=2.0, max_table_columns=56,
+            n_mod_serie=28, exclusion_zones=exclusions,
         )
-        self.assertAlmostEqual(
-            bom_rs["summary"]["total_dc_cable_m"],
-            bom_py["summary"]["total_dc_cable_m"],
-            places=2,
+        mesh_rs = build_terrain_mesh({"points": pts})
+        elec = {
+            "n_inverters": 6,
+            "n_strings_total": lay["total_strings"],
+            "modules_per_string": 28,
+            "vmp_stc": 44.12,
+            "imp_stc": 13.60,
+            "inverter_ac_kw": 250.0,
+            "inverter_v_ac": 800.0,
+        }
+        bom_rs = compute_electrical_bom_and_routing(
+            electrical=elec, tables=lay["tables"], terrain=mesh_rs,
+            options={"use_combiners": True, "strings_per_combiner": 12},
         )
-        self.assertAlmostEqual(
-            bom_rs["summary"]["total_ac_cable_m"],
-            bom_py["summary"]["total_ac_cable_m"],
-            places=2,
-        )
+        self.assertGreater(len(bom_rs["routes"]["dc_routes"]), 0)
+        self.assertGreater(len(bom_rs["routes"]["ac_routes"]), 0)
+        self.assertGreater(bom_rs["summary"]["r_dc_array_mohm"], 0.0)
+        self.assertGreater(bom_rs["summary"]["total_dc_cable_m"], 0.0)
+        self.assertGreater(bom_rs["summary"]["total_ac_cable_m"], 0.0)
 
     def test_webgl2_gpu_preview_10000_tables_zero_cdn_and_canvas2d_fallback(self) -> None:
         # 10,000 PV tables (100 x 100 grid) + DEM + exclusions -> zero-CDN WebGL2 HTML

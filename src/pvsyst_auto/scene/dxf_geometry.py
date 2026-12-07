@@ -340,56 +340,7 @@ def _discretize_spline(ent: dict[str, Any]) -> tuple[list[tuple[float, float, fl
 def _stitch_open_loops(
     chains: list[tuple[list[tuple[float, float, float]], tuple[float, float, float]]], tol: float = 1e-3, *, match_3d: bool = False,
 ) -> list[tuple[list[tuple[float, float, float]], tuple[float, float, float]]]:
-    """Stitch connected open polylines endpoint-to-endpoint into closed loops, preserving 3D Z and extrusion metadata."""
-    from pvsyst_auto._accel import get_rust_core
+    """Stitch connected open polylines endpoint-to-endpoint into closed loops via Rust."""
+    from pvsyst_auto._accel import require_rust_core
 
-    rs = get_rust_core()
-    if rs is not None and hasattr(rs, "stitch_open_loops_rs"):
-        return rs.stitch_open_loops_rs(chains, float(tol), bool(match_3d))
-    pool = [(list(pts), ext) for pts, ext in chains if len(pts) >= 2]
-    if not pool:
-        return []
-    dist = math.dist if match_3d else (lambda a, b: math.hypot(a[0] - b[0], a[1] - b[1]))
-    used, cell = [False] * len(pool), max(tol * 4.0, 1e-3)
-    buckets: dict[tuple[int, int], list[tuple[int, bool]]] = {}
-    for idx, (ch, _) in enumerate(pool):
-        for pt, at_start in ((ch[0], True), (ch[-1], False)):
-            buckets.setdefault((round(pt[0] / cell), round(pt[1] / cell)), []).append((idx, at_start))
-
-    def _find_match(pt: tuple[float, float, float]) -> tuple[int, bool] | None:
-        gx, gy = round(pt[0] / cell), round(pt[1] / cell)
-        best: tuple[float, int, bool] | None = None
-        for dx in (-1, 0, 1):
-            for dy in (-1, 0, 1):
-                for idx, at_start in buckets.get((gx + dx, gy + dy), ()):
-                    if not used[idx]:
-                        cand = pool[idx][0][0] if at_start else pool[idx][0][-1]
-                        if (d := dist(pt, cand)) <= tol and (best is None or d < best[0]):
-                            best = (d, idx, at_start)
-        return (best[1], best[2]) if best is not None else None
-
-    closed_loops: list[tuple[list[tuple[float, float, float]], tuple[float, float, float]]] = []
-    for start_idx in range(len(pool)):
-        if used[start_idx]:
-            continue
-        used[start_idx] = True
-        cur, exts = list(pool[start_idx][0]), [pool[start_idx][1]]
-        while not (len(cur) >= 3 and dist(cur[0], cur[-1]) <= tol):
-            if (hit := _find_match(cur[-1])) is not None:
-                used[hit[0]] = True
-                pts_h, ext_h = pool[hit[0]]
-                cur.extend((pts_h if hit[1] else list(reversed(pts_h)))[1:])
-                exts.append(ext_h)
-            elif (hit_f := _find_match(cur[0])) is not None:
-                used[hit_f[0]] = True
-                pts_h, ext_h = pool[hit_f[0]]
-                cur = (list(reversed(pts_h)) if hit_f[1] else pts_h)[:-1] + cur
-                exts.append(ext_h)
-            else:
-                break
-        if len(cur) >= 4 and dist(cur[0], cur[-1]) <= tol:
-            cur.pop()
-            if len(cur) >= 3:
-                nz_exts = [e for e in exts if any(abs(c) > 0.0 for c in e)]
-                closed_loops.append((cur, nz_exts[0] if nz_exts else (0.0, 0.0, 0.0)))
-    return closed_loops
+    return require_rust_core().stitch_open_loops_rs(chains, float(tol), bool(match_3d))

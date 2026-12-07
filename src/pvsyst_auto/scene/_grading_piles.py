@@ -1,14 +1,13 @@
-"""3D per-row terrain grading (Zero-Grading vs Balanced Cut-and-Fill) & pile length BOM (v0.29.0).
+"""3D per-row terrain grading (Zero-Grading vs Balanced Cut-and-Fill) & pile length BOM.
 
-Uses Rust `optimize_terrain_grading_and_piles_rs` with exact 1:1 pure-Python fallback under
-`PVSYST_DISABLE_RUST=1`.
+Powered by native Rust ``optimize_terrain_grading_and_piles_rs``.
 """
 from __future__ import annotations
 
 import math
 from typing import Any
 
-from pvsyst_auto._accel import get_rust_core
+from pvsyst_auto._accel import require_rust_core
 
 
 def _row_endpoints_from_table(tbl: dict[str, Any]) -> tuple[float, float, float, float, float]:
@@ -41,145 +40,6 @@ def _row_endpoints_from_table(tbl: dict[str, Any]) -> tuple[float, float, float,
     az_r = math.radians(float(tbl.get("azimuth_deg", 0.0)))
     dx, dy = math.cos(az_r), -math.sin(az_r)
     return (cx - 0.5 * w * dx, cy - 0.5 * w * dy, cx + 0.5 * w * dx, cy + 0.5 * w * dy, max(1.5, d))
-
-
-def _sample_tin_z_py(
-    x: float,
-    y: float,
-    verts: list[tuple[float, float, float]],
-    tris: list[tuple[int, int, int]],
-    tri_boxes: list[tuple[float, float, float, float]],
-    default_z: float,
-) -> float:
-    for (a, b, c), (x0, x1, y0, y1) in zip(tris, tri_boxes):
-        if x < x0 - 1e-6 or x > x1 + 1e-6 or y < y0 - 1e-6 or y > y1 + 1e-6:
-            continue
-        ax, ay, az = verts[a]
-        bx, by, bz = verts[b]
-        cx, cy, cz = verts[c]
-        det = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
-        if abs(det) < 1e-12:
-            continue
-        l1 = ((by - cy) * (x - cx) + (cx - bx) * (y - cy)) / det
-        l2 = ((cy - ay) * (x - cx) + (ax - cx) * (y - cy)) / det
-        l3 = 1.0 - l1 - l2
-        if l1 >= -1e-6 and l2 >= -1e-6 and l3 >= -1e-6:
-            return l1 * az + l2 * bz + l3 * cz
-    best_d2, best_z = math.inf, default_z
-    for vx, vy, vz in verts:
-        d2 = (x - vx) ** 2 + (y - vy) ** 2
-        if d2 < best_d2:
-            best_d2, best_z = d2, vz
-    return best_z
-
-
-def _optimize_grading_py(
-    rows: list[tuple[float, float, float, float, float]],
-    verts: list[tuple[float, float, float]],
-    tris: list[tuple[int, int, int]],
-    pile_spacing_m: float,
-    min_reveal_m: float,
-    max_reveal_m: float,
-    embedment_m: float,
-    max_slope_deg: float,
-    pile_steel_kg_per_m: float,
-) -> list[tuple[int, float, int, float, float, float, float, float, float]]:
-    default_z = sum(v[2] for v in verts) / len(verts)
-    n_v = len(verts)
-    valid_tris = [(a, b, c) for a, b, c in tris if 0 <= a < n_v and 0 <= b < n_v and 0 <= c < n_v]
-    tri_boxes = [
-        (min(verts[a][0], verts[b][0], verts[c][0]), max(verts[a][0], verts[b][0], verts[c][0]),
-         min(verts[a][1], verts[b][1], verts[c][1]), max(verts[a][1], verts[b][1], verts[c][1]))
-        for a, b, c in valid_tris
-    ]
-    max_tan = math.tan(math.radians(max_slope_deg))
-    slopes = [0.0] if max_tan <= 1e-9 else [-max_tan + 2.0 * max_tan * k / 40.0 for k in range(41)]
-
-    out = []
-    for x0, y0, x1, y1, band_w in rows:
-        raw_len = math.hypot(x1 - x0, y1 - y0)
-        row_len = max(1.0, raw_len)
-        ux, uy = ((x1 - x0) / raw_len, (y1 - y0) / raw_len) if raw_len > 1e-9 else (1.0, 0.0)
-        px, py = -uy, ux
-        n_piles = max(2, int(math.ceil(row_len / pile_spacing_m)) + 1)
-        eff_sp = row_len / (n_piles - 1)
-        eff_w = max(1.0, band_w)
-        cross_off = 0.4 * eff_w
-        ss = [(i / (n_piles - 1)) * row_len for i in range(n_piles)]
-        zg = []
-        zg_band = []
-        for i in range(n_piles):
-            t = i / (n_piles - 1)
-            x, y = x0 + t * (x1 - x0), y0 + t * (y1 - y0)
-            zc = _sample_tin_z_py(x, y, verts, valid_tris, tri_boxes, default_z)
-            zl = _sample_tin_z_py(x - cross_off * px, y - cross_off * py, verts, valid_tris, tri_boxes, zc)
-            zr = _sample_tin_z_py(x + cross_off * px, y + cross_off * py, verts, valid_tris, tri_boxes, zc)
-            zg.append(zc)
-            zg_band.append((zl, zc, zr))
-
-        best_zg_rev, best_zg_a, best_zg_b = math.inf, 0.0, 0.0
-        for b in slopes:
-            a_req = max(zg[i] + min_reveal_m - b * ss[i] for i in range(n_piles))
-            max_rev = max((a_req + b * ss[i]) - zg[i] for i in range(n_piles))
-            if max_rev < best_zg_rev - 1e-12:
-                best_zg_rev, best_zg_a, best_zg_b = max_rev, a_req, b
-
-        zg_over = b0 = b1 = b2 = b3 = 0
-        zg_steel = 0.0
-        for i in range(n_piles):
-            rev = max(min_reveal_m, best_zg_a + best_zg_b * ss[i] - zg[i])
-            if rev > max_reveal_m + 1e-6:
-                zg_over += 1
-            if rev <= 1.5:
-                b0 += 1
-            elif rev <= 2.2:
-                b1 += 1
-            elif rev <= 3.0:
-                b2 += 1
-            else:
-                b3 += 1
-            zg_steel += (rev + embedment_m) * pile_steel_kg_per_m
-
-        best_earth, best_cut, best_fill, best_gr_a, best_gr_b = math.inf, 0.0, 0.0, best_zg_a, best_zg_b
-        for b in slopes:
-            cands = []
-            sum_mid = 0.0
-            for i in range(n_piles):
-                lo = zg[i] + min_reveal_m - b * ss[i]
-                hi = zg[i] + max_reveal_m - b * ss[i]
-                cands.extend((lo, hi))
-                sum_mid += 0.5 * (lo + hi)
-            cands.append(sum_mid / n_piles)
-            for a in cands:
-                cut_s = fill_s = 0.0
-                for i in range(n_piles):
-                    zr = a + b * ss[i]
-                    z_max_g, z_min_g = zr - min_reveal_m, zr - max_reveal_m
-                    for z_pt in zg_band[i]:
-                        if z_pt > z_max_g:
-                            cut_s += z_pt - z_max_g
-                        elif z_pt < z_min_g:
-                            fill_s += z_min_g - z_pt
-                tot = cut_s + fill_s
-                if tot < best_earth - 1e-12:
-                    best_earth = tot
-                    cell_area = eff_sp * (eff_w / 3.0)
-                    best_cut = cut_s * cell_area
-                    best_fill = fill_s * cell_area
-                    best_gr_a, best_gr_b = a, b
-
-        gr_max_rev = gr_steel = signed_sum = 0.0
-        for i in range(n_piles):
-            zr = best_gr_a + best_gr_b * ss[i]
-            z_max_g, z_min_g = zr - min_reveal_m, zr - max_reveal_m
-            for z_pt in zg_band[i]:
-                signed_sum += z_pt - max(z_min_g, min(z_max_g, z_pt))
-            z_graded_c = max(z_min_g, min(z_max_g, zg[i]))
-            rev = max(min_reveal_m, min(max_reveal_m, zr - z_graded_c))
-            gr_max_rev = max(gr_max_rev, rev)
-            gr_steel += (rev + embedment_m) * pile_steel_kg_per_m
-        out.append(((n_piles, zg_over, b0, b1, b2, b3), (best_zg_rev, zg_steel, best_cut, best_fill, gr_max_rev, gr_steel, signed_sum / (n_piles * 3))))
-    return out
 
 
 def optimize_terrain_grading_and_piles(
@@ -231,19 +91,12 @@ def optimize_terrain_grading_and_piles(
         return {"enabled": False, "backend": "none", "row_count": 0, "total_piles": 0}
 
     rows = [_row_endpoints_from_table(t) for t in tables]
-    rs = get_rust_core()
-    if rs is not None and hasattr(rs, "optimize_terrain_grading_and_piles_rs"):
-        raw = rs.optimize_terrain_grading_and_piles_rs(
-            rows, verts, tris, float(pile_spacing_m), float(min_reveal_m), float(max_reveal_m),
-            float(embedment_m), float(max_slope_deg), float(pile_steel_kg_per_m),
-        )
-        backend = "rust_grading_piles"
-    else:
-        raw = _optimize_grading_py(
-            rows, verts, tris, float(pile_spacing_m), float(min_reveal_m), float(max_reveal_m),
-            float(embedment_m), float(max_slope_deg), float(pile_steel_kg_per_m),
-        )
-        backend = "python_grading_piles"
+    rs = require_rust_core()
+    raw = rs.optimize_terrain_grading_and_piles_rs(
+        rows, verts, tris, float(pile_spacing_m), float(min_reveal_m), float(max_reveal_m),
+        float(embedment_m), float(max_slope_deg), float(pile_steel_kg_per_m),
+    )
+    backend = "rust_grading_piles"
 
     tot_piles = sum(int(ic[0]) for ic, _ in raw)
     zg_over = sum(int(ic[1]) for ic, _ in raw)

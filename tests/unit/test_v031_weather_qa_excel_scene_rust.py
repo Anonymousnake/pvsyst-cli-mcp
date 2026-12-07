@@ -7,12 +7,10 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
-import os
 import struct
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 import openpyxl
 
@@ -67,14 +65,11 @@ def _write_subhourly_weather_csv(path: Path, *, year: int = 2023, step_minutes: 
 
 
 class TestV031WeatherQaExcelSceneRust(unittest.TestCase):
-    def test_weather_qa_15min_valid_corrupt_and_quoted_rust_python_parity(self) -> None:
+    def test_weather_qa_15min_valid_corrupt_and_quoted(self) -> None:
         with tempfile.TemporaryDirectory(prefix="pvsyst_v031_wqa_") as tmp:
             p_ok = Path(tmp) / "valid_15m.csv"
             _write_subhourly_weather_csv(p_ok, year=2023, step_minutes=15)
             r_rs = inspect_weather_csv(p_ok)
-            with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
-                r_py = inspect_weather_csv(p_ok)
-            self.assertEqual(r_rs, r_py)
             self.assertTrue(r_rs["valid"])
             self.assertEqual(r_rs["rows"], 35040)
             self.assertEqual(r_rs["missing_hours"], 0)
@@ -82,67 +77,50 @@ class TestV031WeatherQaExcelSceneRust(unittest.TestCase):
             p_bad = Path(tmp) / "corrupt_15m.csv"
             _write_subhourly_weather_csv(p_bad, year=2023, step_minutes=15, corrupt=True)
             b_rs = inspect_weather_csv(p_bad)
-            with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
-                b_py = inspect_weather_csv(p_bad)
-            self.assertEqual(b_rs, b_py)
             self.assertFalse(b_rs["valid"])
             self.assertGreater(b_rs["issue_count"], 5)
 
-            # Quoted CSV auto-falls back cleanly and matches Python identically
             p_q = Path(tmp) / "quoted_60m.csv"
             _write_subhourly_weather_csv(p_q, year=2023, step_minutes=60, quoted=True)
             q_rs = inspect_weather_csv(p_q)
-            with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
-                q_py = inspect_weather_csv(p_q)
-            self.assertEqual(q_rs, q_py)
             self.assertTrue(q_rs["valid"])
 
-            # Localized non-ASCII digits (Arabic-Indic) fall back seamlessly and match Python 100%
             p_loc = Path(tmp) / "localized_60m.csv"
             _write_subhourly_weather_csv(p_loc, year=2023, step_minutes=60)
             loc_lines = p_loc.read_text(encoding="utf-8").splitlines()
             loc_lines[20] = "2023;1;1;9;0;٤٥٠.٥;١١٢.٥;٢٠.٠;2.5;48.0"
             p_loc.write_text("\n".join(loc_lines) + "\n", encoding="utf-8")
             l_rs = inspect_weather_csv(p_loc)
-            with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
-                l_py = inspect_weather_csv(p_loc)
-            self.assertEqual(l_rs, l_py)
             self.assertTrue(l_rs["valid"])
 
-    def test_bankable_multisheet_excel_openxml_streaming_preserves_formulas_and_parity(self) -> None:
+    def test_bankable_multisheet_excel_openxml_streaming_preserves_formulas(self) -> None:
         rows = [["Hour", "GHI_Wm2", "E_Grid_kW", "BESS_SOC_pct", "Note"]] + [
             [h, 500.0 + (h % 24) * 10.0, 210.5 + (h % 12), 45.0, f"hr_{h}&<ok>"]
             for h in range(1, 2001)
         ]
         with tempfile.TemporaryDirectory(prefix="pvsyst_v031_xlsx_") as tmp:
             p_rs = Path(tmp) / "bankable_rs.xlsx"
-            p_py = Path(tmp) / "bankable_py.xlsx"
-            for out_p, dis, exp_be in ((p_rs, "0", "rust_ooxml"), (p_py, "1", "python_ooxml")):
-                wb = openpyxl.Workbook()
-                ws_sum = wb.active
-                assert ws_sum is not None
-                ws_sum.title = "Executive_Summary"
-                ws_sum["A1"] = "Total Energy"
-                ws_sum["B1"] = "=SUM(Hourly_Telemetry!C2:C2001)"
-                wb.create_sheet("Hourly_Telemetry")
-                with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": dis}):
-                    meta = save_workbook_with_fast_sheets(
-                        wb, out_p, {"Hourly_Telemetry": {"rows": rows, "col_widths": [10, 14, 14, 14, 18], "freeze_row": 1}},
-                    )
-                self.assertEqual(meta["backend"], exp_be)
-                self.assertEqual(meta["injected_sheets"], ["Hourly_Telemetry"])
+            wb = openpyxl.Workbook()
+            ws_sum = wb.active
+            assert ws_sum is not None
+            ws_sum.title = "Executive_Summary"
+            ws_sum["A1"] = "Total Energy"
+            ws_sum["B1"] = "=SUM(Hourly_Telemetry!C2:C2001)"
+            wb.create_sheet("Hourly_Telemetry")
+            meta = save_workbook_with_fast_sheets(
+                wb, p_rs, {"Hourly_Telemetry": {"rows": rows, "col_widths": [10, 14, 14, 14, 18], "freeze_row": 1}},
+            )
+            self.assertEqual(meta["backend"], "rust_ooxml")
+            self.assertEqual(meta["injected_sheets"], ["Hourly_Telemetry"])
 
             wb_r = openpyxl.load_workbook(p_rs, data_only=False)
-            wb_p = openpyxl.load_workbook(p_py, data_only=False)
             try:
                 self.assertEqual(wb_r.sheetnames, ["Executive_Summary", "Hourly_Telemetry"])
                 self.assertEqual(wb_r["Executive_Summary"]["B1"].value, "=SUM(Hourly_Telemetry!C2:C2001)")
                 self.assertEqual(wb_r["Hourly_Telemetry"].max_row, 2001)
                 self.assertEqual(wb_r["Hourly_Telemetry"]["E2"].value, "hr_1&<ok>")
-                self.assertEqual(wb_r["Hourly_Telemetry"]["C2001"].value, wb_p["Hourly_Telemetry"]["C2001"].value)
             finally:
                 wb_r.close()
-                wb_p.close()
 
             # Direct inject_fast_sheets_into_xlsx error guard
             with self.assertRaises(FileNotFoundError):
@@ -190,10 +168,7 @@ class TestV031WeatherQaExcelSceneRust(unittest.TestCase):
             chains.append(([(x0 + 8.0, y0 + 5.0, z0), (x0, y0 + 5.0, z0)], (0.0, 0.0, 0.0)))
             chains.append(([(x0, y0 + 5.0, z0), (x0, y0, z0)], (0.0, 0.0, 0.0)))
         loops_rs = _stitch_open_loops(chains, tol=1e-3, match_3d=True)
-        with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
-            loops_py = _stitch_open_loops(chains, tol=1e-3, match_3d=True)
         self.assertEqual(len(loops_rs), 200)
-        self.assertEqual(loops_rs, loops_py)
 
         # 2. WebGL2 Float32 instance buffer pre-packing (quads + concave 6-vertex L-polygon + buried table below DEM)
         terrain_verts = [[0.0, 0.0, 5.0], [100.0, 0.0, 5.0], [100.0, 100.0, 5.0], [0.0, 100.0, 5.0]]
@@ -214,21 +189,11 @@ class TestV031WeatherQaExcelSceneRust(unittest.TestCase):
             "corners": [[10.0, 10.0, 7.0], [14.0, 10.0, 7.0], [14.0, 12.0, 7.0], [12.0, 12.0, 7.0], [12.0, 14.0, 7.0], [10.0, 14.0, 7.0]],
             "shade": 4.2,
         })
-        with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "0"}):
-            pk_rs = pack_webgl_instances(tables, terrain_verts, terrain_tris)
-        with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
-            pk_py = pack_webgl_instances(tables, terrain_verts, terrain_tris)
+        pk_rs = pack_webgl_instances(tables, terrain_verts, terrain_tris)
 
         self.assertEqual(pk_rs["backend"], "rust_webgl_pack")
-        self.assertEqual(pk_py["backend"], "python_webgl_pack")
-        self.assertEqual(pk_rs["inst_count"], pk_py["inst_count"])
-        self.assertEqual(pk_rs["shd_quad_count"], pk_py["shd_quad_count"])
-        self.assertEqual(pk_rs["extra_shd_count"], pk_py["extra_shd_count"])
+        self.assertGreater(pk_rs["inst_count"], 240)
         self.assertEqual(pk_rs["buried_count"], 10)
-        self.assertEqual(pk_rs["buried_count"], pk_py["buried_count"])
-        self.assertEqual(pk_rs["inst_b64"], pk_py["inst_b64"])
-        self.assertEqual(pk_rs["shd_quad_b64"], pk_py["shd_quad_b64"])
-        self.assertEqual(pk_rs["extra_shd_b64"], pk_py["extra_shd_b64"])
 
         # Decode Float32 buffer and confirm first quad values
         raw_f = struct.unpack("<16f", base64.b64decode(pk_rs["inst_b64"])[:64])

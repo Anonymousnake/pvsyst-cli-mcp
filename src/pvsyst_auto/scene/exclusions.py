@@ -151,35 +151,6 @@ def rect_overlaps_any_polygon(
     return any(rect_overlaps_polygon(u0, u1, v0, v1, poly, tol=tol) for poly in polys)
 
 
-def _is_self_intersecting_polygon_py(pts: list[tuple[float, float]]) -> bool:
-    """Return True if a closed polygon has zero-length/fold-back edges or self-intersecting non-adjacent edges."""
-    n = len(pts)
-    if n < 3:
-        return False
-    for i in range(n):
-        p_prev = pts[(i - 1) % n]
-        p_cur = pts[i]
-        p_next = pts[(i + 1) % n]
-        ux, uy = p_prev[0] - p_cur[0], p_prev[1] - p_cur[1]
-        vx, vy = p_next[0] - p_cur[0], p_next[1] - p_cur[1]
-        lu, lv = math.hypot(ux, uy), math.hypot(vx, vy)
-        if lu <= _EPS or lv <= _EPS:
-            return True
-        if abs(ux * vy - uy * vx) <= _EPS * lu * lv and (ux * vx + uy * vy) > 0.0:
-            return True
-    for i in range(n):
-        ax, ay = pts[i]
-        bx, by = pts[(i + 1) % n]
-        for j in range(i + 2, n):
-            if i == 0 and j == n - 1:
-                continue
-            cx, cy = pts[j]
-            dx, dy = pts[(j + 1) % n]
-            if segments_intersect(ax, ay, bx, by, cx, cy, dx, dy):
-                return True
-    return False
-
-
 def is_self_intersecting_polygon(pts: list[tuple[float, float]]) -> bool:
     """Return True if a closed polygon has zero-length/fold-back edges or self-intersecting non-adjacent edges."""
     from pvsyst_auto.scene._scene_geom_rust import check_polygons_self_intersecting
@@ -372,50 +343,12 @@ def subtract_exclusions_from_intervals(
     return subtract_intervals(intervals, cutouts, min_length=min_length)
 
 
-def _rect_clear(
-    x0: float, y0: float, x1: float, y1: float, *,
-    poly: list[tuple[float, float]], setback_m: float, exclusions: list[list[tuple[float, float]]],
-) -> bool:
-    """Exact check that [x0, x1] x [y0, y1] lies inside poly (>= setback_m from edges) and outside exclusions."""
-    if x1 - x0 < 0.5 or y1 - y0 < 0.5:
-        return False
-    cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
-    if not point_in_polygon(cx, cy, poly):
-        return False
-    for px, py in ((x0, y0), (x1, y0), (x1, y1), (x0, y1)):
-        if not point_in_polygon(px, py, poly):
-            return False
-    n_p = len(poly)
-    for i in range(n_p):
-        ax, ay = poly[i]
-        bx, by = poly[(i + 1) % n_p]
-        if max(ax, bx) >= x0 - setback_m and min(ax, bx) <= x1 + setback_m and max(ay, by) >= y0 - setback_m and min(ay, by) <= y1 + setback_m:
-            for px, py in ((x0, y0), (x1, y0), (x1, y1), (x0, y1)):
-                if point_segment_distance(px, py, ax, ay, bx, by) < setback_m - 1e-6:
-                    return False
-            inset = max(1e-5, setback_m - 1e-6)
-            ix0, iy0, ix1, iy1 = x0 + inset, y0 + inset, x1 - inset, y1 - inset
-            if ix0 >= ix1 or iy0 >= iy1:
-                return False
-            for ex_seg in ((ix0, iy0, ix1, iy0), (ix1, iy0, ix1, iy1), (ix1, iy1, ix0, iy1), (ix0, iy1, ix0, iy0)):
-                if segments_intersect(ax, ay, bx, by, *ex_seg):
-                    return False
-            for vx, vy in ((ax, ay), (bx, by)):
-                if ix0 < vx < ix1 and iy0 < vy < iy1:
-                    return False
-    for ex in exclusions:
-        if rect_overlaps_polygon(x0, x1, y0, y1, ex, tol=1e-7):
-            return False
-    return True
-
-
 def usable_rects_for_parcel(
     poly: list[list[float]], *, setback_m: float, exclusions: list[list[list[float]]] | None,
     is_rect: bool, bbox_w: float, bbox_d: float,
 ) -> list[tuple[float, float, float, float]]:
     """Return exclusion-free, setback-safe buildable `(x0, y0, x1, y1)` rects sorted largest-area-first."""
-    import bisect
-
+    del bbox_w, bbox_d
     pts = [(float(p[0]), float(p[1])) for p in poly]
     xs_p = [p[0] for p in pts]
     ys_p = [p[1] for p in pts]
@@ -427,106 +360,4 @@ def usable_rects_for_parcel(
 
     excl_pts = [[(float(q[0]), float(q[1])) for q in ex] for ex in (exclusions or ())]
     from pvsyst_auto.scene._roof_rust import usable_rects_for_parcel_fast
-    fast_rects = usable_rects_for_parcel_fast(pts, setback_m=setback_m, excl_pts=excl_pts, is_rect=is_rect)
-    if fast_rects is not None:
-        return fast_rects
-    raw_xs = {p[0] for p in pts} | {p[0] + setback_m for p in pts} | {p[0] - setback_m for p in pts}
-    raw_ys = {p[1] for p in pts} | {p[1] + setback_m for p in pts} | {p[1] - setback_m for p in pts}
-    for ex in excl_pts:
-        exs_q = [q[0] for q in ex]
-        eys_q = [q[1] for q in ex]
-        is_ex_r = len(ex) == 4 and len({round(x, 6) for x in exs_q}) == 2 and len({round(y, 6) for y in eys_q}) == 2
-        if not is_ex_r and len(excl_pts) <= 32:
-            raw_xs.update(exs_q)
-            raw_ys.update(eys_q)
-        else:
-            raw_xs.update((min(exs_q), max(exs_q)))
-            raw_ys.update((min(eys_q), max(eys_q)))
-    cxs = sorted({round(v, 6) for v in raw_xs if min_px <= v <= max_px})
-    cys = sorted({round(v, 6) for v in raw_ys if min_py <= v <= max_py})
-    nx, ny = len(cxs) - 1, len(cys) - 1
-    if nx < 1 or ny < 1:
-        return []
-
-    if is_rect:
-        ok = [
-            [
-                (cxs[i] >= min_px + setback_m - 1e-6 and cxs[i + 1] <= max_px - setback_m + 1e-6
-                 and cys[j] >= min_py + setback_m - 1e-6 and cys[j + 1] <= max_py - setback_m + 1e-6)
-                for j in range(ny)
-            ]
-            for i in range(nx)
-        ]
-    else:
-        ok = [
-            [point_in_polygon(0.5 * (cxs[i] + cxs[i + 1]), 0.5 * (cys[j] + cys[j + 1]), pts) for j in range(ny)]
-            for i in range(nx)
-        ]
-        n_p = len(pts)
-        for idx_p in range(n_p):
-            ax, ay = pts[idx_p]
-            bx, by = pts[(idx_p + 1) % n_p]
-            ilo = max(0, bisect.bisect_right(cxs, min(ax, bx) - setback_m - 1e-6) - 1)
-            ihi = min(nx - 1, bisect.bisect_left(cxs, max(ax, bx) + setback_m + 1e-6))
-            jlo = max(0, bisect.bisect_right(cys, min(ay, by) - setback_m - 1e-6) - 1)
-            jhi = min(ny - 1, bisect.bisect_left(cys, max(ay, by) + setback_m + 1e-6))
-            for i in range(ilo, ihi + 1):
-                for j in range(jlo, jhi + 1):
-                    if ok[i][j]:
-                        mx, my = 0.5 * (cxs[i] + cxs[i + 1]), 0.5 * (cys[j] + cys[j + 1])
-                        if point_segment_distance(mx, my, ax, ay, bx, by) < setback_m - 1e-6 or not _rect_clear(
-                            cxs[i], cys[j], cxs[i + 1], cys[j + 1], poly=pts, setback_m=setback_m, exclusions=[],
-                        ):
-                            ok[i][j] = False
-
-    for ex in excl_pts:
-        exs = [q[0] for q in ex]
-        eys = [q[1] for q in ex]
-        ex_x0, ex_x1 = min(exs), max(exs)
-        ex_y0, ex_y1 = min(eys), max(eys)
-        is_ex_rect = len(ex) == 4 and len({round(x, 6) for x in exs}) == 2 and len({round(y, 6) for y in eys}) == 2
-        ilo = max(0, bisect.bisect_right(cxs, ex_x0 + 1e-6) - 1)
-        ihi = min(nx - 1, bisect.bisect_left(cxs, ex_x1 - 1e-6))
-        jlo = max(0, bisect.bisect_right(cys, ex_y0 + 1e-6) - 1)
-        jhi = min(ny - 1, bisect.bisect_left(cys, ex_y1 - 1e-6))
-        for i in range(ilo, ihi + 1):
-            if cxs[i + 1] <= ex_x0 + 1e-6 or cxs[i] >= ex_x1 - 1e-6:
-                continue
-            for j in range(jlo, jhi + 1):
-                if not ok[i][j] or cys[j + 1] <= ex_y0 + 1e-6 or cys[j] >= ex_y1 - 1e-6:
-                    continue
-                if is_ex_rect or len(excl_pts) > 32 or rect_overlaps_polygon(cxs[i], cxs[i + 1], cys[j], cys[j + 1], ex, tol=1e-7):
-                    ok[i][j] = False
-
-    # O(nx * ny) maximal histogram sweep
-    heights = [0] * nx
-    candidates: dict[tuple[float, float, float, float], float] = {}
-    for j in range(ny):
-        for i in range(nx):
-            heights[i] = (heights[i] + 1) if ok[i][j] else 0
-        stack: list[tuple[int, int]] = []
-        for i in range(nx + 1):
-            cur_h = heights[i] if i < nx else 0
-            start_i = i
-            while stack and stack[-1][1] > cur_h:
-                s_i, h = stack.pop()
-                start_i = s_i
-                if h > 0:
-                    rx0, ry0, rx1, ry1 = cxs[s_i], cys[j + 1 - h], cxs[i], cys[j + 1]
-                    rw, rd = rx1 - rx0, ry1 - ry0
-                    if rw >= 1.0 and rd >= 1.0:
-                        candidates[(rx0, ry0, rx1, ry1)] = rw * rd
-            if cur_h > 0 and (not stack or stack[-1][1] < cur_h):
-                stack.append((start_i, cur_h))
-
-    # Keep non-dominated (non-nested) clear rectangles across aspect ratios without truncating feasible wings
-    verified: list[tuple[float, float, float, float]] = []
-    for rect, _ in sorted(candidates.items(), key=lambda kv: (-kv[1], kv[0])):
-        rx0, ry0, rx1, ry1 = rect
-        if any(vx0 <= rx0 + 1e-6 and vy0 <= ry0 + 1e-6 and vx1 >= rx1 - 1e-6 and vy1 >= ry1 - 1e-6 for vx0, vy0, vx1, vy1 in verified):
-            continue
-        if _rect_clear(*rect, poly=pts, setback_m=setback_m, exclusions=excl_pts):
-            verified.append(rect)
-            if len(verified) >= 64:
-                break
-    return verified
+    return usable_rects_for_parcel_fast(pts, setback_m=setback_m, excl_pts=excl_pts, is_rect=is_rect)

@@ -6,20 +6,18 @@
 from __future__ import annotations
 
 import math
-import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 from openpyxl import Workbook
 
-from pvsyst_auto._accel import get_rust_core
-from pvsyst_auto.engineering._mv_collection import _point_blocked_py, plan_mv_collection_network
+from pvsyst_auto.engineering._mv_collection import plan_mv_collection_network
 from pvsyst_auto.engineering.electrical_bom import compute_electrical_bom_and_routing
 from pvsyst_auto.scene._grading_piles import optimize_terrain_grading_and_piles
 from pvsyst_auto.scene.dxf_export import export_pv_layout_dxf
 from pvsyst_auto.scene.dxf_import import parse_ascii_dxf
+from pvsyst_auto.scene.exclusions import point_in_polygon, point_segment_distance, segments_intersect
 from pvsyst_auto.scene.terrain import TerrainMesh, triangulate_2d
 from pvsyst_auto.workflows._excel_bankable import append_bankable_sheets
 from pvsyst_auto.workflows.preview_html import generate_interactive_preview_html
@@ -71,12 +69,28 @@ def _sample_tables(terrain: TerrainMesh) -> list[dict]:
     return tbls
 
 
+def _pt_in_excl(x: float, y: float, poly: list[tuple[float, float]]) -> bool:
+    return point_in_polygon(x, y, poly)
+
+
+def _seg_blocked(a: tuple[float, float], b: tuple[float, float], poly: list[tuple[float, float]], clearance: float) -> bool:
+    if point_in_polygon(a[0], a[1], poly) or point_in_polygon(b[0], b[1], poly):
+        return True
+    n = len(poly)
+    for i in range(n):
+        p0, p1 = poly[i], poly[(i + 1) % n]
+        if segments_intersect(a[0], a[1], b[0], b[1], p0[0], p0[1], p1[0], p1[1]):
+            return True
+        if point_segment_distance(p0[0], p0[1], a[0], a[1], b[0], b[1]) < clearance:
+            return True
+    return False
+
+
 class TestV029MvCollectionAndGrading(unittest.TestCase):
-    def test_mv_collection_daisy_and_radial_parity_and_exclusion_avoidance(self) -> None:
+    def test_mv_collection_daisy_and_radial_exclusion_avoidance(self) -> None:
         invs = _sample_inverters(8, 4)  # 32 inverters x 250 kW = 8 MW AC
         excl = [[[150.0, 80.0], [230.0, 80.0], [230.0, 175.0], [150.0, 175.0]]]
-        excl_tuples = [[(p[0], p[1]) for p in excl[0]]]
-        excl_bbox = [(150.0, 230.0, 80.0, 175.0)]
+        excl_poly = [(p[0], p[1]) for p in excl[0]]
         substation = (190.0, 10.0, 100.0)
 
         for mode in ("daisy_chain", "radial"):
@@ -85,42 +99,26 @@ class TestV029MvCollectionAndGrading(unittest.TestCase):
                 exclusions=excl, mv_voltage_kv=35.0, n_subfields=4,
                 topology_mode=mode, max_tx_per_feeder=2, mv_metal="Aluminum",
             )
-            with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
-                res_py = plan_mv_collection_network(
-                    inverters=invs, inv_ac_kw=250.0, substation=substation,
-                    exclusions=excl, mv_voltage_kv=35.0, n_subfields=4,
-                    topology_mode=mode, max_tx_per_feeder=2, mv_metal="Aluminum",
-                )
-
-            if get_rust_core() is not None:
-                self.assertEqual(res_rs["backend"], "rust_mv_collection")
-            self.assertEqual(res_py["backend"], "python_mv_collection")
+            self.assertEqual(res_rs["backend"], "rust_mv_collection")
             self.assertEqual(res_rs["subfield_count"], 4)
-            self.assertEqual(res_rs["inverter_subfield_ids"], res_py["inverter_subfield_ids"])
-            self.assertAlmostEqual(res_rs["total_mv_cable_m"], res_py["total_mv_cable_m"], places=1)
-            self.assertAlmostEqual(res_rs["mv_loss_pct"], res_py["mv_loss_pct"], places=3)
-            self.assertEqual(len(res_rs["mv_routes"]), len(res_py["mv_routes"]))
-
-            # Balanced cardinality: 32 / 4 = 8 inverters per subfield
+            self.assertGreater(res_rs["total_mv_cable_m"], 0.0)
+            self.assertGreater(res_rs["mv_loss_pct"], 0.0)
             counts = [tx["inverter_count"] for tx in res_rs["mv_transformers"]]
             self.assertEqual(sorted(counts), [8, 8, 8, 8])
 
-            # Every transformer pad stays outside the exclusion zone
             for tx in res_rs["mv_transformers"]:
                 self.assertFalse(
-                    _point_blocked_py(tx["x"], tx["y"], excl_tuples, excl_bbox, 0.0),
+                    _pt_in_excl(tx["x"], tx["y"], excl_poly),
                     f"Transformer {tx['id']} landed inside exclusion zone at ({tx['x']}, {tx['y']})",
                 )
-
-            # Every A* interior waypoint stays outside the exclusion zone
             for rt in res_rs["mv_routes"]:
                 for px, py, _ in rt["points"][1:-1]:
                     self.assertFalse(
-                        _point_blocked_py(px, py, excl_tuples, excl_bbox, 0.0),
+                        _pt_in_excl(px, py, excl_poly),
                         f"MV route {rt['from']}->{rt['to']} waypoint ({px}, {py}) entered exclusion zone",
                     )
 
-    def test_terrain_grading_and_piles_rust_python_parity(self) -> None:
+    def test_terrain_grading_and_piles_rust_native(self) -> None:
         terrain = _build_hilly_terrain()
         tables = _sample_tables(terrain)
 
@@ -128,22 +126,9 @@ class TestV029MvCollectionAndGrading(unittest.TestCase):
             tables=tables, terrain=terrain, pile_spacing_m=6.0,
             min_reveal_m=0.8, max_reveal_m=2.0, embedment_m=1.8, max_slope_deg=6.0,
         )
-        with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
-            res_py = optimize_terrain_grading_and_piles(
-                tables=tables, terrain=terrain, pile_spacing_m=6.0,
-                min_reveal_m=0.8, max_reveal_m=2.0, embedment_m=1.8, max_slope_deg=6.0,
-            )
-
-        if get_rust_core() is not None:
-            self.assertEqual(res_rs["backend"], "rust_grading_piles")
-        self.assertEqual(res_py["backend"], "python_grading_piles")
+        self.assertEqual(res_rs["backend"], "rust_grading_piles")
         self.assertTrue(res_rs["enabled"])
         self.assertEqual(res_rs["row_count"], len(tables))
-        self.assertEqual(res_rs["total_piles"], res_py["total_piles"])
-        self.assertEqual(res_rs["zero_grading"], res_py["zero_grading"])
-        self.assertEqual(res_rs["balanced_cut_fill"], res_py["balanced_cut_fill"])
-        self.assertEqual(res_rs["pile_reveal_histogram"], res_py["pile_reveal_histogram"])
-        self.assertEqual(res_rs["table_grading_m"], res_py["table_grading_m"])
         self.assertGreater(res_rs["balanced_cut_fill"]["total_earthwork_m3"], 0.0)
         self.assertLessEqual(res_rs["balanced_cut_fill"]["max_reveal_m"], 2.001)
         self.assertGreater(res_rs["zero_grading"]["overlimit_piles"], 0)
@@ -233,22 +218,19 @@ class TestV029MvCollectionAndGrading(unittest.TestCase):
             self.assertEqual(bom["routes"]["transformer"]["id"], "MV-SUB-POI")
 
     def test_codex_r1_regressions_thin_barrier_cumulative_vdrop_tracker_and_validation(self) -> None:
-        # 1. Thin 1m exclusion strip across full width must NEVER be crossed silently (must detour or mark unroutable)
+        # 1. Thin 1m exclusion strip across full width must NEVER be crossed silently
         thin_barrier = [[[500.0, -500.0], [501.0, -500.0], [501.0, 500.0], [500.0, 500.0]]]
-        for disable_rs in ("0", "1"):
-            with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": disable_rs}):
-                res_bar = plan_mv_collection_network(
-                    inverters=[{"x": 0.0, "y": 0.0, "z": 0.0}],
-                    inv_ac_kw=1000.0, substation=(1000.0, 0.0, 0.0),
-                    exclusions=thin_barrier, mv_voltage_kv=35.0,
-                )
-                # Either detoured cleanly around y=+-500 or marked unroutable with empty points
-                if res_bar["all_routable"]:
-                    pts = res_bar["mv_routes"][0]["points"]
-                    self.assertTrue(any(abs(p[1]) > 490.0 for p in pts))
-                else:
-                    self.assertFalse(res_bar["mv_vdrop_compliant"])
-                    self.assertEqual(res_bar["mv_routes"][0]["points"], [])
+        res_bar = plan_mv_collection_network(
+            inverters=[{"x": 0.0, "y": 0.0, "z": 0.0}],
+            inv_ac_kw=1000.0, substation=(1000.0, 0.0, 0.0),
+            exclusions=thin_barrier, mv_voltage_kv=35.0,
+        )
+        if res_bar["all_routable"]:
+            pts = res_bar["mv_routes"][0]["points"]
+            self.assertTrue(any(abs(p[1]) > 490.0 for p in pts))
+        else:
+            self.assertFalse(res_bar["mv_vdrop_compliant"])
+            self.assertEqual(res_bar["mv_routes"][0]["points"], [])
 
         # 2. Completely encircled substation -> explicit unroutable + blocked DXF
         box_enc = [[[-5.0, -5.0], [5.0, -5.0], [5.0, 5.0], [-5.0, 5.0]]]
@@ -282,30 +264,21 @@ class TestV029MvCollectionAndGrading(unittest.TestCase):
         t_mesh = TerrainMesh(flat_pts, triangulate_2d(flat_pts))
         trk = {"origin_m": [20.0, 20.0, 101.5], "long_shed_m": 2.278, "larg_shed_m": 32.292, "axis_azimuth_deg": 0.0, "kind": "tracker"}
         gr_rs = optimize_terrain_grading_and_piles(tables=[trk], terrain=t_mesh, pile_spacing_m=6.0, max_reveal_m=2.2, max_slope_deg=0.0)
-        with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
-            gr_py = optimize_terrain_grading_and_piles(tables=[trk], terrain=t_mesh, pile_spacing_m=6.0, max_reveal_m=2.2, max_slope_deg=0.0)
         self.assertEqual(gr_rs["total_piles"], 7)
-        self.assertEqual(gr_rs["total_piles"], gr_py["total_piles"])
-        self.assertEqual(gr_rs["pile_reveal_histogram"], gr_py["pile_reveal_histogram"])
         self.assertEqual(gr_rs["recommended_strategy"], "balanced_cut_fill")
         self.assertFalse(gr_rs["zero_grading"]["feasible"])
         self.assertTrue(gr_rs["balanced_cut_fill"]["feasible"])
-        self.assertGreater(gr_rs["pile_reveal_histogram"]["<=1.5m"], 0)  # per-pile binning (not all in >3.0m!)
+        self.assertGreater(gr_rs["pile_reveal_histogram"]["<=1.5m"], 0)
 
-        # 5. Upfront validation rejects nonpositive voltage and zero feeder limit identically across backends
-        for disable_rs in ("0", "1"):
-            with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": disable_rs}):
-                with self.assertRaises(ValueError):
-                    plan_mv_collection_network(inverters=[{"x": 0, "y": 0}], inv_ac_kw=1000, substation=(20, 0, 0), mv_voltage_kv=-10.0)
-                with self.assertRaises(ValueError):
-                    plan_mv_collection_network(inverters=[{"x": 0, "y": 0}], inv_ac_kw=1000, substation=(20, 0, 0), max_tx_per_feeder=0)
+        # 5. Upfront validation rejects nonpositive voltage and zero feeder limit
+        with self.assertRaises(ValueError):
+            plan_mv_collection_network(inverters=[{"x": 0, "y": 0}], inv_ac_kw=1000, substation=(20, 0, 0), mv_voltage_kv=-10.0)
+        with self.assertRaises(ValueError):
+            plan_mv_collection_network(inverters=[{"x": 0, "y": 0}], inv_ac_kw=1000, substation=(20, 0, 0), max_tx_per_feeder=0)
 
-        # 6. Half-grid tie Rust vs Python exact parity: (0,0) -> (100,1)
+        # 6. Half-grid tie deterministic route: (0,0) -> (100,1)
         p_rs = plan_mv_collection_network(inverters=[{"x": 0.0, "y": 0.0}], inv_ac_kw=1000.0, substation=(100.0, 1.0, 0.0))
-        with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1"}):
-            p_py = plan_mv_collection_network(inverters=[{"x": 0.0, "y": 0.0}], inv_ac_kw=1000.0, substation=(100.0, 1.0, 0.0))
-        self.assertEqual(p_rs["mv_routes"][0]["points"], p_py["mv_routes"][0]["points"])
-        self.assertEqual(p_rs["total_mv_cable_m"], p_py["total_mv_cable_m"])
+        self.assertGreater(p_rs["total_mv_cable_m"], 99.0)
 
         # 7. _cabling_feedback propagates ground_layout exclusions into MV routing
         from types import SimpleNamespace
@@ -320,29 +293,25 @@ class TestV029MvCollectionAndGrading(unittest.TestCase):
         pts_fb = out_fb["electrical_bom"]["mv_collection"]["mv_routes"][0]["points"]
         self.assertTrue(any(abs(p[1]) >= 10.0 for p in pts_fb))
 
-        # 8. Full 2m segment-vs-polygon clearance guarantee & grading validation parity
-        from pvsyst_auto.engineering._mv_collection import _segment_blocked_py
+        # 8. Full 2m segment-vs-polygon clearance guarantee & grading validation
         near_excl = [[[35.0, -1.3], [39.0, -1.3], [39.0, 6.8], [35.0, 6.8]]]
-        near_t = [[(p[0], p[1]) for p in near_excl[0]]]
-        near_bb = [(35.0, 39.0, -1.3, 6.8)]
-        for disable_rs in ("0", "1"):
-            with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": disable_rs}):
-                r_clr = plan_mv_collection_network(
-                    inverters=[{"x": 0.0, "y": 0.0}], inv_ac_kw=1000.0,
-                    substation=(100.0, 0.0, 0.0), exclusions=near_excl, mv_voltage_kv=35.0,
-                )
-                if r_clr["all_routable"]:
-                    rpts = r_clr["mv_routes"][0]["points"]
-                    for a, b in zip(rpts[:-1], rpts[1:]):
-                        self.assertFalse(_segment_blocked_py((a[0], a[1]), (b[0], b[1]), near_t, near_bb, 1.99))
-                with self.assertRaises(ValueError):
-                    optimize_terrain_grading_and_piles(tables=[trk], terrain=t_mesh, pile_spacing_m=0.1)
-                with self.assertRaises(ValueError):
-                    optimize_terrain_grading_and_piles(tables=[trk], terrain=t_mesh, pile_steel_kg_per_m=-1.0)
-                with self.assertRaises(ValueError):
-                    optimize_terrain_grading_and_piles(tables=[trk], terrain=t_mesh, steel_unit_cost_usd_ton=-10.0)
-                with self.assertRaises(ValueError):
-                    optimize_terrain_grading_and_piles(tables=[trk], terrain=t_mesh, earthwork_unit_cost_usd_m3=-5.0)
+        near_poly = [(p[0], p[1]) for p in near_excl[0]]
+        r_clr = plan_mv_collection_network(
+            inverters=[{"x": 0.0, "y": 0.0}], inv_ac_kw=1000.0,
+            substation=(100.0, 0.0, 0.0), exclusions=near_excl, mv_voltage_kv=35.0,
+        )
+        if r_clr["all_routable"]:
+            rpts = r_clr["mv_routes"][0]["points"]
+            for a, b in zip(rpts[:-1], rpts[1:]):
+                self.assertFalse(_seg_blocked((a[0], a[1]), (b[0], b[1]), near_poly, 1.99))
+        with self.assertRaises(ValueError):
+            optimize_terrain_grading_and_piles(tables=[trk], terrain=t_mesh, pile_spacing_m=0.1)
+        with self.assertRaises(ValueError):
+            optimize_terrain_grading_and_piles(tables=[trk], terrain=t_mesh, pile_steel_kg_per_m=-1.0)
+        with self.assertRaises(ValueError):
+            optimize_terrain_grading_and_piles(tables=[trk], terrain=t_mesh, steel_unit_cost_usd_ton=-10.0)
+        with self.assertRaises(ValueError):
+            optimize_terrain_grading_and_piles(tables=[trk], terrain=t_mesh, earthwork_unit_cost_usd_m3=-5.0)
 
 
 if __name__ == "__main__":

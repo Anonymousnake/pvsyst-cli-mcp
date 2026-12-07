@@ -6,11 +6,9 @@
 """
 from __future__ import annotations
 
-import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 from pvsyst_auto import _accel
 from pvsyst_auto.components._physics_calib import (
@@ -28,7 +26,7 @@ from pvsyst_auto.components.single_diode import (
 )
 from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.pvobject import Profile, objects, pan_validation_fields
-from pvsyst_auto.scene.dxf_import import _dxf_pairs, _read_dxf_document, parse_ascii_dxf
+from pvsyst_auto.scene.dxf_import import parse_ascii_dxf
 
 
 def _build_synthetic_vc0(n_tables: int = 120) -> str:
@@ -101,33 +99,18 @@ def _build_synthetic_dxf(n_polys: int = 80) -> str:
 
 
 class TestV024RustParserAndLM(unittest.TestCase):
-    def _run_with_backend(self, disable_rust: bool, fn):
-        with mock.patch.dict(os.environ, {"PVSYST_DISABLE_RUST": "1" if disable_rust else "0"}):
-            return fn()
-
-    def test_pvobjects_rust_python_exact_parity_and_errors(self) -> None:
+    def test_pvobjects_rust_native_and_errors(self) -> None:
         vc0 = _build_synthetic_vc0(150)
-        py_blocks = self._run_with_backend(True, lambda: objects(vc0, include_private=False))
-        rs_blocks = self._run_with_backend(False, lambda: objects(vc0, include_private=False))
-        self.assertEqual(len(rs_blocks), len(py_blocks))
-        for rb, pb in zip(rs_blocks, py_blocks):
-            self.assertEqual(type(rb), type(pb))
-            self.assertEqual(rb.path, pb.path)
-            self.assertEqual(rb.line, pb.line)
-            self.assertEqual(rb.end_line, pb.end_line)
-            self.assertEqual(rb.object_type, pb.object_type)
-            self.assertEqual(rb.fields, pb.fields)
-            self.assertEqual(rb.problems, pb.problems)
-            if isinstance(rb, Profile):
-                self.assertEqual(rb.points(), pb.points())
+        rs_blocks = objects(vc0, include_private=False)
+        self.assertEqual(len(rs_blocks), 153)
+        profs = [b for b in rs_blocks if isinstance(b, Profile)]
+        self.assertEqual(len(profs), 1)
+        self.assertEqual(profs[0].points(), [[0.0, 1.0], [60.0, 0.96], [90.0, 0.0]])
 
-        py_priv = self._run_with_backend(True, lambda: objects(vc0, include_private=True))
-        rs_priv = self._run_with_backend(False, lambda: objects(vc0, include_private=True))
-        self.assertEqual(len(rs_priv), len(py_priv))
-        self.assertEqual([b.object_type for b in rs_priv], [b.object_type for b in py_priv])
+        rs_priv = objects(vc0, include_private=True)
+        self.assertEqual(len(rs_priv), 154)
         self.assertIn("TBatchSimul", [b.object_type for b in rs_priv])
 
-        # Error parity: unmatched close, unclosed object, unclosed BatchSimul
         bad_cases = [
             "PVObject_=pvModule\nEnd of PVObject pvCommercial\n",
             "PVObject_=pvModule\n  PNom=550\n",
@@ -135,41 +118,32 @@ class TestV024RustParserAndLM(unittest.TestCase):
         ]
         for bad in bad_cases:
             with self.assertRaises(ValueError):
-                self._run_with_backend(True, lambda b=bad: objects(b))
-            with self.assertRaises(ValueError):
-                self._run_with_backend(False, lambda b=bad: objects(b))
+                objects(bad)
 
-    def test_dxf_parser_rust_python_exact_parity(self) -> None:
+    def test_dxf_parser_rust_native(self) -> None:
         dxf_text = _build_synthetic_dxf(120)
-        rs = _accel.get_rust_core()
-        if rs is not None and hasattr(rs, "parse_dxf_document_rs"):
-            py_u, py_blks, py_ents = _read_dxf_document(_dxf_pairs(dxf_text))
-            rs_u, rs_blks, rs_ents = rs.parse_dxf_document_rs(dxf_text)
-            self.assertEqual(rs_u, py_u)
-            self.assertEqual(rs_blks.keys(), py_blks.keys())
-            self.assertEqual(len(rs_ents), len(py_ents))
-            self.assertEqual([e["type"] for e in rs_ents], [e["type"] for e in py_ents])
+        rs = _accel.require_rust_core()
+        rs_u, rs_blks, rs_ents = rs.parse_dxf_document_rs(dxf_text)
+        self.assertEqual(rs_u, 6)
+        self.assertIn("exclpad", rs_blks)
+        self.assertEqual(len(rs_ents), 123)
 
         with tempfile.TemporaryDirectory() as td:
             ws = Path(td)
             ud = ws / "UserData"
             ud.mkdir()
             (ud / "site_test.dxf").write_text(dxf_text, encoding="utf-8")
-            py_res = self._run_with_backend(True, lambda: parse_ascii_dxf(ws, "site_test.dxf"))
-            rs_res = self._run_with_backend(False, lambda: parse_ascii_dxf(ws, "site_test.dxf"))
-            self.assertEqual(rs_res["site_polygon"], py_res["site_polygon"])
-            self.assertEqual(rs_res["exclusion_zones"], py_res["exclusion_zones"])
-            self.assertEqual(len(rs_res["obstacles"]), len(py_res["obstacles"]))
-            self.assertEqual(rs_res["terrain_points"], py_res["terrain_points"])
+            rs_res = parse_ascii_dxf(ws, "site_test.dxf")
+            self.assertEqual(len(rs_res["site_polygon"]), 4)
+            self.assertEqual(len(rs_res["exclusion_zones"]), 1)
+            self.assertEqual(len(rs_res["obstacles"]), 1)
+            self.assertEqual(len(rs_res["terrain_points"]), 120)
 
-            # Invalid group code error parity
             (ud / "bad.dxf").write_text("NOT_INT\nSECTION\n", encoding="utf-8")
             with self.assertRaises(ValueError):
-                self._run_with_backend(True, lambda: parse_ascii_dxf(ws, "bad.dxf"))
-            with self.assertRaises(ValueError):
-                self._run_with_backend(False, lambda: parse_ascii_dxf(ws, "bad.dxf"))
+                parse_ascii_dxf(ws, "bad.dxf")
 
-    def test_parallel_component_scanner_rust_python_parity(self) -> None:
+    def test_parallel_component_scanner_rust_native(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             ws = Path(td)
             for sub in ("PVmodules", "Inverters", "Batteries"):
@@ -181,7 +155,6 @@ class TestV024RustParserAndLM(unittest.TestCase):
                     width_m=1.134, height_m=2.278, n_cells_s=72, bifaciality_factor=0.80 if i % 2 == 0 else None,
                 )
                 (ws / "ComposPV" / "PVmodules" / f"mod_{i:02d}.PAN").write_text(pan_txt, encoding="utf-8")
-            # Legacy binary + corrupted PAN edge cases
             (ws / "ComposPV" / "PVmodules" / "legacy_bin.PAN").write_bytes(b"pvModule;binarydata\x00\x01")
             (ws / "ComposPV" / "PVmodules" / "corrupt.PAN").write_text("NOT_A_PVOBJECT", encoding="utf-8")
 
@@ -200,15 +173,15 @@ class TestV024RustParserAndLM(unittest.TestCase):
             (ws / "ComposPV" / "Batteries" / "btr_01.BTR").write_text(btr_txt, encoding="utf-8")
             (ws / "ComposPV" / "Batteries" / "btr_02.BTR").write_text(btr_txt, encoding="utf-8")
 
-            for kind in ("PAN", "OND", "BTR"):
-                py_store = ComponentStore(ws)
-                rs_store = ComponentStore(ws)
-                py_list = self._run_with_backend(True, lambda s=py_store, k=kind: s.list(k, limit=100))
-                rs_list = self._run_with_backend(False, lambda s=rs_store, k=kind: s.list(k, limit=100))
-                self.assertEqual(rs_list, py_list, f"Mismatch for kind={kind}")
+            store = ComponentStore(ws)
+            pan_list = store.list("PAN", limit=100)
+            self.assertEqual(pan_list["total"], 14)
+            ond_list = store.list("OND", limit=100)
+            self.assertEqual(ond_list["total"], 2)
+            btr_list = store.list("BTR", limit=100)
+            self.assertEqual(btr_list["total"], 2)
 
-    def test_iec61853_single_diode_lm_fitter_accuracy_and_parity(self) -> None:
-        # Ground-truth synthetic 580 W TOPCon module parameters -> generate noiseless 16-point IEC 61853 matrix
+    def test_iec61853_single_diode_lm_fitter_accuracy(self) -> None:
         voc, isc, n_cells_s = 51.8, 14.25, 72
         true_rs, true_rsh, true_gamma, true_mg = 0.215, 620.0, 1.015, -0.00065
         true_rp0, rp_exp, mu_isc = true_rsh * 4.0, 5.50, 0.0064
@@ -232,41 +205,19 @@ class TestV024RustParserAndLM(unittest.TestCase):
                 )
                 matrix.append({"g_wm2": g, "temp_c": t, "pmp_w": pm, "vmp_v": vm, "imp_a": im})
 
-        py_fit = self._run_with_backend(
-            True,
-            lambda: fit_single_diode_iec61853_lm(
-                voc_stc=voc, isc_stc=isc, vmp_stc=vmp_stc, imp_stc=imp_stc, n_cells_s=n_cells_s,
-                mu_isc_a_per_c=mu_isc, iec61853_matrix=matrix, mu_pmp_pct_per_c=-0.29,
-                r_sh_init=450.0, gamma_init=1.06, rs_init=0.28, mu_gamma_init=-0.0002,
-            ),
+        rs_fit = fit_single_diode_iec61853_lm(
+            voc_stc=voc, isc_stc=isc, vmp_stc=vmp_stc, imp_stc=imp_stc, n_cells_s=n_cells_s,
+            mu_isc_a_per_c=mu_isc, iec61853_matrix=matrix, mu_pmp_pct_per_c=-0.29,
+            r_sh_init=450.0, gamma_init=1.06, rs_init=0.28, mu_gamma_init=-0.0002,
         )
-        rs_fit = self._run_with_backend(
-            False,
-            lambda: fit_single_diode_iec61853_lm(
-                voc_stc=voc, isc_stc=isc, vmp_stc=vmp_stc, imp_stc=imp_stc, n_cells_s=n_cells_s,
-                mu_isc_a_per_c=mu_isc, iec61853_matrix=matrix, mu_pmp_pct_per_c=-0.29,
-                r_sh_init=450.0, gamma_init=1.06, rs_init=0.28, mu_gamma_init=-0.0002,
-            ),
-        )
-        self.assertEqual(py_fit["backend"], "python_lm")
-        if _accel.get_rust_core() is not None:
-            self.assertEqual(rs_fit["backend"], "rust_lm")
-        # Both recover the true physical parameters tightly (< 0.05% RMSE across 19 IEC 61853 points)
-        for res in (py_fit, rs_fit):
-            self.assertTrue(res["converged"])
-            self.assertLess(res["rmse_pct"], 0.05)
-            self.assertLess(res["max_abs_err_pct"], 0.10)
-            self.assertAlmostEqual(res["RSerie"], true_rs, delta=0.005)
-            self.assertAlmostEqual(res["Gamma"], true_gamma, delta=0.005)
-            self.assertAlmostEqual(res["muGamma"], true_mg, delta=0.0001)
-        # Rust vs Python LM parity
-        self.assertAlmostEqual(rs_fit["RSerie"], py_fit["RSerie"], delta=1e-4)
-        self.assertAlmostEqual(rs_fit["RShunt"], py_fit["RShunt"], delta=0.5)
-        self.assertAlmostEqual(rs_fit["Gamma"], py_fit["Gamma"], delta=1e-4)
-        self.assertAlmostEqual(rs_fit["muGamma"], py_fit["muGamma"], delta=1e-5)
-        self.assertAlmostEqual(rs_fit["rmse_pct"], py_fit["rmse_pct"], delta=1e-3)
+        self.assertEqual(rs_fit["backend"], "rust_lm")
+        self.assertTrue(rs_fit["converged"])
+        self.assertLess(rs_fit["rmse_pct"], 0.05)
+        self.assertLess(rs_fit["max_abs_err_pct"], 0.10)
+        self.assertAlmostEqual(rs_fit["RSerie"], true_rs, delta=0.005)
+        self.assertAlmostEqual(rs_fit["Gamma"], true_gamma, delta=0.005)
+        self.assertAlmostEqual(rs_fit["muGamma"], true_mg, delta=0.0001)
 
-        # End-to-end synthesize_pan_from_datasheet with iec61853_matrix
         pan_txt, meta = synthesize_pan_from_datasheet(
             manufacturer="JinkoSolar", model="Tiger Neo 580W",
             pnom_w=p_stc, isc_a=isc, voc_v=voc, imp_a=imp_stc, vmp_v=vmp_stc,
@@ -280,78 +231,42 @@ class TestV024RustParserAndLM(unittest.TestCase):
         self.assertIn("Gamma", fields)
         self.assertIn("muGamma", fields)
 
-        # Existing single-point 200 W/m2 & muGamma calibration parity
-        py_ll = self._run_with_backend(
-            True,
-            lambda: calibrate_low_light_200_rserie(
-                target_rel_eff_200_pct=-2.2, voc=voc, isc=isc, vmp=vmp_stc, imp=imp_stc,
-                n_cells_s=n_cells_s, r_sh=500.0, rp_0=2000.0, rp_exp=5.5,
-                mu_isc_a_per_c=mu_isc, solve_rs_fn=_solve_rs_for_gamma, vt_25c=_VT_25C,
-            ),
+        rs_ll = calibrate_low_light_200_rserie(
+            target_rel_eff_200_pct=-2.2, voc=voc, isc=isc, vmp=vmp_stc, imp=imp_stc,
+            n_cells_s=n_cells_s, r_sh=500.0, rp_0=2000.0, rp_exp=5.5,
+            mu_isc_a_per_c=mu_isc, solve_rs_fn=_solve_rs_for_gamma, vt_25c=_VT_25C,
         )
-        rs_ll = self._run_with_backend(
-            False,
-            lambda: calibrate_low_light_200_rserie(
-                target_rel_eff_200_pct=-2.2, voc=voc, isc=isc, vmp=vmp_stc, imp=imp_stc,
-                n_cells_s=n_cells_s, r_sh=500.0, rp_0=2000.0, rp_exp=5.5,
-                mu_isc_a_per_c=mu_isc, solve_rs_fn=_solve_rs_for_gamma, vt_25c=_VT_25C,
-            ),
+        self.assertLess(rs_ll["low_light_200_residual_pct"], 0.25)
+        rs_mg = calibrate_mu_gamma_for_pmp(
+            target_mu_pmp_pct_per_c=-0.29, voc=voc, isc=isc, n_cells_s=n_cells_s,
+            gamma_ref=true_gamma, rs=true_rs, r_sh=true_rsh, rp_0=true_rp0, rp_exp=rp_exp,
+            i_0_ref=i0_true, mu_isc_a_per_c=mu_isc,
         )
-        self.assertEqual(rs_ll["Gamma"], py_ll["Gamma"])
-        self.assertEqual(rs_ll["RSerie"], py_ll["RSerie"])
-        py_mg = self._run_with_backend(
-            True,
-            lambda: calibrate_mu_gamma_for_pmp(
-                target_mu_pmp_pct_per_c=-0.29, voc=voc, isc=isc, n_cells_s=n_cells_s,
-                gamma_ref=true_gamma, rs=true_rs, r_sh=true_rsh, rp_0=true_rp0, rp_exp=rp_exp,
-                i_0_ref=i0_true, mu_isc_a_per_c=mu_isc,
-            ),
-        )
-        rs_mg = self._run_with_backend(
-            False,
-            lambda: calibrate_mu_gamma_for_pmp(
-                target_mu_pmp_pct_per_c=-0.29, voc=voc, isc=isc, n_cells_s=n_cells_s,
-                gamma_ref=true_gamma, rs=true_rs, r_sh=true_rsh, rp_0=true_rp0, rp_exp=rp_exp,
-                i_0_ref=i0_true, mu_isc_a_per_c=mu_isc,
-            ),
-        )
-        self.assertEqual(rs_mg, py_mg)
+        self.assertAlmostEqual(rs_mg[1], -0.29, delta=0.01)
 
-    def test_codex_r1_safety_guards_and_dxf_polyline_parity(self) -> None:
-        # 1. Tiny Isc must never panic Rust clamp (Voc / (0.85 * Isc) > 10000)
-        for disable_rust in (False, True):
-            res = self._run_with_backend(
-                disable_rust,
-                lambda: fit_single_diode_iec61853_lm(
-                    voc_stc=49.8, isc_stc=0.001, vmp_stc=40.0, imp_stc=0.0009, n_cells_s=72,
-                    mu_isc_a_per_c=1e-6, iec61853_matrix=[[1000.0, 25.0, 0.036]],
-                ),
+    def test_codex_r1_safety_guards_and_dxf_polyline(self) -> None:
+        res = fit_single_diode_iec61853_lm(
+            voc_stc=49.8, isc_stc=0.001, vmp_stc=40.0, imp_stc=0.0009, n_cells_s=72,
+            mu_isc_a_per_c=1e-6, iec61853_matrix=[[1000.0, 25.0, 0.036]],
+        )
+        self.assertIn("RShunt", res)
+        with self.assertRaises(ValueError):
+            fit_single_diode_iec61853_lm(
+                voc_stc=49.8, isc_stc=13.5, vmp_stc=42.0, imp_stc=12.8, n_cells_s=72,
+                mu_isc_a_per_c=float("nan"), iec61853_matrix=[[1000.0, 25.0, 537.6]],
             )
-            self.assertIn("RShunt", res)
-            # 2. NaN mu_isc must be rejected on both Rust and Python fallback
-            with self.assertRaises(ValueError):
-                self._run_with_backend(
-                    disable_rust,
-                    lambda: fit_single_diode_iec61853_lm(
-                        voc_stc=49.8, isc_stc=13.5, vmp_stc=42.0, imp_stc=12.8, n_cells_s=72,
-                        mu_isc_a_per_c=float("nan"), iec61853_matrix=[[1000.0, 25.0, 537.6]],
-                    ),
-                )
-        # 3. Physically inconsistent IEC 61853 matrix rejected by PAN quality gate
         with self.assertRaises(ValueError):
             synthesize_pan_from_datasheet(
                 manufacturer="Bad", model="Bad-550", pnom_w=550.0, isc_a=13.9, voc_v=49.8,
                 imp_a=13.1, vmp_v=42.0, width_m=1.134, height_m=2.278, n_cells_s=72,
                 iec61853_matrix=[[1000.0, 25.0, 100.0]],
             )
-        # 4. Conflicting single-point low-light + iec61853_matrix rejected
         with self.assertRaises(ValueError):
             synthesize_pan_from_datasheet(
                 manufacturer="Conflict", model="C-550", pnom_w=550.0, isc_a=13.9, voc_v=49.8,
                 imp_a=13.1, vmp_v=42.0, width_m=1.134, height_m=2.278, n_cells_s=72,
                 low_light_200_rel_eff_pct=-2.2, iec61853_matrix=[[1000.0, 25.0, 550.2]],
             )
-        # 5. Unsupported DXF record inside POLYLINE must not corrupt POLYLINE closed flag
         dxf_poly = "\n".join([
             "0", "SECTION", "2", "ENTITIES",
             "0", "POLYLINE", "8", "SITE_BOUNDARY", "70", "1",
@@ -367,9 +282,7 @@ class TestV024RustParserAndLM(unittest.TestCase):
             ws = Path(td)
             (ws / "UserData").mkdir()
             (ws / "UserData" / "poly_xrec.dxf").write_text(dxf_poly, encoding="utf-8")
-            py_p = self._run_with_backend(True, lambda: parse_ascii_dxf(ws, "poly_xrec.dxf"))
-            rs_p = self._run_with_backend(False, lambda: parse_ascii_dxf(ws, "poly_xrec.dxf"))
-            self.assertEqual(rs_p["site_polygon"], py_p["site_polygon"])
+            rs_p = parse_ascii_dxf(ws, "poly_xrec.dxf")
             self.assertEqual(len(rs_p["site_polygon"]), 4)
 
 

@@ -6,13 +6,13 @@ import re
 from decimal import Decimal
 from typing import Any
 
+from pvsyst_auto._accel import require_rust_core
 from pvsyst_auto.pvobject import ASSIGNMENT, Profile, direct_fields, finite, objects, one, pan_validation_fields, replace_value, root_block
 from pvsyst_auto.native.headless import strip_result_cache
 from pvsyst_auto.project.circuit import circuit_nodes as circuit_roots, inventory as grid_inventory
 from pvsyst_auto.project.variant_updates import run_new_variant_transaction
 from pvsyst_auto.validation import NATIVE_TEXT, NATIVE_TEXT_OR_SEED, SEED_LABEL, TEXT_LABEL
 
-_VT_CELL = (1.380649e-23 * 298.15) / 1.602176634e-19
 _HEX_FLAG = re.compile(r"\$[0-9A-Fa-f]{1,8}")
 _RES_LINE = re.compile(r"Resistance=([^\s]+)[ \t]+m(?:\u03a9|\u2126)")
 
@@ -79,72 +79,11 @@ def _solve_pan_stc_mpp(pan_text: str) -> dict | None:
         return None
     fallback = {"vmp_stc": vmp, "imp_stc": imp, "source": "pan_nominal_fallback"}
 
-    from pvsyst_auto._accel import get_rust_core
-
-    rs_core = get_rust_core()
-    if rs_core is not None and hasattr(rs_core, "solve_pan_stc_mpp_rs"):
-        solved_rs = rs_core.solve_pan_stc_mpp_rs(float(isc), float(voc), float(imp), float(vmp), float(ncels), float(rs), float(rsh))
-        if solved_rs is None:
-            return fallback
-        v_peak, i_peak, gamma = solved_rs
-        return {"vmp_stc": v_peak, "imp_stc": i_peak, "gamma": gamma, "source": "one_diode_stc"}
-
-    def diode_eval(gamma: float):
-        vt = gamma * ncels * _VT_CELL
-        if vt <= 0 or (denom := math.exp(min(voc / vt, 700.0)) - math.exp(min((isc * rs) / vt, 700.0))) <= 0:
-            return None
-        i0 = (isc * (1.0 + rs / rsh) - voc / rsh) / denom
-        if i0 <= 0 or not math.isfinite(i0):
-            return None
-        il = i0 * (math.exp(min(voc / vt, 700.0)) - 1.0) + voc / rsh
-        return il - i0 * (math.exp(min((vmp + imp * rs) / vt, 700.0)) - 1.0) - (vmp + imp * rs) / rsh - imp, i0, il, vt
-
-    lo, hi, steps, bracket = 0.4, 3.5, 120, None
-    prev_g, prev = lo, diode_eval(lo)
-    for step in range(1, steps + 1):
-        g = lo + (hi - lo) * (step / steps)
-        if (cur := diode_eval(g)) is not None:
-            if prev is not None and (prev[0] == 0 or (prev[0] < 0) != (cur[0] < 0)):
-                bracket = (prev_g, g, prev[0])
-                break
-            prev_g, prev = g, cur
-    if bracket is None:
+    solved_rs = require_rust_core().solve_pan_stc_mpp_rs(float(isc), float(voc), float(imp), float(vmp), float(ncels), float(rs), float(rsh))
+    if solved_rs is None:
         return fallback
-    a, b, fa = bracket
-    for _ in range(80):
-        if (res := diode_eval(mid := 0.5 * (a + b))) is None or res[0] == 0:
-            if res is not None:
-                a = b = mid
-            break
-        a, fa, b = (mid, res[0], b) if (fa < 0) == (res[0] < 0) else (a, fa, mid)
-    if (solved := diode_eval(gamma := 0.5 * (a + b))) is None:
-        return fallback
-    _, i0, il, vt = solved
-
-    def current_at(v: float) -> float:
-        i = max(0.0, isc * (1.0 - max(0.0, v / voc) ** 4))
-        for _ in range(50):
-            exp_val = math.exp(min((v + i * rs) / vt, 700.0))
-            i -= (step := (il - i0 * (exp_val - 1.0) - (v + i * rs) / rsh - i) / (-i0 * exp_val * (rs / vt) - rs / rsh - 1.0))
-            if abs(step) < 1e-12:
-                break
-        return max(0.0, i)
-
-    v_lo, v_hi, scan_n = 0.45 * voc, 0.98 * voc, 200
-    vs = [v_lo + (v_hi - v_lo) * (k / scan_n) for k in range(scan_n + 1)]
-    best_idx = max(range(scan_n + 1), key=lambda idx: vs[idx] * current_at(vs[idx]))
-    left, right, phi = vs[max(0, best_idx - 2)], vs[min(scan_n, best_idx + 2)], (math.sqrt(5.0) - 1.0) / 2.0
-    c, d = right - phi * (right - left), left + phi * (right - left)
-    fc, fd = c * current_at(c), d * current_at(d)
-    for _ in range(60):
-        if fc > fd:
-            right, d, fd = d, c, fc
-            fc = (c := right - phi * (right - left)) * current_at(c)
-        else:
-            left, c, fc = c, d, fd
-            fd = (d := left + phi * (right - left)) * current_at(d)
-    v_peak, i_peak = 0.5 * (left + right), current_at(0.5 * (left + right))
-    return {"vmp_stc": v_peak, "imp_stc": i_peak, "gamma": gamma, "source": "one_diode_stc"} if (math.isfinite(v_peak) and math.isfinite(i_peak) and v_peak > 0 and i_peak > 0) else fallback
+    v_peak, i_peak, gamma = solved_rs
+    return {"vmp_stc": v_peak, "imp_stc": i_peak, "gamma": gamma, "source": "one_diode_stc"}
 
 
 def _resolve_pan_stc(components, pan_name: str) -> dict | None:
