@@ -57,7 +57,7 @@ DIGEST_HEX = re.compile(r"[0-9a-fA-F]{64}")
 SPEC_KEYS = frozenset(("scope", "sizing_mode", "auto_sizing", "new_project", "year", "target_dc_kw", "tilt", "azimuth",
     "module", "inverter", "template_project", "variant", "capacity", "electrical_design", "losses",
     "weather", "report_pages", "report_language", "ground_layout", "bifacial", "transformers", "standalone",
-    "p50_p90", "horizon", "subarrays", "shade_aware_mppt", "shade_mppt_groups", "expected_design_digest"))
+    "p50_p90", "horizon", "subarrays", "shade_aware_mppt", "shade_mppt_groups", "expected_design_digest", "edit"))
 SIZING_MODES = ("strict", "auto_from_components")
 AUTO_SIZING_KEYS = frozenset(("voltage_standard", "min_ambient_c", "min_operating_c", "max_operating_c",
     "min_dc_ac_ratio", "max_dc_ac_ratio", "capacity_tolerance_pct", "beta_voc_pct_per_c", "beta_vmp_pct_per_c", "alpha_isc_pct_per_c",
@@ -484,7 +484,13 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
     if type(verbose) is not bool:
         _issue(result, "verbose", "Use a strict boolean")
         return result
-    if isinstance(spec, dict): spec = _prune_empty(spec)
+    if isinstance(spec, dict):
+        raw_edit = spec.get("edit") if "edit" in spec else None
+        spec = _prune_empty(spec)
+        if raw_edit is not None: spec["edit"] = raw_edit
+    if isinstance(spec, dict) and spec.get("edit") is not None and spec.get("scope", SCOPE) not in UTILITY_SCOPES:
+        _issue(result, "edit", "edit is supported only on ground_sheds, ground_tracker, and ground_dome scopes")
+        return result
     if isinstance(spec, dict) and spec.get("scope") == STANDALONE_SCOPE:
         if prepare_only:
             _issue(result, "scope", "Stand-Alone designs require pvsyst_simulate_design")
@@ -581,7 +587,7 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
         if stopped is not None: return stopped
         spec, utility_plan, auto_sizing_review, res_blocked = res_out
         if res_blocked: return _stop(result, "design_envelope")
-        if target is None and spec.get("target_dc_kw") is not None: target = float(spec["target_dc_kw"])
+        if spec.get("target_dc_kw") is not None: target = float(spec["target_dc_kw"])
     if utility_plan is not None:
         flat_capacity = None
     elif explicit_subarrays is not None:

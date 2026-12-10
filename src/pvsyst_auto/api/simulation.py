@@ -276,6 +276,7 @@ def pvsyst_simulate_design(
     res = resolve_lazy_attr(globals(), "simulate_design", "pvsyst_auto.workflows.design")(
         cli(), variant_store(), spec=spec_dict, dry_run=dry_run, verbose=verbose, preview_scene_out=solved_preview_scene,
     )
+    eff_spec = solved_preview_scene.pop("_effective_spec", None) or spec_dict
     prog.report(3, 3, f"Design finished ({res.get('status', 'done')})")
     if res.get("status") not in ("blocked", "error", "failed"):
         want_bom = bool(
@@ -287,7 +288,7 @@ def pvsyst_simulate_design(
         if want_bom:
             from pvsyst_auto.workflows._cabling_feedback import maybe_run_design_cad_and_cabling
             res.update(maybe_run_design_cad_and_cabling(
-                cli=cli(), store=variant_store(), spec=spec_dict, result=res,
+                cli=cli(), store=variant_store(), spec=eff_spec, result=res,
                 dxf_output_name=dxf_output_name, sld_output_name=sld_output_name,
                 apply_cabling_feedback=apply_cabling_feedback, cabling_options=cabling_options,
                 resimulate=bool(apply_cabling_feedback), dry_run=dry_run,
@@ -295,7 +296,7 @@ def pvsyst_simulate_design(
         if preview_html_name is not None and not dry_run:
             from pvsyst_auto.workflows.preview_html import maybe_write_design_preview_html
             res.update(maybe_write_design_preview_html(
-                preview_html_name=preview_html_name, workspace=ws, spec=spec_dict, prep_result=res, overwrite=False,
+                preview_html_name=preview_html_name, workspace=ws, spec=eff_spec, prep_result=res, overwrite=False,
                 solved_preview_scene=(solved_preview_scene or None),
             ))
     return res

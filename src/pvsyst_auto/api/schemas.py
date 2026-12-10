@@ -469,6 +469,7 @@ class SingleDesignRequest(_StrictModel):
     shade_aware_mppt: StrictBool = False
     shade_mppt_groups: Annotated[StrictInt, Field(ge=2, le=12)] | None = None
     expected_design_digest: StrictStr | None = None
+    edit: dict[str, Any] | None = None
 class SourceTextRequest(_StrictModel):
     """One caller-declared source; its text is checked here and never returned."""
     kind: Literal["manufacturer", "site", "assumption"]

@@ -17,6 +17,7 @@ from pvsyst_auto.scene.tracker_layout import plan_tracker_polygon_layout
 from pvsyst_auto.weather.acquisition import download_weather
 from pvsyst_auto.weather.preparation import prepare_weather
 from pvsyst_auto.workflows._types import DesignSelectorResult
+from pvsyst_auto.modeling.rank import complete_ranking, prepare_ranking, verified_grid_energy_kwh
 from pvsyst_auto.workflows.design import REMOTE_WEATHER_MODES, simulate_design
 from pvsyst_auto.workflows.design_selector_roof import (
     DEFAULT_ROOF_ARCH_COSTS, build_roof_candidate, classify_roof_rejection, default_roof_presets,
@@ -485,6 +486,7 @@ def _prepare_shared_weather(
     return existing_ref, warnings, artifacts
 
 
+@complete_ranking
 def compare_design_options(
     cli, store, *, spec: dict[str, Any], dry_run: bool = True, confirm: bool = False, force_rerun: bool = False, progress: Any = None,
 ) -> DesignSelectorResult:
@@ -731,6 +733,7 @@ def compare_design_options(
             result["status"] = "blocked"
             result["issues"].append("All candidate designs were rejected or exceeded site/AC/budget constraints")
             return result
+        surviving = prepare_ranking(result, surviving, spec, workspace=store.workspace)
 
         # Preflight every surviving candidate order-independently so invalid combos are rejected instead of masking valid ones
         if dry_run:
@@ -786,7 +789,7 @@ def compare_design_options(
                 })
                 continue
             metrics = sim.get("metrics") or {}
-            y1_kwh = float(metrics.get("grid_energy_kwh") or 0.0)
+            y1_kwh = verified_grid_energy_kwh(metrics)
             sim_art = (sim.get("artifacts") or {}).get("simulate") or {}
             csv_path_str = sim_art.get("csv")
             sim_by_label[c["label"]] = {

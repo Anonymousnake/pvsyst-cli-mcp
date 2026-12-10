@@ -1,6 +1,7 @@
 """A bounded house delivery task, composing existing serializers and native entry points."""
 from __future__ import annotations
 
+import copy
 import json
 import math
 from pathlib import Path
@@ -15,6 +16,13 @@ from pvsyst_auto.scene.author import create_house_pv_scene, house_profile, obsta
 from pvsyst_auto.scene.reader import read_house_pv_scene
 from pvsyst_auto.native.headless import _source_snapshot, _source_snapshot_bytes, _verify_new
 from pvsyst_auto.modeling.diagnostics import BACKEND_UNSUPPORTED, ModelingDiagnostic
+from pvsyst_auto.modeling.patch import (
+    apply_ops_to_house_request,
+    build_engineering_diff,
+    compute_house_design_digest,
+    diff_obstacles,
+    validate_edit_payload,
+)
 from pvsyst_auto.modeling.projectors import evaluate_projections
 from pvsyst_auto.modeling.scene import build_scene_from_house, scene_summary
 from pvsyst_auto.modeling.wiring import build_advisory_wiring, solve_shade_aware_string_layout
@@ -37,6 +45,15 @@ class _WiringBlockedError(ValueError):
         self.advisory_wiring = advisory_wiring
         self.scene_summary = scene_info
         self.projection_reports = projections
+
+
+class _PatchBlockedError(ValueError):
+    """Structured refusal when a stateless semantic edit fails validation or digest checks."""
+
+    def __init__(self, message, *, diagnostics, design_digest=None):
+        super().__init__(message)
+        self.diagnostics = diagnostics
+        self.design_digest = design_digest
 
 
 def _normalize_house_request(req):
@@ -328,8 +345,16 @@ def _prepare(store, components, request, *, resume=False):
         # Never silently bind a single PAN name to a heterogeneous set: expose each distinct
         # source PAN reference (per group) for the handoff declaration instead of the first one.
         pan_reference = sorted({group["pan_name"] for group in source_groups})
+    design_digest = compute_house_design_digest(request, {
+        "obstacles": obstacles,
+        "shading_mode": mode,
+        "wiring_mode": wiring_mode,
+        "component_references": {"PAN": pan_reference, "OND": ond_reference},
+        "nominal_dc_kw": nominal,
+    })
     plan = {"site": source_site, "met": source_met, "scene_name": scene_name,
             "synthesized": zero_template,
+            "design_digest": design_digest,
             "nominal_dc_kw": nominal, "shading_mode": mode,
             "wiring_mode": wiring_mode, "wiring_fidelity": wiring_fidelity,
             **({"wiring_summary": wiring_summary} if wiring_summary is not None else {}),
@@ -388,6 +413,47 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 )
             explicit_string_layout = isinstance(request, dict) and request.get("string_layout") is not None
             request = _normalize_house_request(request)
+            engineering_diff = None
+            if isinstance(request, dict) and request.get("edit") is not None:
+                if resume:
+                    raise _PatchBlockedError(
+                        "invalid_edit: edit cannot be combined with resume=true; start a new project or omit edit.",
+                        diagnostics=[ModelingDiagnostic("physical_infeasible", "edit", "invalid_edit: edit cannot be combined with resume=true.").to_dict()],
+                    )
+                exp_digest, edit_ops, v_diags = validate_edit_payload(request["edit"])
+                if v_diags:
+                    raise _PatchBlockedError(v_diags[0].message, diagnostics=[d.to_dict() for d in v_diags])
+                base_raw = {k: v for k, v in request.items() if k != "edit"}
+                base_req, _ = hydrate_house_auto_layout(store, components, copy.deepcopy(base_raw))
+                if base_req.get("wiring_mode") == "shade_aware_native" and base_raw.get("string_layout") is None:
+                    base_req.pop("string_layout", None)
+                _, base_plan = _prepare(store, components, base_req, resume=False)
+                base_digest = base_plan["design_digest"]
+                if exp_digest != base_digest:
+                    stale = ModelingDiagnostic(
+                        "physical_infeasible",
+                        "edit.expected_design_digest",
+                        f"stale_design_digest: expected {exp_digest!r}, actual base design_digest is {base_digest!r}.",
+                    )
+                    raise _PatchBlockedError(stale.message, diagnostics=[stale.to_dict()], design_digest=base_digest)
+                patched_raw, a_diags = apply_ops_to_house_request(base_raw, edit_ops)
+                if patched_raw is None or a_diags:
+                    raise _PatchBlockedError(a_diags[0].message, diagnostics=[d.to_dict() for d in a_diags], design_digest=base_digest)
+                before_house_snap = {
+                    "design_digest": base_digest,
+                    "dc_kw": round(float(base_plan["nominal_dc_kw"]), 3),
+                    "module_count": int(base_plan["source"]["module_total"]),
+                    "wiring_mode": base_plan.get("wiring_mode", "existing"),
+                    "obstacle_count": int(base_plan["obstacle_count"]),
+                }
+                before_obs_specs = [o["spec"] for o in (base_plan.get("obstacles") or ())]
+                edit_ops_indices = list(range(len(edit_ops)))
+                request = _normalize_house_request(patched_raw)
+                explicit_string_layout = request.get("string_layout") is not None
+            else:
+                before_house_snap = None
+                before_obs_specs = []
+                edit_ops_indices = []
             request, auto_layout_summary = hydrate_house_auto_layout(store, components, request)
             if auto_layout_summary is not None and request.get("wiring_mode") == "shade_aware_native" and not explicit_string_layout:
                 request.pop("string_layout", None)
@@ -398,6 +464,21 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
             require_pdf = request.get("report_pdf") is not False
             guard_keys = {"csv", "pdf"} if require_pdf else {"csv"}
             paths, plan = _prepare(store, components, request, resume=resume)
+            if before_house_snap is not None:
+                after_house_snap = {
+                    "design_digest": plan["design_digest"],
+                    "dc_kw": round(float(plan["nominal_dc_kw"]), 3),
+                    "module_count": int(plan["source"]["module_total"]),
+                    "wiring_mode": plan.get("wiring_mode", "existing"),
+                    "obstacle_count": int(plan["obstacle_count"]),
+                }
+                after_obs_specs = [o["spec"] for o in (plan.get("obstacles") or ())]
+                engineering_diff = build_engineering_diff(
+                    before_house_snap,
+                    after_house_snap,
+                    ops_applied=edit_ops_indices,
+                    obstacle_changes=diff_obstacles(before_obs_specs, after_obs_specs),
+                )
             effective_string_layout = plan.pop("_effective_string_layout", None)
             synth_payload = plan.pop("_synthesized_files", None)
             zero_template = synth_payload is not None
@@ -461,9 +542,11 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                           "plan": plan, "geometry": preview["geometry"]}
                 record["guards"] = {key: fingerprint(path) for key, path in sources.items()}
             record["plan"] = plan
-            for _meta_key in ("scene_summary", "projection_reports", "wiring_fidelity", "wiring_summary"):
+            for _meta_key in ("design_digest", "scene_summary", "projection_reports", "wiring_fidelity", "wiring_summary"):
                 if plan.get(_meta_key) is not None:
                     record[_meta_key] = plan[_meta_key]
+            if engineering_diff is not None:
+                record["engineering_diff"] = engineering_diff
             result = record
             position = lambda: PHASES.index(record["phase"])
             bindings = dict(sources)
@@ -684,6 +767,16 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 if write_enabled:
                     _save(paths["manifest"], record)
             return compact_house_response(_public(record), verbose=verbose)
+        except _PatchBlockedError as exc:
+            result.update(
+                status="blocked",
+                stage="patch",
+                native_consumption_verified=False,
+                modeling_diagnostics=exc.diagnostics,
+                **({"design_digest": exc.design_digest} if exc.design_digest is not None else {}),
+            )
+            result.setdefault("issues", []).append(str(exc))
+            return compact_house_response(_public(result), verbose=verbose)
         except _WiringBlockedError as exc:
             result.update(
                 status="blocked",

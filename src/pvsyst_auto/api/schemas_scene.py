@@ -1,7 +1,7 @@
 """Strict wire request models for 3D scenes, native loads, and grid storage."""
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr, model_validator
 
 StrictNum = StrictInt | StrictFloat
@@ -222,6 +222,7 @@ class HouseTaskRequest(_StrictModel):
     report_pdf: StrictBool | None = None
     shading_mode: Literal["linear", "module_layout"] | None = None
     wiring_mode: Literal["existing", "shade_aware_native"] | None = None
+    edit: dict[str, Any] | None = None
     scene_import_method: Literal["native"] | None = None
     allow_window_creation: StrictBool | None = None
 

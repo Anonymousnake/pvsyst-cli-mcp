@@ -16,9 +16,22 @@ from pvsyst_auto.modeling.diagnostics import (
     PHYSICAL_INFEASIBLE,
     ModelingDiagnostic,
 )
+from pvsyst_auto.modeling.patch import (
+    apply_ops_to_ground_spec,
+    apply_ops_to_house_request,
+    build_engineering_diff,
+    compute_house_design_digest,
+    diff_obstacles,
+    validate_edit_payload,
+)
 from pvsyst_auto.modeling.projectors import (
     ProjectionReport,
     evaluate_projections,
+)
+from pvsyst_auto.modeling.rank import (
+    complete_ranking,
+    prepare_ranking,
+    verified_grid_energy_kwh,
 )
 from pvsyst_auto.modeling.resolve import (
     resolve_ground_design,
@@ -55,16 +68,25 @@ __all__ = [
     "SceneTable",
     "SolvedDesign",
     "UnifiedScene",
+    "apply_ops_to_ground_spec",
+    "apply_ops_to_house_request",
     "build_advisory_wiring",
+    "build_engineering_diff",
     "build_scene_from_ground",
     "build_scene_from_house",
+    "complete_ranking",
+    "compute_house_design_digest",
     "compute_table_shadow_matrix",
     "compute_design_digest",
+    "diff_obstacles",
     "evaluate_projections",
     "is_four_connected",
+    "prepare_ranking",
     "resolve_ground_design",
     "scene_summary",
     "sha256_file_bytes",
     "solve_shade_aware_string_layout",
+    "validate_edit_payload",
+    "verified_grid_energy_kwh",
     "verify_expected_design_digest",
 ]

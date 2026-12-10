@@ -526,7 +526,7 @@ def resolve_pvc_design(
     return solved, plan, diags
 
 
-def resolve_ground_design(store, *, spec: dict[str, Any], pan_info: dict[str, Any], ond_info: dict[str, Any]):
+def resolve_ground_design(store, *, spec: dict[str, Any], pan_info: dict[str, Any], ond_info: dict[str, Any], force_pvc: bool = False):
     """Dispatch fixed-ground .pvc or regular fixed-tilt ground_sheds specs through the unified resolver."""
     scope = spec.get("scope")
     layout = dict(spec.get("ground_layout") or {})
@@ -536,7 +536,8 @@ def resolve_ground_design(store, *, spec: dict[str, Any], pan_info: dict[str, An
     ond_name = Path(ond_info["name"]).name
 
     if layout.get("pvc_name") is not None and (
-        spec.get("subarrays") is not None
+        force_pvc
+        or spec.get("subarrays") is not None
         or (
             spec.get("sizing_mode") == "auto_from_components"
             and (
@@ -581,6 +582,7 @@ def resolve_ground_design(store, *, spec: dict[str, Any], pan_info: dict[str, An
         and spec.get("sizing_mode") == "auto_from_components"
         and spec.get("subarrays") is None
         and not layout.get("sub_orientations")
+        and layout.get("pvc_name") is None
         and layout.get("site_polygon") is None
         and layout.get("dxf_name") is None
         and layout.get("gis_name") is None
@@ -615,8 +617,109 @@ def apply_ground_resolution(
 
     Returns (updated_spec, utility_plan_or_none, auto_sizing_review, blocked).
     """
+    edit_payload = spec.get("edit")
+    before_snap: dict[str, Any] | None = None
+    before_orients: dict[int, dict[str, Any]] = {}
+    ops_applied: list[int] = []
+    force_pvc = False
+    if edit_payload is not None:
+        from pvsyst_auto.modeling.patch import (
+            apply_ops_to_ground_spec,
+            build_engineering_diff,
+            validate_edit_payload,
+        )
+        exp_digest, ops, v_diags = validate_edit_payload(edit_payload)
+        if v_diags:
+            result["modeling_diagnostics"] = [d.to_dict() for d in v_diags]
+            result["issues"].extend(d.to_issue() for d in v_diags)
+            return spec, None, False, True
+        base_spec = {k: v for k, v in spec.items() if k != "edit"}
+        base_solved, _, base_diags, _ = resolve_ground_design(
+            store, spec=base_spec, pan_info=components["PAN"], ond_info=components["OND"]
+        )
+        if base_solved is None or any(d.blocking for d in base_diags):
+            if base_diags:
+                result["modeling_diagnostics"] = [d.to_dict() for d in base_diags]
+                result["issues"].extend(d.to_issue() for d in base_diags if d.blocking)
+            else:
+                diag = ModelingDiagnostic(PHYSICAL_INFEASIBLE, "edit", "Base design could not be resolved before applying edit.")
+                result["modeling_diagnostics"] = [diag.to_dict()]
+                result["issues"].append(diag.to_issue())
+            return spec, None, False, True
+        if exp_digest != base_solved.design_digest:
+            stale = ModelingDiagnostic(
+                PHYSICAL_INFEASIBLE,
+                "edit.expected_design_digest",
+                f"stale_design_digest: expected {exp_digest!r}, actual base design_digest is {base_solved.design_digest!r}.",
+            )
+            result["design_digest"] = base_solved.design_digest
+            result["modeling_diagnostics"] = [stale.to_dict()]
+            result["issues"].append(stale.to_issue())
+            return spec, None, False, True
+        patched_spec, a_diags = apply_ops_to_ground_spec(base_spec, ops)
+        if patched_spec is None or a_diags:
+            result["modeling_diagnostics"] = [d.to_dict() for d in a_diags]
+            result["issues"].extend(d.to_issue() for d in a_diags)
+            return spec, None, False, True
+        from pvsyst_auto.workflows.utility_validation import validate_utility_spec
+        u_issues: list[dict[str, Any]] = []
+        validate_utility_spec(patched_spec, str(patched_spec.get("scope") or "ground_sheds"), u_issues)
+        if u_issues:
+            u_diags = [
+                ModelingDiagnostic(
+                    PHYSICAL_INFEASIBLE,
+                    str(iss.get("field", "edit")) if isinstance(iss, dict) else "edit",
+                    str(iss.get("message", iss)) if isinstance(iss, dict) else str(iss),
+                )
+                for iss in u_issues
+            ]
+            result["modeling_diagnostics"] = [d.to_dict() for d in u_diags]
+            result["issues"].extend(d.to_issue() for d in u_diags)
+            return spec, None, False, True
+        force_pvc = (base_solved.intent.source == "pvc")
+        # Re-discover PAN/OND if set_module / set_inverter changed equipment selection.
+        if any(op["op"] in ("set_module", "set_inverter") for op in ops):
+            from pvsyst_auto.engineering.review import discover_design_inputs
+            p_mod = patched_spec.get("module") or {}
+            p_inv = patched_spec.get("inverter") or {}
+            redisc = discover_design_inputs(
+                store,
+                pan_name=p_mod.get("file_name") or "",
+                ond_name=p_inv.get("file_name") or "",
+                module_manufacturer=p_mod.get("manufacturer") or "",
+                module_model=p_mod.get("model") or "",
+                inverter_manufacturer=p_inv.get("manufacturer") or "",
+                inverter_model=p_inv.get("model") or "",
+            )
+            new_res = redisc.get("resolved_components") or redisc.get("selected") or {}
+            if "PAN" not in new_res or "OND" not in new_res:
+                eq_diag = ModelingDiagnostic(
+                    PHYSICAL_INFEASIBLE,
+                    "edit.ops",
+                    "target_not_found: edited module or inverter ID could not be resolved in workspace or built-in libraries.",
+                )
+                result["modeling_diagnostics"] = [eq_diag.to_dict()]
+                result["issues"].append(eq_diag.to_issue())
+                return spec, None, False, True
+            components["PAN"] = new_res["PAN"]
+            components["OND"] = new_res["OND"]
+            result["selected"] = dict(components)
+        before_snap = {
+            "design_digest": base_solved.design_digest,
+            "dc_kw": round(float(base_solved.capacity_plan["installed_dc_kw"]), 3),
+            "ac_kw": round(float(base_solved.capacity_plan["installed_ac_kw"]), 3),
+            "dc_ac_ratio": round(float(base_solved.capacity_plan["dc_ac_ratio"]), 4),
+            "module_count": int(base_solved.total_wired_modules),
+        }
+        before_orients = {
+            o.orientation_id: {"tilt_deg": o.tilt_deg, "azimuth_deg": o.azimuth_deg}
+            for o in base_solved.orientations
+        }
+        ops_applied = list(range(len(ops)))
+        spec = patched_spec
+
     solved_design, backend_plan, m_diags, raw_sugg = resolve_ground_design(
-        store, spec=spec, pan_info=components["PAN"], ond_info=components["OND"]
+        store, spec=spec, pan_info=components["PAN"], ond_info=components["OND"], force_pvc=force_pvc
     )
     if m_diags:
         result["modeling_diagnostics"] = [d.to_dict() for d in m_diags]
@@ -650,6 +753,27 @@ def apply_ground_resolution(
     result["design_digest"] = solved_design.design_digest
     result["design_summary"] = solved_design.summary_dict()
     result["backend_plan"] = backend_plan.to_dict()
+    if before_snap is not None:
+        from pvsyst_auto.modeling.patch import build_engineering_diff
+        after_snap = {
+            "design_digest": solved_design.design_digest,
+            "dc_kw": round(float(solved_design.capacity_plan["installed_dc_kw"]), 3),
+            "ac_kw": round(float(solved_design.capacity_plan["installed_ac_kw"]), 3),
+            "dc_ac_ratio": round(float(solved_design.capacity_plan["dc_ac_ratio"]), 4),
+            "module_count": int(solved_design.total_wired_modules),
+        }
+        after_orients = {
+            o.orientation_id: {"tilt_deg": o.tilt_deg, "azimuth_deg": o.azimuth_deg}
+            for o in solved_design.orientations
+        }
+        o_changes = [
+            {"orientation_id": oid, "before": before_orients.get(oid), "after": after_orients.get(oid)}
+            for oid in sorted(set(before_orients) | set(after_orients))
+            if before_orients.get(oid) != after_orients.get(oid)
+        ]
+        result["engineering_diff"] = build_engineering_diff(
+            before_snap, after_snap, ops_applied=ops_applied, orientation_changes=o_changes
+        )
     from pvsyst_auto.modeling.projectors import evaluate_projections
     from pvsyst_auto.modeling.scene import build_scene_from_ground, scene_summary
 
@@ -694,6 +818,8 @@ def apply_ground_resolution(
         updated["subarrays"] = list(solved_design.subarrays)
     if updated.get("target_dc_kw") is None:
         updated["target_dc_kw"] = float(solved_design.capacity_plan["installed_dc_kw"])
+    if preview_scene_out is not None and before_snap is not None:
+        preview_scene_out["_effective_spec"] = updated
     result["preview"]["envelope"] = {
         "status": "resolved",
         "design_digest": solved_design.design_digest,

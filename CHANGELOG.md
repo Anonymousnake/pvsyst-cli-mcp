@@ -2,6 +2,11 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.53.0 — Stateless Semantic Model Patching & Calibrated Top-K Ranking
+- **Stateless Semantic Model Patch (`src/pvsyst_auto/modeling/patch.py`)**: Added optional `edit` (`expected_design_digest` + typed `ops`) to `pvsyst_simulate_design` and `pvsyst_run_house_task`, supporting deterministic re-solving of `set_module`, `set_inverter`, `set_target_dc_kw`, `set_tilt`, `set_azimuth`, `set_row_pitch`, `set_gcr`, `set_slot_policy`, `set_wiring_mode`, `set_obstacle_height`, `remove_obstacle`, and `add_obstacle` with compact `engineering_diff` summaries.
+- **Strict Digest, Target & Conflict Guardrails**: Refuses stale `expected_design_digest`, missing/ambiguous obstacle names, unsupported settings (e.g., tilting a tracker or editing `.pvc` row pitch), and conflicting ops with structured `ModelingDiagnostic` before any file write or simulation. Also emits deterministic `design_digest` on `pvsyst_run_house_task`.
+- **Calibrated Proxy Ranking & `verify_top_k` (`src/pvsyst_auto/modeling/rank.py`)**: Wired analytical Year-1 proxy pre-screening, explicit `metric_source` provenance (`"estimated_proxy"` vs `"verified_pvsyst"`), +/-8% uncertainty `selection_band` (`verify_both`), optional `verify_top_k` CLI filtering, and post-simulation `calibration_summary` (`proxy_vs_verified_pct`, `rank_inversion`, `reversed_pairs`) into `pvsyst_compare_design_options` while keeping zero new MCP tools.
+
 ## v0.52.0 — Unified 3D Scene Model & Shade-Aware Native ModuleLayout Wiring
 - **Unified Internal 3D Scene Model (`src/pvsyst_auto/modeling/scene.py`)**: Added frozen `SceneSurface`, `SceneTable`, `SceneObstacle`, and `UnifiedScene` contracts with deterministic stable IDs (`surface/...`, `table/...`, `obstacle/...`), preserving raw triangle mesh vertex/face order and separating fixed tilt from single-axis tracker motion bounds across both rooftop (`run_house_task`) and ground (`simulate_design`) flows.
 - **Explicit Backend Projection Reports (`src/pvsyst_auto/modeling/projectors.py`)**: Every resolved rooftop and ground design now emits `scene_summary` and `projection_reports` declaring exact, approximate, or unsupported fidelity across `pvsyst_vc0`, `pvsyst_module_layout`, `webgl_preview`, and `dxf_bom`.
