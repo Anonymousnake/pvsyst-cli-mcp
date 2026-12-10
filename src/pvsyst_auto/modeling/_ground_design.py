@@ -340,3 +340,94 @@ def resolve_generic_ground_design(
         notes=(),
     )
     return solved, bplan, [], raw_sugg
+
+
+def preflight_digest_guard(
+    store,
+    *,
+    spec: dict[str, Any],
+    discover_fn,
+    result: dict[str, Any],
+    preview_scene_out: dict[str, Any],
+    verbose: bool,
+    compact_fn,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Verify expected_design_digest / edit.expected_design_digest purely locally before any CLI call.
+
+    Returns ``(blocked, pre_resolved)``. When the request has no expected digest, returns ``(False, None)``
+    so normal preflight order is completely preserved.
+    """
+    top_dg = spec.get("expected_design_digest")
+    edit_raw = spec.get("edit")
+    edit_dg = edit_raw.get("expected_design_digest") if isinstance(edit_raw, dict) else None
+    if top_dg is None and edit_dg is None:
+        return False, None
+    if top_dg is not None and edit_dg is not None and str(top_dg).strip().lower() != str(edit_dg).strip().lower():
+        diag = ModelingDiagnostic(
+            PHYSICAL_INFEASIBLE,
+            "expected_design_digest",
+            f"Conflicting expected_design_digest ({str(top_dg)[:12]}...) and edit.expected_design_digest ({str(edit_dg)[:12]}...).",
+        )
+        result["modeling_diagnostics"] = [diag.to_dict()]
+        result["issues"].append(diag.to_issue())
+        return True, None
+    def _fast_components() -> tuple[dict[str, Any], dict[str, Any]] | None:
+        mod_s, inv_s = spec.get("module") or {}, spec.get("inverter") or {}
+        pan_fn = mod_s.get("file_name") if isinstance(mod_s, dict) else None
+        ond_fn = inv_s.get("file_name") if isinstance(inv_s, dict) else None
+        if not (isinstance(pan_fn, str) and pan_fn.strip() and isinstance(ond_fn, str) and ond_fn.strip()):
+            return None
+        try:
+            from pvsyst_auto.components.store import electrical_inventory
+            from pvsyst_auto.engineering.sizing import _resolve_loose_component
+            out_comps: dict[str, Any] = {}
+            for kind, fn in (("PAN", pan_fn.strip()), ("OND", ond_fn.strip())):
+                c_path, c_lib, c_text = _resolve_loose_component(store.components, kind, fn)
+                insp = store.components._inspect(kind, c_text.encode("utf-8"))
+                out_comps[kind] = {
+                    "name": Path(c_path).name,
+                    "library": c_lib,
+                    "manufacturer": insp.get("manufacturer") or "",
+                    "model": insp.get("model") or "",
+                    "path": str(c_path),
+                    "electrical": electrical_inventory(kind, c_text),
+                }
+            basic_fast = {"status": "ready", "selected": out_comps, "resolved_components": out_comps, "fast_direct_lookup": True}
+            return basic_fast, out_comps
+        except Exception:
+            return None
+
+    fast_hit = _fast_components()
+    if fast_hit is not None:
+        basic, components = fast_hit
+    else:
+        try:
+            basic = discover_fn(None)
+        except Exception:
+            return False, None
+        resolved = basic.get("resolved_components") or {}
+        if basic.get("selected") and {"PAN", "OND"} <= set(basic["selected"]):
+            components = {"PAN": basic["selected"]["PAN"], "OND": basic["selected"]["OND"]}
+        elif {"PAN", "OND"} <= set(resolved):
+            components = {"PAN": resolved["PAN"], "OND": resolved["OND"]}
+        else:
+            return False, None
+    from pvsyst_auto.modeling.resolve import apply_ground_resolution
+    try:
+        new_spec, utility_plan, auto_sizing_review, res_blocked = apply_ground_resolution(
+            store, spec=spec, components=components, result=result, preview_scene_out=preview_scene_out,
+        )
+    except Exception as exc:
+        result["issues"].append({"field": "design_envelope", "message": str(exc)})
+        return True, None
+    result["preview"]["discovery"] = basic if verbose else compact_fn(basic)
+    result["selected"] = components
+    if res_blocked:
+        return True, None
+    return False, {
+        "basic": basic,
+        "components": components,
+        "spec": new_spec,
+        "utility_plan": utility_plan,
+        "auto_sizing_review": auto_sizing_review,
+    }

@@ -1777,6 +1777,184 @@ End of PVObject pvModule
 
         asyncio.run(run())
 
+    def test_mcp_v058_manifest_globhor_btr_central_mppt_and_powershift_e2e(self):
+        import time
+        from pvsyst_auto.components.single_diode import (
+            synthesize_btr_from_datasheet,
+            synthesize_ond_from_datasheet,
+            synthesize_pan_from_datasheet,
+        )
+
+        async def run():
+            self._stage_half_hour_kabul_csv("V058_Ram_2021.csv", year=2021)
+            pan_dir = self.ws / "ComposPV" / "PVModules"
+            ond_dir = self.ws / "ComposPV" / "Inverters"
+            btr_dir = self.ws / "ComposPV" / "Batteries"
+            for d in (pan_dir, ond_dir, btr_dir):
+                d.mkdir(parents=True, exist_ok=True)
+            (pan_dir / "V058_Ram225.PAN").write_text(
+                synthesize_pan_from_datasheet(
+                    manufacturer="RamTest", model="Poly-225W", pnom_w=225.0,
+                    isc_a=8.09, voc_v=36.42, imp_a=7.58, vmp_v=29.7,
+                    width_m=0.992, height_m=1.640,
+                )[0],
+                encoding="utf-8",
+            )
+            (ond_dir / "V058_ABB630.OND").write_text(
+                synthesize_ond_from_datasheet(
+                    manufacturer="ABB", model="PVS800-57-0630kW-B", pnom_ac_kw=630.0, pmax_ac_kw=630.0,
+                    vmpp_min_v=525.0, vmpp_max_v=825.0, vabs_max_v=1100.0,
+                    nb_mppt=1, nb_inputs=120, idc_max_a=1230.0, effic_max_pct=98.6, effic_euro_pct=98.2,
+                )[0],
+                encoding="utf-8",
+            )
+            btr40_txt, btr40_meta = synthesize_btr_from_datasheet(
+                manufacturer="Tesla", model="Powerpack40S", chemistry="NMC",
+                n_cells_s=40, nominal_voltage_v=148.0, capacity_ah=287.5,
+                max_charge_current_a=100.0, max_discharge_current_a=100.0,
+            )
+            self.assertEqual((btr40_meta["n_cells_per_block"], btr40_meta["n_blocks_s"]), (20, 2))
+            (btr_dir / "V058_NMC40S.BTR").write_text(btr40_txt, encoding="utf-8")
+
+            ClientSession, _StdioServerParameters, stdio_client = _mcp_client_types()
+            async with stdio_client(self._mcp_params(tool_groups="all")) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+
+                    # 1. Prepare weather with manifest so we exercise weather_manifest_name + single GlobHor column
+                    err_w, wdone = _decode(await session.call_tool("pvsyst_prepare_weather", {
+                        "csv_name": "V058_Ram_2021.csv",
+                        "year": 2021,
+                        "sit_name": "V058_Ram.SIT",
+                        "met_name": "V058_Ram_2021.MET",
+                        "country_code": "AF",
+                        "time_basis": "local_standard_interval_start",
+                        "dry_run": False,
+                    }))
+                    self.assertFalse(err_w, wdone)
+                    manifest_name = Path(wdone["artifacts"]["manifest"]).name
+
+                    # 2. Central inverter (NbMPPT=1, 16 inv, 1852 strings) + temp-only auto_sizing + weather_manifest_name
+                    ram_spec = {
+                        "scope": "ground_sheds",
+                        "new_project": "V058Ram1852.PRJ",
+                        "year": 2021,
+                        "target_dc_kw": 10000.8,
+                        "tilt": 18.75,
+                        "azimuth": 0.0,
+                        "sizing_mode": "strict",
+                        "subarrays": [
+                            {"orientation_id": 1, "n_mod_serie": 24, "n_string_ch": 1852, "n_inverter": 16, "n_inv_mppt": 16}
+                        ],
+                        "auto_sizing": {"min_ambient_c": 5.0, "min_operating_c": 15.0, "max_operating_c": 65.0},
+                        "module": {"file_name": "V058_Ram225.PAN"},
+                        "inverter": {"file_name": "V058_ABB630.OND"},
+                        "weather": {
+                            "mode": "existing", "sit_name": "V058_Ram.SIT", "met_name": "V058_Ram_2021.MET",
+                            "weather_manifest_name": manifest_name,
+                        },
+                        "ground_layout": {"model_mode": "unlimited", "pitch_m": 4.5},
+                    }
+                    # Stale digest must block locally with ZERO CLI launches (< 5s)
+                    t0 = time.monotonic()
+                    err_st, r_stale = _decode(await session.call_tool("pvsyst_simulate_design", {
+                        "spec": {**ram_spec, "expected_design_digest": "0" * 64},
+                        "dry_run": False,
+                    }))
+                    self.assertFalse(err_st, r_stale)
+                    self.assertEqual(r_stale["status"], "blocked", r_stale)
+                    self.assertEqual(r_stale["stage"], "design_envelope")
+                    self.assertLess(time.monotonic() - t0, 5.0)
+
+                    # Full live simulation with weather_manifest_name -> exact single GlobHor column & completed!
+                    err_sim, r_sim = _decode(await session.call_tool("pvsyst_simulate_design", {
+                        "spec": ram_spec,
+                        "dry_run": False,
+                    }))
+                    self.assertFalse(err_sim, r_sim)
+                    self.assertIn(r_sim["status"], ("completed", "needs_review"), r_sim)
+                    self.assertTrue(r_sim["native_consumption_verified"], r_sim)
+                    self.assertEqual(r_sim["design_summary"]["wired_modules"], 44448)
+                    self.assertEqual(r_sim["design_summary"]["physical_inverter_count"], 16)
+                    csv_head = Path(r_sim["artifacts"]["simulate"]["csv"]).read_text(encoding="utf-8", errors="ignore").splitlines()
+                    hdr_line = next(ln for ln in csv_head[:20] if "GlobHor" in ln)
+                    self.assertEqual(hdr_line.split(";").count("GlobHor"), 1, hdr_line)
+
+                    # 3. Attach self-built 40S NMC .BTR (20x2) with explicit target_pack_voltage_v=740.0 + PowerShift!
+                    err_b, r_bess = _decode(await session.call_tool("pvsyst_create_grid_storage_system", {
+                        "project": "V058Ram1852.PRJ",
+                        "source_variant": "VC0",
+                        "new_variant": "VC1",
+                        "battery": {
+                            "file_name": "V058_NMC40S.BTR",
+                            "library": "workspace",
+                            "target_usable_kwh": 20000.0,
+                            "target_pack_voltage_v": 740.0,
+                            "monthly_temperature_c": [25.0] * 12,
+                            "cycle_sow": 1.0,
+                            "static_sow": 1.0,
+                        },
+                        "storage": {
+                            "strategy": "power_shift",
+                            "charging_strategy": "pv_prod_fraction",
+                            "discharging_strategy": "hour_window",
+                            "charging_pv_fraction": 0.9,
+                            "discharging_power_kw": 5000.0,
+                            "discharge_start_hour": 17,
+                            "discharge_end_hour": 22,
+                            "grid_limit_kw": 8000.0,
+                            "soc_min": 0.10,
+                            "soc_max": 0.95,
+                            "initial_soc": 0.10,
+                            "reserve_soc": 0.10,
+                            "max_charge_ac_kw": 5000.0,
+                            "max_discharge_ac_kw": 5000.0,
+                            "charger_max_efficiency_pct": 97.0,
+                            "charger_euro_efficiency_pct": 96.0,
+                            "battery_inverter_max_efficiency_pct": 97.0,
+                            "battery_inverter_euro_efficiency_pct": 96.0,
+                        },
+                        "dry_run": False,
+                    }))
+                    self.assertFalse(err_b, r_bess)
+                    self.assertEqual(r_bess["status"], "created", r_bess)
+                    self.assertEqual(r_bess["battery_auto_sizing"]["resolved_series_count"], 5)
+                    self.assertAlmostEqual(r_bess["battery_auto_sizing"]["actual_pack_voltage_v"], 740.0, places=1)
+                    self.assertAlmostEqual(r_bess["battery_auto_sizing"]["voltage_deviation_pct"], 0.0, places=2)
+
+                    err_sfi, _ = _decode(await session.call_tool("pvsyst_build_sfi", {
+                        "filename": "v058_powershift.SFI",
+                        "variables": "grid_storage",
+                        "time_step": "hour",
+                    }))
+                    self.assertFalse(err_sfi)
+
+                    err_run, r_run = _decode(await session.call_tool("pvsyst_run_simulation", {
+                        "project": "V058Ram1852.PRJ",
+                        "variant": "VC1",
+                        "sfi_name": "v058_powershift.SFI",
+                        "csv_name": "v058_powershift.csv",
+                        "met_name": "V058_Ram_2021.MET",
+                        "site_name": "V058_Ram.SIT",
+                        "allow_window_creation": False,
+                    }))
+                    self.assertFalse(err_run, r_run)
+                    self._assert_plain_csv_result(r_run, "v058_powershift.csv")
+
+                    err_d, r_diag = _decode(await session.call_tool("pvsyst_diagnose_results", {
+                        "csv_name": "v058_powershift.csv",
+                        "project": "V058Ram1852.PRJ",
+                        "variant": "VC1",
+                    }))
+                    self.assertFalse(err_d, r_diag)
+                    self.assertIn("storage_pr_metrics", r_diag, r_diag)
+                    self.assertGreater(r_diag["storage_pr_metrics"]["annual_grid_export_pr"], 0.65)
+                    self.assertGreater(r_diag["storage_pr_metrics"]["array_dc_pr"], 0.70)
+                    crit_pr = [f for f in r_diag["findings"] if f["code"] == "PR_TOO_LOW" and f["severity"] in ("critical", "high")]
+                    self.assertEqual(crit_pr, [], r_diag["findings"])
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()

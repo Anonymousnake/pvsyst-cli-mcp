@@ -309,14 +309,16 @@ class ComponentStore:
                 if int_fld in values and not values[int_fld].is_integer():
                     errors.append(f"{int_fld} must be an integer")
             if "NCellSerie" in values and values["NCellSerie"] > 48:
-                errors.append("NCellSerie must be <= 48 per block for PVsyst 8.1 CLI compatibility (factor higher series counts with NBlockSerie or use a <=48S module + variant NBattSerie)")
+                errors.append("NCellSerie must be <= 48 per block for PVsyst 8.1 CLI compatibility (factor higher series counts with NBlockSerie using 2 <= NCellSerie <= 21(NMC)/25(LFP))")
             cat_val = (fields.get("Category") or [""])[0].strip()
             if cat_val.casefold() == "batterymodule" and "NCellSerie" in values and "VNomCell" in values:
+                if int(values["NCellSerie"]) == 1 and int(values.get("NBlockSerie", 1)) > 1:
+                    errors.append("Category=BatteryModule with NCellSerie=1 and NBlockSerie > 1 is rejected by PVsyst 8.1 CLI; use NCellSerie >= 2")
                 blk_v = values["VNomCell"] * values["NCellSerie"]
-                if blk_v > 160.0 + 1e-6:
+                if blk_v > 86.0 + 1e-6:
                     errors.append(
                         f"Category=BatteryModule single-block voltage ({blk_v:.1f} V = {int(values['NCellSerie'])}S * {values['VNomCell']:.2f} V) "
-                        "exceeds 160 V for PVsyst 8.1 CLI compatibility; model a <=48S (<=160 V) module and use NBlockSerie or variant NBattSerie"
+                        "exceeds PVsyst 8.1 CLI BatteryModule limit (~85 V/block); factor into NCellSerie x NBlockSerie (<= 80 V/block) or set variant NBattSerie"
                     )
             if "AlphaSOC" in values:
                 technol = (fields.get("BattTechnol") or [""])[0].casefold().removeprefix("bt")

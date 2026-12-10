@@ -2,6 +2,15 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.58.0 — SFI Deduplication, Verified BTR Block Limits, Central-Inverter Splitting & Storage-Aware PR Diagnostics
+
+- **SFI Variable Deduplication (`native/cli.py`)**: Deduplicate `vi*` variable lists (preserving order) inside `build_sfi()` so `weather_manifest_name` simulations never emit duplicate `GlobHor` CSV columns that previously caused `failed/results`.
+- **Verified PVsystCLI 8.1.7 `.BTR` Single-Block Topology (`components/single_diode.py`, `native/builtin_btr.py`, `native/error_diagnosis.py`, `energy/system.py`)**: Enforced empirically verified `2 <= NCellSerie <= 21(NMC)/25(LFP)` (`<= 80 V` nominal / `<= 92 V` max charge per block) when factoring into `NBlockSerie` (e.g., `40S -> 20x2`, `203S -> 7x29`, `200S -> 20x10`), with automatic nearest-composite voltage snapping for voltage-only requests, shared workspace `.BTR` preflight compatibility checks, and SOC window advisory warnings.
+- **Single-MPPT Multi-Inverter Uneven String Splitting (`modeling/_mppt_allocation.py`, `workflows/design_helpers.py`)**: Extended automatic uneven string splitting to central multi-inverter designs (`NbMPPT=1`, `n_inverter >= 2`, e.g., `1852 strings / 16 inverters -> 4x115 + 12x116`) while rejecting zero-quotient (`strings < total_mppt`) allocations.
+- **Voltage-First Explicit BESS Auto `S x P` Sizing (`energy/_bess_auto_sp.py`, `energy/system.py`)**: Prioritized caller-supplied `target_pack_voltage_v` (e.g., `742.4 V -> 29S x 458P`), tightened default-anchor voltage band to `+/-15%`, and added signed `voltage_deviation_pct` + `>15%` deviation warning.
+- **Storage-Aware Time-Shifting PR Diagnostics (`engineering/_storage_pr.py`, `engineering/diagnostics.py`)**: Separated `annual_grid_export_pr` and `array_dc_pr` for active grid-storage shifting runs (`EBatDis > 1 kWh`), eliminating false `critical PR_TOO_LOW` alarms on healthy evening-shift BESS while still catching genuine PV DC underproduction.
+- **Explicit `subarrays` + Temperature-Only `auto_sizing` & Zero-CLI Stale Digest Guard (`api/simulation.py`, `modeling/_ground_design.py`, `workflows/design.py`)**: Exported nested `auto_sizing` with `exclude_unset=True` when `spec.subarrays` is set; checked `expected_design_digest` / `edit.expected_design_digest` purely locally before `_native_preflight` so stale digests block with **0 CLI launches**.
+
 ## v0.57.0 — Half-Hour/Quarter-Hour Timezone Weather, Automatic Uneven MPPT Splitting & String-Aligned Roof Layout
 
 - **Fractional-Timezone Weather Acquisition (`weather/_hourly_clock.py`, `weather/acquisition.py`)**: Full support across `pvgis_tmy`, `open_meteo_era5`, and `nasa_power` for half-hour timezones (`Asia/Kabul` +4.5, `Asia/Kolkata` +5.5, `Asia/Tehran` +3.5, `Asia/Yangon` +6.5, `Australia/Darwin` +9.5, `America/St_Johns` -3.5) via exact 50%/50% energy-preserving overlap rebinning onto native PVsyst `TimeZone=±X.5`, plus lossless `UTC+0.0` clock mode with civil timezone metadata for quarter-hour zones (`Asia/Kathmandu` +5.75) where PVsyst `.SIT` 1-decimal storage would otherwise round by 3 minutes.

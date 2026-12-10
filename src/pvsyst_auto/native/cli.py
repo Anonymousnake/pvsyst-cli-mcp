@@ -132,8 +132,7 @@ def _is_plain_csv_run(args) -> bool:
 def build_sfi(path: str | os.PathLike, variables: list[str] | str,
               comment: str = "Hourly Results", time_step: str = "hour") -> Path:
     """Create an SFI export definition (hour, subhour, day, or month) from verified groups or vi* identifiers."""
-    if isinstance(variables, str):
-        variables = list(VAR_GROUPS[variables])
+    variables = list(dict.fromkeys(VAR_GROUPS[variables] if isinstance(variables, str) else variables))
     if not variables or any(not re.fullmatch(r"vi[A-Za-z0-9_]+", v) for v in variables):
         raise ValueError("Expected a nonempty list of vi* identifiers")
     if not comment.strip() or "\n" in comment or "\r" in comment:

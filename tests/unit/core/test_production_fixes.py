@@ -61,7 +61,7 @@ class ProductionFixesTests(unittest.TestCase):
             manufacturer="KyrgyzLFP", model="HV150", chemistry="LFP",
             nominal_voltage_v=768.0, n_cells_s=240, energy_kwh=150.0,
         )
-        self.assertLessEqual(meta["n_cells_per_block"], 48)
+        self.assertLessEqual(meta["n_cells_per_block"], 25)
         self.assertEqual(meta["n_cells_per_block"] * meta["n_blocks_s"], 240)
         self.assertIn(f"NCellSerie={meta['n_cells_per_block']}", btr_txt)
         self.assertIn(f"NBlockSerie={meta['n_blocks_s']}", btr_txt)
@@ -69,7 +69,7 @@ class ProductionFixesTests(unittest.TestCase):
         listed = self.components.list("BTR", query="Kyrgyz_240S")
         self.assertEqual(listed["total"], 1)
         self.assertAlmostEqual(listed["items"][0]["specs"]["v_nom_v"], 768.0, places=1)
-        with self.assertRaisesRegex(ValueError, "NCellSerie <= 48"):
+        with self.assertRaisesRegex(ValueError, "NCellSerie <= 25"):
             synthesize_btr_from_datasheet(
                 manufacturer="Bad", model="Prime53", chemistry="LFP", n_cells_s=53, energy_kwh=50.0,
             )
@@ -913,7 +913,7 @@ class ProductionFixesTests(unittest.TestCase):
         from pvsyst_auto.api.context import ACTIVE_TOOL_NAMES, build_server_instructions, mcp
         from pvsyst_auto.components.builder import build_sourced_component
         from pvsyst_auto.components.single_diode import synthesize_pan_from_datasheet
-        import asyncio
+        import asyncio, re
 
         # 1. BTR validator catches PVsyst 8.1.7 CLI-breaking constraints before simulation
         btr_ok, _ = synthesize_btr_from_datasheet(
@@ -924,7 +924,7 @@ class ProductionFixesTests(unittest.TestCase):
         self.assertEqual(ok_rep["structural_errors"], [])
         self.assertEqual(ok_rep["known_value_errors"], [])
 
-        bad_240s = btr_ok.replace("NCellSerie=16", "NCellSerie=240")
+        bad_240s = re.sub(r"NCellSerie=\d+", "NCellSerie=240", btr_ok)
         bad_rep = self.components._inspect("BTR", bad_240s.encode("utf-8"))
         self.assertTrue(any("NCellSerie must be <= 48" in e for e in bad_rep["known_value_errors"]))
 
@@ -1121,7 +1121,7 @@ class ProductionFixesTests(unittest.TestCase):
         self.assertIn("module_series_hint", nmc_meta)
         bad_hv = nmc_txt.replace(f"NCellSerie={nmc_meta['n_cells_per_block']}", "NCellSerie=48")
         hv_rep = self.components._inspect("BTR", bad_hv.encode("utf-8"))
-        self.assertTrue(any("exceeds 160 V" in e for e in hv_rep["known_value_errors"]))
+        self.assertTrue(any("exceeds PVsyst 8.1 CLI BatteryModule limit" in e for e in hv_rep["known_value_errors"]))
         created = self.components.create("BTR", "GuiNoteTest.BTR", nmc_txt)
         self.assertTrue(any("restart PVsyst GUI" in n for n in created.get("notes", [])))
 

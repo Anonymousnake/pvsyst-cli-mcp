@@ -145,7 +145,7 @@ def build_explicit_subarrays_plan(
             and _is_int(item.get("n_inv_mppt")) and _is_int(item.get("n_inverter", 1))
             and int(item.get("power_sharing_inverter_id", -1)) < 0
             and int(item["n_inv_mppt"]) == int(item.get("n_inverter", 1)) * mppt_per_inv
-            and mppt_per_inv >= 2
+            and int(item["n_inv_mppt"]) >= 2
             and int(item["n_string_ch"]) % int(item["n_inv_mppt"]) != 0
         ):
             if non_uniform_inputs:

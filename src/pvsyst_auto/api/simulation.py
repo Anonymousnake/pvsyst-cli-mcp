@@ -261,6 +261,12 @@ def pvsyst_simulate_design(
     from pvsyst_auto.workflows._progress_checkpoint import make_progress
     prog = make_progress(ctx)
     spec_dict = spec.model_dump(exclude_none=True)
+    if spec.subarrays is not None and spec.auto_sizing is not None:
+        auto_unset = spec.auto_sizing.model_dump(exclude_unset=True, exclude_none=True)
+        if auto_unset:
+            spec_dict["auto_sizing"] = auto_unset
+        else:
+            spec_dict.pop("auto_sizing", None)
     ws = cli().workspace
     prog.report(0, 3, f"Preflight design {spec_dict.get('new_project', '')} ({spec_dict.get('scope', '')})")
     is_sharded_req = (

@@ -640,23 +640,63 @@ def synthesize_ond_from_datasheet(
     }
 
 
-def _factor_btr_series_cells(total_cells: int, v_cell: float = 3.2) -> tuple[int, int]:
-    """Factor total series cells into (NCellSerie <= min(48, floor(160/v_cell)), NBlockSerie) for PVsystCLI 8.1.7."""
-    max_per_block = min(48, max(2, int(160.0 / max(0.5, float(v_cell)))))
+def _max_btr_cells_per_block(v_cell: float, v_max_charge_cell: float | None = None) -> int:
+    """Return conservative PVsystCLI 8.1.7 Category=BatteryModule single-block cell ceiling.
+
+    Verified empirically on PVsystCLI 8.1.7: NMC 23S (85.1 V) / LFP 25S (80.0 V) pass while
+    NMC 24S (88.8 V) / LFP 30S (96.0 V) fail with 'The selected battery is in error'.
+    Using <= 80.0 V nominal, <= 92.0 V max charge, and <= 25 cells stays safely inside the envelope.
+    """
+    by_nom = int(math.floor((80.0 + 1e-9) / max(0.5, float(v_cell))))
+    by_max = int(math.floor((92.0 + 1e-9) / max(0.5, float(v_max_charge_cell)))) if v_max_charge_cell else 25
+    return min(25, max(2, min(by_nom, by_max)))
+
+
+def _factor_btr_series_cells(
+    total_cells: int, v_cell: float = 3.2, v_max_charge_cell: float | None = None
+) -> tuple[int, int]:
+    """Factor total series cells into (2 <= NCellSerie <= max_per_block, NBlockSerie) for PVsystCLI 8.1.7."""
+    max_per_block = _max_btr_cells_per_block(v_cell, v_max_charge_cell)
     if total_cells <= max_per_block:
         return total_cells, 1
-    for preferred in (16, 15, 24, 20, 12, 32, 48, 18, 14, 10, 8, 30, 40, 25, 36):
-        if preferred <= max_per_block and total_cells % preferred == 0:
-            return preferred, total_cells // preferred
     for d in range(max_per_block, 1, -1):
         if total_cells % d == 0:
             return d, total_cells // d
+    nearby: list[str] = []
+    for delta in range(1, 6):
+        for cand in (total_cells - delta, total_cells + delta):
+            if cand < 2:
+                continue
+            for d in range(max_per_block, 1, -1):
+                if cand % d == 0:
+                    nearby.append(f"{cand}S ({d}x{cand // d})")
+                    break
+            if len(nearby) >= 2:
+                break
+        if len(nearby) >= 2:
+            break
+    hint = f" Nearby factorable counts: {', '.join(nearby)}." if nearby else ""
     raise ValueError(
-        f"PVsyst 8.1.7 Category=BatteryModule limits NCellSerie <= 48 and single-block voltage <= 160 V "
-        f"(<= {max_per_block}S at {v_cell:.2f} V/cell); total series cells ({total_cells}) cannot be "
-        "factored cleanly. Use a composite series count (e.g., 240 = 16x15, 192 = 16x12, 144 = 16x9) "
-        "or model a single <=48S (<=160 V) module and set variant NBattSerie > 1."
+        f"PVsyst 8.1.7 Category=BatteryModule requires 2 <= NCellSerie <= {max_per_block} "
+        f"(<= 80 V nominal/block at {v_cell:.2f} V/cell); total series cells ({total_cells}) has no divisor "
+        f"in [2, {max_per_block}].{hint} Alternatively model a single <= {max_per_block}S module and set variant NBattSerie > 1."
     )
+
+
+def _nearest_factorable_btr_cells(req_vnom: float, v_cell: float, max_per_block: int) -> int | None:
+    """Find nearest cleanly factorable series cell count whose realized voltage stays within +/-2% of req_vnom."""
+    raw_ns = max(1, int(round(req_vnom / v_cell)))
+    if raw_ns <= max_per_block or any(raw_ns % d == 0 for d in range(max_per_block, 1, -1)):
+        return raw_ns
+    lo = max(2, int(math.ceil((req_vnom * 0.98) / v_cell - 1e-9)))
+    hi = min(500, int(math.floor((req_vnom * 1.02) / v_cell + 1e-9)))
+    best: tuple[float, int] | None = None
+    for cand in range(lo, hi + 1):
+        if cand <= max_per_block or any(cand % d == 0 for d in range(max_per_block, 1, -1)):
+            err = abs(cand * v_cell - req_vnom)
+            if best is None or err < best[0]:
+                best = (err, cand)
+    return best[1] if best is not None else None
 
 
 def synthesize_btr_from_datasheet(
@@ -680,12 +720,22 @@ def synthesize_btr_from_datasheet(
     chem = _LI_CHEM_DEFAULTS[chem_key]
     v_cell = chem["v_nom_cell"]
     n_cells_p = _int_range(n_cells_p, "NCellParall", 1, 200)
+    req_vnom_for_snap: float | None = None
     if n_cells_s is not None:
         eff_ns = _int_range(n_cells_s, "NCellSerie", 1, 500)
         eff_vnom = round(eff_ns * v_cell, 2) if nominal_voltage_v is None else _pos_finite(nominal_voltage_v, "VNom")
     elif nominal_voltage_v is not None:
-        eff_vnom = _pos_finite(nominal_voltage_v, "VNom")
-        eff_ns = max(1, int(round(eff_vnom / v_cell)))
+        req_vnom = _pos_finite(nominal_voltage_v, "VNom")
+        raw_ns = max(1, int(round(req_vnom / v_cell)))
+        max_pb = _max_btr_cells_per_block(v_cell, chem["v_max_charge_cell"])
+        snapped = _nearest_factorable_btr_cells(req_vnom, v_cell, max_pb)
+        if snapped is not None and snapped != raw_ns:
+            req_vnom_for_snap = req_vnom
+            eff_ns = snapped
+            eff_vnom = round(eff_ns * v_cell, 2)
+        else:
+            eff_ns = raw_ns
+            eff_vnom = req_vnom
     else:
         eff_ns = 16 if chem_key == "LFP" else 14
         eff_vnom = round(eff_ns * v_cell, 2)
@@ -703,7 +753,7 @@ def synthesize_btr_from_datasheet(
             f"Per-cell nominal voltage VNom/NCellSerie ({v_cell_eff:.3f} V) must lie strictly within "
             f"({chem['v_min_discharge_cell']:.2f}, {chem['v_max_charge_cell']:.2f}) V for {chem_key}"
         )
-    n_cell_s, n_block_s = _factor_btr_series_cells(eff_ns, v_cell_eff)
+    n_cell_s, n_block_s = _factor_btr_series_cells(eff_ns, v_cell_eff, chem["v_max_charge_cell"])
     eff_energy_kwh = round((cap_ah * eff_vnom) / 1000.0, 3)
 
     per_string_i10 = (cap_ah / n_cells_p) / 10.0
@@ -800,5 +850,11 @@ def synthesize_btr_from_datasheet(
         meta_out["module_series_hint"] = (
             f"Pack {eff_ns}S ({round(eff_vnom, 1)} V) factored into NCellSerie={n_cell_s} x NBlockSerie={n_block_s}; "
             f"alternatively model a single {n_cell_s}S ({round(n_cell_s * v_cell_eff, 1)} V) module and set variant NBattSerie={n_block_s}."
+        )
+    if req_vnom_for_snap is not None:
+        meta_out["requested_nominal_voltage_v"] = round(req_vnom_for_snap, 2)
+        meta_out["voltage_snap_note"] = (
+            f"Requested {req_vnom_for_snap:.1f} V snapped to nearest PVsyst-factorable topology "
+            f"{eff_ns}S ({n_cell_s}x{n_block_s}, {eff_vnom:.1f} V at {v_cell:.2f} V/cell)."
         )
     return "\r\n".join(lines) + "\r\n", meta_out

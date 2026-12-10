@@ -29,10 +29,10 @@ def allocate_uneven_mppt_subarrays(
     heavier ``q + 1`` strings/MPPT load before emitting.
     """
     total_mppt = n_inverter * mppt_per_inverter
-    if mppt_per_inverter < 2:
+    if n_inverter < 1 or mppt_per_inverter < 1 or total_mppt < 2:
         raise ValueError(
             f"n_string_ch ({n_string_ch}) is not divisible by n_inv_mppt ({total_mppt}) "
-            f"and inverter has only {mppt_per_inverter} MPPT (cannot split unevenly across MPPTs)"
+            f"and only {total_mppt} total MPPT/inverter channel is configured (cannot split unevenly)"
         )
     q = n_string_ch // total_mppt
     r = n_string_ch % total_mppt
@@ -133,9 +133,14 @@ def allocate_uneven_mppt_subarrays(
         })
         parts_desc.append(f"1 shared inv ({rem_mppts} MPPT @ {s_high} str + {low_mppts} MPPT @ {s_low} str)")
 
+    suffix = (
+        " (assumes uniform per-MPPT input capacity; specify explicit power-sharing subarrays if hardware MPPT input counts are asymmetric)"
+        if mppt_per_inverter >= 2
+        else ""
+    )
     note = (
         f"Auto-split {n_string_ch} strings across {n_inverter} physical inverter(s) ({total_mppt} MPPTs): "
         + " + ".join(parts_desc)
-        + " (assumes uniform per-MPPT input capacity; specify explicit power-sharing subarrays if hardware MPPT input counts are asymmetric)"
+        + suffix
     )
     return out, note

@@ -536,65 +536,64 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
     if issues:
         result["issues"] = issues
         return _stop(result, "outputs")
-    native, error = _native_preflight(cli, mode, prepare_only=prepare_only, allow_window_creation=allow_window_creation)
-    if isinstance(native, dict):
-        result["preview"]["native"] = native
-        if native.get("profile_warning"):
-            result["warnings"].append(native["profile_warning"])
-    if error is not None:
-        _issue(result, "native_preflight", error)
-        return _stop(result, "native_preflight")
-    result["warnings"].append("Native capability and licence were checked read-only before any weather request; the measured design itself stays a declared-envelope plan")
     def discover(flat_capacity, project="", member=""):
         return discover_design_inputs(store, pan_name=module.get("file_name") or "", ond_name=inverter.get("file_name") or "",
             module_manufacturer=module.get("manufacturer") or "", module_model=module.get("model") or "",
             inverter_manufacturer=inverter.get("manufacturer") or "", inverter_model=inverter.get("model") or "",
             template_project=spec.get("template_project") or project, variant=spec.get("variant") or member,
             capacity=flat_capacity, tilt=tilt if tilt is not None else 20.0)
-    basic, stopped = _phase(result, "discovery", lambda: discover(None))
-    if stopped is not None: return stopped
-    result["preview"]["discovery"] = basic if verbose else _compact_discovery(basic)
-    resolved = basic.get("resolved_components") or {}
-    seed_project = f"{stem}_template.PRJ"
+    pre_res = None
     if is_utility:
+        from pvsyst_auto.modeling._ground_design import preflight_digest_guard
+        dg_blk, pre_res = preflight_digest_guard(store, spec=spec, discover_fn=discover, result=result, preview_scene_out=preview_scene_out, verbose=verbose, compact_fn=_compact_discovery)
+        if dg_blk: return _stop(result, "design_envelope")
+    native, error = _native_preflight(cli, mode, prepare_only=prepare_only, allow_window_creation=allow_window_creation)
+    if isinstance(native, dict):
+        result["preview"]["native"] = native
+        if native.get("profile_warning"): result["warnings"].append(native["profile_warning"])
+    if error is not None: _issue(result, "native_preflight", error); return _stop(result, "native_preflight")
+    result["warnings"].append("Native capability and licence were checked read-only before any weather request; the measured design itself stays a declared-envelope plan")
+    if pre_res is not None:
+        basic, components, spec, utility_plan, auto_sizing_review = pre_res["basic"], pre_res["components"], pre_res["spec"], pre_res["utility_plan"], pre_res["auto_sizing_review"]
         fallback = False
-        if basic.get("selected") and {"PAN", "OND"} <= set(basic["selected"]):
-            components = {"PAN": basic["selected"]["PAN"], "OND": basic["selected"]["OND"]}
-            result["selected"] = components
-        elif {"PAN", "OND"} <= set(resolved):
-            components = {"PAN": resolved["PAN"], "OND": resolved["OND"]}
-            result["selected"] = components
-        else:
-            _inherit(result, basic, "discovery")
-            return _stop(result, "discovery")
     else:
-        fallback = basic.get("status") != "ready" and {"PAN", "OND"} <= set(resolved) and not (spec.get("template_project") or spec.get("variant"))
-        if fallback:
-            for item in basic.get("issues") or []:
-                message = item.get("message") if isinstance(item, dict) else item
-                result["warnings"].append("Rejected template candidate (no seed decision is taken from it): " + str(message))
-            result["warnings"].extend(str(item) for item in basic.get("warnings") or [])
-            result["warnings"].append(f"No eligible workspace template was found; the flow falls back to the installed standard template derived as {seed_project}/{SEED_VARIANT} with the accepted capacity")
+        basic, stopped = _phase(result, "discovery", lambda: discover(None))
+        if stopped is not None: return stopped
+        result["preview"]["discovery"] = basic if verbose else _compact_discovery(basic)
+        resolved = basic.get("resolved_components") or {}
+        if is_utility:
+            fallback = False
+            if basic.get("selected") and {"PAN", "OND"} <= set(basic["selected"]): components = {"PAN": basic["selected"]["PAN"], "OND": basic["selected"]["OND"]}; result["selected"] = components
+            elif {"PAN", "OND"} <= set(resolved): components = {"PAN": resolved["PAN"], "OND": resolved["OND"]}; result["selected"] = components
+            else: _inherit(result, basic, "discovery"); return _stop(result, "discovery")
         else:
-            _inherit(result, basic, "discovery")
-            if basic.get("status") != "ready" or not basic.get("selected"): return _stop(result, "discovery")
-        components = basic.get("selected") or resolved
-        result["selected"] = basic.get("selected")
+            fallback = basic.get("status") != "ready" and {"PAN", "OND"} <= set(resolved) and not (spec.get("template_project") or spec.get("variant"))
+            if fallback:
+                for item in basic.get("issues") or []: result["warnings"].append("Rejected template candidate (no seed decision is taken from it): " + str(item.get("message") if isinstance(item, dict) else item))
+                result["warnings"].extend(str(item) for item in basic.get("warnings") or [])
+                result["warnings"].append(f"No eligible workspace template was found; the flow falls back to the installed standard template derived as {stem}_template.PRJ/{SEED_VARIANT} with the accepted capacity")
+            else:
+                _inherit(result, basic, "discovery")
+                if basic.get("status") != "ready" or not basic.get("selected"): return _stop(result, "discovery")
+            components = basic.get("selected") or resolved
+            result["selected"] = basic.get("selected")
+        utility_plan = None
+    seed_project = f"{stem}_template.PRJ"
     label, label_issue = _identity(components)
     if label_issue is not None:
         _issue(result, "module.inverter", label_issue)
         return _stop(result, "discovery")
-    sizing_mode, auto_sizing_review = spec.get("sizing_mode", "strict"), False
-    explicit_subarrays = spec.get("subarrays")
-    utility_plan = None
-    if is_utility:
-        from pvsyst_auto.modeling.resolve import apply_ground_resolution
-        res_out, stopped = _phase(result, "design_envelope", lambda: apply_ground_resolution(
-            store, spec=spec, components=components, result=result, preview_scene_out=preview_scene_out))
-        if stopped is not None: return stopped
-        spec, utility_plan, auto_sizing_review, res_blocked = res_out
-        if res_blocked: return _stop(result, "design_envelope")
-        if spec.get("target_dc_kw") is not None: target = float(spec["target_dc_kw"])
+    sizing_mode, explicit_subarrays = spec.get("sizing_mode", "strict"), spec.get("subarrays")
+    if pre_res is None:
+        auto_sizing_review = False
+        if is_utility:
+            from pvsyst_auto.modeling.resolve import apply_ground_resolution
+            res_out, stopped = _phase(result, "design_envelope", lambda: apply_ground_resolution(
+                store, spec=spec, components=components, result=result, preview_scene_out=preview_scene_out))
+            if stopped is not None: return stopped
+            spec, utility_plan, auto_sizing_review, res_blocked = res_out
+            if res_blocked: return _stop(result, "design_envelope")
+    if spec.get("target_dc_kw") is not None: target = float(spec["target_dc_kw"])
     if utility_plan is not None:
         flat_capacity = None
     elif explicit_subarrays is not None:

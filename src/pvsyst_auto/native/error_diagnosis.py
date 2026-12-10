@@ -14,8 +14,10 @@ _RULES: tuple[tuple[str, str, re.Pattern[str], str, str], ...] = (
             re.IGNORECASE,
         ),
         "PVsystCLI rejected the configured .BTR hardware or battery bank power/voltage envelope "
-        "(common causes: Category=BatteryModule with NCellSerie > 48 or > 160 V/module, or AC power exceeding bank current limits).",
-        "Model a <=48S (<=160 V) single module and set variant NBattSerie > 1, or pass battery.target_usable_kwh for power-compliant auto SxP sizing.",
+        "(common causes: Category=BatteryModule with single-block voltage > 85 V [> ~21S NMC / 25S LFP], "
+        "NCellSerie=1 with NBlockSerie > 1, or AC power exceeding bank current limits).",
+        "Rebuild the .BTR with 2 <= NCellSerie <= 21(NMC)/25(LFP) (<= 80 V/block) factored into NBlockSerie, "
+        "or model a smaller module and set variant NBattSerie > 1 (or pass battery.target_usable_kwh).",
     ),
     (
         "SHADING_AREA_SMALLER_THAN_PV",

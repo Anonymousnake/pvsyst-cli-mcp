@@ -795,13 +795,9 @@ def create_grid_storage_system(store, *, project, source_variant, new_variant, b
                 if effective_btr_text is None:
                     effective_btr_text = btr_text
             battery_artifact = f"builtin:{battery['file_name']}"
-        from pvsyst_auto.native.builtin_btr import (
-            check_battery_power_limits,
-            compute_battery_bank_summary,
-            lookup_builtin_btr,
-            parse_btr_electrical,
-        )
+        from pvsyst_auto.native.builtin_btr import assess_btr_compatibility, check_battery_power_limits, compute_battery_bank_summary, lookup_builtin_btr, parse_btr_electrical
         btr_info = parse_btr_electrical(effective_btr_text) if effective_btr_text is not None else lookup_builtin_btr(battery["file_name"])
+        btr_compat_warnings = assess_btr_compatibility(btr_info, battery_name=battery["file_name"], soc_min=state.get("soc_min"), soc_max=state.get("soc_max"))
         auto_sp_summary = None
         if battery.get("series_count") is None:
             from pvsyst_auto.energy._bess_auto_sp import resolve_bess_pack_counts
@@ -879,6 +875,9 @@ def create_grid_storage_system(store, *, project, source_variant, new_variant, b
                        configuration=configured, battery_temperature_monthly_c=temps, cycle_sow=cycle, static_sow=static)
             if auto_sp_summary is not None:
                 res["battery_auto_sizing"] = auto_sp_summary
+                if auto_sp_summary.get("voltage_warning"):
+                    res["warnings"].append(auto_sp_summary["voltage_warning"])
+            res["warnings"].extend(btr_compat_warnings)
             if encoding is not None:
                 res.update(load_encoding=encoding, year=load_record["year"], utc_offset_hours=load_record["utc_offset_hours"])
             if batt_lib == "builtin":

@@ -158,7 +158,9 @@ class SimulationTests(unittest.TestCase):
             argument = lambda flag: next(v[len(flag) + 2:] for v in args if v.startswith("-" + flag + ":"))
             self.assertIn("-sd:2020.01.01", args)
             self.assertIn("-ed:2020.12.31", args)
-            self.assertIn("viGlobHor,viDiffHor,viT_Amb", Path(argument("isf")).read_text())
+            sfi_text = Path(argument("isf")).read_text()
+            self.assertEqual(sfi_text.count("viGlobHor"), 1)
+            self.assertIn("viDiffHor,viT_Amb", sfi_text)
             met = Path(argument("imf"))
             self.weather_results(Path(argument("ocf")), met.parent / (met.stem + "_import.csv"),
                                  project=Path(argument("p")).name, site=Path(argument("s")).name, met=met.name, variant="VC0", delta=delta)

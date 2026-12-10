@@ -139,7 +139,7 @@ def _variant_context(store, project: str | None, variant: str | None) -> tuple[d
                     load_flag_enabled = bool(int(raw_flags[1:], 16) & _LOAD_FLAG_BIT)
             except (ValueError, KeyError):
                 pass
-            load_ctx = {"has_pvload": has_pvload, "root_flags": raw_flags, "load_flag_enabled": load_flag_enabled}
+            load_ctx = {"has_pvload": has_pvload, "root_flags": raw_flags, "load_flag_enabled": load_flag_enabled, "vc_lines": lines}
         except OSError:
             load_ctx = None
     return vc_info, load_ctx
@@ -487,6 +487,8 @@ def diagnose_simulation_csv(
     high_curtailment = curt_share_pct is not None and curt_share_pct > 10.0
     effective_pr_uncurtailed: float | None = None
 
+    from pvsyst_auto.engineering._storage_pr import emit_storage_pr_finding, evaluate_storage_pr_context
+    storage_pr_ctx = evaluate_storage_pr_context(has_grid_storage=has_grid_storage, vc_lines=(load_ctx or {}).get("vc_lines"), store=store, egrid_kwh=egrid_kwh, earray_kwh=earray_kwh, ebat_ch_kwh=_to_kwh(sums["EBatCh"], units.get("EBatCh", ""), step_hours) if "EBatCh" in idx else None, ebat_dis_kwh=_to_kwh(sums["EBatDis"], units.get("EBatDis", ""), step_hours) if "EBatDis" in idx else None, globinc_kwh_m2=globinc_kwh_m2)
     weighted_pr = (weighted_pr_num / weighted_pr_den) if weighted_pr_den > 0 else None
     if weighted_pr is not None:
         record_coverage("PR_TOO_LOW", True, ["PR", "GlobInc"])
@@ -495,7 +497,9 @@ def diagnose_simulation_csv(
         pr_max = cfg["bifacial_pr_max"] if is_bifacial else cfg["pr_max"]
         if weighted_pr < pr_min:
             ctx = f" (NModSerie={sub0.get('NModSerie')}, NStringCh={sub0.get('NStringCh')})" if sub0 else ""
-            if high_curtailment and delivered_kwh is not None and delivered_kwh > 0.0 and curt_abs_kwh > 0.0:
+            if storage_pr_ctx is not None:
+                emit_storage_pr_finding(add, storage_pr_ctx, weighted_pr=weighted_pr, pr_min=pr_min, ctx=ctx, curt_share_pct=curt_share_pct, pre_curt_col=pre_curt_col)
+            elif high_curtailment and delivered_kwh is not None and delivered_kwh > 0.0 and curt_abs_kwh > 0.0:
                 effective_pr_uncurtailed = weighted_pr * (delivered_kwh + curt_abs_kwh) / delivered_kwh
                 ze_prefix = "zero-export mode (allow_grid_export=false) and " if is_zero_export else ""
                 if effective_pr_uncurtailed >= pr_min:
@@ -523,6 +527,11 @@ def diagnose_simulation_csv(
                 "Check module nameplate PNom, bifacial setting, or unexpected storage discharge/weather mismatch.",
                 ["Verify PAN PNom and array module count match nominal DC power.",
                  "Confirm whether bifaciality or temperature-corrected PR (PRCorrTemp) is enabled."])
+    elif storage_pr_ctx is not None and storage_pr_ctx.get("array_dc_pr") is not None:
+        pr_min = cfg["bifacial_pr_min"] if is_bifacial else cfg["pr_min"]
+        record_coverage("PR_TOO_LOW", True, ["EArray", "GlobInc"]); record_coverage("PR_TOO_HIGH", False, ["PR"], reason="missing_column")
+        if storage_pr_ctx["array_dc_pr"] < pr_min:
+            emit_storage_pr_finding(add, storage_pr_ctx, weighted_pr=None, pr_min=pr_min, ctx=(f" (NModSerie={sub0.get('NModSerie')}, NStringCh={sub0.get('NStringCh')})" if sub0 else ""), curt_share_pct=curt_share_pct, pre_curt_col=pre_curt_col)
     else:
         missing_pr = [c for c in ("PR", "GlobInc") if c not in idx]
         pr_ok = _PR_SCALE.get(units.get("PR", "")) is not None
@@ -810,6 +819,7 @@ def diagnose_simulation_csv(
         "max_severity": max_sev, "finding_count": len(findings), "counts_by_severity": counts_by_sev,
         "needs_review": needs_review, "rows": rows, "step_minutes": eff_step_min, "is_bifacial": is_bifacial,
         "weighted_pr": round(weighted_pr, 4) if weighted_pr is not None else None,
+        **({"storage_pr_metrics": storage_pr_ctx} if storage_pr_ctx is not None else {}),
         "analyzed_columns": list(headers[1:]), "variant_attribution_used": vc_info is not None,
         "grid_limit_context": grid_limit_context,
         "evaluated_rule_count": sum(1 for item in coverage if item["evaluated"]),

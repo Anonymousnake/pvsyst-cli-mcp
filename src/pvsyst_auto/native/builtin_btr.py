@@ -122,26 +122,35 @@ def parse_btr_electrical(text: str | bytes) -> dict[str, Any]:
         else None
     )
     out: dict[str, Any] = {}
+    if fields.get("Category"):
+        out["category"] = fields["Category"]
     if fields.get("BattTechnol"):
         out["batt_technol"] = fields["BattTechnol"]
     if cap is not None:
         out["cap_nom_ah"] = cap
     if v_cell is not None:
         out["v_nom_cell"] = v_cell
+    v_max_ch_cell = _parse_float(fields.get("VMax_Charge"))
+    if v_max_ch_cell is not None:
+        out["v_max_charge_cell"] = v_max_ch_cell
     if n_cs_i is not None:
         out["n_cell_serie"] = n_cs_i
         out["n_block_serie"] = n_bs_i
         out["n_cells_s_total"] = n_cs_i * n_bs_i
     out["n_cell_parall"] = n_cp_i
     out["n_block_parall"] = n_bp_i
+    soc_ld = _parse_float(fields.get("SOCLD"))
+    soc_lg = _parse_float(fields.get("SOCLG"))
+    if soc_ld is not None:
+        out["soc_ld"] = soc_ld
+    if soc_lg is not None:
+        out["soc_lg"] = soc_lg
     if v_nom is not None:
         out["v_nom_v"] = v_nom
         out["module_voltage_v"] = v_nom
     if energy_kwh is not None:
         out["energy_kwh"] = energy_kwh
         out["nominal_energy_kwh"] = energy_kwh
-        soc_ld = _parse_float(fields.get("SOCLD"))
-        soc_lg = _parse_float(fields.get("SOCLG"))
         if soc_ld is not None and soc_lg is not None and 0.0 <= soc_ld < soc_lg <= 1.0:
             dod = soc_lg - soc_ld
         else:
@@ -266,3 +275,45 @@ def compute_battery_bank_summary(
     if soc_win is not None:
         out["soc_window"] = soc_win
     return out
+
+
+def assess_btr_compatibility(
+    btr_info: dict[str, Any] | None,
+    *,
+    battery_name: str,
+    soc_min: float | None = None,
+    soc_max: float | None = None,
+) -> list[str]:
+    """Validate .BTR single-block topology against PVsystCLI 8.1.7 limits and return advisory warnings."""
+    if not isinstance(btr_info, dict):
+        return []
+    warnings: list[str] = []
+    cat = str(btr_info.get("category") or "")
+    n_cs = btr_info.get("n_cell_serie")
+    n_bs = btr_info.get("n_block_serie") or 1
+    v_cell = btr_info.get("v_nom_cell")
+    if cat == "BatteryModule" and n_cs is not None and v_cell is not None:
+        v_block = round(float(n_cs) * float(v_cell), 2)
+        v_max_ch = btr_info.get("v_max_charge_cell")
+        v_block_max = round(float(n_cs) * float(v_max_ch), 2) if v_max_ch is not None else None
+        if int(n_cs) == 1 and int(n_bs) > 1:
+            raise ValueError(
+                f"{battery_name} uses NCellSerie=1 x NBlockSerie={n_bs}, which PVsystCLI 8.1.7 rejects "
+                "('The selected battery is in error'); rebuild with 2 <= NCellSerie <= 21(NMC)/25(LFP) per block."
+            )
+        if v_block > 80.0 + 1e-6 or (v_block_max is not None and v_block_max > 92.0 + 1e-6) or int(n_cs) > 25:
+            max_txt = f", max charge {v_block_max:.1f} V" if v_block_max is not None else ""
+            warnings.append(
+                f"{battery_name} single-block voltage is {v_block:.1f} V (NCellSerie={n_cs}{max_txt}), outside the "
+                "verified conservative PVsystCLI 8.1.7 BatteryModule envelope (<= 80 V nom / <= 92 V max / <= 25S); "
+                "rebuild with smaller NCellSerie x NBlockSerie if PVsystCLI reports 'The selected battery is in error'."
+            )
+    soc_ld = btr_info.get("soc_ld")
+    soc_lg = btr_info.get("soc_lg")
+    if soc_min is not None and soc_max is not None and soc_ld is not None and soc_lg is not None:
+        if float(soc_min) < float(soc_ld) - 1e-6 or float(soc_max) > float(soc_lg) + 1e-6:
+            warnings.append(
+                f"Variant SOC window [{float(soc_min):.2f}, {float(soc_max):.2f}] extends outside {battery_name} "
+                f"declared SOCLD..SOCLG [{float(soc_ld):.2f}, {float(soc_lg):.2f}]; verify manufacturer depth-of-discharge limits."
+            )
+    return warnings
