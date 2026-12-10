@@ -650,6 +650,41 @@ def apply_ground_resolution(
     result["design_digest"] = solved_design.design_digest
     result["design_summary"] = solved_design.summary_dict()
     result["backend_plan"] = backend_plan.to_dict()
+    from pvsyst_auto.modeling.projectors import evaluate_projections
+    from pvsyst_auto.modeling.scene import build_scene_from_ground, scene_summary
+
+    tracker_cfg = (spec.get("ground_layout") or {}).get("tracker")
+    site_lat, site_lon = None, None
+    for src_key in ("weather", "location"):
+        cfg = spec.get(src_key)
+        if not isinstance(cfg, dict):
+            continue
+        raw_lat, raw_lon = cfg.get("latitude"), cfg.get("longitude")
+        if (
+            isinstance(raw_lat, (int, float)) and not isinstance(raw_lat, bool)
+            and isinstance(raw_lon, (int, float)) and not isinstance(raw_lon, bool)
+            and math.isfinite(float(raw_lat)) and math.isfinite(float(raw_lon))
+            and -90.0 <= float(raw_lat) <= 90.0 and -180.0 <= float(raw_lon) <= 180.0
+        ):
+            site_lat, site_lon = float(raw_lat), float(raw_lon)
+            break
+    ground_scene = build_scene_from_ground(
+        latitude_deg=site_lat,
+        longitude_deg=site_lon,
+        orientations=[
+            {
+                "orientation_id": o.orientation_id,
+                "tilt_deg": o.tilt_deg,
+                "azimuth_deg": o.azimuth_deg,
+                "modules_assigned": o.wired_modules,
+            }
+            for o in solved_design.orientations
+        ],
+        source_kind="ground_pvc" if solved_design.intent.source == "pvc" else "ground_regular",
+        tracker_spec=tracker_cfg if isinstance(tracker_cfg, dict) else None,
+    )
+    result["scene_summary"] = scene_summary(ground_scene)
+    result["projection_reports"] = evaluate_projections(ground_scene, shading_mode="linear", wiring_mode="existing")
     if preview_scene_out is not None and solved_design.preview_scene:
         preview_scene_out.update(solved_design.preview_scene)
 

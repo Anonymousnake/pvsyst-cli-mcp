@@ -221,6 +221,7 @@ class HouseTaskRequest(_StrictModel):
     report_pages: list[StrictStr] | None = None
     report_pdf: StrictBool | None = None
     shading_mode: Literal["linear", "module_layout"] | None = None
+    wiring_mode: Literal["existing", "shade_aware_native"] | None = None
     scene_import_method: Literal["native"] | None = None
     allow_window_creation: StrictBool | None = None
 

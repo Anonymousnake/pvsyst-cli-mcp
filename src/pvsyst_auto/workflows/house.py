@@ -14,6 +14,11 @@ from pvsyst_auto.results import annual_summary, fingerprint, verify_native_csv_c
 from pvsyst_auto.scene.author import create_house_pv_scene, house_profile, obstacle_profiles, table_profiles, check_tables
 from pvsyst_auto.scene.reader import read_house_pv_scene
 from pvsyst_auto.native.headless import _source_snapshot, _source_snapshot_bytes, _verify_new
+from pvsyst_auto.modeling.diagnostics import BACKEND_UNSUPPORTED, ModelingDiagnostic
+from pvsyst_auto.modeling.projectors import evaluate_projections
+from pvsyst_auto.modeling.scene import build_scene_from_house, scene_summary
+from pvsyst_auto.modeling.wiring import build_advisory_wiring, solve_shade_aware_string_layout
+from pvsyst_auto.scene.mapping import source_string_ranges
 from pvsyst_auto.project.paths import assert_no_pending_synthetic_bootstrap, project_name, safe_filename, variant_id, workspace_file, write_json as _save
 from pvsyst_auto.project.synthesize import synthesize_house_source
 from pvsyst_auto.weather.preparation import inspect_met_calendar
@@ -23,11 +28,27 @@ from pvsyst_auto.workflows.house_auto import hydrate_house_auto_layout
 PHASES = ("initialized", "project_created", "scene_created", "prepared", "native_saved", "simulated", "completed")
 
 
+class _WiringBlockedError(ValueError):
+    """Structured refusal when shade_aware_native cannot be applied without degrading."""
+
+    def __init__(self, message, *, diagnostics, advisory_wiring, scene_info, projections):
+        super().__init__(message)
+        self.diagnostics = diagnostics
+        self.advisory_wiring = advisory_wiring
+        self.scene_summary = scene_info
+        self.projection_reports = projections
+
+
 def _normalize_house_request(req):
-    """Strip legacy default scene_import_method='native' / None so v0.7.0 and current requests compare equal."""
-    if isinstance(req, dict) and "scene_import_method" in req and req.get("scene_import_method") in ("native", None):
-        return {k: v for k, v in req.items() if k != "scene_import_method"}
-    return req
+    """Strip legacy default scene_import_method='native' and wiring_mode='existing' so checkpoints compare equal."""
+    if not isinstance(req, dict):
+        return req
+    out = req
+    if "scene_import_method" in out and out.get("scene_import_method") in ("native", None):
+        out = {k: v for k, v in out.items() if k != "scene_import_method"}
+    if "wiring_mode" in out and out.get("wiring_mode") in ("existing", None):
+        out = {k: v for k, v in out.items() if k != "wiring_mode"}
+    return out
 
 
 def _public(record):
@@ -201,12 +222,86 @@ def _prepare(store, components, request, *, resume=False):
     mode = request.get("shading_mode", "linear")
     if mode not in ("linear", "module_layout"):
         raise ValueError("shading_mode must be linear or module_layout")
+    wiring_mode = request.get("wiring_mode") or "existing"
+    if wiring_mode not in ("existing", "shade_aware_native"):
+        raise ValueError("wiring_mode must be existing or shade_aware_native")
     binding = request.get("string_layout")
-    if binding is not None and mode != "module_layout":
+    unified_scene = build_scene_from_house(pocket, tables, obstacles, snap["source"], snap["modules"])
+    scene_info = scene_summary(unified_scene)
+    effective_binding = binding
+    wiring_summary = None
+    wiring_fidelity = (
+        "explicit_module_layout"
+        if binding is not None
+        else ("implicit_module_layout" if mode == "module_layout" else "linear_shading")
+    )
+    if wiring_mode == "shade_aware_native":
+        def _refuse_wiring(reason: str, suggestion: str) -> None:
+            full_msg = f"{reason} {suggestion}".strip()
+            diag = ModelingDiagnostic(BACKEND_UNSUPPORTED, "wiring_mode", full_msg).to_dict()
+            advisory = build_advisory_wiring(unified_scene, reason=reason)
+            projs = evaluate_projections(
+                unified_scene, shading_mode=mode, wiring_mode=wiring_mode, has_string_layout=False
+            )
+            raise _WiringBlockedError(
+                full_msg,
+                diagnostics=[diag],
+                advisory_wiring=advisory,
+                scene_info=scene_info,
+                projections=projs,
+            )
+
+        if binding is not None:
+            _refuse_wiring(
+                "wiring_mode='shade_aware_native' cannot be combined with an explicit string_layout.",
+                "Omit string_layout to let the solver generate shade-aware wiring, or set wiring_mode='existing'.",
+            )
+        if mode != "module_layout":
+            _refuse_wiring(
+                "wiring_mode='shade_aware_native' requires shading_mode='module_layout'; "
+                "refusing to silently degrade to linear shading.",
+                "Set shading_mode='module_layout' to write exact per-cell wiring into PVsyst pvModuleLayout, "
+                "or review advisory_wiring for manual planning.",
+            )
+        try:
+            str_ranges = source_string_ranges(objects(source_bytes.decode("utf-8-sig")))
+            effective_binding, wiring_summary = solve_shade_aware_string_layout(unified_scene, str_ranges)
+            wiring_fidelity = "exact_module_layout"
+        except ValueError as exc:
+            _refuse_wiring(
+                f"Shade-aware native wiring is not supported for this rooftop layout: {exc}",
+                "Ensure each PV table holds an exact multiple of NModSerie modules on fixed planes, "
+                "or review advisory_wiring for manual string layout.",
+            )
+    elif binding is not None and mode != "module_layout":
         raise ValueError("An explicit string_layout requires shading_mode='module_layout'")
     from pvsyst_auto.native.headless import _support_gate
-    _support_gate(snap["source"], tables, source_bytes.decode("utf-8-sig"), mode,
-                  string_layout=binding, check_spacing=not resume)
+    try:
+        _support_gate(snap["source"], tables, source_bytes.decode("utf-8-sig"), mode,
+                      string_layout=effective_binding, check_spacing=not resume)
+    except ValueError as exc:
+        if wiring_mode == "shade_aware_native":
+            full_msg = (
+                f"Native PVsyst Module Layout gate rejected this layout: {exc}. "
+                "Adjust table/subarray configuration to satisfy PVsyst pvModuleLayout rules, or review advisory_wiring."
+            )
+            diag = ModelingDiagnostic(BACKEND_UNSUPPORTED, "wiring_mode", full_msg).to_dict()
+            raise _WiringBlockedError(
+                full_msg,
+                diagnostics=[diag],
+                advisory_wiring=build_advisory_wiring(unified_scene, reason=str(exc)),
+                scene_info=scene_info,
+                projections=evaluate_projections(
+                    unified_scene, shading_mode=mode, wiring_mode=wiring_mode, has_string_layout=False
+                ),
+            ) from exc
+        raise
+    projections = evaluate_projections(
+        unified_scene,
+        shading_mode=mode,
+        wiring_mode=wiring_mode,
+        has_string_layout=(effective_binding is not None),
+    )
     site_blocks = objects(store._read(paths["site"]).decode("utf-8-sig"))
     if len(site_blocks) != 1 or site_blocks[0].object_type != "pvSite" or any(
             float(site_blocks[0].one(field)[1]) != snap["source"]["site"][field.lower()]
@@ -236,6 +331,10 @@ def _prepare(store, components, request, *, resume=False):
     plan = {"site": source_site, "met": source_met, "scene_name": scene_name,
             "synthesized": zero_template,
             "nominal_dc_kw": nominal, "shading_mode": mode,
+            "wiring_mode": wiring_mode, "wiring_fidelity": wiring_fidelity,
+            **({"wiring_summary": wiring_summary} if wiring_summary is not None else {}),
+            "scene_summary": scene_info, "projection_reports": projections,
+            "_effective_string_layout": effective_binding,
             "house_parts": len(pocket["meshes"]), "pv_tables": len(tables),
             "obstacles": obstacles,
             "obstacle_count": len(obstacles),
@@ -287,8 +386,11 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                     "Legacy Win32 GUI scene import ('gui') was removed in v0.6.0; "
                     "use scene_import_method='native' or omit it"
                 )
+            explicit_string_layout = isinstance(request, dict) and request.get("string_layout") is not None
             request = _normalize_house_request(request)
             request, auto_layout_summary = hydrate_house_auto_layout(store, components, request)
+            if auto_layout_summary is not None and request.get("wiring_mode") == "shade_aware_native" and not explicit_string_layout:
+                request.pop("string_layout", None)
             if not resume and request.get("allow_window_creation") is False:
                 raise ValueError("House shading recomputation requires allow_window_creation=true or unset")
             # Any value except an explicit False keeps the original CSV+PDF contract
@@ -296,6 +398,7 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
             require_pdf = request.get("report_pdf") is not False
             guard_keys = {"csv", "pdf"} if require_pdf else {"csv"}
             paths, plan = _prepare(store, components, request, resume=resume)
+            effective_string_layout = plan.pop("_effective_string_layout", None)
             synth_payload = plan.pop("_synthesized_files", None)
             zero_template = synth_payload is not None
             sources = {key: path for key, path in paths.items() if key in ("source_project", "source_variant", "site", "met", "pan", "ond")}
@@ -336,7 +439,7 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                     variant=("VC0" if zero_template else request["source_variant"]),
                     output_name=plan["scene_name"], house=request["house"],
                     layout=request["layout"], module_geometry=request.get("module_geometry"), dry_run=True,
-                    string_layout=request.get("string_layout"), obstacles=request.get("obstacles"),
+                    string_layout=effective_string_layout, obstacles=request.get("obstacles"),
                     source_variant_bytes=(synth_payload["vc0_text"].encode("utf-8") if zero_template else None))
                 if preview["status"] != "ready":
                     return {**result, "scene_preflight": preview, "issues": preview["issues"]}
@@ -349,11 +452,18 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 record = {"schema": 1, "request": request, "phase": "initialized", "status": "ready",
                           "issues": [], "warnings": preview["warnings"], "runs": [], "guards": {},
                           "native_consumption_verified": False,
+                          **({"scene_summary": plan["scene_summary"]} if plan.get("scene_summary") is not None else {}),
+                          **({"projection_reports": plan["projection_reports"]} if plan.get("projection_reports") is not None else {}),
+                          **({"wiring_fidelity": plan["wiring_fidelity"]} if plan.get("wiring_fidelity") is not None else {}),
+                          **({"wiring_summary": plan["wiring_summary"]} if plan.get("wiring_summary") is not None else {}),
                           **({"auto_layout_summary": auto_layout_summary} if auto_layout_summary is not None else {}),
                           "artifacts": {key: str(paths[key]) for key in ("manifest", "working_project", "working_variant", "scene", "sfi")},
                           "plan": plan, "geometry": preview["geometry"]}
                 record["guards"] = {key: fingerprint(path) for key, path in sources.items()}
             record["plan"] = plan
+            for _meta_key in ("scene_summary", "projection_reports", "wiring_fidelity", "wiring_summary"):
+                if plan.get(_meta_key) is not None:
+                    record[_meta_key] = plan[_meta_key]
             result = record
             position = lambda: PHASES.index(record["phase"])
             bindings = dict(sources)
@@ -429,7 +539,7 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 if (recovered.get("status") != "ready" or arguments.get("project") != request["new_project"]
                         or arguments.get("variant") != "VC0" or arguments.get("house") != house_profile(request["house"])
                         or arguments.get("layout") != request["layout"]
-                        or arguments.get("string_layout") != request.get("string_layout")
+                        or arguments.get("string_layout") != effective_string_layout
                         or obstacle_profiles(arguments.get("obstacles")) != plan["obstacles"]):
                     raise ValueError("Stored scene does not recover the declared house/layout/source")
             if position() >= PHASES.index("native_saved"):
@@ -473,7 +583,7 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 created = create_house_pv_scene(store, components, project=request["new_project"], variant="VC0",
                     output_name=plan["scene_name"], house=request["house"], layout=request["layout"],
                     module_geometry=request.get("module_geometry"), dry_run=False,
-                    string_layout=request.get("string_layout"),
+                    string_layout=effective_string_layout,
                     obstacles=request.get("obstacles"))
                 record["scene_creation"] = created
                 if created["status"] != "created":
@@ -574,6 +684,18 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 if write_enabled:
                     _save(paths["manifest"], record)
             return compact_house_response(_public(record), verbose=verbose)
+        except _WiringBlockedError as exc:
+            result.update(
+                status="blocked",
+                stage="wiring",
+                native_consumption_verified=False,
+                modeling_diagnostics=exc.diagnostics,
+                advisory_wiring=exc.advisory_wiring,
+                scene_summary=exc.scene_summary,
+                projection_reports=exc.projection_reports,
+            )
+            result.setdefault("issues", []).append(str(exc))
+            return compact_house_response(_public(result), verbose=verbose)
         except (OSError, ValueError, RuntimeError, KeyError, StopIteration, TypeError, subprocess.TimeoutExpired) as exc:
             if attempt is not None and attempt.get("status") == "running":
                 attempt["status"] = "failed"

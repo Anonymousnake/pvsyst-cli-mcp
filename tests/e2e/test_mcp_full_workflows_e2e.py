@@ -295,6 +295,150 @@ class RealMcpServerWorkflowsE2E(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_mcp_house_shade_aware_wiring_reduces_shdelec_e2e(self):
+        """Real PVsystCLI 8.1.7 effect gate: shade_aware_native reduces |ShdElec| vs row-major."""
+        async def run():
+            t = math.radians(25.0)
+            down = 8.0 * math.cos(t)
+            drop = 8.0 * math.sin(t)
+            house = {
+                "kind": "mesh",
+                "meshes": [
+                    {
+                        "name": "SouthRoof",
+                        "vertices": [
+                            [0.0, 0.0, 4.0],
+                            [18.0, 0.0, 4.0],
+                            [18.0, down, 4.0 + drop],
+                            [0.0, down, 4.0 + drop],
+                        ],
+                        "triangles": [[0, 1, 2], [0, 2, 3]],
+                    }
+                ],
+            }
+            layout = {
+                "tables": [
+                    {
+                        "name": "SouthPortrait",
+                        "module_rows": 2,
+                        "module_columns": 12,
+                        "orientation": "portrait",
+                        "row_spacing_m": 0.03,
+                        "column_spacing_m": 0.04,
+                        "origin_m": [1.0, 0.5, 4.0 + 0.5 * math.tan(t) + 0.15],
+                        "roof_mesh": "SouthRoof",
+                    }
+                ]
+            }
+            row_major_layout = {
+                "tables": [
+                    {
+                        "name": "SouthPortrait",
+                        "subarray_id": 1,
+                        "cells": [
+                            {"row": r, "col": c, "global_string": r}
+                            for r in (1, 2)
+                            for c in range(1, 13)
+                        ],
+                    }
+                ]
+            }
+            west_tower = [
+                {
+                    "kind": "wall",
+                    "name": "WestTower",
+                    "start_m": [-1.5, -4.0, 0.0],
+                    "end_m": [-1.5, 9.0, 0.0],
+                    "height_m": 12.0,
+                    "thickness_m": 0.5,
+                }
+            ]
+            mg = {
+                "model_name": "Mono 440 Wp Twin 144 half-cells",
+                "nom_power_wp": 440.0,
+                "width_m": 1.052,
+                "length_m": 2.115,
+                "geometry_depth_m": 0.035,
+            }
+            base_spec = {
+                "source_project": "DemoHouse.PRJ",
+                "source_variant": "VC0",
+                "year": 1990,
+                "house": house,
+                "layout": layout,
+                "obstacles": west_tower,
+                "module_geometry": mg,
+                "shading_mode": "module_layout",
+                "report_pdf": False,
+            }
+            spec_row = {
+                **base_spec,
+                "new_project": "OutHouseRow.PRJ",
+                "variant_name": "E2E Row Major",
+                "string_layout": row_major_layout,
+            }
+            spec_shade = {
+                **base_spec,
+                "new_project": "OutHouseShade.PRJ",
+                "variant_name": "E2E Shade Aware",
+                "wiring_mode": "shade_aware_native",
+            }
+            ClientSession, _StdioServerParameters, stdio_client = _mcp_client_types()
+            async with stdio_client(self._mcp_params()) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    err_a, done_a = _decode(await session.call_tool(
+                        "pvsyst_run_house_task", {"spec": spec_row, "dry_run": False, "confirm": True}
+                    ))
+                    self.assertFalse(err_a, done_a)
+                    self.assertEqual(done_a["phase"], "completed", done_a.get("issues"))
+                    self.assertTrue(done_a["native_consumption_verified"])
+
+                    err_b, done_b = _decode(await session.call_tool(
+                        "pvsyst_run_house_task", {"spec": spec_shade, "dry_run": False, "confirm": True}
+                    ))
+                    self.assertFalse(err_b, done_b)
+                    self.assertEqual(done_b["phase"], "completed", done_b.get("issues"))
+                    self.assertTrue(done_b["native_consumption_verified"])
+                    self.assertEqual(done_b.get("wiring_fidelity"), "exact_module_layout")
+                    self.assertIn(done_b["wiring_summary"]["tables"][0]["strategy"], ("col_serpentine", "rect_2x6"))
+
+                    # Verify actual stored pvModuleLayout in VC1 has left 2x6 = Str 1, right 2x6 = Str 2.
+                    vc_b = Path(done_b["artifacts"]["native_variant"]).read_text(encoding="utf-8-sig")
+                    self.assertIn("Module_1=1,1,1,1,", vc_b)
+                    self.assertIn("Module_7=7,1,7,2,", vc_b)
+
+                    # Read hourly CSVs and compare annual |ShdElec| (kWh) and GlobShd (kWh/m2).
+                    from pvsyst_auto.native.cli import iter_result_csv
+
+                    def _totals(csv_path_str: str) -> tuple[float, float]:
+                        shd_elec = 0.0
+                        glob_shd = 0.0
+                        for headers, row in iter_result_csv(Path(csv_path_str), strict=True):
+                            idx_e = headers.index("ShdElec")
+                            idx_g = headers.index("GlobShd")
+                            shd_elec += abs(float(row[idx_e]))
+                            glob_shd += abs(float(row[idx_g]))
+                        return shd_elec, glob_shd
+
+                    elec_a, glob_a = _totals(done_a["artifacts"]["csv"])
+                    elec_b, glob_b = _totals(done_b["artifacts"]["csv"])
+                    # Same 3D geometry => optical GlobShd must match closely.
+                    self.assertAlmostEqual(glob_a, glob_b, delta=max(5.0, 0.02 * max(glob_a, glob_b)))
+                    # Shade-aware wiring must measurably cut real PVsystCLI electrical shading loss!
+                    self.assertGreater(elec_a, 10.0, f"Expected meaningful baseline ShdElec, got {elec_a}")
+                    self.assertLess(
+                        elec_b,
+                        elec_a * 0.90,
+                        f"Expected >=10% ShdElec reduction: row_major={elec_a:.2f} kWh vs shade_aware={elec_b:.2f} kWh",
+                    )
+                    self.assertGreater(
+                        done_b["metrics"]["grid_energy_kwh"],
+                        done_a["metrics"]["grid_energy_kwh"],
+                    )
+
+        asyncio.run(run())
+
     def test_mcp_dc_cabling_unavail_and_storage_combo_e2e(self):
         async def run():
             ClientSession, _StdioServerParameters, stdio_client = _mcp_client_types()
