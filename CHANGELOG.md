@@ -2,6 +2,12 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.55.0 — Low-Information Ranged DesignIntent & Decision-Flipping Questions
+- **Ranged Preliminary Option Screening (`src/pvsyst_auto/modeling/intent.py`)**: Added optional `intent_assumptions` (`DesignIntentAssumption`: `field`, `low`, `high`, `base`, `unit`, `impact`, `confirmed`, `question`) to `pvsyst_compare_design_options` (`DesignOptionsRequest`), supporting `tariff_rate`, `capex_per_kw_dc`, `architecture_capex.<architecture>`, `opex_per_kw_year`, `discount_rate`, `yield_uncertainty_pct`, `grid_ac_limit_kw`, `site_area_m2`, and `max_budget`.
+- **One-at-a-Time Sensitivity & `decision_flipping_questions`**: Evaluates all candidates together across `[low, base, high]` bounds without mutating caller inputs, returning `ranged_options` (`[low_value, base_value, high_value]`, `rank_range`, `can_win`) and prioritized `decision_flipping_questions` sorted by winner-flipping and unconfirmed high-impact status first.
+- **Formal Simulation Confirmation Gate**: Running `pvsyst_compare_design_options(dry_run=false)` with any unconfirmed high-impact or winner-flipping assumption strictly blocks at `stage="intent_gate"` before any weather download or `PVsystCLI` run, ensuring unconfirmed assumptions never enter formal simulations silently.
+- **Zero New MCP Tools & Guardrails Intact**: Completes the full `v0.51.0`–`v0.55.0` 5-phase modeling upgrade while keeping **24 default / 34 all MCP tools**, default wire schema well under 55 KB, and every `.py` module <= 900 LOC (`design_selector.py` stayed at 898 LOC with 0 added lines).
+
 ## v0.54.0 — Coupling-Aware Multi-Variant Auto-Sharding & Time-Aligned Aggregation
 - **Coupling-Aware Multi-Variant Partitioner (`src/pvsyst_auto/modeling/partition.py`)**: Added optional `variant_policy` (`"single"` | `"independent"`) and `zones` on `pvsyst_simulate_design`. Automatically splits independent multi-zone plants (including mixed fixed-tilt + single-axis tracker zones) and `>8`-orientation ground layouts into PVsyst-compliant independent sub-variants sharing one prepared weather asset.
 - **Strict Coupling Refusal**: Refuses to split designs with shared DC/inverter buses (`power_sharing_inverter_id >= 0`, `shared_inverter`, `inverter_group_id`), overlapping zone polygons or declared cross-zone shading, shared plant MV/HV transformers, standalone dispatch, or shared AC BESS / grid export limits (`backend_unsupported`).

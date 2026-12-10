@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from functools import wraps
+import inspect
 import math
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -336,10 +337,138 @@ def _finalize_ranking(result: dict[str, Any]) -> dict[str, Any]:
 
 
 def complete_ranking(fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
-    """Decorator finalizing verified metric provenance and proxy-vs-CLI calibration on compare_design_options."""
+    """Decorator finalizing verified metric provenance, proxy calibration, and ranged intent gating."""
 
     @wraps(fn)
     def _wrapped(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        return _finalize_ranking(fn(*args, **kwargs))
+        sig = inspect.signature(fn)
+        try:
+            bound = sig.bind(*args, **kwargs)
+            bound.apply_defaults()
+            spec = bound.arguments.get("spec")
+            dry_run = bound.arguments.get("dry_run", True)
+            confirm = bound.arguments.get("confirm", False)
+            store = bound.arguments.get("store")
+        except TypeError:
+            return _finalize_ranking(fn(*args, **kwargs))
+
+        raw_intent = spec.get("intent_assumptions") if isinstance(spec, dict) else None
+        if raw_intent is None:
+            return _finalize_ranking(fn(*args, **kwargs))
+
+        clean_spec = {k: v for k, v in spec.items() if k != "intent_assumptions"}
+        if type(dry_run) is not bool or type(confirm) is not bool:
+            return {
+                "operation": "compare_design_options",
+                "status": "blocked",
+                "stage": "intent_gate",
+                "dry_run": dry_run if type(dry_run) is bool else True,
+                "issues": ["dry_run and confirm must be strict booleans."],
+                "warnings": [],
+                "candidates": [],
+                "rejected_candidates": [],
+                "comparison_table": [],
+                "recommended_design": None,
+            }
+        if not dry_run and not confirm:
+            return {
+                "operation": "compare_design_options",
+                "status": "blocked",
+                "stage": "intent_gate",
+                "dry_run": False,
+                "issues": ["Formal simulation requires confirm=true when dry_run=false."],
+                "warnings": [],
+                "candidates": [],
+                "rejected_candidates": [],
+                "comparison_table": [],
+                "recommended_design": None,
+            }
+
+        from pvsyst_auto.modeling.intent import evaluate_ranged_intent, validate_intent_assumptions
+        assumptions, diags = validate_intent_assumptions(raw_intent, spec=clean_spec)
+        if diags:
+            return {
+                "operation": "compare_design_options",
+                "status": "blocked",
+                "stage": "intent_gate",
+                "dry_run": dry_run,
+                "issues": [d.to_issue() for d in diags],
+                "modeling_diagnostics": [d.to_dict() for d in diags],
+                "warnings": [],
+                "candidates": [],
+                "rejected_candidates": [],
+                "comparison_table": [],
+                "recommended_design": None,
+            }
+
+        ws = getattr(store, "workspace", Path("."))
+
+        # On dry_run=False, evaluate zero-CLI proxy sensitivity FIRST and block before any weather/CLI work
+        # if preflight fails OR any high-impact / winner-flipping / indeterminate assumption is unconfirmed.
+        if dry_run is False:
+            pre_bound = sig.bind(*args, **kwargs)
+            pre_bound.apply_defaults()
+            pre_bound.arguments["spec"] = clean_spec
+            pre_bound.arguments["dry_run"] = True
+            pre_bound.arguments["confirm"] = False
+            pre_res = _finalize_ranking(fn(*pre_bound.args, **pre_bound.kwargs))
+            pre_rows = pre_res.get("proxy_comparison_table") or []
+            if pre_res.get("status") != "ready":
+                return {**pre_res, "dry_run": False}
+            if not pre_rows:
+                return {
+                    **pre_res,
+                    "status": "blocked",
+                    "stage": "intent_gate",
+                    "dry_run": False,
+                    "issues": [
+                        *(pre_res.get("issues") or []),
+                        "No proxy candidates were available to evaluate intent_assumptions before formal simulation.",
+                    ],
+                }
+            intent_eval = evaluate_ranged_intent(
+                pre_rows,
+                assumptions,
+                spec=clean_spec,
+                workspace=ws,
+                rejected_candidates=pre_res.get("rejected_candidates"),
+            )
+            if not intent_eval["intent_status"]["ready_for_formal_simulation"]:
+                unconf = intent_eval["intent_status"]["unconfirmed_blocking_fields"]
+                return {
+                    **pre_res,
+                    "status": "blocked",
+                    "stage": "intent_gate",
+                    "dry_run": False,
+                    "issues": [
+                        f"Unconfirmed high-impact or decision-flipping assumptions block formal simulation: {unconf}. "
+                        "Confirm these assumptions (confirmed=true) before running dry_run=false."
+                    ],
+                    "ranged_options": intent_eval["ranged_options"],
+                    "decision_flipping_questions": intent_eval["decision_flipping_questions"],
+                    "intent_status": intent_eval["intent_status"],
+                    "unconfirmed_assumptions": intent_eval["unconfirmed_assumptions"],
+                }
+
+        run_bound = sig.bind(*args, **kwargs)
+        run_bound.apply_defaults()
+        run_bound.arguments["spec"] = clean_spec
+        res = _finalize_ranking(fn(*run_bound.args, **run_bound.kwargs))
+        if isinstance(res, dict) and res.get("status") not in ("failed",):
+            target_rows = res.get("comparison_table") or res.get("proxy_comparison_table") or []
+            if target_rows:
+                intent_eval = evaluate_ranged_intent(
+                    target_rows,
+                    assumptions,
+                    spec=clean_spec,
+                    workspace=ws,
+                    rejected_candidates=res.get("rejected_candidates"),
+                )
+                res["ranged_options"] = intent_eval["ranged_options"]
+                res["decision_flipping_questions"] = intent_eval["decision_flipping_questions"]
+                res["intent_status"] = intent_eval["intent_status"]
+                if intent_eval["unconfirmed_assumptions"]:
+                    res["unconfirmed_assumptions"] = intent_eval["unconfirmed_assumptions"]
+        return res
 
     return _wrapped

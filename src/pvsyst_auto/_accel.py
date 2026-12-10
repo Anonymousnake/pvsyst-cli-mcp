@@ -12,7 +12,7 @@ from pathlib import Path
 import sys
 from types import ModuleType
 
-EXPECTED_RUST_CORE_VERSION = "0.54.0"
+EXPECTED_RUST_CORE_VERSION = "0.55.0"
 _RUST_CORE: ModuleType | None = None
 
 

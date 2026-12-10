@@ -19,6 +19,11 @@ from pvsyst_auto.modeling.diagnostics import (
     PHYSICAL_INFEASIBLE,
     ModelingDiagnostic,
 )
+from pvsyst_auto.modeling.intent import (
+    NormalizedAssumption,
+    evaluate_ranged_intent,
+    validate_intent_assumptions,
+)
 from pvsyst_auto.modeling.partition import (
     analyze_and_partition,
     run_sharded_design,
@@ -66,6 +71,7 @@ __all__ = [
     "CLI_UNVERIFIED_WARNING",
     "DesignIntent",
     "ModelingDiagnostic",
+    "NormalizedAssumption",
     "OrientationReconciliation",
     "PHYSICAL_INFEASIBLE",
     "PhysicalInverter",
@@ -89,6 +95,7 @@ __all__ = [
     "compute_design_digest",
     "diff_obstacles",
     "evaluate_projections",
+    "evaluate_ranged_intent",
     "is_four_connected",
     "prepare_ranking",
     "resolve_ground_design",
@@ -97,6 +104,7 @@ __all__ = [
     "sha256_file_bytes",
     "solve_shade_aware_string_layout",
     "validate_edit_payload",
+    "validate_intent_assumptions",
     "verified_grid_energy_kwh",
     "verify_expected_design_digest",
 ]

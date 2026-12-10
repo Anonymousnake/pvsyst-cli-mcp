@@ -116,6 +116,27 @@ class DesignCandidateOverride(_StrictModel):
         return self
 
 
+class DesignIntentAssumption(_StrictModel):
+    """Range assumption for low-information preliminary option screening and formal simulation gating."""
+
+    field: Annotated[StrictStr, Field(min_length=1, max_length=64)]
+    low: StrictNum
+    high: StrictNum
+    base: StrictNum | None = None
+    unit: StrictStr | None = None
+    impact: Literal["auto", "high", "medium", "low"] = "auto"
+    confirmed: StrictBool = False
+    question: StrictStr | None = None
+
+    @model_validator(mode="after")
+    def _validate_bounds(self):
+        if float(self.low) > float(self.high):
+            raise ValueError(f"intent_assumptions.{self.field}: low ({self.low}) must be <= high ({self.high})")
+        if self.base is not None and not (float(self.low) <= float(self.base) <= float(self.high)):
+            raise ValueError(f"intent_assumptions.{self.field}: base ({self.base}) must lie in [{self.low}, {self.high}]")
+        return self
+
+
 class DesignOptionsRequest(_StrictModel):
     """Multi-architecture greenfield design selector bounded to <= 12 candidates under shared weather & constraints."""
 
@@ -149,6 +170,7 @@ class DesignOptionsRequest(_StrictModel):
     shade_aware_mppt: StrictBool = False
     shade_mppt_groups: Annotated[StrictInt, Field(ge=2, le=12)] | None = None
     verify_top_k: Annotated[StrictInt, Field(ge=1, le=12)] | None = None
+    intent_assumptions: Annotated[list[DesignIntentAssumption], Field(min_length=1, max_length=16)] | None = None
 
     @model_validator(mode="after")
     def _validate_candidates_and_costs(self):

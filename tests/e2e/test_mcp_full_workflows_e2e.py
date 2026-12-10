@@ -1466,6 +1466,79 @@ End of PVObject pvModule
 
         asyncio.run(run())
 
+    def test_mcp_v055_ranged_intent_gate_and_confirmed_compare_e2e(self):
+        async def run():
+            self._stage_bifacial_pan()
+            base_spec = {
+                "project_prefix": "V055E2E",
+                "year": 1990,
+                "site": {"site_area_m2": 3500.0, "latitude_deg": 46.2},
+                "module": {"file_name": "Lab_440W_Bifi.PAN"},
+                "inverter": {"file_name": "Generic_50kW.OND"},
+                "weather": {"mode": "existing", "sit_name": "Geneva_MN90.SIT", "met_name": "Geneva_MN90_SYN.MET"},
+                "architectures": ["ground_sheds", "ground_tracker"],
+                "include_density_variants": False,
+                "financial": {"project_life_years": 25, "discount_rate_pct": 6.0},
+                "tariff": {"mode": "feed_in", "feed_in_tariff": 0.09},
+                "rank_by": "npv",
+                "verify_top_k": 1,
+            }
+            unconfirmed_spec = {
+                **base_spec,
+                "intent_assumptions": [
+                    {"field": "tariff_rate", "low": 0.05, "base": 0.09, "high": 0.14, "unit": "USD/kWh", "confirmed": False},
+                    {"field": "architecture_capex.ground_tracker", "low": 700.0, "high": 1350.0, "unit": "USD/kWp", "confirmed": False},
+                ],
+            }
+            confirmed_spec = {
+                **base_spec,
+                "intent_assumptions": [
+                    {"field": "tariff_rate", "low": 0.08, "base": 0.09, "high": 0.10, "unit": "USD/kWh", "confirmed": True},
+                    {"field": "discount_rate", "low": 5.5, "base": 6.0, "high": 6.5, "unit": "%", "confirmed": True},
+                ],
+            }
+
+            ClientSession, _StdioServerParameters, stdio_client = _mcp_client_types()
+            async with stdio_client(self._mcp_params(tool_groups="all")) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+
+                    # 1. Dry-run with unconfirmed assumptions -> ranged options + decision-flipping questions
+                    err1, r_dry = _decode(await session.call_tool("pvsyst_compare_design_options", {
+                        "spec": unconfirmed_spec,
+                        "dry_run": True,
+                    }))
+                    self.assertFalse(err1, r_dry)
+                    self.assertEqual(r_dry["status"], "ready", r_dry)
+                    self.assertIn("ranged_options", r_dry)
+                    self.assertIn("decision_flipping_questions", r_dry)
+                    self.assertFalse(r_dry["intent_status"]["ready_for_formal_simulation"])
+
+                    # 2. Formal run with unconfirmed assumptions -> blocked at intent_gate with ZERO CLI calls
+                    err2, r_blk = _decode(await session.call_tool("pvsyst_compare_design_options", {
+                        "spec": unconfirmed_spec,
+                        "dry_run": False,
+                        "confirm": True,
+                    }))
+                    self.assertFalse(err2, r_blk)
+                    self.assertEqual(r_blk["status"], "blocked", r_blk)
+                    self.assertEqual(r_blk["stage"], "intent_gate", r_blk)
+
+                    # 3. Formal run with confirmed assumptions + verify_top_k=1 -> live PVsystCLI 8.1.7 run
+                    err3, r_done = _decode(await session.call_tool("pvsyst_compare_design_options", {
+                        "spec": confirmed_spec,
+                        "dry_run": False,
+                        "confirm": True,
+                    }))
+                    self.assertFalse(err3, r_done)
+                    self.assertIn(r_done["status"], ("completed", "needs_review"), r_done)
+                    self.assertEqual(r_done["recommended_design"]["metric_source"], "verified_pvsyst")
+                    self.assertEqual(r_done["calibration_summary"]["verified_count"], 1)
+                    self.assertTrue(r_done["intent_status"]["ready_for_formal_simulation"])
+                    self.assertIn("ranged_options", r_done)
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()

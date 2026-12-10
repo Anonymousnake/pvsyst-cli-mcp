@@ -511,7 +511,7 @@ _REPOWER_MODELS = (
 )
 _DESIGN_MODELS = (
     "DesignArchitectureCost", "DesignCandidateOverride", "DesignDimensionsSpec",
-    "DesignOptionsRequest", "DesignSelectorSiteSpec",
+    "DesignIntentAssumption", "DesignOptionsRequest", "DesignSelectorSiteSpec",
 )
 __all__ = sorted(
     {"StrictNum"}
