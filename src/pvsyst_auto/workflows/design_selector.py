@@ -451,7 +451,7 @@ def _prepare_shared_weather(
             latitude=weather.get("latitude"), longitude=weather.get("longitude"),
             site_name=weather.get("site_label") or "", altitude=weather.get("altitude"),
             country_code=country_code, timezone_name=weather.get("timezone_name") or "",
-            temperature_method=weather.get("temperature_method") or "mean",
+            temperature_method=weather.get("temperature_method") or "endpoint_mean",
             strict_dhi=bool(weather.get("strict_dhi", False)), dry_run=False,
         )
         if mode != "open_meteo":

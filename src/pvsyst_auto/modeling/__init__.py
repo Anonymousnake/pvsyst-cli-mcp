@@ -1,6 +1,9 @@
 """Unified internal PV modeling contracts, electrical solver, and PVsyst backend reconciliation."""
 from __future__ import annotations
 
+from pvsyst_auto.modeling.aggregate import (
+    aggregate_shard_csvs,
+)
 from pvsyst_auto.modeling.contracts import (
     BackendPlan,
     DesignIntent,
@@ -15,6 +18,10 @@ from pvsyst_auto.modeling.diagnostics import (
     CLI_UNVERIFIED_WARNING,
     PHYSICAL_INFEASIBLE,
     ModelingDiagnostic,
+)
+from pvsyst_auto.modeling.partition import (
+    analyze_and_partition,
+    run_sharded_design,
 )
 from pvsyst_auto.modeling.patch import (
     apply_ops_to_ground_spec,
@@ -68,6 +75,8 @@ __all__ = [
     "SceneTable",
     "SolvedDesign",
     "UnifiedScene",
+    "aggregate_shard_csvs",
+    "analyze_and_partition",
     "apply_ops_to_ground_spec",
     "apply_ops_to_house_request",
     "build_advisory_wiring",
@@ -83,6 +92,7 @@ __all__ = [
     "is_four_connected",
     "prepare_ranking",
     "resolve_ground_design",
+    "run_sharded_design",
     "scene_summary",
     "sha256_file_bytes",
     "solve_shade_aware_string_layout",

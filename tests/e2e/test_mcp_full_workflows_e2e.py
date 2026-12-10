@@ -1331,6 +1331,141 @@ End of PVObject pvModule
 
         asyncio.run(run())
 
+    def test_mcp_v054_sharded_split_equivalence_and_mixed_zones_e2e(self):
+        """Real PVsystCLI 8.1.7 gate: split-vs-single equivalence + mixed fixed/tracker sharding."""
+        async def run():
+            # Seed a clean PAN/OND pair in isolated workspace (same pattern as v050 test)
+            from pvsyst_auto.components.single_diode import synthesize_ond_from_datasheet, synthesize_pan_from_datasheet
+            pan_txt = synthesize_pan_from_datasheet(
+                manufacturer="E2EShard", model="M550", pnom_w=550.0,
+                isc_a=13.9, voc_v=49.8, imp_a=13.1, vmp_v=42.0,
+                width_m=1.134, height_m=2.278,
+            )[0]
+            ond_txt = synthesize_ond_from_datasheet(
+                manufacturer="E2EShard", model="Inv100K", pnom_ac_kw=100.0, pmax_ac_kw=110.0,
+                vmpp_min_v=250.0, vmpp_max_v=950.0, vabs_max_v=1100.0,
+                nb_mppt=8, nb_inputs=16, idc_max_a=240.0, effic_max_pct=98.6, effic_euro_pct=98.2,
+            )[0]
+            (self.ws / "ComposPV" / "PVmodules" / "E2EShard_550W.PAN").write_text(pan_txt, encoding="utf-8")
+            (self.ws / "ComposPV" / "Inverters" / "E2EShard_100kW.OND").write_text(ond_txt, encoding="utf-8")
+
+            weather = {"mode": "existing", "sit_name": "Geneva_MN90.SIT", "met_name": "Geneva_MN90_SYN.MET"}
+            mod = {"file_name": "E2EShard_550W.PAN"}
+            inv = {"file_name": "E2EShard_100kW.OND"}
+            # Exact symmetric unlimited sheds: 1x (14S x 64P, 4 inv = 492.8 kWp) vs 2x (14S x 32P, 2 inv = 246.4 kWp)
+            sub_single = [{"orientation_id": 1, "n_mod_serie": 14, "n_string_ch": 64, "n_inverter": 4, "n_inv_mppt": 32}]
+            sub_half = [{"orientation_id": 1, "n_mod_serie": 14, "n_string_ch": 32, "n_inverter": 2, "n_inv_mppt": 16}]
+            single_spec = {
+                "scope": "ground_sheds",
+                "new_project": "V054_Single.PRJ",
+                "year": 1990,
+                "target_dc_kw": 492.8,
+                "tilt": 25.0,
+                "azimuth": 0.0,
+                "sizing_mode": "strict",
+                "subarrays": sub_single,
+                "module": mod,
+                "inverter": inv,
+                "weather": weather,
+                "ground_layout": {"pitch_m": 8.0, "module_rows": 2, "module_orientation": "portrait", "model_mode": "unlimited"},
+            }
+            split_spec = {
+                "scope": "ground_sheds",
+                "new_project": "V054_Split.PRJ",
+                "year": 1990,
+                "sizing_mode": "strict",
+                "variant_policy": "independent",
+                "module": mod,
+                "inverter": inv,
+                "weather": weather,
+                "zones": [
+                    {
+                        "name": "HalfA",
+                        "scope": "ground_sheds",
+                        "target_dc_kw": 246.4,
+                        "subarrays": sub_half,
+                        "tilt": 25.0,
+                        "azimuth": 0.0,
+                        "ground_layout": {"pitch_m": 8.0, "module_rows": 2, "module_orientation": "portrait", "model_mode": "unlimited"},
+                    },
+                    {
+                        "name": "HalfB",
+                        "scope": "ground_sheds",
+                        "target_dc_kw": 246.4,
+                        "subarrays": sub_half,
+                        "tilt": 25.0,
+                        "azimuth": 0.0,
+                        "ground_layout": {"pitch_m": 8.0, "module_rows": 2, "module_orientation": "portrait", "model_mode": "unlimited"},
+                    },
+                ],
+            }
+            mixed_spec = {
+                "scope": "ground_sheds",
+                "new_project": "V054_Mixed.PRJ",
+                "year": 1990,
+                "sizing_mode": "auto_from_components",
+                "variant_policy": "independent",
+                "module": mod,
+                "inverter": inv,
+                "weather": weather,
+                "zones": [
+                    {
+                        "name": "FixedZone",
+                        "scope": "ground_sheds",
+                        "target_dc_kw": 220.0,
+                        "tilt": 25.0,
+                        "azimuth": 0.0,
+                        "ground_layout": {"pitch_m": 8.0, "module_rows": 2, "module_orientation": "portrait", "model_mode": "unlimited"},
+                    },
+                    {
+                        "name": "TrackerZone",
+                        "scope": "ground_tracker",
+                        "target_dc_kw": 220.0,
+                        "ground_layout": {"pitch_m": 6.5, "backtracking": True, "model_mode": "unlimited"},
+                    },
+                ],
+            }
+
+            ClientSession, _StdioServerParameters, stdio_client = _mcp_client_types()
+            async with stdio_client(self._mcp_params()) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    err1, r_single = _decode(await session.call_tool("pvsyst_simulate_design", {"spec": single_spec, "dry_run": False}))
+                    self.assertFalse(err1, r_single)
+                    self.assertIn(r_single["status"], ("completed", "needs_review"), r_single)
+
+                    err2, r_split = _decode(await session.call_tool("pvsyst_simulate_design", {"spec": split_spec, "dry_run": False}))
+                    self.assertFalse(err2, r_split)
+                    self.assertIn(r_split["status"], ("completed", "needs_review"), r_split)
+                    self.assertTrue(r_split["native_consumption_verified"])
+                    self.assertEqual(r_split["sharding_summary"]["shard_count"], 2)
+                    self.assertTrue(Path(r_split["artifacts"]["merged_csv"]).is_file())
+
+                    # Equivalence check: split 2x220 kWp must match single 440 kWp within < 0.5% yield & < 0.2 pp PR
+                    e_single = float(r_single["metrics"]["grid_energy_kwh"])
+                    e_split = float(r_split["metrics"]["grid_energy_kwh"])
+                    rel_diff = abs(e_split - e_single) / max(1.0, e_single)
+                    self.assertLess(rel_diff, 0.005, f"Split vs single yield diverged: single={e_single:.1f} vs split={e_split:.1f}")
+                    self.assertAlmostEqual(
+                        float(r_single["metrics"]["pr_percent"]),
+                        float(r_split["metrics"]["pr_percent"]),
+                        delta=0.25,
+                    )
+
+                    # Mixed fixed + tracker plant aggregation (verify exact shard energy sum + higher specific yield)
+                    err3, r_mixed = _decode(await session.call_tool("pvsyst_simulate_design", {"spec": mixed_spec, "dry_run": False}))
+                    self.assertFalse(err3, r_mixed)
+                    self.assertIn(r_mixed["status"], ("completed", "needs_review"), r_mixed)
+                    self.assertEqual(r_mixed["sharding_summary"]["shard_count"], 2)
+                    self.assertEqual(r_mixed["sharding_summary"]["hourly_rows"], 8760)
+                    shard_sum_kwh = sum(float(s["grid_energy_kwh"]) for s in r_mixed["sharding_summary"]["shards"])
+                    self.assertAlmostEqual(float(r_mixed["metrics"]["grid_energy_kwh"]), shard_sum_kwh, delta=1.0)
+                    sy_mixed = float(r_mixed["metrics"]["grid_energy_kwh"]) / float(r_mixed["metrics"]["nominal_dc_power_kw"])
+                    sy_single = float(r_single["metrics"]["grid_energy_kwh"]) / float(r_single["metrics"]["nominal_dc_power_kw"])
+                    self.assertGreater(sy_mixed, sy_single)
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()

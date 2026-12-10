@@ -57,7 +57,7 @@ DIGEST_HEX = re.compile(r"[0-9a-fA-F]{64}")
 SPEC_KEYS = frozenset(("scope", "sizing_mode", "auto_sizing", "new_project", "year", "target_dc_kw", "tilt", "azimuth",
     "module", "inverter", "template_project", "variant", "capacity", "electrical_design", "losses",
     "weather", "report_pages", "report_language", "ground_layout", "bifacial", "transformers", "standalone",
-    "p50_p90", "horizon", "subarrays", "shade_aware_mppt", "shade_mppt_groups", "expected_design_digest", "edit"))
+    "p50_p90", "horizon", "subarrays", "shade_aware_mppt", "shade_mppt_groups", "expected_design_digest", "edit", "variant_policy", "zones"))
 SIZING_MODES = ("strict", "auto_from_components")
 AUTO_SIZING_KEYS = frozenset(("voltage_standard", "min_ambient_c", "min_operating_c", "max_operating_c",
     "min_dc_ac_ratio", "max_dc_ac_ratio", "capacity_tolerance_pct", "beta_voc_pct_per_c", "beta_vmp_pct_per_c", "alpha_isc_pct_per_c",
@@ -500,6 +500,13 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
         except (ValueError, FileNotFoundError, FileExistsError, PVsystError) as exc:
             _issue(result, "standalone", str(exc))
             return result
+    if isinstance(spec, dict) and (
+        spec.get("zones") is not None
+        or spec.get("variant_policy", "single") != "single"
+        or len((spec.get("ground_layout") or {}).get("sub_orientations") or ()) > 8
+    ):
+        from pvsyst_auto.modeling.partition import run_sharded_design
+        return run_sharded_design(cli, store, spec, dry_run=dry_run, prepare_only=prepare_only, runner=_design_flow, allow_window_creation=allow_window_creation, verbose=verbose)
     if issues := _validate_spec(spec):
         result["issues"] = issues
         return result

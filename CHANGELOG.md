@@ -2,6 +2,12 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.54.0 — Coupling-Aware Multi-Variant Auto-Sharding & Time-Aligned Aggregation
+- **Coupling-Aware Multi-Variant Partitioner (`src/pvsyst_auto/modeling/partition.py`)**: Added optional `variant_policy` (`"single"` | `"independent"`) and `zones` on `pvsyst_simulate_design`. Automatically splits independent multi-zone plants (including mixed fixed-tilt + single-axis tracker zones) and `>8`-orientation ground layouts into PVsyst-compliant independent sub-variants sharing one prepared weather asset.
+- **Strict Coupling Refusal**: Refuses to split designs with shared DC/inverter buses (`power_sharing_inverter_id >= 0`, `shared_inverter`, `inverter_group_id`), overlapping zone polygons or declared cross-zone shading, shared plant MV/HV transformers, standalone dispatch, or shared AC BESS / grid export limits (`backend_unsupported`).
+- **Time-Aligned Hourly Aggregation & Plant PR Recomputation (`src/pvsyst_auto/modeling/aggregate.py`)**: Lockstep-aligns shard hourly CSVs by timestamp via `iter_aligned_result_rows`, sums extensive energy flows (`EArray`, `E_Grid`, `IL_Pmax`), computes capacity- and area-weighted `GlobInc`/`GlobEff`, recomputes exact plant-level hourly/annual PR, and validates the merged CSV through `annual_summary`.
+- **8th Live `PVsystCLI.exe 8.1.7` E2E Guardrail**: Added `test_mcp_v054_sharded_split_equivalence_and_mixed_zones_e2e` proving split-vs-single annual yield/PR equivalence and mixed fixed-tilt + tracker sharded aggregation on real PVsystCLI.
+
 ## v0.53.0 — Stateless Semantic Model Patching & Calibrated Top-K Ranking
 - **Stateless Semantic Model Patch (`src/pvsyst_auto/modeling/patch.py`)**: Added optional `edit` (`expected_design_digest` + typed `ops`) to `pvsyst_simulate_design` and `pvsyst_run_house_task`, supporting deterministic re-solving of `set_module`, `set_inverter`, `set_target_dc_kw`, `set_tilt`, `set_azimuth`, `set_row_pitch`, `set_gcr`, `set_slot_policy`, `set_wiring_mode`, `set_obstacle_height`, `remove_obstacle`, and `add_obstacle` with compact `engineering_diff` summaries.
 - **Strict Digest, Target & Conflict Guardrails**: Refuses stale `expected_design_digest`, missing/ambiguous obstacle names, unsupported settings (e.g., tilting a tracker or editing `.pvc` row pitch), and conflicting ops with structured `ModelingDiagnostic` before any file write or simulation. Also emits deterministic `design_digest` on `pvsyst_run_house_task`.

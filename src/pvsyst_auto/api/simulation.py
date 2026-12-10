@@ -263,6 +263,18 @@ def pvsyst_simulate_design(
     spec_dict = spec.model_dump(exclude_none=True)
     ws = cli().workspace
     prog.report(0, 3, f"Preflight design {spec_dict.get('new_project', '')} ({spec_dict.get('scope', '')})")
+    is_sharded_req = (
+        spec_dict.get("zones") is not None
+        or (
+            spec_dict.get("variant_policy") == "independent"
+            and len((spec_dict.get("ground_layout") or {}).get("sub_orientations") or ()) > 8
+        )
+    )
+    if is_sharded_req and (dxf_output_name or sld_output_name or apply_cabling_feedback or preview_html_name):
+        raise ValueError(
+            "Single-variant CAD/SLD/cabling/preview_html outputs are not supported on multi-zone sharded designs; "
+            "omit dxf_output_name, sld_output_name, apply_cabling_feedback, and preview_html_name."
+        )
     if preview_html_name is not None:
         from pvsyst_auto.project.paths import safe_filename, workspace_file
         prev_target = workspace_file(ws, "Results", safe_filename(preview_html_name, ".html"), ".html")
@@ -278,7 +290,7 @@ def pvsyst_simulate_design(
     )
     eff_spec = solved_preview_scene.pop("_effective_spec", None) or spec_dict
     prog.report(3, 3, f"Design finished ({res.get('status', 'done')})")
-    if res.get("status") not in ("blocked", "error", "failed"):
+    if res.get("status") not in ("blocked", "error", "failed") and not res.get("sharding_summary"):
         want_bom = bool(
             dxf_output_name or sld_output_name or apply_cabling_feedback
             or (preview_html_name is not None and isinstance(cabling_options, dict) and any(

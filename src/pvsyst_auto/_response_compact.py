@@ -30,6 +30,7 @@ _FRONT_KEYS: tuple[str, ...] = (
     "resumed_candidates",
     "executive_summary",
     "design_summary",
+    "sharding_summary",
     "engineering_diff",
     "calibration_summary",
     "selection_band",
