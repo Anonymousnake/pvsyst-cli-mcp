@@ -523,3 +523,91 @@ def compact_design_response(result: dict[str, Any], *, verbose: bool = False) ->
     result.clear()
     result.update(ordered)
     return result
+
+
+LAYOUT_ROOT_FOLDERS = (
+    "ComposPV", "DataMeas", "Meteo", "Models", "Other", "Projects", "Results",
+    "Shadings", "Sites", "Templates", "UserBatch", "UserData", "UserHourly",
+    "UserHourlyParams", "UserImages", "UserOptimization", "UserRecycleBin",
+)
+LAYOUT_COMPOSPV_FOLDERS = (
+    "Batteries", "Clients", "Gensets", "Inverters", "Pumps", "PVmodules", "Regulators", "RegulPmp", "Sellers",
+)
+
+
+def _layout_entries():
+    for folder in LAYOUT_ROOT_FOLDERS:
+        yield folder, (folder,)
+    for folder in LAYOUT_COMPOSPV_FOLDERS:
+        yield f"ComposPV/{folder}", ("ComposPV", folder)
+
+
+def _resolve_layout(cli):
+    from pvsyst_auto.project.paths import workspace_folder
+
+    resolved, errors = {}, {}
+    for label, parts in _layout_entries():
+        try:
+            resolved[label] = workspace_folder(cli.workspace, "/".join(parts))
+        except (ValueError, OSError) as exc:
+            errors[label] = str(exc)
+    return resolved, errors
+
+
+def readonly_layout(cli):
+    """Preflight the canonical root name and standard workspace folders without writing."""
+    from pvsyst_auto.native.profile import EXPECTED_WORKSPACE_BASENAME, is_standard_workspace_basename, resolve_profile
+
+    issues: list[dict[str, Any]] = []
+    basename = Path(cli.workspace).name
+    profile, profile_warning = resolve_profile(basename)
+    layout = {
+        "expected_basename": EXPECTED_WORKSPACE_BASENAME,
+        "workspace": str(cli.workspace),
+        "basename": basename,
+        "profile_family": profile.family,
+        "profile_verified": profile.verified,
+        "profile_warnings": [profile_warning] if profile_warning else [],
+        "root_folders": list(LAYOUT_ROOT_FOLDERS),
+        "compos_pv_folders": list(LAYOUT_COMPOSPV_FOLDERS),
+        "present": [], "missing": [], "file_conflicts": [], "escaped": {}, "created_directories": [],
+    }
+    if not is_standard_workspace_basename(basename):
+        issues.append({"field": "workspace", "message": f"The workspace root is named {layout['basename']!r}; the verified PVsyst 8.1 layout is {EXPECTED_WORKSPACE_BASENAME!r}. A root is never renamed, moved or replaced"})
+    resolved, errors = _resolve_layout(cli)
+    layout["escaped"] = errors
+    for label, reason in sorted(errors.items()):
+        issues.append({"field": "workspace." + label, "message": f"The workspace folder does not stay inside the workspace: {reason}"})
+    for label, path in resolved.items():
+        if path.is_dir():
+            layout["present"].append(label)
+        elif path.exists():
+            layout["file_conflicts"].append(label)
+        else:
+            layout["missing"].append(label)
+    for label in layout["file_conflicts"]:
+        issues.append({"field": "workspace." + label, "message": f"{label} exists and is not a directory; an existing file is never overwritten or replaced"})
+    return issues, layout
+
+
+def init_layout(cli, store):
+    """Create missing standard workspace folders; fail on files, escapes, or permission errors."""
+    try:
+        store._root()
+    except (ValueError, OSError, AttributeError) as exc:
+        return [], str(exc)
+    resolved, errors = _resolve_layout(cli)
+    if errors:
+        return [], "; ".join(f"{label}: {reason}" for label, reason in sorted(errors.items()))
+    created: list[str] = []
+    for label, path in resolved.items():
+        if path.is_dir():
+            continue
+        if path.exists():
+            return created, f"{label} already exists and is not a directory; an existing file is never overwritten or replaced"
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return created, f"{label}: {exc}"
+        created.append(label)
+    return created, None

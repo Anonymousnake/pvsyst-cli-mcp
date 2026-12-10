@@ -24,43 +24,44 @@ from pathlib import Path
 from pvsyst_auto.validation import (append_issue as _issue, is_finite_number as _is_number, is_printable_text as _is_text,
     is_strict_int as _is_int)
 from pvsyst_auto.native.cli import PVsystError, validate_report_pages
-from pvsyst_auto.native.profile import (
-    EXPECTED_WORKSPACE_BASENAME,
-    is_standard_workspace_basename,
-    resolve_profile,
-)
+from pvsyst_auto.native.profile import EXPECTED_WORKSPACE_BASENAME, resolve_profile
 from pvsyst_auto.engineering.review import discover_design_inputs
 from pvsyst_auto.engineering.sizing import NUMBERS as CAPACITY_NUMBERS, REQUEST_KEYS, prepare_design_envelope, suggest_sizing
-from pvsyst_auto.project.paths import project_name, variant_id, workspace_file, workspace_folder
+from pvsyst_auto.project.paths import project_name, variant_id, workspace_file
 from pvsyst_auto.workflows.simulation import simulate_template, prepare_template
 from pvsyst_auto.project.template import SEED_VARIANT, prepare_standard_template
 from pvsyst_auto.weather.acquisition import download_weather
 from pvsyst_auto.weather.preparation import prepare_weather
 from pvsyst_auto.project.standalone import STANDALONE_SCOPE, run_standalone_design
 from pvsyst_auto.workflows._types import DesignFlowResult
-from pvsyst_auto.workflows.design_helpers import SUBARRAY_ENV_KEYS, compact_design_response, compact_discovery as _compact_discovery
+from pvsyst_auto.workflows.design_helpers import (
+    LAYOUT_COMPOSPV_FOLDERS,
+    LAYOUT_ROOT_FOLDERS,
+    SUBARRAY_ENV_KEYS,
+    compact_design_response,
+    compact_discovery as _compact_discovery,
+    init_layout as _init_layout,
+    readonly_layout as _readonly_layout,
+)
 from pvsyst_auto.workflows.utility import UTILITY_SCOPES, plan_utility_capacity, preflight_utility_synthesis, run_utility_design, validate_utility_spec
 SCOPE = "fixed_unshaded_grid"
 SUPPORTED_SCOPES = (SCOPE, *UTILITY_SCOPES, STANDALONE_SCOPE)
 TIME_BASIS = "local_standard_interval_start"
-LAYOUT_ROOT_FOLDERS = ("ComposPV", "DataMeas", "Meteo", "Models", "Other", "Projects", "Results",
-    "Shadings", "Sites", "Templates", "UserBatch", "UserData", "UserHourly",
-    "UserHourlyParams", "UserImages", "UserOptimization", "UserRecycleBin")
-LAYOUT_COMPOSPV_FOLDERS = ("Batteries", "Clients", "Gensets", "Inverters", "Pumps", "PVmodules", "Regulators", "RegulPmp", "Sellers")
 TEMPERATURE_METHOD = "endpoint_mean"   # the only method verified inside pvsyst_weather_acquisition
 CREATE_SITE_MAX_OFFSET_HOURS = 12
 SIMULATION_OPTIONS = ("input-sfi-file", "start-date", "end-date", "time-step")
 SITE_OPTIONS = ("site-name", "altitude", "timezone", "country-code")
 LOCATION_FIELDS = ("latitude", "longitude", "site_label", "altitude", "timezone_name")
 ISO_COUNTRY = re.compile(r"[A-Z]{2}")
+DIGEST_HEX = re.compile(r"[0-9a-fA-F]{64}")
 SPEC_KEYS = frozenset(("scope", "sizing_mode", "auto_sizing", "new_project", "year", "target_dc_kw", "tilt", "azimuth",
     "module", "inverter", "template_project", "variant", "capacity", "electrical_design", "losses",
     "weather", "report_pages", "report_language", "ground_layout", "bifacial", "transformers", "standalone",
-    "p50_p90", "horizon", "subarrays", "shade_aware_mppt", "shade_mppt_groups"))
+    "p50_p90", "horizon", "subarrays", "shade_aware_mppt", "shade_mppt_groups", "expected_design_digest"))
 SIZING_MODES = ("strict", "auto_from_components")
 AUTO_SIZING_KEYS = frozenset(("voltage_standard", "min_ambient_c", "min_operating_c", "max_operating_c",
     "min_dc_ac_ratio", "max_dc_ac_ratio", "capacity_tolerance_pct", "beta_voc_pct_per_c", "beta_vmp_pct_per_c", "alpha_isc_pct_per_c",
-    "allow_asymmetric_mppt"))
+    "allow_asymmetric_mppt", "slot_policy"))
 EQUIPMENT_KEYS = frozenset(("file_name", "manufacturer", "model"))
 WEATHER_KEYS = frozenset(("mode", "sit_name", "met_name", "csv_name", "country_code", "time_basis", "location_id",
     "latitude", "longitude", "site_label", "altitude", "timezone_name", "temperature_method", "weather_manifest_name",
@@ -243,9 +244,33 @@ def _validate_spec(spec) -> list[dict]:
     if not _is_int(year := spec.get("year")) or not 1969 <= year <= 2068:
         _bad(issues, "year", "Use an integer year in 1969..2068; native dates carry two-digit years")
     target = spec.get("target_dc_kw")
-    if not _is_number(target) or target <= 0:
+    gl_raw = spec.get("ground_layout")
+    allow_omitted_target = (
+        spec.get("subarrays") is not None
+        or (
+            spec.get("sizing_mode") == "auto_from_components"
+            and isinstance(gl_raw, dict)
+            and (
+                gl_raw.get("pvc_name") is not None
+                or (
+                    scope == "ground_sheds"
+                    and all(gl_raw.get(k) is not None for k in ("shed_count", "module_rows", "module_columns"))
+                )
+            )
+        )
+    )
+    if target is None:
+        if not allow_omitted_target:
+            _bad(issues, "target_dc_kw", "Provide a finite positive DC target in kW; no target is inferred")
+    elif not _is_number(target) or target <= 0:
         _bad(issues, "target_dc_kw", "Provide a finite positive DC target in kW; no target is inferred")
-    else: target = float(target)
+    else:
+        target = float(target)
+    if (exp_dg := spec.get("expected_design_digest")) is not None:
+        if scope not in UTILITY_SCOPES:
+            _bad(issues, "expected_design_digest", "expected_design_digest is only supported for utility ground designs (ground_sheds/ground_tracker)")
+        elif not _is_text(exp_dg) or not DIGEST_HEX.fullmatch(exp_dg.strip()):
+            _bad(issues, "expected_design_digest", "expected_design_digest must be a 64-character SHA-256 hex string")
     if scope in UTILITY_SCOPES: validate_utility_spec(spec, scope, issues)
     else:
         if spec.get("ground_layout") is not None:
@@ -278,6 +303,8 @@ def _validate_spec(spec) -> list[dict]:
                 _bad(issues, f"auto_sizing.{key}", "Unknown auto_sizing option" if key not in AUTO_SIZING_KEYS else "Only site temperature, voltage_standard, and coefficient keys in auto_sizing are supported with spec.subarrays")
             if "allow_asymmetric_mppt" in auto_sizing and auto_sizing["allow_asymmetric_mppt"] is not None and type(auto_sizing["allow_asymmetric_mppt"]) is not bool:
                 _bad(issues, "auto_sizing.allow_asymmetric_mppt", "Use a strict boolean for allow_asymmetric_mppt")
+            if "slot_policy" in auto_sizing and auto_sizing["slot_policy"] is not None and auto_sizing["slot_policy"] not in ("auto", "locked", "allow_empty_slots"):
+                _bad(issues, "auto_sizing.slot_policy", "Choose 'auto', 'locked', or 'allow_empty_slots' for slot_policy")
     capacity, design = spec.get("capacity"), spec.get("electrical_design")
     gl = spec.get("ground_layout")
     asym_supported = scope in ("ground_sheds", "ground_tracker") and not (
@@ -400,67 +427,6 @@ def _seed_conflicts(cli, store, seed_project, targets, stem):
         if path.name.casefold() == name:
             issues.append({"field": "seed", "message": f"The derived seed name {Path(seed_project).name} collides with the planned {label} file {path.name}; choose another new_project name"})
     return issues
-def _layout_entries():
-    for folder in LAYOUT_ROOT_FOLDERS: yield folder, (folder,)
-    for folder in LAYOUT_COMPOSPV_FOLDERS: yield f"ComposPV/{folder}", ("ComposPV", folder)
-def _resolve_layout(cli):
-    resolved, errors = {}, {}
-    for label, parts in _layout_entries():
-        try:
-            resolved[label] = workspace_folder(cli.workspace, "/".join(parts))
-        except (ValueError, OSError) as exc: errors[label] = str(exc)
-    return resolved, errors
-def _readonly_layout(cli):
-    """Preflight the canonical root name and the standard folders; nothing is created or moved."""
-    issues = []
-    basename = Path(cli.workspace).name
-    profile, profile_warning = resolve_profile(basename)
-    profile_warnings = [profile_warning] if profile_warning else []
-    layout = {
-        "expected_basename": EXPECTED_WORKSPACE_BASENAME,
-        "workspace": str(cli.workspace),
-        "basename": basename,
-        "profile_family": profile.family,
-        "profile_verified": profile.verified,
-        "profile_warnings": profile_warnings,
-        "root_folders": list(LAYOUT_ROOT_FOLDERS),
-        "compos_pv_folders": list(LAYOUT_COMPOSPV_FOLDERS),
-        "present": [],
-        "missing": [],
-        "file_conflicts": [],
-        "escaped": {},
-        "created_directories": [],
-    }
-    if not is_standard_workspace_basename(basename):
-        _bad(issues, "workspace", f"The workspace root is named {layout['basename']!r}; the verified PVsyst 8.1 layout is {EXPECTED_WORKSPACE_BASENAME!r}. A root is never renamed, moved or replaced")
-    resolved, errors = _resolve_layout(cli)
-    layout["escaped"] = errors
-    for label, reason in sorted(errors.items()):
-        _bad(issues, "workspace." + label, f"The workspace folder does not stay inside the workspace: {reason}")
-    for label, path in resolved.items():
-        if path.is_dir(): layout["present"].append(label)
-        elif path.exists(): layout["file_conflicts"].append(label)
-        else: layout["missing"].append(label)
-    for label in layout["file_conflicts"]:
-        _bad(issues, "workspace." + label, f"{label} exists and is not a directory; an existing file is never overwritten or replaced")
-    return issues, layout
-def _init_layout(cli, store):
-    """Create the missing standard folders; a file, an escape or a permission error fails."""
-    try:
-        store._root()
-    except (ValueError, OSError, AttributeError) as exc: return [], str(exc)
-    resolved, errors = _resolve_layout(cli)
-    if errors: return [], "; ".join(f"{label}: {reason}" for label, reason in sorted(errors.items()))
-    created = []
-    for label, path in resolved.items():
-        if path.is_dir(): continue
-        if path.exists():
-            return created, f"{label} already exists and is not a directory; an existing file is never overwritten or replaced"
-        try:
-            path.mkdir(parents=True, exist_ok=True)
-        except OSError as exc: return created, f"{label}: {exc}"
-        created.append(label)
-    return created, None
 def _acquired_place(acquire):
     for key in ("location", "site"):
         if isinstance(value := acquire.get(key), dict): return value
@@ -505,7 +471,7 @@ def _identity(selected):
         if not _is_text(item.get("manufacturer")) or not _is_text(item.get("model")):
             return None, f"The selected {kind} declares no manufacturer/model; the unified entry binds one explicit identity label or nothing"
     return f"{pan['manufacturer']} {pan['model']} / {ond['manufacturer']} {ond['model']}", None
-def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_context=None, allow_window_creation=None, verbose=False) -> DesignFlowResult:
+def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_context=None, allow_window_creation=None, verbose=False, preview_scene_out=None) -> DesignFlowResult:
     result = {"status": "blocked", "stage": "spec", "dry_run": dry_run,
         "execution_preflight_complete": False, "issues": [], "warnings": [], "selected": None,
         "preview": {"discovery": None, "envelope": None, "weather": None, "prepare": None,
@@ -535,7 +501,8 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
     is_utility, year = scope in UTILITY_SCOPES, spec["year"]
     tilt = float(spec["tilt"]) if spec.get("tilt") is not None else None
     azimuth = float(spec["azimuth"]) if spec.get("azimuth") is not None else None
-    target, losses, new_project = float(spec["target_dc_kw"]), spec.get("losses"), spec["new_project"]
+    target = float(spec["target_dc_kw"]) if spec.get("target_dc_kw") is not None else None
+    losses, new_project = spec.get("losses"), spec["new_project"]
     module, inverter, weather = spec["module"], spec["inverter"], spec["weather"]
     design, direct, mode = spec.get("electrical_design"), spec.get("capacity"), weather["mode"]
     synthetic_weather, stem = (mode == "synthetic_from_site"), Path(new_project).stem
@@ -606,11 +573,22 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
         return _stop(result, "discovery")
     sizing_mode, auto_sizing_review = spec.get("sizing_mode", "strict"), False
     explicit_subarrays = spec.get("subarrays")
-    if explicit_subarrays is not None:
+    utility_plan = None
+    if is_utility:
+        from pvsyst_auto.modeling.resolve import apply_ground_resolution
+        res_out, stopped = _phase(result, "design_envelope", lambda: apply_ground_resolution(
+            store, spec=spec, components=components, result=result, preview_scene_out=preview_scene_out))
+        if stopped is not None: return stopped
+        spec, utility_plan, auto_sizing_review, res_blocked = res_out
+        if res_blocked: return _stop(result, "design_envelope")
+        if target is None and spec.get("target_dc_kw") is not None: target = float(spec["target_dc_kw"])
+    if utility_plan is not None:
+        flat_capacity = None
+    elif explicit_subarrays is not None:
         flat_capacity = None
         result["preview"]["envelope"] = {"status": "explicit_subarrays", "subarray_count": len(explicit_subarrays)}
     elif sizing_mode == "auto_from_components":
-        auto_opts = dict(spec.get("auto_sizing") or {})
+        auto_opts = {k: v for k, v in (spec.get("auto_sizing") or {}).items() if k != "slot_policy"}
         gl_flow = spec.get("ground_layout")
         asym_supported = scope in ("ground_sheds", "ground_tracker") and not (
             isinstance(gl_flow, dict) and (gl_flow.get("sub_orientations") or gl_flow.get("pvc_orientation_tolerance_deg") is not None)
@@ -645,9 +623,10 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
     else:
         flat_capacity = direct
         result["preview"]["envelope"] = {"status": "supplied", "capacity": dict(direct)}
-    utility_plan = None
     if is_utility:
-        if explicit_subarrays is not None:
+        if utility_plan is not None:
+            stopped = None
+        elif explicit_subarrays is not None:
             from pvsyst_auto.workflows.design_helpers import build_explicit_subarrays_plan
             gl_sub = (spec.get("ground_layout") or {}).get("sub_orientations")
             env_opts = {k: v for k, v in (spec.get("auto_sizing") or {}).items() if k in SUBARRAY_ENV_KEYS and v is not None}
@@ -889,10 +868,10 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
     result["status"] = "needs_review" if inherited_review or simulation["status"] == "needs_review" else ("prepared" if prepare_only else "completed")
     result["stage"] = simulation.get("stage") or ("prepared" if prepare_only else "completed")
     return result
-def simulate_design(cli, store, *, spec: dict, dry_run=True, allow_window_creation=None, verbose=False) -> DesignFlowResult:
+def simulate_design(cli, store, *, spec: dict, dry_run=True, allow_window_creation=None, verbose=False, preview_scene_out=None) -> DesignFlowResult:
     """Run the unified single-project design flow for one workspace."""
     with store.lock:
-        return compact_design_response(_design_flow(cli, store, spec, dry_run, allow_window_creation=allow_window_creation, verbose=verbose), verbose=verbose)
+        return compact_design_response(_design_flow(cli, store, spec, dry_run, allow_window_creation=allow_window_creation, verbose=verbose, preview_scene_out=preview_scene_out), verbose=verbose)
 def prepare_design_project(cli, store, *, spec: dict, dry_run=True, source_context=None, allow_window_creation=None, verbose=False) -> DesignFlowResult:
     """Prepare without an annual run; optional already-bound source provenance stays metadata."""
     with store.lock:

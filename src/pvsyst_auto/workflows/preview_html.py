@@ -837,7 +837,7 @@ def maybe_write_design_preview_html(
     workspace: Path,
     spec: dict[str, Any],
     prep_result: dict[str, Any],
-    overwrite: bool = False,
+    overwrite: bool = False, solved_preview_scene: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Optionally emit a pre-simulation standalone 3D site/terrain/array preview HTML from prepare_design_project."""
     if not preview_html_name:
@@ -878,7 +878,7 @@ def maybe_write_design_preview_html(
         scene["tables"] = g3d["tables"]
     elif isinstance(prev.get("tables"), list):
         scene["tables"] = prev["tables"]
-    if not scene.get("tables") and layout.get("pvc_name"): hydrate_pvc_preview_scene(workspace, layout, scene)
+    if not scene.get("tables") and (solved_preview_scene or layout.get("pvc_name")): hydrate_pvc_preview_scene(workspace, layout, scene, solved_preview_scene=solved_preview_scene)
     shd_mppt = u_sum.get("shade_aware_mppt") if isinstance(u_sum, dict) else None
     if isinstance(shd_mppt, dict) and shd_mppt.get("enabled"):
         if not scene.get("tables") and isinstance(shd_mppt.get("analyzed_tables"), list):

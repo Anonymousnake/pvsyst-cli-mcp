@@ -272,8 +272,9 @@ def pvsyst_simulate_design(
         from pvsyst_auto.workflows._cabling_feedback import preflight_design_cad_targets
         preflight_design_cad_targets(workspace=ws, dxf_output_name=dxf_output_name, sld_output_name=sld_output_name, dry_run=dry_run)
     prog.report(1, 3, f"Running synthesis & simulation (dry_run={dry_run})")
+    solved_preview_scene: dict[str, Any] = {}
     res = resolve_lazy_attr(globals(), "simulate_design", "pvsyst_auto.workflows.design")(
-        cli(), variant_store(), spec=spec_dict, dry_run=dry_run, verbose=verbose,
+        cli(), variant_store(), spec=spec_dict, dry_run=dry_run, verbose=verbose, preview_scene_out=solved_preview_scene,
     )
     prog.report(3, 3, f"Design finished ({res.get('status', 'done')})")
     if res.get("status") not in ("blocked", "error", "failed"):
@@ -295,6 +296,7 @@ def pvsyst_simulate_design(
             from pvsyst_auto.workflows.preview_html import maybe_write_design_preview_html
             res.update(maybe_write_design_preview_html(
                 preview_html_name=preview_html_name, workspace=ws, spec=spec_dict, prep_result=res, overwrite=False,
+                solved_preview_scene=(solved_preview_scene or None),
             ))
     return res
 

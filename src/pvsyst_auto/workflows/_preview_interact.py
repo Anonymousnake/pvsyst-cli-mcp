@@ -28,8 +28,22 @@ def sanitize_table_meta(tbl: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def hydrate_pvc_preview_scene(workspace: Path, layout: dict[str, Any], scene: dict[str, Any]) -> None:
-    """Populate 3D preview scene tables/obstacles/terrain from layout['pvc_name'] when scene['tables'] is empty."""
+def hydrate_pvc_preview_scene(
+    workspace: Path,
+    layout: dict[str, Any],
+    scene: dict[str, Any],
+    *,
+    solved_preview_scene: dict[str, Any] | None = None,
+) -> None:
+    """Populate 3D preview scene directly from SolvedDesign (preferred) or fallback to parsing layout['pvc_name']."""
+    if isinstance(solved_preview_scene, dict) and solved_preview_scene.get("tables"):
+        if not scene.get("tables"):
+            scene["tables"] = list(solved_preview_scene["tables"])
+        if not scene.get("obstacles") and solved_preview_scene.get("obstacles"):
+            scene["obstacles"] = list(solved_preview_scene["obstacles"])
+        if not scene.get("terrain_points") and not scene.get("terrain") and len(solved_preview_scene.get("terrain_points") or ()) >= 3:
+            scene["terrain_points"] = list(solved_preview_scene["terrain_points"])
+        return
     pvc_name = layout.get("pvc_name")
     if not pvc_name or scene.get("tables"):
         return

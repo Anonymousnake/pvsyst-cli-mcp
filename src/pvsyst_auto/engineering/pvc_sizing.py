@@ -25,20 +25,21 @@ def _choose_cluster_stringing(
     s_strict_max: int,
     s_ideal: int,
     target_modules: int | None = None,
+    max_str_per_mppt: int = 1,
 ) -> tuple[int, int] | None:
     """Pick (n_mod_serie, n_string_ch) with n_mod_serie * n_string_ch <= max_modules."""
     if max_modules < s_soft_min or s_soft_min > s_strict_max:
         return None
     cap = min(max_modules, target_modules) if (target_modules is not None and target_modules >= s_soft_min) else max_modules
-    best: tuple[tuple[int, int, int, int, int], tuple[int, int]] | None = None
+    best: tuple[tuple[int, int, int, int, int, int], tuple[int, int]] | None = None
     for s in range(s_soft_min, min(s_strict_max, cap) + 1):
         n_str = cap // s
         if n_str < 1:
             continue
         placed = s * n_str
         in_strict = 1 if s_strict_min <= s <= s_strict_max else 0
-        # Prefer: 1) higher placed modules (full-fill), 2) inside strict MPPT window,
-        # 3) closer to s_ideal, 4) fewer strings for cleaner MPPT allocation.
+        mppts_needed = max(1, math.ceil(n_str / max(1, max_str_per_mppt)))
+        even_mppt = 1 if (n_str % mppts_needed == 0) else 0
         if target_modules is not None:
             gap = -abs(placed - cap)
         else:
@@ -46,6 +47,7 @@ def _choose_cluster_stringing(
         score = (
             1 if (placed >= int(cap * 0.92)) else 0,
             in_strict,
+            even_mppt,
             gap,
             -abs(s - s_ideal),
             -n_str,
@@ -320,6 +322,24 @@ def _pack_blocks_onto_inverters(
                     f"{mppt_per_inv}-MPPT inverter; choose a smaller/1-MPPT inverter or combine orientations."
                 )
         else:
+            # Spread high-string-count blocks across any spare MPPTs on the shared inverter to reduce MPPT current.
+            while sum(b["n_inv_mppt"] for b in grp) < mppt_per_inv:
+                free = mppt_per_inv - sum(b["n_inv_mppt"] for b in grp)
+                best_b = max(
+                    (
+                        b for b in grp
+                        if any(
+                            b["n_string_ch"] % (b["n_inv_mppt"] + add) == 0
+                            for add in range(1, free + 1)
+                        )
+                    ),
+                    key=lambda b: (b["n_string_ch"] / max(1, b["n_inv_mppt"]), b["n_string_ch"]),
+                    default=None,
+                )
+                if best_b is None:
+                    break
+                add = next(a for a in range(1, free + 1) if best_b["n_string_ch"] % (best_b["n_inv_mppt"] + a) == 0)
+                best_b["n_inv_mppt"] += add
             for b in grp:
                 subarrays.append({
                     "orientation_id": b["orientation_id"],
@@ -353,237 +373,77 @@ def suggest_pvc_sizing(
     alpha_isc_pct_per_c: float | None = None,
     pvc_subset: str | None = None,
     pvc_coordinate_system: str | None = None,
+    slot_policy: str = "auto",
 ) -> dict[str, Any]:
-    """Inspect a workspace .pvc 3D scene and recommend drop-in spec.subarrays for pvsyst_simulate_design."""
-    ws = getattr(getattr(store, "components", None), "workspace", None)
-    if ws is None:
-        raise ValueError("pvc_name sizing requires a workspace-backed store")
-    tol = finite_number(pvc_orientation_tolerance_deg, "pvc_orientation_tolerance_deg", minimum=0.5, maximum=30.0)
-    t_min = finite_number(min_ambient_c, "min_ambient_c", minimum=-60.0, maximum=40.0)
-    t_op_min = finite_number(min_operating_c, "min_operating_c", minimum=-60.0, maximum=50.0)
-    t_op_max = finite_number(max_operating_c, "max_operating_c", minimum=10.0, maximum=100.0)
-    if not (t_min <= t_op_min <= t_op_max):
-        raise ValueError("Require min_ambient_c <= min_operating_c <= max_operating_c")
-    lo_r = finite_number(min_dc_ac_ratio, "min_dc_ac_ratio", minimum=0.5, maximum=2.0)
-    hi_r = finite_number(max_dc_ac_ratio, "max_dc_ac_ratio", minimum=lo_r, maximum=2.5)
-    eff_target_dc = finite_number(target_dc_kw, "target_dc_kw", minimum=0.1) if target_dc_kw is not None else None
+    """Inspect a workspace .pvc 3D scene and recommend drop-in spec.subarrays using the unified ground resolver."""
+    from pvsyst_auto.modeling.resolve import resolve_pvc_design
 
-    env = inspect_pan_ond_envelope(
-        store, pan_name=pan_name, ond_name=ond_name, voltage_standard=voltage_standard,
-        min_ambient_c=t_min, min_operating_c=t_op_min, max_operating_c=t_op_max,
-        max_dc_ac_ratio=hi_r, beta_voc_pct_per_c=beta_voc_pct_per_c,
-        beta_vmp_pct_per_c=beta_vmp_pct_per_c, alpha_isc_pct_per_c=alpha_isc_pct_per_c,
+    solved, backend_plan, diags = resolve_pvc_design(
+        store,
+        pan_name=pan_name,
+        ond_name=ond_name,
+        pvc_name=pvc_name,
+        pvc_orientation_tolerance_deg=pvc_orientation_tolerance_deg,
+        target_dc_kw=target_dc_kw,
+        voltage_standard=voltage_standard,
+        min_ambient_c=min_ambient_c,
+        min_operating_c=min_operating_c,
+        max_operating_c=max_operating_c,
+        min_dc_ac_ratio=min_dc_ac_ratio,
+        max_dc_ac_ratio=max_dc_ac_ratio,
+        beta_voc_pct_per_c=beta_voc_pct_per_c,
+        beta_vmp_pct_per_c=beta_vmp_pct_per_c,
+        alpha_isc_pct_per_c=alpha_isc_pct_per_c,
+        pvc_subset=pvc_subset,
+        pvc_coordinate_system=pvc_coordinate_system,
+        slot_policy=slot_policy,
     )
-    if env.get("status") != "ready":
-        return {"status": "blocked", "issues": env.get("issues", []), "warnings": env.get("warnings", [])}
-
-    from pvsyst_auto.components.store import electrical_inventory
-    from pvsyst_auto.pvobject import pan_validation_fields
-
-    _, _, pan_text = _resolve_loose_component(store.components, "PAN", pan_name)
-    _, _, ond_text = _resolve_loose_component(store.components, "OND", ond_name)
-    pan_elec = electrical_inventory("PAN", pan_text)
-    ond_elec = electrical_inventory("OND", ond_text)
-    pan_fields = pan_validation_fields(pan_text)
-
-    def _req_val(inv: dict[str, Any], name: str, kind: str) -> float:
-        entry = (inv.get("fields") or {}).get(name)
-        if isinstance(entry, dict) and entry.get("status") == "declared":
-            return float(entry["value"])
-        raise ValueError(f"{kind} does not declare a valid positive {name}")
-
-    pnom_w = _req_val(pan_elec, "PNom", "PAN")
-    voc_stc = _req_val(pan_elec, "Voc", "PAN")
-    vmp_stc = _req_val(pan_elec, "Vmp", "PAN")
-    imp_stc = _req_val(pan_elec, "Imp", "PAN")
-    isc_stc = _req_val(pan_elec, "ISC", "PAN")
-    v_max_mod = _req_val(pan_elec, "VMax" + voltage_standard, "PAN")
-    pnom_ac_kw = _req_val(ond_elec, "PNomConv", "OND")
-    vmpp_min = _req_val(ond_elec, "VMppMin", "OND")
-    vmpp_max = _req_val(ond_elec, "VMPPMax", "OND")
-    vabs_max = _req_val(ond_elec, "VAbsMax", "OND")
-    v_abs_limit = min(vabs_max, v_max_mod)
-    nb_mppt_f = (ond_elec.get("fields") or {}).get("NbMPPT") or {}
-    mppt_per_inv = max(1, int(nb_mppt_f["value"]) if nb_mppt_f.get("status") == "declared" else 1)
-    idc_f = (ond_elec.get("fields") or {}).get("IDCMax") or {}
-    idc_max = float(idc_f["value"]) if idc_f.get("status") == "declared" and float(idc_f["value"]) > 0 else None
-
-    def _pan_dim(fields: dict[str, Any], *keys: str, default: float) -> float:
-        for k in keys:
-            raw = fields.get(k)
-            if isinstance(raw, list) and raw:
-                item = raw[0]
-                raw = item[1] if isinstance(item, tuple) and len(item) >= 2 else item
-            if raw is not None:
-                try:
-                    val = float(raw)
-                    if val > 0:
-                        return val
-                except (TypeError, ValueError):
-                    pass
-        return default
-
-    w_m = _pan_dim(pan_fields, "Width", "LargApp", default=1.134)
-    h_m = _pan_dim(pan_fields, "Height", "LongApp", default=2.278)
-    mod_area = w_m * h_m
-
-    assumptions: list[str] = []
-    beta_voc = _infer_beta_voc_pct(pan_fields, voc_stc, beta_voc_pct_per_c, assumptions)
-    beta_vmp = finite_number(beta_vmp_pct_per_c, "beta_vmp_pct_per_c", minimum=-1.0, maximum=-0.05) if beta_vmp_pct_per_c is not None else DEFAULT_BETA_VMP_PCT_PER_C
-    alpha_isc = finite_number(alpha_isc_pct_per_c, "alpha_isc_pct_per_c", minimum=0.0, maximum=0.3) if alpha_isc_pct_per_c is not None else DEFAULT_ALPHA_ISC_PCT_PER_C
-
-    cold_voc = max(voc_stc, voc_stc * (1.0 + (beta_voc / 100.0) * (t_min - 25.0)))
-    cold_vmp = max(vmp_stc, vmp_stc * (1.0 + (beta_vmp / 100.0) * (t_op_min - 25.0)))
-    hot_vmp = min(vmp_stc, vmp_stc * (1.0 + (beta_vmp / 100.0) * (t_op_max - 25.0)))
-    mod_op_a = max(imp_stc, imp_stc * (1.0 + (alpha_isc / 100.0) * max(0.0, t_op_max - 25.0)))
-    mod_sc_a = max(isc_stc, isc_stc * (1.0 + (alpha_isc / 100.0) * max(0.0, t_op_max - 25.0)))
-
-    mppt_issues, uniform_isc = _inspect_ond_mppt_limits(ond_text)
-    if mppt_issues:
-        return {"status": "blocked", "issues": [{"field": "ond_name", "message": "; ".join(mppt_issues)}], "warnings": []}
-
-    mppt_op_a = (idc_max / mppt_per_inv) if (idc_max is not None and idc_max > 0) else max(mod_op_a * 2.0, (pnom_ac_kw * 1000.0 * 1.6) / (mppt_per_inv * max(vmpp_min, 0.5 * (vmpp_min + vmpp_max))))
-    max_spm = max(1, int(math.floor(mppt_op_a * 1.001 / mod_op_a)))
-    if uniform_isc is not None and uniform_isc > 0:
-        max_spm = max(1, min(max_spm, int(math.floor(uniform_isc * 1.001 / mod_sc_a))))
-
-    s_max = int(math.floor(v_abs_limit / cold_voc))
-    s_strict_max = min(s_max, int(math.floor(vmpp_max / cold_vmp)))
-    s_strict_min = max(1, int(math.ceil(vmpp_min / hot_vmp)))
-    s_soft_min = max(1, int(math.ceil((vmpp_min * 0.90) / hot_vmp)))
-    v_nom_center = 0.5 * (vmpp_min + vmpp_max)
-    s_ideal = max(s_strict_min, min(s_strict_max, int(round(v_nom_center / vmp_stc))))
-
-    parsed = parse_pvc_141(ws, pvc_name, pvc_subset=pvc_subset, coordinate_system=pvc_coordinate_system or "gis_enu")
-    if parsed["scene_kind"] == "mixed":
-        raise ValueError(f"{pvc_name} mixes fixed tables and trackers; pass pvc_subset='fixed' or 'tracker'")
-    if parsed["scene_kind"] == "fixed":
-        _, clusters = cluster_fixed_pvc_orientations(parsed["tables"], tol, is_south=(parsed.get("hemisphere") == "south"))
-        scope = "ground_sheds"
-        field_type = "RegularSheds"
-    else:
-        area_tot = sum(float(t.get("collector_area_m2") or (float(t.get("long_shed_m", 0)) * float(t.get("larg_shed_m", 0)))) for t in parsed["tables"])
-        mods_tot = sum(int(t.get("module_count") or 0) for t in parsed["tables"])
-        clusters = [{
-            "orientation_id": 1,
-            "tilt_deg": 0.0,
-            "azimuth_deg": float(parsed.get("dominant_axis_azimuth_deg") or 0.0),
-            "table_count": len(parsed["tables"]),
-            "module_count": mods_tot,
-            "collector_area_m2": round(area_tot, 4),
-            "label": "PVC_Tracker_1",
-        }]
-        scope = "ground_tracker"
-        field_type = "TrackHorizNSAxis"
-
-    cluster_summaries: list[dict[str, Any]] = []
-    total_max_mods = 0
-    for cl in clusters:
-        cl_area = float(cl["collector_area_m2"])
-        max_m = int(math.floor((cl_area * 1.001 + 1e-9) / mod_area))
-        total_max_mods += max_m
-        cluster_summaries.append({
-            "orientation_id": int(cl["orientation_id"]),
-            "label": str(cl.get("label") or f"PVC_Orient_{cl['orientation_id']}"),
-            "tilt_deg": round(float(cl["tilt_deg"]), 2),
-            "azimuth_deg": round(float(cl["azimuth_deg"]), 2),
-            "table_count": int(cl["table_count"]),
-            "collector_area_m2": round(cl_area, 2),
-            "max_modules": max_m,
-            "max_dc_kw": round(max_m * pnom_w / 1000.0, 3),
-        })
-
-    scale_ratio = 1.0
-    if eff_target_dc is not None and total_max_mods > 0:
-        max_dc = total_max_mods * pnom_w / 1000.0
-        if eff_target_dc < max_dc:
-            scale_ratio = eff_target_dc / max_dc
-
-    warnings: list[str] = []
-    mppt_blocks: list[dict[str, Any]] = []
-    total_placed_mods = 0
-    for cs in cluster_summaries:
-        max_m = cs["max_modules"]
-        tgt_m = max(s_soft_min, int(round(max_m * scale_ratio))) if scale_ratio < 0.999 else None
-        chosen = _choose_cluster_stringing(
-            max_m, s_soft_min=s_soft_min, s_strict_min=s_strict_min,
-            s_strict_max=s_strict_max, s_ideal=s_ideal, target_modules=tgt_m,
-        )
-        if chosen is None:
-            warnings.append(
-                f"Orientation #{cs['orientation_id']} ({cs['tilt_deg']}deg/{cs['azimuth_deg']}deg, max_modules={max_m}) "
-                f"is smaller than minimum legal string length ({s_soft_min}S) and was skipped."
-            )
-            cs["allocated_modules"] = 0
-            continue
-        n_mod, n_str = chosen
-        cs["allocated_modules"] = n_mod * n_str
-        cs["recommended_string_length"] = n_mod
-        cs["recommended_strings"] = n_str
-        total_placed_mods += n_mod * n_str
-        mppt_blocks.extend(_split_orientation_mppt_blocks(cs["orientation_id"], cs["label"], n_mod, n_str, max_spm))
-
-    if not mppt_blocks:
+    blocking = [d.to_issue() for d in diags if d.blocking]
+    warnings = [d.message for d in diags if not d.blocking]
+    if solved is None or backend_plan is None or blocking:
         return {
             "status": "blocked",
-            "issues": [{"field": "pvc_name", "message": f"No .pvc orientation can fit the minimum legal string length ({s_soft_min}S)."}],
-            "orientations": cluster_summaries,
+            "issues": blocking or [{"field": "pvc_name", "message": "Unable to resolve .pvc sizing."}],
+            "modeling_diagnostics": [d.to_dict() for d in diags],
             "warnings": warnings,
         }
-
-    total_dc_kw = round(total_placed_mods * pnom_w / 1000.0, 3)
-    recommended_subarrays = _pack_blocks_onto_inverters(
-        mppt_blocks, mppt_per_inv=mppt_per_inv, pnom_w=pnom_w, total_dc_kw=total_dc_kw,
-        pnom_ac_kw=pnom_ac_kw, max_dc_ac_ratio=hi_r,
-    )
-
-    # Self-verify against the exact runtime explicit-subarray and .pvc area validators.
-    from pvsyst_auto.workflows.design_helpers import build_explicit_subarrays_plan
-    pan_info = {"name": pan_name, "electrical": pan_elec}
-    ond_info = {"name": ond_name, "electrical": ond_elec}
-    verified_plan = build_explicit_subarrays_plan(
-        store, pan_info, ond_info, recommended_subarrays,
-        target_dc_kw=eff_target_dc, min_ambient_c=t_min, min_operating_c=t_op_min, max_operating_c=t_op_max,
-        orientations_count=len(clusters), voltage_standard=voltage_standard,
-        beta_voc_pct_per_c=beta_voc_pct_per_c, beta_vmp_pct_per_c=beta_vmp_pct_per_c, alpha_isc_pct_per_c=alpha_isc_pct_per_c,
-    )
-    build_pvc_explicit_subarray_blocks(
-        clusters, verified_plan["subarray_allocations"], field_type=field_type, pan_name=pan_name, ond_name=ond_name,
-        independent_mppt=True, pnom_ac_in_mppt=round(pnom_ac_kw / mppt_per_inv, 4), lid_loss=1.5, pmism_mpp=None,
-        module_quality_loss=None, dc_wiring_loss_pct=1.0, dc_wiring_resistance_mohm=0.0, module_area_m2=mod_area,
-    )
-
-    warnings.extend(verified_plan.get("warnings") or [])
-    dc_ac = verified_plan["dc_ac_ratio"]
-    if dc_ac < lo_r or dc_ac > hi_r:
-        warnings.append(f"Resulting DC/AC ratio ({dc_ac:.3f}) lies outside preferred [{lo_r:.2f}, {hi_r:.2f}]; review inverter count or model.")
-
+    orient_list = [
+        {
+            **o.to_dict(),
+            "max_modules": o.available_slots,
+            "allocated_modules": o.wired_modules,
+        }
+        for o in solved.orientations
+    ]
+    total_max_mods = solved.total_available_slots
+    verified_plan = solved.capacity_plan
     return {
         "status": "ready",
         "mode": "pvc_multi_orientation_subarrays",
+        "design_digest": solved.design_digest,
         "pvc_name": pvc_name,
-        "scope": scope,
-        "pvc_orientation_tolerance_deg": tol,
-        "orientations": cluster_summaries,
+        "scope": solved.intent.scope,
+        "pvc_orientation_tolerance_deg": solved.intent.pvc_orientation_tolerance_deg or float(pvc_orientation_tolerance_deg),
+        "orientations": orient_list,
+        "physical_inverters": [inv.to_dict() for inv in solved.physical_inverters],
+        "design_summary": solved.summary_dict(),
+        "backend_plan": backend_plan.to_dict(),
         "recommended": {
             "module_count": verified_plan["module_count"],
             "string_count": verified_plan["string_count"],
-            "inverter_count": verified_plan["inverter_count"],
-            "mppt_per_inverter": mppt_per_inv,
+            "inverter_count": solved.total_physical_inverters,
+            "mppt_per_inverter": solved.mppt_per_inverter,
             "installed_dc_kw": verified_plan["installed_dc_kw"],
-            "installed_ac_kw": verified_plan["installed_ac_kw"],
-            "dc_ac_ratio": dc_ac,
+            "installed_ac_kw": solved.total_ac_kw,
+            "dc_ac_ratio": verified_plan["dc_ac_ratio"],
             "max_3d_modules": total_max_mods,
+            "unwired_slots": solved.total_unwired_slots,
             "utilization_pct": round(100.0 * verified_plan["module_count"] / max(1, total_max_mods), 2),
         },
-        "recommended_subarrays": recommended_subarrays,
-        "drop_in_ground_layout": {
-            "pvc_name": pvc_name,
-            **({"pvc_orientation_tolerance_deg": tol} if scope == "ground_sheds" else {}),
-            **({"pvc_subset": pvc_subset} if pvc_subset else {}),
-        },
-        "string_window": {"soft_min": s_soft_min, "strict_min": s_strict_min, "ideal": s_ideal, "max": s_strict_max},
-        "assumptions": assumptions,
+        "recommended_subarrays": list(solved.subarrays),
+        "drop_in_ground_layout": dict(solved.resolved_layout),
+        "string_window": dict(solved.string_window),
+        "assumptions": list(solved.assumptions),
         "warnings": warnings,
         "issues": [],
     }

@@ -84,7 +84,10 @@ def _build_utility_kwargs(spec: dict, *, pan_name: str, ond_name: str, site_name
         face_mult = 2 if scope == "ground_dome" else 1
         scene_modules = face_mult * shed_count * module_rows * module_columns
         electrical_modules = int(plan["module_count"])
-        if scene_modules != electrical_modules:
+        reconciled_slots = plan.get("reconciled_available_slots")
+        if scene_modules != electrical_modules and not (
+            isinstance(reconciled_slots, int) and reconciled_slots == scene_modules and scene_modules >= electrical_modules
+        ):
             raise ValueError(
                 f"3D scene module count ({scene_modules} = {face_mult}x{shed_count}x{module_rows}x{module_columns}) "
                 f"disagrees with electrical module count ({electrical_modules}); "

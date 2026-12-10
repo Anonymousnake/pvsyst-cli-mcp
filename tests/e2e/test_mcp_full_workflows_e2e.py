@@ -1067,18 +1067,35 @@ End of PVObject pvModule
                     self.assertNotIn("diff", btr_done)
                     self.assertTrue(any("restart PVsyst GUI" in n for n in btr_done.get("notes", [])))
 
-                    # 3. Real PVsyst 8.1.7 multi-orientation .pvc + explicit subarrays simulation + interactive 3D preview
+                    # 3. Real PVsyst 8.1.7 SINGLE-CALL multi-orientation .pvc simulation (no manual subarrays copy, digest verified) + interactive 3D preview
+                    err, sim_pvc_dry = _decode(await session.call_tool("pvsyst_simulate_design", {
+                        "spec": {
+                            "scope": "ground_sheds",
+                            "new_project": "V050_PvcMulti.PRJ",
+                            "year": 1990,
+                            "sizing_mode": "auto_from_components",
+                            "module": {"file_name": "Lab_440W_Bifi.PAN"},
+                            "inverter": {"file_name": "Generic_50kW.OND"},
+                            "weather": {"mode": "existing", "sit_name": "Geneva_MN90.SIT", "met_name": "Geneva_MN90_SYN.MET"},
+                            "ground_layout": {"pvc_name": "V050_MultiRoof.pvc", "pvc_orientation_tolerance_deg": 3.0},
+                        },
+                        "dry_run": True,
+                    }))
+                    self.assertFalse(err, sim_pvc_dry)
+                    self.assertEqual(sim_pvc_dry["status"], "ready", sim_pvc_dry)
+                    self.assertEqual(sim_pvc_dry["design_digest"], pvc_sz["design_digest"])
+
                     err, sim_pvc = _decode(await session.call_tool("pvsyst_simulate_design", {
                         "spec": {
                             "scope": "ground_sheds",
                             "new_project": "V050_PvcMulti.PRJ",
                             "year": 1990,
-                            "target_dc_kw": pvc_sz["recommended"]["installed_dc_kw"],
+                            "sizing_mode": "auto_from_components",
+                            "expected_design_digest": sim_pvc_dry["design_digest"],
                             "module": {"file_name": "Lab_440W_Bifi.PAN"},
                             "inverter": {"file_name": "Generic_50kW.OND"},
                             "weather": {"mode": "existing", "sit_name": "Geneva_MN90.SIT", "met_name": "Geneva_MN90_SYN.MET"},
-                            "ground_layout": pvc_sz["drop_in_ground_layout"],
-                            "subarrays": pvc_sz["recommended_subarrays"],
+                            "ground_layout": {"pvc_name": "V050_MultiRoof.pvc", "pvc_orientation_tolerance_deg": 3.0},
                         },
                         "dry_run": False,
                         "preview_html_name": "v050_pvc_preview.html",
@@ -1086,6 +1103,8 @@ End of PVObject pvModule
                     self.assertFalse(err, sim_pvc)
                     self.assertIn(sim_pvc["status"], ("completed", "needs_review"), sim_pvc)
                     self.assertTrue(sim_pvc["native_consumption_verified"], sim_pvc)
+                    self.assertEqual(sim_pvc["design_digest"], pvc_sz["design_digest"])
+                    self.assertEqual(sim_pvc["design_summary"]["physical_inverter_count"], pvc_sz["recommended"]["inverter_count"])
                     self.assertGreater(sim_pvc["metrics"]["grid_energy_kwh"], 10_000.0)
                     self.assertGreater(sim_pvc.get("preview_html_table_count", 0), 0, sim_pvc)
                     prev_res = await session.read_resource("ui://pvsyst/preview/v050_pvc_preview.html")
@@ -1094,6 +1113,31 @@ End of PVObject pvModule
                     self.assertIn("_pickTableAtClientPos", prev_html)
                     self.assertIn("btnSolWinter", prev_html)
                     self.assertIn('"orientation_id":1', prev_html)
+                    self.assertIn('"series_modules":', prev_html)
+
+                    # 3b. Real PVsyst 8.1.7 SINGLE-CALL regular fixed-tilt 3D grid with unlocked shed_count/module_columns
+                    err, sim_reg = _decode(await session.call_tool("pvsyst_simulate_design", {
+                        "spec": {
+                            "scope": "ground_sheds",
+                            "new_project": "V051_RegAuto.PRJ",
+                            "year": 1990,
+                            "target_dc_kw": 100.0,
+                            "tilt": 20.0,
+                            "azimuth": 0.0,
+                            "sizing_mode": "auto_from_components",
+                            "module": {"file_name": "Lab_440W_Bifi.PAN"},
+                            "inverter": {"file_name": "Generic_50kW.OND"},
+                            "weather": {"mode": "existing", "sit_name": "Geneva_MN90.SIT", "met_name": "Geneva_MN90_SYN.MET"},
+                            "ground_layout": {"model_mode": "3d", "pitch_m": 8.0, "module_rows": 2},
+                        },
+                        "dry_run": False,
+                    }))
+                    self.assertFalse(err, sim_reg)
+                    self.assertIn(sim_reg["status"], ("completed", "needs_review"), sim_reg)
+                    self.assertTrue(sim_reg["native_consumption_verified"], sim_reg)
+                    self.assertEqual(sim_reg["design_summary"]["resolved_layout"]["module_rows"], 2)
+                    self.assertEqual(sim_reg["design_summary"]["unwired_slots"], 0)
+                    self.assertGreater(sim_reg["metrics"]["grid_energy_kwh"], 50_000.0)
 
                     # 4. Auto-sized grid storage (target_usable_kwh=80 kWh) on our new multi-orient project -> real CLI sim
                     err, st_done = _decode(await session.call_tool("pvsyst_create_grid_storage_system", {

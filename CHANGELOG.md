@@ -2,6 +2,13 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.51.0 — Unified Single-Call Ground Modeling & 3-Way Reconciliation
+- **Unified Ground Modeling Engine (`src/pvsyst_auto/modeling/`)**: Added internal `DesignIntent`, `SolvedDesign`, and `BackendPlan` contracts (`contracts.py`, `diagnostics.py`, `electrical.py`, `resolve.py`) so `pvsyst_suggest_sizing`, `pvsyst_simulate_design`, 3D WebGL preview, BOM, and `.VC0` synthesis share one resolved electrical/3D model.
+- **Single-Call `.pvc` & Regular Fixed-Array Design (`pvsyst_simulate_design`)**: Pass `ground_layout.pvc_name` with `sizing_mode="auto_from_components"` (and optional `target_dc_kw=None` for full-fill) directly to `pvsyst_simulate_design` without manually copying `recommended_subarrays` between tools; regular fixed 3D arrays automatically solve unlocked `shed_count`/`module_rows`/`module_columns` to match electrical string counts while preserving caller-locked dimensions.
+- **Per-Orientation Slot Reconciliation & Physical Inverter Ledger**: Every resolved design reports `available_slots`, `installed_modules`, `wired_modules`, `unwired_slots`, `unwired_reason`, `collector_area_m2`, and `electrical_area_m2` per orientation, plus `physical_inverters` (counting shared inverter AC capacity exactly once) and `auto_sizing.slot_policy` (`auto` / `locked` / `allow_empty_slots`).
+- **SHA-256 `design_digest` Drift Guard**: Both `pvsyst_suggest_sizing` and `pvsyst_simulate_design(dry_run=true)` emit a deterministic `design_digest` covering geometry, component file bytes, and sizing limits; pass `expected_design_digest` on `dry_run=false` to block execution if any asset changed.
+- **Structured 3-Tier Pre-Sim Diagnostics**: Classifies pre-simulation findings into `physical_infeasible`, `backend_unsupported`, and `cli_unverified_warning` with plain PV engineering explanations.
+
 ## v0.50.0 — Engineering Ergonomics, MCP Progress & Interactive 3D Inspector
 - **`.pvc` 3D Scene Sizing (`pvsyst_suggest_sizing`)**: Added `pvc_name`, `pvc_orientation_tolerance_deg`, and `pvc_subset` support (`src/pvsyst_auto/engineering/pvc_sizing.py`) to inspect multi-orientation `.pvc` clusters (`max_modules`, collector area) and emit self-validated drop-in `spec.subarrays` (with automatic short-string sizing & `power_sharing_inverter_id` packing).
 - **Auto BESS `S × P` Sizing (`pvsyst_create_grid_storage_system`)**: Extended `BatteryPackDesign` (`src/pvsyst_auto/energy/_bess_auto_sp.py`) with `target_usable_kwh` / `target_nominal_kwh` and optional `target_pack_voltage_v` (defaulting to ~400 V for `<= 50 kWh` and ~750 V for C&I `> 50 kWh`), automatically solving power-compliant `NBattSerie × NBattParall` with exact `battery_auto_sizing` deviation reporting.

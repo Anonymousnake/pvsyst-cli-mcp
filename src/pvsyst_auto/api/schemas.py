@@ -277,9 +277,9 @@ class GroundLayoutRequest(_StrictModel):
     model_mode: Literal["unlimited", "3d"] | None = None
     pitch_m: StrictNum | None = None
     collector_width_m: StrictNum | None = None
-    shed_count: Annotated[StrictInt, Field(ge=1, le=1000)] = 10
-    module_rows: Annotated[StrictInt, Field(ge=1, le=20)] = 2
-    module_columns: Annotated[StrictInt, Field(ge=1, le=500)] = 25
+    shed_count: Annotated[StrictInt, Field(ge=1, le=1000)] | None = None
+    module_rows: Annotated[StrictInt, Field(ge=1, le=20)] | None = None
+    module_columns: Annotated[StrictInt, Field(ge=1, le=500)] | None = None
     module_orientation: Literal["portrait", "landscape"] = "portrait"
     spacing_x_m: StrictNum = 0.02
     spacing_y_m: StrictNum = 0.02
@@ -338,6 +338,7 @@ class AutoSizingOptions(_StrictModel):
     beta_vmp_pct_per_c: StrictNum | None = None
     alpha_isc_pct_per_c: StrictNum | None = None
     allow_asymmetric_mppt: StrictBool | None = None
+    slot_policy: Literal["auto", "locked", "allow_empty_slots"] | None = None
 
 class TransformerCableSpec(_StrictModel):
     """MV or HV outgoing collection/transmission cable specification."""
@@ -467,6 +468,7 @@ class SingleDesignRequest(_StrictModel):
     subarrays: Annotated[list[ExplicitSubarraySpec], Field(min_length=1, max_length=32)] | None = None
     shade_aware_mppt: StrictBool = False
     shade_mppt_groups: Annotated[StrictInt, Field(ge=2, le=12)] | None = None
+    expected_design_digest: StrictStr | None = None
 class SourceTextRequest(_StrictModel):
     """One caller-declared source; its text is checked here and never returned."""
     kind: Literal["manufacturer", "site", "assumption"]
