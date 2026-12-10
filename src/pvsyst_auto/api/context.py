@@ -17,6 +17,7 @@ from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent
+from pvsyst_auto._response_compact import order_response_keys
 from pvsyst_auto.api._schema_compact import compact_tool_schema, register_schema_resources
 from pvsyst_auto.native.cli import PVsystCLI, PVsystError, REPORT_PAGES, VAR_GROUPS
 from pvsyst_auto.project.paths import VARIANT_ID_RE, workspace_file
@@ -675,7 +676,7 @@ def categorized_tool(meta: dict[str, Any] | None = None):
         @wraps(func)
         def guarded(*args, **kwargs):
             try:
-                return func(*args, **kwargs)
+                return order_response_keys(func(*args, **kwargs))
             except _REPORTED_ERRORS as exc:
                 raise _tool_error(exc) from None
 

@@ -500,11 +500,11 @@ def _synthesize_inline_component(comp_store, item: dict[str, Any], *, dry_run: b
 
 
 def run_feasibility_study(
-    cli, store, *, spec: dict[str, Any], dry_run: bool = True, confirm: bool = False,
+    cli, store, *, spec: dict[str, Any], dry_run: bool = True, confirm: bool = False, verbose: bool = False,
 ) -> dict[str, Any]:
     """Preview or execute a full end-to-end PV / PV+BESS feasibility study."""
-    if type(dry_run) is not bool or type(confirm) is not bool:
-        raise ValueError("dry_run and confirm must be strict booleans")
+    if type(dry_run) is not bool or type(confirm) is not bool or type(verbose) is not bool:
+        raise ValueError("dry_run, confirm, and verbose must be strict booleans")
     if not dry_run and not confirm:
         raise ValueError("Executing pvsyst_run_feasibility_study (dry_run=False) requires confirm=True")
 
@@ -577,7 +577,7 @@ def run_feasibility_study(
         if installed_dc_kw is None and design_spec.get("target_dc_kw") is not None:
             installed_dc_kw = float(design_spec["target_dc_kw"])
         design_call = {**design_spec, "p50_p90": spec["p50_p90"]} if (spec.get("p50_p90") is not None and "p50_p90" not in design_spec) else design_spec
-        sim_result = simulate_design(cli, store, spec=design_call, dry_run=dry_run)
+        sim_result = simulate_design(cli, store, spec=design_call, dry_run=dry_run, verbose=verbose)
         sim_status = sim_result.get("status", "unknown")
         if sim_status in ("blocked", "failed", "ready_for_weather"):
             stages.append({"stage": "simulation", "status": sim_status, "issues": sim_result.get("issues")})
@@ -668,7 +668,7 @@ def run_feasibility_study(
                 bess_params=bess_cfg.get("bess_params"), pcs_capex_per_kw=pcs_capex_kw,
                 rank_by=bess_cfg.get("rank_by") or "npv", verify_top_k=verify_k,
                 verify_config=bess_cfg.get("verify_config"), catalog_bess=bess_cfg.get("catalog_bess"),
-                dry_run=dry_run, confirm=confirm,
+                dry_run=dry_run, confirm=confirm, verbose=True,
             )
             stages.append({"stage": "bess_optimization", "status": bess_result["status"], "evaluated_count": bess_result["evaluated_count"], "best": (bess_result.get("best") or {}).get("label")})
             if diag_result is not None and isinstance(bess_result.get("best"), dict) and float(bess_result["best"].get("bess_kwh") or 0.0) > 0:
@@ -894,4 +894,5 @@ def run_feasibility_study(
         out["ageing_sweep"] = ageing_sweep_result
     if top_p50 is not None:
         out["p50_p90"] = top_p50
-    return out
+    from pvsyst_auto._response_compact import compact_feasibility_response
+    return compact_feasibility_response(out, verbose=verbose)

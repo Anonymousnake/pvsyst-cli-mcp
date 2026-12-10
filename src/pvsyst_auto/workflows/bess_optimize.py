@@ -314,6 +314,7 @@ def optimize_bess_sizing(
     catalog_bess: dict[str, Any] | None = None,
     dry_run: bool = True,
     confirm: bool = False,
+    verbose: bool = False,
 ) -> dict[str, Any]:
     """Run Stage 1 fast PV+BESS grid optimization and optional Stage 2 PVsystCLI verification."""
     dc_kw = _finite(installed_dc_kw, "installed_dc_kw", minimum=0.01)
@@ -322,8 +323,8 @@ def optimize_bess_sizing(
         raise ValueError(f"rank_by must be one of {_VALID_RANK_BY}")
     if type(verify_top_k) is not int or not 0 <= verify_top_k <= 5:
         raise ValueError("verify_top_k must be an integer in 0..5")
-    if type(dry_run) is not bool or type(confirm) is not bool:
-        raise ValueError("dry_run and confirm must be strict booleans")
+    if type(dry_run) is not bool or type(confirm) is not bool or type(verbose) is not bool:
+        raise ValueError("dry_run, confirm, and verbose must be strict booleans")
 
     if not isinstance(bess_kwh_values, list) or not 1 <= len(bess_kwh_values) <= 20:
         raise ValueError("bess_kwh_values must contain 1..20 numbers")
@@ -891,4 +892,5 @@ def optimize_bess_sizing(
                 "soc_pct": [round(v, 2) for v in sd["soc_pct"]],
                 "curtailed_kw": [round(v, 3) for v in sd["curtailed_kw"]],
             }
-    return out_payload
+    from pvsyst_auto._response_compact import compact_bess_response
+    return compact_bess_response(out_payload, verbose=verbose)

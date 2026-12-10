@@ -1,0 +1,318 @@
+"""Shared high-signal key ordering and default response compaction helpers.
+
+All MCP tools pass through ``order_response_keys`` so truncated host previews
+always expose status, issues, warnings, metrics, and artifact paths first, while
+heavy nested payloads (preview, diff, inherited fields/curves, large candidate
+grids, 8,760-step telemetry, 49-point horizon profiles) sit at the tail and are
+folded by default unless ``verbose=True`` is requested.
+"""
+from __future__ import annotations
+
+import math
+from typing import Any
+
+_FRONT_KEYS: tuple[str, ...] = (
+    "status",
+    "phase",
+    "stage",
+    "dry_run",
+    "component_created",
+    "prepared",
+    "native_consumption_verified",
+    "issues",
+    "warnings",
+    "notes",
+    "next_step",
+    "requires_acknowledgement",
+    "executive_summary",
+    "recommended",
+    "best",
+    "metrics",
+    "battery_bank",
+    "orientations",
+    "utility_summary",
+    "physical_diagnostics",
+    "defaulted_fields",
+    "recommended_web_queries",
+    "artifacts",
+)
+
+_TAIL_KEYS: tuple[str, ...] = (
+    "selected",
+    "horizon",
+    "preview",
+    "scene_preflight",
+    "runs",
+    "diff_lines",
+    "diff_truncated",
+    "diff",
+    "inherited_fields_summary",
+    "inherited_fields",
+    "inherited_curves_summary",
+    "inherited_curves",
+    "provenance",
+    "tou_schedule_plan",
+    "heatmap",
+    "pareto_frontier",
+    "pareto_front",
+    "pareto_optimization",
+    "candidates_total",
+    "candidates_truncated",
+    "all_candidates",
+    "candidates",
+    "spot_dispatch_telemetry_summary",
+    "spot_dispatch_telemetry",
+)
+
+_FRONT_SET = frozenset(_FRONT_KEYS)
+_TAIL_SET = frozenset(_TAIL_KEYS)
+
+
+def order_response_keys(payload: Any) -> Any:
+    """Return a shallow dict copy with high-signal keys first and bulky detail keys last."""
+    if not isinstance(payload, dict):
+        return payload
+    ordered: dict[str, Any] = {}
+    for k in _FRONT_KEYS:
+        if k in payload:
+            ordered[k] = payload[k]
+    for k, v in payload.items():
+        if k not in _FRONT_SET and k not in _TAIL_SET:
+            ordered[k] = v
+    for k in _TAIL_KEYS:
+        if k in payload:
+            ordered[k] = payload[k]
+    return ordered
+
+
+def summarize_horizon(horizon: Any) -> Any:
+    """Fold bulky 49-point horizon point arrays into compact elevation statistics."""
+    if not isinstance(horizon, dict):
+        return horizon
+    out = dict(horizon)
+    pts = out.get("points")
+    if isinstance(pts, list):
+        elevs: list[float] = []
+        for pt in pts:
+            val: Any = None
+            if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                val = pt[1]
+            elif isinstance(pt, dict):
+                val = pt.get("elevation_deg", pt.get("elevation", pt.get("height_deg")))
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                elevs.append(float(val))
+        out.pop("points", None)
+        out["point_count"] = len(pts)
+        if elevs:
+            out["min_elev_deg"] = round(min(elevs), 2)
+            out["max_elev_deg"] = round(max(elevs), 2)
+        out["points_omitted"] = True
+    for nested_key in ("before", "after"):
+        if isinstance(out.get(nested_key), dict):
+            out[nested_key] = summarize_horizon(out[nested_key])
+    return out
+
+
+def compact_component_response(
+    result: dict[str, Any],
+    *,
+    dry_run: bool,
+    verbose: bool = False,
+) -> dict[str, Any]:
+    """Compact build_sourced_component outputs (full audit data already persists to .sources.json)."""
+    if verbose or not isinstance(result, dict):
+        return order_response_keys(result)
+    out = dict(result)
+    if isinstance(inf := out.pop("inherited_fields", None), dict):
+        field_count = sum(len(v) for v in inf.values() if isinstance(v, dict))
+        out["inherited_fields_summary"] = {"blocks": len(inf), "fields": field_count}
+    if isinstance(ic := out.pop("inherited_curves", None), dict):
+        items = ic.get("items") or []
+        curves = {
+            str(it["path"]): int(it.get("point_count", len(it.get("points") or [])))
+            for it in items
+            if isinstance(it, dict) and it.get("path")
+        }
+        summary: dict[str, Any] = {"count": len(items), "curves": curves}
+        if ic.get("errors"):
+            summary["errors"] = list(ic["errors"])
+        out["inherited_curves_summary"] = summary
+    if isinstance(prov := out.get("provenance"), list):
+        out["provenance"] = [
+            {k: item[k] for k in ("field", "sourceID", "source_id", "value", "unit") if k in item}
+            if isinstance(item, dict)
+            else item
+            for item in prov
+        ]
+    if isinstance(diff := out.get("diff"), str):
+        if not isinstance(out.get("diff_lines"), int):
+            out["diff_lines"] = len(diff.splitlines())
+        if dry_run:
+            was_trunc = bool(out.get("diff_truncated")) or len(diff) > 1200
+            out["diff"] = diff[:1200]
+            out["diff_truncated"] = was_trunc
+        else:
+            out.pop("diff", None)
+            out.pop("diff_truncated", None)
+    return order_response_keys(out)
+
+
+def _finite_list(values: Any) -> list[float]:
+    if not isinstance(values, list):
+        return []
+    return [float(v) for v in values if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)]
+
+
+def compact_bess_response(payload: dict[str, Any], *, verbose: bool = False) -> dict[str, Any]:
+    """Keep Top-10 + baseline + Pareto candidates and fold 8,760-step spot telemetry by default."""
+    if verbose or not isinstance(payload, dict):
+        return order_response_keys(payload)
+    out = dict(payload)
+    if isinstance(cands := out.get("candidates"), list):
+        out["candidates_total"] = len(cands)
+        pareto_labels = {
+            str(p.get("label"))
+            for p in (out.get("pareto_frontier") or [])
+            if isinstance(p, dict) and p.get("label")
+        }
+        kept: list[Any] = []
+        for idx, cand in enumerate(cands):
+            is_top = idx < 10
+            raw_kwh = cand.get("bess_kwh") if isinstance(cand, dict) else None
+            is_base = (
+                isinstance(raw_kwh, (int, float))
+                and not isinstance(raw_kwh, bool)
+                and math.isfinite(raw_kwh)
+                and raw_kwh <= 0.0
+            )
+            is_pareto = isinstance(cand, dict) and str(cand.get("label") or "") in pareto_labels
+            if is_top or is_base or is_pareto:
+                kept.append(cand)
+        out["candidates"] = kept
+        out["candidates_truncated"] = len(kept) < len(cands)
+
+    if isinstance(tel := out.pop("spot_dispatch_telemetry", None), dict):
+        raw_steps = max(
+            (len(tel[k]) for k in ("bess_power_kw", "imp_rates", "exp_rates", "soc_pct", "curtailed_kw") if isinstance(tel.get(k), list)),
+            default=0,
+        )
+        imp = _finite_list(tel.get("imp_rates"))
+        pwr = _finite_list(tel.get("bess_power_kw"))
+        soc = _finite_list(tel.get("soc_pct"))
+        curt = _finite_list(tel.get("curtailed_kw"))
+        summary: dict[str, Any] = {
+            "label": tel.get("label"),
+            "strategy": tel.get("strategy"),
+            "dt_hours": tel.get("dt_hours"),
+            "steps": raw_steps,
+            "series_omitted": True,
+            "hint": "Pass verbose=true to pvsyst_optimize_bess_sizing to include full hourly spot_dispatch_telemetry arrays.",
+        }
+        if imp:
+            summary["min_import_rate"] = round(min(imp), 5)
+            summary["max_import_rate"] = round(max(imp), 5)
+        if pwr:
+            summary["peak_discharge_kw"] = round(max(0.0, max(pwr)), 3)
+            summary["peak_charge_kw"] = round(max(0.0, -min(pwr)), 3)
+        if soc:
+            summary["min_soc_pct"] = round(min(soc), 2)
+            summary["max_soc_pct"] = round(max(soc), 2)
+        if curt:
+            summary["peak_curtailed_kw"] = round(max(curt), 3)
+        out["spot_dispatch_telemetry_summary"] = summary
+
+    return order_response_keys(out)
+
+
+def bess_report_compaction_warnings(bess_optimization: Any) -> list[str]:
+    """Return explicit report warnings when given a compacted BESS optimization payload."""
+    if not isinstance(bess_optimization, dict):
+        return []
+    warnings: list[str] = []
+    tel_sum = bess_optimization.get("spot_dispatch_telemetry_summary")
+    if (
+        isinstance(tel_sum, dict)
+        and tel_sum.get("series_omitted")
+        and not isinstance(bess_optimization.get("spot_dispatch_telemetry"), dict)
+    ):
+        warnings.append(
+            "bess_optimization omits hourly spot_dispatch_telemetry series (default compact mode); "
+            "re-run pvsyst_optimize_bess_sizing(verbose=true) to embed hourly spot dispatch charts/sheets."
+        )
+    if bess_optimization.get("candidates_truncated"):
+        total = bess_optimization.get("candidates_total")
+        kept = len(bess_optimization.get("candidates") or [])
+        warnings.append(
+            f"bess_optimization contains a compacted candidate subset ({kept} of {total} evaluated; "
+            "Top-10 + baseline + Pareto); pass verbose=true to pvsyst_optimize_bess_sizing for the full table."
+        )
+    return warnings
+
+
+def compact_house_response(payload: dict[str, Any], *, verbose: bool = False) -> dict[str, Any]:
+    """Trim redundant run diagnostics/stdout mirrors on house task responses when verbose=False."""
+    if verbose or not isinstance(payload, dict):
+        return order_response_keys(payload)
+    out = dict(payload)
+    if isinstance(runs := out.get("runs"), list):
+        slim_runs: list[Any] = []
+        for entry in runs:
+            if not isinstance(entry, dict):
+                slim_runs.append(entry)
+                continue
+            item = {k: v for k, v in entry.items() if k != "native"}
+            if isinstance(nat := entry.get("native"), dict):
+                item["native"] = {
+                    k: nat[k]
+                    for k in ("seconds", "warnings", "transient_retries", "csv", "pdf", "exit_code", "returncode", "duration_s")
+                    if k in nat
+                }
+            slim_runs.append(item)
+        out["runs"] = slim_runs
+    if out.get("phase") == "completed" and isinstance(sp := out.get("scene_preflight"), dict):
+        out["scene_preflight"] = {
+            k: sp[k]
+            for k in ("status", "issues", "warnings", "table_count", "module_count", "orientation_count")
+            if k in sp
+        }
+    return order_response_keys(out)
+
+
+def _item_key(entry: Any) -> tuple[str, Any] | None:
+    if not isinstance(entry, dict):
+        return None
+    for k in ("candidate_index", "label", "id"):
+        if entry.get(k) is not None:
+            return (k, entry[k])
+    return None
+
+
+def compact_feasibility_response(payload: dict[str, Any], *, verbose: bool = False) -> dict[str, Any]:
+    """Compact nested BESS/Pareto payloads in feasibility study returns after reports are built."""
+    if verbose or not isinstance(payload, dict):
+        return order_response_keys(payload)
+    out = dict(payload)
+    if isinstance(out.get("bess_optimization"), dict):
+        out["bess_optimization"] = compact_bess_response(out["bess_optimization"], verbose=False)
+    if isinstance(po := out.get("pareto_optimization"), dict):
+        list_key = "all_candidates" if isinstance(po.get("all_candidates"), list) else ("candidates" if isinstance(po.get("candidates"), list) else None)
+        if list_key is not None and len(po_cands := po[list_key]) > 12:
+            keep_keys: set[tuple[str, Any]] = set()
+            for f in po.get("pareto_front") or ():
+                if (k := _item_key(f)) is not None:
+                    keep_keys.add(k)
+            champs = po.get("champions")
+            if isinstance(champs, dict):
+                for ch in champs.values():
+                    if (k := _item_key(ch)) is not None:
+                        keep_keys.add(k)
+            kept = [
+                c for idx, c in enumerate(po_cands)
+                if idx < 10 or ((ck := _item_key(c)) is not None and ck in keep_keys)
+            ]
+            po_copy = dict(po)
+            po_copy["candidates_total"] = len(po_cands)
+            po_copy["candidates_truncated"] = len(kept) < len(po_cands)
+            po_copy[list_key] = kept
+            out["pareto_optimization"] = po_copy
+    return order_response_keys(out)

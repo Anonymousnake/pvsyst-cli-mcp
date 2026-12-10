@@ -83,6 +83,7 @@ class AsymmetricMpptSizingTests(unittest.TestCase):
             self.cli,
             self.store,
             dry_run=False,
+            verbose=True,
             spec={
                 "scope": "ground_sheds",
                 "new_project": "AsymCase1.PRJ",
@@ -176,6 +177,7 @@ class AsymmetricMpptSizingTests(unittest.TestCase):
             cli2,
             self.store,
             dry_run=False,
+            verbose=True,
             spec={
                 "scope": "ground_tracker",
                 "new_project": "AsymCase2Trk.PRJ",

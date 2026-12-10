@@ -113,9 +113,10 @@ def pvsyst_optimize_bess_sizing(
     catalog_bess: dict[StrictStr, Any] | None = None,
     dry_run: StrictBool = True,
     confirm: StrictBool = False,
+    verbose: StrictBool = False,
 ) -> dict:
     """Use to optimize hybrid PV+BESS battery energy (kWh), PCS power (kW), and dispatch strategy economics (use pvsyst_run_batch_sweep for general PV physical sweeps).
-    Stage 1 runs a Rust-accelerated grid sweep with Pareto frontier and heatmap; optional Stage 2 (verify_top_k 1..5 with dry_run=false and confirm=true) runs PVsystCLI to reconcile exact KPIs."""
+    Stage 1 runs a Rust-accelerated grid sweep with Pareto frontier and heatmap; optional Stage 2 (verify_top_k 1..5 with dry_run=false and confirm=true) runs PVsystCLI to reconcile exact KPIs. Pass verbose=true to include full candidate grids and hourly spot_dispatch_telemetry arrays for standalone pvsyst_generate_report embedding."""
     current = cli()
     return resolve_lazy_attr(globals(), "optimize_bess_sizing", "pvsyst_auto.workflows.bess_optimize")(
         workspace=current.workspace,
@@ -137,6 +138,7 @@ def pvsyst_optimize_bess_sizing(
         catalog_bess=dict(catalog_bess) if catalog_bess is not None else None,
         dry_run=dry_run,
         confirm=confirm,
+        verbose=verbose,
     )
 
 

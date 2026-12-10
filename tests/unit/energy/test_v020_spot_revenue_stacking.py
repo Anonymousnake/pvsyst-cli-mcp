@@ -268,16 +268,31 @@ class TestV020SpotAndRevenueStacking(unittest.TestCase):
                     tariff=tariff, financial=financial, verify_top_k=1,
                 )
 
-            # 2) Full 8760h spot DP + rolling sweep
-            opt = optimize_bess_sizing(
+            # 2) Full 8760h spot DP + rolling sweep (default compact omits 8760-element telemetry arrays)
+            opt_compact = optimize_bess_sizing(
                 workspace=ws, baseline_csv="spot_base.csv", installed_dc_kw=500.0,
                 bess_kwh_values=[0, 400, 800], pcs_kw_values=[200],
                 strategies=["spot_dp", "spot_rolling"],
                 tariff=tariff, financial=financial,
                 bess_params={"degradation_cost_per_kwh": 0.05, "dp_soc_steps": 21, "rolling_horizon_hours": 24, "rolling_step_hours": 6},
             )
+            self.assertEqual(opt_compact["status"], "completed")
+            self.assertIn("spot_price_summary", opt_compact)
+            self.assertNotIn("spot_dispatch_telemetry", opt_compact)
+            self.assertEqual(opt_compact["spot_dispatch_telemetry_summary"]["steps"], 8760)
+            self.assertTrue(opt_compact["spot_dispatch_telemetry_summary"]["series_omitted"])
+            self.assertIn("revenue_stacking", opt_compact["best"])
+
+            # verbose=True expands full 8,760-step telemetry for standalone report embedding
+            opt = optimize_bess_sizing(
+                workspace=ws, baseline_csv="spot_base.csv", installed_dc_kw=500.0,
+                bess_kwh_values=[0, 400, 800], pcs_kw_values=[200],
+                strategies=["spot_dp", "spot_rolling"],
+                tariff=tariff, financial=financial,
+                bess_params={"degradation_cost_per_kwh": 0.05, "dp_soc_steps": 21, "rolling_horizon_hours": 24, "rolling_step_hours": 6},
+                verbose=True,
+            )
             self.assertEqual(opt["status"], "completed")
-            self.assertIn("spot_price_summary", opt)
             self.assertIn("spot_dispatch_telemetry", opt)
             self.assertEqual(len(opt["spot_dispatch_telemetry"]["bess_power_kw"]), 8760)
             self.assertIn("revenue_stacking", opt["best"])

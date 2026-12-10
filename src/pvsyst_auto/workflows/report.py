@@ -843,7 +843,7 @@ def generate_report(
     generated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     primary_meta = f" · {html.escape(t['primary_label'])}: {html.escape(primary['label'])}" if len(parsed_scenarios) > 1 else ""
 
-    all_w = list(dict.fromkeys([*(w for sc in parsed_scenarios for w in (sc["stats"].get("warnings") or ())), *(w for sc in parsed_scenarios for w in ((econ_by_label.get(sc["label"]) or {}).get("warnings") or ()))]))
+    all_w = list(dict.fromkeys([*(w for sc in parsed_scenarios for w in (sc["stats"].get("warnings") or ())), *(w for sc in parsed_scenarios for w in ((econ_by_label.get(sc["label"]) or {}).get("warnings") or ())), *(__import__("pvsyst_auto._response_compact", fromlist=["bess_report_compaction_warnings"]).bess_report_compaction_warnings(bess_optimization))]))
     warn_html = (f"<div class='card' style='border-left:4px solid #d97706;background:#fffbeb;'><strong>Warnings:</strong> {html.escape(' | '.join(all_w))}</div>") if all_w else ""
     gate_html = render_confidence_gate_html(active_gate, language=language)
     ab_html = render_ab_retry_html(closed_loop_verification, language=language)

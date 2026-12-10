@@ -357,6 +357,7 @@ def pvsyst_run_feasibility_study(
     spec: FeasibilityStudyRequest,
     dry_run: StrictBool = True,
     confirm: StrictBool = False,
+    verbose: StrictBool = False,
 ) -> dict:
     """Use for a one-shot end-to-end C&I PV or PV+BESS feasibility study chaining synthesis, simulation/reuse, diagnostics, TOU/BESS sizing, economics, and Plotly HTML report.
     Defaults to dry_run=true; requires dry_run=false and confirm=true to write."""
@@ -369,6 +370,7 @@ def pvsyst_run_feasibility_study(
         spec=dumped,
         dry_run=dry_run,
         confirm=confirm,
+        verbose=verbose,
     )
 
 

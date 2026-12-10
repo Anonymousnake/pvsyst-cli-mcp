@@ -849,6 +849,7 @@ class SuggestSizingTests(unittest.TestCase):
             self.assertEqual((ran["status"], ran["stage"]), ("needs_review", "completed"))
             self.assertTrue(ran["native_consumption_verified"])
             self.assertTrue(ran["sizing_assumptions"])
+            self.assertNotIn("simulation", ran["preview"])
             self.assertEqual(ran["preview"]["utility_capacity"]["inverter_count"], 2)
             prep_req = req.model_copy(update={"new_project": "AutoTrackerPrep.PRJ"})
             prep = prepare_design_project(cli, self.store, spec=prep_req.model_dump(exclude_none=True), dry_run=False)

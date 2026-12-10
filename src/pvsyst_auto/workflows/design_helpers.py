@@ -447,11 +447,17 @@ def _collapse_rejected_template_warnings(warnings: list[str]) -> list[str]:
 
 
 def compact_design_response(result: dict[str, Any], *, verbose: bool = False) -> dict[str, Any]:
-    """Deduplicate and trim bulky nested preview payloads on design responses when verbose=False."""
-    if verbose or not isinstance(result, dict):
+    """Deduplicate and trim bulky nested preview/horizon payloads on design responses when verbose=False."""
+    from pvsyst_auto._response_compact import order_response_keys, summarize_horizon
+
+    if not isinstance(result, dict):
         return result
+    if verbose:
+        return order_response_keys(result)
     if isinstance(result.get("warnings"), list):
         result["warnings"] = _collapse_rejected_template_warnings(result["warnings"])
+    if isinstance(result.get("horizon"), dict):
+        result["horizon"] = summarize_horizon(result["horizon"])
     sel = result.get("selected")
     if isinstance(sel, dict):
         compact_sel: dict[str, Any] = {}
@@ -466,17 +472,28 @@ def compact_design_response(result: dict[str, Any], *, verbose: bool = False) ->
         result["selected"] = compact_sel
     prev = result.get("preview")
     has_top_horizon = result.get("horizon") is not None
+    is_executed = result.get("dry_run") is False and result.get("status") in ("completed", "needs_review", "prepared")
     if isinstance(prev, dict):
         compact_prev: dict[str, Any] = {}
         for key, val in prev.items():
             if val is None or (key == "horizon" and has_top_horizon):
                 continue
-            if key in ("simulation", "project_preparation") and isinstance(val, dict):
+            if is_executed and key in (
+                "simulation", "project_preparation", "discovery", "discovery_confirmed",
+                "seed_confirmed", "envelope",
+            ):
+                continue
+            if key == "horizon" and isinstance(val, dict):
+                compact_prev[key] = summarize_horizon(val)
+            elif key in ("simulation", "project_preparation") and isinstance(val, dict):
                 keep_keys = (
                     "status", "stage", "project", "variant", "prepared", "native_consumption_verified",
                     "request", "capacity_plan", "weather", "report",
                 ) + (() if has_top_horizon else ("horizon",))
-                compact_prev[key] = {k: val[k] for k in keep_keys if k in val and val[k] is not None}
+                sub_prev = {k: val[k] for k in keep_keys if k in val and val[k] is not None}
+                if isinstance(sub_prev.get("horizon"), dict):
+                    sub_prev["horizon"] = summarize_horizon(sub_prev["horizon"])
+                compact_prev[key] = sub_prev
             elif key in ("discovery", "discovery_confirmed", "seed_confirmed") and isinstance(val, dict):
                 tpl_blk = val["candidates"].get("templates") if isinstance(val.get("candidates"), dict) else None
                 compact_prev[key] = {
@@ -502,15 +519,7 @@ def compact_design_response(result: dict[str, Any], *, verbose: bool = False) ->
             else:
                 compact_prev[key] = val
         result["preview"] = compact_prev
-    # Surface highest-signal keys first so truncated views always expose status, issues, metrics, orientations.
-    priority = (
-        "status", "stage", "issues", "warnings", "metrics", "orientations",
-        "utility_summary", "physical_diagnostics", "artifacts", "selected", "horizon", "preview",
-    )
-    ordered = {k: result[k] for k in priority if k in result}
-    for k, v in result.items():
-        if k not in ordered:
-            ordered[k] = v
+    ordered = order_response_keys(result)
     result.clear()
     result.update(ordered)
     return result

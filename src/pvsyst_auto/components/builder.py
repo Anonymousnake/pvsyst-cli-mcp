@@ -556,7 +556,10 @@ def _validate_candidate_bytes(store, component_type: str, candidate: str, *, bom
 def _commit_sourced_component(
     store, component_type: str, new_name: str, data: bytes, manifest, result: dict, *,
     acknowledge_inherited_model: bool, ack_message: str, dry_run: bool, issue, before_commit=None,
+    verbose: bool = False,
 ) -> dict:
+    from pvsyst_auto._response_compact import compact_component_response
+
     if dry_run:
         if not acknowledge_inherited_model:
             result["requires_acknowledgement"] = True
@@ -565,11 +568,11 @@ def _commit_sourced_component(
                 "field": "acknowledge_inherited_model",
                 "message": f"{ack_message} (pass acknowledge_inherited_model=true when calling with dry_run=false).",
             })
-        return result
+        return compact_component_response(result, dry_run=True, verbose=verbose)
     if not acknowledge_inherited_model:
         issue("acknowledge_inherited_model", ack_message)
         result["status"] = "blocked"
-        return result
+        return compact_component_response(result, dry_run=False, verbose=verbose)
     if before_commit is not None:
         before_commit()
     manifest.parent.mkdir(parents=True, exist_ok=True)
@@ -593,13 +596,13 @@ def _commit_sourced_component(
         notes = list(result.get("notes") or ())
         notes.append("If PVsyst GUI is currently open, restart PVsyst GUI to detect newly created ComposPV/ components.")
         result["notes"] = notes
-    return result
+    return compact_component_response(result, dry_run=False, verbose=verbose)
 
 
 def build_sourced_component(store, *, component_type, new_name, manufacturer, model, sources, declarations,
                             template_name=None, chemistry="LFP", source_library="workspace",
                             dry_run=True, acknowledge_inherited_model=False, strict_lexer=False,
-                            cell_technology="auto", iam_preset="auto", advanced_physics=None):
+                            cell_technology="auto", iam_preset="auto", advanced_physics=None, verbose=False):
     """Preview or create a new component from cited values (template-derived or zero-template)."""
     result = {"status": "blocked", "stage": "preflight", "dry_run": dry_run, "issues": [], "warnings": [],
               "provenance": [], "component_created": False, "artifacts": {}, "model_refitted": False}
@@ -612,7 +615,7 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
     for name, value in (("manufacturer", manufacturer), ("model", model)):
         if not isinstance(value, str) or not value or value != value.strip() or not value.isprintable() or len(value.encode("utf-8")) > 80:
             issue(name, "Use 1..80 UTF-8 bytes of single-line printable text without surrounding spaces")
-    if type(dry_run) is not bool or type(acknowledge_inherited_model) is not bool:
+    if type(dry_run) is not bool or type(acknowledge_inherited_model) is not bool or type(verbose) is not bool:
         issue("options", "Use strict booleans")
     if not isinstance(declarations, list) or not declarations:
         issue("declarations", "Supply at least one cited numeric field")
@@ -680,13 +683,13 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
                     unit_conversions=conversions, utf8_bom=bom, acknowledgement=acknowledge_inherited_model,
                     inherited_fields={}, inherited_curves=curves,
                     validation={k: validation[k] for k in ("structural_errors", "warnings", "known_value_errors")},
-                    diff=diff[:4000], diff_truncated=len(diff) > 4000,
+                    diff=diff[:4000], diff_truncated=len(diff) > 4000, diff_lines=len(diff.splitlines()),
                 )
                 return _commit_sourced_component(
                     store, component_type, new_name, data, manifest, result,
                     acknowledge_inherited_model=acknowledge_inherited_model,
                     ack_message="Preview the synthesized model and set acknowledge_inherited_model=true before creation",
-                    dry_run=dry_run, issue=issue,
+                    dry_run=dry_run, issue=issue, verbose=verbose,
                 )
 
             if advanced_physics:
@@ -798,7 +801,7 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
             )
             diff = "".join(difflib.unified_diff(text.splitlines(keepends=True), candidate.splitlines(keepends=True),
                                                 fromfile=template_name, tofile=new_name))
-            result.update(diff=diff[:4000], diff_truncated=len(diff) > 4000)
+            result.update(diff=diff[:4000], diff_truncated=len(diff) > 4000, diff_lines=len(diff.splitlines()))
 
             def _ensure_unchanged():
                 if store._read(original_path) != original:
@@ -808,7 +811,7 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
                 store, component_type, new_name, data, manifest, result,
                 acknowledge_inherited_model=acknowledge_inherited_model,
                 ack_message="Preview the inherited model and explicitly acknowledge it before creation",
-                dry_run=dry_run, issue=issue, before_commit=_ensure_unchanged,
+                dry_run=dry_run, issue=issue, before_commit=_ensure_unchanged, verbose=verbose,
             )
         except (ValueError, OSError, TypeError) as exc:
             issue("component", exc)
@@ -817,4 +820,9 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
                 result["warnings"].append({"field": "recovery", "message":
                     "Creation failed; no source record from this attempt is retained and no existing file "
                     "was overwritten. Inspect the reported paths before retrying."})
-    return result
+    from pvsyst_auto._response_compact import compact_component_response
+    return compact_component_response(
+        result,
+        dry_run=dry_run if type(dry_run) is bool else True,
+        verbose=verbose if type(verbose) is bool else False,
+    )

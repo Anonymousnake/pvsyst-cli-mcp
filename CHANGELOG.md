@@ -2,6 +2,11 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.49.0 — Universal Response Key Ordering & Default Payload Compaction
+- Added `src/pvsyst_auto/_response_compact.py` and wired universal high-signal key ordering (`status`, `phase`, `stage`, `issues`, `warnings`, `metrics`, `battery_bank`, `orientations`, `artifacts` first; bulky details last) across all 34 MCP tools via `categorized_tool()`.
+- Added default `verbose=False` compaction (with `verbose=True` opt-in expansion) across `build_sourced_component` (folds `inherited_fields`/`inherited_curves` to summaries, strips `excerpt` from returned `provenance` while persisting full excerpts & SHA-256 to `.sources.json`, caps `dry_run` `diff` to 1,200 chars, omits `diff` after creation), `simulate_design` (folds 49-point `horizon` arrays into `point_count`/`min_elev_deg`/`max_elev_deg` summaries and prunes redundant executed `preview` mirrors), `optimize_bess_sizing` & `run_feasibility_study` (keeps Top-10 + baseline + Pareto `candidates` and folds 8,760-step `spot_dispatch_telemetry` into summary statistics after internal report rendering), and `run_house_task` (trims verbose `runs[].native` stdout and completed `scene_preflight` geometry mirrors).
+- Added CI `ResponseCompactionBudgetTests` (`<= 8 KB` compact wire budget & key-order guardrails) in `tests/unit/core/test_mcp_schema_budget.py`.
+
 ## v0.48.0 — Docs, Test Suite & Package Hygiene + Live E2E Verification
 - Extracted full `v0.16.0`–`v0.48.0` release history into `CHANGELOG.md` and slimmed `README.md` / `README.zh-CN.md` to ~10 KB.
 - Removed obsolete `docs/architecture-roadmap.md` and slimmed `scripts/benchmark.py` (`1,298 → ~240 LOC`) to a clean Rust-required benchmark runner.

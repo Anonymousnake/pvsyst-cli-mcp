@@ -341,6 +341,7 @@ def pvsyst_build_sourced_component(
     advanced_physics: dict[str, Any] | None = None,
     datasheet_text: StrictStr | None = None,
     datasheet_name: StrictStr | None = None,
+    verbose: StrictBool = False,
 ) -> dict:
     """Build a user-defined PAN, OND, or Li-ion BTR from cited datasheet values or raw datasheet_text / workspace UserData datasheet_name (.pdf/.txt/.md).
     Canonical fields: PAN (PNom, Vmp, Imp, Voc, ISC, MuISC, muVocSpec, muPmpReq), OND (PNomConv, VOutConv, VMppMin, VMPPMax, VAbsMax, VNomEff1..3), BTR (CapNomC10, EnergyKWh, VNom).
@@ -402,6 +403,7 @@ def pvsyst_build_sourced_component(
         cell_technology=cell_technology,
         iam_preset=iam_preset,
         advanced_physics=advanced_physics,
+        verbose=verbose,
     )
     if extract_meta is not None:
         res["datasheet_extraction"] = extract_meta

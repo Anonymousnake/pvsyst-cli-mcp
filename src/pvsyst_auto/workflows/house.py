@@ -265,11 +265,12 @@ def _engineering_assets(paths, plan, guards):
 
 
 def run_house_task(store, components, cli, *, request, dry_run=True, confirm=False,
-                   resume=False, retry_simulation=False, simulation_preflight=None):
+                   resume=False, retry_simulation=False, simulation_preflight=None, verbose=False):
     """Deliver the house task, calling optional preflight only before a new attempt.
 
     The preflight callback returns an error message or None.
     """
+    from pvsyst_auto._response_compact import compact_house_response
     result = {"status": "blocked", "stage": "preflight", "issues": [], "warnings": [],
               "artifacts": {}, "native_consumption_verified": False}
     paths = None
@@ -278,7 +279,7 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
     write_enabled = False
     with store.lock:
         try:
-            if any(type(flag) is not bool for flag in (dry_run, confirm, resume, retry_simulation)):
+            if any(type(flag) is not bool for flag in (dry_run, confirm, resume, retry_simulation, verbose)):
                 raise ValueError("Use strict booleans")
             import_method = request.get("scene_import_method") if isinstance(request, dict) else None
             if import_method is not None and import_method != "native":
@@ -446,16 +447,16 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 candidates = [variant_id(member) for member in cli.list_variants(request["new_project"])
                               if member.upper() != "VC0"]
                 if candidates:
-                    return {**_public(record), "status": "needs_attention", "stage": "native_save_reconciliation",
+                    return compact_house_response({**_public(record), "status": "needs_attention", "stage": "native_save_reconciliation",
                             "native_consumption_verified": False,
                             "unrecorded_native_variants": [
                                 {"variant": member, "file": str(store._path(request["new_project"], member))}
                                 for member in candidates],
                             "issues": ["Unrecorded native variants exist; inspect them before resuming. "
-                                       "The bridge did not reopen, reimport or modify the checkpoint."]}
+                                       "The bridge did not reopen, reimport or modify the checkpoint."]}, verbose=verbose)
             if dry_run or not confirm:
-                return {**_public(record), "status": "ready" if dry_run else "confirmation_required",
-                        "stage": "preflight", "resume": resume, "native_consumption_verified": False}
+                return compact_house_response({**_public(record), "status": "ready" if dry_run else "confirmation_required",
+                        "stage": "preflight", "resume": resume, "native_consumption_verified": False}, verbose=verbose)
             if not resume:
                 _save(paths["manifest"], record, first=True)
             write_enabled = record["phase"] != "completed"
@@ -572,7 +573,7 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                     record["result_files"] = dict(record["output_guards"])
                 if write_enabled:
                     _save(paths["manifest"], record)
-            return _public(record)
+            return compact_house_response(_public(record), verbose=verbose)
         except (OSError, ValueError, RuntimeError, KeyError, StopIteration, TypeError, subprocess.TimeoutExpired) as exc:
             if attempt is not None and attempt.get("status") == "running":
                 attempt["status"] = "failed"
@@ -582,7 +583,7 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
             result["recovery"] = "Keep all artifacts. Resume identical request after resolving the reported input/window issue; never reopen/reimport an unverified partial native save. Native retry needs explicit consent and new output names."
             if write_enabled and paths is not None and paths["manifest"].is_file() and record is not None:
                 _save(paths["manifest"], record)
-            return _public(result)
+            return compact_house_response(_public(result), verbose=verbose)
         except BaseException as exc:
             # An unanticipated error must not leave a written checkpoint "running"; it then propagates.
             if attempt is not None and attempt.get("status") == "running":

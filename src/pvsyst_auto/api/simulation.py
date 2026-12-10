@@ -145,6 +145,7 @@ def pvsyst_run_house_task(
     confirm: StrictBool = False,
     resume: StrictBool = False,
     retry_simulation: StrictBool = False,
+    verbose: StrictBool = False,
 ) -> dict:
     """Use for 3D rooftop house PV modeling with custom roof planes and nearby shading obstacles (use pvsyst_simulate_design for greenfield flat/utility ground arrays).
     Builds a .pvc2 3D house scene, writes a native headless variant, binds orientations, and runs a full-year CLI simulation with checkpoint resume."""
@@ -152,7 +153,7 @@ def pvsyst_run_house_task(
     store = variant_store()
     return run_house_task(
         store, store.components, cli(), request=spec.model_dump(exclude_none=True),
-        dry_run=dry_run, confirm=confirm, resume=resume, retry_simulation=retry_simulation,
+        dry_run=dry_run, confirm=confirm, resume=resume, retry_simulation=retry_simulation, verbose=verbose,
     )
 
 
