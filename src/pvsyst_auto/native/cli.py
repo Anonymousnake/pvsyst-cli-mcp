@@ -73,6 +73,8 @@ class PVsystError(RuntimeError):
     def __init__(self, message: str, diagnostics: str | None = None):
         super().__init__(message)
         self.diagnostics = diagnostics
+        from pvsyst_auto.native.error_diagnosis import diagnose_pvsyst_cli_error
+        self.diagnosis = diagnose_pvsyst_cli_error(message, diagnostics)
 
 
 def validate_report_pages(pages):

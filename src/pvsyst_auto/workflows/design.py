@@ -99,6 +99,7 @@ def _inherit(result: dict, source: dict, field: str) -> None:
     for item in source.get("review_required") or []: result["warnings"].append(f"{field}.review_required: {item}")
 def _stop(result: dict, stage: str, status: str = "blocked") -> dict:
     result.update(status=status, stage=stage)
+    if status == "failed" and "cli_error_diagnosis" not in result and (diag := __import__("pvsyst_auto.native.error_diagnosis", fromlist=["diagnose_pvsyst_cli_error"]).diagnose_pvsyst_cli_error("\n".join(str(x.get("message", x)) if isinstance(x, dict) else str(x) for x in (result.get("issues") or ())))): result["cli_error_diagnosis"] = diag
     return result
 def _phase(result: dict, stage: str, call):
     """Run one phase call; a raised error becomes a failed stage with the artifacts kept."""
@@ -106,6 +107,7 @@ def _phase(result: dict, stage: str, call):
         return call(), None
     except _PHASE_ERRORS as exc:
         _issue(result, stage, getattr(exc, "diagnostics", None) or str(exc))
+        if (diag := getattr(exc, "diagnosis", None) or __import__("pvsyst_auto.native.error_diagnosis", fromlist=["diagnose_pvsyst_cli_error"]).diagnose_pvsyst_cli_error(str(exc), getattr(exc, "diagnostics", None))): result["cli_error_diagnosis"] = diag
         return None, _stop(result, stage, "failed")
 def _bad(spec_issues: list[dict], field: str, message) -> None:
     spec_issues.append({"field": field, "message": str(message)})

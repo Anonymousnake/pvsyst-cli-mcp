@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
+from mcp.server.mcpserver import Context
 from pydantic import Field, StrictBool, StrictInt, StrictStr
 
 from pvsyst_auto.api.context import (
@@ -86,7 +87,7 @@ def pvsyst_create_grid_storage_system(
         project=project,
         source_variant=source_variant,
         new_variant=new_variant,
-        battery=battery.model_dump(),
+        battery=battery.model_dump(exclude_none=True),
         storage=storage.model_dump(exclude_none=True),
         load_manifest_name=load_manifest_name,
         dry_run=dry_run,
@@ -114,11 +115,15 @@ def pvsyst_optimize_bess_sizing(
     dry_run: StrictBool = True,
     confirm: StrictBool = False,
     verbose: StrictBool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Use to optimize hybrid PV+BESS battery energy (kWh), PCS power (kW), and dispatch strategy economics (use pvsyst_run_batch_sweep for general PV physical sweeps).
     Stage 1 runs a Rust-accelerated grid sweep with Pareto frontier and heatmap; optional Stage 2 (verify_top_k 1..5 with dry_run=false and confirm=true) runs PVsystCLI to reconcile exact KPIs. Pass verbose=true to include full candidate grids and hourly spot_dispatch_telemetry arrays for standalone pvsyst_generate_report embedding."""
+    from pvsyst_auto.workflows._progress_checkpoint import make_progress
+    prog = make_progress(ctx)
+    prog.report(0, 2, f"Running BESS sizing sweep on {baseline_csv} (verify_top_k={verify_top_k})")
     current = cli()
-    return resolve_lazy_attr(globals(), "optimize_bess_sizing", "pvsyst_auto.workflows.bess_optimize")(
+    res = resolve_lazy_attr(globals(), "optimize_bess_sizing", "pvsyst_auto.workflows.bess_optimize")(
         workspace=current.workspace,
         cli=current,
         store=variant_store(),
@@ -140,6 +145,8 @@ def pvsyst_optimize_bess_sizing(
         confirm=confirm,
         verbose=verbose,
     )
+    prog.report(2, 2, f"BESS sizing finished ({res.get('evaluated_count', 0)} candidates evaluated)")
+    return res
 
 
 _TOOLS_READY = True

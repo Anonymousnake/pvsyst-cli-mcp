@@ -500,11 +500,11 @@ def _synthesize_inline_component(comp_store, item: dict[str, Any], *, dry_run: b
 
 
 def run_feasibility_study(
-    cli, store, *, spec: dict[str, Any], dry_run: bool = True, confirm: bool = False, verbose: bool = False,
+    cli, store, *, spec: dict[str, Any], dry_run: bool = True, confirm: bool = False, verbose: bool = False, force_rerun: bool = False, progress: Any = None,
 ) -> dict[str, Any]:
     """Preview or execute a full end-to-end PV / PV+BESS feasibility study."""
-    if type(dry_run) is not bool or type(confirm) is not bool or type(verbose) is not bool:
-        raise ValueError("dry_run, confirm, and verbose must be strict booleans")
+    if any(type(flag) is not bool for flag in (dry_run, confirm, verbose, force_rerun)):
+        raise ValueError("dry_run, confirm, verbose, and force_rerun must be strict booleans")
     if not dry_run and not confirm:
         raise ValueError("Executing pvsyst_run_feasibility_study (dry_run=False) requires confirm=True")
 
@@ -577,7 +577,11 @@ def run_feasibility_study(
         if installed_dc_kw is None and design_spec.get("target_dc_kw") is not None:
             installed_dc_kw = float(design_spec["target_dc_kw"])
         design_call = {**design_spec, "p50_p90": spec["p50_p90"]} if (spec.get("p50_p90") is not None and "p50_p90" not in design_spec) else design_spec
-        sim_result = simulate_design(cli, store, spec=design_call, dry_run=dry_run, verbose=verbose)
+        if progress is not None: progress.report(1, 4, f"Running design simulation for {study_name}")
+        sim_result, sim_resumed = (
+            __import__("pvsyst_auto.workflows._progress_checkpoint", fromlist=["run_or_resume_design_candidate"]).run_or_resume_design_candidate(ws, scope="feasibility_design", cache_payload={"design": design_call, "verbose": verbose}, runner=lambda: simulate_design(cli, store, spec=design_call, dry_run=False, verbose=verbose), extract_csv=lambda r: ((r.get("artifacts") or {}).get("simulate") or {}).get("csv") if isinstance(r, dict) else None, force_rerun=force_rerun)
+            if not dry_run else (simulate_design(cli, store, spec=design_call, dry_run=True, verbose=verbose), False)
+        )
         sim_status = sim_result.get("status", "unknown")
         if sim_status in ("blocked", "failed", "ready_for_weather"):
             stages.append({"stage": "simulation", "status": sim_status, "issues": sim_result.get("issues")})
@@ -888,11 +892,9 @@ def run_feasibility_study(
             }
         else:
             out["pareto_optimization"] = pareto_result
-    if verification_gate is not None:
-        out["verification_gate"] = verification_gate
-    if ageing_sweep_result is not None:
-        out["ageing_sweep"] = ageing_sweep_result
-    if top_p50 is not None:
-        out["p50_p90"] = top_p50
-    from pvsyst_auto._response_compact import compact_feasibility_response
-    return compact_feasibility_response(out, verbose=verbose)
+    if verification_gate is not None: out["verification_gate"] = verification_gate
+    if ageing_sweep_result is not None: out["ageing_sweep"] = ageing_sweep_result
+    if top_p50 is not None: out["p50_p90"] = top_p50
+    if sim_result is not None and locals().get("sim_resumed"): out["resumed_candidates"] = 1
+    if progress is not None: progress.report(4, 4, f"Feasibility study {study_name} finished ({final_status})")
+    return __import__("pvsyst_auto._response_compact", fromlist=["compact_feasibility_response"]).compact_feasibility_response(out, verbose=verbose)

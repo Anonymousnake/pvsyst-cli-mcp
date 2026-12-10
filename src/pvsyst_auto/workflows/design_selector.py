@@ -486,7 +486,7 @@ def _prepare_shared_weather(
 
 
 def compare_design_options(
-    cli, store, *, spec: dict[str, Any], dry_run: bool = True, confirm: bool = False
+    cli, store, *, spec: dict[str, Any], dry_run: bool = True, confirm: bool = False, force_rerun: bool = False, progress: Any = None,
 ) -> DesignSelectorResult:
     """Compare Sheds, Tracker, and Dome architectures on one parcel under AC, budget, and area constraints."""
     result: dict[str, Any] = {
@@ -494,8 +494,8 @@ def compare_design_options(
         "issues": [], "warnings": [], "candidates": [], "rejected_candidates": [],
         "comparison_table": [], "recommended_design": None,
     }
-    if type(dry_run) is not bool or type(confirm) is not bool:
-        result["issues"].append("dry_run and confirm must be strict booleans")
+    if type(dry_run) is not bool or type(confirm) is not bool or type(force_rerun) is not bool:
+        result["issues"].append("dry_run, confirm, and force_rerun must be strict booleans")
         return result
     if not dry_run and not confirm:
         result["issues"].append("Set dry_run=false and confirm=true together to execute simulations")
@@ -768,14 +768,17 @@ def compare_design_options(
         result["warnings"].extend(w_warnings)
         result["shared_weather"] = w_artifacts
 
-        econ_scenarios: list[dict[str, Any]] = []
-        sim_by_label: dict[str, dict[str, Any]] = {}
-        for c in surviving:
-            sim = (
-                execute_roof_candidate(cli, store, c, shared_weather=shared_weather, allow_window_creation=spec.get("allow_window_creation"))
-                if c.get("kind") == "roof"
-                else simulate_design(cli, store, spec={**c["simulate_spec"], "weather": shared_weather}, dry_run=False, allow_window_creation=spec.get("allow_window_creation"))
+        from pvsyst_auto.workflows._progress_checkpoint import run_or_resume_design_candidate
+        econ_scenarios, sim_by_label, resumed_count = [], {}, 0
+        for idx_c, c in enumerate(surviving, start=1):
+            if progress is not None: progress.report(idx_c - 1, len(surviving) + 1, f"[{idx_c}/{len(surviving)}] Simulating {c['label']} ({c['architecture']})")
+            sim, was_resumed = run_or_resume_design_candidate(
+                store.workspace, scope="compare_design_options", force_rerun=force_rerun,
+                cache_payload={"label": c["label"], "kind": c.get("kind"), "spec": c.get("house_request") if c.get("kind") == "roof" else c.get("simulate_spec"), "weather": shared_weather},
+                runner=(lambda _c=c: execute_roof_candidate(cli, store, _c, shared_weather=shared_weather, allow_window_creation=spec.get("allow_window_creation")) if _c.get("kind") == "roof" else simulate_design(cli, store, spec={**_c["simulate_spec"], "weather": shared_weather}, dry_run=False, allow_window_creation=spec.get("allow_window_creation"))),
+                extract_csv=lambda r: ((r.get("artifacts") or {}).get("simulate") or {}).get("csv") if isinstance(r, dict) else None,
             )
+            resumed_count += int(was_resumed)
             if sim.get("status") not in ("completed", "needs_review"):
                 rejected.append({
                     "label": c["label"], "architecture": c["architecture"], "code": "SIMULATION_FAILED",
@@ -784,7 +787,8 @@ def compare_design_options(
                 continue
             metrics = sim.get("metrics") or {}
             y1_kwh = float(metrics.get("grid_energy_kwh") or 0.0)
-            csv_path_str = (sim.get("artifacts") or {}).get("simulate", {}).get("csv")
+            sim_art = (sim.get("artifacts") or {}).get("simulate") or {}
+            csv_path_str = sim_art.get("csv")
             sim_by_label[c["label"]] = {
                 **{k: v for k, v in c.items() if k not in ("simulate_spec", "house_request")},
                 "sim_status": sim["status"],
@@ -792,9 +796,9 @@ def compare_design_options(
                 "year1_energy_kwh": round(y1_kwh, 2),
                 "specific_yield_kwh_per_kwp": round(y1_kwh / c["installed_dc_kw"], 2) if c["installed_dc_kw"] > 0 else 0.0,
                 "pr_percent": metrics.get("pr_percent"),
-                "csv_path": csv_path_str, "variant": (sim.get("artifacts") or {}).get("simulate", {}).get("variant") or "VC0",
-                "pdf_path": (sim.get("artifacts") or {}).get("simulate", {}).get("pdf"),
-                "manifest_path": (sim.get("artifacts") or {}).get("simulate", {}).get("manifest"),
+                "csv_path": csv_path_str, "variant": sim_art.get("variant") or "VC0",
+                "pdf_path": sim_art.get("pdf"),
+                "manifest_path": sim_art.get("manifest"),
             }
             econ_item: dict[str, Any] = {
                 "label": c["label"], "installed_dc_kw": c["installed_dc_kw"],
@@ -883,11 +887,8 @@ def compare_design_options(
                     report_res = {"status": "failed", "issues": [str(rep_exc)]}
 
         needs_rev = report_failed or any(row["sim_status"] == "needs_review" for row in table_rows)
-        result.update(
-            status="needs_review" if needs_rev else "completed", rank_by=rank_by,
-            currency=econ.get("currency"), recommended_design=best, comparison_table=table_rows,
-            economics_summary=econ, report=report_res, rejected_candidates=rejected,
-        )
+        if progress is not None: progress.report(len(surviving) + 1, len(surviving) + 1, f"Completed comparison ({len(table_rows)} simulated, {resumed_count} resumed)")
+        result.update(status="needs_review" if needs_rev else "completed", rank_by=rank_by, resumed_candidates=resumed_count, currency=econ.get("currency"), recommended_design=best, comparison_table=table_rows, economics_summary=econ, report=report_res, rejected_candidates=rejected)
         return result
     except (ValueError, FileNotFoundError, FileExistsError, OSError, KeyError, TypeError) as exc:
         result["issues"].append(str(exc))

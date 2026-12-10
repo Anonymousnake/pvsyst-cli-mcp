@@ -662,6 +662,9 @@ _REPORTED_ERRORS = (ValueError, OSError, PVsystError)
 
 
 def _tool_error(exc: Exception) -> ToolError:
+    if isinstance(exc, PVsystError):
+        from pvsyst_auto.native.error_diagnosis import format_diagnosis_suffix
+        return ToolError(str(exc) + format_diagnosis_suffix(getattr(exc, "diagnosis", None)))
     if isinstance(exc, _VERBATIM_ERRORS):
         return ToolError(str(exc))
     return ToolError(f"{type(exc).__name__}: {exc}")
@@ -671,7 +674,7 @@ def categorized_tool(meta: dict[str, Any] | None = None):
     """Label MCP descriptions without changing established wire-level tool names."""
     def register(func):
         category = TOOL_CATEGORY[func.__name__]
-        params = frozenset(inspect.signature(func).parameters)
+        params = frozenset(name for name in inspect.signature(func).parameters if name != "ctx")
 
         @wraps(func)
         def guarded(*args, **kwargs):

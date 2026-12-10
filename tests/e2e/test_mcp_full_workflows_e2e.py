@@ -979,6 +979,170 @@ End of PVObject pvModule
 
         asyncio.run(run())
 
+    def test_mcp_v050_multi_orient_pvc_explicit_subarrays_and_auto_btr_e2e(self):
+        """Real stdio MCP E2E for v0.47-v0.50: multi-orientation .pvc + concave terrain -> suggest_sizing(pvc_name) -> zero-template LFP .BTR -> simulate_design(explicit subarrays) + interactive 3D picking -> auto-sized grid storage."""
+        async def run():
+            self._stage_bifacial_pan()
+            # Stage a 2-orientation rotated-roof COLLADA 1.4.1 .pvc with concave L-terrain in UserData/
+            from pvsyst_auto.scene.cad_import import COLLADA_141_NS
+            pvc_path = self.ws / "UserData" / "V050_MultiRoof.pvc"
+            pvc_path.parent.mkdir(parents=True, exist_ok=True)
+            def _tbl(gid: str, w: float, h: float, tilt_deg: float, azim_deg: float, ox: float, oy: float) -> str:
+                t, a = math.radians(tilt_deg), math.radians(azim_deg)
+                ux, uy = math.cos(a), math.sin(a)
+                vx, vy, vz = -math.sin(a) * math.cos(t), math.cos(a) * math.cos(t), math.sin(t)
+                p0 = (ox, oy, 2.0)
+                p1 = (ox + ux * w, oy + uy * w, 2.0)
+                p2 = (ox + ux * w + vx * h, oy + uy * w + vy * h, 2.0 + vz * h)
+                p3 = (ox + vx * h, oy + vy * h, 2.0 + vz * h)
+                pts = [p0, p1, p2, p3, (p0[0], p0[1], p0[2] - 0.05), (p1[0], p1[1], p1[2] - 0.05), (p2[0], p2[1], p2[2] - 0.05), (p3[0], p3[1], p3[2] - 0.05)]
+                flt = " ".join(f"{v:.4f}" for p in pts for v in p)
+                return f"""    <geometry id="{gid}"><mesh><source id="{gid}-pos"><float_array id="{gid}-arr" count="24">{flt}</float_array></source><vertices id="{gid}-v"><input semantic="POSITION" source="#{gid}-pos" /></vertices><triangles material="Material0" count="2"><input semantic="VERTEX" source="#{gid}-v" offset="0" /><p>0 1 2 0 2 3</p></triangles><frame_parameters><module_width>1052</module_width><module_height>2115</module_height><module_x_spacing>20</module_x_spacing><module_y_spacing>20</module_y_spacing><module_manufacturer>generic</module_manufacturer><module_name>generic</module_name></frame_parameters></mesh></geometry>"""
+
+            terr_pts = "-10 -10 0  30 -10 0.4  30 15 0.6  65 15 0.9  65 40 1.1  -10 40 0.2"
+            insts = "".join(
+                f'<instance_geometry url="#{gid}"><bind_material><technique_common><instance_material symbol="Material0" target="#Material0" /></technique_common></bind_material></instance_geometry>'
+                for gid in ("g1", "g2", "g3")
+            )
+            pvc_xml = f"""<?xml version="1.0" encoding="utf-8"?>
+<COLLADA xmlns="{COLLADA_141_NS}" version="1.4.1">
+  <asset><unit meter="1.0" name="meter" /></asset>
+  <library_materials>
+    <material id="Material0" name="Frames" />
+    <material id="Material2" name="Topography_mesh" />
+  </library_materials>
+  <library_geometries>
+{_tbl("g1", 24.0, 6.0, 15.0, -30.0, 0.0, 0.0)}
+{_tbl("g2", 24.0, 6.0, 15.0, -30.0, 0.0, 14.0)}
+{_tbl("g3", 18.0, 5.0, 15.0, 60.0, 38.0, 0.0)}
+    <geometry id="TopoMesh"><mesh><source id="TopoMesh-pos"><float_array id="TopoMesh-arr" count="18">{terr_pts}</float_array></source><vertices id="TopoMesh-v"><input semantic="POSITION" source="#TopoMesh-pos" /></vertices><triangles material="Material2" count="4"><input semantic="VERTEX" source="#TopoMesh-v" offset="0" /><p>0 1 2 0 2 5 2 3 4 2 4 5</p></triangles></mesh></geometry>
+  </library_geometries>
+  <library_visual_scenes><visual_scene id="Scene">
+    <node id="PVcase">{insts}<instance_geometry url="#TopoMesh"><bind_material><technique_common><instance_material symbol="Material2" target="#Material2" /></technique_common></bind_material></instance_geometry></node>
+  </visual_scene></library_visual_scenes>
+</COLLADA>
+"""
+            pvc_path.write_text(pvc_xml, encoding="utf-8")
+
+            ClientSession, _StdioServerParameters, stdio_client = _mcp_client_types()
+            async with stdio_client(self._mcp_params()) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+
+                    # 1. Read-only .pvc multi-orientation sizing -> drop-in spec.subarrays (0 CLI execs)
+                    err, pvc_sz = _decode(await session.call_tool("pvsyst_suggest_sizing", {
+                        "pan_name": "Lab_440W_Bifi.PAN",
+                        "ond_name": "Generic_50kW.OND",
+                        "pvc_name": "V050_MultiRoof.pvc",
+                        "pvc_orientation_tolerance_deg": 3.0,
+                    }))
+                    self.assertFalse(err, pvc_sz)
+                    self.assertEqual(pvc_sz["status"], "ready", pvc_sz)
+                    self.assertEqual(len(pvc_sz["orientations"]), 2)
+                    self.assertGreater(len(pvc_sz["recommended_subarrays"]), 0)
+
+                    # 2. Zero-template LFP 16S (51.2 V) .BTR synthesis (compact <= 8 KB response + full .sources.json)
+                    btr_text = "CellLab LFP-51V200: VNom 51.2 V, CapNomC10 200 Ah, EnergyKWh 10.24 kWh, NCellSerie 16 cells, IMaxCharge 100 A, IMaxDischarge 200 A."
+                    def _bd(f, v, u, ex):
+                        return {"field": f, "value": v, "unit": u, "source_id": "ds", "excerpt": ex, "source_value_text": str(v), "source_unit_text": u}
+                    err, btr_done = _decode(await session.call_tool("pvsyst_build_sourced_component", {
+                        "component_type": "BTR",
+                        "new_name": "V050_LFP_51V200.BTR",
+                        "manufacturer": "CellLab",
+                        "model": "LFP-51V200",
+                        "chemistry": "LFP",
+                        "sources": {"ds": {"kind": "manufacturer", "title": "CellLab LFP Datasheet", "locator": "p1", "text": btr_text}},
+                        "declarations": [
+                            _bd("VNom", 51.2, "V", "VNom 51.2 V"),
+                            _bd("CapNomC10", 200, "Ah", "CapNomC10 200 Ah"),
+                            _bd("EnergyKWh", 10.24, "kWh", "EnergyKWh 10.24 kWh"),
+                            _bd("IMaxCharge", 100, "A", "IMaxCharge 100 A"),
+                            _bd("IMaxDischarge", 200, "A", "IMaxDischarge 200 A"),
+                        ],
+                        "dry_run": False,
+                        "acknowledge_inherited_model": True,
+                    }))
+                    self.assertFalse(err, btr_done)
+                    self.assertTrue(btr_done["component_created"], btr_done)
+                    self.assertNotIn("diff", btr_done)
+                    self.assertTrue(any("restart PVsyst GUI" in n for n in btr_done.get("notes", [])))
+
+                    # 3. Real PVsyst 8.1.7 multi-orientation .pvc + explicit subarrays simulation + interactive 3D preview
+                    err, sim_pvc = _decode(await session.call_tool("pvsyst_simulate_design", {
+                        "spec": {
+                            "scope": "ground_sheds",
+                            "new_project": "V050_PvcMulti.PRJ",
+                            "year": 1990,
+                            "target_dc_kw": pvc_sz["recommended"]["installed_dc_kw"],
+                            "module": {"file_name": "Lab_440W_Bifi.PAN"},
+                            "inverter": {"file_name": "Generic_50kW.OND"},
+                            "weather": {"mode": "existing", "sit_name": "Geneva_MN90.SIT", "met_name": "Geneva_MN90_SYN.MET"},
+                            "ground_layout": pvc_sz["drop_in_ground_layout"],
+                            "subarrays": pvc_sz["recommended_subarrays"],
+                        },
+                        "dry_run": False,
+                        "preview_html_name": "v050_pvc_preview.html",
+                    }))
+                    self.assertFalse(err, sim_pvc)
+                    self.assertIn(sim_pvc["status"], ("completed", "needs_review"), sim_pvc)
+                    self.assertTrue(sim_pvc["native_consumption_verified"], sim_pvc)
+                    self.assertGreater(sim_pvc["metrics"]["grid_energy_kwh"], 10_000.0)
+                    self.assertGreater(sim_pvc.get("preview_html_table_count", 0), 0, sim_pvc)
+                    prev_res = await session.read_resource("ui://pvsyst/preview/v050_pvc_preview.html")
+                    prev_html = "\n".join(c.text for c in prev_res.contents if hasattr(c, "text"))
+                    self.assertNotIn("https://", prev_html)
+                    self.assertIn("_pickTableAtClientPos", prev_html)
+                    self.assertIn("btnSolWinter", prev_html)
+                    self.assertIn('"orientation_id":1', prev_html)
+
+                    # 4. Auto-sized grid storage (target_usable_kwh=80 kWh) on our new multi-orient project -> real CLI sim
+                    err, st_done = _decode(await session.call_tool("pvsyst_create_grid_storage_system", {
+                        "project": "V050_PvcMulti.PRJ",
+                        "source_variant": "VC0",
+                        "new_variant": "VC1",
+                        "battery": {
+                            "file_name": "V050_LFP_51V200.BTR",
+                            "library": "workspace",
+                            "target_usable_kwh": 80.0,
+                            "monthly_temperature_c": [20] * 12,
+                            "cycle_sow": 1.0,
+                            "static_sow": 1.0,
+                        },
+                        "storage": {
+                            "strategy": "peak_shaving",
+                            "soc_min": 0.15, "soc_max": 0.95, "initial_soc": 0.5, "reserve_soc": 0.15,
+                            "max_charge_ac_kw": 30.0, "max_discharge_ac_kw": 30.0,
+                            "charger_max_efficiency_pct": 97.0, "charger_euro_efficiency_pct": 95.0,
+                            "battery_inverter_max_efficiency_pct": 97.0, "battery_inverter_euro_efficiency_pct": 95.0,
+                            "grid_limit_kw": 25.0,
+                        },
+                        "dry_run": False,
+                    }))
+                    self.assertFalse(err, st_done)
+                    self.assertEqual(st_done["status"], "created", st_done)
+                    self.assertIn("battery_auto_sizing", st_done)
+                    self.assertGreater(st_done["battery_bank"]["usable_energy_kwh"], 60.0)
+
+                    err, sfi_b = _decode(await session.call_tool("pvsyst_build_sfi", {
+                        "filename": "v050_bess.SFI",
+                        "variables": "viGlobInc,viEArray,viE_Grid,viEBatCh,viEBatDis,viPR",
+                    }))
+                    self.assertFalse(err, sfi_b)
+                    err, sim_b = _decode(await session.call_tool("pvsyst_run_simulation", {
+                        "project": "V050_PvcMulti.PRJ",
+                        "variant": "VC1",
+                        "sfi_name": "v050_bess.SFI",
+                        "csv_name": "v050_pvc_bess_8760.csv",
+                        "met_name": "Geneva_MN90_SYN.MET",
+                        "site_name": "Geneva_MN90.SIT",
+                        "time_step": "hour",
+                        "allow_window_creation": False,
+                    }))
+                    self.assertFalse(err, sim_b)
+                    self._assert_plain_csv_result(sim_b, "v050_pvc_bess_8760.csv")
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()

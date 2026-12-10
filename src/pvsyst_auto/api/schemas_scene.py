@@ -318,11 +318,31 @@ class GridAvailabilityProfile(_StrictModel):
 class BatteryPackDesign(_StrictModel):
     file_name: StrictStr
     library: Literal["workspace", "builtin"] = "workspace"
-    series_count: StrictInt
-    parallel_count: StrictInt
+    series_count: StrictInt | None = None
+    parallel_count: StrictInt | None = None
+    target_usable_kwh: StrictNum | None = None
+    target_nominal_kwh: StrictNum | None = None
+    target_pack_voltage_v: StrictNum | None = None
     monthly_temperature_c: list[StrictNum]
     cycle_sow: StrictNum
     static_sow: StrictNum
+
+    @model_validator(mode="after")
+    def _validate_counts_or_target(self):
+        has_counts = self.series_count is not None or self.parallel_count is not None
+        has_target = self.target_usable_kwh is not None or self.target_nominal_kwh is not None
+        if has_counts and has_target:
+            raise ValueError("Provide either explicit series_count/parallel_count or target_usable_kwh/target_nominal_kwh, not both")
+        if has_counts:
+            if self.series_count is None or self.parallel_count is None:
+                raise ValueError("Provide both series_count and parallel_count when sizing explicitly")
+            if self.target_pack_voltage_v is not None:
+                raise ValueError("target_pack_voltage_v can only be used with target_usable_kwh or target_nominal_kwh")
+        elif not has_target:
+            raise ValueError("Provide either series_count+parallel_count or target_usable_kwh/target_nominal_kwh")
+        elif self.target_usable_kwh is not None and self.target_nominal_kwh is not None:
+            raise ValueError("Provide only one of target_usable_kwh or target_nominal_kwh")
+        return self
 class GridStorageDesign(_GridStorageScheduleBase):
     strategy: Literal["self_consumption", "weak_grid", "peak_shaving", "power_shift"]
     soc_min: StrictNum

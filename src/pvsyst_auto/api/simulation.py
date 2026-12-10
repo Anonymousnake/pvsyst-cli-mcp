@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
+from mcp.server.mcpserver import Context
 from pydantic import Field, StrictBool, StrictInt, StrictStr
 
 from pvsyst_auto.api.context import (
@@ -81,16 +82,23 @@ def pvsyst_run_batch_sweep(
     dry_run: StrictBool = True,
     background: StrictBool | None = None,
     job_id: StrictStr | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Use for parametric multi-variable PVsystCLI sweeps (tilt, pitch, albedo, soiling, MPPT, <=100 scenarios) on an existing project/variant (use pvsyst_optimize_bess_sizing for fast BESS capacity sweeps).
     When background is omitted, sweeps with >=4 scenarios automatically run in the background (poll with job_id) to avoid MCP timeouts; pass background=false to force synchronous execution."""
+    from pvsyst_auto.workflows._progress_checkpoint import make_progress
+    prog = make_progress(ctx)
     if job_id is not None:
         if spec is not None:
             raise ValueError("Provide either job_id (to poll an existing background sweep) or spec, not both")
-        return resolve_lazy_attr(globals(), "poll_batch_sweep_job", "pvsyst_auto.workflows.batch")(cli(), job_id)
+        prog.report(0, 1, f"Polling batch sweep job {job_id}")
+        res = resolve_lazy_attr(globals(), "poll_batch_sweep_job", "pvsyst_auto.workflows.batch")(cli(), job_id)
+        prog.report(1, 1, f"Batch sweep job {job_id}: {res.get('status', 'unknown')}")
+        return res
     if spec is None:
         raise ValueError("Provide spec to start/preview a batch sweep, or job_id to poll a running background sweep")
-    return resolve_lazy_attr(globals(), "run_batch_sweep", "pvsyst_auto.workflows.batch")(
+    prog.report(0, 2, f"Starting batch sweep {spec.sweep_name} (dry_run={dry_run})")
+    res = resolve_lazy_attr(globals(), "run_batch_sweep", "pvsyst_auto.workflows.batch")(
         cli(),
         project=spec.project,
         variant=spec.variant,
@@ -109,6 +117,8 @@ def pvsyst_run_batch_sweep(
         surrogate_top_k=spec.surrogate_top_k,
         surrogate_mode=spec.surrogate_mode,
     )
+    prog.report(2, 2, f"Batch sweep {spec.sweep_name}: {res.get('status', 'done')}")
+    return res
 
 
 @categorized_tool()
@@ -244,11 +254,15 @@ def pvsyst_simulate_design(
     sld_output_name: StrictStr | None = None,
     apply_cabling_feedback: StrictBool = False,
     cabling_options: dict[StrictStr, Any] | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Use as the default end-to-end entry for ONE new greenfield project (fixed_unshaded_grid, ground_sheds, ground_tracker, ground_dome, or stand_alone off-grid; use pvsyst_run_house_task for 3D rooftop houses).
     Combines component lookup, zero-template synthesis, sizing, optional 3D terrain/bifacial/MV-HV transformers, weather acquisition/preparation, full-year simulation, optional 3D WebGL preview (preview_html_name), and AutoCAD DXF/SLD export with 3D cabling-loss closed-loop re-simulation (apply_cabling_feedback=true)."""
+    from pvsyst_auto.workflows._progress_checkpoint import make_progress
+    prog = make_progress(ctx)
     spec_dict = spec.model_dump(exclude_none=True)
     ws = cli().workspace
+    prog.report(0, 3, f"Preflight design {spec_dict.get('new_project', '')} ({spec_dict.get('scope', '')})")
     if preview_html_name is not None:
         from pvsyst_auto.project.paths import safe_filename, workspace_file
         prev_target = workspace_file(ws, "Results", safe_filename(preview_html_name, ".html"), ".html")
@@ -257,9 +271,11 @@ def pvsyst_simulate_design(
     if dxf_output_name is not None or sld_output_name is not None:
         from pvsyst_auto.workflows._cabling_feedback import preflight_design_cad_targets
         preflight_design_cad_targets(workspace=ws, dxf_output_name=dxf_output_name, sld_output_name=sld_output_name, dry_run=dry_run)
+    prog.report(1, 3, f"Running synthesis & simulation (dry_run={dry_run})")
     res = resolve_lazy_attr(globals(), "simulate_design", "pvsyst_auto.workflows.design")(
         cli(), variant_store(), spec=spec_dict, dry_run=dry_run, verbose=verbose,
     )
+    prog.report(3, 3, f"Design finished ({res.get('status', 'done')})")
     if res.get("status") not in ("blocked", "error", "failed"):
         want_bom = bool(
             dxf_output_name or sld_output_name or apply_cabling_feedback

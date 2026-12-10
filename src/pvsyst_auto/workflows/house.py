@@ -580,6 +580,9 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
             result.update(status="needs_attention" if write_enabled else "blocked", stage="stopped",
                           native_consumption_verified=False)
             result.setdefault("issues", []).append(str(exc))
+            from pvsyst_auto.native.error_diagnosis import diagnose_pvsyst_cli_error
+            if diag := (getattr(exc, "diagnosis", None) or diagnose_pvsyst_cli_error(str(exc), getattr(exc, "diagnostics", None))):
+                result["cli_error_diagnosis"] = diag
             result["recovery"] = "Keep all artifacts. Resume identical request after resolving the reported input/window issue; never reopen/reimport an unverified partial native save. Native retry needs explicit consent and new output names."
             if write_enabled and paths is not None and paths["manifest"].is_file() and record is not None:
                 _save(paths["manifest"], record)

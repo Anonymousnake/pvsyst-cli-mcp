@@ -13,6 +13,7 @@ from pvsyst_auto.project.paths import safe_filename, workspace_file
 from pvsyst_auto.results import IRRAD_UNIT_KIND, POWER_UNIT_KIND
 from pvsyst_auto.scene.terrain import build_terrain_mesh
 from pvsyst_auto.workflows._preview_analytics import _normalize_spot_dispatch_payload
+from pvsyst_auto.workflows._preview_interact import hydrate_pvc_preview_scene, interact_inspector_html, interact_script_js, interact_toolbar_html, sanitize_table_meta
 
 
 def _safe_json_for_script(obj: Any) -> str:
@@ -258,6 +259,7 @@ def _normalize_3d_scene_payload(scene: dict[str, Any] | None, *, workspace: Path
         grv = tbl.get("grading_m", grd_list[t_idx] if (grd_list and t_idx < len(grd_list)) else None)
         if isinstance(grv, (int, float)) and not isinstance(grv, bool) and math.isfinite(float(grv)):
             entry_t["grading_m"] = round(float(grv), 3)
+        entry_t.update(sanitize_table_meta(tbl))
         tables.append(entry_t)
 
     obstacles: list[dict[str, Any]] = []
@@ -426,12 +428,12 @@ def generate_interactive_preview_html(
     <label>{html.escape("阵列着色" if is_zh else "Array Color")}: <select id="selTableColor" onchange="render3D()"><option value="array">Array</option><option value="shadow_heatmap">Shadow Heatmap (%)</option><option value="mppt_cluster">MPPT Cluster</option><option value="grading_cutfill">Cut/Fill Grading (m)</option></select></label>
     <label><input id="chkShadows" type="checkbox" checked onchange="render3D()"/> Shadows</label>
     <label><input id="chkTin" type="checkbox" checked onchange="render3D()"/> DEM TIN</label>
-    {analytics_overlay_controls_html(is_zh)}
+    {analytics_overlay_controls_html(is_zh)}{interact_toolbar_html(is_zh)}
     <label>Engine: <select id="selEngine" onchange="render3D()"><option value="auto">Auto (WebGL2)</option><option value="webgl2">WebGL2 GPU</option><option value="canvas2d">Canvas 2D</option></select></label>
     <button onclick="resetCam(false)">{html.escape(t_reset)}</button>
     <button onclick="resetCam(true)">{html.escape(t_top)}</button>
   </div>
-  <div class="canvas-box"><canvas id="view3d" width="1200" height="620"></canvas><canvas id="view3dGl" width="1200" height="620" style="width:100%;height:620px;display:none;cursor:grab"></canvas><canvas id="view3dOverlay" width="1200" height="620" style="position:absolute;inset:0;width:100%;height:620px;pointer-events:none"></canvas><div class="hud" id="hud3d"></div></div>
+  <div class="canvas-box"><canvas id="view3d" width="1200" height="620"></canvas><canvas id="view3dGl" width="1200" height="620" style="width:100%;height:620px;display:none;cursor:grab"></canvas><canvas id="view3dOverlay" width="1200" height="620" style="position:absolute;inset:0;width:100%;height:620px;pointer-events:none"></canvas><div class="hud" id="hud3d"></div>{interact_inspector_html(is_zh)}</div>
 </section>
 <section id="tab8760" class="pane">
   <div class="toolbar">
@@ -566,7 +568,7 @@ function render3D() {{
     const dtMs = glRenderer.render(cam, sun, {{ showTin, showShadows: showShd, colMode, tblColorMode }});
     const fps = Math.min(240, Math.round(1000 / Math.max(0.5, dtMs)));
     document.getElementById('hud3d').textContent = `Renderer: WebGL2 GPU (${{dtMs.toFixed(1)}} ms · ~${{fps}} fps) | Site: ${{areaTxt}} | Tables: ${{sc.tables.length}} | Exclusions: ${{sc.exclusion_zones.length}}\nDEM: ${{sc.terrain_tris.length}} tris (${{sc.elev_range[0]}}-${{sc.elev_range[1]}} m, max slope ${{sc.max_slope_deg}} deg)\nSun (${{doyToLabel(doy)}} ${{h.toFixed(1)}}h): Alt ${{(sun.alt*180/Math.PI).toFixed(1)}} deg / Az ${{(sun.az*180/Math.PI).toFixed(1)}} deg (Lat ${{latDeg}} deg)${{shdNote}}${{shdSum}}`;
-    if (typeof renderSiteOverlays === 'function') renderSiteOverlays();
+    if (typeof renderSiteOverlays === 'function') renderSiteOverlays(); if (typeof renderTableInteractOverlay === 'function') renderTableInteractOverlay();
     return;
   }}
   if (cv3Gl) cv3Gl.style.display = 'none';
@@ -608,7 +610,7 @@ function render3D() {{
   (sc.mv_transformers || []).forEach(tx => drawPoly([[tx.x-2,tx.y-1.5,tx.z||baseZ],[tx.x+2,tx.y-1.5,tx.z||baseZ],[tx.x+2,tx.y+1.5,tx.z||baseZ],[tx.x-2,tx.y+1.5,tx.z||baseZ]], 'rgba(250,204,21,0.5)', '#facc15', 1.6));
   const dt2d = performance.now() - t2d0;
   document.getElementById('hud3d').textContent = `Renderer: Canvas 2D (${{dt2d.toFixed(1)}} ms) | Site: ${{areaTxt}} | Tables: ${{sc.tables.length}} | Exclusions: ${{sc.exclusion_zones.length}}\nDEM: ${{sc.terrain_tris.length}} tris (${{sc.elev_range[0]}}-${{sc.elev_range[1]}} m, max slope ${{sc.max_slope_deg}} deg)\nSun: Alt ${{(sun.alt*180/Math.PI).toFixed(1)}} deg / Az ${{(sun.az*180/Math.PI).toFixed(1)}} deg (Lat ${{latDeg}} deg)${{shdNote}}`;
-  if (typeof renderSiteOverlays === 'function') renderSiteOverlays();
+  if (typeof renderSiteOverlays === 'function') renderSiteOverlays(); if (typeof renderTableInteractOverlay === 'function') renderTableInteractOverlay();
 }}
 // --- 8760h Heatmap, Seasonal Typical Day & Loss Waterfall ---
 const tel = DATA.telemetry;
@@ -704,6 +706,7 @@ function renderSpot() {{
   document.getElementById('lblSpotInfo').textContent = `${{spotD.label || 'BESS'}} (${{spotD.strategy || 'spot'}}) | Max |P|=${{kwMax.toFixed(1)}} kW`;
 }}
 {ANALYTICS_RENDER_JS}
+{interact_script_js(is_zh)}
 render3D();
 {mcp_bridge_js}
 </script></body></html>"""
@@ -875,6 +878,7 @@ def maybe_write_design_preview_html(
         scene["tables"] = g3d["tables"]
     elif isinstance(prev.get("tables"), list):
         scene["tables"] = prev["tables"]
+    if not scene.get("tables") and layout.get("pvc_name"): hydrate_pvc_preview_scene(workspace, layout, scene)
     shd_mppt = u_sum.get("shade_aware_mppt") if isinstance(u_sum, dict) else None
     if isinstance(shd_mppt, dict) and shd_mppt.get("enabled"):
         if not scene.get("tables") and isinstance(shd_mppt.get("analyzed_tables"), list):

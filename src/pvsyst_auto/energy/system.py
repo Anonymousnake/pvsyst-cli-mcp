@@ -705,8 +705,9 @@ def create_grid_storage_system(store, *, project, source_variant, new_variant, b
     parsed = {}
 
     def preflight():
-        req_batt = {"file_name", "series_count", "parallel_count", "monthly_temperature_c", "cycle_sow", "static_sow"}
-        if not isinstance(battery, dict) or not req_batt <= set(battery) or set(battery) - (req_batt | {"library"}):
+        req_batt = {"file_name", "monthly_temperature_c", "cycle_sow", "static_sow"}
+        opt_batt = {"library", "series_count", "parallel_count", "target_usable_kwh", "target_nominal_kwh", "target_pack_voltage_v"}
+        if not isinstance(battery, dict) or not req_batt <= set(battery) or set(battery) - (req_batt | opt_batt):
             raise ValueError("Complete explicit battery declaration is required")
         battery_reference_name(battery["file_name"])
         batt_lib = battery.get("library", "workspace")
@@ -720,9 +721,18 @@ def create_grid_storage_system(store, *, project, source_variant, new_variant, b
         storage_clean = {k: v for k, v in storage.items() if v is not None and k != "coupling"}
         if not (set(NUMERIC_FIELDS) | {"strategy"}) <= set(storage_clean) or set(storage_clean) - (set(NUMERIC_FIELDS) | CONTROL_UPDATE_KEYS):
             raise ValueError("Complete explicit battery and native storage declarations are required")
-        for key in ("series_count", "parallel_count"):
-            if type(battery[key]) is not int or not 1 <= battery[key] <= 10000:
-                raise ValueError(key + " must be a bounded positive integer")
+        has_counts = battery.get("series_count") is not None or battery.get("parallel_count") is not None
+        has_target = battery.get("target_usable_kwh") is not None or battery.get("target_nominal_kwh") is not None
+        if has_counts == has_target:
+            raise ValueError("Provide either explicit series_count+parallel_count or target_usable_kwh/target_nominal_kwh, not both")
+        if has_counts:
+            if battery.get("target_pack_voltage_v") is not None:
+                raise ValueError("target_pack_voltage_v requires target_usable_kwh or target_nominal_kwh")
+            for key in ("series_count", "parallel_count"):
+                if type(battery.get(key)) is not int or not 1 <= battery[key] <= 10000:
+                    raise ValueError(key + " must be a bounded positive integer")
+        elif battery.get("target_usable_kwh") is not None and battery.get("target_nominal_kwh") is not None:
+            raise ValueError("Provide only one of target_usable_kwh or target_nominal_kwh")
         temps = battery["monthly_temperature_c"]
         if not isinstance(temps, list) or len(temps) != 12:
             raise ValueError("Declare all twelve battery monthly temperatures")
@@ -792,14 +802,27 @@ def create_grid_storage_system(store, *, project, source_variant, new_variant, b
             parse_btr_electrical,
         )
         btr_info = parse_btr_electrical(effective_btr_text) if effective_btr_text is not None else lookup_builtin_btr(battery["file_name"])
+        auto_sp_summary = None
+        if battery.get("series_count") is None:
+            from pvsyst_auto.energy._bess_auto_sp import resolve_bess_pack_counts
+            eff_series, eff_parallel, auto_sp_summary = resolve_bess_pack_counts(
+                btr_info, file_name=battery["file_name"],
+                target_usable_kwh=battery.get("target_usable_kwh"),
+                target_nominal_kwh=battery.get("target_nominal_kwh"),
+                target_pack_voltage_v=battery.get("target_pack_voltage_v"),
+                soc_min=state["soc_min"], soc_max=state["soc_max"],
+                max_charge_ac_kw=state.get("max_charge_ac_kw"), max_discharge_ac_kw=state.get("max_discharge_ac_kw"),
+            )
+        else:
+            eff_series, eff_parallel = battery["series_count"], battery["parallel_count"]
         check_battery_power_limits(
             btr_info, battery_name=battery["file_name"],
-            series_count=battery["series_count"], parallel_count=battery["parallel_count"],
+            series_count=eff_series, parallel_count=eff_parallel,
             max_charge_ac_kw=state.get("max_charge_ac_kw"), max_discharge_ac_kw=state.get("max_discharge_ac_kw"),
         )
         bank_summary = compute_battery_bank_summary(
             btr_info, file_name=battery["file_name"],
-            series_count=battery["series_count"], parallel_count=battery["parallel_count"],
+            series_count=eff_series, parallel_count=eff_parallel,
             soc_min=state.get("soc_min"), soc_max=state.get("soc_max"),
         )
         newline = "\r\n" if "\r\n" in text else "\n"
@@ -824,7 +847,7 @@ def create_grid_storage_system(store, *, project, source_variant, new_variant, b
             _, system = store._sections(lines)
             system_fields = direct_fields(lines, system)
         additions = {
-            "BatteryFile": battery["file_name"], "NBattSerie": str(battery["series_count"]), "NBattParall": str(battery["parallel_count"]),
+            "BatteryFile": battery["file_name"], "NBattSerie": str(eff_series), "NBattParall": str(eff_parallel),
             "CycleSOWBeg": decimal_text(cycle), "StaticSOWBeg": decimal_text(static), "TypeTempBatt": "1",
             "TempBattRef": decimal_text(temps[0]), "TempBattMois": ",".join(decimal_text(v) for v in temps) + ",",
         }
@@ -854,6 +877,8 @@ def create_grid_storage_system(store, *, project, source_variant, new_variant, b
             artifacts = {"battery": battery_artifact, **({"load_csv": str(load_profile)} if load_profile is not None else {})}
             res.update(artifacts=artifacts, battery_library=batt_lib, battery_bank=bank_summary,
                        configuration=configured, battery_temperature_monthly_c=temps, cycle_sow=cycle, static_sow=static)
+            if auto_sp_summary is not None:
+                res["battery_auto_sizing"] = auto_sp_summary
             if encoding is not None:
                 res.update(load_encoding=encoding, year=load_record["year"], utc_offset_hours=load_record["utc_offset_hours"])
             if batt_lib == "builtin":

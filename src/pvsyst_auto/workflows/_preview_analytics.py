@@ -16,7 +16,7 @@ from importlib import metadata as _importlib_metadata
 import math
 from typing import Any
 
-_FALLBACK_APP_VERSION = "0.49.0"
+_FALLBACK_APP_VERSION = "0.50.0"
 _MAX_OVERLAY_VERTICES = 12_000
 _MAX_LINE_VERTICES = 500
 _MAX_FENCE_VERTICES = 2_000

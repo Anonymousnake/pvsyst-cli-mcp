@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
+from mcp.server.mcpserver import Context
 from pydantic import Field, StrictBool, StrictInt, StrictStr
 
 from pvsyst_auto.api.context import (
@@ -120,7 +121,7 @@ class FeasibilityStudyRequest(_StrictModel):
 def pvsyst_suggest_sizing(
     pan_name: StrictStr,
     ond_name: StrictStr,
-    target_dc_kw: StrictNum,
+    target_dc_kw: StrictNum | None = None,
     voltage_standard: Literal["IEC", "UL"] = "IEC",
     min_ambient_c: StrictNum = -10.0,
     min_operating_c: StrictNum = 0.0,
@@ -133,9 +134,36 @@ def pvsyst_suggest_sizing(
     alpha_isc_pct_per_c: StrictNum | None = None,
     allow_asymmetric_mppt: StrictBool = True,
     catalog_selection: dict[StrictStr, Any] | None = None,
+    pvc_name: StrictStr | None = None,
+    pvc_orientation_tolerance_deg: StrictNum = 3.0,
+    pvc_subset: Literal["fixed", "tracker"] | None = None,
 ) -> dict:
     """Read-only sizing assistant: derive recommended series/parallel/inverter counts and a drop-in
-    capacity envelope from readable PAN/OND files or catalog-driven inverter selection (requires engineering review)."""
+    capacity envelope from PAN/OND files, catalog selection, or a workspace .pvc 3D multi-orientation scene (pvc_name)."""
+    if pvc_name is not None:
+        if catalog_selection is not None:
+            raise ValueError("Provide either pvc_name or catalog_selection, not both")
+        from pvsyst_auto.engineering.pvc_sizing import suggest_pvc_sizing
+        return suggest_pvc_sizing(
+            variant_store(),
+            pan_name=pan_name,
+            ond_name=ond_name,
+            pvc_name=pvc_name,
+            pvc_orientation_tolerance_deg=pvc_orientation_tolerance_deg,
+            target_dc_kw=target_dc_kw,
+            voltage_standard=voltage_standard,
+            min_ambient_c=min_ambient_c,
+            min_operating_c=min_operating_c,
+            max_operating_c=max_operating_c,
+            min_dc_ac_ratio=min_dc_ac_ratio,
+            max_dc_ac_ratio=max_dc_ac_ratio,
+            beta_voc_pct_per_c=beta_voc_pct_per_c,
+            beta_vmp_pct_per_c=beta_vmp_pct_per_c,
+            alpha_isc_pct_per_c=alpha_isc_pct_per_c,
+            pvc_subset=pvc_subset,
+        )
+    if target_dc_kw is None:
+        raise ValueError("target_dc_kw is required unless pvc_name is provided")
     if catalog_selection is not None:
         from pvsyst_auto.engineering.catalog_selection import select_pv_inverter_from_catalog
         from pvsyst_auto.project.paths import is_reparse_point, safe_filename, workspace_file
@@ -358,9 +386,12 @@ def pvsyst_run_feasibility_study(
     dry_run: StrictBool = True,
     confirm: StrictBool = False,
     verbose: StrictBool = False,
+    force_rerun: StrictBool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Use for a one-shot end-to-end C&I PV or PV+BESS feasibility study chaining synthesis, simulation/reuse, diagnostics, TOU/BESS sizing, economics, and Plotly HTML report.
-    Defaults to dry_run=true; requires dry_run=false and confirm=true to write."""
+    Defaults to dry_run=true; requires dry_run=false and confirm=true to write. Automatically resumes verified cached simulations unless force_rerun=true."""
+    from pvsyst_auto.workflows._progress_checkpoint import make_progress
     from pvsyst_auto.workflows.optimize import run_feasibility_study
 
     dumped = spec.model_dump(exclude_none=True)
@@ -371,6 +402,8 @@ def pvsyst_run_feasibility_study(
         dry_run=dry_run,
         confirm=confirm,
         verbose=verbose,
+        force_rerun=force_rerun,
+        progress=make_progress(ctx),
     )
 
 
@@ -379,9 +412,12 @@ def pvsyst_compare_design_options(
     spec: DesignOptionsRequest,
     dry_run: StrictBool = True,
     confirm: StrictBool = False,
+    force_rerun: StrictBool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Use to compare greenfield PV mounting architectures (ground_sheds vs ground_tracker vs ground_dome) on the same site under shared weather, grid limit, and budget (use pvsyst_simulate_design for one chosen architecture).
-    Simulates surviving designs (<= 12 candidates), ranks LCOE/NPV/IRR/yield with differentiated CAPEX/OPEX, and optionally renders a Plotly HTML report. Defaults to dry_run=true; requires dry_run=false and confirm=true to write."""
+    Simulates surviving designs (<= 12 candidates), ranks LCOE/NPV/IRR/yield with differentiated CAPEX/OPEX, and optionally renders a Plotly HTML report. Automatically resumes verified cached candidates unless force_rerun=true."""
+    from pvsyst_auto.workflows._progress_checkpoint import make_progress
     from pvsyst_auto.workflows.design_selector import compare_design_options
 
     return compare_design_options(
@@ -390,6 +426,8 @@ def pvsyst_compare_design_options(
         spec=spec.model_dump(exclude_none=True),
         dry_run=dry_run,
         confirm=confirm,
+        force_rerun=force_rerun,
+        progress=make_progress(ctx),
     )
 
 
