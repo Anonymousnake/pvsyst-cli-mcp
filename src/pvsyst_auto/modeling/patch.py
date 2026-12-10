@@ -293,7 +293,12 @@ def apply_ops_to_ground_spec(
                     )
                 )
                 continue
-            patched["azimuth"] = _normalize_azim(float(op["azimuth_deg"]))
+            if patched.get("scope") == "ground_tracker":
+                gl = dict(patched.get("ground_layout") or {})
+                gl["axis_azimuth_deg"] = _normalize_azim(float(op["azimuth_deg"]))
+                patched["ground_layout"] = gl
+            else:
+                patched["azimuth"] = _normalize_azim(float(op["azimuth_deg"]))
         elif kind == "set_row_pitch":
             gl = dict(patched.get("ground_layout") or {})
             if gl.get("pvc_name"):

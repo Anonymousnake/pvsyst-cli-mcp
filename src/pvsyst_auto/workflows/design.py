@@ -860,7 +860,7 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
     result["preview"][phase_name] = simulation
     result["artifacts"]["project_preparation" if prepare_only else "simulate"] = dict(simulation.get("artifacts") or {})
     result["metrics"] = simulation.get("metrics")
-    for k in ("diagnostics", "bifacial_metrics", "electrical_shading_metrics", "utility_summary", "p50_p90",
+    for k in ("diagnostics", "bifacial_metrics", "electrical_shading_metrics", "utility_summary", "shading_outcome", "p50_p90",
               "generated_meteo", "generated_meteo_sha256", "synthetic_rebind_verified"):
         if simulation.get(k) is not None: result[k] = simulation[k]
     result["recovery"] = list(simulation.get("recovery") or [])

@@ -1539,6 +1539,89 @@ End of PVObject pvModule
 
         asyncio.run(run())
 
+    def test_mcp_v056_zero_cli_intent_gate_and_tracker_semantic_edit_e2e(self):
+        import time
+
+        async def run():
+            self._stage_bifacial_pan()
+            ClientSession, _StdioServerParameters, stdio_client = _mcp_client_types()
+            async with stdio_client(self._mcp_params(tool_groups="all")) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+
+                    # 1. Unconfirmed constraint assumptions must block at intent_gate in < 8s (0 CLI calls)
+                    gate_spec = {
+                        "project_prefix": "V056Gate",
+                        "year": 1990,
+                        "site": {"site_area_m2": 3500.0, "latitude_deg": 46.2},
+                        "module": {"file_name": "Lab_440W_Bifi.PAN"},
+                        "inverter": {"file_name": "Generic_50kW.OND"},
+                        "weather": {"mode": "existing", "sit_name": "Geneva_MN90.SIT", "met_name": "Geneva_MN90_SYN.MET"},
+                        "architectures": ["ground_sheds", "ground_tracker"],
+                        "include_density_variants": False,
+                        "financial": {"project_life_years": 25, "discount_rate_pct": 6.0},
+                        "tariff": {"mode": "feed_in", "feed_in_tariff": 0.09},
+                        "rank_by": "annual_yield_kwh",
+                        "intent_assumptions": [
+                            {"field": "site_area_m2", "low": 2000.0, "base": 3500.0, "high": 6000.0, "unit": "m2", "confirmed": False},
+                        ],
+                    }
+                    t0 = time.monotonic()
+                    err1, r_gate = _decode(await session.call_tool("pvsyst_compare_design_options", {
+                        "spec": gate_spec,
+                        "dry_run": False,
+                        "confirm": True,
+                    }))
+                    gate_elapsed = time.monotonic() - t0
+                    self.assertFalse(err1, r_gate)
+                    self.assertEqual(r_gate["status"], "blocked", r_gate)
+                    self.assertEqual(r_gate["stage"], "intent_gate")
+                    self.assertLess(gate_elapsed, 10.0, f"Zero-CLI intent_gate took {gate_elapsed:.1f}s")
+                    self.assertTrue(r_gate["decision_flipping_questions"][0]["capacity_changed"])
+                    self.assertLess(r_gate["ranged_options"][0]["low_value"], r_gate["ranged_options"][0]["high_value"])
+
+                    # 2. Ground tracker emits design_digest, supports edit(set_row_pitch), and outputs GlobHor in CSV
+                    trk_base = {
+                        "scope": "ground_tracker",
+                        "new_project": "V056TrkBase.PRJ",
+                        "year": 1990,
+                        "target_dc_kw": 110.0,
+                        "sizing_mode": "auto_from_components",
+                        "module": {"file_name": "Lab_440W_Bifi.PAN"},
+                        "inverter": {"file_name": "Generic_50kW.OND"},
+                        "weather": {"mode": "existing", "sit_name": "Geneva_MN90.SIT", "met_name": "Geneva_MN90_SYN.MET"},
+                        "ground_layout": {
+                            "model_mode": "3d", "pitch_m": 6.0, "shed_count": 6, "module_rows": 2, "module_columns": 21,
+                            "module_orientation": "portrait", "axis_azimuth_deg": 0.0, "min_phi_deg": -55.0, "max_phi_deg": 55.0,
+                            "backtracking": True,
+                        },
+                        "bifacial": {"enabled": True, "ground_albedo": 0.25, "height_above_ground_m": 1.8},
+                    }
+                    err2, r_dry = _decode(await session.call_tool("pvsyst_simulate_design", {"spec": trk_base, "dry_run": True}))
+                    self.assertFalse(err2, r_dry)
+                    self.assertEqual(r_dry["status"], "ready", r_dry)
+                    digest = r_dry.get("design_digest")
+                    self.assertTrue(isinstance(digest, str) and len(digest) == 64, r_dry)
+
+                    trk_patched = {
+                        **trk_base,
+                        "new_project": "V056TrkWide.PRJ",
+                        "edit": {
+                            "expected_design_digest": digest,
+                            "ops": [{"op": "set_row_pitch", "pitch_m": 7.5}],
+                        },
+                    }
+                    err3, r_sim = _decode(await session.call_tool("pvsyst_simulate_design", {"spec": trk_patched, "dry_run": False}))
+                    self.assertFalse(err3, r_sim)
+                    self.assertIn(r_sim["status"], ("completed", "needs_review"), r_sim)
+                    self.assertTrue(r_sim["native_consumption_verified"])
+                    self.assertAlmostEqual(r_sim["engineering_diff"]["before"]["pitch_m"], 6.0, places=3)
+                    self.assertAlmostEqual(r_sim["engineering_diff"]["after"]["pitch_m"], 7.5, places=3)
+                    csv_path = Path(r_sim["artifacts"]["simulate"]["csv"])
+                    self.assertIn("GlobHor", csv_path.read_text(encoding="utf-8", errors="ignore")[:1000])
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()

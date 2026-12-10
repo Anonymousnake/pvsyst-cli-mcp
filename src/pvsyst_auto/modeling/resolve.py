@@ -602,7 +602,8 @@ def resolve_ground_design(store, *, spec: dict[str, Any], pan_info: dict[str, An
             layout_geometry=layout,
         )
 
-    return None, None, [], None
+    from pvsyst_auto.modeling._ground_design import resolve_generic_ground_design
+    return resolve_generic_ground_design(store, spec=spec, pan_info=pan_info, ond_info=ond_info)
 
 
 def apply_ground_resolution(
@@ -710,6 +711,16 @@ def apply_ground_resolution(
             "ac_kw": round(float(base_solved.capacity_plan["installed_ac_kw"]), 3),
             "dc_ac_ratio": round(float(base_solved.capacity_plan["dc_ac_ratio"]), 4),
             "module_count": int(base_solved.total_wired_modules),
+            **(
+                {"pitch_m": base_solved.resolved_layout["pitch_m"]}
+                if base_solved.resolved_layout.get("pitch_m") is not None
+                else {}
+            ),
+            **(
+                {"gcr": base_solved.resolved_layout["gcr"]}
+                if base_solved.resolved_layout.get("gcr") is not None
+                else {}
+            ),
         }
         before_orients = {
             o.orientation_id: {"tilt_deg": o.tilt_deg, "azimuth_deg": o.azimuth_deg}
@@ -761,6 +772,16 @@ def apply_ground_resolution(
             "ac_kw": round(float(solved_design.capacity_plan["installed_ac_kw"]), 3),
             "dc_ac_ratio": round(float(solved_design.capacity_plan["dc_ac_ratio"]), 4),
             "module_count": int(solved_design.total_wired_modules),
+            **(
+                {"pitch_m": solved_design.resolved_layout["pitch_m"]}
+                if solved_design.resolved_layout.get("pitch_m") is not None
+                else {}
+            ),
+            **(
+                {"gcr": solved_design.resolved_layout["gcr"]}
+                if solved_design.resolved_layout.get("gcr") is not None
+                else {}
+            ),
         }
         after_orients = {
             o.orientation_id: {"tilt_deg": o.tilt_deg, "azimuth_deg": o.azimuth_deg}

@@ -282,13 +282,29 @@ def _prepare(store, components, request, *, resume=False):
             )
         try:
             str_ranges = source_string_ranges(objects(source_bytes.decode("utf-8-sig")))
+            from pvsyst_auto.modeling.wiring import check_native_wiring_compatibility
+            incompat = check_native_wiring_compatibility(unified_scene, str_ranges)
+            if incompat:
+                sample = ", ".join(
+                    f"{item['table']}({item['module_count']} mods vs NModSerie={item['n_mod_serie']})"
+                    for item in incompat[:6]
+                )
+                more = f" (+{len(incompat) - 6} more)" if len(incompat) > 6 else ""
+                _refuse_wiring(
+                    f"Shade-aware native wiring requires whole-string tables, but {len(incompat)} table(s) "
+                    f"are not multiples of NModSerie: {sample}{more}.",
+                    "Set wiring_mode='existing' to preserve auto_layout's cross-table module_layout strings, "
+                    "or adjust table widths to multiples of NModSerie.",
+                )
             effective_binding, wiring_summary = solve_shade_aware_string_layout(unified_scene, str_ranges)
             wiring_fidelity = "exact_module_layout"
+        except _WiringBlockedError:
+            raise
         except ValueError as exc:
             _refuse_wiring(
                 f"Shade-aware native wiring is not supported for this rooftop layout: {exc}",
                 "Ensure each PV table holds an exact multiple of NModSerie modules on fixed planes, "
-                "or review advisory_wiring for manual string layout.",
+                "or set wiring_mode='existing' / review advisory_wiring.",
             )
     elif binding is not None and mode != "module_layout":
         raise ValueError("An explicit string_layout requires shading_mode='module_layout'")
@@ -798,6 +814,8 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
             from pvsyst_auto.native.error_diagnosis import diagnose_pvsyst_cli_error
             if diag := (getattr(exc, "diagnosis", None) or diagnose_pvsyst_cli_error(str(exc), getattr(exc, "diagnostics", None))):
                 result["cli_error_diagnosis"] = diag
+            if launch_diag := getattr(exc, "launch_diagnostics", None):
+                result["cli_launch_diagnostics"] = launch_diag
             result["recovery"] = "Keep all artifacts. Resume identical request after resolving the reported input/window issue; never reopen/reimport an unverified partial native save. Native retry needs explicit consent and new output names."
             if write_enabled and paths is not None and paths["manifest"].is_file() and record is not None:
                 _save(paths["manifest"], record)

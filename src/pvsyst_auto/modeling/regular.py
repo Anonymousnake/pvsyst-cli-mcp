@@ -231,6 +231,10 @@ def resolve_regular_fixed_design(
             if layout_geometry.get(k) is not None:
                 norm_geom[k] = str(layout_geometry[k])
     effective_layout = {**norm_geom, **dims}
+    if "pitch_m" in effective_layout and float(effective_layout["pitch_m"]) > 0:
+        mod_orient = str(effective_layout.get("module_orientation") or "portrait").strip().lower()
+        chord = h_m if mod_orient != "landscape" else w_m
+        effective_layout["gcr"] = round((dims["module_rows"] * chord) / float(effective_layout["pitch_m"]), 4)
     intent = DesignIntent(
         source="regular",
         scope="ground_sheds",
@@ -261,7 +265,7 @@ def resolve_regular_fixed_design(
         physical_inverters=tuple(phys_invs),
         subarrays=tuple(subarrays),
         capacity_plan=cap_plan,
-        resolved_layout=dims,
+        resolved_layout=effective_layout,
         string_window={
             "soft_min": int((suggested.get("recommended") or {}).get("series_modules", s_mod)),
             "strict_min": int((suggested.get("recommended") or {}).get("series_modules", s_mod)),

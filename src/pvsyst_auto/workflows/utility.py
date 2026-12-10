@@ -317,6 +317,14 @@ def preflight_utility_synthesis(
                 store, kwargs=kwargs, synth_preview=synth_preview, capacity_plan=capacity_plan,
                 ond_info=ond_info, spec=spec, synthesize_fn=synthesize_utility_project,
             )
+            shd_mppt = (synth_preview.get("utility_summary") or {}).get("shade_aware_mppt")
+            if isinstance(shd_mppt, dict) and not shd_mppt.get("subarrays_written"):
+                fb_reason = shd_mppt.get("fallback_reason") or shd_mppt.get("subarray_write_reason") or shd_mppt.get("reason") or "not applicable"
+                applied = shd_mppt.get("applied_mode") or "linear_shading"
+                warnings.append(
+                    f"shade_aware_mppt=true could not rewrite .VC0 subarrays ({fb_reason}); "
+                    f"simulation uses applied_mode={applied} (not native pvModuleLayout)."
+                )
         ground_3d = synth_preview["utility_summary"].get("ground_3d_layout")
         if isinstance(ground_3d, dict) and "total_modules" in ground_3d:
             scene_modules = int(ground_3d["total_modules"])
@@ -487,6 +495,15 @@ def run_utility_design(
         result["warnings"].extend(synth_warnings)
         if synth_preview is not None:
             result["utility_summary"] = synth_preview["utility_summary"]
+            if spec.get("shade_aware_mppt"):
+                shd_mppt = (synth_preview.get("utility_summary") or {}).get("shade_aware_mppt") or {}
+                result["shading_outcome"] = {
+                    "requested_mode": shd_mppt.get("requested_mode", "shade_aware_mppt"),
+                    "applied_mode": shd_mppt.get("applied_mode", "linear_shading"),
+                    "subarrays_written": bool(shd_mppt.get("subarrays_written", False)),
+                    "native_module_layout": False,
+                    "fallback_reason": shd_mppt.get("fallback_reason") or shd_mppt.get("subarray_write_reason") or shd_mppt.get("reason"),
+                }
 
     result["inputs"] = assets
     if result["issues"]:

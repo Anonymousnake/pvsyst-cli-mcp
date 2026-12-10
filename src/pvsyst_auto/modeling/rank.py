@@ -403,17 +403,14 @@ def complete_ranking(fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[st
 
         ws = getattr(store, "workspace", Path("."))
 
-        # On dry_run=False, evaluate zero-CLI proxy sensitivity FIRST and block before any weather/CLI work
-        # if preflight fails OR any high-impact / winner-flipping / indeterminate assumption is unconfirmed.
+        # On dry_run=False, evaluate zero-CLI planning & proxy sensitivity FIRST so unconfirmed
+        # high-impact / winner-flipping assumptions block with ZERO PVsystCLI.exe launches.
         if dry_run is False:
-            pre_bound = sig.bind(*args, **kwargs)
-            pre_bound.apply_defaults()
-            pre_bound.arguments["spec"] = clean_spec
-            pre_bound.arguments["dry_run"] = True
-            pre_bound.arguments["confirm"] = False
-            pre_res = _finalize_ranking(fn(*pre_bound.args, **pre_bound.kwargs))
+            from pvsyst_auto.workflows._design_plan import plan_design_options
+            planned = plan_design_options(store, spec=clean_spec, dry_run=True)
+            pre_res = planned["result"]
             pre_rows = pre_res.get("proxy_comparison_table") or []
-            if pre_res.get("status") != "ready":
+            if planned["status"] != "ready":
                 return {**pre_res, "dry_run": False}
             if not pre_rows:
                 return {
@@ -432,6 +429,7 @@ def complete_ranking(fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[st
                 spec=clean_spec,
                 workspace=ws,
                 rejected_candidates=pre_res.get("rejected_candidates"),
+                store=store,
             )
             if not intent_eval["intent_status"]["ready_for_formal_simulation"]:
                 unconf = intent_eval["intent_status"]["unconfirmed_blocking_fields"]
@@ -456,13 +454,15 @@ def complete_ranking(fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[st
         res = _finalize_ranking(fn(*run_bound.args, **run_bound.kwargs))
         if isinstance(res, dict) and res.get("status") not in ("failed",):
             target_rows = res.get("comparison_table") or res.get("proxy_comparison_table") or []
-            if target_rows:
+            has_constraint_assump = any(a.field in ("grid_ac_limit_kw", "site_area_m2", "max_budget") for a in assumptions)
+            if target_rows or (has_constraint_assump and store is not None):
                 intent_eval = evaluate_ranged_intent(
                     target_rows,
                     assumptions,
                     spec=clean_spec,
                     workspace=ws,
                     rejected_candidates=res.get("rejected_candidates"),
+                    store=store,
                 )
                 res["ranged_options"] = intent_eval["ranged_options"]
                 res["decision_flipping_questions"] = intent_eval["decision_flipping_questions"]

@@ -25,7 +25,7 @@ from pvsyst_auto.project.paths import (
 )
 
 VERIFIED_VARIABLES = (
-    "viGlobInc", "viGlobEff", "viEArray", "viE_Grid", "viPR",
+    "viGlobHor", "viGlobInc", "viGlobEff", "viEArray", "viE_Grid", "viPR",
     "viInvLoss", "viIL_Oper", "viIL_Pmin", "viIL_Vmin", "viIL_Pmax", "viILPmxSH", "viIL_Vmax", "viIL_Imax",
 )
 VAR_GROUPS = {
@@ -70,9 +70,10 @@ _RUN_SIM_INPUTS = (
 class PVsystError(RuntimeError):
     """The installed CLI rejected a request or failed to create an artifact."""
 
-    def __init__(self, message: str, diagnostics: str | None = None):
+    def __init__(self, message: str, diagnostics: str | None = None, launch_diagnostics: list[dict] | None = None):
         super().__init__(message)
         self.diagnostics = diagnostics
+        self.launch_diagnostics = launch_diagnostics
         from pvsyst_auto.native.error_diagnosis import diagnose_pvsyst_cli_error
         self.diagnosis = diagnose_pvsyst_cli_error(message, diagnostics)
 
@@ -559,14 +560,28 @@ class PVsystCLI:
         if pdf_target:
             args.append(f"-rpf:{pdf_target}")
         batch_names, batch_before, batch_summary = self._batch_outputs(inputs["batch-params-file"]) if batch_params else ([], {}, None)
-        transient_retries, transient_evidence, max_retries = 0, [], (0 if batch_params else self.max_transient_retries)
+        transient_retries, transient_evidence, launch_diags, max_retries = 0, [], [], (0 if batch_params else self.max_transient_retries)
         while True:
-            result = self._checked_run("Simulation", *args, allow_window_creation=allow_window_creation)
-            text = self._output(result)
+            t0 = time.monotonic()
+            from pvsyst_auto.native._cli_diagnostics import append_launch_failure
+            try:
+                result = self._checked_run("Simulation", *args, allow_window_creation=allow_window_creation)
+            except (PVsystError, OSError) as exc:
+                append_launch_failure(launch_diags, cli_exe=self.cli, args=args, workspace=self.workspace,
+                                      attempt=transient_retries + 1, allow_window_creation=allow_window_creation,
+                                      exit_code=None, elapsed_s=time.monotonic() - t0, output=f"{exc}\n{getattr(exc, 'diagnostics', '') or ''}")
+                if isinstance(exc, PVsystError):
+                    exc.launch_diagnostics = launch_diags
+                    raise
+                raise PVsystError(f"Simulation launch failed: {exc}", launch_diagnostics=launch_diags) from exc
+            elapsed_s, text = time.monotonic() - t0, self._output(result)
             failed = (result.returncode != 0 or (log_level in (None, 3) and "Simulation done in " not in text)
                       or (csv_target and not csv_target.is_file()) or (pdf_target and not pdf_target.is_file()))
             if not failed:
                 break
+            append_launch_failure(launch_diags, cli_exe=self.cli, args=args, workspace=self.workspace,
+                                  attempt=transient_retries + 1, allow_window_creation=allow_window_creation,
+                                  exit_code=result.returncode, elapsed_s=elapsed_s, output=text)
             if transient_retries < max_retries and _is_transient_simulation_abort(text):
                 transient_retries += 1
                 transient_evidence.append(self._redact(text)[-1000:])
@@ -575,25 +590,31 @@ class PVsystCLI:
                         try:
                             partial.unlink()
                         except OSError as exc:
-                            raise PVsystError(f"Cannot remove partial simulation output {partial.name}: {exc}") from exc
-                time.sleep(0.25)
+                            raise PVsystError(f"Cannot remove partial simulation output {partial.name}: {exc}", launch_diagnostics=launch_diags) from exc
+                time.sleep(0.5 * transient_retries)
                 continue
             code_note = f" (exit code {result.returncode})" if result.returncode != 0 else ""
             detail = self._redact(text)[-3000:]
             if transient_retries:
                 detail = f"[after {transient_retries} transient retry(s)]\n" + detail
-            raise PVsystError(f"Simulation did not complete or produce requested output{code_note}: " + detail)
+            raise PVsystError(
+                f"Simulation did not complete or produce requested output{code_note}: " + detail,
+                diagnostics=detail,
+                launch_diagnostics=launch_diags,
+            )
         summary, hourly, runs = None, [], None
         if batch_params:
             batch_dir = workspace_folder(self.workspace, "UserBatch")
             changed = [p for p in (batch_dir.iterdir() if batch_dir.is_dir() else ())
                        if p.is_file() and is_batch_summary_name(p.name) and batch_before.get(p.name) != (p.stat().st_size, p.stat().st_mtime_ns)]
             if len(changed) != 1 or changed[0].name.casefold() != batch_summary.name.casefold():
-                raise PVsystError("Batch simulation did not produce exactly one new summary CSV: " + batch_summary.name + "\n" + self._redact(text)[-3000:])
+                append_launch_failure(launch_diags, cli_exe=self.cli, args=args, workspace=self.workspace, attempt=transient_retries + 1, allow_window_creation=allow_window_creation, exit_code=result.returncode, elapsed_s=elapsed_s, output=text)
+                raise PVsystError("Batch simulation did not produce exactly one new summary CSV: " + batch_summary.name + "\n" + self._redact(text)[-3000:], launch_diagnostics=launch_diags)
             summary = workspace_file(self.workspace, "UserBatch", changed[0].name, ".csv")
             hourly = [workspace_file(self.workspace, "UserHourly", name, ".csv") for name in batch_names]
             if any(not p.is_file() for p in hourly):
-                raise PVsystError("Batch simulation did not produce all requested hourly CSVs")
+                append_launch_failure(launch_diags, cli_exe=self.cli, args=args, workspace=self.workspace, attempt=transient_retries + 1, allow_window_creation=allow_window_creation, exit_code=result.returncode, elapsed_s=elapsed_s, output=text)
+                raise PVsystError("Batch simulation did not produce all requested hourly CSVs", launch_diagnostics=launch_diags)
             runs = len(parse_batch_results(summary, columns=())["scenarios"])
             if not runs:
                 raise PVsystError("Batch summary contains no completed scenarios")

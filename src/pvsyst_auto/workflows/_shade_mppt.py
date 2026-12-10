@@ -690,7 +690,14 @@ def maybe_apply_shade_aware_mppt_synthesis(
             pass
 
     if len(tables) < 2:
-        u_sum["shade_aware_mppt"] = {"enabled": False, "subarrays_written": False, "reason": "fewer than 2 3D tables available"}
+        u_sum["shade_aware_mppt"] = {
+            "enabled": False,
+            "subarrays_written": False,
+            "requested_mode": "shade_aware_mppt",
+            "applied_mode": "linear_shading",
+            "fallback_reason": "fewer than 2 3D tables available",
+            "reason": "fewer than 2 3D tables available",
+        }
         return synth_preview
 
     if t_mesh is None and isinstance(kwargs.get("terrain"), dict):
@@ -753,6 +760,9 @@ def maybe_apply_shade_aware_mppt_synthesis(
 
     plan["latitude_deg"] = round(lat, 4)
     plan["subarrays_written"] = subarrays_written
+    plan["requested_mode"] = "shade_aware_mppt"
+    plan["applied_mode"] = "subarray_mppt_allocation" if subarrays_written else "linear_shading"
+    plan["fallback_reason"] = None if subarrays_written else (reason or "subarray MPPT allocation not applied")
     plan["wiring_granularity"] = "subarray_mppt_allocation"
     plan["wiring_note"] = (
         "PVsyst .VC0 PVObject_SystemCircuit stores balanced subarray string/MPPT counts; "

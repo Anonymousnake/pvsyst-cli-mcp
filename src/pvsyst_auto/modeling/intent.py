@@ -382,6 +382,7 @@ def evaluate_ranged_intent(
     spec: dict[str, Any],
     workspace: Path,
     rejected_candidates: list[dict[str, Any]] | None = None,
+    store: Any = None,
 ) -> dict[str, Any]:
     """Run one-at-a-time + bounded joint-corner sensitivity sweeps and rank decision-flipping questions."""
     has_budget_rejected = any(
@@ -417,8 +418,62 @@ def evaluate_ranged_intent(
         flips: bool | None = None
         win_low: str | None = base_winner
         win_high: str | None = base_winner
+        extra_q: dict[str, Any] = {}
         can_sweep = (a.field in _ECONOMIC_FIELDS or a.arch_target is not None) and bool(base_rows)
-        if can_sweep:
+        can_constraint_sweep = (a.field in _CONSTRAINT_FIELDS) and (store is not None)
+        if can_constraint_sweep:
+            from pvsyst_auto.workflows._design_plan import re_evaluate_constraint_scenario
+            low_sc = re_evaluate_constraint_scenario(store, spec=spec, field=a.field, value=a.low)
+            high_sc = re_evaluate_constraint_scenario(store, spec=spec, field=a.field, value=a.high)
+            if low_sc is not None and high_sc is not None:
+                low_rows_c = low_sc["rows"]
+                high_rows_c = high_sc["rows"]
+                low_wset = _winner_set(low_rows_c, rank_by, orig_pos) if low_rows_c else frozenset()
+                high_wset = _winner_set(high_rows_c, rank_by, orig_pos) if high_rows_c else frozenset()
+                win_low = _winner_label(low_rows_c, rank_by, orig_pos) if low_rows_c else None
+                win_high = _winner_label(high_rows_c, rank_by, orig_pos) if high_rows_c else None
+                if not base_wset or not low_wset or not high_wset:
+                    flips = None
+                else:
+                    flips = (low_wset != base_wset) or (high_wset != base_wset) or (low_wset != high_wset)
+                base_dc_map = {str(r["label"]): float(r.get("installed_dc_kw") or 0.0) for r in base_rows}
+                low_dc_map = {str(r["label"]): float(r.get("installed_dc_kw") or 0.0) for r in low_rows_c}
+                high_dc_map = {str(r["label"]): float(r.get("installed_dc_kw") or 0.0) for r in high_rows_c}
+                cap_changed = (low_dc_map != base_dc_map) or (high_dc_map != base_dc_map) or (low_dc_map != high_dc_map)
+                extra_q["capacity_changed"] = cap_changed
+                low_binds = sorted({str(r.get("binding_constraint")) for r in low_rows_c if r.get("binding_constraint")})
+                high_binds = sorted({str(r.get("binding_constraint")) for r in high_rows_c if r.get("binding_constraint")})
+                if low_binds:
+                    extra_q["binding_constraints_at_low"] = low_binds
+                if high_binds:
+                    extra_q["binding_constraints_at_high"] = high_binds
+                if not cap_changed:
+                    extra_q["capacity_note"] = (
+                        f"Installed DC capacity remained unchanged across [{a.low}, {a.high}] "
+                        f"(binding constraints: low={low_binds or ['other']}, high={high_binds or ['other']})."
+                    )
+                for sc_rows in (low_rows_c, high_rows_c):
+                    for sr in sc_rows:
+                        lbl = str(sr["label"])
+                        if lbl not in orig_pos:
+                            orig_pos[lbl] = len(orig_pos)
+                            cand_vals[lbl] = []
+                            cand_ranks[lbl] = []
+                            cand_base_val[lbl] = None
+                            cand_meta[lbl] = {
+                                "architecture": sr.get("architecture"),
+                                "metric_source": sr.get("metric_source", "estimated_proxy"),
+                            }
+                    sc_ord = _sort_rows(sc_rows, rank_by, orig_pos)
+                    sc_ranks = _competition_ranks(sc_ord, rank_by)
+                    for sr in sc_ord:
+                        lbl = str(sr["label"])
+                        sv = _extract_val(sr, rank_by)
+                        if sv is not None:
+                            cand_vals[lbl].append(sv)
+                            if lbl in sc_ranks:
+                                cand_ranks[lbl].append(sc_ranks[lbl])
+        elif can_sweep:
             low_rows = _evaluate_scenario_rows(
                 base_rows, spec=spec, workspace=workspace,
                 override_field=a.field, override_val=a.low, arch_target=a.arch_target,
@@ -484,6 +539,7 @@ def evaluate_ranged_intent(
                 "base": a.base,
                 "high": a.high,
                 **({"unit": a.unit} if a.unit else {}),
+                **extra_q,
                 "question": a.question,
             }
         )
@@ -496,8 +552,11 @@ def evaluate_ranged_intent(
     questions.sort(key=_q_sort_key)
 
     ranged_options: list[dict[str, Any]] = []
-    for r in base_ordered:
-        lbl = str(r["label"])
+    seen_labels: list[str] = [str(r["label"]) for r in base_ordered]
+    for lbl in orig_pos:
+        if lbl not in seen_labels:
+            seen_labels.append(lbl)
+    for lbl in seen_labels:
         vals = cand_vals[lbl]
         ranks = cand_ranks[lbl]
         ranged_options.append(

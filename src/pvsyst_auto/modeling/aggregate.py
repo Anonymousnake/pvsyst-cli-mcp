@@ -75,19 +75,27 @@ def aggregate_shard_csvs(
     ]
 
     # Inspect declared units upfront (RegularResultCsv.units is {col_name: unit_str}).
+    has_all_globhor = True
     has_all_globeff = True
     has_all_il_pmax = True
     for rdr in readers:
         for req in ("E_Grid", "EArray", "GlobInc"):
             if req not in rdr.units:
                 raise ValueError(f"Shard CSV {rdr.csv_path.name!r} lacks required column {req!r}")
+        if "GlobHor" not in rdr.units:
+            has_all_globhor = False
         if "GlobEff" not in rdr.units:
             has_all_globeff = False
         if "IL_Pmax" not in rdr.units:
             has_all_il_pmax = False
 
-    out_cols = ["date", "GlobInc"]
-    out_units = ["", "kWh/m2"]
+    out_cols = ["date"]
+    out_units = [""]
+    if has_all_globhor:
+        out_cols.append("GlobHor")
+        out_units.append("kWh/m2")
+    out_cols.append("GlobInc")
+    out_units.append("kWh/m2")
     if has_all_globeff:
         out_cols.append("GlobEff")
         out_units.append("kWh/m2")
@@ -108,6 +116,7 @@ def aggregate_shard_csvs(
     sum_e_grid = 0.0
     sum_e_array = 0.0
     sum_il_pmax = 0.0
+    sum_cap_globhor = 0.0
     sum_cap_globinc = 0.0
     sum_area_globinc = 0.0
     sum_cap_globeff = 0.0
@@ -118,6 +127,7 @@ def aggregate_shard_csvs(
         e_array_t = 0.0
         e_grid_t = 0.0
         il_pmax_t = 0.0
+        globhor_cap_num = 0.0
         globinc_cap_num = 0.0
         globinc_area_num = 0.0
         globeff_cap_num = 0.0
@@ -135,6 +145,9 @@ def aggregate_shard_csvs(
             e_array_t += ea
             e_grid_t += eg
             il_pmax_t += il
+            if has_all_globhor:
+                gh = _to_kwh_m2(float(row[rdr.idx["GlobHor"]]), rdr.units["GlobHor"], dt_hours)
+                globhor_cap_num += p_dc * gh
             globinc_cap_num += p_dc * gi
             if has_all_areas:
                 globinc_area_num += areas[idx] * gi
@@ -142,6 +155,7 @@ def aggregate_shard_csvs(
                 ge = _to_kwh_m2(float(row[rdr.idx["GlobEff"]]), rdr.units["GlobEff"], dt_hours)
                 globeff_cap_num += p_dc * ge
 
+        globhor_t = (globhor_cap_num / total_dc_kw) if has_all_globhor else 0.0
         globinc_t = globinc_cap_num / total_dc_kw
         globeff_t = (globeff_cap_num / total_dc_kw) if has_all_globeff else 0.0
         globinc_out = round(globinc_t, 6)
@@ -152,6 +166,8 @@ def aggregate_shard_csvs(
         sum_e_array += e_array_t
         sum_e_grid += e_grid_t
         sum_il_pmax += il_pmax_t
+        if has_all_globhor:
+            sum_cap_globhor += globhor_t
         sum_cap_globinc += globinc_t
         if has_all_areas:
             sum_area_globinc += globinc_area_num / total_area_m2
@@ -159,7 +175,10 @@ def aggregate_shard_csvs(
             sum_cap_globeff += globeff_t
 
         ts_str = dt_stamp.strftime("%d/%m/%y %H:%M")
-        rec_vals = [ts_str, f"{globinc_out:.6f}"]
+        rec_vals = [ts_str]
+        if has_all_globhor:
+            rec_vals.append(f"{globhor_t:.6f}")
+        rec_vals.append(f"{globinc_out:.6f}")
         if has_all_globeff:
             rec_vals.append(f"{globeff_t:.6f}")
         rec_vals.extend([f"{e_array_t:.6f}", f"{e_grid_out:.6f}", f"{il_pmax_t:.6f}", f"{pr_t:.6f}"])
@@ -199,6 +218,7 @@ def aggregate_shard_csvs(
         "partial_clipping_loss": not has_all_il_pmax,
         "total_dc_kw": round(total_dc_kw, 4),
         "metrics": metrics,
+        **({"capacity_weighted_globhor_kwh_m2": round(sum_cap_globhor, 3)} if has_all_globhor else {}),
         "capacity_weighted_globinc_kwh_m2": round(sum_cap_globinc, 3),
         **({"area_weighted_globinc_kwh_m2": round(sum_area_globinc, 3)} if has_all_areas else {}),
         **({"capacity_weighted_globeff_kwh_m2": round(sum_cap_globeff, 3)} if has_all_globeff else {}),

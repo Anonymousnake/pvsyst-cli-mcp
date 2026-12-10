@@ -2,6 +2,14 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.56.0 — Zero-CLI Intent Gate, Ground Tracker Patching & Field-Test Hardening
+
+- **Zero-CLI Pre-Simulation Intent Gate (`workflows/_design_plan.py`, `modeling/rank.py`)**: Extracted CLI-free candidate sizing and proxy ranking so unconfirmed `intent_assumptions` block `dry_run=false` in `< 0.5s` with **zero `PVsystCLI.exe` launches** (previously triggered 5 read-only CLI probes).
+- **Ground Tracker / Dome / Strict `design_digest` & Semantic `edit` (`modeling/_ground_design.py`, `modeling/resolve.py`, `modeling/patch.py`)**: All ground architectures (including `ground_tracker`, `ground_dome`, and explicit `subarrays` / `strict` specs) now emit deterministic `design_digest` fingerprints and support stateless `edit` operations (`set_row_pitch`, `set_azimuth` -> `axis_azimuth_deg` on trackers, etc.) with before/after `pitch_m` & `gcr` in `engineering_diff`.
+- **Explicit Shading Outcomes & Roof Wiring Pre-Check (`workflows/_shade_mppt.py`, `workflows/utility.py`, `modeling/wiring.py`, `workflows/house.py`)**: Surface top-level `shading_outcome` (`requested_mode`, `applied_mode`, `fallback_reason`) and explicit warning whenever `shade_aware_mppt=true` falls back to linear shading; report exact incompatible roof table names and `NModSerie` counts before writing a variant.
+- **Launch-Boundary CLI Failure Diagnostics (`native/_cli_diagnostics.py`, `native/cli.py`)**: Capture structured, redacted first-attempt launch diagnostics (args, path lengths, workspace markers, exit code, elapsed time) before transient retry.
+- **Observability & Constraint Sensitivity (`modeling/intent.py`, `native/cli.py`, `modeling/aggregate.py`, `api/context.py`)**: Re-size candidates across `site_area_m2` / `grid_ac_limit_kw` / `max_budget` ranges; include `viGlobHor` in `all_common`/`shading` SFIs and sharded merged CSVs; support `PVSYST_MCP_TOOL_GROUPS` as fallback alias for `PVSYST_TOOL_GROUPS`.
+
 ## v0.55.0 — Low-Information Ranged DesignIntent & Decision-Flipping Questions
 - **Ranged Preliminary Option Screening (`src/pvsyst_auto/modeling/intent.py`)**: Added optional `intent_assumptions` (`DesignIntentAssumption`: `field`, `low`, `high`, `base`, `unit`, `impact`, `confirmed`, `question`) to `pvsyst_compare_design_options` (`DesignOptionsRequest`), supporting `tariff_rate`, `capex_per_kw_dc`, `architecture_capex.<architecture>`, `opex_per_kw_year`, `discount_rate`, `yield_uncertainty_pct`, `grid_ac_limit_kw`, `site_area_m2`, and `max_budget`.
 - **One-at-a-Time Sensitivity & `decision_flipping_questions`**: Evaluates all candidates together across `[low, base, high]` bounds without mutating caller inputs, returning `ranged_options` (`[low_value, base_value, high_value]`, `rank_range`, `can_win`) and prioritized `decision_flipping_questions` sorted by winner-flipping and unconfirmed high-impact status first.

@@ -35,6 +35,7 @@ _FRONT_KEYS: tuple[str, ...] = (
     "ranged_options",
     "sharding_summary",
     "engineering_diff",
+    "shading_outcome",
     "calibration_summary",
     "selection_band",
     "scene_summary",

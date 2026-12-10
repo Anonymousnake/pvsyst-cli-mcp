@@ -504,236 +504,28 @@ def compare_design_options(
         return result
 
     try:
-        prefix = spec["project_prefix"]
-        year = int(spec["year"])
-        overflow_policy = spec.get("overflow_policy", "cap")
-        site_ctx = _normalize_site(store.workspace, spec["site"], dry_run=dry_run)
-        result["warnings"].extend(site_ctx.get("gis_warnings") or ())
-        result["site_summary"] = {
-            "source_mode": site_ctx["source_mode"], "site_area_m2": site_ctx["site_area_m2"], "setback_m": site_ctx["setback_m"],
-            "exclusion_count": len(site_ctx["exclusion_zones"] or ()), "obstacle_count": len(site_ctx["obstacles"] or ()),
-            **({"dropped_parcel_count": site_ctx["dropped_parcel_count"]} if site_ctx.get("dropped_parcel_count") else {}),
-        }
-
-        # Discover module and inverter once
-        mod, inv = spec["module"], spec["inverter"]
-        disc = discover_design_inputs(
+        from pvsyst_auto.workflows._design_plan import plan_design_options
+        planned = plan_design_options(
             store,
-            pan_name=mod.get("file_name") or "", ond_name=inv.get("file_name") or "",
-            module_manufacturer=mod.get("manufacturer") or "", module_model=mod.get("model") or "",
-            inverter_manufacturer=inv.get("manufacturer") or "", inverter_model=inv.get("model") or "",
+            spec=spec,
+            dry_run=dry_run,
+            helpers={
+                "DEFAULT_ARCH_COSTS": DEFAULT_ARCH_COSTS,
+                "MAX_CANDIDATES": MAX_CANDIDATES,
+                "_normalize_site": _normalize_site,
+                "_default_presets": _default_presets,
+                "_pack_candidate": _pack_candidate,
+                "_build_ground_layout_spec": _build_ground_layout_spec,
+                "_cost_for_candidate": _cost_for_candidate,
+            },
         )
-        resolved = disc.get("resolved_components") or disc.get("selected") or {}
-        if "PAN" not in resolved or "OND" not in resolved:
-            raise ValueError("Could not resolve PAN/OND components: " + str(disc.get("issues")))
-        pan_info, ond_info = resolved["PAN"], resolved["OND"]
-        pan_name, ond_name = Path(pan_info["name"]).name, Path(ond_info["name"]).name
-        pan_fields = _pan_physical_fields(store, pan_info)
-        w_vals = pan_fields.get("Width") or pan_fields.get("LargApp") or []
-        h_vals = pan_fields.get("Height") or pan_fields.get("LongApp") or []
-        pan_mw = float(w_vals[0]) if w_vals else 0.0
-        pan_ml = float(h_vals[0]) if h_vals else 0.0
-        if not (math.isfinite(pan_mw) and pan_mw > 0 and math.isfinite(pan_ml) and pan_ml > 0):
-            raise ValueError(f"Module {pan_name} lacks positive physical Width/Height in .PAN")
-        pan_w = float((pan_info["electrical"]["fields"].get("PNom") or {}).get("value") or 0.0)
-        if pan_w <= 0:
-            raise ValueError(f"Module {pan_name} lacks positive PNom in .PAN")
-        ond_ac_kw = _ond_pnom_kw(ond_info["electrical"])
-
-        presets = (
-            [dict(c) for c in spec["custom_candidates"]]
-            if spec.get("custom_candidates") is not None
-            else _default_presets(list(spec.get("architectures") or ["ground_sheds", "ground_tracker", "ground_dome"]),
-                                  bool(spec.get("include_density_variants", True)), site_ctx["default_tilt_deg"])
-        )
-        if not 1 <= len(presets) <= MAX_CANDIDATES:
-            raise ValueError(f"Candidate count ({len(presets)}) must lie in 1..{MAX_CANDIDATES}")
-
-        rank_by_val = spec.get("rank_by", "npv")
-        econ_rank_arg = rank_by_val if rank_by_val in ("npv", "irr", "lcoe", "simple_payback_years") else "npv"
-        # Preflight economics/tariff schema up front before dry_run=ready or any simulation starts
-        evaluate_economics(
-            workspace=store.workspace,
-            scenarios=[{
-                "label": "Preflight", "installed_dc_kw": 100.0,
-                "capex_total": 100000.0, "annual_opex": 1000.0, "annual_yield_kwh": 100000.0,
-            }],
-            financial=spec["financial"], tariff=spec["tariff"], rank_by=econ_rank_arg,
-        )
-
-        arch_costs = {**DEFAULT_ARCH_COSTS, **DEFAULT_ROOF_ARCH_COSTS, **(spec.get("architecture_costs") or {})}
-        grid_ac_limit = float(spec["grid_ac_limit_kw"]) if spec.get("grid_ac_limit_kw") is not None else None
-        max_budget = float(spec["max_budget"]) if spec.get("max_budget") is not None else None
-        auto_cfg = dict(spec.get("auto_sizing") or {})
-        auto_max_ratio = float(auto_cfg.get("max_dc_ac_ratio", 1.25))
-        auto_min_ratio = float(auto_cfg.get("min_dc_ac_ratio", 0.85))
-        allow_asym = bool(auto_cfg.get("allow_asymmetric_mppt", True)) if auto_cfg.get("allow_asymmetric_mppt") is not None else True
-
-        surviving: list[dict[str, Any]] = []
-        rejected: list[dict[str, Any]] = []
-
-        for idx_c, preset in enumerate(presets, start=1):
-            label, arch = str(preset["label"]).strip(), preset["architecture"]
-            cost_cfg = arch_costs[arch]
-            if is_roof_architecture(arch):
-                try:
-                    surviving.append(build_roof_candidate(
-                        preset, idx_c=idx_c, prefix=prefix, year=year, site_spec=spec["site"], site_ctx=site_ctx, store=store,
-                        pan_name=pan_name, ond_name=ond_name, pan_mw=pan_mw, pan_ml=pan_ml, pan_w=pan_w, ond_ac_kw=ond_ac_kw,
-                        cost_cfg=cost_cfg, grid_ac_limit=grid_ac_limit, max_budget=max_budget, overflow_policy=overflow_policy,
-                        auto_cfg=auto_cfg, report_language=spec.get("report_language", "en"), losses_cfg=spec.get("losses"),
-                        transformers_cfg=spec.get("transformers"), bifacial_cfg=spec.get("bifacial"), weather_mode=spec["weather"].get("mode", "existing"),
-                    ))
-                except ValueError as exc:
-                    rej_code, rej_reason = classify_roof_rejection(str(exc))
-                    rejected.append({"label": label, "architecture": arch, "code": rej_code, "reason": rej_reason})
-                continue
-            try:
-                pack = _pack_candidate(preset, site_ctx=site_ctx, pan_mw=pan_mw, pan_ml=pan_ml)
-            except ValueError as exc:
-                rejected.append({"label": label, "architecture": arch, "code": "INSUFFICIENT_SITE_AREA", "reason": str(exc)})
-                continue
-
-            site_max_dc_kw = round(pack["site_modules"] * pan_w / 1000.0, 4)
-            if grid_ac_limit is not None:
-                max_ac_invs = math.floor((grid_ac_limit + 1e-6) / ond_ac_kw) * ond_ac_kw
-                ac_cap_dc_kw = max_ac_invs * auto_max_ratio
-            else:
-                ac_cap_dc_kw = math.inf
-            if max_budget is not None:
-                rem_budget = max_budget - float(cost_cfg.get("fixed_capex", 0.0))
-                budget_cap_dc_kw = (rem_budget / float(cost_cfg["capex_per_kw_dc"])) if rem_budget > 0 else 0.0
-            else:
-                budget_cap_dc_kw = math.inf
-
-            if overflow_policy == "reject":
-                if grid_ac_limit is not None and site_max_dc_kw > ac_cap_dc_kw + 1e-6:
-                    rejected.append({"label": label, "architecture": arch, "code": "EXCEEDS_GRID_AC_LIMIT",
-                                     "reason": f"Site DC {site_max_dc_kw:.1f} kWp exceeds whole-inverter grid AC cap {ac_cap_dc_kw:.1f} kWp (limit {grid_ac_limit:.1f} kW)"})
-                    continue
-                if max_budget is not None and (float(cost_cfg.get("fixed_capex", 0.0)) + site_max_dc_kw * float(cost_cfg["capex_per_kw_dc"])) > max_budget + 1e-6:
-                    rejected.append({"label": label, "architecture": arch, "code": "OVER_BUDGET",
-                                     "reason": f"Site DC CAPEX exceeds max_budget ({max_budget:,.0f})"})
-                    continue
-
-            eff_target_dc = min(site_max_dc_kw, ac_cap_dc_kw, budget_cap_dc_kw)
-            if eff_target_dc <= 0:
-                code = (
-                    "EXCEEDS_GRID_AC_LIMIT" if (grid_ac_limit is not None and ac_cap_dc_kw <= 0)
-                    else ("OVER_BUDGET" if max_budget is not None and budget_cap_dc_kw <= 0 else "INSUFFICIENT_SITE_AREA")
-                )
-                rejected.append({"label": label, "architecture": arch, "code": code, "reason": "No positive capacity within constraints"})
-                continue
-
-            binding = "site_area"
-            if abs(eff_target_dc - ac_cap_dc_kw) < 1e-6 and ac_cap_dc_kw < site_max_dc_kw - 1e-6:
-                binding = "grid_ac_limit"
-            if abs(eff_target_dc - budget_cap_dc_kw) < 1e-6 and budget_cap_dc_kw < min(site_max_dc_kw, ac_cap_dc_kw) - 1e-6:
-                binding = "budget"
-
-            # Size within discrete inverter / string bounds and verify whole-string tracker & post-sizing caps
-            sized = None
-            eff_pack = pack
-            ground_layout: dict[str, Any] | None = None
-            layout_err: str | None = None
-            for scale in (1.0, 0.97, 0.94, 0.90, 0.86, 0.82, 0.77, 0.72, 0.66, 0.60, 0.50, 0.42):
-                attempt = suggest_sizing(
-                    store, pan_name=pan_name, ond_name=ond_name,
-                    target_dc_kw=max(0.1, eff_target_dc * scale),
-                    voltage_standard=auto_cfg.get("voltage_standard", "IEC"),
-                    min_ambient_c=auto_cfg.get("min_ambient_c", -10.0),
-                    min_operating_c=auto_cfg.get("min_operating_c", 0.0),
-                    max_operating_c=auto_cfg.get("max_operating_c", 65.0),
-                    min_dc_ac_ratio=auto_min_ratio, max_dc_ac_ratio=auto_max_ratio,
-                    capacity_tolerance_pct=15.0 if scale < 1.0 else float(auto_cfg.get("capacity_tolerance_pct", 10.0)),
-                    allow_asymmetric_mppt=(allow_asym and arch != "ground_dome"),
-                    require_even_strings=(arch == "ground_dome"),
-                )
-                if attempt.get("status") != "ready":
-                    continue
-                rec_try = attempt["recommended"]
-                if grid_ac_limit is not None and float(rec_try["installed_ac_kw"]) > grid_ac_limit + 1e-6:
-                    continue
-                if max_budget is not None:
-                    capex_try, _ = _cost_for_candidate(arch, float(rec_try["installed_dc_kw"]), cost_cfg)
-                    if capex_try > max_budget + 1e-6:
-                        continue
-                pack_try = pack
-                if arch == "ground_tracker":
-                    try:
-                        pack_try = _pack_candidate(
-                            preset, site_ctx=site_ctx, pan_mw=pan_mw, pan_ml=pan_ml,
-                            n_mod_serie=int(rec_try["series_modules"]),
-                        )
-                    except ValueError:
-                        continue
-                if int(rec_try["module_count"]) > pack_try["site_modules"]:
-                    continue
-                try:
-                    layout_try = _build_ground_layout_spec(
-                        arch, pack=pack_try, electrical_modules=int(rec_try["module_count"]),
-                        site_ctx=site_ctx, max_table_columns=preset.get("max_table_columns"),
-                        n_mod_serie=int(rec_try["series_modules"]),
-                    )
-                except ValueError as exc:
-                    layout_err = str(exc)
-                    continue
-                sized = attempt
-                eff_pack = pack_try
-                ground_layout = layout_try
-                break
-
-            if sized is None or ground_layout is None:
-                code = "EXCEEDS_GRID_AC_LIMIT" if grid_ac_limit is not None and ond_ac_kw > grid_ac_limit else (
-                    "OVER_BUDGET" if max_budget is not None else "INSUFFICIENT_SITE_AREA"
-                )
-                rejected.append({"label": label, "architecture": arch, "code": code,
-                                 "reason": layout_err or f"No discrete string/inverter sizing satisfies constraints (target={eff_target_dc:.1f} kWp)"})
-                continue
-
-            rec = sized["recommended"]
-            dc_kw = float(rec["installed_dc_kw"])
-            ac_kw = float(rec["installed_ac_kw"])
-            ratio_rec = float(rec["dc_ac_ratio"])
-            capex_total, annual_opex = _cost_for_candidate(arch, dc_kw, cost_cfg)
-            slug = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in label)
-            proj_name = f"{prefix}_{idx_c:02d}_{slug}.PRJ"
-            pinned_cap = {
-                **sized["capacity"],
-                "target_dc_kw": dc_kw,
-                "capacity_tolerance_pct": 0.01,
-                "min_dc_ac_ratio": round(max(0.5, ratio_rec - 0.002), 4),
-                "max_dc_ac_ratio": round(min(3.0, ratio_rec + 0.002), 4),
-            }
-            cand_spec: dict[str, Any] = {
-                "scope": arch, "new_project": proj_name, "year": year, "target_dc_kw": dc_kw,
-                "sizing_mode": "strict", "capacity": pinned_cap, "module": mod, "inverter": inv,
-                "ground_layout": ground_layout, "report_language": spec.get("report_language", "en"),
-                **({"shade_aware_mppt": True, **({"shade_mppt_groups": spec["shade_mppt_groups"]} if spec.get("shade_mppt_groups") else {})} if spec.get("shade_aware_mppt") else {}),
-            }
-            if eff_pack.get("tilt_deg") is not None:
-                cand_spec["tilt"] = eff_pack["tilt_deg"]
-            if eff_pack.get("azimuth_deg") is not None:
-                cand_spec["azimuth"] = eff_pack["azimuth_deg"]
-            for opt in ("bifacial", "transformers", "losses"):
-                if spec.get(opt) is not None:
-                    cand_spec[opt] = spec[opt]
-            surviving.append({
-                "label": label, "architecture": arch, "project": proj_name,
-                "binding_constraint": binding, "site_max_dc_kw": site_max_dc_kw,
-                "site_max_modules": eff_pack["site_modules"], "gcr": eff_pack["gcr_effective"], "pitch_m": eff_pack["pitch_m"],
-                "installed_dc_kw": dc_kw, "installed_ac_kw": ac_kw, "dc_ac_ratio": ratio_rec,
-                "module_count": int(rec["module_count"]), "inverter_count": int(rec["inverter_count"]),
-                "capex_total": capex_total, "annual_opex": annual_opex, "simulate_spec": cand_spec,
-            })
-
-        result["rejected_candidates"] = rejected
-        if not surviving:
-            result["candidates"] = []
-            result["status"] = "blocked"
-            result["issues"].append("All candidate designs were rejected or exceeded site/AC/budget constraints")
+        result = planned["result"]
+        if planned["status"] != "ready":
             return result
-        surviving = prepare_ranking(result, surviving, spec, workspace=store.workspace)
+        prefix = planned["prefix"]
+        year = planned["year"]
+        surviving = planned["surviving"]
+        rejected = planned["rejected"]
 
         # Preflight every surviving candidate order-independently so invalid combos are rejected instead of masking valid ones
         if dry_run:

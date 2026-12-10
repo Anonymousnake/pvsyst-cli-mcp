@@ -601,7 +601,12 @@ def register_guidance(server, active_tools: Collection[str] | None = None) -> No
             )
 
 
-ACTIVE_TOOL_GROUPS = resolve_tool_groups(os.environ.get("PVSYST_TOOL_GROUPS"))
+_RAW_TOOL_GROUPS = (
+    os.environ["PVSYST_TOOL_GROUPS"]
+    if "PVSYST_TOOL_GROUPS" in os.environ
+    else os.environ.get("PVSYST_MCP_TOOL_GROUPS")
+)
+ACTIVE_TOOL_GROUPS = resolve_tool_groups(_RAW_TOOL_GROUPS)
 ACTIVE_TOOL_NAMES = tool_names_for_groups(ACTIVE_TOOL_GROUPS)
 mcp = MCPServer("pvsyst-cli", instructions=build_server_instructions(ACTIVE_TOOL_NAMES))
 register_guidance(mcp, active_tools=ACTIVE_TOOL_NAMES)

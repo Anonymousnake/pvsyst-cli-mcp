@@ -434,6 +434,27 @@ def _solve_single_table(
     }
 
 
+def check_native_wiring_compatibility(
+    scene: UnifiedScene,
+    string_ranges: dict[int, tuple[int, int, int]],
+) -> list[dict[str, Any]]:
+    """Return structured details of any table whose module count is not an exact multiple of NModSerie."""
+    by_sub: dict[int, list[SceneTable]] = {}
+    for tbl in scene.tables:
+        by_sub.setdefault(tbl.subarray_id, []).append(tbl)
+    incompatible: list[dict[str, Any]] = []
+    for sub_id, (_first_str, _last_str, n_mod_serie) in sorted(string_ranges.items()):
+        for tbl in by_sub.get(sub_id, ()):
+            if tbl.module_count % n_mod_serie != 0:
+                incompatible.append({
+                    "table": tbl.name,
+                    "subarray_id": sub_id,
+                    "module_count": tbl.module_count,
+                    "n_mod_serie": n_mod_serie,
+                })
+    return incompatible
+
+
 def solve_shade_aware_string_layout(
     scene: UnifiedScene,
     string_ranges: dict[int, tuple[int, int, int]],
