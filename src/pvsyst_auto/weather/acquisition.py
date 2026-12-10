@@ -160,8 +160,9 @@ def _have_timezone_database():
         return False
     return True
 
-def standard_utc_offset_hours(timezone_name, year):
-    """Return fixed standard (winter) UTC offset in whole hours, verified over every day of year."""
+def resolve_standard_clock(timezone_name, year):
+    """Resolve constant standard UTC offset into a verified ClockPolicy (whole, half-hour rebin, or quarter-hour UTC)."""
+    from pvsyst_auto.weather._hourly_clock import classify_utc_offset
     if not isinstance(timezone_name, str) or not TIMEZONE_NAME.fullmatch(timezone_name):
         raise WeatherAcquisitionError(f"timezone_name must be an IANA zone name such as Asia/Shanghai, got {timezone_name!r}")
     try:
@@ -197,16 +198,17 @@ def standard_utc_offset_hours(timezone_name, year):
             f"standard offset of {timezone_name!r} is not constant during {year} "
             f"(observed {len(distinct)} values: {[str(v) for v in distinct]}); no single local standard time basis exists, examples {examples}")
     seconds = int(distinct[0].total_seconds())
-    if seconds % 3600:
-        raise WeatherAcquisitionError(f"standard offset of {timezone_name!r} is {seconds / 3600} h, not a whole hour; "
-                                      "half-hour offsets would need UTC-hour rebinning, which this module does not do")
-    hours = seconds // 3600
-    if not MIN_TIME_ZONE_HOURS <= hours <= MAX_TIME_ZONE_HOURS:
-        raise WeatherAcquisitionError(
-            f"standard offset {hours:+d} h is outside the installed PVsyst CLI profile {MIN_TIME_ZONE_HOURS}..{MAX_TIME_ZONE_HOURS}. "
-            "The IANA offset itself is real geography, not a data error: this module simply does not create-site or shift a "
-            "time zone that the installed profile cannot express, so the run is blocked instead of silently rewriting the offset")
-    return hours
+    return classify_utc_offset(
+        timezone_name,
+        seconds,
+        min_hours=MIN_TIME_ZONE_HOURS,
+        max_hours=MAX_TIME_ZONE_HOURS,
+        error_cls=WeatherAcquisitionError,
+    )
+
+def standard_utc_offset_hours(timezone_name, year):
+    """Return fixed standard UTC simulation offset (whole int, half-hour float, or 0 for quarter-hour UTC clock)."""
+    return resolve_standard_clock(timezone_name, year).sim_offset_hours
 
 def _candidate(entry, *, index):
     if not isinstance(entry, dict):
@@ -406,8 +408,8 @@ class _DhiClampStats:
                 f"GHI (0 < GHI < {TWILIGHT_GHI_MAX_WM2:g} W/m2, max excess {self.twilight_max_excess:.2f} W/m2, "
                 f"e.g. {self.twilight_sample}); pass strict_dhi=true to reject instead.")
 
-def _build_rows(values, *, year, utc_start, strict_dhi=False):
-    hours, local_start = _year_hours(year), datetime(year, 1, 1)
+def _build_rows(values, *, year, utc_start, strict_dhi=False, count_override=None):
+    hours, local_start = (count_override if count_override is not None else _year_hours(year)), datetime(year, 1, 1)
     missing, missing_count, inverted, negative, extreme, dhi_stats, rows = [], 0, [], [], [], _DhiClampStats(), []
     for index in range(hours):
         local = local_start + timedelta(hours=index)
@@ -566,17 +568,22 @@ def _download_pvgis_tmy(workspace_path: Path, *, csv_name: str, year: int | None
         raise WeatherAcquisitionError(f"year for pvgis_tmy must be an integer in {PREPARED_MIN_YEAR}..{MAX_YEAR}")
     if calendar.isleap(tmy_year):
         raise WeatherAcquisitionError(f"PVGIS TMY has 8760 non-leap hours; choose a non-leap label year instead of {tmy_year}")
-    offset_hours = standard_utc_offset_hours(site["timezone_name"], tmy_year)
+    clock = resolve_standard_clock(site["timezone_name"], tmy_year)
+    offset_hours = clock.sim_offset_hours
     params = {"lat": _number_text(site["latitude"]), "lon": _number_text(site["longitude"]), "outputformat": "json", "usehorizon": 1}
+    extra_warns = [clock.warning] if clock.warning else []
     result = _new_provider_result(
-        stage="plan", dry_run=dry_run, year=tmy_year, method="pvgis_tmy_cyclic_shift",
+        stage="plan", dry_run=dry_run, year=tmy_year,
+        method="pvgis_tmy_half_hour_rebin" if clock.is_half_hour else "pvgis_tmy_cyclic_shift",
         provider={"name": "pvgis_tmy", "model": "tmy_v5_3", "endpoints": {"tmy": PVGIS_TMY_URL}},
         location=site, offset_hours=offset_hours,
         plan={"request_url": PVGIS_TMY_URL + "?" + urllib.parse.urlencode(params), "request_params": params,
-              "target_rows": 8760, "leap_year": False, "row_labelling": f"local standard interval start 00:00..23:00 at UTC{offset_hours:+d}"},
-        warnings=list(notes) + [f"PVGIS v5.3 TMY synthesizes 12 representative months into an 8760-hour typical year labelled as {tmy_year}."],
+              "target_rows": 8760, "leap_year": False, "row_labelling": f"local standard interval start 00:00..23:00 at {clock.offset_label()}",
+              **clock.metadata_dict()},
+        warnings=list(notes) + extra_warns + [f"PVGIS v5.3 TMY synthesizes 12 representative months into an 8760-hour typical year labelled as {tmy_year}."],
         review_required=["Verify PVGIS TMY coverage and representative years for the target site"],
     )
+    result["clock"] = clock.metadata_dict()
     try:
         paths = _prepare_weather_paths(workspace_path, csv_name=csv_name, raw_suffix="_pvgis_tmy_raw.json", dry_run=dry_run, result=result)
         if paths is None:
@@ -593,7 +600,7 @@ def _download_pvgis_tmy(workspace_path: Path, *, csv_name: str, year: int | None
         hourly = (payload.get("outputs") or {}).get("tmy_hourly")
         if not isinstance(hourly, list) or len(hourly) != 8760:
             raise WeatherAcquisitionError(f"PVGIS TMY returned {len(hourly) if isinstance(hourly, list) else 'invalid'} rows; expected 8760")
-        base_start, by_local_idx, dhi_stats = datetime(tmy_year, 1, 1, 0, 0), {}, _DhiClampStats()
+        base_start, by_utc_idx, dhi_stats = datetime(tmy_year, 1, 1, 0, 0), {}, _DhiClampStats()
         for row_idx, item in enumerate(hourly):
             if not isinstance(item, dict):
                 raise WeatherAcquisitionError(f"PVGIS TMY row {row_idx} is not an object")
@@ -602,7 +609,7 @@ def _download_pvgis_tmy(workspace_path: Path, *, csv_name: str, year: int | None
                 utc_dt = datetime(tmy_year, int(raw_time[4:6]), int(raw_time[6:8]), int(raw_time[9:11]), 0)
             except (ValueError, IndexError) as exc:
                 raise WeatherAcquisitionError(f"Invalid PVGIS time(UTC) label {raw_time!r}") from exc
-            local_index = (int((utc_dt - base_start).total_seconds() // 3600) + offset_hours) % 8760
+            utc_index = int((utc_dt - base_start).total_seconds() // 3600) % 8760
             ghi, dhi = _finite_number(item.get("G(h)"), f"PVGIS row {row_idx} G(h)"), _finite_number(item.get("Gd(h)"), f"PVGIS row {row_idx} Gd(h)")
             tamb = _finite_number(item.get("T2m"), f"PVGIS row {row_idx} T2m")
             if tamb <= -273.15:
@@ -613,11 +620,18 @@ def _download_pvgis_tmy(workspace_path: Path, *, csv_name: str, year: int | None
                 dhi, reason = dhi_stats.check(ghi, dhi, raw_time, strict_dhi=strict_dhi)
                 if reason == "reject":
                     raise WeatherAcquisitionError(f"PVGIS row {row_idx} has DHI ({dhi}) > GHI ({ghi})")
-            by_local_idx[local_index] = (ghi, dhi, tamb)
-        if len(by_local_idx) != 8760:
-            raise WeatherAcquisitionError(f"PVGIS TMY mapped {len(by_local_idx)} unique local hours; expected 8760")
+            by_utc_idx[utc_index] = (ghi, dhi, tamb)
+        if len(by_utc_idx) != 8760:
+            raise WeatherAcquisitionError(f"PVGIS TMY mapped {len(by_utc_idx)} unique UTC hours; expected 8760")
         dhi_stats.append_warnings(result["warnings"])
-        _finalize_weather_csv(csv_path, [(base_start + timedelta(hours=h), *by_local_idx[h]) for h in range(8760)],
+        if clock.is_half_hour:
+            from pvsyst_auto.weather._hourly_clock import rebin_half_hour_cyclic
+            rebinned = rebin_half_hour_cyclic(by_utc_idx, offset_hours=float(offset_hours), period=8760)
+            csv_rows = [(base_start + timedelta(hours=h), *rebinned[h]) for h in range(8760)]
+        else:
+            shift_int = int(offset_hours)
+            csv_rows = [(base_start + timedelta(hours=h), *by_utc_idx[(h - shift_int) % 8760]) for h in range(8760)]
+        _finalize_weather_csv(csv_path, csv_rows,
                               site=site, year=tmy_year, offset_hours=offset_hours,
                               label="PVGIS v5.3 TMY (re.jrc.ec.europa.eu/api/v5_3/tmy)", result=result)
     except (WeatherAcquisitionError, OSError, ValueError) as error:
@@ -630,9 +644,11 @@ def _download_nasa_power(workspace_path: Path, *, csv_name: str, year: int | Non
                          notes: list[str], dry_run: bool, strict_dhi: bool = False) -> dict:
     if type(year) is not int or not 2001 <= year <= MAX_YEAR:
         raise WeatherAcquisitionError(f"year for nasa_power must be an integer in 2001..{MAX_YEAR}")
-    offset_hours, hours = standard_utc_offset_hours(site["timezone_name"], year), _year_hours(year)
-    utc_start = datetime(year, 1, 1) - timedelta(hours=offset_hours)
-    utc_end, now_utc = utc_start + timedelta(hours=hours - 1), datetime.now(timezone.utc).replace(tzinfo=None)
+    clock, hours = resolve_standard_clock(site["timezone_name"], year), _year_hours(year)
+    offset_hours = clock.sim_offset_hours
+    pad = 1 if clock.is_half_hour else 0
+    utc_start = datetime(year, 1, 1) - timedelta(hours=math.floor(offset_hours) + pad)
+    utc_end, now_utc = utc_start + timedelta(hours=hours + pad - 1), datetime.now(timezone.utc).replace(tzinfo=None)
     if utc_end + timedelta(hours=1) > now_utc:
         raise WeatherAcquisitionError(
             f"the requested year {year} is not complete yet: the required UTC window ends at {(utc_end + timedelta(hours=1)).isoformat()}Z "
@@ -640,16 +656,19 @@ def _download_nasa_power(workspace_path: Path, *, csv_name: str, year: int | Non
     params = {"parameters": "ALLSKY_SFC_SW_DWN,ALLSKY_SFC_SW_DIFF,T2M", "community": "RE",
               "longitude": _number_text(site["longitude"]), "latitude": _number_text(site["latitude"]),
               "start": utc_start.strftime("%Y%m%d"), "end": utc_end.strftime("%Y%m%d"), "format": "JSON", "time-standard": "UTC"}
+    extra_warns = [clock.warning] if clock.warning else []
     result = _new_provider_result(
-        stage="plan", dry_run=dry_run, year=year, method="utc_interval_shift",
+        stage="plan", dry_run=dry_run, year=year, method="utc_half_hour_rebin" if clock.is_half_hour else "utc_interval_shift",
         provider={"name": "nasa_power", "model": "power_re_hourly", "endpoints": {"hourly": NASA_POWER_URL}},
         location=site, offset_hours=offset_hours,
         plan={"request_url": NASA_POWER_URL + "?" + urllib.parse.urlencode(params), "request_params": params,
               "target_rows": hours, "leap_year": calendar.isleap(year),
-              "row_labelling": f"local standard interval start 00:00..23:00 at UTC{offset_hours:+d}"},
-        warnings=list(notes) + ["NASA POWER hourly irradiance is satellite-derived (CERES/MERRA-2); review against site measurements if available."],
+              "row_labelling": f"local standard interval start 00:00..23:00 at {clock.offset_label()}",
+              **clock.metadata_dict()},
+        warnings=list(notes) + extra_warns + ["NASA POWER hourly irradiance is satellite-derived (CERES/MERRA-2); review against site measurements if available."],
         review_required=["Verify NASA POWER grid resolution and satellite diffuse irradiance"],
     )
+    result["clock"] = clock.metadata_dict()
     try:
         paths = _prepare_weather_paths(workspace_path, csv_name=csv_name, raw_suffix="_nasapower_raw.json", dry_run=dry_run, result=result)
         if paths is None:
@@ -667,9 +686,9 @@ def _download_nasa_power(workspace_path: Path, *, csv_name: str, year: int | Non
         ghi_map, dhi_map, t2m_map = pmap.get("ALLSKY_SFC_SW_DWN"), pmap.get("ALLSKY_SFC_SW_DIFF"), pmap.get("T2M")
         if not all(isinstance(m, dict) for m in (ghi_map, dhi_map, t2m_map)):
             raise WeatherAcquisitionError("NASA POWER response missing required parameter maps")
-        rows, dhi_stats = [], _DhiClampStats()
-        for step in range(hours):
-            utc_dt, local_dt = utc_start + timedelta(hours=step), datetime(year, 1, 1) + timedelta(hours=step)
+        raw_utc_tuples, dhi_stats = [], _DhiClampStats()
+        for step in range(hours + pad):
+            utc_dt = utc_start + timedelta(hours=step)
             key = utc_dt.strftime("%Y%m%d%H")
             if key not in ghi_map or key not in dhi_map or key not in t2m_map:
                 raise WeatherAcquisitionError(f"NASA POWER missing UTC hour {key}")
@@ -686,8 +705,14 @@ def _download_nasa_power(workspace_path: Path, *, csv_name: str, year: int | Non
                 dhi, reason = dhi_stats.check(ghi, dhi, key, strict_dhi=strict_dhi)
                 if reason == "reject":
                     raise WeatherAcquisitionError(f"NASA POWER DHI ({dhi}) > GHI ({ghi}) at UTC hour {key}")
-            rows.append((local_dt, ghi, dhi, tamb))
+            raw_utc_tuples.append((ghi, dhi, tamb))
         dhi_stats.append_warnings(result["warnings"])
+        if clock.is_half_hour:
+            from pvsyst_auto.weather._hourly_clock import rebin_half_hour_linear
+            final_tuples = rebin_half_hour_linear(raw_utc_tuples)
+        else:
+            final_tuples = raw_utc_tuples
+        rows = [(datetime(year, 1, 1) + timedelta(hours=h), *final_tuples[h]) for h in range(hours)]
         _finalize_weather_csv(csv_path, rows, site=site, year=year, offset_hours=offset_hours,
                               label="NASA POWER Hourly RE (power.larc.nasa.gov/api/temporal/hourly/point)", result=result)
     except (WeatherAcquisitionError, OSError, ValueError) as error:
@@ -732,9 +757,11 @@ def download_weather(workspace, *, csv_name="", year=None, location_id=None, lat
             raise WeatherAcquisitionError(f"temperature_method must be one of {list(TEMPERATURE_METHODS)}")
         site, notes = _resolve_location(location_id=location_id, latitude=latitude, longitude=longitude, site_name=site_name,
                                         country_code=country_code, altitude=altitude, timezone_name=timezone_name)
-        offset_hours, hours = standard_utc_offset_hours(site["timezone_name"], year), _year_hours(year)
-        utc_start = datetime(year, 1, 1) - timedelta(hours=offset_hours)
-        utc_end = utc_start + timedelta(hours=hours)
+        clock, hours = resolve_standard_clock(site["timezone_name"], year), _year_hours(year)
+        offset_hours = clock.sim_offset_hours
+        pad = 1 if clock.is_half_hour else 0
+        utc_start = datetime(year, 1, 1) - timedelta(hours=math.floor(offset_hours) + pad)
+        utc_end = utc_start + timedelta(hours=hours + pad)
         published_through = datetime.now(timezone.utc).date() - timedelta(days=PUBLICATION_LAG_DAYS)
         if utc_end.date() > published_through:
             raise WeatherAcquisitionError(
@@ -742,12 +769,15 @@ def download_weather(workspace, *, csv_name="", year=None, location_id=None, lat
                 f"{utc_end.date().isoformat()} while ERA5 runs roughly {PUBLICATION_LAG_DAYS} days behind, so only dates through "
                 f"about {published_through.isoformat()} are complete. Unpublished hours come back as null, which this module never fills; choose a year that is already complete")
         params = _archive_params(site["latitude"], site["longitude"], utc_start.date(), utc_end.date())
-        result.update(stage="plan", location=site, standard_utc_offset_hours=offset_hours,
+        result.update(stage="plan", location=site, standard_utc_offset_hours=offset_hours, clock=clock.metadata_dict(),
                       plan={"request_url": ARCHIVE_URL + "?" + urllib.parse.urlencode(params), "request_params": params,
                             "utc_interval_range": [utc_start.isoformat() + "Z", utc_end.isoformat() + "Z"],
                             "request_start_date": params["start_date"], "request_end_date": params["end_date"],
-                            "target_rows": hours, "temperature_instants": hours + 1, "leap_year": calendar.isleap(year),
-                            "row_labelling": f"local standard interval start 00:00..23:00 at UTC{offset_hours:+d}"})
+                            "target_rows": hours, "temperature_instants": hours + pad + 1, "leap_year": calendar.isleap(year),
+                            "row_labelling": f"local standard interval start 00:00..23:00 at {clock.offset_label()}",
+                            **clock.metadata_dict()})
+        if clock.warning:
+            result["warnings"].append(clock.warning)
         result["warnings"].extend([*notes, TEMPERATURE_WARNING, GRID_WARNING])
         if year >= published_through.year:
             result["warnings"].append(f"{year} touches the current provider year ({published_through.isoformat()}); ERA5 runs about five days behind, "
@@ -774,7 +804,11 @@ def download_weather(workspace, *, csv_name="", year=None, location_id=None, lat
                                       f"{site['elevation_m']} m, a grid DEM value rather than a surveyed site altitude")
         result["stage"] = "validation"
         values, labels = _index_payload(payload)
-        rows, issues, warnings = _build_rows(values, year=year, utc_start=utc_start, strict_dhi=strict_dhi)
+        rows, issues, warnings = _build_rows(values, year=year, utc_start=utc_start, strict_dhi=strict_dhi, count_override=hours + pad)
+        if not issues and clock.is_half_hour:
+            from pvsyst_auto.weather._hourly_clock import rebin_half_hour_linear
+            rebinned = rebin_half_hour_linear([(r[1], r[2], r[3]) for r in rows])
+            rows = [(datetime(year, 1, 1) + timedelta(hours=h), *rebinned[h]) for h in range(hours)]
         result["warnings"].extend(warnings)
         result["plan"]["provider_labels"] = len(labels)
         if issues:

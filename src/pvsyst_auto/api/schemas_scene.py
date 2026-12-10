@@ -194,6 +194,7 @@ class RoofAutoLayoutSpec(_StrictModel):
     modules_per_string: Annotated[StrictInt, Field(ge=1, le=100)] | None = None
     max_tables: Annotated[StrictInt, Field(ge=1, le=64)] = 64
     max_table_columns: Annotated[StrictInt, Field(ge=1, le=200)] | None = None
+    string_aligned_tables: StrictBool = False
     target_dc_kw: Annotated[StrictNum, Field(gt=0.0)] | None = None
     latitude_deg: Annotated[StrictNum, Field(ge=-85.0, le=85.0)] | None = None
     auto_optimize_azimuth: StrictBool = False

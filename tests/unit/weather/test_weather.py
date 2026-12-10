@@ -638,11 +638,17 @@ class AcquisitionTests(unittest.TestCase):
         self.assertEqual((shanghai["plan"]["request_start_date"], shanghai["plan"]["request_end_date"]), ("2023-12-31", "2024-12-31"))
         self.assertFalse(list((self.workspace / "Meteo").iterdir()))
     def test_blocked_timezones_non_constant_half_hour_dst_and_bounds(self):
-        cases = (({"timezone_name": "Asia/Kolkata", "country_code": "IN"}, ("not a whole hour", "does not do")),
+        # v0.57.0: half-hour zones (Asia/Kolkata +5.5) are now supported via 50/50 energy-preserving rebinning
+        kolkata = self.run_download(fake_provider(), dry_run=True, timezone_name="Asia/Kolkata", country_code="IN")
+        self.assertEqual(kolkata["status"], "ready")
+        self.assertEqual(kolkata["standard_utc_offset_hours"], 5.5)
+        self.assertEqual(kolkata["clock"]["clock_mode"], "half_hour_rebin")
+        cases = (
             ({"year": 2018, "timezone_name": "Africa/Casablanca", "country_code": "MA"}, ("not constant during 2018", "no single local standard time basis")),
             ({"timezone_name": "Europe/Dublin", "country_code": "IE"}, ("negative daylight-saving offset", "Europe/Dublin")),
             ({"timezone_name": "Pacific/Tongatapu", "country_code": "TO"}, ("installed PVsyst CLI profile -12..12", "not a data error")),
-            ({"timezone_name": "Pacific/Kiritimati", "country_code": "KI"}, ("installed PVsyst CLI profile -12..12", "not a data error")),)
+            ({"timezone_name": "Pacific/Kiritimati", "country_code": "KI"}, ("installed PVsyst CLI profile -12..12", "not a data error")),
+        )
         for overrides, snippets in cases:
             with self.subTest(timezone=overrides["timezone_name"]):
                 result = self.run_download(fake_provider(), dry_run=True, **overrides)

@@ -1622,6 +1622,161 @@ End of PVObject pvModule
 
         asyncio.run(run())
 
+    def _stage_half_hour_kabul_csv(self, filename: str = "Kandahar_2021_tz45.csv", year: int = 2021) -> None:
+        from pvsyst_auto.weather._hourly_clock import rebin_half_hour_cyclic
+
+        meteo_dir = self.ws / "Meteo"
+        meteo_dir.mkdir(parents=True, exist_ok=True)
+        lat_r = math.radians(31.62)
+        lon_deg = 65.71
+        # Build synthetic UTC hourly irradiance at Kandahar (65.71E -> solar noon at ~07:37 UTC = 12:07 UTC+4.5)
+        utc_by_idx: dict[int, tuple[float, float, float]] = {}
+        cur = datetime(year, 1, 1, 0, 0)
+        for idx in range(8760):
+            doy = cur.timetuple().tm_yday
+            utc_mid = cur.hour + 0.5
+            solar_t = utc_mid + lon_deg / 15.0
+            decl = math.radians(23.45 * math.sin(math.radians(360.0 * (284 + doy) / 365.0)))
+            ha = math.radians((solar_t - 12.0) * 15.0)
+            sin_el = math.sin(lat_r) * math.sin(decl) + math.cos(lat_r) * math.cos(decl) * math.cos(ha)
+            ghi = min(1050.0, max(0.0, 960.0 * sin_el)) if sin_el > 0.02 else 0.0
+            dhi = min(ghi, ghi * 0.22)
+            tamb = 18.0 + 13.0 * math.sin(math.radians(360.0 * (doy - 105) / 365.0)) + 5.0 * math.sin(math.radians((solar_t - 9.0) * 15.0))
+            utc_by_idx[idx] = (ghi, dhi, tamb)
+            cur += timedelta(hours=1)
+        rebinned = rebin_half_hour_cyclic(utc_by_idx, offset_hours=4.5, period=8760)
+        lines = [
+            "#Weather data hourly data",
+            "#Site;KandaharTZ45",
+            "#Country;Afghanistan",
+            "#Data Source;SyntheticTZ45",
+            "#Time step;Hour",
+            f"#Year;{year}",
+            "#Latitude;31.62",
+            "#Longitude;65.71",
+            "#Altitude;1010",
+            "#Time Zone;4.5",
+            "Year;Month;Day;Hour;Minute;GHI;DHI;Tamb",
+            ";;;;;W/m2;W/m2;deg.C",
+        ]
+        cur = datetime(year, 1, 1, 0, 0)
+        for ghi, dhi, tamb in rebinned:
+            lines.append(f"{cur.year};{cur.month};{cur.day};{cur.hour};0;{ghi:.2f};{dhi:.2f};{tamb:.2f}")
+            cur += timedelta(hours=1)
+        (meteo_dir / filename).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def test_mcp_v057_half_hour_tz_and_uneven_mppt_and_aligned_roof_e2e(self):
+        from pvsyst_auto.components.single_diode import synthesize_ond_from_datasheet, synthesize_pan_from_datasheet
+
+        async def run():
+            self._stage_half_hour_kabul_csv("Kandahar_2021_tz45.csv", year=2021)
+            pan_dir = self.ws / "ComposPV" / "PVModules"
+            ond_dir = self.ws / "ComposPV" / "Inverters"
+            pan_dir.mkdir(parents=True, exist_ok=True)
+            ond_dir.mkdir(parents=True, exist_ok=True)
+            pan_txt = synthesize_pan_from_datasheet(
+                manufacturer="JASolar", model="JAM72D40-595", pnom_w=595.0,
+                isc_a=14.42, voc_v=52.2, imp_a=13.65, vmp_v=43.59,
+                width_m=1.134, height_m=2.333, bifaciality_factor=0.80,
+            )[0]
+            ond_txt = synthesize_ond_from_datasheet(
+                manufacturer="Sungrow", model="SG350HX-20", pnom_ac_kw=320.0, pmax_ac_kw=352.0,
+                vmpp_min_v=500.0, vmpp_max_v=1500.0, vabs_max_v=1500.0,
+                nb_mppt=6, nb_inputs=30, idc_max_a=450.0, effic_max_pct=99.0, effic_euro_pct=98.8,
+            )[0]
+            (pan_dir / "Ejea_595W.PAN").write_text(pan_txt, encoding="utf-8")
+            (ond_dir / "SG350HX.OND").write_text(ond_txt, encoding="utf-8")
+
+            ClientSession, _StdioServerParameters, stdio_client = _mcp_client_types()
+            async with stdio_client(self._mcp_params(tool_groups="all")) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+
+                    # 1. Half-hour timezone (UTC+4.5) prepare_weather -> exact TimeZone=4.5 SIT/MET
+                    err1, wdone = _decode(await session.call_tool("pvsyst_prepare_weather", {
+                        "csv_name": "Kandahar_2021_tz45.csv",
+                        "year": 2021,
+                        "sit_name": "KandaharTZ45.SIT",
+                        "met_name": "KandaharTZ45_2021.MET",
+                        "country_code": "AF",
+                        "time_basis": "local_standard_interval_start",
+                        "dry_run": False,
+                    }))
+                    self.assertFalse(err1, wdone)
+                    self.assertIn(wdone["status"], ("prepared", "needs_review"), wdone)
+                    self.assertTrue(wdone["met_declarations"]["valid"], wdone["met_declarations"])
+                    sit_text = (self.ws / "Sites" / "KandaharTZ45.SIT").read_text(encoding="utf-8", errors="ignore")
+                    self.assertIn("TimeZone=4.5", sit_text)
+
+                    # 2. Single-entry uneven MPPT (388 strings / 16 inv / 96 MPPTs) auto-split + half-hour MET simulation!
+                    ejea_spec = {
+                        "scope": "ground_tracker",
+                        "new_project": "V057Ejea388.PRJ",
+                        "year": 2021,
+                        "target_dc_kw": 6002.36,
+                        "sizing_mode": "strict",
+                        "subarrays": [
+                            {"orientation_id": 1, "n_mod_serie": 26, "n_string_ch": 388, "n_inverter": 16, "n_inv_mppt": 96}
+                        ],
+                        "module": {"file_name": "Ejea_595W.PAN"},
+                        "inverter": {"file_name": "SG350HX.OND"},
+                        "weather": {"mode": "existing", "sit_name": "KandaharTZ45.SIT", "met_name": "KandaharTZ45_2021.MET"},
+                        "ground_layout": {
+                            "model_mode": "3d", "pitch_m": 6.0, "shed_count": 194, "module_rows": 1, "module_columns": 52,
+                            "module_orientation": "portrait", "axis_azimuth_deg": 0.0, "min_phi_deg": -55.0, "max_phi_deg": 55.0,
+                            "backtracking": True,
+                        },
+                        "bifacial": {"enabled": True, "ground_albedo": 0.20, "height_above_ground_m": 2.1},
+                    }
+                    err2, r_ejea = _decode(await session.call_tool("pvsyst_simulate_design", {
+                        "spec": ejea_spec,
+                        "dry_run": False,
+                    }))
+                    self.assertFalse(err2, r_ejea)
+                    self.assertIn(r_ejea["status"], ("completed", "needs_review"), r_ejea)
+                    self.assertTrue(r_ejea["native_consumption_verified"], r_ejea)
+                    self.assertEqual(r_ejea["design_summary"]["wired_modules"], 10088)
+                    self.assertEqual(r_ejea["design_summary"]["physical_inverter_count"], 16)
+                    self.assertAlmostEqual(r_ejea["design_summary"]["installed_ac_kw"], 5120.0, places=2)
+                    self.assertGreater(r_ejea["metrics"]["grid_energy_kwh"], 5_000_000.0)
+
+                    # 3. String-aligned roof + obstacle + shade_aware_native simulated live on PVsystCLI 8.1.7!
+                    roof_req = {
+                        "site_name": "Geneva_MN90.SIT",
+                        "met_name": "Geneva_MN90_SYN.MET",
+                        "year": 1990,
+                        "pan_name": "Ejea_595W.PAN",
+                        "ond_name": "Generic_50kW.OND",
+                        "new_project": "V057AlignedRoof.PRJ",
+                        "variant_name": "V057AlignedRoof.VC0",
+                        "shading_mode": "module_layout",
+                        "wiring_mode": "shade_aware_native",
+                        "auto_layout": {
+                            "mode": "roof_flat_tilted",
+                            "orientation": "landscape",
+                            "tilt_deg": 15.0,
+                            "azimuth_deg": 0.0,
+                            "pitch_m": 2.2,
+                            "modules_per_string": 14,
+                            "string_aligned_tables": True,
+                            "roof": {"length_m": 45.0, "width_m": 24.0, "eave_height_m": 8.0, "parapet_height_m": 0.6},
+                        },
+                        "obstacles": [
+                            {"kind": "building", "name": "HVAC", "origin_m": [18.0, 8.0, 8.0], "length_m": 4.0, "width_m": 4.0, "height_m": 2.0}
+                        ],
+                    }
+                    err3, r_roof = _decode(await session.call_tool("pvsyst_run_house_task", {
+                        "spec": roof_req,
+                        "dry_run": False,
+                        "confirm": True,
+                    }))
+                    self.assertFalse(err3, r_roof)
+                    self.assertIn(r_roof["status"], ("completed", "needs_review"), r_roof)
+                    self.assertEqual(r_roof["wiring_fidelity"], "exact_module_layout")
+                    self.assertGreater(r_roof["metrics"]["grid_energy_kwh"], 0.0)
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()

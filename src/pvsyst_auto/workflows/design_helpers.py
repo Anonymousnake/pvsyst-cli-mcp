@@ -126,14 +126,66 @@ def build_explicit_subarrays_plan(
         mppt_op_limit_a = est_mppt
         inv_op_limit_a = est_mppt * mppt_per_inv
 
+    # Auto-split any single dedicated subarray whose string count is not evenly divisible by total MPPTs
+    # into physically verified uniform + power-sharing subarrays before running full electrical validation.
+    max_ps_id = max((int(it.get("power_sharing_inverter_id", -1)) for it in raw_subarrays if isinstance(it, dict)), default=-1)
+    next_ps_id = max(0, max_ps_id + 1)
+    non_uniform_inputs = nb_inputs is not None and nb_inputs > 0 and (int(nb_inputs) % mppt_per_inv != 0)
+    max_par_per_mppt = (
+        int(nb_inputs) // mppt_per_inv
+        if (nb_inputs is not None and nb_inputs >= mppt_per_inv and not non_uniform_inputs)
+        else None
+    )
+    expanded_subarrays: list[dict[str, Any]] = []
+    auto_split_notes: list[str] = []
+    for item in raw_subarrays:
+        if (
+            isinstance(item, dict)
+            and _is_int(item.get("n_mod_serie")) and _is_int(item.get("n_string_ch"))
+            and _is_int(item.get("n_inv_mppt")) and _is_int(item.get("n_inverter", 1))
+            and int(item.get("power_sharing_inverter_id", -1)) < 0
+            and int(item["n_inv_mppt"]) == int(item.get("n_inverter", 1)) * mppt_per_inv
+            and mppt_per_inv >= 2
+            and int(item["n_string_ch"]) % int(item["n_inv_mppt"]) != 0
+        ):
+            if non_uniform_inputs:
+                raise ValueError(
+                    f"Cannot auto-split uneven strings ({item['n_string_ch']} strings across {item['n_inv_mppt']} MPPTs): "
+                    f"OND NbInputs ({int(nb_inputs)}) is not evenly divisible by NbMPPT ({mppt_per_inv}); "
+                    "specify explicit power-sharing subarrays manually."
+                )
+            from pvsyst_auto.modeling._mppt_allocation import allocate_uneven_mppt_subarrays
+            split_items, split_note = allocate_uneven_mppt_subarrays(
+                n_mod_serie=int(item["n_mod_serie"]),
+                n_string_ch=int(item["n_string_ch"]),
+                n_inverter=int(item.get("n_inverter", 1)),
+                mppt_per_inverter=mppt_per_inv,
+                ac_kw_per_inverter=pnom_ac_kw,
+                orientation_id=int(item.get("orientation_id", 1)),
+                next_ps_id=next_ps_id,
+                label_prefix=str(item.get("label") or "SubArray").strip(),
+                max_parallel_per_mppt=max_par_per_mppt,
+                mppt_op_limit_a=mppt_op_limit_a,
+                declared_uniform_isc_a=declared_uniform_isc_a,
+                mod_op_a=mod_op_a,
+                mod_sc_a=mod_sc_a,
+            )
+            if any(int(s.get("power_sharing_inverter_id", -1)) == next_ps_id for s in split_items):
+                next_ps_id += 1
+            expanded_subarrays.extend(split_items)
+            auto_split_notes.append(split_note)
+        else:
+            expanded_subarrays.append(item)
+
     allocations: list[dict[str, Any]] = []
-    warnings: list[str] = []
+    warnings: list[str] = list(auto_split_notes)
+    assumptions.extend(auto_split_notes)
     shared_groups: dict[int, list[dict[str, Any]]] = defaultdict(list)
     total_modules = 0
     total_strings = 0
     dedicated_inverters = 0
 
-    for idx_s, item in enumerate(raw_subarrays, start=1):
+    for idx_s, item in enumerate(expanded_subarrays, start=1):
         pfx = f"subarrays[{idx_s - 1}]"
         if not isinstance(item, dict):
             raise ValueError(f"{pfx} must be an object")

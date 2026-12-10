@@ -125,6 +125,108 @@ def _build_string_layout(
     return out_tables, cur_string - start_string_id
 
 
+def _align_blocks_to_string_multiple(
+    raw_blocks: list[dict[str, Any]],
+    *,
+    n_mod_serie: int,
+    col_step_u: float,
+) -> tuple[list[dict[str, Any]], int]:
+    """Trim each table block down to an exact multiple of n_mod_serie so native pvModuleLayout needs no cross-table strings."""
+    aligned: list[dict[str, Any]] = []
+    removed_mods = 0
+    for b in raw_blocks:
+        rows = int(b["rows"])
+        cols = int(b["cols"])
+        orig_mods = rows * cols
+        best_cols = 0
+        for c in range(cols, 0, -1):
+            if (rows * c) % n_mod_serie == 0:
+                best_cols = c
+                break
+        if best_cols <= 0:
+            removed_mods += orig_mods
+            continue
+        removed_mods += orig_mods - (rows * best_cols)
+        nb = dict(b)
+        nb["cols"] = best_cols
+        nb["modules"] = rows * best_cols
+        if "width_m" in nb:
+            nb["width_m"] = round(best_cols * col_step_u, 4)
+        aligned.append(nb)
+    return aligned, removed_mods
+
+
+def _select_string_aligned_blocks(
+    raw_blocks: list[dict[str, Any]],
+    *,
+    target_mods: int,
+    n_mod_serie: int,
+    col_step_u: float,
+    max_tables: int,
+    orient_label: str,
+) -> list[dict[str, Any]]:
+    """Select (and optionally trim in whole-string quanta) blocks whose modules sum exactly to target_mods."""
+    if target_mods % n_mod_serie != 0:
+        raise ValueError(f"{orient_label} target ({target_mods}) must be divisible by NModSerie ({n_mod_serie})")
+    ordered = sorted(raw_blocks, key=lambda x: (-x["modules"], x["v0"], x["u0"]))
+    if sum(b["modules"] for b in ordered) == target_mods and len(ordered) <= max_tables:
+        return [dict(b) for b in ordered]
+
+    target_s = target_mods // n_mod_serie
+    dp: dict[int, int] = {0: 0}
+    choices: list[dict[int, tuple[int, int]]] = []
+    block_steps: list[int] = []
+    for b in ordered:
+        rows = int(b["rows"])
+        step_mods = math.lcm(rows, n_mod_serie)
+        step_s = step_mods // n_mod_serie
+        max_k = int(b["modules"]) // step_mods
+        block_steps.append(step_mods)
+        next_dp = dict(dp)
+        step_choice: dict[int, tuple[int, int]] = {}
+        for cur_s, cur_cnt in dp.items():
+            if cur_cnt >= max_tables:
+                continue
+            for k in range(1, max_k + 1):
+                ns = cur_s + k * step_s
+                if ns > target_s:
+                    break
+                nc = cur_cnt + 1
+                if nc < next_dp.get(ns, max_tables + 1):
+                    next_dp[ns] = nc
+                    step_choice[ns] = (cur_s, k)
+        dp = next_dp
+        choices.append(step_choice)
+
+    if target_s not in dp:
+        best_s = max(dp.keys()) if dp else 0
+        raise ValueError(
+            f"{orient_label} string-aligned tables could not compose {target_mods} modules "
+            f"(closest valid sum: {best_s * n_mod_serie})"
+        )
+
+    chosen: list[dict[str, Any]] = []
+    rem_s = target_s
+    for idx in range(len(ordered) - 1, -1, -1):
+        picked = choices[idx].get(rem_s)
+        if picked is None:
+            continue
+        prev_s, k = picked
+        b = ordered[idx]
+        rows = int(b["rows"])
+        new_mods = k * block_steps[idx]
+        new_cols = new_mods // rows
+        nb = dict(b)
+        nb["cols"] = new_cols
+        nb["modules"] = new_mods
+        if "width_m" in nb:
+            nb["width_m"] = round(new_cols * col_step_u, 4)
+        chosen.append(nb)
+        rem_s = prev_s
+    chosen.reverse()
+    return chosen
+
+
 def _target_modules_for_blocks(
     raw_blocks: list[dict[str, Any]],
     *,
@@ -135,7 +237,13 @@ def _target_modules_for_blocks(
     col_step_u: float,
     max_tables: int,
     orient_label: str,
+    string_aligned_tables: bool = False,
+    alignment_stats: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
+    if string_aligned_tables:
+        raw_blocks, rem_mods = _align_blocks_to_string_multiple(raw_blocks, n_mod_serie=n_mod_serie, col_step_u=col_step_u)
+        if alignment_stats is not None:
+            alignment_stats["modules_removed"] = alignment_stats.get("modules_removed", 0) + rem_mods
     max_avail = sum(b["modules"] for b in raw_blocks)
     if exact_total is not None:
         target_mods = int(exact_total)
@@ -149,6 +257,15 @@ def _target_modules_for_blocks(
         if n_strings < 1:
             raise ValueError(f"Usable roof area fits {max_avail} modules (< 1 string of {n_mod_serie})")
         target_mods = n_strings * n_mod_serie
+    if string_aligned_tables:
+        return _select_string_aligned_blocks(
+            raw_blocks,
+            target_mods=target_mods,
+            n_mod_serie=n_mod_serie,
+            col_step_u=col_step_u,
+            max_tables=max_tables,
+            orient_label=orient_label,
+        )
     return _trim_blocks_to_exact_modules(
         raw_blocks, target_modules=target_mods, col_step_u=col_step_u, max_tables=max_tables
     )
@@ -183,6 +300,8 @@ def plan_roof_auto_layout(
     row_sp = round(float(auto_layout.get("row_spacing_m", 0.02)), 3)
     col_sp = round(float(auto_layout.get("column_spacing_m", 0.02)), 3)
     clearance_m = float(auto_layout.get("clearance_m", 0.15))
+    string_aligned = bool(auto_layout.get("string_aligned_tables", False))
+    alignment_stats: dict[str, int] = {"modules_removed": 0}
     max_tables = int(auto_layout.get("max_tables", MAX_ROOF_TABLES))
     max_table_cols = auto_layout.get("max_table_columns")
     target_dc_kw = auto_layout.get("target_dc_kw")
@@ -290,6 +409,7 @@ def plan_roof_auto_layout(
             raw_blocks, n_mod_serie=n_mod_serie,
             exact_total=(exact_modules_by_orient.get(1) if exact_modules_by_orient else None),
             target_dc_kw=target_dc_kw, module_wp=mod_wp, col_step_u=col_step_u, max_tables=max_tables, orient_label="Flush roof",
+            string_aligned_tables=string_aligned, alignment_stats=alignment_stats,
         )
         if mesh_ctx is not None:
             house_out = existing_house
@@ -373,6 +493,7 @@ def plan_roof_auto_layout(
             raw_blocks, n_mod_serie=n_mod_serie,
             exact_total=(exact_modules_by_orient.get(1) if exact_modules_by_orient else None),
             target_dc_kw=target_dc_kw, module_wp=mod_wp, col_step_u=col_step_u, max_tables=max_tables, orient_label="Flat tilted roof",
+            string_aligned_tables=string_aligned, alignment_stats=alignment_stats,
         )
         off_x, off_y = (mesh_ctx["origin_3d"][0], mesh_ctx["origin_3d"][1]) if mesh_ctx is not None else (0.0, 0.0)
         z_slab = mesh_ctx["z_floor"] if mesh_ctx is not None else eave_h
@@ -462,7 +583,10 @@ def plan_roof_auto_layout(
             pair_blocks, n_mod_serie=n_mod_serie, exact_total=exact_e,
             target_dc_kw=(float(target_dc_kw) * 0.5 if target_dc_kw is not None else None),
             module_wp=mod_wp, col_step_u=col_step_u, max_tables=half_tables, orient_label="E-W roof dome face",
+            string_aligned_tables=string_aligned, alignment_stats=alignment_stats,
         )
+        if string_aligned:
+            alignment_stats["modules_removed"] *= 2
 
         off_x, off_y = (mesh_ctx["origin_3d"][0], mesh_ctx["origin_3d"][1]) if mesh_ctx is not None else (0.0, 0.0)
         z_slab = mesh_ctx["z_floor"] if mesh_ctx is not None else eave_h
@@ -537,6 +661,11 @@ def plan_roof_auto_layout(
     }
     if az_opt_summary is not None:
         summary["azimuth_optimization"] = az_opt_summary
+    if string_aligned:
+        rem_m = int(alignment_stats.get("modules_removed", 0))
+        summary["string_aligned_tables"] = True
+        summary["modules_removed_for_string_alignment"] = rem_m
+        summary["dc_kw_removed_for_string_alignment"] = round(rem_m * mod_wp / 1000.0, 4)
     return {
         "house": house_out,
         "layout": {"tables": placed_tables},

@@ -2,6 +2,12 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.57.0 — Half-Hour/Quarter-Hour Timezone Weather, Automatic Uneven MPPT Splitting & String-Aligned Roof Layout
+
+- **Fractional-Timezone Weather Acquisition (`weather/_hourly_clock.py`, `weather/acquisition.py`)**: Full support across `pvgis_tmy`, `open_meteo_era5`, and `nasa_power` for half-hour timezones (`Asia/Kabul` +4.5, `Asia/Kolkata` +5.5, `Asia/Tehran` +3.5, `Asia/Yangon` +6.5, `Australia/Darwin` +9.5, `America/St_Johns` -3.5) via exact 50%/50% energy-preserving overlap rebinning onto native PVsyst `TimeZone=±X.5`, plus lossless `UTC+0.0` clock mode with civil timezone metadata for quarter-hour zones (`Asia/Kathmandu` +5.75) where PVsyst `.SIT` 1-decimal storage would otherwise round by 3 minutes.
+- **Automatic Uneven MPPT Subarray Allocator (`modeling/_mppt_allocation.py`, `workflows/design_helpers.py`)**: Non-divisible string counts (e.g., Ejea 388 strings across 16 inverters / 96 MPPTs) automatically split into uniform dedicated inverters + at most one `power_sharing_inverter_id` shared inverter after strictly checking input-count, operating current, and `IscMax` limits.
+- **String-Aligned Roof Auto-Layout (`scene/roof_layout.py`, `api/schemas_scene.py`)**: Opt-in `auto_layout.string_aligned_tables=true` aligns every rooftop table to an exact multiple of `modules_per_string` for seamless `wiring_mode="shade_aware_native"` integration, reporting exact modules and kWp trimmed for alignment.
+
 ## v0.56.0 — Zero-CLI Intent Gate, Ground Tracker Patching & Field-Test Hardening
 
 - **Zero-CLI Pre-Simulation Intent Gate (`workflows/_design_plan.py`, `modeling/rank.py`)**: Extracted CLI-free candidate sizing and proxy ranking so unconfirmed `intent_assumptions` block `dry_run=false` in `< 0.5s` with **zero `PVsystCLI.exe` launches** (previously triggered 5 read-only CLI probes).
