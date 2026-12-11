@@ -158,7 +158,11 @@ def build_roof_candidate(
     if probe_sizing.get("status") != "ready":
         raise ValueError(f"{label}: could not determine valid series string length: {probe_sizing.get('issues')}")
     n_mod_serie = int(probe_sizing["recommended"]["series_modules"])
-    eff_max_parallel = electrical_max_parallel_per_mppt(probe_sizing, inv_limits["max_parallel_per_mppt"])
+    eff_max_parallel = electrical_max_parallel_per_mppt(
+        probe_sizing,
+        inv_limits["max_parallel_per_mppt"],
+        external_combiner_capable=bool(inv_limits.get("external_combiner_capable")),
+    )
 
     roof_block: dict[str, Any] = {
         "roof_polygon": [[round(x, 6), round(y, 6)] for x, y in site_ctx["site_polygon"]],
@@ -262,7 +266,11 @@ def build_roof_candidate(
                 existing_obstacles=site_ctx.get("obstacles"),
                 exact_modules_by_orient=exact,
             )
-            eff_try_parallel = electrical_max_parallel_per_mppt(attempt, eff_max_parallel)
+            eff_try_parallel = electrical_max_parallel_per_mppt(
+                attempt,
+                eff_max_parallel,
+                external_combiner_capable=bool(inv_limits.get("external_combiner_capable")),
+            )
             subs_try = allocate_roof_subarrays(
                 plan_try["subarrays"],
                 pan_name=pan_name,
@@ -273,6 +281,8 @@ def build_roof_candidate(
                 max_parallel=eff_try_parallel,
                 sizing_rec=rec_try,
                 loss_overrides=loss_overrides,
+                min_dc_ac_ratio=auto_min_ratio,
+                max_dc_ac_ratio=auto_max_ratio,
             )
             verify_roof_circuit(
                 subs_try,
@@ -342,6 +352,15 @@ def build_roof_candidate(
         **({"obstacles": copy.deepcopy(final_plan["obstacles"])} if final_plan.get("obstacles") else {}),
         **({"string_layout": copy.deepcopy(final_plan["string_layout"])} if final_plan.get("string_layout") is not None else {}),
     }
+    combiner_warnings: list[str] = []
+    if inv_limits.get("external_combiner_capable") and any(
+        int(s["n_string_ch"]) > int(s["n_inverter"]) for s in house_subarrays
+    ):
+        tot_s = sum(int(s["n_string_ch"]) for s in house_subarrays)
+        combiner_warnings.append(
+            f"External DC combiner required: {tot_s} parallel strings feed {phys_inv_count} x 1 declared DC input on "
+            f"{ond_name} (validated against declared IDCMax={inv_limits['idc_max_a']:g} A)."
+        )
     return {
         "label": label,
         "architecture": arch,
@@ -359,6 +378,7 @@ def build_roof_candidate(
         "inverter_count": phys_inv_count,
         "capex_total": capex_total,
         "annual_opex": annual_opex,
+        **({"external_dc_combiner_required": True, "warnings": combiner_warnings} if combiner_warnings else {}),
         "house_request": house_req,
     }
 
@@ -373,6 +393,7 @@ def preflight_roof_candidate(cli, store, cand: dict[str, Any], *, weather: dict[
             "status": "blocked",
             "issues": ["Rooftop comparison requires explicit/CSV/remote hourly meteo (weather.mode='synthetic_from_site' omits .MET)"],
         }
+    extra_warnings = list(cand.get("warnings") or ())
     if w_mode == "existing":
         req = {
             **cand["house_request"],
@@ -380,9 +401,12 @@ def preflight_roof_candidate(cli, store, cand: dict[str, Any], *, weather: dict[
             "met_name": weather["met_name"],
             **({"allow_window_creation": allow_window_creation} if allow_window_creation is not None else {}),
         }
-        return run_house_task(store, store.components, cli, request=req, dry_run=True, confirm=False)
+        res = run_house_task(store, store.components, cli, request=req, dry_run=True, confirm=False)
+        if extra_warnings and isinstance(res, dict):
+            res.setdefault("warnings", []).extend(w for w in extra_warnings if w not in res["warnings"])
+        return res
     # Remote/CSV weather will materialize SIT/MET once during shared execution phase
-    return {"status": "ready_for_weather", "warnings": []}
+    return {"status": "ready_for_weather", "warnings": extra_warnings}
 
 
 def execute_roof_candidate(cli, store, cand: dict[str, Any], *, shared_weather: dict[str, Any], allow_window_creation: bool | None) -> dict[str, Any]:

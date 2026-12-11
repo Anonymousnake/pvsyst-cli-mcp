@@ -364,6 +364,25 @@ def preflight_utility_synthesis(
             synth_preview["vc0_text"] = vc0_with_trf
             synth_preview["utility_summary"]["transformers"] = trf_summary
             warnings.extend(trf_summary.get("warnings") or ())
+        from pvsyst_auto.workflows._design_losses import (
+            apply_design_losses_to_vc0_text,
+            build_loss_baseline_disclosure,
+            normalize_design_losses,
+        )
+        parsed_losses, loss_issues = normalize_design_losses(spec.get("losses"), allow_extended=True)
+        if loss_issues:
+            for field, msg in loss_issues:
+                issues.append({"field": field, "message": msg})
+            return None, issues, warnings
+        if any(parsed_losses[k] is not None for k in ("soiling", "unavailability", "dc_wiring_loss_pct")):
+            vc0_with_losses, ext_loss_meta = apply_design_losses_to_vc0_text(
+                synth_preview["vc0_text"], store=store, parsed_losses=parsed_losses,
+            )
+            synth_preview["vc0_text"] = vc0_with_losses
+            synth_preview["utility_summary"]["extended_losses"] = ext_loss_meta
+        synth_preview["loss_baseline_disclosure"] = build_loss_baseline_disclosure(
+            vc0_text=synth_preview["vc0_text"], explicit_losses=spec.get("losses"), origin="synthesized",
+        )
         from pvsyst_auto.pvobject import objects as parse_objects
         parse_objects(synth_preview["vc0_text"].lstrip("\ufeff"))
         return synth_preview, issues, warnings
@@ -495,6 +514,8 @@ def run_utility_design(
         result["warnings"].extend(synth_warnings)
         if synth_preview is not None:
             result["utility_summary"] = synth_preview["utility_summary"]
+            if synth_preview.get("loss_baseline_disclosure") is not None:
+                result["loss_baseline_disclosure"] = synth_preview["loss_baseline_disclosure"]
             if spec.get("shade_aware_mppt"):
                 shd_mppt = (synth_preview.get("utility_summary") or {}).get("shade_aware_mppt") or {}
                 result["shading_outcome"] = {

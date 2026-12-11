@@ -172,13 +172,21 @@ class V057ClockAndMpptTests(unittest.TestCase):
         for tbl in plan["layout"]["tables"]:
             self.assertEqual((tbl["module_rows"] * tbl["module_columns"]) % 10, 0, tbl)
 
-        # Full run_house_task preflight with wiring_mode='shade_aware_native' succeeds cleanly!
+        # Full run_house_task preflight with wiring_mode='shade_aware_native' succeeds cleanly on matched 60 kW rooftop OND!
+        (ws / "ComposPV" / "Inverters" / "Roof60K.OND").write_text(
+            synthesize_ond_from_datasheet(
+                manufacturer="RoofInv", model="R60K", pnom_ac_kw=60.0, pmax_ac_kw=66.0,
+                vmpp_min_v=200.0, vmpp_max_v=1000.0, vabs_max_v=1100.0,
+                nb_mppt=6, nb_inputs=12, idc_max_a=150.0, effic_max_pct=98.6, effic_euro_pct=98.2,
+            )[0],
+            encoding="utf-8",
+        )
         req = {
             "site_name": "Ejea.SIT",
             "met_name": "Ejea.MET",
             "year": 2024,
             "pan_name": "Ejea_595W.PAN",
-            "ond_name": "SG350HX.OND",
+            "ond_name": "Roof60K.OND",
             "new_project": "AlignedRoof.PRJ",
             "variant_name": "AlignedRoof.VC0",
             "shading_mode": "module_layout",

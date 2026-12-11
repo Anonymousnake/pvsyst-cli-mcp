@@ -45,6 +45,33 @@ DATE_FORMATS = {
     "pvsyst_dot": "%d.%m.%Y %H:%M",
     "pvsyst_slash": "%d/%m/%Y %H:%M",
 }
+_STAMP_PATTERNS = {
+    "iso": (re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?$"), (1, 2, 3, 4, 5, 6)),
+    "pvsyst_dot": (re.compile(r"^(\d{1,2})\.(\d{1,2})\.(\d{4}) (\d{1,2}):(\d{2})(?::(\d{2}))?$"), (3, 2, 1, 4, 5, 6)),
+    "pvsyst_slash": (re.compile(r"^(\d{1,2})/(\d{1,2})/(\d{4}) (\d{1,2}):(\d{2})(?::(\d{2}))?$"), (3, 2, 1, 4, 5, 6)),
+}
+
+
+def parse_load_timestamp(raw: str, date_format: str = "iso", *, allow_zero_seconds: bool = True) -> datetime:
+    """Parse local standard interval-start timestamp; accept optional ':00' seconds and ISO 'T' separator."""
+    if date_format not in _STAMP_PATTERNS:
+        raise ValueError("Use iso, pvsyst_dot or pvsyst_slash date_format")
+    text = raw.strip()
+    pattern, order = _STAMP_PATTERNS[date_format]
+    match = pattern.fullmatch(text)
+    if match is None:
+        raise ValueError(
+            f"Timestamp {text!r} does not match {date_format} local standard format "
+            f"(timezone offsets and fractional seconds are not allowed)"
+        )
+    sec = match.group(order[5])
+    if sec is not None:
+        if not allow_zero_seconds:
+            raise ValueError(f"Timestamp {text!r} must use minute-only {date_format} format without seconds")
+        if sec != "00":
+            raise ValueError(f"Timestamp {text!r} must have zero seconds (:00); found ':{sec}'")
+    y, mo, d, h, mi = (int(match.group(idx)) for idx in order[:5])
+    return datetime(y, mo, d, h, mi)
 UNITS = {key: scale for unit, scale in POWER_TO_KW.items() for key in (unit, f"[{unit}]")}
 DIGITS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
@@ -81,7 +108,7 @@ def _read_header_and_units(text: str, delimiter: str, date_column: str, load_col
     return header, units, reader
 
 
-def _inspect_load(raw, *, year, date_format="iso", date_column="Date", load_column="P Load"):
+def _inspect_load(raw, *, year, date_format="iso", date_column="Date", load_column="P Load", allow_zero_seconds=True):
     """Check one coherent byte snapshot of the full year's interval-start powers."""
     if type(year) is not int or not 1969 <= year <= 2068:
         raise ValueError("Use a strict integer year in 1969..2068")
@@ -128,7 +155,7 @@ def _inspect_load(raw, *, year, date_format="iso", date_column="Date", load_colu
             )
         if len(cells) != 2:
             raise ValueError("Each load row must contain exactly two columns")
-        stamp = datetime.strptime(cells[date_index].strip(), DATE_FORMATS[date_format])
+        stamp = parse_load_timestamp(cells[date_index], date_format, allow_zero_seconds=allow_zero_seconds)
         power = number(cells[load_index].strip()) * UNITS[unit]
         if power < 0:
             raise ValueError("Load is nonnegative consumption, not a net import/export meter")
@@ -222,7 +249,7 @@ def prepare_load_profile(
             for cells in reader:
                 if not any(cell.strip() for cell in cells) or cells[0].lstrip().startswith("#"):
                     continue
-                stamp = datetime.strptime(cells[column_date].strip(), DATE_FORMATS[date_format])
+                stamp = parse_load_timestamp(cells[column_date], date_format)
                 power = number(cells[column_load].strip()) * UNITS[units[column_load].strip()]
                 writer.writerow([stamp.strftime(DATE_FORMATS["pvsyst_dot"]), format(power, ".12g")])
             output = stream.getvalue().encode("ascii")
@@ -301,7 +328,7 @@ def load_snapshot(workspace, manifest_name):
     name = PureWindowsPath(name).name if "\\" in name else Path(name).name
     profile = workspace_file(workspace, "UserHourlyParams", name, ".csv")
     normalized = _read(profile)
-    result = _inspect_load(normalized, year=year, date_format="pvsyst_dot")
+    result = _inspect_load(normalized, year=year, date_format="pvsyst_dot", allow_zero_seconds=False)
     if not report["valid"] or not result["valid"]:
         raise ValueError("Current raw/normalized hourly loads no longer have complete valid coverage")
     header, units, raw_reader = _read_header_and_units(
@@ -310,7 +337,7 @@ def load_snapshot(workspace, manifest_name):
     col_date, col_load = header.index(source_info["date_column"]), header.index(source_info["load_column"])
     expected = [
         (
-            datetime.strptime(row[col_date].strip(), DATE_FORMATS[source_info["date_format"]]),
+            parse_load_timestamp(row[col_date], source_info["date_format"]),
             number(row[col_load].strip()) * UNITS[units[col_load].strip()],
         )
         for row in raw_reader

@@ -70,7 +70,7 @@ REMOTE_WEATHER_MODES = ("open_meteo", "pvgis_tmy", "nasa_power")
 WEATHER_MODES = ("existing", "synthetic_from_site", "csv", *REMOTE_WEATHER_MODES)
 _PROVIDER_FOR_MODE = {"open_meteo": "open_meteo_era5", "pvgis_tmy": "pvgis_tmy", "nasa_power": "nasa_power"}
 _RAW_SUFFIX_FOR_MODE = {"open_meteo": "_openmeteo_raw.json", "pvgis_tmy": "_pvgis_tmy_raw.json", "nasa_power": "_nasapower_raw.json"}
-LOSS_KEYS = frozenset(("LIDLoss", "PMismMPP", "ModuleQualityLoss", "UFactor", "ageing"))
+from pvsyst_auto.workflows._design_losses import DESIGN_LOSS_KEYS as LOSS_KEYS, EXTENDED_LOSS_KEYS, normalize_design_losses
 CAPACITY_KEYS = frozenset((*CAPACITY_NUMBERS, "min_dc_ac_ratio", "capacity_tolerance_pct", "voltage_standard", "design_basis", "allow_asymmetric_mppt"))
 ENVELOPE_NESTED = ("temperatures", "envelope", "coefficients", "module_limits", "mppt_limits", "effective_irradiance")
 ACQUIRE_SUCCESS = ("prepared",)
@@ -332,18 +332,10 @@ def _validate_spec(spec) -> list[dict]:
             _bad(issues, "electrical_design", "Provide exactly one of capacity or electrical_design; they are mutually exclusive")
         if capacity is not None and _is_number(target): _check_capacity(capacity, target, issues)
         if design is not None and _is_number(target): _check_design(design, target, issues)
-    losses = spec.get("losses")
-    if losses is not None:
-        if not isinstance(losses, dict): _bad(issues, "losses", "Provide an explicit supported loss object")
-        else:
-            for key in sorted(set(losses) - LOSS_KEYS): _bad(issues, f"losses.{key}", "Unsupported loss parameter")
-            for key, value in losses.items():
-                if key == "ageing":
-                    from pvsyst_auto.energy.ageing import normalize_ageing_spec
-                    try: normalize_ageing_spec(value)
-                    except ValueError as exc: _bad(issues, "losses.ageing", exc)
-                elif key in LOSS_KEYS and not _is_number(value):
-                    _bad(issues, f"losses.{key}", "Require a supported finite numeric loss parameter")
+    if (losses := spec.get("losses")) is not None:
+        _, loss_issues = normalize_design_losses(losses, allow_extended=True)
+        for field, msg in loss_issues:
+            _bad(issues, field, msg)
     if (raw_p50 := spec.get("p50_p90")) is not None:
         from pvsyst_auto.energy.p50_p90 import normalize_p50_spec
         try: normalize_p50_spec(raw_p50)
@@ -494,6 +486,9 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
     if isinstance(spec, dict) and spec.get("scope") == STANDALONE_SCOPE:
         if prepare_only:
             _issue(result, "scope", "Stand-Alone designs require pvsyst_simulate_design")
+            return result
+        if isinstance(spec.get("losses"), dict) and (bad_ext := sorted(set(spec["losses"]) & EXTENDED_LOSS_KEYS)):
+            _issue(result, "losses", f"Stand-Alone scope does not support {', '.join(bad_ext)}")
             return result
         try:
             return run_standalone_design(cli, store, store.components, spec, dry_run=dry_run, allow_window_creation=allow_window_creation)
@@ -860,7 +855,7 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
     result["artifacts"]["project_preparation" if prepare_only else "simulate"] = dict(simulation.get("artifacts") or {})
     result["metrics"] = simulation.get("metrics")
     for k in ("diagnostics", "bifacial_metrics", "electrical_shading_metrics", "utility_summary", "shading_outcome", "p50_p90",
-              "generated_meteo", "generated_meteo_sha256", "synthetic_rebind_verified"):
+              "generated_meteo", "generated_meteo_sha256", "synthetic_rebind_verified", "loss_baseline_disclosure"):
         if simulation.get(k) is not None: result[k] = simulation[k]
     result["recovery"] = list(simulation.get("recovery") or [])
     _inherit(result, simulation, phase_name)

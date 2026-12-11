@@ -255,27 +255,15 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
     if azimuth is not None and (isinstance(azimuth, bool) or not isinstance(azimuth, (int, float))
                                 or not math.isfinite(azimuth) or not -180 <= azimuth <= 180):
         issue("azimuth", "Use finite PVsyst azimuth in -180..180 degrees, zero south, west positive")
-    subarray_losses, main_losses, ageing_cfg = {}, {}, None
-    if losses is not None:
-        allowed_losses = {"LIDLoss", "PMismMPP", "ModuleQualityLoss", "UFactor", "ageing"}
-        if not isinstance(losses, dict):
-            issue("losses", "Use an explicit supported loss object")
-        else:
-            for key, value in losses.items():
-                if key not in allowed_losses:
-                    issue("losses." + key, "Require a supported finite numeric loss parameter")
-                elif key == "ageing":
-                    from pvsyst_auto.energy.ageing import normalize_ageing_spec
-                    try:
-                        ageing_cfg = normalize_ageing_spec(value)
-                    except ValueError as exc:
-                        issue("losses.ageing", exc)
-                elif isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-                    issue("losses." + key, "Require a supported finite numeric loss parameter")
-                elif key == "UFactor":
-                    main_losses[key] = value
-                else:
-                    subarray_losses[key] = value
+    from pvsyst_auto.workflows._design_losses import (
+        apply_dc_wiring_loss_to_vc0_lines, apply_design_losses_to_vc0_text,
+        apply_template_dc_wiring_loss, build_loss_baseline_disclosure, normalize_design_losses,
+    )
+    parsed_losses, loss_issues = normalize_design_losses(losses, allow_extended=True)
+    for field, msg in loss_issues:
+        issue(field, msg)
+    subarray_losses, main_losses, ageing_cfg = parsed_losses["subarray_updates"], parsed_losses["main_array_updates"], parsed_losses["ageing"]
+    soiling_cfg, unavail_cfg, dc_wiring_pct = parsed_losses["soiling"], parsed_losses["unavailability"], parsed_losses["dc_wiring_loss_pct"]
     p50_cfg = horizon_cfg = None
     if p50_p90 is not None:
         from pvsyst_auto.energy.p50_p90 import resolve_p50_p90_config
@@ -354,6 +342,11 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
             result["ageing_preview"] = store.update_parameters(
                 template_project, variant, parameters["sha256"], array_id, orientation_id,
                 ageing_updates=age_payload, dry_run=True,
+            )
+        if not tracking_mode and (soiling_cfg is not None or unavail_cfg is not None):
+            result["extended_losses_preview"] = store.update_parameters(
+                template_project, variant, parameters["sha256"], array_id, orientation_id,
+                soiling_updates=soiling_cfg, system_unavailability_updates=unavail_cfg, dry_run=True,
             )
         if not tracking_mode and horizon_cfg is not None:
             hz_pay = {"mode": "none"} if horizon_cfg["mode"] == "none" else {
@@ -449,6 +442,18 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
                         raise ValueError("Asymmetric MPPT plans are only supported for zero-template utility synthesis")
                     count = plan["module_count"]
                 nominal = count * float(pan["PNom"][0]) / 1000
+                if dc_wiring_pct is not None:
+                    result["dc_wiring_preview"] = apply_dc_wiring_loss_to_vc0_lines(
+                        list(lines), store=store, loss_pct=float(dc_wiring_pct), require_readable_pan=True,
+                        update_flags=True, pan_name_override=pan_name, capacity_plan=result.get("capacity_plan"),
+                    )
+                preview_vc0, _ = apply_design_losses_to_vc0_text(
+                    "".join(lines), store=store, parsed_losses=parsed_losses, update_dc_flags=True,
+                    pan_name_override=pan_name, capacity_plan=result.get("capacity_plan"),
+                )
+                result["loss_baseline_disclosure"] = build_loss_baseline_disclosure(
+                    vc0_text=preview_vc0, explicit_losses=losses, origin="inherited",
+                )
             if not math.isfinite(nominal) or nominal <= 0:
                 raise ValueError("Template/module combination has invalid nominal DC power")
             result["nominal_dc_power_kw"] = nominal
@@ -575,6 +580,17 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
                 edited = store.update_parameters(new_project, variant, age_sha, array_id, orientation_id,
                                                  ageing_enabled=False)
                 transaction("update_variant_parameters", edited)
+        if not tracking_mode and (soiling_cfg is not None or unavail_cfg is not None):
+            stage("extended_losses")
+            edited = store.update_parameters(
+                new_project, variant, edited["sha256"], array_id, orientation_id,
+                soiling_updates=soiling_cfg, system_unavailability_updates=unavail_cfg,
+            )
+            transaction("update_variant_parameters", edited)
+        if not tracking_mode and dc_wiring_pct is not None:
+            stage("dc_wiring")
+            edited = apply_template_dc_wiring_loss(store, new_project, variant, edited["sha256"], float(dc_wiring_pct))
+            transaction("apply_template_dc_wiring_loss", edited)
         if not tracking_mode and horizon_cfg is not None:
             stage("horizon")
             hz_pay = {"mode": "none"} if horizon_cfg["mode"] == "none" else {
@@ -587,6 +603,11 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
             edited = store.update_parameters(new_project, variant, edited["sha256"], array_id, orientation_id, p50_p90_updates=p50_cfg["native"])
             transaction("update_variant_parameters", edited)
         result["working_files"] = store.inspect_project(new_project)["files"]
+        if not tracking_mode:
+            _, final_lines = store._text(store._read(store._path(new_project, variant)))
+            result["loss_baseline_disclosure"] = build_loss_baseline_disclosure(
+                vc0_text="".join(final_lines), explicit_losses=losses, origin="inherited",
+            )
         if store.validate_structure(new_project, variant)["valid"] is not True:
             raise ValueError("Configured working variant failed structural validation")
         if prepare_only:

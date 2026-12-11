@@ -267,6 +267,11 @@ def pvsyst_simulate_design(
             spec_dict["auto_sizing"] = auto_unset
         else:
             spec_dict.pop("auto_sizing", None)
+    if apply_cabling_feedback and isinstance(spec_dict.get("losses"), dict) and spec_dict["losses"].get("dc_wiring_loss_pct") is not None:
+        raise ValueError(
+            "Cannot combine losses.dc_wiring_loss_pct with apply_cabling_feedback=true; "
+            "choose either explicit STC DC wiring loss or 3D cabling-loss closed-loop feedback."
+        )
     ws = cli().workspace
     prog.report(0, 3, f"Preflight design {spec_dict.get('new_project', '')} ({spec_dict.get('scope', '')})")
     is_sharded_req = (

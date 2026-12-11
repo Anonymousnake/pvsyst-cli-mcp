@@ -106,6 +106,11 @@ class LossRequest(_StrictModel):
     ModuleQualityLoss: StrictNum | None = None
     UFactor: StrictNum | None = None
     ageing: AgeingLossSpec | None = None
+class DesignLossRequest(LossRequest):
+    """Design-only loss overrides extending LossRequest with native soiling, unavailability, and STC DC wiring loss."""
+    soiling: StrictNum | list[StrictNum] | None = None
+    unavailability: dict[StrictStr, Any] | None = None
+    dc_wiring_loss_pct: StrictNum | None = None
 class DeclaredValue(_StrictModel):
     """One design value, optionally with its declared unit and manufacturer source.
 
@@ -456,7 +461,7 @@ class SingleDesignRequest(_StrictModel):
     weather: WeatherRequest = Field(default_factory=WeatherRequest)
     capacity: CapacityRequest | None = None
     electrical_design: DesignEnvelopeRequest | None = None
-    losses: LossRequest | None = None
+    losses: DesignLossRequest | None = None
     report_pages: list[StrictStr] | None = None
     report_language: Literal["en", "zh"] = "en"
     ground_layout: GroundLayoutRequest | None = None

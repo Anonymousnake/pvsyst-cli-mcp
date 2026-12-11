@@ -8,6 +8,26 @@ from typing import Any
 _SUBARRAY_START = re.compile(r"^\s*PVObject_(?:SubArray\d*)?=pvSubArray\b")
 _SUBARRAY_END = re.compile(r"^\s*End of PVObject pvSubArray\b")
 _FIELD_RE = re.compile(r"^\s*([A-Za-z0-9_]+)\s*=\s*(.*?)\s*$")
+BATTERY_CSV_COLUMNS = frozenset(("EBatCh", "EBatDis", "EBatLss", "SOC_Beg", "SOC_End", "SOC", "SOCmean", "CL_Chrg", "CL_InvB"))
+
+
+def storage_discharge_skip_reason(
+    has_storage_ctx: bool,
+    idx: dict[str, int],
+    counts: dict[str, int],
+    ebat_unit_ok: bool,
+    skipped_missing_ebatdis_rows: int = 0,
+) -> str | None:
+    """Return skip reason when storage context lacks complete valid EBatDis values."""
+    if not has_storage_ctx:
+        return None
+    if "EBatDis" not in idx or counts.get("EBatDis", 0) == 0:
+        return "missing_column"
+    if not ebat_unit_ok:
+        return "unrecognized_unit"
+    if skipped_missing_ebatdis_rows > 0:
+        return "incomplete_column"
+    return None
 
 
 def _parse_pos_float(raw: str | None) -> float | None:
@@ -113,16 +133,46 @@ def evaluate_storage_pr_context(
     ebat_ch_kwh: float | None,
     ebat_dis_kwh: float | None,
     globinc_kwh_m2: float | None,
+    variant_attribution_used: bool = True,
+    ebat_dis_count: int = 0,
+    ref_energy_count: int = 0,
+    csv_overlap_dis_kwh: float | None = None,
+    csv_overlap_count: int = 0,
+    csv_negative_dis_rows: int = 0,
 ) -> dict[str, Any] | None:
     """Compute separate period grid-export PR and DC-array PR when active grid-storage shifting is present."""
-    if not has_grid_storage:
-        return None
-    dis = abs(ebat_dis_kwh) if (ebat_dis_kwh is not None and math.isfinite(ebat_dis_kwh)) else 0.0
+    dis_valid = ebat_dis_kwh is not None and math.isfinite(ebat_dis_kwh)
+    dis = abs(ebat_dis_kwh) if dis_valid else 0.0
     chg = abs(ebat_ch_kwh) if (ebat_ch_kwh is not None and math.isfinite(ebat_ch_kwh)) else 0.0
     ref_energy = max(
         abs(earray_kwh) if (earray_kwh is not None and math.isfinite(earray_kwh)) else 0.0,
         abs(egrid_kwh) if (egrid_kwh is not None and math.isfinite(egrid_kwh)) else 0.0,
     )
+    if not has_grid_storage:
+        signed_dis = csv_overlap_dis_kwh if csv_overlap_dis_kwh is not None else ebat_dis_kwh
+        eff_count = csv_overlap_count if csv_overlap_dis_kwh is not None else ebat_dis_count
+        if (
+            variant_attribution_used
+            or csv_negative_dis_rows > 0
+            or signed_dis is None
+            or not math.isfinite(signed_dis)
+            or signed_dis <= 1.0
+            or ref_energy <= 0.0
+        ):
+            return None
+        if ref_energy_count > 0 and eff_count < 0.5 * ref_energy_count:
+            return None
+        if (signed_dis / ref_energy) < 0.03:
+            return None
+        return {
+            "active_storage_shifting": True,
+            "evidence_source": "csv_battery_discharge",
+            "battery_charge_kwh": round(chg, 3),
+            "battery_discharge_kwh": round(signed_dis, 3),
+            "pnom_dc_kwp": None,
+            "annual_grid_export_pr": None,
+            "array_dc_pr": None,
+        }
     active_storage = dis > 1.0 and (ref_energy <= 0.0 or (dis / ref_energy) >= 0.03)
     if not active_storage:
         return None
@@ -145,6 +195,7 @@ def evaluate_storage_pr_context(
     )
     return {
         "active_storage_shifting": True,
+        "evidence_source": "variant_grid_storage",
         "battery_charge_kwh": round(chg, 3),
         "battery_discharge_kwh": round(dis, 3),
         "pnom_dc_kwp": pnom_dc_kwp,
@@ -173,6 +224,28 @@ def build_storage_pr_finding(
         if (curt_share_pct is not None and curt_share_pct > 10.0 and pre_curt_col)
         else ""
     )
+    if storage_pr_ctx.get("evidence_source") == "csv_battery_discharge":
+        if weighted_pr is not None and weighted_pr < 0.50:
+            return (
+                "critical",
+                "pr_integrity",
+                "PR",
+                weighted_pr,
+                pr_min,
+                f"Active battery discharge (EBatDis={dis_kwh:.1f} kWh) is present in the CSV, but daytime weighted PR ({wp_txt}) is critically low (< 0.50) and PV-array attribution is unresolved without project/variant nameplate{curt_note}{ctx}.",
+                "Severe PV underproduction, curtailment, or heavy storage shifting; variant nameplate is required to verify DC-array PR.",
+                ["Pass project and variant to pvsyst_diagnose_results to evaluate DC-array PR and inspect IL_Vmax, IL_Pmax, GlobShd/ShdElec, and EUnused/EGrdLim."],
+            )
+        return (
+            "medium",
+            "storage_time_shifting",
+            "PR",
+            weighted_pr if weighted_pr is not None else 0.0,
+            pr_min,
+            f"Storage active (EBatDis={dis_kwh:.1f} kWh) lowers daytime weighted PR ({wp_txt} < {pr_min:.2f}), while PV-array performance is undetermined without project/variant nameplate{curt_note}{ctx}.",
+            "Active battery time-shifting/self-consumption reduces apparent daytime PR; variant nameplate is required to confirm healthy DC-array PR.",
+            ["Pass project and variant to pvsyst_diagnose_results to compute DC-array PR and period grid-export PR."],
+        )
     if arr_pr is not None and arr_pr < pr_min:
         curt_explained = (
             curt_share_pct is not None

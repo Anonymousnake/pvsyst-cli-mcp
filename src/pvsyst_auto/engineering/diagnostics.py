@@ -321,17 +321,16 @@ def diagnose_simulation_csv(
     zero_out_stamps: list[str] = []
     soc_low_count = soc_high_count = soc_total = 0
     irrad_hour_num = irrad_hour_den = power_hour_num = power_hour_den = 0.0
-    headers: list[str] = []
-    idx: dict[str, int] = {}
-    rows = 0
-    step_hours = 1.0
+    from pvsyst_auto.engineering._storage_pr import BATTERY_CSV_COLUMNS, emit_storage_pr_finding, evaluate_storage_pr_context, storage_discharge_skip_reason
+    headers, idx, rows, step_hours, has_storage_ctx, ebat_unit_ok, missing_ebat_rows, ebat_ov_raw, ebat_ov_cnt, ebat_neg_rows = [], {}, 0, 1.0, has_grid_storage, False, 0, 0.0, 0, 0
 
     try:
         for stamp, row, dt_hours in reader.iter_rows(validate_all_rows=True):
             if rows == 0:
                 headers, idx, step_hours = reader.headers, reader.idx, dt_hours
-                sums = {name: 0.0 for name in idx}
-                counts = {name: 0 for name in idx}
+                sums, counts = {name: 0.0 for name in idx}, {name: 0 for name in idx}
+                has_storage_ctx = has_grid_storage or (vc_info is None and any(c in idx for c in BATTERY_CSV_COLUMNS))
+                ebat_unit_ok = "EBatDis" in idx and _to_kwh(1.0, units.get("EBatDis", ""), step_hours) is not None
             rows += 1
             for name, col_i in idx.items():
                 val = _finite_float(row[col_i])
@@ -367,8 +366,14 @@ def diagnose_simulation_csv(
                 power_hour_num += phase_p * hour_of_day
                 power_hour_den += phase_p
 
-            bat_dis = _finite_float(row[idx["EBatDis"]]) if "EBatDis" in idx else None
-            skip_no_discharge = (bat_dis is not None and bat_dis > 1e-6) or (has_grid_storage and bat_dis is None)
+            bat_dis = _finite_float(row[idx["EBatDis"]]) if ("EBatDis" in idx and ebat_unit_ok) else None
+            if bat_dis is not None and bat_dis < -1e-6:
+                ebat_neg_rows += 1; bat_dis = None
+            if has_storage_ctx and bat_dis is None:
+                missing_ebat_rows += 1
+            elif bat_dis is not None and (ea_val is not None or eg_val is not None):
+                ebat_ov_raw += bat_dis; ebat_ov_cnt += 1
+            skip_no_discharge = (bat_dis is not None and bat_dis > 1e-6) or (has_storage_ctx and bat_dis is None)
             if eg_val is not None and ea_val is not None and not skip_no_discharge:
                 if units.get("E_Grid", "") == units.get("EArray", "") and eg_val > ea_val + 1e-3 and eg_val > 0.01:
                     egrid_exceeds_earray_count += 1
@@ -487,8 +492,7 @@ def diagnose_simulation_csv(
     high_curtailment = curt_share_pct is not None and curt_share_pct > 10.0
     effective_pr_uncurtailed: float | None = None
 
-    from pvsyst_auto.engineering._storage_pr import emit_storage_pr_finding, evaluate_storage_pr_context
-    storage_pr_ctx = evaluate_storage_pr_context(has_grid_storage=has_grid_storage, vc_lines=(load_ctx or {}).get("vc_lines"), store=store, egrid_kwh=egrid_kwh, earray_kwh=earray_kwh, ebat_ch_kwh=_to_kwh(sums["EBatCh"], units.get("EBatCh", ""), step_hours) if "EBatCh" in idx else None, ebat_dis_kwh=_to_kwh(sums["EBatDis"], units.get("EBatDis", ""), step_hours) if "EBatDis" in idx else None, globinc_kwh_m2=globinc_kwh_m2)
+    storage_pr_ctx = evaluate_storage_pr_context(has_grid_storage=has_grid_storage, vc_lines=(load_ctx or {}).get("vc_lines"), store=store, egrid_kwh=egrid_kwh, earray_kwh=earray_kwh, ebat_ch_kwh=_to_kwh(sums["EBatCh"], units.get("EBatCh", ""), step_hours) if "EBatCh" in idx else None, ebat_dis_kwh=_to_kwh(sums["EBatDis"], units.get("EBatDis", ""), step_hours) if "EBatDis" in idx else None, globinc_kwh_m2=globinc_kwh_m2, variant_attribution_used=(vc_info is not None), ebat_dis_count=counts.get("EBatDis", 0), ref_energy_count=max(counts.get("EArray", 0), counts.get("E_Grid", 0)), csv_overlap_dis_kwh=_to_kwh(ebat_ov_raw, units.get("EBatDis", ""), step_hours) if ebat_unit_ok else None, csv_overlap_count=ebat_ov_cnt, csv_negative_dis_rows=ebat_neg_rows)
     weighted_pr = (weighted_pr_num / weighted_pr_den) if weighted_pr_den > 0 else None
     if weighted_pr is not None:
         record_coverage("PR_TOO_LOW", True, ["PR", "GlobInc"])
@@ -546,13 +550,13 @@ def diagnose_simulation_csv(
         record_coverage("PR_TOO_LOW", False, pr_cols, reason=pr_reason)
         record_coverage("PR_TOO_HIGH", False, pr_cols, reason=pr_reason)
 
-    storage_missing_ebatdis = has_grid_storage and counts.get("EBatDis", 0) == 0
+    storage_ebat_skip = storage_discharge_skip_reason(has_storage_ctx, idx, counts, ebat_unit_ok, missing_ebat_rows)
     if "E_Grid" in idx and "EArray" in idx:
         eg_u, ea_u = units.get("E_Grid", ""), units.get("EArray", "")
         if _to_kwh(1.0, eg_u, step_hours) is None or _to_kwh(1.0, ea_u, step_hours) is None or eg_u != ea_u:
             record_coverage("E_GRID_EXCEEDS_EARRAY", False, ["E_Grid", "EArray"], reason="unrecognized_unit")
-        elif storage_missing_ebatdis:
-            record_coverage("E_GRID_EXCEEDS_EARRAY", False, ["EBatDis"], reason="missing_column")
+        elif storage_ebat_skip:
+            record_coverage("E_GRID_EXCEEDS_EARRAY", False, ["EBatDis"], reason=storage_ebat_skip)
         else:
             record_coverage("E_GRID_EXCEEDS_EARRAY", True, ["E_Grid", "EArray"])
     else:
@@ -569,8 +573,8 @@ def diagnose_simulation_csv(
         eg_unit_ok = _to_kwh(1.0, units.get("E_Grid", ""), step_hours) is not None
         if not gi_unit_ok or not eg_unit_ok:
             record_coverage("NIGHTTIME_EXPORT", False, [c for c, ok in (("GlobInc", gi_unit_ok), ("E_Grid", eg_unit_ok)) if not ok], reason="unrecognized_unit")
-        elif storage_missing_ebatdis:
-            record_coverage("NIGHTTIME_EXPORT", False, ["EBatDis"], reason="missing_column")
+        elif storage_ebat_skip:
+            record_coverage("NIGHTTIME_EXPORT", False, ["EBatDis"], reason=storage_ebat_skip)
         else:
             record_coverage("NIGHTTIME_EXPORT", True, ["GlobInc", "E_Grid"])
     else:

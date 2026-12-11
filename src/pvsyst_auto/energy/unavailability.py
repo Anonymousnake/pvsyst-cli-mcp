@@ -148,10 +148,11 @@ def native_availability(workspace, declaration, newline):
     count = 24 * (366 if calendar.isleap(year) else 365)
     beginning = datetime(year, 1, 1)
     days, unavailable, rows = {}, 0, 0
+    from pvsyst_auto.energy.profiles import parse_load_timestamp
     for row in reader:
         if len(row) != 2 or rows >= count:
             raise ValueError("Availability must contain exactly one two-column interval-start row per hour")
-        stamp = datetime.strptime(row[0], "%Y-%m-%d %H:%M")
+        stamp = parse_load_timestamp(row[0], "iso")
         if stamp != beginning + timedelta(hours=rows):
             raise ValueError("Availability timestamps must exactly cover the requested increasing full year; no filling or shifting")
         value = float(row[1])

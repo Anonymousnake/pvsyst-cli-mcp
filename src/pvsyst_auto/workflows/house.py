@@ -547,7 +547,7 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                        for ext in (("csv", "pdf") if require_pdf else ("csv",))):
                     raise FileExistsError("House first-run outputs already exist; choose a new working project")
                 record = {"schema": 1, "request": request, "phase": "initialized", "status": "ready",
-                          "issues": [], "warnings": preview["warnings"], "runs": [], "guards": {},
+                          "issues": [], "warnings": [*preview["warnings"], *((auto_layout_summary or {}).get("warnings") or ())], "runs": [], "guards": {},
                           "native_consumption_verified": False,
                           **({"scene_summary": plan["scene_summary"]} if plan.get("scene_summary") is not None else {}),
                           **({"projection_reports": plan["projection_reports"]} if plan.get("projection_reports") is not None else {}),

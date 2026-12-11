@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import math
 from typing import Any
 
 from pvsyst_auto.components.store import electrical_inventory
@@ -32,14 +33,48 @@ def read_ond_electrical_limits(components, ond_name: str) -> dict[str, Any] | No
             raise ValueError(f"OND {ond_name!r} does not declare a valid positive PNomConv")
         p_ac_kw = float(pnom_e["value"])
         mppt_e = fields.get("NbMPPT") or {}
-        nb_mppt = max(1, int(float(mppt_e["value"]))) if mppt_e.get("status") == "declared" else 1
+        if mppt_e.get("status") == "invalid":
+            raise ValueError(f"OND {ond_name!r} declares invalid NbMPPT")
+        nb_mppt_declared = mppt_e.get("status") == "declared"
+        if nb_mppt_declared:
+            nb_mppt = int(float(mppt_e["value"]))
+            if nb_mppt < 1:
+                raise ValueError(f"OND {ond_name!r} declares invalid NbMPPT={mppt_e['value']!r}; must be >= 1")
+        else:
+            nb_mppt = 1
         in_e = fields.get("NbInputs") or {}
-        nb_inputs = max(nb_mppt, int(float(in_e["value"]))) if in_e.get("status") == "declared" else nb_mppt
+        if in_e.get("status") == "invalid":
+            raise ValueError(f"OND {ond_name!r} declares invalid NbInputs")
+        nb_inputs_declared = in_e.get("status") == "declared"
+        if nb_inputs_declared:
+            nb_inputs = int(float(in_e["value"]))
+            if nb_inputs < 1 or nb_inputs < nb_mppt:
+                raise ValueError(f"OND {ond_name!r} declares invalid NbInputs={in_e['value']!r} (must be >= NbMPPT={nb_mppt})")
+        else:
+            nb_inputs = nb_mppt
+        idc_e = fields.get("IDCMax") or {}
+        if idc_e.get("status") == "invalid":
+            raise ValueError(f"OND {ond_name!r} declares invalid IDCMax")
+        idc_max_declared = idc_e.get("status") == "declared"
+        if idc_max_declared:
+            idc_max_a = float(idc_e["value"])
+            if idc_max_a <= 0:
+                raise ValueError(f"OND {ond_name!r} declares non-positive IDCMax={idc_e['value']!r}")
+        else:
+            idc_max_a = None
+        external_combiner_capable = bool(
+            nb_mppt_declared and nb_inputs_declared and idc_max_declared and nb_mppt == 1 and nb_inputs == 1
+        )
         return {
             "pnom_ac_kw": p_ac_kw,
             "nb_mppt": nb_mppt,
             "nb_inputs": nb_inputs,
             "max_parallel_per_mppt": max(1, nb_inputs // nb_mppt),
+            "nb_mppt_declared": nb_mppt_declared,
+            "nb_inputs_declared": nb_inputs_declared,
+            "idc_max_declared": idc_max_declared,
+            "idc_max_a": idc_max_a,
+            "external_combiner_capable": external_combiner_capable,
         }
     return None
 
@@ -127,6 +162,22 @@ def verify_roof_circuit(
     return phys_inv, phys_ac_kw
 
 
+def _physical_inverter_count(subarrays: list[dict[str, Any]]) -> int:
+    """Count physical inverters across subarrays, counting each shared power-sharing group once."""
+    seen_groups: set[int] = set()
+    total = 0
+    for s in subarrays:
+        gid = int(s.get("power_sharing_inverter_id", -1))
+        n_inv = int(s["n_inverter"])
+        if gid >= 0:
+            if gid not in seen_groups:
+                seen_groups.add(gid)
+                total += n_inv
+        else:
+            total += n_inv
+    return total
+
+
 def allocate_roof_subarrays(
     plan_subs: list[dict[str, Any]],
     *,
@@ -138,14 +189,23 @@ def allocate_roof_subarrays(
     max_parallel: int,
     sizing_rec: dict[str, Any] | None = None,
     loss_overrides: dict[str, Any] | None = None,
+    min_dc_ac_ratio: float = 0.5,
+    max_dc_ac_ratio: float = 2.2,
 ) -> list[dict[str, Any]]:
     """Build electrically consistent house subarray specs (shared inverter for odd-inverter domes)."""
     extras = dict(loss_overrides or {})
     if len(plan_subs) == 1:
         s0 = plan_subs[0]
         n_str, n_mod_serie = int(s0["n_string_ch"]), int(s0["n_mod_serie"])
+        sub_dc_kw = n_mod_serie * n_str * mod_wp / 1000.0
         if sizing_rec is not None:
             n_inv = int(sizing_rec["inverter_count"])
+            ratio = sub_dc_kw / (n_inv * ond_ac_kw)
+            if not (min_dc_ac_ratio <= ratio <= max_dc_ac_ratio):
+                raise ValueError(
+                    f"Planned roof array ({n_str} strings, {sub_dc_kw:.2f} kWp) on {n_inv} x {ond_name} "
+                    f"({n_inv * ond_ac_kw:.2f} kW AC) gives DC/AC={ratio:.3f}, outside [{min_dc_ac_ratio:.2f}, {max_dc_ac_ratio:.2f}]"
+                )
             rec_m = int(sizing_rec.get("mppt_per_inverter") or nb_mppt)
             pnom_per_mppt = round(ond_ac_kw / max(1, nb_mppt), 4)
             if rec_m > 1 and n_str % (n_inv * rec_m) == 0 and 1 <= (n_str // (n_inv * rec_m)) <= max_parallel:
@@ -155,18 +215,22 @@ def allocate_roof_subarrays(
             if alloc is None:
                 raise ValueError(f"Cannot map {n_str} strings onto {n_inv} x {ond_name}")
         else:
-            sub_dc_kw = n_mod_serie * n_str * mod_wp / 1000.0
             desired = max(1, round(sub_dc_kw / (ond_ac_kw * 1.15)))
             cands = []
             for d in range(1, max(n_str, desired * 2) + 1):
                 a = _pick_mppt_allocation(n_str, n_inv=d, nb_mppt=nb_mppt, max_parallel=max_parallel, ond_ac_kw=ond_ac_kw)
                 if a is not None:
                     ratio = sub_dc_kw / (d * ond_ac_kw)
-                    if d > 1 and not (0.5 <= ratio <= 2.2):
+                    if not (min_dc_ac_ratio <= ratio <= max_dc_ac_ratio):
                         continue
                     cands.append((abs(ratio - 1.15), abs(d - desired), not a["independent_mppt"], a))
             if not cands:
-                raise ValueError(f"Cannot allocate {n_str} strings onto {ond_name} ({nb_mppt} MPPT x {max_parallel} inputs)")
+                min_inv_ratio = sub_dc_kw / ond_ac_kw
+                raise ValueError(
+                    f"Cannot allocate planned roof array ({n_str} strings, {sub_dc_kw:.2f} kWp) onto {ond_name} "
+                    f"({ond_ac_kw:g} kW AC, {nb_mppt} MPPT x {max_parallel} max parallel strings/MPPT; "
+                    f"1-inverter DC/AC={min_inv_ratio:.3f}, required band [{min_dc_ac_ratio:.2f}, {max_dc_ac_ratio:.2f}])"
+                )
             alloc = min(cands, key=lambda x: x[:3])[3]
         built = [{
             "subarray_id": s0["subarray_id"], "orientation_id": s0["orientation_id"],
@@ -208,15 +272,29 @@ def allocate_roof_subarrays(
             built = _try_dome_count(int(sizing_rec["inverter_count"]))
             if built is None:
                 raise ValueError(f"Cannot build balanced E-W dome circuit on {sizing_rec['inverter_count']} x {ond_name}")
+            phys_inv = _physical_inverter_count(built)
+            ratio = total_dc_kw / (phys_inv * ond_ac_kw)
+            if not (min_dc_ac_ratio <= ratio <= max_dc_ac_ratio):
+                raise ValueError(
+                    f"Planned E-W dome ({n_str_0}+{n_str_1} strings, {total_dc_kw:.2f} kWp) on {phys_inv} x {ond_name} "
+                    f"({phys_inv * ond_ac_kw:.2f} kW AC) gives DC/AC={ratio:.3f}, outside [{min_dc_ac_ratio:.2f}, {max_dc_ac_ratio:.2f}]"
+                )
         else:
             dome_cands = []
             for n_tot in range(1, max(n_str_0 * 2, desired * 2) + 1):
                 res = _try_dome_count(n_tot)
                 if res is not None:
-                    ratio = total_dc_kw / (n_tot * ond_ac_kw)
-                    dome_cands.append((abs(ratio - 1.15), abs(n_tot - desired), res))
+                    phys_inv = _physical_inverter_count(res)
+                    ratio = total_dc_kw / (phys_inv * ond_ac_kw)
+                    if not (min_dc_ac_ratio <= ratio <= max_dc_ac_ratio):
+                        continue
+                    dome_cands.append((abs(ratio - 1.15), abs(phys_inv - desired), res))
             if not dome_cands:
-                raise ValueError(f"Cannot allocate {n_str_0}+{n_str_1} dome strings onto {ond_name}")
+                raise ValueError(
+                    f"Cannot allocate planned E-W dome ({n_str_0}+{n_str_1} strings, {total_dc_kw:.2f} kWp) onto {ond_name} "
+                    f"({ond_ac_kw:g} kW AC, {nb_mppt} MPPT x {max_parallel} max parallel strings/MPPT; "
+                    f"required DC/AC band [{min_dc_ac_ratio:.2f}, {max_dc_ac_ratio:.2f}])"
+                )
             built = min(dome_cands, key=lambda x: x[:2])[2]
     else:
         raise ValueError(f"Unsupported roof subarray count ({len(plan_subs)}); expected 1 or 2")
@@ -230,15 +308,21 @@ def allocate_roof_subarrays(
     return built
 
 
-def electrical_max_parallel_per_mppt(sizing: dict[str, Any] | None, fallback: int) -> int:
-    """Cap connector-based parallel strings/MPPT by electrical MPPT operating & Isc limits."""
+def electrical_max_parallel_per_mppt(
+    sizing: dict[str, Any] | None,
+    fallback: int,
+    *,
+    external_combiner_capable: bool = False,
+) -> int:
+    """Cap parallel strings/MPPT by electrical MPPT operating & Isc limits (allowing combiner bus on declared 1-MPPT/1-input OND)."""
     cap = (sizing or {}).get("capacity") or {}
     mod_op = float(cap.get("module_max_operating_current_a") or 0.0)
     mod_sc = float(cap.get("module_max_short_circuit_current_a") or 0.0)
     mppt_op = float(cap.get("mppt_max_operating_current_a") or 0.0)
     mppt_sc = float(cap.get("mppt_max_short_circuit_current_a") or 0.0)
     if mod_op > 0.0 and mod_sc > 0.0 and mppt_op > 0.0 and mppt_sc > 0.0:
-        return min(fallback, max(1, int(min(100, mppt_op / mod_op, mppt_sc / mod_sc))))
+        elec_cap = max(1, int(min(100, mppt_op / mod_op, mppt_sc / mod_sc)))
+        return elec_cap if external_combiner_capable else min(fallback, elec_cap)
     return fallback
 
 
@@ -277,7 +361,11 @@ def _validate_pan_ond_envelope(
             raise ValueError(
                 f"auto_layout.modules_per_string ({int(n_mod_serie)}) violates {pan_name}/{ond_name} voltage envelope [{int(min_s)}, {int(max_s)}]"
             )
-        eff_parallel = min(inv_limits["max_parallel_per_mppt"], int(env["max_parallel_per_mppt"]))
+        eff_parallel = (
+            int(env["max_parallel_per_mppt"])
+            if inv_limits.get("external_combiner_capable")
+            else min(inv_limits["max_parallel_per_mppt"], int(env["max_parallel_per_mppt"]))
+        )
         return inv_limits, int(n_mod_serie), eff_parallel
     eff_target = target_dc_kw if target_dc_kw is not None else round(max(1.0, inv_limits["pnom_ac_kw"] * 1.05), 2)
     sizing = suggest_sizing(
@@ -302,7 +390,11 @@ def _validate_pan_ond_envelope(
         raise ValueError(
             f"auto_layout.modules_per_string ({resolved_s}) violates {pan_name}/{ond_name} voltage envelope [{int(min_s)}, {int(max_s)}]"
         )
-    eff_parallel = electrical_max_parallel_per_mppt(sizing, inv_limits["max_parallel_per_mppt"])
+    eff_parallel = electrical_max_parallel_per_mppt(
+        sizing,
+        inv_limits["max_parallel_per_mppt"],
+        external_combiner_capable=bool(inv_limits.get("external_combiner_capable")),
+    )
     return inv_limits, resolved_s, eff_parallel
 
 
@@ -452,45 +544,61 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
                     ond_ac_kw=inv_limits["pnom_ac_kw"], nb_mppt=inv_limits["nb_mppt"], max_parallel=max_parallel,
                 )
             except ValueError as alloc_exc:
-                # When auto_layout freely sized strings without exact_by_orient, trim whole strings cleanly to match OND inputs
-                if exact_by_orient is not None:
+                # Only allow strictly bounded (<=15%) disclosed MPPT-alignment trimming on free-sized roofs without target_dc_kw
+                if exact_by_orient is not None or auto_cfg.get("target_dc_kw") is not None:
                     raise
                 p_subs = planned["subarrays"]
                 is_dome = len(p_subs) == 2
                 max_s = int(p_subs[0]["n_string_ch"])
-                step_min = 1 if len(p_subs) in (1, 2) else max_s
-                for k_str in range(max_s - 1, step_min - 1, -1):
-                    cand_subs = [{**s, "n_string_ch": k_str} for s in p_subs]
-                    try:
-                        subarrays_built = allocate_roof_subarrays(
-                            cand_subs, pan_name=pan_n, ond_name=ond_n, mod_wp=mod_geom["nom_power"],
-                            ond_ac_kw=inv_limits["pnom_ac_kw"], nb_mppt=inv_limits["nb_mppt"], max_parallel=max_parallel,
+                min_keep = max(1, math.ceil(max_s * 0.85))
+                if len(p_subs) in (1, 2) and max_s > min_keep:
+                    for k_str in range(max_s - 1, min_keep - 1, -1):
+                        cand_subs = [{**s, "n_string_ch": k_str} for s in p_subs]
+                        try:
+                            subarrays_built = allocate_roof_subarrays(
+                                cand_subs, pan_name=pan_n, ond_name=ond_n, mod_wp=mod_geom["nom_power"],
+                                ond_ac_kw=inv_limits["pnom_ac_kw"], nb_mppt=inv_limits["nb_mppt"], max_parallel=max_parallel,
+                            )
+                        except ValueError:
+                            continue
+                        trimmed_exact = (
+                            {1: k_str * int(p_subs[0]["n_mod_serie"]), 2: k_str * int(p_subs[1]["n_mod_serie"])}
+                            if is_dome
+                            else {1: k_str * int(p_subs[0]["n_mod_serie"])}
                         )
-                    except ValueError:
-                        continue
-                    trimmed_exact = (
-                        {1: k_str * int(p_subs[0]["n_mod_serie"]), 2: k_str * int(p_subs[1]["n_mod_serie"])}
-                        if is_dome
-                        else {1: k_str * int(p_subs[0]["n_mod_serie"])}
-                    )
-                    planned = plan_roof_auto_layout(
-                        workspace=store.workspace, auto_layout=auto_cfg, module_geometry=mod_geom,
-                        modules_per_string=n_mod_serie, existing_house=orig_house,
-                        existing_obstacles=orig_obstacles, shading_mode=orig_shading,
-                        exact_modules_by_orient=trimmed_exact,
-                    )
-                    req["house"] = planned["house"]
-                    req["layout"] = planned["layout"]
-                    if planned["obstacles"] is not None:
-                        req["obstacles"] = planned["obstacles"]
-                    if planned["string_layout"] is not None:
-                        req["string_layout"] = planned["string_layout"]
-                    else:
-                        req.pop("string_layout", None)
-                    break
+                        planned = plan_roof_auto_layout(
+                            workspace=store.workspace, auto_layout=auto_cfg, module_geometry=mod_geom,
+                            modules_per_string=n_mod_serie, existing_house=orig_house,
+                            existing_obstacles=orig_obstacles, shading_mode=orig_shading,
+                            exact_modules_by_orient=trimmed_exact,
+                        )
+                        req["house"] = planned["house"]
+                        req["layout"] = planned["layout"]
+                        if planned["obstacles"] is not None:
+                            req["obstacles"] = planned["obstacles"]
+                        if planned["string_layout"] is not None:
+                            req["string_layout"] = planned["string_layout"]
+                        else:
+                            req.pop("string_layout", None)
+                        dropped = (max_s - k_str) * (2 if is_dome else 1)
+                        planned["summary"]["strings_trimmed_for_mppt_alignment"] = dropped
+                        planned["summary"].setdefault("warnings", []).append(
+                            f"Bounded MPPT-alignment trim removed {dropped} string(s) ({(max_s - k_str) / max_s * 100:.1f}% of free-sized roof strings) to match {ond_n} MPPT channels."
+                        )
+                        break
                 if subarrays_built is None:
                     raise alloc_exc
             req["subarrays"] = subarrays_built
+            if inv_limits.get("external_combiner_capable") and any(
+                int(s["n_string_ch"]) > int(s["n_inverter"]) for s in subarrays_built
+            ):
+                tot_s = sum(int(s["n_string_ch"]) for s in subarrays_built)
+                phys_inv = _physical_inverter_count(subarrays_built)
+                planned["summary"]["external_dc_combiner_required"] = True
+                planned["summary"].setdefault("warnings", []).append(
+                    f"External DC combiner required: {tot_s} parallel strings feed {phys_inv} x 1 declared DC input on "
+                    f"{ond_n} (validated against declared IDCMax={inv_limits['idc_max_a']:g} A)."
+                )
         else:
             ond_groups: dict[str, tuple[dict[str, Any], int, list[dict[str, Any]]]] = {}
             orient_to_sid: dict[int, int] = {}

@@ -21,10 +21,14 @@ _MAX_LOAD_FILE_BYTES = 32 * 1024 * 1024
 _LOAD_DATE_FORMATS = (
     "%Y-%m-%d %H:%M",
     "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%dT%H:%M",
+    "%Y-%m-%dT%H:%M:%S",
     "%d.%m.%Y %H:%M",
     "%d.%m.%Y %H:%M:%S",
     "%d/%m/%Y %H:%M",
+    "%d/%m/%Y %H:%M:%S",
     "%d/%m/%y %H:%M",
+    "%d/%m/%y %H:%M:%S",
     "%Y/%m/%d %H:%M",
     "%Y/%m/%d %H:%M:%S",
 )
@@ -97,7 +101,10 @@ def _parse_load_timestamp(text: str) -> datetime | None:
         return None
     for fmt in _LOAD_DATE_FORMATS:
         try:
-            return datetime.strptime(raw, fmt)
+            stamp = datetime.strptime(raw, fmt)
+            if stamp.second != 0:
+                return None
+            return stamp
         except ValueError:
             continue
     return None

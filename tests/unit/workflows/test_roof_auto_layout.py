@@ -510,11 +510,17 @@ class RoofAutoLayoutTests(unittest.TestCase):
                     },
                 )
 
-            # Sol R5 P2 #4: small target_dc_kw=5.4 with caller-specified valid modules_per_string=12 succeeds
+            # Sol R5 P2 #4: small target_dc_kw=5.4 with caller-specified valid modules_per_string=12 succeeds on matched 6 kW OND
+            ond_small_6k = synthesize_ond_from_datasheet(
+                manufacturer="RoofInv", model="Small6K", pnom_ac_kw=6.0, pmax_ac_kw=6.6,
+                vmpp_min_v=200.0, vmpp_max_v=900.0, vabs_max_v=1100.0,
+                nb_mppt=2, nb_inputs=4, idc_max_a=40.0, effic_max_pct=98.5, effic_euro_pct=98.1,
+            )[0]
+            write_utf8_crlf(ws / "ComposPV" / "Inverters" / "Small_6kW.OND", ond_small_6k)
             hyd_small, _ = hydrate_house_auto_layout(
                 store, comp,
                 {
-                    **base_auto_req, "pan_name": "RL450_13A.PAN", "ond_name": "CurLim_25kW.OND",
+                    **base_auto_req, "pan_name": "RL450_13A.PAN", "ond_name": "Small_6kW.OND",
                     "auto_layout": {**base_auto_req["auto_layout"], "modules_per_string": 12, "target_dc_kw": 5.4},
                 },
             )
@@ -539,15 +545,15 @@ class RoofAutoLayoutTests(unittest.TestCase):
 
             # Sol R6 P2 #3: narrow 600V envelope [7, 13] accepts valid 5.4 kWp / 12-module string despite nominal probe
             narrow_ond = synthesize_ond_from_datasheet(
-                manufacturer="RoofInv", model="Narrow600_25K", pnom_ac_kw=25.0, pmax_ac_kw=28.0,
+                manufacturer="RoofInv", model="Narrow600_6K", pnom_ac_kw=6.0, pmax_ac_kw=6.6,
                 vmpp_min_v=200.0, vmpp_max_v=550.0, vabs_max_v=600.0,
-                nb_mppt=2, nb_inputs=4, idc_max_a=50.0, effic_max_pct=98.5, effic_euro_pct=98.1,
+                nb_mppt=2, nb_inputs=4, idc_max_a=40.0, effic_max_pct=98.5, effic_euro_pct=98.1,
             )[0]
-            write_utf8_crlf(ws / "ComposPV" / "Inverters" / "Narrow600_25kW.OND", narrow_ond)
+            write_utf8_crlf(ws / "ComposPV" / "Inverters" / "Narrow600_6kW.OND", narrow_ond)
             hyd_nar, _ = hydrate_house_auto_layout(
                 store, comp,
                 {
-                    **base_auto_req, "pan_name": "RL450_13A.PAN", "ond_name": "Narrow600_25kW.OND",
+                    **base_auto_req, "pan_name": "RL450_13A.PAN", "ond_name": "Narrow600_6kW.OND",
                     "auto_layout": {**base_auto_req["auto_layout"], "modules_per_string": 12, "target_dc_kw": 5.4},
                 },
             )

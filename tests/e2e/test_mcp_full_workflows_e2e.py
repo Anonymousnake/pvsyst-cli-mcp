@@ -1955,6 +1955,200 @@ End of PVObject pvModule
 
         asyncio.run(run())
 
+    def test_mcp_v059_losses_load_seconds_csv_storage_pr_and_roof_combiner_e2e(self):
+        from datetime import datetime, timedelta
+        from pvsyst_auto.components.single_diode import (
+            synthesize_btr_from_datasheet,
+            synthesize_ond_from_datasheet,
+            synthesize_pan_from_datasheet,
+        )
+
+        async def run():
+            self._stage_half_hour_kabul_csv("V059_Site_2021.csv", year=2021)
+            pan_dir = self.ws / "ComposPV" / "PVModules"
+            ond_dir = self.ws / "ComposPV" / "Inverters"
+            btr_dir = self.ws / "ComposPV" / "Batteries"
+            ud_dir = self.ws / "UserData"
+            for d in (pan_dir, ond_dir, btr_dir, ud_dir):
+                d.mkdir(parents=True, exist_ok=True)
+            (pan_dir / "V059_Sharp235.PAN").write_text(
+                synthesize_pan_from_datasheet(
+                    manufacturer="Sharp", model="NU-U235F2", pnom_w=235.0,
+                    isc_a=8.6, voc_v=37.0, imp_a=7.84, vmp_v=30.0,
+                    width_m=0.994, height_m=1.640,
+                )[0],
+                encoding="utf-8",
+            )
+            (ond_dir / "V059_AE260.OND").write_text(
+                synthesize_ond_from_datasheet(
+                    manufacturer="AE", model="PVP260", pnom_ac_kw=260.0, pmax_ac_kw=260.0,
+                    vmpp_min_v=295.0, vmpp_max_v=595.0, vabs_max_v=600.0,
+                    nb_mppt=1, nb_inputs=96, idc_max_a=925.0, effic_max_pct=97.5, effic_euro_pct=97.0,
+                )[0],
+                encoding="utf-8",
+            )
+            (ond_dir / "V059_Satcon75.OND").write_text(
+                synthesize_ond_from_datasheet(
+                    manufacturer="Satcon", model="PowerGatePlus75", pnom_ac_kw=75.0, pmax_ac_kw=75.0,
+                    vmpp_min_v=295.0, vmpp_max_v=595.0, vabs_max_v=600.0,
+                    nb_mppt=1, nb_inputs=1, idc_max_a=240.0, effic_max_pct=96.5, effic_euro_pct=96.0,
+                )[0],
+                encoding="utf-8",
+            )
+            (btr_dir / "V059_LFP20S.BTR").write_text(
+                synthesize_btr_from_datasheet(
+                    manufacturer="BYD", model="LFP20S", chemistry="LFP",
+                    n_cells_s=20, nominal_voltage_v=64.0, capacity_ah=200.0,
+                    max_charge_current_a=100.0, max_discharge_current_a=100.0,
+                )[0],
+                encoding="utf-8",
+            )
+            # Stage 8760-hour ISO load CSV with ':00' seconds
+            t0 = datetime(2021, 1, 1, 0, 0)
+            load_lines = ["Date;P Load", ";kW"] + [
+                f"{(t0 + timedelta(hours=i)).strftime('%Y-%m-%d %H:%M:00')};25.0" for i in range(8760)
+            ]
+            (ud_dir / "V059_LoadSec_2021.csv").write_text("\n".join(load_lines) + "\n", encoding="utf-8")
+
+            ClientSession, _StdioServerParameters, stdio_client = _mcp_client_types()
+            async with stdio_client(self._mcp_params(tool_groups="all")) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+
+                    err_w, wdone = _decode(await session.call_tool("pvsyst_prepare_weather", {
+                        "csv_name": "V059_Site_2021.csv", "year": 2021,
+                        "sit_name": "V059_Site.SIT", "met_name": "V059_Site_2021.MET",
+                        "country_code": "AF", "time_basis": "local_standard_interval_start", "dry_run": False,
+                    }))
+                    self.assertFalse(err_w, wdone)
+                    w_manifest = Path(wdone["artifacts"]["manifest"]).name
+
+                    # 1. Baseline vs extended native losses (soiling + random unavailability + DC wiring)
+                    base_spec = {
+                        "scope": "ground_sheds", "new_project": "V059LossBase.PRJ", "year": 2021,
+                        "target_dc_kw": 270.72, "tilt": 20.0, "azimuth": 0.0, "sizing_mode": "strict",
+                        "subarrays": [{"orientation_id": 1, "n_mod_serie": 12, "n_string_ch": 96, "n_inverter": 1, "n_inv_mppt": 1}],
+                        "auto_sizing": {"min_ambient_c": 0.0, "min_operating_c": 10.0, "max_operating_c": 65.0},
+                        "module": {"file_name": "V059_Sharp235.PAN"}, "inverter": {"file_name": "V059_AE260.OND"},
+                        "weather": {"mode": "existing", "sit_name": "V059_Site.SIT", "met_name": "V059_Site_2021.MET", "weather_manifest_name": w_manifest},
+                        "ground_layout": {"model_mode": "unlimited", "pitch_m": 9.7},
+                    }
+                    err_b, r_base = _decode(await session.call_tool("pvsyst_simulate_design", {"spec": base_spec, "dry_run": False}))
+                    self.assertFalse(err_b, r_base)
+                    self.assertIn(r_base["status"], ("completed", "needs_review"), r_base)
+                    self.assertEqual(r_base["loss_baseline_disclosure"]["note"], "Soiling is 0% and no system outages are scheduled.")
+                    e_base = float(r_base["metrics"]["grid_energy_kwh"])
+
+                    ext_spec = {
+                        **base_spec,
+                        "new_project": "V059LossExt.PRJ",
+                        "losses": {
+                            "soiling": [3.0, 2.5, 2.0, 1.5, 1.0, 1.0, 1.0, 1.0, 1.5, 2.0, 2.5, 3.0],
+                            "unavailability": {"mode": "random", "time_fraction_pct": 1.0, "period_count": 3, "min_duration_hours": 4, "max_duration_hours": 48, "random_seed": 19},
+                            "dc_wiring_loss_pct": 3.0,
+                        },
+                    }
+                    err_e, r_ext = _decode(await session.call_tool("pvsyst_simulate_design", {"spec": ext_spec, "dry_run": False}))
+                    self.assertFalse(err_e, r_ext)
+                    self.assertIn(r_ext["status"], ("completed", "needs_review"), r_ext)
+                    self.assertEqual(r_ext["loss_baseline_disclosure"]["soiling"]["source"], "explicit")
+                    self.assertEqual(r_ext["loss_baseline_disclosure"]["unavailability"]["random_seed"], 19)
+                    self.assertEqual(r_ext["loss_baseline_disclosure"]["dc_wiring"]["loss_pct"], 3.0)
+                    self.assertNotIn("note", r_ext["loss_baseline_disclosure"])
+                    e_ext = float(r_ext["metrics"]["grid_energy_kwh"])
+                    self.assertLess(e_ext, e_base * 0.98)
+                    self.assertGreater(e_ext, e_base * 0.90)
+
+                    # 2. Zero-second ISO load profile -> SelfConsumption storage -> native E_User check
+                    err_lp, r_lp = _decode(await session.call_tool("pvsyst_prepare_load_profile", {
+                        "csv_name": "V059_LoadSec_2021.csv", "year": 2021, "output_name": "V059_LoadNorm.csv",
+                        "utc_offset_hours": 4, "time_basis": "local_standard_interval_start", "date_format": "iso", "dry_run": False,
+                    }))
+                    self.assertFalse(err_lp, r_lp)
+                    self.assertEqual(r_lp["status"], "prepared", r_lp)
+                    load_manifest = Path(r_lp["artifacts"]["manifest"]).name
+
+                    err_st, r_st = _decode(await session.call_tool("pvsyst_create_grid_storage_system", {
+                        "project": "V059LossBase.PRJ", "source_variant": "VC0", "new_variant": "VC1",
+                        "load_manifest_name": load_manifest,
+                        "battery": {
+                            "file_name": "V059_LFP20S.BTR", "library": "workspace",
+                            "target_usable_kwh": 400.0, "target_pack_voltage_v": 640.0,
+                            "monthly_temperature_c": [25.0] * 12, "cycle_sow": 1.0, "static_sow": 1.0,
+                        },
+                        "storage": {
+                            "strategy": "self_consumption", "soc_min": 0.10, "soc_max": 0.95, "initial_soc": 0.20, "reserve_soc": 0.10,
+                            "max_charge_ac_kw": 200.0, "max_discharge_ac_kw": 200.0,
+                            "charger_max_efficiency_pct": 97.0, "charger_euro_efficiency_pct": 96.0,
+                            "battery_inverter_max_efficiency_pct": 97.0, "battery_inverter_euro_efficiency_pct": 96.0,
+                        },
+                        "dry_run": False,
+                    }))
+                    self.assertFalse(err_st, r_st)
+                    self.assertEqual(r_st["status"], "created", r_st)
+
+                    err_sfi, _ = _decode(await session.call_tool("pvsyst_build_sfi", {
+                        "filename": "v059_self.SFI", "variables": "grid_storage", "time_step": "hour",
+                    }))
+                    self.assertFalse(err_sfi)
+                    err_rs, r_rs = _decode(await session.call_tool("pvsyst_run_simulation", {
+                        "project": "V059LossBase.PRJ", "variant": "VC1",
+                        "sfi_name": "v059_self.SFI", "csv_name": "v059_self.csv",
+                        "met_name": "V059_Site_2021.MET", "site_name": "V059_Site.SIT", "allow_window_creation": False,
+                    }))
+                    self.assertFalse(err_rs, r_rs)
+                    self._assert_plain_csv_result(r_rs, "v059_self.csv")
+                    err_rd, r_rd = _decode(await session.call_tool("pvsyst_read_results", {
+                        "csv_name": "v059_self.csv", "columns": "E_User,EBatDis",
+                    }))
+                    self.assertFalse(err_rd, r_rd)
+                    self.assertAlmostEqual(r_rd["summary"]["E_User"]["sum"], 8760 * 25.0, delta=1000.0)
+
+                    # 3. Diagnose v059_self.csv WITHOUT project/variant under custom pr_min=0.92 -> medium (not high)
+                    err_dg, r_dg = _decode(await session.call_tool("pvsyst_diagnose_results", {
+                        "csv_name": "v059_self.csv", "thresholds": {"pr_min": 0.92},
+                    }))
+                    self.assertFalse(err_dg, r_dg)
+                    self.assertFalse(r_dg["variant_attribution_used"])
+                    self.assertEqual(r_dg["storage_pr_metrics"]["evidence_source"], "csv_battery_discharge")
+                    pr_f = [f for f in r_dg["findings"] if f["code"] == "PR_TOO_LOW"]
+                    self.assertEqual(len(pr_f), 1, r_dg["findings"])
+                    self.assertEqual(pr_f[0]["severity"], "medium", pr_f)
+
+                    # 4. NIST Roof 3D + Satcon 75kW (NbMPPT=1, NbInputs=1, IDCMax=240A) -> full 12 tables / 312 mods / 24 strings
+                    err_rf, r_rf = _decode(await session.call_tool("pvsyst_run_house_task", {
+                        "spec": {
+                            "new_project": "V059RoofSatcon.PRJ", "variant_name": "VC0", "year": 2021,
+                            "site_name": "V059_Site.SIT", "met_name": "V059_Site_2021.MET",
+                            "pan_name": "V059_Sharp235.PAN", "ond_name": "V059_Satcon75.OND",
+                            "shading_mode": "module_layout", "wiring_mode": "shade_aware_native", "report_pdf": False,
+                            "auto_layout": {
+                                "roof": {"length_m": 54, "width_m": 29, "eave_height_m": 5.5, "parapet_height_m": 0.5, "setback_m": 0.75},
+                                "orientation": "landscape", "tilt_deg": 10, "azimuth_deg": 0, "pitch_m": 1.25,
+                                "modules_per_string": 13, "target_dc_kw": 73.32, "max_table_columns": 52,
+                                "string_aligned_tables": True, "latitude_deg": 39.1354,
+                            },
+                            "obstacles": [
+                                {"kind": "building", "name": "Vent1", "origin_m": [13, 8, 5.5], "length_m": 1.2, "width_m": 1.1, "height_m": 1.4, "roof": {"kind": "flat"}},
+                                {"kind": "building", "name": "Vent2", "origin_m": [35, 13, 5.5], "length_m": 1.2, "width_m": 1.1, "height_m": 1.4, "roof": {"kind": "flat"}},
+                                {"kind": "building", "name": "Vent3", "origin_m": [19, 20, 5.5], "length_m": 1.2, "width_m": 1.1, "height_m": 2.0, "roof": {"kind": "flat"}},
+                            ],
+                        },
+                        "dry_run": False, "confirm": True, "verbose": True,
+                    }))
+                    self.assertFalse(err_rf, r_rf)
+                    self.assertIn(r_rf["status"], ("completed", "needs_review"), r_rf)
+                    self.assertEqual(r_rf["phase"], "completed", r_rf)
+                    self.assertTrue(r_rf["native_consumption_verified"], r_rf)
+                    self.assertEqual(r_rf["diagnostics"]["status"], "ok", r_rf)
+                    self.assertEqual(r_rf["auto_layout_summary"]["table_count"], 12)
+                    self.assertEqual(r_rf["auto_layout_summary"]["total_modules"], 312)
+                    self.assertEqual(r_rf["auto_layout_summary"]["total_strings"], 24)
+                    self.assertAlmostEqual(r_rf["auto_layout_summary"]["installed_dc_kw"], 73.32, places=2)
+                    self.assertTrue(any("External DC combiner required" in w for w in (r_rf.get("warnings") or ())))
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()
