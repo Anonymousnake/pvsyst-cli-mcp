@@ -537,7 +537,7 @@ def resolve_ground_design(store, *, spec: dict[str, Any], pan_info: dict[str, An
     pan_name = Path(pan_info["name"]).name
     ond_name = Path(ond_info["name"]).name
 
-    settings = {key: spec[key] for key in ("monthly_albedo", "bifacial", "losses", "transformers")
+    settings = {key: spec[key] for key in ("monthly_albedo", "bifacial", "losses", "transformers", "_source_binding")
                 if spec.get(key) is not None}
     if layout.get("pvc_name") is not None and (
         force_pvc

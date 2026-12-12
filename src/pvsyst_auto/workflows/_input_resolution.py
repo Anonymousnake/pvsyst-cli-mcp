@@ -6,25 +6,32 @@ import json
 from pathlib import Path
 
 from pvsyst_auto.engineering.wiring_search import solve_wiring
-from pvsyst_auto.workflows.design_facts import resolve_design_facts
+from pvsyst_auto.workflows._project_intake import bind_equipment, decision_brief, resolve_bundle
 
 
 def _issue(report, field, message):
     report['issues'].append({'field': field, 'message': str(message)})
 
 
-def resolve_project_inputs(store, spec):
+def resolve_project_inputs(store, spec, *, manifest=None):
     raw = spec.get('design_sources')
     wiring = spec.get('wiring')
     if raw is None and wiring is None:
         return spec, None
-    spec, report = resolve_design_facts(store.workspace, spec)
+    spec, report = resolve_bundle(store.workspace, spec)
+    if manifest:
+        report['manifest'] = manifest
+    if raw and not report['issues'] and not report.get('group_briefs'):
+        try:
+            bind_equipment(store.workspace, raw, spec, report)
+        except ValueError as exc:
+            _issue(report, 'design_sources', exc)
     spec.pop('wiring', None)
     if spec.get('scope') == 'stand_alone' or spec.get('zones') or spec.get('variant_policy') == 'independent':
         _issue(report, 'scope', 'Resolve design sources separately for each grid project')
     if spec.get('subarrays') and raw and 'purpose' not in spec and not wiring:
         spec['purpose'] = 'as_built'
-    if raw and not report['facts']:
+    if raw and not report['facts'] and not report.get('group_briefs'):
         _issue(report, 'design_sources', 'No labelled design values could be bound to the supplied sources')
     spec.setdefault('weather', {}).setdefault('mode', 'existing')
     if wiring is not None and not report['issues']:
@@ -32,10 +39,10 @@ def resolve_project_inputs(store, spec):
             _resolve_wiring(store, spec, wiring, report)
         except (ValueError, KeyError, OSError) as exc:
             _issue(report, 'wiring', exc)
-    if spec.get('scope', 'fixed_unshaded_grid') != 'fixed_unshaded_grid' and spec.get('expected_design_digest'):
-        _issue(report, 'expected_design_digest', 'The ground design digest does not cover source documents. Bind the extracted design separately')
-    report['binding_sha256'] = hashlib.sha256(json.dumps([raw, wiring, report['sources']], sort_keys=True,
+    report['binding_sha256'] = hashlib.sha256(json.dumps([raw, manifest, wiring, report['sources'], report.get('equipment_matches')], sort_keys=True,
         separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+    if raw:
+        decision_brief(spec, report)
     return spec, report
 
 
@@ -97,6 +104,10 @@ def bind_source_evidence(report, spec, components):
     """Cross-check explicit component files with named STC and converter ratings."""
     if not report:
         return
+    for role, kind in [('module','PAN'), ('inverter','OND')]:
+        match = report.get('equipment_matches', {}).get(role, {}).get('selected')
+        if match and match['sha256'] != components[kind].get('sha256'):
+            raise ValueError(f'{role} changed after document matching')
     facts = {f['id']: f for f in report['facts']}
     for field, kind, key in [('module.pnom_wp','PAN','PNom'), ('inverter.nominal_ac_kw','OND','PNomConv'),
                               ('inverter.mppt_count','OND','NbMPPT'), ('inverter.max_dc_voltage_v','OND','VAbsMax')]:
@@ -110,6 +121,6 @@ def bind_source_evidence(report, spec, components):
 
 def summarize_sources(report):
     return {**{k:report[k] for k in ('issues','warnings','questions','review_required','selection','topology',
-                                     'applied','binding_sha256','wiring_search','wiring_constraints','requested_target_dc_kw') if k in report},
+                                     'groups','decision_summary','manifest','equipment_matches','applied','binding_sha256','wiring_search','wiring_constraints','requested_target_dc_kw') if k in report},
             'source_count':len(report['sources']), 'fact_count':len(report['facts']),
             'conflicts': report['conflicts'][:20], 'conflict_count':len(report['conflicts'])}

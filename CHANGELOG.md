@@ -2,6 +2,12 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.66.0 — Project document intake and revision control
+
+- Inspect multiple schedules and drawings together. Bind supplementary evidence, exact component matches, existing project metadata and selected revisions to a design preflight.
+- Preserve per-group wiring, trace derived quantities to their inputs and prioritize outstanding questions. Check vision transcriptions against image hashes, ratings and counts.
+- Load bounded, literal Excel data and existing single-plane variants. See [project intake](docs/design-sources.md).
+
 ## v0.65.0 — Spatial evidence, station weather and bounded sensitivity
 
 - Check saved project albedo, tracker settings, bifacial fields and orientation wiring. Report roof zones, unused positions, missing geometry, per-cell string checks and native shading observations.

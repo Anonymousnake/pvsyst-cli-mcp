@@ -295,6 +295,8 @@ def resolve_generic_ground_design(
         for k, v in (("pan", sha256_file_bytes(pan_path)), ("ond", sha256_file_bytes(ond_path)))
         if v is not None
     }
+    if spec.get('_source_binding'):
+        file_hashes['design_sources'] = spec['_source_binding']
     resolved_layout = {
         **locked_dims,
         **({"pitch_m": pitch_m} if pitch_m is not None else {}),

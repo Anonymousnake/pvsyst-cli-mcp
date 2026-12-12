@@ -458,6 +458,8 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
         result["issues"] = issues
         return result
     scope = spec.get("scope", SCOPE)
+    if scope in UTILITY_SCOPES and input_report:
+        spec = {**spec, '_source_binding':input_report['binding_sha256']}
     fixed_wiring = scope == SCOPE and spec.get("subarrays") is not None
     is_utility, year = scope in UTILITY_SCOPES or fixed_wiring, spec["year"]
     tilt = float(spec["tilt"]) if spec.get("tilt") is not None else None

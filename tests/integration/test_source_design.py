@@ -1,5 +1,7 @@
 """Public MCP contracts for resolving evidence and locked equipment counts without a native run."""
 from pathlib import Path
+import hashlib
+import json
 import tempfile
 import unittest
 
@@ -31,6 +33,35 @@ class SourceDesignContracts(unittest.IsolatedAsyncioTestCase):
                     'spec': {'design_sources':{'sources':[{'id':'bad','path':'../evidence.csv'}]}}}))
                 self.assertTrue(err or payload['status']=='blocked')
             self.assertEqual(initial,set(root.rglob('*')))
+
+    async def test_revision_bound_bundle_and_independent_zones(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cli = root / 'PVsystCLI.exe'
+            cli.touch()
+            drawing = root / 'layout.csv'
+            drawing.write_text('group,module count,string count,equal string lengths\nA,48,4,1\nB,20,2,1\n', encoding='utf8')
+            sources = [{'id':'design','path':drawing.name,'sha256':hashlib.sha256(drawing.read_bytes()).hexdigest()}]
+            (root / 'bundle.json').write_text(json.dumps(sources), encoding='utf8')
+            bundle = {'manifest':'bundle.json','inspect_only':True}
+            async with mcp_session(root, cli) as session:
+                async def inspect():
+                    err, result = decode_reply(await session.call_tool('pvsyst_simulate_design', {'spec':{'design_sources':bundle}}))
+                    self.assertFalse(err, result)
+                    return result
+                summary = await inspect()
+                self.assertEqual(summary['status'], 'inspected')
+                self.assertEqual({b['group']:b['topology']['modules_per_string'] for b in summary['design_facts']['group_briefs']}, {'A':12,'B':10})
+                bundle.update(group='A', sources=[{'id':'late','text':'Module count: 60'}])
+                self.assertEqual((await inspect())['status'], 'blocked')
+                bundle['select_sources'] = {'module_count':'design'}
+                bound = await inspect()
+                self.assertEqual(bound['status'], 'inspected')
+                self.assertEqual(bound['design_facts']['topology']['module_count'], 48)
+                self.assertTrue(bound['design_facts']['conflicts'])
+                drawing.write_text('group,module count\nA,60\n', encoding='utf8')
+                self.assertEqual((await inspect())['status'], 'blocked')
+                self.assertFalse(list(root.rglob('*.PRJ')))
 
     async def test_invalid_experiment_cannot_start_a_project(self):
         with tempfile.TemporaryDirectory() as td:

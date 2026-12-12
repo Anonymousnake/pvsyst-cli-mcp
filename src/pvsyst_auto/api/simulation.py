@@ -266,7 +266,7 @@ def pvsyst_simulate_design(
 ) -> dict:
     """Use as the default end-to-end entry for ONE new greenfield project (fixed_unshaded_grid, ground_sheds, ground_tracker, ground_dome, or stand_alone off-grid; use pvsyst_run_house_task for 3D rooftop houses).
     Combines component lookup, zero-template synthesis, sizing, optional 3D terrain/bifacial/MV-HV transformers, weather acquisition/preparation, full-year simulation, optional 3D WebGL preview (preview_html_name), and AutoCAD DXF/SLD export with 3D cabling-loss closed-loop re-simulation (apply_cabling_feedback=true).
-    For reconstruction use purpose=as_built with explicit strings. Optional design_sources binds labelled text and files. wiring searches uniform MPPT connections with declared port limits."""
+    For reconstruction use purpose=as_built with explicit strings. Use design_sources for labelled documents, XLSX, project files and vision excerpts. inspect_only reviews a bundle without execution. wiring searches uniform MPPT connections with declared port limits."""
     from pvsyst_auto.workflows._progress_checkpoint import make_progress
     prog = make_progress(ctx)
     spec_dict = spec.model_dump(exclude_none=True)
@@ -277,7 +277,20 @@ def pvsyst_simulate_design(
             spec_dict.get("weather", {}).pop("mode", None)
         if spec.auto_sizing is not None:
             spec_dict["auto_sizing"] = spec.auto_sizing.model_dump(exclude_none=True, exclude_unset=True)
-        spec_dict, input_report = resolve_project_inputs(variant_store(), spec_dict)
+        manifest = None
+        if spec.design_sources:
+            from pvsyst_auto.api.schemas_facts import expand_manifest
+            try:
+                spec_dict['design_sources'], manifest = expand_manifest(variant_store().workspace, spec_dict['design_sources'])
+            except (OSError, ValueError) as exc:
+                return {'status':'blocked', 'stage':'design_sources', 'dry_run':dry_run,
+                        'issues':[{'field':'design_sources.manifest', 'message': 'Invalid or unreadable workspace manifest' if isinstance(exc, OSError) or hasattr(exc, 'errors') else str(exc)}]}
+        spec_dict, input_report = resolve_project_inputs(variant_store(), spec_dict, manifest=manifest)
+        if spec.design_sources and spec.design_sources.inspect_only:
+            if not dry_run:
+                raise ValueError('inspect_only requires dry_run=true')
+            return {'status':'blocked' if input_report['issues'] else 'inspected', 'stage':'design_sources',
+                    'dry_run':True, 'issues':input_report['issues'], 'warnings':input_report['warnings'], 'design_facts':input_report}
         if input_report["issues"]:
             return {"status": "blocked", "stage": "design_sources", "dry_run": dry_run,
                     "issues": input_report["issues"], "warnings": input_report["warnings"],

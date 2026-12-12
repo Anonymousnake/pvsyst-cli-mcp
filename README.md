@@ -10,6 +10,8 @@ Local **100% headless** MCP server and Python engineering adapter for driving an
 
 You need your own PVsyst installation and license on the host machine.
 
+[Inspect project bundles](docs/design-sources.md) with `design_sources.inspect_only=true`. Review grouped workbooks, drawings, existing projects, conflicts and required inputs before running PVsyst.
+
 [Model evidence and controlled comparisons](docs/model-evidence.md) covers roof and ground readback, station CSV input, project and meter scope, AC reconciliation and optional sensitivity trials. For older low-voltage revisions, reapply the cable section to a new variant if the native loss was zero.
 
 Use `pvsyst_simulate_design` with `purpose="as_built"` to reconstruct fixed arrays with locked MPPT wiring, monthly albedo, and measured or declared subarray resistance. Pass the preflight `design_digest` back as `expected_design_digest`. [Wiring example](docs/workflows-guide.md#明确接线的固定阵列).

@@ -4,9 +4,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
-import os
 import re
-import stat
 from collections import Counter, defaultdict
 from copy import deepcopy
 from dataclasses import dataclass
@@ -14,9 +12,11 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from pvsyst_auto.components.store import ComponentStore
-from pvsyst_auto.project.paths import is_reparse_point, safe_filename
+from pvsyst_auto.project.paths import safe_filename
+from pvsyst_auto.workflows._source_formats import (
+    SourceBlock as _Block, image_excerpts, project_blocks, read_attachment, spreadsheet,
+)
 
-_MAX_BYTES = 8 * 1024 * 1024
 _MAX_CHARS, _MAX_RECORDS, _MAX_FACTS = 300_000, 6_000, 1_000
 _DASHES = str.maketrans("−–—", "---")
 _NUMBER = r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
@@ -47,11 +47,12 @@ _FIELDS = {
     "weather.longitude": _Field("°", -180, 180, ("longitude", "经度")),
     "weather.altitude": _Field("m", -500, 9000, ("altitude", "elevation", "海拔")),
     "year": _Field("", 1969, 2068, ("simulation year", "weather year", "仿真年份"), True),
-    "module_count": _Field("", 1, 20_000_000, ("module count", "modules", "number of modules", "total modules", "组件数"), True),
+    "module_count": _Field("", 1, 20_000_000, ("module count", "modules", "number of modules", "total modules", "组件数", "组件数量"), True),
+    "uniform_strings": _Field("", 0, 1, ("equal string lengths", "等长组串"), True),
     "modules_per_string": _Field("", 1, 200, ("modules per string", "module series count", "每串组件数"), True),
     "string_count": _Field("", 1, 100_000, ("string count", "total strings", "number of strings", "组串数"), True),
     "inverter_count": _Field("", 1, 10000, ("inverter count", "number of inverters", "逆变器数量"), True),
-    "used_mppt_count": _Field("", 1, 256, ("used mppts", "connected mppts", "已接入mppt数"), True),
+    "used_mppt_count": _Field("", 1, 256, ("used mppts", "connected mppts", "已接入mppt数", "使用mppt数"), True),
     "strings_per_mppt": _Field("", 1, 100_000, ("strings per mppt", "每路mppt串数"), True),
     "module.pnom_wp": _Field("Wp", 1, 5000, ("module stc power", "module nominal power", "nominal maximum power", "maximum power at stc", "pmax at stc", "nominal max. power", "pnom", "组件额定功率")),
     "module.vmp_v": _Field("V", 0.1, 2000, ("vmp", "vmpp", "voltage at maximum power", "maximum power voltage", "opt. operating voltage")),
@@ -104,13 +105,6 @@ _INHERITED_MODEL_FIELDS = ("model", "manufacturer", "region")
 
 
 @dataclass(frozen=True)
-class _Block:
-    text: str
-    page: int | None = None
-    region: str | None = None
-
-
-@dataclass(frozen=True)
 class _Record:
     label: str
     value: str
@@ -139,47 +133,31 @@ class _Source:
         return where
 
 
-def _local_file(workspace: Path, name: str) -> Path:
-    root = workspace.resolve(strict=True)
-    parts = name.replace("\\", "/").split("/")
-    path = root
-    for part in parts:
-        if part != part.strip() or part in (".", ".."):
-            raise ValueError("Source paths must use clean workspace-relative segments")
-        path = path / safe_filename(part, Path(part).suffix)
-        if is_reparse_point(path):
-            raise ValueError("Source paths cannot contain links, junctions or other reparse points")
-    resolved = path.resolve(strict=True)
-    if root not in resolved.parents or not stat.S_ISREG(resolved.stat().st_mode):
-        raise ValueError("Source must be a regular file inside the workspace")
-    return resolved
-
-
 def _read_source(workspace, entry, report):
     ext = "text" if entry.get("path") is None else Path(entry.get("path")).suffix.lower().lstrip(".")
-    if entry.get("path") and ext not in {"txt", "md", "csv", "pdf", "pan", "ond"}:
-        raise ValueError("Source extension must be TXT, MD, CSV, PDF, PAN or OND")
-    path = _local_file(workspace, entry.get("path")) if entry.get("path") else None
-    if path is None:
-        raw = entry.get("text").encode("utf-8")
+    native = ext == "prj" or re.fullmatch(r"vc[a-z0-9]", ext)
+    if entry.get("path") and not native and ext not in {"txt", "md", "csv", "pdf", "pan", "ond", "xlsx", "png", "jpg", "jpeg"}:
+        raise ValueError("Source extension must be TXT, MD, CSV, PDF, PAN, OND, XLSX, PNG, JPEG, PRJ or VCx")
+    if entry.get("path"):
+        path, raw = read_attachment(workspace, entry["path"])
     else:
-        expected = path.stat()
-        with path.open("rb") as stream:
-            opened = os.fstat(stream.fileno())
-            checked = _local_file(workspace, entry["path"]).stat()
-            if (not os.path.samestat(expected, opened) or not os.path.samestat(checked, opened)
-                    or opened.st_nlink != 1 or not stat.S_ISREG(opened.st_mode)):
-                raise ValueError("Source must be one stable, regular workspace file without hard links")
-            raw = stream.read(_MAX_BYTES + 1)
-            final = os.fstat(stream.fileno())
-            if (opened.st_mtime_ns, opened.st_size) != (final.st_mtime_ns, final.st_size):
-                raise ValueError("Source contents changed during extraction")
-        if len(raw) > _MAX_BYTES:
-            raise ValueError("Source exceeds the 8 MiB file limit")
+        path, raw = None, entry.get("text").encode("utf-8")
+    if ext in ('jpg', 'jpeg', 'png') and entry.get('excerpts') and not entry.get('sha256'):
+        raise ValueError('Bind drawing excerpts to the source sha256 from the initial inspection')
+    if entry.get('sha256') and hashlib.sha256(raw).hexdigest() != entry['sha256']:
+        raise ValueError('Source SHA-256 mismatch. Recheck the revision and its transcription')
     source = _Source(entry, hashlib.sha256(raw).hexdigest(), ext)
     summary = {"id": entry["id"], "sha256": source.sha256, "bytes": len(raw), "kind": entry.get("kind"), "format": ext}
     summary.update({key: entry[key] for key in ("path", "locator", "group", "equipment") if entry.get(key) is not None})
     report["sources"].append(summary)
+    if ext in ('jpg', 'jpeg', 'png') and not entry.get('excerpts'):
+        _issue(report, 'design_sources.sources.' + entry['id'], 'Image needs a located transcription and source sha256')
+    if ext == 'xlsx':
+        return source, spreadsheet(raw, entry)
+    if ext in ('png', 'jpeg', 'jpg'):
+        return source, image_excerpts(raw, entry, report)
+    if native:
+        return source, project_blocks(raw, ext, summary)
     if ext == "pdf":
         return source, _pdf_blocks(raw, entry, report)
     if ext in {"pan", "ond"}:
@@ -221,6 +199,8 @@ def _pdf_blocks(raw, entry, report):
         if not any(char.isalnum() for char in text):
             _warn(report, field, f"PDF page {page} has no extractable text (scan or drawing); review its located transcription.")
             if not by_page[page]:
+                if entry.get('kind') == 'single_line':
+                    _issue(report, field, f'Unresolved single-line drawing on page {page}')
                 _question(report, field, f"Supply a checked transcription with page {page} and the drawing region if it contains relevant design values.")
         else:
             blocks.append(_Block(text, page))
@@ -298,6 +278,11 @@ def _table_records(rows, source, block):
                 yield _Record(label, _add_unit(value, unit), block, line, source.get("group"), source.get("equipment"), model, model)
             continue
         data = dict(zip(heads, cells))
+        if {"string", "inverter", "mppt"} <= data.keys():
+            link = f"String {data['string']} -> {data['inverter']}/MPPT {data['mppt']}"
+            if not _WIRE.fullmatch(link):
+                raise ValueError(f"Invalid connection at line {line}")
+            yield _Record("string_connection", link, block, line, data.get("group") or source.get("group"), None)
         equipment = _key(data.get("equipment") or source.get("equipment") or "") or None
         if equipment not in (None, *_EQUIPMENT):
             raise ValueError(f"Unknown equipment role in table at line {line}")
@@ -313,7 +298,7 @@ def _table_records(rows, source, block):
 
 
 def _records(block, source, ext):
-    if ext == "csv" and source.get("kind") != "weather":
+    if ext == "xlsx" or (ext == "csv" and source.get("kind") != "weather"):
         reader = csv.reader(io.StringIO(block.text, newline=""), strict=True)
         rows = [(reader.line_num, [cell.strip() for cell in row]) for row in reader if any(cell.strip() for cell in row)]
         if not rows:
@@ -456,12 +441,12 @@ def _collect(workspace, config, report):
 
 def _selection(config, spec, report, rows):
     groups = {_key(row.group): row.group for _, row in rows if row.group and _field(row)}
+    report['groups'] = sorted(groups.values(), key=_key)
     group = _key(config.get("group")) if config.get("group") else None
     if group is None and len(groups) == 1:
         group = next(iter(groups))
     if (group is None and len(groups) > 1) or (group and group not in groups):
         _issue(report, "design_sources.group", "Select one exact group supported by the documents")
-    if (group is None and len(groups) > 1) or (group and group not in groups):
         return {}, []
     scoped_docs = {source.entry["id"] for source, row in rows if row.group and _field(row)}
     array_fields = _TOPOLOGY | {"string_connection", "target_dc_kw", "dc_wire_length_m", "dc_wiring_equivalent_mohm", "losses.dc_wiring_loss_pct"}
@@ -558,26 +543,29 @@ def _conflict(report, field, facts, message, *, selected=None):
 
 def _resolve_facts(report, facts, config):
     values = {}
+    choices = dict(config.get('select_sources') or {})
+    if config.get('inverter_rating_source'):
+        if choices.setdefault('inverter.nominal_ac_kw', config['inverter_rating_source']) != config['inverter_rating_source']:
+            _issue(report, 'design_sources', 'Conflicting inverter rating selectors')
+    for field, choice in choices.items():
+        if field == 'string_connection' or not any(f['source']['source_id'] == choice and f['source']['kind'] != 'assumption'
+                and f['status'] not in {'invalid','unknown'} for f in facts.get(field, ())):
+            _issue(report, 'design_sources.select_sources', f'No eligible source {choice} for {field}')
     for field, candidates in facts.items():
         if not candidates or field == "string_connection" or any(fact["status"] == "invalid" for fact in candidates):
             continue
         candidates = [fact for fact in candidates if fact["status"] != "unknown"]
         if not candidates:
             continue
-        first = candidates[0]
+        preferred = [f for f in candidates if f['source']['source_id'] == choices.get(field) and f['source']['kind'] != 'assumption']
+        first = (preferred or candidates)[0]
         if all(_same(first["value"], fact["value"]) for fact in candidates):
             values[field] = first
             continue
-        preferred = []
-        if field == "inverter.nominal_ac_kw" and config.get("inverter_rating_source"):
-            preferred = [f for f in candidates if f["source"]["source_id"] == config.get("inverter_rating_source") and f["source"]["kind"] != "assumption"]
         locked = preferred[0] if preferred and all(_same(preferred[0]["value"], f["value"]) for f in preferred) else None
         _conflict(report, field, candidates, "Sources disagree on the selected field; review the cited evidence.", selected=locked)
         if locked:
             values[field] = locked
-    if config.get("inverter_rating_source") and not any(f["source"]["source_id"] == config.get("inverter_rating_source") and f["source"]["kind"] != "assumption" and f["status"] not in {"invalid", "unknown"}
-                                                   for f in facts["inverter.nominal_ac_kw"]):
-        _issue(report, "design_sources.inverter_rating_source", "Selected source has no valid rating for the exact inverter")
     return values
 
 
@@ -595,7 +583,7 @@ def _derive(report, values, facts, field, value, dependencies, *, unit="", statu
 def _topology(report, values, facts):
     links = {}
     for fact in facts.get("string_connection", []):
-        if fact["status"] == "invalid":
+        if fact["status"] in ("unknown", "invalid"):
             continue
         string, inverter, mppt = _WIRE.fullmatch(fact["value"]).groups()
         if _key(string) in links and links[_key(string)][0] != (_key(inverter), _key(mppt)):
@@ -613,6 +601,15 @@ def _topology(report, values, facts):
         elif "strings_per_mppt" in values:
             _conflict(report, "strings_per_mppt", [values.pop("strings_per_mppt"), *dependencies], "Declared uniform MPPT allocation conflicts with the drawing.")
         _derive(report, values, facts, "mppt_allocation", dict(sorted((f"{inv}/{port}", count) for (inv, port), count in ports.items())), dependencies)
+    if 'string_count' not in values and 'used_mppt_count' in values and 'strings_per_mppt' in values:
+        a, b = (values[k] for k in ('used_mppt_count', 'strings_per_mppt'))
+        if a['value'] * b['value'] <= 100000:
+            _derive(report, values, facts, 'string_count', a['value'] * b['value'], (a, b))
+    if 'modules_per_string' not in values and 'module_count' in values and 'string_count' in values:
+        a, b = (values[k] for k in ('module_count', 'string_count'))
+        length, left = divmod(a['value'], b['value'])
+        if not left and 1 <= length <= 200 and values.get('uniform_strings', {}).get('value') == 1:
+            _derive(report, values, facts, 'modules_per_string', length, (a, b, values['uniform_strings']))
     _multiply(report, values, facts, "module_count", "modules_per_string", "string_count")
     if all(k in values for k in ("module_count", "modules_per_string")) and "string_count" not in values and not any(fact["status"] != "unknown" for fact in facts.get("string_count", ())):
         a, b = (values[k] for k in ("module_count", "modules_per_string"))
@@ -859,7 +856,7 @@ def _apply_values(spec, config, report, values):
             _question(report, field, "Confirm the exact-model current value before electrical sizing or limit checks.")
 
 
-def resolve_design_facts(workspace: Path, spec: dict) -> tuple[dict, dict]:
+def resolve_design_facts(workspace: Path, spec: dict, *, collected=None) -> tuple[dict, dict]:
     """Consume an optional API-validated design_sources dict and return spec plus evidence.
 
     The workflow accepts the Python dump of DesignSources. Callers gate backend use on issues.
@@ -874,7 +871,11 @@ def resolve_design_facts(workspace: Path, spec: dict) -> tuple[dict, dict]:
         _issue(report, "design_sources", "Pass a validated design_sources dictionary from the API")
     else:
         try:
-            rows = _collect(Path(workspace), raw, report)
+            if collected is None:
+                rows = _collect(Path(workspace), raw, report)
+            else:
+                rows, sources = collected
+                report['sources'] = sources
             selection, rows = _selection(raw, result, report, rows)
             report["selection"] = selection
             facts = _records_to_facts(report, selection, rows)

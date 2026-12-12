@@ -1,6 +1,41 @@
 # Design evidence and electrical reconstruction
 
-`pvsyst_simulate_design` can consume `spec.design_sources`. It accepts up to 12 labelled records with unique IDs. Supply `text` or a workspace-relative `path`. Supported sources include UTF-8 text, Markdown, CSV, text PDF with the `pdf` extra, and readable PAN/OND files in their component directories. Documents are bounded to 8 MiB each, 20 pages per PDF and 300,000 characters combined. Model columns and electrical units must be unambiguous. For scanned pages provide `excerpts` with `page`, `region` and `text`. These are marked as transcriptions. The adapter does not perform OCR or infer arbitrary geometry from a drawing.
+`pvsyst_simulate_design` can consume `spec.design_sources`. It accepts up to 12 labelled records with unique IDs. Supply `text` or a workspace-relative `path`. Supported sources include UTF-8 text, Markdown, CSV, text PDF with the `pdf` extra, Excel schedules, PNG/JPEG excerpts, PVsyst PRJ and fixed-plane VCx variants, and readable PAN/OND files in their component directories. Documents are bounded to 8 MiB each, 20 pages per PDF and 300,000 characters combined. Model columns and electrical units must be unambiguous. For scanned pages provide `excerpts` with `page`, `region` and `text`. These are marked as transcriptions. The adapter does not perform OCR or infer arbitrary geometry from a drawing.
+
+## Review and supplement a project bundle
+
+Put a JSON array in `UserData/brief.json`. Paths are relative to the workspace. Each row is data and cannot change the run mode. A manifest can contain up to 12 sources and 1 MiB of JSON. Add supplementary records in `sources` with distinct IDs. The same limits apply across both lists.
+
+```json
+[
+  {"id":"inventory", "kind":"schedule", "path":"UserData/plant.xlsx", "sheet":"Arrays"},
+  {"id":"wiring", "kind":"single_line", "path":"UserData/connections.csv"},
+  {"id":"site", "path":"Projects/Existing.PRJ"}
+]
+```
+
+Call `pvsyst_simulate_design` with this request to inspect the documents without launching PVsyst or writing a project.
+
+```json
+{
+  "spec": {
+    "new_project":"Plant.PRJ", "purpose":"as_built",
+    "design_sources": {
+      "manifest":"UserData/brief.json", "inspect_only":true, "match_components":true,
+      "sources":[{"id":"supplement","text":"Simulation year: 2025"}]
+    }
+  },
+  "dry_run":true
+}
+```
+
+- Use literal table headings such as `group,module count,modules per string` or `group,string,inverter,mppt`. For equal-length strings, `equal string lengths=1` permits an exact division of the module count by the string count. A nonintegral or ambiguous allocation needs clarification. Excel reads the named sheet or up to 16 visible sheets. Formulas and external workbook links are rejected. The limit is 6,001 rows per sheet, 128 columns, 60,000 cells, 32 MiB decompressed.
+- Review `design_facts.group_briefs` for multiple groups, then provide `group` to scope the next request. A group can include facts from common documents. `project_input` is an inspection aid. Keep the original bundle in the request to preserve evidence. `inspected` indicates successful extraction. Read `questions` before design preflight.
+- For a drawing image, first inspect its path to obtain `sources[].sha256`. Have the client vision model read the image and supply that `sha256` plus `excerpts` with `page=1`, a precise `region` and labelled text. Use one line per connection, e.g. `String S1 -> INV1/MPPT 1`. For a scanned PDF use its actual page number. The adapter verifies identities, quantities and contradictions. A hash binds a transcription to the image but cannot confirm visual accuracy. An unresolved image or scanned single-line page blocks execution.
+- PRJ contributes site and weather names. A readable, single-subarray, fixed-plane VCx supplies orientation, native electrical grouping and component filenames. Supply the matching PAN/OND in the workspace. Native grouping describes the model, not a survey of the installed terminals. Keep other engineering choices explicit.
+- `match_components=true` checks readable workspace equipment against the manufacturer, complete model and declared ratings. Partial model matches provide candidates for confirmation. The workflow never silently substitutes a regional variant. File references from a variant must match the declared equipment. Unreadable candidates preclude an automatic match.
+- `decisions` maps fields to fact IDs. A means a labelled design or schedule entry, B equipment data, C a calculation, D an assumption or transcription and E a blocking conflict or invalid value. Calculations inherit weaker evidence. These labels describe the source, without certifying its accuracy. The `questions` list separates blocking conflicts, missing inputs and review items. To resolve an identified discrepancy, add `select_sources` such as `{"tilt":"survey"}`. This keeps all alternatives visible. Assumptions cannot overrule a discrepancy or violate a physical constraint.
+- Clear `inspect_only`, run a design preflight and pass its `design_digest` to `expected_design_digest` for execution. Changing a source, manifest, selection or checked equipment invalidates the previous binding. A source can include its expected lowercase SHA-256 to catch edits before planning.
 
 ## Inspect a design brief
 
@@ -20,7 +55,7 @@ This example shows a partial design with a known topology. It leaves the actual 
 }
 ```
 
-Group labels and exact model selectors isolate individual schedules. A conflict with an explicit input stops execution. For conflicting nominal inverter ratings, `inverter_rating_source` selects an explicitly supplied source and retains the discrepancy for review. For a fixed array the design digest includes the document bindings. Changing a source after planning requires a new preview. If the caller needs source locking for a ground project, review the extracted values and bind the explicit ground design separately. Use independent requests per zone.
+Group labels and exact model selectors isolate individual schedules. A conflict with an explicit input stops execution. For conflicting nominal inverter ratings, `inverter_rating_source` selects an explicitly supplied source and retains the discrepancy for review. For a fixed array the design digest includes the document bindings. Changing a source after planning requires a new preview. The ground digest includes the source binding as well. Inspect grouped schedules together and use a selected group for a single-zone project.
 
 ## Search for feasible wiring
 

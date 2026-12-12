@@ -10,6 +10,8 @@ Windows 下配合本地 PVsyst 8 使用的 **100% 纯无头化（Headless）** M
 
 运行本项目需要本机已安装 PVsyst 并配置有效许可证。
 
+使用 `design_sources.inspect_only=true` [审阅工程资料包](docs/design-sources.md)。可按分区核对 Excel、单线图摘录和既有工程，补交资料后重新预检。
+
 [空间建模、气象与受控对照](docs/model-evidence.md)提供屋面分区、跟踪与双面回读、站方气象字典、计量范围、交流核账和灵敏度试验示例。早期工程如已配置低压线缆却出现全年零线损，请在新变体中重新应用线缆截面后核对。
 
 `pvsyst_simulate_design` 支持按已建电站接线生成固定阵列、逐月反照率和子阵等效电阻。使用预检返回的指纹约束正式仿真，核对保存值。见[固定阵列示例](docs/workflows-guide.md#明确接线的固定阵列)。
