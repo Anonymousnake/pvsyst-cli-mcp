@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import hashlib
 import re
 import tempfile
 import unittest
@@ -506,6 +507,7 @@ class ExcelReportTests(unittest.TestCase):
         task = {
             "operation": "engineering_run", "status": "completed", "stage": "completed",
             "working_project": "Demo.PRJ", "working_variant": "VC0", "native_consumption_verified": True,
+            "working_files": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (prj, vc0)},
             "artifacts": {"csv": str(self.csv_pv), "pdf": str(pdf)},
             "input_handoff": {
                 "project": "Demo.PRJ", "variant": "VC0", "status": "verified", "declarations": {},

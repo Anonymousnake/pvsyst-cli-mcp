@@ -18,35 +18,8 @@ DEFAULT_CLI = Path(r"C:\Program Files\PVsyst8.1.7\PVsystCLI.exe")
 
 
 def _seed_workspace(tmp_root: Path, dataro: Path) -> Path:
-    ws = tmp_root / "PVsyst8.1_Data"
-    for sub in (
-        "ComposPV/Batteries",
-        "ComposPV/Clients",
-        "ComposPV/Gensets",
-        "ComposPV/Inverters",
-        "ComposPV/Pumps",
-        "ComposPV/PVmodules",
-        "ComposPV/Regulators",
-        "ComposPV/RegulPmp",
-        "ComposPV/Sellers",
-        "DataMeas",
-        "Meteo",
-        "Models",
-        "Other",
-        "Projects",
-        "Results",
-        "Shadings",
-        "Sites",
-        "Templates",
-        "UserBatch",
-        "UserData",
-        "UserHourly",
-        "UserHourlyParams",
-        "UserImages",
-        "UserOptimization",
-        "UserRecycleBin",
-    ):
-        (ws / sub).mkdir(parents=True, exist_ok=True)
+    from pvsyst_auto.project.paths import create_isolated_workspace
+    ws = create_isolated_workspace(tmp_root)
     shutil.copy2(dataro / "Sites" / "Geneva_MN90.SIT", ws / "Sites" / "Geneva_MN90.SIT")
     shutil.copy2(dataro / "Meteo" / "Geneva_MN90_SYN.MET", ws / "Meteo" / "Geneva_MN90_SYN.MET")
 

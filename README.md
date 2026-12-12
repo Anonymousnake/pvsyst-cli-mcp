@@ -89,6 +89,8 @@ Historical `v0.16`–`v0.44` legacy pure-Python vs native Rust speedups measured
 
 **Interpreting recommendations**　Storage `best` retains the screening result. Use `recommendation`, `verification_gate` and `executive_summary` for decisions. Check `results_complete` and `recommendation_scope` for batch sweeps. Structural checks on native outputs alone cannot prove individual parameter effects. See [decision evidence and recovery](docs/decision-evidence.md).
 
+Check an engineering delivery with `python -m pvsyst_auto.replay delivery.zip`. Use `--cli` and `--workspace` for an isolated grid replay or `--reference-csv` and `--reference-build` for a same-build comparison.
+
 ## Package layout
 
 ```text

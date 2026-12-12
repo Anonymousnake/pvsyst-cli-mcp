@@ -89,6 +89,8 @@ Windows x64 / Python 3.12 历史 `v0.16`–`v0.44` 纯 Python 基线与原生 Ru
 
 **如何读取推荐结果**　储能的 `best` 保留初筛结果。最终判断读取 `recommendation`、`verification_gate` 和 `executive_summary`。批扫需检查 `results_complete` 和 `recommendation_scope`，原生结果的结构校验不能单独证明每项参数都产生预期物理变化。详见[复核、续跑及计费说明](docs/decision-evidence.md)。
 
+使用 `python -m pvsyst_auto.replay delivery.zip` 校验工程包。指定 `--cli` 与 `--workspace` 可在独立目录复算并网修订，也可用 `--reference-csv` 和 `--reference-build` 对照同构建的另一份原生结果。
+
 ## 目录结构
 
 ```text

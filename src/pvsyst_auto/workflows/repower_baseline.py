@@ -339,6 +339,7 @@ def build_baseline_comparison(
         if any(p.exists() for p in (base_sfi, base_csv, base_pdf)):
             raise FileExistsError("Baseline comparison artifact already exists; choose a new project name")
         build_sfi(base_sfi, list(variables or VAR_GROUPS["all_common"]))
+        sfi_digest = fingerprint(base_sfi)
         base_run = cli.run_simulation(
             new_project, source_variant, sfi=base_sfi, out_csv=base_csv, report_pdf=base_pdf,
             site=workspace_file(store.workspace, "Sites", site_name, ".SIT"),
@@ -365,7 +366,8 @@ def build_baseline_comparison(
         base_source = {
             "mode": "simulated_in_isolated_project",
             "csv": str(base_csv),
-            "pdf": str(base_pdf),
+            "pdf": str(base_pdf), "pdf_sha256": fingerprint(base_pdf),
+            "sfi_name": base_sfi.name, "sfi_sha256": sfi_digest,
             "historical_input_binding_verified": baseline_inputs_verified,
         }
 

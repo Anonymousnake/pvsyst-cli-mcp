@@ -16,6 +16,7 @@ from pvsyst_auto.project.variants import VariantStore
 from pvsyst_auto.scene.dome import opposite_azimuth_deg, synthesize_ground_dome_shading
 from pvsyst_auto.scene.reader import module_layout_state, shading_state, synthesize_ground_shed_shading
 from pvsyst_auto.workflows.revision import export_engineering_delivery, run_engineering_task
+from pvsyst_auto.replay import check_archive, replay_package
 from tests._fixtures import FakeCliBase, init_workspace, write_utf8_crlf
 
 
@@ -231,7 +232,27 @@ class RepowerWorkflowTests(unittest.TestCase):
             evidence = json.loads(archive.read('replay.json'))['runs'][0]['field_evidence']
             self.assertTrue(any(r['saved'] == 'NewMod_580W.PAN' for r in evidence))
             self.assertTrue(all(r['effect'] == 'unverified' for r in evidence))
-        base_csv.write_bytes(b'changed')
+            self.assertIn('Results/MultiShed_Repow_baseline_2024.pdf', archive.namelist())
+            self.assertIn('Models/MultiShed_Repow_engineering_2024.SFI', archive.namelist())
+            with zipfile.ZipFile(self.ws / 'Results/Altered.zip', 'w') as altered:
+                for member in archive.namelist():
+                    altered.writestr(member, b'changed' if member == 'differences.md' else archive.read(member))
+        with self.assertRaisesRegex(ValueError, 'differences.md'):
+            check_archive(self.ws / 'Results/Altered.zip')
+        paired = self.ws / 'Results/Paired.zip'
+        self.assertEqual(check_archive(paired)['status'], 'intact')
+        ref = dict(reference_csv=base_csv, reference_build=res['cli_version'])
+        self.assertEqual(replay_package(paired, **ref)['status'], 'matched')
+        with self.assertRaisesRegex(ValueError, 'build'):
+            replay_package(paired, reference_csv=base_csv, reference_build='different')
+        # Offset equal and opposite interval errors. Annual totals alone would pass.
+        text = base_csv.read_text(encoding='utf-8-sig').splitlines()
+        for index, shift in ((8, 0.1), (9, -0.1)):
+            row = text[index].split(';')
+            row[2] = str(float(row[2]) + shift)
+            text[index] = ';'.join(row)
+        base_csv.write_text('\n'.join(text), encoding='utf8')
+        self.assertEqual(replay_package(paired, **ref)['status'], 'different')
         blocked = export_engineering_delivery(self.store, manifest_name=name, output_name='Changed.zip', dry_run=False)
         self.assertEqual(blocked['status'], 'blocked')
         self.assertFalse((self.ws / 'Results/Changed.zip').exists())

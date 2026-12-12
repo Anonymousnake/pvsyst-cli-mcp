@@ -282,6 +282,14 @@ def replay_manifest(bindings, sources, payloads, overrides, *, review_required):
             key = "Results/" + Path(base_source["csv"]).name
             if files.get(key) != base_metrics.get("sha256"):
                 raise ValueError(f"{key} differs from the bound baseline")
+        definition = task.get("output_definition")
+        if definition and files.get("Models/" + definition["name"]) != definition["sha256"]:
+            raise ValueError("Output definition does not match the simulation")
+        if base_source.get("sfi_sha256"):
+            for key, digest in (("Models/" + base_source["sfi_name"], base_source["sfi_sha256"]),
+                                ("Results/" + Path(base_source["pdf"]).name, base_source["pdf_sha256"])):
+                if files.get(key) != digest:
+                    raise ValueError(f"{key} differs from the bound baseline")
         for name, digest in (task.get("working_files") or {}).items():
             key = "Projects/" + name
             if key in files and files[key] != digest:
@@ -298,8 +306,13 @@ def replay_manifest(bindings, sources, payloads, overrides, *, review_required):
             "field_evidence": change_evidence(task), "baseline_deltas": comparison.get("deltas"),
             "baseline_mode": base_source.get("mode"), "baseline_csv_sha256": base_metrics.get("sha256"),
             "baseline_metrics": base_metrics or None, "revised_metrics": task.get("metrics"),
-            "baseline_variant": task.get("source_variant"),
+            "baseline_variant": task.get("source_variant"), "output_definition": definition,
+            "baseline_sfi": base_source.get("sfi_name"), "operation": task.get("operation"),
+            "csv": Path(task["artifacts"]["csv"]).name,
+            "baseline_csv": Path(base_source["csv"]).name if base_source.get("csv") else None,
+            "incremental_economics": (comparison.get("economics_comparison") or {}).get("incremental"),
+            "warnings": task.get("warnings") or [],
             "historical_input_binding_verified": base_source.get("historical_input_binding_verified"),
         })
-    return {"schema": 1, "exporter_core_version": EXPECTED_RUST_CORE_VERSION, "review_required": review_required,
+    return {"schema": 2, "exporter_core_version": EXPECTED_RUST_CORE_VERSION, "review_required": review_required,
             "source_artifacts_sha256": files, "runs": runs}

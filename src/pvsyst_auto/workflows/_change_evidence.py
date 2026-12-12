@@ -5,6 +5,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from pvsyst_auto.results import fingerprint
+from pvsyst_auto.project.paths import workspace_file
 
 
 def _read(saved, field):
@@ -19,6 +20,10 @@ def _read(saved, field):
         if len(rows) != 1:
             return None
         row = rows[0]
+        if key == 'ModuleQualityLoss':
+            vals = [row.get('values', {}).get(k) for k in ('PQualityModU', 'PQualityModI', 'PQualityModP')]
+            vals = [v for v in vals if v is not None]
+            return vals[0] if vals and all(_same(vals[0], v) for v in vals) else vals or None
         return row.get('values', {}).get(key, row.get('inverter_state', {}).get(key))
     if group == 'storage':
         return (saved.get(group) or {}).get(key)
@@ -34,10 +39,30 @@ def _same(a, b):
         return a == b
 
 
+def _expand_changes(changes, saved):
+    for row in changes:
+        field = row.get('field')
+        if field in ('tilt', 'azimuth'):
+            key = 'FieldTilt' if field == 'tilt' else 'FieldAzim'
+            for item in saved.get('orientations', []):
+                yield dict(row, field=f"orientations.{item['id']}.{key}")
+        elif field == 'losses' and isinstance(row.get('after'), dict):
+            for key, value in row['after'].items():
+                if key == 'UFactor':
+                    yield dict(row, field='main_array.UFactor', after=value)
+                elif key == 'ageing':
+                    yield dict(row, field='ageing', after=value)
+                else:
+                    for item in saved.get('subarrays', []):
+                        yield dict(row, field=f"subarrays.{item['id']}.{key}", after=value)
+        else:
+            yield row
+
+
 def change_evidence(task):
     before = (task.get('source_handoff') or {}).get('saved') or {}
     after = task['input_handoff']['saved']
-    changes = task.get('changes') or []
+    changes = list(_expand_changes(task.get('changes') or [], after))
     comparison = task.get('baseline_vs_revised') or {}
     source = comparison.get('source') or {}
     deltas = comparison.get('deltas') or {}
@@ -54,7 +79,7 @@ def change_evidence(task):
             readback = 'recorded' if not saved.get('issues') else 'unavailable'
         effect = 'unverified'
         if (paired and len(changes) == 1 and readback == 'matched' and old is not None and not _same(old, saved)
-                and _same(old, change.get('before')) and deltas.get('delta_grid_energy_kwh') is not None):
+                and (change.get('before') == 'source' or _same(old, change.get('before'))) and deltas.get('delta_grid_energy_kwh') is not None):
             effect = 'paired_delta_observed' if deltas['delta_grid_energy_kwh'] else 'no_resolved_energy_delta'
         rows.append({'field': field, 'before': change.get('before'), 'requested': change.get('after'),
                      'source_readback': old, 'saved': saved, 'readback': readback, 'effect': effect})
@@ -74,7 +99,15 @@ def baseline_files(store, run, result_path):
             or fingerprint(csv) != comp['baseline']['metrics']['sha256']
             or fingerprint(variant) != run['working_files'][variant.name]):
         raise ValueError('Baseline differs from the recorded run')
-    return [('Projects', variant), ('Results', csv)]
+    files = [('Projects', variant), ('Results', csv)]
+    if source.get('sfi_sha256'):
+        sfi = workspace_file(store.workspace, 'Models', source['sfi_name'], '.SFI')
+        pdf = result_path(store, source['pdf'], '.pdf')
+        if (sfi.stem != csv.stem or pdf.stem != csv.stem or fingerprint(sfi) != source['sfi_sha256']
+                or fingerprint(pdf) != source.get('pdf_sha256')):
+            raise ValueError('Baseline output definition or PDF changed since the run')
+        files.extend([('Models', sfi), ('Results', pdf)])
+    return files
 
 
 def difference_table(bindings, table, cell):

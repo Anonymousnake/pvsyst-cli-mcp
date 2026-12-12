@@ -312,3 +312,38 @@ def assert_no_pending_synthetic_bootstrap(workspace_or_store, project: str) -> N
             f"Project {project} still references bootstrap weather ({met_name}) for site {site_name}; "
             f"pass site_name='{site_name}' and synthetic_weather=True (or an explicit met_name) instead."
         )
+
+
+def create_isolated_workspace(tmp_root: Path) -> Path:
+    """Create the empty directory tree required by both installed PVsyst 8.1 builds."""
+    ws = tmp_root / "PVsyst8.1_Data"
+    ws.mkdir(parents=True, exist_ok=False)
+    for sub in (
+        "ComposPV/Batteries",
+        "ComposPV/Clients",
+        "ComposPV/Gensets",
+        "ComposPV/Inverters",
+        "ComposPV/Pumps",
+        "ComposPV/PVmodules",
+        "ComposPV/Regulators",
+        "ComposPV/RegulPmp",
+        "ComposPV/Sellers",
+        "DataMeas",
+        "Meteo",
+        "Models",
+        "Other",
+        "Projects",
+        "Results",
+        "Shadings",
+        "Sites",
+        "Templates",
+        "UserBatch",
+        "UserData",
+        "UserHourly",
+        "UserHourlyParams",
+        "UserImages",
+        "UserOptimization",
+        "UserRecycleBin",
+    ):
+        (ws / sub).mkdir(parents=True, exist_ok=True)
+    return ws

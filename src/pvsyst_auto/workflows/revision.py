@@ -438,6 +438,8 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
             variables = list(VAR_GROUPS["grid_storage" if storage_mode else "all_common"])
             if tracking_mode: variables.append("viGlobShd")
             build_sfi(paths["sfi"], variables)
+            record["output_definition"] = {"name": paths["sfi"].name, "sha256": fingerprint(paths["sfi"]),
+                                           "generic_reference": is_generic_ref, "variables": variables}
             run = cli.run_simulation(new_project, new_variant, sfi=paths["sfi"], out_csv=paths["csv"],
                 report_pdf=paths["pdf"], site=_asset_path(store, assets["site"]), met=_asset_path(store, assets["meteo"]),
                 time_step="hour", start_date=None if is_generic_ref else f"{year}.01.01",
@@ -725,6 +727,11 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
                 files = [("Projects", store._path(project)), ("Projects", store._path(project, variant)),
                          *(("Results", _delivery_result_path(store, run["artifacts"][kind], "." + kind)) for kind in run_output_kinds(run))]
                 files.extend(baseline_files(store, run, _delivery_result_path))
+                if definition := run.get("output_definition"):
+                    sfi = workspace_file(store.workspace, "Models", definition["name"], ".SFI")
+                    if fingerprint(sfi) != definition["sha256"]:
+                        raise ValueError("Simulation output definition changed since the run")
+                    files.append(("Models", sfi))
                 if run.get("operation") == "engineering_house":
                     files.append(("Results", _delivery_result_path(store, run["artifacts"]["manifest"], ".json")))
                     files.extend((run["input_assets"][kind]["folder"], _asset_path(store, run["input_assets"][kind])) for kind in ("scene", "sfi"))
@@ -852,19 +859,22 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
             output.parent.mkdir(parents=True, exist_ok=True)
             from pvsyst_auto.workflows._delivery_hooks import replay_manifest
             replay = replay_manifest(bindings, sources, payloads, gated_overrides, review_required=review)
+            from hashlib import sha256
+            extra = {"summary.md": summary.encode(), "inputs.md": inputs.encode(), "differences.md": differences.encode()}
+            if audit_pack:
+                extra.update(audit_pack["extra_payloads"])
+            replay["attachment_sha256"] = {name: sha256(data).hexdigest() for name, data in extra.items()}
             with zipfile.ZipFile(output, "x", compression=zipfile.ZIP_DEFLATED) as archive:
                 writing = True
-                archive.writestr("summary.md", summary)
-                archive.writestr("inputs.md", inputs)
-                archive.writestr("differences.md", differences)
+                for name, data in extra.items():
+                    archive.writestr(name, data)
                 archive.writestr("replay.json", json.dumps(replay, ensure_ascii=False, indent=2, allow_nan=False))
                 for name, path in sources.items():
                     if name in gated_overrides: archive.writestr(name, gated_overrides[name])
                     elif name in payloads: archive.writestr(name, payloads[name])
                     else: archive.write(path, name)
-                if audit_pack:
-                    for a_name, a_bytes in audit_pack["extra_payloads"].items():
-                        archive.writestr(a_name, a_bytes)
+            from pvsyst_auto.replay import check_archive
+            result["integrity"] = check_archive(output)
             if (any(_stamp(path) != before[name] for name, path in sources.items())
                     or any(path.read_bytes() != payloads[name] for name, path in sources.items() if name in payloads)):
                 raise ValueError("Delivery inputs changed while packaging; retained ZIP is not accepted for delivery")

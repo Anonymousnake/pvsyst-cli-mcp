@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta
 import json
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -193,6 +194,7 @@ class TestV041McpFlagshipWiring(unittest.TestCase):
                 "status": "completed",
                 "stage": "completed",
                 "working_project": "DemoProj.PRJ",
+                "working_files": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (prj, vc0)},
                 "working_variant": "VC0",
                 "native_consumption_verified": True,
                 "artifacts": {"csv": str(sfi), "pdf": str(pdf)},
@@ -238,7 +240,7 @@ class TestV041McpFlagshipWiring(unittest.TestCase):
                     store, manifest_name="run_manifest.json", output_name="pkg_v041.zip",
                     dry_run=False, engineering_audits=audits,
                 )
-                self.assertEqual(exp["status"], "exported")
+                self.assertEqual(exp["status"], "exported", exp.get("issues"))
             zip_p = ws / "Results" / "pkg_v041.zip"
             self.assertTrue(zip_p.is_file())
             with zipfile.ZipFile(zip_p, "r") as zf:

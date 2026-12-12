@@ -2,6 +2,12 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.61.0 — Independent engineering replay and field evidence
+
+- Bind native output definitions and both baseline and revised reports to the project. Check the complete delivery and all generated attachments before returning a ZIP.
+- Add `python -m pvsyst_auto.replay` to check package integrity, compare a separately exported same-build reference, or replay grid revisions using an installed CLI and a new temporary workspace. Compare interval values as well as annual energy, PR and losses.
+- Expand per-orientation and per-subarray readback. Document the measured two-build results for multiple module models, tree shading and thermal losses along with the limits of these fixtures.
+
 ## v0.60.0 — Verified recommendations and reliable batch recovery
 
 - Separate the storage screening winner from the comparable, re-ranked recommendation. Apply the same diagnostic gate to study summaries and reports. Require run-bound source evidence for engineering-grade conclusions.

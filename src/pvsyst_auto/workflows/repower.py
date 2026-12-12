@@ -808,6 +808,8 @@ def execute_repower_revision(
                 if "viGlobShd" not in variables:
                     variables.append("viGlobShd")
             build_sfi(paths["sfi"], variables)
+            record["output_definition"] = {"name": paths["sfi"].name, "sha256": fingerprint(paths["sfi"]),
+                                           "generic_reference": is_generic_ref, "variables": variables}
             site_path = _asset_path(store, "Sites", assets["site"]["name"], "workspace")
             met_path = _asset_path(store, "Meteo", assets["meteo"]["name"], "workspace")
             run = cli.run_simulation(
