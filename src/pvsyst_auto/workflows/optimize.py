@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-import re
 from typing import Any
 
 from pvsyst_auto.components.single_diode import (
@@ -29,7 +28,8 @@ from pvsyst_auto.engineering.sizing import suggest_sizing
 from pvsyst_auto.native.cli import VAR_GROUPS, build_sfi, summarize_results
 from pvsyst_auto.native.headless import _next_variant_id
 from pvsyst_auto.project.paths import project_name, safe_filename, variant_id, workspace_file
-from pvsyst_auto.workflows.batch import run_batch_sweep
+from pvsyst_auto.workflows._run_evidence import evaluate_run_gate
+from pvsyst_auto.workflows._bess_decision import apply_study_ranking, study_bess_gate
 from pvsyst_auto.workflows.bess_optimize import optimize_bess_sizing
 from pvsyst_auto.workflows.design import simulate_design
 from pvsyst_auto.workflows.report import generate_report
@@ -579,7 +579,7 @@ def run_feasibility_study(
         design_call = {**design_spec, "p50_p90": spec["p50_p90"]} if (spec.get("p50_p90") is not None and "p50_p90" not in design_spec) else design_spec
         if progress is not None: progress.report(1, 4, f"Running design simulation for {study_name}")
         sim_result, sim_resumed = (
-            __import__("pvsyst_auto.workflows._progress_checkpoint", fromlist=["run_or_resume_design_candidate"]).run_or_resume_design_candidate(ws, scope="feasibility_design", cache_payload={"design": design_call, "verbose": verbose}, runner=lambda: simulate_design(cli, store, spec=design_call, dry_run=False, verbose=verbose), extract_csv=lambda r: ((r.get("artifacts") or {}).get("simulate") or {}).get("csv") if isinstance(r, dict) else None, force_rerun=force_rerun)
+            __import__("pvsyst_auto.workflows._progress_checkpoint", fromlist=["run_or_resume_design_candidate"]).run_or_resume_design_candidate(ws, cli=cli, store=store, scope="feasibility_design", cache_payload={"design": design_call, "verbose": verbose}, runner=lambda: simulate_design(cli, store, spec=design_call, dry_run=False, verbose=verbose), extract_csv=lambda r: ((r.get("artifacts") or {}).get("simulate") or {}).get("csv") if isinstance(r, dict) else None, force_rerun=force_rerun)
             if not dry_run else (simulate_design(cli, store, spec=design_call, dry_run=True, verbose=verbose), False)
         )
         sim_status = sim_result.get("status", "unknown")
@@ -615,7 +615,6 @@ def run_feasibility_study(
     diag_blocked = False
     verification_gate: dict[str, Any] | None = None
     if baseline_csv_path is not None and baseline_csv_path.is_file():
-        from pvsyst_auto.engineering.verification_gate import evaluate_verification_gate
         diag_result = diagnose_simulation_csv(
             baseline_csv_path, store=store if (proj_name and var_name) else None,
             project=proj_name, variant=var_name, thresholds=spec.get("thresholds"),
@@ -624,8 +623,8 @@ def run_feasibility_study(
             diagnose_simulation_csv(baseline_csv_path, store=store if (proj_name and var_name) else None, project=proj_name, variant=var_name)
             if spec.get("thresholds") else diag_result
         )
-        verification_gate = evaluate_verification_gate(
-            strict_gate_diag,
+        verification_gate = evaluate_run_gate(
+            strict_gate_diag, store=store, csv_path=baseline_csv_path, project=proj_name, variant=var_name,
             provenance=spec.get("provenance"),
             selection_meta=spec.get("selection_meta"),
         )
@@ -674,16 +673,17 @@ def run_feasibility_study(
                 verify_config=bess_cfg.get("verify_config"), catalog_bess=bess_cfg.get("catalog_bess"),
                 dry_run=dry_run, confirm=confirm, verbose=True,
             )
-            stages.append({"stage": "bess_optimization", "status": bess_result["status"], "evaluated_count": bess_result["evaluated_count"], "best": (bess_result.get("best") or {}).get("label")})
-            if diag_result is not None and isinstance(bess_result.get("best"), dict) and float(bess_result["best"].get("bess_kwh") or 0.0) > 0:
-                from pvsyst_auto.engineering.verification_gate import evaluate_verification_gate
+            stages.append({"stage": "bess_optimization", "status": bess_result["status"], "evaluated_count": bess_result["evaluated_count"], "screening_best": (bess_result.get("best") or {}).get("label")})
+            if verify_k and not dry_run and verification_gate:
+                verification_gate = study_bess_gate(bess_result, verification_gate)
+            elif diag_result is not None and isinstance(bess_result.get("best"), dict) and float(bess_result["best"].get("bess_kwh") or 0.0) > 0:
                 cat_bess_sel = bess_result.get("catalog_bess_selection") or {}
                 exp_rte = (((cat_bess_sel.get("recommended") or {}).get("unit_specs") or {}).get("round_trip_efficiency_pct"))
                 if exp_rte is None:
                     bp_rte = (bess_cfg.get("bess_params") or {}).get("round_trip_efficiency")
                     exp_rte = float(bp_rte) * 100.0 if bp_rte is not None else None
-                verification_gate = evaluate_verification_gate(
-                    strict_gate_diag,
+                verification_gate = evaluate_run_gate(
+                    strict_gate_diag, store=store, csv_path=baseline_csv_path, project=proj_name, variant=var_name,
                     bess_metrics=bess_result["best"],
                     expected_bess_rte_pct=float(exp_rte) if exp_rte is not None else None,
                     usable_bess_kwh=float(bess_result["best"].get("bess_kwh") or 0.0),
@@ -695,9 +695,12 @@ def run_feasibility_study(
 
     econ_result: dict[str, Any] | None = None
     report_scenarios: list[dict[str, Any]] = []
+    study_rank = (bess_cfg or {}).get("rank_by") or "npv"
     if baseline_csv_name is not None:
         report_scenarios.append({"label": f"{study_name}_Baseline", "csv_name": baseline_csv_name, "project": proj_name, "variant": var_name, "installed_dc_kw": installed_dc_kw})
         for vc in ((bess_result or {}).get("stage2_verification") or {}).get("verified_comparisons") or ():
+            if not vc.get("comparable"):
+                continue
             vc_sc: dict[str, Any] = {
                 "label": vc["label"], "csv_name": vc["csv_name"],
                 "project": (bess_cfg.get("verify_config") or {}).get("project") if bess_cfg else proj_name,
@@ -711,41 +714,13 @@ def run_feasibility_study(
     ageing_batch_csv: str | None = None
     if ageing_years is not None:
         est_cli_calls += 1
-        if dry_run:
-            stages.append({"stage": "ageing_sweep", "status": "planned", "years": ageing_years})
-        elif proj_name and var_name:
-            age_proj = Path(proj_name).name
-            insp = store.inspect_parameters(age_proj, var_name)
-            age_state = insp.get("ageing") or {}
-            if age_state.get("mode") == "absent":
-                deg_pct = round(max(0.0, min(5.0, float((financial_cfg or {}).get("annual_degradation_pct", 0.4)))), 2)
-                store.update_parameters(
-                    age_proj, var_name, insp["sha256"], 1, 1,
-                    ageing_updates={"simulation_year": ageing_years[0], "annual_module_degradation_percent": deg_pct},
-                    dry_run=False,
-                )
-            elif age_state.get("enabled") is False:
-                store.update_parameters(age_proj, var_name, insp["sha256"], 1, 1, ageing_enabled=True, dry_run=False)
-            slug = re.sub(r"[^A-Za-z0-9_-]+", "_", study_name).strip("_-") or "study"
-            if not slug[0].isalnum():
-                slug = "S" + slug
-            age_sweep_base = f"{slug[:48]}_ageing"
-            age_sweep_name = age_sweep_base
-            suffix_idx = 2
-            while (ws / "UserBatch" / f"{age_sweep_name}_BatchParams.CSV").exists():
-                age_sweep_name = f"{slug[:42]}_ageing_{suffix_idx}"
-                suffix_idx += 1
-            ageing_sweep_result = run_batch_sweep(
-                cli, project=age_proj, variant=var_name, sweep_name=age_sweep_name,
-                grid={"simulation_year": ageing_years}, result_variables=["E_Grid", "PR"], sort_by="E_Grid", dry_run=False,
-            )
-            if ageing_sweep_result.get("status") not in ("completed", "needs_review"):
-                raise ValueError("Ageing batch sweep failed: " + "; ".join(str(x) for x in (ageing_sweep_result.get("issues") or [])))
-            ageing_batch_csv = Path(ageing_sweep_result["artifacts"]["batch_summary"]).name
-            stages.append({
-                "stage": "ageing_sweep", "status": ageing_sweep_result["status"], "years": ageing_years,
-                "batch_csv": ageing_batch_csv, "completed_count": ageing_sweep_result.get("completed_count"),
-            })
+        from pvsyst_auto.workflows._study_ageing import study_ageing_sweep
+        stage, ageing_sweep_result = study_ageing_sweep(
+            cli, store, project=proj_name, variant=var_name, study=study_name, years=ageing_years,
+            financial=financial_cfg or {}, dry_run=dry_run,
+        )
+        stages.append(stage)
+        ageing_batch_csv = stage.get("batch_csv")
 
     if financial_cfg is not None or tariff_cfg is not None:
         if report_scenarios:
@@ -754,8 +729,9 @@ def run_feasibility_study(
                 scenarios=[{k: v for k, v in sc.items() if k in ("label", "csv_name", "installed_dc_kw", "battery_kwh", "capex_total") and v is not None} for sc in report_scenarios],
                 ageing_batch_csv=ageing_batch_csv,
                 financial=financial_cfg, tariff=tariff_cfg, sensitivity=sensitivity_cfg,
-                p50_p90=study_p50_pass, include_cashflow_schedule=True,
+                p50_p90=study_p50_pass, include_cashflow_schedule=True, rank_by=study_rank,
             )
+            apply_study_ranking(bess_result or {}, econ_result, verification_gate, report_scenarios[0]["label"])
             stages.append({"stage": "economics", "status": "ok", "best_scenario": econ_result["best_scenario"], "has_sensitivity": sensitivity_cfg is not None and sensitivity_cfg.get("enabled", True)})
         else:
             stages.append({"stage": "economics", "status": "planned"})
@@ -791,7 +767,7 @@ def run_feasibility_study(
                 workspace=ws, store=store, title=report_cfg.get("title") or f"{study_name} Feasibility Report",
                 output_name=safe_out, scenarios=report_scenarios, ageing_batch_csv=ageing_batch_csv,
                 financial=financial_cfg, tariff=tariff_cfg, sensitivity=sensitivity_cfg,
-                p50_p90=study_p50_pass, bess_optimization=bess_result,
+                p50_p90=study_p50_pass, bess_optimization=bess_result, rank_by=study_rank,
                 language=report_cfg.get("language", "zh"), plotlyjs=report_cfg.get("plotlyjs", "cdn"),
                 thresholds=spec.get("thresholds"), overwrite=bool(report_cfg.get("overwrite", False)), dry_run=dry_run,
                 excel_output_name=excel_name, provenance=spec.get("provenance"), verification_gate=verification_gate,
@@ -801,7 +777,10 @@ def run_feasibility_study(
                 if isinstance(report_result, dict) and isinstance(report_result.get("verification_gate"), dict)
                 else verification_gate
             )
+            verification_gate = eff_rep_gate
             eff_rep_blocked = bool(eff_rep_gate and eff_rep_gate.get("suppress_headline_economics"))
+            if eff_rep_blocked and econ_result:
+                apply_study_ranking(bess_result or {}, econ_result, verification_gate, report_scenarios[0]["label"])
             if not dry_run and not eff_rep_blocked and pareto_result and pareto_result.get("pareto_front") and report_result.get("excel_report_path"):
                 from pvsyst_auto.workflows._delivery_hooks import inject_preconstruction_sheets_into_xlsx
 
@@ -826,33 +805,31 @@ def run_feasibility_study(
     exec_summary: dict[str, Any] = {"installed_dc_kw": installed_dc_kw, "estimated_cli_calls": est_cli_calls}
     sim_needs_review = bool(sim_result and sim_result.get("status") == "needs_review")
     diag_needs_review = bool(diag_result and diag_result.get("needs_review"))
-    combined_needs_review = sim_needs_review or diag_needs_review
+    gate_blocked = bool(verification_gate and verification_gate.get("suppress_headline_economics"))
+    combined_needs_review = (sim_needs_review or diag_needs_review or gate_blocked or bool((ageing_sweep_result or {}).get("warnings"))
+                             or (bess_result or {}).get("status") == "needs_review")
     if diag_result:
         exec_summary.update(weighted_pr=diag_result.get("weighted_pr"), needs_review=combined_needs_review, finding_count=diag_result.get("finding_count"))
     elif sim_needs_review:
         exec_summary["needs_review"] = True
-    eff_gate = (
-        report_result.get("verification_gate")
-        if isinstance(report_result, dict) and isinstance(report_result.get("verification_gate"), dict)
-        else verification_gate
-    )
-    gate_blocked = bool(eff_gate and eff_gate.get("suppress_headline_economics"))
     if verification_gate is not None:
         exec_summary["confidence_tier"] = verification_gate["confidence_tier"]
         exec_summary["traffic_light"] = verification_gate["traffic_light"]
         exec_summary["allow_investment_conclusion"] = verification_gate["allow_investment_conclusion"]
+    sc0 = None
     if gate_blocked:
         exec_summary["investment_conclusion_blocked"] = True
         exec_summary["diagnostic_only_notice"] = verification_gate["verdict_zh"]
     elif econ_result and econ_result.get("scenarios"):
-        sc0 = econ_result["scenarios"][0]
+        sc0 = next((sc for sc in econ_result["scenarios"] if sc["label"] == econ_result.get("best_scenario")), econ_result["scenarios"][0])
+        exec_summary["financial_scenario"] = sc0["label"]
         f0 = sc0["financials"]
         exec_summary.update({
             "currency": econ_result["currency"], "year1_energy_kwh": sc0["year1_energy_kwh"],
             "lcoe": f0["lcoe"], "npv": f0["npv"], "irr_pct": f0["irr_pct"],
             "simple_payback_years": f0["simple_payback_years"], "year1_demand_savings": f0.get("year1_demand_savings", 0.0),
         })
-    top_p50 = ((econ_result.get("scenarios") or [{}])[0].get("p50_p90") if econ_result else None) or (sim_result.get("p50_p90") if sim_result else None)
+    top_p50 = None if gate_blocked else ((sc0.get("p50_p90") if sc0 else None) or (sim_result.get("p50_p90") if sim_result else None))
     if top_p50 is not None:
         exec_summary.update({
             "p50_yield_kwh": top_p50["yields_kwh"]["P50"],
@@ -861,12 +838,16 @@ def run_feasibility_study(
         })
         if isinstance(bank := top_p50.get("financing_bankability"), dict):
             exec_summary.update({"p90_min_dscr": bank.get("p90_min_dscr"), "p90_llcr": bank.get("p90_llcr")})
-    if not gate_blocked and bess_result and bess_result.get("best"):
-        if bess_result.get("catalog_bess_selection") is not None and float(bess_result["best"].get("bess_kwh") or 0.0) <= 0.0:
-            exec_summary["recommended_bess"] = None
-            exec_summary["bess_recommendation_note"] = "PV-only baseline outperformed evaluated catalog BESS configurations on rank metric."
-        else:
-            exec_summary["recommended_bess"] = {k: bess_result["best"][k] for k in ("label", "strategy", "bess_kwh", "pcs_kw", "npv", "irr_pct")}
+    if bess_result and bess_result.get("recommendation"):
+        decision = bess_result["recommendation"]
+        exec_summary["bess_recommendation_scope"] = decision["scope"]
+        exec_summary["bess_metric_source"] = decision["metric_source"]
+        if not gate_blocked and (winner := decision.get("selected")):
+            if winner["bess_kwh"] == 0 and (bess_result.get("catalog_bess_selection") or decision["scope"] != "screening"):
+                exec_summary["recommended_bess"] = None
+                exec_summary["bess_recommendation_note"] = "PV-only baseline ranked first."
+            else:
+                exec_summary["recommended_bess"] = {k: winner[k] for k in ("label", "strategy", "bess_kwh", "pcs_kw", "npv", "irr_pct")}
     if not gate_blocked and pareto_result and pareto_result.get("champions"):
         exec_summary["pareto_champions"] = pareto_result["champions"]
     if report_result and not dry_run:
@@ -888,7 +869,7 @@ def run_feasibility_study(
                 "status": "suppressed_by_verification_gate",
                 "evaluated_count": pareto_result.get("evaluated_count", 0),
                 "pareto_front_count": pareto_result.get("pareto_front_count", 0),
-                "reason": eff_gate["verdict_zh"] if eff_gate else "Verification gate blocked headline economics",
+                "reason": verification_gate["verdict_zh"] if verification_gate else "Verification gate blocked headline economics",
             }
         else:
             out["pareto_optimization"] = pareto_result

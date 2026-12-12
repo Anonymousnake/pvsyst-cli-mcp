@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+import zipfile
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -14,7 +15,7 @@ from pvsyst_auto.project.synthesize import synthesize_project_and_variant
 from pvsyst_auto.project.variants import VariantStore
 from pvsyst_auto.scene.dome import opposite_azimuth_deg, synthesize_ground_dome_shading
 from pvsyst_auto.scene.reader import module_layout_state, shading_state, synthesize_ground_shed_shading
-from pvsyst_auto.workflows.revision import run_engineering_task
+from pvsyst_auto.workflows.revision import export_engineering_delivery, run_engineering_task
 from tests._fixtures import FakeCliBase, init_workspace, write_utf8_crlf
 
 
@@ -219,6 +220,21 @@ class RepowerWorkflowTests(unittest.TestCase):
         self.assertGreater(comp["deltas"]["delta_grid_energy_kwh"], 0)
         self.assertIn("economics_comparison", comp)
         self.assertGreater(comp["economics_comparison"]["incremental"]["incremental_npv"], -1e12)
+
+        name = Path(res['artifacts']['manifest']).name
+        delivery = export_engineering_delivery(self.store, manifest_name=name, output_name='Paired.zip', dry_run=False)
+        self.assertEqual(delivery['status'], 'exported', delivery.get('issues'))
+        base_csv = Path(comp['source']['csv'])
+        with zipfile.ZipFile(self.ws / 'Results/Paired.zip') as archive:
+            self.assertEqual(archive.read('Results/' + base_csv.name), base_csv.read_bytes())
+            self.assertIn('Projects/MultiShed_Repow.VC0', archive.namelist())
+            evidence = json.loads(archive.read('replay.json'))['runs'][0]['field_evidence']
+            self.assertTrue(any(r['saved'] == 'NewMod_580W.PAN' for r in evidence))
+            self.assertTrue(all(r['effect'] == 'unverified' for r in evidence))
+        base_csv.write_bytes(b'changed')
+        blocked = export_engineering_delivery(self.store, manifest_name=name, output_name='Changed.zip', dry_run=False)
+        self.assertEqual(blocked['status'], 'blocked')
+        self.assertFalse((self.ws / 'Results/Changed.zip').exists())
 
     def test_3d_module_layout_and_shd_area_smart_guard(self):
         shd = synthesize_ground_shed_shading(

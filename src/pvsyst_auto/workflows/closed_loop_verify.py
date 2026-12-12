@@ -310,3 +310,24 @@ def render_ab_retry_html(closed_loop: dict[str, Any] | None, *, language: str = 
         f"<td>{_fmt_opt(vb.get('annual_e_grid_kwh'), 1)}</td><td>{_fmt_opt(vb.get('trigger_loss_observed'), 2, '%')}</td></tr>"
         f"</tbody></table></section>"
     )
+
+
+def render_storage_scope(optimization, language, blocked):
+    """Distinguish screening economics from the native comparison scope in the report."""
+    if not isinstance(optimization, dict) or not optimization.get("recommendation"):
+        return ""
+    decision = optimization["recommendation"]
+    stage = optimization.get("stage2_verification") or {}
+    selected = (decision.get("selected") or {}).get("label") if not blocked else None
+    count = int(stage.get("comparable_count") or 0)
+    total = int(optimization.get("evaluated_count") or 0)
+    name = html.escape(str(selected or "—"))
+    scope = html.escape(str(decision.get("scope", "screening") if not blocked else "withheld"))
+    if language == "zh":
+        body = (f"储能方案共 {total} 项，具备可比原生结果的储能方案有 {count} 项。推荐范围为 {scope}，选中方案为 {name}。"
+                "热力图和帕累托前沿列示初筛结果。财务指标按输入成本及电价计算，用户侧需量节省须另核电表和合同。")
+    else:
+        body = (f"Screened {total} options with {count} comparable native storage runs. Scope is {scope}. Selection is {name}. "
+                "The heatmap and Pareto frontier show screening estimates. Financials use supplied costs and tariffs. "
+                "Demand savings require meter and contract checks.")
+    return f'<section class="card"><p>{body}</p></section>'

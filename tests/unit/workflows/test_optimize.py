@@ -235,6 +235,32 @@ class BatchSweepUnitTests(unittest.TestCase):
             self.assertAlmostEqual(res["best_scenario"]["delta_vs_baseline"]["delta"], 750.0)
             self.assertEqual(res["failed_scenarios"][0]["id"], "SIM_3")
             self.assertIn("plane_tilt", BATCH_PARAMETERS)
+
+    def test_full_sweep_requires_exact_submission_and_complete_metrics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            cli = _make_fake_cli(ws)
+            first, second = "SIM_1;;20;;100;0.8", "SIM_2;;30;;101;0.81"
+            cases = [[first], [first, first], [first, second.replace("SIM_2", "SIM_9")],
+                     [first, second.replace("30", "20")], [first, second[:-4]], [second, first]]
+            for i, rows in enumerate(cases):
+                with self.subTest(rows=rows):
+                    stem = f"Validate{i}"
+                    path = ws / "UserBatch" / f"{stem}_BatchResults.CSV"
+                    def simulate(*args, **kwargs):
+                        path.write_text("Ident;Create hourly;Plane;Error;E_Grid;PR\n;file;tilt;;kWh;ratio\n" + "\n".join(rows))
+                        return {"batch_summary": str(path), "batch_runs": len(rows)}
+                    cli.run_simulation.side_effect = simulate
+                    result = run_batch_sweep(cli, project="Demo.PRJ", variant="VC0", sweep_name=stem,
+                                             grid={"plane_tilt": [20, 30]}, result_variables=["E_Grid", "PR"], dry_run=False)
+                    if rows == [second, first]:
+                        self.assertEqual(result["best_scenario"]["id"], "SIM_2")
+                        self.assertTrue(result["results_complete"])
+                    else:
+                        self.assertIsNone(result["best_scenario"])
+                        self.assertFalse(result["native_consumption_verified"])
+                        self.assertNotEqual(result["status"], "completed")
+
     def test_mppt_scaling_albedo_fraction_and_background_job_polling(self):
         import time
         with tempfile.TemporaryDirectory() as tmp:
@@ -467,8 +493,11 @@ class TouPlannerAndBessOptimizeTests(unittest.TestCase):
         fake_store = MagicMock()
         with patch("pvsyst_auto.energy.system.create_grid_storage_system", return_value={"status": "created"}) as mock_create:
             verified = optimize_bess_sizing(**base_opt, cli=fake_cli, store=fake_store, verify_top_k=1, dry_run=False, confirm=True)
-        self.assertEqual(verified["status"], "verified")
-        self.assertEqual(verified["stage2_verification"]["status"], "verified")
+        # A 24-day CSV cannot verify annual financials, even after CLI success.
+        self.assertEqual(verified["status"], "needs_review")
+        self.assertEqual(verified["stage2_verification"]["status"], "needs_review")
+        self.assertIn("incomplete_energy_series", verified["stage2_verification"]["verified_comparisons"][0]["exclusion_reasons"])
+        self.assertIsNone(verified["recommendation"]["selected"])
         self.assertEqual(mock_create.call_count, 1)
         comps = verified["stage2_verification"]["verified_comparisons"]
         self.assertEqual(len(comps), 1)
@@ -481,7 +510,8 @@ class TouPlannerAndBessOptimizeTests(unittest.TestCase):
                 baseline_csv=csv_path.name, installed_dc_kw=120.0, bess_kwh_values=[100.0], pcs_kw_values=[50.0],
                 strategies=["peak_shaving"], tariff=tariff, financial=financial, pcs_capex_per_kw=600.0,
                 verify_top_k=1, verify_config=v_cfg_ps, dry_run=False, confirm=True)
-        self.assertEqual(verified_ps["status"], "verified")
+        self.assertEqual(verified_ps["status"], "needs_review")
+        self.assertIn("different_dispatch", verified_ps["stage2_verification"]["verified_comparisons"][0]["exclusion_reasons"])
         self.assertIsNone(mock_create_ps.call_args.kwargs["load_manifest_name"])
         # 120*3500 + 100*900 + 50*600 = 540,000
         self.assertEqual(verified_ps["stage2_verification"]["verified_comparisons"][0]["capex_total"], 540_000.0)
@@ -667,6 +697,59 @@ class FeasibilityStudyTests(unittest.TestCase):
         with patch.dict(os.environ, {"PVSYST_WORKSPACE": str(self.root), "PVSYST_CLI": str(self.fake_cli_exe)}):
             mcp_res = api_eng.pvsyst_run_feasibility_study(spec=FeasibilityStudyRequest.model_validate(spec2), dry_run=True)
         self.assertEqual(mcp_res["status"], "ready")
+    def test_verified_storage_choice_and_red_gate_agree_with_and_without_report(self):
+        source = synthesize_project_and_variant(None, project_comment="BessOpt", variant_comment="Base",
+            pan_name="Test.PAN", ond_name="Test.OND", n_mod_serie=24, n_string_ch=8,
+            n_inverter=2, n_inv_mppt=4, independent_mppt=True, pnom_ac_in_mppt=25.0, tilt_deg=30.0, azimuth_deg=0.0)
+        self.store.create_project("BessOpt.PRJ", source["prj_text"], {"VC0": source["vc0_text"]})
+        request = {"study_name": "Audit", "existing_csv": self.base_csv.name, "installed_dc_kw": 120.0,
+            "financial": {"project_life_years": 15, "discount_rate_pct": 6.0, "capex_per_kw": 3500.0, "battery_capex_per_kwh": 75.0},
+            "tariff": {"mode": "self_consumption_flat", "import_tariff": 0.7, "feed_in_tariff": 0.3},
+            "bess_sizing": {"bess_kwh_values": [100.0, 200.0], "pcs_kw_values": [50.0], "verify_top_k": 2,
+                "strategies": ["self_consumption"], "verify_config": {"project": "BessOpt.PRJ", "source_variant": "VC0",
+                    "battery_file_name": "LFP.BTR", "battery_unit_kwh": 100.0}}}
+
+        def create(store, *, project, source_variant, new_variant, **kwargs):
+            store.clone(project, source_variant, new_variant)
+            return {"status": "created"}
+
+        def simulate(project, variant, *, out_csv, **kwargs):
+            power = 4 if "200kWh" in out_csv.name else 2
+            lines = self.base_csv.read_text().splitlines()
+            lines[3] = f"Simulation variant;BessOpt.{variant}"
+            lines[4] += ";EBatCh;EBatDis;IL_Vmax"
+            lines[5] += ";kW;kW;kW"
+            for i in range(6, len(lines)):
+                cells = lines[i].split(";")
+                hour = (i - 6) % 24
+                discharge = power if 18 <= hour < 22 else 0
+                charge = power * 1.1 if 10 <= hour < 14 else 0
+                cells[-1] = str(float(cells[-1]) - discharge)
+                lines[i] = ";".join(cells) + f";{charge};{discharge};{10 if red and float(cells[1]) else 0}"
+            out_csv.write_text("\n".join(lines) + "\n")
+            return {"warnings": []}
+
+        with patch("pvsyst_auto.energy.system.create_grid_storage_system", side_effect=create), \
+             patch.object(self.cli, "run_simulation", side_effect=simulate):
+            for red, report in ((False, True), (True, False), (True, True)):
+                with self.subTest(red=red, report=report):
+                    spec = dict(request, report={"output_name": f"audit{red}.html"} if report else None)
+                    result = run_feasibility_study(self.cli, self.store, spec=spec, dry_run=False, confirm=True)
+                    summary = result["executive_summary"]
+                    self.assertEqual(summary["allow_investment_conclusion"], not red, result["bess_optimization"]["recommendation"])
+                    if report:
+                        self.assertEqual(result["report"]["allow_investment_conclusion"], not red)
+                        self.assertEqual(result["report"]["best_scenario"], result["economics"]["best_scenario"])
+                    if red:
+                        self.assertNotIn("recommended_bess", summary)
+                        self.assertNotIn("npv", summary)
+                        self.assertIsNone(result["economics"]["best_scenario"])
+                    else:
+                        self.assertEqual(result["bess_optimization"]["best"]["bess_kwh"], 100)
+                        self.assertEqual(summary["recommended_bess"]["bess_kwh"], 200)
+                        self.assertEqual(summary["recommended_bess"]["npv"], summary["npv"])
+                        self.assertEqual(summary["recommended_bess"]["label"], result["economics"]["best_scenario"])
+
     def test_blocked_diagnostics_and_explicit_none_config_fields(self) -> None:
         # Irregular CSV -> diagnostics blocked -> study status must be 'blocked', not 'completed'
         gap_csv = self.root / "Results" / "gap_study.csv"

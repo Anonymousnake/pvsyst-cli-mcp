@@ -66,7 +66,7 @@ def _write_clean_csv(path: Path, *, il_imax_kwh: float = 0.0) -> Path:
 
 
 class TestVerificationGate(unittest.TestCase):
-    def test_green_engineering_grade_verdict(self):
+    def test_unbound_datasheet_claims_cannot_grant_engineering_grade(self):
         gate = evaluate_verification_gate(
             _clean_diag(),
             provenance={
@@ -78,11 +78,11 @@ class TestVerificationGate(unittest.TestCase):
                 "load_source": "measured_8760",
             },
         )
-        self.assertEqual(gate["traffic_light"], "green")
-        self.assertEqual(gate["confidence_tier"], "engineering_grade")
+        self.assertEqual(gate["traffic_light"], "yellow")
+        self.assertEqual(gate["confidence_tier"], "preliminary_with_assumptions")
         self.assertTrue(gate["allow_investment_conclusion"])
         self.assertFalse(gate["suppress_headline_economics"])
-        self.assertEqual(gate["assumptions_disclosure"], [])
+        self.assertTrue(any("not bound" in x for x in gate["assumptions_disclosure"]))
 
     def test_tier3_assumptions_and_synthetic_weather_demote_to_preliminary(self):
         gate = evaluate_verification_gate(
@@ -198,7 +198,7 @@ class TestClosedLoopAndReportBlocking(unittest.TestCase):
         self.assertEqual(res["retries_executed"], 1)
         self.assertEqual(len(calls), 1)
         self.assertEqual(res["recommended_variant"], "B")
-        self.assertEqual(res["active_gate"]["confidence_tier"], "engineering_grade")
+        self.assertEqual(res["active_gate"]["confidence_tier"], "preliminary_with_assumptions")
         self.assertEqual(res["ab_comparison"]["deltas"]["delta_e_grid_kwh"], 10000.0)
 
         # If Variant B introduces a NEW red fault code (e.g. INVERTER_UNDERVOLTAGE), it MUST NOT win

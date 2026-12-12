@@ -1,0 +1,66 @@
+name: Offline package checks
+
+on:
+  workflow_call:
+    inputs:
+      release_wheels:
+        description: Test the exact wheels built in the calling release run
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    name: Offline (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.10', '3.12']
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@v8
+        if: inputs.release_wheels
+        with:
+          name: wheel-${{ matrix.os }}
+          path: dist
+      - uses: dtolnay/rust-toolchain@stable
+        if: ${{ !inputs.release_wheels }}
+      - uses: Swatinem/rust-cache@v2
+        if: ${{ !inputs.release_wheels }}
+        with:
+          workspaces: rust/pvsyst_core_rs
+      - name: Build wheel and source distribution
+        if: ${{ !inputs.release_wheels }}
+        env:
+          MATURIN_PEP517_ARGS: "--locked"
+        run: |
+          python -m pip install build
+          python -m build
+      - name: Install the wheel
+        shell: bash
+        run: python -m pip install dist/*.whl
+      - name: Verify Rust accelerator is active
+        run: python -c "from pvsyst_auto._accel import rust_accelerator_info; info = rust_accelerator_info(); print(info); assert info['enabled'], info"
+      - name: Verify release tag matches installed version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: python -c "import importlib.metadata, os; assert os.environ['GITHUB_REF_NAME'] == 'v' + importlib.metadata.version('pvsyst-cli-mcp'), 'Tag and package version differ'"
+      - name: Integration tests (zero skips)
+        run: python scripts/ci_checks.py --workers auto --report dist/ci-report.json
+      - name: Unit tests (deduplicated from CI checks)
+        env:
+          PVSYST_TEST_INSTALLED: '1'
+        run: python scripts/run_tests.py --suite unit --exclude-ci-checks --workers auto --timings 10
+      - uses: actions/upload-artifact@v7
+        if: always() && !inputs.release_wheels
+        with:
+          name: packages-${{ matrix.os }}-${{ matrix.python }}
+          path: dist/
+          if-no-files-found: error

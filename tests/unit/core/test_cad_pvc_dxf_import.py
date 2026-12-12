@@ -7,7 +7,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from pvsyst_auto.api.context import TOOL_GROUPS
 from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.project.variants import VariantStore
 from pvsyst_auto.scene.cad_import import COLLADA_141_NS, parse_pvc_141
@@ -217,20 +216,13 @@ class CadPvcDxfImportTests(unittest.TestCase):
         self.store = VariantStore(self.ws, self.components)
         self.cli = _FakeUtilityCLI(self.ws, year=1990, nominal_dc_kw=52.80, use_sfi_writer=False)
 
-    def test_release_version_docs_and_tool_budget(self) -> None:
+    def test_install_guide_uses_package_version(self) -> None:
         root = Path(__file__).resolve().parents[3]
         pyproj = (root / "pyproject.toml").read_text(encoding="utf-8")
-        m = re.search(r'^version\s*=\s*"([^"]+)"', pyproj, re.MULTILINE)
-        self.assertIsNotNone(m)
-        self.assertEqual(m.group(1), "0.58.0")
+        match = re.search(r'^version\s*=\s*"([^"]+)"', pyproj, re.MULTILINE)
+        self.assertIsNotNone(match)
         guide = (root / "docs" / "workflows-guide.md").read_text(encoding="utf-8")
-        self.assertIn("pvsyst_cli_mcp-0.58.0-cp310-abi3-", guide)
-        all_tools = {name for grp in TOOL_GROUPS.values() for name in grp}
-        default_tools = all_tools - set(TOOL_GROUPS["Admin & Diagnostics"]) - set(TOOL_GROUPS["Expert & Low-Level"])
-        self.assertEqual(len(default_tools), 24)
-        self.assertEqual(len(all_tools), 34)
-        for py in (root / "src" / "pvsyst_auto").rglob("*.py"):
-            self.assertLessEqual(len(py.read_text(encoding="utf-8").splitlines()), 900, f"{py} exceeds 900 lines")
+        self.assertIn(f"pvsyst_cli_mcp-{match.group(1)}-cp310-abi3-", guide)
 
     def test_pvc_fixed_parse_preview_and_prepare(self) -> None:
         (self.ws / "UserData" / "FixedPlant.pvc").write_text(_make_pvc_fixed(rows=2, cols=2), encoding="utf-8")

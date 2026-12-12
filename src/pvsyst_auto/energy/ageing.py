@@ -374,6 +374,11 @@ def normalize_yearly_energy_anchors(raw: Any, context: str = "yearly_energy_kwh"
     return anchors
 
 
+def batch_simulation_year(row: dict[str, Any]) -> Any:
+    params = row.get("parameters") or {}
+    return next((v for k, v in params.items() if k.strip().casefold().replace("_", " ") in _BATCH_YEAR_KEYS), None)
+
+
 def load_ageing_batch_curve(batch_path: Path, energy_unit_to_kwh: dict[str, float]) -> dict[int, float]:
     """Load Simulation for Year -> E_Grid [kWh] anchors from a PVsyst UserBatch *Results*.CSV file."""
     from pvsyst_auto.native.cli import parse_batch_results
@@ -387,11 +392,9 @@ def load_ageing_batch_curve(batch_path: Path, energy_unit_to_kwh: dict[str, floa
     for row in parsed.get("scenarios") or ():
         if row.get("error"):
             continue
-        params = row.get("parameters") or {}
-        year_key = next((k for k in params if k.strip().casefold().replace("_", " ") in _BATCH_YEAR_KEYS), None)
-        if year_key is None:
+        raw_year = batch_simulation_year(row)
+        if raw_year is None:
             raise ValueError(f"{batch_path.name} does not contain a 'Simulation for Year' parameter column")
-        raw_year = params[year_key]
         if type(raw_year) is not int or not 1 <= raw_year <= 50:
             raise ValueError(f"{batch_path.name}: invalid simulation_year value {raw_year!r}")
         if raw_year in anchors:

@@ -17,7 +17,7 @@ from pvsyst_auto.native.cli import summarize_results
 
 _LAZY_EXPORTS = {
     "diagnose_simulation_csv": "pvsyst_auto.engineering.diagnostics",
-    "evaluate_verification_gate": "pvsyst_auto.engineering.verification_gate",
+    "evaluate_run_gate": "pvsyst_auto.workflows._run_evidence",
     "compare_results": "pvsyst_auto.results",
 }
 
@@ -68,7 +68,7 @@ def pvsyst_diagnose_results(
 ) -> dict:
     """Use to audit an SFI simulation CSV for PR anomalies, inverter clipping, voltage/current limits, shading/curtailment, VC0 root causes, and optional IEC 60076-7 transformer thermal or IEC 61724-1 SCADA diagnostics."""
     target = result_path(folder, csv_name)
-    store = variant_store() if (project or variant) else None
+    store = variant_store() if (project or variant or (provenance or {}).get("run_manifest_name")) else None
     _diagnose = resolve_lazy_attr(globals(), "diagnose_simulation_csv", "pvsyst_auto.engineering.diagnostics")
     diag = _diagnose(
         target,
@@ -92,8 +92,8 @@ def pvsyst_diagnose_results(
         else:
             gate_diag = diag
     diag["verification_gate"] = resolve_lazy_attr(
-        globals(), "evaluate_verification_gate", "pvsyst_auto.engineering.verification_gate"
-    )(gate_diag, provenance=provenance)
+        globals(), "evaluate_run_gate", "pvsyst_auto.workflows._run_evidence"
+    )(gate_diag, store=store, csv_path=target, project=project, variant=variant, provenance=provenance)
     return diag
 
 

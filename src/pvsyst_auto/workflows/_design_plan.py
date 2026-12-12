@@ -147,6 +147,12 @@ def plan_design_options(
         )
 
         arch_costs = {**helpers["DEFAULT_ARCH_COSTS"], **DEFAULT_ROOF_ARCH_COSTS, **(spec.get("architecture_costs") or {})}
+        result["cost_assumptions"] = {
+            arch: {"source": "caller" if arch in (spec.get("architecture_costs") or {}) else "screening_default",
+                   "currency": spec["financial"].get("currency") or "CNY", "region": None, "basis_date": None,
+                   "confirmed_by": None, **arch_costs[arch]}
+            for arch in dict.fromkeys(preset["architecture"] for preset in presets)
+        }
         grid_ac_limit = float(spec["grid_ac_limit_kw"]) if spec.get("grid_ac_limit_kw") is not None else None
         max_budget = float(spec["max_budget"]) if spec.get("max_budget") is not None else None
         auto_cfg = dict(spec.get("auto_sizing") or {})

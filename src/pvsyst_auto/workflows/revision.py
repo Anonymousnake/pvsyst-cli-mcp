@@ -30,6 +30,7 @@ from pvsyst_auto.workflows.repower import (
     should_use_repower_pipeline,
 )
 from pvsyst_auto.workflows.repower_baseline import preflight_repower_economics
+from pvsyst_auto.workflows._change_evidence import baseline_files, change_evidence, difference_table
 from pvsyst_auto.validation import CLI_TRACKING_BUILDS
 ASSET_FOLDERS = {"Sites": (".SIT",), "Meteo": (".MET",), "ComposPV/PVmodules": (".PAN",),
                  "ComposPV/Inverters": (".OND",), "ComposPV/Batteries": (".BTR",),
@@ -390,7 +391,7 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
             record.update(status="ready", source_project=source_project, source_variant=source_variant,
                           working_project=new_project, working_variant=new_variant, year=year,
                           objective=objective, nominal_dc_power_kw=nominal_dc_power_kw, power_source=power_source,
-                          requested_changes=changes, source_handoff=source_handoff,
+                          requested_changes=changes, economic_assumptions=economics, source_handoff=source_handoff,
                           source_files=original["files"], configuration_preview=preview,
                           artifacts={kind: str(path) for kind, path in paths.items()},
                           cli_version=version, license=license_state, report_pages=report_pages)
@@ -491,7 +492,7 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
                       or record["metrics"].get("diagnostic_flags") or record.get("storage_output", {}).get("review_items")
                       or source_handoff.get("review_items")
                       or source_handoff.get("missing_items")
-                      or unverified_base)
+                      or unverified_base or record.get("baseline_vs_revised", {}).get("warnings"))
             record["status"] = "needs_review" if review else "completed"
         except (ValueError, OSError, KeyError, TypeError, PVsystError, subprocess.TimeoutExpired) as exc:
             record.update(status="failed", native_consumption_verified=False, error=cli._redact(str(exc))[-12000:])
@@ -723,6 +724,7 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
                     raise ValueError("Saved inputs differ from the run-time handoff; no mismatched delivery was created")
                 files = [("Projects", store._path(project)), ("Projects", store._path(project, variant)),
                          *(("Results", _delivery_result_path(store, run["artifacts"][kind], "." + kind)) for kind in run_output_kinds(run))]
+                files.extend(baseline_files(store, run, _delivery_result_path))
                 if run.get("operation") == "engineering_house":
                     files.append(("Results", _delivery_result_path(store, run["artifacts"]["manifest"], ".json")))
                     files.extend((run["input_assets"][kind]["folder"], _asset_path(store, run["input_assets"][kind])) for kind in ("scene", "sfi"))
@@ -800,12 +802,15 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
                         sources.pop("Results/" + prev_path.name, None)
                         before.pop("Results/" + prev_path.name, None)
                         omitted_red_artifacts.append(prev_path.name)
-            review = (any(item["task"]["status"] == "needs_review" or item["task"]["input_handoff"].get("status") == "needs_review" for item in bindings)
+            differences = difference_table(bindings, _table, _cell)
+            review = (any(row["readback"] == "mismatch" for b in bindings for row in change_evidence(b["task"]))
+                      or any(item["task"]["status"] == "needs_review" or item["task"]["input_handoff"].get("status") == "needs_review" for item in bindings)
                       or bool(comparison and (comparison["status"] == "needs_review" or comparison.get("review_items")))
                       or exporter_gate_blocked
                       or bool(audit_pack and audit_pack.get("review_required")))
             summary = _summary(task, handoff, manifest_name, comparison, review,
                                house_runs=[b["task"] for b in bindings if b["task"].get("operation") == "engineering_house"])
+            summary += "\n## 复算与复核\n\n请先查看 `differences.md`，按 `replay.json` 核对版本、输入和文件摘要。逐项确认外部依赖及人审假设，在独立工作区复算。原生输出结构通过校验，单项参数的物理效果仍须通过对照仿真确认。\n"
             if omitted_red_artifacts:
                 summary += f"\n> Verification Gate (RED): omitted ungated preview artifact(s): {', '.join(omitted_red_artifacts)}\n"
             if audit_pack and audit_pack.get("markdown_section"):
@@ -820,7 +825,7 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
             result.update(
                 status="ready", task_status=task["status"], task_stage=task["stage"],
                 task_native_consumption_verified=task.get("native_consumption_verified") is True,
-                included_files=["summary.md", "inputs.md", *sources, *audit_files], external_dependencies=external_dependencies,
+                included_files=["summary.md", "inputs.md", "differences.md", "replay.json", *sources, *audit_files], external_dependencies=external_dependencies,
                 review_required=review, comparison_status=comparison["status"] if comparison else None,
                 comparison_name=comparison_name,
                 scenarios=[{k: v for k, v in b.items() if k != "task"} | {"task_status": b["task"]["status"]} for b in bindings],
@@ -845,10 +850,14 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
                     result["_meta"] = audit_pack["_meta"]
             if dry_run: return result
             output.parent.mkdir(parents=True, exist_ok=True)
+            from pvsyst_auto.workflows._delivery_hooks import replay_manifest
+            replay = replay_manifest(bindings, sources, payloads, gated_overrides, review_required=review)
             with zipfile.ZipFile(output, "x", compression=zipfile.ZIP_DEFLATED) as archive:
                 writing = True
                 archive.writestr("summary.md", summary)
                 archive.writestr("inputs.md", inputs)
+                archive.writestr("differences.md", differences)
+                archive.writestr("replay.json", json.dumps(replay, ensure_ascii=False, indent=2, allow_nan=False))
                 for name, path in sources.items():
                     if name in gated_overrides: archive.writestr(name, gated_overrides[name])
                     elif name in payloads: archive.writestr(name, payloads[name])

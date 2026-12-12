@@ -1,9 +1,4 @@
-"""Deterministic PV & PV+BESS financial, TOU tariff, LCOE, NPV, and IRR evaluation engine.
-
-Pure Python standard library implementation. Streams hourly or sub-hourly PVsyst SFI CSVs
-(5/10/15/30/60 min) or batch summary CSVs to compute auditable year-1 energy/TOU settlements,
-25-year degraded cashflows, LCOE, NPV, IRR, simple/discounted payback, and multi-scenario rankings.
-"""
+"""Deterministic PV & PV+BESS financial, TOU tariff, LCOE, NPV, and IRR evaluation engine."""
 from __future__ import annotations
 import math
 from pathlib import Path
@@ -390,7 +385,7 @@ def _settle_multi_csv_year1(csv_paths: list[Path], weights: list[float], tariff:
                 monthly_demand.append({"month": m, "active": m in active_months,
                     "baseline_peak_kw": round(b_kw, 3), "actual_peak_kw": round(a_kw, 3), "peak_reduction_kw": round(b_kw - a_kw, 3),
                     "baseline_demand_charge": round(b_cost, 2), "actual_demand_charge": round(a_cost, 2),
-                    "demand_savings": round(b_cost - a_cost, 2)})
+                    "potential_demand_savings": round(b_cost - a_cost, 2)})
             cap_charge: float | None = None
             recommended_mode = dc_cfg["billing_mode"]
             if dc_cfg["capacity_rate_per_kva_month"] is not None and dc_cfg["contract_capacity_kva"] is not None:
@@ -401,7 +396,18 @@ def _settle_multi_csv_year1(csv_paths: list[Path], weights: list[float], tariff:
             else:
                 assert cap_charge is not None
                 year1_demand_savings = min(base_dc_total, cap_charge) - min(act_dc_total, cap_charge)
-            demand_summary = {"billing_mode": dc_cfg["billing_mode"], "recommended_billing_mode": recommended_mode,
+            # Compare chooses one tariff for each annual scenario, not a new tariff every month.
+            mode = dc_cfg["billing_mode"]
+            base_mode = ("demand" if base_dc_total <= cap_charge else "capacity") if mode == "compare" else mode
+            actual_mode = recommended_mode if mode == "compare" else mode
+            for item in monthly_demand:
+                fixed = (cap_charge or 0.0) / len(active_months) if item["active"] else 0.0
+                base_bill = fixed if base_mode == "capacity" else monthly[item["month"]]["baseline_peak_kw"] * rate if item["active"] else 0.0
+                actual_bill = fixed if actual_mode == "capacity" else monthly[item["month"]]["actual_peak_kw"] * rate if item["active"] else 0.0
+                item.update(baseline_billed_charge=round(base_bill, 2), actual_billed_charge=round(actual_bill, 2),
+                            demand_savings=round(base_bill - actual_bill, 2))
+            demand_summary = {"baseline_billing_mode": base_mode, "actual_billing_mode": actual_mode, "meter_step_minutes": eff_step_min,
+                "billing_mode": dc_cfg["billing_mode"], "recommended_billing_mode": recommended_mode,
                 "demand_rate_per_kw_month": rate,
                 "annual_baseline_peak_max_kw": round(max(r["baseline_peak_kw"] for r in monthly_demand), 3),
                 "annual_actual_peak_max_kw": round(max(r["actual_peak_kw"] for r in monthly_demand), 3),
@@ -662,11 +668,17 @@ def evaluate_economics(*, workspace: Path | None = None, scenarios: list[dict] |
     batch_summary_csv: str | None = None, ageing_batch_csv: str | None = None, financial: dict | None = None,
     tariff: dict | None = None, sensitivity: dict | None = None, monte_carlo: dict | None = None,
     p50_p90: dict | None = None, uncertainty: dict | None = None, rank_by: str = "npv",
-    include_cashflow_schedule: bool = True) -> dict:
+    include_cashflow_schedule: bool = True, meter_settlement: dict | None = None) -> dict:
     """Evaluate single or multi-scenario PV/PV+BESS financial KPIs, TOU/demand settlement, sensitivity, Monte-Carlo, and rankings."""
     if rank_by not in _VALID_RANK_KEYS: raise ValueError(f"rank_by must be one of: {', '.join(_VALID_RANK_KEYS)}")
     if type(include_cashflow_schedule) is not bool: raise ValueError("include_cashflow_schedule must be a strict boolean")
     fin_cfg, tar_cfg, sens_cfg, mc_cfg = _validate_financial(financial), _validate_tariff(tariff), _validate_sensitivity(sensitivity), validate_monte_carlo(monte_carlo)
+    if meter_settlement is not None:
+        from pvsyst_auto.engineering._meter_settlement import settle_meter
+        if any(v is not None for v in (scenarios, batch_summary_csv, ageing_batch_csv, financial, sensitivity,
+                                        monte_carlo, p50_p90, uncertainty)) or rank_by != "npv":
+            raise ValueError("meter_settlement accepts only interval data and tariff, without investment scenarios")
+        return settle_meter(workspace, meter_settlement, tar_cfg, _lookup_rate)
     top_p50_explicit = p50_p90 is not None or uncertainty is not None
     top_p50 = resolve_p50_p90_config(p50_p90, uncertainty)
     top_anchors: dict[int, float] | None = None

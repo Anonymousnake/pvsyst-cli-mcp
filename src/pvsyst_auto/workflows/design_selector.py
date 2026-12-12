@@ -568,7 +568,7 @@ def compare_design_options(
         for idx_c, c in enumerate(surviving, start=1):
             if progress is not None: progress.report(idx_c - 1, len(surviving) + 1, f"[{idx_c}/{len(surviving)}] Simulating {c['label']} ({c['architecture']})")
             sim, was_resumed = run_or_resume_design_candidate(
-                store.workspace, scope="compare_design_options", force_rerun=force_rerun,
+                store.workspace, cli=cli, store=store, scope="compare_design_options", force_rerun=force_rerun,
                 cache_payload={"label": c["label"], "kind": c.get("kind"), "spec": c.get("house_request") if c.get("kind") == "roof" else c.get("simulate_spec"), "weather": shared_weather},
                 runner=(lambda _c=c: execute_roof_candidate(cli, store, _c, shared_weather=shared_weather, allow_window_creation=spec.get("allow_window_creation")) if _c.get("kind") == "roof" else simulate_design(cli, store, spec={**_c["simulate_spec"], "weather": shared_weather}, dry_run=False, allow_window_creation=spec.get("allow_window_creation"))),
                 extract_csv=lambda r: ((r.get("artifacts") or {}).get("simulate") or {}).get("csv") if isinstance(r, dict) else None,

@@ -20,7 +20,7 @@ Windows 下配合本地 PVsyst 8 使用的 **100% 纯无头化（Headless）** M
 | 构建 3D 住宅/工商业屋顶场景（支持 `auto_layout` 女儿墙/障碍物避让与自动编串）并跑 `linear` 或 `module_layout` 阴影仿真 | `pvsyst_run_house_task` | [住宅 3D 任务](docs/workflows-guide.md#4-住宅-3d-场景端到端任务pvsyst_run_house_task) |
 | 批量参数扫描（`use_cache=true`、`surrogate_top_k`）、损失链与 IEC 60076-7/61724-1 红黄灯体检以及有界 1 轮 A/B 自动纠偏 | `pvsyst_run_batch_sweep`、`pvsyst_diagnose_results`、`pvsyst_optimize_variant` | [工具参考](docs/tool-reference.md) |
 | 规划 TOU `PowerShift` 策略、配置原生 AC 耦合储能（直接返回 `battery_bank` 组串电压与 kWh）、寻优光储配容（`spot_dp`/`spot_rolling`/`analytical_dc_coupled`/离散 `.bess.json`）及可组合项目融资/蒙特卡洛/多路收益叠加 | `pvsyst_create_grid_storage_system`、`pvsyst_plan_tou_storage_schedule`、`pvsyst_optimize_bess_sizing`、`pvsyst_evaluate_economics` | [光储与经济性](docs/workflows-guide.md#5-ac-耦合光储工程pvsyst_run_engineering_task--engineering-storage) |
-| 一站式光伏/光储可研、生成中英双语 Plotly HTML + 银行级活公式 `.xlsx` + 离线 WebGL2 MCP App 预览、多架构对比（`expert`）或存量电站改造与 ZIP 交付 | `pvsyst_run_feasibility_study`、`pvsyst_generate_report`、`pvsyst_export_engineering_delivery`、`pvsyst_project_handoff`、`pvsyst_run_engineering_task` | [工程修订与交付](docs/workflows-guide.md#6-多方案对比简报预审与工程交付打包) |
+| 一站式光伏/光储可研、生成中英双语 Plotly HTML + 可复算公式 `.xlsx` + 离线 WebGL2 MCP App 预览、多架构对比（`expert`）或存量电站改造与 ZIP 交付 | `pvsyst_run_feasibility_study`、`pvsyst_generate_report`、`pvsyst_export_engineering_delivery`、`pvsyst_project_handoff`、`pvsyst_run_engineering_task` | [工程修订与交付](docs/workflows-guide.md#6-多方案对比简报预审与工程交付打包) |
 
 服务默认仅注册 **8 个默认核心组共 24 个高频工具**（无损压缩后仅 ~42 KB / ~1.05 万 tokens，较 `v0.43` 降幅 `-89.3%`，深层结构可通过 `pvsyst://schemas/index` 与 `pvsyst://schemas/{schema_name}` 按需读取，运行时保持 100% Pydantic 强校验）。设 `PVSYST_TOOL_GROUPS=core` 加载 12 个超精简入口（~23 KB），设 `PVSYST_TOOL_GROUPS=all` 加载全部 **34 个工具**（~60 KB），或按需显式指定组名列表（如 `setup,projects,components,weather,storage,simulation,results,engineering,expert`）。详见[工具参考](docs/tool-reference.md)。
 
@@ -86,6 +86,8 @@ Windows x64 / Python 3.12 历史 `v0.16`–`v0.44` 纯 Python 基线与原生 Ru
 | `needs_review` | 流程完成但含需人工复核项（如自动选型假设、气象偏移或物理诊断提示） |
 | `blocked` / `failed` | 前置检查或 CLI 失败；查看 `issues` 后换新工程名重试 |
 | `confidence_tier` | 仿真后**结论可信度闸门**（`engineering_grade` / `preliminary_with_assumptions` / `blocked_diagnostic_only`） |
+
+**如何读取推荐结果**　储能的 `best` 保留初筛结果。最终判断读取 `recommendation`、`verification_gate` 和 `executive_summary`。批扫需检查 `results_complete` 和 `recommendation_scope`，原生结果的结构校验不能单独证明每项参数都产生预期物理变化。详见[复核、续跑及计费说明](docs/decision-evidence.md)。
 
 ## 目录结构
 

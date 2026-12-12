@@ -56,7 +56,7 @@ def compute_scenario_fingerprint(
     """Compute a deterministic SHA-256 fingerprint for one parametric PVsystCLI scenario."""
     norm_vc = b"\n".join(line.rstrip(b"\r") for line in variant_bytes.splitlines())
     payload = {
-        "schema": 1,
+        "schema": 2,
         "cli_version": str(cli_version or ""),
         "vc_sha256": hashlib.sha256(norm_vc).hexdigest(),
         "params": {str(k): scenario_params[k] for k in sorted(scenario_params)},
@@ -291,7 +291,8 @@ def try_serve_cached_sweep(
     parsed_scenarios: list[dict[str, Any]] = []
     for sc, fp in zip(expanded, fps):
         hit = load_cached_scenario(Path(cli.workspace), fp)
-        if hit is None:
+        if (hit is None or not isinstance(hit.get("metrics"), dict)
+                or any(type(hit["metrics"].get(k)) not in (int, float) or not math.isfinite(hit["metrics"][k]) for k in res_vars)):
             return None, fps
         sid = str(sc.get("id") or sc.get("sim_id"))
         parsed_scenarios.append({"id": sid, "values": dict(hit["metrics"]), "hourly_file": "", "error": ""})
@@ -305,6 +306,8 @@ def try_serve_cached_sweep(
     res.update(
         status=c_status,
         stage="completed",
+        results_complete=c_status == "completed",
+        recommendation_scope="full" if c_status == "completed" else "none",
         cache_used=True,
         cache_hits=len(parsed_scenarios),
         cache_misses=0,
@@ -327,7 +330,7 @@ def persist_sweep_cache(
     expanded: list[dict[str, Any]],
 ) -> int:
     """Persist completed scenario KPI records atomically into PVSYST_STATE_DIR/sweep_cache."""
-    if final_result.get("status") != "completed":
+    if final_result.get("status") != "completed" or final_result.get("warnings"):
         return 0
     by_id = {str(r.get("id") or r.get("sim_id")): r for r in (final_result.get("ranked_scenarios") or [])}
     stored = 0
@@ -424,6 +427,8 @@ def run_surrogate_batch_sweep(
         stage="completed",
         native_consumption_verified=not bool(failed_top),
         issues=issues_out,
+        recommendation_scope="verified_subset" if verified_parsed else "none",
+        results_complete=not bool(failed_top),
         surrogate_screening={
             "enabled": True,
             "total_candidates": n_total,

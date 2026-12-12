@@ -118,7 +118,7 @@ def pvsyst_optimize_bess_sizing(
     ctx: Context | None = None,
 ) -> dict:
     """Use to optimize hybrid PV+BESS battery energy (kWh), PCS power (kW), and dispatch strategy economics (use pvsyst_run_batch_sweep for general PV physical sweeps).
-    Stage 1 runs a Rust-accelerated grid sweep with Pareto frontier and heatmap; optional Stage 2 (verify_top_k 1..5 with dry_run=false and confirm=true) runs PVsystCLI to reconcile exact KPIs. Pass verbose=true to include full candidate grids and hourly spot_dispatch_telemetry arrays for standalone pvsyst_generate_report embedding."""
+    Stage 1 runs a Rust-accelerated grid sweep with Pareto frontier and heatmap; optional Stage 2 (verify_top_k 1..5 with dry_run=false and confirm=true) checks native results. Use recommendation.selected and scope for decisions. best is screening only. Pass verbose=true to include full candidate grids and hourly spot_dispatch_telemetry arrays for standalone pvsyst_generate_report embedding."""
     from pvsyst_auto.workflows._progress_checkpoint import make_progress
     prog = make_progress(ctx)
     prog.report(0, 2, f"Running BESS sizing sweep on {baseline_csv} (verify_top_k={verify_top_k})")

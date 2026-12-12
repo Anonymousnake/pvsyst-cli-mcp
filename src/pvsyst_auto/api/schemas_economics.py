@@ -75,6 +75,17 @@ class EconomicsDemandChargeConfig(_StrictModel):
     contract_capacity_kva: StrictNum | None = None
     power_factor: StrictNum = 0.95
     months: list[StrictInt] | None = None
+class MeterSettlement(_StrictModel):
+    """Aligned interval-start import powers and optional bills in Results/."""
+    meter_csv: StrictStr
+    meter_id: StrictStr
+    tariff_version: StrictStr
+    step_minutes: Literal[5, 10, 15, 30, 60] = 15
+    demand_window_minutes: Literal[15, 30, 60] = 15
+    cycle_start_day: Annotated[StrictInt, Field(ge=1, le=28)] = 1
+    bills_csv: StrictStr | None = None
+
+
 class EconomicsSensitivityConfig(_StrictModel):
     enabled: StrictBool = True
     factors: list[Literal["tariff", "capex", "yield", "degradation"]] | None = None

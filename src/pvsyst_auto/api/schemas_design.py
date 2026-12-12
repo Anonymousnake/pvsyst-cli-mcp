@@ -90,6 +90,9 @@ class DesignArchitectureCost(_StrictModel):
     opex_per_kw_year: Annotated[StrictNum, Field(ge=0.0)] = 0.0
     opex_pct_capex: Annotated[StrictNum, Field(ge=0.0, le=50.0)] = 0.0
     fixed_capex: Annotated[StrictNum, Field(ge=0.0)] = 0.0
+    region: StrictStr | None = None
+    basis_date: StrictStr | None = None
+    confirmed_by: StrictStr | None = None
 
 
 class DesignCandidateOverride(_StrictModel):

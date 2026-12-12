@@ -339,7 +339,7 @@ def build_baseline_comparison(
         if any(p.exists() for p in (base_sfi, base_csv, base_pdf)):
             raise FileExistsError("Baseline comparison artifact already exists; choose a new project name")
         build_sfi(base_sfi, list(variables or VAR_GROUPS["all_common"]))
-        cli.run_simulation(
+        base_run = cli.run_simulation(
             new_project, source_variant, sfi=base_sfi, out_csv=base_csv, report_pdf=base_pdf,
             site=workspace_file(store.workspace, "Sites", site_name, ".SIT"),
             met=workspace_file(store.workspace, "Meteo", meteo_name, ".MET"),
@@ -355,9 +355,11 @@ def build_baseline_comparison(
             mismatch_message="Baseline simulation output context mismatch",
         )
         verify_pdf_header(base_pdf)
+        comp_warnings.extend((base_run or {}).get("warnings") or [])
         base_metrics = annual_summary(base_csv, expected_year, baseline_dc_kw)
         if generic_reference and expected_year != year:
             base_metrics["requested_year"] = year
+        comp_warnings.extend(base_metrics.get("diagnostic_flags") or [])
         if not baseline_inputs_verified:
             comp_warnings.append("Baseline variant references uninspected native database PAN/OND component(s); input binding is unverified.")
         base_source = {
@@ -398,6 +400,9 @@ def build_baseline_comparison(
         },
     }
 
+    for key in ("mv_transformer_loss_kwh", "hv_transformer_loss_kwh"):
+        if key in base_metrics and key in revised_metrics:
+            comp["deltas"]["delta_" + key] = round(revised_metrics[key] - base_metrics[key], 3)
     if economics is not None:
         fin = dict(economics["financial"])
         if fin.get("capex_per_kw_dc") is None and economics.get("capex_per_kw_dc") is not None:

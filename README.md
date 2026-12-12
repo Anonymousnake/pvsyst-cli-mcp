@@ -20,7 +20,7 @@ You need your own PVsyst installation and license on the host machine.
 | Build a 3D house/C&I rooftop scene (`auto_layout` with parapets/obstacles & auto-stringing) and run annual `linear` or `module_layout` shading | `pvsyst_run_house_task` | [House task](docs/workflows-guide.md#4-住宅-3d-场景端到端任务pvsyst_run_house_task) |
 | Run parametric sweeps (`use_cache=true`, `surrogate_top_k`), diagnose loss chains + IEC 60076-7/61724-1 with red/yellow Verification Gates, and run bounded Diagnose → Patch → Re-simulate remediation | `pvsyst_run_batch_sweep`, `pvsyst_diagnose_results`, `pvsyst_optimize_variant` | [Tool reference](docs/tool-reference.md) |
 | Plan TOU `PowerShift` schedules, configure native AC-coupled storage (with explicit `battery_bank` pack voltage/kWh), optimize hybrid PV+BESS (`spot_dp`, `spot_rolling`, `analytical_dc_coupled`, discrete `.bess.json`), and evaluate composable project finance + Monte-Carlo + revenue stacking | `pvsyst_create_grid_storage_system`, `pvsyst_plan_tou_storage_schedule`, `pvsyst_optimize_bess_sizing`, `pvsyst_evaluate_economics` | [Storage & economics](docs/workflows-guide.md#5-ac-耦合光储工程pvsyst_run_engineering_task--engineering-storage) |
-| Run one-shot PV/PV+BESS feasibility studies, generate interactive Plotly HTML + live-formula bankable `.xlsx` + offline WebGL2 MCP App preview, compare architectures (`expert`), or run brownfield revisions & ZIP delivery | `pvsyst_run_feasibility_study`, `pvsyst_generate_report`, `pvsyst_export_engineering_delivery`, `pvsyst_project_handoff`, `pvsyst_run_engineering_task` | [Engineering delivery](docs/workflows-guide.md#6-多方案对比简报预审与工程交付打包) |
+| Run one-shot PV/PV+BESS feasibility studies, generate interactive Plotly HTML + live-formula `.xlsx` + offline WebGL2 MCP App preview, compare architectures (`expert`), or run brownfield revisions & ZIP delivery | `pvsyst_run_feasibility_study`, `pvsyst_generate_report`, `pvsyst_export_engineering_delivery`, `pvsyst_project_handoff`, `pvsyst_run_engineering_task` | [Engineering delivery](docs/workflows-guide.md#6-多方案对比简报预审与工程交付打包) |
 
 By default the server registers **24 core tools across 8 default groups** (~42 KB compact wire JSON Schema, `-89.3%` vs `v0.43`, backed by on-demand `pvsyst://schemas/index` & `pvsyst://schemas/{schema_name}` resources with 100% strict runtime Pydantic validation). Set `PVSYST_TOOL_GROUPS=core` for the ultra-lean 12-tool preset (~23 KB), `PVSYST_TOOL_GROUPS=all` for all **34 tools** (~60 KB), or an explicit comma-separated group list (`setup,projects,components,weather,storage,simulation,results,engineering,expert`). See [Tool reference](docs/tool-reference.md).
 
@@ -86,6 +86,8 @@ Historical `v0.16`–`v0.44` legacy pure-Python vs native Rust speedups measured
 | `needs_review` | Finished with caveats to check (e.g., sizing assumptions, weather shifts, or diagnostic warnings) |
 | `blocked` / `failed` | Preconditions or CLI failed; inspect `issues` and retry under a new output name |
 | `confidence_tier` | Post-simulation **Conclusion Confidence Gate** (`engineering_grade` / `preliminary_with_assumptions` / `blocked_diagnostic_only`) |
+
+**Interpreting recommendations**　Storage `best` retains the screening result. Use `recommendation`, `verification_gate` and `executive_summary` for decisions. Check `results_complete` and `recommendation_scope` for batch sweeps. Structural checks on native outputs alone cannot prove individual parameter effects. See [decision evidence and recovery](docs/decision-evidence.md).
 
 ## Package layout
 

@@ -178,9 +178,18 @@ def run_smoke(*, cli_path: Path, dataro_path: Path, dry_run_only: bool = False) 
             has_fatal_warn = any(fatal_warning_re.search(w) for w in warnings)
             if name == "optimize_bess_sizing.two_cycle":
                 acct_ok = bool((res.get("best") or {}).get("accounting_breakdown"))
-                st2_ok = True if dry_run_only else ((res.get("stage2_verification") or {}).get("status") == "verified")
-                verified = acct_ok and st2_ok
-                passed = (status in ("completed", "ready", "verified") if dry_run_only else status == "verified") and verified and not has_fatal_warn
+                stage = res.get("stage2_verification") or {}
+                rows = stage.get("verified_comparisons") or []
+                decision = res.get("recommendation") or {}
+                # Native PV charging cannot verify the grid-charged two-cycle strategy.
+                verified = (len(rows) == 1 and (ws / "Results" / rows[0]["csv_name"]).is_file()
+                            and rows[0]["pvsyst_exact"]["year1_energy_kwh"] > 0
+                            and rows[0]["annual_schedule_equivalence_verified"] is False
+                            and "different_dispatch" in rows[0]["exclusion_reasons"])
+                passed = acct_ok and not has_fatal_warn and (
+                    status in ("completed", "ready") if dry_run_only else
+                    verified and stage.get("status") == status == "needs_review"
+                    and decision.get("scope") == "withheld" and decision.get("selected") is None)
                 cases.append(
                     {
                         "name": name, "status": status, "passed": passed, "native_verified": verified,

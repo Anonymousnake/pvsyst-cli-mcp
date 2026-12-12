@@ -7,7 +7,7 @@ a CAPEX-vs-NPV Pareto frontier, and a 2D heatmap ready for ``pvsyst_generate_rep
 
 Stage 2 (optional, ``verify_top_k`` in 1..5 with ``dry_run=False`` and ``confirm=True``) clones the
 baseline variant for the top-K candidates, installs real AC-coupled storage hardware and schedules via
-``create_grid_storage_system``, executes ``PVsystCLI``, and reconciles fast-screen vs PVsyst-exact KPIs.
+``create_grid_storage_system``, executes ``PVsystCLI``, and compares native energy results with modeled financials.
 """
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ from pvsyst_auto.native.cli import build_sfi
 from pvsyst_auto.project.paths import variant_id
 from pvsyst_auto.results import RegularResultCsv
 from pvsyst_auto.validation import finite_number as _finite
+from pvsyst_auto.workflows._bess_decision import audit_comparison, rank_candidates, reconcile_bess
 from pvsyst_auto.workflows._bess_dc import simulate_dc_coupled_dispatch
 from pvsyst_auto.workflows._bess_kernels import (
     load_baseline_series as _load_baseline_series_impl,
@@ -93,6 +94,7 @@ def _run_stage2_verify(
     pcs_capex_per_kw: float,
     bess_params: dict[str, Any],
     tou_plan: dict[str, Any] | None,
+    baseline, series, tar_cfg,
     schedule_varies_by_month: bool = False,
 ) -> list[dict[str, Any]]:
     """Clone baseline variant for top-K candidates, install real AC storage, simulate via PVsystCLI, and reconcile."""
@@ -245,6 +247,7 @@ def _run_stage2_verify(
                 "irr_pct": ef["irr_pct"],
                 "lcoe": ef["lcoe"],
                 "simple_payback_years": ef["simple_payback_years"],
+                "discounted_payback_years": ef.get("discounted_payback_years"),
                 "year1_gross_benefit": ef["year1_gross_benefit"],
                 "year1_energy_kwh": sc_exact["year1_energy_kwh"],
             },
@@ -289,6 +292,9 @@ def _run_stage2_verify(
                 comp_entry["warnings"] = [*comp_entry["warnings"], msg]
             if (acct := cand.get("accounting_breakdown")) and acct.get("extended_grid_charge_delta"):
                 comp_entry["extended_grid_charge_delta"] = acct["extended_grid_charge_delta"]
+        audit_comparison(comp_entry, cand, scenario=sc_exact, csv_path=out_csv, baseline=baseline,
+                         series=series, project=project, source_variant=source_variant, store=store,
+                         output_series=_load_baseline_series(out_csv, tariff=tar_cfg, load_profile=None, workspace=ws))
         comparisons.append(comp_entry)
     return comparisons
 
@@ -727,16 +733,8 @@ def optimize_bess_sizing(
             cand_row["aux_annual_kwh"] = round(aux_annual_kwh, 1)
         candidates.append(cand_row)
 
-    lower_is_better = rank_by in ("lcoe", "simple_payback_years", "discounted_payback_years")
     metric_key = "irr_pct" if rank_by == "irr" else rank_by
-
-    def _sort_key(item: dict) -> tuple[int, float]:
-        v = item.get(metric_key)
-        if v is None or not math.isfinite(v):
-            return (1, 0.0)
-        return (0, float(v) if lower_is_better else -float(v))
-
-    ranked = sorted(candidates, key=_sort_key)
+    ranked = rank_candidates(candidates, metric_key)
     for r_i, item in enumerate(ranked, start=1):
         item["rank"] = r_i
 
@@ -829,9 +827,8 @@ def optimize_bess_sizing(
             if cli is None or store is None:
                 raise ValueError("cli and store are required for Stage 2 PVsystCLI verification")
             verified_comparisons = _run_stage2_verify(
-                cli=cli,
-                store=store,
-                top_candidates=top_nonzero,
+                cli=cli, store=store, top_candidates=top_nonzero,
+                baseline=csv_path, series=series, tar_cfg=tar_cfg,
                 planned_variants=stage2_plan,
                 verify_config=verify_config,
                 tariff=tariff,
@@ -843,7 +840,7 @@ def optimize_bess_sizing(
                 tou_plan=tou_plan,
                 schedule_varies_by_month=sched_varies,
             )
-            stage2_status = "verified"
+            stage2_status = "completed"
 
     stage2_hw_mode = None
     if catalog_bess_meta is not None and verify_top_k > 0 and isinstance(verify_config, dict):
@@ -852,7 +849,7 @@ def optimize_bess_sizing(
         stage2_hw_mode = "catalog_hardware_matched" if (rec_btr and cfg_btr.casefold() == rec_btr.casefold()) else "proxy_battery_hardware"
 
     out_payload: dict[str, Any] = {
-        "status": "verified" if stage2_status == "verified" else ("ready" if dry_run and verify_top_k > 0 else "completed"),
+        "status": "ready" if dry_run and verify_top_k > 0 else "completed",
         "dry_run": dry_run,
         "baseline_csv": csv_path.name,
         "installed_dc_kw": dc_kw,
@@ -872,6 +869,7 @@ def optimize_bess_sizing(
             "verified_comparisons": verified_comparisons,
         },
     }
+    reconcile_bess(out_payload, workspace=workspace, baseline=csv_path, tariff=tariff, financial=financial)
     if catalog_bess_meta is not None:
         out_payload["catalog_bess_selection"] = catalog_bess_meta
     if series.get("spot_price_summary") is not None:

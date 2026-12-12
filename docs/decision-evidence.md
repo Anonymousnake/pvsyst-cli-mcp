@@ -1,0 +1,107 @@
+# 工程复核、续跑与财务口径
+
+## 怎样读取推荐
+
+先看 `verification_gate.allow_investment_conclusion` 与 `confidence_tier`。`blocked_diagnostic_only` 只供诊断。`preliminary_with_assumptions` 允许比较经济假设，不能据此宣称输入已经过工程核验。`engineering_grade` 仍需复核人确认资料来源与现场适用性。
+
+储能结果保留 `best`、热力图和帕累托前沿，均来自初筛。最终选项读取 `recommendation.selected` 和 `recommendation.rank_by`，核对 `scope` 及 `unverified_labels`。原生 CLI 计算物理量，NPV、IRR、LCOE 和回收期由本项目依照财务及电价假设计算。历史字段 `pvsyst_exact` 的财务数字也按这一口径解释。
+
+| 范围 | 可作出的判断 |
+|---|---|
+| `screening` | 尚未正式复核。可以挑选候选，数值来自快速模型。 |
+| `full` | 已按当前指标比较全部符合条件的候选。可研会额外比较无储能基线。 |
+| `verified_subset` | 结论只涵盖可比较的已复核方案。查看未验证列表和每项 `exclusion_reasons`。 |
+| `withheld` | 当前证据不足，或诊断已阻断。保留明细，不给出最终推荐。 |
+
+原生上网限发与用户侧购电需量是两个指标。网充增量、动态调度、不同容量或硬件、不同负荷及不完整的年度序列都可能令复核结果不可比。单看 `annual_schedule_equivalence_verified` 不足以判断方案可比性。
+
+多架构比较遵守 `verify_top_k` 的预算。区间重叠但未复核所有相关方案时，`recommended_design.unresolved_overlap` 为真。核对 `cost_assumptions` 中的币种、地区、基准日期和确认人。内置价格仅供初筛，未填写的成本依据保留为空。`metric_sources` 逐项区分原生电量与后续计算。
+
+## 来源证据
+
+在可研、诊断或报告的 `provenance.run_manifest_name` 提供工作区 `Results` 内已经完成的工程运行清单文件名。接收方应核对清单所指向的工程、变体、CSV 及依赖文件。系统验证现存文件摘要、原生输出标识和实际子阵器件。只有声明、记录缺失、文件变化、内置器件无可核对来源、运行仍需复核等情况都会保留初筛等级或更严格的诊断结论。
+
+- 器件沿用 `pvsyst_build_sourced_component` 产生的 `Results/<器件文件名>.sources.json`。摘要应匹配，引用应包括来源编号、资料位置和匹配记录，不应有未确认电气默认值。
+- 实测气象和适用的原始负荷文件分别读取 `Results/<文件名含扩展名>.sources.json`。记录需包含文件字节的 `sha256`、`source_type`（`measured` 或 `measured_8760`）、`sourceID`、`locator`。只在有相应实测依据时记录。摘要验证说明文件匹配，资料本身的真实性仍由提供方和复核人确认。
+- 可研基线上的器件证据不能代替新增电池的证据。检查点能复用的输出仍要接受本次诊断。
+
+## 批扫、中断和续跑
+
+全量扫描按实际提交的场景核对 ID、次数、可读取的参数回显及所需数值。正常乱序可接受。`results_complete=false` 时不可把成功子集解释为全量最优。原生警告随结果保留，显式错误退出排名。基线失败时不再以胜者替代基线。代理筛选只验证每次实际提交的子集。
+
+后台轮询以工作进程持久化的完成记录为准。没有完成凭据时，即使看见 CSV 也返回 `unknown`。若进程已终止或只有旧版任务记录，请保留原件供检查，使用新名称重新执行。可研的 `ageing_years` 在新变体上同步扫描，全部年份和场景匹配后再用于财务计算。预览列出待创建的变体及老化参数，执行时按现有文件重新选择可用编号。
+
+设计续跑会核对 CLI 构建、求解器版本、显式文件、原生引用、工作工程及输出摘要。无法确认依赖或 CLI 构建时按新请求执行，已有同名文件仍受覆盖保护。`force_rerun=true` 可跳过复用。新增输入格式时应把实际读取位置纳入核对范围。
+
+## 计费与工程交付
+
+`monthly_peaks[].demand_savings` 表示采用相应计费方式的节省，`potential_demand_savings` 是按需量的对照。容量不变且按容量计费时节省为零。`compare` 分别给基线与项目选择全年费用较低的计费方式。`meter_step_minutes` 是输入步长。需量窗口、计量点和电价版本须与实际合同逐项核对，逐时数据无法恢复小时内尖峰。
+
+工程交付 ZIP 中的 `replay.json` 记录工程、变体、CLI 版本、依赖摘要、请求与保存变更、已记录的经济假设和基线差值。`source_artifacts_sha256` 用于检查包内来源文件的字节一致性，外部模型、负荷和气象须按清单自行准备。历史任务未记录的信息保留为空。按同一构建逐项做 A/B 仿真，核对改动的物理影响。`profile_scope=version_family` 只描述配置系列，`tracking_build_verified` 只适用于跟踪路径的已验证构建。
+
+## 逐月复算工商业电费
+
+调用 `pvsyst_evaluate_economics` 时单独提供 `meter_settlement` 与 `tariff`。下面是一个合成费率示例。金额单位沿用合同，三个情景共用同一套费率。
+
+```json
+{
+  "meter_settlement": {
+    "meter_csv": "imports.csv",
+    "meter_id": "M1",
+    "tariff_version": "T1",
+    "step_minutes": 15,
+    "demand_window_minutes": 15,
+    "cycle_start_day": 15,
+    "bills_csv": "invoices.csv"
+  },
+  "tariff": {
+    "mode": "tou",
+    "import_tariff": 1,
+    "tou_schedule": [{"name": "offpeak", "hours": [0], "import_rate": 0.5}],
+    "demand_charge": {"billing_mode": "demand", "demand_rate_per_kw_month": 10}
+  }
+}
+```
+
+把两份 UTF-8 逗号分隔文件放入工作区 `Results`。以下为电表文件的开头，实际调用须补齐每个周期的所有区间。每行给出同一受电点三个情景的交流侧平均购电功率，依次为无储能、仅光充、允许网充，均以正值或零表示。调用方负责提供相同负荷和发电条件下的测量或调度序列。系统无法仅凭购电功率判定电池的充电来源。
+
+```csv
+timestamp,meter_id,tariff_version,no_storage_kw,solar_charge_kw,grid_enabled_kw
+2024-02-15T00:00:00,M1,T1,400,200,200
+2024-02-15T00:15:00,M1,T1,200,200,300
+```
+
+如有售电，另加 `no_storage_export_kw`、`solar_charge_export_kw`、`grid_enabled_export_kw` 三列，同时给出适用的上网价格。未提供这三列时 `export_included=false`，结果只覆盖购电与基本电费。用当地标准时间的区间起点，不附时区。允许 5、10、15、30、60 分钟电表数据。需量按从午夜起连续、不重叠的 15、30 或 60 分钟窗口计算，电表步长必须整除窗口。不能用逐时输入估算 15 分钟尖峰。
+
+可选账单每个周期一行，`scenario` 为实际执行的方案。左闭右开，起始日支持 1 至 28 日。以同一模型口径填写净额 `total_charge`，把未建模的税费、补贴和违约金分开处理。以下示例假设该月余下各段功率均为 200 kW。
+
+```csv
+start,end_exclusive,meter_id,tariff_version,scenario,import_kwh,peak_kw,total_charge
+2024-02-15,2024-03-15,M1,T1,no_storage,139250,400,140325
+```
+
+- 逐月查看 `monthly[].scenarios` 中的购电量、购电峰值、电量费、基本电费、上网收入和净额。`solar_charge_savings` 等于无储能减仅光充，`grid_incremental_savings` 等于仅光充减允许网充。负值表示增支。二者相加等于 `total_savings`。
+- `capacity` 按固定合同容量计费。`compare` 要求 12 个连续完整周期，分别为每种情景选出全年费用较低的方式，仅作对照。核对实际账单时应按实际合同指定计费方式。基本电费的适用月份以周期起始月为准。分时电量费按每一段的实际日期计算。
+- `bill_check` 为 `not_provided`、`matched` 或 `needs_review`。`bill.calculated_minus_bill` 按计算值减账单值，电量及峰值保留三位小数，费用分项四舍五入至分。对齐失败、重复、缺段、计量点或费率版本不一致时拒绝结算。输入摘要在 `input_sha256`。
+- 本次使用合成数据核对了结算逻辑。真实电表、客户账单及适用合同尚待按项目核验。本功能没有计算滚动需量、合同超限罚金或带夏令时切换的账单。
+
+## 参数与运行证据
+
+工程交付 ZIP 的 `differences.md` 逐个方案列出字段、修改前记录、保存目标、回读值及年指标差额。`replay.json` 的 `runs[].field_evidence` 提供机器可读记录。`matched` 表示目标值和工程读回值一致，`recorded` 保留原生分组字段，`unavailable` 表示缺少可比映射。`mismatch` 触发交付复核。`paired_delta_observed` 仅说明同一构建的单项对照观测到并网电量差，`no_resolved_energy_delta` 表示在汇总精度下未分辨出差异。多项同时变更、只有历史 CSV、缺少基线或回读不足时不作单项归因。
+
+`compare_with_baseline=true` 且由本次任务在副本中仿真基线时，交付包同时收录副本的基线变体和原生基线 CSV，并复核摘要。外部历史 CSV 只记录绑定状态与摘要。独立复算前请核对测站、气象、器件、计量点和财务假设。工程文件内嵌的参数及依赖文件不保证可在另一个构建复现完全相同的结果。
+
+### 2026-12-12 同构建实机对照
+
+每次使用独立临时工程，沿用 `scripts/live_smoke.py` 的合成组件、逆变器与 Geneva MN90 气象。固定支架，1990 年 8,760 个逐时区间，224 块 440 W 组件，直流容量 98.56 kWp，方位角 0°，基线倾角 25°。两个改动分别从同一初始条件运行。每次均核对源 `VC0` 未变、交付包中基线和修改后 CSV 及文件摘要一致。
+
+| 构建 | 场景与修改 | 原生年并网电量 | 观测范围 |
+|---|---|---|---|
+| 8.1.6 rev.49278 | 固定支架倾角 25° → 35° | 134,571.18 → 136,663.60 kWh | 回读为 35°，差值 +2,092.41 kWh |
+| 8.1.7 rev.49382 | 同上 | 134,571.18 → 136,663.60 kWh | 回读为 35°，差值 +2,092.41 kWh |
+| 8.1.6 rev.49278 | 新增一台 20 kV 中压变压器 | 134,571.18 → 132,971.73 kWh | `EMVTrfL` 年积分 1,599.437 kWh |
+| 8.1.7 rev.49382 | 同上 | 134,571.18 → 132,971.73 kWh | `EMVTrfL` 年积分 1,599.437 kWh |
+| 8.1.7 rev.49382 | 老化，第 1、10、20、25 年 | 134.3、128.1、121.3、117.8 MWh | 原生四行含选型警告，保留复核状态 |
+| 8.1.8、8.1.9 | 上述路径、混合组件分配、阴影和变压器参数 | 待实测 | 不从版本系列推定兼容性 |
+
+变压器组输入铁损与铜损比例为 0.001 和 0.01。回读的 `STCIronLossFrac`、`STCCopperLossFrac` 为 0.00101 和 0.00986，二者的参考功率口径须区分。基线没有 `EMVTrfL` 列，因此只列修改后原生损耗，缺失项不补零。上述合成案例均保留 `needs_review`。未核验人工制作的 GUI 基准、逐项独立损耗因果关系或客户现场表现。

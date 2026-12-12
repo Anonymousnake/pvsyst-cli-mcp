@@ -544,6 +544,18 @@ def generate_report(
     else:
         best_label = econ_result["best_scenario"] if econ_result is not None else max(parsed_scenarios, key=_sc_yield)["label"]
     primary = next((sc for sc in parsed_scenarios if sc["label"] == best_label), parsed_scenarios[0])
+    from pvsyst_auto.engineering.verification_gate import evaluate_verification_gate, merge_verification_gates
+    from pvsyst_auto.workflows.closed_loop_verify import render_ab_retry_html, render_confidence_gate_html, render_dual_accounting_html, render_storage_scope
+    sc_red_labels = {
+        sc["label"] for sc in parsed_scenarios
+        if evaluate_verification_gate(sc.get("strict_diagnostics") or sc["diagnostics"], provenance=provenance)["red_count"] > 0
+    }
+    from pvsyst_auto.workflows._run_evidence import evaluate_run_gate
+    server_gate = evaluate_run_gate(primary.get("strict_diagnostics") or primary_diag, provenance=provenance, store=store,
+                                    csv_path=primary["csv_paths"][0] if len(primary["csv_paths"]) == 1 else None,
+                                    project=primary["project"], variant=primary["variant"])
+    active_gate = merge_verification_gates(server_gate, verification_gate) if verification_gate is not None or provenance is not None or server_gate["red_count"] > 0 else None
+    suppress_econ = bool(active_gate and active_gate.get("suppress_headline_economics"))
     primary_suffix = f" ({primary['label']})" if len(parsed_scenarios) > 1 else ""
     resolved_layout, eff_include_3d, layout_suffix = resolve_report_layout(
         primary_scenario=primary, all_scenarios=parsed_scenarios,
@@ -555,7 +567,7 @@ def generate_report(
     )
     if dry_run:
         return {
-            "status": "ready", "dry_run": True, "report_path": str(out_path),
+            "status": "ready", "dry_run": True, "report_path": str(out_path), "verification_gate": active_gate,
             "excel_report_path": str(excel_path) if excel_path is not None else None,
             "scenario_count": len(parsed_scenarios), "language": language, "plotlyjs": plotlyjs,
             "has_economics": econ_result is not None, "has_batch_sweep": fig_batch is not None,
@@ -652,7 +664,7 @@ def generate_report(
         chart_sections.append((t["sec_demand"], _plotly_div(fig_dc, include_js=next_js())))
 
     primary_sens = primary_econ.get("sensitivity") if primary_econ else None
-    if primary_sens and primary_sens.get("factors"):
+    if not suppress_econ and primary_sens and primary_sens.get("factors"):
         base_npv, s_rows, lbl_map = float(primary_sens["base"]["npv"]), list(reversed(primary_sens["factors"])), t["sens_factor_labels"]
         y_labels = [lbl_map.get(r["factor"], r["factor"]) for r in s_rows]
         low_npvs, high_npvs = [round(float(r["low"]["npv"]), 2) for r in s_rows], [round(float(r["high"]["npv"]), 2) for r in s_rows]
@@ -667,7 +679,7 @@ def generate_report(
                               xaxis_title=f"NPV ({econ_result['currency']})", legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0))
         chart_sections.append((t["sec_sensitivity"], _plotly_div(fig_tor, include_js=next_js())))
 
-    if isinstance(bess_optimization, dict):
+    if not suppress_econ and isinstance(bess_optimization, dict):
         hm, pareto = bess_optimization.get("heatmap"), bess_optimization.get("pareto_frontier") or []
         if hm and hm.get("bess_kwh") and hm.get("pcs_kw") and hm.get("z"):
             fig_bess = make_subplots(rows=1, cols=2 if pareto else 1,
@@ -700,18 +712,6 @@ def generate_report(
     primary_pr = (primary_diag["weighted_pr"] * 100.0) if primary_diag.get("weighted_pr") is not None else None
     specific_yield = (primary_yield / primary_dc) if (primary_dc and primary_dc > 0) else None
     curr = econ_result["currency"] if econ_result else ""
-    from pvsyst_auto.engineering.verification_gate import evaluate_verification_gate, merge_verification_gates
-    from pvsyst_auto.workflows.closed_loop_verify import render_ab_retry_html, render_confidence_gate_html, render_dual_accounting_html
-    sc_red_labels = {
-        sc["label"] for sc in parsed_scenarios
-        if evaluate_verification_gate(sc.get("strict_diagnostics") or sc["diagnostics"], provenance=provenance)["red_count"] > 0
-    }
-    server_gate = evaluate_verification_gate(primary.get("strict_diagnostics") or primary_diag, provenance=provenance)
-    if verification_gate is not None or provenance is not None or server_gate["red_count"] > 0:
-        active_gate = merge_verification_gates(server_gate, verification_gate)
-    else:
-        active_gate = None
-    suppress_econ = bool(active_gate and active_gate.get("suppress_headline_economics"))
     primary_needs_review = bool(primary_diag["needs_review"] or primary_diag.get("status") == "blocked" or suppress_econ)
     kpis = [
         (t["kpi_yield"], _fmt_num(primary_yield, 1, " kWh")),
@@ -740,7 +740,7 @@ def generate_report(
             kpis.append((t["kpi_equity_irr"], _fmt_num(fin_sum.get("equity_irr_pct"), 2, " %")))
             if fin_sum.get("min_dscr") is not None:
                 kpis.append((t["kpi_min_dscr"], _fmt_num(fin_sum.get("min_dscr"), 2, "x")))
-    if (primary_p50 := next((d for lbl, d in p50_entries if lbl == primary["label"]), None)) is not None:
+    if not suppress_econ and (primary_p50 := next((d for lbl, d in p50_entries if lbl == primary["label"]), None)) is not None:
         kpis.append((t["kpi_p90_yield"], _fmt_num(primary_p50["yields_kwh"].get("P90"), 1, " kWh")))
         kpis.append((t["kpi_uncertainty"], _fmt_num(primary_p50.get("combined_uncertainty_pct"), 2, " %")))
         if isinstance(bank := primary_p50.get("financing_bankability"), dict):
@@ -845,7 +845,7 @@ def generate_report(
 
     all_w = list(dict.fromkeys([*(w for sc in parsed_scenarios for w in (sc["stats"].get("warnings") or ())), *(w for sc in parsed_scenarios for w in ((econ_by_label.get(sc["label"]) or {}).get("warnings") or ())), *(__import__("pvsyst_auto._response_compact", fromlist=["bess_report_compaction_warnings"]).bess_report_compaction_warnings(bess_optimization))]))
     warn_html = (f"<div class='card' style='border-left:4px solid #d97706;background:#fffbeb;'><strong>Warnings:</strong> {html.escape(' | '.join(all_w))}</div>") if all_w else ""
-    gate_html = render_confidence_gate_html(active_gate, language=language)
+    gate_html = render_confidence_gate_html(active_gate, language=language) + render_storage_scope(bess_optimization, language, suppress_econ)
     ab_html = render_ab_retry_html(closed_loop_verification, language=language)
     dual_acct_html = "" if suppress_econ else render_dual_accounting_html(((bess_optimization or {}).get("best") or {}).get("accounting_breakdown"), language=language)
     ranking_section = (
@@ -891,7 +891,7 @@ def generate_report(
         "has_layout_2d": fig_layout_2d is not None, "has_layout_3d": fig_layout_3d is not None,
         "has_excel_report": excel_path is not None,
         "best_scenario": None if suppress_econ else best_label,
-        **({"confidence_tier": active_gate["confidence_tier"], "allow_investment_conclusion": active_gate["allow_investment_conclusion"]} if active_gate else {}),
+        **({"verification_gate": active_gate, "confidence_tier": active_gate["confidence_tier"], "allow_investment_conclusion": active_gate["allow_investment_conclusion"]} if active_gate else {}),
         **({"warnings": all_w} if all_w else {}),
     }
     from pvsyst_auto.workflows.sld_export import maybe_export_report_sld

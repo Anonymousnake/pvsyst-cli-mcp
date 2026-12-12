@@ -167,6 +167,56 @@ class SimulationTests(unittest.TestCase):
             Path(argument("rpf")).write_bytes(b"%PDF-1.4\nfixture")
             return subprocess.CompletedProcess([], 0, "Warning: fixture sizing warning\nSimulation done in 0min 1sec", "")
         return run
+    def test_study_provenance_requires_matching_completed_run_and_source_records(self):
+        from pvsyst_auto.workflows.optimize import run_feasibility_study
+
+        ws, _, cli, store = _setup_workspace(self, meteo_name="weather.MET")
+        (ws / "Meteo/weather.MET").write_text("PVObject_=pvMeteo\n  DateDebF=01/01/90 00:00\n"
+            "  DateFinF=31/12/90 23:00\n  PasAccum=60\nEnd of PVObject pvMeteo\n")
+
+        def simulate(project, variant, *, out_csv, report_pdf, **options):
+            self.csv(out_csv, project=project)
+            data = out_csv.read_text().replace(".VC0", "." + variant).replace(";1;500;", ";0;500;").replace(";\n", ";0\n")
+            out_csv.write_text(data)
+            report_pdf.write_bytes(b"%PDF-1.4\nfixture")
+            return {"csv": str(out_csv), "pdf": str(report_pdf), "warnings": []}
+
+        with patch.object(cli, "run_simulation", side_effect=simulate):
+            run = revision_flow.run_engineering_task(cli, store, source_project="Template.PRJ", source_variant="VC0",
+                new_project="Study.PRJ", new_variant="VC2", objective="Verify sources", year=1990,
+                nominal_dc_power_kw=31.68, power_source="Fixture declaration", changes={"tilt": 30},
+                declarations={"equipment": "fixtures", "weather": "meter"}, dry_run=False)
+        self.assertEqual(run["status"], "completed", run.get("issues"))
+        spec = dict(study_name="Audit", existing_csv=Path(run["artifacts"]["csv"]).name,
+                    existing_project="Study.PRJ", existing_variant="VC2", installed_dc_kw=31.68,
+                    provenance={"run_manifest_name": Path(run["artifacts"]["manifest"]).name})
+
+        def tier():
+            return run_feasibility_study(cli, store, spec=spec, dry_run=False, confirm=True)["executive_summary"]["confidence_tier"]
+
+        for asset in run["input_assets"].values():
+            evidence = {"sha256": asset["sha256"], "source_type": "measured", "sourceID": "meter", "locator": "record",
+                        "provenance": [{"sourceID": "datasheet", "locator": "test-fixture", "reference_match": True}]}
+            (ws / "Results" / (asset["name"] + ".sources.json")).write_text(json.dumps(evidence))
+        self.assertEqual(tier(), "engineering_grade")
+        import zipfile
+        delivered = revision_flow.export_engineering_delivery(store, manifest_name=spec["provenance"]["run_manifest_name"],
+                                                              output_name="Study.zip", dry_run=False)
+        self.assertEqual(delivered["status"], "exported", delivered.get("issues"))
+        with zipfile.ZipFile(ws / "Results/Study.zip") as archive:
+            replay = json.loads(archive.read("replay.json"))
+            self.assertEqual(replay["runs"][0]["requested_changes"], {"tilt": 30})
+            self.assertIn('FieldTilt', archive.read('differences.md').decode('utf8'))
+            tilt = replay['runs'][0]['field_evidence'][0]
+            self.assertEqual(float(tilt['saved']), 30)
+            self.assertEqual(tilt['readback'], 'matched')
+            self.assertEqual(tilt['effect'], 'unverified')
+            for name, digest in replay["source_artifacts_sha256"].items():
+                self.assertEqual(hashlib.sha256(archive.read(name)).hexdigest(), digest)
+        (ws / "Results/weather.MET.sources.json").write_text("{}")
+        self.assertEqual(tier(), "preliminary_with_assumptions")
+
+
     def test_weather_manifest_field_errors_block_before_any_write(self):
         cases = {"list_weather.json": [1, 2], "text_weather.json": "not an object",
             "noconversion_weather.json": {"status": "prepared", "year": 1990, "time_basis": "local_standard_interval_start", "source_preserved": True},

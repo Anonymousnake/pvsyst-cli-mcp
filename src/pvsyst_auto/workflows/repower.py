@@ -746,7 +746,7 @@ def execute_repower_revision(
                 status="ready", source_project=source_project, source_variant=source_variant,
                 working_project=new_project, working_variant=new_variant, year=year, objective=objective,
                 nominal_dc_power_kw=plan["revised_nominal_dc_kw"], baseline_nominal_dc_kw=plan["baseline_nominal_dc_kw"],
-                power_source=power_source, requested_changes=changes, repower_plan=plan,
+                power_source=power_source, requested_changes=changes, economic_assumptions=economics, repower_plan=plan,
                 source_handoff=source_handoff, source_files=original["files"],
                 artifacts={kind: str(p) for kind, p in paths.items()}, cli_version=version,
                 license=license_state, report_pages=report_pages,
@@ -798,6 +798,12 @@ def execute_repower_revision(
             save("simulation")
             _check_assets(store, record)
             variables = list(VAR_GROUPS["all_common"])
+            if "transformers" in changes:
+                saved_trf = store.inspect_parameters(new_project, new_variant)["transformers"]
+                record["transformer_readback"] = {"source": parameters["transformers"], "saved": saved_trf}
+                variables.append("viEMVTrfL")
+                if saved_trf.get("nested") or parameters["transformers"].get("nested"):
+                    variables.append("viEHVTrfL")
             if any(o["values"].get("FieldType") not in ("FixedPlane", None) for o in parameters["orientations"]) or plan["scene"]["shading_active"]:
                 if "viGlobShd" not in variables:
                     variables.append("viGlobShd")
@@ -860,7 +866,7 @@ def execute_repower_revision(
                 record["database_references"] or run.get("warnings") or calendar["warnings"]
                 or record["metrics"].get("diagnostic_flags")
                 or source_handoff.get("review_items") or source_handoff.get("missing_items")
-                or unverified_base
+                or unverified_base or record.get("baseline_vs_revised", {}).get("warnings")
             )
             record["status"] = "needs_review" if review else "completed"
         except (ValueError, OSError, KeyError, TypeError, ArithmeticError, InvalidOperation, PVsystError, subprocess.TimeoutExpired) as exc:

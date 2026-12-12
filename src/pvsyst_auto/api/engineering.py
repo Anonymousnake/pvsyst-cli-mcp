@@ -36,6 +36,7 @@ from pvsyst_auto.api.schemas import (
     _StrictModel,
 )
 from pvsyst_auto.api.schemas_design import DesignOptionsRequest
+from pvsyst_auto.api.schemas_economics import MeterSettlement
 from pvsyst_auto.api.schemas_repower import (
     ACCablingUpdates,
     AutoResizeSpec,
@@ -266,12 +267,14 @@ def pvsyst_evaluate_economics(
         "discounted_payback_years", "year1_net_benefit",
     ] = "npv",
     include_cashflow_schedule: StrictBool = True,
+    meter_settlement: MeterSettlement | None = None,
 ) -> dict:
     """PV and PV+BESS financial evaluator: streams single or weighted multi-CSV hourly/sub-hourly
     SFI CSVs (or UserBatch summary CSVs) under fixed, TOU, or two-part demand-charge tariffs to
     compute LCOE, NPV, pre/post-tax project IRR, levered Equity IRR and DSCR (via optional VAT,
     CIT, loan financing, and staged OPEX tiers), payback, sensitivity sweeps, optional Rust-accelerated
-    Monte-Carlo & Tornado risk distributions, and scenario rankings."""
+    Monte-Carlo & Tornado risk distributions, and scenario rankings. Use meter_settlement with
+    a tariff alone for monthly no-storage, solar-only charge and grid-enabled bill comparisons."""
     from pvsyst_auto.engineering.economics import evaluate_economics
 
     return evaluate_economics(
@@ -286,6 +289,7 @@ def pvsyst_evaluate_economics(
         p50_p90=p50_p90.model_dump(exclude_none=True) if p50_p90 is not None else None,
         rank_by=rank_by,
         include_cashflow_schedule=include_cashflow_schedule,
+        meter_settlement=meter_settlement.model_dump(exclude_none=True) if meter_settlement else None,
     )
 
 

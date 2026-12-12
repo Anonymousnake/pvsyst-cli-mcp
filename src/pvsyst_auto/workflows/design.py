@@ -448,6 +448,9 @@ def _native_preflight(cli, mode, *, prepare_only=False, allow_window_creation=No
         cli_profile, cli_warn = resolve_profile(state["version"])
         state["profile_family"] = cli_profile.family
         state["profile_verified"] = cli_profile.verified
+        state["profile_scope"] = "version_family"
+        state["tracking_build_verified"] = state["version"] in cli_profile.cli_tracking_builds
+        state["known_native_text_releases"] = list(cli_profile.native_text)
         if cli_warn:
             state["profile_warning"] = cli_warn
         licence = cli.license_info(allow_window_creation=allow_window_creation)

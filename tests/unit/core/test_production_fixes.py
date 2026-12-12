@@ -805,7 +805,7 @@ class ProductionFixesTests(unittest.TestCase):
         # 3. P1-3: verification_gate requires positive evidence for engineering_grade
         full_diag = {"status": "ok", "max_severity": "none", "finding_count": 0, "needs_review": False, "rows": 8760, "step_minutes": 60.0, "evaluated_rule_count": 6, "findings": []}
         good_prov = {"components": [{"role": "PAN", "name": "Longi_590", "trust_tier": "datasheet_verified"}], "weather_source": "measured_8760"}
-        self.assertEqual(evaluate_verification_gate(full_diag, provenance=good_prov)["confidence_tier"], "engineering_grade")
+        self.assertEqual(evaluate_verification_gate(full_diag, provenance=good_prov)["confidence_tier"], "preliminary_with_assumptions")
         # 1 evaluated rule only -> demoted
         self.assertEqual(evaluate_verification_gate({**full_diag, "evaluated_rule_count": 1}, provenance=good_prov)["confidence_tier"], "preliminary_with_assumptions")
         # component with only name, no trust_tier -> demoted

@@ -253,3 +253,53 @@ def inject_preconstruction_sheets_into_xlsx(
         "sheet_count": len(meta["injected_sheets"]),
         "backend": meta["backend"],
     }
+
+
+def replay_manifest(bindings, sources, payloads, overrides, *, review_required):
+    """Record run-time facts separately from the exporter and any unbound attachments."""
+    from hashlib import sha256
+    from pvsyst_auto._accel import EXPECTED_RUST_CORE_VERSION
+    from pvsyst_auto.results import fingerprint
+    from pvsyst_auto.workflows._change_evidence import change_evidence
+
+    files = {}
+    for name, path in sources.items():
+        content = overrides.get(name, payloads.get(name))
+        files[name] = sha256(content).hexdigest() if content is not None else fingerprint(path)
+    runs = []
+    for binding in bindings:
+        task = binding["task"]
+        comparison = task.get("baseline_vs_revised") or {}
+        assets = [{key: asset.get(key) for key in ("folder", "name", "library", "sha256")}
+                  for asset in (task.get("input_assets") or {}).values()]
+        for key, digest in (task.get("result_files") or {}).items():
+            name = "Results/" + Path(task["artifacts"][key]).name
+            if files.get(name) != digest:
+                raise ValueError(f"{name} differs from the recorded simulation output")
+        base_source = comparison.get("source") or {}
+        base_metrics = (comparison.get("baseline") or {}).get("metrics") or {}
+        if base_source.get("mode") == "simulated_in_isolated_project":
+            key = "Results/" + Path(base_source["csv"]).name
+            if files.get(key) != base_metrics.get("sha256"):
+                raise ValueError(f"{key} differs from the bound baseline")
+        for name, digest in (task.get("working_files") or {}).items():
+            key = "Projects/" + name
+            if key in files and files[key] != digest:
+                raise ValueError(f"{key} differs from the bound project")
+        runs.append({
+            "label": binding["label"], "run_manifest_name": binding["run_manifest_name"],
+            "project": binding["project"], "variant": binding["variant"], "status": task["status"],
+            "cli_build": task.get("cli_version"), "year": task.get("year"),
+            "source_files_sha256": task.get("source_files"), "working_files_sha256": task.get("working_files"),
+            "inputs": assets, "unresolved_database_references": task.get("database_references", []),
+            "requested_changes": task.get("requested_changes"), "recorded_changes": task.get("changes"),
+            "economic_assumptions": task.get("economic_assumptions"),
+            "native_output_checked": task.get("native_consumption_verified") is True,
+            "field_evidence": change_evidence(task), "baseline_deltas": comparison.get("deltas"),
+            "baseline_mode": base_source.get("mode"), "baseline_csv_sha256": base_metrics.get("sha256"),
+            "baseline_metrics": base_metrics or None, "revised_metrics": task.get("metrics"),
+            "baseline_variant": task.get("source_variant"),
+            "historical_input_binding_verified": base_source.get("historical_input_binding_verified"),
+        })
+    return {"schema": 1, "exporter_core_version": EXPECTED_RUST_CORE_VERSION, "review_required": review_required,
+            "source_artifacts_sha256": files, "runs": runs}

@@ -39,6 +39,46 @@ class EconomicsEngineTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
         for sub in ("Results", "UserBatch", "UserHourly"): (self.root / sub).mkdir(parents=True, exist_ok=True)
+    def test_interval_meter_bills_keep_peak_energy_and_grid_increment_separate(self):
+        meter = self.root / 'Results' / 'meter.csv'
+        bills = self.root / 'Results' / 'bills.csv'
+        start = datetime(2024, 2, 15)
+        config = dict(meter_csv=meter.name, bills_csv=bills.name, meter_id='M1', tariff_version='T1', cycle_start_day=15)
+        tariff = {'mode': 'tou', 'import_tariff': 1, 'tou_schedule': [{'name': 'offpeak', 'hours': [0], 'import_rate': 0.5}],
+                  'demand_charge': {'billing_mode': 'demand', 'demand_rate_per_kw_month': 10,
+                                    'contract_capacity_kva': 500, 'capacity_rate_per_kva_month': 5}}
+        def settle():
+            return evaluate_economics(workspace=self.root, meter_settlement=config, tariff=tariff)
+
+        with meter.open('w', encoding='utf8') as fp:
+            print('timestamp,meter_id,tariff_version,no_storage_kw,solar_charge_kw,grid_enabled_kw', file=fp)
+            for i in range(29 * 96):
+                stamp = start + timedelta(minutes=i * 15)
+                print(f'{stamp.isoformat()},M1,T1,{400 if i == 0 else 200},200,{300 if i == 1 else 200}', file=fp)
+        bills.write_text('start,end_exclusive,meter_id,tariff_version,scenario,import_kwh,peak_kw,total_charge\n'
+                         '2024-02-15,2024-03-15,M1,T1,no_storage,139250,400,140325\n', encoding='utf8')
+        result = settle()
+        self.assertEqual(result['bill_check'], 'matched')
+        period = result['monthly'][0]
+        self.assertEqual(period['solar_charge_savings'], 2025)
+        self.assertEqual(period['grid_incremental_savings'], -1012.5)
+        self.assertEqual(period['total_savings'], 1012.5)
+        tariff['demand_charge']['billing_mode'] = 'capacity'
+        result = settle()
+        self.assertEqual(result['status'], 'needs_review')
+        self.assertEqual(result['monthly'][0]['bill']['calculated_minus_bill']['total_charge'], -1500)
+        self.assertEqual(result['monthly'][0]['solar_charge_savings'], 25)
+        config['demand_window_minutes'] = 60
+        self.assertEqual(settle()['monthly'][0]['scenarios']['no_storage']['peak_kw'], 250)
+        config['meter_id'] = 'M2'
+        with self.assertRaisesRegex(ValueError, 'meter_id'):
+            settle()
+        config['meter_id'] = 'M1'
+        with meter.open('a', encoding='utf8') as fp:
+            print('2024-03-15T00:15:00,M1,T1,0,0,0', file=fp)
+        with self.assertRaisesRegex(ValueError, 'consecutive'):
+            settle()
+
     def test_export_with_incompatible_units_does_not_settle_as_zero(self):
         path = _write_sfi_csv(self.root / "Results" / "export.csv", [("E_Grid", "%")], [["01/01/24 00:00", 10]])
         with self.assertRaisesRegex(ValueError, "E_Grid.*%"):
@@ -185,6 +225,15 @@ class EconomicsEngineTests(unittest.TestCase):
         dc_cmp = res_cmp["scenarios"][0]["settlement"]["demand_charge_summary"]
         self.assertEqual(dc_cmp["recommended_billing_mode"], "demand")
         self.assertAlmostEqual(dc_cmp["annual_capacity_charge"], 22400.0, places=2)
+        for mode, expected in (("capacity", 0.0), ("compare", 1600.0)):
+            tariff_cmp["demand_charge"].update(billing_mode=mode, contract_capacity_kva=200.0)
+            evaluated = evaluate_economics(workspace=self.root, scenarios=[{"label": mode, "csv_name": csv_path.name,
+                "capex_total": 100000.0}], financial={"project_life_years": 10}, tariff=tariff_cmp)
+            summary = evaluated["scenarios"][0]["settlement"]["demand_charge_summary"]
+            self.assertEqual(sum(m["demand_savings"] for m in summary["monthly_peaks"]), expected)
+            self.assertEqual(summary["annual_demand_savings"], expected)
+            self.assertEqual(sum(m["potential_demand_savings"] for m in summary["monthly_peaks"]), 6400.0)
+
     def test_battery_replacement_and_sensitivity_tornado(self) -> None:
         base = evaluate_economics(scenarios=[{"label": "BESS", "annual_yield_kwh": 150000.0, "installed_dc_kw": 100.0, "battery_kwh": 200.0}],
             financial={"project_life_years": 20, "discount_rate_pct": 6.0, "capex_per_kw": 3500.0, "battery_capex_per_kwh": 1000.0, "opex_pct_capex": 1.0},

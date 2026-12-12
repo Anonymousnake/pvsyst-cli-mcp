@@ -722,14 +722,13 @@ def _parse_batch_param_value(raw: str) -> int | float | str:
 
 def parse_batch_results(path: str | os.PathLike, columns: tuple[str, ...] | None = ("E_Grid", "PR")) -> dict:
     """Read SIM_* rows. With columns=None, select the outputs following Error."""
-    encoding = _csv_encoding(path)
     headers: list[str] = []
     units: dict[str, str] = {}
     param_indices: list[int] = []
     param_names: list[str] = []
     subtitle_pending = False
     scenarios: list[dict] = []
-    with open(path, "r", encoding=encoding, errors="replace", newline="") as stream:
+    with open(path, "r", encoding=_csv_encoding(path), errors="replace", newline="") as stream:
         for fields in csv.reader(stream, delimiter=";"):
             if len(fields) > 1 and fields[0].strip() == "Ident" and fields[1].strip() == "Create hourly":
                 headers = [field.strip() for field in fields]
@@ -741,8 +740,9 @@ def parse_batch_results(path: str | os.PathLike, columns: tuple[str, ...] | None
                     if not columns:
                         raise ValueError("No identifiable batch result columns")
                 for column in columns:
-                    if column not in headers:
-                        raise ValueError(f"Batch result column {column!r} missing")
+                    if headers.count(column) != 1:
+                        reason = "missing" if column not in headers else "duplicated"
+                        raise ValueError(f"Batch result column {column!r} {reason}")
                 if "Error" in headers:
                     param_end = headers.index("Error")
                 else:
@@ -772,6 +772,8 @@ def parse_batch_results(path: str | os.PathLike, columns: tuple[str, ...] | None
                     "id": fields[0].strip(), "hourly_file": field("Create hourly"),
                     "error": field("Error") if "Error" in headers else "", "values": values,
                 }
+                if entry["error"].casefold().startswith("warning:"):
+                    entry["warning"], entry["error"] = entry["error"], ""
                 if param_indices:
                     entry["parameters"] = {
                         param_names[pos]: _parse_batch_param_value(raw_val)
@@ -781,7 +783,8 @@ def parse_batch_results(path: str | os.PathLike, columns: tuple[str, ...] | None
                 scenarios.append(entry)
     if not headers or not scenarios:
         raise ValueError("No SIM_* rows found in batch summary")
-    result = {"columns": list(columns), "scenarios": scenarios}
+    result = {"columns": list(columns), "scenarios": scenarios,
+              "parameter_columns": [" ".join(name.lower().split()) for name in param_names]}
     if units:
         result["units"] = units
     return result

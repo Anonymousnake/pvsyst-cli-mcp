@@ -271,9 +271,23 @@ def _finalize_ranking(result: dict[str, Any]) -> dict[str, Any]:
     if isinstance(verified_rows, list):
         for row in verified_rows:
             if isinstance(row, dict):
-                row["metric_source"] = "verified_pvsyst"
+                row["metric_source"] = "verified_pvsyst"  # Historical energy-source label.
+                row["metric_sources"] = {"year1_energy_kwh": "native_simulation", "specific_yield_kwh_per_kwp": "calculated",
+                                         "npv": "calculated", "irr_pct": "calculated", "lcoe": "calculated",
+                                         "simple_payback_years": "calculated", "discounted_payback_years": "calculated"}
         if isinstance(result.get("recommended_design"), dict):
-            result["recommended_design"]["metric_source"] = "verified_pvsyst"
+            recommendation = result["recommended_design"] = dict(result["recommended_design"])
+            labels = [row["label"] for row in verified_rows if row.get("label")]
+            skipped = list(dict.fromkeys([*result.get("unverified_labels", []),
+                                         *(label for label in result.get("verification_labels", []) if label not in labels)]))
+            incomplete_band = bool((result.get("selection_band") or {}).get("verify_both") and
+                                   set(result["selection_band"]["top_labels"]) - set(labels))
+            recommendation.update(metric_source="verified_pvsyst", recommendation_scope="verified_subset" if skipped else "full",
+                                  verified_labels=labels, unverified_labels=skipped, unresolved_overlap=incomplete_band)
+            if incomplete_band:
+                if result.get("status") == "completed":
+                    result["status"] = "needs_review"
+                result.setdefault("warnings", []).append("Overlapping candidates remain unverified within the requested verification budget.")
 
     if not isinstance(verified_rows, list) or not isinstance(proxy_rows, list) or not verified_rows:
         return result

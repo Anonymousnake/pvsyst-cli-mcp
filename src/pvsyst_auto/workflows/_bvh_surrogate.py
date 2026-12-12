@@ -358,6 +358,8 @@ def run_physics_bvh_batch_sweep(
         stage="completed",
         native_consumption_verified=not bool(failed_top),
         issues=issues_out,
+        recommendation_scope="verified_subset" if verified_parsed else "none",
+        results_complete=not bool(failed_top),
         surrogate_screening={
             "enabled": True,
             "surrogate_mode": "physics_bvh",

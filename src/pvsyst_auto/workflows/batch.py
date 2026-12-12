@@ -19,7 +19,8 @@ from pvsyst_auto.native.cli import (
     batch_summary_name,
     parse_batch_results,
 )
-from pvsyst_auto.project.paths import project_name, safe_filename, variant_id, workspace_file
+from pvsyst_auto.project.paths import project_name, safe_filename, variant_id, workspace_file, write_json
+from pvsyst_auto.workflows._batch_results import rank_batch_scenarios, submission_issues
 
 MAX_BATCH_SCENARIOS = 100
 ASYNC_RECOMMENDED_THRESHOLD = 4
@@ -390,70 +391,6 @@ def render_batch_rvt(result_variables: list[str]) -> bytes:
     return ("  ResultVars=" + ";".join(result_variables) + "\r\n").encode("utf-8")
 
 
-def _scenario_failed(entry: dict[str, Any], sort_by: str) -> bool:
-    err = (entry.get("error") or "").strip()
-    if err.lower().startswith("error"):
-        return True
-    val = (entry.get("values") or {}).get(sort_by)
-    return val is None or not math.isfinite(val)
-
-
-def rank_batch_scenarios(
-    parsed: dict[str, Any],
-    input_scenarios: list[dict[str, Any]],
-    *,
-    sort_by: str,
-    sort_descending: bool = True,
-) -> dict[str, Any]:
-    """Combine parsed UserBatch/*Results.CSV rows with input parameters and rank them."""
-    by_id = {row["id"]: row for row in input_scenarios}
-    completed: list[dict[str, Any]] = []
-    failed: list[dict[str, Any]] = []
-
-    for row in parsed.get("scenarios", []):
-        sid = row["id"]
-        inp = by_id.get(sid, {})
-        record = {
-            "id": sid,
-            "parameters": dict(inp.get("parameters", {})),
-            "comment": inp.get("comment", ""),
-            "hourly_file": row.get("hourly_file", ""),
-            "error": row.get("error", ""),
-            "values": dict(row.get("values", {})),
-        }
-        if _scenario_failed(record, sort_by):
-            failed.append(record)
-        else:
-            completed.append(record)
-
-    completed.sort(
-        key=lambda item: float(item["values"][sort_by]),
-        reverse=sort_descending,
-    )
-
-    baseline = next((item for item in completed if item["id"] == "SIM_1"), completed[0] if completed else None)
-    baseline_val = float(baseline["values"][sort_by]) if baseline is not None else None
-
-    for rank, item in enumerate(completed, start=1):
-        item["rank"] = rank
-        val = float(item["values"][sort_by])
-        if baseline_val is not None:
-            delta = val - baseline_val
-            rel = (delta / baseline_val * 100.0) if baseline_val != 0 else None
-            item["delta_vs_baseline"] = {
-                "baseline_id": baseline["id"],
-                "metric": sort_by,
-                "delta": round(delta, 4),
-                "relative_pct": round(rel, 3) if rel is not None else None,
-            }
-
-    return {
-        "best_scenario": completed[0] if completed else None,
-        "ranked_scenarios": completed,
-        "failed_scenarios": failed,
-    }
-
-
 def _finalize_batch_result(
     base_result: dict[str, Any],
     *,
@@ -469,17 +406,26 @@ def _finalize_batch_result(
     out["stage"] = "parse_results"
     actual_summary = Path(sim["batch_summary"])
     parsed = parse_batch_results(actual_summary, columns=tuple(res_vars))
+    issues = submission_issues(parsed, expanded, res_vars, BATCH_PARAMETERS)
+    out["artifacts"]["batch_summary"] = str(actual_summary)
+    out.update(execution_succeeded=True, results_complete=False, recommendation_scope="none")
+    if issues:
+        out.update(status="needs_review", stage="reconcile_results", issues=issues,
+                   native_consumption_verified=False, best_scenario=None, ranked_scenarios=[],
+                   received_count=len(parsed["scenarios"]), unreconciled_count=len(expanded),
+                   batch_runs=sim.get("batch_runs"), warnings=[*extra_warnings, *sim.get("warnings", [])])
+        return out
     ranked = rank_batch_scenarios(
         parsed,
         expanded,
         sort_by=sort_metric,
         sort_descending=sort_descending,
     )
-    out["artifacts"]["batch_summary"] = str(actual_summary)
     if sim.get("batch_hourly"):
         out["artifacts"]["batch_hourly"] = list(sim["batch_hourly"])
 
     warnings = list(extra_warnings) + list(sim.get("warnings") or [])
+    warnings.extend(f"{row['id']}: {row['warning']}" for row in parsed["scenarios"] if row.get("warning"))
     if ranked["failed_scenarios"]:
         warnings.append(
             f"{len(ranked['failed_scenarios'])} of {len(expanded)} batch scenarios reported errors or missing {sort_metric}."
@@ -493,6 +439,8 @@ def _finalize_batch_result(
         stage="completed",
         seconds=sim.get("seconds"),
         batch_runs=sim.get("batch_runs"),
+        results_complete=status == "completed",
+        recommendation_scope="full" if status == "completed" else ("successful_subset" if ranked["ranked_scenarios"] else "none"),
         completed_count=len(ranked["ranked_scenarios"]),
         failed_count=len(ranked["failed_scenarios"]),
         best_scenario=ranked["best_scenario"],
@@ -536,29 +484,17 @@ def poll_batch_sweep_job(cli: PVsystCLI, job_id: str) -> dict[str, Any]:
             "job_id": job_id,
             "issues": [f"No background batch sweep job found for job_id={job_id!r}"],
         }
-    meta = json.loads(job_path.read_text(encoding="utf-8"))
-    if meta.get("result") is not None:
+    try:
+        meta = json.loads(job_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        meta = {}
+    # Only the worker knows whether the native process exited successfully. A CSV
+    # can appear before the last row. Poll again for the atomic completion record.
+    if meta.get("result") is not None and meta.get("schema") == 2:
         return meta["result"]
-    summary_path = Path(meta["artifacts"]["expected_batch_summary"])
-    if summary_path.is_file():
-        try:
-            finalized = _finalize_batch_result(
-                meta["base_result"],
-                sim={"batch_summary": str(summary_path), "batch_hourly": [], "warnings": []},
-                res_vars=meta["res_vars"],
-                expanded=meta["expanded"],
-                sort_metric=meta["sort_metric"],
-                sort_descending=meta["sort_descending"],
-                extra_warnings=meta.get("warnings") or [],
-            )
-            meta["result"] = finalized
-            job_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
-            return finalized
-        except (ValueError, OSError):
-            pass
     return {
         "status": "unknown",
-        "issues": ["No local worker or completed batch result was found."],
+        "issues": ["No worker completion record. A summary alone cannot confirm successful execution."],
         "stage": "simulation",
         "job_id": job_id,
         "sweep_name": meta.get("sweep_name", job_id),
@@ -610,6 +546,7 @@ def run_batch_sweep(
         "warnings": [],
         "artifacts": {},
         "native_consumption_verified": False,
+        "results_complete": False, "recommendation_scope": "none", "best_scenario": None,
     }
 
     with cli._lock:
@@ -741,6 +678,8 @@ def run_batch_sweep(
                         allow_window_creation=allow_window_creation, use_cache=use_cache, surrogate_top_k=None,
                         _already_normalized=True,
                     )
+                    if sub_res.get("stage") == "reconcile_results" or sub_res.get("status") in ("blocked", "failed"):
+                        raise ValueError("; ".join(sub_res.get("issues") or sub_res.get("warnings") or ["Incomplete screening batch"]))
                     rows_out = []
                     by_sub = {str(r.get("id")): r for r in [*(sub_res.get("ranked_scenarios") or []), *(sub_res.get("failed_scenarios") or [])]}
                     for k_i, orig_sc in enumerate(sub_expanded, start=1):
@@ -778,6 +717,7 @@ def run_batch_sweep(
                 job_path = workspace_file(cli.workspace, "UserBatch", f"{job_id}_job.json", ".json")
                 base_snapshot = dict(result)
                 meta_disk = {
+                    "schema": 2,
                     "job_id": job_id,
                     "sweep_name": sweep_name,
                     "project": proj,
@@ -792,7 +732,7 @@ def run_batch_sweep(
                     "base_result": base_snapshot,
                     "result": None,
                 }
-                job_path.write_text(json.dumps(meta_disk, indent=2), encoding="utf-8")
+                write_json(job_path, meta_disk, first=True)
 
                 job_entry: dict[str, Any] = {
                     "job_id": job_id,
@@ -833,7 +773,7 @@ def run_batch_sweep(
                         job_entry["result"] = final_res
                     try:
                         meta_disk["result"] = final_res
-                        job_path.write_text(json.dumps(meta_disk, indent=2), encoding="utf-8")
+                        write_json(job_path, meta_disk)
                     except OSError:
                         pass
 

@@ -2,6 +2,14 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## Unreleased
+
+- Separate the storage screening winner from the comparable, re-ranked recommendation. Apply the same diagnostic gate to study summaries and reports. Require run-bound source evidence for engineering-grade conclusions.
+- Validate batch identities, echoed settings and requested metrics before ranking or resuming. Keep ageing sweeps on isolated variants and check the requested year set. Bind cached results to the CLI build and actual input files.
+- Add `differences.md` and `replay.json` to engineering deliveries, including paired native baselines when available. Report measured transformer losses only when present in the native output.
+- Reconcile aligned no-storage, solar-charge and grid-enabled billing periods through `pvsyst_evaluate_economics`. Distinguish contracted capacity charges from potential demand savings. See [evidence and settlement examples](docs/decision-evidence.md).
+- Reuse the Windows and Linux offline test matrix for production publishing and verify package and release versions.
+
 ## v0.59.0 — Native Design Losses & Baseline Disclosure, Zero-Second Load Timestamps, CSV Storage PR Attribution & Roof Combiner Allocation
 
 - **Native Design Losses & `loss_baseline_disclosure` (`workflows/_design_losses.py`, `api/schemas.py`, `api/simulation.py`, `workflows/design.py`, `workflows/simulation.py`, `workflows/utility.py`)**: Extended `DesignLossRequest` on `pvsyst_simulate_design` (without affecting non-design `LossRequest`) to accept native `soiling` (scalar `%` or 12 monthly values), `unavailability` (`none` / `periods` / seeded `random`), and `dc_wiring_loss_pct` (`[0, 99)` STC ohmic loss, computing exact per-subarray `RSCablageCh` from final PAN STC and string counts). Added top-level `loss_baseline_disclosure` reporting effective soiling, outages, ageing, and DC wiring provenance (`explicit`/`inherited`/`synthesized`/`unknown`) and disclosing `"Soiling is 0% and no system outages are scheduled."` on zero-baseline runs. Rejected conflicting `dc_wiring_loss_pct` + `apply_cabling_feedback=true` and unsupported `stand_alone` extended losses at preflight.

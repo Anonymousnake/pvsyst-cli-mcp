@@ -47,7 +47,6 @@ _HIGH_SEVERITY_RED_CODES = frozenset({
     "STANDALONE_LOL_HIGH",
 })
 _SYNTHETIC_WEATHER_SOURCES = frozenset({"synthetic_template", "monthly_synthetic", "synthetic", "unknown"})
-_SYNTHETIC_LOAD_SOURCES = frozenset({"synthetic_template", "constant", "daily_template", "synthetic"})
 _VERIFIED_TRUST_TIERS = frozenset({"datasheet_verified", "manufacturer_verified", "verified"})
 MIN_ENGINEERING_GRADE_RULES = 3
 
@@ -281,6 +280,7 @@ def evaluate_verification_gate(
     expected_bess_rte_pct: float | None = None,
     usable_bess_kwh: float | None = None,
     provenance: dict[str, Any] | None = None,
+    _bound_inputs: dict[str, Any] | None = None,
     selection_meta: dict[str, Any] | None = None,
     current_sizing: dict[str, Any] | None = None,
     selection_top_candidates: list[dict[str, Any]] | None = None,
@@ -364,6 +364,10 @@ def evaluate_verification_gate(
     used_generic = bool(sel.get("used_generic_fallback"))
 
     comp_entries = [c for c in (prov.get("components") or ()) if isinstance(c, dict)]
+    if _bound_inputs:
+        comp_entries.extend(_bound_inputs["components"])
+    else:
+        assumptions_disclosure.append("Component, weather and applicable load sources are not bound to this simulation run.")
     for comp in comp_entries:
         role = str(comp.get("role") or "component")
         cid = str(comp.get("component_id") or comp.get("name") or role)
@@ -395,18 +399,18 @@ def evaluate_verification_gate(
             "Selection used unverified workspace Generic fallback; final investment conclusion blocked.",
         )
 
-    weather_src = str(prov.get("weather_source") or "").strip().lower()
+    weather_src = str(prov.get("weather_source") or (_bound_inputs or {}).get("weather_source") or "").strip().lower()
     if weather_src in _SYNTHETIC_WEATHER_SOURCES:
         msg = f"Weather input uses non-measured source '{weather_src}'; treat yield as preliminary."
         add_flag(yellow_flags, "SYNTHETIC_WEATHER_SOURCE", "provenance", msg)
         assumptions_disclosure.append(msg)
-    elif not weather_src:
+    elif weather_src not in ("measured", "measured_8760"):
         assumptions_disclosure.append(
-            "Weather source provenance was not supplied; downgraded from engineering_grade to preliminary_with_assumptions."
+            "Measured weather source was not confirmed; downgraded from engineering_grade to preliminary_with_assumptions."
         )
 
     load_src = str(prov.get("load_source") or "").strip().lower()
-    if load_src in _SYNTHETIC_LOAD_SOURCES:
+    if load_src and load_src not in ("measured", "measured_8760"):
         msg = f"Load profile uses template/simplified source '{load_src}' rather than measured 8760 hourly data."
         add_flag(yellow_flags, "SYNTHETIC_LOAD_PROFILE", "provenance", msg)
         assumptions_disclosure.append(msg)
@@ -489,6 +493,7 @@ def evaluate_verification_gate(
         "red_flags": red_flags,
         "yellow_flags": yellow_flags,
         "assumptions_disclosure": assumptions_disclosure,
+        "bound_inputs": _bound_inputs,
         "bess_audit": bess_audit,
         "bounded_retry_proposal": retry_proposal,
     }
@@ -527,7 +532,9 @@ def merge_verification_gates(
     assumptions = list(dict.fromkeys(assumptions))
 
     # Caller requesting blocked_diagnostic_only is respected; caller can NEVER downgrade a server red gate
-    if supplied_gate.get("confidence_tier") == "blocked_diagnostic_only" and not red_flags:
+    if (supplied_gate.get("confidence_tier") == "blocked_diagnostic_only" or supplied_gate.get("traffic_light") == "red"
+            or supplied_gate.get("allow_investment_conclusion") is False
+            or supplied_gate.get("suppress_headline_economics") is True) and not red_flags:
         red_flags.append({
             "code": "SUPPLIED_BLOCKED_GATE",
             "source": "supplied",
@@ -547,6 +554,9 @@ def merge_verification_gates(
         v_zh = server_gate["verdict_zh"]
         v_en = server_gate["verdict_en"]
 
+    if any(flag["code"] == "BESS_VERIFICATION_INCOMPLETE" for flag in red_flags):
+        v_zh = "储能复核未得到可比的合格方案。投资结论已暂停，请检查复核范围、数据完整性和诊断结果。"
+        v_en = "No comparable storage candidate passed verification. Investment conclusions are withheld pending review."
     return {
         **server_gate,
         "traffic_light": traffic_light,

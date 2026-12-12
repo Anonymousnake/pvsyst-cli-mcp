@@ -294,7 +294,7 @@ class ZeroTemplateAgeingTests(unittest.TestCase):
         # 2. Standalone ageing_batch_csv + combined with hourly TOU csv_name (keeps TOU settlement!)
         bcsv = _make_batch_ageing_csv(
             self.ws / "UserBatch" / "Age_BatchResults.CSV",
-            [("SIM_1", 1, 100.0, ""), ("SIM_2", 10, 95.0, ""), ("SIM_3", 25, 87.5, ""), ("SIM_4", 30, 0.0, "Error: skip")],
+            [("SIM_1", 1, 100.0, ""), ("SIM_2", 10, 95.0, "Warning: The inverter power is slightly oversized."), ("SIM_3", 25, 87.5, ""), ("SIM_4", 30, 0.0, "Error: skip")],
             unit="MWh",
         )
         standalone = evaluate_economics(
@@ -359,6 +359,8 @@ class ZeroTemplateAgeingTests(unittest.TestCase):
             "tariff": {"mode": "feed_in", "feed_in_tariff": 0.45},
             "sensitivity": {"enabled": True, "variation_pct": 10.0},
         }
+        source = self.ws / "Projects" / "FsStudy.VC0"
+        original = source.read_bytes()
         prev = run_feasibility_study(self.cli, self.store, spec=spec, dry_run=True)
         self.assertEqual(prev["status"], "ready")
         self.assertEqual(prev["executive_summary"]["estimated_cli_calls"], 1)
@@ -381,7 +383,15 @@ class ZeroTemplateAgeingTests(unittest.TestCase):
             done = run_feasibility_study(cli_run, self.store, spec=spec, dry_run=False, confirm=True)
         self.assertEqual(done["status"], "completed")
         self.assertEqual(done["ageing_sweep"]["completed_count"], 3)
-        self.assertEqual(self.store.inspect_parameters("FsStudy.PRJ", "VC0")["ageing"]["mode"], "mounted")
+        self.assertEqual(source.read_bytes(), original)
+        target = done["ageing_sweep"]["variant"]
+        self.assertNotEqual(target, "VC0")
+        self.assertEqual(self.store.inspect_parameters("FsStudy.PRJ", target)["ageing"]["mode"], "mounted")
+        with patch.object(cli_run, "license_info", return_value={"status": "ACTIVE"}), \
+             patch.object(cli_run, "run_simulation", side_effect=OSError("interrupted")):
+            with self.assertRaisesRegex(ValueError, "interrupted"):
+                run_feasibility_study(cli_run, self.store, spec=spec, dry_run=False, confirm=True)
+        self.assertEqual(source.read_bytes(), original)
         self.assertEqual(done["economics"]["scenarios"][0]["degradation_source"], "ageing_curve")
         sched = done["economics"]["scenarios"][0]["financials"]["cashflow_schedule"]
         self.assertAlmostEqual(sched[9]["degradation_factor"], 133000.0 / 140000.0, places=4)
