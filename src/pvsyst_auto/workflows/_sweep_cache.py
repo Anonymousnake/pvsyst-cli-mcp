@@ -11,12 +11,14 @@ import hashlib
 import json
 import math
 import os
+import re
 from pathlib import Path
 import tempfile
 import time
 from typing import Any
 
 from pvsyst_auto.project.paths import workspace_state_dir
+from pvsyst_auto._accel import EXPECTED_RUST_CORE_VERSION
 
 _CACHE_SUBDIR = "sweep_cache"
 _MAX_CACHE_ENTRIES = 5000
@@ -35,16 +37,6 @@ def get_sweep_cache_dir(workspace: Path) -> Path:
     return root
 
 
-def _sha256_file_if_exists(path: Path | None) -> str:
-    if path is None or not path.is_file():
-        return "missing"
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        while chunk := fh.read(65536):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def compute_scenario_fingerprint(
     *,
     variant_bytes: bytes,
@@ -56,7 +48,7 @@ def compute_scenario_fingerprint(
     """Compute a deterministic SHA-256 fingerprint for one parametric PVsystCLI scenario."""
     norm_vc = b"\n".join(line.rstrip(b"\r") for line in variant_bytes.splitlines())
     payload = {
-        "schema": 2,
+        "schema": 3, "solver": EXPECTED_RUST_CORE_VERSION,
         "cli_version": str(cli_version or ""),
         "vc_sha256": hashlib.sha256(norm_vc).hexdigest(),
         "params": {str(k): scenario_params[k] for k in sorted(scenario_params)},
@@ -219,51 +211,41 @@ def fit_and_rank_surrogate(
 
 
 def _variant_fingerprint_context(cli: Any, proj: str, var: str) -> tuple[bytes, dict[str, str], str]:
-    """Read .PRJ, .VCi, referenced weather (.MET/.SIT), and referenced component (.PAN/.OND/.BTR/.GEN) hashes."""
+    """Resolve native file references. A missing input must never produce a reusable key."""
+    from pvsyst_auto.workflows._progress_checkpoint import _collect_input_hashes, _is_contained_file
     ws = Path(cli.workspace)
-    prj_path = ws / "Projects" / proj
-    vc_path = ws / "Projects" / f"{Path(proj).stem}.{var}"
-    prj_bytes = prj_path.read_bytes() if prj_path.is_file() else b""
-    vc_bytes = vc_path.read_bytes() if vc_path.is_file() else b""
-    combined_bytes = prj_bytes + b"\n---VC---\n" + vc_bytes
-    dep_hashes: dict[str, str] = {}
-    ref_map = (
-        (("MeteoFileName=", "MeteoFile="), "Meteo"),
-        (("SiteFile=", "SiteFileName="), "Sites"),
-        (("PVModule=",), "ComposPV/PVmodules"),
-        (("GInverter=", "PVInverter="), "ComposPV/Inverters"),
-        (("Battery=", "BattFile=", "BatteryFile="), "ComposPV/Batteries"),
-        (("Generator=", "GenFile=", "GensetFile="), "ComposPV/Gensets"),
-    )
-    for blob in (prj_bytes, vc_bytes):
-        for ln in blob.decode("latin-1", errors="replace").splitlines():
-            s = ln.strip()
-            if "=" not in s:
-                continue
-            key, _, val = s.partition("=")
-            fn = val.strip()
-            if not fn:
-                continue
-            kp = key.strip() + "="
-            for prefixes, folder in ref_map:
-                if kp in prefixes:
-                    dep_hashes[f"{folder}/{fn}"] = _sha256_file_if_exists(ws / folder / fn)
-                    break
-            if key.strip() == "NomF":
-                low = fn.lower()
-                for ext, folder in (
-                    (".met", "Meteo"), (".sit", "Sites"), (".pan", "ComposPV/PVmodules"),
-                    (".ond", "ComposPV/Inverters"), (".btr", "ComposPV/Batteries"),
-                    (".gen", "ComposPV/Gensets"), (".hor", "Horizons"), (".csv", "UserData"),
-                ):
-                    if low.endswith(ext):
-                        dep_hashes[f"{folder}/{fn}"] = _sha256_file_if_exists(ws / folder / fn)
-                        break
+    files = (ws / "Projects" / proj, ws / "Projects" / f"{Path(proj).stem}.{var}")
+    if not all(_is_contained_file(ws, path) for path in files):
+        raise ValueError("Unresolved native project or variant")
+    blobs = [path.read_bytes() for path in files]
+    refs = []
+    for blob in blobs:
+        for line in blob.decode("utf-8-sig").splitlines():
+            name = line.partition("=")[2].strip()
+            if name:
+                refs.append(name)
+    deps = _collect_input_hashes(ws, refs)
     try:
-        cli_ver = str(cli.version() or "")
+        version = str(cli.version() or "")
     except Exception:
-        cli_ver = ""
-    return combined_bytes, dep_hashes, cli_ver
+        version = ""
+    return b"\n---VC---\n".join(blobs), deps, version
+
+
+def sweep_fingerprints(cli, proj, var, expanded, res_vars):
+    from pvsyst_auto.workflows._progress_checkpoint import _collect_input_hashes
+    try:
+        native, deps, version = _variant_fingerprint_context(cli, proj, var)
+        if not re.search(r"rev\.?\s*\d+", version, re.I):
+            return []
+        params = [sc.get("parameters") or sc.get("params") or {} for sc in expanded]
+        deps.update(_collect_input_hashes(Path(cli.workspace), params))
+        if not {".met", ".sit", ".pan", ".ond"}.issubset({Path(k).suffix.lower() for k in deps}):
+            return []
+        return [compute_scenario_fingerprint(variant_bytes=native, scenario_params=sc, result_variables=res_vars,
+                                             weather_hashes=deps, cli_version=version) for sc in params]
+    except (ValueError, OSError):
+        return []
 
 
 def try_serve_cached_sweep(
@@ -280,14 +262,9 @@ def try_serve_cached_sweep(
     rank_fn: Any,
 ) -> tuple[dict[str, Any] | None, list[str]]:
     """Return ``(cached_result, fingerprints)``; cached_result is non-None when 100% of scenarios hit cache."""
-    vc_bytes, dep_hashes, cli_ver = _variant_fingerprint_context(cli, proj, var)
-    fps = [
-        compute_scenario_fingerprint(
-            variant_bytes=vc_bytes, scenario_params=sc.get("parameters") or sc.get("params") or {},
-            result_variables=res_vars, weather_hashes=dep_hashes, cli_version=cli_ver,
-        )
-        for sc in expanded
-    ]
+    fps = sweep_fingerprints(cli, proj, var, expanded, res_vars)
+    if not fps:
+        return None, []
     parsed_scenarios: list[dict[str, Any]] = []
     for sc, fp in zip(expanded, fps):
         hit = load_cached_scenario(Path(cli.workspace), fp)

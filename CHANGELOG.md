@@ -2,9 +2,10 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
-## Unreleased
+## v0.60.0 — Verified recommendations and reliable batch recovery
 
 - Separate the storage screening winner from the comparable, re-ranked recommendation. Apply the same diagnostic gate to study summaries and reports. Require run-bound source evidence for engineering-grade conclusions.
+- Reject ambiguous parameter columns and bypass sweep caching if input hashes or the native CLI build cannot be established.
 - Validate batch identities, echoed settings and requested metrics before ranking or resuming. Keep ageing sweeps on isolated variants and check the requested year set. Bind cached results to the CLI build and actual input files.
 - Add `differences.md` and `replay.json` to engineering deliveries, including paired native baselines when available. Report measured transformer losses only when present in the native output.
 - Reconcile aligned no-storage, solar-charge and grid-enabled billing periods through `pvsyst_evaluate_economics`. Distinguish contracted capacity charges from potential demand savings. See [evidence and settlement examples](docs/decision-evidence.md).

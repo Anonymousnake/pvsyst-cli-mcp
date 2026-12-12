@@ -213,8 +213,12 @@ class TestV022DatasheetTrackerCacheMcpApp(unittest.TestCase):
             (ws / "Projects").mkdir(parents=True)
             (ws / "Meteo").mkdir(parents=True)
             (ws / "ComposPV" / "PVmodules").mkdir(parents=True)
+            (ws / "Sites").mkdir(exist_ok=True)
+            (ws / "Sites/Demo.SIT").write_text("SITE_V1")
+            (ws / "ComposPV/Inverters").mkdir(exist_ok=True)
+            (ws / "ComposPV/Inverters/Inv.OND").write_text("INV_V1")
             (ws / "Projects" / "Demo.PRJ").write_text("SiteFile=Demo.SIT\nMeteoFileName=Demo.MET\n", encoding="utf-8")
-            (ws / "Projects" / "Demo.VC1").write_text("Version=8.1.7\nNomF=ModA.PAN\n", encoding="utf-8")
+            (ws / "Projects" / "Demo.VC1").write_text("Version=8.1.7\nNomF=ModA.PAN\nGInverter=Inv.OND\n", encoding="utf-8")
             met_path = ws / "Meteo" / "Demo.MET"
             pan_path = ws / "ComposPV" / "PVmodules" / "ModA.PAN"
             met_path.write_text("MET_V1\n", encoding="utf-8")
@@ -223,7 +227,7 @@ class TestV022DatasheetTrackerCacheMcpApp(unittest.TestCase):
             class _FakeCli:
                 workspace = ws
                 def version(self) -> str:
-                    return "8.1.7"
+                    return "PVsystCLI 8.1.7 (rev. 49382)"
 
             cli = _FakeCli()
             with patch.dict(os.environ, {"PVSYST_STATE_DIR": str(state_dir)}):
@@ -387,6 +391,8 @@ class TestV022DatasheetTrackerCacheMcpApp(unittest.TestCase):
             (ws / "Projects").mkdir(parents=True)
             (ws / "ComposPV" / "Batteries").mkdir(parents=True)
             (ws / "ComposPV" / "Gensets").mkdir(parents=True)
+            (ws / "Sites").mkdir(exist_ok=True)
+            (ws / "Sites/S.SIT").write_text("SITE_V1")
             (ws / "Projects" / "P.PRJ").write_text("SiteFile=S.SIT\n", encoding="utf-8")
             (ws / "Projects" / "P.VC1").write_text("BatteryFile=B1.BTR\nGensetFile=G1.GEN\n", encoding="utf-8")
             (ws / "ComposPV" / "Batteries" / "B1.BTR").write_text("BTR_V1\n", encoding="utf-8")

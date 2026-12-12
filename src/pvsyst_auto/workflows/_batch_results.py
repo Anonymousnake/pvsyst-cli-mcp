@@ -13,6 +13,10 @@ def submission_issues(parsed, planned, columns, descriptors):
     expected = {item["id"]: item for item in planned}
     counts = Counter(row["id"] for row in rows)
     issues = []
+    echoes = Counter(parsed.get("parameter_columns", []))
+    for column, count in echoes.items():
+        if count > 1:
+            issues.append(f"Ambiguous repeated batch parameter {column!r}")
     for kind, ids in (("missing", expected.keys() - counts.keys()),
                       ("unexpected", counts.keys() - expected.keys()),
                       ("duplicate", {sid for sid, n in counts.items() if n > 1})):

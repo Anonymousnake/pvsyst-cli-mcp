@@ -712,6 +712,14 @@ def run_batch_sweep(
             with rvt_path.open("xb") as fh:
                 fh.write(rvt_bytes)
 
+            def cache_completed(response):
+                if not cache_fps or response.get("status") != "completed" or response.get("warnings"):
+                    return
+                from pvsyst_auto.workflows._sweep_cache import persist_sweep_cache, sweep_fingerprints
+                if cache_fps == sweep_fingerprints(cli, proj, var, expanded, res_vars):
+                    response["cache_stored"] = persist_sweep_cache(Path(cli.workspace), fingerprints=cache_fps,
+                                                                   final_result=response, expanded=expanded)
+
             if eff_background:
                 job_id = sweep_name
                 job_path = workspace_file(cli.workspace, "UserBatch", f"{job_id}_job.json", ".json")
@@ -761,9 +769,7 @@ def run_batch_sweep(
                             base_snapshot, sim=sim_bg, res_vars=res_vars, expanded=expanded,
                             sort_metric=sort_metric, sort_descending=sort_descending, extra_warnings=preflight_warnings,
                         )
-                        if use_cache and cache_fps and not export_hourly:
-                            from pvsyst_auto.workflows._sweep_cache import persist_sweep_cache
-                            final_res["cache_stored"] = persist_sweep_cache(Path(cli.workspace), fingerprints=cache_fps, final_result=final_res, expanded=expanded)
+                        cache_completed(final_res)
                     except (ValueError, OSError, PVsystError) as exc:
                         final_res = dict(base_snapshot)
                         final_res["status"] = "failed"
@@ -818,9 +824,7 @@ def run_batch_sweep(
                 sort_descending=sort_descending,
                 extra_warnings=preflight_warnings,
             )
-            if use_cache and cache_fps and not export_hourly:
-                from pvsyst_auto.workflows._sweep_cache import persist_sweep_cache
-                final_res["cache_stored"] = persist_sweep_cache(Path(cli.workspace), fingerprints=cache_fps, final_result=final_res, expanded=expanded)
+            cache_completed(final_res)
             return final_res
         except (ValueError, OSError, PVsystError) as exc:
             result["issues"].append(str(exc))

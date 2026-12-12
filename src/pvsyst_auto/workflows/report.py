@@ -551,7 +551,7 @@ def generate_report(
         if evaluate_verification_gate(sc.get("strict_diagnostics") or sc["diagnostics"], provenance=provenance)["red_count"] > 0
     }
     from pvsyst_auto.workflows._run_evidence import evaluate_run_gate
-    server_gate = evaluate_run_gate(primary.get("strict_diagnostics") or primary_diag, provenance=provenance, store=store,
+    server_gate = evaluate_run_gate(primary.get("strict_diagnostics") or primary["diagnostics"], provenance=provenance, store=store,
                                     csv_path=primary["csv_paths"][0] if len(primary["csv_paths"]) == 1 else None,
                                     project=primary["project"], variant=primary["variant"])
     active_gate = merge_verification_gates(server_gate, verification_gate) if verification_gate is not None or provenance is not None or server_gate["red_count"] > 0 else None
