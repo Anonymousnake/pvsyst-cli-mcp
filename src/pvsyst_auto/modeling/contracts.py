@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-SOLVER_VERSION = "0.66.0"
+SOLVER_VERSION = "0.67.0"
 COMPILER_VERSION = "pvsyst_8.1.7_v1"
 
 

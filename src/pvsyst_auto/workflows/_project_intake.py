@@ -145,7 +145,7 @@ def decision_brief(spec, report):
 def resolve_bundle(workspace, spec):
     """Resolve each group against one immutable set of extracted rows in inspection mode."""
     config = spec.get('design_sources') or {}
-    if not config.get('inspect_only') or config.get('group'):
+    if not config or (not config.get('inspect_only') and not spec.get('network')) or config.get('group'):
         return resolve_design_facts(workspace, spec)
     initial = {'sources':[], 'issues':[], 'questions':[], 'warnings':[]}
     rows = _collect(Path(workspace), config, initial)
@@ -162,6 +162,9 @@ def resolve_bundle(workspace, spec):
         else:
             for group in report['groups']:
                 draft = {**spec,'design_sources':{**config,'group':group}}
+                if spec.get('network'):
+                    for field in ('tilt','azimuth','target_dc_kw','network'):
+                        draft.pop(field, None)
                 resolved, sub = resolve_design_facts(workspace, draft, collected=collected)
                 if not sub['issues']:
                     try:

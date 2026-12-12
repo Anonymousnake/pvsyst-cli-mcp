@@ -556,6 +556,12 @@ def run_utility_design(
                     "fallback_reason": shd_mppt.get("fallback_reason") or shd_mppt.get("subarray_write_reason") or shd_mppt.get("reason"),
                 }
 
+    if capacity_plan.get('network_assets'):
+        from pvsyst_auto.workflows._network_design import verify_network_assets
+        try:
+            assets.update(verify_network_assets(store,capacity_plan))
+        except (ValueError,OSError) as exc:
+            issue('network',exc)
     result["inputs"] = assets
     bind_design_evidence(result, design_evidence, weather_report)
     if result["issues"]:
@@ -603,7 +609,7 @@ def run_utility_design(
             from pvsyst_auto.workflows._fixed_design import check_fixed_readback
             check_fixed_readback(store, new_project, variant, tilt=spec["tilt"], azimuth=spec["azimuth"],
                 pan=pan_name, ond=ond_name, rows=capacity_plan["subarray_allocations"], losses=spec.get("losses") or {},
-                evidence=design_evidence, albedo=spec.get("monthly_albedo"))
+                evidence=design_evidence, albedo=spec.get("monthly_albedo"), planes=spec.get("fixed_planes"))
         elif scope != "fixed_unshaded_grid" and design_evidence is not None:
             from pvsyst_auto.workflows._spatial_evidence import ground_readback
             design_evidence["saved_readback"] = ground_readback(store, new_project, variant, spec, capacity_plan,
@@ -726,6 +732,9 @@ def run_utility_design(
                 weather_report=weather_report,
                 validate_output=_validate_utility,
             )
+            if (design_evidence or {}).get('source_report', {}).get('networks'):
+                from pvsyst_auto.engineering.network_meters import native_coverage
+                result['native_meter_coverage'] = native_coverage(paths['csv'], design_evidence, capacity_plan)
             if trf_spec and design_evidence is not None:
                 from pvsyst_auto.engineering.ac_balance import reconcile_ac
                 terms = []

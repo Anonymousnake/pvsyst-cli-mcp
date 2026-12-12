@@ -35,7 +35,7 @@ MeterCodes = Annotated[list[StrictStr | StrictNum], Field(max_length=64)]
 class MeterScope(BaseModel):
     """Physical coverage of an aggregate native export or an interval meter."""
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    kind: Literal["project", "inverter", "subarray", "string"]
+    kind: Literal["project", "inverter", "subarray", "string", "ac_meter"]
     id: Annotated[StrictStr, Field(min_length=1, max_length=120)]
 
 
@@ -48,6 +48,7 @@ class MeterComparisonRequest(BaseModel):
     boundary: Literal["grid_ac", "inverter_ac", "array_dc"] = Field(
         description="grid_ac uses E_Grid, inverter_ac uses EOutInv, and array_dc uses EArray."
     )
+    scope_manifest: StrictStr | None = None
     simulation_scope: MeterScope | None = None
     meter_scope: MeterScope | None = None
     timestamp_column: StrictStr
@@ -112,7 +113,18 @@ def pvsyst_read_results(
         meter = result_path(meter_comparison.folder, meter_comparison.csv_name)
         if target == meter:
             raise ValueError("Meter and simulation must be distinct files")
-        comparison = compare_meter(target, meter, folder, meter_comparison)
+        checked = None
+        options = meter_comparison
+        if options.scope_manifest is not None:
+            from pvsyst_auto.engineering.network_meters import verify_meter_manifest
+            scope = options.simulation_scope
+            if scope is None or scope != options.meter_scope or scope.kind == 'project':
+                raise ValueError('For a scope_manifest supply the same non-project meter and simulation scopes')
+            checked = verify_meter_manifest(variant_store().workspace,target,options.scope_manifest,scope,options.boundary)
+            options = options.model_copy(update={'simulation_scope':None,'meter_scope':None})
+        comparison = compare_meter(target, meter, folder, options)
+        if checked:
+            comparison['physical_coverage'] = checked
         meter_metadata = meter_comparison.model_dump(
             exclude={"boundary", "meter_scope", "simulation_scope", "simulation_timezone", "simulation_step_minutes", "interval_minutes"}
         )

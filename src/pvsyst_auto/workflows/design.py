@@ -40,7 +40,7 @@ SITE_OPTIONS = ("site-name", "altitude", "timezone", "country-code")
 LOCATION_FIELDS = ("latitude", "longitude", "site_label", "altitude", "timezone_name")
 ISO_COUNTRY = re.compile(r"[A-Z]{2}")
 DIGEST_HEX = re.compile(r"[0-9a-fA-F]{64}")
-SPEC_KEYS = frozenset(("purpose", "monthly_albedo", "scope", "sizing_mode", "auto_sizing", "new_project", "year", "target_dc_kw", "tilt", "azimuth",
+SPEC_KEYS = frozenset(("fixed_planes", "purpose", "monthly_albedo", "scope", "sizing_mode", "auto_sizing", "new_project", "year", "target_dc_kw", "tilt", "azimuth",
     "input_provenance", "module", "inverter", "template_project", "variant", "capacity", "electrical_design", "losses",
     "weather", "report_pages", "report_language", "ground_layout", "bifacial", "transformers", "standalone",
     "p50_p90", "horizon", "subarrays", "shade_aware_mppt", "shade_mppt_groups", "expected_design_digest", "edit", "variant_policy", "zones"))
@@ -854,7 +854,7 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
     result["artifacts"]["project_preparation" if prepare_only else "simulate"] = dict(simulation.get("artifacts") or {})
     result["metrics"] = simulation.get("metrics")
     for k in ("design_temperatures_c", "project_temperatures_c", "weather_comparison", "weather_provenance",
-              "report_status", "simulation_status", "preserved_csv",
+              "native_meter_coverage", "report_status", "simulation_status", "preserved_csv",
               "diagnostics", "bifacial_metrics", "electrical_shading_metrics", "utility_summary", "shading_outcome", "p50_p90",
               "generated_meteo", "generated_meteo_sha256", "synthetic_rebind_verified", "loss_baseline_disclosure"):
         if simulation.get(k) is not None: result[k] = simulation[k]

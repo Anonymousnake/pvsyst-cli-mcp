@@ -10,6 +10,8 @@ Windows 下配合本地 PVsyst 8 使用的 **100% 纯无头化（Headless）** M
 
 运行本项目需要本机已安装 PVsyst 并配置有效许可证。
 
+使用 `spec.network` [按分区求解接线](docs/physical-network.md)，核对多朝向组串、汇流箱、闲置端口、物理逆变器与表计覆盖范围。
+
 使用 `design_sources.inspect_only=true` [审阅工程资料包](docs/design-sources.md)。可按分区核对 Excel、单线图摘录和既有工程，补交资料后重新预检。
 
 [空间建模、气象与受控对照](docs/model-evidence.md)提供屋面分区、跟踪与双面回读、站方气象字典、计量范围、交流核账和灵敏度试验示例。早期工程如已配置低压线缆却出现全年零线损，请在新变体中重新应用线缆截面后核对。

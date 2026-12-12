@@ -111,6 +111,8 @@ def bind_design_evidence(result: dict, evidence: dict | None, weather_report: di
         from pvsyst_auto.workflows._spatial_evidence import spatial_coverage
         geometry.update(spatial_coverage(layout, plan, result.get("scope")))
         geometry["field_type"] = layout["field_type"]
+        if layout.get('fixed_planes'):
+            geometry['plane_count'] = geometry['orientation_count'] = len(layout['fixed_planes'])
         geometry["obstacle_count"] = layout.get("obstacle_count")
         if layout.get("dome") and layout.get("include_3d_scene"):
             geometry["row_count"] = layout["shed_count"]

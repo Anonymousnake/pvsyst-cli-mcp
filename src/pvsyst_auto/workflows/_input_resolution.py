@@ -16,8 +16,10 @@ def _issue(report, field, message):
 def resolve_project_inputs(store, spec, *, manifest=None):
     raw = spec.get('design_sources')
     wiring = spec.get('wiring')
-    if raw is None and wiring is None:
+    network = spec.get('network')
+    if raw is None and wiring is None and network is None:
         return spec, None
+    requested = {k:spec[k] for k in ('subarrays','electrical_design','capacity','template_project','wiring','edit','shade_aware_mppt','variant') if spec.get(k)}
     spec, report = resolve_bundle(store.workspace, spec)
     if manifest:
         report['manifest'] = manifest
@@ -27,6 +29,15 @@ def resolve_project_inputs(store, spec, *, manifest=None):
         except ValueError as exc:
             _issue(report, 'design_sources', exc)
     spec.pop('wiring', None)
+    spec.pop('network', None)
+    if network and requested:
+        _issue(report, 'network', 'Do not combine network with ' + ', '.join(requested))
+    if network and not report['issues']:
+        from pvsyst_auto.workflows._network_design import resolve_network
+        try:
+            resolve_network(store, spec, report, network)
+        except (ValueError, KeyError, OSError) as exc:
+            _issue(report, 'network', exc)
     if spec.get('scope') == 'stand_alone' or spec.get('zones') or spec.get('variant_policy') == 'independent':
         _issue(report, 'scope', 'Resolve design sources separately for each grid project')
     if spec.get('subarrays') and raw and 'purpose' not in spec and not wiring:
@@ -39,9 +50,9 @@ def resolve_project_inputs(store, spec, *, manifest=None):
             _resolve_wiring(store, spec, wiring, report)
         except (ValueError, KeyError, OSError) as exc:
             _issue(report, 'wiring', exc)
-    report['binding_sha256'] = hashlib.sha256(json.dumps([raw, manifest, wiring, report['sources'], report.get('equipment_matches')], sort_keys=True,
+    report['binding_sha256'] = hashlib.sha256(json.dumps([raw, manifest, wiring, network, report.get('network_hashes'), report['sources'], report.get('equipment_matches')], sort_keys=True,
         separators=(',', ':'), allow_nan=False).encode()).hexdigest()
-    if raw:
+    if raw or network:
         decision_brief(spec, report)
     return spec, report
 
@@ -108,6 +119,11 @@ def bind_source_evidence(report, spec, components):
         match = report.get('equipment_matches', {}).get(role, {}).get('selected')
         if match and match['sha256'] != components[kind].get('sha256'):
             raise ValueError(f'{role} changed after document matching')
+    for group in report.get('group_briefs',[]):
+        for role, kind in [('module','PAN'),('inverter','OND')]:
+            match = group.get('equipment_matches',{}).get(role,{}).get('selected')
+            if match and match['sha256'] != components[kind].get('sha256'):
+                raise ValueError(f'Equipment changed after matching group {group["group"]}')
     facts = {f['id']: f for f in report['facts']}
     for field, kind, key in [('module.pnom_wp','PAN','PNom'), ('inverter.nominal_ac_kw','OND','PNomConv'),
                               ('inverter.mppt_count','OND','NbMPPT'), ('inverter.max_dc_voltage_v','OND','VAbsMax')]:
@@ -121,6 +137,6 @@ def bind_source_evidence(report, spec, components):
 
 def summarize_sources(report):
     return {**{k:report[k] for k in ('issues','warnings','questions','review_required','selection','topology',
-                                     'groups','decision_summary','manifest','equipment_matches','applied','binding_sha256','wiring_search','wiring_constraints','requested_target_dc_kw') if k in report},
+                                     'groups','network_summary','decision_summary','manifest','equipment_matches','applied','binding_sha256','wiring_search','wiring_constraints','requested_target_dc_kw') if k in report},
             'source_count':len(report['sources']), 'fact_count':len(report['facts']),
             'conflicts': report['conflicts'][:20], 'conflict_count':len(report['conflicts'])}

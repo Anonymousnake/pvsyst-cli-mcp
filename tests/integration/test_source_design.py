@@ -78,6 +78,40 @@ class SourceDesignContracts(unittest.IsolatedAsyncioTestCase):
                     self.assertIn('sensitivity', str(result))
                 self.assertEqual(set(root.rglob('*')), initial)
 
+    async def test_physical_network_respects_locked_inputs_and_native_port_count(self):
+        from tests.unit.core.test_bifacial_utility import UTILITY_OND, UTILITY_PAN
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cli = root / 'PVsystCLI.exe'
+            cli.touch()
+            for folder,name,text in [('PVmodules','Mod.PAN',UTILITY_PAN),
+                                     ('Inverters','Inv.OND',UTILITY_OND.replace('    PMaxOUT=50','    IDCMax=60\n    PMaxOUT=50'))]:
+                path = root / 'ComposPV' / folder / name
+                path.parent.mkdir(parents=True)
+                path.write_text(text,encoding='utf8')
+            feeder = dict(id='A', ports=[{'mppt':1,'max_inputs':2}])
+            spec = dict(module={'file_name':'Mod.PAN'},inverter={'file_name':'Inv.OND'},purpose='as_built',
+                design_sources={'inspect_only':True,'sources':[{'id':'wiring','kind':'single_line','text':
+                    'Modules per string: 15\nString S1 -> A/MPPT 1\nString S2 -> A/MPPT 1\nString S3 -> A/MPPT 2'}]},
+                network=dict(mppt_max_operating_current_a=27,mppt_max_short_circuit_current_a=30,
+                    rating_reference='Controlled device limits',zones=[{'id':'Roof'}],inverters=[feeder]))
+            async with mcp_session(root, cli) as session:
+                async def inspect():
+                    err,res = decode_reply(await session.call_tool('pvsyst_simulate_design',{'spec':spec}))
+                    self.assertFalse(err,res)
+                    return res
+                first = await inspect()
+                self.assertEqual(first['status'],'inspected',first['issues'])
+                plan = first['design_facts']['networks'][0]['search']['recommended']
+                self.assertEqual((plan['module_count'],plan['inverter_count'],plan['string_count']),(45,1,3))
+                self.assertEqual([p['string_count'] for p in plan['mapping']['inverters'][0]['ports']],[2,1])
+                feeder['ports'][0]['max_inputs'] = 1
+                self.assertEqual((await inspect())['status'],'blocked')
+                feeder['ports'][0]['max_inputs'] = 2
+                spec['design_sources']['sources'][0]['text'] = 'Modules per string: 15\nString S1 -> A/MPPT 1'
+                self.assertEqual((await inspect())['status'],'blocked')
+                self.assertFalse(list(root.rglob('*.PRJ')))
+
     async def test_ambiguous_wiring_never_silently_selects_hardware(self):
         from tests.unit.core.test_bifacial_utility import UTILITY_OND, UTILITY_PAN
         with tempfile.TemporaryDirectory() as td:

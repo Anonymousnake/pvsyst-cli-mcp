@@ -5,6 +5,7 @@ from typing import Annotated, Any, Literal
 from pydantic import Field, StrictBool, StrictFloat, StrictInt, StrictStr, model_validator
 
 from pvsyst_auto.api.schemas_facts import DesignSources
+from pvsyst_auto.api.schemas_network import ProjectNetwork, FixedPlane
 from pvsyst_auto.engineering.design_trials import DesignSensitivity, DesignTrial
 from pvsyst_auto.api.schemas_economics import (
     BessSizingParams,
@@ -515,6 +516,8 @@ class SingleDesignRequest(_StrictModel):
     input_provenance: DesignInputProvenance | None = None
     wiring: WiringConstraints | None = None
     design_sources: DesignSources | None = None
+    network: ProjectNetwork | None = None
+    fixed_planes: Annotated[list[FixedPlane], Field(min_length=1, max_length=8)] | None = None
     sensitivity: DesignSensitivity | None = None
     capacity: CapacityRequest | None = None
     electrical_design: DesignEnvelopeRequest | None = None

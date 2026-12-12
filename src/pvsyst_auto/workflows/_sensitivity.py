@@ -36,6 +36,8 @@ def _incompatible(spec):
 
 def _alternative(spec, trial, number):
     parameter = trial['parameter']
+    if parameter == 'tilt' and spec.get('fixed_planes'):
+        raise ValueError('Choose a specific plane for a tilt comparison in a separate design')
     part, key = _FIELDS[parameter]
     alternative = deepcopy(spec)
     alternative.pop('expected_design_digest', None)

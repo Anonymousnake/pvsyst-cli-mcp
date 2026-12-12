@@ -2,6 +2,12 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.67.0 — Physical wiring and meter boundaries
+
+- Plan nonuniform MPPT loads from zone inventories, labelled strings, per-port constraints, combiner ratings and physical inverters. Withhold ambiguous as-built designs and disclose bounded search results.
+- Generate multi-plane fixed projects with distinct equipment circuits. Verify native subarray counts, angles, device names, power sharing and approved equivalents for unused inputs.
+- Bind comparable local meter IDs to complete native exports and require independent exports for partial branches. See [physical network design](docs/physical-network.md).
+
 ## v0.66.0 — Project document intake and revision control
 
 - Inspect multiple schedules and drawings together. Bind supplementary evidence, exact component matches, existing project metadata and selected revisions to a design preflight.

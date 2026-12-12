@@ -4,6 +4,8 @@
 
 ---
 
+可用 [network](physical-network.md) 求解分区、多朝向、非均匀 MPPT 和汇流箱接线。
+
 [资料与接线指南](design-sources.md)涵盖 `design_sources` 证据、`wiring` 选型约束、已建固定阵列的显式 `capacity` 与 `subarrays` 组合，以及 CIS 适用范围。扫描页需提供定位摘录。
 
 [空间建模、气象与受控对照](model-evidence.md)说明屋面分区回读、站方 CSV、交流损耗与按预算执行单因素试验的方法。
@@ -296,7 +298,7 @@ async def check_design(session, spec):
   ```sh
   python -m pip install build
   python -m build
-  python -m pip install dist/pvsyst_cli_mcp-0.66.0-cp310-abi3-*.whl
+  python -m pip install dist/pvsyst_cli_mcp-0.67.0-cp310-abi3-*.whl
   python scripts/ci_checks.py --workers auto --report dist/ci-report.json
   python scripts/run_tests.py --suite unit --exclude-ci-checks --workers auto --timings 10
   ```

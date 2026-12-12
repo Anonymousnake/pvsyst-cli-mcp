@@ -23,6 +23,20 @@ def normalize_fixed(spec: dict) -> dict:
     if purpose not in ('new_design', 'as_built'):
         raise ValueError('Choose as_built or new_design')
     rows = spec.get('subarrays')
+    planes = spec.get('fixed_planes')
+    if planes is not None:
+        if not fixed or not rows or not isinstance(planes,list) or not 1 <= len(planes) <= 8:
+            raise ValueError('Use one to eight fixed planes with locked wiring')
+        if {row.get('orientation_id',1) for row in rows} != set(range(1,len(planes)+1)):
+            raise ValueError('Every plane must have a connected subarray with a valid orientation ID')
+        for i, plane in enumerate(planes):
+            for key, lo, hi in [('tilt',0,90),('azimuth',-180,180)]:
+                value = plane.get(key) if isinstance(plane,dict) else None
+                if not is_finite_number(value) or not lo <= value <= hi or round(value,3) != value:
+                    raise ValueError(f'Invalid fixed plane {i+1} {key}')
+                if i==0 and spec.get(key,value)!=value:
+                    raise ValueError(f'{key} must match the first fixed plane')
+        spec = {**spec, **planes[0]}
     if spec.get('monthly_albedo') is not None:
         months = spec['monthly_albedo']
         if fixed and not rows:
@@ -56,7 +70,7 @@ def normalize_fixed(spec: dict) -> dict:
         if 'independent_mppt' in row and (not fixed or type(row['independent_mppt']) is not bool):
             raise ValueError('independent_mppt must be a boolean on a fixed array')
         if fixed or purpose == 'as_built':
-            if fixed and row.get('orientation_id', 1) != 1:
+            if fixed and not planes and row.get('orientation_id', 1) != 1:
                 raise ValueError('A fixed project uses orientation_id=1')
             n, m = row.get('n_string_ch'), row.get('n_inv_mppt')
             if type(n) is not int or type(m) is not int or m < 1 or n < 1 or n % m:
@@ -79,6 +93,9 @@ def normalize_fixed(spec: dict) -> dict:
 def fixed_capacity(store, spec, components, target, input_report=None):
     from pvsyst_auto.workflows.design_helpers import build_explicit_subarrays_plan, SUBARRAY_ENV_KEYS, _pan_float, _ond_field
     from pvsyst_auto.workflows.utility_validation import _pan_physical_fields, _ond_pnom_kw
+    if (input_report or {}).get('networks'):
+        from pvsyst_auto.workflows._network_design import fixed_network_capacity
+        return fixed_network_capacity(store,spec,components,target,input_report)
     pan, ond = components['PAN'], components['OND']
     env = {k: v for k, v in (spec.get('auto_sizing') or {}).items() if k in SUBARRAY_ENV_KEYS}
     capacity = spec.get('capacity')
@@ -106,7 +123,7 @@ def fixed_capacity(store, spec, components, target, input_report=None):
     if not all((_ond_field(inv, k) or 0) > 0 for k in ('VMppMin', 'VMPPMax', 'VAbsMax', 'NbMPPT', 'IDCMax')):
         raise ValueError('Explicit fixed wiring requires inverter MPPT voltage, absolute voltage, port count and DC current data')
     plan = build_explicit_subarrays_plan(store, pan, ond, spec['subarrays'], target_dc_kw=target,
-                                         orientations_count=1, enforce_mppt_window=True, declared_envelope=capacity, **env)
+                                         orientations_count=len(spec.get('fixed_planes') or [1]), enforce_mppt_window=True, declared_envelope=capacity, **env)
     if target and abs(target - plan['installed_dc_kw']) > 0.00050001:
         raise ValueError(f"Locked circuits give {plan['installed_dc_kw']} kWp, inconsistent with target_dc_kw={target}")
     if capacity and not capacity.get('min_dc_ac_ratio', 0) <= plan['installed_dc_kw']/plan['installed_ac_kw'] <= capacity['max_dc_ac_ratio']:
@@ -145,16 +162,18 @@ def fixed_capacity(store, spec, components, target, input_report=None):
 def synthesize_fixed(store, spec, *, pan_name, ond_name, site_name, met_name, plan, allow_missing_site,
                      allow_missing_met, horizon):
     losses = spec.get('losses') or {}
-    rows = [dict(row, pan_name=pan_name, ond_name=ond_name,
+    orientations = [{'id':i, 'field_type':'FixedPlane', 'tilt_deg':p['tilt'], 'azimuth_deg':p['azimuth']}
+                    for i,p in enumerate(spec.get('fixed_planes', []),1)] or None
+    rows = [dict(row, pan_name=row.get('pan_name',pan_name), ond_name=row.get('ond_name',ond_name),
                  lid_loss=losses.get('LIDLoss', 0), pmism_mpp=losses.get('PMismMPP'),
                  module_quality_loss=losses.get('ModuleQualityLoss')) for row in plan['subarray_allocations']]
     limits = design_limits(plan['design'])
     data = synthesize_project_and_variant(store, project_comment=Path(spec['new_project']).stem,
         site_name=site_name, met_name=met_name, tilt_deg=spec['tilt'], azimuth_deg=spec['azimuth'],
-        subarrays=rows, u_factor=losses.get('UFactor', 29), ageing=losses.get('ageing'),
+        subarrays=rows, orientations=orientations, u_factor=losses.get('UFactor', 29), ageing=losses.get('ageing'),
         p50_p90=spec.get('p50_p90'), horizon=horizon, limits=limits,
         allow_missing_site=allow_missing_site, allow_missing_met=allow_missing_met)
-    data['utility_summary'] = {'field_type': 'FixedPlane', 'bifacial_enabled': False, 'include_3d_scene': False,
+    data['utility_summary'] = {'field_type': 'FixedPlane', 'fixed_planes': orientations, 'bifacial_enabled': False, 'include_3d_scene': False,
         'physical_inverters': plan['physical_inverters'], 'subarray_allocations': plan['subarray_allocations'],
         'monthly_albedo': spec.get('monthly_albedo', [0.2]*12), 'module_count': plan['module_count'],
         'string_count': plan['string_count'], 'installed_dc_kw': plan['installed_dc_kw'], 'installed_ac_kw': plan['installed_ac_kw']}
@@ -192,13 +211,14 @@ def bind_fixed_design(workspace, spec, plan, template, evidence, result):
         raise ValueError('Design digest mismatch. Recheck device, template, weather, wiring, orientation and loss inputs before running')
 
 
-def check_fixed_readback(store, project, variant, *, tilt, azimuth, pan, ond, rows, losses, evidence, albedo=None):
+def check_fixed_readback(store, project, variant, *, tilt, azimuth, pan, ond, rows, losses, evidence, albedo=None, planes=None):
     """Compare the saved fields independently of the writer and fail before simulating a divergent design."""
     text, _ = store._text(store._read(store._path(project, variant)))
     blocks = list(objects(text.lstrip('\ufeff')))
     subs = [b for b in blocks if b.object_type == 'pvSubArray']
     orientations = store.inspect_parameters(project, variant)['orientations']
-    if len(orientations) != 1 or len(subs) != len(rows):
+    planes = planes or [{'tilt':tilt,'azimuth':azimuth}]
+    if len(orientations) != len(planes) or len(subs) != len(rows):
         raise ValueError('Unexpected saved subarray or orientation count')
     values = orientations[0]['values']
     if values.get('FieldType') != 'FixedPlane':
@@ -212,12 +232,17 @@ def check_fixed_readback(store, project, variant, *, tilt, azimuth, pan, ond, ro
         if not matches:
             raise ValueError(f'Saved {key}={actual!r} differs from planned {expected!r}')
         checked[key] = actual
-    check('FieldTilt', values['FieldTilt'], tilt, 0.00050001)
-    check('FieldAzim', values['FieldAzim'], azimuth, 0.00050001)
+    for position, (actual, requested) in enumerate(zip(orientations,planes),1):
+        values = actual['values']
+        if values.get('FieldType') != 'FixedPlane':
+            raise ValueError('Unexpected orientation type in native fixed project')
+        prefix = f'{position}.' if len(planes)>1 else ''
+        check(prefix+'FieldTilt', values['FieldTilt'], requested['tilt'], 0.00050001)
+        check(prefix+'FieldAzim', values['FieldAzim'], requested['azimuth'], 0.00050001)
     for idx, (sub, row) in enumerate(zip(subs, rows), 1):
         if 'independent_mppt' in row and bool(int(sub.one('Flags')[1].lstrip('$'), 16) & 0x400) != row['independent_mppt']:
             raise ValueError('Saved MPPT mode differs from the declared wiring')
-        required = {'PVModule': pan, 'GInverter': ond, 'NModSerie': row['n_mod_serie'],
+        required = {'PVModule': row.get('pan_name',pan), 'GInverter': row.get('ond_name',ond), 'NModSerie': row['n_mod_serie'],
                     'NStringCh': row['n_string_ch'], 'NInverter': row['n_inverter'], 'NInvMPPT': row['n_inv_mppt']}
         if 'power_sharing_inverter_id' in row:
             required['NoOrientation'] = row['orientation_id']

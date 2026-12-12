@@ -266,17 +266,21 @@ def pvsyst_simulate_design(
 ) -> dict:
     """Use as the default end-to-end entry for ONE new greenfield project (fixed_unshaded_grid, ground_sheds, ground_tracker, ground_dome, or stand_alone off-grid; use pvsyst_run_house_task for 3D rooftop houses).
     Combines component lookup, zero-template synthesis, sizing, optional 3D terrain/bifacial/MV-HV transformers, weather acquisition/preparation, full-year simulation, optional 3D WebGL preview (preview_html_name), and AutoCAD DXF/SLD export with 3D cabling-loss closed-loop re-simulation (apply_cabling_feedback=true).
-    For reconstruction use purpose=as_built with explicit strings. Use design_sources for labelled documents, XLSX, project files and vision excerpts. inspect_only reviews a bundle without execution. wiring searches uniform MPPT connections with declared port limits."""
+    For reconstruction use purpose=as_built with explicit strings. Use design_sources for labelled documents, XLSX, project files and vision excerpts. inspect_only reviews a bundle without execution. Use wiring for uniform MPPTs or network for labelled strings, combiners, multi-plane arrays and shared inverters."""
     from pvsyst_auto.workflows._progress_checkpoint import make_progress
     prog = make_progress(ctx)
     spec_dict = spec.model_dump(exclude_none=True)
     input_report = None
-    if spec.design_sources or spec.wiring:
+    if spec.design_sources or spec.wiring or spec.network:
         from pvsyst_auto.workflows._input_resolution import resolve_project_inputs, summarize_sources
         if spec.design_sources and "mode" not in spec.weather.model_fields_set:
             spec_dict.get("weather", {}).pop("mode", None)
         if spec.auto_sizing is not None:
             spec_dict["auto_sizing"] = spec.auto_sizing.model_dump(exclude_none=True, exclude_unset=True)
+        if spec.network:
+            for row, model in zip(spec_dict['network']['zones'], spec.network.zones):
+                if 'orientation_id' not in model.model_fields_set:
+                    row.pop('orientation_id', None)
         manifest = None
         if spec.design_sources:
             from pvsyst_auto.api.schemas_facts import expand_manifest
