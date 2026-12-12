@@ -234,17 +234,6 @@ class V051UnifiedModelingTests(unittest.TestCase):
             self.assertIsNone(p_lck)
             self.assertTrue(any(d.category == PHYSICAL_INFEASIBLE and d.blocking for d in d_lck), d_lck)
 
-            # expected_design_digest on unsupported fixed_unshaded_grid scope is blocked in _validate_spec
-            from pvsyst_auto.workflows.design import _validate_spec
-            spec_issues = _validate_spec({
-                "scope": "fixed_unshaded_grid", "new_project": "BadDg.PRJ", "year": 2024, "target_dc_kw": 10.0,
-                "tilt": 20.0, "azimuth": 0.0, "sizing_mode": "auto_from_components",
-                "expected_design_digest": s1.design_digest,
-                "module": {"file_name": "Lab440.PAN"}, "inverter": {"file_name": "Lab50.OND"},
-                "weather": {"mode": "existing", "sit_name": "A.SIT", "met_name": "A.MET"},
-            })
-            self.assertTrue(any(i.get("field") == "expected_design_digest" for i in spec_issues), spec_issues)
-
     def test_6_three_way_reconciliation_solved_preview_and_vc0_subarrays(self):
         with tempfile.TemporaryDirectory() as td:
             ws, store = self._setup_ws(td)

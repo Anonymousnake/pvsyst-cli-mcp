@@ -182,7 +182,7 @@ def pvsyst_run_simulation(
     allow_window_creation: StrictBool | None = None,
 ) -> dict:
     """Use to run PVsystCLI.exe directly on an ALREADY PREPARED project/variant (use pvsyst_simulate_design for end-to-end greenfield synthesis + weather + simulation).
-    Writes CSV/PDF outputs to Results or batch outputs to UserBatch/UserHourly."""
+    Dates use dots, e.g. start_date="2025.01.01" and end_date="2025.12.31". Writes CSV/PDF outputs to Results or batch outputs to UserBatch/UserHourly."""
     current = cli()
     with current._lock:
         options = dict(
@@ -204,6 +204,9 @@ def pvsyst_run_simulation(
         )
         # Pure filename/path/date/output checks run before any license query or help launch.
         current.preflight_run_simulation(project, variant, **options)
+        if not synthetic_weather and not batch_params_name:
+            from pvsyst_auto.workflows._simulation_weather import check_run_weather
+            check_run_weather(current.workspace, project, variant, met_name)
         from pvsyst_auto.project.paths import read_pending_synthetic_bootstrap
         pending = read_pending_synthetic_bootstrap(current.workspace, project) if synthetic_weather else None
         should_rebind = bool(
@@ -217,7 +220,12 @@ def pvsyst_run_simulation(
         license_state = current.license_info(allow_window_creation=allow_window_creation)
         if license_state.get("status") == "TRIAL" and license_state.get("remaining_executions") == 0:
             raise ValueError("PVsystCLI reports no remaining trial executions")
-        sim_result = current.run_simulation(project, variant, **options)
+        from pvsyst_auto.native.cli import PVsystReportError
+        try:
+            sim_result = current.run_simulation(project, variant, **options)
+        except PVsystReportError as exc:
+            return {**exc.result, "diagnostics": current._redact(exc.result["diagnostics"]),
+                    "report_error": current._redact(exc.result["report_error"]), "native_consumption_verified": False}
         if should_rebind and sim_result.get("csv"):
             from pvsyst_auto.project.synthesize import rebind_synthetic_meteo
             if not rebind_synthetic_meteo(variant_store(), project, site_name, Path(sim_result["csv"]), sim_result):
@@ -267,9 +275,13 @@ def pvsyst_simulate_design(
             spec_dict["auto_sizing"] = auto_unset
         else:
             spec_dict.pop("auto_sizing", None)
-    if apply_cabling_feedback and isinstance(spec_dict.get("losses"), dict) and spec_dict["losses"].get("dc_wiring_loss_pct") is not None:
+    elif spec.auto_sizing is not None:
+        for key in ("min_ambient_c", "min_operating_c", "max_operating_c"):
+            if key not in spec.auto_sizing.model_fields_set:
+                spec_dict["auto_sizing"].pop(key, None)
+    if apply_cabling_feedback and isinstance(spec_dict.get("losses"), dict) and any(spec_dict["losses"].get(key) is not None for key in ("dc_wiring_loss_pct", "dc_wiring")):
         raise ValueError(
-            "Cannot combine losses.dc_wiring_loss_pct with apply_cabling_feedback=true; "
+            "Cannot combine losses.dc_wiring_loss_pct or losses.dc_wiring with apply_cabling_feedback=true; "
             "choose either explicit STC DC wiring loss or 3D cabling-loss closed-loop feedback."
         )
     ws = cli().workspace

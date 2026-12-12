@@ -21,7 +21,8 @@ from typing import Iterator
 from pvsyst_auto.native import _winlaunch
 from pvsyst_auto.project.paths import (
     VARIANT_ID_RE, assert_no_pending_synthetic_bootstrap, project_name, project_root,
-    safe_filename, variant_id, workspace_file, workspace_folder,
+    native_path_for_io, native_workspace_layout, safe_filename, variant_id, workspace_file, workspace_folder,
+    workspace_load_error,
 )
 
 VERIFIED_VARIABLES = (
@@ -31,7 +32,7 @@ VERIFIED_VARIABLES = (
 VAR_GROUPS = {
     "energy": ("viGlobInc", "viGlobEff", "viEArray", "viE_Grid", "viPR"),
     "inverter_losses": ("viInvLoss", "viIL_Oper", "viIL_Pmin", "viIL_Vmin", "viIL_Pmax", "viILPmxSH", "viIL_Vmax", "viIL_Imax"),
-    "all_common": VERIFIED_VARIABLES,
+    "all_common": (*VERIFIED_VARIABLES, "viEOutInv"),
     "shading": (*VERIFIED_VARIABLES, "viGlobShd", "viShdElec"),
     "soiling": (*VERIFIED_VARIABLES, "viGlobSlg", "viSlgLoss"),
     "grid_limit": (*VERIFIED_VARIABLES, "viPGridLim", "viEGrdLim", "viEUnused", "viEOutInv"),
@@ -76,6 +77,19 @@ class PVsystError(RuntimeError):
         self.launch_diagnostics = launch_diagnostics
         from pvsyst_auto.native.error_diagnosis import diagnose_pvsyst_cli_error
         self.diagnosis = diagnose_pvsyst_cli_error(message, diagnostics)
+
+
+class PVsystReportError(PVsystError):
+    """Native simulation completed, but the requested PDF report failed."""
+
+    def __init__(self, issue: str, csv: Path | None, diagnostics: str, launches: list[dict], exit_code: int | None):
+        self.result = {"status": "report_failed", "stage": "report", "simulation_status": "completed",
+                       "report_status": "failed", "report_error": issue, "pdf": None,
+                       "csv": str(csv) if csv else None, "exit_code": exit_code,
+                       "diagnostics": diagnostics, "launch_diagnostics": launches}
+        saved = f" CSV preserved at {csv}." if csv else ""
+        message = f"Simulation completed; PDF report failed: {issue}.{saved}"
+        super().__init__(f"{message}\n{diagnostics}" if diagnostics else message, diagnostics, launches)
 
 
 def validate_report_pages(pages):
@@ -190,7 +204,7 @@ def _serialized(method):
 _NON_TRANSIENT_SIM_RE = re.compile(
     r"(?i)(no license|license expired|invalid command syntax|unknown command|unknown command line option|"
     r"simulation can\s*not be run|no weather data file assigned|invalid simulation dates|"
-    r"loading project .* failed|the site .* is not valid|the weather .* is not valid|"
+    r"loading (?:project|workspace) .* failed|does not contain a workspace|the site .* is not valid|the weather .* is not valid|"
     r"is in error|cannot be opened|does not exist|not found|"
     r"failed to load|\berror\s*:|you must define|should define)"
 )
@@ -411,7 +425,7 @@ class PVsystCLI:
     def _target_path(path: str | os.PathLike, suffix: str) -> Path:
         """Validate a new output path without creating its parent (pure check)."""
         item = Path(path).resolve()
-        if item.suffix.lower() != suffix or item.exists():
+        if item.suffix.lower() != suffix or native_path_for_io(item).exists():
             raise ValueError(f"Output must be a new {suffix} file")
         return item
 
@@ -466,8 +480,12 @@ class PVsystCLI:
                                  recompute_shading: bool | None = None, log_level: int | None = None,
                                  allow_window_creation: bool | None = None) -> dict:
         """Pure pre-launch checks for run_simulation: no mkdir, no output, no child CLI."""
+        if report_pdf is not None and allow_window_creation is False:
+            raise ValueError("Simulation preflight: native PDF requires allow_window_creation=true or unset; "
+                             "omit the PDF output to run CSV-only with windows disabled")
         if recompute_shading is True and allow_window_creation is False:
             raise ValueError("Shading recomputation requires allow_window_creation=true or unset")
+        layout = native_workspace_layout(self.workspace)
         project, variant = self._project_name(project), variant_id(variant)
         if project not in self.list_projects() or variant not in self.list_variants(project):
             raise ValueError("Project and variant must exist in the workspace")
@@ -507,7 +525,7 @@ class PVsystCLI:
             self._target_path(report_pdf, ".pdf")
         if batch_params:
             self._batch_outputs(inputs["batch-params-file"])
-        return {"project": project, "variant": variant, "inputs": inputs}
+        return {"project": project, "variant": variant, "inputs": inputs, "workspace_layout": layout}
 
     @_serialized
     def run_simulation(self, project: str, variant: str, *, sfi: str | os.PathLike | None = None,
@@ -560,27 +578,42 @@ class PVsystCLI:
             args.append(f"-rpf:{pdf_target}")
         batch_names, batch_before, batch_summary = self._batch_outputs(inputs["batch-params-file"]) if batch_params else ([], {}, None)
         transient_retries, transient_evidence, launch_diags, max_retries = 0, [], [], (0 if batch_params else self.max_transient_retries)
+        from pvsyst_auto.native._cli_diagnostics import append_launch_failure
+        from pvsyst_auto.native._report_output import report_issue
+
         while True:
             t0 = time.monotonic()
-            from pvsyst_auto.native._cli_diagnostics import append_launch_failure
             try:
                 result = self._checked_run("Simulation", *args, allow_window_creation=allow_window_creation)
             except (PVsystError, OSError) as exc:
                 append_launch_failure(launch_diags, cli_exe=self.cli, args=args, workspace=self.workspace,
                                       attempt=transient_retries + 1, allow_window_creation=allow_window_creation,
                                       exit_code=None, elapsed_s=time.monotonic() - t0, output=f"{exc}\n{getattr(exc, 'diagnostics', '') or ''}")
+                captured = getattr(exc, "diagnostics", None) or ""
+                if pdf_target and "Simulation done in " in captured:
+                    saved_csv = csv_target if csv_target is not None and csv_target.is_file() else None
+                    raise PVsystReportError(str(exc), saved_csv, captured[-12000:], launch_diags, None) from exc
                 if isinstance(exc, PVsystError):
                     exc.launch_diagnostics = launch_diags
                     raise
                 raise PVsystError(f"Simulation launch failed: {exc}", launch_diagnostics=launch_diags) from exc
             elapsed_s, text = time.monotonic() - t0, self._output(result)
-            failed = (result.returncode != 0 or (log_level in (None, 3) and "Simulation done in " not in text)
-                      or (csv_target and not csv_target.is_file()) or (pdf_target and not pdf_target.is_file()))
+            completed = "Simulation done in " in text
+            csv_written = csv_target is not None and csv_target.is_file()
+            pdf_error = report_issue(pdf_target, text) if pdf_target is not None else None
+            failed = (result.returncode != 0 or (log_level in (None, 3) and not completed)
+                      or (csv_target is not None and not csv_written) or pdf_error is not None)
             if not failed:
                 break
             append_launch_failure(launch_diags, cli_exe=self.cli, args=args, workspace=self.workspace,
                                   attempt=transient_retries + 1, allow_window_creation=allow_window_creation,
                                   exit_code=result.returncode, elapsed_s=elapsed_s, output=text)
+            if pdf_error and (completed or (csv_written and (result.returncode == 0 or "generating report" in text.casefold()))):
+                raise PVsystReportError(pdf_error, csv_target if csv_written else None, self._redact(text)[-12000:],
+                                       launch_diags, result.returncode)
+            if issue := workspace_load_error(self.workspace, pre["workspace_layout"], text):
+                detail = self._redact(text)[-3000:]
+                raise PVsystError(f"{issue}\n{detail}", diagnostics=detail, launch_diagnostics=launch_diags)
             if transient_retries < max_retries and _is_transient_simulation_abort(text):
                 transient_retries += 1
                 transient_evidence.append(self._redact(text)[-1000:])
@@ -859,42 +892,7 @@ def read_result_page(path, columns, offset, limit):
 
 
 def summarize_results(path: str | os.PathLike, columns: tuple[str, ...]) -> dict:
-    """Shared streaming summaries; completeness covers timestamped rows in this file."""
-    indices, stats, count = None, {name: {"samples": 0, "sum": 0.0, "max": -math.inf} for name in columns}, 0
-    first = last = previous = step_minutes = None
-    regular = True
-    for headers, stamp, values in _iter_result_cells(path):
-        if indices is None:
-            _validate_result_columns(headers, columns)
-            indices = {name: headers.index(name, 1) - 1 for name in columns}
-            first = str(stamp)
-        if previous is not None:
-            delta = (stamp - previous).total_seconds() / 60
-            if delta <= 0 or (step_minutes is not None and delta != step_minutes):
-                regular = False
-            elif step_minutes is None:
-                step_minutes = delta
-        previous, count, last = stamp, count + 1, str(stamp)
-        for name, index in indices.items():
-            value = _result_number(values[index])
-            if math.isfinite(value):
-                stats[name]["samples"] += 1
-                stats[name]["sum"] += value
-                if not math.isfinite(stats[name]["sum"]):
-                    raise ValueError(f"{name}: summary arithmetic exceeds finite numeric range")
-                stats[name]["max"] = max(stats[name]["max"], value)
-    step, units, summary = (step_minutes if regular else None), result_units(path), {}
-    for name, state in stats.items():
-        samples, unit, observed = state["samples"], units.get(name, ""), None
-        if samples and name in ("E_Grid", "EArray"):
-            if unit in ("Wh", "kWh"):
-                observed = state["sum"] * (0.001 if unit == "Wh" else 1.0)
-            elif step is not None and unit in ("W", "kW"):
-                observed = state["sum"] * step / 60 * (0.001 if unit == "W" else 1.0)
-            if observed is not None and not math.isfinite(observed):
-                raise ValueError(f"{name}: summary arithmetic exceeds finite numeric range")
-        complete = samples == count
-        summary[name] = {**state, "max": state["max"] if samples else None, "mean": state["sum"] / samples if samples else None,
-                         "unit": unit, "missing_samples": count - samples, "coverage": samples / count,
-                         "complete": complete, "observed_energy_kwh": observed, "energy_kwh": observed if complete else None}
-    return {"columns": headers, "rows": count, "first": first, "last": last, "step_minutes": step, "summary": summary}
+    """Summarize a native result CSV using the shared boundary integration rules."""
+    from pvsyst_auto.results import summarize_native_results
+
+    return summarize_native_results(path, columns)

@@ -266,7 +266,7 @@ class WeatherTests(unittest.TestCase):
         untouched = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
         cli = _configure_cli(self.root)
         request = dict(csv_name="weather.csv", year=2020, sit_name="New.SIT", met_name="New.MET", country_code="CN", time_basis="local_standard_interval_start")
-        def native(*args):
+        def native(*args, conversion_notice=""):
             def arg(flag):
                 return next(value[len(flag) + 2:] for value in args if value.startswith("-" + flag + ":"))
             if args[0] == "create-site":
@@ -279,7 +279,8 @@ class WeatherTests(unittest.TestCase):
                 return subprocess.CompletedProcess([], 0, "Site created", "")
             self.assertEqual((args[0], arg("imt")), ("convert-meteo", "0"))
             Path(arg("omf")).write_bytes(FAKE_MET_HEAD)
-            return subprocess.CompletedProcess([], 0, "The imported weather data are shifted by 25 minutes\nConversion ended successfully...", "")
+            return subprocess.CompletedProcess([], 0, conversion_notice +
+                "The imported weather data are shifted by 25 minutes\nConversion ended successfully...", "")
         with patch.object(server, "_cli", cli):
             preview = api_weather.pvsyst_prepare_weather(**request)
             self.assertEqual(preview["status"], "ready", preview)
@@ -291,9 +292,25 @@ class WeatherTests(unittest.TestCase):
                     self.assertEqual(blocked["status"], "blocked", blocked)
                     self.assertTrue(blocked["issues"], blocked)
                     self.assertEqual(untouched, {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
+            for code, label, native_label in (("CN", "Hong Kong", "China"), ("US", "USA", "United States")):
+                self.path.write_bytes(raw.replace(b"#Country;China", f"#Country;{label}".encode("ascii")))
+                before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+                for dry_run in (True, False):
+                    with self.subTest(country_code=code, country_label=label, dry_run=dry_run):
+                        blocked = api_weather.pvsyst_prepare_weather(**{**request, "country_code": code}, dry_run=dry_run)
+                        self.assertEqual((blocked["status"], blocked["stage"]), ("blocked", "preflight"))
+                        self.assertIn(native_label, blocked["issues"][0])
+                        self.assertIn(label, blocked["issues"][0])
+                        self.assertEqual(before, {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
+            self.path.write_bytes(raw)
             with patch.object(cli, "_run", side_effect=native): prepared = api_weather.pvsyst_prepare_weather(**request, dry_run=False)
             self.assertEqual(prepared["status"], "needs_review", prepared)
             self.assertFalse(prepared["native_met_verified"])
+            self.assertEqual(
+                (prepared["conversion_status"], prepared["met_declarations_status"],
+                 prepared["native_met_load_status"], prepared["simulation_readback_status"]),
+                ("succeeded", "valid", "not_checked", "not_run"),
+            )
             self.assertTrue(prepared["source_preserved"])
             self.assertEqual(self.path.read_bytes(), raw)
             self.assertEqual(json.loads(Path(prepared["artifacts"]["manifest"]).read_text()), prepared)
@@ -318,6 +335,21 @@ class WeatherTests(unittest.TestCase):
             self.path.write_bytes(raw + b"\n")
             with self.assertRaisesRegex(ValueError, "changed"): load_weather_manifest(self.root, "New_weather.json", 2020, "New.SIT", "New.MET")
             self.path.write_bytes(raw)
+            severe = "The clearness index of the best clear days is way too high with respect to the clear day model."
+            severe_conversion = functools.partial(native, conversion_notice=severe + "\n")
+            with patch.object(cli, "_run", side_effect=severe_conversion):
+                blocked = api_weather.pvsyst_prepare_weather(
+                    **{**request, "sit_name": "Extreme.SIT", "met_name": "Extreme.MET"}, dry_run=False,
+                )
+            self.assertEqual((blocked["status"], blocked["stage"]), ("blocked", "native_met_load"))
+            self.assertEqual(
+                (blocked["conversion_status"], blocked["met_declarations_status"],
+                 blocked["native_met_load_status"], blocked["simulation_readback_status"]),
+                ("succeeded", "valid", "blocked", "not_run"),
+            )
+            self.assertIn(severe, blocked["issues"])
+            self.assertIn(severe, blocked["conversion"]["diagnostics"])
+            self.assertEqual(json.loads(Path(blocked["artifacts"]["manifest"]).read_text()), blocked)
             with patch.object(cli, "_run", side_effect=PVsystError("Native site failure")):
                 failed = api_weather.pvsyst_prepare_weather(**{**request, "sit_name": "Fail.SIT", "met_name": "Fail.MET"}, dry_run=False)
             self.assertEqual((failed["status"], failed["stage"]), ("failed", "site"))

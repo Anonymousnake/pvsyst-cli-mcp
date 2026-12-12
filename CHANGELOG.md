@@ -2,6 +2,16 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.63.0 — Fixed-array reconstruction and metering boundaries
+
+- Build fixed planes from locked, uniform MPPT groups and monthly albedo. Check physical inverter counts, operating limits, the selected standard, the design digest and saved values before simulation.
+- Specify equivalent DC resistance in milliohms per subarray. Preserve the native resistance mode and verify the saved wiring. Keep generated fixed-plane captions synchronized with their angles.
+- Integrate inverter AC in regular summaries and distinguish missing observations. Detect conflicting PDF launch policies and report workspace and export failures.
+
+- Use the checked whole-degree temperature envelope for new fixed, shed, tracker and dome projects. Verify the saved PRJ before simulation and allow read-only planning in a workspace without `Projects`.
+- Report equipment origin, weather, geometry and outage assumptions. Reject known native weather load failures and expose timestamped source-to-SFI differences.
+- Export inverter AC in `all_common`. Compare native grid AC, inverter AC or array DC with interval meter data using explicit time, unit and quality rules. See [meter comparison](docs/workflows-guide.md#计量对比).
+
 ## v0.62.0 — Meter-based storage dispatch and invoice reconciliation
 
 - Generate no-storage, solar-charge and grid-enabled scenarios from the same load and PV series. Read interval AC power or align a native PV-only SFI CSV without resampling. Track usable stored energy across billing periods and expose losses and charging sources.

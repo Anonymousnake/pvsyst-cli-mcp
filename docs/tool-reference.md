@@ -73,7 +73,7 @@ Detailed guide: [sourced components](workflows-guide.md#2-基于规格书引用�
 | Tool | What it does |
 |---|---|
 | `pvsyst_resolve_location` | Query Open-Meteo geocoding for a place name and return all candidates with `location_id`, coordinates, ISO country code, and IANA timezone |
-| `pvsyst_acquire_weather` | Download full-year hourly or TMY weather from `open_meteo_era5`, `pvgis_tmy` (PVGIS v5.3 TMY), or `nasa_power`, aligned to local winter standard time (`LegalTime`), with optional one-step `prepare=true` chaining into `.SIT`/`.MET` |
+| `pvsyst_acquire_weather` | Download full-year hourly or TMY weather from `open_meteo_era5`, `pvgis_tmy` (PVGIS v5.3 TMY), or `nasa_power`, with half-hour offset rebinning or a UTC clock for quarter-hour offsets, with optional one-step `prepare=true` chaining into `.SIT`/`.MET` |
 
 Detailed guide: [weather preparation](workflows-guide.md#3-站点与标准逐时亚小时气象制备pvsyst_prepare_weather).
 
@@ -91,7 +91,7 @@ Detailed guide: [AC storage engineering](workflows-guide.md#5-ac-耦合光储工
 | Tool | What it does |
 |---|---|
 | `pvsyst_build_sfi` | Generate a `.SFI` export variable selection file under `Models` (presets include `all_common`, `shading`, `soiling`, `grid_limit`, `grid_storage`, `bifacial`, `transformers`, `stand_alone`, etc.; supports `time_step="hour" | "subhour" | "day" | "month"`) |
-| `pvsyst_run_simulation` | Run a single or batch simulation via `PVsystCLI.exe` with optional date range, `.SFI`, `.RVT`, `time_step="hour" | "subhour"`, report page selection (`-rp`), shading recomputation (`-rst`), and automatic transient-abort retry |
+| `pvsyst_run_simulation` | Run a single or batch simulation via `PVsystCLI.exe` with optional dates such as `2025.01.01` and `2025.12.31`, `.SFI`, `.RVT`, `time_step="hour" | "subhour"`, report page selection (`-rp`), shading recomputation (`-rst`), and automatic transient-abort retry |
 | `pvsyst_run_batch_sweep` | Generate `UserBatch/<name>_BatchParams.CSV` + `_BatchVariables.RVT` from a Cartesian grid or explicit scenario rows (<=100 scenarios; supports tilt, pitch, albedo, soiling, grid limit, and MPPT sweeps), run one `PVsystCLI` batch call, and return extracted curves and ranked scenario results with baseline deltas |
 | `pvsyst_run_house_task` | End-to-end 3D house/C&I rooftop + obstacles workflow: accepts explicit geometry or `auto_layout` (`roof_flush`/`roof_flat_tilted`/`roof_flat_dome`, parapets, obstacle avoidance, integer stringing), generates `.pvc2`, builds headless native `.VCx` (`linear` or `module_layout`), and runs a full-year CLI simulation with checkpoint resume |
 | `pvsyst_simulate_design` | Unified single-design workflow (`fixed_unshaded_grid`, `ground_sheds`, `ground_tracker`, `ground_dome`, or `stand_alone` off-grid PV+BESS+Genset) combining component lookup, zero-template synthesis, sizing, optional `sub_orientations`, `ground_layout` (3D `site_polygon`/`obstacles`/`base_slope_deg`/3D DEM `terrain`), `bifacial`, MV/HV `transformers`, weather acquisition/preparation, annual simulation, optional 3D WebGL preview (`preview_html_name`), AutoCAD DXF/SLD export, and 3D cabling-loss closed-loop re-simulation |
@@ -102,7 +102,7 @@ Detailed guides: [single-design inputs](workflows-guide.md#1-单方案设计输�
 
 | Tool | What it does |
 |---|---|
-| `pvsyst_read_results` | Parse simulation CSV metadata, units, and summary statistics (with optional baseline `compare_to` diff) |
+| `pvsyst_read_results` | Read native CSV metadata, units and statistics, compare two runs with `compare_to`, or use [`meter_comparison`](workflows-guide.md#计量对比) to align `grid_ac`, `inverter_ac` or `array_dc` with a meter CSV |
 | `pvsyst_diagnose_results` | Run deterministic physics loss-chain and time-series anomaly diagnostics on an SFI result CSV with optional `.VC0` root-cause attribution, IEC 61724-1 SCADA audit, and IEC 60076-7 transformer thermal check |
 
 ### Expert & Low-Level (`expert`, opt-in: 6)
@@ -113,7 +113,7 @@ Enable with `PVSYST_TOOL_GROUPS=expert` or `PVSYST_TOOL_GROUPS=all`:
 |---|---|
 | `pvsyst_update_variant_parameters` | Precisely edit existing `.VCx` scalars, losses, spectral correction, random unavailability, P50/P90, and native `TEcoEvaluation` PDF financials with SHA-256 optimistic locking |
 | `pvsyst_update_component` | Precisely edit `.PAN`/`.OND`/`.BTR` fields, curves, remarks, and optional single-diode refit (`refit_single_diode=true`) |
-| `pvsyst_prepare_weather` | Convert a local validated 5/10/15/30/60-min CSV in `Meteo/` into new `.SIT`/`.MET` files with provenance manifest |
+| `pvsyst_prepare_weather` | Convert a validated 5/10/15/30/60-min CSV in `Meteo/` into new `.SIT`/`.MET` files. Check the country label, data declarations and any known load blockers before reuse |
 | `pvsyst_prepare_load_profile` | Validate a complete 8760/8784h load CSV in `UserData/` and emit normalized `UserHourlyParams/` CSV + `load_manifest_name` |
 | `pvsyst_optimize_variant` | Bounded Diagnose -> Clone -> Patch -> Re-simulate remediation loop (`dry_run=true` default; `confirm=true` iterates 1..5 rounds) |
 | `pvsyst_compare_design_options` | Greenfield & rooftop multi-architecture auto-layout comparison (`ground_sheds`/`ground_tracker`/`ground_dome` or `roof_*`) under shared weather, grid AC limit, and budget |

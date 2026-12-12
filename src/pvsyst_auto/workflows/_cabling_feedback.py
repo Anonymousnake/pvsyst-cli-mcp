@@ -433,6 +433,14 @@ def apply_pvsyst_cabling_feedback(
     return out
 
 
+def validate_cabling_feedback_losses(losses: Any, apply_cabling_feedback: bool) -> None:
+    if not apply_cabling_feedback or not isinstance(losses, dict):
+        return
+    for key in ("dc_wiring", "dc_wiring_loss_pct"):
+        if losses.get(key) is not None:
+            raise ValueError(f"Cannot combine losses.{key} with apply_cabling_feedback=true")
+
+
 def maybe_run_design_cad_and_cabling(
     *,
     cli: Any,
@@ -447,6 +455,7 @@ def maybe_run_design_cad_and_cabling(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Optionally compute 3D electrical BOM, export DXF/SLD, and run PVsyst cabling feedback."""
+    validate_cabling_feedback_losses(spec.get("losses"), apply_cabling_feedback)
     has_preview_opts = isinstance(cabling_options, dict) and any(
         cabling_options.get(k) for k in ("mv_collection", "grading_piles", "n_mv_transformers", "mv_transformer_ac_kw")
     )

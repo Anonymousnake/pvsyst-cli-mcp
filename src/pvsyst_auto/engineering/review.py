@@ -1,11 +1,14 @@
 """Readonly design input discovery over workspace and installed loose components/templates."""
 from __future__ import annotations
 
+import hashlib
+
 from pvsyst_auto.pvobject import pan_validation_fields
 from pvsyst_auto.components.store import electrical_inventory
 from pvsyst_auto.engineering.sizing import plan_capacity
 from pvsyst_auto.project.circuit import positive_integer
-from pvsyst_auto.project.paths import variant_id
+from pvsyst_auto.project.temperatures import design_limits, with_limits
+from pvsyst_auto.project.paths import project_entries, variant_id
 
 SELECTION_RULE = (
     "Components: exact case-insensitive Manufacturer+Model equality over workspace and installed loose files "
@@ -76,7 +79,8 @@ def _verify(components, kind: str, candidate: dict, manufacturer: str, model: st
         path = components._path(kind, candidate["name"], candidate["library"])
         raw = components._read(path)
         components._require_valid(info := components._inspect(kind, raw), complete=True)
-        candidate.update(format=info["format"], manufacturer=info.get("manufacturer"), model=info.get("model"),
+        candidate.update(format=info["format"], sha256=info.get("sha256") or hashlib.sha256(raw).hexdigest(),
+                         manufacturer=info.get("manufacturer"), model=info.get("model"),
                          path=str(path), _text=raw.decode("utf-8-sig"))
     except (ValueError, OSError) as exc:
         candidate.update(format=None, manufacturer=None, model=None, path=None, valid=False, errors=[str(exc)])
@@ -144,7 +148,7 @@ def _pairs(store, template_project: str, variant: str, result: dict) -> tuple[li
         names = [template_project]
     else:
         try:
-            names = sorted((p.name for p in root.iterdir() if p.is_file() and not p.is_symlink() and p.suffix.upper() == ".PRJ"), key=str.casefold)
+            names = sorted((p.name for p in project_entries(root) if p.is_file() and not p.is_symlink() and p.suffix.upper() == ".PRJ"), key=str.casefold)
         except OSError as exc:
             result["issues"].append({"field": "template_project", "message": f"Workspace projects are unreadable: {exc}"})
             return [], []
@@ -217,8 +221,10 @@ def _preflight(store, project: str, variant: str, capacity, pan_text, ond_text) 
         report["reasons"].extend(f"{item['field']}: {item['message']}" for item in plan["issues"])
         return report
     try:
+        if "design" in plan:
+            with_limits(store._read(store._path(project)).decode("utf-8-sig"), design_limits(plan["design"]))
         current = positive_integer(counts.get("NInverter"), "Template NInverter")
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         report["reasons"].append(str(exc))
         return report
     report["valid"] = True

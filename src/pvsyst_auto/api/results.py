@@ -1,9 +1,9 @@
 """Simulation CSV results inspection and physics diagnostics."""
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import StrictStr
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, model_validator
 
 from pvsyst_auto.api.context import (
     _maybe_autoload_active_tools,
@@ -28,6 +28,56 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+MeterStep = Annotated[StrictInt, Field(ge=1, le=60)]
+MeterCodes = Annotated[list[StrictStr | StrictNum], Field(max_length=64)]
+
+
+class MeterComparisonRequest(BaseModel):
+    """An interval meter CSV and the time basis of both sources."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    csv_name: StrictStr
+    boundary: Literal["grid_ac", "inverter_ac", "array_dc"] = Field(
+        description="grid_ac uses E_Grid, inverter_ac uses EOutInv, and array_dc uses EArray."
+    )
+    timestamp_column: StrictStr
+    value_column: StrictStr
+    unit: Literal["W", "kW", "Wh", "kWh", "MWh", "GWh"] = Field(
+        description="Power units describe interval averages. Energy units describe per-interval totals."
+    )
+    step_minutes: MeterStep
+    timestamp_label: Literal["start", "end"]
+    timezone: StrictStr
+    simulation_timezone: StrictStr = Field(description="Timezone of the SFI interval-start labels.")
+    folder: Literal["Results", "UserHourly"] = "UserHourly"
+    timestamp_format: StrictStr | None = None
+    simulation_step_minutes: MeterStep = 60
+    interval_minutes: MeterStep = 60
+    missing_values: MeterCodes = Field(default_factory=list)
+    quality_column: StrictStr | None = None
+    invalid_quality_values: MeterCodes = Field(default_factory=list)
+    quality_min: StrictNum | None = None
+    quality_max: StrictNum | None = None
+
+    @model_validator(mode="after")
+    def _validate_comparison(self) -> MeterComparisonRequest:
+        if (60 % self.interval_minutes or self.interval_minutes % self.step_minutes
+                or self.interval_minutes % self.simulation_step_minutes):
+            raise ValueError("Both source steps must divide interval_minutes, which must divide 60")
+        columns = [self.timestamp_column, self.value_column]
+        if self.quality_column is not None:
+            columns.append(self.quality_column)
+        if any(not name or name != name.strip() for name in columns) or len(set(columns)) != len(columns):
+            raise ValueError("Meter timestamp, value and quality columns must have distinct nonblank names")
+        has_quality_rules = bool(self.invalid_quality_values) or self.quality_min is not None or self.quality_max is not None
+        if has_quality_rules != (self.quality_column is not None):
+            raise ValueError("Specify quality_column together with at least one invalid value or threshold")
+        if self.quality_min is not None and self.quality_max is not None and self.quality_min > self.quality_max:
+            raise ValueError("quality_min must be at most quality_max")
+        return self
+
+
 @categorized_tool()
 def pvsyst_read_results(
     csv_name: str,
@@ -35,8 +85,24 @@ def pvsyst_read_results(
     folder: str = "Results",
     compare_to: str = "",
     compare_folder: str | None = None,
+    meter_comparison: MeterComparisonRequest | None = None,
 ) -> dict:
-    """Summarize or diff hourly/sub-hourly SFI result CSVs (use pvsyst_diagnose_results for physics loss-chain anomalies)."""
+    """Summarize or diff native SFI CSVs, or compare one metered energy boundary via meter_comparison. Summaries report signed observed energy and file and annual completeness. Meter mode uses the boundary column and is exclusive with compare_to."""
+    if meter_comparison is not None:
+        if compare_to or compare_folder is not None or columns != "E_Grid,PR":
+            raise ValueError("meter_comparison selects its own boundary column and cannot be used with compare_to, compare_folder or custom columns")
+        from pvsyst_auto.engineering.meter_comparison import compare_meter
+
+        target = result_path(folder, csv_name)
+        meter = result_path(meter_comparison.folder, meter_comparison.csv_name)
+        if target == meter:
+            raise ValueError("Meter and simulation must be distinct files")
+        comparison = compare_meter(target, meter, folder, meter_comparison)
+        meter_metadata = meter_comparison.model_dump(
+            exclude={"boundary", "simulation_timezone", "simulation_step_minutes", "interval_minutes"}
+        )
+        comparison["meter"] = {**meter_metadata, **comparison["meter"]}
+        return {"meter_comparison": comparison}
     requested = tuple(column.strip() for column in columns.split(",") if column.strip())
     if not 1 <= len(requested) <= 64 or len(set(requested)) != len(requested):
         raise ValueError("Select 1..64 distinct numeric columns")

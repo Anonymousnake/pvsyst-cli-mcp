@@ -43,6 +43,12 @@ class DesignFlowResult(TypedDict, total=False):
     simulated: bool
     native_consumption_verified: bool
     execution_preflight_complete: bool
+    pending_stage: str
+    design_temperatures_c: dict[str, int]
+    project_temperatures_c: dict[str, int]
+    design_evidence: dict[str, Any]
+    design_digest: str
+    weather_comparison: dict[str, Any]
     issues: list[IssueRecord]
     warnings: list[str]
     selected: dict[str, Any] | None

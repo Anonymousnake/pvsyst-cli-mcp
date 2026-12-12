@@ -16,9 +16,12 @@ from pvsyst_auto.energy.unavailability import (
 )
 from pvsyst_auto.pvobject import objects, replace_value
 from pvsyst_auto.validation import is_finite_number as _is_number
+from pvsyst_auto.workflows._dc_wiring import (
+    apply_dc_wiring_resistance, normalize_dc_wiring,
+)
 
 CORE_LOSS_KEYS = frozenset(("LIDLoss", "PMismMPP", "ModuleQualityLoss", "UFactor", "ageing"))
-EXTENDED_LOSS_KEYS = frozenset(("soiling", "unavailability", "dc_wiring_loss_pct"))
+EXTENDED_LOSS_KEYS = frozenset(("soiling", "unavailability", "dc_wiring_loss_pct", "dc_wiring"))
 DESIGN_LOSS_KEYS = CORE_LOSS_KEYS | EXTENDED_LOSS_KEYS
 
 
@@ -47,6 +50,7 @@ def normalize_design_losses(losses: Any, *, allow_extended: bool = True) -> tupl
         "soiling": None,
         "unavailability": None,
         "dc_wiring_loss_pct": None,
+        "dc_wiring": None,
         "explicit_keys": set(),
     }
     issues: list[tuple[str, str]] = []
@@ -58,6 +62,8 @@ def normalize_design_losses(losses: Any, *, allow_extended: bool = True) -> tupl
     allowed = DESIGN_LOSS_KEYS if allow_extended else CORE_LOSS_KEYS
     for key in sorted(set(losses) - allowed):
         issues.append((f"losses.{key}", "Unsupported loss parameter"))
+    if allow_extended and losses.get("dc_wiring") is not None and losses.get("dc_wiring_loss_pct") is not None:
+        issues.append(("losses.dc_wiring", "Choose either losses.dc_wiring or losses.dc_wiring_loss_pct"))
     for key, value in losses.items():
         if key not in allowed:
             continue
@@ -106,6 +112,11 @@ def normalize_design_losses(losses: Any, *, allow_extended: bool = True) -> tupl
                         parsed["unavailability"] = dict(value)
                 except ValueError as exc:
                     issues.append(("losses.unavailability", str(exc)))
+        elif key == "dc_wiring":
+            try:
+                parsed["dc_wiring"] = normalize_dc_wiring(value)
+            except ValueError as exc:
+                issues.append(("losses.dc_wiring", str(exc)))
         elif key == "dc_wiring_loss_pct":
             try:
                 parsed["dc_wiring_loss_pct"] = _check_decimal_step(
@@ -204,7 +215,7 @@ def apply_design_losses_to_vc0_text(
     pan_name_override: str | None = None,
     capacity_plan: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    """Apply extended native design losses (soiling, unavailability, dc_wiring_loss_pct) onto VC0 text in memory."""
+    """Apply extended native design losses to VC0 text in memory."""
     has_bom = vc0_text.startswith("\ufeff")
     body = vc0_text[1:] if has_bom else vc0_text
     lines = body.splitlines(keepends=True)
@@ -219,29 +230,55 @@ def apply_design_losses_to_vc0_text(
         if sys_bounds is None:
             raise ValueError("Synthesized variant lacks pvSystem for system unavailability")
         meta["unavailability"] = replace_system_unavailability(lines, sys_bounds, parsed_losses["unavailability"])
-    if parsed_losses.get("dc_wiring_loss_pct") is not None:
+    if parsed_losses.get("dc_wiring") is not None:
+        meta["dc_wiring"] = apply_dc_wiring_resistance(
+            lines, store=store, resistances=parsed_losses["dc_wiring"],
+            pan_name_override=pan_name_override, capacity_plan=capacity_plan,
+        )
+    elif parsed_losses.get("dc_wiring_loss_pct") is not None:
         meta["dc_wiring"] = apply_dc_wiring_loss_to_vc0_lines(
             lines, store=store, loss_pct=float(parsed_losses["dc_wiring_loss_pct"]),
             require_readable_pan=True, update_flags=update_dc_flags,
             pan_name_override=pan_name_override, capacity_plan=capacity_plan,
         )
-    return ("\ufeff" if has_bom else "") + "".join(lines), meta
+    body = "".join(lines)
+    if parsed_losses.get("dc_wiring") is not None:
+        from pvsyst_auto.project.variant_updates import resolve_bom_prefix
+        has_bom = bool(resolve_bom_prefix(store, vc0_text.encode("utf-8"), body))
+    return ("\ufeff" if has_bom else "") + body, meta
 
 
-def apply_template_dc_wiring_loss(store: Any, project: str, variant: str, expected_sha256: str, loss_pct: float) -> dict[str, Any]:
-    """Update DC wiring STC loss (%) in-place on a working template variant with SHA, cache-strip, and backup."""
+def apply_template_dc_wiring_loss(
+    store: Any, project: str, variant: str, expected_sha256: str, loss_pct: float | None,
+    *, resistances: dict[str, Decimal] | None = None, expected_dc_wiring: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Update DC wiring on a working template variant with SHA, cache-strip, and backup."""
     from pvsyst_auto.native.headless import strip_result_cache
 
     path = store._path(project, variant)
     raw = store._read(path)
     before_sha = hashlib.sha256(raw).hexdigest()
     if before_sha != expected_sha256:
-        raise ValueError("Working variant changed before applying dc_wiring_loss_pct")
+        raise ValueError("Working variant changed before applying DC wiring losses")
     prefix = b"\xef\xbb\xbf" if raw.startswith(b"\xef\xbb\xbf") else b""
     _, lines = store._text(raw)
-    meta = apply_dc_wiring_loss_to_vc0_lines(lines, store=store, loss_pct=loss_pct, require_readable_pan=True, update_flags=True)
+    if resistances is not None:
+        if loss_pct is not None:
+            raise ValueError("Choose one DC wiring loss mode")
+        meta = apply_dc_wiring_resistance(lines, store=store, resistances=resistances)
+        if expected_dc_wiring is not None and meta != expected_dc_wiring:
+            raise ValueError("Configured DC resistance differs from the accepted preflight")
+    elif loss_pct is not None:
+        meta = apply_dc_wiring_loss_to_vc0_lines(lines, store=store, loss_pct=loss_pct, require_readable_pan=True, update_flags=True)
+    else:
+        raise ValueError("Choose one DC wiring loss mode")
+
     lines, cache_clear = strip_result_cache(lines)
-    candidate = prefix + "".join(lines).encode("utf-8")
+    body = "".join(lines)
+    if resistances is not None:
+        from pvsyst_auto.project.variant_updates import resolve_bom_prefix
+        prefix = resolve_bom_prefix(store, raw, body)
+    candidate = prefix + body.encode("utf-8")
     store._text(candidate)
     backup = store._replace_checked(path, raw, candidate, prepare=lambda: store._backup(path, raw))
     new_sha = hashlib.sha256(candidate).hexdigest()
@@ -259,6 +296,7 @@ def build_loss_baseline_disclosure(
     *,
     vc0_text: str | None = None,
     explicit_losses: dict[str, Any] | None = None,
+    dc_wiring_readback: dict[str, Any] | None = None,
     origin: str = "synthesized",
 ) -> dict[str, Any]:
     """Build a compact disclosure of effective soiling, unavailability, ageing, and DC wiring losses from VC0 text."""
@@ -336,12 +374,15 @@ def build_loss_baseline_disclosure(
                 ress.append(round(float(sb.one("RSCablageCh")[1]), 3))
             except (ValueError, TypeError):
                 pass
-    dc_src = "explicit" if "dc_wiring_loss_pct" in exp else ("unknown" if not pcts and not ress else origin)
+    dc_src = "explicit" if "dc_wiring_loss_pct" in exp or "dc_wiring" in exp else ("unknown" if not pcts and not ress else origin)
     dc_out: dict[str, Any] = {
         "loss_pct": pcts[0] if len(set(pcts)) == 1 else (pcts if pcts else None),
         "resistance_mohm": ress[0] if len(set(ress)) == 1 else (ress if ress else None),
         "source": dc_src,
     }
+
+    if dc_wiring_readback is not None:
+        dc_out.update(dc_wiring_readback)
 
     disclosure: dict[str, Any] = {
         "soiling": soil_out,

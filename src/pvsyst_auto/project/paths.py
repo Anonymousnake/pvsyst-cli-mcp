@@ -70,6 +70,54 @@ def project_root(workspace: Path) -> Path:
     return resolved
 
 
+def native_path_for_io(path: Path) -> Path:
+    """Use Windows extended syntax for resolved native paths beyond MAX_PATH."""
+    if os.name != "nt":
+        return path
+    absolute = str(path)
+    if len(absolute) < 260 or absolute.startswith("\\\\?\\"):
+        return path
+    if absolute.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + absolute[2:])
+    return Path("\\\\?\\" + absolute)
+
+
+def native_workspace_layout(workspace: Path) -> dict:
+    """Inspect native workspace markers without assuming a required basename."""
+    missing = []
+    for folder in ("Projects", "Sites", "Meteo", "Models", "ComposPV", "Results"):
+        try:
+            marker = project_root(workspace) if folder == "Projects" else workspace_folder(workspace, folder)
+            if marker.is_dir():
+                next(marker.iterdir(), None)
+            elif marker.exists() or is_reparse_point(workspace / folder):
+                raise ValueError("expected a directory")
+            else:
+                missing.append(folder)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"Workspace preflight failed at {workspace / folder}: {exc}") from None
+    if "Projects" in missing:
+        raise ValueError(f"Workspace preflight failed at {workspace}: Projects directory is missing. "
+                         "Select the workspace root containing Projects, or create an isolated native workspace.")
+    return {"missing_markers": missing, "directory_name": workspace.name}
+
+
+def workspace_load_error(workspace: Path, layout: dict, output: str) -> str | None:
+    if "does not contain a workspace" in output.casefold() or re.search(r"loading workspace .* failed", output, re.I):
+        missing = ", ".join(layout["missing_markers"]) or "none"
+        return (f"Workspace load failed for {workspace} (missing layout markers: {missing}). "
+                "Use a workspace initialized by this PVsyst build or the verified isolated workspace layout.")
+    return None
+
+
+def project_entries(root: Path) -> list[Path]:
+    """A fresh workspace can lack Projects. Propagate access and non-directory errors."""
+    try:
+        return list(root.iterdir())
+    except FileNotFoundError:
+        return []
+
+
 def project_path(workspace: Path, project: str, variant: str | None = None) -> Path:
     project_name(project)
     name = project if variant is None else f"{project[:-4]}.{variant_id(variant)}"

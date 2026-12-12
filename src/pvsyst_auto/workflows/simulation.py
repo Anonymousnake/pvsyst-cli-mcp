@@ -13,69 +13,16 @@ from pvsyst_auto.engineering.sizing import plan_capacity
 from pvsyst_auto.project.circuit import circuit_nodes, inventory as grid_inventory
 from pvsyst_auto.project.paths import project_path, variant_id, workspace_file, workspace_state_dir, write_json
 from pvsyst_auto.pvobject import ASSIGNMENT, direct_fields, one, pan_validation_fields, root_block
-from pvsyst_auto.weather.preparation import load_weather_manifest, compare_native_weather, inspect_met_calendar
+from pvsyst_auto.weather.preparation import compare_native_weather, inspect_met_calendar
+from pvsyst_auto.workflows._design_evidence import bind_design_evidence
+from pvsyst_auto.workflows._simulation_weather import collect_simulation_weather_assets, native_cli_weather_inputs
 from pvsyst_auto.results import (
     annual_summary, fingerprint, resolve_csv_calendar_year, verify_native_csv_context, verify_pdf_header,
 )
 from pvsyst_auto.project.synthesize import rebind_synthetic_meteo
+from pvsyst_auto.project.temperatures import design_limits, read_project_limits, with_limits
 from pvsyst_auto.project.tracking import create_tracking_variant
 from pvsyst_auto.validation import CLI_TRACKING_BUILDS, NATIVE_TEXT_OR_SEED, SEED_LABEL
-
-
-def collect_simulation_weather_assets(
-    workspace: Path,
-    *,
-    site_name: str,
-    met_name: str,
-    year: int,
-    synthetic_weather: bool,
-    weather_manifest_name: str,
-    assets: dict,
-    result: dict,
-    issue,
-    inspect_calendar=None,
-) -> tuple[dict | None, list]:
-    """Resolve and fingerprint workspace SIT/MET inputs and optional weather manifest."""
-    calendar_fn = inspect_met_calendar if inspect_calendar is None else inspect_calendar
-    weather_targets = (
-        (("site_name", "Sites", site_name, ".SIT"),)
-        if synthetic_weather
-        else (("site_name", "Sites", site_name, ".SIT"), ("met_name", "Meteo", met_name, ".MET"))
-    )
-    for field, folder, name, extension in weather_targets:
-        try:
-            path = workspace_file(workspace, folder, name, extension)
-            if not path.is_file():
-                raise FileNotFoundError(f"Required {folder} file is missing: {name}")
-            assets[field] = {"path": str(path), "sha256": fingerprint(path)}
-            if field == "met_name":
-                calendar = calendar_fn(path, year)
-                result["meteo_calendar"] = calendar
-                for message in calendar["issues"]:
-                    issue(field, message)
-                result["warnings"].extend(calendar["warnings"])
-        except (ValueError, OSError) as exc:
-            issue(field, exc)
-    weather_report = None
-    weather_warnings: list = []
-    if weather_manifest_name:
-        try:
-            weather_assets, weather_report, weather_warnings = load_weather_manifest(
-                workspace, weather_manifest_name, year, site_name, met_name)
-            assets.update(weather_assets)
-            result["warnings"].extend(weather_warnings)
-        except (ValueError, OSError, KeyError, TypeError) as exc:
-            issue("weather_manifest_name", exc)
-    return weather_report, weather_warnings
-
-
-def native_cli_weather_inputs(assets: dict, *, synthetic_weather: bool, weather_report: object) -> dict:
-    """Build native CLI site/meteo kwargs matching the prepared simulation assets."""
-    if synthetic_weather:
-        return {"site": Path(assets["site_name"]["path"]), "synthetic_weather": True}
-    if weather_report is not None:
-        return {"site": Path(assets["site_name"]["path"]), "met": Path(assets["met_name"]["path"])}
-    return {}
 
 
 def verify_and_read_simulation_results(
@@ -126,6 +73,11 @@ def verify_and_read_simulation_results(
         result["weather_comparison"] = compare_native_weather(
             csv_path, Path(assets["weather_source"]["path"]), weather_report,
         )
+    if evidence := result.get("design_evidence"):
+        evidence["weather"].update(
+            native_met_load_status="synthetic" if synthetic_weather else "loaded",
+            simulation_readback_status=result.get("weather_comparison", {}).get("simulation_readback_status", "not_compared"),
+        )
     verify_pdf_header(pdf_path)
     if fingerprint(csv_path) != output_snapshot:
         raise ValueError("Native output changed across result validation stages")
@@ -142,6 +94,11 @@ def record_workflow_failure(result: dict, cli, exc: BaseException, save) -> bool
     """Record a workflow failure onto ``result``; return True when the exception must propagate."""
     if issubclass(type(exc), (ValueError, OSError, KeyError, TypeError, PVsystError, subprocess.TimeoutExpired)):
         result.update(status="failed", error=cli._redact(str(exc))[-12000:])
+        from pvsyst_auto.native.cli import PVsystReportError
+        if isinstance(exc, PVsystReportError):
+            result.update(stage="report", report_status="failed", simulation_status="completed",
+                          preserved_csv=exc.result["csv"], native_consumption_verified=False)
+            result.get("artifacts", {}).pop("pdf", None)
         return False
     # An unanticipated error still leaves a terminal manifest, never "running"; it then propagates.
     result.update(status="failed", error=cli._redact(f"{type(exc).__name__}: {exc}")[-12000:])
@@ -157,7 +114,7 @@ def simulate_template(cli, store, *, template_project="", variant="", new_projec
                       tilt=None, year=None, dry_run=True, capacity=None, weather_manifest_name="", azimuth=None, losses=None,
                       report_pages=None, report_language="en", tracking=None, tracking_variant="",
                       nominal_dc_power_kw=None, tracking_power_source="",
-                      synthetic_weather=False, p50_p90=None, horizon=None):
+                      synthetic_weather=False, p50_p90=None, horizon=None, design_evidence=None):
     # Hold one workspace lock; use separate workspaces for parallel native runs.
     with store.lock:
         return _simulate_template(cli, store, template_project, variant, new_project,
@@ -165,7 +122,7 @@ def simulate_template(cli, store, *, template_project="", variant="", new_projec
                                   report_pages=report_pages, report_language=report_language,
                                   tracking=tracking, tracking_variant=tracking_variant,
                                   nominal_dc_power_kw=nominal_dc_power_kw, tracking_power_source=tracking_power_source,
-                                  synthetic_weather=synthetic_weather, p50_p90=p50_p90, horizon=horizon)
+                                  synthetic_weather=synthetic_weather, p50_p90=p50_p90, horizon=horizon, design_evidence=design_evidence)
 
 
 def prepare_template(cli, store, **kwargs):
@@ -179,7 +136,7 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
                        dry_run=True, capacity=None, weather_manifest_name="", azimuth=None, losses=None,
                        *, report_pages=None, report_language="en", prepare_only=False, preparation_context=None,
                        tracking=None, tracking_variant="", nominal_dc_power_kw=None, tracking_power_source="",
-                       allow_window_creation=None, synthetic_weather=False, p50_p90=None, horizon=None):
+                       allow_window_creation=None, synthetic_weather=False, p50_p90=None, horizon=None, design_evidence=None):
     tracking_mode = tracking is not None
     request = dict(template_project=template_project, variant=variant, new_project=new_project,
                    pan_name=pan_name, ond_name=ond_name, site_name=site_name, met_name=met_name,
@@ -254,16 +211,18 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
         issue("tilt", "Use a finite numeric tilt in 0..90 degrees")
     if azimuth is not None and (isinstance(azimuth, bool) or not isinstance(azimuth, (int, float))
                                 or not math.isfinite(azimuth) or not -180 <= azimuth <= 180):
-        issue("azimuth", "Use finite PVsyst azimuth in -180..180 degrees, zero south, west positive")
+        issue("azimuth", "Use finite PVsyst azimuth in -180..180 degrees, zero facing the equator (south in the Northern Hemisphere, north in the Southern Hemisphere), west positive")
+    from pvsyst_auto.workflows._dc_wiring import verify_dc_wiring_resistance
     from pvsyst_auto.workflows._design_losses import (
-        apply_dc_wiring_loss_to_vc0_lines, apply_design_losses_to_vc0_text,
-        apply_template_dc_wiring_loss, build_loss_baseline_disclosure, normalize_design_losses,
+        apply_design_losses_to_vc0_text, apply_template_dc_wiring_loss,
+        build_loss_baseline_disclosure, normalize_design_losses,
     )
     parsed_losses, loss_issues = normalize_design_losses(losses, allow_extended=True)
     for field, msg in loss_issues:
         issue(field, msg)
     subarray_losses, main_losses, ageing_cfg = parsed_losses["subarray_updates"], parsed_losses["main_array_updates"], parsed_losses["ageing"]
     soiling_cfg, unavail_cfg, dc_wiring_pct = parsed_losses["soiling"], parsed_losses["unavailability"], parsed_losses["dc_wiring_loss_pct"]
+    dc_resistances = parsed_losses["dc_wiring"]
     p50_cfg = horizon_cfg = None
     if p50_p90 is not None:
         from pvsyst_auto.energy.p50_p90 import resolve_p50_p90_config
@@ -402,6 +361,7 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
         assets=assets,
         result=result,
         issue=issue,
+        inspect_calendar=inspect_met_calendar,
     )
     try:
         prefix = f"{Path(new_project).stem}_{'prepare' if prepare_only else 'annual'}_{year}"
@@ -440,19 +400,19 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
                         return result
                     if plan.get("asymmetric_mppt"):
                         raise ValueError("Asymmetric MPPT plans are only supported for zero-template utility synthesis")
+                    result["design_temperatures_c"] = design_limits(plan["design"])
+                    with_limits(store._read(store._path(template_project)).decode("utf-8-sig"), result["design_temperatures_c"])
                     count = plan["module_count"]
                 nominal = count * float(pan["PNom"][0]) / 1000
-                if dc_wiring_pct is not None:
-                    result["dc_wiring_preview"] = apply_dc_wiring_loss_to_vc0_lines(
-                        list(lines), store=store, loss_pct=float(dc_wiring_pct), require_readable_pan=True,
-                        update_flags=True, pan_name_override=pan_name, capacity_plan=result.get("capacity_plan"),
-                    )
-                preview_vc0, _ = apply_design_losses_to_vc0_text(
+                preview_vc0, loss_preview = apply_design_losses_to_vc0_text(
                     "".join(lines), store=store, parsed_losses=parsed_losses, update_dc_flags=True,
                     pan_name_override=pan_name, capacity_plan=result.get("capacity_plan"),
                 )
+                if dc_preview := loss_preview.get("dc_wiring"):
+                    result["dc_wiring_preview"] = dc_preview
                 result["loss_baseline_disclosure"] = build_loss_baseline_disclosure(
                     vc0_text=preview_vc0, explicit_losses=losses, origin="inherited",
+                    dc_wiring_readback=dc_preview if dc_resistances is not None else None,
                 )
             if not math.isfinite(nominal) or nominal <= 0:
                 raise ValueError("Template/module combination has invalid nominal DC power")
@@ -472,6 +432,7 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
         except (ValueError, OSError, PVsystError, subprocess.TimeoutExpired) as exc:
             issue("simulation", cli._redact(str(exc)))
     result["inputs"] = assets
+    bind_design_evidence(result, design_evidence, weather_report)
     if result["issues"]:
         return result
     result["status"] = "ready"
@@ -528,7 +489,7 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
         stage("sources")
         sources = store.update_project_sources(
             new_project, site_name, "" if synthetic_weather else met_name, cloned["files"],
-            allow_synthetic_met=synthetic_weather,
+            allow_synthetic_met=synthetic_weather, limits=result.get("design_temperatures_c"),
             cli_exe=getattr(cli, "cli", None) or getattr(cli, "exe", None),
         )
         transaction("update_project_sources", sources)
@@ -587,9 +548,12 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
                 soiling_updates=soiling_cfg, system_unavailability_updates=unavail_cfg,
             )
             transaction("update_variant_parameters", edited)
-        if not tracking_mode and dc_wiring_pct is not None:
+        if not tracking_mode and (dc_wiring_pct is not None or dc_resistances is not None):
             stage("dc_wiring")
-            edited = apply_template_dc_wiring_loss(store, new_project, variant, edited["sha256"], float(dc_wiring_pct))
+            edited = apply_template_dc_wiring_loss(
+                store, new_project, variant, edited["sha256"], dc_wiring_pct,
+                resistances=dc_resistances, expected_dc_wiring=result["dc_wiring_preview"],
+            )
             transaction("apply_template_dc_wiring_loss", edited)
         if not tracking_mode and horizon_cfg is not None:
             stage("horizon")
@@ -602,12 +566,27 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
             stage("p50_p90")
             edited = store.update_parameters(new_project, variant, edited["sha256"], array_id, orientation_id, p50_p90_updates=p50_cfg["native"])
             transaction("update_variant_parameters", edited)
+        if capacity is not None:
+            result["project_temperatures_c"] = read_project_limits(store, new_project, result["design_temperatures_c"])
         result["working_files"] = store.inspect_project(new_project)["files"]
         if not tracking_mode:
             _, final_lines = store._text(store._read(store._path(new_project, variant)))
+            dc_readback = result["dc_wiring_preview"] if dc_resistances is not None else None
+            if dc_readback is not None:
+                verify_dc_wiring_resistance(final_lines, dc_readback)
             result["loss_baseline_disclosure"] = build_loss_baseline_disclosure(
                 vc0_text="".join(final_lines), explicit_losses=losses, origin="inherited",
+                dc_wiring_readback=dc_readback,
             )
+            if design_evidence:
+                design_evidence["unavailability"] = result["loss_baseline_disclosure"]["unavailability"]
+        if not tracking_mode and capacity is not None and design_evidence:
+            from pvsyst_auto.workflows._fixed_design import check_fixed_readback
+            p = result["capacity_plan"]
+            check_fixed_readback(store, new_project, variant, tilt=tilt, azimuth=azimuth, pan=pan_name, ond=ond_name,
+                rows=[{"n_mod_serie": p["series_modules"], "n_string_ch": p["string_count"],
+                       "n_inverter": p["inverter_count"], "n_inv_mppt": p["inverter_count"] * p["mppt_per_inverter"]}],
+                losses=losses or {}, evidence=design_evidence)
         if store.validate_structure(new_project, variant)["valid"] is not True:
             raise ValueError("Configured working variant failed structural validation")
         if prepare_only:
@@ -624,7 +603,7 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
             if tracking_mode:
                 variables.append("viGlobShd")
             if weather_report is not None:
-                variables.extend(["viGlobHor", "viDiffHor", "viT_Amb"])
+                variables.extend(["viDiffHor", "viT_Amb"])
             build_sfi(paths["sfi"], variables)
             native_inputs = native_cli_weather_inputs(
                 assets, synthetic_weather=synthetic_weather, weather_report=weather_report,
@@ -682,9 +661,11 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
                 result["metrics"]["p50_p90"] = p50_res
             flags = result["metrics"]["diagnostic_flags"]
             review = (tracking_mode or run.get("warnings") or flags or weather_warnings
+                      or (design_evidence or {}).get("review_required")
                       or result.get("weather_comparison", {}).get("needs_review", False)
                       or diag_needs_review or not rebound_ok)
-            result.update(status="needs_review" if review else "completed", stage="completed")
+            result.update(status="needs_review" if review else "completed", stage="completed",
+                          native_consumption_verified=(not synthetic_weather or rebound_ok))
     except BaseException as exc:
         if record_workflow_failure(result, cli, exc, save):
             raise

@@ -652,6 +652,21 @@ class CommercialComponentTests(unittest.TestCase):
         self.assertTrue(created["component_created"])
         self.assertTrue((self.root / "ComposPV" / "PVmodules" / "Apex_620W_Bifi.PAN").is_file())
         self.assertTrue((self.root / "Results" / "Apex_620W_Bifi.PAN.sources.json").is_file())
+        evidence = self.store.inspect("PAN", pan_common["new_name"])["source_evidence"]
+        self.assertEqual(evidence["artifact_origin"], "synthesis")
+        self.assertEqual(evidence["field_status"]["Technol"], "defaulted")
+        self.assertFalse(evidence["engineering_grade_eligible"])
+        sources["DS1"].update(model="HiTOP-620B", title="ApexSolar HiTOP-620B polycrystalline datasheet")
+        built = build_sourced_component(self.store, **{**pan_common, "new_name": "Poly.PAN"},
+                                        dry_run=False, acknowledge_inherited_model=True)
+        self.assertTrue(built.get("component_created"), built.get("issues"))
+        poly = self.store.inspect("PAN", "Poly.PAN")
+        self.assertEqual(poly["electrical"]["fields"]["Technol"]["value"], "mtSiPoly")
+        self.assertEqual(poly["source_evidence"]["classification"], "exact_model_reconstruction")
+        self.assertFalse(poly["source_evidence"]["engineering_grade_eligible"])
+        path = self.root / "ComposPV/PVmodules/Poly.PAN"
+        path.write_bytes(path.read_bytes().replace(b"mtSiPoly", b"mtSiMono"))
+        self.assertEqual(self.store.inspect("PAN", "Poly.PAN")["source_evidence"]["classification"], "unverified")
     def test_component_electrical_filtering_and_metadata_index_cache(self):
         pan_mono, _ = synthesize_pan_from_datasheet(manufacturer="Alpha", model="Mono-450", pnom_w=450.0, isc_a=11.5, voc_v=49.2, imp_a=10.8, vmp_v=41.7, width_m=1.05, height_m=2.10, vmax_iec_v=1000.0)
         pan_bifi, _ = synthesize_pan_from_datasheet(manufacturer="Beta", model="Bifi-620", pnom_w=620.0, isc_a=14.6, voc_v=52.8,

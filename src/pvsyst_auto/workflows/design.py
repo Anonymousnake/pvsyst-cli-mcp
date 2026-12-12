@@ -1,22 +1,4 @@
-"""One unified single-project design flow: discovery, design envelope, weather and annual simulation.
-
-Scope
------
-One new single-subarray, single-ordinary-fixed-plane, unshaded grid project per call. No
-project comparison, no multi-subarray layout, no binary component analysis. Everything the
-selected manufacturer files do not declare must be in the spec.
-
-This module owns the ordering only:
-strict spec validation, output-name preflight, read-only native capability/licence check,
-discovery without capacity, the pure design envelope, a second discovery that confirms the
-accepted capacity against the template hardware, weather acquisition/preparation, then one
-annual simulation. Each phase accepts only its own explicit success status; anything else
-stops the flow with that phase named. A dry run writes nothing.
-
-Reused building blocks (no new job framework, no hashing or fingerprinting here):
-``discover_design_inputs``, ``prepare_design_envelope``, ``download_weather``,
-``prepare_weather`` and ``simulate_template``.
-"""
+"""Single-project planning, weather preparation and native design execution."""
 from __future__ import annotations
 import re
 import subprocess
@@ -27,7 +9,11 @@ from pvsyst_auto.native.cli import PVsystError, validate_report_pages
 from pvsyst_auto.native.profile import EXPECTED_WORKSPACE_BASENAME, resolve_profile
 from pvsyst_auto.engineering.review import discover_design_inputs
 from pvsyst_auto.engineering.sizing import NUMBERS as CAPACITY_NUMBERS, REQUEST_KEYS, prepare_design_envelope, suggest_sizing
-from pvsyst_auto.project.paths import project_name, variant_id, workspace_file
+from pvsyst_auto.project.paths import project_name, variant_id
+from pvsyst_auto.workflows._design_evidence import RECONSTRUCTION_WARNING, design_evidence, validate_input_provenance
+from pvsyst_auto.workflows._simulation_weather import check_existing_weather
+from pvsyst_auto.workflows._design_outputs import REMOTE_WEATHER_MODES, _output_targets, _seed_conflicts
+from pvsyst_auto.project.temperatures import design_limits
 from pvsyst_auto.workflows.simulation import simulate_template, prepare_template
 from pvsyst_auto.project.template import SEED_VARIANT, prepare_standard_template
 from pvsyst_auto.weather.acquisition import download_weather
@@ -54,8 +40,8 @@ SITE_OPTIONS = ("site-name", "altitude", "timezone", "country-code")
 LOCATION_FIELDS = ("latitude", "longitude", "site_label", "altitude", "timezone_name")
 ISO_COUNTRY = re.compile(r"[A-Z]{2}")
 DIGEST_HEX = re.compile(r"[0-9a-fA-F]{64}")
-SPEC_KEYS = frozenset(("scope", "sizing_mode", "auto_sizing", "new_project", "year", "target_dc_kw", "tilt", "azimuth",
-    "module", "inverter", "template_project", "variant", "capacity", "electrical_design", "losses",
+SPEC_KEYS = frozenset(("purpose", "monthly_albedo", "scope", "sizing_mode", "auto_sizing", "new_project", "year", "target_dc_kw", "tilt", "azimuth",
+    "input_provenance", "module", "inverter", "template_project", "variant", "capacity", "electrical_design", "losses",
     "weather", "report_pages", "report_language", "ground_layout", "bifacial", "transformers", "standalone",
     "p50_p90", "horizon", "subarrays", "shade_aware_mppt", "shade_mppt_groups", "expected_design_digest", "edit", "variant_policy", "zones"))
 SIZING_MODES = ("strict", "auto_from_components")
@@ -66,10 +52,8 @@ EQUIPMENT_KEYS = frozenset(("file_name", "manufacturer", "model"))
 WEATHER_KEYS = frozenset(("mode", "sit_name", "met_name", "csv_name", "country_code", "time_basis", "location_id",
     "latitude", "longitude", "site_label", "altitude", "timezone_name", "temperature_method", "weather_manifest_name",
     "strict_dhi", "fetch_horizon"))
-REMOTE_WEATHER_MODES = ("open_meteo", "pvgis_tmy", "nasa_power")
 WEATHER_MODES = ("existing", "synthetic_from_site", "csv", *REMOTE_WEATHER_MODES)
 _PROVIDER_FOR_MODE = {"open_meteo": "open_meteo_era5", "pvgis_tmy": "pvgis_tmy", "nasa_power": "nasa_power"}
-_RAW_SUFFIX_FOR_MODE = {"open_meteo": "_openmeteo_raw.json", "pvgis_tmy": "_pvgis_tmy_raw.json", "nasa_power": "_nasapower_raw.json"}
 from pvsyst_auto.workflows._design_losses import DESIGN_LOSS_KEYS as LOSS_KEYS, EXTENDED_LOSS_KEYS, normalize_design_losses
 CAPACITY_KEYS = frozenset((*CAPACITY_NUMBERS, "min_dc_ac_ratio", "capacity_tolerance_pct", "voltage_standard", "design_basis", "allow_asymmetric_mppt"))
 ENVELOPE_NESTED = ("temperatures", "envelope", "coefficients", "module_limits", "mppt_limits", "effective_irradiance")
@@ -96,7 +80,9 @@ def _inherit(result: dict, source: dict, field: str) -> None:
         reported = {item.get("message") for item in result["issues"] if isinstance(item, dict)}
         if error not in reported: result["issues"].append({"field": field, "message": error})
     for item in source.get("warnings") or []:
-        result["warnings"].append(f"{item.get('field')}: {item.get('message')}" if isinstance(item, dict) else str(item))
+        message = f"{item.get('field')}: {item.get('message')}" if isinstance(item, dict) else str(item)
+        if message not in result["warnings"]:
+            result["warnings"].append(message)
     for item in source.get("review_required") or []: result["warnings"].append(f"{field}.review_required: {item}")
 def _stop(result: dict, stage: str, status: str = "blocked") -> dict:
     result.update(status=status, stage=stage)
@@ -228,6 +214,11 @@ def _validate_spec(spec) -> list[dict]:
         _bad(issues, "spec", "Provide the design-flow spec object")
         return issues
     for key in sorted(set(spec) - SPEC_KEYS): _bad(issues, str(key), "Unknown design-flow spec input")
+    if spec.get("input_provenance") is not None:
+        try:
+            validate_input_provenance(spec["input_provenance"])
+        except ValueError as exc:
+            _bad(issues, "input_provenance", str(exc))
     try:
         validate_report_pages(spec.get("report_pages"))
     except ValueError as exc: _bad(issues, "report_pages", exc)
@@ -267,8 +258,8 @@ def _validate_spec(spec) -> list[dict]:
     else:
         target = float(target)
     if (exp_dg := spec.get("expected_design_digest")) is not None:
-        if scope not in UTILITY_SCOPES:
-            _bad(issues, "expected_design_digest", "expected_design_digest is only supported for utility ground designs (ground_sheds/ground_tracker)")
+        if scope not in (*UTILITY_SCOPES, SCOPE):
+            _bad(issues, "expected_design_digest", "Use a grid-connected fixed or utility design")
         elif not _is_text(exp_dg) or not DIGEST_HEX.fullmatch(exp_dg.strip()):
             _bad(issues, "expected_design_digest", "expected_design_digest must be a 64-character SHA-256 hex string")
     if scope in UTILITY_SCOPES: validate_utility_spec(spec, scope, issues)
@@ -278,7 +269,7 @@ def _validate_spec(spec) -> list[dict]:
         if spec.get("bifacial") is not None: _bad(issues, "bifacial", "bifacial requires scope='ground_sheds' or 'ground_tracker'")
         for name, low, high in (("tilt", 0, 90), ("azimuth", -180, 180)):
             value = spec.get(name)
-            note = "Use a finite tilt in 0..90 degrees" if name == "tilt" else "Use finite PVsyst azimuth in -180..180 degrees, zero south and west positive"
+            note = "Use a finite tilt in 0..90 degrees" if name == "tilt" else "Use finite PVsyst azimuth in -180..180 degrees, zero facing the equator (south in the Northern Hemisphere, north in the Southern Hemisphere), west positive"
             if value is None or not _is_number(value) or not low <= value <= high: _bad(issues, name, note)
         for field_name, validator, msg in (("template_project", project_name, "Use one workspace PRJ filename"),
             ("variant", variant_id, "Use one VC identifier or omit it")):
@@ -315,8 +306,8 @@ def _validate_spec(spec) -> list[dict]:
     if isinstance(capacity, dict) and capacity.get("allow_asymmetric_mppt") is True and not asym_supported:
         _bad(issues, "capacity.allow_asymmetric_mppt", "allow_asymmetric_mppt is only supported for single-orientation ground_sheds and ground_tracker")
     if raw_subarrays is not None:
-        if scope not in ("ground_sheds", "ground_tracker"):
-            _bad(issues, "subarrays", "Explicit spec.subarrays is only supported for scope='ground_sheds' or 'ground_tracker'")
+        if scope not in (SCOPE, "ground_sheds", "ground_tracker"):
+            _bad(issues, "subarrays", "Explicit subarrays require a fixed plane, ground_sheds or ground_tracker")
         elif not isinstance(raw_subarrays, list) or not 1 <= len(raw_subarrays) <= 32:
             _bad(issues, "subarrays", "spec.subarrays must contain 1..32 subarray entries")
     if raw_subarrays is not None:
@@ -357,68 +348,6 @@ def _validate_spec(spec) -> list[dict]:
         if not has_hz_coords and not has_w_coords:
             _bad(issues, "horizon", "PVGIS horizon fetch requires horizon.latitude/longitude, weather coordinates/location_id, or weather.sit_name/csv_name")
     return issues
-def _entries(root):
-    """Workspace project entries; an absent folder is an empty workspace, nothing else is."""
-    try:
-        return list(root.iterdir())
-    except FileNotFoundError: return []
-def _output_targets(cli, store, spec, weather, sit_name, met_name, csv_name, *, prepare_only=False):
-    """Every name the flow could create, checked before the first write of any phase."""
-    issues, targets = [], {}
-    new_project, year = spec["new_project"], spec["year"]
-    stem = Path(new_project).stem
-    try:
-        if any(store._belongs_to_project(path, new_project) for path in _entries(store._root())):
-            issues.append({"field": "new_project", "message": "Working project files already exist; choose a new project filename"})
-    except (ValueError, OSError, AttributeError) as exc: issues.append({"field": "new_project", "message": str(exc)})
-    try:
-        if prepare_only: targets["project_manifest"] = workspace_file(cli.workspace, "Results", f"{stem}_prepare_{year}.json", ".json")
-        else:
-            prefix = f"{stem}_annual_{year}"
-            targets.update({"annual_csv": workspace_file(cli.workspace, "Results", prefix + ".csv", ".csv"),
-                "annual_pdf": workspace_file(cli.workspace, "Results", prefix + ".pdf", ".pdf"),
-                "annual_manifest": workspace_file(cli.workspace, "Results", prefix + ".json", ".json"),
-                "annual_sfi": workspace_file(cli.workspace, "Models", prefix + ".SFI", ".SFI")})
-        if weather["mode"] in ("csv", *REMOTE_WEATHER_MODES):
-            met_stem = Path(met_name).stem
-            targets.update({"sit": workspace_file(cli.workspace, "Sites", sit_name, ".SIT"),
-                "met": workspace_file(cli.workspace, "Meteo", met_name, ".MET"),
-                "weather_import_csv": workspace_file(cli.workspace, "Meteo", f"{met_stem}_import.csv", ".csv"),
-                "weather_monthly_csv": workspace_file(cli.workspace, "Meteo", f"{met_stem}_monthly.csv", ".csv"),
-                "weather_mef": workspace_file(cli.workspace, "Meteo", f"{met_stem}.MEF", ".MEF"),
-                "weather_manifest": workspace_file(cli.workspace, "Results", f"{met_stem}_weather.json", ".json")})
-        if weather["mode"] in REMOTE_WEATHER_MODES:
-            csv_stem = Path(csv_name).stem
-            targets.update({"source_csv": workspace_file(cli.workspace, "Meteo", csv_name, ".csv"),
-                "provider_raw": workspace_file(cli.workspace, "Meteo", f"{csv_stem}{_RAW_SUFFIX_FOR_MODE[weather['mode']]}", ".json"),
-                "acquisition_manifest": workspace_file(cli.workspace, "Results", f"{csv_stem}_acquisition.json", ".json")})
-    except (ValueError, OSError) as exc:
-        issues.append({"field": "outputs", "message": str(exc)})
-        return issues, {}
-    seen = {}
-    for label, path in targets.items():
-        key = str(path).casefold()
-        if key in seen:
-            issues.append({"field": label, "message": f"Two planned outputs resolve to the same file: {path.name} (also planned as {seen[key]}); choose distinct names"})
-        else: seen[key] = label
-        if path.exists(): issues.append({"field": label, "message": "Destination already exists: " + path.name})
-    return issues, targets
-def _seed_conflicts(cli, store, seed_project, targets, stem):
-    """New-only, filename and name checks for the derived seed template, before anything is written."""
-    issues = []
-    try:
-        project_name(seed_project)
-    except ValueError:
-        issues.append({"field": "seed", "message": f"new_project stem {stem!r} derives a seed filename of {len(seed_project)} characters, beyond the 180-character project filename limit; supply a shorter new_project name instead of truncating the derived name"})
-    try:
-        if any(store._belongs_to_project(path, seed_project) for path in _entries(store._root())):
-            issues.append({"field": "seed", "message": "The derived seed project already exists; a seed template is created new-only"})
-    except (ValueError, OSError, AttributeError) as exc: issues.append({"field": "seed", "message": str(exc)})
-    name = Path(seed_project).name.casefold()
-    for label, path in targets.items():
-        if path.name.casefold() == name:
-            issues.append({"field": "seed", "message": f"The derived seed name {Path(seed_project).name} collides with the planned {label} file {path.name}; choose another new_project name"})
-    return issues
 def _acquired_place(acquire):
     for key in ("location", "site"):
         if isinstance(value := acquire.get(key), dict): return value
@@ -430,8 +359,8 @@ def _identity_drift(previous, current):
         if (Path(first["name"]).name, first.get("library"), first.get("manufacturer"), first.get("model")) != (
                 Path(second["name"]).name, second.get("library"), second.get("manufacturer"), second.get("model")):
             return f"The selected {kind} changed between the first discovery and the capacity confirmation; the accepted envelope is never applied to a different component"
-        if first.get("electrical") != second.get("electrical"):
-            return f"The declared {kind} electrical values changed between the first discovery and the capacity confirmation; the accepted envelope is never applied to changed data"
+        if first.get("sha256") != second.get("sha256") or first.get("electrical") != second.get("electrical"):
+            return f"The declared {kind} electrical values or file bytes changed between the first discovery and the capacity confirmation; the accepted envelope is never applied to changed data"
     return None
 def _native_preflight(cli, mode, *, prepare_only=False, allow_window_creation=None):
     """Read-only capability/licence check run before any weather download."""
@@ -479,6 +408,9 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
     if type(verbose) is not bool:
         _issue(result, "verbose", "Use a strict boolean")
         return result
+    if (isinstance(spec, dict) and isinstance(spec.get("capacity"), dict) and _is_number(spec.get("target_dc_kw"))
+            and "target_dc_kw" not in spec["capacity"]):
+        spec = {**spec, "capacity": {**spec["capacity"], "target_dc_kw": spec["target_dc_kw"]}}
     if isinstance(spec, dict):
         raw_edit = spec.get("edit") if "edit" in spec else None
         spec = _prune_empty(spec)
@@ -487,6 +419,9 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
         _issue(result, "edit", "edit is supported only on ground_sheds, ground_tracker, and ground_dome scopes")
         return result
     if isinstance(spec, dict) and spec.get("scope") == STANDALONE_SCOPE:
+        if any(spec.get(k) is not None for k in ("purpose", "monthly_albedo", "subarrays", "expected_design_digest")):
+            _issue(result, "scope", "Grid wiring, design locks and monthly albedo require a grid-connected design")
+            return result
         if prepare_only:
             _issue(result, "scope", "Stand-Alone designs require pvsyst_simulate_design")
             return result
@@ -503,13 +438,24 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
         or spec.get("variant_policy", "single") != "single"
         or len((spec.get("ground_layout") or {}).get("sub_orientations") or ()) > 8
     ):
+        if isinstance(spec.get("losses"), dict) and spec["losses"].get("dc_wiring") is not None:
+            _issue(result, "losses.dc_wiring", "Assign equivalent resistance within each zone. A root resistance cannot be duplicated across projects")
+            return result
         from pvsyst_auto.modeling.partition import run_sharded_design
         return run_sharded_design(cli, store, spec, dry_run=dry_run, prepare_only=prepare_only, runner=_design_flow, allow_window_creation=allow_window_creation, verbose=verbose)
+    if isinstance(spec, dict):
+        from pvsyst_auto.workflows._fixed_design import normalize_fixed
+        try:
+            spec = normalize_fixed(spec)
+        except ValueError as exc:
+            _issue(result, "subarrays", exc)
+            return result
     if issues := _validate_spec(spec):
         result["issues"] = issues
         return result
     scope = spec.get("scope", SCOPE)
-    is_utility, year = scope in UTILITY_SCOPES, spec["year"]
+    fixed_wiring = scope == SCOPE and spec.get("subarrays") is not None
+    is_utility, year = scope in UTILITY_SCOPES or fixed_wiring, spec["year"]
     tilt = float(spec["tilt"]) if spec.get("tilt") is not None else None
     azimuth = float(spec["azimuth"]) if spec.get("azimuth") is not None else None
     target = float(spec["target_dc_kw"]) if spec.get("target_dc_kw") is not None else None
@@ -541,7 +487,7 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
             template_project=spec.get("template_project") or project, variant=spec.get("variant") or member,
             capacity=flat_capacity, tilt=tilt if tilt is not None else 20.0)
     pre_res = None
-    if is_utility:
+    if scope in UTILITY_SCOPES:
         from pvsyst_auto.modeling._ground_design import preflight_digest_guard
         dg_blk, pre_res = preflight_digest_guard(store, spec=spec, discover_fn=discover, result=result, preview_scene_out=preview_scene_out, verbose=verbose, compact_fn=_compact_discovery)
         if dg_blk: return _stop(result, "design_envelope")
@@ -569,7 +515,7 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
             if fallback:
                 for item in basic.get("issues") or []: result["warnings"].append("Rejected template candidate (no seed decision is taken from it): " + str(item.get("message") if isinstance(item, dict) else item))
                 result["warnings"].extend(str(item) for item in basic.get("warnings") or [])
-                result["warnings"].append(f"No eligible workspace template was found; the flow falls back to the installed standard template derived as {stem}_template.PRJ/{SEED_VARIANT} with the accepted capacity")
+                result["warnings"].append(f"No eligible workspace template was found. The flow synthesizes a new seed as {stem}_template.PRJ/{SEED_VARIANT} with the accepted capacity")
             else:
                 _inherit(result, basic, "discovery")
                 if basic.get("status") != "ready" or not basic.get("selected"): return _stop(result, "discovery")
@@ -584,7 +530,16 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
     sizing_mode, explicit_subarrays = spec.get("sizing_mode", "strict"), spec.get("subarrays")
     if pre_res is None:
         auto_sizing_review = False
-        if is_utility:
+        if fixed_wiring:
+            from pvsyst_auto.workflows._fixed_design import fixed_capacity
+            try:
+                utility_plan = fixed_capacity(store, spec, components, target)
+            except (ValueError, KeyError, OSError) as exc:
+                _issue(result, "subarrays", exc)
+                return _stop(result, "design_envelope")
+            auto_sizing_review = True
+            result["warnings"].append("Verify MPPT limits, coefficients and field connections for the declared fixed array")
+        elif is_utility:
             from pvsyst_auto.modeling.resolve import apply_ground_resolution
             res_out, stopped = _phase(result, "design_envelope", lambda: apply_ground_resolution(
                 store, spec=spec, components=components, result=result, preview_scene_out=preview_scene_out))
@@ -694,10 +649,15 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
             _inherit(result, seed_preview, "template_seed")
             if seed_preview.get("status") != "ready":
                 return _stop(result, "template_seed", "failed" if seed_preview.get("status") == "failed" else "blocked")
-            result["warnings"].append("The seed preview derives PRJ/VC0 in memory from the installed standard template with the selected components and the accepted capacity; it retains every unlisted default and loss mode and writes nothing yet")
+            result["warnings"].append("The seed preview synthesizes PRJ/VC0 in memory with the selected components and the accepted capacity; it retains every unlisted default and loss mode and writes nothing yet")
         else:
             _inherit(result, confirm, "template_capacity")
             return _stop(result, "template_capacity")
+    try:
+        result["design_temperatures_c"] = design_limits(utility_plan["design"] if is_utility else flat_capacity)
+    except (KeyError, ValueError) as exc:
+        _issue(result, "design_temperatures_c", exc)
+        return _stop(result, "design_envelope")
     template = components.get("template") or {}
     template_project = spec.get("template_project") or template.get("project") or seed_project
     variant = spec.get("variant") or template.get("variant") or SEED_VARIANT
@@ -710,7 +670,19 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
         if not tpl_bytes.startswith(b"\xef\xbb\xbf"):
             _issue(result, "horizon.profile_name", "Non-ASCII horizon.profile_name requires a template variant with an explicit UTF-8 BOM")
             return _stop(result, "horizon")
-    manifest_name, inherited_review = weather.get("weather_manifest_name") or "", auto_sizing_review
+    try:
+        evidence = result["design_evidence"] = design_evidence(store, spec, components)
+        if scope == SCOPE:
+            from pvsyst_auto.workflows._fixed_design import bind_fixed_design
+            bind_fixed_design(cli.workspace, spec, utility_plan or flat_capacity, template, evidence, result)
+    except (ValueError, OSError) as exc:
+        mismatch = str(exc).startswith("Design digest mismatch")
+        _issue(result, "expected_design_digest" if mismatch else "design_evidence", exc)
+        return _stop(result, "design_envelope" if mismatch else "discovery")
+    rebuilt = bool(evidence["reconstructed_components"])
+    if rebuilt:
+        result["warnings"].append(RECONSTRUCTION_WARNING)
+    manifest_name, inherited_review = weather.get("weather_manifest_name") or "", auto_sizing_review or rebuilt
     acquired_loc = None
     def _resolve_hz(acq_loc=None):
         if spec.get("horizon") is None and weather.get("fetch_horizon") is not True:
@@ -758,6 +730,7 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
                 result["preview"]["weather"] = plan
                 _inherit(result, plan, "acquisition")
                 result["warnings"].append("The acquisition plan is complete but no CSV/SIT/MET exists yet, so the native weather preflight and the annual simulation are planned, not performed")
+                result["pending_stage"] = "acquisition"
                 return _stop(result, "planned", "ready_for_weather")
             acquire, stopped = _phase(result, "acquisition", lambda: request_weather(False))
             if stopped is not None: return stopped
@@ -785,12 +758,19 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
         if dry_run:
             _, stopped_hz = _resolve_hz(acquired_loc)
             if stopped_hz is not None: return stopped_hz
+            result["pending_stage"] = "weather_prepare"
             return _stop(result, "planned", "ready_for_weather")
         manifest_name = Path((prepare.get("artifacts") or {}).get("manifest", "")).name or manifest_name
     elif synthetic_weather:
         result["warnings"].append(f"weather.mode='synthetic_from_site' runs PVsystCLI with --synthetic-weather from the monthly site file {sit_name} without a pre-built hourly .MET file.")
     elif not manifest_name:
-        result["warnings"].append("No prepared weather manifest was supplied for the existing weather inputs; the native source-weather comparison is skipped and the SIT/MET are only name-checked")
+        result["warnings"].append("No prepared weather manifest was supplied for the existing weather inputs; the native source-weather comparison is skipped and the source time series remains unverified")
+    if mode == "existing":
+        try:
+            check_existing_weather(cli.workspace, year, sit_name, met_name, manifest_name, check_manifest=fallback)
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            _issue(result, "weather_manifest_name", exc)
+            return _stop(result, "weather_prepare")
     if not dry_run:
         created, error = _init_layout(cli, store)
         result["preview"]["workspace"]["created_directories"] = created
@@ -800,7 +780,9 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
     resolved_horizon, stopped_hz = _resolve_hz(acquired_loc)
     if stopped_hz is not None: return stopped_hz
     if fallback:
-        if dry_run: return _stop(result, "planned", "ready_for_weather")
+        if dry_run:
+            result["pending_stage"] = "template_seed"
+            return _stop(result, "planned", "ready_for_weather")
         seed, stopped = _phase(result, "template_seed", lambda: prepare_standard_template(
             cli, store, ond_electrical=components["OND"]["electrical"], pan_name=pan_name, ond_name=ond_name,
             new_project=seed_project, dry_run=False, capacity=flat_capacity, allow_window_creation=allow_window_creation, allow_synthesize=True,
@@ -828,6 +810,9 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
         components = confirmed["selected"]
         result["selected"] = confirmed["selected"]
         result["warnings"].append(f"The written seed {seed_project}/{SEED_VARIANT} reads back the requested components and counts; the annual simulation runs on the working copy named by new_project")
+    evidence["review_required"] = bool(inherited_review)
+    if result.get("design_digest"):
+        evidence["design_digest"] = result["design_digest"]
     phase_name = "project_preparation" if prepare_only else "simulation"
     context = {"preparation_context": {"request": spec, "selected": result["selected"], "envelope": result["preview"]["envelope"], "review_required": inherited_review, "warnings": list(result["warnings"])}} if prepare_only else {}
     if prepare_only and source_context is not None:
@@ -837,7 +822,7 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
     if is_utility:
         simulation, stopped = _phase(result, phase_name, lambda: run_utility_design(
             cli, store, spec=spec, pan_info=components["PAN"], ond_info=components["OND"],
-            capacity_plan=utility_plan, sit_name=sit_name, met_name=met_name,
+            capacity_plan=utility_plan, sit_name=sit_name, met_name=met_name, design_evidence=evidence,
             weather_manifest_name=manifest_name, dry_run=dry_run, prepare_only=prepare_only,
             preparation_context=context.get("preparation_context"), allow_window_creation=allow_window_creation,
             synthetic_weather=synthetic_weather, report_language=report_language, horizon=resolved_horizon))
@@ -847,7 +832,7 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
         simulation, stopped = _phase(result, phase_name, lambda: runner(
             cli, store, template_project=template_project, variant=variant, new_project=new_project,
             pan_name=pan_name, ond_name=ond_name, site_name=sit_name, met_name=met_name, tilt=tilt,
-            year=year, dry_run=dry_run, capacity=flat_capacity, weather_manifest_name=manifest_name,
+            year=year, dry_run=dry_run, capacity=flat_capacity, weather_manifest_name=manifest_name, design_evidence=evidence,
             azimuth=azimuth, losses=losses or None, report_pages=spec.get("report_pages"),
             synthetic_weather=synthetic_weather, report_language=report_language,
             p50_p90=spec.get("p50_p90"), horizon=resolved_horizon, **context, **runner_kwargs))
@@ -857,7 +842,9 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
     result["preview"][phase_name] = simulation
     result["artifacts"]["project_preparation" if prepare_only else "simulate"] = dict(simulation.get("artifacts") or {})
     result["metrics"] = simulation.get("metrics")
-    for k in ("diagnostics", "bifacial_metrics", "electrical_shading_metrics", "utility_summary", "shading_outcome", "p50_p90",
+    for k in ("design_temperatures_c", "project_temperatures_c", "weather_comparison",
+              "report_status", "simulation_status", "preserved_csv",
+              "diagnostics", "bifacial_metrics", "electrical_shading_metrics", "utility_summary", "shading_outcome", "p50_p90",
               "generated_meteo", "generated_meteo_sha256", "synthetic_rebind_verified", "loss_baseline_disclosure"):
         if simulation.get(k) is not None: result[k] = simulation[k]
     result["recovery"] = list(simulation.get("recovery") or [])
@@ -874,7 +861,8 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
             **({"synthetic_weather": True, "bootstrap_met": (simulation.get("request") or {}).get("met_name") or ""} if synthetic_weather else {})}
         if synthetic_weather:
             result["warnings"].append(f"Prepared project holds a bootstrap .MET until synthetic weather runs; invoke pvsyst_run_simulation with site_name='{sit_name}' and synthetic_weather=True (omit start_date/end_date).")
-    elif is_utility: result["native_consumption_verified"] = bool(simulation.get("native_consumption_verified", False))
+    elif is_utility or "native_consumption_verified" in simulation:
+        result["native_consumption_verified"] = bool(simulation.get("native_consumption_verified", False))
     result["status"] = "needs_review" if inherited_review or simulation["status"] == "needs_review" else ("prepared" if prepare_only else "completed")
     result["stage"] = simulation.get("stage") or ("prepared" if prepare_only else "completed")
     return result

@@ -204,23 +204,24 @@ def run_smoke(*, cli_path: Path, dataro_path: Path, dry_run_only: bool = False) 
             )
 
         # 1a. simulate_design: fixed_unshaded_grid
-        fixed_res = simulate_design(
-            cli,
-            store,
-            spec={
-                "scope": "fixed_unshaded_grid",
-                "new_project": "SmokeFixed.PRJ",
-                "year": 1990,
-                "target_dc_kw": 100.0,
-                "tilt": 25.0,
-                "azimuth": 0.0,
-                "sizing_mode": "auto_from_components",
-                "module": {"file_name": "Smoke_440W.PAN"},
-                "inverter": {"file_name": "Smoke_50kW.OND"},
-                "weather": weather,
-            },
-            dry_run=dry_run_only,
-        )
+        fixed_spec = {
+            "scope": "fixed_unshaded_grid", "new_project": "SmokeFixed.PRJ", "year": 1990,
+            "target_dc_kw": 100.0, "tilt": 25.0, "azimuth": 0.0, "sizing_mode": "auto_from_components",
+            "module": {"file_name": "Smoke_440W.PAN"}, "inverter": {"file_name": "Smoke_50kW.OND"},
+            "weather": weather,
+        }
+        preview = simulate_design(cli, store, spec=fixed_spec, dry_run=True)
+        if not dry_run_only and preview.get("design_digest"):
+            fixed_spec["expected_design_digest"] = preview["design_digest"]
+            stale = simulate_design(cli, store, spec={**fixed_spec, "tilt": 26.0}, dry_run=False)
+            if (stale.get("status") != "blocked" or not any(i.get("field") == "expected_design_digest" for i in stale.get("issues", []))
+                    or list((ws / "Projects").glob("SmokeFixed*"))):
+                raise RuntimeError("Changed fixed design was not rejected before writing project files")
+            fixed_res = simulate_design(cli, store, spec=fixed_spec, dry_run=False)
+        else:
+            fixed_res = preview
+        if not preview.get("design_digest"):
+            fixed_res = {**fixed_res, "status": "failed", "issues": [*fixed_res.get("issues", []), "Missing fixed design digest"]}
         _record("simulate_design.fixed", fixed_res)
 
         # 1b. simulate_design: ground_tracker (1x6x2x16 = 192 modules matches auto_from_components)

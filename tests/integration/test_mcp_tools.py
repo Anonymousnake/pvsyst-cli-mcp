@@ -257,6 +257,7 @@ class McpToolIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 err, sfi = decode_reply(await session.call_tool("pvsyst_build_sfi", {"filename": "check.sfi"}))
                 self.assertFalse(err, sfi)
                 self.assertTrue((root / "Models" / "check.sfi").is_file())
+                self.assertTrue({"viE_Grid", "viEOutInv", "viEArray"}.issubset(sfi["variables"]))
 
                 # Verify workspace RLock is held across multi-step operations
                 current_cli = api_context.cli()
@@ -298,23 +299,41 @@ class McpToolIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 with patch("pvsyst_auto.native.cli.PVsystCLI.version", return_value="8.1.7"), \
                      patch("pvsyst_auto.native.cli.PVsystCLI.license_info", return_value={"status": "LICENSED"}), \
                      patch("pvsyst_auto.workflows.utility.inspect_met_calendar", return_value=fake_cal):
-                    prep = prepare_design_project(
-                        api_context.cli(), api_context.variant_store(),
-                        spec={
-                            "scope": "ground_tracker",
-                            "new_project": "McpTracker.PRJ",
-                            "year": 2024,
-                            "target_dc_kw": 100.0,
-                            "module": {"file_name": "Lab440.PAN"},
-                            "inverter": {"file_name": "Lab50.OND"},
-                            "weather": {"mode": "existing", "sit_name": "Geneva_MN90.SIT", "met_name": "Geneva_MN90_SYN.MET"},
-                            "capacity": _capacity_spec(),
-                            "ground_layout": {"model_mode": "3d", "pitch_m": 12.0, "shed_count": 6, "module_columns": 19,
-                                              "min_phi_deg": -55.0, "max_phi_deg": 55.0, "backtracking": True},
-                            "bifacial": {"ground_albedo": 0.30, "bifaciality_factor": 0.80, "height_above_ground_m": 2.4},
-                        },
-                        dry_run=False,
-                    )
+                    capacity = _capacity_spec(design_min_temperature_c=-18)
+                    del capacity["target_dc_kw"]
+                    spec = {
+                        "scope": "ground_tracker",
+                        "new_project": "McpTracker.PRJ",
+                        "year": 2024,
+                        "target_dc_kw": 100.0,
+                        "module": {"file_name": "Lab440.PAN"},
+                        "inverter": {"file_name": "Lab50.OND"},
+                        "weather": {"mode": "existing", "sit_name": "Geneva_MN90.SIT", "met_name": "Geneva_MN90_SYN.MET"},
+                        "capacity": capacity,
+                        "input_provenance": {"weather_sources": ["measured", "gap_filled"]},
+                        "ground_layout": {"model_mode": "3d", "pitch_m": 12.0, "shed_count": 6, "module_columns": 19,
+                                          "min_phi_deg": -55.0, "max_phi_deg": 55.0, "backtracking": True},
+                        "bifacial": {"ground_albedo": 0.30, "bifaciality_factor": 0.80, "height_above_ground_m": 2.4},
+                    }
+                    (root / "Projects").rmdir()
+                    before = set(root.rglob("*"))
+                    unsafe = {**spec, "subarrays": [{"n_mod_serie": 32, "n_string_ch": 2, "n_inv_mppt": 2, "n_inverter": 1}]}
+                    del unsafe["capacity"]
+                    blocked = prepare_design_project(api_context.cli(), api_context.variant_store(), spec=unsafe, dry_run=False)
+                    self.assertEqual(blocked["status"], "blocked", blocked.get("issues"))
+                    self.assertIn("cold Voc", str(blocked["issues"]))
+                    self.assertEqual(set(root.rglob("*")), before)
+                    preview = prepare_design_project(api_context.cli(), api_context.variant_store(), spec=spec, dry_run=True)
+                    limits = {"DesignTempMin": -18, "TempOperMin": -5, "TempOperMax": 70}
+                    self.assertEqual(preview["status"], "ready", preview.get("issues"))
+                    self.assertEqual(preview["design_temperatures_c"], limits)
+                    self.assertEqual(set(root.rglob("*")), before)
+                    prep = prepare_design_project(api_context.cli(), api_context.variant_store(), spec=spec, dry_run=False)
+                self.assertEqual(prep["project_temperatures_c"], limits)
+                self.assertEqual(prep["design_evidence"]["declared"], spec["input_provenance"])
+                prj = (root / "Projects/McpTracker.PRJ").read_text(encoding="utf-8-sig").splitlines()
+                for field, value in limits.items():
+                    self.assertEqual(prj.count(f"{field}={value}"), 1)
                 self.assertEqual((prep["status"], prep["stage"], prep["prepared"]), ("prepared", "prepared", True))
                 self.assertEqual(prep["utility_summary"]["field_type"], "TrackHorizNSAxis")
 

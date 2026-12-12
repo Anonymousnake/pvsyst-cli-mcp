@@ -24,6 +24,8 @@ INTEGRATION_SUITES = (
     "tests.integration.test_mcp_tools.McpToolIntegrationTests",
     "tests.integration.test_mcp_tools.VariantIOTests",
     "tests.integration.test_mcp_tools.SceneComponentTests",
+    "tests.integration.test_meter_comparison.MeterComparisonContracts",
+    "tests.integration.test_native_outputs.NativeOutputsContracts",
     "tests.unit.core.test_architecture_guards.ArchitectureGuardTests",
     "tests.unit.core.test_native_profile.NativeProfileTests",
     "tests.unit.core.test_mcp_schema_budget.McpSchemaBudgetTests",

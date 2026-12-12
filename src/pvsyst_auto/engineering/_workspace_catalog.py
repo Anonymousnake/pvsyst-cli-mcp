@@ -51,6 +51,12 @@ def _sidecar_verifies_bytes(sidecar: dict[str, Any], raw_bytes: bytes) -> tuple[
         )
     elif isinstance(defaulted, list) and defaulted:
         has_elec_defaults = True
+    if sidecar.get("synthesized") is True or sidecar.get("template"):
+        return True, False
+    evidence = sidecar.get("source_evidence")
+    if evidence is not None and (not isinstance(evidence, dict) or evidence.get("engineering_grade_eligible") is not True
+                                 or evidence.get("classification") in ("exact_model_reconstruction", "series_proxy", "unverified")):
+        return True, False
     return True, not has_elec_defaults
 
 

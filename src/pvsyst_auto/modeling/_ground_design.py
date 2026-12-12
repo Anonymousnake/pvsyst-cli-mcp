@@ -86,7 +86,7 @@ def resolve_generic_ground_design(
     from pvsyst_auto.components.store import electrical_inventory
     from pvsyst_auto.engineering.sizing import _resolve_loose_component, prepare_design_envelope, suggest_sizing
     from pvsyst_auto.pvobject import pan_validation_fields
-    from pvsyst_auto.workflows.design_helpers import SUBARRAY_ENV_KEYS, build_explicit_subarrays_plan
+    from pvsyst_auto.workflows.design_helpers import ElectricalLimitError, SUBARRAY_ENV_KEYS, build_explicit_subarrays_plan
     from pvsyst_auto.workflows.utility_validation import plan_utility_capacity
 
     scope = str(spec.get("scope") or "ground_sheds")
@@ -119,12 +119,16 @@ def resolve_generic_ground_design(
     if explicit_subarrays is not None:
         gl_sub = layout.get("sub_orientations")
         env_opts = {k: v for k, v in (spec.get("auto_sizing") or {}).items() if k in SUBARRAY_ENV_KEYS and v is not None}
-        cap_plan = build_explicit_subarrays_plan(
-            store, pan_info, ond_info, explicit_subarrays, target_dc_kw=target,
-            orientations_count=(len(gl_sub) if isinstance(gl_sub, list) else None),
-            sub_orientations=(gl_sub if isinstance(gl_sub, list) else None),
-            **env_opts,
-        )
+        try:
+            cap_plan = build_explicit_subarrays_plan(
+                store, pan_info, ond_info, explicit_subarrays, target_dc_kw=target,
+                orientations_count=(len(gl_sub) if isinstance(gl_sub, list) else None),
+                sub_orientations=(gl_sub if isinstance(gl_sub, list) else None),
+                **env_opts,
+            )
+        except ElectricalLimitError as exc:
+            diags.append(ModelingDiagnostic(PHYSICAL_INFEASIBLE, "subarrays", str(exc)))
+            return None, None, diags, None
     elif sizing_mode == "auto_from_components":
         if target is None:
             diags.append(ModelingDiagnostic(PHYSICAL_INFEASIBLE, "target_dc_kw", "Provide a positive target_dc_kw for auto_from_components sizing."))
@@ -383,13 +387,17 @@ def preflight_digest_guard(
             out_comps: dict[str, Any] = {}
             for kind, fn in (("PAN", pan_fn.strip()), ("OND", ond_fn.strip())):
                 c_path, c_lib, c_text = _resolve_loose_component(store.components, kind, fn)
-                insp = store.components._inspect(kind, c_text.encode("utf-8"))
+                raw = store.components._read(c_path)
+                if raw.decode("utf-8-sig") != c_text:
+                    raise ValueError(f"{kind} changed during design lookup")
+                insp = store.components._inspect(kind, raw)
                 out_comps[kind] = {
                     "name": Path(c_path).name,
                     "library": c_lib,
                     "manufacturer": insp.get("manufacturer") or "",
                     "model": insp.get("model") or "",
                     "path": str(c_path),
+                    "sha256": insp["sha256"],
                     "electrical": electrical_inventory(kind, c_text),
                 }
             basic_fast = {"status": "ready", "selected": out_comps, "resolved_components": out_comps, "fast_direct_lookup": True}

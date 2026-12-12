@@ -106,11 +106,22 @@ class LossRequest(_StrictModel):
     ModuleQualityLoss: StrictNum | None = None
     UFactor: StrictNum | None = None
     ageing: AgeingLossSpec | None = None
+class SubarrayResistance(_StrictModel):
+    label: Annotated[StrictStr, Field(min_length=1, max_length=120)]
+    equivalent_mohm: Annotated[StrictNum, Field(ge=0)]
+
+
+class WiringResistance(_StrictModel):
+    mode: Literal["resistance"]
+    by_subarray: Annotated[list[SubarrayResistance], Field(min_length=1, max_length=32)]
+
+
 class DesignLossRequest(LossRequest):
     """Design-only loss overrides extending LossRequest with native soiling, unavailability, and STC DC wiring loss."""
     soiling: StrictNum | list[StrictNum] | None = None
     unavailability: dict[StrictStr, Any] | None = None
     dc_wiring_loss_pct: StrictNum | None = None
+    dc_wiring: WiringResistance | None = None
 class DeclaredValue(_StrictModel):
     """One design value, optionally with its declared unit and manufacturer source.
 
@@ -273,10 +284,23 @@ class ExplicitSubarraySpec(_StrictModel):
     label: StrictStr | None = None
     n_mod_serie: Annotated[StrictInt, Field(ge=1, le=200)]
     n_string_ch: Annotated[StrictInt, Field(ge=1, le=100000)]
-    n_inv_mppt: Annotated[StrictInt, Field(ge=1, le=100000)]
+    n_inv_mppt: Annotated[StrictInt, Field(ge=1, le=100000)] | None = None
+    inverter_id: Annotated[StrictStr, Field(min_length=1, max_length=100)] | None = None
+    strings_per_mppt: Annotated[list[Annotated[StrictInt, Field(ge=1, le=100000)]], Field(min_length=1, max_length=256)] | None = None
     n_inverter: Annotated[StrictInt, Field(ge=1, le=10000)] = 1
     orientation_id: Annotated[StrictInt, Field(ge=1, le=16)] = 1
     power_sharing_inverter_id: Annotated[StrictInt, Field(ge=-1, le=1000)] = -1
+
+    @model_validator(mode="after")
+    def _ports(self):
+        allocation = self.strings_per_mppt
+        if allocation is None and self.n_inv_mppt is None:
+            raise ValueError("Specify n_inv_mppt or strings_per_mppt")
+        if allocation is not None:
+            if len(allocation) != (self.n_inv_mppt or len(allocation)) or sum(allocation) != self.n_string_ch:
+                raise ValueError("MPPT allocation must agree with n_inv_mppt and n_string_ch")
+            self.n_inv_mppt = len(allocation)
+        return self
 class GroundLayoutRequest(_StrictModel):
     """Ground multi-row fixed sheds or horizontal N-S single-axis tracker geometry."""
     model_mode: Literal["unlimited", "3d"] | None = None
@@ -436,6 +460,16 @@ class StandaloneDesignSpec(_StrictModel):
     load: dict[str, Any] | None = None
     daily_load_kwh: Annotated[StrictNum, Field(gt=0)] | None = None
     economics: StandaloneEconomicsSpec | None = None
+class DesignInputProvenance(_StrictModel):
+    """Caller declarations for reporting only. These do not change weather, sizing or geometry."""
+    weather_sources: Annotated[list[Literal["measured", "inverse_transposition", "reanalysis", "gap_filled", "synthetic", "tmy"]], Field(max_length=6)] | None = None
+    temperature_basis: Annotated[StrictStr, Field(min_length=1, max_length=500)] | None = None
+    geometry_basis: Literal["as_built", "equivalent", "unknown"] | None = None
+    site_row_count: Annotated[StrictInt, Field(ge=1)] | None = None
+    site_plane_count: Annotated[StrictInt, Field(ge=1)] | None = None
+    notes: Annotated[StrictStr, Field(min_length=1, max_length=1000)] | None = None
+
+
 class SingleDesignRequest(_StrictModel):
     """One bounded design request; every nested object rejects unknown keys.
 
@@ -459,6 +493,9 @@ class SingleDesignRequest(_StrictModel):
     template_project: StrictStr | None = None
     variant: StrictStr | None = None
     weather: WeatherRequest = Field(default_factory=WeatherRequest)
+    purpose: Literal["as_built", "new_design"] | None = None
+    monthly_albedo: Annotated[list[Annotated[StrictNum, Field(ge=0, le=1)]], Field(min_length=12, max_length=12)] | None = None
+    input_provenance: DesignInputProvenance | None = None
     capacity: CapacityRequest | None = None
     electrical_design: DesignEnvelopeRequest | None = None
     losses: DesignLossRequest | None = None
@@ -470,7 +507,8 @@ class SingleDesignRequest(_StrictModel):
     standalone: StandaloneDesignSpec | None = None
     p50_p90: P50P90Spec | None = None
     horizon: HorizonRequest | None = None
-    subarrays: Annotated[list[ExplicitSubarraySpec], Field(min_length=1, max_length=32)] | None = None
+    subarrays: Annotated[list[ExplicitSubarraySpec], Field(min_length=1, max_length=32)] | None = Field(
+        default=None, description="Strict fixed plane, ground_sheds or ground_tracker. Omit capacity and electrical_design. Use auto_sizing for temperature, voltage and coefficient inputs.")
     shade_aware_mppt: StrictBool = False
     shade_mppt_groups: Annotated[StrictInt, Field(ge=2, le=12)] | None = None
     expected_design_digest: StrictStr | None = None

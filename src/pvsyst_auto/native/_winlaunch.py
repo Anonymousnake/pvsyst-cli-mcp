@@ -477,9 +477,11 @@ def run(argv: list[str], cwd, timeout, *,
 # --------------------------------------------------------------------- PVsystCLI workspace INI preservation
 _SUPPORTED = {(8, 1, 6, 49278), (8, 1, 7, 49382)}
 _LOCK_TIMEOUT_MS = 120_000
-_SECTIONS = {"system": "System", "recentworkspaces": "RecentWorkspaces"}
+_SECTIONS = {"system": "System", "recentworkspaces": "RecentWorkspaces", "working": "Working", "last used": "Last used"}
 _FIELDS = {
     "system": re.compile(r"^[ \t]*DataPath[ \t]*=", re.ASCII | re.IGNORECASE),
+    "working": re.compile(r"^[ \t]*Project[ \t]*=", re.ASCII | re.IGNORECASE),
+    "last used": re.compile(r"^[ \t]*Region[ \t]*=", re.ASCII | re.IGNORECASE),
     "recentworkspaces": re.compile(r"^[ \t]*Workspace[0-9]+[ \t]*=", re.ASCII | re.IGNORECASE),
 }
 _HEADER = re.compile(r"^[ \t]*\[([^\]\r\n]+)\]")
@@ -634,7 +636,7 @@ def _merge(snapshot, current: bytes | None) -> bytes | None:
 
 @contextmanager
 def preserve_workspace_settings(executable: Path, *, restore: bool):
-    """Serialize supported CLI launches; optionally restore only workspace fields."""
+    """Serialize supported CLI launches and optionally restore workspace and selection fields."""
     if not _is_supported(executable):
         yield
         return

@@ -268,6 +268,8 @@ WORKFLOW_GUIDE_MD = """# PVsyst CLI MCP — Agent Workflow Playbook
 6. Execute: `pvsyst_simulate_design(..., dry_run=False)` -> inspect `status`, `metrics`, `bifacial_metrics`, `diagnostics`
 7. Optional package: `pvsyst_export_engineering_delivery(manifest_name=..., output_name=..., dry_run=False)`
 
+Fixed-plane 0° faces the equator (south in the Northern Hemisphere, north in the Southern Hemisphere), west positive. Inspect `stage`, `issues` and `error` even on successful MCP transport. Check `design_temperatures_c` against `project_temperatures_c` and review `design_evidence` and `weather_comparison` before interpreting production. The default `all_common` SFI includes grid AC (`E_Grid`), inverter AC (`EOutInv`) and array DC (`EArray`). Use `pvsyst_read_results(meter_comparison=...)` for a signed, complete-interval comparison with an explicit timestamp convention, step, units and source-specific quality rules. See `pvsyst://schemas/MeterComparisonRequest`.
+
 ## 2. Zero-Template 3D Rooftop / House PV (`pvsyst_run_house_task`)
 1. Weather prep: `pvsyst_resolve_location` -> `pvsyst_acquire_weather(..., prepare=True, dry_run=False)` (or opt-in `expert` `pvsyst_prepare_weather` for local CSVs)
 2. Author `house` (`kind="mesh"`), `layout` (`tables`), optional `obstacles` (`building`, `tree`, `wall`, `mesh`), optional `string_layout`

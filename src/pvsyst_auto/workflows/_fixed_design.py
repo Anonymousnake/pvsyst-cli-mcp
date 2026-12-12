@@ -1,0 +1,222 @@
+"""Explicit fixed-plane design, identity binding and native file readback."""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from pathlib import Path
+
+from pvsyst_auto.modeling.contracts import SOLVER_VERSION, COMPILER_VERSION
+from pvsyst_auto.modeling.electrical import build_physical_inverters
+from pvsyst_auto.project.paths import workspace_file, project_path
+from pvsyst_auto.project.synthesize import synthesize_project_and_variant
+from pvsyst_auto.project.temperatures import design_limits
+from pvsyst_auto.pvobject import objects, replace_value
+from pvsyst_auto.results import fingerprint
+from pvsyst_auto.validation import is_finite_number
+
+
+def normalize_fixed(spec: dict) -> dict:
+    """Preserve submitted physical circuits. Never repartition a locked connection."""
+    fixed = spec.get('scope', 'fixed_unshaded_grid') == 'fixed_unshaded_grid'
+    purpose = spec.get('purpose', 'new_design')
+    if purpose not in ('new_design', 'as_built'):
+        raise ValueError('Choose as_built or new_design')
+    rows = spec.get('subarrays')
+    if spec.get('monthly_albedo') is not None:
+        months = spec['monthly_albedo']
+        if not fixed or not rows:
+            raise ValueError('monthly_albedo requires explicit fixed subarrays')
+        if not isinstance(months, list) or len(months) != 12 or any(
+                not is_finite_number(v) or not 0 <= v <= 1 or round(v, 3) != v for v in months):
+            raise ValueError('monthly_albedo requires 12 ratios in [0, 1] with at most 3 decimals')
+    if fixed and rows and any(is_finite_number(spec.get(k)) and round(spec[k], 3) != spec[k] for k in ('tilt', 'azimuth')):
+        raise ValueError('Fixed angles require at most three decimal places in the native project')
+    if not rows:
+        if purpose == 'as_built':
+            raise ValueError('as_built requires declared subarrays. Supply the physical wiring or resolve missing facts first')
+        return spec
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError('subarrays must contain explicit objects')
+    if fixed and any(spec.get(k) for k in ('variant', 'template_project', 'shade_aware_mppt', 'shade_mppt_groups')):
+        raise ValueError('Explicit fixed wiring uses a new unshaded project, without template or shade grouping')
+    normalized = []
+    groups = {}
+    identities = {}
+    for i, row in enumerate(rows, 1):
+        row = dict(row)
+        ports = row.get('strings_per_mppt')
+        if ports is not None:
+            if (not isinstance(ports, list) or not ports or any(type(n) is not int or n < 1 for n in ports)
+                    or len(ports) != row.get('n_inv_mppt', len(ports)) or sum(ports) != row.get('n_string_ch')):
+                raise ValueError(f'subarrays[{i-1}] inconsistent MPPT port or string totals')
+            if len(set(ports)) != 1:
+                raise ValueError('Unequal port loading needs separate uniform subarrays with a shared inverter group')
+            row['n_inv_mppt'] = len(ports)
+        if fixed or purpose == 'as_built':
+            if fixed and row.get('orientation_id', 1) != 1:
+                raise ValueError('A fixed project uses orientation_id=1')
+            n, m = row.get('n_string_ch'), row.get('n_inv_mppt')
+            if type(n) is not int or type(m) is not int or m < 1 or n < 1 or n % m:
+                raise ValueError('Locked strings must divide evenly per subarray. Declare separate shared groups for unequal wiring')
+        group = row.get('power_sharing_inverter_id', -1)
+        if type(group) is not int or group < -1:
+            raise ValueError('Invalid shared inverter group')
+        physical = ('shared', group) if group >= 0 else ('dedicated', i)
+        if 'inverter_id' in row:
+            name = row['inverter_id']
+            if not fixed or not isinstance(name, str) or not name.strip() or not name.isprintable() or name != name.strip():
+                raise ValueError('inverter_id must be a nonblank fixed-plane equipment ID')
+            key = name.casefold()
+            if groups.setdefault(physical, key) != key or identities.setdefault(key, physical) != physical:
+                raise ValueError('inverter_id must have a unique correspondence to the physical inverter group')
+        normalized.append(row)
+    return {**spec, 'scope': spec.get('scope', 'fixed_unshaded_grid'), 'subarrays': normalized}
+
+
+def fixed_capacity(store, spec, components, target):
+    from pvsyst_auto.workflows.design_helpers import build_explicit_subarrays_plan, SUBARRAY_ENV_KEYS, _pan_float, _ond_field
+    from pvsyst_auto.workflows.utility_validation import _pan_physical_fields, _ond_pnom_kw
+    pan, ond = components['PAN'], components['OND']
+    env = {k: v for k, v in (spec.get('auto_sizing') or {}).items() if k in SUBARRAY_ENV_KEYS}
+    pf = _pan_physical_fields(store, pan)
+    inv = ond['electrical']
+    if pf.get('Technol') not in (['mtSiMono'], ['mtSiPoly']):
+        raise ValueError('Fixed explicit wiring needs supported module coefficients. Use a verified electrical envelope for other technologies')
+    if not all((_pan_float(pf, k) or 0) > 0 for k in ('VMax'+env.get('voltage_standard', 'IEC'), 'Voc', 'Vmp', 'ISC', 'Imp')):
+        raise ValueError('Missing module reference currents, voltages or system voltage for the selected standard')
+    if not all((_ond_field(inv, k) or 0) > 0 for k in ('VMppMin', 'VMPPMax', 'VAbsMax', 'NbMPPT', 'IDCMax')):
+        raise ValueError('Explicit fixed wiring requires inverter MPPT voltage, absolute voltage, port count and DC current data')
+    plan = build_explicit_subarrays_plan(store, pan, ond, spec['subarrays'], target_dc_kw=target,
+                                         orientations_count=1, enforce_mppt_window=True, **env)
+    if target and abs(target - plan['installed_dc_kw']) > 0.00050001:
+        raise ValueError(f"Locked circuits give {plan['installed_dc_kw']} kWp, inconsistent with target_dc_kw={target}")
+    checks = plan['electrical_checks']
+    for key in ('beta_vmp_pct_per_c', 'alpha_isc_pct_per_c'):
+        if key not in env:
+            checks['assumptions'].append(f'{key} uses the crystalline silicon design default')
+    if checks['declared_uniform_mppt_isc_limit_a'] is None:
+        checks['assumptions'].append('Per-MPPT short-circuit limit is not verified. Confirm the equipment rating')
+    rows = plan['subarray_allocations']
+    physical = build_physical_inverters(rows, ond_name=Path(ond['name']).name, pnom_ac_kw=_ond_pnom_kw(inv),
+                                        mppt_per_inv=plan['mppt_per_inverter'], pnom_w=_pan_float(pf, 'PNom'))
+    ledger = []
+    for unit in physical:
+        data = unit.to_dict()
+        for i in unit.subarray_indices:
+            if name := spec['subarrays'][i-1].get('inverter_id'):
+                data['inverter_id'] = name
+        if unit.used_mppt_total != unit.available_mppt_total:
+            raise ValueError('Explicit fixed groups must account for all hardware MPPTs, including shared groups')
+        data['port_groups'] = [{'subarray_id': i, 'mppt_count': rows[i-1]['n_inv_mppt'],
+                                'strings_per_mppt': rows[i-1]['n_string_ch'] // rows[i-1]['n_inv_mppt']}
+                               for i in unit.subarray_indices]
+        ledger.append(data)
+    if len({x['inverter_id'].casefold() for x in ledger}) != len(ledger):
+        raise ValueError('Duplicate physical inverter identity')
+    plan['physical_inverters'] = ledger
+    return plan
+
+
+def synthesize_fixed(store, spec, *, pan_name, ond_name, site_name, met_name, plan, allow_missing_site,
+                     allow_missing_met, horizon):
+    losses = spec.get('losses') or {}
+    rows = [dict(row, pan_name=pan_name, ond_name=ond_name, independent_mppt=True,
+                 lid_loss=losses.get('LIDLoss', 0), pmism_mpp=losses.get('PMismMPP'),
+                 module_quality_loss=losses.get('ModuleQualityLoss')) for row in plan['subarray_allocations']]
+    limits = design_limits(plan['design'])
+    data = synthesize_project_and_variant(store, project_comment=Path(spec['new_project']).stem,
+        site_name=site_name, met_name=met_name, tilt_deg=spec['tilt'], azimuth_deg=spec['azimuth'],
+        subarrays=rows, u_factor=losses.get('UFactor', 29), ageing=losses.get('ageing'),
+        p50_p90=spec.get('p50_p90'), horizon=horizon, limits=limits,
+        allow_missing_site=allow_missing_site, allow_missing_met=allow_missing_met)
+    if months := spec.get('monthly_albedo'):
+        root = next(b for b in objects(data['prj_text'].lstrip('\ufeff')) if not b.path and b.object_type == 'pvProject')
+        lines = data['prj_text'].splitlines(keepends=True)
+        index, _ = root.one('Albedo')
+        lines[index] = replace_value(lines[index], ''.join(f'{v:.3f},' for v in months))
+        data['prj_text'] = ''.join(lines)
+    data['utility_summary'] = {'field_type': 'FixedPlane', 'bifacial_enabled': False, 'include_3d_scene': False,
+        'physical_inverters': plan['physical_inverters'], 'subarray_allocations': plan['subarray_allocations'],
+        'monthly_albedo': spec.get('monthly_albedo', [0.2]*12), 'module_count': plan['module_count'],
+        'string_count': plan['string_count'], 'installed_dc_kw': plan['installed_dc_kw'], 'installed_ac_kw': plan['installed_ac_kw']}
+    return {'limits': limits}, data
+
+
+def bind_fixed_design(workspace, spec, plan, template, evidence, result):
+    """Use content hashes rather than absolute paths. Exclude output location and requested digest."""
+    inputs = {k: v for k, v in spec.items() if k not in ('expected_design_digest', 'new_project')}
+    hashes = {k: evidence['components'][k]['sha256'] for k in ('PAN', 'OND')}
+    if not all(hashes.values()):
+        if spec.get('expected_design_digest'):
+            raise ValueError('Design digest mismatch. Unverifiable equipment identity')
+        evidence['digest_unavailable'] = 'Missing equipment file hashes'
+        return
+    if template:
+        for key, variant in (('project', None), ('variant', template['variant'])):
+            path = project_path(workspace, template['project'], variant)
+            hashes[key] = fingerprint(path)
+    weather = spec['weather']
+    for key, folder, ext in [('sit_name', 'Sites', '.SIT'), ('met_name', 'Meteo', '.MET'),
+                             ('csv_name', 'Meteo', '.csv'), ('weather_manifest_name', 'Results', '.json')]:
+        if weather.get(key) and weather['mode'] in ('existing', 'synthetic_from_site', 'csv'):
+            path = workspace_file(workspace, folder, weather[key], ext)
+            if path.is_file():
+                hashes[key] = fingerprint(path)
+    envelope = [2, SOLVER_VERSION, COMPILER_VERSION, inputs, hashes, plan]
+    digest = hashlib.sha256(json.dumps(envelope, allow_nan=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    evidence.update(design_digest=digest, design_input_sha256=hashes, purpose=spec.get('purpose', 'new_design'))
+    result['design_digest'] = digest
+    expected = spec.get('expected_design_digest')
+    if expected and expected.lower() != digest:
+        raise ValueError('Design digest mismatch. Recheck device, template, weather, wiring, orientation and loss inputs before running')
+
+
+def check_fixed_readback(store, project, variant, *, tilt, azimuth, pan, ond, rows, losses, evidence, albedo=None):
+    """Compare the saved fields independently of the writer and fail before simulating a divergent design."""
+    text, _ = store._text(store._read(store._path(project, variant)))
+    blocks = list(objects(text.lstrip('\ufeff')))
+    subs = [b for b in blocks if b.object_type == 'pvSubArray']
+    orientations = store.inspect_parameters(project, variant)['orientations']
+    if len(orientations) != 1 or len(subs) != len(rows):
+        raise ValueError('Unexpected saved subarray or orientation count')
+    values = orientations[0]['values']
+    if values.get('FieldType') != 'FixedPlane':
+        raise ValueError('Saved orientation is not the requested fixed plane')
+    checked = {}
+    def check(key, actual, expected, precision=1e-8):
+        if isinstance(expected, str):
+            matches = actual.casefold() == expected.casefold()
+        else:
+            matches = math.isclose(float(actual), expected, rel_tol=0, abs_tol=precision)
+        if not matches:
+            raise ValueError(f'Saved {key}={actual!r} differs from planned {expected!r}')
+        checked[key] = actual
+    check('FieldTilt', values['FieldTilt'], tilt, 0.00050001)
+    check('FieldAzim', values['FieldAzim'], azimuth, 0.00050001)
+    for idx, (sub, row) in enumerate(zip(subs, rows), 1):
+        required = {'PVModule': pan, 'GInverter': ond, 'NModSerie': row['n_mod_serie'],
+                    'NStringCh': row['n_string_ch'], 'NInverter': row['n_inverter'], 'NInvMPPT': row['n_inv_mppt']}
+        if 'power_sharing_inverter_id' in row:
+            required['NoOrientation'] = row['orientation_id']
+            required['SubArrayId'] = row['subarray_id']
+            required['PowerSharingInverterId'] = row['power_sharing_inverter_id']
+        for key, expected in required.items():
+            check(f'{idx}.{key}', sub.one(key)[1], expected)
+        for key, native in [('PMismMPP', 'PMismMPP'), ('ModuleQualityLoss', 'PQualityModU'),
+                            ('ModuleQualityLoss', 'PQualityModI'), ('LIDLoss', 'LIDLoss')]:
+            if key in losses:
+                check(f'{idx}.{native}', sub.one(native)[1], losses[key], 0.0050001)
+    if 'UFactor' in losses:
+        targets = [b for b in blocks if 'UFactor' in b.fields]
+        if len(targets) != 1:
+            raise ValueError('Ambiguous thermal factor in saved design')
+        check('UFactor', targets[0].one('UFactor')[1], losses['UFactor'], 0.00050001)
+    if albedo is not None:
+        prj = store._read(store._path(project)).decode('utf-8-sig')
+        root = next(b for b in objects(prj) if not b.path and b.object_type == 'pvProject')
+        saved = [float(v) for v in root.one('Albedo')[1].rstrip(',').split(',')]
+        if saved != albedo:
+            raise ValueError('Monthly project albedo did not survive serialization')
+        checked['monthly_albedo'] = saved
+    evidence['saved_readback'] = {'verified': True, 'fields': checked, 'effect_verified': False}

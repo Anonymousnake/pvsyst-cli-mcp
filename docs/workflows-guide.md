@@ -14,12 +14,14 @@
 |---|---|
 | `new_project` | 新生成的 `.PRJ` 工程文件名（连同派生的天气、清单和结果文件均不能与现有文件重名） |
 | `year` | 仿真年份（整数 `1969..2068`），需与所选天气数据覆盖年份一致 |
-| `target_dc_kw` | 目标直流装机容量（kWp，正数） |
-| `tilt` / `azimuth` | 固定倾角（`0..90°`）与方位角（`-180..180°`，遵循 PVsyst 惯例：正南为 `0°`，偏西为正，偏东为负） |
+| `target_dc_kw` | 目标直流装机容量（kWp，正数）。省略 `capacity.target_dc_kw` 时沿用顶层目标，两处同时提供时必须相等。 |
+| `tilt` / `azimuth` | 固定倾角（`0..90°`）与方位角（`-180..180°`，`0°` 朝赤道，北半球朝南、南半球朝北，偏西为正，偏东为负） |
 | `module` / `inverter` | 组件与逆变器标识：可传精确的 `{"manufacturer": "...", "model": "..."}` 或直接传工作区文件名 `{"file_name": "..."}` |
 | `template_project` / `variant` | 可选；指定作为底板的模板工程与变体，不传则自动扫描工作区择优或使用内置标准种子 |
 | `weather` | 气象数据模式：`existing`（已有 `.SIT`/`.MET`）、`synthetic_from_site`（基于已有 `.SIT` 原生合成逐时气象）、`csv`（本地标准逐时 CSV）、`open_meteo`（Open-Meteo ERA5）、`pvgis_tmy`（PVGIS v5.3 TMY）或 `nasa_power`（NASA POWER） |
-| `capacity` / `electrical_design` | 默认严格模式（`sizing_mode="strict"`）下**二选一必填**：`capacity` 直接给电压/电流边界（可设 `allow_asymmetric_mppt=true` 对余数 MPPT 通道分群选型），`electrical_design` 给温度系数与极值推导；若设 `sizing_mode="auto_from_components"` 则**两者都必须省略**，由工具按组件参数自动推导（`ground_sheds`/`ground_tracker` 单朝向默认自动开启余数 MPPT 平衡分群） |
+| `capacity` / `electrical_design` | 未指定 `subarrays` 且采用严格模式时二选一。`capacity` 直接给电压/电流边界（可设 `allow_asymmetric_mppt=true` 对余数 MPPT 通道分群选型），`electrical_design` 给温度系数与极值推导；若设 `sizing_mode="auto_from_components"` 则**两者都必须省略**，由工具按组件参数自动推导（`ground_sheds`/`ground_tracker` 单朝向默认自动开启余数 MPPT 平衡分群） |
+| `subarrays` | `fixed_unshaded_grid`、`ground_sheds`、`ground_tracker` 的 `strict` 模式可用。省略 `capacity` 与 `electrical_design`，可用 `auto_sizing` 声明温度、标准与温度系数。 |
+| `input_provenance` | 可选的气象来源、设计低温依据和实际排布说明。声明仅供复核，不改写天气、容量、几何或事件。 |
 | `losses` | 可选损失参数覆盖，支持 `LIDLoss`、`PMismMPP`、`ModuleQualityLoss`、主阵列 `UFactor` 与零模板老化 `ageing`（`simulation_year`、`annual_module_degradation_percent`、`imp_degrad_sharing_percent`） |
 | `scope` | 可选场景范围：`fixed_unshaded_grid`（默认）、`ground_sheds`、`ground_tracker`、`ground_dome`（东西向双坡屋脊阵列）或 `stand_alone`（仅 `pvsyst_simulate_design`） |
 | `ground_layout` | 地面电站布局配置（`ground_sheds`/`ground_tracker`/`ground_dome`）：支持 `model_mode="unlimited"\|"3d"`、多朝向无限棚架 `sub_orientations`、有限地块 `site_polygon`、`obstacles`、`base_slope_deg`、3D DEM `terrain`（棚架/东西向坡面/跟踪器均支持连续地形贴合与整串齐行），以及外部 CAD 直导 `pvc_name`（COLLADA 1.4.1 `.pvc`）或 `dxf_name` / `dxf_layers` / `dxf_unit_scale`（ASCII `.dxf`） |
@@ -60,6 +62,34 @@
 }
 ```
 
+### 明确接线的固定阵列
+
+已有接线图时可用 `purpose="as_built"` 锁定 `subarrays`。明确的固定面接线从设备和站点新建工程，无需提供模板。`strings_per_mppt` 表示同一子阵每路实际串数，总和须等于 `n_string_ch`。组内各路均匀分配。若同一物理逆变器的不同 MPPT 接线不同，按均匀组分成多个子阵，声明同一 `power_sharing_inverter_id` 与一致的物理标识，并验证设备确实支持功率共享。禁止把电表只覆盖的一串当成整机接线。已建电站不自动重排声明的串数。`monthly_albedo` 在此路径传 12 个月的反照率比值，精度 0.001。
+
+以下示例要求工作区内已有对应 PAN、OND、SIT 和 MET。示例线长和设备曲线仍需项目复核。
+
+```json
+{
+  "spec": {
+    "purpose": "as_built", "new_project": "FourStrings.PRJ", "year": 2020,
+    "scope": "fixed_unshaded_grid", "tilt": 35, "azimuth": 0, "target_dc_kw": 13.2,
+    "module": {"file_name": "Module275.PAN"}, "inverter": {"file_name": "Dual15.OND"},
+    "weather": {"mode": "existing", "sit_name": "Site.SIT", "met_name": "Site2020.MET"},
+    "auto_sizing": {"voltage_standard": "UL", "min_ambient_c": -20, "min_operating_c": -15, "max_operating_c": 75},
+    "subarrays": [{"label": "Array A", "n_mod_serie": 12, "n_string_ch": 4,
+                   "inverter_id": "INV-1", "strings_per_mppt": [2, 2]}],
+    "losses": {"dc_wiring": {"mode": "resistance", "by_subarray": [{"label": "Array A", "equivalent_mohm": 49.155}]}}
+  },
+  "dry_run": true
+}
+```
+
+`equivalent_mohm` 是该子阵全部并联回路的等效毫欧值，最多三位小数。每个子阵应有唯一标签或原生编号。普通单阵模板可以传编号 `"1"`。明确电阻、`dc_wiring_loss_pct` 和 `apply_cabling_feedback=true` 互斥。报告显示的百分比有舍入，不用于覆盖电阻。`strings_per_mppt=[1, 3]` 会被拒绝，不能偷偷改成 `[2, 2]`。
+
+预检后把返回的 `design_digest` 传入同一 `spec.expected_design_digest` 并设置 `dry_run=false`。设备、模板、已有天气、倾角、接线、损耗或设计规则版本发生变化时重新预检。固定阵列的 `design_evidence.saved_readback` 标识实际保存字段是否匹配。该项与逐时数据是否有效、各物理参数是否有独立对照分别记录。自动生成的固定面标签随角度同步，保留自定义注释。
+
+如原生计算已完成而生成报告失败，`pvsyst_run_simulation` 返回 `status="report_failed"`，`simulation_status="completed"`，`report_status="failed"`，`csv` 指向已保留的文件。高阶设计整体返回 `failed`，同时给出 `stage="report"` 和 `preserved_csv`。显式禁用建窗时仅申请 CSV。完整年度指标在有逆变器输出列时增加 `inverter_energy_kwh`，普通摘要按测点给出已观测量、文件完整性与年度完整性。
+
 ### 组件检索、模板筛选、边界写法与六种气象模式
 
 1. **组件匹配**：按大小写不敏感精确匹配查找 `manufacturer + model`（或 `file_name`）。工作区 `ComposPV` 散文件优先级高于 `DataRO` 内置库；同优先级目录出现多个同名同型号文件时需改用明确 `file_name`。
@@ -67,7 +97,22 @@
 3. **两种容量边界写法**：
    - **直接传 `capacity`**：直接给出冷态 $V_{oc}$、冷/热态 $V_{mp}$、组件与单路 MPPT 最大工作/短路电流（IEC 62548 / NEC 690）。
    - **传 `electrical_design`**：温度系数必须写明单位和出处（不能拿 $\beta_{P\max}$ 冒充 $\beta_{Vmp}$）；整机 `IDCMax` 不能直接充当单路 MPPT 最大电流；用 $\alpha_{Isc}$ 推导最大电流必须同时给出 `max_irradiance_w_m2` 和 `rear_gain_factor`；温度须满足 `-100 ≤ 最低环境温度 ≤ 最低组件工作温度 ≤ 最高组件工作温度 ≤ 150 °C` 并附 `min_ambient_basis`。
-4. **六种 `weather.mode`**：`existing`、`synthetic_from_site`（基于工作区已有 `.SIT` 由 PVsyst MeteoTables 原生合成逐时气象）、`csv`、`open_meteo`（取前后整点均值 `endpoint_mean` 并保留 `needs_review` 说明）、`pvgis_tmy`（仅非闰年）、`nasa_power`。三种在线模式支持传唯一 `location_id`，或显式传齐 `latitude`、`longitude`、`site_label`、`altitude` 与 `timezone_name`（二选一），自动对齐当地冬季标准时（`LegalTime`，拦截半小时或负夏令时区）；`dry_run=true` 时在线模式返回 `status="ready_for_weather"` 与 `execution_preflight_complete=false`。
+4. **六种 `weather.mode`**：`existing`、`synthetic_from_site`（基于工作区已有 `.SIT` 由 PVsyst MeteoTables 原生合成逐时气象）、`csv`、`open_meteo`（取前后整点均值 `endpoint_mean` 并保留 `needs_review` 说明）、`pvgis_tmy`（仅非闰年）、`nasa_power`。三种在线模式支持传唯一 `location_id`，或显式传齐 `latitude`、`longitude`、`site_label`、`altitude` 与 `timezone_name`（二选一），按 `clock_mode` 对齐仿真时标，遇负夏令时或年内变化的标准偏移时拒绝猜测；`dry_run=true` 时在线模式返回 `status="ready_for_weather"` 与 `execution_preflight_complete=false`。
+
+### 温度、来源与工程边界
+
+并网设计的 `design_temperatures_c` 是容量校核使用的最低环境温度、最低和最高组件运行温度。新 PRJ 对应 `DesignTempMin`、`TempOperMin`、`TempOperMax`，写出后以 `project_temperatures_c` 再核对。此写入路径只接受整摄氏度，不作舍入或额外温度偏移。小数工况需先选取有依据的整度边界并重新计算电气包络。独立的 `TempOper` 参考值保持原样。源模板不改，未要求调整容量时保留其温度。
+
+显式组串允许在 `auto_sizing` 指定 `min_ambient_c`、`min_operating_c`、`max_operating_c`，缺省值依次为 −10、0、65 °C。冷态 Voc 超过组件或逆变器额定上限会阻断。禁止以单年气象最低值放宽设计极温。`design_evidence.temperature_sources` 区分申报和默认，`temperature_basis` 可记录低温依据。
+
+`input_provenance` 可按下例说明用等效双坡复现现场车棚的假设。气象来源可组合 `measured`、`inverse_transposition`、`reanalysis`、`gap_filled`、`synthetic`、`tmy`。这些标签只说明处理过程。只有倾面辐照时，需另行反演并核对朝向、时标及单位后再提供 GHI/DHI。
+
+```json
+{"input_provenance":{"weather_sources":["measured","gap_filled"],"geometry_basis":"equivalent","site_row_count":5,"site_plane_count":8,"notes":"模型按四排规则双坡计算。遮挡物位置尚未核对。"}}
+```
+
+查看 `design_evidence.modeled_geometry` 中的组件数、串数、双坡排数与坡面数。`row_count_delta_vs_site` 和 `plane_count_delta_vs_site` 按模型减现场计算。`unavailability` 回显实际配置的停机模式、时段数与小时数，随机停机不能证明已覆盖实际事件。`native_consumption_verified` 表示原生仿真输入上下文通过核对，气象一致性另查 `weather_comparison`。`ready_for_weather` 尚未完成执行预检，`pending_stage` 指明尚需下载、制备气象或创建种子。使用现有天气时也可能只剩 `template_seed`。
+
 
 ---
 
@@ -87,10 +132,19 @@
 | `PAN` | `muVocSpec` | `mV/degC`、`mV/C`、`V_per_degC`、`pct_per_degC`（**负值**） |
 | `PAN` | `muPmpReq` | 仅 `pct_per_degC`（**负值**） |
 | `PAN` | `BifacialityFactor`, `NCelS`, `NCelP` | `ratio`（`0..1`）或 `%`，与 `count`/`cells`/`strings` |
-| `OND` | `PNomConv`, `PMaxOUT` / `VMppMin`, `VMPPMax`, `VAbsMax`, `VNomEff` / `IDCMax`, `IMaxDC`, `NbMPPT` / `EfficMax`, `EfficEuro` | `kW` / `V` / `A` / `%`（如 `97.8`） |
+| `OND` | `PNomConv`, `PMaxOUT` / `VMppMin`, `VMPPMax`, `VAbsMax`, `VOutConv` / `IDCMax` / `NbMPPT`, `NbInputs`, `phases` / `EfficMax`, `EfficEuro` | `kW` / `V` / `A` / `count` / `%`（如 `97.8`） |
+| `OND` 三电压曲线 | `VNomEff1/2/3`、`EfficMaxV1/2/3`、`EfficEuroV1/2/3` | 电压 `V`、效率 `%`。每组拆为三个键，如 `VNomEff1`、`VNomEff2`、`VNomEff3`。 |
 | 通用商业字段（8.1.6） | `Width`, `Height`, `Depth`, `Weight` | `m` 或 `mm`（`mm` 自动 `/1000` 并记录 `unit_conversions`）、`kg` |
 
 除温度系数 `muVocSpec`、`muPmpReq` 必须为**负值**外，其余电学/尺寸数值均须为正数（`EfficMax`/`EfficEuro` 在 `(0, 100]`），且强制校验 `Vmp < Voc`、`Imp < ISC`、`VMppMin < VMPPMax <= VAbsMax`、`PMaxOUT >= PNomConv`、`EfficEuro <= EfficMax`。`Manufacturer`/`Model`/`DataSource`/根 `Comment` 同步更新（非 ASCII 自动加 UTF-8 BOM）并保留原 `Remarks`。官方参考：[PV modules basic data](https://www.pvsyst.com/help-pvsyst7/pvmodule_basicdata.htm)、[Determination of model parameters](https://www.pvsyst.com/help-pvsyst7/pvmodule_parameters.htm)。
+
+| 零模板 OND 输入 | 原生 Converter 字段 | 使用边界 |
+|---|---|---|
+| `phases` | `MonoTri` | 1 为单相，3 为三相。省略时默认三相，须核对现场。 |
+| `IDCMax` | `IDCMax` | 变换器直流限流。`IMaxDC` 不是建库输入键，总电流不能证明各 MPPT 的短路额定值。 |
+| `VNomEff1`、`VNomEff2`、`VNomEff3` | `VNomEff` | 三个电压组成一个原生字段，不能直接提交原生字段名。 |
+
+散件搜索无命中只说明查询范围内没有匹配。查看 `source_evidence` 或 `design_evidence.components` 来区分安装散件、同型号重构、系列代理、默认和未核实字段。安装散件仍需核对原厂出处。重构曲线和未核实的输入分配只能用于诊断与初筛。实际相数、MPPT 接线、汇流与每路限值应另查铭牌和接线图。
 
 ---
 
@@ -103,6 +157,75 @@
 - 显式传入 `time_basis="local_standard_interval_start"` 与两位大写 ISO `country_code`。
 - `dry_run=false` 拒绝覆盖同名文件，按序写出规范导入 CSV/月值 CSV、`create-site` 生成 `.SIT`（回读校验经纬度 `±0.0000501°`、海拔 `±0.500001 m`、月辐射 `±0.051 kWh/m²`、月均温 `±0.0051 °C`）、生成 `RefTime=LegalTime` 的 `.MEF` 并调用 `convert-meteo` 生成 `HLeg=True` 的 `.MET`，最后写入清单。
 - 将清单文件名传给 `pvsyst_simulate_design` 的 `weather.weather_manifest_name`，仿真前自动重验哈希与时基，结束后自动比对 `GlobHor`/`DiffHor`/`T_Amb`（差值超 `0.1 W/m²` 或 `0.01 °C` 标 `needs_review`）。官方参考：[PVsyst standard format](https://www.pvsyst.com/help/meteo-database/import-meteo-data/pvsyst-standard-format.html)、[Custom meteo procedure](https://www.pvsyst.com/help/meteo-database/custom-meteo-files/procedure.html)、[Time shift](https://www.pvsyst.com/help/meteo-database/custom-meteo-files/time-shift.html)。
+
+### 气象 CSV 和时标
+
+下例展示文件开头。实际文件需要连续完整的一年，单位行的前四格留空。首行、标签和国家名称均有意义。`US` 可配 `US` 或 `United States`，`CN` 可配 `CN` 或 `China`，`AU` 可配 `AU` 或 `Australia`。其他国家代码仍需核对原生 SIT 的实际标签。
+
+```text
+#Weather data hourly data
+#Site;Example
+#Country;Australia
+#Data Source;Station A
+#Time step;Hour
+#Latitude;-23.7
+#Longitude;133.9
+#Altitude;550
+#Time Zone;9.5
+Year;Month;Day;Hour;GHI;Tamb;DHI
+;;;;W/m2;deg.C;W/m2
+2024;1;1;0;0;24;0
+2024;1;1;1;0;23;0
+```
+
+- CSV 采用当地标准时区间起点。澳洲 `TimeZone=9.5` 已通过原生逐时导入和仿真。在线小时数据遇半小时时区时按前后区间各 50% 的重叠量重分配，假定原区间内辐照均匀。四分之一小时时区使用 UTC 仿真钟，保留坐标。请核对 `simulation_utc_offset_hours`。
+- `pvsyst_prepare_load_profile` 和原生停电计划目前要求整数 `utc_offset_hours`。不要把 `9.5` 四舍五入后与原气象混用。计量比较可单独声明 `UTC+09:30`。
+- `conversion_status`、`met_declarations_status`、`native_met_load_status` 分别报告转换、文件声明和已知加载阻断。严重晴空错误返回 `blocked`，保留诊断与 `created_files`，重试须换新输出名。一般告警保留 `needs_review`。`weather_comparison.simulation_readback_status` 才反映实际仿真回读。`difference_details` 提供原值、单位、归一值、回读值、时刻和截断计数。源数据永不按仿真电量修正。
+
+### 计量对比
+
+`pvsyst_build_sfi` 的 `all_common` 和并网设计的默认 SFI 会一起导出 `E_Grid`、`EOutInv`、`EArray`。交流并网表用 `grid_ac`，逆变器端用 `inverter_ac`，阵列直流端用 `array_dc`。缺列时重新导出，不能用另一测点替代。`pvsyst_read_results` 的计量模式与 `compare_to`、`compare_folder`、自选 `columns` 互斥。
+
+```json
+{
+  "csv_name": "Plant_annual_2015.csv",
+  "meter_comparison": {
+    "folder": "UserHourly", "csv_name": "inverter_minutes.csv",
+    "boundary": "inverter_ac", "timestamp_column": "timestamp",
+    "value_column": "power_kw", "unit": "kW", "step_minutes": 1,
+    "timezone": "UTC-05:00", "simulation_timezone": "UTC-05:00",
+    "timestamp_label": "start", "missing_values": [-999],
+    "quality_column": "status", "quality_min": 0
+  }
+}
+```
+
+电表 CSV 用 UTF-8，首行为列名，逗号或分号分隔，按 UTC 递增排列。时间戳可用 `2015-01-01T00:00` 或带偏移的 ISO 时间，也可指定 `timestamp_format`。`timestamp_label` 可选 `start` 或 `end`。按原始数据字典选择缺测码与质量规则，上例仅适用于该来源。有效负自耗和零出力均保留。夏令时重叠时刻须提供可区分的偏移。相同重复样本只计一次，冲突、缺口或无效样本使对应比较区间失效。
+
+默认 `simulation_step_minutes=60`，`interval_minutes=60`。双方步长必须整除比较区间，比较区间必须整除一小时。功率按区间均值积分，电量按区间合计。查看 `meter_comparison.paired_intervals`、`coverage_fraction`、`paired_gaps` 和 `meter.excluded_samples_by_reason`。`metrics.bias_kwh` 是每个配对区间的平均仿真减实测，`mae_kwh` 和 `rmse_kwh` 单位也是 kWh。若 `status="no_complete_pairs"`，指标为空。报告误差时需同时给出计量点与有效覆盖率。
+
+### MCP 客户端检查
+
+`pvsyst_capabilities` 查询仿真命令用 `command="run-simulation"`。`pvsyst_run_simulation` 的日期用点分隔，例如 `start_date="2025.01.01"`、`end_date="2025.12.31"`。以下示例适用本次验证的 Python MCP SDK 2.2.0，`session` 已初始化，超时传数值秒。
+
+```python
+import json
+
+async def check_design(session, spec):
+    reply = await session.call_tool(
+        "pvsyst_simulate_design", {"spec": spec, "dry_run": True},
+        read_timeout_seconds=180.0,
+    )
+    text = "\n".join(item.text for item in reply.content if hasattr(item, "text"))
+    if reply.is_error:
+        raise RuntimeError(text)
+    result = reply.structured_content or json.loads(text)
+    if result.get("status") in {"blocked", "failed"} or result.get("error"):
+        raise RuntimeError((result.get("stage"), result.get("issues"), result.get("error")))
+    return result
+```
+
+检查 `warnings`、`pending_stage` 和 `execution_preflight_complete` 后再决定是否执行。正式返回 `needs_review` 时保留告警，不能据此给出已核验的工程结论。
 
 ---
 
@@ -169,7 +292,7 @@
   ```sh
   python -m pip install build
   python -m build
-  python -m pip install dist/pvsyst_cli_mcp-0.62.0-cp310-abi3-*.whl
+  python -m pip install dist/pvsyst_cli_mcp-0.63.0-cp310-abi3-*.whl
   python scripts/ci_checks.py --workers auto --report dist/ci-report.json
   python scripts/run_tests.py --suite unit --exclude-ci-checks --workers auto --timings 10
   ```

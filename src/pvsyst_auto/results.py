@@ -1,9 +1,12 @@
 """Streaming comparisons of aligned native SFI results, without rerunning PVsyst."""
 from __future__ import annotations
 
+import calendar
 import csv
 import hashlib
 import math
+import re
+from collections import Counter
 from contextlib import closing
 from datetime import datetime, timedelta
 from itertools import zip_longest
@@ -11,6 +14,10 @@ from pathlib import Path
 
 from pvsyst_auto.native.cli import (
     ColumnarResultTable,
+    _iter_result_cells,
+    _result_number,
+    _result_timestamp,
+    _validate_result_columns,
     get_cached_result_table,
     iter_result_csv,
     result_units,
@@ -87,6 +94,8 @@ def verify_pdf_header(pdf_path: Path, *, message: str = "Native report is not a 
 
 SUPPORTED_ANNUAL_STEPS = (5, 10, 15, 30, 60)
 
+ENERGY_BOUNDARY_COLUMNS = {"grid_ac": "E_Grid", "inverter_ac": "EOutInv", "array_dc": "EArray"}
+
 POWER_TO_KW = {"W": 0.001, "kW": 1.0}
 ENERGY_TO_KWH = {"Wh": 0.001, "kWh": 1.0}
 BATCH_ENERGY_TO_KWH = {**ENERGY_TO_KWH, "MWh": 1000.0, "GWh": 1_000_000.0}
@@ -106,9 +115,141 @@ def energy_unit_scale(unit: str) -> tuple[float, bool]:
     """Return (factor_to_kw_or_kwh, needs_step_hours) for a PVsyst CSV power/energy column unit."""
     if unit in POWER_TO_KW:
         return POWER_TO_KW[unit], True
-    if unit in ENERGY_TO_KWH:
-        return ENERGY_TO_KWH[unit], False
-    return 0.0, False
+    return BATCH_ENERGY_TO_KWH.get(unit, 0.0), False
+
+
+def interval_energy_factor(unit: str, step: float | None) -> float | None:
+    """Scale a finite sample to kWh when its unit and any required cadence are known."""
+    factor, power = energy_unit_scale(unit)
+    if not factor or (power and step is None):
+        return None
+    return factor * (step / 60 if power else 1.0)
+
+
+_NATIVE_RESULT_RANGES = {
+    "hourly values": 60,
+    "daily values": 24 * 60,
+    "weekly values": 7 * 24 * 60,
+    "monthly values": None,
+    "yearly values": None,
+}
+
+
+def native_result_interval(path) -> tuple[str, tuple[datetime, datetime] | None]:
+    """Read the native interval declaration and optional inclusive dates from the preamble."""
+    with open(path, "rb") as stream:
+        for line in stream:
+            fields = re.split(rb"[;,]", line.removeprefix(b"\xef\xbb\xbf"), maxsplit=4)
+            token = fields[0].strip().lower()
+            if token == b"date":
+                break
+            if token != b"simulation:" or len(fields) < 2:
+                continue
+            period = fields[1].strip().decode("ascii", errors="replace").lower()
+            if len(fields) >= 4 and fields[2].strip().startswith(b"from ") and fields[3].strip().startswith(b"to "):
+                try:
+                    first = _result_timestamp(fields[2].strip()[5:].decode("ascii") + " 00:00")
+                    last = _result_timestamp(fields[3].strip()[3:].decode("ascii") + " 00:00")
+                    if last >= first:
+                        return period, (first, last + timedelta(days=1))
+                except (ValueError, OverflowError):
+                    pass
+            return period, None
+    return "", None
+
+
+def on_interval_grid(minutes: float, step: float) -> bool:
+    return minutes % step == 0
+
+
+def is_full_result_year(first: datetime, last: datetime, step: float) -> bool:
+    midnight = datetime(first.year, 1, 1, tzinfo=first.tzinfo)
+    year_minutes = (365 + calendar.isleap(first.year)) * 1440
+    return first == midnight and (last - first).total_seconds() / 60 + step == year_minutes
+
+
+def _summary_step(deltas: Counter, first: datetime, period: str, declared: bool) -> float | None:
+    if period in _NATIVE_RESULT_RANGES:
+        step = _NATIVE_RESULT_RANGES[period]
+        # Some files retain an hourly label after re-export. A regular, finer grid
+        # establishes the interval if the preamble gives no simulation dates.
+        if period == "hourly values" and not declared and len(deltas) == 1 and sum(deltas.values()) >= 2:
+            observed_step = next(iter(deltas))
+            if 0 < observed_step < step:
+                step = observed_step
+    elif deltas:
+        step = min(deltas)
+        # An undeclared gap can be measured only when adjacent samples establish the grid.
+        if len(deltas) > 1 and (deltas[step] < 2 or step > 60):
+            return None
+    else:
+        return None
+    if step is None or step <= 0 or any(delta <= 0 or not on_interval_grid(delta, step) for delta in deltas):
+        return None
+    if step <= 60 and not on_interval_grid(first.minute + first.second / 60, step):
+        return None
+    return step
+
+
+def _summary_bounds(first, last, step, declared):
+    if step is None:
+        return None
+    if declared is not None and step <= 60:
+        start, end = declared
+        duration = (end - start).total_seconds() / 60
+        if not start <= first <= last < end or not on_interval_grid(duration, step):
+            return None
+        return int(duration / step)
+    return int((last - first).total_seconds() / 60 / step) + 1
+
+
+def summarize_native_results(path, columns: tuple[str, ...]) -> dict:
+    """Summarize native values and integrate only energy boundaries with known units."""
+    units = result_units(path)
+    period, declared = native_result_interval(path)
+    stats = {name: {"samples": 0, "sum": 0.0, "max": -math.inf} for name in columns}
+    indices, first, previous, count = None, None, None, 0
+    deltas: Counter = Counter()
+    for headers, stamp, values in _iter_result_cells(path):
+        if indices is None:
+            _validate_result_columns(headers, columns)
+            indices = {name: headers.index(name, 1) - 1 for name in columns}
+            first = stamp
+        if previous is not None:
+            deltas[(stamp - previous).total_seconds() / 60] += 1
+        previous, count = stamp, count + 1
+        for name, index in indices.items():
+            value = _result_number(values[index])
+            if math.isfinite(value):
+                state = stats[name]
+                state["samples"] += 1
+                state["sum"] += value
+                if not math.isfinite(state["sum"]):
+                    raise ValueError(f"{name}: summary arithmetic exceeds finite numeric range")
+                state["max"] = max(state["max"], value)
+    step = _summary_step(deltas, first, period, declared is not None)
+    expected = _summary_bounds(first, previous, step, declared)
+    file_complete = count == expected if expected is not None else None
+    annual = file_complete is True and is_full_result_year(first, previous, step)
+    summary = {}
+    ordered = all(delta > 0 for delta in deltas)
+    span_samples = expected if expected is not None else count
+    for name, state in stats.items():
+        samples, unit, observed = state["samples"], units.get(name, ""), None
+        factor = interval_energy_factor(unit, step)
+        if ordered and samples and name in ENERGY_BOUNDARY_COLUMNS.values() and factor is not None:
+            observed = state["sum"] * factor
+            if not math.isfinite(observed):
+                raise ValueError(f"{name}: summary arithmetic exceeds finite numeric range")
+        complete = samples == span_samples
+        summary[name] = {**state, "max": state["max"] if samples else None, "mean": state["sum"] / samples if samples else None,
+                         "unit": unit, "missing_samples": span_samples - samples, "coverage": samples / span_samples,
+                         "complete": complete, "file_complete": file_complete and complete,
+                         "annual_complete": annual and complete, "observed_energy_kwh": observed,
+                         "energy_kwh": observed if file_complete and complete else None}
+    return {"columns": headers, "rows": count, "first": str(first), "last": str(previous), "step_minutes": step,
+            "expected_samples": expected, "missing_timestamp_samples": expected - count if expected is not None else None,
+            "file_complete": file_complete, "annual_complete": annual, "summary": summary}
 
 
 class RegularResultCsv:
@@ -288,7 +429,7 @@ def annual_summary(path, year, nominal_dc_power_kw):
     before = fingerprint(path)
     units = result_units(path, strict=True)
     power_info = {name: POWER_UNIT_KIND.get(units.get(name)) for name in ("E_Grid", "EArray", "IL_Pmax")}
-    for name in ("EMVTrfL", "EHVTrfL"):
+    for name in ("EOutInv", "EMVTrfL", "EHVTrfL"):
         if name in units:
             power_info[name] = POWER_UNIT_KIND.get(units[name])
     irrad_info = IRRAD_UNIT_KIND.get(units.get("GlobInc"))
@@ -381,7 +522,8 @@ def annual_summary(path, year, nominal_dc_power_kw):
     return {"year": year, "rows": count, "first": str(first), "last": str(end - step_delta),
             "diagnostic_flags": diagnostics,
             "step_minutes": step_minutes, "complete_year": True, "sha256": before,
-            **{key: totals[col] for col, key in (("EMVTrfL", "mv_transformer_loss_kwh"), ("EHVTrfL", "hv_transformer_loss_kwh")) if col in totals},
+            **{key: totals[col] for col, key in (("EOutInv", "inverter_energy_kwh"), ("EMVTrfL", "mv_transformer_loss_kwh"),
+                                                ("EHVTrfL", "hv_transformer_loss_kwh")) if col in totals},
             "grid_energy_kwh": totals["E_Grid"], "array_energy_kwh": totals["EArray"],
             "clipping_loss_kwh": totals["IL_Pmax"], "incident_irradiation_kwh_m2": irradiation,
             "nominal_dc_power_kw": nominal_dc_power_kw, "pr_ratio": ratio, "pr_percent": ratio * 100,

@@ -164,7 +164,7 @@ def validate_utility_spec(spec: dict, scope: str, issues: list[dict]) -> None:
                     bad(f"{prefix}.tilt", "Use a finite tilt in 0..90 degrees")
                 a_val = item.get("azimuth")
                 if a_val is None or not _is_number(a_val) or not -180 <= a_val <= 180:
-                    bad(f"{prefix}.azimuth", "Use finite PVsyst azimuth in -180..180 degrees, zero south and west positive")
+                    bad(f"{prefix}.azimuth", "Use finite PVsyst azimuth in -180..180 degrees, zero facing the equator (south in the Northern Hemisphere, north in the Southern Hemisphere), west positive")
                 has_tdc = item.get("target_dc_kw") is not None
                 has_w = item.get("weight") is not None
                 has_explicit_sub = spec.get("subarrays") is not None
@@ -217,7 +217,7 @@ def validate_utility_spec(spec: dict, scope: str, issues: list[dict]) -> None:
             value = spec.get(name)
             note = ("Use a finite tilt in (0, 90] degrees" if scope == "ground_dome" and name == "tilt"
                     else "Use a finite tilt in 0..90 degrees" if name == "tilt"
-                    else "Use finite PVsyst azimuth in -180..180 degrees, zero south and west positive")
+                    else "Use finite PVsyst azimuth in -180..180 degrees, zero facing the equator (south in the Northern Hemisphere, north in the Southern Hemisphere), west positive")
             if value is None:
                 if not has_sub_orients and not layout.get("pvc_name"):
                     bad(name, note)
@@ -232,7 +232,7 @@ def validate_utility_spec(spec: dict, scope: str, issues: list[dict]) -> None:
         azim = spec.get("azimuth")
         axis_azim = layout.get("axis_azimuth_deg")
         if azim is not None and (not _is_number(azim) or not -180 <= azim <= 180):
-            bad("azimuth", "Use finite PVsyst azimuth in -180..180 degrees, zero south and west positive")
+            bad("azimuth", "Use finite PVsyst azimuth in -180..180 degrees, zero facing the equator (south in the Northern Hemisphere, north in the Southern Hemisphere), west positive")
         if axis_azim is not None and (not _is_number(axis_azim) or not -180 <= axis_azim <= 180):
             bad("ground_layout.axis_azimuth_deg", "Use finite axis_azimuth_deg in -180..180 degrees")
         if (_is_number(azim) and _is_number(axis_azim)

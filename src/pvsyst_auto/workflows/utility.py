@@ -12,14 +12,15 @@ from pvsyst_auto.native.cli import (
     summarize_results,
 )
 from pvsyst_auto.project.bifacial import normalize_bifacial_spec
-from pvsyst_auto.project.paths import project_path, workspace_file, write_json
+from pvsyst_auto.project.paths import project_entries, project_path, workspace_file, write_json
+from pvsyst_auto.project.temperatures import design_limits, read_project_limits, verify_limits
 from pvsyst_auto.project.template import synthesize_utility_project
 from pvsyst_auto.results import IRRAD_UNIT_KIND, POWER_UNIT_KIND, fingerprint
 from pvsyst_auto.weather.preparation import inspect_met_calendar
 from pvsyst_auto.project.synthesize import rebind_synthetic_meteo
+from pvsyst_auto.workflows._design_evidence import bind_design_evidence
+from pvsyst_auto.workflows._simulation_weather import collect_simulation_weather_assets, native_cli_weather_inputs
 from pvsyst_auto.workflows.simulation import (
-    collect_simulation_weather_assets,
-    native_cli_weather_inputs,
     record_workflow_failure,
     verify_and_read_simulation_results,
 )
@@ -139,6 +140,7 @@ def _build_utility_kwargs(spec: dict, *, pan_name: str, ond_name: str, site_name
 
     kwargs = {
         "project_comment": Path(spec["new_project"]).stem,
+        "limits": design_limits(plan["design"]) if "design" in plan else None,
         "variant_comment": f"{scope} ({'3D' if include_3d else 'unlimited'})",
         "site_name": site_name,
         "met_name": met_name,
@@ -299,18 +301,24 @@ def preflight_utility_synthesis(
     nominal_dc_kw = float(capacity_plan["installed_dc_kw"])
     try:
         pnom_ac = _ond_pnom_kw(ond_info["electrical"])
-        kwargs = _build_utility_kwargs(
-            spec, pan_name=pan_name, ond_name=ond_name,
-            site_name=sit_name, met_name=met_name,
-            plan=capacity_plan, pnom_ac=pnom_ac,
-            allow_missing_met=allow_missing_met,
-            allow_missing_site=allow_missing_site,
-            horizon=horizon,
-            workspace=getattr(store, "workspace", None),
-            dry_run=dry_run,
-            gis_warnings=warnings,
-        )
-        synth_preview = synthesize_utility_project(store, **kwargs)
+        if spec.get("scope") == "fixed_unshaded_grid":
+            from pvsyst_auto.workflows._fixed_design import synthesize_fixed
+            kwargs, synth_preview = synthesize_fixed(store, spec, pan_name=pan_name, ond_name=ond_name,
+                site_name=sit_name, met_name=met_name, plan=capacity_plan, allow_missing_site=allow_missing_site,
+                allow_missing_met=allow_missing_met, horizon=horizon)
+        else:
+            kwargs = _build_utility_kwargs(
+                spec, pan_name=pan_name, ond_name=ond_name,
+                site_name=sit_name, met_name=met_name,
+                plan=capacity_plan, pnom_ac=pnom_ac,
+                allow_missing_met=allow_missing_met,
+                allow_missing_site=allow_missing_site,
+                horizon=horizon,
+                workspace=getattr(store, "workspace", None),
+                dry_run=dry_run,
+                gis_warnings=warnings,
+            )
+            synth_preview = synthesize_utility_project(store, **kwargs)
         if spec.get("shade_aware_mppt"):
             from pvsyst_auto.workflows._shade_mppt import maybe_apply_shade_aware_mppt_synthesis
             synth_preview = maybe_apply_shade_aware_mppt_synthesis(
@@ -325,6 +333,12 @@ def preflight_utility_synthesis(
                     f"shade_aware_mppt=true could not rewrite .VC0 subarrays ({fb_reason}); "
                     f"simulation uses applied_mode={applied} (not native pvModuleLayout)."
                 )
+        if kwargs["limits"] is not None:
+            synth_preview["design_temperatures_c"] = verify_limits(synth_preview["prj_text"], kwargs["limits"])
+        elif capacity_plan.get("status") == "ready" or not dry_run:
+            raise ValueError("A checked design temperature envelope is required to prepare a native project")
+        else:
+            warnings.append("Geometry preview only. No checked design temperatures were supplied.")
         ground_3d = synth_preview["utility_summary"].get("ground_3d_layout")
         if isinstance(ground_3d, dict) and "total_modules" in ground_3d:
             scene_modules = int(ground_3d["total_modules"])
@@ -374,14 +388,20 @@ def preflight_utility_synthesis(
             for field, msg in loss_issues:
                 issues.append({"field": field, "message": msg})
             return None, issues, warnings
-        if any(parsed_losses[k] is not None for k in ("soiling", "unavailability", "dc_wiring_loss_pct")):
+        dc_resistances = parsed_losses["dc_wiring"]
+        dc_readback = None
+        if any(parsed_losses[k] is not None for k in ("soiling", "unavailability", "dc_wiring_loss_pct", "dc_wiring")):
             vc0_with_losses, ext_loss_meta = apply_design_losses_to_vc0_text(
                 synth_preview["vc0_text"], store=store, parsed_losses=parsed_losses,
+                capacity_plan=capacity_plan if dc_resistances is not None else None,
             )
+            if dc_resistances is not None:
+                dc_readback = ext_loss_meta["dc_wiring"]
             synth_preview["vc0_text"] = vc0_with_losses
             synth_preview["utility_summary"]["extended_losses"] = ext_loss_meta
         synth_preview["loss_baseline_disclosure"] = build_loss_baseline_disclosure(
             vc0_text=synth_preview["vc0_text"], explicit_losses=spec.get("losses"), origin="synthesized",
+            dc_wiring_readback=dc_readback,
         )
         from pvsyst_auto.pvobject import objects as parse_objects
         parse_objects(synth_preview["vc0_text"].lstrip("\ufeff"))
@@ -403,6 +423,7 @@ def run_utility_design(
     dry_run: bool = True,
     prepare_only: bool = False,
     preparation_context: dict | None = None,
+    design_evidence: dict | None = None,
     allow_window_creation: bool | None = None,
     synthetic_weather: bool = False,
     report_language: str = "en",
@@ -478,7 +499,7 @@ def run_utility_design(
     paths: dict[str, Path] = {}
     try:
         project_path(cli.workspace, new_project)
-        if any(store._belongs_to_project(p, new_project) for p in store._root().iterdir()):
+        if any(store._belongs_to_project(p, new_project) for p in project_entries(store._root())):
             raise FileExistsError("Working project already exists; choose a new project filename")
         prefix = f"{Path(new_project).stem}_{'prepare' if prepare_only else 'annual'}_{year}"
         paths["manifest"] = workspace_file(cli.workspace, "Results", prefix + ".json", ".json")
@@ -514,6 +535,10 @@ def run_utility_design(
         result["warnings"].extend(synth_warnings)
         if synth_preview is not None:
             result["utility_summary"] = synth_preview["utility_summary"]
+            if "design_temperatures_c" not in synth_preview:
+                issue("design_temperatures_c", "A checked design temperature envelope is required")
+            else:
+                result["design_temperatures_c"] = synth_preview["design_temperatures_c"]
             if synth_preview.get("loss_baseline_disclosure") is not None:
                 result["loss_baseline_disclosure"] = synth_preview["loss_baseline_disclosure"]
             if spec.get("shade_aware_mppt"):
@@ -527,6 +552,7 @@ def run_utility_design(
                 }
 
     result["inputs"] = assets
+    bind_design_evidence(result, design_evidence, weather_report)
     if result["issues"]:
         return result
 
@@ -560,8 +586,19 @@ def run_utility_design(
         else:
             created = store.create_project(new_project, synth_preview["prj_text"], {variant: vc0_text})
         result["transactions"].append({"tool": "create_project", "result": created})
+        dc_readback = (synth_preview["utility_summary"].get("extended_losses") or {}).get("dc_wiring", {})
+        if dc_readback.get("mode") == "resistance":
+            from pvsyst_auto.workflows._dc_wiring import verify_dc_wiring_resistance
+            _, saved_lines = store._text(store._read(store._path(new_project, variant)))
+            verify_dc_wiring_resistance(saved_lines, dc_readback)
+        result["project_temperatures_c"] = read_project_limits(store, new_project, result["design_temperatures_c"])
         result["working_files"] = store.inspect_project(new_project)["files"]
         validated = store.validate_structure(new_project, variant)
+        if scope == "fixed_unshaded_grid" and design_evidence is not None:
+            from pvsyst_auto.workflows._fixed_design import check_fixed_readback
+            check_fixed_readback(store, new_project, variant, tilt=spec["tilt"], azimuth=spec["azimuth"],
+                pan=pan_name, ond=ond_name, rows=capacity_plan["subarray_allocations"], losses=spec.get("losses") or {},
+                evidence=design_evidence, albedo=spec.get("monthly_albedo"))
         if validated["valid"] is not True:
             raise ValueError("Synthesized utility variant failed structural validation: "
                              + "; ".join(validated["issues"] + validated["unchecked_checks"]))
@@ -583,15 +620,18 @@ def run_utility_design(
             bifacial_enabled = bool(synth_preview["utility_summary"]["bifacial_enabled"])
             es_meta = (synth_preview["utility_summary"] or {}).get("electrical_shading")
             partition_enabled = isinstance(es_meta, dict) and es_meta.get("mode") == "partition"
-            variables = list(VAR_GROUPS["all_common"]) + ["viGlobShd"]
+            variables = list(VAR_GROUPS["all_common"])
+            has_shading_model = scope != "fixed_unshaded_grid"
+            if has_shading_model:
+                variables.append("viGlobShd")
             if partition_enabled:
                 variables.append("viShdElec")
             if bifacial_enabled:
                 variables.extend(BIFACIAL_EXTRA_VARS)
             if trf_spec:
-                variables.extend(["viEOutInv", "viEMVOhmL", "viEMVTrfL", "viEHVOhmL", "viEHVTrfL"])
+                variables.extend(["viEMVOhmL", "viEMVTrfL", "viEHVOhmL", "viEHVTrfL"])
             if weather_report is not None:
-                variables.extend(["viGlobHor", "viDiffHor", "viT_Amb"])
+                variables.extend(["viDiffHor", "viT_Amb"])
             build_sfi(paths["sfi"], variables)
             native_inputs = native_cli_weather_inputs(
                 assets, synthetic_weather=synthetic_weather, weather_report=weather_report,
@@ -617,7 +657,7 @@ def run_utility_design(
 
             def _validate_utility():
                 units = result_units(paths["csv"], strict=True)
-                if not units.get("GlobShd"):
+                if has_shading_model and not units.get("GlobShd"):
                     raise ValueError("Native utility output lacks GlobShd column/unit")
                 if partition_enabled and not units.get("ShdElec"):
                     raise ValueError("Native utility output lacks ShdElec column/unit")
@@ -676,6 +716,7 @@ def run_utility_design(
             flags = result["metrics"]["diagnostic_flags"]
             review = bool(
                 run.get("warnings") or flags or weather_warnings
+                or (design_evidence or {}).get("review_required")
                 or result.get("weather_comparison", {}).get("needs_review", False)
                 or diag_needs_review or not rebound_ok
             )

@@ -238,6 +238,10 @@ class SimulationTests(unittest.TestCase):
                 self.assertFalse((self.root / "Projects/Blocked.PRJ").exists())
         self.assertEqual(before, {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
     def test_template_preview_execution_failure_race_and_non_destructive_recovery(self):
+        template = self.root / "Projects/Template.PRJ"
+        data = template.read_bytes().replace(b"Comment=Template", b"Comment=Template\r\nDesignTempMin=-31")
+        template.write_bytes(data)
+        self.originals[template.name] = data
         preview = simulate_template(self.cli, self.store, **self.request)
         self.assertEqual((preview["status"], list((self.root / "Results").iterdir())), ("ready", []))
         self.assertFalse((self.root / "Projects/Work.PRJ").exists())
@@ -245,6 +249,7 @@ class SimulationTests(unittest.TestCase):
             result = simulate_template(self.cli, self.store, **self.request, dry_run=False)
             native.assert_called_once()
         self.assertEqual((result["status"], result["stage"], result["template_preserved"]), ("needs_review", "completed", True), result)
+        self.assertIn("DesignTempMin=-31", (self.root / "Projects/Work.PRJ").read_text().splitlines())
         self.assertEqual(result["metrics"]["rows"], 8760)
         self.assertAlmostEqual(result["metrics"]["pr_ratio"], 0.8)
         self.assertEqual(result["metrics"]["clipping_loss_kwh"], 4380)
@@ -316,6 +321,12 @@ class SimulationTests(unittest.TestCase):
             module_max_short_circuit_current_a=14, mppt_max_operating_current_a=50, mppt_max_short_circuit_current_a=60, design_min_temperature_c=-10,
             design_min_operating_temperature_c=20, design_max_operating_temperature_c=60,
             design_basis="Synthetic declared envelope for regression test; not manufacturer certification")
+        limits = {"DesignTempMin": -10, "TempOperMin": 20, "TempOperMax": 60}
+        fractional = {**constraints, "design_min_temperature_c": -10.4}
+        refused = simulate_template(self.cli, self.store, **self.request, capacity=fractional, dry_run=False)
+        self.assertEqual(refused["status"], "blocked")
+        self.assertIn("DesignTempMin", str(refused["issues"]))
+        self.assertFalse((projects / "Work.PRJ").exists())
         request = {**self.request, "capacity": constraints}
         preview = simulate_template(self.cli, self.store, **request)
         self.assertEqual(preview["status"], "ready", preview)
@@ -326,6 +337,11 @@ class SimulationTests(unittest.TestCase):
         self.nominal = plan["installed_dc_kw"]
         with patch.object(self.cli, "_run", side_effect=self.native_run): result = simulate_template(self.cli, self.store, **request, dry_run=False)
         self.assertEqual((result["status"], result["stage"]), ("needs_review", "completed"), result)
+        self.assertEqual(preview["design_temperatures_c"], limits)
+        self.assertEqual(result["project_temperatures_c"], limits)
+        copied = (projects / "Work.PRJ").read_text(encoding="utf-8-sig").splitlines()
+        for field, value in limits.items():
+            self.assertEqual(copied.count(f"{field}={value}"), 1)
         self.assertAlmostEqual(result["metrics"]["nominal_dc_power_kw"], 28.16)
         self.assertEqual(len(result["capacity_plan"]["steps"]), 3)
         values = self.store.inspect_parameters("Work.PRJ", "VC0")["subarrays"][0]["values"]
@@ -411,6 +427,11 @@ class SimulationTests(unittest.TestCase):
         self.assertTrue(shifted["weather_comparison"]["needs_review"])
         globhor = shifted["weather_comparison"]["columns"]["GlobHor"]
         self.assertEqual((globhor["max_abs_delta"], globhor["outside_review_threshold"]), (0.5, 1))
+        details = shifted["weather_comparison"]["difference_details"]
+        self.assertEqual(details["affected_hour_count"], 1)
+        sample, = details["samples"]
+        self.assertEqual(sample["variable"], "GlobHor")
+        self.assertEqual(sample["native_value"] - sample["normalized_source_value"], 0.5)
         self.assertEqual(json.loads(Path(shifted["artifacts"]["manifest"]).read_text()), shifted)
         self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), source_hash)
         failing = self.weather_native(failure=PVsystError("Native weather-bound failure"))

@@ -310,7 +310,8 @@ def sourced_component(store: ComponentStore, kind: str, filename: str) -> tuple[
             path = candidate
             break
     if path is None:
-        return f"{kind}.name", f"{filename} is not a loose {kind} file in the workspace or the installed library", None
+        return f"{kind}.name", (f"{filename} is not a loose {kind} file in the workspace or the installed library. "
+                                "The internal PVsyst database was not searched."), None
     try:
         text = store._text(kind, store._read(path))[1]
     except (ValueError, OSError) as exc:

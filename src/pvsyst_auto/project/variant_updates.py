@@ -392,6 +392,15 @@ def _apply_core_edits(store, lines, arrays, system, *, subarray_id, orientation_
             lines[idx] = f"{old[:old.index('=') + 1]}{rendered}{ending}"
             if name == "UVFactor":
                 uv_changed = rendered != FIELD.fullmatch(old.rstrip("\r\n"))[2]
+    if orientation_updates:
+        from pvsyst_auto.project.synthesize import _fmt_angle
+        fields = [store._field_indices(lines, bounds, name) for name in ("Comment", "FieldTilt", "FieldAzim")]
+        if all(len(hit) == 1 for hit in fields):
+            idx, ti, az = (hit[0] for hit in fields)
+            old = lines[idx].strip()
+            if re.fullmatch(r"Comment=Fixed, Tilt [+-]?[0-9.]+ deg, Azim\. [+-]?[0-9.]+ deg", old):
+                tilt, azimuth = (_fmt_angle(float(lines[k].split("=", 1)[1])) for k in (ti, az))
+                lines[idx] = replace_value(lines[idx], f"Fixed, Tilt {tilt} deg, Azim. {azimuth} deg")
     extras = {}
     if independent_mppt_enabled is not None or power_sharing_enabled is not None or (set(subarray_updates or {}) & {"NInverter", "NStringCh", "NInvMPPT", "NoOrientation"}):
         kinds = store._field_indices(lines, system, "SystemType") if system is not None else []

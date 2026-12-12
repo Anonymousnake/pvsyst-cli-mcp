@@ -30,6 +30,8 @@ SUITES: dict[str, list[str]] = {
     "fast": ["tests/unit"],
     "mcp": [
         "tests/integration/test_mcp_tools.py",
+        "tests/integration/test_meter_comparison.py",
+        "tests/integration/test_native_outputs.py",
     ],
     "integration": ["tests/integration"],
     "e2e": ["tests/e2e"],

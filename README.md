@@ -10,6 +10,8 @@ Local **100% headless** MCP server and Python engineering adapter for driving an
 
 You need your own PVsyst installation and license on the host machine.
 
+Use `pvsyst_simulate_design` with `purpose="as_built"` to reconstruct fixed arrays with locked MPPT wiring, monthly albedo, and measured or declared subarray resistance. Pass the preflight `design_digest` back as `expected_design_digest`. [Wiring example](docs/workflows-guide.md#明确接线的固定阵列).
+
 ## Common workflows
 
 | What you want to do | Main entry point | Guide |
@@ -17,6 +19,7 @@ You need your own PVsyst installation and license on the host machine.
 | Run zero-template fixed, ground sheds/tracker/dome (3D `site_polygon` / DXF / `.pvc` with explicit `subarrays` / KML·KMZ·GeoJSON `gis_name` / `auto_dem` / MV-HV `transformers`) or Stand-Alone off-grid PV+BESS+Genset (`scope="stand_alone"`), with optional WebGL2 3D preview (`preview_html_name`), AutoCAD `.DXF` GA (`dxf_output_name`), SVG/DXF SLD (`sld_output_name`), and closed-loop cabling backfill | `pvsyst_suggest_sizing`, `pvsyst_simulate_design` | [Single-design guide](docs/workflows-guide.md#1-单方案设计输入与全年流程) |
 | Synthesize `.PAN`/`.OND`/`.BTR` components from cited datasheet values or raw `datasheet_text`/`datasheet_name` (optional `[pdf]` `pypdf` + scanned-PDF vision handoff) with `advanced_physics` calibration and `.sources.json` provenance | `pvsyst_list_components`, `pvsyst_build_sourced_component`, `pvsyst_update_component` | [Sourced components](docs/workflows-guide.md#2-基于规格书引用创建自定义-pan--ond--btr-组件) |
 | Fetch hourly/TMY weather (`Open-Meteo ERA5`, `PVGIS v5.3 TMY`, `NASA POWER`) and prepare `.SIT`/`.MET` in one call (`prepare=true`) | `pvsyst_resolve_location`, `pvsyst_acquire_weather`, `pvsyst_prepare_weather` | [Weather preparation](docs/workflows-guide.md#3-站点与标准逐时亚小时气象制备pvsyst_prepare_weather) |
+| Compare native grid AC, inverter AC or array DC against an interval meter CSV with explicit time and quality rules | `pvsyst_read_results(meter_comparison=...)` | [Meter comparison](docs/workflows-guide.md#计量对比) |
 | Build a 3D house/C&I rooftop scene (`auto_layout` with parapets/obstacles & auto-stringing) and run annual `linear` or `module_layout` shading | `pvsyst_run_house_task` | [House task](docs/workflows-guide.md#4-住宅-3d-场景端到端任务pvsyst_run_house_task) |
 | Run parametric sweeps (`use_cache=true`, `surrogate_top_k`), diagnose loss chains + IEC 60076-7/61724-1 with red/yellow Verification Gates, and run bounded Diagnose → Patch → Re-simulate remediation | `pvsyst_run_batch_sweep`, `pvsyst_diagnose_results`, `pvsyst_optimize_variant` | [Tool reference](docs/tool-reference.md) |
 | Plan TOU `PowerShift` schedules, configure native AC-coupled storage (with explicit `battery_bank` pack voltage/kWh), optimize hybrid PV+BESS (`spot_dp`, `spot_rolling`, `analytical_dc_coupled`, discrete `.bess.json`), and evaluate composable project finance + Monte-Carlo + revenue stacking | `pvsyst_create_grid_storage_system`, `pvsyst_plan_tou_storage_schedule`, `pvsyst_optimize_bess_sizing`, `pvsyst_evaluate_economics` | [Storage & economics](docs/workflows-guide.md#5-ac-耦合光储工程pvsyst_run_engineering_task--engineering-storage) |

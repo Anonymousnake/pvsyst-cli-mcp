@@ -1,5 +1,9 @@
 # 工程复核、续跑与财务口径
 
+## 核对现场与仿真边界
+
+并网方案查看 `design_evidence` 中的组件来源、现场声明、气象时标、排布差异和停机配置。`source_evidence` 或旧记录显示从规格书合成、从模板重构的器件，即使文件哈希匹配，也不能凭这份记录得到 `engineering_grade`。`weather_comparison` 记录源数据和原生输出的差异，不能把异常小时自动补零。按原始计量边界、时间窗与来源特定的质量规则进行[逐时对比](workflows-guide.md#计量对比)，留出未见过的时段评估预测精度。
+
 ## 怎样读取推荐
 
 先看 `verification_gate.allow_investment_conclusion` 与 `confidence_tier`。`blocked_diagnostic_only` 只供诊断。`preliminary_with_assumptions` 允许比较经济假设，不能据此宣称输入已经过工程核验。`engineering_grade` 仍需复核人确认资料来源与现场适用性。

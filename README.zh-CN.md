@@ -10,6 +10,8 @@ Windows 下配合本地 PVsyst 8 使用的 **100% 纯无头化（Headless）** M
 
 运行本项目需要本机已安装 PVsyst 并配置有效许可证。
 
+`pvsyst_simulate_design` 支持按已建电站接线生成固定阵列、逐月反照率和子阵等效电阻。使用预检返回的指纹约束正式仿真，核对保存值。见[固定阵列示例](docs/workflows-guide.md#明确接线的固定阵列)。
+
 ## 常用任务入口
 
 | 要做的事 | 入口工具 | 详细文档 |
@@ -17,6 +19,7 @@ Windows 下配合本地 PVsyst 8 使用的 **100% 纯无头化（Headless）** M
 | 零模板执行固定倾角、地面棚架/跟踪器/东西双坡（3D 地块 / DXF / `.pvc` 显式 `subarrays` / KML·KMZ·GeoJSON `gis_name` / `auto_dem` / MV-HV 变压器）或离网光储柴（`scope="stand_alone"`），支持 WebGL2 3D 预览（`preview_html_name`）、AutoCAD `.DXF` 总平（`dxf_output_name`）、SVG/DXF 单线图（`sld_output_name`）与交直流线损闭环回填 | `pvsyst_suggest_sizing`、`pvsyst_simulate_design` | [单方案设计指南](docs/workflows-guide.md#1-单方案设计输入与全年流程) |
 | 基于规格书引用或原始 `datasheet_text`/`datasheet_name`（可选 `[pdf]` `pypdf` 及扫描件视觉接力）零模板合成 `.PAN`/`.OND`/`.BTR`（支持 `advanced_physics` 物理校准与 `.sources.json` 存证） | `pvsyst_list_components`、`pvsyst_build_sourced_component`、`pvsyst_update_component` | [规格书组件构建](docs/workflows-guide.md#2-基于规格书引用创建自定义-pan--ond--btr-组件) |
 | 拉取权威气象数据（`Open-Meteo ERA5`、`PVGIS v5.3 TMY`、`NASA POWER`）并一键制备 `.SIT`/`.MET`（`prepare=true`） | `pvsyst_resolve_location`、`pvsyst_acquire_weather`、`pvsyst_prepare_weather` | [气象制备指南](docs/workflows-guide.md#3-站点与标准逐时亚小时气象制备pvsyst_prepare_weather) |
+| 按计量点、时标和质量规则对比原生并网端、逆变器端或阵列直流端与实测电量 | `pvsyst_read_results(meter_comparison=...)` | [计量对比](docs/workflows-guide.md#计量对比) |
 | 构建 3D 住宅/工商业屋顶场景（支持 `auto_layout` 女儿墙/障碍物避让与自动编串）并跑 `linear` 或 `module_layout` 阴影仿真 | `pvsyst_run_house_task` | [住宅 3D 任务](docs/workflows-guide.md#4-住宅-3d-场景端到端任务pvsyst_run_house_task) |
 | 批量参数扫描（`use_cache=true`、`surrogate_top_k`）、损失链与 IEC 60076-7/61724-1 红黄灯体检以及有界 1 轮 A/B 自动纠偏 | `pvsyst_run_batch_sweep`、`pvsyst_diagnose_results`、`pvsyst_optimize_variant` | [工具参考](docs/tool-reference.md) |
 | 规划 TOU `PowerShift` 策略、配置原生 AC 耦合储能（直接返回 `battery_bank` 组串电压与 kWh）、寻优光储配容（`spot_dp`/`spot_rolling`/`analytical_dc_coupled`/离散 `.bess.json`）及可组合项目融资/蒙特卡洛/多路收益叠加 | `pvsyst_create_grid_storage_system`、`pvsyst_plan_tou_storage_schedule`、`pvsyst_optimize_bess_sizing`、`pvsyst_evaluate_economics` | [光储与经济性](docs/workflows-guide.md#5-ac-耦合光储工程pvsyst_run_engineering_task--engineering-storage) |

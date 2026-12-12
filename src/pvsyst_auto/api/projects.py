@@ -416,6 +416,8 @@ def pvsyst_capabilities(command: StrictStr | None = None) -> dict:
     cmd: str | None = None
     if command is not None:
         cmd = command.strip()
+        if cmd == "simulate":
+            raise ValueError("Use the PVsystCLI command name 'run-simulation' for simulation capabilities")
         if not cmd or not re.fullmatch(r"[a-z][a-z-]+", cmd):
             raise ValueError("command must be a valid PVsystCLI subcommand name (e.g. 'run-simulation')")
     current = cli()

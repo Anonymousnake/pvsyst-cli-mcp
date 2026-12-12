@@ -801,7 +801,7 @@ class VariantStore:
             return result if (dry_run or candidate == data) else {**result, **self._commit_project_files(project, originals, candidates)}
 
     def update_project_sources(self, project: str, site_name: str, met_name: str, expected_files: dict[str, str] | None = None,
-                               *, allow_synthetic_met: bool = False, cli_exe: Path | None = None) -> dict:
+                               *, allow_synthetic_met: bool = False, cli_exe: Path | None = None, limits: dict | None = None) -> dict:
         with self.lock:
             _, originals = self._project_files_snapshot(project, expected_files, "Project files changed since inspection or has no variants")
             if len(originals) < 2:
@@ -844,6 +844,9 @@ class VariantStore:
                 if path.name == project:
                     self._replace_site_block(lines, "SitePrj", site_lines)
                     self._replace_unique_field(lines, "MeteoFileName", effective_met_name, (0, len(lines)))
+                    if limits is not None:
+                        from pvsyst_auto.project.temperatures import with_limits
+                        lines = with_limits("".join(lines), limits).splitlines(keepends=True)
                 else:
                     self._text(data)
                     self._replace_site_block(lines, "SiteSimul", site_lines)

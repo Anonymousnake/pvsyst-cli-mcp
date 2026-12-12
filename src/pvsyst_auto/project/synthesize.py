@@ -51,7 +51,7 @@ def _fmt_angle(value: float, max_decimals: int = 3) -> str:
 
 
 def _normalize_azimuth(degrees: float) -> float:
-    """Normalize PVsyst azimuth into [-180, 180] degrees (0 = south, west positive)."""
+    """Normalize PVsyst azimuth into [-180, 180] degrees (0 = equator-facing, west positive)."""
     value = ((degrees + 180.0) % 360.0) - 180.0
     value = 180.0 if abs(value + 180.0) < 1e-9 else value
     return 0.0 if abs(value) < 1e-9 else value
@@ -565,6 +565,10 @@ def synthesize_project_text(*, project_comment: str, met_name: str, site_body: l
     """Synthesize a complete CRLF PVsyst .PRJ text string."""
     comment = _clean_text(project_comment, "project_comment")
     safe_filename(met_name, ".MET")
+    from pvsyst_auto.project.temperatures import design_limits
+    limits = design_limits({"design_min_temperature_c": design_temp_min,
+                            "design_min_operating_temperature_c": temp_oper_min,
+                            "design_max_operating_temperature_c": temp_oper_max})
     alb = _finite(albedo, "albedo", minimum=0.0, maximum=1.0)
     lines = [
         "PVObject_=pvProject", f"  Comment={comment}", f"  Version={version}", "  Flags=$00080010",
@@ -572,10 +576,10 @@ def synthesize_project_text(*, project_comment: str, met_name: str, site_body: l
         "  UserDesignation=Author", "  PCNDec=1", "EndTags", f"MeteoFileName={met_name}",
         "PVObject_SitePrj=pvSite", *(f"  {line}" for line in site_body), "End of PVObject pvSite",
         f"Albedo={','.join(f'{alb:.3f}' for _ in range(12)) + ','}",
-        f"DesignTempMin={int(round(_finite(design_temp_min, 'design_temp_min')))}",
+        f"DesignTempMin={limits['DesignTempMin']}",
         f"TempOper={int(round(_finite(temp_oper, 'temp_oper')))}",
-        f"TempOperMin={int(round(_finite(temp_oper_min, 'temp_oper_min')))}",
-        f"TempOperMax={int(round(_finite(temp_oper_max, 'temp_oper_max')))}",
+        f"TempOperMin={limits['TempOperMin']}",
+        f"TempOperMax={limits['TempOperMax']}",
         "LimOverloadLoss=3.00", "DiscrOrientDiff=6.00", "SpreadMaxDiff=3.00", "MaxSystem_ShdRatio=1.50",
         "RegionMeteo=1", "CorrAlttemp=-0.0055", "SiteMeteoMaxDistForList=10",
         "TranspositionAlgorithm=CircSolSeparate", "ACLossesRef=STC", "End of PVObject pvProject", "",
@@ -675,7 +679,7 @@ def synthesize_project_and_variant(
     storage_lines: list[str] | None = None, ageing: dict | None = None,
     p50_p90: dict | None = None, horizon: dict | None = None,
     version: str = SYNTH_VERSION, with_bom: bool = True, allow_missing_met: bool = False,
-    allow_missing_site: bool = False,
+    allow_missing_site: bool = False, limits: dict | None = None,
 ) -> dict:
     """Synthesize a matched (.PRJ, .VC0) pair directly in memory with zero demo templates."""
     resolved_pan, resolved_ond = pan_name or DEFAULT_PAN_NAME, ond_name or DEFAULT_OND_NAME
@@ -738,7 +742,11 @@ def synthesize_project_and_variant(
             enriched_subs.append(item)
         subarrays = enriched_subs
 
-    prj_text = synthesize_project_text(project_comment=project_comment, met_name=resolved_met, site_body=site_body, version=version, with_bom=with_bom)
+    temperatures = {} if limits is None else {
+        "design_temp_min": limits["DesignTempMin"], "temp_oper_min": limits["TempOperMin"], "temp_oper_max": limits["TempOperMax"],
+    }
+    prj_text = synthesize_project_text(project_comment=project_comment, met_name=resolved_met, site_body=site_body,
+                                       version=version, with_bom=with_bom, **temperatures)
     vc0_text = synthesize_variant_text(
         variant_comment=variant_comment, site_body=site_body, meteo_lines=meteo_lines, orientations=orientations,
         subarrays=subarrays, default_pan=resolved_pan, default_ond=resolved_ond, version=version, u_factor=u_factor,

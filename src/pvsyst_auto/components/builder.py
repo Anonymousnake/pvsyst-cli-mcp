@@ -25,6 +25,7 @@ from pvsyst_auto.components.editor import (
     write_points,
 )
 from pvsyst_auto.components._physics_calib import extract_advanced_physics_kwargs
+from pvsyst_auto.components.source_evidence import cited_pan_technology, reconstruction_evidence
 from pvsyst_auto.components.single_diode import (
     synthesize_btr_from_datasheet,
     synthesize_ond_from_datasheet,
@@ -413,7 +414,7 @@ def build_datasheet_web_queries(
 
 def _build_zero_template_candidate(
     component_type, *, manufacturer, model, values, source_note, chemistry="LFP",
-    cell_technology="auto", iam_preset="auto", advanced_physics=None,
+    cell_technology="auto", iam_preset="auto", advanced_physics=None, pan_technol="mtSiMono",
 ):
     """Synthesize a complete PVsyst 8.1.7 PAN, OND, or BTR directly from cited datasheet values."""
     conversions = []
@@ -441,7 +442,13 @@ def _build_zero_template_candidate(
         return parsed[key][0]
 
     opt = lambda key, default=None: parsed[key][0] if key in parsed else default
-    opt_int = lambda key, default=None: int(round(parsed[key][0])) if key in parsed else default
+    def opt_int(key, default=None):
+        if key not in parsed:
+            return default
+        value = parsed[key][0]
+        if not value.is_integer():
+            raise ValueError(f"{key} must be a whole count")
+        return int(value)
     defaulted: dict[str, dict[str, Any]] = {}
 
     def _mark_default(field: str, value: Any, unit: str, impact: str, reason: str) -> None:
@@ -497,7 +504,7 @@ def _build_zero_template_candidate(
             mu_voc_mv_per_c=_temp_coeff("muVocSpec", "mV/degC", ("V_per_degC",), voc),
             mu_pmp_pct_per_c=opt("muPmpReq", -0.32), bifaciality_factor=opt("BifacialityFactor"),
             vmax_iec_v=opt("VMaxIEC", 1500.0), vmax_ul_v=opt("VMaxUL", 1500.0),
-            cell_technology=cell_technology, iam_preset=iam_preset, source_note=source_note,
+            technol=pan_technol, cell_technology=cell_technology, iam_preset=iam_preset, source_note=source_note,
             **adv_kwargs,
         )
         _mark_default("NCelS", 72, "count", "electrical", "default 72 series cells per half-cut string")
@@ -511,8 +518,12 @@ def _build_zero_template_candidate(
         for f, v, u in (("Depth", 0.035, "m"), ("Weight", 28.0, "kg")):
             _mark_default(f, v, u, "mechanical", "default PV module mechanical thickness/weight")
     else:
-        tri = lambda prefix: (tuple(parsed[f"{prefix}{i}"][0] for i in (1, 2, 3))
-                              if all(f"{prefix}{i}" in parsed for i in (1, 2, 3)) else None)
+        def tri(prefix):
+            fields = [f"{prefix}{i}" for i in (1, 2, 3)]
+            supplied = [parsed[field][0] for field in fields if field in parsed]
+            if supplied and len(supplied) != len(fields):
+                raise ValueError(f"OND three-voltage synthesis requires the full input group: {', '.join(fields)}")
+            return tuple(supplied) if supplied else None
         pnom_kw = req("PNomConv")
         eff_max = opt("EfficMax", 98.5)
         text, meta = synthesize_ond_from_datasheet(
@@ -568,7 +579,10 @@ def _commit_sourced_component(
                 "field": "acknowledge_inherited_model",
                 "message": f"{ack_message} (pass acknowledge_inherited_model=true when calling with dry_run=false).",
             })
-        return compact_component_response(result, dry_run=True, verbose=verbose)
+        preview = result
+        if not verbose and "source_evidence" in result and len(result.get("diff", "")) > 720:
+            preview = {**result, "diff": result["diff"][:720], "diff_truncated": True}
+        return compact_component_response(preview, dry_run=True, verbose=verbose)
     if not acknowledge_inherited_model:
         issue("acknowledge_inherited_model", ack_message)
         result["status"] = "blocked"
@@ -630,6 +644,19 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
     result.update(issues=binding["issues"], warnings=binding["warnings"], provenance=binding["provenance"])
     if result["issues"]:
         result["allowed_fields"] = {k: list(v[0]) for k, v in sorted(fields.items())}
+        if component_type == "OND":
+            for entry in result["issues"]:
+                if not entry["field"].endswith(".field") or "allowed_fields" not in entry:
+                    continue
+                if entry["message"].startswith("Unknown field 'IMaxDC';"):
+                    entry.pop("did_you_mean", None)
+                    entry["message"] = "Unknown field 'IMaxDC'. Allowed fields: " + ", ".join(entry["allowed_fields"]) + "."
+                entry["message"] += (
+                    " Zero-template OND inputs use phases=1 or 3 (native Converter.MonoTri), IDCMax (native "
+                    "Converter.IDCMax clipping limit), and VNomEff1/VNomEff2/VNomEff3 (native Converter.VNomEff "
+                    "voltage vector). Native IMaxDC is a separate rating. Native IMaxDC and per-MPPT fields "
+                    "such as IscMaxMain/IscMaxSec have no sourced synthesis input."
+                )
         return result
 
     with store.lock:
@@ -643,17 +670,23 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
 
             if not template_name:
                 source_note = ("Zero-template datasheet synthesis; cited " + ", ".join(source_ids))[:1000]
+                pan_technol, technology_source_ids = "mtSiMono", []
+                if component_type == "PAN":
+                    pan_technol, technology_source_ids = cited_pan_technology(result["provenance"], sources, model)
                 candidate, synth_meta, conversions, requested, defaulted_fields = _build_zero_template_candidate(
                     component_type, manufacturer=manufacturer, model=model, values=binding["values"],
                     source_note=source_note, chemistry=chemistry,
                     cell_technology=cell_technology, iam_preset=iam_preset,
-                    advanced_physics=advanced_physics,
+                    advanced_physics=advanced_physics, pan_technol=pan_technol,
                 )
+                if component_type == "PAN" and not technology_source_ids:
+                    defaulted_fields["Technol"] = {"value": pan_technol, "unit": None, "impact": "electrical",
+                                                    "reason": "No unambiguous material wording tied to the exact model"}
                 bom = not candidate.isascii()
-                data, validation, _ = _validate_candidate_bytes(store, component_type, candidate, bom=bom)
+                data, validation, electrical = _validate_candidate_bytes(store, component_type, candidate, bom=bom)
                 diff = "".join(difflib.unified_diff([], candidate.splitlines(keepends=True), fromfile="<zero-template>", tofile=new_name))
                 curves = battery_curve_inventory(candidate) if component_type == "BTR" else curve_inventory(component_type, candidate)
-                elec_defaults = [f"{k}={v['value']} {v['unit']}" for k, v in defaulted_fields.items() if v["impact"] == "electrical"]
+                elec_defaults = [f"{k}={v['value']} {v['unit'] or ''}".rstrip() for k, v in defaulted_fields.items() if v["impact"] == "electrical"]
                 mech_defaults = [f"{k}={v['value']} {v['unit']}" for k, v in defaulted_fields.items() if v["impact"] == "mechanical"]
                 if elec_defaults:
                     result["warnings"].append({
@@ -685,6 +718,9 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
                     validation={k: validation[k] for k in ("structural_errors", "warnings", "known_value_errors")},
                     diff=diff[:4000], diff_truncated=len(diff) > 4000, diff_lines=len(diff.splitlines()),
                 )
+                if component_type in ("PAN", "OND"):
+                    result["source_evidence"] = reconstruction_evidence(
+                        component_type, model, result, electrical, technology_source_ids)
                 return _commit_sourced_component(
                     store, component_type, new_name, data, manifest, result,
                     acknowledge_inherited_model=acknowledge_inherited_model,
@@ -807,6 +843,7 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
                 if store._read(original_path) != original:
                     raise ValueError("Template changed while preparing the component")
 
+            result["source_evidence"] = reconstruction_evidence(component_type, model, result, electrical)
             return _commit_sourced_component(
                 store, component_type, new_name, data, manifest, result,
                 acknowledge_inherited_model=acknowledge_inherited_model,

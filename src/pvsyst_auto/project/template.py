@@ -10,7 +10,8 @@ from pvsyst_auto.engineering.sizing import plan_capacity
 from pvsyst_auto.native.cli import PVsystError
 from pvsyst_auto.native.profile import DEFAULT_PROFILE, INDEPENDENT_MPPT_BIT
 from pvsyst_auto.project.circuit import circuit_nodes, inventory as grid_inventory, positive_integer, resize_capacity, set_independent_mppt
-from pvsyst_auto.project.paths import project_path
+from pvsyst_auto.project.paths import project_entries, project_path
+from pvsyst_auto.project.temperatures import design_limits, read_project_limits, with_limits
 from pvsyst_auto.project.synthesize import (
     SYNTH_VERSION, _clean_text, _fmt_angle, _pos_int, synthesize_project_and_variant,
 )
@@ -30,13 +31,6 @@ SEED_VERSIONS = NATIVE_TEXT_OR_SEED
 DATA_RO_FOLDER, CLI_VERSION = re.compile(DEFAULT_PROFILE.data_ro_pattern, re.I), re.compile(DEFAULT_PROFILE.cli_version_pattern)
 MAX_MPPT_INPUTS = 64
 RETAINED_FIELDS = ("NModSerie", "LIDLoss", "PMismMPP", "PQualityModU", "PQualityModI", "PQualityModP", "PMismUFixe", "PNomAC_InMPPT")
-
-
-def _workspace_entries(store) -> list:
-    try:
-        return list(store._root().iterdir())
-    except OSError:
-        return []
 
 
 def _cli_profile(cli, *, allow_window_creation=None) -> dict:
@@ -332,7 +326,7 @@ def _prepare(cli, store, ond_electrical, pan_name, ond_name, new_project, dry_ru
         project_path(cli.workspace, new_project)
         if Path(store.workspace) != Path(cli.workspace):
             raise ValueError("The store and the CLI must share one resolved workspace")
-        if any(store._belongs_to_project(path, new_project) for path in _workspace_entries(store)):
+        if any(store._belongs_to_project(path, new_project) for path in project_entries(store._root())):
             raise FileExistsError("The destination project already exists; no file is overwritten")
     except (ValueError, OSError) as exc:
         _issue(result, "new_project", exc)
@@ -342,6 +336,10 @@ def _prepare(cli, store, ond_electrical, pan_name, ond_name, new_project, dry_ru
             cli, store, ond_electrical=ond_electrical, pan_name=pan_name, ond_name=ond_name,
             capacity=capacity, pan_fields=pan_fields, allow_window_creation=allow_window_creation,
         )
+        if capacity is not None and derived["capacity_plan"]["status"] == "ready":
+            limits = design_limits(derived["capacity_plan"]["design"])
+            derived["prj_text"] = with_limits(derived["prj_text"], limits)
+            result["design_temperatures_c"] = limits
     except (ValueError, OSError, KeyError, PVsystError, StopIteration) as exc:
         _issue(result, "seed", cli._redact(str(exc)))
         return result
@@ -362,6 +360,8 @@ def _prepare(cli, store, ond_electrical, pan_name, ond_name, new_project, dry_ru
     result["stage"] = "create"
     try:
         created = store.create_project(new_project, derived["prj_text"], {SEED_VARIANT: derived["vc0_text"]})
+        if capacity is not None:
+            result["project_temperatures_c"] = read_project_limits(store, new_project, limits)
     except FileExistsError as exc:
         _issue(result, "new_project", f"{exc}; no file was overwritten")
         result["stage"] = "conflict"
@@ -408,7 +408,7 @@ def _resolve_pan_module_dimensions(store, pan_name: str) -> dict | None:
 
 
 def synthesize_utility_project(
-    store, *, project_comment: str = "Utility PV Project", variant_comment: str = "Utility Variant",
+    store, *, project_comment: str = "Utility PV Project", variant_comment: str = "Utility Variant", limits: dict | None = None,
     site_name: str, met_name: str, field_type: str = "Sheds", pan_name: str = "Generic_Mono_440W_Half_Bifacial.PAN",
     ond_name: str = "Generic_50kW.OND", n_mod_serie: int = 20, n_string_ch: int = 6, n_inverter: int = 1,
     n_inv_mppt: int = 1, independent_mppt: bool = False, pnom_ac_in_mppt: float = 50.0, tilt_deg: float = 20.0,
@@ -864,7 +864,7 @@ def synthesize_utility_project(
     horizon_arg = horizon_norm if (isinstance(horizon_norm, dict) and horizon_norm.get("mode") == "profile") else None
 
     result = synthesize_project_and_variant(
-        store, project_comment=project_comment, variant_comment=variant_comment, site_name=site_name, met_name=met_name,
+        store, project_comment=project_comment, variant_comment=variant_comment, site_name=site_name, met_name=met_name, limits=limits,
         orientations=orientations_list, subarrays=subarrays, pan_name=pan_name, ond_name=ond_name, u_factor=u_factor,
         shading_lines=shading_lines, ageing=ageing_norm, p50_p90=p50_norm, horizon=horizon_arg,
         version=version, with_bom=with_bom, allow_missing_met=allow_missing_met, allow_missing_site=allow_missing_site,

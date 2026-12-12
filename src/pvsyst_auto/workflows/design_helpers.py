@@ -38,6 +38,10 @@ SUBARRAY_ENV_KEYS = frozenset((
 ))
 
 
+class ElectricalLimitError(ValueError):
+    """A proposed string exceeds a physical rating before any project is created."""
+
+
 def build_explicit_subarrays_plan(
     store,
     pan_info: dict,
@@ -49,6 +53,7 @@ def build_explicit_subarrays_plan(
     min_operating_c: float = 0.0,
     max_operating_c: float = 65.0,
     orientations_count: int | None = None,
+    enforce_mppt_window: bool = False,
     sub_orientations: list[dict] | None = None,
     voltage_standard: str = "IEC",
     beta_voc_pct_per_c: float | None = None,
@@ -215,11 +220,13 @@ def build_explicit_subarrays_plan(
         if cold_voc_mod is not None and v_abs_limit is not None:
             voc_cold = n_mod * cold_voc_mod
             if voc_cold > v_abs_limit:
-                raise ValueError(
+                raise ElectricalLimitError(
                     f"{pfx}: cold Voc ({voc_cold:.1f} V at {t_min:g} C for {n_mod} in series) "
                     f"exceeds voltage limit ({v_abs_limit:.1f} V; inverter VAbsMax={vabs_max}, module {v_max_key}={v_max_mod})"
                 )
         if hot_vmp_mod is not None and cold_vmp_mod is not None and vmpp_min is not None and vmpp_max is not None:
+            if enforce_mppt_window and (n_mod * hot_vmp_mod < vmpp_min or n_mod * cold_vmp_mod > vmpp_max):
+                raise ElectricalLimitError(f"{pfx}: {n_mod * hot_vmp_mod:g}..{n_mod * cold_vmp_mod:g} V is outside the MPPT window [{vmpp_min:g}, {vmpp_max:g}] V")
             if n_mod * hot_vmp_mod < vmpp_min * 0.90 or n_mod * cold_vmp_mod > vmpp_max:
                 warnings.append(
                     f"{pfx}: operating string Vmp ({n_mod * hot_vmp_mod:.1f}..{n_mod * cold_vmp_mod:.1f} V for {n_mod} in series) "
@@ -227,12 +234,12 @@ def build_explicit_subarrays_plan(
                 )
         str_per_mppt = n_str / n_mppt
         if mod_op_a is not None and str_per_mppt * mod_op_a > mppt_op_limit_a * 1.001:
-            raise ValueError(
+            raise ElectricalLimitError(
                 f"{pfx}: per-MPPT operating current ({str_per_mppt * mod_op_a:.1f} A for {str_per_mppt:g} string(s)/MPPT) "
                 f"exceeds inverter per-MPPT limit ({mppt_op_limit_a:.1f} A)"
             )
         if declared_uniform_isc_a is not None and mod_sc_a is not None and str_per_mppt * mod_sc_a > declared_uniform_isc_a * 1.001:
-            raise ValueError(
+            raise ElectricalLimitError(
                 f"{pfx}: per-MPPT short-circuit current ({str_per_mppt * mod_sc_a:.1f} A) "
                 f"exceeds declared OND IscMax ({declared_uniform_isc_a:.1f} A)"
             )
@@ -326,6 +333,18 @@ def build_explicit_subarrays_plan(
     return {
         "status": "ready",
         "explicit_subarrays": True,
+        "electrical_checks": {
+            "voltage_standard": voltage_standard,
+            "maximum_string_voc_v": max(a["n_mod_serie"] for a in allocations) * cold_voc_mod if cold_voc_mod else None,
+            "voltage_limit_v": v_abs_limit,
+            "beta_voc_pct_per_c": beta_voc_pct,
+            "mppt_operating_current_limit_a": mppt_op_limit_a,
+            "mppt_current_basis": "IDCMax_divided_by_NbMPPT" if idc_max and idc_max > 0 else "estimated",
+            "declared_uniform_mppt_isc_limit_a": declared_uniform_isc_a,
+            "assumptions": assumptions,
+        },
+        "design": {"design_min_temperature_c": t_min, "design_min_operating_temperature_c": t_op_min,
+                   "design_max_operating_temperature_c": t_op_max},
         "series_modules": allocations[0]["n_mod_serie"],
         "string_count": total_strings,
         "inverter_count": total_inverters,
