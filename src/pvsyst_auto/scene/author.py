@@ -549,9 +549,12 @@ def check_tables(house, tables):
         for other in tables[:index]:
             b = _rack_origin(house, other)
             if "orientation_id" in table:
+                from pvsyst_auto.scene.roof_contacts import rectangles_interfere
                 ca, cb = ([[pt[k] + p[k] for k in range(3)] for p in _placed_points(tbl)] for pt, tbl in ((a, table), (b, other)))
-                if all(min(max(p[k] for p in ca), max(p[k] for p in cb)) - max(min(p[k] for p in ca), min(p[k] for p in cb)) > TOL for k in (0, 1)):
-                    errors.append(_diagnostic("pv_group_footprints", f"layout.tables[{index}]", "Grouped authoring requires disjoint XY bounding footprints, not a physical intersection test", repair_hint="Use separate projected regions; native 3D interference remains a separate check."))
+                if rectangles_interfere(ca, cb):
+                    errors.append(_diagnostic("pv_group_footprints", f"layout.tables[{index}]",
+                                              "Grouped PV table interiors intersect in 3D",
+                                              repair_hint="Separate the table rectangles in the authored 3D frame."))
                 continue
             other_down = other["slope_span_m"] * math.cos(math.radians(other["tilt_deg"]))
             offset = (a[2] - b[2]) - math.tan(math.radians(table["tilt_deg"])) * (a[1] - b[1])

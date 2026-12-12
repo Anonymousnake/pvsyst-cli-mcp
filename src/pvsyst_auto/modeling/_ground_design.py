@@ -55,7 +55,7 @@ def _canonical_ground_limits(spec: dict[str, Any], *, pitch_m: float | None, gcr
         for k in (
             "model_mode", "pitch_m", "shed_count", "module_rows", "module_columns",
             "module_orientation", "axis_azimuth_deg", "min_phi_deg", "max_phi_deg",
-            "backtracking", "dome_wiring", "sub_orientations",
+            "backtracking", "dome_wiring", "sub_orientations", "spacing_x_m", "spacing_y_m", "ground_clearance_m",
         )
         if layout.get(k) is not None
     }
@@ -190,8 +190,9 @@ def resolve_generic_ground_design(
     shed_cnt = int(layout["shed_count"]) if (type(layout.get("shed_count")) is int and layout["shed_count"] >= 1) else None
     mod_rows = int(layout["module_rows"]) if (type(layout.get("module_rows")) is int and layout["module_rows"] >= 1) else None
     mod_cols = int(layout["module_columns"]) if (type(layout.get("module_columns")) is int and layout["module_columns"] >= 1) else None
+    sub_orients = layout.get('sub_orientations')
     all_locked = bool(
-        shed_cnt
+        not sub_orients and shed_cnt
         and mod_rows
         and mod_cols
         and str(layout.get("model_mode") or "").lower() == "3d"
@@ -228,20 +229,43 @@ def resolve_generic_ground_design(
         azim_deg = float(spec.get("azimuth") if spec.get("azimuth") is not None else 0.0)
         field_type = "Fixed"
 
-    sub_orients = layout.get("sub_orientations")
     if isinstance(sub_orients, list) and sub_orients:
+        from pvsyst_auto.workflows.design_helpers import orientation_dimensions
+        from pvsyst_auto.workflows.utility_validation import _apportion_sub_orientations, resolve_utility_field_type
+        _, multi_3d = resolve_utility_field_type(scope, layout)
+        if not cap_plan.get('explicit_subarrays'):
+            try:
+                apportioned = _apportion_sub_orientations(sub_orients, cap_plan)
+            except (KeyError, ValueError, TypeError, ZeroDivisionError) as exc:
+                diags.append(ModelingDiagnostic(PHYSICAL_INFEASIBLE, 'ground_layout.sub_orientations', str(exc)))
+                return None, None, diags, raw_sugg
+            if not cap_plan.get('subarray_allocations'):
+                subarrays = [{**row, 'orientation_id':idx} for idx,row in enumerate(apportioned,1)]
         cluster_meta = []
-        spare_slots = max(0, avail_slots - wired_mods)
         for idx_o, so in enumerate(sub_orients, start=1):
             oid = int(so.get("orientation_id") or idx_o)
             mods_o = sum(int(sa["n_mod_serie"]) * int(sa["n_string_ch"]) for sa in subarrays if int(sa.get("orientation_id") or 1) == oid)
-            slots_o = mods_o + (spare_slots if idx_o == 1 else 0)
+            if not mods_o:
+                diags.append(ModelingDiagnostic(PHYSICAL_INFEASIBLE, f'ground_layout.sub_orientations[{idx_o-1}]',
+                                                'Every declared orientation needs at least one wired module'))
+                return None,None,diags,raw_sugg
+            slots_o = mods_o
+            tables = int(so.get('shed_count') or shed_cnt or 10)
+            if multi_3d:
+                dims = {**so, 'module_count':mods_o, 'shed_count':tables}
+                _,_,tables = orientation_dimensions(dims,mod_rows or 2)
+                if all(so.get(k) for k in ('module_rows','module_columns','shed_count')):
+                    slots_o = so['module_rows']*so['module_columns']*so['shed_count']
+                    if slots_o < mods_o:
+                        diags.append(ModelingDiagnostic(PHYSICAL_INFEASIBLE, f'ground_layout.sub_orientations[{idx_o-1}]',
+                            f'Orientation {oid} has {slots_o} positions for {mods_o} wired modules'))
+                        return None,None,diags,raw_sugg
             cluster_meta.append({
                 "orientation_id": oid,
                 "label": str(so.get("label") or f"Orient_{oid}"),
-                "tilt_deg": float(so.get("tilt_deg", tilt_deg)),
-                "azimuth_deg": float(so.get("azimuth_deg", azim_deg)),
-                "table_count": shed_cnt or 1,
+                "tilt_deg": float(so.get("tilt", so.get("tilt_deg",tilt_deg))),
+                "azimuth_deg": float(so.get("azimuth", so.get("azimuth_deg",azim_deg))),
+                "table_count": tables,
                 "available_slots": slots_o,
                 "installed_modules": mods_o,
                 "collector_area_m2": round(slots_o * mod_area, 2),
@@ -307,6 +331,8 @@ def resolve_generic_ground_design(
         **({"max_phi_deg": layout["max_phi_deg"]} if layout.get("max_phi_deg") is not None else {}),
         **({"backtracking": layout["backtracking"]} if layout.get("backtracking") is not None else {}),
     }
+    if sub_orients and multi_3d:
+        resolved_layout['module_dimensions_m'] = [w_m, h_m]
     digest = compute_design_digest(
         intent=intent,
         file_hashes=file_hashes,

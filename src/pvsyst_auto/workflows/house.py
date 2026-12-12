@@ -32,8 +32,10 @@ from pvsyst_auto.project.paths import assert_no_pending_synthetic_bootstrap, pro
 from pvsyst_auto.project.synthesize import synthesize_house_source
 from pvsyst_auto.weather.preparation import inspect_met_calendar
 from pvsyst_auto.workflows.design import _native_preflight
+from pvsyst_auto.workflows._effects import effect_variables, record_effects
 from pvsyst_auto.workflows.house_auto import hydrate_house_auto_layout
 from pvsyst_auto.workflows.house_evidence import prepare_soiling, read_roof_variant, roof_plan_evidence
+from pvsyst_auto.workflows.house_mapping import build_roof_module_evidence, roof_module_export_summary
 
 PHASES = ("initialized", "project_created", "scene_created", "prepared", "native_saved", "simulated", "completed")
 
@@ -326,6 +328,13 @@ def _prepare(store, components, request, *, resume=False, auto_layout_summary=No
     elif binding is not None and mode != "module_layout":
         raise ValueError("An explicit string_layout requires shading_mode='module_layout'")
     from pvsyst_auto.native.headless import _support_gate
+    routes = (request.get("roof_evidence") or {}).get("string_routes") or []
+    def module_evidence():
+        basis = ("shade_aware_generated" if wiring_mode == "shade_aware_native" else
+                 "auto_layout_generated" if auto_layout_summary is not None else "caller_declared")
+        return build_roof_module_evidence(unified_scene, effective_binding,
+                                          source_string_ranges(objects(source_bytes.decode("utf-8-sig"))),
+                                          mode=mode, wiring_basis=basis, routes=routes)
     try:
         _support_gate(snap["source"], tables, source_bytes.decode("utf-8-sig"), mode,
                       string_layout=effective_binding, check_spacing=not resume)
@@ -345,6 +354,8 @@ def _prepare(store, components, request, *, resume=False, auto_layout_summary=No
                     unified_scene, shading_mode=mode, wiring_mode=wiring_mode, has_string_layout=False
                 ),
             ) from exc
+        if effective_binding is not None:
+            exc.roof_module_mapping = module_evidence()
         raise
     projections = evaluate_projections(
         unified_scene,
@@ -387,6 +398,16 @@ def _prepare(store, components, request, *, resume=False, auto_layout_summary=No
     })
     evidence = roof_plan_evidence(unified_scene, tables, snap["modules"], request,
                                   effective_binding, projections, auto_layout_summary)
+    evidence["module_mapping"] = mapping = module_evidence()
+    if routes:
+        if effective_binding is None:
+            mapping["issues"].append({"code": "route_requires_preflight_module_membership"})
+            mapping["summary"]["issue_count"] = len(mapping["issues"])
+        if mapping["issues"]:
+            error = ValueError("Roof string route declarations conflict with the module map or lack preflight membership")
+            error.roof_module_mapping = mapping
+            raise error
+    evidence["module_mapping_export"] = roof_module_export_summary(mapping, paths["manifest"])
     working_vc0 = None
     if request.get("soiling") is not None:
         working_vc0, soiling = prepare_soiling(store, lines, request["soiling"])
@@ -726,8 +747,7 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
             if record["phase"] == "scene_created":
                 variables = (list(VAR_GROUPS["shading"]) if plan["shading_mode"] == "module_layout"
                              else list(VAR_GROUPS["all_common"]) + ["viGlobShd"])
-                if request.get("soiling") is not None:
-                    variables += ["viGlobSlg", "viSlgLoss"]
+                variables = effect_variables(variables, {**request, "shading_mode":plan["shading_mode"]})
                 build_sfi(paths["sfi"], variables, "House native hourly results")
                 stage("prepared", ("sfi",))
             if record["phase"] == "prepared":
@@ -811,12 +831,12 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                                    **({"generic_reference": True} if is_gen_ref else {}))
                 hourly_outputs = verified.pop("native_roof_hourly_outputs")
                 roof_evidence["native_readback"].update(cli_consumed=True, hourly_outputs=hourly_outputs)
-                diag_needs_review = bool((verified.get("diagnostics") or {}).get("needs_review"))
+                diag_needs_review = record_effects(record, csv_path, {**request, 'shading_mode':plan['shading_mode']}, saved_variant=(store, request['new_project'], record['variant']))
                 record.update(verified, native_consumption_verified=True,
                                status="needs_review" if (attempt["native"]["warnings"] or verified["metrics"]["diagnostic_flags"]
                                    or record.get("input_handoff", {}).get("status") == "needs_review"
-                                   or roof_evidence["geometry_checks"]["obstacle_collision_candidate_count"]
-                                   or diag_needs_review) else "completed",
+                                   or roof_evidence["module_mapping"]["summary"]["contact_module_count"]
+                                   or diag_needs_review or (verified.get('diagnostics') or {}).get('needs_review')) else "completed",
                               phase="completed", stage="completed")
                 record["artifacts"].update(csv=str(csv_path))
                 if require_pdf:
@@ -854,6 +874,8 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
             result.update(status="needs_attention" if write_enabled else "blocked", stage="stopped",
                           native_consumption_verified=False)
             result.setdefault("issues", []).append(str(exc))
+            if mapping := getattr(exc, "roof_module_mapping", None):
+                result["roof_evidence"] = {"module_mapping": mapping}
             from pvsyst_auto.native.error_diagnosis import diagnose_pvsyst_cli_error
             if diag := (getattr(exc, "diagnosis", None) or diagnose_pvsyst_cli_error(str(exc), getattr(exc, "diagnostics", None))):
                 result["cli_error_diagnosis"] = diag

@@ -9,8 +9,8 @@ import math
 from pathlib import Path
 import subprocess
 from typing import Any
-
 from pvsyst_auto.pvobject import objects
+from pvsyst_auto.workflows._effects import effect_variables, record_effects
 from pvsyst_auto.engineering.economics import evaluate_economics
 from pvsyst_auto.engineering.comparison import build_project_handoff
 from pvsyst_auto.engineering.sizing import suggest_sizing
@@ -809,7 +809,7 @@ def execute_repower_revision(
             if any(o["values"].get("FieldType") not in ("FixedPlane", None) for o in parameters["orientations"]) or plan["scene"]["shading_active"]:
                 if "viGlobShd" not in variables:
                     variables.append("viGlobShd")
-            variables = list(dict.fromkeys(variables))
+            variables = effect_variables(variables, {"changes":changes})
             build_sfi(paths["sfi"], variables)
             record["output_definition"] = {"name": paths["sfi"].name, "sha256": fingerprint(paths["sfi"]),
                                            "generic_reference": is_generic_ref, "variables": variables}
@@ -865,12 +865,13 @@ def execute_repower_revision(
                         record["warnings"].append(w)
 
             record.update(stage="completed", native_consumption_verified=True, hourly_rows=count, numeric_columns=headers[1:])
+            check_effects = record_effects(record, paths["csv"], {"changes":changes}, saved_variant=(store, new_project, new_variant))
             unverified_base = (
                 bool(compare_with_baseline)
                 and record.get("baseline_vs_revised", {}).get("source", {}).get("historical_input_binding_verified") is False
             )
             review = (
-                record["database_references"] or run.get("warnings") or calendar["warnings"]
+                check_effects or record["database_references"] or run.get("warnings") or calendar["warnings"]
                 or record["metrics"].get("diagnostic_flags")
                 or source_handoff.get("review_items") or source_handoff.get("missing_items")
                 or unverified_base or record.get("baseline_vs_revised", {}).get("warnings")

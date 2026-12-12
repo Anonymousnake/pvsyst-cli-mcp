@@ -62,6 +62,7 @@ def _alternative(spec, trial, number):
 def _identity(result):
     simulation = result['preview']['simulation']
     hashes = {k: simulation['inputs'][k]['sha256'] for k in ('PAN', 'OND', 'site_name', 'met_name')}
+    hashes.update((k,v['sha256']) for k,v in simulation['inputs'].items() if k.startswith(('circuit','equivalent')))
     plan = simulation['capacity_plan']
     circuit = {k: plan.get(k) for k in ('module_count', 'inverter_count', 'series_modules', 'string_count',
                'mppt_per_inverter', 'subarray_allocations', 'physical_inverters')}
@@ -75,10 +76,10 @@ def _monthly(result):
     path = Path(result['artifacts']['simulate']['csv'])
     units = result_units(path, strict=True)
     scales = {}
-    for key in ('E_Grid', 'EArray', 'EOutInv', 'IL_Pmax', 'ShdElec', 'SlgLoss'):
+    for key in ('E_Grid', 'EArray', 'EOutInv', 'IL_Pmax', 'ShdElec', 'EACOhmL', 'EMVOhmL', 'EMVTrfL'):
         if key in units:
             scales[key] = interval_energy_factor(units[key], 60)
-    for key in ('GlobHor', 'GlobInc', 'GlobEff', 'GlobShd', 'GlobBak'):
+    for key in ('GlobHor', 'GlobInc', 'GlobEff', 'GlobShd', 'GlobBak', 'SlgLoss'):
         if key in units:
             scales[key] = IRRAD_UNIT_KIND[units[key]][0]
     if not {'GlobHor', 'E_Grid'} <= scales.keys() or any(v is None for v in scales.values()):
@@ -113,7 +114,7 @@ def _changes(base, current):
     changes = {}
     for key, values in current[1].items():
         delta = [b-a for a,b in zip(base[1][key], values)]
-        changes[key] = {'unit': 'kWh/m2' if key.startswith('Glob') else 'kWh',
+        changes[key] = {'unit': 'kWh/m2' if key.startswith('Glob') or key=='SlgLoss' else 'kWh',
                         'annual_delta': round(math.fsum(delta), 8), 'monthly_delta': [round(x, 8) for x in delta]}
     grid = changes.pop('E_Grid')
     return {'grid_energy_delta_kwh': grid['annual_delta'], 'monthly_grid_delta_kwh': grid['monthly_delta'],
@@ -175,7 +176,12 @@ def run_sensitivity(flow, cli, store, spec, dry_run, **kwargs):
         try:
             candidate = _alternative(spec, trial, i)
             trial['project'] = candidate['new_project']
-            preview = flow(cli, store, deepcopy(candidate), True, **args)
+            trial_args = dict(args)
+            if (args.get('input_report') or {}).get('loss_decisions'):
+                copied = trial_args['input_report'] = deepcopy(args['input_report'])
+                copied['loss_decisions']['scenario_override'] = {k:trial[k] for k in ('parameter','value','basis')}
+                copied['loss_decisions']['baseline_parameters'] = copied['loss_decisions'].pop('parameters')
+            preview = flow(cli, store, deepcopy(candidate), True, **trial_args)
             if preview.get('status') != 'ready':
                 trial.update(status='blocked', reason='preflight', issues=preview.get('issues', []))
                 continue
@@ -188,7 +194,7 @@ def run_sensitivity(flow, cli, store, spec, dry_run, **kwargs):
                 trial.update(status='planned', design_digest=preview.get('design_digest'))
                 continue
             trial['status'] = 'submitted'
-            executed = flow(cli, store, candidate, False, **args)
+            executed = flow(cli, store, candidate, False, **trial_args)
             trial['native_runs'] = _record_run(trial, executed)
             report['additional_native_runs'] += trial['native_runs']
             if executed.get('status') not in ('completed', 'needs_review'):
@@ -197,6 +203,8 @@ def run_sensitivity(flow, cli, store, spec, dry_run, **kwargs):
             if identity != _identity(executed):
                 raise ValueError('Equipment, weather or electrical design changed during execution')
             trial.update(status='compared', **_changes(reference, _monthly(executed)))
+            from pvsyst_auto.workflows._effects import control_effects
+            control_effects(baseline, executed, trial)
         except (ValueError, OSError, KeyError, TypeError, RuntimeError) as exc:
             trial.update(status='not_comparable' if trial.get('status') == 'submitted' else 'blocked', reason=str(exc))
     report['planned_trials' if dry_run else 'submitted_trials'] = submitted

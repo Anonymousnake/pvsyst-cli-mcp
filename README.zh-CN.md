@@ -10,6 +10,8 @@ Windows 下配合本地 PVsyst 8 使用的 **100% 纯无头化（Headless）** M
 
 运行本项目需要本机已安装 PVsyst 并配置有效许可证。
 
+通过 `spec.loss_model` [推算线阻并核验原生输出](docs/physical-effects.md)。屋面任务可按组件核对跨表串序和障碍物接触，结果工具可对照限发及回跟，分开报告无激发、缺少证据和原生响应异常。
+
 使用 `spec.network` [按分区求解接线](docs/physical-network.md)，核对多朝向组串、汇流箱、闲置端口、物理逆变器与表计覆盖范围。
 
 使用 `design_sources.inspect_only=true` [审阅工程资料包](docs/design-sources.md)。可按分区核对 Excel、单线图摘录和既有工程，补交资料后重新预检。

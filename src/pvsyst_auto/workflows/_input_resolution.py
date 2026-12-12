@@ -17,7 +17,8 @@ def resolve_project_inputs(store, spec, *, manifest=None):
     raw = spec.get('design_sources')
     wiring = spec.get('wiring')
     network = spec.get('network')
-    if raw is None and wiring is None and network is None:
+    loss_model = spec.get('loss_model')
+    if raw is None and wiring is None and network is None and loss_model is None:
         return spec, None
     requested = {k:spec[k] for k in ('subarrays','electrical_design','capacity','template_project','wiring','edit','shade_aware_mppt','variant') if spec.get(k)}
     spec, report = resolve_bundle(store.workspace, spec)
@@ -50,7 +51,14 @@ def resolve_project_inputs(store, spec, *, manifest=None):
             _resolve_wiring(store, spec, wiring, report)
         except (ValueError, KeyError, OSError) as exc:
             _issue(report, 'wiring', exc)
-    report['binding_sha256'] = hashlib.sha256(json.dumps([raw, manifest, wiring, network, report.get('network_hashes'), report['sources'], report.get('equipment_matches')], sort_keys=True,
+    if loss_model and not report['issues']:
+        from pvsyst_auto.workflows._loss_model import resolve_losses
+        try:
+            report['loss_decisions'] = resolve_losses(spec,loss_model)
+            report['review_required'] = True
+        except (ValueError, KeyError, TypeError, OverflowError) as exc:
+            _issue(report, 'loss_model', exc)
+    report['binding_sha256'] = hashlib.sha256(json.dumps([raw, manifest, wiring, network, loss_model, report.get('network_hashes'), report['sources'], report.get('equipment_matches')], sort_keys=True,
         separators=(',', ':'), allow_nan=False).encode()).hexdigest()
     if raw or network:
         decision_brief(spec, report)
@@ -137,6 +145,6 @@ def bind_source_evidence(report, spec, components):
 
 def summarize_sources(report):
     return {**{k:report[k] for k in ('issues','warnings','questions','review_required','selection','topology',
-                                     'groups','network_summary','decision_summary','manifest','equipment_matches','applied','binding_sha256','wiring_search','wiring_constraints','requested_target_dc_kw') if k in report},
+                                     'groups','verified_totals','capacity_difference_kw','network_summary','decision_summary','loss_decisions','manifest','equipment_matches','applied','binding_sha256','wiring_search','wiring_constraints','requested_target_dc_kw') if k in report},
             'source_count':len(report['sources']), 'fact_count':len(report['facts']),
             'conflicts': report['conflicts'][:20], 'conflict_count':len(report['conflicts'])}

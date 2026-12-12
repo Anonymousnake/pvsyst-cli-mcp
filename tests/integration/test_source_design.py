@@ -63,6 +63,40 @@ class SourceDesignContracts(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await inspect())['status'], 'blocked')
                 self.assertFalse(list(root.rglob('*.PRJ')))
 
+    async def test_plant_inventory_and_routed_loss_evidence_are_conserved(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cli = root / 'PVsystCLI.exe'
+            cli.touch()
+            async with mcp_session(root, cli) as session:
+                async def inspect(text, rows, **extra):
+                    spec = {'design_sources':{'inspect_only':True, 'sources':[{'id':'schedule','text':text}]},
+                            'subarrays':rows, **extra}
+                    error, reply = decode_reply(await session.call_tool('pvsyst_simulate_design', {'spec':spec}))
+                    self.assertFalse(error, reply)
+                    return reply
+                rows = [dict(n_string_ch=n, n_mod_serie=9, n_inverter=100, n_inv_mppt=100,
+                             power_sharing_inverter_id=1) for n in (60000, 50000)]
+                good = await inspect('String count: 110000', rows)
+                self.assertEqual(good['status'], 'inspected', good['issues'])
+                self.assertEqual(good['design_facts']['verified_totals'],
+                                 dict(string_count=110000, module_count=990000, inverter_count=100, used_mppt_count=200))
+                self.assertEqual((await inspect('String count: 109999', rows))['status'], 'blocked')
+                rows = [dict(n_string_ch=4, n_mod_serie=12, n_inv_mppt=2)]
+                route = dict(subarray_id=1, string_count=4, metal='Copper', section_mm2=6, conductor_c=40,
+                             one_way_enu_m=[[0,0,0],[3,4,0],[3,4,25]], reference='Cable schedule 7')
+                model = dict(reference='Layout A', mounting='open_rack', string_routes=[route])
+                result = await inspect('Module count: 48', rows, loss_model=model)
+                self.assertEqual(result['status'], 'inspected', result['issues'])
+                decision = result['design_facts']['loss_decisions']
+                self.assertEqual(decision['budget'], 0)
+                self.assertEqual(decision['parameters']['dc_wiring']['by_subarray'][0]['equivalent_mohm'], 46.49)
+                bad = await inspect('Module count: 48', rows, loss_model=model, losses={'dc_wiring_loss_pct':1.5})
+                self.assertEqual(bad['status'], 'blocked')
+                route['string_count'] = 3
+                self.assertEqual((await inspect('Module count: 48', rows, loss_model=model))['status'], 'blocked')
+                self.assertFalse(list(root.rglob('*.PRJ')))
+
     async def test_invalid_experiment_cannot_start_a_project(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

@@ -402,10 +402,20 @@ def preflight_utility_synthesis(
                 dc_readback = ext_loss_meta["dc_wiring"]
             synth_preview["vc0_text"] = vc0_with_losses
             synth_preview["utility_summary"]["extended_losses"] = ext_loss_meta
+        model = spec.get('loss_model') or {}
+        if model.get('iam') or model.get('ac_cabling'):
+            from pvsyst_auto.workflows._loss_model import apply_loss_settings, verify_loss_settings
+            synth_preview['vc0_text'] = apply_loss_settings(synth_preview['vc0_text'],model)
+            synth_preview['utility_summary']['loss_readback'] = verify_loss_settings(synth_preview['vc0_text'],model)
         synth_preview["loss_baseline_disclosure"] = build_loss_baseline_disclosure(
             vc0_text=synth_preview["vc0_text"], explicit_losses=spec.get("losses"), origin="synthesized",
             dc_wiring_readback=dc_readback,
         )
+        if model.get('ac_cabling'):
+            synth_preview['loss_baseline_disclosure']['ac_cabling'].update(source='loss_model', requested=model['ac_cabling'])
+        if model.get('iam'):
+            for row in synth_preview['loss_baseline_disclosure']['subarrays']:
+                row.update(iam_source='loss_model', requested_iam=model['iam'])
         if trf_spec:
             synth_preview["loss_baseline_disclosure"]["transformers"].update(source="explicit", requested=trf_spec)
         from pvsyst_auto.pvobject import objects as parse_objects
@@ -614,6 +624,11 @@ def run_utility_design(
             from pvsyst_auto.workflows._spatial_evidence import ground_readback
             design_evidence["saved_readback"] = ground_readback(store, new_project, variant, spec, capacity_plan,
                 result["utility_summary"], pan_name, ond_name)
+        if 'loss_readback' in result['utility_summary']:
+            from pvsyst_auto.workflows._loss_model import verify_loss_settings
+            saved, _ = store._text(store._read(store._path(new_project,variant)))
+            if verify_loss_settings(saved,spec['loss_model']) != result['utility_summary']['loss_readback']:
+                raise ValueError('Saved losses disagree with preflight')
         if validated["valid"] is not True:
             raise ValueError("Synthesized utility variant failed structural validation: "
                              + "; ".join(validated["issues"] + validated["unchecked_checks"]))
@@ -649,6 +664,16 @@ def run_utility_design(
                 variables.extend(["viEAcOhmL", "viEMVOhmL", "viEMVTrfL", "viEHVOhmL", "viEHVTrfL"])
             if weather_report is not None:
                 variables.extend(["viDiffHor", "viT_Amb"])
+            from pvsyst_auto.workflows._effects import effect_variables, record_effects
+            native = store.inspect_parameters(new_project, variant)
+            # Only a single, front-only orientation admits this plant-wide comparison.
+            reference_kw = None
+            if (not bifacial_enabled and len(native.get('orientations') or []) == 1
+                    and not native.get('grid_storage') and not spec.get('additional_circuits')):
+                reference_kw = nominal_dc_kw
+                variables.extend(('viEArrNom', 'viEArrRef', 'viGlobEff', 'viGlobInc'))
+            horizon_evidence = {'horizon': native.get('horizon')}
+            variables = effect_variables(variables, spec, native=horizon_evidence)
             build_sfi(paths["sfi"], variables)
             native_inputs = native_cli_weather_inputs(
                 assets, synthetic_weather=synthetic_weather, weather_report=weather_report,
@@ -732,14 +757,17 @@ def run_utility_design(
                 weather_report=weather_report,
                 validate_output=_validate_utility,
             )
+            diag_needs_review |= record_effects(result, paths['csv'], spec, native=horizon_evidence,
+                                                 monofacial_nameplate_kw=reference_kw)
             if (design_evidence or {}).get('source_report', {}).get('networks'):
                 from pvsyst_auto.engineering.network_meters import native_coverage
                 result['native_meter_coverage'] = native_coverage(paths['csv'], design_evidence, capacity_plan)
-            if trf_spec and design_evidence is not None:
+            lv = (spec.get('loss_model') or {}).get('ac_cabling')
+            if (trf_spec or lv) and design_evidence is not None:
                 from pvsyst_auto.engineering.ac_balance import reconcile_ac
-                terms = []
+                terms = ['EACOhmL'] if lv else []
                 for level in ("mv", "hv"):
-                    if trf_spec.get(level):
+                    if (trf_spec or {}).get(level):
                         terms.append(f"E{level.upper()}TrfL")
                         if (trf_spec[level].get("cable") or {}).get("length_m", 0) > 0:
                             terms.append(f"E{level.upper()}OhmL")

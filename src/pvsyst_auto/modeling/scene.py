@@ -392,6 +392,7 @@ def build_scene_from_ground(
     altitude_m: float = 0.0,
     orientations: list[dict[str, Any]],
     source_kind: str = "ground_regular",
+    multi_layout: dict[str, Any] | None = None,
     module_width_m: float = 1.134,
     module_length_m: float = 2.278,
     tracker_spec: dict[str, Any] | None = None,
@@ -411,13 +412,30 @@ def build_scene_from_ground(
     is_tracker = isinstance(tracker_spec, dict) and bool(tracker_spec)
     mount_kind = "tracker_hsat" if is_tracker else "fixed"
     tables: list[SceneTable] = []
+    dx = dy = 0.0
+    panel_orientation = 'portrait'
+    if multi_layout:
+        from pvsyst_auto.workflows.design_helpers import build_multi_orient_3d_tables
+        dx, dy = (float(multi_layout.get(key, 0.02)) for key in ('spacing_x_m', 'spacing_y_m'))
+        panel_orientation = multi_layout.get('module_orientation', 'portrait')
+        entries = []
+        for orient, zone in zip(orientations, multi_layout['sub_orientations']):
+            entries.append({**zone, **orient, 'module_count': orient['modules_assigned'],
+                            'pitch_m': zone.get('pitch_m', multi_layout.get('pitch_m', 10.0)),
+                            'shed_count': zone.get('shed_count', multi_layout.get('shed_count', 10))})
+        orientations = build_multi_orient_3d_tables(
+            entries, module_width_m=module_width_m, module_length_m=module_length_m,
+            module_orient='moLandscape' if panel_orientation == 'landscape' else 'moPortrait',
+            spacing_x_m=dx, spacing_y_m=dy, default_rows=multi_layout.get('module_rows', 2),
+            default_clearance_m=multi_layout.get('ground_clearance_m', 0.5))
     for idx, orient in enumerate(orientations, 1):
         oid = int(orient.get("orientation_id", idx))
         tilt = float(orient.get("tilt_deg", 0.0))
         field_azim = float(orient.get("azimuth_deg", 0.0))
         compass_azim = (180.0 + field_azim) % 360.0
         n_mods = max(1, int(orient.get("modules_assigned", orient.get("module_total", 1))))
-        tname = f"GroundOrient{oid}"
+        tname = orient.get('name', f'GroundOrient{oid}')
+        west, south, up = orient.get('origin_m', (0.0, 0.0, 0.0))
         tables.append(
             SceneTable(
                 table_id=f"table/ground/{_clean_key(tname)}",
@@ -429,15 +447,15 @@ def build_scene_from_ground(
                 tilt_deg=0.0 if is_tracker else tilt,
                 azimuth_deg=compass_azim,
                 field_azimuth_deg=field_azim,
-                origin_enu=(0.0, 0.0, 0.0),
+                origin_enu=(-west, -south, up),
                 world_rotation_deg=180.0 - compass_azim,
-                module_rows=1,
-                module_columns=n_mods,
-                module_orientation="portrait",
+                module_rows=int(orient.get("module_rows", 1)),
+                module_columns=int(orient.get("module_columns", n_mods)),
+                module_orientation=panel_orientation,
                 module_width_m=float(module_width_m),
                 module_length_m=float(module_length_m),
-                row_spacing_m=0.0,
-                column_spacing_m=0.0,
+                row_spacing_m=dy,
+                column_spacing_m=dx,
                 tracker_axis_azimuth_deg=float(tracker_spec.get("axis_azimuth_deg", 0.0)) if is_tracker else None,
                 tracker_phi_min_deg=float(tracker_spec.get("phi_min_deg", -60.0)) if is_tracker else None,
                 tracker_phi_max_deg=float(tracker_spec.get("phi_max_deg", 60.0)) if is_tracker else None,

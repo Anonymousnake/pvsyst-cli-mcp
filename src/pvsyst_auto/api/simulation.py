@@ -266,12 +266,12 @@ def pvsyst_simulate_design(
 ) -> dict:
     """Use as the default end-to-end entry for ONE new greenfield project (fixed_unshaded_grid, ground_sheds, ground_tracker, ground_dome, or stand_alone off-grid; use pvsyst_run_house_task for 3D rooftop houses).
     Combines component lookup, zero-template synthesis, sizing, optional 3D terrain/bifacial/MV-HV transformers, weather acquisition/preparation, full-year simulation, optional 3D WebGL preview (preview_html_name), and AutoCAD DXF/SLD export with 3D cabling-loss closed-loop re-simulation (apply_cabling_feedback=true).
-    For reconstruction use purpose=as_built with explicit strings. Use design_sources for labelled documents, XLSX, project files and vision excerpts. inspect_only reviews a bundle without execution. Use wiring for uniform MPPTs or network for labelled strings, combiners, multi-plane arrays and shared inverters."""
+    For reconstruction use purpose=as_built with explicit strings. Use design_sources for labelled documents, XLSX, project files and vision excerpts. inspect_only reviews a bundle without execution. Use network for physical wiring and loss_model for mounting, cable routes and evidence-based trials."""
     from pvsyst_auto.workflows._progress_checkpoint import make_progress
     prog = make_progress(ctx)
     spec_dict = spec.model_dump(exclude_none=True)
     input_report = None
-    if spec.design_sources or spec.wiring or spec.network:
+    if spec.design_sources or spec.wiring or spec.network or spec.loss_model:
         from pvsyst_auto.workflows._input_resolution import resolve_project_inputs, summarize_sources
         if spec.design_sources and "mode" not in spec.weather.model_fields_set:
             spec_dict.get("weather", {}).pop("mode", None)

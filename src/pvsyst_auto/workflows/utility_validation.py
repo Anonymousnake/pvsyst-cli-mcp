@@ -407,6 +407,8 @@ def plan_utility_capacity(store, pan_info: dict, ond_info: dict, flat_capacity: 
 def _apportion_sub_orientations(sub_orientations: list[dict], plan: dict) -> list[dict]:
     """Apportion total inverter/MPPT/string counts across multi-orientation ground sheds."""
     count = len(sub_orientations)
+    if plan.get('asymmetric_mppt') and count > 1:
+        raise ValueError('Use explicit subarrays or network to assign asymmetric MPPT groups to orientations')
     total_inv = int(plan["inverter_count"])
     mppt_per_inv = int(plan["mppt_per_inverter"])
     total_strings = int(plan["string_count"])

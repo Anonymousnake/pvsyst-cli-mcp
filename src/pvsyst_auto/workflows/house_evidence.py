@@ -6,6 +6,7 @@ from collections import defaultdict
 from pvsyst_auto.energy.dc import replace_soiling
 from pvsyst_auto.native.headless import _ordinal_tables
 from pvsyst_auto.pvobject import objects
+from pvsyst_auto.workflows.house_mapping import bind_stored_roof_modules, roof_module_export_summary
 
 
 def prepare_soiling(store, lines, requested):
@@ -125,7 +126,7 @@ def roof_plan_evidence(scene, tables, module_geometry, request, binding, project
                   "local_elevation_datum": declaration.get("local_elevation_datum"),
                   "site_altitude_m": scene.altitude_m},
         "geometry_checks": {"mesh_triangles_and_roof_table_fit": "validated",
-                            "table_overlap_scope": "coplanar_or_grouped_xy_footprint",
+                            "table_overlap_scope": "coplanar_or_grouped_3d_rectangle_interior",
                             "obstacle_collision_scope": "3d_bounding_box_candidates",
                             "obstacle_collision_candidate_count": len(candidates),
                             "obstacle_collision_candidates": candidates[:64]},
@@ -170,7 +171,11 @@ def read_roof_variant(store, project, variant, evidence, imported, binding, soil
     if soiling is not None and stored_soiling != soiling["after"]:
         raise ValueError("Native roof soiling readback differs from the requested loss")
     if mode == "module_layout":
-        _read_stored_cells(store, project, variant, evidence, binding, layout, pv_by_path)
+        stored = _read_stored_cells(store, project, variant, evidence, binding, layout, pv_by_path)
+        if mapping := evidence.get("module_mapping"):
+            bind_stored_roof_modules(mapping, stored)
+            if export := evidence.get("module_mapping_export"):
+                evidence["module_mapping_export"] = roof_module_export_summary(mapping, export["path"])
     return {
         "variant": variant, "variant_sha256": saved["sha256"], "stored_geometry_verified": True,
         "stored_module_layout_verified": mode == "module_layout", "shading_flags": shading["flags"],
@@ -194,15 +199,17 @@ def _read_stored_cells(store, project, variant, evidence, binding, layout, pv_by
     # The native writer preserves table order in the PV object list. Projection into
     # zone groups can reorder it, so use the stable original table order carried here.
     by_name = {table["name"]: table for zone in evidence["zones"] for table in zone["tables"]}
+    stored_by_name = {}
     for name, path in zip(evidence["table_order"], pv_by_path, strict=True):
         row = native_layouts[path]
         table = by_name[name]
         if row["module_count"] != table["installed_modules"]:
             raise ValueError(f"Stored module count differs for roof table {name!r}")
+        block = cell_blocks[row["object_path"]]
+        stored = sorted(tuple(map(int, block.one(f"Module_{i}")[1].rstrip(",").split(",")[1:]))
+                        for i in range(1, row["module_count"] + 1))
+        stored_by_name[name] = {(r, c): number for r, c, number in stored}
         if name in exact:
-            block = cell_blocks[row["object_path"]]
-            stored = sorted(tuple(map(int, block.one(f"Module_{i}")[1].rstrip(",").split(",")[1:]))
-                            for i in range(1, row["module_count"] + 1))
             expected = sorted((cell["row"], cell["col"], cell["global_string"]) for cell in exact[name])
             # The native record starts with an ordinal followed by row, column, and global string.
             if stored != expected:
@@ -211,3 +218,4 @@ def _read_stored_cells(store, project, variant, evidence, binding, layout, pv_by
         table["stored_string_ids"] = row.get("string_ids", [row["string_id"]] if "string_id" in row else [])
     for zone in evidence["zones"]:
         zone["stored_wired_modules"] = sum(table["stored_wired_modules"] for table in zone["tables"])
+    return stored_by_name

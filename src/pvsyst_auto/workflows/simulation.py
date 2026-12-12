@@ -604,7 +604,9 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
                 variables.append("viGlobShd")
             if weather_report is not None:
                 variables.extend(["viDiffHor", "viT_Amb"])
-            build_sfi(paths["sfi"], variables)
+            from pvsyst_auto.workflows._effects import effect_variables, record_effects
+            effect_spec = {'scope':'ground_tracker' if tracking_mode else 'fixed_unshaded_grid','losses':losses or {}}
+            build_sfi(paths["sfi"], effect_variables(variables,effect_spec))
             native_inputs = native_cli_weather_inputs(
                 assets, synthetic_weather=synthetic_weather, weather_report=weather_report,
             )
@@ -649,6 +651,7 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
                 weather_report=weather_report,
                 validate_output=_validate_tracking,
             )
+            diag_needs_review |= record_effects(result, paths["csv"], effect_spec)
             rebound_ok = True
             if synthetic_weather:
                 rebound_ok = rebind_synthetic_meteo(

@@ -2,6 +2,13 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.68.0 — Routed losses, roof strings and native response checks
+
+- Derive subarray resistance from documented string routes, material, cross section and temperature. Resolve mounting assumptions, IAM, AC cable settings and bounded single-variable trials before simulation.
+- Check module and obstacle contact in three dimensions, trace strings across roof tables and verify saved cell assignments. Reconcile multi-orientation ground layouts against each zone's capacity and table plan.
+- Audit native response signals and matched controls through `pvsyst_read_results`. Separate missing evidence from passive periods and unexpected responses. Flag material differences between a single-plane monofacial nameplate and native energy references for review.
+- Check aggregate string counts across subarrays and report DC, inverter AC and grid samples independently. See [loss models and native evidence](docs/physical-effects.md).
+
 ## v0.67.0 — Physical wiring and meter boundaries
 
 - Plan nonuniform MPPT loads from zone inventories, labelled strings, per-port constraints, combiner ratings and physical inverters. Withhold ambiguous as-built designs and disclose bounded search results.

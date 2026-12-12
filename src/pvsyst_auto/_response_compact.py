@@ -290,6 +290,16 @@ def compact_house_response(payload: dict[str, Any], *, verbose: bool = False) ->
                 }
             slim_runs.append(item)
         out["runs"] = slim_runs
+    if isinstance(roof := out.get("roof_evidence"), dict) and isinstance(mapping := roof.get("module_mapping"), dict):
+        compact = {k: v for k, v in mapping.items() if k not in ("modules", "strings", "issues")}
+        contact_modules = [module for module in mapping["modules"] if module["obstacle_contacts"]]
+        compact["module_samples"] = (contact_modules or mapping["modules"])[:4]
+        cross_table = [item for item in mapping["strings"] if item["cross_table"]]
+        compact["string_samples"] = [{k: v for k, v in item.items() if k != "wiring"}
+                                     for item in (cross_table or mapping["strings"])[:4]]
+        compact["issues"] = [{**issue, **({"cells": issue["cells"][:8]} if "cells" in issue else {})}
+                             for issue in mapping["issues"][:8]]
+        out["roof_evidence"] = {**roof, "module_mapping": compact}
     if out.get("phase") == "completed" and isinstance(sp := out.get("scene_preflight"), dict):
         out["scene_preflight"] = {
             k: sp[k]

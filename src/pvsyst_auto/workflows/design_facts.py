@@ -50,9 +50,9 @@ _FIELDS = {
     "module_count": _Field("", 1, 20_000_000, ("module count", "modules", "number of modules", "total modules", "组件数", "组件数量"), True),
     "uniform_strings": _Field("", 0, 1, ("equal string lengths", "等长组串"), True),
     "modules_per_string": _Field("", 1, 200, ("modules per string", "module series count", "每串组件数"), True),
-    "string_count": _Field("", 1, 100_000, ("string count", "total strings", "number of strings", "组串数"), True),
-    "inverter_count": _Field("", 1, 10000, ("inverter count", "number of inverters", "逆变器数量"), True),
-    "used_mppt_count": _Field("", 1, 256, ("used mppts", "connected mppts", "已接入mppt数", "使用mppt数"), True),
+    "string_count": _Field("", 1, 3_200_000, ("string count", "total strings", "number of strings", "组串数"), True),
+    "inverter_count": _Field("", 1, 320_000, ("inverter count", "number of inverters", "逆变器数量"), True),
+    "used_mppt_count": _Field("", 1, 3_200_000, ("used mppts", "connected mppts", "已接入mppt数", "使用mppt数"), True),
     "strings_per_mppt": _Field("", 1, 100_000, ("strings per mppt", "每路mppt串数"), True),
     "module.pnom_wp": _Field("Wp", 1, 5000, ("module stc power", "module nominal power", "nominal maximum power", "maximum power at stc", "pmax at stc", "nominal max. power", "pnom", "组件额定功率")),
     "module.vmp_v": _Field("V", 0.1, 2000, ("vmp", "vmpp", "voltage at maximum power", "maximum power voltage", "opt. operating voltage")),
@@ -603,7 +603,7 @@ def _topology(report, values, facts):
         _derive(report, values, facts, "mppt_allocation", dict(sorted((f"{inv}/{port}", count) for (inv, port), count in ports.items())), dependencies)
     if 'string_count' not in values and 'used_mppt_count' in values and 'strings_per_mppt' in values:
         a, b = (values[k] for k in ('used_mppt_count', 'strings_per_mppt'))
-        if a['value'] * b['value'] <= 100000:
+        if a['value'] * b['value'] <= _FIELDS['string_count'].maximum:
             _derive(report, values, facts, 'string_count', a['value'] * b['value'], (a, b))
     if 'modules_per_string' not in values and 'module_count' in values and 'string_count' in values:
         a, b = (values[k] for k in ('module_count', 'string_count'))
@@ -732,16 +732,15 @@ def _apply_topology(spec, report, values):
     ports = layout.get("mppt_allocation", {})
     if spec.get("subarrays") is not None:
         existing = spec["subarrays"]
-        if isinstance(existing, list) and len(existing) == 1 and isinstance(existing[0], dict):
-            row = existing[0]
-            observed = {"n_mod_serie": length, "n_string_ch": strings, "n_inverter": inverters, "n_inv_mppt": used}
-            if ports and inverters == 1:
-                observed["strings_per_mppt"] = list(ports.values())
-            for field, value in observed.items():
-                if value is not None and row.get(field) is not None and not _same(row[field], value):
-                    _issue(report, f"subarrays.0.{field}", "Explicit subarray disagrees with source wiring")
-        elif layout:
-            _question(report, "subarrays", "Reconcile the explicit multi-subarray plan with the selected source group.")
+        if layout and existing:
+            from pvsyst_auto.workflows._source_totals import verify_source_totals
+            try:
+                verify_source_totals(existing, layout, report)
+            except (ValueError, KeyError, TypeError) as exc:
+                _issue(report, 'subarrays', str(exc))
+        if len(existing) == 1 and ports and inverters == 1 and existing[0].get('strings_per_mppt') is not None:
+            if not _same(existing[0]['strings_per_mppt'], list(ports.values())):
+                _issue(report, 'subarrays.0.strings_per_mppt', 'Explicit subarray disagrees with source wiring')
         return
     if any(spec.get(key) is not None for key in ("capacity", "electrical_design", "template_project")) or spec.get("sizing_mode") == "auto_from_components":
         if strings:
@@ -755,6 +754,9 @@ def _apply_topology(spec, report, values):
         return
     if inverters != 1:
         _question(report, "subarrays", "Provide an explicit plan for the source's multi-inverter wiring.")
+        return
+    if used > 256 or strings > 100000:
+        _issue(report,'subarrays','Split aggregate counts into explicit native subarrays or use a network')
         return
     port_labels = {key.rsplit("/", 1)[1]: count for key, count in ports.items()}
     if port_labels and all(label.isascii() and label.isdigit() for label in port_labels):

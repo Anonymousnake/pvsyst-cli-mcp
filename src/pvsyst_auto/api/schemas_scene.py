@@ -221,6 +221,38 @@ class RoofCombinerBoundary(_StrictModel):
     common_dc_bus: StrictBool | None = None
     reference: Annotated[StrictStr, Field(min_length=1, max_length=500)]
 
+RoofPointENU = Annotated[list[StrictNum], Field(min_length=3, max_length=3)]
+
+
+class RoofRouteModule(_StrictModel):
+    table: Annotated[StrictStr, Field(min_length=1, max_length=100)]
+    row: Annotated[StrictInt, Field(ge=1)]
+    col: Annotated[StrictInt, Field(ge=1)]
+
+
+class RoofSeriesLink(_StrictModel):
+    """Waypoints between the given 1-based series-order position and the next module."""
+    after_module: Annotated[StrictInt, Field(ge=1)]
+    via_enu_m: Annotated[list[RoofPointENU], Field(max_length=64)]
+
+
+class RoofTerminalRun(_StrictModel):
+    terminal: Annotated[StrictStr, Field(min_length=1, max_length=100)] | None = None
+    terminal_enu_m: RoofPointENU | None = None
+    via_enu_m: Annotated[list[RoofPointENU], Field(max_length=64)] | None = None
+
+
+class RoofStringRoute(_StrictModel):
+    """Declared wiring between module centres and terminals in the authored local ENU datum."""
+    global_string: Annotated[StrictInt, Field(ge=1)]
+    reference: Annotated[StrictStr, Field(min_length=1, max_length=500)]
+    series_order: Annotated[list[RoofRouteModule], Field(min_length=1, max_length=100)] | None = Field(
+        default=None, description="Module sequence from negative to positive. Must cover exactly this string's cells.")
+    series_links: Annotated[list[RoofSeriesLink], Field(max_length=99)] | None = None
+    negative: RoofTerminalRun | None = None
+    positive: RoofTerminalRun | None = None
+
+
 class RoofEvidence(_StrictModel):
     """Evidence for the entered scene, separate from the geometric fidelity of each projection."""
     geometry_basis: Literal["unspecified", "equivalent", "design", "surveyed", "synthetic"] = "unspecified"
@@ -232,6 +264,7 @@ class RoofEvidence(_StrictModel):
     approximations: Annotated[list[Annotated[StrictStr, Field(min_length=1, max_length=250)]], Field(max_length=64)] = Field(default_factory=list)
     zones: Annotated[list[RoofZoneEvidence], Field(max_length=64)] = Field(default_factory=list)
     dc_combiners: RoofCombinerBoundary | None = None
+    string_routes: Annotated[list[RoofStringRoute], Field(min_length=1, max_length=1024)] | None = None
 
 class HouseTaskRequest(_StrictModel):
     """3D house task specification: authored house mesh, PV layout (or auto_layout), optional source variant, and run options."""

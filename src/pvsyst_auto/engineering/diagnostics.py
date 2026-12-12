@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 
 from pvsyst_auto.pvobject import root_block
+from pvsyst_auto.engineering._generation_boundaries import GenerationBoundaries, inverter_label, report_zero_output
 from pvsyst_auto.results import ENERGY_TO_KWH, IRRAD_UNIT_KIND, POWER_TO_KW, RegularResultCsv
 
 SEVERITY_ORDER = {"none": 0, "info": 1, "medium": 2, "high": 3, "critical": 4}
@@ -317,6 +318,7 @@ def diagnose_simulation_csv(
     night_export_kwh_raw = 0.0
     night_export_count = 0
     night_export_stamps: list[str] = []
+    boundaries = GenerationBoundaries()
     zero_out_count = 0
     zero_out_stamps: list[str] = []
     soc_low_count = soc_high_count = soc_total = 0
@@ -387,6 +389,7 @@ def diagnose_simulation_csv(
                     night_export_stamps.append(str(stamp))
 
             if gi_w_m2 is not None and gi_w_m2 >= cfg["zero_output_irrad_min_w_m2"]:
+                boundaries.observe(stamp,row,idx)
                 out_val = next((v for col in _GENERATION_COLUMNS if col in idx and (v := _finite_float(row[idx[col]])) is not None), None)
                 if out_val is None and not has_local_use and not any(col in idx for col in _LOCAL_USE_COLUMNS):
                     out_val = eg_val
@@ -500,7 +503,7 @@ def diagnose_simulation_csv(
         pr_min = cfg["bifacial_pr_min"] if is_bifacial else cfg["pr_min"]
         pr_max = cfg["bifacial_pr_max"] if is_bifacial else cfg["pr_max"]
         if weighted_pr < pr_min:
-            ctx = f" (NModSerie={sub0.get('NModSerie')}, NStringCh={sub0.get('NStringCh')})" if sub0 else ""
+            ctx = f" (first subarray NModSerie={sub0.get('NModSerie')}, NStringCh={sub0.get('NStringCh')})" if sub0 else ""
             if storage_pr_ctx is not None:
                 emit_storage_pr_finding(add, storage_pr_ctx, weighted_pr=weighted_pr, pr_min=pr_min, ctx=ctx, curt_share_pct=curt_share_pct, pre_curt_col=pre_curt_col)
             elif high_curtailment and delivered_kwh is not None and delivered_kwh > 0.0 and curt_abs_kwh > 0.0:
@@ -535,7 +538,7 @@ def diagnose_simulation_csv(
         pr_min = cfg["bifacial_pr_min"] if is_bifacial else cfg["pr_min"]
         record_coverage("PR_TOO_LOW", True, ["EArray", "GlobInc"]); record_coverage("PR_TOO_HIGH", False, ["PR"], reason="missing_column")
         if storage_pr_ctx["array_dc_pr"] < pr_min:
-            emit_storage_pr_finding(add, storage_pr_ctx, weighted_pr=None, pr_min=pr_min, ctx=(f" (NModSerie={sub0.get('NModSerie')}, NStringCh={sub0.get('NStringCh')})" if sub0 else ""), curt_share_pct=curt_share_pct, pre_curt_col=pre_curt_col)
+            emit_storage_pr_finding(add, storage_pr_ctx, weighted_pr=None, pr_min=pr_min, ctx=(f" (first subarray NModSerie={sub0.get('NModSerie')}, NStringCh={sub0.get('NStringCh')})" if sub0 else ""), curt_share_pct=curt_share_pct, pre_curt_col=pre_curt_col)
     else:
         missing_pr = [c for c in ("PR", "GlobInc") if c not in idx]
         pr_ok = _PR_SCALE.get(units.get("PR", "")) is not None
@@ -622,7 +625,7 @@ def diagnose_simulation_csv(
         pct = (loss_kwh / base_kwh) * 100.0
         if pct > cfg[thresh_key]:
             final_sev = "high" if (col == "IL_Pmax" and pct > cfg[thresh_key] * 2.5) else sev
-            extra = f" (NInverter={sub0.get('NInverter')}, NModSerie={sub0.get('NModSerie')})" if sub0 else ""
+            extra = inverter_label(vc_info,sub0)
             add(code, final_sev, "inverter_limits", f"{col} / EArray", pct, cfg[thresh_key], "%",
                 f"{desc} is {pct:.2f}% ({loss_kwh:.1f} kWh), above threshold {cfg[thresh_key]:.2f}%{extra}.",
                 f"{col} accounts for {pct:.2f}% of array energy.", [action])
@@ -768,27 +771,8 @@ def diagnose_simulation_csv(
     usable_gen_col = next((col for col in _GENERATION_COLUMNS if counts.get(col, 0) > 0), None)
     if usable_gen_col is None and not has_local_use and not local_use_in_csv and counts.get("E_Grid", 0) > 0:
         usable_gen_col = "E_Grid"
-    if "GlobInc" not in idx:
-        record_coverage("HIGH_IRRADIANCE_ZERO_OUTPUT", False, ["GlobInc"], reason="missing_column")
-    elif _to_w_m2(1.0, units.get("GlobInc", ""), step_hours) is None:
-        record_coverage("HIGH_IRRADIANCE_ZERO_OUTPUT", False, ["GlobInc"], reason="unrecognized_unit")
-    elif usable_gen_col is None:
-        missing_out = list(_GENERATION_COLUMNS) + ([] if (has_local_use or local_use_in_csv) else ["E_Grid"])
-        record_coverage("HIGH_IRRADIANCE_ZERO_OUTPUT", False, missing_out, reason="missing_column")
-    else:
-        record_coverage("HIGH_IRRADIANCE_ZERO_OUTPUT", True, ["GlobInc", usable_gen_col])
-    zero_out_hours = zero_out_count * step_hours
-    if zero_out_hours > cfg["zero_output_max_hours"]:
-        sev = "info" if has_planned_unavail else ("critical" if zero_out_hours > 200 else "high")
-        hint = (
-            "Planned SystemUnavail periods are active in .VC0; verify timestamps match scheduled outages."
-            if has_planned_unavail else
-            "Prolonged zero output during high irradiance (>= 100 W/m2) indicates inverter shutdown (Voc/Vmp out of range) or unscheduled outage."
-        )
-        add("HIGH_IRRADIANCE_ZERO_OUTPUT", sev, "time_series", "zero_output_hours", zero_out_hours, cfg["zero_output_max_hours"], "hours",
-            f"{zero_out_hours:.1f} hours had GlobInc >= {cfg['zero_output_irrad_min_w_m2']:g} W/m2 with zero output.", hint,
-            ["Inspect sample_timestamps in the result CSV alongside IL_Vmax, IL_Vmin, and SystemUnavail."],
-            affected_samples=zero_out_count, sample_timestamps=zero_out_stamps)
+    report_zero_output(add, record_coverage, cfg, idx, units, step_hours, has_local_use, local_use_in_csv,
+                       has_planned_unavail, usable_gen_col, zero_out_count, zero_out_stamps, _GENERATION_COLUMNS, _to_w_m2)
 
     phase_out_col = "EArray" if "EArray" in idx else ("E_Grid" if "E_Grid" in idx else None)
     if "GlobInc" not in idx or phase_out_col is None:
@@ -826,6 +810,7 @@ def diagnose_simulation_csv(
         **({"storage_pr_metrics": storage_pr_ctx} if storage_pr_ctx is not None else {}),
         "analyzed_columns": list(headers[1:]), "variant_attribution_used": vc_info is not None,
         "grid_limit_context": grid_limit_context,
+        "generation_boundaries": boundaries.summary(cfg["zero_output_irrad_min_w_m2"],step_hours,units),
         "evaluated_rule_count": sum(1 for item in coverage if item["evaluated"]),
         "skipped_rule_count": sum(1 for item in coverage if not item["evaluated"]),
         "coverage": coverage, "findings": findings,
@@ -846,6 +831,8 @@ def compact_diagnostics_summary(diag: dict, *, max_findings: int = 5) -> dict:
             for f in sorted_findings[:max_findings]
         ],
     }
+    if diag.get("generation_boundaries"):
+        summary["generation_boundaries"] = diag["generation_boundaries"]
     if diag.get("issues"):
         summary["issues"] = list(diag["issues"])
     return summary

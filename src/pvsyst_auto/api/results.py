@@ -13,6 +13,7 @@ from pvsyst_auto.api.context import (
     variant_store,
 )
 from pvsyst_auto.api.schemas import StrictNum
+from pvsyst_auto.api.schemas_losses import EffectReview
 from pvsyst_auto.native.cli import summarize_results
 
 _LAZY_EXPORTS = {
@@ -96,9 +97,44 @@ def pvsyst_read_results(
     compare_to: str = "",
     compare_folder: str | None = None,
     meter_comparison: MeterComparisonRequest | None = None,
+    physical_effects: EffectReview | None = None,
     ac_balance_losses: list[Literal["EACOhmL", "EMVOhmL", "EMVTrfL", "EHVOhmL", "EHVTrfL"]] | None = None,
 ) -> dict:
-    """Summarize or diff native SFI CSVs, or compare one metered energy boundary via meter_comparison. Summaries report signed observed energy and file and annual completeness. Meter mode uses the boundary column and is exclusive with compare_to."""
+    """Summarize native SFI CSVs, check physical_effects or compare one meter via meter_comparison. Summaries report signed observed energy and file and annual completeness. Meter mode uses the boundary column and is exclusive with compare_to."""
+    if physical_effects is not None:
+        if ac_balance_losses is not None or meter_comparison is not None or compare_to or compare_folder or columns!='E_Grid,PR':
+            raise ValueError('Select a single physical effect audit without additional result modes')
+        from pvsyst_auto.engineering.physical_effects import audit_physical_effects, physical_effect_expectations
+        data = physical_effects.model_dump(exclude_none=True)
+        expected = {name:{'configured':True,'source':'declared_audit'} for name in data['effects']}
+        if 'soiling_pct' in data:
+            if 'soiling' not in expected:
+                raise ValueError('Include soiling when supplying its percentage')
+            expected['soiling'] = physical_effect_expectations({'soiling':data['soiling_pct']})['soiling']
+        if 'grid_limit_kw' in data or 'grid_limit_point' in data:
+            if 'grid_limit' not in expected or not all(k in data for k in ('grid_limit_kw','grid_limit_point')):
+                raise ValueError('Supply grid_limit, grid_limit_kw and grid_limit_point together')
+            expected['grid_limit'].update(limit_kw=data['grid_limit_kw'],point=data['grid_limit_point'])
+        target = result_path(folder,csv_name)
+        if 'control_csv' in data or 'control_basis' in data:
+            controls = {'grid_limit','backtracking'} & expected.keys()
+            if len(controls)!=1 or not data.get('control_csv') or not data.get('control_basis','').strip():
+                raise ValueError('Provide one controlled effect, its feature-off CSV and a basis for matching inputs')
+            name = controls.pop()
+            if name == 'grid_limit' and 'grid_limit_point' not in data:
+                raise ValueError('Specify the limit point and limit power for a grid control')
+            path = result_path(folder,data['control_csv'])
+            if path.samefile(target):
+                raise ValueError('Control CSV must differ from the main export')
+            expected[name]['control_csv_path'] = path
+        if 'monofacial_nameplate_kw' in data and 'bifacial' in expected:
+            raise ValueError('A monofacial nameplate comparison excludes a bifacial audit')
+        audit = audit_physical_effects(target, expectations=expected,
+                                       monofacial_nameplate_kw=data.get('monofacial_nameplate_kw'))
+        audit['effects'] = {k:audit['effects'][k] for k in expected}
+        audit['status_counts'] = {k:sum(v['status']==k for v in audit['effects'].values()) for k in audit['status_counts']}
+        audit['declared_inputs'] = data
+        return {'physical_effects':audit}
     if ac_balance_losses is not None:
         if meter_comparison is not None or compare_to or compare_folder is not None or columns != "E_Grid,PR":
             raise ValueError("AC balance is a separate mode for a single hourly export")

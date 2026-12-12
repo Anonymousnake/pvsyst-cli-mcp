@@ -99,6 +99,12 @@ def bind_equipment(workspace, config, spec, report):
         report['review_required'] = True
     if 'module.pnom_wp' in values and 'module_count' in values:
         power = round(values['module.pnom_wp'] * values['module_count'] / 1000, 9)
+        if 'target_dc_kw' in values and abs(values['target_dc_kw']-power) > .00050001:
+            if spec.get('purpose') == 'new_design':
+                report['capacity_difference_kw'] = round(power-values['target_dc_kw'],9)
+                report['warnings'].append({'field':'target_dc_kw','message':f'Nameplate inventory gives {power:g} kWp, different from the requested design target'})
+            else:
+                _issue(report,'target_dc_kw','Matched component power and quantity conflict with the as-built rating')
         if 'target_dc_kw' not in values:
             dependencies = [report['resolved'][f] for f in ('module.pnom_wp','module_count')]
             fact = _add_fact(report, 'target_dc_kw', power, status='derived', canonical_unit='kWp', depends=dependencies)
@@ -124,6 +130,14 @@ def decision_brief(spec, report):
         field = row['field']
         if field not in blockers:
             if field in decisions or (field in ('module','inverter') and spec.get(field, {}).get('file_name')):
+                continue
+            if field in ('tilt', 'azimuth'):
+                layout = spec.get('ground_layout') or {}
+                if spec.get('scope') == 'ground_tracker' and (field == 'tilt' or 'axis_azimuth_deg' in layout):
+                    continue
+                if layout.get('sub_orientations') or spec.get('fixed_planes'):
+                    continue
+            if field == 'dc_wire_length_m' and (spec.get('loss_model') or {}).get('string_routes'):
                 continue
             if field == 'subarrays' and (spec.get('subarrays') or report.get('wiring_search', {}).get('recommended')):
                 continue

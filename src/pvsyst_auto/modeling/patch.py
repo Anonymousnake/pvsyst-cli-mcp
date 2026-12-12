@@ -53,6 +53,8 @@ def compute_house_design_digest(request: dict[str, Any], plan: dict[str, Any]) -
         "orientations": request.get("orientations"),
         "subarrays": request.get("subarrays"),
     }
+    if routes := (request.get("roof_evidence") or {}).get("string_routes"):
+        payload["string_routes"] = routes
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()
 

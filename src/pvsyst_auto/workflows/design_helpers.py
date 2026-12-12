@@ -376,6 +376,24 @@ def build_explicit_subarrays_plan(
 MAX_MULTI_ORIENT_TABLES = 2000
 
 
+def orientation_dimensions(item, default_rows):
+    """Use identical row rounding and column limits for the scene and its electrical summary."""
+    total_mods = int(item["module_count"])
+    n_rows = int(item.get("module_rows") or default_rows)
+    if total_mods < n_rows or total_mods % n_rows != 0:
+        n_rows = next((r for r in range(min(n_rows, total_mods), 0, -1) if total_mods % r == 0), 1)
+    total_cols = total_mods // n_rows
+    req_sheds = int(item.get("shed_count") or 0)
+    pref_cols = int(item.get("module_columns") or 0)
+    if pref_cols >= 1:
+        n_sheds = max(1, math.ceil(total_cols / pref_cols))
+    elif req_sheds >= 1:
+        n_sheds = min(req_sheds, total_cols)
+    else:
+        n_sheds = max(1, min(total_cols, round(math.sqrt(total_cols / 3.0)) or 1))
+    return n_rows, total_cols, n_sheds
+
+
 def build_multi_orient_3d_tables(
     orient_entries: list[dict[str, Any]],
     *,
@@ -392,19 +410,7 @@ def build_multi_orient_3d_tables(
     planned_groups: list[dict[str, Any]] = []
     total_tables = 0
     for item in orient_entries:
-        total_mods = int(item["module_count"])
-        n_rows = int(item.get("module_rows") or default_rows)
-        if total_mods < n_rows or total_mods % n_rows != 0:
-            n_rows = next((r for r in range(min(n_rows, total_mods), 0, -1) if total_mods % r == 0), 1)
-        total_cols = total_mods // n_rows
-        req_sheds = int(item.get("shed_count") or 0)
-        pref_cols = int(item.get("module_columns") or 0)
-        if pref_cols >= 1:
-            n_sheds = max(1, math.ceil(total_cols / pref_cols))
-        elif req_sheds >= 1:
-            n_sheds = min(req_sheds, total_cols)
-        else:
-            n_sheds = max(1, min(total_cols, round(math.sqrt(total_cols / 3.0)) or 1))
+        n_rows, total_cols, n_sheds = orientation_dimensions(item,default_rows)
         total_tables += n_sheds
         planned_groups.append({"item": item, "n_rows": n_rows, "total_cols": total_cols, "n_sheds": n_sheds})
     if total_tables > MAX_MULTI_ORIENT_TABLES:

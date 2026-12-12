@@ -831,10 +831,16 @@ def apply_ground_resolution(
             }
             for o in solved_design.orientations
         ],
+        multi_layout=spec.get('ground_layout') if 'module_dimensions_m' in solved_design.resolved_layout else None,
+        module_width_m=solved_design.resolved_layout.get('module_dimensions_m', [1.134, 2.278])[0],
+        module_length_m=solved_design.resolved_layout.get('module_dimensions_m', [1.134, 2.278])[1],
         source_kind="ground_pvc" if solved_design.intent.source == "pvc" else "ground_regular",
         tracker_spec=tracker_cfg if isinstance(tracker_cfg, dict) else None,
     )
     result["scene_summary"] = scene_summary(ground_scene)
+    if (spec.get('ground_layout') or {}).get('sub_orientations'):
+        result['scene_summary']['geometry_basis'] = ('planned_3d_tables' if 'module_dimensions_m' in solved_design.resolved_layout
+                                                       else 'aggregate_per_orientation')
     result["projection_reports"] = evaluate_projections(ground_scene, shading_mode="linear", wiring_mode="existing")
     if preview_scene_out is not None and solved_design.preview_scene:
         preview_scene_out.update(solved_design.preview_scene)

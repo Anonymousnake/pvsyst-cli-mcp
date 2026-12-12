@@ -32,6 +32,41 @@ class MeterComparisonContracts(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(error, payload)
         return payload["meter_comparison"]
 
+    async def test_physical_control_and_generation_boundaries(self):
+        header = ("Simulation:;Hourly values\ndate;GlobHor;GlobInc;GlobEff;EArray;EOutInv;E_Grid;IL_Vmin;IL_Oper;EArrNom;EArrRef\n"
+                  ";W/m2;W/m2;W/m2;kW;kW;kW;kW;kW;kW;kW\n")
+        rows = ("01/01/25 10:00;700;800;750;5;0;-0.01;0.3;-0.15;9;8\n"
+                "01/01/25 11:00;700;800;750;0;0;-0.01;0.2;0;9;8\n")
+        self.simulation.write_text(header + rows)
+        control = self.results / 'base.csv'
+        control.write_text(header + rows)
+        async with mcp_session(self.root, self.cli, tool_groups='all') as session:
+            params = dict(effects=['grid_limit'], grid_limit_kw=10, grid_limit_point='injection',
+                          control_csv=control.name, control_basis='Same project with limit disabled',
+                          monofacial_nameplate_kw=10)
+            async def read_effects():
+                error, reply = decode_reply(await session.call_tool('pvsyst_read_results',
+                    dict(csv_name=self.simulation.name, physical_effects=params)))
+                self.assertFalse(error, reply)
+                return reply['physical_effects']
+            matched = await read_effects()
+            self.assertEqual(matched['effects']['grid_limit']['status'], 'no_excitation')
+            self.assertEqual(matched['nameplate_check']['status'], 'suspect')
+            self.assertAlmostEqual(matched['nameplate_check']['nominal_delta_pct'], 20)
+            self.assertAlmostEqual(matched['nameplate_check']['reference_delta_pct'], 0)
+            control.write_text(header + rows.replace(';750;', ';740;'))
+            rejected = (await read_effects())['effects']['grid_limit']
+            self.assertEqual(rejected['status'], 'unobservable')
+            self.assertIn('GlobEff', rejected['control']['issue'])
+            error, diag = decode_reply(await session.call_tool('pvsyst_diagnose_results', {'csv_name':self.simulation.name}))
+            self.assertFalse(error, diag)
+            bounds = diag['generation_boundaries']
+            self.assertEqual(bounds['columns']['EArray']['nonpositive_samples'], 1)
+            self.assertEqual(bounds['columns']['EOutInv']['nonpositive_samples'], 2)
+            self.assertEqual(bounds['positive_dc_nonpositive_ac_samples'], 1)
+            self.assertEqual(bounds['negative_samples']['IL_Oper'], 1)
+            self.assertEqual(bounds['concurrent_inverter_losses']['IL_Vmin'], 2)
+
     async def test_declared_ac_balance_preserves_print_precision_and_missing_terms(self):
         self.simulation.write_text("Simulation:;Hourly values\ndate;EOutInv;E_Grid;EMVTrfL\n;kW;kW;kW\n"
                                    "01/01/25 00:00;-0.010;-0.310;0.300\n01/01/25 01:00;5.00;4.69;0.305\n")

@@ -10,6 +10,8 @@ Local **100% headless** MCP server and Python engineering adapter for driving an
 
 You need your own PVsyst installation and license on the host machine.
 
+[Model losses and check native responses](docs/physical-effects.md) with `spec.loss_model`, `roof_evidence.string_routes` and `pvsyst_read_results.physical_effects`. Inspect the source of a resistance estimate, verify saved module assignments and compare a feature with a matched control.
+
 [Plan a physical network](docs/physical-network.md) with `spec.network` to connect multi-plane strings to physical inverters, inspect idle ports and check which meters cover an export.
 
 [Inspect project bundles](docs/design-sources.md) with `design_sources.inspect_only=true`. Review grouped workbooks, drawings, existing projects, conflicts and required inputs before running PVsyst.
