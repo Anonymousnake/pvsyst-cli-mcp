@@ -91,6 +91,8 @@ Windows x64 / Python 3.12 历史 `v0.16`–`v0.44` 纯 Python 基线与原生 Ru
 
 使用 `python -m pvsyst_auto.replay delivery.zip` 校验工程包。指定 `--cli` 与 `--workspace` 可在独立目录复算并网修订，也可用 `--reference-csv` 和 `--reference-build` 对照同构建的另一份原生结果。
 
+通过 `pvsyst_evaluate_economics` 的 `meter_settlement.dispatch`，可用同一份负荷和光伏出力生成无储能、仅光充、允许网充三种情景，按月核对电费。详见[电表、合同与账单示例](docs/decision-evidence.md#逐月复算工商业电费)。
+
 ## 目录结构
 
 ```text

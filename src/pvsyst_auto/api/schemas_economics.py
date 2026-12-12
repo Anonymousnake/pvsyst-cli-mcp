@@ -75,6 +75,27 @@ class EconomicsDemandChargeConfig(_StrictModel):
     contract_capacity_kva: StrictNum | None = None
     power_factor: StrictNum = 0.95
     months: list[StrictInt] | None = None
+
+class MeterDispatchPlan(_StrictModel):
+    """AC strategy. Use load_kw and either pv_kw or a separate PV-only SFI file."""
+    usable_kwh: Annotated[StrictNum, Field(gt=0)]
+    power_kw: Annotated[StrictNum, Field(gt=0)]
+    round_trip_efficiency: Annotated[StrictNum, Field(gt=0, le=1)] = 0.9
+    grid_charge_hours: Annotated[list[StrictInt], Field(min_length=1, max_length=23)]
+    discharge_hours: Annotated[list[StrictInt], Field(min_length=1, max_length=23)]
+    discharge_target_kw: Annotated[StrictNum, Field(ge=0)] = 0
+    max_grid_import_kw: Annotated[StrictNum, Field(ge=0)] | None = None
+    pv_csv: StrictStr | None = None
+
+
+class MeterContract(_StrictModel):
+    minimum_demand_kw: Annotated[StrictNum, Field(ge=0)] = 0
+    contract_demand_kw: Annotated[StrictNum, Field(gt=0)] | None = None
+    excess_rate_multiplier: Annotated[StrictNum, Field(ge=1)] = 1
+    fixed_monthly_fee: Annotated[StrictNum, Field(ge=0)] = 0
+    tax_pct: Annotated[StrictNum, Field(ge=0, le=100)] = 0
+
+
 class MeterSettlement(_StrictModel):
     """Aligned interval-start import powers and optional bills in Results/."""
     meter_csv: StrictStr
@@ -82,7 +103,10 @@ class MeterSettlement(_StrictModel):
     tariff_version: StrictStr
     step_minutes: Literal[5, 10, 15, 30, 60] = 15
     demand_window_minutes: Literal[15, 30, 60] = 15
-    cycle_start_day: Annotated[StrictInt, Field(ge=1, le=28)] = 1
+    window_mode: Literal["block", "rolling"] = "block"
+    cycle_start_day: Annotated[StrictInt, Field(ge=1, le=31)] = 1
+    dispatch: MeterDispatchPlan | None = None
+    contract: MeterContract | None = None
     bills_csv: StrictStr | None = None
 
 

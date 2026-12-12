@@ -2,6 +2,12 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.62.0 — Meter-based storage dispatch and invoice reconciliation
+
+- Generate no-storage, solar-charge and grid-enabled scenarios from the same load and PV series. Read interval AC power or align a native PV-only SFI CSV without resampling. Track usable stored energy across billing periods and expose losses and charging sources.
+- Add fixed and rolling demand windows, monthly billing anchors through day 31, contracted minimum demand, excess multipliers, monthly fees and configurable tax. Reconcile invoice lines and period totals. See [meter examples](docs/decision-evidence.md#逐月复算工商业电费).
+- Use the actual contract mode for invoice reconciliation. Annual capacity-versus-demand comparisons remain available for hypothetical scenarios. Customer-specific contract and bill acceptance requires the original data.
+
 ## v0.61.0 — Independent engineering replay and field evidence
 
 - Bind native output definitions and both baseline and revised reports to the project. Check the complete delivery and all generated attachments before returning a ZIP.

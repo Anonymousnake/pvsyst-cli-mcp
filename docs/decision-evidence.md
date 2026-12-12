@@ -71,9 +71,9 @@ timestamp,meter_id,tariff_version,no_storage_kw,solar_charge_kw,grid_enabled_kw
 2024-02-15T00:15:00,M1,T1,200,200,300
 ```
 
-如有售电，另加 `no_storage_export_kw`、`solar_charge_export_kw`、`grid_enabled_export_kw` 三列，同时给出适用的上网价格。未提供这三列时 `export_included=false`，结果只覆盖购电与基本电费。用当地标准时间的区间起点，不附时区。允许 5、10、15、30、60 分钟电表数据。需量按从午夜起连续、不重叠的 15、30 或 60 分钟窗口计算，电表步长必须整除窗口。不能用逐时输入估算 15 分钟尖峰。
+如有售电，另加 `no_storage_export_kw`、`solar_charge_export_kw`、`grid_enabled_export_kw` 三列，同时给出适用的上网价格。未提供这三列时 `export_included=false`，结果只覆盖购电与基本电费。用当地标准时间的区间起点，不附时区。允许 5、10、15、30、60 分钟电表数据。需量默认按从午夜起连续、不重叠的 15、30 或 60 分钟窗口计算，电表步长必须整除窗口。不能用逐时输入估算 15 分钟尖峰。
 
-可选账单每个周期一行，`scenario` 为实际执行的方案。左闭右开，起始日支持 1 至 28 日。以同一模型口径填写净额 `total_charge`，把未建模的税费、补贴和违约金分开处理。以下示例假设该月余下各段功率均为 200 kW。
+可选账单每个周期一行，`scenario` 为实际执行的方案。左闭右开，起始日支持 1 至 31 日，短月用当月最后一天，下一月恢复约定日期。以同一模型口径填写净额 `total_charge`，把未建模的税费、补贴和违约金分开处理。以下示例假设该月余下各段功率均为 200 kW。
 
 ```csv
 start,end_exclusive,meter_id,tariff_version,scenario,import_kwh,peak_kw,total_charge
@@ -83,7 +83,57 @@ start,end_exclusive,meter_id,tariff_version,scenario,import_kwh,peak_kw,total_ch
 - 逐月查看 `monthly[].scenarios` 中的购电量、购电峰值、电量费、基本电费、上网收入和净额。`solar_charge_savings` 等于无储能减仅光充，`grid_incremental_savings` 等于仅光充减允许网充。负值表示增支。二者相加等于 `total_savings`。
 - `capacity` 按固定合同容量计费。`compare` 要求 12 个连续完整周期，分别为每种情景选出全年费用较低的方式，仅作对照。核对实际账单时应按实际合同指定计费方式。基本电费的适用月份以周期起始月为准。分时电量费按每一段的实际日期计算。
 - `bill_check` 为 `not_provided`、`matched` 或 `needs_review`。`bill.calculated_minus_bill` 按计算值减账单值，电量及峰值保留三位小数，费用分项四舍五入至分。对齐失败、重复、缺段、计量点或费率版本不一致时拒绝结算。输入摘要在 `input_sha256`。
-- 本次使用合成数据核对了结算逻辑。真实电表、客户账单及适用合同尚待按项目核验。本功能没有计算滚动需量、合同超限罚金或带夏令时切换的账单。
+- 本次使用合成数据核对了结算逻辑。真实电表、客户账单及适用合同尚待按项目核验。使用当地标准时间，未处理夏令时跳时、功率因数奖惩、阶梯电量和地方性附加费。
+
+### 从同一计量点自动生成三个方案
+
+0.62.0 起，可在 `meter_settlement` 内添加 `dispatch`。同一负荷与光伏序列分别计算无储能、仅光充、允许网充三个方案，输出 `scope=generated_ac_dispatch`。省略 `dispatch` 时仍接收三组外部模拟或计量数据。两种输入不可混用。
+
+```json
+{
+  "meter_settlement": {
+    "meter_csv": "load.csv", "meter_id": "DEMO01", "tariff_version": "example-2024",
+    "step_minutes": 15, "demand_window_minutes": 15, "cycle_start_day": 31,
+    "window_mode": "block",
+    "dispatch": {
+      "usable_kwh": 8, "power_kw": 8, "round_trip_efficiency": 0.9,
+      "grid_charge_hours": [0], "discharge_hours": [7, 19],
+      "max_grid_import_kw": 6, "discharge_target_kw": 0
+    },
+    "contract": {
+      "minimum_demand_kw": 7, "contract_demand_kw": 7.5,
+      "excess_rate_multiplier": 2, "fixed_monthly_fee": 10, "tax_pct": 10
+    }
+  },
+  "tariff": {
+    "mode": "tou", "import_tariff": 1, "feed_in_tariff": 0.25,
+    "tou_schedule": [{"name": "offpeak", "hours": [0], "import_rate": 0.5}],
+    "demand_charge": {"billing_mode": "demand", "demand_rate_per_kw_month": 10}
+  }
+}
+```
+
+`Results/load.csv` 的表头和前两行如下。使用负荷侧用电功率，避免把已有光储作用后的净购电再次扣除光伏。每个账期需补齐全部区间。
+
+```csv
+timestamp,meter_id,tariff_version,load_kw,pv_kw
+2024-01-31T00:00:00,DEMO01,example-2024,2,0
+2024-01-31T00:15:00,DEMO01,example-2024,2,0
+```
+
+若使用真实 PVsyst 发电结果，去掉 `pv_kw` 列并在 `dispatch` 中指定 `pv_csv`，填写 `Results` 内的纯光伏 SFI CSV 文件名。读取有正负号的 `E_Grid`，负值代表辅机购电。要求时间戳和步长逐段一致，拒绝含 `E_User`、`EFrGrid`、`EBatCh` 或 `EBatDis` 的序列。不得把逐时结果复制四次用于 15 分钟需量测算。
+
+**调度规则**
+
+- 首段可用电量为零，跨账期连续结转。可用容量已扣除安全储备。充放电功率均受交流侧 `power_kw` 约束，单程效率为往返效率的平方根。优先直接供负荷，其余光伏优先入储，剩余上网。
+- 允许网充的方案仅在指定本地小时用电网补能。`max_grid_import_kw` 限制充电引起的新增购电，现场负荷自身超限时不会截断负荷。放电小时仅补偿高于 `discharge_target_kw` 的用电，不将电池能量送回电网。禁止网充与放电小时重叠。该策略按给定时间表计算，未求解全局最优。
+- `solar_to_battery_kwh`、`grid_to_battery_kwh` 与 `battery_to_load_kwh` 均为交流侧电量。期初库存加两种充电量，扣除放电量、损耗后得到期末库存。期末库存不计价，`disclosures` 提示未结清库存。`period_totals` 给出完整期间金额和增量。原生 CSV 仅提供光伏出力，电池调度和电费由项目计算。
+
+**合同和对账**
+
+- `rolling` 以电表步长移动完整的需量窗口，`block` 从账期起点划分固定窗口，均不跨账期。最高值相同时 `peak_start` 取首次出现的窗口起点。
+- 需量计费先取实际峰值与约定保底值的较大者，超出 `contract_demand_kw` 的部分按 `excess_rate_multiplier` 倍计费。容量计费沿用合同容量乘费率。基本费和电量费加固定费后计算 `tax_pct`，再减售电收入。税前费率、月费、保底与倍数均须据合同填写，未指定时无附加税费或保底。
+- 输入账单可增加 `billing_mode`、`import_charge`、`basic_charge`、`export_credit`、`fixed_charge`、`tax`、`export_kwh` 列。每个账期标明实际情景及计费方式。`compare` 只用于选择假设计费方式，不能与账单同时使用。`calculated_minus_bill` 逐项列出差额，总额一致但明细不同也会标为 `needs_review`。
 
 ## 参数与运行证据
 

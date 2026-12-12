@@ -79,6 +79,58 @@ class EconomicsEngineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'consecutive'):
             settle()
 
+    def test_meter_dispatch_contract_and_native_pv_alignment(self):
+        meter = self.root / 'Results' / 'load.csv'
+        pv = self.root / 'Results' / 'solar.csv'
+        bills = self.root / 'Results' / 'bill.csv'
+        bills.write_text('start,end_exclusive,meter_id,tariff_version,scenario,import_kwh,peak_kw,total_charge,basic_charge,tax\n'
+                         '2023-02-01,2023-03-01,A,TOU,no_storage,504,8,572.10,85,57.10\n', encoding='utf8')
+        rows = []
+        with meter.open('w', encoding='utf8') as stream:
+            print('timestamp,meter_id,tariff_version,load_kw', file=stream)
+            for i in range(28 * 96):
+                stamp = datetime(2023, 2, 1) + timedelta(minutes=15 * i)
+                load = {0: 2, 7: 8, 19: 8}.get(stamp.hour, 0)
+                print(f'{stamp.isoformat()},A,TOU,{load}', file=stream)
+                rows.append([stamp.strftime('%d/%m/%y %H:%M'), 2 if stamp.hour == 12 else 0])
+        _write_sfi_csv(pv, [('E_Grid', 'kWh')], rows)
+        spec = dict(meter_csv=meter.name, meter_id='A', tariff_version='TOU', bills_csv=bills.name,
+                    dispatch=dict(usable_kwh=8, power_kw=8, round_trip_efficiency=1, grid_charge_hours=[0],
+                                  discharge_hours=[7, 19], max_grid_import_kw=6, pv_csv=pv.name),
+                    contract=dict(minimum_demand_kw=7, contract_demand_kw=7.5, excess_rate_multiplier=2,
+                                  fixed_monthly_fee=10, tax_pct=10))
+        tariff = dict(mode='tou', import_tariff=1, feed_in_tariff=.25,
+                      tou_schedule=[dict(name='valley', hours=[0], import_rate=.5)],
+                      demand_charge=dict(billing_mode='demand', demand_rate_per_kw_month=10))
+        def settle():
+            return evaluate_economics(workspace=self.root, tariff=tariff, meter_settlement=spec)
+        result = settle()
+        self.assertEqual(result['bill_check'], 'matched')
+        # 4 kWh of valley energy runs out after two 8 kW intervals. The next two still set an 8 kW peak.
+        self.assertEqual(result['period_totals']['total_charges'],
+                         {'no_storage': 572.1, 'solar_charge': 381.7, 'grid_enabled': 320.1})
+        scenarios = result['monthly'][0]['scenarios']
+        self.assertEqual(scenarios['solar_charge']['grid_to_battery_kwh'], 0)
+        self.assertEqual(scenarios['grid_enabled']['grid_to_battery_kwh'], 112)
+        self.assertEqual(scenarios['grid_enabled']['battery_to_load_kwh'], 336)
+        self.assertEqual(scenarios['grid_enabled']['closing_usable_kwh'], 0)
+        self.assertEqual(scenarios['grid_enabled']['peak_kw'], 8)
+        self.assertEqual(scenarios['grid_enabled']['peak_start'], '2023-02-01T07:30')
+        # Same daily consumption, but the second 4 kWh is spread across the following hour.
+        data = meter.read_text('utf8')
+        for minute in ('00', '15', '30', '45'):
+            data = data.replace(f'T08:{minute}:00,A,TOU,0', f'T08:{minute}:00,A,TOU,4')
+            if minute in ('30', '45'):
+                data = data.replace(f'T07:{minute}:00,A,TOU,8', f'T07:{minute}:00,A,TOU,0')
+        meter.write_text(data, encoding='utf8')
+        shifted = settle()
+        self.assertEqual(shifted['bill_check'], 'matched')
+        self.assertEqual(shifted['monthly'][0]['scenarios']['grid_enabled']['peak_kw'], 6)
+        self.assertEqual(shifted['period_totals']['total_charges']['grid_enabled'], 303.6)
+        _write_sfi_csv(pv, [('E_Grid', 'kWh')], rows[1:])
+        with self.assertRaisesRegex(ValueError, 'timestamps'):
+            settle()
+
     def test_export_with_incompatible_units_does_not_settle_as_zero(self):
         path = _write_sfi_csv(self.root / "Results" / "export.csv", [("E_Grid", "%")], [["01/01/24 00:00", 10]])
         with self.assertRaisesRegex(ValueError, "E_Grid.*%"):

@@ -274,7 +274,8 @@ def pvsyst_evaluate_economics(
     compute LCOE, NPV, pre/post-tax project IRR, levered Equity IRR and DSCR (via optional VAT,
     CIT, loan financing, and staged OPEX tiers), payback, sensitivity sweeps, optional Rust-accelerated
     Monte-Carlo & Tornado risk distributions, and scenario rankings. Use meter_settlement with
-    a tariff alone for monthly no-storage, solar-only charge and grid-enabled bill comparisons."""
+    a tariff alone for monthly no-storage, solar-only charge and grid-enabled bill comparisons.
+    Add meter_settlement.dispatch to generate all three from load_kw and aligned PV power."""
     from pvsyst_auto.engineering.economics import evaluate_economics
 
     return evaluate_economics(
