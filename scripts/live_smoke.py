@@ -189,6 +189,11 @@ def run_smoke(*, cli_path: Path, dataro_path: Path, dry_run_only: bool = False) 
                 )
             else:
                 verified = res.get("native_consumption_verified") is True
+            if name == "run_engineering_task.repower" and not dry_run_only:
+                metrics = res.get("metrics") or {}
+                verified = verified and (metrics.get("ac_cable_loss_kwh", 0) > 0
+                                         and metrics.get("mv_transformer_loss_kwh", 0) > 0
+                                         and metrics.get("inverter_minus_grid_kwh", 0) > 0)
             passed = (status in ok_statuses) and verified and not has_fatal_warn
             cases.append(
                 {
@@ -375,6 +380,7 @@ def run_smoke(*, cli_path: Path, dataro_path: Path, dry_run_only: bool = False) 
             changes={
                 "components": {"pan_name": "Smoke_580W_Bifi.PAN", "ond_name": "Smoke_100kW.OND"},
                 "auto_resize": {"target_dc_kw": 120.0},
+                "ac_cabling": {"length_m": 60.0, "metal": "Copper", "section": "ISO60228_50"},
                 "transformers": {"mv": {"count": 1, "output_voltage_kv": 20.0, "iron_loss_frac": 0.001, "copper_loss_frac": 0.01}},
             },
             compare_with_baseline=not dry_run_only,

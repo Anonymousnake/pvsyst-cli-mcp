@@ -65,6 +65,7 @@ def _canonical_ground_limits(spec: dict[str, Any], *, pitch_m: float | None, gcr
         "pitch_m": pitch_m,
         "gcr": gcr,
         "ground_layout": keep_layout,
+        "monthly_albedo": spec.get("monthly_albedo"),
         "bifacial": spec.get("bifacial"),
         "transformers": spec.get("transformers"),
         "losses": spec.get("losses"),

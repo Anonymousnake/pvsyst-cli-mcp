@@ -798,6 +798,8 @@ def execute_repower_revision(
             save("simulation")
             _check_assets(store, record)
             variables = list(VAR_GROUPS["all_common"])
+            if "ac_cabling" in changes:
+                variables.extend(["viEAcOhmL", "viEMVOhmL", "viEHVOhmL", "viEMVTrfL", "viEHVTrfL"])
             if "transformers" in changes:
                 saved_trf = store.inspect_parameters(new_project, new_variant)["transformers"]
                 record["transformer_readback"] = {"source": parameters["transformers"], "saved": saved_trf}
@@ -807,6 +809,7 @@ def execute_repower_revision(
             if any(o["values"].get("FieldType") not in ("FixedPlane", None) for o in parameters["orientations"]) or plan["scene"]["shading_active"]:
                 if "viGlobShd" not in variables:
                     variables.append("viGlobShd")
+            variables = list(dict.fromkeys(variables))
             build_sfi(paths["sfi"], variables)
             record["output_definition"] = {"name": paths["sfi"].name, "sha256": fingerprint(paths["sfi"]),
                                            "generic_reference": is_generic_ref, "variables": variables}
@@ -828,6 +831,8 @@ def execute_repower_revision(
                 mismatch_message="Native output identifies a different project/variant/site/weather",
             )
             record["metrics"] = annual_summary(paths["csv"], expected_sim_year, plan["revised_nominal_dc_kw"])
+            if "ac_cabling" in changes and not record["metrics"].get("ac_cable_loss_kwh"):
+                record["metrics"]["diagnostic_flags"].append("AC cable loss is missing or zero. Review EACOhmL and the equipment data")
             if is_generic_ref and expected_sim_year != year:
                 record["metrics"]["requested_year"] = year
                 record["simulated_year"] = expected_sim_year

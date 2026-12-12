@@ -429,7 +429,7 @@ def annual_summary(path, year, nominal_dc_power_kw):
     before = fingerprint(path)
     units = result_units(path, strict=True)
     power_info = {name: POWER_UNIT_KIND.get(units.get(name)) for name in ("E_Grid", "EArray", "IL_Pmax")}
-    for name in ("EOutInv", "EMVTrfL", "EHVTrfL"):
+    for name in ("EOutInv", "EMVTrfL", "EHVTrfL", "EACOhmL", "EMVOhmL", "EHVOhmL"):
         if name in units:
             power_info[name] = POWER_UNIT_KIND.get(units[name])
     irrad_info = IRRAD_UNIT_KIND.get(units.get("GlobInc"))
@@ -523,7 +523,9 @@ def annual_summary(path, year, nominal_dc_power_kw):
             "diagnostic_flags": diagnostics,
             "step_minutes": step_minutes, "complete_year": True, "sha256": before,
             **{key: totals[col] for col, key in (("EOutInv", "inverter_energy_kwh"), ("EMVTrfL", "mv_transformer_loss_kwh"),
-                                                ("EHVTrfL", "hv_transformer_loss_kwh")) if col in totals},
+                                                ("EHVTrfL", "hv_transformer_loss_kwh"), ("EACOhmL", "ac_cable_loss_kwh"),
+                                                ("EMVOhmL", "mv_cable_loss_kwh"), ("EHVOhmL", "hv_cable_loss_kwh")) if col in totals},
+            **({"inverter_minus_grid_kwh": totals["EOutInv"] - totals["E_Grid"]} if "EOutInv" in totals else {}),
             "grid_energy_kwh": totals["E_Grid"], "array_energy_kwh": totals["EArray"],
             "clipping_loss_kwh": totals["IL_Pmax"], "incident_irradiation_kwh_m2": irradiation,
             "nominal_dc_power_kw": nominal_dc_power_kw, "pr_ratio": ratio, "pr_percent": ratio * 100,

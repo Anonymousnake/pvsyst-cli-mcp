@@ -659,4 +659,14 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
                 for o in planned["orientations"]
             ]
 
-    return req, planned["summary"]
+    summary = planned["summary"]
+    omissions = []
+    if aligned := summary.get("modules_removed_for_string_alignment"):
+        omissions.append({"positions": aligned, "reason": "whole_string_table_alignment"})
+    if trimmed := summary.get("strings_trimmed_for_mppt_alignment"):
+        omissions.append({"positions": trimmed * summary["modules_per_string"], "reason": "inverter_mppt_alignment"})
+    summary["slot_omissions"] = {
+        "events": omissions, "counts_are_additive": False,
+        "coverage": "planner_reported_trims_only; total_available_positions_not_enumerated",
+    }
+    return req, summary

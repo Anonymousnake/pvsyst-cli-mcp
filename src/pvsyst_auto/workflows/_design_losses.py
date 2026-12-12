@@ -395,7 +395,27 @@ def build_loss_baseline_disclosure(
         dc_out.update(dc_wiring_readback)
         dc_out["requested_mode"] = "resistance"
 
+    from pvsyst_auto.energy.system import ac_cabling_state
+    from pvsyst_auto.project.circuit_core import transformer_state
+    thermal = [float(b.one("UFactor")[1]) for b in parsed_objs if b.object_type == "pvMainArray" and "UFactor" in b.fields]
+    sub_losses = []
+    for index, sub in enumerate(subs, 1):
+        entries = {k: float(sub.one(k)[1]) for k in ("PMismMPP", "LIDLoss", "PQualityModU", "PQualityModI",
+                   "PQualityModP", "RSCablagePC", "RSCablageCh") if k in sub.fields}
+        iams = [b.one("IAMMode")[1] for b in parsed_objs if b.object_type == "pvIAM" and "IAMMode" in b.fields
+                and sub.line < b.line < sub.end_line]
+        sub_losses.append({"subarray": index, "fields": entries, "iam_mode": iams[0] if len(iams) == 1 else None,
+                           "source": {k: "explicit" if ("ModuleQualityLoss" if k.startswith("PQuality") else k) in exp
+                                      else dc_src if k.startswith("RSCablage") else origin for k in entries},
+                           "iam_source": origin if iams else "unknown"})
     disclosure: dict[str, Any] = {
+        "basis": "native_variant_fields", "effect_verified": False,
+        "thermal": {"scope": "main_array", "u_factor_w_m2_k": thermal[0] if len(thermal) == 1 else None,
+                    "source": "explicit" if "UFactor" in exp else origin if thermal else "unknown"},
+        "subarrays": sub_losses, "field_units": {"PMismMPP":"%", "PQualityModU":"%", "PQualityModI":"%",
+            "PQualityModP":"%", "LIDLoss":"%", "RSCablagePC":"%", "RSCablageCh":"mOhm"},
+        "ac_cabling": {"source": origin, "scope":"inverter_output", **ac_cabling_state(lines)},
+        "transformers": {"source": origin, "scope":"grid_connection", **transformer_state(lines)},
         "soiling": soil_out,
         "unavailability": unav_out,
         "ageing": age_out,

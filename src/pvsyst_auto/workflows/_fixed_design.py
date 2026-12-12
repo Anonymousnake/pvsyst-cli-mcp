@@ -11,7 +11,7 @@ from pvsyst_auto.modeling.electrical import build_physical_inverters
 from pvsyst_auto.project.paths import workspace_file, project_path
 from pvsyst_auto.project.synthesize import synthesize_project_and_variant
 from pvsyst_auto.project.temperatures import design_limits
-from pvsyst_auto.pvobject import objects, replace_value
+from pvsyst_auto.pvobject import objects
 from pvsyst_auto.results import fingerprint
 from pvsyst_auto.validation import is_finite_number
 
@@ -25,8 +25,8 @@ def normalize_fixed(spec: dict) -> dict:
     rows = spec.get('subarrays')
     if spec.get('monthly_albedo') is not None:
         months = spec['monthly_albedo']
-        if not fixed or not rows:
-            raise ValueError('monthly_albedo requires explicit fixed subarrays')
+        if fixed and not rows:
+            raise ValueError('Fixed-plane monthly_albedo requires explicit subarrays')
         if not isinstance(months, list) or len(months) != 12 or any(
                 not is_finite_number(v) or not 0 <= v <= 1 or round(v, 3) != v for v in months):
             raise ValueError('monthly_albedo requires 12 ratios in [0, 1] with at most 3 decimals')
@@ -154,12 +154,6 @@ def synthesize_fixed(store, spec, *, pan_name, ond_name, site_name, met_name, pl
         subarrays=rows, u_factor=losses.get('UFactor', 29), ageing=losses.get('ageing'),
         p50_p90=spec.get('p50_p90'), horizon=horizon, limits=limits,
         allow_missing_site=allow_missing_site, allow_missing_met=allow_missing_met)
-    if months := spec.get('monthly_albedo'):
-        root = next(b for b in objects(data['prj_text'].lstrip('\ufeff')) if not b.path and b.object_type == 'pvProject')
-        lines = data['prj_text'].splitlines(keepends=True)
-        index, _ = root.one('Albedo')
-        lines[index] = replace_value(lines[index], ''.join(f'{v:.3f},' for v in months))
-        data['prj_text'] = ''.join(lines)
     data['utility_summary'] = {'field_type': 'FixedPlane', 'bifacial_enabled': False, 'include_3d_scene': False,
         'physical_inverters': plan['physical_inverters'], 'subarray_allocations': plan['subarray_allocations'],
         'monthly_albedo': spec.get('monthly_albedo', [0.2]*12), 'module_count': plan['module_count'],
@@ -241,10 +235,6 @@ def check_fixed_readback(store, project, variant, *, tilt, azimuth, pan, ond, ro
             raise ValueError('Ambiguous thermal factor in saved design')
         check('UFactor', targets[0].one('UFactor')[1], losses['UFactor'], 0.00050001)
     if albedo is not None:
-        prj = store._read(store._path(project)).decode('utf-8-sig')
-        root = next(b for b in objects(prj) if not b.path and b.object_type == 'pvProject')
-        saved = [float(v) for v in root.one('Albedo')[1].rstrip(',').split(',')]
-        if saved != albedo:
-            raise ValueError('Monthly project albedo did not survive serialization')
-        checked['monthly_albedo'] = saved
+        from pvsyst_auto.workflows._spatial_evidence import read_project_albedo
+        checked['monthly_albedo'] = read_project_albedo(store, project, albedo)
     evidence['saved_readback'] = {'verified': True, 'fields': checked, 'effect_verified': False}

@@ -333,6 +333,9 @@ def preflight_utility_synthesis(
                     f"shade_aware_mppt=true could not rewrite .VC0 subarrays ({fb_reason}); "
                     f"simulation uses applied_mode={applied} (not native pvModuleLayout)."
                 )
+        if spec.get("monthly_albedo") is not None:
+            from pvsyst_auto.workflows._spatial_evidence import apply_project_albedo
+            apply_project_albedo(synth_preview, spec["monthly_albedo"])
         if kwargs["limits"] is not None:
             synth_preview["design_temperatures_c"] = verify_limits(synth_preview["prj_text"], kwargs["limits"])
         elif capacity_plan.get("status") == "ready" or not dry_run:
@@ -403,6 +406,8 @@ def preflight_utility_synthesis(
             vc0_text=synth_preview["vc0_text"], explicit_losses=spec.get("losses"), origin="synthesized",
             dc_wiring_readback=dc_readback,
         )
+        if trf_spec:
+            synth_preview["loss_baseline_disclosure"]["transformers"].update(source="explicit", requested=trf_spec)
         from pvsyst_auto.pvobject import objects as parse_objects
         parse_objects(synth_preview["vc0_text"].lstrip("\ufeff"))
         return synth_preview, issues, warnings
@@ -599,6 +604,10 @@ def run_utility_design(
             check_fixed_readback(store, new_project, variant, tilt=spec["tilt"], azimuth=spec["azimuth"],
                 pan=pan_name, ond=ond_name, rows=capacity_plan["subarray_allocations"], losses=spec.get("losses") or {},
                 evidence=design_evidence, albedo=spec.get("monthly_albedo"))
+        elif scope != "fixed_unshaded_grid" and design_evidence is not None:
+            from pvsyst_auto.workflows._spatial_evidence import ground_readback
+            design_evidence["saved_readback"] = ground_readback(store, new_project, variant, spec, capacity_plan,
+                result["utility_summary"], pan_name, ond_name)
         if validated["valid"] is not True:
             raise ValueError("Synthesized utility variant failed structural validation: "
                              + "; ".join(validated["issues"] + validated["unchecked_checks"]))
@@ -624,12 +633,14 @@ def run_utility_design(
             has_shading_model = scope != "fixed_unshaded_grid"
             if has_shading_model:
                 variables.append("viGlobShd")
+            if scope == "ground_tracker":
+                variables.extend(["viPhiAng", "viPlTilt"])
             if partition_enabled:
                 variables.append("viShdElec")
             if bifacial_enabled:
                 variables.extend(BIFACIAL_EXTRA_VARS)
             if trf_spec:
-                variables.extend(["viEMVOhmL", "viEMVTrfL", "viEHVOhmL", "viEHVTrfL"])
+                variables.extend(["viEAcOhmL", "viEMVOhmL", "viEMVTrfL", "viEHVOhmL", "viEHVTrfL"])
             if weather_report is not None:
                 variables.extend(["viDiffHor", "viT_Amb"])
             build_sfi(paths["sfi"], variables)
@@ -637,6 +648,7 @@ def run_utility_design(
                 assets, synthetic_weather=synthetic_weather, weather_report=weather_report,
             )
             omit_dates = synthetic_weather or (result.get("meteo_calendar") or {}).get("coverage") == "generic_reference"
+            result["annual_attempts"] = 1
             run = cli.run_simulation(
                 new_project, variant,
                 sfi=paths["sfi"],
@@ -686,6 +698,17 @@ def run_utility_design(
                 if partition_enabled:
                     result["electrical_shading_metrics"] = _extract_electrical_shading_metrics(paths["csv"], units)
                 result["utility_output"] = {"hourly_rows": rows, "numeric_columns": headers[1:], "units": units}
+                if design_evidence is not None:
+                    expected = ["GlobShd"] if has_shading_model else []
+                    if scope == "ground_tracker":
+                        expected.extend(["PhiAng", "PlTilt", "PlAzimt"])
+                    if bifacial_enabled:
+                        expected.append("GlobBak")
+                    if partition_enabled:
+                        expected.append("ShdElec")
+                    design_evidence["spatial_observations"] = {
+                        "available": {k: units[k] for k in expected if k in units},
+                        "unobserved": [k for k in expected if k not in units], "hourly_rows": rows}
 
             diag_needs_review = verify_and_read_simulation_results(
                 result,
@@ -703,6 +726,18 @@ def run_utility_design(
                 weather_report=weather_report,
                 validate_output=_validate_utility,
             )
+            if trf_spec and design_evidence is not None:
+                from pvsyst_auto.engineering.ac_balance import reconcile_ac
+                terms = []
+                for level in ("mv", "hv"):
+                    if trf_spec.get(level):
+                        terms.append(f"E{level.upper()}TrfL")
+                        if (trf_spec[level].get("cable") or {}).get("length_m", 0) > 0:
+                            terms.append(f"E{level.upper()}OhmL")
+                balance = design_evidence["ac_balance"] = reconcile_ac(paths["csv"], terms)
+                if balance["status"] != "within_print_precision" or balance.get("all_zero_loss_columns"):
+                    result["warnings"].append("Check the AC loss terms, hourly precision and any unobserved or inactive losses")
+                    diag_needs_review = True
             rebound_ok = (
                 rebind_synthetic_meteo(store, new_project, sit_name, paths["csv"], result, bootstrap_met=effective_met)
                 if synthetic_weather else True

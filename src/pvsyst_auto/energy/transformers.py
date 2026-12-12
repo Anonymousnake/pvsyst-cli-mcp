@@ -6,6 +6,7 @@ import math
 import re
 from typing import Any
 
+from pvsyst_auto.energy.cable_sections import ISO60228_SECTIONS
 from pvsyst_auto.pvobject import objects, replace_value
 from pvsyst_auto.native.headless import strip_result_cache
 from pvsyst_auto.native.profile import GRID_LIMIT_ENABLED_BIT, INDEPENDENT_MPPT_BIT
@@ -20,7 +21,6 @@ NATIVE_MAX_IRON_LOSS_FRAC, NATIVE_MAX_COPPER_LOSS_FRAC = 0.01, 0.05
 NATIVE_MIN_DATASHEET_VALUE = 1e-9
 _GRID_LIMIT_ENABLED_BIT, _INDEPENDENT_MPPT_BIT, _BOUND_EPS = GRID_LIMIT_ENABLED_BIT, INDEPENDENT_MPPT_BIT, 1e-9
 METALS = ("Copper", "Aluminium")
-ISO60228_SECTIONS: dict[int, int] = dict(zip((10, 16, 25, 35, 50, 70, 95, 120, 150, 185, 240, 300, 400, 500, 630, 800, 1000, 1200), range(5, 23)))
 _MAIN_TRF_KEYS = {
     "VOutTransfo", "MVWireNoSect", "MVWireLength", "MVWireMetal",
     "VOutHVTransfo", "HVWireNoSect", "HVWireLength", "HVWireMetal",

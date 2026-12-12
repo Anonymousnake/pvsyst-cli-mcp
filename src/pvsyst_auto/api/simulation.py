@@ -293,6 +293,8 @@ def pvsyst_simulate_design(
         for key in ("min_ambient_c", "min_operating_c", "max_operating_c"):
             if key not in spec.auto_sizing.model_fields_set:
                 spec_dict["auto_sizing"].pop(key, None)
+    if apply_cabling_feedback and spec.sensitivity is not None:
+        raise ValueError("Sensitivity requires a single baseline. Run cabling feedback separately")
     if apply_cabling_feedback and isinstance(spec_dict.get("losses"), dict) and any(spec_dict["losses"].get(key) is not None for key in ("dc_wiring_loss_pct", "dc_wiring")):
         raise ValueError(
             "Cannot combine losses.dc_wiring_loss_pct or losses.dc_wiring with apply_cabling_feedback=true; "

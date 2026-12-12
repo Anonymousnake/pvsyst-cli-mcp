@@ -851,7 +851,7 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
     result["preview"][phase_name] = simulation
     result["artifacts"]["project_preparation" if prepare_only else "simulate"] = dict(simulation.get("artifacts") or {})
     result["metrics"] = simulation.get("metrics")
-    for k in ("design_temperatures_c", "project_temperatures_c", "weather_comparison",
+    for k in ("design_temperatures_c", "project_temperatures_c", "weather_comparison", "weather_provenance",
               "report_status", "simulation_status", "preserved_csv",
               "diagnostics", "bifacial_metrics", "electrical_shading_metrics", "utility_summary", "shading_outcome", "p50_p90",
               "generated_meteo", "generated_meteo_sha256", "synthetic_rebind_verified", "loss_baseline_disclosure"):
@@ -878,7 +878,14 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
 def simulate_design(cli, store, *, spec: dict, dry_run=True, allow_window_creation=None, verbose=False, preview_scene_out=None, input_report=None) -> DesignFlowResult:
     """Run the unified single-project design flow for one workspace."""
     with store.lock:
-        return compact_design_response(_design_flow(cli, store, spec, dry_run, allow_window_creation=allow_window_creation, verbose=verbose, preview_scene_out=preview_scene_out, input_report=input_report), verbose=verbose)
+        if isinstance(spec, dict) and spec.get("sensitivity") is not None:
+            from pvsyst_auto.workflows._sensitivity import run_sensitivity
+            result = run_sensitivity(_design_flow, cli, store, spec, dry_run, allow_window_creation=allow_window_creation,
+                                     verbose=verbose, preview_scene_out=preview_scene_out, input_report=input_report)
+        else:
+            result = _design_flow(cli, store, spec, dry_run, allow_window_creation=allow_window_creation, verbose=verbose,
+                                  preview_scene_out=preview_scene_out, input_report=input_report)
+        return compact_design_response(result, verbose=verbose)
 def prepare_design_project(cli, store, *, spec: dict, dry_run=True, source_context=None, allow_window_creation=None, verbose=False) -> DesignFlowResult:
     """Prepare without an annual run; optional already-bound source provenance stays metadata."""
     with store.lock:

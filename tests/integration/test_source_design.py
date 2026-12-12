@@ -32,6 +32,21 @@ class SourceDesignContracts(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(err or payload['status']=='blocked')
             self.assertEqual(initial,set(root.rglob('*')))
 
+    async def test_invalid_experiment_cannot_start_a_project(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cli = root / 'PVsystCLI.exe'
+            cli.touch()
+            async with mcp_session(root, cli) as session:
+                initial = set(root.rglob('*'))
+                for budget, value in ((True, 3), (5, 3), (2, False), (2, -1)):
+                    trial = {'parameter':'soiling_pct', 'value':value, 'basis':'Measured range'}
+                    err, result = decode_reply(await session.call_tool('pvsyst_simulate_design', {
+                        'spec':{'sensitivity':{'budget':budget, 'trials':[trial]}}, 'dry_run':False}))
+                    self.assertTrue(err, result)
+                    self.assertIn('sensitivity', str(result))
+                self.assertEqual(set(root.rglob('*')), initial)
+
     async def test_ambiguous_wiring_never_silently_selects_hardware(self):
         from tests.unit.core.test_bifacial_utility import UTILITY_OND, UTILITY_PAN
         with tempfile.TemporaryDirectory() as td:

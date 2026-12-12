@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -32,6 +33,7 @@ from pvsyst_auto.project.synthesize import synthesize_house_source
 from pvsyst_auto.weather.preparation import inspect_met_calendar
 from pvsyst_auto.workflows.design import _native_preflight
 from pvsyst_auto.workflows.house_auto import hydrate_house_auto_layout
+from pvsyst_auto.workflows.house_evidence import prepare_soiling, read_roof_variant, roof_plan_evidence
 
 PHASES = ("initialized", "project_created", "scene_created", "prepared", "native_saved", "simulated", "completed")
 
@@ -100,26 +102,41 @@ def _annual(csv_path, pdf_path, request, plan, variant, *, require_pdf=True, gen
     units = result_units(csv_path, strict=True)
     if not units.get("GlobShd"):
         raise ValueError("Native house output lacks the requested GlobShd column/unit")
+    columns = {"GlobShd": (units["GlobShd"], "irradiation_kwh_m2", 0.001)}
+    if request.get("shading_mode") == "module_layout":
+        columns["ShdElec"] = ("kW", "loss_kwh", 1.0)
+    soiling = request.get("soiling")
+    if soiling is not None and (any(soiling) if isinstance(soiling, list) else soiling > 0):
+        columns["SlgLoss"] = (units.get("SlgLoss"), "loss_kwh_m2", 0.001)
+    totals = dict.fromkeys(columns, 0.0)
+    for column, (unit, _, _) in columns.items():
+        permitted = ("kW",) if column == "ShdElec" else ("W/m²", "W/m2")
+        if units.get(column) not in permitted:
+            raise ValueError(f"Native house output lacks {column} with units {permitted}")
     rows = 0
     for headers, row in iter_result_csv(csv_path, strict=True):
         if any(not isinstance(value, (int, float)) or not math.isfinite(value) for value in row[1:]):
             raise ValueError("Native house output contains missing/nonfinite numeric data")
+        if rows == 0:
+            indices = {column: headers.index(column) for column in columns}
+        for column, index in indices.items():
+            totals[column] += row[index]
         rows += 1
     if require_pdf:
         verify_pdf_header(pdf_path, message="Native house report is not a PDF")
     electrical = {}
     if request.get("shading_mode") == "module_layout":
-        if units.get("ShdElec") != "kW":
-            raise ValueError("Detailed native house output lacks the requested ShdElec column/unit")
         electrical = {"electrical_shading_output": {"column": "ShdElec", "unit": units["ShdElec"]}}
     diagnostics = compact_diagnostics_summary(diagnose_simulation_csv(csv_path))
     return {"metrics": metrics, "diagnostics": diagnostics, "native_context": context,
             "numeric_columns": len(headers) - 1, **electrical,
             **({"simulated_year": summary_year} if generic_reference and summary_year != request["year"] else {}),
-            "hourly_rows": rows, "shading_output": {"column": "GlobShd", "unit": units["GlobShd"]}}
+            "hourly_rows": rows, "shading_output": {"column": "GlobShd", "unit": units["GlobShd"]},
+            "native_roof_hourly_outputs": {column: {"unit": unit, metric: round(totals[column] * scale, 6)}
+                for column, (unit, metric, scale) in columns.items()}}
 
 
-def _prepare(store, components, request, *, resume=False):
+def _prepare(store, components, request, *, resume=False, auto_layout_summary=None):
     has_source_project = request.get("source_project") is not None
     has_source_variant = request.get("source_variant") is not None
     if has_source_project != has_source_variant:
@@ -368,6 +385,15 @@ def _prepare(store, components, request, *, resume=False):
         "component_references": {"PAN": pan_reference, "OND": ond_reference},
         "nominal_dc_kw": nominal,
     })
+    evidence = roof_plan_evidence(unified_scene, tables, snap["modules"], request,
+                                  effective_binding, projections, auto_layout_summary)
+    working_vc0 = None
+    if request.get("soiling") is not None:
+        working_vc0, soiling = prepare_soiling(store, lines, request["soiling"])
+        evidence["soiling"] = soiling
+        design_digest = hashlib.sha256(json.dumps([design_digest, soiling["after"]], sort_keys=True).encode()).hexdigest()
+        if synth_payload is not None:
+            synth_payload["vc0_text"] = working_vc0
     plan = {"site": source_site, "met": source_met, "scene_name": scene_name,
             "synthesized": zero_template,
             "design_digest": design_digest,
@@ -376,6 +402,7 @@ def _prepare(store, components, request, *, resume=False):
             **({"wiring_summary": wiring_summary} if wiring_summary is not None else {}),
             "scene_summary": scene_info, "projection_reports": projections,
             "_effective_string_layout": effective_binding,
+            "_roof_evidence": evidence, "_working_vc0": working_vc0,
             "house_parts": len(pocket["meshes"]), "pv_tables": len(tables),
             "obstacles": obstacles,
             "obstacle_count": len(obstacles),
@@ -440,10 +467,10 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 if v_diags:
                     raise _PatchBlockedError(v_diags[0].message, diagnostics=[d.to_dict() for d in v_diags])
                 base_raw = {k: v for k, v in request.items() if k != "edit"}
-                base_req, _ = hydrate_house_auto_layout(store, components, copy.deepcopy(base_raw))
+                base_req, base_auto_summary = hydrate_house_auto_layout(store, components, copy.deepcopy(base_raw))
                 if base_req.get("wiring_mode") == "shade_aware_native" and base_raw.get("string_layout") is None:
                     base_req.pop("string_layout", None)
-                _, base_plan = _prepare(store, components, base_req, resume=False)
+                _, base_plan = _prepare(store, components, base_req, auto_layout_summary=base_auto_summary)
                 base_digest = base_plan["design_digest"]
                 if exp_digest != base_digest:
                     stale = ModelingDiagnostic(
@@ -479,7 +506,7 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
             # (absent/None/True). CSV-only runs still recompute shading.
             require_pdf = request.get("report_pdf") is not False
             guard_keys = {"csv", "pdf"} if require_pdf else {"csv"}
-            paths, plan = _prepare(store, components, request, resume=resume)
+            paths, plan = _prepare(store, components, request, resume=resume, auto_layout_summary=auto_layout_summary)
             if before_house_snap is not None:
                 after_house_snap = {
                     "design_digest": plan["design_digest"],
@@ -497,6 +524,8 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 )
             effective_string_layout = plan.pop("_effective_string_layout", None)
             synth_payload = plan.pop("_synthesized_files", None)
+            roof_evidence = plan.pop("_roof_evidence", {})
+            working_vc0 = plan.pop("_working_vc0", None)
             zero_template = synth_payload is not None
             sources = {key: path for key, path in paths.items() if key in ("source_project", "source_variant", "site", "met", "pan", "ond")}
             if resume:
@@ -558,6 +587,7 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                           "plan": plan, "geometry": preview["geometry"]}
                 record["guards"] = {key: fingerprint(path) for key, path in sources.items()}
             record["plan"] = plan
+            record["roof_evidence"] = roof_evidence
             for _meta_key in ("design_digest", "scene_summary", "projection_reports", "wiring_fidelity", "wiring_summary"):
                 if plan.get(_meta_key) is not None:
                     record[_meta_key] = plan[_meta_key]
@@ -651,6 +681,10 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                     shading_mode=plan["shading_mode"],
                     obstacle_gen_count=sum(1 for obs in plan["obstacles"] if obs["kind"] != "tree"),
                     obstacle_tree_count=sum(1 for obs in plan["obstacles"] if obs["kind"] == "tree"))
+                roof_evidence["native_readback"] = read_roof_variant(
+                    store, request["new_project"], record["variant"], roof_evidence,
+                    record.get("native_import") or {}, effective_string_layout, roof_evidence.get("soiling"),
+                    stored_geometry_preverified=True)
             if record["phase"] == "prepared":
                 # This task creates only VC0; another VC may be an unrecorded native SaveAs.
                 candidates = [variant_id(member) for member in cli.list_variants(request["new_project"])
@@ -676,7 +710,8 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                                          {"VC0": synth_payload["vc0_text"]})
                 else:
                     store.create_project(request["new_project"], store._read(paths["source_project"]).decode("utf-8-sig"),
-                                         {"VC0": store._read(paths["source_variant"]).decode("utf-8-sig")})
+                                         {"VC0": (working_vc0 if working_vc0 is not None else
+                                                  store._read(paths["source_variant"]).decode("utf-8-sig"))})
                 stage("project_created", ("working_project", "working_variant"))
             if record["phase"] == "project_created":
                 created = create_house_pv_scene(store, components, project=request["new_project"], variant="VC0",
@@ -691,6 +726,8 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
             if record["phase"] == "scene_created":
                 variables = (list(VAR_GROUPS["shading"]) if plan["shading_mode"] == "module_layout"
                              else list(VAR_GROUPS["all_common"]) + ["viGlobShd"])
+                if request.get("soiling") is not None:
+                    variables += ["viGlobSlg", "viSlgLoss"]
                 build_sfi(paths["sfi"], variables, "House native hourly results")
                 stage("prepared", ("sfi",))
             if record["phase"] == "prepared":
@@ -716,6 +753,9 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 record["variant"] = variant_id(imported["variant"])
                 paths["native_variant"] = store._path(request["new_project"], record["variant"])
                 record["artifacts"]["native_variant"] = str(paths["native_variant"])
+                roof_evidence["native_readback"] = read_roof_variant(
+                    store, request["new_project"], record["variant"], roof_evidence, imported,
+                    effective_string_layout, roof_evidence.get("soiling"))
                 stage("native_saved", ("native_variant",))
             ran_simulation = False
             if record["phase"] == "native_saved":
@@ -753,13 +793,13 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 ran_simulation = True
                 stage("simulated")
             if position() >= PHASES.index("simulated"):
+                unchanged()
                 attempt = record["runs"][-1]
                 number = len(record["runs"])
                 stem = Path(request["new_project"]).stem + f"_house_run{number:02d}"
                 csv_path = workspace_file(store.workspace, "Results", stem + ".csv", ".csv")
                 pdf_path = workspace_file(store.workspace, "Results", stem + ".pdf", ".pdf")
                 if not ran_simulation:
-                    unchanged()
                     current_guards = {"csv": fingerprint(csv_path)}
                     if require_pdf:
                         current_guards["pdf"] = fingerprint(pdf_path)
@@ -769,10 +809,13 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 is_gen_ref = _is_generic_ref_met(paths.get("met"), request["year"])
                 verified = _annual(csv_path, pdf_path, request, plan, record["variant"], require_pdf=require_pdf,
                                    **({"generic_reference": True} if is_gen_ref else {}))
+                hourly_outputs = verified.pop("native_roof_hourly_outputs")
+                roof_evidence["native_readback"].update(cli_consumed=True, hourly_outputs=hourly_outputs)
                 diag_needs_review = bool((verified.get("diagnostics") or {}).get("needs_review"))
                 record.update(verified, native_consumption_verified=True,
                                status="needs_review" if (attempt["native"]["warnings"] or verified["metrics"]["diagnostic_flags"]
                                    or record.get("input_handoff", {}).get("status") == "needs_review"
+                                   or roof_evidence["geometry_checks"]["obstacle_collision_candidate_count"]
                                    or diag_needs_review) else "completed",
                               phase="completed", stage="completed")
                 record["artifacts"].update(csv=str(csv_path))

@@ -104,6 +104,9 @@ def collect_simulation_weather_assets(
             weather_assets, weather_report, weather_warnings = load_weather_manifest(
                 workspace, weather_manifest_name, year, site_name, met_name)
             assets.update(weather_assets)
+            if station := weather_report.get("station_source"):
+                result["weather_provenance"] = {"station_format": station["format"], "quality_counts": station["quality_counts"],
+                                                "quality_mask_used_to_remove_intervals": False}
             result["warnings"].extend(weather_warnings)
         except (ValueError, OSError, KeyError, TypeError) as exc:
             issue("weather_manifest_name", exc)

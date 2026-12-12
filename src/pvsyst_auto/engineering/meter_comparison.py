@@ -335,6 +335,14 @@ def _metrics(pairs: list[int], simulation: _Series, meter: _Series) -> dict:
 
 def compare_meter(sim_path: Path, meter_path: Path, sim_folder: str, options: MeterComparisonOptions) -> dict:
     """Compare signed interval energy using only complete, aligned samples from both files."""
+    native_scope = getattr(options, "simulation_scope", None)
+    meter_scope = getattr(options, "meter_scope", None)
+    if native_scope != meter_scope:
+        raise ValueError("Physical coverage mismatch. Supply matching simulation_scope and meter_scope including the same ID")
+    if native_scope is not None and native_scope.kind != "project":
+        raise ValueError("Native EArray, EOutInv and E_Grid are project totals. Branch comparison requires a separate verified export. Never divide by string or inverter count")
+    coverage = ({"status": "declared_match", **native_scope.model_dump()} if native_scope is not None else
+                {"status": "unverified", "warning": "No physical coverage was declared for this energy comparison"})
     sim_zone = _time_zone(options.simulation_timezone, "simulation_timezone")
     meter_zone = _time_zone(options.timezone, "timezone")
     sim_step, meter_step, interval = options.simulation_step_minutes, options.step_minutes, options.interval_minutes
@@ -379,6 +387,7 @@ def compare_meter(sim_path: Path, meter_path: Path, sim_folder: str, options: Me
     return {
         "status": "ok" if pairs else "no_complete_pairs",
         "boundary": options.boundary,
+        "physical_coverage": coverage,
         "unit": "kWh",
         "interval_minutes": interval,
         "error_direction": "simulation_minus_meter",

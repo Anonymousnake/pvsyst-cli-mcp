@@ -66,6 +66,7 @@ def resolve_regular_fixed_design(
     auto_sizing: dict[str, Any] | None = None,
     slot_policy: str = "auto",
     layout_geometry: dict[str, Any] | None = None,
+    project_settings: dict[str, Any] | None = None,
 ) -> tuple[SolvedDesign | None, BackendPlan | None, list[ModelingDiagnostic], dict[str, Any] | None]:
     """Resolve a regular fixed-tilt ground_sheds design, aligning 3D grid dims with electrical stringing."""
     from pvsyst_auto.components.store import electrical_inventory
@@ -244,7 +245,7 @@ def resolve_regular_fixed_design(
         ond_name=Path(ond_name).name,
         target_dc_kw=eff_target_dc,
         locked_dimensions=locked_dims,
-        limits=dict(opts),
+        limits={**opts, **(project_settings or {})},
     )
     digest = compute_design_digest(
         intent=intent,

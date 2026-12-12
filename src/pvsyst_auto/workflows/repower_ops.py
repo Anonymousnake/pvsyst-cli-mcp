@@ -11,6 +11,7 @@ from pvsyst_auto.energy.ageing import replace_ageing_enabled, replace_ageing_mod
 from pvsyst_auto.energy.dc import _format_res, _number, _resolve_pan_stc
 from pvsyst_auto.energy.system import AC_FLAG, METALS as AC_METALS, SECTIONS as AC_SECTIONS, _ac_length
 from pvsyst_auto.energy.transformers import apply_transformers_to_variant_lines
+from pvsyst_auto.energy.cable_sections import ac_subarray_edits, section_by_subarray, section_index
 from pvsyst_auto.native.headless import strip_result_cache
 from pvsyst_auto.native.profile import SHADING_ELEC_STRIP_MASK, VC_ROOT_SHADING_ELEC_MASK
 from pvsyst_auto.project.bifacial import pan_is_bifacial, replace_bifacial
@@ -485,10 +486,9 @@ def apply_ac_cabling_multi(lines: list[str], ac_cfg: dict) -> list[str]:
         idx = main.one(anchor_key)[0] + 1
         ind = re.match(r"\s*", cand[idx - 1]).group(0)
         edits.append((idx, idx, [f"{ind}{k}={v}{eol}" for k, v in (("ACWireNoSect", "0"), ("ACWireLength", "0.0"), ("ACWireMetal", summary_metal))]))
-    for sub in subs:
-        if "ACWireLength" in sub.fields:
-            idx = sub.one("ACWireLength")[0]
-            edits.append((idx, idx + 1, [replace_value(cand[idx], f"{length:.1f}")]))
+    sections = section_by_subarray(inv_nodes, subs)
+    for sub, section in zip(subs, sections, strict=True):
+        edits.extend(ac_subarray_edits(cand, sub, length, section))
 
     for node, mat, sec, c_start, c_end in inv_nodes:
         anchor = node.field_lines["NElements"][0] if "NElements" in node.field_lines else node.line
@@ -508,6 +508,10 @@ def apply_ac_cabling_multi(lines: list[str], ac_cfg: dict) -> list[str]:
 
     for start, end, rep in sorted(edits, key=lambda item: item[0], reverse=True):
         cand[start:end] = rep
+    saved = [b for b in objects("".join(cand)) if b.object_type == "pvSubArray"]
+    for sub, section in zip(saved, sections, strict=True):
+        if sub.one("ACWireNoSect")[1] != section_index(section) or _ac_length(sub.one("ACWireLength")[1]) != length:
+            raise ValueError("AC loss settings differ from the declared section or length")
     return cand
 
 

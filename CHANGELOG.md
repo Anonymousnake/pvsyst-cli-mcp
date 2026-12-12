@@ -2,6 +2,13 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.65.0 — Spatial evidence, station weather and bounded sensitivity
+
+- Check saved project albedo, tracker settings, bifacial fields and orientation wiring. Report roof zones, unused positions, missing geometry, per-cell string checks and native shading observations.
+- Accept station CSV dictionaries, explicit time shifts, right-end labels, quality flags and supplied leap-day records. Preserve original and imported data for comparison.
+- Reject incompatible physical meter scopes. Reconcile declared hourly AC losses at printed precision. Repair the low-voltage cable section written to each subarray and export its actual loss.
+- Compare one parameter per trial against the same native baseline, with up to four additional runs on request. See [model evidence and examples](docs/model-evidence.md).
+
 ## v0.64.0 — Source-bound design and constrained electrical sizing
 
 - Resolve labelled plans, model-specific tables and located drawing transcriptions. Expose missing data, conflicting ratings and dependencies before writing a project.

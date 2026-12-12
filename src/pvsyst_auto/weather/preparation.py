@@ -10,11 +10,10 @@ import math
 import re
 import subprocess
 from datetime import datetime, timedelta
-from itertools import zip_longest
 from pathlib import Path
 
 from pvsyst_auto.pvobject import objects
-from pvsyst_auto.native.cli import PVsystError, build_monthly_weather_csv, iter_result_csv, result_units
+from pvsyst_auto.native.cli import PVsystError, build_monthly_weather_csv
 from pvsyst_auto.project.paths import workspace_file, write_json
 from pvsyst_auto.results import fingerprint
 from ._native_validation import COUNTRY_LABELS, check_country_label, native_load_blockers
@@ -68,12 +67,13 @@ def read_bytes(path):
         raise ValueError("Weather CSV exceeds the 32 MiB reader limit")
     return data
 
-def _inspect_weather(path: Path, expected_year, *, fingerprint_result: bool, step_minutes: int | None = None):
+def _inspect_weather(path: Path, expected_year, *, fingerprint_result: bool, step_minutes: int | None = None,
+                     input_bytes: bytes | None = None):
     if expected_year is not None and (type(expected_year) is not int or not 1 <= expected_year <= 9998):
         raise ValueError("expected_year must be an integer in 1..9998")
     if step_minutes is not None and (type(step_minutes) is not int or step_minutes not in SUPPORTED_STEP_MINUTES):
         raise ValueError(f"step_minutes must be one of {SUPPORTED_STEP_MINUTES}")
-    data = read_bytes(path)
+    data = read_bytes(path) if input_bytes is None else input_bytes
     try:
         text = data.decode("utf-8-sig")
     except UnicodeError:
@@ -324,7 +324,7 @@ def _inspect_weather(path: Path, expected_year, *, fingerprint_result: bool, ste
         warnings.append("No measured diffuse/direct column; native diffuse estimation needs separate review")
     if tamb_extreme:
         warnings.append("Ambient temperatures outside -60..60 deg.C need source/units review")
-    if read_bytes(path) != data:
+    if input_bytes is None and read_bytes(path) != data:
         raise ValueError("Weather CSV changed during inspection; retry with a stable file")
     return {
         "filename": path.name, **({"sha256": hashlib.sha256(data).hexdigest()} if fingerprint_result else {}),
@@ -559,7 +559,10 @@ def check_generated_met(path, *, time_zone, expected_step_minutes: int = 60):
             "step_minutes": expected_step_minutes, "header_read_stop": stop, "root": root, "site": site}
 
 def _source_weather_rows(path, report):
-    reader = csv.reader(io.StringIO(read_bytes(path).decode("utf-8-sig")), delimiter=report["delimiter"], strict=True)
+    data = read_bytes(path)
+    if report.get("sha256") and hashlib.sha256(data).hexdigest() != report["sha256"]:
+        raise ValueError("Canonical weather source changed after inspection")
+    reader = csv.reader(io.StringIO(data.decode("utf-8-sig")), delimiter=report["delimiter"], strict=True)
     for header in reader:
         header = [cell.strip() for cell in header]
         if header and header[0] and not header[0].startswith("#"):
@@ -617,7 +620,8 @@ def _check_generated_met_for_step(met_path, met_tz, step_minutes):
             else check_generated_met(met_path, time_zone=met_tz, expected_step_minutes=step_minutes))
 
 def prepare_weather(cli, *, csv_name="", year=None, sit_name="", met_name="", country_code="",
-                    time_basis="", dry_run=True, step_minutes: int | None = None, allow_window_creation=None):
+                    time_basis="", dry_run=True, step_minutes: int | None = None, allow_window_creation=None,
+                    source_format=None):
     with cli._lock:
         result = {"status": "blocked", "stage": "preflight", "dry_run": dry_run, "issues": [], "warnings": [],
                   "artifacts": {}, "created_files": {}, "native_met_verified": False, "source_preserved": None,
@@ -629,12 +633,30 @@ def prepare_weather(cli, *, csv_name="", year=None, sit_name="", met_name="", co
                 raise ValueError("Use a strict boolean and integer year in 1969..2068")
             if step_minutes is not None and (type(step_minutes) is not int or step_minutes not in SUPPORTED_STEP_MINUTES):
                 raise ValueError(f"step_minutes must be one of {SUPPORTED_STEP_MINUTES}")
+            if source_format is not None and time_basis == "":
+                time_basis = "local_standard_interval_start"
             if time_basis != "local_standard_interval_start":
                 raise ValueError("Declare local_standard_interval_start: fixed winter timezone, no DST, interval-start labels")
             if not isinstance(country_code, str) or not re.fullmatch(r"[A-Z]{2}", country_code):
                 raise ValueError("country_code must be an explicit uppercase ISO alpha-2 code")
             source = workspace_file(cli.workspace, "Meteo", csv_name, ".csv")
-            report = inspect_weather_csv(source, year, step_minutes=step_minutes)
+            station_source, station_paths, canonical, quality = source, {}, None, None
+            if source_format is None:
+                report = inspect_weather_csv(source, year, step_minutes=step_minutes)
+            else:
+                from ._source_format import translate_source
+
+                if step_minutes is None:
+                    raise ValueError("step_minutes is required for station CSVs")
+                supplement = (workspace_file(cli.workspace, "Meteo", source_format.feb29_csv_name, ".csv")
+                              if source_format.feb29_csv_name else None)
+                canonical, quality, station = translate_source(source, supplement, source_format, year, step_minutes)
+                stem = workspace_file(cli.workspace, "Meteo", met_name, ".met").stem
+                source = workspace_file(cli.workspace, "Meteo", stem + "_source.csv", ".csv")
+                station_paths = {"station_canonical": source, "station_quality": workspace_file(
+                    cli.workspace, "Meteo", stem + "_quality.csv", ".csv")}
+                result["station_source"] = station
+                report = _inspect_weather(source, year, fingerprint_result=True, step_minutes=step_minutes, input_bytes=canonical)
             resolved_step, meta = report["step_minutes"], report["metadata"]
             result["inspection"] = report
             if report["valid"] is not True:
@@ -665,6 +687,7 @@ def prepare_weather(cli, *, csv_name="", year=None, sit_name="", met_name="", co
                 "monthly_csv": workspace_file(cli.workspace, "Meteo", stem + "_monthly.csv", ".csv"),
                 "mef": workspace_file(cli.workspace, "Meteo", stem + ".MEF", ".mef"),
                 "manifest": workspace_file(cli.workspace, "Results", stem + "_weather.json", ".json"),
+                **station_paths,
             }
             if any(p.exists() for p in paths.values()):
                 raise FileExistsError("A destination already exists; choose new SIT/MET names")
@@ -676,9 +699,14 @@ def prepare_weather(cli, *, csv_name="", year=None, sit_name="", met_name="", co
                           artifacts={k: str(p) for k, p in paths.items()},
                           mapping={"GHI": "GlobHor (W/m2)", "DHI": "DiffHor (W/m2)", "Tamb": "T_Amb (degC)"})
             result["warnings"].extend(report["warnings"])
+            if source_format is not None:
+                if result["station_source"]["not_imported_roles"]:
+                    result["warnings"].append("DNI and POA are mapped in source provenance; the native import uses GHI, DHI and temperature")
+                if any("excluded" in state or state.startswith("supplement_") for state in station["quality_counts"]):
+                    result["warnings"].append("Quality-marked or user-supplied leap-day intervals remain in simulation; see the quality ledger")
             if dry_run:
                 return result
-        except (ValueError, OSError, PVsystError, subprocess.TimeoutExpired) as exc:
+        except (ValueError, OSError, csv.Error, PVsystError, subprocess.TimeoutExpired) as exc:
             result["issues"].append(str(exc))
             return result
         manifest = paths["manifest"]
@@ -688,6 +716,10 @@ def prepare_weather(cli, *, csv_name="", year=None, sit_name="", met_name="", co
         try:
             result.update(status="running", stage="normalized_inputs")
             save()
+            if canonical is not None:
+                for path, data in ((source, canonical), (station_paths["station_quality"], quality)):
+                    with path.open("xb") as stream:
+                        stream.write(data)
             with paths["normalized_csv"].open("x", encoding="utf-8", newline="") as stream:
                 writer = csv.writer(stream, lineterminator="\n")
                 writer.writerow(["Date", "GHI", "DHI", "Tamb"])
@@ -728,6 +760,8 @@ def prepare_weather(cli, *, csv_name="", year=None, sit_name="", met_name="", co
                 if not valid_declarations:
                     raise ValueError("Generated MET time basis: " + "; ".join(result["met_declarations"]["issues"]))
                 review = result["conversion"]["warnings"] or result["site_creation"]["warnings"] or result["met_declarations"]["unchecked_checks"]
+                if source_format is not None:
+                    review = review or any("excluded" in state or state.startswith("supplement_") for state in station["quality_counts"])
                 result.update(status="needs_review" if review else "prepared", stage="prepared")
         except (ValueError, OSError, PVsystError, subprocess.TimeoutExpired) as exc:
             if result["stage"] == "conversion":
@@ -738,6 +772,11 @@ def prepare_weather(cli, *, csv_name="", year=None, sit_name="", met_name="", co
         finally:
             try:
                 result["source_preserved"] = fingerprint(source) == report["sha256"]
+                if source_format is not None:
+                    original = station["original"]
+                    result["source_preserved"] &= fingerprint(station_source) == original["sha256"]
+                    if supplement is not None:
+                        result["source_preserved"] &= fingerprint(supplement) == original["feb29"]["sha256"]
             except OSError:
                 result["source_preserved"] = False
             if not result["source_preserved"]:
@@ -784,6 +823,16 @@ def load_weather_manifest(workspace, name, year, sit_name, met_name):
         if fingerprint(file) != asset["sha256"]:
             raise ValueError("Weather preparation input/output changed: " + key)
         assets["weather_" + key] = {"path": str(file), "sha256": asset["sha256"]}
+    if "station_source" in data:
+        station = data["station_source"]
+        checked = [("station_original", station["original"]), ("station_quality", data["created_files"]["station_quality"])]
+        if supplement := station["original"].get("feb29"):
+            checked.append(("station_feb29", supplement))
+        for key, item in checked:
+            file = workspace_file(workspace, "Meteo", item["name"], ".csv")
+            if fingerprint(file) != item["sha256"]:
+                raise ValueError("Weather preparation input/output changed: " + key)
+            assets["weather_" + key] = {"path": str(file), "sha256": item["sha256"]}
     if (data["created_files"]["sit"]["name"].casefold() != sit_name.casefold()
             or data["created_files"]["met"]["name"].casefold() != met_name.casefold()):
         raise ValueError("Weather manifest SIT/MET names differ from simulation inputs")
@@ -795,89 +844,19 @@ def load_weather_manifest(workspace, name, year, sit_name, met_name):
     declarations = _check_generated_met_for_step(Path(assets["weather_met"]["path"]), number(report["metadata"]["#Time Zone"]), manifest_step)
     if not declarations["valid"]:
         raise ValueError("Prepared MET time basis: " + "; ".join(declarations["issues"]) + "; prepare new SIT/MET files from the original CSV with LegalTime")
+    report["native_import"] = assets["weather_normalized_csv"]
+    report["met_file"] = {"sha256": assets["weather_met"]["sha256"], "declarations_valid": declarations["valid"],
+                          "interval_payload_observed": False}
+    if "station_source" in data:
+        report["station_source"] = {"quality_counts": station["quality_counts"], "format": station["format"],
+                                    "quality_file": assets["weather_station_quality"]}
     warnings = [*conversion["warnings"], *declarations["unchecked_checks"]]
     if data["status"] == "needs_review":
         warnings.append("Weather preparation remains needs_review; original review state is retained")
     return assets, report, warnings
 
 def compare_native_weather(csv_path, source, report):
-    """Compare native hourly/sub-hourly weather against the prepared CSV row by row."""
-    units = result_units(csv_path, strict=True)
-    for key in ("GlobHor", "DiffHor"):
-        if units.get(key) not in ("W/m2", "W/m\u00b2"):
-            raise ValueError("Native weather comparison requires " + key + " in W/m2")
-    if units.get("T_Amb") not in ("degC", "deg.C", "\u00b0C"):
-        raise ValueError("Native weather comparison requires T_Amb in degrees C")
-    names = ("GlobHor", "DiffHor", "T_Amb")
-    stats = {k: {"max_abs_delta": 0.0, "signed_delta_sum": 0.0, "outside_review_threshold": 0,
-                 "samples": 0, "max_abs": 0.0, "abs_sum": 0.0, "squared_sum": 0.0} for k in names}
-    months = {m: {k: {"samples": 0, "signed_delta_sum": 0.0, "max_abs_delta": 0.0} for k in names} for m in range(1, 13)}
-    source_names = ("GHI", "DHI", "Tamb")
-    scales = (*_irradiance_scales(report), 1)
-    detail_limit, differences, affected_hours = 10, [], set()
-    count, previous, steps = 0, None, set()
-    for native, expected in zip_longest(iter_result_csv(csv_path, strict=True), _source_weather_rows(source, report)):
-        if native is None or expected is None or native[1][0] != expected[0]:
-            raise ValueError("Native weather labels/row count differ from the prepared CSV")
-        header, row = native
-        stamp = expected[0]
-        if previous is not None:
-            steps.add(round((stamp - previous).total_seconds() / 60.0, 6))
-        previous = stamp
-        for key, source_key, original, scale, thresh in zip(names, source_names, expected[1:], scales, (0.1, 0.1, 0.01)):
-            if header.count(key) != 1 or not math.isfinite(value := row[header.index(key)]):
-                raise ValueError("Missing/ambiguous/nonfinite native weather: " + key)
-            ref = original * scale
-            delta = value - ref
-            s, m = stats[key], months[stamp.month][key]
-            s["max_abs_delta"] = s["max_abs"] = max(s["max_abs_delta"], abs(delta))
-            s["signed_delta_sum"] += delta
-            if abs(delta) > thresh:
-                affected_hours.add(stamp.replace(minute=0, second=0, microsecond=0))
-                s["outside_review_threshold"] += 1
-                if s["outside_review_threshold"] <= detail_limit:
-                    differences.append({"timestamp": stamp.isoformat(timespec="minutes"), "variable": key,
-                                        "unit": units[key], "source_variable": source_key,
-                                        "source_unit": report["units"][source_key], "source_value": original,
-                                        "normalized_source_value": ref, "native_value": value,
-                                        "delta": delta, "review_threshold": thresh})
-            s["samples"] += 1
-            s["abs_sum"] += abs(delta)
-            s["squared_sum"] += delta * delta
-            m["samples"] += 1
-            m["signed_delta_sum"] += delta
-            m["max_abs_delta"] = max(m["max_abs_delta"], abs(delta))
-        count += 1
-    for s in stats.values():
-        n = s["samples"]
-        s["mean_signed"] = s["signed_delta_sum"] / n if n else None
-        s["mae"] = s["abs_sum"] / n if n else None
-        s["rmse"] = math.sqrt(s["squared_sum"] / n) if n else None
-        del s["abs_sum"], s["squared_sum"]
-    monthly = [
-        {"month": m, "samples": months[m]["GlobHor"]["samples"],
-         **{k: {"samples": months[m][k]["samples"], "signed_delta_sum": months[m][k]["signed_delta_sum"],
-                "mean_signed": (months[m][k]["signed_delta_sum"] / months[m][k]["samples"] if months[m][k]["samples"] else None),
-                "max_abs_delta": months[m][k]["max_abs_delta"]} for k in names}}
-        for m in range(1, 13)
-    ]
-    step_minutes = sorted(steps)
-    regular_hourly = step_minutes == [60.0]
-    regular_step = step_minutes[0] if len(step_minutes) == 1 and step_minutes[0] in tuple(float(s) for s in SUPPORTED_STEP_MINUTES) else None
-    outside = sum(s["outside_review_threshold"] for s in stats.values())
-    omitted = outside - len(differences)
-    return {
-        "rows": count, "timestamps_match": True, "columns": stats,
-        "needs_review": outside > 0, "simulation_readback_status": "needs_review" if outside else "matched",
-        "difference_details": {"samples": differences, "limit_per_variable": detail_limit,
-                               "affected_hour_count": len(affected_hours),
-                               "affected_hours": [stamp.isoformat(timespec="minutes") for stamp in sorted(affected_hours)[:100]],
-                               "affected_hours_truncated": len(affected_hours) > 100,
-                               "total_outside_review_threshold": outside, "omitted_count": omitted,
-                               "truncated": omitted > 0},
-        "review_thresholds": {"irradiance_w_m2": 0.1, "temperature_degC": 0.01},
-        "step_minutes": step_minutes, "regular_hourly_step": regular_hourly, "regular_step_minutes": regular_step,
-        "signed_energy_delta_kwh_m2": {k: (stats[k]["signed_delta_sum"] * (regular_step / 60.0) / 1000.0 if regular_step is not None else None) for k in ("GlobHor", "DiffHor")},
-        "temperature_mean_delta_degC": stats["T_Amb"]["mean_signed"],
-        "monthly": monthly, "reported_delta_measures": ["MAE", "RMSE", "mean_signed", "max_abs"],
-    }
+    """Compare the native export against prepared weather and any bound quality ledger."""
+    from ._readback import compare_native_weather as compare
+
+    return compare(csv_path, source, report)

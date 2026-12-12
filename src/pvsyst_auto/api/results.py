@@ -32,6 +32,13 @@ MeterStep = Annotated[StrictInt, Field(ge=1, le=60)]
 MeterCodes = Annotated[list[StrictStr | StrictNum], Field(max_length=64)]
 
 
+class MeterScope(BaseModel):
+    """Physical coverage of an aggregate native export or an interval meter."""
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    kind: Literal["project", "inverter", "subarray", "string"]
+    id: Annotated[StrictStr, Field(min_length=1, max_length=120)]
+
+
 class MeterComparisonRequest(BaseModel):
     """An interval meter CSV and the time basis of both sources."""
 
@@ -41,6 +48,8 @@ class MeterComparisonRequest(BaseModel):
     boundary: Literal["grid_ac", "inverter_ac", "array_dc"] = Field(
         description="grid_ac uses E_Grid, inverter_ac uses EOutInv, and array_dc uses EArray."
     )
+    simulation_scope: MeterScope | None = None
+    meter_scope: MeterScope | None = None
     timestamp_column: StrictStr
     value_column: StrictStr
     unit: Literal["W", "kW", "Wh", "kWh", "MWh", "GWh"] = Field(
@@ -86,8 +95,14 @@ def pvsyst_read_results(
     compare_to: str = "",
     compare_folder: str | None = None,
     meter_comparison: MeterComparisonRequest | None = None,
+    ac_balance_losses: list[Literal["EACOhmL", "EMVOhmL", "EMVTrfL", "EHVOhmL", "EHVTrfL"]] | None = None,
 ) -> dict:
     """Summarize or diff native SFI CSVs, or compare one metered energy boundary via meter_comparison. Summaries report signed observed energy and file and annual completeness. Meter mode uses the boundary column and is exclusive with compare_to."""
+    if ac_balance_losses is not None:
+        if meter_comparison is not None or compare_to or compare_folder is not None or columns != "E_Grid,PR":
+            raise ValueError("AC balance is a separate mode for a single hourly export")
+        from pvsyst_auto.engineering.ac_balance import reconcile_ac
+        return {"ac_balance": reconcile_ac(result_path(folder, csv_name), ac_balance_losses)}
     if meter_comparison is not None:
         if compare_to or compare_folder is not None or columns != "E_Grid,PR":
             raise ValueError("meter_comparison selects its own boundary column and cannot be used with compare_to, compare_folder or custom columns")
@@ -99,7 +114,7 @@ def pvsyst_read_results(
             raise ValueError("Meter and simulation must be distinct files")
         comparison = compare_meter(target, meter, folder, meter_comparison)
         meter_metadata = meter_comparison.model_dump(
-            exclude={"boundary", "simulation_timezone", "simulation_step_minutes", "interval_minutes"}
+            exclude={"boundary", "meter_scope", "simulation_scope", "simulation_timezone", "simulation_step_minutes", "interval_minutes"}
         )
         comparison["meter"] = {**meter_metadata, **comparison["meter"]}
         return {"meter_comparison": comparison}

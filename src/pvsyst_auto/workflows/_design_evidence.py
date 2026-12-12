@@ -108,6 +108,8 @@ def bind_design_evidence(result: dict, evidence: dict | None, weather_report: di
     layout = result.get("utility_summary") or {}
     geometry = {k: plan[k] for k in ("module_count", "string_count", "inverter_count") if k in plan}
     if layout:
+        from pvsyst_auto.workflows._spatial_evidence import spatial_coverage
+        geometry.update(spatial_coverage(layout, plan, result.get("scope")))
         geometry["field_type"] = layout["field_type"]
         geometry["obstacle_count"] = layout.get("obstacle_count")
         if layout.get("dome") and layout.get("include_3d_scene"):
@@ -118,6 +120,8 @@ def bind_design_evidence(result: dict, evidence: dict | None, weather_report: di
     elif not result.get("scope"):
         geometry["field_type"] = "fixed_unshaded_grid"
         geometry["orientation_count"] = 1
+        geometry.update(representation="fixed_plane", site_geometry_verified=False, native_module_layout=False,
+                        unmodeled=["Near shading and site obstacle coverage unverified"])
     for key in ("row_count", "plane_count"):
         site = evidence["declared"].get("site_" + key)
         if site is not None and geometry.get(key) is not None:

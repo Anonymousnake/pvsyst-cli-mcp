@@ -32,6 +32,24 @@ class MeterComparisonContracts(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(error, payload)
         return payload["meter_comparison"]
 
+    async def test_declared_ac_balance_preserves_print_precision_and_missing_terms(self):
+        self.simulation.write_text("Simulation:;Hourly values\ndate;EOutInv;E_Grid;EMVTrfL\n;kW;kW;kW\n"
+                                   "01/01/25 00:00;-0.010;-0.310;0.300\n01/01/25 01:00;5.00;4.69;0.305\n")
+        async with mcp_session(self.root, self.cli) as session:
+            async def balance(terms):
+                error, body = decode_reply(await session.call_tool("pvsyst_read_results", {
+                    "csv_name": self.simulation.name, "ac_balance_losses": terms}))
+                self.assertFalse(error, body)
+                return body["ac_balance"]
+            self.assertEqual((await balance([]))["status"], "not_comparable")
+            self.assertEqual((await balance(["EMVTrfL", "EMVOhmL"]))["missing"], ["EMVOhmL"])
+            measured = await balance(["EMVTrfL"])
+            self.assertEqual(measured["status"], "within_print_precision")
+            self.assertEqual(measured["residual_kwh"], 0.005)
+            self.assertFalse(measured["complete_year"])
+            self.simulation.write_text(self.simulation.read_text().replace("4.69", "4.60"))
+            self.assertEqual((await balance(["EMVTrfL"]))["rows_above_rounding_bound"], 1)
+
     async def test_boundaries_and_legacy_compare_are_independent(self):
         header = "Simulation:;Hourly values\ndate;E_Grid;EOutInv;EArray;PR\n;kW;kW;kW;ratio\n"
         self.simulation.write_text(header + "01/01/25 00:00;8;10;12;0.8\n01/01/25 01:00;-1;-1;0;0\n")
@@ -52,6 +70,17 @@ class MeterComparisonContracts(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result["metrics"]["meter_kwh"], measured)
                     self.assertEqual(result["metrics"]["bias_kwh"], (predicted - measured) / 2)
                     self.assertAlmostEqual(result["metrics"]["rmse_kwh"], rmse)
+            self.assertEqual(result["physical_coverage"]["status"], "unverified")
+            array = {"kind": "project", "id": "F4"}
+            branch = {"kind": "string", "id": "CM1"}
+            result = await self.compare(session, boundary="array_dc", value_column="array_meter",
+                                        simulation_scope=array, meter_scope=array)
+            self.assertEqual(result["physical_coverage"], {"status": "declared_match", **array})
+            for sim, meas in ((array, branch), (branch, branch), (None, branch), (array, {**array, "id": "F"})):
+                query = dict(self.options, boundary="array_dc", value_column="array_meter", simulation_scope=sim, meter_scope=meas)
+                error, payload = decode_reply(await session.call_tool(
+                    "pvsyst_read_results", {"csv_name": "native.csv", "meter_comparison": query}))
+                self.assertTrue(error, payload)
             bad_cadence = {**self.options, "simulation_step_minutes": 30, "value_column": "grid_meter"}
             error, payload = decode_reply(await session.call_tool(
                 "pvsyst_read_results", {"csv_name": "native.csv", "meter_comparison": bad_cadence}))

@@ -77,6 +77,7 @@ def resolve_pvc_design(
     site_latitude: float | None = None,
     slot_policy: str = "auto",
     explicit_subarrays: list[dict[str, Any]] | None = None,
+    project_settings: dict[str, Any] | None = None,
 ) -> tuple[SolvedDesign | None, BackendPlan | None, list[ModelingDiagnostic]]:
     """Resolve a .pvc 3D scene and PAN/OND equipment into one verified SolvedDesign + BackendPlan."""
     from pvsyst_auto.components.store import electrical_inventory
@@ -463,6 +464,7 @@ def resolve_pvc_design(
         pvc_coordinate_system=pvc_coordinate_system or "gis_enu",
         explicit_subarrays=tuple(subarrays) if explicit_subarrays is not None else None,
         limits={
+            **(project_settings or {}),
             "voltage_standard": voltage_standard,
             "min_ambient_c": t_min,
             "min_operating_c": t_op_min,
@@ -535,6 +537,8 @@ def resolve_ground_design(store, *, spec: dict[str, Any], pan_info: dict[str, An
     pan_name = Path(pan_info["name"]).name
     ond_name = Path(ond_info["name"]).name
 
+    settings = {key: spec[key] for key in ("monthly_albedo", "bifacial", "losses", "transformers")
+                if spec.get(key) is not None}
     if layout.get("pvc_name") is not None and (
         force_pvc
         or spec.get("subarrays") is not None
@@ -574,6 +578,7 @@ def resolve_ground_design(store, *, spec: dict[str, Any], pan_info: dict[str, An
             site_latitude=site_lat,
             slot_policy=slot_policy,
             explicit_subarrays=spec.get("subarrays"),
+            project_settings=settings,
         )
         return solved, plan, diags, None
 
@@ -600,6 +605,7 @@ def resolve_ground_design(store, *, spec: dict[str, Any], pan_info: dict[str, An
             auto_sizing=auto_opts,
             slot_policy=slot_policy,
             layout_geometry=layout,
+            project_settings=settings,
         )
 
     from pvsyst_auto.modeling._ground_design import resolve_generic_ground_design

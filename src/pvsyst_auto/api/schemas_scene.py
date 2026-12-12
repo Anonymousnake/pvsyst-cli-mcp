@@ -199,6 +199,40 @@ class RoofAutoLayoutSpec(_StrictModel):
     latitude_deg: Annotated[StrictNum, Field(ge=-85.0, le=85.0)] | None = None
     auto_optimize_azimuth: StrictBool = False
     offset_search_steps: Annotated[StrictInt, Field(ge=1, le=6)] = 3
+class RoofEvidenceSource(_StrictModel):
+    """Caller-supplied provenance. Reference is a citation label, never an input path to open."""
+    subject: Literal["roof_geometry", "layout", "electrical", "obstacles", "equipment", "weather", "losses"]
+    basis: Literal["surveyed", "design", "equivalent", "synthetic", "unknown"]
+    reference: Annotated[StrictStr, Field(min_length=1, max_length=500)]
+    feature: Annotated[StrictStr, Field(min_length=1, max_length=100)] | None = None
+
+class RoofUnusedPositions(_StrictModel):
+    positions: Annotated[StrictInt, Field(ge=1)]
+    reason: Annotated[StrictStr, Field(min_length=1, max_length=250)]
+
+class RoofZoneEvidence(_StrictModel):
+    roof_mesh: Annotated[StrictStr, Field(min_length=1, max_length=100)]
+    available_positions: Annotated[StrictInt, Field(ge=0)]
+    coverage: Literal["modeled_layout", "design_envelope", "surveyed_roof"] = "modeled_layout"
+    unused_positions: Annotated[list[RoofUnusedPositions], Field(max_length=32)] = Field(default_factory=list)
+
+class RoofCombinerBoundary(_StrictModel):
+    reported_count: Annotated[StrictInt, Field(ge=1)]
+    common_dc_bus: StrictBool | None = None
+    reference: Annotated[StrictStr, Field(min_length=1, max_length=500)]
+
+class RoofEvidence(_StrictModel):
+    """Evidence for the entered scene, separate from the geometric fidelity of each projection."""
+    geometry_basis: Literal["unspecified", "equivalent", "design", "surveyed", "synthetic"] = "unspecified"
+    geometry_level: Literal["unknown", "plane_only", "equivalent_rows", "finite_3d", "module_coordinates_and_strings"] = "unknown"
+    sources: Annotated[list[RoofEvidenceSource], Field(max_length=128)] = Field(default_factory=list)
+    local_elevation_datum: Annotated[StrictStr, Field(min_length=1, max_length=250)] | None = None
+    obstacle_inventory: Literal["unknown", "partial", "complete"] = "unknown"
+    missing_geometry: Annotated[list[Annotated[StrictStr, Field(min_length=1, max_length=250)]], Field(max_length=64)] = Field(default_factory=list)
+    approximations: Annotated[list[Annotated[StrictStr, Field(min_length=1, max_length=250)]], Field(max_length=64)] = Field(default_factory=list)
+    zones: Annotated[list[RoofZoneEvidence], Field(max_length=64)] = Field(default_factory=list)
+    dc_combiners: RoofCombinerBoundary | None = None
+
 class HouseTaskRequest(_StrictModel):
     """3D house task specification: authored house mesh, PV layout (or auto_layout), optional source variant, and run options."""
     source_project: StrictStr | None = None
@@ -222,6 +256,9 @@ class HouseTaskRequest(_StrictModel):
     report_pages: list[StrictStr] | None = None
     report_pdf: StrictBool | None = None
     shading_mode: Literal["linear", "module_layout"] | None = None
+    roof_evidence: RoofEvidence | None = None
+    soiling: StrictNum | Annotated[list[StrictNum], Field(min_length=12, max_length=12)] | None = Field(
+        default=None, description="Optional project-array soiling loss in percent, constant or January–December.")
     wiring_mode: Literal["existing", "shade_aware_native"] | None = None
     edit: dict[str, Any] | None = None
     scene_import_method: Literal["native"] | None = None

@@ -7,6 +7,7 @@ import re
 from decimal import Decimal
 
 from pvsyst_auto.pvobject import ASSIGNMENT, direct_fields, finite, has_object, objects, one, read_flat_grid_system, replace_value
+from pvsyst_auto.energy.cable_sections import ac_subarray_edits, section_index
 from pvsyst_auto.energy.profiles import PEAK_SHAVING_LOAD_ERROR, hourly_load_block, load_snapshot, native_availability, upsert_load_block
 from pvsyst_auto.energy.storage import (
     APPARENT, CONTROL_UPDATE_KEYS, ENABLED, INJECTION, NUMERIC_FIELDS, STRATEGIES, _system_grid_limit,
@@ -609,7 +610,10 @@ def _layout(lines):
 
 def ac_cabling_state(lines):
     try:
-        return _layout(lines)[0]
+        state, _, sub, *_ = _layout(lines)
+        if state['mode'] == 'active' and sub.one('ACWireNoSect')[1] != section_index(state['section']):
+            raise ValueError('ACWireNoSect differs from the inverter cable. Reapply the AC section on a new variant')
+        return state
     except (ValueError, TypeError, KeyError, StopIteration) as exc:
         return {"mode": "unsupported", "issues": [str(exc)]}
 
@@ -647,7 +651,7 @@ def create_ac_cabling_variant(store, *, project, source_variant, new_variant, ac
         newline = "\r\n" if "\r\n" in text else "\n"
         edits = [
             (main.one("Flags")[0], main.one("Flags")[0] + 1, [replace_value(lines[main.one("Flags")[0]], "$01B00400")]),
-            (sub.one("ACWireLength")[0], sub.one("ACWireLength")[0] + 1, [replace_value(lines[sub.one("ACWireLength")[0]], f"{length:.1f}")]),
+            *ac_subarray_edits(lines, sub, length, section),
         ]
         if state["mode"] == "active":
             idx = main.one("ACWireMetal")[0]
@@ -680,11 +684,11 @@ def create_ac_cabling_variant(store, *, project, source_variant, new_variant, ac
             candidate_lines[start:end] = replacement
 
         def verify(checked, _, res):
-            verified = _ac_profile(store, checked)[0]
+            verified = ac_cabling_state(checked)
             if verified != dict(state, mode="active", length_m=float(length), metal=metal, section=section):
                 raise ValueError("Candidate AC owners did not read back the declared values")
             res["ac"] = verified
-            res["warnings"].append("Native AC cable metadata only; source, StringNode DC resistance, hardware and all unrelated records remain inherited. No resistance/loss calculation or MV/HV coupling is added.")
+            res["warnings"].append("AC section and length verified in the variant. Inspect EACOhmL in the native output to verify losses.")
 
         return {"candidate_lines": candidate_lines, "verify": verify}
 
