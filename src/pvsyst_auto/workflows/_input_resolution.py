@@ -1,0 +1,115 @@
+"""Resolve caller documents and physical wiring before starting any native workflow."""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+from pvsyst_auto.engineering.wiring_search import solve_wiring
+from pvsyst_auto.workflows.design_facts import resolve_design_facts
+
+
+def _issue(report, field, message):
+    report['issues'].append({'field': field, 'message': str(message)})
+
+
+def resolve_project_inputs(store, spec):
+    raw = spec.get('design_sources')
+    wiring = spec.get('wiring')
+    if raw is None and wiring is None:
+        return spec, None
+    spec, report = resolve_design_facts(store.workspace, spec)
+    spec.pop('wiring', None)
+    if spec.get('scope') == 'stand_alone' or spec.get('zones') or spec.get('variant_policy') == 'independent':
+        _issue(report, 'scope', 'Resolve design sources separately for each grid project')
+    if spec.get('subarrays') and raw and 'purpose' not in spec and not wiring:
+        spec['purpose'] = 'as_built'
+    if raw and not report['facts']:
+        _issue(report, 'design_sources', 'No labelled design values could be bound to the supplied sources')
+    spec.setdefault('weather', {}).setdefault('mode', 'existing')
+    if wiring is not None and not report['issues']:
+        try:
+            _resolve_wiring(store, spec, wiring, report)
+        except (ValueError, KeyError, OSError) as exc:
+            _issue(report, 'wiring', exc)
+    if spec.get('scope', 'fixed_unshaded_grid') != 'fixed_unshaded_grid' and spec.get('expected_design_digest'):
+        _issue(report, 'expected_design_digest', 'The ground design digest does not cover source documents. Bind the extracted design separately')
+    report['binding_sha256'] = hashlib.sha256(json.dumps([raw, wiring, report['sources']], sort_keys=True,
+        separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+    return spec, report
+
+
+def _resolve_wiring(store, spec, wiring, report):
+    if spec.get('scope', 'fixed_unshaded_grid') != 'fixed_unshaded_grid':
+        raise ValueError('Uniform wiring search supports fixed planes. Use explicit groups for other layouts')
+    if any(spec.get(k) is not None for k in ('electrical_design', 'capacity', 'template_project', 'variant')):
+        raise ValueError('Choose either wiring search or a template/declared design envelope')
+    if spec.get('purpose') and wiring.get('purpose') and spec['purpose'] != wiring['purpose']:
+        raise ValueError('Conflicting design purpose')
+    w = {**wiring, 'purpose':spec.get('purpose') or wiring.get('purpose', 'new_design')}
+    rows = spec.get('subarrays')
+    if rows and (len(rows) != 1 or rows[0].get('power_sharing_inverter_id', -1) >= 0):
+        raise ValueError('Use separate explicit subarrays for shared or mixed wiring')
+    known = dict(report['topology'])
+    if rows:
+        for field, qty in [('modules_per_string','n_mod_serie'),('string_count','n_string_ch'),('inverter_count','n_inverter')]:
+            if qty in rows[0]:
+                known[field] = rows[0][qty]
+    for field in ('modules_per_string','module_count','string_count','inverter_count','combiner_boxes'):
+        if field in known:
+            if w.get(field,known[field]) != known[field]:
+                raise ValueError(f'Locked {field} conflicts with source wiring')
+            w[field] = known[field]
+    for role in ('module', 'inverter'):
+        if not (spec.get(role) or {}).get('file_name'):
+            raise ValueError(f'Provide an exact {role}.file_name for constrained wiring search')
+    opts = dict(spec.get('auto_sizing') or {})
+    if opts.get('allow_asymmetric_mppt') or opts.get('slot_policy'):
+        raise ValueError('Uniform search uses all declared MPPTs. Supply available_slots and uniform groups')
+    search = solve_wiring(store, pan_name=spec['module']['file_name'], ond_name=spec['inverter']['file_name'],
+                          target_dc_kw=spec.get('target_dc_kw'), wiring=w, **opts)
+    report['wiring_search'] = search
+    report['review_required'] = True
+    report['issues'].extend(search['issues'])
+    report['questions'].extend({'field':'wiring','message':message} for message in search.get('questions', []))
+    plan = search['recommended']
+    if not plan:
+        if not search['issues']:
+            raise ValueError('Multiple feasible as-built connections. Confirm a locked quantity before simulation')
+        return
+    old = rows[0] if rows else {}
+    ports = plan['inverter_count'] * plan['mppt_per_inverter']
+    if old.get('n_inv_mppt', ports) != ports:
+        raise ValueError('Declared MPPT count differs from the proposed wiring')
+    if old.get('strings_per_mppt') and any(n != plan['parallel_strings_per_mppt'] for n in old['strings_per_mppt']):
+        raise ValueError('Declared port wiring is not uniform')
+    spec['subarrays'] = [{**old, 'n_mod_serie':plan['series_modules'], 'n_string_ch':plan['string_count'],
+                          'n_inv_mppt':ports, 'n_inverter':plan['inverter_count']}]
+    report['requested_target_dc_kw'] = spec.get('target_dc_kw')
+    report['wiring_constraints'] = w
+    spec.update(target_dc_kw=plan['installed_dc_kw'], purpose=w['purpose'], sizing_mode='strict')
+    for k in ('min_dc_ac_ratio','max_dc_ac_ratio','capacity_tolerance_pct','allow_asymmetric_mppt','slot_policy'):
+        opts.pop(k, None)
+    spec['auto_sizing'] = opts
+
+
+def bind_source_evidence(report, spec, components):
+    """Cross-check explicit component files with named STC and converter ratings."""
+    if not report:
+        return
+    facts = {f['id']: f for f in report['facts']}
+    for field, kind, key in [('module.pnom_wp','PAN','PNom'), ('inverter.nominal_ac_kw','OND','PNomConv'),
+                              ('inverter.mppt_count','OND','NbMPPT'), ('inverter.max_dc_voltage_v','OND','VAbsMax')]:
+        record = facts.get(report['resolved'].get(field))
+        declared = components[kind]['electrical']['fields'].get(key, {})
+        if record and declared.get('status') == 'declared' and abs(record['value']-declared['value']) > 1e-6:
+            raise ValueError(f'{field} disagrees with {Path(components[kind]["name"]).name} {key}')
+    if spec.get('purpose') == 'as_built' and report.get('topology') and not spec.get('subarrays'):
+        raise ValueError('Unresolved as-built equipment connections')
+
+
+def summarize_sources(report):
+    return {**{k:report[k] for k in ('issues','warnings','questions','review_required','selection','topology',
+                                     'applied','binding_sha256','wiring_search','wiring_constraints','requested_target_dc_kw') if k in report},
+            'source_count':len(report['sources']), 'fact_count':len(report['facts']),
+            'conflicts': report['conflicts'][:20], 'conflict_count':len(report['conflicts'])}

@@ -27,6 +27,7 @@ from pvsyst_auto.components.editor import (
 from pvsyst_auto.components._physics_calib import extract_advanced_physics_kwargs
 from pvsyst_auto.components.source_evidence import cited_pan_technology, reconstruction_evidence
 from pvsyst_auto.components.single_diode import (
+    CISSynthesisBlocked,
     synthesize_btr_from_datasheet,
     synthesize_ond_from_datasheet,
     synthesize_pan_from_datasheet,
@@ -83,6 +84,8 @@ SCALAR_UNITS = {
         "SOHEOL": ("ratio", "%"), "DureeVie20": ("years", "yr"),
     },
 }
+_PAN_PERCENT_PER_K = ("%/K", "% / K")
+_PAN_TEMPERATURE_FIELDS = ("MuISC", "muVocSpec", "muPmpReq")
 DIMENSION_UNITS = {"Width": ("m", "mm"), "Height": ("m", "mm"), "Depth": ("m", "mm"), "Weight": ("kg",)}
 
 
@@ -430,6 +433,9 @@ def _build_zero_template_candidate(
             val /= 100.0
             conversions.append({"field": key, "from": "%", "to": "ratio", "factor": 0.01})
             unit = "ratio"
+        elif component_type == "PAN" and key in _PAN_TEMPERATURE_FIELDS and unit in _PAN_PERCENT_PER_K:
+            conversions.append({"field": key, "from": unit, "to": "pct_per_degC", "factor": 1.0})
+            unit = "pct_per_degC"
         elif key == "ResInterne" and unit == "Ohm":
             val *= 1000.0
             conversions.append({"field": key, "from": "Ohm", "to": "mOhm", "factor": 1000.0})
@@ -495,14 +501,16 @@ def _build_zero_template_candidate(
                 return val * 1000.0
             return val
 
+        cis = pan_technol == "mtCIS"
         text, meta = synthesize_pan_from_datasheet(
             manufacturer=manufacturer, model=model, pnom_w=req("PNom"), isc_a=isc, voc_v=voc,
-            imp_a=req("Imp"), vmp_v=req("Vmp"), width_m=req("Width"), height_m=req("Height"),
+            imp_a=req("Imp"), vmp_v=req("Vmp"),
+            width_m=opt("Width") if cis else req("Width"), height_m=opt("Height") if cis else req("Height"),
             depth_m=opt("Depth", 0.035), weight_kg=opt("Weight", 28.0),
-            n_cells_s=opt_int("NCelS", 72), n_cells_p=opt_int("NCelP", 2), n_diode=opt_int("NDiode", 3),
+            n_cells_s=opt_int("NCelS", None if cis else 72), n_cells_p=opt_int("NCelP", 2), n_diode=opt_int("NDiode", 3),
             mu_isc_ma_per_c=_temp_coeff("MuISC", "mA/degC", ("A_per_degC",), isc),
             mu_voc_mv_per_c=_temp_coeff("muVocSpec", "mV/degC", ("V_per_degC",), voc),
-            mu_pmp_pct_per_c=opt("muPmpReq", -0.32), bifaciality_factor=opt("BifacialityFactor"),
+            mu_pmp_pct_per_c=opt("muPmpReq", None if cis else -0.32), bifaciality_factor=opt("BifacialityFactor"),
             vmax_iec_v=opt("VMaxIEC", 1500.0), vmax_ul_v=opt("VMaxUL", 1500.0),
             technol=pan_technol, cell_technology=cell_technology, iam_preset=iam_preset, source_note=source_note,
             **adv_kwargs,
@@ -637,6 +645,9 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
         return result
 
     fields = {k: (u, ("scalar", k)) for k, u in SCALAR_UNITS[component_type].items()}
+    if component_type == "PAN" and not template_name:
+        for key in _PAN_TEMPERATURE_FIELDS:
+            fields[key] = (SCALAR_UNITS["PAN"][key] + _PAN_PERCENT_PER_K, ("scalar", key))
     fields.update({k: (u, ("commercial", k)) for k, u in DIMENSION_UNITS.items()})
     from pvsyst_auto.workflows.sourced_design import bind_source_values
     binding = bind_source_values(manufacturer_model=f"{manufacturer} {model}", sources=sources,
@@ -668,11 +679,15 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
                     raise FileExistsError("Choose new component and source-record names; already exists: " + path.name)
             source_ids = sorted({item["sourceID"] for item in result["provenance"]})
 
+            pan_technol, technology_source_ids = None, []
+            if component_type == "PAN":
+                pan_technol, technology_source_ids = cited_pan_technology(result["provenance"], sources, model)
             if not template_name:
                 source_note = ("Zero-template datasheet synthesis; cited " + ", ".join(source_ids))[:1000]
-                pan_technol, technology_source_ids = "mtSiMono", []
-                if component_type == "PAN":
-                    pan_technol, technology_source_ids = cited_pan_technology(result["provenance"], sources, model)
+                if component_type == "PAN" and pan_technol is None:
+                    issue("Technol", "Cite unambiguous manufacturer material evidence for the exact PAN model "
+                          "(monocrystalline silicon, polycrystalline silicon, or CIS/CIGS)")
+                    return result
                 candidate, synth_meta, conversions, requested, defaulted_fields = _build_zero_template_candidate(
                     component_type, manufacturer=manufacturer, model=model, values=binding["values"],
                     source_note=source_note, chemistry=chemistry,
@@ -681,7 +696,7 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
                 )
                 if component_type == "PAN" and not technology_source_ids:
                     defaulted_fields["Technol"] = {"value": pan_technol, "unit": None, "impact": "electrical",
-                                                    "reason": "No unambiguous material wording tied to the exact model"}
+                        "reason": "No material supplied. Provisional silicon proxy requires explicit review and acknowledgement"}
                 bom = not candidate.isascii()
                 data, validation, electrical = _validate_candidate_bytes(store, component_type, candidate, bom=bom)
                 diff = "".join(difflib.unified_diff([], candidate.splitlines(keepends=True), fromfile="<zero-template>", tofile=new_name))
@@ -738,6 +753,8 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
             store._require_valid(store._inspect(component_type, original), complete=True)
             blocks = objects(text)
             root, = [b for b in blocks if not b.path]
+            if component_type == "PAN" and (pan_technol is None or (technology_source_ids and root.one("Technol")[1] != pan_technol)):
+                raise ValueError("Template PAN technology conflicts with cited material for the exact target model")
             if len({b.path for b in blocks}) != len(blocks):
                 raise ValueError("Repeated owning object path in template")
             commercial = [b for b in blocks if b.path == COMMERCIAL_PATH]
@@ -843,13 +860,17 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
                 if store._read(original_path) != original:
                     raise ValueError("Template changed while preparing the component")
 
-            result["source_evidence"] = reconstruction_evidence(component_type, model, result, electrical)
+            result["source_evidence"] = reconstruction_evidence(component_type, model, result, electrical, technology_source_ids)
             return _commit_sourced_component(
                 store, component_type, new_name, data, manifest, result,
                 acknowledge_inherited_model=acknowledge_inherited_model,
                 ack_message="Preview the inherited model and explicitly acknowledge it before creation",
                 dry_run=dry_run, issue=issue, before_commit=_ensure_unchanged, verbose=verbose,
             )
+        except CISSynthesisBlocked as exc:
+            issue("Technol", exc)
+            result["synthesis_diagnostics"] = exc.diagnostics
+            result["technology_source_ids"] = technology_source_ids
         except (ValueError, OSError, TypeError) as exc:
             issue("component", exc)
             result["status"] = "failed" if result["stage"] == "creation" else "blocked"

@@ -7,6 +7,7 @@ valid Mode-1 efficiency curves (ProfilPIO) for string/central inverters.
 from __future__ import annotations
 
 import math
+from pvsyst_auto.components.cis import CISSynthesisBlocked, _diagnose_cis_fit
 from typing import Any
 
 from pvsyst_auto.components._physics_calib import (
@@ -119,6 +120,8 @@ def infer_cell_technology(
     """Infer PV cell technology (perc/topcon/hjt/ibc/cdte) for Gamma anchor calibration."""
     if technol == "mtCdTe":
         return "cdte", "technol=mtCdTe"
+    if technol == "mtCIS":
+        return "cis", "technol=mtCIS"
     if technol != "mtSiMono":
         return "perc", f"technol={technol}"
     low = (model or "").lower()
@@ -275,9 +278,9 @@ from pvsyst_auto.components._single_diode_matrix import evaluate_single_diode_ma
 def synthesize_pan_from_datasheet(
     *, manufacturer: str, model: str, pnom_w: float, isc_a: float, voc_v: float,
     imp_a: float, vmp_v: float, width_m: float, height_m: float, depth_m: float = 0.035,
-    weight_kg: float = 28.0, n_cells_s: int = 72, n_cells_p: int = 2, n_diode: int = 3,
+    weight_kg: float = 28.0, n_cells_s: int | None = None, n_cells_p: int = 2, n_diode: int = 3,
     technol: str = "mtSiMono", mu_isc_ma_per_c: float | None = None,
-    mu_voc_mv_per_c: float | None = None, mu_pmp_pct_per_c: float = -0.32,
+    mu_voc_mv_per_c: float | None = None, mu_pmp_pct_per_c: float | None = None,
     bifaciality_factor: float | None = None, vmax_iec_v: float = 1500.0,
     vmax_ul_v: float = 1500.0, cell_technology: str = "auto", iam_preset: str = "auto",
     iam_profile_points: list[tuple[float, float]] | list[list[float]] | None = None,
@@ -289,6 +292,15 @@ def synthesize_pan_from_datasheet(
     """Generate complete PVsyst 8.1.7 UTF-8 CRLF .PAN text from datasheet electrical specs."""
     if technol not in _VALID_TECHNOLS:
         raise ValueError(f"technol must be one of: {', '.join(_VALID_TECHNOLS)}")
+    if technol == "mtCIS":
+        raise CISSynthesisBlocked(_diagnose_cis_fit(
+            pnom=pnom_w, voc=voc_v, isc=isc_a, vmp=vmp_v, imp=imp_a, n_cells_s=n_cells_s,
+            low_light_target=low_light_200_rel_eff_pct,
+            temperature_coefficients={"mu_isc_ma_per_c": mu_isc_ma_per_c, "mu_voc_mv_per_c": mu_voc_mv_per_c,
+                                      "mu_pmp_pct_per_c": mu_pmp_pct_per_c},
+        ))
+    n_cells_s = 72 if n_cells_s is None else n_cells_s
+    mu_pmp_pct_per_c = -0.32 if mu_pmp_pct_per_c is None else mu_pmp_pct_per_c
     pnom_w, isc_a, voc_v, imp_a, vmp_v, width_m, height_m, depth_m, weight_kg, vmax_iec_v, vmax_ul_v = (
         _pos_finite(v, k) for v, k in (
             (pnom_w, "PNom"), (isc_a, "ISC"), (voc_v, "Voc"), (imp_a, "Imp"), (vmp_v, "Vmp"),

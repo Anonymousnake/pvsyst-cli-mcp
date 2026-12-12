@@ -53,6 +53,8 @@ def normalize_fixed(spec: dict) -> dict:
             if len(set(ports)) != 1:
                 raise ValueError('Unequal port loading needs separate uniform subarrays with a shared inverter group')
             row['n_inv_mppt'] = len(ports)
+        if 'independent_mppt' in row and (not fixed or type(row['independent_mppt']) is not bool):
+            raise ValueError('independent_mppt must be a boolean on a fixed array')
         if fixed or purpose == 'as_built':
             if fixed and row.get('orientation_id', 1) != 1:
                 raise ValueError('A fixed project uses orientation_id=1')
@@ -74,26 +76,48 @@ def normalize_fixed(spec: dict) -> dict:
     return {**spec, 'scope': spec.get('scope', 'fixed_unshaded_grid'), 'subarrays': normalized}
 
 
-def fixed_capacity(store, spec, components, target):
+def fixed_capacity(store, spec, components, target, input_report=None):
     from pvsyst_auto.workflows.design_helpers import build_explicit_subarrays_plan, SUBARRAY_ENV_KEYS, _pan_float, _ond_field
     from pvsyst_auto.workflows.utility_validation import _pan_physical_fields, _ond_pnom_kw
     pan, ond = components['PAN'], components['OND']
     env = {k: v for k, v in (spec.get('auto_sizing') or {}).items() if k in SUBARRAY_ENV_KEYS}
+    capacity = spec.get('capacity')
+    if capacity:
+        env = dict(min_ambient_c=capacity['design_min_temperature_c'], min_operating_c=capacity['design_min_operating_temperature_c'],
+                   max_operating_c=capacity['design_max_operating_temperature_c'], voltage_standard=capacity['voltage_standard'])
     pf = _pan_physical_fields(store, pan)
     inv = ond['electrical']
-    if pf.get('Technol') not in (['mtSiMono'], ['mtSiPoly']):
+    if (input_report or {}).get('wiring_search'):
+        e = input_report['wiring_search']['equipment']
+        ratings = input_report['wiring_constraints']
+        capacity = dict(cold_voc_v=e['cold_voc'], hot_vmp_v=e['hot_vmp'], cold_vmp_v=e['cold_vmp'],
+            module_max_operating_current_a=e['hot_imp'], module_max_short_circuit_current_a=e['hot_isc'],
+            mppt_max_operating_current_a=e['i_mppt'], mppt_max_short_circuit_current_a=e['isc_mppt'],
+            max_dc_ac_ratio=2.5, design_min_temperature_c=env.get('min_ambient_c',-10),
+            design_min_operating_temperature_c=env.get('min_operating_c',0),
+            design_max_operating_temperature_c=env.get('max_operating_c',65), design_basis=ratings['rating_reference'])
+    if capacity:
+        from pvsyst_auto.engineering.wiring_search import check_declared_envelope
+        check_declared_envelope(pan['electrical'], inv, capacity)
+    elif pf.get('Technol') not in (['mtSiMono'], ['mtSiPoly']):
         raise ValueError('Fixed explicit wiring needs supported module coefficients. Use a verified electrical envelope for other technologies')
-    if not all((_pan_float(pf, k) or 0) > 0 for k in ('VMax'+env.get('voltage_standard', 'IEC'), 'Voc', 'Vmp', 'ISC', 'Imp')):
+    if not all((_ond_field(pan['electrical'], k) or 0) > 0 for k in ('VMax'+env.get('voltage_standard', 'IEC'), 'Voc', 'Vmp', 'ISC', 'Imp')):
         raise ValueError('Missing module reference currents, voltages or system voltage for the selected standard')
     if not all((_ond_field(inv, k) or 0) > 0 for k in ('VMppMin', 'VMPPMax', 'VAbsMax', 'NbMPPT', 'IDCMax')):
         raise ValueError('Explicit fixed wiring requires inverter MPPT voltage, absolute voltage, port count and DC current data')
     plan = build_explicit_subarrays_plan(store, pan, ond, spec['subarrays'], target_dc_kw=target,
-                                         orientations_count=1, enforce_mppt_window=True, **env)
+                                         orientations_count=1, enforce_mppt_window=True, declared_envelope=capacity, **env)
     if target and abs(target - plan['installed_dc_kw']) > 0.00050001:
         raise ValueError(f"Locked circuits give {plan['installed_dc_kw']} kWp, inconsistent with target_dc_kw={target}")
+    if capacity and not capacity.get('min_dc_ac_ratio', 0) <= plan['installed_dc_kw']/plan['installed_ac_kw'] <= capacity['max_dc_ac_ratio']:
+        raise ValueError('Declared DC/AC limits do not cover the locked wiring')
+    for source, row in zip(spec['subarrays'], plan['subarray_allocations']):
+        row['independent_mppt'] = source.get('independent_mppt', True)
+        if row['independent_mppt'] is False and (plan['mppt_per_inverter'] != 1 or row['n_inv_mppt'] != 1 or row['power_sharing_inverter_id'] >= 0):
+            raise ValueError('Ordinary connection mode requires one inverter with a single MPPT')
     checks = plan['electrical_checks']
     for key in ('beta_vmp_pct_per_c', 'alpha_isc_pct_per_c'):
-        if key not in env:
+        if not capacity and key not in env:
             checks['assumptions'].append(f'{key} uses the crystalline silicon design default')
     if checks['declared_uniform_mppt_isc_limit_a'] is None:
         checks['assumptions'].append('Per-MPPT short-circuit limit is not verified. Confirm the equipment rating')
@@ -121,7 +145,7 @@ def fixed_capacity(store, spec, components, target):
 def synthesize_fixed(store, spec, *, pan_name, ond_name, site_name, met_name, plan, allow_missing_site,
                      allow_missing_met, horizon):
     losses = spec.get('losses') or {}
-    rows = [dict(row, pan_name=pan_name, ond_name=ond_name, independent_mppt=True,
+    rows = [dict(row, pan_name=pan_name, ond_name=ond_name,
                  lid_loss=losses.get('LIDLoss', 0), pmism_mpp=losses.get('PMismMPP'),
                  module_quality_loss=losses.get('ModuleQualityLoss')) for row in plan['subarray_allocations']]
     limits = design_limits(plan['design'])
@@ -147,6 +171,8 @@ def bind_fixed_design(workspace, spec, plan, template, evidence, result):
     """Use content hashes rather than absolute paths. Exclude output location and requested digest."""
     inputs = {k: v for k, v in spec.items() if k not in ('expected_design_digest', 'new_project')}
     hashes = {k: evidence['components'][k]['sha256'] for k in ('PAN', 'OND')}
+    if evidence.get('source_report'):
+        hashes['design_sources'] = evidence['source_report']['binding_sha256']
     if not all(hashes.values()):
         if spec.get('expected_design_digest'):
             raise ValueError('Design digest mismatch. Unverifiable equipment identity')
@@ -195,6 +221,8 @@ def check_fixed_readback(store, project, variant, *, tilt, azimuth, pan, ond, ro
     check('FieldTilt', values['FieldTilt'], tilt, 0.00050001)
     check('FieldAzim', values['FieldAzim'], azimuth, 0.00050001)
     for idx, (sub, row) in enumerate(zip(subs, rows), 1):
+        if 'independent_mppt' in row and bool(int(sub.one('Flags')[1].lstrip('$'), 16) & 0x400) != row['independent_mppt']:
+            raise ValueError('Saved MPPT mode differs from the declared wiring')
         required = {'PVModule': pan, 'GInverter': ond, 'NModSerie': row['n_mod_serie'],
                     'NStringCh': row['n_string_ch'], 'NInverter': row['n_inverter'], 'NInvMPPT': row['n_inv_mppt']}
         if 'power_sharing_inverter_id' in row:

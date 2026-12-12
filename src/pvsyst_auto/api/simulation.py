@@ -265,10 +265,24 @@ def pvsyst_simulate_design(
     ctx: Context | None = None,
 ) -> dict:
     """Use as the default end-to-end entry for ONE new greenfield project (fixed_unshaded_grid, ground_sheds, ground_tracker, ground_dome, or stand_alone off-grid; use pvsyst_run_house_task for 3D rooftop houses).
-    Combines component lookup, zero-template synthesis, sizing, optional 3D terrain/bifacial/MV-HV transformers, weather acquisition/preparation, full-year simulation, optional 3D WebGL preview (preview_html_name), and AutoCAD DXF/SLD export with 3D cabling-loss closed-loop re-simulation (apply_cabling_feedback=true)."""
+    Combines component lookup, zero-template synthesis, sizing, optional 3D terrain/bifacial/MV-HV transformers, weather acquisition/preparation, full-year simulation, optional 3D WebGL preview (preview_html_name), and AutoCAD DXF/SLD export with 3D cabling-loss closed-loop re-simulation (apply_cabling_feedback=true).
+    For reconstruction use purpose=as_built with explicit strings. Optional design_sources binds labelled text and files. wiring searches uniform MPPT connections with declared port limits."""
     from pvsyst_auto.workflows._progress_checkpoint import make_progress
     prog = make_progress(ctx)
     spec_dict = spec.model_dump(exclude_none=True)
+    input_report = None
+    if spec.design_sources or spec.wiring:
+        from pvsyst_auto.workflows._input_resolution import resolve_project_inputs, summarize_sources
+        if spec.design_sources and "mode" not in spec.weather.model_fields_set:
+            spec_dict.get("weather", {}).pop("mode", None)
+        if spec.auto_sizing is not None:
+            spec_dict["auto_sizing"] = spec.auto_sizing.model_dump(exclude_none=True, exclude_unset=True)
+        spec_dict, input_report = resolve_project_inputs(variant_store(), spec_dict)
+        if input_report["issues"]:
+            return {"status": "blocked", "stage": "design_sources", "dry_run": dry_run,
+                    "issues": input_report["issues"], "warnings": input_report["warnings"],
+                    "design_facts": input_report if verbose else summarize_sources(input_report)}
+        spec = SingleDesignRequest.model_validate(spec_dict)
     if spec.subarrays is not None and spec.auto_sizing is not None:
         auto_unset = spec.auto_sizing.model_dump(exclude_unset=True, exclude_none=True)
         if auto_unset:
@@ -310,7 +324,12 @@ def pvsyst_simulate_design(
     solved_preview_scene: dict[str, Any] = {}
     res = resolve_lazy_attr(globals(), "simulate_design", "pvsyst_auto.workflows.design")(
         cli(), variant_store(), spec=spec_dict, dry_run=dry_run, verbose=verbose, preview_scene_out=solved_preview_scene,
+        **({"input_report": input_report} if input_report is not None else {}),
     )
+    if input_report is not None:
+        res["design_facts"] = input_report if verbose else summarize_sources(input_report)
+        if not verbose and res.get("design_evidence"):
+            res["design_evidence"].pop("source_report", None)
     eff_spec = solved_preview_scene.pop("_effective_spec", None) or spec_dict
     prog.report(3, 3, f"Design finished ({res.get('status', 'done')})")
     if res.get("status") not in ("blocked", "error", "failed") and not res.get("sharding_summary"):

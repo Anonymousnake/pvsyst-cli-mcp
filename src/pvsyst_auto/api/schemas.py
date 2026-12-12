@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Annotated, Any, Literal
 from pydantic import Field, StrictBool, StrictFloat, StrictInt, StrictStr, model_validator
 
+from pvsyst_auto.api.schemas_facts import DesignSources
 from pvsyst_auto.api.schemas_economics import (
     BessSizingParams,
     BessVerifyConfig,
@@ -279,12 +280,27 @@ class GroundSubOrientationSpec(_StrictModel):
     base_slope_deg: StrictNum | None = None
 
 
+class WiringConstraints(_StrictModel):
+    """Uniform design search or reconstruction with physical equipment ratings."""
+    purpose: Literal["as_built", "new_design"] | None = None
+    modules_per_string: Annotated[StrictInt, Field(ge=1, le=100)] | None = None
+    module_count: Annotated[StrictInt, Field(ge=1, le=10000000)] | None = None
+    string_count: Annotated[StrictInt, Field(ge=1, le=100000)] | None = None
+    inverter_count: Annotated[StrictInt, Field(ge=1, le=10000)] | None = None
+    available_slots: Annotated[StrictInt, Field(ge=1, le=10000000)] | None = None
+    combiner_boxes: Annotated[StrictInt, Field(ge=0, le=100000)] | None = None
+    mppt_max_operating_current_a: StrictNum | None = None
+    mppt_max_short_circuit_current_a: StrictNum | None = None
+    rating_reference: Annotated[StrictStr, Field(min_length=1, max_length=500)] | None = None
+
+
 class ExplicitSubarraySpec(_StrictModel):
     """Explicit subarray electrical wiring (supports mixed/asymmetric string lengths on shared multi-MPPT inverters)."""
     label: StrictStr | None = None
     n_mod_serie: Annotated[StrictInt, Field(ge=1, le=200)]
     n_string_ch: Annotated[StrictInt, Field(ge=1, le=100000)]
     n_inv_mppt: Annotated[StrictInt, Field(ge=1, le=100000)] | None = None
+    independent_mppt: StrictBool | None = None
     inverter_id: Annotated[StrictStr, Field(min_length=1, max_length=100)] | None = None
     strings_per_mppt: Annotated[list[Annotated[StrictInt, Field(ge=1, le=100000)]], Field(min_length=1, max_length=256)] | None = None
     n_inverter: Annotated[StrictInt, Field(ge=1, le=10000)] = 1
@@ -496,6 +512,8 @@ class SingleDesignRequest(_StrictModel):
     purpose: Literal["as_built", "new_design"] | None = None
     monthly_albedo: Annotated[list[Annotated[StrictNum, Field(ge=0, le=1)]], Field(min_length=12, max_length=12)] | None = None
     input_provenance: DesignInputProvenance | None = None
+    wiring: WiringConstraints | None = None
+    design_sources: DesignSources | None = None
     capacity: CapacityRequest | None = None
     electrical_design: DesignEnvelopeRequest | None = None
     losses: DesignLossRequest | None = None

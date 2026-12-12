@@ -2,6 +2,12 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.64.0 — Source-bound design and constrained electrical sizing
+
+- Resolve labelled plans, model-specific tables and located drawing transcriptions. Expose missing data, conflicting ratings and dependencies before writing a project.
+- Search uniform string and inverter counts against locked equipment, per-port ratings, available slots and combiner constraints. Withhold ambiguous as-built selections.
+- Support existing CIS modules with explicit operating envelopes and ordinary single-port wiring. Expose the stored DC wiring mode and diagnostic-only low-light residuals. See [design sources](docs/design-sources.md).
+
 ## v0.63.0 — Fixed-array reconstruction and metering boundaries
 
 - Build fixed planes from locked, uniform MPPT groups and monthly albedo. Check physical inverter counts, operating limits, the selected standard, the design digest and saved values before simulation.

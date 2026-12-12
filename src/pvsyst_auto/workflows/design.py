@@ -311,7 +311,11 @@ def _validate_spec(spec) -> list[dict]:
         elif not isinstance(raw_subarrays, list) or not 1 <= len(raw_subarrays) <= 32:
             _bad(issues, "subarrays", "spec.subarrays must contain 1..32 subarray entries")
     if raw_subarrays is not None:
-        if sizing_mode == "auto_from_components" or capacity is not None or design is not None:
+        if capacity is not None and scope == SCOPE and spec.get("purpose") == "as_built" and sizing_mode == "strict" and design is None:
+            _check_capacity(capacity, target, issues)
+            if auto_sizing is not None or not _is_number(target):
+                _bad(issues, "capacity", "Locked envelope requires target_dc_kw and no auto_sizing estimates")
+        elif sizing_mode == "auto_from_components" or capacity is not None or design is not None:
             _bad(issues, "subarrays", "spec.subarrays cannot be combined with capacity, electrical_design, or sizing_mode='auto_from_components'")
     elif sizing_mode == "auto_from_components":
         if capacity is not None or design is not None:
@@ -395,7 +399,7 @@ def _identity(selected):
         if not _is_text(item.get("manufacturer")) or not _is_text(item.get("model")):
             return None, f"The selected {kind} declares no manufacturer/model; the unified entry binds one explicit identity label or nothing"
     return f"{pan['manufacturer']} {pan['model']} / {ond['manufacturer']} {ond['model']}", None
-def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_context=None, allow_window_creation=None, verbose=False, preview_scene_out=None) -> DesignFlowResult:
+def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_context=None, allow_window_creation=None, verbose=False, preview_scene_out=None, input_report=None) -> DesignFlowResult:
     result = {"status": "blocked", "stage": "spec", "dry_run": dry_run,
         "execution_preflight_complete": False, "issues": [], "warnings": [], "selected": None,
         "preview": {"discovery": None, "envelope": None, "weather": None, "prepare": None,
@@ -533,7 +537,7 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
         if fixed_wiring:
             from pvsyst_auto.workflows._fixed_design import fixed_capacity
             try:
-                utility_plan = fixed_capacity(store, spec, components, target)
+                utility_plan = fixed_capacity(store, spec, components, target, input_report)
             except (ValueError, KeyError, OSError) as exc:
                 _issue(result, "subarrays", exc)
                 return _stop(result, "design_envelope")
@@ -672,6 +676,11 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
             return _stop(result, "horizon")
     try:
         evidence = result["design_evidence"] = design_evidence(store, spec, components)
+        if input_report is not None:
+            from pvsyst_auto.workflows._input_resolution import bind_source_evidence
+            bind_source_evidence(input_report, spec, components)
+            evidence["source_report"] = input_report
+            _inherit(result, {"warnings": input_report["warnings"]}, "design_sources")
         if scope == SCOPE:
             from pvsyst_auto.workflows._fixed_design import bind_fixed_design
             bind_fixed_design(cli.workspace, spec, utility_plan or flat_capacity, template, evidence, result)
@@ -682,7 +691,7 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
     rebuilt = bool(evidence["reconstructed_components"])
     if rebuilt:
         result["warnings"].append(RECONSTRUCTION_WARNING)
-    manifest_name, inherited_review = weather.get("weather_manifest_name") or "", auto_sizing_review or rebuilt
+    manifest_name, inherited_review = weather.get("weather_manifest_name") or "", auto_sizing_review or rebuilt or bool(input_report and input_report["review_required"])
     acquired_loc = None
     def _resolve_hz(acq_loc=None):
         if spec.get("horizon") is None and weather.get("fetch_horizon") is not True:
@@ -866,10 +875,10 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
     result["status"] = "needs_review" if inherited_review or simulation["status"] == "needs_review" else ("prepared" if prepare_only else "completed")
     result["stage"] = simulation.get("stage") or ("prepared" if prepare_only else "completed")
     return result
-def simulate_design(cli, store, *, spec: dict, dry_run=True, allow_window_creation=None, verbose=False, preview_scene_out=None) -> DesignFlowResult:
+def simulate_design(cli, store, *, spec: dict, dry_run=True, allow_window_creation=None, verbose=False, preview_scene_out=None, input_report=None) -> DesignFlowResult:
     """Run the unified single-project design flow for one workspace."""
     with store.lock:
-        return compact_design_response(_design_flow(cli, store, spec, dry_run, allow_window_creation=allow_window_creation, verbose=verbose, preview_scene_out=preview_scene_out), verbose=verbose)
+        return compact_design_response(_design_flow(cli, store, spec, dry_run, allow_window_creation=allow_window_creation, verbose=verbose, preview_scene_out=preview_scene_out, input_report=input_report), verbose=verbose)
 def prepare_design_project(cli, store, *, spec: dict, dry_run=True, source_context=None, allow_window_creation=None, verbose=False) -> DesignFlowResult:
     """Prepare without an annual run; optional already-bound source provenance stays metadata."""
     with store.lock:

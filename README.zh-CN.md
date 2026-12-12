@@ -12,6 +12,8 @@ Windows 下配合本地 PVsyst 8 使用的 **100% 纯无头化（Headless）** M
 
 `pvsyst_simulate_design` 支持按已建电站接线生成固定阵列、逐月反照率和子阵等效电阻。使用预检返回的指纹约束正式仿真，核对保存值。见[固定阵列示例](docs/workflows-guide.md#明确接线的固定阵列)。
 
+[从规格书、设备表与单线图摘录提取设计参数](docs/design-sources.md)。使用 `pvsyst_suggest_sizing(wiring=...)` 核对锁定接线、每路电流和可用位置。
+
 ## 常用任务入口
 
 | 要做的事 | 入口工具 | 详细文档 |

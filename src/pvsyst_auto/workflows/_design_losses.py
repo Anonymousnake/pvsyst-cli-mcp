@@ -381,8 +381,19 @@ def build_loss_baseline_disclosure(
         "source": dc_src,
     }
 
+    modes = []
+    for sub in subs:
+        try:
+            modes.append("percent" if int(sub.one("Flags")[1].removeprefix("$"), 16) & 1 else "resistance")
+        except (ValueError, KeyError):
+            modes.append("unknown")
+    dc_out["saved_mode"] = modes[0] if len(set(modes)) == 1 else modes or None
+    if "dc_wiring_loss_pct" in exp:
+        dc_out["requested_mode"] = "percent"
+        dc_out["conversion_basis"] = "PAN one-diode STC MPP, or nominal STC when solving the MPP is unavailable"
     if dc_wiring_readback is not None:
         dc_out.update(dc_wiring_readback)
+        dc_out["requested_mode"] = "resistance"
 
     disclosure: dict[str, Any] = {
         "soiling": soil_out,

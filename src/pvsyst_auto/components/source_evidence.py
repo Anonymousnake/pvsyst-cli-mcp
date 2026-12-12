@@ -9,6 +9,10 @@ _RECONSTRUCTIONS = ("exact_model_reconstruction", "series_proxy", "unverified")
 _PROXY = re.compile(r"\b(?:proxy|surrogate|substitute)\b", re.IGNORECASE)
 _POLY = re.compile(r"\b(?:poly|polycrystalline|multicrystalline)\b", re.IGNORECASE)
 _MONO = re.compile(r"\b(?:mono|monocrystalline)\b", re.IGNORECASE)
+_CIS = re.compile(
+    r"\b(?:CIS|CIGS|CuInSe2|copper[\s-]+indium(?:[\s-]+gallium)?[\s-]+(?:di)?selenide)\b"
+    r"|\bCu\(In\s*,\s*Ga\)Se[2₂]\b", re.IGNORECASE,
+)
 _OND_LIMITS = ("phases", "PNomConv", "PMaxOUT", "VOutConv", "VMppMin", "VMPPMax", "VAbsMax",
                "NbMPPT", "NbInputs", "IDCMax", "IMaxDC", "NbInputsMain", "NbInputsSec", "IscMaxMain", "IscMaxSec")
 
@@ -19,22 +23,35 @@ def _exact_model(record: dict, model: str) -> bool:
             and " ".join(source_model.casefold().split()) == " ".join(model.casefold().split()))
 
 
-def cited_pan_technology(provenance: list[dict], sources: dict, model: str) -> tuple[str, list[str]]:
+def cited_pan_technology(provenance: list[dict], sources: dict, model: str) -> tuple[str | None, list[str]]:
     """Use explicit material wording from a cited document bound to the full model."""
     matches: dict[str, set[str]] = {}
+    material_claim = False
+    unsupported = False
     for record in provenance:
-        if record.get("kind") != "manufacturer" or not _exact_model(record, model):
+        if record.get("kind") != "manufacturer":
             continue
         source_id = record["sourceID"]
         source = sources[source_id]
         citation = f"{source.get('title', '')}\n{source.get('text', '')}"
-        for pattern, value in ((_POLY, "mtSiPoly"), (_MONO, "mtSiMono")):
+        if re.search(r"(?i)\b(?:cell (?:type|technology|material)|thin[- ]film|semiconductor|CIS|CIGS|CdTe|amorphous|perovskite|GaAs|polycrystalline|multicrystalline)\b|薄膜|电池材料|电池类型", citation):
+            material_claim = True
+        if re.search(r"(?i)\b(?:CdTe|amorphous|perovskite|GaAs|unverified semiconductor)\b|非晶硅|碲化镉", citation):
+            unsupported = True
+        if not _exact_model(record, model):
+            continue
+        for pattern, value in ((_POLY, "mtSiPoly"), (_MONO, "mtSiMono"), (_CIS, "mtCIS")):
+            if pattern is _MONO and re.search(r"(?i)\bTOPCon\b", citation) and not _POLY.search(citation):
+                matches.setdefault(value, set()).add(source_id)
             if pattern.search(citation):
                 matches.setdefault(value, set()).add(source_id)
+    if unsupported:
+        return None, []
     if len(matches) == 1:
         value, source_ids = next(iter(matches.items()))
         return value, sorted(source_ids)
-    return "mtSiMono", []
+    # Preserve the pre-existing, explicitly disclosed provisional model only when material is absent.
+    return (None if matches or material_claim else "mtSiMono"), []
 
 
 def reconstruction_evidence(kind: str, model: str, result: dict, electrical: dict | None,

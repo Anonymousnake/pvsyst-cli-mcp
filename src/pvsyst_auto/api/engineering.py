@@ -30,6 +30,7 @@ from pvsyst_auto.api.schemas import (
     P50P90Spec,
     ReportScenarioInput,
     SingleDesignRequest,
+    WiringConstraints,
     StrictNum,
     TrackingControls,
     TransformersConfig,
@@ -134,6 +135,7 @@ def pvsyst_suggest_sizing(
     beta_vmp_pct_per_c: StrictNum | None = None,
     alpha_isc_pct_per_c: StrictNum | None = None,
     allow_asymmetric_mppt: StrictBool = True,
+    wiring: WiringConstraints | None = None,
     catalog_selection: dict[StrictStr, Any] | None = None,
     pvc_name: StrictStr | None = None,
     pvc_orientation_tolerance_deg: StrictNum = 3.0,
@@ -141,6 +143,15 @@ def pvsyst_suggest_sizing(
 ) -> dict:
     """Read-only sizing assistant: derive recommended series/parallel/inverter counts and a drop-in
     capacity envelope from PAN/OND files, catalog selection, or a workspace .pvc 3D multi-orientation scene (pvc_name)."""
+    if wiring is not None:
+        if pvc_name is not None or catalog_selection is not None:
+            raise ValueError("Uniform wiring constraints require one specified PAN/OND pair")
+        from pvsyst_auto.engineering.wiring_search import solve_wiring
+        return solve_wiring(variant_store(), pan_name=pan_name, ond_name=ond_name, target_dc_kw=target_dc_kw,
+            wiring=wiring.model_dump(exclude_none=True), voltage_standard=voltage_standard,
+            min_ambient_c=min_ambient_c, min_operating_c=min_operating_c, max_operating_c=max_operating_c,
+            min_dc_ac_ratio=min_dc_ac_ratio, max_dc_ac_ratio=max_dc_ac_ratio, capacity_tolerance_pct=capacity_tolerance_pct,
+            beta_voc_pct_per_c=beta_voc_pct_per_c, beta_vmp_pct_per_c=beta_vmp_pct_per_c, alpha_isc_pct_per_c=alpha_isc_pct_per_c)
     if pvc_name is not None:
         if catalog_selection is not None:
             raise ValueError("Provide either pvc_name or catalog_selection, not both")

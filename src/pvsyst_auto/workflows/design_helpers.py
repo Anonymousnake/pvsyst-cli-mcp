@@ -54,6 +54,7 @@ def build_explicit_subarrays_plan(
     max_operating_c: float = 65.0,
     orientations_count: int | None = None,
     enforce_mppt_window: bool = False,
+    declared_envelope: dict | None = None,
     sub_orientations: list[dict] | None = None,
     voltage_standard: str = "IEC",
     beta_voc_pct_per_c: float | None = None,
@@ -102,14 +103,20 @@ def build_explicit_subarrays_plan(
     nb_inputs = _ond_field(ond_elec, "NbInputs")
 
     assumptions: list[str] = []
-    beta_voc_pct = _infer_beta_voc_pct(pan_fields, voc_stc, beta_voc_pct_per_c, assumptions) if (voc_stc and voc_stc > 0) else -0.28
-    beta_vmp_pct = finite_number(beta_vmp_pct_per_c, "beta_vmp_pct_per_c", minimum=-1.0, maximum=-0.05) if beta_vmp_pct_per_c is not None else DEFAULT_BETA_VMP_PCT_PER_C
-    alpha_isc_pct = finite_number(alpha_isc_pct_per_c, "alpha_isc_pct_per_c", minimum=0.0, maximum=0.3) if alpha_isc_pct_per_c is not None else DEFAULT_ALPHA_ISC_PCT_PER_C
-    cold_voc_mod = max(voc_stc, voc_stc * (1.0 + (beta_voc_pct / 100.0) * (t_min - 25.0))) if voc_stc else None
-    cold_vmp_mod = max(vmp_stc, vmp_stc * (1.0 + (beta_vmp_pct / 100.0) * (t_op_min - 25.0))) if vmp_stc else None
-    hot_vmp_mod = min(vmp_stc, vmp_stc * (1.0 + (beta_vmp_pct / 100.0) * (t_op_max - 25.0))) if vmp_stc else None
-    mod_op_a = max(imp_stc, imp_stc * (1.0 + (alpha_isc_pct / 100.0) * max(0.0, t_op_max - 25.0))) if imp_stc else None
-    mod_sc_a = max(isc_stc, isc_stc * (1.0 + (alpha_isc_pct / 100.0) * max(0.0, t_op_max - 25.0))) if isc_stc else None
+    if declared_envelope:
+        cold_voc_mod, hot_vmp_mod, cold_vmp_mod, mod_op_a, mod_sc_a = (declared_envelope[k] for k in (
+            "cold_voc_v", "hot_vmp_v", "cold_vmp_v", "module_max_operating_current_a", "module_max_short_circuit_current_a"))
+        beta_voc_pct = None
+        assumptions.append(declared_envelope["design_basis"])
+    else:
+        beta_voc_pct = _infer_beta_voc_pct(pan_fields, voc_stc, beta_voc_pct_per_c, assumptions) if (voc_stc and voc_stc > 0) else -0.28
+        beta_vmp_pct = finite_number(beta_vmp_pct_per_c, "beta_vmp_pct_per_c", minimum=-1.0, maximum=-0.05) if beta_vmp_pct_per_c is not None else DEFAULT_BETA_VMP_PCT_PER_C
+        alpha_isc_pct = finite_number(alpha_isc_pct_per_c, "alpha_isc_pct_per_c", minimum=0.0, maximum=0.3) if alpha_isc_pct_per_c is not None else DEFAULT_ALPHA_ISC_PCT_PER_C
+        cold_voc_mod = max(voc_stc, voc_stc * (1.0 + (beta_voc_pct / 100.0) * (t_min - 25.0))) if voc_stc else None
+        cold_vmp_mod = max(vmp_stc, vmp_stc * (1.0 + (beta_vmp_pct / 100.0) * (t_op_min - 25.0))) if vmp_stc else None
+        hot_vmp_mod = min(vmp_stc, vmp_stc * (1.0 + (beta_vmp_pct / 100.0) * (t_op_max - 25.0))) if vmp_stc else None
+        mod_op_a = max(imp_stc, imp_stc * (1.0 + (alpha_isc_pct / 100.0) * max(0.0, t_op_max - 25.0))) if imp_stc else None
+        mod_sc_a = max(isc_stc, isc_stc * (1.0 + (alpha_isc_pct / 100.0) * max(0.0, t_op_max - 25.0))) if isc_stc else None
 
     declared_uniform_isc_a: float | None = None
     try:
@@ -130,6 +137,11 @@ def build_explicit_subarrays_plan(
         est_mppt = max((mod_op_a or 15.0) * 2.0, (pnom_ac_kw * 1000.0 * 1.6) / (mppt_per_inv * v_ref_dc))
         mppt_op_limit_a = est_mppt
         inv_op_limit_a = est_mppt * mppt_per_inv
+
+    if declared_envelope:
+        mppt_op_limit_a = declared_envelope["mppt_max_operating_current_a"]
+        requested_short = declared_envelope["mppt_max_short_circuit_current_a"]
+        declared_uniform_isc_a = min(requested_short, declared_uniform_isc_a or requested_short)
 
     # Auto-split any single dedicated subarray whose string count is not evenly divisible by total MPPTs
     # into physically verified uniform + power-sharing subarrays before running full electrical validation.
@@ -232,13 +244,15 @@ def build_explicit_subarrays_plan(
                     f"{pfx}: operating string Vmp ({n_mod * hot_vmp_mod:.1f}..{n_mod * cold_vmp_mod:.1f} V for {n_mod} in series) "
                     f"lies outside inverter MPPT window [{vmpp_min:.0f}, {vmpp_max:.0f}] V."
                 )
+        if declared_envelope and ps_id < 0 and n_str * mod_op_a > n_inv * inv_op_limit_a + 1e-9:
+            raise ElectricalLimitError(f"{pfx}: DC operating current exceeds declared inverter limit")
         str_per_mppt = n_str / n_mppt
-        if mod_op_a is not None and str_per_mppt * mod_op_a > mppt_op_limit_a * 1.001:
+        if mod_op_a is not None and str_per_mppt * mod_op_a > mppt_op_limit_a * (1 if enforce_mppt_window else 1.001):
             raise ElectricalLimitError(
                 f"{pfx}: per-MPPT operating current ({str_per_mppt * mod_op_a:.1f} A for {str_per_mppt:g} string(s)/MPPT) "
                 f"exceeds inverter per-MPPT limit ({mppt_op_limit_a:.1f} A)"
             )
-        if declared_uniform_isc_a is not None and mod_sc_a is not None and str_per_mppt * mod_sc_a > declared_uniform_isc_a * 1.001:
+        if declared_uniform_isc_a is not None and mod_sc_a is not None and str_per_mppt * mod_sc_a > declared_uniform_isc_a * (1 if enforce_mppt_window else 1.001):
             raise ElectricalLimitError(
                 f"{pfx}: per-MPPT short-circuit current ({str_per_mppt * mod_sc_a:.1f} A) "
                 f"exceeds declared OND IscMax ({declared_uniform_isc_a:.1f} A)"
@@ -339,7 +353,7 @@ def build_explicit_subarrays_plan(
             "voltage_limit_v": v_abs_limit,
             "beta_voc_pct_per_c": beta_voc_pct,
             "mppt_operating_current_limit_a": mppt_op_limit_a,
-            "mppt_current_basis": "IDCMax_divided_by_NbMPPT" if idc_max and idc_max > 0 else "estimated",
+            "mppt_current_basis": "declared_envelope" if declared_envelope else "IDCMax_divided_by_NbMPPT" if idc_max and idc_max > 0 else "estimated",
             "declared_uniform_mppt_isc_limit_a": declared_uniform_isc_a,
             "assumptions": assumptions,
         },

@@ -9,6 +9,10 @@ import re
 from pvsyst_auto.pvobject import objects, pan_validation_fields, replace_value, root_block
 from pvsyst_auto.components.store import electrical_inventory
 from pvsyst_auto.engineering.asymmetric_sizing import search_asymmetric_mppt
+from pvsyst_auto.engineering.component_limits import (
+    DEFAULT_BETA_VOC_PCT_PER_C, DEFAULT_BETA_VMP_PCT_PER_C, DEFAULT_ALPHA_ISC_PCT_PER_C,
+    _inspect_ond_mppt_limits, _resolve_loose_component, _infer_beta_voc_pct,
+)
 from pvsyst_auto.project.circuit import circuit_nodes, inventory, positive_integer, resize_capacity
 from pvsyst_auto.validation import (
     append_issue as _issue, append_warning as _warn, finite_number as _finite,
@@ -24,6 +28,23 @@ NUMBERS = (
     "design_min_temperature_c", "design_min_operating_temperature_c", "design_max_operating_temperature_c",
 )
 CAPACITY_NUMBERS = NUMBERS
+_CRYSTALLINE_PAN = ("mtSiMono", "mtSiPoly")
+_SUPPORTED_EXPLICIT_PAN = (*_CRYSTALLINE_PAN, "mtCIS")
+
+
+def _capacity_technology(technology):
+    if technology not in _SUPPORTED_EXPLICIT_PAN:
+        raise ValueError("Require a PAN declaring exactly one supported technology (mtSiMono, mtSiPoly or mtCIS)")
+    return technology
+
+
+def _require_crystalline_estimate(pan_fields):
+    technologies = pan_fields.get("Technol", [])
+    if technologies == ["mtCIS"]:
+        raise ValueError("mtCIS requires a full explicit capacity envelope: cold Voc, cold/hot Vmp, "
+                         "module and per-MPPT operating/short-circuit currents, temperatures and voltage standard")
+    if len(technologies) != 1 or technologies[0] not in _CRYSTALLINE_PAN:
+        raise ValueError("Automatic envelope estimation requires a PAN declaring mtSiMono or mtSiPoly")
 
 
 def _candidate_inverter_counts(ideal: float, *, need_even_count: bool) -> set[int]:
@@ -142,8 +163,11 @@ def plan_capacity(store, lines, array_id, pan, inverter, request, *, require_eve
             raise ValueError("Template must populate every hardware MPPT; partial power budgets are not inferred")
         voltage_min, voltage_max, absolute_max = (declared(n) for n in ("VMppMin", "VMPPMax", "VAbsMax"))
         ac_kw = declared("PNomConv")
-        if pan["Technol"] not in (["mtSiMono"], ["mtSiPoly"]) or float(pan["GRef"][0]) != 1000 or float(pan["TRef"][0]) != 25:
-            raise ValueError("Require crystalline PAN with GRef=1000 W/m2 and TRef=25 degC")
+        technologies = pan.get("Technol", [])
+        _capacity_technology(technologies[0] if len(technologies) == 1 else None)
+        if (len(pan.get("GRef", [])) != 1 or len(pan.get("TRef", [])) != 1
+                or float(pan["GRef"][0]) != 1000 or float(pan["TRef"][0]) != 25):
+            raise ValueError("Require PAN with GRef=1000 W/m2 and TRef=25 degC")
         module_limit_values = pan.get("VMax" + values["voltage_standard"], [])
         if len(module_limit_values) != 1:
             raise ValueError("Require one PAN module-system voltage rating for the selected standard")
@@ -391,6 +415,12 @@ def prepare_design_envelope(module_electrical, inverter_electrical, request):
         _issue(result, "design_basis_extra", "Use printable text up to 2000 characters")
         design_basis_extra = None
 
+    technol_field = (module_electrical or {}).get("fields", {}).get("Technol", {})
+    try:
+        technology = _capacity_technology(technol_field.get("value") if technol_field.get("status") == "declared" else None)
+    except ValueError as exc:
+        _issue(result, "module.Technol", str(exc))
+        return result
     voc_ref = _read_declared(module_electrical, "Voc", "module.Voc", result)
     vmp_ref = _read_declared(module_electrical, "Vmp", "module.Vmp", result)
     imp_ref = _read_declared(module_electrical, "Imp", "module.Imp", result)
@@ -398,6 +428,8 @@ def prepare_design_envelope(module_electrical, inverter_electrical, request):
     gref = _read_declared(module_electrical, "GRef", "module.GRef", result)
     tref = _read_declared(module_electrical, "TRef", "module.TRef", result, positive=False)
     _read_declared(module_electrical, "PNom", "module.PNom", result)
+    if technology == "mtCIS" and (gref != 1000 or tref != 25):
+        _issue(result, "module.reference", "mtCIS requires PAN with GRef=1000 W/m2 and TRef=25 degC")
     if gref is not None and abs(gref - 1000.0) > 1e-9:
         _warn(result, "module.GRef", "The module reference irradiance is not 1000 W/m2; template capacity planning requires a 1000 W/m2 reference module")
     inverter_reference = {n: {k: item.get(k) for k in ("value", "unit", "status", "path")}
@@ -474,10 +506,10 @@ def prepare_design_envelope(module_electrical, inverter_electrical, request):
     beta_vmp = _coefficient(coefficients.get("beta_vmp"), "coefficients.beta_vmp", result, VOLTAGE_UNITS, vmp_ref or 1.0, True)
     alpha_isc = _coefficient(coefficients.get("alpha_isc"), "coefficients.alpha_isc", result, CURRENT_UNITS, isc_ref or 1.0, False)
     alpha_imp = _coefficient(coefficients.get("alpha_imp"), "coefficients.alpha_imp", result, CURRENT_UNITS, imp_ref or 1.0, False)
-    if "cold_voc_v" not in direct_voltage and beta_voc is None:
+    if technology != "mtCIS" and "cold_voc_v" not in direct_voltage and beta_voc is None:
         _issue(result, "coefficients.beta_voc", "Supply beta_voc with an explicit unit, or provide envelope.cold_voc_v from the manufacturer")
     for k in ("cold_vmp_v", "hot_vmp_v"):
-        if k not in direct_voltage and beta_vmp is None:
+        if technology != "mtCIS" and k not in direct_voltage and beta_vmp is None:
             _issue(result, "coefficients.beta_vmp", f"Supply beta_vmp with an explicit unit, or provide envelope.{k} from the manufacturer; a Pmax coefficient is not a Vmp coefficient")
 
     module_limits, mppt_limits = request.get("module_limits"), request.get("mppt_limits")
@@ -491,9 +523,16 @@ def prepare_design_envelope(module_electrical, inverter_electrical, request):
     module_operating = _declared_limit(module_limits, "max_operating_current_a", "module_limits.max_operating_current_a", result)
     mppt_operating = _declared_limit(mppt_limits, "max_operating_current_a", "mppt_limits.max_operating_current_a", result)
     mppt_short = _declared_limit(mppt_limits, "max_short_circuit_current_a", "mppt_limits.max_short_circuit_current_a", result)
-    if (not isinstance(module_limits, dict) or "max_short_circuit_current_a" not in module_limits) and alpha_isc is None:
+    if technology == "mtCIS":
+        for name in ENVELOPE_KEYS:
+            if name not in direct_voltage:
+                _issue(result, "envelope." + name, "mtCIS requires this directly declared voltage bound")
+        for name, value in (("max_short_circuit_current_a", module_short), ("max_operating_current_a", module_operating)):
+            if value is None:
+                _issue(result, "module_limits." + name, "mtCIS requires this directly declared module current bound")
+    if technology != "mtCIS" and (not isinstance(module_limits, dict) or "max_short_circuit_current_a" not in module_limits) and alpha_isc is None:
         _issue(result, "module_limits.max_short_circuit_current_a", "Provide the manufacturer maximum short-circuit current directly, or supply alpha_isc with an explicit unit")
-    if (not isinstance(module_limits, dict) or "max_operating_current_a" not in module_limits) and alpha_imp is None:
+    if technology != "mtCIS" and (not isinstance(module_limits, dict) or "max_operating_current_a" not in module_limits) and alpha_imp is None:
         _issue(result, "module_limits.max_operating_current_a", "Provide the manufacturer maximum operating current directly, or supply alpha_imp with an explicit unit; the Isc coefficient is not substituted for Imp")
     for key, val in (("max_operating_current_a", mppt_operating), ("max_short_circuit_current_a", mppt_short)):
         if val is None and (not isinstance(mppt_limits, dict) or key not in mppt_limits):
@@ -508,7 +547,7 @@ def prepare_design_envelope(module_electrical, inverter_electrical, request):
         for key in sorted(irradiance.keys() - IRRADIANCE_KEYS):
             _issue(result, "effective_irradiance." + str(key), "Unknown effective irradiance input")
     e_max = rear_gain = None
-    needs_irradiance = not (isinstance(module_limits, dict) and "max_short_circuit_current_a" in module_limits and "max_operating_current_a" in module_limits)
+    needs_irradiance = technology != "mtCIS" and not (isinstance(module_limits, dict) and "max_short_circuit_current_a" in module_limits and "max_operating_current_a" in module_limits)
     if needs_irradiance:
         if "max_irradiance_w_m2" not in irradiance:
             _issue(result, "effective_irradiance.max_irradiance_w_m2", "Declare the maximum effective irradiance for this design; the module reference irradiance is not a maximum-irradiance envelope")
@@ -580,6 +619,14 @@ def prepare_design_envelope(module_electrical, inverter_electrical, request):
                   + f"; {irr_text}; module_current={module_operating_source}/{module_short_source}"
                   + "; mppt_current=direct manufacturer per-MPPT limits; method is a public linear temperature relation, not the native one-diode fitting"
                   + (f"; {design_basis_extra.strip()}" if design_basis_extra else ""))
+    method = "public linear temperature envelope"
+    formulas = {n: FORMULAS[n] for n in ENVELOPE_KEYS + tuple(n for n in FORMULAS if n.startswith("module_"))}
+    if technology == "mtCIS":
+        method = "directly declared CIS/CIGS electrical envelope"
+        formulas = {}
+        basis_text = (f"{method} for {manufacturer_model}; Tmin_basis={basis}; "
+                      "direct module voltage/current and inverter per-MPPT current boundaries"
+                      + (f"; {design_basis_extra.strip()}" if design_basis_extra else ""))
     if len(basis_text) > MAX_TEXT:
         basis_text = basis_text[:MAX_TEXT]
         _warn(result, "design_basis", "The composed design basis was truncated to 2000 characters")
@@ -602,75 +649,13 @@ def prepare_design_envelope(module_electrical, inverter_electrical, request):
     unused = (sorted({i.get("field") for i in (module_electrical or {}).get("unverified", []) if i.get("field")})
               + sorted({i.get("field") for i in (inverter_electrical or {}).get("unverified", []) if i.get("field")}))
     result.update(status="ready", capacity=capacity, envelope_mode=mode, provenance={
-        "method": "public linear temperature envelope", "envelope_mode": mode, "selected_component": manufacturer_model,
+        "method": method, "envelope_mode": mode, "selected_component": manufacturer_model,
         "module_reference": {n: module_electrical["fields"].get(n) for n in MODULE_STC}, "inverter_reference": inverter_reference,
-        "formulas": {n: FORMULAS[n] for n in ENVELOPE_KEYS + tuple(n for n in FORMULAS if n.startswith("module_"))},
+        "formulas": formulas,
         "sources": sources, "unused_serialized_fields": unused})
     return result
 
 # --------------------------------------------------------------------- sizing assistant
-DEFAULT_BETA_VOC_PCT_PER_C, DEFAULT_BETA_VMP_PCT_PER_C, DEFAULT_ALPHA_ISC_PCT_PER_C = -0.30, -0.35, 0.05
-_ASYMMETRIC_MPPT_PAIRS = (
-    ("IscMaxMain", "IscMaxSec", "A"), ("IMaxMain", "IMaxSec", "A"), ("IMaxDCMain", "IMaxDCSec", "A"),
-    ("IDCMaxMain", "IDCMaxSec", "A"), ("PNomMain", "PNomSec", "kW"), ("PMaxMain", "PMaxSec", "kW"),
-    ("NbInputsMain", "NbInputsSec", "inputs"), ("NbMPPTMain", "NbMPPTSec", "MPPTs"),
-)
-
-
-def _inspect_ond_mppt_limits(ond_text: str) -> tuple[list[str], float | None]:
-    fields: dict[str, list[float]] = {}
-    for block in objects(ond_text):
-        if block.path not in ("", "Converter"):
-            continue
-        for key, entries in block.fields.items():
-            for _, raw in entries:
-                try:
-                    if math.isfinite(val := float(raw)):
-                        fields.setdefault(key, []).append(val)
-                except ValueError:
-                    pass
-    issues: list[str] = []
-    for main_key, sec_key, unit in _ASYMMETRIC_MPPT_PAIRS:
-        main_vals, sec_vals = [v for v in fields.get(main_key, ()) if v > 0], [v for v in fields.get(sec_key, ()) if v > 0]
-        if main_vals and sec_vals and not math.isclose(main_vals[0], sec_vals[0], rel_tol=1e-9, abs_tol=1e-9):
-            issues.append(f"OND declares asymmetric MPPT limits ({main_key}={main_vals[0]:g} {unit} != {sec_key}={sec_vals[0]:g} {unit}); uniform per-MPPT sizing cannot guarantee every input stays within rating")
-        elif sec_vals and not main_vals:
-            issues.append(f"OND declares secondary MPPT limit {sec_key}={sec_vals[0]:g} {unit} without a matching {main_key}; uniform per-MPPT sizing cannot assume equal inputs")
-    isc_main, isc_sec = [v for v in fields.get("IscMaxMain", ()) if v > 0], [v for v in fields.get("IscMaxSec", ()) if v > 0]
-    uniform_isc = isc_main[0] if (isc_main and ((isc_sec and math.isclose(isc_main[0], isc_sec[0], rel_tol=1e-9, abs_tol=1e-9)) or not isc_sec)) else None
-    return issues, uniform_isc
-
-
-def _resolve_loose_component(components, kind: str, filename: str) -> tuple[Path, str, str]:
-    for library in ("workspace", "builtin"):
-        if not (library == "builtin" and components.builtin is None) and (path := components._path(kind, filename, library)).is_file():
-            raw = components._read(path)
-            components._require_valid(components._inspect(kind, raw), complete=True)
-            return path, library, raw.decode("utf-8-sig")
-    raise FileNotFoundError(f"No readable loose {kind} file {filename!r} found in workspace or builtin library; sizing estimation requires readable text PAN and OND files")
-
-
-def _infer_beta_voc_pct(pan_fields: dict, voc: float, caller_pct: float | None, assumptions: list[str]) -> float:
-    if caller_pct is not None:
-        val = _finite(caller_pct, "beta_voc_pct_per_c", minimum=-1.0, maximum=-0.05)
-        assumptions.append(f"beta_voc={val:.3f} %/degC (caller-supplied)")
-        return val
-    raw_list = pan_fields.get("muVocSpec") or []
-    if len(raw_list) == 1:
-        try:
-            raw_val = float(raw_list[0])
-            if math.isfinite(raw_val) and raw_val < 0:
-                v_per_c = raw_val / 1000.0 if abs(raw_val) > 1.0 else raw_val
-                pct = (v_per_c / voc) * 100.0
-                if -0.60 <= pct <= -0.15:
-                    assumptions.append(f"beta_voc={pct:.3f} %/degC derived from PAN muVocSpec={raw_val} ({'mV/degC' if abs(raw_val) > 1.0 else 'V/degC'}) / Voc={voc:.2f} V")
-                    return pct
-        except ValueError:
-            pass
-    assumptions.append(f"beta_voc={DEFAULT_BETA_VOC_PCT_PER_C:.3f} %/degC (standard c-Si default; PAN muVocSpec absent or out of range)")
-    return DEFAULT_BETA_VOC_PCT_PER_C
-
-
 def inspect_pan_ond_envelope(
     store, *, pan_name: str, ond_name: str, voltage_standard: str = "IEC",
     min_ambient_c: float = -10.0, min_operating_c: float = 0.0, max_operating_c: float = 65.0,
@@ -697,6 +682,7 @@ def inspect_pan_ond_envelope(
         pan_path, pan_lib, pan_text = _resolve_loose_component(store.components, "PAN", pan_name)
         ond_path, ond_lib, ond_text = _resolve_loose_component(store.components, "OND", ond_name)
         pan_elec, ond_elec, pan_fields = electrical_inventory("PAN", pan_text), electrical_inventory("OND", ond_text), pan_validation_fields(pan_text)
+        _require_crystalline_estimate(pan_fields)
         _req = lambda inv, name, kind: float(inv["fields"][name]["value"]) if isinstance((inv.get("fields") or {}).get(name), dict) and inv["fields"][name].get("status") == "declared" else (_ for _ in ()).throw(ValueError(f"{kind} does not declare a valid positive {name}"))
         pnom_w, voc, vmp, imp, isc, v_max_mod = (_req(pan_elec, k, "PAN") for k in ("PNom", "Voc", "Vmp", "Imp", "ISC", "VMax" + voltage_standard))
         pnom_ac, vmpp_min, vmpp_max, vabs_max = (_req(ond_elec, k, "OND") for k in ("PNomConv", "VMppMin", "VMPPMax", "VAbsMax"))
@@ -772,6 +758,12 @@ def suggest_sizing(
         pan_elec, ond_elec, pan_fields = electrical_inventory("PAN", pan_text), electrical_inventory("OND", ond_text), pan_validation_fields(pan_text)
     except (ValueError, OSError) as exc:
         issue("components", str(exc))
+        return result
+
+    try:
+        _require_crystalline_estimate(pan_fields)
+    except ValueError as exc:
+        issue("module.Technol", str(exc))
         return result
 
     def _req(inv: dict, name: str, kind: str) -> float:

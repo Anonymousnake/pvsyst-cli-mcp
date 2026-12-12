@@ -12,6 +12,8 @@ You need your own PVsyst installation and license on the host machine.
 
 Use `pvsyst_simulate_design` with `purpose="as_built"` to reconstruct fixed arrays with locked MPPT wiring, monthly albedo, and measured or declared subarray resistance. Pass the preflight `design_digest` back as `expected_design_digest`. [Wiring example](docs/workflows-guide.md#明确接线的固定阵列).
 
+[Reconstruct a design from labelled sources](docs/design-sources.md) or use `pvsyst_suggest_sizing(wiring=...)` to check constrained series, parallel and inverter counts.
+
 ## Common workflows
 
 | What you want to do | Main entry point | Guide |
