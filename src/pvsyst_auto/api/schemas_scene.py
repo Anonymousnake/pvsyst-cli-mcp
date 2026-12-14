@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from typing import Annotated, Any, Literal
+from pvsyst_auto.workflows._layout_models import PhysicalLayout
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr, model_validator
 
 StrictNum = StrictInt | StrictFloat
@@ -253,6 +254,15 @@ class RoofStringRoute(_StrictModel):
     positive: RoofTerminalRun | None = None
 
 
+class RoofConductor(_StrictModel):
+    """Apply series links and both terminal runs once, at a single temperature."""
+    reference: Annotated[StrictStr, Field(min_length=1, max_length=300)]
+    metal: Literal['Copper','Aluminium']
+    section_mm2: Annotated[StrictNum, Field(gt=0, le=1000)]
+    conductor_c: Annotated[StrictNum, Field(ge=-60, le=150)]
+    include_series_links: StrictBool
+
+
 class RoofEvidence(_StrictModel):
     """Evidence for the entered scene, separate from the geometric fidelity of each projection."""
     geometry_basis: Literal["unspecified", "equivalent", "design", "surveyed", "synthetic"] = "unspecified"
@@ -264,6 +274,7 @@ class RoofEvidence(_StrictModel):
     approximations: Annotated[list[Annotated[StrictStr, Field(min_length=1, max_length=250)]], Field(max_length=64)] = Field(default_factory=list)
     zones: Annotated[list[RoofZoneEvidence], Field(max_length=64)] = Field(default_factory=list)
     dc_combiners: RoofCombinerBoundary | None = None
+    conductor: RoofConductor | None = None
     string_routes: Annotated[list[RoofStringRoute], Field(min_length=1, max_length=1024)] | None = None
 
 class HouseTaskRequest(_StrictModel):
@@ -283,6 +294,7 @@ class HouseTaskRequest(_StrictModel):
     house: MeshHouseSpec | None = None
     layout: NamedPVTablesLayout | PlacedPVTableLayout | None = None
     auto_layout: RoofAutoLayoutSpec | None = None
+    physical_layout: PhysicalLayout | None = None
     obstacles: Annotated[list[ObstacleSpec], Field(min_length=1, max_length=64)] | None = None
     string_layout: StringLayoutBinding | None = None
     module_geometry: ModuleGeometry | None = None
@@ -307,7 +319,11 @@ class HouseTaskRequest(_StrictModel):
             raise ValueError("Zero-template synthesis fields cannot be combined with source_project/source_variant: " + ", ".join(synth_fields))
         if not has_proj and (not (self.site_name or "").strip() or not (self.met_name or "").strip()):
             raise ValueError("Zero-template house task requires non-empty site_name (.SIT) and met_name (.MET) when source_project/source_variant are omitted")
-        if self.auto_layout is not None:
+        if self.physical_layout is not None:
+            if has_proj or self.house is None or any(x is not None for x in (self.layout, self.string_layout, self.auto_layout,
+                    self.subarrays, self.orientations, self.anchor_azimuth_deg, self.edit)):
+                raise ValueError('physical_layout requires one authored mesh and exclusive control over tables and strings')
+        elif self.auto_layout is not None:
             if self.layout is not None or self.string_layout is not None:
                 raise ValueError("auto_layout cannot be combined with explicit layout or string_layout")
         elif self.house is None or self.layout is None:

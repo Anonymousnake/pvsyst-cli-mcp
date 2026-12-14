@@ -34,7 +34,7 @@ from pvsyst_auto.weather.preparation import inspect_met_calendar
 from pvsyst_auto.workflows.design import _native_preflight
 from pvsyst_auto.workflows._effects import effect_variables, record_effects
 from pvsyst_auto.workflows.house_auto import hydrate_house_auto_layout
-from pvsyst_auto.workflows.house_evidence import prepare_soiling, read_roof_variant, roof_plan_evidence
+from pvsyst_auto.workflows.house_evidence import prepare_roof_losses, read_roof_variant, roof_plan_evidence
 from pvsyst_auto.workflows.house_mapping import build_roof_module_evidence, roof_module_export_summary
 
 PHASES = ("initialized", "project_created", "scene_created", "prepared", "native_saved", "simulated", "completed")
@@ -408,13 +408,9 @@ def _prepare(store, components, request, *, resume=False, auto_layout_summary=No
             error.roof_module_mapping = mapping
             raise error
     evidence["module_mapping_export"] = roof_module_export_summary(mapping, paths["manifest"])
-    working_vc0 = None
-    if request.get("soiling") is not None:
-        working_vc0, soiling = prepare_soiling(store, lines, request["soiling"])
-        evidence["soiling"] = soiling
-        design_digest = hashlib.sha256(json.dumps([design_digest, soiling["after"]], sort_keys=True).encode()).hexdigest()
-        if synth_payload is not None:
-            synth_payload["vc0_text"] = working_vc0
+    working_vc0, design_digest = prepare_roof_losses(store, lines, request, evidence, design_digest)
+    if synth_payload is not None and working_vc0 is not None:
+        synth_payload["vc0_text"] = working_vc0
     plan = {"site": source_site, "met": source_met, "scene_name": scene_name,
             "synthesized": zero_template,
             "design_digest": design_digest,

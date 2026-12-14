@@ -21,6 +21,51 @@ def prepare_soiling(store, lines, requested):
     return "".join(updated), change
 
 
+def prepare_roof_losses(store, lines, request, evidence, design_digest):
+    import hashlib
+    import json
+    from decimal import Decimal
+    from pvsyst_auto.engineering.electrical_bom import _rho_at_temp
+    from pvsyst_auto.workflows._dc_wiring import apply_dc_wiring_resistance
+    updated = None
+    if request.get('soiling') is not None:
+        updated, soiling = prepare_soiling(store, lines, request['soiling'])
+        evidence['soiling'] = soiling
+        design_digest = hashlib.sha256(json.dumps([design_digest, soiling['after']], sort_keys=True).encode()).hexdigest()
+    source = request.get('roof_evidence') or {}
+    if cable := source.get('conductor'):
+        if not cable['reference'].strip() or not source.get('string_routes') or source.get('dc_combiners') or request.get('source_project'):
+            raise ValueError('Roof conductor projection requires documented direct routes on a new synthesized project')
+        if any(s.get('dc_wiring_resistance_mohm') or s.get('dc_wiring_loss_pct',1.5)!=1.5 for s in request.get('subarrays') or []):
+            raise ValueError('Resolve existing subarray wiring before applying roof routes')
+        rho = _rho_at_temp(cable['metal'],cable['conductor_c'])
+        lengths, groups = [], defaultdict(list)
+        for item in evidence['module_mapping']['strings']:
+            route = item.get('wiring') or {}
+            runs = route.get('terminal_runs') or {}
+            if any(runs.get(side,{}).get('length_m') is None for side in ('positive','negative')):
+                raise ValueError('All roof strings need positive and negative terminal coordinates')
+            length = sum(runs[side]['length_m'] for side in ('positive','negative'))
+            if cable['include_series_links']:
+                length += route['series_length_m']
+            if length <= 0:
+                raise ValueError('Route length is missing or zero')
+            groups[item['subarray_id']].append(length)
+            lengths.append(dict(global_string=item['global_string'],conductor_m=round(length,6)))
+        # Positive and negative lengths are already counted. Equal string currents give sum(R_i) / n².
+        resistances = {str(sid):Decimal(str(round(1000*rho*sum(values)/cable['section_mm2']/len(values)**2,3)))
+                       for sid,values in groups.items()}
+        if not resistances or min(resistances.values()) <= 0:
+            raise ValueError('No positive roof resistance at native precision')
+        body = updated.splitlines(keepends=True) if updated else list(lines)
+        projection = apply_dc_wiring_resistance(body,store=store,resistances=resistances)
+        projection.update(conductor=cable,strings=lengths,basis='Equal string currents. Both polarity paths counted once.')
+        evidence['dc_wiring'] = projection
+        updated = ''.join(body)
+        design_digest = hashlib.sha256(json.dumps([design_digest,projection],sort_keys=True).encode()).hexdigest()
+    return updated, design_digest
+
+
 def _bounds(vertices):
     return tuple((min(axis), max(axis)) for axis in zip(*vertices))
 
@@ -167,6 +212,10 @@ def read_roof_variant(store, project, variant, evidence, imported, binding, soil
         raise ValueError("Native roof readback lacks a complete stored module layout")
     if mode == "linear" and layout.get("configured"):
         raise ValueError("Native linear roof readback unexpectedly contains an electrical module layout")
+    if wiring := evidence.get('dc_wiring'):
+        from pvsyst_auto.workflows._dc_wiring import verify_dc_wiring_resistance
+        _, saved_lines = store._text(store._read(store._path(project,variant)))
+        verify_dc_wiring_resistance(saved_lines, wiring)
     stored_soiling = saved.get("main_array", {}).get("soiling")
     if soiling is not None and stored_soiling != soiling["after"]:
         raise ValueError("Native roof soiling readback differs from the requested loss")
@@ -188,6 +237,7 @@ def read_roof_variant(store, project, variant, evidence, imported, binding, soil
                                   **{key: row["inverter_state"][key] for key in ("NInverter", "NInvMPPT", "PowerSharingInverterId")}}
                                  for row in saved["subarrays"]],
         "soiling": stored_soiling, "cli_consumed": False,
+        **({"dc_wiring_verified":True} if wiring else {}),
     }
 
 

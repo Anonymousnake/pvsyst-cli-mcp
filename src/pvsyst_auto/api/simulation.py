@@ -161,10 +161,23 @@ def pvsyst_run_house_task(
     Builds a .pvc2 3D house scene, writes a native headless variant, binds orientations, and runs a full-year CLI simulation with checkpoint resume."""
     from pvsyst_auto.workflows.house import run_house_task
     store = variant_store()
-    return run_house_task(
-        store, store.components, cli(), request=spec.model_dump(exclude_none=True),
+    request = spec.model_dump(exclude_none=True)
+    if spec.physical_layout:
+        from pvsyst_auto.workflows.physical_design import prepare_roof
+        try:
+            request, layout_report = prepare_roof(store, request)
+            request = HouseTaskRequest.model_validate(request).model_dump(exclude_none=True)
+        except (ValueError, KeyError, OSError, ArithmeticError) as exc:
+            return {'status':'blocked','stage':'physical_layout','dry_run':dry_run,'native_consumption_verified':False,
+                    'issues':[{'field':'physical_layout','message':str(exc)}]}
+    result = run_house_task(
+        store, store.components, cli(), request=request,
         dry_run=dry_run, confirm=confirm, resume=resume, retry_simulation=retry_simulation, verbose=verbose,
     )
+    if spec.physical_layout:
+        from pvsyst_auto.workflows.physical_design import attach_roof
+        attach_roof(result,layout_report,verbose)
+    return result
 
 
 @categorized_tool()
@@ -272,7 +285,11 @@ def pvsyst_simulate_design(
     spec_dict = spec.model_dump(exclude_none=True)
     input_report = None
     device_options = spec_dict.pop("device_check", None)
-    if spec.design_sources or spec.wiring or spec.network or spec.loss_model:
+    if apply_cabling_feedback and (spec.routed_network or (spec.placement and spec.placement.dc_routing)):
+        raise ValueError('Choose one source for cable losses')
+    if spec.placement and 'scope' not in spec.model_fields_set:
+        spec_dict.pop('scope', None)
+    if spec.design_sources or spec.wiring or spec.network or spec.loss_model or spec.placement or spec.routed_network:
         from pvsyst_auto.workflows._input_resolution import resolve_project_inputs, summarize_sources
         if spec.design_sources and "mode" not in spec.weather.model_fields_set:
             spec_dict.get("weather", {}).pop("mode", None)
@@ -302,6 +319,10 @@ def pvsyst_simulate_design(
                     "design_facts": input_report if verbose else summarize_sources(input_report)}
         spec = SingleDesignRequest.model_validate(spec_dict)
     if device_options:
+        if device_options['mode']=='require' and input_report and (len(input_report.get('networks',[]))>1 or
+                any(c.get('equivalent') for c in input_report.get('networks',[]))):
+            return {'status':'blocked','stage':'device_check','dry_run':dry_run,
+                    'issues':[{'field':'device_check','message':'Qualify all distinct circuits and equivalents separately'}]}
         from pvsyst_auto.workflows.device_check import qualify, bind_check
         device_result = qualify(cli(), variant_store(), spec_dict, device_options, dry_run)
         if device_options['mode'] != 'require' or device_result['status'] == 'blocked':

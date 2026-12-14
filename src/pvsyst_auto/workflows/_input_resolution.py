@@ -18,7 +18,9 @@ def resolve_project_inputs(store, spec, *, manifest=None):
     wiring = spec.get('wiring')
     network = spec.get('network')
     loss_model = spec.get('loss_model')
-    if raw is None and wiring is None and network is None and loss_model is None:
+    placement = spec.get('placement')
+    routes = spec.get('routed_network')
+    if raw is None and wiring is None and network is None and loss_model is None and not placement and not routes:
         return spec, None
     requested = {k:spec[k] for k in ('subarrays','electrical_design','capacity','template_project','wiring','edit','shade_aware_mppt','variant') if spec.get(k)}
     spec, report = resolve_bundle(store.workspace, spec)
@@ -29,6 +31,17 @@ def resolve_project_inputs(store, spec, *, manifest=None):
             bind_equipment(store.workspace, raw, spec, report)
         except ValueError as exc:
             _issue(report, 'design_sources', exc)
+    if placement and not report['issues']:
+        from pvsyst_auto.workflows.ground_placement import resolve_placement
+        try:
+            spec, plan = resolve_placement(store,spec)
+            report['placement'] = plan
+            report['issues'].extend(plan['issues'])
+            network = spec.get('network')
+            routes = plan.get('routed_network') or routes
+        except (ValueError, KeyError, OSError, ArithmeticError) as exc:
+            _issue(report,'placement',exc)
+    spec.pop('routed_network', None)
     spec.pop('wiring', None)
     spec.pop('network', None)
     if network and requested:
@@ -37,6 +50,9 @@ def resolve_project_inputs(store, spec, *, manifest=None):
         from pvsyst_auto.workflows._network_design import resolve_network
         try:
             resolve_network(store, spec, report, network)
+            if placement and not report['issues']:
+                from pvsyst_auto.workflows.physical_design import bind_ground
+                bind_ground(report)
         except (ValueError, KeyError, OSError) as exc:
             _issue(report, 'network', exc)
     if spec.get('scope') == 'stand_alone' or spec.get('zones') or spec.get('variant_policy') == 'independent':
@@ -51,6 +67,13 @@ def resolve_project_inputs(store, spec, *, manifest=None):
             _resolve_wiring(store, spec, wiring, report)
         except (ValueError, KeyError, OSError) as exc:
             _issue(report, 'wiring', exc)
+    if routes and not report['issues']:
+        from pvsyst_auto.workflows.physical_design import bind_routes
+        try:
+            bind_routes(spec, report, routes)
+            loss_model = spec.get('loss_model')
+        except (ValueError, KeyError, OSError, ArithmeticError) as exc:
+            _issue(report,'routed_network',exc)
     if loss_model and not report['issues']:
         from pvsyst_auto.workflows._loss_model import resolve_losses
         try:
@@ -60,6 +83,9 @@ def resolve_project_inputs(store, spec, *, manifest=None):
             _issue(report, 'loss_model', exc)
     report['binding_sha256'] = hashlib.sha256(json.dumps([raw, manifest, wiring, network, loss_model, report.get('network_hashes'), report['sources'], report.get('equipment_matches')], sort_keys=True,
         separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+    if placement or routes:
+        report['binding_sha256'] = hashlib.sha256(json.dumps([report['binding_sha256'], placement, routes,
+            report.get('asset_summary')],sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
     if raw or network:
         decision_brief(spec, report)
     return spec, report
@@ -148,6 +174,6 @@ def bind_source_evidence(report, spec, components):
 
 def summarize_sources(report):
     return {**{k:report[k] for k in ('issues','warnings','questions','review_required','selection','topology',
-                                     'groups','verified_totals','capacity_difference_kw','network_summary','device_check','decision_summary','loss_decisions','manifest','equipment_matches','applied','binding_sha256','wiring_search','wiring_constraints','requested_target_dc_kw') if k in report},
+                                     'groups','verified_totals','capacity_difference_kw','network_summary','device_check','asset_summary','routing_summary','decision_summary','loss_decisions','manifest','equipment_matches','applied','binding_sha256','wiring_search','wiring_constraints','requested_target_dc_kw') if k in report},
             'source_count':len(report['sources']), 'fact_count':len(report['facts']),
             'conflicts': report['conflicts'][:20], 'conflict_count':len(report['conflicts'])}

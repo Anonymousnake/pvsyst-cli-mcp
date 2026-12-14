@@ -10,6 +10,8 @@ Local **100% headless** MCP server and Python engineering adapter for driving an
 
 You need your own PVsyst installation and license on the host machine.
 
+[Plan roof and ground arrays, physical strings and cable losses](docs/physical-design.md) with `physical_layout`, `placement` and `routed_network`.
+
 [Qualify an exact PAN/OND pair](docs/device-check.md) with an isolated native experiment and bind it to a design using `spec.device_check`.
 
 [Model losses and check native responses](docs/physical-effects.md) with `spec.loss_model`, `roof_evidence.string_routes` and `pvsyst_read_results.physical_effects`. Inspect the source of a resistance estimate, verify saved module assignments and compare a feature with a matched control.

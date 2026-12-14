@@ -6,6 +6,8 @@ from pydantic import Field, StrictBool, StrictFloat, StrictInt, StrictStr, model
 
 from pvsyst_auto.api.schemas_facts import DesignSources
 from pvsyst_auto.api.schemas_devices import DeviceCheck
+from pvsyst_auto.engineering._routed_inputs import RoutedNetwork
+from pvsyst_auto.workflows._placement_inputs import GroundPlacement
 from pvsyst_auto.api.schemas_losses import LossModel
 from pvsyst_auto.api.schemas_network import ProjectNetwork, FixedPlane
 from pvsyst_auto.engineering.design_trials import DesignSensitivity, DesignTrial
@@ -520,6 +522,8 @@ class SingleDesignRequest(_StrictModel):
     design_sources: DesignSources | None = None
     network: ProjectNetwork | None = None
     device_check: DeviceCheck | None = None
+    placement: GroundPlacement | None = None
+    routed_network: RoutedNetwork | None = None
     loss_model: LossModel | None = None
     fixed_planes: Annotated[list[FixedPlane], Field(min_length=1, max_length=8)] | None = None
     sensitivity: DesignSensitivity | None = None

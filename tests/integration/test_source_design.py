@@ -211,3 +211,51 @@ class SourceDesignContracts(unittest.IsolatedAsyncioTestCase):
                 pan.write_bytes(pan.read_bytes()+b'\n')
                 self.assertEqual((await check('probe'))['status'],'blocked')
                 self.assertEqual(set(root.rglob('*')),initial)
+
+    async def test_feeder_current_is_aggregated_once_and_never_crosses_mppts(self):
+        from tests.unit.core.test_bifacial_utility import UTILITY_OND, UTILITY_PAN
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cli = root/'PVsystCLI.exe'
+            cli.touch()
+            for folder, name, text in [('PVmodules','M.PAN',UTILITY_PAN), ('Inverters','I.OND',
+                    UTILITY_OND.replace('    PMaxOUT=50','    IDCMax=60\n    PMaxOUT=50'))]:
+                p = root/'ComposPV'/folder/name
+                p.parent.mkdir(parents=True)
+                p.write_text(text,encoding='utf8')
+            box = {'kind':'combiner','id':'C1'}
+            def port(n):
+                return dict(kind='mppt',id='A',mppt=n)
+            cables = [dict(id=f'wire{i}',kind='dc_string',source=dict(kind='string',id=f'S{i}'),
+                           target=box if i<=2 else port(2),dc_current_a=10,one_way_m=10,
+                           metal='Copper',conductor_c=20,section_mm2=10,resistance_ohm_per_km_20=2)
+                      for i in range(1,5)]
+            cables.append(dict(id='trunk',kind='dc_feeder',source=box,target=port(1),one_way_m=50,
+                               metal='Copper',conductor_c=20,section_mm2=10,resistance_ohm_per_km_20=2))
+            strings = [dict(id=f'S{i}',modules_per_string=15,**({'combiner_id':'C1'} if i<=2 else
+                       {'inverter_id':'A','mppt':2})) for i in range(1,5)]
+            project = dict(module={'file_name':'M.PAN'},inverter={'file_name':'I.OND'},purpose='as_built',
+                design_sources={'inspect_only':True,'sources':[{'id':'schedule','text':'Module count: 60'}]},
+                network=dict(mppt_max_operating_current_a=27,mppt_max_short_circuit_current_a=30,
+                    rating_reference='Fixture ratings',zones=[dict(id='Z',strings=strings)],
+                    inverters=[dict(id='A',ports=[dict(mppt=2,max_inputs=2)])],
+                    combiners=[dict(id='C1',inverter_id='A',mppt=1,max_inputs=2,max_voltage_v=1500,
+                                    max_operating_current_a=27,max_short_circuit_current_a=30)]),
+                routed_network=dict(reference='Fixture cable schedule',cables=cables))
+            async with mcp_session(root,cli) as session:
+                async def inspect():
+                    err,result = decode_reply(await session.call_tool('pvsyst_simulate_design',{'spec':project}))
+                    self.assertFalse(err,result)
+                    return result
+                response = await inspect()
+                self.assertEqual(response['status'],'inspected',response['issues'])
+                network = response['design_facts']['routed_network']
+                self.assertAlmostEqual(network['losses']['known_total_w'],96)
+                self.assertEqual(network['dc_wiring']['by_subarray'][0]['equivalent_mohm'],60)
+                self.assertIsNone(network['losses']['total_w'])
+                project['losses'] = {'dc_wiring_loss_pct':1}
+                self.assertEqual((await inspect())['status'],'blocked')
+                project.pop('losses')
+                cables[-1]['target'] = port(2)
+                self.assertEqual((await inspect())['status'],'blocked')
+                self.assertFalse(list(root.rglob('*.PRJ')))

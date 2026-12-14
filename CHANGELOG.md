@@ -2,6 +2,12 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.70.0 — Connected layouts and cable models
+
+- Pack fixed and tracking tables within surveyed ground boundaries, terrain and exclusions. Reconcile modules, strings, inverter ports and native subarrays.
+- Plan multiple roof meshes with stable module IDs, shading samples, locked cross-table wiring, equipment locations and both terminal paths. Apply direct string resistance from a documented conductor and verify the native circuit.
+- Account for shared DC feeders, LV, transformers and MV at a stated operating point. Export a BOM and keep incompatible segments separate from native loss inputs. See [physical design examples](docs/physical-design.md).
+
 ## v0.69.0 — Native device qualification
 
 - Rank loose PAN/OND files with source digests and explicit identity locks. Keep proxies, reconstructions and unverified equipment visible.
