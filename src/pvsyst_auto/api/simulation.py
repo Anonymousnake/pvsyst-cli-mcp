@@ -271,6 +271,7 @@ def pvsyst_simulate_design(
     prog = make_progress(ctx)
     spec_dict = spec.model_dump(exclude_none=True)
     input_report = None
+    device_options = spec_dict.pop("device_check", None)
     if spec.design_sources or spec.wiring or spec.network or spec.loss_model:
         from pvsyst_auto.workflows._input_resolution import resolve_project_inputs, summarize_sources
         if spec.design_sources and "mode" not in spec.weather.model_fields_set:
@@ -300,6 +301,12 @@ def pvsyst_simulate_design(
                     "issues": input_report["issues"], "warnings": input_report["warnings"],
                     "design_facts": input_report if verbose else summarize_sources(input_report)}
         spec = SingleDesignRequest.model_validate(spec_dict)
+    if device_options:
+        from pvsyst_auto.workflows.device_check import qualify, bind_check
+        device_result = qualify(cli(), variant_store(), spec_dict, device_options, dry_run)
+        if device_options['mode'] != 'require' or device_result['status'] == 'blocked':
+            return device_result
+        input_report = bind_check(variant_store(), spec_dict, input_report, device_result)
     if spec.subarrays is not None and spec.auto_sizing is not None:
         auto_unset = spec.auto_sizing.model_dump(exclude_unset=True, exclude_none=True)
         if auto_unset:
@@ -345,7 +352,10 @@ def pvsyst_simulate_design(
         cli(), variant_store(), spec=spec_dict, dry_run=dry_run, verbose=verbose, preview_scene_out=solved_preview_scene,
         **({"input_report": input_report} if input_report is not None else {}),
     )
+    if device_options:
+        res['device_check'] = device_result
     if input_report is not None:
+        from pvsyst_auto.workflows._input_resolution import summarize_sources
         res["design_facts"] = input_report if verbose else summarize_sources(input_report)
         if not verbose and res.get("design_evidence"):
             res["design_evidence"].pop("source_report", None)

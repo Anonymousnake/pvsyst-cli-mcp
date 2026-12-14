@@ -10,6 +10,8 @@ Windows 下配合本地 PVsyst 8 使用的 **100% 纯无头化（Headless）** M
 
 运行本项目需要本机已安装 PVsyst 并配置有效许可证。
 
+通过 `spec.device_check` [验证组件和逆变器](docs/device-check.md)。先检查型号、来源和物理参数，再用隔离的 PVsyst 工程核对弱光、温度、电压电流和转换效率。
+
 通过 `spec.loss_model` [推算线阻并核验原生输出](docs/physical-effects.md)。屋面任务可按组件核对跨表串序和障碍物接触，结果工具可对照限发及回跟，分开报告无激发、缺少证据和原生响应异常。
 
 使用 `spec.network` [按分区求解接线](docs/physical-network.md)，核对多朝向组串、汇流箱、闲置端口、物理逆变器与表计覆盖范围。

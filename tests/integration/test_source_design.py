@@ -175,3 +175,39 @@ class SourceDesignContracts(unittest.IsolatedAsyncioTestCase):
                     else:
                         self.assertEqual(result['status'],'blocked')
                         self.assertIsNone(result['recommended'])
+
+    async def test_device_source_locks_and_native_evidence_cannot_be_bypassed(self):
+        from tests.unit.core.test_bifacial_utility import UTILITY_OND, UTILITY_PAN
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cli = root / 'PVsystCLI.exe'
+            cli.touch()
+            for folder, name, text in [('PVmodules','M.PAN',UTILITY_PAN), ('Inverters','I.OND',UTILITY_OND)]:
+                path = root/'ComposPV'/folder/name
+                path.parent.mkdir(parents=True)
+                path.write_text(text,encoding='utf8')
+            pan = root/'ComposPV'/'PVmodules'/'M.PAN'
+            citation = dict(filename=pan.name,origin='manufacturer',reference='Test catalog',
+                            sha256=hashlib.sha256(pan.read_bytes()).hexdigest(),power_w=440)
+            initial = set(root.rglob('*'))
+            spec = dict(module={'manufacturer':'Lab','model':'440W'},inverter={'file_name':'I.OND'})
+            async with mcp_session(root,cli) as session:
+                async def check(mode, **opts):
+                    spec['device_check'] = dict(mode=mode,candidates=[citation],**opts)
+                    err, result = decode_reply(await session.call_tool('pvsyst_simulate_design',{'spec':spec}))
+                    self.assertFalse(err,result)
+                    return result
+                inspection = await check('inspect')
+                self.assertEqual(inspection['status'],'inspected',inspection.get('issues'))
+                self.assertFalse(inspection['selected']['PAN']['manufacturer_authenticated'])
+                plan = await check('probe')
+                self.assertEqual(plan['status'],'planned')
+                self.assertFalse(plan['native_verified'])
+                self.assertEqual((await check('require',expected_key='0'*64))['status'],'blocked')
+                citation['origin'] = 'series_proxy'
+                spec['purpose'] = 'as_built'
+                self.assertEqual((await check('probe',allow_proxy=True))['status'],'blocked')
+                citation['origin'] = 'manufacturer'
+                pan.write_bytes(pan.read_bytes()+b'\n')
+                self.assertEqual((await check('probe'))['status'],'blocked')
+                self.assertEqual(set(root.rglob('*')),initial)

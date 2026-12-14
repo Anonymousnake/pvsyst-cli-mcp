@@ -59,6 +59,7 @@ SCHEMA_BUNDLES: dict[str, tuple[str, ...]] = {
 _SCHEMA_SOURCE_MODULES: tuple[str, ...] = (
     "pvsyst_auto.api.schemas",
     "pvsyst_auto.api.schemas_design",
+    "pvsyst_auto.api.schemas_devices",
     "pvsyst_auto.api.schemas_economics",
     "pvsyst_auto.api.schemas_repower",
     "pvsyst_auto.api.schemas_scene",

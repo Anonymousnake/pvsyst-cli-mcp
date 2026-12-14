@@ -2,6 +2,12 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.69.0 — Native device qualification
+
+- Rank loose PAN/OND files with source digests and explicit identity locks. Keep proxies, reconstructions and unverified equipment visible.
+- Run a 480-hour isolated PVsyst experiment and check the nameplate, irradiance, temperature, operating voltage/current, inverter conversion and limiting losses. Reuse successful evidence only for the same device and runtime.
+- Require passing evidence before a design run or probe a separate silicon fit against its original source data. See [device qualification](docs/device-check.md).
+
 ## v0.68.0 — Routed losses, roof strings and native response checks
 
 - Derive subarray resistance from documented string routes, material, cross section and temperature. Resolve mounting assumptions, IAM, AC cable settings and bounded single-variable trials before simulation.

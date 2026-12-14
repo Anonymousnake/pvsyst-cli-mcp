@@ -124,6 +124,9 @@ def bind_source_evidence(report, spec, components):
     if not report:
         return
     for role, kind in [('module','PAN'), ('inverter','OND')]:
+        digest = report.get('device_check',{}).get('sha256',{}).get(kind)
+        if digest and digest != components[kind].get('sha256'):
+            raise ValueError(f'{role} changed after device qualification')
         match = report.get('equipment_matches', {}).get(role, {}).get('selected')
         if match and match['sha256'] != components[kind].get('sha256'):
             raise ValueError(f'{role} changed after document matching')
@@ -145,6 +148,6 @@ def bind_source_evidence(report, spec, components):
 
 def summarize_sources(report):
     return {**{k:report[k] for k in ('issues','warnings','questions','review_required','selection','topology',
-                                     'groups','verified_totals','capacity_difference_kw','network_summary','decision_summary','loss_decisions','manifest','equipment_matches','applied','binding_sha256','wiring_search','wiring_constraints','requested_target_dc_kw') if k in report},
+                                     'groups','verified_totals','capacity_difference_kw','network_summary','device_check','decision_summary','loss_decisions','manifest','equipment_matches','applied','binding_sha256','wiring_search','wiring_constraints','requested_target_dc_kw') if k in report},
             'source_count':len(report['sources']), 'fact_count':len(report['facts']),
             'conflicts': report['conflicts'][:20], 'conflict_count':len(report['conflicts'])}
