@@ -259,3 +259,30 @@ class SourceDesignContracts(unittest.IsolatedAsyncioTestCase):
                 cables[-1]['target'] = port(2)
                 self.assertEqual((await inspect())['status'],'blocked')
                 self.assertFalse(list(root.rglob('*.PRJ')))
+
+    async def test_iteration_never_mutates_locked_designs_or_existing_delivery_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cli = root/'PVsystCLI.exe'
+            cli.touch()
+            (root/'Results').mkdir()
+            existing = root/'Results'/'signed.zip'
+            existing.write_bytes(b'original')
+            initial = set(root.rglob('*'))
+            options = dict(budget=1,axes={'tilt':[10,20]},basis='Permitted rack options')
+            async with mcp_session(root,cli) as session:
+                for extra in ({'delivery_zip':'SIGNED.zip'}, {'delivery_zip':'../outside.zip'},
+                              {'purpose':'as_built','iteration':options},
+                              {'wiring':{'purpose':'as_built'},'iteration':options},
+                              {'iteration':options,'device_check':{'mode':'probe'}}):
+                    spec = {'new_project':'Demo.PRJ','year':2023,'tilt':15,**extra}
+                    error, result = decode_reply(await session.call_tool('pvsyst_simulate_design',
+                                                                         {'spec':spec,'dry_run':False}))
+                    self.assertFalse(error,result)
+                    self.assertEqual(result['status'],'blocked',result)
+                    if 'iteration' in extra:
+                        self.assertEqual(result['iteration']['usage']['launches'],0)
+                    else:
+                        self.assertEqual(result['stage'],'delivery')
+            self.assertEqual(existing.read_bytes(),b'original')
+            self.assertEqual(initial,set(root.rglob('*')))

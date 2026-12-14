@@ -10,6 +10,8 @@ Windows 下配合本地 PVsyst 8 使用的 **100% 纯无头化（Headless）** M
 
 运行本项目需要本机已安装 PVsyst 并配置有效许可证。
 
+通过 `spec.iteration` 和 `spec.delivery_zip` [限定变量、比较实机方案并打包交付](docs/iteration.md)。
+
 通过 `physical_layout`、`placement` 和 `routed_network` [完成屋面与地块排布、组串及线路损耗核算](docs/physical-design.md)。
 
 通过 `spec.device_check` [验证组件和逆变器](docs/device-check.md)。先检查型号、来源和物理参数，再用隔离的 PVsyst 工程核对弱光、温度、电压电流和转换效率。

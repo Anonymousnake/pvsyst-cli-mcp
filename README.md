@@ -10,6 +10,8 @@ Local **100% headless** MCP server and Python engineering adapter for driving an
 
 You need your own PVsyst installation and license on the host machine.
 
+[Explore permitted design changes and package a verified run](docs/iteration.md) with `spec.iteration` and `spec.delivery_zip`.
+
 [Plan roof and ground arrays, physical strings and cable losses](docs/physical-design.md) with `physical_layout`, `placement` and `routed_network`.
 
 [Qualify an exact PAN/OND pair](docs/device-check.md) with an isolated native experiment and bind it to a design using `spec.device_check`.

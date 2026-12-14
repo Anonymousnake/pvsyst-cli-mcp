@@ -295,6 +295,7 @@ class HouseTaskRequest(_StrictModel):
     layout: NamedPVTablesLayout | PlacedPVTableLayout | None = None
     auto_layout: RoofAutoLayoutSpec | None = None
     physical_layout: PhysicalLayout | None = None
+    delivery_zip: StrictStr | None = None
     obstacles: Annotated[list[ObstacleSpec], Field(min_length=1, max_length=64)] | None = None
     string_layout: StringLayoutBinding | None = None
     module_geometry: ModuleGeometry | None = None

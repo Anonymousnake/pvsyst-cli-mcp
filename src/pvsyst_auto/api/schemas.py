@@ -6,6 +6,7 @@ from pydantic import Field, StrictBool, StrictFloat, StrictInt, StrictStr, model
 
 from pvsyst_auto.api.schemas_facts import DesignSources
 from pvsyst_auto.api.schemas_devices import DeviceCheck
+from pvsyst_auto.api.schemas_iteration import IterationRequest
 from pvsyst_auto.engineering._routed_inputs import RoutedNetwork
 from pvsyst_auto.workflows._placement_inputs import GroundPlacement
 from pvsyst_auto.api.schemas_losses import LossModel
@@ -522,6 +523,8 @@ class SingleDesignRequest(_StrictModel):
     design_sources: DesignSources | None = None
     network: ProjectNetwork | None = None
     device_check: DeviceCheck | None = None
+    iteration: IterationRequest | None = None
+    delivery_zip: StrictStr | None = None
     placement: GroundPlacement | None = None
     routed_network: RoutedNetwork | None = None
     loss_model: LossModel | None = None

@@ -1,0 +1,223 @@
+"""Project scoped workflow evidence into delivery documents without source payloads."""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import re
+
+from pvsyst_auto.pvobject import ObjectBlock
+
+from ._handover_files import digest
+from ._handover_inputs import get, mapping
+
+
+_PRIVATE_KEYS = {
+    "request", "request_summary", "spec", "source_report", "source_text", "datasheet_text", "source_data",
+    "text", "excerpt", "raw", "raw_data", "raw_source", "raw_text", "document", "contents", "content",
+    "manifest", "source_files", "source_file", "csv_name", "csv", "pdf", "path", "file", "filename",
+    "output_path", "input_path", "locator", "url", "uri", "license", "license_key", "host_id", "customer_id",
+    "token", "password", "apikey", "api_key", "secret", "access_token", "credentials", "authorization", "auth",
+    "load_profile", "hourly_load", "hourly_profiles", "raw_weather", "measurements", "scada", "cache_key",
+}
+_LOCATION = re.compile(r"(?i)(?:\b[a-z]:[\\/]|\\\\|(?<![\w.])/(?:[\w.~%-]+/)+|\bfile:|(?:https?|s3|gs)://|(?:^|[\s'\"])\.\.[\\/])")
+_SOURCE_FIELDS = (
+    "component_type", "name", "new_name", "manufacturer", "model", "source_library", "cell_technology",
+    "engineering_grade_eligible", "classification", "artifact_origin", "defaulted_fields", "inherited_fields",
+    "source_evidence", "declared_values", "assumptions", "limitations", "synthesized", "model_refitted",
+    "provenance", "sources", "declarations", "source_ids", "source_type", "source_sha256",
+)
+_METRIC_FIELDS = (
+    "year", "requested_year", "rows", "first", "last", "step_minutes", "complete_year", "sha256",
+    "nominal_dc_power_kw", "array_energy_kwh", "grid_energy_kwh", "inverter_energy_kwh", "clipping_loss_kwh",
+    "incident_irradiation_kwh_m2", "pr_percent", "pr_ratio", "ac_cable_loss_kwh", "inverter_minus_grid_kwh",
+    "diagnostic_flags", "native_pr_irradiance_weighted_ratio", "performance_ratio", "specific_yield_kwh_kwp",
+)
+_DESIGN_FIELDS = (
+    "declared", "temperature_sources", "temperature_basis", "weather", "components", "reconstructed_components",
+    "engineering_grade_eligible", "limitations", "loss_decisions", "design_input_sha256", "purpose", "review_required",
+    "electrical_checks", "modeled_geometry", "unavailability", "saved_readback", "spatial_observations", "ac_balance",
+)
+_PHYSICAL_FIELDS = ("physical_layout", "placement", "routed_network", "device_check")
+_WIRING_FIELDS = ("wiring_fidelity", "wiring_summary", "electrical_bom", "bom", "cabling_summary", "dc_routes", "ac_routes", "mv_collection", "network_routes",
+                  "string_layout", "string_mapping", "mppt_allocation", "dc_combiner_schedule", "wire_schedule")
+
+
+def safe_evidence(value):
+    """Preserve deliverable data while dropping source material and host path references."""
+    if isinstance(value, dict):
+        return {key: safe_evidence(item) for key, item in value.items()
+                if isinstance(key, str) and not _LOCATION.search(key) and key.casefold() not in _PRIVATE_KEYS
+                and not key.casefold().endswith(("_path", "_paths", "_text", "_token", "_secret", "_password"))}
+    if isinstance(value, (list, tuple)):
+        return [safe_evidence(item) for item in value]
+    if isinstance(value, str) and _LOCATION.search(value):
+        return "[location omitted]"
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    raise ValueError("Delivery evidence must contain JSON-compatible values")
+
+
+def selected(data, keys):
+    return safe_evidence({key: data[key] for key in keys if key in data})
+
+
+def encode(value):
+    return (json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
+
+
+def scoped(identity, key, payload):
+    return encode({"design_identity": identity, key: payload})
+
+
+def _saved_arrays(blocks: list[ObjectBlock]):
+    native_keys = ("SubArrayId", "PVModule", "GInverter", "NoOrientation", "NoOrientation2", "NModSerie", "NStringCh",
+                   "NInverter", "NInvMPPT", "PowerSharingInverterId", "RSCablagePC", "RSCablageCh", "ACWireLength", "ACWireNoSect")
+    rows = []
+    for block in blocks:
+        if block.object_type != "pvSubArray":
+            continue
+        row = {key: block.fields[key][0][1] for key in native_keys if len(block.fields.get(key, [])) == 1}
+        for key in ("SubArrayId", "NoOrientation", "NoOrientation2", "NModSerie", "NStringCh", "NInverter", "NInvMPPT", "PowerSharingInverterId"):
+            if key in row and re.fullmatch(r"-?[0-9]+", row[key]):
+                row[key] = int(row[key])
+        rows.append(row)
+    return rows
+
+
+def _bom_estimate(rows):
+    modules = {}
+    ordinary_inverters = {}
+    seen = set()
+    for row in rows:
+        if isinstance(row.get("NModSerie"), int) and isinstance(row.get("NStringCh"), int) and row.get("PVModule"):
+            name = row["PVModule"]
+            modules[name] = modules.get(name, 0) + row["NModSerie"] * row["NStringCh"]
+        if isinstance(row.get("NInverter"), int) and row.get("GInverter"):
+            name = row["GInverter"]
+            group = row.get("PowerSharingInverterId", -1)
+            if isinstance(group, int) and group >= 0:
+                if group in seen:
+                    continue
+                seen.add(group)
+            ordinary_inverters[name] = ordinary_inverters.get(name, 0) + row["NInverter"]
+    return {"basis": "saved_subarrays", "modules_by_filename": modules, "inverters_by_filename": ordinary_inverters}
+
+
+def engineering_documents(inventory, identity, result, spec, blocks, sidecars, *, prefix=""):
+    docs = {}
+
+    def write(role, member, value):
+        member = prefix + member
+        docs[member] = scoped(identity, role, value)
+        inventory.document(role, member)
+
+    evidence = mapping(result.get("design_evidence"))
+    design = selected(evidence, _DESIGN_FIELDS)
+    metrics = selected(mapping(result.get("metrics")), _METRIC_FIELDS)
+    summary = {"run_status": result.get("status"), "native_consumption_verified": result.get("native_consumption_verified") is True,
+               "metrics": metrics, "design_evidence": design, **selected(result, ("design_summary", "utility_summary", "scene_summary",
+                   "diagnostics", "loss_baseline_disclosure", "electrical_shading_output", "native_roof_hourly_outputs"))}
+    write("engineering_summary", "engineering/summary.json", safe_evidence(summary))
+    issues = selected(result, ("warnings", "issues", "recovery"))
+    declared = selected(spec, ("scope", "purpose", "year", "target_dc_kw", "tilt", "azimuth", "auto_sizing", "monthly_albedo",
+                               "losses", "loss_model", "capacity", "electrical_design", "subarrays", "input_provenance", "shading_mode"))
+    assumptions = {"declared": declared, **issues,
+                   "design_limitations": design.get("limitations", []),
+                   "roof": selected(mapping(result.get("roof_evidence")), ("geometry_basis", "input_geometry_level", "modeled_geometry_level",
+                                                                         "missing_geometry", "approximations")),
+                   "input_handoff": selected(mapping(result.get("input_handoff")), ("missing_items", "review_items", "external_dependencies")),
+                   "design_facts": selected(mapping(result.get("design_facts")), ("issues", "warnings", "questions", "conflicts", "review_required"))}
+    write("assumptions_and_gaps", "engineering/assumptions.json", assumptions)
+
+    physical = selected(result, ("physical_effects", "scene_summary", "projection_reports"))
+    if physical:
+        write("physical_inventory", "engineering/physical.json", physical)
+    else:
+        inventory.note("physical_inventory", False, "not_provided")
+    for key in _PHYSICAL_FIELDS:
+        if key in result and result[key] is not None:
+            write(key, f"engineering/{key}.json", safe_evidence(result[key]))
+        else:
+            inventory.note(key, False, "not_provided")
+
+    saved = _saved_arrays(blocks)
+    engineering = selected(result, _WIRING_FIELDS)
+    engineering.update(selected(mapping(result.get("cabling_feedback")), (*_WIRING_FIELDS, "status", "resimulation", "final_variant")))
+    for key, value in selected(mapping(result.get("cabling")), _WIRING_FIELDS).items():
+        engineering.setdefault(key, value)
+    if isinstance(get(result, "utility_summary", "subarray_allocations"), list):
+        engineering["modeled_allocations"] = safe_evidence(result["utility_summary"]["subarray_allocations"])
+    if spec.get("string_layout"):
+        engineering["declared_string_layout"] = safe_evidence(spec["string_layout"])
+    if saved:
+        engineering["saved_subarrays"] = safe_evidence(saved)
+        engineering["saved_equipment_counts"] = safe_evidence(_bom_estimate(saved))
+    for role, keys in (("string_schedule", ("string_layout", "string_mapping", "declared_string_layout", "modeled_allocations")),
+                       ("electrical_bom", ("electrical_bom", "bom")),
+                       ("routed_wiring", ("wiring_summary", "wire_schedule", "cabling_summary"))):
+        if any(engineering.get(key) for key in keys) or (role == "routed_wiring" and result.get("routed_network")):
+            inventory.note(role, False, "included", relative=prefix + ("engineering/routed_network.json" if role == "routed_wiring"
+                           and result.get("routed_network") else "engineering/strings_bom_wiring.json"))
+        else:
+            inventory.note(role, False, "not_provided", reason="No such delivered engineering schedule was reported")
+    if engineering:
+        write("electrical_inventory", "engineering/strings_bom_wiring.json", engineering)
+
+    for member, (sidecar, source) in sidecars.items():
+        projected = {"original_sha256": source.sha256, "component_sha256": digest(sidecar.get("sha256") or
+                     get(sidecar, "artifacts", "component", "sha256")), "evidence": selected(sidecar, _SOURCE_FIELDS)}
+        write("component_provenance", member, projected)
+    return docs
+
+
+def _scenario_matches(row, identity, csv_name):
+    return isinstance(identity.get("variant"), str) and isinstance(row, dict) and isinstance(row.get("project"), str) and isinstance(row.get("variant"), str) and (
+        row["project"].casefold(), row["variant"].casefold()
+    ) == (identity["project"].casefold(), identity["variant"].casefold()) and (
+        row.get("csv_name") is None or isinstance(row["csv_name"], str) and csv_name is not None
+        and row["csv_name"].casefold() == csv_name.casefold())
+
+
+def comparison_documents(inventory, identity, comparison):
+    if comparison is None:
+        inventory.note("comparison", False, "not_provided")
+        return {}
+    raw_digest = comparison.get("design_digest") or get(comparison, "design_identity", "design_digest")
+    if raw_digest is not None and digest(raw_digest) != identity["design_digest"]:
+        raise ValueError("Comparison design digest does not match the delivery design")
+    scenarios = comparison.get("scenarios")
+    is_native = comparison.get("operation") == "engineering_scenario_comparison"
+    binding = "design_digest" if raw_digest else "caller_supplied"
+    if is_native:
+        available = {item.get("project", identity["project"]): Path(item["relative"]).name for item in inventory.coverage
+                     if item["role"] == "csv" and item["state"] == "included"}
+        candidates = identity.get("shards", [identity])
+        if not isinstance(scenarios, list) or not any(
+            _scenario_matches(row, child, available.get(child["project"])) for row in scenarios for child in candidates
+        ):
+            raise ValueError("Comparison does not reference the delivered native run")
+        binding = "scenario_project_variant_csv"
+        if comparison.get("historical_input_binding_verified") is True:
+            files = mapping(comparison.get("report_files"))
+            artifacts = mapping(comparison.get("artifacts"))
+            json_path = artifacts.get("json")
+            verified_stem = Path(inventory.workspace.bind("Results", json_path, ".json")).stem if json_path else None
+            for key, extension in (("csv", ".csv"), ("markdown", ".md")):
+                value, checksum = artifacts.get(key), files.get(key)
+                if value and checksum and verified_stem:
+                    location = inventory.workspace.bind("Results", value, extension)
+                    if Path(location).stem.casefold() != verified_stem.casefold():
+                        raise ValueError("Comparison report files do not share their recorded report name")
+                    inventory.add("comparison_" + key, "Results", value, extension, required=False, expected=digest(checksum))
+    output = selected(comparison, ("operation", "status", "historical_input_binding_verified", "summary", "metrics", "review_items",
+                                  "changes", "differences", "delta", "deltas", "comparison_table", "annual_kpis", "warnings", "issues"))
+    if isinstance(scenarios, list):
+        output["scenarios"] = [selected(row, ("project", "variant", "label", "design_digest", "status", "summary"))
+                               for row in scenarios if isinstance(row, dict)]
+    output["binding"] = binding
+    path = "engineering/comparison.json"
+    inventory.document("comparison", path)
+    return {path: scoped(identity, "comparison", output)}

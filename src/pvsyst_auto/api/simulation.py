@@ -162,6 +162,11 @@ def pvsyst_run_house_task(
     from pvsyst_auto.workflows.house import run_house_task
     store = variant_store()
     request = spec.model_dump(exclude_none=True)
+    delivery = request.pop('delivery_zip',None)
+    if delivery is not None:
+        from pvsyst_auto.workflows._package_result import delivery_preflight, finish_delivery
+        if stopped := delivery_preflight(store,delivery,dry_run):
+            return stopped
     if spec.physical_layout:
         from pvsyst_auto.workflows.physical_design import prepare_roof
         try:
@@ -172,11 +177,13 @@ def pvsyst_run_house_task(
                     'issues':[{'field':'physical_layout','message':str(exc)}]}
     result = run_house_task(
         store, store.components, cli(), request=request,
-        dry_run=dry_run, confirm=confirm, resume=resume, retry_simulation=retry_simulation, verbose=verbose,
+        dry_run=dry_run, confirm=confirm, resume=resume, retry_simulation=retry_simulation, verbose=verbose or bool(delivery),
     )
     if spec.physical_layout:
         from pvsyst_auto.workflows.physical_design import attach_roof
-        attach_roof(result,layout_report,verbose)
+        attach_roof(result,layout_report,verbose or bool(delivery))
+    if delivery:
+        return finish_delivery(store,result,request,delivery,dry_run=dry_run,verbose=verbose)
     return result
 
 
@@ -282,6 +289,29 @@ def pvsyst_simulate_design(
     For reconstruction use purpose=as_built with explicit strings. Use design_sources for labelled documents, XLSX, project files and vision excerpts. inspect_only reviews a bundle without execution. Use network for physical wiring and loss_model for mounting, cable routes and evidence-based trials."""
     from pvsyst_auto.workflows._progress_checkpoint import make_progress
     prog = make_progress(ctx)
+    if spec.iteration or spec.delivery_zip is not None:
+        from pvsyst_auto.workflows._package_result import delivery_preflight, finish_delivery, compact_execution
+        store = variant_store()
+        delivery = spec.delivery_zip
+        if delivery is not None and (stopped := delivery_preflight(store,delivery,dry_run)):
+            return stopped
+        raw = spec.model_dump(exclude_unset=True,exclude_none=True,exclude={'iteration','delivery_zip'})
+        extras = dict(preview_html_name=preview_html_name,dxf_output_name=dxf_output_name,sld_output_name=sld_output_name,
+                      apply_cabling_feedback=apply_cabling_feedback,cabling_options=cabling_options)
+        def execute(candidate,plan):
+            return pvsyst_simulate_design(SingleDesignRequest.model_validate(candidate),dry_run=plan,verbose=True,ctx=ctx,**extras)
+        if spec.iteration:
+            if any(extras.values()):
+                raise ValueError('Generate optional CAD and preview outputs separately from budgeted iteration')
+            from pvsyst_auto.workflows.iteration import iterate
+            result,chosen = iterate(store,cli(),raw,spec.iteration.model_dump(exclude_none=True),run=execute,dry_run=dry_run)
+        else:
+            if (spec.design_sources and spec.design_sources.inspect_only) or (spec.device_check and spec.device_check.mode!='require'):
+                raise ValueError('Delivery requires an executable project design')
+            result,chosen = execute(raw,dry_run),raw
+        if delivery:
+            return finish_delivery(store,result,chosen,delivery,dry_run=dry_run,verbose=verbose)
+        return result if verbose else compact_execution(result)
     spec_dict = spec.model_dump(exclude_none=True)
     input_report = None
     device_options = spec_dict.pop("device_check", None)

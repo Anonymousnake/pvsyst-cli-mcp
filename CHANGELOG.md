@@ -2,6 +2,12 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.71.0 — Bounded native design iteration and handover
+
+- Screen a user-bounded candidate grid with Rust and charge each actual native simulation launch, including retries and device checks. Preserve the baseline and independent project outputs.
+- Verify complete annual hourly runs against the same devices and weather. Prioritize permitted corrections for shading or clipping, enforce the original limits and rank evidence gaps with controlled single-variable comparisons.
+- Package the selected project or roof run in a new local ZIP with native inputs, output evidence, physical schedules, assumptions, comparison tables, checksums and explicit coverage. See [iteration and handover](docs/iteration.md).
+
 ## v0.70.0 — Connected layouts and cable models
 
 - Pack fixed and tracking tables within surveyed ground boundaries, terrain and exclusions. Reconcile modules, strings, inverter ports and native subarrays.

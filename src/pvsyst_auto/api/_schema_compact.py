@@ -60,6 +60,7 @@ _SCHEMA_SOURCE_MODULES: tuple[str, ...] = (
     "pvsyst_auto.api.schemas",
     "pvsyst_auto.api.schemas_design",
     "pvsyst_auto.api.schemas_devices",
+    "pvsyst_auto.api.schemas_iteration",
     "pvsyst_auto.workflows._layout_models",
     "pvsyst_auto.workflows._placement_inputs",
     "pvsyst_auto.engineering._routed_inputs",

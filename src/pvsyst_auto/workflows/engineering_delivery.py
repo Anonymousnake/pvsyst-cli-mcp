@@ -1,0 +1,140 @@
+"""Build a local, checksummed handover archive from a completed high-level run."""
+from __future__ import annotations
+
+from contextlib import nullcontext
+import hashlib
+import os
+from zipfile import ZIP_DEFLATED, ZipFile
+
+from ._handover_documents import comparison_documents, encode, engineering_documents, safe_evidence
+from ._handover_files import AssetChanged, Workspace, delivery_filename
+from ._handover_inputs import Inventory, collect_run, collect_shards
+
+
+def _manifest(inventory, identity, external, context, result, members):
+    missing = inventory.missing_required()
+    return {
+        "schema": "pvsyst.engineering_delivery.v1",
+        "design_identity": identity,
+        "run_status": result.get("status"),
+        "native_consumption_verified": result.get("native_consumption_verified") is True,
+        "coverage_state": "partial" if missing else "complete",
+        "package_complete": not missing,
+        "self_contained_native_replay": False,
+        "engineering_approval": "not_assessed",
+        "external_device_references": safe_evidence(external),
+        "native_csv_context": context,
+        "coverage": inventory.coverage,
+        "missing_required": missing,
+        "files": members,
+        "checksum_file": "SHA256SUMS",
+        "checksum_scope": "All members except SHA256SUMS. The returned archive SHA-256 covers the entire ZIP.",
+    }
+
+
+def _write_archive(workspace, inventory, parent, directory, name, documents, manifest):
+    assets = [snap for snap, archive in inventory.snapshots.values() if archive]
+    with workspace.staging(parent, directory) as (stage, stream):
+        with ZipFile(stream, "w", compression=ZIP_DEFLATED, compresslevel=6, allowZip64=True) as archive:
+            for snap in sorted(assets, key=lambda item: item.relative.casefold()):
+                with archive.open(snap.relative, "w", force_zip64=snap.size >= 2**31) as member:
+                    workspace.scan(snap.relative, sink=member, expected=snap)
+            sums = {entry["relative"]: entry["sha256"] for entry in manifest["files"]}
+            for member, data in sorted(documents.items()):
+                archive.writestr(member, data)
+            manifest_bytes = encode(manifest)
+            archive.writestr("manifest.json", manifest_bytes)
+            sums["manifest.json"] = hashlib.sha256(manifest_bytes).hexdigest()
+            checksums = "".join(f"{sha}  {member}\n" for member, sha in sorted(sums.items()))
+            archive.writestr("SHA256SUMS", checksums.encode("utf-8"))
+        stream.flush()
+        os.fsync(stream.fileno())
+        stream.seek(0)
+        checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+        size = os.fstat(stream.fileno()).st_size
+        stream.close()
+        # Revalidate both archived files and the inputs used to generate projections.
+        for snap, _ in inventory.snapshots.values():
+            workspace.scan(snap.relative, expected=snap)
+        workspace.publish(parent, directory, stage, name)
+    return checksum, size
+
+
+def _collect(inventory, result, spec):
+    if "sharding_summary" not in result:
+        identity, external, context, sidecars, blocks = collect_run(inventory, result, spec)
+        return identity, external, context, engineering_documents(inventory, identity, result, spec, blocks, sidecars)
+    project, rows = collect_shards(inventory, result, spec)
+    identities = [item[0] for item in rows]
+    design_digest = None
+    if all(item["design_digest"] for item in identities):
+        design_digest = hashlib.sha256(encode(sorted(identities, key=lambda item: item["project"].casefold()))).hexdigest()
+    identity = {"kind": "sharded_design", "project": project, "variant": None,
+                "design_digest": design_digest, "digest_basis": "ordered_child_design_identities_v1", "shards": identities}
+    external, contexts = [], {}
+    docs = engineering_documents(inventory, identity, result, spec, [], {})
+    for child, run, references, context, sidecars, blocks in rows:
+        project_name = child["project"]
+        external.extend({**entry, "project": project_name} for entry in references)
+        if run is not None:
+            contexts[project_name] = context
+            docs.update(engineering_documents(inventory, identity, run, {}, blocks, sidecars,
+                                              prefix=f"shards/{project_name}/"))
+    return identity, external, contexts, docs
+
+
+def build_delivery(store, *, result: dict, spec: dict, filename: str, dry_run: bool = False,
+                   comparison: dict | None = None) -> dict:
+    """Package explicit result artifacts, saved model dependencies and scoped evidence.
+
+    Missing mandatory assets produce a marked partial archive. A conflicting digest,
+    unsafe locator, source mutation or existing destination blocks publication.
+    Dry runs return the same read-only inventory without staging a ZIP.
+    """
+    if not isinstance(result, dict) or not isinstance(spec, dict) or (comparison is not None and not isinstance(comparison, dict)):
+        raise TypeError("result, spec and the optional comparison must be dictionaries")
+    if type(dry_run) is not bool:
+        raise TypeError("dry_run must be a boolean")
+    filename = delivery_filename(filename, ".zip")
+    output = f"Results/{filename}"
+    response = {"status": "blocked", "dry_run": dry_run, "artifact": None, "planned_artifact": output,
+                "package_complete": False, "issues": []}
+    if result.get("dry_run") is True or result.get("status") not in ("completed", "needs_review"):
+        response["issues"].append("A completed high-level execution result is required")
+        return response
+    if (result.get("stage") or result.get("phase")) not in (None, "completed"):
+        response["issues"].append("A completed high-level execution result is required")
+        return response
+    workspace = Workspace(store.workspace)
+    inventory = Inventory(workspace)
+    try:
+        with getattr(store, "lock", nullcontext()), workspace.directory("Results") as (parent, directory):
+            workspace.require_new(parent, directory, filename)
+            identity, external, context, docs = _collect(inventory, result, spec)
+            docs.update(comparison_documents(inventory, identity, comparison))
+            members = [{"relative": snap.relative, "sha256": snap.sha256, "bytes": snap.size}
+                       for snap, archived in inventory.snapshots.values() if archived]
+            members.extend({"relative": path, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+                           for path, data in docs.items())
+            members.sort(key=lambda entry: entry["relative"].casefold())
+            for entry in members:
+                if any(part in ("", ".", "..") or ":" in part or "\\" in part for part in entry["relative"].split("/")):
+                    raise ValueError("Delivery produced an unsafe archive member")
+            if len({entry["relative"].casefold() for entry in members}) != len(members):
+                raise ValueError("Case-insensitive archive member collision")
+            manifest = _manifest(inventory, identity, external, context, result, members)
+            if dry_run:
+                return {**response, **manifest, "status": "planned" if manifest["package_complete"] else "partial_plan"}
+            checksum, size = _write_archive(workspace, inventory, parent, directory, filename, docs, manifest)
+            return {**response, **manifest, "status": "created" if manifest["package_complete"] else "partial",
+                    "artifact": output, "sha256": checksum, "bytes": size}
+    except AssetChanged as exc:
+        response["issues"].append(str(exc))
+    except ValueError as exc:
+        response["issues"].append(str(exc))
+    except FileExistsError:
+        response["issues"].append("The Results delivery filename already exists")
+    except OSError as exc:
+        # System exceptions may include absolute workspace or device paths.
+        response["issues"].append(f"A confined delivery file operation failed ({type(exc).__name__}, errno={exc.errno})")
+    return {**response, "coverage": inventory.coverage}

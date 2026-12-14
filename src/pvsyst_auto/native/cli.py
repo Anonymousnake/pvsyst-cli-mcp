@@ -253,6 +253,8 @@ class PVsystCLI:
         return self._launch(args, allow_window_creation=None)
 
     def _launch(self, args, *, allow_window_creation: bool | None) -> subprocess.CompletedProcess[str]:
+        from pvsyst_auto.native._budget import charge_simulation
+        charge_simulation(args)
         argv = [str(self.cli), *args]
         if any('"' in s or any(ord(c) < 0x20 or ord(c) == 0x7F for c in s) for s in map(str, args)):
             raise ValueError("PVsystCLI arguments cannot contain double quotes or control characters")
