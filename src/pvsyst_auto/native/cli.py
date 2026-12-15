@@ -136,6 +136,44 @@ def _workspace_lock(workspace: Path):
         return lock
 
 
+class _QueuedWorkspace:
+    """Bind a client's queue policy to a shared reentrant workspace mutex."""
+    def __init__(self, workspace: Path, queue: _winlaunch.LaunchQueue):
+        self.mutex = _workspace_lock(workspace)
+        self.queue = queue
+        self.depth = 0
+
+    def __getattr__(self, name):
+        return getattr(self.mutex, name)
+
+    def __enter__(self):
+        # Reentrant calls, including cleanup, must never wait or reset an outer wait.
+        if not self.mutex.acquire(blocking=False):
+            try:
+                self.queue.workspace_wait = self.queue.wait_for(
+                    lambda seconds: self.mutex.acquire(timeout=seconds), "workspace")
+            except _winlaunch.WorkspaceSettingsError as exc:
+                raise PVsystError(str(exc), diagnostics=self.queue.status) from None
+        self.depth += 1
+        return self
+
+    def __exit__(self, *exc):
+        self.depth -= 1
+        if self.depth == 0:
+            self.queue.workspace_wait = 0.0
+        self.mutex.release()
+
+
+def transient_retries_from_environment() -> int:
+    try:
+        retries = int(os.environ.get("PVSYST_CLI_TRANSIENT_RETRIES", "1").strip())
+    except ValueError as exc:
+        raise ValueError("PVSYST_CLI_TRANSIENT_RETRIES must be an integer in 0..3") from exc
+    if not 0 <= retries <= 3:
+        raise ValueError("max_transient_retries must be in 0..3")
+    return retries
+
+
 class PVsystCLI:
     def __init__(self, cli_path: str | os.PathLike | None = None,
                  workspace: str | os.PathLike | None = None, timeout: int = 3600,
@@ -150,11 +188,7 @@ class PVsystCLI:
         if timeout < 1:
             raise ValueError("Timeout must be positive")
         if max_transient_retries is None:
-            raw_retries = os.environ.get("PVSYST_CLI_TRANSIENT_RETRIES", "1").strip()
-            try:
-                retries = int(raw_retries)
-            except ValueError as exc:
-                raise ValueError("PVSYST_CLI_TRANSIENT_RETRIES must be an integer in 0..3") from exc
+            retries = transient_retries_from_environment()
         else:
             if type(max_transient_retries) is not int:
                 raise ValueError("max_transient_retries must be an integer in 0..3")
@@ -164,7 +198,7 @@ class PVsystCLI:
         self.queue = _winlaunch.LaunchQueue(queue_timeout, cancel_event)
         self.timeout, self.max_transient_retries = timeout, retries
         self._help_cache: dict[str, str] = {}
-        self._lock = _workspace_lock(self.workspace)
+        self._lock = _QueuedWorkspace(self.workspace, self.queue)
 
     def _run(self, *args: str) -> subprocess.CompletedProcess[str]:
         return self._launch(args, allow_window_creation=None)

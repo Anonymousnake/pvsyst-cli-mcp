@@ -33,7 +33,7 @@ Windows 上的 CLI 调用通过 `native/cli.PVsystCLI` 启动，使用私有桌�
 
 `api/context.py` 通过同一个工厂装配 MCP 服务。工具装饰器仅描述接口，按组导入后调用 SDK 公开的 `add_tool` 注册。`api/runtime.py` 在 `list_tools` 的返回值上精简 Schema，保留完整运行时校验。默认 8 组 24 个工具，`core` 有 12 个，`all` 有 34 个。资源 `pvsyst://schemas/index` 和 `pvsyst://schemas/{schema_name}` 提供完整定义。
 
-通过 `create_mcp_server(config=ServerConfig(...))` 分别绑定工作区和可执行文件。省略配置时，工厂在创建时读取环境。工具调用通过 `ContextVar` 选择服务实例，资源从同一配置取得路径。共享同一解析路径的客户端共用进程内重入锁，CLI 配置文件另有跨进程保护。旧的模块级 `mcp` 在首次访问时创建，继续跟随当前环境。详见 [运行与验证](runtime.md)。
+通过 `create_mcp_server(config=ServerConfig(...))` 分别绑定工作区和可执行文件。省略配置时，工厂在创建时读取环境。工具调用通过 `ContextVar` 选择服务实例，资源从同一配置取得路径。共享同一解析路径的客户端共用进程内重入锁，CLI 配置文件另有跨进程保护。旧的模块级 `mcp` 在首次访问时固定工具组和名称，工作区路径继续跟随当前环境。详见 [运行与验证](runtime.md)。
 
 需要注意的是，进程内的 `RLock` 只负责同步当前 MCP 服务进程内部的多线程调用；如果你同时在桌面上开着 PVsyst GUI 手动改同一个工程，还是要靠文件 SHA-256 校验（`expected_sha256`）来防止互相覆盖。
 

@@ -5,7 +5,8 @@ All notable changes to `pvsyst-cli-mcp` are documented here.
 ## v0.74.0 — Workspace-bound MCP servers and lazy engineering operations
 
 - Build all tool groups through one factory and use public SDK methods for registration and schema presentation. Retain the default, core and full tool surfaces.
-- Pin CLI, workspace and component paths per server. Isolate concurrent tool calls and resource reads while retaining shared locks for clients editing the same workspace.
+- Pin CLI, workspace, component paths and retry limits per server. Keep legacy tool group declarations in sync with registration. Isolate concurrent tool calls and resource reads while retaining shared locks for clients editing the same workspace.
+- Apply cancellation and one wait budget across in-process workspace and Windows profile contention.
 - Load engineering and workflow exports on demand. Keep the Rust core required for native formats. See [embedding and release checks](docs/runtime.md).
 
 ## v0.73.0 — Typed project requests and explicit evidence

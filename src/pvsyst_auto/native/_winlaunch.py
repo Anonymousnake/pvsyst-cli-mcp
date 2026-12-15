@@ -496,12 +496,13 @@ class LaunchQueue:
         self.cancel_event = cancel_event
         self.status = "idle"
         self.wait_seconds = 0.0
+        self.workspace_wait = 0.0
         self.protection = "unchecked"
 
     @contextmanager
     def activate(self):
         token = _queue.set(self)
-        self.wait_seconds = 0.0
+        self.wait_seconds = self.workspace_wait
         self.status = "checking"
         try:
             yield
@@ -512,27 +513,38 @@ class LaunchQueue:
         else:
             self.status = "finished"
         finally:
+            self.workspace_wait = 0.0
             _queue.reset(token)
 
     def acquire(self, wait, handle):
+        def attempt(seconds):
+            result = wait(handle, math.ceil(seconds * 1000))
+            if result not in (0, 0x80, 0x102):
+                raise WorkspaceSettingsError("Could not acquire the PVsystCLI workspace settings lock")
+            return result != 0x102
+
+        self.wait_for(attempt, "workspace settings", self.workspace_wait)
+
+    def wait_for(self, attempt, name: str, elapsed: float = 0.0) -> float:
+        """Share the first launch's wait budget across workspace and profile contention."""
         started = time.monotonic()
         self.status = "waiting"
         while True:
+            spent = elapsed + (time.monotonic() - started)
             if self.cancel_event is not None and self.cancel_event.is_set():
+                self.wait_seconds = spent
                 self.status = "cancelled"
-                raise WorkspaceSettingsError("Cancelled while waiting for the PVsystCLI workspace settings lock")
-            remaining = self.timeout - (time.monotonic() - started)
-            result = wait(handle, max(0, min(200, math.ceil(remaining * 1000))))
-            self.wait_seconds = time.monotonic() - started
-            if result in (0, 0x80):
+                raise WorkspaceSettingsError(f"Cancelled while waiting for the PVsystCLI {name} lock")
+            acquired = attempt(max(0.0, min(0.2, self.timeout - spent)))
+            spent = elapsed + (time.monotonic() - started)
+            self.wait_seconds = spent
+            if acquired:
                 self.status = "acquired"
-                return
-            if result != 0x102:
-                raise WorkspaceSettingsError("Could not acquire the PVsystCLI workspace settings lock")
-            if self.wait_seconds >= self.timeout:
+                return spent
+            if spent >= self.timeout:
                 self.status = "queue_timeout"
                 raise WorkspaceSettingsError(
-                    f"Timed out waiting for the PVsystCLI workspace settings lock after {self.timeout:g}s. No process started.")
+                    f"Timed out waiting for the PVsystCLI {name} lock after {self.timeout:g}s. No process started.")
 
 _SECTIONS = {"system": "System", "recentworkspaces": "RecentWorkspaces", "working": "Working", "last used": "Last used"}
 _FIELDS = {

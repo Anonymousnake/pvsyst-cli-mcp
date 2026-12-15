@@ -653,7 +653,7 @@ def _build_server(tool_groups: str | None, runtime: Runtime | None) -> ProjectSe
     groups = resolve_tool_groups(tool_groups)
     names = tool_names_for_groups(groups)
     modules = [import_module(f".{mod}", __package__) for mod in import_modules_for_groups(groups)]
-    server = ProjectServer(build_server_instructions(names), runtime)
+    server = ProjectServer(build_server_instructions(names), runtime, groups)
     register_guidance(server, active_tools=names, runtime=runtime)
     for name in sorted(names):
         owners = [vars(module)[name] for module in modules if name in vars(module)
@@ -762,9 +762,9 @@ def __getattr__(name: str):
     if name == "mcp":
         return load_active_tools()
     if name == "ACTIVE_TOOL_GROUPS":
-        return resolve_tool_groups(_configured_groups())
+        return load_active_tools().tool_groups
     if name == "ACTIVE_TOOL_NAMES":
-        return tool_names_for_groups(resolve_tool_groups(_configured_groups()))
+        return frozenset(load_active_tools().accepted_arguments)
     raise AttributeError(name)
 
 

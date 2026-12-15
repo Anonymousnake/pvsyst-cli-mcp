@@ -97,6 +97,13 @@ _RULES: tuple[tuple[str, str, re.Pattern[str], str, str], ...] = (
         "Re-run on an interactive Windows desktop session with allow_window_creation=true.",
     ),
     (
+        "WORKSPACE_QUEUE_TIMEOUT",
+        "runtime_queue",
+        re.compile(r"Timed out waiting for the PVsystCLI workspace(?: settings)? lock", re.IGNORECASE),
+        "The workspace or shared Windows profile was busy. This request did not start a CLI process.",
+        "Retry after the other task finishes or increase the queue timeout.",
+    ),
+    (
         "OUTPUT_ARTIFACT_MISSING_OR_LOCKED",
         "runtime_io",
         re.compile(
