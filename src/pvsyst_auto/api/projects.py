@@ -425,6 +425,9 @@ def pvsyst_capabilities(command: StrictStr | None = None) -> dict:
     return {
         "version": current.version(),
         "commands": commands,
+        "workspace_protection": current.queue.protection,
+        "queue_timeout_s": current.queue.timeout,
+        "last_queue_wait_s": round(current.queue.wait_seconds, 3),
         "storage_coupling_support": {
             "native_pvGridStorage": "AC-coupled (BattRect/BattInv) verified on PVsystCLI 8.1.7 rev49382",
             "dc_coupled_hybrid_bess": "Use pvsyst_optimize_bess_sizing(bess_params={'coupling': 'analytical_dc_coupled'}) for DC-bus clipping recovery",

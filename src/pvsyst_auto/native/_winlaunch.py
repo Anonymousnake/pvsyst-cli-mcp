@@ -26,6 +26,10 @@ import subprocess
 import sys
 import tempfile
 import uuid
+import warnings
+import time
+from contextvars import ContextVar
+from pvsyst_auto.native._budget import record_launch
 from contextlib import contextmanager
 from ctypes import wintypes
 from pathlib import Path
@@ -434,6 +438,7 @@ def run(argv: list[str], cwd, timeout, *,
         if _ResumeThread(hthread) == 0xFFFFFFFF:
             raise _fail("ResumeThread")
 
+        record_launch(argv[1:])
         wait = _WaitForSingleObject(hproc, timeout_ms)
         if wait == _WAIT_FAILED:
             raise _fail("WaitForSingleObject")
@@ -476,7 +481,59 @@ def run(argv: list[str], cwd, timeout, *,
 
 # --------------------------------------------------------------------- PVsystCLI workspace INI preservation
 _SUPPORTED = {(8, 1, 6, 49278), (8, 1, 7, 49382)}
-_LOCK_TIMEOUT_MS = 120_000
+_LOCK_TIMEOUT_MS = 3_600_000
+_queue = ContextVar("native_launch_queue", default=None)
+
+
+class LaunchQueue:
+    """Per-client wait policy and observable state for the shared Windows profile."""
+    def __init__(self, timeout=None, cancel_event=None):
+        if timeout is None:
+            timeout = float(os.getenv("PVSYST_CLI_QUEUE_TIMEOUT", _LOCK_TIMEOUT_MS / 1000))
+        if isinstance(timeout, bool) or not math.isfinite(timeout) or not 0 <= timeout <= 86400:
+            raise ValueError("queue_timeout must be finite seconds in 0..86400")
+        self.timeout = timeout
+        self.cancel_event = cancel_event
+        self.status = "idle"
+        self.wait_seconds = 0.0
+        self.protection = "unchecked"
+
+    @contextmanager
+    def activate(self):
+        token = _queue.set(self)
+        self.wait_seconds = 0.0
+        self.status = "checking"
+        try:
+            yield
+        except BaseException:
+            if self.status not in ("queue_timeout", "cancelled"):
+                self.status = "failed"
+            raise
+        else:
+            self.status = "finished"
+        finally:
+            _queue.reset(token)
+
+    def acquire(self, wait, handle):
+        started = time.monotonic()
+        self.status = "waiting"
+        while True:
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                self.status = "cancelled"
+                raise WorkspaceSettingsError("Cancelled while waiting for the PVsystCLI workspace settings lock")
+            remaining = self.timeout - (time.monotonic() - started)
+            result = wait(handle, max(0, min(200, math.ceil(remaining * 1000))))
+            self.wait_seconds = time.monotonic() - started
+            if result in (0, 0x80):
+                self.status = "acquired"
+                return
+            if result != 0x102:
+                raise WorkspaceSettingsError("Could not acquire the PVsystCLI workspace settings lock")
+            if self.wait_seconds >= self.timeout:
+                self.status = "queue_timeout"
+                raise WorkspaceSettingsError(
+                    f"Timed out waiting for the PVsystCLI workspace settings lock after {self.timeout:g}s. No process started.")
+
 _SECTIONS = {"system": "System", "recentworkspaces": "RecentWorkspaces", "working": "Working", "last used": "Last used"}
 _FIELDS = {
     "system": re.compile(r"^[ \t]*DataPath[ \t]*=", re.ASCII | re.IGNORECASE),
@@ -519,14 +576,18 @@ def _is_supported(executable: Path) -> bool:
     return os.name == "nt" and executable.name.casefold() == "pvsystcli.exe" and _file_version(executable) in _SUPPORTED
 
 
-def _profile_ini() -> Path:
+def _profile_directory() -> Path:
     get_folder = ctypes.WinDLL("shell32").SHGetFolderPathW
     get_folder.argtypes = (wintypes.HWND, ctypes.c_int, wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR)
     get_folder.restype = ctypes.c_long
     folder = ctypes.create_unicode_buffer(260)
     if get_folder(None, 0x1C, None, 0, folder) != 0 or not Path(folder.value).is_absolute():
         raise WorkspaceSettingsError("Could not locate the current Windows user's Local AppData")
-    return Path(folder.value) / "PVsystCLI" / "8.1" / "Admin" / "PVsystCLI.ini"
+    return Path(folder.value) / "PVsystCLI" / "8.1" / "Admin"
+
+
+def _profile_ini() -> Path:
+    return _profile_directory() / "PVsystCLI.ini"
 
 
 @contextmanager
@@ -543,11 +604,8 @@ def _profile_lock(path: Path):
     if not handle:
         raise WorkspaceSettingsError("Could not open the PVsystCLI workspace settings lock")
     try:
-        result = wait(handle, _LOCK_TIMEOUT_MS)
-        if result == 0x102:
-            raise WorkspaceSettingsError("Timed out waiting for the PVsystCLI workspace settings lock")
-        if result not in (0, 0x80):
-            raise WorkspaceSettingsError("Could not acquire the PVsystCLI workspace settings lock")
+        policy = _queue.get() or LaunchQueue()
+        policy.acquire(wait, handle)
         try:
             yield
         finally:
@@ -637,9 +695,21 @@ def _merge(snapshot, current: bytes | None) -> bytes | None:
 @contextmanager
 def preserve_workspace_settings(executable: Path, *, restore: bool):
     """Serialize supported CLI launches and optionally restore workspace and selection fields."""
+    policy = _queue.get()
     if not _is_supported(executable):
-        yield
+        if policy:
+            policy.protection = "unverified"
+        warnings.warn("Unverified PVsystCLI build. Workspace selection cannot be restored automatically. "
+                      "Use a verified build for protected execution.", RuntimeWarning, stacklevel=2)
+        if os.name == "nt" and executable.name.casefold() == "pvsystcli.exe":
+            # Coordinate with verified clients without reading an unverified profile.
+            with _profile_lock(_profile_directory() / "PVsystCLI.ini"):
+                yield
+        else:
+            yield
         return
+    if policy:
+        policy.protection = "verified_build"
     path = _profile_ini()
     with _profile_lock(path):
         if not restore:
@@ -647,6 +717,19 @@ def preserve_workspace_settings(executable: Path, *, restore: bool):
             return
         try:
             snapshot = _snapshot(_read_ini(path))
+            journal = path.with_suffix(".workspace-recovery")
+            if policy and path.parent.is_dir():
+                # Only the four selected fields are retained. Never replay a stale journal over external edits.
+                if journal.exists() or journal.is_symlink():
+                    raise WorkspaceSettingsError(f"Review pending PVsystCLI selection recovery before launch: {journal}")
+                with journal.open("xb") as stream:
+                    stream.write(_merge(snapshot, None) or b"")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            else:
+                journal = None
+        except WorkspaceSettingsError:
+            raise
         except (OSError, UnicodeError) as exc:
             raise WorkspaceSettingsError("Could not snapshot the PVsystCLI workspace settings") from exc
         try:
@@ -662,5 +745,9 @@ def preserve_workspace_settings(executable: Path, *, restore: bool):
                                 raise WorkspaceSettingsError("PVsystCLI INI changed during restoration")
 
                         atomic_replace(path, restored, unchanged)
+                    if _read_ini(path) != restored:
+                        raise WorkspaceSettingsError("PVsystCLI settings verification failed after restoration")
+                    if journal is not None:
+                        journal.unlink()
                 except (OSError, UnicodeError) as exc:
                     raise WorkspaceSettingsError("Could not restore the PVsystCLI workspace settings") from exc

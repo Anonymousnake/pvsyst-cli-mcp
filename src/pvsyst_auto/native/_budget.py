@@ -17,15 +17,25 @@ def simulation_budget(limit):
         _active.reset(token)
 
 
-def charge_simulation(args):
+def _project(args):
     active = _active.get()
     if active is None or not args or args[0]!='run-simulation':
         return
     project = next((item[3:] for item in args if item.startswith('-p:')),None)
-    if not project:
-        return
-    if active['launches'] >= active['limit']:
+    return project
+
+
+def check_budget(args):
+    active = _active.get()
+    if _project(args) and active['launches'] >= active['limit']:
         from pvsyst_auto.native.cli import PVsystError
         raise PVsystError('Iteration simulation budget exhausted before native launch')
+
+
+def record_launch(args):
+    project = _project(args)
+    if not project:
+        return
+    active = _active.get()
     active['launches'] += 1
     active['projects'].append(project)

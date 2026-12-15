@@ -78,6 +78,8 @@ uvx --from pvsyst-cli-mcp pvsyst-mcp
 - **工作区隔离**：可选 `"PVSYST_STATE_DIR": "C:/path/to/pvsyst-mcp-state"` 将索引、扫描缓存与备份隔离到工作区外。
 - **协议资源与提示词**：内置 6 个标准工作流 Prompt、按需 Schema/工作区资源及 MCP App `ui://pvsyst/preview/latest`。首次连接建议先调用 `pvsyst_capabilities` 与 `pvsyst_license_info`。
 
+见[工作区保护、平台支持与发布验证](docs/runtime.md)。
+
 ## 原生 Rust 性能概览
 
 Windows x64 / Python 3.12 历史 `v0.16`–`v0.44` 纯 Python 基线与原生 Rust 实测对比（当前 Rust 必选内核基准可直接运行 `python scripts/benchmark.py`；Windows 实机 `PVsystCLI.exe 8.1.7` 8,760h 对标报告见 [docs/calibration-benchmark.md](docs/calibration-benchmark.md)；完整版本演进见 [CHANGELOG.md](CHANGELOG.md)）：

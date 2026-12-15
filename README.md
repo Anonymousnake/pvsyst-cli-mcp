@@ -78,6 +78,8 @@ Building from source (`pip install -e .`) uses `maturin` and requires a stable R
 - **Workspace isolation**: optional `"PVSYST_STATE_DIR": "C:/path/to/pvsyst-mcp-state"` redirects internal indices, sweep caches, and backups outside `PVSYST_WORKSPACE`.
 - **Protocol resources & prompts**: 6 built-in workflow prompts, on-demand schema/workspace resources, and MCP App `ui://pvsyst/preview/latest`. Run `pvsyst_capabilities` + `pvsyst_license_info` first.
 
+See [workspace protection, platform support and release checks](docs/runtime.md).
+
 ## Native Rust performance highlights
 
 Historical `v0.16`–`v0.44` legacy pure-Python vs native Rust speedups measured on Windows x64 / Python 3.12 (run `python scripts/benchmark.py` to benchmark the current Rust-required core; live `PVsystCLI.exe 8.1.7` calibration report in [docs/calibration-benchmark.md](docs/calibration-benchmark.md); full release history in [CHANGELOG.md](CHANGELOG.md)):

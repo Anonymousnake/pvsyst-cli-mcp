@@ -25,36 +25,10 @@ from pvsyst_auto.project.paths import (
     workspace_load_error,
 )
 
-VERIFIED_VARIABLES = (
-    "viGlobHor", "viGlobInc", "viGlobEff", "viEArray", "viE_Grid", "viPR",
-    "viInvLoss", "viIL_Oper", "viIL_Pmin", "viIL_Vmin", "viIL_Pmax", "viILPmxSH", "viIL_Vmax", "viIL_Imax",
+from pvsyst_auto.native.inputs import (
+    VERIFIED_VARIABLES, VAR_GROUPS, SFI_TIME_STEPS, SFI_TEMPLATE, build_monthly_weather_csv, build_sfi,
 )
-VAR_GROUPS = {
-    "energy": ("viGlobInc", "viGlobEff", "viEArray", "viE_Grid", "viPR"),
-    "inverter_losses": ("viInvLoss", "viIL_Oper", "viIL_Pmin", "viIL_Vmin", "viIL_Pmax", "viILPmxSH", "viIL_Vmax", "viIL_Imax"),
-    "all_common": (*VERIFIED_VARIABLES, "viEOutInv"),
-    "shading": (*VERIFIED_VARIABLES, "viGlobShd", "viShdElec"),
-    "soiling": (*VERIFIED_VARIABLES, "viGlobSlg", "viSlgLoss"),
-    "grid_limit": (*VERIFIED_VARIABLES, "viPGridLim", "viEGrdLim", "viEUnused", "viEOutInv"),
-    "grid_storage": (
-        *VERIFIED_VARIABLES, "viE_User", "viEUseful", "viE_Miss", "viE_Avail", "viEBatCh", "viEBatDis",
-        "viEFrGrid", "viSOC_Beg", "viSOC_End", "viEArrMPP", "viEDirUse", "viCL_Chrg", "viCL_InvB",
-        "viCL_Over", "viEUnused", "viEBatLss", "viE_Solar", "viSolFrac",
-    ),
-    "bifacial": (*VERIFIED_VARIABLES, "viGlobGnd", "viDiffGnd", "viGlobBak", "viBeamBak", "viDifSBak", "viBmSFBak", "viMismBak", "viPRBifi"),
-    "transformers": (*VERIFIED_VARIABLES, "viEOutInv", "viEAcOhmL", "viEMVOhmL", "viEMVTrfL", "viEHVOhmL", "viEHVTrfL"),
-    "stand_alone": (
-        "viGlobHor", "viGlobInc", "viGlobEff", "viT_Amb", "viEArray", "viE_Avail", "viEUnused",
-        "viE_User", "viE_Solar", "viE_Miss", "viE_BkUp", "viBkUp_ON", "viFuelBU", "viEBatCh",
-        "viEBatDis", "viEBatLss", "viSOCmean", "viSOC_End", "viT_LOL", "viPr_LOL", "viSolFrac", "viPR",
-    ),
-}
-SFI_TIME_STEPS = {"hour": "Hour", "subhour": "SubHour", "day": "Day", "month": "Month"}
-SFI_TEMPLATE = (
-    "PVObject_=pvSimulFile\n  Comment={comment}\n  Version=8.0.0\n  Flags=$0001\n  FileNameWr=results.CSV\n"
-    "  VarIdentWr={variables},\n  Units=uikW,uiW_m2,uim3_h,uimeterW,\n  TypeValW={type_val_w}\n"
-    "  Separator=$003B\n  DecimalSep=$002E\n  NCarCol=6\n  ASCIIFmt=1\n  DatesFmt=1\nEnd of TSimulFich\n"
-)
+
 REPORT_PAGES = frozenset(
     "cover summary notes params horizon shadings usersneeds results econeval "
     "circuit losses financialbalance p50p90 carbonbalance predefgraphs".split()
@@ -143,51 +117,6 @@ def _is_plain_csv_run(args) -> bool:
     )
 
 
-def build_sfi(path: str | os.PathLike, variables: list[str] | str,
-              comment: str = "Hourly Results", time_step: str = "hour") -> Path:
-    """Create an SFI export definition (hour, subhour, day, or month) from verified groups or vi* identifiers."""
-    variables = list(dict.fromkeys(VAR_GROUPS[variables] if isinstance(variables, str) else variables))
-    if not variables or any(not re.fullmatch(r"vi[A-Za-z0-9_]+", v) for v in variables):
-        raise ValueError("Expected a nonempty list of vi* identifiers")
-    if not comment.strip() or "\n" in comment or "\r" in comment:
-        raise ValueError("SFI comment must be one nonempty line")
-    if not isinstance(time_step, str) or time_step.strip().lower() not in SFI_TIME_STEPS:
-        raise ValueError("SFI time_step must be one of: hour, subhour, day, month")
-    type_val_w = SFI_TIME_STEPS[time_step.strip().lower()]
-    target = Path(path)
-    if target.suffix.lower() != ".sfi":
-        raise ValueError("SFI destination must end in .sfi")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("x", encoding="utf-8", newline="\n") as file:
-        file.write(SFI_TEMPLATE.format(comment=comment, variables=",".join(variables), type_val_w=type_val_w))
-    return target
-
-
-def build_monthly_weather_csv(path: str | os.PathLike, global_h: list[float], temperature: list[float],
-                              diffuse_h: list[float] | None = None, wind_velocity: list[float] | None = None) -> Path:
-    """Create the 14-row monthly input format required by `create-site`."""
-    series = {"GlobH": global_h, "Temp": temperature}
-    if diffuse_h is not None:
-        series["DiffH"] = diffuse_h
-    if wind_velocity is not None:
-        series["WindVel"] = wind_velocity
-    if any(len(vals) != 12 or any(isinstance(v, bool) or not math.isfinite(v) for v in vals) for vals in series.values()):
-        raise ValueError("Every weather series must contain 12 finite monthly values")
-    if any(v < 0 for v in global_h) or (diffuse_h is not None and any(d < 0 or d > g for d, g in zip(diffuse_h, global_h))):
-        raise ValueError("Monthly irradiation values must be nonnegative and diffuse <= global")
-    target = Path(path)
-    if target.suffix.lower() != ".csv":
-        raise ValueError("Monthly weather destination must end in .csv")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    units = {"GlobH": "kWh/m2/mth", "Temp": "degC", "DiffH": "kWh/m2/mth", "WindVel": "m/s"}
-    with target.open("x", encoding="utf-8", newline="") as stream:
-        writer = csv.writer(stream, delimiter=";", lineterminator="\n")
-        writer.writerow(series)
-        writer.writerow([units[name] for name in series])
-        writer.writerows(zip(*series.values()))
-    return target
-
-
 def _weather_warnings(text: str) -> list[str]:
     """Select the review-worthy lines of an already redacted weather transcript."""
     return [line.strip() for line in text.splitlines() if WEATHER_WARNING_RE.search(line)]
@@ -224,7 +153,8 @@ def _is_transient_simulation_abort(text: str) -> bool:
 class PVsystCLI:
     def __init__(self, cli_path: str | os.PathLike | None = None,
                  workspace: str | os.PathLike | None = None, timeout: int = 3600,
-                 max_transient_retries: int | None = None):
+                 max_transient_retries: int | None = None, *, queue_timeout: float | None = None,
+                 cancel_event: threading.Event | None = None):
         cli_path, workspace = cli_path or os.environ.get("PVSYST_CLI"), workspace or os.environ.get("PVSYST_WORKSPACE")
         if not cli_path or not workspace:
             raise ValueError("Set PVSYST_CLI and PVSYST_WORKSPACE or pass both paths")
@@ -245,6 +175,7 @@ class PVsystCLI:
             retries = max_transient_retries
         if not 0 <= retries <= 3:
             raise ValueError("max_transient_retries must be in 0..3")
+        self.queue = _winlaunch.LaunchQueue(queue_timeout, cancel_event)
         self.timeout, self.max_transient_retries = timeout, retries
         self._help_cache: dict[str, str] = {}
         self._lock = threading.RLock()
@@ -253,21 +184,27 @@ class PVsystCLI:
         return self._launch(args, allow_window_creation=None)
 
     def _launch(self, args, *, allow_window_creation: bool | None) -> subprocess.CompletedProcess[str]:
-        from pvsyst_auto.native._budget import charge_simulation
-        charge_simulation(args)
+        from pvsyst_auto.native._budget import check_budget, record_launch
         argv = [str(self.cli), *args]
         if any('"' in s or any(ord(c) < 0x20 or ord(c) == 0x7F for c in s) for s in map(str, args)):
             raise ValueError("PVsystCLI arguments cannot contain double quotes or control characters")
+        check_budget(args)
         with self._lock:
             if os.name == "nt":
                 allow = ((not _is_plain_csv_run(args)) if allow_window_creation is None else allow_window_creation)
                 try:
-                    with _winlaunch.preserve_workspace_settings(self.cli, restore=True):
+                    with self.queue.activate(), _winlaunch.preserve_workspace_settings(self.cli, restore=True):
                         return _winlaunch.run(argv, self.cli.parent, self.timeout, allow_window_creation=allow)
                 except _winlaunch.WorkspaceSettingsError as exc:
-                    raise PVsystError(str(exc)) from None
-            return subprocess.run(argv, cwd=self.cli.parent, capture_output=True, text=True,
-                                  errors="replace", timeout=self.timeout, check=False)
+                    raise PVsystError(str(exc), diagnostics=self.queue.status) from None
+            try:
+                result = subprocess.run(argv, cwd=self.cli.parent, capture_output=True, text=True,
+                                        errors="replace", timeout=self.timeout, check=False)
+            except subprocess.TimeoutExpired:
+                record_launch(args)
+                raise
+            record_launch(args)
+            return result
 
     @staticmethod
     def _output(result: subprocess.CompletedProcess[str]) -> str:

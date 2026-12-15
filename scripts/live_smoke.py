@@ -117,7 +117,7 @@ def _seed_demo_house(ws: Path, dataro: Path) -> None:
 
 
 def run_smoke(*, cli_path: Path, dataro_path: Path, dry_run_only: bool = False) -> dict[str, Any]:
-    if str(REPO_ROOT / "src") not in sys.path:
+    if not os.getenv("PVSYST_TEST_INSTALLED") and str(REPO_ROOT / "src") not in sys.path:
         sys.path.insert(0, str(REPO_ROOT / "src"))
 
     from pvsyst_auto.components.store import ComponentStore

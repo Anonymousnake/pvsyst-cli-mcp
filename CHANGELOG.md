@@ -2,6 +2,12 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.72.0 — Guard native execution and account for actual launches
+
+- Bound shared Windows profile waits independently of simulation time. Expose wait time and protection through capabilities and allow cancellation from Python.
+- Warn on unverified builds. Persist only the original selection during protected launches, verify restoration and stop on unresolved recovery records.
+- Charge simulation budgets only after a successful start. Package checks can exercise an installed wheel via `PVSYST_TEST_INSTALLED=1`. See [operations](docs/runtime.md).
+
 ## v0.71.0 — Bounded native design iteration and handover
 
 - Screen a user-bounded candidate grid with Rust and charge each actual native simulation launch, including retries and device checks. Preserve the baseline and independent project outputs.
