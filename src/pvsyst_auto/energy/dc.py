@@ -8,9 +8,9 @@ from typing import Any
 
 from pvsyst_auto._accel import require_rust_core
 from pvsyst_auto.pvobject import ASSIGNMENT, Profile, direct_fields, finite, objects, one, pan_validation_fields, replace_value, root_block
-from pvsyst_auto.native.headless import strip_result_cache
+from pvsyst_auto.native.variant_cache import strip_result_cache
 from pvsyst_auto.project.circuit import circuit_nodes as circuit_roots, inventory as grid_inventory
-from pvsyst_auto.project.variant_updates import run_new_variant_transaction
+from pvsyst_auto.project.transactions import run_new_variant_transaction
 from pvsyst_auto.validation import NATIVE_TEXT, NATIVE_TEXT_OR_SEED, SEED_LABEL, TEXT_LABEL
 
 _HEX_FLAG = re.compile(r"\$[0-9A-Fa-f]{1,8}")

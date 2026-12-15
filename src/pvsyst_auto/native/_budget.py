@@ -28,7 +28,7 @@ def _project(args):
 def check_budget(args):
     active = _active.get()
     if _project(args) and active['launches'] >= active['limit']:
-        from pvsyst_auto.native.cli import PVsystError
+        from pvsyst_auto.native.errors import PVsystError
         raise PVsystError('Iteration simulation budget exhausted before native launch')
 
 

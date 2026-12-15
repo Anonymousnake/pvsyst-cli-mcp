@@ -366,7 +366,7 @@ def _q_slope(milli: int) -> float:
 
 def _table_bounds_box(tbl: dict[str, Any], *, az_rad: float, top_spacing_m: float | None) -> tuple[float, float, float, float]:
     from pvsyst_auto.scene.reader import _rotate
-    from pvsyst_auto.workflows.report_layout import _table_corners_3d
+    from pvsyst_auto.scene.geometry import table_corners as _table_corners_3d
 
     pts_world = (
         [p for face in ("front", "back") for p in _table_corners_3d({**tbl, "kind": "dome", "dome_face": face, "top_spacing_m": top_spacing_m})]

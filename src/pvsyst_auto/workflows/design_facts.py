@@ -13,7 +13,7 @@ from pathlib import Path
 
 from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.project.paths import safe_filename
-from pvsyst_auto.workflows._source_formats import (
+from pvsyst_auto.workflows.attachments import (
     SourceBlock as _Block, image_excerpts, project_blocks, read_attachment, spreadsheet,
 )
 

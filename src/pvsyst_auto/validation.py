@@ -111,3 +111,11 @@ def clean_line_text(value: str, label: str) -> str:
     if not isinstance(value, str) or not value.strip() or any(ch in value for ch in ("\r", "\n", "\x00")):
         raise ValueError(f"{label} must be single-line non-empty text")
     return value.strip()
+
+
+def format_angle(value: float, max_decimals: int = 3) -> str:
+    """Format an angle preserving up to 3 decimal places while keeping exact 0.1-step values compact."""
+    number = 0.0 if abs(value) < 1e-9 else round(float(value), max_decimals)
+    number = 0.0 if abs(number) < 1e-9 else number
+    text = f"{number:.{max_decimals}f}".rstrip("0")
+    return text + "0" if text.endswith(".") else text

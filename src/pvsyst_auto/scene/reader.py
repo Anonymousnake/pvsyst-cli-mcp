@@ -560,8 +560,7 @@ def pv_shading_header(
 
 def emit_shading_obstacles(parsed_obstacles: list[dict[str, Any]], *, start_index: int) -> list[str]:
     """Serialize parsed 3D obstacle profiles (trees and meshes) starting at PVObject_<start_index>."""
-    # Lazy import avoids headless <-> reader module cycle.
-    from pvsyst_auto.native.headless import _faces, _shd_object, _shd_tree
+    from pvsyst_auto.scene.obstacle_records import _faces, _shd_object, _shd_tree
     out: list[str] = []
     for obj_idx, obs in enumerate(parsed_obstacles, start=start_index):
         if obs["kind"] == "tree":

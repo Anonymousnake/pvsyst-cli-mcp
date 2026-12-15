@@ -3,7 +3,7 @@ from typing import Annotated
 
 from pydantic import Field, StrictInt, StrictStr
 
-from pvsyst_auto.engineering.network_inputs import NetworkRequest, StrictNum, _StrictModel
+from pvsyst_auto.contracts.network import NetworkRequest, StrictNum, _StrictModel
 
 
 class FixedPlane(_StrictModel):

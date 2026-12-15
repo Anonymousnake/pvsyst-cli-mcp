@@ -7,8 +7,8 @@ from pydantic import Field, StrictBool, StrictFloat, StrictInt, StrictStr, model
 from pvsyst_auto.api.schemas_facts import DesignSources
 from pvsyst_auto.api.schemas_devices import DeviceCheck
 from pvsyst_auto.api.schemas_iteration import IterationRequest
-from pvsyst_auto.engineering._routed_inputs import RoutedNetwork
-from pvsyst_auto.workflows._placement_inputs import GroundPlacement
+from pvsyst_auto.contracts.routing import RoutedNetwork
+from pvsyst_auto.contracts.placement import GroundPlacement
 from pvsyst_auto.api.schemas_losses import LossModel
 from pvsyst_auto.api.schemas_network import ProjectNetwork, FixedPlane
 from pvsyst_auto.engineering.design_trials import DesignSensitivity, DesignTrial

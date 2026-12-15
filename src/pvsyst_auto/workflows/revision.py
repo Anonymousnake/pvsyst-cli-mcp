@@ -194,7 +194,7 @@ def load_engineering_run(store, manifest_name, *, project=None, variant=None, cs
 def _context(path, project, variant, site, meteo):
     expected = {"Project": project, "Simulation variant": Path(project).stem + "." + variant, "Geographical Site": site, "Weather data": meteo}
     return verify_native_csv_context(path, expected, mismatch_message="Native output identifies a different project/variant/site/weather")
-from pvsyst_auto.workflows._types import RepowerResult
+from pvsyst_auto.contracts.outcomes import RepowerResult
 
 def run_engineering_task(cli, store, *, source_project, source_variant, new_project, new_variant,
                          objective, year, nominal_dc_power_kw, power_source, changes,

@@ -12,7 +12,7 @@ from pvsyst_auto.api.context import (
     resolve_lazy_attr,
 )
 from pvsyst_auto.api.schemas import StrictNum
-from pvsyst_auto.weather._source_format import WeatherSourceFormat
+from pvsyst_auto.contracts.weather import WeatherSourceFormat
 
 _LAZY_EXPORTS = {
     "download_weather": "pvsyst_auto.weather.acquisition",

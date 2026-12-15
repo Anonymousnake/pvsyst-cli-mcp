@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from typing import Annotated, Any, Literal
-from pvsyst_auto.workflows._layout_models import PhysicalLayout
+from pvsyst_auto.contracts.layout import PhysicalLayout
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr, model_validator
 
 StrictNum = StrictInt | StrictFloat

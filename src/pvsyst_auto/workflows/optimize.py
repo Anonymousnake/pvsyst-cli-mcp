@@ -26,7 +26,7 @@ from pvsyst_auto.engineering.diagnostics import (
 from pvsyst_auto.engineering.economics import _resolve_result_csv, evaluate_economics
 from pvsyst_auto.engineering.sizing import suggest_sizing
 from pvsyst_auto.native.cli import VAR_GROUPS, build_sfi, summarize_results
-from pvsyst_auto.native.headless import _next_variant_id
+from pvsyst_auto.scene.native_records import _next_variant_id
 from pvsyst_auto.project.paths import project_name, safe_filename, variant_id, workspace_file
 from pvsyst_auto.workflows._run_evidence import evaluate_run_gate
 from pvsyst_auto.workflows._bess_decision import apply_study_ranking, study_bess_gate
@@ -579,7 +579,7 @@ def run_feasibility_study(
         design_call = {**design_spec, "p50_p90": spec["p50_p90"]} if (spec.get("p50_p90") is not None and "p50_p90" not in design_spec) else design_spec
         if progress is not None: progress.report(1, 4, f"Running design simulation for {study_name}")
         sim_result, sim_resumed = (
-            __import__("pvsyst_auto.workflows._progress_checkpoint", fromlist=["run_or_resume_design_candidate"]).run_or_resume_design_candidate(ws, cli=cli, store=store, scope="feasibility_design", cache_payload={"design": design_call, "verbose": verbose}, runner=lambda: simulate_design(cli, store, spec=design_call, dry_run=False, verbose=verbose), extract_csv=lambda r: ((r.get("artifacts") or {}).get("simulate") or {}).get("csv") if isinstance(r, dict) else None, force_rerun=force_rerun)
+            __import__("pvsyst_auto.workflows.progress", fromlist=["run_or_resume_design_candidate"]).run_or_resume_design_candidate(ws, cli=cli, store=store, scope="feasibility_design", cache_payload={"design": design_call, "verbose": verbose}, runner=lambda: simulate_design(cli, store, spec=design_call, dry_run=False, verbose=verbose), extract_csv=lambda r: ((r.get("artifacts") or {}).get("simulate") or {}).get("csv") if isinstance(r, dict) else None, force_rerun=force_rerun)
             if not dry_run else (simulate_design(cli, store, spec=design_call, dry_run=True, verbose=verbose), False)
         )
         sim_status = sim_result.get("status", "unknown")

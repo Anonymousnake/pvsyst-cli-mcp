@@ -289,9 +289,8 @@ def resolve_network(store, spec, report, request):
     spec['auto_sizing'] = {k:v for k,v in auto.items() if k not in ('min_dc_ac_ratio','max_dc_ac_ratio','capacity_tolerance_pct','allow_asymmetric_mppt','slot_policy')}
 
 
-def fixed_network_capacity(store, spec, components, target, report):
+def fixed_network_capacity(store, spec, components, target, report, *, plan_circuit):
     """Check each independent equipment circuit, then preserve native IDs across the project."""
-    from pvsyst_auto.workflows._fixed_design import fixed_capacity
     plans, assets, offset = [], {}, 0
     for index, circuit in enumerate(report['networks'],1):
         search = circuit['search']
@@ -312,7 +311,7 @@ def fixed_network_capacity(store, spec, components, target, report):
         rows = spec['subarrays'][offset:offset+count]
         if rows != recommendation['subarrays']:
             raise ValueError('Network projection changed after sizing')
-        plan = fixed_capacity(store,{**spec,'subarrays':rows},devices,recommendation['installed_dc_kw'],
+        plan = plan_circuit(store,{**spec,'subarrays':rows},devices,recommendation['installed_dc_kw'],
             {'wiring_search':search, 'wiring_constraints':search})
         for key in ('module_count','string_count','inverter_count','installed_dc_kw','installed_ac_kw'):
             if recommendation[key] != plan[key]:

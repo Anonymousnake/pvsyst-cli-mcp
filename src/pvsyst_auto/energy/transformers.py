@@ -8,10 +8,10 @@ from typing import Any
 
 from pvsyst_auto.energy.cable_sections import ISO60228_SECTIONS
 from pvsyst_auto.pvobject import objects, replace_value
-from pvsyst_auto.native.headless import strip_result_cache
+from pvsyst_auto.native.variant_cache import strip_result_cache
 from pvsyst_auto.native.profile import GRID_LIMIT_ENABLED_BIT, INDEPENDENT_MPPT_BIT
 from pvsyst_auto.project.circuit import circuit_nodes, inventory, transformer_state
-from pvsyst_auto.project.variant_updates import run_new_variant_transaction
+from pvsyst_auto.project.transactions import run_new_variant_transaction
 from pvsyst_auto.validation import finite_number
 
 MV_DS_FLAG, HV_FLAG, MV_FLAG = 0x00040000, 0x00080000, 0x00400000

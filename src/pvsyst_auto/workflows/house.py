@@ -15,7 +15,7 @@ from pvsyst_auto.engineering.diagnostics import compact_diagnostics_summary, dia
 from pvsyst_auto.results import annual_summary, fingerprint, verify_native_csv_context, verify_pdf_header
 from pvsyst_auto.scene.author import create_house_pv_scene, house_profile, obstacle_profiles, table_profiles, check_tables
 from pvsyst_auto.scene.reader import read_house_pv_scene
-from pvsyst_auto.native.headless import _source_snapshot, _source_snapshot_bytes, _verify_new
+from pvsyst_auto.scene.native_records import _source_snapshot, _source_snapshot_bytes, _verify_new
 from pvsyst_auto.modeling.diagnostics import BACKEND_UNSUPPORTED, ModelingDiagnostic
 from pvsyst_auto.modeling.patch import (
     apply_ops_to_house_request,
@@ -327,7 +327,7 @@ def _prepare(store, components, request, *, resume=False, auto_layout_summary=No
             )
     elif binding is not None and mode != "module_layout":
         raise ValueError("An explicit string_layout requires shading_mode='module_layout'")
-    from pvsyst_auto.native.headless import _support_gate
+    from pvsyst_auto.scene.native_records import _support_gate
     routes = (request.get("roof_evidence") or {}).get("string_routes") or []
     def module_evidence():
         basis = ("shade_aware_generated" if wiring_mode == "shade_aware_native" else
@@ -750,7 +750,7 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 if record.get("native_import", {}).get("file"):
                     raise ValueError("An unverified native save artifact exists; inspect it instead of reimporting")
                 unchanged()
-                from pvsyst_auto.native.headless import import_house_pv_scene_native
+                from pvsyst_auto.workflows.scene_import import import_house_pv_scene_native
                 imported = import_house_pv_scene_native(store, components, plan["scene_name"],
                                                         request["variant_name"], dry_run=False, confirm=True,
                                                         shading_mode=plan["shading_mode"])

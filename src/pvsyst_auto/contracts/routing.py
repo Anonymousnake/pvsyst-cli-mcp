@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
-from pvsyst_auto.engineering.network_inputs import MpptIndex, NetworkId, StrictNum, _printable_id
+from pvsyst_auto.contracts.network import MpptIndex, NetworkId, StrictNum, _printable_id
 
 
 class _StrictModel(BaseModel):

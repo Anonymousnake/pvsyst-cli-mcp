@@ -1,5 +1,6 @@
 """Simulation orchestration MCP operations; weather, storage, results, and engineering live in sibling api modules."""
 from __future__ import annotations
+from pvsyst_auto.contracts.evidence import with_evidence
 
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -86,7 +87,7 @@ def pvsyst_run_batch_sweep(
 ) -> dict:
     """Use for parametric multi-variable PVsystCLI sweeps (tilt, pitch, albedo, soiling, MPPT, <=100 scenarios) on an existing project/variant (use pvsyst_optimize_bess_sizing for fast BESS capacity sweeps).
     When background is omitted, sweeps with >=4 scenarios automatically run in the background (poll with job_id) to avoid MCP timeouts; pass background=false to force synchronous execution."""
-    from pvsyst_auto.workflows._progress_checkpoint import make_progress
+    from pvsyst_auto.workflows.progress import make_progress
     prog = make_progress(ctx)
     if job_id is not None:
         if spec is not None:
@@ -164,7 +165,7 @@ def pvsyst_run_house_task(
     request = spec.model_dump(exclude_none=True)
     delivery = request.pop('delivery_zip',None)
     if delivery is not None:
-        from pvsyst_auto.workflows._package_result import delivery_preflight, finish_delivery
+        from pvsyst_auto.workflows.execution import delivery_preflight, finish_delivery
         if stopped := delivery_preflight(store,delivery,dry_run):
             return stopped
     if spec.physical_layout:
@@ -184,7 +185,7 @@ def pvsyst_run_house_task(
         attach_roof(result,layout_report,verbose or bool(delivery))
     if delivery:
         return finish_delivery(store,result,request,delivery,dry_run=dry_run,verbose=verbose)
-    return result
+    return with_evidence(result)
 
 
 @categorized_tool()
@@ -225,7 +226,7 @@ def pvsyst_run_simulation(
         # Pure filename/path/date/output checks run before any license query or help launch.
         current.preflight_run_simulation(project, variant, **options)
         if not synthetic_weather and not batch_params_name:
-            from pvsyst_auto.workflows._simulation_weather import check_run_weather
+            from pvsyst_auto.workflows.execution import check_run_weather
             check_run_weather(current.workspace, project, variant, met_name)
         from pvsyst_auto.project.paths import read_pending_synthetic_bootstrap
         pending = read_pending_synthetic_bootstrap(current.workspace, project) if synthetic_weather else None
@@ -287,10 +288,10 @@ def pvsyst_simulate_design(
     """Use as the default end-to-end entry for ONE new greenfield project (fixed_unshaded_grid, ground_sheds, ground_tracker, ground_dome, or stand_alone off-grid; use pvsyst_run_house_task for 3D rooftop houses).
     Combines component lookup, zero-template synthesis, sizing, optional 3D terrain/bifacial/MV-HV transformers, weather acquisition/preparation, full-year simulation, optional 3D WebGL preview (preview_html_name), and AutoCAD DXF/SLD export with 3D cabling-loss closed-loop re-simulation (apply_cabling_feedback=true).
     For reconstruction use purpose=as_built with explicit strings. Use design_sources for labelled documents, XLSX, project files and vision excerpts. inspect_only reviews a bundle without execution. Use network for physical wiring and loss_model for mounting, cable routes and evidence-based trials."""
-    from pvsyst_auto.workflows._progress_checkpoint import make_progress
+    from pvsyst_auto.workflows.progress import make_progress
     prog = make_progress(ctx)
     if spec.iteration or spec.delivery_zip is not None:
-        from pvsyst_auto.workflows._package_result import delivery_preflight, finish_delivery, compact_execution
+        from pvsyst_auto.workflows.execution import delivery_preflight, finish_delivery, compact_execution
         store = variant_store()
         delivery = spec.delivery_zip
         if delivery is not None and (stopped := delivery_preflight(store,delivery,dry_run)):
@@ -311,7 +312,7 @@ def pvsyst_simulate_design(
             result,chosen = execute(raw,dry_run),raw
         if delivery:
             return finish_delivery(store,result,chosen,delivery,dry_run=dry_run,verbose=verbose)
-        return result if verbose else compact_execution(result)
+        return with_evidence(result if verbose else compact_execution(result))
     spec_dict = spec.model_dump(exclude_none=True)
     input_report = None
     device_options = spec_dict.pop("device_check", None)
@@ -320,7 +321,7 @@ def pvsyst_simulate_design(
     if spec.placement and 'scope' not in spec.model_fields_set:
         spec_dict.pop('scope', None)
     if spec.design_sources or spec.wiring or spec.network or spec.loss_model or spec.placement or spec.routed_network:
-        from pvsyst_auto.workflows._input_resolution import resolve_project_inputs, summarize_sources
+        from pvsyst_auto.workflows.execution import resolve_project_inputs, summarize_sources
         if spec.design_sources and "mode" not in spec.weather.model_fields_set:
             spec_dict.get("weather", {}).pop("mode", None)
         if spec.auto_sizing is not None:
@@ -395,7 +396,7 @@ def pvsyst_simulate_design(
         if not dry_run and prev_target.exists():
             raise FileExistsError(f"Preview HTML already exists: {prev_target.name}; choose a new preview_html_name")
     if dxf_output_name is not None or sld_output_name is not None:
-        from pvsyst_auto.workflows._cabling_feedback import preflight_design_cad_targets
+        from pvsyst_auto.workflows.execution import preflight_design_cad_targets
         preflight_design_cad_targets(workspace=ws, dxf_output_name=dxf_output_name, sld_output_name=sld_output_name, dry_run=dry_run)
     prog.report(1, 3, f"Running synthesis & simulation (dry_run={dry_run})")
     solved_preview_scene: dict[str, Any] = {}
@@ -406,7 +407,7 @@ def pvsyst_simulate_design(
     if device_options:
         res['device_check'] = device_result
     if input_report is not None:
-        from pvsyst_auto.workflows._input_resolution import summarize_sources
+        from pvsyst_auto.workflows.execution import summarize_sources
         res["design_facts"] = input_report if verbose else summarize_sources(input_report)
         if not verbose and res.get("design_evidence"):
             res["design_evidence"].pop("source_report", None)
@@ -420,7 +421,7 @@ def pvsyst_simulate_design(
             ))
         )
         if want_bom:
-            from pvsyst_auto.workflows._cabling_feedback import maybe_run_design_cad_and_cabling
+            from pvsyst_auto.workflows.execution import maybe_run_design_cad_and_cabling
             res.update(maybe_run_design_cad_and_cabling(
                 cli=cli(), store=variant_store(), spec=eff_spec, result=res,
                 dxf_output_name=dxf_output_name, sld_output_name=sld_output_name,
@@ -433,7 +434,7 @@ def pvsyst_simulate_design(
                 preview_html_name=preview_html_name, workspace=ws, spec=eff_spec, prep_result=res, overwrite=False,
                 solved_preview_scene=(solved_preview_scene or None),
             ))
-    return res
+    return with_evidence(res)
 
 
 _TOOLS_READY = True

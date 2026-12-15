@@ -16,7 +16,7 @@ from pvsyst_auto.scene.reader import plan_ground_polygon_layout, validate_site_p
 from pvsyst_auto.scene.tracker_layout import plan_tracker_polygon_layout
 from pvsyst_auto.weather.acquisition import download_weather
 from pvsyst_auto.weather.preparation import prepare_weather
-from pvsyst_auto.workflows._types import DesignSelectorResult
+from pvsyst_auto.contracts.outcomes import DesignSelectorResult
 from pvsyst_auto.modeling.rank import complete_ranking, prepare_ranking, verified_grid_energy_kwh
 from pvsyst_auto.workflows.design import REMOTE_WEATHER_MODES, simulate_design
 from pvsyst_auto.workflows.design_selector_roof import (
@@ -431,59 +431,7 @@ def _cost_for_candidate(arch: str, dc_kw: float, cost_cfg: dict[str, float]) -> 
     return round(capex, 2), round(opex, 2)
 
 
-def _prepare_shared_weather(
-    cli, *, project_prefix: str, year: int, weather: dict[str, Any], allow_window_creation: bool | None = None
-) -> tuple[dict[str, Any], list[str], dict[str, Any]]:
-    """Prepare weather once for all surviving candidates and return existing weather reference."""
-    mode = weather["mode"]
-    if mode in ("existing", "synthetic_from_site"):
-        return dict(weather), [], {"mode": mode, "reused": True}
-    warnings: list[str] = []
-    sit_name = weather.get("sit_name") or f"{project_prefix}_shared.SIT"
-    met_name = weather.get("met_name") or f"{project_prefix}_shared.MET"
-    country_code = weather.get("country_code") or ""
-    artifacts: dict[str, Any] = {"sit_name": sit_name, "met_name": met_name}
-    if mode in REMOTE_WEATHER_MODES:
-        suffix = "openmeteo" if mode == "open_meteo" else mode
-        csv_name = weather.get("csv_name") or f"{project_prefix}_{suffix}.csv"
-        dl_kwargs: dict[str, Any] = dict(
-            csv_name=csv_name, year=year, location_id=weather.get("location_id"),
-            latitude=weather.get("latitude"), longitude=weather.get("longitude"),
-            site_name=weather.get("site_label") or "", altitude=weather.get("altitude"),
-            country_code=country_code, timezone_name=weather.get("timezone_name") or "",
-            temperature_method=weather.get("temperature_method") or "endpoint_mean",
-            strict_dhi=bool(weather.get("strict_dhi", False)), dry_run=False,
-        )
-        if mode != "open_meteo":
-            dl_kwargs["provider"] = {"nasa_power": "nasa_power", "pvgis": "pvgis", "nrel_psm": "nrel_psm"}.get(mode, mode)
-        dl = download_weather(cli.workspace, **dl_kwargs)
-        if dl.get("status") not in ("downloaded", "prepared", "ready", "needs_review"):
-            raise ValueError("Shared weather acquisition failed: " + str(dl.get("issues")))
-        csv_name = (dl.get("created_files", {}).get("csv") or {}).get("name") or csv_name
-        acq_place = dl.get("location") or dl.get("site") or {}
-        if not country_code and isinstance(acq_place, dict) and acq_place.get("country_code"):
-            country_code = str(acq_place["country_code"])
-        artifacts["download"] = dl.get("artifacts")
-        warnings.extend(dl.get("warnings") or ())
-    else:
-        csv_name = weather["csv_name"]
-    prep = prepare_weather(
-        cli, csv_name=csv_name, year=year, sit_name=sit_name, met_name=met_name,
-        country_code=country_code,
-        time_basis=weather.get("time_basis") or "local_standard_interval_start",
-        dry_run=False, allow_window_creation=allow_window_creation,
-    )
-    if prep.get("status") not in ("prepared", "created", "ready", "needs_review"):
-        raise ValueError("Shared weather preparation failed: " + str(prep.get("issues")))
-    warnings.extend(prep.get("warnings") or ())
-    artifacts["prepare"] = prep.get("artifacts")
-    manifest_path = (prep.get("artifacts") or {}).get("manifest")
-    existing_ref: dict[str, Any] = {"mode": "existing", "sit_name": sit_name, "met_name": met_name}
-    if manifest_path:
-        existing_ref["weather_manifest_name"] = Path(str(manifest_path)).name
-    if weather.get("fetch_horizon") is not None:
-        existing_ref["fetch_horizon"] = bool(weather["fetch_horizon"])
-    return existing_ref, warnings, artifacts
+from pvsyst_auto.weather.shared import prepare_shared_weather as _prepare_shared_weather
 
 
 @complete_ranking
@@ -557,13 +505,13 @@ def compare_design_options(
 
         # Execute: prepare shared weather ONCE, simulate all surviving candidates, then rank unified economics.
         shared_weather, w_warnings, w_artifacts = _prepare_shared_weather(
-            cli, project_prefix=prefix, year=year, weather=spec["weather"],
+            cli, acquire=download_weather, prepare=prepare_weather, project_prefix=prefix, year=year, weather=spec["weather"],
             allow_window_creation=spec.get("allow_window_creation"),
         )
         result["warnings"].extend(w_warnings)
         result["shared_weather"] = w_artifacts
 
-        from pvsyst_auto.workflows._progress_checkpoint import run_or_resume_design_candidate
+        from pvsyst_auto.workflows.progress import run_or_resume_design_candidate
         econ_scenarios, sim_by_label, resumed_count = [], {}, 0
         for idx_c, c in enumerate(surviving, start=1):
             if progress is not None: progress.report(idx_c - 1, len(surviving) + 1, f"[{idx_c}/{len(surviving)}] Simulating {c['label']} ({c['architecture']})")

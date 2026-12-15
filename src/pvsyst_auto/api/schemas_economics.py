@@ -11,7 +11,7 @@ from pvsyst_auto.api.schemas_scene import (
     _StrictModel,
 )
 from pvsyst_auto.energy.p50_p90 import normalize_p50_spec
-from pvsyst_auto.engineering._revenue_stacking import (
+from pvsyst_auto.engineering.revenue import (
     validate_revenue_stacking_config,
     validate_spot_price_config,
 )

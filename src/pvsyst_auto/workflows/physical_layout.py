@@ -12,7 +12,7 @@ from pvsyst_auto.project.synthesize import DEFAULT_PAN_NAME, load_site_block
 from pvsyst_auto.scene.author import resolve_modules
 
 from ._layout_geometry import native_house, native_table, pack_cells, rectangles
-from ._layout_models import InverterLocation, PhysicalLayout
+from pvsyst_auto.contracts.layout import InverterLocation, PhysicalLayout
 from ._layout_strings import assign_ports, devices_for, locked_strings_for, string_budget, string_candidates, terminals
 
 __all__ = ["PhysicalLayout", "resolve_physical_layout"]

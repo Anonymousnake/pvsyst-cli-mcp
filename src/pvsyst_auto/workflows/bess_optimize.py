@@ -797,7 +797,7 @@ def optimize_bess_sizing(
             if prefix is None:
                 if store is None:
                     raise ValueError("store is required to allocate Stage 2 variant identifiers")
-                from pvsyst_auto.native.headless import _next_variant_id, _VARIANT_IDS
+                from pvsyst_auto.scene.native_records import _next_variant_id, _VARIANT_IDS
                 new_variant = _next_variant_id(store, verify_config["project"],
                                                reserved=reserved, candidates=_VARIANT_IDS[1:36])
                 reserved.append(new_variant)

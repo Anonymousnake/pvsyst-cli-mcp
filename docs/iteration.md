@@ -44,3 +44,10 @@ Use `tilt` or `azimuth` on a fixed plane, `pitch_m` on a regular shed or tracker
 ## Handover
 
 Optional `spec.delivery_zip` works with a single `pvsyst_simulate_design`, a completed iteration or `pvsyst_run_house_task`. The name must be new and must end in `.zip`. Output stays under `Results`. A dry run checks the target. Execution packages the selected native project, variant, available device and weather files, result evidence, assumptions, physical schedules and a comparison when present. Nonwinning projects remain in the workspace. `manifest.json` lists required items and per-file digests. `SHA256SUMS` also covers the manifest. The response supplies the archive hash. Check `delivery.status`, `package_complete`, the required-item list and unresolved external references. A ZIP can be partial, and a complete package can still require engineering review or a matching installed PVsyst database. Source text and host paths are filtered from generated summaries. Inspect original project assets for embedded metadata before sharing externally.
+
+
+## Reading the evidence
+
+`iteration.metric_sources` identifies the input basis of each score. `native_derived` means arithmetic on native output, including integrating hourly energy or dividing by installed capacity. See `iteration.units` for the clipping and shading formulas. `estimated_proxy` describes screening only. Candidates still require native execution for selection.
+
+`evidence_status` separates execution, native input verification, review, field accuracy and ZIP coverage. `native_inputs=verified` does not establish agreement with measurements or constitute engineering approval. A complete ZIP can contain a project requiring review. Missing measurement validation is always reported as `not_assessed` here.

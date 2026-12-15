@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 
 from pvsyst_auto.energy.dc import replace_soiling
-from pvsyst_auto.native.headless import _ordinal_tables
+from pvsyst_auto.scene.native_records import _ordinal_tables
 from pvsyst_auto.pvobject import objects
 from pvsyst_auto.workflows.house_mapping import bind_stored_roof_modules, roof_module_export_summary
 

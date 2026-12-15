@@ -87,7 +87,7 @@ class DesignSources(_StrictModel):
 
 def expand_manifest(workspace, config):
     """Validate a data-only list using the same contracts as inline records."""
-    from pvsyst_auto.workflows._source_formats import read_attachment
+    from pvsyst_auto.workflows.attachments import read_attachment
     from pydantic import TypeAdapter
     import hashlib
     from pathlib import Path

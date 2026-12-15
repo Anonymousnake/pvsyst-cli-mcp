@@ -3,6 +3,7 @@
 Re-exports spot-price loader/settlement helpers from ``_spot_prices`` for backward compatibility.
 """
 from __future__ import annotations
+from typing import Sequence
 
 from array import array
 from typing import Any

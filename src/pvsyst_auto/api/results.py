@@ -208,7 +208,7 @@ def pvsyst_diagnose_results(
     )
     gate_diag = _diagnose(target, store=store, project=project, variant=variant) if thresholds else diag
     if scada_audit is not None or tx_thermal is not None:
-        from pvsyst_auto.engineering._om_bridge import enrich_diagnostics_with_om
+        from pvsyst_auto.engineering.maintenance import enrich_diagnostics_with_om
 
         ws = variant_store().workspace
         diag = enrich_diagnostics_with_om(

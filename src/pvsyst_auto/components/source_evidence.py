@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import re
+import json
+from typing import Any
+from pvsyst_auto.project.paths import is_reparse_point, workspace_file
 from collections.abc import Sequence
 
 
@@ -127,7 +130,6 @@ def _legacy_reconstruction_evidence(record: dict, kind: str) -> dict | None:
 
 def inspected_source_evidence(store, name: str, library: str, sha256: str) -> dict:
     if library == "workspace":
-        from pvsyst_auto.engineering._workspace_catalog import read_sources_sidecar
 
         try:
             record = read_sources_sidecar(store, name)
@@ -148,3 +150,17 @@ def inspected_source_evidence(store, name: str, library: str, sha256: str) -> di
             "engineering_grade_eligible": False, "field_status": {},
             "limitations": ["Installed loose file is available for byte and field inspection. Manufacturer origin and site applicability are unverified."
                             if builtin else "Workspace loose file has no matching component source evidence."]}
+
+
+def read_sources_sidecar(comp_store, filename: str) -> dict[str, Any]:
+    try:
+        sidecar = workspace_file(comp_store.workspace, "Results", f"{filename}.sources.json", ".json")
+    except ValueError:
+        return {}
+    if not sidecar.is_file() or is_reparse_point(sidecar):
+        return {}
+    try:
+        data = json.loads(sidecar.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}

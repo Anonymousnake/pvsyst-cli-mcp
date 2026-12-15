@@ -25,16 +25,7 @@ _MAX_CACHE_ENTRIES = 5000
 _MAX_CACHE_BYTES = 64 * 1024 * 1024  # 64 MiB
 
 
-def get_sweep_cache_dir(workspace: Path) -> Path:
-    """Return isolated sweep_cache directory strictly outside the workspace (PVSYST_STATE_DIR or OS local cache)."""
-    state_root = workspace_state_dir(workspace, create=True)
-    if state_root is None:
-        ws_key = hashlib.sha256(str(Path(workspace).resolve()).casefold().encode("utf-8")).hexdigest()[:16]
-        base = Path(os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME") or tempfile.gettempdir())
-        state_root = base / "pvsyst-cli-mcp" / "workspaces" / ws_key
-    root = state_root / _CACHE_SUBDIR
-    root.mkdir(parents=True, exist_ok=True)
-    return root
+from pvsyst_auto.project.paths import get_sweep_cache_dir
 
 
 def compute_scenario_fingerprint(
@@ -212,7 +203,7 @@ def fit_and_rank_surrogate(
 
 def _variant_fingerprint_context(cli: Any, proj: str, var: str) -> tuple[bytes, dict[str, str], str]:
     """Resolve native file references. A missing input must never produce a reusable key."""
-    from pvsyst_auto.workflows._progress_checkpoint import _collect_input_hashes, _is_contained_file
+    from pvsyst_auto.workflows.progress import _collect_input_hashes, _is_contained_file
     ws = Path(cli.workspace)
     files = (ws / "Projects" / proj, ws / "Projects" / f"{Path(proj).stem}.{var}")
     if not all(_is_contained_file(ws, path) for path in files):
@@ -233,7 +224,7 @@ def _variant_fingerprint_context(cli: Any, proj: str, var: str) -> tuple[bytes, 
 
 
 def sweep_fingerprints(cli, proj, var, expanded, res_vars):
-    from pvsyst_auto.workflows._progress_checkpoint import _collect_input_hashes
+    from pvsyst_auto.workflows.progress import _collect_input_hashes
     try:
         native, deps, version = _variant_fingerprint_context(cli, proj, var)
         if not re.search(r"rev\.?\s*\d+", version, re.I):

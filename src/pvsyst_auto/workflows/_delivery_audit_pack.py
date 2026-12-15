@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from pvsyst_auto.engineering._mv_powerflow import simulate_mv_loadflow_and_short_circuit
-from pvsyst_auto.engineering._om_bridge import run_scada_audit_from_config, run_tx_thermal_from_config
+from pvsyst_auto.engineering.maintenance import run_scada_audit_from_config, run_tx_thermal_from_config
 from pvsyst_auto.project.paths import safe_filename, workspace_file
 from pvsyst_auto.scene._geom_clash import audit_site_layout_clashes
 from pvsyst_auto.scene._geotech_wind import audit_wind_foundation_geotech

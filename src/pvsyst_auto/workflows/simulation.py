@@ -1,6 +1,8 @@
 """One bounded template-to-annual-results workflow, reusing guarded file editors."""
 from __future__ import annotations
 
+from pvsyst_auto.contracts.requests import TemplateRun
+
 import math
 import re
 import subprocess
@@ -109,66 +111,55 @@ def record_workflow_failure(result: dict, cli, exc: BaseException, save) -> bool
     return True
 
 
-def simulate_template(cli, store, *, template_project="", variant="", new_project="",
-                      pan_name="", ond_name="", site_name="", met_name="",
-                      tilt=None, year=None, dry_run=True, capacity=None, weather_manifest_name="", azimuth=None, losses=None,
-                      report_pages=None, report_language="en", tracking=None, tracking_variant="",
-                      nominal_dc_power_kw=None, tracking_power_source="",
-                      synthetic_weather=False, p50_p90=None, horizon=None, design_evidence=None):
-    # Hold one workspace lock; use separate workspaces for parallel native runs.
+def simulate_template(cli, store, **kwargs):
+    """Run an annual template simulation under a single workspace lock."""
+    if {"prepare_only", "preparation_context", "allow_window_creation"} & kwargs.keys():
+        raise TypeError("Preparation-only options require prepare_template")
     with store.lock:
-        return _simulate_template(cli, store, template_project, variant, new_project,
-                                  pan_name, ond_name, site_name, met_name, tilt, year, dry_run, capacity, weather_manifest_name, azimuth, losses,
-                                  report_pages=report_pages, report_language=report_language,
-                                  tracking=tracking, tracking_variant=tracking_variant,
-                                  nominal_dc_power_kw=nominal_dc_power_kw, tracking_power_source=tracking_power_source,
-                                  synthetic_weather=synthetic_weather, p50_p90=p50_p90, horizon=horizon, design_evidence=design_evidence)
+        return _simulate_template(cli, store, TemplateRun(**kwargs))
 
 
 def prepare_template(cli, store, **kwargs):
-    """Reuse the same guarded configuration, stopping before SFI/annual execution."""
+    """Stop before annual execution and leave a prepared project."""
     with store.lock:
-        return _simulate_template(cli, store, **kwargs, prepare_only=True)
+        return _simulate_template(cli, store, TemplateRun(**kwargs, prepare_only=True))
 
 
-def _simulate_template(cli, store, template_project="", variant="", new_project="",
-                       pan_name="", ond_name="", site_name="", met_name="", tilt=None, year=None,
-                       dry_run=True, capacity=None, weather_manifest_name="", azimuth=None, losses=None,
-                       *, report_pages=None, report_language="en", prepare_only=False, preparation_context=None,
-                       tracking=None, tracking_variant="", nominal_dc_power_kw=None, tracking_power_source="",
-                       allow_window_creation=None, synthetic_weather=False, p50_p90=None, horizon=None, design_evidence=None):
-    tracking_mode = tracking is not None
-    request = dict(template_project=template_project, variant=variant, new_project=new_project,
-                   pan_name=pan_name, ond_name=ond_name, site_name=site_name, met_name=met_name,
-                   tilt=tilt, year=year)
-    if synthetic_weather:
+def _simulate_template(cli, store, cfg: TemplateRun):
+    variant = cfg.variant
+    tracking_variant = cfg.tracking_variant
+    tracking_mode = cfg.tracking is not None
+    request = dict(template_project=cfg.template_project, variant=variant, new_project=cfg.new_project,
+                   pan_name=cfg.pan_name, ond_name=cfg.ond_name, site_name=cfg.site_name, met_name=cfg.met_name,
+                   tilt=cfg.tilt, year=cfg.year)
+    if cfg.synthetic_weather:
         request.pop("met_name", None)
         request["synthetic_weather"] = True
-    if weather_manifest_name:
-        request["weather_manifest_name"] = weather_manifest_name
-    if capacity is not None:
+    if cfg.weather_manifest_name:
+        request["weather_manifest_name"] = cfg.weather_manifest_name
+    if cfg.capacity is not None:
         request["capacity"] = ({k: str(v) if isinstance(v, float) and not math.isfinite(v) else v
-                                for k, v in capacity.items()} if isinstance(capacity, dict) else capacity)
-    if isinstance(tilt, float) and not math.isfinite(tilt):
-        request["tilt"] = str(tilt)
-    if azimuth is not None:
-        request["azimuth"] = azimuth if not isinstance(azimuth, float) or math.isfinite(azimuth) else str(azimuth)
-    if losses is not None:
+                                for k, v in cfg.capacity.items()} if isinstance(cfg.capacity, dict) else cfg.capacity)
+    if isinstance(cfg.tilt, float) and not math.isfinite(cfg.tilt):
+        request["tilt"] = str(cfg.tilt)
+    if cfg.azimuth is not None:
+        request["azimuth"] = cfg.azimuth if not isinstance(cfg.azimuth, float) or math.isfinite(cfg.azimuth) else str(cfg.azimuth)
+    if cfg.losses is not None:
         request["losses"] = (
             {
                 key: str(value) if isinstance(value, float) and not math.isfinite(value) else value
-                for key, value in losses.items()
+                for key, value in cfg.losses.items()
             }
-            if isinstance(losses, dict)
-            else losses
+            if isinstance(cfg.losses, dict)
+            else cfg.losses
         )
-    result = {"status": "blocked", "stage": "preflight", "dry_run": dry_run,
+    result = {"status": "blocked", "stage": "preflight", "dry_run": cfg.dry_run,
               "request": request, "issues": [], "warnings": [], "transactions": [], "recovery": [],
               "metrics": None, "artifacts": {}, "template_preserved": None}
 
-    if prepare_only:
+    if cfg.prepare_only:
         result.update(operation="prepare_project", prepared=False, simulated=False,
-                      native_consumption_verified=False, preparation_context=preparation_context or {})
+                      native_consumption_verified=False, preparation_context=cfg.preparation_context or {})
 
     def issue(field, message):
         result["issues"].append({"field": field, "message": str(message)})
@@ -176,78 +167,78 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
     if tracking_mode:
         request.pop("tilt")
         request.update(tracking=({key: str(value) if isinstance(value, float) and not math.isfinite(value) else value
-                                  for key, value in tracking.items()} if isinstance(tracking, dict) else tracking),
+                                  for key, value in cfg.tracking.items()} if isinstance(cfg.tracking, dict) else cfg.tracking),
                        tracking_variant=tracking_variant,
-                       nominal_dc_power_kw=(str(nominal_dc_power_kw) if isinstance(nominal_dc_power_kw, float)
-                                            and not math.isfinite(nominal_dc_power_kw) else nominal_dc_power_kw),
-                       tracking_power_source=tracking_power_source)
+                       nominal_dc_power_kw=(str(cfg.nominal_dc_power_kw) if isinstance(cfg.nominal_dc_power_kw, float)
+                                            and not math.isfinite(cfg.nominal_dc_power_kw) else cfg.nominal_dc_power_kw),
+                       tracking_power_source=cfg.tracking_power_source)
         result.update(scope="existing_unlim_tracking_grid", native_consumption_verified=False,
                       component_resolution="native_database_uninspected", review_required=True)
-        if (isinstance(nominal_dc_power_kw, bool) or not isinstance(nominal_dc_power_kw, (int, float))
-                or not math.isfinite(nominal_dc_power_kw) or nominal_dc_power_kw <= 0):
+        if (isinstance(cfg.nominal_dc_power_kw, bool) or not isinstance(cfg.nominal_dc_power_kw, (int, float))
+                or not math.isfinite(cfg.nominal_dc_power_kw) or cfg.nominal_dc_power_kw <= 0):
             issue("nominal_dc_power_kw", "Tracking flow requires explicit positive finite nameplate kWp, cross-checked with native PR after the run")
-        if not isinstance(tracking_power_source, str) or not tracking_power_source.strip() or not tracking_power_source.isprintable():
+        if not isinstance(cfg.tracking_power_source, str) or not cfg.tracking_power_source.strip() or not cfg.tracking_power_source.isprintable():
             issue("tracking_power_source", "Declare the nameplate power source; no database model or nameplate is inferred")
-        if prepare_only or any(value is not None for value in (tilt, azimuth, capacity, losses, horizon, p50_p90)):
+        if cfg.prepare_only or any(value is not None for value in (cfg.tilt, cfg.azimuth, cfg.capacity, cfg.losses, cfg.horizon, cfg.p50_p90)):
             issue("tracking", "Tracking flow preserves source equipment/counts/losses and forbids fixed angles, capacity/loss edits, horizon/p50_p90, or preparation-only mode")
-    elif tracking_variant or nominal_dc_power_kw is not None or tracking_power_source:
+    elif tracking_variant or cfg.nominal_dc_power_kw is not None or cfg.tracking_power_source:
         issue("tracking", "Tracking-only variant/power/source inputs require explicit tracking controls")
 
     for field, value in request.items():
         if value is None or value == "":
             issue(field, "Required input is missing")
-    if report_pages is not None:
-        request["report_pages"] = report_pages
+    if cfg.report_pages is not None:
+        request["report_pages"] = cfg.report_pages
         try:
-            validate_report_pages(report_pages)
+            validate_report_pages(cfg.report_pages)
         except ValueError as exc:
             issue("report_pages", exc)
-    if type(dry_run) is not bool:
+    if type(cfg.dry_run) is not bool:
         issue("dry_run", "Use a strict boolean")
-    if year is not None and (type(year) is not int or not 1969 <= year <= 2068):
+    if cfg.year is not None and (type(cfg.year) is not int or not 1969 <= cfg.year <= 2068):
         issue("year", "Use an integer year in 1969..2068; native SFI dates contain two-digit years")
-    if tilt is not None and (isinstance(tilt, bool) or not isinstance(tilt, (int, float))
-                             or not math.isfinite(tilt) or not 0 <= tilt <= 90):
+    if cfg.tilt is not None and (isinstance(cfg.tilt, bool) or not isinstance(cfg.tilt, (int, float))
+                             or not math.isfinite(cfg.tilt) or not 0 <= cfg.tilt <= 90):
         issue("tilt", "Use a finite numeric tilt in 0..90 degrees")
-    if azimuth is not None and (isinstance(azimuth, bool) or not isinstance(azimuth, (int, float))
-                                or not math.isfinite(azimuth) or not -180 <= azimuth <= 180):
+    if cfg.azimuth is not None and (isinstance(cfg.azimuth, bool) or not isinstance(cfg.azimuth, (int, float))
+                                or not math.isfinite(cfg.azimuth) or not -180 <= cfg.azimuth <= 180):
         issue("azimuth", "Use finite PVsyst azimuth in -180..180 degrees, zero facing the equator (south in the Northern Hemisphere, north in the Southern Hemisphere), west positive")
     from pvsyst_auto.workflows._dc_wiring import verify_dc_wiring_resistance
     from pvsyst_auto.workflows._design_losses import (
         apply_design_losses_to_vc0_text, apply_template_dc_wiring_loss,
         build_loss_baseline_disclosure, normalize_design_losses,
     )
-    parsed_losses, loss_issues = normalize_design_losses(losses, allow_extended=True)
+    parsed_losses, loss_issues = normalize_design_losses(cfg.losses, allow_extended=True)
     for field, msg in loss_issues:
         issue(field, msg)
     subarray_losses, main_losses, ageing_cfg = parsed_losses["subarray_updates"], parsed_losses["main_array_updates"], parsed_losses["ageing"]
     soiling_cfg, unavail_cfg, dc_wiring_pct = parsed_losses["soiling"], parsed_losses["unavailability"], parsed_losses["dc_wiring_loss_pct"]
     dc_resistances = parsed_losses["dc_wiring"]
     p50_cfg = horizon_cfg = None
-    if p50_p90 is not None:
+    if cfg.p50_p90 is not None:
         from pvsyst_auto.energy.p50_p90 import resolve_p50_p90_config
-        try: p50_cfg = resolve_p50_p90_config(p50_p90)
+        try: p50_cfg = resolve_p50_p90_config(cfg.p50_p90)
         except ValueError as exc: issue("p50_p90", exc)
-    if horizon is not None:
-        if not isinstance(horizon, dict) or horizon.get("mode") not in ("points", "profile", "none"):
+    if cfg.horizon is not None:
+        if not isinstance(cfg.horizon, dict) or cfg.horizon.get("mode") not in ("points", "profile", "none"):
             issue("horizon", "horizon must be a normalized points/profile/none configuration")
-        elif horizon.get("mode") == "points":
+        elif cfg.horizon.get("mode") == "points":
             from pvsyst_auto.weather.horizon import normalize_horizon_spec
-            try: horizon_cfg = normalize_horizon_spec(horizon)
+            try: horizon_cfg = normalize_horizon_spec(cfg.horizon)
             except ValueError as exc: issue("horizon", exc)
         else:
-            horizon_cfg = horizon
+            horizon_cfg = cfg.horizon
     if result["issues"]:
         return result
-    angles = {"FieldTilt": tilt}
-    if azimuth is not None:
-        angles["FieldAzim"] = azimuth
+    angles = {"FieldTilt": cfg.tilt}
+    if cfg.azimuth is not None:
+        angles["FieldAzim"] = cfg.azimuth
 
     assets = {}
     components = {}
 
     def require_database_references():
-        for kind, name in (("PAN", pan_name), ("OND", ond_name)):
+        for kind, name in (("PAN", cfg.pan_name), ("OND", cfg.ond_name)):
             libraries = ("workspace", "builtin") if store.components.builtin else ("workspace",)
             if any(store.components._path(kind, name, library).exists() for library in libraries):
                 raise ValueError("Tracking database-reference profile blocks a loose model/shadow: " + name)
@@ -255,20 +246,20 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
     original = parameters = structure = None
     paths = {}
     try:
-        project_path(cli.workspace, new_project)
+        project_path(cli.workspace, cfg.new_project)
         variant = variant_id(variant)
-        original = store.inspect_project(template_project)
+        original = store.inspect_project(cfg.template_project)
         if variant not in original["variants"]:
             raise ValueError(f"Template variant {variant} is missing")
-        if any(store._belongs_to_project(p, new_project) for p in store._root().iterdir()):
+        if any(store._belongs_to_project(p, cfg.new_project) for p in store._root().iterdir()):
             raise FileExistsError("Working project already exists; choose a new project filename")
-        parameters = store.inspect_parameters(template_project, variant)
-        structure = store.validate_structure(template_project, variant)
+        parameters = store.inspect_parameters(cfg.template_project, variant)
+        structure = store.validate_structure(cfg.template_project, variant)
         if (structure["valid"] is not True or structure["system_type"] != "Grid"
                 or len(parameters["subarrays"]) != 1 or len(parameters["orientations"]) != 1):
             raise ValueError("Require a completely checked single-subarray, single-plane grid template: "
                              + "; ".join(structure["issues"] + structure["unchecked_checks"]))
-        data = store._read(store._path(template_project, variant))
+        data = store._read(store._path(cfg.template_project, variant))
         _, lines = store._text(data)
         child = next(i for i in range(1, len(lines)) if lines[i].strip().startswith("PVObject_"))
         corrected = store._field_indices(lines, (0, child), "PRCorrTemp")
@@ -278,19 +269,19 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
         orientation_id = parameters["orientations"][0]["id"]
         if tracking_mode:
             tracking_variant = variant_id(tracking_variant)
-            preview = create_tracking_variant(store, project=template_project, source_variant=variant,
-                                              new_variant=tracking_variant, tracking=tracking, dry_run=True)
+            preview = create_tracking_variant(store, project=cfg.template_project, source_variant=variant,
+                                              new_variant=tracking_variant, tracking=cfg.tracking, dry_run=True)
             if preview["status"] != "ready" or preview.get("field_type") != "UnlimTracking":
                 raise ValueError("Require the existing verified UnlimTracking template profile: " + "; ".join(preview["issues"]))
-            references = store.inspect(template_project, variant)["subarrays"][0]["references"]
+            references = store.inspect(cfg.template_project, variant)["subarrays"][0]["references"]
             if any(len(references[kind]) != 1 or references[kind][0].casefold() != name.casefold()
-                   for kind, name in (("PAN", pan_name), ("OND", ond_name))):
+                   for kind, name in (("PAN", cfg.pan_name), ("OND", cfg.ond_name))):
                 raise ValueError("Tracking flow must retain the exact source PAN/OND references")
             require_database_references()
             result["inherited_component_references"] = references
             effective_angles = preview["tracking"]
         else:
-            preview = store.update_parameters(template_project, variant, parameters["sha256"],
+            preview = store.update_parameters(cfg.template_project, variant, parameters["sha256"],
                                               array_id, orientation_id, orientation_updates=angles,
                                               subarray_updates=subarray_losses or None,
                                               main_array_updates=main_losses or None, dry_run=True)
@@ -299,12 +290,12 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
         if ageing_cfg and ageing_cfg["enabled"]:
             age_payload = {k: v for k, v in ageing_cfg.items() if k != "enabled"}
             result["ageing_preview"] = store.update_parameters(
-                template_project, variant, parameters["sha256"], array_id, orientation_id,
+                cfg.template_project, variant, parameters["sha256"], array_id, orientation_id,
                 ageing_updates=age_payload, dry_run=True,
             )
         if not tracking_mode and (soiling_cfg is not None or unavail_cfg is not None):
             result["extended_losses_preview"] = store.update_parameters(
-                template_project, variant, parameters["sha256"], array_id, orientation_id,
+                cfg.template_project, variant, parameters["sha256"], array_id, orientation_id,
                 soiling_updates=soiling_cfg, system_unavailability_updates=unavail_cfg, dry_run=True,
             )
         if not tracking_mode and horizon_cfg is not None:
@@ -312,17 +303,17 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
                 "mode": "profile", "profile_name": horizon_cfg["profile_name"], "points": horizon_cfg["points"],
             }
             result["horizon_preview"] = store.update_parameters(
-                template_project, variant, parameters["sha256"], array_id, orientation_id,
+                cfg.template_project, variant, parameters["sha256"], array_id, orientation_id,
                 horizon_updates=hz_pay, dry_run=True,
             )
         if not tracking_mode and p50_cfg is not None:
             result["p50_p90_preview"] = store.update_parameters(
-                template_project, variant, parameters["sha256"], array_id, orientation_id,
+                cfg.template_project, variant, parameters["sha256"], array_id, orientation_id,
                 p50_p90_updates=p50_cfg["native"], dry_run=True,
             )
         result["configuration_summary"] = {
             "orientation": {**parameters["orientations"][0]["values"], **effective_angles},
-            "requested_losses": losses or {},
+            "requested_losses": cfg.losses or {},
             "template_subarray_fields": {key: value for key, value in parameters["subarrays"][0]["values"].items()
                                          if key in ("LIDLoss", "PMismMPP", "PQualityModU", "PQualityModI", "PQualityModP", "Flags")},
             "template_main_array_fields": parameters.get("main_array", {}).get("values", {})}
@@ -332,7 +323,7 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
     except (ValueError, OSError) as exc:
         issue("template", exc)
 
-    for kind, name in (("PAN", pan_name), ("OND", ond_name)):
+    for kind, name in (("PAN", cfg.pan_name), ("OND", cfg.ond_name)):
         if tracking_mode:
             continue
         try:
@@ -353,46 +344,46 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
             issue("pan_name" if kind == "PAN" else "ond_name", exc)
     weather_report, weather_warnings = collect_simulation_weather_assets(
         cli.workspace,
-        site_name=site_name,
-        met_name=met_name,
-        year=year,
-        synthetic_weather=synthetic_weather,
-        weather_manifest_name=weather_manifest_name,
+        site_name=cfg.site_name,
+        met_name=cfg.met_name,
+        year=cfg.year,
+        synthetic_weather=cfg.synthetic_weather,
+        weather_manifest_name=cfg.weather_manifest_name,
         assets=assets,
         result=result,
         issue=issue,
         inspect_calendar=inspect_met_calendar,
     )
     try:
-        prefix = f"{Path(new_project).stem}_{'prepare' if prepare_only else 'annual'}_{year}"
+        prefix = f"{Path(cfg.new_project).stem}_{'prepare' if cfg.prepare_only else 'annual'}_{cfg.year}"
         paths = {"manifest": workspace_file(cli.workspace, "Results", prefix + ".json", ".json")}
-        if not prepare_only:
+        if not cfg.prepare_only:
             paths.update(csv=workspace_file(cli.workspace, "Results", prefix + ".csv", ".csv"),
                          pdf=workspace_file(cli.workspace, "Results", prefix + ".pdf", ".pdf"),
                          sfi=workspace_file(cli.workspace, "Models", prefix + ".SFI", ".SFI"))
         if tracking_mode:
-            paths.update(project=store._path(new_project), variant=store._path(new_project, tracking_variant))
+            paths.update(project=store._path(cfg.new_project), variant=store._path(cfg.new_project, tracking_variant))
         if any(path.exists() for path in paths.values()):
             raise FileExistsError("An output/SFI/manifest already exists; choose a new working project")
         result["artifacts"] = {key: str(path) for key, path in paths.items()}
         if tracking_mode:
             result["recovery"] = [{"action": "archive_isolated_tracking_task", "automatic": False,
-                "project": new_project, "artifacts": dict(result["artifacts"]),
+                "project": cfg.new_project, "artifacts": dict(result["artifacts"]),
                 "reason": "Original template is retained. Review/archive the new project, all its cloned variants and outputs before retrying under a new name; no automatic rollback/deletion or reuse of stale restore commands."}]
     except (ValueError, OSError) as exc:
         issue("outputs", exc)
     if not result["issues"]:
         try:
             if tracking_mode:
-                nominal = nominal_dc_power_kw
+                nominal = cfg.nominal_dc_power_kw
             else:
-                store._replace(data, {"PAN": pan_name, "OND": ond_name}, array_id)
+                store._replace(data, {"PAN": cfg.pan_name, "OND": cfg.ond_name}, array_id)
                 pan = components["PAN"]["physical_fields"]
                 if float(pan["GRef"][0]) != 1000:
                     raise ValueError("Standard annual PR requires PAN GRef=1000 W/m2")
                 count = structure["grid_circuit"]["subarrays"][0]["declared_module_count"]
-                if capacity is not None:
-                    plan = plan_capacity(store, lines, array_id, pan, components["OND"]["electrical"], capacity)
+                if cfg.capacity is not None:
+                    plan = plan_capacity(store, lines, array_id, pan, components["OND"]["electrical"], cfg.capacity)
                     result["capacity_plan"] = plan
                     if plan["status"] != "ready":
                         result["issues"].extend(plan["issues"])
@@ -401,43 +392,43 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
                     if plan.get("asymmetric_mppt"):
                         raise ValueError("Asymmetric MPPT plans are only supported for zero-template utility synthesis")
                     result["design_temperatures_c"] = design_limits(plan["design"])
-                    with_limits(store._read(store._path(template_project)).decode("utf-8-sig"), result["design_temperatures_c"])
+                    with_limits(store._read(store._path(cfg.template_project)).decode("utf-8-sig"), result["design_temperatures_c"])
                     count = plan["module_count"]
                 nominal = count * float(pan["PNom"][0]) / 1000
                 preview_vc0, loss_preview = apply_design_losses_to_vc0_text(
                     "".join(lines), store=store, parsed_losses=parsed_losses, update_dc_flags=True,
-                    pan_name_override=pan_name, capacity_plan=result.get("capacity_plan"),
+                    pan_name_override=cfg.pan_name, capacity_plan=result.get("capacity_plan"),
                 )
                 if dc_preview := loss_preview.get("dc_wiring"):
                     result["dc_wiring_preview"] = dc_preview
                 result["loss_baseline_disclosure"] = build_loss_baseline_disclosure(
-                    vc0_text=preview_vc0, explicit_losses=losses, origin="inherited",
+                    vc0_text=preview_vc0, explicit_losses=cfg.losses, origin="inherited",
                     dc_wiring_readback=dc_preview if dc_resistances is not None else None,
                 )
             if not math.isfinite(nominal) or nominal <= 0:
                 raise ValueError("Template/module combination has invalid nominal DC power")
             result["nominal_dc_power_kw"] = nominal
-            if not prepare_only:
+            if not cfg.prepare_only:
                 for option in ("input-sfi-file", "start-date", "end-date", "time-step"):
-                    cli._require("run-simulation", option, allow_window_creation=allow_window_creation)
-            license_state = cli.license_info(allow_window_creation=allow_window_creation)
-            if (not prepare_only and license_state.get("status") == "TRIAL"
+                    cli._require("run-simulation", option, allow_window_creation=cfg.allow_window_creation)
+            license_state = cli.license_info(allow_window_creation=cfg.allow_window_creation)
+            if (not cfg.prepare_only and license_state.get("status") == "TRIAL"
                     and license_state.get("remaining_executions") == 0):
                 raise ValueError("PVsystCLI reports no remaining trial executions")
             result["license"] = license_state
-            result["cli_version"] = cli.version(allow_window_creation=allow_window_creation)
+            result["cli_version"] = cli.version(allow_window_creation=cfg.allow_window_creation)
             if tracking_mode and result["cli_version"] not in CLI_TRACKING_BUILDS:
                 raise ValueError("Tracking flow requires a verified PVsystCLI build: "
                                  + ", ".join(CLI_TRACKING_BUILDS))
         except (ValueError, OSError, PVsystError, subprocess.TimeoutExpired) as exc:
             issue("simulation", cli._redact(str(exc)))
     result["inputs"] = assets
-    bind_design_evidence(result, design_evidence, weather_report)
+    bind_design_evidence(result, cfg.design_evidence, weather_report)
     if result["issues"]:
         return result
     result["status"] = "ready"
     result["stage"] = "preflight"
-    if dry_run:
+    if cfg.dry_run:
         return result
 
     manifest = paths["manifest"]
@@ -458,7 +449,7 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
             require_database_references()
         for label, asset in assets.items():
             if label in ("PAN", "OND") and asset["library"] == "builtin":
-                name = pan_name if label == "PAN" else ond_name
+                name = cfg.pan_name if label == "PAN" else cfg.ond_name
                 if store.components._path(label, name).is_file():
                     raise ValueError("Workspace now shadows selected builtin component: " + name)
             if fingerprint(asset["path"]) != asset["sha256"]:
@@ -467,10 +458,10 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
     save(first=True)
     try:
         stage("clone")
-        if store.inspect_project(template_project)["files"] != original["files"]:
+        if store.inspect_project(cfg.template_project)["files"] != original["files"]:
             raise ValueError("Template changed after preflight")
         check_inputs()
-        cloned = store.clone_project(template_project, new_project)
+        cloned = store.clone_project(cfg.template_project, cfg.new_project)
         transaction("clone_project", cloned)
         if not tracking_mode:
             state_dir = workspace_state_dir(store.workspace)
@@ -478,7 +469,7 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
             result["recovery"] = [{
                 "action": "retain_isolated_project_for_review",
                 "automatic": False,
-                "project": new_project,
+                "project": cfg.new_project,
                 "backup_dir": backup_loc,
                 "artifacts": dict(result["artifacts"]),
                 "reason": (
@@ -488,34 +479,34 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
             }]
         stage("sources")
         sources = store.update_project_sources(
-            new_project, site_name, "" if synthetic_weather else met_name, cloned["files"],
-            allow_synthetic_met=synthetic_weather, limits=result.get("design_temperatures_c"),
+            cfg.new_project, cfg.site_name, "" if cfg.synthetic_weather else cfg.met_name, cloned["files"],
+            allow_synthetic_met=cfg.synthetic_weather, limits=result.get("design_temperatures_c"),
             cli_exe=getattr(cli, "cli", None) or getattr(cli, "exe", None),
         )
         transaction("update_project_sources", sources)
-        if prepare_only and synthetic_weather and sources.get("meteo"):
+        if cfg.prepare_only and cfg.synthetic_weather and sources.get("meteo"):
             result["request"]["met_name"] = sources["meteo"]
             result["preparation_context"]["bootstrap_met"] = sources["meteo"]
         if not tracking_mode:
             stage("components")
-            edited = store.update(new_project, variant, {"PAN": pan_name, "OND": ond_name},
-                                  store.inspect(new_project, variant)["sha256"], array_id)
+            edited = store.update(cfg.new_project, variant, {"PAN": cfg.pan_name, "OND": cfg.ond_name},
+                                  store.inspect(cfg.new_project, variant)["sha256"], array_id)
             transaction("update_variant_components", edited)
-        if capacity is not None:
+        if cfg.capacity is not None:
             stage("capacity")
             for updates in result["capacity_plan"]["steps"]:
-                edited = store.update_parameters(new_project, variant, edited["sha256"], array_id, orientation_id,
+                edited = store.update_parameters(cfg.new_project, variant, edited["sha256"], array_id, orientation_id,
                                                  subarray_updates=updates)
                 transaction("update_variant_parameters", edited)
-            actual = store.inspect_parameters(new_project, variant)["subarrays"][0]["values"]
+            actual = store.inspect_parameters(cfg.new_project, variant)["subarrays"][0]["values"]
             planned = result["capacity_plan"]
             if any(int(actual[key]) != planned[value] for key, value in (
                     ("NModSerie", "series_modules"), ("NStringCh", "string_count"), ("NInverter", "inverter_count"))):
                 raise ValueError("Configured counts do not match the accepted capacity plan")
         if tracking_mode:
             stage("tracking")
-            created = create_tracking_variant(store, project=new_project, source_variant=variant,
-                                               new_variant=tracking_variant, tracking=tracking, dry_run=False)
+            created = create_tracking_variant(store, project=cfg.new_project, source_variant=variant,
+                                               new_variant=tracking_variant, tracking=cfg.tracking, dry_run=False)
             transaction("create_tracking_variant", created)
             if created["status"] != "created":
                 raise ValueError("Tracking variant was not created: " + "; ".join(created["issues"]))
@@ -524,34 +515,34 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
             result["warnings"].extend(created["warnings"])
         else:
             stage("parameters")
-            edited = store.update_parameters(new_project, variant, edited["sha256"], array_id, orientation_id,
+            edited = store.update_parameters(cfg.new_project, variant, edited["sha256"], array_id, orientation_id,
                                              orientation_updates=angles,
                                               subarray_updates=subarray_losses or None,
                                               main_array_updates=main_losses or None)
             transaction("update_variant_parameters", edited)
         if ageing_cfg is not None:
             stage("ageing")
-            age_sha = edited["sha256"] if not tracking_mode else store.inspect(new_project, variant)["sha256"]
+            age_sha = edited["sha256"] if not tracking_mode else store.inspect(cfg.new_project, variant)["sha256"]
             if ageing_cfg["enabled"]:
                 age_payload = {k: v for k, v in ageing_cfg.items() if k != "enabled"}
-                edited = store.update_parameters(new_project, variant, age_sha, array_id, orientation_id,
+                edited = store.update_parameters(cfg.new_project, variant, age_sha, array_id, orientation_id,
                                                  ageing_updates=age_payload)
                 transaction("update_variant_parameters", edited)
-            elif (store.inspect_parameters(new_project, variant).get("ageing") or {}).get("enabled"):
-                edited = store.update_parameters(new_project, variant, age_sha, array_id, orientation_id,
+            elif (store.inspect_parameters(cfg.new_project, variant).get("ageing") or {}).get("enabled"):
+                edited = store.update_parameters(cfg.new_project, variant, age_sha, array_id, orientation_id,
                                                  ageing_enabled=False)
                 transaction("update_variant_parameters", edited)
         if not tracking_mode and (soiling_cfg is not None or unavail_cfg is not None):
             stage("extended_losses")
             edited = store.update_parameters(
-                new_project, variant, edited["sha256"], array_id, orientation_id,
+                cfg.new_project, variant, edited["sha256"], array_id, orientation_id,
                 soiling_updates=soiling_cfg, system_unavailability_updates=unavail_cfg,
             )
             transaction("update_variant_parameters", edited)
         if not tracking_mode and (dc_wiring_pct is not None or dc_resistances is not None):
             stage("dc_wiring")
             edited = apply_template_dc_wiring_loss(
-                store, new_project, variant, edited["sha256"], dc_wiring_pct,
+                store, cfg.new_project, variant, edited["sha256"], dc_wiring_pct,
                 resistances=dc_resistances, expected_dc_wiring=result["dc_wiring_preview"],
             )
             transaction("apply_template_dc_wiring_loss", edited)
@@ -560,42 +551,42 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
             hz_pay = {"mode": "none"} if horizon_cfg["mode"] == "none" else {
                 "mode": "profile", "profile_name": horizon_cfg["profile_name"], "points": horizon_cfg["points"],
             }
-            edited = store.update_parameters(new_project, variant, edited["sha256"], array_id, orientation_id, horizon_updates=hz_pay)
+            edited = store.update_parameters(cfg.new_project, variant, edited["sha256"], array_id, orientation_id, horizon_updates=hz_pay)
             transaction("update_variant_parameters", edited)
         if not tracking_mode and p50_cfg is not None:
             stage("p50_p90")
-            edited = store.update_parameters(new_project, variant, edited["sha256"], array_id, orientation_id, p50_p90_updates=p50_cfg["native"])
+            edited = store.update_parameters(cfg.new_project, variant, edited["sha256"], array_id, orientation_id, p50_p90_updates=p50_cfg["native"])
             transaction("update_variant_parameters", edited)
-        if capacity is not None:
-            result["project_temperatures_c"] = read_project_limits(store, new_project, result["design_temperatures_c"])
-        result["working_files"] = store.inspect_project(new_project)["files"]
+        if cfg.capacity is not None:
+            result["project_temperatures_c"] = read_project_limits(store, cfg.new_project, result["design_temperatures_c"])
+        result["working_files"] = store.inspect_project(cfg.new_project)["files"]
         if not tracking_mode:
-            _, final_lines = store._text(store._read(store._path(new_project, variant)))
+            _, final_lines = store._text(store._read(store._path(cfg.new_project, variant)))
             dc_readback = result["dc_wiring_preview"] if dc_resistances is not None else None
             if dc_readback is not None:
                 verify_dc_wiring_resistance(final_lines, dc_readback)
             result["loss_baseline_disclosure"] = build_loss_baseline_disclosure(
-                vc0_text="".join(final_lines), explicit_losses=losses, origin="inherited",
+                vc0_text="".join(final_lines), explicit_losses=cfg.losses, origin="inherited",
                 dc_wiring_readback=dc_readback,
             )
-            if design_evidence:
-                design_evidence["unavailability"] = result["loss_baseline_disclosure"]["unavailability"]
-        if not tracking_mode and capacity is not None and design_evidence:
+            if cfg.design_evidence:
+                cfg.design_evidence["unavailability"] = result["loss_baseline_disclosure"]["unavailability"]
+        if not tracking_mode and cfg.capacity is not None and cfg.design_evidence:
             from pvsyst_auto.workflows._fixed_design import check_fixed_readback
             p = result["capacity_plan"]
-            check_fixed_readback(store, new_project, variant, tilt=tilt, azimuth=azimuth, pan=pan_name, ond=ond_name,
+            check_fixed_readback(store, cfg.new_project, variant, tilt=cfg.tilt, azimuth=cfg.azimuth, pan=cfg.pan_name, ond=cfg.ond_name,
                 rows=[{"n_mod_serie": p["series_modules"], "n_string_ch": p["string_count"],
                        "n_inverter": p["inverter_count"], "n_inv_mppt": p["inverter_count"] * p["mppt_per_inverter"]}],
-                losses=losses or {}, evidence=design_evidence)
-        if store.validate_structure(new_project, variant)["valid"] is not True:
+                losses=cfg.losses or {}, evidence=cfg.design_evidence)
+        if store.validate_structure(cfg.new_project, variant)["valid"] is not True:
             raise ValueError("Configured working variant failed structural validation")
-        if prepare_only:
+        if cfg.prepare_only:
             check_inputs()
             review = weather_warnings or result["preparation_context"].get("review_required", False)
             result.update(status="needs_review" if review else "prepared", stage="prepared",
-                          prepared=True, working_project=new_project, working_variant=variant)
-            result["artifacts"].update(project=str(store._path(new_project)),
-                                       variant=str(store._path(new_project, variant)))
+                          prepared=True, working_project=cfg.new_project, working_variant=variant)
+            result["artifacts"].update(project=str(store._path(cfg.new_project)),
+                                       variant=str(store._path(cfg.new_project, variant)))
         else:
             stage("simulation")
             check_inputs()
@@ -605,18 +596,18 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
             if weather_report is not None:
                 variables.extend(["viDiffHor", "viT_Amb"])
             from pvsyst_auto.workflows._effects import effect_variables, record_effects
-            effect_spec = {'scope':'ground_tracker' if tracking_mode else 'fixed_unshaded_grid','losses':losses or {}}
+            effect_spec = {'scope':'ground_tracker' if tracking_mode else 'fixed_unshaded_grid','losses':cfg.losses or {}}
             build_sfi(paths["sfi"], effect_variables(variables,effect_spec))
             native_inputs = native_cli_weather_inputs(
-                assets, synthetic_weather=synthetic_weather, weather_report=weather_report,
+                assets, synthetic_weather=cfg.synthetic_weather, weather_report=weather_report,
             )
-            omit_dates = synthetic_weather or (result.get("meteo_calendar") or {}).get("coverage") == "generic_reference"
-            run = cli.run_simulation(new_project, variant, sfi=paths["sfi"], out_csv=paths["csv"],
+            omit_dates = cfg.synthetic_weather or (result.get("meteo_calendar") or {}).get("coverage") == "generic_reference"
+            run = cli.run_simulation(cfg.new_project, variant, sfi=paths["sfi"], out_csv=paths["csv"],
                                      report_pdf=paths["pdf"], time_step="hour",
-                                     start_date=None if omit_dates else f"{year}.01.01",
-                                     end_date=None if omit_dates else f"{year}.12.31",
-                                     report_language=report_language, log_level=3,
-                                     report_pages=report_pages, **native_inputs)
+                                     start_date=None if omit_dates else f"{cfg.year}.01.01",
+                                     end_date=None if omit_dates else f"{cfg.year}.12.31",
+                                     report_language=cfg.report_language, log_level=3,
+                                     report_pages=cfg.report_pages, **native_inputs)
             result["run"] = run
             result["warnings"].extend(run.get("warnings", []))
             stage("results")
@@ -638,24 +629,24 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
             diag_needs_review = verify_and_read_simulation_results(
                 result,
                 store=store,
-                project=new_project,
+                project=cfg.new_project,
                 variant=variant,
-                site_name=site_name,
-                met_name=met_name,
-                year=year,
+                site_name=cfg.site_name,
+                met_name=cfg.met_name,
+                year=cfg.year,
                 nominal_dc_kw=nominal,
                 csv_path=paths["csv"],
                 pdf_path=paths["pdf"],
                 assets=assets,
-                synthetic_weather=synthetic_weather,
+                synthetic_weather=cfg.synthetic_weather,
                 weather_report=weather_report,
                 validate_output=_validate_tracking,
             )
             diag_needs_review |= record_effects(result, paths["csv"], effect_spec)
             rebound_ok = True
-            if synthetic_weather:
+            if cfg.synthetic_weather:
                 rebound_ok = rebind_synthetic_meteo(
-                    store, new_project, site_name, paths["csv"], result, bootstrap_met=sources.get("meteo") or "",
+                    store, cfg.new_project, cfg.site_name, paths["csv"], result, bootstrap_met=sources.get("meteo") or "",
                 )
             if p50_cfg is not None and isinstance(result.get("metrics"), dict) and "grid_energy_kwh" in result["metrics"]:
                 from pvsyst_auto.energy.p50_p90 import compute_p50_p90_yields
@@ -664,23 +655,23 @@ def _simulate_template(cli, store, template_project="", variant="", new_project=
                 result["metrics"]["p50_p90"] = p50_res
             flags = result["metrics"]["diagnostic_flags"]
             review = (tracking_mode or run.get("warnings") or flags or weather_warnings
-                      or (design_evidence or {}).get("review_required")
+                      or (cfg.design_evidence or {}).get("review_required")
                       or result.get("weather_comparison", {}).get("needs_review", False)
                       or diag_needs_review or not rebound_ok)
             result.update(status="needs_review" if review else "completed", stage="completed",
-                          native_consumption_verified=(not synthetic_weather or rebound_ok))
+                          native_consumption_verified=(not cfg.synthetic_weather or rebound_ok))
     except BaseException as exc:
         if record_workflow_failure(result, cli, exc, save):
             raise
     try:
-        result["template_preserved"] = store.inspect_project(template_project)["files"] == original["files"]
+        result["template_preserved"] = store.inspect_project(cfg.template_project)["files"] == original["files"]
         if not result["template_preserved"]:
             result.update(status="failed", error="Template changed externally during the job")
-        if store._path(new_project).is_file():
-            result["working_files"] = store.inspect_project(new_project)["files"]
+        if store._path(cfg.new_project).is_file():
+            result["working_files"] = store.inspect_project(cfg.new_project)["files"]
     except (ValueError, OSError, KeyError, TypeError) as exc:
         result.update(status="failed", error=cli._redact(str(exc)))
-    if prepare_only and result["status"] == "failed":
+    if cfg.prepare_only and result["status"] == "failed":
         result["prepared"] = False
     if tracking_mode:
         result["native_consumption_verified"] = result["status"] in ("completed", "needs_review") and result["stage"] == "completed"

@@ -5,7 +5,7 @@ from collections import defaultdict
 import math
 
 from pvsyst_auto.engineering._routed_ac import AC_ENDPOINTS, AC_KINDS, ac_sources, resolve_ac
-from pvsyst_auto.engineering._routed_inputs import RoutedNetwork
+from pvsyst_auto.contracts.routing import RoutedNetwork
 from pvsyst_auto.engineering._routed_inventory import index_inventory, unique_key
 from pvsyst_auto.engineering._routed_projection import project_ac, project_dc
 from pvsyst_auto.engineering.electrical_bom import _ALPHA_20, _rho_at_temp

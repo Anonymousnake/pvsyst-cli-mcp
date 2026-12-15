@@ -2,6 +2,12 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.73.0 — Typed project requests and explicit evidence
+
+- Separate electrical, geometry, module, site and file options in utility compilation. Introduce typed standalone, simulation and report requests with keyword-compatible entry points.
+- Move shared models out of workflow internals. Separate native CSV reading, variant cleanup, publication, coordinates and shared weather preparation. House and load creation run in workflows.
+- Label derived iteration metrics and report native input verification, engineering review, field accuracy and delivery coverage independently.
+
 ## v0.72.0 — Guard native execution and account for actual launches
 
 - Bound shared Windows profile waits independently of simulation time. Expose wait time and protection through capabilities and allow cancellation from Python.

@@ -3,7 +3,7 @@ from pathlib import Path
 import re
 
 from pvsyst_auto.energy.ageing import load_ageing_batch_curve
-from pvsyst_auto.native.headless import _next_variant_id
+from pvsyst_auto.scene.native_records import _next_variant_id
 from pvsyst_auto.results import BATCH_ENERGY_TO_KWH
 from pvsyst_auto.workflows.batch import run_batch_sweep
 

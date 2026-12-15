@@ -6,7 +6,7 @@ import hashlib
 from pathlib import Path
 
 from pvsyst_auto.components.store import ComponentStore
-from pvsyst_auto.workflows._source_formats import read_attachment
+from pvsyst_auto.workflows.attachments import read_attachment
 from pvsyst_auto.workflows.design_facts import _add_fact, _issue, _key, _put, _same, _collect, _field, resolve_design_facts
 
 

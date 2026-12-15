@@ -40,7 +40,7 @@ def _declared_numbers(text: str) -> list[float] | None:
 
 def saved_results(text: str, lines: list[str]) -> dict:
     """Read recognized saved-result records and the separate output-file configuration."""
-    from pvsyst_auto.native.headless import _PLOT_SAMPLES, _result_histograms, _simul_plots
+    from pvsyst_auto.native.variant_cache import _PLOT_SAMPLES, _result_histograms, _simul_plots
 
     issues = []
     try:
@@ -343,7 +343,7 @@ class VariantStore:
             lines[idx] = replace_value(line, filename)
         if "".join(lines) == text:
             return data
-        from pvsyst_auto.native.headless import strip_result_cache
+        from pvsyst_auto.native.variant_cache import strip_result_cache
         lines, _ = strip_result_cache(lines)
         candidate = (b"\xef\xbb\xbf" if data.startswith(b"\xef\xbb\xbf") else b"") + "".join(lines).encode("utf-8")
         self._text(candidate)
@@ -861,7 +861,7 @@ class VariantStore:
                     else:
                         self._replace_site_block(lines, "SiteMet", site_lines)
                     if "".join(lines) != text:
-                        from pvsyst_auto.native.headless import strip_result_cache
+                        from pvsyst_auto.native.variant_cache import strip_result_cache
                         lines, _ = strip_result_cache(lines)
                 candidate = (b"\xef\xbb\xbf" if data.startswith(b"\xef\xbb\xbf") else b"") + "".join(lines).encode("utf-8")
                 self._project_text(candidate) if path.name == project else self._sections(self._text(candidate)[1])

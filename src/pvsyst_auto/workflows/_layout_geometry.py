@@ -20,7 +20,7 @@ from pvsyst_auto.scene.roof_geometry import (
 )
 from pvsyst_auto.scene.roof_layout import _pack_roof_grid
 
-from ._layout_models import PhysicalLayout, PhysicalRoof
+from pvsyst_auto.contracts.layout import PhysicalLayout, PhysicalRoof
 
 
 @dataclass(frozen=True)

@@ -1,5 +1,6 @@
 """Expose iteration, qualification and project delivery through existing public operations."""
 from __future__ import annotations
+from pvsyst_auto.contracts.evidence import with_evidence
 
 from pvsyst_auto.workflows._handover_files import Workspace, delivery_filename
 from pvsyst_auto.workflows.engineering_delivery import build_delivery
@@ -52,11 +53,11 @@ def finish_delivery(store,result,spec,filename,*,dry_run,verbose):
     result['delivery'] = delivery
     if delivery.get('status') in ('partial','blocked') and result.get('status')=='completed':
         result['status'] = 'needs_review'
-    return result
+    return with_evidence(result)
 
 
 def compact_execution(result):
-    keep = ('status','stage','phase','dry_run','issues','warnings','metrics','native_consumption_verified',
+    keep = ('evidence_status','simulation_status','status','stage','phase','dry_run','issues','warnings','metrics','native_consumption_verified',
             'design_digest','artifacts','working_project','variant','recovery','design_summary','iteration','delivery')
     out = {k:v for k,v in result.items() if k in keep}
     if (facts := result.get('design_facts')) and 'facts' in facts:

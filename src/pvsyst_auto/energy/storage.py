@@ -11,8 +11,8 @@ from typing import Any
 from pvsyst_auto.pvobject import ASSIGNMENT, direct_fields, finite, objects, one, replace_value
 from pvsyst_auto.energy.profiles import PEAK_SHAVING_LOAD_ERROR, has_peak_shaving_storage, native_availability
 from pvsyst_auto.native.builtin_btr import check_battery_power_limits, resolve_btr_electrical
-from pvsyst_auto.native.headless import strip_result_cache
-from pvsyst_auto.project.variant_updates import run_new_variant_transaction
+from pvsyst_auto.native.variant_cache import strip_result_cache
+from pvsyst_auto.project.transactions import run_new_variant_transaction
 from pvsyst_auto.validation import pos_finite as _pos_finite
 from pvsyst_auto.validation import NATIVE_TEXT_OR_SEED, SEED_LABEL
 

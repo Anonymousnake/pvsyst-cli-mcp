@@ -318,7 +318,8 @@ def preflight_utility_synthesis(
                 dry_run=dry_run,
                 gis_warnings=warnings,
             )
-            synth_preview = synthesize_utility_project(store, **kwargs)
+            from pvsyst_auto.contracts.requests import UtilityProject
+            synth_preview = synthesize_utility_project(store, config=UtilityProject.from_options(**kwargs))
         if spec.get("shade_aware_mppt"):
             from pvsyst_auto.workflows._shade_mppt import maybe_apply_shade_aware_mppt_synthesis
             synth_preview = maybe_apply_shade_aware_mppt_synthesis(

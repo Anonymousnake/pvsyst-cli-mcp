@@ -5,7 +5,7 @@ import math
 import statistics
 from typing import Any
 
-from pvsyst_auto.project.synthesize import _clean_text, _fmt_angle
+from pvsyst_auto.validation import clean_line_text as _clean_text, format_angle as _fmt_angle
 from pvsyst_auto._accel import require_rust_core
 from pvsyst_auto.validation import finite_number as _finite
 

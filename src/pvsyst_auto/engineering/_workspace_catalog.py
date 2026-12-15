@@ -60,18 +60,7 @@ def _sidecar_verifies_bytes(sidecar: dict[str, Any], raw_bytes: bytes) -> tuple[
     return True, not has_elec_defaults
 
 
-def read_sources_sidecar(comp_store: ComponentStore, filename: str) -> dict[str, Any]:
-    try:
-        sidecar = workspace_file(comp_store.workspace, "Results", f"{filename}.sources.json", ".json")
-    except ValueError:
-        return {}
-    if not sidecar.is_file() or is_reparse_point(sidecar):
-        return {}
-    try:
-        data = json.loads(sidecar.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
+from pvsyst_auto.components.source_evidence import read_sources_sidecar
 
 
 def _parse_pan_mu_voc_mv(raw_val: float | None) -> float | None:

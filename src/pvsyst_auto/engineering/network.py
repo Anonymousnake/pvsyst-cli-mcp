@@ -10,7 +10,7 @@ from typing import Iterator
 from pydantic import ValidationError
 
 from pvsyst_auto.components.store import electrical_inventory
-from pvsyst_auto.engineering.network_inputs import NetworkRequest
+from pvsyst_auto.contracts.network import NetworkRequest
 from pvsyst_auto.engineering.wiring_search import _equipment, _field, _num, _resolve_loose_component
 from pvsyst_auto.pvobject import objects
 

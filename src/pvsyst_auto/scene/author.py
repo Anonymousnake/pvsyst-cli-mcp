@@ -61,12 +61,7 @@ def _el(parent, namespace, name, attrib=None, text=None):
         el.text = text
     return el
 
-def _num(value):
-    """Six-decimal text that never collapses a tiny nonzero coordinate to zero."""
-    _vfail(not math.isfinite(value), "Coordinate is not finite")
-    _vfail(value != 0.0 and abs(value) < SMALLEST, "Coordinate is too small to serialize at six decimals")
-    text = f"{value:.6f}".rstrip("0").rstrip(".")
-    return "0" if text in ("", "-0") else text
+from pvsyst_auto.scene.geometry import coordinate_text as _num, rotate_z as _rotate_z
 
 def _paired(fields, root, alias, label):
     """Both owning declarations must agree; conflicting or duplicate keys raise."""
@@ -527,10 +522,6 @@ def _string_layout_profile(string_layout, tables):
         raise SceneValidationError(errors)
     return {"tables": normalized}, ("complete" if (complete and len(seen_tables) == len(by_name)) else "draft_incomplete")
 
-def _rotate_z(point, degrees):
-    angle = math.radians(degrees)
-    x, y, z = point
-    return (x * math.cos(angle) - y * math.sin(angle), x * math.sin(angle) + y * math.cos(angle), z)
 
 def _placed_points(table):
     points, _ = rack_mesh(table)

@@ -12,7 +12,7 @@ import urllib.parse
 import urllib.request
 
 from pvsyst_auto.pvobject import FIELD
-from pvsyst_auto.native.load import _horizon_body, _horizon_check_name, _horizon_check_points
+from pvsyst_auto.native.load_records import _horizon_body, _horizon_check_name, _horizon_check_points
 from pvsyst_auto.validation import finite_number
 
 PVGIS_HORIZON_URL = "https://re.jrc.ec.europa.eu/api/v5_3/printhorizon"

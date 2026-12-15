@@ -1,12 +1,14 @@
 """Zero-template Stand-Alone off-grid PV + BESS + Controller + optional Backup Genset synthesis and workflow."""
 from __future__ import annotations
 
+from pvsyst_auto.contracts.requests import StandaloneProject
+
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from pvsyst_auto.native.cli import VAR_GROUPS, build_sfi, summarize_results, validate_report_language, validate_report_pages
-from pvsyst_auto.native.load import native_load_block
+from pvsyst_auto.native.load_records import native_load_block
 from pvsyst_auto.project.paths import project_name as normalize_project_name, safe_filename, workspace_file
 from pvsyst_auto.project.synthesize import (
     SYNTH_VERSION,
@@ -83,154 +85,121 @@ def generate_genset_text(*, model: str, nominal_power_kw: float, fuel_consumptio
     return "\ufeff" + "\r\n".join(lines)
 
 
-def synthesize_standalone_project(
-    store=None,
-    *,
-    project_comment: str = "Stand-Alone Off-Grid PV System",
-    variant_comment: str = "Stand-Alone PV+BESS",
-    site_name: str,
-    met_name: str,
-    pan_name: str,
-    battery_file: str,
-    n_mod_serie: int = 2,
-    n_string_ch: int = 4,
-    n_batt_serie: int = 4,
-    n_batt_parall: int = 2,
-    tilt_deg: float = 20.0,
-    azimuth_deg: float = 0.0,
-    controller_type: str = "mppt",
-    controller_file: str | None = None,
-    mppt_effic_max_pct: float = 96.0,
-    mppt_effic_euro_pct: float = 94.0,
-    v_ch_decl: float = 0.90,
-    v_ch_encl: float = 0.75,
-    v_dech_decl: float = 0.20,
-    v_dech_encl: float = 0.45,
-    v_bkup_encl: float = 0.25,
-    v_bkup_decl: float = 0.55,
-    batt_voltage_v: float = 48.0,
-    autonomy_days: float = 3.0,
-    target_lol_pct: float = 5.0,
-    batt_temp_c: float | list[float] = 20.0,
-    genset_file: str | None = None,
-    backup_operating_power_kw: float | None = None,
-    load: dict[str, Any] | None = None,
-    daily_load_kwh: float | None = None,
-    u_factor: float = 20.0,
-    dc_wiring_loss_pct: float = 1.5,
-    lid_loss: float = 0.0,
-    pmism_mpp: float = 1.0,
-    module_quality_loss: float = 0.8,
-    version: str = SYNTH_VERSION,
-    with_bom: bool = True,
-) -> dict[str, Any]:
+def synthesize_standalone_project(store=None, *, config: StandaloneProject | None = None, **options) -> dict[str, Any]:
+    """Compile a standalone design, accepting legacy named fields at the boundary."""
+    if config is not None and options:
+        raise TypeError("Pass config or project keywords, not both")
+    return compile_standalone_project(store, config if config is not None else StandaloneProject(**options))
+
+
+def compile_standalone_project(store, cfg: StandaloneProject) -> dict[str, Any]:
     """Synthesize a complete zero-template PVsyst 8.1.7 Stand-Alone (.PRJ, .VC0) pair."""
-    safe_filename(site_name, ".SIT")
-    safe_filename(met_name, ".MET")
-    safe_filename(pan_name, ".PAN")
-    safe_filename(battery_file, ".BTR")
-    if genset_file is not None:
-        safe_filename(genset_file, ".GEN")
+    safe_filename(cfg.site_name, ".SIT")
+    safe_filename(cfg.met_name, ".MET")
+    safe_filename(cfg.pan_name, ".PAN")
+    safe_filename(cfg.battery_file, ".BTR")
+    if cfg.genset_file is not None:
+        safe_filename(cfg.genset_file, ".GEN")
 
-    nms = _pos_int(n_mod_serie, "n_mod_serie")
-    nsc = _pos_int(n_string_ch, "n_string_ch")
-    nbs = _pos_int(n_batt_serie, "n_batt_serie")
-    nbp = _pos_int(n_batt_parall, "n_batt_parall")
+    nms = _pos_int(cfg.n_mod_serie, "n_mod_serie")
+    nsc = _pos_int(cfg.n_string_ch, "n_string_ch")
+    nbs = _pos_int(cfg.n_batt_serie, "n_batt_serie")
+    nbp = _pos_int(cfg.n_batt_parall, "n_batt_parall")
 
-    if controller_type not in ("mppt", "direct"):
+    if cfg.controller_type not in ("mppt", "direct"):
         raise ValueError("controller_type must be 'mppt' or 'direct'")
-    resolved_ctrl = controller_file or (
-        DEFAULT_MPPT_CONTROLLER if controller_type == "mppt" else DEFAULT_DIRECT_CONTROLLER
+    resolved_ctrl = cfg.controller_file or (
+        DEFAULT_MPPT_CONTROLLER if cfg.controller_type == "mppt" else DEFAULT_DIRECT_CONTROLLER
     )
     safe_filename(resolved_ctrl, ".RLT")
 
-    eff_max = _finite(mppt_effic_max_pct, "mppt_effic_max_pct", lo=50.0, hi=99.9)
-    eff_euro = _finite(mppt_effic_euro_pct, "mppt_effic_euro_pct", lo=50.0, hi=eff_max)
-    vc_d = _finite(v_ch_decl, "v_ch_decl", lo=0.5, hi=1.0)
-    vc_e = _finite(v_ch_encl, "v_ch_encl", lo=0.2, hi=vc_d)
-    vd_d = _finite(v_dech_decl, "v_dech_decl", lo=0.05, hi=0.8)
-    vd_e = _finite(v_dech_encl, "v_dech_encl", lo=vd_d, hi=0.95)
-    vb_e = _finite(v_bkup_encl, "v_bkup_encl", lo=0.05, hi=0.9)
-    vb_d = _finite(v_bkup_decl, "v_bkup_decl", lo=vb_e + 0.01, hi=0.98)
+    eff_max = _finite(cfg.mppt_effic_max_pct, "mppt_effic_max_pct", lo=50.0, hi=99.9)
+    eff_euro = _finite(cfg.mppt_effic_euro_pct, "mppt_effic_euro_pct", lo=50.0, hi=eff_max)
+    vc_d = _finite(cfg.v_ch_decl, "v_ch_decl", lo=0.5, hi=1.0)
+    vc_e = _finite(cfg.v_ch_encl, "v_ch_encl", lo=0.2, hi=vc_d)
+    vd_d = _finite(cfg.v_dech_decl, "v_dech_decl", lo=0.05, hi=0.8)
+    vd_e = _finite(cfg.v_dech_encl, "v_dech_encl", lo=vd_d, hi=0.95)
+    vb_e = _finite(cfg.v_bkup_encl, "v_bkup_encl", lo=0.05, hi=0.9)
+    vb_d = _finite(cfg.v_bkup_decl, "v_bkup_decl", lo=vb_e + 0.01, hi=0.98)
 
-    u_batt = _finite(batt_voltage_v, "batt_voltage_v", lo=12.0, hi=1500.0)
-    auton = _finite(autonomy_days, "autonomy_days", lo=0.2, hi=30.0)
-    lol_pct = _finite(target_lol_pct, "target_lol_pct", lo=0.0, hi=50.0)
-    uf = _finite(u_factor, "u_factor", lo=10.0, hi=50.0)
+    u_batt = _finite(cfg.batt_voltage_v, "batt_voltage_v", lo=12.0, hi=1500.0)
+    auton = _finite(cfg.autonomy_days, "autonomy_days", lo=0.2, hi=30.0)
+    lol_pct = _finite(cfg.target_lol_pct, "target_lol_pct", lo=0.0, hi=50.0)
+    uf = _finite(cfg.u_factor, "u_factor", lo=10.0, hi=50.0)
 
-    if isinstance(batt_temp_c, list):
-        if len(batt_temp_c) != 12:
+    if isinstance(cfg.batt_temp_c, list):
+        if len(cfg.batt_temp_c) != 12:
             raise ValueError("batt_temp_c list must contain 12 monthly temperatures")
-        temps = [_finite(t, f"batt_temp_c[{i}]", lo=-30.0, hi=60.0) for i, t in enumerate(batt_temp_c)]
+        temps = [_finite(t, f"batt_temp_c[{i}]", lo=-30.0, hi=60.0) for i, t in enumerate(cfg.batt_temp_c)]
         t_ref = sum(temps) / 12.0
         temp_type = 2
     else:
-        t_ref = _finite(batt_temp_c, "batt_temp_c", lo=-30.0, hi=60.0)
+        t_ref = _finite(cfg.batt_temp_c, "batt_temp_c", lo=-30.0, hi=60.0)
         temps = [t_ref] * 12
         temp_type = 1
     temps_csv = ",".join(f"{t:.0f}" for t in temps) + ","
 
     # Resolve load block (required for Stand-Alone systems)
-    if load is None:
-        kwh_day = _finite(daily_load_kwh if daily_load_kwh is not None else 10.0, "daily_load_kwh", lo=0.05, hi=1e6)
+    if cfg.load is None:
+        kwh_day = _finite(cfg.daily_load_kwh if cfg.daily_load_kwh is not None else 10.0, "daily_load_kwh", lo=0.05, hi=1e6)
         load_spec: dict[str, Any] = {"mode": "constant", "constant_kw": max(0.001, round(kwh_day / 24.0, 3))}
     else:
-        load_spec = dict(load)
-        kwh_day = float(daily_load_kwh) if daily_load_kwh is not None else 10.0
+        load_spec = dict(cfg.load)
+        kwh_day = float(cfg.daily_load_kwh) if cfg.daily_load_kwh is not None else 10.0
     load_block_text = native_load_block(load_spec, "\r\n")
     load_lines = load_block_text.splitlines()
 
     # Resolve site & meteo header blocks
     if store is not None:
-        site_path = workspace_file(store.workspace, "Sites", site_name, ".SIT")
+        site_path = workspace_file(store.workspace, "Sites", cfg.site_name, ".SIT")
         if not site_path.is_file():
-            raise FileNotFoundError(f"Workspace SIT file is missing: {site_name}")
+            raise FileNotFoundError(f"Workspace SIT file is missing: {cfg.site_name}")
         resolved_site, site_identity, site_body = load_site_block(site_path)
-        met_path = workspace_file(store.workspace, "Meteo", met_name, ".MET")
+        met_path = workspace_file(store.workspace, "Meteo", cfg.met_name, ".MET")
         if not met_path.is_file():
-            raise FileNotFoundError(f"Workspace MET file is missing: {met_name}")
+            raise FileNotFoundError(f"Workspace MET file is missing: {cfg.met_name}")
         if _is_pvmeteo_file(met_path):
             resolved_met, meteo_lines = load_meteo_header(met_path, site_identity, site_body)
         else:
-            resolved_met = met_name
-            meteo_lines = _synthetic_meteo_block(site_identity, resolved_met, version)
+            resolved_met = cfg.met_name
+            meteo_lines = _synthetic_meteo_block(site_identity, resolved_met, cfg.version)
     else:
-        resolved_site = site_name
-        resolved_met = met_name
-        site_identity = Path(site_name).stem
+        resolved_site = cfg.site_name
+        resolved_met = cfg.met_name
+        site_identity = Path(cfg.site_name).stem
         site_body = [
             f"Comment={site_identity}",
-            f"Version={version}",
+            f"Version={cfg.version}",
             "Flags=$0006283F",
             f"NomF={resolved_site}",
             f"Site={site_identity}",
         ]
-        meteo_lines = _synthetic_meteo_block(site_identity, resolved_met, version)
+        meteo_lines = _synthetic_meteo_block(site_identity, resolved_met, cfg.version)
 
     # Pre-sizing heuristic estimates & sanity checks
     warnings: list[str] = []
     est_cap_ah = round((kwh_day * 1000.0 * auton) / max(u_batt * 0.8, 1.0), 1)
     est_pnom_pv_w = round(kwh_day * 1000.0 / 3.5, 2)
-    if genset_file is not None:
-        if backup_operating_power_kw is None:
+    if cfg.genset_file is not None:
+        if cfg.backup_operating_power_kw is None:
             raise ValueError("backup_operating_power_kw is required when genset_file is set")
-        p_bkup = _finite(backup_operating_power_kw, "backup_operating_power_kw", lo=0.05, hi=100000.0)
+        p_bkup = _finite(cfg.backup_operating_power_kw, "backup_operating_power_kw", lo=0.05, hi=100000.0)
         sys_flags = "$0060"
     else:
         p_bkup = None
         sys_flags = "$0040"
 
     # Build orientation block
-    orient = _normalize_orientation({"id": 1, "field_type": "FixedPlane", "tilt_deg": tilt_deg, "azimuth_deg": azimuth_deg})
-    orient_lines = synthesize_orientation_block(orient, version=version)
+    orient = _normalize_orientation({"id": 1, "field_type": "FixedPlane", "tilt_deg": cfg.tilt_deg, "azimuth_deg": cfg.azimuth_deg})
+    orient_lines = synthesize_orientation_block(orient, version=cfg.version)
 
     # SubArray flags: MPPT ($00010D22) vs Direct ($00010C22)
-    sub_flags2 = "$00010D22" if controller_type == "mppt" else "$00010C22"
+    sub_flags2 = "$00010D22" if cfg.controller_type == "mppt" else "$00010C22"
 
     vc_lines: list[str] = [
         "PVObject_=pvVCalcul",
-        f"  Comment={_clean_text(variant_comment, 'variant_comment')}",
-        f"  Version={version}",
+        f"  Comment={_clean_text(cfg.variant_comment, 'variant_comment')}",
+        f"  Version={cfg.version}",
         "  Flags=$00100001",
         "  SystemKindCustom=False",
         "  SystemKind=Standalone system with batteries",
@@ -269,11 +238,11 @@ def synthesize_standalone_project(
         "  SubArrays=Start",
         "    PVObject_=pvSubArray",
         "      Comment=Stand-Alone PV Array",
-        f"      Version={version}",
+        f"      Version={cfg.version}",
         "      Flags=$001C0802",
         f"      Flags2={sub_flags2}",
         "      SubArrayId=1",
-        f"      PVModule={pan_name}",
+        f"      PVModule={cfg.pan_name}",
         f"      Controller={resolved_ctrl}",
         f"      NModSerie={nms}",
         f"      NStringCh={nsc}",
@@ -283,14 +252,14 @@ def synthesize_standalone_project(
         "      SEIsHeterogeneousString=False,",
         "      PowerSharingInverterId=-1",
         "      PNomAC_InMPPT=0.00",
-        f"      PQualityModU={module_quality_loss:.2f}",
-        f"      PQualityModI={module_quality_loss:.2f}",
-        f"      PQualityModP={module_quality_loss:.2f}",
-        f"      PMismMPP={pmism_mpp:.2f}",
+        f"      PQualityModU={cfg.module_quality_loss:.2f}",
+        f"      PQualityModI={cfg.module_quality_loss:.2f}",
+        f"      PQualityModP={cfg.module_quality_loss:.2f}",
+        f"      PMismMPP={cfg.pmism_mpp:.2f}",
         "      PMismUFixe=2.50",
-        f"      LIDLoss={lid_loss:.2f}",
+        f"      LIDLoss={cfg.lid_loss:.2f}",
         "      LightSoaking=0.00",
-        f"      RSCablagePC={dc_wiring_loss_pct:.2f}",
+        f"      RSCablagePC={cfg.dc_wiring_loss_pct:.2f}",
         "      VDiodeSerie=0.70",
         *_DEFAULT_IAM_LINES,
         *_DEFAULT_WIRING_LINES,
@@ -311,11 +280,11 @@ def synthesize_standalone_project(
         "  PVObject_System=pvSystem",
         f"    Flags={sys_flags}",
         "    SystemType=Battery",
-        f"    BatteryFile={battery_file}",
+        f"    BatteryFile={cfg.battery_file}",
     ]
-    if genset_file is not None and p_bkup is not None:
+    if cfg.genset_file is not None and p_bkup is not None:
         vc_lines.extend([
-            f"    GensetFile={genset_file}",
+            f"    GensetFile={cfg.genset_file}",
             f"    PEffBackUp={p_bkup:.3f}",
         ])
     vc_lines.extend([
@@ -343,12 +312,12 @@ def synthesize_standalone_project(
     ])
 
     body_text = "\r\n".join(vc_lines)
-    vc0_text = ("\ufeff" + body_text) if with_bom else body_text
-    prj_text = synthesize_project_text(project_comment=project_comment, site_body=site_body, met_name=resolved_met, version=version, with_bom=with_bom)
+    vc0_text = ("\ufeff" + body_text) if cfg.with_bom else body_text
+    prj_text = synthesize_project_text(project_comment=cfg.project_comment, site_body=site_body, met_name=resolved_met, version=cfg.version, with_bom=cfg.with_bom)
     return {
         "prj_text": prj_text, "vc0_text": vc0_text, "system_type": "Battery",
-        "controller_file": resolved_ctrl, "controller_type": controller_type,
-        "battery_file": battery_file, "genset_file": genset_file, "backup_operating_power_kw": p_bkup,
+        "controller_file": resolved_ctrl, "controller_type": cfg.controller_type,
+        "battery_file": cfg.battery_file, "genset_file": cfg.genset_file, "backup_operating_power_kw": p_bkup,
         "n_mod_serie": nms, "n_string_ch": nsc, "n_batt_serie": nbs, "n_batt_parall": nbp,
         "presizing_warnings": warnings,
     }

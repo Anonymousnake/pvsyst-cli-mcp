@@ -10,7 +10,7 @@ from pvsyst_auto.project.template import _resolve_pan_module_dimensions
 from pvsyst_auto.workflows._placement_geometry import (
     coverage, drape, geometry_params, ground_layout, plan, site_inputs, trim_to_strings,
 )
-from pvsyst_auto.workflows._placement_inputs import GroundPlacement
+from pvsyst_auto.contracts.placement import GroundPlacement
 from pvsyst_auto.workflows._placement_wiring import (
     bind_network, build_inventory, capacities, confirm_network, electrical_basis, electrical_options,
 )

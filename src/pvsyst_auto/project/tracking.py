@@ -8,9 +8,9 @@ from pathlib import Path
 from typing import Any
 
 from pvsyst_auto.pvobject import ASSIGNMENT, objects, replace_value, root_block
-from pvsyst_auto.native.headless import strip_result_cache
+from pvsyst_auto.native.variant_cache import strip_result_cache
 from pvsyst_auto.project.circuit import inventory as grid_inventory
-from pvsyst_auto.project.variant_updates import run_new_variant_transaction
+from pvsyst_auto.project.transactions import run_new_variant_transaction
 from pvsyst_auto.validation import bounded_number as _finite
 from pvsyst_auto.validation import NATIVE_TEXT, SYNTH_VERSION, TEXT_LABEL
 

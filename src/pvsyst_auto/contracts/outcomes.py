@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from typing import Any, Literal, TypedDict
 
-WorkflowStatus = Literal["ready", "ready_for_weather", "prepared", "completed", "needs_review", "blocked", "failed"]
+WorkflowStatus = Literal["ready", "ready_for_weather", "prepared", "completed", "needs_review", "blocked", "failed",
+                         "confirmation_required", "no_eligible_run", "partial", "error"]
 
 
 class IssueRecord(TypedDict):
@@ -35,7 +36,7 @@ class DesignFlowArtifacts(TypedDict, total=False):
 
 
 class DesignFlowResult(TypedDict, total=False):
-    status: str
+    status: WorkflowStatus
     stage: str
     dry_run: bool
     operation: str
@@ -66,7 +67,7 @@ class DesignFlowResult(TypedDict, total=False):
 
 class DesignSelectorResult(TypedDict, total=False):
     operation: Literal["compare_design_options"]
-    status: str
+    status: WorkflowStatus
     dry_run: bool
     issues: list[str]
     warnings: list[str]
@@ -88,7 +89,7 @@ class RepowerResult(TypedDict, total=False):
     operation: Literal["engineering_revision"]
     scope: str
     dry_run: bool
-    status: str
+    status: WorkflowStatus
     stage: str
     phase: str
     native_consumption_verified: bool

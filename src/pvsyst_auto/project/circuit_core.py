@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass, field
 
 from pvsyst_auto.pvobject import ASSIGNMENT, objects, root_block
-from pvsyst_auto.components.store import FIELD
+from pvsyst_auto.pvobject import FIELD
 from pvsyst_auto.validation import NATIVE_TEXT_OR_SEED
 
 NODE = re.compile(r"([A-Za-z][A-Za-z0-9_]*Node) (Start|End);")

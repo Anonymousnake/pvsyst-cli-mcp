@@ -19,7 +19,7 @@ from pvsyst_auto.project.template import SEED_VARIANT, prepare_standard_template
 from pvsyst_auto.weather.acquisition import download_weather
 from pvsyst_auto.weather.preparation import prepare_weather
 from pvsyst_auto.project.standalone import STANDALONE_SCOPE, run_standalone_design
-from pvsyst_auto.workflows._types import DesignFlowResult
+from pvsyst_auto.contracts.outcomes import DesignFlowResult
 from pvsyst_auto.workflows.design_helpers import (
     LAYOUT_COMPOSPV_FOLDERS,
     LAYOUT_ROOT_FOLDERS,

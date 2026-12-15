@@ -230,7 +230,7 @@ def resolve_generic_ground_design(
         field_type = "Fixed"
 
     if isinstance(sub_orients, list) and sub_orients:
-        from pvsyst_auto.workflows.design_helpers import orientation_dimensions
+        from pvsyst_auto.scene.orientations import orientation_dimensions
         from pvsyst_auto.workflows.utility_validation import _apportion_sub_orientations, resolve_utility_field_type
         _, multi_3d = resolve_utility_field_type(scope, layout)
         if not cap_plan.get('explicit_subarrays'):

@@ -407,7 +407,7 @@ def pvsyst_run_feasibility_study(
 ) -> dict:
     """Use for a one-shot end-to-end C&I PV or PV+BESS feasibility study chaining synthesis, simulation/reuse, diagnostics, TOU/BESS sizing, economics, and Plotly HTML report.
     Defaults to dry_run=true; requires dry_run=false and confirm=true to write. Automatically resumes verified cached simulations unless force_rerun=true."""
-    from pvsyst_auto.workflows._progress_checkpoint import make_progress
+    from pvsyst_auto.workflows.progress import make_progress
     from pvsyst_auto.workflows.optimize import run_feasibility_study
 
     dumped = spec.model_dump(exclude_none=True)
@@ -433,7 +433,7 @@ def pvsyst_compare_design_options(
 ) -> dict:
     """Use to compare greenfield PV mounting architectures (ground_sheds vs ground_tracker vs ground_dome) on the same site under shared weather, grid limit, and budget (use pvsyst_simulate_design for one chosen architecture).
     Simulates surviving designs (<= 12 candidates), ranks LCOE/NPV/IRR/yield with differentiated CAPEX/OPEX, and optionally renders a Plotly HTML report. Automatically resumes verified cached candidates unless force_rerun=true."""
-    from pvsyst_auto.workflows._progress_checkpoint import make_progress
+    from pvsyst_auto.workflows.progress import make_progress
     from pvsyst_auto.workflows.design_selector import compare_design_options
 
     return compare_design_options(

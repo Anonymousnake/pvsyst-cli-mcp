@@ -9,7 +9,7 @@ from pvsyst_auto.project.synthesize import DEFAULT_OND_NAME
 from pvsyst_auto.workflows.house_auto import _is_readable_pan, _validate_pan_ond_envelope
 
 from ._layout_geometry import Cell, _identity
-from ._layout_models import InverterLocation, PhysicalInverter, PhysicalLayout, PhysicalLockedString, PhysicalPort
+from pvsyst_auto.contracts.layout import InverterLocation, PhysicalInverter, PhysicalLayout, PhysicalLockedString, PhysicalPort
 
 
 @dataclass(frozen=True)

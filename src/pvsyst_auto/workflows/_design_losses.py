@@ -253,7 +253,7 @@ def apply_template_dc_wiring_loss(
     *, resistances: dict[str, Decimal] | None = None, expected_dc_wiring: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Update DC wiring on a working template variant with SHA, cache-strip, and backup."""
-    from pvsyst_auto.native.headless import strip_result_cache
+    from pvsyst_auto.native.variant_cache import strip_result_cache
 
     path = store._path(project, variant)
     raw = store._read(path)

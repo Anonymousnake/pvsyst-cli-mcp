@@ -3,7 +3,7 @@ from pathlib import Path
 
 from pvsyst_auto.project.paths import project_entries, project_name, workspace_file
 
-REMOTE_WEATHER_MODES = ("open_meteo", "pvgis_tmy", "nasa_power")
+from pvsyst_auto.weather.shared import REMOTE_WEATHER_MODES
 _RAW_SUFFIX_FOR_MODE = {"open_meteo": "_openmeteo_raw.json", "pvgis_tmy": "_pvgis_tmy_raw.json", "nasa_power": "_nasapower_raw.json"}
 
 

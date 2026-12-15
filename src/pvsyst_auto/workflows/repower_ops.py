@@ -12,7 +12,7 @@ from pvsyst_auto.energy.dc import _format_res, _number, _resolve_pan_stc
 from pvsyst_auto.energy.system import AC_FLAG, METALS as AC_METALS, SECTIONS as AC_SECTIONS, _ac_length
 from pvsyst_auto.energy.transformers import apply_transformers_to_variant_lines
 from pvsyst_auto.energy.cable_sections import ac_subarray_edits, section_by_subarray, section_index
-from pvsyst_auto.native.headless import strip_result_cache
+from pvsyst_auto.native.variant_cache import strip_result_cache
 from pvsyst_auto.native.profile import SHADING_ELEC_STRIP_MASK, VC_ROOT_SHADING_ELEC_MASK
 from pvsyst_auto.project.bifacial import pan_is_bifacial, replace_bifacial
 from pvsyst_auto.project.circuit import circuit_nodes

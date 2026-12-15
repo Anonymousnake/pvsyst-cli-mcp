@@ -26,7 +26,7 @@ from pvsyst_auto.project.paths import assert_no_pending_synthetic_bootstrap, wor
 from pvsyst_auto.project.tracking import WRITABLE as TRACKING_WRITABLE
 from pvsyst_auto.project.variant_updates import ALLOWED_ORIENTATION
 from pvsyst_auto.project.variants import VariantStore
-from pvsyst_auto.workflows._types import RepowerResult
+from pvsyst_auto.contracts.outcomes import RepowerResult
 from pvsyst_auto.results import (
     annual_summary,
     fingerprint,

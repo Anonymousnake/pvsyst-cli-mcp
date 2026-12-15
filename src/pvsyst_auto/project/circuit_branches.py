@@ -5,7 +5,7 @@ import hashlib
 import re
 
 from pvsyst_auto.pvobject import objects, replace_value, root_block
-from pvsyst_auto.components.store import FIELD
+from pvsyst_auto.pvobject import FIELD
 from pvsyst_auto.project.paths import VARIANT_ID_RE
 from pvsyst_auto.project.circuit_core import (
     MAX_COUNT,
@@ -80,7 +80,7 @@ def _validate_clone_subarray_args(source_subarray_id: int, clone_orientation: bo
 
 def clone_subarray_data(store, data, source_subarray_id, *, clone_orientation=False, share_inverter=False, reserved_ids=()):
     """Build one cloned subarray in memory without reading or writing workspace files."""
-    from pvsyst_auto.native.headless import strip_result_cache
+    from pvsyst_auto.native.variant_cache import strip_result_cache
     _validate_clone_subarray_args(source_subarray_id, clone_orientation, share_inverter)
     _, lines = store._text(data)
     arrays, system = store._sections(lines)
@@ -190,7 +190,7 @@ def clone_subarray(store, project: str, variant: str, source_subarray_id: int, e
 def remove_subarray(store, project: str, variant: str, subarray_id: int, expected_sha256: str | None = None,
                     remove_orientation: bool = False, shared_member: bool = False) -> dict:
     """Remove a subarray and its owned groups, retaining an orientation still in use."""
-    from pvsyst_auto.native.headless import strip_result_cache
+    from pvsyst_auto.native.variant_cache import strip_result_cache
     _need(not isinstance(subarray_id, int) or isinstance(subarray_id, bool), "subarray_id must be an integer")
     _need(not isinstance(remove_orientation, bool) or not isinstance(shared_member, bool), "remove_orientation and shared_member must be booleans")
     _need(shared_member and remove_orientation, "Shared-member deletion preserves the common orientation")

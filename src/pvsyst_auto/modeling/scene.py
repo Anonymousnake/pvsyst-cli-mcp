@@ -28,16 +28,7 @@ def _clean_key(raw: str) -> str:
     return cleaned.strip("_") or "item"
 
 
-def _sub(a: tuple[float, float, float], b: tuple[float, float, float]) -> tuple[float, float, float]:
-    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
-
-
-def _cross(a: tuple[float, float, float], b: tuple[float, float, float]) -> tuple[float, float, float]:
-    return (
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    )
+from pvsyst_auto.scene.geometry import cross as _cross, subtract as _sub
 
 
 def _norm(v: tuple[float, float, float]) -> float:
@@ -415,7 +406,7 @@ def build_scene_from_ground(
     dx = dy = 0.0
     panel_orientation = 'portrait'
     if multi_layout:
-        from pvsyst_auto.workflows.design_helpers import build_multi_orient_3d_tables
+        from pvsyst_auto.scene.orientations import build_multi_orient_3d_tables
         dx, dy = (float(multi_layout.get(key, 0.02)) for key in ('spacing_x_m', 'spacing_y_m'))
         panel_orientation = multi_layout.get('module_orientation', 'portrait')
         entries = []

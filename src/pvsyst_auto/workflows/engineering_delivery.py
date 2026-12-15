@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from pvsyst_auto.contracts.evidence import describe_run
 import hashlib
 import os
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -18,6 +19,7 @@ def _manifest(inventory, identity, external, context, result, members):
         "design_identity": identity,
         "run_status": result.get("status"),
         "native_consumption_verified": result.get("native_consumption_verified") is True,
+        "evidence_status": describe_run({**result, "delivery": {"artifact": True, "package_complete": not missing}}),
         "coverage_state": "partial" if missing else "complete",
         "package_complete": not missing,
         "self_contained_native_replay": False,

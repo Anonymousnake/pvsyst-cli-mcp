@@ -95,7 +95,7 @@ def fixed_capacity(store, spec, components, target, input_report=None):
     from pvsyst_auto.workflows.utility_validation import _pan_physical_fields, _ond_pnom_kw
     if (input_report or {}).get('networks'):
         from pvsyst_auto.workflows._network_design import fixed_network_capacity
-        return fixed_network_capacity(store,spec,components,target,input_report)
+        return fixed_network_capacity(store,spec,components,target,input_report, plan_circuit=fixed_capacity)
     pan, ond = components['PAN'], components['OND']
     env = {k: v for k, v in (spec.get('auto_sizing') or {}).items() if k in SUBARRAY_ENV_KEYS}
     capacity = spec.get('capacity')

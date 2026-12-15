@@ -7,6 +7,8 @@ interactive Plotly charts (hover, zoom, pan, legend toggle, PNG export) and prin
 """
 from __future__ import annotations
 
+from pvsyst_auto.contracts.requests import ReportRequest
+
 from datetime import datetime, timezone
 import html
 import math
@@ -385,57 +387,50 @@ def _build_p50_exceedance_figure(p50_entries: list[tuple[str, dict[str, Any]]], 
     return fig
 
 
-def generate_report(
-    *, workspace: Path | None = None, store=None, title: str, output_name: str,
-    scenarios: list[dict[str, Any]], financial: dict[str, Any] | None = None,
-    tariff: dict[str, Any] | None = None, sensitivity: dict[str, Any] | None = None, monte_carlo: dict[str, Any] | None = None,
-    p50_p90: dict[str, Any] | None = None, uncertainty: dict[str, Any] | None = None,
-    bess_optimization: dict[str, Any] | None = None, batch_summary_csv: str | None = None,
-    ageing_batch_csv: str | None = None,
-    layout_preview: dict[StrictStr, Any] | None = None, include_3d_layout: bool = False,
-    language: str = "zh", plotlyjs: str = "cdn", thresholds: dict[str, float] | None = None,
-    rank_by: str = "npv", overwrite: bool = False, dry_run: bool = False,
-    excel_output_name: str | None = None, interactive_3d_name: str | None = None,
-    provenance: dict[str, Any] | None = None,
-    verification_gate: dict[str, Any] | None = None,
-    closed_loop_verification: dict[str, Any] | None = None, electrical_bom: dict[str, Any] | None = None, sld_output_name: str | None = None,
-) -> dict[str, Any]:
+def generate_report(*, config: ReportRequest | None = None, **options) -> dict[str, Any]:
+    """Generate an engineering report from typed options or legacy keyword arguments."""
+    if config is not None and options:
+        raise TypeError("Pass config or report keywords, not both")
+    return render_report(config if config is not None else ReportRequest(**options))
+
+
+def render_report(options: ReportRequest) -> dict[str, Any]:
     """Generate an interactive Plotly HTML engineering report under workspace/Results."""
-    if language not in ("zh", "en"):
+    if options.language not in ("zh", "en"):
         raise ValueError("language must be 'zh' or 'en'")
-    if plotlyjs not in ("cdn", "embed"):
+    if options.plotlyjs not in ("cdn", "embed"):
         raise ValueError("plotlyjs must be 'cdn' or 'embed'")
-    if not isinstance(title, str) or not title.strip() or len(title) > 200:
+    if not isinstance(options.title, str) or not options.title.strip() or len(options.title) > 200:
         raise ValueError("title must be 1..200 characters")
-    if not isinstance(scenarios, list) or not 1 <= len(scenarios) <= 20:
+    if not isinstance(options.scenarios, list) or not 1 <= len(options.scenarios) <= 20:
         raise ValueError("scenarios must contain 1..20 scenario entries")
-    if type(overwrite) is not bool or type(dry_run) is not bool or type(include_3d_layout) is not bool:
+    if type(options.overwrite) is not bool or type(options.dry_run) is not bool or type(options.include_3d_layout) is not bool:
         raise ValueError("overwrite, dry_run, and include_3d_layout must be strict booleans")
-    if layout_preview is not None and not isinstance(layout_preview, dict):
+    if options.layout_preview is not None and not isinstance(options.layout_preview, dict):
         raise ValueError("layout_preview must be an object")
 
-    out_path = workspace_file(workspace, "Results", safe_filename(output_name, ".html"), ".html") if workspace is not None else Path(output_name)
-    if out_path.exists() and not overwrite: raise FileExistsError(f"Report already exists: {out_path.name}; choose a new output_name or set overwrite=true")
+    out_path = workspace_file(options.workspace, "Results", safe_filename(options.output_name, ".html"), ".html") if options.workspace is not None else Path(options.output_name)
+    if out_path.exists() and not options.overwrite: raise FileExistsError(f"Report already exists: {out_path.name}; choose a new output_name or set overwrite=true")
     excel_path: Path | None = None
-    if excel_output_name is not None:
-        if not isinstance(excel_output_name, str) or not excel_output_name.strip(): raise ValueError("excel_output_name must be a non-empty string when provided")
-        excel_path = workspace_file(workspace, "Results", safe_filename(excel_output_name, ".xlsx"), ".xlsx") if workspace is not None else Path(excel_output_name)
-        if excel_path.exists() and not overwrite: raise FileExistsError(f"Excel report already exists: {excel_path.name}; choose a new excel_output_name or set overwrite=true")
+    if options.excel_output_name is not None:
+        if not isinstance(options.excel_output_name, str) or not options.excel_output_name.strip(): raise ValueError("excel_output_name must be a non-empty string when provided")
+        excel_path = workspace_file(options.workspace, "Results", safe_filename(options.excel_output_name, ".xlsx"), ".xlsx") if options.workspace is not None else Path(options.excel_output_name)
+        if excel_path.exists() and not options.overwrite: raise FileExistsError(f"Excel report already exists: {excel_path.name}; choose a new excel_output_name or set overwrite=true")
     from pvsyst_auto.workflows.preview_html import resolve_report_preview_path
-    preview_3d_path = resolve_report_preview_path(interactive_3d_name=interactive_3d_name, workspace=workspace, report_path=out_path, excel_path=excel_path, overwrite=overwrite)
+    preview_3d_path = resolve_report_preview_path(interactive_3d_name=options.interactive_3d_name, workspace=options.workspace, report_path=out_path, excel_path=excel_path, overwrite=options.overwrite)
 
     import plotly.graph_objects as go
     from plotly.subplots import make_subplots
 
-    top_p50_explicit = p50_p90 is not None or uncertainty is not None
-    top_p50 = resolve_p50_p90_config(p50_p90, uncertainty)
-    fin_p50 = resolve_p50_p90_config(financial.get("p50_p90"), financial.get("uncertainty")) if isinstance(financial, dict) else None
-    t = _I18N[language]
+    top_p50_explicit = options.p50_p90 is not None or options.uncertainty is not None
+    top_p50 = resolve_p50_p90_config(options.p50_p90, options.uncertainty)
+    fin_p50 = resolve_p50_p90_config(options.financial.get("p50_p90"), options.financial.get("uncertainty")) if isinstance(options.financial, dict) else None
+    t = _I18N[options.language]
     parsed_scenarios: list[dict[str, Any]] = []
     econ_inputs: list[dict[str, Any]] = []
     raw_by_label: dict[str, dict[str, Any]] = {}
     seen_labels: set[str] = set()
-    for idx_s, sc in enumerate(scenarios):
+    for idx_s, sc in enumerate(options.scenarios):
         if not isinstance(sc, dict):
             raise ValueError(f"scenarios[{idx_s}] must be an object")
         label = str(sc.get("label") or f"Scenario_{idx_s + 1}").strip()
@@ -449,7 +444,7 @@ def generate_report(
         if csv_names:
             if not isinstance(csv_names, list) or not 1 <= len(csv_names) <= 20:
                 raise ValueError(f"scenarios[{idx_s}] ({label}): csv_names must contain 1..20 entries")
-            csv_paths = [_resolve_csv(workspace, name) for name in csv_names]
+            csv_paths = [_resolve_csv(options.workspace, name) for name in csv_names]
             raw_weights = sc.get("csv_weights")
             if raw_weights is None:
                 weights = [1.0] * len(csv_paths)
@@ -458,7 +453,7 @@ def generate_report(
                     raise ValueError(f"scenarios[{idx_s}] ({label}): csv_weights length must match csv_names")
                 weights = [_finite(w, f"scenarios[{idx_s}].csv_weights[{wi}]", minimum=1e-9) for wi, w in enumerate(raw_weights)]
             csv_stats = _summarize_multi_csv_for_report(csv_paths, weights)
-            member_diags = [diagnose_simulation_csv(p, store=None, project=None, variant=None, thresholds=thresholds) for p in csv_paths]
+            member_diags = [diagnose_simulation_csv(p, store=None, project=None, variant=None, thresholds=options.thresholds) for p in csv_paths]
             merged_findings = [
                 {**f, "message": f"[{p.name}] {f.get('message', '')}"} if len(csv_paths) > 1 else dict(f)
                 for p, d in zip(csv_paths, member_diags) for f in (d.get("findings") or ())
@@ -475,9 +470,9 @@ def generate_report(
                 raise ValueError(f"scenarios[{idx_s}] ({label}) requires csv_name or csv_names")
             if sc.get("csv_weights") is not None:
                 raise ValueError(f"scenarios[{idx_s}] ({label}): csv_weights requires csv_names")
-            csv_path = _resolve_csv(workspace, csv_name)
-            diag = diagnose_simulation_csv(csv_path, store=store if (proj and var) else None, project=proj, variant=var, thresholds=thresholds)
-            strict_diag = diagnose_simulation_csv(csv_path, store=store if (proj and var) else None, project=proj, variant=var) if thresholds else diag
+            csv_path = _resolve_csv(options.workspace, csv_name)
+            diag = diagnose_simulation_csv(csv_path, store=options.store if (proj and var) else None, project=proj, variant=var, thresholds=options.thresholds)
+            strict_diag = diagnose_simulation_csv(csv_path, store=options.store if (proj and var) else None, project=proj, variant=var) if options.thresholds else diag
             csv_stats, csv_label, econ_entry = _summarize_csv_for_report(csv_path), csv_path.name, {"label": label, "csv_path": csv_path}
         if sc.get("layout_preview") is not None and not isinstance(sc["layout_preview"], dict):
             raise ValueError(f"scenarios[{idx_s}] ({label}): layout_preview must be an object")
@@ -496,13 +491,13 @@ def generate_report(
             econ_entry["p50_p90"] = sc["p50_p90"]
         econ_inputs.append(econ_entry)
 
-    econ_rank = rank_by if rank_by in (
+    econ_rank = options.rank_by if options.rank_by in (
         "npv", "irr", "equity_irr", "lcoe", "simple_payback_years", "discounted_payback_years", "year1_net_benefit",
     ) else "npv"
     econ_result = evaluate_economics(
-        workspace=workspace, scenarios=econ_inputs, ageing_batch_csv=ageing_batch_csv, financial=financial, tariff=tariff,
-        sensitivity=sensitivity, monte_carlo=monte_carlo, p50_p90=p50_p90, uncertainty=uncertainty, rank_by=econ_rank, include_cashflow_schedule=True,
-    ) if (financial is not None or tariff is not None) else None
+        workspace=options.workspace, scenarios=econ_inputs, ageing_batch_csv=options.ageing_batch_csv, financial=options.financial, tariff=options.tariff,
+        sensitivity=options.sensitivity, monte_carlo=options.monte_carlo, p50_p90=options.p50_p90, uncertainty=options.uncertainty, rank_by=econ_rank, include_cashflow_schedule=True,
+    ) if (options.financial is not None or options.tariff is not None) else None
     econ_by_label = {s["label"]: s for s in (econ_result["scenarios"] if econ_result else ())}
 
     p50_entries: list[tuple[str, dict[str, Any]]] = []
@@ -527,16 +522,16 @@ def generate_report(
             p50_entries.append((lbl, p50_data))
 
     palette = ["#2563eb", "#059669", "#d97706", "#7c3aed", "#dc2626", "#0891b2"]
-    sweep_csv = batch_summary_csv or ageing_batch_csv
-    fig_batch = _build_batch_sweep_figure(parse_batch_results(_resolve_batch_csv(workspace, sweep_csv), columns=None),
+    sweep_csv = options.batch_summary_csv or options.ageing_batch_csv
+    fig_batch = _build_batch_sweep_figure(parse_batch_results(_resolve_batch_csv(options.workspace, sweep_csv), columns=None),
                                           palette=palette, opt_label=t["batch_opt_label"]) if sweep_csv else None
     def _sc_yield(sc: dict[str, Any]) -> float:
         e_row = econ_by_label.get(sc["label"])
         return float(e_row["year1_energy_kwh"]) if e_row is not None else round(float(sc["stats"]["annual_e_grid_kwh"]), 2)
 
-    if rank_by == "annual_yield_kwh":
+    if options.rank_by == "annual_yield_kwh":
         best_label = max(parsed_scenarios, key=_sc_yield)["label"]
-    elif rank_by == "specific_yield":
+    elif options.rank_by == "specific_yield":
         best_label = max(
             parsed_scenarios,
             key=lambda sc: (_sc_yield(sc) / sc["installed_dc_kw"]) if sc.get("installed_dc_kw") else 0.0,
@@ -548,35 +543,35 @@ def generate_report(
     from pvsyst_auto.workflows.closed_loop_verify import render_ab_retry_html, render_confidence_gate_html, render_dual_accounting_html, render_storage_scope
     sc_red_labels = {
         sc["label"] for sc in parsed_scenarios
-        if evaluate_verification_gate(sc.get("strict_diagnostics") or sc["diagnostics"], provenance=provenance)["red_count"] > 0
+        if evaluate_verification_gate(sc.get("strict_diagnostics") or sc["diagnostics"], provenance=options.provenance)["red_count"] > 0
     }
     from pvsyst_auto.workflows._run_evidence import evaluate_run_gate
-    server_gate = evaluate_run_gate(primary.get("strict_diagnostics") or primary["diagnostics"], provenance=provenance, store=store,
+    server_gate = evaluate_run_gate(primary.get("strict_diagnostics") or primary["diagnostics"], provenance=options.provenance, store=options.store,
                                     csv_path=primary["csv_paths"][0] if len(primary["csv_paths"]) == 1 else None,
                                     project=primary["project"], variant=primary["variant"])
-    active_gate = merge_verification_gates(server_gate, verification_gate) if verification_gate is not None or provenance is not None or server_gate["red_count"] > 0 else None
+    active_gate = merge_verification_gates(server_gate, options.verification_gate) if options.verification_gate is not None or options.provenance is not None or server_gate["red_count"] > 0 else None
     suppress_econ = bool(active_gate and active_gate.get("suppress_headline_economics"))
     primary_suffix = f" ({primary['label']})" if len(parsed_scenarios) > 1 else ""
     resolved_layout, eff_include_3d, layout_suffix = resolve_report_layout(
         primary_scenario=primary, all_scenarios=parsed_scenarios,
-        top_layout_preview=layout_preview, top_include_3d=include_3d_layout,
-        store=store, workspace=workspace, dry_run=dry_run,
+        top_layout_preview=options.layout_preview, top_include_3d=options.include_3d_layout,
+        store=options.store, workspace=options.workspace, dry_run=options.dry_run,
     )
     fig_layout_2d, fig_layout_3d = build_layout_figures(
-        resolved_layout, language=language, include_3d=eff_include_3d, palette=palette,
+        resolved_layout, language=options.language, include_3d=eff_include_3d, palette=palette,
     )
-    if dry_run:
+    if options.dry_run:
         return {
             "status": "ready", "dry_run": True, "report_path": str(out_path), "verification_gate": active_gate,
             "excel_report_path": str(excel_path) if excel_path is not None else None,
-            "scenario_count": len(parsed_scenarios), "language": language, "plotlyjs": plotlyjs,
+            "scenario_count": len(parsed_scenarios), "language": options.language, "plotlyjs": options.plotlyjs,
             "has_economics": econ_result is not None, "has_batch_sweep": fig_batch is not None,
             "has_p50_p90": bool(p50_entries),
             "has_layout_2d": fig_layout_2d is not None, "has_layout_3d": fig_layout_3d is not None,
             "has_excel_report": excel_path is not None,
         }
 
-    js_first, js_used = (True if plotlyjs == "embed" else "cdn"), False
+    js_first, js_used = (True if options.plotlyjs == "embed" else "cdn"), False
 
     def next_js():
         nonlocal js_used
@@ -679,8 +674,8 @@ def generate_report(
                               xaxis_title=f"NPV ({econ_result['currency']})", legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0))
         chart_sections.append((t["sec_sensitivity"], _plotly_div(fig_tor, include_js=next_js())))
 
-    if not suppress_econ and isinstance(bess_optimization, dict):
-        hm, pareto = bess_optimization.get("heatmap"), bess_optimization.get("pareto_frontier") or []
+    if not suppress_econ and isinstance(options.bess_optimization, dict):
+        hm, pareto = options.bess_optimization.get("heatmap"), options.bess_optimization.get("pareto_frontier") or []
         if hm and hm.get("bess_kwh") and hm.get("pcs_kw") and hm.get("z"):
             fig_bess = make_subplots(rows=1, cols=2 if pareto else 1,
                                      subplot_titles=[f"{hm.get('metric', 'npv').upper()} Heatmap", "Pareto Frontier"] if pareto else [f"{hm.get('metric', 'npv').upper()} Heatmap"])
@@ -695,7 +690,7 @@ def generate_report(
                 fig_bess.update_xaxes(title_text=t["bess_pareto_capex"], row=1, col=2)
                 fig_bess.update_yaxes(title_text=t["bess_pareto_metric"], row=1, col=2)
             fig_bess.update_layout(template="plotly_white", height=420, margin=dict(l=60, r=40, t=45, b=50), showlegend=False)
-            acct_html = format_bess_accounting_html(bess_optimization, language=language, currency=econ_result["currency"] if econ_result else "CNY")
+            acct_html = format_bess_accounting_html(options.bess_optimization, language=options.language, currency=econ_result["currency"] if econ_result else "CNY")
             chart_sections.append((t["sec_bess_opt"], _plotly_div(fig_bess, include_js=next_js()) + acct_html))
 
     if fig_batch is not None:
@@ -720,7 +715,7 @@ def generate_report(
         (t["kpi_diag"], f"{t['status_review']} ({primary_diag['finding_count']})" if primary_needs_review else f"{t['status_ok']} ({primary_diag['finding_count']})"),
     ]
     if primary_econ and primary_econ.get("night_auxiliary_import_kwh") is not None and float(primary_econ["night_auxiliary_import_kwh"]) > 0.5:
-        lbls = ("正向上网电量", "净上网电量", "夜间空载/厂用耗电") if language == "zh" else ("Gross Export", "Net Grid Energy", "Night Aux / No-Load Draw")
+        lbls = ("正向上网电量", "净上网电量", "夜间空载/厂用耗电") if options.language == "zh" else ("Gross Export", "Net Grid Energy", "Night Aux / No-Load Draw")
         kpis.extend([
             (lbls[0], _fmt_num(float(primary_econ.get("gross_export_kwh") or 0.0), 1, " kWh")),
             (lbls[1], _fmt_num(float(primary_econ.get("net_grid_energy_kwh") or 0.0), 1, " kWh")),
@@ -754,13 +749,13 @@ def generate_report(
     display_ranking: list[dict[str, Any]] | None = None
     if econ_result:
         label_order = {sc["label"]: idx for idx, sc in enumerate(parsed_scenarios)}
-        if rank_by == "annual_yield_kwh":
+        if options.rank_by == "annual_yield_kwh":
             ordered_ranking = sorted(
                 econ_result["ranking"],
                 key=lambda r: (-float(r["year1_energy_kwh"]), label_order.get(r["label"], 0)),
             )
             rank_labels = [str(i) for i in range(1, len(ordered_ranking) + 1)]
-        elif rank_by == "specific_yield":
+        elif options.rank_by == "specific_yield":
             def _sy_val(r: dict[str, Any]) -> float:
                 sc_m = next((s for s in parsed_scenarios if s["label"] == r["label"]), None)
                 dc = sc_m.get("installed_dc_kw") if sc_m else None
@@ -772,7 +767,7 @@ def generate_report(
             rank_labels = [str(i) for i in range(1, len(ordered_ranking) + 1)]
         else:
             ordered_ranking = econ_result["ranking"]
-            metric_key = {"irr": "irr_pct", "equity_irr": "equity_irr_pct"}.get(rank_by, rank_by)
+            metric_key = {"irr": "irr_pct", "equity_irr": "equity_irr_pct"}.get(options.rank_by, options.rank_by)
             def _row_ranked(r: dict[str, Any]) -> bool:
                 v = (econ_by_label.get(r["label"], {}).get("financials") or {}).get(metric_key) if metric_key == "equity_irr_pct" else r.get(metric_key)
                 return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
@@ -810,7 +805,7 @@ def generate_report(
             parsed_scenarios,
             key=(
                 (lambda s: -(float(s["stats"]["annual_e_grid_kwh"]) / float(s["installed_dc_kw"])) if (s.get("installed_dc_kw") and s["installed_dc_kw"] > 0) else 0.0)
-                if rank_by == "specific_yield"
+                if options.rank_by == "specific_yield"
                 else (lambda s: -s["stats"]["annual_e_grid_kwh"])
             ),
         )
@@ -843,16 +838,16 @@ def generate_report(
     generated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     primary_meta = f" · {html.escape(t['primary_label'])}: {html.escape(primary['label'])}" if len(parsed_scenarios) > 1 else ""
 
-    all_w = list(dict.fromkeys([*(w for sc in parsed_scenarios for w in (sc["stats"].get("warnings") or ())), *(w for sc in parsed_scenarios for w in ((econ_by_label.get(sc["label"]) or {}).get("warnings") or ())), *(__import__("pvsyst_auto._response_compact", fromlist=["bess_report_compaction_warnings"]).bess_report_compaction_warnings(bess_optimization))]))
+    all_w = list(dict.fromkeys([*(w for sc in parsed_scenarios for w in (sc["stats"].get("warnings") or ())), *(w for sc in parsed_scenarios for w in ((econ_by_label.get(sc["label"]) or {}).get("warnings") or ())), *(__import__("pvsyst_auto._response_compact", fromlist=["bess_report_compaction_warnings"]).bess_report_compaction_warnings(options.bess_optimization))]))
     warn_html = (f"<div class='card' style='border-left:4px solid #d97706;background:#fffbeb;'><strong>Warnings:</strong> {html.escape(' | '.join(all_w))}</div>") if all_w else ""
-    gate_html = render_confidence_gate_html(active_gate, language=language) + render_storage_scope(bess_optimization, language, suppress_econ)
-    ab_html = render_ab_retry_html(closed_loop_verification, language=language)
-    dual_acct_html = "" if suppress_econ else render_dual_accounting_html(((bess_optimization or {}).get("best") or {}).get("accounting_breakdown"), language=language)
+    gate_html = render_confidence_gate_html(active_gate, language=options.language) + render_storage_scope(options.bess_optimization, options.language, suppress_econ)
+    ab_html = render_ab_retry_html(options.closed_loop_verification, language=options.language)
+    dual_acct_html = "" if suppress_econ else render_dual_accounting_html(((options.bess_optimization or {}).get("best") or {}).get("accounting_breakdown"), language=options.language)
     ranking_section = (
         f"<section class='card'><h2>{html.escape(t['sec_ranking'])}</h2><p class='badge badge-high'>Diagnostic Only — Headline investment ranking suppressed due to red gate blockers.</p></section>"
         if suppress_econ else f"<section class='card'><h2>{html.escape(t['sec_ranking'])}</h2>{ranking_table}</section>"
     )
-    doc = f"""<!DOCTYPE html><html lang="{html.escape(language)}"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/><title>{html.escape(title)}</title>
+    doc = f"""<!DOCTYPE html><html lang="{html.escape(options.language)}"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/><title>{html.escape(options.title)}</title>
 <style>
   :root {{ --bg:#f8fafc; --card:#ffffff; --text:#0f172a; --muted:#64748b; --border:#e2e8f0; --accent:#2563eb; }}
   * {{ box-sizing:border-box; }}
@@ -870,22 +865,22 @@ def generate_report(
   .ok-note {{ color:#166534; background:#f0fdf4; border:1px solid #bbf7d0; padding:10px 14px; border-radius:8px; margin:0; }}
   @media print {{ body {{ background:#fff; }} .card {{ break-inside:avoid; box-shadow:none; }} }}
 </style></head><body><div class="wrap">
-  <header><div><h1>{html.escape(title)}</h1><div class="sub">{html.escape(t["subtitle"])} · {html.escape(t["generated_at"])}: {generated} · {html.escape(t["scenarios_count"])}: {len(parsed_scenarios)}{primary_meta}</div></div><span class="badge {badge_cls}">{html.escape(badge_txt)}</span></header>
+  <header><div><h1>{html.escape(options.title)}</h1><div class="sub">{html.escape(t["subtitle"])} · {html.escape(t["generated_at"])}: {generated} · {html.escape(t["scenarios_count"])}: {len(parsed_scenarios)}{primary_meta}</div></div><span class="badge {badge_cls}">{html.escape(badge_txt)}</span></header>
   {gate_html}{ab_html}<div class="kpi-grid">{kpi_html}</div>{warn_html}{dual_acct_html}{charts_html}{ranking_section}<section class="card"><h2>{html.escape(t["sec_diag"])}</h2>{diag_html}</section>
 </div></body></html>"""
     from pvsyst_auto.workflows.excel_report import publish_staged_report_files
     from pvsyst_auto.workflows.preview_html import render_report_preview_html_staged
-    prev_doc, prev_meta = render_report_preview_html_staged(preview_path=preview_3d_path, workspace=workspace, title=title, layout_preview=(resolved_layout or layout_preview), primary_csv_paths=primary.get("csv_paths"), primary_csv_weights=primary.get("csv_weights"), spot_dispatch=(bess_optimization.get("spot_dispatch_telemetry") if isinstance(bess_optimization, dict) else None), language=language, gate_blocked=suppress_econ)
+    prev_doc, prev_meta = render_report_preview_html_staged(preview_path=preview_3d_path, workspace=options.workspace, title=options.title, layout_preview=(resolved_layout or options.layout_preview), primary_csv_paths=primary.get("csv_paths"), primary_csv_weights=primary.get("csv_weights"), spot_dispatch=(options.bess_optimization.get("spot_dispatch_telemetry") if isinstance(options.bess_optimization, dict) else None), language=options.language, gate_blocked=suppress_econ)
     excel_meta = publish_staged_report_files(
-        html_doc=doc, html_path=out_path, excel_path=excel_path, overwrite=overwrite,
-        excel_kwargs=({"title": title, "language": language, "parsed_scenarios": parsed_scenarios, "primary": primary, "econ_result": econ_result, "financial": financial, "bess_optimization": bess_optimization, "display_ranking": display_ranking, "report_warnings": all_w, "verification_gate": active_gate, "electrical_bom": electrical_bom} if excel_path is not None else None),
+        html_doc=doc, html_path=out_path, excel_path=excel_path, overwrite=options.overwrite,
+        excel_kwargs=({"title": options.title, "language": options.language, "parsed_scenarios": parsed_scenarios, "primary": primary, "econ_result": econ_result, "financial": options.financial, "bess_optimization": options.bess_optimization, "display_ranking": display_ranking, "report_warnings": all_w, "verification_gate": active_gate, "electrical_bom": options.electrical_bom} if excel_path is not None else None),
     )
     if prev_doc is not None and preview_3d_path is not None:
         preview_3d_path.parent.mkdir(parents=True, exist_ok=True); preview_3d_path.write_text(prev_doc, encoding="utf-8")
     out_res = {
         "status": "generated", "dry_run": False, "report_path": str(out_path),
-        "report_name": out_path.name, "bytes": out_path.stat().st_size, "language": language,
-        "plotlyjs": plotlyjs, "scenario_count": len(parsed_scenarios), "chart_count": len(chart_sections),
+        "report_name": out_path.name, "bytes": out_path.stat().st_size, "language": options.language,
+        "plotlyjs": options.plotlyjs, "scenario_count": len(parsed_scenarios), "chart_count": len(chart_sections),
         "has_economics": econ_result is not None, "has_batch_sweep": fig_batch is not None,
         "has_p50_p90": fig_p50 is not None,
         "has_layout_2d": fig_layout_2d is not None, "has_layout_3d": fig_layout_3d is not None,
@@ -895,5 +890,5 @@ def generate_report(
         **({"warnings": all_w} if all_w else {}),
     }
     from pvsyst_auto.workflows.sld_export import maybe_export_report_sld
-    out_res.update(excel_meta); out_res.update(prev_meta); out_res.update(maybe_export_report_sld(workspace=workspace, sld_output_name=sld_output_name, title=title, electrical_bom=electrical_bom, overwrite=overwrite))
+    out_res.update(excel_meta); out_res.update(prev_meta); out_res.update(maybe_export_report_sld(workspace=options.workspace, sld_output_name=options.sld_output_name, title=options.title, electrical_bom=options.electrical_bom, overwrite=options.overwrite))
     return out_res

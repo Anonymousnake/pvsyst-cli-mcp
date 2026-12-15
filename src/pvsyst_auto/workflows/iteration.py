@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from pvsyst_auto.contracts.evidence import ITERATION_SOURCES
 import math
 from pathlib import Path
 
@@ -101,7 +102,8 @@ def _compare(store,store_cli,spec,options,run,dry_run,usage,report):
     report['runtime'] = runtime
     key = digest(['native-iteration-v2',runtime,spec,{k:v for k,v in options.items() if k!='expected_plan_sha256'},
                   preview.get('design_digest'),original,[(r['id'],r.get('spec_sha256')) for r in rows]])
-    report.update(plan_sha256=key,baseline_levels=levels,screening=estimate,candidates=rows,objective=options['objective'],
+    report.update(metric_sources=dict(ITERATION_SOURCES), estimate_source='estimated_proxy',
+                  plan_sha256=key,baseline_levels=levels,screening=estimate,candidates=rows,objective=options['objective'],
                   basis=options['basis'],units={'specific_yield':'kWh/kWp','grid_kwh':'kWh',
                   'clipping_pct':'100*IL_Pmax/(EArray+IL_Pmax)','shading_pct':'100*(1-GlobShd/GlobInc), horizon and near shading'},
                   input_hashes=original['input_hashes'],recommended=None,comparisons=[])

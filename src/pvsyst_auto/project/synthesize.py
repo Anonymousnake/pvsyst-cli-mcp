@@ -5,7 +5,7 @@ import math
 from collections import defaultdict
 from pathlib import Path
 
-from pvsyst_auto.components.store import FIELD
+from pvsyst_auto.pvobject import FIELD
 from pvsyst_auto.project.bifacial import render_bifacial_block
 from pvsyst_auto.project.circuit import MAX_COUNT, inventory as grid_inventory
 from pvsyst_auto.project.paths import (
@@ -42,12 +42,7 @@ _DEFAULT_SHADING_LINES = (
 )
 
 
-def _fmt_angle(value: float, max_decimals: int = 3) -> str:
-    """Format an angle preserving up to 3 decimal places while keeping exact 0.1-step values compact."""
-    number = 0.0 if abs(value) < 1e-9 else round(float(value), max_decimals)
-    number = 0.0 if abs(number) < 1e-9 else number
-    text = f"{number:.{max_decimals}f}".rstrip("0")
-    return text + "0" if text.endswith(".") else text
+from pvsyst_auto.validation import format_angle as _fmt_angle
 
 
 def _normalize_azimuth(degrees: float) -> float:

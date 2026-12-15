@@ -12,7 +12,7 @@ from datetime import datetime, timedelta
 from itertools import zip_longest
 from pathlib import Path
 
-from pvsyst_auto.native.cli import (
+from pvsyst_auto.native.csv_reader import (
     ColumnarResultTable,
     _iter_result_cells,
     _result_number,
@@ -80,8 +80,7 @@ def resolve_csv_calendar_year(csv_path: Path, requested_year: int) -> int:
         if hasattr(first_stamp, "year"):
             return first_stamp.year
         if isinstance(first_stamp, str):
-            from pvsyst_auto.native.cli import parse_result_timestamp
-            return parse_result_timestamp(first_stamp).year
+            return _result_timestamp(first_stamp).year
     return requested_year
 
 

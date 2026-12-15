@@ -42,7 +42,7 @@ def compare_native_weather(csv_path, source, report):
     imported = _bound_csv(imported_asset, ["Date", *source_names]) if imported_asset else None
     quality = None
     if station:
-        from ._source_format import QUALITY_LEDGER_COLUMNS
+        from pvsyst_auto.contracts.weather import QUALITY_LEDGER_COLUMNS
 
         quality = _bound_csv(station["quality_file"], QUALITY_LEDGER_COLUMNS)
     by_quality = {}

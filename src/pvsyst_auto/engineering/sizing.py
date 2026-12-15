@@ -1,5 +1,6 @@
 """Uniform-MPPT capacity planning, manufacturer design envelopes, and PAN/OND sizing estimates."""
 from __future__ import annotations
+from typing import Any
 
 from functools import partial
 import math

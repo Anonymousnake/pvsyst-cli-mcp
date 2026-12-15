@@ -8,7 +8,7 @@ from pathlib import Path
 
 from pvsyst_auto.pvobject import ASSIGNMENT, direct_fields, finite, objects, one, pan_blocks, replace_value, root_block
 from pvsyst_auto.project.tracking import _check_single_orient_subarray_strings, _decimal, _single_orient_record
-from pvsyst_auto.project.variant_updates import run_new_variant_transaction
+from pvsyst_auto.project.transactions import run_new_variant_transaction
 from pvsyst_auto.validation import finite_number as _finite
 from pvsyst_auto.validation import NATIVE_TEXT, NATIVE_TEXT_OR_SEED, SEED_LABEL, TEXT_LABEL
 

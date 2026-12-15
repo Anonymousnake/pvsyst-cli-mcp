@@ -1,5 +1,6 @@
 """Component synthesis, commercial form editing, and guarded BTR capacity-curve editing."""
 from __future__ import annotations
+from typing import Any
 
 import difflib
 import json
@@ -649,7 +650,7 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
         for key in _PAN_TEMPERATURE_FIELDS:
             fields[key] = (SCALAR_UNITS["PAN"][key] + _PAN_PERCENT_PER_K, ("scalar", key))
     fields.update({k: (u, ("commercial", k)) for k, u in DIMENSION_UNITS.items()})
-    from pvsyst_auto.workflows.sourced_design import bind_source_values
+    from pvsyst_auto.components.source_binding import bind_source_values
     binding = bind_source_values(manufacturer_model=f"{manufacturer} {model}", sources=sources,
                       declarations=declarations, field_specs=fields, strict_lexer=strict_lexer)
     result.update(issues=binding["issues"], warnings=binding["warnings"], provenance=binding["provenance"])

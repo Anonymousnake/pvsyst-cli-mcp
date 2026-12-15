@@ -6,6 +6,7 @@ import json
 import os
 import re
 import stat
+import tempfile
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -395,3 +396,15 @@ def create_isolated_workspace(tmp_root: Path) -> Path:
     ):
         (ws / sub).mkdir(parents=True, exist_ok=True)
     return ws
+
+
+def get_sweep_cache_dir(workspace: Path) -> Path:
+    """Return isolated sweep_cache directory strictly outside the workspace (PVSYST_STATE_DIR or OS local cache)."""
+    state_root = workspace_state_dir(workspace, create=True)
+    if state_root is None:
+        ws_key = hashlib.sha256(str(Path(workspace).resolve()).casefold().encode("utf-8")).hexdigest()[:16]
+        base = Path(os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME") or tempfile.gettempdir())
+        state_root = base / "pvsyst-cli-mcp" / "workspaces" / ws_key
+    root = state_root / "sweep_cache"
+    root.mkdir(parents=True, exist_ok=True)
+    return root

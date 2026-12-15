@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from math import ceil, dist, floor
 
-from pvsyst_auto.modeling.scene import _cross, _sub
+from pvsyst_auto.scene.geometry import cross as _cross, subtract as _sub
 
 # Keep contact at the native writer's millimetre scale. No thickness or setback
 # is inferred for a module; this is an audit of its reference plane.

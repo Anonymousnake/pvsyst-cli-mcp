@@ -5,7 +5,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 import math
 
-from pvsyst_auto.engineering._routed_inputs import TerminalKey
+from pvsyst_auto.contracts.routing import TerminalKey
 
 
 @dataclass(slots=True)

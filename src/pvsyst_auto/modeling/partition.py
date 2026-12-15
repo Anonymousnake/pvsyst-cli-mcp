@@ -446,7 +446,7 @@ def run_sharded_design(
     shared_weather_override: dict[str, Any] | None = None
     weather = spec.get("weather") if isinstance(spec.get("weather"), dict) else {}
     if not dry_run and weather.get("mode") not in (None, "existing", "synthetic_from_site"):
-        from pvsyst_auto.workflows.design_selector import _prepare_shared_weather
+        from pvsyst_auto.weather.shared import prepare_shared_weather as _prepare_shared_weather
         try:
             shared_weather_override, w_warnings, _ = _prepare_shared_weather(
                 cli,
