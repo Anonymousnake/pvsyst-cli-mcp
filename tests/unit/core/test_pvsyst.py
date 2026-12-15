@@ -490,14 +490,13 @@ class PVsystTests(unittest.TestCase):
             (PermissionError(13, "Permission denied", "locked.csv"), "PermissionError: [Errno 13] Permission denied: 'locked.csv'"),
             (FileNotFoundError("gone.csv"), "pvsyst_read_results: gone.csv"),
         )
-        all_srv = server.create_mcp_server("all")
-        with patch.object(server, "_cli", self.client):
-            for error, message in cases:
-                with self.subTest(error=type(error).__name__), \
-                        patch.object(api_results, "summarize_results", side_effect=error), \
-                        self.assertRaises(ToolError) as raised:
-                    asyncio.run(all_srv.call_tool("pvsyst_read_results", {"csv_name": "locked.csv"}))
-                self.assertIn(message, str(raised.exception))
+        all_srv = server.create_mcp_server("all", config=server.ServerConfig(self.client.cli, self.client.workspace))
+        for error, message in cases:
+            with self.subTest(error=type(error).__name__), \
+                    patch.object(api_results, "summarize_results", side_effect=error), \
+                    self.assertRaises(ToolError) as raised:
+                asyncio.run(all_srv.call_tool("pvsyst_read_results", {"csv_name": "locked.csv"}))
+            self.assertIn(message, str(raised.exception))
     def test_centralized_version_allowlists_stay_explicit_and_reject_unverified(self):
         from pvsyst_auto import validation as versions
         for name in ("NATIVE_TEXT", "NATIVE_TEXT_OR_SEED", "CLI_TRACKING_BUILDS"):

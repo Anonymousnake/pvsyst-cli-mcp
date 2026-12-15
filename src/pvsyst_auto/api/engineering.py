@@ -7,7 +7,6 @@ from mcp.server.mcpserver import Context
 from pydantic import Field, StrictBool, StrictInt, StrictStr
 
 from pvsyst_auto.api.context import (
-    _maybe_autoload_active_tools,
     categorized_tool,
     cli,
     resolve_lazy_attr,
@@ -445,7 +444,3 @@ def pvsyst_compare_design_options(
         force_rerun=force_rerun,
         progress=make_progress(ctx),
     )
-
-
-_TOOLS_READY = True
-_maybe_autoload_active_tools()

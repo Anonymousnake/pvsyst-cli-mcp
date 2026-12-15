@@ -9,7 +9,6 @@ from mcp.server.mcpserver import Context
 from pydantic import Field, StrictBool, StrictInt, StrictStr
 
 from pvsyst_auto.api.context import (
-    _maybe_autoload_active_tools,
     categorized_tool,
     cli,
     optional_path,
@@ -437,8 +436,6 @@ def pvsyst_simulate_design(
     return with_evidence(res)
 
 
-_TOOLS_READY = True
-_maybe_autoload_active_tools()
 
 _COMPAT_EXPORTS = {
     **{

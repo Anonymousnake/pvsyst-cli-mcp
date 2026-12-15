@@ -12,6 +12,7 @@ import os
 import re
 import subprocess
 import threading
+from weakref import WeakValueDictionary
 import time
 from functools import wraps
 from datetime import datetime
@@ -122,6 +123,19 @@ def _is_transient_simulation_abort(text: str) -> bool:
     return (not stripped) or bool(_STARTUP_PROGRESS_RE.search(stripped))
 
 
+_workspace_locks = WeakValueDictionary()
+_workspace_lock_guard = threading.Lock()
+
+
+def _workspace_lock(workspace: Path):
+    """Serialize clients for the same resolved path without retaining closed workspaces."""
+    with _workspace_lock_guard:
+        lock = _workspace_locks.get(workspace)
+        if lock is None:
+            lock = _workspace_locks[workspace] = threading.RLock()
+        return lock
+
+
 class PVsystCLI:
     def __init__(self, cli_path: str | os.PathLike | None = None,
                  workspace: str | os.PathLike | None = None, timeout: int = 3600,
@@ -150,7 +164,7 @@ class PVsystCLI:
         self.queue = _winlaunch.LaunchQueue(queue_timeout, cancel_event)
         self.timeout, self.max_transient_retries = timeout, retries
         self._help_cache: dict[str, str] = {}
-        self._lock = threading.RLock()
+        self._lock = _workspace_lock(self.workspace)
 
     def _run(self, *args: str) -> subprocess.CompletedProcess[str]:
         return self._launch(args, allow_window_creation=None)

@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 from pydantic import Field, StrictInt, StrictStr, model_validator
 
 from pvsyst_auto.api.schemas_scene import _StrictModel, StrictNum
-from pvsyst_auto.engineering.design_trials import DesignTrial
+from pvsyst_auto.contracts.trials import DesignTrial
 
 Reference = Annotated[StrictStr, Field(min_length=1,max_length=300)]
 Percentage = Annotated[StrictNum, Field(ge=0,le=100)]

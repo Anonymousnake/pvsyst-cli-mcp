@@ -6,7 +6,6 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, model_validator
 
 from pvsyst_auto.api.context import (
-    _maybe_autoload_active_tools,
     categorized_tool,
     resolve_lazy_attr,
     result_path,
@@ -224,7 +223,3 @@ def pvsyst_diagnose_results(
         globals(), "evaluate_run_gate", "pvsyst_auto.workflows._run_evidence"
     )(gate_diag, store=store, csv_path=target, project=project, variant=variant, provenance=provenance)
     return diag
-
-
-_TOOLS_READY = True
-_maybe_autoload_active_tools()

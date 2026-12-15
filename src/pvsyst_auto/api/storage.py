@@ -7,7 +7,6 @@ from mcp.server.mcpserver import Context
 from pydantic import Field, StrictBool, StrictInt, StrictStr
 
 from pvsyst_auto.api.context import (
-    _maybe_autoload_active_tools,
     categorized_tool,
     cli,
     resolve_lazy_attr,
@@ -147,7 +146,3 @@ def pvsyst_optimize_bess_sizing(
     )
     prog.report(2, 2, f"BESS sizing finished ({res.get('evaluated_count', 0)} candidates evaluated)")
     return res
-
-
-_TOOLS_READY = True
-_maybe_autoload_active_tools()

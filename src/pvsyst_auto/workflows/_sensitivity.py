@@ -133,7 +133,7 @@ def _record_run(record, result):
 
 
 def run_sensitivity(flow, cli, store, spec, dry_run, **kwargs):
-    from pvsyst_auto.engineering.design_trials import DesignSensitivity
+    from pvsyst_auto.contracts.trials import DesignSensitivity
     spec = dict(spec)
     options = DesignSensitivity.model_validate(spec.pop('sensitivity')).model_dump()
     if reason := _incompatible(spec):

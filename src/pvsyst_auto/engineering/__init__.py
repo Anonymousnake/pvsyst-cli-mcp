@@ -1,10 +1,17 @@
-"""PVsyst engineering operations."""
-from pvsyst_auto.engineering._mv_powerflow import simulate_mv_loadflow_and_short_circuit
-from pvsyst_auto.engineering._scada_diag import diagnose_scada_iec61724
-from pvsyst_auto.engineering._tx_thermal import simulate_transformer_thermal_ageing
+"""Lazy public exports of PVsyst engineering operations."""
+from importlib import import_module
 
-__all__ = [
-    "diagnose_scada_iec61724",
-    "simulate_mv_loadflow_and_short_circuit",
-    "simulate_transformer_thermal_ageing",
-]
+_OPERATIONS = {
+    "diagnose_scada_iec61724": "_scada_diag",
+    "simulate_mv_loadflow_and_short_circuit": "_mv_powerflow",
+    "simulate_transformer_thermal_ageing": "_tx_thermal",
+}
+__all__ = list(_OPERATIONS)
+
+
+def __getattr__(name):
+    if name not in _OPERATIONS:
+        raise AttributeError(name)
+    value = getattr(import_module(f".{_OPERATIONS[name]}", __name__), name)
+    globals()[name] = value
+    return value

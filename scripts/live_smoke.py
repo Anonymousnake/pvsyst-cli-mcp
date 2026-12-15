@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+from importlib.metadata import version
 import json
 import math
 import os
@@ -120,6 +122,8 @@ def run_smoke(*, cli_path: Path, dataro_path: Path, dry_run_only: bool = False) 
     if not os.getenv("PVSYST_TEST_INSTALLED") and str(REPO_ROOT / "src") not in sys.path:
         sys.path.insert(0, str(REPO_ROOT / "src"))
 
+    import pvsyst_auto
+    from pvsyst_auto._accel import require_rust_core
     from pvsyst_auto.components.store import ComponentStore
     from pvsyst_auto.energy.profiles import prepare_load_profile
     from pvsyst_auto.native.cli import PVsystCLI
@@ -130,6 +134,11 @@ def run_smoke(*, cli_path: Path, dataro_path: Path, dry_run_only: bool = False) 
     from pvsyst_auto.workflows.house import run_house_task
     from pvsyst_auto.workflows.revision import run_engineering_task
 
+    core = require_rust_core()
+    installed = bool(os.getenv("PVSYST_TEST_INSTALLED"))
+    if installed and (Path(pvsyst_auto.__file__).resolve().is_relative_to(REPO_ROOT / "src")
+                      or version("pvsyst-cli-mcp") != core.__version__):
+        raise RuntimeError("Release verification requires the matching installed Python and Rust distributions")
     started = time.monotonic()
     cases: list[dict[str, Any]] = []
     ok_statuses = ("ready", "ready_for_weather") if dry_run_only else ("completed", "needs_review")
@@ -590,6 +599,11 @@ def run_smoke(*, cli_path: Path, dataro_path: Path, dry_run_only: bool = False) 
     failed = [c for c in cases if not c["passed"]]
     return {
         "cli": str(cli_path),
+        "cli_sha256": hashlib.sha256(cli_path.read_bytes()).hexdigest(),
+        "runtime_version": core.__version__,
+        "installed_package": installed,
+        "workspace_protection": cli.queue.protection,
+        "queue_timeout_s": cli.queue.timeout,
         "dataro": str(dataro_path),
         "dry_run_only": dry_run_only,
         "elapsed_s": round(time.monotonic() - started, 2),

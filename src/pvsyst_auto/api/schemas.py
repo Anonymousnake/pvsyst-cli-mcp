@@ -11,7 +11,7 @@ from pvsyst_auto.contracts.routing import RoutedNetwork
 from pvsyst_auto.contracts.placement import GroundPlacement
 from pvsyst_auto.api.schemas_losses import LossModel
 from pvsyst_auto.api.schemas_network import ProjectNetwork, FixedPlane
-from pvsyst_auto.engineering.design_trials import DesignSensitivity, DesignTrial
+from pvsyst_auto.contracts.trials import DesignSensitivity, DesignTrial
 from pvsyst_auto.api.schemas_economics import (
     BessSizingParams,
     BessVerifyConfig,

@@ -31,7 +31,9 @@ Windows 上的 CLI 调用通过 `native/cli.PVsystCLI` 启动，使用私有桌�
 
 ## MCP 上下文与参数校验
 
-`api/context.py` 与 `api/_schema_compact.py` 维护了进程内唯一的 `PVsystCLI` 实例和工作区重入锁（`RLock`），挂载了前置中间件 `reject_unknown_tool_arguments`，在工具注册阶段对导出 `tools/list` JSON Schema 执行无损精简与深层 `$defs` 渐进式披露（同时暴露只读按需资源 `pvsyst://schemas/index` 与 `pvsyst://schemas/{schema_name}`，而运行时仍通过 MCP SDK `fn_metadata.arg_model` 保持 100% 完整 Pydantic 强校验），并根据环境变量 `PVSYST_TOOL_GROUPS` 动态导入选定的工具组模块并启动 stdio 服务（共 10 个分组；未设置该变量时默认加载 8 个核心分组共 24 个工具，设为 `core` 加载 12 个超精简旗舰工具，设为 `all` 加载全部 10 个分组共 34 个工具）。所有 34 个工具都会根据 Python 函数签名严格校验顶层入参，一旦传了未知字段名会直接返回明确的错误提示，避免因为参数名拼写错误而在写文件时静默漏掉配置。复杂嵌套参数的结构校验集中在 `api/schemas.py`、`api/schemas_repower.py`、`api/schemas_design.py`、`api/projects.py`、`api/engineering.py`、`api/weather.py`、`api/storage.py`、`api/results.py` 与 `api/simulation.py`。
+`api/context.py` 通过同一个工厂装配 MCP 服务。工具装饰器仅描述接口，按组导入后调用 SDK 公开的 `add_tool` 注册。`api/runtime.py` 在 `list_tools` 的返回值上精简 Schema，保留完整运行时校验。默认 8 组 24 个工具，`core` 有 12 个，`all` 有 34 个。资源 `pvsyst://schemas/index` 和 `pvsyst://schemas/{schema_name}` 提供完整定义。
+
+通过 `create_mcp_server(config=ServerConfig(...))` 分别绑定工作区和可执行文件。省略配置时，工厂在创建时读取环境。工具调用通过 `ContextVar` 选择服务实例，资源从同一配置取得路径。共享同一解析路径的客户端共用进程内重入锁，CLI 配置文件另有跨进程保护。旧的模块级 `mcp` 在首次访问时创建，继续跟随当前环境。详见 [运行与验证](runtime.md)。
 
 需要注意的是，进程内的 `RLock` 只负责同步当前 MCP 服务进程内部的多线程调用；如果你同时在桌面上开着 PVsyst GUI 手动改同一个工程，还是要靠文件 SHA-256 校验（`expected_sha256`）来防止互相覆盖。
 

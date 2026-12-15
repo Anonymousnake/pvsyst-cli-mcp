@@ -163,11 +163,11 @@ class PackageEntrypointTests(unittest.TestCase):
         env = dict(os.environ, PYTHONPATH=str(REPO / "src"), PYTHONDONTWRITEBYTECODE="1")
         env.pop("PVSYST_TOOL_GROUPS", None)
         checks = (
-            "import pvsyst_auto.api.projects, pvsyst_auto.api.context as c; assert len(c._strict_arguments) == 24, len(c._strict_arguments)",
-            "import pvsyst_auto.api.simulation, pvsyst_auto.api.context as c; assert len(c._strict_arguments) == 24, len(c._strict_arguments)",
-            "import pvsyst_auto.api.engineering, pvsyst_auto.api.weather, pvsyst_auto.api.context as c; assert len(c._strict_arguments) == 24, len(c._strict_arguments)",
+            "import pvsyst_auto.api.projects, pvsyst_auto.api.context as c; import asyncio; assert len(asyncio.run(c.mcp.list_tools())) == 24",
+            "import pvsyst_auto.api.simulation, pvsyst_auto.api.context as c; import asyncio; assert len(asyncio.run(c.mcp.list_tools())) == 24",
+            "import pvsyst_auto.api.engineering, pvsyst_auto.api.weather, pvsyst_auto.api.context as c; import asyncio; assert len(asyncio.run(c.mcp.list_tools())) == 24",
             "import pvsyst_auto.api.simulation as s; assert all(hasattr(s, n) for n in ('GridStorageDesign', 'DesignOptionsRequest', 'FeasibilityStudyRequest', 'pvsyst_read_results', 'pvsyst_optimize_bess_sizing')); ns = {}; exec('from pvsyst_auto.api.simulation import *', ns); assert {'EngineeringChanges', 'SingleDesignRequest', 'HouseTaskRequest', 'DesignOptionsRequest', 'pvsyst_prepare_weather'}.issubset(ns)",
-            "import asyncio, types, pvsyst_auto.api.context as c\nc._AUTOLOAD_DONE = False\nmw = c.make_strict_middleware({}, ensure_autoload=True)\nasync def _noop(ctx): return []\nasyncio.run(mw(types.SimpleNamespace(method='tools/list', params=None), _noop))\nassert c._AUTOLOAD_DONE and len(c._strict_arguments) == 24, len(c._strict_arguments)",
+            "import asyncio, pvsyst_auto.api.context as c; assert len(asyncio.run(c.load_active_tools().list_tools())) == 24",
             "import threading, importlib\n"
             "b = threading.Barrier(2)\n"
             "errs = []\n"
@@ -182,8 +182,8 @@ class PackageEntrypointTests(unittest.TestCase):
             "t1.start(); t2.start(); t1.join(); t2.join()\n"
             "import pvsyst_auto.api.context as c\n"
             "assert not errs, errs\n"
-            "assert len(c._strict_arguments) == 24, len(c._strict_arguments)",
-            "import pvsyst_auto.api.schemas as s, pvsyst_auto.api.context as c; assert 'GeneratorUpdates' in dir(s) and 'EngineeringChanges' in dir(s); ns = {}; exec('from pvsyst_auto.api.schemas import *', ns); assert 'GeneratorUpdates' in ns and 'EngineeringChanges' in ns and len(c._strict_arguments) == 24",
+            "import asyncio; assert len(asyncio.run(c.mcp.list_tools())) == 24",
+            "import pvsyst_auto.api.schemas as s, pvsyst_auto.api.context as c; assert 'GeneratorUpdates' in dir(s) and 'EngineeringChanges' in dir(s); ns = {}; exec('from pvsyst_auto.api.schemas import *', ns); assert 'GeneratorUpdates' in ns and 'EngineeringChanges' in ns; import asyncio; assert len(asyncio.run(c.mcp.list_tools())) == 24",
             "import runpy; from unittest.mock import patch; from mcp.server.mcpserver import MCPServer\nwith patch.object(MCPServer, 'run') as r:\n    runpy.run_module('pvsyst_auto.api.context', run_name='__main__')\nassert r.call_count == 1",
         )
         def _run_check(code: str) -> tuple[str, subprocess.CompletedProcess[str]]:
@@ -207,6 +207,29 @@ class PackageEntrypointTests(unittest.TestCase):
 class ToolGroupsTests(unittest.TestCase):
     def test_explicit_groups_preserve_default_and_strict_calls(self):
         asyncio.run(self._check())
+
+    def test_concurrent_servers_keep_tools_and_resources_in_their_own_workspaces(self):
+        from pvsyst_auto.api.context import create_mcp_server, ServerConfig
+
+        async def check(server, name):
+            reply, resource = await asyncio.gather(
+                server.call_tool("pvsyst_list_projects", {}), server.read_resource("pvsyst://workspace/projects"),
+            )
+            self.assertEqual([part.text for part in reply.content], [name])
+            self.assertEqual([item["project"] for item in json.loads(resource[0].content)["projects"]], [name])
+
+        async def concurrent(root):
+            clients = []
+            for label in ("east", "west"):
+                workspace = root / label
+                (workspace / "Projects").mkdir(parents=True)
+                (workspace / "Projects" / (label + ".PRJ")).touch()
+                server = create_mcp_server("projects", config=ServerConfig(sys.executable, workspace))
+                clients.append(check(server, label + ".PRJ"))
+            await asyncio.gather(*clients)
+
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(concurrent(Path(directory)))
 
     def test_documented_tool_surface_matches_registration(self):
         reference = (REPO / "docs" / "tool-reference.md").read_text(encoding="utf-8")

@@ -25,4 +25,19 @@ python scripts/run_tests.py --suite unit --exclude-ci-checks --workers auto
 python -u scripts/live_smoke.py --report smoke.json
 ```
 
-Check that workspace selections are unchanged, all smoke cases pass and no recovery record remains. For realistic replay compare only frozen prediction columns on identical weather, equipment and hours. This checks regression, not field accuracy.
+The smoke report includes the CLI SHA-256, matching runtime version, wheel mode, profile protection and queue policy. Check that workspace selections are unchanged, all smoke cases pass and no recovery record remains. For realistic replay compare only frozen prediction columns on identical weather, equipment and hours. This checks regression, not field accuracy.
+
+
+## Embedding separate servers
+
+```python
+from pvsyst_auto.api.context import ServerConfig, create_mcp_server
+
+config = ServerConfig(cli_path=installed_cli, workspace=project_directory,
+                      builtin_components=component_library, queue_timeout=600)
+server = create_mcp_server("core", config=config)
+```
+
+`component_library` is the optional `ComposPV` directory. Build a separate server per workspace. Tool calls and resource reads use the same pinned paths. Omit `config` to take a snapshot of the current environment. The legacy `mcp` singleton remains environment-driven for single-workspace Python callers. In-process clients for one resolved workspace share one write lock. Do not run independent writers against the same files from multiple processes.
+
+Engineering and workflow entry points load on first use. The native Rust library remains required for PVObject decoding, component scans and cached native CSV data. Optional analysis engines are not separate distributions. A physical split would require a separate extension and compatible release matrix for these shared paths.

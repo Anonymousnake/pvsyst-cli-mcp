@@ -9,7 +9,7 @@ from pvsyst_auto.api.schemas import (
     BifacialUpdates, SourceDeclarationRequest, SourceTextRequest, StrictNum, _StrictModel,
 )
 from pvsyst_auto.api.context import (
-    _maybe_autoload_active_tools, categorized_tool, cli, component_call, components,
+    categorized_tool, cli, component_call, components,
     resolve_lazy_attr, variant_call,
 )
 
@@ -467,7 +467,3 @@ def pvsyst_export_logs() -> dict:
     if root not in folder.parents:
         raise ValueError("Results folder resolves outside the workspace")
     return {"zip": str(cli().export_logs(folder))}
-
-
-_TOOLS_READY = True
-_maybe_autoload_active_tools()

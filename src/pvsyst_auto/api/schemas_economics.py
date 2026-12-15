@@ -11,10 +11,6 @@ from pvsyst_auto.api.schemas_scene import (
     _StrictModel,
 )
 from pvsyst_auto.energy.p50_p90 import normalize_p50_spec
-from pvsyst_auto.engineering.revenue import (
-    validate_revenue_stacking_config,
-    validate_spot_price_config,
-)
 
 
 class P50P90Spec(_StrictModel):
@@ -140,6 +136,7 @@ class EconomicsTariffConfig(_StrictModel):
     @model_validator(mode="after")
     def _validate_spot(self):
         if self.spot_price is not None:
+            from pvsyst_auto.engineering.revenue import validate_spot_price_config
             validate_spot_price_config(self.spot_price, allow_csv_path=False)
         if self.mode == "spot" and self.spot_price is None:
             raise ValueError("tariff.spot_price is required when tariff.mode='spot'")
@@ -225,6 +222,7 @@ class EconomicsFinancialConfig(_StrictModel):
         if self.p50_p90 is not None and self.uncertainty is not None:
             raise ValueError("Specify either p50_p90 or uncertainty, not both")
         if self.revenue_stacking is not None:
+            from pvsyst_auto.engineering.revenue import validate_revenue_stacking_config
             validate_revenue_stacking_config(self.revenue_stacking, self.project_life_years)
         return self
 class EconomicsScenarioInput(_StrictModel):

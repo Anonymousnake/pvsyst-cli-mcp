@@ -6,7 +6,6 @@ from typing import Literal
 from pydantic import StrictBool, StrictInt, StrictStr
 
 from pvsyst_auto.api.context import (
-    _maybe_autoload_active_tools,
     categorized_tool,
     cli,
     resolve_lazy_attr,
@@ -136,7 +135,3 @@ def pvsyst_acquire_weather(
             if acquired["preparation"]["status"] != "prepared":
                 acquired.update(status=acquired["preparation"]["status"], stage="preparation")
     return acquired
-
-
-_TOOLS_READY = True
-_maybe_autoload_active_tools()

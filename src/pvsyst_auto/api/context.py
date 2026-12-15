@@ -1,7 +1,7 @@
 """Shared MCP registration, strict arguments, guidance layer and workspace-scoped clients."""
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Collection
 from functools import wraps
 from importlib import import_module
 import inspect
@@ -9,16 +9,14 @@ import json
 import os
 from pathlib import Path
 import re
-import sys
 from threading import Lock
 from typing import Any
 
-from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import CallToolResult, TextContent
 from pvsyst_auto._response_compact import order_response_keys
-from pvsyst_auto.api._schema_compact import compact_tool_schema, register_schema_resources
+from pvsyst_auto.api._schema_compact import register_schema_resources
+from pvsyst_auto.api.runtime import ProjectServer, Runtime, ServerConfig, current_runtime
 from pvsyst_auto.native.cli import PVsystCLI, PVsystError, REPORT_PAGES, VAR_GROUPS
 from pvsyst_auto.project.paths import VARIANT_ID_RE, workspace_file
 
@@ -335,7 +333,7 @@ _PROMPT_REQUIRED_TOOLS = {
 }
 
 
-def register_guidance(server, active_tools: Collection[str] | None = None) -> None:
+def register_guidance(server, active_tools: Collection[str] | None = None, *, runtime: Runtime | None = None) -> None:
     """Attach enabled MCP prompts and read-only reference resources to ``server``."""
     active_set = frozenset(active_tools) if active_tools is not None else None
 
@@ -447,7 +445,7 @@ def register_guidance(server, active_tools: Collection[str] | None = None) -> No
         return _variables_guide_md()
 
     def _active_workspace() -> Path | None:
-        raw = os.environ.get("PVSYST_WORKSPACE", "").strip()
+        raw = runtime.config.workspace if runtime else os.environ.get("PVSYST_WORKSPACE", "").strip()
         return Path(raw).resolve() if (raw and Path(raw).is_dir()) else None
 
     @server.resource("pvsyst://workspace/projects", name="pvsyst_workspace_projects", title="Workspace Projects & Variants",
@@ -603,66 +601,20 @@ def register_guidance(server, active_tools: Collection[str] | None = None) -> No
             )
 
 
-_RAW_TOOL_GROUPS = (
-    os.environ["PVSYST_TOOL_GROUPS"]
-    if "PVSYST_TOOL_GROUPS" in os.environ
-    else os.environ.get("PVSYST_MCP_TOOL_GROUPS")
-)
-ACTIVE_TOOL_GROUPS = resolve_tool_groups(_RAW_TOOL_GROUPS)
-ACTIVE_TOOL_NAMES = tool_names_for_groups(ACTIVE_TOOL_GROUPS)
-mcp = MCPServer("pvsyst-cli", instructions=build_server_instructions(ACTIVE_TOOL_NAMES))
-register_guidance(mcp, active_tools=ACTIVE_TOOL_NAMES)
+_default_server: ProjectServer | None = None
+_default_lock = Lock()
 
-_strict_arguments: dict[str, frozenset[str]] = {}
-_tool_registry: dict[str, tuple[str, Any, frozenset[str]]] = {}
-_tool_object_cache: dict[tuple[str, str, Any], Any] = {}
+
+def _configured_groups() -> str | None:
+    return os.environ.get("PVSYST_TOOL_GROUPS", os.environ.get("PVSYST_MCP_TOOL_GROUPS"))
 
 
 def resolve_lazy_attr(mod_globals: dict[str, Any], name: str, module_path: str) -> Any:
-    """Resolve a lazily imported attribute while honoring both API-module and source-module mocks."""
+    """Load an optional workflow on demand, respecting an explicit adapter binding."""
     if name in mod_globals:
         return mod_globals[name]
     return getattr(import_module(module_path), name)
 
-
-def _register_tool_cached(server: MCPServer, name: str, description: str, guarded: Any, meta: dict[str, Any] | None = None) -> None:
-    """Register a tool onto ``server``, cloning a cached MCP Tool/JSON-Schema so servers stay isolated."""
-    meta_key = json.dumps(meta, sort_keys=True) if meta is not None else None
-    cache_key = (name, description, guarded, meta_key)
-    cached_tool = _tool_object_cache.get(cache_key)
-    tool_mgr = getattr(server, "_tool_manager", None)
-    tools_map = getattr(tool_mgr, "_tools", None)
-    if cached_tool is not None and isinstance(tools_map, dict):
-        if cached_tool.name not in tools_map:
-            tools_map[cached_tool.name] = cached_tool.model_copy(deep=True)
-        return
-    server.tool(description=description, meta=meta)(guarded)
-    if isinstance(tools_map, dict) and name in tools_map:
-        tool_obj = tools_map[name]
-        if isinstance(getattr(tool_obj, "parameters", None), dict):
-            tool_obj.parameters = compact_tool_schema(tool_obj.parameters)
-        _tool_object_cache[cache_key] = tool_obj.model_copy(deep=True)
-
-
-def make_strict_middleware(strict_map: Mapping[str, frozenset[str]], *, ensure_autoload: bool = False):
-    async def reject_unknown_tool_arguments(ctx: ServerRequestContext[Any, Any], call_next: CallNext) -> HandlerResult:
-        """Refuse unknown top-level arguments for every registered tool."""
-        if ensure_autoload and ctx.method in ("tools/list", "tools/call") and not _AUTOLOAD_DONE:
-            load_active_tools()
-        if ctx.method == "tools/call" and isinstance(ctx.params, Mapping):
-            name, arguments = ctx.params.get("name"), ctx.params.get("arguments")
-            accepted = strict_map.get(name) if isinstance(name, str) else None
-            if accepted is not None and isinstance(arguments, Mapping):
-                if unknown := sorted(set(arguments) - accepted, key=str):
-                    text = f"Unknown argument(s) for {name}: {', '.join(map(str, unknown))}. Accepted arguments: {', '.join(sorted(accepted))}"
-                    return CallToolResult(content=[TextContent(type="text", text=text)], is_error=True)
-        return await call_next(ctx)
-
-    return reject_unknown_tool_arguments
-
-
-reject_unknown_tool_arguments = make_strict_middleware(_strict_arguments, ensure_autoload=True)
-mcp.middleware.append(reject_unknown_tool_arguments)
 
 _VERBATIM_ERRORS = (ValueError, FileNotFoundError, FileExistsError, PVsystError)
 _REPORTED_ERRORS = (ValueError, OSError, PVsystError)
@@ -691,36 +643,40 @@ def categorized_tool(meta: dict[str, Any] | None = None):
                 raise _tool_error(exc) from None
 
         description = f"[{category}] {inspect.getdoc(func)}"
-        _tool_registry[func.__name__] = (description, guarded, params, meta)
-        if func.__name__ in ACTIVE_TOOL_NAMES:
-            _strict_arguments[func.__name__] = params
-            _register_tool_cached(mcp, func.__name__, description, guarded, meta=meta)
+        func.tool_definition = (description, guarded, params, meta)
         return func
 
     return register
 
 
-def create_mcp_server(tool_groups: str | None = None) -> MCPServer:
-    """Create an isolated MCPServer populated for the requested PVSYST_TOOL_GROUPS spec."""
+def _build_server(tool_groups: str | None, runtime: Runtime | None) -> ProjectServer:
     groups = resolve_tool_groups(tool_groups)
     names = tool_names_for_groups(groups)
-    for mod in import_modules_for_groups(groups):
-        import_module(f".{mod}", __package__)
-    if missing := sorted(names - set(_tool_registry)):
-        raise RuntimeError(f"Unregistered strict entry points: {missing}")
-    server = MCPServer("pvsyst-cli", instructions=build_server_instructions(names))
-    register_guidance(server, active_tools=names)
-    strict_map: dict[str, frozenset[str]] = {}
-    server.middleware.append(make_strict_middleware(strict_map))
+    modules = [import_module(f".{mod}", __package__) for mod in import_modules_for_groups(groups)]
+    server = ProjectServer(build_server_instructions(names), runtime)
+    register_guidance(server, active_tools=names, runtime=runtime)
     for name in sorted(names):
-        description, guarded, params, meta = _tool_registry[name]
-        strict_map[name] = params
-        _register_tool_cached(server, name, description, guarded, meta=meta)
+        owners = [vars(module)[name] for module in modules if name in vars(module)
+                  and getattr(vars(module)[name], "__module__", None) == module.__name__]
+        if len(owners) != 1 or not hasattr(owners[0], "tool_definition"):
+            raise RuntimeError(f"Expected one registered tool definition for {name}")
+        description, guarded, params, meta = owners[0].tool_definition
+        server.accepted_arguments[name] = params
+        server.add_tool(guarded, name=name, description=description, meta=meta)
     return server
 
 
+def create_mcp_server(tool_groups: str | None = None, *, config: ServerConfig | None = None) -> MCPServer:
+    """Bind tools and resources to one server. Capture environment paths once when config is omitted."""
+    return _build_server(tool_groups, Runtime(config or ServerConfig.from_environment()))
+
+
 def cli() -> PVsystCLI:
+    """Factory servers own a client. Legacy direct Python callers follow environment changes."""
     global _cli, _cli_key, _cli_owner
+    runtime = current_runtime.get()
+    if runtime is not None:
+        return runtime.client()
     with _cli_init_lock:
         key = (os.environ.get("PVSYST_CLI"), os.environ.get("PVSYST_WORKSPACE"))
         if _cli is None or (_cli is _cli_owner and _cli_key != key):
@@ -734,7 +690,9 @@ def cli() -> PVsystCLI:
 def components():
     from pvsyst_auto.components.store import ComponentStore
     current = cli()
-    if configured := os.environ.get("PVSYST_BUILTIN_COMPONENTS"):
+    runtime = current_runtime.get()
+    configured = runtime.config.builtin_components if runtime else os.environ.get("PVSYST_BUILTIN_COMPONENTS")
+    if configured:
         builtin = Path(configured).resolve(strict=True)
         if not builtin.is_dir() or builtin.name != "ComposPV":
             raise ValueError("PVSYST_BUILTIN_COMPONENTS must be a ComposPV directory")
@@ -792,48 +750,28 @@ def result_path(folder: str, csv_name: str) -> Path:
 
 
 def load_active_tools() -> MCPServer:
-    global _AUTOLOAD_DONE
-    for mod in import_modules_for_groups(ACTIVE_TOOL_GROUPS):
-        import_module(f".{mod}", __package__)
-    if set(_strict_arguments) != ACTIVE_TOOL_NAMES:
-        raise RuntimeError(f"Unregistered strict entry points: {sorted(ACTIVE_TOOL_NAMES - set(_strict_arguments))}")
-    _AUTOLOAD_DONE = True
-    return mcp
+    """Lazy compatibility server for direct, environment-driven Python use."""
+    global _default_server
+    with _default_lock:
+        if _default_server is None:
+            _default_server = _build_server(_configured_groups(), None)
+        return _default_server
 
 
-_AUTOLOAD_DONE = False
-
-
-def _maybe_autoload_active_tools() -> None:
-    global _AUTOLOAD_DONE
-    if _AUTOLOAD_DONE:
-        return
-    pkg = __package__ or "pvsyst_auto.api"
-    for mod_name in ("projects", "simulation", "weather", "storage", "results", "engineering"):
-        mod = sys.modules.get(f"{pkg}.{mod_name}")
-        if mod is not None and not getattr(mod, "_TOOLS_READY", False):
-            return
-    _AUTOLOAD_DONE = True
-    try:
-        load_active_tools()
-    except Exception as exc:
-        _AUTOLOAD_DONE = False
-        # Concurrent first-import of context + a split api module triggers importlib._DeadlockError
-        # (a RuntimeError subclass in Python 3.12); the sibling module's trailing hook finishes registration.
-        if type(exc).__name__ == "_DeadlockError" or "deadlock" in str(exc).lower():
-            return
-        raise
-    except BaseException:
-        _AUTOLOAD_DONE = False
-        raise
+def __getattr__(name: str):
+    if name == "mcp":
+        return load_active_tools()
+    if name == "ACTIVE_TOOL_GROUPS":
+        return resolve_tool_groups(_configured_groups())
+    if name == "ACTIVE_TOOL_NAMES":
+        return tool_names_for_groups(resolve_tool_groups(_configured_groups()))
+    raise AttributeError(name)
 
 
 def main():
-    load_active_tools().run(transport="stdio")
+    create_mcp_server(_configured_groups()).run(transport="stdio")
 
 
 if __name__ == "__main__":
     from pvsyst_auto.api.context import main as _run_main
     _run_main()
-else:
-    _maybe_autoload_active_tools()
