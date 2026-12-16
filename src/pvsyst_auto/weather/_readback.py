@@ -9,6 +9,7 @@ import math
 from pathlib import Path
 
 from pvsyst_auto.native.cli import iter_result_csv, result_units
+from ._monthly_bias import checked_calibration
 from .preparation import SUPPORTED_STEP_MINUTES, _irradiance_scales, _source_weather_rows, number, read_bytes
 
 
@@ -40,6 +41,11 @@ def compare_native_weather(csv_path, source, report):
     count, previous, steps = 0, None, set()
     imported_asset, station = report.get("native_import"), report.get("station_source")
     imported = _bound_csv(imported_asset, ["Date", *source_names]) if imported_asset else None
+    summary = None
+    if "monthly_ghi_calibration" in report:
+        if imported is None:
+            raise ValueError("Monthly GHI calibration requires bound native import evidence")
+        summary = checked_calibration(report, report["monthly_ghi_calibration"])
     quality = None
     if station:
         from pvsyst_auto.contracts.weather import QUALITY_LEDGER_COLUMNS
@@ -69,6 +75,8 @@ def compare_native_weather(csv_path, source, report):
             if header.count(key) != 1 or not math.isfinite(value := row[header.index(key)]):
                 raise ValueError("Missing/ambiguous/nonfinite native weather: " + key)
             ref = original * scale
+            if summary is not None and source_key in ("GHI", "DHI"):
+                ref *= summary["months"][stamp.month - 1]["scale_factor"]
             imported_value = number(import_row[source_key]) if import_row is not None else None
             if imported_value is not None and not math.isclose(imported_value, ref, rel_tol=1e-12, abs_tol=1e-10):
                 raise ValueError(f"Prepared import CSV {source_key} differs from source normalization at {iso_stamp}")
@@ -122,6 +130,7 @@ def compare_native_weather(csv_path, source, report):
     outside = sum(s["outside_review_threshold"] for s in stats.values())
     omitted = outside - len(differences)
     return {
+        **({"monthly_ghi_calibration": summary} if summary is not None else {}),
         "rows": count, "timestamps_match": True, "columns": stats,
         "input_boundary": {"source_to_import": "matched" if imported_asset else "not_observed",
                            "import_sha256": imported_asset["sha256"] if imported_asset else None,

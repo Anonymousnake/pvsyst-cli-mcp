@@ -16,6 +16,7 @@ from pvsyst_auto.pvobject import objects
 from pvsyst_auto.native.cli import PVsystError, build_monthly_weather_csv
 from pvsyst_auto.project.paths import workspace_file, write_json
 from pvsyst_auto.results import fingerprint
+from ._monthly_bias import calibrated_rows, calibration, checked_calibration, site_report
 from ._native_validation import COUNTRY_LABELS, check_country_label, native_load_blockers
 
 # --------------------------------------------------------------------- weather CSV inspection
@@ -621,7 +622,7 @@ def _check_generated_met_for_step(met_path, met_tz, step_minutes):
 
 def prepare_weather(cli, *, csv_name="", year=None, sit_name="", met_name="", country_code="",
                     time_basis="", dry_run=True, step_minutes: int | None = None, allow_window_creation=None,
-                    source_format=None):
+                    source_format=None, monthly_ghi_target=None):
     with cli._lock:
         result = {"status": "blocked", "stage": "preflight", "dry_run": dry_run, "issues": [], "warnings": [],
                   "artifacts": {}, "created_files": {}, "native_met_verified": False, "source_preserved": None,
@@ -677,6 +678,12 @@ def prepare_weather(cli, *, csv_name="", year=None, sit_name="", met_name="", co
                 t = meta[key]
                 if not t or len(t.encode("utf-8")) > 200 or any(not c.isprintable() for c in t):
                     raise ValueError(key + " must be printable one-line text, at most 200 UTF-8 bytes")
+            summary = None
+            if monthly_ghi_target is not None:
+                summary = calibration(report, monthly_ghi_target)
+                result["monthly_ghi_calibration"] = summary
+                result["warnings"].extend(summary["warnings"])
+            site_input = site_report(report, summary)
             if native_label := COUNTRY_LABELS.get(country_code):
                 check_country_label(meta["#Country"], country_code, native_label)
             sit, met = workspace_file(cli.workspace, "Sites", sit_name, ".sit"), workspace_file(cli.workspace, "Meteo", met_name, ".met")
@@ -723,13 +730,13 @@ def prepare_weather(cli, *, csv_name="", year=None, sit_name="", met_name="", co
             with paths["normalized_csv"].open("x", encoding="utf-8", newline="") as stream:
                 writer = csv.writer(stream, lineterminator="\n")
                 writer.writerow(["Date", "GHI", "DHI", "Tamb"])
-                writer.writerows([[s.strftime("%Y-%m-%d %H:%M"), g, d, t] for s, g, d, t in normalized_rows(source, report)])
+                writer.writerows([[s.strftime("%Y-%m-%d %H:%M"), g, d, t] for s, g, d, t in calibrated_rows(normalized_rows(source, report), summary)])
             with paths["mef"].open("xb") as stream:
                 stream.write(b"\xef\xbb\xbf" + render_mef(resolved_step).encode("ascii"))
             build_monthly_weather_csv(paths["monthly_csv"],
-                                      [m["GHI"]["observed_kwh_m2"] for m in report["months"]],
-                                      [m["Tamb"]["observed_mean_degC"] for m in report["months"]],
-                                      [m["DHI"]["observed_kwh_m2"] for m in report["months"]])
+                                      [m["GHI"]["observed_kwh_m2"] for m in site_input["months"]],
+                                      [m["Tamb"]["observed_mean_degC"] for m in site_input["months"]],
+                                      [m["DHI"]["observed_kwh_m2"] for m in site_input["months"]])
             result["stage"] = "site"
             save()
             result["site_creation"] = cli.create_site_details(
@@ -737,7 +744,7 @@ def prepare_weather(cli, *, csv_name="", year=None, sit_name="", met_name="", co
                 altitude=number(meta["#Altitude"]), timezone=number(meta["#Time Zone"]), country_code=country_code,
                 source=meta["#Data Source"], log_level=3, allow_window_creation=allow_window_creation)
             result["warnings"].extend(result["site_creation"]["warnings"])
-            result["site_checks"] = check_site(sit, report, country_code)
+            result["site_checks"] = check_site(sit, site_input, country_code)
             result["stage"] = "conversion"
             save()
             result["conversion"] = cli.convert_meteo_details(paths["normalized_csv"], paths["mef"], sit, met,
@@ -762,6 +769,8 @@ def prepare_weather(cli, *, csv_name="", year=None, sit_name="", met_name="", co
                 review = result["conversion"]["warnings"] or result["site_creation"]["warnings"] or result["met_declarations"]["unchecked_checks"]
                 if source_format is not None:
                     review = review or any("excluded" in state or state.startswith("supplement_") for state in station["quality_counts"])
+                if summary is not None:
+                    review = review or summary["warnings"]
                 result.update(status="needs_review" if review else "prepared", stage="prepared")
         except (ValueError, OSError, PVsystError, subprocess.TimeoutExpired) as exc:
             if result["stage"] == "conversion":
@@ -840,7 +849,11 @@ def load_weather_manifest(workspace, name, year, sit_name, met_name):
     report = inspect_weather_csv(Path(assets["weather_source"]["path"]), year, step_minutes=manifest_step)
     if report["valid"] is not True:
         raise ValueError("Prepared source CSV no longer passes full-year inspection")
-    check_site(Path(assets["weather_sit"]["path"]), report, data["country_code"])
+    summary = None
+    if "monthly_ghi_calibration" in data:
+        summary = checked_calibration(report, data["monthly_ghi_calibration"])
+        report["monthly_ghi_calibration"] = summary
+    check_site(Path(assets["weather_sit"]["path"]), site_report(report, summary), data["country_code"])
     declarations = _check_generated_met_for_step(Path(assets["weather_met"]["path"]), number(report["metadata"]["#Time Zone"]), manifest_step)
     if not declarations["valid"]:
         raise ValueError("Prepared MET time basis: " + "; ".join(declarations["issues"]) + "; prepare new SIT/MET files from the original CSV with LegalTime")
@@ -851,6 +864,8 @@ def load_weather_manifest(workspace, name, year, sit_name, met_name):
         report["station_source"] = {"quality_counts": station["quality_counts"], "format": station["format"],
                                     "quality_file": assets["weather_station_quality"]}
     warnings = [*conversion["warnings"], *declarations["unchecked_checks"]]
+    if summary is not None:
+        warnings.extend(summary["warnings"])
     if data["status"] == "needs_review":
         warnings.append("Weather preparation remains needs_review; original review state is retained")
     return assets, report, warnings

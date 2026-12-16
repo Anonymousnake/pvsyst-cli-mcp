@@ -15,6 +15,8 @@ from pathlib import Path
 import re
 from typing import Any
 
+from ._ond_text import bindable as _ond_bindable, extract_ond as _extract_ond
+
 _MAX_DATASHEET_BYTES = 32 * 1024 * 1024  # 32 MiB hard cap
 _MAX_PDF_PAGES = 20
 
@@ -212,65 +214,6 @@ def _extract_pan(text: str) -> tuple[dict[str, _FieldHit], dict[str, Any]]:
     return fields, meta
 
 
-def _extract_ond(text: str) -> tuple[dict[str, _FieldHit], dict[str, Any]]:
-    fields: dict[str, _FieldHit] = {}
-    meta: dict[str, Any] = {}
-    specs: tuple[tuple[str, str, str, float, float, tuple[str, ...]], ...] = (
-        ("PNomConv", "kW", "kW", 1.0, 10000.0, (
-            r"(?:rated\s+(?:ac\s+)?output\s+power|nominal\s+ac\s+power|额定(?:交流)?输出功率|pnomconv)[^\d\n]{0,35}(\d+(?:[.,]\d+)?)\s*(kw)\b",
-        )),
-        ("PMaxOUT", "kW", "kW", 1.0, 12000.0, (
-            r"(?:max(?:imum)?\.?\s+ac\s+(?:output|apparent)\s+power|最大交流输出功率|pmaxout)[^\d\n]{0,35}(\d+(?:[.,]\d+)?)\s*(kw|kva)\b",
-        )),
-        ("VAbsMax", "V", "V", 400.0, 2000.0, (
-            r"(?:max(?:imum)?\.?\s+(?:dc\s+)?input\s+voltage|最大直流输入电压|vabsmax)[^\d\n]{0,35}(\d{3,4}(?:[.,]\d+)?)\s*(v)\b",
-        )),
-        ("VOutConv", "V", "V", 110.0, 1200.0, (
-            r"(?:rated\s+(?:ac\s+)?grid\s+voltage|nominal\s+ac\s+voltage|额定电网电压|voutconv)[^\d\n]{0,35}(\d{3,4})\s*(v)\b",
-        )),
-        ("EfficMax", "%", "%", 85.0, 99.9, (
-            r"(?:max(?:imum)?\.?\s+efficiency|最大效率|efficmax)[^\d\n]{0,30}(\d{2}(?:[.,]\d+)?)\s*(%)",
-        )),
-        ("EfficEuro", "%", "%", 85.0, 99.8, (
-            r"(?:euro(?:pean)?\.?\s+efficiency|欧洲效率|efficeuro)[^\d\n]{0,30}(\d{2}(?:[.,]\d+)?)\s*(%)",
-        )),
-        ("NbMPPT", "count", "MPPTs", 1.0, 32.0, (
-            r"(?:number\s+of\s+mppt(?:s|\s+trackers)?|mppt\s+数量|nbmppt)[^\d\n]{0,25}(\d{1,2})\b",
-        )),
-    )
-    for key, unit, def_u, lo, hi, pats in specs:
-        hit = _search_field(text, pats, unit=unit, default_unit_txt=def_u, min_v=lo, max_v=hi)
-        if hit is not None:
-            fields[key] = hit
-
-    # Distinguish total inverter IDCMax vs per-MPPT max input current (do NOT conflate 30 A/MPPT with 30 A inverter-wide!)
-    tot_idc = _search_field(
-        text,
-        (r"(?:max(?:imum)?\.?\s+total\s+(?:dc\s+)?input\s+current|最大总直流输入电流|idcmax)[^\d\n]{0,30}(\d+(?:[.,]\d+)?)\s*(a)\b",),
-        unit="A", default_unit_txt="A", min_v=10.0, max_v=20000.0,
-    )
-    if tot_idc is not None:
-        fields["IDCMax"] = tot_idc
-    else:
-        mppt_i = _search_field(
-            text,
-            (r"(?:max(?:imum)?\.?\s+input\s+current\s+per\s+mppt|每路\s*mppt\s*最大输入电流)[^\d\n]{0,30}(\d+(?:[.,]\d+)?)\s*(a)\b",),
-            unit="A", default_unit_txt="A", min_v=5.0, max_v=2000.0,
-        )
-        if mppt_i is not None:
-            meta["max_input_current_per_mppt_a"] = mppt_i[0]
-            if "NbMPPT" in fields:
-                meta["inferred_total_idc_max_a"] = round(mppt_i[0] * fields["NbMPPT"][0], 2)
-
-    m_mppt = re.search(r"(?:mppt\s+voltage\s+range|mppt\s*电压范围)[^\d\n]{0,25}(\d{2,4})\s*(?:[-~–]|to)\s*(\d{3,4})\s*(v)", text, re.I)
-    if m_mppt:
-        ex = m_mppt.group(0)
-        u_txt = m_mppt.group(3)
-        fields["VMppMin"] = (float(m_mppt.group(1)), "V", ex, m_mppt.group(1), u_txt)
-        fields["VMPPMax"] = (float(m_mppt.group(2)), "V", ex, m_mppt.group(2), u_txt)
-    return fields, meta
-
-
 def _extract_btr(text: str) -> tuple[dict[str, _FieldHit], dict[str, Any]]:
     fields: dict[str, _FieldHit] = {}
     meta: dict[str, Any] = {
@@ -383,12 +326,14 @@ def extract_datasheet_draft(
     if ctype == "PAN":
         extracted, extra_meta = _extract_pan(text)
     elif ctype == "OND":
-        extracted, extra_meta = _extract_ond(text)
+        extracted, extra_meta = _extract_ond(text, model)
     else:
         extracted, extra_meta = _extract_btr(text)
 
     detected_mfg = _detect_manufacturer(text, ctype)
     detected_model = _detect_model(text)
+    if ctype == "OND" and extra_meta["detected_models"]:
+        detected_model = extra_meta["selected_model"]
     det_mfg = manufacturer or detected_mfg or "Unknown"
     det_model = model or detected_model or "ExtractedModel"
     missing_req = [k for k in _REQUIRED_FIELDS[ctype] if k not in extracted]
@@ -398,11 +343,20 @@ def extract_datasheet_draft(
             f"Requested model '{model}' does not match detected datasheet model '{detected_model}'"
         )
 
+    if ctype == "OND" and extra_meta["detected_models"] and not detected_model:
+        physics_issues.append("Select an exact datasheet model: " + ", ".join(extra_meta["detected_models"]))
+
     src_id = "datasheet_extract"
     # Strict SourceTextRequest & SourceDeclarationRequest provenance contract
     src_text_bounded = text if len(text) <= 24000 else text[:24000]
     declarations: list[dict[str, Any]] = []
     for k, (v, u, ex, val_txt, u_txt) in extracted.items():
+        if ctype == "OND" and (ex not in src_text_bounded or not _ond_bindable(extracted[k])):
+            extra_meta.setdefault("metadata_only_fields", {})[k] = {
+                "value": v, "unit": u, "excerpt": ex, "source_value_text": val_txt,
+                "source_unit_text": u_txt, "reason": "Requires explicit canonical citation",
+            }
+            continue
         if ex not in src_text_bounded:
             continue
         # Only emit into strict declarations when the unit token actually appears after the value in the excerpt
@@ -428,6 +382,11 @@ def extract_datasheet_draft(
             "text": src_text_bounded,
         }
     }
+
+    if ctype == "OND":
+        unsupported = [k for k in _REQUIRED_FIELDS["OND"] if k in extra_meta.get("metadata_only_fields", {})]
+        if unsupported:
+            physics_issues.append("Provide canonical citations for: " + ", ".join(unsupported))
 
     if physics_issues:
         status = "needs_review"

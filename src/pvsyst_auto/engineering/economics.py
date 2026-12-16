@@ -12,6 +12,7 @@ from pvsyst_auto.engineering._economics_helpers import (
     validate_cit_config as _validate_cit, validate_financing_config as _validate_financing,
     validate_vat_config as _validate_vat,
 )
+from pvsyst_auto.engineering._economics_monthly import add_comparisons, csv_sources, monthly_metrics, prepare_calendar, scenario_opex
 from pvsyst_auto.engineering._bess_augmentation import build_bess_augmentation_plan, validate_bess_augmentation
 from pvsyst_auto.engineering._monte_carlo import MAX_AGGREGATE_MONTE_CARLO_TRIALS, compute_monte_carlo, validate_monte_carlo
 from pvsyst_auto.engineering._revenue_stacking import resolve_scenario_revenue_stacking, scale_stacking_revenues, settle_spot_multi_csv_year1, validate_revenue_stacking_config, validate_spot_price_config
@@ -668,10 +669,13 @@ def evaluate_economics(*, workspace: Path | None = None, scenarios: list[dict] |
     batch_summary_csv: str | None = None, ageing_batch_csv: str | None = None, financial: dict | None = None,
     tariff: dict | None = None, sensitivity: dict | None = None, monte_carlo: dict | None = None,
     p50_p90: dict | None = None, uncertainty: dict | None = None, rank_by: str = "npv",
-    include_cashflow_schedule: bool = True, meter_settlement: dict | None = None) -> dict:
+    include_cashflow_schedule: bool = True, meter_settlement: dict | None = None,
+    calendar: dict[str, Any] | None = None) -> dict:
     """Evaluate single or multi-scenario PV/PV+BESS financial KPIs, TOU/demand settlement, sensitivity, Monte-Carlo, and rankings."""
     if rank_by not in _VALID_RANK_KEYS: raise ValueError(f"rank_by must be one of: {', '.join(_VALID_RANK_KEYS)}")
     if type(include_cashflow_schedule) is not bool: raise ValueError("include_cashflow_schedule must be a strict boolean")
+    timeline = prepare_calendar(calendar, financial, tariff, scenarios, meter_settlement=meter_settlement,
+        batch_summary_csv=batch_summary_csv, sensitivity=sensitivity, monte_carlo=monte_carlo, p50_p90=p50_p90, uncertainty=uncertainty)
     fin_cfg, tar_cfg, sens_cfg, mc_cfg = _validate_financial(financial), _validate_tariff(tariff), _validate_sensitivity(sensitivity), validate_monte_carlo(monte_carlo)
     if meter_settlement is not None:
         from pvsyst_auto.engineering._meter_settlement import settle_meter
@@ -723,15 +727,7 @@ def evaluate_economics(*, workspace: Path | None = None, scenarios: list[dict] |
         pcs_kw = _finite(sc["pcs_kw"], f"scenarios[{index}].pcs_kw", minimum=0.0) if sc.get("pcs_kw") is not None else 0.0
         capex = (_finite(sc["capex_total"], f"scenarios[{index}].capex_total", minimum=0.0) if sc.get("capex_total") is not None else
             _resolve_system_capex(fin_cfg, dc_kw=dc_kw, battery_kwh=bat_kwh, context=f"scenarios[{index}] ({label})"))
-        if sc.get("annual_opex") is not None:
-            opex_fixed, opex_pct_capex = _finite(sc["annual_opex"], f"scenarios[{index}].annual_opex", minimum=0.0), 0.0
-            opex = opex_fixed
-        else:
-            opex_pct_capex, opex_fixed = fin_cfg["opex_pct_capex"], 0.0
-            if fin_cfg["opex_per_kw_year"] > 0:
-                if dc_kw is None: raise ValueError(f"scenarios[{index}] ({label}): installed_dc_kw is required when financial.opex_per_kw_year > 0")
-                opex_fixed = dc_kw * fin_cfg["opex_per_kw_year"]
-            opex = capex * (opex_pct_capex / 100.0) + opex_fixed
+        opex, opex_fixed, opex_pct_capex = scenario_opex(sc, index, label, fin_cfg, dc_kw, capex)
         sc_replacements = list(fin_cfg["replacement_events"])
         bat_rep_ev = _battery_replacement_event(fin_cfg, battery_kwh=bat_kwh,
             is_pv_only=(bat_kwh == 0.0) and (sc.get("battery_kwh") is not None or any_has_battery),
@@ -751,26 +747,12 @@ def evaluate_economics(*, workspace: Path | None = None, scenarios: list[dict] |
         yearly_kwh_map, sc_deg_factors = yearly_degradation_factors(sc_anchors, fin_cfg["project_life_years"]) if sc_anchors is not None else (None, None)
         settlement: dict | None = None
         y1_demand_savings = 0.0
-        has_single_csv = bool(sc.get("csv_name") or sc.get("csv_path"))
-        has_multi_csv = bool(sc.get("csv_names") or sc.get("csv_paths"))
-        if has_single_csv and has_multi_csv:
-            raise ValueError(f"scenarios[{index}] ({label}): specify either csv_name/csv_path or csv_names/csv_paths, not both")
-        if has_multi_csv or has_single_csv:
-            if has_multi_csv:
-                raw_list = sc.get("csv_paths") or sc["csv_names"]
-                if not isinstance(raw_list, list) or not 1 <= len(raw_list) <= 20:
-                    raise ValueError(f"scenarios[{index}].csv_names must contain 1..20 entries")
-                resolved_paths = [_resolve_result_csv(workspace, ref) for ref in raw_list]
-                raw_weights = sc.get("csv_weights")
-                if raw_weights is None: weights = [1.0] * len(resolved_paths)
-                else:
-                    if not isinstance(raw_weights, list) or len(raw_weights) != len(resolved_paths):
-                        raise ValueError(f"scenarios[{index}].csv_weights length must match csv_names ({len(resolved_paths)})")
-                    weights = [_finite(w, f"scenarios[{index}].csv_weights[{wi}]", minimum=1e-9) for wi, w in enumerate(raw_weights)]
+        resolved_paths, weights = csv_sources(sc, index, label, workspace, _resolve_result_csv)
+        if resolved_paths:
+            if sc.get("csv_names") or sc.get("csv_paths"):
                 settlement = _settle_multi_csv_year1(resolved_paths, weights, tar_cfg, workspace=workspace)
             else:
-                if sc.get("csv_weights") is not None: raise ValueError(f"scenarios[{index}] ({label}): csv_weights requires csv_names")
-                settlement = _settle_csv_year1(_resolve_result_csv(workspace, sc.get("csv_path") or sc["csv_name"]), tar_cfg, workspace=workspace)
+                settlement = _settle_csv_year1(resolved_paths[0], tar_cfg, workspace=workspace)
             y1_energy, y1_demand_savings, y1_benefit = settlement["year1_energy_kwh"], settlement["year1_demand_savings"], settlement["year1_gross_benefit"]
             sc_warnings = list(settlement["warnings"])
         elif sc.get("annual_yield_kwh") is not None or yearly_kwh_map is not None:
@@ -795,7 +777,12 @@ def evaluate_economics(*, workspace: Path | None = None, scenarios: list[dict] |
                 withhold_reason = f"partial_period ({settlement['coverage_hours']:g}h < {FULL_YEAR_MIN_HOURS:g}h)"
         bess_aug_plan: dict | None = None
         stack_plan: dict | None = None
-        if eval_scope == "annual_projection":
+        if eval_scope == "annual_projection" and timeline is not None:
+            metrics = monthly_metrics(timeline, sc, settlement, resolved_paths, y1_energy, fin_cfg, dc_kw,
+                capex, opex_fixed, opex_pct_capex, sc_replacements, sc_deg_factors, include_cashflow_schedule, sc_warnings)
+            y1_energy = metrics["year1_energy_kwh"]
+            sens_result = p50_res = mc_result = None
+        elif eval_scope == "annual_projection":
             if fin_cfg["bess_augmentation"] is not None and bat_kwh > 0.0:
                 bat_full_repls = [ev for ev in sc_replacements if (ev is bat_rep_ev or ev.get("replaces_battery") is True)]
                 aug_evs, bess_aug_plan = build_bess_augmentation_plan(aug_cfg=fin_cfg["bess_augmentation"], battery_kwh=bat_kwh,
@@ -848,6 +835,7 @@ def evaluate_economics(*, workspace: Path | None = None, scenarios: list[dict] |
                 **({"spot_price_summary": settlement["spot_price_summary"]} if settlement.get("spot_price_summary") else {}),
                 **({"merged_sources": settlement["merged_sources"]} if settlement.get("merged_sources") else {})}
         results.append(entry)
+    add_comparisons(resolved_scenarios, results)
     lower_is_better = rank_by in ("lcoe", "simple_payback_years", "discounted_payback_years")
     metric_key = {"irr": "irr_pct", "equity_irr": "equity_irr_pct"}.get(rank_by, rank_by)
     def _sort_key(item: dict) -> tuple[int, float]:

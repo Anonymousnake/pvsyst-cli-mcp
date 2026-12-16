@@ -1,6 +1,7 @@
 """Unified ground PV design resolver shared by pvsyst_suggest_sizing and pvsyst_simulate_design."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ from pvsyst_auto.modeling.contracts import (
     COMPILER_VERSION,
     DesignIntent,
     SOLVER_VERSION,
+    OrientationReconciliation,
     SolvedDesign,
     compute_design_digest,
     sha256_file_bytes,
@@ -33,6 +35,7 @@ from pvsyst_auto.modeling.electrical import (
     build_physical_inverters,
 )
 from pvsyst_auto.modeling.regular import VALID_SLOT_POLICIES, _pan_dim, _req_val, resolve_regular_fixed_design
+from pvsyst_auto.scene._pvc_capacity import pvc_capacity
 from pvsyst_auto.scene.cad_import import parse_pvc_141
 from pvsyst_auto.scene.pvc_clustering import build_pvc_explicit_subarray_blocks, cluster_fixed_pvc_orientations
 from pvsyst_auto.validation import finite_number
@@ -53,6 +56,22 @@ def verify_expected_design_digest(expected: str | None, actual: str) -> Modeling
             ),
         )
     return None
+
+
+@dataclass(frozen=True)
+class _PVCOrientation(OrientationReconciliation):
+    module_face_area_m2: float
+    slot_basis: str
+
+
+class _PVCSolvedDesign(SolvedDesign):
+    def summary_dict(self) -> dict[str, Any]:
+        return {
+            **super().summary_dict(),
+            "module_face_area_m2": round(sum(o.module_face_area_m2 for o in self.orientations), 6),
+            "slot_basis": ("area_cap_fallback" if any(o.slot_basis == "area_cap_fallback" for o in self.orientations)
+                           else "table_grid_counts"),
+        }
 
 
 def resolve_pvc_design(
@@ -78,6 +97,7 @@ def resolve_pvc_design(
     slot_policy: str = "auto",
     explicit_subarrays: list[dict[str, Any]] | None = None,
     project_settings: dict[str, Any] | None = None,
+    target_topology: dict[str, Any] | None = None,
 ) -> tuple[SolvedDesign | None, BackendPlan | None, list[ModelingDiagnostic]]:
     """Resolve a .pvc 3D scene and PAN/OND equipment into one verified SolvedDesign + BackendPlan."""
     from pvsyst_auto.components.store import electrical_inventory
@@ -226,60 +246,58 @@ def resolve_pvc_design(
                 return None, None, diags
         else:
             tagged_tables = [{**t, "orientation_id": 1} for t in parsed["tables"]]
-            area_tot = sum(
-                float(t.get("collector_area_m2") or (float(t.get("long_shed_m", 0)) * float(t.get("larg_shed_m", 0))))
-                for t in parsed["tables"]
-            )
-            mods_tot = sum(int(t.get("module_count") or 0) for t in parsed["tables"])
+            mods_tot = parsed["inferred_module_count"]
             clusters = [{
                 "orientation_id": 1,
                 "tilt_deg": float(parsed.get("dominant_tilt_deg") or 20.0),
                 "azimuth_deg": float(parsed.get("dominant_azimuth_deg") or 0.0),
                 "table_count": len(parsed["tables"]),
                 "module_count": mods_tot,
-                "collector_area_m2": round(area_tot, 4),
                 "label": "PVC_Orient_1",
             }]
         scope = "ground_sheds"
         field_type = "RegularSheds"
     else:
         tagged_tables = [{**t, "orientation_id": 1} for t in parsed["tables"]]
-        area_tot = sum(
-            float(t.get("collector_area_m2") or (float(t.get("long_shed_m", 0)) * float(t.get("larg_shed_m", 0))))
-            for t in parsed["tables"]
-        )
-        mods_tot = sum(int(t.get("module_count") or 0) for t in parsed["tables"])
+        mods_tot = parsed["inferred_module_count"]
         clusters = [{
             "orientation_id": 1,
             "tilt_deg": 0.0,
             "azimuth_deg": float(parsed.get("dominant_axis_azimuth_deg") or 0.0),
             "table_count": len(parsed["tables"]),
             "module_count": mods_tot,
-            "collector_area_m2": round(area_tot, 4),
             "label": "PVC_Tracker_1",
         }]
         scope = "ground_tracker"
         field_type = "TrackHorizNSAxis"
 
+    for table in tagged_tables:
+        table.update(pvc_capacity([table], (w_m, h_m)))
     cluster_meta: list[dict[str, Any]] = []
     total_max_mods = 0
     for cl in clusters:
-        cl_area = float(cl["collector_area_m2"])
-        max_m = int(math.floor((cl_area * 1.001 + 1e-9) / mod_area))
-        total_max_mods += max_m
-        cluster_meta.append({
-            "orientation_id": int(cl["orientation_id"]),
-            "label": str(cl.get("label") or f"PVC_Orient_{cl['orientation_id']}"),
-            "tilt_deg": round(float(cl["tilt_deg"]), 2),
-            "azimuth_deg": round(float(cl["azimuth_deg"]), 2),
-            "table_count": int(cl["table_count"]),
-            "collector_area_m2": round(cl_area, 2),
-            "available_slots": max_m,
-            "installed_modules": max_m,
-        })
+        members = [t for t in tagged_tables if t["orientation_id"] == cl["orientation_id"]]
+        cl.update(pvc_capacity(members, (w_m, h_m)))
+        if "slot_diagnostic" in cl:
+            diags.append(ModelingDiagnostic(CLI_UNVERIFIED_WARNING, "ground_layout.pvc_name",
+                                            cl["slot_diagnostic"], orientation_id=cl["orientation_id"]))
+        total_max_mods += cl["available_slots"]
+        cluster_meta.append({**cl, "installed_modules": cl["available_slots"]})
 
     if explicit_subarrays is not None:
         subarrays = [dict(s) for s in explicit_subarrays]
+    elif target_topology and len(clusters) > 1:
+        # Preserve uniform target-mode stringing; apportion it against physical cluster caps.
+        from pvsyst_auto.scene.pvc_clustering import apportion_pvc_orientations
+        n_inv = target_topology["inverter_count"]
+        try:
+            subarrays = apportion_pvc_orientations(
+                clusters, n_mod_serie=target_topology["series_modules"], n_string_ch=target_topology["string_count"],
+                n_inverter=n_inv, n_inv_mppt=mppt_per_inv * n_inv, independent_mppt=True, module_area_m2=mod_area,
+            )
+        except ValueError as exc:
+            diags.append(ModelingDiagnostic(PHYSICAL_INFEASIBLE, "ground_layout.pvc_name", str(exc)))
+            return None, None, diags
     else:
         scale_ratio = 1.0
         if eff_target_dc is not None and total_max_mods > 0:
@@ -405,9 +423,13 @@ def resolve_pvc_design(
     for w in verified_plan.get("warnings") or []:
         diags.append(ModelingDiagnostic(CLI_UNVERIFIED_WARNING, "electrical", str(w)))
 
-    orient_recons = build_orientation_reconciliation(
+    base_orientations = build_orientation_reconciliation(
         cluster_meta, subarrays, module_area_m2=mod_area, pnom_w=pnom_w, source="pvc"
     )
+    orient_recons = [
+        _PVCOrientation(**o.to_dict(), slot_basis=c["slot_basis"], module_face_area_m2=c["module_face_area_m2"])
+        for o, c in zip(base_orientations, clusters)
+    ]
     if slot_policy == "locked":
         for o in orient_recons:
             if o.wired_modules != o.available_slots:
@@ -494,7 +516,7 @@ def resolve_pvc_design(
         "obstacles": list(parsed.get("obstacles") or ()),
         **({"terrain_points": list(parsed["terrain_points"])} if len(parsed.get("terrain_points") or ()) >= 3 else {}),
     }
-    solved = SolvedDesign(
+    solved = _PVCSolvedDesign(
         design_digest=digest,
         intent=intent,
         field_type=field_type,
@@ -542,15 +564,16 @@ def resolve_ground_design(store, *, spec: dict[str, Any], pan_info: dict[str, An
     if layout.get("pvc_name") is not None and (
         force_pvc
         or spec.get("subarrays") is not None
-        or (
-            spec.get("sizing_mode") == "auto_from_components"
-            and (
-                spec.get("target_dc_kw") is None
-                or spec.get("expected_design_digest") is not None
-                or auto_opts.get("slot_policy") is not None
-            )
-        )
+        or spec.get("sizing_mode") == "auto_from_components"
     ):
+        topology = None
+        if (layout.get("pvc_orientation_tolerance_deg") is not None and spec.get("target_dc_kw") is not None
+                and not force_pvc and spec.get("subarrays") is None and spec.get("expected_design_digest") is None
+                and auto_opts.get("slot_policy") is None):
+            from pvsyst_auto.modeling._ground_design import resolve_generic_ground_design
+            generic, _, _, _ = resolve_generic_ground_design(store, spec=spec, pan_info=pan_info, ond_info=ond_info)
+            if generic:
+                topology = generic.capacity_plan
         w_lat = (spec.get("weather") or {}).get("latitude")
         site_lat = float(w_lat) if isinstance(w_lat, (int, float)) and not isinstance(w_lat, bool) and math.isfinite(float(w_lat)) else None
         solved, plan, diags = resolve_pvc_design(
@@ -577,7 +600,7 @@ def resolve_ground_design(store, *, spec: dict[str, Any], pan_info: dict[str, An
             pvc_coordinate_system=layout.get("pvc_coordinate_system"),
             site_latitude=site_lat,
             slot_policy=slot_policy,
-            explicit_subarrays=spec.get("subarrays"),
+            explicit_subarrays=spec.get("subarrays"), target_topology=topology,
             project_settings=settings,
         )
         return solved, plan, diags, None

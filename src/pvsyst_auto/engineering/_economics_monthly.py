@@ -1,0 +1,357 @@
+"""Month-end PV projections and explicit marginal comparisons. No API dependency."""
+from __future__ import annotations
+
+import math
+import re
+from pathlib import Path
+from typing import Any
+
+from pvsyst_auto.engineering._economics_helpers import (
+    format_multi_root_warning, resolve_irr, resolve_year_opex,
+)
+from pvsyst_auto.results import IRRAD_UNIT_KIND, RegularResultCsv
+from pvsyst_auto.validation import finite_number
+
+
+def _date(value: Any, field: str) -> int:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", value):
+        raise ValueError(f"{field} must be YYYY-MM")
+    return int(value[:4]) * 12 + int(value[5:]) - 1
+
+
+def _check_fields(obj: Any, fields: str, name: str) -> None:
+    if not isinstance(obj, dict):
+        raise ValueError(f"{name} must be an object")
+    unknown = set(obj).difference(fields.split())
+    if unknown:
+        raise ValueError(f"Unexpected {name} fields: {unknown}")
+
+
+def prepare_calendar(calendar: dict | None, financial: dict | None, tariff: dict | None,
+                     scenarios: list[dict] | None, **unsupported: Any) -> dict | None:
+    if calendar is None:
+        return None
+    _check_fields(calendar, "commissioning_month end_month discounting allow_annual_uniform_split "
+                  "revenue_deduction_pct phases", "calendar")
+    fin, tar = financial or {}, tariff or {}
+    if not isinstance(fin, dict) or not isinstance(tar, dict):
+        raise ValueError("financial and tariff must be objects")
+    for key in ("vat", "cit", "financing", "bess_augmentation", "revenue_stacking", "p50_p90", "uncertainty"):
+        unsupported[f"financial.{key}"] = fin.get(key)
+    for key in ("tou_schedule", "spot_price", "demand_charge"):
+        unsupported[f"tariff.{key}"] = tar.get(key)
+    for key, value in unsupported.items():
+        if value is not None:
+            raise ValueError(f"calendar does not support {key}")
+    if tar.get("mode") in ("tou", "spot"):
+        raise ValueError("calendar does not support tariff.mode tou/spot")
+    for sc in scenarios or ():
+        if not isinstance(sc, dict):
+            raise ValueError("calendar scenarios must be objects")
+        if sc.get("battery_kwh") is not None and finite_number(sc["battery_kwh"], "battery_kwh") > 0:
+            raise ValueError("calendar does not support positive battery_kwh")
+        if sc.get("p50_p90") is not None or sc.get("uncertainty") is not None:
+            raise ValueError("calendar does not support scenario p50_p90 or uncertainty")
+        if sc.get("reference_ghi_kwh_m2") is not None:
+            if finite_number(sc["reference_ghi_kwh_m2"], "reference_ghi_kwh_m2") <= 0:
+                raise ValueError("reference_ghi_kwh_m2 must be positive")
+    life = fin.get("project_life_years", 25)
+    if type(life) is not int or not 1 <= life <= 50:
+        raise ValueError("financial.project_life_years must be an integer in 1..50")
+    if calendar.get("discounting", "month_end") != "month_end":
+        raise ValueError("calendar.discounting must be month_end")
+    uniform = calendar.get("allow_annual_uniform_split", False)
+    if type(uniform) is not bool:
+        raise ValueError("calendar.allow_annual_uniform_split must be a strict boolean")
+    deduction = finite_number(calendar.get("revenue_deduction_pct", 0), "calendar.revenue_deduction_pct",
+                              minimum=0, maximum=50)
+    start = _date(calendar.get("commissioning_month"), "calendar.commissioning_month")
+    end = start + life * 12 - 1
+    if calendar.get("end_month") is not None:
+        end = _date(calendar["end_month"], "calendar.end_month")
+    if not 1 <= end - start + 1 <= life * 12 or end >= 120000:
+        raise ValueError("calendar.end_month outside project life or YYYY-MM range")
+    phases = calendar.get("phases")
+    if not isinstance(phases, list) or not 1 <= len(phases) <= 12:
+        raise ValueError("calendar.phases requires 1..12 entries")
+    cursor = start
+    plan = []
+    for i, phase in enumerate(phases):
+        name = f"calendar.phases[{i}]"
+        _check_fields(phase, "through mode label feed_in_tariff import_tariff "
+                      "self_consumption_ratio tariff_escalation_pct", name)
+        last = i == len(phases) - 1
+        through = phase.get("through")
+        stop = end if through is None and last else _date(through, f"{name}.through")
+        if stop < cursor or cursor > end or (last and stop < end) or (not last and stop >= end):
+            raise ValueError(f"{name}.through must give ordered phases covering the calendar horizon")
+        mode = phase.get("mode", "feed_in")
+        if mode not in ("feed_in", "self_consumption_flat"):
+            raise ValueError(f"unsupported {name}.mode")
+        ratio = phase.get("self_consumption_ratio")
+        if ratio is not None or mode == "self_consumption_flat":
+            ratio = finite_number(ratio, f"{name}.self_consumption_ratio", minimum=0, maximum=1)
+        share = ratio if mode == "self_consumption_flat" else 0.0
+        feed = finite_number(phase.get("feed_in_tariff", 0), f"{name}.feed_in_tariff", minimum=0)
+        buy = finite_number(phase.get("import_tariff", 0), f"{name}.import_tariff", minimum=0)
+        escalation = phase.get("tariff_escalation_pct")
+        if escalation is not None:
+            escalation = finite_number(escalation, f"{name}.tariff_escalation_pct")
+        label = phase.get("label")
+        if label is not None and not isinstance(label, str):
+            raise ValueError(f"{name}.label must be a string")
+        plan.append(dict(label=label or f"phase_{i + 1}", mode=mode, start=cursor, stop=min(stop, end),
+                         price=(share * buy + (1 - share) * feed) * (1 - deduction / 100),
+                         escalation=escalation))
+        cursor = stop + 1
+    return dict(start=start, end=end, plan=plan, uniform=uniform, deduction=deduction)
+
+
+def scenario_opex(sc: dict, index: int, label: str, fin_cfg: dict, dc_kw: float | None,
+                  capex: float) -> tuple[float, float, float]:
+    """Retain fixed and proportional components for re-pricing the project."""
+    if sc.get("annual_opex") is not None:
+        opex_fixed, opex_pct_capex = finite_number(sc["annual_opex"], f"scenarios[{index}].annual_opex", minimum=0.0), 0.0
+        opex = opex_fixed
+    else:
+        opex_pct_capex, opex_fixed = fin_cfg["opex_pct_capex"], 0.0
+        if fin_cfg["opex_per_kw_year"] > 0:
+            if dc_kw is None: raise ValueError(f"scenarios[{index}] ({label}): installed_dc_kw is required when financial.opex_per_kw_year > 0")
+            opex_fixed = dc_kw * fin_cfg["opex_per_kw_year"]
+        opex = capex * (opex_pct_capex / 100.0) + opex_fixed
+    return opex, opex_fixed, opex_pct_capex
+
+
+def csv_sources(sc: dict, index: int, label: str, workspace: Path | None, resolve: Any):
+    """Resolve once for both energy settlement and any reference irradiation."""
+    has_single_csv = bool(sc.get("csv_name") or sc.get("csv_path"))
+    has_multi_csv = bool(sc.get("csv_names") or sc.get("csv_paths"))
+    if has_single_csv and has_multi_csv:
+        raise ValueError(f"scenarios[{index}] ({label}): specify either csv_name/csv_path or csv_names/csv_paths, not both")
+    if has_multi_csv or has_single_csv:
+        if has_multi_csv:
+            raw_list = sc.get("csv_paths") or sc["csv_names"]
+            if not isinstance(raw_list, list) or not 1 <= len(raw_list) <= 20:
+                raise ValueError(f"scenarios[{index}].csv_names must contain 1..20 entries")
+            resolved_paths = [resolve(workspace, ref) for ref in raw_list]
+            raw_weights = sc.get("csv_weights")
+            if raw_weights is None: weights = [1.0] * len(resolved_paths)
+            else:
+                if not isinstance(raw_weights, list) or len(raw_weights) != len(resolved_paths):
+                    raise ValueError(f"scenarios[{index}].csv_weights length must match csv_names ({len(resolved_paths)})")
+                weights = [finite_number(w, f"scenarios[{index}].csv_weights[{wi}]", minimum=1e-9) for wi, w in enumerate(raw_weights)]
+            return resolved_paths, weights
+        if sc.get("csv_weights") is not None:
+            raise ValueError(f"scenarios[{index}] ({label}): csv_weights requires csv_names")
+        return [resolve(workspace, sc.get("csv_path") or sc["csv_name"])], [1.0]
+    return [], []
+
+
+def add_comparisons(scenarios: list[dict], results: list[dict]) -> None:
+    labels = [row["label"] for row in results]
+    for spec, row in zip(scenarios, results):
+        target = spec.get("compare_to")
+        if target is None:
+            continue
+        if not isinstance(target, str) or not target.strip() or target.strip() == row["label"]:
+            raise ValueError("compare_to must name a different scenario")
+        target = target.strip()
+        if labels.count(target) != 1:
+            raise ValueError(f"compare_to must match exactly one scenario: {target!r}")
+        baseline = results[labels.index(target)]
+        comparison: dict[str, Any] = {"baseline_label": target}
+        for key in ("capex_total", "year1_energy_kwh", "lifetime_energy_kwh", "npv", "year1_net_benefit"):
+            values = [r.get(key, r["financials"].get(key)) for r in (row, baseline)]
+            a, b = values
+            name = "capex" if key == "capex_total" else key
+            comparison[f"delta_{name}"] = a - b if a is not None and b is not None else None
+        cost, npv = comparison["delta_capex"], comparison["delta_npv"]
+        comparison["incremental_npv_per_capex"] = (
+            npv / cost if cost is not None and cost > 0 and npv is not None else None
+        )
+        row["comparison"] = comparison
+
+
+def _payback(flows: list[float]) -> float | None:
+    balance = flows[0]
+    if balance >= 0:
+        return 0.0
+    for month, value in enumerate(flows[1:], 1):
+        if balance + value >= 0:
+            return (month - 1 - balance / value) / 12
+        balance += value
+    return None
+
+
+def _positive_root(intercept: float, slope: float) -> float | None:
+    if not slope or not math.isfinite(slope):
+        return None
+    root = -intercept / slope
+    return root if root > 0 and math.isfinite(root) else None
+
+
+def _month(start: int) -> str:
+    year, index = divmod(start, 12)
+    return f"{year:04d}-{index + 1:02d}"
+
+
+def _irradiation(path: Path) -> tuple[str, float] | None:
+    """Use only a complete, nonnegative irradiation series in known units."""
+    reader = RegularResultCsv(path)
+    totals = {k: 0.0 for k in ("GlobInc", "GlobHor") if reader.units.get(k) in IRRAD_UNIT_KIND}
+    if not totals:
+        return None
+    for _, row, dt in reader.iter_rows():
+        for key in list(totals):
+            value = row[reader.idx[key]] if key in reader.idx else None
+            if (not isinstance(value, (float, int)) or not math.isfinite(value) or value < 0
+                    or reader.headers.count(key) != 1):
+                del totals[key]
+                continue
+            factor, power = IRRAD_UNIT_KIND[reader.units[key]]
+            totals[key] += value * factor * (dt if power else 1)
+        if not totals:
+            return None
+    return next(((k, v) for k, v in totals.items() if math.isfinite(v) and v > 0), None)
+
+
+def _reference(sc: dict, paths: list[Path]) -> float | None:
+    if sc.get("reference_ghi_kwh_m2") is not None:
+        return sc["reference_ghi_kwh_m2"]
+    # Irradiation is intensive. A portfolio has no unique reference unless
+    # every component has the same series total and measurement plane.
+    references = {_irradiation(path) for path in paths}
+    if len(references) == 1 and None not in references:
+        return references.pop()[1]
+    return None
+
+
+def _profile(timeline: dict, settlement: dict | None, y1_energy: float,
+             warnings: list[str]) -> list[float]:
+    if settlement is None:
+        if not timeline["uniform"]:
+            raise ValueError("calendar requires a full-year CSV or allow_annual_uniform_split=True")
+        warnings.append("Uniform monthly split assumed (annual_yield_kwh / 12); no seasonal profile available.")
+        return [y1_energy / 12] * 12
+    months = {r["month"]: r["pv_energy_kwh"] for r in settlement["monthly_summary"]}
+    if set(months) != set(range(1, 13)) or len(settlement["monthly_summary"]) != 12:
+        raise ValueError("calendar requires exactly twelve settlement months")
+    return [months[i] for i in range(1, 13)]
+
+
+def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: list[Path],
+                    y1_energy: float, financial: dict, dc_kw: float | None, capex: float,
+                    opex_fixed: float, opex_pct: float, replacements: list[dict],
+                    factors: dict[int, float] | None, include: bool, warnings: list[str]) -> dict:
+    profile = _profile(timeline, settlement, y1_energy, warnings)
+    start, end = timeline["start"], timeline["end"]
+    count = end - start + 1
+    rate = financial["discount_rate_pct"] / 100
+    upfront = financial["upfront_opex"]
+    salvage_rate = financial["salvage_value_pct"] / 100
+    deg1 = financial["first_year_degradation_pct"] / 100
+    deg_ann = financial["annual_degradation_pct"] / 100
+    events: dict[int, float] = {}
+    for event in replacements:
+        m = 12 * event["year"]
+        events[m] = events.get(m, 0.0) + event["cost"]
+
+    def monthly_cost(year: int, investment: float) -> float:
+        return resolve_year_opex(
+            year, base_annual_opex=opex_fixed + investment * (opex_pct / 100),
+            opex_esc=financial["opex_escalation_pct"] / 100, opex_tiers=financial["opex_tiers"],
+            capex_total=investment, dc_kw=dc_kw,
+        ) / 12
+
+    # The permitted model is affine in CAPEX and in the profile scale.
+    # Resolve the same tier overrides at zero and a nonzero investment to
+    # isolate the variable OPEX, including when the supplied CAPEX is zero.
+    probe = max(1e6, capex)
+    fixed_pv, slope_pv = upfront, 1.0
+    cost_pv = capex + upfront
+    gross_pv = energy_pv = 0.0
+    flows, discounted = [-cost_pv], [-cost_pv]
+    cum = disc_cum = -cost_pv
+    rows: list[dict] = []
+    annual: list[dict] = []
+    breakdown: list[dict] = []
+    for phase in timeline["plan"]:
+        escalation = phase["escalation"]
+        if escalation is None:
+            escalation = financial["tariff_escalation_pct"]
+        subtotal = dict(label=phase["label"], mode=phase["mode"],
+                        start_month=_month(phase["start"]), end_month=_month(phase["stop"]),
+                        months=phase["stop"] - phase["start"] + 1, energy_kwh=0.0, gross_benefit=0.0)
+        breakdown.append(subtotal)
+        for date in range(phase["start"], phase["stop"] + 1):
+            m = date - start + 1
+            year = (m - 1) // 12 + 1
+            if (m - 1) % 12 == 0:
+                deg = factors[year] if factors is not None else (1 - deg1) * (1 - deg_ann) ** (year - 1)
+                opex = monthly_cost(year, capex)
+                fixed = monthly_cost(year, 0)
+                slope = (monthly_cost(year, probe) - fixed) / probe
+                annual.append(dict(year=year, degradation_factor=deg))
+            energy = profile[date % 12] * deg
+            gross = energy * phase["price"] * (1 + escalation / 100) ** (year - 1)
+            replace = events.get(m, 0.0)
+            residual = salvage_rate if m == count else 0.0
+            salvage = capex * residual
+            net = gross - opex - replace + salvage
+            discount = (1 + rate) ** (-m / 12)
+            disc = net * discount
+            flows.append(net)
+            discounted.append(disc)
+            cum += net
+            disc_cum += disc
+            energy_pv += energy * discount
+            gross_pv += gross * discount
+            cost_pv += (opex + replace - salvage) * discount
+            fixed_pv += (fixed + replace) * discount
+            slope_pv += (slope - residual) * discount
+            subtotal["energy_kwh"] += energy
+            subtotal["gross_benefit"] += gross
+            amounts = dict(energy_kwh=energy, gross_benefit=gross, opex=opex, net_cashflow=net,
+                           discounted_cashflow=disc)
+            balances = dict(cumulative_cashflow=cum, cumulative_discounted_cashflow=disc_cum)
+            if include:
+                rows.append(dict(month_index=m, calendar_month=_month(date), phase=phase["label"],
+                                 **amounts, **balances))
+            year_row = annual[-1]
+            for k, amount in dict(**amounts, replacement_cost=replace, salvage_value=salvage).items():
+                year_row[k] = year_row.get(k, 0.0) + amount
+            year_row.update(balances)
+
+    capex_root = _positive_root(gross_pv - fixed_pv, -slope_pv)
+    base_yield = math.fsum(profile)
+    yield_root = _positive_root(-cost_pv, gross_pv / base_yield) if base_yield > 0 else None
+    reference = _reference(sc, paths) if dc_kw and yield_root else None
+    pr = 100 * yield_root / (dc_kw * reference) if reference and dc_kw and yield_root else None
+    irr, roots, multiple = resolve_irr(flows)
+    first = annual[0]
+    summary = dict(commissioning_month=_month(start), end_month=_month(end),
+                   total_months=count, discounting="month_end", phase_breakdown=breakdown,
+                   revenue_deduction_pct=timeline["deduction"])
+    metrics = dict(
+        currency=financial["currency"], capex_total=capex, base_annual_opex=opex_fixed + capex * (opex_pct / 100),
+        year1_energy_kwh=first["energy_kwh"], year1_gross_benefit=first["gross_benefit"],
+        year1_opex=first["opex"], year1_net_benefit=first["gross_benefit"] - first["opex"],
+        year1_energy_benefit=first["gross_benefit"], year1_demand_savings=0.0,
+        lifetime_energy_kwh=math.fsum(r["energy_kwh"] for r in annual),
+        lifetime_gross_benefit=math.fsum(r["gross_benefit"] for r in annual),
+        lifetime_opex=math.fsum(r["opex"] for r in annual),
+        npv=math.fsum(discounted), irr_pct=((1 + irr) ** 12 - 1) * 100 if irr is not None else None,
+        simple_payback_years=_payback(flows), discounted_payback_years=_payback(discounted),
+        lcoe=cost_pv / energy_pv if energy_pv > 0 else None,
+        calendar_summary=summary, break_even_capex=capex_root, break_even_yield_kwh=yield_root,
+        break_even_pr_pct=pr if pr is not None and math.isfinite(pr) else None,
+    )
+    if upfront:
+        metrics["upfront_opex"] = upfront
+    if multiple:
+        annual_roots = [(1 + r) ** 12 - 1 for r in roots]
+        metrics.update(irr_multiple_roots=True, irr_roots_pct=[r * 100 for r in annual_roots])
+        warnings.append(format_multi_root_warning("project IRR", annual_roots, financial["discount_rate_pct"]))
+    if include:
+        metrics.update(cashflow_schedule=annual, monthly_cashflow_schedule=rows)
+    return metrics

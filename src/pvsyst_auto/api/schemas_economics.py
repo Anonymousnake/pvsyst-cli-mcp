@@ -1,8 +1,17 @@
 """Strict wire request models for economics, reports, BESS sizing, and feasibility studies."""
 from __future__ import annotations
 
+import re
 from typing import Annotated, Any, Literal
 from pydantic import Field, StrictBool, StrictInt, StrictStr, model_validator
+
+_YYYY_MM_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+
+
+def _parse_yyyy_mm(val: str, field_name: str) -> tuple[int, int]:
+    if not _YYYY_MM_RE.match(val):
+        raise ValueError(f"{field_name} must use YYYY-MM format (e.g. '2027-07'), got {val!r}")
+    return int(val[:4]), int(val[5:7])
 
 from pvsyst_auto.api.schemas_scene import (
     ConstantNativeLoad,
@@ -225,6 +234,65 @@ class EconomicsFinancialConfig(_StrictModel):
             from pvsyst_auto.engineering.revenue import validate_revenue_stacking_config
             validate_revenue_stacking_config(self.revenue_stacking, self.project_life_years)
         return self
+class EconomicsTariffPhase(_StrictModel):
+    """One calendar-bounded tariff phase for monthly cashflow evaluation."""
+    through: StrictStr | None = None
+    mode: Literal["feed_in", "self_consumption_flat"] = "feed_in"
+    feed_in_tariff: Annotated[StrictNum, Field(ge=0.0)] = 0.0
+    import_tariff: Annotated[StrictNum, Field(ge=0.0)] = 0.0
+    self_consumption_ratio: Annotated[StrictNum, Field(ge=0.0, le=1.0)] | None = None
+    tariff_escalation_pct: StrictNum | None = None
+    label: StrictStr | None = None
+
+    @model_validator(mode="after")
+    def _validate_phase(self):
+        if self.through is not None:
+            _parse_yyyy_mm(self.through, "calendar.phases[].through")
+        if self.mode == "self_consumption_flat" and self.self_consumption_ratio is None:
+            raise ValueError(
+                "calendar.phases[].self_consumption_ratio is required when mode='self_consumption_flat'"
+            )
+        return self
+
+
+class EconomicsCalendarConfig(_StrictModel):
+    """Explicit monthly calendar timeline with optional phased tariffs and month-end discounting."""
+    commissioning_month: StrictStr
+    phases: Annotated[list[EconomicsTariffPhase], Field(min_length=1, max_length=12)]
+    end_month: StrictStr | None = None
+    discounting: Literal["month_end"] = "month_end"
+    allow_annual_uniform_split: StrictBool = False
+    revenue_deduction_pct: Annotated[StrictNum, Field(ge=0.0, le=50.0)] = 0.0
+
+    @model_validator(mode="after")
+    def _validate_calendar(self):
+        start_ym = _parse_yyyy_mm(self.commissioning_month, "calendar.commissioning_month")
+        if self.end_month is not None:
+            end_ym = _parse_yyyy_mm(self.end_month, "calendar.end_month")
+            if end_ym < start_ym:
+                raise ValueError("calendar.end_month must be on or after calendar.commissioning_month")
+        prev_ym: tuple[int, int] | None = None
+        for idx, phase in enumerate(self.phases):
+            is_last = idx == len(self.phases) - 1
+            if phase.through is None:
+                if not is_last:
+                    raise ValueError(
+                        f"calendar.phases[{idx}].through is required for all phases except the final phase"
+                    )
+            else:
+                cur_ym = _parse_yyyy_mm(phase.through, f"calendar.phases[{idx}].through")
+                if cur_ym < start_ym:
+                    raise ValueError(
+                        f"calendar.phases[{idx}].through ({phase.through}) precedes commissioning_month ({self.commissioning_month})"
+                    )
+                if prev_ym is not None and cur_ym <= prev_ym:
+                    raise ValueError(
+                        f"calendar.phases[{idx}].through ({phase.through}) must be strictly later than previous phase"
+                    )
+                prev_ym = cur_ym
+        return self
+
+
 class EconomicsScenarioInput(_StrictModel):
     label: StrictStr
     csv_name: StrictStr | None = None
@@ -241,6 +309,8 @@ class EconomicsScenarioInput(_StrictModel):
     replacement_events: list[EconomicsReplacementEvent] | None = None
     p50_p90: P50P90Spec | None = None
     uncertainty: P50P90Spec | None = None
+    compare_to: StrictStr | None = None
+    reference_ghi_kwh_m2: Annotated[StrictNum, Field(gt=0.0)] | None = None
 
     @model_validator(mode="after")
     def _validate_scenario_p50(self):

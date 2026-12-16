@@ -11,7 +11,7 @@ from pvsyst_auto.api.context import (
     resolve_lazy_attr,
 )
 from pvsyst_auto.api.schemas import StrictNum
-from pvsyst_auto.contracts.weather import WeatherSourceFormat
+from pvsyst_auto.contracts.weather import MonthlyGhiTarget, WeatherSourceFormat
 
 _LAZY_EXPORTS = {
     "download_weather": "pvsyst_auto.weather.acquisition",
@@ -37,12 +37,13 @@ def pvsyst_prepare_weather(
     step_minutes: StrictInt | None = None,
     dry_run: StrictBool = True,
     source_format: WeatherSourceFormat | None = None,
+    monthly_ghi_target: MonthlyGhiTarget | None = None,
 ) -> dict:
     """Use when you already have a local hourly or sub-hourly CSV in workspace/Meteo to convert into SIT/MET (use pvsyst_acquire_weather for remote Open-Meteo/PVGIS/NASA downloads).
     Convert a validated full-year hourly or sub-hourly (5/10/15/30/60 min) weather CSV into
     new SIT and MET files and write a provenance manifest under workspace/Results.
     For station CSVs, supply source_format with the station dictionary, units, fixed offsets and interval label.
-    Optional quality masks are preserved for audit; supplied values still require valid full-year coverage.
+    Optional monthly_ghi_target scales hourly GHI and DHI proportionally per calendar month to match 12 measured target kWh/m2 totals while keeping source files immutable.
     An optional feb29_csv_name supplies only missing local leap-day rows in the same station format."""
     return resolve_lazy_attr(globals(), "prepare_weather", "pvsyst_auto.weather.preparation")(
         cli(),
@@ -55,6 +56,7 @@ def pvsyst_prepare_weather(
         step_minutes=step_minutes,
         dry_run=dry_run,
         **({"source_format": source_format} if source_format is not None else {}),
+        **({"monthly_ghi_target": monthly_ghi_target} if monthly_ghi_target is not None else {}),
     )
 
 

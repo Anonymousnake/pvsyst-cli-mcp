@@ -2,6 +2,13 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.75.0 — Physical PVC slot capacity, monthly phased economics, monthly GHI calibration and OND table extraction
+
+- Unify `.pvc` slot capacity accounting across parsing, clustering, sizing and simulation (`scene/_pvc_capacity.py`): use verified per-table integer module grids bounded by collector area rather than converting gap-inclusive outer table area back into slots, while reporting `module_face_area_m2` and `slot_basis`.
+- Add optional monthly calendar projection (`calendar`: `commissioning_month`, ordered `phases` with inclusive `through`, optional `end_month`, month-end discounting `(1+r)^(-m/12)`, and explicit rejection of unsupported combinations), same-model break-even thresholds (`break_even_capex`, `break_even_yield_kwh`, `break_even_pr_pct`), and explicit `compare_to` marginal deltas in `pvsyst_evaluate_economics`.
+- Add optional `monthly_ghi_target` proportional GHI/DHI calibration in `pvsyst_prepare_weather` (`weather/_monthly_bias.py`), preserving immutable source files while keeping normalized hourly CSVs, monthly tables, `.SIT`/`.MET`, manifests and readback verification consistent.
+- Upgrade OND datasheet text extraction (`components/_ond_text.py`) with model-first multi-column table selection, common manufacturer label/unit/range variants, and strict fail-closed ambiguity handling without forging bindable citations.
+
 ## v0.74.0 — Workspace-bound MCP servers and lazy engineering operations
 
 - Build all tool groups through one factory and use public SDK methods for registration and schema presentation. Retain the default, core and full tool surfaces.

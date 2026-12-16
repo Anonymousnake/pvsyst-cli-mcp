@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from pvsyst_auto.project.paths import safe_filename
+from pvsyst_auto.scene._pvc_capacity import _infer_grid_counts, pvc_capacity
 from pvsyst_auto.scene.author import MAX_OBSTACLES
 from pvsyst_auto.scene.dxf_import import (
     downsample_xyz_points,
@@ -84,36 +85,6 @@ def _mat_rotate(ax: float, ay: float, az: float, angle_deg: float) -> list[list[
 def _mat_apply(m: list[list[float]], pt: tuple[float, float, float]) -> tuple[float, float, float]:
     return tuple(m[r][0] * pt[0] + m[r][1] * pt[1] + m[r][2] * pt[2] + m[r][3] for r in range(3))
 
-
-def _infer_grid_counts(
-    span_u: float, span_v: float, mw: float, ml: float, sx: float, sy: float, *, tracker: bool,
-    allowed_orients: tuple[str, ...] = ("moLandscape", "moPortrait"),
-    decl_rows: float | None = None, decl_cols: float | None = None,
-) -> tuple[str, int, int]:
-    """Choose portrait/landscape yielding best integer fit along shed/tracker axes."""
-    best: tuple[float, int, str, int, int] | None = None
-    for orient_key in allowed_orients:
-        if tracker:
-            chord_m, along_m = (mw, ml) if orient_key == "moLandscape" else (ml, mw)
-            rows_span, cols_span = span_u, span_v
-        else:
-            cell_w, cell_h = (ml, mw) if orient_key == "moLandscape" else (mw, ml)
-            chord_m, along_m = cell_h, cell_w
-            cols_span, rows_span = span_u, span_v
-        raw_r = (rows_span + sy) / (chord_m + sy) if chord_m + sy > 0 else 1.0
-        raw_c = (cols_span + sx) / (along_m + sx) if along_m + sx > 0 else 1.0
-        n_r = max(1, round(decl_rows)) if (decl_rows is not None and decl_rows >= 1) else (
-            max(1, round(raw_r)) if abs(raw_r - round(raw_r)) <= 0.12 else max(1, int(math.floor(raw_r + 1e-6)))
-        )
-        n_c = max(1, round(decl_cols)) if (decl_cols is not None and decl_cols >= 1) else (
-            max(1, round(raw_c)) if abs(raw_c - round(raw_c)) <= 0.12 else max(1, int(math.floor(raw_c + 1e-6)))
-        )
-        score = abs(raw_r - n_r) + (0.25 * abs(raw_c - n_c) if tracker else abs(raw_c - n_c))
-        cand = (score, 0 if orient_key == "moLandscape" else 1, orient_key, n_r, n_c)
-        if best is None or cand < best:
-            best = cand
-    assert best is not None
-    return best[2], best[3], best[4]
 
 
 def _parse_pvc_geometries(root: ET.Element, unit_meter: float) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
@@ -525,6 +496,11 @@ def parse_pvc_141(
                 fixed_tables.append(_fixed_table_from_pvc(base_name, [], [], geom["params"], mat, is_south=is_south, precomputed_top=top_qn))
             else:
                 tracker_tables.append(_tracker_table_from_pvc(base_name, [], [], geom["params"], mat, is_south=is_south, precomputed_top=top_qn))
+            table = (fixed_tables if fkind == "fixed" else tracker_tables)[-1]
+            if not all(geom["params"].get(key) for key in ("module_width", "module_height")):
+                table["module_dimensions_defaulted"] = True
+            table.update(pvc_capacity([table]))
+
 
     scene_kind = "mixed" if (fixed_tables and tracker_tables) else ("fixed" if fixed_tables else ("tracker" if tracker_tables else None))
     if scene_kind is None:
@@ -538,7 +514,7 @@ def parse_pvc_141(
         "hemisphere": "south" if is_south else "north",
         "table_count": len(tables), "fixed_count": len(fixed_tables), "tracker_count": len(tracker_tables),
         "inferred_module_count": sum(t["module_count"] for t in tables),
-        "collector_area_m2": round(sum(t["long_shed_m"] * t["larg_shed_m"] for t in tables), 2),
+        **pvc_capacity(tables),
         "obstacle_count": len(obstacles), "terrain_point_count": len(terrain_pts),
         "bounds_m": {"min_x": round(min(xs), 3), "max_x": round(max(xs), 3), "min_y": round(min(ys), 3), "max_y": round(max(ys), 3), "min_z": round(min(zs), 3), "max_z": round(max(zs), 3)},
         "module_spec": {k: rep[k] for k in ("module_width_m", "module_length_m", "module_orient", "spacing_x_m", "spacing_y_m", "module_rows", "module_columns")},
@@ -697,6 +673,7 @@ def resolve_cad_synthesis_inputs(
     series_modules_by_orientation: dict[int, int] | None = None, is_half_cut: bool = False,
     version: str = "", pvc_subset: str | None = None, pvc_orientation_tolerance_deg: float | None = None,
     pvc_coordinate_system: str | None = None, site_latitude: float | None = None,
+    pan_dimensions_m: tuple[float, float] | None = None,
 ) -> dict[str, Any]:
     """Resolve .pvc 1.4.1 or ASCII .dxf inputs for synthesize_utility_project."""
     ws = getattr(getattr(store, "components", None), "workspace", None)
@@ -741,6 +718,14 @@ def resolve_cad_synthesis_inputs(
                     tbl["series_modules"] = sm
         parsed = {**parsed, "tables": tagged_tables}
 
+    if pan_dimensions_m:
+        parsed.update(pvc_capacity(parsed["tables"], pan_dimensions_m))
+        for cluster in pvc_clusters or ():
+            members = [t for t in parsed["tables"] if t["orientation_id"] == cluster["orientation_id"]]
+            cluster.update(pvc_capacity(members, pan_dimensions_m))
+        if parsed.get("slot_diagnostic"):
+            parsed["warnings"].append(parsed["slot_diagnostic"])
+
     eff_tilt, eff_azim, eff_axis = tilt_deg, azimuth_deg, axis_azimuth_deg
     if parsed["scene_kind"] == "fixed":
         if pvc_clusters is not None and len(pvc_clusters) > 1:
@@ -784,7 +769,7 @@ def resolve_cad_synthesis_inputs(
     eff_pitch = raw_pitch if (raw_pitch is not None and raw_pitch > coll_w) else max(pitch_m, coll_w + 0.5)
     cad_summary = {k: parsed[k] for k in ("format", "file_name", "scene_kind", "unit_name", "unit_meter", "coordinate_system",
                                           "xy_rotated_180_to_pvsyst", "hemisphere", "table_count", "inferred_module_count",
-                                          "collector_area_m2", "bounds_m", "pitch_estimate_m", "module_spec")} | {
+                                          "collector_area_m2", "module_face_area_m2", "slot_basis", "available_slots", "bounds_m", "pitch_estimate_m", "module_spec")} | {
         "obstacle_count": len(parsed["obstacles"]), "terrain_point_count": len(parsed["terrain_points"]),
         "dominant_tilt_deg": eff_tilt if parsed["scene_kind"] == "fixed" else 0.0,
         "dominant_azimuth_deg": eff_azim if parsed["scene_kind"] == "fixed" else eff_axis, "warnings": list(parsed.get("warnings") or ())}
@@ -815,7 +800,7 @@ def read_cad_scene_preview(components: Any, scene_name: str) -> dict[str, Any]:
             result.update({
                 "status": "ready", "format": "pvc_1.4.1", "scene_name": scene_name,
                 "geometry": {k: parsed[k] for k in ("scene_kind", "table_count", "fixed_count", "tracker_count",
-                                                    "inferred_module_count", "collector_area_m2",
+                                                    "inferred_module_count", "collector_area_m2", "module_face_area_m2", "slot_basis", "available_slots",
                                                     "obstacle_count", "terrain_point_count", "bounds_m", "unit_name", "unit_meter",
                                                     "module_spec", "pitch_estimate_m")}
                 | ({k: parsed[k] for k in ("dominant_tilt_deg", "dominant_azimuth_deg") if k in parsed})
@@ -864,6 +849,8 @@ def check_pvc_electrical_area(
     mod_area = float(utility_summary["module_width_m"]) * float(utility_summary["module_length_m"])
     elec_area = round(elec_mods * mod_area, 2)
     cad_area = float(cad_meta["collector_area_m2"])
+    if cad_meta.get("slot_basis") == "table_grid_counts" and elec_mods > cad_meta["available_slots"]:
+        raise ValueError(f"Electrical modules ({elec_mods}) exceed .pvc collector area or grid slots ({cad_meta['available_slots']})")
     if elec_area > cad_area * 1.001:
         raise ValueError(
             f"Electrical module area ({elec_area:.2f} m2 for {elec_mods} modules) exceeds imported .pvc 3D collector area ({cad_area:.2f} m2)"

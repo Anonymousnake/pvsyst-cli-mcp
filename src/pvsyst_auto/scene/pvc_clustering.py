@@ -7,6 +7,7 @@ from typing import Any
 
 from pvsyst_auto.validation import clean_line_text as _clean_text, format_angle as _fmt_angle
 from pvsyst_auto._accel import require_rust_core
+from pvsyst_auto.scene._pvc_capacity import cluster_slots, pvc_capacity
 from pvsyst_auto.validation import finite_number as _finite
 
 MAX_PVC_ORIENTATIONS = 8
@@ -104,7 +105,7 @@ def filter_pvc_subset(parsed: dict[str, Any], pvc_subset: str | None) -> dict[st
         "fixed_count": len(selected) if pvc_subset == "fixed" else 0,
         "tracker_count": len(selected) if pvc_subset == "tracker" else 0,
         "inferred_module_count": sum(int(t["module_count"]) for t in selected),
-        "collector_area_m2": round(sum(float(t["long_shed_m"]) * float(t["larg_shed_m"]) for t in selected), 2),
+        **pvc_capacity(selected),
         "obstacle_count": len(obstacles),
         "terrain_point_count": parsed.get("terrain_point_count", len(terrain_pts)),
         "bounds_m": {
@@ -220,7 +221,7 @@ def cluster_fixed_pvc_orientations(
             "base_slope_deg": slope_r,
             "table_count": len(cl_tables),
             "module_count": cl["mods"],
-            "collector_area_m2": round(cl["area"], 2),
+            **pvc_capacity(cl_tables),
             "max_angular_spread_deg": round(max_spread, 3),
             "share_pct": round((cl["mods"] / total_mods) * 100.0, 2) if total_mods > 0 else 0.0,
             "pitch_estimate_m": estimate_pvc_pitch(cl_tables, tracker=False, az_deg=(-az_r if is_south else az_r)),
@@ -270,10 +271,7 @@ def format_pvc_cluster_details(
     for cl in clusters:
         oid = int(cl["orientation_id"])
         area = float(cl.get("collector_area_m2") or 0.0)
-        if module_area_m2 is not None and module_area_m2 > 0.0 and area > 0.0:
-            max_mods = int(math.floor((area * 1.001 + 1e-9) / float(module_area_m2)))
-        else:
-            max_mods = int(cl.get("module_count") or 0)
+        max_mods = cluster_slots(cl, module_area_m2)
         tilt_s = f"{float(cl['tilt_deg']):g}°" if cl.get("tilt_deg") is not None else "?"
         az_s = f"{float(cl['azimuth_deg']):g}°" if cl.get("azimuth_deg") is not None else "?"
         parts.append(
@@ -286,7 +284,7 @@ def format_pvc_cluster_details(
 def _within_cluster_area_limit(cl: dict[str, Any], modules: int, module_area_m2: float | None) -> bool:
     if module_area_m2 is None or float(cl.get("collector_area_m2") or 0.0) <= 0.0:
         return True
-    return modules * module_area_m2 <= float(cl["collector_area_m2"]) * 1.001 + 1e-9
+    return modules <= cluster_slots(cl, module_area_m2)
 
 
 def apportion_pvc_orientations(
@@ -311,7 +309,8 @@ def apportion_pvc_orientations(
             elec_a = n_mod_serie * n_string_ch * float(module_area_m2)
             cl_a = float(clusters[0]["collector_area_m2"])
             raise ValueError(
-                f"Electrical module area ({elec_a:.2f} m2) exceeds .pvc orientation #1 collector area ({cl_a:.2f} m2)"
+                f"Electrical module area ({elec_a:.2f} m2) exceeds .pvc orientation #1 collector area or grid "
+                f"({cl_a:.2f} m2, max_modules={cluster_slots(clusters[0], module_area_m2)})"
             )
         return [{
             "orientation_id": int(clusters[0]["orientation_id"]),
@@ -326,7 +325,7 @@ def apportion_pvc_orientations(
     total_w = sum(weights)
     target_shares = [w / total_w for w in weights]
     max_strings = (
-        [int(math.floor((float(c["collector_area_m2"]) * 1.001 + 1e-9) / (n_mod_serie * float(module_area_m2)))) for c in clusters]
+        [cluster_slots(c, module_area_m2) // n_mod_serie for c in clusters]
         if area_check else None
     )
     had_topology = False
@@ -481,6 +480,7 @@ def build_pvc_multi_orient_synthesis_blocks(
             "base_slope_deg": slope,
             "table_count": int(cl["table_count"]),
             "scene_module_count": int(cl["module_count"]),
+            **{k: cl[k] for k in ("module_face_area_m2", "slot_basis", "available_slots", "slot_diagnostic") if k in cl},
             "collector_area_m2": float(cl["collector_area_m2"]),
             "max_angular_spread_deg": float(cl.get("max_angular_spread_deg", 0.0)),
             "inverter_count": alloc["n_inverter"],
@@ -564,10 +564,10 @@ def build_pvc_explicit_subarray_blocks(
             if elec_mods > 0 and not _within_cluster_area_limit(cl, elec_mods, module_area_m2):
                 elec_a = elec_mods * float(module_area_m2)
                 cl_a = float(cl["collector_area_m2"])
-                max_mods = int(math.floor((cl_a * 1.001 + 1e-9) / float(module_area_m2)))
+                max_mods = cluster_slots(cl, module_area_m2)
                 raise ValueError(
                     f"Explicit subarrays assign {elec_mods} modules ({elec_a:.2f} m2) to .pvc orientation #{oid}, "
-                    f"exceeding its 3D collector area ({cl_a:.2f} m2, max_modules={max_mods}) [{details}]"
+                    f"exceeding its 3D collector area or grid slots ({cl_a:.2f} m2, max_modules={max_mods}) [{details}]"
                 )
 
     orientations: list[dict[str, Any]] = []
@@ -589,6 +589,7 @@ def build_pvc_explicit_subarray_blocks(
             "orientation_id": oid, "label": label, "tilt_deg": tilt, "azimuth_deg": azim,
             "base_slope_deg": slope, "table_count": int(cl["table_count"]),
             "scene_module_count": int(cl["module_count"]),
+            **{k: cl[k] for k in ("module_face_area_m2", "slot_basis", "available_slots", "slot_diagnostic") if k in cl},
             "collector_area_m2": float(cl["collector_area_m2"]),
             "max_angular_spread_deg": float(cl.get("max_angular_spread_deg", 0.0)),
             "inverter_count": invs_by_oid[oid], "mppt_count": mppts_by_oid[oid],

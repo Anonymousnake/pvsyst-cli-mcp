@@ -430,7 +430,7 @@ def compile_utility_project(store, cfg: UtilityProject) -> dict:
             tilt_explicit=cfg.geometry.tilt_explicit, azimuth_explicit=cfg.geometry.azimuth_explicit, obstacles=obstacles, exclusion_zones=exclusion_zones,
             terrain=terrain, module_name=resolved_mod_name, version=cfg.files.version, pvc_subset=cfg.site.pvc_subset,
             pvc_orientation_tolerance_deg=cfg.site.pvc_orientation_tolerance_deg, pvc_coordinate_system=cfg.site.pvc_coordinate_system,
-            site_latitude=eff_lat, series_modules_by_orientation=sm_by_oid, **es_kw)
+            site_latitude=eff_lat, series_modules_by_orientation=sm_by_oid, pan_dimensions_m=(mw, ml), **es_kw)
         cad_summary, obstacles = cad_resolved["cad_summary"], cad_resolved.get("obstacles", obstacles)
         if cad_resolved["mode"] == "dxf":
             site_polygon, terrain, exclusion_zones = cad_resolved["site_polygon"], cad_resolved["terrain"], cad_resolved.get("exclusion_zones")
@@ -781,8 +781,9 @@ def compile_utility_project(store, cfg: UtilityProject) -> dict:
         if cad_resolved and cad_resolved["mode"] == "pvc":
             pvc_area = float((cad_resolved.get("cad_summary") or {}).get("collector_area_m2") or 0.0)
             tot_m = sum(int(a["n_mod_serie"]) * int(a["n_string_ch"]) for a in cfg.electrical.subarray_allocations if isinstance(a, dict))
-            if pvc_area > 0.0 and tot_m * (mw * ml) > pvc_area * 1.001 + 1e-9:
-                raise ValueError(f"Explicit subarrays assign {tot_m} modules ({tot_m * mw * ml:.2f} m2), exceeding .pvc collector area ({pvc_area:.2f} m2)")
+            if pvc_area > 0.0 and tot_m > cad_summary["available_slots"]:
+                raise ValueError(f"Explicit subarrays assign {tot_m} modules, exceeding .pvc collector area or grid "
+                                 f"({pvc_area:.2f} m2, max_modules={cad_summary['available_slots']})")
         orientations_list, subarrays, resolved_allocs = [orient_spec], [], []
         for idx_a, alloc in enumerate(cfg.electrical.subarray_allocations, start=1):
             pfx = f"subarray_allocations[{idx_a - 1}]"

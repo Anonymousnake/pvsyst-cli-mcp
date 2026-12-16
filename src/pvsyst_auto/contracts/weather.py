@@ -58,6 +58,13 @@ class WeatherSite(_Spec):
     utc_offset_minutes: Offset
 
 
+class MonthlyGhiTarget(_Spec):
+    """Explicit 12-month target GHI totals (kWh/m2, Jan..Dec) for proportional GHI/DHI calibration."""
+    kwh_m2: Annotated[list[Annotated[Number, Field(gt=0.0, le=450.0)]], Field(min_length=12, max_length=12)]
+    source: Annotated[StrictStr, Field(min_length=1, max_length=200)]
+    max_factor_warning: Annotated[Number, Field(gt=1.0, le=3.0)] = 1.35
+
+
 class WeatherSourceFormat(_Spec):
     """Explicit dictionary for a UTF-8 station CSV with a header and one record per interval."""
 
