@@ -4,43 +4,52 @@ on:
   pull_request:
   push:
     branches: [main]
-    tags: ['v*']
   workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 jobs:
-  offline:
-    uses: ./.github/workflows/offline.yml
-
-  release:
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: offline
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
+  build-wheels:
+    name: Build wheel (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/setup-python@v7
         with:
-          name: packages-ubuntu-latest-3.12
-          path: dist-linux
-      - uses: actions/download-artifact@v8
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: pyproject.toml
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
         with:
-          name: packages-windows-latest-3.12
-          path: dist-windows
-      - name: Assemble tested release artifacts (Windows + Linux wheels + sdist)
-        run: |
-          mkdir -p dist
-          cp dist-windows/*.whl dist/
-          cp dist-linux/*.whl dist-linux/*.tar.gz dist/
-      - name: Attach tested distributions to tag release (or create draft)
+          workspaces: rust/pvsyst_core_rs
+      - name: Run Rust unit tests
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test --manifest-path rust/pvsyst_core_rs/Cargo.toml --locked
+      - name: Build cp310-abi3 wheel
         env:
-          GH_TOKEN: ${{ github.token }}
+          MATURIN_PEP517_ARGS: "--locked"
         run: |
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/*.whl dist/*.tar.gz --clobber
-          else
-            gh release create "$GITHUB_REF_NAME" dist/*.whl dist/*.tar.gz --verify-tag --draft --generate-notes
-          fi
+          python -m pip install build
+          python -m build --wheel --outdir dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.os }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  offline:
+    needs: build-wheels
+    uses: ./.github/workflows/offline.yml
+    with:
+      release_wheels: true

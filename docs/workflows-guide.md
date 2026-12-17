@@ -302,4 +302,4 @@ async def check_design(session, spec):
   python scripts/ci_checks.py --workers auto --report dist/ci-report.json
   python scripts/run_tests.py --suite unit --exclude-ci-checks --workers auto --timings 10
   ```
-- **CI/发布**：[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 在 Ubuntu 与 Windows（Python 3.10 / 3.12）运行离线构建、安装与去重并行校验（`ci_checks.py --workers auto` + `--suite unit --exclude-ci-checks --workers auto`）；打 `v<version>` tag 时校验与 `pyproject.toml` 一致并发布草稿 Release。
+- **CI/发布**：[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 在 `main` 与 PR 上按 OS 编译一次 `cp310-abi3` wheel（并跑 `cargo test`），再交给 Ubuntu / Windows × Python 3.10 / 3.12 矩阵运行去重并行校验（`ci_checks.py --workers auto` + `--suite unit --exclude-ci-checks --workers auto`）；发布 GitHub Release 时由 [`.github/workflows/publish-pypi.yml`](../.github/workflows/publish-pypi.yml) 并行构建 Linux/Windows/macOS wheel、校验 sdist、运行全量离线矩阵测试，通过后发布至 PyPI 并将全部已测分发包挂载到 Release。

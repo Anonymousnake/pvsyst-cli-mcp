@@ -19,6 +19,7 @@ permissions:
 
 jobs:
   build-wheels:
+    name: Build wheel (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -27,14 +28,14 @@ jobs:
             manylinux: auto
           - os: windows-latest
             manylinux: ""
-          - os: macos-latest
-            manylinux: ""
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: pyproject.toml
       - uses: dtolnay/rust-toolchain@stable
         if: matrix.os != 'ubuntu-latest'
       - uses: Swatinem/rust-cache@v2
@@ -62,6 +63,70 @@ jobs:
           path: dist/*.whl
           if-no-files-found: error
 
+  build-macos-wheel:
+    name: Build wheel (macos-latest)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: pyproject.toml
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/pvsyst_core_rs
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release --locked --out dist
+      - name: Install and smoke-test built wheel
+        shell: bash
+        run: |
+          python -m pip install --force-reinstall dist/*.whl
+          python -c "from pvsyst_auto._accel import rust_accelerator_info; info = rust_accelerator_info(); print(info); assert info['enabled'], info"
+          if [[ "${GITHUB_EVENT_NAME}" == "release" || "${{ inputs.repository }}" == "pypi" ]]; then
+            [[ "$GITHUB_REF" == refs/tags/v* ]] || { echo 'Select the matching v* tag for PyPI'; exit 1; }
+            python -c "import importlib.metadata, os; assert os.environ['GITHUB_REF_NAME'] == 'v' + importlib.metadata.version('pvsyst-cli-mcp'), 'Release tag and built wheel version differ'"
+          fi
+          PVSYST_TEST_INSTALLED=1 python -m unittest tests.unit.core.test_rust_parity
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-macos-latest
+          path: dist/*.whl
+          if-no-files-found: error
+
+  sdist-check:
+    name: Build and verify sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: pyproject.toml
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/pvsyst_core_rs
+      - name: Build sdist, run Rust tests and verify clean wheel rebuild
+        env:
+          MATURIN_PEP517_ARGS: "--locked"
+          CARGO_TARGET_DIR: ${{ github.workspace }}/rust/pvsyst_core_rs/target
+        run: |
+          python -m pip install maturin
+          maturin sdist --out dist
+          cargo test --manifest-path rust/pvsyst_core_rs/Cargo.toml --locked
+          mkdir -p sdist-wheel-check
+          python -m pip wheel --no-deps --no-build-isolation -w sdist-wheel-check dist/*.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
   offline:
     needs: build-wheels
     if: github.event_name == 'release' || inputs.repository == 'pypi'
@@ -69,32 +134,26 @@ jobs:
     with:
       release_wheels: true
 
-  build:
-    needs: build-wheels
+  assemble:
+    name: Assemble and validate distributions
+    needs: [build-wheels, build-macos-wheel, sdist-check]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - name: Build sdist and assemble release distributions
-        run: |
-          python -m pip install maturin twine
-          maturin sdist --out dist
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Verify sdist builds a clean wheel
-        env:
-          MATURIN_PEP517_ARGS: "--locked"
-        run: |
-          mkdir -p sdist-wheel-check
-          python -m pip wheel --no-deps --no-build-isolation -w sdist-wheel-check dist/*.tar.gz
       - uses: actions/download-artifact@v8
         with:
           pattern: wheel-*
           merge-multiple: true
           path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: sdist
+          path: dist
       - name: Validate distributions
         run: |
+          python -m pip install twine
           python -m twine check dist/*
           sha256sum dist/* >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
@@ -105,7 +164,7 @@ jobs:
 
   publish-testpypi:
     if: github.event_name == 'workflow_dispatch' && inputs.repository == 'testpypi'
-    needs: build
+    needs: assemble
     runs-on: ubuntu-latest
     environment:
       name: testpypi
@@ -124,7 +183,7 @@ jobs:
 
   publish-pypi:
     if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.repository == 'pypi')
-    needs: [build, offline]
+    needs: [assemble, offline]
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -138,3 +197,21 @@ jobs:
           path: dist
       - name: Publish to PyPI (OIDC Trusted Publishing)
         uses: pypa/gh-action-pypi-publish@release/v1
+
+  attach-release-assets:
+    name: Attach tested distributions to Release
+    if: github.event_name == 'release'
+    needs: [assemble, offline]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: pypi-distributions
+          path: dist
+      - name: Upload tested wheels and sdist to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/*.whl dist/*.tar.gz --clobber
