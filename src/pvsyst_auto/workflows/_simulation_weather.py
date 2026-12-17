@@ -4,6 +4,7 @@ from pathlib import Path
 
 from pvsyst_auto.project.paths import project_path, workspace_file
 from pvsyst_auto.results import fingerprint
+from pvsyst_auto.weather._met_calendar import has_explicit_year, validate_direct_run_met_dates
 from pvsyst_auto.weather.preparation import load_weather_manifest
 from pvsyst_auto.weather._native_validation import native_load_blockers
 
@@ -36,7 +37,7 @@ def reject_known_bad_met(workspace, met_name):
         raise ValueError(f"{name} identifies a native MET load error for {met_name}: " + " ".join(blockers))
 
 
-def check_run_weather(workspace, project, variant, met_name):
+def check_run_weather(workspace, project, variant, met_name, *, start_date=None, end_date=None):
     """An explicit CLI override always takes precedence over the saved variant."""
     if not met_name:
         from pvsyst_auto.project.variants import VariantStore
@@ -53,6 +54,9 @@ def check_run_weather(workspace, project, variant, met_name):
             return
         met_name = saved
     reject_known_bad_met(workspace, met_name)
+    if has_explicit_year(start_date) or has_explicit_year(end_date):
+        met_path = workspace_file(workspace, "Meteo", met_name, ".MET")
+        validate_direct_run_met_dates(met_path, met_name, start_date=start_date, end_date=end_date)
 
 
 def check_existing_weather(workspace, year, site_name, met_name, manifest, *, check_manifest):

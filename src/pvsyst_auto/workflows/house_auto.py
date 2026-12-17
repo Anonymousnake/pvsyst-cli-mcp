@@ -659,7 +659,9 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
                 for o in planned["orientations"]
             ]
 
-    summary = planned["summary"]
+    # Only return planner metadata alongside the hydrated request, never in it.
+    # Take the final plan after any MPPT trim/replan.
+    summary = copy.deepcopy(planned["summary"])
     omissions = []
     if aligned := summary.get("modules_removed_for_string_alignment"):
         omissions.append({"positions": aligned, "reason": "whole_string_table_alignment"})

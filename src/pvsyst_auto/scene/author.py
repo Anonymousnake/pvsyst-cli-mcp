@@ -10,6 +10,9 @@ from datetime import datetime, timezone
 from pvsyst_auto.pvobject import objects, pan_validation_fields, root_block
 from pvsyst_auto.project.circuit import _walk, circuit_nodes, inventory as grid_inventory
 from pvsyst_auto.project.paths import safe_filename, workspace_file
+from pvsyst_auto.scene._surface_topology import (
+    SceneValidationError as SurfaceValidationError, surface_loops, validate_scene_surfaces,
+)
 from pvsyst_auto.validation import finite_number as _finite
 from pvsyst_auto.validation import NATIVE_TEXT_OR_SEED
 
@@ -208,6 +211,12 @@ def _normal(a, b, c):
     _vfail(not math.isfinite(length) or length == 0, "Mesh triangles must be finite and non-degenerate")
     return [value / length for value in normal]
 
+def _surface_details(exc, part):
+    details = exc.to_dict()
+    for edge in details["bad_edges"]:
+        edge["coords"] = [list(part["vertices"][i]) for i in edge["vertices"]]
+    return details
+
 def mesh_house_profile(house):
     if set(house) != {"kind", "meshes"} or not isinstance(house["meshes"], list):
         raise SceneValidationError([_diagnostic("mesh_fields", "house.meshes", "A mesh house must declare exactly kind and meshes")])
@@ -261,7 +270,13 @@ def mesh_house_profile(house):
                 _vfail(key in seen_faces, "A coincident triangle is repeated within this mesh")
                 seen_faces.add(key)
             except ValueError as exc:
-                errors.append(_diagnostic("triangle_geometry", face_path, str(exc), part=name, triangle=ti, repair_hint="Replace the indicated triangle; check vertex coordinates, six-decimal collapse and duplicated faces."))
+                row = _diagnostic("triangle_geometry", face_path, str(exc), part=name, triangle=ti, repair_hint="Replace the indicated triangle; check vertex coordinates, six-decimal collapse and duplicated faces.")
+                if not errors:  # Attach topology to the first legacy rejection, after the size and index guards.
+                    try:
+                        surface_loops(serialized, triangles[:ti + 1], [], {}, object_name=name, source_path=path)
+                    except SurfaceValidationError as invalid:
+                        row.update(_surface_details(invalid, part))
+                errors.append(row)
         parts.append({"name": name, "vertices": serialized, "triangles": triangles})
         if len(errors) > 100:
             break
@@ -385,7 +400,10 @@ def obstacle_profiles(obstacles, existing_names=()):
             _vfail(vertex_count > MAX_VERTICES or triangle_count > MAX_TRIANGLES, "Obstacles exceed the adapter vertex/triangle ceiling")
             records.append(rec)
         except (ValueError, SceneValidationError) as exc:
-            errors.append(_diagnostic("obstacle_invalid", path, str(exc)))
+            row = _diagnostic("obstacle_invalid", path, str(exc))
+            if isinstance(exc, SceneValidationError) and "bad_edges" in exc.diagnostics[0]:
+                row.update(exc.diagnostics[0], code="obstacle_invalid", path=path, source_path=path)
+            errors.append(row)
     if errors:
         raise SceneValidationError(errors)
     return records
@@ -800,6 +818,13 @@ def create_house_pv_scene(store, components, *, project, variant, output_name, h
             modules, pan_snapshots = resolve_source_geometry(components, source, module_geometry, layout)
             pocket = house_profile(house)
             obstacle_records = obstacle_profiles(obstacles, existing_names=[m["name"] for m in pocket["meshes"]] if pocket["kind"] == "mesh" else ["House"])
+            # Run after the existing field, count and index guards. Keep the
+            # original coordinates and check any six-decimal changes as well.
+            validate_scene_surfaces(house, obstacles)
+            specs = [o["spec"] for o in obstacle_records]
+            if ((pocket["kind"] == "mesh" and pocket != house) or any(
+                    spec["kind"] == "mesh" and spec != raw for spec, raw in zip(specs, obstacles or ()))):
+                validate_scene_surfaces(pocket, specs)
             tables = table_profiles(layout, pocket, modules, source)
             check_tables(pocket, tables)
             binding, binding_state = _string_layout_profile(string_layout, tables)
@@ -848,6 +873,15 @@ def create_house_pv_scene(store, components, *, project, variant, output_name, h
             with target.open("xb") as stream:
                 stream.write(payload)
             result.update(status="created", stage="created")
+        except SurfaceValidationError as exc:
+            # Diagnostics always refer to caller coordinates, even for a
+            # failure triggered only by rounding for PVCollada.
+            part = next(p for p in [*house.get("meshes", []), *(obstacles or [])] if p["name"] == exc.object_name)
+            row = _diagnostic(exc.reason, exc.source_path, str(exc), part=exc.object_name,
+                              repair_hint="Check face winding and the indicated edges at six-decimal precision.")
+            result["issues"].append(str(exc))
+            result["diagnostics"] = [{**row, **_surface_details(exc, part)}]
+            result["diagnostics_truncated"] = False
         except (ValueError, OSError, UnicodeError, KeyError, TypeError) as exc:
             result["issues"].append(str(exc))
             result["diagnostics"] = exc.diagnostics if isinstance(exc, SceneValidationError) else [_diagnostic("scene_input", result["stage"], str(exc))]

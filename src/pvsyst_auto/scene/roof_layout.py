@@ -13,6 +13,7 @@ from pvsyst_auto.scene.exclusions import (
 )
 from pvsyst_auto.scene.reader import validate_site_polygon
 from pvsyst_auto.scene.roof_geometry import (
+    layout_coordinate_transform,
     ensure_ccw,
     extract_mesh_roof_surface,
     extrude_roof_prism,
@@ -651,7 +652,20 @@ def plan_roof_auto_layout(
     dc_kw_total = round(total_modules * mod_wp / 1000.0, 4)
     roof_area = round(polygon_area(poly_world), 2)
     coll_area = round(total_modules * mod_w * mod_l, 2)
+    # Capture the final (possibly optimized) orientation while the packing basis
+    # is still available. Keep this evidence separate from the authored request.
+    transform = layout_coordinate_transform(
+        mode=mode, uv_center=(cx, cy), mesh_ctx=mesh_ctx, roof_azimuth_deg=roof_azim,
+        applied_azimuth_deg=orient_specs[0]["azimuth_deg"], auto_optimized=az_opt_summary is not None,
+        roof_tilt_deg=roof_tilt, eave_height_m=eave_h, min_y=min(p[1] for p in poly_world),
+    )
+    # A raw planned table has neither dimensions nor tilt until table_profiles.
+    transform["module_geometry"] = {"width_m": mod_w, "length_m": mod_l}
+    transform["tilt_deg"] = orient_specs[0]["tilt_deg"]
+    if mode == "roof_flat_dome":
+        transform["dome_axis_azimuth_deg"] = anchor_azim
     summary = {
+        "coordinate_transform": copy.deepcopy(transform),
         "mode": mode, "roof_source": source_kind, "roof_area_m2": roof_area, "setback_m": round(pack_setback_m, 3),
         "parapet_wall_count": len(parapets), "table_count": len(placed_tables),
         "total_modules": total_modules, "modules_per_string": n_mod_serie, "total_strings": total_modules // n_mod_serie,
@@ -667,6 +681,7 @@ def plan_roof_auto_layout(
         summary["modules_removed_for_string_alignment"] = rem_m
         summary["dc_kw_removed_for_string_alignment"] = round(rem_m * mod_wp / 1000.0, 4)
     return {
+        "coordinate_transform": transform,
         "house": house_out,
         "layout": {"tables": placed_tables},
         "obstacles": combined_obstacles or None,

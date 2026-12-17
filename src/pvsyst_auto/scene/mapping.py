@@ -3,15 +3,16 @@ from __future__ import annotations
 
 import math
 import re
-from collections import Counter, defaultdict
+from collections import defaultdict
 from itertools import product
 
 from pvsyst_auto.project.circuit import circuit_nodes, inventory
+from pvsyst_auto.scene._surface_topology import (
+    COORD_TOL, NORMAL_TOL, SceneValidationError, face_normal as _face_normal, surface_loops,
+)
 from pvsyst_auto.scene.author import MAX_VERTICES, _dot, _num, _rotate_z, _sub
 from pvsyst_auto.validation import NATIVE_TEXT, NATIVE_TEXT_OR_SEED, PV_TABLE_SOURCES
 
-COORD_TOL = 2e-5
-NORMAL_TOL = 1e-7
 ANGLE_TOL = 1e-6
 MODULE_LAYOUT_GLOBAL_STATES = frozenset({"mlDefStrings", "mlDefInverters", "mlShd3DCalculated"})
 MODULE_LAYOUT_TABLE_STATES = frozenset({"mlDefStrings", "mlDefInverters"})
@@ -215,82 +216,19 @@ def _native_mesh(block, lines):
 def _bounds(points):
     return tuple(v for ax in range(3) for v in (min(p[ax] for p in points), max(p[ax] for p in points)))
 
-def _face_normal(points, face):
-    normal, origin = [0.0, 0.0, 0.0], points[face[0]]
-    for start, end in zip(face, face[1:] + face[:1]):
-        a, b = _sub(points[start], origin), _sub(points[end], origin)
-        normal[0] += a[1] * b[2] - a[2] * b[1]
-        normal[1] += a[2] * b[0] - a[0] * b[2]
-        normal[2] += a[0] * b[1] - a[1] * b[0]
-    length = math.hypot(*normal)
-    if not math.isfinite(length) or length == 0:
-        raise ValueError("Native polygon is degenerate")
-    return [v / length for v in normal]
-
-def _surface_loops(points, faces, planes, plane_buckets):
-    edges = defaultdict(Counter)
-    for face in faces:
-        normal = _face_normal(points, face)
-        distance = _dot(normal, points[face[0]])
-        if any(abs(_dot(normal, points[i]) - distance) > COORD_TOL for i in face):
-            raise ValueError("Native polygon is not planar at the comparison precision")
-        cell = tuple(math.floor(v / NORMAL_TOL) for v in normal) + (math.floor(distance / COORD_TOL),)
-        nearby = [i for shift in product((-1, 0, 1), repeat=4)
-                  for i in plane_buckets.get(tuple(cell[ax] + shift[ax] for ax in range(4)), ())]
-        matches = [i for i in nearby for other, offset in [planes[i]]
-                   if max(abs(normal[ax] - other[ax]) for ax in range(3)) <= NORMAL_TOL
-                   and all(abs(_dot(other, points[v]) - offset) <= COORD_TOL for v in face)]
-        if len(matches) > 1:
-            raise ValueError("Coincident source planes cannot be identified uniquely")
-        if matches:
-            plane = matches[0]
-        else:
-            plane = len(planes)
-            planes.append((normal, distance))
-            plane_buckets[cell].append(plane)
-        for start, end in zip(face, face[1:] + face[:1]):
-            reverse = (end, start)
-            if edges[plane][reverse]:
-                edges[plane][reverse] -= 1
-            else:
-                edges[plane][(start, end)] += 1
-    result = {}
-    for plane, counts in edges.items():
-        remaining = {edge: count for edge, count in counts.items() if count}
-        if any(c != 1 for c in remaining.values()):
-            raise ValueError("Coincident or repeated oriented surface boundaries")
-        following = {start: end for start, end in remaining}
-        if len(following) != len(remaining) or len(set(following.values())) != len(following):
-            raise ValueError("Surface boundaries must form disjoint oriented loops")
-        loops = []
-        while following:
-            start = next(iter(following))
-            loop, vertex = [], start
-            while vertex in following:
-                loop.append(vertex)
-                vertex = following.pop(vertex)
-            if vertex != start or len(loop) < 3:
-                raise ValueError("Surface boundary is not a closed polygon")
-            while len(loop) > 3:
-                simplified = []
-                for idx, v in enumerate(loop):
-                    a, b = _sub(points[v], points[loop[idx - 1]]), _sub(points[loop[(idx + 1) % len(loop)]], points[v])
-                    cross = (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
-                    if not (_dot(a, b) >= 0 and math.hypot(*cross) <= COORD_TOL * (math.hypot(*a) + math.hypot(*b))):
-                        simplified.append(v)
-                if len(simplified) == len(loop):
-                    break
-                if len(simplified) < 3:
-                    raise ValueError("Surface boundary collapsed at the comparison precision")
-                loop = simplified
-            pivot = loop.index(min(loop))
-            loops.append(tuple(loop[pivot:] + loop[:pivot]))
-        result[plane] = tuple(sorted(loops))
-    return result
+def _surface_loops(points, faces, planes, plane_buckets, *, original_indices=None, original_points=None):
+    try:
+        return surface_loops(points, faces, planes, plane_buckets, original_indices=original_indices)
+    except SceneValidationError as exc:
+        if original_points is not None:
+            for edge in exc.bad_edges:
+                edge["coords"] = [list(original_points[i]) for i in edge["vertices"]]
+        raise
 
 def _same_mesh(expected, triangles, actual, polygons):
     points = list(dict.fromkeys(tuple(p) for p in expected))
     source_index = {p: i for i, p in enumerate(points)}
+    original_triangles = triangles
     triangles = [[source_index[tuple(expected[i])] for i in f] for f in triangles]
     buckets = defaultdict(list)
     for idx, p in enumerate(points):
@@ -315,7 +253,11 @@ def _same_mesh(expected, triangles, actual, polygons):
         if any(abs(_dot(actual_normal, _sub(actual[i], actual[face[0]]))) > COORD_TOL for i in face):
             return None
     planes, plane_buckets = [], defaultdict(list)
-    return residual if _surface_loops(points, triangles, planes, plane_buckets) == _surface_loops(points, mapped_polygons, planes, plane_buckets) else None
+    before = _surface_loops(points, triangles, planes, plane_buckets,
+                            original_indices=original_triangles, original_points=expected)
+    after = _surface_loops(points, mapped_polygons, planes, plane_buckets,
+                           original_indices=polygons, original_points=actual)
+    return residual if before == after else None
 
 def verify_house_geometry(blocks, lines, house, source, *, anchor_turn=None, extra_meshes=None):
     """Match source house/obstacle meshes against native pvShdGenObject surface loops."""

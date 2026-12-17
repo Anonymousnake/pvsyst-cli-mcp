@@ -148,24 +148,24 @@ def pvsyst_optimize_variant(
     )
 
 
-@categorized_tool()
-def pvsyst_run_house_task(
+def _run_house_task_sync(
+    current,
+    store,
     spec: HouseTaskRequest,
-    dry_run: StrictBool = True,
-    confirm: StrictBool = False,
-    resume: StrictBool = False,
-    retry_simulation: StrictBool = False,
-    verbose: StrictBool = False,
+    *,
+    dry_run: bool,
+    confirm: bool,
+    resume: bool,
+    retry_simulation: bool,
+    verbose: bool,
 ) -> dict:
-    """Use for 3D rooftop house PV modeling with custom roof planes and nearby shading obstacles (use pvsyst_simulate_design for greenfield flat/utility ground arrays).
-    Builds a .pvc2 3D house scene, writes a native headless variant, binds orientations, and runs a full-year CLI simulation with checkpoint resume."""
     from pvsyst_auto.workflows.house import run_house_task
-    store = variant_store()
+
     request = spec.model_dump(exclude_none=True)
-    delivery = request.pop('delivery_zip',None)
+    delivery = request.pop("delivery_zip", None)
     if delivery is not None:
         from pvsyst_auto.workflows.execution import delivery_preflight, finish_delivery
-        if stopped := delivery_preflight(store,delivery,dry_run):
+        if stopped := delivery_preflight(store, delivery, dry_run):
             return stopped
     if spec.physical_layout:
         from pvsyst_auto.workflows.physical_design import prepare_roof
@@ -173,60 +173,132 @@ def pvsyst_run_house_task(
             request, layout_report = prepare_roof(store, request)
             request = HouseTaskRequest.model_validate(request).model_dump(exclude_none=True)
         except (ValueError, KeyError, OSError, ArithmeticError) as exc:
-            return {'status':'blocked','stage':'physical_layout','dry_run':dry_run,'native_consumption_verified':False,
-                    'issues':[{'field':'physical_layout','message':str(exc)}]}
+            return {
+                "status": "blocked", "stage": "physical_layout", "dry_run": dry_run,
+                "native_consumption_verified": False,
+                "issues": [{"field": "physical_layout", "message": str(exc)}],
+            }
     result = run_house_task(
-        store, store.components, cli(), request=request,
-        dry_run=dry_run, confirm=confirm, resume=resume, retry_simulation=retry_simulation, verbose=verbose or bool(delivery),
+        store, store.components, current, request=request,
+        dry_run=dry_run, confirm=confirm, resume=resume,
+        retry_simulation=retry_simulation, verbose=verbose or bool(delivery),
     )
     if spec.physical_layout:
         from pvsyst_auto.workflows.physical_design import attach_roof
-        attach_roof(result,layout_report,verbose or bool(delivery))
+        attach_roof(result, layout_report, verbose or bool(delivery))
     if delivery:
-        return finish_delivery(store,result,request,delivery,dry_run=dry_run,verbose=verbose)
+        return finish_delivery(store, result, request, delivery, dry_run=dry_run, verbose=verbose)
     return with_evidence(result)
 
 
 @categorized_tool()
-def pvsyst_run_simulation(
-    project: str, variant: str,
-    sfi_name: str = "", csv_name: str = "", pdf_name: str = "",
-    met_name: str = "", rvt_name: str = "",
-    params_name: str = "", batch_params_name: str = "",
-    batch_rvt_name: str = "", site_name: str = "",
-    synthetic_weather: StrictBool = False,
-    time_step: str = "", start_date: str = "", end_date: str = "",
-    report_language: str = "", report_pages: str = "",
-    recompute_shading: StrictBool | None = None,
-    log_level: StrictInt | None = None,
-    allow_window_creation: StrictBool | None = None,
+def pvsyst_run_house_task(
+    spec: HouseTaskRequest | None = None,
+    dry_run: StrictBool = True,
+    confirm: StrictBool = False,
+    resume: StrictBool = False,
+    retry_simulation: StrictBool = False,
+    verbose: StrictBool = False,
+    background: StrictBool = False,
+    job_id: StrictStr | None = None,
 ) -> dict:
-    """Use to run PVsystCLI.exe directly on an ALREADY PREPARED project/variant (use pvsyst_simulate_design for end-to-end greenfield synthesis + weather + simulation).
-    Dates use dots, e.g. start_date="2025.01.01" and end_date="2025.12.31". Writes CSV/PDF outputs to Results or batch outputs to UserBatch/UserHourly."""
+    """Use for 3D rooftop house PV modeling with custom roof planes and nearby shading obstacles (use pvsyst_simulate_design for greenfield flat/utility ground arrays).
+    Builds a .pvc2 3D house scene, writes a native headless variant, binds orientations, and runs a full-year CLI simulation with checkpoint resume.
+    Pass background=true with dry_run=false and confirm=true for long 3D runs, then poll with job_id only."""
+    if job_id is not None:
+        if (spec is not None or background or not dry_run or confirm or resume or retry_simulation or verbose):
+            raise ValueError("When job_id is provided, pass only job_id to poll an existing background house task")
+        from pvsyst_auto.workflows._sim_jobs import poll_sim_job
+        return poll_sim_job(cli().workspace, tool_name="pvsyst_run_house_task", job_id=job_id)
+    if spec is None:
+        raise ValueError("Provide spec to preview/run a house task, or job_id to poll an existing background job")
     current = cli()
-    with current._lock:
-        options = dict(
-            sfi=optional_path("Models", sfi_name, ".sfi"),
-            out_csv=simulation_csv_path(csv_name),
-            report_pdf=optional_path("Results", pdf_name, ".pdf"),
-            met=optional_path("Meteo", met_name, ".met"),
-            rvt=optional_path("Models", rvt_name, ".rvt"),
-            params=optional_path("UserData", params_name, ".dat"),
-            batch_params=optional_path("UserBatch", batch_params_name, ".csv"),
-            batch_rvt=optional_path("UserBatch", batch_rvt_name, ".rvt"),
-            site=optional_path("Sites", site_name, ".sit"),
-            synthetic_weather=synthetic_weather, time_step=time_step or None,
-            start_date=start_date or None, end_date=end_date or None,
-            report_language=report_language or None,
-            report_pages=[p.strip() for p in report_pages.split(",")] if report_pages else None,
-            recompute_shading=recompute_shading, log_level=log_level,
-            allow_window_creation=allow_window_creation,
+    store = variant_store()
+    if background:
+        if dry_run or not confirm:
+            raise ValueError("background=true requires dry_run=false and confirm=true")
+        from pvsyst_auto.api.runtime import current_runtime
+        from pvsyst_auto.workflows._sim_jobs import house_job_targets, submit_sim_job
+
+        req_payload = {
+            "spec": spec.model_dump(exclude_none=True),
+            "dry_run": False, "confirm": True, "resume": resume,
+            "retry_simulation": retry_simulation, "verbose": verbose,
+        }
+        bound_rt = current_runtime.get()
+        return submit_sim_job(
+            workspace=current.workspace,
+            tool_name="pvsyst_run_house_task",
+            request_payload=req_payload,
+            output_targets=house_job_targets(current.workspace, req_payload["spec"]),
+            runtime=bound_rt,
+            runner=lambda: _run_house_task_sync(
+                current, store, spec,
+                dry_run=False, confirm=True, resume=resume,
+                retry_simulation=retry_simulation, verbose=verbose,
+            ),
         )
+    return _run_house_task_sync(
+        current, store, spec,
+        dry_run=dry_run, confirm=confirm, resume=resume,
+        retry_simulation=retry_simulation, verbose=verbose,
+    )
+
+
+def _simulation_options(
+    *,
+    sfi_name: str, csv_name: str, pdf_name: str, met_name: str, rvt_name: str,
+    params_name: str, batch_params_name: str, batch_rvt_name: str, site_name: str,
+    synthetic_weather: bool, time_step: str, start_date: str, end_date: str,
+    report_language: str, report_pages: str, recompute_shading: bool | None,
+    log_level: int | None, allow_window_creation: bool | None,
+) -> dict:
+    return dict(
+        sfi=optional_path("Models", sfi_name, ".sfi"),
+        out_csv=simulation_csv_path(csv_name),
+        report_pdf=optional_path("Results", pdf_name, ".pdf"),
+        met=optional_path("Meteo", met_name, ".met"),
+        rvt=optional_path("Models", rvt_name, ".rvt"),
+        params=optional_path("UserData", params_name, ".dat"),
+        batch_params=optional_path("UserBatch", batch_params_name, ".csv"),
+        batch_rvt=optional_path("UserBatch", batch_rvt_name, ".rvt"),
+        site=optional_path("Sites", site_name, ".sit"),
+        synthetic_weather=synthetic_weather, time_step=time_step or None,
+        start_date=start_date or None, end_date=end_date or None,
+        report_language=report_language or None,
+        report_pages=[p.strip() for p in report_pages.split(",")] if report_pages else None,
+        recompute_shading=recompute_shading, log_level=log_level,
+        allow_window_creation=allow_window_creation,
+    )
+
+
+def _run_simulation_sync(
+    current,
+    project: str,
+    variant: str,
+    *,
+    options: dict,
+    met_name: str,
+    site_name: str,
+    csv_name: str,
+    batch_params_name: str,
+    synthetic_weather: bool,
+    start_date: str,
+    end_date: str,
+    allow_window_creation: bool | None,
+    store=None,
+) -> dict:
+    with current._lock:
         # Pure filename/path/date/output checks run before any license query or help launch.
         current.preflight_run_simulation(project, variant, **options)
         if not synthetic_weather and not batch_params_name:
             from pvsyst_auto.workflows.execution import check_run_weather
-            check_run_weather(current.workspace, project, variant, met_name)
+            date_kw = {}
+            if start_date:
+                date_kw["start_date"] = start_date
+            if end_date:
+                date_kw["end_date"] = end_date
+            check_run_weather(current.workspace, project, variant, met_name, **date_kw)
         from pvsyst_auto.project.paths import read_pending_synthetic_bootstrap
         pending = read_pending_synthetic_bootstrap(current.workspace, project) if synthetic_weather else None
         should_rebind = bool(
@@ -248,15 +320,17 @@ def pvsyst_run_simulation(
                     "report_error": current._redact(exc.result["report_error"]), "native_consumption_verified": False}
         if should_rebind and sim_result.get("csv"):
             from pvsyst_auto.project.synthesize import rebind_synthetic_meteo
-            if not rebind_synthetic_meteo(variant_store(), project, site_name, Path(sim_result["csv"]), sim_result):
+            active_store = store if store is not None else variant_store()
+            if not rebind_synthetic_meteo(active_store, project, site_name, Path(sim_result["csv"]), sim_result):
                 sim_result["status"] = "needs_review"
         if sim_result.get("csv") and not options.get("batch_params"):
             from pvsyst_auto.engineering.diagnostics import compact_diagnostics_summary, diagnose_simulation_csv
 
             diag = None
             try:
+                active_store = store if store is not None else variant_store()
                 diag = diagnose_simulation_csv(
-                    sim_result["csv"], store=variant_store(), project=project, variant=variant,
+                    sim_result["csv"], store=active_store, project=project, variant=variant,
                 )
             except (ValueError, OSError):
                 try:
@@ -270,6 +344,96 @@ def pvsyst_run_simulation(
                 else:
                     sim_result.setdefault("status", "completed")
         return sim_result
+
+
+@categorized_tool()
+def pvsyst_run_simulation(
+    project: str = "", variant: str = "",
+    sfi_name: str = "", csv_name: str = "", pdf_name: str = "",
+    met_name: str = "", rvt_name: str = "",
+    params_name: str = "", batch_params_name: str = "",
+    batch_rvt_name: str = "", site_name: str = "",
+    synthetic_weather: StrictBool = False,
+    time_step: str = "", start_date: str = "", end_date: str = "",
+    report_language: str = "", report_pages: str = "",
+    recompute_shading: StrictBool | None = None,
+    log_level: StrictInt | None = None,
+    allow_window_creation: StrictBool | None = None,
+    background: StrictBool = False,
+    job_id: StrictStr | None = None,
+) -> dict:
+    """Use to run PVsystCLI.exe directly on an ALREADY PREPARED project/variant (use pvsyst_simulate_design for end-to-end greenfield synthesis + weather + simulation).
+    Dates use dots, e.g. start_date="2025.01.01" and end_date="2025.12.31". Writes CSV/PDF outputs to Results or batch outputs to UserBatch/UserHourly.
+    Pass background=true for long runs, then poll with job_id only."""
+    if job_id is not None:
+        has_exec_arg = any((
+            project, variant, sfi_name, csv_name, pdf_name, met_name, rvt_name,
+            params_name, batch_params_name, batch_rvt_name, site_name, synthetic_weather,
+            time_step, start_date, end_date, report_language, report_pages,
+            recompute_shading is not None, log_level is not None,
+            allow_window_creation is not None, background,
+        ))
+        if has_exec_arg:
+            raise ValueError("When job_id is provided, pass only job_id to poll an existing background simulation")
+        from pvsyst_auto.workflows._sim_jobs import poll_sim_job
+        return poll_sim_job(cli().workspace, tool_name="pvsyst_run_simulation", job_id=job_id)
+    if not project or not variant:
+        raise ValueError("Provide project and variant to run a simulation, or job_id to poll an existing background job")
+    current = cli()
+    options = _simulation_options(
+        sfi_name=sfi_name, csv_name=csv_name, pdf_name=pdf_name, met_name=met_name, rvt_name=rvt_name,
+        params_name=params_name, batch_params_name=batch_params_name, batch_rvt_name=batch_rvt_name,
+        site_name=site_name, synthetic_weather=synthetic_weather, time_step=time_step,
+        start_date=start_date, end_date=end_date, report_language=report_language,
+        report_pages=report_pages, recompute_shading=recompute_shading,
+        log_level=log_level, allow_window_creation=allow_window_creation,
+    )
+    if background:
+        current.preflight_run_simulation(project, variant, **options)
+        if not synthetic_weather and not batch_params_name:
+            from pvsyst_auto.workflows.execution import check_run_weather
+            date_kw = {}
+            if start_date:
+                date_kw["start_date"] = start_date
+            if end_date:
+                date_kw["end_date"] = end_date
+            check_run_weather(current.workspace, project, variant, met_name, **date_kw)
+        from pvsyst_auto.api.runtime import current_runtime
+        from pvsyst_auto.workflows._sim_jobs import simulation_job_targets, submit_sim_job
+
+        req_payload = {
+            "project": project, "variant": variant, "sfi_name": sfi_name, "csv_name": csv_name,
+            "pdf_name": pdf_name, "met_name": met_name, "rvt_name": rvt_name,
+            "params_name": params_name, "batch_params_name": batch_params_name,
+            "batch_rvt_name": batch_rvt_name, "site_name": site_name,
+            "synthetic_weather": synthetic_weather, "time_step": time_step,
+            "start_date": start_date, "end_date": end_date,
+            "report_language": report_language, "report_pages": report_pages,
+            "recompute_shading": recompute_shading, "log_level": log_level,
+            "allow_window_creation": allow_window_creation,
+        }
+        bound_rt = current_runtime.get()
+        return submit_sim_job(
+            workspace=current.workspace,
+            tool_name="pvsyst_run_simulation",
+            request_payload=req_payload,
+            output_targets=simulation_job_targets(current.workspace, options),
+            runtime=bound_rt,
+            runner=lambda: _run_simulation_sync(
+                current, project, variant,
+                options=options, met_name=met_name, site_name=site_name,
+                csv_name=csv_name, batch_params_name=batch_params_name,
+                synthetic_weather=synthetic_weather, start_date=start_date,
+                end_date=end_date, allow_window_creation=allow_window_creation,
+            ),
+        )
+    return _run_simulation_sync(
+        current, project, variant,
+        options=options, met_name=met_name, site_name=site_name,
+        csv_name=csv_name, batch_params_name=batch_params_name,
+        synthetic_weather=synthetic_weather, start_date=start_date,
+        end_date=end_date, allow_window_creation=allow_window_creation,
+    )
 
 
 @categorized_tool(meta={"ui": {"resourceUri": "ui://pvsyst/preview/latest"}})

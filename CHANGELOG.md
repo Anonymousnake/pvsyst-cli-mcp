@@ -2,6 +2,13 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.76.0 — Roof coordinate audit, pre-write topology diagnostics, direct MET date preflight and durable background jobs
+
+- Expose top-level `coordinate_frame` and `geometry_audit` on `pvsyst_run_house_task(dry_run=true)` (`scene/_roof_audit.py`), reporting input/scene/ENU frames, rotation centers, applied/optimized angles, forward/inverse 2D transforms, ENU bounding boxes and outer-edge true-north headings while keeping compact previews within budget (`_response_compact.py`).
+- Validate house and mesh obstacle surfaces before any `.pvc2`, project, checkpoint or CLI write (`scene/_surface_topology.py`, `workflows/_house_preflight.py`) across both new and resumed runs, raising structured `SceneValidationError` diagnostics with the exact object name, source path, face index and original 0-based bad edge vertices and coordinates.
+- Preflight explicit year-bearing `start_date`/`end_date` arguments against declared `.MET` calendar spans in `pvsyst_run_simulation` (`weather/_met_calendar.py`, `workflows/_simulation_weather.py`) before license or CLI calls, handling generic 1990 references, partial/cross-year files, leap days and 2-digit years without blocking unreadable headers.
+- Add shared workspace-isolated background execution (`background=true` / `job_id` polling) to `pvsyst_run_simulation` and `pvsyst_run_house_task` (`workflows/_sim_jobs.py`, `workflows/_sim_job_store.py`) with cross-process registration locks, request deduplication, output-target conflict rejection, non-blocking polling, runtime re-binding and restart-safe terminal readback.
+
 ## v0.75.0 — Physical PVC slot capacity, monthly phased economics, monthly GHI calibration and OND table extraction
 
 - Unify `.pvc` slot capacity accounting across parsing, clustering, sizing and simulation (`scene/_pvc_capacity.py`): use verified per-table integer module grids bounded by collector area rather than converting gap-inclusive outer table area back into slots, while reporting `module_face_area_m2` and `slot_basis`.

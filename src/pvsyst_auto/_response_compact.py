@@ -8,6 +8,7 @@ folded by default unless ``verbose=True`` is requested.
 """
 from __future__ import annotations
 
+import json
 import math
 from typing import Any
 
@@ -39,6 +40,8 @@ _FRONT_KEYS: tuple[str, ...] = (
     "calibration_summary",
     "selection_band",
     "scene_summary",
+    "coordinate_frame",
+    "geometry_audit",
     "wiring_fidelity",
     "wiring_summary",
     "advisory_wiring",
@@ -270,6 +273,96 @@ def bess_report_compaction_warnings(bess_optimization: Any) -> list[str]:
     return warnings
 
 
+# Leave room for the API's evidence_status and transport formatting.
+_HOUSE_PREVIEW_BYTES = 7_000
+
+
+def _house_audit_sample(audit: dict[str, Any], limit: int) -> dict[str, Any]:
+    """Keep source order, exact coordinates and headings, never per-edge dumps."""
+    result: dict[str, Any] = {}
+    totals = {}
+    for group in ("roof_meshes", "obstacles", "pv_tables"):
+        rows = audit.get(group, [])
+        totals[group] = audit.get("counts", {}).get(group, len(rows))
+        samples = []
+        for row in rows[:limit]:
+            item = {k: v for k, v in row.items() if k != "edges"}
+            headings = item.get("headings_true_north_deg", [])
+            if len(headings) > 8:
+                item.update(headings_true_north_deg=headings[:8], heading_count=len(headings))
+            samples.append(item)
+        result[group] = samples
+    if any(total > limit for total in totals.values()):
+        result.update(counts=totals, truncated=True)
+    return result
+
+
+def _compact_audited_house(out: dict[str, Any]) -> None:
+    """Fold the other copies of the same geometry, not just the new audit.
+
+    The hydrated request, plan, scene and evidence can each contain one record
+    per module or table. Only project the public response, never mutate these
+    shared checkpoint values or round the reversible affine matrices.
+    """
+    def scalars(record):
+        return {k: v for k, v in record.items() if not isinstance(v, (list, tuple, dict))}
+
+    def fits():
+        return len(json.dumps(out, ensure_ascii=True, default=str)) <= _HOUSE_PREVIEW_BYTES
+
+    if isinstance(frame := out.get("coordinate_frame"), dict):
+        out["coordinate_frame"] = {
+            k: v for k, v in frame.items()
+            if k not in ("input_frame", "scene_frame", "affine_scope", "azimuth_convention")
+        }
+        for direction in ("forward", "inverse"):
+            if direction in frame:
+                out["coordinate_frame"][direction] = {"matrix_2x3": frame[direction]["matrix_2x3"]}
+    for section in ("request_summary", "geometry"):
+        if isinstance(record := out.get(section), dict):
+            out[section] = scalars(record)
+    if isinstance(auto := out.get("auto_layout_summary"), dict):
+        out["auto_layout_summary"] = scalars(auto)
+        if "slot_omissions" in auto:
+            out["auto_layout_summary"]["slot_omissions"] = auto["slot_omissions"]
+    if isinstance(plan := out.get("plan"), dict):
+        out["plan"] = {k: plan[k] for k in (
+            "site", "met", "scene_name", "synthesized", "nominal_dc_kw", "shading_mode", "wiring_mode",
+            "house_parts", "pv_tables", "obstacle_count", "source", "modules", "component_references",
+        ) if k in plan}
+    if isinstance(roof := out.get("roof_evidence"), dict):
+        evidence = scalars(roof)
+        if "geometry_checks" in roof:
+            evidence["geometry_checks"] = scalars(roof["geometry_checks"])
+        if "module_mapping" in roof:
+            mapping = roof["module_mapping"]
+            evidence["module_mapping"] = {k: mapping[k] for k in ("summary", "membership_basis") if k in mapping}
+        out["roof_evidence"] = evidence
+    if isinstance(reports := out.get("projection_reports"), list):
+        out["projection_reports"] = [scalars(report) for report in reports]
+    if isinstance(wiring := out.get("wiring_summary"), dict) and "tables" in wiring:
+        out["wiring_summary"] = {**scalars(wiring), "tables": wiring["tables"][:1], "table_count": len(wiring["tables"])}
+
+    audit = out["geometry_audit"]
+    for limit in (4, 2, 1):
+        out["geometry_audit"] = _house_audit_sample(audit, limit)
+        if fits():
+            return
+
+    # A resumed preview may also carry a complete native run and its handoff.
+    # Retain the decision, artifact paths and reconciliation information first.
+    out["details_omitted"] = True
+    for key in ("input_handoff", "changes", "native_import", "scene_creation", "runs",
+                "working_files", "input_assets", "database_references", "output_guards"):
+        out.pop(key, None)
+    if isinstance(plan := out.get("plan"), dict) and "source" in plan:
+        out["plan"] = {**plan, "source": scalars(plan["source"])}
+    for key in ("geometry", "roof_evidence", "request_summary", "plan", "engineering_diff", "wiring_summary"):
+        if fits():
+            return
+        out.pop(key, None)
+
+
 def compact_house_response(payload: dict[str, Any], *, verbose: bool = False) -> dict[str, Any]:
     """Trim redundant run diagnostics/stdout mirrors on house task responses when verbose=False."""
     if verbose or not isinstance(payload, dict):
@@ -290,7 +383,9 @@ def compact_house_response(payload: dict[str, Any], *, verbose: bool = False) ->
                 }
             slim_runs.append(item)
         out["runs"] = slim_runs
-    if isinstance(roof := out.get("roof_evidence"), dict) and isinstance(mapping := roof.get("module_mapping"), dict):
+    if isinstance(out.get("geometry_audit"), dict):
+        _compact_audited_house(out)
+    elif isinstance(roof := out.get("roof_evidence"), dict) and isinstance(mapping := roof.get("module_mapping"), dict):
         compact = {k: v for k, v in mapping.items() if k not in ("modules", "strings", "issues")}
         contact_modules = [module for module in mapping["modules"] if module["obstacle_contacts"]]
         compact["module_samples"] = (contact_modules or mapping["modules"])[:4]

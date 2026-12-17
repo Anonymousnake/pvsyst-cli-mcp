@@ -395,6 +395,46 @@ def make_support_plane_mesh(
     return {"name": name, "vertices": verts, "triangles": [[0, 1, 2], [0, 2, 3]]}
 
 
+def layout_coordinate_transform(
+    *, mode: str, uv_center: tuple[float, float], mesh_ctx: dict[str, Any] | None,
+    roof_azimuth_deg: float, applied_azimuth_deg: float, auto_optimized: bool,
+    roof_tilt_deg: float, eave_height_m: float, min_y: float,
+) -> dict[str, Any]:
+    """Describe the actual packing pivot, not a bounding-box or an area centroid."""
+    u, v = uv_center
+    origin_xy = list(mesh_ctx["origin_3d"][:2]) if mesh_ctx else [0.0, 0.0]
+    world = [origin_xy[0] + u, origin_xy[1] + v]
+    out = {
+        "mode": mode, "uv_center_xy": [u, v], "origin_3d_xy": origin_xy,
+        "roof_azimuth_deg": roof_azimuth_deg, "applied_azimuth_deg": applied_azimuth_deg,
+        "rot_delta_deg": applied_azimuth_deg - roof_azimuth_deg,
+        "auto_optimized": auto_optimized,
+    }
+    if mode == "roof_flat_dome":
+        out["east_azimuth_deg"] = applied_azimuth_deg
+    if mode == "roof_flush":
+        # Existing mesh V is an along-slope distance. Parametric V is plan Y.
+        if mesh_ctx:
+            basis = {k: list(mesh_ctx[k]) for k in ("origin_3d", "u_hat", "v_hat", "normal")}
+            world = [
+                basis["origin_3d"][k] + u * basis["u_hat"][k] + v * basis["v_hat"][k]
+                for k in (0, 1)
+            ]
+            basis["v_coordinate"] = "along_slope"
+        else:
+            a = math.radians(roof_tilt_deg)
+            basis = {
+                "origin_3d": [0.0, 0.0, eave_height_m - min_y * math.tan(a)],
+                "u_hat": [1.0, 0.0, 0.0], "v_hat": [0.0, math.cos(a), math.sin(a)],
+                "normal": [0.0, -math.sin(a), math.cos(a)], "v_coordinate": "plan_y",
+                "v_scale": 1.0 / math.cos(a),
+            }
+        out["plane_basis"] = basis
+    out["rotation_center_xy"] = world.copy()
+    out["world_center_xy"] = world
+    return out
+
+
 def rotate_obstacles_xy(obstacles: list[dict[str, Any]], cx: float, cy: float, deg: float) -> list[dict[str, Any]]:
     def _rot_pt(pt: list[float]) -> list[float]:
         rx, ry = rotate_xy(pt[0] - cx, pt[1] - cy, deg)

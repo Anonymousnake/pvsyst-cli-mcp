@@ -16,6 +16,8 @@ from pvsyst_auto.pvobject import objects
 from pvsyst_auto.native.cli import PVsystError, build_monthly_weather_csv
 from pvsyst_auto.project.paths import workspace_file, write_json
 from pvsyst_auto.results import fingerprint
+from ._met_calendar import MET_HEADER_LIMIT as MET_HEADER_LIMIT
+from ._met_calendar import declared_fields, parse_met_dates, read_object_prefix
 from ._monthly_bias import calibrated_rows, calibration, checked_calibration, site_report
 from ._native_validation import COUNTRY_LABELS, check_country_label, native_load_blockers
 
@@ -405,8 +407,6 @@ MEF_TEMPLATE = """PVObject_=pvMeteoFormat
 End of PVObject pvMeteoFormat
 """
 
-MET_HEADER_LIMIT = 256 * 1024
-
 def render_mef(step_minutes: int = 60) -> str:
     """Render a pvMeteoFormat (.MEF) definition for hourly or sub-hourly (5/10/15/30/60 min) CSVs."""
     if type(step_minutes) is not int or step_minutes not in SUPPORTED_STEP_MINUTES:
@@ -417,58 +417,6 @@ def render_mef(step_minutes: int = 60) -> str:
                                  f"Comment=Standard {step_minutes}-minute sub-hourly import, fixed local standard time")
                         .replace("MeasureStep=60", f"MeasureStep={step_minutes}"))
 
-def read_object_prefix(path, limit=MET_HEADER_LIMIT):
-    """Parse owning Key=Value declarations from the leading prefix of a PVsyst object file."""
-    with path.open("rb") as stream:
-        data = stream.read(limit)
-    segments, section, stop = {"root": {}, "SiteMet": {}}, "root", None
-    for index, raw_line in enumerate(data.split(b"\n"), start=1):
-        line = raw_line[3:].rstrip(b"\r") if index == 1 and raw_line.startswith(b"\xef\xbb\xbf") else raw_line.rstrip(b"\r")
-        try:
-            text = line.decode("utf-8")
-        except UnicodeDecodeError:
-            try:
-                text = line.decode("cp1252")
-            except UnicodeDecodeError:
-                stop = {"line": index, "reason": "undecodable data"}
-                break
-        if any(ord(c) < 32 and c != "\t" for c in text):
-            stop = {"line": index, "reason": "binary or control data"}
-            break
-        text = text.strip()
-        if not text:
-            continue
-        if text.startswith("End of PVObject"):
-            if text.split()[-1] == "pvMeteo":
-                stop = {"line": index, "reason": "end of the pvMeteo object"}
-                break
-            section = "root"
-            continue
-        if "=" not in text:
-            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", text) and text != "EndTags":
-                segments[section].setdefault(text, []).append({"line": index, "value": ""})
-                continue
-            stop = {"line": index, "reason": "first non owning-field line: " + text[:60]}
-            break
-        key, _, value = text.partition("=")
-        key, value = key.strip(), value.strip()
-        if key == "PVObject_":
-            continue
-        if key.startswith("PVObject_"):
-            if key.startswith("PVObject_SiteMet"):
-                section = "SiteMet"
-                continue
-            stop = {"line": index, "reason": "unknown nested object, not treated as an owning field: " + key[:60]}
-            break
-        if key.startswith("VarMeteo, list of"):
-            stop = {"line": index, "reason": "start of the measured value lists, after the declarations"}
-            break
-        segments[section].setdefault(key, []).append({"line": index, "value": value})
-    return segments, stop
-
-def declared_fields(segments, section, wanted):
-    return {k: entries for k, entries in segments.get(section, {}).items() if k in wanted}
-
 def first_value(fields, key):
     entries = fields.get(key)
     return entries[0]["value"] if entries else None
@@ -476,25 +424,8 @@ def first_value(fields, key):
 def inspect_met_calendar(path, year):
     """Check annual range declarations only without decoding native weather arrays."""
     segments, _ = read_object_prefix(path)
-    fields = declared_fields(segments, "root", ("DateDebF", "DateFinF"))
-    report = {"requested_year": year, "coverage": "unverified", "declarations": fields, "issues": [], "warnings": []}
-    dates = {}
-    for key in ("DateDebF", "DateFinF"):
-        entries = fields.get(key, ())
-        if len(entries) > 1:
-            report["issues"].append(f"Native MET declares {key} more than once")
-            continue
-        if not entries:
-            report["warnings"].append(f"Native MET {key} is missing; annual coverage remains unverified")
-            continue
-        for fmt in ("%d/%m/%y %H:%M", "%d/%m/%Y %H:%M"):
-            try:
-                dates[key] = datetime.strptime(entries[0]["value"], fmt)
-                break
-            except ValueError:
-                continue
-        if key not in dates:
-            report["warnings"].append(f"Native MET {key} format is unreadable; annual coverage remains unverified")
+    fields, dates, issues, warnings = parse_met_dates(segments)
+    report = {"requested_year": year, "coverage": "unverified", "declarations": fields, "issues": issues, "warnings": warnings}
     if report["issues"] or len(dates) != 2:
         return report
     begin, end = dates["DateDebF"], dates["DateFinF"]
