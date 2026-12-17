@@ -294,6 +294,7 @@ def pvsyst_list_components(
     max_power_w: StrictNum | None = None,
     bifacial: StrictBool | None = None,
     min_system_voltage_v: StrictNum | None = None,
+    voltage_standard: Literal["IEC", "UL"] | None = None,
     min_mppt: StrictInt | None = None,
     manufacturer: StrictStr | None = None,
 ) -> dict:
@@ -303,6 +304,7 @@ def pvsyst_list_components(
         min_power_w=min_power_w, max_power_w=max_power_w,
         bifacial=bifacial, min_system_voltage_v=min_system_voltage_v,
         min_mppt=min_mppt, manufacturer=manufacturer,
+        **({"voltage_standard": voltage_standard} if voltage_standard is not None else {}),
     )
 
 
@@ -376,8 +378,9 @@ def pvsyst_build_sourced_component(
             "status": draft["status"], "extracted_count": draft.get("extracted_count", 0),
             "missing_required_fields": draft.get("missing_required_fields", []),
             "physics_issues": draft.get("physics_issues", []),
+            **({k: draft[k] for k in ("selected_model_column", "ambiguities", "missing_bindable_fields") if k in draft}),
         }
-        if draft["status"] == "needs_ocr_or_vision" and not decl_dump:
+        if draft["status"] in ("needs_ocr_or_vision", "ambiguous_model", "incomplete_citations") and not decl_dump:
             return draft
         for sk, sv in (draft.get("sources") or {}).items():
             src_dump.setdefault(sk, sv)

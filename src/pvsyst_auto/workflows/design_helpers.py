@@ -60,6 +60,7 @@ def build_explicit_subarrays_plan(
     beta_voc_pct_per_c: float | None = None,
     beta_vmp_pct_per_c: float | None = None,
     alpha_isc_pct_per_c: float | None = None,
+    electrical_basis=None,
 ) -> dict[str, Any]:
     """Validate explicit mixed/asymmetric subarray wiring (e.g. 16x14 + 2x7 on 1 shared inverter) into a capacity plan."""
     from pvsyst_auto.engineering.sizing import (
@@ -74,13 +75,10 @@ def build_explicit_subarrays_plan(
 
     if not isinstance(raw_subarrays, list) or not raw_subarrays:
         raise ValueError("spec.subarrays must be a non-empty list")
-    if voltage_standard not in ("IEC", "UL"):
-        raise ValueError("voltage_standard must be 'IEC' or 'UL'")
-    t_min = finite_number(min_ambient_c, "min_ambient_c", minimum=-60.0, maximum=40.0)
-    t_op_min = finite_number(min_operating_c, "min_operating_c", minimum=-60.0, maximum=50.0)
-    t_op_max = finite_number(max_operating_c, "max_operating_c", minimum=10.0, maximum=100.0)
-    if not (t_min <= t_op_min <= t_op_max):
-        raise ValueError("Require min_ambient_c <= min_operating_c <= max_operating_c")
+    from pvsyst_auto.engineering._sizing_basis import sizing_basis, provenance
+    basis = sizing_basis(electrical_basis, voltage_standard, min_ambient_c, min_operating_c, max_operating_c)
+    voltage_standard = basis.voltage_standard
+    t_min, t_op_min, t_op_max = basis.min_ambient_temp_c, basis.winter_oper_temp_c, basis.summer_oper_temp_c
 
     pan_fields = _pan_physical_fields(store, pan_info)
     pan_elec = pan_info.get("electrical") or {}
@@ -92,8 +90,10 @@ def build_explicit_subarrays_plan(
     isc_stc = _pan_float(pan_fields, "ISC", "Isc")
     if pnom_mod_w is None or pnom_mod_w <= 0:
         raise ValueError("Selected PAN module does not declare positive PNom")
-    v_max_key = "VMax" + ("UL" if voltage_standard == "UL" else "IEC")
-    v_max_mod = _ond_field(pan_elec, v_max_key) or _pan_float(pan_fields, v_max_key, "VMaxIEC", "VMaxUL")
+    v_max_key = basis.rating_key
+    v_max_mod = _ond_field(pan_elec, v_max_key) or _pan_float(pan_fields, v_max_key)
+    if v_max_mod is None or v_max_mod <= 0:
+        raise ElectricalLimitError(f"Selected PAN module does not declare positive {v_max_key}")
     pnom_ac_kw = _ond_pnom_kw(ond_elec)
     mppt_per_inv = _mppt_inputs(ond_elec)
     vabs_max = _ond_field(ond_elec, "VAbsMax")
@@ -348,7 +348,7 @@ def build_explicit_subarrays_plan(
         "status": "ready",
         "explicit_subarrays": True,
         "electrical_checks": {
-            "voltage_standard": voltage_standard,
+            **provenance(basis, assumptions, beta_voc_pct_per_c, beta_vmp_pct_per_c, alpha_isc_pct_per_c, declared=bool(declared_envelope)),
             "maximum_string_voc_v": max(a["n_mod_serie"] for a in allocations) * cold_voc_mod if cold_voc_mod else None,
             "voltage_limit_v": v_abs_limit,
             "beta_voc_pct_per_c": beta_voc_pct,

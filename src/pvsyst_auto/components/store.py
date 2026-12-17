@@ -371,6 +371,7 @@ class ComponentStore:
             text = self._text(kind, data)[1]
             result["editable_fields"] = sorted(EDITABLE[kind])
             if kind == "PAN":
+                result["specs"] = self._extract_specs(kind, text)
                 result["scalar_aliases"] = PAN_ALIASES
             if kind == "REV":
                 result["curves"] = {"items": [], "truncated": False}
@@ -424,9 +425,12 @@ class ComponentStore:
             flags_raw = (fields.get("Flags") or [""])[0]
             flag_bifi = bool(re.fullmatch(r"\$[0-9a-fA-F]{1,8}", flags_raw) and (int(flags_raw[1:], 16) & 0x00800000))
             specs["bifacial"] = bool(flag_bifi or (specs.get("bifaciality_factor") is not None and specs["bifaciality_factor"] > 0))
-            vmax = max((v for v in (self._parse_float(fields.get("VMaxIEC")), self._parse_float(fields.get("VMaxUL"))) if v is not None), default=None)
+            for raw, key in (("VMaxIEC", "v_max_iec"), ("VMaxUL", "v_max_ul")):
+                if (voltage := self._parse_float(fields.get(raw))) is not None:
+                    specs[key] = voltage
+            vmax = max((specs[k] for k in ("v_max_iec", "v_max_ul") if k in specs), default=None)
             if vmax is not None:
-                specs["vmax_v"] = vmax
+                specs["vmax_v"] = specs["max_system_voltage_v"] = vmax
         elif kind == "OND":
             if "pnom_ac_kw" in specs:
                 specs["pnom_w"] = round(specs["pnom_ac_kw"] * 1000.0, 2)
@@ -479,7 +483,10 @@ class ComponentStore:
     def list(self, kind: str, library: str = "workspace", query: str = "", offset: int = 0, limit: int = 100, *,
              min_power_w: float | None = None, max_power_w: float | None = None, bifacial: bool | None = None,
              min_system_voltage_v: float | None = None, min_mppt: int | None = None, manufacturer: str | None = None,
-             persist_index: bool = False) -> dict:
+             persist_index: bool = False, voltage_standard: str | None = None) -> dict:
+        if voltage_standard not in (None, "IEC", "UL"):
+            raise ValueError("voltage_standard must be IEC or UL")
+        voltage_key = {None: "vmax_v", "IEC": "v_max_iec", "UL": "v_max_ul"}[voltage_standard]
         kind = self._kind(kind)
         if offset < 0 or not 1 <= limit <= 200:
             raise ValueError("Offset must be >= 0 and limit between 1 and 200")
@@ -527,6 +534,9 @@ class ComponentStore:
                 for (p, ckey), item in zip(uncached, scanned):
                     if item is not None:
                         fmt, mfr, mdl, specs = item
+                        # Older native builds returned only vmax_v. Re-read those files once.
+                        if kind == "PAN" and "vmax_v" in specs and "max_system_voltage_v" not in specs:
+                            continue
                         self._meta_cache[ckey] = {"name": p.name, "format": fmt, "manufacturer": mfr, "model": mdl, "specs": specs}
         all_indexed, matched = [], []
         for path, ckey in files_with_stat:
@@ -545,7 +555,7 @@ class ComponentStore:
                 if bifacial is not None and specs.get("bifacial") is not bifacial:
                     continue
                 if min_system_voltage_v is not None:
-                    vmax = specs.get("vmax_v") if kind == "PAN" else specs.get("vabs_max_v")
+                    vmax = specs.get(voltage_key) if kind == "PAN" else specs.get("vabs_max_v")
                     if vmax is None or vmax < min_system_voltage_v:
                         continue
                 if min_mppt is not None and ((mppt := specs.get("nb_mppt")) is None or mppt < min_mppt):

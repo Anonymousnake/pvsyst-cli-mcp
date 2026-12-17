@@ -6,6 +6,7 @@ from functools import partial
 import math
 from pathlib import Path
 import re
+from pvsyst_auto.engineering._sizing_basis import sizing_basis, provenance
 
 from pvsyst_auto.pvobject import objects, pan_validation_fields, replace_value, root_block
 from pvsyst_auto.components.store import electrical_inventory
@@ -662,6 +663,7 @@ def inspect_pan_ond_envelope(
     min_ambient_c: float = -10.0, min_operating_c: float = 0.0, max_operating_c: float = 65.0,
     max_dc_ac_ratio: float = 1.6, beta_voc_pct_per_c: float | None = None,
     beta_vmp_pct_per_c: float | None = None, alpha_isc_pct_per_c: float | None = None,
+    electrical_basis=None,
 ) -> dict[str, Any]:
     """Check PAN/OND voltage envelope and MPPT current limits without requiring a target DC/AC sizing fit."""
     env: dict[str, Any] = {"status": "blocked", "issues": []}
@@ -672,20 +674,16 @@ def inspect_pan_ond_envelope(
         return env
 
     try:
-        if voltage_standard not in ("IEC", "UL"):
-            raise ValueError("voltage_standard must be 'IEC' or 'UL'")
-        t_min, t_op_min, t_op_max = (_finite(min_ambient_c, "min_ambient_c", minimum=-60.0, maximum=40.0),
-                                     _finite(min_operating_c, "min_operating_c", minimum=-60.0, maximum=50.0),
-                                     _finite(max_operating_c, "max_operating_c", minimum=10.0, maximum=100.0))
-        if not (t_min <= t_op_min <= t_op_max):
-            raise ValueError("Require min_ambient_c <= min_operating_c <= max_operating_c")
+        basis = sizing_basis(electrical_basis, voltage_standard, min_ambient_c, min_operating_c, max_operating_c)
+        voltage_standard = basis.voltage_standard
+        t_min, t_op_min, t_op_max = basis.min_ambient_temp_c, basis.winter_oper_temp_c, basis.summer_oper_temp_c
         max_ratio = _finite(max_dc_ac_ratio, "max_dc_ac_ratio", minimum=0.5, maximum=2.5)
         pan_path, pan_lib, pan_text = _resolve_loose_component(store.components, "PAN", pan_name)
         ond_path, ond_lib, ond_text = _resolve_loose_component(store.components, "OND", ond_name)
         pan_elec, ond_elec, pan_fields = electrical_inventory("PAN", pan_text), electrical_inventory("OND", ond_text), pan_validation_fields(pan_text)
         _require_crystalline_estimate(pan_fields)
         _req = lambda inv, name, kind: float(inv["fields"][name]["value"]) if isinstance((inv.get("fields") or {}).get(name), dict) and inv["fields"][name].get("status") == "declared" else (_ for _ in ()).throw(ValueError(f"{kind} does not declare a valid positive {name}"))
-        pnom_w, voc, vmp, imp, isc, v_max_mod = (_req(pan_elec, k, "PAN") for k in ("PNom", "Voc", "Vmp", "Imp", "ISC", "VMax" + voltage_standard))
+        pnom_w, voc, vmp, imp, isc, v_max_mod = (_req(pan_elec, k, "PAN") for k in ("PNom", "Voc", "Vmp", "Imp", "ISC", basis.rating_key))
         pnom_ac, vmpp_min, vmpp_max, vabs_max = (_req(ond_elec, k, "OND") for k in ("PNomConv", "VMppMin", "VMPPMax", "VAbsMax"))
         nb_mppt_f = (ond_elec.get("fields") or {}).get("NbMPPT") or {}
         nb_mppt = max(1, int(nb_mppt_f["value"]) if nb_mppt_f.get("status") == "declared" else 1)
@@ -717,7 +715,7 @@ def inspect_pan_ond_envelope(
         return _issue("voltage_window", f"No feasible series count: hot Vmp requires >= {min_s} modules (VMppMin={vmpp_min} V) but cold Voc/Vmp caps at <= {max_s} modules (Vmax={v_abs} V, VMPPMax={vmpp_max} V)")
     if (max_par := int(min(100, mppt_op_a / mod_op_a, mppt_sc_a / mod_sc_a))) < 1:
         return _issue("current_window", f"Module current ({mod_op_a} A / {mod_sc_a} A) exceeds MPPT limit ({mppt_op_a} A)")
-    return {"status": "ready", "feasible_series_range": [min_s, max_s], "max_parallel_per_mppt": max_par, "issues": []}
+    return {**provenance(basis, assumptions, beta_voc_pct_per_c, beta_vmp_pct_per_c, alpha_isc_pct_per_c), "status": "ready", "feasible_series_range": [min_s, max_s], "max_parallel_per_mppt": max_par, "issues": []}
 
 
 def suggest_sizing(
@@ -726,6 +724,7 @@ def suggest_sizing(
     min_dc_ac_ratio: float = 0.85, max_dc_ac_ratio: float = 1.25, capacity_tolerance_pct: float = 8.0,
     beta_voc_pct_per_c: float | None = None, beta_vmp_pct_per_c: float | None = None, alpha_isc_pct_per_c: float | None = None,
     allow_asymmetric_mppt: bool = True, require_even_strings: bool = False,
+    electrical_basis=None,
 ) -> dict:
     """Estimate a safe electrical capacity envelope and recommended string/inverter layout from PAN/OND."""
     result = {"status": "blocked", "estimated": True, "requires_review": True, "issues": [], "assumptions": [], "recommended": None, "capacity": None}
@@ -738,13 +737,9 @@ def suggest_sizing(
         target = _finite(target_dc_kw, "target_dc_kw", minimum=0.0, strict_min=True)
         if type(allow_asymmetric_mppt) is not bool:
             raise ValueError("allow_asymmetric_mppt must be a strict boolean")
-        if voltage_standard not in ("IEC", "UL"):
-            raise ValueError("voltage_standard must be 'IEC' or 'UL'")
-        t_min, t_op_min, t_op_max = (_finite(min_ambient_c, "min_ambient_c", minimum=-60.0, maximum=40.0),
-                                     _finite(min_operating_c, "min_operating_c", minimum=-60.0, maximum=50.0),
-                                     _finite(max_operating_c, "max_operating_c", minimum=10.0, maximum=100.0))
-        if not (t_min <= t_op_min <= t_op_max):
-            raise ValueError("Require min_ambient_c <= min_operating_c <= max_operating_c")
+        basis = sizing_basis(electrical_basis, voltage_standard, min_ambient_c, min_operating_c, max_operating_c)
+        voltage_standard = basis.voltage_standard
+        t_min, t_op_min, t_op_max = basis.min_ambient_temp_c, basis.winter_oper_temp_c, basis.summer_oper_temp_c
         min_ratio, max_ratio = _finite(min_dc_ac_ratio, "min_dc_ac_ratio", minimum=0.5, maximum=2.0), _finite(max_dc_ac_ratio, "max_dc_ac_ratio", minimum=0.5, maximum=2.5)
         if not (min_ratio <= max_ratio):
             raise ValueError("min_dc_ac_ratio must be <= max_dc_ac_ratio")
@@ -774,7 +769,7 @@ def suggest_sizing(
         return float(entry["value"])
 
     try:
-        pnom_w, voc, vmp, imp, isc, v_max_mod = (_req(pan_elec, k, "PAN") for k in ("PNom", "Voc", "Vmp", "Imp", "ISC", "VMax" + voltage_standard))
+        pnom_w, voc, vmp, imp, isc, v_max_mod = (_req(pan_elec, k, "PAN") for k in ("PNom", "Voc", "Vmp", "Imp", "ISC", basis.rating_key))
         pnom_ac, vmpp_min, vmpp_max, vabs_max = (_req(ond_elec, k, "OND") for k in ("PNomConv", "VMppMin", "VMPPMax", "VAbsMax"))
         nb_mppt_field = (ond_elec.get("fields") or {}).get("NbMPPT") or {}
         nb_mppt = max(1, int(nb_mppt_field["value"]) if nb_mppt_field.get("status") == "declared" else 1)
@@ -820,6 +815,8 @@ def suggest_sizing(
         mppt_sc_a = round(declared_uniform_isc_a, 3)
         assumptions.append(f"Capped per-MPPT short-circuit limit to declared OND IscMax={mppt_sc_a:g} A")
 
+    result.update(provenance(basis, assumptions, beta_voc_pct_per_c, beta_vmp_pct_per_c, alpha_isc_pct_per_c))
+    assumptions.append("Provisional MPPT current limits estimated from converter; verify against datasheet.")
     v_abs_limit = min(vabs_max, v_max_mod)
     min_series, max_series = max(1, math.ceil(vmpp_min / hot_vmp)), min(100, math.floor(min(vmpp_max / cold_vmp, v_abs_limit / cold_voc)))
     if min_series > max_series:

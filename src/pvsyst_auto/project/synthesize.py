@@ -851,9 +851,16 @@ def _infer_house_orientations_and_subarrays(request: dict, pocket: dict) -> tupl
     return orientations, subarrays
 
 
-def synthesize_house_source(store, components, request: dict) -> dict:
+def synthesize_house_source(store, components, request: dict, *, limits=None, electrical_basis=None) -> dict:
     """Synthesize a clean zero-template (.PRJ, .VC0) source for run_house_task."""
     from pvsyst_auto.scene.author import house_profile
+    from pvsyst_auto.engineering._sizing_basis import resolve_electrical_basis
+
+    supplied = request.get("electrical_basis")
+    if electrical_basis is not None and supplied is not None:
+        if resolve_electrical_basis(electrical_basis) != resolve_electrical_basis(supplied):
+            raise ValueError("Conflicting house electrical_basis")
+    basis = resolve_electrical_basis(supplied if electrical_basis is None else electrical_basis, limits=limits)
 
     site_name, met_name = request.get("site_name"), request.get("met_name")
     if not isinstance(site_name, str) or not site_name.strip():
@@ -868,7 +875,10 @@ def synthesize_house_source(store, components, request: dict) -> dict:
         store, project_comment=f"{Path(request['new_project']).stem} (zero-template)",
         variant_comment=request["variant_name"], site_name=site_name, met_name=met_name,
         orientations=orientations, subarrays=subarrays, pan_name=request.get("pan_name"),
-        ond_name=request.get("ond_name"), with_bom=True,
+        ond_name=request.get("ond_name"), with_bom=True, limits=basis.limits,
     )
     synth["synthesized"] = True
     return synth
+
+
+synthesize_house_project_files = synthesize_house_source

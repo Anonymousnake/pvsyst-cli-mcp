@@ -30,6 +30,7 @@ from pvsyst_auto.workflows.repower import (
     should_use_repower_pipeline,
 )
 from pvsyst_auto.workflows.repower_baseline import preflight_repower_economics
+from pvsyst_auto.workflows._house_assets import inventory_for_record, model_references, verify_inventory
 from pvsyst_auto.workflows._change_evidence import baseline_files, change_evidence, difference_table
 from pvsyst_auto.validation import CLI_TRACKING_BUILDS
 ASSET_FOLDERS = {"Sites": (".SIT",), "Meteo": (".MET",), "ComposPV/PVmodules": (".PAN",),
@@ -59,8 +60,19 @@ def _asset_path(store, asset):
 def _check_assets(store, record):
     assets = record.get("input_assets")
     if not isinstance(assets, dict) or not {"site", "meteo"} <= set(assets): raise ValueError("Run input asset record is incomplete")
-    for asset in assets.values():
+    is_house = record.get("operation") == "engineering_house"
+    for label, asset in assets.items():
+        if is_house and label in ("PAN", "OND"): continue  # verified by the case-normalized inventory instead
         if fingerprint(_asset_path(store, asset)) != asset["sha256"]: raise ValueError("A bound run input has changed: " + asset["name"])
+    if is_house:
+        refs = model_references(store._read(store._path(record["working_project"], record["working_variant"])))
+        inventory = inventory_for_record(store.components, record, refs)
+        verify_inventory(store.components, inventory, refs)
+        for kind in ("PAN", "OND"):
+            if kind in assets and not any(a.key()[:2] == (kind, assets[kind]["name"].casefold())
+                and a.sha256 == assets[kind]["sha256"] and a.library == assets[kind]["library"] for a in inventory.by_kind(kind)):
+                raise ValueError(f"Legacy {kind} input conflicts with the house component inventory")
+        return inventory
     for reference in record.get("database_references", []):
         kind, name = reference["kind"], reference["name"]
         if kind not in ("PAN", "OND", "BTR"): raise ValueError("Unsupported database reference")
@@ -179,7 +191,9 @@ def load_engineering_run(store, manifest_name, *, project=None, variant=None, cs
             if store.inspect_project(actual_project)["files"] != record["working_files"]:
                 raise ValueError("The saved project has changed since this native run")
             if record.get("operation") == "engineering_house": _check_house_run(store, record, path, actual_project, actual_variant)
-            _check_assets(store, record)
+            inventory = _check_assets(store, record)
+            if inventory is not None:
+                record.setdefault("component_inventory", inventory.to_manifest_dict())
             for kind in run_output_kinds(record):
                 target = _result_path(store, record, kind)
                 if kind == "csv" and csv_name is not None and target.name.casefold() != csv_name.casefold():
@@ -716,7 +730,10 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
                     if folder == "Projects": payloads[name] = store._read(path)
                     elif run.get("operation") == "engineering_house" and name.casefold() == ("Results/" + binding["run_manifest_name"]).casefold():
                         raw_manifest = path.read_bytes()
-                        if json.loads(raw_manifest) != run: raise ValueError("House task manifest changed before it was packaged")
+                        original = json.loads(raw_manifest)
+                        # A legacy binding is projected in memory, never written into the original run.
+                        original.setdefault("component_inventory", run["component_inventory"])
+                        if original != run: raise ValueError("House task manifest changed before it was packaged")
                         payloads[name] = raw_manifest
                 for dependency in handoff.get("external_dependencies", []):
                     if dependency not in external_dependencies: external_dependencies.append(dependency)
@@ -782,7 +799,8 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
                         before.pop("Results/" + prev_path.name, None)
                         omitted_red_artifacts.append(prev_path.name)
             differences = difference_table(bindings, _table, _cell)
-            review = (any(row["readback"] == "mismatch" for b in bindings for row in change_evidence(b["task"]))
+            incomplete_assets = any(b["task"].get("component_inventory", {}).get("retrospective_evidence_incomplete") for b in bindings)
+            review = (incomplete_assets or any(row["readback"] == "mismatch" for b in bindings for row in change_evidence(b["task"]))
                       or any(item["task"]["status"] == "needs_review" or item["task"]["input_handoff"].get("status") == "needs_review" for item in bindings)
                       or bool(comparison and (comparison["status"] == "needs_review" or comparison.get("review_items")))
                       or exporter_gate_blocked
@@ -805,6 +823,7 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
                 status="ready", task_status=task["status"], task_stage=task["stage"],
                 task_native_consumption_verified=task.get("native_consumption_verified") is True,
                 included_files=["summary.md", "inputs.md", "differences.md", "replay.json", *sources, *audit_files], external_dependencies=external_dependencies,
+                **({"retrospective_evidence_incomplete": True} if incomplete_assets else {}),
                 review_required=review, comparison_status=comparison["status"] if comparison else None,
                 comparison_name=comparison_name,
                 scenarios=[{k: v for k, v in b.items() if k != "task"} | {"task_status": b["task"]["status"]} for b in bindings],

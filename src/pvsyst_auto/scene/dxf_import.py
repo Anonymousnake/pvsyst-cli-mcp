@@ -8,6 +8,13 @@ from typing import Any
 
 from pvsyst_auto._accel import require_rust_core
 from pvsyst_auto.project.paths import workspace_file
+from pvsyst_auto.scene._cad_coverage import (
+    CadCoverage,
+    DXF_DEFAULT_OBSTACLE_HEIGHT_M,
+    check_obstacle_capacity,
+    dxf_units_name,
+    select_dxf_boundary,
+)
 from pvsyst_auto.scene.author import MAX_OBSTACLES, obstacle_profiles
 from pvsyst_auto.scene.dxf_geometry import (
     _apply_mat,
@@ -217,6 +224,9 @@ def parse_ascii_dxf(workspace: Path, dxf_name: str, *, dxf_layers: dict[str, Any
     terrain_pts: list[tuple[float, float, float]] = []
     layers_seen: set[str] = set()
     used_obs: set[str] = set()
+    boundary_items: list[tuple[str, list[tuple[float, float]], bool]] = []
+    fallback_items: list[tuple[str, list[tuple[float, float]], bool]] = []
+    coverage = CadCoverage("dxf", dxf_units_name(insunits_code), scale, {"unit_scale": scale, "insunits_code": insunits_code})
 
     def _add_face_obs(layer: str, corners: list[tuple[float, float, float]], indices: list[int]) -> None:
         verts, faces = obs_faces_by_layer.setdefault(layer, ([], []))
@@ -233,28 +243,43 @@ def parse_ascii_dxf(workspace: Path, dxf_name: str, *, dxf_layers: dict[str, Any
                     seen.add(key)
                     faces.append(tri)
 
-    def _route_closed(pts3: list[tuple[float, float, float]], ext: tuple[float, float, float], role: str | None, idx_tag: int) -> None:
+    def _route_closed(pts3: list[tuple[float, float, float]], ext: tuple[float, float, float], role: str | None, idx_tag: int, layer: str = "0") -> None:
         if role == "obstacles":
-            if len(obstacles) < MAX_OBSTACLES:
-                if any(abs(c) > 0.0 for c in ext):
-                    prism = _extrude_3d_prism(pts3, ext)
+            assumed_h = False
+            if any(abs(c) > 0.0 for c in ext):
+                prism = _extrude_3d_prism(pts3, ext)
+            else:
+                zs_p = [p[2] for p in pts3]
+                zmin, zmax = min(zs_p), max(zs_p)
+                dz = zmax - zmin
+                if dz > 0.0:
+                    z_base, h = zmin, dz
+                elif zmin > 0.0:
+                    z_base, h = 0.0, zmin
+                elif zmin < 0.0:
+                    z_base, h = zmin, 0.0
                 else:
-                    zs_p = [p[2] for p in pts3]
-                    zmin, zmax = min(zs_p), max(zs_p)
-                    dz = zmax - zmin
-                    z_base, h = (zmin, dz) if dz > 0.0 else (0.0, zmin) if zmin > 0.0 else (zmin, 0.0) if zmin < 0.0 else (0.0, 4.0)
-                    prism = _extrude_3d_prism([(p[0], p[1], z_base) for p in pts3], (0.0, 0.0, h))
-                if prism is not None:
-                    verts, faces = prism
-                    oname = f"DXF_Obs_{idx_tag}"
-                    while oname.casefold() in used_obs: oname += "_1"
-                    used_obs.add(oname.casefold())
-                    obstacles.append({"kind": "mesh", "name": oname, "vertices": verts, "triangles": faces})
+                    z_base, h, assumed_h = 0.0, DXF_DEFAULT_OBSTACLE_HEIGHT_M, True
+                prism = _extrude_3d_prism([(p[0], p[1], z_base) for p in pts3], (0.0, 0.0, h))
+            if prism is not None:
+                verts, faces = prism
+                oname = f"DXF_Obs_{idx_tag}"
+                while oname.casefold() in used_obs: oname += "_1"
+                used_obs.add(oname.casefold())
+                obstacles.append({"kind": "mesh", "name": oname, "vertices": verts, "triangles": faces})
+                coverage.obstacle(layer, accepted=True, assumed_height=assumed_h)
+            else:
+                coverage.obstacle(layer, accepted=False)
+                coverage.note(layer, "unextrudable_obstacle_prism")
         else:
             pts2 = [(p[0], p[1]) for p in pts3]
             if role == "exclusions": exclusion_polys.append(pts2)
-            elif role == "boundary": boundary_polys.append(pts2)
-            else: fallback_polys.append(pts2)
+            elif role == "boundary":
+                boundary_polys.append(pts2)
+                boundary_items.append((layer, pts2, False))
+            else:
+                fallback_polys.append(pts2)
+                fallback_items.append((layer, pts2, False))
 
     for idx_e, ent in enumerate(entities):
         layer = ent.get("layer", "0")
@@ -271,7 +296,7 @@ def parse_ascii_dxf(workspace: Path, dxf_name: str, *, dxf_layers: dict[str, Any
             auto_closed = not ent["closed"] and len(pts3) >= 4 and close_gap <= 1e-4
             if auto_closed: pts3 = pts3[:-1]
             if (ent["closed"] or auto_closed) and len(pts3) >= 3:
-                _route_closed(pts3, ext, role, idx_e + 1)
+                _route_closed(pts3, ext, role, idx_e + 1, layer)
             elif len(pts3) >= 2: open_chains.setdefault((layer.casefold(), role), []).append((pts3, ext))
         elif t == "POLYFACE":
             v_pts = [(x * scale, y * scale, z * scale) for x, y, z in ent["pts3"]]
@@ -290,18 +315,20 @@ def parse_ascii_dxf(workspace: Path, dxf_name: str, *, dxf_layers: dict[str, Any
         elif t == "POINT" and role in ("terrain", None): terrain_pts.append((ent["x"] * scale, ent["y"] * scale, ent["z"] * scale))
 
     stitch_tag = len(entities)
-    for (_, role), chains in open_chains.items():
+    for (lyr_key, role), chains in open_chains.items():
         for stitched_pts3, stitched_ext in _stitch_open_loops(chains, match_3d=(role == "obstacles")):
             stitch_tag += 1
-            _route_closed(stitched_pts3, stitched_ext, role, stitch_tag)
+            _route_closed(stitched_pts3, stitched_ext, role, stitch_tag, lyr_key)
 
     for lyr, (verts, faces) in obs_faces_by_layer.items():
-        if faces and len(obstacles) < MAX_OBSTACLES:
+        if faces:
             oname = re.sub(r"\s+", "_", lyr)[:40] or "DXF_Mesh"
             while oname.casefold() in used_obs:
                 oname += "_1"
             used_obs.add(oname.casefold())
             obstacles.append({"kind": "mesh", "name": oname, "vertices": verts, "triangles": faces})
+            coverage.obstacle(lyr, accepted=True)
+    check_obstacle_capacity(len(obstacles), source=f"DXF {dxf_name!r}")
     if obstacles:
         obstacle_profiles(obstacles)
 
@@ -326,17 +353,16 @@ def parse_ascii_dxf(workspace: Path, dxf_name: str, *, dxf_layers: dict[str, Any
     if exclusion_zones:
         validate_exclusion_zones(exclusion_zones)
 
-    candidates = boundary_polys or fallback_polys
-    if not candidates:
-        raise ValueError(f"No closed boundary polygon found in DXF {dxf_name!r}; verify layer mapping via dxf_layers.boundary")
-    simp_poly, simplified = _simplify_closed_polygon(max(candidates, key=polygon_area), 64)
-    validated = validate_site_polygon(round_closed_polygon(simp_poly, 4))
+    explicit_boundary = bool(isinstance(dxf_layers, dict) and dxf_layers.get("boundary"))
+    validated, simplified = select_dxf_boundary(
+        boundary_items or fallback_items, dxf_name, explicit=explicit_boundary and bool(boundary_items), coverage=coverage,
+    )
     site_polygon = [[x, y] for x, y in validated]
     return {
         "format": "ascii_dxf", "file_name": dxf_name, "unit_scale": scale, "insunits_code": insunits_code,
         "layers": sorted(layers_seen), "entity_counts": entity_counts, "site_polygon": site_polygon,
         "site_area_m2": round(polygon_area(validated), 2), "boundary_simplified": simplified,
-        "exclusion_zones": exclusion_zones, "obstacles": obstacles,
+        "exclusion_zones": exclusion_zones, "obstacles": obstacles, "cad_coverage": coverage.summary(),
         "terrain_points": downsample_xyz_points(terrain_pts) if len(terrain_pts) >= 3 else [],
         "bounds_m": {"min_x": round(min(p[0] for p in site_polygon), 3), "max_x": round(max(p[0] for p in site_polygon), 3),
                      "min_y": round(min(p[1] for p in site_polygon), 3), "max_y": round(max(p[1] for p in site_polygon), 3)},

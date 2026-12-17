@@ -346,13 +346,14 @@ def _validate_pan_ond_envelope(
     ond_name: str,
     n_mod_serie: int | None,
     target_dc_kw: float | None = None,
+    electrical_basis=None,
 ) -> tuple[dict[str, Any] | None, int | None, int | None]:
     """Validate voltage/MPPT envelope via suggest_sizing and return (inv_limits, series_modules, eff_max_parallel)."""
     inv_limits = read_ond_electrical_limits(components, ond_name)
     if inv_limits is None or not _is_readable_pan(components, pan_name):
         return inv_limits, n_mod_serie, (inv_limits["max_parallel_per_mppt"] if inv_limits else None)
     if n_mod_serie is not None:
-        env = inspect_pan_ond_envelope(store, pan_name=pan_name, ond_name=ond_name)
+        env = inspect_pan_ond_envelope(store, pan_name=pan_name, ond_name=ond_name, electrical_basis=electrical_basis)
         if env.get("status") != "ready":
             msgs = [str(i.get("message") or "") for i in (env.get("issues") or ())]
             raise ValueError("Roof auto_layout electrical validation failed: " + ("; ".join(msgs) or "blocked"))
@@ -373,9 +374,7 @@ def _validate_pan_ond_envelope(
         pan_name=pan_name,
         ond_name=ond_name,
         target_dc_kw=eff_target,
-        min_ambient_c=-10.0,
-        min_operating_c=0.0,
-        max_operating_c=65.0,
+        electrical_basis=electrical_basis,
         min_dc_ac_ratio=0.5,
         max_dc_ac_ratio=1.6,
         capacity_tolerance_pct=20.0,
@@ -476,6 +475,7 @@ def _resolve_auto_layout_inputs(store: VariantStore, components, request: dict[s
         inv_limits, inferred_series, eff_max_parallel = _validate_pan_ond_envelope(
             store, components, pan_name=pan_name, ond_name=ond_name,
             n_mod_serie=inferred_series, target_dc_kw=raw_target,
+            electrical_basis=request.get("electrical_basis"),
         )
         if inferred_series is None:
             raise ValueError(
@@ -501,6 +501,10 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
 
     req = copy.deepcopy(request)
     auto_cfg = req["auto_layout"]
+    if req.get("source_project") is None and req.get("electrical_basis") is not None:
+        from dataclasses import asdict
+        from pvsyst_auto.engineering._sizing_basis import resolve_electrical_basis
+        req["electrical_basis"] = asdict(resolve_electrical_basis(req.get("electrical_basis")))
     orig_house = copy.deepcopy(req.get("house"))
     orig_obstacles = copy.deepcopy(req.get("obstacles"))
     orig_shading = req.get("shading_mode")

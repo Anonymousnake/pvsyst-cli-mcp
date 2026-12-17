@@ -8,6 +8,12 @@ from pathlib import Path
 from typing import Any
 
 from pvsyst_auto.project.paths import safe_filename
+from pvsyst_auto.scene._cad_coverage import (
+    CadCoverage,
+    check_obstacle_capacity,
+    merge_obstacles,
+    pvc_obstacle_mesh,
+)
 from pvsyst_auto.scene._pvc_capacity import _infer_grid_counts, pvc_capacity
 from pvsyst_auto.scene.author import MAX_OBSTACLES
 from pvsyst_auto.scene.dxf_import import (
@@ -400,6 +406,11 @@ def parse_pvc_141(
     fixed_tables, tracker_tables, obstacles, terrain_pts, terrain_tris, used_names = [], [], [], [], [], set()
     pending_frames: list[tuple[str, str, dict[str, Any], list[list[float]]]] = []
     instance_count = [0]
+    coverage = CadCoverage(
+        "pvc", unit_name, unit_meter,
+        {"coordinate_system": coordinate_system, "xy_rotated_180_to_pvsyst": flip_180,
+         "hemisphere": "south" if is_south else "north"},
+    )
 
     def _walk(node: ET.Element, parent_m: list[list[float]], depth: int = 0) -> None:
         if depth > MAX_PVC_NODE_DEPTH:
@@ -449,26 +460,19 @@ def parse_pvc_141(
                         t_off = len(terrain_pts)
                         terrain_pts.extend(wpts)
                         terrain_tris.extend((t_off + a, t_off + b, t_off + c) for a, b, c in (geom.get("triangles") or ()))
-                    elif geom["triangles"] and len(obstacles) < MAX_OBSTACLES:
+                    elif geom["triangles"]:
                         uniq, suffix = base_name, 1
                         while uniq.casefold() in used_names:
                             suffix += 1
                             uniq = f"{base_name}_{suffix}"
                         used_names.add(uniq.casefold())
-                        cverts = [[round(v[0], 5), round(v[1], 5), round(v[2], 5)] for v in wpts]
-                        seen_tris: set[tuple[tuple[float, float, float], ...]] = set()
-                        vtris = []
-                        for a, b, c in geom["triangles"]:
-                            pa, pb, pc = tuple(cverts[a]), tuple(cverts[b]), tuple(cverts[c])
-                            cr = _cross(_sub(pb, pa), _sub(pc, pa))
-                            if math.sqrt(_dot(cr, cr)) <= 1e-8:
-                                continue
-                            key = tuple(sorted((pa, pb, pc)))
-                            if key not in seen_tris:
-                                seen_tris.add(key)
-                                vtris.append([a, b, c])
-                        if vtris:
-                            obstacles.append({"kind": "mesh", "name": uniq, "vertices": cverts, "triangles": vtris})
+                        mesh, simplified = pvc_obstacle_mesh(wpts, geom["triangles"], uniq)
+                        if mesh is not None:
+                            obstacles.append(mesh)
+                            coverage.obstacle(gid, accepted=True, simplified=simplified)
+                        else:
+                            coverage.obstacle(gid, accepted=False)
+                            coverage.note(gid, "degenerate_obstacle_triangles")
             elif tag == "node":
                 _walk(ch, m, depth + 1)
 
@@ -476,6 +480,7 @@ def parse_pvc_141(
     for top_node in vis_scene.findall("c:node", ns):
         _walk(top_node, init_m, 0)
 
+    check_obstacle_capacity(len(obstacles), source=f".pvc file {pvc_name!r}")
     if pending_frames:
         from pvsyst_auto.scene._scene_geom_rust import extract_pvc_instances_top_quads
 
@@ -521,7 +526,7 @@ def parse_pvc_141(
         "tables": tables, "obstacles": obstacles, "terrain_points": downsample_xyz_points(terrain_pts) if len(terrain_pts) >= 3 else [],
         **({"terrain_mesh_vertices": t_mesh[0], "terrain_triangles": t_mesh[1]}
            if (t_mesh := (__import__("pvsyst_auto.scene.terrain", fromlist=["dedup_indexed_terrain_mesh"]).dedup_indexed_terrain_mesh(terrain_pts, terrain_tris))) is not None else {}),
-        "warnings": ambiguous_notes,
+        "cad_coverage": coverage.summary(), "warnings": ambiguous_notes,
     }
     if fixed_tables:
         area_f = sum(t["long_shed_m"] * t["larg_shed_m"] for t in fixed_tables)
@@ -537,7 +542,11 @@ def parse_pvc_141(
         summary.update(dominant_axis_azimuth_deg=round(dom_ax, 2), min_phi_deg=min(t["min_phi_deg"] for t in tracker_tables),
                        max_phi_deg=max(t["max_phi_deg"] for t in tracker_tables),
                        pitch_estimate_m=_estimate_pvc_pitch(tracker_tables, tracker=True, az_deg=(-dom_ax if is_south else dom_ax)))
-    return filter_pvc_subset(summary, pvc_subset) if pvc_subset is not None else summary
+    if pvc_subset is not None:
+        filtered = filter_pvc_subset(summary, pvc_subset)
+        filtered["cad_coverage"] = summary["cad_coverage"]
+        return filtered
+    return summary
 
 
 def build_pvc_3d_shading(parsed: dict[str, Any], *, module_name: str, obstacles: list[dict[str, Any]] | None = None,
@@ -635,18 +644,7 @@ def validate_cad_ground_layout(layout: dict, scope: str, mode: str, bad: Any) ->
 
 
 def _merge_obstacles(cad_obs: list[dict[str, Any]], user_obs: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
-    if not cad_obs and not user_obs:
-        return None
-    merged = [*cad_obs]
-    seen = {str(o["name"]).casefold() for o in merged}
-    for obs in user_obs or ():
-        item, name = dict(obs), str(obs.get("name", "UserObstacle"))
-        while name.casefold() in seen:
-            name += "_usr"
-        item["name"] = name
-        seen.add(name.casefold())
-        merged.append(item)
-    return merged[:MAX_OBSTACLES]
+    return merge_obstacles(cad_obs, user_obs)
 
 
 def _merge_exclusion_zones(
@@ -689,7 +687,7 @@ def resolve_cad_synthesis_inputs(
             "mode": "dxf", "site_polygon": parsed["site_polygon"],
             "exclusion_zones": _merge_exclusion_zones(parsed["exclusion_zones"], exclusion_zones),
             "obstacles": _merge_obstacles(parsed["obstacles"], obstacles), "terrain": eff_terrain,
-            "cad_summary": {k: parsed[k] for k in ("format", "file_name", "unit_scale", "insunits_code", "layers", "site_area_m2", "boundary_simplified", "bounds_m")}
+            "cad_summary": {k: parsed[k] for k in ("format", "file_name", "unit_scale", "insunits_code", "layers", "site_area_m2", "boundary_simplified", "bounds_m", "cad_coverage")}
             | {"exclusion_zone_count": len(parsed["exclusion_zones"]), "obstacle_count": len(parsed["obstacles"]), "terrain_point_count": len(parsed["terrain_points"])},
         }
 
@@ -769,7 +767,7 @@ def resolve_cad_synthesis_inputs(
     eff_pitch = raw_pitch if (raw_pitch is not None and raw_pitch > coll_w) else max(pitch_m, coll_w + 0.5)
     cad_summary = {k: parsed[k] for k in ("format", "file_name", "scene_kind", "unit_name", "unit_meter", "coordinate_system",
                                           "xy_rotated_180_to_pvsyst", "hemisphere", "table_count", "inferred_module_count",
-                                          "collector_area_m2", "module_face_area_m2", "slot_basis", "available_slots", "bounds_m", "pitch_estimate_m", "module_spec")} | {
+                                          "collector_area_m2", "module_face_area_m2", "slot_basis", "available_slots", "bounds_m", "pitch_estimate_m", "module_spec", "cad_coverage")} | {
         "obstacle_count": len(parsed["obstacles"]), "terrain_point_count": len(parsed["terrain_points"]),
         "dominant_tilt_deg": eff_tilt if parsed["scene_kind"] == "fixed" else 0.0,
         "dominant_azimuth_deg": eff_azim if parsed["scene_kind"] == "fixed" else eff_axis, "warnings": list(parsed.get("warnings") or ())}

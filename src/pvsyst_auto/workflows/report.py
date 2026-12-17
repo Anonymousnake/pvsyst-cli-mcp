@@ -487,7 +487,7 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
             "battery_kwh": sc.get("battery_kwh"), "layout_preview": sc.get("layout_preview"), "include_3d_layout": bool(sc.get("include_3d_layout", False)),
             "stats": csv_stats, "diagnostics": diag, "strict_diagnostics": strict_diag,
         })
-        for k in ("installed_dc_kw", "battery_kwh", "pcs_kw", "capex_total", "annual_opex", "replacement_events", "uncertainty"):
+        for k in ("installed_dc_kw", "battery_kwh", "pcs_kw", "capex_total", "annual_opex", "replacement_events", "uncertainty", "compare_to", "reference_ghi_kwh_m2"):
             if sc.get(k) is not None:
                 econ_entry[k] = sc[k]
         if isinstance(sc.get("p50_p90"), dict) and not ("yields_kwh" in sc["p50_p90"] and "exceedance_curve" in sc["p50_p90"]):
@@ -500,7 +500,8 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
     econ_result = evaluate_economics(
         workspace=options.workspace, scenarios=econ_inputs, ageing_batch_csv=options.ageing_batch_csv, financial=options.financial, tariff=options.tariff,
         sensitivity=options.sensitivity, monte_carlo=options.monte_carlo, p50_p90=options.p50_p90, uncertainty=options.uncertainty, rank_by=econ_rank, include_cashflow_schedule=True,
-    ) if (options.financial is not None or options.tariff is not None) else None
+        **({"calendar": options.calendar} if options.calendar is not None else {}),
+    ) if (options.financial is not None or options.tariff is not None or options.calendar is not None) else None
     econ_by_label = {s["label"]: s for s in (econ_result["scenarios"] if econ_result else ())}
 
     p50_entries: list[tuple[str, dict[str, Any]]] = []
@@ -563,6 +564,15 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
     fig_layout_2d, fig_layout_3d = build_layout_figures(
         resolved_layout, language=options.language, include_3d=eff_include_3d, palette=palette,
     )
+    from pvsyst_auto.workflows._report_finance import (
+        build_cashflow_figure, build_report_financial_model, build_sensitivity_figure,
+        render_bess_selection_banner_html, render_monthly_calendar_html, select_bess_accounting_breakdown,
+    )
+    prelim_fin_model = build_report_financial_model(
+        econ_result, parsed_scenarios=parsed_scenarios, sc_red_labels=sc_red_labels,
+        suppress_econ=suppress_econ, bess_optimization=options.bess_optimization,
+        rank_by=options.rank_by, financial=options.financial, primary_label=primary["label"],
+    )
     if options.dry_run:
         return {
             "status": "ready", "dry_run": True, "report_path": str(out_path), "verification_gate": active_gate,
@@ -570,6 +580,7 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
             "scenario_count": len(parsed_scenarios), "language": options.language, "plotlyjs": options.plotlyjs,
             "has_economics": econ_result is not None, "has_batch_sweep": fig_batch is not None,
             "has_p50_p90": bool(p50_entries),
+            "is_monthly_calendar": bool(prelim_fin_model and prelim_fin_model.is_monthly_calendar),
             "has_layout_2d": fig_layout_2d is not None, "has_layout_3d": fig_layout_3d is not None,
             "has_excel_report": excel_path is not None,
         }
@@ -638,17 +649,7 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
         fig_day.update_yaxes(title_text=f"{t['tariff_axis']} ({econ_result['currency']}/kWh)", secondary_y=True)
         chart_sections.append((f"{t['sec_typical_day']}{primary_suffix}", _plotly_div(fig_day, include_js=next_js())))
 
-    if econ_result and any(sc_e["financials"].get("cashflow_schedule") for sc_e in econ_result["scenarios"]):
-        fig_cf = go.Figure()
-        for i, sc_e in enumerate(econ_result["scenarios"]):
-            if not (sched := sc_e["financials"].get("cashflow_schedule") or []):
-                continue
-            years, capex, color = [0] + [r["year"] for r in sched], sc_e["financials"]["capex_total"], palette[i % len(palette)]
-            fig_cf.add_trace(go.Scatter(name=f"{sc_e['label']} ({t['cum_nom']})", x=years, y=[-capex] + [r["cumulative_cashflow"] for r in sched], mode="lines+markers", line=dict(color=color, width=2.5)))
-            fig_cf.add_trace(go.Scatter(name=f"{sc_e['label']} ({t['cum_disc']})", x=years, y=[-capex] + [r["cumulative_discounted_cashflow"] for r in sched], mode="lines", line=dict(color=color, width=2, dash="dash")))
-        fig_cf.add_hline(y=0, line_width=1, line_dash="dot", line_color="#6b7280")
-        fig_cf.update_layout(template="plotly_white", height=400, margin=dict(l=65, r=30, t=30, b=45),
-                             xaxis_title=t["yr_unit"], yaxis_title=econ_result["currency"], legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0))
+    if prelim_fin_model is not None and (fig_cf := build_cashflow_figure(prelim_fin_model, palette=palette, t=t)) is not None:
         chart_sections.append((t["sec_cashflow"], _plotly_div(fig_cf, include_js=next_js())))
 
     primary_dc_summary = (primary_econ.get("settlement") or {}).get("demand_charge_summary") if primary_econ else None
@@ -663,18 +664,7 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
 
     primary_sens = primary_econ.get("sensitivity") if primary_econ else None
     if not suppress_econ and primary_sens and primary_sens.get("factors"):
-        base_npv, s_rows, lbl_map = float(primary_sens["base"]["npv"]), list(reversed(primary_sens["factors"])), t["sens_factor_labels"]
-        y_labels = [lbl_map.get(r["factor"], r["factor"]) for r in s_rows]
-        low_npvs, high_npvs = [round(float(r["low"]["npv"]), 2) for r in s_rows], [round(float(r["high"]["npv"]), 2) for r in s_rows]
-        var_pct = primary_sens.get("variation_pct", 15)
-        fig_tor = go.Figure()
-        fig_tor.add_trace(go.Bar(name=f"{t['sens_low']} (-{var_pct:g}%)", y=y_labels, x=[round(v - base_npv, 2) for v in low_npvs], base=base_npv, customdata=low_npvs,
-                                 orientation="h", marker_color="#ef4444", opacity=0.85, hovertemplate="%{y} (-" + f"{var_pct:g}%): NPV=%{{customdata:,.0f}} ({econ_result['currency']})<extra></extra>"))
-        fig_tor.add_trace(go.Bar(name=f"{t['sens_high']} (+{var_pct:g}%)", y=y_labels, x=[round(v - base_npv, 2) for v in high_npvs], base=base_npv, customdata=high_npvs,
-                                 orientation="h", marker_color="#2563eb", opacity=0.85, hovertemplate="%{y} (+" + f"{var_pct:g}%): NPV=%{{customdata:,.0f}} ({econ_result['currency']})<extra></extra>"))
-        fig_tor.add_vline(x=base_npv, line_width=2, line_dash="dash", line_color="#0f172a")
-        fig_tor.update_layout(barmode="overlay", template="plotly_white", height=360, margin=dict(l=140, r=30, t=30, b=45),
-                              xaxis_title=f"NPV ({econ_result['currency']})", legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0))
+        fig_tor = build_sensitivity_figure(primary_sens, currency=econ_result["currency"], t=t)
         chart_sections.append((t["sec_sensitivity"], _plotly_div(fig_tor, include_js=next_js())))
 
     if not suppress_econ and isinstance(options.bess_optimization, dict):
@@ -843,9 +833,17 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
 
     all_w = list(dict.fromkeys([*(w for sc in parsed_scenarios for w in (sc["stats"].get("warnings") or ())), *(w for sc in parsed_scenarios for w in ((econ_by_label.get(sc["label"]) or {}).get("warnings") or ())), *(__import__("pvsyst_auto._response_compact", fromlist=["bess_report_compaction_warnings"]).bess_report_compaction_warnings(options.bess_optimization))]))
     warn_html = (f"<div class='card' style='border-left:4px solid #d97706;background:#fffbeb;'><strong>Warnings:</strong> {html.escape(' | '.join(all_w))}</div>") if all_w else ""
+    financial_model = build_report_financial_model(
+        econ_result, parsed_scenarios=parsed_scenarios, sc_red_labels=sc_red_labels,
+        suppress_econ=suppress_econ, bess_optimization=options.bess_optimization,
+        rank_by=options.rank_by, financial=options.financial, display_ranking=display_ranking,
+        primary_label=primary["label"],
+    )
     gate_html = render_confidence_gate_html(active_gate, language=options.language) + render_storage_scope(options.bess_optimization, options.language, suppress_econ)
     ab_html = render_ab_retry_html(options.closed_loop_verification, language=options.language)
-    dual_acct_html = "" if suppress_econ else render_dual_accounting_html(((options.bess_optimization or {}).get("best") or {}).get("accounting_breakdown"), language=options.language)
+    bess_banner_html = "" if suppress_econ else render_bess_selection_banner_html(financial_model, language=options.language)
+    dual_acct_html = "" if suppress_econ else render_dual_accounting_html(select_bess_accounting_breakdown(financial_model, options.bess_optimization), language=options.language)
+    monthly_cal_html = "" if suppress_econ else render_monthly_calendar_html(financial_model, language=options.language)
     ranking_section = (
         f"<section class='card'><h2>{html.escape(t['sec_ranking'])}</h2><p class='badge badge-high'>Diagnostic Only — Headline investment ranking suppressed due to red gate blockers.</p></section>"
         if suppress_econ else f"<section class='card'><h2>{html.escape(t['sec_ranking'])}</h2>{ranking_table}</section>"
@@ -869,14 +867,14 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
   @media print {{ body {{ background:#fff; }} .card {{ break-inside:avoid; box-shadow:none; }} }}
 </style></head><body><div class="wrap">
   <header><div><h1>{html.escape(options.title)}</h1><div class="sub">{html.escape(t["subtitle"])} · {html.escape(t["generated_at"])}: {generated} · {html.escape(t["scenarios_count"])}: {len(parsed_scenarios)}{primary_meta}</div></div><span class="badge {badge_cls}">{html.escape(badge_txt)}</span></header>
-  {gate_html}{ab_html}<div class="kpi-grid">{kpi_html}</div>{warn_html}{dual_acct_html}{charts_html}{ranking_section}<section class="card"><h2>{html.escape(t["sec_diag"])}</h2>{diag_html}</section>
+  {gate_html}{ab_html}<div class="kpi-grid">{kpi_html}</div>{warn_html}{bess_banner_html}{dual_acct_html}{monthly_cal_html}{charts_html}{ranking_section}<section class="card"><h2>{html.escape(t["sec_diag"])}</h2>{diag_html}</section>
 </div></body></html>"""
     from pvsyst_auto.workflows.excel_report import publish_staged_report_files
     from pvsyst_auto.workflows.preview_html import render_report_preview_html_staged
     prev_doc, prev_meta = render_report_preview_html_staged(preview_path=preview_3d_path, workspace=options.workspace, title=options.title, layout_preview=(resolved_layout or options.layout_preview), primary_csv_paths=primary.get("csv_paths"), primary_csv_weights=primary.get("csv_weights"), spot_dispatch=(options.bess_optimization.get("spot_dispatch_telemetry") if isinstance(options.bess_optimization, dict) else None), language=options.language, gate_blocked=suppress_econ)
     excel_meta = publish_staged_report_files(
         html_doc=doc, html_path=out_path, excel_path=excel_path, overwrite=options.overwrite,
-        excel_kwargs=({"title": options.title, "language": options.language, "parsed_scenarios": parsed_scenarios, "primary": primary, "econ_result": econ_result, "financial": options.financial, "bess_optimization": options.bess_optimization, "display_ranking": display_ranking, "report_warnings": all_w, "verification_gate": active_gate, "electrical_bom": options.electrical_bom} if excel_path is not None else None),
+        excel_kwargs=({"title": options.title, "language": options.language, "parsed_scenarios": parsed_scenarios, "primary": primary, "econ_result": econ_result, "financial": options.financial, "bess_optimization": options.bess_optimization, "display_ranking": display_ranking, "report_warnings": all_w, "financial_model": financial_model, "verification_gate": active_gate, "electrical_bom": options.electrical_bom} if excel_path is not None else None),
     )
     if prev_doc is not None and preview_3d_path is not None:
         preview_3d_path.parent.mkdir(parents=True, exist_ok=True); preview_3d_path.write_text(prev_doc, encoding="utf-8")
@@ -886,6 +884,7 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
         "plotlyjs": options.plotlyjs, "scenario_count": len(parsed_scenarios), "chart_count": len(chart_sections),
         "has_economics": econ_result is not None, "has_batch_sweep": fig_batch is not None,
         "has_p50_p90": fig_p50 is not None,
+        "is_monthly_calendar": bool(financial_model and financial_model.is_monthly_calendar),
         "has_layout_2d": fig_layout_2d is not None, "has_layout_3d": fig_layout_3d is not None,
         "has_excel_report": excel_path is not None,
         "best_scenario": None if suppress_econ else best_label,

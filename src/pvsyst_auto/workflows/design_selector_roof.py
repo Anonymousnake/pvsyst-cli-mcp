@@ -139,16 +139,18 @@ def build_roof_candidate(
     orient = preset.get("module_orientation") or "portrait"
     mod_geom = {"name": pan_name, "nom_power": pan_w, "width_m": pan_mw, "length_m": pan_ml, "depth_m": 0.035}
 
+    from dataclasses import asdict
+    from pvsyst_auto.engineering._sizing_basis import sizing_basis
+    basis = sizing_basis(auto_cfg.get("electrical_basis"), auto_cfg.get("voltage_standard", "IEC"),
+                         auto_cfg.get("min_ambient_c", -10), auto_cfg.get("min_operating_c", 0),
+                         auto_cfg.get("max_operating_c", 65))
     # Initial sizing pass anchored to 1 inverter to validate component voltage limits & string length NModSerie
     probe_sizing = suggest_sizing(
         store,
         pan_name=pan_name,
         ond_name=ond_name,
         target_dc_kw=round(max(1.0, ond_ac_kw * 1.05), 2),
-        voltage_standard=auto_cfg.get("voltage_standard", "IEC"),
-        min_ambient_c=auto_cfg.get("min_ambient_c", -10.0),
-        min_operating_c=auto_cfg.get("min_operating_c", 0.0),
-        max_operating_c=auto_cfg.get("max_operating_c", 65.0),
+        electrical_basis=basis,
         min_dc_ac_ratio=0.5,
         max_dc_ac_ratio=1.6,
         capacity_tolerance_pct=20.0,
@@ -232,10 +234,7 @@ def build_roof_candidate(
             pan_name=pan_name,
             ond_name=ond_name,
             target_dc_kw=max(0.5, eff_target_dc * scale),
-            voltage_standard=auto_cfg.get("voltage_standard", "IEC"),
-            min_ambient_c=auto_cfg.get("min_ambient_c", -10.0),
-            min_operating_c=auto_cfg.get("min_operating_c", 0.0),
-            max_operating_c=auto_cfg.get("max_operating_c", 65.0),
+            electrical_basis=basis,
             min_dc_ac_ratio=auto_min_ratio,
             max_dc_ac_ratio=auto_max_ratio,
             capacity_tolerance_pct=15.0 if scale < 1.0 else float(auto_cfg.get("capacity_tolerance_pct", 10.0)),
@@ -338,6 +337,7 @@ def build_roof_candidate(
         for o in final_plan["orientations"]
     ]
     house_req: dict[str, Any] = {
+        "electrical_basis": asdict(basis),
         "new_project": proj_name,
         "variant_name": label,
         "year": year,

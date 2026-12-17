@@ -276,6 +276,14 @@ class RoofEvidence(_StrictModel):
     conductor: RoofConductor | None = None
     string_routes: Annotated[list[RoofStringRoute], Field(min_length=1, max_length=1024)] | None = None
 
+class HouseElectricalBasis(_StrictModel):
+    """Checked electrical basis (voltage standard and whole-degree design temperatures) for house synthesis."""
+    voltage_standard: Literal["IEC", "UL"] = "IEC"
+    min_ambient_temp_c: Annotated[StrictNum, Field(ge=-60.0, le=50.0)] = -10.0
+    winter_oper_temp_c: Annotated[StrictNum, Field(ge=-50.0, le=60.0)] = 0.0
+    summer_oper_temp_c: Annotated[StrictNum, Field(ge=0.0, le=100.0)] = 65.0
+    max_dc_ac_ratio: Annotated[StrictNum, Field(gt=0.5, le=2.5)] | None = None
+
 class HouseTaskRequest(_StrictModel):
     """3D house task specification: authored house mesh, PV layout (or auto_layout), optional source variant, and run options."""
     source_project: StrictStr | None = None
@@ -304,6 +312,7 @@ class HouseTaskRequest(_StrictModel):
     roof_evidence: RoofEvidence | None = None
     soiling: StrictNum | Annotated[list[StrictNum], Field(min_length=12, max_length=12)] | None = Field(
         default=None, description="Optional project-array soiling loss in percent, constant or January–December.")
+    electrical_basis: HouseElectricalBasis | None = None
     wiring_mode: Literal["existing", "shade_aware_native"] | None = None
     edit: dict[str, Any] | None = None
     scene_import_method: Literal["native"] | None = None
@@ -312,7 +321,7 @@ class HouseTaskRequest(_StrictModel):
     @model_validator(mode="after")
     def _validate_source_or_zero_template(self):
         has_proj, has_var = self.source_project is not None, self.source_variant is not None
-        synth_fields = [name for name in ("site_name", "met_name", "pan_name", "ond_name", "anchor_azimuth_deg", "orientations", "subarrays") if getattr(self, name) is not None]
+        synth_fields = [name for name in ("site_name", "met_name", "pan_name", "ond_name", "anchor_azimuth_deg", "orientations", "subarrays", "electrical_basis") if getattr(self, name) is not None]
         if has_proj != has_var:
             raise ValueError("Provide both source_project and source_variant, or omit both for zero-template synthesis")
         if has_proj and synth_fields:

@@ -196,7 +196,7 @@ class TestV029MvCollectionAndGrading(unittest.TestCase):
             # Round-trip via parse_ascii_dxf (reads workspace/UserData)
             rt_dxf = ws_dir / "UserData" / "layout_v029.dxf"
             rt_dxf.write_text(Path(dxf_res["dxf_path"]).read_text(encoding="ascii"), encoding="ascii")
-            parsed = parse_ascii_dxf(ws_dir, "layout_v029.dxf")
+            parsed = parse_ascii_dxf(ws_dir, "layout_v029.dxf", dxf_layers={"boundary": ["PV_TITLEBLOCK"]})
             self.assertGreaterEqual(parsed["entity_counts"].get("LWPOLYLINE", 0), 3)
 
             prev_res = generate_interactive_preview_html(

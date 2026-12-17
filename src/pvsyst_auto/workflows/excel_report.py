@@ -17,6 +17,8 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+from pvsyst_auto.contracts.reporting import ReportFinancialModel
+
 _DIR_LOCKS = WeakValueDictionary()
 _DIR_GUARD = threading.Lock()
 
@@ -216,9 +218,15 @@ def generate_excel_workbook(
     bess_optimization: dict[str, Any] | None = None,
     display_ranking: list[dict[str, Any]] | None = None,
     report_warnings: list[str] | None = None,
+    financial_model: ReportFinancialModel | None = None,
     verification_gate: dict[str, Any] | None = None, electrical_bom: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build and save a 5-sheet live-formula .xlsx financial & engineering workbook."""
+    """Export live annual formulas or the evaluator's monthly calendar snapshot."""
+    from pvsyst_auto.workflows._excel_monthly import blocked, build_comparison, monthly_workbook
+
+    if financial_model is not None and financial_model.is_monthly_calendar:
+        return monthly_workbook(output_path, language, financial_model, display_ranking, report_warnings)
+
     t = _LABELS[language]
     wb = Workbook()
     ws_assump = wb.active
@@ -405,6 +413,9 @@ def generate_excel_workbook(
 
     # --- Sheet 2: Cashflow ---
     gate_blocked = bool(verification_gate and verification_gate.get("suppress_headline_economics"))
+    if financial_model is not None:
+        scenario = financial_model.by_label(primary["label"])
+        gate_blocked = gate_blocked or blocked(scenario)
     ws_cf["A1"] = f"{t['kpi_block']} [DIAGNOSTIC ONLY - INVESTMENT CONCLUSION BLOCKED]" if gate_blocked else t["kpi_block"]
     ws_cf["A1"].font = Font(name="Calibri", size=11, bold=True, color="991B1B") if gate_blocked else _FONT_SECTION
     header_row = 12
@@ -646,63 +657,8 @@ def generate_excel_workbook(
         )
     ws_month.freeze_panes = "A2"
 
-    # --- Sheet 4: Scenario_Compare ---
-    ws_comp.append(t["sc_cols"])
-    _style_header_row(ws_comp, 1, len(t["sc_cols"]))
-    ranking_rows = display_ranking if display_ranking is not None else (
-        (econ_result or {}).get("ranking") or [
-            {"rank": i, "label": s["label"], "year1_energy_kwh": s["stats"]["annual_e_grid_kwh"], "capex_total": s.get("capex_total") or 0.0}
-            for i, s in enumerate(parsed_scenarios, start=1)
-        ]
-    )
-    for idx_c, row in enumerate(ranking_rows, start=2):
-        rank_val = row["rank"] if "rank" in row else (idx_c - 1)
-        if gate_blocked:
-            _set_text(ws_comp.cell(row=idx_c, column=1), "BLOCKED").font = Font(name="Calibri", size=10, bold=True, color="991B1B")
-            _set_text(ws_comp.cell(row=idx_c, column=2), row["label"]).font = _FONT_BOLD
-            _set_num(ws_comp.cell(row=idx_c, column=3), round(float(row["year1_energy_kwh"]), 2) if row.get("year1_energy_kwh") is not None else 0.0, label="year1_energy_kwh", number_format="#,##0.0")
-            for bcol in range(4, 10):
-                _set_text(ws_comp.cell(row=idx_c, column=bcol), "BLOCKED (Diagnostic Only)").font = Font(name="Calibri", size=9, italic=True, color="991B1B")
-        else:
-            _set_num(ws_comp.cell(row=idx_c, column=1), rank_val, label=f"ranking[{idx_c - 2}].rank")
-            _set_text(ws_comp.cell(row=idx_c, column=2), row["label"]).font = _FONT_BOLD
-            _set_num(ws_comp.cell(row=idx_c, column=3), round(float(row["year1_energy_kwh"]), 2) if row.get("year1_energy_kwh") is not None else 0.0, label="year1_energy_kwh", number_format="#,##0.0")
-            _set_num(ws_comp.cell(row=idx_c, column=4), round(float(row["capex_total"]), 2) if row.get("capex_total") is not None else 0.0, label="capex_total", number_format="#,##0.00")
-            _set_num(ws_comp.cell(row=idx_c, column=5), row.get("lcoe"), label="lcoe", number_format="0.0000")
-            _set_num(ws_comp.cell(row=idx_c, column=6), row.get("npv"), label="npv", number_format="#,##0.00")
-            _set_num(ws_comp.cell(row=idx_c, column=7), row.get("irr_pct"), label="irr_pct", number_format="0.00")
-            _set_num(ws_comp.cell(row=idx_c, column=8), row.get("simple_payback_years"), label="simple_payback_years", number_format="0.00")
-            ws_comp.cell(row=idx_c, column=9, value=f"=IF(AND(ISNUMBER(F{idx_c}),ISNUMBER($F$2)),F{idx_c}-$F$2,\"\")").number_format = "#,##0.00"
-        for cc in range(1, 10):
-            ws_comp.cell(row=idx_c, column=cc).border = _CELL_BORDER
-
-    if isinstance(bess_optimization, dict) and bess_optimization.get("candidates"):
-        b_start = len(ranking_rows) + 4
-        ws_comp.cell(row=b_start - 1, column=1, value=t["bess_sec"]).font = _FONT_SECTION
-        for cc, hdr in enumerate(t["bess_cols"], start=1):
-            ws_comp.cell(row=b_start, column=cc, value=hdr)
-        _style_header_row(ws_comp, b_start, len(t["bess_cols"]))
-        for offset, c in enumerate(bess_optimization["candidates"][:10], start=1):
-            rr = b_start + offset
-            acct = c.get("accounting_breakdown") or {}
-            pv_only = acct.get("pvsyst_native_pv_only") or {}
-            delta = acct.get("extended_grid_charge_delta") or {}
-            _set_text(ws_comp.cell(row=rr, column=1), c.get("label"))
-            _set_text(ws_comp.cell(row=rr, column=2), c.get("strategy"))
-            _set_num(ws_comp.cell(row=rr, column=3), c.get("bess_kwh"), label=f"bess[{offset}].bess_kwh")
-            _set_num(ws_comp.cell(row=rr, column=4), c.get("pcs_kw"), label=f"bess[{offset}].pcs_kw")
-            if gate_blocked:
-                for bcol in range(5, 10):
-                    _set_text(ws_comp.cell(row=rr, column=bcol), "BLOCKED (Diagnostic Only)").font = Font(name="Calibri", size=9, italic=True, color="991B1B")
-            else:
-                _set_num(ws_comp.cell(row=rr, column=5), pv_only.get("year1_gross_benefit", c.get("year1_gross_benefit")), label=f"bess[{offset}].pv_only_benefit", number_format="#,##0.00")
-                _set_num(ws_comp.cell(row=rr, column=6), pv_only.get("npv", c.get("npv")), label=f"bess[{offset}].pv_only_npv", number_format="#,##0.00")
-                _set_num(ws_comp.cell(row=rr, column=7), delta.get("grid_to_bat_kwh", 0.0), label=f"bess[{offset}].grid_to_bat_kwh", number_format="#,##0.0")
-                _set_num(ws_comp.cell(row=rr, column=8), delta.get("incremental_year1_benefit", 0.0), label=f"bess[{offset}].incremental_year1_benefit", number_format="#,##0.00")
-                _set_num(ws_comp.cell(row=rr, column=9), c.get("npv"), label=f"bess[{offset}].npv", number_format="#,##0.00")
-            for cc in range(1, 10):
-                ws_comp.cell(row=rr, column=cc).border = _CELL_BORDER
-    ws_comp.freeze_panes = "A2"
+    build_comparison(ws_comp, language, financial_model, display_ranking, gate_blocked,
+                     bess_optimization, parsed_scenarios, econ_result)
 
     # --- Sheet 5: Sensitivity (internally consistent export-time snapshot) ---
     ws_sens.append(t["sens_cols"])

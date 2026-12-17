@@ -332,6 +332,8 @@ class ReportScenarioInput(_StrictModel):
     replacement_events: list[EconomicsReplacementEvent] | None = None
     p50_p90: P50P90Spec | dict[StrictStr, Any] | None = None
     uncertainty: P50P90Spec | None = None
+    compare_to: StrictStr | None = None
+    reference_ghi_kwh_m2: Annotated[StrictNum, Field(gt=0.0)] | None = None
     layout_preview: dict[StrictStr, Any] | None = None
     include_3d_layout: StrictBool = False
 

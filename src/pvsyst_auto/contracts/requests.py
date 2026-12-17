@@ -198,6 +198,7 @@ class ReportRequest:
     closed_loop_verification: dict[str, Any] | None = None
     electrical_bom: dict[str, Any] | None = None
     sld_output_name: str | None = None
+    calendar: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

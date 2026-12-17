@@ -1,0 +1,229 @@
+"""Select one PV module column before binding literal STC citations."""
+from __future__ import annotations
+
+import math
+import re
+from typing import Any
+
+_FieldHit = tuple[float, str, str, str, str]
+
+
+def _search_field(
+    text: str,
+    patterns: tuple[str, ...],
+    *,
+    unit: str,
+    default_unit_txt: str,
+    min_v: float = -1e9,
+    max_v: float = 1e9,
+) -> _FieldHit | None:
+    """Match pattern returning (float_val, canonical_unit, verbatim_excerpt, source_val_text, source_unit_text)."""
+    for pat in patterns:
+        m = re.search(pat, text, re.I | re.M)
+        if not m:
+            continue
+        raw_val_txt = m.group(1).strip()
+        raw_num = raw_val_txt.replace(",", ".").replace("−", "-")
+        try:
+            val = float(raw_num)
+        except ValueError:
+            continue
+        if not (math.isfinite(val) and min_v <= val <= max_v):
+            continue
+        excerpt = m.group(0).strip()
+        unit_txt = (m.group(2).strip() if m.lastindex and m.lastindex >= 2 and m.group(2) else default_unit_txt)
+        return (val, unit, excerpt, raw_val_txt, unit_txt)
+    return None
+
+
+_TECH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("topcon", re.compile(r"\b(?:topcon|n-?type\s+topcon|tunnel\s+oxide)\b", re.I)),
+    ("hjt", re.compile(r"\b(?:hjt|heterojunction|shj)\b", re.I)),
+    ("ibc", re.compile(r"\b(?:ibc|abc|hpbc|back\s*contact)\b", re.I)),
+    ("cdte", re.compile(r"\b(?:cdte|cadmium\s+telluride)\b", re.I)),
+    ("perc", re.compile(r"\b(?:perc|p-?type\s+mono)\b", re.I)),
+)
+
+def _details(text: str) -> tuple[dict[str, _FieldHit], dict[str, Any]]:
+    fields: dict[str, _FieldHit] = {}
+    meta: dict[str, Any] = {}
+
+    specs: tuple[tuple[str, str, str, float, float, tuple[str, ...]], ...] = (
+        ("VMaxIEC", "V", "V", 600.0, 2000.0, (
+            r"(?:max(?:imum)?\.?\s+system\s+voltage|最大系统电压|vmaxiec)[^\d\n]{0,35}(1000|1500|600|2000)\s*(v)\b",
+        )),
+        ("BifacialityFactor", "%", "%", 40.0, 98.0, (
+            r"(?:bifaciality(?:\s+factor)?|双面率)[^\d\n]{0,30}(\d{2}(?:[.,]\d+)?)\s*(%)",
+        )),
+        ("muPmpReq", "pct_per_degC", "%/C", -0.65, -0.15, (
+            r"(?:temperature\s+coefficient\s+of\s+p(?:max|mp)|功率温度系数|mupmpreq)[^\d\-−\n]{0,35}([-−]?\d(?:[.,]\d+)?)\s*(%/°?C|%)",
+        )),
+        ("muVocSpec", "pct_per_degC", "%/C", -0.55, -0.15, (
+            r"(?:temperature\s+coefficient\s+of\s+voc|开路电压温度系数|muvocspec)[^\d\-−\n]{0,35}([-−]?\d(?:[.,]\d+)?)\s*(%/°?C|%)",
+        )),
+        ("MuISC", "pct_per_degC", "%/C", 0.01, 0.15, (
+            r"(?:temperature\s+coefficient\s+of\s+isc|短路电流温度系数|muisc)[^\d+\n]{0,35}(\+?\d(?:[.,]\d+)?)\s*(%/°?C|%)",
+        )),
+        ("Weight", "kg", "kg", 5.0, 80.0, (
+            r"(?:weight|重量)[^\d\n]{0,25}(\d{1,2}(?:[.,]\d+)?)\s*(kg)\b",
+        )),
+    )
+    for key, unit, def_u, lo, hi, pats in specs:
+        hit = _search_field(text, pats, unit=unit, default_unit_txt=def_u, min_v=lo, max_v=hi)
+        if hit is not None:
+            fields[key] = hit
+
+    # Dimensions e.g. 2278 x 1134 x 30 mm
+    m_dim = re.search(r"(\d{4})\s*[×xX*]\s*(\d{3,4})\s*[×xX*]\s*(\d{2})\s*(mm)", text)
+    if m_dim:
+        ex = m_dim.group(0)
+        u_txt = m_dim.group(4)
+        fields["Height"] = (float(m_dim.group(1)), "mm", ex, m_dim.group(1), u_txt)
+        fields["Width"] = (float(m_dim.group(2)), "mm", ex, m_dim.group(2), u_txt)
+        fields["Depth"] = (float(m_dim.group(3)), "mm", ex, m_dim.group(3), u_txt)
+
+    for key, label in (("Height", "height|length"), ("Width", "width"), ("Depth", "depth|thickness")):
+        dim = re.search(rf"\b(?:{label})\b[\s:|=]*(\d+(?:[.,]\d+)?)\s*(mm|m)\b", text, re.I)
+        if dim:
+            fields[key] = (float(dim[1].replace(",", ".")), dim[2].lower(), dim[0], dim[1], dim[2])
+
+    # Half-cut cell count e.g. 144 half-cut cells -> record metadata (not derived verbatim declaration that fails strict citation)
+    m_cell = re.search(r"\b(144|132|120|108|156)\s*(?:half[- ]?cut|cells|\(\s*2\s*[×x]\s*\d+\s*\))", text, re.I)
+    m_cell = m_cell or re.search(r"(?:number of cells|cell count|no\.? of cells|cell arrangement)\D{0,10}(144|132|120|108|156)\b", text, re.I)
+    if m_cell:
+        tot_c = int(m_cell.group(1))
+        meta["cell_count"] = tot_c
+        meta["inferred_half_cut_cells"] = {"NCelS": tot_c // 2, "NCelP": 2, "excerpt": m_cell.group(0)}
+    else:
+        m_full = re.search(r"\b(72|66|60|54)\s*(cells)\b", text, re.I)
+        if m_full:
+            meta["cell_count"] = int(m_full[1])
+            fields["NCelS"] = (float(int(m_full.group(1))), "count", m_full.group(0), m_full.group(1), m_full.group(2))
+
+    for tech, pat in _TECH_PATTERNS:
+        if pat.search(text):
+            meta["cell_technology"] = tech
+            break
+    return fields, meta
+
+
+_LABELS = {
+    "Vmp": (r"vmpp?|voltage at (?:maximum|max\.?) power|maximum power voltage|工作电压", "V", 10, 120),
+    "Imp": (r"impp?|current at (?:maximum|max\.?) power|maximum power current|工作电流", "A", 1, 35),
+    "Voc": (r"voc|open[- ]?circuit voltage|开路电压", "V", 12, 150),
+    "ISC": (r"isc|short[- ]?circuit current|短路电流", "A", 1, 40),
+    "PNom": (r"p(?:max|nom|mpp?)|(?:maximum|max\.?|rated|nominal|peak) power|power (?:bin|class|output)|峰值功率|标称功率", "W", 50, 1200),
+}
+_ROW = re.compile("|".join(f"(?P<{k}>{v[0]})" for k, v in _LABELS.items()), re.I)
+_CELL = re.compile(r"(\d+(?:[.,]\d+)?)(?:\s*(Wp?|V|A)\b)?", re.I)
+_MODEL = re.compile(r"(?<![\w.-])(?=[A-Z0-9./_-]*\d)[A-Z][A-Z0-9./_-]{2,}", re.I | re.ASCII)
+_OTHER = re.compile(r"\b(?:nmot|noct|rear(?:[- ]side)?|bifacial)\b|背面|双面增益", re.I)
+_STC = re.compile(r"\bstc\b|standard test conditions|标准测试条件", re.I)
+
+
+def _rows(text):
+    enabled = True
+    columns = []
+    for line in text.splitlines():
+        row = line.strip(" \t|*#")
+        other = _OTHER.search(row)
+        if other and not (other[0].lower() == "bifacial" and re.search(r"module|glass", row, re.I)):
+            enabled = False
+            continue
+        if _STC.search(row):
+            enabled = True
+            row = re.sub(r"^STC[\s:|]+", "", row, flags=re.I)
+        if not enabled:
+            continue
+        # A model heading may itself consist solely of printed power bins.
+        numeric = re.match(r"^(?:module\s+)?(?:models?|type|型号)[\s:|]*(?=\d{3}\b)", row, re.I)
+        if numeric:
+            row = row[numeric.end():]
+        label = _ROW.match(row)
+        if not label:
+            names = _MODEL.findall(row)
+            if len(names) > 1 or (names and re.match(r"(?:module )?(?:model|type|型号)", row, re.I)):
+                columns = names
+                continue
+            if not numeric and not (re.match(r"^\d{3}(?:\b|W)", row, re.I) and re.search(r"Wp?\b", row, re.I)):
+                continue
+        key = label.lastgroup if label else "PNom"
+        tail = row[label.end():] if label else row
+        cells = list(_CELL.finditer(tail))
+        if not cells or len(cells) > 64:
+            continue
+        prefix = tail[:cells[0].start()]
+        if re.search(r"coefficient|temperature|tolerance|[%+-]", prefix, re.I):
+            continue
+        if any(tail[a.end():b.start()].strip() not in ("", "|", ";") for a, b in zip(cells, cells[1:])):
+            continue
+        if tail[cells[-1].end():].strip(" |;*"):
+            continue
+        hits = []
+        _, unit, lo, hi = _LABELS[key]
+        valid_units = ("W", "WP") if unit == "W" else (unit,)
+        heading = re.search(r"\b(Wp?|V|A)\b", prefix, re.I)
+        if heading and heading[1].upper() not in valid_units:
+            continue
+        for cell in cells:
+            raw, token = cell.groups()
+            value = float(raw.replace(",", "."))
+            if not lo <= value <= hi or (token and token.upper() not in valid_units):
+                hits.append(None)
+            else:
+                # Preserve units printed only in headings as context, never as inline evidence.
+                hits.append((value, unit, line.strip(), raw, token or ""))
+        yield columns, key, hits
+
+
+def extract_pan(text: str, model: str | None = None) -> tuple[dict[str, _FieldHit], dict[str, Any]]:
+    fields, meta = _details(text)
+    rows = list(_rows(text))
+    names = {n.casefold(): n for group, _, _ in rows for n in group}
+    selected = names.get(model.strip().casefold()) if model else None
+    multi = len(names) > 1 or any(len(group) > 1 or len(cells) > 1 for group, _, cells in rows)
+    if not selected and len(names) == 1 and not multi:
+        selected = next(iter(names.values()))
+    errors = []
+    meta.update(detected_models=list(names.values()), selected_model=selected,
+                selected_model_column=None, ambiguities=errors)
+    if multi and names and not selected:
+        errors.append("Select an exact model: " + ", ".join(names.values()))
+        return fields, meta
+
+    # Numeric-only power-bin headings: never infer a rating from a model code.
+    # Match its digit group against an actual STC row instead.
+    index = 0
+    bins = []
+    if multi and not names:
+        bins = next((cells for _, key, cells in rows if key == "PNom" and len(cells) > 1), [])
+        codes = set(re.findall(r"(?<!\d)\d{2,4}(?!\d)", model or ""))
+        matches = [i for i, hit in enumerate(bins) if hit and f"{hit[0]:g}" in codes]
+        if len(matches) != 1:
+            errors.append("Select one unique STC power bin")
+            return fields, meta
+        index = matches[0]
+
+    electrical = {}
+    for group, key, cells in rows:
+        if group:
+            indices = [i for i, n in enumerate(group) if selected and n.casefold() == selected.casefold()]
+            if not indices:
+                continue
+            if len(indices) != 1:
+                errors.append("Duplicate model column")
+                break
+            index = indices[0]
+        if len(cells) != (len(group) or len(bins) or 1):
+            errors.append(f"{key}: column count does not match header")
+            continue
+        if meta["selected_model_column"] is None:
+            meta["selected_model_column"] = index
+        hit = cells[index]
+        if not hit or (key in electrical and hit[0] != electrical[key][0]):
+            errors.append(f"{key}: invalid or conflicting STC values")
+        elif key not in electrical or hit[4]:
+            electrical[key] = hit
+    if not errors:
+        fields.update(electrical)
+    return fields, meta

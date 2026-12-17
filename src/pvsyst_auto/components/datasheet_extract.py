@@ -10,23 +10,15 @@
 from __future__ import annotations
 
 import hashlib
-import math
 from pathlib import Path
 import re
 from typing import Any
 
+from ._pan_text import extract_pan as _extract_pan, _search_field
 from ._ond_text import bindable as _ond_bindable, extract_ond as _extract_ond
 
 _MAX_DATASHEET_BYTES = 32 * 1024 * 1024  # 32 MiB hard cap
 _MAX_PDF_PAGES = 20
-
-_TECH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("topcon", re.compile(r"\b(?:topcon|n-?type\s+topcon|tunnel\s+oxide)\b", re.I)),
-    ("hjt", re.compile(r"\b(?:hjt|heterojunction|shj)\b", re.I)),
-    ("ibc", re.compile(r"\b(?:ibc|abc|hpbc|back\s*contact)\b", re.I)),
-    ("cdte", re.compile(r"\b(?:cdte|cadmium\s+telluride)\b", re.I)),
-    ("perc", re.compile(r"\b(?:perc|p-?type\s+mono)\b", re.I)),
-)
 
 _MFG_HINTS: dict[str, tuple[str, ...]] = {
     "PAN": ("LONGi", "JinkoSolar", "Jinko", "JA Solar", "Trina Solar", "Trina", "Canadian Solar", "Risen", "Astronergy", "First Solar", "Maxeon", "REC", "Qcells"),
@@ -99,34 +91,6 @@ def read_datasheet_source(
     raise ValueError(f"Unsupported datasheet extension {ext!r}; use .pdf, .txt, or .md")
 
 
-def _search_field(
-    text: str,
-    patterns: tuple[str, ...],
-    *,
-    unit: str,
-    default_unit_txt: str,
-    min_v: float = -1e9,
-    max_v: float = 1e9,
-) -> _FieldHit | None:
-    """Match pattern returning (float_val, canonical_unit, verbatim_excerpt, source_val_text, source_unit_text)."""
-    for pat in patterns:
-        m = re.search(pat, text, re.I | re.M)
-        if not m:
-            continue
-        raw_val_txt = m.group(1).strip()
-        raw_num = raw_val_txt.replace(",", ".").replace("−", "-")
-        try:
-            val = float(raw_num)
-        except ValueError:
-            continue
-        if not (math.isfinite(val) and min_v <= val <= max_v):
-            continue
-        excerpt = m.group(0).strip()
-        unit_txt = (m.group(2).strip() if m.lastindex and m.lastindex >= 2 and m.group(2) else default_unit_txt)
-        return (val, unit, excerpt, raw_val_txt, unit_txt)
-    return None
-
-
 def _detect_manufacturer(text: str, comp_type: str) -> str | None:
     for mfg in _MFG_HINTS.get(comp_type, ()):
         if re.search(rf"\b{re.escape(mfg)}\b", text, re.I):
@@ -141,77 +105,6 @@ def _detect_model(text: str) -> str | None:
         return m.group(1).strip()
     m2 = re.search(r"\b([A-Z]{2,6}\d*[A-Z0-9]*-[A-Z0-9]{2,}(?:-[A-Z0-9]+)?)\b", text)
     return m2.group(1) if m2 else None
-
-
-def _extract_pan(text: str) -> tuple[dict[str, _FieldHit], dict[str, Any]]:
-    fields: dict[str, _FieldHit] = {}
-    meta: dict[str, Any] = {}
-
-    specs: tuple[tuple[str, str, str, float, float, tuple[str, ...]], ...] = (
-        ("PNom", "W", "W", 50.0, 1200.0, (
-            r"(?:maximum\s+power|nominal\s+power|rated\s+power|pmax|pnom|峰值功率|标称功率)[^\d\n]{0,35}(\d{3,4}(?:[.,]\d+)?)\s*(wp|w)\b",
-            r"\bP(?:max|nom|mpp)\s*[:=]\s*(\d{3,4}(?:[.,]\d+)?)\s*(wp|w)?\b",
-        )),
-        ("Vmp", "V", "V", 10.0, 120.0, (
-            r"(?:voltage\s+at\s+(?:maximum|max)\s+power|maximum\s+power\s+voltage|工作电压|vmpp?)[^\d\n]{0,35}(\d{2,3}(?:[.,]\d+)?)\s*(v)\b",
-        )),
-        ("Imp", "A", "A", 1.0, 35.0, (
-            r"(?:current\s+at\s+(?:maximum|max)\s+power|maximum\s+power\s+current|工作电流|impp?)[^\d\n]{0,35}(\d{1,2}(?:[.,]\d+)?)\s*(a)\b",
-        )),
-        ("Voc", "V", "V", 12.0, 150.0, (
-            r"(?:open\s*[- ]?circuit\s+voltage|开路电压|\bvoc\b)[^\d\n]{0,35}(\d{2,3}(?:[.,]\d+)?)\s*(v)\b",
-        )),
-        ("ISC", "A", "A", 1.0, 40.0, (
-            r"(?:short\s*[- ]?circuit\s+current|短路电流|\bisc\b)[^\d\n]{0,35}(\d{1,2}(?:[.,]\d+)?)\s*(a)\b",
-        )),
-        ("VMaxIEC", "V", "V", 600.0, 2000.0, (
-            r"(?:max(?:imum)?\.?\s+system\s+voltage|最大系统电压|vmaxiec)[^\d\n]{0,35}(1000|1500|600|2000)\s*(v)\b",
-        )),
-        ("BifacialityFactor", "%", "%", 40.0, 98.0, (
-            r"(?:bifaciality(?:\s+factor)?|双面率)[^\d\n]{0,30}(\d{2}(?:[.,]\d+)?)\s*(%)",
-        )),
-        ("muPmpReq", "pct_per_degC", "%/C", -0.65, -0.15, (
-            r"(?:temperature\s+coefficient\s+of\s+p(?:max|mp)|功率温度系数|mupmpreq)[^\d\-−\n]{0,35}([-−]?\d(?:[.,]\d+)?)\s*(%/°?C|%)",
-        )),
-        ("muVocSpec", "pct_per_degC", "%/C", -0.55, -0.15, (
-            r"(?:temperature\s+coefficient\s+of\s+voc|开路电压温度系数|muvocspec)[^\d\-−\n]{0,35}([-−]?\d(?:[.,]\d+)?)\s*(%/°?C|%)",
-        )),
-        ("MuISC", "pct_per_degC", "%/C", 0.01, 0.15, (
-            r"(?:temperature\s+coefficient\s+of\s+isc|短路电流温度系数|muisc)[^\d+\n]{0,35}(\+?\d(?:[.,]\d+)?)\s*(%/°?C|%)",
-        )),
-        ("Weight", "kg", "kg", 5.0, 80.0, (
-            r"(?:weight|重量)[^\d\n]{0,25}(\d{1,2}(?:[.,]\d+)?)\s*(kg)\b",
-        )),
-    )
-    for key, unit, def_u, lo, hi, pats in specs:
-        hit = _search_field(text, pats, unit=unit, default_unit_txt=def_u, min_v=lo, max_v=hi)
-        if hit is not None:
-            fields[key] = hit
-
-    # Dimensions e.g. 2278 x 1134 x 30 mm
-    m_dim = re.search(r"(\d{4})\s*[×xX*]\s*(\d{3,4})\s*[×xX*]\s*(\d{2})\s*(mm)", text)
-    if m_dim:
-        ex = m_dim.group(0)
-        u_txt = m_dim.group(4)
-        fields["Height"] = (float(m_dim.group(1)), "mm", ex, m_dim.group(1), u_txt)
-        fields["Width"] = (float(m_dim.group(2)), "mm", ex, m_dim.group(2), u_txt)
-        fields["Depth"] = (float(m_dim.group(3)), "mm", ex, m_dim.group(3), u_txt)
-
-    # Half-cut cell count e.g. 144 half-cut cells -> record metadata (not derived verbatim declaration that fails strict citation)
-    m_cell = re.search(r"\b(144|132|120|108|156)\s*(?:half[- ]?cut|cells|\(\s*2\s*[×x]\s*\d+\s*\))", text, re.I)
-    if m_cell:
-        tot_c = int(m_cell.group(1))
-        meta["inferred_half_cut_cells"] = {"NCelS": tot_c // 2, "NCelP": 2, "excerpt": m_cell.group(0)}
-    else:
-        m_full = re.search(r"\b(72|66|60|54)\s*(cells)\b", text, re.I)
-        if m_full:
-            fields["NCelS"] = (float(int(m_full.group(1))), "count", m_full.group(0), m_full.group(1), m_full.group(2))
-
-    for tech, pat in _TECH_PATTERNS:
-        if pat.search(text):
-            meta["cell_technology"] = tech
-            break
-    return fields, meta
 
 
 def _extract_btr(text: str) -> tuple[dict[str, _FieldHit], dict[str, Any]]:
@@ -324,7 +217,7 @@ def extract_datasheet_draft(
         }
 
     if ctype == "PAN":
-        extracted, extra_meta = _extract_pan(text)
+        extracted, extra_meta = _extract_pan(text, model)
     elif ctype == "OND":
         extracted, extra_meta = _extract_ond(text, model)
     else:
@@ -332,7 +225,7 @@ def extract_datasheet_draft(
 
     detected_mfg = _detect_manufacturer(text, ctype)
     detected_model = _detect_model(text)
-    if ctype == "OND" and extra_meta["detected_models"]:
+    if ctype in ("PAN", "OND") and extra_meta["detected_models"]:
         detected_model = extra_meta["selected_model"]
     det_mfg = manufacturer or detected_mfg or "Unknown"
     det_model = model or detected_model or "ExtractedModel"
@@ -383,8 +276,9 @@ def extract_datasheet_draft(
     if ctype in ("PAN", "BTR"):
         from .builder import _binding_fields
         from .source_binding import bind_source_values
+        bind_model = detected_model or det_model
         binding = bind_source_values(
-            manufacturer_model=f"{det_mfg} {det_model}", sources=sources, declarations=declarations,
+            manufacturer_model=f"{det_mfg} {bind_model}", sources=sources, declarations=declarations,
             field_specs=_binding_fields(ctype), strict_lexer=False,
         )
         accepted = binding["values"]
@@ -403,7 +297,15 @@ def extract_datasheet_draft(
     if unsupported:
         physics_issues.append("Provide canonical citations for: " + ", ".join(unsupported))
 
-    if physics_issues:
+    pan_info = {}
+    if ctype == "PAN":
+        pan_info = {key: extra_meta[key] for key in ("selected_model_column", "ambiguities")}
+        pan_info["missing_bindable_fields"] = unsupported
+    if pan_info.get("ambiguities"):
+        status = "ambiguous_model"
+    elif pan_info.get("missing_bindable_fields"):
+        status = "incomplete_citations"
+    elif physics_issues:
         status = "needs_review"
     elif missing_req:
         status = "incomplete"
@@ -412,6 +314,7 @@ def extract_datasheet_draft(
 
     return {
         "status": status,
+        **pan_info,
         "component_type": ctype,
         "manufacturer": det_mfg,
         "model": det_model,

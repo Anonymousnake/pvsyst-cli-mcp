@@ -333,6 +333,7 @@ def pvsyst_generate_report(
     verification_gate: dict[StrictStr, Any] | None = None,
     electrical_bom: dict[StrictStr, Any] | None = None,
     sld_output_name: StrictStr | None = None,
+    calendar: EconomicsCalendarConfig | None = None,
 ) -> dict:
     """Use to render an interactive bilingual Plotly HTML engineering report from finished CSVs (use pvsyst_export_engineering_delivery for a ZIP archive).
     Includes monthly yield/PR combo, loss waterfall, typical 24h PV/load/BESS/TOU profile, monthly peak demand shaving, 25-year cumulative cashflow, sensitivity tornado, optional BESS heatmap/Pareto, batch sweep curves, 2D/3D layout maps, diagnostics, print-ready CSS, and optional live-formula .xlsx workbook."""
@@ -365,6 +366,7 @@ def pvsyst_generate_report(
         verification_gate=verification_gate,
         electrical_bom=electrical_bom,
         sld_output_name=sld_output_name,
+        **({"calendar": calendar.model_dump(exclude_none=True)} if calendar is not None else {}),
     )
 
 

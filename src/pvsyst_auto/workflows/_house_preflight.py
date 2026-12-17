@@ -19,6 +19,9 @@ from pvsyst_auto.scene._surface_topology import validate_scene_surfaces
 from pvsyst_auto.scene.author import check_tables, house_profile, obstacle_profiles, table_profiles
 from pvsyst_auto.scene.mapping import source_string_ranges
 from pvsyst_auto.scene.native_records import _source_snapshot, _source_snapshot_bytes
+from pvsyst_auto.weather.preparation import inspect_met_calendar
+from pvsyst_auto.workflows._house_assets import build_inventory, model_references
+from pvsyst_auto.workflows._simulation_weather import reject_known_bad_met
 from pvsyst_auto.workflows.house_evidence import prepare_roof_losses, roof_plan_evidence
 from pvsyst_auto.workflows.house_mapping import build_roof_module_evidence, roof_module_export_summary
 
@@ -96,7 +99,9 @@ def _prepare(store, components, request, *, resume=False, auto_layout_summary=No
                         f"orientations[{index}].base_slope_deg must be 0 for headless house tasks "
                         "(headless 3D PV tables emit BaseSlope=0.0)"
                     )
-        synth = synthesize_house_source(store, components, request)
+        eb = request.get("electrical_basis")
+        synth = synthesize_house_source(store, components, request,
+                                       **({"electrical_basis": eb} if eb is not None else {}))
         synth_payload = {"prj_text": synth["prj_text"], "vc0_text": synth["vc0_text"]}
         source_bytes = synth["vc0_text"].encode("utf-8")
         _, lines = store._text(source_bytes)
@@ -122,7 +127,6 @@ def _prepare(store, components, request, *, resume=False, auto_layout_summary=No
     # through ``layout`` into resolve_source_geometry; the headless builder consumes it per owner
     # instead of collapsing to the first PAN.
     source_groups = snap["source"].get("orientations") or []
-    distinct_pans = {group["pan_name"].casefold() for group in source_groups}
     source_site = store._embedded_reference(lines, "PVObject_SiteSimul=pvSite", "End of PVObject pvSite")
     source_met = store._embedded_reference(lines, "PVObject_MeteoSimul=pvMeteo", "End of PVObject pvMeteo")
     project_root = objects(project_text)[0]
@@ -134,33 +138,23 @@ def _prepare(store, components, request, *, resume=False, auto_layout_summary=No
                  met=workspace_file(store.workspace, "Meteo", source_met, ".met"))
     if not paths["site"].is_file() or not paths["met"].is_file():
         raise ValueError("Source SIT/MET must exist in the workspace")
-    component_libraries = {}
-    if snap["pan_snapshot"] is not None:
-        paths["pan"] = snap["pan_snapshot"][0]
-        for library in ("workspace", "builtin"):
-            if library == "builtin" and components.builtin is None:
-                continue
-            if components._path("PAN", snap["source"]["pan_name"], library).resolve() == paths["pan"].resolve():
-                component_libraries["PAN"] = library
-                break
-        if "PAN" not in component_libraries:
-            raise ValueError("Resolved PAN is outside the supported component libraries")
-    sub_blocks = [block for block in objects("".join(lines)) if block.object_type == "pvSubArray"]
-    sub = sub_blocks[0]
-    # component_references.OND mirrors component_references.PAN: expose every DISTINCT actual
-    # per-subarray GInverter reference (not only the first), while a homogeneous single-OND
-    # source keeps its exact original one-string shape. Value-independent declared metadata --
-    # no sizing/curve/MPPT derivation and no electronics curve is read here.
-    ond_names = sorted({block.one("GInverter")[1] for block in sub_blocks if "GInverter" in block.fields})
-    ond_reference = ond_names[0] if len(ond_names) == 1 else (ond_names or sub.one("GInverter")[1])
-    for library in ("workspace", "builtin"):
-        if library == "builtin" and components.builtin is None:
-            continue
-        ond = components._path("OND", sub.one("GInverter")[1], library)
-        if ond.is_file():
-            paths["ond"] = ond
-            component_libraries["OND"] = library
-            break
+    try:
+        calendar = inspect_met_calendar(paths["met"], year)
+    except OSError:
+        calendar = {"requested_year": year, "coverage": "unverified", "declarations": {}, "issues": [],
+                    "warnings": ["Native MET calendar could not be read; annual coverage remains unverified"]}
+    reject_known_bad_met(store.workspace, paths["met"].name)
+    if calendar["issues"]:
+        raise ValueError(" ".join(calendar["issues"]))
+    refs = model_references(source_bytes)
+    inventory = build_inventory(components, refs)
+    component_libraries, reference_names = {}, {}
+    for kind in ("PAN", "OND"):
+        names = sorted(name for (candidate, _), (name, _) in refs.items() if candidate == kind)
+        reference_names[kind] = names[0] if len(names) == 1 else names
+        if len(names) == 1 and (assets := inventory.by_kind(kind)):
+            paths[kind.lower()] = Path(assets[0].source_path)
+            component_libraries[kind] = assets[0].library
     pocket = house_profile(request["house"])
     if pocket["kind"] != "mesh":
         raise ValueError("The house task requires a complete AI/caller-authored mesh house")
@@ -307,17 +301,11 @@ def _prepare(store, components, request, *, resume=False, auto_layout_summary=No
         nominal = snap["modules"]["nom_power"] * snap["source"]["module_total"] / 1000
     if not math.isfinite(nominal) or nominal <= 0:
         raise ValueError("Source nameplate capacity is not finite and positive")
-    if len(distinct_pans) <= 1:
-        pan_reference = snap["source"]["pan_name"]
-    else:
-        # Never silently bind a single PAN name to a heterogeneous set: expose each distinct
-        # source PAN reference (per group) for the handoff declaration instead of the first one.
-        pan_reference = sorted({group["pan_name"] for group in source_groups})
     design_digest = compute_house_design_digest(request, {
         "obstacles": obstacles,
         "shading_mode": mode,
         "wiring_mode": wiring_mode,
-        "component_references": {"PAN": pan_reference, "OND": ond_reference},
+        "component_references": reference_names,
         "nominal_dc_kw": nominal,
     })
     evidence = roof_plan_evidence(unified_scene, tables, snap["modules"], request,
@@ -338,7 +326,7 @@ def _prepare(store, components, request, *, resume=False, auto_layout_summary=No
     working_vc0, design_digest = prepare_roof_losses(store, lines, request, evidence, design_digest)
     if synth_payload is not None and working_vc0 is not None:
         synth_payload["vc0_text"] = working_vc0
-    plan = {"site": source_site, "met": source_met, "scene_name": scene_name,
+    plan = {"site": source_site, "met": source_met, "meteo_calendar": calendar, "scene_name": scene_name,
             "synthesized": zero_template,
             "design_digest": design_digest,
             "nominal_dc_kw": nominal, "shading_mode": mode,
@@ -347,12 +335,13 @@ def _prepare(store, components, request, *, resume=False, auto_layout_summary=No
             "scene_summary": scene_info, "projection_reports": projections,
             "_effective_string_layout": effective_binding,
             "_roof_evidence": evidence, "_working_vc0": working_vc0,
+            "_component_inventory": inventory, "_component_refs": refs,
             "house_parts": len(pocket["meshes"]), "pv_tables": len(tables),
             "obstacles": obstacles,
             "obstacle_count": len(obstacles),
             "source": snap["source"], "modules": snap["modules"],
             "tables": tables, "component_libraries": component_libraries,
-            "component_references": {"PAN": pan_reference, "OND": ond_reference},
+            "component_references": reference_names,
             "inherited_parameters": inherited_parameters,
             "inherited_project_parameters": {key: project_root.one(key)[1]
                 for key in ("DesignTempMin", "TempOper", "TempOperMin", "TempOperMax", "TranspositionAlgorithm", "ACLossesRef")

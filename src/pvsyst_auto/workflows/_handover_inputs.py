@@ -4,11 +4,15 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 from pathlib import Path
+
+from pvsyst_auto.components.store import ComponentStore
 
 from pvsyst_auto.project.paths import project_name, safe_filename, variant_id
 from pvsyst_auto.pvobject import objects
 
+from ._house_assets import component_references, inventory_for_record, verify_inventory
 from ._handover_files import AssetChanged, digest
 
 
@@ -220,7 +224,46 @@ def _sidecar(inventory, snap, documents):
         inventory.coverage[-1]["projected_member"] = path
 
 
-def _components(inventory, result, spec, models, documents):
+def _house_component_bindings(workspace, result, models):
+    active = models.get("native_variant") or models.get("source_variant")
+    if not active:
+        if "component_inventory" in result:
+            raise AssetChanged("Cannot verify house component inventory without its saved variant")
+        return {}, True
+    refs = component_references(active)
+    if models.get("native_variant") and models.get("source_variant"):
+        source = component_references(models["source_variant"])
+        if {key: item[1] for key, item in source.items()} != {key: item[1] for key, item in refs.items()}:
+            raise AssetChanged("House source and saved variant disagree on subarray components")
+    # Only a configured root may authorize reading installed loose component files.
+    # Never open an absolute source_path supplied by a result or manifest.
+    installed = os.environ.get("PVSYST_BUILTIN_COMPONENTS")
+    builtin_recorded = any(row.get("library") == "builtin"
+                           for row in (*mapping(get(result, "input_assets")).values(),
+                                       *(mapping(result.get("component_inventory")).get("assets") or ()))
+                           if isinstance(row, dict))
+    if builtin_recorded and not installed:
+        import sys
+        ctx_mod = sys.modules.get("pvsyst_auto.api.context")
+        configured_fn = getattr(ctx_mod, "components", None) if ctx_mod is not None else None
+        if callable(configured_fn):
+            try:
+                configured = configured_fn()
+                if configured.workspace == workspace.root.resolve():
+                    installed = configured.builtin
+            except (ValueError, OSError, RuntimeError):
+                pass  # A missing trusted installed library cannot pass hash verification.
+    store = ComponentStore(workspace.root, installed)
+    house_inventory = inventory_for_record(store, result, refs)
+    paths = verify_inventory(store, house_inventory, refs)
+    bindings = {asset.key()[:2]: {
+        "name": paths[asset.key()[:2]].name if paths[asset.key()[:2]] else asset.filename,
+        "library": asset.library, "sha256": asset.sha256,
+    } for asset in (*house_inventory.assets, *house_inventory.database_dependencies)}
+    return bindings, house_inventory.retrospective_evidence_incomplete
+
+
+def _components(inventory, result, spec, models, documents, *, house_bindings=None):
     external = []
     for kind, (field, folder) in COMPONENTS.items():
         names = {}
@@ -231,7 +274,13 @@ def _components(inventory, result, spec, models, documents):
         if not names and not (kind == "OND" and spec.get("scope", result.get("scope")) == "stand_alone"):
             inventory.note(kind, True, "missing", reason="Component reference absent from saved model")
         for name in names.values():
-            records = _component_metadata(result, kind, name)
+            if house_bindings is None:
+                records = _component_metadata(result, kind, name)
+            else:
+                binding = house_bindings.get((kind, name.casefold()))
+                records = [binding] if binding else []
+                if binding:
+                    name = binding["name"]
             library = one_value([row.get("library") for row in records], "Conflicting component library declarations")
             if library in ("builtin", "database", "embedded_builtin"):
                 entry = {"kind": kind, "name": name, "library": library,
@@ -341,7 +390,11 @@ def collect_run(inventory, result, spec):
     models = _project_inputs(inventory, result, project, variant, house, preview)
     context = _weather_inputs(inventory, result, models)
     sources = {}
-    external = _components(inventory, result, spec, models, sources)
+    bindings, incomplete = _house_component_bindings(inventory.workspace, result, models) if house else (None, False)
+    if incomplete:
+        inventory.note("component_inventory", True, "missing",
+                       reason="Historical house run lacks fingerprints for all component references")
+    external = _components(inventory, result, spec, models, sources, house_bindings=bindings)
     if spec.get("scope", result.get("scope")) == "stand_alone":
         inventory.note("standalone_inputs", True, "missing",
                        reason="Standalone battery, controller and load source assets are outside this delivery scope")
@@ -363,6 +416,8 @@ def collect_run(inventory, result, spec):
                 _check_csv(header, {**expected, "Project": project, "Simulation variant": feedback_name})
     optional_results(inventory, result)
     known = {"kind": "house" if house else "design", "project": project, "variant": variant, "design_digest": design_hash}
+    if incomplete:
+        known["retrospective_evidence_incomplete"] = True
     return known, external, context, sources, models.get("native_variant", [])
 
 

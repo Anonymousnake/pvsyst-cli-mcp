@@ -1586,6 +1586,31 @@ fn check_structural_clean(kind: &str, root_type: &str, text: &str, fields: &Hash
     true
 }
 
+fn add_pan_voltages(specs: &mut Vec<(&'static str, SpecVal)>, iec: Option<f64>, ul: Option<f64>) {
+    if let Some(v) = iec {
+        specs.push(("v_max_iec", SpecVal::Float(v)));
+    }
+    if let Some(v) = ul {
+        specs.push(("v_max_ul", SpecVal::Float(v)));
+    }
+    if let Some(v) = iec.into_iter().chain(ul).reduce(f64::max) {
+        specs.push(("vmax_v", SpecVal::Float(v)));
+        specs.push(("max_system_voltage_v", SpecVal::Float(v)));
+    }
+}
+
+#[test]
+fn pan_voltage_ratings_are_independent() {
+    let mut specs = Vec::new();
+    add_pan_voltages(&mut specs, Some(1500.0), Some(1000.0));
+    let ratings: Vec<_> = specs.iter().filter_map(|(key, spec)| match spec {
+        SpecVal::Float(v) => Some((*key, *v)),
+        _ => None,
+    }).collect();
+    assert_eq!(ratings, vec![("v_max_iec", 1500.0), ("v_max_ul", 1000.0),
+                            ("vmax_v", 1500.0), ("max_system_voltage_v", 1500.0)]);
+}
+
 fn scan_one_component(kind: &str, root_type: &str, path_str: &str) -> Option<ScannedEntry> {
     let path = Path::new(path_str);
     let meta = fs::symlink_metadata(path).ok()?;
@@ -1697,15 +1722,7 @@ fn scan_one_component(kind: &str, root_type: &str, path_str: &str) -> Option<Sca
             specs.push(("bifacial", SpecVal::Bool(is_bifi)));
             let v_iec = parse_finite_float_first(fields.get("VMaxIEC"));
             let v_ul = parse_finite_float_first(fields.get("VMaxUL"));
-            let vmax = match (v_iec, v_ul) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
-            if let Some(vm) = vmax {
-                specs.push(("vmax_v", SpecVal::Float(vm)));
-            }
+            add_pan_voltages(&mut specs, v_iec, v_ul);
         }
         "OND" => {
             let mut pnom_ac: Option<f64> = None;

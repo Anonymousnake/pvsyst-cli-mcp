@@ -22,8 +22,10 @@ from pvsyst_auto.modeling.patch import (
     validate_edit_payload,
 )
 from pvsyst_auto.project.paths import variant_id, workspace_file, write_json as _save
-from pvsyst_auto.weather.preparation import inspect_met_calendar
 from pvsyst_auto.workflows._effects import effect_variables, record_effects
+from pvsyst_auto.workflows._house_assets import (
+    compatibility_fields, inventory_for_record, model_references, verify_inventory,
+)
 from pvsyst_auto.workflows._house_preflight import _WiringBlockedError, _check_request_surfaces, _house_audit, _prepare
 from pvsyst_auto.workflows.house_auto import hydrate_house_auto_layout
 from pvsyst_auto.workflows.house_evidence import read_roof_variant
@@ -60,13 +62,13 @@ def _public(record):
     return public
 
 
-def _is_generic_ref_met(met_path: Path | None, year: int) -> bool:
-    if met_path is None:
-        return False
-    try:
-        return inspect_met_calendar(met_path, year).get("coverage") == "generic_reference"
-    except (ValueError, OSError):
-        return False
+def _hydrate(store, components, request):
+    # The planner may resolve defaults internally; absent caller input must stay
+    # absent when comparing old requests or forwarding the optional keyword.
+    hydrated, summary = hydrate_house_auto_layout(store, components, request)
+    if hydrated is not request and request.get("electrical_basis") is None:
+        hydrated.pop("electrical_basis", None)
+    return hydrated, summary
 
 
 def _annual(csv_path, pdf_path, request, plan, variant, *, require_pdf=True, generic_reference=False):
@@ -177,7 +179,7 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 if v_diags:
                     raise _PatchBlockedError(v_diags[0].message, diagnostics=[d.to_dict() for d in v_diags])
                 base_raw = {k: v for k, v in request.items() if k != "edit"}
-                base_req, base_auto_summary = hydrate_house_auto_layout(store, components, copy.deepcopy(base_raw))
+                base_req, base_auto_summary = _hydrate(store, components, copy.deepcopy(base_raw))
                 if base_req.get("wiring_mode") == "shade_aware_native" and base_raw.get("string_layout") is None:
                     base_req.pop("string_layout", None)
                 _, base_plan = _prepare(store, components, base_req, auto_layout_summary=base_auto_summary)
@@ -207,7 +209,7 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 before_house_snap = None
                 before_obs_specs = []
                 edit_ops_indices = []
-            request, auto_layout_summary = hydrate_house_auto_layout(store, components, request)
+            request, auto_layout_summary = _hydrate(store, components, request)
             if auto_layout_summary is not None and request.get("wiring_mode") == "shade_aware_native" and not explicit_string_layout:
                 request.pop("string_layout", None)
             if not resume and request.get("allow_window_creation") is False:
@@ -236,6 +238,13 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
             synth_payload = plan.pop("_synthesized_files", None)
             roof_evidence = plan.pop("_roof_evidence", {})
             working_vc0 = plan.pop("_working_vc0", None)
+            inventory = plan.pop("_component_inventory", None)
+            refs = plan.pop("_component_refs", None)
+            calendar = plan.get("meteo_calendar") or {"coverage": "unverified", "issues": [], "warnings": []}
+            generic_reference = calendar["coverage"] == "generic_reference"
+            if generic_reference and request["year"] == 1990:
+                # Native inspection labels matching 1990 data "declared"; use the requested dates.
+                generic_reference = False
             zero_template = synth_payload is not None
             sources = {key: path for key, path in paths.items() if key in ("source_project", "source_variant", "site", "met", "pan", "ond")}
             if resume:
@@ -253,8 +262,23 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                         or record.get("phase") not in PHASES
                         or not isinstance(record.get("guards"), dict) or not isinstance(record.get("issues"), list)
                         or not isinstance(record.get("artifacts"), dict) or not isinstance(record.get("runs"), list)
+                        or not isinstance(record.get("warnings"), list)
                         or len(record["runs"]) > 99 or any(not isinstance(run, dict) for run in record["runs"])):
                     raise ValueError("Checkpoint schema/request/phase differs; it is not a resumable task")
+                inventory = inventory_for_record(components, record, refs)
+                verified_assets = verify_inventory(components, inventory, refs)
+                for kind in ("PAN", "OND"):
+                    key = kind.lower()
+                    if key in record["guards"]:
+                        asset = next((asset for asset in inventory.by_kind(kind)
+                                      if asset.sha256 == record["guards"][key]), None)
+                        if asset is None:
+                            raise ValueError(f"Checkpoint {kind} guard does not match its component inventory")
+                        sources[key] = paths[key] = verified_assets[asset.key()[:2]]
+                        plan["component_libraries"][kind] = asset.library
+                    elif inventory.legacy_single_asset_compat or inventory.retrospective_evidence_incomplete:
+                        sources.pop(key, None)
+                        paths.pop(key, None)
                 record["request"] = request
                 simulated = PHASES.index(record["phase"]) >= PHASES.index("simulated")
                 if not simulated and request.get("allow_window_creation") is False:
@@ -301,6 +325,12 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 record["guards"] = {key: fingerprint(path) for key, path in sources.items()}
             if dry_run or verbose:
                 diagnostics = _house_audit(request, plan, auto_layout_summary, verbose=verbose)
+            if inventory is not None:
+                record["component_inventory"] = inventory.to_manifest_dict()
+                record.update(compatibility_fields(inventory))
+            for warning in (*calendar["warnings"], *(inventory.warnings if inventory is not None else ())):
+                if warning not in record["warnings"]:
+                    record["warnings"].append(warning)
             record["plan"] = plan
             record["roof_evidence"] = roof_evidence
             for _meta_key in ("design_digest", "scene_summary", "projection_reports", "wiring_fidelity", "wiring_summary"):
@@ -316,6 +346,14 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 if position() >= PHASES.index(phase):
                     bindings.update({key: paths[key] for key in keys})
             def unchanged():
+                if inventory is not None and refs is not None:
+                    checked_refs = refs
+                    variant_path = paths.get("native_variant") or (paths["working_variant"] if "working_variant" in bindings else None)
+                    if variant_path is not None:
+                        checked_refs = model_references(store._read(variant_path))
+                        if {key: item[1] for key, item in checked_refs.items()} != {key: item[1] for key, item in refs.items()}:
+                            raise ValueError("The saved house variant changed its subarray component references")
+                    verify_inventory(components, inventory, checked_refs)
                 if set(bindings) != set(record["guards"]):
                     raise ValueError("Checkpoint input/artifact guards are incomplete or unexpected")
                 if any(fingerprint(path) != record["guards"][key] for key, path in bindings.items()):
@@ -344,14 +382,8 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 if handoff["status"] == "blocked" or not handoff.get("saved"):
                     raise ValueError("Saved native-house engineering handoff is blocked: " + str(handoff["issues"]))
                 assets = _engineering_assets(paths, plan, record["guards"])
-                # ``component_references.PAN`` may be a list for a heterogeneous source set
-                # (one distinct PAN per group). ``database_references`` is consumed by
-                # revision._check_assets, which requires one STRING name per entry
-                # (safe_filename(name)); expand the list into one entry per PAN, never store a
-                # list in ``name``. A single-PAN str keeps its exact original one-entry shape.
-                database = [{"kind": kind, "name": entry, "resolution": "native_database_or_unavailable"}
-                            for kind, name in plan["component_references"].items() if kind not in assets
-                            for entry in (name if isinstance(name, (list, tuple)) else (name,))]
+                database = [{"kind": item.kind, "name": item.filename, "resolution": "native_database_or_unavailable"}
+                            for item in inventory.database_dependencies]
                 record.update(operation="engineering_house", schema_version=1,
                     working_project=request["new_project"], working_variant=record["variant"], year=request["year"],
                     objective="原生住宅交付：" + request["variant_name"], nominal_dc_power_kw=plan["nominal_dc_kw"],
@@ -491,12 +523,11 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                     attempt["pdf"] = pdf_path.name
                 record["runs"].append(attempt)
                 _save(paths["manifest"], record)
-                is_generic_ref = _is_generic_ref_met(paths["met"], request["year"])
                 run = cli.run_simulation(request["new_project"], record["variant"], sfi=paths["sfi"],
                     out_csv=csv_path, report_pdf=pdf_path if require_pdf else None, site=paths["site"],
                     met=paths["met"], time_step="hour",
-                    start_date=None if is_generic_ref else f"{request['year']}.01.01",
-                    end_date=None if is_generic_ref else f"{request['year']}.12.31",
+                    start_date=None if generic_reference else f"{request['year']}.01.01",
+                    end_date=None if generic_reference else f"{request['year']}.12.31",
                     report_language="en" if require_pdf else None,
                     report_pages=request.get("report_pages") if require_pdf else None,
                     recompute_shading=True, log_level=3,
@@ -521,9 +552,8 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                     if (current_guards != record["output_guards"]
                             or attempt["csv"] != csv_path.name or (require_pdf and attempt.get("pdf") != pdf_path.name) or attempt["status"] != "returned"):
                         raise ValueError("Recorded native outputs changed or do not match this task attempt")
-                is_gen_ref = _is_generic_ref_met(paths.get("met"), request["year"])
                 verified = _annual(csv_path, pdf_path, request, plan, record["variant"], require_pdf=require_pdf,
-                                   **({"generic_reference": True} if is_gen_ref else {}))
+                                   **({"generic_reference": True} if generic_reference else {}))
                 hourly_outputs = verified.pop("native_roof_hourly_outputs")
                 roof_evidence["native_readback"].update(cli_consumed=True, hourly_outputs=hourly_outputs)
                 diag_needs_review = record_effects(record, csv_path, {**request, 'shading_mode':plan['shading_mode']}, saved_variant=(store, request['new_project'], record['variant']))
@@ -531,6 +561,7 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                                status="needs_review" if (attempt["native"]["warnings"] or verified["metrics"]["diagnostic_flags"]
                                    or record.get("input_handoff", {}).get("status") == "needs_review"
                                    or roof_evidence["module_mapping"]["summary"]["contact_module_count"]
+                                   or inventory.retrospective_evidence_incomplete
                                    or diag_needs_review or (verified.get('diagnostics') or {}).get('needs_review')) else "completed",
                               phase="completed", stage="completed")
                 record["artifacts"].update(csv=str(csv_path))
