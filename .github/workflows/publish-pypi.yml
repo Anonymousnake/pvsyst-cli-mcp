@@ -91,6 +91,11 @@ jobs:
             python -c "import importlib.metadata, os; assert os.environ['GITHUB_REF_NAME'] == 'v' + importlib.metadata.version('pvsyst-cli-mcp'), 'Release tag and built wheel version differ'"
           fi
           PVSYST_TEST_INSTALLED=1 python -m unittest tests.unit.core.test_rust_parity
+      - name: Validate macOS wheel metadata
+        run: |
+          python -m pip install twine
+          python -m twine check dist/*.whl
+          sha256sum dist/*.whl >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         with:
           name: wheel-macos-latest
@@ -135,8 +140,8 @@ jobs:
       release_wheels: true
 
   assemble:
-    name: Assemble and validate distributions
-    needs: [build-wheels, build-macos-wheel, sdist-check]
+    name: Assemble and validate core distributions
+    needs: [build-wheels, sdist-check]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/setup-python@v7
@@ -144,8 +149,11 @@ jobs:
           python-version: '3.12'
       - uses: actions/download-artifact@v8
         with:
-          pattern: wheel-*
-          merge-multiple: true
+          name: wheel-ubuntu-latest
+          path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: wheel-windows-latest
           path: dist
       - uses: actions/download-artifact@v8
         with:
@@ -176,10 +184,31 @@ jobs:
         with:
           name: pypi-distributions
           path: dist
-      - name: Publish to TestPyPI (OIDC Trusted Publishing)
+      - name: Publish core distributions to TestPyPI (OIDC Trusted Publishing)
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           repository-url: https://test.pypi.org/legacy/
+
+  publish-testpypi-macos:
+    name: Publish macOS wheel to TestPyPI
+    if: github.event_name == 'workflow_dispatch' && inputs.repository == 'testpypi'
+    needs: [build-macos-wheel, publish-testpypi]
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/pvsyst-cli-mcp
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: wheel-macos-latest
+          path: dist
+      - name: Publish macOS wheel to TestPyPI (OIDC Trusted Publishing)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          skip-existing: true
 
   publish-pypi:
     if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.repository == 'pypi')
@@ -195,11 +224,31 @@ jobs:
         with:
           name: pypi-distributions
           path: dist
-      - name: Publish to PyPI (OIDC Trusted Publishing)
+      - name: Publish core distributions to PyPI (OIDC Trusted Publishing)
         uses: pypa/gh-action-pypi-publish@release/v1
 
+  publish-pypi-macos:
+    name: Publish macOS wheel to PyPI
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.repository == 'pypi')
+    needs: [build-macos-wheel, offline, publish-pypi]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/pvsyst-cli-mcp
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: wheel-macos-latest
+          path: dist
+      - name: Publish macOS wheel to PyPI (OIDC Trusted Publishing)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
+
   attach-release-assets:
-    name: Attach tested distributions to Release
+    name: Attach core distributions to Release
     if: github.event_name == 'release'
     needs: [assemble, offline]
     runs-on: ubuntu-latest
@@ -215,3 +264,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: gh release upload "$GITHUB_REF_NAME" dist/*.whl dist/*.tar.gz --clobber
+
+  attach-macos-release-asset:
+    name: Attach macOS wheel to Release
+    if: github.event_name == 'release'
+    needs: [build-macos-wheel, offline, attach-release-assets]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: wheel-macos-latest
+          path: dist
+      - name: Upload tested macOS wheel to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/*.whl --clobber
