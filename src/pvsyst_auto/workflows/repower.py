@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+from contextlib import nullcontext
 from decimal import InvalidOperation
 import hashlib
 import json
@@ -14,52 +15,25 @@ from pvsyst_auto.workflows._effects import effect_variables, record_effects
 from pvsyst_auto.engineering.economics import evaluate_economics
 from pvsyst_auto.engineering.comparison import build_project_handoff
 from pvsyst_auto.engineering.sizing import suggest_sizing
-from pvsyst_auto.native.cli import (
-    PVsystError,
-    VAR_GROUPS,
-    build_sfi,
-    iter_result_csv,
-    validate_report_pages,
-)
+from pvsyst_auto.native.cli import PVsystError, VAR_GROUPS, build_sfi, iter_result_csv, validate_report_pages
 from pvsyst_auto.project.circuit import circuit_nodes, inventory as circuit_inventory
-from pvsyst_auto.project.paths import assert_no_pending_synthetic_bootstrap, workspace_file, write_json
+from pvsyst_auto.project.paths import assert_no_pending_synthetic_bootstrap, project_name, variant_id, workspace_file, write_json
 from pvsyst_auto.project.tracking import WRITABLE as TRACKING_WRITABLE
 from pvsyst_auto.project.variant_updates import ALLOWED_ORIENTATION
 from pvsyst_auto.project.variants import VariantStore
 from pvsyst_auto.contracts.outcomes import RepowerResult
-from pvsyst_auto.results import (
-    annual_summary,
-    fingerprint,
-    verify_native_csv_context,
-    verify_pdf_header,
-)
+from pvsyst_auto.results import annual_summary, fingerprint, verify_native_csv_context, verify_pdf_header
 from pvsyst_auto.validation import CLI_TRACKING_BUILDS
 from pvsyst_auto.weather.preparation import inspect_met_calendar
 from pvsyst_auto.workflows.repower_baseline import (
-    _asset_path,
-    _collect_source_assets,
-    _resolve_component_asset,
-    _walk_nodes,
-    build_baseline_comparison,
-    check_baseline_csv_binding,
-    compute_fixed_orient_area,
-    inspect_scene_limits,
-    preflight_repower_economics,
+    _asset_path, _collect_source_assets, _resolve_component_asset, _walk_nodes, build_baseline_comparison,
+    check_baseline_csv_binding, compute_fixed_orient_area, inspect_scene_limits, preflight_repower_economics,
 )
-from pvsyst_auto.workflows.repower_ops import (
-    apply_repower_to_variant_lines,
-)
+from pvsyst_auto.workflows.repower_ops import apply_repower_to_variant_lines
 
 BROWNFIELD_CHANGE_KEYS = frozenset({
-    "components",
-    "subarray_sizing",
-    "auto_resize",
-    "transformers",
-    "dc_cabling",
-    "ac_cabling",
-    "bifacial",
-    "ageing",
-    "scene_conflict_policy",
+    "components", "subarray_sizing", "auto_resize", "transformers", "dc_cabling",
+    "ac_cabling", "bifacial", "ageing", "scene_conflict_policy",
 })
 
 
@@ -617,6 +591,49 @@ def _plan_repower(
     return plan
 
 
+def _preflight_revision(
+    store, source_project, source_variant, new_project, new_variant, objective, year,
+    nominal_dc_power_kw, power_source, changes, declarations, report_pages, dry_run,
+    compare_with_baseline, baseline_csv_name, economics,
+):
+    """Validate and inspect once; the caller holds store.lock through execution."""
+    if type(dry_run) is not bool: raise ValueError("Use a strict boolean dry_run")
+    source_project, new_project = project_name(source_project), project_name(new_project)
+    source_variant, new_variant = variant_id(source_variant), variant_id(new_variant)
+    if not isinstance(objective, str) or not objective.strip() or len(objective) > 4000:
+        raise ValueError("State the engineering objective in 1..4000 characters")
+    if not isinstance(power_source, str) or not power_source.strip() or len(power_source) > 4000:
+        raise ValueError("Declare the source of the nominal DC power in 1..4000 characters")
+    if type(year) is not int or not 1969 <= year <= 2068: raise ValueError("Annual year must be an integer in 1969..2068")
+    if (type(nominal_dc_power_kw) not in (int, float) or not math.isfinite(nominal_dc_power_kw) or nominal_dc_power_kw <= 0):
+        raise ValueError("Declare a positive finite nominal DC power in kWp")
+    if type(compare_with_baseline) is not bool:
+        raise ValueError("compare_with_baseline must be a strict boolean")
+    if baseline_csv_name is not None and not compare_with_baseline:
+        raise ValueError("baseline_csv_name requires compare_with_baseline=True")
+    if economics is not None and not compare_with_baseline:
+        raise ValueError("economics requires compare_with_baseline=True")
+    allowed_changes = {"tilt", "azimuth", "losses", "tracking", "storage", *BROWNFIELD_CHANGE_KEYS}
+    if not isinstance(changes, dict) or set(changes) - allowed_changes:
+        raise ValueError("Use supported explicit orientation, loss, tracking, storage, or brownfield repower changes")
+    if report_pages is not None: validate_report_pages(report_pages)
+    original = store.inspect_project(source_project)
+    assert_no_pending_synthetic_bootstrap(store, source_project)
+    if source_variant not in original["variants"]: raise ValueError("Source variant is missing")
+    if new_variant in original["variants"]: raise ValueError("Choose a new variant absent from the source project")
+    if any(store._belongs_to_project(p, new_project) for p in store._root().iterdir()):
+        raise FileExistsError("Choose a new isolated project name")
+    source_handoff = build_project_handoff(store, project=source_project, variant=source_variant, declarations=declarations)
+    if source_handoff["status"] == "blocked": raise ValueError("Source handoff is blocked: " + str(source_handoff["issues"]))
+    parameters = store.inspect_parameters(source_project, source_variant)
+    structure = store.validate_structure(source_project, source_variant)
+    if structure["valid"] is not True or structure["system_type"] != "Grid":
+        raise ValueError("Revision supports valid Grid designs")
+    _, lines = store._text(store._read(store._path(source_project, source_variant)))
+    blocks = objects("".join(lines))
+    return source_project, source_variant, new_project, new_variant, original, source_handoff, parameters, lines, blocks
+
+
 def execute_repower_revision(
     cli, store, *, source_project: str, source_variant: str, new_project: str, new_variant: str,
     objective: str, year: int, nominal_dc_power_kw: float, power_source: str, changes: dict,
@@ -624,52 +641,34 @@ def execute_repower_revision(
     compare_with_baseline: bool = False, baseline_csv_name: str | None = None, economics: dict | None = None,
 ) -> RepowerResult:
     """Preflight, apply, simulate, and optionally A/B compare a brownfield repowering revision."""
+    return _run_repower(
+        cli, store, None, source_project=source_project, source_variant=source_variant,
+        new_project=new_project, new_variant=new_variant, objective=objective, year=year,
+        nominal_dc_power_kw=nominal_dc_power_kw, power_source=power_source, changes=changes,
+        declarations=declarations, report_pages=report_pages, dry_run=dry_run,
+        compare_with_baseline=compare_with_baseline, baseline_csv_name=baseline_csv_name, economics=economics,
+    )
+
+
+def _run_repower(cli, store, snapshot, *, source_project, source_variant, new_project, new_variant,
+                 objective, year, nominal_dc_power_kw, power_source, changes, declarations,
+                 report_pages, dry_run, compare_with_baseline, baseline_csv_name, economics) -> RepowerResult:
     record: dict[str, Any] = {
         "schema_version": 1, "operation": "engineering_revision", "scope": "brownfield_repowering",
         "dry_run": dry_run, "status": "blocked", "stage": "preflight",
         "native_consumption_verified": False, "issues": [], "warnings": [], "changes": [],
     }
     comp_cache: dict[tuple[str, str], tuple[dict | None, dict]] = {}
-    with store.lock:
+    with store.lock if snapshot is None else nullcontext():
         try:
-            if type(dry_run) is not bool:
-                raise ValueError("Use a strict dry_run boolean")
-            if type(compare_with_baseline) is not bool:
-                raise ValueError("compare_with_baseline must be a strict boolean")
-            if baseline_csv_name is not None and not compare_with_baseline:
-                raise ValueError("baseline_csv_name requires compare_with_baseline=True")
-            if economics is not None and not compare_with_baseline:
-                raise ValueError("economics requires compare_with_baseline=True")
-            if not isinstance(objective, str) or not objective.strip():
-                raise ValueError("Declare the engineering objective")
-            if not isinstance(power_source, str) or not power_source.strip():
-                raise ValueError("Declare the source of the nominal DC power")
-            if type(year) is not int or not 1969 <= year <= 2068:
-                raise ValueError("Annual year must be an integer in 1969..2068")
-            if type(nominal_dc_power_kw) not in (int, float) or not math.isfinite(nominal_dc_power_kw) or nominal_dc_power_kw <= 0:
-                raise ValueError("Declare a positive finite nominal DC power in kWp")
-            if report_pages is not None:
-                validate_report_pages(report_pages)
-
-            original = store.inspect_project(source_project)
-            assert_no_pending_synthetic_bootstrap(store, source_project)
-            if source_variant not in original["variants"]:
-                raise ValueError("Source variant is missing")
-            if new_variant in original["variants"]:
-                raise ValueError("Choose a new variant absent from the source project")
-            if any(store._belongs_to_project(p, new_project) for p in store._root().iterdir()):
-                raise FileExistsError("Choose a new isolated project name")
-
-            source_handoff = build_project_handoff(store, project=source_project, variant=source_variant, declarations=declarations)
-            if source_handoff["status"] == "blocked":
-                raise ValueError("Source handoff is blocked: " + str(source_handoff["issues"]))
-            parameters = store.inspect_parameters(source_project, source_variant)
-            structure = store.validate_structure(source_project, source_variant)
-            if structure["valid"] is not True or structure["system_type"] != "Grid":
-                raise ValueError("Brownfield repowering requires a valid Grid project variant")
-            data = store._read(store._path(source_project, source_variant))
-            _, lines = store._text(data)
-            blocks = objects("".join(lines))
+            if snapshot is None:
+                snapshot = _preflight_revision(
+                    store, source_project, source_variant, new_project, new_variant, objective, year,
+                    nominal_dc_power_kw, power_source, changes, declarations, report_pages, dry_run,
+                    compare_with_baseline, baseline_csv_name, economics,
+                )
+            (source_project, source_variant, new_project, new_variant, original,
+             source_handoff, parameters, lines, blocks) = snapshot
             if any(b.object_type == "pvGridStorage" for b in blocks):
                 raise ValueError("Brownfield repowering currently excludes pvGridStorage variants; use storage updates instead")
             if next(b for b in blocks if not b.path).one("PRCorrTemp")[1] != "False":

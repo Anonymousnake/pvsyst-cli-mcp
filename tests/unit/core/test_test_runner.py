@@ -8,7 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 import unittest
 from unittest.mock import MagicMock, patch
@@ -42,6 +42,11 @@ class _SolR1StdinReadCase(unittest.TestCase):
         self.assertEqual(sys.stdin.read(), "")
 
 
+class _SkippedCase(unittest.TestCase):
+    def check_skipped(self) -> None:
+        self.skipTest("deliberately skipped")
+
+
 class TestRunnerTests(unittest.TestCase):
     def test_select_changed_modules_maps_src_and_test_paths(self) -> None:
         runner = _load_runner()
@@ -67,12 +72,45 @@ class TestRunnerTests(unittest.TestCase):
         self.assertIn("fast suite", reason)
         self.assertGreater(len(shared_mods), 20)
 
+    def test_rust_changes_select_core_including_parity(self) -> None:
+        runner = _load_runner()
+        core = set(runner.discover_test_modules(runner.SUITES["core"]))
+        for path in ("rust/pvsyst_core_rs/src/lib.rs", r"rust\pvsyst_core_rs\Cargo.toml"):
+            with self.subTest(path=path):
+                selected, _ = runner.select_changed_modules([path])
+                self.assertIn("tests.unit.core.test_rust_parity", selected)
+                self.assertTrue(core.issubset(selected))
+
+    def test_ci_covers_every_offline_integration_module_and_class(self) -> None:
+        ci = _load_script("_test_ci_checks_mod", "scripts/ci_checks.py")
+        selected = ci.discover_ci_suites()
+        self.assertEqual(len(selected), len(set(selected)))
+        excluded = _load_runner().load_ci_excluded_classes()
+        self.assertEqual(set(selected), {f"{mod}.{cls}" for mod, names in excluded.items() for cls in names})
+        expected = {
+            ".".join(path.relative_to(REPO).with_suffix("").parts)
+            for path in (REPO / "tests/integration").rglob("test_*.py")
+            if path != REPO / "tests/integration/test_live_btr_and_pan_cli.py"
+        }
+        covered = {name.rsplit(".", 1)[0] for name in selected if name.startswith("tests.integration.")}
+        self.assertEqual(covered, expected)
+        loader = unittest.TestLoader()
+        for module in sorted(expected):
+            with self.subTest(module=module):
+                cases = loader.loadTestsFromName(module)
+                self.assertGreater(cases.countTestCases(), 0)
+                for group in cases:
+                    for test in group:
+                        self.assertIn(test.id().rsplit(".", 1)[0], selected)
+
     def test_ci_exclusion_filters_only_ci_classes_and_preserves_siblings(self) -> None:
         runner = _load_runner()
         excluded = runner.load_ci_excluded_classes()
         self.assertIn("tests.integration.test_mcp_entrypoint", excluded)
         self.assertIn("PackageEntrypointTests", excluded["tests.integration.test_mcp_entrypoint"])
-        self.assertNotIn("ToolGroupGuidanceTests", excluded["tests.integration.test_mcp_entrypoint"])
+        self.assertIn("ToolGroupGuidanceTests", excluded["tests.integration.test_mcp_entrypoint"])
+        self.assertIn("ArchitectureGuardTests", excluded["tests.unit.core.test_architecture_guards"])
+        self.assertNotIn("tests.integration.test_live_btr_and_pan_cli", excluded)
 
         class Alpha(unittest.TestCase):
             def test_a(self) -> None:
@@ -90,6 +128,31 @@ class TestRunnerTests(unittest.TestCase):
         self.assertEqual(filtered.countTestCases(), 1)
         remaining = [t.__class__.__name__ for sub in filtered for t in sub]
         self.assertEqual(remaining, ["Beta"])
+
+    def test_all_skipped_selection_fails_serial_and_parallel(self) -> None:
+        runner = _load_runner()
+        skipped = "tests.unit.core.test_test_runner._SkippedCase.check_skipped"
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            suite = unittest.TestSuite([_SkippedCase("check_skipped")])
+            with patch.object(unittest.TestLoader, "discover", return_value=suite):
+                self.assertEqual(runner.main(["--suite", "core", "--workers", "1"]), 1)
+            # A fixture skip is reported in result.skipped but not result.testsRun.
+            class UnsupportedFixture(_SkippedCase):
+                @classmethod
+                def setUpClass(cls):
+                    raise unittest.SkipTest("deliberately skipped fixture")
+
+            mixed = unittest.TestSuite([UnsupportedFixture("check_skipped"), unittest.FunctionTestCase(lambda: None)])
+            with patch.object(unittest.TestLoader, "discover", return_value=mixed):
+                self.assertEqual(runner.main(["--suite", "core", "--workers", "1"]), 0)
+
+            for other, expected in ((skipped, 1), ("tests.unit.core.test_native_profile", 0)):
+                with self.subTest(other=other):
+                    rc = runner._run_parallel(
+                        [skipped, other], workers=2, excluded_map={}, verbose=False,
+                        timings_n=0, real_fsync=False,
+                    )
+                    self.assertEqual(rc, expected)
 
     def test_parallel_runner_executes_workers_prints_timings_and_propagates_errors(self) -> None:
         runner = _load_runner()
@@ -127,6 +190,7 @@ class TestRunnerTests(unittest.TestCase):
 
     def test_sol_r1_csv_cache_toctou_budget_and_strip_parity(self) -> None:
         _csv_cache.clear_csv_cache()
+        self.addCleanup(_csv_cache.clear_csv_cache)
         csv_a = "date;E_Grid\r\n;kW\r\n01/01/24 00:00;\x1c12.5\x1f\r\n01/01/24 01:00;15.0\r\n"
         csv_b = "date;E_Grid\r\n;kW\r\n01/01/24 00:00;999.0\r\n01/01/24 01:00;888.0\r\n"
         with tempfile.TemporaryDirectory() as tmp:
@@ -135,34 +199,44 @@ class TestRunnerTests(unittest.TestCase):
             p.write_bytes(csv_a.encode("utf-8"))
             p_copy.write_bytes(csv_a.encode("utf-8"))
 
-            # Simulate a concurrent overwrite of p immediately after the digest read, before parsing begins.
-            orig_decode = _csv_cache.decode_csv_bytes
-            flipped = False
+            # Replace the file after the real bounded read. Replacing the decoder
+            # instead would bypass both the normal lookup and cache insertion.
+            replacement = Path(tmp) / "replacement.csv"
+            replacement.write_bytes(csv_b.encode("utf-8"))
+            read_bytes = _csv_cache._read_bounded_bytes
 
-            def _decode_and_race(raw: bytes) -> str:
-                nonlocal flipped
-                if not flipped:
-                    flipped = True
-                    p.write_bytes(csv_b.encode("utf-8"))
-                return orig_decode(raw)
+            def read_and_replace(path, limit):
+                raw = read_bytes(path, limit)
+                replacement.replace(p)
+                return raw
 
-            with patch.object(_csv_cache, "decode_csv_bytes", side_effect=_decode_and_race):
+            with patch.object(_csv_cache, "_read_bounded_bytes", side_effect=read_and_replace):
                 rows_first = list(native_cli.iter_result_csv(p, strict=True))
-            self.assertEqual(len(rows_first), 2)
-            self.assertAlmostEqual(rows_first[0][1][1], 12.5, places=6)
-            self.assertAlmostEqual(rows_first[1][1][1], 15.0, places=6)
+            self.assertEqual([row[1] for _, row in rows_first], [12.5, 15.0])
+            self.assertEqual(len(_csv_cache._CACHE), 1)
+            cached_a = next(iter(_csv_cache._CACHE.values()))
 
-            # A different file with version A's bytes must receive A's rows, never B's.
-            rows_copy = list(native_cli.iter_result_csv(p_copy, strict=True))
-            self.assertAlmostEqual(rows_copy[0][1][1], 12.5, places=6)
+            # Identical bytes at another path must hit the original table, not reparse A.
+            table_type = _csv_cache.ColumnarResultTable
+            with patch.object(table_type, "iter_rows", autospec=True, side_effect=table_type.iter_rows) as hit:
+                rows_copy = list(native_cli.iter_result_csv(p_copy, strict=True))
+            hit.assert_called_once_with(cached_a)
+            self.assertEqual(rows_copy, rows_first)
+
+            # The replaced path must select B without poisoning A's content key.
             rows_b = list(native_cli.iter_result_csv(p, strict=True))
-            self.assertAlmostEqual(rows_b[0][1][1], 999.0, places=6)
+            self.assertEqual([row[1] for _, row in rows_b], [999.0, 888.0])
+            self.assertEqual(len(_csv_cache._CACHE), 2)
+            self.assertEqual(list(native_cli.iter_result_csv(p_copy, strict=True)), rows_first)
 
             # Enforce entry and aggregate cell memory budgets.
             _csv_cache.clear_csv_cache()
             with patch.object(_csv_cache, "_MAX_ENTRY_CELLS", 4), patch.object(_csv_cache, "_MAX_CACHE_CELLS", 5):
                 list(native_cli.iter_result_csv(p, strict=True))
-                self.assertLessEqual(_csv_cache._TOTAL_CELLS, 5)
+                self.assertEqual(_csv_cache._TOTAL_CELLS, 4)
+                list(native_cli.iter_result_csv(p_copy, strict=True))
+                self.assertEqual(len(_csv_cache._CACHE), 1)
+                self.assertEqual(_csv_cache._TOTAL_CELLS, 4)
                 big = Path(tmp) / "big.csv"
                 big.write_bytes(
                     b"date;A;B\r\n;kW;kW\r\n01/01/24 00:00;1;2\r\n01/01/24 01:00;3;4\r\n"
@@ -251,6 +325,7 @@ class TestRunnerTests(unittest.TestCase):
                 "module": "tests.unit.core.test_native_profile",
                 "elapsed": 0.01,
                 "tests_run": 1,
+                "completed": 1,
                 "failures": [],
                 "errors": [],
                 "unexpected_successes": [],

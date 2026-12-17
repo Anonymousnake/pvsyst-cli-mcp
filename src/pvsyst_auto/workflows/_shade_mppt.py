@@ -638,22 +638,29 @@ def build_shade_aware_explicit_subarrays(
 
 
 def _resolve_site_latitude(store: Any, kwargs: dict[str, Any], spec: dict[str, Any]) -> float:
-    if kwargs.get("site_latitude") is not None:
-        return float(kwargs["site_latitude"])
-    w_lat = (spec.get("weather") or {}).get("latitude")
-    if isinstance(w_lat, (int, float)) and not isinstance(w_lat, bool):
-        return float(w_lat)
-    ws = getattr(store, "workspace", None)
-    sit_name = kwargs.get("site_name")
-    if ws is not None and isinstance(sit_name, str) and sit_name.strip():
-        try:
-            from pvsyst_auto.weather.horizon import read_site_coordinates
-            coords = read_site_coordinates(Path(ws) / "Sites" / Path(sit_name).name)
-            if coords is not None:
-                return float(coords[0])
-        except Exception:
-            pass
-    return 35.0
+    latitude = kwargs.get("site_latitude")
+    if latitude is None:
+        latitude = (spec.get("weather") or {}).get("latitude")
+    if latitude is None:
+        from pvsyst_auto.project.paths import workspace_file
+        from pvsyst_auto.weather.horizon import read_site_coordinates
+
+        ws, name = getattr(store, "workspace", None), kwargs.get("site_name")
+        if ws is None or not name:
+            raise ValueError("site latitude unavailable: supply site_latitude or a site file")
+        coords = read_site_coordinates(workspace_file(Path(ws), "Sites", name, ".SIT"))
+        if coords is None:
+            raise ValueError(f"no readable coordinates in {name}")
+        latitude = coords[0]
+    if isinstance(latitude, bool) or not -90.0 <= float(latitude) <= 90.0:
+        raise ValueError("site latitude must be in [-90, 90]")
+    return float(latitude)
+
+
+def _utility_summary(preview: dict[str, Any]) -> dict[str, Any]:
+    if preview.get("utility_summary") is None:
+        preview["utility_summary"] = {}
+    return preview["utility_summary"]
 
 
 def maybe_apply_shade_aware_mppt_synthesis(
@@ -667,9 +674,21 @@ def maybe_apply_shade_aware_mppt_synthesis(
     synthesize_fn: Any,
 ) -> dict[str, Any]:
     """Run real-scene Rust BVH shading + MPPT clustering and re-synthesize multi-subarray .VC0 when feasible."""
+    req_k = spec.get("shade_mppt_groups")
+    if req_k is not None and (type(req_k) is not int or not 2 <= req_k <= 12):
+        raise ValueError("shade_mppt_groups must be an integer in [2, 12]")
     if not spec.get("shade_aware_mppt"):
         return synth_preview
-    u_sum = synth_preview.get("utility_summary") or {}
+    u_sum = _utility_summary(synth_preview)
+
+    def fallback(reason: str) -> dict[str, Any]:
+        u_sum.setdefault("warnings", []).append(f"shade_aware_mppt: {reason}; using linear shading")
+        u_sum["shade_aware_mppt"] = {
+            "enabled": False, "subarrays_written": False, "requested_mode": "shade_aware_mppt",
+            "applied_mode": "linear_shading", "fallback_reason": reason, "reason": reason,
+        }
+        return synth_preview
+
     g3d = u_sum.get("ground_3d_layout") if isinstance(u_sum, dict) else None
     tables = list(g3d.get("tables") or []) if isinstance(g3d, dict) else []
     obstacles_use = kwargs.get("obstacles")
@@ -686,26 +705,25 @@ def maybe_apply_shade_aware_mppt_synthesis(
                     obstacles_use = list(parsed_vc["obstacles"])
                 if t_mesh is None and parsed_vc.get("terrain_mesh"):
                     t_mesh = parsed_vc["terrain_mesh"]
-        except Exception:
-            pass
+        except Exception as exc:
+            return fallback(f"VC0 layout parsing failed: {exc}")
 
     if len(tables) < 2:
-        u_sum["shade_aware_mppt"] = {
-            "enabled": False,
-            "subarrays_written": False,
-            "requested_mode": "shade_aware_mppt",
-            "applied_mode": "linear_shading",
-            "fallback_reason": "fewer than 2 3D tables available",
-            "reason": "fewer than 2 3D tables available",
-        }
-        return synth_preview
+        return fallback("fewer than 2 3D tables available")
 
     if t_mesh is None and isinstance(kwargs.get("terrain"), dict):
         try:
             from pvsyst_auto.scene.terrain import build_terrain_mesh
             t_mesh = build_terrain_mesh(kwargs["terrain"], workspace=getattr(store, "workspace", None))
-        except Exception:
-            t_mesh = None
+            if t_mesh is None:
+                raise ValueError("no terrain mesh returned")
+        except Exception as exc:
+            return fallback(f"terrain mesh construction failed: {exc}")
+
+    try:
+        lat = _resolve_site_latitude(store, kwargs, spec)
+    except Exception as exc:
+        return fallback(f"site latitude resolution failed: {exc}")
 
     ond_el = (ond_info or {}).get("electrical") or {}
     ond_fields = ond_el.get("fields") if isinstance(ond_el.get("fields"), dict) else {}
@@ -717,10 +735,7 @@ def maybe_apply_shade_aware_mppt_synthesis(
     tot_str = max(1, int(capacity_plan.get("string_count") or kwargs.get("n_string_ch") or 1))
     n_ser = max(1, int(capacity_plan.get("series_modules") or kwargs.get("n_mod_serie") or 1))
 
-    req_k = spec.get("shade_mppt_groups")
-    n_groups = int(req_k) if isinstance(req_k, int) and req_k >= 2 else min(4, max(2, min(tot_inv * mppt_per_inv, len(tables))))
-    lat = _resolve_site_latitude(store, kwargs, spec)
-
+    n_groups = req_k if req_k is not None else min(4, max(2, min(tot_inv * mppt_per_inv, len(tables))))
     plan = plan_shade_aware_mppt_grouping(
         tables=tables,
         obstacles=obstacles_use,
@@ -751,9 +766,12 @@ def maybe_apply_shade_aware_mppt_synthesis(
             new_kw["subarray_allocations"] = sub_specs
             try:
                 re_synth = synthesize_fn(store, **new_kw)
-                synth_preview = re_synth
-                u_sum = synth_preview.get("utility_summary") or {}
-                subarrays_written = "SubArrayId=2" in (synth_preview.get("vc0_text") or "")
+                subarrays_written = "SubArrayId=2" in (re_synth.get("vc0_text") or "")
+                if subarrays_written:
+                    u_sum = _utility_summary(re_synth)
+                    synth_preview = re_synth
+                else:
+                    reason = "Re-synthesis did not produce multiple subarrays"
                 plan["subarray_allocations"] = sub_specs
             except Exception as exc:
                 reason = f"Re-synthesis with shade-aware subarray_allocations failed: {exc}"
@@ -770,6 +788,8 @@ def maybe_apply_shade_aware_mppt_synthesis(
     )
     if not (isinstance(g3d, dict) and isinstance(g3d.get("tables"), list) and len(g3d["tables"]) >= 2):
         plan["analyzed_tables"] = tables
+    if not subarrays_written:
+        u_sum.setdefault("warnings", []).append(f"shade_aware_mppt: {plan['fallback_reason']}; using linear shading")
     if reason:
         plan["subarray_write_reason"] = reason
     u_sum["shade_aware_mppt"] = plan

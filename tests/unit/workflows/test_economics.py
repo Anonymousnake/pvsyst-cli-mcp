@@ -197,8 +197,10 @@ class EconomicsEngineTests(unittest.TestCase):
         separate = _write_sfi_csv(self.root / "Results" / "separate.csv",
                                   [("EToGrid", "Wh"), ("EFrGrid", "Wh")], [["01/06/24 17:45", 5000.0, 0.0], ["01/06/24 18:00", 0.0, 1000.0]])
         res = evaluate_economics(workspace=self.root,
-            scenarios=[{"csv_name": csv.name} for csv in (signed, separate)], financial={"first_year_degradation_pct": 0.0},
+            scenarios=[{"label": csv.stem, "csv_name": csv.name} for csv in (signed, separate)], financial={"first_year_degradation_pct": 0.0},
             tariff={"mode": "tou", "feed_in_tariff": 0.4, "import_tariff": 0.3, "tou_schedule": [{"name": "peak", "hours": [18], "import_rate": 0.8}]})
+        self.assertEqual(len(res["scenarios"]), 2)
+        self.assertCountEqual([s["label"] for s in res["scenarios"]], ["signed", "separate"])
         for scenario in res["scenarios"]:
             with self.subTest(scenario=scenario["label"]):
                 summary = scenario["settlement"]["energy_summary"]

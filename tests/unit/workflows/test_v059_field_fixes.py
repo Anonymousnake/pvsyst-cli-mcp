@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from pydantic import ValidationError
+
 from pvsyst_auto.api.schemas import DesignLossRequest, LossRequest
 from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.components.builder import synthesize_ond_from_datasheet, synthesize_pan_from_datasheet
@@ -39,8 +41,9 @@ class V059FieldFixesTests(unittest.TestCase):
     # --- Finding 1: Native design losses & baseline disclosure ---
 
     def test_design_loss_schema_separation_and_validation(self):
-        with self.assertRaises(Exception):
+        with self.assertRaises(ValidationError) as ctx:
             LossRequest(soiling=2.0)  # non-design LossRequest stays clean
+        self.assertIn((("soiling",), "extra_forbidden"), [(e["loc"], e["type"]) for e in ctx.exception.errors()])
         dl = DesignLossRequest(
             soiling=[1.0] * 12,
             unavailability={"mode": "random", "time_fraction_pct": 1.0, "period_count": 3, "random_seed": 42},

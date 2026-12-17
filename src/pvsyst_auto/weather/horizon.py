@@ -255,9 +255,11 @@ def _resolve_workspace_horizon_cache_with_boundary(workspace: Path) -> tuple[Pat
         state_dir = workspace_state_dir(workspace, create=True)
         if state_dir is not None:
             cand = state_dir / "horizon-cache"
-            return (cand, state_dir) if _is_contained_cache_dir(cand, state_dir) else (None, None)
-    except Exception:
-        pass
+            if not _is_contained_cache_dir(cand, state_dir):
+                raise ValueError("unsafe horizon-cache directory")
+            return cand, state_dir
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise HorizonFetchError(f"Cannot resolve PVGIS horizon cache location: {exc}") from exc
     ud = workspace / "UserData"
     cand = ud / ".horizon_cache"
     if ud.is_dir() and _is_contained_cache_dir(cand, workspace):
@@ -331,6 +333,24 @@ def _safe_cache_write(cache_dir: Path, cache_file: Path, payload: dict[str, Any]
                 pass
 
 
+def _cache_matches_site(cached: dict[str, Any], latitude: float, longitude: float) -> bool:
+    if cached.get("source") != "pvgis_v5_3" or cached.get("mode") not in ("profile", "none"):
+        return False
+    # Cache keys use four decimal places. Reject stale or transplanted entries.
+    for field, requested, limit in (("latitude", latitude, 90), ("longitude", longitude, 180)):
+        coord = cached.get(field)
+        if type(coord) not in (int, float) or not -limit <= coord <= limit or abs(coord - requested) > 0.00005:
+            return False
+    if cached["mode"] == "none":
+        return cached.get("points") == []
+    try:
+        _horizon_check_points(cached.get("points"))
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+
 def fetch_pvgis_horizon(
     latitude: float,
     longitude: float,
@@ -353,7 +373,7 @@ def fetch_pvgis_horizon(
     cache_file = _horizon_cache_file(cache_dir, lat, lon)
     if cache_dir is not None and cache_file is not None:
         cached = _safe_cache_read(cache_dir, cache_file, max_bytes, boundary=cache_boundary)
-        if isinstance(cached, dict) and cached.get("mode") in ("profile", "none"):
+        if isinstance(cached, dict) and _cache_matches_site(cached, lat, lon):
             cached = dict(cached)
             if cached["mode"] == "profile":
                 cached["profile_name"] = resolved_name
@@ -468,12 +488,12 @@ def normalize_horizon_spec(raw: Any) -> dict[str, Any]:
         if raw_tpts is not None:
             if not isinstance(raw_tpts, (list, tuple)) or len(raw_tpts) < 3:
                 raise ValueError("horizon.terrain_points must contain at least 3 [x, y, z] points")
-            tpts_norm = [
-                [finite_number(p[0], "terrain_points.x"), finite_number(p[1], "terrain_points.y"), finite_number(p[2], "terrain_points.z")]
-                for p in raw_tpts if isinstance(p, (list, tuple)) and len(p) >= 3
-            ]
-            if len(tpts_norm) < 3:
-                raise ValueError("horizon.terrain_points entries must be [x, y, z] triples")
+            tpts_norm = []
+            for index, point in enumerate(raw_tpts):
+                if not isinstance(point, (list, tuple)) or len(point) != 3:
+                    raise ValueError(f"horizon.terrain_points[{index}] must be an [x, y, z] triple")
+                tpts_norm.append([finite_number(v, f"terrain_points[{index}].{axis}")
+                                  for axis, v in zip("xyz", point)])
         n_sec = int(raw.get("n_sectors", 36))
         if not 4 <= n_sec <= 96:
             raise ValueError("horizon.n_sectors must be in 4..96")

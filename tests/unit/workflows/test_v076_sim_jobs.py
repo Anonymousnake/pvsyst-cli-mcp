@@ -198,7 +198,13 @@ class SimJobTests(unittest.TestCase):
             job = reader.recv()
             self.assertTrue(ready.wait(5))
             self.assertEqual(self.poll(job)["job_status"], "running")
-            duplicate = self.submit(lambda: self.fail("unexpected duplicate launch"))
+            duplicate_launched = threading.Event()
+
+            def unexpected_runner():
+                duplicate_launched.set()
+                return {}
+
+            duplicate = self.submit(unexpected_runner)
             self.assertTrue(duplicate["deduplicated"])
             self.assertEqual(duplicate["job_id"], job["job_id"])
             with self.assertRaisesRegex(ValueError, job["job_id"]):
@@ -209,6 +215,7 @@ class SimJobTests(unittest.TestCase):
             process.join(10)
         self.assertEqual(process.exitcode, 0)
         self.assertEqual(self.poll(job)["result"]["status"], "blocked")
+        self.assertFalse(duplicate_launched.is_set(), "unexpected duplicate launch")
 
     def test_unsafe_ids_wrong_tool_and_unsafe_paths(self):
         for value in ("", "..", "../id", r"..\id", "aa/bb", "id.json", "a:b", "NUL", "x\n", "中文", None):
@@ -238,10 +245,10 @@ class SimJobTests(unittest.TestCase):
     def test_exact_native_targets_and_house_retry_conflict(self):
         spec = {"new_project": "Deck.PRJ", "delivery_zip": "package.zip"}
         targets = house_job_targets(self.ws, spec)
-        self.assertTrue({"projects/deck.prj", "projects/deck.vc0", "userdata/deck_house.pvc2",
-                         "models/deck_house.sfi", "results/deck_house_task.json",
-                         "results/deck_house_run01.csv", "results/deck_house_run01.pdf",
-                         "results/package.zip"}.issubset({t.lower() for t in targets}))
+        expected = {"projects/deck.prj", "projects/deck.vc0", "projects/deck.vc1",
+                    "userdata/deck_house.pvc2", "models/deck_house.sfi", "results/deck_house_task.json",
+                    "results/deck_house_run01.csv", "results/deck_house_run01.pdf", "results/package.zip"}
+        self.assertCountEqual([t.lower() for t in targets], expected)
         self.assertFalse(any(t.endswith(".pdf") for t in house_job_targets(self.ws, {**spec, "report_pdf": False})))
         gate = threading.Event()
         job = self.submit(lambda: gate.wait(8) and {}, paths=targets, tool=HOUSE)

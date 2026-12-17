@@ -81,9 +81,13 @@ class PVsystTests(unittest.TestCase):
             self.assertEqual(info["command"], "lic-activate")
     def test_simulation_requires_actual_csv_not_just_success_message(self):
         target = self.workspace / "Results" / "new.csv"
-        with patch.object(self.client, "_run", return_value=subprocess.CompletedProcess(
-                [], 0, 'File "new.csv" created with success.', "")):
-            with self.assertRaises(PVsystError): self.client.run_simulation("Example.PRJ", "VC0", sfi=self.sfi, out_csv=target)
+        stdout = 'Simulation done in 1.2 s\nFile "new.csv" created with success.'
+        with patch.object(self.client, "_run", return_value=subprocess.CompletedProcess([], 0, stdout, "")) as cmd:
+            with self.assertRaisesRegex(PVsystError, "produce requested output") as caught:
+                self.client.run_simulation("Example.PRJ", "VC0", sfi=self.sfi, out_csv=target)
+        cmd.assert_called_once()
+        self.assertIn(target.name, str(caught.exception))
+        self.assertFalse(target.exists())
     def test_simulation_args_and_existing_output_protection(self):
         target = self.workspace / "Results" / "new.csv"
         def run(*args):
@@ -382,7 +386,7 @@ class PVsystTests(unittest.TestCase):
             target.unlink(missing_ok=True)
             self.assertEqual(self.client.list_variants("Example.PRJ"), ["VC0"])
             with patch.object(self.client, "_run", side_effect=run): self.client.run_simulation("Example.PRJ", req, sfi=self.sfi, out_csv=target)
-    def test_batch_summary_matching_and_symlink_guards(self):
+    def test_batch_summary_matching(self):
         self.client._help_cache["run-simulation"] += "\n --batch-params-file|-bpf:"
         batch_dir, hourly_dir = self.workspace / "UserBatch", self.workspace / "UserHourly"
         batch_dir.mkdir()
@@ -421,12 +425,18 @@ class PVsystTests(unittest.TestCase):
                 self.assertIn("batch_Results.CSV", str(caught.exception))
                 self.assertIn("Simulation cannot be run.", str(caught.exception))
                 self.assertIn("Peak Shaving", str(caught.exception))
+    def test_batch_hourly_symlink_cannot_escape_workspace(self):
+        self.client._help_cache["run-simulation"] += "\n --batch-params-file|-bpf:"
+        (self.workspace / "UserBatch").mkdir()
+        hourly_dir = self.workspace / "UserHourly"
+        hourly_dir.mkdir()
         external = self.workspace.parent / "external"
         external.mkdir()
         link = hourly_dir / "escape.csv"
         try:
             link.symlink_to(external / "escape.csv")
-        except OSError: return
+        except OSError as exc:
+            self.skipTest(f"Cannot create a file symlink: {exc}")
         (self.workspace / "Models" / "DemoParams.CSV").write_text("SIM_1;escape.csv\n", encoding="utf-8")
         with patch.object(self.client, "_run") as cmd:
             with self.assertRaisesRegex(ValueError, "outside"):
@@ -724,7 +734,10 @@ class PVsystTests(unittest.TestCase):
         case = e2e_full.RealMcpServerWorkflowsE2E("test_mcp_dc_cabling_unavail_and_storage_combo_e2e")
         case.ws = self.workspace
         ok_csv = self.workspace / "Results" / "e2e_ok.csv"
-        ok_csv.write_text(CSV_TEXT, encoding="utf-8")
+        ok_csv.write_text(
+            "date;EArray;E_Grid\n;kW;kW\n01/01/90 00:00;0;0\n01/01/90 01:00;5;4.5\n",
+            encoding="utf-8",
+        )
         case._assert_plain_csv_result({
             "csv": str(ok_csv), "pdf": None, "batch_summary": None,
             "batch_runs": None, "batch_hourly": [], "seconds": 1,

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import math
 import os
 from pathlib import Path
@@ -10,12 +11,20 @@ import tempfile
 import threading
 import time
 from typing import Any
-
-_PUBLISH_LOCK = threading.Lock()
+from weakref import WeakValueDictionary
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
+
+_DIR_LOCKS = WeakValueDictionary()
+_DIR_GUARD = threading.Lock()
+
+
+def _dir_lock(path: Path):
+    key = path.resolve()
+    with _DIR_GUARD:
+        return _DIR_LOCKS.setdefault(key, threading.Lock())
 
 
 def _set_text(cell, value: Any) -> Any:
@@ -749,11 +758,6 @@ def _file_publish_lock(lock_dir: Path):
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(lock_path, flags, 0o666)
     with os.fdopen(fd, "r+b") as lf:
-        lf.seek(0, os.SEEK_END)
-        if lf.tell() == 0:
-            lf.write(b"\0")
-            lf.flush()
-        lf.seek(0)
         if os.name == "nt":
             import msvcrt
             deadline = time.monotonic() + 30.0
@@ -761,33 +765,21 @@ def _file_publish_lock(lock_dir: Path):
                 try:
                     msvcrt.locking(lf.fileno(), msvcrt.LK_NBLCK, 1)
                     break
-                except OSError:
-                    if time.monotonic() >= deadline:
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) or time.monotonic() >= deadline:
                         raise
                     time.sleep(0.01)
-            try:
-                yield
-            finally:
-                try:
-                    lf.seek(0)
-                    msvcrt.locking(lf.fileno(), msvcrt.LK_UNLCK, 1)
-                except OSError:
-                    pass
         else:
             import fcntl
             fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+        # Closing the descriptor releases either lock, including on exceptional exits.
+        yield
 
 
 def _safe_unlink(path: Path | None) -> None:
     if path is not None:
-        try:
+        with contextlib.suppress(OSError):
             path.unlink(missing_ok=True)
-        except OSError:
-            pass
 
 
 def _publish_no_clobber(src: Path, dst: Path) -> None:
@@ -854,7 +846,10 @@ def publish_staged_report_files(
         pairs = [(tmp_html, html_path)]
         if tmp_xlsx is not None and excel_path is not None:
             pairs.append((tmp_xlsx, excel_path))
-        with _PUBLISH_LOCK, _file_publish_lock(html_path.parent):
+        with contextlib.ExitStack() as locks:
+            for directory in sorted({dst.parent.resolve() for _, dst in pairs}):
+                locks.enter_context(_dir_lock(directory))
+                locks.enter_context(_file_publish_lock(directory))
             try:
                 if overwrite:
                     for _, dst in pairs:
@@ -881,10 +876,8 @@ def publish_staged_report_files(
                         _safe_unlink(dst)
                 for dst, bak in backups:
                     if bak.exists():
-                        try:
+                        with contextlib.suppress(OSError):
                             os.replace(bak, dst)
-                        except OSError:
-                            pass
                 raise
     finally:
         _safe_unlink(tmp_html)

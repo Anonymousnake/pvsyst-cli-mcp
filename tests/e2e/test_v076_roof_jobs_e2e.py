@@ -245,7 +245,9 @@ class RealRoofJobsE2E(unittest.TestCase):
             time.sleep(0.5)
         self.assertEqual(terminal["job_status"], "completed", terminal.get("error"))
         self.assertEqual(Path(terminal["result"]["csv"]).resolve(), csv.resolve())
-        self.assertGreater(csv.stat().st_size, 0)
+        count, grid_sum = workflows._read_energy_rows(self, csv)
+        self.assertEqual(count, 8760)
+        self.assertGreater(grid_sum, 0)
         worker.join(timeout=5)
         self.assertFalse(worker.is_alive())
         # Present a fresh empty registry without clearing unrelated server jobs.

@@ -93,12 +93,16 @@ class InteractiveReportTests(unittest.TestCase):
     def test_report_energy_across_month_boundary_with_explicit_export(self):
         from pvsyst_auto.workflows.report import _summarize_csv_for_report
         csv = self.root / "Results" / "boundary.csv"
-        csv.write_text("date;EArray;E_Grid;EToGrid\n;Wh;Wh;Wh\n" "31/01/24 23:00;50;40;4\n01/02/24 00:00;50;40;4\n", encoding="utf-8")
+        csv.write_text("date;EArray;E_Grid;EToGrid\n;Wh;Wh;Wh\n" "31/01/24 23:00;50;40;14\n01/02/24 00:00;50;40;24\n", encoding="utf-8")
         with patch("pvsyst_auto.workflows.report._plotly_div", return_value="") as charts:
             generate_report(workspace=self.root, title="Energy", output_name="energy.html", scenarios=[{"csv_name": csv.name}])
         waterfall, = (call.args[0].data[0] for call in charts.call_args_list if call.args[0].data[0].type == "waterfall")
-        with self.subTest(metric="waterfall export"): self.assertEqual(waterfall.y[-1], 0.01)
-        with self.subTest(metric="annual yield"): self.assertEqual(_summarize_csv_for_report(csv)["annual_e_grid_kwh"], 0.01)
+        # 14 Wh and 24 Wh round separately to .01 and .02, but together to .04 kWh.
+        self.assertEqual(waterfall.y[-1], 0.04)
+        summary = _summarize_csv_for_report(csv)
+        self.assertEqual(summary["annual_e_grid_kwh"], 0.04)
+        self.assertEqual(summary["monthly_kwh"], [0.01, 0.02] + [0.0] * 10)
+        self.assertEqual(summary["monthly_export_kwh"], [0.01, 0.02] + [0.0] * 10)
     def test_report_with_demand_charge_sensitivity_and_bess_heatmap(self) -> None:
         csv_pv = self.root / "Results" / "ci_bess.csv"
         _write_report_csv(csv_pv, scale=1.0, with_load_bess=True)
@@ -286,7 +290,8 @@ class InteractiveReportTests(unittest.TestCase):
                 "existing_variant": "VC0",
                 "installed_dc_kw": 100.0,
                 "ageing_years": [1, 10, 25],
-                "financial": {"currency": "USD", "project_life_years": 25, "capex_per_kw": 800.0, "annual_degradation_pct": 0.40},
+                "financial": {"currency": "USD", "project_life_years": 25, "capex_per_kw": 800.0, "discount_rate_pct": 6,
+                              "annual_degradation_pct": 0.40},
                 "tariff": {"mode": "feed_in", "feed_in_tariff": 0.08},
                 "report": {"output_name": "age_feas.html", "language": "en"},
             }
@@ -294,7 +299,16 @@ class InteractiveReportTests(unittest.TestCase):
                  patch.object(cli, "run_simulation", side_effect=fake_batch):
                 done = run_feasibility_study(cli, store, spec=spec, dry_run=False, confirm=True)
             self.assertTrue(done["report"]["has_batch_sweep"])
-            expected_npv = f"{done['executive_summary']['npv']:,.0f} USD"
+            # The fixture exports 60 kW of each 100 kW generated during the six solar hours.
+            # Interpolate the three annual generation anchors, not the default degradation rate.
+            def generation(year):
+                if year <= 10:
+                    return 219000 + (170000 - 219000) * (year - 1) / 9
+                return 170000 + (110000 - 170000) * (year - 10) / 15
+
+            npv = -100 * 800 + sum(generation(y) * 0.60 * 0.08 / 1.06 ** y for y in range(1, 26))
+            self.assertAlmostEqual(done["executive_summary"]["npv"], npv, places=2)
+            expected_npv = f"{npv:,.0f} USD"
             html_text = Path(done["report"]["report_path"]).read_text(encoding="utf-8")
             self.assertIn(expected_npv, html_text)
 

@@ -336,7 +336,6 @@ def extract_datasheet_draft(
         detected_model = extra_meta["selected_model"]
     det_mfg = manufacturer or detected_mfg or "Unknown"
     det_model = model or detected_model or "ExtractedModel"
-    missing_req = [k for k in _REQUIRED_FIELDS[ctype] if k not in extracted]
     physics_issues = _physics_checks(ctype, extracted)
     if model and detected_model and model.strip().casefold() != detected_model.strip().casefold():
         physics_issues.append(
@@ -351,13 +350,11 @@ def extract_datasheet_draft(
     src_text_bounded = text if len(text) <= 24000 else text[:24000]
     declarations: list[dict[str, Any]] = []
     for k, (v, u, ex, val_txt, u_txt) in extracted.items():
-        if ctype == "OND" and (ex not in src_text_bounded or not _ond_bindable(extracted[k])):
+        if ex not in src_text_bounded or (ctype == "OND" and not _ond_bindable(extracted[k])):
             extra_meta.setdefault("metadata_only_fields", {})[k] = {
                 "value": v, "unit": u, "excerpt": ex, "source_value_text": val_txt,
                 "source_unit_text": u_txt, "reason": "Requires explicit canonical citation",
             }
-            continue
-        if ex not in src_text_bounded:
             continue
         # Only emit into strict declarations when the unit token actually appears after the value in the excerpt
         v_pos = ex.find(val_txt)
@@ -383,10 +380,28 @@ def extract_datasheet_draft(
         }
     }
 
-    if ctype == "OND":
-        unsupported = [k for k in _REQUIRED_FIELDS["OND"] if k in extra_meta.get("metadata_only_fields", {})]
-        if unsupported:
-            physics_issues.append("Provide canonical citations for: " + ", ".join(unsupported))
+    if ctype in ("PAN", "BTR"):
+        from .builder import _binding_fields
+        from .source_binding import bind_source_values
+        binding = bind_source_values(
+            manufacturer_model=f"{det_mfg} {det_model}", sources=sources, declarations=declarations,
+            field_specs=_binding_fields(ctype), strict_lexer=False,
+        )
+        accepted = binding["values"]
+        for declaration in declarations:
+            field = declaration["field"]
+            if field not in accepted:
+                extra_meta.setdefault("metadata_only_fields", {})[field] = {
+                    **declaration, "reason": "Source binder rejected citation",
+                }
+        declarations = [item for item in declarations if item["field"] in accepted]
+        if binding["issues"]:
+            extra_meta["binding_issues"] = binding["issues"]
+    declared = {item["field"] for item in declarations}
+    missing_req = [k for k in _REQUIRED_FIELDS[ctype] if k not in declared]
+    unsupported = [k for k in missing_req if k in extracted]
+    if unsupported:
+        physics_issues.append("Provide canonical citations for: " + ", ".join(unsupported))
 
     if physics_issues:
         status = "needs_review"

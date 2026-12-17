@@ -39,14 +39,21 @@ class TestV037ParetoPreDesignOptimizer(unittest.TestCase):
         self.assertEqual(r_rs["evaluated_count"], len(cands))
         self.assertGreaterEqual(r_rs["pareto_front_count"], 1)
 
-        # Pareto non-dominance invariant: no candidate in all_candidates dominates any candidate in pareto_front
+        # Minimize LCOE and maximize IRR and NPV. Exact ties do not dominate.
+        self.assertEqual(len(r_rs["all_candidates"]), len(cands))
+        self.assertEqual(len(r_rs["pareto_front"]), r_rs["pareto_front_count"])
         for pf in r_rs["pareto_front"]:
             self.assertEqual(pf["pareto_rank"], 0)
             for other in r_rs["all_candidates"]:
                 dom = (
-                    other["lcoe"] <= pf["lcoe"] - 1e-5
-                    and other["irr_pct"] >= pf["irr_pct"] + 1e-3
-                    and other["npv"] >= pf["npv"] + 1.0
+                    other["lcoe"] <= pf["lcoe"]
+                    and other["irr_pct"] >= pf["irr_pct"]
+                    and other["npv"] >= pf["npv"]
+                    and (
+                        other["lcoe"] < pf["lcoe"]
+                        or other["irr_pct"] > pf["irr_pct"]
+                        or other["npv"] > pf["npv"]
+                    )
                 )
                 self.assertFalse(dom, msg=f"Pareto front member {pf['candidate_index']} dominated by {other['candidate_index']}")
 

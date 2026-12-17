@@ -1,10 +1,4 @@
-"""Interactive Plotly HTML engineering report generator (single-scenario and multi-scenario).
-
-Combines streaming SFI CSV monthly/hourly analytics, deterministic physics diagnostics
-(pvsyst_auto.engineering.diagnostics), and financial/TOU cashflow evaluation
-(pvsyst_auto.engineering.economics) into a modern bilingual (zh/en) HTML report with
-interactive Plotly charts (hover, zoom, pan, legend toggle, PNG export) and print-PDF CSS.
-"""
+"""Interactive bilingual Plotly reports for SFI CSV analytics, physics diagnostics and TOU economics."""
 from __future__ import annotations
 
 from pvsyst_auto.contracts.requests import ReportRequest
@@ -387,6 +381,23 @@ def _build_p50_exceedance_figure(p50_entries: list[tuple[str, dict[str, Any]]], 
     return fig
 
 
+def _diagnose_members(paths: list[Path], stats: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    """Preserve all diagnostic evidence for a single CSV; never average away a member finding."""
+    members = [diagnose_simulation_csv(path, **kwargs) for path in paths]
+    if len(members) == 1:
+        return members[0]
+    findings = [
+        {**finding, "message": f"[{path.name}] {finding.get('message', '')}"}
+        for path, member in zip(paths, members) for finding in member.get("findings") or ()
+    ]
+    return {
+        "status": "blocked" if any(m.get("status") == "blocked" for m in members) else "ok",
+        "issues": [f"[{p.name}] {s}" for p, m in zip(paths, members) for s in m.get("issues") or ()],
+        "needs_review": any(m.get("needs_review") for m in members),
+        "finding_count": len(findings), "findings": findings, "weighted_pr": stats.get("overall_weighted_pr"),
+    }
+
+
 def generate_report(*, config: ReportRequest | None = None, **options) -> dict[str, Any]:
     """Generate an engineering report from typed options or legacy keyword arguments."""
     if config is not None and options:
@@ -453,16 +464,6 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
                     raise ValueError(f"scenarios[{idx_s}] ({label}): csv_weights length must match csv_names")
                 weights = [_finite(w, f"scenarios[{idx_s}].csv_weights[{wi}]", minimum=1e-9) for wi, w in enumerate(raw_weights)]
             csv_stats = _summarize_multi_csv_for_report(csv_paths, weights)
-            member_diags = [diagnose_simulation_csv(p, store=None, project=None, variant=None, thresholds=options.thresholds) for p in csv_paths]
-            merged_findings = [
-                {**f, "message": f"[{p.name}] {f.get('message', '')}"} if len(csv_paths) > 1 else dict(f)
-                for p, d in zip(csv_paths, member_diags) for f in (d.get("findings") or ())
-            ]
-            diag = {
-                "status": "blocked" if any(d.get("status") == "blocked" for d in member_diags) else "ok",
-                "needs_review": any(bool(d.get("needs_review")) for d in member_diags),
-                "finding_count": len(merged_findings), "findings": merged_findings, "weighted_pr": csv_stats.get("overall_weighted_pr"),
-            }
             csv_label = ", ".join(p.name for p in csv_paths)
             econ_entry: dict[str, Any] = {"label": label, "csv_paths": csv_paths, "csv_weights": weights}
         else:
@@ -471,18 +472,20 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
             if sc.get("csv_weights") is not None:
                 raise ValueError(f"scenarios[{idx_s}] ({label}): csv_weights requires csv_names")
             csv_path = _resolve_csv(options.workspace, csv_name)
-            diag = diagnose_simulation_csv(csv_path, store=options.store if (proj and var) else None, project=proj, variant=var, thresholds=options.thresholds)
-            strict_diag = diagnose_simulation_csv(csv_path, store=options.store if (proj and var) else None, project=proj, variant=var) if options.thresholds else diag
+            csv_paths = [csv_path]
             csv_stats, csv_label, econ_entry = _summarize_csv_for_report(csv_path), csv_path.name, {"label": label, "csv_path": csv_path}
+        context = {"store": options.store if proj and var else None, "project": proj, "variant": var}
+        diag = _diagnose_members(csv_paths, csv_stats, **context, thresholds=options.thresholds)
+        strict_diag = _diagnose_members(csv_paths, csv_stats, **context) if options.thresholds else diag
         if sc.get("layout_preview") is not None and not isinstance(sc["layout_preview"], dict):
             raise ValueError(f"scenarios[{idx_s}] ({label}): layout_preview must be an object")
         if sc.get("include_3d_layout") is not None and type(sc["include_3d_layout"]) is not bool:
             raise ValueError(f"scenarios[{idx_s}] ({label}): include_3d_layout must be a strict boolean")
         parsed_scenarios.append({
-            "label": label, "csv_name": csv_label, "csv_paths": csv_paths if csv_names else [csv_path], "csv_weights": weights if csv_names else None,
+            "label": label, "csv_name": csv_label, "csv_paths": csv_paths, "csv_weights": weights if csv_names else None,
             "project": proj, "variant": var, "capex_total": sc.get("capex_total"), "installed_dc_kw": sc.get("installed_dc_kw"),
             "battery_kwh": sc.get("battery_kwh"), "layout_preview": sc.get("layout_preview"), "include_3d_layout": bool(sc.get("include_3d_layout", False)),
-            "stats": csv_stats, "diagnostics": diag, "strict_diagnostics": strict_diag if not csv_names else diag,
+            "stats": csv_stats, "diagnostics": diag, "strict_diagnostics": strict_diag,
         })
         for k in ("installed_dc_kw", "battery_kwh", "pcs_kw", "capex_total", "annual_opex", "replacement_events", "uncertainty"):
             if sc.get(k) is not None:

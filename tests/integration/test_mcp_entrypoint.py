@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import importlib.util
 import json
 import os
@@ -394,6 +395,12 @@ class SimulationPreflightNoLaunchTests(unittest.TestCase):
             self.assertEqual(counter.read_text(encoding="utf-8").splitlines(), ["lic-info"], probe.stderr)
             counter.unlink()
 
+            def snapshot():
+                return {path.relative_to(workspace).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                        for path in workspace.rglob("*") if path.is_file()}
+
+            before = snapshot()
+
             params = StdioServerParameters(command=sys.executable, args=[str(REPO / "pvsyst_mcp_server.py")], cwd=str(directory), env=env)
             async with stdio_client(params) as (read, write):
                 async with ClientSession(read, write) as session:
@@ -404,6 +411,8 @@ class SimulationPreflightNoLaunchTests(unittest.TestCase):
                             self.assertTrue(reply.is_error, reply.content)
                             text = "\n".join(i.text for i in reply.content if hasattr(i, "text"))
                             self.assertIn(message, text)
+                            self.assertEqual(snapshot(), before, name)
+            self.assertEqual(snapshot(), before)
             self.assertFalse(counter.exists(), "Pure invalid preflight launched PVsystCLI!")
         finally:
             shutil.rmtree(directory, ignore_errors=True)

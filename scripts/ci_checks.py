@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -17,16 +18,11 @@ import traceback
 import unittest
 
 
-INTEGRATION_SUITES = (
-    "tests.integration.test_mcp_entrypoint.PackageEntrypointTests",
-    "tests.integration.test_mcp_entrypoint.ToolGroupsTests",
-    "tests.integration.test_mcp_entrypoint.SimulationPreflightNoLaunchTests",
-    "tests.integration.test_mcp_tools.McpToolIntegrationTests",
-    "tests.integration.test_mcp_tools.VariantIOTests",
-    "tests.integration.test_mcp_tools.SceneComponentTests",
-    "tests.integration.test_meter_comparison.MeterComparisonContracts",
-    "tests.integration.test_native_outputs.NativeOutputsContracts",
-    "tests.integration.test_source_design.SourceDesignContracts",
+REPO = Path(__file__).resolve().parents[1]
+# Requires a real PVsyst installation and license. Never import it during offline discovery.
+LIVE_CLI_TEST = REPO / "tests/integration/test_live_btr_and_pan_cli.py"
+
+CI_UNIT_SUITES = (
     "tests.unit.core.test_architecture_guards.ArchitectureGuardTests",
     "tests.unit.core.test_native_profile.NativeProfileTests",
     "tests.unit.core.test_mcp_schema_budget.McpSchemaBudgetTests",
@@ -36,6 +32,25 @@ INTEGRATION_SUITES = (
     "tests.unit.workflows.test_bess_two_cycle.BessTwoCycleDispatchTests",
     "tests.unit.workflows.test_excel_report.ExcelReportTests",
 )
+
+
+def discover_ci_suites() -> tuple[str, ...]:
+    """Share the same class-level selection with run_tests.py --exclude-ci-checks."""
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    suites = []
+    for path in sorted((REPO / "tests/integration").rglob("test_*.py")):
+        if path == LIVE_CLI_TEST:
+            continue
+        name = ".".join(path.relative_to(REPO).with_suffix("").parts)
+        module = import_module(name)
+        classes = {
+            cls.__name__ for cls in vars(module).values()
+            if isinstance(cls, type) and issubclass(cls, unittest.TestCase) and cls.__module__ == name
+        }
+        suites.extend(f"{name}.{cls}" for cls in sorted(classes))
+    return (*suites, *CI_UNIT_SUITES)
+
 
 HEAVY_SUITE_PRIORITY: dict[str, int] = {
     "tests.integration.test_mcp_entrypoint.PackageEntrypointTests": 100,
@@ -80,7 +95,7 @@ def _read_stderr_tail(err_path: Path) -> str:
 def _exec_suite(suite_name: str, real_fsync: bool) -> dict:
     prev_fsync = os.fsync
     os.fsync = _ORIG_FSYNC if real_fsync else (lambda _fd: None)  # type: ignore[assignment]
-    repo_root = str(Path(__file__).resolve().parents[1])
+    repo_root = str(REPO)
     if repo_root not in sys.path:
         sys.path.insert(0, repo_root)
     t0 = time.perf_counter()
@@ -186,12 +201,12 @@ def main(argv: list[str] | None = None) -> int:
     os.environ["PVSYST_PACKAGE_INSTALLED_PYTHON"] = sys.executable
     os.environ["PVSYST_PACKAGE_INSTALLED_CONSOLE"] = str(console)
 
-    repo_root = Path(__file__).resolve().parents[1]
-    workers = _parse_workers(args.workers, len(INTEGRATION_SUITES))
+    # Discover only after setting up the installed-package environment, not in each worker.
+    suites = discover_ci_suites()
+    workers = _parse_workers(args.workers, len(suites))
 
     if workers == 1:
-        sys.path.insert(0, str(repo_root))
-        suite = unittest.defaultTestLoader.loadTestsFromNames(INTEGRATION_SUITES)
+        suite = unittest.defaultTestLoader.loadTestsFromNames(suites)
         result = unittest.TextTestRunner(verbosity=2).run(suite)
         tests_run = result.testsRun
         failures_count = len(result.failures)
@@ -200,7 +215,7 @@ def main(argv: list[str] | None = None) -> int:
         passed = result.wasSuccessful() and tests_run > 0 and not result.skipped
     else:
         ordered = sorted(
-            INTEGRATION_SUITES,
+            suites,
             key=lambda s: (-HEAVY_SUITE_PRIORITY.get(s, 0), s),
         )
         t_wall = time.perf_counter()
@@ -223,7 +238,7 @@ def main(argv: list[str] | None = None) -> int:
                 err_fh = err_path.open("wb")
                 proc = subprocess.Popen(
                     base_cmd,
-                    cwd=str(repo_root),
+                    cwd=str(REPO),
                     env=worker_env,
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
@@ -375,7 +390,7 @@ def main(argv: list[str] | None = None) -> int:
         "failures": failures_count,
         "errors": errors_count,
         "skipped": skipped_count,
-        "selected_suites": INTEGRATION_SUITES,
+        "selected_suites": suites,
     }
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)

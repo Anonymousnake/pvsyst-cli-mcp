@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import errno
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -91,10 +92,48 @@ def _registration_lock(folder: Path):
         yield
 
 
-def _pid_alive(pid: int) -> bool:
+def _pid_start_ns(pid: int) -> int | None:
+    """Best-effort process birth time, independent of this server instance."""
+    if os.name != "nt":
+        try:
+            # comm may contain spaces or ')' characters. Field 22 is starttime.
+            ticks = int(Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()[19])
+            boot = next(int(line.split()[1]) for line in Path("/proc/stat").read_bytes().splitlines()
+                        if line.startswith(b"btime "))
+            return boot * 10**9 + ticks * 10**9 // os.sysconf("SC_CLK_TCK")
+        except (OSError, ValueError, IndexError, StopIteration, AttributeError, ZeroDivisionError):
+            return None
+
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
+    kernel.GetProcessTimes.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+            return None
+        start = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+        return (start - 116444736000000000) * 100  # FILETIME to Unix nanoseconds
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _pid_alive(pid: int, expected_start: int | None = None) -> bool:
     """Only declare an owner dead on positive evidence; never signal Windows."""
     if type(pid) is not int or pid < 1 or pid > 0xFFFFFFFF:
         return False
+    if expected_start is not None:
+        actual = _pid_start_ns(pid)
+        if actual is not None and actual != expected_start:
+            return False
     if os.name != "nt":
         try:
             os.kill(pid, 0)
@@ -154,6 +193,7 @@ class JobStore:
         record = {
             "job_id": job_id, "tool_name": tool_name, "job_status": "queued",
             "pid": os.getpid(), "started_by_instance": _INSTANCE,
+            "pid_start_ns": _pid_start_ns(os.getpid()),
             "dedup_key": key, "output_targets": targets, "created_at": now(),
         }
         self._path(job_id).parent.mkdir(mode=0o700)
@@ -174,25 +214,31 @@ class JobStore:
             record = json.loads(self._path(job_id).read_text(encoding="utf-8"))
         except FileNotFoundError:
             raise ValueError(f"Unknown job_id {job_id} in this workspace") from None
-        except (json.JSONDecodeError, UnicodeError):
+        except (json.JSONDecodeError, UnicodeError, RecursionError):
             raise ValueError(f"Unreadable background job {job_id}; inspect its record") from None
         if (not isinstance(record, dict) or record.get("job_id") != job_id
-                or record.get("job_status") not in ACTIVE | _TERMINAL):
+                or not isinstance(record.get("job_status"), str)
+                or record["job_status"] not in ACTIVE | _TERMINAL
+                or not isinstance(record.get("tool_name"), str)):
             raise ValueError(f"Invalid background job record for {job_id}")
         if tool_name is not None and record.get("tool_name") != tool_name:
             raise ValueError(f"job_id {job_id} belongs to a different tool")
         if record["job_status"] in ACTIVE:
             pid = record.get("pid")
-            if pid == os.getpid():
+            alive = _pid_alive(pid, record.get("pid_start_ns"))
+            if alive and pid == os.getpid():
                 worker = _LIVE.get((self.workspace, job_id))
-                alive = worker is not None and worker.is_alive()
-            else:
-                alive = _pid_alive(pid)
+                alive = (record.get("started_by_instance") == _INSTANCE
+                         and worker is not None and worker.is_alive())
             if not alive:
                 record.update(job_status="needs_attention", finished_at=now(),
                               error="Worker no longer running. Inspect outputs and checkpoints "
                                     "before an explicit retry. This job will not auto-resume.")
                 self.save(record)
+        if record["job_status"] in ACTIVE and (
+                not isinstance(record.get("output_targets"), list)
+                or not all(isinstance(path, str) for path in record["output_targets"])):
+            raise ValueError(f"Invalid background job targets for {job_id}")
         return record
 
     def active(self) -> list[dict]:
@@ -200,12 +246,15 @@ class JobStore:
         for entry in self.folder.iterdir():
             if entry.name == ".registry.lock":
                 continue
-            validate_id(entry.name)
-            # A process can exit after mkdir but before publishing job.json.
-            # No worker can have been started for such a directory.
-            if not self._path(entry.name).exists():
+            try:
+                record = self.read(entry.name)
+            except (OSError, ValueError, RuntimeError):
+                # Do not discard known live reservations when storage fails.
+                worker = _LIVE.get((self.workspace, entry.name))
+                if worker is not None and worker.is_alive():
+                    raise
+                logging.getLogger(__name__).warning("Skipping unreadable job entry %r", entry.name)
                 continue
-            record = self.read(entry.name)
             if record["job_status"] in ACTIVE:
                 records.append(record)
         return records

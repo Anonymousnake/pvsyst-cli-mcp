@@ -49,7 +49,7 @@ class McpSchemaBudgetTests(unittest.TestCase):
         self.assertLessEqual(len(tools), MAX_DEFAULT_TOOLS)
         self.assertEqual(len(tools), EXPECTED_DEFAULT_TOOLS)
 
-        dumped = [tool.model_dump() for tool in tools]
+        dumped = [tool.model_dump(by_alias=True) for tool in tools]
         total_bytes = len(json.dumps(dumped, ensure_ascii=False).encode("utf-8"))
         self.assertLessEqual(
             total_bytes,
@@ -89,7 +89,11 @@ class McpSchemaBudgetTests(unittest.TestCase):
                 TOOL_CATEGORY[tool.name],
                 f"{tool.name} category tag mismatch",
             )
-            schema = getattr(tool, "input_schema", None) or tool.model_dump().get("inputSchema") or {}
+
+        for tool in [*tools, *all_tools]:
+            schema = tool.model_dump(by_alias=True)["inputSchema"]
+            self.assertIsInstance(schema, dict, tool.name)
+            self.assertTrue(schema, f"{tool.name} has an empty inputSchema")
             depth = _schema_depth(schema)
             self.assertLessEqual(
                 depth,
@@ -250,6 +254,8 @@ class ResponseCompactionBudgetTests(unittest.TestCase):
             self.assertNotIn("inherited_curves", dry)
             self.assertIn("inherited_curves_summary", dry)
             self.assertLessEqual(len(dry["diff"]), 1200)
+            self.assertIsInstance(dry["provenance"], list)
+            self.assertTrue(dry["provenance"])
             self.assertTrue(all("excerpt" not in p and "sourceID" in p for p in dry["provenance"]))
 
             created = build_sourced_component(

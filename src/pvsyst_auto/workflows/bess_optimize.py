@@ -28,7 +28,7 @@ from pvsyst_auto.engineering.economics import (
     evaluate_economics,
 )
 from pvsyst_auto.native.cli import build_sfi
-from pvsyst_auto.project.paths import variant_id
+from pvsyst_auto.project.paths import project_entries, project_path, variant_id
 from pvsyst_auto.results import RegularResultCsv
 from pvsyst_auto.validation import finite_number as _finite
 from pvsyst_auto.workflows._bess_decision import audit_comparison, rank_candidates, reconcile_bess
@@ -775,24 +775,16 @@ def optimize_bess_sizing(
                 raise ValueError(f"verify_config.{req_k} is required when verify_top_k > 0")
         prefix = verify_config.get("variant_prefix")
         reserved: list[str] = []
-        existing_vars: set[str] = set()
-        proj_path: Path | None = None
-        if store is not None:
-            try:
-                cand_path = store._path(verify_config["project"])
-                if isinstance(cand_path, Path):
-                    proj_path = cand_path
-            except (TypeError, AttributeError, ValueError, OSError):
-                proj_path = None
-        if proj_path is None:
-            proj_path = Path(workspace) / "Projects" / str(verify_config["project"])
-        if proj_path.parent.is_dir():
-            stem = proj_path.stem.casefold()
-            existing_vars = {
-                p.suffix[1:].upper()
-                for p in proj_path.parent.iterdir()
-                if p.stem.casefold() == stem and len(p.suffix) >= 2
-            }
+        project = verify_config["project"]
+        proj_path = store._path(project) if store is not None else None
+        if not isinstance(proj_path, Path):
+            proj_path = project_path(Path(workspace), project)
+        stem = proj_path.stem.casefold()
+        existing_vars = {
+            p.suffix[1:].upper()
+            for p in project_entries(proj_path.parent)
+            if p.stem.casefold() == stem and len(p.suffix) >= 2
+        }
         for idx, c in enumerate(top_nonzero, start=1):
             if prefix is None:
                 if store is None:

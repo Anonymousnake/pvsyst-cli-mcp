@@ -10,10 +10,12 @@ import importlib.machinery
 import importlib.util
 from pathlib import Path
 import sys
+import threading
 from types import ModuleType
 
-EXPECTED_RUST_CORE_VERSION = "0.76.0"
+EXPECTED_RUST_CORE_VERSION = "0.76.1"
 _RUST_CORE: ModuleType | None = None
+_LOAD_LOCK = threading.Lock()
 
 
 def _load_installed_core_rs() -> tuple[ModuleType | None, str | None]:
@@ -68,7 +70,11 @@ def _load_installed_core_rs() -> tuple[ModuleType | None, str | None]:
 def require_rust_core() -> ModuleType:
     """Return the compiled ``pvsyst_auto._core_rs`` extension module or raise a clear RuntimeError."""
     global _RUST_CORE
-    if _RUST_CORE is None:
+    if _RUST_CORE is not None:
+        return _RUST_CORE
+    with _LOAD_LOCK:
+        if _RUST_CORE is not None:
+            return _RUST_CORE
         mismatched: str | None = None
         import_err: ImportError | None = None
         try:
@@ -96,7 +102,6 @@ def require_rust_core() -> ModuleType:
             f"Native Rust core 'pvsyst_auto._core_rs' ({EXPECTED_RUST_CORE_VERSION}) is required in pvsyst-cli-mcp >= 0.45.0. "
             "Install a prebuilt wheel (`pip install --upgrade pvsyst-cli-mcp`) or build from source with maturin + Rust."
         ) from import_err
-    return _RUST_CORE
 
 
 def get_rust_core() -> ModuleType:

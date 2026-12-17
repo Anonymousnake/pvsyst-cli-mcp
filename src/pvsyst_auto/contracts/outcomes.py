@@ -69,7 +69,8 @@ class DesignSelectorResult(TypedDict, total=False):
     operation: Literal["compare_design_options"]
     status: WorkflowStatus
     dry_run: bool
-    issues: list[str]
+    # Legacy selector errors are text; intent and preflight diagnostics carry fields.
+    issues: list[str | IssueRecord]
     warnings: list[str]
     site_summary: dict[str, Any]
     candidates: list[dict[str, Any]]

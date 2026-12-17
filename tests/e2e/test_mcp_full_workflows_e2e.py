@@ -38,6 +38,32 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 
 
+def _read_energy_rows(case: unittest.TestCase, path: Path, *, require_export: bool = True,
+                      merged: bool = False) -> tuple[int, float]:
+    """Return the data count and grid sum in the file's own units (kWh for merged files)."""
+    from pvsyst_auto.native.csv_reader import iter_result_csv, result_units
+
+    units = result_units(path, strict=True)
+    for column in ("EArray", "E_Grid"):
+        case.assertIn(column, units, path)
+        case.assertTrue(units[column], (path, column))
+    if merged:
+        case.assertEqual(units["E_Grid"], "kWh")
+    count = 0
+    array_sum = grid_sum = 0.0
+    for headers, row in iter_result_csv(path, strict=True):
+        array, grid = (float(row[headers.index(key)]) for key in ("EArray", "E_Grid"))
+        case.assertTrue(math.isfinite(array) and math.isfinite(grid), (path, row[0]))
+        array_sum += array
+        grid_sum += grid
+        count += 1
+    case.assertGreater(count, 0, path)
+    case.assertGreater(array_sum, 0, path)
+    if require_export:
+        case.assertGreater(grid_sum, 0, path)
+    return count, grid_sum
+
+
 def _mcp_client_types():
     from mcp import ClientSession
     from mcp.client.stdio import StdioServerParameters, stdio_client
@@ -137,7 +163,7 @@ class RealMcpServerWorkflowsE2E(unittest.TestCase):
         if errors:
             raise RuntimeError(f"Failed to restore PVsyst INI snapshot(s): {'; '.join(errors)}")
 
-    def _assert_plain_csv_result(self, sim: dict, csv_name: str) -> None:
+    def _assert_plain_csv_result(self, sim: dict, csv_name: str, *, require_export: bool = True) -> None:
         expected = self.ws / "Results" / csv_name
         self.assertIsNone(sim.get("pdf"))
         self.assertIsNone(sim.get("batch_summary"))
@@ -147,7 +173,7 @@ class RealMcpServerWorkflowsE2E(unittest.TestCase):
         self.assertIsInstance(produced, str)
         self.assertTrue(produced.lower().endswith(".csv"))
         self.assertEqual(Path(produced).resolve(), expected.resolve())
-        self.assertTrue(expected.is_file() and expected.stat().st_size > 0)
+        _read_energy_rows(self, expected, require_export=require_export)
         seconds = sim.get("seconds")
         self.assertTrue(seconds is None or (isinstance(seconds, int) and seconds >= 0))
 
@@ -955,6 +981,7 @@ End of PVObject pvModule
 
     def test_mcp_v043_feasibility_pareto_delivery_and_om_e2e(self):
         """Real stdio MCP E2E across v0.41-v0.43: real PVsyst 8.1.7 -> real-weather Rust Pareto + MCP App preview -> TX Thermal Diagnose -> Audited Delivery ZIP."""
+        from io import BytesIO
         import zipfile
 
         def _extract_html_data(doc: str) -> dict:
@@ -1107,11 +1134,22 @@ End of PVObject pvModule
                     self.assertEqual(deliv["status"], "exported", deliv)
                     self.assertTrue(str(deliv.get("mcp_app_resource_uri", "")).startswith("ui://pvsyst/preview/"))
                     with zipfile.ZipFile(deliv["artifact"]["zip"], "r") as zf:
-                        names = set(zf.namelist())
+                        audit = json.loads(zf.read("audits/audit_summary.json"))
+                        for domain in ("geotech_wind", "tx_thermal", "pareto_opt"):
+                            self.assertIsInstance(audit[domain], dict)
+                            self.assertTrue(audit[domain], domain)
+                        workbook = zf.read("audits/preconstruction_audits.xlsx")
+                        self.assertTrue(workbook.startswith(b"PK\x03\x04"))
+                        with zipfile.ZipFile(BytesIO(workbook)) as book:
+                            self.assertIsNone(book.testzip())
+                            self.assertTrue(book.read("xl/workbook.xml").strip())
+                            self.assertTrue(any(item.filename.startswith("xl/worksheets/") and item.file_size > 0
+                                                for item in book.infolist()))
+                        dxf = zf.read("audits/layout_with_audits.dxf").splitlines()
+                        codes = [line.strip() for line in dxf if line.strip()]
+                        self.assertIn(b"SECTION", codes)
+                        self.assertEqual(codes[-2:], [b"0", b"EOF"])
                         zip_prev_html = zf.read("audits/interactive_preview.html").decode("utf-8")
-                    self.assertIn("audits/audit_summary.json", names)
-                    self.assertIn("audits/preconstruction_audits.xlsx", names)
-                    self.assertIn("audits/layout_with_audits.dxf", names)
                     zip_data = _extract_html_data(zip_prev_html)
                     self.assertGreater(len(zip_data["overlays"]["wind_zones"]), 0)
                     self.assertGreater(len(zip_data["pareto"]["front"]), 0)
@@ -1444,7 +1482,12 @@ End of PVObject pvModule
                     # Equivalence check: split 2x220 kWp must match single 440 kWp within < 0.5% yield & < 0.2 pp PR
                     e_single = float(r_single["metrics"]["grid_energy_kwh"])
                     e_split = float(r_split["metrics"]["grid_energy_kwh"])
-                    rel_diff = abs(e_split - e_single) / max(1.0, e_single)
+                    self.assertGreater(e_single, 0)
+                    self.assertGreater(e_split, 0)
+                    count, merged_kwh = _read_energy_rows(self, Path(r_split["artifacts"]["merged_csv"]), merged=True)
+                    self.assertEqual(count, 8760)
+                    self.assertAlmostEqual(e_split, merged_kwh, delta=0.01)
+                    rel_diff = abs(e_split - e_single) / e_single
                     self.assertLess(rel_diff, 0.005, f"Split vs single yield diverged: single={e_single:.1f} vs split={e_split:.1f}")
                     self.assertAlmostEqual(
                         float(r_single["metrics"]["pr_percent"]),
@@ -1458,7 +1501,11 @@ End of PVObject pvModule
                     self.assertIn(r_mixed["status"], ("completed", "needs_review"), r_mixed)
                     self.assertEqual(r_mixed["sharding_summary"]["shard_count"], 2)
                     self.assertEqual(r_mixed["sharding_summary"]["hourly_rows"], 8760)
-                    shard_sum_kwh = sum(float(s["grid_energy_kwh"]) for s in r_mixed["sharding_summary"]["shards"])
+                    yields = [float(s["grid_energy_kwh"]) for s in r_mixed["sharding_summary"]["shards"]]
+                    self.assertEqual(len(yields), 2)
+                    for energy in yields:
+                        self.assertGreater(energy, 0)
+                    shard_sum_kwh = sum(yields)
                     self.assertAlmostEqual(float(r_mixed["metrics"]["grid_energy_kwh"]), shard_sum_kwh, delta=1.0)
                     sy_mixed = float(r_mixed["metrics"]["grid_energy_kwh"]) / float(r_mixed["metrics"]["nominal_dc_power_kw"])
                     sy_single = float(r_single["metrics"]["grid_energy_kwh"]) / float(r_single["metrics"]["nominal_dc_power_kw"])
@@ -1617,6 +1664,13 @@ End of PVObject pvModule
                     self.assertTrue(r_sim["native_consumption_verified"])
                     self.assertAlmostEqual(r_sim["engineering_diff"]["before"]["pitch_m"], 6.0, places=3)
                     self.assertAlmostEqual(r_sim["engineering_diff"]["after"]["pitch_m"], 7.5, places=3)
+                    from pvsyst_auto.pvobject import objects
+                    variant = self.ws / "Projects" / "V056TrkWide.VC0"
+                    blocks = objects(variant.read_text(encoding="utf-8-sig"))
+                    trackers = [block for block in blocks if block.object_type == "pvOrient"
+                                and block.one("FieldType")[1] == "TrackHorizNSAxis"]
+                    self.assertEqual(len(trackers), 1)
+                    self.assertAlmostEqual(float(trackers[0].one("Pitch")[1]), 7.5, places=3)
                     csv_path = Path(r_sim["artifacts"]["simulate"]["csv"])
                     self.assertIn("GlobHor", csv_path.read_text(encoding="utf-8", errors="ignore")[:1000])
 
@@ -2097,7 +2151,7 @@ End of PVObject pvModule
                         "met_name": "V059_Site_2021.MET", "site_name": "V059_Site.SIT", "allow_window_creation": False,
                     }))
                     self.assertFalse(err_rs, r_rs)
-                    self._assert_plain_csv_result(r_rs, "v059_self.csv")
+                    self._assert_plain_csv_result(r_rs, "v059_self.csv", require_export=False)
                     err_rd, r_rd = _decode(await session.call_tool("pvsyst_read_results", {
                         "csv_name": "v059_self.csv", "columns": "E_User,EBatDis",
                     }))

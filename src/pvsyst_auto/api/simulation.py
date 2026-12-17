@@ -554,8 +554,8 @@ def pvsyst_simulate_design(
             "omit dxf_output_name, sld_output_name, apply_cabling_feedback, and preview_html_name."
         )
     if preview_html_name is not None:
-        from pvsyst_auto.project.paths import safe_filename, workspace_file
-        prev_target = workspace_file(ws, "Results", safe_filename(preview_html_name, ".html"), ".html")
+        from pvsyst_auto.project.paths import workspace_file
+        prev_target = workspace_file(ws, "Results", preview_html_name, ".html")
         if not dry_run and prev_target.exists():
             raise FileExistsError(f"Preview HTML already exists: {prev_target.name}; choose a new preview_html_name")
     if dxf_output_name is not None or sld_output_name is not None:

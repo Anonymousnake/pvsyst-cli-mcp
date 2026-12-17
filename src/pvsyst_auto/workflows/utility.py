@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
+from pvsyst_auto.modeling._ground_geometry import flat_layout, pitch_and_rows, tracker_geometry
 from pvsyst_auto.native.cli import (
     VAR_GROUPS,
     build_sfi,
@@ -46,7 +47,7 @@ def _build_utility_kwargs(spec: dict, *, pan_name: str, ond_name: str, site_name
                           workspace: Path | None = None, dry_run: bool = False,
                           gis_warnings: list[str] | None = None) -> dict:
     scope = spec["scope"]
-    layout = dict(spec.get("ground_layout") or {})
+    layout = flat_layout(spec.get("ground_layout"))
     gis_lat_override: float | None = None
     if layout.get("gis_name") is not None:
         if any(layout.get(k) is not None for k in ("site_polygon", "dxf_name", "pvc_name")):
@@ -74,10 +75,8 @@ def _build_utility_kwargs(spec: dict, *, pan_name: str, ond_name: str, site_name
     field_type, include_3d = resolve_utility_field_type(scope, layout)
     losses = dict(spec.get("losses") or {})
 
-    default_pitch = 6.0 if scope == "ground_dome" else (10.0 if scope == "ground_sheds" else 12.0)
-    pitch_m = float(layout.get("pitch_m", default_pitch))
+    pitch_m, module_rows = pitch_and_rows(scope, layout)
     shed_count = int(layout.get("shed_count", 10))
-    module_rows = int(layout.get("module_rows", 1 if scope == "ground_dome" else 2))
     module_columns = int(layout.get("module_columns", 25))
     raw_sub_orients = layout.get("sub_orientations")
     if (include_3d and not raw_sub_orients and layout.get("site_polygon") is None
@@ -95,11 +94,7 @@ def _build_utility_kwargs(spec: dict, *, pan_name: str, ond_name: str, site_name
                 "adjust ground_layout shed_count/module_rows/module_columns to match the electrical design"
             )
     orient_str = "moLandscape" if layout.get("module_orientation") == "landscape" else "moPortrait"
-    axis_azim = (
-        float(layout["axis_azimuth_deg"])
-        if layout.get("axis_azimuth_deg") is not None
-        else float(spec.get("azimuth", 0.0))
-    )
+    tracker = tracker_geometry(layout, spec.get("azimuth"))
 
     bif_raw = spec.get("bifacial")
     bif_cfg = None
@@ -161,16 +156,7 @@ def _build_utility_kwargs(spec: dict, *, pan_name: str, ond_name: str, site_name
         "subarray_allocations": plan.get("subarray_allocations"),
         "top_spacing_m": float(layout.get("top_spacing_m", 0.2)),
         "dome_wiring": str(layout.get("dome_wiring", "auto")),
-        "axis_azimuth_deg": axis_azim,
-        "min_phi_deg": float(layout.get("min_phi_deg", -60.0)),
-        "max_phi_deg": float(layout.get("max_phi_deg", 60.0)),
-        "backtracking": bool(layout.get("backtracking", True)),
-        "irrad_optimiz": bool(layout.get("irrad_optimiz", False)),
-        "central_gap_m": float(layout.get("central_gap_m", 0.0)),
-        "pitch_slope_deg": float(layout.get("pitch_slope_deg", 0.0)),
-        "wind_stow": bool(layout.get("wind_stow", False)),
-        "wind_stow_speed_ms": float(layout.get("wind_stow_speed_ms", 12.0)),
-        "wind_stow_position_deg": float(layout.get("wind_stow_position_deg", 0.0)),
+        **tracker,
         "pitch_m": pitch_m,
         "collector_width_m": (float(layout["collector_width_m"])
                               if layout.get("collector_width_m") is not None else None),

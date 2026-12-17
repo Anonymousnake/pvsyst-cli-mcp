@@ -12,10 +12,10 @@ from pathlib import Path
 import re
 import subprocess
 import zipfile
-from pvsyst_auto.native.cli import PVsystError, VAR_GROUPS, build_sfi, iter_result_csv, result_units, validate_report_pages
+from pvsyst_auto.native.cli import PVsystError, VAR_GROUPS, build_sfi, iter_result_csv, result_units
 from pvsyst_auto.pvobject import objects
 from pvsyst_auto.engineering.comparison import build_project_handoff
-from pvsyst_auto.project.paths import assert_no_pending_synthetic_bootstrap, project_name, safe_filename, variant_id, workspace_file, write_json
+from pvsyst_auto.project.paths import project_name, safe_filename, variant_id, workspace_file, write_json
 from pvsyst_auto.results import annual_summary, fingerprint, verify_native_csv_context, verify_pdf_header
 from pvsyst_auto.project.tracking import create_tracking_variant
 from pvsyst_auto.scene.reader import shading_state
@@ -23,10 +23,10 @@ from pvsyst_auto.weather.preparation import inspect_met_calendar
 from pvsyst_auto.energy.storage import create_grid_storage_variant
 from pvsyst_auto.workflows.revision_storage import prepare_storage_revision, read_storage_year
 from pvsyst_auto.workflows.repower import (
-    BROWNFIELD_CHANGE_KEYS,
+    _preflight_revision,
     build_baseline_comparison,
     check_baseline_csv_binding,
-    execute_repower_revision,
+    _run_repower,
     should_use_repower_pipeline,
 )
 from pvsyst_auto.workflows.repower_baseline import preflight_repower_economics
@@ -207,50 +207,22 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
               "issues": [], "warnings": [], "changes": [], "metrics": None, "artifacts": {}}
     with store.lock:
         try:
-            if type(dry_run) is not bool: raise ValueError("Use a strict boolean dry_run")
-            source_project, new_project = project_name(source_project), project_name(new_project)
-            source_variant, new_variant = variant_id(source_variant), variant_id(new_variant)
-            if not isinstance(objective, str) or not objective.strip() or len(objective) > 4000:
-                raise ValueError("State the engineering objective in 1..4000 characters")
-            if not isinstance(power_source, str) or not power_source.strip() or len(power_source) > 4000:
-                raise ValueError("Declare the source of the nominal DC power")
-            if type(year) is not int or not 1969 <= year <= 2068: raise ValueError("Annual year must be an integer in 1969..2068")
-            if (type(nominal_dc_power_kw) not in (int, float) or not math.isfinite(nominal_dc_power_kw) or nominal_dc_power_kw <= 0):
-                raise ValueError("Declare a positive finite nominal DC power in kWp")
-            if type(compare_with_baseline) is not bool:
-                raise ValueError("compare_with_baseline must be a strict boolean")
-            if economics is not None and not compare_with_baseline:
-                raise ValueError("economics requires compare_with_baseline=True")
-            allowed_changes = {"tilt", "azimuth", "losses", "tracking", "storage", *BROWNFIELD_CHANGE_KEYS}
-            if not isinstance(changes, dict) or set(changes) - allowed_changes:
-                raise ValueError("Use supported explicit orientation, loss, tracking, storage, or brownfield repower changes")
-            if report_pages is not None: validate_report_pages(report_pages)
-            original = store.inspect_project(source_project)
-            assert_no_pending_synthetic_bootstrap(store, source_project)
-            if source_variant not in original["variants"]: raise ValueError("Source variant is missing")
-            if new_variant in original["variants"]: raise ValueError("Choose a new variant absent from the source project")
-            if any(store._belongs_to_project(p, new_project) for p in store._root().iterdir()):
-                raise FileExistsError("Choose a new isolated project name")
-            source_handoff = build_project_handoff(store, project=source_project, variant=source_variant, declarations=declarations)
-            if source_handoff["status"] == "blocked": raise ValueError("Source handoff is blocked: " + str(source_handoff["issues"]))
-            parameters = store.inspect_parameters(source_project, source_variant)
-            structure = store.validate_structure(source_project, source_variant)
-            if structure["valid"] is not True or structure["system_type"] != "Grid":
-                raise ValueError("Revision supports valid Grid designs")
-            data = store._read(store._path(source_project, source_variant))
-            _, lines = store._text(data)
-            blocks = objects("".join(lines))
+            snapshot = _preflight_revision(
+                store, source_project, source_variant, new_project, new_variant, objective, year,
+                nominal_dc_power_kw, power_source, changes, declarations, report_pages, dry_run,
+                compare_with_baseline, baseline_csv_name, economics,
+            )
+            (source_project, source_variant, new_project, new_variant, original,
+             source_handoff, parameters, lines, blocks) = snapshot
             storage_mode = any(block.object_type == "pvGridStorage" for block in blocks)
-            if baseline_csv_name is not None and not compare_with_baseline:
-                raise ValueError("baseline_csv_name requires compare_with_baseline=True")
             if storage_mode and compare_with_baseline:
                 raise ValueError("compare_with_baseline is not supported for pvGridStorage revisions")
             if not storage_mode and (any(block.object_type == "pvLoad" for block in blocks)
                                      or load_manifest_name or availability is not None or "storage" in changes):
                 raise ValueError("Load/profile declarations require an existing native AC storage system")
             if not storage_mode and should_use_repower_pipeline(parameters, shading_state(lines), changes):
-                return execute_repower_revision(
-                    cli, store,
+                return _run_repower(
+                    cli, store, snapshot,
                     source_project=source_project, source_variant=source_variant,
                     new_project=new_project, new_variant=new_variant,
                     objective=objective, year=year,

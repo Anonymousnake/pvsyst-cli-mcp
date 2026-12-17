@@ -382,11 +382,24 @@ def synthesize_utility_project(store, *, config: UtilityProject | None = None, *
     """Compile a typed design or accept the original Python keyword interface."""
     if config is not None and options:
         raise TypeError("Pass config or project keywords, not both")
-    return compile_utility_project(store, config if config is not None else UtilityProject.from_options(**options))
+    if config is None:
+        from pvsyst_auto.modeling._ground_geometry import pitch_and_rows
+        field_type = options.get("field_type")
+        if field_type in ("Dome", "TrackHorizNSAxis", "UnlimTracking"):
+            scope = "ground_dome" if field_type == "Dome" else "ground_tracker"
+            pitch, rows = pitch_and_rows(scope, {})
+            options.setdefault("pitch_m", pitch)
+            options.setdefault("module_rows", rows)
+            if scope == "ground_tracker":
+                options.setdefault("axis_azimuth_deg", options.get("azimuth_deg", 0.0))
+        config = UtilityProject.from_options(**options)
+    return compile_utility_project(store, config)
 
 
 def compile_utility_project(store, cfg: UtilityProject) -> dict:
     """Zero-template synthesizer for utility ground sheds, east-west domes, or single-axis trackers."""
+    from pvsyst_auto.modeling._ground_geometry import collector_width_m, ground_coverage_ratio
+
     tilt_deg = cfg.geometry.tilt_deg
     azimuth_deg = cfg.geometry.azimuth_deg
     axis_azimuth_deg = cfg.geometry.axis_azimuth_deg
@@ -455,7 +468,7 @@ def compile_utility_project(store, cfg: UtilityProject) -> dict:
     if exclusion_zones and site_polygon is None and cad_resolved is None:
         raise ValueError("exclusion_zones requires site_polygon or dxf_name")
     chord_mod = ml if module_orient == "moPortrait" else mw
-    scene_collector_width = cad_resolved["collector_width_m"] if (cad_resolved and cad_resolved["mode"] == "pvc") else round(n_rows * chord_mod + max(0, n_rows - 1) * sy, 3)
+    scene_collector_width = cad_resolved["collector_width_m"] if (cad_resolved and cad_resolved["mode"] == "pvc") else collector_width_m(n_rows, chord_mod, sy)
     if need_3d:
         if cfg.geometry.collector_width_m is not None and abs((override_w := _finite(cfg.geometry.collector_width_m, "collector_width_m", minimum=0.1)) - scene_collector_width) > 1e-3:
             raise ValueError(f"collector_width_m ({override_w:.3f}) disagrees with the 3D scene chord width ({scene_collector_width:.3f}); omit collector_width_m or match the scene dimensions")
@@ -694,7 +707,7 @@ def compile_utility_project(store, cfg: UtilityProject) -> dict:
             pfx = f"sub_orientations[{idx_o - 1}]"
             sub_pitch = _finite(item.get("pitch_m", resolved_pitch), f"{pfx}.pitch_m", minimum=0.1)
             sub_rows = _pos_int(item.get("module_rows", n_rows), f"{pfx}.module_rows")
-            sub_scene_cw = round(sub_rows * chord_mod + max(0, sub_rows - 1) * sy, 3)
+            sub_scene_cw = collector_width_m(sub_rows, chord_mod, sy)
             if need_3d:
                 if item.get("collector_width_m") is not None and abs((ov_w := _finite(item["collector_width_m"], f"{pfx}.collector_width_m", minimum=0.1)) - sub_scene_cw) > 1e-3:
                     raise ValueError(f"{pfx}: collector_width_m ({ov_w:.3f}) disagrees with 3D chord width ({sub_scene_cw:.3f} for {sub_rows} row(s))")
@@ -732,7 +745,7 @@ def compile_utility_project(store, cfg: UtilityProject) -> dict:
             })
             sub_orient_summaries.append({
                 "orientation_id": idx_o, "subarray_id": idx_o, "label": sub_label, "tilt_deg": sub_tilt, "azimuth_deg": sub_azim,
-                "pitch_m": sub_pitch, "collector_width_m": sub_cw, "gcr": round(sub_cw / sub_pitch, 4), "shed_count": sub_sheds,
+                "pitch_m": sub_pitch, "collector_width_m": sub_cw, "gcr": ground_coverage_ratio(sub_cw, sub_pitch), "shed_count": sub_sheds,
                 "inverter_count": sni, "mppt_count": snp, "string_count": sns, "module_count": sub_mods,
                 "share_pct": round((sub_mods / total_sub_mods) * 100.0, 2) if total_sub_mods > 0 else 0.0,
             })
@@ -818,10 +831,10 @@ def compile_utility_project(store, cfg: UtilityProject) -> dict:
         )
         if need_3d else None
     )
-    effective_gcr_width = (2.0 * resolved_collector_width) if cfg.geometry.field_type == "Dome" else resolved_collector_width
+    gcr = ground_coverage_ratio(resolved_collector_width, resolved_pitch, dome=cfg.geometry.field_type == "Dome")
     result["utility_summary"] = {
         "field_type": cfg.geometry.field_type, "include_3d_scene": need_3d, "pitch_m": resolved_pitch, "collector_width_m": resolved_collector_width,
-        "gcr": round(effective_gcr_width / resolved_pitch, 4), "shed_count": shed_count, "module_rows": n_rows, "module_columns": n_cols,
+        "gcr": gcr, "shed_count": shed_count, "module_rows": n_rows, "module_columns": n_cols,
         "module_orient": module_orient, "module_width_m": mw, "module_length_m": ml, "module_dimension_source": dim_source,
         "bifacial_enabled": bool(cfg.modules.bifacial and cfg.modules.bifacial.get("enabled", True)), "base_slope_deg": eff_base_slope,
         "obstacle_count": len(obstacles or ()), "exclusion_zone_count": len(exclusion_zones or ()),

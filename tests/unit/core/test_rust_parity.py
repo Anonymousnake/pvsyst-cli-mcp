@@ -124,8 +124,15 @@ class RustParityTests(unittest.TestCase):
             _write_synthetic_csv(p, days=15, step_minutes=15, with_nans=True)
 
             _csv_cache.clear_csv_cache()
-            rs_tbl = get_cached_result_table(p, strict=True)
+            core = require_rust_core()
+            with (
+                patch.object(core, "parse_sfi_csv_columnar", wraps=core.parse_sfi_csv_columnar) as native,
+                patch.object(_csv_cache, "_parse_text_to_columnar", side_effect=AssertionError("Python CSV fallback")),
+            ):
+                rs_tbl = get_cached_result_table(p, strict=True)
+            native.assert_called_once()
             self.assertIsNotNone(rs_tbl)
+            self.assertEqual(rs_tbl.n_rows, 15 * 24 * 4)
             py_tbl = _csv_cache._parse_text_to_columnar(
                 _csv_cache.decode_csv_bytes(p.read_bytes()),
                 strict=True,
@@ -138,7 +145,10 @@ class RustParityTests(unittest.TestCase):
             self.assertEqual(rs_tbl.n_rows, py_tbl.n_rows)
             self.assertEqual(rs_tbl.start_sec, py_tbl.start_sec)
             self.assertEqual(rs_tbl.regular_step_sec, py_tbl.regular_step_sec)
+            self.assertEqual(len(rs_tbl.columns), len(py_tbl.columns))
+            self.assertEqual(len(rs_tbl.columns), len(rs_tbl.headers) - 1)  # timestamps stored separately
             for col_rs, col_py in zip(rs_tbl.columns, py_tbl.columns):
+                self.assertEqual(len(col_rs), rs_tbl.n_rows)
                 self.assertEqual(len(col_rs), len(col_py))
                 for a, b in zip(col_rs, col_py):
                     if math.isnan(b):
@@ -183,15 +193,25 @@ class RustParityTests(unittest.TestCase):
             rs_tps = simulate_tou_peak_shaving(
                 series=series, bess_kwh=400.0, pcs_kw=200.0, tariff=tar_cfg, bess_params=bp, windows=windows,
             )
-            self.assertGreater(rs_tps["battery_discharge_kwh"], 0.0)
-            self.assertGreaterEqual(rs_tps["year1_demand_savings"], 0.0)
+            # No PV surplus. Only the initial 20% SOC down to 10% is available
+            # before the first valley load; the monthly peak remains unchanged.
+            eta = math.sqrt(0.88)
+            initial_kwh = 400.0 * (0.20 - 0.10)
+            self.assertEqual(rs_tps["battery_charge_kwh"], 0.0)
+            self.assertAlmostEqual(rs_tps["battery_discharge_kwh"], initial_kwh * eta, delta=0.005)
+            self.assertAlmostEqual(rs_tps["year1_gross_benefit"], initial_kwh * eta * 0.30, delta=1e-6)
+            self.assertEqual(rs_tps["year1_demand_savings"], 0.0)
 
             for strat in ("self_consumption", "peak_shaving", "tou_arbitrage"):
                 rs_c = _simulate_candidate_fast(
                     series=series, bess_kwh=400.0, pcs_kw=200.0, strategy=strat,
                     tariff=tar_cfg, bess_params=bp, charge_hours=ch_h, discharge_hours=dis_h,
                 )
-                self.assertGreaterEqual(rs_c["battery_discharge_kwh"], 0.0)
+                # Only arbitrage fills and empties the entire usable SOC window each day.
+                discharged = 365 * 400.0 * (0.95 - 0.10) if strat == "tou_arbitrage" else initial_kwh
+                charged = (discharged - initial_kwh) / eta
+                self.assertAlmostEqual(rs_c["battery_discharge_kwh"], discharged * eta, delta=0.005, msg=strat)
+                self.assertAlmostEqual(rs_c["battery_charge_kwh"], charged, delta=0.005, msg=strat)
                 self.assertTrue(math.isfinite(rs_c["year1_gross_benefit"]))
 
             # 2) Full rayon-parallel optimize_bess_sizing sweep
@@ -225,6 +245,16 @@ class RustParityTests(unittest.TestCase):
         import random
         from pvsyst_auto.scene.pvc_clustering import cluster_fixed_pvc_orientations
         from pvsyst_auto.scene.terrain import TerrainMesh, triangulate_2d
+
+        # z = 3 + 2x - y has upward unit normal (-2, 1, 1) / sqrt(6).
+        plane = [(0.0, 0.0, 3.0), (4.0, 0.0, 11.0), (0.0, 4.0, -1.0)]
+        tin = TerrainMesh(plane, triangulate_2d(plane))
+        for x, y in ((1.0, 1.5), (2.0, 0.25)):
+            elevation, normal = tin.sample(x, y)
+            self.assertAlmostEqual(elevation, 3 + 2 * x - y, delta=1e-9)
+            self.assertEqual(len(normal), 3)
+            for actual, component in zip(normal, (-2, 1, 1)):
+                self.assertAlmostEqual(actual, component / math.sqrt(6), delta=1e-9)
 
         rng = random.Random(12345)
         pts = [(rng.uniform(0.0, 200.0), rng.uniform(0.0, 200.0), 5.0 * math.sin(i * 0.1)) for i in range(80)]
@@ -370,13 +400,16 @@ class RustParityTests(unittest.TestCase):
         import asyncio
         s1 = create_mcp_server("setup")
         s2 = create_mcp_server("setup")
-        t1 = asyncio.run(s1.list_tools())[0]
-        t2 = asyncio.run(s2.list_tools())[0]
-        schema1 = getattr(t1, "input_schema", None)
-        schema2 = getattr(t2, "input_schema", None)
-        if isinstance(schema1, dict) and isinstance(schema2, dict):
-            schema1["x_mutated_probe"] = True
-            self.assertNotIn("x_mutated_probe", schema2)
+        def capabilities_schema(server):
+            tool = next(t for t in asyncio.run(server.list_tools()) if t.name == "pvsyst_capabilities")
+            self.assertIsInstance(tool.input_schema, dict)
+            return tool.input_schema
+
+        schema1 = capabilities_schema(s1)
+        schema2 = capabilities_schema(s2)
+        schema1["properties"]["command"]["x_mutated_probe"] = True
+        self.assertNotIn("x_mutated_probe", schema2["properties"]["command"])
+        self.assertNotIn("x_mutated_probe", capabilities_schema(s1)["properties"]["command"])
 
         # 6) P2-2: Patching a source module attribute does not stay stuck after teardown
         import pvsyst_auto.api.weather as api_weather
@@ -386,9 +419,7 @@ class RustParityTests(unittest.TestCase):
         self.assertNotIn("search_locations", api_weather.__dict__)
 
     def test_rust_settlement_monte_carlo_and_state_dir_parity(self) -> None:
-        rs = get_rust_core()
-        if rs is None:
-            self.skipTest("Rust _core_rs extension not compiled in this environment")
+        rs = require_rust_core()
         from datetime import datetime, timedelta
         from pvsyst_auto.engineering.economics import evaluate_economics
         from pvsyst_auto.project.paths import (
@@ -456,10 +487,33 @@ class RustParityTests(unittest.TestCase):
                 tariff=tariff,
                 financial=fin,
             )
-            self.assertGreater(rs_settle["scenarios"][0]["year1_energy_kwh"], 0.0)
-            self.assertGreaterEqual(sum(rs_settle["scenarios"][0]["settlement"]["missing_data_cells"].values()), 1)
+            scenario = rs_settle["scenarios"][0]
+            settlement = scenario["settlement"]
+            self.assertEqual(settlement["missing_data_cells"], {"E_Grid": 1})
+            # Golden sums from the three-decimal hourly import/export values,
+            # with the omitted import at hour 123 and weekday-only peak rates.
+            summary = settlement["energy_summary"]
+            self.assertAlmostEqual(scenario["year1_energy_kwh"], 1_167_799.788, delta=0.005)
+            for key, expected in {
+                "load_kwh": 366 * (24 * 180 + 13 * 70),
+                "battery_charge_kwh": 366 * 5 * 25,
+                "battery_discharge_kwh": 366 * 4 * 20,
+                "grid_import_kwh": 1_040_208.672,
+                "pv_export_kwh": 293_828.460,
+                "export_revenue": 103_456.95075,
+                "baseline_grid_bill": 1_337_037.0,
+                "actual_grid_bill": 634_541.5704,
+                "avoided_import_savings": 702_495.4296,
+            }.items():
+                self.assertAlmostEqual(summary[key], expected, delta=0.005, msg=key)
+            self.assertEqual(settlement["demand_charge_summary"]["actual_annual_demand_charge"], 12 * 250 * 40)
 
             # 2) Rust Monte-Carlo + Tornado (normal & triangular, full VAT/CIT/financing/OPEX tiers)
+            # Fixed seed and trial count: lock the lower tail, median and upper tail.
+            golden_npv = {
+                "normal": (657_313.86, 1_202_805.70, 1_854_563.13),
+                "triangular": (690_402.06, 1_240_578.19, 1_831_679.93),
+            }
             for dist in ("normal", "triangular"):
                 mc_cfg = {
                     "trials": 400,
@@ -483,6 +537,8 @@ class RustParityTests(unittest.TestCase):
                 rs_mc = rs_mc_res["scenarios"][0]["monte_carlo"]
                 self.assertEqual(rs_mc["backend"], "rust_rayon")
                 self.assertGreater(len(rs_mc["tornado_npv"]), 0)
+                for percentile, expected in zip(("p05", "p50", "p95"), golden_npv[dist]):
+                    self.assertAlmostEqual(rs_mc["metrics"]["npv"][percentile], expected, delta=0.01, msg=dist)
                 for metric_key in ("npv", "irr_pct", "lcoe"):
                     self.assertEqual(rs_mc["metrics"][metric_key]["valid_trials"], 400)
                     self.assertTrue(math.isfinite(rs_mc["metrics"][metric_key]["p50"]))
@@ -574,6 +630,12 @@ class RustParityTests(unittest.TestCase):
                 tariff={"mode": "feed_in", "feed_in_tariff": 1.0}, financial=exact_fin, monte_carlo=exact_mc,
             )["scenarios"][0]["monte_carlo"]
             self.assertEqual(rs_ex["probabilities"]["irr_above_hurdle_pct"], 100.0)
+            # With no variance, every percentile equals the one-year closed form.
+            discounted_yield = 110_000 / 1.05
+            for q in ("p05", "p50", "p95"):
+                self.assertAlmostEqual(rs_ex["metrics"]["npv"][q], discounted_yield - 100_000, delta=0.005)
+                self.assertAlmostEqual(rs_ex["metrics"]["irr_pct"][q], 10.0, delta=0.001)
+                self.assertAlmostEqual(rs_ex["metrics"]["lcoe"][q], 100_000 / discounted_yield, delta=1e-5)
 
             # 4e) Strict key allowlist & aggregate Monte-Carlo trial cap
             with self.assertRaises(ValueError):

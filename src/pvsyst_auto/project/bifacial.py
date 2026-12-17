@@ -291,8 +291,7 @@ def replace_bifacial(lines: list[str], orient_bounds: tuple[int, int], updates: 
             added_sub = _edit_block_fields_in_place(block_lines, sub_edits, start_idx=sub_start, end_idx=sub_end, stop_at_child=False, ending=ending)
         lines[span[0]:span[1] + 1] = block_lines
         return {"before": before, "after": bifacial_state(lines, (start, end + added_root + added_sub)), "action": "updated"}
-    cfg = normalize_bifacial_spec(updates, field_type=field_type, existing=None)
-    rendered = [line + ending for line in render_bifacial_block(cfg, field_type=field_type, indent=indent)]
+    rendered = [line + ending for line in render_bifacial_block(updates, field_type=field_type, indent=indent)]
     insert_at = next((i for i in range(start + 1, end) if lines[i].strip().startswith("PVObject_ShdTable")), end)
     lines[insert_at:insert_at] = rendered
     return {"before": before, "after": bifacial_state(lines, (start, end + len(rendered))), "action": "mounted"}

@@ -1,13 +1,14 @@
 """Design-time DXF/SLD export and optional PVsyst DC/AC cabling closed-loop feedback orchestrator."""
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
 from pvsyst_auto.energy.dc import create_dc_cabling_variant
 from pvsyst_auto.energy.system import create_ac_cabling_variant
 from pvsyst_auto.engineering.electrical_bom import compute_electrical_bom_and_routing
-from pvsyst_auto.project.paths import safe_filename, workspace_file
+from pvsyst_auto.project.paths import workspace_file
 from pvsyst_auto.scene.dxf_export import export_pv_layout_dxf
 from pvsyst_auto.scene.terrain import build_terrain_mesh
 from pvsyst_auto.workflows.sld_export import export_sld
@@ -22,12 +23,12 @@ def preflight_design_cad_targets(
 ) -> None:
     """Validate DXF/SLD filenames and no-clobber preconditions before mutating the workspace."""
     if dxf_output_name is not None:
-        target = workspace_file(workspace, "Results", safe_filename(dxf_output_name, ".dxf"), ".dxf")
+        target = workspace_file(workspace, "Results", dxf_output_name, ".dxf")
         if not dry_run and target.exists():
             raise FileExistsError(f"DXF output already exists: {target.name}; choose a new dxf_output_name")
     if sld_output_name is not None:
         ext = ".dxf" if sld_output_name.strip().lower().endswith(".dxf") else ".svg"
-        target = workspace_file(workspace, "Results", safe_filename(sld_output_name, ext), ext)
+        target = workspace_file(workspace, "Results", sld_output_name, ext)
         if not dry_run and target.exists():
             raise FileExistsError(f"SLD output already exists: {target.name}; choose a new sld_output_name")
 
@@ -36,124 +37,125 @@ def _next_available_variant(store: Any, project: str, preferred_start: int = 1) 
     """Pick the next unused VCx variant id inside project."""
     for idx in range(preferred_start, 36):
         code = f"VC{idx}" if idx < 10 else f"VC{chr(ord('A') + idx - 10)}"
-        try:
-            p = store._path(project, code)
-        except Exception:
-            continue
-        if not p.exists():
+        if not store._path(project, code).exists():
             return code
     raise ValueError(f"No free variant slot left in project {project} for cabling feedback")
 
 
 def _first_float(fields: dict[str, Any], *keys: str) -> float | None:
-    for k in keys:
-        v = fields.get(k)
-        if isinstance(v, list) and v:
+    for key in keys:
+        v = fields.get(key)
+        if isinstance(v, dict):
+            v = v.get("value") if v.get("status", "declared") == "declared" else None
+        if isinstance(v, list) and len(v) == 1:
             v = v[0]
-        if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) > 0:
-            return float(v)
-        if isinstance(v, str):
+        if isinstance(v, (int, float, str)) and not isinstance(v, bool):
             try:
-                f = float(v.strip().split()[0])
-                if f > 0:
-                    return f
-            except (ValueError, IndexError):
-                pass
+                f = float(v)
+            except (ValueError, OverflowError):
+                continue
+            if math.isfinite(f) and f > 0:
+                return f
     return None
 
 
-def _inspect_saved_variant_electrical(store: Any, project: str | None, variant: str | None) -> dict[str, Any]:
-    """Read authoritative subarray/module/inverter counts and electrical ratings from the saved .VCi & .PAN/.OND."""
-    if store is None or not project or not variant:
-        return {}
+def _component_ratings(store: Any, kind: str, name: str) -> dict[str, float]:
     try:
-        v_insp = store.inspect(project, variant)
-        p_insp = store.inspect_parameters(project, variant)
-    except Exception:
-        return {}
+        component = store.components.inspect(kind, name, library="workspace")
+    except FileNotFoundError:
+        component = store.components.inspect(kind, name, library="builtin")
+    electrical = component.get("electrical") or {}
+    if electrical.get("status") == "unreadable":
+        raise ValueError(f"Unreadable {kind} ratings: {name}")
+    # Prefer the native owning-object inventory; never override invalid/ambiguous
+    # entries with loose fields from another object.
+    fields = electrical.get("fields", component.get("fields") or {})
+    keys = {
+        "vmp_stc": ("Vmp", "vmp_stc", "vmp", "vmpp"),
+        "imp_stc": ("Imp", "imp_stc", "imp", "impp"),
+        "isc_stc": ("ISC", "Isc", "isc_stc", "isc"),
+        "voc_stc": ("Voc", "voc_stc", "voc"),
+    } if kind == "PAN" else {
+        "inverter_ac_kw": ("PNomConv", "p_nom_ac_kw", "pnom_ac_kw", "pnom_conv_kw"),
+        "inverter_v_ac": ("VOutConv", "v_out_ac_v", "vout_conv_v", "ac_voltage_v", "v_nom_ac"),
+        "n_mppt": ("NbMPPT", "nb_mppt", "mppt_count"),
+        "max_dc_current_per_mppt_a": ("IMaxDC", "imax_dc_mppt", "i_max_dc"),
+    }
+    ratings = {}
+    for key, aliases in keys.items():
+        value = _first_float(fields, *aliases) if "fields" in electrical else (
+            _first_float(electrical, *aliases) or _first_float(fields, *aliases)
+        )
+        if value is None and key == "max_dc_current_per_mppt_a":
+            continue
+        if value is None or (key == "n_mppt" and not value.is_integer()):
+            raise ValueError(f"Cannot verify {kind} rating {key} for {name}")
+        ratings[key] = value
+    return ratings
 
-    ref_by_id = {int(s["id"]): (s.get("references") or {}) for s in (v_insp.get("subarrays") or [])}
-    param_subs = p_insp.get("subarrays") or []
-    if not param_subs and ref_by_id:
-        param_subs = [{"id": sid} for sid in sorted(ref_by_id)]
-    if not param_subs:
-        return {}
 
-    subarrays: list[dict[str, Any]] = []
-    pan_name: str | None = None
-    ond_name: str | None = None
-    for s in param_subs:
-        sid = int(s.get("id") or 1)
-        fields = s.get("values") or s.get("fields") or s
-        inv_st = s.get("inverter_state") or {}
-        refs = ref_by_id.get(sid) or {}
-        p_mod = (refs.get("PAN") or [inv_st.get("PVModule")])[0]
-        p_inv = (refs.get("OND") or [inv_st.get("GInverter")])[0]
-        if pan_name is None and p_mod:
-            pan_name = str(p_mod)
-        if ond_name is None and p_inv:
-            ond_name = str(p_inv)
-        n_ser = int(_first_float(fields, "NModSerie", "modules_in_series") or 0)
-        n_str = int(_first_float(fields, "NStringCh", "strings_in_parallel", "strings") or 0)
-        n_inv = int(_first_float(fields, "NInverter", "NbOndul", "inverters") or _first_float(inv_st, "NInverter") or 0)
-        subarrays.append({
-            "id": sid, "strings": n_str, "modules_in_series": n_ser, "inverters": n_inv,
-            "pv_module": p_mod, "inverter": p_inv,
-        })
-
-    n_strings_total = sum(s["strings"] for s in subarrays)
-    n_inverters_total = sum(s["inverters"] for s in subarrays)
-    n_mod_ser = subarrays[0]["modules_in_series"] if subarrays else 0
-    out: dict[str, Any] = {"subarrays": subarrays}
-    if n_strings_total > 0:
-        out["n_strings_total"] = n_strings_total
-    if n_inverters_total > 0:
-        out["n_inverters"] = n_inverters_total
-    if n_mod_ser > 0:
-        out["modules_per_string"] = n_mod_ser
-
-    if pan_name:
-        out["module_name"] = pan_name
-        for lib in ("workspace", "builtin"):
-            try:
-                pan_data = store.components.inspect("PAN", pan_name, library=lib)
-                pe = pan_data.get("electrical") or {}
-                pf = pan_data.get("fields") or {}
-                for dst, e_keys, f_keys in (
-                    ("vmp_stc", ("vmp_stc", "vmp", "vmpp"), ("Vmp",)),
-                    ("imp_stc", ("imp_stc", "imp", "impp"), ("Imp",)),
-                    ("isc_stc", ("isc_stc", "isc"), ("Isc",)),
-                    ("voc_stc", ("voc_stc", "voc"), ("Voc",)),
-                ):
-                    val = _first_float(pe, *e_keys) or _first_float(pf, *f_keys)
-                    if val is not None:
-                        out[dst] = val
-                break
-            except Exception:
-                continue
-    if ond_name:
-        out["inverter_name"] = ond_name
-        for lib in ("workspace", "builtin"):
-            try:
-                ond_data = store.components.inspect("OND", ond_name, library=lib)
-                oe = ond_data.get("electrical") or {}
-                of = ond_data.get("fields") or {}
-                p_ac = _first_float(oe, "p_nom_ac_kw", "pnom_ac_kw", "pnom_conv_kw") or _first_float(of, "PNomConv")
-                if p_ac is not None:
-                    out["inverter_ac_kw"] = p_ac
-                v_ac = _first_float(oe, "v_out_ac_v", "vout_conv_v", "ac_voltage_v", "v_nom_ac") or _first_float(of, "VOutConv")
-                if v_ac is not None:
-                    out["inverter_v_ac"] = v_ac
-                mppt = _first_float(oe, "nb_mppt", "mppt_count") or _first_float(of, "NbMPPT")
-                if mppt is not None:
-                    out["n_mppt"] = int(round(mppt))
-                imax = _first_float(oe, "imax_dc_mppt", "i_max_dc") or _first_float(of, "IMaxDC")
-                if imax is not None:
-                    out["max_dc_current_per_mppt_a"] = imax
-                break
-            except Exception:
-                continue
-    return out
+def _inspect_saved_variant_electrical(store: Any, project: str | None, variant: str | None) -> dict[str, Any]:
+    """Return only verified topology and ratings suitable for a single BOM."""
+    if store is None or not project or not variant:
+        raise ValueError("A saved variant is required to verify cabling topology")
+    v_insp = store.inspect(project, variant)
+    p_insp = store.inspect_parameters(project, variant)
+    if v_insp.get("sha256") != p_insp.get("sha256"):
+        raise ValueError("Saved variant changed during electrical inspection")
+    refs = v_insp.get("subarrays") or []
+    params = p_insp.get("subarrays") or []
+    ref_by_id = {s["id"]: s.get("references") or {} for s in refs}
+    if not params or len(ref_by_id) != len(refs) or len(params) != len(refs):
+        raise ValueError("Missing or inconsistent saved subarray topology")
+    subarrays = []
+    shared: dict[int, list[int]] = {}
+    for sub in params:
+        sid = sub.get("id")
+        if type(sid) is not int or sid <= 0 or sid not in ref_by_id:
+            raise ValueError("Unverified or duplicate subarray id")
+        names = ref_by_id.pop(sid)
+        state = sub.get("inverter_state") or {}
+        fields = sub.get("values") or sub.get("fields") or sub
+        row = {"id": sid}
+        for kind, key, native in (("PAN", "pv_module", "PVModule"), ("OND", "inverter", "GInverter")):
+            files = names.get(kind) or [state.get(native)]
+            if not isinstance(files, list) or len(files) != 1 or not files[0] or state.get(native, files[0]) != files[0]:
+                raise ValueError(f"Unverified {kind} reference on subarray {sid}")
+            row[key] = files[0]
+        for key, aliases in (
+            ("modules_in_series", ("NModSerie", "modules_in_series")),
+            ("strings", ("NStringCh", "strings_in_parallel", "strings")),
+            ("inverters", ("NInverter", "NbOndul", "inverters")),
+        ):
+            value = _first_float(fields, *aliases)
+            if key == "inverters" and value is None and "NInverter" not in fields:
+                value = _first_float(state, "NInverter")
+            if value is None or not value.is_integer():
+                raise ValueError(f"Unverified {key} on subarray {sid}")
+            row[key] = int(value)
+        group = state.get("PowerSharingInverterId", -1)
+        if type(group) is not int or group < -1:
+            raise ValueError(f"Invalid inverter sharing group on subarray {sid}")
+        if group >= 0:
+            shared.setdefault(group, []).append(row["inverters"])
+        subarrays.append(row)
+    n_inverters = sum(s["inverters"] for s in subarrays)
+    for counts in shared.values():
+        if len(counts) < 2 or len(set(counts)) != 1:
+            raise ValueError("Inconsistent shared inverter topology")
+        n_inverters -= sum(counts[1:])
+    first = subarrays[0]
+    for key in ("modules_in_series", "pv_module", "inverter"):
+        if any(s[key] != first[key] for s in subarrays):
+            raise ValueError(f"Mixed {key} cannot be represented by a single cabling BOM")
+    pan, ond = first["pv_module"], first["inverter"]
+    return {
+        "subarrays": subarrays, "module_name": pan, "inverter_name": ond,
+        "n_strings_total": sum(s["strings"] for s in subarrays),
+        "n_inverters": n_inverters,
+        "modules_per_string": first["modules_in_series"],
+        **_component_ratings(store, "PAN", pan), **_component_ratings(store, "OND", ond),
+    }
 
 
 def _extract_design_context(
@@ -162,8 +164,10 @@ def _extract_design_context(
     workspace: Path,
     spec: dict[str, Any],
     result: dict[str, Any],
+    require_verified: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Extract authoritative scene geometry & electrical topology from saved variant, spec, and result."""
+    warnings: list[str] = []
     layout = dict(spec.get("ground_layout") or {})
     scene: dict[str, Any] = {
         "site_polygon": layout.get("site_polygon"),
@@ -185,18 +189,16 @@ def _extract_design_context(
         scene["exclusion_zones"] = [*parsed["exclusion_zones"], *scene["exclusion_zones"]]
         if parsed.get("terrain_points"):
             scene["terrain_points"] = parsed["terrain_points"]
-    if layout.get("terrain"):
+    terrain = layout.get("terrain") or ({"points": scene["terrain_points"]} if scene["terrain_points"] else None)
+    if terrain:
         try:
-            mesh = build_terrain_mesh(layout["terrain"], workspace=workspace)
+            mesh = build_terrain_mesh(terrain, workspace=workspace)
             scene["terrain_mesh"] = mesh
             scene["terrain_points"] = [[float(x), float(y), float(z)] for x, y, z in mesh.points]
-        except Exception:
-            pass
-    elif scene["terrain_points"]:
-        try:
-            scene["terrain_mesh"] = build_terrain_mesh({"points": scene["terrain_points"]}, workspace=workspace)
-        except Exception:
-            pass
+        except Exception as exc:
+            if require_verified:
+                raise
+            warnings.append(f"Advisory estimate without terrain mesh: {exc}")
 
     prev = result.get("preview") or {}
     u_sum = result.get("utility_summary") or prev.get("utility_preflight") or {}
@@ -209,54 +211,67 @@ def _extract_design_context(
     prep = result.get("prepared_project") or {}
     proj = prep.get("project") or spec.get("new_project")
     var = prep.get("variant") or spec.get("variant") or "VC0"
-    saved = _inspect_saved_variant_electrical(store, str(proj) if proj else None, str(var) if var else None)
+    try:
+        saved = _inspect_saved_variant_electrical(store, proj, var)
+    except Exception as exc:
+        if require_verified:
+            raise
+        saved = {}
+        warnings.append(f"Advisory estimate only; saved electrical topology/ratings not verified: {exc}")
 
     sel = result.get("selected") or {}
-    pan_el = ((sel.get("PAN") or {}).get("electrical") or {}) if isinstance(sel, dict) else {}
-    ond_el = ((sel.get("OND") or {}).get("electrical") or {}) if isinstance(sel, dict) else {}
-    # Also resolve loose PAN/OND electrical specs directly from store.components.inspect if compacted out of response
-    if not pan_el and store is not None and isinstance(sel.get("PAN"), dict) and sel["PAN"].get("filename"):
-        try:
-            pan_el = (store.components.inspect("PAN", sel["PAN"]["filename"]).get("electrical") or {})
-        except Exception:
-            pass
-    if not ond_el and store is not None and isinstance(sel.get("OND"), dict) and sel["OND"].get("filename"):
-        try:
-            ond_el = (store.components.inspect("OND", sel["OND"]["filename"]).get("electrical") or {})
-        except Exception:
-            pass
 
+    def advisory_ratings(kind: str) -> dict[str, Any]:
+        item = sel.get(kind) or {}
+        if saved or not item:
+            return {}
+        if item.get("electrical"):
+            return item["electrical"]
+        if store is not None and item.get("filename"):
+            try:
+                return _component_ratings(store, kind, item["filename"])
+            except Exception as exc:
+                warnings.append(f"Advisory {kind} inspection failed: {exc}")
+        return {}
+
+    pan_el, ond_el = advisory_ratings("PAN"), advisory_ratings("OND")
     cap = spec.get("capacity") or {}
     ed = spec.get("electrical_design") or {}
     env = (prev.get("envelope") or {}) if isinstance(prev, dict) else {}
     u_cap = (u_sum.get("capacity") or {}) if isinstance(u_sum, dict) else {}
 
-    vmp = float(saved.get("vmp_stc") or pan_el.get("vmp_stc") or pan_el.get("vmp") or 41.5)
-    imp = float(saved.get("imp_stc") or pan_el.get("imp_stc") or pan_el.get("imp") or 13.5)
-    isc = float(saved.get("isc_stc") or pan_el.get("isc_stc") or pan_el.get("isc") or (imp * 1.06))
-    voc = float(saved.get("voc_stc") or pan_el.get("voc_stc") or pan_el.get("voc") or (vmp * 1.20))
-    inv_ac_kw = float(saved.get("inverter_ac_kw") or ond_el.get("p_nom_ac_kw") or ond_el.get("pnom_ac_kw") or 50.0)
-    inv_v_ac = saved.get("inverter_v_ac") or ond_el.get("v_out_ac_v") or ond_el.get("vout_conv_v") or ond_el.get("ac_voltage_v")
-    n_mod_ser = int(
-        saved.get("modules_per_string") or u_cap.get("modules_in_series")
-        or cap.get("modules_in_series") or ed.get("modules_in_series") or env.get("modules_in_series") or 20
-    )
-    n_strings = int(
-        saved.get("n_strings_total") or u_cap.get("strings") or u_cap.get("strings_in_parallel")
-        or cap.get("strings") or cap.get("strings_in_parallel") or env.get("strings") or 0
-    )
-    n_inv = int(
-        saved.get("n_inverters") or u_cap.get("inverters")
-        or cap.get("inverters") or cap.get("inverter_count") or env.get("inverters") or 0
-    )
-
-    target_dc = float(spec.get("target_dc_kw") or (prev.get("installed_dc_kw") or 0.0))
-    if n_strings < 1:
-        str_kw = max(0.1, n_mod_ser * vmp * imp / 1000.0)
-        n_strings = max(1, int(round(target_dc / str_kw))) if target_dc > 0 else 10
-    if n_inv < 1:
-        dc_kw = n_strings * n_mod_ser * vmp * imp / 1000.0
-        n_inv = max(1, int(round(dc_kw / max(1.0, inv_ac_kw * 1.15))))
+    if saved:
+        vmp, imp = saved["vmp_stc"], saved["imp_stc"]
+        isc, voc = saved["isc_stc"], saved["voc_stc"]
+        inv_ac_kw, inv_v_ac = saved["inverter_ac_kw"], saved["inverter_v_ac"]
+        n_mod_ser = saved["modules_per_string"]
+        n_strings, n_inv = saved["n_strings_total"], saved["n_inverters"]
+        mppt = saved["n_mppt"]
+    else:
+        if require_verified:
+            raise ValueError("Cabling feedback requires verified saved topology and component ratings")
+        # Advisory only. Never fill holes in a saved variant with template values.
+        pan = pan_el.get("fields") or pan_el
+        ond = ond_el.get("fields") or ond_el
+        vmp = _first_float(pan, "Vmp", "vmp_stc", "vmp") or 41.5
+        imp = _first_float(pan, "Imp", "imp_stc", "imp") or 13.5
+        isc = _first_float(pan, "ISC", "Isc", "isc_stc", "isc") or imp * 1.06
+        voc = _first_float(pan, "Voc", "voc_stc", "voc") or vmp * 1.20
+        inv_ac_kw = _first_float(ond, "PNomConv", "inverter_ac_kw", "p_nom_ac_kw", "pnom_ac_kw") or 50.0
+        inv_v_ac = _first_float(ond, "VOutConv", "inverter_v_ac", "v_out_ac_v", "vout_conv_v", "ac_voltage_v")
+        mppt = _first_float(ond, "NbMPPT", "n_mppt", "nb_mppt")
+        n_mod_ser = int(u_cap.get("modules_in_series") or cap.get("modules_in_series")
+                        or ed.get("modules_in_series") or env.get("modules_in_series") or 20)
+        n_strings = int(u_cap.get("strings") or u_cap.get("strings_in_parallel") or cap.get("strings")
+                        or cap.get("strings_in_parallel") or env.get("strings") or 0)
+        n_inv = int(u_cap.get("inverters") or cap.get("inverters") or cap.get("inverter_count") or env.get("inverters") or 0)
+        if n_strings < 1:
+            target_dc = float(spec.get("target_dc_kw") or prev.get("installed_dc_kw") or 0.0)
+            str_kw = max(0.1, n_mod_ser * vmp * imp / 1000.0)
+            n_strings = max(1, int(round(target_dc / str_kw))) if target_dc > 0 else 10
+        if n_inv < 1:
+            dc_kw = n_strings * n_mod_ser * vmp * imp / 1000.0
+            n_inv = max(1, int(round(dc_kw / max(1.0, inv_ac_kw * 1.15))))
 
     tx_cfg = spec.get("transformers") if isinstance(spec.get("transformers"), dict) else {}
     mv_v = _first_float(tx_cfg, "mv_voltage_kv", "mv_kv", "secondary_voltage_kv")
@@ -282,12 +297,20 @@ def _extract_design_context(
         electrical["hv_voltage_kv"] = hv_v
     if isinstance(inv_v_ac, (int, float)) and inv_v_ac > 0:
         electrical["inverter_v_ac"] = float(inv_v_ac)
-    if saved.get("n_mppt") or ond_el.get("nb_mppt"):
-        electrical["n_mppt"] = int(saved.get("n_mppt") or ond_el["nb_mppt"])
+    if mppt:
+        electrical["n_mppt"] = int(mppt)
     if saved.get("max_dc_current_per_mppt_a"):
         electrical["max_dc_current_per_mppt_a"] = float(saved["max_dc_current_per_mppt_a"])
     if saved.get("subarrays"):
         electrical["_subarrays"] = saved["subarrays"]
+    if not saved:
+        warnings.append(
+            f"Advisory BOM assumptions: Vmp {vmp:g} V, Imp {imp:g} A, Isc {isc:g} A, Voc {voc:g} V, "
+            f"{inv_ac_kw:g} kW/inverter, {n_mod_ser} modules/string, {n_strings} strings, {n_inv} inverters; "
+            "unspecified AC voltage and MPPT count are estimated."
+        )
+    if warnings:
+        electrical["_estimate_warnings"] = warnings
     return scene, electrical
 
 
@@ -327,8 +350,14 @@ def apply_pvsyst_cabling_feedback(
     issues: list[str] = []
 
     # Check if variant has multiple subarrays so DC resistance preserves total STC loss per subarray
+    if bom.get("estimated") and not dry_run:
+        raise ValueError("An advisory BOM estimate cannot be used to write cabling variants")
     saved_el = _inspect_saved_variant_electrical(store, project, source_variant)
-    subarrays = saved_el.get("subarrays") or []
+    subarrays = saved_el.get("subarrays")
+    if not subarrays:
+        raise ValueError("Cannot verify saved cabling subarray topology")
+    if not all(saved_el.get(k) for k in ("vmp_stc", "imp_stc", "isc_stc", "voc_stc", "inverter_ac_kw", "inverter_v_ac", "n_mppt")):
+        raise ValueError("Cannot verify saved cabling component ratings")
 
     # Apply AC cabling FIRST (while circuit Flags == $00) and DC cabling SECOND (which preserves AC flags via bitwise OR)!
     created_variants: list[str] = []
@@ -337,29 +366,26 @@ def apply_pvsyst_cabling_feedback(
     ac_applied = False
     if not dry_run:
         ac_var = _next_available_variant(store, project, preferred_start=1)
-        try:
-            ac_res = create_ac_cabling_variant(
-                store, project=project, source_variant=cur_src, new_variant=ac_var,
-                ac=ac_spec, dry_run=False, variant_name="3D-BOM AC Cabling Feedback",
-            )
-            if ac_res.get("status") == "created" and ac_res.get("variant_created"):
-                created_variants.append(ac_var)
-                cur_src = ac_var
-                ac_applied = True
-            else:
-                ac_iss = "; ".join(str(x) for x in (ac_res.get("issues") or ["unsupported native AC owner"]))
-                warnings.append(f"AC native cabling backfill skipped: {ac_iss}")
-        except ValueError as exc:
-            warnings.append(f"AC native cabling backfill skipped: {exc}")
+        ac_res = create_ac_cabling_variant(
+            store, project=project, source_variant=cur_src, new_variant=ac_var,
+            ac=ac_spec, dry_run=False, variant_name="3D-BOM AC Cabling Feedback",
+        )
+        if ac_res.get("status") == "created" and ac_res.get("variant_created"):
+            created_variants.append(ac_var)
+            cur_src = ac_var
+            ac_applied = True
+        else:
+            ac_iss = "; ".join(str(x) for x in (ac_res.get("issues") or ["unsupported native AC owner"]))
+            warnings.append(f"AC native cabling backfill skipped: {ac_iss}")
 
     created_dc_variants: list[str] = []
     dc_applied = False
     dc_res: dict[str, Any] = {}
     if len(subarrays) > 1 and not dry_run:
-        tot_s = max(1, sum(max(1, int(s["strings"])) for s in subarrays))
+        tot_s = sum(s["strings"] for s in subarrays)
         for sub in subarrays:
             sid = int(sub["id"])
-            sub_s = max(1, int(sub["strings"]))
+            sub_s = sub["strings"]
             r_sub = round(float(dc_spec["value"]) * (tot_s / sub_s), 3)
             nv = _next_available_variant(store, project, preferred_start=1)
             dc_res = create_dc_cabling_variant(
@@ -415,7 +441,7 @@ def apply_pvsyst_cabling_feedback(
     }
 
     if resimulate and dc_applied and not dry_run and cli is not None:
-        csv_out = workspace_file(cli.workspace, "Results", safe_filename(f"{Path(project).stem}_{active_variant}_cabling_fb.csv", ".csv"), ".csv")
+        csv_out = workspace_file(cli.workspace, "Results", f"{Path(project).stem}_{active_variant}_cabling_fb.csv", ".csv")
         run_kw = dict(sim_kwargs or {})
         run_kw["out_csv"] = csv_out
         sim_res = cli.run_simulation(project, active_variant, **run_kw)
@@ -462,13 +488,19 @@ def maybe_run_design_cad_and_cabling(
     if not (dxf_output_name or sld_output_name or apply_cabling_feedback or has_preview_opts):
         return {}
     ws = cli.workspace
-    scene, electrical = _extract_design_context(store=store, workspace=ws, spec=spec, result=result)
+    scene, electrical = _extract_design_context(
+        store=store, workspace=ws, spec=spec, result=result, require_verified=apply_cabling_feedback and not dry_run,
+    )
+    estimate_warnings = electrical.pop("_estimate_warnings", [])
     eff_opts = dict(cabling_options or {})
     if scene.get("exclusion_zones"):
         eff_opts["exclusion_zones"] = [*list(scene["exclusion_zones"]), *list(eff_opts.get("exclusion_zones") or ())]
     bom = compute_electrical_bom_and_routing(
         electrical=electrical, tables=scene["tables"], terrain=scene["terrain_mesh"], options=eff_opts,
     )
+    if estimate_warnings:
+        bom["estimated"] = True
+        bom["warnings"] = [*estimate_warnings, *(bom.get("warnings") or [])]
     out: dict[str, Any] = {"electrical_bom": bom}
     if dry_run:
         return out

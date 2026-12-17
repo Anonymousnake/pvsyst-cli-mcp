@@ -49,20 +49,26 @@ def optimize_cable_tco_8760(
     if not feeders:
         return {"enabled": False, "backend": "none", "feeder_count": 0, "feeders": []}
 
+    def samples(values, name, default):
+        if values is None:
+            return default
+        converted = []
+        for index, value in enumerate(values):
+            if type(value) not in (int, float):
+                raise ValueError(f"{name}[{index}] must be a number")
+            converted.append(float(value))
+        return converted  # Rust checks finiteness in the hourly scan.
+
+    d_lf = d_ta = d_gh = None
     if load_frac_8760 is None or tamb_8760 is None or ghi_8760 is None:
         d_lf, d_ta, d_gh = _default_solar_load_profile(len(load_frac_8760) if load_frac_8760 else 8760)
-        lf = list(load_frac_8760) if load_frac_8760 is not None else d_lf
-        ta = list(tamb_8760) if tamb_8760 is not None else d_ta
-        gh = list(ghi_8760) if ghi_8760 is not None else d_gh
-    else:
-        lf, ta, gh = list(load_frac_8760), list(tamb_8760), list(ghi_8760)
+    lf = samples(load_frac_8760, "load_frac_8760", d_lf)
+    ta = samples(tamb_8760, "tamb_8760", d_ta)
+    gh = samples(ghi_8760, "ghi_8760", d_gh)
 
     n_h = len(lf)
     if n_h == 0 or len(ta) != n_h or len(gh) != n_h:
         raise ValueError("load_frac_8760, tamb_8760, and ghi_8760 must have matching non-zero length")
-    for h in range(n_h):
-        if not (math.isfinite(float(lf[h])) and math.isfinite(float(ta[h])) and math.isfinite(float(gh[h]))):
-            raise ValueError(f"non-finite hourly sample at index {h}")
     if not math.isfinite(derating) or not (0.2 <= derating <= 1.2):
         raise ValueError("derating must be finite in [0.2, 1.2]")
     if not math.isfinite(soil_rho_km_w) or not (0.4 <= soil_rho_km_w <= 3.5):

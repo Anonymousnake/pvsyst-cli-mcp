@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from pvsyst_auto.contracts.outcomes import IssueRecord
 from pvsyst_auto.engineering.economics import evaluate_economics
 
 # Documented first-year energy proxy uncertainty margin (+/- 8%) for analytical pre-screening.
@@ -260,10 +261,19 @@ def prepare_ranking(
     return [cand_by_label[lbl] for lbl in selected_labels]
 
 
+def _selector_issue(issue: Any) -> str | IssueRecord:
+    """Preserve field diagnostics and metadata without changing legacy text errors."""
+    if isinstance(issue, Mapping) and "message" in issue:
+        return {**dict(issue), "field": str(issue.get("field") or "design"), "message": str(issue["message"])}
+    return str(issue)
+
+
 def _finalize_ranking(result: dict[str, Any]) -> dict[str, Any]:
     """Tag verified rows with metric_source='verified_pvsyst' and compute proxy calibration & rank inversions."""
     if not isinstance(result, dict):
         return result
+    if "issues" in result:
+        result["issues"] = [_selector_issue(issue) for issue in result["issues"] or ()]
     verified_rows = result.get("comparison_table")
     proxy_rows = result.get("proxy_comparison_table")
     rank_by = str(result.get("rank_by", "npv"))
@@ -406,7 +416,7 @@ def complete_ranking(fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[st
                 "status": "blocked",
                 "stage": "intent_gate",
                 "dry_run": dry_run,
-                "issues": [d.to_issue() for d in diags],
+                "issues": [_selector_issue(d.to_issue()) for d in diags],
                 "modeling_diagnostics": [d.to_dict() for d in diags],
                 "warnings": [],
                 "candidates": [],

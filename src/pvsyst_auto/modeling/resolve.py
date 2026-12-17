@@ -14,6 +14,7 @@ from pvsyst_auto.engineering.sizing import (
     _resolve_loose_component,
     suggest_sizing,
 )
+from pvsyst_auto.modeling._ground_geometry import flat_layout
 from pvsyst_auto.modeling.contracts import (
     BackendPlan,
     COMPILER_VERSION,
@@ -472,6 +473,10 @@ def resolve_pvc_design(
         **({"pvc_orientation_tolerance_deg": tol} if (scope == "ground_sheds" and tol is not None) else {}),
         **({"pvc_subset": pvc_subset} if pvc_subset else {}),
     }
+    if scope == "ground_tracker":
+        resolved_layout.update(axis_azimuth_deg=clusters[0]["azimuth_deg"],
+                               min_phi_deg=parsed.get("min_phi_deg", -60.0),
+                               max_phi_deg=parsed.get("max_phi_deg", 60.0))
     intent = DesignIntent(
         source="pvc",
         scope=scope,
@@ -540,7 +545,7 @@ def resolve_pvc_design(
         compiler_version=COMPILER_VERSION,
         fidelity="exact" if solved.total_unwired_slots == 0 else "approximate",
         subarrays=tuple(subarrays),
-        ground_layout_overrides=resolved_layout,
+        ground_layout_overrides={k: v for k, v in resolved_layout.items() if k.startswith("pvc_")},
         notes=(
             (f"{solved.total_unwired_slots} spare slot(s) remain unwired across imported .pvc tables; 3D collector area kept intact.",)
             if solved.total_unwired_slots > 0
@@ -553,7 +558,7 @@ def resolve_pvc_design(
 def resolve_ground_design(store, *, spec: dict[str, Any], pan_info: dict[str, Any], ond_info: dict[str, Any], force_pvc: bool = False):
     """Dispatch fixed-ground .pvc or regular fixed-tilt ground_sheds specs through the unified resolver."""
     scope = spec.get("scope")
-    layout = dict(spec.get("ground_layout") or {})
+    layout = flat_layout(spec.get("ground_layout"))
     auto_opts = dict(spec.get("auto_sizing") or {})
     slot_policy = str(auto_opts.get("slot_policy") or "auto")
     pan_name = Path(pan_info["name"]).name
@@ -566,6 +571,10 @@ def resolve_ground_design(store, *, spec: dict[str, Any], pan_info: dict[str, An
         or spec.get("subarrays") is not None
         or spec.get("sizing_mode") == "auto_from_components"
     ):
+        # PVC identity and selection already belong to DesignIntent.
+        extra_layout = {k: v for k, v in layout.items() if not k.startswith("pvc_")}
+        if extra_layout:
+            settings["ground_layout"] = extra_layout
         topology = None
         if (layout.get("pvc_orientation_tolerance_deg") is not None and spec.get("target_dc_kw") is not None
                 and not force_pvc and spec.get("subarrays") is None and spec.get("expected_design_digest") is None
@@ -633,6 +642,17 @@ def resolve_ground_design(store, *, spec: dict[str, Any], pan_info: dict[str, An
 
     from pvsyst_auto.modeling._ground_design import resolve_generic_ground_design
     return resolve_generic_ground_design(store, spec=spec, pan_info=pan_info, ond_info=ond_info)
+
+
+def _engineering_snapshot(solved: SolvedDesign) -> dict[str, Any]:
+    return {
+        "design_digest": solved.design_digest,
+        "dc_kw": round(float(solved.capacity_plan["installed_dc_kw"]), 3),
+        "ac_kw": round(float(solved.capacity_plan["installed_ac_kw"]), 3),
+        "dc_ac_ratio": round(float(solved.capacity_plan["dc_ac_ratio"]), 4),
+        "module_count": int(solved.total_wired_modules),
+        **{k: solved.resolved_layout[k] for k in ("pitch_m", "gcr") if solved.resolved_layout.get(k) is not None},
+    }
 
 
 def apply_ground_resolution(
@@ -734,23 +754,7 @@ def apply_ground_resolution(
             components["PAN"] = new_res["PAN"]
             components["OND"] = new_res["OND"]
             result["selected"] = dict(components)
-        before_snap = {
-            "design_digest": base_solved.design_digest,
-            "dc_kw": round(float(base_solved.capacity_plan["installed_dc_kw"]), 3),
-            "ac_kw": round(float(base_solved.capacity_plan["installed_ac_kw"]), 3),
-            "dc_ac_ratio": round(float(base_solved.capacity_plan["dc_ac_ratio"]), 4),
-            "module_count": int(base_solved.total_wired_modules),
-            **(
-                {"pitch_m": base_solved.resolved_layout["pitch_m"]}
-                if base_solved.resolved_layout.get("pitch_m") is not None
-                else {}
-            ),
-            **(
-                {"gcr": base_solved.resolved_layout["gcr"]}
-                if base_solved.resolved_layout.get("gcr") is not None
-                else {}
-            ),
-        }
+        before_snap = _engineering_snapshot(base_solved)
         before_orients = {
             o.orientation_id: {"tilt_deg": o.tilt_deg, "azimuth_deg": o.azimuth_deg}
             for o in base_solved.orientations
@@ -795,23 +799,7 @@ def apply_ground_resolution(
     result["backend_plan"] = backend_plan.to_dict()
     if before_snap is not None:
         from pvsyst_auto.modeling.patch import build_engineering_diff
-        after_snap = {
-            "design_digest": solved_design.design_digest,
-            "dc_kw": round(float(solved_design.capacity_plan["installed_dc_kw"]), 3),
-            "ac_kw": round(float(solved_design.capacity_plan["installed_ac_kw"]), 3),
-            "dc_ac_ratio": round(float(solved_design.capacity_plan["dc_ac_ratio"]), 4),
-            "module_count": int(solved_design.total_wired_modules),
-            **(
-                {"pitch_m": solved_design.resolved_layout["pitch_m"]}
-                if solved_design.resolved_layout.get("pitch_m") is not None
-                else {}
-            ),
-            **(
-                {"gcr": solved_design.resolved_layout["gcr"]}
-                if solved_design.resolved_layout.get("gcr") is not None
-                else {}
-            ),
-        }
+        after_snap = _engineering_snapshot(solved_design)
         after_orients = {
             o.orientation_id: {"tilt_deg": o.tilt_deg, "azimuth_deg": o.azimuth_deg}
             for o in solved_design.orientations
@@ -827,7 +815,7 @@ def apply_ground_resolution(
     from pvsyst_auto.modeling.projectors import evaluate_projections
     from pvsyst_auto.modeling.scene import build_scene_from_ground, scene_summary
 
-    tracker_cfg = (spec.get("ground_layout") or {}).get("tracker")
+    tracker_cfg = solved_design.resolved_layout if solved_design.intent.scope == "ground_tracker" else None
     site_lat, site_lon = None, None
     for src_key in ("weather", "location"):
         cfg = spec.get(src_key)
@@ -858,7 +846,7 @@ def apply_ground_resolution(
         module_width_m=solved_design.resolved_layout.get('module_dimensions_m', [1.134, 2.278])[0],
         module_length_m=solved_design.resolved_layout.get('module_dimensions_m', [1.134, 2.278])[1],
         source_kind="ground_pvc" if solved_design.intent.source == "pvc" else "ground_regular",
-        tracker_spec=tracker_cfg if isinstance(tracker_cfg, dict) else None,
+        tracker_spec=tracker_cfg,
     )
     result["scene_summary"] = scene_summary(ground_scene)
     if (spec.get('ground_layout') or {}).get('sub_orientations'):

@@ -457,11 +457,12 @@ def poll_batch_sweep_job(cli: PVsystCLI, job_id: str) -> dict[str, Any]:
     if not isinstance(job_id, str) or not _SWEEP_STEM_RE.fullmatch(job_id):
         raise ValueError("job_id must be a valid sweep_name identifier")
 
+    key = Path(cli.workspace).resolve(), job_id
     with _BATCH_JOBS_LOCK:
-        mem = _BATCH_JOBS.get((Path(cli.workspace).resolve(), job_id))
+        entry = _BATCH_JOBS.get(key)
+        mem = entry.copy() if entry is not None else None
     if mem is not None:
-        thread: threading.Thread = mem["thread"]
-        if thread.is_alive():
+        if mem["state"] in ("starting", "running"):
             return {
                 "status": "running",
                 "stage": "simulation",
@@ -752,9 +753,33 @@ def run_batch_sweep(
                     "warnings": list(preflight_warnings),
                     "started_mono": time.monotonic(),
                     "result": None,
+                    "state": "starting",
                 }
 
+                def _error(exc: BaseException) -> str:
+                    try:
+                        return str(exc) or type(exc).__name__
+                    except BaseException:
+                        return type(exc).__name__
+
+                def _failed(exc: BaseException) -> dict[str, Any]:
+                    return {**base_snapshot, "status": "failed", "stage": "simulation",
+                            "issues": [*(base_snapshot.get("issues") or []), _error(exc)]}
+
+                def _finish(final_res: dict[str, Any]) -> None:
+                    meta_disk["result"] = final_res
+                    try:
+                        write_json(job_path, meta_disk)
+                    except BaseException as exc:
+                        warning = f"Could not persist batch completion record: {_error(exc)}"
+                        final_res["warnings"] = [*(final_res.get("warnings") or []), warning]
+                    with _BATCH_JOBS_LOCK:
+                        state = "failed" if final_res["status"] == "failed" else "completed"
+                        job_entry.update(state=state, result=final_res)
+
                 def _worker() -> None:
+                    with _BATCH_JOBS_LOCK:
+                        job_entry["state"] = "running"
                     try:
                         with cli._lock:
                             sim_bg = cli.run_simulation(
@@ -770,24 +795,19 @@ def run_batch_sweep(
                             sort_metric=sort_metric, sort_descending=sort_descending, extra_warnings=preflight_warnings,
                         )
                         cache_completed(final_res)
-                    except (ValueError, OSError, PVsystError) as exc:
-                        final_res = dict(base_snapshot)
-                        final_res["status"] = "failed"
-                        final_res["stage"] = "simulation"
-                        final_res["issues"] = list(base_snapshot.get("issues") or []) + [str(exc)]
-                    with _BATCH_JOBS_LOCK:
-                        job_entry["result"] = final_res
-                    try:
-                        meta_disk["result"] = final_res
-                        write_json(job_path, meta_disk)
-                    except OSError:
-                        pass
+                    except BaseException as exc:
+                        final_res = _failed(exc)
+                    _finish(final_res)
 
                 worker_thread = threading.Thread(target=_worker, name=f"pvsyst-batch-{job_id}", daemon=True)
                 job_entry["thread"] = worker_thread
                 with _BATCH_JOBS_LOCK:
                     _BATCH_JOBS[Path(cli.workspace).resolve(), job_id] = job_entry
-                worker_thread.start()
+                try:
+                    worker_thread.start()
+                except BaseException as exc:
+                    _finish(_failed(exc))
+                    raise
                 return {
                     "status": "running",
                     "stage": "simulation",

@@ -8,6 +8,8 @@ import zipfile
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from pydantic import ValidationError
+
 from pvsyst_auto.api.engineering import EngineeringChanges, EngineeringRevisionRequest
 from pvsyst_auto.components.single_diode import synthesize_ond_from_datasheet, synthesize_pan_from_datasheet
 from pvsyst_auto.components.store import ComponentStore
@@ -377,7 +379,7 @@ class RepowerWorkflowTests(unittest.TestCase):
             compare_with_baseline=True,
         )
         self.assertTrue(req.compare_with_baseline)
-        with self.assertRaises(Exception):
+        with self.assertRaisesRegex(ValidationError, r"Duplicate subarray_id 1 in components\.by_subarray"):
             EngineeringChanges(components={"by_subarray": [{"subarray_id": 1, "pan_name": "A.PAN"}, {"subarray_id": 1, "ond_name": "B.OND"}]})
 
 
@@ -431,19 +433,28 @@ class RepowerWorkflowTests(unittest.TestCase):
                         "pan_name": "OldMod_450W.PAN", "ond_name": "NewInv_100kW.OND",
                         "n_mod_serie": 20, "n_string_ch": 12, "n_inverter": 1, "n_inv_mppt": 4, "independent_mppt": True, "pnom_ac_in_mppt": 25.0}],
         )
-        # Force a target DC that triggers asymmetric MPPT on 100kW/4-MPPT inverter (e.g. 5 strings x 22 mods @ 580W = 63.8 kW -> 0.638 or 110 kW)
+        # Vmin limits the new PAN to 23..26 modules/string. Only 7 strings
+        # meet 93.38 kW within 5%, so 4 MPPTs must split into 3x2 and 1x1.
+        write_utf8_crlf(
+            self.ws / "ComposPV/Inverters/HighV.OND",
+            _ond_text(manufacturer="Lab", model="HighV", pnom_kw=100.0, nb_mppt=4, vmin=820),
+        )
         asym_dry = run_engineering_task(
             self.cli, self.store,
             source_project="SingleFixed.PRJ", source_variant="VC0",
             new_project="SingleFixed_Asym.PRJ", new_variant="VC1",
             objective="Test asymmetric split cleanly", year=2024, nominal_dc_power_kw=108.0, power_source="source",
-            changes={"components": {"pan_name": "NewMod_580W.PAN"}, "auto_resize": {"target_dc_kw": 93.0, "allow_asymmetric_mppt": True}},
+            changes={"components": {"pan_name": "NewMod_580W.PAN", "ond_name": "HighV.OND"},
+                     "auto_resize": {"target_dc_kw": 93.38, "allow_asymmetric_mppt": True}},
             dry_run=True,
         )
         self.assertEqual(asym_dry["status"], "ready", asym_dry.get("issues"))
-        if asym_dry["repower_plan"].get("split_asym_spec"):
-            rec = asym_dry["repower_plan"]["split_asym_spec"]["recommended"]
-            self.assertAlmostEqual(asym_dry["nominal_dc_power_kw"], rec["installed_dc_kw"], places=2)
+        split = asym_dry["repower_plan"]["split_asym_spec"]
+        self.assertIsNotNone(split)
+        self.assertTrue(split["recommended"]["asymmetric_mppt"])
+        allocations = split["recommended"]["subarray_allocations"]
+        self.assertCountEqual([(a["n_inv_mppt"], a["n_string_ch"]) for a in allocations], [(3, 6), (1, 1)])
+        self.assertAlmostEqual(asym_dry["nominal_dc_power_kw"], split["recommended"]["installed_dc_kw"], places=2)
 
         # C. Dry-run preflight catches invalid tilt, DC 1e35, monofacial bifacial, and economics without baseline compare
         for bad_name, bad_changes, bad_extra in (

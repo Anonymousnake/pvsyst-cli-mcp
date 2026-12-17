@@ -356,7 +356,10 @@ def _orient_shed_geometry_lines(spec: dict) -> list[str]:
 
 def synthesize_orientation_block(orient: dict, *, version: str = SYNTH_VERSION) -> list[str]:
     """Serialize one TOrientGroup / pvOrient or TDomeOrientGroup / pvDomeOrient record."""
-    spec = _normalize_orientation(orient)
+    return _render_orientation_block(_normalize_orientation(orient), version=version)
+
+
+def _render_orientation_block(spec: dict, *, version: str) -> list[str]:
     ft = spec["field_type"]
     is_dome = ft in ("Dome", "DomeBackfaces")
     obj_tag = "PVObject_=pvDomeOrient" if is_dome else "PVObject_=pvOrient"
@@ -592,6 +595,22 @@ def synthesize_variant_text(*, variant_comment: str, site_body: list[str], meteo
                             p50_p90: dict | None = None, horizon: dict | None = None,
                             with_bom: bool = True) -> str:
     """Synthesize a complete CRLF PVsyst .VC0 calculation variant string."""
+    text, _, _ = _synthesize_variant(
+        variant_comment=variant_comment, site_body=site_body, meteo_lines=meteo_lines,
+        orientations=orientations, subarrays=subarrays, default_pan=default_pan, default_ond=default_ond,
+        version=version, u_factor=u_factor, shading_lines=shading_lines, bifacial_lines=bifacial_lines,
+        storage_lines=storage_lines, ageing=ageing, p50_p90=p50_p90, horizon=horizon, with_bom=with_bom,
+    )
+    return text
+
+
+def _synthesize_variant(*, variant_comment: str, site_body: list[str], meteo_lines: list[str],
+                        orientations: list[dict], subarrays: list[dict], default_pan: str, default_ond: str,
+                        version: str, u_factor: float, shading_lines: list[str] | None,
+                        bifacial_lines: list[str] | None, storage_lines: list[str] | None,
+                        ageing: dict | None, p50_p90: dict | None, horizon: dict | None,
+                        with_bom: bool) -> tuple[str, list[dict], list[dict]]:
+    """Return variant text alongside the exact normalized inputs used for rendering."""
     comment = _clean_text(variant_comment, "variant_comment")
     if not isinstance(orientations, list) or not orientations:
         raise ValueError("At least one orientation is required")
@@ -632,7 +651,7 @@ def synthesize_variant_text(*, variant_comment: str, site_body: list[str], meteo
         "  SystemKindCustom=False", "  PRCorrTemp=False", "",
         "  PVObject_SiteSimul=pvSite", *(f"    {line}" for line in site_body), "  End of PVObject pvSite", "",
         *meteo_lines, "", f"  Orientations, list of={len(norm_orients)} TOrientGroup", "",
-        *(ln for orient in norm_orients for ln in synthesize_orientation_block(orient, version=version)),
+        *(ln for orient in norm_orients for ln in _render_orientation_block(orient, version=version)),
         "  End of Orientations", "", "  PerezUsedInSimul=True", "  TranspositionAlgorithm=CircSolSeparate", "  ACLossesRef=STC", "",
         *horizon_lines,
         "  PVObject_PVMainArray=pvMainArray", "    Flags=$00100400", f"  Flags2={main_flags2}", f"  UFactor={uf:.1f}",
@@ -661,7 +680,7 @@ def synthesize_variant_text(*, variant_comment: str, site_body: list[str], meteo
     checked = grid_inventory(check_lines, arrays)
     if checked["counts_valid"] is not True:
         raise ValueError("Synthesized variant failed circuit count validation: " + "; ".join(checked["issues"] + checked["unchecked_checks"]))
-    return ("\ufeff" + body_text) if with_bom else body_text
+    return ("\ufeff" + body_text if with_bom else body_text), norm_orients, norm_subs
 
 
 def synthesize_project_and_variant(
@@ -742,7 +761,7 @@ def synthesize_project_and_variant(
     }
     prj_text = synthesize_project_text(project_comment=project_comment, met_name=resolved_met, site_body=site_body,
                                        version=version, with_bom=with_bom, **temperatures)
-    vc0_text = synthesize_variant_text(
+    vc0_text, norm_orients, norm_subs = _synthesize_variant(
         variant_comment=variant_comment, site_body=site_body, meteo_lines=meteo_lines, orientations=orientations,
         subarrays=subarrays, default_pan=resolved_pan, default_ond=resolved_ond, version=version, u_factor=u_factor,
         shading_lines=shading_lines, bifacial_lines=bifacial_lines, storage_lines=storage_lines, ageing=ageing,
@@ -750,8 +769,7 @@ def synthesize_project_and_variant(
     )
     return {
         "prj_text": prj_text, "vc0_text": vc0_text, "site_name": resolved_site, "site_identity": site_identity, "met_name": resolved_met,
-        "orientations": [_normalize_orientation(item) for item in orientations],
-        "subarrays": [_normalize_subarray(item, default_pan=resolved_pan, default_ond=resolved_ond) for item in subarrays],
+        "orientations": norm_orients, "subarrays": norm_subs,
     }
 
 

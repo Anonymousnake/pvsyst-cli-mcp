@@ -152,9 +152,6 @@ class McpToolIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(model.model_construct(allow_window_creation=False).model_dump(exclude_none=True)["allow_window_creation"], False)
             self.assertNotIn("allow_window_creation", model.model_construct(allow_window_creation=None).model_dump(exclude_none=True))
             self.assertNotIn("report_pdf", model.model_construct(report_pdf=None).model_dump(exclude_none=True))
-            with self.assertRaises(Exception):
-                model(source_project="A.PRJ", source_variant="VC0", new_project="B.PRJ", variant_name="V",
-                      year=2020, house={"kind": "mesh", "meshes": []}, layout={}, report_pdf="false")
         valid_obs = [
             {"kind": "building", "name": "B1", "origin_m": [0, -10, 0], "length_m": 6, "width_m": 4, "height_m": 5},
             {"kind": "tree", "name": "T1", "origin_m": [5, -8, 0], "top_height_m": 8, "middle_height_m": 6,
@@ -162,19 +159,27 @@ class McpToolIntegrationTests(unittest.IsolatedAsyncioTestCase):
             {"kind": "wall", "name": "W1", "start_m": [0, -3, 0], "end_m": [8, -3, 0], "height_m": 1.5},
             {"kind": "mesh", "name": "M1", "vertices": [[0, 0, 0], [1, 0, 0], [0, 1, 0]], "triangles": [[0, 1, 2]]},
         ]
-        parsed = HouseTaskRequest(
+        valid = dict(
             source_project="A.PRJ", source_variant="VC0", new_project="B.PRJ", variant_name="V", year=2020,
             house={"kind": "mesh", "meshes": [{"name": "r", "vertices": [[0, 0, 0], [1, 0, 0], [0, 1, 0]], "triangles": [[0, 1, 2]]}]},
             layout={"module_rows": 1, "module_columns": 1, "orientation": "landscape", "row_spacing_m": 0, "column_spacing_m": 0,
                     "origin_m": [0, 0, 0], "roof_mesh": "r"},
             obstacles=valid_obs,
         )
+        parsed = HouseTaskRequest(**valid)
         self.assertEqual(len(parsed.obstacles), 4)
-        with self.assertRaises(Exception):
-            HouseTaskRequest(
-                source_project="A.PRJ", source_variant="VC0", new_project="B.PRJ", variant_name="V", year=2020,
-                house={"kind": "mesh", "meshes": []}, layout={}, obstacles=[{"kind": "tree", "name": "Bad", "unexpected": 1}],
-            )
+        with self.assertRaises(ValidationError) as caught:
+            HouseTaskRequest(**valid, report_pdf="false")
+        self.assertEqual([err["loc"] for err in caught.exception.errors()], [("report_pdf",)])
+
+        bad_obs = copy.deepcopy(valid_obs)
+        bad_obs[1]["unexpected"] = 1
+        with self.assertRaises(ValidationError) as caught:
+            HouseTaskRequest(**{**valid, "obstacles": bad_obs})
+        errors = caught.exception.errors()
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["loc"][:2], ("obstacles", 1))
+        self.assertEqual(errors[0]["loc"][-1], "unexpected")
 
     def test_cli_context_recreates_on_env_change_and_rejects_nonfinite_schemas(self):
         with tempfile.TemporaryDirectory() as tmp:

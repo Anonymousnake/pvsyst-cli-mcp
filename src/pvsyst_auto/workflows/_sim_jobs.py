@@ -218,7 +218,8 @@ def submit_sim_job(*, workspace: Path, tool_name: str, request_payload: dict,
     with store.locked(create=True):
         active = store.active()
         for record in active:
-            if record["tool_name"] == tool_name and record["dedup_key"] == key:
+            # Older records may still reserve targets without a usable dedup key.
+            if record["tool_name"] == tool_name and record.get("dedup_key") == key:
                 return {**_public(record), "deduplicated": True}
         for record in active:
             if conflict := _overlap(record, tool_name, targets):

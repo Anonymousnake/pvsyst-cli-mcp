@@ -136,7 +136,7 @@ def load_ci_excluded_classes() -> dict[str, set[str]]:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     excluded: dict[str, set[str]] = defaultdict(set)
-    for entry in getattr(mod, "INTEGRATION_SUITES", ()):
+    for entry in mod.discover_ci_suites():
         if "." in entry:
             mod_name, cls_name = entry.rsplit(".", 1)
             excluded[mod_name].add(cls_name)
@@ -334,6 +334,9 @@ def select_changed_modules(changed_paths: list[str]) -> tuple[list[str], str]:
         if norm in ("scripts/run_tests.py", "scripts/ci_checks.py"):
             selected.add("tests.unit.core.test_test_runner")
             selected.add("tests.integration.test_mcp_entrypoint")
+        elif norm.startswith("rust/pvsyst_core_rs/"):
+            # The core suite includes test_rust_parity as well as the Python callers.
+            selected.update(discover_test_modules(SUITES["core"]))
         elif norm == "docs/tool-reference.md":
             selected.add("tests.integration.test_mcp_entrypoint")
         elif norm.startswith("tests/evals/"):
@@ -393,7 +396,25 @@ def _parse_workers(raw: str, work_count: int) -> int:
     return min(n, max(1, work_count))
 
 
-class _TimedResult(unittest.TestResult):
+class _CompletedResult(unittest.TestResult):
+    # Fixture skips do not increment testsRun and one test can skip multiple
+    # subtests. Count actual successful outcomes instead of subtracting skips.
+    successes = 0
+
+    def addSuccess(self, test: unittest.TestCase) -> None:
+        super().addSuccess(test)
+        self.successes += 1
+
+    @property
+    def completed(self) -> int:
+        return self.successes + len(self.expectedFailures)
+
+
+class _TextResult(_CompletedResult, unittest.TextTestResult):
+    """Apply the same completion check to the serial text runner."""
+
+
+class _TimedResult(_CompletedResult):
     def __init__(self) -> None:
         super().__init__()
         self.timings: list[tuple[float, str]] = []
@@ -436,6 +457,7 @@ def _execute_target_in_worker(target_name: str, exclude_classes: tuple[str, ...]
             "module": target_name,
             "elapsed": round(time.perf_counter() - t0, 4),
             "tests_run": res.testsRun,
+            "completed": res.completed,
             "failures": [(t.id(), tb) for t, tb in res.failures],
             "errors": [(t.id(), tb) for t, tb in res.errors],
             "unexpected_successes": [t.id() for t in res.unexpectedSuccesses],
@@ -759,9 +781,12 @@ def _run_parallel(
         f"Ran {total_tests} tests across {len(rows)} modules in {wall:.2f}s "
         f"(workers={effective_workers}{skip_note}){extra}"
     )
-    if total_failures or total_errors or total_unexpected or total_tests == 0:
+    if total_failures or total_errors or total_unexpected:
         unexp_note = f", unexpected_successes={len(total_unexpected)}" if total_unexpected else ""
         print(f"FAILED (failures={len(total_failures)}, errors={len(total_errors)}{unexp_note})")
+        return 1
+    if not any(row["completed"] for row in rows):
+        print("FAILED (no non-skipped tests ran)")
         return 1
     print("OK")
     return 0
@@ -844,8 +869,13 @@ def main(argv: list[str] | None = None) -> int:
                 combined.addTests(loader.loadTestsFromName(module))
             else:
                 combined.addTests(loader.discover(str(path), top_level_dir=str(REPO)))
-        result = unittest.TextTestRunner(verbosity=2 if args.verbose else 1).run(combined)
-        return 0 if result.wasSuccessful() and result.testsRun > 0 else 1
+        result = unittest.TextTestRunner(verbosity=2 if args.verbose else 1, resultclass=_TextResult).run(combined)
+        if not result.wasSuccessful():
+            return 1
+        if not result.completed:
+            print("FAILED (no non-skipped tests ran)")
+            return 1
+        return 0
 
     if args.changed is not None:
         changed_paths = get_changed_files(args.changed)

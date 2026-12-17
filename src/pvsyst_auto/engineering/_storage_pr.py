@@ -68,16 +68,21 @@ def extract_variant_pnom_dc_kwp(vc_lines: list[str] | None, *, store: Any = None
                     continue
                 try:
                     p = comps._path("PAN", pan_file, lib)
-                    if p and p.is_file():
-                        for ln in p.read_text(encoding="utf-8-sig", errors="replace").splitlines():
-                            m = _FIELD_RE.match(ln)
-                            if m and m[1] == "PNom":
-                                eff_pnom = _parse_pos_float(m[2])
-                                break
-                        if eff_pnom is not None:
-                            break
-                except Exception:
+                    if p is None:
+                        continue
+                    lines = p.read_text(encoding="utf-8-sig").splitlines()
+                except FileNotFoundError:
                     continue
+                except (OSError, ValueError) as exc:
+                    raise ValueError(f"Cannot read {lib} PAN {pan_file}: {exc}") from exc
+                for ln in lines:
+                    m = _FIELD_RE.match(ln)
+                    if m and m[1] == "PNom":
+                        eff_pnom = _parse_pos_float(m[2])
+                        break
+                if eff_pnom is None:
+                    raise ValueError(f"Missing or invalid PNom in {lib} PAN {pan_file}")
+                break
         if eff_pnom is None:
             incomplete = True
             return
@@ -141,8 +146,13 @@ def evaluate_storage_pr_context(
     csv_negative_dis_rows: int = 0,
 ) -> dict[str, Any] | None:
     """Compute separate period grid-export PR and DC-array PR when active grid-storage shifting is present."""
-    dis_valid = ebat_dis_kwh is not None and math.isfinite(ebat_dis_kwh)
-    dis = abs(ebat_dis_kwh) if dis_valid else 0.0
+    # One negative sample invalidates attribution, even if the net sum is positive.
+    if csv_negative_dis_rows or any(
+        value is not None and (not math.isfinite(value) or value < 0)
+        for value in (ebat_dis_kwh, csv_overlap_dis_kwh)
+    ):
+        return None
+    dis = ebat_dis_kwh or 0.0
     chg = abs(ebat_ch_kwh) if (ebat_ch_kwh is not None and math.isfinite(ebat_ch_kwh)) else 0.0
     ref_energy = max(
         abs(earray_kwh) if (earray_kwh is not None and math.isfinite(earray_kwh)) else 0.0,
@@ -153,7 +163,6 @@ def evaluate_storage_pr_context(
         eff_count = csv_overlap_count if csv_overlap_dis_kwh is not None else ebat_dis_count
         if (
             variant_attribution_used
-            or csv_negative_dis_rows > 0
             or signed_dis is None
             or not math.isfinite(signed_dis)
             or signed_dis <= 1.0
@@ -177,7 +186,12 @@ def evaluate_storage_pr_context(
     if not active_storage:
         return None
 
-    pnom_dc_kwp = extract_variant_pnom_dc_kwp(vc_lines, store=store)
+    lookup_error = None
+    try:
+        pnom_dc_kwp = extract_variant_pnom_dc_kwp(vc_lines, store=store)
+    except ValueError as exc:
+        pnom_dc_kwp = None
+        lookup_error = str(exc)
     e_ref_kwh = (
         pnom_dc_kwp * globinc_kwh_m2
         if (pnom_dc_kwp is not None and pnom_dc_kwp > 0 and globinc_kwh_m2 is not None and globinc_kwh_m2 > 0)
@@ -198,6 +212,7 @@ def evaluate_storage_pr_context(
         "evidence_source": "variant_grid_storage",
         "battery_charge_kwh": round(chg, 3),
         "battery_discharge_kwh": round(dis, 3),
+        **({"pan_lookup_error": lookup_error} if lookup_error else {}),
         "pnom_dc_kwp": pnom_dc_kwp,
         "annual_grid_export_pr": grid_export_pr,
         "array_dc_pr": array_dc_pr,

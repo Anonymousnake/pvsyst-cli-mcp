@@ -2,13 +2,12 @@
 from __future__ import annotations
 
 from typing import Annotated, Any, Literal
-from pvsyst_auto.contracts.layout import PhysicalLayout
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr, model_validator
+from pydantic import Field, StrictBool, StrictInt, StrictStr, model_validator
 
-StrictNum = StrictInt | StrictFloat
-_STRICT_CONFIG = ConfigDict(extra="forbid", allow_inf_nan=False)
-class _StrictModel(BaseModel):
-    model_config = _STRICT_CONFIG
+from pvsyst_auto.api._schema_base import StrictNum, _StrictModel, _STRICT_CONFIG as _STRICT_CONFIG
+from pvsyst_auto.contracts.layout import PhysicalLayout
+
+
 class BifacialUpdates(_StrictModel):
     """Mount, update, or remove PVObject_Bifacial=pvBiFacial on an orientation."""
     enabled: StrictBool = True

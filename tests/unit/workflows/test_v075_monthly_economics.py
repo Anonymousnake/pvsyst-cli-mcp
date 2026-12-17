@@ -82,8 +82,24 @@ class MonthlyEconomicsTests(unittest.TestCase):
         cal = dict(CAL, end_month="2033-12", phases=[FIT])
         f = project(dict(BASE, reference_ghi_kwh_m2=1500), cal, financial)["financials"]
         rows = f["monthly_cashflow_schedule"]
-        self.assertAlmostEqual(rows[71]["net_cashflow"], 3000 - rows[71]["opex"] - 501)
-        self.assertAlmostEqual(rows[-1]["net_cashflow"], 9000 - rows[-1]["opex"])
+        self.assertEqual(len(rows), 78)
+        annual = f["cashflow_schedule"]
+        self.assertEqual(len(annual), 7)
+        # Tier overrides the base for years 2 and 3 only. Escalation runs from commissioning.
+        base = 100000 * .015 + 10 * 12
+        for year in range(1, 8):
+            months = 6 if year == 7 else 12
+            monthly_cost = (3000 if year in (2, 3) else base) * 1.02 ** (year - 1) / 12
+            adjustment = {6: -501, 7: 6000}.get(year, 0)
+            with self.subTest(year=year):
+                self.assertAlmostEqual(annual[year - 1]["opex"], months * monthly_cost, delta=.005)
+                self.assertAlmostEqual(annual[year - 1]["net_cashflow"],
+                                       months * (3000 - monthly_cost) + adjustment, delta=.005)
+                for month in range(months):
+                    row = rows[(year - 1) * 12 + month]
+                    self.assertAlmostEqual(row["opex"], monthly_cost, delta=.005)
+                    self.assertAlmostEqual(row["net_cashflow"],
+                                           3000 - monthly_cost + (adjustment if month == months - 1 else 0), delta=.005)
         self.assertEqual(sum(y["replacement_cost"] for y in f["cashflow_schedule"]), 501)
         for key, root in (("capex_total", "break_even_capex"), ("annual_yield_kwh", "break_even_yield_kwh")):
             value = f[root]
@@ -127,6 +143,8 @@ class MonthlyEconomicsTests(unittest.TestCase):
         for calendar in (None, CAL):
             out = evaluate_economics(scenarios=scenarios, calendar=calendar, financial=FIN,
                                      tariff={"feed_in_tariff": 3})["scenarios"]
+            self.assertEqual(len(out), 3)
+            self.assertEqual([s["label"] for s in out], ["B64", "B96", "B128"])
             self.assertNotIn("comparison", out[0])
             for base, sc in zip(out, out[1:]):
                 delta = sc["comparison"]

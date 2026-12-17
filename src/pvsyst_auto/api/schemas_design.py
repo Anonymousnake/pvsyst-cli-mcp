@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 from typing import Annotated, Literal
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr, model_validator
+from pydantic import Field, StrictBool, StrictInt, StrictStr, model_validator
 
+from pvsyst_auto.api._schema_base import StrictNum, _StrictModel
 from pvsyst_auto.api.schemas import (
     AutoSizingOptions,
     EquipmentRequest,
@@ -19,14 +20,8 @@ from pvsyst_auto.api.schemas_economics import (
 )
 from pvsyst_auto.api.schemas_scene import BifacialUpdates, ObstacleSpec
 
-StrictNum = StrictInt | StrictFloat
-_STRICT_CONFIG = ConfigDict(extra="forbid", allow_inf_nan=False)
 ArchitectureType = Literal["ground_sheds", "ground_tracker", "ground_dome", "roof_flat_tilted", "roof_flat_dome", "roof_flush"]
 RankMetricType = Literal["npv", "irr", "lcoe", "annual_yield_kwh", "specific_yield", "simple_payback_years"]
-
-
-class _StrictModel(BaseModel):
-    model_config = _STRICT_CONFIG
 
 
 class DesignDimensionsSpec(_StrictModel):
@@ -180,7 +175,7 @@ class DesignOptionsRequest(_StrictModel):
         if len(set(self.architectures)) != len(self.architectures):
             raise ValueError("architectures list must not contain duplicate entries")
         if self.custom_candidates is not None:
-            labels = [c.label.strip().casefold() for c in self.custom_candidates]
+            labels = [c.label.casefold() for c in self.custom_candidates]
             if len(set(labels)) != len(labels):
                 raise ValueError("custom_candidates labels must be unique")
         if any(ch in self.project_prefix for ch in "\\/:*?\"<>| "):

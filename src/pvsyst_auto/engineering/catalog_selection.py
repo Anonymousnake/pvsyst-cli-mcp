@@ -490,15 +490,14 @@ def _evaluate_ond_candidate(
         )
         return None, rejections
 
-    # Candidate inverter count search within target DC/AC band
-    min_ac_needed = target_dc_kw * (1.0 - capacity_tolerance_pct / 100.0) / max_dc_ac_ratio
-    max_ac_needed = target_dc_kw * (1.0 + capacity_tolerance_pct / 100.0) / min_dc_ac_ratio
-    n_inv_min = max(1, int(math.floor(min_ac_needed / pnom_ac_kw)))
-    n_inv_max = max(n_inv_min, int(math.ceil(max_ac_needed / pnom_ac_kw)))
-    if n_inv_max - n_inv_min > 80:
-        center = max(1, int(round((target_dc_kw / ((min_dc_ac_ratio + max_dc_ac_ratio) * 0.5)) / pnom_ac_kw)))
-        n_inv_min = max(1, center - 20)
-        n_inv_max = center + 20
+    # Bound the continuous envelope by both DC/AC and actual string capacity.
+    # Match the tolerance slack and integer search in sizing_excel.rs.
+    tol = (capacity_tolerance_pct + 1e-9) / 100.0
+    min_dc = max(pnom_ac_kw * (min_dc_ac_ratio - 1e-9), n_series_min * pnom_w / 1000.0)
+    max_dc = min(pnom_ac_kw * (max_dc_ac_ratio + 1e-9),
+                 n_series_max * pnom_w / 1000.0 * max_strings_per_inv)
+    n_inv_min = max(1, math.ceil(target_dc_kw * (1.0 - tol) / max_dc))
+    n_inv_max = math.floor(target_dc_kw * (1.0 + tol) / min_dc)
 
     vnom_eff = _resolve_ond_vnom_eff(specs, ond_norm)
     target_dc_ac = 1.15 if scenario in ("utility", "ground") else 1.10

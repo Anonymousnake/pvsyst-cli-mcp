@@ -67,7 +67,7 @@ _PV_SYSTEM_CONTROLS = frozenset({
 })
 _HORIZON_SENSITIVE_CONTROLS = frozenset({
     "seasonal_updates", "inverter_temperature_updates", "power_factor_updates", "power_controls_updates",
-    "string_mismatch_updates", "ageing_updates", "ageing_enabled", "iam_updates",
+    "string_mismatch_updates", "iam_updates",
 })
 
 
@@ -92,6 +92,11 @@ def _eco_finite(val: Any, name: str, *, allow_zero: bool = True) -> float:
 
 def format_native_economics_block(cfg: dict[str, Any], eol: str) -> list[str]:
     """Serialize a clean, valid PVsyst 8.1.7 EconomicEval=TEcoEvaluation block."""
+    return _native_economics_block(cfg, eol)[0]
+
+
+def _native_economics_block(cfg: dict[str, Any], eol: str) -> tuple[list[str], str]:
+    """Return the block and the exact currency code serialized into it."""
     life = cfg.get("project_life_years", 25)
     if type(life) is not int or not 1 <= life <= 60:
         raise ValueError("project_life_years must be an integer in 1..60")
@@ -132,13 +137,15 @@ def format_native_economics_block(cfg: dict[str, Any], eol: str) -> list[str]:
         f"    ConsumptionTariffHourlyPeak=False{eol}", f"    ConsumptionTariffSeasonal=False{eol}",
         f"    ConsumptionTariffCsv=False{eol}", f"  End of TEcoEvaluation{eol}",
     ]
-    return lines
+    return lines, currency
 
 
 def replace_native_economics(lines: list[str], updates: dict[str, Any]) -> dict[str, Any]:
     """Write or remove native EconomicEval=TEcoEvaluation inside a .VCx variant."""
     if not isinstance(updates, dict) or (mode := updates.get("mode", "set")) not in ("set", "none"):
         raise ValueError("native_economics_updates must be an object" if not isinstance(updates, dict) else "native_economics_updates.mode must be 'set' or 'none'")
+    if mode == "none" and set(updates) - {"mode"}:
+        raise ValueError("native_economics_updates with mode='none' accepts no additional keys")
     eol = "\r\n" if lines and lines[0].endswith("\r\n") else "\n"
     start = next((i for i, ln in enumerate(lines) if ln.strip() == "EconomicEval=TEcoEvaluation"), None)
     end = next((i for i, ln in enumerate(lines) if ln.strip() == "End of TEcoEvaluation"), None)
@@ -149,7 +156,7 @@ def replace_native_economics(lines: list[str], updates: dict[str, Any]) -> dict[
             "currency": None, "capex_total": None, "project_life_years": None,
         }
     cand = list(lines)
-    eco_lines = format_native_economics_block(updates, eol) if mode == "set" else []
+    eco_lines, currency = _native_economics_block(updates, eol) if mode == "set" else ([], None)
     if had_block:
         cand[start:end + 1] = eco_lines
     elif mode == "set":
@@ -167,7 +174,7 @@ def replace_native_economics(lines: list[str], updates: dict[str, Any]) -> dict[
     lines[:] = cand
     return {
         "mode": mode, "previously_configured": had_block, "configured": mode == "set",
-        "currency": updates.get("currency", "USD") if mode == "set" else None,
+        "currency": currency,
         "capex_total": updates.get("capex_total") if mode == "set" else None,
         "project_life_years": updates.get("project_life_years", 25) if mode == "set" else None,
     }
@@ -418,18 +425,21 @@ def _apply_one_control(store, lines, arrays, system, *, param_key, control, resu
             or any(len(v) != 1 or FIELD.fullmatch(lines[v[0]].rstrip("\r\n"))[2] not in accepted_versions for v in versions)
             or (not zero_tpl_versions and has_object(lines, "pvGridStorage"))):
         raise ValueError(f"{control} editing requires a native {version_label} PV-only single-subarray Grid variant")
-    if param_key == "ageing_updates":
-        return {result_key: replace_ageing_model(lines, main, payload)}
-    if param_key == "ageing_enabled":
-        return {result_key: replace_ageing_enabled(lines, main, payload)}
+    if ageing_tx:
+        # Ageing owns one Flags2 bit, not layout, horizon or P50. Its writers
+        # validate Flags2 and preserve unrelated bits, including on commercial variants.
+        flags_idx = store._field_indices(lines, main, "Flags")
+        if len(flags_idx) != 1 or not re.fullmatch(r"\$[0-9A-Fa-f]{1,8}", FIELD.fullmatch(lines[flags_idx[0]].rstrip("\r\n"))[2]):
+            raise ValueError(f"{control} editing requires hexadecimal main-array Flags")
+        writer = replace_ageing_model if param_key == "ageing_updates" else replace_ageing_enabled
+        return {result_key: writer(lines, main, payload)}
     if param_key not in ("p50_p90_updates", "horizon_updates"):
         flags_idx = store._field_indices(lines, main, "Flags")
         if len(flags_idx) != 1 or not store._is_verified_main_flags(FIELD.fullmatch(lines[flags_idx[0]].rstrip("\r\n"))[2]):
             raise ValueError(f"{control} editing requires verified main-array Flags/Flags2")
-        if not ageing_tx:
-            flags2_idx = store._field_indices(lines, main, "Flags2")
-            if len(flags2_idx) != 1 or not store._is_verified_main_flags2(FIELD.fullmatch(lines[flags2_idx[0]].rstrip("\r\n"))[2]):
-                raise ValueError(f"{control} editing requires verified main-array Flags/Flags2")
+        flags2_idx = store._field_indices(lines, main, "Flags2")
+        if len(flags2_idx) != 1 or not store._is_verified_main_flags2(FIELD.fullmatch(lines[flags2_idx[0]].rstrip("\r\n"))[2]):
+            raise ValueError(f"{control} editing requires verified main-array Flags/Flags2")
     if param_key == "seasonal_updates":
         store._require_no_geometry(lines)
     if not whole_system_control:
@@ -449,10 +459,9 @@ def _apply_one_control(store, lines, arrays, system, *, param_key, control, resu
             raise ValueError("System unavailability requires hexadecimal root Flags")
         return {result_key: replace_system_unavailability(lines, system, payload)}
 
-    horizon_sensitive = param_key in (
-        "seasonal_updates", "inverter_temperature_updates", "power_factor_updates",
-        "power_controls_updates", "string_mismatch_updates", "ageing_updates", "ageing_enabled", "iam_updates",
-    ) or (param_key == "auxiliary_updates" and payload.get("mode") == "profile")
+    horizon_sensitive = param_key in _HORIZON_SENSITIVE_CONTROLS or (
+        param_key == "auxiliary_updates" and payload.get("mode") == "profile"
+    )
     if (not whole_system_control and orientation_id != 1
             or (not whole_system_control and [g[2] for g in store._orientation_list(lines)[1]] != [1])
             or (param_key not in ("inverter_temperature_updates", "power_factor_updates", "power_controls_updates", "p50_p90_updates", "horizon_updates", "auxiliary_updates")
@@ -473,7 +482,7 @@ def _apply_one_control(store, lines, arrays, system, *, param_key, control, resu
                 or any(k.startswith("NStrOrient") and k != "NStrOrient1" and root.one(k)[1] != "0" for k in root.fields)
                 or grid_inventory(lines, arrays)["counts_valid"] is not True):
             raise ValueError(f"{control} editing requires complete circuit counts and every string in orientation 1")
-        if ageing_tx or param_key == "iam_updates":
+        if param_key == "iam_updates":
             sflags = store._field_indices(lines, bounds, "Flags")
             if len(sflags) != 1 or FIELD.fullmatch(lines[sflags[0]].rstrip("\r\n"))[2] != "$019E1002" or any(re.match(r"\s*P50_P90\s*=", ln) for ln in lines):
                 raise ValueError(f"{control} editing requires the verified 019E1002 subarray Flags and no P50/P90 assignment")
@@ -489,8 +498,6 @@ def _apply_one_control(store, lines, arrays, system, *, param_key, control, resu
         "power_controls_updates": lambda: replace_power_controls(lines, system, payload),
         "auxiliary_updates": lambda: replace_auxiliaries(lines, system, payload),
         "string_mismatch_updates": lambda: replace_string_mismatch(lines, bounds, payload),
-        "ageing_updates": lambda: replace_ageing_model(lines, main, payload),
-        "ageing_enabled": lambda: replace_ageing_enabled(lines, main, payload),
         "iam_updates": lambda: replace_iam_model(lines, bounds, payload),
     }
     if param_key in dispatch:
@@ -532,6 +539,7 @@ def update_parameters(store, project: str, variant: str, expected_sha256: str | 
             index, = store._display_name_fields(lines, complete=True)
             name_change = {"before": FIELD.fullmatch(lines[index].rstrip("\r\n"))[2], "after": variant_name}
             lines[index] = replace_value(lines[index], variant_name)
+        parameter_baseline = "".join(lines) if name_change else text
         uv_changed, core_extras = _apply_core_edits(
             store, lines, arrays, system, subarray_id=subarray_id, orientation_id=orientation_id,
             subarray_updates=subarray_updates, orientation_updates=orientation_updates,
@@ -568,8 +576,8 @@ def update_parameters(store, project: str, variant: str, expected_sha256: str | 
                         raise ValueError(p50_after.get("issue") or "Candidate P50/P90 state is invalid")
         cache_clear = None
         non_title_changed = bool(subarray_updates or orientation_updates or main_array_updates or generator_updates
-                                 or power_sharing_enabled is not None or independent_mppt_enabled is not None or control_params
-                                 ) and "".join(lines).encode("utf-8") != (data[3:] if data.startswith(BOM) else data)
+                                 or power_sharing_enabled is not None or independent_mppt_enabled is not None or active
+                                 ) and "".join(lines) != parameter_baseline
         if uv_changed or non_title_changed:
             from pvsyst_auto.native.variant_cache import strip_result_cache
             lines, cache_clear = strip_result_cache(lines)

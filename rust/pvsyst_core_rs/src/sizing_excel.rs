@@ -61,30 +61,31 @@ fn solve_single_ond_inner(
     let denom_ratio = target_dc_ac.max(0.1);
     let denom_cap_tol = capacity_tolerance_pct.max(1.0);
 
-    for n_inv in n_inv_min..=n_inv_max {
-        let ac_total_kw = (n_inv as f64) * pnom_ac_kw;
-        if ac_total_kw <= 0.0 {
+    if n_inv_max < n_inv_min.max(1) || pnom_ac_kw <= 0.0 {
+        return None;
+    }
+    // For a fixed series/string layout, voltage, DC/AC and asymmetry
+    // are independent of inverter count. The capacity error is convex:
+    // the two nearest counts, clipped to the feasible bounds, suffice.
+    for n_ser in n_series_min.max(1)..=n_series_max {
+        let str_kw = (n_ser as f64) * pnom_w / 1000.0;
+        if str_kw <= 0.0 {
             continue;
         }
-        let inv_target_dc = target_dc_kw / (n_inv as f64);
-        for n_ser in n_series_min..=n_series_max {
-            let str_kw = ((n_ser as f64) * pnom_w) / 1000.0;
-            if str_kw <= 0.0 {
+        let lo_str = ((pnom_ac_kw * (min_dc_ac_ratio - 1e-9) / str_kw).ceil() as usize).max(1);
+        let hi_str = ((pnom_ac_kw * (max_dc_ac_ratio + 1e-9) / str_kw).floor() as usize)
+            .min(max_strings_per_inv);
+        let v_err = ((n_ser as f64) * vmp_v - vnom_eff).abs() / denom_vnom;
+        for n_str in lo_str..=hi_str {
+            let lo = n_inv_min.max(1).max(orientation_count.div_ceil(n_str));
+            if lo > n_inv_max {
                 continue;
             }
-            let ideal_str = inv_target_dc / str_kw;
-            let lo_str = (ideal_str.floor() as isize - 2).max(1) as usize;
-            let hi_str = ((ideal_str.ceil() as isize + 2).max(1) as usize).min(max_strings_per_inv);
-            if lo_str > hi_str {
-                continue;
-            }
-            let vmp_stc_str = (n_ser as f64) * vmp_v;
-            let v_err = (vmp_stc_str - vnom_eff).abs() / denom_vnom;
-
-            for n_str in lo_str..=hi_str {
-                if n_inv.saturating_mul(n_str) < orientation_count {
-                    continue;
-                }
+            let ideal = target_dc_kw / (n_str as f64 * str_kw);
+            let first = (ideal.floor() as usize).clamp(lo, n_inv_max);
+            let last = (ideal.ceil() as usize).clamp(lo, n_inv_max);
+            for n_inv in first..=last {
+                let ac_total_kw = (n_inv as f64) * pnom_ac_kw;
                 let dc_total_kw = (n_inv as f64) * (n_str as f64) * str_kw;
                 let cap_err_pct = (dc_total_kw - target_dc_kw).abs() / target_dc_kw * 100.0;
                 if cap_err_pct > capacity_tolerance_pct + 1e-9 {
@@ -102,7 +103,8 @@ fn solve_single_ond_inner(
                     0.0
                 };
                 let cost = 0.45 * v_err + 0.30 * cap_err + 0.20 * ratio_err + asym_pen;
-                if cost < best_cost {
+                if cost < best_cost || (cost == best_cost && best.is_some_and(|b|
+                    (n_inv, n_ser, n_str) < (b.0, b.1, b.2))) {
                     best_cost = cost;
                     best = Some((n_inv, n_ser, n_str, dc_total_kw, ac_total_kw, dc_ac, cap_err_pct, cost));
                 }
@@ -110,6 +112,16 @@ fn solve_single_ond_inner(
         }
     }
     best
+}
+
+#[test]
+fn feasible_string_count_outside_target_neighborhood() {
+    // The unconstrained target is 25 strings. Only 20 fit, within the 20% tolerance.
+    let best = solve_single_ond_inner(
+        1, 1, 10, 10, 20, 10, 100.0, 500.0, 40.0, 400.0, 125.0, 1.15, 0.95, 1.30, 20.0, 1,
+    )
+    .unwrap();
+    assert_eq!((best.0, best.1, best.2), (1, 10, 20));
 }
 
 /// Exact Rust acceleration of the inner `(n_inv, n_series, n_strings)` combinatorial optimizer in
@@ -207,9 +219,7 @@ pub fn search_catalog_inverter_sizing_rs(
     }
 
     let mut hits: Vec<SizingHit> = py.allow_threads(move || {
-        let min_ac_needed = target_dc_kw * (1.0 - capacity_tolerance_pct / 100.0) / max_dc_ac_ratio;
-        let max_ac_needed = target_dc_kw * (1.0 + capacity_tolerance_pct / 100.0) / min_dc_ac_ratio;
-        let mid_dc_ac = 0.5 * (min_dc_ac_ratio + max_dc_ac_ratio);
+        let tol = (capacity_tolerance_pct + 1e-9) / 100.0;
 
         candidates
             .par_iter()
@@ -241,13 +251,12 @@ pub fn search_catalog_inverter_sizing_rs(
                 if max_str_inv < orientation_count.max(1) {
                     return None;
                 }
-                let mut n_inv_min = ((min_ac_needed / pnom_ac_kw).floor() as isize).max(1) as usize;
-                let mut n_inv_max = ((max_ac_needed / pnom_ac_kw).ceil() as isize).max(n_inv_min as isize) as usize;
-                if n_inv_max - n_inv_min > 80 {
-                    let center = ((target_dc_kw / mid_dc_ac) / pnom_ac_kw).round_ties_even().max(1.0) as usize;
-                    n_inv_min = center.saturating_sub(20).max(1);
-                    n_inv_max = center + 20;
-                }
+                let min_dc = (pnom_ac_kw * (min_dc_ac_ratio - 1e-9))
+                    .max(n_ser_min.max(1) as f64 * pnom_w / 1000.0);
+                let max_dc = (pnom_ac_kw * (max_dc_ac_ratio + 1e-9))
+                    .min(n_ser_max as f64 * pnom_w / 1000.0 * max_str_inv as f64);
+                let n_inv_min = ((target_dc_kw * (1.0 - tol) / max_dc).ceil() as usize).max(1);
+                let n_inv_max = (target_dc_kw * (1.0 + tol) / min_dc).floor() as usize;
                 let best = solve_single_ond_inner(
                     n_inv_min,
                     n_inv_max,

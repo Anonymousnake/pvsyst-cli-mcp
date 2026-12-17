@@ -85,26 +85,57 @@ class TestVerificationGate(unittest.TestCase):
         self.assertTrue(any("not bound" in x for x in gate["assumptions_disclosure"]))
 
     def test_tier3_assumptions_and_synthetic_weather_demote_to_preliminary(self):
-        gate = evaluate_verification_gate(
-            _clean_diag(),
-            provenance={
-                "components": [
-                    {
-                        "role": "OND",
-                        "component_id": "ond_sg100",
-                        "trust_tier": "datasheet_verified_with_assumptions",
-                        "assumption_fields": ["isc_max_per_mppt_a"],
-                    }
-                ],
-                "weather_source": "synthetic_template",
-                "load_source": "constant",
-            },
+        provenance = {
+            "components": [{
+                "role": "OND",
+                "component_id": "ond_sg100",
+                "trust_tier": "datasheet_verified_with_assumptions",
+                "assumption_fields": ["isc_max_per_mppt_a"],
+            }],
+            "weather_source": "synthetic_template",
+            "load_source": "constant",
+        }
+        expected = {
+            "components": (
+                "ASSUMED_COMPONENT_SPECS",
+                "OND (ond_sg100) is datasheet_verified_with_assumptions (fields: isc_max_per_mppt_a).",
+            ),
+            "weather_source": (
+                "SYNTHETIC_WEATHER_SOURCE",
+                "Weather input uses non-measured source 'synthetic_template'; treat yield as preliminary.",
+            ),
+            "load_source": (
+                "SYNTHETIC_LOAD_PROFILE",
+                "Load profile uses template/simplified source 'constant' rather than measured 8760 hourly data.",
+            ),
+        }
+
+        def check_demotion(gate, flags, extra=()):
+            self.assertEqual(gate["traffic_light"], "yellow")
+            self.assertEqual(gate["confidence_tier"], "preliminary_with_assumptions")
+            self.assertTrue(gate["allow_investment_conclusion"])
+            self.assertFalse(gate["suppress_headline_economics"])
+            self.assertCountEqual([(f["code"], f["message"]) for f in gate["yellow_flags"]], flags)
+            self.assertCountEqual(gate["assumptions_disclosure"], [*extra, *(msg for _, msg in flags)])
+
+        check_demotion(
+            evaluate_verification_gate(_clean_diag(), provenance=provenance),
+            list(expected.values()),
+            ["Component, weather and applicable load sources are not bound to this simulation run."],
         )
-        self.assertEqual(gate["traffic_light"], "yellow")
-        self.assertEqual(gate["confidence_tier"], "preliminary_with_assumptions")
-        self.assertTrue(gate["allow_investment_conclusion"])
-        self.assertFalse(gate["suppress_headline_economics"])
-        self.assertGreaterEqual(len(gate["assumptions_disclosure"]), 3)
+
+        # Start from green so missing input bindings cannot mask a broken demotion.
+        bound = {
+            "components": [{"role": "PAN", "component_id": "pan_longi", "trust_tier": "datasheet_verified"}],
+            "weather_source": "measured_8760",
+            "load_source": "measured_8760",
+        }
+        clean = evaluate_verification_gate(_clean_diag(), _bound_inputs=bound)
+        self.assertEqual((clean["traffic_light"], clean["confidence_tier"]), ("green", "engineering_grade"))
+        for key, flag in expected.items():
+            with self.subTest(source=key):
+                gate = evaluate_verification_gate(_clean_diag(), provenance={key: provenance[key]}, _bound_inputs=bound)
+                check_demotion(gate, [flag])
 
     def test_generic_fallback_and_red_faults_force_blocked_diagnostic_only(self):
         gate_gen = evaluate_verification_gate(

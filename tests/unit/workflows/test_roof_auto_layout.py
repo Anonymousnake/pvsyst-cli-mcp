@@ -235,6 +235,7 @@ class RoofAutoLayoutTests(unittest.TestCase):
                 existing_house=existing_house,
             )
             self.assertEqual(mesh_plan["summary"]["roof_source"], "existing_mesh")
+            self.assertTrue(mesh_plan["layout"]["tables"])
             self.assertTrue(all(t["roof_mesh"] == "MainRoof" for t in mesh_plan["layout"]["tables"]))
             _verify_native_scene_gate(ws, comp, store, {}, mesh_plan)
 
@@ -312,6 +313,7 @@ class RoofAutoLayoutTests(unittest.TestCase):
                 existing_obstacles=[{"kind": "building", "name": "ACBox", "origin_m": [16.0, 25.0, 5.0], "length_m": 3.0, "width_m": 2.5, "height_m": 1.5}],
             )
             self.assertEqual(off_res["house"]["meshes"][0]["name"], "OffsetFlat")
+            self.assertTrue(off_res["layout"]["tables"])
             self.assertTrue(all(10.0 <= t["origin_m"][0] <= 34.0 and 20.0 <= t["origin_m"][1] <= 36.0 for t in off_res["layout"]["tables"]))
 
     def test_astra_r2_rooftop_sizing_geometry_and_selector_regressions(self):
@@ -358,6 +360,7 @@ class RoofAutoLayoutTests(unittest.TestCase):
                 modules_per_string=6,
             )
             notch_cut = [(9.6, 6.0), (10.4, 6.0), (10.4, 12.0), (9.6, 12.0)]
+            self.assertTrue(notch_plan["layout"]["tables"])
             for tbl in notch_plan["layout"]["tables"]:
                 ox, oy, _ = tbl["origin_m"]
                 span = tbl["module_columns"] * 1.134 + (tbl["module_columns"] - 1) * 0.02
@@ -382,6 +385,7 @@ class RoofAutoLayoutTests(unittest.TestCase):
             )
             self.assertEqual(hole_plan["summary"]["parapet_wall_count"], 4)
             courtyard = [(8.0, 8.0), (16.0, 8.0), (16.0, 16.0), (8.0, 16.0)]
+            self.assertTrue(hole_plan["layout"]["tables"])
             for tbl in hole_plan["layout"]["tables"]:
                 ox, oy, _ = tbl["origin_m"]
                 span = tbl["module_columns"] * 1.134 + (tbl["module_columns"] - 1) * 0.02
@@ -408,6 +412,7 @@ class RoofAutoLayoutTests(unittest.TestCase):
             )
             fake_box = [(6.0, 6.0), (10.0, 6.0), (10.0, 10.0), (6.0, 10.0)]
             gable_box = [(14.0, 6.0), (18.0, 6.0), (18.0, 12.0), (14.0, 12.0)]
+            self.assertTrue(obs_plan["layout"]["tables"])
             for tbl in obs_plan["layout"]["tables"]:
                 ox, oy, _ = tbl["origin_m"]
                 span = tbl["module_columns"] * 1.134 + (tbl["module_columns"] - 1) * 0.02
@@ -439,19 +444,25 @@ class RoofAutoLayoutTests(unittest.TestCase):
             }
             cmp_one_inv = compare_design_options(cli, store, spec=sel_base, dry_run=True, confirm=False)
             self.assertEqual(cmp_one_inv["status"], "ready", cmp_one_inv.get("issues"))
+            self.assertCountEqual([c["architecture"] for c in cmp_one_inv["candidates"]], sel_base["architectures"])
             for c in cmp_one_inv["candidates"]:
                 self.assertEqual(c["inverter_count"], 1)
                 self.assertEqual(c["installed_ac_kw"], 50.0)
+            def assert_rejected(result, code):
+                self.assertEqual(result["status"], "blocked")
+                rejected = result["rejected_candidates"]
+                self.assertCountEqual([r["architecture"] for r in rejected], sel_base["architectures"])
+                self.assertTrue(all(r["code"] == code for r in rejected), rejected)
+
             cmp_syn = compare_design_options(cli, store, spec={**sel_base, "weather": {"mode": "synthetic_from_site", "sit_name": "RoofSite.SIT"}}, dry_run=True, confirm=False)
-            self.assertEqual(cmp_syn["status"], "blocked")
-            self.assertTrue(all(r["code"] == "UNSUPPORTED_OPTION" for r in cmp_syn["rejected_candidates"]))
+            assert_rejected(cmp_syn, "UNSUPPORTED_OPTION")
             cmp_tx = compare_design_options(cli, store, spec={**sel_base, "transformers": {"iron_loss_kw": 0.2}}, dry_run=True, confirm=False)
-            self.assertTrue(all(r["code"] == "UNSUPPORTED_OPTION" for r in cmp_tx["rejected_candidates"]))
+            assert_rejected(cmp_tx, "UNSUPPORTED_OPTION")
             cmp_ac = compare_design_options(cli, store, spec={**sel_base, "grid_ac_limit_kw": 20.0, "overflow_policy": "reject"}, dry_run=True, confirm=False)
-            self.assertTrue(all(r["code"] == "EXCEEDS_GRID_AC_LIMIT" for r in cmp_ac["rejected_candidates"]))
+            assert_rejected(cmp_ac, "EXCEEDS_GRID_AC_LIMIT")
             no_cap = {k: v for k, v in sel_base.items() if k != "grid_ac_limit_kw"}
             cmp_bgt = compare_design_options(cli, store, spec={**no_cap, "max_budget": 1000.0, "overflow_policy": "reject"}, dry_run=True, confirm=False)
-            self.assertTrue(all(r["code"] == "OVER_BUDGET" for r in cmp_bgt["rejected_candidates"]))
+            assert_rejected(cmp_bgt, "OVER_BUDGET")
 
             # Sol R3 P1 #1: explicit modules_per_string=12 against 200V abs-max OND rejects voltage violation
             with self.assertRaisesRegex(ValueError, "sizing|voltage|failed"):

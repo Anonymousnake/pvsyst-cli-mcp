@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import calendar
 import math
+import statistics
 import tempfile
 import unittest
 from pathlib import Path
@@ -62,14 +63,19 @@ class TestV034TmyWindSnow(unittest.TestCase):
         br = r_rs["bankable_resource"]
         self.assertTrue(br["available"])
         self.assertGreater(br["measured_iav_pct"], 2.0)
-        self.assertGreaterEqual(br["p50_ghi_kwh_m2"], br["p75_ghi_kwh_m2"])
-        self.assertGreaterEqual(br["p75_ghi_kwh_m2"], br["p90_ghi_kwh_m2"])
-        self.assertGreaterEqual(br["p90_ghi_kwh_m2"], br["p95_ghi_kwh_m2"])
-        self.assertGreaterEqual(br["p95_ghi_kwh_m2"], br["p99_ghi_kwh_m2"])
+        self.assertGreater(br["p50_ghi_kwh_m2"], br["p75_ghi_kwh_m2"])
+        self.assertGreater(br["p75_ghi_kwh_m2"], br["p90_ghi_kwh_m2"])
+        self.assertGreater(br["p90_ghi_kwh_m2"], br["p95_ghi_kwh_m2"])
+        self.assertGreater(br["p95_ghi_kwh_m2"], br["p99_ghi_kwh_m2"])
         ew = r_rs["extreme_wind_50y"]
         self.assertTrue(ew["available"])
-        self.assertGreaterEqual(ew["max_observed_wind_ms"], 24.0)
-        self.assertGreaterEqual(ew["gumbel_v50_ms"], ew["max_observed_wind_ms"])
+        # The November peaks are superseded by Feb 29 in 2016 and 2020.
+        maxima = [18.0, 18.8, 24.8, 20.4, 21.2, 22.0, 26.4, 23.6, 24.4, 25.2]
+        self.assertEqual(ew["max_observed_wind_ms"], max(maxima))
+        scale = statistics.stdev(maxima) * math.sqrt(6) / math.pi
+        q98 = -math.log(-math.log(1 - 1 / 50))
+        expected_v50 = statistics.mean(maxima) + scale * (q98 - 0.5772156649)
+        self.assertAlmostEqual(ew["gumbel_v50_ms"], expected_v50, delta=0.001)
         self.assertAlmostEqual(ew["dynamic_pressure_q50_pa"], 0.5 * 1.225 * ew["gumbel_v50_ms"] ** 2, delta=0.5)
 
         # Round-trip export to PVsyst standard hourly TMY CSV (generic TMY year 1990)

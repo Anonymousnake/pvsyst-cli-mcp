@@ -596,30 +596,51 @@ def _commit_sourced_component(
         issue("acknowledge_inherited_model", ack_message)
         result["status"] = "blocked"
         return compact_component_response(result, dry_run=False, verbose=verbose)
-    if before_commit is not None:
-        before_commit()
-    manifest.parent.mkdir(parents=True, exist_ok=True)
     import hashlib
     record = {k: v for k, v in result.items() if k not in ("diff", "stage", "component_created", "dry_run")}
     record["sha256"] = hashlib.sha256(data).hexdigest()
     encoded_record = json.dumps(record, ensure_ascii=False, indent=2, allow_nan=False)
-    result["stage"] = "creation"
-    created = False
-    try:
-        with manifest.open("x", encoding="utf-8") as stream:
-            created = True
-            stream.write(encoded_record)
-        store._new(component_type, new_name, data)
-    except BaseException:
-        if created:
-            manifest.unlink(missing_ok=True)
-        raise
+    with store.lock:
+        if _new_paths(store, component_type, new_name)[1] != manifest:
+            raise ValueError("Source record location changed")
+        if before_commit is not None:
+            before_commit()
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        result["stage"] = "creation"
+        created = False
+        try:
+            with manifest.open("x", encoding="utf-8") as stream:
+                created = True
+                stream.write(encoded_record)
+            store._new(component_type, new_name, data)
+        except BaseException:
+            if created:
+                manifest.unlink(missing_ok=True)
+            raise
     result.update(stage="created", component_created=True)
     if component_type in ("PAN", "OND", "BTR"):
         notes = list(result.get("notes") or ())
         notes.append("If PVsyst GUI is currently open, restart PVsyst GUI to detect newly created ComposPV/ components.")
         result["notes"] = notes
     return compact_component_response(result, dry_run=False, verbose=verbose)
+
+
+def _new_paths(store, component_type, new_name):
+    target = store._path(component_type, new_name)
+    manifest = workspace_file(store.workspace, "Results", new_name + ".sources.json", ".json")
+    for path in (target, manifest):
+        if path.exists() or (path.parent.exists() and any(m.name.casefold() == path.name.casefold() for m in path.parent.iterdir())):
+            raise FileExistsError("Choose new component and source-record names; already exists: " + path.name)
+    return target, manifest
+
+
+def _binding_fields(component_type, template_name=None):
+    fields = {k: (u, ("scalar", k)) for k, u in SCALAR_UNITS[component_type].items()}
+    if component_type == "PAN" and not template_name:
+        for key in _PAN_TEMPERATURE_FIELDS:
+            fields[key] = (SCALAR_UNITS["PAN"][key] + _PAN_PERCENT_PER_K, ("scalar", key))
+    fields.update({k: (u, ("commercial", k)) for k, u in DIMENSION_UNITS.items()})
+    return fields
 
 
 def build_sourced_component(store, *, component_type, new_name, manufacturer, model, sources, declarations,
@@ -645,11 +666,7 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
     if result["issues"]:
         return result
 
-    fields = {k: (u, ("scalar", k)) for k, u in SCALAR_UNITS[component_type].items()}
-    if component_type == "PAN" and not template_name:
-        for key in _PAN_TEMPERATURE_FIELDS:
-            fields[key] = (SCALAR_UNITS["PAN"][key] + _PAN_PERCENT_PER_K, ("scalar", key))
-    fields.update({k: (u, ("commercial", k)) for k, u in DIMENSION_UNITS.items()})
+    fields = _binding_fields(component_type, template_name)
     from pvsyst_auto.components.source_binding import bind_source_values
     binding = bind_source_values(manufacturer_model=f"{manufacturer} {model}", sources=sources,
                       declarations=declarations, field_specs=fields, strict_lexer=strict_lexer)
@@ -671,217 +688,210 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
                 )
         return result
 
-    with store.lock:
-        try:
-            target = store._path(component_type, new_name)
-            manifest = workspace_file(store.workspace, "Results", new_name + ".sources.json", ".json")
-            for path in (target, manifest):
-                if path.exists() or (path.parent.exists() and any(m.name.casefold() == path.name.casefold() for m in path.parent.iterdir())):
-                    raise FileExistsError("Choose new component and source-record names; already exists: " + path.name)
-            source_ids = sorted({item["sourceID"] for item in result["provenance"]})
+    try:
+        with store.lock:
+            target, manifest = _new_paths(store, component_type, new_name)
+            if template_name:
+                original_path = store._path(component_type, template_name, source_library)
+                original = store._read(original_path)
+        source_ids = sorted({item["sourceID"] for item in result["provenance"]})
 
-            pan_technol, technology_source_ids = None, []
-            if component_type == "PAN":
-                pan_technol, technology_source_ids = cited_pan_technology(result["provenance"], sources, model)
-            if not template_name:
-                source_note = ("Zero-template datasheet synthesis; cited " + ", ".join(source_ids))[:1000]
-                if component_type == "PAN" and pan_technol is None:
-                    issue("Technol", "Cite unambiguous manufacturer material evidence for the exact PAN model "
-                          "(monocrystalline silicon, polycrystalline silicon, or CIS/CIGS)")
-                    return result
-                candidate, synth_meta, conversions, requested, defaulted_fields = _build_zero_template_candidate(
-                    component_type, manufacturer=manufacturer, model=model, values=binding["values"],
-                    source_note=source_note, chemistry=chemistry,
-                    cell_technology=cell_technology, iam_preset=iam_preset,
-                    advanced_physics=advanced_physics, pan_technol=pan_technol,
-                )
-                if component_type == "PAN" and not technology_source_ids:
-                    defaulted_fields["Technol"] = {"value": pan_technol, "unit": None, "impact": "electrical",
-                        "reason": "No material supplied. Provisional silicon proxy requires explicit review and acknowledgement"}
-                bom = not candidate.isascii()
-                data, validation, electrical = _validate_candidate_bytes(store, component_type, candidate, bom=bom)
-                diff = "".join(difflib.unified_diff([], candidate.splitlines(keepends=True), fromfile="<zero-template>", tofile=new_name))
-                curves = battery_curve_inventory(candidate) if component_type == "BTR" else curve_inventory(component_type, candidate)
-                elec_defaults = [f"{k}={v['value']} {v['unit'] or ''}".rstrip() for k, v in defaulted_fields.items() if v["impact"] == "electrical"]
-                mech_defaults = [f"{k}={v['value']} {v['unit']}" for k, v in defaulted_fields.items() if v["impact"] == "mechanical"]
-                if elec_defaults:
-                    result["warnings"].append({
-                        "field": "defaulted_fields",
-                        "message": (
-                            f"Electrical parameters were not declared and auto-filled with defaults: {', '.join(elec_defaults)}. "
-                            "Proactively search the official manufacturer datasheet online and supply cited values before final engineering sign-off."
-                        ),
-                    })
-                if mech_defaults:
-                    result["warnings"].append({
-                        "field": "defaulted_fields",
-                        "message": f"Mechanical dimensions/weight were not declared and auto-filled with defaults: {', '.join(mech_defaults)}.",
-                    })
-                web_queries = (
-                    build_datasheet_web_queries(component_type, manufacturer, model, list(defaulted_fields.keys()))
-                    if defaulted_fields else []
-                )
-                result.update(
-                    status="needs_review", stage="preview", model_refitted=(component_type == "PAN"),
-                    synthesized=True, synthesized_metadata=synth_meta,
-                    **({"advanced_physics": advanced_physics} if advanced_physics else {}),
-                    defaulted_fields=defaulted_fields,
-                    **({"recommended_web_queries": web_queries} if web_queries else {}),
-                    artifacts={"component": str(target), "source_record": str(manifest)},
-                    template=None, requested_fields=requested, identity={"manufacturer": manufacturer, "model": model},
-                    unit_conversions=conversions, utf8_bom=bom, acknowledgement=acknowledge_inherited_model,
-                    inherited_fields={}, inherited_curves=curves,
-                    validation={k: validation[k] for k in ("structural_errors", "warnings", "known_value_errors")},
-                    diff=diff[:4000], diff_truncated=len(diff) > 4000, diff_lines=len(diff.splitlines()),
-                )
-                if component_type in ("PAN", "OND"):
-                    result["source_evidence"] = reconstruction_evidence(
-                        component_type, model, result, electrical, technology_source_ids)
-                return _commit_sourced_component(
-                    store, component_type, new_name, data, manifest, result,
-                    acknowledge_inherited_model=acknowledge_inherited_model,
-                    ack_message="Preview the synthesized model and set acknowledge_inherited_model=true before creation",
-                    dry_run=dry_run, issue=issue, verbose=verbose,
-                )
-
-            if advanced_physics:
-                raise ValueError("advanced_physics is only supported in zero-template synthesis (omit template_name)")
-            original_path = store._path(component_type, template_name, source_library)
-            original = store._read(original_path)
-            text = store._text(component_type, original)[1]
-            if text is None:
-                raise ValueError("This entry requires a complete UTF-8 text template, not legacy binary PAN")
-            store._require_valid(store._inspect(component_type, original), complete=True)
-            blocks = objects(text)
-            root, = [b for b in blocks if not b.path]
-            if component_type == "PAN" and (pan_technol is None or (technology_source_ids and root.one("Technol")[1] != pan_technol)):
-                raise ValueError("Template PAN technology conflicts with cited material for the exact target model")
-            if len({b.path for b in blocks}) != len(blocks):
-                raise ValueError("Repeated owning object path in template")
-            commercial = [b for b in blocks if b.path == COMMERCIAL_PATH]
-            if len(commercial) > 1:
-                raise ValueError("Ambiguous commercial object")
-            for key in ("Manufacturer", "Model", "DataSource"):
-                for block in (root, *commercial):
-                    if len(block.fields.get(key, [])) > 1:
-                        raise ValueError("Repeated owning identity field: " + key)
-                identities = [vals[0][1] for block in (root, *commercial) if (vals := block.fields.get(key))]
-                if key != "DataSource" and len(set(identities)) > 1:
-                    raise ValueError("Root and commercial identity disagree: " + key)
-
-            source_note = ("User-defined from " + template_name + "; cited " + ", ".join(source_ids)
-                           + "; inherited physics/curves, not refitted")[:1000]
-            identity = {"Manufacturer": manufacturer, "Model": model, "DataSource": source_note}
-            scalar, form, conversions = {}, {}, []
-            for key, entries in binding["values"].items():
-                entry, = entries
-                value = entry["value"]
-                if key in ("muVocSpec", "muPmpReq"):
-                    if value >= 0:
-                        raise ValueError(key + " must be negative")
-                elif value <= 0:
-                    raise ValueError(key + " must be positive")
-                if key in ("EfficMax", "EfficEuro") and value > 100:
-                    raise ValueError(key + " must be a percentage in (0,100]")
-                if key in DIMENSION_UNITS:
-                    if entry["unit"] == "mm":
-                        value /= 1000
-                        conversions.append({"field": key, "from": "mm", "to": "m", "factor": 0.001})
-                    form[key] = str(value)
-                else:
-                    scalar[key] = str(value)
-            candidate = store._replace_fields(component_type, text, scalar) if scalar else text
-            if commercial and root.one("Version")[1] in NATIVE_TEXT:
-                candidate = replace_commercial(component_type, candidate, {**form, **identity})
-                lines = candidate.splitlines(keepends=True)
-                edited_root, = [b for b in objects(candidate) if not b.path]
-                for key, value in identity.items():
-                    if key in edited_root.fields:
-                        lines[edited_root.one(key)[0]] = replace_value(lines[edited_root.one(key)[0]], value)
-                candidate = "".join(lines)
-            else:
-                if form:
-                    raise ValueError(f"Dimension edits require the verified {TEXT_LABEL} commercial form; use an eligible template")
-                candidate = store._replace_fields(component_type, candidate, identity)
-                lines = candidate.splitlines(keepends=True)
-                if "Comment" in root.fields:
-                    index, comment = root.one("Comment")
-                    if len(comment.split("\t")) >= 2:
-                        lines[index] = replace_value(lines[index], f"{manufacturer}\t{model}\tUser-defined template model")
-                candidate = "".join(lines)
-
-            bom = original.startswith(b"\xef\xbb\xbf") or not candidate.isascii()
-            data, validation, electrical = _validate_candidate_bytes(store, component_type, candidate, bom=bom)
-            declared = electrical["fields"]
-            if component_type == "PAN":
-                for key in ("ISC", "Voc", "Imp", "Vmp"):
-                    if declared[key]["status"] != "declared":
-                        raise ValueError("Candidate has invalid reference-point field: " + key)
-                if declared["Vmp"]["value"] >= declared["Voc"]["value"] or declared["Imp"]["value"] >= declared["ISC"]["value"]:
-                    raise ValueError("Require Vmp < Voc and Imp < Isc at the reference point")
-            else:
-                for key in ("PNomConv", "PMaxOUT", "VMppMin", "VMPPMax", "VAbsMax"):
-                    if declared[key]["status"] != "declared":
-                        raise ValueError("Candidate has invalid converter field: " + key)
-                if not declared["VMppMin"]["value"] < declared["VMPPMax"]["value"] <= declared["VAbsMax"]["value"]:
-                    raise ValueError("Require VMppMin < VMPPMax <= VAbsMax")
-                if declared["PMaxOUT"]["value"] < declared["PNomConv"]["value"]:
-                    raise ValueError("Require PMaxOUT >= PNomConv")
-                converter, = [b for b in objects(candidate) if b.path == "Converter"]
-                if "EfficEuro" in converter.fields and float(converter.one("EfficEuro")[1]) > float(converter.one("EfficMax")[1]):
-                    raise ValueError("Require EfficEuro <= EfficMax")
-
-            edited_fields = {"Manufacturer", "Model", "DataSource", *scalar, *form}
-            if component_type == "PAN":
-                edited_fields.update(alias for key in scalar for alias in PAN_ALIASES.get(key, (key,)))
-                edited_fields.update({"LargApp"} if "Width" in form else set())
-                edited_fields.update({"LongApp"} if "Height" in form else set())
-            candidate_blocks = {b.path: b for b in objects(candidate)}
-            curves = battery_curve_inventory(text) if component_type == "BTR" else curve_inventory(component_type, text)
-            result.update(
-                status="needs_review", stage="preview",
-                artifacts={"component": str(target), "source_record": str(manifest)},
-                template={"name": template_name, "library": source_library, "version": root.one("Version")[1]},
-                requested_fields={**scalar, **form}, identity={"manufacturer": manufacturer, "model": model},
-                unit_conversions=conversions, utf8_bom=bom, acknowledgement=acknowledge_inherited_model,
-                inherited_fields={
-                    b.path or "root": {k: [v[:256] for _, v in entries] for k, entries in b.fields.items()
-                                       if k not in edited_fields
-                                       and [v for _, v in entries] == [v for _, v in candidate_blocks[b.path].fields.get(k, [])]}
-                    for b in blocks
-                },
-                inherited_curves=curves,
-                validation={k: validation[k] for k in ("structural_errors", "warnings", "known_value_errors")},
+        pan_technol, technology_source_ids = None, []
+        if component_type == "PAN":
+            pan_technol, technology_source_ids = cited_pan_technology(result["provenance"], sources, model)
+        if not template_name:
+            source_note = ("Zero-template datasheet synthesis; cited " + ", ".join(source_ids))[:1000]
+            if component_type == "PAN" and pan_technol is None:
+                issue("Technol", "Cite unambiguous manufacturer material evidence for the exact PAN model "
+                      "(monocrystalline silicon, polycrystalline silicon, or CIS/CIGS)")
+                return result
+            candidate, synth_meta, conversions, requested, defaulted_fields = _build_zero_template_candidate(
+                component_type, manufacturer=manufacturer, model=model, values=binding["values"],
+                source_note=source_note, chemistry=chemistry,
+                cell_technology=cell_technology, iam_preset=iam_preset,
+                advanced_physics=advanced_physics, pan_technol=pan_technol,
             )
-            diff = "".join(difflib.unified_diff(text.splitlines(keepends=True), candidate.splitlines(keepends=True),
-                                                fromfile=template_name, tofile=new_name))
-            result.update(diff=diff[:4000], diff_truncated=len(diff) > 4000, diff_lines=len(diff.splitlines()))
-
-            def _ensure_unchanged():
-                if store._read(original_path) != original:
-                    raise ValueError("Template changed while preparing the component")
-
-            result["source_evidence"] = reconstruction_evidence(component_type, model, result, electrical, technology_source_ids)
+            if component_type == "PAN" and not technology_source_ids:
+                defaulted_fields["Technol"] = {"value": pan_technol, "unit": None, "impact": "electrical",
+                    "reason": "No material supplied. Provisional silicon proxy requires explicit review and acknowledgement"}
+            bom = not candidate.isascii()
+            data, validation, electrical = _validate_candidate_bytes(store, component_type, candidate, bom=bom)
+            diff = "".join(difflib.unified_diff([], candidate.splitlines(keepends=True), fromfile="<zero-template>", tofile=new_name))
+            curves = battery_curve_inventory(candidate) if component_type == "BTR" else curve_inventory(component_type, candidate)
+            elec_defaults = [f"{k}={v['value']} {v['unit'] or ''}".rstrip() for k, v in defaulted_fields.items() if v["impact"] == "electrical"]
+            mech_defaults = [f"{k}={v['value']} {v['unit']}" for k, v in defaulted_fields.items() if v["impact"] == "mechanical"]
+            if elec_defaults:
+                result["warnings"].append({
+                    "field": "defaulted_fields",
+                    "message": (
+                        f"Electrical parameters were not declared and auto-filled with defaults: {', '.join(elec_defaults)}. "
+                        "Proactively search the official manufacturer datasheet online and supply cited values before final engineering sign-off."
+                    ),
+                })
+            if mech_defaults:
+                result["warnings"].append({
+                    "field": "defaulted_fields",
+                    "message": f"Mechanical dimensions/weight were not declared and auto-filled with defaults: {', '.join(mech_defaults)}.",
+                })
+            web_queries = (
+                build_datasheet_web_queries(component_type, manufacturer, model, list(defaulted_fields.keys()))
+                if defaulted_fields else []
+            )
+            result.update(
+                status="needs_review", stage="preview", model_refitted=(component_type == "PAN"),
+                synthesized=True, synthesized_metadata=synth_meta,
+                **({"advanced_physics": advanced_physics} if advanced_physics else {}),
+                defaulted_fields=defaulted_fields,
+                **({"recommended_web_queries": web_queries} if web_queries else {}),
+                artifacts={"component": str(target), "source_record": str(manifest)},
+                template=None, requested_fields=requested, identity={"manufacturer": manufacturer, "model": model},
+                unit_conversions=conversions, utf8_bom=bom, acknowledgement=acknowledge_inherited_model,
+                inherited_fields={}, inherited_curves=curves,
+                validation={k: validation[k] for k in ("structural_errors", "warnings", "known_value_errors")},
+                diff=diff[:4000], diff_truncated=len(diff) > 4000, diff_lines=len(diff.splitlines()),
+            )
+            if component_type in ("PAN", "OND"):
+                result["source_evidence"] = reconstruction_evidence(
+                    component_type, model, result, electrical, technology_source_ids)
             return _commit_sourced_component(
                 store, component_type, new_name, data, manifest, result,
                 acknowledge_inherited_model=acknowledge_inherited_model,
-                ack_message="Preview the inherited model and explicitly acknowledge it before creation",
-                dry_run=dry_run, issue=issue, before_commit=_ensure_unchanged, verbose=verbose,
+                ack_message="Preview the synthesized model and set acknowledge_inherited_model=true before creation",
+                dry_run=dry_run, issue=issue, verbose=verbose,
             )
-        except CISSynthesisBlocked as exc:
-            issue("Technol", exc)
-            result["synthesis_diagnostics"] = exc.diagnostics
-            result["technology_source_ids"] = technology_source_ids
-        except (ValueError, OSError, TypeError) as exc:
-            issue("component", exc)
-            result["status"] = "failed" if result["stage"] == "creation" else "blocked"
-            if result["status"] == "failed":
-                result["warnings"].append({"field": "recovery", "message":
-                    "Creation failed; no source record from this attempt is retained and no existing file "
-                    "was overwritten. Inspect the reported paths before retrying."})
+
+        if advanced_physics:
+            raise ValueError("advanced_physics is only supported in zero-template synthesis (omit template_name)")
+        text = store._text(component_type, original)[1]
+        if text is None:
+            raise ValueError("This entry requires a complete UTF-8 text template, not legacy binary PAN")
+        store._require_valid(store._inspect(component_type, original), complete=True)
+        blocks = objects(text)
+        root, = [b for b in blocks if not b.path]
+        if component_type == "PAN" and (pan_technol is None or (technology_source_ids and root.one("Technol")[1] != pan_technol)):
+            raise ValueError("Template PAN technology conflicts with cited material for the exact target model")
+        if len({b.path for b in blocks}) != len(blocks):
+            raise ValueError("Repeated owning object path in template")
+        commercial = [b for b in blocks if b.path == COMMERCIAL_PATH]
+        if len(commercial) > 1:
+            raise ValueError("Ambiguous commercial object")
+        for key in ("Manufacturer", "Model", "DataSource"):
+            for block in (root, *commercial):
+                if len(block.fields.get(key, [])) > 1:
+                    raise ValueError("Repeated owning identity field: " + key)
+            identities = [vals[0][1] for block in (root, *commercial) if (vals := block.fields.get(key))]
+            if key != "DataSource" and len(set(identities)) > 1:
+                raise ValueError("Root and commercial identity disagree: " + key)
+
+        source_note = ("User-defined from " + template_name + "; cited " + ", ".join(source_ids)
+                       + "; inherited physics/curves, not refitted")[:1000]
+        identity = {"Manufacturer": manufacturer, "Model": model, "DataSource": source_note}
+        scalar, form, conversions = {}, {}, []
+        for key, entries in binding["values"].items():
+            entry, = entries
+            value = entry["value"]
+            if key in ("muVocSpec", "muPmpReq"):
+                if value >= 0:
+                    raise ValueError(key + " must be negative")
+            elif value <= 0:
+                raise ValueError(key + " must be positive")
+            if key in ("EfficMax", "EfficEuro") and value > 100:
+                raise ValueError(key + " must be a percentage in (0,100]")
+            if key in DIMENSION_UNITS:
+                if entry["unit"] == "mm":
+                    value /= 1000
+                    conversions.append({"field": key, "from": "mm", "to": "m", "factor": 0.001})
+                form[key] = str(value)
+            else:
+                scalar[key] = str(value)
+        candidate = store._replace_fields(component_type, text, scalar) if scalar else text
+        if commercial and root.one("Version")[1] in NATIVE_TEXT:
+            candidate = replace_commercial(component_type, candidate, {**form, **identity})
+            lines = candidate.splitlines(keepends=True)
+            edited_root, = [b for b in objects(candidate) if not b.path]
+            for key, value in identity.items():
+                if key in edited_root.fields:
+                    lines[edited_root.one(key)[0]] = replace_value(lines[edited_root.one(key)[0]], value)
+            candidate = "".join(lines)
+        else:
+            if form:
+                raise ValueError(f"Dimension edits require the verified {TEXT_LABEL} commercial form; use an eligible template")
+            candidate = store._replace_fields(component_type, candidate, identity)
+            lines = candidate.splitlines(keepends=True)
+            if "Comment" in root.fields:
+                index, comment = root.one("Comment")
+                if len(comment.split("\t")) >= 2:
+                    lines[index] = replace_value(lines[index], f"{manufacturer}\t{model}\tUser-defined template model")
+            candidate = "".join(lines)
+
+        bom = original.startswith(b"\xef\xbb\xbf") or not candidate.isascii()
+        data, validation, electrical = _validate_candidate_bytes(store, component_type, candidate, bom=bom)
+        declared = electrical["fields"]
+        if component_type == "PAN":
+            for key in ("ISC", "Voc", "Imp", "Vmp"):
+                if declared[key]["status"] != "declared":
+                    raise ValueError("Candidate has invalid reference-point field: " + key)
+            if declared["Vmp"]["value"] >= declared["Voc"]["value"] or declared["Imp"]["value"] >= declared["ISC"]["value"]:
+                raise ValueError("Require Vmp < Voc and Imp < Isc at the reference point")
+        else:
+            for key in ("PNomConv", "PMaxOUT", "VMppMin", "VMPPMax", "VAbsMax"):
+                if declared[key]["status"] != "declared":
+                    raise ValueError("Candidate has invalid converter field: " + key)
+            if not declared["VMppMin"]["value"] < declared["VMPPMax"]["value"] <= declared["VAbsMax"]["value"]:
+                raise ValueError("Require VMppMin < VMPPMax <= VAbsMax")
+            if declared["PMaxOUT"]["value"] < declared["PNomConv"]["value"]:
+                raise ValueError("Require PMaxOUT >= PNomConv")
+            converter, = [b for b in objects(candidate) if b.path == "Converter"]
+            if "EfficEuro" in converter.fields and float(converter.one("EfficEuro")[1]) > float(converter.one("EfficMax")[1]):
+                raise ValueError("Require EfficEuro <= EfficMax")
+
+        edited_fields = {"Manufacturer", "Model", "DataSource", *scalar, *form}
+        if component_type == "PAN":
+            edited_fields.update(alias for key in scalar for alias in PAN_ALIASES.get(key, (key,)))
+            edited_fields.update({"LargApp"} if "Width" in form else set())
+            edited_fields.update({"LongApp"} if "Height" in form else set())
+        candidate_blocks = {b.path: b for b in objects(candidate)}
+        curves = battery_curve_inventory(text) if component_type == "BTR" else curve_inventory(component_type, text)
+        result.update(
+            status="needs_review", stage="preview",
+            artifacts={"component": str(target), "source_record": str(manifest)},
+            template={"name": template_name, "library": source_library, "version": root.one("Version")[1]},
+            requested_fields={**scalar, **form}, identity={"manufacturer": manufacturer, "model": model},
+            unit_conversions=conversions, utf8_bom=bom, acknowledgement=acknowledge_inherited_model,
+            inherited_fields={
+                b.path or "root": {k: [v[:256] for _, v in entries] for k, entries in b.fields.items()
+                                   if k not in edited_fields
+                                   and [v for _, v in entries] == [v for _, v in candidate_blocks[b.path].fields.get(k, [])]}
+                for b in blocks
+            },
+            inherited_curves=curves,
+            validation={k: validation[k] for k in ("structural_errors", "warnings", "known_value_errors")},
+        )
+        diff = "".join(difflib.unified_diff(text.splitlines(keepends=True), candidate.splitlines(keepends=True),
+                                            fromfile=template_name, tofile=new_name))
+        result.update(diff=diff[:4000], diff_truncated=len(diff) > 4000, diff_lines=len(diff.splitlines()))
+
+        def _ensure_unchanged():
+            if store._read(original_path) != original:
+                raise ValueError("Template changed while preparing the component")
+
+        result["source_evidence"] = reconstruction_evidence(component_type, model, result, electrical, technology_source_ids)
+        return _commit_sourced_component(
+            store, component_type, new_name, data, manifest, result,
+            acknowledge_inherited_model=acknowledge_inherited_model,
+            ack_message="Preview the inherited model and explicitly acknowledge it before creation",
+            dry_run=dry_run, issue=issue, before_commit=_ensure_unchanged, verbose=verbose,
+        )
+    except CISSynthesisBlocked as exc:
+        issue("Technol", exc)
+        result["synthesis_diagnostics"] = exc.diagnostics
+        result["technology_source_ids"] = technology_source_ids
+    except (ValueError, OSError, TypeError) as exc:
+        issue("component", exc)
+        result["status"] = "failed" if result["stage"] == "creation" else "blocked"
+        if result["status"] == "failed":
+            result["warnings"].append({"field": "recovery", "message":
+                "Creation failed; no source record from this attempt is retained and no existing file "
+                "was overwritten. Inspect the reported paths before retrying."})
     from pvsyst_auto._response_compact import compact_component_response
-    return compact_component_response(
-        result,
-        dry_run=dry_run if type(dry_run) is bool else True,
-        verbose=verbose if type(verbose) is bool else False,
-    )
+    return compact_component_response(result, dry_run=dry_run, verbose=verbose)

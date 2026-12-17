@@ -27,8 +27,11 @@ import sys
 import tempfile
 import uuid
 import warnings
+import threading
 import time
 from contextvars import ContextVar
+from types import MappingProxyType
+from typing import NamedTuple
 from pvsyst_auto.native._budget import record_launch
 from contextlib import contextmanager
 from ctypes import wintypes
@@ -79,6 +82,7 @@ _DACL_SECURITY_INFORMATION = 0x00000004
 _u = _k = _adv = None
 _CreateDesktopW = _CloseDesktop = _CreateProcessW = _CreateFileW = _CloseHandle = None
 _TerminateProcess = _WaitForSingleObject = _GetExitCodeProcess = _ResumeThread = None
+_QueryInformationJobObject = None
 _CreateJobObjectW = _SetInformationJobObject = _AssignProcessToJobObject = None
 _TerminateJobObject = _InitializeProcThreadAttributeList = _UpdateProcThreadAttribute = None
 _DeleteProcThreadAttributeList = _GetProcessWindowStation = _GetUserObjectInformationW = None
@@ -201,6 +205,10 @@ if os.name == "nt":
     _TerminateJobObject = _k.TerminateJobObject
     _TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
     _TerminateJobObject.restype = wintypes.BOOL
+    _QueryInformationJobObject = _k.QueryInformationJobObject
+    _QueryInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                           wintypes.DWORD, ctypes.POINTER(wintypes.DWORD))
+    _QueryInformationJobObject.restype = wintypes.BOOL
     _InitializeProcThreadAttributeList = _k.InitializeProcThreadAttributeList
     _InitializeProcThreadAttributeList.argtypes = (ctypes.c_void_p, wintypes.DWORD,
                                                    wintypes.DWORD, ctypes.POINTER(ctypes.c_size_t))
@@ -329,6 +337,28 @@ def _deny_window_creation(hdesk) -> None:
         _LocalFree(psd)
 
 
+class _JobAccounting(ctypes.Structure):
+    _fields_ = [("times", _LARGE_INTEGER * 4), ("page_faults", wintypes.DWORD),
+                ("total", wintypes.DWORD), ("active", wintypes.DWORD), ("terminated", wintypes.DWORD)]
+
+
+def _stop_job(handle, code):
+    """Confirm the whole assigned tree is gone, not merely the root process."""
+    if not _TerminateJobObject(handle, code):
+        return False
+    info = _JobAccounting()
+    deadline = time.monotonic() + 2
+    while True:
+        # JobObjectBasicAccountingInformation = 1
+        if not _QueryInformationJobObject(handle, 1, ctypes.byref(info), ctypes.sizeof(info), None):
+            return _WaitForSingleObject(handle, 2000) == _WAIT_OBJECT_0
+        if not info.active:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
+
+
 def run(argv: list[str], cwd, timeout, *,
         allow_window_creation: bool = True) -> subprocess.CompletedProcess[str]:
     """Launch ``argv`` on a private non-input desktop and reap its owned tree.
@@ -366,6 +396,7 @@ def run(argv: list[str], cwd, timeout, *,
     out_path = os.path.join(tmpdir, "stdout")
     err_path = os.path.join(tmpdir, "stderr")
     hdesk = hjob = hproc = hthread = None
+    assigned = tree_stopped = False
     hout = herr = hnin = None
     attr = None
     try:
@@ -422,6 +453,9 @@ def run(argv: list[str], cwd, timeout, *,
         pi = _PROCESS_INFORMATION()
         command_line = ctypes.create_unicode_buffer(subprocess.list2cmdline(argv))
         flags = _EXTENDED_STARTUPINFO_PRESENT | _CREATE_SUSPENDED
+        attempt = _queue.get()
+        if attempt:
+            attempt.check_cancel("workspace settings")
         created = _CreateProcessW(
             argv[0], command_line, None, None, True, flags, None, work_dir,
             ctypes.cast(ctypes.byref(siex), ctypes.POINTER(_STARTUPINFOW)), ctypes.byref(pi))
@@ -435,6 +469,9 @@ def run(argv: list[str], cwd, timeout, *,
 
         if not _AssignProcessToJobObject(hjob, hproc):
             raise _fail("AssignProcessToJobObject")
+        assigned = True
+        if attempt:
+            attempt.check_cancel("workspace settings")
         if _ResumeThread(hthread) == 0xFFFFFFFF:
             raise _fail("ResumeThread")
 
@@ -446,9 +483,9 @@ def run(argv: list[str], cwd, timeout, *,
         code = wintypes.DWORD(0)
         _GetExitCodeProcess(hproc, ctypes.byref(code))
         # Reap only our owned subtree; never touch processes by image name.
-        _TerminateJobObject(hjob, 1 if timed_out else 0)
-        if _WaitForSingleObject(hproc, 2000) != _WAIT_OBJECT_0:
-            _TerminateProcess(hproc, 1)
+        tree_stopped = _stop_job(hjob, 1 if timed_out else 0)
+        if not tree_stopped or _WaitForSingleObject(hproc, 2000) != _WAIT_OBJECT_0:
+            raise NativeProcessNotStopped("Could not confirm that the PVsystCLI process tree stopped")
         stdout = _read_stream(out_path)
         stderr = _read_stream(err_path)
         if timed_out:
@@ -468,7 +505,8 @@ def run(argv: list[str], cwd, timeout, *,
             stopped = _WaitForSingleObject(hproc, 2000) == _WAIT_OBJECT_0
             _CloseHandle(hproc)
         if hjob:
-            _TerminateJobObject(hjob, 0)
+            if assigned and not tree_stopped:
+                stopped = _stop_job(hjob, 1) and stopped
             _CloseHandle(hjob)  # last handle close -> KILL_ON_JOB_CLOSE reaps stragglers
         if attr:
             _DeleteProcThreadAttributeList(attr)
@@ -485,36 +523,89 @@ _LOCK_TIMEOUT_MS = 3_600_000
 _queue = ContextVar("native_launch_queue", default=None)
 
 
+class _QueuePolicy(NamedTuple):
+    timeout_s: float
+    cancel_event: object
+    poll_interval_s: float = 0.2
+
+
 class LaunchQueue:
-    """Per-client wait policy and observable state for the shared Windows profile."""
+    """Shared policy; attempts own all mutable wait and cancellation state."""
+
     def __init__(self, timeout=None, cancel_event=None):
         if timeout is None:
             timeout = float(os.getenv("PVSYST_CLI_QUEUE_TIMEOUT", _LOCK_TIMEOUT_MS / 1000))
         if isinstance(timeout, bool) or not math.isfinite(timeout) or not 0 <= timeout <= 86400:
             raise ValueError("queue_timeout must be finite seconds in 0..86400")
-        self.timeout = timeout
-        self.cancel_event = cancel_event
-        self.status = "idle"
-        self.wait_seconds = 0.0
-        self.workspace_wait = 0.0
-        self.protection = "unchecked"
+        self.policy = _QueuePolicy(timeout, cancel_event)
+        self._local = threading.local()
+        self._latest = self.new_attempt().snapshot()
+
+    def new_attempt(self):
+        return _LaunchAttempt(self)
+
+    def publish(self, attempt):
+        self._local.last = self._latest = attempt.snapshot()
+
+    def snapshot(self):
+        current = _queue.get()
+        if current is not None and current.owner is self:
+            return current.snapshot()
+        return getattr(self._local, "last", self._latest)
+
+    @property
+    def timeout(self):
+        return self.policy.timeout_s
+
+    @property
+    def status(self):
+        return self.snapshot()["status"]
+
+    @property
+    def wait_seconds(self):
+        return self.snapshot()["wait_seconds"]
+
+    @property
+    def protection(self):
+        return self.snapshot()["protection"]
 
     @contextmanager
-    def activate(self):
-        token = _queue.set(self)
-        self.wait_seconds = self.workspace_wait
-        self.status = "checking"
+    def activate(self, attempt=None):
+        attempt = attempt or self.new_attempt()
+        token = _queue.set(attempt)
+        attempt.status = "checking"
         try:
-            yield
+            attempt.check_cancel("workspace")
+            yield attempt
         except BaseException:
-            if self.status not in ("queue_timeout", "cancelled"):
-                self.status = "failed"
+            if attempt.status not in ("queue_timeout", "cancelled"):
+                attempt.status = "failed"
             raise
         else:
-            self.status = "finished"
+            attempt.status = "finished"
         finally:
-            self.workspace_wait = 0.0
             _queue.reset(token)
+            self.publish(attempt)
+
+
+class _LaunchAttempt:
+    def __init__(self, owner):
+        self.owner = owner
+        self.attempt_id = uuid.uuid4().hex
+        self.status = "idle"
+        self.wait_seconds = 0.0
+        self.protection = "unchecked"
+
+    def snapshot(self):
+        return MappingProxyType(dict(attempt_id=self.attempt_id, timestamp_ns=time.time_ns(),
+                                     status=self.status, wait_seconds=self.wait_seconds,
+                                     protection=self.protection, timeout_s=self.owner.timeout))
+
+    def check_cancel(self, name):
+        cancel = self.owner.policy.cancel_event
+        if cancel is not None and cancel.is_set():
+            self.status = "cancelled"
+            raise WorkspaceSettingsError(f"Cancelled while waiting for the PVsystCLI {name} lock")
 
     def acquire(self, wait, handle):
         def attempt(seconds):
@@ -523,28 +614,27 @@ class LaunchQueue:
                 raise WorkspaceSettingsError("Could not acquire the PVsystCLI workspace settings lock")
             return result != 0x102
 
-        self.wait_for(attempt, "workspace settings", self.workspace_wait)
+        self.wait_for(attempt, "workspace settings")
 
-    def wait_for(self, attempt, name: str, elapsed: float = 0.0) -> float:
-        """Share the first launch's wait budget across workspace and profile contention."""
+    def wait_for(self, attempt, name: str):
+        """Share one wait budget. Caller rechecks cancellation inside its release guard."""
         started = time.monotonic()
+        elapsed = self.wait_seconds
+        policy = self.owner.policy
         self.status = "waiting"
         while True:
-            spent = elapsed + (time.monotonic() - started)
-            if self.cancel_event is not None and self.cancel_event.is_set():
-                self.wait_seconds = spent
-                self.status = "cancelled"
-                raise WorkspaceSettingsError(f"Cancelled while waiting for the PVsystCLI {name} lock")
-            acquired = attempt(max(0.0, min(0.2, self.timeout - spent)))
-            spent = elapsed + (time.monotonic() - started)
-            self.wait_seconds = spent
+            self.check_cancel(name)
+            remaining = policy.timeout_s - self.wait_seconds
+            acquired = attempt(max(0.0, min(policy.poll_interval_s, remaining)))
+            self.wait_seconds = elapsed + (time.monotonic() - started)
             if acquired:
                 self.status = "acquired"
-                return spent
-            if spent >= self.timeout:
+                return
+            self.check_cancel(name)
+            if self.wait_seconds >= policy.timeout_s:
                 self.status = "queue_timeout"
                 raise WorkspaceSettingsError(
-                    f"Timed out waiting for the PVsystCLI {name} lock after {self.timeout:g}s. No process started.")
+                    f"Timed out waiting for the PVsystCLI {name} lock after {policy.timeout_s:g}s. No process started.")
 
 _SECTIONS = {"system": "System", "recentworkspaces": "RecentWorkspaces", "working": "Working", "last used": "Last used"}
 _FIELDS = {
@@ -616,9 +706,10 @@ def _profile_lock(path: Path):
     if not handle:
         raise WorkspaceSettingsError("Could not open the PVsystCLI workspace settings lock")
     try:
-        policy = _queue.get() or LaunchQueue()
+        policy = _queue.get() or LaunchQueue().new_attempt()
         policy.acquire(wait, handle)
         try:
+            policy.check_cancel("workspace settings")
             yield
         finally:
             release(handle)

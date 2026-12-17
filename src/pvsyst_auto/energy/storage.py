@@ -711,6 +711,8 @@ def peak_shaving_state(lines):
 
 
 def _resolve_hourly_rates(tariff: dict, *, month: int, day_type: str) -> list[dict[str, Any]]:
+    if day_type not in ("weekday", "weekend"):
+        raise ValueError("Resolve one concrete day type at a time")
     is_weekend = day_type == "weekend"
     resolved: list[dict[str, Any]] = []
     for hour in range(24):
@@ -763,6 +765,22 @@ def plan_tou_storage_schedule(
         raise ValueError("charging_strategy must be 'spec_charg_power' or 'pv_prod_fraction'")
 
     tar = _validate_tariff({"mode": "tou", "import_tariff": default_import_rate, "feed_in_tariff": default_export_rate, "tou_schedule": tou_schedule})
+    if day_type == "all":
+        plans = {
+            day: plan_tou_storage_schedule(
+                tou_schedule=tou_schedule, charge_power_kw=ch_kw, discharge_power_kw=dis_kw,
+                usable_energy_kwh=usable_kwh, cycles_per_day=cycles_per_day, round_trip_efficiency=rte,
+                min_spread=min_sp, month=month, day_type=day, charging_strategy=charging_strategy,
+                default_import_rate=default_import_rate, default_export_rate=default_export_rate,
+            ) for day in ("weekday", "weekend")
+        }
+        weekday = plans["weekday"]
+        if weekday["hourly_rates"] == plans["weekend"]["hourly_rates"]:
+            return {**weekday, "day_type": "all"}
+        return {
+            "status": "split", "month": month, "day_type": "all", "schedules_by_day_type": plans,
+            "warnings": ["Weekday and weekend rates differ. Apply the corresponding day's storage_updates."],
+        }
     hourly = _resolve_hourly_rates(tar, month=month, day_type=day_type)
     rates, segments = [h["import_rate"] for h in hourly], _segment_day(hourly)
     min_rate, max_rate, warnings, raw_cycles = min(rates), max(rates), [], []

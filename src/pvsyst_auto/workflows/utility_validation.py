@@ -9,19 +9,22 @@ from pvsyst_auto.engineering.sizing import plan_capacity
 from pvsyst_auto.project.bifacial import normalize_bifacial_spec
 from pvsyst_auto.project.synthesize import synthesize_project_and_variant
 from pvsyst_auto.project.template import _mppt_inputs
-from pvsyst_auto.scene.partition import is_partition_shading_requested, normalize_electrical_shading
+from pvsyst_auto.scene.partition import normalize_electrical_shading
 from pvsyst_auto.validation import is_finite_number as _is_number, is_strict_int as _is_int
 
 UTILITY_SCOPES = ("ground_sheds", "ground_tracker", "ground_dome")
+TRACKER_ONLY_KEYS = frozenset((
+    "axis_azimuth_deg", "min_phi_deg", "max_phi_deg",
+    "backtracking", "irrad_optimiz", "central_gap_m", "pitch_slope_deg",
+    "wind_stow", "wind_stow_speed_ms", "wind_stow_position_deg",
+))
 GROUND_LAYOUT_KEYS = frozenset((
     "model_mode", "pitch_m", "collector_width_m", "shed_count",
     "module_rows", "module_columns", "module_orientation",
     "spacing_x_m", "spacing_y_m",
     "inactive_band_width_1_m", "inactive_band_width_2_m",
     "electrical_effect", "shading_factor", "cell_width_m",
-    "axis_azimuth_deg", "min_phi_deg", "max_phi_deg",
-    "backtracking", "irrad_optimiz", "central_gap_m", "pitch_slope_deg",
-    "wind_stow", "wind_stow_speed_ms", "wind_stow_position_deg",
+    *TRACKER_ONLY_KEYS,
     "site_polygon", "exclusion_zones", "setback_m", "ground_clearance_m", "max_table_columns",
     "obstacles", "base_slope_deg", "terrain", "sub_orientations",
     "top_spacing_m", "dome_wiring",
@@ -36,11 +39,6 @@ SUB_ORIENTATION_KEYS = frozenset((
     "inactive_band_width_1_m", "inactive_band_width_2_m",
     "electrical_effect", "shading_factor", "cell_width_m", "base_slope_deg",
 ))
-TRACKER_ONLY_KEYS = frozenset((
-    "axis_azimuth_deg", "min_phi_deg", "max_phi_deg",
-    "backtracking", "irrad_optimiz", "central_gap_m", "pitch_slope_deg",
-    "wind_stow", "wind_stow_speed_ms", "wind_stow_position_deg",
-))
 DOME_ONLY_KEYS = frozenset(("top_spacing_m", "dome_wiring"))
 BIFACIAL_EXTRA_VARS = (
     "viGlobGnd", "viDiffGnd", "viGlobBak",
@@ -49,30 +47,14 @@ BIFACIAL_EXTRA_VARS = (
 
 
 def resolve_utility_field_type(scope: str, ground_layout: dict | None) -> tuple[str, bool]:
-    """Map (scope, ground_layout.model_mode) to native (field_type, include_3d_scene)."""
-    layout = ground_layout or {}
-    if scope == "ground_dome":
-        return ("Dome", True)
-    has_3d = (
-        layout.get("model_mode", "unlimited") == "3d"
-        or layout.get("site_polygon") is not None
-        or bool(layout.get("exclusion_zones"))
-        or bool(layout.get("obstacles"))
-        or layout.get("terrain") is not None
-        or layout.get("pvc_name") is not None
-        or layout.get("dxf_name") is not None
-        or layout.get("gis_name") is not None
-        or is_partition_shading_requested(layout.get("electrical_shading"))
-    )
-    if scope == "ground_sheds":
-        return ("RegularSheds", True) if has_3d else ("Sheds", False)
-    if scope == "ground_tracker":
-        return ("TrackHorizNSAxis", True) if has_3d else ("UnlimTracking", False)
-    raise ValueError(f"Not a utility scope: {scope!r}")
+    from pvsyst_auto.modeling._ground_geometry import resolve_utility_field_type as resolve
+    return resolve(scope, ground_layout)
 
 
 def validate_utility_spec(spec: dict, scope: str, issues: list[dict]) -> None:
     """Validate ground_sheds / ground_tracker specific spec constraints."""
+    from pvsyst_auto.modeling._ground_geometry import flat_layout, tracker_geometry
+
     def bad(field: str, message) -> None:
         issues.append({"field": field, "message": str(message)})
 
@@ -85,7 +67,11 @@ def validate_utility_spec(spec: dict, scope: str, issues: list[dict]) -> None:
         bad("ground_layout", "Provide ground_layout as an object")
         layout = {}
     else:
-        layout = dict(raw_layout or {})
+        try:
+            layout = flat_layout(raw_layout)
+        except ValueError as exc:
+            bad("ground_layout.tracker", exc)
+            return
 
     for key in sorted(set(layout) - GROUND_LAYOUT_KEYS):
         bad(f"ground_layout.{key}", "Unknown ground_layout parameter")
@@ -277,8 +263,8 @@ def validate_utility_spec(spec: dict, scope: str, issues: list[dict]) -> None:
         if val is not None and type(val) is not bool:
             bad(f"ground_layout.{key}", f"{key} must be a strict boolean")
 
-    min_phi = layout.get("min_phi_deg", -60.0)
-    max_phi = layout.get("max_phi_deg", 60.0)
+    tracker = tracker_geometry(layout, spec.get("azimuth"))
+    min_phi, max_phi = tracker["min_phi_deg"], tracker["max_phi_deg"]
     if not _is_number(min_phi) or not -90 <= min_phi <= 0:
         bad("ground_layout.min_phi_deg", "min_phi_deg must lie in -90..0 degrees")
     if not _is_number(max_phi) or not 0 <= max_phi <= 90:

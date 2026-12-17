@@ -118,7 +118,9 @@ def optimize_predesign_pareto(
     flat_tar_f = _check_num(flat_tariff_per_kwh, "flat_tariff_per_kwh")
 
     if ghi is None:
-        ghi, dhi, tamb = generate_clear_sky_meteo(lat_f, n_hours=8760)
+        ghi, dhi, tamb = generate_clear_sky_meteo(
+            lat_f, n_hours=8760, longitude_deg=lon_opt, timezone_offset_h=tz_opt,
+        )
     n_h = len(ghi)
     if n_h == 0 or dhi is None or tamb is None or len(dhi) != n_h or len(tamb) != n_h:
         raise ValueError("ghi, dhi, tamb must have matching non-zero length")

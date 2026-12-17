@@ -114,7 +114,8 @@ fn eval_feeder_section(
         let load_ratio = i_h / iz_derated;
         let t_ss = if burial_mode == 1 {
             let t_soil = 0.65 * ta + 0.35 * tamb_mean;
-            t_soil + dt_max * load_ratio * load_ratio * soil_factor
+            // iz_derated already includes 1/sqrt(soil_factor).
+            t_soil + dt_max * load_ratio * load_ratio
         } else {
             ta + 0.015 * g + dt_max * load_ratio * load_ratio
         };
@@ -833,4 +834,16 @@ pub fn plan_site_roads_and_fence_rs(
             (total_road_m, main_road_m, branch_road_m, max_grade_pct, earthwork_m3, fence_len, all_ok),
         )
     }))
+}
+
+#[test]
+fn buried_thermal_rise_scales_linearly_with_soil_resistivity() {
+    let f = (50.0, 20.0, 0.0, 800.0, false, false, 1, 1.0, 0.0, 2.0, 1, 4.0);
+    let rise = |rho| {
+        eval_feeder_section(
+            f, 16.0, 100.0, 1.0, &[1.0], &[25.0], &[0.0], 25.0, 0.8, rho, 1.0, 1.0,
+        ).3 - 25.0
+    };
+    assert!(rise(1.0) > 0.0);
+    assert!((rise(2.0) - 2.0 * rise(1.0)).abs() < 1e-10);
 }

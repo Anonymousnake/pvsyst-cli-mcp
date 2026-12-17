@@ -17,6 +17,47 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CLI = Path(r"C:\Program Files\PVsyst8.1.7\PVsystCLI.exe")
+EXPECTED_CASES = (
+    "simulate_design.fixed", "simulate_design.ground_tracker", "simulate_design.ground_dome",
+    "run_house_task", "run_engineering_task.repower", "compare_design_options",
+    "run_house_task.auto_layout", "compare_design_options.roof",
+    "optimize_bess_sizing.two_cycle", "zero_template_btr_240s.grid_storage",
+)
+GROUND_ARCHITECTURES = ("ground_sheds", "ground_tracker", "ground_dome")
+ROOF_ARCHITECTURES = ("roof_flat_tilted", "roof_flat_dome")
+
+
+def _valid_csv(path: Path | str | None) -> bool:
+    """Consume the entire native export, including any malformed trailing row."""
+    from pvsyst_auto.native.csv_reader import iter_result_csv, result_units
+
+    if not path:
+        return False
+    try:
+        units = result_units(path, strict=True)
+        if units.get("E_Grid") not in ("W", "Wh", "kW", "kWh", "MW", "MWh"):
+            return False
+        # Storage can consume all exports, so allow positive PV array production too.
+        column = "EArray" if "EArray" in units else "E_Grid"
+        produced = False
+        for headers, row in iter_result_csv(path, strict=True):
+            value = float(row[headers.index(column)])
+            if not math.isfinite(value) or not math.isfinite(float(row[headers.index("E_Grid")])):
+                return False
+            produced |= value > 0
+        return produced
+    except (OSError, ValueError, TypeError, IndexError):
+        return False
+
+
+def _valid_pdf(path: Path | str | None) -> bool:
+    if not path:
+        return False
+    try:
+        with Path(path).open("rb") as stream:
+            return stream.read(5) == b"%PDF-"
+    except OSError:
+        return False
 
 
 def _seed_workspace(tmp_root: Path, dataro: Path) -> Path:
@@ -118,6 +159,33 @@ def _seed_demo_house(ws: Path, dataro: Path) -> None:
         (ws / "Projects" / dst_name).write_bytes(txt.encode("utf-8-sig"))
 
 
+def _comparison_ok(res: dict, ws: Path, *, roof: bool, dry_run: bool) -> bool:
+    expected = ROOF_ARCHITECTURES if roof else GROUND_ARCHITECTURES
+    rows = res.get("candidates" if dry_run else "comparison_table") or []
+    if len(rows) != len(expected) or {r.get("architecture") for r in rows} != set(expected):
+        return False
+    if dry_run:
+        return True
+    # The public table includes project names, not paths. Each freshly seeded
+    # project has one annual simulation or one first-attempt house run.
+    projects = {Path(r.get("project") or "").stem.casefold() for r in rows}
+    if not all(projects) or len(projects) != len(expected):
+        return False
+    for row in rows:
+        if row.get("sim_status") != "completed" or not (row.get("year1_energy_kwh") or 0) > 0:
+            return False
+        suffix = "_house_run01" if roof else "_annual_1990"
+        stem = Path(row["project"]).stem + suffix
+        if not _valid_csv(ws / "Results" / f"{stem}.csv"):
+            return False
+        if not roof and not _valid_pdf(ws / "Results" / f"{stem}.pdf"):
+            return False
+    if roof:
+        report = (res.get("report") or {}).get("excel_report_path")
+        return bool(report and Path(report).is_file() and Path(report).stat().st_size)
+    return True
+
+
 def run_smoke(*, cli_path: Path, dataro_path: Path, dry_run_only: bool = False) -> dict[str, Any]:
     if not os.getenv("PVSYST_TEST_INSTALLED") and str(REPO_ROOT / "src") not in sys.path:
         sys.path.insert(0, str(REPO_ROOT / "src"))
@@ -141,7 +209,7 @@ def run_smoke(*, cli_path: Path, dataro_path: Path, dry_run_only: bool = False) 
         raise RuntimeError("Release verification requires the matching installed Python and Rust distributions")
     started = time.monotonic()
     cases: list[dict[str, Any]] = []
-    ok_statuses = ("ready", "ready_for_weather") if dry_run_only else ("completed", "needs_review")
+    ok_statuses = ("ready", "ready_for_weather") if dry_run_only else ("completed",)
     fatal_warning_re = re.compile(r"\b(aborted|crashed|unclosed|corrupt)\b", re.I)
 
     with tempfile.TemporaryDirectory(prefix="pvsyst-live-smoke-") as td:
@@ -164,10 +232,13 @@ def run_smoke(*, cli_path: Path, dataro_path: Path, dry_run_only: bool = False) 
                 rows = stage.get("verified_comparisons") or []
                 decision = res.get("recommendation") or {}
                 # Native PV charging cannot verify the grid-charged two-cycle strategy.
-                verified = (len(rows) == 1 and (ws / "Results" / rows[0]["csv_name"]).is_file()
-                            and rows[0]["pvsyst_exact"]["year1_energy_kwh"] > 0
-                            and rows[0]["annual_schedule_equivalence_verified"] is False
-                            and "different_dispatch" in rows[0]["exclusion_reasons"])
+                verified = (
+                    not dry_run_only and len(rows) == 1 and stage.get("executed_count") == 1
+                    and _valid_csv(ws / "Results" / (rows[0].get("csv_name") or ""))
+                    and (rows[0].get("pvsyst_exact") or {}).get("year1_energy_kwh", 0) > 0
+                    and rows[0].get("annual_schedule_equivalence_verified") is False
+                    and "different_dispatch" in rows[0].get("exclusion_reasons", [])
+                )
                 passed = acct_ok and not has_fatal_warn and (
                     status in ("completed", "ready") if dry_run_only else
                     verified and stage.get("status") == status == "needs_review"
@@ -180,36 +251,34 @@ def run_smoke(*, cli_path: Path, dataro_path: Path, dry_run_only: bool = False) 
                     }
                 )
                 return
-            if dry_run_only:
-                verified = True
-            elif name.startswith("compare_design_options"):
-                rows = res.get("comparison_table") or []
-                verified = len(rows) >= 2 and all(r.get("sim_status") in ("completed", "needs_review") for r in rows)
-                if name == "compare_design_options.roof":
-                    xl_path = (res.get("report") or {}).get("excel_report_path")
-                    verified = verified and bool(xl_path and Path(xl_path).is_file())
-            elif name.startswith("simulate_design."):
-                sim_preview = ((res.get("preview") or {}).get("simulation") or {})
-                sim_csv = ((res.get("artifacts") or {}).get("simulate") or {}).get("csv")
-                verified = (
-                    res.get("native_consumption_verified") is True
-                    or sim_preview.get("native_consumption_verified") is True
-                    or (isinstance(sim_csv, str) and Path(sim_csv).is_file())
-                )
+            if name in ("compare_design_options", "compare_design_options.roof"):
+                evidence_ok = _comparison_ok(res, ws, roof=name.endswith(".roof"), dry_run=dry_run_only)
+            elif dry_run_only:
+                evidence_ok = True
             else:
-                verified = res.get("native_consumption_verified") is True
+                artifacts = res.get("artifacts") or {}
+                if name.startswith("simulate_design."):
+                    simulation = artifacts.get("simulate") or {}
+                    # Some fixed-plane results omit the flag; the files are mandatory either way.
+                    evidence_ok = (res.get("native_consumption_verified") is not False
+                                   and _valid_csv(simulation.get("csv")) and _valid_pdf(simulation.get("pdf")))
+                elif name == "zero_template_btr_240s.grid_storage":
+                    evidence_ok = res.get("native_consumption_verified") is True
+                else:
+                    evidence_ok = (res.get("native_consumption_verified") is True and _valid_csv(artifacts.get("csv"))
+                                   and (name != "run_engineering_task.repower" or _valid_pdf(artifacts.get("pdf"))))
             if name == "run_engineering_task.repower" and not dry_run_only:
                 metrics = res.get("metrics") or {}
-                verified = verified and (metrics.get("ac_cable_loss_kwh", 0) > 0
-                                         and metrics.get("mv_transformer_loss_kwh", 0) > 0
-                                         and metrics.get("inverter_minus_grid_kwh", 0) > 0)
-            passed = (status in ok_statuses) and verified and not has_fatal_warn
+                evidence_ok = evidence_ok and all(metrics.get(key, 0) > 0 for key in (
+                    "ac_cable_loss_kwh", "mv_transformer_loss_kwh", "inverter_minus_grid_kwh",
+                ))
+            passed = status in ok_statuses and evidence_ok and not has_fatal_warn
             cases.append(
                 {
                     "name": name,
                     "status": status,
                     "passed": passed,
-                    "native_verified": verified,
+                    "native_verified": not dry_run_only and evidence_ok,
                     "issue_count": len(issues),
                     "warning_count": len(warnings),
                     "issues": issues[:3],
@@ -408,7 +477,7 @@ def run_smoke(*, cli_path: Path, dataro_path: Path, dry_run_only: bool = False) 
                 "module": {"file_name": "Smoke_440W.PAN"},
                 "inverter": {"file_name": "Smoke_50kW.OND"},
                 "weather": weather,
-                "architectures": ["ground_sheds", "ground_tracker", "ground_dome"],
+                "architectures": list(GROUND_ARCHITECTURES),
                 "include_density_variants": False,
                 "grid_ac_limit_kw": 1000.0,
                 "financial": {"discount_rate_pct": 6.5, "project_life_years": 25},
@@ -469,7 +538,7 @@ def run_smoke(*, cli_path: Path, dataro_path: Path, dry_run_only: bool = False) 
                 "module": {"file_name": "Smoke_440W.PAN"},
                 "inverter": {"file_name": "Smoke_50kW.OND"},
                 "weather": weather,
-                "architectures": ["roof_flat_tilted", "roof_flat_dome"],
+                "architectures": list(ROOF_ARCHITECTURES),
                 "include_density_variants": False,
                 "financial": {"discount_rate_pct": 6.0, "project_life_years": 25},
                 "tariff": {"mode": "feed_in", "feed_in_tariff": 0.45},
@@ -582,7 +651,7 @@ def run_smoke(*, cli_path: Path, dataro_path: Path, dry_run_only: bool = False) 
             pdf_out = ws / "Results" / "smoke_btr240s.pdf"
             try:
                 sim_btr = cli.run_simulation(btr_source, "VC9", report_pdf=str(pdf_out), log_level=3)
-                ok_sim = pdf_out.is_file() and not sim_btr.get("error")
+                ok_sim = _valid_pdf(pdf_out) and not sim_btr.get("error")
                 raw_diag = sim_btr.get("diagnostics")
                 diag_list = [raw_diag[:400]] if isinstance(raw_diag, str) and raw_diag.strip() else [str(d) for d in (raw_diag or ())[:3]]
             except Exception as exc:
@@ -597,6 +666,7 @@ def run_smoke(*, cli_path: Path, dataro_path: Path, dry_run_only: bool = False) 
         _record("zero_template_btr_240s.grid_storage", btr_sys)
 
     failed = [c for c in cases if not c["passed"]]
+    inventory_ok = sorted(c["name"] for c in cases) == sorted(EXPECTED_CASES)
     return {
         "cli": str(cli_path),
         "cli_sha256": hashlib.sha256(cli_path.read_bytes()).hexdigest(),
@@ -607,7 +677,9 @@ def run_smoke(*, cli_path: Path, dataro_path: Path, dry_run_only: bool = False) 
         "dataro": str(dataro_path),
         "dry_run_only": dry_run_only,
         "elapsed_s": round(time.monotonic() - started, 2),
-        "passed": not failed,
+        "passed": inventory_ok and not failed,
+        "inventory_ok": inventory_ok,
+        "expected_cases": list(EXPECTED_CASES),
         "total": len(cases),
         "passed_count": len(cases) - len(failed),
         "cases": cases,
@@ -640,6 +712,8 @@ def main(argv: list[str] | None = None) -> int:
         f"[live_smoke] dry_run_only={report['dry_run_only']} "
         f"passed={report['passed_count']}/{report['total']} elapsed={report['elapsed_s']}s"
     )
+    if not report["inventory_ok"]:
+        print("ERROR: smoke case inventory mismatch; expected exactly:", report["expected_cases"])
     for item in report["cases"]:
         print(f"  - {item['name']}: status={item['status']} passed={item['passed']} issues={item['issue_count']}")
         if not item["passed"] and item["issues"]:

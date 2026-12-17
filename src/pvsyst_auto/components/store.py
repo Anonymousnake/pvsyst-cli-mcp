@@ -75,6 +75,42 @@ def inspect_curves(kind: str, text: str) -> dict:
     return battery_curve_inventory(text) if kind == "BTR" else curve_inventory(kind, text)
 
 
+def _refit_pan(edited: str) -> tuple[str, dict]:
+    """Only write complete, non-heuristic crystalline silicon fits."""
+    from pvsyst_auto.components.single_diode import derive_single_diode_parameters
+
+    def provisional(reason, diode=None):
+        return edited, {"refitted": False, "provisional": True, "reason": reason,
+                        "patched_fields": {}, "single_diode": diode}
+
+    pf = pan_validation_fields(edited)
+    isc_entries = pf.get("ISC") or pf.get("Isc")
+    missing_stc = [k for k, v in (("Voc", pf.get("Voc")), ("ISC", isc_entries), ("Vmp", pf.get("Vmp")), ("Imp", pf.get("Imp"))) if not v]
+    if missing_stc:
+        raise ValueError(f"PAN single-diode refit requires STC fields: {', '.join(missing_stc)}")
+    cells = pf.get("NCelS", [])
+    if len(cells) != 1 or not (count := float(cells[0])).is_integer() or count <= 0:
+        return provisional("Missing or invalid NCelS; no cell count was assumed")
+    if pf.get("Technol") not in (["mtSiMono"], ["mtSiPoly"]):
+        return provisional("Refitting requires a crystalline silicon PAN")
+    diode = derive_single_diode_parameters(
+        voc=float(pf["Voc"][0]), isc=float(isc_entries[0]), vmp=float(pf["Vmp"][0]), imp=float(pf["Imp"][0]),
+        n_cells_s=int(count),
+    )
+    if diode["fallback"] or diode["gamma_window_fallback"]:
+        return provisional("Single-diode solver used a heuristic fallback", diode)
+    root = next((b for b in objects(edited) if not b.path), None)
+    diode_fmt = {"RShunt": f"{diode['RShunt']:.2f}", "Rp_0": f"{diode['Rp_0']:.1f}", "Rp_Exp": f"{diode['Rp_Exp']:.2f}",
+                 "RSerie": f"{diode['RSerie']:.4f}", "Gamma": f"{diode['Gamma']:.4f}", "muGamma": f"{diode['muGamma']:.4f}"}
+    if root is None or any(len(root.fields.get(k, [])) != 1 for k in diode_fmt):
+        return provisional("Missing or ambiguous root fit terms", diode)
+    lines = edited.splitlines(keepends=True)
+    for key, value in diode_fmt.items():
+        index = root.fields[key][0][0]
+        lines[index] = replace_value(lines[index], value)
+    return "".join(lines), {"refitted": True, "patched_fields": diode_fmt, "single_diode": diode}
+
+
 class ComponentStore:
     def __init__(self, workspace: str | os.PathLike, builtin: str | os.PathLike | None = None,
                  lock: threading.RLock | None = None):
@@ -713,29 +749,7 @@ class ComponentStore:
             edited = self._replace_fields(kind, text, updates) if updates else text
             refit_meta: dict | None = None
             if refit_single_diode and kind == "PAN" and updates and (set(updates) & {"Voc", "ISC", "Isc", "Vmp", "Imp"}):
-                from pvsyst_auto.components.single_diode import derive_single_diode_parameters
-
-                pf = pan_validation_fields(edited)
-                isc_entries = pf.get("ISC") or pf.get("Isc")
-                missing_stc = [k for k, v in (("Voc", pf.get("Voc")), ("ISC", isc_entries), ("Vmp", pf.get("Vmp")), ("Imp", pf.get("Imp"))) if not v]
-                if missing_stc:
-                    raise ValueError(f"PAN single-diode refit requires STC fields: {', '.join(missing_stc)}")
-                diode = derive_single_diode_parameters(
-                    voc=float(pf["Voc"][0]), isc=float(isc_entries[0]), vmp=float(pf["Vmp"][0]), imp=float(pf["Imp"][0]),
-                    n_cells_s=int(round(float(pf["NCelS"][0]))) if pf.get("NCelS") else 72,
-                )
-                lines_refit = edited.splitlines(keepends=True)
-                if root_blocks := [b for b in objects(edited) if not b.path]:
-                    root_blk = root_blocks[0]
-                    diode_fmt = {"RShunt": f"{diode['RShunt']:.2f}", "Rp_0": f"{diode['Rp_0']:.1f}", "Rp_Exp": f"{diode['Rp_Exp']:.2f}",
-                                 "RSerie": f"{diode['RSerie']:.4f}", "Gamma": f"{diode['Gamma']:.4f}", "muGamma": f"{diode['muGamma']:.4f}"}
-                    patched_fields: dict[str, str] = {}
-                    for d_key, d_val in diode_fmt.items():
-                        if len(entries := root_blk.fields.get(d_key, [])) == 1:
-                            lines_refit[entries[0][0]] = replace_value(lines_refit[entries[0][0]], d_val)
-                            patched_fields[d_key] = d_val
-                    edited = "".join(lines_refit)
-                    refit_meta = {"refitted": True, "patched_fields": patched_fields, "single_diode": diode}
+                edited, refit_meta = _refit_pan(edited)
             if commercial_updates is not None or remarks is not None:
                 edited = replace_commercial(kind, edited, commercial_updates or {}, remarks)
             if curve_updates is not None:

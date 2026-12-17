@@ -1,10 +1,10 @@
 """Unified ground design resolver for tracker, dome, strict, and explicit-subarray specs."""
 from __future__ import annotations
 
-import math
 from pathlib import Path
 from typing import Any
 
+from pvsyst_auto.modeling._ground_geometry import flat_layout, resolved_geometry, tracker_geometry
 from pvsyst_auto.modeling.contracts import (
     BackendPlan,
     COMPILER_VERSION,
@@ -15,14 +15,7 @@ from pvsyst_auto.modeling.contracts import (
 )
 from pvsyst_auto.modeling.diagnostics import PHYSICAL_INFEASIBLE, ModelingDiagnostic
 from pvsyst_auto.modeling.electrical import build_orientation_reconciliation, build_physical_inverters
-from pvsyst_auto.modeling.regular import _pan_dim, _req_val
-
-
-def _pos_float(val: Any) -> float | None:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        return None
-    f = float(val)
-    return f if (math.isfinite(f) and f > 0.0) else None
+from pvsyst_auto.modeling.regular import _req_val, ground_module_dimensions
 
 
 def extract_layout_pitch_gcr(
@@ -31,40 +24,27 @@ def extract_layout_pitch_gcr(
     width_m: float,
     height_m: float,
 ) -> tuple[float | None, float | None]:
-    """Compute effective row pitch (m) and ground coverage ratio (GCR) for a ground layout."""
-    scope = str(spec.get("scope") or "ground_sheds")
-    layout = spec.get("ground_layout") if isinstance(spec.get("ground_layout"), dict) else {}
-    pitch_m = _pos_float(layout.get("pitch_m"))
-    if pitch_m is None:
+    """Return the pitch and coverage used by native synthesis, including defaults."""
+    scope = spec.get("scope") or "ground_sheds"
+    layout = spec.get("ground_layout") or {}
+    try:
+        geom = resolved_geometry(scope, layout, width_m, height_m)
+    except (TypeError, ValueError, ZeroDivisionError):
         return None, None
-    orient = str(layout.get("module_orientation") or "portrait").strip().lower()
-    chord_unit = height_m if orient != "landscape" else width_m
-    default_rows = 1 if scope == "ground_tracker" else 2
-    raw_rows = layout.get("module_rows")
-    rows = int(raw_rows) if (type(raw_rows) is int and raw_rows >= 1) else default_rows
-    table_width = rows * chord_unit * (2.0 if scope == "ground_dome" else 1.0)
-    gcr = round(table_width / pitch_m, 4) if pitch_m > 0 else None
-    return round(pitch_m, 4), gcr
+    return geom["pitch_m"], geom["gcr"]
 
 
 def _canonical_ground_limits(spec: dict[str, Any], *, pitch_m: float | None, gcr: float | None) -> dict[str, Any]:
     """Capture geometry and option settings that affect the compiled PVsyst variant."""
-    layout = spec.get("ground_layout") if isinstance(spec.get("ground_layout"), dict) else {}
-    keep_layout = {
-        k: layout[k]
-        for k in (
-            "model_mode", "pitch_m", "shed_count", "module_rows", "module_columns",
-            "module_orientation", "axis_azimuth_deg", "min_phi_deg", "max_phi_deg",
-            "backtracking", "dome_wiring", "sub_orientations", "spacing_x_m", "spacing_y_m", "ground_clearance_m",
-        )
-        if layout.get(k) is not None
-    }
+    layout = flat_layout(spec.get("ground_layout"))
+    if spec.get("scope") == "ground_tracker":
+        layout.update(tracker_geometry(layout, spec.get("azimuth")))
     return {
         "tilt": spec.get("tilt"),
         "azimuth": spec.get("azimuth"),
         "pitch_m": pitch_m,
         "gcr": gcr,
-        "ground_layout": keep_layout,
+        "ground_layout": layout,
         "monthly_albedo": spec.get("monthly_albedo"),
         "bifacial": spec.get("bifacial"),
         "transformers": spec.get("transformers"),
@@ -94,7 +74,7 @@ def resolve_generic_ground_design(
     if scope not in ("ground_sheds", "ground_tracker", "ground_dome"):
         return None, None, [], None
 
-    layout = spec.get("ground_layout") if isinstance(spec.get("ground_layout"), dict) else {}
+    layout = flat_layout(spec.get("ground_layout"))
     pan_name = Path(pan_info["name"]).name
     ond_name = Path(ond_info["name"]).name
     pan_path, _, pan_text = _resolve_loose_component(store.components, "PAN", pan_name)
@@ -106,8 +86,7 @@ def resolve_generic_ground_design(
     pnom_ac_kw = _req_val(ond_elec, "PNomConv", "OND")
     nb_mppt_f = (ond_elec.get("fields") or {}).get("NbMPPT") or {}
     mppt_per_inv = max(1, int(nb_mppt_f["value"]) if nb_mppt_f.get("status") == "declared" else 1)
-    w_m = _pan_dim(pan_fields, "Width", "LargApp", default=1.134)
-    h_m = _pan_dim(pan_fields, "Height", "LongApp", default=2.278)
+    w_m, h_m = ground_module_dimensions(pan_fields)
     mod_area = w_m * h_m
 
     diags: list[ModelingDiagnostic] = []
@@ -214,11 +193,11 @@ def resolve_generic_ground_design(
             )
         )
         return None, None, diags, raw_sugg
-    pitch_m, gcr = extract_layout_pitch_gcr(spec, width_m=w_m, height_m=h_m)
+    geometry = resolved_geometry(scope, layout, w_m, h_m, spec.get("azimuth"))
 
     if scope == "ground_tracker":
         tilt_deg = 0.0
-        azim_deg = float(layout.get("axis_azimuth_deg") or 0.0)
+        azim_deg = float(geometry["axis_azimuth_deg"])
         field_type = "Tracker"
     elif scope == "ground_dome":
         tilt_deg = float(spec.get("tilt") if spec.get("tilt") is not None else 10.0)
@@ -312,7 +291,7 @@ def resolve_generic_ground_design(
         target_dc_kw=target,
         locked_dimensions=locked_dims,
         explicit_subarrays=tuple(dict(s) for s in explicit_subarrays) if explicit_subarrays is not None else None,
-        limits=_canonical_ground_limits(spec, pitch_m=pitch_m, gcr=gcr),
+        limits=_canonical_ground_limits(spec, pitch_m=geometry["pitch_m"], gcr=geometry["gcr"]),
     )
     file_hashes = {
         k: v
@@ -322,14 +301,9 @@ def resolve_generic_ground_design(
     if spec.get('_source_binding'):
         file_hashes['design_sources'] = spec['_source_binding']
     resolved_layout = {
-        **locked_dims,
-        **({"pitch_m": pitch_m} if pitch_m is not None else {}),
-        **({"gcr": gcr} if gcr is not None else {}),
-        **({"model_mode": layout["model_mode"]} if layout.get("model_mode") is not None else {}),
-        **({"axis_azimuth_deg": layout["axis_azimuth_deg"]} if layout.get("axis_azimuth_deg") is not None else {}),
-        **({"min_phi_deg": layout["min_phi_deg"]} if layout.get("min_phi_deg") is not None else {}),
-        **({"max_phi_deg": layout["max_phi_deg"]} if layout.get("max_phi_deg") is not None else {}),
-        **({"backtracking": layout["backtracking"]} if layout.get("backtracking") is not None else {}),
+        **locked_dims, **geometry,
+        **{k: layout[k] for k in ("model_mode", "module_orientation", "spacing_x_m", "setback_m",
+                                  "exclusion_zones", "ground_clearance_m", "base_slope_deg") if k in layout},
     }
     if sub_orients and multi_3d:
         resolved_layout['module_dimensions_m'] = [w_m, h_m]

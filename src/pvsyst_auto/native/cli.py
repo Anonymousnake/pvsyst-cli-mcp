@@ -142,25 +142,43 @@ class _QueuedWorkspace:
         self.mutex = _workspace_lock(workspace)
         self.queue = queue
         self.depth = 0
+        self.pending = None
 
     def __getattr__(self, name):
         return getattr(self.mutex, name)
 
     def __enter__(self):
-        # Reentrant calls, including cleanup, must never wait or reset an outer wait.
-        if not self.mutex.acquire(blocking=False):
-            try:
-                self.queue.workspace_wait = self.queue.wait_for(
-                    lambda seconds: self.mutex.acquire(timeout=seconds), "workspace")
-            except _winlaunch.WorkspaceSettingsError as exc:
-                raise PVsystError(str(exc), diagnostics=self.queue.status) from None
-        self.depth += 1
+        acquired = self.mutex.acquire(blocking=False)
+        if acquired and self.depth:
+            # Cleanup and reentrant calls must not reset the outer wait.
+            self.depth += 1
+            return self
+        attempt = self.queue.new_attempt()
+        try:
+            if not acquired:
+                attempt.wait_for(lambda seconds: self.mutex.acquire(timeout=seconds), "workspace")
+                acquired = True
+            attempt.check_cancel("workspace")
+        except BaseException as exc:
+            if acquired:
+                self.mutex.release()
+            if isinstance(exc, _winlaunch.WorkspaceSettingsError):
+                self.queue.publish(attempt)
+                raise PVsystError(str(exc), diagnostics=attempt.status) from None
+            raise
+        self.pending = attempt
+        self.depth = 1
         return self
+
+    def launch_attempt(self):
+        # Only the first launch under this mutex consumes the workspace wait.
+        attempt, self.pending = self.pending, None
+        return attempt or self.queue.new_attempt()
 
     def __exit__(self, *exc):
         self.depth -= 1
         if self.depth == 0:
-            self.queue.workspace_wait = 0.0
+            self.pending = None
         self.mutex.release()
 
 
@@ -210,21 +228,24 @@ class PVsystCLI:
             raise ValueError("PVsystCLI arguments cannot contain double quotes or control characters")
         check_budget(args)
         with self._lock:
-            if os.name == "nt":
-                allow = ((not _is_plain_csv_run(args)) if allow_window_creation is None else allow_window_creation)
-                try:
-                    with self.queue.activate(), _winlaunch.preserve_workspace_settings(self.cli, restore=True):
-                        return _winlaunch.run(argv, self.cli.parent, self.timeout, allow_window_creation=allow)
-                except _winlaunch.WorkspaceSettingsError as exc:
-                    raise PVsystError(str(exc), diagnostics=self.queue.status) from None
+            attempt = self._lock.launch_attempt()
             try:
-                result = subprocess.run(argv, cwd=self.cli.parent, capture_output=True, text=True,
-                                        errors="replace", timeout=self.timeout, check=False)
-            except subprocess.TimeoutExpired:
-                record_launch(args)
-                raise
-            record_launch(args)
-            return result
+                with self.queue.activate(attempt):
+                    if os.name == "nt":
+                        allow = not _is_plain_csv_run(args) if allow_window_creation is None else allow_window_creation
+                        with _winlaunch.preserve_workspace_settings(self.cli, restore=True):
+                            attempt.check_cancel("workspace settings")
+                            return _winlaunch.run(argv, self.cli.parent, self.timeout, allow_window_creation=allow)
+                    try:
+                        result = subprocess.run(argv, cwd=self.cli.parent, capture_output=True, text=True,
+                                                errors="replace", timeout=self.timeout, check=False)
+                    except subprocess.TimeoutExpired:
+                        record_launch(args)
+                        raise
+                    record_launch(args)
+                    return result
+            except _winlaunch.WorkspaceSettingsError as exc:
+                raise PVsystError(str(exc), diagnostics=attempt.status) from None
 
     @staticmethod
     def _output(result: subprocess.CompletedProcess[str]) -> str:

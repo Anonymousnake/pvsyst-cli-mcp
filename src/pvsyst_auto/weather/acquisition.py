@@ -561,6 +561,17 @@ def _new_provider_result(*, stage, dry_run, year, provider, method, location=Non
         "issues": [], "warnings": list(warnings or ()), "review_required": list(review_required or ()),
     }
 
+def _pvgis_timestamp(label: str, tmy_year: int) -> datetime:
+    """Validate the source date before mapping its month/day to the synthetic year."""
+    try:
+        if not isinstance(label, str) or not re.fullmatch(r"[0-9]{8}:[0-9]{4}", label):
+            raise ValueError("expected YYYYMMDD:HHMM")
+        return datetime.strptime(label, "%Y%m%d:%H%M").replace(year=tmy_year)
+    except ValueError as exc:
+        raise WeatherAcquisitionError(f"Invalid PVGIS time(UTC) label {label!r}") from exc
+
+
+
 def _download_pvgis_tmy(workspace_path: Path, *, csv_name: str, year: int | None, site: dict,
                         notes: list[str], dry_run: bool, strict_dhi: bool = False) -> dict:
     tmy_year = 2021 if year is None else year
@@ -601,14 +612,13 @@ def _download_pvgis_tmy(workspace_path: Path, *, csv_name: str, year: int | None
         if not isinstance(hourly, list) or len(hourly) != 8760:
             raise WeatherAcquisitionError(f"PVGIS TMY returned {len(hourly) if isinstance(hourly, list) else 'invalid'} rows; expected 8760")
         base_start, by_utc_idx, dhi_stats = datetime(tmy_year, 1, 1, 0, 0), {}, _DhiClampStats()
+        minute_offsets: set[int] = set()
         for row_idx, item in enumerate(hourly):
             if not isinstance(item, dict):
                 raise WeatherAcquisitionError(f"PVGIS TMY row {row_idx} is not an object")
-            raw_time = str(item.get("time(UTC)") or "")
-            try:
-                utc_dt = datetime(tmy_year, int(raw_time[4:6]), int(raw_time[6:8]), int(raw_time[9:11]), 0)
-            except (ValueError, IndexError) as exc:
-                raise WeatherAcquisitionError(f"Invalid PVGIS time(UTC) label {raw_time!r}") from exc
+            raw_time = item.get("time(UTC)")
+            utc_dt = _pvgis_timestamp(raw_time, tmy_year)
+            minute_offsets.add(utc_dt.minute)
             utc_index = int((utc_dt - base_start).total_seconds() // 3600) % 8760
             ghi, dhi = _finite_number(item.get("G(h)"), f"PVGIS row {row_idx} G(h)"), _finite_number(item.get("Gd(h)"), f"PVGIS row {row_idx} Gd(h)")
             tamb = _finite_number(item.get("T2m"), f"PVGIS row {row_idx} T2m")
@@ -623,6 +633,12 @@ def _download_pvgis_tmy(workspace_path: Path, *, csv_name: str, year: int | None
             by_utc_idx[utc_index] = (ghi, dhi, tamb)
         if len(by_utc_idx) != 8760:
             raise WeatherAcquisitionError(f"PVGIS TMY mapped {len(by_utc_idx)} unique UTC hours; expected 8760")
+        result["provider_echo"]["utc_minute_offsets"] = sorted(minute_offsets)
+        if minute_offsets != {0}:
+            result["warnings"].append(
+                f"PVGIS UTC minute offsets {sorted(minute_offsets)} mapped to their containing hours "
+                "for interval-start CSV labels; original timestamps are preserved in the raw payload."
+            )
         dhi_stats.append_warnings(result["warnings"])
         if clock.is_half_hour:
             from pvsyst_auto.weather._hourly_clock import rebin_half_hour_cyclic

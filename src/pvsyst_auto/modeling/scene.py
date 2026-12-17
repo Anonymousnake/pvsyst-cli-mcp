@@ -7,6 +7,7 @@ import json
 import math
 from typing import Any
 
+from pvsyst_auto.modeling._ground_geometry import tracker_geometry
 from pvsyst_auto.scene.author import _rotate_z
 
 _MIN_AREA = 1e-8
@@ -423,6 +424,9 @@ def build_scene_from_ground(
         oid = int(orient.get("orientation_id", idx))
         tilt = float(orient.get("tilt_deg", 0.0))
         field_azim = float(orient.get("azimuth_deg", 0.0))
+        if is_tracker:
+            tracker = tracker_geometry(tracker_spec, field_azim)
+            field_azim = float(tracker["axis_azimuth_deg"])
         compass_azim = (180.0 + field_azim) % 360.0
         n_mods = max(1, int(orient.get("modules_assigned", orient.get("module_total", 1))))
         tname = orient.get('name', f'GroundOrient{oid}')
@@ -447,9 +451,9 @@ def build_scene_from_ground(
                 module_length_m=float(module_length_m),
                 row_spacing_m=dy,
                 column_spacing_m=dx,
-                tracker_axis_azimuth_deg=float(tracker_spec.get("axis_azimuth_deg", 0.0)) if is_tracker else None,
-                tracker_phi_min_deg=float(tracker_spec.get("phi_min_deg", -60.0)) if is_tracker else None,
-                tracker_phi_max_deg=float(tracker_spec.get("phi_max_deg", 60.0)) if is_tracker else None,
+                tracker_axis_azimuth_deg=field_azim if is_tracker else None,
+                tracker_phi_min_deg=float(tracker["min_phi_deg"]) if is_tracker else None,
+                tracker_phi_max_deg=float(tracker["max_phi_deg"]) if is_tracker else None,
             )
         )
     tbl_t = tuple(tables)
@@ -472,6 +476,7 @@ def build_scene_from_ground(
 
 def scene_summary(scene: UnifiedScene) -> dict[str, Any]:
     """Return a compact, user-friendly scene summary for tool responses."""
+    tracker = next((t for t in scene.tables if t.mount_kind == "tracker_hsat"), None)
     return {
         "scene_id": scene.scene_id,
         "source_kind": scene.source_kind,
@@ -480,6 +485,11 @@ def scene_summary(scene: UnifiedScene) -> dict[str, Any]:
         "obstacle_count": len(scene.obstacles),
         "total_modules": scene.total_modules,
         "mount_kinds": sorted({t.mount_kind for t in scene.tables}),
+        **({"tracker": {
+            "axis_azimuth_deg": tracker.tracker_axis_azimuth_deg,
+            "min_phi_deg": tracker.tracker_phi_min_deg,
+            "max_phi_deg": tracker.tracker_phi_max_deg,
+        }} if tracker is not None else {}),
         "mesh_preserved": scene.mesh_preserved,
         **({"validation_errors": list(scene.validation_errors)} if scene.validation_errors else {}),
     }

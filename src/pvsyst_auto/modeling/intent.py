@@ -195,14 +195,14 @@ def validate_intent_assumptions(
             base = (low + high) / 2.0
         elif _is_num(base_raw):
             base = float(base_raw)
-            if not (low - 1e-12 <= base <= high + 1e-12):
+            if not (low <= base <= high):
                 diags.append(ModelingDiagnostic(PHYSICAL_INFEASIBLE, f"{path}.base", f"{field!r} base ({base}) must lie within [{low}, {high}]."))
                 continue
         else:
             diags.append(ModelingDiagnostic(PHYSICAL_INFEASIBLE, f"{path}.base", f"{field!r} base must be a finite number."))
             continue
 
-        declared = str(item.get("impact") or "auto")
+        declared = item.get("impact", "auto")
         if declared not in ("auto", "high", "medium", "low"):
             diags.append(ModelingDiagnostic(PHYSICAL_INFEASIBLE, f"{path}.impact", f"Invalid impact {declared!r}."))
             continue
@@ -243,7 +243,7 @@ def validate_intent_assumptions(
                         )
                     )
                     continue
-                if base_raw is None and not (low - 1e-6 <= spec_val <= high + 1e-6):
+                if not (low <= spec_val <= high):
                     diags.append(
                         ModelingDiagnostic(
                             PHYSICAL_INFEASIBLE,
@@ -314,12 +314,13 @@ def _evaluate_scenario_rows(
     scenarios: list[dict[str, Any]] = []
     yields_by_lbl: dict[str, float] = {}
     capex_by_lbl: dict[str, float] = {}
+    required = ("installed_dc_kw", "capex_total", "annual_opex", "year1_energy_kwh")
     for r in base_rows:
         lbl = str(r["label"])
-        dc_kw = float(r.get("installed_dc_kw") or 0.0)
-        capex = float(r.get("capex_total") or 0.0)
-        opex = float(r.get("annual_opex") or 0.0)
-        y1 = float(r.get("year1_energy_kwh") or 0.0)
+        if not all(_is_num(r.get(key)) for key in required):
+            # An incomplete candidate makes the entire winner comparison indeterminate.
+            return None
+        dc_kw, capex, opex, y1 = (float(r[key]) for key in required)
 
         for ov_field, ov_val, ov_arch in active_overrides:
             if ov_field == "capex_per_kw_dc":
@@ -355,7 +356,7 @@ def _evaluate_scenario_rows(
     out_rows: list[dict[str, Any]] = []
     for r in base_rows:
         lbl = str(r["label"])
-        dc_kw = float(r.get("installed_dc_kw") or 0.0)
+        dc_kw = float(r["installed_dc_kw"])
         y1 = yields_by_lbl[lbl]
         fin = fin_by_lbl[lbl]
         out_rows.append(
@@ -436,10 +437,13 @@ def evaluate_ranged_intent(
                     flips = None
                 else:
                     flips = (low_wset != base_wset) or (high_wset != base_wset) or (low_wset != high_wset)
-                base_dc_map = {str(r["label"]): float(r.get("installed_dc_kw") or 0.0) for r in base_rows}
-                low_dc_map = {str(r["label"]): float(r.get("installed_dc_kw") or 0.0) for r in low_rows_c}
-                high_dc_map = {str(r["label"]): float(r.get("installed_dc_kw") or 0.0) for r in high_rows_c}
-                cap_changed = (low_dc_map != base_dc_map) or (high_dc_map != base_dc_map) or (low_dc_map != high_dc_map)
+                capacities = [
+                    {str(r["label"]): r.get("installed_dc_kw") for r in rows}
+                    for rows in (base_rows, low_rows_c, high_rows_c)
+                ]
+                cap_changed: bool | None = None
+                if all(_is_num(v) for group in capacities for v in group.values()):
+                    cap_changed = not (capacities[0] == capacities[1] == capacities[2])
                 extra_q["capacity_changed"] = cap_changed
                 low_binds = sorted({str(r.get("binding_constraint")) for r in low_rows_c if r.get("binding_constraint")})
                 high_binds = sorted({str(r.get("binding_constraint")) for r in high_rows_c if r.get("binding_constraint")})
@@ -447,7 +451,7 @@ def evaluate_ranged_intent(
                     extra_q["binding_constraints_at_low"] = low_binds
                 if high_binds:
                     extra_q["binding_constraints_at_high"] = high_binds
-                if not cap_changed:
+                if cap_changed is False:
                     extra_q["capacity_note"] = (
                         f"Installed DC capacity remained unchanged across [{a.low}, {a.high}] "
                         f"(binding constraints: low={low_binds or ['other']}, high={high_binds or ['other']})."
@@ -474,6 +478,7 @@ def evaluate_ranged_intent(
                             if lbl in sc_ranks:
                                 cand_ranks[lbl].append(sc_ranks[lbl])
         elif can_sweep:
+            win_low = win_high = None
             low_rows = _evaluate_scenario_rows(
                 base_rows, spec=spec, workspace=workspace,
                 override_field=a.field, override_val=a.low, arch_target=a.arch_target,
@@ -497,12 +502,12 @@ def evaluate_ranged_intent(
                     win_high = None
                 else:
                     eff_low = (
-                        [sr for sr in low_rows if float(sr.get("capex_total") or 0.0) <= budget_limit + 1e-6]
+                        [sr for sr in low_rows if float(sr["capex_total"]) <= budget_limit + 1e-6]
                         if budget_limit is not None
                         else low_rows
                     )
                     eff_high = (
-                        [sr for sr in high_rows if float(sr.get("capex_total") or 0.0) <= budget_limit + 1e-6]
+                        [sr for sr in high_rows if float(sr["capex_total"]) <= budget_limit + 1e-6]
                         if budget_limit is not None
                         else high_rows
                     )

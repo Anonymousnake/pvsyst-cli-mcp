@@ -1269,7 +1269,12 @@ class MultiProviderWeatherTests(unittest.TestCase):
                 done = api_weather.pvsyst_acquire_weather(csv_name="chain_tmy.csv", dry_run=False, **args)
             self.assertEqual(done["status"], "prepared")
             self.assertEqual(done["preparation"]["status"], "prepared")
-            prep_mock.assert_called_once()
+            prep_mock.assert_called_once_with(
+                unittest.mock.ANY, csv_name="chain_tmy.csv", year=2021,
+                sit_name="chain_tmy.SIT", met_name="chain_tmy.MET", country_code="CN",
+                time_basis="local_standard_interval_start", dry_run=False,
+            )
+            self.assertIsInstance(prep_mock.call_args.args[0], PVsystCLI)
             with patch.object(acquisition, "_provider_get", return_value=(payload, raw_text, "https://re.jrc.ec.europa.eu/api/v5_3/tmy?ok=1")), \
                     patch.object(api_weather, "prepare_weather", return_value={"status": "blocked", "issues": ["SIT exists"]}):
                 failed = api_weather.pvsyst_acquire_weather(csv_name="chain_tmy2.csv", dry_run=False, **args)

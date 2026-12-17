@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 from threading import Lock
 from typing import Any
 
@@ -448,6 +449,18 @@ def register_guidance(server, active_tools: Collection[str] | None = None, *, ru
         raw = runtime.config.workspace if runtime else os.environ.get("PVSYST_WORKSPACE", "").strip()
         return Path(raw).resolve() if (raw and Path(raw).is_dir()) else None
 
+    def _live_files(folder: Path):
+        try:
+            for entry in folder.iterdir():
+                try:
+                    info = entry.lstat()
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    yield entry, info
+        except (FileNotFoundError, NotADirectoryError):
+            return
+
     @server.resource("pvsyst://workspace/projects", name="pvsyst_workspace_projects", title="Workspace Projects & Variants",
                      description="Live read-only JSON summary of PVsyst projects and variants in the configured PVSYST_WORKSPACE.", mime_type="application/json")
     def workspace_projects_resource() -> str:
@@ -459,9 +472,7 @@ def register_guidance(server, active_tools: Collection[str] | None = None, *, ru
         if proj_dir.is_dir():
             prjs: list[Path] = []
             variants_by_stem: dict[str, list[str]] = {}
-            for entry in proj_dir.iterdir():
-                if not entry.is_file():
-                    continue
+            for entry, _ in _live_files(proj_dir):
                 suf = entry.suffix.lstrip(".")
                 if suf.lower() == "prj":
                     prjs.append(entry)
@@ -495,12 +506,9 @@ def register_guidance(server, active_tools: Collection[str] | None = None, *, ru
             return json.dumps({"configured": False, "files": []}, ensure_ascii=False, indent=2)
         entries = []
         for folder in ("Results", "UserHourly"):
-            d = ws / folder
-            if not d.is_dir():
-                continue
-            for p in d.iterdir():
-                if p.is_file() and p.suffix.lower() in {".csv", ".pdf", ".html", ".json"}:
-                    entries.append({"folder": folder, "name": p.name, "bytes": p.stat().st_size, "mtime": round(p.stat().st_mtime, 3)})
+            for p, info in _live_files(ws / folder):
+                if p.suffix.lower() in {".csv", ".pdf", ".html", ".json"}:
+                    entries.append({"folder": folder, "name": p.name, "bytes": info.st_size, "mtime": round(info.st_mtime, 3)})
         entries.sort(key=lambda item: -item["mtime"])
         return json.dumps({"configured": True, "workspace": str(ws), "files": entries[:100]}, ensure_ascii=False, indent=2)
 
@@ -538,7 +546,8 @@ def register_guidance(server, active_tools: Collection[str] | None = None, *, ru
             from pvsyst_auto.project.paths import safe_filename, workspace_file
             try:
                 target = workspace_file(ws, "Results", safe_filename(preview_name, ".html"), ".html")
-                if not target.is_symlink() and target.is_file() and target.resolve().is_relative_to(res_dir) and target.stat().st_size <= 10 * 1024 * 1024:
+                info = target.lstat()
+                if stat.S_ISREG(info.st_mode) and target.resolve().is_relative_to(res_dir) and info.st_size <= 10 * 1024 * 1024:
                     txt = target.read_text(encoding="utf-8", errors="replace")
                     if 'id="view3d"' in txt and "render3D()" in txt:
                         return txt
@@ -546,16 +555,17 @@ def register_guidance(server, active_tools: Collection[str] | None = None, *, ru
                 pass
             return _EMPTY_PREVIEW_HTML
         # Strictly serve only workspace-confined standalone 3D/8760h preview HTMLs (never symlinks or arbitrary reports)
-        htmls = sorted(
-            (
-                p for p in res_dir.iterdir()
-                if not p.is_symlink() and p.is_file() and p.suffix.lower() == ".html"
-                and p.resolve().is_relative_to(res_dir) and p.stat().st_size <= 10 * 1024 * 1024
-            ),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        for p in htmls[:15]:
+        htmls = []
+        for p, info in _live_files(res_dir):
+            if p.suffix.lower() != ".html" or info.st_size > 10 * 1024 * 1024:
+                continue
+            try:
+                if p.resolve().is_relative_to(res_dir):
+                    htmls.append((info.st_mtime, p))
+            except FileNotFoundError:
+                continue
+        htmls.sort(key=lambda item: item[0], reverse=True)
+        for _, p in htmls[:15]:
             try:
                 txt = p.read_text(encoding="utf-8", errors="replace")
                 if 'id="view3d"' in txt and "render3D()" in txt:

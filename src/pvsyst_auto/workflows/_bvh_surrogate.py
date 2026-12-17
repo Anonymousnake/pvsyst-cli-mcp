@@ -15,8 +15,18 @@ from pvsyst_auto._accel import require_rust_core
 _DEG2RAD = math.pi / 180.0
 
 
-def generate_clear_sky_meteo(latitude_deg: float, n_hours: int = 8760) -> tuple[list[float], list[float], list[float]]:
-    """Generate deterministic clear-sky hourly (GHI, DHI, T_amb) series when no hourly weather is loaded."""
+def generate_clear_sky_meteo(
+    latitude_deg: float, n_hours: int = 8760,
+    longitude_deg: float | None = None, timezone_offset_h: float | None = None,
+) -> tuple[list[float], list[float], list[float]]:
+    """Hourly clear-sky proxy on the Rust solar clock; default to the zone meridian."""
+    if (longitude_deg is None) != (timezone_offset_h is None):
+        raise ValueError("Provide both longitude_deg and timezone_offset_h or omit both")
+    meridian_offset_deg = 0.0
+    if longitude_deg is not None and timezone_offset_h is not None:
+        if not (-180 <= longitude_deg <= 180 and -12 <= timezone_offset_h <= 14):
+            raise ValueError("Invalid longitude_deg or timezone_offset_h")
+        meridian_offset_deg = longitude_deg - 15.0 * timezone_offset_h
     lat_rad = latitude_deg * _DEG2RAD
     ghi: list[float] = []
     dhi: list[float] = []
@@ -25,7 +35,10 @@ def generate_clear_sky_meteo(latitude_deg: float, n_hours: int = 8760) -> tuple[
         day = ((h // 24) % 365) + 1.0
         hod = (h % 24) + 0.5
         decl = 23.45 * _DEG2RAD * math.sin(2.0 * math.pi * (284.0 + day) / 365.0)
-        ha = (hod - 12.0) * 15.0 * _DEG2RAD
+        # Match solar_vector_hour in pareto_opt.rs (equation of time in minutes).
+        b = 2.0 * math.pi * (day - 81.0) / 365.0
+        eot = 9.87 * math.sin(2.0 * b) - 7.53 * math.cos(b) - 1.5 * math.sin(b)
+        ha = ((hod - 12.0) * 15.0 + eot * 0.25 + meridian_offset_deg) * _DEG2RAD
         sin_alt = max(0.0, math.sin(lat_rad) * math.sin(decl) + math.cos(lat_rad) * math.cos(decl) * math.cos(ha))
         if sin_alt > 0.02:
             am = 1.0 / (sin_alt + 0.50572 * ((math.asin(sin_alt) / _DEG2RAD + 6.07995) ** -1.6364))

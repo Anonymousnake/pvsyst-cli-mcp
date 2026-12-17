@@ -70,6 +70,12 @@ class NativeEconomicsUpdates(_StrictModel):
     battery_lifetime_years: StrictNum = 10.0
     fuel_price_per_liter: StrictNum = 1.50
 
+    @model_validator(mode="after")
+    def _validate_mode(self):
+        if self.mode == "none" and (self.model_fields_set - {"mode"}):
+            raise ValueError("native_economics_updates with mode='none' accepts no additional keys")
+        return self
+
 
 class SystemUnavailabilityUpdates(_StrictModel):
     """Configure explicit outage periods, random outage settings, or remove existing native PV-system outages."""
@@ -255,10 +261,9 @@ def pvsyst_update_variant_parameters(
     def _dump(model, *, exclude_none: bool = True):
         return model.model_dump(exclude_none=exclude_none) if model is not None else None
 
-    p50_payload = (
-        None if p50_p90_updates is None
-        else ({"mode": "none"} if p50_p90_updates.mode == "none" else _dump(p50_p90_updates, exclude_none=True))
-    )
+    def _dump_removable(model):
+        return {"mode": "none"} if model is not None and model.mode == "none" else _dump(model)
+
     return variant_call(
         "update_parameters", project, variant, expected_sha256,
         subarray_id, orientation_id, subarray_updates, orientation_updates,
@@ -266,11 +271,11 @@ def pvsyst_update_variant_parameters(
         dry_run, power_sharing_enabled, independent_mppt_enabled, main_array_updates, variant_name, add_utf8_bom,
         _dump(soiling_updates), _dump(grid_limit_updates), _dump(auxiliary_updates),
         _dump(seasonal_updates), _dump(horizon_updates), _dump(inverter_temperature_updates),
-        _dump(power_factor_updates), p50_payload,
+        _dump(power_factor_updates), _dump_removable(p50_p90_updates),
         _dump(power_controls_updates), _dump(string_mismatch_updates),
         _dump(ageing_updates), _dump(iam_updates), ageing_enabled,
         _dump(system_unavailability_updates), _dump(bifacial_updates),
-        _dump(spectral_updates), _dump(native_economics_updates),
+        _dump(spectral_updates), _dump_removable(native_economics_updates),
     )
 
 

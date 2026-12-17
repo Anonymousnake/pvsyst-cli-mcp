@@ -71,6 +71,11 @@ class TestV028WeatherHorizonSizingExcel(unittest.TestCase):
         self.assertGreaterEqual(rs_e["night_positive_count"], 1)
         self.assertEqual(len(rs_e["dhi"]), len(ghi_15))
         self.assertEqual(len(rs_e["dni"]), len(ghi_15))
+        # Clear winter noon at 35 N has both a strong beam and a diffuse component.
+        for i in range(12 * 4, len(ghi_15), 24 * 4):
+            with self.subTest(interval=i):
+                self.assertTrue(500.0 < rs_e["dni"][i] < 750.0, rs_e["dni"][i])
+                self.assertTrue(0.2 * ghi_15[i] < rs_e["dhi"][i] < 0.5 * ghi_15[i], rs_e["dhi"][i])
 
     def test_maximin_anchors_and_rbf_surrogate(self) -> None:
         scenarios = [
@@ -84,7 +89,9 @@ class TestV028WeatherHorizonSizingExcel(unittest.TestCase):
         obs = {i: 1500.0 - 2.0 * (scenarios[i]["tilt"] - 25.0) ** 2 + 15.0 * scenarios[i]["pitch"] for i in rs_anc}
         rs_rank = fit_and_rank_surrogate(scenarios, observed_values=obs, descending=True)
         self.assertEqual(len(rs_rank), len(scenarios))
-        self.assertGreaterEqual(rs_rank[0]["predicted_score"], rs_rank[-1]["predicted_score"])
+        self.assertCountEqual([r["scenario_index"] for r in rs_rank], range(len(scenarios)))
+        self.assertEqual(rs_rank, sorted(rs_rank, key=lambda r: (-r["predicted_score"], r["scenario_index"])))
+        self.assertGreater(rs_rank[0]["predicted_score"], rs_rank[-1]["predicted_score"])
 
     def test_catalog_inverter_sizing_search(self) -> None:
         rng = random.Random(7)
@@ -161,10 +168,14 @@ class TestV028WeatherHorizonSizingExcel(unittest.TestCase):
         self.assertAlmostEqual(er["dhi"][7] + er["dni"][7] * sin_alt, 150.0, delta=1e-6)
 
         sc_tie = [{"tilt": float(t)} for t in (0, 3, 4, 6, 12)]
-        self.assertEqual(len(select_surrogate_anchor_indices(sc_tie, n_anchors=4)), 4)
+        self.assertEqual(select_surrogate_anchor_indices(sc_tie, n_anchors=4), [0, 2, 3, 4])
         sc3 = [{"x": 0.0}, {"x": 0.5}, {"x": 1.0}]
         obs_tie = {0: 1.2345663, 2: 1.2345665}
-        self.assertEqual(len(fit_and_rank_surrogate(sc3, observed_values=obs_tie)), 3)
+        # Scores tied at the reported six decimals must break ties by scenario index.
+        for descending in (False, True):
+            ranked = fit_and_rank_surrogate(sc3, observed_values=obs_tie, descending=descending)
+            self.assertEqual([r["predicted_score"] for r in ranked], [1.234566] * 3)
+            self.assertEqual([r["scenario_index"] for r in ranked], [0, 1, 2])
 
         # 3. horizon.mode='auto' with only on-site points (< min_radius_m=50m) falls back to PVGIS plan instead of returning flat!
         with tempfile.TemporaryDirectory() as td:

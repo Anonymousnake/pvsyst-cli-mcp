@@ -2,19 +2,13 @@
 from __future__ import annotations
 
 from typing import Annotated, Literal
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr, model_validator
+from pydantic import Field, StrictBool, StrictInt, StrictStr, model_validator
 
+from pvsyst_auto.api._schema_base import StrictNum, _StrictModel
 from pvsyst_auto.api.schemas_economics import EconomicsFinancialConfig, EconomicsTariffConfig
 from pvsyst_auto.api.schemas_scene import BifacialUpdates
 from pvsyst_auto.api.schemas import AgeingLossSpec, TransformersConfig
 from pvsyst_auto.api.schemas_losses import ACCablingUpdates
-
-StrictNum = StrictInt | StrictFloat
-_STRICT_CONFIG = ConfigDict(extra="forbid", allow_inf_nan=False)
-
-
-class _StrictModel(BaseModel):
-    model_config = _STRICT_CONFIG
 
 
 class DCCablingUpdates(_StrictModel):

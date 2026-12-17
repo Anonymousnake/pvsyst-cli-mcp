@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from pvsyst_auto.engineering.sizing import _resolve_loose_component, suggest_sizing
+from pvsyst_auto.modeling._ground_geometry import flat_layout, resolved_geometry
 from pvsyst_auto.modeling.contracts import (
     BackendPlan,
     COMPILER_VERSION,
@@ -21,6 +22,13 @@ from pvsyst_auto.modeling.electrical import (
 )
 
 VALID_SLOT_POLICIES = frozenset(("auto", "locked", "allow_empty_slots"))
+
+
+def ground_module_dimensions(fields: dict[str, Any]) -> tuple[float, float]:
+    """Use both declared PAN dimensions or the native compiler's paired fallback."""
+    width = _pan_dim(fields, "Width", "LargApp", default=0.0)
+    height = _pan_dim(fields, "Height", "LongApp", default=0.0)
+    return (width, height) if width and height else (1.052, 2.131)
 
 
 def _pan_dim(fields: dict[str, Any], *keys: str, default: float) -> float:
@@ -86,8 +94,7 @@ def resolve_regular_fixed_design(
     pnom_ac_kw = _req_val(ond_elec, "PNomConv", "OND")
     nb_mppt_f = (ond_elec.get("fields") or {}).get("NbMPPT") or {}
     mppt_per_inv = max(1, int(nb_mppt_f["value"]) if nb_mppt_f.get("status") == "declared" else 1)
-    w_m = _pan_dim(pan_fields, "Width", "LargApp", default=1.134)
-    h_m = _pan_dim(pan_fields, "Height", "LongApp", default=2.278)
+    w_m, h_m = ground_module_dimensions(pan_fields)
     mod_area = w_m * h_m
 
     all_locked = locked_shed_count is not None and locked_rows is not None and locked_cols is not None
@@ -221,21 +228,12 @@ def resolve_regular_fixed_design(
         )
         if v is not None
     }
-    float_geom_keys = ("pitch_m", "collector_width_m", "spacing_x_m", "spacing_y_m", "base_slope_deg")
-    str_geom_keys = ("model_mode", "module_orientation")
-    norm_geom: dict[str, Any] = {}
-    if isinstance(layout_geometry, dict):
-        for k in float_geom_keys:
-            if layout_geometry.get(k) is not None and not isinstance(layout_geometry[k], bool):
-                norm_geom[k] = round(float(layout_geometry[k]), 4)
-        for k in str_geom_keys:
-            if layout_geometry.get(k) is not None:
-                norm_geom[k] = str(layout_geometry[k])
-    effective_layout = {**norm_geom, **dims}
-    if "pitch_m" in effective_layout and float(effective_layout["pitch_m"]) > 0:
-        mod_orient = str(effective_layout.get("module_orientation") or "portrait").strip().lower()
-        chord = h_m if mod_orient != "landscape" else w_m
-        effective_layout["gcr"] = round((dims["module_rows"] * chord) / float(effective_layout["pitch_m"]), 4)
+    effective_layout = dict(dims)
+    layout = flat_layout(layout_geometry)
+    if layout_geometry is not None:
+        effective_layout.update({k: layout[k] for k in ("model_mode", "module_orientation", "spacing_x_m",
+                                                       "base_slope_deg", "setback_m", "exclusion_zones") if k in layout})
+        effective_layout.update(resolved_geometry("ground_sheds", {**layout, **dims}, w_m, h_m))
     intent = DesignIntent(
         source="regular",
         scope="ground_sheds",
@@ -245,7 +243,8 @@ def resolve_regular_fixed_design(
         ond_name=Path(ond_name).name,
         target_dc_kw=eff_target_dc,
         locked_dimensions=locked_dims,
-        limits={**opts, **(project_settings or {})},
+        limits={**opts, **(project_settings or {}),
+                **({"ground_layout": layout} if layout else {})},
     )
     digest = compute_design_digest(
         intent=intent,

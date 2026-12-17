@@ -205,36 +205,32 @@ class RangedIntentUnitTests(unittest.TestCase):
         self.assertEqual(unconfirmed_flag["stage"], "intent_gate")
 
     def test_joint_corner_flip_blocks_even_when_individual_oat_sweeps_do_not_flip(self):
-        ws, _, _ = _seed_workspace()
-        base_rows = [
-            {
-                "label": "A", "architecture": "ground_sheds", "metric_source": "estimated_proxy",
-                "installed_dc_kw": 500.0, "year1_energy_kwh": 650000.0, "capex_total": 375000.0,
-                "annual_opex": 6000.0, "npv": 345000.0, "lcoe": 0.045, "irr_pct": 14.0, "simple_payback_years": 7.0,
-            },
-            {
-                "label": "B", "architecture": "ground_tracker", "metric_source": "estimated_proxy",
-                "installed_dc_kw": 500.0, "year1_energy_kwh": 720000.0, "capex_total": 455000.0,
-                "annual_opex": 7000.0, "npv": 330000.0, "lcoe": 0.046, "irr_pct": 13.8, "simple_payback_years": 7.2,
-            },
+        _, store, cli = _seed_workspace()
+        # Identical output and O&M. A starts $25k cheaper; either adverse
+        # endpoint closes only $15k, but together they put B ahead by $5k.
+        common = {"installed_dc_kw": 500.0, "year1_energy_kwh": 650000.0, "annual_opex": 6000.0}
+        rows = [
+            {**common, "label": "A", "architecture": "ground_sheds", "capex_total": 375000.0, "npv": 345000.0},
+            {**common, "label": "B", "architecture": "ground_tracker", "capex_total": 400000.0, "npv": 320000.0},
         ]
-        spec = {
-            "rank_by": "npv",
-            "financial": {"project_life_years": 25, "discount_rate_pct": 6.0},
-            "tariff": {"mode": "feed_in", "feed_in_tariff": 0.09},
-        }
-        # Pick two small individual low-impact ranges that individually keep A ahead,
-        # OR verify joint_flip_detected triggers when combined corners flip winner.
-        assumptions, diags = validate_intent_assumptions([
-            {"field": "tariff_rate", "low": 0.088, "high": 0.097, "impact": "low", "confirmed": False},
-            {"field": "discount_rate", "low": 5.2, "high": 6.2, "impact": "low", "confirmed": False},
-        ], spec=spec)
-        self.assertEqual(diags, [])
-        ev = evaluate_ranged_intent(base_rows, assumptions, spec=spec, workspace=ws)
-        # Ensure joint_flip_detected is surfaced and consistent with readiness
-        self.assertIn("joint_flip_detected", ev["intent_status"])
-        if ev["intent_status"]["joint_flip_detected"]:
-            self.assertFalse(ev["intent_status"]["ready_for_formal_simulation"])
+        spec = _base_compare_spec([
+            {"field": "architecture_capex.ground_sheds", "low": 750, "base": 750, "high": 780, "impact": "low"},
+            {"field": "architecture_capex.ground_tracker", "low": 770, "base": 800, "high": 800, "impact": "low"},
+        ])
+        planned = {"status": "ready", "result": {"proxy_comparison_table": rows, "issues": []}}
+        with patch("pvsyst_auto.workflows._design_plan.plan_design_options", return_value=planned), \
+                patch("pvsyst_auto.workflows.design_selector.simulate_design") as simulate:
+            result = compare_design_options(cli, store, spec=spec, dry_run=False, confirm=True)
+        simulate.assert_not_called()
+        self.assertEqual((result["status"], result["stage"]), ("blocked", "intent_gate"))
+        questions = result["decision_flipping_questions"]
+        self.assertEqual(len(questions), 2)
+        for question in questions:
+            self.assertIs(question["flips_winner"], False)
+            self.assertEqual((question["winner_at_low"], question["winner_at_high"]), ("A", "A"))
+        self.assertIs(result["intent_status"]["joint_flip_detected"], True)
+        self.assertIs(result["intent_status"]["ready_for_formal_simulation"], False)
+        self.assertCountEqual(result["intent_status"]["unconfirmed_blocking_fields"], [q["field"] for q in questions])
 
 
 if __name__ == "__main__":
