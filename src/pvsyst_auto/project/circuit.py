@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from decimal import Decimal
 
 from pvsyst_auto.pvobject import replace_value, root_block
 from pvsyst_auto.project.circuit_branches import (
@@ -122,7 +123,9 @@ def resize_capacity(lines, arrays, subarray_id, target_inverters=None, target_st
             raise ValueError(f"Unknown subarray id {subarray_id}")
         if row["shared_inverter_lines"]:
             groups = [g for g in before["inverter_groups"] if subarray_id in g.get("subarray_ids", [])]
-            if target_mppt is not None or inverter_scaling or len(groups) != 1 or len(row["shared_inverter_lines"]) != 1 or row["circuit"]["inverters"] != groups[0]["inverters"]:
+            if len(groups) == 1 and (target_mppt is not None or inverter_scaling):
+                raise ValueError(f"Shared-parent physical or port changes require all siblings {groups[0]['subarray_ids']}")
+            if len(groups) != 1 or len(row["shared_inverter_lines"]) != 1 or row["circuit"]["inverters"] != groups[0]["inverters"]:
                 raise ValueError("Shared-parent capacity editing supports member strings only")
             shared_line = groups[0]["line"]
             for ident, bounds in arrays.items():
@@ -131,9 +134,9 @@ def resize_capacity(lines, arrays, subarray_id, target_inverters=None, target_st
                     if peer.one("NoOrientation")[1] != root.one("NoOrientation")[1]:
                         raise ValueError("Shared member strings require one common orientation")
                     _require_single_orient_strings(peer, "Shared member strings require one common orientation")
-                elif groups[0]["power_sharing_id"] == 0 and "PowerSharingInverterId" in peer.fields and peer.one("PowerSharingInverterId")[1] == "0":
-                    raise ValueError("Shared-parent group 0 is referenced outside its members")
-        if "PowerSharingInverterId" not in root.fields or root.one("PowerSharingInverterId")[1] not in (("-1", "0") if shared_line is not None else ("-1",)):
+                elif groups[0]["power_sharing_id"] >= 0 and "PowerSharingInverterId" in peer.fields and peer.one("PowerSharingInverterId")[1] == str(groups[0]["power_sharing_id"]):
+                    raise ValueError("Shared-parent group is referenced outside its members")
+        if "PowerSharingInverterId" not in root.fields or root.one("PowerSharingInverterId")[1] != (str(groups[0]["power_sharing_id"]) if shared_line is not None else "-1"):
             raise ValueError("NInvMPPT editing requires explicit unshared PowerSharingInverterId=-1")
         if row["explicit_mppt_inputs_match_declared"] is not True:
             raise ValueError("NInvMPPT editing requires complete exclusive explicit MPPT allocation")
@@ -190,10 +193,15 @@ def resize_capacity(lines, arrays, subarray_id, target_inverters=None, target_st
     for key, num in [(quantity, target), ("NStringCh", scaled_strings), ("NStrOrient1", scaled_strings)] + ([("NInvMPPT", scaled_inputs)] if inverter_scaling else []):
         idx = start + root.one(key)[0]
         edits[idx] = replace_value(lines[idx], str(num))
-    for idx, line in edits.items():
-        lines[idx] = line
-    if inventory(lines, arrays)["counts_valid"] is not True:
-        raise ValueError("Scaled grid counts failed validation")
+    if shared_line is not None and groups[0]["power_sharing_id"] >= 0:
+        # Keep the single-member reporting contract, but commit through the
+        # same atomic allocation checks as an explicit whole-group resize.
+        resize_shared_group(lines, arrays, groups[0]["power_sharing_id"], {subarray_id: {"NStringCh": scaled_strings}})
+    else:
+        for idx, line in edits.items():
+            lines[idx] = line
+        if inventory(lines, arrays)["counts_valid"] is not True:
+            raise ValueError("Scaled grid counts failed validation")
     result = {
         "subarray_id": subarray_id, "inverters_before": positive_integer(root.one("NInverter")[1], "NInverter"),
         "inverters_after": positive_integer(root.one("NInverter")[1], "NInverter") if independent and not inverter_scaling else target,
@@ -205,3 +213,112 @@ def resize_capacity(lines, arrays, subarray_id, target_inverters=None, target_st
     if shared_line is not None:
         result["shared_parent_line"] = shared_line
     return result
+
+
+def resize_shared_group(lines, arrays, group_id, member_updates, *, inverter_nb_mppt=None):
+    """Apply explicit same-model sizing to one verified native shared parent, atomically.
+
+    inverter_nb_mppt, when supplied, is the caller's verified OND NbMPPT.
+    Without it, the existing circuit is evidence of occupied ports only.
+    Model swaps, component/voltage checks and geometry checks belong to the
+    enclosing workflow. This function neither substitutes components nor
+    redraws branches or rescales cable definitions.
+    """
+    _need(type(group_id) is not int or group_id < 0, "Expected nonnegative PowerSharingInverterId")
+    _need(not isinstance(member_updates, dict) or not member_updates
+          or any(type(i) is not int or not isinstance(v, dict) for i, v in member_updates.items()),
+          "Expected explicit sizing updates keyed by integer subarray ID")
+    checked = inventory(lines, arrays)
+    _need(checked["counts_valid"] is not True,
+          "Shared sizing requires consistent physical counts, member models and a fully verified circuit")
+    groups = [g for g in checked["inverter_groups"] if g.get("power_sharing_id") == group_id]
+    _need(len(groups) != 1, f"Shared group {group_id} needs exactly one verified physical inverter parent")
+    group = groups[0]
+    ids = set(group["subarray_ids"])
+    rows = {r["id"]: r for r in checked["subarrays"]}
+    refs = {i for i, r in rows.items() if r["declared"].get("PowerSharingInverterId", "").isdigit()
+            and int(r["declared"]["PowerSharingInverterId"]) == group_id}
+    _need(ids != refs or not member_updates.keys() <= ids, f"Shared group {group_id}: siblings are {sorted(ids)}")
+    node = next(n for tree in circuit_nodes(lines) for n in _walk(tree) if n.line == group["line"])
+    old_count = group["inverters"]
+    ports = group["explicit_mppt_inputs"] // old_count if inverter_nb_mppt is None else inverter_nb_mppt
+    _need(type(ports) is not int or not 1 <= ports <= MAX_COUNT, "Expected positive physical inverter NbMPPT")
+    allowance = {"NModSerie": 100, "NInverter": 10000, "NInvMPPT": 10000, "NStringCh": MAX_COUNT}
+    plans, planes, powers = {}, set(), {}
+    for i in sorted(ids):
+        root = root_block(lines, arrays[i])
+        row = rows[i]
+        _need(row["shared_inverter_lines"] != [node.line] or row["circuit"]["inverters"] != old_count
+              or row["explicit_mppt_inputs_match_declared"] is not True,
+              f"Shared group {group_id}: sibling {i} also references another circuit or has inconsistent counts")
+        planes.add(root.one("NoOrientation")[1])
+        _require_single_orient_strings(root, "Shared sizing requires all member strings in one orientation")
+        _need("NoOrientation2" in root.fields, "Shared sizing does not support mixed orientations")
+        updates = member_updates.get(i, {})
+        if "GInverter" in updates and updates["GInverter"] != root.one("GInverter")[1]:
+            raise ValueError(f"Changing physical GInverter requires component validation for all siblings {sorted(ids)}")
+        _need(set(updates) - (set(allowance) | {"GInverter"}), "Unsupported shared sizing field")
+        old = {k: positive_integer(root.one(k)[1], k) for k in allowance}
+        new = {k: updates.get(k, old[k]) for k in allowance}
+        for k, v in new.items():
+            _need(type(v) is not int or not 1 <= v <= allowance[k], f"Invalid {k} for shared sibling {i}")
+        if "NInvMPPT" not in updates and new["NInverter"] != old_count:
+            # Replicate this sibling's existing ports per physical inverter,
+            # never assign the OND's full port count to every sibling.
+            new["NInvMPPT"], rem = divmod(old["NInvMPPT"] * new["NInverter"], old_count)
+            _need(rem or not 1 <= new["NInvMPPT"] <= allowance["NInvMPPT"],
+                  f"Sibling {i}: physical resizing cannot preserve existing MPPT allocation")
+        if set(member_updates) != ids and any(new[k] != old[k] for k in ("NInverter", "NInvMPPT")):
+            raise ValueError(f"Physical inverter or port changes require all siblings {sorted(ids)}")
+        if "PNomAC_InMPPT" in root.fields:
+            power = Decimal(root.one("PNomAC_InMPPT")[1]) if re.fullmatch(
+                r"[0-9]{1,12}(?:\.[0-9]{1,8})?", root.one("PNomAC_InMPPT")[1]) else None
+            _need(power is None or power <= 0, f"Invalid PNomAC_InMPPT for shared sibling {i}")
+            powers[i] = power
+        plans[i] = (root, old, new)
+    counts = {new["NInverter"] for _, _, new in plans.values()}
+    _need(len(planes) != 1 or len(counts) != 1, f"All siblings {sorted(ids)} need one plane and the same physical NInverter")
+    count = counts.pop()
+    used = sum(new["NInvMPPT"] for _, _, new in plans.values())
+    _need(used > count * ports, f"Shared group {group_id}: {used} MPPT inputs exceed physical capacity {count} x {ports}")
+    # Never increase the original AC allocation per physical inverter without
+    # new rating evidence. Keep per-input native power values byte-for-byte.
+    changed_split = any(new["NInvMPPT"] * old_count != old["NInvMPPT"] * count for _, old, new in plans.values())
+    if changed_split:
+        _need(powers.keys() != ids, "Port reallocation needs complete native PNomAC_InMPPT evidence")
+        before = sum(powers[i] * old["NInvMPPT"] for i, (_, old, _) in plans.items())
+        after = sum(powers[i] * new["NInvMPPT"] for i, (_, _, new) in plans.items())
+        _need(after * old_count > before * count, "Requested MPPT allocation exceeds existing physical AC allocation")
+
+    candidate = lines.copy()
+
+    def elements(n, value):
+        if positive_integer(n.one("NElements", "1"), "NElements") != value:
+            loc = n.field_lines.get("NElements", [])
+            _need(len(loc) != 1, f"Changing {n.kind} multiplicity requires explicit NElements")
+            candidate[loc[0]] = replace_value(candidate[loc[0]], str(value))
+
+    elements(node, count)
+    for i, (root, old, new) in plans.items():
+        inputs, strings = new["NInvMPPT"], new["NStringCh"]
+        _need(strings < inputs, f"Sibling {i}: NStringCh must cover every NInvMPPT")
+        for port in (p for p in node.children if p.one("SubArrayId") == str(i)):
+            # Preserve relative weights across every port/leaf of this owner.
+            factor = positive_integer(port.one("NElements", "1"), "MPPT multiplicity")
+            qty, rem = divmod(factor * inputs * old_count, old["NInvMPPT"] * count)
+            _need(rem or not qty, f"Sibling {i}: target cannot preserve integral port allocation")
+            elements(port, qty)
+            for leaf in port.children:
+                factor = positive_integer(leaf.one("NElements", "1"), "string multiplicity")
+                qty, rem = divmod(factor * strings * old["NInvMPPT"], old["NStringCh"] * inputs)
+                _need(rem or not qty, f"Sibling {i}: target cannot preserve integral string allocation")
+                elements(leaf, qty)
+        for key, val in {**new, "NStrOrient1": strings}.items():
+            line, original = root.one(key)
+            if int(original) != val:
+                idx = arrays[i][0] + line
+                candidate[idx] = replace_value(candidate[idx], str(val))
+    _need(inventory(candidate, arrays)["counts_valid"] is not True, "Shared sizing failed native circuit readback")
+    lines[:] = candidate
+    return {"power_sharing_id": group_id, "shared_parent_line": node.line, "subarray_ids": sorted(ids),
+            "inverters_after": count, "mppt_inputs_after": used}

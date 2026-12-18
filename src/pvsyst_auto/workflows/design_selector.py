@@ -18,6 +18,7 @@ from pvsyst_auto.weather.acquisition import download_weather
 from pvsyst_auto.weather.preparation import prepare_weather
 from pvsyst_auto.contracts.outcomes import DesignSelectorResult
 from pvsyst_auto.modeling.rank import complete_ranking, prepare_ranking, verified_grid_energy_kwh
+from pvsyst_auto.workflows._selector_gate import evaluate_selector_candidate_gate, select_gated_winner
 from pvsyst_auto.workflows.design import REMOTE_WEATHER_MODES, simulate_design
 from pvsyst_auto.workflows.design_selector_roof import (
     DEFAULT_ROOF_ARCH_COSTS, build_roof_candidate, classify_roof_rejection, default_roof_presets,
@@ -71,6 +72,9 @@ def _normalize_site(workspace: Path, site: dict[str, Any], *, dry_run: bool = Fa
         L, W = float(dims["length_m"]), float(dims["width_m"])
         poly = [[0.0, 0.0], [L, 0.0], [L, W], [0.0, W]]
         source_mode = "site_dimensions_m"
+    elif site.get("planes") is not None:
+        from pvsyst_auto.workflows.design_selector_roof import normalize_multiplane_selector_site
+        return normalize_multiplane_selector_site(site, exclusions=exclusions, obstacles=obstacles, terrain=terrain)
     else:
         area = float(site["site_area_m2"])
         side = math.sqrt(area)
@@ -513,6 +517,7 @@ def compare_design_options(
 
         from pvsyst_auto.workflows.progress import run_or_resume_design_candidate
         econ_scenarios, sim_by_label, resumed_count = [], {}, 0
+        gates_by_label = {}
         for idx_c, c in enumerate(surviving, start=1):
             if progress is not None: progress.report(idx_c - 1, len(surviving) + 1, f"[{idx_c}/{len(surviving)}] Simulating {c['label']} ({c['architecture']})")
             sim, was_resumed = run_or_resume_design_candidate(
@@ -532,6 +537,10 @@ def compare_design_options(
             y1_kwh = verified_grid_energy_kwh(metrics)
             sim_art = (sim.get("artifacts") or {}).get("simulate") or {}
             csv_path_str = sim_art.get("csv")
+            gates_by_label[c["label"]] = evaluate_selector_candidate_gate(
+                {**sim, "label": c["label"]}, store=store, project=c["project"],
+                variant=sim_art.get("variant") or "VC0", csv_path=Path(csv_path_str) if csv_path_str else None,
+            )
             sim_by_label[c["label"]] = {
                 **{k: v for k, v in c.items() if k not in ("simulate_spec", "house_request")},
                 "sim_status": sim["status"],
@@ -597,7 +606,13 @@ def compare_design_options(
         for rank_idx, row in enumerate(table_rows, start=1):
             row["rank"] = rank_idx if any_defined else None
 
-        best = table_rows[0] if any_defined else None
+        best, decision = select_gated_winner(
+            table_rows, gates_by_label, rank_by=rank_by, any_defined=any_defined,
+        )
+        result.update(evidence_gate=decision.to_dict(), numeric_top_design=table_rows[0] if any_defined else None,
+                      diagnostic_only=decision.diagnostic_only)
+        if decision.top_blocked_by_gate:
+            result["warnings"].append(decision.reason)
         if not any_defined:
             result["warnings"].append(f"Metric '{rank_by}' is undefined for all simulated candidates; no winner selected.")
         report_res = None
@@ -623,13 +638,17 @@ def compare_design_options(
                         plotlyjs=rep.get("plotlyjs", "cdn"), rank_by=rank_by,
                         overwrite=bool(rep.get("overwrite", False)), dry_run=False,
                         excel_output_name=rep.get("excel_output_name"),
+                        # The report picks its primary numerically. Keep the full report but
+                        # suppress that headline if the selector rejected its numeric leader.
+                        verification_gate=({"allow_investment_conclusion": False, "verdict_en": decision.reason}
+                                           if decision.top_blocked_by_gate else None),
                     )
                 except (ValueError, FileExistsError, FileNotFoundError, OSError, KeyError, TypeError) as rep_exc:
                     report_failed = True
                     result["warnings"].append(f"HTML report generation failed: {rep_exc}")
                     report_res = {"status": "failed", "issues": [str(rep_exc)]}
 
-        needs_rev = report_failed or any(row["sim_status"] == "needs_review" for row in table_rows)
+        needs_rev = report_failed or decision.top_blocked_by_gate or any(row["sim_status"] == "needs_review" for row in table_rows)
         if progress is not None: progress.report(len(surviving) + 1, len(surviving) + 1, f"Completed comparison ({len(table_rows)} simulated, {resumed_count} resumed)")
         result.update(status="needs_review" if needs_rev else "completed", rank_by=rank_by, resumed_candidates=resumed_count, currency=econ.get("currency"), recommended_design=best, comparison_table=table_rows, economics_summary=econ, report=report_res, rejected_candidates=rejected)
         return result

@@ -3,10 +3,15 @@ from __future__ import annotations
 
 import copy
 import math
+import re
 from typing import Any
 
 from pvsyst_auto.engineering.sizing import suggest_sizing
+from pvsyst_auto.scene.exclusions import validate_exclusion_zones
+from pvsyst_auto.scene.reader import validate_site_polygon
+from pvsyst_auto.scene.roof_geometry import net_polygon_area_2d
 from pvsyst_auto.scene.roof_layout import plan_roof_auto_layout
+from pvsyst_auto.validation import finite_number
 from pvsyst_auto.workflows.house_auto import (
     allocate_roof_subarrays, electrical_max_parallel_per_mppt, read_ond_electrical_limits, verify_roof_circuit,
 )
@@ -18,6 +23,63 @@ DEFAULT_ROOF_ARCH_COSTS: dict[str, dict[str, float]] = {
     "roof_flat_dome": {"capex_per_kw_dc": 3150.0, "opex_per_kw_year": 45.0, "opex_pct_capex": 0.0, "fixed_capex": 0.0},
     "roof_flush": {"capex_per_kw_dc": 2950.0, "opex_per_kw_year": 42.0, "opex_pct_capex": 0.0, "fixed_capex": 0.0},
 }
+
+
+def normalize_multiplane_selector_site(site: dict, *, exclusions: list, obstacles: list, terrain: dict | None) -> dict:
+    """Describe the roof parcel without imposing any candidate's mounting mode."""
+    planes = copy.deepcopy(site.get("planes"))
+    if not isinstance(planes, list) or not 2 <= len(planes) <= 8:
+        raise ValueError("site.planes requires 2..8 named roof planes")
+    shared = validate_exclusion_zones(exclusions) if exclusions else []
+    names, shapes = set(), []
+    for plane in planes:
+        if not isinstance(plane, dict) or not isinstance(plane.get("name"), str):
+            raise ValueError("Each roof plane requires a name")
+        name = re.sub(r"[^A-Za-z0-9_]+", "_", plane["name"]).strip("_").casefold()
+        if not name or len(name) > 64 or name in names:
+            raise ValueError("Roof plane names must be nonempty and unique after sanitizing")
+        names.add(name)
+        height = finite_number(plane.get("eave_height_m", 4.0), "eave_height_m", positive=True)
+        poly = plane.get("roof_polygon")
+        length, width = plane.get("length_m"), plane.get("width_m")
+        origin = plane.get("origin_xy_m")
+        if plane.get("roof_mesh") is not None:
+            raise ValueError("Selector roof planes need a polygon or dimensions, not roof_mesh")
+        if poly is not None:
+            if length is not None or width is not None or origin is not None:
+                raise ValueError("Choose roof_polygon or length_m/width_m with optional origin_xy_m")
+        else:
+            length = finite_number(length, "length_m", positive=True)
+            width = finite_number(width, "width_m", positive=True)
+            if origin is None:
+                origin = [0.0, 0.0]
+            if not isinstance(origin, (list, tuple)) or len(origin) != 2:
+                raise ValueError("origin_xy_m must be a coordinate pair")
+            x, y = (finite_number(v, "origin_xy_m") for v in origin)
+            poly = [[x, y], [x + length, y], [x + length, y + width], [x, y + width]]
+        local = validate_exclusion_zones(plane["exclusion_zones"]) if plane.get("exclusion_zones") else []
+        poly = validate_site_polygon(poly)
+        tilt = finite_number(plane.get("roof_tilt_deg") or 0.0, "roof_tilt_deg", minimum=0, maximum=60)
+        # Match the layout planner: eave heights refer to each plane's minimum Y.
+        intercept = height - min(y for _, y in poly) * math.tan(math.radians(tilt))
+        shapes.append((poly, intercept, [*local, *shared]))
+
+    points = [point for poly, _, _ in shapes for point in poly]
+    xs, ys = zip(*points)
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    area = sum(net_polygon_area_2d(poly, cuts + [p for p, h, _ in shapes if h > height])
+               for poly, height, cuts in shapes)
+    lat = site.get("latitude_deg")
+    return {
+        "source_mode": "planes", "planes": planes, "site_area_m2": round(area, 2),
+        "site_polygon": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
+        "bbox_width_m": x1 - x0, "bbox_depth_m": y1 - y0, "origin_xy": (x0, y0),
+        "is_rectangle": False, "usable_rects": None, "setback_m": float(site.get("setback_m", 2.0)),
+        "exclusion_zones": shared or None, "obstacles": copy.deepcopy(obstacles) or None,
+        "terrain": copy.deepcopy(terrain), "base_slope_deg": float(site.get("base_slope_deg", 0.0)),
+        "default_tilt_deg": round(min(38.0, max(12.0, abs(float(lat)) * 0.78)), 1) if lat is not None else 22.0,
+        "gis_warnings": [], "dropped_parcel_count": 0,
+    }
 
 
 def is_roof_architecture(arch: str) -> bool:
@@ -166,20 +228,36 @@ def build_roof_candidate(
         external_combiner_capable=bool(inv_limits.get("external_combiner_capable")),
     )
 
-    roof_block: dict[str, Any] = {
-        "roof_polygon": [[round(x, 6), round(y, 6)] for x, y in site_ctx["site_polygon"]],
-        "eave_height_m": float(site_spec.get("eave_height_m") or 4.0),
-        "parapet_height_m": float(site_spec.get("parapet_height_m") or 0.0),
-        "roof_tilt_deg": float(site_spec.get("roof_tilt_deg") or 0.0),
-        "roof_azimuth_deg": float(site_spec.get("roof_azimuth_deg") or 0.0),
-        "setback_m": float(site_ctx["setback_m"]),
-    }
-    if site_ctx.get("exclusion_zones"):
-        roof_block["exclusion_zones"] = [[[round(x, 6), round(y, 6)] for x, y in poly] for poly in site_ctx["exclusion_zones"]]
+    if site_ctx.get("planes") is not None:
+        from pvsyst_auto.workflows._roof_multiplane import plan_multiplane_roof_auto_layout
+
+        planner = plan_multiplane_roof_auto_layout
+        planes = copy.deepcopy(site_ctx["planes"])
+        if arch != "roof_flush" and any(abs(float(p.get("roof_tilt_deg") or 0)) > 1e-6 for p in planes):
+            raise ValueError(f"UNSUPPORTED_OPTION: {arch} requires flat roof planes")
+        for plane in planes:
+            if plane.get("setback_m") is None:
+                plane["setback_m"] = site_ctx["setback_m"]
+            if site_ctx.get("exclusion_zones"):
+                plane["exclusion_zones"] = [*(plane.get("exclusion_zones") or []), *site_ctx["exclusion_zones"]]
+        geometry = {"planes": planes}
+    else:
+        planner = plan_roof_auto_layout
+        roof_block: dict[str, Any] = {
+            "roof_polygon": [[round(x, 6), round(y, 6)] for x, y in site_ctx["site_polygon"]],
+            "eave_height_m": float(site_spec.get("eave_height_m") or 4.0),
+            "parapet_height_m": float(site_spec.get("parapet_height_m") or 0.0),
+            "roof_tilt_deg": float(site_spec.get("roof_tilt_deg") or 0.0),
+            "roof_azimuth_deg": float(site_spec.get("roof_azimuth_deg") or 0.0),
+            "setback_m": float(site_ctx["setback_m"]),
+        }
+        if site_ctx.get("exclusion_zones"):
+            roof_block["exclusion_zones"] = [[[round(x, 6), round(y, 6)] for x, y in poly] for poly in site_ctx["exclusion_zones"]]
+        geometry = {"roof": roof_block}
 
     auto_layout_spec: dict[str, Any] = {
         "mode": arch,
-        "roof": roof_block,
+        **geometry,
         "orientation": orient,
         "modules_per_string": n_mod_serie,
         **({"tilt_deg": preset["tilt_deg"]} if preset.get("tilt_deg") is not None else {}),
@@ -191,7 +269,7 @@ def build_roof_candidate(
         **({"latitude_deg": site_spec["latitude_deg"]} if site_spec.get("latitude_deg") is not None else {}),
     }
 
-    max_plan = plan_roof_auto_layout(
+    max_plan = planner(
         workspace=store.workspace,
         auto_layout=auto_layout_spec,
         module_geometry=mod_geom,
@@ -257,7 +335,7 @@ def build_roof_candidate(
         nstr_try = int(rec_try["module_count"]) // ns_try
         exact = {1: (nstr_try // 2) * ns_try, 2: (nstr_try // 2) * ns_try} if arch == "roof_flat_dome" else {1: nstr_try * ns_try}
         try:
-            plan_try = plan_roof_auto_layout(
+            plan_try = planner(
                 workspace=store.workspace,
                 auto_layout={**auto_layout_spec, "modules_per_string": ns_try},
                 module_geometry=mod_geom,
@@ -379,6 +457,8 @@ def build_roof_candidate(
         "capex_total": capex_total,
         "annual_opex": annual_opex,
         **({"external_dc_combiner_required": True, "warnings": combiner_warnings} if combiner_warnings else {}),
+        **({k: copy.deepcopy(final_plan["summary"][k]) for k in ("multi_plane", "plane_count", "planes")}
+           if final_plan["summary"].get("multi_plane") else {}),
         "house_request": house_req,
     }
 

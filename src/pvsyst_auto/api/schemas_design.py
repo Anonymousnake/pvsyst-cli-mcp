@@ -18,7 +18,7 @@ from pvsyst_auto.api.schemas_economics import (
     EconomicsTariffConfig,
     FeasibilityReportConfig,
 )
-from pvsyst_auto.api.schemas_scene import BifacialUpdates, ObstacleSpec
+from pvsyst_auto.api.schemas_scene import BifacialUpdates, ObstacleSpec, RoofPlaneSpec
 
 ArchitectureType = Literal["ground_sheds", "ground_tracker", "ground_dome", "roof_flat_tilted", "roof_flat_dome", "roof_flush"]
 RankMetricType = Literal["npv", "irr", "lcoe", "annual_yield_kwh", "specific_yield", "simple_payback_years"]
@@ -45,6 +45,7 @@ class DesignSelectorSiteSpec(_StrictModel):
     offline_dem: StrictBool = False
     site_dimensions_m: DesignDimensionsSpec | None = None
     site_area_m2: Annotated[StrictNum, Field(gt=25.0, le=1_000_000_000.0)] | None = None
+    planes: Annotated[list[RoofPlaneSpec], Field(min_length=2, max_length=8)] | None = None
     setback_m: Annotated[StrictNum, Field(ge=0.0, le=500.0)] = 2.0
     exclusion_zones: Annotated[
         list[Annotated[list[list[StrictNum]], Field(min_length=3, max_length=64)]],
@@ -63,12 +64,12 @@ class DesignSelectorSiteSpec(_StrictModel):
     def _require_one_site_source(self):
         provided = [
             name
-            for name in ("site_polygon", "dxf_name", "gis_name", "site_dimensions_m", "site_area_m2")
+            for name in ("site_polygon", "dxf_name", "gis_name", "site_dimensions_m", "site_area_m2", "planes")
             if getattr(self, name) is not None
         ]
         if len(provided) != 1:
             raise ValueError(
-                "site requires exactly one of: site_polygon, dxf_name, gis_name, site_dimensions_m, or site_area_m2 "
+                "site requires exactly one of: site_polygon, dxf_name, gis_name, site_dimensions_m, site_area_m2, or planes "
                 f"(got {provided or 'none'})"
             )
         if self.dxf_name is None and (self.dxf_layers is not None or self.dxf_unit_scale is not None):

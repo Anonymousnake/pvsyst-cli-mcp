@@ -200,6 +200,8 @@ class ReportRequest:
     sld_output_name: str | None = None
     calendar: dict[str, Any] | None = None
     house_run_manifest: str | None = None
+    meter_comparison: dict[str, Any] | None = None
+    meter_settlement: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -9,6 +9,7 @@ from typing import Any
 from pvsyst_auto.contracts.jobs import BackgroundJobUnsupportedError, JobTargetSet
 from pvsyst_auto.project.paths import project_name, safe_filename, variant_id
 from pvsyst_auto.workflows._design_outputs import design_job_targets
+from pvsyst_auto.workflows._feasibility_house import house_manifest_name
 from pvsyst_auto.workflows._job_targets import _targets
 from pvsyst_auto.workflows._sim_job_store import workspace_root
 from pvsyst_auto.workflows._sim_jobs import poll_sim_job, submit_sim_job
@@ -82,6 +83,10 @@ def feasibility_job_targets(workspace: Path, spec_dict: dict) -> JobTargetSet:
     root = workspace_root(workspace)
     paths, families = [], []
     design = spec.get("design")
+    if spec.get("house_run_manifest") is not None:
+        house_manifest_name(spec["house_run_manifest"])
+        if design is not None or spec.get("existing_csv") is not None:
+            raise ValueError("Provide exactly one feasibility baseline source")
     if design is not None:
         layout = design.get("ground_layout") or {}
         if design.get("zones") is not None or len(layout.get("sub_orientations") or ()) > 8:

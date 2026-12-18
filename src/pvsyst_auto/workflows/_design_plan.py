@@ -165,6 +165,10 @@ def plan_design_options(
 
         for idx_c, preset in enumerate(presets, start=1):
             label, arch = str(preset["label"]).strip(), preset["architecture"]
+            if site_ctx.get("planes") is not None and not is_roof_architecture(arch):
+                rejected.append({"label": label, "architecture": arch, "code": "UNSUPPORTED_OPTION",
+                                 "reason": "site.planes supports only roof_flat_tilted, roof_flat_dome, or roof_flush"})
+                continue
             cost_cfg = arch_costs[arch]
             if is_roof_architecture(arch):
                 try:

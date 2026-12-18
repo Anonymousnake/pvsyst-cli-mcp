@@ -120,6 +120,24 @@ def engineering_documents(inventory, identity, result, spec, blocks, sidecars, *
     summary = {"run_status": result.get("status"), "native_consumption_verified": result.get("native_consumption_verified") is True,
                "metrics": metrics, "design_evidence": design, **selected(result, ("design_summary", "utility_summary", "scene_summary",
                    "coordinate_frame", "geometry_audit", "diagnostics", "loss_baseline_disclosure", "electrical_shading_output", "native_roof_hourly_outputs"))}
+    supplied = mapping(result.get("meter_validation"))
+    comparison = result.get("meter_comparison", supplied.get("comparison"))
+    settlement = result.get("meter_settlement", supplied.get("settlement"))
+    if comparison is None and settlement is None and supplied:
+        if any(key in supplied for key in ("cycles", "monthly_rows", "tariff_version", "period_totals")):
+            settlement = supplied
+        elif any(key in supplied for key in ("meter_scope", "meter_boundary", "matched_intervals", "paired_intervals")):
+            comparison = supplied
+    if comparison is not None or settlement is not None or supplied:
+        from ._report_meter import build_meter_report_bundle
+        bundle = build_meter_report_bundle(meter_comparison=comparison, meter_settlement=settlement).to_dict()
+        if supplied.get("overall_status", supplied.get("status")) == "blocked":
+            bundle["overall_status"] = "blocked"
+        summary["meter_validation"] = safe_evidence(bundle)
+        write("meter_validation", "engineering/meter_validation.json", summary["meter_validation"])
+    else:
+        # Record absence in the summary without changing legacy inventory coverage.
+        summary["meter_validation"] = {"status": "not_provided"}
     write("engineering_summary", "engineering/summary.json", safe_evidence(summary))
     issues = selected(result, ("warnings", "issues", "recovery"))
     declared = selected(spec, ("scope", "purpose", "year", "target_dc_kw", "tilt", "azimuth", "auto_sizing", "monthly_albedo",

@@ -98,6 +98,7 @@ class FeasibilityStudyRequest(_StrictModel):
 
     study_name: Annotated[StrictStr, Field(min_length=1, max_length=100)]
     design: SingleDesignRequest | None = None
+    house_run_manifest: StrictStr | None = None
     existing_csv: StrictStr | None = None
     existing_project: StrictStr | None = None
     existing_variant: StrictStr | None = None
@@ -335,6 +336,8 @@ def pvsyst_generate_report(
     sld_output_name: StrictStr | None = None,
     calendar: EconomicsCalendarConfig | None = None,
     house_run_manifest: StrictStr | None = None,
+    meter_comparison: dict[StrictStr, Any] | None = None,
+    meter_settlement: dict[StrictStr, Any] | None = None,
 ) -> dict:
     """Use to render an interactive bilingual Plotly HTML engineering report from finished CSVs (use pvsyst_export_engineering_delivery for a ZIP archive).
     Includes monthly yield/PR combo, loss waterfall, typical 24h PV/load/BESS/TOU profile, monthly peak demand shaving, 25-year cumulative cashflow, sensitivity tornado, optional BESS heatmap/Pareto, batch sweep curves, 2D/3D layout maps, diagnostics, print-ready CSS, and optional live-formula .xlsx workbook."""
@@ -369,6 +372,8 @@ def pvsyst_generate_report(
         sld_output_name=sld_output_name,
         **({"calendar": calendar.model_dump(exclude_none=True)} if calendar is not None else {}),
         **({"house_run_manifest": house_run_manifest} if house_run_manifest is not None else {}),
+        **({"meter_comparison": meter_comparison} if meter_comparison is not None else {}),
+        **({"meter_settlement": meter_settlement} if meter_settlement is not None else {}),
     )
 
 
@@ -458,21 +463,49 @@ def pvsyst_run_feasibility_study(
 
 @categorized_tool()
 def pvsyst_compare_design_options(
-    spec: DesignOptionsRequest,
+    spec: DesignOptionsRequest | None = None,
     dry_run: StrictBool = True,
     confirm: StrictBool = False,
     force_rerun: StrictBool = False,
+    background: StrictBool = False,
+    job_id: StrictStr | None = None,
     ctx: Context | None = None,
 ) -> dict:
-    """Use to compare greenfield PV mounting architectures (ground_sheds vs ground_tracker vs ground_dome) on the same site under shared weather, grid limit, and budget (use pvsyst_simulate_design for one chosen architecture).
-    Simulates surviving designs (<= 12 candidates), ranks LCOE/NPV/IRR/yield with differentiated CAPEX/OPEX, and optionally renders a Plotly HTML report. Automatically resumes verified cached candidates unless force_rerun=true."""
+    """Use to compare greenfield PV mounting architectures (ground_sheds/tracker/dome or roof_flat_tilted/dome/flush including multi-elevation planes) under shared weather, grid limit, and budget.
+    Simulates surviving designs (<= 12 candidates), applies evidence gating before selecting recommended_design, and optionally renders a Plotly HTML report. Pass background=true with dry_run=false and confirm=true for long runs, then poll with job_id only."""
+    if job_id is not None:
+        if spec is not None or background or not dry_run or confirm or force_rerun:
+            raise ValueError("When job_id is provided, pass only job_id to poll an existing background design comparison")
+        from pvsyst_auto.workflows._selector_jobs import poll_selector_job
+        return poll_selector_job(cli().workspace, job_id=job_id)
+    if spec is None:
+        raise ValueError("Provide spec to preview/run a design comparison, or job_id to poll an existing background job")
     from pvsyst_auto.workflows.progress import make_progress
     from pvsyst_auto.workflows.design_selector import compare_design_options
 
+    dumped = spec.model_dump(exclude_none=True)
+    current = cli()
+    store = variant_store()
+    if background:
+        if dry_run or not confirm:
+            raise ValueError("background=true requires dry_run=false and confirm=true")
+        from pvsyst_auto.api.runtime import current_runtime
+        from pvsyst_auto.workflows._selector_jobs import submit_selector_job
+        return submit_selector_job(
+            workspace=current.workspace,
+            store=store,
+            spec_dict=dumped,
+            force_rerun=force_rerun,
+            runtime=current_runtime.get(),
+            runner=lambda progress_cb=None: compare_design_options(
+                current, store, spec=dumped, dry_run=False, confirm=True,
+                force_rerun=force_rerun, progress=progress_cb,
+            ),
+        )
     return compare_design_options(
-        cli(),
-        variant_store(),
-        spec=spec.model_dump(exclude_none=True),
+        current,
+        store,
+        spec=dumped,
         dry_run=dry_run,
         confirm=confirm,
         force_rerun=force_rerun,

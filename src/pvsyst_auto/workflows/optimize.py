@@ -28,6 +28,7 @@ from pvsyst_auto.engineering.sizing import suggest_sizing
 from pvsyst_auto.native.cli import VAR_GROUPS, build_sfi, summarize_results
 from pvsyst_auto.scene.native_records import _next_variant_id
 from pvsyst_auto.project.paths import project_name, safe_filename, variant_id, workspace_file
+from pvsyst_auto.workflows._feasibility_house import resolve_feasibility_house_source
 from pvsyst_auto.workflows._run_evidence import evaluate_run_gate
 from pvsyst_auto.workflows._bess_decision import apply_study_ranking, study_bess_gate
 from pvsyst_auto.workflows.bess_optimize import optimize_bess_sizing
@@ -512,10 +513,7 @@ def run_feasibility_study(
     if not study_name or len(study_name) > 100:
         raise ValueError("spec.study_name must be 1..100 characters")
     existing_csv, design_spec = spec.get("existing_csv"), spec.get("design")
-    if not existing_csv and not design_spec:
-        raise ValueError("Provide either spec.design (to simulate) or spec.existing_csv (to reuse an existing baseline CSV)")
-    if existing_csv and design_spec:
-        raise ValueError("Provide spec.design or spec.existing_csv, not both")
+    house = resolve_feasibility_house_source(cli.workspace, spec)
 
     ageing_years: list[int] | None = None
     if (raw_age_yrs := spec.get("ageing_years")) is not None:
@@ -563,7 +561,11 @@ def run_feasibility_study(
     var_name: str | None = spec.get("existing_variant")
     installed_dc_kw: float | None = float(spec["installed_dc_kw"]) if spec.get("installed_dc_kw") is not None else None
 
-    if existing_csv:
+    if house:
+        baseline_csv_path, baseline_csv_name = house["csv_path"], house["csv_name"]
+        proj_name, var_name, installed_dc_kw = house["project"], house["variant"], house["installed_dc_kw"]
+        stages.append(house["stage_entry"])
+    elif existing_csv:
         baseline_csv_path = _resolve_result_csv(ws, existing_csv)
         baseline_csv_name = baseline_csv_path.name
         if installed_dc_kw is None:
@@ -698,6 +700,8 @@ def run_feasibility_study(
     study_rank = (bess_cfg or {}).get("rank_by") or "npv"
     if baseline_csv_name is not None:
         report_scenarios.append({"label": f"{study_name}_Baseline", "csv_name": baseline_csv_name, "project": proj_name, "variant": var_name, "installed_dc_kw": installed_dc_kw})
+        if house:
+            report_scenarios[0]["house_run_manifest"] = house["house_run_manifest"]
         for vc in ((bess_result or {}).get("stage2_verification") or {}).get("verified_comparisons") or ():
             if not vc.get("comparable"):
                 continue
@@ -770,6 +774,9 @@ def run_feasibility_study(
                 p50_p90=study_p50_pass, bess_optimization=bess_result, rank_by=study_rank,
                 language=report_cfg.get("language", "zh"), plotlyjs=report_cfg.get("plotlyjs", "cdn"),
                 thresholds=spec.get("thresholds"), overwrite=bool(report_cfg.get("overwrite", False)), dry_run=dry_run,
+                **({"interactive_3d_name": report_cfg.get("interactive_3d_name")} if house else {}),
+                # A Stage 2 winner has its own variant; never bind its CSV to the baseline manifest.
+                **({"house_run_manifest": house["house_run_manifest"]} if house and len(report_scenarios) == 1 else {}),
                 excel_output_name=excel_name, provenance=spec.get("provenance"), verification_gate=verification_gate,
             )
             eff_rep_gate = (
@@ -785,7 +792,7 @@ def run_feasibility_study(
                 from pvsyst_auto.workflows._delivery_hooks import inject_preconstruction_sheets_into_xlsx
 
                 inject_preconstruction_sheets_into_xlsx(Path(report_result["excel_report_path"]), pareto_opt=pareto_result)
-            if not dry_run and report_cfg.get("interactive_3d_name"):
+            if not dry_run and not house and report_cfg.get("interactive_3d_name"):
                 from pvsyst_auto.workflows._feasibility_advanced import publish_feasibility_analytics_preview
 
                 publish_feasibility_analytics_preview(
@@ -861,6 +868,8 @@ def run_feasibility_study(
         "simulation": sim_result, "diagnostics": diag_result, "tou_schedule": tou_result,
         "bess_optimization": bess_result, "economics": econ_result, "report": report_result,
     }
+    if house:
+        out["house_run_binding"] = {k: v for k, v in house.items() if k not in ("csv_path", "stage_entry")}
     if tmy_result is not None:
         out["tmy_synthesis"] = tmy_result
     if pareto_result is not None:

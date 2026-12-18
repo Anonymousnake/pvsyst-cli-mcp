@@ -16,83 +16,11 @@ from pvsyst_auto.native.cli import parse_batch_results
 from pvsyst_auto.project.paths import safe_filename, workspace_file
 from pvsyst_auto.results import IRRAD_UNIT_KIND, RegularResultCsv, iter_aligned_result_rows, resolve_load_step
 from pvsyst_auto.validation import finite_number as _finite
+from pvsyst_auto.workflows._report_i18n import _I18N
 from pvsyst_auto.workflows.bess_dispatch import format_bess_accounting_html
 from pvsyst_auto.workflows.report_layout import build_layout_figures, resolve_report_layout
 
 _PR_SCALE = {"ratio": 1.0, "%": 0.01}
-
-_I18N = {
-    "zh": {
-        "subtitle": "光伏系统工程仿真与经济性交互报告", "generated_at": "生成时间",
-        "scenarios_count": "方案数量", "primary_label": "主展示方案",
-        "kpi_yield": "首年发电量", "kpi_specific": "等效利用小时", "kpi_pr": "加权 PR",
-        "kpi_lcoe": "度电成本 LCOE", "kpi_npv": "净现值 NPV", "kpi_irr": "内部收益率 IRR",
-        "kpi_equity_irr": "资本金 IRR", "kpi_min_dscr": "最低偿债备付率 DSCR",
-        "kpi_payback": "静态回收期", "kpi_demand_savings": "年需量电费节省", "kpi_diag": "物理诊断",
-        "status_ok": "诊断通过", "status_review": "需工程复核",
-        "sec_monthly": "月度发电量与性能比 (PR)", "sec_losses": "光伏系统能量损失瀑布图",
-        "sec_typical_day": "典型 24 小时功率与分时电价曲线", "sec_demand": "两部制月度最大需量削峰对比",
-        "sec_cashflow": "全生命周期累计现金流与财务对比", "sec_sensitivity": "财务敏感性分析龙卷风图 (NPV)",
-        "sec_bess_opt": "光储容量寻优收益热力图与 Pareto 前沿", "sec_batch_sweep": "参数扫描寻优曲线 (批处理结果)",
-        "sec_p50": "发电量超越概率分布 (P50 / P75 / P90 / P99)",
-        "kpi_p90_yield": "P90 年发电量", "kpi_uncertainty": "综合不确定度",
-        "kpi_p90_dscr": "P90 最低 DSCR", "kpi_p90_llcr": "P90 LLCR",
-        "p50_prob_axis": "超越概率 P (%)", "p50_yield_axis": "年发电量 (kWh)",
-        "sec_layout_2d": "场址总平面布置与阵列分布图 (2D)", "sec_layout_3d": "三维地形与光伏阵列预览图 (3D)",
-        "batch_opt_label": "最优点", "sec_ranking": "多方案综合排名对比表", "sec_diag": "物理与时序诊断明细",
-        "demand_base": "基准最大需量 (kW)", "demand_actual": "加装光储后最大需量 (kW)",
-        "sens_factor_labels": {"tariff": "电价水平", "capex": "初始投资 CAPEX", "yield": "年发电量 / 辐照", "degradation": "衰减率"},
-        "sens_low": "下调", "sens_high": "上调",
-        "bess_cap_axis": "储能容量 (kWh)", "bess_pcs_axis": "PCS 功率 (kW)",
-        "bess_pareto_capex": "总投资 CAPEX", "bess_pareto_metric": "净现值 NPV",
-        "no_findings": "未检出异常告警，所有物理与时序指标均处于正常阈值内。",
-        "col_rank": "排名", "col_scenario": "方案", "col_yield": "首年发电 (kWh)",
-        "col_pr": "加权 PR (%)", "col_capex": "总投资 CAPEX", "col_lcoe": "LCOE",
-        "col_npv": "NPV", "col_irr": "IRR (%)", "col_payback": "回收期 (年)",
-        "col_sev": "严重级", "col_code": "诊断码", "col_metric": "指标", "col_obs": "实测 / 阈值", "col_msg": "说明与建议",
-        "months": ["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月"],
-        "wf_array": "阵列直流输出 (EArray)", "wf_clip": "逆变器超功率限发 (-IL_Pmax)",
-        "wf_vlim": "电压/电流限制损失 (-IL_V/I)", "wf_shd": "电学阴影失配 (-ShdElec)",
-        "wf_curt": "电网限发 (-EGrdLim)", "wf_other": "逆变转换及其他损益", "wf_grid": "上网/可用交流电量 (E_Grid)",
-        "yr_unit": "年", "hour_axis": "小时 (0..23)", "power_axis": "平均功率 (kW)",
-        "tariff_axis": "电价", "cum_nom": "累计名义现金流", "cum_disc": "累计折现现金流",
-    },
-    "en": {
-        "subtitle": "PV Engineering Simulation & Financial Interactive Report", "generated_at": "Generated",
-        "scenarios_count": "Scenarios", "primary_label": "Primary scenario",
-        "kpi_yield": "Year-1 Yield", "kpi_specific": "Specific Yield", "kpi_pr": "Weighted PR",
-        "kpi_lcoe": "LCOE", "kpi_npv": "NPV", "kpi_irr": "IRR",
-        "kpi_equity_irr": "Equity IRR", "kpi_min_dscr": "Min DSCR",
-        "kpi_payback": "Simple Payback", "kpi_demand_savings": "Annual Demand Savings", "kpi_diag": "Diagnostics",
-        "status_ok": "Healthy", "status_review": "Needs Review",
-        "sec_monthly": "Monthly Generation & Performance Ratio (PR)", "sec_losses": "PV Energy Loss Waterfall",
-        "sec_typical_day": "Typical 24-Hour Power & TOU Tariff Profile", "sec_demand": "Monthly Peak Demand Shaving Comparison",
-        "sec_cashflow": "Lifetime Cumulative Cashflow & Financial Comparison", "sec_sensitivity": "Financial Sensitivity Tornado Chart (NPV)",
-        "sec_bess_opt": "PV+BESS Sizing Heatmap & Pareto Frontier", "sec_batch_sweep": "Parametric Batch Sweep Curves",
-        "sec_p50": "Annual Yield Exceedance Probability (P50 / P75 / P90 / P99)",
-        "kpi_p90_yield": "P90 Yield", "kpi_uncertainty": "Combined Uncertainty",
-        "kpi_p90_dscr": "P90 Min DSCR", "kpi_p90_llcr": "P90 LLCR",
-        "p50_prob_axis": "Exceedance Probability P (%)", "p50_yield_axis": "Annual Yield (kWh)",
-        "sec_layout_2d": "Site Plan-View & PV Array Layout (2D)", "sec_layout_3d": "3D Terrain & PV Array Preview (3D)",
-        "batch_opt_label": "Optimum", "sec_ranking": "Multi-Scenario Ranking Summary", "sec_diag": "Physics & Time-Series Diagnostics",
-        "demand_base": "Baseline Peak Demand (kW)", "demand_actual": "Post-PV/BESS Peak Demand (kW)",
-        "sens_factor_labels": {"tariff": "Tariff Rate", "capex": "Initial CAPEX", "yield": "Annual Yield / Irradiance", "degradation": "Degradation Rate"},
-        "sens_low": "Downside", "sens_high": "Upside",
-        "bess_cap_axis": "BESS Energy (kWh)", "bess_pcs_axis": "PCS Power (kW)",
-        "bess_pareto_capex": "Total CAPEX", "bess_pareto_metric": "NPV",
-        "no_findings": "No anomalies detected; all physics and time-series checks are within thresholds.",
-        "col_rank": "Rank", "col_scenario": "Scenario", "col_yield": "Year-1 Yield (kWh)",
-        "col_pr": "Weighted PR (%)", "col_capex": "CAPEX", "col_lcoe": "LCOE",
-        "col_npv": "NPV", "col_irr": "IRR (%)", "col_payback": "Payback (yr)",
-        "col_sev": "Severity", "col_code": "Code", "col_metric": "Metric", "col_obs": "Observed / Threshold", "col_msg": "Details & Recommendations",
-        "months": ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
-        "wf_array": "DC Array Energy (EArray)", "wf_clip": "Inverter Clipping (-IL_Pmax)",
-        "wf_vlim": "Voltage/Current Limits (-IL_V/I)", "wf_shd": "Electrical Shading (-ShdElec)",
-        "wf_curt": "Grid Curtailment (-EGrdLim)", "wf_other": "Inverter Conversion & Balance", "wf_grid": "Net AC Grid Energy (E_Grid)",
-        "yr_unit": "yr", "hour_axis": "Hour of Day (0..23)", "power_axis": "Average Power (kW)",
-        "tariff_axis": "Tariff", "cum_nom": "Cumulative Nominal Cashflow", "cum_disc": "Cumulative Discounted Cashflow",
-    },
-}
 
 
 def _resolve_csv(workspace: Path | None, csv_name: str) -> Path:
@@ -576,6 +504,12 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
         suppress_econ=suppress_econ, bess_optimization=options.bess_optimization,
         rank_by=options.rank_by, financial=options.financial, primary_label=primary["label"],
     )
+    meter_bundle = None
+    if options.meter_comparison is not None or options.meter_settlement is not None:
+        from pvsyst_auto.workflows._report_meter import build_meter_report_bundle
+        meter_bundle = build_meter_report_bundle(
+            meter_comparison=options.meter_comparison, meter_settlement=options.meter_settlement,
+        )
     if options.dry_run:
         return {
             "status": "ready", "dry_run": True, "report_path": str(out_path), "verification_gate": active_gate,
@@ -586,6 +520,7 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
             "is_monthly_calendar": bool(prelim_fin_model and prelim_fin_model.is_monthly_calendar),
             "has_layout_2d": fig_layout_2d is not None, "has_layout_3d": fig_layout_3d is not None,
             "has_excel_report": excel_path is not None,
+            **({"has_meter_validation": True, "meter_validation_status": meter_bundle.overall_status} if meter_bundle is not None else {}),
         }
 
     js_first, js_used = (True if options.plotlyjs == "embed" else "cdn"), False
@@ -847,6 +782,10 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
     bess_banner_html = "" if suppress_econ else render_bess_selection_banner_html(financial_model, language=options.language)
     dual_acct_html = "" if suppress_econ else render_dual_accounting_html(select_bess_accounting_breakdown(financial_model, options.bess_optimization), language=options.language)
     monthly_cal_html = "" if suppress_econ else render_monthly_calendar_html(financial_model, language=options.language)
+    meter_html = ""
+    if meter_bundle is not None:
+        from pvsyst_auto.workflows._report_meter import render_meter_report_html
+        meter_html = render_meter_report_html(meter_bundle, language=options.language)
     ranking_section = (
         f"<section class='card'><h2>{html.escape(t['sec_ranking'])}</h2><p class='badge badge-high'>Diagnostic Only — Headline investment ranking suppressed due to red gate blockers.</p></section>"
         if suppress_econ else f"<section class='card'><h2>{html.escape(t['sec_ranking'])}</h2>{ranking_table}</section>"
@@ -870,14 +809,14 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
   @media print {{ body {{ background:#fff; }} .card {{ break-inside:avoid; box-shadow:none; }} }}
 </style></head><body><div class="wrap">
   <header><div><h1>{html.escape(options.title)}</h1><div class="sub">{html.escape(t["subtitle"])} · {html.escape(t["generated_at"])}: {generated} · {html.escape(t["scenarios_count"])}: {len(parsed_scenarios)}{primary_meta}</div></div><span class="badge {badge_cls}">{html.escape(badge_txt)}</span></header>
-  {gate_html}{ab_html}<div class="kpi-grid">{kpi_html}</div>{warn_html}{bess_banner_html}{dual_acct_html}{monthly_cal_html}{charts_html}{ranking_section}<section class="card"><h2>{html.escape(t["sec_diag"])}</h2>{diag_html}</section>
+  {gate_html}{ab_html}<div class="kpi-grid">{kpi_html}</div>{warn_html}{bess_banner_html}{dual_acct_html}{monthly_cal_html}{meter_html}{charts_html}{ranking_section}<section class="card"><h2>{html.escape(t["sec_diag"])}</h2>{diag_html}</section>
 </div></body></html>"""
     from pvsyst_auto.workflows.excel_report import publish_staged_report_files
     from pvsyst_auto.workflows.preview_html import render_report_preview_html_staged
     prev_doc, prev_meta = render_report_preview_html_staged(preview_path=preview_3d_path, workspace=options.workspace, title=options.title, layout_preview=(resolved_layout or options.layout_preview), primary_csv_paths=primary.get("csv_paths"), primary_csv_weights=primary.get("csv_weights"), spot_dispatch=(options.bess_optimization.get("spot_dispatch_telemetry") if isinstance(options.bess_optimization, dict) else None), language=options.language, gate_blocked=suppress_econ)
     excel_meta = publish_staged_report_files(
         html_doc=doc, html_path=out_path, excel_path=excel_path, overwrite=options.overwrite,
-        excel_kwargs=({"title": options.title, "language": options.language, "parsed_scenarios": parsed_scenarios, "primary": primary, "econ_result": econ_result, "financial": options.financial, "bess_optimization": options.bess_optimization, "display_ranking": display_ranking, "report_warnings": all_w, "financial_model": financial_model, "verification_gate": active_gate, "electrical_bom": options.electrical_bom} if excel_path is not None else None),
+        excel_kwargs=({"title": options.title, "language": options.language, "parsed_scenarios": parsed_scenarios, "primary": primary, "econ_result": econ_result, "financial": options.financial, "bess_optimization": options.bess_optimization, "display_ranking": display_ranking, "report_warnings": all_w, "financial_model": financial_model, "verification_gate": active_gate, "electrical_bom": options.electrical_bom, **({"meter_bundle": meter_bundle} if meter_bundle is not None else {})} if excel_path is not None else None),
     )
     if prev_doc is not None and preview_3d_path is not None:
         preview_3d_path.parent.mkdir(parents=True, exist_ok=True); preview_3d_path.write_text(prev_doc, encoding="utf-8")
@@ -892,6 +831,7 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
         "has_excel_report": excel_path is not None,
         "best_scenario": None if suppress_econ else best_label,
         **({"verification_gate": active_gate, "confidence_tier": active_gate["confidence_tier"], "allow_investment_conclusion": active_gate["allow_investment_conclusion"]} if active_gate else {}),
+        **({"has_meter_validation": True, "meter_validation_status": meter_bundle.overall_status, "meter_validation": meter_bundle.to_dict()} if meter_bundle is not None else {}),
         **({"warnings": all_w} if all_w else {}),
     }
     from pvsyst_auto.workflows.sld_export import maybe_export_report_sld
