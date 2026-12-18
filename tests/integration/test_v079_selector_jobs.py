@@ -30,7 +30,7 @@ class SelectorJobs(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()
         (self.root / "Projects").mkdir()
         self.server = create_mcp_server("expert", config=ServerConfig(sys.executable, self.root))
         from pvsyst_auto.workflows.design_selector import compare_design_options
@@ -115,7 +115,7 @@ class SelectorJobs(unittest.IsolatedAsyncioTestCase):
         import os
 
         with tempfile.TemporaryDirectory() as temp:
-            ws = init_workspace(Path(temp) / "PVsyst8.1_Data")
+            ws = init_workspace(Path(temp).resolve() / "PVsyst8.1_Data")
             _write_pan_and_ond(ws)
             _write_site_and_met(ws)
             fake = _DesignSelectorCli(ws)
