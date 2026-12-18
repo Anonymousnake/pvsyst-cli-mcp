@@ -442,8 +442,10 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
     raw_by_label: dict[str, dict[str, Any]] = {}
     seen_labels: set[str] = set()
     for idx_s, sc in enumerate(options.scenarios):
-        if not isinstance(sc, dict):
-            raise ValueError(f"scenarios[{idx_s}] must be an object")
+        if not isinstance(sc, dict): raise ValueError(f"scenarios[{idx_s}] must be an object")
+        if sc.get("house_run_manifest") or (idx_s == 0 and options.house_run_manifest and not sc.get("csv_name") and not sc.get("csv_names")):
+            from pvsyst_auto.workflows._report_run import resolve_scenario_house_run
+            sc = resolve_scenario_house_run(options.workspace, sc, default_manifest=options.house_run_manifest if idx_s == 0 else None)
         label = str(sc.get("label") or f"Scenario_{idx_s + 1}").strip()
         if label in seen_labels:
             raise ValueError(f"Duplicate scenario label {label!r}; scenario labels must be unique")
@@ -484,7 +486,7 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
         parsed_scenarios.append({
             "label": label, "csv_name": csv_label, "csv_paths": csv_paths, "csv_weights": weights if csv_names else None,
             "project": proj, "variant": var, "capex_total": sc.get("capex_total"), "installed_dc_kw": sc.get("installed_dc_kw"),
-            "battery_kwh": sc.get("battery_kwh"), "layout_preview": sc.get("layout_preview"), "include_3d_layout": bool(sc.get("include_3d_layout", False)),
+            "battery_kwh": sc.get("battery_kwh"), "layout_preview": sc.get("layout_preview"), "include_3d_layout": bool(sc.get("include_3d_layout", False)), "house_run_manifest": sc.get("house_run_manifest"),
             "stats": csv_stats, "diagnostics": diag, "strict_diagnostics": strict_diag,
         })
         for k in ("installed_dc_kw", "battery_kwh", "pcs_kw", "capex_total", "annual_opex", "replacement_events", "uncertainty", "compare_to", "reference_ghi_kwh_m2"):
@@ -560,6 +562,7 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
         primary_scenario=primary, all_scenarios=parsed_scenarios,
         top_layout_preview=options.layout_preview, top_include_3d=options.include_3d_layout,
         store=options.store, workspace=options.workspace, dry_run=options.dry_run,
+        **({"top_house_run_manifest": options.house_run_manifest} if options.house_run_manifest is not None else {}),
     )
     fig_layout_2d, fig_layout_3d = build_layout_figures(
         resolved_layout, language=options.language, include_3d=eff_include_3d, palette=palette,

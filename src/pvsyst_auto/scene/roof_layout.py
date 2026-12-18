@@ -8,12 +8,13 @@ from typing import Any
 
 from pvsyst_auto.scene.dxf_import import parse_ascii_dxf
 from pvsyst_auto.scene.exclusions import (
-    polygon_area,
     validate_exclusion_zones,
 )
 from pvsyst_auto.scene.reader import validate_site_polygon
 from pvsyst_auto.scene.roof_geometry import (
     layout_coordinate_transform,
+    net_polygon_area_2d,
+    signed_area_2d,
     ensure_ccw,
     extract_mesh_roof_surface,
     extrude_roof_prism,
@@ -282,6 +283,8 @@ def plan_roof_auto_layout(
     existing_obstacles: list[dict[str, Any]] | None = None,
     shading_mode: str | None = None,
     exact_modules_by_orient: dict[int, int] | None = None,
+    _block_selector=None,
+    _world_pivot=None,
 ) -> dict[str, Any]:
     """Auto-plan rooftop house meshes, parapet obstacles, placed tables, and string_layout."""
     mode = str(auto_layout.get("mode") or "roof_flat_tilted")
@@ -385,6 +388,13 @@ def plan_roof_auto_layout(
     cx = sum(p[0] for p in poly_world) / len(poly_world)
     cy = sum(p[1] for p in poly_world) / len(poly_world)
 
+    if _world_pivot is not None:
+        ox, oy = mesh_ctx["origin_3d"][:2] if mesh_ctx else (0, 0)
+        cx, cy = _world_pivot[0] - ox, _world_pivot[1] - oy
+    select = _block_selector or _target_modules_for_blocks
+    # Multi-plane wiring is assigned after all planes have been packed.
+    wire = _build_string_layout if _block_selector is None else lambda *a, **kw: ([], 0)
+
     placed_tables: list[dict[str, Any]] = []
     support_meshes: list[dict[str, Any]] = []
     orient_specs: list[dict[str, Any]] = []
@@ -406,7 +416,7 @@ def plan_roof_auto_layout(
             poly_world, cutouts=all_cutouts, setback_m=pack_setback_m, cell_w=cell_w, cell_along=cell_along_pack,
             column_spacing_m=col_sp, row_pitch_m=row_pitch, merge_rows=True, max_table_columns=max_table_cols, max_tables=max_tables,
         )
-        trimmed = _target_modules_for_blocks(
+        trimmed = select(
             raw_blocks, n_mod_serie=n_mod_serie,
             exact_total=(exact_modules_by_orient.get(1) if exact_modules_by_orient else None),
             target_dc_kw=target_dc_kw, module_wp=mod_wp, col_step_u=col_step_u, max_tables=max_tables, orient_label="Flush roof",
@@ -444,7 +454,7 @@ def plan_roof_auto_layout(
                 })
             house_out = {"kind": "mesh", "meshes": [slab, surface]}
         orient_specs = [{"id": 1, "tilt_deg": roof_tilt, "azimuth_deg": roof_azim}]
-        string_tables, n_str = _build_string_layout(placed_tables, subarray_id=1, modules_per_string=n_mod_serie)
+        string_tables, n_str = wire(placed_tables, subarray_id=1, modules_per_string=n_mod_serie)
         subarray_specs = [{"subarray_id": 1, "orientation_id": 1, "n_mod_serie": n_mod_serie, "n_string_ch": n_str}]
 
     elif mode == "roof_flat_tilted":
@@ -490,7 +500,7 @@ def plan_roof_auto_layout(
                 poly_arr, cutouts=cutouts_arr, setback_m=pack_setback_m, cell_w=cell_w, cell_along=down_m,
                 column_spacing_m=col_sp, row_pitch_m=row_pitch, merge_rows=False, max_table_columns=max_table_cols, max_tables=max_tables,
             )
-        trimmed = _target_modules_for_blocks(
+        trimmed = select(
             raw_blocks, n_mod_serie=n_mod_serie,
             exact_total=(exact_modules_by_orient.get(1) if exact_modules_by_orient else None),
             target_dc_kw=target_dc_kw, module_wp=mod_wp, col_step_u=col_step_u, max_tables=max_tables, orient_label="Flat tilted roof",
@@ -527,7 +537,7 @@ def plan_roof_auto_layout(
         if abs(rot_delta) > 1e-6 and user_obstacles:
             user_obstacles = rotate_obstacles_xy(user_obstacles, off_x + cx, off_y + cy, rot_delta)
         orient_specs = [{"id": 1, "tilt_deg": arr_tilt, "azimuth_deg": arr_azim}]
-        string_tables, n_str = _build_string_layout(placed_tables, subarray_id=1, modules_per_string=n_mod_serie)
+        string_tables, n_str = wire(placed_tables, subarray_id=1, modules_per_string=n_mod_serie)
         subarray_specs = [{"subarray_id": 1, "orientation_id": 1, "n_mod_serie": n_mod_serie, "n_string_ch": n_str}]
 
     else:  # roof_flat_dome: East (id=1, rot=0 in house frame) + West (id=2, rot=-180) paired along Y
@@ -580,7 +590,7 @@ def plan_roof_auto_layout(
         exact_w = exact_modules_by_orient.get(2) if exact_modules_by_orient else None
         if exact_e is not None and exact_w is not None and exact_e != exact_w:
             raise ValueError("roof_flat_dome expects equal East and West module totals")
-        trimmed_pairs = _target_modules_for_blocks(
+        trimmed_pairs = select(
             pair_blocks, n_mod_serie=n_mod_serie, exact_total=exact_e,
             target_dc_kw=(float(target_dc_kw) * 0.5 if target_dc_kw is not None else None),
             module_wp=mod_wp, col_step_u=col_step_u, max_tables=half_tables, orient_label="E-W roof dome face",
@@ -635,8 +645,8 @@ def plan_roof_auto_layout(
             {"id": 1, "tilt_deg": arr_tilt, "azimuth_deg": east_az},
             {"id": 2, "tilt_deg": arr_tilt, "azimuth_deg": west_az},
         ]
-        st_e, n_str_e = _build_string_layout(east_tables, subarray_id=1, modules_per_string=n_mod_serie, start_string_id=1)
-        st_w, n_str_w = _build_string_layout(west_tables, subarray_id=2, modules_per_string=n_mod_serie, start_string_id=n_str_e + 1)
+        st_e, n_str_e = wire(east_tables, subarray_id=1, modules_per_string=n_mod_serie, start_string_id=1)
+        st_w, n_str_w = wire(west_tables, subarray_id=2, modules_per_string=n_mod_serie, start_string_id=n_str_e + 1)
         string_tables = st_e + st_w
         subarray_specs = [
             {"subarray_id": 1, "orientation_id": 1, "n_mod_serie": n_mod_serie, "n_string_ch": n_str_e},
@@ -650,7 +660,9 @@ def plan_roof_auto_layout(
     resolved_shading = shading_mode or ("module_layout" if len(placed_tables) <= MAX_ROOF_TABLES else "linear")
     total_modules = sum(t["module_rows"] * t["module_columns"] for t in placed_tables)
     dc_kw_total = round(total_modules * mod_wp / 1000.0, 4)
-    roof_area = round(polygon_area(poly_world), 2)
+    gross_area = round(abs(signed_area_2d(poly_world)), 2)
+    area_holes = all_cutouts[:len(excl_polys)] + (mesh_ctx.get("hole_polygons_uv", []) if mesh_ctx else [])
+    roof_area = round(net_polygon_area_2d(poly_world, area_holes), 2)
     coll_area = round(total_modules * mod_w * mod_l, 2)
     # Capture the final (possibly optimized) orientation while the packing basis
     # is still available. Keep this evidence separate from the authored request.
@@ -666,7 +678,7 @@ def plan_roof_auto_layout(
         transform["dome_axis_azimuth_deg"] = anchor_azim
     summary = {
         "coordinate_transform": copy.deepcopy(transform),
-        "mode": mode, "roof_source": source_kind, "roof_area_m2": roof_area, "setback_m": round(pack_setback_m, 3),
+        "mode": mode, "roof_source": source_kind, "roof_gross_area_m2": gross_area, "roof_area_m2": roof_area, "setback_m": round(pack_setback_m, 3),
         "parapet_wall_count": len(parapets), "table_count": len(placed_tables),
         "total_modules": total_modules, "modules_per_string": n_mod_serie, "total_strings": total_modules // n_mod_serie,
         "installed_dc_kw": dc_kw_total, "collector_area_m2": coll_area,

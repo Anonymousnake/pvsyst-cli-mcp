@@ -436,21 +436,18 @@ def pvsyst_run_simulation(
     )
 
 
-@categorized_tool(meta={"ui": {"resourceUri": "ui://pvsyst/preview/latest"}})
-def pvsyst_simulate_design(
+def _simulate_design_sync(
     spec: SingleDesignRequest,
-    dry_run: StrictBool = True,
-    verbose: StrictBool = False,
-    preview_html_name: StrictStr | None = None,
-    dxf_output_name: StrictStr | None = None,
-    sld_output_name: StrictStr | None = None,
-    apply_cabling_feedback: StrictBool = False,
-    cabling_options: dict[StrictStr, Any] | None = None,
-    ctx: Context | None = None,
+    *,
+    dry_run: bool,
+    verbose: bool,
+    preview_html_name: str | None,
+    dxf_output_name: str | None,
+    sld_output_name: str | None,
+    apply_cabling_feedback: bool,
+    cabling_options: dict[str, Any] | None,
+    ctx: Context | None,
 ) -> dict:
-    """Use as the default end-to-end entry for ONE new greenfield project (fixed_unshaded_grid, ground_sheds, ground_tracker, ground_dome, or stand_alone off-grid; use pvsyst_run_house_task for 3D rooftop houses).
-    Combines component lookup, zero-template synthesis, sizing, optional 3D terrain/bifacial/MV-HV transformers, weather acquisition/preparation, full-year simulation, optional 3D WebGL preview (preview_html_name), and AutoCAD DXF/SLD export with 3D cabling-loss closed-loop re-simulation (apply_cabling_feedback=true).
-    For reconstruction use purpose=as_built with explicit strings. Use design_sources for labelled documents, XLSX, project files and vision excerpts. inspect_only reviews a bundle without execution. Use network for physical wiring and loss_model for mounting, cable routes and evidence-based trials."""
     from pvsyst_auto.workflows.progress import make_progress
     prog = make_progress(ctx)
     if spec.iteration or spec.delivery_zip is not None:
@@ -598,6 +595,62 @@ def pvsyst_simulate_design(
                 solved_preview_scene=(solved_preview_scene or None),
             ))
     return with_evidence(res)
+
+
+@categorized_tool(meta={"ui": {"resourceUri": "ui://pvsyst/preview/latest"}})
+def pvsyst_simulate_design(
+    spec: SingleDesignRequest | None = None,
+    dry_run: StrictBool = True,
+    verbose: StrictBool = False,
+    preview_html_name: StrictStr | None = None,
+    dxf_output_name: StrictStr | None = None,
+    sld_output_name: StrictStr | None = None,
+    apply_cabling_feedback: StrictBool = False,
+    cabling_options: dict[StrictStr, Any] | None = None,
+    background: StrictBool = False,
+    job_id: StrictStr | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Use as the default end-to-end entry for ONE new greenfield project (fixed_unshaded_grid, ground_sheds, ground_tracker, ground_dome, or stand_alone off-grid; use pvsyst_run_house_task for 3D rooftop houses).
+    Combines component lookup, zero-template synthesis, sizing, optional 3D terrain/bifacial/MV-HV transformers, weather acquisition/preparation, full-year simulation, optional 3D WebGL preview (preview_html_name), and AutoCAD DXF/SLD export with 3D cabling-loss closed-loop re-simulation (apply_cabling_feedback=true).
+    Pass background=true with dry_run=false for long runs, then poll with job_id only."""
+    if job_id is not None:
+        if (spec is not None or background or not dry_run or verbose or preview_html_name is not None
+                or dxf_output_name is not None or sld_output_name is not None
+                or apply_cabling_feedback or cabling_options is not None):
+            raise ValueError("When job_id is provided, pass only job_id to poll an existing background design job")
+        from pvsyst_auto.workflows._design_jobs import poll_design_job
+        return poll_design_job(cli().workspace, job_id=job_id)
+    if spec is None:
+        raise ValueError("Provide spec to preview/simulate a design, or job_id to poll an existing background job")
+    if background:
+        if dry_run:
+            raise ValueError("background=true requires dry_run=false")
+        from pvsyst_auto.api.runtime import current_runtime
+        from pvsyst_auto.workflows._design_jobs import submit_design_job
+        current = cli()
+        spec_dump = spec.model_dump(exclude_none=True)
+        extras = dict(
+            preview_html_name=preview_html_name, dxf_output_name=dxf_output_name,
+            sld_output_name=sld_output_name, apply_cabling_feedback=apply_cabling_feedback,
+            cabling_options=cabling_options, verbose=verbose,
+        )
+        return submit_design_job(
+            workspace=current.workspace,
+            spec_dict=spec_dump,
+            extras=extras,
+            runtime=current_runtime.get(),
+            runner=lambda: _simulate_design_sync(
+                spec, dry_run=False, verbose=verbose, preview_html_name=preview_html_name,
+                dxf_output_name=dxf_output_name, sld_output_name=sld_output_name,
+                apply_cabling_feedback=apply_cabling_feedback, cabling_options=cabling_options, ctx=None,
+            ),
+        )
+    return _simulate_design_sync(
+        spec, dry_run=dry_run, verbose=verbose, preview_html_name=preview_html_name,
+        dxf_output_name=dxf_output_name, sld_output_name=sld_output_name,
+        apply_cabling_feedback=apply_cabling_feedback, cabling_options=cabling_options, ctx=ctx,
+    )
 
 
 

@@ -178,10 +178,29 @@ class RoofParametricSpec(_StrictModel):
     roof_azimuth_deg: Annotated[StrictNum, Field(ge=-180.0, le=180.0)] = 0.0
     setback_m: Annotated[StrictNum, Field(ge=0.0, le=50.0)] | None = None
     exclusion_zones: Annotated[list[Annotated[list[list[StrictNum]], Field(min_length=3, max_length=64)]], Field(max_length=128)] | None = None
+class RoofPlaneSpec(_StrictModel):
+    """One named elevation plane in a bounded multi-plane rooftop auto-layout."""
+    name: Annotated[StrictStr, Field(min_length=1, max_length=64)]
+    length_m: Annotated[StrictNum, Field(gt=0.5, le=2000.0)] | None = None
+    width_m: Annotated[StrictNum, Field(gt=0.5, le=2000.0)] | None = None
+    origin_xy_m: Annotated[list[StrictNum], Field(min_length=2, max_length=2)] | None = None
+    roof_polygon: Annotated[list[list[StrictNum]], Field(min_length=3, max_length=64)] | None = None
+    roof_mesh: StrictStr | None = None
+    eave_height_m: Annotated[StrictNum, Field(gt=0.1, le=500.0)] = 4.0
+    parapet_height_m: Annotated[StrictNum, Field(ge=0.0, le=20.0)] = 0.0
+    parapet_thickness_m: Annotated[StrictNum, Field(gt=0.01, le=5.0)] = 0.25
+    roof_tilt_deg: Annotated[StrictNum, Field(ge=0.0, le=60.0)] = 0.0
+    roof_azimuth_deg: Annotated[StrictNum, Field(ge=-180.0, le=180.0)] = 0.0
+    setback_m: Annotated[StrictNum, Field(ge=0.0, le=50.0)] | None = None
+    exclusion_zones: Annotated[list[Annotated[list[list[StrictNum]], Field(min_length=3, max_length=64)]], Field(max_length=128)] | None = None
+    max_tables: Annotated[StrictInt, Field(ge=1, le=64)] | None = None
+
+
 class RoofAutoLayoutSpec(_StrictModel):
     """Automatic rooftop obstacle-aware PV layout, string trimming, and string_layout wiring."""
     mode: Literal["roof_flush", "roof_flat_tilted", "roof_flat_dome"] = "roof_flat_tilted"
     roof: RoofParametricSpec | None = None
+    planes: Annotated[list[RoofPlaneSpec], Field(min_length=2, max_length=8)] | None = None
     orientation: Literal["portrait", "landscape"] = "portrait"
     tilt_deg: Annotated[StrictNum, Field(gt=0.0, le=60.0)] | None = None
     azimuth_deg: Annotated[StrictNum, Field(ge=-180.0, le=180.0)] | None = None
@@ -199,6 +218,12 @@ class RoofAutoLayoutSpec(_StrictModel):
     latitude_deg: Annotated[StrictNum, Field(ge=-85.0, le=85.0)] | None = None
     auto_optimize_azimuth: StrictBool = False
     offset_search_steps: Annotated[StrictInt, Field(ge=1, le=6)] = 3
+
+    @model_validator(mode="after")
+    def _validate_single_or_multi_plane(self):
+        if self.roof is not None and self.planes is not None:
+            raise ValueError("Provide either auto_layout.roof or auto_layout.planes, not both")
+        return self
 class RoofEvidenceSource(_StrictModel):
     """Caller-supplied provenance. Reference is a citation label, never an input path to open."""
     subject: Literal["roof_geometry", "layout", "electrical", "obstacles", "equipment", "weather", "losses"]

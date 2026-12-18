@@ -7,7 +7,7 @@ from typing import Any
 
 from pvsyst_auto.pvobject import objects
 from pvsyst_auto.project.paths import project_path
-from pvsyst_auto.scene.author import obstacle_profiles
+from pvsyst_auto.workflows._preview_scene import audit_for, mesh_collection, wiring_for
 from pvsyst_auto.scene.terrain import build_terrain_mesh, triangulate_2d
 from pvsyst_auto.validation import finite_number as _finite
 
@@ -395,35 +395,7 @@ def _normalize_zones(raw_zones: Any) -> list[dict[str, Any]]:
 
 
 def _normalize_obstacles_for_plot(raw_obs: Any) -> list[dict[str, Any]]:
-    if raw_obs is None:
-        return []
-    if not isinstance(raw_obs, list):
-        raise ValueError("layout_preview.obstacles must be a list")
-    if not raw_obs:
-        return []
-    meshes_or_trees: list[dict[str, Any]] = []
-    to_author: list[dict[str, Any]] = []
-    for idx, obs in enumerate(raw_obs):
-        if not isinstance(obs, dict):
-            raise ValueError(f"layout_preview.obstacles[{idx}] must be an object")
-        if obs.get("kind") == "tree":
-            orig = _as_pt3(obs.get("origin_m"), f"layout_preview.obstacles[{idx}].origin_m")
-            top_h = _finite(obs.get("top_height_m"), f"layout_preview.obstacles[{idx}].top_height_m", positive=True)
-            crown_d = _finite(obs.get("crown_diameter_m"), f"layout_preview.obstacles[{idx}].crown_diameter_m", positive=True)
-            base_tree = {**obs, "origin_m": list(orig), "top_height_m": top_h, "crown_diameter_m": crown_d}
-            if "vertices" in obs:
-                validated_mesh = _validate_mesh_dict(base_tree, f"layout_preview.obstacles[{idx}]")
-                meshes_or_trees.append({**base_tree, **validated_mesh})
-            elif "middle_height_m" not in obs:
-                meshes_or_trees.append(base_tree)
-            else:
-                to_author.append(obs)
-        elif "vertices" in obs:
-            meshes_or_trees.append(_validate_mesh_dict(obs, f"layout_preview.obstacles[{idx}]"))
-        else:
-            to_author.append(obs)
-    authored = obstacle_profiles(to_author) if to_author else []
-    return [*meshes_or_trees, *authored]
+    return [{**m.to_dict(), **(m.meta or {})} for m in mesh_collection(raw_obs, [])]
 
 
 def _validate_layout_collections(layout: dict[str, Any]) -> None:
@@ -463,6 +435,7 @@ def resolve_report_layout(
     store: Any,
     workspace: Path | None,
     dry_run: bool = False,
+    top_house_run_manifest: str | None = None,
 ) -> tuple[dict[str, Any] | None, bool, str]:
     """Merge explicit layout_preview and optional VCx pvShading auto-extraction for the primary scenario."""
     include_3d = bool(top_include_3d or primary_scenario.get("include_3d_layout"))
@@ -485,6 +458,11 @@ def resolve_report_layout(
         except (ValueError, OSError, UnicodeError):
             vc_lp = None
 
+    manifest = primary_scenario.get("house_run_manifest") or top_house_run_manifest
+    if manifest:
+        from pvsyst_auto.workflows._report_run import load_house_run_layout, resolve_scenario_house_run
+        resolve_scenario_house_run(workspace, primary_scenario, default_manifest=manifest)
+        vc_lp = {**(vc_lp or {}), **load_house_run_layout(workspace, manifest, store=store)}
     if explicit_lp is None and vc_lp is None:
         return None, include_3d, ""
     if explicit_lp is not None and not isinstance(explicit_lp, dict):
@@ -492,6 +470,12 @@ def resolve_report_layout(
 
     merged: dict[str, Any] = dict(vc_lp or {})
     if explicit_lp:
+        # Caller overrides are configuration, not best-effort observed scene data.
+        if explicit_lp.get("obstacles"):
+            invalid = []
+            mesh_collection(explicit_lp["obstacles"], invalid)
+            if invalid or any(o.get("kind") == "tree" and not o.get("origin_m") for o in explicit_lp["obstacles"]):
+                raise ValueError("Invalid explicit layout_preview.obstacles")
         exp_tpts = explicit_lp.get("terrain_points")
         exp_terr = explicit_lp.get("terrain")
         has_exp_terrain_pts = isinstance(exp_tpts, list) and len(exp_tpts) >= 3
@@ -505,7 +489,10 @@ def resolve_report_layout(
                 continue
             merged[key] = val
     merged["exclusion_zones"] = _normalize_zones(merged.get("exclusion_zones"))
-    merged["obstacles"] = _normalize_obstacles_for_plot(merged.get("obstacles"))
+    skipped = []
+    for key in ("obstacles", "roof_meshes"):
+        merged[key] = [{**m.to_dict(), **(m.meta or {})} for m in mesh_collection(merged.get(key), skipped)]
+    merged["skipped_obstacles"] = skipped
 
     if merged.get("terrain_mesh") is None and isinstance(merged.get("terrain"), dict) and merged["terrain"]:
         try:
@@ -595,7 +582,10 @@ def build_layout_figures(
     site_poly = layout.get("site_polygon") or []
     exclusions = _normalize_zones(layout.get("exclusion_zones"))
     tables = layout.get("tables") or []
-    obstacles = _normalize_obstacles_for_plot(layout.get("obstacles"))
+    obstacles = _normalize_obstacles_for_plot([*(layout.get("obstacles") or ()), *(layout.get("roof_meshes") or ())])
+    wiring, contacts = wiring_for(layout)
+    by_name = {row.table_name: row for row in wiring}
+    hit = {c.get("table", c.get("table_name")) for c in contacts if isinstance(c, dict)}
     terrain_mesh = layout.get("terrain_mesh")
     terrain_pts = layout.get("terrain_points") or []
 
@@ -631,6 +621,17 @@ def build_layout_figures(
 
     for tbl, corners in zip(tables, all_table_corners):
         gkey, gname = _table_group(tbl)
+        assignment = by_name.get(tbl.get("name"))
+        contact = tbl.get("name") in hit or (assignment and assignment.has_contact)
+        if contact:
+            gkey, gname = "contact", "Contact / collision"
+            group_colors[gkey], group_fills[gkey] = "#ef4444", "rgba(239,68,68,0.55)"
+        if assignment and assignment.verified and assignment.string_ids:
+            membership = f"Subarray {assignment.subarray_id} / verified strings {', '.join(map(str, assignment.string_ids))}"
+            if not contact:
+                gkey, gname = "string_" + membership, membership
+                color = palette[assignment.string_ids[0] % len(palette)] if palette else "#2563eb"
+                group_colors[gkey] = group_fills[gkey] = color
         if gkey.startswith("orient_") and gkey not in group_colors:
             idx_c = (int(gkey.split("_")[1]) - 1) % len(palette)
             c_hex = palette[idx_c]
@@ -642,6 +643,10 @@ def build_layout_figures(
         tilt_v = tbl.get("axis_tilt_deg") if tbl.get("kind") == "tracker" or "axis_azimuth_deg" in tbl else tbl.get("tilt_deg", 0.0)
         az_v = tbl.get("axis_azimuth_deg") if tbl.get("kind") == "tracker" or "axis_azimuth_deg" in tbl else tbl.get("azimuth_deg", 0.0)
         htxt = f"<b>{tbl.get('name', 'PV')}</b><br>{lbl['hover_tilt']}: {tilt_v}° | {lbl['hover_az']}: {az_v}°<br>{lbl['hover_mod']}: {tbl.get('module_count', '-')}"
+        if assignment:
+            htxt += f"<br>{'Verified' if assignment.verified else 'Planned'} strings: {assignment.string_ids} | Subarray: {assignment.subarray_id}"
+        if contact:
+            htxt += "<br>Contact / collision"
         if multi_orient:
             htxt += f"<br>{lbl['hover_orient']}: #{1 if tbl.get('orientation_id') is None else tbl['orientation_id']}"
         grouped_2d.setdefault(gkey, (gname, [], []))[1].append([(c[0], c[1]) for c in corners])
@@ -671,19 +676,20 @@ def build_layout_figures(
         mesh_obs_polys, mesh_obs_hovers = [], []
         tree_polys, tree_hovers = [], []
         for obs in obstacles:
-            if obs.get("kind") == "tree":
+            if obs.get("kind") == "tree" and obs.get("origin_m"):
                 ox, oy = float(obs["origin_m"][0]), float(obs["origin_m"][1])
                 rad_c = 0.5 * float(obs.get("crown_diameter_m", 4.0))
                 tree_polys.append([(ox + rad_c * math.cos(2 * math.pi * k / 16), oy + rad_c * math.sin(2 * math.pi * k / 16)) for k in range(16)])
                 tree_hovers.append((ox, oy, f"<b>{obs.get('name', 'Tree')}</b><br>H={obs.get('top_height_m', '-')} m"))
             elif verts := obs.get("vertices"):
-                hull = _convex_hull_2d([(float(v[0]), float(v[1])) for v in verts])
-                if len(hull) >= 3:
-                    mesh_obs_polys.append(hull)
-                    cx = sum(p[0] for p in hull) / len(hull)
-                    cy = sum(p[1] for p in hull) / len(hull)
-                    z_max = max(float(v[2]) for v in verts)
-                    mesh_obs_hovers.append((cx, cy, f"<b>{obs.get('name', 'Obstacle')}</b><br>Z_max={z_max:.2f} m"))
+                for face in obs.get("triangles", ()):
+                    poly = [(verts[j][0], verts[j][1]) for j in face]
+                    (ax, ay), (bx, by), (cx, cy) = poly
+                    if abs((bx-ax)*(cy-ay) - (by-ay)*(cx-ax)) > 1e-12:
+                        mesh_obs_polys.append(poly)
+                if verts:
+                    center = [sum(v[i] for v in verts)/len(verts) for i in range(2)]
+                    mesh_obs_hovers.append((*center, f"<b>{obs.get('name', 'Obstacle')}</b><br>Z_max={max(v[2] for v in verts):.2f} m"))
         if mesh_obs_polys:
             _add_poly_collection_2d(
                 fig_2d, go, mesh_obs_polys, name=lbl["obstacle"], line_color="#475569",
@@ -694,6 +700,10 @@ def build_layout_figures(
                 fig_2d, go, tree_polys, name=lbl["tree"], line_color="#15803d",
                 fill_color="rgba(22, 163, 74, 0.35)", hover_points=tree_hovers, line_width=1.3,
             )
+        if audit := audit_for(layout):
+            nx, ny = audit.true_north_vector_xy
+            fig_2d.add_annotation(text="True North", x=.92, y=.88, xref="paper", yref="paper",
+                                  ax=-32*nx, ay=32*ny, showarrow=True, arrowhead=3)
         fig_2d.update_layout(
             template="plotly_white", height=500, margin=dict(l=55, r=30, t=35, b=50),
             xaxis_title=lbl["x"], yaxis_title=lbl["y"],
@@ -770,7 +780,7 @@ def build_layout_figures(
         obs_vx, obs_vy, obs_vz, obs_i, obs_j, obs_k = [], [], [], [], [], []
         tree_cx, tree_cy, tree_cz = [], [], []
         for obs in obstacles:
-            if obs.get("kind") == "tree":
+            if obs.get("kind") == "tree" and not obs.get("triangles"):
                 ox, oy, oz = [float(v) for v in obs["origin_m"][:3]]
                 tree_cx.append(ox); tree_cy.append(oy); tree_cz.append(oz + 0.7 * float(obs.get("top_height_m", 6.0)))
             elif (verts := obs.get("vertices")) and (tris := obs.get("triangles")):

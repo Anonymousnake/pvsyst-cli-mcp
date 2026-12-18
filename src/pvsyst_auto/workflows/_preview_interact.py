@@ -180,6 +180,8 @@ function _pointInPoly2D(px, py, poly) {{
 
 function _formatTableInspector(t, idx) {{
   const lines = [];
+  if (t.has_contact) lines.push('Contact / collision');
+  if (t.string_ids) lines.push((t.verified ? 'Verified' : 'Planned')+' strings: '+t.string_ids.join(', ')+' | Subarray: '+t.subarray_id);
   lines.push('Table: ' + (t.name || t.id || ('#' + (idx + 1))));
   if (t.orientation_id !== undefined && t.orientation_id !== null) lines.push('Orientation ID: #' + t.orientation_id);
   const tilt = t.tilt_deg ?? t.tilt, az = t.azimuth_deg ?? t.azimuth;
@@ -249,6 +251,15 @@ function renderTableInteractOverlay() {{
   if (!ov || !Array.isArray(sc.tables)) return;
   const octx = ov.getContext('2d');
   if (!octx) return;
+  const north = sc.coordinate_audit;
+  if (north) {{
+    const tip = project([cx+north.true_north_vector_xy[0],cy+north.true_north_vector_xy[1],cz]), mid = project([cx,cy,cz]);
+    const dx=tip[0]-mid[0], dy=tip[1]-mid[1], size=Math.hypot(dx,dy)||1;
+    octx.save(); octx.translate(65,70); octx.strokeStyle='#22d3ee'; octx.fillStyle='#22d3ee';
+    octx.beginPath(); octx.moveTo(0,0); octx.lineTo(30*dx/size,30*dy/size); octx.stroke();
+    octx.fillText('True North',32*dx/size-20,32*dy/size); octx.restore();
+    document.getElementById('hud3d').textContent += '\\n'+north.input_frame+' -> '+north.scene_frame+' | Applied azimuth: '+(north.applied_azimuth_deg ?? '-')+' deg';
+  }}
   const flt = (document.getElementById('selHighlightFilter') || {{ value: '' }}).value;
   if (flt) {{
     const parts = flt.split(':'), kind = parts[0], target = parts[1];

@@ -301,7 +301,8 @@ class BatchSweepUnitTests(unittest.TestCase):
             started = run_batch_sweep(cli, project="Demo.PRJ", variant="VC0", sweep_name="BgSweep",
                 grid={"plane_tilt": [20, 30]}, result_variables=["GlobInc", "E_Grid", "PR"], dry_run=False, background=True)
             self.assertEqual(started["status"], "running")
-            self.assertEqual(started["job_id"], "BgSweep")
+            self.assertEqual(started["sweep_name"], "BgSweep")
+            self.assertTrue(started["job_id"])
             other = _make_fake_cli(ws / "other")
             self.assertEqual(poll_batch_sweep_job(other, "BgSweep")["status"], "not_found")
             (other.workspace / "UserBatch" / "BgSweep_job.json").write_text(

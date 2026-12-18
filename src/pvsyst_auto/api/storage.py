@@ -97,12 +97,12 @@ def pvsyst_create_grid_storage_system(
 
 @categorized_tool()
 def pvsyst_optimize_bess_sizing(
-    baseline_csv: StrictStr,
-    installed_dc_kw: StrictNum,
-    bess_kwh_values: Annotated[list[StrictNum], Field(min_length=1, max_length=20)],
-    pcs_kw_values: Annotated[list[StrictNum], Field(min_length=1, max_length=15)],
-    tariff: EconomicsTariffConfig,
-    financial: EconomicsFinancialConfig,
+    baseline_csv: StrictStr | None = None,
+    installed_dc_kw: StrictNum | None = None,
+    bess_kwh_values: Annotated[list[StrictNum], Field(min_length=1, max_length=20)] | None = None,
+    pcs_kw_values: Annotated[list[StrictNum], Field(min_length=1, max_length=15)] | None = None,
+    tariff: EconomicsTariffConfig | None = None,
+    financial: EconomicsFinancialConfig | None = None,
     strategies: list[Literal["self_consumption", "tou_arbitrage", "peak_shaving", "tou_peak_shaving", "spot_dp", "spot_rolling", "multi_constraint", "spot_demand_coupled"]] | None = None,
     load_profile: ConstantNativeLoad | DailyNativeLoad | HourlyCsvBessLoad | None = None,
     bess_params: BessSizingParams | None = None,
@@ -114,18 +114,32 @@ def pvsyst_optimize_bess_sizing(
     dry_run: StrictBool = True,
     confirm: StrictBool = False,
     verbose: StrictBool = False,
+    background: StrictBool = False,
+    job_id: StrictStr | None = None,
     ctx: Context | None = None,
 ) -> dict:
     """Use to optimize hybrid PV+BESS battery energy (kWh), PCS power (kW), and dispatch strategy economics (use pvsyst_run_batch_sweep for general PV physical sweeps).
-    Stage 1 runs a Rust-accelerated grid sweep with Pareto frontier and heatmap; optional Stage 2 (verify_top_k 1..5 with dry_run=false and confirm=true) checks native results. Use recommendation.selected and scope for decisions. best is screening only. Pass verbose=true to include full candidate grids and hourly spot_dispatch_telemetry arrays for standalone pvsyst_generate_report embedding."""
+    Stage 1 runs a Rust-accelerated grid sweep with Pareto frontier and heatmap; optional Stage 2 (verify_top_k 1..5 with dry_run=false and confirm=true) checks native results. Use recommendation.selected and scope for decisions. best is screening only. Pass background=true for long sweeps/native verification, then poll with job_id only."""
+    if job_id is not None:
+        if any(x is not None for x in (baseline_csv, installed_dc_kw, bess_kwh_values, pcs_kw_values, tariff, financial, strategies, load_profile, bess_params, verify_config, catalog_bess)) or background or confirm or verbose or verify_top_k != 0 or not dry_run or pcs_capex_per_kw != 0.0 or rank_by != "npv":
+            raise ValueError("When job_id is provided, pass only job_id to poll an existing background BESS sizing job")
+        from pvsyst_auto.workflows._study_jobs import poll_bess_job
+        return poll_bess_job(cli().workspace, job_id=job_id)
+    missing = [name for name, val in (
+        ("baseline_csv", baseline_csv), ("installed_dc_kw", installed_dc_kw),
+        ("bess_kwh_values", bess_kwh_values), ("pcs_kw_values", pcs_kw_values),
+        ("tariff", tariff), ("financial", financial),
+    ) if val is None]
+    if missing:
+        raise ValueError("Provide required BESS sizing parameter(s) or job_id to poll: " + ", ".join(missing))
     from pvsyst_auto.workflows.progress import make_progress
     prog = make_progress(ctx)
-    prog.report(0, 2, f"Running BESS sizing sweep on {baseline_csv} (verify_top_k={verify_top_k})")
     current = cli()
-    res = resolve_lazy_attr(globals(), "optimize_bess_sizing", "pvsyst_auto.workflows.bess_optimize")(
+    store = variant_store()
+    call_kwargs = dict(
         workspace=current.workspace,
         cli=current,
-        store=variant_store(),
+        store=store,
         baseline_csv=baseline_csv,
         installed_dc_kw=installed_dc_kw,
         bess_kwh_values=bess_kwh_values,
@@ -144,5 +158,20 @@ def pvsyst_optimize_bess_sizing(
         confirm=confirm,
         verbose=verbose,
     )
+    if background:
+        if verify_top_k > 0 and (dry_run or not confirm):
+            raise ValueError("background=true with verify_top_k > 0 requires dry_run=false and confirm=true")
+        from pvsyst_auto.api.runtime import current_runtime
+        from pvsyst_auto.workflows._study_jobs import submit_bess_job
+        opt_fn = resolve_lazy_attr(globals(), "optimize_bess_sizing", "pvsyst_auto.workflows.bess_optimize")
+        req_payload = {k: v for k, v in call_kwargs.items() if k not in ("workspace", "cli", "store")}
+        return submit_bess_job(
+            workspace=current.workspace,
+            request_payload=req_payload,
+            runtime=current_runtime.get(),
+            runner=lambda: opt_fn(**call_kwargs),
+        )
+    prog.report(0, 2, f"Running BESS sizing sweep on {baseline_csv} (verify_top_k={verify_top_k})")
+    res = resolve_lazy_attr(globals(), "optimize_bess_sizing", "pvsyst_auto.workflows.bess_optimize")(**call_kwargs)
     prog.report(2, 2, f"BESS sizing finished ({res.get('evaluated_count', 0)} candidates evaluated)")
     return res

@@ -1,0 +1,266 @@
+"""Durable parametric batch sweeps without a real PVsyst license or process."""
+from __future__ import annotations
+
+import csv
+from contextvars import ContextVar
+import json
+import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from threading import Event, RLock, Thread
+import time
+from types import ModuleType
+import unittest
+from unittest.mock import patch
+from uuid import UUID, uuid4
+
+from pvsyst_auto.native.cli import batch_summary_name
+from pvsyst_auto.workflows import _batch_jobs
+from pvsyst_auto.workflows._batch_jobs import TOOL_NAME, batch_job_targets, poll_batch_job
+from pvsyst_auto.workflows._sim_job_store import JobStore
+from pvsyst_auto.workflows.batch import poll_batch_sweep_job, run_batch_sweep
+
+
+class FakeCLI:
+    def __init__(self, workspace: Path):
+        self.workspace = workspace
+        self._lock = RLock()
+        self.calls = 0
+        self.entered = Event()
+        self.resume = Event()
+        self.resume.set()
+        self.failure: Exception | None = None
+        self.runtime_slot: ContextVar | None = None
+        self.worker_runtime = None
+
+    def list_projects(self):
+        return ["Demo.PRJ"]
+
+    def list_variants(self, project):
+        return ["VC0"]
+
+    def license_info(self, **options):
+        return {}
+
+    def run_simulation(self, project, variant, *, batch_params, batch_rvt, **options):
+        self.calls += 1
+        if self.runtime_slot is not None:
+            self.worker_runtime = self.runtime_slot.get(None)
+        self.entered.set()
+        if not self.resume.wait(timeout=5):
+            raise TimeoutError("Test did not release worker")
+        assert batch_rvt.read_text(encoding="utf-8").strip() == "ResultVars=E_Grid"
+        with batch_params.open(encoding="utf-8-sig", newline="") as handle:
+            submitted = [row for row in csv.reader(handle, delimiter=";") if row and row[0].startswith("SIM_")]
+        summary = batch_params.with_name(batch_summary_name(batch_params.name))
+        rows = [
+            "PVsyst simulations Batch mode;;;;;",
+            "Ident;Create hourly;Plane;Simul;Error;E_Grid",
+            ";file;tilt;Comment;;kWh",
+        ]
+        hourly = []
+        for index, (ident, hourly_name, tilt, comment) in enumerate(submitted, 1):
+            rows.append(f"{ident};{hourly_name};{tilt};{comment};;{100 * index}")
+            if hourly_name:
+                path = self.workspace / "UserHourly" / hourly_name
+                path.parent.mkdir(exist_ok=True)
+                path.write_text("fake hourly output", encoding="utf-8")
+                hourly.append(str(path))
+        summary.write_bytes(("\r\n".join(rows) + "\r\n").encode("utf-8-sig"))
+        if self.failure:
+            raise self.failure
+        return {"batch_summary": str(summary), "batch_hourly": hourly, "batch_runs": len(submitted), "seconds": 1}
+
+
+class BatchJobTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.workspace = Path(temporary.name)
+        self.cli = FakeCLI(self.workspace)
+        self.addCleanup(self.cli.resume.set)
+
+    def sweep(self, name, *, background=True, **overrides):
+        spec = {"grid": {"plane_tilt": [20, 30]}, "result_variables": ["E_Grid"], **overrides}
+        return run_batch_sweep(
+            self.cli, project="Demo.PRJ", variant="VC0", sweep_name=name,
+            dry_run=False, background=background, **spec,
+        )
+
+    def wait_for_job(self, job_id):
+        deadline = time.monotonic() + 7
+        while time.monotonic() < deadline:
+            result = poll_batch_sweep_job(self.cli, job_id)
+            if result["status"] != "running":
+                return result
+            time.sleep(0.02)
+        self.fail(f"Job {job_id} never became terminal")
+
+    def pointer(self, name):
+        return self.workspace / "UserBatch" / f"{name}_job.json"
+
+    def test_sync_background_result_parity_and_both_polling_keys(self):
+        direct = self.sweep("direct", background=False)
+        self.assertEqual(direct["status"], "completed", direct)
+        slot = ContextVar("pvsyst_server_runtime")
+        runtime_module = ModuleType("pvsyst_auto.api.runtime")
+        runtime_module.current_runtime = slot
+        runtime = object()
+        self.cli.runtime_slot = slot
+        self.cli.entered.clear()
+        self.cli.resume.clear()
+        token = slot.set(runtime)
+        try:
+            with patch.dict(sys.modules, {"pvsyst_auto.api.runtime": runtime_module}):
+                receipt = self.sweep("durable")
+        finally:
+            slot.reset(token)
+        self.assertEqual(receipt["status"], "running", receipt)
+        job_id = receipt["job_id"]
+        self.assertEqual(UUID(job_id).hex, job_id)
+        pointer = json.loads(self.pointer("durable").read_text(encoding="utf-8"))
+        self.assertEqual(pointer["schema"], 3)
+        for key in ("job_id", "project", "variant", "sweep_name", "scenario_count", "artifacts", "warnings"):
+            self.assertEqual(pointer[key], receipt[key], key)
+        try:
+            self.assertTrue(self.cli.entered.wait(timeout=4))
+            self.assertIs(self.cli.worker_runtime, runtime)
+            for lookup in (job_id, "durable"):
+                pending = poll_batch_job(self.workspace, lookup)
+                self.assertEqual(pending["status"], "running")
+                self.assertEqual(pending["job_status"], "running")
+                self.assertEqual(pending["job_id"], job_id)
+                self.assertEqual(pending["sweep_name"], "durable")
+        finally:
+            self.cli.resume.set()
+        completed = self.wait_for_job(job_id)
+        self.assertEqual(completed["job_status"], "completed", completed)
+        self.assertEqual(completed, self.wait_for_job("durable"))
+        for key in ("status", "stage", "planned_scenarios", "ranked_scenarios", "best_scenario",
+                    "issues", "warnings", "native_consumption_verified", "recommendation_scope"):
+            self.assertEqual(completed[key], direct[key], key)
+
+    def test_worker_exception_is_failed_even_when_summary_exists(self):
+        self.cli.failure = RuntimeError("unexpected PVsyst worker exception")
+        receipt = self.sweep("broken")
+        result = self.wait_for_job(receipt["job_id"])
+        self.assertTrue((self.workspace / "UserBatch" / "broken_BatchResults.CSV").is_file())
+        self.assertEqual(result, self.wait_for_job("broken"))
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["job_status"], "failed")
+        self.assertIn("unexpected PVsyst worker exception", result["error"])
+        self.assertEqual(result["issues"], [result["error"]])
+        self.assertFalse(result["native_consumption_verified"])
+
+    def test_active_dedup_and_collisions_do_not_write_conflicting_artifacts(self):
+        self.cli.resume.clear()
+        scenarios = [{"plane_tilt": 20, "hourly_file": "shared.CSV"}]
+        arguments = {"grid": None, "scenarios": scenarios}
+        receipt = self.sweep("active", **arguments)
+        try:
+            self.assertTrue(self.cli.entered.wait(timeout=4))
+            duplicate = self.sweep("active", **arguments)
+            self.assertTrue(duplicate["deduplicated"], duplicate)
+            self.assertEqual(duplicate["job_id"], receipt["job_id"])
+            pointer_before = self.pointer("active").read_bytes()
+            changed = self.sweep("active", grid={"plane_tilt": [40]})
+            overlap = self.sweep("other", **arguments)
+            for result in (changed, overlap):
+                self.assertEqual(result["status"], "blocked", result)
+                self.assertIn("conflicts with active job", result["issues"][0])
+            self.assertEqual(self.pointer("active").read_bytes(), pointer_before)
+            self.assertEqual(list((self.workspace / "UserBatch").glob("other*")), [])
+            store = JobStore(self.workspace)
+            with store.locked():
+                record = store.read(receipt["job_id"])
+            self.assertEqual({target.lower() for target in record["output_targets"]}, {
+                "userbatch/active_job.json", "userbatch/active_batchparams.csv",
+                "userbatch/active_batchresults.csv", "userbatch/active_batchvariables.rvt",
+                "userhourly/shared.csv",
+            })
+        finally:
+            self.cli.resume.set()
+        self.assertEqual(self.wait_for_job(receipt["job_id"])["status"], "completed")
+        self.assertEqual(self.cli.calls, 1)
+
+    def test_racing_deduplicated_caller_can_poll_by_name_immediately(self):
+        first_publishing = Event()
+        allow_first_publish = Event()
+        receipts = []
+        real_publish = _batch_jobs.publish_new
+        first = Thread(target=lambda: receipts.append(self.sweep("race")))
+
+        def pause_first(path, data):
+            if not first_publishing.is_set():
+                first_publishing.set()
+                if not allow_first_publish.wait(timeout=5):
+                    raise TimeoutError("Test did not release pointer publication")
+            real_publish(path, data)
+
+        with patch.object(_batch_jobs, "publish_new", side_effect=pause_first):
+            first.start()
+            try:
+                self.assertTrue(first_publishing.wait(timeout=4))
+                duplicate = self.sweep("race")
+                self.assertTrue(duplicate["deduplicated"], duplicate)
+                alias = poll_batch_job(self.workspace, "race")
+                self.assertEqual(alias["job_id"], duplicate["job_id"])
+                self.assertIn(alias["job_status"], {"queued", "running"})
+            finally:
+                allow_first_publish.set()
+                first.join(timeout=6)
+        self.assertFalse(first.is_alive())
+        self.assertEqual(receipts[0]["job_id"], duplicate["job_id"])
+        self.assertEqual(self.wait_for_job("race")["status"], "completed")
+        self.assertEqual(self.cli.calls, 1)
+
+    def test_stale_job_needs_attention_without_resuming(self):
+        job_id = uuid4().hex
+        pointer = self.pointer("stale")
+        pointer.parent.mkdir()
+        pointer.write_text(json.dumps({"schema": 3, "job_id": job_id, "sweep_name": "stale"}), encoding="utf-8")
+        store = JobStore(self.workspace)
+        with store.locked(create=True):
+            (store.folder / job_id).mkdir()
+            store.save({
+                "job_id": job_id, "tool_name": TOOL_NAME, "job_status": "running",
+                "pid": os.getpid(), "started_by_instance": "previous-instance",
+                "output_targets": ["UserBatch/stale_job.json"],
+            })
+        result = poll_batch_job(self.workspace, "stale")
+        self.assertEqual(result["status"], "needs_attention", result)
+        self.assertEqual(result["job_status"], "needs_attention")
+        self.assertFalse(result["native_consumption_verified"])
+        self.assertEqual(result, poll_batch_job(self.workspace, job_id))
+        self.assertEqual(self.cli.calls, 0)
+        with store.locked():
+            self.assertEqual(store.read(job_id)["job_status"], "needs_attention")
+
+    def test_legacy_schema_two_and_unknown_name(self):
+        legacy = self.pointer("legacy")
+        legacy.parent.mkdir()
+        final = {"status": "completed", "ranked_scenarios": [{"id": "SIM_1", "rank": 1}]}
+        legacy.write_text(json.dumps({"schema": 2, "result": final}), encoding="utf-8")
+        self.assertEqual(poll_batch_job(self.workspace, "legacy"), final)
+        legacy.write_text(json.dumps({"schema": 2, "result": None}), encoding="utf-8")
+        self.assertEqual(poll_batch_job(self.workspace, "legacy")["status"], "unknown")
+        # DOS device words are legal sweep stems because artifacts add a suffix.
+        self.pointer("CON").write_text(json.dumps({"schema": 2, "result": final}), encoding="utf-8")
+        self.assertEqual(poll_batch_job(self.workspace, "CON"), final)
+        missing = poll_batch_job(self.workspace, "noSuchSweep")
+        self.assertEqual(missing["status"], "not_found")
+        self.assertTrue(missing["issues"])
+
+    def test_targets_reject_escaping_hourly_names(self):
+        folder = self.workspace / "UserBatch"
+        with self.assertRaises(ValueError):
+            batch_job_targets(
+                self.workspace, sweep_name="demo", params_path=folder / "demo_BatchParams.CSV",
+                summary_path=folder / "demo_BatchResults.CSV", rvt_path=folder / "demo_BatchVariables.RVT",
+                job_meta_path=self.pointer("demo"), hourly_csv_names=["../bad.csv"],
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

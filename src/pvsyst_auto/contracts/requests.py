@@ -199,6 +199,7 @@ class ReportRequest:
     electrical_bom: dict[str, Any] | None = None
     sld_output_name: str | None = None
     calendar: dict[str, Any] | None = None
+    house_run_manifest: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

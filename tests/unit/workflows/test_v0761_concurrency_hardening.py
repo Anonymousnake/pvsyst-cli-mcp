@@ -32,27 +32,35 @@ class HardeningTests(unittest.TestCase):
         cli.list_projects.return_value = ["Demo.PRJ"]
         cli.list_variants.return_value = ["VC0"]
         cli.license_info.return_value = {}
-        cli.run_simulation.side_effect = RuntimeError("unexpected worker failure")
-        key = (self.ws, "sweep")
-        self.addCleanup(batch._BATCH_JOBS.pop, key, None)
-        observations = []
+        started_evt = threading.Event()
+        release_evt = threading.Event()
 
-        def start(thread):
-            observations.append(batch.poll_batch_sweep_job(cli, "sweep"))
-            thread.run()
+        def fail_run(*args, **kwargs):
+            started_evt.set()
+            release_evt.wait(timeout=5)
+            raise RuntimeError("unexpected worker failure")
 
-        with (patch.object(batch, "_inspect_variant_mppt_ratio", return_value=1),
-              patch.object(threading.Thread, "start", start),
-              patch.object(batch, "write_json", side_effect=[None, OSError("disk full")])):
+        cli.run_simulation.side_effect = fail_run
+        with patch.object(batch, "_inspect_variant_mppt_ratio", return_value=1):
             receipt = batch.run_batch_sweep(cli, project="Demo.PRJ", variant="VC0", sweep_name="sweep",
                                             grid={"plane_tilt": [20]}, dry_run=False, background=True)
-        self.assertEqual(receipt["status"], "running", receipt)
-        self.assertEqual(observations[0]["status"], "running")
-        result = batch.poll_batch_sweep_job(cli, "sweep")
-        self.assertEqual(result["status"], "failed")
-        self.assertIn("unexpected worker failure", result["issues"])
-        self.assertIn("disk full", result["warnings"][-1])
-        self.assertEqual(batch._BATCH_JOBS[key]["state"], "failed")
+            self.assertEqual(receipt["status"], "running", receipt)
+            self.assertTrue(started_evt.wait(timeout=5))
+            mid_uuid = batch.poll_batch_sweep_job(cli, receipt["job_id"])
+            mid_alias = batch.poll_batch_sweep_job(cli, "sweep")
+            self.assertEqual(mid_uuid["status"], "running")
+            self.assertEqual(mid_alias["status"], "running")
+            release_evt.set()
+            deadline = time.monotonic() + 5
+            result = {}
+            while time.monotonic() < deadline:
+                result = batch.poll_batch_sweep_job(cli, "sweep")
+                if result.get("status") != "running":
+                    break
+                time.sleep(0.02)
+        self.assertEqual(result["status"], "failed", result)
+        self.assertEqual(result["job_status"], "failed")
+        self.assertTrue(any("unexpected worker failure" in str(item) for item in result["issues"]), result)
 
     def test_corrupt_sibling_isolated_but_direct_read_fails(self):
         store = registry.JobStore(self.ws)

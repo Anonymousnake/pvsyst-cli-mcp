@@ -119,7 +119,7 @@ def engineering_documents(inventory, identity, result, spec, blocks, sidecars, *
     metrics = selected(mapping(result.get("metrics")), _METRIC_FIELDS)
     summary = {"run_status": result.get("status"), "native_consumption_verified": result.get("native_consumption_verified") is True,
                "metrics": metrics, "design_evidence": design, **selected(result, ("design_summary", "utility_summary", "scene_summary",
-                   "diagnostics", "loss_baseline_disclosure", "electrical_shading_output", "native_roof_hourly_outputs"))}
+                   "coordinate_frame", "geometry_audit", "diagnostics", "loss_baseline_disclosure", "electrical_shading_output", "native_roof_hourly_outputs"))}
     write("engineering_summary", "engineering/summary.json", safe_evidence(summary))
     issues = selected(result, ("warnings", "issues", "recovery"))
     declared = selected(spec, ("scope", "purpose", "year", "target_dc_kw", "tilt", "azimuth", "auto_sizing", "monthly_albedo",
@@ -132,7 +132,7 @@ def engineering_documents(inventory, identity, result, spec, blocks, sidecars, *
                    "design_facts": selected(mapping(result.get("design_facts")), ("issues", "warnings", "questions", "conflicts", "review_required"))}
     write("assumptions_and_gaps", "engineering/assumptions.json", assumptions)
 
-    physical = selected(result, ("physical_effects", "scene_summary", "projection_reports"))
+    physical = selected(result, ("physical_effects", "scene_summary", "projection_reports", "coordinate_frame", "geometry_audit"))
     if physical:
         write("physical_inventory", "engineering/physical.json", physical)
     else:

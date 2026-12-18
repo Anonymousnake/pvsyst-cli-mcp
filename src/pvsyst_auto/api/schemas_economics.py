@@ -336,6 +336,7 @@ class ReportScenarioInput(_StrictModel):
     reference_ghi_kwh_m2: Annotated[StrictNum, Field(gt=0.0)] | None = None
     layout_preview: dict[StrictStr, Any] | None = None
     include_3d_layout: StrictBool = False
+    house_run_manifest: StrictStr | None = None
 
     @model_validator(mode="after")
     def _validate_report_scenario_p50(self):

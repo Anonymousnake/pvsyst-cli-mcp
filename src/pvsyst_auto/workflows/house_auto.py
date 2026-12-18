@@ -489,6 +489,23 @@ def _resolve_auto_layout_inputs(store: VariantStore, components, request: dict[s
     return mod_geom, inferred_series, exact_by_orient, eff_max_parallel
 
 
+def _plan_auto_layout_dispatch(*, workspace, auto_layout, module_geometry, modules_per_string, existing_house, existing_obstacles, shading_mode, exact_modules_by_orient):
+    if isinstance(auto_layout, dict) and auto_layout.get("planes"):
+        from pvsyst_auto.workflows._roof_multiplane import plan_multiplane_roof_auto_layout
+        return plan_multiplane_roof_auto_layout(
+            workspace=workspace, auto_layout=auto_layout, module_geometry=module_geometry,
+            modules_per_string=modules_per_string, existing_house=existing_house,
+            existing_obstacles=existing_obstacles, shading_mode=shading_mode,
+            exact_modules_by_orient=exact_modules_by_orient,
+        )
+    return plan_roof_auto_layout(
+        workspace=workspace, auto_layout=auto_layout, module_geometry=module_geometry,
+        modules_per_string=modules_per_string, existing_house=existing_house,
+        existing_obstacles=existing_obstacles, shading_mode=shading_mode,
+        exact_modules_by_orient=exact_modules_by_orient,
+    )
+
+
 def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Expand `auto_layout` into complete `house`, `layout`, `obstacles`, `string_layout`, and synthesis specs."""
     if not isinstance(request, dict) or request.get("auto_layout") is None:
@@ -510,7 +527,7 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
     orig_shading = req.get("shading_mode")
     mod_geom, n_mod_serie, exact_by_orient, eff_max_parallel = _resolve_auto_layout_inputs(store, components, req)
     req.pop("auto_layout", None)
-    planned = plan_roof_auto_layout(
+    planned = _plan_auto_layout_dispatch(
         workspace=store.workspace,
         auto_layout=auto_cfg,
         module_geometry=mod_geom,
@@ -570,7 +587,7 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
                             if is_dome
                             else {1: k_str * int(p_subs[0]["n_mod_serie"])}
                         )
-                        planned = plan_roof_auto_layout(
+                        planned = _plan_auto_layout_dispatch(
                             workspace=store.workspace, auto_layout=auto_cfg, module_geometry=mod_geom,
                             modules_per_string=n_mod_serie, existing_house=orig_house,
                             existing_obstacles=orig_obstacles, shading_mode=orig_shading,

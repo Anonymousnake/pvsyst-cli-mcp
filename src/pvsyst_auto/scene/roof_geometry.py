@@ -14,8 +14,13 @@ def rotate_xy(x: float, y: float, deg: float) -> tuple[float, float]:
 
 
 def signed_area_2d(pts: list[tuple[float, float]]) -> float:
-    n = len(pts)
-    return 0.5 * sum(pts[i][0] * pts[(i + 1) % n][1] - pts[(i + 1) % n][0] * pts[i][1] for i in range(n))
+    if len(pts) < 3:
+        return 0.0
+    # Translate before taking cross products; projected site grids may have
+    # million-metre offsets despite a footprint only a few metres across.
+    x0, y0 = pts[0]
+    return 0.5 * math.fsum((a[0]-x0)*(b[1]-y0) - (b[0]-x0)*(a[1]-y0)
+                           for a, b in zip(pts[1:], pts[2:]))
 
 
 def ensure_ccw(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
@@ -454,3 +459,56 @@ def rotate_obstacles_xy(obstacles: list[dict[str, Any]], cx: float, cy: float, d
             copy_o["vertices"] = [_rot_pt(v) for v in copy_o["vertices"]]
         out.append(copy_o)
     return out
+
+
+def net_polygon_area_2d(outer_poly, holes):
+    """Area of outer minus the union of holes, by vertical-slab integration.
+
+    Between successive vertices or edge crossings the vertical order is fixed,
+    so the length of exposed roof is affine and midpoint integration is exact.
+    """
+    gross = abs(signed_area_2d(outer_poly))
+    if not holes or gross == 0:
+        return gross
+    xmin, xmax = min(x for x, _ in outer_poly), max(x for x, _ in outer_poly)
+    cuts = {xmin, xmax}
+    edges = []
+    for ring, poly in enumerate([outer_poly, *holes]):
+        for p, q in zip(poly, [*poly[1:], poly[0]]):
+            (a, b), (c, d) = (p, q) if p[0] <= q[0] else (q, p)
+            if c <= xmin or a >= xmax:
+                continue
+            cuts.update((max(xmin, a), min(xmax, c)))
+            if a != c:
+                edges.append((a, c, b, (d-b)/(c-a), ring))
+    edges.sort()
+    active = []
+    for a, c, b, m, ring in edges:
+        active = [e for e in active if e[1] > a]
+        for u, v, y, slope, other in active:
+            if m == slope or other == ring:
+                continue
+            x = a + (y + slope*(a-u) - b)/(m-slope)
+            if max(a, xmin) < x < min(c, v, xmax):
+                cuts.add(x)
+        active.append((a, c, b, m, ring))
+    boundaries = sorted(cuts)
+    areas = []
+    active, index = [], 0
+    for lo, hi in zip(boundaries, boundaries[1:]):
+        x = lo + (hi-lo)/2
+        active = [e for e in active if e[1] > lo]
+        while index < len(edges) and edges[index][0] <= lo:
+            if edges[index][1] > lo:
+                active.append(edges[index])
+            index += 1
+        events = sorted((y + m*(x-a), ring) for a, c, y, m, ring in active)
+        inside = set()
+        previous = length = 0.0
+        for y, ring in events:
+            if len(inside) == 1 and 0 in inside:
+                length += y-previous
+            inside.symmetric_difference_update((ring,))
+            previous = y
+        areas.append((hi-lo)*length)
+    return min(gross, max(0.0, math.fsum(areas)))

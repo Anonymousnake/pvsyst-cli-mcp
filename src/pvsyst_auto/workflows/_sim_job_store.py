@@ -18,11 +18,12 @@ import threading
 import time
 from uuid import uuid4
 
+from pvsyst_auto.contracts.jobs import ACTIVE_JOB_STATUSES, TERMINAL_JOB_STATUSES
 from pvsyst_auto.project.paths import atomic_replace, is_reparse_point, safe_filename
 
 
-ACTIVE = {"queued", "running"}
-_TERMINAL = {"completed", "failed", "needs_attention"}
+ACTIVE = ACTIVE_JOB_STATUSES
+_TERMINAL = TERMINAL_JOB_STATUSES
 _INSTANCE = uuid4().hex
 _LIVE: dict[tuple[Path, str], threading.Thread] = {}
 _JOB_DIR = ".pvsyst_mcp_jobs"
@@ -189,13 +190,15 @@ class JobStore:
         atomic_replace(path, (data + "\n").encode("ascii"))
 
     def register(self, *, job_id: str, tool_name: str, key: str, targets: list[str],
-                 worker: threading.Thread) -> dict:
+                 worker: threading.Thread, family_prefixes: tuple[str, ...] | list[str] = ()) -> dict:
         record = {
             "job_id": job_id, "tool_name": tool_name, "job_status": "queued",
             "pid": os.getpid(), "started_by_instance": _INSTANCE,
             "pid_start_ns": _pid_start_ns(os.getpid()),
             "dedup_key": key, "output_targets": targets, "created_at": now(),
         }
+        if family_prefixes:
+            record["family_prefixes"] = list(family_prefixes)
         self._path(job_id).parent.mkdir(mode=0o700)
         self.save(record)
         owner = (self.workspace, job_id)
@@ -237,7 +240,10 @@ class JobStore:
                 self.save(record)
         if record["job_status"] in ACTIVE and (
                 not isinstance(record.get("output_targets"), list)
-                or not all(isinstance(path, str) for path in record["output_targets"])):
+                or not all(isinstance(path, str) for path in record["output_targets"])
+                or ("family_prefixes" in record and (
+                    not isinstance(record["family_prefixes"], list)
+                    or not all(isinstance(path, str) and path for path in record["family_prefixes"])))):
             raise ValueError(f"Invalid background job targets for {job_id}")
         return record
 

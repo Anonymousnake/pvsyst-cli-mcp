@@ -1,15 +1,13 @@
 """Parametric batch sweep workflow: generate UserBatch CSV/RVT, execute once, rank scenarios."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import product
-import json
 import math
 from pathlib import Path
 import re
-import threading
-import time
 from typing import Any
 
 from pvsyst_auto.pvobject import objects as parse_objects
@@ -19,16 +17,15 @@ from pvsyst_auto.native.cli import (
     batch_summary_name,
     parse_batch_results,
 )
-from pvsyst_auto.project.paths import project_name, safe_filename, variant_id, workspace_file, write_json
+from pvsyst_auto.project.paths import project_name, safe_filename, variant_id, workspace_file
+from pvsyst_auto.workflows._batch_jobs import (
+    SWEEP_STEM_RE, batch_job_targets, poll_batch_job, submit_batch_job,
+)
 from pvsyst_auto.workflows._batch_results import rank_batch_scenarios, submission_issues
 
 MAX_BATCH_SCENARIOS = 100
 ASYNC_RECOMMENDED_THRESHOLD = 4
 DEFAULT_BATCH_RESULT_VARS = ("GlobInc", "GlobEff", "EArray", "E_Grid", "PR", "IL_Pmax")
-
-_BATCH_JOBS_LOCK = threading.Lock()
-_BATCH_JOBS: dict[tuple[Path, str], dict[str, Any]] = {}
-
 
 @dataclass(frozen=True)
 class BatchParamSpec:
@@ -95,7 +92,6 @@ BATCH_PARAMETERS: dict[str, BatchParamSpec] = {
     "simulation_year": BatchParamSpec("simulation_year", "Simulation", "for Year", "", "int", 1, 50),
 }
 
-_SWEEP_STEM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _RVT_VAR_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,47}$")
 
 
@@ -453,58 +449,8 @@ def _finalize_batch_result(
 
 
 def poll_batch_sweep_job(cli: PVsystCLI, job_id: str) -> dict[str, Any]:
-    """Poll status or retrieve ranked results of a background batch sweep job."""
-    if not isinstance(job_id, str) or not _SWEEP_STEM_RE.fullmatch(job_id):
-        raise ValueError("job_id must be a valid sweep_name identifier")
-
-    key = Path(cli.workspace).resolve(), job_id
-    with _BATCH_JOBS_LOCK:
-        entry = _BATCH_JOBS.get(key)
-        mem = entry.copy() if entry is not None else None
-    if mem is not None:
-        if mem["state"] in ("starting", "running"):
-            return {
-                "status": "running",
-                "stage": "simulation",
-                "job_id": job_id,
-                "sweep_name": mem["sweep_name"],
-                "project": mem["project"],
-                "variant": mem["variant"],
-                "scenario_count": mem["scenario_count"],
-                "elapsed_seconds": round(time.monotonic() - mem["started_mono"], 1),
-                "artifacts": dict(mem["artifacts"]),
-                "warnings": list(mem["warnings"]),
-            }
-        return dict(mem["result"])
-
-    # Fallback: inspect persisted job manifest on disk (e.g. after server restart)
-    job_path = workspace_file(cli.workspace, "UserBatch", f"{job_id}_job.json", ".json")
-    if not job_path.is_file():
-        return {
-            "status": "not_found",
-            "job_id": job_id,
-            "issues": [f"No background batch sweep job found for job_id={job_id!r}"],
-        }
-    try:
-        meta = json.loads(job_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        meta = {}
-    # Only the worker knows whether the native process exited successfully. A CSV
-    # can appear before the last row. Poll again for the atomic completion record.
-    if meta.get("result") is not None and meta.get("schema") == 2:
-        return meta["result"]
-    return {
-        "status": "unknown",
-        "issues": ["No worker completion record. A summary alone cannot confirm successful execution."],
-        "stage": "simulation",
-        "job_id": job_id,
-        "sweep_name": meta.get("sweep_name", job_id),
-        "project": meta.get("project"),
-        "variant": meta.get("variant"),
-        "scenario_count": meta.get("scenario_count"),
-        "artifacts": dict(meta.get("artifacts") or {}),
-        "warnings": list(meta.get("warnings") or []),
-    }
+    """Poll by durable job ID or the legacy sweep name."""
+    return poll_batch_job(Path(cli.workspace), job_id)
 
 
 def run_batch_sweep(
@@ -536,7 +482,7 @@ def run_batch_sweep(
         raise ValueError("surrogate_top_k must be an integer in 1..50 when provided")
     if surrogate_mode not in ("rbf", "physics_bvh"):
         raise ValueError("surrogate_mode must be 'rbf' or 'physics_bvh'")
-    if not isinstance(sweep_name, str) or not _SWEEP_STEM_RE.fullmatch(sweep_name):
+    if not isinstance(sweep_name, str) or not SWEEP_STEM_RE.fullmatch(sweep_name):
         raise ValueError("sweep_name must be 1..64 ASCII letters/digits/_/- starting with an alphanumeric character")
 
     result: dict[str, Any] = {
@@ -550,7 +496,9 @@ def run_batch_sweep(
         "results_complete": False, "recommendation_scope": "none", "best_scenario": None,
     }
 
-    with cli._lock:
+    # Native execution holds the workspace lock. Background submissions must
+    # remain able to validate and reserve (or deduplicate) while it is held.
+    with cli._lock if dry_run or background is False else nullcontext():
         try:
             proj = project_name(project)
             var = variant_id(variant)
@@ -593,7 +541,7 @@ def run_batch_sweep(
                 )
             elif not dry_run and background is None and eff_background:
                 preflight_warnings.append(
-                    f"Auto-enabled background=True for {len(expanded)} scenarios (>={ASYNC_RECOMMENDED_THRESHOLD}) to avoid synchronous MCP timeouts; poll completion with job_id='{sweep_name}'."
+                    f"Auto-enabled background=True for {len(expanded)} scenarios (>={ASYNC_RECOMMENDED_THRESHOLD}) to avoid synchronous MCP timeouts; poll completion with the returned job_id."
                 )
 
             params_filename = f"{sweep_name}_BatchParams.CSV"
@@ -604,14 +552,19 @@ def run_batch_sweep(
             rvt_path = workspace_file(cli.workspace, "UserBatch", rvt_filename, ".rvt")
             summary_path = workspace_file(cli.workspace, "UserBatch", summary_filename, ".csv")
 
-            for path in (params_path, rvt_path, summary_path):
-                if path.exists():
-                    raise FileExistsError(f"Batch artifact already exists: {path.name}; choose a fresh sweep_name")
-            for row in expanded:
-                if row["hourly_file"]:
-                    hourly_path = workspace_file(cli.workspace, "UserHourly", row["hourly_file"], ".csv")
-                    if hourly_path.exists():
-                        raise FileExistsError(f"Batch hourly output already exists: {hourly_path.name}")
+            hourly_names = [row["hourly_file"] for row in expanded if row["hourly_file"]]
+
+            def check_new_artifacts() -> None:
+                for path in (params_path, rvt_path, summary_path):
+                    if path.exists():
+                        raise FileExistsError(f"Batch artifact already exists: {path.name}; choose a fresh sweep_name")
+                for name in hourly_names:
+                    path = workspace_file(cli.workspace, "UserHourly", name, ".csv")
+                    if path.exists():
+                        raise FileExistsError(f"Batch hourly output already exists: {path.name}")
+
+            if dry_run or not eff_background:
+                check_new_artifacts()
 
             csv_bytes = render_batch_params_csv(
                 project=proj,
@@ -701,18 +654,6 @@ def run_batch_sweep(
                     base_result=result, preflight_warnings=preflight_warnings, rank_fn=rank_batch_scenarios,
                 )
 
-            # Check license before writing workspace files.
-            license_state = cli.license_info(allow_window_creation=allow_window_creation)
-            if license_state.get("status") == "TRIAL" and license_state.get("remaining_executions") == 0:
-                raise ValueError("PVsystCLI reports no remaining trial executions")
-
-            result["stage"] = "write_inputs"
-            params_path.parent.mkdir(parents=True, exist_ok=True)
-            with params_path.open("xb") as fh:
-                fh.write(csv_bytes)
-            with rvt_path.open("xb") as fh:
-                fh.write(rvt_bytes)
-
             def cache_completed(response):
                 if not cache_fps or response.get("status") != "completed" or response.get("warnings"):
                     return
@@ -721,131 +662,56 @@ def run_batch_sweep(
                     response["cache_stored"] = persist_sweep_cache(Path(cli.workspace), fingerprints=cache_fps,
                                                                    final_result=response, expanded=expanded)
 
+            def execute_batch(base_result: dict[str, Any]) -> dict[str, Any]:
+                # This is the worker's business lock, not the shared job registry lock.
+                with cli._lock:
+                    check_new_artifacts()
+                    license_state = cli.license_info(allow_window_creation=allow_window_creation)
+                    if license_state.get("status") == "TRIAL" and license_state.get("remaining_executions") == 0:
+                        raise ValueError("PVsystCLI reports no remaining trial executions")
+
+                    base_result["stage"] = "write_inputs"
+                    params_path.parent.mkdir(parents=True, exist_ok=True)
+                    with params_path.open("xb") as fh:
+                        fh.write(csv_bytes)
+                    with rvt_path.open("xb") as fh:
+                        fh.write(rvt_bytes)
+
+                    base_result["stage"] = "simulation"
+                    sim = cli.run_simulation(
+                        proj, var, batch_params=params_path, batch_rvt=rvt_path,
+                        log_level=log_level, allow_window_creation=allow_window_creation,
+                    )
+                    final_res = _finalize_batch_result(
+                        base_result, sim=sim, res_vars=res_vars, expanded=expanded,
+                        sort_metric=sort_metric, sort_descending=sort_descending, extra_warnings=preflight_warnings,
+                    )
+                    cache_completed(final_res)
+                    return final_res
+
             if eff_background:
-                job_id = sweep_name
-                job_path = workspace_file(cli.workspace, "UserBatch", f"{job_id}_job.json", ".json")
+                workspace = Path(cli.workspace)
+                job_path = workspace.resolve(strict=True) / "UserBatch" / f"{sweep_name}_job.json"
+                targets = batch_job_targets(
+                    workspace, sweep_name=sweep_name, params_path=params_path,
+                    summary_path=summary_path, rvt_path=rvt_path, job_meta_path=job_path,
+                    hourly_csv_names=hourly_names,
+                )
                 base_snapshot = dict(result)
-                meta_disk = {
-                    "schema": 2,
-                    "job_id": job_id,
-                    "sweep_name": sweep_name,
-                    "project": proj,
-                    "variant": var,
-                    "scenario_count": len(expanded),
-                    "res_vars": res_vars,
-                    "expanded": expanded,
-                    "sort_metric": sort_metric,
-                    "sort_descending": sort_descending,
-                    "artifacts": dict(result["artifacts"]),
-                    "warnings": list(preflight_warnings),
-                    "base_result": base_snapshot,
-                    "result": None,
-                }
-                write_json(job_path, meta_disk, first=True)
-
-                job_entry: dict[str, Any] = {
-                    "job_id": job_id,
-                    "sweep_name": sweep_name,
-                    "project": proj,
-                    "variant": var,
-                    "scenario_count": len(expanded),
-                    "artifacts": dict(result["artifacts"]),
-                    "warnings": list(preflight_warnings),
-                    "started_mono": time.monotonic(),
-                    "result": None,
-                    "state": "starting",
-                }
-
-                def _error(exc: BaseException) -> str:
-                    try:
-                        return str(exc) or type(exc).__name__
-                    except BaseException:
-                        return type(exc).__name__
-
-                def _failed(exc: BaseException) -> dict[str, Any]:
-                    return {**base_snapshot, "status": "failed", "stage": "simulation",
-                            "issues": [*(base_snapshot.get("issues") or []), _error(exc)]}
-
-                def _finish(final_res: dict[str, Any]) -> None:
-                    meta_disk["result"] = final_res
-                    try:
-                        write_json(job_path, meta_disk)
-                    except BaseException as exc:
-                        warning = f"Could not persist batch completion record: {_error(exc)}"
-                        final_res["warnings"] = [*(final_res.get("warnings") or []), warning]
-                    with _BATCH_JOBS_LOCK:
-                        state = "failed" if final_res["status"] == "failed" else "completed"
-                        job_entry.update(state=state, result=final_res)
-
-                def _worker() -> None:
-                    with _BATCH_JOBS_LOCK:
-                        job_entry["state"] = "running"
-                    try:
-                        with cli._lock:
-                            sim_bg = cli.run_simulation(
-                                proj,
-                                var,
-                                batch_params=params_path,
-                                batch_rvt=rvt_path,
-                                log_level=log_level,
-                                allow_window_creation=allow_window_creation,
-                            )
-                        final_res = _finalize_batch_result(
-                            base_snapshot, sim=sim_bg, res_vars=res_vars, expanded=expanded,
-                            sort_metric=sort_metric, sort_descending=sort_descending, extra_warnings=preflight_warnings,
-                        )
-                        cache_completed(final_res)
-                    except BaseException as exc:
-                        final_res = _failed(exc)
-                    _finish(final_res)
-
-                worker_thread = threading.Thread(target=_worker, name=f"pvsyst-batch-{job_id}", daemon=True)
-                job_entry["thread"] = worker_thread
-                with _BATCH_JOBS_LOCK:
-                    _BATCH_JOBS[Path(cli.workspace).resolve(), job_id] = job_entry
-                try:
-                    worker_thread.start()
-                except BaseException as exc:
-                    _finish(_failed(exc))
-                    raise
-                return {
-                    "status": "running",
-                    "stage": "simulation",
-                    "dry_run": False,
-                    "background": True,
-                    "job_id": job_id,
-                    "project": proj,
-                    "variant": var,
-                    "sweep_name": sweep_name,
-                    "scenario_count": len(expanded),
-                    "artifacts": dict(result["artifacts"]),
-                    "warnings": list(preflight_warnings),
-                    "message": (
-                        f"Batch sweep '{sweep_name}' started in background ({len(expanded)} scenarios); "
-                        f"poll with pvsyst_run_batch_sweep(job_id='{job_id}')."
-                    ),
-                }
-
-            result["stage"] = "simulation"
-            sim = cli.run_simulation(
-                proj,
-                var,
-                batch_params=params_path,
-                batch_rvt=rvt_path,
-                log_level=log_level,
-                allow_window_creation=allow_window_creation,
-            )
-            final_res = _finalize_batch_result(
-                result,
-                sim=sim,
-                res_vars=res_vars,
-                expanded=expanded,
-                sort_metric=sort_metric,
-                sort_descending=sort_descending,
-                extra_warnings=preflight_warnings,
-            )
-            cache_completed(final_res)
-            return final_res
+                return submit_batch_job(
+                    workspace=workspace, output_targets=targets, metadata=result,
+                    request_payload={
+                        "project": proj, "variant": var, "sweep_name": sweep_name,
+                        "grid": grid, "scenarios": scenarios, "parameter_keys": param_keys,
+                        "expanded": expanded, "result_variables": res_vars,
+                        "sort_by": sort_metric, "sort_descending": sort_descending,
+                        "export_hourly": export_hourly, "log_level": log_level,
+                        "requested_background": background,
+                        "allow_window_creation": allow_window_creation, "use_cache": use_cache,
+                    },
+                    runner=lambda: execute_batch(base_snapshot),
+                )
+            return execute_batch(result)
         except (ValueError, OSError, PVsystError) as exc:
             result["issues"].append(str(exc))
             result["status"] = "failed" if result["stage"] != "preflight" else "blocked"

@@ -11,9 +11,9 @@ from pvsyst_auto.native._csv_cache import get_cached_result_table
 from pvsyst_auto.native.cli import result_units
 from pvsyst_auto.project.paths import safe_filename, workspace_file
 from pvsyst_auto.results import IRRAD_UNIT_KIND, POWER_UNIT_KIND
-from pvsyst_auto.scene.terrain import build_terrain_mesh
+from pvsyst_auto.workflows._preview_scene import _normalize_3d_scene_payload
 from pvsyst_auto.workflows._preview_analytics import _normalize_spot_dispatch_payload
-from pvsyst_auto.workflows._preview_interact import hydrate_pvc_preview_scene, interact_inspector_html, interact_script_js, interact_toolbar_html, sanitize_table_meta
+from pvsyst_auto.workflows._preview_interact import hydrate_pvc_preview_scene, interact_inspector_html, interact_script_js, interact_toolbar_html
 
 
 def _safe_json_for_script(obj: Any) -> str:
@@ -173,129 +173,6 @@ def _extract_8760_telemetry(
     }
 
 
-def _finite_opt(val: Any) -> float | None:
-    if val is None or isinstance(val, bool) or not isinstance(val, (int, float)):
-        return None
-    f = float(val)
-    return round(f, 2) if math.isfinite(f) else None
-
-
-def _normalize_3d_scene_payload(scene: dict[str, Any] | None, *, workspace: Path | None = None) -> dict[str, Any]:
-    """Normalize site polygon, exclusions, DEM TIN mesh, PV tables/roofs, and obstacles for standalone JS 3D view."""
-    sc = dict(scene or {})
-    site_poly = [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in (sc.get("site_polygon") or ())]
-    exclusions: list[list[list[float]]] = []
-    for item in (sc.get("exclusion_zones") or ()):
-        poly = item.get("polygon") if isinstance(item, dict) else item
-        if isinstance(poly, (list, tuple)) and len(poly) >= 3:
-            exclusions.append([[round(float(p[0]), 3), round(float(p[1]), 3)] for p in poly])
-
-    terrain_verts: list[list[float]] = []
-    terrain_tris: list[list[int]] = []
-    terrain_slopes: list[float] = []
-    elev_range = [0.0, 0.0]
-
-    raw_terrain = sc.get("terrain")
-    raw_tm = sc.get("terrain_mesh")
-    mesh_verts: list[tuple[float, float, float]] = []
-    mesh_tris: list[tuple[int, int, int]] = []
-    if isinstance(raw_tm, dict) and raw_tm.get("vertices") and raw_tm.get("triangles"):
-        mesh_verts = [(float(v[0]), float(v[1]), float(v[2])) for v in raw_tm["vertices"]]
-        mesh_tris = [(int(t[0]), int(t[1]), int(t[2])) for t in raw_tm["triangles"]]
-    elif raw_tm is not None and hasattr(raw_tm, "vertices") and hasattr(raw_tm, "triangles"):
-        mesh_verts = list(raw_tm.vertices)
-        mesh_tris = list(raw_tm.triangles)
-    elif isinstance(raw_terrain, dict):
-        mesh = build_terrain_mesh(raw_terrain, workspace=workspace)
-        mesh_verts, mesh_tris = list(mesh.vertices), list(mesh.triangles)
-    elif isinstance(sc.get("terrain_points"), list) and len(sc["terrain_points"]) >= 3:
-        mesh = build_terrain_mesh({"points": sc["terrain_points"]}, workspace=workspace)
-        mesh_verts, mesh_tris = list(mesh.vertices), list(mesh.triangles)
-
-    if mesh_verts and mesh_tris:
-        terrain_verts = [[round(v[0], 2), round(v[1], 2), round(v[2], 2)] for v in mesh_verts]
-        terrain_tris = [[int(a), int(b), int(c)] for a, b, c in mesh_tris]
-        zs = [v[2] for v in mesh_verts]
-        elev_range = [round(min(zs), 2), round(max(zs), 2)]
-        for a, b, c in mesh_tris:
-            va, vb, vc = mesh_verts[a], mesh_verts[b], mesh_verts[c]
-            ux, uy, uz = vb[0] - va[0], vb[1] - va[1], vb[2] - va[2]
-            vx, vy, vz = vc[0] - va[0], vc[1] - va[1], vc[2] - va[2]
-            nx = uy * vz - uz * vy
-            ny = uz * vx - ux * vz
-            nz = ux * vy - uy * vx
-            norm = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
-            cos_s = min(1.0, max(0.0, abs(nz) / norm))
-            terrain_slopes.append(round(math.degrees(math.acos(cos_s)), 2))
-
-    from pvsyst_auto.workflows.report_layout import _table_corners_3d
-
-    tables: list[dict[str, Any]] = []
-    shd_list = sc.get("table_shading_pct") if isinstance(sc.get("table_shading_pct"), list) else None
-    grp_list = sc.get("table_mppt_group") if isinstance(sc.get("table_mppt_group"), list) else None
-    grd_list = sc.get("table_grading_m") if isinstance(sc.get("table_grading_m"), list) else None
-    for t_idx, tbl in enumerate(sc.get("tables") or ()):
-        if not isinstance(tbl, dict):
-            continue
-        is_native = any(k in tbl for k in ("origin_m", "long_shed_m", "larg_shed_m", "footprint", "polygon", "kind", "axis_azimuth_deg"))
-        if is_native:
-            corners_3d = _table_corners_3d(tbl, t_idx)
-        else:
-            tx, ty, tz = float(tbl.get("x", tbl.get("x_m", 0.0))), float(tbl.get("y", tbl.get("y_m", 0.0))), float(tbl.get("z", tbl.get("z_m", 0.8)))
-            tw, td = float(tbl.get("width_m", tbl.get("length_m", tbl.get("w", 10.0)))), float(tbl.get("depth_m", tbl.get("chord_m", tbl.get("d", 3.5))))
-            corners_3d = _table_corners_3d({
-                "origin_m": [tx + 0.5 * tw, ty, tz], "long_shed_m": tw, "larg_shed_m": td,
-                "tilt_deg": float(tbl.get("tilt_deg", tbl.get("tilt", 20.0))), "azimuth_deg": float(tbl.get("azimuth_deg", tbl.get("azimuth", 0.0))),
-            }, t_idx)
-        entry_t: dict[str, Any] = {"corners": [[round(c[0], 3), round(c[1], 3), round(c[2], 3)] for c in corners_3d]}
-        if "axis_azimuth_deg" in tbl or "axis_tilt_deg" in tbl:
-            entry_t["tracker"] = True
-        sv = tbl.get("shade", shd_list[t_idx] if (shd_list and t_idx < len(shd_list)) else None)
-        if isinstance(sv, (int, float)) and not isinstance(sv, bool) and math.isfinite(float(sv)):
-            entry_t["shade"] = round(float(sv), 3)
-        gv = tbl.get("mppt_group", tbl.get("group", grp_list[t_idx] if (grp_list and t_idx < len(grp_list)) else None))
-        if isinstance(gv, int) and not isinstance(gv, bool) and gv >= 0:
-            entry_t["group"] = int(gv)
-        grv = tbl.get("grading_m", grd_list[t_idx] if (grd_list and t_idx < len(grd_list)) else None)
-        if isinstance(grv, (int, float)) and not isinstance(grv, bool) and math.isfinite(float(grv)):
-            entry_t["grading_m"] = round(float(grv), 3)
-        entry_t.update(sanitize_table_meta(tbl))
-        tables.append(entry_t)
-
-    obstacles: list[dict[str, Any]] = []
-    for obs in (sc.get("obstacles") or ()):
-        if not isinstance(obs, dict):
-            continue
-        obstacles.append({
-            "kind": str(obs.get("kind") or obs.get("type") or "box"),
-            "x": round(float(obs.get("x", obs.get("x_m", obs.get("center_x", 0.0)))), 2),
-            "y": round(float(obs.get("y", obs.get("y_m", obs.get("center_y", 0.0)))), 2),
-            "z": round(float(obs.get("z", obs.get("z_m", 0.0))), 2),
-            "w": round(float(obs.get("width_m", obs.get("width", obs.get("dx", obs.get("radius_m", 3.0) * 2.0)))), 2),
-            "d": round(float(obs.get("depth_m", obs.get("depth", obs.get("dy", obs.get("radius_m", 3.0) * 2.0)))), 2),
-            "h": round(float(obs.get("height_m", obs.get("height", obs.get("dz", 5.0)))), 2),
-        })
-
-    from pvsyst_auto.scene._scene_prep_rust import pack_webgl_instances_if_rust
-    webgl_packed = pack_webgl_instances_if_rust(tables, terrain_verts, terrain_tris)
-    lat_raw = sc.get("latitude_deg")
-    lat = float(lat_raw) if (isinstance(lat_raw, (int, float)) and not isinstance(lat_raw, bool) and math.isfinite(float(lat_raw))) else 35.0
-    return {
-        "site_polygon": site_poly, "exclusion_zones": exclusions,
-        "terrain_verts": terrain_verts, "terrain_tris": terrain_tris, "terrain_slopes": terrain_slopes, "elev_range": elev_range,
-        "tables": tables, "obstacles": obstacles, "latitude_deg": round(lat, 4), "webgl_packed": webgl_packed,
-        "installed_dc_kw": _finite_opt(sc.get("installed_dc_kw")), "area_m2": _finite_opt(sc.get("area_m2")),
-        "max_slope_deg": round(max(terrain_slopes), 2) if terrain_slopes else 0.0,
-        "has_shading_data": any("shade" in t for t in tables), "has_mppt_groups": any("group" in t for t in tables),
-        "has_grading_data": any("grading_m" in t for t in tables),
-        "shade_mppt_summary": sc.get("shade_mppt_summary") if isinstance(sc.get("shade_mppt_summary"), dict) else None,
-        "mv_routes": sc.get("mv_routes") if isinstance(sc.get("mv_routes"), list) else [],
-        "mv_transformers": sc.get("mv_transformers") if isinstance(sc.get("mv_transformers"), list) else [],
-        "civil_roads": sc.get("civil_roads") if isinstance(sc.get("civil_roads"), list) else [],
-        "civil_fence": sc.get("civil_fence") if isinstance(sc.get("civil_fence"), list) else [],
-    }
-
-
 def resolve_report_preview_path(
     *,
     interactive_3d_name: str | None,
@@ -378,7 +255,7 @@ def generate_interactive_preview_html(
         "<div class='gate-banner'>[DIAGNOSTIC ONLY] Verification Gate blocked — for engineering layout/diagnostic review only.</div>"
         if gate_blocked else ""
     )
-    from pvsyst_auto.workflows._preview_webgl import MCP_APP_BRIDGE_JS, WEBGL2_RENDERER_JS as webgl2_js
+    from pvsyst_auto.workflows._preview_webgl import MCP_APP_BRIDGE_JS, WEBGL2_RENDERER_JS as webgl2_js, canvas_render_js
     mcp_bridge_js = (
         MCP_APP_BRIDGE_JS.replace("__PVSYST_APP_VERSION__", json.dumps(package_app_version()))
         .replace("__PVSYST_SELF_NAME__", json.dumps(output_path.name))
@@ -425,7 +302,7 @@ def generate_interactive_preview_html(
     <label>{html.escape("日期" if is_zh else "Day")}: <input id="slDay" type="range" min="1" max="365" value="172" oninput="render3D()"/><span id="lblDay">Jun 21</span></label>
     <label>{html.escape(t_hour)}: <input id="slHour" type="range" min="5" max="19" step="0.5" value="10" oninput="render3D()"/><span id="lblHour">10.0</span></label>
     <label>{html.escape(t_color)}: <select id="selColor" onchange="render3D()"><option value="elev">Elevation (m)</option><option value="slope">Slope (deg)</option></select></label>
-    <label>{html.escape("阵列着色" if is_zh else "Array Color")}: <select id="selTableColor" onchange="render3D()"><option value="array">Array</option><option value="shadow_heatmap">Shadow Heatmap (%)</option><option value="mppt_cluster">MPPT Cluster</option><option value="grading_cutfill">Cut/Fill Grading (m)</option></select></label>
+    <label>{html.escape("阵列着色" if is_zh else "Array Color")}: <select id="selTableColor" onchange="render3D()"><option value="array">Array</option><option value="string">Verified string</option><option value="shadow_heatmap">Shadow Heatmap (%)</option><option value="mppt_cluster">MPPT Cluster</option><option value="grading_cutfill">Cut/Fill Grading (m)</option></select></label>
     <label><input id="chkShadows" type="checkbox" checked onchange="render3D()"/> Shadows</label>
     <label><input id="chkTin" type="checkbox" checked onchange="render3D()"/> DEM TIN</label>
     {analytics_overlay_controls_html(is_zh)}{interact_toolbar_html(is_zh)}
@@ -461,157 +338,7 @@ function switchTab(id, btn) {{
   document.getElementById(id).classList.add('active'); btn.classList.add('active');
   if (id === 'tab8760') render8760(); else if (id === 'tabSpot') renderSpot(); else if (id === 'tabPareto') renderPareto(); else if (id === 'tabOm') renderOm(); else render3D();
 }}
-// --- 3D Orbit Camera & Solar Shadow Engine (pure offline Canvas 2D, textContent-only HUD) ---
-const sc = DATA.scene;
-let cam = {{ yaw: -0.65, pitch: 0.62, zoom: 1.0, panX: 0, panY: 0 }};
-let cx = 0, cy = 0, cz = 0, span = 100;
-function tableCorners(t) {{
-  return t.corners || [];
-}}
-(function initBounds() {{
-  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = 0, maxZ = 0, hasXY = false;
-  function addXY(x, y, z) {{
-    if (typeof x === 'number' && Number.isFinite(x) && typeof y === 'number' && Number.isFinite(y)) {{
-      if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y; hasXY = true;
-    }}
-    if (typeof z === 'number' && Number.isFinite(z)) {{ if (z < minZ) minZ = z; if (z > maxZ) maxZ = z; }}
-  }}
-  (sc.site_polygon || []).forEach(p => addXY(p[0], p[1]));
-  (sc.terrain_verts || []).forEach(v => addXY(v[0], v[1], v[2]));
-  (sc.tables || []).forEach(t => tableCorners(t).forEach(p => addXY(p[0], p[1], p[2])));
-  (sc.obstacles || []).forEach(o => {{ addXY(o.x - o.w/2, o.y - o.d/2, o.z); addXY(o.x + o.w/2, o.y + o.d/2, o.z + o.h); }});
-  const ov0 = DATA.overlays;
-  if (ov0) {{
-    const addLn = ln => ln.forEach(p => addXY(p[0], p[1], p.length >= 3 ? p[2] : null));
-    (ov0.drainage || []).forEach(addLn); (ov0.roads || []).forEach(addLn); (ov0.fence || []).forEach(p => addXY(p[0], p[1], p.length >= 3 ? p[2] : null));
-    (ov0.flood_markers || []).forEach(m => addXY(m.x, m.y, m.z));
-    (ov0.clashes || []).forEach(m => addXY(m.x, m.y, m.z));
-    (ov0.wind_zones || []).forEach(m => addXY(m.x, m.y, m.elev));
-  }}
-  if (hasXY) {{
-    cx = (minX + maxX) / 2; cy = (minY + maxY) / 2; cz = (minZ + maxZ) / 2;
-    span = Math.max(20, maxX - minX, maxY - minY);
-  }}
-}})();
-function resetCam(top) {{ cam = top ? {{ yaw:0, pitch:1.52, zoom:1.05, panX:0, panY:0 }} : {{ yaw:-0.65, pitch:0.62, zoom:1.0, panX:0, panY:0 }}; render3D(); }}
-const cv3 = document.getElementById('view3d'), ctx3 = cv3.getContext('2d'), cv3Gl = document.getElementById('view3dGl');
-{webgl2_js}
-const glRenderer = (typeof createWebGL2Renderer === 'function' && cv3Gl) ? createWebGL2Renderer(cv3Gl, sc, {{ cx, cy, cz, span }}) : null;
-let dragMode = null, lx = 0, ly = 0;
-[cv3, cv3Gl].filter(Boolean).forEach(el => {{
-  el.addEventListener('contextmenu', e => e.preventDefault());
-  el.addEventListener('mousedown', e => {{ dragMode = (e.button === 2 || e.shiftKey) ? 'pan' : 'orbit'; lx = e.clientX; ly = e.clientY; }});
-  el.addEventListener('wheel', e => {{ e.preventDefault(); cam.zoom = Math.max(0.25, Math.min(8.0, cam.zoom * (e.deltaY > 0 ? 0.9 : 1.11))); render3D(); }}, {{ passive:false }});
-}});
-window.addEventListener('mouseup', () => dragMode = null);
-window.addEventListener('mousemove', e => {{
-  if (!dragMode) return;
-  const dx = e.clientX - lx, dy = e.clientY - ly; lx = e.clientX; ly = e.clientY;
-  if (dragMode === 'orbit') {{ cam.yaw += dx * 0.008; cam.pitch = Math.max(0.08, Math.min(1.55, cam.pitch + dy * 0.008)); }}
-  else {{ cam.panX += dx; cam.panY += dy; }}
-  render3D();
-}});
-
-function doyToLabel(doy) {{
-  const d = new Date(Date.UTC(2025, 0, Math.max(1, Math.min(365, doy))));
-  return `${{['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][d.getUTCMonth()]}} ${{d.getUTCDate()}}`;
-}}
-function solarVec(doy, hour, latDeg) {{
-  const decl = 23.44 * Math.PI / 180 * Math.sin(2 * Math.PI * (284 + doy) / 365);
-  const lat = latDeg * Math.PI / 180, ha = (hour - 12) * 15 * Math.PI / 180;
-  const sinAlt = Math.sin(lat) * Math.sin(decl) + Math.cos(lat) * Math.cos(decl) * Math.cos(ha);
-  const alt = Math.asin(Math.max(-1, Math.min(1, sinAlt)));
-  const cosAz = (Math.sin(decl) - Math.sin(lat) * sinAlt) / Math.max(1e-6, Math.cos(lat) * Math.cos(alt));
-  let az = Math.acos(Math.max(-1, Math.min(1, cosAz)));
-  if (hour > 12) az = 2 * Math.PI - az;
-  // PVsyst native horizontal frame: +X = West (-East), +Y = South (-North), +Z = Up
-  return {{ alt, az, sx: -Math.cos(alt) * Math.sin(az), sy: -Math.cos(alt) * Math.cos(az), sz: Math.sin(alt) }};
-}}
-function tableFill2D(t, mode) {{
-  if (mode === 'grading_cutfill' && typeof t.grading_m === 'number') return t.grading_m > 0.02 ? '#dc2626' : (t.grading_m < -0.02 ? '#2563eb' : '#64748b');
-  if (mode === 'mppt_cluster' && typeof t.group === 'number') return ['#0ea5e9','#10b981','#f59e0b','#ef4444','#a855f7','#ec4899','#14b8a6','#f97316','#84cc16','#6366f1','#eab308','#06b6d4'][t.group % 12];
-  if (mode === 'shadow_heatmap' && typeof t.shade === 'number') return ramp(Math.min(1, t.shade / 35.0));
-  return '#1d4ed8';
-}}
-function project(p) {{
-  const x = p[0] - cx, y = p[1] - cy, z = p[2] - cz;
-  const cyw = Math.cos(cam.yaw), syw = Math.sin(cam.yaw), cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
-  const rx = x * cyw - y * syw, ry0 = x * syw + y * cyw;
-  const ry = ry0 * cp + z * sp, rz = -ry0 * sp + z * cp;
-  const scf = (Math.min(cv3.width, cv3.height) * 0.72 * cam.zoom) / span;
-  return [cv3.width / 2 + cam.panX + rx * scf, cv3.height / 2 + cam.panY - rz * scf, ry];
-}}
-function ramp(t) {{
-  const c = Math.max(0, Math.min(1, t));
-  const r = Math.round(30 + 215 * c), g = Math.round(110 + 110 * (1 - Math.abs(c - 0.5) * 2)), b = Math.round(190 * (1 - c));
-  return `rgb(${{r}},${{g}},${{b}})`;
-}}
-function drawPoly(pts3, fill, stroke, lw=1) {{
-  const ps = pts3.map(project);
-  ctx3.beginPath(); ps.forEach((p, i) => i ? ctx3.lineTo(p[0], p[1]) : ctx3.moveTo(p[0], p[1])); ctx3.closePath();
-  if (fill) {{ ctx3.fillStyle = fill; ctx3.fill(); }}
-  if (stroke) {{ ctx3.strokeStyle = stroke; ctx3.lineWidth = lw; ctx3.stroke(); }}
-}}
-if (sc.has_shading_data && document.getElementById('selTableColor')) document.getElementById('selTableColor').value = 'shadow_heatmap';
-function render3D() {{
-  const doy = +document.getElementById('slDay').value, h = +document.getElementById('slHour').value;
-  document.getElementById('lblDay').textContent = doyToLabel(doy); document.getElementById('lblHour').textContent = h.toFixed(1);
-  const latDeg = sc.latitude_deg ?? 35;
-  const sun = solarVec(doy, h, latDeg), colMode = document.getElementById('selColor').value;
-  const tblColorMode = (document.getElementById('selTableColor') || {{ value: 'array' }}).value;
-  const showShd = document.getElementById('chkShadows').checked && sun.sz > 0.04, showTin = document.getElementById('chkTin').checked;
-  const areaTxt = sc.area_m2 !== null && sc.area_m2 !== undefined ? `${{sc.area_m2}} m2` : '-', shdNote = sc.terrain_tris.length ? ' (flat-ground shadow proj.)' : '';
-  const shdSum = sc.shade_mppt_summary ? `\nBVH Shading: ${{sc.shade_mppt_summary.overall_beam_loss_pct}}% avg | MPPT groups: ${{sc.shade_mppt_summary.group_count}} (var -${{sc.shade_mppt_summary.variance_reduction_pct}}%)` : '';
-  const engReq = (document.getElementById('selEngine') || {{ value: 'auto' }}).value;
-  if (glRenderer && engReq !== 'canvas2d') {{
-    cv3.style.display = 'none'; cv3Gl.style.display = 'block';
-    const dtMs = glRenderer.render(cam, sun, {{ showTin, showShadows: showShd, colMode, tblColorMode }});
-    const fps = Math.min(240, Math.round(1000 / Math.max(0.5, dtMs)));
-    document.getElementById('hud3d').textContent = `Renderer: WebGL2 GPU (${{dtMs.toFixed(1)}} ms · ~${{fps}} fps) | Site: ${{areaTxt}} | Tables: ${{sc.tables.length}} | Exclusions: ${{sc.exclusion_zones.length}}\nDEM: ${{sc.terrain_tris.length}} tris (${{sc.elev_range[0]}}-${{sc.elev_range[1]}} m, max slope ${{sc.max_slope_deg}} deg)\nSun (${{doyToLabel(doy)}} ${{h.toFixed(1)}}h): Alt ${{(sun.alt*180/Math.PI).toFixed(1)}} deg / Az ${{(sun.az*180/Math.PI).toFixed(1)}} deg (Lat ${{latDeg}} deg)${{shdNote}}${{shdSum}}`;
-    if (typeof renderSiteOverlays === 'function') renderSiteOverlays(); if (typeof renderTableInteractOverlay === 'function') renderTableInteractOverlay();
-    return;
-  }}
-  if (cv3Gl) cv3Gl.style.display = 'none';
-  cv3.style.display = 'block';
-  const t2d0 = performance.now();
-  ctx3.clearRect(0, 0, cv3.width, cv3.height);
-  const faces = [];
-  if (showTin && sc.terrain_tris.length) {{
-    const z0 = sc.elev_range[0], dz = Math.max(0.1, sc.elev_range[1] - z0);
-    sc.terrain_tris.forEach((tri, idx) => {{
-      const pts = tri.map(vi => sc.terrain_verts[vi]);
-      const zAvg = (pts[0][2] + pts[1][2] + pts[2][2]) / 3;
-      const t = colMode === 'slope' ? (sc.terrain_slopes[idx] / 25.0) : ((zAvg - z0) / dz);
-      faces.push({{ pts, depth: (project(pts[0])[2]+project(pts[1])[2]+project(pts[2])[2])/3 - 1000, fill: ramp(t), stroke: 'rgba(15,23,42,0.28)' }});
-    }});
-  }}
-  const baseZ = sc.elev_range[0] || 0;
-  function castShadow(pts) {{
-    const k = Math.min(8.0, 1.0 / Math.max(0.08, sun.sz));
-    return pts.map(p => {{ const dz = Math.max(0, p[2] - baseZ); return [p[0] - sun.sx * dz * k, p[1] - sun.sy * dz * k, baseZ + 0.02]; }});
-  }}
-  (sc.tables || []).forEach(t => {{
-    const pts = tableCorners(t);
-    if (showShd) faces.push({{ pts: castShadow(pts), depth: -500, fill: 'rgba(2,6,23,0.42)', stroke: null }});
-    faces.push({{ pts, depth: pts.reduce((a,p)=>a+project(p)[2],0)/4, fill: tableFill2D(t, tblColorMode), stroke: '#93c5fd' }});
-  }});
-  (sc.obstacles || []).forEach(o => {{
-    const x0 = o.x - o.w/2, x1 = o.x + o.w/2, y0 = o.y - o.d/2, y1 = o.y + o.d/2, z0 = o.z, z1 = o.z + o.h;
-    const top = [[x0,y0,z1],[x1,y0,z1],[x1,y1,z1],[x0,y1,z1]];
-    if (showShd) faces.push({{ pts: castShadow(top), depth: -490, fill: 'rgba(2,6,23,0.52)', stroke: null }});
-    const sides = [top, [[x0,y0,z0],[x1,y0,z0],[x1,y0,z1],[x0,y0,z1]], [[x1,y0,z0],[x1,y1,z0],[x1,y1,z1],[x1,y0,z1]], [[x1,y1,z0],[x0,y1,z0],[x0,y1,z1],[x1,y1,z1]], [[x0,y1,z0],[x0,y0,z0],[x0,y0,z1],[x0,y1,z1]]];
-    sides.forEach((s, si) => faces.push({{ pts: s, depth: s.reduce((a,p)=>a+project(p)[2],0)/4, fill: si ? '#64748b' : '#94a3b8', stroke: '#cbd5e1' }}));
-  }});
-  faces.sort((a, b) => a.depth - b.depth);
-  faces.forEach(f => drawPoly(f.pts, f.fill, f.stroke, 0.8));
-  if (sc.site_polygon.length >= 3) drawPoly(sc.site_polygon.map(p => [p[0], p[1], baseZ + 0.05]), null, '#22c55e', 2.2);
-  (sc.exclusion_zones || []).forEach(ex => drawPoly(ex.map(p => [p[0], p[1], baseZ + 0.08]), 'rgba(239,68,68,0.28)', '#ef4444', 1.8));
-  (sc.mv_routes || []).forEach(rt => {{ const pts = (rt.points || []).map(project); if (pts.length >= 2) {{ ctx3.beginPath(); pts.forEach((p, i) => i ? ctx3.lineTo(p[0], p[1]) : ctx3.moveTo(p[0], p[1])); ctx3.strokeStyle = '#f97316'; ctx3.lineWidth = 2.0; ctx3.stroke(); }} }});
-  (sc.mv_transformers || []).forEach(tx => drawPoly([[tx.x-2,tx.y-1.5,tx.z||baseZ],[tx.x+2,tx.y-1.5,tx.z||baseZ],[tx.x+2,tx.y+1.5,tx.z||baseZ],[tx.x-2,tx.y+1.5,tx.z||baseZ]], 'rgba(250,204,21,0.5)', '#facc15', 1.6));
-  const dt2d = performance.now() - t2d0;
-  document.getElementById('hud3d').textContent = `Renderer: Canvas 2D (${{dt2d.toFixed(1)}} ms) | Site: ${{areaTxt}} | Tables: ${{sc.tables.length}} | Exclusions: ${{sc.exclusion_zones.length}}\nDEM: ${{sc.terrain_tris.length}} tris (${{sc.elev_range[0]}}-${{sc.elev_range[1]}} m, max slope ${{sc.max_slope_deg}} deg)\nSun: Alt ${{(sun.alt*180/Math.PI).toFixed(1)}} deg / Az ${{(sun.az*180/Math.PI).toFixed(1)}} deg (Lat ${{latDeg}} deg)${{shdNote}}`;
-  if (typeof renderSiteOverlays === 'function') renderSiteOverlays(); if (typeof renderTableInteractOverlay === 'function') renderTableInteractOverlay();
-}}
+{canvas_render_js(webgl2_js)}
 // --- 8760h Heatmap, Seasonal Typical Day & Loss Waterfall ---
 const tel = DATA.telemetry;
 if (!tel.available) {{ document.getElementById('btn8760').style.display = 'none'; }}
