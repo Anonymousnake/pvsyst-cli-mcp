@@ -779,7 +779,7 @@ def evaluate_economics(*, workspace: Path | None = None, scenarios: list[dict] |
         stack_plan: dict | None = None
         if eval_scope == "annual_projection" and timeline is not None:
             metrics = monthly_metrics(timeline, sc, settlement, resolved_paths, y1_energy, fin_cfg, dc_kw,
-                capex, opex_fixed, opex_pct_capex, sc_replacements, sc_deg_factors, include_cashflow_schedule, sc_warnings)
+                capex, opex_fixed, opex_pct_capex, sc_replacements, sc_deg_factors, include_cashflow_schedule, sc_warnings, weights=weights)
             y1_energy = metrics["year1_energy_kwh"]
             sens_result = p50_res = mc_result = None
         elif eval_scope == "annual_projection":

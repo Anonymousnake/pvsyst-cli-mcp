@@ -24,6 +24,7 @@ LIVE_CLI_TEST = REPO / "tests/integration/test_live_btr_and_pan_cli.py"
 
 CI_UNIT_SUITES = (
     "tests.unit.core.test_architecture_guards.ArchitectureGuardTests",
+    "tests.unit.core.test_v080_py310_guard.Python310CompatibilityGuardTests",
     "tests.unit.core.test_native_profile.NativeProfileTests",
     "tests.unit.core.test_mcp_schema_budget.McpSchemaBudgetTests",
     "tests.unit.core.test_tool_routing_eval.ToolRoutingEvalTests",

@@ -192,6 +192,60 @@ class ArchitectureGuardTests(unittest.TestCase):
                     violations.append(f"{path.relative_to(ROOT)} -> {imp}")
         self.assertEqual(violations, [], f"workflows must not import api: {violations}")
 
+    def test_contracts_layer_purity(self):
+        # These six existing validated schemas use Pydantic directly. Pin the
+        # imports per module rather than granting the entire layer an exception.
+        model = {"BaseModel", "ConfigDict", "Field", "StrictBool", "StrictFloat",
+                 "StrictInt", "StrictStr"}
+        validated = {"AfterValidator", "BaseModel", "ConfigDict", "Field", "model_validator"}
+        baseline = {
+            "layout": model,
+            "network": model | {"AfterValidator", "model_validator"},
+            "placement": validated,
+            "routing": validated,
+            "trials": model | {"model_validator"},
+            "weather": model | {"model_validator"},
+        }
+        violations = []
+        for path in sorted((SRC_ROOT / "contracts").rglob("*.py")):
+            module = _module_name(path)
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8-sig"))):
+                if isinstance(node, ast.ImportFrom):
+                    base, *targets = _resolve_import_from(module, path.name == "__init__.py", node)
+                    if base == "pydantic" and all(
+                        a.name in baseline.get(module.removeprefix("pvsyst_auto.contracts."), set())
+                        for a in node.names
+                    ):
+                        continue
+                    # "from pvsyst_auto import validation" imports validation,
+                    # not an arbitrary dependency on the root package.
+                    imports = targets if base == "pvsyst_auto" and targets else [base]
+                elif isinstance(node, ast.Import):
+                    imports = [a.name for a in node.names]
+                else:
+                    continue
+                for name in imports:
+                    if (name.split(".")[0] not in STDLIB_NAMES
+                            and name not in {"pvsyst_auto.contracts", "pvsyst_auto.validation"}
+                            and not name.startswith("pvsyst_auto.contracts.")):
+                        violations.append(f"{path.relative_to(ROOT)}:{node.lineno} -> {name}")
+        self.assertEqual([], violations)
+
+    def test_src_never_imports_tests_or_scripts(self):
+        violations = []
+        for path in sorted(SRC_ROOT.rglob("*.py")):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8-sig"))):
+                if isinstance(node, ast.Import):
+                    names = [a.name for a in node.names]
+                elif isinstance(node, ast.ImportFrom) and not node.level:
+                    names = [node.module or ""]
+                else:
+                    continue
+                for name in names:
+                    if name.split(".")[0] in {"tests", "scripts"}:
+                        violations.append(f"{path.relative_to(ROOT)}:{node.lineno} -> {name}")
+        self.assertEqual([], violations)
+
     def test_source_files_within_line_budget(self):
         over = []
         for path in sorted(SRC_ROOT.rglob("*.py")):

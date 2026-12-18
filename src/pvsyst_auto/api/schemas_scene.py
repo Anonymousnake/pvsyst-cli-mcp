@@ -218,11 +218,15 @@ class RoofAutoLayoutSpec(_StrictModel):
     latitude_deg: Annotated[StrictNum, Field(ge=-85.0, le=85.0)] | None = None
     auto_optimize_azimuth: StrictBool = False
     offset_search_steps: Annotated[StrictInt, Field(ge=1, le=6)] = 3
+    gable_ridge_axis: Literal["x", "y"] | None = None
 
     @model_validator(mode="after")
     def _validate_single_or_multi_plane(self):
         if self.roof is not None and self.planes is not None:
             raise ValueError("Provide either auto_layout.roof or auto_layout.planes, not both")
+        if self.gable_ridge_axis is not None:
+            if self.planes is None or len(self.planes) != 2 or self.mode != "roof_flush":
+                raise ValueError("gable_ridge_axis requires mode='roof_flush' with exactly 2 planes")
         return self
 class RoofEvidenceSource(_StrictModel):
     """Caller-supplied provenance. Reference is a citation label, never an input path to open."""

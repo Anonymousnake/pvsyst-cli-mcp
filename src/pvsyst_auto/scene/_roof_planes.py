@@ -19,6 +19,11 @@ def prepare_planes(cfg, house):
     if cfg.get("auto_optimize_azimuth"):
         raise ValueError("Multi-plane layouts require one fixed shared azimuth")
     mode = cfg.get("mode", "roof_flat_tilted")
+    from ._roof_gable import is_gable_plane_pair, prepare_gable_pair
+
+    if cfg.get("gable_ridge_axis") is not None and (mode != "roof_flush" or len(specs) != 2):
+        raise ValueError("gable_ridge_axis requires mode='roof_flush' with 2 opposite-slope planes sharing a ridge")
+    measured_azimuths = {}
     parts = (house or {}).get("meshes", [])
     out, names, sources = [], set(), set()
     for spec in specs:
@@ -47,6 +52,7 @@ def prepare_planes(cfg, house):
                 raise ValueError(f"{source}: selected roof sheet contains a non-upward face")
             poly = [tuple(ctx["origin_3d"][k] + u*ctx["u_hat"][k] + v*ctx["v_hat"][k]
                           for k in (0, 1)) for u, v in ctx["polygon_uv"]]
+            measured_azimuths[name] = ((180.0 - ctx["rotation_deg"]) % 360.0) - 180.0
             roof.update(roof_tilt_deg=ctx["tilt_deg"], eave_height_m=ctx["z_floor"])
         elif box:
             if "length_m" not in roof or "width_m" not in roof:
@@ -71,6 +77,20 @@ def prepare_planes(cfg, house):
         if type(cap) is not int or not 1 <= cap <= 64:
             raise ValueError("Plane max_tables must be 1..64")
         out.append(dict(name=name, roof=roof, poly=poly, mesh=mesh, cap=cap, tilt=tilt, az=az))
+
+    # A mesh's physical normal, not the historical default heading, establishes
+    # whether two mesh-backed faces form a gable. Keep legacy planes unchanged.
+    candidate = [dict(p, az=measured_azimuths[p["name"]])
+                 if p["mesh"] and "roof_azimuth_deg" not in spec else p
+                 for p, spec in zip(out, specs)]
+    if is_gable_plane_pair(candidate, cfg):
+        for p in candidate:
+            p["roof"]["roof_azimuth_deg"] = p["az"]
+        points = [pt for p in candidate for pt in p["poly"]]
+        pivot = tuple(sum(pt[k] for pt in points)/len(points) for k in (0, 1))
+        return prepare_gable_pair(candidate, cfg), pivot
+    if cfg.get("gable_ridge_axis") is not None:
+        raise ValueError("gable_ridge_axis requires mode='roof_flush' with 2 opposite-slope planes sharing a ridge")
 
     def intercept(r):
         return r["roof"]["eave_height_m"] - min(y for _, y in r["poly"])*math.tan(math.radians(r["roof"]["roof_tilt_deg"]))

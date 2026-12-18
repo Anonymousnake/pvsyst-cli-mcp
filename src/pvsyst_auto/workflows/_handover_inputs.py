@@ -22,9 +22,9 @@ OUTPUTS = {
     "scene": ("UserData", ".pvc2"),
 }
 OPTIONAL = {
-    "cad": (("dxf_path", "dxf_name", "dxf"), {".dxf"}),
-    "preview_html": (("preview_html_path", "preview_html_name", "preview_html"), {".html"}),
-    "sld": (("sld_path", "sld_name", "sld"), {".svg", ".pdf", ".dxf"}),
+    "cad": (("dxf_path", "dxf_name", "dxf_output_name", "dxf"), {".dxf"}),
+    "preview_html": (("preview_html_path", "preview_html_name", "interactive_3d_preview_name", "preview_html"), {".html"}),
+    "sld": (("sld_path", "sld_name", "sld_output_name", "sld"), {".svg", ".pdf", ".dxf"}),
     "engineering_report": (("engineering_report_path", "engineering_report_name", "engineering_report"), {".pdf", ".md", ".xlsx"}),
 }
 
@@ -455,7 +455,8 @@ def collect_shards(inventory, result, spec):
             raise ValueError("Shard manifest does not identify a completed native project")
         if recorded_hash(run.get("design_digest"), child_digest) is None:
             inventory.note("shard_design_identity", True, "missing", reason=child)
-        if inventory.workspace.bind("Results", get(run, "artifacts", "csv"), ".csv").casefold() != child_csv.casefold():
+        run_csv = get(run, "artifacts", "csv") or get(run, "artifacts", "simulate", "csv")
+        if inventory.workspace.bind("Results", run_csv, ".csv").casefold() != child_csv.casefold():
             raise ValueError("Shard CSV does not match its run manifest")
         start = len(inventory.coverage)
         identity, external, context, sources, blocks = collect_run(inventory, run, {"new_project": child})

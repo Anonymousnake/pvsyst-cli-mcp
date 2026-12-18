@@ -237,10 +237,11 @@ class EconomicsFinancialConfig(_StrictModel):
 class EconomicsTariffPhase(_StrictModel):
     """One calendar-bounded tariff phase for monthly cashflow evaluation."""
     through: StrictStr | None = None
-    mode: Literal["feed_in", "self_consumption_flat"] = "feed_in"
+    mode: Literal["feed_in", "self_consumption_flat", "tou"] = "feed_in"
     feed_in_tariff: Annotated[StrictNum, Field(ge=0.0)] = 0.0
     import_tariff: Annotated[StrictNum, Field(ge=0.0)] = 0.0
     self_consumption_ratio: Annotated[StrictNum, Field(ge=0.0, le=1.0)] | None = None
+    tou_periods: Annotated[list[EconomicsTouPeriod], Field(min_length=1, max_length=24)] | None = None
     tariff_escalation_pct: StrictNum | None = None
     label: StrictStr | None = None
 
@@ -252,6 +253,10 @@ class EconomicsTariffPhase(_StrictModel):
             raise ValueError(
                 "calendar.phases[].self_consumption_ratio is required when mode='self_consumption_flat'"
             )
+        if self.mode == "tou" and not self.tou_periods:
+            raise ValueError("calendar.phases[].tou_periods is required when mode='tou'")
+        if self.mode != "tou" and self.tou_periods is not None:
+            raise ValueError("calendar.phases[].tou_periods is only valid when mode='tou'")
         return self
 
 

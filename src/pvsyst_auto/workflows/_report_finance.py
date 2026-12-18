@@ -272,6 +272,15 @@ def build_cashflow_figure(model: ReportFinancialModel, *, palette: list[str], t:
     return fig_cf
 
 
+def phase_effective_rate(phase: dict) -> float | None:
+    rate = _finite_opt(phase.get("effective_tariff"))
+    if rate is not None:
+        return rate
+    energy = _finite_opt(phase.get("energy_kwh"))
+    benefit = _finite_opt(phase.get("gross_benefit"))
+    return benefit / energy if benefit is not None and energy and energy > 0 else None
+
+
 def render_monthly_calendar_html(model: ReportFinancialModel | None, *, language: str) -> str:
     """Render phased tariff subtotals and break-even thresholds when monthly calendar mode is active."""
     if model is None or not model.is_monthly_calendar:
@@ -289,9 +298,13 @@ def render_monthly_calendar_html(model: ReportFinancialModel | None, *, language
         f"Months: {html.escape(str(meta.get('total_months', '—')))}"
     )
     phase_rows: list[str] = []
+    period_rows: list[str] = []
+    modes = {"tou": "峰谷分时 (TOU)" if zh else "TOU",
+             "feed_in": "上网电价" if zh else "Feed-in",
+             "self_consumption_flat": "自用固定电价" if zh else "Flat self-consumption"}
     be_rows: list[str] = []
     for sc in model.scenarios:
-        if not sc.eligible_for_headline:
+        if not sc.eligible_for_headline or sc.gate_status.lower() == "red":
             be_rows.append(
                 f"<tr><td><strong>{html.escape(sc.label)}</strong></td>"
                 f"<td colspan='4'><span class='badge badge-high'>BLOCKED</span> "
@@ -299,14 +312,24 @@ def render_monthly_calendar_html(model: ReportFinancialModel | None, *, language
             )
             continue
         for p in sc.phase_subtotals:
+            mode = str(p.get("mode", ""))
+            for item in p.get("tou_period_summary") or ():
+                cells = [html.escape(sc.label), html.escape(str(p.get("label", ""))),
+                         html.escape(str(item.get("name", ""))),
+                         _fmt(_finite_opt(item.get("energy_kwh")), 1),
+                         _fmt(_finite_opt(item.get("share_pct")), 2),
+                         _fmt(_finite_opt(item.get("effective_rate")), 4, f" {curr}/kWh"),
+                         _fmt(_finite_opt(item.get("gross_benefit")), 2)]
+                period_rows.append("<tr>" + "".join(f"<td>{v}</td>" for v in cells) + "</tr>")
             phase_rows.append(
                 f"<tr><td><strong>{html.escape(sc.label)}</strong></td>"
                 f"<td>{html.escape(str(p.get('label', '')))}</td>"
-                f"<td>{html.escape(str(p.get('mode', '')))}</td>"
+                f"<td>{html.escape(modes.get(mode, mode))}</td>"
                 f"<td>{html.escape(str(p.get('start_month', '')))} ~ {html.escape(str(p.get('end_month', '')))}</td>"
                 f"<td>{html.escape(str(p.get('months', '')))}</td>"
                 f"<td>{_fmt(_finite_opt(p.get('energy_kwh')), 1)}</td>"
-                f"<td>{_fmt(_finite_opt(p.get('gross_benefit')), 2)}</td></tr>"
+                f"<td>{_fmt(_finite_opt(p.get('gross_benefit')), 2)}</td>"
+                f"<td>{_fmt(phase_effective_rate(p), 4, f' {curr}/kWh')}</td></tr>"
             )
         be = sc.break_even
         cmp_txt = (
@@ -325,14 +348,24 @@ def render_monthly_calendar_html(model: ReportFinancialModel | None, *, language
     if phase_rows:
         p_title = "分阶段月度电价小计" if zh else "Phased Monthly Tariff Subtotals"
         p_cols = (
-            ("方案", "阶段", "模式", "起止月份", "月数", "发电量 (kWh)", f"总收益 ({curr})")
+            ("方案", "阶段", "模式", "起止月份", "月数", "发电量 (kWh)", f"总收益 ({curr})", "综合电价")
             if zh
-            else ("Scenario", "Phase", "Mode", "Window", "Months", "Yield (kWh)", f"Gross Benefit ({curr})")
+            else ("Scenario", "Phase", "Mode", "Window", "Months", "Yield (kWh)", f"Gross Benefit ({curr})", "Avg Rate")
         )
         parts.append(
             f"<section class='card'><h2>{p_title}</h2><p><small>{header_sub}</small></p>"
             f"<table><thead><tr>{''.join(f'<th>{c}</th>' for c in p_cols)}</tr></thead>"
             f"<tbody>{''.join(phase_rows)}</tbody></table></section>"
+        )
+    if period_rows:
+        title = "分阶段峰谷电价明细" if zh else "Phased TOU Period Breakdown"
+        cols = (("方案", "阶段", "时段", "发电量 (kWh)", "占比 (%)", "综合电价", f"总收益 ({curr})")
+                if zh else ("Scenario", "Phase", "Period", "Yield (kWh)", "Share (%)",
+                            "Effective Rate", f"Gross Benefit ({curr})"))
+        parts.append(
+            f"<section class='card'><h2>{title}</h2>"
+            f"<table><thead><tr>{''.join(f'<th>{c}</th>' for c in cols)}</tr></thead>"
+            f"<tbody>{''.join(period_rows)}</tbody></table></section>"
         )
     if be_rows:
         b_title = "盈亏平衡阈值与基准对比" if zh else "Break-Even Thresholds & Baseline Delta"

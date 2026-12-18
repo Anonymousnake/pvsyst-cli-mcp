@@ -8,6 +8,7 @@ import os
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from ._handover_documents import comparison_documents, encode, engineering_documents, safe_evidence
+from ._shard_delivery import build_shard_delivery_documents
 from ._handover_files import AssetChanged, Workspace, delivery_filename
 from ._handover_inputs import Inventory, collect_run, collect_shards
 
@@ -52,7 +53,10 @@ def _write_archive(workspace, inventory, parent, directory, name, documents, man
         stream.flush()
         os.fsync(stream.fileno())
         stream.seek(0)
-        checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+        hasher = hashlib.sha256()
+        while chunk := stream.read(65536):
+            hasher.update(chunk)
+        checksum = hasher.hexdigest()
         size = os.fstat(stream.fileno()).st_size
         stream.close()
         # Revalidate both archived files and the inputs used to generate projections.
@@ -65,7 +69,7 @@ def _write_archive(workspace, inventory, parent, directory, name, documents, man
 def _collect(inventory, result, spec):
     if "sharding_summary" not in result:
         identity, external, context, sidecars, blocks = collect_run(inventory, result, spec)
-        return identity, external, context, engineering_documents(inventory, identity, result, spec, blocks, sidecars)
+        return identity, external, context, engineering_documents(inventory, identity, result, spec, blocks, sidecars), None
     project, rows = collect_shards(inventory, result, spec)
     identities = [item[0] for item in rows]
     design_digest = None
@@ -82,7 +86,9 @@ def _collect(inventory, result, spec):
             contexts[project_name] = context
             docs.update(engineering_documents(inventory, identity, run, {}, blocks, sidecars,
                                               prefix=f"shards/{project_name}/"))
-    return identity, external, contexts, docs
+    index, shard_docs = build_shard_delivery_documents(project, result, spec, rows, inventory)
+    docs.update(shard_docs)
+    return identity, external, contexts, docs, index
 
 
 def build_delivery(store, *, result: dict, spec: dict, filename: str, dry_run: bool = False,
@@ -112,7 +118,7 @@ def build_delivery(store, *, result: dict, spec: dict, filename: str, dry_run: b
     try:
         with getattr(store, "lock", nullcontext()), workspace.directory("Results") as (parent, directory):
             workspace.require_new(parent, directory, filename)
-            identity, external, context, docs = _collect(inventory, result, spec)
+            identity, external, context, docs, shard_index = _collect(inventory, result, spec)
             docs.update(comparison_documents(inventory, identity, comparison))
             members = [{"relative": snap.relative, "sha256": snap.sha256, "bytes": snap.size}
                        for snap, archived in inventory.snapshots.values() if archived]
@@ -125,6 +131,8 @@ def build_delivery(store, *, result: dict, spec: dict, filename: str, dry_run: b
             if len({entry["relative"].casefold() for entry in members}) != len(members):
                 raise ValueError("Case-insensitive archive member collision")
             manifest = _manifest(inventory, identity, external, context, result, members)
+            if shard_index is not None:
+                manifest["shard_index"] = shard_index.to_dict()
             if dry_run:
                 return {**response, **manifest, "status": "planned" if manifest["package_complete"] else "partial_plan"}
             checksum, size = _write_archive(workspace, inventory, parent, directory, filename, docs, manifest)

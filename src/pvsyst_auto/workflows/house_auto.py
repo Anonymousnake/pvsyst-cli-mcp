@@ -178,6 +178,67 @@ def _physical_inverter_count(subarrays: list[dict[str, Any]]) -> int:
     return total
 
 
+def _divisors(n):
+    for d in range(1, math.isqrt(n)+1):
+        if n % d == 0:
+            yield d
+            if d != n//d:
+                yield n//d
+
+
+def _allocate_unequal(subs, pan, ond, wp, ac, mppt, parallel, sizing, lo, hi, extras):
+    """Compare feasible physical circuits, not per-subarray inverter totals."""
+    counts = [int(s["n_string_ch"]) for s in subs]
+    if min(counts) < 1:
+        raise ValueError("Both gable orientations require strings")
+    dc = sum(n*int(s["n_mod_serie"])*wp/1000 for n, s in zip(counts, subs))
+    wanted = int(sizing["inverter_count"]) if sizing is not None else None
+    best = None
+
+    def consider(physical, gid, allocations):
+        nonlocal best
+        ratio = dc/(physical*ac)
+        if (wanted is not None and physical != wanted) or not lo <= ratio <= hi:
+            return
+        key = (abs(ratio-1.15), physical, gid < 0, -sum(a["n_inv_mppt"] for a in allocations))
+        if best is None or key < best[0]:
+            best = key, [{**s, "pan_name": pan, "ond_name": ond, "power_sharing_inverter_id": gid,
+                          **a, **extras} for s, a in zip(subs, allocations)]
+
+    if mppt >= 2:
+        for n in sorted(_divisors(math.gcd(*counts))):
+            options = [sorted((m for m in _divisors(k//n) if m < mppt and k//(n*m) <= parallel), reverse=True)
+                       for k in counts]
+            for m in options[0]:
+                other = next((v for v in options[1] if m+v <= mppt), None)
+                if other is not None:
+                    consider(n, 0, [dict(n_inverter=n, n_inv_mppt=n*v, independent_mppt=True,
+                                         pnom_ac_in_mppt=round(ac/mppt, 4)) for v in (m, other)])
+    dedicated = [[a for n in sorted(_divisors(k))
+                  if (a := _pick_mppt_allocation(k, n_inv=n, nb_mppt=mppt, max_parallel=parallel, ond_ac_kw=ac))]
+                 for k in counts]
+    for a in dedicated[0]:
+        for b in dedicated[1]:
+            consider(a["n_inverter"]+b["n_inverter"], -1, [a, b])
+    if best is None:
+        raise ValueError(f"Cannot allocate unequal roof strings {counts} within DC/AC band [{lo}, {hi}] on {ond}")
+    return best[1]
+
+
+def _bounded_trim_candidates(counts):
+    """Least strings lost first; never remove more than 15% from either slope."""
+    if len(counts) not in (1, 2):
+        return
+    limits = [15*k//100 for k in counts]
+    if len(set(counts)) == 1:
+        for drop in range(1, limits[0]+1):
+            yield [k-drop for k in counts]
+    else:
+        for total in range(1, sum(limits)+1):
+            for i in range(max(0, total-limits[1]), min(limits[0], total)+1):
+                yield [counts[0]-i, counts[1]-(total-i)]
+
+
 def allocate_roof_subarrays(
     plan_subs: list[dict[str, Any]],
     *,
@@ -237,11 +298,12 @@ def allocate_roof_subarrays(
             "pan_name": pan_name, "ond_name": ond_name, "n_mod_serie": n_mod_serie,
             "n_string_ch": n_str, **alloc, **extras,
         }]
+    elif len(plan_subs) == 2 and int(plan_subs[0]["n_string_ch"]) != int(plan_subs[1]["n_string_ch"]):
+        built = _allocate_unequal(plan_subs, pan_name, ond_name, mod_wp, ond_ac_kw, nb_mppt, max_parallel,
+                                  sizing_rec, min_dc_ac_ratio, max_dc_ac_ratio, extras)
     elif len(plan_subs) == 2:
         n_str_0 = int(plan_subs[0]["n_string_ch"])
         n_str_1 = int(plan_subs[1]["n_string_ch"])
-        if n_str_0 != n_str_1:
-            raise ValueError("E-W dome subarrays must carry equal string counts for balanced circuit synthesis")
         total_dc_kw = sum(int(s["n_mod_serie"]) * int(s["n_string_ch"]) * mod_wp / 1000.0 for s in plan_subs)
         desired = max(1, round(total_dc_kw / (ond_ac_kw * 1.15)))
 
@@ -569,44 +631,44 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
                 if exact_by_orient is not None or auto_cfg.get("target_dc_kw") is not None:
                     raise
                 p_subs = planned["subarrays"]
-                is_dome = len(p_subs) == 2
-                max_s = int(p_subs[0]["n_string_ch"])
-                min_keep = max(1, math.ceil(max_s * 0.85))
-                if len(p_subs) in (1, 2) and max_s > min_keep:
-                    for k_str in range(max_s - 1, min_keep - 1, -1):
-                        cand_subs = [{**s, "n_string_ch": k_str} for s in p_subs]
-                        try:
-                            subarrays_built = allocate_roof_subarrays(
-                                cand_subs, pan_name=pan_n, ond_name=ond_n, mod_wp=mod_geom["nom_power"],
-                                ond_ac_kw=inv_limits["pnom_ac_kw"], nb_mppt=inv_limits["nb_mppt"], max_parallel=max_parallel,
-                            )
-                        except ValueError:
-                            continue
-                        trimmed_exact = (
-                            {1: k_str * int(p_subs[0]["n_mod_serie"]), 2: k_str * int(p_subs[1]["n_mod_serie"])}
-                            if is_dome
-                            else {1: k_str * int(p_subs[0]["n_mod_serie"])}
+                counts = [int(s["n_string_ch"]) for s in p_subs]
+                for ks in _bounded_trim_candidates(counts):
+                    cand_subs = [{**s, "n_string_ch": k} for s, k in zip(p_subs, ks)]
+                    try:
+                        subarrays_built = allocate_roof_subarrays(
+                            cand_subs, pan_name=pan_n, ond_name=ond_n, mod_wp=mod_geom["nom_power"],
+                            ond_ac_kw=inv_limits["pnom_ac_kw"], nb_mppt=inv_limits["nb_mppt"], max_parallel=max_parallel,
                         )
+                    except ValueError:
+                        continue
+                    trimmed_exact = {s["orientation_id"]: k*int(s["n_mod_serie"]) for s, k in zip(p_subs, ks)}
+                    try:
                         planned = _plan_auto_layout_dispatch(
                             workspace=store.workspace, auto_layout=auto_cfg, module_geometry=mod_geom,
                             modules_per_string=n_mod_serie, existing_house=orig_house,
                             existing_obstacles=orig_obstacles, shading_mode=orig_shading,
                             exact_modules_by_orient=trimmed_exact,
                         )
-                        req["house"] = planned["house"]
-                        req["layout"] = planned["layout"]
-                        if planned["obstacles"] is not None:
-                            req["obstacles"] = planned["obstacles"]
-                        if planned["string_layout"] is not None:
-                            req["string_layout"] = planned["string_layout"]
-                        else:
-                            req.pop("string_layout", None)
-                        dropped = (max_s - k_str) * (2 if is_dome else 1)
-                        planned["summary"]["strings_trimmed_for_mppt_alignment"] = dropped
-                        planned["summary"].setdefault("warnings", []).append(
-                            f"Bounded MPPT-alignment trim removed {dropped} string(s) ({(max_s - k_str) / max_s * 100:.1f}% of free-sized roof strings) to match {ond_n} MPPT channels."
-                        )
-                        break
+                    except ValueError:
+                        # Electrically valid counts may not compose whole-string tables.
+                        if len(set(counts)) == 1:
+                            raise
+                        subarrays_built = None
+                        continue
+                    req["house"] = planned["house"]
+                    req["layout"] = planned["layout"]
+                    if planned["obstacles"] is not None:
+                        req["obstacles"] = planned["obstacles"]
+                    if planned["string_layout"] is not None:
+                        req["string_layout"] = planned["string_layout"]
+                    else:
+                        req.pop("string_layout", None)
+                    dropped = sum(counts)-sum(ks)
+                    planned["summary"]["strings_trimmed_for_mppt_alignment"] = dropped
+                    planned["summary"].setdefault("warnings", []).append(
+                        f"Bounded MPPT-alignment trim removed {dropped} string(s) ({dropped / sum(counts) * 100:.1f}% of free-sized roof strings) to match {ond_n} MPPT channels."
+                    )
+                    break
                 if subarrays_built is None:
                     raise alloc_exc
             req["subarrays"] = subarrays_built

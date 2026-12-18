@@ -5,6 +5,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Font
 
 from pvsyst_auto.contracts.reporting import ReportFinancialModel, ReportFinancialScenario
+from pvsyst_auto.workflows._report_finance import phase_effective_rate
 from pvsyst_auto.workflows.excel_report import (
     _CELL_BORDER, _FONT_BOLD, _FONT_SECTION, _LABELS, _auto_fit,
     _set_num, _set_text, _style_header_row,
@@ -140,27 +141,41 @@ def monthly_workbook(output_path, language, model: ReportFinancialModel, display
     monthly = wb.active
     monthly.title = "Monthly_Schedule"
     phases = wb.create_sheet("Phase_Subtotals")
+    eligible = [sc for sc in model.scenarios if not blocked(sc)]
+    monthly_rates = any(r.get("effective_tariff") is not None for sc in eligible for r in sc.monthly_cashflows)
+    periods = None
+    if any(p.get("tou_period_summary") for sc in eligible for p in sc.phase_subtotals):
+        periods = wb.create_sheet("TOU_Periods")
+        _table(periods, "Phased TOU period breakdown / 分阶段峰谷电价明细", model,
+               ["Scenario", "Phase", "Period", "Yield (kWh)", "Share (%)", "Effective rate", "Revenue"])
     thresholds = wb.create_sheet("Break_Even")
     build_comparison(wb.create_sheet("Scenario_Compare"), language, model, display_ranking)
     _table(monthly, "Monthly schedule / 月度现金流", model, [
         "Scenario", "Calendar month", "Phase", "Yield (kWh)", "Revenue", "OPEX", "Net cashflow",
         "Cumulative cashflow", "Discounted cashflow", "Cumulative discounted cashflow",
+        *(["Effective rate"] if monthly_rates else []),
     ])
     _table(phases, "Phase subtotals / 阶段小计", model, [
-        "Scenario", "Phase", "Mode", "Start month", "End month", "Months", "Yield (kWh)", "Revenue",
+        "Scenario", "Phase", "Mode", "Start month", "End month", "Months", "Yield (kWh)", "Revenue", "Effective rate",
     ])
     _table(thresholds, "Break-even thresholds / 盈亏平衡", model, [
         "Scenario", "Gate", "Break-even CAPEX", "Break-even yield (kWh)", "Break-even PR (%)",
     ])
-    for sc in model.scenarios:
+    for sc in eligible:
         for r in sc.monthly_cashflows:
             _record(monthly, (sc.label, r.get("calendar_month"), r.get("phase")), (
                 r.get("energy_kwh"), r.get("gross_benefit"), r.get("opex"), r.get("net_cashflow"),
                 r.get("cumulative_cashflow"), r.get("discounted_cashflow"), r.get("cumulative_discounted_cashflow"),
+                *((r.get("effective_tariff"),) if monthly_rates else ()),
             ))
         for p in sc.phase_subtotals:
             _record(phases, (sc.label, p.get("label"), p.get("mode"), p.get("start_month"), p.get("end_month")),
-                    (p.get("months"), p.get("energy_kwh"), p.get("gross_benefit")))
+                    (p.get("months"), p.get("energy_kwh"), p.get("gross_benefit"), phase_effective_rate(p)))
+            for item in p.get("tou_period_summary") or ():
+                _record(periods, (sc.label, p.get("label"), item.get("name")),
+                        (item.get("energy_kwh"), item.get("share_pct"),
+                         item.get("effective_rate"), item.get("gross_benefit")))
+    for sc in model.scenarios:
         values = sc.break_even
         _record(thresholds, (sc.label, "BLOCKED" if blocked(sc) else sc.gate_status),
                 () if blocked(sc) else [values.get("break_even_" + k, values.get(k))
