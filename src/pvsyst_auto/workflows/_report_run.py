@@ -21,9 +21,13 @@ def _bound(root, folder, name, suffix):
 def _artifact(root, folder, value, suffix):
     candidate = Path(value)
     target = _bound(root, folder, candidate.name, suffix)
-    if str(value) != candidate.name and candidate != target:
-        raise ValueError(f"House artifact must be in {folder}")
-    return target
+    if str(value) == candidate.name or candidate == target or candidate == Path(root) / folder / candidate.name:
+        return target
+    if (candidate.is_absolute() and ".." not in candidate.parts
+            and not candidate.is_symlink() and not candidate.parent.is_symlink()
+            and candidate.resolve() == target):
+        return target
+    raise ValueError(f"House artifact must be in {folder}")
 
 
 def _record(workspace, name):

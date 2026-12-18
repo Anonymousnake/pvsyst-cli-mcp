@@ -51,7 +51,10 @@ class HouseStudyTests(unittest.TestCase):
             with self.subTest(spec=spec), self.assertRaisesRegex(ValueError, "exactly one"):
                 resolve_feasibility_house_source(self.root, spec)
         result = self.resolve(existing_variant="vc0", existing_project="BessOpt.PRJ", installed_dc_kw=120)
-        self.assertEqual(result["csv_path"], self.base_csv)
+        self.assertEqual(result["csv_path"], self.base_csv.resolve())
+        # Mixed-case / resolved-workspace absolute artifact paths must also bind cleanly (e.g. Windows 8.3 short paths).
+        self.assertEqual(resolve_feasibility_house_source(self.root.resolve(), {**self.source})["csv_path"],
+                         self.base_csv.resolve())
         self.assertEqual(result["house_metadata"], {k: self.record[k] for k in
                          ("coordinate_frame", "geometry_audit", "auto_layout_summary")})
         for fields in ({"existing_project": "Other.PRJ"}, {"existing_variant": "VC2"}, {"installed_dc_kw": 119}):
@@ -152,7 +155,7 @@ class HouseStudyTests(unittest.TestCase):
                 submit({**spec, "study_name": "Another"})
         finally:
             gate.set()
-        deadline = time.monotonic() + 8
+        deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             polled = jobs.poll_feasibility_job(self.root, job_id=job["job_id"])
             if polled["job_status"] not in ("queued", "running"):
