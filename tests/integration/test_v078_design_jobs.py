@@ -33,8 +33,10 @@ class DesignBackgroundTests(unittest.IsolatedAsyncioTestCase):
         self.root = Path(folder.name)
         (self.root / "Projects").mkdir()
         self.server = create_mcp_server("simulation", config=ServerConfig(sys.executable, self.root))
-        self.launch = self.enterContext(patch.object(PVsystCLI, "_launch",
-            side_effect=AssertionError("No native launch in offline tests")))
+        launch_patch = patch.object(PVsystCLI, "_launch",
+            side_effect=AssertionError("No native launch in offline tests"))
+        self.launch = launch_patch.start()
+        self.addCleanup(launch_patch.stop)
 
     async def call(self, tool=DESIGN, **args):
         reply = await self.server.call_tool(tool, args)

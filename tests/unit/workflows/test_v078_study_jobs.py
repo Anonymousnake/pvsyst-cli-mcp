@@ -37,8 +37,12 @@ class StudyJobTests(unittest.TestCase):
         self.addCleanup(self.finish)
         self.client = SimpleNamespace(workspace=self.ws)
         for module in (engineering, storage):
-            self.enterContext(patch.object(module, "cli", return_value=self.client))
-            self.enterContext(patch.object(module, "variant_store", return_value=object()))
+            p_cli = patch.object(module, "cli", return_value=self.client)
+            p_cli.start()
+            self.addCleanup(p_cli.stop)
+            p_store = patch.object(module, "variant_store", return_value=object())
+            p_store.start()
+            self.addCleanup(p_store.stop)
 
     def finish(self):
         self.gate.set()
