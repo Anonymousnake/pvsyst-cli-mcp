@@ -108,8 +108,11 @@ class FeasibilityStudyRequest(_StrictModel):
     bess_sizing: FeasibilityBessSizingConfig | None = None
     financial: EconomicsFinancialConfig | None = None
     tariff: EconomicsTariffConfig | None = None
+    calendar: EconomicsCalendarConfig | None = None
     sensitivity: EconomicsSensitivityConfig | None = None
     report: FeasibilityReportConfig | None = None
+    meter_comparison: dict[StrictStr, Any] | None = None
+    meter_settlement: dict[StrictStr, Any] | None = None
     ageing_years: Annotated[list[Annotated[StrictInt, Field(ge=1, le=50)]], Field(min_length=2, max_length=20)] | None = None
     p50_p90: P50P90Spec | None = None
     thresholds: dict[StrictStr, StrictNum] | None = None
@@ -338,6 +341,7 @@ def pvsyst_generate_report(
     house_run_manifest: StrictStr | None = None,
     meter_comparison: dict[StrictStr, Any] | None = None,
     meter_settlement: dict[StrictStr, Any] | None = None,
+    sharding_summary: dict[StrictStr, Any] | None = None,
 ) -> dict:
     """Use to render an interactive bilingual Plotly HTML engineering report from finished CSVs (use pvsyst_export_engineering_delivery for a ZIP archive).
     Includes monthly yield/PR combo, loss waterfall, typical 24h PV/load/BESS/TOU profile, monthly peak demand shaving, 25-year cumulative cashflow, sensitivity tornado, optional BESS heatmap/Pareto, batch sweep curves, 2D/3D layout maps, diagnostics, print-ready CSS, and optional live-formula .xlsx workbook."""
@@ -374,6 +378,7 @@ def pvsyst_generate_report(
         **({"house_run_manifest": house_run_manifest} if house_run_manifest is not None else {}),
         **({"meter_comparison": meter_comparison} if meter_comparison is not None else {}),
         **({"meter_settlement": meter_settlement} if meter_settlement is not None else {}),
+        **({"sharding_summary": sharding_summary} if sharding_summary is not None else {}),
     )
 
 

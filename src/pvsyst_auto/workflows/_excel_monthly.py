@@ -5,7 +5,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Font
 
 from pvsyst_auto.contracts.reporting import ReportFinancialModel, ReportFinancialScenario
-from pvsyst_auto.workflows._report_finance import phase_effective_rate
+from pvsyst_auto.workflows._report_finance import monthly_risk_rows, phase_effective_rate
 from pvsyst_auto.workflows.excel_report import (
     _CELL_BORDER, _FONT_BOLD, _FONT_SECTION, _LABELS, _auto_fit,
     _set_num, _set_text, _style_header_row,
@@ -182,6 +182,18 @@ def monthly_workbook(output_path, language, model: ReportFinancialModel, display
                                         for k in ("capex", "yield_kwh", "pr_pct")])
     for warning in dict.fromkeys([*model.warnings, *(warnings or ())]):
         _set_text(thresholds.cell(thresholds.max_row + 1, 1), warning)
+    sensitivity, probabilities = monthly_risk_rows(model)
+    for name, rows, columns in (
+        ("Sensitivity", sensitivity, ["Scenario", "Factor", "Variation (%)", "Low NPV", "Base NPV",
+                                      "High NPV", "NPV Swing"]),
+        ("P50_P90", probabilities, ["Scenario", "Level", "Yield (kWh)", "NPV", "IRR (%)", "LCOE",
+                                    "Simple payback (yr)"]),
+    ):
+        if rows:
+            ws = wb.create_sheet(name)
+            _table(ws, name, model, columns)
+            for row in rows:
+                _record(ws, row[:2], row[2:])
     for ws in wb:
         _auto_fit(ws, min_width=18)
     wb.save(output_path)

@@ -190,7 +190,10 @@ def build_report_financial_model(
                 annual_cashflows=tuple(fin.get("cashflow_schedule") or ()),
                 monthly_cashflows=tuple(fin.get("monthly_cashflow_schedule") or ()),
                 phase_subtotals=tuple(cal_sum.get("phase_breakdown") or ()),
-                raw_scenario=dict(sc_e),
+                sensitivity=None if is_red else sc_e.get("sensitivity"),
+                p50_p90=None if is_red else sc_e.get("p50_p90"),
+                raw_scenario={k: v for k, v in sc_e.items()
+                              if not is_red or k not in ("sensitivity", "p50_p90")},
             )
         )
     explicit_baselines = [s.compare_to for s in scenarios if s.compare_to]
@@ -279,6 +282,40 @@ def phase_effective_rate(phase: dict) -> float | None:
     energy = _finite_opt(phase.get("energy_kwh"))
     benefit = _finite_opt(phase.get("gross_benefit"))
     return benefit / energy if benefit is not None and energy and energy > 0 else None
+
+
+def monthly_risk_rows(model: ReportFinancialModel):
+    """Project evaluator results for both renderers; never infer missing metrics."""
+    sensitivity, probabilities = [], []
+    for sc in model.scenarios:
+        if not sc.eligible_for_headline or sc.gate_status.lower() == "red":
+            continue
+        sens = sc.sensitivity or {}
+        for item in sens.get("factors") or ():
+            sensitivity.append((sc.label, item["factor"], sens.get("variation_pct"),
+                                item["low"].get("npv"), sens["base"].get("npv"),
+                                item["high"].get("npv"), item.get("npv_swing")))
+        levels = (sc.p50_p90 or {}).get("financials") or {}
+        for level in ("P50", "P75", "P90", "P99"):
+            if level in levels:
+                values = levels[level]
+                probabilities.append((sc.label, level, values.get("annual_yield_kwh"),
+                                      values.get("npv"), values.get("irr_pct"), values.get("lcoe"),
+                                      values.get("simple_payback_years")))
+    return sensitivity, probabilities
+
+
+def _risk_table(title, columns, rows, decimals):
+    if not rows:
+        return ""
+    headings = "".join(f"<th>{html.escape(col)}</th>" for col in columns)
+    body = []
+    for name, detail, *numbers in rows:
+        cells = [html.escape(str(name)), html.escape(str(detail))]
+        cells.extend(_fmt(_finite_opt(v), d) for v, d in zip(numbers, decimals))
+        body.append("<tr>" + "".join(f"<td>{c}</td>" for c in cells) + "</tr>")
+    return (f"<section class='card'><h2>{html.escape(title)}</h2><table><thead>"
+            f"<tr>{headings}</tr></thead><tbody>{''.join(body)}</tbody></table></section>")
 
 
 def render_monthly_calendar_html(model: ReportFinancialModel | None, *, language: str) -> str:
@@ -379,6 +416,17 @@ def render_monthly_calendar_html(model: ReportFinancialModel | None, *, language
             f"<table><thead><tr>{''.join(f'<th>{c}</th>' for c in b_cols)}</tr></thead>"
             f"<tbody>{''.join(be_rows)}</tbody></table></section>"
         )
+    sensitivity, probabilities = monthly_risk_rows(model)
+    parts.append(_risk_table(
+        "概率发电与财务指标 (P50 / P75 / P90)" if zh else "Probabilistic Exceedance (P50 / P75 / P90)",
+        ("方案", "概率水平", "发电量 (kWh)", "净现值", "内部收益率 (%)", "平准化度电成本", "简单回收期 (年)")
+        if zh else ("Scenario", "Level", "Yield (kWh)", "NPV", "IRR (%)", "LCOE", "Simple Payback (yr)"),
+        probabilities, (2, 2, 2, 4, 2)))
+    parts.append(_risk_table(
+        "月度现金流单因素敏感性汇总" if zh else "Monthly Calendar Sensitivity Summary",
+        ("方案", "因素", "变动幅度 (±%)", "低值净现值", "基准净现值", "高值净现值", "净现值变动幅度")
+        if zh else ("Scenario", "Factor", "Variation (±%)", "Low NPV", "Base NPV", "High NPV", "NPV Swing"),
+        sensitivity, (2, 2, 2, 2, 2)))
     return "".join(parts)
 
 

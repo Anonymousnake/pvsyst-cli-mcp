@@ -30,6 +30,15 @@ def normalize_multiplane_selector_site(site: dict, *, exclusions: list, obstacle
     planes = copy.deepcopy(site.get("planes"))
     if not isinstance(planes, list) or not 2 <= len(planes) <= 8:
         raise ValueError("site.planes requires 2..8 named roof planes")
+    axis = site.get("gable_ridge_axis")
+    if axis is not None:
+        if axis not in ("x", "y") or len(planes) != 2:
+            raise ValueError("gable_ridge_axis must be x or y and requires exactly two roof planes")
+        # An explicit axis describes the site, not an individual candidate.
+        # Use the layout planner's geometric validation (including the shared ridge).
+        from pvsyst_auto.scene._roof_planes import prepare_planes
+
+        prepare_planes({"mode": "roof_flush", "planes": planes, "gable_ridge_axis": axis}, None)
     shared = validate_exclusion_zones(exclusions) if exclusions else []
     names, shapes = set(), []
     for plane in planes:
@@ -71,6 +80,7 @@ def normalize_multiplane_selector_site(site: dict, *, exclusions: list, obstacle
                for poly, height, cuts in shapes)
     lat = site.get("latitude_deg")
     return {
+        **({"gable_ridge_axis": axis} if axis is not None else {}),
         "source_mode": "planes", "planes": planes, "site_area_m2": round(area, 2),
         "site_polygon": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
         "bbox_width_m": x1 - x0, "bbox_depth_m": y1 - y0, "origin_xy": (x0, y0),
@@ -165,6 +175,18 @@ def default_roof_presets(architectures: list[str], include_density: bool, defaul
     return presets
 
 
+def _gable_targets(max_plan: dict, strings: int, series: int):
+    """Try whole-string splits in order of proximity to the packed face proportions."""
+    # The capacity pass may have used a different series length from this sizing.
+    modules = {s["orientation_id"]: s["n_string_ch"] * s["n_mod_serie"] for s in max_plan["subarrays"]}
+    a, b = modules[1] // series, modules[2] // series
+    lo, hi = max(1, strings - b), min(strings - 1, a)
+    if a == b:
+        lo, hi = max(lo, strings // 2), min(hi, (strings + 1) // 2)
+    for k in sorted(range(lo, hi + 1), key=lambda k: abs(k * (a + b) - strings * a)):
+        yield {1: k * series, 2: (strings - k) * series}
+
+
 def build_roof_candidate(
     preset: dict[str, Any],
     *,
@@ -241,6 +263,8 @@ def build_roof_candidate(
             if site_ctx.get("exclusion_zones"):
                 plane["exclusion_zones"] = [*(plane.get("exclusion_zones") or []), *site_ctx["exclusion_zones"]]
         geometry = {"planes": planes}
+        if arch == "roof_flush" and site_ctx.get("gable_ridge_axis") is not None:
+            geometry["gable_ridge_axis"] = site_ctx["gable_ridge_axis"]
     else:
         planner = plan_roof_auto_layout
         roof_block: dict[str, Any] = {
@@ -276,6 +300,7 @@ def build_roof_candidate(
         modules_per_string=n_mod_serie,
         existing_obstacles=site_ctx.get("obstacles"),
     )
+    is_gable = bool(max_plan["summary"].get("gable"))
     site_modules = int(max_plan["summary"]["total_modules"])
     site_max_dc_kw = round(site_modules * pan_w / 1000.0, 4)
     auto_max_ratio = float(auto_cfg.get("max_dc_ac_ratio", 1.25))
@@ -316,7 +341,7 @@ def build_roof_candidate(
             min_dc_ac_ratio=auto_min_ratio,
             max_dc_ac_ratio=auto_max_ratio,
             capacity_tolerance_pct=15.0 if scale < 1.0 else float(auto_cfg.get("capacity_tolerance_pct", 10.0)),
-            allow_asymmetric_mppt=False,
+            allow_asymmetric_mppt=is_gable,
             require_even_strings=(arch == "roof_flat_dome"),
         )
         if attempt.get("status") != "ready":
@@ -333,23 +358,21 @@ def build_roof_candidate(
             continue
         ns_try = int(rec_try["series_modules"])
         nstr_try = int(rec_try["module_count"]) // ns_try
-        exact = {1: (nstr_try // 2) * ns_try, 2: (nstr_try // 2) * ns_try} if arch == "roof_flat_dome" else {1: nstr_try * ns_try}
-        try:
-            plan_try = planner(
-                workspace=store.workspace,
-                auto_layout={**auto_layout_spec, "modules_per_string": ns_try},
-                module_geometry=mod_geom,
-                modules_per_string=ns_try,
-                existing_obstacles=site_ctx.get("obstacles"),
-                exact_modules_by_orient=exact,
-            )
-            eff_try_parallel = electrical_max_parallel_per_mppt(
-                attempt,
-                eff_max_parallel,
-                external_combiner_capable=bool(inv_limits.get("external_combiner_capable")),
-            )
-            subs_try = allocate_roof_subarrays(
-                plan_try["subarrays"],
+        if is_gable:
+            targets = _gable_targets(max_plan, nstr_try, ns_try)
+        elif arch == "roof_flat_dome":
+            targets = ({1: (nstr_try // 2) * ns_try, 2: (nstr_try // 2) * ns_try},)
+        else:
+            targets = ({1: nstr_try * ns_try},)
+        eff_try_parallel = electrical_max_parallel_per_mppt(
+            attempt,
+            eff_max_parallel,
+            external_combiner_capable=bool(inv_limits.get("external_combiner_capable")),
+        )
+
+        def allocate(plan_subs):
+            return allocate_roof_subarrays(
+                plan_subs,
                 pan_name=pan_name,
                 ond_name=ond_name,
                 mod_wp=pan_w,
@@ -361,22 +384,48 @@ def build_roof_candidate(
                 min_dc_ac_ratio=auto_min_ratio,
                 max_dc_ac_ratio=auto_max_ratio,
             )
-            verify_roof_circuit(
-                subs_try,
-                expected_inv_count=int(rec_try["inverter_count"]),
-                expected_ac_kw=float(rec_try["installed_ac_kw"]),
-                ond_ac_kw=ond_ac_kw,
-                nb_mppt=inv_limits["nb_mppt"],
-                max_parallel=eff_try_parallel,
-                grid_ac_limit=grid_ac_limit,
-            )
-        except ValueError:
-            continue
-        sized = attempt
-        final_plan = plan_try
-        house_subarrays = subs_try
-        eff_max_parallel = eff_try_parallel
-        break
+
+        for exact in targets:
+            try:
+                if is_gable:
+                    # Eliminate electrically impossible splits before repacking both surfaces.
+                    wanted = [{"orientation_id": oid, "subarray_id": oid,
+                               "n_mod_serie": ns_try, "n_string_ch": n // ns_try}
+                              for oid, n in exact.items()]
+                    subs_try = allocate(wanted)
+                plan_try = planner(
+                    workspace=store.workspace,
+                    auto_layout={**auto_layout_spec, "modules_per_string": ns_try},
+                    module_geometry=mod_geom,
+                    modules_per_string=ns_try,
+                    existing_obstacles=site_ctx.get("obstacles"),
+                    exact_modules_by_orient=exact,
+                )
+                if not is_gable:
+                    subs_try = allocate(plan_try["subarrays"])
+                elif len(plan_try["subarrays"]) != 2 or any(
+                    any(actual.get(k) != v for k, v in expected.items())
+                    for actual, expected in zip(plan_try["subarrays"], wanted)
+                ):
+                    raise ValueError("Packed gable circuit does not match the requested split")
+                verify_roof_circuit(
+                    subs_try,
+                    expected_inv_count=int(rec_try["inverter_count"]),
+                    expected_ac_kw=float(rec_try["installed_ac_kw"]),
+                    ond_ac_kw=ond_ac_kw,
+                    nb_mppt=inv_limits["nb_mppt"],
+                    max_parallel=eff_try_parallel,
+                    grid_ac_limit=grid_ac_limit,
+                )
+            except ValueError:
+                continue
+            sized = attempt
+            final_plan = plan_try
+            house_subarrays = subs_try
+            eff_max_parallel = eff_try_parallel
+            break
+        if sized is not None:
+            break
 
     if sized is None or final_plan is None or house_subarrays is None:
         if grid_ac_limit is not None and (ond_ac_kw > grid_ac_limit or saw_ac_fail or ac_cap_dc_kw <= 0):
@@ -457,7 +506,9 @@ def build_roof_candidate(
         "capex_total": capex_total,
         "annual_opex": annual_opex,
         **({"external_dc_combiner_required": True, "warnings": combiner_warnings} if combiner_warnings else {}),
-        **({k: copy.deepcopy(final_plan["summary"][k]) for k in ("multi_plane", "plane_count", "planes")}
+        **({k: copy.deepcopy(final_plan["summary"][k]) for k in
+            ("multi_plane", "plane_count", "planes", "gable", "gable_ridge", "orientations")
+            if k in final_plan["summary"]}
            if final_plan["summary"].get("multi_plane") else {}),
         "house_request": house_req,
     }

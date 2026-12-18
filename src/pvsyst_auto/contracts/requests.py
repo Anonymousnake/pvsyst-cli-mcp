@@ -202,6 +202,7 @@ class ReportRequest:
     house_run_manifest: str | None = None
     meter_comparison: dict[str, Any] | None = None
     meter_settlement: dict[str, Any] | None = None
+    sharding_summary: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -29,6 +29,10 @@ from pvsyst_auto.native.cli import VAR_GROUPS, build_sfi, summarize_results
 from pvsyst_auto.scene.native_records import _next_variant_id
 from pvsyst_auto.project.paths import project_name, safe_filename, variant_id, workspace_file
 from pvsyst_auto.workflows._feasibility_house import resolve_feasibility_house_source
+from pvsyst_auto.workflows._optimize_helpers import (
+    _parse_int, _parse_float, _sizing_max_series, _record_nmod_serie_action,
+    remediation_updates, study_ageing_years, validate_calendar_storage,
+)
 from pvsyst_auto.workflows._run_evidence import evaluate_run_gate
 from pvsyst_auto.workflows._bess_decision import apply_study_ranking, study_bess_gate
 from pvsyst_auto.workflows.bess_optimize import optimize_bess_sizing
@@ -36,35 +40,6 @@ from pvsyst_auto.workflows.design import simulate_design
 from pvsyst_auto.workflows.report import generate_report
 
 MAX_ITERATIONS_CAP = 5
-
-
-def _parse_int(value: Any) -> int | None:
-    try:
-        return int(str(value).strip())
-    except (TypeError, ValueError):
-        return None
-
-
-def _parse_float(value: Any) -> float | None:
-    try:
-        num = float(str(value).strip())
-        return num if math.isfinite(num) else None
-    except (TypeError, ValueError):
-        return None
-
-
-def _sizing_max_series(sizing_hint: dict | None) -> int | None:
-    if not isinstance(sizing_hint, dict) or sizing_hint.get("status") != "ready":
-        return None
-    rec = sizing_hint.get("recommended") or {}
-    feasible = rec.get("feasible_series_range")
-    if isinstance(feasible, (list, tuple)) and len(feasible) == 2 and type(feasible[1]) is int:
-        return feasible[1]
-    legacy = (sizing_hint.get("string_bounds") or {}).get("max_modules_in_series")
-    if type(legacy) is int:
-        return legacy
-    val = rec.get("series_modules")
-    return val if type(val) is int else None
 
 
 def _summarize_egrid_kwh(csv_path: Path) -> float | None:
@@ -78,27 +53,6 @@ def _summarize_egrid_kwh(csv_path: Path) -> float | None:
         return round(float(val), 2) if val is not None else None
     except (ValueError, KeyError, TypeError):
         return None
-
-
-def _record_nmod_serie_action(
-    sub0: dict,
-    sub_updates: dict[str, Any],
-    actions: list[dict[str, Any]],
-    *,
-    code: str,
-    cur: int,
-    new_val: int,
-    reason: str,
-) -> bool:
-    sub_updates["NModSerie"] = new_val
-    actions.append({
-        "finding_code": code,
-        "target": f"subarray[{sub0['id']}].NModSerie",
-        "before": cur,
-        "after": new_val,
-        "reason": reason,
-    })
-    return True
 
 
 def propose_remediations(
@@ -117,11 +71,6 @@ def propose_remediations(
     orientations = vc_info.get("orientations") or []
     sub0 = subarrays[0] if subarrays else None
     orient0 = orientations[0] if orientations else None
-
-    sub_updates: dict[str, Any] = {}
-    orient_updates: dict[str, Any] = {}
-    actions: list[dict[str, Any]] = []
-    advisories: list[dict[str, Any]] = []
 
     findings = sorted(
         diag.get("findings") or [],
@@ -154,96 +103,8 @@ def propose_remediations(
             except (ValueError, OSError, KeyError):
                 sizing_hint = None
 
-    series_changed = False
-    for finding in findings:
-        code = finding.get("code")
-        if code == "INVERTER_OVERVOLTAGE" and sub0 is not None and not series_changed:
-            cur = _parse_int((sub0.get("values") or {}).get("NModSerie"))
-            if cur is not None and cur > 1:
-                s_max = _sizing_max_series(sizing_hint)
-                suggested_max = s_max if (s_max is not None and 1 <= s_max < cur) else None
-                new_val = suggested_max if suggested_max is not None else max(1, cur - max(1, round(cur * 0.1)))
-                if new_val < cur:
-                    series_changed = _record_nmod_serie_action(
-                        sub0, sub_updates, actions, code=code, cur=cur, new_val=new_val,
-                        reason=(
-                            f"Reduce string length from {cur} to {new_val} to clear IL_Vmax overvoltage"
-                            + (" (from suggest_sizing cold Voc bound)" if suggested_max else " (-10% step)")
-                        ),
-                    )
-
-        elif code == "INVERTER_UNDERVOLTAGE" and sub0 is not None and not series_changed:
-            cur = _parse_int((sub0.get("values") or {}).get("NModSerie"))
-            if cur is not None:
-                step = max(1, round(cur * 0.1))
-                new_val = cur + step
-                s_max = _sizing_max_series(sizing_hint)
-                if s_max is not None:
-                    new_val = min(new_val, s_max)
-                if new_val > cur:
-                    series_changed = _record_nmod_serie_action(
-                        sub0, sub_updates, actions, code=code, cur=cur, new_val=new_val,
-                        reason=f"Increase string length from {cur} to {new_val} to keep hot Vmp above VMppMin",
-                    )
-
-        elif code == "INVERTER_CLIPPING_HIGH" and sub0 is not None and allow_resize:
-            vals = sub0.get("values") or {}
-            cur_str = _parse_int(vals.get("NStringCh"))
-            cur_mppt = _parse_int(vals.get("NInvMPPT")) or 1
-            if cur_str is not None and cur_str > cur_mppt:
-                # Reduce strings by one MPPT-divisible step (at least 1 string, preserving divisibility)
-                step = cur_mppt if cur_str >= 2 * cur_mppt else 1
-                new_str = max(1, cur_str - step)
-                if new_str < cur_str and "NStringCh" not in sub_updates:
-                    sub_updates["NStringCh"] = new_str
-                    actions.append({
-                        "finding_code": code,
-                        "target": f"subarray[{sub0['id']}].NStringCh",
-                        "before": cur_str,
-                        "after": new_str,
-                        "reason": f"Reduce parallel strings from {cur_str} to {new_str} to lower DC/AC ratio and IL_Pmax clipping",
-                    })
-
-        elif code == "SHADING_LOSS_HIGH" and orient0 is not None:
-            ovals = orient0.get("values") or {}
-            ft = ovals.get("FieldType")
-            if ft in ("Sheds", "UnlimSheds", "UnlimTracking") and "Pitch" in ovals:
-                cur_pitch = _parse_float(ovals.get("Pitch"))
-                if cur_pitch is not None and cur_pitch > 0:
-                    new_pitch = round(cur_pitch * 1.15, 2)
-                    tool_name = "pvsyst_simulate_design"
-                    advisories.append({
-                        "finding_code": code,
-                        "action": "manual_tool_call",
-                        "message": f"Increase row pitch +15% ({cur_pitch} m -> {new_pitch} m) using {tool_name} to reduce inter-row shading.",
-                    })
-            elif ft == "FixedPlane" and "FieldTilt" in ovals:
-                cur_tilt = _parse_float(ovals.get("FieldTilt"))
-                if cur_tilt is not None and cur_tilt > 10.0 and "FieldTilt" not in orient_updates:
-                    new_tilt = round(max(10.0, cur_tilt - 5.0), 1)
-                    orient_updates["FieldTilt"] = new_tilt
-                    actions.append({
-                        "finding_code": code,
-                        "target": f"orientation[{orient0['id']}].FieldTilt",
-                        "before": cur_tilt,
-                        "after": new_tilt,
-                        "reason": f"Lower plane tilt ({cur_tilt} deg -> {new_tilt} deg) to reduce near-shading loss",
-                    })
-
-        elif code == "LOAD_NOT_ENABLED":
-            advisories.append({
-                "finding_code": code,
-                "action": "manual_tool_call",
-                "message": "Rebind hourly load so root pvVCalcul.Flags bit 19 ($00080000) is enabled.",
-            })
-        elif code in ("SOILING_LOSS_HIGH", "GRID_CURTAILMENT_HIGH", "UNMET_LOAD_HIGH",
-                      "SOC_PINNED_LOW", "SOC_PINNED_HIGH", "NIGHTTIME_EXPORT",
-                      "IRRADIANCE_OUTPUT_PHASE_MISMATCH"):
-            advisories.append({
-                "finding_code": code,
-                "action": "manual_review",
-                "message": "; ".join(finding.get("recommended_actions") or [finding.get("message", "")]),
-            })
+    sub_updates, orient_updates, actions, advisories = remediation_updates(
+        sub0, orient0, findings, sizing_hint, allow_resize)
 
     diff_preview = ""
     if sub_updates or orient_updates:
@@ -509,23 +370,20 @@ def run_feasibility_study(
     if not dry_run and not confirm:
         raise ValueError("Executing pvsyst_run_feasibility_study (dry_run=False) requires confirm=True")
 
+    validate_calendar_storage(spec)
+    meter_args = {k: spec[k] for k in ("meter_comparison", "meter_settlement") if spec.get(k) is not None}
+    meter_validation = None
+    if meter_args:
+        from pvsyst_auto.workflows._report_meter import build_meter_report_bundle
+        meter_validation = build_meter_report_bundle(**meter_args).to_dict()
+    calendar_args = {"calendar": spec["calendar"]} if spec.get("calendar") is not None else {}
     study_name = str(spec.get("study_name") or "").strip()
     if not study_name or len(study_name) > 100:
         raise ValueError("spec.study_name must be 1..100 characters")
     existing_csv, design_spec = spec.get("existing_csv"), spec.get("design")
     house = resolve_feasibility_house_source(cli.workspace, spec)
 
-    ageing_years: list[int] | None = None
-    if (raw_age_yrs := spec.get("ageing_years")) is not None:
-        if (not isinstance(raw_age_yrs, list) or not 2 <= len(raw_age_yrs) <= 20
-                or any(type(y) is not int or not 1 <= y <= 50 for y in raw_age_yrs)
-                or len(set(raw_age_yrs)) != len(raw_age_yrs)):
-            raise ValueError("spec.ageing_years must list 2..20 unique integer years in 1..50")
-        if design_spec and design_spec.get("scope") == "stand_alone":
-            raise ValueError("spec.ageing_years is only supported for Grid PV systems")
-        if existing_csv and (not spec.get("existing_project") or not spec.get("existing_variant")):
-            raise ValueError("spec.existing_project and spec.existing_variant are required with spec.ageing_years")
-        ageing_years = sorted(raw_age_yrs)
+    ageing_years = study_ageing_years(spec, design_spec, existing_csv)
 
     ws: Path = cli.workspace
     comp_store = store.components
@@ -591,6 +449,7 @@ def run_feasibility_study(
                 "status": sim_status, "dry_run": dry_run, "study_name": study_name, "stages": stages,
                 "synthesized_components": synth_results, "simulation": sim_result,
                 "issues": sim_result.get("issues") or [],
+                **({"meter_validation": meter_validation} if meter_args else {}),
             }
         raw_artifacts = sim_result.get("artifacts") or {}
         sim_artifacts = raw_artifacts.get("simulate") if isinstance(raw_artifacts.get("simulate"), dict) else raw_artifacts
@@ -726,14 +585,14 @@ def run_feasibility_study(
         stages.append(stage)
         ageing_batch_csv = stage.get("batch_csv")
 
-    if financial_cfg is not None or tariff_cfg is not None:
+    if financial_cfg is not None or tariff_cfg is not None or calendar_args:
         if report_scenarios:
             econ_result = evaluate_economics(
                 workspace=ws,
                 scenarios=[{k: v for k, v in sc.items() if k in ("label", "csv_name", "installed_dc_kw", "battery_kwh", "capex_total") and v is not None} for sc in report_scenarios],
                 ageing_batch_csv=ageing_batch_csv,
                 financial=financial_cfg, tariff=tariff_cfg, sensitivity=sensitivity_cfg,
-                p50_p90=study_p50_pass, include_cashflow_schedule=True, rank_by=study_rank,
+                p50_p90=study_p50_pass, include_cashflow_schedule=True, rank_by=study_rank, **calendar_args,
             )
             apply_study_ranking(bess_result or {}, econ_result, verification_gate, report_scenarios[0]["label"])
             stages.append({"stage": "economics", "status": "ok", "best_scenario": econ_result["best_scenario"], "has_sensitivity": sensitivity_cfg is not None and sensitivity_cfg.get("enabled", True)})
@@ -777,6 +636,7 @@ def run_feasibility_study(
                 **({"interactive_3d_name": report_cfg.get("interactive_3d_name")} if house else {}),
                 # A Stage 2 winner has its own variant; never bind its CSV to the baseline manifest.
                 **({"house_run_manifest": house["house_run_manifest"]} if house and len(report_scenarios) == 1 else {}),
+                **calendar_args, **meter_args,
                 excel_output_name=excel_name, provenance=spec.get("provenance"), verification_gate=verification_gate,
             )
             eff_rep_gate = (
@@ -868,6 +728,8 @@ def run_feasibility_study(
         "simulation": sim_result, "diagnostics": diag_result, "tou_schedule": tou_result,
         "bess_optimization": bess_result, "economics": econ_result, "report": report_result,
     }
+    if meter_args:
+        out["meter_validation"] = (report_result or {}).get("meter_validation", meter_validation)
     if house:
         out["house_run_binding"] = {k: v for k, v in house.items() if k not in ("csv_path", "stage_entry")}
     if tmy_result is not None:

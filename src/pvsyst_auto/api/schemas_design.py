@@ -46,6 +46,7 @@ class DesignSelectorSiteSpec(_StrictModel):
     site_dimensions_m: DesignDimensionsSpec | None = None
     site_area_m2: Annotated[StrictNum, Field(gt=25.0, le=1_000_000_000.0)] | None = None
     planes: Annotated[list[RoofPlaneSpec], Field(min_length=2, max_length=8)] | None = None
+    gable_ridge_axis: Literal["x", "y"] | None = None
     setback_m: Annotated[StrictNum, Field(ge=0.0, le=500.0)] = 2.0
     exclusion_zones: Annotated[
         list[Annotated[list[list[StrictNum]], Field(min_length=3, max_length=64)]],
@@ -76,6 +77,8 @@ class DesignSelectorSiteSpec(_StrictModel):
             raise ValueError("dxf_layers and dxf_unit_scale require site.dxf_name")
         if self.gis_name is None and (self.gis_exclusion_keywords is not None or self.auto_dem or self.offline_dem):
             raise ValueError("gis_exclusion_keywords, auto_dem, and offline_dem require site.gis_name")
+        if self.gable_ridge_axis is not None and (self.planes is None or len(self.planes) != 2):
+            raise ValueError("gable_ridge_axis requires site.planes with exactly 2 planes")
         return self
 
 

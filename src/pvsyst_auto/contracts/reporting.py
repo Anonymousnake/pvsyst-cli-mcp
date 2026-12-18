@@ -35,6 +35,8 @@ class ReportFinancialScenario:
     annual_cashflows: tuple[dict[str, Any], ...] = ()
     monthly_cashflows: tuple[dict[str, Any], ...] = ()
     phase_subtotals: tuple[dict[str, Any], ...] = ()
+    sensitivity: dict[str, Any] | None = None
+    p50_p90: dict[str, Any] | None = None
     raw_scenario: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:

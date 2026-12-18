@@ -504,6 +504,12 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
         suppress_econ=suppress_econ, bess_optimization=options.bess_optimization,
         rank_by=options.rank_by, financial=options.financial, primary_label=primary["label"],
     )
+    from pvsyst_auto.workflows._report_shards import build_shard_report_bundle, render_shard_report_html
+    shard_bundle = None if options.sharding_summary is None else build_shard_report_bundle(
+        options.sharding_summary, primary_dc_kw=primary.get("installed_dc_kw"),
+        primary_annual_kwh=primary["stats"].get("annual_e_grid_kwh"))
+    shard_meta = ({"zone_breakdown": shard_bundle.to_dict(), "zone_breakdown_reconciled": shard_bundle.reconciled}
+                  if shard_bundle is not None else {})
     meter_bundle = None
     if options.meter_comparison is not None or options.meter_settlement is not None:
         from pvsyst_auto.workflows._report_meter import build_meter_report_bundle
@@ -519,7 +525,8 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
             "has_p50_p90": bool(p50_entries),
             "is_monthly_calendar": bool(prelim_fin_model and prelim_fin_model.is_monthly_calendar),
             "has_layout_2d": fig_layout_2d is not None, "has_layout_3d": fig_layout_3d is not None,
-            "has_excel_report": excel_path is not None,
+            "has_excel_report": excel_path is not None, **shard_meta,
+            **({"warnings": list(shard_bundle.reconciliation_warnings)} if shard_bundle and shard_bundle.reconciliation_warnings else {}),
             **({"has_meter_validation": True, "meter_validation_status": meter_bundle.overall_status} if meter_bundle is not None else {}),
         }
 
@@ -770,6 +777,8 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
     primary_meta = f" · {html.escape(t['primary_label'])}: {html.escape(primary['label'])}" if len(parsed_scenarios) > 1 else ""
 
     all_w = list(dict.fromkeys([*(w for sc in parsed_scenarios for w in (sc["stats"].get("warnings") or ())), *(w for sc in parsed_scenarios for w in ((econ_by_label.get(sc["label"]) or {}).get("warnings") or ())), *(__import__("pvsyst_auto._response_compact", fromlist=["bess_report_compaction_warnings"]).bess_report_compaction_warnings(options.bess_optimization))]))
+    if shard_bundle:
+        all_w.extend(shard_bundle.reconciliation_warnings)
     warn_html = (f"<div class='card' style='border-left:4px solid #d97706;background:#fffbeb;'><strong>Warnings:</strong> {html.escape(' | '.join(all_w))}</div>") if all_w else ""
     financial_model = build_report_financial_model(
         econ_result, parsed_scenarios=parsed_scenarios, sc_red_labels=sc_red_labels,
@@ -782,6 +791,7 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
     bess_banner_html = "" if suppress_econ else render_bess_selection_banner_html(financial_model, language=options.language)
     dual_acct_html = "" if suppress_econ else render_dual_accounting_html(select_bess_accounting_breakdown(financial_model, options.bess_optimization), language=options.language)
     monthly_cal_html = "" if suppress_econ else render_monthly_calendar_html(financial_model, language=options.language)
+    shard_html = render_shard_report_html(shard_bundle, language=options.language) if shard_bundle else ""
     meter_html = ""
     if meter_bundle is not None:
         from pvsyst_auto.workflows._report_meter import render_meter_report_html
@@ -809,12 +819,13 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
   @media print {{ body {{ background:#fff; }} .card {{ break-inside:avoid; box-shadow:none; }} }}
 </style></head><body><div class="wrap">
   <header><div><h1>{html.escape(options.title)}</h1><div class="sub">{html.escape(t["subtitle"])} · {html.escape(t["generated_at"])}: {generated} · {html.escape(t["scenarios_count"])}: {len(parsed_scenarios)}{primary_meta}</div></div><span class="badge {badge_cls}">{html.escape(badge_txt)}</span></header>
-  {gate_html}{ab_html}<div class="kpi-grid">{kpi_html}</div>{warn_html}{bess_banner_html}{dual_acct_html}{monthly_cal_html}{meter_html}{charts_html}{ranking_section}<section class="card"><h2>{html.escape(t["sec_diag"])}</h2>{diag_html}</section>
+  {gate_html}{ab_html}<div class="kpi-grid">{kpi_html}</div>{warn_html}{bess_banner_html}{dual_acct_html}{monthly_cal_html}{meter_html}{shard_html}{charts_html}{ranking_section}<section class="card"><h2>{html.escape(t["sec_diag"])}</h2>{diag_html}</section>
 </div></body></html>"""
     from pvsyst_auto.workflows.excel_report import publish_staged_report_files
     from pvsyst_auto.workflows.preview_html import render_report_preview_html_staged
     prev_doc, prev_meta = render_report_preview_html_staged(preview_path=preview_3d_path, workspace=options.workspace, title=options.title, layout_preview=(resolved_layout or options.layout_preview), primary_csv_paths=primary.get("csv_paths"), primary_csv_weights=primary.get("csv_weights"), spot_dispatch=(options.bess_optimization.get("spot_dispatch_telemetry") if isinstance(options.bess_optimization, dict) else None), language=options.language, gate_blocked=suppress_econ)
     excel_meta = publish_staged_report_files(
+        **({"shard_bundle": shard_bundle} if shard_bundle else {}),
         html_doc=doc, html_path=out_path, excel_path=excel_path, overwrite=options.overwrite,
         excel_kwargs=({"title": options.title, "language": options.language, "parsed_scenarios": parsed_scenarios, "primary": primary, "econ_result": econ_result, "financial": options.financial, "bess_optimization": options.bess_optimization, "display_ranking": display_ranking, "report_warnings": all_w, "financial_model": financial_model, "verification_gate": active_gate, "electrical_bom": options.electrical_bom, **({"meter_bundle": meter_bundle} if meter_bundle is not None else {})} if excel_path is not None else None),
     )
@@ -829,7 +840,7 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
         "is_monthly_calendar": bool(financial_model and financial_model.is_monthly_calendar),
         "has_layout_2d": fig_layout_2d is not None, "has_layout_3d": fig_layout_3d is not None,
         "has_excel_report": excel_path is not None,
-        "best_scenario": None if suppress_econ else best_label,
+        **shard_meta, "best_scenario": None if suppress_econ else best_label,
         **({"verification_gate": active_gate, "confidence_tier": active_gate["confidence_tier"], "allow_investment_conclusion": active_gate["allow_investment_conclusion"]} if active_gate else {}),
         **({"has_meter_validation": True, "meter_validation_status": meter_bundle.overall_status, "meter_validation": meter_bundle.to_dict()} if meter_bundle is not None else {}),
         **({"warnings": all_w} if all_w else {}),

@@ -11,6 +11,7 @@ from pvsyst_auto.project.paths import project_name, safe_filename, variant_id
 from pvsyst_auto.workflows._design_outputs import design_job_targets
 from pvsyst_auto.workflows._feasibility_house import house_manifest_name
 from pvsyst_auto.workflows._job_targets import _targets
+from pvsyst_auto.workflows._optimize_helpers import validate_calendar_storage
 from pvsyst_auto.workflows._sim_job_store import workspace_root
 from pvsyst_auto.workflows._sim_jobs import poll_sim_job, submit_sim_job
 
@@ -77,6 +78,7 @@ def bess_job_targets(workspace: Path, request_payload: dict) -> JobTargetSet:
 
 def feasibility_job_targets(workspace: Path, spec_dict: dict) -> JobTargetSet:
     spec = spec_dict
+    validate_calendar_storage(spec)
     for key in ("iteration", "zones", "ageing_years", "pareto", "tmy_synthesis"):
         if spec.get(key) is not None:
             raise BackgroundJobUnsupportedError(f"Background feasibility does not support {key}")

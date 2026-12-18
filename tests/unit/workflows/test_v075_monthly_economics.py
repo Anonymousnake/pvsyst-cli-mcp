@@ -166,16 +166,16 @@ class MonthlyEconomicsTests(unittest.TestCase):
                 evaluate_economics(scenarios=invalid)
 
     def test_calendar_guards(self):
-        for key in ("vat", "cit", "financing", "bess_augmentation", "revenue_stacking", "p50_p90", "uncertainty"):
+        for key in ("vat", "cit", "financing", "bess_augmentation", "revenue_stacking"):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 project(financial={key: {}})
-        for key in ("sensitivity", "monte_carlo", "meter_settlement", "p50_p90", "uncertainty", "batch_summary_csv"):
+        for key in ("monte_carlo", "meter_settlement", "batch_summary_csv"):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 project(**{key: {}})
         for tar in (dict(mode="tou"), dict(mode="spot"), dict(demand_charge={})):
             with self.assertRaises(ValueError):
                 project(tariff=tar)
-        for sc in (dict(BASE, battery_kwh=1), dict(BASE, p50_p90={}), dict(BASE, uncertainty={})):
+        for sc in (dict(BASE, battery_kwh=1),):
             with self.assertRaises(ValueError):
                 project(sc)
         for change in (dict(allow_annual_uniform_split=False), dict(commissioning_month="2027-7"),

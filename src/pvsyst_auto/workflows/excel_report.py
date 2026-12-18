@@ -16,6 +16,7 @@ from weakref import WeakValueDictionary
 from openpyxl import Workbook, load_workbook
 from pvsyst_auto.contracts.meter_report import MeterReportBundle
 from pvsyst_auto.workflows._report_meter import append_meter_validation_sheet
+from pvsyst_auto.workflows._report_shards import ShardReportBundle, append_shard_breakdown_sheet
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
@@ -223,18 +224,22 @@ def generate_excel_workbook(
     financial_model: ReportFinancialModel | None = None,
     verification_gate: dict[str, Any] | None = None, electrical_bom: dict[str, Any] | None = None,
     meter_bundle: MeterReportBundle | None = None,
+    shard_bundle: ShardReportBundle | None = None,
 ) -> dict[str, Any]:
     """Export live annual formulas or the evaluator's monthly calendar snapshot."""
     from pvsyst_auto.workflows._excel_monthly import blocked, build_comparison, monthly_workbook
 
     if financial_model is not None and financial_model.is_monthly_calendar:
         meta = monthly_workbook(output_path, language, financial_model, display_ranking, report_warnings)
-        if meter_bundle is not None:
+        if meter_bundle is not None or shard_bundle is not None:
             # Staged output can have a temporary suffix; load by stream, not filename.
             with output_path.open("rb") as stream:
                 wb = load_workbook(stream)
             try:
-                append_meter_validation_sheet(wb, meter_bundle, language=language)
+                if meter_bundle is not None:
+                    append_meter_validation_sheet(wb, meter_bundle, language=language)
+                if shard_bundle is not None:
+                    append_shard_breakdown_sheet(wb, shard_bundle, language=language)
                 wb.save(output_path)
                 meta.update(excel_bytes=output_path.stat().st_size, excel_sheets=wb.sheetnames)
             finally:
@@ -709,6 +714,9 @@ def generate_excel_workbook(
     if meter_bundle is not None:
         append_meter_validation_sheet(wb, meter_bundle, language=language)
         extra_sheets.append("Meter_Validation")
+    if shard_bundle is not None:
+        append_shard_breakdown_sheet(wb, shard_bundle, language=language)
+        extra_sheets.append("Zone_Breakdown")
     save_workbook_with_fast_sheets(wb, output_path, fast_sheets)
     return {
         "excel_report_path": str(output_path),
@@ -794,6 +802,7 @@ def publish_staged_report_files(
     overwrite: bool,
     excel_kwargs: dict[str, Any] | None = None,
     meter_bundle: MeterReportBundle | None = None,
+    shard_bundle: ShardReportBundle | None = None,
 ) -> dict[str, Any]:
     """Stage HTML (+ optional Excel) into temp files and publish atomically with backup/rollback."""
     html_path.parent.mkdir(parents=True, exist_ok=True)
@@ -819,6 +828,8 @@ def publish_staged_report_files(
             kwargs = dict(excel_kwargs or {})
             if meter_bundle is not None:
                 kwargs["meter_bundle"] = meter_bundle
+            if shard_bundle is not None:
+                kwargs["shard_bundle"] = shard_bundle
             excel_meta = generate_excel_workbook(output_path=tmp_xlsx, **kwargs)
         pairs = [(tmp_html, html_path)]
         if tmp_xlsx is not None and excel_path is not None:

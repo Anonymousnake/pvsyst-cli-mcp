@@ -39,7 +39,7 @@ def prepare_calendar(calendar: dict | None, financial: dict | None, tariff: dict
     fin, tar = financial or {}, tariff or {}
     if not isinstance(fin, dict) or not isinstance(tar, dict):
         raise ValueError("financial and tariff must be objects")
-    for key in ("vat", "cit", "financing", "bess_augmentation", "revenue_stacking", "p50_p90", "uncertainty"):
+    for key in ("vat", "cit", "financing", "bess_augmentation", "revenue_stacking"):
         unsupported[f"financial.{key}"] = fin.get(key)
     for key in ("tou_schedule", "spot_price", "demand_charge"):
         unsupported[f"tariff.{key}"] = tar.get(key)
@@ -53,8 +53,6 @@ def prepare_calendar(calendar: dict | None, financial: dict | None, tariff: dict
             raise ValueError("calendar scenarios must be objects")
         if sc.get("battery_kwh") is not None and finite_number(sc["battery_kwh"], "battery_kwh") > 0:
             raise ValueError("calendar does not support positive battery_kwh")
-        if sc.get("p50_p90") is not None or sc.get("uncertainty") is not None:
-            raise ValueError("calendar does not support scenario p50_p90 or uncertainty")
         if sc.get("reference_ghi_kwh_m2") is not None:
             if finite_number(sc["reference_ghi_kwh_m2"], "reference_ghi_kwh_m2") <= 0:
                 raise ValueError("reference_ghi_kwh_m2 must be positive")
@@ -253,10 +251,12 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
                     y1_energy: float, financial: dict, dc_kw: float | None, capex: float,
                     opex_fixed: float, opex_pct: float, replacements: list[dict],
                     factors: dict[int, float] | None, include: bool, warnings: list[str],
-                    *, weights: list[float] | None = None) -> dict:
-    tou_profiles = {}
+                    *, weights: list[float] | None = None, yield_scale: float = 1.0,
+                    tariff_scale: float = 1.0, opex_scale: float = 1.0,
+                    tou_profiles: dict | None = None) -> dict:
+    tou_profiles = {} if tou_profiles is None else tou_profiles
     for i, phase in enumerate(timeline["plan"]):
-        if phase["mode"] == "tou":
+        if phase["mode"] == "tou" and i not in tou_profiles:
             if not paths:
                 raise ValueError(CSV_REQUIRED)
             tou_profiles[i] = settle_monthly_tou_profile(
@@ -269,10 +269,11 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
     # Use the unrounded native energy where available, including for yield/PR roots.
     profile = (next(iter(tou_profiles.values()))["monthly_energy"] if tou_profiles else
                _profile(timeline, settlement, y1_energy, warnings))
+    profile = [e * yield_scale for e in profile]
     start, end = timeline["start"], timeline["end"]
     count = end - start + 1
     rate = financial["discount_rate_pct"] / 100
-    upfront = financial["upfront_opex"]
+    upfront = financial["upfront_opex"] * opex_scale
     salvage_rate = financial["salvage_value_pct"] / 100
     deg1 = financial["first_year_degradation_pct"] / 100
     deg_ann = financial["annual_degradation_pct"] / 100
@@ -286,7 +287,7 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
             year, base_annual_opex=opex_fixed + investment * (opex_pct / 100),
             opex_esc=financial["opex_escalation_pct"] / 100, opex_tiers=financial["opex_tiers"],
             capex_total=investment, dc_kw=dc_kw,
-        ) / 12
+        ) * opex_scale / 12
 
     # The permitted model is affine in CAPEX and in the profile scale.
     # Resolve the same tier overrides at zero and a nonzero investment to
@@ -320,13 +321,13 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
                 slope = (monthly_cost(year, probe) - fixed) / probe
                 annual.append(dict(year=year, degradation_factor=deg))
             month = date % 12
-            price_scale = (1 + escalation / 100) ** (year - 1)
+            price_scale = tariff_scale * (1 + escalation / 100) ** (year - 1)
             if tou:
-                energy = tou["monthly_energy"][month] * deg
-                gross_scale = deg * (1 - timeline["deduction"] / 100) * price_scale
+                energy = profile[month] * deg
+                gross_scale = yield_scale * deg * (1 - timeline["deduction"] / 100) * price_scale
                 gross = tou["monthly_revenue"][month] * gross_scale
                 for label, (kwh, benefit) in tou["monthly_periods"][month].items():
-                    periods[label][0] += kwh * deg
+                    periods[label][0] += kwh * yield_scale * deg
                     periods[label][1] += benefit * gross_scale
             else:
                 energy = profile[month] * deg
@@ -380,7 +381,7 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
                    total_months=count, discounting="month_end", phase_breakdown=breakdown,
                    revenue_deduction_pct=timeline["deduction"])
     metrics = dict(
-        currency=financial["currency"], capex_total=capex, base_annual_opex=opex_fixed + capex * (opex_pct / 100),
+        currency=financial["currency"], capex_total=capex, base_annual_opex=(opex_fixed + capex * (opex_pct / 100)) * opex_scale,
         year1_energy_kwh=first["energy_kwh"], year1_gross_benefit=first["gross_benefit"],
         year1_opex=first["opex"], year1_net_benefit=first["gross_benefit"] - first["opex"],
         year1_energy_benefit=first["gross_benefit"], year1_demand_savings=0.0,
