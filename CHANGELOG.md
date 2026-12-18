@@ -2,6 +2,13 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.82.0 — Monthly calendar hourly load profiles, batch DXF multi-plane roof binding, selector comparison reports with 3D previews and second-wave hotspot slimming
+
+- **External Hourly Load Profile CSV (`api/schemas_economics.py`, `engineering/{_economics_monthly_tou,_economics_monthly,economics}.py`)**: Added optional `calendar.load_profile_csv` so phased monthly `self_consumption_flat` and `tou` timelines settle hour-by-hour against real 8760/8784 facility load profiles with exact degradation and yield-scaling physics, bisection break-even yield, `load_profile_summary`, and fail-closed path/symlink/alignment validation.
+- **Batch DXF Layer Binding for Multi-Plane & Gable Roofs (`api/schemas_scene.py`, `scene/{_roof_dxf_planes,_roof_planes}.py`, `workflows/_roof_multiplane.py`)**: Enabled `auto_layout.dxf_name` (+ optional `dxf_unit_scale`) and per-plane `planes[].dxf_layer` to bind stepped multi-elevation and opposite-slope gable roofs from one ASCII DXF file, converting nested interior loops into exclusion zones and attaching a verified `cad_coverage` ledger.
+- **Selector Comparison Reports & Candidate 3D Preview Links (`workflows/{_selector_report,design_selector}.py`)**: Added unified comparison HTML/Excel briefs with isolated per-candidate interactive 3D preview HTML links, evidence-gate badges (`Recommended` vs `Diagnostic Only`), blocker reasons, strict HTML escaping, and red-gate masking for `pvsyst_compare_design_options`.
+- **Second-Wave Core Module Slimming (`energy/{_system_controls,system}.py`, `workflows/{_design_facts_extract,design_facts}.py`, `components/{_builder_metadata,builder}.py`, `project/{_tracking_dome,tracking}.py`, `scene/{_author_profiles,author,_cad_pvc_parser,cad_import}.py`)**: Extracted pure helper submodules from six 885–900 LOC modules down to 380–574 LOC with zero breaking API changes.
+
 ## v0.81.0 — Gable roof design selection, feasibility calendar/meter integration, monthly risk analysis, sharded report breakdown and hotspot slimming
 
 - **Gable Roof Support in Design Option Comparison (`api/schemas_design.py`, `workflows/design_selector_roof.py`)**: Enabled `site.planes` opposite-slope gable roofs (with optional `gable_ridge_axis="x"|"y"`) inside `pvsyst_compare_design_options`, splitting whole strings across both slopes proportionally for symmetric and asymmetric gables, supporting dual-MPPT shared or dedicated inverters, and exposing `gable`, `gable_ridge`, and `orientations` on selected candidates.

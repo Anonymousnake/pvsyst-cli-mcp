@@ -181,7 +181,9 @@ def plan_multiplane_roof_auto_layout(
 ) -> dict[str, Any]:
     if existing_house is not None and existing_house.get("kind") != "mesh":
         raise ValueError("Multi-plane layouts can only extend an existing mesh house")
-    planes, pivot = prepare_planes(auto_layout, existing_house)
+    planes, pivot = prepare_planes(auto_layout, existing_house, workspace=workspace)
+    coverage = planes[0].get("dxf_cad_coverage")
+    auto_layout = {k: v for k, v in auto_layout.items() if k not in ("dxf_name", "dxf_unit_scale", "dxf_layer")}
     budget = auto_layout.get("max_tables", 64)
     if type(budget) is not int or not 1 <= budget <= 64:
         raise ValueError("max_tables must be 1..64")
@@ -190,8 +192,11 @@ def plan_multiplane_roof_auto_layout(
     if len(existing_obstacles or ()) > 64:
         raise ValueError("Combined obstacle count exceeds 64")
     if len(planes) == 2 and all(p.get("gable") for p in planes):
-        return _gable_layout(planes, pivot, auto_layout, workspace, module_geometry, modules_per_string,
+        result = _gable_layout(planes, pivot, auto_layout, workspace, module_geometry, modules_per_string,
                              existing_house, existing_obstacles, shading_mode, exact_modules_by_orient, budget)
+        if coverage is not None:
+            result["summary"]["cad_coverage"] = coverage
+        return result
     mode = auto_layout.get("mode", "roof_flat_tilted")
     faces = 2 if mode == "roof_flat_dome" else 1
     if exact_modules_by_orient is not None and (
@@ -302,6 +307,8 @@ def plan_multiplane_roof_auto_layout(
                    total_strings=start-1, parapet_wall_count=len(parapets), installed_dc_kw=round(count*wp/1000, 4),
                    pitch_m=first["pitch_m"], collector_area_m2=collector, gcr=round(collector/area, 4) if area else 0,
                    shading_mode=shading, coordinate_transform=deepcopy(transform))
+    if coverage is not None:
+        summary["cad_coverage"] = coverage
     if aligned:
         removed = stats.get("modules_removed", 0)*faces
         summary.update(string_aligned_tables=True, modules_removed_for_string_alignment=removed,

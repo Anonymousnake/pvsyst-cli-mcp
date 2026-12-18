@@ -24,7 +24,7 @@ from pvsyst_auto.workflows.design_selector_roof import (
     DEFAULT_ROOF_ARCH_COSTS, build_roof_candidate, classify_roof_rejection, default_roof_presets,
     execute_roof_candidate, is_roof_architecture, preflight_roof_candidate,
 )
-from pvsyst_auto.workflows.report import generate_report
+from pvsyst_auto.workflows._selector_report import build_selector_comparison_report
 from pvsyst_auto.workflows.utility_validation import _ond_pnom_kw, _pan_physical_fields
 
 DEFAULT_ARCH_COSTS: dict[str, dict[str, float]] = {
@@ -438,6 +438,14 @@ def _cost_for_candidate(arch: str, dc_kw: float, cost_cfg: dict[str, float]) -> 
 from pvsyst_auto.weather.shared import prepare_shared_weather as _prepare_shared_weather
 
 
+def _link_report_previews(report, *collections):
+    names = {item["label"]: item["preview_html_name"] for item in (report or {}).get("candidate_previews", ())}
+    for candidates in collections:
+        for candidate in candidates:
+            if candidate["label"] in names:
+                candidate["preview_html_name"] = names[candidate["label"]]
+
+
 @complete_ranking
 def compare_design_options(
     cli, store, *, spec: dict[str, Any], dry_run: bool = True, confirm: bool = False, force_rerun: bool = False, progress: Any = None,
@@ -483,7 +491,9 @@ def compare_design_options(
         if dry_run:
             preflight_ok: list[dict[str, Any]] = []
             last_issues: list[Any] = []
-            for cand in surviving:
+            planned_indices = {}
+            for idx, cand in enumerate(surviving, 1):
+                planned_indices[cand["label"]] = idx
                 c_dry = (
                     preflight_roof_candidate(cli, store, cand, weather=dict(spec["weather"]), allow_window_creation=spec.get("allow_window_creation"))
                     if cand.get("kind") == "roof"
@@ -503,6 +513,12 @@ def compare_design_options(
                 result["status"] = "blocked"
                 result["issues"].extend(last_issues or ["All candidate designs failed preflight"])
                 return result
+            if spec.get("report") is not None:
+                result["report"] = build_selector_comparison_report(
+                    workspace=store.workspace, store=store, spec=spec,
+                    candidates=[dict(c, selector_index=planned_indices[c["label"]]) for c in preflight_ok],
+                    gate_result={}, economics=None, dry_run=True)
+                _link_report_previews(result["report"], preflight_ok)
             result["status"] = "ready"
             return result
         result["candidates"] = [{k: v for k, v in c.items() if k not in ("simulate_spec", "house_request")} for c in surviving]
@@ -520,10 +536,24 @@ def compare_design_options(
         gates_by_label = {}
         for idx_c, c in enumerate(surviving, start=1):
             if progress is not None: progress.report(idx_c - 1, len(surviving) + 1, f"[{idx_c}/{len(surviving)}] Simulating {c['label']} ({c['architecture']})")
+            report_cfg = spec.get("report") or {}
+            preview_requested = report_cfg.get("include_3d_layout") or report_cfg.get("interactive_3d_name")
+
+            def run_candidate():
+                if c.get("kind") == "roof":
+                    return execute_roof_candidate(cli, store, c, shared_weather=shared_weather,
+                                                  allow_window_creation=spec.get("allow_window_creation"))
+                scene = {}
+                res = simulate_design(cli, store, spec={**c["simulate_spec"], "weather": shared_weather},
+                                      dry_run=False, allow_window_creation=spec.get("allow_window_creation"),
+                                      **({"preview_scene_out": scene} if preview_requested else {}))
+                scene.pop("_effective_spec", None)
+                return {**res, "scene_preview": scene} if scene else res
+
             sim, was_resumed = run_or_resume_design_candidate(
                 store.workspace, cli=cli, store=store, scope="compare_design_options", force_rerun=force_rerun,
                 cache_payload={"label": c["label"], "kind": c.get("kind"), "spec": c.get("house_request") if c.get("kind") == "roof" else c.get("simulate_spec"), "weather": shared_weather},
-                runner=(lambda _c=c: execute_roof_candidate(cli, store, _c, shared_weather=shared_weather, allow_window_creation=spec.get("allow_window_creation")) if _c.get("kind") == "roof" else simulate_design(cli, store, spec={**_c["simulate_spec"], "weather": shared_weather}, dry_run=False, allow_window_creation=spec.get("allow_window_creation"))),
+                runner=run_candidate,
                 extract_csv=lambda r: ((r.get("artifacts") or {}).get("simulate") or {}).get("csv") if isinstance(r, dict) else None,
             )
             resumed_count += int(was_resumed)
@@ -550,7 +580,12 @@ def compare_design_options(
                 "pr_percent": metrics.get("pr_percent"),
                 "csv_path": csv_path_str, "variant": sim_art.get("variant") or "VC0",
                 "pdf_path": sim_art.get("pdf"),
-                "manifest_path": sim_art.get("manifest"),
+                "manifest_path": sim_art.get("manifest"), "selector_index": idx_c,
+                "house_run_manifest": (sim.get("house_run_manifest") or sim_art.get("house_run_manifest")
+                                       or (sim_art.get("manifest") if c.get("kind") == "roof" else None)),
+                "layout_preview": (sim.get("layout_preview") or sim.get("scene_preview")
+                                   or sim_art.get("layout_preview") or sim_art.get("scene_preview")
+                                   or (sim.get("utility_summary") or {}).get("ground_3d_layout")),
             }
             econ_item: dict[str, Any] = {
                 "label": c["label"], "installed_dc_kw": c["installed_dc_kw"],
@@ -615,38 +650,17 @@ def compare_design_options(
             result["warnings"].append(decision.reason)
         if not any_defined:
             result["warnings"].append(f"Metric '{rank_by}' is undefined for all simulated candidates; no winner selected.")
-        report_res = None
         report_failed = False
-        if spec.get("report") is not None:
-            rep = spec["report"]
-            out_name = rep.get("output_name") or f"{prefix}_design_comparison.html"
-            rep_scenarios = [
-                {
-                    "label": row["label"], "csv_name": Path(sim_by_label[row["label"]]["csv_path"]).name,
-                    "project": row["project"], "variant": sim_by_label[row["label"]].get("variant") or "VC0", "installed_dc_kw": row["installed_dc_kw"],
-                    "capex_total": row["capex_total"], "annual_opex": row["annual_opex"],
-                }
-                for row in table_rows if sim_by_label[row["label"]].get("csv_path")
-            ]
-            if rep_scenarios:
-                try:
-                    report_res = generate_report(
-                        workspace=store.workspace, store=store, output_name=out_name,
-                        title=rep.get("title") or f"Greenfield Architecture Comparison ({prefix})",
-                        scenarios=rep_scenarios, financial=spec["financial"], tariff=spec["tariff"],
-                        language=rep.get("language", spec.get("report_language", "en")),
-                        plotlyjs=rep.get("plotlyjs", "cdn"), rank_by=rank_by,
-                        overwrite=bool(rep.get("overwrite", False)), dry_run=False,
-                        excel_output_name=rep.get("excel_output_name"),
-                        # The report picks its primary numerically. Keep the full report but
-                        # suppress that headline if the selector rejected its numeric leader.
-                        verification_gate=({"allow_investment_conclusion": False, "verdict_en": decision.reason}
-                                           if decision.top_blocked_by_gate else None),
-                    )
-                except (ValueError, FileExistsError, FileNotFoundError, OSError, KeyError, TypeError) as rep_exc:
-                    report_failed = True
-                    result["warnings"].append(f"HTML report generation failed: {rep_exc}")
-                    report_res = {"status": "failed", "issues": [str(rep_exc)]}
+        try:
+            report_res = build_selector_comparison_report(
+                workspace=store.workspace, store=store, spec=spec,
+                candidates=[{**sim_by_label[row["label"]], **row} for row in table_rows],
+                gate_result=result["evidence_gate"], economics=econ, dry_run=False)
+            _link_report_previews(report_res, result["candidates"], table_rows)
+        except (ValueError, OSError, KeyError, TypeError, ImportError) as exc:
+            report_failed = True
+            result["warnings"].append(f"HTML report generation failed: {exc}")
+            report_res = {"status": "failed", "issues": [str(exc)]}
 
         needs_rev = report_failed or decision.top_blocked_by_gate or any(row["sim_status"] == "needs_review" for row in table_rows)
         if progress is not None: progress.report(len(surviving) + 1, len(surviving) + 1, f"Completed comparison ({len(table_rows)} simulated, {resumed_count} resumed)")

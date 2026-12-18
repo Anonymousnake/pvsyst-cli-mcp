@@ -1,0 +1,338 @@
+"""Source decoding, evidence records, and labelled design table parsing."""
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import re
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+
+from pvsyst_auto.components.store import ComponentStore
+from pvsyst_auto.workflows.attachments import (
+    SourceBlock as _Block, image_excerpts, project_blocks, read_attachment, spreadsheet,
+)
+
+_MAX_CHARS, _MAX_RECORDS, _MAX_FACTS = 300_000, 6_000, 1_000
+_DASHES = str.maketrans("−–—", "---")
+_NUMBER = r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
+_VALUE = re.compile(rf"(?P<number>{_NUMBER})\s*(?P<unit>[^\d.,;+\-]*)", re.ASCII)
+_ROW = re.compile(r"(?P<label>[^:=：]{1,110})\s*[:=：]\s*(?P<value>.+)")
+_TAG = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"
+_WIRE = re.compile(rf"(?:pv\s+)?string\s+({_TAG})\s*(?:->|→)\s*(?:inverter\s+)?({_TAG})\s*[/,]\s*MPPT\s*({_TAG})", re.I)
+_SERIES_NOTE = re.compile(r"(?:\d+\s*-\s*)?\(\s*(\d+)\s*\)\s+module strings?(?:\s*-.*)?", re.I)
+_UNIT_LABEL = re.compile(r"(.+?)\s*[\[(]([^][()]+)[\])]")
+_EQUIPMENT = ("module", "inverter")
+
+
+@dataclass(frozen=True)
+class _Field:
+    unit: str
+    minimum: float
+    maximum: float
+    labels: tuple[str, ...]
+    integer: bool = False
+
+
+_FIELDS = {
+    "target_dc_kw": _Field("kWp", 0.001, 1e7, ("dc capacity", "array dc capacity", "dc system size", "直流容量", "光伏装机容量")),
+    "tilt": _Field("°", 0, 90, ("tilt", "tilt angle", "array tilt", "组件倾角", "倾角")),
+    "azimuth": _Field("°", -180, 180, ("pvsyst azimuth", "pvsyst 方位角")),
+    "azimuth_bearing": _Field("°", 0, 360, ("azimuth from north", "azimuth bearing", "true azimuth", "方位角（从北顺时针）")),
+    "weather.latitude": _Field("°", -90, 90, ("latitude", "纬度")),
+    "weather.longitude": _Field("°", -180, 180, ("longitude", "经度")),
+    "weather.altitude": _Field("m", -500, 9000, ("altitude", "elevation", "海拔")),
+    "year": _Field("", 1969, 2068, ("simulation year", "weather year", "仿真年份"), True),
+    "module_count": _Field("", 1, 20_000_000, ("module count", "modules", "number of modules", "total modules", "组件数", "组件数量"), True),
+    "uniform_strings": _Field("", 0, 1, ("equal string lengths", "等长组串"), True),
+    "modules_per_string": _Field("", 1, 200, ("modules per string", "module series count", "每串组件数"), True),
+    "string_count": _Field("", 1, 3_200_000, ("string count", "total strings", "number of strings", "组串数"), True),
+    "inverter_count": _Field("", 1, 320_000, ("inverter count", "number of inverters", "逆变器数量"), True),
+    "used_mppt_count": _Field("", 1, 3_200_000, ("used mppts", "connected mppts", "已接入mppt数", "使用mppt数"), True),
+    "strings_per_mppt": _Field("", 1, 100_000, ("strings per mppt", "每路mppt串数"), True),
+    "module.pnom_wp": _Field("Wp", 1, 5000, ("module stc power", "module nominal power", "nominal maximum power", "maximum power at stc", "pmax at stc", "nominal max. power", "pnom", "组件额定功率")),
+    "module.vmp_v": _Field("V", 0.1, 2000, ("vmp", "vmpp", "voltage at maximum power", "maximum power voltage", "opt. operating voltage")),
+    "module.voc_v": _Field("V", 0.1, 2000, ("voc", "open circuit voltage", "open-circuit voltage")),
+    "module.imp_a": _Field("A", 0.01, 2000, ("imp", "impp", "current at maximum power", "maximum power current", "opt. operating current")),
+    "module.isc_a": _Field("A", 0.01, 2000, ("isc", "short circuit current", "short-circuit current")),
+    "inverter.nominal_ac_kw": _Field("kW", 0.001, 1e6, ("inverter nominal ac power", "nominal ac power", "rated ac power", "ac nominal power", "pnomconv", "逆变器额定交流功率")),
+    "inverter.max_ac_kw": _Field("kW", 0.001, 1e6, ("inverter maximum ac power", "maximum ac power", "max. ac power", "逆变器最大交流功率")),
+    "inverter.max_dc_voltage_v": _Field("V", 1, 5000, ("maximum input voltage", "maximum dc voltage", "vabsmax", "max. input voltage")),
+    "inverter.mppt_min_v": _Field("V", 1, 5000, ("mppt minimum voltage", "minimum mppt voltage", "vmppmin")),
+    "inverter.mppt_max_v": _Field("V", 1, 5000, ("mppt maximum voltage", "maximum mppt voltage", "vmppmax")),
+    "inverter.mppt_max_operating_current_a": _Field("A", 0.01, 10000, ("max operating current per mppt", "max. input current per mppt")),
+    "inverter.mppt_max_short_circuit_current_a": _Field("A", 0.01, 10000, ("max short circuit current per mppt", "max. short-circuit current per mppt")),
+    "inverter.ac_voltage_v": _Field("Vac", 1, 100000, ("nominal ac voltage", "rated ac voltage", "inverter output voltage", "voutconv")),
+    "inverter.frequency_hz": _Field("Hz", 1, 500, ("rated frequency", "grid frequency", "ac frequency")),
+    "inverter.mppt_count": _Field("", 1, 256, ("number of mppt inputs", "number of independent mpp inputs", "number of mppts", "mppt count"), True),
+    "dc_wire_length_m": _Field("m", 0.01, 100000, ("dc cable length", "dc wire length", "直流线长")),
+    "dc_wiring_equivalent_mohm": _Field("mΩ", 0, 1e7, ("array equivalent dc resistance", "dc wiring equivalent resistance")),
+    "losses.dc_wiring_loss_pct": _Field("%", 0, 98.99, ("stc dc wiring loss", "dc wiring loss at stc")),
+}
+_UNITS = {
+    "": {"": 1}, "kWp": {"wp": .001, "kwp": 1, "mwp": 1000, "w": .001, "kw": 1, "mw": 1000},
+    "Wp": {"wp": 1, "kwp": 1000, "w": 1, "kw": 1000}, "kW": {"w": .001, "kw": 1, "mw": 1000},
+    "°": {"°": 1, "deg": 1, "degree": 1, "degrees": 1, "度": 1}, "V": {"v": 1, "vdc": 1, "kv": 1000, "kvdc": 1000},
+    "Vac": {"v": 1, "vac": 1, "kv": 1000, "kvac": 1000}, "A": {"a": 1, "ma": .001}, "Hz": {"hz": 1},
+    "m": {"m": 1, "km": 1000, "ft": .3048}, "mΩ": {"mω": 1, "mohm": 1, "ω": 1000, "ohm": 1000}, "%": {"%": 1},
+}
+_TEXT_FIELDS = {
+    "module.model": ("module model", "组件型号"), "module.manufacturer": ("module manufacturer", "组件制造商"),
+    "inverter.model": ("inverter model", "逆变器型号"), "inverter.manufacturer": ("inverter manufacturer", "逆变器制造商"),
+    "hemisphere": ("hemisphere", "site hemisphere", "半球"),
+    "inverter.region": ("inverter region", "grid region", "grid market"),
+    "inverter.model_designation": ("type designation", "inverter model designation"),
+    "weather.site_label": ("site label", "site name", "站点名称"), "weather.country_code": ("country code", "国家代码"),
+    "weather.time_basis": ("weather time basis", "time basis"), "weather.timezone_name": ("weather timezone", "timezone name"),
+    "weather.csv_name": ("weather csv", "weather csv name"), "weather.sit_name": ("sit file", "site file"),
+    "weather.met_name": ("met file", "meteo file"),
+}
+
+
+def _key(value: str) -> str:
+    return " ".join(value.translate(_DASHES).casefold().split())
+
+
+_LABELS = {alias: field for field, aliases in _TEXT_FIELDS.items() for alias in (field, *aliases)}
+_LABELS.update({alias: field for field, desc in _FIELDS.items() for alias in (field, *desc.labels)})
+_TOPOLOGY = {"module_count", "modules_per_string", "string_count", "inverter_count", "used_mppt_count", "strings_per_mppt"}
+_MISSING = {"", "-", "n/a", "na", "unknown", "tbd", "未提供", "待确认"}
+_INHERITED_MODEL_FIELDS = ("model", "manufacturer", "region")
+
+
+@dataclass(frozen=True)
+class _Record:
+    label: str
+    value: str
+    block: _Block
+    line: int
+    group: str | None
+    equipment: str | None
+    model: str | None = None
+    column: str | None = None
+
+
+@dataclass(frozen=True)
+class _Source:
+    entry: dict
+    sha256: str
+    format: str
+
+    def evidence(self, record: _Record) -> dict:
+        where = {"source_id": self.entry["id"], "sha256": self.sha256, "line": record.line, "kind": self.entry["kind"]}
+        for key, value in (("path", self.entry.get("path")), ("locator", self.entry.get("locator")), ("page", record.block.page),
+                           ("region", record.block.region), ("column", record.column)):
+            if value is not None:
+                where[key] = value
+        if record.block.region is not None and record.block.page is not None:
+            where["transcription_sha256"] = hashlib.sha256(record.block.text.encode()).hexdigest()
+        return where
+
+
+def _read_source(workspace, entry, report):
+    ext = "text" if entry.get("path") is None else Path(entry.get("path")).suffix.lower().lstrip(".")
+    native = ext == "prj" or re.fullmatch(r"vc[a-z0-9]", ext)
+    if entry.get("path") and not native and ext not in {"txt", "md", "csv", "pdf", "pan", "ond", "xlsx", "png", "jpg", "jpeg"}:
+        raise ValueError("Source extension must be TXT, MD, CSV, PDF, PAN, OND, XLSX, PNG, JPEG, PRJ or VCx")
+    if entry.get("path"):
+        path, raw = read_attachment(workspace, entry["path"])
+    else:
+        path, raw = None, entry.get("text").encode("utf-8")
+    if ext in ('jpg', 'jpeg', 'png') and entry.get('excerpts') and not entry.get('sha256'):
+        raise ValueError('Bind drawing excerpts to the source sha256 from the initial inspection')
+    if entry.get('sha256') and hashlib.sha256(raw).hexdigest() != entry['sha256']:
+        raise ValueError('Source SHA-256 mismatch. Recheck the revision and its transcription')
+    source = _Source(entry, hashlib.sha256(raw).hexdigest(), ext)
+    summary = {"id": entry["id"], "sha256": source.sha256, "bytes": len(raw), "kind": entry.get("kind"), "format": ext}
+    summary.update({key: entry[key] for key in ("path", "locator", "group", "equipment") if entry.get(key) is not None})
+    report["sources"].append(summary)
+    if ext in ('jpg', 'jpeg', 'png') and not entry.get('excerpts'):
+        _issue(report, 'design_sources.sources.' + entry['id'], 'Image needs a located transcription and source sha256')
+    if ext == 'xlsx':
+        return source, spreadsheet(raw, entry)
+    if ext in ('png', 'jpeg', 'jpg'):
+        return source, image_excerpts(raw, entry, report)
+    if native:
+        return source, project_blocks(raw, ext, summary)
+    if ext == "pdf":
+        return source, _pdf_blocks(raw, entry, report)
+    if ext in {"pan", "ond"}:
+        return source, [_native_block(workspace, path, raw, source, summary)]
+    if ext == "csv" and entry.get("kind") == "weather":
+        if path.parent != (workspace.resolve() / "Meteo"):
+            raise ValueError("Weather CSV must be in workspace/Meteo to map to weather.csv_name")
+        header = raw.split(b"\n", 1)[0].decode("utf-8-sig")
+        if not 2 <= len(next(csv.reader([header], strict=True))) <= 128:
+            raise ValueError("Expected a comma-separated weather header")
+        summary["header"] = header.rstrip("\r")[:1000]
+        return source, [_Block(f"Weather CSV: {path.name}")]
+    return source, [_Block(raw.decode("utf-8-sig"))]
+
+
+def _pdf_blocks(raw, entry, report):
+    field = f"design_sources.sources.{entry['id']}"
+    try:
+        from pypdf import PdfReader
+    except ImportError as exc:
+        raise ValueError("PDF extraction needs the optional project [pdf] extra; inline text is also supported") from exc
+    if not raw.startswith(b"%PDF-"):
+        raise ValueError("File has no PDF header")
+    reader = PdfReader(io.BytesIO(raw))
+    if reader.is_encrypted:
+        raise ValueError("Encrypted PDFs are unsupported")
+    pages = len(reader.pages)
+    if not 1 <= pages <= 20:
+        raise ValueError("PDF must have 1–20 pages; supply a smaller document or relevant text")
+    by_page = defaultdict(list)
+    for excerpt in entry.get("excerpts", ()):
+        if excerpt["page"] > pages:
+            raise ValueError(f"Excerpt page {excerpt['page']} is outside this {pages}-page PDF")
+        by_page[excerpt["page"]].append(excerpt)
+    blocks = []
+    size = 0
+    for page, pdf_page in enumerate(reader.pages, 1):
+        text = pdf_page.extract_text() or ""
+        if not any(char.isalnum() for char in text):
+            _warn(report, field, f"PDF page {page} has no extractable text (scan or drawing); review its located transcription.")
+            if not by_page[page]:
+                if entry.get('kind') == 'single_line':
+                    _issue(report, field, f'Unresolved single-line drawing on page {page}')
+                _question(report, field, f"Supply a checked transcription with page {page} and the drawing region if it contains relevant design values.")
+        else:
+            blocks.append(_Block(text, page))
+        blocks.extend(_Block(ex["text"], page, ex["region"]) for ex in by_page[page])
+        size += len(text) + sum(len(ex["text"]) for ex in by_page[page])
+        if size > _MAX_CHARS:
+            raise ValueError("PDF extraction exceeds 300,000 characters")
+    return blocks
+
+
+def _native_block(workspace, path, raw, source, summary):
+    kind = source.format.upper()
+    store = ComponentStore(workspace)
+    if path.parent != store._folder(kind):
+        raise ValueError("Native equipment source must be in its standard workspace component folder")
+    # Reuse native parsing on the hashed bytes. No catalog scan or sidecar read is needed.
+    result = store._inspect(kind, raw)
+    if result.get("structural_errors") or result.get("known_value_errors") or result.get("format") != "text":
+        raise ValueError("Native source requires a structurally readable text component with valid known values")
+    summary["component_origin"] = "unverified_workspace_file"
+    equipment = "module" if kind == "PAN" else "inverter"
+    if source.entry.get("equipment") not in (None, equipment):
+        raise ValueError("Native component extension conflicts with the assigned equipment role")
+    fields = store._extract_specs(kind, store._text(kind, raw)[1])
+    identity = {f"{equipment} model": result.get("model"), f"{equipment} manufacturer": result.get("manufacturer"),
+                f"{equipment}.file_name": path.name}
+    rows = [f"{label}: {value}" for label, value in identity.items() if isinstance(value, str) and value.strip()]
+    mapping = (("PNom", "pnom_w", "Wp"), ("Vmp", "vmp_v", "V"), ("Imp", "imp_a", "A"),
+               ("Voc", "voc_v", "V"), ("ISC", "isc_a", "A")) if kind == "PAN" else (
+        ("PNomConv", "pnom_ac_kw", "kW"), ("maximum ac power", "pmax_ac_kw", "kW"), ("VMppMin", "vmpp_min_v", "V"),
+        ("VMPPMax", "vmpp_max_v", "V"), ("VAbsMax", "vabs_max_v", "V"), ("mppt count", "nb_mppt", ""))
+    rows.extend(f"{label}: {fields[key]} {unit}" for label, key, unit in mapping if isinstance(fields.get(key), (int, float)))
+    return _Block("\n".join(rows), region="ComponentStore inspected fields")
+
+
+def _split_label(label):
+    label = label.strip()
+    match = _UNIT_LABEL.fullmatch(label)
+    if not match:
+        return label, ""
+    stem, suffix = match[1].strip(), match[2].strip()
+    symbol = {"pmax": "module.pnom_wp", "vmp": "module.vmp_v", "imp": "module.imp_a", "voc": "module.voc_v", "isc": "module.isc_a"}
+    return stem, "" if symbol.get(_key(suffix)) == _LABELS.get(_key(stem)) and _key(suffix) in symbol else suffix
+
+
+def _add_unit(value, unit):
+    if not unit or _key(value) in _MISSING:
+        return value
+    match = _VALUE.fullmatch(value.translate(_DASHES))
+    if match and _key(match["unit"]) == _key(unit):
+        return value
+    return f"{value} {unit}" if re.fullmatch(_NUMBER, value.strip().translate(_DASHES)) else f"{value} [{unit}]"
+
+
+def _table_records(rows, source, block):
+    line, header = rows[0]
+    if not 2 <= len(header) <= 128:
+        raise ValueError(f"Invalid table width at line {line}")
+    heads = [_key(_split_label(cell)[0]) for cell in header]
+    if len(set(heads)) != len(heads) or not all(heads):
+        raise ValueError(f"Table has blank or duplicate headers at line {line}")
+    matrix = heads[0] in {"model", "parameter", "field", "型号", "参数"} and "value" not in heads and not any(
+        head in _LABELS or head in {"manufacturer", "equipment", "group", "model"} for head in heads[1:]
+    )
+    for line, cells in rows[1:]:
+        if len(cells) != len(header):
+            raise ValueError(f"Table row width differs from header at line {line}")
+        if all(re.fullmatch(r":?-{2,}:?", cell) for cell in cells):
+            continue
+        if matrix:
+            if not source.get("equipment"):
+                raise ValueError(f"Model-column table at line {line} needs a module or inverter equipment role")
+            label, unit = _split_label(cells[0])
+            for model, value in zip(header[1:], cells[1:]):
+                yield _Record(label, _add_unit(value, unit), block, line, source.get("group"), source.get("equipment"), model, model)
+            continue
+        data = dict(zip(heads, cells))
+        if {"string", "inverter", "mppt"} <= data.keys():
+            link = f"String {data['string']} -> {data['inverter']}/MPPT {data['mppt']}"
+            if not _WIRE.fullmatch(link):
+                raise ValueError(f"Invalid connection at line {line}")
+            yield _Record("string_connection", link, block, line, data.get("group") or source.get("group"), None)
+        equipment = _key(data.get("equipment") or source.get("equipment") or "") or None
+        if equipment not in (None, *_EQUIPMENT):
+            raise ValueError(f"Unknown equipment role in table at line {line}")
+        group = data.get("group") or source.get("group")
+        model = data.get("model") or data.get(f"{equipment}.model") or data.get(f"{equipment} model") or None
+        if {"field", "value"} <= data.keys():
+            yield _Record(data["field"], _add_unit(data["value"], data.get("unit", "")), block, line, group, equipment, model, "value")
+        for column, label, value in zip(header, heads, cells):
+            if label in {"group", "equipment", "field", "value", "unit"} or not value:
+                continue
+            head, unit = _split_label(column)
+            yield _Record(head, _add_unit(value, unit), block, line, group, equipment, model, column)
+
+
+def _records(block, source, ext):
+    if ext == "xlsx" or (ext == "csv" and source.get("kind") != "weather"):
+        reader = csv.reader(io.StringIO(block.text, newline=""), strict=True)
+        rows = [(reader.line_num, [cell.strip() for cell in row]) for row in reader if any(cell.strip() for cell in row)]
+        if not rows:
+            raise ValueError("Design CSV is empty")
+        yield from _table_records(rows, source, block)
+        return
+    lines = block.text.splitlines()
+    table = []
+    for number, line in enumerate(lines, 1):
+        line = line.strip().lstrip("•").strip()
+        if line.startswith("|") or (line.count("|") >= 2 and not re.match(r"^group\s+[^|]+\|", line, re.I)):
+            table.append((number, [cell.strip() for cell in line.strip("|").split("|")]))
+            continue
+        if table:
+            yield from _table_records(table, source, block)
+            table = []
+        group = source.get("group")
+        if scoped := re.fullmatch(r"group\s+([^|]{1,160})\|\s*(.+)", line, re.I):
+            group, line = scoped[1].strip(), scoped[2]
+        if link := _WIRE.fullmatch(line):
+            yield _Record("string_connection", line, block, number, group, source.get("equipment"))
+        elif row := _ROW.fullmatch(line):
+            label, unit = _split_label(row[1])
+            yield _Record(label, _add_unit(row[2].strip(), unit), block, number, group, source.get("equipment"))
+        elif note := _SERIES_NOTE.fullmatch(line.translate(_DASHES)):
+            yield _Record("modules_per_string", note[1], block, number, group, source.get("equipment"))
+    if table:
+        yield from _table_records(table, source, block)
+
+
+def _issue(report, field, message):
+    report["issues"].append({"field": field, "message": message})
+
+
+def _warn(report, field, message):
+    report["warnings"].append({"field": field, "message": message})
+
+
+def _question(report, field, message):
+    report["questions"].append({"field": field, "message": message})

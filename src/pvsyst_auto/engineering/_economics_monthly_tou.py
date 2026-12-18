@@ -1,7 +1,14 @@
 """Interval-based, pure-PV energy and revenue profiles for calendar TOU phases."""
 from __future__ import annotations
 
-from datetime import timedelta
+import csv
+import re
+from bisect import bisect_right
+from datetime import datetime, timedelta
+from itertools import zip_longest
+from math import isfinite
+
+from pvsyst_auto.project.paths import is_reparse_point, workspace_file
 from math import fsum
 from pathlib import Path
 
@@ -141,3 +148,174 @@ def settle_monthly_tou_profile(paths: list[Path], weights: list[float] | None, *
                 monthly_revenue=[fsum(v[1] for v in month.values()) for month in months],
                 monthly_periods=[{k: tuple(v) for k, v in month.items()} for month in months],
                 period_order=order, warnings=warnings)
+
+_UNITS = {"wh": (.001, False), "kwh": (1., False), "mwh": (1000., False),
+          "w": (.001, True), "kw": (1., True), "mw": (1000., True)}
+_LOAD = re.compile(r"(?:e_user|e_load|load|power)(?:[_ ]?(wh|kwh|mwh|w|kw|mw))?$", re.I)
+
+
+def _load_file(workspace, name):
+    if workspace is None:
+        raise ValueError("calendar.load_profile_csv requires workspace")
+    for folder in ("UserData", "Results"):
+        raw = Path(workspace) / folder / name
+        if is_reparse_point(raw.parent) or is_reparse_point(raw):
+            raise ValueError("calendar.load_profile_csv cannot be a symlink")
+        path = workspace_file(Path(workspace), folder, name, ".csv")
+        if path.is_file():
+            return path
+    raise FileNotFoundError(name)
+
+
+def _load_rows(path):
+    with path.open(encoding="utf-8-sig", newline="") as fh:
+        for line in fh:
+            delim = ";" if ";" in line else ","
+            headers = [c.strip().lower() for c in next(csv.reader([line], delimiter=delim))]
+            matches = [(i, _LOAD.fullmatch(c)) for i, c in enumerate(headers) if _LOAD.fullmatch(c)]
+            if matches:
+                break
+        else:
+            raise ValueError("No load column in load profile")
+        if len(matches) != 1:
+            raise ValueError("Ambiguous load profile columns")
+        idx, match = matches[0]
+        time_idx = next((i for i, c in enumerate(headers) if c in ("timestamp", "date", "datetime", "hour")), None)
+        indexed = time_idx is not None and headers[time_idx] == "hour"
+        unit = match.group(1) or ("kwh" if headers[idx].startswith("e_") else "kw")
+        first = True
+        for row in csv.reader(fh, delimiter=delim):
+            if not any(c.strip() for c in row):
+                continue
+            if len(row) <= max(idx, time_idx or 0):
+                raise ValueError("Incomplete load profile row")
+            value = row[idx].strip()
+            cell = value.strip("[]").lower()
+            if first and cell in _UNITS:
+                unit, first = cell, False
+                continue
+            first = False
+            n = float(value.replace(",", ".") if delim == ";" else value)
+            if not isfinite(n) or n < 0:
+                raise ValueError("Load must be finite and non-negative")
+            stamp = row[time_idx].strip() if time_idx is not None else None
+            yield stamp, n, _UNITS[unit], indexed
+
+
+def _check_stamp(raw, stamp):
+    # Fast paths cover the common ISO and PVsyst encodings.
+    try:
+        if "/" in raw or "." in raw:
+            fields, time = raw.split()
+            d, m, y = map(int, re.split(r"[./]", fields))
+            if y < 100:
+                y += 2000
+            h, minute, *sec = map(int, time.split(":"))
+            parsed = datetime(y, m, d, h, minute, sec[0] if sec else 0)
+        else:
+            parsed = datetime.fromisoformat(raw)
+        if parsed.tzinfo or parsed.replace(year=stamp.year) != stamp:
+            raise ValueError()
+    except (ValueError, OverflowError):
+        raise ValueError("Load and PV timestamps are not aligned") from None
+
+
+def external_profile(paths, weights, workspace, name):
+    if not paths:
+        raise ValueError("calendar.load_profile_csv requires full-year PV CSVs")
+    readers = [RegularResultCsv(p, required_any_of=("EToGrid", "E_Grid")) for p in paths]
+    weights = [1.] * len(paths) if weights is None else weights
+    if len(weights) != len(paths):
+        raise ValueError("CSV weights and paths must have identical length")
+    rows, months = [], [0.] * 12
+    indexed_offset = None
+    no_stamp = False
+    for pv, load in zip_longest(iter_aligned_result_rows(readers), _load_rows(_load_file(workspace, name))):
+        if pv is None or load is None:
+            raise ValueError("Load and PV row counts must match")
+        stamp, dt, items = pv
+        raw, n, (factor, power), indexed = load
+        if raw is None or (indexed and raw.isdigit()):
+            no_stamp = True
+            if raw is not None:
+                if indexed_offset is None:
+                    indexed_offset = int(raw)
+                if indexed_offset not in (0, 1) or int(raw) != len(rows) + indexed_offset:
+                    raise ValueError("Load hour indices must be sequential")
+        else:
+            _check_stamp(raw, stamp)
+        if dt > 1:
+            raise ValueError(CSV_REQUIRED)
+        energy = fsum(w * _interval(reader, row, step, 0., 0., 0.)[0]
+                      for w, reader, (_, row, step) in zip(weights, readers, items))
+        kwh = n * factor * (dt if power else 1.)
+        rows.append((stamp, energy, kwh))
+        months[stamp.month - 1] += energy
+    if not rows or (no_stamp and (len(rows) not in (8760, 8784) or dt != 1)):
+        raise ValueError("Load profile requires a full year of aligned steps")
+    start = rows[0][0]
+    try:
+        end = start.replace(year=start.year + 1)
+    except ValueError:
+        end = start.replace(year=start.year + 1, month=3, day=1)
+    if rows[-1][0] + timedelta(hours=dt) != end:
+        raise ValueError(CSV_REQUIRED)
+    return rows, months, fsum(r[2] for r in rows)
+
+
+def load_curves(rows, phase):
+    """Piecewise-linear sum of min(scale*pv, load), grouped by rate and month."""
+    rules = phase["tou_periods"]
+    buy, sell = phase["import_tariff"], phase["feed_in_tariff"]
+    lookup = compile_tou_rate_table(dict(mode="tou", tou_schedule=rules, import_tariff=buy,
+                                         feed_in_tariff=sell)) if rules else None
+    months = [{} for _ in range(12)]
+    for stamp, pv, load in rows:
+        key = lookup[stamp.month * 48 + int(stamp.weekday() >= 5) * 24 + stamp.hour] if lookup else ("default", buy, sell)
+        bucket = months[stamp.month - 1].setdefault(tuple(key), [])
+        if pv > 0:
+            bucket.append((load / pv, pv, load))
+    curves = []
+    for groups in months:
+        month = []
+        for key, samples in groups.items():
+            knots, pvsum, loadsum = [], [0.], [0.]
+            for knot, pv, load in sorted(samples):
+                knots.append(knot)
+                pvsum.append(pvsum[-1] + pv)
+                loadsum.append(loadsum[-1] + load)
+            month.append((*key, knots, pvsum, loadsum))
+        curves.append(month)
+    return curves
+
+
+def load_settle(curves, scale, feed=False, periods=None, multiplier=1.):
+    revenue = consumed = 0.
+    for label, buy, sell, knots, pvsum, loadsum in curves:
+        j = bisect_right(knots, scale)
+        energy = scale * pvsum[-1]
+        used = 0. if feed else loadsum[j] + scale * (pvsum[-1] - pvsum[j])
+        gross = (used * buy + (energy - used) * sell) * multiplier
+        revenue += gross
+        consumed += used
+        if periods is not None:
+            row = periods.setdefault(label, [0., 0.])
+            row[0] += energy
+            row[1] += gross
+    return revenue, consumed
+
+
+def load_yield_root(terms, cost, raw_yield):
+    def revenue(scale):
+        return fsum(load_settle(curves, scale * deg, feed, multiplier=weight)[0]
+                    for curves, deg, feed, weight in terms)
+    if cost <= 0 or raw_yield <= 0 or revenue(100.) < cost:
+        return None
+    lo, hi = 0., 100.
+    for _ in range(50):
+        mid = (lo + hi) / 2
+        if revenue(mid) >= cost:
+            hi = mid
+        else:
+            lo = mid
+    return hi * raw_yield

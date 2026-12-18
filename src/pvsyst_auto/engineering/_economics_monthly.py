@@ -10,8 +10,10 @@ from pvsyst_auto.engineering._economics_helpers import (
     format_multi_root_warning, resolve_irr, resolve_year_opex,
 )
 from pvsyst_auto.engineering._economics_monthly_tou import (
-    CSV_REQUIRED, settle_monthly_tou_profile, validate_phase_tou_periods,
+    CSV_REQUIRED, external_profile, load_curves, load_settle, load_yield_root,
+    settle_monthly_tou_profile, validate_phase_tou_periods,
 )
+from pvsyst_auto.project.paths import safe_filename
 from pvsyst_auto.results import IRRAD_UNIT_KIND, RegularResultCsv
 from pvsyst_auto.validation import finite_number
 
@@ -35,7 +37,10 @@ def prepare_calendar(calendar: dict | None, financial: dict | None, tariff: dict
     if calendar is None:
         return None
     _check_fields(calendar, "commissioning_month end_month discounting allow_annual_uniform_split "
-                  "revenue_deduction_pct phases", "calendar")
+                  "revenue_deduction_pct phases load_profile_csv", "calendar")
+    load_name = calendar.get("load_profile_csv")
+    if load_name is not None:
+        safe_filename(load_name, ".csv")
     fin, tar = financial or {}, tariff or {}
     if not isinstance(fin, dict) or not isinstance(tar, dict):
         raise ValueError("financial and tariff must be objects")
@@ -90,9 +95,11 @@ def prepare_calendar(calendar: dict | None, financial: dict | None, tariff: dict
         if mode not in ("feed_in", "self_consumption_flat", "tou"):
             raise ValueError(f"unsupported {name}.mode")
         ratio = phase.get("self_consumption_ratio")
-        if ratio is not None or mode == "self_consumption_flat":
+        if ratio is not None and load_name is not None:
+            raise ValueError("calendar.phases[].self_consumption_ratio cannot be combined with calendar.load_profile_csv")
+        if ratio is not None or (mode == "self_consumption_flat" and load_name is None):
             ratio = finite_number(ratio, f"{name}.self_consumption_ratio", minimum=0, maximum=1)
-        share = ratio if mode == "self_consumption_flat" else 0.0
+        share = (ratio or 0.) if mode == "self_consumption_flat" else 0.0
         feed = finite_number(phase.get("feed_in_tariff", 0), f"{name}.feed_in_tariff", minimum=0)
         buy = finite_number(phase.get("import_tariff", 0), f"{name}.import_tariff", minimum=0)
         periods = phase.get("tou_periods")
@@ -112,7 +119,8 @@ def prepare_calendar(calendar: dict | None, financial: dict | None, tariff: dict
                          tou_periods=periods, import_tariff=buy, feed_in_tariff=feed, self_consumption_ratio=ratio,
                          escalation=escalation))
         cursor = stop + 1
-    return dict(start=start, end=end, plan=plan, uniform=uniform, deduction=deduction)
+    return dict(start=start, end=end, plan=plan, uniform=uniform, deduction=deduction,
+                **({"load_profile_csv": load_name} if load_name is not None else {}))
 
 
 def scenario_opex(sc: dict, index: int, label: str, fin_cfg: dict, dc_kw: float | None,
@@ -251,12 +259,16 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
                     y1_energy: float, financial: dict, dc_kw: float | None, capex: float,
                     opex_fixed: float, opex_pct: float, replacements: list[dict],
                     factors: dict[int, float] | None, include: bool, warnings: list[str],
-                    *, weights: list[float] | None = None, yield_scale: float = 1.0,
-                    tariff_scale: float = 1.0, opex_scale: float = 1.0,
+                    *, weights: list[float] | None = None, workspace: Path | None = None,
+                    yield_scale: float = 1.0, tariff_scale: float = 1.0, opex_scale: float = 1.0,
                     tou_profiles: dict | None = None) -> dict:
     tou_profiles = {} if tou_profiles is None else tou_profiles
+    name = timeline.get("load_profile_csv")
+    if name and "external" not in tou_profiles:
+        tou_profiles["external"] = external_profile(paths, weights, workspace, name)
+        tou_profiles["curves"] = [load_curves(tou_profiles["external"][0], p) for p in timeline["plan"]]
     for i, phase in enumerate(timeline["plan"]):
-        if phase["mode"] == "tou" and i not in tou_profiles:
+        if not name and phase["mode"] == "tou" and i not in tou_profiles:
             if not paths:
                 raise ValueError(CSV_REQUIRED)
             tou_profiles[i] = settle_monthly_tou_profile(
@@ -267,7 +279,7 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
                     warnings.append(warning)
     # A pure-PV phase changes only the price/split, not the underlying generation.
     # Use the unrounded native energy where available, including for yield/PR roots.
-    profile = (next(iter(tou_profiles.values()))["monthly_energy"] if tou_profiles else
+    profile = (tou_profiles["external"][1] if name else next(iter(tou_profiles.values()))["monthly_energy"] if tou_profiles else
                _profile(timeline, settlement, y1_energy, warnings))
     profile = [e * yield_scale for e in profile]
     start, end = timeline["start"], timeline["end"]
@@ -301,6 +313,8 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
     rows: list[dict] = []
     annual: list[dict] = []
     breakdown: list[dict] = []
+    terms = []
+    year1_self = 0.
     for i, phase in enumerate(timeline["plan"]):
         tou = tou_profiles.get(i)
         periods = {label: [0., 0.] for label in tou["period_order"]} if tou else {}
@@ -311,6 +325,9 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
                         start_month=_month(phase["start"]), end_month=_month(phase["stop"]),
                         months=phase["stop"] - phase["start"] + 1, energy_kwh=0.0, gross_benefit=0.0)
         breakdown.append(subtotal)
+        total_self = 0.
+        if name and phase["mode"] == "tou":
+            periods = {p["name"]: [0., 0.] for p in phase["tou_periods"]}
         for date in range(phase["start"], phase["stop"] + 1):
             m = date - start + 1
             year = (m - 1) // 12 + 1
@@ -322,7 +339,17 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
                 annual.append(dict(year=year, degradation_factor=deg))
             month = date % 12
             price_scale = tariff_scale * (1 + escalation / 100) ** (year - 1)
-            if tou:
+            if name:
+                energy = profile[month] * deg
+                curves = tou_profiles["curves"][i][month]
+                feed = phase["mode"] == "feed_in"
+                price = (1 - timeline["deduction"] / 100) * price_scale
+                gross, used = load_settle(curves, deg * yield_scale, feed, periods, price)
+                terms.append((curves, deg, feed, price * (1 + rate) ** (-m / 12)))
+                total_self += used
+                if year == 1:
+                    year1_self += used
+            elif tou:
                 energy = profile[month] * deg
                 gross_scale = yield_scale * deg * (1 - timeline["deduction"] / 100) * price_scale
                 gross = tou["monthly_revenue"][month] * gross_scale
@@ -362,7 +389,10 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
             year_row.update(balances)
         kwh = subtotal["energy_kwh"]
         subtotal["effective_tariff"] = round(subtotal["gross_benefit"] / kwh, 6) if kwh else None
-        if tou:
+        if name:
+            subtotal.update(self_consumed_kwh=total_self, exported_kwh=kwh-total_self,
+                            realized_self_consumption_pct=100*total_self/kwh if kwh else 0.)
+        if tou or (name and phase["mode"] == "tou"):
             subtotal["tou_period_summary"] = [
                 dict(name=label, energy_kwh=round(e, 2), gross_benefit=round(g, 2),
                      share_pct=round(100 * e / kwh, 2) if kwh else 0.,
@@ -373,13 +403,27 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
     capex_root = _positive_root(gross_pv - fixed_pv, -slope_pv)
     base_yield = math.fsum(profile)
     yield_root = _positive_root(-cost_pv, gross_pv / base_yield) if base_yield > 0 else None
-    reference = _reference(sc, paths) if dc_kw and yield_root else None
+    if name:
+        yield_root = load_yield_root(terms, cost_pv, math.fsum(tou_profiles["external"][1]))
+    reference = None
+    if dc_kw and yield_root:
+        if name:
+            if "reference" not in tou_profiles:
+                tou_profiles["reference"] = _reference(sc, paths)
+            reference = tou_profiles["reference"]
+        else:
+            reference = _reference(sc, paths)
     pr = 100 * yield_root / (dc_kw * reference) if reference and dc_kw and yield_root else None
     irr, roots, multiple = resolve_irr(flows)
     first = annual[0]
     summary = dict(commissioning_month=_month(start), end_month=_month(end),
                    total_months=count, discounting="month_end", phase_breakdown=breakdown,
                    revenue_deduction_pct=timeline["deduction"])
+    if name:
+        e = first["energy_kwh"]
+        summary["load_profile_summary"] = dict(csv_name=name, annual_load_kwh=round(tou_profiles["external"][2], 2),
+            year1_self_consumed_kwh=round(year1_self, 2), year1_exported_kwh=round(e-year1_self, 2),
+            year1_self_consumption_pct=round(100*year1_self/e, 2) if e else 0.)
     metrics = dict(
         currency=financial["currency"], capex_total=capex, base_annual_opex=(opex_fixed + capex * (opex_pct / 100)) * opex_scale,
         year1_energy_kwh=first["energy_kwh"], year1_gross_benefit=first["gross_benefit"],

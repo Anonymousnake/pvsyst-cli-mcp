@@ -652,7 +652,7 @@ def evaluate_economics(*, workspace: Path | None = None, scenarios: list[dict] |
                 return monthly_metrics(timeline, sc, settlement, resolved_paths, raw_energy, fin, dc_kw,
                     capex * (scale if factor == "capex" else 1), opex_fixed, opex_pct_capex,
                     sc_replacements, deg, include_cashflow_schedule and factor is None,
-                    sc_warnings if factor is None else [], weights=weights, tou_profiles=profiles,
+                    sc_warnings if factor is None else [], weights=weights, workspace=workspace, tou_profiles=profiles,
                     yield_scale=scale if factor == "yield" else 1,
                     tariff_scale=scale if factor == "tariff" else 1,
                     opex_scale=scale if factor == "opex" else 1)

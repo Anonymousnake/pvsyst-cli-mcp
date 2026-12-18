@@ -12,10 +12,12 @@ from pvsyst_auto.scene.roof_geometry import ensure_ccw, extract_mesh_roof_surfac
 from pvsyst_auto.validation import finite_number
 
 
-def prepare_planes(cfg, house):
+def prepare_planes(cfg, house, *, workspace=None):
     specs = cfg.get("planes")
     if not isinstance(specs, list) or not 2 <= len(specs) <= 8 or cfg.get("roof") is not None:
         raise ValueError("Provide 2..8 named planes instead of roof")
+    from ._roof_dxf_planes import resolve_dxf_plane_specs
+    specs, coverage = resolve_dxf_plane_specs(workspace, cfg)
     if cfg.get("auto_optimize_azimuth"):
         raise ValueError("Multi-plane layouts require one fixed shared azimuth")
     mode = cfg.get("mode", "roof_flat_tilted")
@@ -77,6 +79,9 @@ def prepare_planes(cfg, house):
         if type(cap) is not int or not 1 <= cap <= 64:
             raise ValueError("Plane max_tables must be 1..64")
         out.append(dict(name=name, roof=roof, poly=poly, mesh=mesh, cap=cap, tilt=tilt, az=az))
+
+    if coverage is not None:
+        out[0]["dxf_cad_coverage"] = coverage
 
     # A mesh's physical normal, not the historical default heading, establishes
     # whether two mesh-backed faces form a gable. Keep legacy planes unchanged.

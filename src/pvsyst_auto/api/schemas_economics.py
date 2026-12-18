@@ -249,10 +249,6 @@ class EconomicsTariffPhase(_StrictModel):
     def _validate_phase(self):
         if self.through is not None:
             _parse_yyyy_mm(self.through, "calendar.phases[].through")
-        if self.mode == "self_consumption_flat" and self.self_consumption_ratio is None:
-            raise ValueError(
-                "calendar.phases[].self_consumption_ratio is required when mode='self_consumption_flat'"
-            )
         if self.mode == "tou" and not self.tou_periods:
             raise ValueError("calendar.phases[].tou_periods is required when mode='tou'")
         if self.mode != "tou" and self.tou_periods is not None:
@@ -268,6 +264,7 @@ class EconomicsCalendarConfig(_StrictModel):
     discounting: Literal["month_end"] = "month_end"
     allow_annual_uniform_split: StrictBool = False
     revenue_deduction_pct: Annotated[StrictNum, Field(ge=0.0, le=50.0)] = 0.0
+    load_profile_csv: StrictStr | None = None
 
     @model_validator(mode="after")
     def _validate_calendar(self):
@@ -278,6 +275,15 @@ class EconomicsCalendarConfig(_StrictModel):
                 raise ValueError("calendar.end_month must be on or after calendar.commissioning_month")
         prev_ym: tuple[int, int] | None = None
         for idx, phase in enumerate(self.phases):
+            if self.load_profile_csv is not None:
+                if phase.self_consumption_ratio is not None:
+                    raise ValueError(
+                        f"calendar.phases[{idx}].self_consumption_ratio cannot be combined with calendar.load_profile_csv"
+                    )
+            elif phase.mode == "self_consumption_flat" and phase.self_consumption_ratio is None:
+                raise ValueError(
+                    "calendar.phases[].self_consumption_ratio is required when mode='self_consumption_flat'"
+                )
             is_last = idx == len(self.phases) - 1
             if phase.through is None:
                 if not is_last:
