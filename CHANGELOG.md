@@ -2,6 +2,12 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.84.0 — DXF obstacle/exclusion multi-plane binding, delivery audit ledgers and fourth-wave hotspot slimming
+
+- **Single-DXF Obstacle & Shared Exclusion Layers (`api/schemas_scene.py`, `scene/_roof_dxf_planes.py`, `workflows/{_roof_multiplane,design_selector_roof}.py`)**: Added optional `auto_layout.dxf_layers` (`obstacles` / `exclusions`) alongside `dxf_name` and `planes[].dxf_layer`, extracting roof-elevated watertight extruded obstacle prisms and shared exclusion polygons across both `pvsyst_run_house_task` and `pvsyst_compare_design_options` while enforcing `MAX_OBSTACLES = 64` and recording extraction metrics in `cad_coverage`.
+- **Complete Redacted Delivery Audit Ledgers (`workflows/_handover_documents.py`)**: Projected redacted `cad_coverage`, `gable_ridge`, `zone_breakdown`, `load_profile_summary`, and `demand_charge_summary` into `engineering/summary.json` and `engineering/physical.json` inside verified delivery archives without leaking host paths or secrets.
+- **Fourth-Wave Core Module Slimming (`project/{_synthesize_meteo,synthesize,_variant_io,variants}.py`, `workflows/{_revision_delivery,revision,_excel_annual_sheets,excel_report}.py`, `modeling/{_resolve_pvc,resolve}.py`)**: Extracted cohesive pure helpers from five 880–885 LOC hotspot modules with zero breaking API changes.
+
 ## v0.83.0 — DXF multi-plane selector, calendar-ranked option comparisons, load self-consumption & demand-charge monthly reports, sharded feasibility studies and third-wave slimming
 
 - **Single-DXF Multi-Plane & Gable Binding in Design Selection (`api/schemas_design.py`, `workflows/{design_selector_roof,design_selector}.py`)**: Allowed `site.planes` + `site.dxf_name` / `dxf_unit_scale` inside `pvsyst_compare_design_options`, binding stepped flat roofs and two-face gable roofs directly from one ASCII DXF file with interior hole extraction and `cad_coverage` reporting.

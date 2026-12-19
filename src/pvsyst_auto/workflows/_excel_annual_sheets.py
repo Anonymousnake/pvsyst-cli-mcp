@@ -1,0 +1,260 @@
+"""Annual Excel worksheet primitives and builders shared by report workflows."""
+from __future__ import annotations
+
+import math
+from typing import Any
+
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+
+
+def _set_text(cell, value: Any) -> Any:
+    """Write external text explicitly as a string."""
+    cell.value = "" if value is None else str(value)
+    cell.data_type = "s"
+    return cell
+
+
+def _set_num(cell, value: Any, *, label: str = "value", number_format: str | None = None) -> Any:
+    """Validate an optional numeric value before writing."""
+    if value is None:
+        cell.value = None
+    elif isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        raise ValueError(f"{label} must be a finite number or null, got {value!r}")
+    else:
+        cell.value = value
+    if number_format:
+        cell.number_format = number_format
+    return cell
+def _tiered_opex_formula(
+    yr: int,
+    row_idx: int,
+    *,
+    tiers: list[dict[str, Any]],
+    bopex_ref: str,
+    o_esc_ref: str,
+    dc_kw_ref: str,
+    capex_ref: str,
+    life_ref: str,
+) -> str:
+    """Build a live Excel OPEX formula for year `yr` matching _resolve_year_opex rules."""
+    esc = f"POWER(1+{o_esc_ref},A{row_idx}-1)"
+    base_expr: str | None = None
+    extra_parts: list[str] = []
+    for tier in tiers:
+        if not (int(tier["start_year"]) <= yr <= int(tier["end_year"])):
+            continue
+        t_esc = esc if tier.get("escalate") else "1"
+        has_base = any(tier.get(k) is not None for k in ("annual_opex", "opex_per_kw_year", "opex_pct_capex"))
+        if has_base:
+            parts: list[str] = []
+            if tier.get("annual_opex") is not None:
+                parts.append(str(float(tier["annual_opex"])))
+            if tier.get("opex_per_kw_year") is not None and float(tier["opex_per_kw_year"]) > 0.0:
+                parts.append(f"{dc_kw_ref}*{float(tier['opex_per_kw_year'])}")
+            if tier.get("opex_pct_capex") is not None and float(tier["opex_pct_capex"]) > 0.0:
+                parts.append(f"{capex_ref}*{float(tier['opex_pct_capex']) / 100.0}")
+            core = "+".join(parts) or "0"
+            base_expr = f"({core})*{t_esc}" if t_esc != "1" else f"({core})"
+        if tier.get("extra_annual_opex") is not None:
+            e_val = float(tier["extra_annual_opex"])
+            extra_parts.append(f"{e_val}*{t_esc}" if t_esc != "1" else str(e_val))
+    full_base = base_expr if base_expr is not None else f"{bopex_ref}*{esc}"
+    combined = "+".join([full_base, *extra_parts])
+    return f"=IF(A{row_idx}<={life_ref},{combined},0)"
+
+_HEADER_FILL = PatternFill("solid", fgColor="1E3A8A")
+_SUBHEADER_FILL = PatternFill("solid", fgColor="F1F5F9")
+_ACCENT_FILL = PatternFill("solid", fgColor="DBEAFE")
+_THIN_SIDE = Side(style="thin", color="CBD5E1")
+_CELL_BORDER = Border(left=_THIN_SIDE, right=_THIN_SIDE, top=_THIN_SIDE, bottom=_THIN_SIDE)
+
+_FONT_HEADER = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+_FONT_SECTION = Font(name="Calibri", size=12, bold=True, color="0F172A")
+_FONT_INPUT = Font(name="Calibri", size=10, bold=False, color="0000FF")
+_FONT_BODY = Font(name="Calibri", size=10, color="0F172A")
+_FONT_BOLD = Font(name="Calibri", size=10, bold=True, color="0F172A")
+
+_LABELS = {
+    "zh": {
+        "title": "PVsyst 光伏工程财务与能量测算底稿",
+        "sheets": ("Assumptions", "Cashflow", "Monthly_Energy", "Scenario_Compare", "Sensitivity"),
+        "param": "核心参数", "value": "数值", "unit": "单位", "note": "说明",
+        "editable_note": "蓝字单元格为可调输入假设，修改后全表活公式自动联动重算",
+        "primary_scenario": "主展示方案", "currency": "币种", "dc_kw": "直流装机容量",
+        "life": "运营期年限", "disc": "项目折现率", "deg1": "首年衰减率", "deg_ann": "次年起年均衰减率",
+        "t_esc": "电价年上涨率", "o_esc": "运维年通胀率", "e1_raw": "首年基准发电量（衰减前）",
+        "eben_raw": "首年电能量收益（衰减前）", "dsav": "首年需量电费节省", "capex": "初始总投资 CAPEX",
+        "upfront": "前置一次性费用", "bopex": "基准年运维费用 OPEX", "salv": "期末残值率",
+        "eq_ratio": "资本金比例", "debt_p": "融资贷款本金", "eq_inv": "资本金初始投入",
+        "tenor": "贷款期限", "grace": "宽限期", "loan_r": "贷款年利率", "eq_disc": "资本金折现率",
+        "vat_flag": "启用增值税", "vat_r": "销项增值税率", "vat_inc": "电价含增值税",
+        "vat_surtax_r": "附加税费率", "vat_opex_r": "运维进项税率", "vat_capex_share": "CAPEX可抵扣占比",
+        "vat_init": "初始进项留抵税额", "cit_flag": "启用所得税", "cit_r": "所得税税率",
+        "cit_exempt": "所得税免税期", "cit_half": "所得税减半期", "dep_years": "税法折旧年限",
+        "dep_res": "税法残值率", "loss_carry": "亏损结转年限", "dep_base": "固定资产折旧基数", "ann_dep": "年折旧额",
+        "net_grid_e": "PVsyst 净上网电量 (net_grid_energy_kwh)", "gross_exp_e": "正向出口电量 (gross_export_kwh)", "night_aux_e": "夜间变压器空载/厂用耗电 (night_auxiliary_import_kwh)",
+        "sens_snapshot_note": "说明：敏感性分析为导出时刻按初始假设计算的静态快照；修改 Assumptions 后请重新生成报告以更新边界。",
+        "kpi_block": "关键财务 KPI 汇总（全活公式）",
+        "kpi_npv": "项目净现值 NPV", "kpi_irr": "项目 IRR (%)", "kpi_lcoe": "度电成本 LCOE",
+        "kpi_life_e": "全生命周期总发电量", "kpi_eq_npv": "资本金 NPV", "kpi_eq_irr": "资本金 IRR (%)",
+        "kpi_dscr": "最低偿债备付率 Min DSCR", "kpi_llcr": "贷款期内偿债覆盖率 LLCR",
+        "cf_cols": [
+            "年份", "衰减保留率", "年发电量 (kWh)", "总收益", "运维 OPEX", "电池/设备更换",
+            "期末残值回收", "税金合计 (VAT+CIT)", "项目净现金流", "折现现金流",
+            "累计名义现金流", "累计折现现金流", "年初贷款余额", "贷款利息", "贷款还本",
+            "还本付息总额", "资本金净现金流", "DSCR",
+            "不含税收入", "销项增值税", "运维进项税", "不含税运维", "期初留抵税额", "期末留抵税额",
+            "应交增值税", "增值税附加", "税法折旧", "项目当期亏损", "项目期末未补亏损", "项目所得税",
+            "资本金当期亏损", "资本金期末未补亏损", "资本金所得税", "税后可供偿债现金流", "贷期内偿债现金流", "有效设备更换",
+        ],
+        "months": ["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月"],
+        "m_cols": ["月份", "发电量 (kWh)", "PR (%)", "自发自用 (kWh)", "余电上网 (kWh)", "电网购电 (kWh)", "基准最大需量 (kW)", "实际最大需量 (kW)", "需量削峰降幅 (kW)"],
+        "m_total": "全年合计 / 均值",
+        "sc_cols": ["排名", "方案名称", "首年发电 (kWh)", "总投资 CAPEX", "LCOE", "NPV", "IRR (%)", "静态回收期 (年)", "相对第1名 NPV 差额"],
+        "bess_sec": "光储容量寻优 & 原生纯光充 vs 扩展谷电套利双口径拆分",
+        "bess_cols": ["方案标签", "策略", "BESS (kWh)", "PCS (kW)", "纯光充基准收益", "纯光充基准 NPV", "扩展谷电电网充电(kWh)", "电网充电增收", "综合合计 NPV"],
+        "sens_cols": ["敏感性因子", "波动幅度", "下调情景 NPV", "基准 NPV", "上调情景 NPV", "下调偏离", "上调偏离", "极差振幅"],
+        "factors": {"tariff": "电价水平", "capex": "初始投资 CAPEX", "yield": "年发电量", "degradation": "衰减率"},
+    },
+    "en": {
+        "title": "PVsyst PV & BESS Live-Formula Financial Model",
+        "sheets": ("Assumptions", "Cashflow", "Monthly_Energy", "Scenario_Compare", "Sensitivity"),
+        "param": "Assumption", "value": "Value", "unit": "Unit", "note": "Notes",
+        "editable_note": "Blue cells are editable model inputs driving all downstream Excel formulas",
+        "primary_scenario": "Primary Scenario", "currency": "Currency", "dc_kw": "Installed DC Power",
+        "life": "Project Life", "disc": "Project Discount Rate", "deg1": "Year-1 Degradation", "deg_ann": "Annual Degradation",
+        "t_esc": "Tariff Escalation", "o_esc": "OPEX Escalation", "e1_raw": "Year-1 Energy (Pre-Degrad.)",
+        "eben_raw": "Year-1 Energy Benefit (Pre-Degrad.)", "dsav": "Year-1 Demand Savings", "capex": "Total CAPEX",
+        "upfront": "Upfront OPEX", "bopex": "Base Annual OPEX", "salv": "Salvage Value Rate",
+        "eq_ratio": "Equity Ratio", "debt_p": "Debt Principal", "eq_inv": "Initial Equity Outflow",
+        "tenor": "Loan Tenor", "grace": "Grace Period", "loan_r": "Loan Interest Rate", "eq_disc": "Equity Discount Rate",
+        "vat_flag": "VAT Enabled (1/0)", "vat_r": "Output VAT Rate", "vat_inc": "Tariff Includes VAT (1/0)",
+        "vat_surtax_r": "VAT Surtax Rate", "vat_opex_r": "OPEX Input VAT Rate", "vat_capex_share": "Deductible CAPEX Share",
+        "vat_init": "Initial Input VAT Credit", "cit_flag": "CIT Enabled (1/0)", "cit_r": "CIT Rate",
+        "cit_exempt": "CIT Exempt Years", "cit_half": "CIT Half-Rate Years", "dep_years": "Tax Depreciation Life",
+        "dep_res": "Tax Residual Rate", "loss_carry": "Loss Carryforward Years", "dep_base": "Depreciable Base", "ann_dep": "Annual Tax Depreciation",
+        "net_grid_e": "PVsyst Net Grid Energy (net_grid_energy_kwh)", "gross_exp_e": "Gross Positive Export (gross_export_kwh)", "night_aux_e": "Night Auxiliary / No-Load Import (night_auxiliary_import_kwh)",
+        "sens_snapshot_note": "Note: Sensitivity rows reflect an export-time snapshot evaluated at initial assumptions; regenerate report to refresh bounds.",
+        "kpi_block": "Financial KPI Summary (Live Formulas)",
+        "kpi_npv": "Project NPV", "kpi_irr": "Project IRR", "kpi_lcoe": "LCOE",
+        "kpi_life_e": "Lifetime Generation", "kpi_eq_npv": "Equity NPV", "kpi_eq_irr": "Equity IRR",
+        "kpi_dscr": "Min DSCR", "kpi_llcr": "LLCR",
+        "cf_cols": [
+            "Year", "Degrad. Factor", "Energy (kWh)", "Gross Benefit", "OPEX", "Replacement",
+            "Salvage Value", "Total Taxes", "Net Project CF", "Discounted CF",
+            "Cum. Nominal CF", "Cum. Discounted CF", "Beg. Debt Bal.", "Debt Interest", "Debt Principal",
+            "Debt Service", "Equity Net CF", "DSCR",
+            "Rev ex-VAT", "Output VAT", "OPEX In VAT", "OPEX ex-VAT", "VAT Credit Beg", "VAT Credit End",
+            "VAT Payable", "VAT Surtax", "Depreciation", "Proj Loss Created", "Proj Loss End", "Proj CIT",
+            "Eq Loss Created", "Eq Loss End", "Eq CIT", "CFADS (Post-Tax)", "LLCR CFADS", "Active Repl.",
+        ],
+        "months": ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
+        "m_cols": ["Month", "PV Yield (kWh)", "PR (%)", "Self-Consumed (kWh)", "Exported (kWh)", "Grid Import (kWh)", "Baseline Peak (kW)", "Actual Peak (kW)", "Peak Shaved (kW)"],
+        "m_total": "Annual Total / Avg",
+        "sc_cols": ["Rank", "Scenario", "Year-1 Yield (kWh)", "Total CAPEX", "LCOE", "NPV", "IRR (%)", "Simple Payback (yr)", "NPV Delta vs #1"],
+        "bess_sec": "PV+BESS Sizing & PVsyst Native PV-Only vs Extended Grid-Charge Breakdown",
+        "bess_cols": ["Candidate", "Strategy", "BESS (kWh)", "PCS (kW)", "PV-Only Benefit", "PV-Only NPV", "Grid Charge (kWh)", "Grid-Charge Delta", "Combined NPV"],
+        "sens_cols": ["Factor", "Variation", "Low NPV", "Base NPV", "High NPV", "Low Delta", "High Delta", "NPV Swing"],
+        "factors": {"tariff": "Tariff Level", "capex": "Initial CAPEX", "yield": "Annual Yield", "degradation": "Degradation Rate"},
+    },
+}
+
+
+def _style_header_row(ws, row_idx: int, col_count: int) -> None:
+    ws.row_dimensions[row_idx].height = 24
+    for c in range(1, col_count + 1):
+        cell = ws.cell(row=row_idx, column=c)
+        cell.fill = _HEADER_FILL
+        cell.font = _FONT_HEADER
+        cell.border = _CELL_BORDER
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+
+def _auto_fit(ws, min_width: int = 12, max_width: int = 38) -> None:
+    for col in ws.columns:
+        max_len = 0
+        letter = get_column_letter(col[0].column)
+        for cell in col:
+            val = "" if cell.value is None else str(cell.value)
+            if val.startswith("="):
+                val = "12,345,678.90"
+            max_len = max(max_len, len(val))
+        ws.column_dimensions[letter].width = max(min_width, min(max_width, max_len + 4))
+
+
+def write_monthly_sheet(ws_month, *, primary, prim_econ, language, report_warnings):
+    """Write the annual workbook's monthly energy worksheet."""
+    t = _LABELS[language]
+    ws_month.append(t["m_cols"])
+    _style_header_row(ws_month, 1, len(t["m_cols"]))
+    stats = primary["stats"]
+    kwh = stats["monthly_kwh"]
+    pr = stats["monthly_pr_pct"]
+    sc_csv = stats.get("monthly_self_consumed_kwh") or [0.0] * 12
+    exp_csv = stats.get("monthly_export_kwh") or kwh
+    imp_csv = stats.get("monthly_grid_import_kwh") or [0.0] * 12
+    bpk_csv = stats.get("monthly_baseline_peak_kw") or [0.0] * 12
+    apk_csv = stats.get("monthly_actual_peak_kw") or [0.0] * 12
+    settle = ((prim_econ or {}).get("settlement") or {}).get("monthly_summary") or []
+    peaks = (((prim_econ or {}).get("settlement") or {}).get("demand_charge_summary") or {}).get("monthly_peaks") or []
+    blank: set[int] = set()
+    for i in range(12):
+        r = i + 2
+        s = settle[i] if i < len(settle) else {}
+        p = peaks[i] if i < len(peaks) else {}
+        _set_text(ws_month.cell(r, 1), t["months"][i])
+        _set_num(ws_month.cell(r, 2), round(float(kwh[i]), 2), label="monthly_kwh", number_format="#,##0.0")
+        _set_num(ws_month.cell(r, 3), round(float(pr[i]), 2) if pr[i] is not None else None, label="monthly_pr", number_format="0.00")
+        sc = None if (stats.get("has_load") and sc_csv[i] is None) else (float(s["self_consumed_kwh"]) if s.get("self_consumed_kwh") is not None else (float(sc_csv[i]) if sc_csv[i] is not None else None))
+        ex = s.get("pv_export_kwh")
+        ex = max(0.0, float(kwh[i]) - sc) if ex is None and s and sc is not None else (exp_csv[i] if ex is None else ex)
+        gi = None if (stats.get("has_load") and imp_csv[i] is None) else (s["grid_import_kwh"] if s.get("grid_import_kwh") is not None else imp_csv[i])
+        bp = p["baseline_peak_kw"] if p.get("baseline_peak_kw") is not None else (s["baseline_peak_kw"] if s.get("baseline_peak_kw") is not None else bpk_csv[i])
+        ap = None if (stats.get("has_load") and apk_csv[i] is None) else (p["actual_peak_kw"] if p.get("actual_peak_kw") is not None else (s["actual_peak_kw"] if s.get("actual_peak_kw") is not None else apk_csv[i]))
+        if sc is None: blank.add(4)
+        if gi is None: blank.add(6)
+        if ap is None: blank.update((8, 9))
+        for c, v, label, fmt in ((4, sc, "self_consumed_kwh", "#,##0.0"), (5, ex, "pv_export_kwh", "#,##0.0"), (6, gi, "grid_import_kwh", "#,##0.0"), (7, bp, "baseline_peak_kw", "#,##0.00"), (8, ap, "actual_peak_kw", "#,##0.00")):
+            _set_num(ws_month.cell(r, c), round(float(v), 2) if v is not None else None, label=label, number_format=fmt)
+        ws_month.cell(r, 9, value=f'=IF(AND(ISNUMBER(G{r}),ISNUMBER(H{r})),G{r}-H{r},"")').number_format = "#,##0.00"
+        for c in range(1, 10): ws_month.cell(r, c).border = _CELL_BORDER
+    tr = 14
+    ws_month.cell(tr, 1, t["m_total"]).font = _FONT_BOLD
+    for c in (2, 4, 5, 6):
+        l = get_column_letter(c); cond = "=12" if c in blank else ">0"
+        ws_month.cell(tr, c, f'=IF(COUNT({l}2:{l}13){cond},SUM({l}2:{l}13),"")').font = _FONT_BOLD
+        ws_month.cell(tr, c).number_format = "#,##0.0"
+    ws_month.cell(tr, 3, '=IFERROR(AVERAGE(C2:C13),"")').font = _FONT_BOLD
+    ws_month.cell(tr, 3).number_format = "0.00"
+    for c in (7, 8, 9):
+        l = get_column_letter(c); cond = "=12" if c in blank else ">0"
+        ws_month.cell(tr, c, f'=IF(COUNT({l}2:{l}13){cond},MAX({l}2:{l}13),"")').font = _FONT_BOLD
+        ws_month.cell(tr, c).number_format = "#,##0.00"
+    for c in range(1, 10):
+        ws_month.cell(tr, c).fill = _SUBHEADER_FILL; ws_month.cell(tr, c).border = _CELL_BORDER
+    warnings = list(dict.fromkeys([*(report_warnings or ()), *(stats.get("warnings") or ())]))
+    if warnings: _set_text(ws_month.cell(16, 1), "Warnings: " + " | ".join(warnings)).font = Font(name="Calibri", size=9, italic=True, color="92400E")
+    ws_month.freeze_panes = "A2"
+
+
+def write_sensitivity_sheet(ws_sens, *, prim_econ, prim_fin, language):
+    """Write the annual workbook's sensitivity worksheet."""
+    t = _LABELS[language]
+    ws_sens.append(t["sens_cols"]); _style_header_row(ws_sens, 1, len(t["sens_cols"]))
+    obj = (prim_econ or {}).get("sensitivity") or {}
+    factors = obj.get("factors") or []
+    var = float(obj.get("variation_pct") or 15.0)
+    base = float((obj.get("base") or {}).get("npv") if isinstance(obj.get("base"), dict) and (obj.get("base") or {}).get("npv") is not None else (prim_fin.get("npv") or 0.0))
+    for i, row in enumerate(factors, start=2):
+        _set_text(ws_sens.cell(i, 1), t["factors"].get(row["factor"], row["factor"])).font = _FONT_BOLD
+        ws_sens.cell(i, 2, f"+/- {var:g}%")
+        ws_sens.cell(i, 3, float(row["low"]["npv"])).number_format = "#,##0.00"
+        ws_sens.cell(i, 4, base).number_format = "#,##0.00"
+        ws_sens.cell(i, 5, float(row["high"]["npv"])).number_format = "#,##0.00"
+        ws_sens.cell(i, 6, f"=C{i}-D{i}").number_format = "#,##0.00"
+        ws_sens.cell(i, 7, f"=E{i}-D{i}").number_format = "#,##0.00"
+        ws_sens.cell(i, 8, f"=ABS(E{i}-C{i})").number_format = "#,##0.00"
+        for c in range(1, 9): ws_sens.cell(i, c).border = _CELL_BORDER
+    if factors: _set_text(ws_sens.cell(len(factors) + 3, 1), t["sens_snapshot_note"]).font = Font(name="Calibri", size=9, italic=True, color="64748B")
+    ws_sens.freeze_panes = "A2"

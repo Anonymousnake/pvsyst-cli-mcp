@@ -181,19 +181,42 @@ def plan_multiplane_roof_auto_layout(
 ) -> dict[str, Any]:
     if existing_house is not None and existing_house.get("kind") != "mesh":
         raise ValueError("Multi-plane layouts can only extend an existing mesh house")
-    planes, pivot = prepare_planes(auto_layout, existing_house, workspace=workspace)
-    coverage = planes[0].get("dxf_cad_coverage")
-    auto_layout = {k: v for k, v in auto_layout.items() if k not in ("dxf_name", "dxf_unit_scale", "dxf_layer")}
+    source_cfg = deepcopy(auto_layout)
+    dxf_obstacles, dxf_exclusions, coverage = [], [], None
+    if source_cfg.get("dxf_layers") is not None:
+        from pvsyst_auto.scene._roof_dxf_planes import resolve_dxf_multiplane_bundle
+
+        resolved_specs, dxf_obstacles, dxf_exclusions, coverage = resolve_dxf_multiplane_bundle(
+            workspace, source_cfg,
+        )
+        source_cfg["planes"] = resolved_specs
+        for plane in source_cfg["planes"]:
+            if dxf_exclusions:
+                plane["exclusion_zones"] = [
+                    *(plane.get("exclusion_zones") or ()), *deepcopy(dxf_exclusions)
+                ]
+        for key in ("dxf_name", "dxf_unit_scale", "dxf_layers", "dxf_layer"):
+            source_cfg.pop(key, None)
+        planes, pivot = prepare_planes(source_cfg, existing_house, workspace=workspace)
+        if coverage is not None:
+            planes[0]["dxf_cad_coverage"] = coverage
+    else:
+        planes, pivot = prepare_planes(source_cfg, existing_house, workspace=workspace)
+        coverage = planes[0].get("dxf_cad_coverage")
+        for key in ("dxf_name", "dxf_unit_scale", "dxf_layers", "dxf_layer"):
+            source_cfg.pop(key, None)
+    auto_layout = source_cfg
+    combined_obstacles = [*dxf_obstacles, *(existing_obstacles or ())]
     budget = auto_layout.get("max_tables", 64)
     if type(budget) is not int or not 1 <= budget <= 64:
         raise ValueError("max_tables must be 1..64")
     if type(modules_per_string) is not int or modules_per_string < 1:
         raise ValueError("modules_per_string must be a positive integer")
-    if len(existing_obstacles or ()) > 64:
+    if len(combined_obstacles) > 64:
         raise ValueError("Combined obstacle count exceeds 64")
     if len(planes) == 2 and all(p.get("gable") for p in planes):
         result = _gable_layout(planes, pivot, auto_layout, workspace, module_geometry, modules_per_string,
-                             existing_house, existing_obstacles, shading_mode, exact_modules_by_orient, budget)
+                             existing_house, combined_obstacles, shading_mode, exact_modules_by_orient, budget)
         if coverage is not None:
             result["summary"]["cad_coverage"] = coverage
         return result
@@ -219,7 +242,7 @@ def plan_multiplane_roof_auto_layout(
             workspace=workspace, auto_layout=cfg, module_geometry=module_geometry,
             modules_per_string=modules_per_string, shading_mode=shading_mode,
             existing_house={"kind": "mesh", "meshes": [p["mesh"]]} if p["mesh"] else None,
-            existing_obstacles=existing_obstacles, _world_pivot=pivot, _block_selector=selector,
+            existing_obstacles=combined_obstacles, _world_pivot=pivot, _block_selector=selector,
         )
 
     batches = []
@@ -284,7 +307,7 @@ def plan_multiplane_roof_auto_layout(
             meshes.append({**m, "vertices": rotated["vertices"]})
     if len({m["name"].casefold() for m in meshes}) != len(meshes):
         raise ValueError("House mesh name collision")
-    obs = parapets + rotate_obstacles_xy(existing_obstacles or [], *pivot, delta)
+    obs = parapets + rotate_obstacles_xy(combined_obstacles, *pivot, delta)
     if len(obs) > 64:
         raise ValueError("Combined parapet and roof obstacles exceed 64")
     house = {"kind": "mesh", "meshes": meshes}

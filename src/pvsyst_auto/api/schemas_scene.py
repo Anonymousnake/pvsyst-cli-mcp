@@ -221,6 +221,7 @@ class RoofAutoLayoutSpec(_StrictModel):
     offset_search_steps: Annotated[StrictInt, Field(ge=1, le=6)] = 3
     gable_ridge_axis: Literal["x", "y"] | None = None
     dxf_name: StrictStr | None = None
+    dxf_layers: dict[StrictStr, StrictStr | list[StrictStr]] | None = None
     dxf_unit_scale: Annotated[StrictNum, Field(gt=0.0, le=10000.0)] | None = None
 
     @model_validator(mode="after")
@@ -230,8 +231,8 @@ class RoofAutoLayoutSpec(_StrictModel):
         if self.gable_ridge_axis is not None:
             if self.planes is None or len(self.planes) != 2 or self.mode != "roof_flush":
                 raise ValueError("gable_ridge_axis requires mode='roof_flush' with exactly 2 planes")
-        if self.dxf_unit_scale is not None and self.dxf_name is None:
-            raise ValueError("auto_layout.dxf_unit_scale requires auto_layout.dxf_name")
+        if (self.dxf_unit_scale is not None or self.dxf_layers is not None) and self.dxf_name is None:
+            raise ValueError("auto_layout.dxf_unit_scale and dxf_layers require auto_layout.dxf_name")
         if self.dxf_name is not None and self.planes is None:
             raise ValueError("auto_layout.dxf_name requires auto_layout.planes (for single roof use roof.dxf_name)")
         if self.planes is not None and any(p.dxf_layer is not None for p in self.planes) and self.dxf_name is None:

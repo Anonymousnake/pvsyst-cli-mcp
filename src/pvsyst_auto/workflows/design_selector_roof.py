@@ -48,21 +48,33 @@ def normalize_multiplane_selector_site(
     # dxf_layer without dxf_name and a dxf_name without a workspace must fail
     # closed instead of silently falling back to dimensions/polygons.
     cad_coverage = None
+    dxf_obstacles, dxf_exclusions = [], []
     has_dxf_layer = any(isinstance(p, dict) and p.get("dxf_layer") is not None for p in planes)
     if site.get("dxf_name") is not None and not has_dxf_layer:
         raise ValueError("site.dxf_name with site.planes requires at least one plane with dxf_layer")
     has_dxf_binding = site.get("dxf_name") is not None or has_dxf_layer
     if has_dxf_binding:
-        from pvsyst_auto.scene._roof_dxf_planes import resolve_dxf_plane_specs
-
-        planes, cad_coverage = resolve_dxf_plane_specs(
-            workspace,
-            {
-                "planes": planes,
-                "dxf_name": site.get("dxf_name"),
-                "dxf_unit_scale": site.get("dxf_unit_scale"),
-            },
+        from pvsyst_auto.scene._roof_dxf_planes import (
+            resolve_dxf_multiplane_bundle, resolve_dxf_plane_specs,
         )
+
+        dxf_cfg = {
+            "planes": planes,
+            "dxf_name": site.get("dxf_name"),
+            "dxf_unit_scale": site.get("dxf_unit_scale"),
+            "dxf_layers": site.get("dxf_layers"),
+        }
+        if site.get("dxf_layers") is not None:
+            planes, dxf_obstacles, dxf_exclusions, cad_coverage = resolve_dxf_multiplane_bundle(
+                workspace, dxf_cfg,
+            )
+        else:
+            planes, cad_coverage = resolve_dxf_plane_specs(workspace, dxf_cfg)
+        if dxf_exclusions:
+            for plane in planes:
+                plane["exclusion_zones"] = [
+                    *(plane.get("exclusion_zones") or ()), *copy.deepcopy(dxf_exclusions)
+                ]
 
     axis = site.get("gable_ridge_axis")
     if axis is not None:
@@ -80,6 +92,11 @@ def normalize_multiplane_selector_site(
         )
 
     shared = validate_exclusion_zones(exclusions) if exclusions else []
+    if dxf_exclusions:
+        shared = [*dxf_exclusions, *shared]
+    combined_obstacles = [*dxf_obstacles, *(obstacles or ())]
+    if len(combined_obstacles) > 64:
+        raise ValueError("Combined DXF and inline obstacles exceed 64")
     names, shapes = set(), []
     for plane in planes:
         if not isinstance(plane, dict) or not isinstance(plane.get("name"), str):
@@ -134,7 +151,7 @@ def normalize_multiplane_selector_site(
         "usable_rects": None,
         "setback_m": float(site.get("setback_m", 2.0)),
         "exclusion_zones": shared or None,
-        "obstacles": copy.deepcopy(obstacles) or None,
+        "obstacles": copy.deepcopy(combined_obstacles) or None,
         "terrain": copy.deepcopy(terrain),
         "base_slope_deg": float(site.get("base_slope_deg", 0.0)),
         "default_tilt_deg": round(min(38.0, max(12.0, abs(float(lat)) * 0.78)), 1) if lat is not None else 22.0,

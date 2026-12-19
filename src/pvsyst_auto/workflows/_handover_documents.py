@@ -43,12 +43,23 @@ _WIRING_FIELDS = ("wiring_fidelity", "wiring_summary", "electrical_bom", "bom", 
                   "string_layout", "string_mapping", "mppt_allocation", "dc_combiner_schedule", "wire_schedule")
 
 
+def _private_key(key):
+    """Return whether a field is source material or a sensitive locator/credential."""
+    folded = key.casefold()
+    if (folded in _PRIVATE_KEYS or _LOCATION.search(key)
+            or folded.endswith(("_path", "_paths", "_text", "_token", "_secret", "_password"))):
+        return True
+    # Also cover compound/camel-case forms such as sourcePath and rawPayload
+    # without maintaining an ever-growing allowlist.
+    parts = {part.casefold() for part in re.findall(r"[A-Z]?[a-z]+|[A-Z]+|[0-9]+", key)}
+    return bool(parts & {"path", "paths", "token", "secret", "raw", "password"})
+
+
 def safe_evidence(value):
     """Preserve deliverable data while dropping source material and host path references."""
     if isinstance(value, dict):
         return {key: safe_evidence(item) for key, item in value.items()
-                if isinstance(key, str) and not _LOCATION.search(key) and key.casefold() not in _PRIVATE_KEYS
-                and not key.casefold().endswith(("_path", "_paths", "_text", "_token", "_secret", "_password"))}
+                if isinstance(key, str) and not _private_key(key)}
     if isinstance(value, (list, tuple)):
         return [safe_evidence(item) for item in value]
     if isinstance(value, str) and _LOCATION.search(value):
@@ -62,6 +73,25 @@ def safe_evidence(value):
 
 def selected(data, keys):
     return safe_evidence({key: data[key] for key in keys if key in data})
+
+
+def _first_present(*values):
+    """Return the first explicitly supplied non-None projection value."""
+    for value in values:
+        if value is not None:
+            return value
+    return None
+
+
+def _layout_projection(result, key):
+    layout = mapping(result.get("auto_layout_summary"))
+    return _first_present(result.get(key), layout.get(key))
+
+
+def _calendar_projection(result, key):
+    calendar = mapping(result.get("calendar_summary"))
+    financial_calendar = mapping(get(result, "financials", "calendar_summary"))
+    return _first_present(result.get(key), calendar.get(key), financial_calendar.get(key))
 
 
 def encode(value):
@@ -120,6 +150,16 @@ def engineering_documents(inventory, identity, result, spec, blocks, sidecars, *
     summary = {"run_status": result.get("status"), "native_consumption_verified": result.get("native_consumption_verified") is True,
                "metrics": metrics, "design_evidence": design, **selected(result, ("design_summary", "utility_summary", "scene_summary",
                    "coordinate_frame", "geometry_audit", "diagnostics", "loss_baseline_disclosure", "electrical_shading_output", "native_roof_hourly_outputs"))}
+    # These are optional audit-ledger projections.  Keep precedence deterministic
+    # and avoid manufacturing null fields for legacy runs.
+    for key in ("cad_coverage", "gable_ridge", "zone_breakdown"):
+        value = _layout_projection(result, key)
+        if value is not None:
+            summary[key] = value
+    for key in ("load_profile_summary", "demand_charge_summary"):
+        value = _calendar_projection(result, key)
+        if value is not None:
+            summary[key] = value
     supplied = mapping(result.get("meter_validation"))
     comparison = result.get("meter_comparison", supplied.get("comparison"))
     settlement = result.get("meter_settlement", supplied.get("settlement"))
@@ -151,6 +191,12 @@ def engineering_documents(inventory, identity, result, spec, blocks, sidecars, *
     write("assumptions_and_gaps", "engineering/assumptions.json", assumptions)
 
     physical = selected(result, ("physical_effects", "scene_summary", "projection_reports", "coordinate_frame", "geometry_audit"))
+    # Keep the same layout audit ledgers in the physical projection as in the
+    # engineering summary, but do not duplicate calendar/financial summaries.
+    for key in ("cad_coverage", "gable_ridge"):
+        value = _layout_projection(result, key)
+        if value is not None:
+            physical[key] = safe_evidence(value)
     if physical:
         write("physical_inventory", "engineering/physical.json", physical)
     else:
