@@ -177,7 +177,9 @@ def _write_load_summary(ws, records, model):
         "Post-PV demand cost", "Peak reduction (kW)", "Capacity savings",
         "Year-1 baseline demand charge", "Year-1 actual demand charge",
         "Lifetime demand savings", "Max monthly peak reduction (kW)",
-        "Average monthly peak reduction (kW)",
+        "Average monthly peak reduction (kW)", "Billing mode", "Recommended billing",
+        "Capacity rate", "Contract capacity (kVA)", "Annual capacity savings",
+        "Baseline capacity charge", "Post-PV capacity charge", "Annual demand-charge savings",
     ]
     _table(ws, "Load self-consumption and demand-charge savings / 负荷自发自用与需量节省", model, fields)
     for scenario, phase, summary in records:
@@ -186,7 +188,9 @@ def _write_load_summary(ws, records, model):
                 "baseline_peak_kw", "post_pv_peak_kw", "residual_peak_kw",
                 "demand_rate_per_kw_month", "rate_per_kw_month",
                 "year1_demand_savings", "annual_demand_savings",
-                "demand_savings_pct",
+                "demand_savings_pct", "billing_mode", "recommended_mode",
+                "capacity_rate_per_kva_month", "contract_capacity_kva",
+                "capacity_savings", "annual_capacity_savings",
             )
         ) else {}
         strings = (scenario, phase, summary.get("csv_name"))
@@ -220,7 +224,37 @@ def _write_load_summary(ws, records, model):
             demand.get("avg_monthly_peak_reduction_kw"),
         )
         _record(ws, strings, numbers)
+        row = ws.max_row
+        _set_text(ws.cell(row, 22), demand.get("billing_mode"))
+        _set_text(ws.cell(row, 23), demand.get("recommended_mode"))
+        for col, key in enumerate(("capacity_rate_per_kva_month", "contract_capacity_kva",
+                                   "annual_capacity_savings", "baseline_capacity_charge",
+                                   "post_pv_capacity_charge", "annual_demand_charge_savings"), 24):
+            _set_num(ws.cell(row, col), demand.get(key), label=key)
 
+def _write_debt_tax(ws, model):
+    fields = ["Scenario", "Gate", "Financing metric", "Value", "Tax metric", "Value"]
+    _table(ws, "Debt and tax summaries / 融资与税务摘要", model, fields)
+    for sc in model.scenarios:
+        fitems = [(k, v) for k, v in (sc.financing_summary or {}).items()
+                  if not isinstance(v, (dict, list, tuple)) and v is not None]
+        titems = [(k, v) for k, v in (sc.tax_summary or {}).items()
+                  if not isinstance(v, (dict, list, tuple)) and v is not None]
+        count = max(len(fitems), len(titems), 1)
+        for i in range(count):
+            row = ws.max_row + 1
+            _set_text(ws.cell(row, 1), sc.label)
+            _set_text(ws.cell(row, 2), "BLOCKED" if blocked(sc) else sc.gate_status)
+            if blocked(sc):
+                for col in range(3, 7):
+                    _set_text(ws.cell(row, col), "BLOCKED (Diagnostic Only)")
+                continue
+            fk, fv = fitems[i] if i < len(fitems) else ("", None)
+            tk, tv = titems[i] if i < len(titems) else ("", None)
+            _set_text(ws.cell(row, 3), fk)
+            _set_num(ws.cell(row, 4), fv, label=f"financing.{fk}") if isinstance(fv, (int, float)) and not isinstance(fv, bool) else _set_text(ws.cell(row, 4), fv)
+            _set_text(ws.cell(row, 5), tk)
+            _set_num(ws.cell(row, 6), tv, label=f"tax.{tk}") if isinstance(tv, (int, float)) and not isinstance(tv, bool) else _set_text(ws.cell(row, 6), tv)
 
 def monthly_workbook(output_path, language, model: ReportFinancialModel, display_ranking, warnings):
     wb = Workbook()
@@ -244,6 +278,8 @@ def monthly_workbook(output_path, language, model: ReportFinancialModel, display
     if load_records:
         load_sheet = wb.create_sheet("Load_Self_Consumption")
         _write_load_summary(load_sheet, load_records, model)
+    if any(sc.financing_summary or sc.tax_summary for sc in model.scenarios):
+        _write_debt_tax(wb.create_sheet("Debt_And_Tax"), model)
     thresholds = wb.create_sheet("Break_Even")
     build_comparison(wb.create_sheet("Scenario_Compare"), language, model, display_ranking)
     _table(monthly, "Monthly schedule / 月度现金流", model, [

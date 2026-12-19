@@ -26,6 +26,8 @@ def _set_num(cell, value: Any, *, label: str = "value", number_format: str | Non
     if number_format:
         cell.number_format = number_format
     return cell
+
+
 def _tiered_opex_formula(
     yr: int,
     row_idx: int,

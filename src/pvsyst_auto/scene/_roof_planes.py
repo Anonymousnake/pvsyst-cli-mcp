@@ -100,14 +100,36 @@ def prepare_planes(cfg, house, *, workspace=None):
     def intercept(r):
         return r["roof"]["eave_height_m"] - min(y for _, y in r["poly"])*math.tan(math.radians(r["roof"]["roof_tilt_deg"]))
 
-    for i, p in enumerate(out):
-        for q in out[:i]:
-            if abs(p["tilt"]-q["tilt"]) > 0.5 or abs((p["az"]-q["az"]+180)%360-180) > 0.5:
-                raise ValueError("All planes require one shared roof tilt and azimuth (within 0.5 degrees)")
-        # One roof reference heading, also when caller headings differ within tolerance.
-        p["roof"]["roof_azimuth_deg"] = out[0]["az"]
-        if not p["mesh"]:
-            p["roof"]["roof_tilt_deg"] = out[0]["tilt"]
+    # Flat roof modes have historically shared one orientation.  roof_flush
+    # additionally accepts independent physical sheets; the arbitrary-orientation
+    # workflow annotates and packs those sheets after this normalization.
+    if mode != "roof_flush":
+        for i, p in enumerate(out):
+            for q in out[:i]:
+                if abs(p["tilt"]-q["tilt"]) > 0.5 or abs((p["az"]-q["az"]+180)%360-180) > 0.5:
+                    raise ValueError("All planes require one shared roof tilt and azimuth (within 0.5 degrees)")
+            p["roof"]["roof_azimuth_deg"] = out[0]["az"]
+            if not p["mesh"]:
+                p["roof"]["roof_tilt_deg"] = out[0]["tilt"]
+    else:
+        # Keep same-orientation roof_flush byte-for-byte compatible: normalize
+        # only values that are already within the legacy clustering tolerance.
+        from ._roof_multi_orient import cluster_orientations
+        clusters = cluster_orientations(out)
+        if len(clusters) == 1:
+            p0 = out[0]
+            for p in out:
+                p["roof"]["roof_azimuth_deg"] = p0["az"]
+                if not p["mesh"]:
+                    p["roof"]["roof_tilt_deg"] = p0["tilt"]
+    # Independent roof-flush orientations use the dedicated z-aware overlap
+    # gate. This handles equal eave heights with different headings, which the
+    # historical shared-intercept check correctly rejected.
+    if mode == "roof_flush" and len(clusters) > 1:
+        from ._roof_multi_orient import prepare_multi_orientation_planes
+        prepared, _ = prepare_multi_orientation_planes(out)
+        points = [pt for p in prepared for pt in p["poly"]]
+        return prepared, tuple(sum(pt[k] for pt in points) / len(points) for k in (0, 1))
     for p in out:
         cuts = p["roof"].setdefault("exclusion_zones", [])
         for q in out:

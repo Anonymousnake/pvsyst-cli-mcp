@@ -2,6 +2,12 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.85.0 — Arbitrary multi-orientation complex roofs, bankable monthly calendar economics and fifth-wave slimming
+
+- **Arbitrary Multi-Orientation Roofs (`scene/{_roof_multi_orient,_roof_planes}.py`, `workflows/{_roof_multiplane,house_auto,design_selector_roof}.py`)**: Generalized `auto_layout.planes` and `site.planes` (`mode="roof_flush"`) to 2–8 arbitrary-orientation flat/sloped roof planes (3/4-face hip roofs, L-shaped dual-gable roofs, mixed flat+sloped roofs, and multi-building single-DXF sites), clustering planes within 0.5° into 1–8 native orientations with watertight slabs, strict `rotation_deg == -azimuth_deg` sign parity, and generalized 1–8 subarray multi-MPPT inverter allocation.
+- **Bankable Monthly Phased Calendar Economics (`engineering/{_economics_monthly_bankable,_economics_monthly,_economics_monthly_risk}.py`, `contracts/reporting.py`, `workflows/{_report_finance,_excel_monthly,_handover_documents}.py`)**: Enabled `financial.vat`, `financial.cit`, and `financial.financing` (Equity NPV/IRR, Min DSCR, LLCR, VAT input-credit carryforward, CIT holidays/depreciation/loss carryforward) plus `calendar.demand_charge.billing_mode` (`"demand"`, `"capacity"`, `"compare"`) inside monthly phased `calendar` mode with exact non-linear bisection break-even roots, bilingual HTML financing/tax cards, static Excel `Debt_And_Tax` sheets with red-gate masking, and redacted delivery audit ledgers.
+- **Fifth-Wave Core Module Slimming (`components/{_store_inspect,store}.py`, `workflows/{_simulation_helpers,simulation,_report_sections,report}.py`)**: Extracted cohesive pure helper submodules from `store.py`, `simulation.py`, and `report.py` with zero breaking API changes.
+
 ## v0.84.0 — DXF obstacle/exclusion multi-plane binding, delivery audit ledgers and fourth-wave hotspot slimming
 
 - **Single-DXF Obstacle & Shared Exclusion Layers (`api/schemas_scene.py`, `scene/_roof_dxf_planes.py`, `workflows/{_roof_multiplane,design_selector_roof}.py`)**: Added optional `auto_layout.dxf_layers` (`obstacles` / `exclusions`) alongside `dxf_name` and `planes[].dxf_layer`, extracting roof-elevated watertight extruded obstacle prisms and shared exclusion polygons across both `pvsyst_run_house_task` and `pvsyst_compare_design_options` while enforcing `MAX_OBSTACLES = 64` and recording extraction metrics in `cad_coverage`.

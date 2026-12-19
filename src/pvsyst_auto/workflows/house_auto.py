@@ -1,10 +1,8 @@
 """Workflow adapter hydrating run_house_task requests that supply auto_layout."""
 from __future__ import annotations
-
 import copy
 import math
 from typing import Any
-
 from pvsyst_auto.components.store import electrical_inventory
 from pvsyst_auto.engineering.sizing import inspect_pan_ond_envelope, suggest_sizing
 from pvsyst_auto.scene.author import caller_geometry, module_profile
@@ -12,8 +10,6 @@ from pvsyst_auto.scene.roof_layout import plan_roof_auto_layout
 from pvsyst_auto.pvobject import objects, pan_validation_fields
 from pvsyst_auto.project.synthesize import DEFAULT_OND_NAME, DEFAULT_PAN_NAME
 from pvsyst_auto.project.variants import VariantStore
-
-
 def read_ond_electrical_limits(components, ond_name: str) -> dict[str, Any] | None:
     """Read PNomConv, NbMPPT, and max parallel strings/MPPT via electrical_inventory."""
     for library in ("workspace", "builtin"):
@@ -77,8 +73,6 @@ def read_ond_electrical_limits(components, ond_name: str) -> dict[str, Any] | No
             "external_combiner_capable": external_combiner_capable,
         }
     return None
-
-
 def _pick_mppt_allocation(
     n_str: int,
     *,
@@ -108,8 +102,6 @@ def _pick_mppt_allocation(
             "pnom_ac_in_mppt": round(ond_ac_kw, 4),
         }
     return None
-
-
 def verify_roof_circuit(
     subarrays: list[dict[str, Any]],
     *,
@@ -160,8 +152,6 @@ def verify_roof_circuit(
     if grid_ac_limit is not None and phys_ac_kw > grid_ac_limit + 1e-6:
         raise ValueError(f"EXCEEDS_GRID_AC_LIMIT: Physical circuit AC ({phys_ac_kw} kW) exceeds grid limit ({grid_ac_limit} kW)")
     return phys_inv, phys_ac_kw
-
-
 def _physical_inverter_count(subarrays: list[dict[str, Any]]) -> int:
     """Count physical inverters across subarrays, counting each shared power-sharing group once."""
     seen_groups: set[int] = set()
@@ -176,16 +166,12 @@ def _physical_inverter_count(subarrays: list[dict[str, Any]]) -> int:
         else:
             total += n_inv
     return total
-
-
 def _divisors(n):
     for d in range(1, math.isqrt(n)+1):
         if n % d == 0:
             yield d
             if d != n//d:
                 yield n//d
-
-
 def _allocate_unequal(subs, pan, ond, wp, ac, mppt, parallel, sizing, lo, hi, extras):
     """Compare feasible physical circuits, not per-subarray inverter totals."""
     counts = [int(s["n_string_ch"]) for s in subs]
@@ -194,7 +180,6 @@ def _allocate_unequal(subs, pan, ond, wp, ac, mppt, parallel, sizing, lo, hi, ex
     dc = sum(n*int(s["n_mod_serie"])*wp/1000 for n, s in zip(counts, subs))
     wanted = int(sizing["inverter_count"]) if sizing is not None else None
     best = None
-
     def consider(physical, gid, allocations):
         nonlocal best
         ratio = dc/(physical*ac)
@@ -204,7 +189,6 @@ def _allocate_unequal(subs, pan, ond, wp, ac, mppt, parallel, sizing, lo, hi, ex
         if best is None or key < best[0]:
             best = key, [{**s, "pan_name": pan, "ond_name": ond, "power_sharing_inverter_id": gid,
                           **a, **extras} for s, a in zip(subs, allocations)]
-
     if mppt >= 2:
         for n in sorted(_divisors(math.gcd(*counts))):
             options = [sorted((m for m in _divisors(k//n) if m < mppt and k//(n*m) <= parallel), reverse=True)
@@ -223,22 +207,131 @@ def _allocate_unequal(subs, pan, ond, wp, ac, mppt, parallel, sizing, lo, hi, ex
     if best is None:
         raise ValueError(f"Cannot allocate unequal roof strings {counts} within DC/AC band [{lo}, {hi}] on {ond}")
     return best[1]
-
-
-def _bounded_trim_candidates(counts):
-    """Least strings lost first; never remove more than 15% from either slope."""
-    if len(counts) not in (1, 2):
+def _group_allocations(counts, indices, *, nb_mppt, max_parallel, ond_ac_kw, group_id):
+    from itertools import product
+    if len(indices) < 2:
         return
-    limits = [15*k//100 for k in counts]
-    if len(set(counts)) == 1:
-        for drop in range(1, limits[0]+1):
-            yield [k-drop for k in counts]
-    else:
-        for total in range(1, sum(limits)+1):
-            for i in range(max(0, total-limits[1]), min(limits[0], total)+1):
-                yield [counts[0]-i, counts[1]-(total-i)]
-
-
+    common = math.gcd(*(counts[i] for i in indices))
+    for n_inv in sorted(_divisors(common)):
+        opts = [[m for m in range(1, nb_mppt + 1)
+                 if counts[i] % (n_inv*m) == 0 and counts[i]//(n_inv*m) <= max_parallel]
+                for i in indices]
+        if any(not x for x in opts):
+            continue
+        for picked in product(*opts):
+            if sum(picked) > nb_mppt:
+                continue
+            yield [
+                {"index": i, "power_sharing_inverter_id": group_id, "n_inverter": n_inv,
+                 "n_inv_mppt": n_inv*m, "independent_mppt": True,
+                 "pnom_ac_in_mppt": round(ond_ac_kw/max(1, nb_mppt), 4)}
+                for i, m in zip(indices, picked)
+            ]
+def _multi_orientation_allocations(subs, *, pan_name, ond_name, mod_wp, ond_ac_kw,
+                                   nb_mppt, max_parallel, sizing_rec,
+                                   min_dc_ac_ratio, max_dc_ac_ratio, extras):
+    counts = [int(s["n_string_ch"]) for s in subs]
+    if any(k < 1 for k in counts):
+        raise ValueError("Every roof orientation requires at least one string")
+    dc = sum(int(s["n_mod_serie"])*k*mod_wp/1000 for s, k in zip(subs, counts))
+    wanted = int(sizing_rec["inverter_count"]) if sizing_rec else None
+    best = None
+    def evaluate(rows):
+        physical = _physical_inverter_count(rows)
+        ratio = dc/(physical*ond_ac_kw) if physical else 0
+        if not min_dc_ac_ratio <= ratio <= max_dc_ac_ratio or wanted is not None and physical != wanted:
+            return
+        try:
+            verify_roof_circuit(rows, expected_inv_count=wanted,
+                expected_ac_kw=float(sizing_rec["installed_ac_kw"]) if sizing_rec else None,
+                ond_ac_kw=ond_ac_kw, nb_mppt=nb_mppt, max_parallel=max_parallel)
+        except ValueError:
+            return
+        key = (abs(ratio-1.15), physical,
+               sum(int(r.get("power_sharing_inverter_id", -1)) < 0 for r in rows),
+               -sum(int(r["n_inv_mppt"]) for r in rows))
+        nonlocal best
+        if best is None or key < best[0]:
+            best = key, rows
+    def decorate(raw):
+        by_idx = {a.pop("index"): a for a in raw}
+        return [{**s, "pan_name": pan_name, "ond_name": ond_name, **by_idx[i], **extras}
+                for i, s in enumerate(subs)]
+    def parts(left, gid=0, chosen=()):
+        if not left:
+            yield chosen
+            return
+        first, rest = left[0], left[1:]
+        for n in _divisors(counts[first]):
+            alloc = _pick_mppt_allocation(counts[first], n_inv=n, nb_mppt=nb_mppt,
+                                          max_parallel=max_parallel, ond_ac_kw=ond_ac_kw)
+            if alloc:
+                yield from parts(rest, gid, (*chosen,
+                    (first, [dict(index=first, power_sharing_inverter_id=-1, **alloc)])))
+        if rest:
+            from itertools import combinations
+            for size in range(1, len(rest)+1):
+                for extra in combinations(rest, size):
+                    group = (first, *extra)
+                    for alloc in _group_allocations(
+                        counts, group, nb_mppt=nb_mppt, max_parallel=max_parallel,
+                        ond_ac_kw=ond_ac_kw, group_id=gid):
+                        yield from parts([i for i in left if i not in group], gid+1,
+                                         (*chosen, (group, alloc)))
+    # Evaluate the pure all-shared circuit first so a valid 3..8 face
+    # solution is never hidden behind the bounded hybrid enumeration.
+    all_indices = tuple(range(len(subs)))
+    for alloc in _group_allocations(
+        counts, all_indices, nb_mppt=nb_mppt, max_parallel=max_parallel,
+        ond_ac_kw=ond_ac_kw, group_id=0,
+    ):
+        evaluate(decorate([*alloc]))
+    for num, groups in enumerate(parts(list(range(len(subs))))):
+        if num >= 20000:
+            break
+        raw = []
+        for group, allocs in groups:
+            idxs = (group,) if isinstance(group, int) else tuple(group)
+            raw.extend({**a, "index": i} for i, a in zip(idxs, allocs))
+        evaluate(decorate(raw))
+    if best is None:
+        raise ValueError(
+            f"Cannot allocate {len(subs)} roof orientations {counts} within DC/AC band "
+            f"[{min_dc_ac_ratio:.2f}, {max_dc_ac_ratio:.2f}] on {ond_name}"
+        )
+    return best[1]
+def _bounded_trim_candidates(counts):
+    counts = [int(k) for k in counts]
+    if not 0 < len(counts) <= 8:
+        return
+    if len(counts) <= 2:
+        limits = [15*k//100 for k in counts]
+        if len(set(counts)) == 1:
+            for drop in range(1, limits[0]+1):
+                yield [k-drop for k in counts]
+        else:
+            for total in range(1, sum(limits)+1):
+                for i in range(max(0, total-limits[1]), min(limits[0], total)+1):
+                    yield [counts[0]-i, counts[1]-(total-i)]
+        return
+    limits = [min(k-1, 15*k//100) for k in counts]
+    made = 0
+    def distribute(pos, left, drops):
+        nonlocal made
+        if pos == len(counts):
+            if left == 0:
+                made += 1
+                yield [k-d for k, d in zip(counts, drops)]
+            return
+        for d in range(min(limits[pos], left)+1):
+            if made >= 200:
+                return
+            yield from distribute(pos+1, left-d, (*drops, d))
+    for total in range(1, sum(limits)+1):
+        for candidate in distribute(0, total, ()):
+            yield candidate
+            if made >= 200:
+                return
 def allocate_roof_subarrays(
     plan_subs: list[dict[str, Any]],
     *,
@@ -306,7 +399,6 @@ def allocate_roof_subarrays(
         n_str_1 = int(plan_subs[1]["n_string_ch"])
         total_dc_kw = sum(int(s["n_mod_serie"]) * int(s["n_string_ch"]) * mod_wp / 1000.0 for s in plan_subs)
         desired = max(1, round(total_dc_kw / (ond_ac_kw * 1.15)))
-
         def _try_dome_count(n_inv_total: int) -> list[dict[str, Any]] | None:
             if n_inv_total % 2 == 0:
                 n_per_side = n_inv_total // 2
@@ -329,7 +421,6 @@ def allocate_roof_subarrays(
                         "n_string_ch": int(s["n_string_ch"]), "power_sharing_inverter_id": 0, **alloc, **extras,
                     } for s in plan_subs]
             return None
-
         if sizing_rec is not None:
             built = _try_dome_count(int(sizing_rec["inverter_count"]))
             if built is None:
@@ -358,9 +449,22 @@ def allocate_roof_subarrays(
                     f"required DC/AC band [{min_dc_ac_ratio:.2f}, {max_dc_ac_ratio:.2f}])"
                 )
             built = min(dome_cands, key=lambda x: x[:2])[2]
+    elif 3 <= len(plan_subs) <= 8:
+        built = _multi_orientation_allocations(
+            plan_subs,
+            pan_name=pan_name,
+            ond_name=ond_name,
+            mod_wp=mod_wp,
+            ond_ac_kw=ond_ac_kw,
+            nb_mppt=nb_mppt,
+            max_parallel=max_parallel,
+            sizing_rec=sizing_rec,
+            min_dc_ac_ratio=min_dc_ac_ratio,
+            max_dc_ac_ratio=max_dc_ac_ratio,
+            extras=extras,
+        )
     else:
-        raise ValueError(f"Unsupported roof subarray count ({len(plan_subs)}); expected 1 or 2")
-
+        raise ValueError(f"Unsupported roof subarray count ({len(plan_subs)}); expected 1..8")
     verify_roof_circuit(
         built,
         expected_inv_count=(int(sizing_rec["inverter_count"]) if sizing_rec is not None else None),
@@ -368,8 +472,6 @@ def allocate_roof_subarrays(
         ond_ac_kw=ond_ac_kw, nb_mppt=nb_mppt, max_parallel=max_parallel,
     )
     return built
-
-
 def electrical_max_parallel_per_mppt(
     sizing: dict[str, Any] | None,
     fallback: int,
@@ -386,8 +488,6 @@ def electrical_max_parallel_per_mppt(
         elec_cap = max(1, int(min(100, mppt_op / mod_op, mppt_sc / mod_sc)))
         return elec_cap if external_combiner_capable else min(fallback, elec_cap)
     return fallback
-
-
 def _is_readable_pan(components, pan_name: str) -> bool:
     for library in ("workspace", "builtin"):
         if library == "builtin" and components.builtin is None:
@@ -398,8 +498,6 @@ def _is_readable_pan(components, pan_name: str) -> bool:
             inspected = components._inspect("PAN", raw_pan)
             return inspected["format"] == "text" and not inspected["structural_errors"] and not inspected["known_value_errors"]
     return False
-
-
 def _validate_pan_ond_envelope(
     store: VariantStore,
     components,
@@ -457,8 +555,6 @@ def _validate_pan_ond_envelope(
         external_combiner_capable=bool(inv_limits.get("external_combiner_capable")),
     )
     return inv_limits, resolved_s, eff_parallel
-
-
 def _resolve_auto_layout_inputs(store: VariantStore, components, request: dict[str, Any]) -> tuple[dict[str, Any], int, dict[int, int] | None, int | None]:
     """Resolve physical module dimensions, modules_per_string, and optional fixed source totals."""
     auto_cfg = request["auto_layout"]
@@ -478,7 +574,6 @@ def _resolve_auto_layout_inputs(store: VariantStore, components, request: dict[s
     inferred_series: int | None = auto_cfg.get("modules_per_string")
     pan_name = request.get("pan_name") or DEFAULT_PAN_NAME
     ond_name = request.get("ond_name") or DEFAULT_OND_NAME
-
     if source_proj is not None and source_var is not None:
         raw_vc = store._read(store._path(source_proj, source_var))
         blocks = objects(raw_vc.decode("utf-8-sig"))
@@ -499,7 +594,6 @@ def _resolve_auto_layout_inputs(store: VariantStore, components, request: dict[s
             if len(series_set) != 1:
                 raise ValueError("Source subarrays use mixed NModSerie; specify auto_layout.modules_per_string")
             inferred_series = next(iter(series_set))
-
     pan_readable = False
     mod_geom = None
     for library in ("workspace", "builtin"):
@@ -513,7 +607,6 @@ def _resolve_auto_layout_inputs(store: VariantStore, components, request: dict[s
                 pan_readable = True
                 mod_geom = module_profile(pan_validation_fields(components._text("PAN", raw_pan)[1]), explicit_geom)
             break
-
     if mod_geom is None:
         if explicit_geom is None:
             if not source_proj:
@@ -530,7 +623,6 @@ def _resolve_auto_layout_inputs(store: VariantStore, components, request: dict[s
                 )
         else:
             mod_geom = dict(explicit_geom)
-
     eff_max_parallel: int | None = None
     if not source_proj:
         raw_target = float(auto_cfg["target_dc_kw"]) if auto_cfg.get("target_dc_kw") is not None else None
@@ -547,10 +639,7 @@ def _resolve_auto_layout_inputs(store: VariantStore, components, request: dict[s
         raise ValueError(
             "Specify auto_layout.modules_per_string when PAN or OND electrical specs are binary or unavailable"
         )
-
     return mod_geom, inferred_series, exact_by_orient, eff_max_parallel
-
-
 def _plan_auto_layout_dispatch(*, workspace, auto_layout, module_geometry, modules_per_string, existing_house, existing_obstacles, shading_mode, exact_modules_by_orient):
     if isinstance(auto_layout, dict) and auto_layout.get("planes"):
         from pvsyst_auto.workflows._roof_multiplane import plan_multiplane_roof_auto_layout
@@ -566,18 +655,14 @@ def _plan_auto_layout_dispatch(*, workspace, auto_layout, module_geometry, modul
         existing_obstacles=existing_obstacles, shading_mode=shading_mode,
         exact_modules_by_orient=exact_modules_by_orient,
     )
-
-
 def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Expand `auto_layout` into complete `house`, `layout`, `obstacles`, `string_layout`, and synthesis specs."""
     if not isinstance(request, dict) or request.get("auto_layout") is None:
         return request, None
-
     if request.get("layout") is not None:
         raise ValueError("Provide either auto_layout or explicit layout, not both")
     if request.get("string_layout") is not None:
         raise ValueError("Do not combine auto_layout with explicit string_layout")
-
     req = copy.deepcopy(request)
     auto_cfg = req["auto_layout"]
     if req.get("source_project") is None and req.get("electrical_basis") is not None:
@@ -599,7 +684,6 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
         shading_mode=req.get("shading_mode"),
         exact_modules_by_orient=exact_by_orient,
     )
-
     req["house"] = planned["house"]
     req["layout"] = planned["layout"]
     if planned["obstacles"] is not None:
@@ -611,7 +695,6 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
         req["string_layout"] = planned["string_layout"]
     else:
         req.pop("string_layout", None)
-
     if req.get("source_project") is None and req.get("source_variant") is None:
         if req.get("subarrays") is None:
             pan_n = req.get("pan_name") or DEFAULT_PAN_NAME
@@ -741,7 +824,6 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
                 {"id": o["id"], "tilt_deg": o["tilt_deg"], "azimuth_deg": o["azimuth_deg"], "base_slope_deg": 0.0}
                 for o in planned["orientations"]
             ]
-
     # Only return planner metadata alongside the hydrated request, never in it.
     # Take the final plan after any MPPT trim/replan.
     summary = copy.deepcopy(planned["summary"])

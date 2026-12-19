@@ -126,16 +126,20 @@ def normalize_multiplane_selector_site(
         local = validate_exclusion_zones(plane["exclusion_zones"]) if plane.get("exclusion_zones") else []
         poly = validate_site_polygon(poly)
         tilt = finite_number(plane.get("roof_tilt_deg") or 0.0, "roof_tilt_deg", minimum=0, maximum=60)
-        # Match the layout planner: eave heights refer to each plane's minimum Y.
-        intercept = height - min(y for _, y in poly) * math.tan(math.radians(tilt))
+        # Plane height is a true 3-D slope. Azimuth is measured in the same
+        # XY convention as the planner: projection = x*sin(az) + y*cos(az).
+        azimuth = finite_number(plane.get("roof_azimuth_deg") or 0.0, "roof_azimuth_deg")
+        az = math.radians(azimuth)
+        min_proj = min(x * math.sin(az) + y * math.cos(az) for x, y in poly)
+        intercept = height - min_proj * math.tan(math.radians(tilt))
         shapes.append((poly, intercept, [*local, *shared]))
 
     points = [point for poly, _, _ in shapes for point in poly]
     xs, ys = zip(*points)
     x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
     area = sum(
-        net_polygon_area_2d(poly, cuts + [p for p, h, _ in shapes if h > height])
-        for poly, height, cuts in shapes
+        net_polygon_area_2d(poly, cuts + [p for p, other, _ in shapes if other > intercept])
+        for poly, intercept, cuts in shapes
     )
     lat = site.get("latitude_deg")
     result = {
@@ -325,8 +329,18 @@ def build_roof_candidate(
 
         planner = plan_multiplane_roof_auto_layout
         planes = copy.deepcopy(site_ctx["planes"])
-        if arch != "roof_flush" and any(abs(float(p.get("roof_tilt_deg") or 0)) > 1e-6 for p in planes):
-            raise ValueError(f"UNSUPPORTED_OPTION: {arch} requires flat roof planes")
+        # Flat tilted and dome architectures require flat co-oriented roof planes;
+        # sloped or multi-orientation roofs are supported only under roof_flush.
+        has_slope = any(abs(float(p.get("roof_tilt_deg") or 0)) > 1e-6 for p in planes)
+        az0 = float(planes[0].get("roof_azimuth_deg") or 0.0)
+        has_multi_az = any(
+            abs((float(p.get("roof_azimuth_deg") or 0.0) - az0 + 180.0) % 360.0 - 180.0) > 0.5
+            for p in planes[1:]
+        )
+        if arch != "roof_flush" and (
+            has_slope or has_multi_az or site_ctx.get("gable_ridge_axis") is not None
+        ):
+            raise ValueError(f"UNSUPPORTED_OPTION: {arch} is unsupported on sloped/multi-orientation roof planes")
         for plane in planes:
             if plane.get("setback_m") is None:
                 plane["setback_m"] = site_ctx["setback_m"]
@@ -432,6 +446,19 @@ def build_roof_candidate(
             targets = _gable_targets(max_plan, nstr_try, ns_try)
         elif arch == "roof_flat_dome":
             targets = ({1: (nstr_try // 2) * ns_try, 2: (nstr_try // 2) * ns_try},)
+        elif len(max_plan.get("subarrays") or ()) > 1:
+            # Preserve each face's geometry while scaling the total module
+            # target.  A single {1: ...} map would collapse 3..8 orientations.
+            max_faces = [
+                (int(s["orientation_id"]), int(s["n_string_ch"]) * ns_try)
+                for s in max_plan["subarrays"]
+            ]
+            base_total = max(1, sum(v for _, v in max_faces))
+            scaled = {
+                oid: max(ns_try, int(round(v * nstr_try * ns_try / base_total / ns_try)) * ns_try)
+                for oid, v in max_faces
+            }
+            targets = (scaled,)
         else:
             targets = ({1: nstr_try * ns_try},)
         eff_try_parallel = electrical_max_parallel_per_mppt(
@@ -576,10 +603,23 @@ def build_roof_candidate(
         "capex_total": capex_total,
         "annual_opex": annual_opex,
         **({"external_dc_combiner_required": True, "warnings": combiner_warnings} if combiner_warnings else {}),
-        **({k: copy.deepcopy(final_plan["summary"][k]) for k in
-            ("multi_plane", "plane_count", "planes", "gable", "gable_ridge", "orientations")
-            if k in final_plan["summary"]}
-           if final_plan["summary"].get("multi_plane") else {}),
+        **({
+            "multi_orientation": True,
+            "orientation_count": len(final_plan.get("orientations") or ()),
+            "orientations": copy.deepcopy(final_plan.get("orientations") or ()),
+        } if len(final_plan.get("orientations") or ()) > 1 else {}),
+        **({
+            k: copy.deepcopy(final_plan["summary"][k])
+            for k in (
+                "multi_plane", "multi_orientation", "plane_count", "orientation_count",
+                "planes", "gable", "gable_ridge", "orientations",
+            )
+            if k in final_plan["summary"]
+        } if (
+            final_plan["summary"].get("multi_plane")
+            or final_plan["summary"].get("multi_orientation")
+            or len(final_plan.get("orientations") or ()) > 1
+        ) else {}),
         **({"cad_coverage": copy.deepcopy(site_ctx["cad_coverage"])}
            if site_ctx.get("cad_coverage") is not None else {}),
         "house_request": house_req,

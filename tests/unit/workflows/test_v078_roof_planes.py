@@ -124,8 +124,7 @@ class RoofPlanes(unittest.TestCase):
         self.assertEqual(len(hydrated["layout"]["tables"]), len(hydrated["string_layout"]["tables"]))
 
     def test_invalid_inputs_and_budgets(self):
-        for mode, change in [("roof_flush", {"roof_tilt_deg": 3}), ("roof_flush", {"roof_azimuth_deg": 3}),
-                             ("roof_flat_tilted", {"roof_tilt_deg": 2}), ("roof_flat_dome", {"roof_tilt_deg": 1}),
+        for mode, change in [("roof_flat_tilted", {"roof_tilt_deg": 2}), ("roof_flat_dome", {"roof_tilt_deg": 1}),
                              ("roof_flush", {"name": "HighRoof"}), ("roof_flat_tilted", {"max_tables": 65})]:
             specs = deepcopy(BASE)
             specs[1].update(change)

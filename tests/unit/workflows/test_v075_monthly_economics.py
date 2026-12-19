@@ -166,7 +166,7 @@ class MonthlyEconomicsTests(unittest.TestCase):
                 evaluate_economics(scenarios=invalid)
 
     def test_calendar_guards(self):
-        for key in ("vat", "cit", "financing", "bess_augmentation", "revenue_stacking"):
+        for key in ("bess_augmentation", "revenue_stacking"):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 project(financial={key: {}})
         for key in ("monte_carlo", "meter_settlement", "batch_summary_csv"):

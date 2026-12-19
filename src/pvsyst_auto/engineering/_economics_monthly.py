@@ -9,6 +9,9 @@ from typing import Any
 from pvsyst_auto.engineering._economics_helpers import (
     format_multi_root_warning, resolve_irr, resolve_year_opex,
 )
+from pvsyst_auto.engineering._economics_monthly_bankable import (
+    bisect_break_even_capex, bisect_break_even_yield, settle_bankable_monthly,
+)
 from pvsyst_auto.engineering._economics_monthly_risk import _validate_demand_charge
 from pvsyst_auto.engineering._economics_monthly_tou import (
     demand_peaks, peak_reduction,
@@ -50,12 +53,11 @@ def prepare_calendar(calendar: dict | None, financial: dict | None, tariff: dict
         _check_fields(dc, "billing_mode demand_rate_per_kw_month months power_factor "
                       "capacity_rate_per_kva_month contract_capacity_kva", "calendar.demand_charge")
         dc = _validate_demand_charge(dc)
-        if dc["billing_mode"] != "demand":
-            raise ValueError("calendar.demand_charge supports only demand billing")
     fin, tar = financial or {}, tariff or {}
     if not isinstance(fin, dict) or not isinstance(tar, dict):
         raise ValueError("financial and tariff must be objects")
-    for key in ("vat", "cit", "financing", "bess_augmentation", "revenue_stacking"):
+    # VAT, CIT and financing are handled by the bankable monthly state machine.
+    for key in ("bess_augmentation", "revenue_stacking"):
         unsupported[f"financial.{key}"] = fin.get(key)
     for key in ("tou_schedule", "spot_price", "demand_charge"):
         unsupported[f"tariff.{key}"] = tar.get(key)
@@ -273,8 +275,9 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
                     factors: dict[int, float] | None, include: bool, warnings: list[str],
                     *, weights: list[float] | None = None, workspace: Path | None = None,
                     yield_scale: float = 1.0, tariff_scale: float = 1.0, opex_scale: float = 1.0,
-                    tou_profiles: dict | None = None) -> dict:
+                    tou_profiles: dict | None = None, _skip_roots: bool = False) -> dict:
     tou_profiles = {} if tou_profiles is None else tou_profiles
+
     name = timeline.get("load_profile_csv")
     dc = timeline.get("demand_charge")
     if name and "external" not in tou_profiles:
@@ -327,6 +330,7 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
     flows, discounted = [-cost_pv], [-cost_pv]
     cum = disc_cum = -cost_pv
     rows: list[dict] = []
+    base_months: list[dict] = []
     annual: list[dict] = []
     breakdown: list[dict] = []
     terms = []
@@ -334,6 +338,31 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
     peak_reductions = []
     y1_base_charge = y1_actual_charge = 0.
     year1_self = 0.
+    billing_mode = dc.get("billing_mode", "demand") if dc else None
+    capacity_charge = None
+    base_mode = actual_mode = billing_mode
+    if dc and billing_mode in ("capacity", "compare"):
+        capacity_charge = len(dc["months"]) * dc["contract_capacity_kva"] * dc["capacity_rate_per_kva_month"]
+        if billing_mode == "capacity":
+            base_mode = actual_mode = "capacity"
+        else:
+            b0 = a0 = 0.0
+            for ph in timeline["plan"]:
+                for d0 in range(ph["start"], ph["stop"] + 1):
+                    if d0 >= start + 12:
+                        break
+                    mo0 = d0 % 12
+                    if mo0 + 1 not in dc["months"]:
+                        continue
+                    deg0 = factors[1] if factors is not None else (1.0 - deg1)
+                    curve0 = tou_profiles["demand_peaks"][mo0]
+                    unit0 = dc["demand_rate_per_kw_month"] * (1.0 - timeline["deduction"] / 100.0) * tariff_scale
+                    red0 = 0.0 if ph["mode"] == "feed_in" else peak_reduction(curve0, deg0 * yield_scale)
+                    b0 += curve0[0] * unit0
+                    a0 += (curve0[0] - red0) * unit0
+            base_mode = "demand" if b0 <= capacity_charge else "capacity"
+            actual_mode = "demand" if a0 <= capacity_charge else "capacity"
+
     for i, phase in enumerate(timeline["plan"]):
         tou = tou_profiles.get(i)
         periods = {label: [0., 0.] for label in tou["period_order"]} if tou else {}
@@ -384,14 +413,26 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
                 curve = tou_profiles["demand_peaks"][month]
                 reduction = 0. if feed else peak_reduction(curve, deg * yield_scale)
                 unit_charge = dc["demand_rate_per_kw_month"] * price
-                savings = reduction * unit_charge
+                if billing_mode == "capacity":
+                    cap_fixed_month = capacity_charge / len(dc["months"])
+                    base_bill = actual_bill = cap_fixed_month
+                    savings = 0.0
+                elif billing_mode == "compare":
+                    cap_fixed_month = capacity_charge / len(dc["months"])
+                    base_bill = curve[0] * unit_charge if base_mode == "demand" else cap_fixed_month
+                    actual_bill = (curve[0] - reduction) * unit_charge if actual_mode == "demand" else cap_fixed_month
+                    savings = max(0.0, base_bill - actual_bill)
+                else:
+                    base_bill = curve[0] * unit_charge
+                    actual_bill = (curve[0] - reduction) * unit_charge
+                    savings = reduction * unit_charge
                 gross += savings
-                if not feed:
+                if not feed and billing_mode == "demand":
                     demand_terms.append((curve, deg, unit_charge * (1 + rate) ** (-m / 12)))
                 if year == 1:
                     peak_reductions.append(reduction)
-                    y1_base_charge += curve[0] * unit_charge
-                    y1_actual_charge += (curve[0] - reduction) * unit_charge
+                    y1_base_charge += base_bill
+                    y1_actual_charge += actual_bill
             replace = events.get(m, 0.0)
             residual = salvage_rate if m == count else 0.0
             salvage = capex * residual
@@ -411,11 +452,19 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
             subtotal["gross_benefit"] += gross
             amounts = dict(energy_kwh=energy, gross_benefit=gross, opex=opex, net_cashflow=net,
                            discounted_cashflow=disc)
+            base_months.append(dict(
+                month_index=m, calendar_month=_month(date), phase=phase["label"], year=year,
+                effective_tariff=round(energy_benefit / energy, 6) if energy else None,
+                energy_kwh=energy, gross_benefit=gross, opex=opex,
+                replacement_cost=replace, salvage_value=salvage, net_cashflow=net,
+                **({"demand_savings": round(savings, 2)} if dc else {}),
+            ))
             if dc:
                 amounts.update(demand_savings=savings, energy_benefit=energy_benefit)
                 subtotal["demand_savings"] = subtotal.get("demand_savings", 0.) + savings
                 subtotal["energy_benefit"] = subtotal.get("energy_benefit", 0.) + energy_benefit
             balances = dict(cumulative_cashflow=cum, cumulative_discounted_cashflow=disc_cum)
+        
             if include:
                 rows.append(dict(month_index=m, calendar_month=_month(date), phase=phase["label"],
                                  effective_tariff=round(energy_benefit / energy, 6) if energy else None,
@@ -441,11 +490,46 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
                 for label, (e, g) in periods.items()
             ]
 
-    capex_root = _positive_root(gross_pv - fixed_pv, -slope_pv)
+    has_bankable = any(financial.get(k) is not None for k in ("vat", "cit", "financing"))
+    bankable = settle_bankable_monthly(base_months, annual, financial, capex, include=include) if has_bankable else {}
+    if bankable:
+        annual = bankable["annual"]
+        if include:
+            rows = bankable["months"]
+
     base_yield = math.fsum(profile)
-    yield_root = _positive_root(-cost_pv, gross_pv / base_yield) if base_yield > 0 else None
-    if name:
-        yield_root = load_yield_root(terms, cost_pv, math.fsum(tou_profiles["external"][1]), demand_terms)
+    nonlinear_roots = has_bankable or (dc is not None and billing_mode in ("capacity", "compare"))
+    if _skip_roots:
+        capex_root = yield_root = None
+    elif nonlinear_roots:
+        probe_warnings: list[str] = []
+
+        def _npv_for_capex(trial_capex: float) -> float:
+            return monthly_metrics(
+                timeline, sc, settlement, paths, y1_energy, financial, dc_kw, trial_capex,
+                opex_fixed, opex_pct, replacements, factors, False, probe_warnings,
+                weights=weights, workspace=workspace, yield_scale=yield_scale,
+                tariff_scale=tariff_scale, opex_scale=opex_scale,
+                tou_profiles=tou_profiles, _skip_roots=True,
+            )["npv"]
+
+        def _npv_for_scale(trial_scale: float) -> float:
+            return monthly_metrics(
+                timeline, sc, settlement, paths, y1_energy, financial, dc_kw, capex,
+                opex_fixed, opex_pct, replacements, factors, False, probe_warnings,
+                weights=weights, workspace=workspace, yield_scale=trial_scale,
+                tariff_scale=tariff_scale, opex_scale=opex_scale,
+                tou_profiles=tou_profiles, _skip_roots=True,
+            )["npv"]
+
+        capex_root = bisect_break_even_capex(_npv_for_capex)
+        unscaled_yield = base_yield / yield_scale if yield_scale > 0 else base_yield
+        yield_root = bisect_break_even_yield(_npv_for_scale, unscaled_yield)
+    else:
+        capex_root = _positive_root(gross_pv - fixed_pv, -slope_pv)
+        yield_root = _positive_root(-cost_pv, gross_pv / base_yield) if base_yield > 0 else None
+        if name:
+            yield_root = load_yield_root(terms, cost_pv, math.fsum(tou_profiles["external"][1]), demand_terms)
     reference = None
     if dc_kw and yield_root:
         if name:
@@ -455,7 +539,19 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
         else:
             reference = _reference(sc, paths)
     pr = 100 * yield_root / (dc_kw * reference) if reference and dc_kw and yield_root else None
-    irr, roots, multiple = resolve_irr(flows)
+    if bankable:
+        npv_val = bankable["npv"]
+        irr_pct_val = bankable["irr_pct"]
+        simple_pb = bankable["simple_payback_years"]
+        disc_pb = bankable["discounted_payback_years"]
+        multiple = bankable["irr_multiple_roots"]
+        roots = bankable["irr_roots"]
+    else:
+        irr, roots, multiple = resolve_irr(flows)
+        npv_val = math.fsum(discounted)
+        irr_pct_val = ((1 + irr) ** 12 - 1) * 100 if irr is not None else None
+        simple_pb = _payback(flows)
+        disc_pb = _payback(discounted)
     first = annual[0]
     summary = dict(commissioning_month=_month(start), end_month=_month(end),
                    total_months=count, discounting="month_end", phase_breakdown=breakdown,
@@ -473,21 +569,35 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
         lifetime_energy_kwh=math.fsum(r["energy_kwh"] for r in annual),
         lifetime_gross_benefit=math.fsum(r["gross_benefit"] for r in annual),
         lifetime_opex=math.fsum(r["opex"] for r in annual),
-        npv=math.fsum(discounted), irr_pct=((1 + irr) ** 12 - 1) * 100 if irr is not None else None,
-        simple_payback_years=_payback(flows), discounted_payback_years=_payback(discounted),
+        npv=npv_val, irr_pct=irr_pct_val,
+        simple_payback_years=simple_pb, discounted_payback_years=disc_pb,
         lcoe=cost_pv / energy_pv if energy_pv > 0 else None,
         calendar_summary=summary, break_even_capex=capex_root, break_even_yield_kwh=yield_root,
         break_even_pr_pct=pr if pr is not None and math.isfinite(pr) else None,
     )
+    if bankable.get("tax_summary") is not None:
+        metrics["tax_summary"] = bankable["tax_summary"]
+    if bankable.get("financing_summary") is not None:
+        metrics["financing_summary"] = bankable["financing_summary"]
+        metrics["equity_npv"] = bankable["equity_npv"]
+        metrics["equity_irr_pct"] = bankable["equity_irr_pct"]
     if dc:
         metrics.update(year1_demand_savings=first["demand_savings"], year1_energy_benefit=first["energy_benefit"])
-        summary["demand_charge_summary"] = dict(
+        dc_sum = dict(
+            billing_mode=billing_mode,
+            recommended_mode=actual_mode,
             year1_baseline_demand_charge=round(y1_base_charge, 2),
             year1_actual_demand_charge=round(y1_actual_charge, 2),
             year1_demand_savings=round(first["demand_savings"], 2),
             lifetime_demand_savings=round(math.fsum(row["demand_savings"] for row in annual), 2),
             avg_monthly_peak_reduction_kw=round(sum(peak_reductions) / max(len(peak_reductions), 1), 3),
-            max_monthly_peak_reduction_kw=round(max(peak_reductions, default=0.), 3))
+            max_monthly_peak_reduction_kw=round(max(peak_reductions, default=0.), 3),
+        )
+        if capacity_charge is not None:
+            dc_sum["annual_capacity_charge"] = round(capacity_charge, 2)
+            dc_sum["capacity_rate_per_kva_month"] = dc["capacity_rate_per_kva_month"]
+            dc_sum["contract_capacity_kva"] = dc["contract_capacity_kva"]
+        summary["demand_charge_summary"] = dc_sum
     if upfront:
         metrics["upfront_opex"] = upfront
     if multiple:

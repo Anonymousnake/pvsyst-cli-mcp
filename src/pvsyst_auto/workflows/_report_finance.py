@@ -171,28 +171,34 @@ def build_report_financial_model(
             if not is_red or k not in (
                 "sensitivity", "p50_p90",
                 "load_profile_summary", "demand_charge_summary",
+                "financing_summary", "tax_summary",
             )
         }
         if is_red and isinstance(raw_scenario.get("financials"), dict):
             raw_fin = dict(raw_scenario["financials"])
+            for key in ("financing_summary", "tax_summary"):
+                raw_fin.pop(key, None)
             raw_cal = raw_fin.get("calendar_summary")
             if isinstance(raw_cal, dict):
                 raw_cal = dict(raw_cal)
-                raw_cal.pop("load_profile_summary", None)
-                raw_cal.pop("demand_charge_summary", None)
+                for key in ("load_profile_summary", "demand_charge_summary", "financing_summary", "tax_summary"):
+                    raw_cal.pop(key, None)
                 raw_fin["calendar_summary"] = raw_cal
             raw_scenario["financials"] = raw_fin
         if is_red and isinstance(raw_scenario.get("calendar_summary"), dict):
             raw_cal = dict(raw_scenario["calendar_summary"])
-            raw_cal.pop("load_profile_summary", None)
-            raw_cal.pop("demand_charge_summary", None)
+            for key in ("load_profile_summary", "demand_charge_summary", "financing_summary", "tax_summary"):
+                raw_cal.pop(key, None)
             raw_scenario["calendar_summary"] = raw_cal
         be = {
             k: _finite_opt(fin.get(k))
             for k in ("break_even_capex", "break_even_yield_kwh", "break_even_pr_pct")
             if fin.get(k) is not None
         }
-        fin_sum = fin.get("financing_summary") if isinstance(fin.get("financing_summary"), dict) else {}
+        fin_sum = next((dict(src["financing_summary"]) for src in (sc_e, fin)
+                        if isinstance(src.get("financing_summary"), dict)), {})
+        tax_sum = next((dict(src["tax_summary"]) for src in (sc_e, fin)
+                       if isinstance(src.get("tax_summary"), dict)), {})
         for w in sc_e.get("warnings") or ():
             if str(w) not in warnings:
                 warnings.append(str(w))
@@ -231,6 +237,8 @@ def build_report_financial_model(
                 p50_p90=None if is_red else sc_e.get("p50_p90"),
                 load_profile_summary=load_profile_summary,
                 demand_charge_summary=demand_charge_summary,
+                financing_summary=None if is_red else (dict(fin_sum) or None),
+                tax_summary=None if is_red else (dict(tax_sum) or None),
                 raw_scenario=raw_scenario,
             )
         )
@@ -400,6 +408,11 @@ def _summary_card(
         "lifetime_demand_savings": ("Lifetime demand savings", "全寿命需量节省"),
         "max_monthly_peak_reduction_kw": ("Max monthly peak reduction (kW)", "月度最大峰值削减 (kW)"),
         "avg_monthly_peak_reduction_kw": ("Average monthly peak reduction (kW)", "月度平均峰值削减 (kW)"),
+        "billing_mode": ("Billing mode", "计费模式"), "recommended_mode": ("Recommended billing", "推荐计费"),
+        "capacity_rate_per_kva_month": ("Capacity rate", "容量费率"),
+        "contract_capacity_kva": ("Contract capacity (kVA)", "合同容量 (kVA)"),
+        "annual_capacity_savings": ("Annual capacity savings", "年度容量费节省"),
+        "annual_demand_charge_savings": ("Annual demand-charge savings", "年度需量电费节省"),
     }
     preferred = (
         ("csv_name", "annual_load_kwh", "year1_self_consumed_kwh",
@@ -491,6 +504,39 @@ def _card_summary(sc: ReportFinancialScenario, attribute: str) -> dict[str, Any]
         if sc.phase_subtotals:
             summary["phase_breakdown"] = list(sc.phase_subtotals)
     return summary
+
+
+def _debt_tax_html(model: ReportFinancialModel, *, language: str) -> str:
+    rows: list[str] = []
+    zh = language == "zh"
+    labels = {
+        "min_dscr": ("最低 DSCR", "Min DSCR"), "equity_irr_pct": ("股权 IRR (%)", "Equity IRR (%)"),
+        "loan_amount": ("贷款本金", "Loan amount"), "total_interest": ("总利息", "Total interest"),
+        "total_cit": ("所得税总额", "Total CIT"), "total_vat": ("增值税总额", "Total VAT"),
+        "taxable_income": ("应税收入", "Taxable income"), "effective_tax_rate_pct": ("实际税率 (%)", "Effective tax rate (%)"),
+    }
+    present = any(sc.financing_summary or sc.tax_summary for sc in model.scenarios)
+    if not present:
+        return ""
+    for sc in model.scenarios:
+        if not sc.eligible_for_headline or sc.gate_status.lower() == "red":
+            rows.append(f"<tr><td>{html.escape(sc.label)}</td><td colspan='2'><strong>BLOCKED</strong> "
+                        f"{'财务/税务摘要已屏蔽' if zh else 'Financing and tax summaries withheld'}</td></tr>")
+            continue
+        for title, summary in (("融资摘要" if zh else "Financing Summary", sc.financing_summary),
+                               ("税务摘要" if zh else "Tax Summary", sc.tax_summary)):
+            if not isinstance(summary, dict):
+                continue
+            for key, value in summary.items():
+                if isinstance(value, (dict, list, tuple)) or value is None:
+                    continue
+                label = labels.get(key, (key, key))[0 if zh else 1]
+                rendered = _fmt(_finite_opt(value), 2) if isinstance(value, (int, float)) and not isinstance(value, bool) else html.escape(str(value))
+                rows.append(f"<tr><td>{html.escape(sc.label)}</td><td>{html.escape(title)} · {html.escape(label)}</td><td>{rendered}</td></tr>")
+    if not rows:
+        return ""
+    title = "融资与税务摘要" if zh else "Financing & Tax Summary"
+    return f"<section class='card debt-tax-summary'><h2>{title}</h2><table><thead><tr><th>{'方案' if zh else 'Scenario'}</th><th>{'指标' if zh else 'Metric'}</th><th>{'数值' if zh else 'Value'}</th></tr></thead><tbody>{''.join(rows)}</tbody></table></section>"
 
 
 def render_monthly_calendar_html(model: ReportFinancialModel | None, *, language: str) -> str:
@@ -617,6 +663,7 @@ def render_monthly_calendar_html(model: ReportFinancialModel | None, *, language
         title_zh="需量电费节省",
         summaries=eligible_demand, kind="demand-charge-savings",
     ))
+    parts.append(_debt_tax_html(model, language=language))
     sensitivity, probabilities = monthly_risk_rows(model)
     parts.append(_risk_table(
         "概率发电与财务指标 (P50 / P75 / P90)" if zh else "Probabilistic Exceedance (P50 / P75 / P90)",

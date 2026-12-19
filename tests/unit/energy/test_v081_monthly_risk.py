@@ -92,7 +92,7 @@ class MonthlyRiskTests(unittest.TestCase):
 
     def test_unsupported_still_blocked(self):
         for kw in ([dict(fin=dict(self.fin, **{k: {}})) for k in
-                    ("vat", "cit", "financing", "bess_augmentation", "revenue_stacking")] +
+                    ("bess_augmentation", "revenue_stacking")] +
                    [dict(tariff={k: {}}) for k in ("demand_charge", "spot_price", "tou_schedule")] +
                    [dict(tariff=dict(mode=k)) for k in ("spot", "tou")] +
                    [dict(sc=dict(self.sc, battery_kwh=1)), dict(monte_carlo={}),

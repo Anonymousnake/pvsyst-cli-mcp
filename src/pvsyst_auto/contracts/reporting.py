@@ -39,6 +39,8 @@ class ReportFinancialScenario:
     p50_p90: dict[str, Any] | None = None
     load_profile_summary: dict[str, Any] | None = None
     demand_charge_summary: dict[str, Any] | None = None
+    financing_summary: dict[str, Any] | None = None
+    tax_summary: dict[str, Any] | None = None
     raw_scenario: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:

@@ -157,7 +157,7 @@ def _gable_layout(planes, pivot, cfg, workspace, geom, series, house, obstacles,
     area = round(sum(r["roof_area_m2"] for r in rows), 2)
     collector = round(total*geom["width_m"]*geom["length_m"], 2)
     ridge = deepcopy(planes[0]["gable_ridge"])
-    summary = dict(mode="roof_flush", roof_source="multi_plane", multi_plane=True, gable=True,
+    summary = dict(mode="roof_flush", roof_source="multi_plane", multi_plane=True, gable=True, stepped=False,
                    gable_ridge=ridge, ridge=deepcopy(ridge), ridge_coordinate_frame="input_enu",
                    plane_count=2, planes=rows, orientations=deepcopy(orientations),
                    table_count=len(tables), total_modules=total, total_strings=start-1, modules_per_string=series,
@@ -221,6 +221,20 @@ def plan_multiplane_roof_auto_layout(
             result["summary"]["cad_coverage"] = coverage
         return result
     mode = auto_layout.get("mode", "roof_flat_tilted")
+    # Arbitrary physical roof-flush orientations are handled by a dedicated
+    # scene helper.  Keep the one-cluster and established gable paths untouched.
+    if mode == "roof_flush":
+        from pvsyst_auto.scene._roof_multi_orient import cluster_orientations, plan_arbitrary_roof_flush
+        if len(cluster_orientations(planes)) > 1:
+            result = plan_arbitrary_roof_flush(
+                workspace=workspace, auto_layout=auto_layout, planes=planes, pivot=pivot,
+                module_geometry=module_geometry, modules_per_string=modules_per_string,
+                existing_house=existing_house, existing_obstacles=combined_obstacles,
+                shading_mode=shading_mode, exact_modules_by_orient=exact_modules_by_orient,
+            )
+            if coverage is not None:
+                result["summary"]["cad_coverage"] = coverage
+            return result
     faces = 2 if mode == "roof_flat_dome" else 1
     if exact_modules_by_orient is not None and (
         set(exact_modules_by_orient) != set(range(1, faces+1)) or
@@ -325,6 +339,7 @@ def plan_multiplane_roof_auto_layout(
     area = round(sum(r["roof_area_m2"] for r in rows), 2)
     collector = round(count*module_geometry["width_m"]*module_geometry["length_m"], 2)
     summary = dict(mode=mode, roof_source="multi_plane", multi_plane=True, plane_count=len(planes), planes=rows,
+                   gable=False, stepped=len({r["eave_height_m"] for r in rows}) > 1,
                    roof_area_m2=area, roof_gross_area_m2=round(sum(r["roof_gross_area_m2"] for r in rows), 2),
                    table_count=len(tables), total_modules=count, modules_per_string=modules_per_string,
                    total_strings=start-1, parapet_wall_count=len(parapets), installed_dc_kw=round(count*wp/1000, 4),
