@@ -265,9 +265,12 @@ class EconomicsCalendarConfig(_StrictModel):
     allow_annual_uniform_split: StrictBool = False
     revenue_deduction_pct: Annotated[StrictNum, Field(ge=0.0, le=50.0)] = 0.0
     load_profile_csv: StrictStr | None = None
+    demand_charge: EconomicsDemandChargeConfig | None = None
 
     @model_validator(mode="after")
     def _validate_calendar(self):
+        if self.demand_charge is not None and self.load_profile_csv is None:
+            raise ValueError("calendar.demand_charge requires calendar.load_profile_csv")
         start_ym = _parse_yyyy_mm(self.commissioning_month, "calendar.commissioning_month")
         if self.end_month is not None:
             end_ym = _parse_yyyy_mm(self.end_month, "calendar.end_month")

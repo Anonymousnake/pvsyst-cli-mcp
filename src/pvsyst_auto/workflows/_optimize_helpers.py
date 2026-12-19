@@ -183,3 +183,41 @@ def study_ageing_years(spec, design_spec, existing_csv):
             raise ValueError("spec.existing_project and spec.existing_variant are required with spec.ageing_years")
         ageing_years = sorted(raw_age_yrs)
     return ageing_years
+
+
+SHARDED_STAGE2_ERROR = (
+    "Stage-2 native BESS verification is not supported on multi-zone sharded designs; set verify_top_k=0"
+)
+
+
+def design_declares_sharding(design: Any) -> bool:
+    """Return whether a design request necessarily expands into independent shards."""
+    if not isinstance(design, dict):
+        return False
+    zones = design.get("zones")
+    if isinstance(zones, (list, tuple)) and len(zones) > 1:
+        return True
+    layout = design.get("ground_layout")
+    orientations = layout.get("sub_orientations") if isinstance(layout, dict) else None
+    return bool(
+        design.get("variant_policy") == "independent"
+        and isinstance(orientations, (list, tuple))
+        and len(orientations) > 8
+    )
+
+
+def enforce_sharded_stage2_preflight(spec: dict[str, Any], summary: Any = None) -> None:
+    """Fail closed before any BESS Stage-2 side effect on sharded designs."""
+    bess = spec.get("bess_sizing") if isinstance(spec, dict) else None
+    try:
+        verify_top_k = int(bess.get("verify_top_k", 0)) if isinstance(bess, dict) else 0
+    except (TypeError, ValueError):
+        verify_top_k = 0
+    sharded = design_declares_sharding(spec.get("design") if isinstance(spec, dict) else None)
+    if isinstance(summary, dict):
+        try:
+            sharded = sharded or int(summary.get("shard_count", 0)) > 1
+        except (TypeError, ValueError):
+            sharded = sharded or bool(summary.get("shards"))
+    if sharded and verify_top_k > 0:
+        raise ValueError(SHARDED_STAGE2_ERROR)

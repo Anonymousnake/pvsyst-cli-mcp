@@ -14,6 +14,7 @@ from pvsyst_auto.api.schemas import (
     WeatherRequest,
 )
 from pvsyst_auto.api.schemas_economics import (
+    EconomicsCalendarConfig,
     EconomicsFinancialConfig,
     EconomicsTariffConfig,
     FeasibilityReportConfig,
@@ -68,11 +69,17 @@ class DesignSelectorSiteSpec(_StrictModel):
             for name in ("site_polygon", "dxf_name", "gis_name", "site_dimensions_m", "site_area_m2", "planes")
             if getattr(self, name) is not None
         ]
-        if len(provided) != 1:
+        # Allow site.planes + site.dxf_name batch layer binding as one combined rooftop source.
+        if set(provided) == {"dxf_name", "planes"}:
+            if not any(p.dxf_layer is not None for p in (self.planes or ())):
+                raise ValueError("site.dxf_name with site.planes requires at least one plane with dxf_layer")
+        elif len(provided) != 1:
             raise ValueError(
                 "site requires exactly one of: site_polygon, dxf_name, gis_name, site_dimensions_m, site_area_m2, or planes "
                 f"(got {provided or 'none'})"
             )
+        if self.planes is not None and any(p.dxf_layer is not None for p in self.planes) and self.dxf_name is None:
+            raise ValueError("site.planes[].dxf_layer requires site.dxf_name")
         if self.dxf_name is None and (self.dxf_layers is not None or self.dxf_unit_scale is not None):
             raise ValueError("dxf_layers and dxf_unit_scale require site.dxf_name")
         if self.gis_name is None and (self.gis_exclusion_keywords is not None or self.auto_dem or self.offline_dem):
@@ -161,6 +168,7 @@ class DesignOptionsRequest(_StrictModel):
     architecture_costs: dict[ArchitectureType, DesignArchitectureCost] | None = None
     financial: EconomicsFinancialConfig
     tariff: EconomicsTariffConfig
+    calendar: EconomicsCalendarConfig | None = None
     rank_by: RankMetricType = "npv"
     bifacial: BifacialUpdates | None = None
     transformers: TransformersConfig | None = None

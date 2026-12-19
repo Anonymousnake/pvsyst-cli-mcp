@@ -133,7 +133,12 @@ def build_report_financial_model(
         sc_e = econ_by_label.get(lbl) or {}
         fin = sc_e.get("financials") if isinstance(sc_e.get("financials"), dict) else {}
         psc = parsed_by_label.get(lbl) or {}
-        is_red = lbl in sc_red_labels or suppress_econ
+        is_red = (
+            lbl in sc_red_labels
+            or suppress_econ
+            or str(sc_e.get("gate_status", "")).lower() == "red"
+            or sc_e.get("eligible_for_headline") is False
+        )
         gate_reasons: list[str] = []
         if lbl in sc_red_labels:
             gate_reasons.append("scenario_red_gate")
@@ -150,6 +155,38 @@ def build_report_financial_model(
         cal_sum = fin.get("calendar_summary") if isinstance(fin.get("calendar_summary"), dict) else {}
         if cal_sum and not calendar_meta:
             calendar_meta = dict(cal_sum)
+        # Calendar load/demand summaries are evaluator outputs.  Keep them in the
+        # immutable presentation model, but never expose them for a red-gated
+        # scenario (the same rule as sensitivity and P50/P90).
+        def _summary(key: str) -> dict[str, Any] | None:
+            for source in (sc_e, fin, cal_sum):
+                value = source.get(key) if isinstance(source, dict) else None
+                if isinstance(value, dict):
+                    return dict(value)
+            return None
+        load_profile_summary = None if is_red else _summary("load_profile_summary")
+        demand_charge_summary = None if is_red else _summary("demand_charge_summary")
+        raw_scenario = {
+            k: v for k, v in sc_e.items()
+            if not is_red or k not in (
+                "sensitivity", "p50_p90",
+                "load_profile_summary", "demand_charge_summary",
+            )
+        }
+        if is_red and isinstance(raw_scenario.get("financials"), dict):
+            raw_fin = dict(raw_scenario["financials"])
+            raw_cal = raw_fin.get("calendar_summary")
+            if isinstance(raw_cal, dict):
+                raw_cal = dict(raw_cal)
+                raw_cal.pop("load_profile_summary", None)
+                raw_cal.pop("demand_charge_summary", None)
+                raw_fin["calendar_summary"] = raw_cal
+            raw_scenario["financials"] = raw_fin
+        if is_red and isinstance(raw_scenario.get("calendar_summary"), dict):
+            raw_cal = dict(raw_scenario["calendar_summary"])
+            raw_cal.pop("load_profile_summary", None)
+            raw_cal.pop("demand_charge_summary", None)
+            raw_scenario["calendar_summary"] = raw_cal
         be = {
             k: _finite_opt(fin.get(k))
             for k in ("break_even_capex", "break_even_yield_kwh", "break_even_pr_pct")
@@ -192,8 +229,9 @@ def build_report_financial_model(
                 phase_subtotals=tuple(cal_sum.get("phase_breakdown") or ()),
                 sensitivity=None if is_red else sc_e.get("sensitivity"),
                 p50_p90=None if is_red else sc_e.get("p50_p90"),
-                raw_scenario={k: v for k, v in sc_e.items()
-                              if not is_red or k not in ("sensitivity", "p50_p90")},
+                load_profile_summary=load_profile_summary,
+                demand_charge_summary=demand_charge_summary,
+                raw_scenario=raw_scenario,
             )
         )
     explicit_baselines = [s.compare_to for s in scenarios if s.compare_to]
@@ -318,6 +356,143 @@ def _risk_table(title, columns, rows, decimals):
             f"<tr>{headings}</tr></thead><tbody>{''.join(body)}</tbody></table></section>")
 
 
+def _summary_phase_rows(summary: dict[str, Any]) -> list[dict[str, Any]]:
+    """Accept the evaluator's phase-list aliases without deriving new metrics."""
+    for key in ("phase_breakdown", "phases", "phase_summaries"):
+        value = summary.get(key)
+        if isinstance(value, dict):
+            value = list(value.values())
+        if isinstance(value, (list, tuple)):
+            return [row for row in value if isinstance(row, dict)]
+    return []
+
+
+def _summary_card(
+    model: ReportFinancialModel,
+    *,
+    language: str,
+    title_en: str,
+    title_zh: str,
+    summaries: list[tuple[str, dict[str, Any]]],
+    kind: str,
+) -> str:
+    if not summaries:
+        return ""
+    zh = language == "zh"
+    title = title_zh if zh else title_en
+    curr = html.escape(model.currency)
+    label_map = {
+        "csv_name": ("Load profile CSV", "负荷 CSV"),
+        "annual_load_kwh": ("Annual load (kWh)", "年负荷 (kWh)"),
+        "year1_self_consumed_kwh": ("Year-1 self-consumed (kWh)", "首年自用电量 (kWh)"),
+        "year1_exported_kwh": ("Year-1 exported (kWh)", "首年上网电量 (kWh)"),
+        "year1_self_consumption_pct": ("Year-1 self-consumption (%)", "首年自用率 (%)"),
+        "baseline_peak_kw": ("Baseline peak (kW)", "基准峰值 (kW)"),
+        "post_pv_peak_kw": ("Post-PV peak (kW)", "光伏后峰值 (kW)"),
+        "residual_peak_kw": ("Post-PV peak (kW)", "光伏后峰值 (kW)"),
+        "demand_rate_per_kw_month": ("Demand rate", "需量费率"),
+        "rate_per_kw_month": ("Demand rate", "需量费率"),
+        "year1_demand_savings": ("Year-1 demand savings", "首年需量节省"),
+        "annual_demand_savings": ("Annual demand savings", "年度需量节省"),
+        "demand_savings_pct": ("Demand savings (%)", "需量节省率 (%)"),
+        "year1_baseline_demand_charge": ("Year-1 baseline demand charge", "首年基准需量费"),
+        "year1_actual_demand_charge": ("Year-1 actual demand charge", "首年实际需量费"),
+        "lifetime_demand_savings": ("Lifetime demand savings", "全寿命需量节省"),
+        "max_monthly_peak_reduction_kw": ("Max monthly peak reduction (kW)", "月度最大峰值削减 (kW)"),
+        "avg_monthly_peak_reduction_kw": ("Average monthly peak reduction (kW)", "月度平均峰值削减 (kW)"),
+    }
+    preferred = (
+        ("csv_name", "annual_load_kwh", "year1_self_consumed_kwh",
+         "year1_exported_kwh", "year1_self_consumption_pct")
+        if kind == "load"
+        else ("csv_name", "baseline_peak_kw", "post_pv_peak_kw",
+              "residual_peak_kw", "demand_rate_per_kw_month",
+              "rate_per_kw_month", "year1_demand_savings",
+              "annual_demand_savings", "annual_demand_charge_savings",
+              "demand_savings_pct", "year1_baseline_demand_charge",
+              "year1_actual_demand_charge", "lifetime_demand_savings",
+              "max_monthly_peak_reduction_kw", "avg_monthly_peak_reduction_kw")
+    )
+    rows: list[str] = []
+    for scenario, summary in summaries:
+        consumed = set()
+        for key in (*preferred, *summary.keys()):
+            if key in consumed or key in ("phase_breakdown", "phases", "phase_summaries"):
+                continue
+            value = summary.get(key)
+            if value is None or isinstance(value, (dict, list, tuple)):
+                continue
+            consumed.add(key)
+            en, zh_label = label_map.get(key, (key, key))
+            label = zh_label if zh else en
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                decimals = 2
+                if key.endswith("_pct"):
+                    decimals = 2
+                suffix = f" {curr}" if key in (
+                    "year1_demand_savings", "annual_demand_savings"
+                ) else ""
+                rendered = _fmt(_finite_opt(value), decimals, suffix)
+            else:
+                rendered = html.escape(str(value))
+            rows.append(
+                f"<tr><td>{html.escape(scenario)}</td><td>{html.escape(label)}</td>"
+                f"<td>{rendered}</td></tr>"
+            )
+    if not rows:
+        return ""
+    phase_rows: list[str] = []
+    for scenario, summary in summaries:
+        for phase in _summary_phase_rows(summary):
+            phase_label = phase.get("label", phase.get("phase", ""))
+            details: list[str] = []
+            for key, value in phase.items():
+                if key in ("label", "phase") or value is None:
+                    continue
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    rendered = _fmt(
+                        _finite_opt(value), 2,
+                        f" {curr}" if "saving" in key else "",
+                    )
+                elif isinstance(value, (dict, list, tuple)):
+                    continue
+                else:
+                    rendered = html.escape(str(value))
+                details.append(f"{html.escape(str(key))}: {rendered}")
+            phase_rows.append(
+                f"<tr><td>{html.escape(scenario)}</td><td>{html.escape(str(phase_label))}</td>"
+                f"<td>{'<br>'.join(details)}</td></tr>"
+            )
+    phase_html = ""
+    if phase_rows:
+        phase_html = (
+            "<h3>" + ("分阶段明细" if zh else "Per-phase detail") + "</h3>"
+            "<table><thead><tr><th>" + ("方案" if zh else "Scenario") +
+            "</th><th>" + ("阶段" if zh else "Phase") +
+            "</th><th>" + ("指标" if zh else "Values") +
+            "</th></tr></thead><tbody>" + "".join(phase_rows) + "</tbody></table>"
+        )
+    return (
+        f"<section class='card {kind}-summary'><h2>{html.escape(title)}</h2>"
+        "<table><thead><tr><th>" + ("方案" if zh else "Scenario") +
+        "</th><th>" + ("指标" if zh else "Metric") +
+        "</th><th>" + ("数值" if zh else "Value") +
+        "</th></tr></thead><tbody>" + "".join(rows) +
+        "</tbody></table>" + phase_html + "</section>"
+    )
+
+
+def _card_summary(sc: ReportFinancialScenario, attribute: str) -> dict[str, Any] | None:
+    value = getattr(sc, attribute, None)
+    if not isinstance(value, dict):
+        return None
+    summary = dict(value)
+    if not any(summary.get(key) for key in ("phase_breakdown", "phases", "phase_summaries")):
+        if sc.phase_subtotals:
+            summary["phase_breakdown"] = list(sc.phase_subtotals)
+    return summary
+
+
 def render_monthly_calendar_html(model: ReportFinancialModel | None, *, language: str) -> str:
     """Render phased tariff subtotals and break-even thresholds when monthly calendar mode is active."""
     if model is None or not model.is_monthly_calendar:
@@ -416,6 +591,32 @@ def render_monthly_calendar_html(model: ReportFinancialModel | None, *, language
             f"<table><thead><tr>{''.join(f'<th>{c}</th>' for c in b_cols)}</tr></thead>"
             f"<tbody>{''.join(be_rows)}</tbody></table></section>"
         )
+    eligible_load = [
+        (sc.label, summary)
+        for sc in model.scenarios
+        if sc.eligible_for_headline and sc.gate_status.lower() != "red"
+        for summary in (_card_summary(sc, "load_profile_summary"),)
+        if isinstance(summary, dict)
+    ]
+    eligible_demand = [
+        (sc.label, summary)
+        for sc in model.scenarios
+        if sc.eligible_for_headline and sc.gate_status.lower() != "red"
+        for summary in (_card_summary(sc, "demand_charge_summary"),)
+        if isinstance(summary, dict)
+    ]
+    parts.append(_summary_card(
+        model, language=language,
+        title_en="Load Self-Consumption",
+        title_zh="负荷自发自用",
+        summaries=eligible_load, kind="load-self-consumption",
+    ))
+    parts.append(_summary_card(
+        model, language=language,
+        title_en="Demand-Charge Savings",
+        title_zh="需量电费节省",
+        summaries=eligible_demand, kind="demand-charge-savings",
+    ))
     sensitivity, probabilities = monthly_risk_rows(model)
     parts.append(_risk_table(
         "概率发电与财务指标 (P50 / P75 / P90)" if zh else "Probabilistic Exceedance (P50 / P75 / P90)",

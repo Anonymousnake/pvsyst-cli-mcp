@@ -11,9 +11,12 @@ from pvsyst_auto.project.paths import project_name, safe_filename, variant_id
 from pvsyst_auto.workflows._design_outputs import design_job_targets
 from pvsyst_auto.workflows._feasibility_house import house_manifest_name
 from pvsyst_auto.workflows._job_targets import _targets
-from pvsyst_auto.workflows._optimize_helpers import validate_calendar_storage
+from pvsyst_auto.workflows._optimize_helpers import (
+    enforce_sharded_stage2_preflight, validate_calendar_storage,
+)
 from pvsyst_auto.workflows._sim_job_store import workspace_root
 from pvsyst_auto.workflows._sim_jobs import poll_sim_job, submit_sim_job
+from pvsyst_auto.modeling.partition import analyze_and_partition
 
 _FEAS = "pvsyst_run_feasibility_study"
 _BESS = "pvsyst_optimize_bess_sizing"
@@ -79,7 +82,8 @@ def bess_job_targets(workspace: Path, request_payload: dict) -> JobTargetSet:
 def feasibility_job_targets(workspace: Path, spec_dict: dict) -> JobTargetSet:
     spec = spec_dict
     validate_calendar_storage(spec)
-    for key in ("iteration", "zones", "ageing_years", "pareto", "tmy_synthesis"):
+    enforce_sharded_stage2_preflight(spec)
+    for key in ("iteration", "ageing_years", "pareto", "tmy_synthesis"):
         if spec.get(key) is not None:
             raise BackgroundJobUnsupportedError(f"Background feasibility does not support {key}")
     root = workspace_root(workspace)
@@ -91,8 +95,6 @@ def feasibility_job_targets(workspace: Path, spec_dict: dict) -> JobTargetSet:
             raise ValueError("Provide exactly one feasibility baseline source")
     if design is not None:
         layout = design.get("ground_layout") or {}
-        if design.get("zones") is not None or len(layout.get("sub_orientations") or ()) > 8:
-            raise BackgroundJobUnsupportedError("Background feasibility cannot enumerate sharded projects")
         if design.get("sensitivity") is not None or design.get("edit") is not None:
             raise BackgroundJobUnsupportedError("Design sensitivity/edit can create additional project variants")
         if design.get("design_sources"):
@@ -101,13 +103,34 @@ def feasibility_job_targets(workspace: Path, spec_dict: dict) -> JobTargetSet:
         if ((hz is not None and hz.get("mode") not in {"none", "profile", "dem_local"})
                 or (hz is None and (design.get("weather") or {}).get("fetch_horizon"))):
             raise BackgroundJobUnsupportedError("Background feasibility cannot reserve derived horizon cache paths")
-        plan = design_job_targets(root, design, {})
-        plan.ensure_supported()
-        paths.extend(plan.targets)
-        families.extend(plan.family_prefixes)
-        if design.get("scope", "fixed_unshaded_grid") == "fixed_unshaded_grid" and not design.get("subarrays"):
-            # clone_project copies *all* native variants of the discovered template.
-            families.append(Path("Projects") / (Path(design["new_project"]).stem + ".V"))
+        if len(layout.get("sub_orientations") or ()) > 8:
+            raise BackgroundJobUnsupportedError("Background feasibility cannot enumerate >8 sub_orientations shards")
+        if design.get("zones") is not None:
+            zones = design.get("zones")
+            if not isinstance(zones, (list, tuple)) or not zones or not design.get("new_project"):
+                raise BackgroundJobUnsupportedError("Background sharded feasibility requires non-empty zones and design.new_project")
+            shards, diagnostics, _ = analyze_and_partition(design)
+            if diagnostics or not shards:
+                detail = diagnostics[0].message if diagnostics else "unable to enumerate sharded zones"
+                raise BackgroundJobUnsupportedError(f"Background feasibility sharding preflight failed: {detail}")
+            for shard in shards:
+                plan = design_job_targets(root, shard["spec"], {})
+                plan.ensure_supported()
+                paths.extend(plan.targets)
+                families.extend(plan.family_prefixes)
+            # The merged CSV is the Stage-1 screening input and must be reserved too.
+            year = design.get("year")
+            if year is None:
+                raise BackgroundJobUnsupportedError("Background sharded feasibility requires design.year")
+            paths.append(Path("Results") / f"{Path(design['new_project']).stem}_sharded_{year}.csv")
+        else:
+            plan = design_job_targets(root, design, {})
+            plan.ensure_supported()
+            paths.extend(plan.targets)
+            families.extend(plan.family_prefixes)
+            if design.get("scope", "fixed_unshaded_grid") == "fixed_unshaded_grid" and not design.get("subarrays"):
+                # clone_project copies *all* native variants of the discovered template.
+                families.append(Path("Projects") / (Path(design["new_project"]).stem + ".V"))
 
     for item in spec.get("synthesize_components") or ():
         kind = str(item.get("component_type", "")).upper()

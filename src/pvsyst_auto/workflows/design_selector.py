@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 from typing import Any
 
+from pvsyst_auto.engineering._economics_monthly import prepare_calendar
 from pvsyst_auto.engineering.economics import evaluate_economics
 from pvsyst_auto.engineering.review import discover_design_inputs
 from pvsyst_auto.engineering.sizing import suggest_sizing
@@ -43,6 +44,9 @@ def _normalize_site(workspace: Path, site: dict[str, Any], *, dry_run: bool = Fa
     if site.get("site_polygon") is not None:
         poly = validate_site_polygon(site["site_polygon"])
         source_mode = "site_polygon"
+    elif site.get("planes") is not None:
+        from pvsyst_auto.workflows.design_selector_roof import normalize_multiplane_selector_site
+        return normalize_multiplane_selector_site(site, exclusions=exclusions, obstacles=obstacles, terrain=terrain, workspace=workspace)
     elif site.get("dxf_name") is not None:
         parsed = parse_ascii_dxf(
             workspace,
@@ -72,9 +76,6 @@ def _normalize_site(workspace: Path, site: dict[str, Any], *, dry_run: bool = Fa
         L, W = float(dims["length_m"]), float(dims["width_m"])
         poly = [[0.0, 0.0], [L, 0.0], [L, W], [0.0, W]]
         source_mode = "site_dimensions_m"
-    elif site.get("planes") is not None:
-        from pvsyst_auto.workflows.design_selector_roof import normalize_multiplane_selector_site
-        return normalize_multiplane_selector_site(site, exclusions=exclusions, obstacles=obstacles, terrain=terrain)
     else:
         area = float(site["site_area_m2"])
         side = math.sqrt(area)
@@ -463,6 +464,18 @@ def compare_design_options(
         result["issues"].append("Set dry_run=false and confirm=true together to execute simulations")
         return result
 
+    calendar_cfg = spec.get("calendar")
+    if calendar_cfg is not None:
+        prepare_calendar(calendar_cfg, spec.get("financial"), spec.get("tariff"), [])
+
+    cad_coverage = None
+
+    def normalize_site(*args, **kwargs):
+        nonlocal cad_coverage
+        ctx = _normalize_site(*args, **kwargs)
+        cad_coverage = ctx.get("cad_coverage")
+        return ctx
+
     try:
         from pvsyst_auto.workflows._design_plan import plan_design_options
         planned = plan_design_options(
@@ -472,7 +485,7 @@ def compare_design_options(
             helpers={
                 "DEFAULT_ARCH_COSTS": DEFAULT_ARCH_COSTS,
                 "MAX_CANDIDATES": MAX_CANDIDATES,
-                "_normalize_site": _normalize_site,
+                "_normalize_site": normalize_site,
                 "_default_presets": _default_presets,
                 "_pack_candidate": _pack_candidate,
                 "_build_ground_layout_spec": _build_ground_layout_spec,
@@ -480,6 +493,8 @@ def compare_design_options(
             },
         )
         result = planned["result"]
+        if cad_coverage is not None and "site_summary" in result:
+            result["site_summary"]["cad_coverage"] = cad_coverage
         if planned["status"] != "ready":
             return result
         prefix = planned["prefix"]
@@ -607,6 +622,7 @@ def compare_design_options(
         econ = evaluate_economics(
             workspace=store.workspace, scenarios=econ_scenarios,
             financial=spec["financial"], tariff=spec["tariff"], rank_by=econ_rank_arg,
+            **({"calendar": calendar_cfg} if calendar_cfg is not None else {}),
         )
         econ_by_lbl = {row["label"]: row["financials"] for row in econ["scenarios"]}
 
@@ -622,6 +638,7 @@ def compare_design_options(
                 "capex_total": info["capex_total"], "annual_opex": info["annual_opex"],
                 "lcoe": fin["lcoe"], "npv": fin["npv"], "irr_pct": fin["irr_pct"],
                 "simple_payback_years": fin["simple_payback_years"], "discounted_payback_years": fin["discounted_payback_years"],
+                **({"calendar_summary": fin["calendar_summary"]} if fin.get("calendar_summary") else {}),
                 "year1_net_benefit": fin["year1_net_benefit"], "sim_status": info["sim_status"],
             })
 

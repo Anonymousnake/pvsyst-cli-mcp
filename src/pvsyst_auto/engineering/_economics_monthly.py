@@ -9,7 +9,9 @@ from typing import Any
 from pvsyst_auto.engineering._economics_helpers import (
     format_multi_root_warning, resolve_irr, resolve_year_opex,
 )
+from pvsyst_auto.engineering._economics_monthly_risk import _validate_demand_charge
 from pvsyst_auto.engineering._economics_monthly_tou import (
+    demand_peaks, peak_reduction,
     CSV_REQUIRED, external_profile, load_curves, load_settle, load_yield_root,
     settle_monthly_tou_profile, validate_phase_tou_periods,
 )
@@ -37,10 +39,19 @@ def prepare_calendar(calendar: dict | None, financial: dict | None, tariff: dict
     if calendar is None:
         return None
     _check_fields(calendar, "commissioning_month end_month discounting allow_annual_uniform_split "
-                  "revenue_deduction_pct phases load_profile_csv", "calendar")
+                  "revenue_deduction_pct phases load_profile_csv demand_charge", "calendar")
     load_name = calendar.get("load_profile_csv")
     if load_name is not None:
         safe_filename(load_name, ".csv")
+    dc = calendar.get("demand_charge")
+    if dc is not None:
+        if load_name is None:
+            raise ValueError("calendar.demand_charge requires calendar.load_profile_csv")
+        _check_fields(dc, "billing_mode demand_rate_per_kw_month months power_factor "
+                      "capacity_rate_per_kva_month contract_capacity_kva", "calendar.demand_charge")
+        dc = _validate_demand_charge(dc)
+        if dc["billing_mode"] != "demand":
+            raise ValueError("calendar.demand_charge supports only demand billing")
     fin, tar = financial or {}, tariff or {}
     if not isinstance(fin, dict) or not isinstance(tar, dict):
         raise ValueError("financial and tariff must be objects")
@@ -120,6 +131,7 @@ def prepare_calendar(calendar: dict | None, financial: dict | None, tariff: dict
                          escalation=escalation))
         cursor = stop + 1
     return dict(start=start, end=end, plan=plan, uniform=uniform, deduction=deduction,
+                **({"demand_charge": dc} if dc is not None else {}),
                 **({"load_profile_csv": load_name} if load_name is not None else {}))
 
 
@@ -264,8 +276,12 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
                     tou_profiles: dict | None = None) -> dict:
     tou_profiles = {} if tou_profiles is None else tou_profiles
     name = timeline.get("load_profile_csv")
+    dc = timeline.get("demand_charge")
     if name and "external" not in tou_profiles:
-        tou_profiles["external"] = external_profile(paths, weights, workspace, name)
+        samples = [{} for _ in range(12)] if dc else None
+        tou_profiles["external"] = external_profile(paths, weights, workspace, name, peak_samples=samples)
+        if samples is not None:
+            tou_profiles["demand_peaks"] = [demand_peaks(month) for month in samples]
         tou_profiles["curves"] = [load_curves(tou_profiles["external"][0], p) for p in timeline["plan"]]
     for i, phase in enumerate(timeline["plan"]):
         if not name and phase["mode"] == "tou" and i not in tou_profiles:
@@ -314,6 +330,9 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
     annual: list[dict] = []
     breakdown: list[dict] = []
     terms = []
+    demand_terms = []
+    peak_reductions = []
+    y1_base_charge = y1_actual_charge = 0.
     year1_self = 0.
     for i, phase in enumerate(timeline["plan"]):
         tou = tou_profiles.get(i)
@@ -359,6 +378,20 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
             else:
                 energy = profile[month] * deg
                 gross = energy * phase["price"] * price_scale
+            energy_benefit = gross
+            savings = 0.
+            if dc and month + 1 in dc["months"]:
+                curve = tou_profiles["demand_peaks"][month]
+                reduction = 0. if feed else peak_reduction(curve, deg * yield_scale)
+                unit_charge = dc["demand_rate_per_kw_month"] * price
+                savings = reduction * unit_charge
+                gross += savings
+                if not feed:
+                    demand_terms.append((curve, deg, unit_charge * (1 + rate) ** (-m / 12)))
+                if year == 1:
+                    peak_reductions.append(reduction)
+                    y1_base_charge += curve[0] * unit_charge
+                    y1_actual_charge += (curve[0] - reduction) * unit_charge
             replace = events.get(m, 0.0)
             residual = salvage_rate if m == count else 0.0
             salvage = capex * residual
@@ -378,17 +411,25 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
             subtotal["gross_benefit"] += gross
             amounts = dict(energy_kwh=energy, gross_benefit=gross, opex=opex, net_cashflow=net,
                            discounted_cashflow=disc)
+            if dc:
+                amounts.update(demand_savings=savings, energy_benefit=energy_benefit)
+                subtotal["demand_savings"] = subtotal.get("demand_savings", 0.) + savings
+                subtotal["energy_benefit"] = subtotal.get("energy_benefit", 0.) + energy_benefit
             balances = dict(cumulative_cashflow=cum, cumulative_discounted_cashflow=disc_cum)
             if include:
                 rows.append(dict(month_index=m, calendar_month=_month(date), phase=phase["label"],
-                                 effective_tariff=round(gross / energy, 6) if energy else None,
+                                 effective_tariff=round(energy_benefit / energy, 6) if energy else None,
                                  **amounts, **balances))
+                if dc:
+                    rows[-1]["demand_savings"] = round(savings, 2)
             year_row = annual[-1]
             for k, amount in dict(**amounts, replacement_cost=replace, salvage_value=salvage).items():
                 year_row[k] = year_row.get(k, 0.0) + amount
             year_row.update(balances)
         kwh = subtotal["energy_kwh"]
-        subtotal["effective_tariff"] = round(subtotal["gross_benefit"] / kwh, 6) if kwh else None
+        subtotal["effective_tariff"] = round(subtotal.get("energy_benefit", subtotal["gross_benefit"]) / kwh, 6) if kwh else None
+        if dc:
+            subtotal["demand_savings"] = round(subtotal["demand_savings"], 2)
         if name:
             subtotal.update(self_consumed_kwh=total_self, exported_kwh=kwh-total_self,
                             realized_self_consumption_pct=100*total_self/kwh if kwh else 0.)
@@ -404,7 +445,7 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
     base_yield = math.fsum(profile)
     yield_root = _positive_root(-cost_pv, gross_pv / base_yield) if base_yield > 0 else None
     if name:
-        yield_root = load_yield_root(terms, cost_pv, math.fsum(tou_profiles["external"][1]))
+        yield_root = load_yield_root(terms, cost_pv, math.fsum(tou_profiles["external"][1]), demand_terms)
     reference = None
     if dc_kw and yield_root:
         if name:
@@ -438,6 +479,15 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
         calendar_summary=summary, break_even_capex=capex_root, break_even_yield_kwh=yield_root,
         break_even_pr_pct=pr if pr is not None and math.isfinite(pr) else None,
     )
+    if dc:
+        metrics.update(year1_demand_savings=first["demand_savings"], year1_energy_benefit=first["energy_benefit"])
+        summary["demand_charge_summary"] = dict(
+            year1_baseline_demand_charge=round(y1_base_charge, 2),
+            year1_actual_demand_charge=round(y1_actual_charge, 2),
+            year1_demand_savings=round(first["demand_savings"], 2),
+            lifetime_demand_savings=round(math.fsum(row["demand_savings"] for row in annual), 2),
+            avg_monthly_peak_reduction_kw=round(sum(peak_reductions) / max(len(peak_reductions), 1), 3),
+            max_monthly_peak_reduction_kw=round(max(peak_reductions, default=0.), 3))
     if upfront:
         metrics["upfront_opex"] = upfront
     if multiple:

@@ -32,6 +32,7 @@ from pvsyst_auto.workflows._feasibility_house import resolve_feasibility_house_s
 from pvsyst_auto.workflows._optimize_helpers import (
     _parse_int, _parse_float, _sizing_max_series, _record_nmod_serie_action,
     remediation_updates, study_ageing_years, validate_calendar_storage,
+    enforce_sharded_stage2_preflight,
 )
 from pvsyst_auto.workflows._run_evidence import evaluate_run_gate
 from pvsyst_auto.workflows._bess_decision import apply_study_ranking, study_bess_gate
@@ -371,6 +372,8 @@ def run_feasibility_study(
         raise ValueError("Executing pvsyst_run_feasibility_study (dry_run=False) requires confirm=True")
 
     validate_calendar_storage(spec)
+    # Reject Stage-2 native verification before component synthesis or design side effects.
+    enforce_sharded_stage2_preflight(spec)
     meter_args = {k: spec[k] for k in ("meter_comparison", "meter_settlement") if spec.get(k) is not None}
     meter_validation = None
     if meter_args:
@@ -418,6 +421,7 @@ def run_feasibility_study(
     proj_name: str | None = spec.get("existing_project")
     var_name: str | None = spec.get("existing_variant")
     installed_dc_kw: float | None = float(spec["installed_dc_kw"]) if spec.get("installed_dc_kw") is not None else None
+    sharding_summary: dict[str, Any] | None = None
 
     if house:
         baseline_csv_path, baseline_csv_name = house["csv_path"], house["csv_name"]
@@ -439,7 +443,12 @@ def run_feasibility_study(
         design_call = {**design_spec, "p50_p90": spec["p50_p90"]} if (spec.get("p50_p90") is not None and "p50_p90" not in design_spec) else design_spec
         if progress is not None: progress.report(1, 4, f"Running design simulation for {study_name}")
         sim_result, sim_resumed = (
-            __import__("pvsyst_auto.workflows.progress", fromlist=["run_or_resume_design_candidate"]).run_or_resume_design_candidate(ws, cli=cli, store=store, scope="feasibility_design", cache_payload={"design": design_call, "verbose": verbose}, runner=lambda: simulate_design(cli, store, spec=design_call, dry_run=False, verbose=verbose), extract_csv=lambda r: ((r.get("artifacts") or {}).get("simulate") or {}).get("csv") if isinstance(r, dict) else None, force_rerun=force_rerun)
+            __import__("pvsyst_auto.workflows.progress", fromlist=["run_or_resume_design_candidate"]).run_or_resume_design_candidate(ws, cli=cli, store=store, scope="feasibility_design", cache_payload={"design": design_call, "verbose": verbose}, runner=lambda: simulate_design(cli, store, spec=design_call, dry_run=False, verbose=verbose), extract_csv=lambda r: (
+                (((r.get("artifacts") or {}).get("simulate") or {}).get("csv")
+                  or (r.get("artifacts") or {}).get("merged_csv")
+                  or ((r.get("sharding_summary") or {}).get("merged_csv")))
+                if isinstance(r, dict) else None
+            ), force_rerun=force_rerun)
             if not dry_run else (simulate_design(cli, store, spec=design_call, dry_run=True, verbose=verbose), False)
         )
         sim_status = sim_result.get("status", "unknown")
@@ -452,40 +461,56 @@ def run_feasibility_study(
                 **({"meter_validation": meter_validation} if meter_args else {}),
             }
         raw_artifacts = sim_result.get("artifacts") or {}
+        sharding_summary = sim_result.get("sharding_summary")
         sim_artifacts = raw_artifacts.get("simulate") if isinstance(raw_artifacts.get("simulate"), dict) else raw_artifacts
         sim_preview = (sim_result.get("preview") or {}).get("simulation") or {}
         selected_tpl = (sim_result.get("selected") or {}).get("template") or {}
+        enforce_sharded_stage2_preflight(spec, sharding_summary)
         proj_name = sim_artifacts.get("project_name") or sim_artifacts.get("project") or design_spec.get("new_project")
         var_name = sim_artifacts.get("variant") or selected_tpl.get("variant") or design_spec.get("variant") or "VC0"
         if not dry_run:
-            csv_ref = sim_artifacts.get("csv") or (sim_preview.get("artifacts") or {}).get("csv")
+            csv_ref = (
+                sim_artifacts.get("csv")
+                or sim_artifacts.get("merged_csv")
+                or (sim_preview.get("artifacts") or {}).get("csv")
+                or (sim_preview.get("artifacts") or {}).get("merged_csv")
+                or (sharding_summary or {}).get("merged_csv")
+            )
             if csv_ref:
                 baseline_csv_path = _resolve_result_csv(ws, Path(csv_ref).name)
                 baseline_csv_name = baseline_csv_path.name
             actual_dc = (
-                (sim_result.get("metrics") or {}).get("nominal_dc_power_kw")
+                (spec.get("installed_dc_kw") if spec.get("installed_dc_kw") is not None else None)
+                or (sharding_summary or {}).get("total_dc_kw")
+                or (sim_result.get("metrics") or {}).get("nominal_dc_power_kw")
                 or sim_preview.get("nominal_dc_power_kw")
                 or (sim_preview.get("capacity_plan") or {}).get("installed_dc_kw")
                 or (sim_result.get("sizing") or {}).get("actual_dc_kw")
             )
             if actual_dc is not None:
                 installed_dc_kw = float(actual_dc)
+        if spec.get("installed_dc_kw") is None and isinstance(sharding_summary, dict):
+            summary_dc = sharding_summary.get("total_dc_kw")
+            if summary_dc is not None:
+                installed_dc_kw = float(summary_dc)
         stages.append({"stage": "simulation", "status": sim_status, "project": proj_name, "variant": var_name, "csv_name": baseline_csv_name})
 
+    diag_project = None if sharding_summary is not None else proj_name
+    diag_variant = None if sharding_summary is not None else var_name
     diag_result: dict[str, Any] | None = None
     diag_blocked = False
     verification_gate: dict[str, Any] | None = None
     if baseline_csv_path is not None and baseline_csv_path.is_file():
         diag_result = diagnose_simulation_csv(
-            baseline_csv_path, store=store if (proj_name and var_name) else None,
-            project=proj_name, variant=var_name, thresholds=spec.get("thresholds"),
+            baseline_csv_path, store=store if (diag_project and diag_variant) else None,
+            project=diag_project, variant=diag_variant, thresholds=spec.get("thresholds"),
         )
         strict_gate_diag = (
-            diagnose_simulation_csv(baseline_csv_path, store=store if (proj_name and var_name) else None, project=proj_name, variant=var_name)
+            diagnose_simulation_csv(baseline_csv_path, store=store if (diag_project and diag_variant) else None, project=diag_project, variant=diag_variant)
             if spec.get("thresholds") else diag_result
         )
         verification_gate = evaluate_run_gate(
-            strict_gate_diag, store=store, csv_path=baseline_csv_path, project=proj_name, variant=var_name,
+            strict_gate_diag, store=store, csv_path=baseline_csv_path, project=diag_project, variant=diag_variant,
             provenance=spec.get("provenance"),
             selection_meta=spec.get("selection_meta"),
         )
@@ -516,6 +541,7 @@ def run_feasibility_study(
             stages.append({"stage": "tou_schedule", "status": tou_result["status"], "planned_cycles_count": tou_result["planned_cycles_count"]})
 
     bess_result: dict[str, Any] | None = None
+    enforce_sharded_stage2_preflight(spec, sharding_summary)
     if bess_cfg:
         if not tariff_cfg or not financial_cfg:
             raise ValueError("spec.tariff and spec.financial are required when spec.bess_sizing is configured")
@@ -544,7 +570,7 @@ def run_feasibility_study(
                     bp_rte = (bess_cfg.get("bess_params") or {}).get("round_trip_efficiency")
                     exp_rte = float(bp_rte) * 100.0 if bp_rte is not None else None
                 verification_gate = evaluate_run_gate(
-                    strict_gate_diag, store=store, csv_path=baseline_csv_path, project=proj_name, variant=var_name,
+                    strict_gate_diag, store=store, csv_path=baseline_csv_path, project=diag_project, variant=diag_variant,
                     bess_metrics=bess_result["best"],
                     expected_bess_rte_pct=float(exp_rte) if exp_rte is not None else None,
                     usable_bess_kwh=float(bess_result["best"].get("bess_kwh") or 0.0),
@@ -558,7 +584,7 @@ def run_feasibility_study(
     report_scenarios: list[dict[str, Any]] = []
     study_rank = (bess_cfg or {}).get("rank_by") or "npv"
     if baseline_csv_name is not None:
-        report_scenarios.append({"label": f"{study_name}_Baseline", "csv_name": baseline_csv_name, "project": proj_name, "variant": var_name, "installed_dc_kw": installed_dc_kw})
+        report_scenarios.append({"label": f"{study_name}_Baseline", "csv_name": baseline_csv_name, "project": diag_project, "variant": diag_variant, "installed_dc_kw": installed_dc_kw})
         if house:
             report_scenarios[0]["house_run_manifest"] = house["house_run_manifest"]
         for vc in ((bess_result or {}).get("stage2_verification") or {}).get("verified_comparisons") or ():
@@ -638,6 +664,7 @@ def run_feasibility_study(
                 **({"house_run_manifest": house["house_run_manifest"]} if house and len(report_scenarios) == 1 else {}),
                 **calendar_args, **meter_args,
                 excel_output_name=excel_name, provenance=spec.get("provenance"), verification_gate=verification_gate,
+                **({"sharding_summary": sharding_summary} if sharding_summary is not None else {}),
             )
             eff_rep_gate = (
                 report_result.get("verification_gate")
@@ -670,6 +697,8 @@ def run_feasibility_study(
                 stages[-1]["excel_report_path"] = str(workspace_file(ws, "Results", safe_filename(excel_name, ".xlsx"), ".xlsx"))
 
     exec_summary: dict[str, Any] = {"installed_dc_kw": installed_dc_kw, "estimated_cli_calls": est_cli_calls}
+    if isinstance(sharding_summary, dict):
+        exec_summary["shard_count"] = sharding_summary.get("shard_count")
     sim_needs_review = bool(sim_result and sim_result.get("status") == "needs_review")
     diag_needs_review = bool(diag_result and diag_result.get("needs_review"))
     gate_blocked = bool(verification_gate and verification_gate.get("suppress_headline_economics"))
@@ -728,6 +757,8 @@ def run_feasibility_study(
         "simulation": sim_result, "diagnostics": diag_result, "tou_schedule": tou_result,
         "bess_optimization": bess_result, "economics": econ_result, "report": report_result,
     }
+    if sharding_summary is not None:
+        out["sharding_summary"] = sharding_summary
     if meter_args:
         out["meter_validation"] = (report_result or {}).get("meter_validation", meter_validation)
     if house:

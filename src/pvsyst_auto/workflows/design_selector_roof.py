@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import math
 import re
+from pathlib import Path
 from typing import Any
 
 from pvsyst_auto.engineering.sizing import suggest_sizing
@@ -25,20 +26,59 @@ DEFAULT_ROOF_ARCH_COSTS: dict[str, dict[str, float]] = {
 }
 
 
-def normalize_multiplane_selector_site(site: dict, *, exclusions: list, obstacles: list, terrain: dict | None) -> dict:
-    """Describe the roof parcel without imposing any candidate's mounting mode."""
+def normalize_multiplane_selector_site(
+    site: dict,
+    *,
+    exclusions: list,
+    obstacles: list,
+    terrain: dict | None,
+    workspace: Path | None = None,
+) -> dict:
+    """Describe the roof parcel without imposing any candidate's mounting mode.
+
+    DXF layer binding is deliberately performed before any polygon or gable
+    validation.  The resolver returns deep-copied plane specs and a sanitized
+    coverage record, so no host path can escape into selector results.
+    """
     planes = copy.deepcopy(site.get("planes"))
     if not isinstance(planes, list) or not 2 <= len(planes) <= 8:
         raise ValueError("site.planes requires 2..8 named roof planes")
+
+    # Keep this call here, before polygon validation.  In particular, a
+    # dxf_layer without dxf_name and a dxf_name without a workspace must fail
+    # closed instead of silently falling back to dimensions/polygons.
+    cad_coverage = None
+    has_dxf_layer = any(isinstance(p, dict) and p.get("dxf_layer") is not None for p in planes)
+    if site.get("dxf_name") is not None and not has_dxf_layer:
+        raise ValueError("site.dxf_name with site.planes requires at least one plane with dxf_layer")
+    has_dxf_binding = site.get("dxf_name") is not None or has_dxf_layer
+    if has_dxf_binding:
+        from pvsyst_auto.scene._roof_dxf_planes import resolve_dxf_plane_specs
+
+        planes, cad_coverage = resolve_dxf_plane_specs(
+            workspace,
+            {
+                "planes": planes,
+                "dxf_name": site.get("dxf_name"),
+                "dxf_unit_scale": site.get("dxf_unit_scale"),
+            },
+        )
+
     axis = site.get("gable_ridge_axis")
     if axis is not None:
         if axis not in ("x", "y") or len(planes) != 2:
             raise ValueError("gable_ridge_axis must be x or y and requires exactly two roof planes")
-        # An explicit axis describes the site, not an individual candidate.
-        # Use the layout planner's geometric validation (including the shared ridge).
+        # Validate the resolved geometry, never the pre-bind dxf_layer specs.
+        # This is intentionally before per-plane polygon validation to keep the
+        # gable gate identical to native multi-plane planning.
         from pvsyst_auto.scene._roof_planes import prepare_planes
 
-        prepare_planes({"mode": "roof_flush", "planes": planes, "gable_ridge_axis": axis}, None)
+        prepare_planes(
+            {"mode": "roof_flush", "planes": copy.deepcopy(planes), "gable_ridge_axis": axis},
+            None,
+            workspace=workspace,
+        )
+
     shared = validate_exclusion_zones(exclusions) if exclusions else []
     names, shapes = set(), []
     for plane in planes:
@@ -76,21 +116,34 @@ def normalize_multiplane_selector_site(site: dict, *, exclusions: list, obstacle
     points = [point for poly, _, _ in shapes for point in poly]
     xs, ys = zip(*points)
     x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
-    area = sum(net_polygon_area_2d(poly, cuts + [p for p, h, _ in shapes if h > height])
-               for poly, height, cuts in shapes)
+    area = sum(
+        net_polygon_area_2d(poly, cuts + [p for p, h, _ in shapes if h > height])
+        for poly, height, cuts in shapes
+    )
     lat = site.get("latitude_deg")
-    return {
+    result = {
         **({"gable_ridge_axis": axis} if axis is not None else {}),
-        "source_mode": "planes", "planes": planes, "site_area_m2": round(area, 2),
+        "source_mode": "dxf_planes" if cad_coverage is not None else "planes",
+        "planes": planes,
+        "site_area_m2": round(area, 2),
         "site_polygon": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
-        "bbox_width_m": x1 - x0, "bbox_depth_m": y1 - y0, "origin_xy": (x0, y0),
-        "is_rectangle": False, "usable_rects": None, "setback_m": float(site.get("setback_m", 2.0)),
-        "exclusion_zones": shared or None, "obstacles": copy.deepcopy(obstacles) or None,
-        "terrain": copy.deepcopy(terrain), "base_slope_deg": float(site.get("base_slope_deg", 0.0)),
+        "bbox_width_m": x1 - x0,
+        "bbox_depth_m": y1 - y0,
+        "origin_xy": (x0, y0),
+        "is_rectangle": False,
+        "usable_rects": None,
+        "setback_m": float(site.get("setback_m", 2.0)),
+        "exclusion_zones": shared or None,
+        "obstacles": copy.deepcopy(obstacles) or None,
+        "terrain": copy.deepcopy(terrain),
+        "base_slope_deg": float(site.get("base_slope_deg", 0.0)),
         "default_tilt_deg": round(min(38.0, max(12.0, abs(float(lat)) * 0.78)), 1) if lat is not None else 22.0,
-        "gis_warnings": [], "dropped_parcel_count": 0,
+        "gis_warnings": [],
+        "dropped_parcel_count": 0,
     }
-
+    if cad_coverage is not None:
+        result["cad_coverage"] = copy.deepcopy(cad_coverage)
+    return result
 
 def is_roof_architecture(arch: str) -> bool:
     return arch in ROOF_ARCHITECTURES
@@ -510,6 +563,8 @@ def build_roof_candidate(
             ("multi_plane", "plane_count", "planes", "gable", "gable_ridge", "orientations")
             if k in final_plan["summary"]}
            if final_plan["summary"].get("multi_plane") else {}),
+        **({"cad_coverage": copy.deepcopy(site_ctx["cad_coverage"])}
+           if site_ctx.get("cad_coverage") is not None else {}),
         "house_request": house_req,
     }
 

@@ -220,7 +220,7 @@ def _check_stamp(raw, stamp):
         raise ValueError("Load and PV timestamps are not aligned") from None
 
 
-def external_profile(paths, weights, workspace, name):
+def external_profile(paths, weights, workspace, name, *, peak_samples=None):
     if not paths:
         raise ValueError("calendar.load_profile_csv requires full-year PV CSVs")
     readers = [RegularResultCsv(p, required_any_of=("EToGrid", "E_Grid")) for p in paths]
@@ -249,6 +249,11 @@ def external_profile(paths, weights, workspace, name):
         energy = fsum(w * _interval(reader, row, step, 0., 0., 0.)[0]
                       for w, reader, (_, row, step) in zip(weights, readers, items))
         kwh = n * factor * (dt if power else 1.)
+        if peak_samples is not None:
+            # At a given PV power only the largest load can set a billed peak.
+            month = peak_samples[stamp.month - 1]
+            power = energy / dt
+            month[power] = max(month.get(power, 0.), kwh / dt)
         rows.append((stamp, energy, kwh))
         months[stamp.month - 1] += energy
     if not rows or (no_stamp and (len(rows) not in (8760, 8784) or dt != 1)):
@@ -305,10 +310,29 @@ def load_settle(curves, scale, feed=False, periods=None, multiplier=1.):
     return revenue, consumed
 
 
-def load_yield_root(terms, cost, raw_yield):
+def demand_peaks(samples):
+    """Drop intervals dominated for every nonnegative PV yield multiplier."""
+    retained = []
+    highest = 0.
+    for pv_kw, load_kw in sorted(samples.items()):
+        if load_kw > highest:
+            retained.append((pv_kw, load_kw))
+            highest = load_kw
+    return highest, retained
+
+
+def peak_reduction(curve, scale):
+    base, samples = curve
+    actual = max((load - pv * scale for pv, load in samples), default=0.)
+    return base - max(0., actual)
+
+
+def load_yield_root(terms, cost, raw_yield, demand_terms=()):
     def revenue(scale):
         return fsum(load_settle(curves, scale * deg, feed, multiplier=weight)[0]
-                    for curves, deg, feed, weight in terms)
+                    for curves, deg, feed, weight in terms) + fsum(
+                          peak_reduction(curve, scale * deg) * weight
+                          for curve, deg, weight in demand_terms)
     if cost <= 0 or raw_yield <= 0 or revenue(100.) < cost:
         return None
     lo, hi = 0., 100.

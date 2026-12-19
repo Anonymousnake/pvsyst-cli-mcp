@@ -136,6 +136,92 @@ def _record(ws, strings, numbers):
         _set_num(ws.cell(row, col), value, label=ws.cell(3, col).value)
 
 
+def _load_summary_records(sc: ReportFinancialScenario):
+    load = sc.load_profile_summary
+    if not isinstance(load, dict) or not load or not any(
+        value is not None for value in load.values()
+    ):
+        return []
+    summary = dict(load)
+    demand = sc.demand_charge_summary if isinstance(sc.demand_charge_summary, dict) else {}
+    for key, value in demand.items():
+        if key not in ("phase_breakdown", "phases", "phase_summaries"):
+            summary.setdefault(key, value)
+    phases = summary.get("phase_breakdown") or summary.get("phases") or summary.get("phase_summaries") or ()
+    if not phases and sc.phase_subtotals:
+        phases = sc.phase_subtotals
+    demand_phases = demand.get("phase_breakdown") or demand.get("phases") or demand.get("phase_summaries") or ()
+    if isinstance(phases, dict):
+        phases = phases.values()
+    if isinstance(demand_phases, dict):
+        demand_phases = demand_phases.values()
+    demand_by_label = {
+        str(row.get("label", row.get("phase", ""))): row
+        for row in demand_phases if isinstance(row, dict)
+    }
+    rows = [(sc.label, "Total", summary)]
+    for phase in phases:
+        if isinstance(phase, dict):
+            merged = dict(phase)
+            merged.update(demand_by_label.get(str(phase.get("label", phase.get("phase", ""))), {}))
+            rows.append((sc.label, phase.get("label", phase.get("phase", "")), merged))
+    return rows
+
+
+def _write_load_summary(ws, records, model):
+    fields = [
+        "Scenario", "Phase", "CSV", "Annual load (kWh)",
+        "Self-consumed (kWh)", "Exported (kWh)", "Self-consumption (%)",
+        "Baseline peak (kW)", "Post-PV peak (kW)", "Demand rate",
+        "Demand savings", "Demand savings (%)", "Baseline demand cost",
+        "Post-PV demand cost", "Peak reduction (kW)", "Capacity savings",
+        "Year-1 baseline demand charge", "Year-1 actual demand charge",
+        "Lifetime demand savings", "Max monthly peak reduction (kW)",
+        "Average monthly peak reduction (kW)",
+    ]
+    _table(ws, "Load self-consumption and demand-charge savings / 负荷自发自用与需量节省", model, fields)
+    for scenario, phase, summary in records:
+        demand = summary if any(
+            key in summary for key in (
+                "baseline_peak_kw", "post_pv_peak_kw", "residual_peak_kw",
+                "demand_rate_per_kw_month", "rate_per_kw_month",
+                "year1_demand_savings", "annual_demand_savings",
+                "demand_savings_pct",
+            )
+        ) else {}
+        strings = (scenario, phase, summary.get("csv_name"))
+        numbers = (
+            summary.get("annual_load_kwh"),
+            summary.get("year1_self_consumed_kwh", summary.get("self_consumed_kwh")),
+            summary.get("year1_exported_kwh", summary.get("exported_kwh")),
+            summary.get(
+                "year1_self_consumption_pct",
+                summary.get("self_consumption_pct", summary.get("realized_self_consumption_pct")),
+            ),
+            demand.get("baseline_peak_kw"),
+            demand.get("post_pv_peak_kw", demand.get("residual_peak_kw")),
+            demand.get("demand_rate_per_kw_month", demand.get("rate_per_kw_month")),
+            demand.get(
+                "year1_demand_savings",
+                demand.get(
+                    "annual_demand_savings",
+                    demand.get("annual_demand_charge_savings", demand.get("demand_savings")),
+                ),
+            ),
+            demand.get("demand_savings_pct"),
+            demand.get("baseline_demand_cost"),
+            demand.get("post_pv_demand_cost", demand.get("post_pv_cost")),
+            demand.get("peak_reduction_kw"),
+            demand.get("capacity_savings"),
+            demand.get("year1_baseline_demand_charge"),
+            demand.get("year1_actual_demand_charge"),
+            demand.get("lifetime_demand_savings"),
+            demand.get("max_monthly_peak_reduction_kw"),
+            demand.get("avg_monthly_peak_reduction_kw"),
+        )
+        _record(ws, strings, numbers)
+
+
 def monthly_workbook(output_path, language, model: ReportFinancialModel, display_ranking, warnings):
     wb = Workbook()
     monthly = wb.active
@@ -143,17 +229,28 @@ def monthly_workbook(output_path, language, model: ReportFinancialModel, display
     phases = wb.create_sheet("Phase_Subtotals")
     eligible = [sc for sc in model.scenarios if not blocked(sc)]
     monthly_rates = any(r.get("effective_tariff") is not None for sc in eligible for r in sc.monthly_cashflows)
+    monthly_demand = any(r.get("demand_savings") is not None for sc in eligible for r in sc.monthly_cashflows)
     periods = None
     if any(p.get("tou_period_summary") for sc in eligible for p in sc.phase_subtotals):
         periods = wb.create_sheet("TOU_Periods")
         _table(periods, "Phased TOU period breakdown / 分阶段峰谷电价明细", model,
                ["Scenario", "Phase", "Period", "Yield (kWh)", "Share (%)", "Effective rate", "Revenue"])
+    load_records = [
+        record
+        for sc in eligible
+        for record in _load_summary_records(sc)
+    ]
+    load_sheet = None
+    if load_records:
+        load_sheet = wb.create_sheet("Load_Self_Consumption")
+        _write_load_summary(load_sheet, load_records, model)
     thresholds = wb.create_sheet("Break_Even")
     build_comparison(wb.create_sheet("Scenario_Compare"), language, model, display_ranking)
     _table(monthly, "Monthly schedule / 月度现金流", model, [
         "Scenario", "Calendar month", "Phase", "Yield (kWh)", "Revenue", "OPEX", "Net cashflow",
         "Cumulative cashflow", "Discounted cashflow", "Cumulative discounted cashflow",
         *(["Effective rate"] if monthly_rates else []),
+        *(["Demand savings"] if monthly_demand else []),
     ])
     _table(phases, "Phase subtotals / 阶段小计", model, [
         "Scenario", "Phase", "Mode", "Start month", "End month", "Months", "Yield (kWh)", "Revenue", "Effective rate",
@@ -167,6 +264,7 @@ def monthly_workbook(output_path, language, model: ReportFinancialModel, display
                 r.get("energy_kwh"), r.get("gross_benefit"), r.get("opex"), r.get("net_cashflow"),
                 r.get("cumulative_cashflow"), r.get("discounted_cashflow"), r.get("cumulative_discounted_cashflow"),
                 *((r.get("effective_tariff"),) if monthly_rates else ()),
+                *((r.get("demand_savings"),) if monthly_demand else ()),
             ))
         for p in sc.phase_subtotals:
             _record(phases, (sc.label, p.get("label"), p.get("mode"), p.get("start_month"), p.get("end_month")),

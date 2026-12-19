@@ -220,6 +220,7 @@ def build_selector_comparison_report(*, workspace: Path, store, spec: dict, cand
         workspace=workspace, store=store, output_name=html_name, excel_output_name=xlsx_name,
         title=_public(rep.get("title") or f"Greenfield Architecture Comparison ({prefix})", workspace),
         scenarios=scenarios, financial=spec.get("financial"), tariff=spec.get("tariff"),
+        **({"calendar": spec["calendar"]} if spec.get("calendar") is not None else {}),
         rank_by=spec.get("rank_by", "npv"), language=language, plotlyjs=rep.get("plotlyjs", "cdn"),
         overwrite=overwrite, dry_run=False, verification_gate=verification if blocked_labels else None,
     )
