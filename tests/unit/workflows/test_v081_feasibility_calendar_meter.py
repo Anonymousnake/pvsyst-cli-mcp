@@ -62,7 +62,7 @@ class CalendarStudyTests(unittest.TestCase):
                             wb.close()
 
     def test_preflight_before_side_effects(self):
-        for mix, message in (({"bess_sizing": {"bess_kwh_values": [0, 1]}}, "positive BESS"),
+        for mix, message in (({"bess_sizing": {"bess_kwh_values": [0, 1], "catalog_bess": {}}}, "catalog_bess"),
                              ({"auto_tou_schedule": True}, "auto_tou_schedule")):
             spec = {**self.spec(), **mix, "design": {}}
             with patch.object(optimize, "simulate_design") as sim, patch.object(jobs, "submit_sim_job") as submit:

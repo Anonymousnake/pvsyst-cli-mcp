@@ -202,8 +202,9 @@ def optimize_bess_sizing(
     installed_dc_kw: float,
     bess_kwh_values: list[float],
     pcs_kw_values: list[float],
-    tariff: dict,
+    tariff: dict | None,
     financial: dict,
+    calendar: dict | None = None,
     strategies: list[str] | None = None,
     load_profile: dict | None = None,
     bess_params: dict[str, Any] | None = None,
@@ -217,6 +218,18 @@ def optimize_bess_sizing(
     verbose: bool = False,
 ) -> dict[str, Any]:
     """Run Stage 1 fast PV+BESS grid optimization and optional Stage 2 PVsystCLI verification."""
+    if calendar is not None:
+        from pvsyst_auto.workflows._bess_calendar import run_calendar_bess_sizing
+        return run_calendar_bess_sizing(
+            workspace=workspace, baseline_csv=baseline_csv, installed_dc_kw=installed_dc_kw,
+            bess_kwh_values=bess_kwh_values, pcs_kw_values=pcs_kw_values, financial=financial,
+            calendar=calendar, strategies=strategies, load_profile=load_profile,
+            bess_params=bess_params, pcs_capex_per_kw=pcs_capex_per_kw, rank_by=rank_by,
+            verify_top_k=verify_top_k, dry_run=dry_run, verbose=verbose,
+            load_series_fn=_load_baseline_series,
+        )
+    if tariff is None:
+        raise ValueError("tariff is required unless calendar is provided")
     dc_kw, pcs_capex_kw, bess_grid, pcs_grid = _validate_sweep_inputs(
         installed_dc_kw, pcs_capex_per_kw, rank_by, verify_top_k, dry_run, confirm, verbose,
         bess_kwh_values, pcs_kw_values,

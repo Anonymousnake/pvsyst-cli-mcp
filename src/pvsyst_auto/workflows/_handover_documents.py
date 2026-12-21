@@ -180,10 +180,10 @@ def engineering_documents(inventory, identity, result, spec, blocks, sidecars, *
     # These are optional audit-ledger projections.  Keep precedence deterministic
     # and avoid manufacturing null fields for legacy runs.
     for key in ("cad_coverage", "gable_ridge", "zone_breakdown", "orientations", "orientation_summary",
-                "orientation_count", "multi_orientation", "orientation_module_counts"):
+                "orientation_count", "multi_orientation", "orientation_module_counts", "electrical_bom"):
         value = _layout_projection(result, key)
         if value is not None:
-            summary[key] = value
+            summary[key] = safe_evidence(value)
     for key in ("load_profile_summary", "demand_charge_summary"):
         value = _calendar_projection(result, key)
         if value is not None:
@@ -226,7 +226,7 @@ def engineering_documents(inventory, identity, result, spec, blocks, sidecars, *
     # Keep the same layout audit ledgers in the physical projection as in the
     # engineering summary, but do not duplicate calendar/financial summaries.
     for key in ("cad_coverage", "gable_ridge", "orientations", "orientation_summary",
-                "orientation_count", "multi_orientation", "orientation_module_counts"):
+                "orientation_count", "multi_orientation", "orientation_module_counts", "electrical_bom"):
         value = _layout_projection(result, key)
         if value is not None:
             physical[key] = safe_evidence(value)

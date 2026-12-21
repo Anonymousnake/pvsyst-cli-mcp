@@ -18,6 +18,7 @@ from pvsyst_auto.api.schemas import (
     BessVerifyConfig,
     ConstantNativeLoad,
     DailyNativeLoad,
+    EconomicsCalendarConfig,
     EconomicsFinancialConfig,
     EconomicsTariffConfig,
     GridAvailabilityProfile,
@@ -103,6 +104,7 @@ def pvsyst_optimize_bess_sizing(
     pcs_kw_values: Annotated[list[StrictNum], Field(min_length=1, max_length=15)] | None = None,
     tariff: EconomicsTariffConfig | None = None,
     financial: EconomicsFinancialConfig | None = None,
+    calendar: EconomicsCalendarConfig | None = None,
     strategies: list[Literal["self_consumption", "tou_arbitrage", "peak_shaving", "tou_peak_shaving", "spot_dp", "spot_rolling", "multi_constraint", "spot_demand_coupled"]] | None = None,
     load_profile: ConstantNativeLoad | DailyNativeLoad | HourlyCsvBessLoad | None = None,
     bess_params: BessSizingParams | None = None,
@@ -121,15 +123,17 @@ def pvsyst_optimize_bess_sizing(
     """Use to optimize hybrid PV+BESS battery energy (kWh), PCS power (kW), and dispatch strategy economics (use pvsyst_run_batch_sweep for general PV physical sweeps).
     Stage 1 runs a Rust-accelerated grid sweep with Pareto frontier and heatmap; optional Stage 2 (verify_top_k 1..5 with dry_run=false and confirm=true) checks native results. Use recommendation.selected and scope for decisions. best is screening only. Pass background=true for long sweeps/native verification, then poll with job_id only."""
     if job_id is not None:
-        if any(x is not None for x in (baseline_csv, installed_dc_kw, bess_kwh_values, pcs_kw_values, tariff, financial, strategies, load_profile, bess_params, verify_config, catalog_bess)) or background or confirm or verbose or verify_top_k != 0 or not dry_run or pcs_capex_per_kw != 0.0 or rank_by != "npv":
+        if any(x is not None for x in (baseline_csv, installed_dc_kw, bess_kwh_values, pcs_kw_values, tariff, financial, calendar, strategies, load_profile, bess_params, verify_config, catalog_bess)) or background or confirm or verbose or verify_top_k != 0 or not dry_run or pcs_capex_per_kw != 0.0 or rank_by != "npv":
             raise ValueError("When job_id is provided, pass only job_id to poll an existing background BESS sizing job")
         from pvsyst_auto.workflows._study_jobs import poll_bess_job
         return poll_bess_job(cli().workspace, job_id=job_id)
     missing = [name for name, val in (
         ("baseline_csv", baseline_csv), ("installed_dc_kw", installed_dc_kw),
         ("bess_kwh_values", bess_kwh_values), ("pcs_kw_values", pcs_kw_values),
-        ("tariff", tariff), ("financial", financial),
+        ("financial", financial),
     ) if val is None]
+    if tariff is None and calendar is None:
+        missing.append("tariff")
     if missing:
         raise ValueError("Provide required BESS sizing parameter(s) or job_id to poll: " + ", ".join(missing))
     from pvsyst_auto.workflows.progress import make_progress
@@ -144,8 +148,9 @@ def pvsyst_optimize_bess_sizing(
         installed_dc_kw=installed_dc_kw,
         bess_kwh_values=bess_kwh_values,
         pcs_kw_values=pcs_kw_values,
-        tariff=tariff.model_dump(exclude_none=True),
+        tariff=tariff.model_dump(exclude_none=True) if tariff is not None else None,
         financial=financial.model_dump(exclude_none=True),
+        calendar=calendar.model_dump(exclude_none=True) if calendar is not None else None,
         strategies=strategies,
         load_profile=load_profile.model_dump(exclude_none=True) if load_profile is not None else None,
         bess_params=bess_params.model_dump(exclude_none=True) if bess_params is not None else None,

@@ -824,16 +824,27 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
                 {"id": o["id"], "tilt_deg": o["tilt_deg"], "azimuth_deg": o["azimuth_deg"], "base_slope_deg": 0.0}
                 for o in planned["orientations"]
             ]
-    # Only return planner metadata alongside the hydrated request, never in it.
-    # Take the final plan after any MPPT trim/replan.
     summary = copy.deepcopy(planned["summary"])
+    bom_cfg = auto_cfg.get("electrical_bom") if isinstance(auto_cfg, dict) else None
+    bom_requested = bool(bom_cfg is not None or any(k in auto_cfg for k in ("electrical", "electrical_options", "cable_options"))) if isinstance(auto_cfg, dict) else False
+    if bom_cfg is not False:
+        try:
+            from pvsyst_auto.engineering._roof_electrical_bom import compute_roof_electrical_bom
+            cfg = bom_cfg if isinstance(bom_cfg, dict) else {}
+            recognized = ("options", "electrical_options", "electrical", "module_geometry")
+            opts = dict(cfg.get("options") or cfg.get("electrical_options") or {})
+            if not any(k in cfg for k in recognized): opts.update(cfg)
+            opts.update(auto_cfg.get("electrical_options") or {}); opts.update(auto_cfg.get("cable_options") or {})
+            summary["electrical_bom"] = compute_roof_electrical_bom(
+                orientations=planned.get("orientations"), subarrays=planned.get("subarrays"),
+                tables=(planned.get("layout") or {}).get("tables"), electrical=cfg.get("electrical", req.get("electrical")),
+                module_geometry=cfg.get("module_geometry") or mod_geom, options=opts)
+        except (ValueError, TypeError, KeyError):
+            if bom_requested: raise
     omissions = []
     if aligned := summary.get("modules_removed_for_string_alignment"):
         omissions.append({"positions": aligned, "reason": "whole_string_table_alignment"})
     if trimmed := summary.get("strings_trimmed_for_mppt_alignment"):
         omissions.append({"positions": trimmed * summary["modules_per_string"], "reason": "inverter_mppt_alignment"})
-    summary["slot_omissions"] = {
-        "events": omissions, "counts_are_additive": False,
-        "coverage": "planner_reported_trims_only; total_available_positions_not_enumerated",
-    }
+    summary["slot_omissions"] = {"events": omissions, "counts_are_additive": False, "coverage": "planner_reported_trims_only; total_available_positions_not_enumerated"}
     return req, summary

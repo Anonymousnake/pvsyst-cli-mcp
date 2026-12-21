@@ -13,6 +13,7 @@ from pvsyst_auto.engineering._economics_monthly_bankable import (
     bisect_break_even_capex, bisect_break_even_yield, settle_bankable_monthly,
 )
 from pvsyst_auto.engineering._economics_monthly_risk import _validate_demand_charge
+from pvsyst_auto.engineering._economics_monthly_bess import resolve_calendar_bess
 from pvsyst_auto.engineering._economics_monthly_tou import (
     demand_peaks, peak_reduction,
     CSV_REQUIRED, external_profile, load_curves, load_settle, load_yield_root,
@@ -57,7 +58,14 @@ def prepare_calendar(calendar: dict | None, financial: dict | None, tariff: dict
     if not isinstance(fin, dict) or not isinstance(tar, dict):
         raise ValueError("financial and tariff must be objects")
     # VAT, CIT and financing are handled by the bankable monthly state machine.
-    for key in ("bess_augmentation", "revenue_stacking"):
+    has_positive_battery = any(
+        isinstance(sc, dict) and sc.get("battery_kwh") is not None
+        and finite_number(sc["battery_kwh"], "battery_kwh", minimum=0.0) > 0.0
+        for sc in (scenarios or ())
+    )
+    if fin.get("bess_augmentation") is not None and not has_positive_battery:
+        unsupported["financial.bess_augmentation"] = fin.get("bess_augmentation")
+    for key in ("revenue_stacking",):
         unsupported[f"financial.{key}"] = fin.get(key)
     for key in ("tou_schedule", "spot_price", "demand_charge"):
         unsupported[f"tariff.{key}"] = tar.get(key)
@@ -70,7 +78,8 @@ def prepare_calendar(calendar: dict | None, financial: dict | None, tariff: dict
         if not isinstance(sc, dict):
             raise ValueError("calendar scenarios must be objects")
         if sc.get("battery_kwh") is not None and finite_number(sc["battery_kwh"], "battery_kwh") > 0:
-            raise ValueError("calendar does not support positive battery_kwh")
+            if not any(sc.get(key) for key in ("csv_name", "csv_path", "csv_names", "csv_paths")):
+                raise ValueError("calendar positive battery_kwh requires an hourly CSV (csv_name/csv_path/csv_names/csv_paths)")
         if sc.get("reference_ghi_kwh_m2") is not None:
             if finite_number(sc["reference_ghi_kwh_m2"], "reference_ghi_kwh_m2") <= 0:
                 raise ValueError("reference_ghi_kwh_m2 must be positive")
@@ -278,6 +287,16 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
                     tou_profiles: dict | None = None, _skip_roots: bool = False) -> dict:
     tou_profiles = {} if tou_profiles is None else tou_profiles
 
+    # Calendar BESS projections require native PVsyst hourly output.
+    battery_kwh = float(sc.get("battery_kwh") or 0.0)
+    if battery_kwh > 0.0:
+        step_minutes = settlement.get("step_minutes") if settlement is not None else None
+        if step_minutes is None or not math.isclose(float(step_minutes), 60.0, rel_tol=0.0, abs_tol=1e-9):
+            raise ValueError(
+                "calendar positive battery_kwh requires an hourly CSV "
+                "(csv_name/csv_path/csv_names/csv_paths)"
+            )
+
     name = timeline.get("load_profile_csv")
     dc = timeline.get("demand_charge")
     if name and "external" not in tou_profiles:
@@ -308,6 +327,11 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
     salvage_rate = financial["salvage_value_pct"] / 100
     deg1 = financial["first_year_degradation_pct"] / 100
     deg_ann = financial["annual_degradation_pct"] / 100
+    # BESS augmentation contributes only exact year-end CAPEX events.
+    replacements, bess_summary = resolve_calendar_bess(
+        scenario=sc, financial=financial, settlement=settlement,
+        replacements=replacements,
+    )
     events: dict[int, float] = {}
     for event in replacements:
         m = 12 * event["year"]
@@ -498,7 +522,10 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
             rows = bankable["months"]
 
     base_yield = math.fsum(profile)
-    nonlinear_roots = has_bankable or (dc is not None and billing_mode in ("capacity", "compare"))
+    nonlinear_roots = (
+        has_bankable or bess_summary is not None
+        or (dc is not None and billing_mode in ("capacity", "compare"))
+    )
     if _skip_roots:
         capex_root = yield_root = None
     elif nonlinear_roots:
@@ -575,6 +602,15 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
         calendar_summary=summary, break_even_capex=capex_root, break_even_yield_kwh=yield_root,
         break_even_pr_pct=pr if pr is not None and math.isfinite(pr) else None,
     )
+    if bess_summary is not None:
+        metrics["bess_augmentation"] = bess_summary
+        summary["bess_augmentation_summary"] = {
+            key: bess_summary[key] for key in (
+                "initial_battery_kwh", "annual_efc", "tranche_count",
+                "augmentation_years", "total_augmented_kwh",
+                "total_augmentation_cost", "lcos"
+            ) if key in bess_summary
+        }
     if bankable.get("tax_summary") is not None:
         metrics["tax_summary"] = bankable["tax_summary"]
     if bankable.get("financing_summary") is not None:
@@ -606,4 +642,12 @@ def monthly_metrics(timeline: dict, sc: dict, settlement: dict | None, paths: li
         warnings.append(format_multi_root_warning("project IRR", annual_roots, financial["discount_rate_pct"]))
     if include:
         metrics.update(cashflow_schedule=annual, monthly_cashflow_schedule=rows)
+    if include and annual and rows:
+        annual_total = math.fsum(row.get("net_cashflow", 0.0) for row in annual)
+        monthly_total = math.fsum(row.get("net_cashflow", 0.0) for row in rows)
+        summary["cashflow_accounting_guard"] = {
+            "passed": math.isclose(annual_total, monthly_total, rel_tol=0.0, abs_tol=1e-7),
+            "annual_net_cashflow": annual_total,
+            "monthly_net_cashflow": monthly_total,
+        }
     return metrics

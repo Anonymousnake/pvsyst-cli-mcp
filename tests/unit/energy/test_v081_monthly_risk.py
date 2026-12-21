@@ -95,7 +95,7 @@ class MonthlyRiskTests(unittest.TestCase):
                     ("bess_augmentation", "revenue_stacking")] +
                    [dict(tariff={k: {}}) for k in ("demand_charge", "spot_price", "tou_schedule")] +
                    [dict(tariff=dict(mode=k)) for k in ("spot", "tou")] +
-                   [dict(sc=dict(self.sc, battery_kwh=1)), dict(monte_carlo={}),
+                   [dict(monte_carlo={}),
                     dict(meter_settlement={}), dict(batch_summary_csv="x.csv")]):
             with self.subTest(kw=kw), self.assertRaisesRegex(ValueError, "calendar does not support"):
                 self.project(**kw)

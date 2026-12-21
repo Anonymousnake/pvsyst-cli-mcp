@@ -14,8 +14,14 @@ def validate_calendar_storage(spec: dict) -> None:
         if not isinstance(values, (list, tuple)) or not values or any(
                 type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in values):
             raise ValueError("Calendar mode requires explicit nonnegative bess_kwh_values")
-        if any(v > 0 for v in values) or bess.get("catalog_bess") is not None:
-            raise ValueError("Feasibility calendar mode does not support positive BESS sizing; omit bess_sizing or set calendar=None")
+        if bess.get("catalog_bess") is not None:
+            raise ValueError("Feasibility calendar mode does not support catalog_bess")
+        verify_k = int(bess.get("verify_top_k") or 0)
+        phases = (spec.get("calendar") or {}).get("phases") or ()
+        if verify_k > 0 and len(phases) > 1:
+            raise ValueError(
+                "calendar phased BESS sizing does not support verify_top_k > 0 when calendar has multiple phases"
+            )
     if spec.get("auto_tou_schedule") is True:
         raise ValueError("Feasibility calendar mode does not support auto_tou_schedule")
 

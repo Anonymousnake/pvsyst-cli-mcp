@@ -2,6 +2,13 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.86.0 — Monthly phased calendar BESS, calendar-aware BESS sizing/feasibility, multi-orientation roof electrical BOM and sixth-wave slimming
+
+- **Monthly Phased Calendar Native BESS & Augmentation (`engineering/{_economics_monthly_bess,_economics_monthly}.py`)**: Enabled positive `battery_kwh > 0` (requiring an aligned hourly CSV, fail-closed on scalar-only annual yield) and `financial.bess_augmentation` inside monthly phased `calendar` economics without double-applying storage losses, exposing `bess_augmentation_summary`, `calendar_summary.bess_accounting`, bankable tax/debt parity, and exact non-linear bisection break-even roots.
+- **Calendar-Aware Phased BESS Sizing & Feasibility Studies (`api/storage.py`, `workflows/{_bess_calendar,bess_optimize,_optimize_helpers,optimize}.py`)**: Added optional `calendar` support to `pvsyst_optimize_bess_sizing` and unlocked `calendar` + positive `bess_sizing` in `pvsyst_run_feasibility_study` with dual accounting (`pvsyst_native_pv_only` vs `extended_grid_charge_delta`) and fail-closed Stage-2 guards on multi-phase tariff switches.
+- **Multi-Orientation & Gable Roof Electrical BOM & DC Ohmic Loss (`engineering/_roof_electrical_bom.py`, `workflows/{house_auto,_handover_documents}.py`)**: Computed deterministic 3D Manhattan string cable runs, temperature-adjusted IEC ohmic losses/resistances, and inverter/cable/connector BOM schedules across multi-plane, gable, and multi-orientation rooftops, attaching `auto_layout_summary.electrical_bom` and projecting redacted BOM ledgers into delivery ZIP archives.
+- **Sixth-Wave Core Module Slimming (`components/{_single_diode_fit,single_diode}.py`, `energy/{_storage_dispatch_helpers,storage}.py`, `native/{_winlaunch_guard,_winlaunch}.py`)**: Extracted cohesive pure helper submodules from `single_diode.py`, `storage.py`, and `_winlaunch.py` with zero breaking API changes.
+
 ## v0.85.0 — Arbitrary multi-orientation complex roofs, bankable monthly calendar economics and fifth-wave slimming
 
 - **Arbitrary Multi-Orientation Roofs (`scene/{_roof_multi_orient,_roof_planes}.py`, `workflows/{_roof_multiplane,house_auto,design_selector_roof}.py`)**: Generalized `auto_layout.planes` and `site.planes` (`mode="roof_flush"`) to 2–8 arbitrary-orientation flat/sloped roof planes (3/4-face hip roofs, L-shaped dual-gable roofs, mixed flat+sloped roofs, and multi-building single-DXF sites), clustering planes within 0.5° into 1–8 native orientations with watertight slabs, strict `rotation_deg == -azimuth_deg` sign parity, and generalized 1–8 subarray multi-MPPT inverter allocation.

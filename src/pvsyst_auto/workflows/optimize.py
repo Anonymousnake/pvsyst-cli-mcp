@@ -543,8 +543,8 @@ def run_feasibility_study(
     bess_result: dict[str, Any] | None = None
     enforce_sharded_stage2_preflight(spec, sharding_summary)
     if bess_cfg:
-        if not tariff_cfg or not financial_cfg:
-            raise ValueError("spec.tariff and spec.financial are required when spec.bess_sizing is configured")
+        if (not tariff_cfg and not spec.get("calendar")) or not financial_cfg:
+            raise ValueError("spec.financial and either spec.tariff or spec.calendar are required when spec.bess_sizing is configured")
         verify_k = int(bess_cfg["verify_top_k"]) if bess_cfg.get("verify_top_k") is not None else 0
         pcs_capex_kw = float(bess_cfg["pcs_capex_per_kw"]) if bess_cfg.get("pcs_capex_per_kw") is not None else 0.0
         est_cli_calls += verify_k
@@ -553,7 +553,7 @@ def run_feasibility_study(
                 workspace=ws, cli=cli, store=store, baseline_csv=baseline_csv_path,
                 installed_dc_kw=installed_dc_kw or 100.0,
                 bess_kwh_values=bess_cfg["bess_kwh_values"], pcs_kw_values=bess_cfg["pcs_kw_values"],
-                tariff=tariff_cfg, financial=financial_cfg,
+                tariff=tariff_cfg, financial=financial_cfg, calendar=spec.get("calendar"),
                 strategies=bess_cfg.get("strategies"), load_profile=bess_cfg.get("load_profile"),
                 bess_params=bess_cfg.get("bess_params"), pcs_capex_per_kw=pcs_capex_kw,
                 rank_by=bess_cfg.get("rank_by") or "npv", verify_top_k=verify_k,

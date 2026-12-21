@@ -1,0 +1,467 @@
+"""Phased monthly-calendar BESS sizing evaluator (FiT -> TOU/self-consumption + demand charge)."""
+from __future__ import annotations
+
+from array import array
+import math
+from pathlib import Path
+from typing import Any
+
+from pvsyst_auto.engineering._bess_augmentation import build_bess_augmentation_plan
+from pvsyst_auto.engineering._economics_helpers import resolve_irr, resolve_year_opex
+from pvsyst_auto.engineering._economics_monthly import _month, prepare_calendar
+from pvsyst_auto.engineering._economics_monthly_bankable import settle_bankable_monthly
+from pvsyst_auto.engineering._economics_monthly_risk import _validate_financial, _validate_tariff
+from pvsyst_auto.engineering._economics_monthly_tou import _load_file, _load_rows
+from pvsyst_auto.engineering.economics import (
+    _battery_replacement_event,
+    _resolve_result_csv,
+    _resolve_system_capex,
+)
+from pvsyst_auto.workflows._bess_decision import rank_candidates, reconcile_bess
+from pvsyst_auto.workflows._bess_kernels import sweep_bess_batch_opt
+from pvsyst_auto.workflows._bess_opt_helpers import (
+    _candidate_grid,
+    _candidate_heatmap,
+    _dispatch_jobs,
+    _validate_sweep_inputs,
+)
+from pvsyst_auto.workflows.bess_dispatch import (
+    build_accounting_breakdown,
+    compute_demand_charge_savings,
+    compute_pareto_frontier,
+    resolve_monthly_tou_windows,
+    validate_bess_params,
+)
+
+
+def _payback(flows: list[float]) -> float | None:
+    if not flows:
+        return None
+    bal = flows[0]
+    if bal >= 0.0:
+        return 0.0
+    for idx, val in enumerate(flows[1:], 1):
+        if bal + val >= 0.0:
+            return (idx - 1 - bal / val) / 12.0 if val != 0.0 else None
+        bal += val
+    return None
+
+
+def _phase_tariff_dict(phase: dict[str, Any], demand_charge: dict[str, Any] | None) -> dict[str, Any]:
+    mode = phase["mode"]
+    if mode == "tou":
+        tar: dict[str, Any] = {
+            "mode": "tou",
+            "import_tariff": float(phase["import_tariff"]),
+            "feed_in_tariff": float(phase["feed_in_tariff"]),
+            "tou_schedule": list(phase["tou_periods"] or ()),
+        }
+        if demand_charge is not None:
+            tar["demand_charge"] = dict(demand_charge)
+        return tar
+    if mode == "self_consumption_flat":
+        tar = {
+            "mode": "self_consumption_flat",
+            "import_tariff": float(phase["import_tariff"]),
+            "feed_in_tariff": float(phase["feed_in_tariff"]),
+            "self_consumption_ratio": phase.get("self_consumption_ratio"),
+        }
+        if demand_charge is not None:
+            tar["demand_charge"] = dict(demand_charge)
+        return tar
+    return {
+        "mode": "feed_in",
+        "feed_in_tariff": float(phase["feed_in_tariff"]),
+        "import_tariff": 0.0,
+    }
+
+
+def _monthly_pv_shares(series: dict[str, Any]) -> tuple[list[float], list[float]]:
+    pv_kw = series["pv_kw"]
+    months = series["months"]
+    dt = float(series["dt_hours"])
+    by_m = [0.0] * 12
+    for kw, mo in zip(pv_kw, months):
+        if 1 <= int(mo) <= 12:
+            by_m[int(mo) - 1] += max(0.0, float(kw)) * dt
+    total = math.fsum(by_m)
+    shares = [v / total for v in by_m] if total > 1e-9 else [1.0 / 12.0] * 12
+    return by_m, shares
+
+
+def _evaluate_candidate_calendar_cashflow(
+    *,
+    timeline: dict[str, Any],
+    phase_sims: list[dict[str, Any]],
+    monthly_pv_kwh: list[float],
+    pv_shares: list[float],
+    fin_cfg: dict[str, Any],
+    dc_kw: float,
+    bess_kwh: float,
+    capex: float,
+    base_opex: float,
+    replacements: list[dict[str, Any]],
+) -> dict[str, Any]:
+    start, end = int(timeline["start"]), int(timeline["end"])
+    count = end - start + 1
+    rate = float(fin_cfg["discount_rate_pct"]) / 100.0
+    upfront = float(fin_cfg["upfront_opex"])
+    salvage_rate = float(fin_cfg["salvage_value_pct"]) / 100.0
+    deg1 = float(fin_cfg["first_year_degradation_pct"]) / 100.0
+    deg_ann = float(fin_cfg["annual_degradation_pct"]) / 100.0
+    deduction_factor = 1.0 - float(timeline["deduction"]) / 100.0
+
+    events: dict[int, float] = {}
+    for ev in replacements:
+        m_ev = min(count, 12 * int(ev["year"]))
+        events[m_ev] = events.get(m_ev, 0.0) + float(ev["cost"])
+
+    aug_summary: dict[str, Any] | None = None
+    if fin_cfg.get("bess_augmentation") is not None and bess_kwh > 0.0:
+        dis_list = [float(s.get("battery_discharge_kwh", 0.0)) for s in phase_sims if s.get("battery_discharge_kwh")]
+        annual_dis = (sum(dis_list) / len(dis_list)) if dis_list else None
+        aug_events, aug_summary = build_bess_augmentation_plan(
+            aug_cfg=fin_cfg["bess_augmentation"],
+            battery_kwh=bess_kwh,
+            battery_capex_per_kwh=fin_cfg.get("battery_capex_per_kwh"),
+            life=int(fin_cfg["project_life_years"]),
+            discount_rate_pct=float(fin_cfg["discount_rate_pct"]),
+            annual_discharge_kwh=annual_dis,
+            has_measured_discharge=annual_dis is not None,
+            full_replacement_events=[e for e in replacements if e.get("replaces_battery")],
+            currency=str(fin_cfg["currency"]),
+        )
+        for ev in aug_events:
+            m_ev = 12 * int(ev["year"])
+            if 1 <= m_ev <= count:
+                events[m_ev] = events.get(m_ev, 0.0) + float(ev["cost"])
+
+    flows = [-capex - upfront]
+    discounted = [-capex - upfront]
+    energy_pv = 0.0
+    cost_pv = capex + upfront
+    base_months: list[dict[str, Any]] = []
+    annual: list[dict[str, Any]] = []
+    phase_breakdown: list[dict[str, Any]] = []
+
+    for p_idx, phase in enumerate(timeline["plan"]):
+        sim = phase_sims[p_idx]
+        esc = phase["escalation"] if phase["escalation"] is not None else float(fin_cfg["tariff_escalation_pct"])
+        y1_energy_ben = float(sim.get("year1_gross_benefit", 0.0))
+        y1_dem_sav = float(sim.get("year1_demand_savings", 0.0))
+        sub = {
+            "label": phase["label"],
+            "mode": phase["mode"],
+            "start_month": _month(phase["start"]),
+            "end_month": _month(phase["stop"]),
+            "months": phase["stop"] - phase["start"] + 1,
+            "energy_kwh": 0.0,
+            "gross_benefit": 0.0,
+            "demand_savings": 0.0,
+        }
+        phase_breakdown.append(sub)
+        for date in range(phase["start"], phase["stop"] + 1):
+            m = date - start + 1
+            year = (m - 1) // 12 + 1
+            mo = date % 12
+            if (m - 1) % 12 == 0:
+                deg = (1.0 - deg1) * ((1.0 - deg_ann) ** (year - 1))
+                opex_m = resolve_year_opex(
+                    year,
+                    base_annual_opex=base_opex,
+                    opex_esc=float(fin_cfg["opex_escalation_pct"]) / 100.0,
+                    opex_tiers=fin_cfg["opex_tiers"],
+                    capex_total=capex,
+                    dc_kw=dc_kw,
+                ) / 12.0
+                annual.append({"year": year, "degradation_factor": deg, "energy_kwh": 0.0,
+                               "gross_benefit": 0.0, "demand_savings": 0.0, "opex": 0.0, "net_cashflow": 0.0})
+            price_scale = ((1.0 + esc / 100.0) ** (year - 1)) * deduction_factor
+            energy_m = monthly_pv_kwh[mo] * deg
+            share = pv_shares[mo]
+            if phase["mode"] == "feed_in":
+                gross_e = energy_m * float(phase["feed_in_tariff"]) * price_scale
+                dem_m = 0.0
+            else:
+                gross_e = y1_energy_ben * share * deg * price_scale
+                dem_m = (y1_dem_sav / 12.0) * deg * price_scale
+            gross_m = gross_e + dem_m
+            repl_m = events.get(m, 0.0)
+            salv_m = capex * salvage_rate if m == count else 0.0
+            net_m = gross_m - opex_m - repl_m + salv_m
+            disc = (1.0 + rate) ** (-m / 12.0)
+            flows.append(net_m)
+            discounted.append(net_m * disc)
+            energy_pv += energy_m * disc
+            cost_pv += (opex_m + repl_m - salv_m) * disc
+            sub["energy_kwh"] += energy_m
+            sub["gross_benefit"] += gross_m
+            sub["demand_savings"] += dem_m
+            yr = annual[-1]
+            yr["energy_kwh"] += energy_m
+            yr["gross_benefit"] += gross_m
+            yr["demand_savings"] += dem_m
+            yr["opex"] += opex_m
+            yr["net_cashflow"] += net_m
+            base_months.append({
+                "month_index": m,
+                "year": year,
+                "energy_kwh": energy_m,
+                "gross_benefit": gross_m,
+                "opex": opex_m,
+                "replacement_cost": repl_m,
+                "salvage_value": salv_m,
+                "net_cashflow": net_m,
+            })
+        sub["energy_kwh"] = round(sub["energy_kwh"], 2)
+        sub["gross_benefit"] = round(sub["gross_benefit"], 2)
+        sub["demand_savings"] = round(sub["demand_savings"], 2)
+
+    has_bankable = any(fin_cfg.get(k) is not None for k in ("vat", "cit", "financing"))
+    bankable = settle_bankable_monthly(base_months, annual, fin_cfg, capex, include=False) if has_bankable else {}
+    if bankable:
+        npv_val = float(bankable["npv"])
+        irr_pct = bankable.get("irr_pct")
+        simple_pb = bankable.get("simple_payback_years")
+        disc_pb = bankable.get("discounted_payback_years")
+    else:
+        npv_val = math.fsum(discounted)
+        irr, _, _ = resolve_irr(flows)
+        irr_pct = ((1.0 + irr) ** 12 - 1.0) * 100.0 if irr is not None else None
+        simple_pb = _payback(flows)
+        disc_pb = _payback(discounted)
+
+    first = annual[0]
+    out: dict[str, Any] = {
+        "capex_total": round(capex, 2),
+        "year1_gross_benefit": round(first["gross_benefit"], 2),
+        "year1_demand_savings": round(first["demand_savings"], 2),
+        "npv": round(npv_val, 2),
+        "irr_pct": round(irr_pct, 4) if irr_pct is not None else None,
+        "lcoe": round(cost_pv / energy_pv, 6) if energy_pv > 0.0 else None,
+        "simple_payback_years": round(simple_pb, 3) if simple_pb is not None else None,
+        "discounted_payback_years": round(disc_pb, 3) if disc_pb is not None else None,
+        "phase_breakdown": phase_breakdown,
+    }
+    if bankable.get("financing_summary") is not None:
+        out["financing_summary"] = bankable["financing_summary"]
+    if bankable.get("tax_summary") is not None:
+        out["tax_summary"] = bankable["tax_summary"]
+    if aug_summary is not None:
+        out["bess_augmentation_summary"] = aug_summary
+    return out
+
+
+def run_calendar_bess_sizing(
+    *,
+    workspace: Path | None,
+    baseline_csv: str | Path,
+    installed_dc_kw: float,
+    bess_kwh_values: list[float],
+    pcs_kw_values: list[float],
+    financial: dict[str, Any],
+    calendar: dict[str, Any],
+    strategies: list[str] | None,
+    load_profile: dict[str, Any] | None,
+    bess_params: dict[str, Any] | None,
+    pcs_capex_per_kw: float,
+    rank_by: str,
+    verify_top_k: int,
+    dry_run: bool,
+    verbose: bool,
+    load_series_fn: Any,
+) -> dict[str, Any]:
+    """Screen PV+BESS candidates over a multi-phase monthly calendar timeline."""
+    dc_kw, pcs_capex_kw, bess_grid, pcs_grid = _validate_sweep_inputs(
+        installed_dc_kw, pcs_capex_per_kw, rank_by, verify_top_k, dry_run, False, verbose,
+        bess_kwh_values, pcs_kw_values,
+    )
+    probe_sc = [{"battery_kwh": max(bess_grid), "csv_name": Path(baseline_csv).name}] if max(bess_grid) > 0.0 else None
+    timeline = prepare_calendar(calendar, financial, None, probe_sc)
+    assert timeline is not None
+    if verify_top_k > 0 and len(timeline["plan"]) > 1:
+        raise ValueError(
+            "Stage 2 native PVsystCLI storage verification cannot represent multi-phase calendar tariff switches "
+            "in one static variant; set verify_top_k=0 for multi-phase calendar BESS sizing"
+        )
+    fin_cfg = _validate_financial(financial)
+    bp = validate_bess_params(bess_params)
+    csv_path = _resolve_result_csv(workspace, baseline_csv)
+
+    cal_load_csv = calendar.get("load_profile_csv")
+    eff_load = load_profile
+    cal_load_kw: array | None = None
+
+    def _load_phase_series(tar_cfg: dict[str, Any]) -> dict[str, Any]:
+        nonlocal cal_load_kw
+        s = load_series_fn(csv_path, tariff=tar_cfg, load_profile=eff_load, workspace=workspace, load_clipping=False)
+        if eff_load is None and cal_load_csv is not None:
+            if cal_load_kw is None:
+                lpath = _load_file(workspace, cal_load_csv)
+                dt = float(s["dt_hours"])
+                rows_l = list(_load_rows(lpath))
+                n_rows = len(s["pv_kw"])
+                if len(rows_l) != n_rows:
+                    raise ValueError(f"calendar.load_profile_csv ({cal_load_csv}) row count {len(rows_l)} != PV CSV rows {n_rows}")
+                cal_load_kw = array("d", (
+                    max(0.0, float(n) * (scale if is_power else (scale / dt if dt > 0 else scale)))
+                    for _, n, (scale, is_power), _ in rows_l
+                ))
+            s = dict(s, load_kw=cal_load_kw)
+        return s
+
+    has_tou = any(p["mode"] == "tou" for p in timeline["plan"])
+    strat_list = list(strategies) if strategies else (["tou_arbitrage"] if has_tou else ["self_consumption"])
+    grid_specs = _candidate_grid(strat_list, bess_grid, pcs_grid, None)
+    allow_grid_default = bool(bp["allow_grid_charging"])
+    legacy_jobs, _, main_job_refs, pv_job_refs = _dispatch_jobs(grid_specs, allow_grid_default)
+
+    neutral_tar = _validate_tariff({"mode": "feed_in", "feed_in_tariff": 0.0, "import_tariff": 0.0})
+    base_series = _load_phase_series(neutral_tar)
+    monthly_pv_kwh, pv_shares = _monthly_pv_shares(base_series)
+    total_pv_y1 = math.fsum(monthly_pv_kwh)
+
+    dc_cfg_raw = calendar.get("demand_charge")
+    phase_main_sims: list[list[dict[str, Any]]] = []
+    phase_pv_sims: list[list[dict[str, Any]]] = []
+    for phase in timeline["plan"]:
+        if phase["mode"] == "feed_in":
+            fit_rev = total_pv_y1 * float(phase["feed_in_tariff"])
+            stub = {
+                "year1_energy_kwh": total_pv_y1,
+                "year1_gross_benefit": fit_rev,
+                "year1_demand_savings": 0.0,
+                "self_consumption_pct": 0.0,
+                "battery_charge_kwh": 0.0,
+                "battery_discharge_kwh": 0.0,
+                "equivalent_full_cycles": 0.0,
+                "avg_monthly_peak_reduction_kw": 0.0,
+                "grid_to_bat_kwh": 0.0,
+            }
+            phase_main_sims.append([dict(stub) for _ in grid_specs])
+            phase_pv_sims.append([dict(stub) for _ in grid_specs])
+            continue
+        p_tar_raw = _phase_tariff_dict(phase, dc_cfg_raw)
+        p_tar_cfg = _validate_tariff(p_tar_raw)
+        p_windows, _ = resolve_monthly_tou_windows(
+            tariff=p_tar_raw, tar_cfg=p_tar_cfg, bess_params=bp, max_pcs=max(pcs_grid),
+        )
+        p_series = _load_phase_series(p_tar_cfg)
+        ch_h, dis_h = p_windows[(1, "weekday")]
+        batch = sweep_bess_batch_opt(
+            series=p_series, tariff=p_tar_cfg, bess_params=bp, windows=p_windows,
+            charge_hours=ch_h, discharge_hours=dis_h, jobs=legacy_jobs,
+            compute_demand_charge_savings=compute_demand_charge_savings,
+        )
+        mains: list[dict[str, Any]] = []
+        pvs: list[dict[str, Any]] = []
+        for idx_g in range(len(grid_specs)):
+            m_ref = main_job_refs[idx_g]
+            p_ref = pv_job_refs[idx_g]
+            s_main = batch[m_ref[1]]
+            s_pv = batch[p_ref[1]] if (p_ref is not None and allow_grid_default) else s_main
+            mains.append(s_main)
+            pvs.append(s_pv)
+        phase_main_sims.append(mains)
+        phase_pv_sims.append(pvs)
+
+    # Pick representative storage-active phase index for telemetry metrics
+    active_p = next((i for i, p in enumerate(timeline["plan"]) if p["mode"] != "feed_in"), 0)
+    candidates: list[dict[str, Any]] = []
+    for idx_g, (strat, b_kwh, eff_pcs, lbl, _unit_cnt) in enumerate(grid_specs):
+        capex = _resolve_system_capex(
+            fin_cfg, dc_kw=dc_kw, battery_kwh=b_kwh, pcs_kw=eff_pcs, pcs_capex_per_kw=pcs_capex_kw,
+        )
+        base_opex = dc_kw * float(fin_cfg["opex_per_kw_year"]) + capex * (float(fin_cfg["opex_pct_capex"]) / 100.0)
+        reps = list(fin_cfg["replacement_events"])
+        bat_rep = _battery_replacement_event(fin_cfg, battery_kwh=b_kwh, is_pv_only=(b_kwh == 0.0))
+        if bat_rep is not None:
+            reps.append(bat_rep)
+
+        sims_main = [phase_main_sims[p][idx_g] for p in range(len(timeline["plan"]))]
+        sims_pv = [phase_pv_sims[p][idx_g] for p in range(len(timeline["plan"]))]
+        fin_m = _evaluate_candidate_calendar_cashflow(
+            timeline=timeline, phase_sims=sims_main, monthly_pv_kwh=monthly_pv_kwh, pv_shares=pv_shares,
+            fin_cfg=fin_cfg, dc_kw=dc_kw, bess_kwh=b_kwh, capex=capex, base_opex=base_opex, replacements=reps,
+        )
+        rep_sim = sims_main[active_p]
+        row: dict[str, Any] = {
+            "label": lbl,
+            "strategy": "pv_only" if b_kwh == 0.0 else strat,
+            "bess_kwh": b_kwh,
+            "pcs_kw": eff_pcs,
+            "capex_total": fin_m["capex_total"],
+            "year1_gross_benefit": fin_m["year1_gross_benefit"],
+            "year1_demand_savings": fin_m["year1_demand_savings"],
+            "npv": fin_m["npv"],
+            "irr_pct": fin_m["irr_pct"],
+            "lcoe": fin_m["lcoe"],
+            "simple_payback_years": fin_m["simple_payback_years"],
+            "discounted_payback_years": fin_m["discounted_payback_years"],
+            "self_consumption_pct": rep_sim["self_consumption_pct"],
+            "battery_charge_kwh": rep_sim["battery_charge_kwh"],
+            "battery_discharge_kwh": rep_sim["battery_discharge_kwh"],
+            "equivalent_full_cycles": rep_sim["equivalent_full_cycles"],
+            "avg_monthly_peak_reduction_kw": rep_sim["avg_monthly_peak_reduction_kw"],
+            "grid_to_bat_kwh": rep_sim.get("grid_to_bat_kwh", 0.0),
+            "phase_breakdown": fin_m["phase_breakdown"],
+        }
+        if fin_m.get("financing_summary") is not None:
+            row["financing_summary"] = fin_m["financing_summary"]
+        if fin_m.get("tax_summary") is not None:
+            row["tax_summary"] = fin_m["tax_summary"]
+        if fin_m.get("bess_augmentation_summary") is not None:
+            row["bess_augmentation_summary"] = fin_m["bess_augmentation_summary"]
+        if b_kwh > 0.0:
+            fin_pv = (
+                fin_m
+                if not allow_grid_default
+                else _evaluate_candidate_calendar_cashflow(
+                    timeline=timeline, phase_sims=sims_pv, monthly_pv_kwh=monthly_pv_kwh, pv_shares=pv_shares,
+                    fin_cfg=fin_cfg, dc_kw=dc_kw, bess_kwh=b_kwh, capex=capex, base_opex=base_opex, replacements=reps,
+                )
+            )
+            row["accounting_breakdown"] = build_accounting_breakdown(rep_sim, fin_m, sims_pv[active_p], fin_pv)
+        candidates.append(row)
+
+    metric_key = "irr_pct" if rank_by == "irr" else rank_by
+    ranked = rank_candidates(candidates, metric_key)
+    for r_i, item in enumerate(ranked, start=1):
+        item["rank"] = r_i
+    best = ranked[0]
+    pareto = compute_pareto_frontier(ranked)
+    heatmap = _candidate_heatmap(best, strat_list, bess_grid, pcs_grid, ranked, metric_key, rank_by)
+
+    out_payload: dict[str, Any] = {
+        "status": "completed",
+        "dry_run": dry_run,
+        "calendar_mode": True,
+        "baseline_csv": csv_path.name,
+        "installed_dc_kw": dc_kw,
+        "currency": fin_cfg["currency"],
+        "rank_by": rank_by,
+        "evaluated_count": len(ranked),
+        "best": best,
+        "pareto_frontier": pareto,
+        "heatmap": heatmap,
+        "calendar_summary": {
+            "commissioning_month": _month(timeline["start"]),
+            "end_month": _month(timeline["end"]),
+            "total_months": int(timeline["end"]) - int(timeline["start"]) + 1,
+            "phase_count": len(timeline["plan"]),
+            "phases": [
+                {"label": p["label"], "mode": p["mode"], "start_month": _month(p["start"]), "end_month": _month(p["stop"])}
+                for p in timeline["plan"]
+            ],
+        },
+        "candidates": ranked,
+        "stage2_verification": {
+            "status": "skipped",
+            "verify_top_k": verify_top_k,
+            "planned_variants": [],
+            "verified_comparisons": [],
+        },
+    }
+    reconcile_bess(out_payload, workspace=workspace, baseline=csv_path, tariff=neutral_tar, financial=financial)
+    from pvsyst_auto._response_compact import compact_bess_response
+    return compact_bess_response(out_payload, verbose=verbose)
