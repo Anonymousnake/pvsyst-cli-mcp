@@ -29,14 +29,28 @@ fn validate_finite(v: f64, name: &str) -> PyResult<f64> {
     Ok(v)
 }
 
+#[inline]
+fn validate_rp_exp(v: f64) -> PyResult<()> {
+    if !v.is_finite() || v < 0.0 {
+        return Err(PyValueError::new_err("rp_exp must be non-negative and finite"));
+    }
+    Ok(())
+}
+
 /// Solve implicit single-diode equation I = Iph - I0*(exp((V+I*Rs)/a) - 1) - (V+I*Rs)/Rsh
 /// via damped Newton-Raphson (matches `_physics_calib.py:_eval_iv_current` to < 1e-11 A).
 #[inline]
 pub(crate) fn eval_iv_current_inner(v: f64, i_ph: f64, i_0: f64, a_mod: f64, rs: f64, r_sh: f64) -> f64 {
+    if !i_ph.is_finite() {
+        return 0.0;
+    }
     if v < 0.0 {
         return i_ph;
     }
     let mut i_val = (i_ph - v / r_sh).max(0.0);
+    if !i_val.is_finite() {
+        return 0.0;
+    }
     let inv_a = 1.0 / a_mod;
     let inv_rsh = 1.0 / r_sh;
     for _ in 0..30 {
@@ -44,8 +58,15 @@ pub(crate) fn eval_iv_current_inner(v: f64, i_ph: f64, i_0: f64, a_mod: f64, rs:
         let exp_term = arg.exp();
         let f = i_ph - i_0 * (exp_term - 1.0) - (v + i_val * rs) * inv_rsh - i_val;
         let df = -i_0 * (rs * inv_a) * exp_term - (rs * inv_rsh) - 1.0;
+        if !f.is_finite() || !df.is_finite() || df.abs() < 1e-30 {
+            // Do not turn an undefined Newton step into positive modeled power.
+            return 0.0;
+        }
         let step = f / df;
         let i_next = i_val - step;
+        if !i_next.is_finite() {
+            return 0.0;
+        }
         if (i_next - i_val).abs() <= 1e-10 * i_val.abs().max(1.0) {
             return i_next;
         }
@@ -78,13 +99,18 @@ pub(crate) fn simulate_single_diode_pmp_inner(
     let g_ratio = (g_wm2 / 1000.0).max(1e-4);
     let gamma_t = (gamma_ref + mu_gamma * dt).max(0.5);
     let a_mod_t = gamma_t * (n_cells_s as f64) * (t_k / Q_OVER_K);
-    let exp_1 = (-rp_exp).exp();
-    let rp_base = if (1.0 - exp_1).abs() > 1e-9 {
-        (r_sh_stc - rp_0 * exp_1) / (1.0 - exp_1)
+    let r_sh_g = if rp_exp.is_finite() && rp_exp >= 0.0 {
+        let exp_1 = (-rp_exp).exp();
+        let rp_base = if (1.0 - exp_1).abs() > 1e-9 {
+            (r_sh_stc - rp_0 * exp_1) / (1.0 - exp_1)
+        } else {
+            r_sh_stc
+        };
+        let value = rp_base + (rp_0 - rp_base) * (-rp_exp * g_ratio).exp();
+        if value.is_finite() { value } else { r_sh_stc }
     } else {
         r_sh_stc
-    };
-    let r_sh_g = (rp_base + (rp_0 - rp_base) * (-rp_exp * g_ratio).exp()).max(1e-3);
+    }.max(1e-3);
     let i_ph_ref = isc_stc * (1.0 + rs / r_sh_stc);
     let i_ph = g_ratio * (i_ph_ref + mu_isc_a_per_c * dt).max(1e-6);
 
@@ -568,7 +594,7 @@ pub fn simulate_single_diode_pmp_rs(
     }
     validate_pos_finite(r_sh_stc, "r_sh_stc")?;
     validate_pos_finite(rp_0, "rp_0")?;
-    validate_finite(rp_exp, "rp_exp")?;
+    validate_rp_exp(rp_exp)?;
     validate_pos_finite(i_0_ref, "i_0_ref")?;
     validate_finite(mu_isc_a_per_c, "mu_isc_a_per_c")?;
     validate_pos_finite(eg_ev, "eg_ev")?;
@@ -610,7 +636,7 @@ pub fn calibrate_low_light_200_rs(
     }
     validate_pos_finite(r_sh, "r_sh")?;
     validate_pos_finite(rp_0, "rp_0")?;
-    validate_finite(rp_exp, "rp_exp")?;
+    validate_rp_exp(rp_exp)?;
     validate_finite(mu_isc_a_per_c, "mu_isc_a_per_c")?;
 
     py.allow_threads(|| {
@@ -694,7 +720,7 @@ pub fn calibrate_mu_gamma_rs(
     }
     validate_pos_finite(r_sh, "r_sh")?;
     validate_pos_finite(rp_0, "rp_0")?;
-    validate_finite(rp_exp, "rp_exp")?;
+    validate_rp_exp(rp_exp)?;
     validate_pos_finite(i_0_ref, "i_0_ref")?;
     validate_finite(mu_isc_a_per_c, "mu_isc_a_per_c")?;
 
@@ -782,7 +808,7 @@ pub fn fit_single_diode_iec61853_lm_rs(
     validate_pos_finite(gamma_init, "gamma_init")?;
     validate_pos_finite(rs_init, "rs_init")?;
     validate_finite(mu_gamma_init, "mu_gamma_init")?;
-    validate_finite(rp_exp, "rp_exp")?;
+    validate_rp_exp(rp_exp)?;
     validate_pos_finite(eg_ev, "eg_ev")?;
     if max_iter == 0 || max_iter > 500 {
         return Err(PyValueError::new_err("max_iter must be in 1..500"));
@@ -852,4 +878,31 @@ pub fn fit_single_diode_iec61853_lm_rs(
         res.converged,
         res.per_point_errors_pct,
     ))
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn overflowing_diode_current_remains_finite() {
+        let i = eval_iv_current_inner(50.0, 10.0, f64::MAX, 1.0, 0.3, 500.0);
+        assert!(i.is_finite());
+        let (p, v, i) = simulate_single_diode_pmp_inner(1000.0, 50.0, 45.0, 10.0,
+            60, 1.0, 0.0, 0.3, 500.0, 800.0, 5.5, f64::MAX, 0.0, EG_SI_EV);
+        assert!(p.is_finite() && v.is_finite() && i.is_finite());
+    }
+
+    #[test]
+    fn invalid_exponent_uses_stc_shunt_internally_and_is_rejected_at_boundary() {
+        let simulate = |rp0, exp| simulate_single_diode_pmp_inner(200.0, 25.0, 45.0,
+            10.0, 60, 1.0, 0.0, 0.3, 500.0, rp0, exp, 1e-10, 0.0, EG_SI_EV);
+        let reference = simulate(500.0, 0.0);
+        assert!(reference.0.is_finite() && reference.0 > 0.0);
+        for exp in [-1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(simulate(1000.0, exp), reference);
+        }
+        assert!(simulate_single_diode_pmp_rs(200.0, 25.0, 45.0, 10.0, 60, 1.0,
+            0.0, 0.3, 500.0, 1000.0, -1.0, 1e-10, 0.0, EG_SI_EV).is_err());
+    }
 }

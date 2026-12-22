@@ -1000,14 +1000,8 @@ pub fn dispatch_dc_coupled_rs(
                     let mut max_g_kw = rem_pcs.min(ac_limit_kw).min(room_ac_kw);
                     if has_load && (has_dc || peak_limit_cfg.is_some()) {
                         let base_pk = base_month_peaks[m];
-                        let cap_pk = if peak_limit_cfg.is_some() && base_pk > 0.0 {
-                            peak_limit.min(base_pk)
-                        } else if peak_limit_cfg.is_some() {
-                            peak_limit
-                        } else {
-                            base_pk
-                        };
-                        let headroom = (cap_pk * margin - net_load).max(0.0);
+                        let eff_ceil = dc_charge_ceiling(base_pk, margin, has_dc, peak_limit_cfg);
+                        let headroom = (eff_ceil - net_load).max(0.0);
                         max_g_kw = max_g_kw.min(headroom);
                     }
                     if max_g_kw > 0.0 {
@@ -1133,4 +1127,28 @@ pub fn dispatch_dc_coupled_rs(
             act_month_peaks.to_vec(),
         )
     }))
+}
+
+#[inline]
+fn dc_charge_ceiling(base_pk: f64, margin: f64, has_dc: bool, peak_limit_cfg: Option<f64>) -> f64 {
+    let base_ceil = base_pk * margin;
+    if has_dc && base_pk > 0.0 {
+        peak_limit_cfg.map_or(base_ceil, |limit| limit.min(base_ceil))
+    } else {
+        peak_limit_cfg.unwrap_or(base_ceil)
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_grid_charge_ceiling_is_not_scaled_by_demand_margin() {
+        assert_eq!(dc_charge_ceiling(100.0, 0.8, true, Some(60.0)), 60.0);
+        assert_eq!(dc_charge_ceiling(100.0, 0.8, true, Some(90.0)), 80.0);
+        assert_eq!(dc_charge_ceiling(100.0, 0.8, false, Some(90.0)), 90.0);
+        assert_eq!(dc_charge_ceiling(0.0, 0.8, true, Some(60.0)), 60.0);
+        assert_eq!(dc_charge_ceiling(100.0, 0.8, true, None), 80.0);
+    }
 }

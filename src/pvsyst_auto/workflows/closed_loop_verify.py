@@ -128,6 +128,7 @@ def run_closed_loop_verification(
         or (gate_b["red_count"] == gate_a["red_count"] and gate_b["yellow_count"] < gate_a["yellow_count"])
         or (
             gate_b["red_count"] == gate_a["red_count"]
+            and gate_b["yellow_count"] <= gate_a["yellow_count"]
             and trig_a is not None
             and trig_b is not None
             and trig_b < trig_a

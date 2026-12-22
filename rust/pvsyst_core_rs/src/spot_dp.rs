@@ -602,7 +602,7 @@ fn run_spot_dp_core(
         };
 
         for t in 0..n {
-            let c_val = if is_dc_coupled { clipped_kw[t] } else { 0.0 };
+            let c_val = if is_dc_coupled { clipped_kw.get(t).copied().unwrap_or(0.0) } else { 0.0 };
             let ev = eval_step(
                 0.0,
                 pv_kw[t],
@@ -716,7 +716,7 @@ fn run_spot_dp_core(
 
         for t in (0..n).rev() {
             let pv_pos = pv_kw[t].max(0.0);
-            let clip_pos = if is_dc_coupled { clipped_kw[t].max(0.0) } else { 0.0 };
+            let clip_pos = if is_dc_coupled { clipped_kw.get(t).copied().unwrap_or(0.0).max(0.0) } else { 0.0 };
             let load_pos = if has_load { load_kw[t].max(0.0) } else { 0.0 };
             let imp_r = imp_rates[t];
             let exp_r = exp_rates[t];
@@ -777,7 +777,7 @@ fn run_spot_dp_core(
         let mut rem_dn = vec![0usize; n + 1];
         for t in (0..n).rev() {
             let pv_raw = pv_kw[t].max(0.0);
-            let clip_raw = if is_dc_coupled { clipped_kw[t].max(0.0) } else { 0.0 };
+            let clip_raw = if is_dc_coupled { clipped_kw.get(t).copied().unwrap_or(0.0).max(0.0) } else { 0.0 };
             let (pv_pos, clip_pos) = if is_dc_coupled && ac_limit_kw > 0.0 && pv_raw > ac_limit_kw {
                 (ac_limit_kw, clip_raw + (pv_raw - ac_limit_kw) * inv_eta_inv)
             } else {
@@ -855,7 +855,7 @@ fn run_spot_dp_core(
                     let cone_lo = init_idx.saturating_sub(rem_up[t + 1]);
                     let cone_hi = init_idx.saturating_add(rem_dn[t + 1]).min(m_states - 1);
                     let pv_pos = pv_kw[t].max(0.0);
-                    let clip_pos = if is_dc_coupled { clipped_kw[t].max(0.0) } else { 0.0 };
+                    let clip_pos = if is_dc_coupled { clipped_kw.get(t).copied().unwrap_or(0.0).max(0.0) } else { 0.0 };
                     let load_pos = if has_load { load_kw[t].max(0.0) } else { 0.0 };
                     let imp_r = imp_rates[t];
                     let exp_r = exp_rates[t];
@@ -975,7 +975,7 @@ fn run_spot_dp_core(
     let mut cur = init_idx;
     for t in 0..n {
         let nxt = chosen_next[t];
-        let c_val = if is_dc_coupled { clipped_kw[t] } else { 0.0 };
+        let c_val = if is_dc_coupled { clipped_kw.get(t).copied().unwrap_or(0.0) } else { 0.0 };
         let ev = eval_step(
             soc_grid[nxt] - soc_grid[cur],
             pv_kw[t],
@@ -1391,4 +1391,28 @@ pub fn sweep_spot_bess_batch_rs(
         out.push(outcome_to_pydict(py, o, false)?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn dc_missing_clip_is_zero_for_idle_full_and_rolling_dispatch() {
+        for (capacity, rolling) in [(0.0, false), (4.0, false), (4.0, true)] {
+            let run = |clipped: &[f64]| run_spot_dp_core(
+                1.0, &[1; 4], &[0.0, 2.0, 1.0, 0.0], clipped, &[1.0; 4],
+                &[0.1, 0.2, 0.4, 0.5], &[0.05; 4], &[0.05; 4],
+                capacity, 2.0, 0.0, 1.0, 0.5, 0.9, true, 0.95, 0.96, 3.0,
+                true, true, 0.0, false, 0.0, 5.0, 0.0, 0, 0.0, 0.0,
+                rolling, 9, 3, 1, true,
+            ).unwrap();
+            let absent = run(&[]);
+            let zeros = run(&[0.0; 4]);
+            assert_eq!(absent.baseline_clipped_kwh, 0.0);
+            assert_eq!(absent.year1_energy_benefit, zeros.year1_energy_benefit);
+            assert_eq!(absent.bess_kw_series, zeros.bess_kw_series);
+            assert_eq!(absent.soc_pct_series, zeros.soc_pct_series);
+        }
+    }
 }

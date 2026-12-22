@@ -189,6 +189,9 @@ def _validate_request(store, *, requested, generator_updates, dry_run, add_utf8_
     has_core_edit = (any(changes for changes, _ in requested) or generator_updates is not None
                      or power_sharing_enabled is not None or independent_mppt_enabled is not None)
     active = [(p, lbl, v) for p, lbl, _, v in _EXCLUSIVE_CONTROLS if control_params.get(p) is not None]
+    for param_key, _, _ in active:
+        if param_key != "ageing_enabled" and not isinstance(control_params[param_key], dict):
+            raise ValueError(f"{param_key} must be an object")
     if active and (has_core_edit or (len(active) > 1 and not all(p in _COMPOSABLE_CONTROLS for p, _, _ in active))):
         _, label, verb = active[0]
         if any(p == "system_unavailability_updates" for p, _, _ in active):

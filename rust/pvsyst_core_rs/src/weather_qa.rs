@@ -294,10 +294,11 @@ pub fn inspect_weather_csv_rows_rs(
     }
 
     let step_u16 = resolved_step.max(1);
-    let slots_per_day = (1440usize) / (step_u16 as usize);
+    let use_bitset = resolved_step > 0 && resolved_step <= 1440 && 1440 % resolved_step == 0;
+    let slots_per_day = if use_bitset { 1440usize / step_u16 as usize } else { 0 };
     let bitset_year_hint = expected_year.or(meta_year);
     let max_slots = 366usize * slots_per_day;
-    let mut bitset: Vec<u64> = vec![0u64; (max_slots + 63) / 64];
+    let mut bitset = if use_bitset { vec![0u64; (max_slots + 63) / 64] } else { Vec::new() };
     let mut active_bitset_year: Option<u16> = bitset_year_hint;
     let mut extra_seen: HashSet<u64> = HashSet::new();
     let mut unique_count = 0usize;
@@ -426,11 +427,10 @@ pub fn inspect_weather_csv_rows_rs(
                 if active_bitset_year.is_none() {
                     active_bitset_year = Some(y);
                 }
-                let is_dup = if active_bitset_year == Some(y) && (mn as u16) % step_u16 == 0 {
+                let min_of_day = (hr as u16) * 60 + mn as u16;
+                let is_dup = if use_bitset && active_bitset_year == Some(y) && min_of_day % step_u16 == 0 {
                     let doy = day_of_year_0(y, m, d);
-                    let slot = doy * slots_per_day
-                        + (hr as usize) * (60 / (step_u16 as usize))
-                        + ((mn as usize) / (step_u16 as usize));
+                    let slot = doy * slots_per_day + (min_of_day / step_u16) as usize;
                     let word = slot >> 6;
                     let mask = 1u64 << (slot & 63);
                     let already = (bitset[word] & mask) != 0;
@@ -452,6 +452,7 @@ pub fn inspect_weather_csv_rows_rs(
                 if prev_key.is_some_and(|p| key <= p) {
                     out_of_order += 1;
                 }
+                // Python reports off-grid by minute-of-hour, independently of coverage.
                 if (mn as u16) % step_u16 != 0 {
                     off_grid += 1;
                 }
@@ -549,30 +550,30 @@ pub fn inspect_weather_csv_rows_rs(
 
     if let Some(y) = resolved_year {
         let days = if is_leap(y) { 366usize } else { 365usize };
-        expected_rows = days * slots_per_day;
-        let use_bitset = active_bitset_year == Some(y);
-        let steps_per_hr = 60usize / (step_u16 as usize);
+        // Python enumerates a fixed count of steps from Jan 1, not a new grid each hour.
+        expected_rows = if resolved_step == 0 { 0 } else { days * (1440 / step_u16 as usize) };
+        let covered_by_bitset = use_bitset && active_bitset_year == Some(y);
         let mut slot = 0usize;
+        let mut day_start = 0usize;
         for m in 1u8..=12 {
-            let dim = days_in_month(y, m);
-            for d in 1u8..=dim {
-                for hr in 0u8..24 {
-                    for s_i in 0..steps_per_hr {
-                        let mn = (s_i * (step_u16 as usize)) as u8;
-                        let present = if use_bitset {
-                            (bitset[slot >> 6] & (1u64 << (slot & 63))) != 0
-                        } else {
-                            extra_seen.contains(&encode_ts(y, m, d, hr, mn))
-                        };
-                        if !present {
-                            missing_count += 1;
-                            if missing_examples.len() < 12 {
-                                missing_examples.push(format!("{y:04}-{m:02}-{d:02} {hr:02}:{mn:02}:00"));
-                            }
+            for d in 1u8..=days_in_month(y, m) {
+                while slot < expected_rows && slot * (step_u16 as usize) < day_start + 1440 {
+                    let minute = slot * (step_u16 as usize) - day_start;
+                    let (hr, mn) = ((minute / 60) as u8, (minute % 60) as u8);
+                    let present = if covered_by_bitset {
+                        (bitset[slot >> 6] & (1u64 << (slot & 63))) != 0
+                    } else {
+                        extra_seen.contains(&encode_ts(y, m, d, hr, mn))
+                    };
+                    if !present {
+                        missing_count += 1;
+                        if missing_examples.len() < 12 {
+                            missing_examples.push(format!("{y:04}-{m:02}-{d:02} {hr:02}:{mn:02}:00"));
                         }
-                        slot += 1;
                     }
+                    slot += 1;
                 }
+                day_start += 1440;
             }
         }
         let matched = expected_rows.saturating_sub(missing_count);
@@ -637,4 +638,37 @@ pub fn inspect_weather_csv_rows_rs(
             issue_count,
         ),
     )))
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    fn inspect(step: u16, csv: &str) -> WeatherQaResult {
+        inspect_weather_csv_rows_rs(csv, 0, ',', 4, 100, step, Some(2023), None,
+            None, 0, 1, 2, Some(3), vec![], None, None, 0, 0)
+            .unwrap().unwrap()
+    }
+
+    #[test]
+    fn multi_day_step_uses_timestamp_set() {
+        let (counts, coverage, _) = inspect(2880, "1,1,0,0\n1,1,1,0\n1,1,1,0\n");
+        assert_eq!(counts.1, 1);
+        assert_eq!((coverage.0, coverage.1, coverage.2), (0, 0, 2));
+    }
+
+    #[test]
+    fn cross_hour_slots_do_not_alias_and_off_grid_matches_python() {
+        for (step, csv, matched, off_grid) in [
+            (90, "1,1,0,0\n1,1,1,30\n1,1,2,0\n1,1,3,0\n1,1,3,0\n", 3, 1),
+            (45, "1,1,0,45\n1,1,1,0\n1,1,1,30\n1,1,3,0\n1,1,3,0\n", 3, 1),
+            (100, "1,1,0,0\n1,1,1,40\n1,2,1,0\n1,2,1,0\n", 3, 1),
+        ] {
+            let (counts, coverage, _) = inspect(step, csv);
+            assert_eq!((counts.1, counts.3), (1, off_grid));
+            assert_eq!(coverage.0, 365 * (1440 / step as usize));
+            assert_eq!(coverage.0 - coverage.1, matched);
+            assert_eq!(coverage.2, counts.0 - 1 - matched);
+        }
+    }
 }

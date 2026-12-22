@@ -109,6 +109,26 @@ def allocate_uneven_mppt_subarrays(
             p_low = round(ac_kw_per_inverter - rem_mppts * p_high, 2)
         elif rem_mppts == 1:
             p_high = round(ac_kw_per_inverter - low_mppts * p_low, 2)
+        else:
+            # Work in whole cents so the exact-sum test has no float tolerance.
+            target = round(100 * round(ac_kw_per_inverter, 2))
+            high, low = round(100 * p_high), round(100 * p_low)
+            best = min(
+                ((abs(dh) + abs(dl), high + dh, low + dl)
+                 for dh in range(-3, 4) for dl in range(-3, 4)
+                 if high + dh > 0 and low + dl > 0
+                 and rem_mppts * (high + dh) + low_mppts * (low + dl) == target),
+                default=None,
+            )
+            if best is not None:
+                _, high, low = best
+                p_high, p_low = high / 100, low / 100
+            else:
+                # The channel counts may have no exact solution in cents.
+                p_high = round(ac_kw_per_inverter * (s_high / s_shared), 4)
+                p_low = round((ac_kw_per_inverter - rem_mppts * p_high) / low_mppts, 4)
+                if abs(rem_mppts * p_high + low_mppts * p_low - ac_kw_per_inverter) >= 1e-3:
+                    raise ValueError("Shared MPPT nominal AC allocation cannot conserve inverter power")
         if p_high <= 0 or p_low <= 0:
             raise ValueError("Shared MPPT nominal AC allocation must remain positive")
         out.append({

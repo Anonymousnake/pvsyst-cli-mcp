@@ -160,6 +160,7 @@ def validate_edit_payload(edit: Any) -> tuple[str | None, list[dict[str, Any]], 
         elif op_name == "add_obstacle":
             if not isinstance(raw["obstacle"], dict) or not _is_nonempty_str(raw["obstacle"].get("name")):
                 diags.append(ModelingDiagnostic(PHYSICAL_INFEASIBLE, f"{path}.obstacle", "invalid_edit: add_obstacle requires an obstacle object with a non-empty 'name'."))
+                continue
 
         # Conflict checks
         if op_name in ("set_row_pitch", "set_gcr"):
@@ -174,7 +175,9 @@ def validate_edit_payload(edit: Any) -> tuple[str | None, list[dict[str, Any]], 
             else:
                 seen_pitch_or_gcr = idx
         elif op_name in ("set_obstacle_height", "remove_obstacle", "add_obstacle"):
-            oname = raw["obstacle"]["name"] if (op_name == "add_obstacle" and isinstance(raw.get("obstacle"), dict)) else str(raw.get("obstacle", ""))
+            oname = raw["obstacle"]["name"] if op_name == "add_obstacle" else raw["obstacle"]
+            if not _is_nonempty_str(oname):
+                continue  # Already diagnosed above; invalid names are not conflict targets.
             if oname in removed_obstacles or (op_name == "remove_obstacle" and oname in touched_obstacles):
                 prev = removed_obstacles.get(oname, touched_obstacles.get(oname))
                 diags.append(

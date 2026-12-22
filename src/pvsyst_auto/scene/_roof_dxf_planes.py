@@ -257,6 +257,8 @@ def resolve_dxf_multiplane_bundle(
     specs = cfg.get("planes")
     if not isinstance(specs, list):
         raise ValueError("planes must be a list")
+    if any(not isinstance(p, dict) for p in specs):
+        raise ValueError("Each roof plane must be an object")
     obstacle_layers, exclusion_layers = _validate_dxf_role_layers(cfg, specs)
     if obstacle_layers or exclusion_layers:
         if not cfg.get("dxf_name"):
@@ -276,14 +278,10 @@ def resolve_dxf_multiplane_bundle(
     if is_reparse_point(path) or is_reparse_point(path.parent):
         raise ValueError("DXF source must not use symbolic links")
     _, raw = read_bounded_cad_bytes(workspace, name, ".dxf")
-    wanted = {
-        str(p["dxf_layer"]).casefold()
-        for p in specs
-        if isinstance(p, dict) and p.get("dxf_layer") is not None
-    }
-    if any(not isinstance(p, dict) or not isinstance(p.get("dxf_layer"), str) or not p["dxf_layer"].strip()
-           for p in specs if isinstance(p, dict) and p.get("dxf_layer") is not None):
+    layers = [p["dxf_layer"] for p in specs if p.get("dxf_layer") is not None]
+    if any(not isinstance(layer, str) or not layer.strip() for layer in layers):
         raise ValueError("dxf_layer must be a nonempty layer name")
+    wanted = {layer.casefold() for layer in layers}
     if not wanted:
         raise ValueError("dxf_layers requires at least one plane with dxf_layer")
     scale, rings, names = _boundaries(raw, cfg.get("dxf_unit_scale"), wanted)

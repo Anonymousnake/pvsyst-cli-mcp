@@ -205,8 +205,9 @@ def _load_rows(path):
 def _check_stamp(raw, stamp):
     # Fast paths cover the common ISO and PVsyst encodings.
     try:
-        if "/" in raw or "." in raw:
-            fields, time = raw.split()
+        parts = raw.split() if "T" not in raw else []
+        if parts and ("/" in raw or "." in parts[0]):
+            fields, time = parts
             d, m, y = map(int, re.split(r"[./]", fields))
             if y < 100:
                 y += 2000

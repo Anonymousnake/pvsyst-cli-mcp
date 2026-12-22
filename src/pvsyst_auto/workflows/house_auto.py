@@ -102,6 +102,15 @@ def _pick_mppt_allocation(
             "pnom_ac_in_mppt": round(ond_ac_kw, 4),
         }
     return None
+def _validate_circuit_counts(s: dict[str, Any], *, allow_missing: bool = False) -> None:
+    for key in ("n_inverter", "n_string_ch", "n_inv_mppt"):
+        if allow_missing and (key not in s or s.get(key) is None):
+            continue
+        value = s.get(key)
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"Subarray {s.get('subarray_id')} requires positive n_inverter, n_string_ch, and n_inv_mppt")
+
+
 def verify_roof_circuit(
     subarrays: list[dict[str, Any]],
     *,
@@ -116,6 +125,7 @@ def verify_roof_circuit(
     shared_groups: dict[int, list[dict[str, Any]]] = {}
     phys_inv = 0
     for s in subarrays:
+        _validate_circuit_counts(s)
         gid = int(s.get("power_sharing_inverter_id", -1))
         n_inv = int(s["n_inverter"])
         n_str = int(s["n_string_ch"])
@@ -665,6 +675,9 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
         raise ValueError("Do not combine auto_layout with explicit string_layout")
     req = copy.deepcopy(request)
     auto_cfg = req["auto_layout"]
+    for sub in req.get("subarrays") or ():
+        if isinstance(sub, dict):
+            _validate_circuit_counts(sub, allow_missing=True)
     if req.get("source_project") is None and req.get("electrical_basis") is not None:
         from dataclasses import asdict
         from pvsyst_auto.engineering._sizing_basis import resolve_electrical_basis
@@ -787,14 +800,14 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
                     store, components, pan_name=sub_pan, ond_name=sub_ond, n_mod_serie=sub_series,
                 )
                 if sub_limits is not None and sub_max_par is not None:
-                    n_inv = int(sub.get("n_inverter") or 1)
-                    n_str = int(sub.get("n_string_ch") or 1)
+                    n_inv = sub["n_inverter"] if sub.get("n_inverter") is not None else 1
+                    n_str = sub["n_string_ch"] if sub.get("n_string_ch") is not None else 1
                     ps_id = int(sub.get("power_sharing_inverter_id", -1))
                     indep = sub.get("independent_mppt")
                     if indep is None:
                         indep = (ps_id >= 0) or (sub.get("n_inv_mppt") is not None)
                     default_mppt = (n_str if n_str % n_inv == 0 else n_inv) if indep else 1
-                    n_mppt = int(sub["n_inv_mppt"]) if sub.get("n_inv_mppt") is not None else default_mppt
+                    n_mppt = sub["n_inv_mppt"] if sub.get("n_inv_mppt") is not None else default_mppt
                     norm_sub = {
                         "subarray_id": raw_sid if raw_sid is not None else idx_sub, "n_inverter": n_inv, "n_inv_mppt": n_mppt,
                         "n_string_ch": n_str, "independent_mppt": bool(indep), "power_sharing_inverter_id": ps_id,

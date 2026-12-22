@@ -33,7 +33,7 @@ def _entry(identity, run, blocks, shard, inventory):
                mapping(mapping(data.get("preview")).get("utility_capacity"))]
     arrays = _saved_arrays(blocks)
     modules = _number(sources, ("module_count", "total_modules", "modules_installed"), integer=True)
-    if modules is None and arrays and all(all(isinstance(a.get(k), int) and a[k] > 0
+    if modules is None and arrays and all(all(type(a.get(k)) is int and a[k] > 0
             for k in ("NModSerie", "NStringCh")) for a in arrays):
         modules = sum(a["NModSerie"] * a["NStringCh"] for a in arrays)
     orientations = _number(sources, ("orientation_count",), integer=True)
@@ -42,9 +42,9 @@ def _entry(identity, run, blocks, shard, inventory):
             if isinstance(source.get("orientations"), list):
                 orientations = len(source["orientations"])
                 break
-    if orientations is None and arrays and all(isinstance(a.get("NoOrientation"), int) for a in arrays):
+    if orientations is None and arrays and all(type(a.get("NoOrientation")) is int for a in arrays):
         orientations = len({a[k] for a in arrays for k in ("NoOrientation", "NoOrientation2")
-                            if isinstance(a.get(k), int) and a[k] >= 0})
+                            if type(a.get(k)) is int and a[k] >= 0})
     members = {}
     for item in inventory.coverage:
         if item.get("project") != project or item["state"] != "included":

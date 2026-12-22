@@ -396,6 +396,13 @@ def synthesize_utility_project(store, *, config: UtilityProject | None = None, *
     return compile_utility_project(store, config)
 
 
+def _allocation_sharing_id(alloc: dict, pfx: str) -> int:
+    ps_raw = alloc.get("power_sharing_inverter_id", -1)
+    if type(ps_raw) is not int or ps_raw < -1:
+        raise ValueError(f"{pfx}.power_sharing_inverter_id must be -1 or a non-negative integer")
+    return ps_raw
+
+
 def compile_utility_project(store, cfg: UtilityProject) -> dict:
     """Zero-template synthesizer for utility ground sheds, east-west domes, or single-axis trackers."""
     from pvsyst_auto.modeling._ground_geometry import collector_width_m, ground_coverage_ratio
@@ -426,10 +433,13 @@ def compile_utility_project(store, cfg: UtilityProject) -> dict:
     sm_by_oid: dict[int, int] | None = None
     if cfg.electrical.subarray_allocations:
         sm_by_oid = {}
-        for a in cfg.electrical.subarray_allocations:
-            if isinstance(a, dict) and isinstance(a.get("n_mod_serie"), int):
-                oid_k = int(a.get("orientation_id", 1))
-                sm_by_oid[oid_k] = min(sm_by_oid.get(oid_k, a["n_mod_serie"]), a["n_mod_serie"])
+        for idx_a, alloc in enumerate(cfg.electrical.subarray_allocations, start=1):
+            pfx = f"subarray_allocations[{idx_a - 1}]"
+            if not isinstance(alloc, dict):
+                raise ValueError(f"{pfx} must be an object")
+            if isinstance(alloc.get("n_mod_serie"), int):
+                oid_k = int(alloc.get("orientation_id", 1))
+                sm_by_oid[oid_k] = min(sm_by_oid.get(oid_k, alloc["n_mod_serie"]), alloc["n_mod_serie"])
     cad_resolved = cad_summary = None
     if cfg.site.pvc_name is not None or cfg.site.dxf_name is not None:
         from pvsyst_auto.scene.cad_import import resolve_cad_synthesis_inputs
@@ -752,11 +762,12 @@ def compile_utility_project(store, cfg: UtilityProject) -> dict:
         if cfg.electrical.subarray_allocations:
             resolved_allocs = []
             for idx_a, alloc in enumerate(cfg.electrical.subarray_allocations, start=1):
-                sid = _pos_int(alloc.get("subarray_id", idx_a), f"subarray_allocations[{idx_a - 1}].subarray_id")
-                oid_a = _pos_int(alloc.get("orientation_id", 1), f"subarray_allocations[{idx_a - 1}].orientation_id")
+                pfx = f"subarray_allocations[{idx_a - 1}]"
+                sid = _pos_int(alloc.get("subarray_id", idx_a), f"{pfx}.subarray_id")
+                oid_a = _pos_int(alloc.get("orientation_id", 1), f"{pfx}.orientation_id")
                 snm, sns = _pos_int(alloc["n_mod_serie"], "n_mod_serie"), _pos_int(alloc["n_string_ch"], "n_string_ch")
                 sni, snp = _pos_int(alloc["n_inverter"], "n_inverter"), _pos_int(alloc["n_inv_mppt"], "n_inv_mppt")
-                ps_raw = int(alloc.get("power_sharing_inverter_id", -1))
+                ps_raw = _allocation_sharing_id(alloc, pfx)
                 pnom_sub = _finite(alloc.get("pnom_ac_in_mppt", cfg.electrical.pnom_ac_in_mppt), "pnom_ac_in_mppt", positive=True)
                 cmt = _clean_text(alloc.get("comment") or f"Sub-array #{sid}", "comment")
                 subarrays.append(_subarray_entry(sid, cmt, snm, sns, sni, snp, orientation_id=oid_a, power_sharing_inverter_id=ps_raw, pnom_override=pnom_sub))
@@ -800,12 +811,10 @@ def compile_utility_project(store, cfg: UtilityProject) -> dict:
         orientations_list, subarrays, resolved_allocs = [orient_spec], [], []
         for idx_a, alloc in enumerate(cfg.electrical.subarray_allocations, start=1):
             pfx = f"subarray_allocations[{idx_a - 1}]"
-            if not isinstance(alloc, dict): raise ValueError(f"{pfx} must be an object")
             sid = _pos_int(alloc.get("subarray_id", idx_a), f"{pfx}.subarray_id")
             snm, sns = _pos_int(alloc["n_mod_serie"], f"{pfx}.n_mod_serie"), _pos_int(alloc["n_string_ch"], f"{pfx}.n_string_ch")
             sni, snp = _pos_int(alloc["n_inverter"], f"{pfx}.n_inverter"), _pos_int(alloc["n_inv_mppt"], f"{pfx}.n_inv_mppt")
-            ps_raw = alloc.get("power_sharing_inverter_id", -1)
-            if type(ps_raw) is not int or ps_raw < -1: raise ValueError(f"{pfx}.power_sharing_inverter_id must be -1 or a non-negative integer")
+            ps_raw = _allocation_sharing_id(alloc, pfx)
             pnom_sub = _finite(alloc.get("pnom_ac_in_mppt", cfg.electrical.pnom_ac_in_mppt), f"{pfx}.pnom_ac_in_mppt", positive=True)
             cmt, oid_a = _clean_text(alloc.get("comment") or f"Sub-array #{sid}", f"{pfx}.comment"), _pos_int(alloc.get("orientation_id", 1), f"{pfx}.orientation_id")
             subarrays.append(_subarray_entry(sid, cmt, snm, sns, sni, snp, orientation_id=oid_a, power_sharing_inverter_id=ps_raw, pnom_override=pnom_sub))

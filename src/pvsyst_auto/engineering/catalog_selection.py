@@ -440,6 +440,14 @@ def _evaluate_ond_candidate(
     imp_eff = imp_a * bi_factor
     isc_temp_factor = 1.0 + max(0.0, a_isc / 100.0) * max(0.0, t_op_max - 25.0)
     isc_eff = isc_a * bi_factor * isc_temp_factor
+    if imp_eff <= 0.0 or isc_eff <= 0.0:
+        reject(
+            "INVALID_MODULE_CURRENT",
+            "Effective module Imp and Isc must both be positive",
+            observed={"imp_eff_a": imp_eff, "isc_eff_a": isc_eff},
+            limit=0.0,
+        )
+        return None, rejections
     isc_assumed = False
     if isc_per_mppt is None or isc_per_mppt <= 0:
         if require_explicit_isc_limit:
@@ -622,10 +630,11 @@ def _build_gap_specification(
     orientation_count: int,
     rejected_candidates: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    b_voc, _b_vmp, _a_isc = pan_temps
+    b_voc, _b_vmp, a_isc = pan_temps
     voc_v = float(pan_specs["voc_v"])
     imp_eff = float(pan_specs["imp_a"]) * float(bifacial_info["current_factor"])
-    isc_eff = float(pan_specs["isc_a"]) * float(bifacial_info["current_factor"])
+    isc_temp_factor = 1.0 + max(0.0, a_isc / 100.0) * max(0.0, float(temp_plan["max_operating_c"]) - 25.0)
+    isc_eff = float(pan_specs["isc_a"]) * float(bifacial_info["current_factor"]) * isc_temp_factor
     voc_cold = voc_v * (1.0 + (b_voc / 100.0) * (float(temp_plan["design_min_ambient_c"]) - 25.0))
     vmax_std = _as_optional_float(
         pan_specs.get("vmax_ul_v") if voltage_standard == "UL" else pan_specs.get("vmax_iec_v")
