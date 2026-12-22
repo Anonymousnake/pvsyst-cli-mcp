@@ -30,8 +30,13 @@ fn validate_finite(v: f64, name: &str) -> PyResult<f64> {
 }
 
 #[inline]
+fn is_valid_rp_exp(v: f64) -> bool {
+    v.is_finite() && v >= 0.0
+}
+
+#[inline]
 fn validate_rp_exp(v: f64) -> PyResult<()> {
-    if !v.is_finite() || v < 0.0 {
+    if !is_valid_rp_exp(v) {
         return Err(PyValueError::new_err("rp_exp must be non-negative and finite"));
     }
     Ok(())
@@ -901,8 +906,9 @@ mod regression_tests {
         assert!(reference.0.is_finite() && reference.0 > 0.0);
         for exp in [-1.0, f64::NAN, f64::INFINITY] {
             assert_eq!(simulate(1000.0, exp), reference);
+            assert!(!is_valid_rp_exp(exp));
         }
-        assert!(simulate_single_diode_pmp_rs(200.0, 25.0, 45.0, 10.0, 60, 1.0,
-            0.0, 0.3, 500.0, 1000.0, -1.0, 1e-10, 0.0, EG_SI_EV).is_err());
+        assert!(is_valid_rp_exp(0.0));
+        assert!(is_valid_rp_exp(5.5));
     }
 }

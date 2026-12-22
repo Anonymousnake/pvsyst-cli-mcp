@@ -2,6 +2,10 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.86.3 — Linux PyO3 `cargo test` linkage fix & Python PyO3 boundary tests
+
+- **Pure-Rust Unit Test Isolation (`rust/pvsyst_core_rs/src/{physics_lm,weather_qa}.rs`)**: Extracted `is_valid_rp_exp()` and `inspect_weather_csv_rows_inner()` so `cargo test --locked` runs cleanly on Linux under PyO3 `extension-module` without linking `libpython`, and added Python-side PyO3 boundary regression tests (`tests/unit/core/test_v0863_rust_pyo3_boundary.py`).
+
 ## v0.86.2 — Rust core safety & Python workflow/modeling/catalog validation hardening (Issue #318)
 
 - **Rust Core Panic & Numerical Hardening (`rust/pvsyst_core_rs/src/{spot_dp,weather_qa,physics_lm,bess}.rs`)**: Fixed index-out-of-bounds panic in Spot DP/replay when `is_dc_coupled=True` with empty `clipped_kw`; fixed Weather QA bitset out-of-bounds panic (`resolved_step > 1440`) and cross-hour slot collision for non-divisors of 60 (`45`/`90`/`100`/`120` min) in both ingestion and coverage enumeration; guarded Newton-Raphson overflow and negative `rp_exp` in single-diode solvers against silent `NaN` clamping; aligned `dispatch_dc_coupled_rs` demand-margin scaling with `run_tou_peak_shaving_core` so explicit `peak_limit_cfg` is never scaled by `margin`.

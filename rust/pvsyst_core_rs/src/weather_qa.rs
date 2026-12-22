@@ -253,6 +253,35 @@ pub fn inspect_weather_csv_rows_rs(
     initial_issue_count: usize,
     initial_issues_len: usize,
 ) -> PyResult<Option<WeatherQaResult>> {
+    inspect_weather_csv_rows_inner(
+        text, skip_lines, sep_char, n_cols, max_rows, resolved_step, meta_year, expected_year,
+        year_col, month_col, day_col, hour_col, minute_col, num_cols, ghi_scale, dhi_scale,
+        initial_issue_count, initial_issues_len,
+    )
+    .map_err(PyValueError::new_err)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_weather_csv_rows_inner(
+    text: &str,
+    skip_lines: usize,
+    sep_char: char,
+    n_cols: usize,
+    max_rows: usize,
+    resolved_step: u16,
+    meta_year: Option<u16>,
+    expected_year: Option<u16>,
+    year_col: Option<usize>,
+    month_col: usize,
+    day_col: usize,
+    hour_col: usize,
+    minute_col: Option<usize>,
+    num_cols: Vec<NumColSpec>,
+    ghi_scale: Option<f64>,
+    dhi_scale: Option<f64>,
+    initial_issue_count: usize,
+    initial_issues_len: usize,
+) -> Result<Option<WeatherQaResult>, String> {
     if !sep_char.is_ascii() {
         return Ok(None);
     }
@@ -364,9 +393,9 @@ pub fn inspect_weather_csv_rows_rs(
         }
         rows += 1;
         if rows > max_rows {
-            return Err(PyValueError::new_err(format!(
+            return Err(format!(
                 "Weather CSV exceeds the {max_rows}-row single-year reader limit"
-            )));
+            ));
         }
 
         while cells.len() > n_cols && cells.last().is_some_and(|c| c.is_empty()) {
@@ -589,18 +618,18 @@ pub fn inspect_weather_csv_rows_rs(
     for m_idx in 0..12 {
         let g_sum = month_ghi[m_idx]
             .finish()
-            .map_err(|_| PyValueError::new_err("Monthly arithmetic exceeds finite numeric range"))?;
+            .map_err(|_| "Monthly arithmetic exceeds finite numeric range".to_string())?;
         let d_sum = month_dhi[m_idx]
             .finish()
-            .map_err(|_| PyValueError::new_err("Monthly arithmetic exceeds finite numeric range"))?;
+            .map_err(|_| "Monthly arithmetic exceeds finite numeric range".to_string())?;
         let t_sum = month_tamb[m_idx]
             .finish()
-            .map_err(|_| PyValueError::new_err("Monthly arithmetic exceeds finite numeric range"))?;
+            .map_err(|_| "Monthly arithmetic exceeds finite numeric range".to_string())?;
         let t_mean = match t_sum {
             Some(s) => {
                 let mv = s / (month_tamb[m_idx].count as f64);
                 if !mv.is_finite() {
-                    return Err(PyValueError::new_err("Monthly arithmetic exceeds finite numeric range"));
+                    return Err("Monthly arithmetic exceeds finite numeric range".to_string());
                 }
                 Some(mv)
             }
@@ -645,7 +674,7 @@ mod regression_tests {
     use super::*;
 
     fn inspect(step: u16, csv: &str) -> WeatherQaResult {
-        inspect_weather_csv_rows_rs(csv, 0, ',', 4, 100, step, Some(2023), None,
+        inspect_weather_csv_rows_inner(csv, 0, ',', 4, 100, step, Some(2023), None,
             None, 0, 1, 2, Some(3), vec![], None, None, 0, 0)
             .unwrap().unwrap()
     }
