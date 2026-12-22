@@ -98,12 +98,41 @@ def _manhattan(p0: tuple[float, float, float], p1: tuple[float, float, float]) -
 
 
 def _rho(metal: str, temp_c: float) -> float:
+    temp = _finite(temp_c, "temperature")
+    if temp < -50.0 or temp > 200.0:
+        raise ValueError("temperature must be between -50 and 200 C")
     folded = str(metal).strip().casefold()
     if folded in {"copper", "cu"}:
-        return RHO_20_CU_OHM_MM2_M * (1.0 + ALPHA_CU_PER_K * (temp_c - 20.0))
+        return RHO_20_CU_OHM_MM2_M * (1.0 + ALPHA_CU_PER_K * (temp - 20.0))
     if folded in {"aluminium", "aluminum", "al"}:
-        return RHO_20_AL_OHM_MM2_M * (1.0 + ALPHA_AL_PER_K * (temp_c - 20.0))
+        return RHO_20_AL_OHM_MM2_M * (1.0 + ALPHA_AL_PER_K * (temp - 20.0))
     raise ValueError("cable_metal must be Copper or Aluminium")
+
+
+def _allocate_route_strings(parsed_candidates: list[dict[str, Any]], strings: int, series: int) -> list[int]:
+    counts = [0] * len(parsed_candidates)
+    rem_strings = int(strings)
+    rem_mods = 0
+    for idx, table in enumerate(parsed_candidates):
+        rem_mods += int(table["rows"]) * int(table["cols"])
+        completed = min(rem_strings, rem_mods // int(series))
+        counts[idx] = completed
+        rem_mods -= completed * int(series)
+        rem_strings -= completed
+    if rem_strings > 0 and parsed_candidates:
+        weights = [max(0, int(t["rows"]) * int(t["cols"])) for t in parsed_candidates]
+        total = sum(weights)
+        if total <= 0:
+            counts[0] += rem_strings
+        else:
+            raw = [rem_strings * w / total for w in weights]
+            extra = [int(x) for x in raw]
+            left = rem_strings - sum(extra)
+            order = sorted(range(len(weights)), key=lambda i: (-(raw[i] - extra[i]), i))
+            for idx in order[:left]:
+                extra[idx] += 1
+            counts = [a + b for a, b in zip(counts, extra)]
+    return counts
 
 
 def _as_list(value: Any) -> list[dict[str, Any]]:
@@ -266,22 +295,29 @@ def compute_roof_electrical_bom(
             if not candidates:
                 candidates = [{"origin_m": [sub_default[0], sub_default[1], sub_default[2]],
                                "module_rows": 1, "module_columns": strings * series}]
-            n_table_strings = sum(max(0, int(t.get("module_rows", 1))) * max(0, int(t.get("module_columns", 1))) // series for t in candidates)
-            n_strings_eff = max(strings, n_table_strings or 0)
+            parsed_candidates: list[dict[str, Any]] = []
+            for ti, table in enumerate(candidates):
+                rows_f = _finite(table.get("module_rows", table.get("rows", 1)), f"tables[{ti}].module_rows", positive=True)
+                cols_f = _finite(table.get("module_columns", table.get("columns", series)), f"tables[{ti}].module_columns", positive=True)
+                if not rows_f.is_integer() or not cols_f.is_integer():
+                    raise ValueError("table module_rows/module_columns must be integers")
+                parsed_candidates.append({**table, "rows": int(rows_f), "cols": int(cols_f)})
+            n_strings_eff = strings
             if n_strings_eff < 1:
                 raise ValueError(f"subarrays[{si}].n_string_ch must be positive")
+            route_counts = _allocate_route_strings(parsed_candidates, n_strings_eff, series)
             ori_routes: list[dict[str, Any]] = []
-            for ti, table in enumerate(candidates):
-                rows = int(_finite(table.get("module_rows", table.get("rows", 1)), f"tables[{ti}].module_rows", positive=True))
-                cols = int(_finite(table.get("module_columns", table.get("columns", series)), f"tables[{ti}].module_columns", positive=True))
-                if rows != int(table.get("module_rows", table.get("rows", 1))) or cols != int(table.get("module_columns", table.get("columns", series))):
-                    raise ValueError("table module_rows/module_columns must be integers")
+            for ti, table in enumerate(parsed_candidates):
+                rows = int(table["rows"])
+                cols = int(table["cols"])
                 table_origin = _origin(table, f"tables[{ti}]", sub_default)
                 center_offset = _finite(table.get("string_offset_m", 0.0), f"tables[{ti}].string_offset_m", nonnegative=True)
                 anchor = (table_origin[0] + center_offset, table_origin[1], table_origin[2])
                 points, geometric = _manhattan(anchor, target)
                 one_way = geometric * slack
-                route_strings = max(1, rows * cols // series)
+                route_strings = route_counts[ti]
+                if route_strings <= 0:
+                    continue
                 resistance = (2.0 * one_way * rho) / (section_mm2 * parallel_i)
                 loss_w = (imp_a ** 2) * resistance * route_strings
                 route = {

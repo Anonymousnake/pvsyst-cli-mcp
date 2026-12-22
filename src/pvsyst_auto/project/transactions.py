@@ -2,6 +2,7 @@
 import difflib
 from codecs import BOM_UTF8 as BOM
 from pvsyst_auto.pvobject import replace_value
+from pvsyst_auto.project.paths import publish_new
 
 def apply_variant_name(store, candidate_lines: list[str], variant_name: str | None):
     """Rewrite header Comment when `variant_name` is given and return (lines, name_change)."""
@@ -78,8 +79,7 @@ def run_new_variant_transaction(
             if dry_run:
                 return result
             result["stage"] = "write"
-            with target.open("xb") as stream:
-                stream.write(candidate)
+            publish_new(target, candidate)
             result.update(status="created", stage="created", variant_created=True)
         except caught as exc:
             result["issues"].append(str(exc))

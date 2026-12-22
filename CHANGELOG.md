@@ -2,6 +2,12 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.86.1 — Audit hardening: atomic I/O publishing, roof BOM/multi-orient math fixes, economics guards & narrowed diagnostics
+
+- **Atomic Workspace Recovery & Variant Creation (`native/_winlaunch_guard.py`, `project/transactions.py`)**: Compute recovery journal bytes before writing and publish both `.workspace-recovery` journals and new `.VCi` variants atomically via `publish_new()` (staged temp file + `fsync` + failure cleanup), preventing 0-byte or truncated artifacts from permanently blocking subsequent launches or retries.
+- **Roof Electrical BOM & Multi-Orientation Budget Accuracy (`engineering/_roof_electrical_bom.py`, `scene/_roof_multi_orient.py`, `engineering/electrical_bom.py`)**: Fixed non-integer `module_rows`/`module_columns` validation, replaced per-table `max(1, ...)` string overcounting with deterministic subarray carry-over + proportional string allocation (`sum(route_strings) == strings`), tracked and deducted remaining `exact_modules_by_orient` budget across co-oriented planes in the same cluster, and rejected `bool`/non-finite/out-of-range (`[-50, 200]` °C) ambient and operating temperatures.
+- **Cache Fingerprint Validation, Calendar Economics Guards & Narrowed Exception Diagnostics (`workflows/_sweep_cache.py`, `engineering/{_economics_monthly_bess,_economics_monthly_bankable}.py`, `workflows/{_shade_mppt,_design_plan}.py`)**: Enforced strict 64-character lowercase SHA-256 hex validation in `load_cached_scenario`/`store_cached_scenario`, rejected `bool`/`NaN`/`Inf` in `measured_annual_discharge()`, guarded empty `annual` lists in `settle_bankable_monthly()`, and narrowed broad `except Exception: pass` fallbacks to expected parse/I/O exceptions with `WARNING` diagnostics.
+
 ## v0.86.0 — Monthly phased calendar BESS, calendar-aware BESS sizing/feasibility, multi-orientation roof electrical BOM and sixth-wave slimming
 
 - **Monthly Phased Calendar Native BESS & Augmentation (`engineering/{_economics_monthly_bess,_economics_monthly}.py`)**: Enabled positive `battery_kwh > 0` (requiring an aligned hourly CSV, fail-closed on scalar-only annual yield) and `financial.bess_augmentation` inside monthly phased `calendar` economics without double-applying storage losses, exposing `bess_augmentation_summary`, `calendar_summary.bess_accounting`, bankable tax/debt parity, and exact non-linear bisection break-even roots.

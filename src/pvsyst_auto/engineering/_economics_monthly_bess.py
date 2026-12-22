@@ -6,6 +6,7 @@ augmentation planner contributes only year-end investment events and a summary.
 """
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +32,12 @@ def measured_annual_discharge(settlement: dict | None) -> tuple[float | None, bo
         return None, False
     summary = settlement.get("energy_summary") or {}
     value = summary.get("battery_discharge_kwh")
-    measured = bool(settlement.get("has_battery_discharge")) and isinstance(value, (int, float))
+    measured = (
+        bool(settlement.get("has_battery_discharge"))
+        and isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
     return (float(value), True) if measured else (None, False)
 
 

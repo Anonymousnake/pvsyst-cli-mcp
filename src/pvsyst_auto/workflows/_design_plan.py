@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 import math
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,8 @@ from pvsyst_auto.workflows.design_selector_roof import (
 )
 from pvsyst_auto.workflows.utility_validation import _ond_pnom_kw, _pan_physical_fields
 
+_LOG = logging.getLogger(__name__)
+
 
 def _resolve_pan_ond_fast(store, mod: dict[str, Any], inv: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     """Resolve explicit PAN/OND filenames directly without scanning workspace project templates."""
@@ -33,8 +36,8 @@ def _resolve_pan_ond_fast(store, mod: dict[str, Any], inv: dict[str, Any]) -> tu
                 {"name": Path(pan_path).name, "path": str(pan_path), "electrical": electrical_inventory("PAN", pan_text)},
                 {"name": Path(ond_path).name, "path": str(ond_path), "electrical": electrical_inventory("OND", ond_text)},
             )
-        except Exception:
-            pass
+        except (OSError, KeyError, ValueError) as exc:
+            _LOG.warning('Falling back to workspace component discovery: %s', exc)
     disc = discover_design_inputs(
         store,
         pan_name=pan_fn,

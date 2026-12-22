@@ -116,15 +116,26 @@ def _normalize_ac_metal(raw: Any) -> str:
     raise ValueError("options.ac_metal must be 'Copper' or 'Aluminium' (or 'Aluminum')")
 
 
+def _finite_temp(val: Any, name: str, *, min_c: float = -50.0, max_c: float = 200.0) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} must be a finite temperature")
+    out = float(val)
+    if not math.isfinite(out) or out < min_c or out > max_c:
+        raise ValueError(f"{name} must be finite and between {min_c:g} and {max_c:g} C")
+    return out
+
+
 def _rho_at_temp(metal: str, temp_c: float) -> float:
-    return _RHO_20[metal] * (1.0 + _ALPHA_20[metal] * (temp_c - 20.0))
+    temp = _finite_temp(temp_c, "temperature")
+    return _RHO_20[metal] * (1.0 + _ALPHA_20[metal] * (temp - 20.0))
 
 
 def _temp_ampacity_factor(ambient_temp_c: float, max_insulation_c: float = 90.0) -> float:
     """IEC 60364 ambient temperature derating factor relative to 40 C reference."""
-    if ambient_temp_c >= max_insulation_c - 5.0:
-        raise ValueError(f"ambient_temp_c ({ambient_temp_c} C) exceeds safe cable insulation ceiling")
-    return math.sqrt(max(0.1, (max_insulation_c - ambient_temp_c) / (max_insulation_c - 40.0)))
+    ambient = _finite_temp(ambient_temp_c, "ambient_temp_c")
+    if ambient >= max_insulation_c - 5.0:
+        raise ValueError(f"ambient_temp_c ({ambient} C) exceeds safe cable insulation ceiling")
+    return math.sqrt(max(0.1, (max_insulation_c - ambient) / (max_insulation_c - 40.0)))
 
 
 def _sample_z(x: float, y: float, terrain: Any, default_z: float = 0.0) -> float:
@@ -379,9 +390,9 @@ def compute_electrical_bom_and_routing(
         raise ValueError("DC string cables must use Copper per EN 50618 / IEC 62930")
     ac_metal = _normalize_ac_metal(opts.get("ac_metal"))
 
-    ambient_c = float(opts.get("ambient_temp_c", 40.0))
-    dc_op_c = float(opts.get("dc_operating_temp_c", 70.0))
-    ac_op_c = float(opts.get("ac_operating_temp_c", 70.0))
+    ambient_c = _finite_temp(opts.get("ambient_temp_c", 40.0), "options.ambient_temp_c")
+    dc_op_c = _finite_temp(opts.get("dc_operating_temp_c", 70.0), "options.dc_operating_temp_c")
+    ac_op_c = _finite_temp(opts.get("ac_operating_temp_c", 70.0), "options.ac_operating_temp_c")
     explicit_grouping = "grouping_factor" in opts and opts["grouping_factor"] is not None
     group_f = _finite_pos(opts.get("grouping_factor", 0.80), "options.grouping_factor")
     if group_f > 1.0:

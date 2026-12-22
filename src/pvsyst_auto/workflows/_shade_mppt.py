@@ -10,6 +10,7 @@ Supports:
 """
 from __future__ import annotations
 
+import logging
 import math
 import re
 from pathlib import Path
@@ -22,6 +23,8 @@ Vec3 = tuple[float, float, float]
 Tri3 = tuple[Vec3, Vec3, Vec3]
 Quad5 = tuple[Vec3, Vec3, Vec3, Vec3, int]
 TrackerMeta = tuple[bool, float, float, bool]
+
+_LOG = logging.getLogger(__name__)
 
 
 def _box_to_tris(
@@ -171,8 +174,8 @@ def extract_variant_3d_obstacles(
             tm = parsed.get("terrain_mesh")
             if isinstance(tm, dict) and tm.get("vertices") and tm.get("triangles"):
                 tris.extend(_indexed_mesh_to_tris(tm["vertices"], tm["triangles"]))
-    except Exception:
-        pass
+    except (ValueError, KeyError, TypeError) as exc:
+        _LOG.warning('Falling back to simplified block parser after VC layout preview failed: %s', exc)
 
     if not tris:
         # 2. Fallback for simplified/synthetic pvShdObj box blocks
@@ -248,8 +251,8 @@ def _obstacle_dict_to_tris(obs: dict[str, Any]) -> list[Tri3]:
             recs = obstacle_profiles([obs])
             if recs and recs[0].get("vertices") and recs[0].get("triangles"):
                 return _indexed_mesh_to_tris(recs[0].get("vertices"), recs[0].get("triangles"))
-        except Exception:
-            pass
+        except (ValueError, KeyError, TypeError) as exc:
+            _LOG.warning('Falling back to generic mesh/box conversion after obstacle profile parsing failed: %s', exc)
 
     # 2. Raw indexed mesh dict {"vertices": [...], "triangles": [[i, j, k], ...]}
     if isinstance(obs.get("vertices"), (list, tuple)) and isinstance(obs.get("triangles"), (list, tuple)):

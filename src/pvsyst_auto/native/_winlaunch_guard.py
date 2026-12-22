@@ -18,7 +18,7 @@ from ctypes import wintypes
 from contextvars import ContextVar
 from types import MappingProxyType
 from typing import NamedTuple
-from pvsyst_auto.project.paths import atomic_replace
+from pvsyst_auto.project.paths import atomic_replace, publish_new
 _WAIT_OBJECT_0 = 0
 _TerminateJobObject = _WaitForSingleObject = _QueryInformationJobObject = None
 
@@ -367,10 +367,13 @@ def preserve_workspace_settings(executable: Path, *, restore: bool):
                 # Only the four selected fields are retained. Never replay a stale journal over external edits.
                 if journal.exists() or journal.is_symlink():
                     raise WorkspaceSettingsError(f"Review pending PVsystCLI selection recovery before launch: {journal}")
-                with journal.open("xb") as stream:
-                    stream.write(_merge(snapshot, None) or b"")
-                    stream.flush()
-                    os.fsync(stream.fileno())
+                data = _merge(snapshot, None) or b""
+                try:
+                    _wl("publish_new", publish_new)(journal, data)
+                except FileExistsError:
+                    raise WorkspaceSettingsError(
+                        f"Review pending PVsystCLI selection recovery before launch: {journal}"
+                    ) from None
             else:
                 journal = None
         except WorkspaceSettingsError:

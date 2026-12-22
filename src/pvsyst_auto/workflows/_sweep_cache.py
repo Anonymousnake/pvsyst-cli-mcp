@@ -23,6 +23,11 @@ from pvsyst_auto._accel import EXPECTED_RUST_CORE_VERSION
 _CACHE_SUBDIR = "sweep_cache"
 _MAX_CACHE_ENTRIES = 5000
 _MAX_CACHE_BYTES = 64 * 1024 * 1024  # 64 MiB
+_FINGERPRINT_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _valid_fingerprint(fingerprint: Any) -> bool:
+    return isinstance(fingerprint, str) and bool(_FINGERPRINT_RE.fullmatch(fingerprint))
 
 
 from pvsyst_auto.project.paths import get_sweep_cache_dir
@@ -52,7 +57,7 @@ def compute_scenario_fingerprint(
 
 def load_cached_scenario(workspace: Path, fingerprint: str) -> dict[str, Any] | None:
     """Read a cached scenario KPI record if present and valid; touches mtime for LRU."""
-    if not fingerprint or len(fingerprint) != 64:
+    if not _valid_fingerprint(fingerprint):
         return None
     cache_path = get_sweep_cache_dir(workspace) / f"{fingerprint}.json"
     if not cache_path.is_file():
@@ -106,6 +111,8 @@ def store_cached_scenario(
     max_bytes: int = _MAX_CACHE_BYTES,
 ) -> Path:
     """Atomically store one scenario's KPI metrics into PVSYST_STATE_DIR/sweep_cache."""
+    if not _valid_fingerprint(fingerprint):
+        raise ValueError("fingerprint must be a 64-character lowercase SHA-256 hex digest")
     cache_dir = get_sweep_cache_dir(workspace)
     target = cache_dir / f"{fingerprint}.json"
     record = {

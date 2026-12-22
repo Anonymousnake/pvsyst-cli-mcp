@@ -239,8 +239,8 @@ def settle_bankable_monthly(
             if loan and year <= tenor:
                 llcr_cfads_pv += m_cfads / ((1.0 + loan_r) ** (row["month_index"] / 12.0))
 
-        out_annual_idx = min(year - 1, len(out_annual) - 1)
-        out_annual[out_annual_idx].update(
+        out_annual_idx = max(0, min(year - 1, len(out_annual) - 1))
+        out_annual and out_annual[out_annual_idx].update(
             vat_payable=vat_payable,
             vat_surtax=surtax,
             cit_project=cit_project,
@@ -274,9 +274,9 @@ def settle_bankable_monthly(
             equity_cfs.append(eq_val)
             eq_npv += eq_val * ((1.0 + eq_disc) ** (-row["month_index"] / 12.0))
 
-    for year in sorted(by_year):
+    for year in (sorted(by_year) if out_annual else ()):
         idxs = by_year[year]
-        out_annual_idx = min(year - 1, len(out_annual) - 1)
+        out_annual_idx = max(0, min(year - 1, len(out_annual) - 1))
         out_annual[out_annual_idx]["discounted_cashflow"] = math.fsum(
             out_months[i]["discounted_cashflow"] for i in idxs
         )

@@ -276,6 +276,14 @@ def plan_arbitrary_roof_flush(
     tables: list[dict[str, Any]] = []
     parapets: list[dict[str, Any]] = []
     tables_by_oid: dict[int, list[dict[str, Any]]] = {int(c["id"]): [] for c in clusters}
+    planes_per_oid: dict[int, int] = {}
+    for plane in annotated:
+        planes_per_oid[int(plane["orientation_id"])] = planes_per_oid.get(int(plane["orientation_id"]), 0) + 1
+    rem_by_oid: dict[int, int] = {}
+    for key, value in (exact_modules_by_orient or {}).items():
+        if type(value) is not int or value < 0 or value % modules_per_string:
+            raise ValueError("exact_modules_by_orient values must be non-negative multiples of modules_per_string")
+        rem_by_oid[int(key)] = int(value)
     rows: list[dict[str, Any]] = []
     anchor = -float(clusters[0]["azimuth_deg"]) if clusters else 0.0
     for p, cap in zip(annotated, caps):
@@ -310,12 +318,35 @@ def plan_arbitrary_roof_flush(
             if exact is None:
                 exact = exact_modules_by_orient.get(pid)
         local_obstacles = rotate_obstacles_xy(existing_obstacles or [], *pivot, -angle)
-        part = plan_roof_auto_layout(
-            workspace=workspace, auto_layout=cfg, module_geometry=module_geometry,
-            modules_per_string=modules_per_string, existing_house=None,
-            existing_obstacles=local_obstacles, shading_mode=shading_mode,
-            exact_modules_by_orient={1: int(exact)} if exact is not None else None,
-        )
+        multi_budget = oid in rem_by_oid and planes_per_oid.get(oid, 1) > 1
+        if multi_budget:
+            rem = rem_by_oid[oid]
+            part = plan_roof_auto_layout(
+                workspace=workspace, auto_layout=cfg, module_geometry=module_geometry,
+                modules_per_string=modules_per_string, existing_house=None,
+                existing_obstacles=local_obstacles, shading_mode=shading_mode,
+                exact_modules_by_orient=None,
+            )
+            avail = sum(int(t.get("module_rows", 0)) * int(t.get("module_columns", 0)) for t in part["layout"]["tables"])
+            if rem <= 0:
+                part["layout"]["tables"] = []
+            elif avail <= rem:
+                rem_by_oid[oid] = rem - avail
+            else:
+                part = plan_roof_auto_layout(
+                    workspace=workspace, auto_layout=cfg, module_geometry=module_geometry,
+                    modules_per_string=modules_per_string, existing_house=None,
+                    existing_obstacles=local_obstacles, shading_mode=shading_mode,
+                    exact_modules_by_orient={1: rem},
+                )
+                rem_by_oid[oid] = 0
+        else:
+            part = plan_roof_auto_layout(
+                workspace=workspace, auto_layout=cfg, module_geometry=module_geometry,
+                modules_per_string=modules_per_string, existing_house=None,
+                existing_obstacles=local_obstacles, shading_mode=shading_mode,
+                exact_modules_by_orient={1: int(exact)} if exact is not None else None,
+            )
         rename: dict[str, str] = {}
         for mesh in part["house"]["meshes"]:
             old_name = mesh["name"]
@@ -377,6 +408,9 @@ def plan_arbitrary_roof_flush(
             "n_mod_serie": modules_per_string, "n_string_ch": n_strings,
         })
 
+    for oid, rem in rem_by_oid.items():
+        if planes_per_oid.get(oid, 1) > 1 and rem > 0:
+            raise ValueError(f"exact_modules_by_orient budget exceeds capacity for orientation {oid}")
     source_names = {str(p.get("mesh", {}).get("name")) for p in annotated if p.get("mesh")}
     for mesh in (existing_house or {}).get("meshes", []):
         if mesh.get("name") not in source_names:
