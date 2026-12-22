@@ -15,6 +15,8 @@
 | 仿真消费已验证 | 修改后的文件经 `PVsystCLI.exe` 跑完仿真，且在逐时 CSV 或 PDF 报告中确认了物理量的变化 |
 | MCP 已封装 | 已提供带参数校验、预览（`dry_run`）、备份与回滚的公开 MCP 工具 |
 
+**入口范围**：默认 MCP 提供 24 个工具；`admin`、`expert` 为按需启用的公开组。表中还会提到内部工作流函数，它们不是 MCP 工具，启用 `all` 也不会公开。完整工具名与分组以[工具参考](tool-reference.md)为准。
+
 ## 工程管理与基础工作流
 
 | 功能模块 | 对应工具 | 实现说明与相关文档 |
@@ -25,7 +27,7 @@
 | 参数化批量扫描（Batch Sweep） | `pvsyst_run_batch_sweep`、`pvsyst_read_batch_results` | 自动生成 UTF-8 BOM + CRLF `UserBatch/<name>_BatchParams.CSV` 与 `_BatchVariables.RVT`，支持倾角/间距/反照率/积灰/限发/MPPT 扫描，单次 CLI 跑完最多 100 组参数并返回曲线提取、按目标指标排序与基线差值 |
 | 物理结果诊断与归因 | `pvsyst_diagnose_results` | 纯 Python 对 SFI 逐时/亚小时结果执行损失链、剪峰、电压限幅、阴影、双面增益与储能循环异常诊断（可选 `.VC0` 根因归因）；`simulate_design` 与 `run_house_task` 自动附带轻量摘要 |
 | 亚小时仿真与结果积分 | `pvsyst_prepare_weather(step_minutes=...)`、`pvsyst_build_sfi(time_step="subhour")`、`pvsyst_run_simulation(time_step="subhour")` | 支持 `5/10/15/30 min` 气象 CSV -> `.MEF`（`MeasureStep`）-> `.MET`（`VarMeteoVarAcc=SubHour`）-> `TypeValW=SubHour` SFI 与 `-ts:subhour` 仿真及步长精确能量积分；原生 `pvLoad` 嵌入式快照仍为逐时（60 min）并在仿真步长内保持恒定功率 |
-| 固定分块工程拼装 | `prepare_block_project` | 按模板子阵分块的整数倍批量复制组装新工程（`expert` 组，见[工具参考](tool-reference.md)） |
+| 固定分块工程拼装 | `prepare_block_project` | 内部函数（internal），不是公开 MCP 工具；按模板子阵分块的整数倍复制组装新工程 |
 | 工程改参、存量改造（Brownfield Repowering）与交付 | `project_handoff`、`run_engineering_task`、`compare_engineering_scenarios`、`export_engineering_delivery` | 支持组件 `.PAN`/`.OND` 替换、手动/自动组串与非对称 MPPT 重选型、多子阵 DC/AC 线缆、MV/HV 变压器、双面与老化改型、`pvModuleLayout` / 3D 集热面积防护及隔离基线 A/B 对比，见[工程修订、多方案对比与交付](workflows-guide.md#6-多方案对比简报预审与工程交付打包) |
 | 新建场地与屋面多架构自动选型 | `pvsyst_compare_design_options` | 输入地面（`site_polygon`/`dxf_name`/矩形）或屋面（`roof_flush`/`roof_flat_tilted`/`roof_flat_dome`）几何，在共享气象、电网 AC 上限及投资预算约束下自动排布对比候选方案（≤12 组），统一下沉经济性排序并可选导出交互式 HTML 与活公式 `.xlsx` 报告 |
 | 原生 PDF 财务评估（`TEcoEvaluation`） | `pvsyst_get_variant_parameters(include_economics=True)`、`pvsyst_update_variant_parameters(native_economics_updates=...)` | 读写变体原生 `EconomicEval=TEcoEvaluation`（`InvestmentCosts`/`OperatingCosts`/`Loans`/电价与折旧参数），开启后 CLI 生成的 PDF 报告原生附带财务评估页；已在 PVsyst 8.1.7 实测通过 |
@@ -35,6 +37,8 @@
 | 组件库读写与引用创建 | 组件增删改查、曲线表编辑、`build_sourced_component` | 见[按来源创建组件](workflows-guide.md#2-基于规格书引用创建自定义-pan--ond--btr-组件)；新生成的 `.PAN`/`.OND` 落在工作区 `ComposPV` 下 |
 | 电路拓扑与串并联数量 | `validate_variant_structure`、`update_variant_parameters`、`clone/remove_subarray` | 同步维护子阵列、逆变器组、MPPT 与组串节点计数 |
 | 仿真运行、结果读取与报告页选择 | `build_sfi`、`run_simulation`、`read_results`、`read_rows`、`report_pages` | PDF 页裁剪直接调用 CLI 原生 `-rp` 参数 |
+
+**原生交付与报告**：新建地面或屋面工程在原始 `pvsyst_simulate_design` / `pvsyst_run_house_task` 请求中设置不带路径、尚未使用的 `spec.delivery_zip`，并检查 `delivery.status`、`delivery.package_complete`、`delivery.artifact`。只有已完成的 `pvsyst_run_engineering_task` 修订才使用 `pvsyst_export_engineering_delivery(manifest_name=...)`；包内 `replay.json` 供 `python -m pvsyst_auto.replay` 使用。单独的经济性评估或 `pvsyst_generate_report` HTML / Excel 报告不是原生交付包。
 
 ## 详细损失（Detailed Losses）
 

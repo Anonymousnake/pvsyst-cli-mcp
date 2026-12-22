@@ -467,7 +467,7 @@ def settle_spot_multi_csv_year1(
     _isfinite = math.isfinite
     for i in range(n_rows):
         m, h, ir, er = months[i], hours[i], imp_rates[i], exp_rates[i]
-        gross_exp = e_user = e_imp = self_cons = e_bch = e_bdis = night_aux = 0.0
+        gross_exp = e_user = billable_load = e_imp = self_cons = e_bch = e_bdis = night_aux = 0.0
         for (w, exp_col, egrid_col, u_col, imp_col, sol_col, bch_col, bdis_col,
              exp_a, exp_s, eg_a, eg_s, u_a, u_s, imp_a, imp_s, sol_a, sol_s, bch_a, bch_s, bdis_a, bdis_s) in cols_info:
             ev = exp_a[i]
@@ -520,16 +520,22 @@ def settle_spot_multi_csv_year1(
                     missing_cells[u_col] = missing_cells.get(u_col, 0) + 1
                     uk = 0.0
                 e_user += uk
-                if imp_a is not None:
+                if imp_a is not None and _isfinite(imp_a[i]):
+                    billable_load += uk
                     e_imp += imp_k
                     self_cons += sol_k if sol_k is not None else max(0.0, uk - imp_k)
                 elif sol_k is not None:
+                    billable_load += uk
                     self_cons += sol_k
                     e_imp += max(0.0, uk - sol_k)
-                else:
+                elif egrid_col and _isfinite(eg_a[i] if eg_a is not None else ev):
+                    billable_load += uk
                     inf_imp = w * max(0.0, -signed_eg)
                     e_imp += inf_imp
                     self_cons += max(0.0, uk - inf_imp)
+                else:
+                    # Gross export is not a signed grid meter. Price it without crediting unverified load.
+                    any_uninferable_load = True
                 gross_exp += pos_exp_k
             else:
                 aux_k = imp_k if imp_a is not None else (w * max(0.0, -signed_eg))
@@ -545,7 +551,7 @@ def settle_spot_multi_csv_year1(
             curt, act_exp, neg_avoid = 0.0, gross_exp, 0.0
         export_series[i] = act_exp
         exp_rev = act_exp * er
-        base_bill = (e_user * ir) if has_load else 0.0
+        base_bill = billable_load * ir
         act_bill = e_imp * ir
         avoided_imp = (base_bill - act_bill) if has_load else (self_cons * ir - act_bill)
 
@@ -594,6 +600,9 @@ def settle_spot_multi_csv_year1(
 
     coverage_hours = n_rows * dt_hours
     dc_warnings: list[str] = []
+    if any_uninferable_load:
+        dc_warnings.append("One or more CSVs include E_User without valid EFrGrid, E_Solar, or E_Grid readings; "
+                           "uninferable self-consumption, avoided import, and demand savings were excluded.")
     demand_summary: dict[str, Any] | None = None
     y1_demand_savings = 0.0
     dc_cfg = tariff.get("demand_charge")

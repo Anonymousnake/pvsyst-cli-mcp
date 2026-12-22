@@ -188,30 +188,46 @@ class RustParityTests(unittest.TestCase):
             ch_h, dis_h = windows[(1, "weekday")]
 
             series = _load_baseline_series(p, tariff=tar_cfg, load_profile=None)
+            # Reconstructed onsite PV = max(0, E_Grid) + max(0, E_User - EFrGrid).
+            self.assertAlmostEqual(sum(series["pv_kw"]), 887183.6, delta=5.0)
+            self.assertAlmostEqual(sum(series["load_kw"]), 2146200.0, delta=1.0)
 
             # 1) Direct single-candidate dispatch across all 4 strategies
             rs_tps = simulate_tou_peak_shaving(
                 series=series, bess_kwh=400.0, pcs_kw=200.0, tariff=tar_cfg, bess_params=bp, windows=windows,
             )
-            # No PV surplus. Only the initial 20% SOC down to 10% is available
-            # before the first valley load; the monthly peak remains unchanged.
+            # Midday PV cuts net load near zero while leaving a 2-hour 320 kW evening peak,
+            # so tou_peak_shaving charges at valley rates to shave demand and arbitrage peak hours.
             eta = math.sqrt(0.88)
             initial_kwh = 400.0 * (0.20 - 0.10)
-            self.assertEqual(rs_tps["battery_charge_kwh"], 0.0)
-            self.assertAlmostEqual(rs_tps["battery_discharge_kwh"], initial_kwh * eta, delta=0.005)
-            self.assertAlmostEqual(rs_tps["year1_gross_benefit"], initial_kwh * eta * 0.30, delta=1e-6)
-            self.assertEqual(rs_tps["year1_demand_savings"], 0.0)
+            self.assertGreater(rs_tps["battery_charge_kwh"], 100_000.0)
+            self.assertAlmostEqual(
+                rs_tps["battery_discharge_kwh"],
+                rs_tps["battery_charge_kwh"] * 0.88 + initial_kwh * eta,
+                delta=15.0,
+            )
+            self.assertGreater(rs_tps["year1_demand_savings"], 0.0)
+            self.assertTrue(math.isfinite(rs_tps["year1_gross_benefit"]))
 
             for strat in ("self_consumption", "peak_shaving", "tou_arbitrage"):
                 rs_c = _simulate_candidate_fast(
                     series=series, bess_kwh=400.0, pcs_kw=200.0, strategy=strat,
                     tariff=tar_cfg, bess_params=bp, charge_hours=ch_h, discharge_hours=dis_h,
                 )
-                # Only arbitrage fills and empties the entire usable SOC window each day.
-                discharged = 365 * 400.0 * (0.95 - 0.10) if strat == "tou_arbitrage" else initial_kwh
-                charged = (discharged - initial_kwh) / eta
-                self.assertAlmostEqual(rs_c["battery_discharge_kwh"], discharged * eta, delta=0.005, msg=strat)
-                self.assertAlmostEqual(rs_c["battery_charge_kwh"], charged, delta=0.005, msg=strat)
+                if strat == "self_consumption":
+                    # No PV surplus (pv <= load every hour): only initial SOC down to 10% discharges.
+                    self.assertEqual(rs_c["battery_charge_kwh"], 0.0)
+                    self.assertAlmostEqual(rs_c["battery_discharge_kwh"], initial_kwh * eta, delta=0.05)
+                    self.assertEqual(rs_c["year1_demand_savings"], 0.0)
+                else:
+                    self.assertGreater(rs_c["battery_charge_kwh"], 100_000.0, msg=strat)
+                    self.assertAlmostEqual(
+                        rs_c["battery_discharge_kwh"],
+                        rs_c["battery_charge_kwh"] * 0.88 + initial_kwh * eta,
+                        delta=15.0,
+                        msg=strat,
+                    )
+                    self.assertGreater(rs_c["year1_demand_savings"], 0.0, msg=strat)
                 self.assertTrue(math.isfinite(rs_c["year1_gross_benefit"]))
 
             # 2) Full rayon-parallel optimize_bess_sizing sweep
@@ -232,7 +248,7 @@ class RustParityTests(unittest.TestCase):
                 for key in ("npv", "year1_gross_benefit", "year1_demand_savings", "battery_charge_kwh", "battery_discharge_kwh"):
                     self.assertTrue(math.isfinite(c_rs[key]), msg=f"{c_rs['label']}.{key}")
 
-            # 3) Economics settlement (Rust CSV -> columnar settlement)
+            # 3) Economics settlement (Rust CSV -> columnar settlement) reconciles 1:1 with zero-BESS baseline
             _csv_cache.clear_csv_cache()
             rs_econ = evaluate_economics(
                 scenarios=[{"label": "s", "csv_path": str(p), "installed_dc_kw": 400.0}],
@@ -240,6 +256,12 @@ class RustParityTests(unittest.TestCase):
                 financial=financial,
             )
             self.assertTrue(math.isfinite(rs_econ["scenarios"][0]["financials"]["npv"]))
+            zero_bess = next(c for c in rs_opt["candidates"] if c["bess_kwh"] == 0.0)
+            self.assertAlmostEqual(
+                rs_econ["scenarios"][0]["financials"]["year1_gross_benefit"],
+                zero_bess["year1_gross_benefit"],
+                delta=1e-2,
+            )
 
     def test_terrain_tin_sampling_and_pvc_clustering_parity(self) -> None:
         import random

@@ -340,7 +340,8 @@ def _write_pv_load_csv(path: Path, *, days: int = 30) -> Path:
         elif 12 <= h <= 17: load = 85.0
         else: load = 25.0
         imp = max(0.0, load - pv)
-        lines.append(f"{dt.strftime('%d/%m/%y %H:%M')};{gi:.1f};{pv * 1.03:.3f};{pv:.3f};" f"{'0.85' if gi > 0 else ''};{load:.2f};{imp:.2f}")
+        net_grid = pv - load
+        lines.append(f"{dt.strftime('%d/%m/%y %H:%M')};{gi:.1f};{pv * 1.03:.3f};{net_grid:.3f};" f"{'0.85' if gi > 0 else ''};{load:.2f};{imp:.2f}")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
@@ -583,7 +584,7 @@ class TouPlannerAndBessOptimizeTests(unittest.TestCase):
         for step in range(48):
             dt = start + timedelta(hours=step)
             pv_val = 5.0 if 10 <= dt.hour <= 14 else 0.0
-            rows.append(f"{dt.strftime('%d/%m/%y %H:%M')};{pv_val:.1f};80.0")
+            rows.append(f"{dt.strftime('%d/%m/%y %H:%M')};{pv_val - 80.0:.1f};80.0")
         small_pv_csv.write_text("\n".join(rows) + "\n", encoding="utf-8")
         res_grid_ch = optimize_bess_sizing(workspace=self.root, baseline_csv=small_pv_csv.name, installed_dc_kw=10.0,
             bess_kwh_values=[200.0], pcs_kw_values=[50.0],
@@ -672,7 +673,8 @@ class FeasibilityStudyTests(unittest.TestCase):
         self.assertFalse((self.root / "ComposPV" / "Batteries" / "Study_LFP200.BTR").exists())
         self.assertFalse((self.root / "Results" / "suzhou_feasibility.html").exists())
         self.assertEqual(prev["tou_schedule"]["planned_cycles_count"], 2)
-        self.assertIn("recommended_bess", prev["executive_summary"])
+        self.assertIsNone(prev["executive_summary"]["recommended_bess"])
+        self.assertIsNotNone(prev["executive_summary"]["bess_screening_leader"])
         # dry_run=False without confirm=True must fail closed
         with self.assertRaisesRegex(ValueError, "confirm=True"): run_feasibility_study(self.cli, self.store, spec=spec, dry_run=False, confirm=False)
     def test_full_end_to_end_execution_and_mcp_tool_roundtrip(self) -> None:
@@ -689,7 +691,8 @@ class FeasibilityStudyTests(unittest.TestCase):
         self.assertIn("财务敏感性分析龙卷风图", html_txt)
         self.assertIn("光储容量寻优收益热力图", html_txt)
         self.assertIsNotNone(res["executive_summary"]["npv"])
-        self.assertIsNotNone(res["executive_summary"]["recommended_bess"])
+        self.assertIsNone(res["executive_summary"]["recommended_bess"])
+        self.assertIsNotNone(res["executive_summary"]["bess_screening_leader"])
         # Verify MCP tool boundary accepts strict FeasibilityStudyRequest
         import pvsyst_auto.api.engineering as api_eng
         from pvsyst_auto.api.schemas import FeasibilityStudyRequest

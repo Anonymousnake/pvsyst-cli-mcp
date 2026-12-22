@@ -261,6 +261,25 @@ def _gable_targets(max_plan: dict, strings: int, series: int):
         yield {1: k * series, 2: (strings - k) * series}
 
 
+def _flush_targets(subarrays: list[dict], strings: int, series: int) -> dict[int, int] | None:
+    """Allocate whole strings without exceeding any packed orientation's module capacity."""
+    modules: dict[int, int] = {}
+    for sub in subarrays:
+        oid = int(sub["orientation_id"])
+        modules[oid] = modules.get(oid, 0) + int(sub["n_mod_serie"]) * int(sub["n_string_ch"])
+    caps = {oid: n // series for oid, n in modules.items()}
+    if not caps or min(caps.values()) < 1 or not len(caps) <= strings <= sum(caps.values()):
+        return None
+    remaining = strings - len(caps)
+    spare = sum(caps.values()) - len(caps)
+    parts = {oid: divmod(remaining * (cap - 1), spare) if spare else (0, 0)
+             for oid, cap in caps.items()}
+    seats = {oid: 1 + whole for oid, (whole, _) in parts.items()}
+    for oid in sorted(caps, key=lambda oid: (-parts[oid][1], oid))[:strings - sum(seats.values())]:
+        seats[oid] += 1
+    return {oid: n * series for oid, n in seats.items()}
+
+
 def build_roof_candidate(
     preset: dict[str, Any],
     *,
@@ -416,6 +435,8 @@ def build_roof_candidate(
     saw_ac_fail = False
     saw_budget_fail = False
     for scale in (1.0, 0.96, 0.90, 0.82, 0.72, 0.60, 0.45):
+        tolerance = auto_cfg.get("capacity_tolerance_pct")
+        tolerance = float(tolerance) if tolerance is not None else (15.0 if scale < 1.0 else 10.0)
         attempt = suggest_sizing(
             store,
             pan_name=pan_name,
@@ -424,7 +445,7 @@ def build_roof_candidate(
             electrical_basis=basis,
             min_dc_ac_ratio=auto_min_ratio,
             max_dc_ac_ratio=auto_max_ratio,
-            capacity_tolerance_pct=15.0 if scale < 1.0 else float(auto_cfg.get("capacity_tolerance_pct", 10.0)),
+            capacity_tolerance_pct=tolerance,
             allow_asymmetric_mppt=is_gable,
             require_even_strings=(arch == "roof_flat_dome"),
         )
@@ -433,10 +454,6 @@ def build_roof_candidate(
         rec_try = attempt["recommended"]
         if grid_ac_limit is not None and float(rec_try["installed_ac_kw"]) > grid_ac_limit + 1e-6:
             saw_ac_fail = True
-            continue
-        capex_try = float(cost_cfg.get("fixed_capex", 0.0)) + float(rec_try["installed_dc_kw"]) * float(cost_cfg["capex_per_kw_dc"])
-        if max_budget is not None and capex_try > max_budget + 1e-6:
-            saw_budget_fail = True
             continue
         if int(rec_try["module_count"]) > site_modules:
             continue
@@ -447,17 +464,9 @@ def build_roof_candidate(
         elif arch == "roof_flat_dome":
             targets = ({1: (nstr_try // 2) * ns_try, 2: (nstr_try // 2) * ns_try},)
         elif len(max_plan.get("subarrays") or ()) > 1:
-            # Preserve each face's geometry while scaling the total module
-            # target.  A single {1: ...} map would collapse 3..8 orientations.
-            max_faces = [
-                (int(s["orientation_id"]), int(s["n_string_ch"]) * ns_try)
-                for s in max_plan["subarrays"]
-            ]
-            base_total = max(1, sum(v for _, v in max_faces))
-            scaled = {
-                oid: max(ns_try, int(round(v * nstr_try * ns_try / base_total / ns_try)) * ns_try)
-                for oid, v in max_faces
-            }
+            scaled = _flush_targets(max_plan["subarrays"], nstr_try, ns_try)
+            if scaled is None:
+                continue
             targets = (scaled,)
         else:
             targets = ({1: nstr_try * ns_try},)
@@ -516,6 +525,11 @@ def build_roof_candidate(
                 )
             except ValueError:
                 continue
+            packed_kw = int(plan_try["summary"]["total_modules"]) * pan_w / 1000.0
+            if max_budget is not None and (float(cost_cfg.get("fixed_capex", 0.0))
+                    + packed_kw * float(cost_cfg["capex_per_kw_dc"]) > max_budget + 1e-6):
+                saw_budget_fail = True
+                continue
             sized = attempt
             final_plan = plan_try
             house_subarrays = subs_try
@@ -532,7 +546,8 @@ def build_roof_candidate(
         raise ValueError(f"INSUFFICIENT_SITE_AREA: No discrete rooftop string/inverter layout satisfies constraints for {label}")
 
     rec = sized["recommended"]
-    dc_kw = float(rec["installed_dc_kw"])
+    final_mods = int(final_plan["summary"]["total_modules"])
+    dc_kw = final_mods * pan_w / 1000.0
     ac_kw = float(rec["installed_ac_kw"])
     capex_total = round(float(cost_cfg.get("fixed_capex", 0.0)) + dc_kw * float(cost_cfg["capex_per_kw_dc"]), 2)
     annual_opex = round(
@@ -597,8 +612,10 @@ def build_roof_candidate(
         "pitch_m": round(float(final_plan["summary"].get("pitch_m") or preset.get("pitch_m") or 0.0), 3),
         "installed_dc_kw": dc_kw,
         "installed_ac_kw": phys_ac_kw,
-        "dc_ac_ratio": float(rec["dc_ac_ratio"]),
-        "module_count": int(final_plan["summary"]["total_modules"]),
+        "dc_ac_ratio": dc_kw / phys_ac_kw,
+        "module_count": final_mods,
+        "retry_scale": scale,
+        "capacity_tolerance_pct": tolerance,
         "inverter_count": phys_inv_count,
         "capex_total": capex_total,
         "annual_opex": annual_opex,

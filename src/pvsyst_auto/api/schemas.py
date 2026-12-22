@@ -183,7 +183,8 @@ class WeatherRequest(_StrictModel):
     site_label: StrictStr | None = None
     timezone_name: StrictStr | None = None
     temperature_method: StrictStr = "endpoint_mean"
-    weather_manifest_name: StrictStr | None = None
+    weather_manifest_name: StrictStr | None = Field(
+        default=None, description="Prepared-weather Results manifest for hash/timebase verification (not raw provider file).")
     strict_dhi: StrictBool = False
     fetch_horizon: StrictBool = False
     monthly_ghi_target: MonthlyGhiTarget | None = None
@@ -520,8 +521,10 @@ class SingleDesignRequest(_StrictModel):
     inverter: EquipmentRequest = Field(default_factory=EquipmentRequest)
     template_project: StrictStr | None = None
     variant: StrictStr | None = None
-    weather: WeatherRequest = Field(default_factory=WeatherRequest)
-    purpose: Literal["as_built", "new_design"] | None = None
+    weather: WeatherRequest = Field(
+        default_factory=WeatherRequest, description="weather_manifest_name: prepared Results, not raw; verify hash/timebase.")
+    purpose: Literal["as_built", "new_design"] | None = Field(
+        default=None, description="As-built: supply installed subarrays; omitted defaults to new_design.")
     monthly_albedo: Annotated[list[Annotated[StrictNum, Field(ge=0, le=1)]], Field(min_length=12, max_length=12)] | None = None
     input_provenance: DesignInputProvenance | None = None
     wiring: WiringConstraints | None = None
@@ -529,7 +532,8 @@ class SingleDesignRequest(_StrictModel):
     network: ProjectNetwork | None = None
     device_check: DeviceCheck | None = None
     iteration: IterationRequest | None = None
-    delivery_zip: StrictStr | None = None
+    delivery_zip: StrictStr | None = Field(
+        default=None, description="Fresh bare .zip name for inline greenfield handover; inspect delivery.package_complete.")
     placement: GroundPlacement | None = None
     routed_network: RoutedNetwork | None = None
     loss_model: LossModel | None = None
@@ -550,7 +554,8 @@ class SingleDesignRequest(_StrictModel):
         default=None, description="Strict fixed plane, ground_sheds or ground_tracker. Omit capacity and electrical_design. Use auto_sizing for temperature, voltage and coefficient inputs.")
     shade_aware_mppt: StrictBool = False
     shade_mppt_groups: Annotated[StrictInt, Field(ge=2, le=12)] | None = None
-    expected_design_digest: StrictStr | None = None
+    expected_design_digest: StrictStr | None = Field(
+        default=None, description="Copy design_digest from dry_run=True preview to lock approved ground/fixed execution.")
     edit: dict[str, Any] | None = None
     variant_policy: Literal["single", "independent"] = "single"
     zones: Annotated[list[dict[str, Any]], Field(min_length=1, max_length=16)] | None = None

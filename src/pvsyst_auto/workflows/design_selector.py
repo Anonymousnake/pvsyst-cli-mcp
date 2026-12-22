@@ -667,12 +667,18 @@ def compare_design_options(
             result["warnings"].append(decision.reason)
         if not any_defined:
             result["warnings"].append(f"Metric '{rank_by}' is undefined for all simulated candidates; no winner selected.")
+        simulated = {row["label"] for row in table_rows}
+        planned_labels = [c["label"] for c in result.get("candidates") or ()]
+        unsimulated = list(dict.fromkeys(label for label in [*planned_labels, *(result.get("unverified_labels") or ())]
+                                         if label not in simulated))
+        comparison_scope = dict(unsimulated_labels=unsimulated, simulated_count=len(table_rows),
+                                planned_count=len(planned_labels), top_blocked_by_gate=decision.top_blocked_by_gate)
         report_failed = False
         try:
             report_res = build_selector_comparison_report(
                 workspace=store.workspace, store=store, spec=spec,
                 candidates=[{**sim_by_label[row["label"]], **row} for row in table_rows],
-                gate_result=result["evidence_gate"], economics=econ, dry_run=False)
+                gate_result=result["evidence_gate"], economics=econ, dry_run=False, comparison_scope=comparison_scope)
             _link_report_previews(report_res, result["candidates"], table_rows)
         except (ValueError, OSError, KeyError, TypeError, ImportError) as exc:
             report_failed = True

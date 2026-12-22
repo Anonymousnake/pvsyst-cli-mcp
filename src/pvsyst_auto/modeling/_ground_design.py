@@ -104,6 +104,8 @@ def resolve_generic_ground_design(
                 store, pan_info, ond_info, explicit_subarrays, target_dc_kw=target,
                 orientations_count=(len(gl_sub) if isinstance(gl_sub, list) else None),
                 sub_orientations=(gl_sub if isinstance(gl_sub, list) else None),
+                enforce_mppt_window=spec.get("purpose") == "as_built",
+                strict_dc_match=spec.get("purpose") == "as_built",
                 **env_opts,
             )
         except ElectricalLimitError as exc:

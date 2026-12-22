@@ -11,12 +11,13 @@ from pvsyst_auto.engineering._economics_helpers import resolve_irr, resolve_year
 from pvsyst_auto.engineering._economics_monthly import _month, prepare_calendar
 from pvsyst_auto.engineering._economics_monthly_bankable import settle_bankable_monthly
 from pvsyst_auto.engineering._economics_monthly_risk import _validate_financial, _validate_tariff
-from pvsyst_auto.engineering._economics_monthly_tou import _load_file, _load_rows
+from pvsyst_auto.engineering._economics_monthly_tou import _check_stamp, _load_file, _load_rows
 from pvsyst_auto.engineering.economics import (
     _battery_replacement_event,
     _resolve_result_csv,
     _resolve_system_capex,
 )
+from pvsyst_auto.results import RegularResultCsv
 from pvsyst_auto.workflows._bess_decision import rank_candidates, reconcile_bess
 from pvsyst_auto.workflows._bess_kernels import sweep_bess_batch_opt
 from pvsyst_auto.workflows._bess_opt_helpers import (
@@ -55,6 +56,7 @@ def _phase_tariff_dict(phase: dict[str, Any], demand_charge: dict[str, Any] | No
             "import_tariff": float(phase["import_tariff"]),
             "feed_in_tariff": float(phase["feed_in_tariff"]),
             "tou_schedule": list(phase["tou_periods"] or ()),
+            "self_consumption_ratio": phase.get("self_consumption_ratio"),
         }
         if demand_charge is not None:
             tar["demand_charge"] = dict(demand_charge)
@@ -147,8 +149,8 @@ def _evaluate_candidate_calendar_cashflow(
     for p_idx, phase in enumerate(timeline["plan"]):
         sim = phase_sims[p_idx]
         esc = phase["escalation"] if phase["escalation"] is not None else float(fin_cfg["tariff_escalation_pct"])
-        y1_energy_ben = float(sim.get("year1_gross_benefit", 0.0))
         y1_dem_sav = float(sim.get("year1_demand_savings", 0.0))
+        y1_energy_ben = float(sim.get("year1_gross_benefit", 0.0)) - y1_dem_sav
         sub = {
             "label": phase["label"],
             "mode": phase["mode"],
@@ -184,7 +186,7 @@ def _evaluate_candidate_calendar_cashflow(
                 dem_m = 0.0
             else:
                 gross_e = y1_energy_ben * share * deg * price_scale
-                dem_m = (y1_dem_sav / 12.0) * deg * price_scale
+                dem_m = (y1_dem_sav / 12.0) * price_scale
             gross_m = gross_e + dem_m
             repl_m = events.get(m, 0.0)
             salv_m = capex * salvage_rate if m == count else 0.0
@@ -272,6 +274,9 @@ def run_calendar_bess_sizing(
     load_series_fn: Any,
 ) -> dict[str, Any]:
     """Screen PV+BESS candidates over a multi-phase monthly calendar timeline."""
+    cal_load_csv = calendar.get("load_profile_csv")
+    if load_profile is not None and cal_load_csv is not None:
+        raise ValueError("Specify either load_profile or calendar.load_profile_csv, not both")
     dc_kw, pcs_capex_kw, bess_grid, pcs_grid = _validate_sweep_inputs(
         installed_dc_kw, pcs_capex_per_kw, rank_by, verify_top_k, dry_run, False, verbose,
         bess_kwh_values, pcs_kw_values,
@@ -288,27 +293,53 @@ def run_calendar_bess_sizing(
     bp = validate_bess_params(bess_params)
     csv_path = _resolve_result_csv(workspace, baseline_csv)
 
-    cal_load_csv = calendar.get("load_profile_csv")
-    eff_load = load_profile
     cal_load_kw: array | None = None
+    cal_peaks: list[float] = []
 
     def _load_phase_series(tar_cfg: dict[str, Any]) -> dict[str, Any]:
-        nonlocal cal_load_kw
-        s = load_series_fn(csv_path, tariff=tar_cfg, load_profile=eff_load, workspace=workspace, load_clipping=False)
-        if eff_load is None and cal_load_csv is not None:
-            if cal_load_kw is None:
-                lpath = _load_file(workspace, cal_load_csv)
-                dt = float(s["dt_hours"])
-                rows_l = list(_load_rows(lpath))
-                n_rows = len(s["pv_kw"])
-                if len(rows_l) != n_rows:
-                    raise ValueError(f"calendar.load_profile_csv ({cal_load_csv}) row count {len(rows_l)} != PV CSV rows {n_rows}")
-                cal_load_kw = array("d", (
-                    max(0.0, float(n) * (scale if is_power else (scale / dt if dt > 0 else scale)))
-                    for _, n, (scale, is_power), _ in rows_l
-                ))
-            s = dict(s, load_kw=cal_load_kw)
-        return s
+        nonlocal cal_load_kw, cal_peaks
+        kwargs = dict(tariff=tar_cfg, load_profile=load_profile, workspace=workspace, load_clipping=False)
+        if cal_load_csv is None:
+            return load_series_fn(csv_path, **kwargs)
+        try:
+            s = load_series_fn(csv_path, return_stamps=True, **kwargs)
+        except TypeError as exc:
+            if "unexpected keyword argument 'return_stamps'" not in str(exc):
+                raise
+            s = load_series_fn(csv_path, **kwargs)
+        if cal_load_kw is None:
+            rows = list(_load_rows(_load_file(workspace, cal_load_csv)))
+            n_rows = len(s["pv_kw"])
+            if len(rows) != n_rows:
+                raise ValueError(f"calendar.load_profile_csv ({cal_load_csv}) row count {len(rows)} != PV CSV rows {n_rows}")
+            stamps = s.get("pv_stamps")
+            offset = None
+            dt = float(s["dt_hours"])
+            cal_load_kw = array("d")
+            cal_peaks = [0.0] * 13
+            for i, (raw, value, (scale, is_power), indexed) in enumerate(rows):
+                if raw is not None:
+                    if indexed and raw.isdigit():
+                        if offset is None:
+                            offset = int(raw)
+                        if offset not in (0, 1) or int(raw) != offset + i:
+                            raise ValueError("Load hour indices must be sequential")
+                    else:
+                        if stamps is None:
+                            # Older injected loaders omit stamps. Validate against the actual PV file.
+                            reader = RegularResultCsv(csv_path)
+                            table = reader.load_columnar()
+                            stamps = (list(table[0].iter_timestamps()) if table is not None else
+                                      [stamp for stamp, _, _ in reader.iter_rows()])
+                        if len(stamps) != n_rows:
+                            raise ValueError("Load and PV row counts must match")
+                        _check_stamp(raw, stamps[i])
+                kw = value * scale if is_power else value * scale / dt
+                cal_load_kw.append(kw)
+                month = s["months"][i]
+                cal_peaks[month] = max(cal_peaks[month], kw)
+        return dict(s, load_kw=cal_load_kw, has_load=True, base_month_peaks=cal_peaks,
+                    max_load=max(cal_peaks))
 
     has_tou = any(p["mode"] == "tou" for p in timeline["plan"])
     strat_list = list(strategies) if strategies else (["tou_arbitrage"] if has_tou else ["self_consumption"])

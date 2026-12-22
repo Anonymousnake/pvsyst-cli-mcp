@@ -78,15 +78,20 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
     econ_inputs: list[dict[str, Any]] = []
     raw_by_label: dict[str, dict[str, Any]] = {}
     seen_labels: set[str] = set()
+    bindings: dict[str, str] = {}
     for idx_s, sc in enumerate(options.scenarios):
         if not isinstance(sc, dict): raise ValueError(f"scenarios[{idx_s}] must be an object")
+        binding_status = None
         if sc.get("house_run_manifest") or (idx_s == 0 and options.house_run_manifest and not sc.get("csv_name") and not sc.get("csv_names")):
             from pvsyst_auto.workflows._report_run import resolve_scenario_house_run
             sc = resolve_scenario_house_run(options.workspace, sc, default_manifest=options.house_run_manifest if idx_s == 0 else None)
+            binding_status = sc["historical_binding_status"]
         label = str(sc.get("label") or f"Scenario_{idx_s + 1}").strip()
         if label in seen_labels:
             raise ValueError(f"Duplicate scenario label {label!r}; scenario labels must be unique")
         seen_labels.add(label)
+        if binding_status:
+            bindings[label] = binding_status
         raw_by_label[label] = sc
         csv_name, csv_names, proj, var = sc.get("csv_name"), sc.get("csv_names"), sc.get("project"), sc.get("variant")
         if csv_name and csv_names:
@@ -124,6 +129,7 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
             "label": label, "csv_name": csv_label, "csv_paths": csv_paths, "csv_weights": weights if csv_names else None,
             "project": proj, "variant": var, "capex_total": sc.get("capex_total"), "installed_dc_kw": sc.get("installed_dc_kw"),
             "battery_kwh": sc.get("battery_kwh"), "layout_preview": sc.get("layout_preview"), "include_3d_layout": bool(sc.get("include_3d_layout", False)), "house_run_manifest": sc.get("house_run_manifest"),
+            **({"historical_binding_status": binding_status} if binding_status else {}),
             "stats": csv_stats, "diagnostics": diag, "strict_diagnostics": strict_diag,
         })
         for k in ("installed_dc_kw", "battery_kwh", "pcs_kw", "capex_total", "annual_opex", "replacement_events", "uncertainty", "compare_to", "reference_ghi_kwh_m2"):
@@ -225,8 +231,12 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
         meter_bundle = build_meter_report_bundle(
             meter_comparison=options.meter_comparison, meter_settlement=options.meter_settlement,
         )
+    binding_meta = {"scenario_historical_binding_status": bindings} if bindings else {}
+    if primary["label"] in bindings:
+        binding_meta["historical_binding_status"] = bindings[primary["label"]]
     if options.dry_run:
         return {
+            **binding_meta,
             "status": "ready", "dry_run": True, "report_path": str(out_path), "verification_gate": active_gate,
             "excel_report_path": str(excel_path) if excel_path is not None else None,
             "scenario_count": len(parsed_scenarios), "language": options.language, "plotlyjs": options.plotlyjs,
@@ -541,6 +551,7 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
     if prev_doc is not None and preview_3d_path is not None:
         preview_3d_path.parent.mkdir(parents=True, exist_ok=True); preview_3d_path.write_text(prev_doc, encoding="utf-8")
     out_res = {
+        **binding_meta,
         "status": "generated", "dry_run": False, "report_path": str(out_path),
         "report_name": out_path.name, "bytes": out_path.stat().st_size, "language": options.language,
         "plotlyjs": options.plotlyjs, "scenario_count": len(parsed_scenarios), "chart_count": len(chart_sections),

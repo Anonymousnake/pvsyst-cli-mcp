@@ -362,6 +362,50 @@ def _synthesize_inline_component(comp_store, item: dict[str, Any], *, dry_run: b
     }
 
 
+_SCREENING_NOTE = ("Stage-1 screening only (verify_top_k=0 or unverified); native PVsystCLI storage verification "
+                   "required before equipment recommendation.")
+_METER_NOTE = "Meter boundary conflict: demand and self-consumption savings cannot support a recommendation."
+
+
+def _meter_conflict(meter):
+    meter = meter or {}
+    return any(s in ("blocked", "conflict") for s in (meter.get("status"), meter.get("comparison_status"),
+               meter.get("overall_status"), (meter.get("comparison") or {}).get("status")))
+
+
+def _meter_dependent(spec):
+    tariff = spec.get("tariff") or {}
+    calendar = spec.get("calendar") or {}
+    return any(t.get("demand_charge") or t.get("mode") in ("tou", "self_consumption", "self_consumption_flat")
+               for t in [tariff, *(calendar.get("phases") or [])]) or bool(calendar.get("demand_charge"))
+
+
+def _storage_headline(summary, result, gate_blocked):
+    decision = result.get("recommendation") or {}
+    if not decision:
+        return
+    scope = decision.get("scope")
+    summary.update(bess_recommendation_scope=scope, bess_metric_source=decision.get("metric_source"))
+    if gate_blocked or scope == "withheld":
+        summary["bess_recommendation_scope"] = "withheld"
+        summary["bess_recommendation_note"] = "Storage recommendation withheld due to verification gate or incomplete evidence."
+        return
+    fields = ("label", "strategy", "bess_kwh", "pcs_kw", "npv", "irr_pct")
+    winner = decision.get("selected")
+    if scope == "screening":
+        summary["recommended_bess"] = None
+        leader = winner or result.get("best") or {}
+        if (leader.get("bess_kwh") or 0) > 0:
+            summary["bess_screening_leader"] = {k: leader.get(k) for k in fields}
+        summary["bess_recommendation_note"] = _SCREENING_NOTE
+    elif scope in ("full", "verified_subset") and winner:
+        if (winner.get("bess_kwh") or 0) > 0:
+            summary["recommended_bess"] = {k: winner.get(k) for k in fields}
+        else:
+            summary["recommended_bess"] = None
+            summary["bess_recommendation_note"] = "PV-only baseline ranked first."
+
+
 def run_feasibility_study(
     cli, store, *, spec: dict[str, Any], dry_run: bool = True, confirm: bool = False, verbose: bool = False, force_rerun: bool = False, progress: Any = None,
 ) -> dict[str, Any]:
@@ -379,6 +423,7 @@ def run_feasibility_study(
     if meter_args:
         from pvsyst_auto.workflows._report_meter import build_meter_report_bundle
         meter_validation = build_meter_report_bundle(**meter_args).to_dict()
+    meter_conflict = _meter_conflict(meter_validation) or _meter_conflict(spec.get("meter_validation"))
     calendar_args = {"calendar": spec["calendar"]} if spec.get("calendar") is not None else {}
     study_name = str(spec.get("study_name") or "").strip()
     if not study_name or len(study_name) > 100:
@@ -580,6 +625,11 @@ def run_feasibility_study(
         else:
             stages.append({"stage": "bess_optimization", "status": "planned", "grid_bess_kwh": bess_cfg["bess_kwh_values"], "grid_pcs_kw": bess_cfg["pcs_kw_values"], "verify_top_k": verify_k})
 
+    if meter_conflict and _meter_dependent(spec) and verification_gate:
+        from pvsyst_auto.engineering.verification_gate import merge_verification_gates
+        verification_gate = merge_verification_gates(verification_gate, {"red_flags": [{
+            "code": "METER_BOUNDARY_CONFLICT", "source": "meter_validation", "message": _METER_NOTE}]})
+
     econ_result: dict[str, Any] | None = None
     report_scenarios: list[dict[str, Any]] = []
     study_rank = (bess_cfg or {}).get("rank_by") or "npv"
@@ -697,11 +747,16 @@ def run_feasibility_study(
                 stages[-1]["excel_report_path"] = str(workspace_file(ws, "Results", safe_filename(excel_name, ".xlsx"), ".xlsx"))
 
     exec_summary: dict[str, Any] = {"installed_dc_kw": installed_dc_kw, "estimated_cli_calls": est_cli_calls}
+    meter_conflict = meter_conflict or _meter_conflict((report_result or {}).get("meter_validation"))
+    if meter_conflict:
+        exec_summary.update(meter_boundary_conflict=True, warnings=[_METER_NOTE])
     if isinstance(sharding_summary, dict):
         exec_summary["shard_count"] = sharding_summary.get("shard_count")
     sim_needs_review = bool(sim_result and sim_result.get("status") == "needs_review")
     diag_needs_review = bool(diag_result and diag_result.get("needs_review"))
-    gate_blocked = bool(verification_gate and verification_gate.get("suppress_headline_economics"))
+    gate_blocked = bool(verification_gate and (verification_gate.get("suppress_headline_economics") or
+                        verification_gate.get("traffic_light") == "red" or verification_gate.get("allow_investment_conclusion") is False))
+    gate_blocked = gate_blocked or (meter_conflict and _meter_dependent(spec))
     combined_needs_review = (sim_needs_review or diag_needs_review or gate_blocked or bool((ageing_sweep_result or {}).get("warnings"))
                              or (bess_result or {}).get("status") == "needs_review")
     if diag_result:
@@ -715,7 +770,8 @@ def run_feasibility_study(
     sc0 = None
     if gate_blocked:
         exec_summary["investment_conclusion_blocked"] = True
-        exec_summary["diagnostic_only_notice"] = verification_gate["verdict_zh"]
+        exec_summary["diagnostic_only_notice"] = (_METER_NOTE if meter_conflict and _meter_dependent(spec)
+                                                  else verification_gate.get("verdict_zh", "Investment conclusion withheld."))
     elif econ_result and econ_result.get("scenarios"):
         sc0 = next((sc for sc in econ_result["scenarios"] if sc["label"] == econ_result.get("best_scenario")), econ_result["scenarios"][0])
         exec_summary["financial_scenario"] = sc0["label"]
@@ -735,15 +791,7 @@ def run_feasibility_study(
         if isinstance(bank := top_p50.get("financing_bankability"), dict):
             exec_summary.update({"p90_min_dscr": bank.get("p90_min_dscr"), "p90_llcr": bank.get("p90_llcr")})
     if bess_result and bess_result.get("recommendation"):
-        decision = bess_result["recommendation"]
-        exec_summary["bess_recommendation_scope"] = decision["scope"]
-        exec_summary["bess_metric_source"] = decision["metric_source"]
-        if not gate_blocked and (winner := decision.get("selected")):
-            if winner["bess_kwh"] == 0 and (bess_result.get("catalog_bess_selection") or decision["scope"] != "screening"):
-                exec_summary["recommended_bess"] = None
-                exec_summary["bess_recommendation_note"] = "PV-only baseline ranked first."
-            else:
-                exec_summary["recommended_bess"] = {k: winner[k] for k in ("label", "strategy", "bess_kwh", "pcs_kw", "npv", "irr_pct")}
+        _storage_headline(exec_summary, bess_result, gate_blocked)
     if not gate_blocked and pareto_result and pareto_result.get("champions"):
         exec_summary["pareto_champions"] = pareto_result["champions"]
     if report_result and not dry_run:
@@ -757,6 +805,8 @@ def run_feasibility_study(
         "simulation": sim_result, "diagnostics": diag_result, "tou_schedule": tou_result,
         "bess_optimization": bess_result, "economics": econ_result, "report": report_result,
     }
+    if meter_conflict:
+        out["warnings"] = [_METER_NOTE]
     if sharding_summary is not None:
         out["sharding_summary"] = sharding_summary
     if meter_args:

@@ -5,6 +5,7 @@ import csv
 import html
 import json
 import math
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,9 @@ from pvsyst_auto.validation import finite_number as _finite
 from pvsyst_auto.workflows._bess_kernels import dispatch_candidate_fast_py, dispatch_tou_peak_shaving_py
 
 _LOAD_COL_CANDIDATES = ("E_User", "P_Load", "P Load", "Load_kW", "Load", "Power_kW", "P_kW", "P_use")
+_LOAD_UNIT_SCALE = {"w": 0.001, "wh": 0.001, "kw": 1.0, "kwh": 1.0, "mw": 1000.0, "mwh": 1000.0}
+_LOAD_UNIT_BRACKETS = re.compile(r"\[([^\]]*)\]|\(([^)]*)\)")
+_LOAD_UNIT_SUFFIX = re.compile(r"[_\s]+([km]?wh?)$", re.I)
 _ALLOWED_LOAD_FOLDERS = ("UserHourlyParams", "UserHourly", "LoadProfiles", "Results", "UserData")
 _MAX_LOAD_FILE_BYTES = 32 * 1024 * 1024
 _LOAD_DATE_FORMATS = (
@@ -149,6 +153,25 @@ def _verify_load_alignment(
     return values
 
 
+def _parse_load_header_unit(header_text: str) -> tuple[float | None, str | None]:
+    """Return the explicit unit scale and token; W and Wh agree for one-hour intervals."""
+    scale = token = None
+    for square, round_ in _LOAD_UNIT_BRACKETS.findall(header_text):
+        unit = (square or round_).strip().casefold()
+        if unit not in _LOAD_UNIT_SCALE:
+            raise ValueError(f"Unsupported load unit in column header {header_text!r}")
+        if scale is not None and _LOAD_UNIT_SCALE[unit] != scale:
+            raise ValueError(f"Conflicting load units in column header {header_text!r}")
+        scale, token = _LOAD_UNIT_SCALE[unit], unit
+    suffix = _LOAD_UNIT_SUFFIX.search(_LOAD_UNIT_BRACKETS.sub("", header_text).strip())
+    if suffix:
+        unit = suffix.group(1).casefold()
+        if scale is not None and _LOAD_UNIT_SCALE[unit] != scale:
+            raise ValueError(f"Conflicting load units in column header {header_text!r}")
+        scale, token = _LOAD_UNIT_SCALE[unit], unit
+    return scale, token
+
+
 def resolve_hourly_csv_load(
     workspace: Path | None,
     load_profile: dict[str, Any],
@@ -244,6 +267,14 @@ def resolve_hourly_csv_load(
         if col_idx is not None:
             break
     if col_idx is None:
+        # Detect annotated load columns even when another numeric column comes first.
+        load_names = {_LOAD_UNIT_SUFFIX.sub("", c).casefold() for c in _LOAD_COL_CANDIDATES}
+        for i, h in enumerate(header):
+            base = _LOAD_UNIT_BRACKETS.sub("", h).strip()
+            if _LOAD_UNIT_SUFFIX.sub("", base).casefold() in load_names:
+                col_idx = i
+                break
+    if col_idx is None:
         try:
             float(header[-1])
             col_idx = len(header) - 1
@@ -258,10 +289,8 @@ def resolve_hourly_csv_load(
     if date_idx is None and col_idx != 0 and len(header) >= 2:
         date_idx = 0
 
-    hdr_lower = header[col_idx].casefold()
-    unit_scale = 0.001 if (data_start == 1 and ("[w]" in hdr_lower or "(w)" in hdr_lower)) else (
-        1000.0 if (data_start == 1 and ("[mw]" in hdr_lower or "(mw)" in hdr_lower)) else 1.0
-    )
+    header_scale, header_unit = _parse_load_header_unit(header[col_idx]) if data_start else (None, None)
+    unit_scale = header_scale if header_scale is not None else 1.0
     values: list[float] = []
     stamps: list[datetime] = []
     for row_idx, row in enumerate(rows[data_start:], start=data_start + 1):
@@ -270,15 +299,15 @@ def resolve_hourly_csv_load(
         txt = row[col_idx].strip()
         if not txt:
             continue
-        unit_tok = txt.lower().strip("[]()")
-        if txt.startswith("[") or unit_tok in ("kw", "w", "kwh", "wh", "mw", "mwh"):
-            if not values:
-                if unit_tok in ("w", "wh"):
-                    unit_scale = 0.001
-                elif unit_tok in ("mw", "mwh"):
-                    unit_scale = 1000.0
-                elif unit_tok in ("kw", "kwh"):
-                    unit_scale = 1.0
+        unit_tok = txt.casefold().strip("[]()").strip()
+        if not values and (txt.startswith(("[", "(")) or unit_tok in _LOAD_UNIT_SCALE):
+            if unit_tok not in _LOAD_UNIT_SCALE:
+                raise ValueError(f"Unsupported load unit {txt!r} at row {row_idx} in {csv_path.name}")
+            row_scale = _LOAD_UNIT_SCALE[unit_tok]
+            if header_scale is not None and row_scale != header_scale:
+                raise ValueError(f"Conflicting load units: column header {header[col_idx]!r} ({header_unit}) "
+                                 f"and units row {txt!r}")
+            unit_scale = row_scale
             continue
         if pv_stamps is not None:
             if date_idx is None or date_idx >= len(row):

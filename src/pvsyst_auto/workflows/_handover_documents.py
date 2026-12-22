@@ -90,13 +90,30 @@ def _layout_projection(result, key):
 
 def _primary_econ_financials(result):
     economics = mapping(result.get("economics"))
-    scenarios = economics.get("scenarios")
-    if isinstance(scenarios, list) and scenarios and isinstance(scenarios[0], dict):
-        return mapping(scenarios[0].get("financials"))
-    return {}
+    scenarios = economics.get("scenarios") or []
+    if not isinstance(scenarios, list):
+        return {}
+    for label in (result.get("selected_scenario"), economics.get("selected_scenario"), economics.get("best_scenario")):
+        if isinstance(label, str):
+            for row in scenarios:
+                if isinstance(row, dict) and row.get("label") == label:
+                    return mapping(row.get("financials"))
+    return mapping(mapping(scenarios[0]).get("financials")) if len(scenarios) == 1 else {}
+
+
+def _headline_blocked(result):
+    for gate in (result, mapping(result.get("verification_gate"))):
+        if (str(gate.get("gate_status", "")).lower() == "red" or gate.get("status") == "red"
+                or gate.get("eligible_for_headline") is False or gate.get("traffic_light") == "red"
+                or gate.get("allow_investment_conclusion") is False or gate.get("suppress_financial_headlines") is True
+                or gate.get("suppress_headline_economics") is True or gate.get("confidence_tier") == "blocked_diagnostic_only"):
+            return True
+    return False
 
 
 def _calendar_projection(result, key):
+    if key == "demand_charge_summary" and _headline_blocked(result):
+        return None
     calendar = mapping(result.get("calendar_summary"))
     financial_calendar = mapping(get(result, "financials", "calendar_summary"))
     econ_calendar = mapping(_primary_econ_financials(result).get("calendar_summary"))
@@ -104,9 +121,7 @@ def _calendar_projection(result, key):
 
 
 def _financial_projection(result, key):
-    gate = mapping(result.get("verification_gate"))
-    if (str(result.get("gate_status", gate.get("gate_status", gate.get("status", "")))).lower() == "red"
-            or result.get("eligible_for_headline") is False):
+    if _headline_blocked(result):
         return None
     financial = mapping(result.get("financials"))
     economics = mapping(result.get("economics"))
@@ -205,6 +220,11 @@ def engineering_documents(inventory, identity, result, spec, blocks, sidecars, *
         bundle = build_meter_report_bundle(meter_comparison=comparison, meter_settlement=settlement).to_dict()
         if supplied.get("overall_status", supplied.get("status")) == "blocked":
             bundle["overall_status"] = "blocked"
+        if _headline_blocked(result) and isinstance(bundle.get("settlement"), dict):
+            settlement = bundle["settlement"]
+            settlement.pop("annual_savings", None)
+            for row in settlement.get("monthly_rows") or ():
+                row.pop("total_savings", None)
         summary["meter_validation"] = safe_evidence(bundle)
         write("meter_validation", "engineering/meter_validation.json", summary["meter_validation"])
     else:

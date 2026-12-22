@@ -6,6 +6,9 @@ import math
 from pathlib import Path
 from typing import Any
 
+from decimal import Decimal, InvalidOperation
+
+from pvsyst_auto.results import fingerprint
 from pvsyst_auto.project.paths import project_name, project_path, variant_id, workspace_file
 from pvsyst_auto.workflows._preview_scene import audit_for, wiring_for
 
@@ -50,6 +53,50 @@ def _identity(record):
     return project_name(project), variant_id(variant)
 
 
+def _verify_hashes(workspace: Path, record: dict, project: str, variant: str, csv_name: str) -> dict:
+    """Hash only canonical workspace files, never a path supplied by a guard."""
+    guards = record.get("output_guards", {})
+    if not isinstance(guards, dict):
+        raise ValueError("Invalid house run output guards")
+    variant_name = f"{Path(project).stem}.{variant}"
+    verified = {}
+    for kind, folder, filename, aliases, message in (
+        ("csv", "Results", csv_name, {"csv", "csv_sha256"},
+         "Stale house run CSV: file content changed since simulation; re-run PVsystCLI.exe"),
+        ("variant", "Projects", variant_name, {"variant", "native_variant", "vci", "variant_sha256"},
+         "Stale house run variant: .VCi changed since simulation; re-run PVsystCLI.exe"),
+    ):
+        aliases = aliases | {filename.casefold(), f"{folder}/{filename}".casefold()}
+        expected = []
+        for key, value in guards.items():
+            if str(key).replace("\\", "/").removeprefix("./").casefold() in aliases:
+                expected.append(value)
+        if record.get(kind + "_sha256") is not None:
+            expected.append(record[kind + "_sha256"])
+        # Native house manifests keep the saved simulation variant under guards.
+        if kind == "variant" and "native_variant" in (record.get("guards") or {}):
+            expected.append(record["guards"]["native_variant"])
+        if expected:
+            path = (_bound(workspace, "Results", csv_name, ".csv") if kind == "csv"
+                    else project_path(workspace, project, variant))
+            actual = fingerprint(path)
+            for value in expected:
+                digest = value.get("sha256") if isinstance(value, dict) else value
+                if not isinstance(digest, str) or digest.lower() != actual:
+                    raise ValueError(message)
+            verified[kind + "_sha256"] = actual
+    return {**verified, "historical_binding_status": (
+        "verified_run_hashes" if verified else "unverified_legacy_manifest")}
+
+
+def _power_conflict(value: Any, power: Any) -> bool:
+    try:
+        delta = abs(Decimal(str(value)) - Decimal(str(power)))
+    except InvalidOperation as exc:
+        raise ValueError("House run installed_dc_kw must be numeric and finite") from exc
+    return not delta.is_finite() or delta > Decimal("0.05")
+
+
 def resolve_scenario_house_run(workspace: Path | None, scenario: dict[str, Any], *, default_manifest: str | None = None) -> dict[str, Any]:
     out = dict(scenario)
     name = out.get("house_run_manifest") or default_manifest
@@ -69,11 +116,17 @@ def resolve_scenario_house_run(workspace: Path | None, scenario: dict[str, Any],
         if out.get(key) and str(out[key]).casefold() != value.casefold():
             raise ValueError(f"House run {key} mismatch")
         out[key] = value
+    # Never accept caller-supplied hash evidence as a substitute for the manifest.
+    for key in ("csv_sha256", "variant_sha256"):
+        out.pop(key, None)
+    out.update(_verify_hashes(workspace, record, project, variant, csv))
     out["house_run_manifest"] = name
     power = ((record.get("metrics") or {}).get("installed_dc_kw") or (record.get("plan") or {}).get("nominal_dc_kw")
              or (record.get("metrics") or {}).get("nominal_dc_power_kw") or record.get("nominal_dc_power_kw") or record.get("installed_dc_kw"))
     if out.get("installed_dc_kw") is None and power is not None:
         out["installed_dc_kw"] = power
+    elif power is not None and _power_conflict(out["installed_dc_kw"], power):
+        raise ValueError(f"Scenario installed_dc_kw ({out['installed_dc_kw']}) conflicts with bound house run manifest ({power})")
     return out
 
 

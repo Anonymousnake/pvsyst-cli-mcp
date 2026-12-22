@@ -14,6 +14,8 @@
 
 `pvsyst_simulate_design(spec, dry_run=True)` 是面向单方案设计（固定倾角、地面棚架/跟踪器/东西向双坡及离网系统）的最高层一站式入口。它把组件查找、零模板合成或模板筛选、串并联整数容量规划、天气下载/转换以及全年仿真打包在一个统一的 `spec` 里执行：`dry_run=True` 用于只读预检，确认无误后设 `dry_run=False` 执行写盘、全年仿真以及可选的 3D HTML 预览（`preview_html_name`）/ DXF / SLD 导出。
 
+如需原生工程交付，在**原始请求**的 `spec.delivery_zip` 填入未使用的 `.zip` 文件名（不含路径）；预检后，将返回的 `design_digest` 复制到 `spec.expected_design_digest` 再执行。运行结束核对 `delivery.status`、`delivery.package_complete` 和 `delivery.artifact`，不要把仿真完成当作交付完成。
+
 ### `spec` 顶层字段
 
 | 字段名 | 说明与要求 |
@@ -239,6 +241,8 @@ async def check_design(session, spec):
 
 `pvsyst_run_house_task(spec, dry_run=True, confirm=False, resume=False, retry_simulation=False)` 全程无桌面 GUI 自动化，串联工作工程克隆、`.pvc2` 生成（含屋顶网格与 `building`/`tree`/`wall`/`mesh` 四类 `obstacles`）、免头写入含 3D 阴影/组件布局的 `.VCx`，再调 `PVsystCLI.exe` 跑全年仿真并支持断点续跑；正式执行（`dry_run=False`）与断点续跑（`resume=True`）都必须同时传入 `confirm=True`（未确认时返回 `status="confirmation_required"`）。若需使用自定义规格书组件，请先用 `pvsyst_build_sourced_component` 生成 `.PAN`/`.OND`，再将其文件名传入 `pvsyst_run_house_task`。
 
+新建住宅或工商业屋面交付也使用原始请求的 `spec.delivery_zip`。在 `spec.roof_evidence` 中注明屋面几何和障碍物的测绘来源，预检后以 `dry_run=False, confirm=True` 执行，并核对 `delivery` 回执；原生仿真不能替代现场测绘。
+
 ### 关键特性与边界
 
 - **多屋面与坐标基准**：单/多固定朝向屋面均需符合 `anchor0` 约束（原生多朝向中朝向 1 使用 `FieldAzim=0` 作为参考系）；源 `.PRJ` 与 `.VCx` 必须引用同一对工作区 `.SIT`/`.MET`。
@@ -277,7 +281,9 @@ async def check_design(session, spec):
 
 1. `pvsyst_project_handoff(project, variant, declarations?)` 只读导出保存态与缺失项。
 2. `pvsyst_run_engineering_task(..., dry_run=True/False)` 克隆并运行修订（支持既有电站的 `.PAN`/`.OND` 替换、重配组串/MPPT、DC/AC 线缆、MV/HV 变压器、双面/老化改型、`scene_conflict_policy` 及 `compare_with_baseline` 基线 A/B 对比；`nominal_dc_power_kw` 须显式声明；失败时现场保留在工作区，需换新 `new_project` 重试）。
-- **多方案对比 & Live Excel 财务底稿**：`pvsyst_compare_design_options` 同步支持地面与工商业屋面（`roof_flush`/`roof_flat_tilted`/`roof_flat_dome`）架构对比；`pvsyst_generate_report(..., excel_output_name=...)` 可额外生成兼容 Excel 2016+/WPS 的 5 工作表活公式 `.xlsx` 底稿（`Assumptions`/`Cashflow`/`Monthly_Energy`/`Scenario_Compare`/`Sensitivity`），并可由 `pvsyst_export_engineering_delivery(..., excel_name=...)` 校验后随 ZIP 交付。
+3. 仅对已完成的 `pvsyst_run_engineering_task` 修订，使用其清单调用 `pvsyst_export_engineering_delivery(manifest_name=..., output_name=..., dry_run=True)`，核对后再以 `dry_run=False` 打包。ZIP 中的 `replay.json` 供 `python -m pvsyst_auto.replay` 使用。此工具不用于补打新建地面或屋面项目的交付包。
+
+- **多方案对比 & Live Excel 财务底稿**：`pvsyst_compare_design_options` 同步支持地面与工商业屋面（`roof_flush`/`roof_flat_tilted`/`roof_flat_dome`）架构对比；`pvsyst_generate_report(..., excel_output_name=...)` 可额外生成兼容 Excel 2016+/WPS 的 5 工作表活公式 `.xlsx` 底稿（`Assumptions`/`Cashflow`/`Monthly_Energy`/`Scenario_Compare`/`Sensitivity`），单独生成的 HTML / Excel 是经济性报告，不是原生工程交付包；如另有已完成的工程修订，可通过导出器的 `excel_name` 校验并附带该底稿。
 - **阶段与打包细节**：`pvsyst_compare_design_options`（支持 `report.excel_output_name`）与 `pvsyst_optimize_bess_sizing`（`tou_peak_shaving` 两充两放+需量防倒升、8760 `hourly_csv` 负荷与 `pvsyst_native_pv_only` / `extended_grid_charge_delta` 双口径拆分）详见[工具参考](tool-reference.md)。
 
 ---
@@ -298,7 +304,7 @@ async def check_design(session, spec):
   ```sh
   python -m pip install build
   python -m build
-  python -m pip install dist/pvsyst_cli_mcp-0.86.3-cp310-abi3-*.whl
+  python -m pip install dist/pvsyst_cli_mcp-0.87.0-cp310-abi3-*.whl
   python scripts/ci_checks.py --workers auto --report dist/ci-report.json
   python scripts/run_tests.py --suite unit --exclude-ci-checks --workers auto --timings 10
   ```

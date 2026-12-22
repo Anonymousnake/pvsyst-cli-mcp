@@ -380,6 +380,7 @@ def optional_results(inventory, result):
 
 
 def collect_run(inventory, result, spec):
+    start = len(inventory.coverage)
     project, variant, house, preview = run_identity(result, spec)
     design_hash = recorded_hash(result.get("design_digest"), get(result, "design_evidence", "design_digest"),
                                 get(result, "plan", "design_digest"))
@@ -416,6 +417,12 @@ def collect_run(inventory, result, spec):
                 _check_csv(header, {**expected, "Project": project, "Simulation variant": feedback_name})
     optional_results(inventory, result)
     known = {"kind": "house" if house else "design", "project": project, "variant": variant, "design_digest": design_hash}
+    critical_roles = {"project", "source_variant", "native_variant", "csv", "cabling_variant", "cabling_csv"}
+    critical = [row for row in inventory.coverage[start:] if row["role"] in critical_roles]
+    known["historical_binding_missing"] = sorted({row["relative"] for row in critical
+                                                  if row.get("binding") == "workspace_snapshot"})
+    verified = all(row.get("binding") == "recorded_sha256" for row in critical)
+    known["historical_binding_status"] = "verified_run_hashes" if verified else "historical_binding_unavailable"
     if incomplete:
         known["retrospective_evidence_incomplete"] = True
     return known, external, context, sources, models.get("native_variant", [])

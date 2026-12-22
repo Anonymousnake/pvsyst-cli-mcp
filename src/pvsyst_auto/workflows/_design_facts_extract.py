@@ -295,6 +295,18 @@ def _table_records(rows, source, block):
 
 
 def _records(block, source, ext):
+    for record in _source_records(block, source, ext):
+        if _key(record.label) == "光伏装机容量":
+            match = _VALUE.fullmatch(record.value.strip().translate(_DASHES))
+            if match and _key(match["unit"]) in {"mw", "kw", "w"}:
+                raise ValueError(
+                    f"Line {record.line}: Ambiguous capacity unit (bare MW/kW/W on 光伏装机容量): "
+                    "clarify whether this is module STC DC (MWp), inverter nameplate AC (MWac), or grid export limit"
+                )
+        yield record
+
+
+def _source_records(block, source, ext):
     if ext == "xlsx" or (ext == "csv" and source.get("kind") != "weather"):
         reader = csv.reader(io.StringIO(block.text, newline=""), strict=True)
         rows = [(reader.line_num, [cell.strip() for cell in row]) for row in reader if any(cell.strip() for cell in row)]

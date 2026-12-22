@@ -302,7 +302,7 @@ class RoofConductor(_StrictModel):
 
 
 class RoofEvidence(_StrictModel):
-    """Evidence for the entered scene, separate from the geometric fidelity of each projection."""
+    """Source-backed roof geometry/obstacle survey basis; native run alone is not survey proof."""
     geometry_basis: Literal["unspecified", "equivalent", "design", "surveyed", "synthetic"] = "unspecified"
     geometry_level: Literal["unknown", "plane_only", "equivalent_rows", "finite_3d", "module_coordinates_and_strings"] = "unknown"
     sources: Annotated[list[RoofEvidenceSource], Field(max_length=128)] = Field(default_factory=list)
@@ -341,14 +341,16 @@ class HouseTaskRequest(_StrictModel):
     layout: NamedPVTablesLayout | PlacedPVTableLayout | None = None
     auto_layout: RoofAutoLayoutSpec | None = None
     physical_layout: PhysicalLayout | None = None
-    delivery_zip: StrictStr | None = None
+    delivery_zip: StrictStr | None = Field(
+        default=None, description="Fresh bare .zip name for inline greenfield handover; inspect delivery.package_complete.")
     obstacles: Annotated[list[ObstacleSpec], Field(min_length=1, max_length=64)] | None = None
     string_layout: StringLayoutBinding | None = None
     module_geometry: ModuleGeometry | None = None
     report_pages: list[StrictStr] | None = None
     report_pdf: StrictBool | None = None
     shading_mode: Literal["linear", "module_layout"] | None = None
-    roof_evidence: RoofEvidence | None = None
+    roof_evidence: RoofEvidence | None = Field(
+        default=None, description="Source-backed roof/obstacle survey; native run alone is not survey proof.")
     soiling: StrictNum | Annotated[list[StrictNum], Field(min_length=12, max_length=12)] | None = Field(
         default=None, description="Optional project-array soiling loss in percent, constant or January–December.")
     electrical_basis: HouseElectricalBasis | None = None

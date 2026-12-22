@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from array import array
+import calendar
 import math
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ def load_baseline_series(
     workspace: Path | None = None,
     resolve_hourly_csv_load=None,
     load_clipping: bool = False,
+    return_stamps: bool = False,
 ) -> dict[str, Any]:
     """Load baseline PV (+ optional E_User load) CSV into flat array('d') / array('B') buffers."""
     ext_mode = None
@@ -145,27 +147,36 @@ def load_baseline_series(
         else:
             pv_arr = table.column(pv_col)
             pv_scale = reader.col_kw_scale(pv_col, dt_hours)
+            fr_arr = table.column("EFrGrid") if has_load_col and has_efrgrid else None
+            fr_scale = reader.col_kw_scale("EFrGrid", dt_hours) if fr_arr is not None else 0.0
             for i in range(n_rows):
-                pv_v = pv_arr[i]
-                pv_kw[i] = (pv_v * pv_scale) if (_isfinite(pv_v) and pv_v > 0.0) else 0.0
+                grid_kw = pv_arr[i] * pv_scale if _isfinite(pv_arr[i]) else 0.0
+                pv_kw[i] = max(0.0, grid_kw)
+                if has_load_col:
+                    u_kw = max(0.0, user_arr[i] * user_scale) if _isfinite(user_arr[i]) else 0.0
+                    if fr_arr is not None:
+                        imp_kw = max(0.0, fr_arr[i] * fr_scale) if _isfinite(fr_arr[i]) else 0.0
+                    else:
+                        imp_kw = max(0.0, -grid_kw)
+                    pv_kw[i] += max(0.0, u_kw - imp_kw)
                 if ext_mode == "constant":
                     load_kw[i] = ext_const_kw
                 elif ext_mode == "daily":
                     load_kw[i] = ext_daily_kw[hours[i]]
                 elif has_load_col:
-                    uv = user_arr[i]
-                    load_kw[i] = (uv * user_scale) if (_isfinite(uv) and uv > 0.0) else 0.0
+                    load_kw[i] = u_kw
                 _, imp_r, exp_r = rate_table[months[i] * 48 + (24 if weekends[i] else 0) + hours[i]]
                 imp_rates[i] = imp_r
                 exp_rates[i] = exp_r
 
+        if return_stamps or ext_mode == "hourly_csv":
+            pv_stamps = list(table.iter_timestamps())
         if ext_mode == "hourly_csv":
             if reader.step_minutes is not None and abs(reader.step_minutes - 60.0) > 1e-6:
                 raise ValueError(
                     f"load_profile.mode='hourly_csv' requires an hourly (60-minute) baseline PV CSV, "
                     f"got {reader.step_minutes}-minute cadence"
                 )
-            pv_stamps = list(table.iter_timestamps())
             load_kw = array("d", resolve_hourly_csv_load(workspace, load_profile, n_rows, pv_stamps=pv_stamps))
     else:
         idx = {}
@@ -208,7 +219,11 @@ def load_baseline_series(
             elif has_esolar:
                 p_kw = max(0.0, reader.cell_kw(row, pv_col, dt_hours)) + max(0.0, reader.cell_kw(row, "E_Solar", dt_hours))
             else:
-                p_kw = max(0.0, reader.cell_kw(row, pv_col, dt_hours))
+                grid_kw = reader.cell_kw(row, pv_col, dt_hours)
+                p_kw = max(0.0, grid_kw)
+                if has_load_col:
+                    imp_kw = max(0.0, reader.cell_kw(row, "EFrGrid", dt_hours)) if has_efrgrid else max(0.0, -grid_kw)
+                    p_kw += max(0.0, csv_l_kw - imp_kw)
 
             if ext_mode == "constant":
                 l_kw = max(0.0, ext_const_kw)
@@ -230,6 +245,9 @@ def load_baseline_series(
             imp_rates.append(imp_r)
             exp_rates.append(exp_r)
 
+        if len(pv_stamps) >= 2:
+            start_sec_meta = calendar.timegm(pv_stamps[0].timetuple())
+            step_sec_meta = int(round((pv_stamps[1] - pv_stamps[0]).total_seconds()))
         if ext_mode == "hourly_csv":
             if reader.step_minutes is not None and abs(reader.step_minutes - 60.0) > 1e-6:
                 raise ValueError(
@@ -277,5 +295,6 @@ def load_baseline_series(
         "base_month_peaks": base_month_peaks,
         "max_load": max_load,
         "y1_energy_kwh": y1_energy_kwh,
+        **({"pv_stamps": pv_stamps} if return_stamps else {}),
         **({"spot_price_summary": spot_stats} if spot_stats is not None else {}),
     }

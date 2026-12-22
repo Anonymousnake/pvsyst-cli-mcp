@@ -36,6 +36,12 @@ def _fmt_opt(val: Any, decimals: int = 2, suffix: str = "") -> str:
         return html.escape(str(val))
 
 
+def _variant_selection(variant, gate):
+    withheld = gate.get("traffic_light") == "red" or gate.get("allow_investment_conclusion") is False
+    return {"recommended_variant": variant, "active_variant": variant, "recommendation_withheld": withheld,
+            "investment_recommended_variant": None if withheld else variant}
+
+
 def run_closed_loop_verification(
     *,
     baseline_diagnostics: dict[str, Any],
@@ -76,7 +82,7 @@ def run_closed_loop_verification(
             "status": gate_a["confidence_tier"],
             "retry_performed": False,
             "retries_executed": 0,
-            "recommended_variant": "A",
+            **_variant_selection("A", gate_a),
             "baseline_gate": gate_a,
             "retry_gate": None,
             "active_gate": gate_a,
@@ -168,7 +174,7 @@ def run_closed_loop_verification(
             "delta_yellow_count": gate_b["yellow_count"] - gate_a["yellow_count"],
         },
         "gate_improved": gate_improved,
-        "recommended_variant": recommended,
+        **_variant_selection(recommended, active_gate),
         "note": (
             "Bounded 1-round A/B retry improved diagnostics; adopting Variant B."
             if gate_improved
@@ -180,7 +186,7 @@ def run_closed_loop_verification(
         "status": active_gate["confidence_tier"],
         "retry_performed": True,
         "retries_executed": 1,
-        "recommended_variant": recommended,
+        **_variant_selection(recommended, active_gate),
         "baseline_gate": gate_a,
         "retry_gate": gate_b,
         "active_gate": active_gate,
@@ -190,9 +196,11 @@ def run_closed_loop_verification(
 
 def render_confidence_gate_html(gate: dict[str, Any] | None, *, language: str = "zh") -> str:
     """Render top-of-report bilingual Confidence Gate banner & assumptions disclosure."""
-    if not gate:
+    if gate is None:
         return ""
-    tier = str(gate.get("confidence_tier") or "engineering_grade")
+    tier = str(gate.get("confidence_tier") or "needs_review")
+    if gate.get("traffic_light") == "red" or gate.get("allow_investment_conclusion") is False:
+        tier = "blocked_diagnostic_only"
     is_zh = language == "zh"
 
     styles = {
@@ -246,7 +254,8 @@ def render_confidence_gate_html(gate: dict[str, Any] | None, *, language: str = 
     )
 
 
-def render_dual_accounting_html(accounting: dict[str, Any] | None, *, language: str = "zh") -> str:
+def render_dual_accounting_html(accounting: dict[str, Any] | None, *, language: str = "zh",
+                                stage2_verified_count: int | None = None, recommendation_scope: str | None = None) -> str:
     """Render bilingual dual-accounting isolation table (PVsyst native PV-only vs extended grid-charge)."""
     if not isinstance(accounting, dict) or "pvsyst_native_pv_only" not in accounting:
         return ""
@@ -254,14 +263,26 @@ def render_dual_accounting_html(accounting: dict[str, Any] | None, *, language: 
     ext = accounting.get("extended_grid_charge_delta") or {}
     is_zh = language == "zh"
     title = "储能双轨财务台账隔离（PVsyst 原生光伏储能 vs 扩展谷电套利增量）" if is_zh else "BESS Dual-Accounting Isolation (PVsyst Native PV-Only vs Extended Grid-Charge Delta)"
+    scope = recommendation_scope or accounting.get("recommendation_scope") or accounting.get("scope")
+    count = accounting.get("stage2_verified_count") if stage2_verified_count is None else stage2_verified_count
+    native = (scope not in ("screening", "withheld") and
+              (scope in ("full", "verified_subset") or (type(count) is int and count > 0)))
+    if not native:
+        title = "储能双轨财务台账（建模初筛）" if is_zh else "BESS Dual-Accounting Isolation (Screening Model)"
     col_track = "核算轨道" if is_zh else "Accounting Track"
     col_e = "首年基准/增量发电或谷电充电 (kWh)" if is_zh else "Year-1 Baseline / Grid-to-Bat (kWh)"
     col_ben = "首年收益/增量收益" if is_zh else "Year-1 Benefit / Delta"
     col_npv = "NPV / 增量 NPV" if is_zh else "NPV / Delta NPV"
     col_cyc = "等效循环次数" if is_zh else "Equiv. Cycles"
     lbl_nat = "PVsyst 原生光伏自充基线 (pvsyst_native_pv_only)" if is_zh else "PVsyst Native PV-Only (pvsyst_native_pv_only)"
+    if not native:
+        lbl_nat = ("建模光伏自充调度（基线 CSV，非第二阶段原生储能仿真）" if is_zh else
+                   "Modelled PV-Only Dispatch (Baseline CSV — Not Stage-2 Native BESS)")
     lbl_ext = "扩展电网谷电套利增量 (extended_grid_charge_delta)" if is_zh else "Extended Grid-Charge Delta (extended_grid_charge_delta)"
     note = str(accounting.get("native_boundary_note") or "")
+    if not native:
+        note = ("两条轨道均为模型估算，非原生储能复核结果。" if is_zh else
+                "Both tracks are model estimates, not native storage verification.")
     aux_note = ""
     if nat.get("aux_annual_kwh") is not None:
         aux_lbl = "已统一扣除 PCS 效率与年辅助电耗" if is_zh else "PCS efficiency & annual auxiliary load deducted consistently"
@@ -290,17 +311,22 @@ def render_dual_accounting_html(accounting: dict[str, Any] | None, *, language: 
 def render_ab_retry_html(closed_loop: dict[str, Any] | None, *, language: str = "zh") -> str:
     """Render bilingual A/B comparison table when a bounded 1-round retry was executed."""
     ab = (closed_loop or {}).get("ab_comparison")
+    active = (closed_loop or {}).get("active_gate") or {}
+    withheld = bool((closed_loop or {}).get("recommendation_withheld") or active.get("traffic_light") == "red"
+                    or active.get("allow_investment_conclusion") is False or (isinstance(ab, dict) and ab.get("recommendation_withheld")))
+    none_label = "无合格方案（仅供诊断）" if language == "zh" else "No Eligible Variant (Diagnostic Only)"
     if not isinstance(ab, dict):
-        return ""
+        return f"<section class='card'><strong>{none_label}</strong></section>" if withheld else ""
     is_zh = language == "zh"
     va = ab.get("variant_a") or {}
     vb = ab.get("variant_b") or {}
+    choice = none_label if withheld else "Variant " + html.escape(str(ab.get("recommended_variant")))
     title = "仿真后有界 1 轮自动 A/B 纠偏对比" if is_zh else "Bounded 1-Round Automatic A/B Verification Comparison"
     return (
         f"<section class='card'><h2>{html.escape(title)}</h2>"
         f"<p style='margin:0 0 10px 0;font-size:13px;'>Trigger: <code>{html.escape(str(ab.get('trigger_code')))}</code> | "
         f"Action: <code>{html.escape(str(ab.get('action_applied')))}</code> | "
-        f"Recommended: <strong>Variant {html.escape(str(ab.get('recommended_variant')))}</strong></p>"
+        f"Recommended: <strong>{choice}</strong></p>"
         f"<table><thead><tr><th>Variant</th><th>Light</th><th>Red / Yellow</th><th>PR</th><th>Annual E_Grid (kWh)</th><th>Trigger Loss</th></tr></thead>"
         f"<tbody>"
         f"<tr><td><strong>A ({html.escape(str(va.get('label')))})</strong></td><td>{html.escape(str(va.get('traffic_light')))}</td>"

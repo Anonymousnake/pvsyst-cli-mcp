@@ -92,6 +92,9 @@ def resolve_project_inputs(store, spec, *, manifest=None):
 
 
 def _resolve_wiring(store, spec, wiring, report):
+    if report.get('sources') and not (spec.get('purpose') or wiring.get('purpose')):
+        raise ValueError("Document-backed wiring search requires an explicit purpose ('as_built' or 'new_design') "
+                         "to prevent altering installed wiring")
     if spec.get('scope', 'fixed_unshaded_grid') != 'fixed_unshaded_grid':
         raise ValueError('Uniform wiring search supports fixed planes. Use explicit groups for other layouts')
     if any(spec.get(k) is not None for k in ('electrical_design', 'capacity', 'template_project', 'variant')):

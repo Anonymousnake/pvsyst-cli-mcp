@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +55,7 @@ def build_explicit_subarrays_plan(
     max_operating_c: float = 65.0,
     orientations_count: int | None = None,
     enforce_mppt_window: bool = False,
+    strict_dc_match: bool = False,
     declared_envelope: dict | None = None,
     sub_orientations: list[dict] | None = None,
     voltage_standard: str = "IEC",
@@ -117,6 +119,9 @@ def build_explicit_subarrays_plan(
         hot_vmp_mod = min(vmp_stc, vmp_stc * (1.0 + (beta_vmp_pct / 100.0) * (t_op_max - 25.0))) if vmp_stc else None
         mod_op_a = max(imp_stc, imp_stc * (1.0 + (alpha_isc_pct / 100.0) * max(0.0, t_op_max - 25.0))) if imp_stc else None
         mod_sc_a = max(isc_stc, isc_stc * (1.0 + (alpha_isc_pct / 100.0) * max(0.0, t_op_max - 25.0))) if isc_stc else None
+
+    if enforce_mppt_window and any(value is None or value <= 0 for value in (hot_vmp_mod, cold_vmp_mod, vmpp_min, vmpp_max)):
+        raise ElectricalLimitError("Cannot verify the MPPT window: require hot/cold module Vmp and both inverter MPPT limits")
 
     declared_uniform_isc_a: float | None = None
     try:
@@ -325,6 +330,11 @@ def build_explicit_subarrays_plan(
     installed_dc_kw = round((total_modules * pnom_mod_w) / 1000.0, 3)
     installed_ac_kw = round(total_inverters * pnom_ac_kw, 3)
     dc_ac_ratio = round(installed_dc_kw / installed_ac_kw, 4) if installed_ac_kw > 0 else 0.0
+    if strict_dc_match and target_dc_kw is not None and abs(Decimal(str(installed_dc_kw)) - Decimal(str(target_dc_kw))) > Decimal("0.05"):
+        raise ElectricalLimitError(
+            f"As-built subarrays total DC ({installed_dc_kw:.3f} kWp) disagrees with declared "
+            f"target_dc_kw ({float(target_dc_kw):.3f} kWp); reconcile drawings before simulation"
+        )
     if target_dc_kw is not None and target_dc_kw > 0:
         dev_pct = abs(installed_dc_kw - target_dc_kw) / target_dc_kw * 100.0
         if dev_pct > 20.0:
