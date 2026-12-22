@@ -6,6 +6,7 @@ import json
 import math
 from pathlib import Path
 
+from pvsyst_auto.engineering._loss_provenance import build_loss_provenance
 from pvsyst_auto.modeling.contracts import SOLVER_VERSION, COMPILER_VERSION
 from pvsyst_auto.modeling.electrical import build_physical_inverters
 from pvsyst_auto.project.paths import workspace_file, project_path
@@ -14,6 +15,25 @@ from pvsyst_auto.project.temperatures import design_limits
 from pvsyst_auto.pvobject import objects
 from pvsyst_auto.results import fingerprint
 from pvsyst_auto.validation import is_finite_number
+
+
+def disclose_design_losses(spec, result, input_report, *, completed=False):
+    """Attach loss evidence and flag only executed as-built simulations for review."""
+    report = input_report or {}
+    sources = set(report.get("applied") or ()) | set(report.get("resolved") or ())
+    if "dc_wiring_equivalent_mohm" in sources:
+        sources.add("losses.dc_wiring")
+    ledger = build_loss_provenance(spec, purpose=spec.get("purpose", "new_design"),
+                                   metrics=result.get("metrics"), source_fields=sources)
+    result["loss_provenance"] = ledger
+    evidence = result.get("design_evidence")
+    if isinstance(evidence, dict):
+        evidence["loss_provenance"] = ledger
+    if completed and ledger["as_built_loss_confirmation_required"]:
+        result["status"] = "needs_review"
+        if isinstance(result.get("warnings"), list):
+            result["warnings"].append("Confirm as-built loss assumptions: " +
+                                      ", ".join(ledger["defaulted_losses"] + ledger["zero_unmodeled_losses"]))
 
 
 def normalize_fixed(spec: dict) -> dict:

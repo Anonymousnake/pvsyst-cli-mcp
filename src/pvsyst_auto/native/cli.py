@@ -216,6 +216,8 @@ class PVsystCLI:
         self.queue = _winlaunch.LaunchQueue(queue_timeout, cancel_event)
         self.timeout, self.max_transient_retries = timeout, retries
         self._help_cache: dict[str, str] = {}
+        self._version_cache: tuple[tuple[int, int] | None, str] | None = None
+        self._license_cache: tuple[float, tuple, dict] | None = None
         self._lock = _QueuedWorkspace(self.workspace, self.queue)
 
     def _run(self, *args: str) -> subprocess.CompletedProcess[str]:
@@ -328,34 +330,54 @@ class PVsystCLI:
         if option not in self._options(command, allow_window_creation=allow_window_creation):
             raise PVsystError(f"Installed PVsystCLI lacks {command} --{option}")
 
-    def version(self, *, allow_window_creation: bool | None = None) -> str:
+    @_serialized
+    def version(self, *, refresh: bool = False, allow_window_creation: bool | None = None) -> str:
+        try:
+            stat = self.cli.stat()
+            identity = (stat.st_mtime_ns, stat.st_size)
+        except FileNotFoundError:
+            identity = None
+        if not refresh and self._version_cache is not None and self._version_cache[0] == identity:
+            return self._version_cache[1]
+        self._version_cache = None
         result, raw_text = self._run_query_with_retry("PVsystCLI version query", "version", is_empty=lambda raw: not raw.strip(), allow_window_creation=allow_window_creation)
         if result.returncode != 0:
             raise PVsystError("PVsystCLI version query failed")
         if not (lines := raw_text.strip().splitlines()):
             raise PVsystError("PVsystCLI version query returned no output")
+        self._version_cache = (identity, lines[0])
         return lines[0]
 
-    def license_info(self, *, allow_window_creation: bool | None = None) -> dict:
+    @_serialized
+    def license_info(self, *, refresh: bool = False, allow_window_creation: bool | None = None) -> dict:
+        # A different launcher may represent a different license authority.
+        transport = (self.__dict__.get("_run"), _winlaunch.run if os.name == "nt" else subprocess.run)
+        cached = self._license_cache
+        if not refresh and cached is not None and time.monotonic() < cached[0] and cached[1] == transport:
+            return cached[2].copy()
+        self._license_cache = None
         _missing = lambda raw: (not any(k in (p := self._parse_license_info(raw)) for k in ("remaining_days", "expiration_date")) and p["status"] == "UNSPECIFIED")
         result, text = self._run_query_with_retry("PVsystCLI license query", "lic-info", is_empty=_missing, allow_window_creation=allow_window_creation)
         if result.returncode != 0:
             raise PVsystError("PVsystCLI license query failed")
         if _missing(text):
             raise PVsystError("PVsystCLI license query returned no recognized fields")
-        return self._parse_license_info(text)
+        info = self._parse_license_info(text)
+        self._license_cache = (time.monotonic() + 300, transport, info)
+        return info.copy()
 
     @_serialized
     def _license_change(self, command: str, *args: str, confirm: bool) -> dict:
         if confirm is not True:
             raise ValueError("License changes require confirm=True")
+        self._license_cache = None  # Even a timed-out mutation may have changed state.
         try:
             result = self._run(command, *args)
         except subprocess.TimeoutExpired:
             raise PVsystError(f"{command} timed out") from None
         if result.returncode != 0:
             raise PVsystError(f"{command} failed (exit {result.returncode})")
-        return {"command": command, "exit_code": result.returncode, "license": self.license_info()}
+        return {"command": command, "exit_code": result.returncode, "license": self.license_info(refresh=True)}
 
     def license_activate(self, key: str, *, confirm: bool = False) -> dict:
         if not key.strip() or not _cli_text(key):

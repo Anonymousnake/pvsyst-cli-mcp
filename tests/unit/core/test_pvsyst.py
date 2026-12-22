@@ -1100,8 +1100,8 @@ class CapabilitiesLookupTests(unittest.TestCase):
                 self.assertEqual(warm, cold["commands"])
                 warm_tool = pvsyst_capabilities(command="run-simulation")
                 self.assertEqual(warm_tool, cold)
-                self.assertEqual(len(calls), 3)
+                self.assertEqual(len(calls), 2)
                 for bad_cmd in ("", "bad cmd", "--help", "run_simulation"):
                     with self.assertRaises(ValueError): pvsyst_capabilities(command=bad_cmd)
-                self.assertEqual(len(calls), 3)
+                self.assertEqual(len(calls), 2)
 if __name__ == "__main__": unittest.main()

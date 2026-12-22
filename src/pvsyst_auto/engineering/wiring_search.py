@@ -54,9 +54,18 @@ def _equipment(store, pan_name, ond_name, standard, wiring, options, assumptions
     errors, isc_limit = _inspect_ond_mppt_limits(ond_text)
     if errors:
         raise ValueError(' '.join(errors))
-    if not all(k in wiring for k in RATINGS) or not str(wiring.get('rating_reference', '')).strip():
+    reference = wiring.get('rating_reference')
+    if all(k in wiring for k in RATINGS) and isinstance(reference, str) and reference.strip():
+        op, sc = (_num(wiring[k], k, 0.001, 1e6) for k in RATINGS)
+    elif (ports == 1 and wiring.get('purpose') == 'as_built' and idc > 0
+          and not any(k in wiring for k in RATINGS) and reference is None):
+        op = idc
+        sc = isc_limit or idc  # Do not invent additional short-circuit headroom.
+        assumptions.append('Single-MPPT inverter (NbMPPT=1, as_built): using OND total IDCMax as sole-MPPT '
+                           'operating current ceiling; per-MPPT short-circuit limit not independently declared '
+                           '— verify against inverter datasheet.')
+    else:
         raise ValueError('Declare the per-MPPT operating and short-circuit ratings and their rating_reference. Total IDCMax is not a port rating')
-    op, sc = (_num(wiring[k], k, 0.001, 1e6) for k in RATINGS)
     if sc < op or (isc_limit and sc > isc_limit):
         raise ValueError('Per-MPPT short-circuit rating conflicts with the operating limit or OND IscMax')
     cold, low, high = (_num(options.get(k, default), k, lo, hi) for k, default, lo, hi in (

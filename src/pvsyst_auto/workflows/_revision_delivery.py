@@ -332,6 +332,7 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
             summary = _summary(task, handoff, manifest_name, comparison, review,
                                house_runs=[b["task"] for b in bindings if b["task"].get("operation") == "engineering_house"])
             summary += "\n## 复算与复核\n\n请先查看 `differences.md`，按 `replay.json` 核对版本、输入和文件摘要。逐项确认外部依赖及人审假设，在独立工作区复算。原生输出结构通过校验，单项参数的物理效果仍须通过对照仿真确认。\n"
+            summary += "\nRevision delivery archive: inspect replay.json with python -m pvsyst_auto.replay.\n"
             if omitted_red_artifacts:
                 summary += f"\n> Verification Gate (RED): omitted ungated preview artifact(s): {', '.join(omitted_red_artifacts)}\n"
             if audit_pack and audit_pack.get("markdown_section"):
@@ -374,6 +375,8 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
             output.parent.mkdir(parents=True, exist_ok=True)
             from pvsyst_auto.workflows._delivery_hooks import replay_manifest
             replay = replay_manifest(bindings, sources, payloads, gated_overrides, review_required=review)
+            replay.update(package_kind="revision_replay_delivery", replay_cli_supported=True,
+                          replay_note="Revision delivery archive: inspect replay.json with python -m pvsyst_auto.replay.")
             from hashlib import sha256
             extra = {"summary.md": summary.encode(), "inputs.md": inputs.encode(), "differences.md": differences.encode()}
             if audit_pack:

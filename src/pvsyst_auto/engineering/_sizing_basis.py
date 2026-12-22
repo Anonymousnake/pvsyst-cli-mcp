@@ -1,7 +1,7 @@
 """Checked inputs shared by electrical sizing and native house synthesis."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Literal
 
 from pvsyst_auto.project.temperatures import design_limits
@@ -14,10 +14,14 @@ class ElectricalBasis:
     min_ambient_temp_c: int = -10
     winter_oper_temp_c: int = 0
     summer_oper_temp_c: int = 65
+    max_dc_ac_ratio: float | None = None
 
     def __post_init__(self):
         if self.voltage_standard not in ("IEC", "UL"):
             raise ValueError("voltage_standard must be IEC or UL")
+        ratio = self.max_dc_ac_ratio
+        if ratio is not None and (type(ratio) not in (int, float) or not 0.5 < ratio <= 2.5):
+            raise ValueError("electrical_basis.max_dc_ac_ratio must be a finite number in (0.5, 2.5]")
         limits = self.limits
         if not (-60 <= self.min_ambient_temp_c <= 50 and -50 <= self.winter_oper_temp_c <= 60
                 and 0 <= self.summer_oper_temp_c <= 100):
@@ -43,20 +47,22 @@ def resolve_electrical_basis(value=None, *, limits=None) -> ElectricalBasis:
         value = dict(min_ambient_temp_c=limits.get("DesignTempMin"),
                      winter_oper_temp_c=limits.get("TempOperMin"),
                      summer_oper_temp_c=limits.get("TempOperMax"))
-    if isinstance(value, ElectricalBasis):
-        basis = value
-    else:
-        data = value.model_dump() if hasattr(value, "model_dump") else value
-        try:
-            basis = ElectricalBasis(**({} if data is None else data))
-        except TypeError as exc:
-            raise ValueError("Invalid electrical_basis") from exc
+    if value is not None and not isinstance(value, dict):
+        raise ValueError("Invalid electrical_basis: expected a dict or None")
+    data = {} if value is None else value
+    unexpected = set(data).difference(field.name for field in fields(ElectricalBasis))
+    if unexpected:
+        raise ValueError("Invalid electrical_basis: unexpected field(s): " + ", ".join(sorted(map(str, unexpected))))
+    basis = ElectricalBasis(**data)
     if limits is not None and basis.limits != limits:
         raise ValueError("PRJ limits disagree with electrical_basis")
     return basis
 
 
 def sizing_basis(value, standard, ambient, winter, summer):
+    # The selector passes an already checked basis internally; public inputs are dictionaries.
+    if isinstance(value, ElectricalBasis):
+        return value
     return (resolve_electrical_basis(value) if value is not None
             else ElectricalBasis(standard, ambient, winter, summer))
 

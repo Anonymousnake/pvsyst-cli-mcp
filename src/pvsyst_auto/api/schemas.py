@@ -312,7 +312,8 @@ class ExplicitSubarraySpec(_StrictModel):
     label: StrictStr | None = None
     n_mod_serie: Annotated[StrictInt, Field(ge=1, le=200)]
     n_string_ch: Annotated[StrictInt, Field(ge=1, le=100000)]
-    n_inv_mppt: Annotated[StrictInt, Field(ge=1, le=100000)] | None = None
+    n_inv_mppt: Annotated[StrictInt, Field(ge=1, le=100000)] | None = Field(
+        default=None, description="Required: supply either n_inv_mppt or strings_per_mppt.")
     independent_mppt: StrictBool | None = None
     inverter_id: Annotated[StrictStr, Field(min_length=1, max_length=100)] | None = None
     strings_per_mppt: Annotated[list[Annotated[StrictInt, Field(ge=1, le=100000)]], Field(min_length=1, max_length=256)] | None = None
@@ -510,7 +511,7 @@ class SingleDesignRequest(_StrictModel):
     marks the output needs_review with full assumptions.
     """
     new_project: StrictStr = ""
-    year: StrictInt | None = None
+    year: StrictInt | None = Field(default=None, description="Required integer year in 1969..2068 matching the weather file.")
     target_dc_kw: StrictNum | None = None
     tilt: StrictNum | None = None
     azimuth: StrictNum | None = None

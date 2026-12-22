@@ -80,26 +80,35 @@ def roof_plan_evidence(scene, tables, module_geometry, request, binding, project
     sources = declaration.get("sources", [])
     basis = declaration.get("geometry_basis", "unspecified")
     level = declaration.get("geometry_level", "unknown")
-    if basis == "equivalent" and level not in ("unknown", "plane_only", "equivalent_rows"):
-        raise ValueError("Equivalent roof geometry cannot claim a finite 3D site survey or site module coordinates")
+    equivalent_levels = ("unknown", "plane_only", "equivalent_rows")
+    if basis == "equivalent" and level not in equivalent_levels:
+        raise ValueError("Equivalent roof geometry cannot claim a finite 3D site survey or site module coordinates. "
+                         "For geometry_basis='equivalent', use geometry_level: " + ", ".join(equivalent_levels))
     if basis == "surveyed" and not any(s["subject"] == "roof_geometry" and s["basis"] == "surveyed" for s in sources):
-        raise ValueError("Surveyed roof geometry requires a surveyed roof_geometry source reference")
+        raise ValueError("Surveyed roof geometry requires a surveyed roof_geometry source reference; add a source "
+                         "with subject=roof_geometry, basis=surveyed and a reference, or revise geometry_basis")
     supported_sources = {"surveyed"} if basis == "surveyed" else {basis, "surveyed"}
     supported_subjects = {s["subject"] for s in sources if s["basis"] in supported_sources}
     if level in ("finite_3d", "module_coordinates_and_strings") and (
             basis == "unspecified" or "roof_geometry" not in supported_subjects):
-        raise ValueError("Finite 3D roof input requires a roof geometry source supporting the declared basis")
+        raise ValueError("Finite 3D roof input requires a roof geometry source supporting the declared basis; set geometry_basis and provide "
+                         "a roof_geometry source with that basis or surveyed, or lower geometry_level")
     if level == "module_coordinates_and_strings" and (
             request.get("string_layout") is None or auto_summary is not None
             or not {"layout", "electrical"} <= supported_subjects):
-        raise ValueError("Site module coordinates and strings require explicit cell wiring and layout/electrical sources")
+        raise ValueError("Site module coordinates and strings require explicit cell wiring and layout/electrical sources; supply string_layout "
+                         "without auto_layout and cite both subjects, or lower geometry_level")
     obstacle_inventory = declaration.get("obstacle_inventory", "unknown")
     if obstacle_inventory == "complete" and not any(
             s["subject"] == "obstacles" and s["basis"] in ("surveyed", "design", "synthetic") for s in sources):
-        raise ValueError("A complete obstacle inventory requires an obstacle source reference")
+        raise ValueError("A complete obstacle inventory requires an obstacle source reference; cite subject=obstacles with basis "
+                         "surveyed, design or synthetic, or set obstacle_inventory to partial or unknown")
     obstacle_names = {o.name for o in scene.obstacles}
-    if any(s.get("feature") and s["subject"] == "obstacles" and s["feature"] not in obstacle_names for s in sources):
-        raise ValueError("Roof evidence identifies an obstacle that is not in the modeled scene")
+    for source in sources:
+        feature = source.get("feature")
+        if feature and source["subject"] == "obstacles" and feature not in obstacle_names:
+            raise ValueError(f"Roof evidence identifies an obstacle that is not in the modeled scene: {feature!r}. "
+                             "Match the source feature to the modeled obstacle name")
 
     if scene.validation_errors:
         raise ValueError("Invalid unified roof scene: " + "; ".join(scene.validation_errors))

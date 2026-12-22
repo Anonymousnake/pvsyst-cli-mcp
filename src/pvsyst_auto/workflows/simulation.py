@@ -40,6 +40,16 @@ def verify_and_read_simulation_results(*args, **kwargs):
     return _simulation_helpers.verify_and_read_simulation_results(*args, **kwargs)
 
 
+def _record_exported_columns(result, columns):
+    # Preserve native header order, not the requested SFI set or a metrics whitelist.
+    names = list(columns)
+    receipt = {"exported_columns": names[:128]}
+    if len(names) > 128:
+        receipt["exported_column_count"] = len(names)
+    result.update(receipt)
+    result["metrics"].update(receipt)
+
+
 def record_workflow_failure(result, cli, exc, save):
     return _simulation_helpers.record_workflow_failure(result, cli, exc, save)
 
@@ -544,8 +554,11 @@ def _simulate_template(cli, store, cfg: TemplateRun):
             result["warnings"].extend(run.get("warnings", []))
             stage("results")
 
+            native_columns = []
+
             def _validate_tracking():
                 if not tracking_mode:
+                    native_columns.extend(result_units(paths["csv"], strict=True))
                     return
                 rows = 0
                 headers = []
@@ -556,6 +569,7 @@ def _simulate_template(cli, store, cfg: TemplateRun):
                 units = result_units(paths["csv"], strict=True)
                 if units.get("GlobShd") != "W/m\u00b2":
                     raise ValueError("Native UnlimTracking output lacks GlobShd in W/m2")
+                native_columns.extend(headers[1:])
                 result["tracking_output"] = {"hourly_rows": rows, "numeric_columns": headers[1:], "units": units}
 
             diag_needs_review = verify_and_read_simulation_results(
@@ -574,6 +588,7 @@ def _simulate_template(cli, store, cfg: TemplateRun):
                 weather_report=weather_report,
                 validate_output=_validate_tracking,
             )
+            _record_exported_columns(result, native_columns)
             diag_needs_review |= record_effects(result, paths["csv"], effect_spec)
             rebound_ok = True
             if cfg.synthetic_weather:

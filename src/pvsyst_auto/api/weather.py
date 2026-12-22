@@ -1,6 +1,7 @@
 """Weather MCP operations: location geocoding, remote download, and CSV-to-SIT/MET prep."""
 from __future__ import annotations
 
+from pathlib import PureWindowsPath
 from typing import Literal
 
 from pydantic import StrictBool, StrictInt, StrictStr
@@ -116,7 +117,10 @@ def pvsyst_acquire_weather(
         effective_country = country_code or ((acquired.get("location") or {}).get("country_code") or "")
         effective_year = acquired.get("year")
         if dry_run:
+            manifest_name = PureWindowsPath(target_met).stem + "_weather.json"
+            acquired["weather_manifest_name"] = manifest_name
             acquired["preparation_plan"] = {
+                "weather_manifest_name": manifest_name,
                 "sit_name": target_sit,
                 "met_name": target_met,
                 "year": effective_year,
@@ -136,4 +140,10 @@ def pvsyst_acquire_weather(
             )
             if acquired["preparation"]["status"] != "prepared":
                 acquired.update(status=acquired["preparation"]["status"], stage="preparation")
+            manifest = (acquired["preparation"].get("artifacts") or {}).get("manifest")
+            if manifest and acquired["preparation"]["status"] in ("prepared", "needs_review"):
+                name = PureWindowsPath(manifest).name
+                acquired["weather_manifest_name"] = name
+                if isinstance(acquired.get("artifacts"), dict):
+                    acquired["artifacts"]["weather_manifest"] = name
     return acquired

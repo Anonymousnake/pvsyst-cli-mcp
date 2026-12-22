@@ -281,6 +281,8 @@ async def check_design(session, spec):
 
 1. `pvsyst_project_handoff(project, variant, declarations?)` 只读导出保存态与缺失项。
 2. `pvsyst_run_engineering_task(..., dry_run=True/False)` 克隆并运行修订（支持既有电站的 `.PAN`/`.OND` 替换、重配组串/MPPT、DC/AC 线缆、MV/HV 变压器、双面/老化改型、`scene_conflict_policy` 及 `compare_with_baseline` 基线 A/B 对比；`nominal_dc_power_kw` 须显式声明；失败时现场保留在工作区，需换新 `new_project` 重试）。
+新建项目的 `spec.delivery_zip` 提供 `manifest.json` 和原生文件（PRJ/VCi、SIT/MET、CSV），不含 `replay.json`；按清单在 PVsyst 中打开工程。
+
 3. 仅对已完成的 `pvsyst_run_engineering_task` 修订，使用其清单调用 `pvsyst_export_engineering_delivery(manifest_name=..., output_name=..., dry_run=True)`，核对后再以 `dry_run=False` 打包。ZIP 中的 `replay.json` 供 `python -m pvsyst_auto.replay` 使用。此工具不用于补打新建地面或屋面项目的交付包。
 
 - **多方案对比 & Live Excel 财务底稿**：`pvsyst_compare_design_options` 同步支持地面与工商业屋面（`roof_flush`/`roof_flat_tilted`/`roof_flat_dome`）架构对比；`pvsyst_generate_report(..., excel_output_name=...)` 可额外生成兼容 Excel 2016+/WPS 的 5 工作表活公式 `.xlsx` 底稿（`Assumptions`/`Cashflow`/`Monthly_Energy`/`Scenario_Compare`/`Sensitivity`），单独生成的 HTML / Excel 是经济性报告，不是原生工程交付包；如另有已完成的工程修订，可通过导出器的 `excel_name` 校验并附带该底稿。
@@ -304,7 +306,7 @@ async def check_design(session, spec):
   ```sh
   python -m pip install build
   python -m build
-  python -m pip install dist/pvsyst_cli_mcp-0.87.0-cp310-abi3-*.whl
+  python -m pip install dist/pvsyst_cli_mcp-0.88.0-cp310-abi3-*.whl
   python scripts/ci_checks.py --workers auto --report dist/ci-report.json
   python scripts/run_tests.py --suite unit --exclude-ci-checks --workers auto --timings 10
   ```

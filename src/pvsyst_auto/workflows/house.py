@@ -28,6 +28,7 @@ from pvsyst_auto.workflows._house_assets import (
 )
 from pvsyst_auto.workflows._house_preflight import _WiringBlockedError, _check_request_surfaces, _house_audit, _prepare
 from pvsyst_auto.workflows.house_auto import hydrate_house_auto_layout
+from pvsyst_auto.engineering._loss_provenance import build_loss_provenance
 from pvsyst_auto.workflows.house_evidence import read_roof_variant
 
 PHASES = ("initialized", "project_created", "scene_created", "prepared", "native_saved", "simulated", "completed")
@@ -150,7 +151,13 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
 
     def response(state, **overrides):
         # Only the public copy may contain the audit, never the persisted record.
-        return compact_house_response({**_public(state), **diagnostics, **overrides}, verbose=verbose)
+        public = {**_public(state), **diagnostics, **overrides}
+        if isinstance(roof := state.get("roof_evidence"), dict):
+            ledger = build_loss_provenance(request, flow="rooftop", metrics=state.get("metrics"))
+            public["loss_provenance"] = ledger
+            if verbose:  # The compact response carries the full receipt once, within the wire budget.
+                public["roof_evidence"] = {**roof, "loss_provenance": ledger}
+        return compact_house_response(public, verbose=verbose)
 
     with store.lock:
         try:

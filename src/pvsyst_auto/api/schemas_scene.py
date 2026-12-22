@@ -304,7 +304,8 @@ class RoofConductor(_StrictModel):
 class RoofEvidence(_StrictModel):
     """Source-backed roof geometry/obstacle survey basis; native run alone is not survey proof."""
     geometry_basis: Literal["unspecified", "equivalent", "design", "surveyed", "synthetic"] = "unspecified"
-    geometry_level: Literal["unknown", "plane_only", "equivalent_rows", "finite_3d", "module_coordinates_and_strings"] = "unknown"
+    geometry_level: Literal["unknown", "plane_only", "equivalent_rows", "finite_3d", "module_coordinates_and_strings"] = Field(
+        default="unknown", description="equivalent: unknown, plane_only or equivalent_rows. Surveyed finite_3d or module_coordinates_and_strings requires source evidence.")
     sources: Annotated[list[RoofEvidenceSource], Field(max_length=128)] = Field(default_factory=list)
     local_elevation_datum: Annotated[StrictStr, Field(min_length=1, max_length=250)] | None = None
     obstacle_inventory: Literal["unknown", "partial", "complete"] = "unknown"
@@ -354,7 +355,8 @@ class HouseTaskRequest(_StrictModel):
     soiling: StrictNum | Annotated[list[StrictNum], Field(min_length=12, max_length=12)] | None = Field(
         default=None, description="Optional project-array soiling loss in percent, constant or January–December.")
     electrical_basis: HouseElectricalBasis | None = None
-    wiring_mode: Literal["existing", "shade_aware_native"] | None = None
+    wiring_mode: Literal["existing", "shade_aware_native"] | None = Field(
+        default=None, description="'shade_aware_native' requires whole-string tables (multiples of NModSerie); 'existing' allows cross-table strings.")
     edit: dict[str, Any] | None = None
     scene_import_method: Literal["native"] | None = None
     allow_window_creation: StrictBool | None = None

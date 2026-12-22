@@ -122,7 +122,13 @@ def _comparison(raw):
             bias = 100 * metrics["bias_kwh"] * matched / reference
         if rmse is None and _num(metrics.get("rmse_kwh")) is not None:
             rmse = 100 * metrics["rmse_kwh"] * matched / abs(reference)
-    return MeterComparisonPanel(status="assessed", signed_bias_pct=_num(bias), nrmse_pct=_num(rmse),
+    descriptive = (coverage.get("status") == "unverified" or
+                   d.get("evidence_tier") == "statistical_only_unverified_scope" or
+                   d.get("status") == "descriptive_only")
+    reason = ("Statistical comparison only: physical meter scope not declared; field accuracy not assessed"
+              if descriptive else None)
+    return MeterComparisonPanel(status="descriptive_only" if descriptive else "assessed", reason=reason,
+                                signed_bias_pct=_num(bias), nrmse_pct=_num(rmse),
                                 seasonal_bias=_rows(d.get("seasonal_bias", d.get("monthly_bias")), _SEASON), **base)
 
 
@@ -184,7 +190,7 @@ def build_meter_report_bundle(*, meter_comparison: dict | None = None, meter_set
     comparison = _comparison(meter_comparison) if meter_comparison is not None else None
     settlement = _settlement(meter_settlement) if meter_settlement is not None else None
     states = [panel.status for panel in (comparison, settlement) if panel]
-    status = next((s for s in ("blocked", "assessed") if s in states), "not_assessed")
+    status = next((s for s in ("blocked", "assessed", "descriptive_only") if s in states), "not_assessed")
     return MeterReportBundle(comparison, settlement, status,
                              _strings(*(panel.warnings for panel in (comparison, settlement) if panel)))
 

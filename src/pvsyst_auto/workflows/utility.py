@@ -22,6 +22,7 @@ from pvsyst_auto.project.synthesize import rebind_synthetic_meteo
 from pvsyst_auto.workflows._design_evidence import bind_design_evidence
 from pvsyst_auto.workflows._simulation_weather import collect_simulation_weather_assets, native_cli_weather_inputs
 from pvsyst_auto.workflows.simulation import (
+    _record_exported_columns,
     record_workflow_failure,
     verify_and_read_simulation_results,
 )
@@ -744,6 +745,7 @@ def run_utility_design(
                 weather_report=weather_report,
                 validate_output=_validate_utility,
             )
+            _record_exported_columns(result, result["utility_output"]["numeric_columns"])
             diag_needs_review |= record_effects(result, paths['csv'], spec, native=horizon_evidence,
                                                  monofacial_nameplate_kw=reference_kw)
             if (design_evidence or {}).get('source_report', {}).get('networks'):

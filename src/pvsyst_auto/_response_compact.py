@@ -297,6 +297,64 @@ def _house_audit_sample(audit: dict[str, Any], limit: int) -> dict[str, Any]:
     return result
 
 
+def _house_summaries(out: dict[str, Any]) -> None:
+    """Extract installed inventory before discarding any full-resolution records."""
+    def record(value):
+        return value if isinstance(value, dict) else {}
+
+    plan = record(out.get("plan"))
+    source = record(plan.get("source"))
+    roof = record(out.get("roof_evidence"))
+    request = record(out.get("request_summary"))
+    scene = record(out.get("scene_summary"))
+    auto = record(out.get("auto_layout_summary"))
+    alias = {
+        "table_count": ("pv_tables",), "module_count": ("total_modules", "module_total", "total_cells"),
+        "string_count": ("total_strings",), "installed_dc_kw": ("nominal_dc_kw", "nominal_dc_power_kw"),
+        "installed_ac_kw": ("nominal_ac_kw",), "dc_ac_ratio": (), "orientation_count": (),
+        "obstacle_count": (), "exclusion_zone_count": (), "geometry_basis": (),
+        "modules_per_string": (), "inverter_count": ("physical_inverter_count",),
+        "unplaced_reason": (), "target_dc_kw": (),
+    }
+    info = {}
+    for row in (scene, record(plan.get("scene_summary")), record(out.get("capacity_summary")), auto,
+                record(out.get("scene_preflight")), record(out.get("wiring_summary")), plan, source, roof,
+                record(request.get("auto_layout")), record(out.get("metrics"))):
+        for key, aliases in alias.items():
+            if key in info:
+                continue
+            for name in (key, *aliases):
+                value = row.get(name)
+                if type(value) in (int, float, str) and (not isinstance(value, str) or len(value) <= 512):
+                    info[key] = value
+                    break
+    for row in (source, request, plan, auto):
+        orientations = row.get("orientations")
+        if "orientation_count" not in info and isinstance(orientations, list) and orientations:
+            ids = {o["id"] for o in orientations if isinstance(o, dict) and type(o.get("id")) is int}
+            if ids:
+                info["orientation_count"] = len(ids)
+    for key, name in (("table_count", "tables"), ("obstacle_count", "obstacles"),
+                      ("exclusion_zone_count", "exclusion_zones")):
+        if key not in info and isinstance(plan.get(name), list):
+            info[key] = len(plan[name])
+    dc, ac = info.get("installed_dc_kw"), info.get("installed_ac_kw")
+    if "dc_ac_ratio" not in info and type(dc) in (int, float) and type(ac) in (int, float) and ac > 0:
+        info["dc_ac_ratio"] = round(dc / ac, 6)
+    # Keep existing compact scalar labels (e.g. total_modules), not geometry or per-table arrays.
+    scene_keys = ("table_count", "module_count", "string_count", "installed_dc_kw", "installed_ac_kw",
+                  "dc_ac_ratio", "orientation_count", "obstacle_count", "exclusion_zone_count", "geometry_basis")
+    summary = {k: v for k, v in scene.items() if type(v) in (bool, int, float, str)
+               and (not isinstance(v, str) or len(v) <= 512)}
+    summary.update((k, info[k]) for k in scene_keys if k in info)
+    if summary:
+        out["scene_summary"] = summary
+    capacity = {k: v for k, v in info.items()
+                if k not in ("orientation_count", "obstacle_count", "exclusion_zone_count", "geometry_basis")}
+    if capacity:
+        out["capacity_summary"] = capacity
+
+
 def _compact_audited_house(out: dict[str, Any]) -> None:
     """Fold the other copies of the same geometry, not just the new audit.
 
@@ -323,8 +381,11 @@ def _compact_audited_house(out: dict[str, Any]) -> None:
             out[section] = scalars(record)
     if isinstance(auto := out.get("auto_layout_summary"), dict):
         out["auto_layout_summary"] = scalars(auto)
-        if "slot_omissions" in auto:
-            out["auto_layout_summary"]["slot_omissions"] = auto["slot_omissions"]
+        if isinstance(omissions := auto.get("slot_omissions"), dict):
+            out["auto_layout_summary"]["slot_omissions"] = {
+                **scalars(omissions),
+                "events": [scalars(item) for item in (omissions.get("events") or [])[:4] if isinstance(item, dict)],
+            }
     if isinstance(plan := out.get("plan"), dict):
         out["plan"] = {k: plan[k] for k in (
             "site", "met", "scene_name", "synthesized", "nominal_dc_kw", "shading_mode", "wiring_mode",
@@ -337,17 +398,22 @@ def _compact_audited_house(out: dict[str, Any]) -> None:
         if "module_mapping" in roof:
             mapping = roof["module_mapping"]
             evidence["module_mapping"] = {k: mapping[k] for k in ("summary", "membership_basis") if k in mapping}
+        if isinstance(export := roof.get("module_mapping_export"), dict):
+            evidence["module_mapping_export"] = scalars(export)
         out["roof_evidence"] = evidence
     if isinstance(reports := out.get("projection_reports"), list):
         out["projection_reports"] = [scalars(report) for report in reports]
     if isinstance(wiring := out.get("wiring_summary"), dict) and "tables" in wiring:
         out["wiring_summary"] = {**scalars(wiring), "tables": wiring["tables"][:1], "table_count": len(wiring["tables"])}
 
-    audit = out["geometry_audit"]
-    for limit in (4, 2, 1):
-        out["geometry_audit"] = _house_audit_sample(audit, limit)
-        if fits():
-            return
+    audit = out.get("geometry_audit")
+    if isinstance(audit, dict):
+        for limit in (4, 2, 1):
+            out["geometry_audit"] = _house_audit_sample(audit, limit)
+            if fits():
+                return
+    elif fits():
+        return
 
     # A resumed preview may also carry a complete native run and its handoff.
     # Retain the decision, artifact paths and reconciliation information first.
@@ -355,9 +421,15 @@ def _compact_audited_house(out: dict[str, Any]) -> None:
     for key in ("input_handoff", "changes", "native_import", "scene_creation", "runs",
                 "working_files", "input_assets", "database_references", "output_guards"):
         out.pop(key, None)
-    if isinstance(plan := out.get("plan"), dict) and "source" in plan:
-        out["plan"] = {**plan, "source": scalars(plan["source"])}
-    for key in ("geometry", "roof_evidence", "request_summary", "plan", "engineering_diff", "wiring_summary"):
+    if isinstance(plan := out.get("plan"), dict) and isinstance(source := plan.get("source"), dict):
+        slim = scalars(source)
+        if isinstance(orientations := source.get("orientations"), list) and len(orientations) <= 8:
+            slim["orientations"] = [{k: row[k] for k in (
+                "id", "subarray_id", "module_total", "tilt_deg", "azimuth_deg", "field_azimuth_deg"
+            ) if k in row} for row in orientations if isinstance(row, dict)]
+        out["plan"] = {**plan, "source": slim}
+    for key in ("geometry", "roof_evidence", "request_summary", "pan", "ond", "component_inventory",
+                "engineering_diff", "wiring_summary", "plan"):
         if fits():
             return
         out.pop(key, None)
@@ -383,7 +455,12 @@ def compact_house_response(payload: dict[str, Any], *, verbose: bool = False) ->
                 }
             slim_runs.append(item)
         out["runs"] = slim_runs
-    if isinstance(out.get("geometry_audit"), dict):
+    _house_summaries(out)
+    if isinstance(sp := out.get("scene_preflight"), dict):
+        out["scene_preflight"] = {k: sp[k] for k in (
+            "status", "issues", "warnings", "table_count", "module_count", "orientation_count"
+        ) if k in sp}
+    if isinstance(out.get("geometry_audit"), dict) or out.get("phase") == "completed" or out.get("dry_run"):
         _compact_audited_house(out)
     elif isinstance(roof := out.get("roof_evidence"), dict) and isinstance(mapping := roof.get("module_mapping"), dict):
         compact = {k: v for k, v in mapping.items() if k not in ("modules", "strings", "issues")}
@@ -395,13 +472,14 @@ def compact_house_response(payload: dict[str, Any], *, verbose: bool = False) ->
         compact["issues"] = [{**issue, **({"cells": issue["cells"][:8]} if "cells" in issue else {})}
                              for issue in mapping["issues"][:8]]
         out["roof_evidence"] = {**roof, "module_mapping": compact}
-    if out.get("phase") == "completed" and isinstance(sp := out.get("scene_preflight"), dict):
-        out["scene_preflight"] = {
-            k: sp[k]
-            for k in ("status", "issues", "warnings", "table_count", "module_count", "orientation_count")
-            if k in sp
-        }
-    return order_response_keys(out)
+    ordered = order_response_keys(out)
+    # A synthesized summary must not displace the completed run's native metrics in previews.
+    if "metrics" in ordered and "scene_summary" in ordered:
+        metrics = ordered.pop("metrics")
+        keys = list(ordered)
+        keys.insert(keys.index("scene_summary"), "metrics")
+        ordered = {k: metrics if k == "metrics" else ordered[k] for k in keys}
+    return ordered
 
 
 def _item_key(entry: Any) -> tuple[str, Any] | None:

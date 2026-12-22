@@ -38,7 +38,9 @@
 | 电路拓扑与串并联数量 | `validate_variant_structure`、`update_variant_parameters`、`clone/remove_subarray` | 同步维护子阵列、逆变器组、MPPT 与组串节点计数 |
 | 仿真运行、结果读取与报告页选择 | `build_sfi`、`run_simulation`、`read_results`、`read_rows`、`report_pages` | PDF 页裁剪直接调用 CLI 原生 `-rp` 参数 |
 
-**原生交付与报告**：新建地面或屋面工程在原始 `pvsyst_simulate_design` / `pvsyst_run_house_task` 请求中设置不带路径、尚未使用的 `spec.delivery_zip`，并检查 `delivery.status`、`delivery.package_complete`、`delivery.artifact`。只有已完成的 `pvsyst_run_engineering_task` 修订才使用 `pvsyst_export_engineering_delivery(manifest_name=...)`；包内 `replay.json` 供 `python -m pvsyst_auto.replay` 使用。单独的经济性评估或 `pvsyst_generate_report` HTML / Excel 报告不是原生交付包。
+**原生交付与报告**：新建地面或屋面工程在原始 `pvsyst_simulate_design` / `pvsyst_run_house_task` 请求中设置不带路径、尚未使用的 `spec.delivery_zip`，并检查 `delivery.status`、`delivery.package_complete`、`delivery.artifact`。此包使用 `manifest.json`，提供原生 PRJ/VCi、SIT/MET、CSV 供检查和打开，不含 `replay.json`。
+
+只有已完成的 `pvsyst_run_engineering_task` 修订才使用 `pvsyst_export_engineering_delivery(manifest_name=...)`；包内 `replay.json` 供 `python -m pvsyst_auto.replay` 使用。单独的经济性评估或 `pvsyst_generate_report` HTML / Excel 报告不是原生交付包。
 
 ## 详细损失（Detailed Losses）
 

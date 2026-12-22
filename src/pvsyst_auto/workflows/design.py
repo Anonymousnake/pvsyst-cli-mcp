@@ -13,6 +13,7 @@ from pvsyst_auto.engineering.sizing import NUMBERS as CAPACITY_NUMBERS, REQUEST_
 from pvsyst_auto.project.paths import project_name, variant_id
 from pvsyst_auto.workflows._design_evidence import RECONSTRUCTION_WARNING, design_evidence, validate_input_provenance
 from pvsyst_auto.workflows._simulation_weather import check_existing_weather
+from pvsyst_auto.workflows._fixed_design import disclose_design_losses
 from pvsyst_auto.workflows._design_outputs import _output_targets, _seed_conflicts
 from pvsyst_auto.workflows._design_weather import (
     TIME_BASIS, TEMPERATURE_METHOD, LOCATION_FIELDS, ISO_COUNTRY, WEATHER_KEYS, WEATHER_MODES,
@@ -629,6 +630,7 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
             bind_source_evidence(input_report, spec, components)
             evidence["source_report"] = input_report
             _inherit(result, {"warnings": input_report["warnings"]}, "design_sources")
+        disclose_design_losses(spec, result, input_report)
         if scope == SCOPE:
             from pvsyst_auto.workflows._fixed_design import bind_fixed_design
             bind_fixed_design(cli.workspace, spec, utility_plan or flat_capacity, template, evidence, result)
@@ -817,6 +819,8 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
         result["native_consumption_verified"] = bool(simulation.get("native_consumption_verified", False))
     result["status"] = "needs_review" if inherited_review or simulation["status"] == "needs_review" else ("prepared" if prepare_only else "completed")
     result["stage"] = simulation.get("stage") or ("prepared" if prepare_only else "completed")
+    if not prepare_only:
+        disclose_design_losses(spec, result, input_report, completed=True)
     return result
 def simulate_design(cli, store, *, spec: dict, dry_run=True, allow_window_creation=None, verbose=False, preview_scene_out=None, input_report=None) -> DesignFlowResult:
     """Run the unified single-project design flow for one workspace."""

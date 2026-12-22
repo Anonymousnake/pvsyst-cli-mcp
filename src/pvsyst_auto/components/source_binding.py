@@ -151,12 +151,18 @@ def _normalize_unit(token):
     return UNIT_FORMS.get(plain.casefold(), plain)
 
 
+_COUNT_WORD = re.compile(r"(?:count|mppts?|mppt trackers?|(?:dc )?inputs?|strings?|channels?|"
+                         r"cells?|diodes?|phases?|pcs|units?)", re.I | re.ASCII)
+
+
 def _unit_matches(expected, token, *, strict_lexer: bool = True):
     """A unit token matches only by explicit literal alias; nothing is converted.
 
-    An empty unit token carries no evidence and is never accepted as
-    dimensionless: a ratio must be written out in the cited text.
+    An integer count may be bare or use a counting noun. Ratios and
+    dimensional quantities still require literal unit evidence.
     """
+    if expected == "count" and isinstance(token, str) and (token == "" or _COUNT_WORD.fullmatch(token)):
+        return True
     normalized = _normalize_unit(token)
     if not normalized:
         return False
@@ -207,8 +213,12 @@ def _number_token_positions(text, token):
         if index < 0:
             return ends
         left = text[index - 1] if index else ""
-        if (not NUMBER_EDGE_LEFT.match(left) and (not left or left not in UNICODE_MINUS)
-                and not _continues_number_right(text, index + len(token))):
+        left_ok = not NUMBER_EDGE_LEFT.match(left) and (not left or left not in UNICODE_MINUS)
+        if left and left in "-–—~/":
+            # A separator is not a unary minus or part of a model identifier.
+            left_ok = (bool(token) and token[0].isdigit() and index >= 2 and text[index-2].isdigit()
+                       and re.search(r"(?<![\w.+\-])\d+(?:\.\d+)?$", text[:index-1], re.ASCII) is not None)
+        if left_ok and not _continues_number_right(text, index + len(token)):
             ends.append(index + len(token))
         start = index + 1
 
@@ -232,6 +242,19 @@ _CN_LONGER_SUFFIX = {
 }
 
 
+def _bare_count_end(suffix):
+    if not suffix:
+        return True
+    noun = re.match(r"(?:\s+|-)(mppt trackers?|dc inputs?|\w+)\b", suffix, re.I)
+    if noun and _COUNT_WORD.fullmatch(noun[1]):
+        return True
+    # A new, explicitly labeled field in a whitespace-normalized source.
+    label = re.match(r"\s+([A-Za-z_]\w*)\s*[:=]", suffix)
+    if label and _normalize_unit(label[1]) == label[1] and label[1].casefold() not in UNIT_FORMS:
+        return True
+    return not re.match(r"[ \t]*[-\w%°/²]", suffix)
+
+
 def _unit_token_follows_number(text, value_token, unit_token, *, strict_lexer: bool = True, expected_unit: str | None = None):
     """The unit must be its own word and written right after the cited number.
 
@@ -240,7 +263,12 @@ def _unit_token_follows_number(text, value_token, unit_token, *, strict_lexer: b
     shared trailing length units like '2382 × 1134 × 30 mm' also pass.
     """
     if not unit_token:
-        return False
+        if expected_unit != "count" or not value_token.isascii() or not value_token.isdigit():
+            return False
+        # A blank token is evidence only for a genuinely bare whole count,
+        # never a way to strip a unit from "3 kW" or an identifier from "3F2".
+        return any(_bare_count_end(text[end:])
+                   for end in _number_token_positions(text, value_token))
     norm_tok = _normalize_unit(unit_token)
     allow_dim_chain = (
         not strict_lexer
@@ -277,7 +305,7 @@ def _unit_token_follows_number(text, value_token, unit_token, *, strict_lexer: b
             if unit_start < end:
                 continue
             gap = text[end:unit_start]
-            if not gap.strip():
+            if not gap.strip() or (expected_unit == "count" and gap == "-" and _COUNT_WORD.fullmatch(unit_token)):
                 return True
             if allow_dim_chain and _DIM_CHAIN_RE.fullmatch(gap):
                 return True
@@ -327,7 +355,8 @@ def _source_label(source_id, source, page, excerpt):
     return " ".join(parts)[:LABEL_LIMIT]
 
 
-def bind_source_values(*, manufacturer_model, sources, declarations, field_specs=FIELD_SPECS, strict_lexer=True):
+def bind_source_values(*, manufacturer_model, sources, declarations, field_specs=FIELD_SPECS, strict_lexer=True,
+                       component_model=None):
     """Bind numeric excerpts for a caller-owned field allowlist; never infer or fit values."""
     result = {"status": "blocked", "issues": [], "warnings": [], "values": {},
               "needs_review": False, "provenance": []}
@@ -456,7 +485,7 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
         if len(excerpt) > MAX_EXCERPT_CHARS:
             _issue(result, field, "The declared excerpt exceeds " + str(MAX_EXCERPT_CHARS) + " characters")
             continue
-        if not unit_token.strip():
+        if not unit_token.strip() and not (unit == "count" and unit_token == ""):
             _issue(result, field, "The excerpt must carry an explicit unit token for this field")
             continue
         excerpt_norm = _norm_ws(excerpt)
@@ -466,6 +495,22 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
             continue
         if excerpt_norm not in text_norm:
             _issue(result, field, "The excerpt is not a whitespace-normalized contiguous fragment of the declared source text")
+            continue
+        # Cropping an excerpt must not turn an embedded model digit, a signed
+        # number, or a dimensional unit into a standalone bare count.
+        def intact(match):
+            start, stop = match.span()
+            if excerpt_norm.startswith(value_token) and start and (
+                    NUMBER_EDGE_LEFT.match(text_norm[start - 1]) or text_norm[start - 1] in UNICODE_MINUS):
+                return False
+            if stop < len(text_norm):
+                if unit_token and excerpt_norm.endswith(unit_token) and UNIT_EDGE_RIGHT.match(text_norm[stop]):
+                    return False
+                if not unit_token and excerpt_norm.endswith(value_token) and not _bare_count_end(text_norm[stop:]):
+                    return False
+            return True
+        if not any(intact(m) for m in re.finditer(re.escape(excerpt_norm), text_norm)):
+            _issue(result, field, "The excerpt cuts through the cited number or unit")
             continue
         if not _contains_number_token(excerpt_norm, value_token):
             _issue(result, field, "source_value_text does not occur in the excerpt as a standalone numeric token")
@@ -494,7 +539,11 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
         model = source.get("model")
         if model:
             identity = manufacturer_model
-            if not _contains_model(text_norm, model):
+            scoped_assumption = (source.get("kind") == "assumption" and (
+                model.strip().casefold() == component_model.strip().casefold() if component_model is not None
+                else (identity.casefold() == model.strip().casefold()
+                      or identity.casefold().endswith(" " + model.strip().casefold()))))
+            if not scoped_assumption and not _contains_model(text_norm, model):
                 _issue(result, field, "The declared source text does not contain the exact model token " + repr(model)
                        + "; a family or group label is not a substitute")
                 continue
@@ -503,6 +552,10 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
                        "selected identity " + repr(identity) + "; the document may not apply to this design")
                 continue
         else:
+            if (source.get("kind") == "assumption" and component_model
+                    and not _contains_model(text_norm, component_model)):
+                _issue(result, field, "An assumption without the component model in its text must declare that exact model")
+                continue
             _warn(result, field, "The source declares no applicable model; applicability is not established")
             uncertain_fields.add(field)
 

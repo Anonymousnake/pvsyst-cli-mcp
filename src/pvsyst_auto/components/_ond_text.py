@@ -8,21 +8,24 @@ from .source_binding import DECIMAL_LITERAL, _unit_matches, _unit_token_follows_
 
 Hit = tuple[float, str, str, str, str]
 _MODEL = re.compile(
-    r"(?<![\w.-])(?:SUN\d+|SG\d+|GW\d+|STP[ -]?\d+|Solis[-\d]|S[56]-|"
+    r"(?<![\w.-])(?:PVP\d+|SUN\d+|SG\d+|GW\d+|STP[ -]?\d+|Solis[-\d]|S[56]-|"
     r"[A-Z]{2,8}\d+-)[A-Z0-9._-]*[A-Z0-9](?![\w.-])", re.I | re.ASCII)
 _MAX = r"max(?:imum)?\.?"
 _POWER = r"(?:ac\s+)?(?:output\s+)?(?:active\s+)?power"
 _LABELS = {
-    "PNomConv": rf"(?:rated|nominal)\s+{_POWER}|(?:额定|标称)(?:交流)?(?:输出)?(?:有功)?功率",
+    "PNomConv": rf"pnom\s+ac|(?:rated|nominal)\s+{_POWER}|(?:额定|标称)(?:交流)?(?:输出)?(?:有功)?功率",
     "PMaxOUT": rf"{_MAX}\s+(?:(?:ac|output)\s+)+(?:active\s+)?power|最大(?:交流)?(?:输出)?有功功率|最大(?:交流)?输出功率",
     "apparent": rf"{_MAX}\s+(?:ac\s+)?(?:output\s+)?apparent\s+power|最大(?:交流)?(?:输出)?视在功率",
-    "VAbsMax": rf"{_MAX}\s+(?:\(?dc\)?\s+)?input\s+voltage|最大(?:直流)?输入电压",
-    "VOutConv": r"(?:rated|nominal)\s+(?:ac\s+)?(?:output\s+|grid\s+)?voltage|(?:额定|标称)(?:交流)?(?:电网|输出|并网)?电压",
-    "range": r"(?:mppt?|mpp tracker)\s*(?:operating\s+|working\s+)?voltage\s+range|(?:operating\s+)?voltage range of mppt|mppt?\s*(?:工作|跟踪)?电压范围",
-    "EfficMax": rf"(?:{_MAX}|peak)\s+(?:inverter\s+|conversion\s+)?efficiency|(?:最高|最大)(?:转换)?效率",
-    "EfficEuro": r"euro(?:pean)?\.?\s+(?:weighted\s+)?efficiency|weighted efficiency\s*\(euro(?:pean)?\)|欧洲(?:加权)?效率",
-    "NbMPPT": r"(?:number|no\.?)\s+of\s+(?:independent\s+)?mpp(?:t)?(?:\s+trackers?|s)?|mppt\s*(?:数量|路数|个数|数)|独立mppt路数",
-    "IDCMax": rf"{_MAX}\s+total\s+(?:dc\s+)?input current|最大(?:直流)?总输入电流|最大(?:直流)?输入总电流",
+    "VAbsMax": rf"{_MAX}\s+(?:(?:\(?dc\)?\s+)?input|dc)\s+voltage|最大(?:直流)?输入电压",
+    "VOutConv": r"(?:rated|nominal)\s+(?:ac\s+)?(?:output\s+|grid\s+)?voltage|grid\s+voltage|ac\s+output\s+voltage|(?:额定|标称)(?:交流)?(?:电网|输出|并网)?电压",
+    "range": r"(?:mppt?|mpp tracker)\s*(?:operating\s+|working\s+)?voltage\s+(?:range|window)|(?:operating\s+)?voltage range of mppt|mppt?\s*(?:工作|跟踪)?电压范围",
+    "EfficMax": rf"(?:{_MAX}|peak)\s+(?:inverter\s+|conversion\s+)?eff(?:iciency|\.)?|(?:最高|最大)(?:转换)?效率",
+    "EfficEuro": r"euro(?:pean)?\.?\s+(?:weighted\s+)?eff(?:iciency|\.)?|weighted efficiency\s*\(euro(?:pean)?\)|欧洲(?:加权)?效率",
+    "NbMPPT": r"(?:number|no\.?)\s+of\s+(?:independent\s+)?mpp(?:t)?(?:\s+trackers?|s)?|mppt\s+(?:tracker\s+)?count|mppt\s*(?:数量|路数|个数|数)|独立mppt路数",
+    "NbInputs": r"(?:number|no\.?)\s+of\s+(?:dc\s+)?inputs|(?:total\s+)?dc\s+inputs|(?:dc\s+)?input\s+count",
+    "VMppMin": r"minimum\s+mppt\s+voltage",
+    "VMPPMax": r"maximum\s+mppt\s+voltage",
+    "IDCMax": rf"{_MAX}\s+(?:total\s+(?:dc\s+)?input|dc\s+input)\s+current|最大(?:直流)?总输入电流|最大(?:直流)?输入总电流",
     "per": rf"{_MAX}\s+(?:dc\s+)?input current\s*(?:per|/)\s*mppt|每路\s*mppt\s*最大输入电流",
 }
 _ROWS = re.compile("|".join(f"(?P<{k}>{v}|{k})" for k, v in _LABELS.items()), re.I)
@@ -31,11 +34,11 @@ _LIMITS = {
     "apparent": ("kVA", 0.1, 12000), "VAbsMax": ("V", 400, 2000),
     "VOutConv": ("V", 110, 1200), "VMppMin": ("V", 10, 2000),
     "VMPPMax": ("V", 50, 2000), "EfficMax": ("%", 85, 99.9),
-    "EfficEuro": ("%", 85, 99.9), "NbMPPT": ("count", 1, 64),
+    "EfficEuro": ("%", 85, 99.9), "NbMPPT": ("count", 1, 64), "NbInputs": ("count", 1, 2048),
     "IDCMax": ("A", 10, 20000), "per": ("A", 1, 2000),
 }
 _NUM = r"(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:[.,]\d+)?)"
-_UNIT = r"(?:k?VA(?!c)|k?W|V(?:ac|dc)?|%|A|count|MPPTs?|路|个)(?![a-z])"
+_UNIT = r"(?:k?VA(?!c)|k?W|V(?:ac|dc)?|%|A|count|MPPT(?:\s+trackers?)?s?|(?:DC\s+)?inputs?|strings?|channels?|pcs|units?|路|个)(?![a-z])"
 _VALUE = re.compile(rf"({_NUM})\s*({_UNIT})?", re.I)
 _RANGE = re.compile(rf"({_NUM})\s*(V(?:dc)?)?\s*(?:[-~–—～至]|to)\s*({_NUM})\s*(V(?:dc)?)?", re.I)
 _PAIR = re.compile(rf"({_NUM})\s*(V(?:ac)?)?\s*/\s*({_NUM})\s*(V(?:ac)?)?", re.I)
@@ -56,7 +59,7 @@ def _hit(key, row, raw, unit):
         if not token.startswith("k"):
             value /= 1000
     elif canonical == "count":
-        if token not in ("", "mppt", "mppts", "路", "个", "count") or value != int(value):
+        if not _unit_matches("count", unit, strict_lexer=False) or value != int(value):
             return None
     elif canonical == "V":
         if token not in ("v", "vac" if key == "VOutConv" else "vdc"):
@@ -75,7 +78,7 @@ def _cells(key, tail, row):
     heading = re.match(rf"[\s:：|]*(?:\(|\[)\s*({_UNIT})\s*[\])]", tail, re.I)
     if heading:
         tail = tail[heading.end():]
-    tail = tail.strip(" :：|\t")
+    tail = tail.strip(" :=：|\t")
     pattern = _RANGE if key == "range" else _PAIR if key == "VOutConv" and "/" in tail else _VALUE
     matches = list(pattern.finditer(tail))
     if not matches or len(matches) > 64:
@@ -121,6 +124,9 @@ def _headers(text):
 
 
 def extract_ond(text: str, model: str | None = None):
+    # Datasheets pasted as paragraphs may separate labeled clauses rather than
+    # rows. Split only before a recognized label; preserve numeric table columns.
+    text = re.sub(r"[;,:，；][ \t]*(?=" + _ROWS.pattern + r")", "\n", text, flags=re.I)
     headers = _headers(text)
     names = {s.casefold(): s for group in headers.values() for s in group}
     selected = names.get(model.strip().casefold()) if model else (
@@ -140,7 +146,7 @@ def extract_ond(text: str, model: str | None = None):
             continue
         key = label.lastgroup
         tail = clean[label.end():].lstrip("*")
-        if key == "IDCMax" and re.search(r"per|/|每|mppt", tail, re.I):
+        if key in ("IDCMax", "NbInputs") and re.search(r"per|/|每|mppt", tail, re.I):
             continue
         cells = _cells(key, tail, row)
         keys = ("VMppMin", "VMPPMax") if key == "range" else (key,)

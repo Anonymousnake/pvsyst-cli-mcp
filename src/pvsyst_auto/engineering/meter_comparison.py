@@ -388,6 +388,9 @@ def compare_meter(sim_path: Path, meter_path: Path, sim_folder: str, options: Me
         "status": "ok" if pairs else "no_complete_pairs",
         "boundary": options.boundary,
         "physical_coverage": coverage,
+        "evidence_tier": ("declared_scope_comparison" if coverage["status"] == "declared_match"
+                          else "statistical_only_unverified_scope"),
+        "field_validation_eligible": coverage["status"] == "declared_match" and bool(pairs) and file_complete,
         "unit": "kWh",
         "interval_minutes": interval,
         "error_direction": "simulation_minus_meter",

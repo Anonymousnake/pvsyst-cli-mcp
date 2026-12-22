@@ -203,7 +203,7 @@ class EconomicsFinancialConfig(_StrictModel):
     discount_rate_pct: StrictNum = 6.0
     first_year_degradation_pct: StrictNum = 1.0
     annual_degradation_pct: StrictNum = 0.4
-    opex_escalation_pct: StrictNum = 2.0
+    opex_escalation_pct: StrictNum = Field(default=2.0, description="Annual OPEX escalation % (default 2.0; pass 0 for flat OPEX).")
     tariff_escalation_pct: StrictNum = 0.0
     capex_per_kw: StrictNum | None = None
     capex_per_kw_dc: Annotated[StrictNum, Field(ge=0)] | None = None

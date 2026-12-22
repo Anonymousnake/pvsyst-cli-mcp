@@ -73,19 +73,33 @@ def _details(text: str) -> tuple[dict[str, _FieldHit], dict[str, Any]]:
         if hit is not None:
             fields[key] = hit
 
-    # Dimensions e.g. 2278 x 1134 x 30 mm
-    m_dim = re.search(r"(\d{4})\s*[×xX*]\s*(\d{3,4})\s*[×xX*]\s*(\d{2})\s*(mm)", text)
-    if m_dim:
-        ex = m_dim.group(0)
-        u_txt = m_dim.group(4)
-        fields["Height"] = (float(m_dim.group(1)), "mm", ex, m_dim.group(1), u_txt)
-        fields["Width"] = (float(m_dim.group(2)), "mm", ex, m_dim.group(2), u_txt)
-        fields["Depth"] = (float(m_dim.group(3)), "mm", ex, m_dim.group(3), u_txt)
-
     for key, label in (("Height", "height|length"), ("Width", "width"), ("Depth", "depth|thickness")):
         dim = re.search(rf"\b(?:{label})\b[\s:|=]*(\d+(?:[.,]\d+)?)\s*(mm|m)\b", text, re.I)
         if dim:
             fields[key] = (float(dim[1].replace(",", ".")), dim[2].lower(), dim[0], dim[1], dim[2])
+
+    # Only a complete, dimensioned triple is evidence. Compare in metres but
+    # keep the original numbers and units for literal source binding.
+    number = r"(\d+(?:[.,]\d+)?)"
+    length = r"[ \t]*(mm|m)?"
+    cross = r"[ \t]*[×x*][ \t]*"
+    triple = rf"(?<![\w.,+\-−]){number}{length}{cross}{number}{length}{cross}{number}[ \t]*(mm|m)\b"
+    for dim in re.finditer(triple, text, re.I):
+        a, ua, b, ub, c, uc = dim.groups()
+        if bool(ua) != bool(ub):
+            continue  # partial unit annotation has no clear shared-unit scope
+        parts = []
+        for raw, token in ((a, ua or uc), (b, ub or uc), (c, uc)):
+            value = float(raw.replace(",", "."))
+            metres = value * (0.001 if token.lower() == "mm" else 1.0)
+            parts.append((metres, (value, token.lower(), dim[0], raw, token)))
+        parts.sort(reverse=True)
+        h, w, d = (p[0] for p in parts)
+        if not (0.1 <= w <= h <= 5.0 and h <= 5 * w and 0.001 <= d <= 0.2 and 5 * d <= w):
+            continue
+        for key, (_, hit) in zip(("Height", "Width", "Depth"), parts):
+            fields.setdefault(key, hit)
+        break
 
     # Half-cut cell count e.g. 144 half-cut cells -> record metadata (not derived verbatim declaration that fails strict citation)
     m_cell = re.search(r"\b(144|132|120|108|156)\s*(?:half[- ]?cut|cells|\(\s*2\s*[×x]\s*\d+\s*\))", text, re.I)
@@ -95,7 +109,7 @@ def _details(text: str) -> tuple[dict[str, _FieldHit], dict[str, Any]]:
         meta["cell_count"] = tot_c
         meta["inferred_half_cut_cells"] = {"NCelS": tot_c // 2, "NCelP": 2, "excerpt": m_cell.group(0)}
     else:
-        m_full = re.search(r"\b(72|66|60|54)\s*(cells)\b", text, re.I)
+        m_full = re.search(r"\b(72|66|60|54)[ -]*(cells?)\b", text, re.I)
         if m_full:
             meta["cell_count"] = int(m_full[1])
             fields["NCelS"] = (float(int(m_full.group(1))), "count", m_full.group(0), m_full.group(1), m_full.group(2))

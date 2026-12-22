@@ -136,7 +136,15 @@ def _financial_projection(result, key):
     return None
 
 
+_GREENFIELD_REPLAY_NOTE = "Greenfield delivery archive (manifest.json + native project/weather/result files); not a python -m pvsyst_auto.replay revision bundle."
+
+
 def encode(value):
+    # Identify the archive format on the root manifest only, not on scoped evidence.
+    if isinstance(value, dict) and value.get("schema") == "pvsyst.engineering_delivery.v1":
+        value = {**value, "package_kind": "greenfield_engineering_delivery",
+                 "replay_mode": "inspect_and_open_native_files", "replay_cli_supported": False,
+                 "replay_note": _GREENFIELD_REPLAY_NOTE}
     return (json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
 
 
@@ -189,7 +197,7 @@ def engineering_documents(inventory, identity, result, spec, blocks, sidecars, *
     evidence = mapping(result.get("design_evidence"))
     design = selected(evidence, _DESIGN_FIELDS)
     metrics = selected(mapping(result.get("metrics")), _METRIC_FIELDS)
-    summary = {"run_status": result.get("status"), "native_consumption_verified": result.get("native_consumption_verified") is True,
+    summary = {"replay_note": _GREENFIELD_REPLAY_NOTE, "run_status": result.get("status"), "native_consumption_verified": result.get("native_consumption_verified") is True,
                "metrics": metrics, "design_evidence": design, **selected(result, ("design_summary", "utility_summary", "scene_summary",
                    "coordinate_frame", "geometry_audit", "diagnostics", "loss_baseline_disclosure", "electrical_shading_output", "native_roof_hourly_outputs"))}
     # These are optional audit-ledger projections.  Keep precedence deterministic
