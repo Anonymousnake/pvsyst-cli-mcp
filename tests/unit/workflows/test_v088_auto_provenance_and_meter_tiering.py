@@ -135,6 +135,15 @@ class CompanionEvidenceTests(unittest.TestCase):
         self.save()
         self.assertEqual(self.gate()["bound_inputs"]["weather_source"], "synthetic")
 
+    def test_unnormalized_or_short_path_alias_discovers_companion(self):
+        # Simulate Windows 8.3 short-path / drive-case alias where Path.absolute() != Path.resolve().
+        aliased_csv = Path(str(self.ws) + "/./Results/" + self.csv.name)
+        self.rec["artifacts"]["csv"] = str(aliased_csv)
+        self.save("plant_house_task.json")
+        diag = {"status": "ok", "findings": [], "evaluated_rule_count": 12, "rows": 8760, "step_minutes": 60}
+        gate = evaluate_run_gate(diag, store=self.store, csv_path=aliased_csv, project="Plant.PRJ", variant="VC1")
+        self.assertEqual((gate["manifest_name"], gate["auto_discovered_manifest"]), ("plant_house_task.json", True))
+
 
 class MeterEvidenceTests(unittest.TestCase):
     def test_unverified_declared_and_incomplete(self):

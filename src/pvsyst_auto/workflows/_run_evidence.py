@@ -110,7 +110,7 @@ def _identity(record):
 
 def _companion(store, csv, project, variant):
     folder = _results(store.workspace)
-    if (csv.absolute().parent != folder or is_reparse_point(csv) or not csv.is_file()
+    if (is_reparse_point(csv) or is_reparse_point(csv.parent) or not csv.is_file()
             or csv.resolve().parent != folder):
         return None
     if not folder.is_dir():
@@ -136,7 +136,8 @@ def _companion(store, csv, project, variant):
         if ((project is not None and rp.casefold() != project.casefold()) or
                 (variant is not None and rv.casefold() != variant.casefold())):
             continue
-        if target.parent != Path(".") and (not target.is_absolute() or target.parent != folder):
+        if target.parent != Path(".") and (
+                not target.is_absolute() or is_reparse_point(target.parent) or target.parent.resolve() != folder):
             raise ValueError("Recorded CSV is outside Results")
         if found is not None:
             raise ValueError("Ambiguous companion manifests identify this CSV")
@@ -152,7 +153,12 @@ def _csv_hash(record, csv):
         if not isinstance(entries, dict):
             raise ValueError("Invalid run output guards")
         for role, value in entries.items():
-            if (role.replace("\\", "/").removeprefix("./").casefold() in aliases or Path(role) == csv):
+            same_path = False
+            try:
+                same_path = Path(role).resolve() == csv.resolve()
+            except OSError:
+                pass
+            if role.replace("\\", "/").removeprefix("./").casefold() in aliases or same_path:
                 expected.append(value.get("sha256") if isinstance(value, dict) else value)
     for value in (record.get("csv_sha256"), _obj(record.get("metrics")).get("sha256")):
         if value is not None:

@@ -2,6 +2,10 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.88.1 — Windows 8.3 short-path fix for companion run-manifest auto-discovery
+
+- **Auto-Provenance Path Resolution (`workflows/_run_evidence.py`)**: Normalized companion CSV and output-guard path checks via `Path.resolve()` alongside `is_reparse_point()` guards so Windows 8.3 short paths (e.g., `RUNNER~1` vs. resolved temp directories) and drive-letter case variants resolve cleanly without weakening symlink/reparse-point isolation.
+
 ## v0.88.0 — Blind-agent usability fixes, explicit loss provenance ledger, auto-provenance binding & meter/replay clarity
 
 - **House Electrical Basis Parity & Compact Dry-Run Visibility (`engineering/_sizing_basis.py`, `_response_compact.py`, `workflows/house_evidence.py`)**: Added `max_dc_ac_ratio` support and field-specific error reporting in `ElectricalBasis` matching `HouseElectricalBasis`, retained compact `scene_summary` and installed vs. target DC/AC capacity metrics in non-verbose `dry_run` house previews (avoiding 14k-line `verbose=True` dumps), and listed allowed `geometry_level` enum values on equivalent-roof validation errors.
