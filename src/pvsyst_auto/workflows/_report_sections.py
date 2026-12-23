@@ -61,6 +61,8 @@ def _summarize_multi_csv_for_report(csv_paths: list[Path], weights: list[float])
     monthly_pr_den = dict.fromkeys(range(1, 13), 0.0)
     glob_inc_weighted_sum = 0.0
     glob_inc_weight_total = 0.0
+    annual_net_grid_kwh = 0.0
+    night_auxiliary_import_kwh = 0.0
     loss_cols = ("EArray", "E_Grid", "EToGrid", "IL_Pmax", "IL_Vmax", "IL_Vmin", "IL_Imax", "ShdElec", "EGrdLim", "EUnused")
     loss_kwh_sums: dict[str, float] = {}
     loss_seen: set[str] = set()
@@ -112,6 +114,10 @@ def _summarize_multi_csv_for_report(csv_paths: list[Path], weights: list[float])
             else:
                 monthly_pv_kwh[stamp.month] += w * e_exp
                 monthly_exp_kwh[stamp.month] += w * e_exp
+                signed_eg = reader_k.cell_kwh(row_data, "E_Grid", dt_k) if meta["has_signed_net"] else raw_eg
+                annual_net_grid_kwh += w * signed_eg
+                if meta["has_signed_net"] and signed_eg < 0.0:
+                    night_auxiliary_import_kwh += w * (-signed_eg)
 
             if "GlobInc" in idx:
                 gi = row_data[idx["GlobInc"]]
@@ -149,6 +155,8 @@ def _summarize_multi_csv_for_report(csv_paths: list[Path], weights: list[float])
         "annual_glob_inc_kwh_m2": round(glob_inc_weighted_sum / glob_inc_weight_total, 2) if glob_inc_weight_total > 0 else None,
         "losses_kwh": {col: round(loss_kwh_sums[col], 2) for col in loss_cols if col in loss_seen},
         "annual_e_grid_kwh": round(sum(monthly_pv_kwh.values()), 2),
+        "annual_net_grid_kwh": round(sum(monthly_pv_kwh.values()), 2) if has_load else round(annual_net_grid_kwh, 2),
+        "night_auxiliary_import_kwh": round(night_auxiliary_import_kwh, 2),
     }
 
 

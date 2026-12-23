@@ -116,7 +116,7 @@ def _run_suggest_sizing_with_fallback(
 
 def _plan_repower(
     store, lines: list[str], parameters: dict, changes: dict, nominal_dc_power_kw: float,
-    comp_cache: dict, cli_version: str | None = None,
+    comp_cache: dict, cli_version: str | None = None, source_project: str | None = None,
 ) -> dict:
     """Validate brownfield changes, compute sizing & 3D guards, and dry-run validate candidate .VC0."""
     subarrays = parameters["subarrays"]
@@ -150,6 +150,36 @@ def _plan_repower(
         for root_n in circuit_nodes(lines)
         for node in _walk_nodes(root_n)
     )
+
+    source_design_min_t = -10.0
+    temp_sources: list[str] = []
+    if source_project and getattr(store, "workspace", None):
+        try:
+            prj_path = workspace_file(store.workspace, "Projects", project_name(source_project), ".PRJ")
+            if prj_path.is_file():
+                temp_sources.append(prj_path.read_text(encoding="utf-8-sig", errors="replace"))
+        except (OSError, ValueError):
+            pass
+    temp_sources.append("".join(lines).removeprefix("\ufeff"))
+    for text_src in temp_sources:
+        found_tmin = False
+        try:
+            blks = objects(text_src)
+        except ValueError:
+            continue
+        for blk in blks:
+            if "DesignTempMin" in blk.fields:
+                try:
+                    parsed_tmin = float(blk.one("DesignTempMin")[1])
+                    if math.isfinite(parsed_tmin) and -60.0 <= parsed_tmin <= 40.0:
+                        source_design_min_t = parsed_tmin
+                        found_tmin = True
+                        break
+                except (ValueError, TypeError):
+                    pass
+        if found_tmin:
+            break
+    eff_design_min_t = float((auto_cfg or {}).get("design_min_temperature_c", source_design_min_t))
 
     planned_subs: list[dict] = []
     warnings: list[str] = []
@@ -317,9 +347,17 @@ def _plan_repower(
             or sid in sizing_ovr
         )
         pan_m, ond_m = comp["pan_meta"], comp["ond_meta"]
+        if pan_m.get("readable") and pan_m.get("voc_stc") and pan_m.get("voc_beta_pct") is not None:
+            voc_s = float(pan_m["voc_stc"])
+            pan_m = {
+                **pan_m,
+                "cold_voc_v": round(max(voc_s, voc_s * (1.0 + (float(pan_m["voc_beta_pct"]) / 100.0) * (eff_design_min_t - 25.0))), 3),
+                "design_min_temperature_c": eff_design_min_t,
+            }
+            comp = {**comp, "pan_meta": pan_m}
         if hw_or_series_changed and pan_m.get("readable") and ond_m.get("readable"):
             voc_stc = pan_m.get("voc_stc")
-            design_min_t = float((auto_cfg or {}).get("design_min_temperature_c", -10.0))
+            design_min_t = eff_design_min_t
             beta_pct = pan_m.get("voc_beta_pct")
             if voc_stc and beta_pct is not None:
                 cold_voc = round(max(float(voc_stc), float(voc_stc) * (1.0 + (float(beta_pct) / 100.0) * (design_min_t - 25.0))), 3)
@@ -503,7 +541,10 @@ def _run_repower(cli, store, snapshot, *, source_project, source_variant, new_pr
                 raise ValueError(f"PVsystCLI trial requires {needed_runs} remaining execution(s); found {license_state.get('remaining_executions')}")
             version = cli.version()
 
-            plan = _plan_repower(store, lines, parameters, changes, float(nominal_dc_power_kw), comp_cache, cli_version=version)
+            plan = _plan_repower(
+                store, lines, parameters, changes, float(nominal_dc_power_kw), comp_cache,
+                cli_version=version, source_project=source_project,
+            )
             record["warnings"].extend(plan["warnings"])
             for s in plan["subarrays"]:
                 b = s["before"]
@@ -629,7 +670,8 @@ def _run_repower(cli, store, snapshot, *, source_project, source_variant, new_pr
             if any(o["values"].get("FieldType") not in ("FixedPlane", None) for o in parameters["orientations"]) or plan["scene"]["shading_active"]:
                 if "viGlobShd" not in variables:
                     variables.append("viGlobShd")
-            variables = effect_variables(variables, {"changes":changes})
+            saved_params = store.inspect_parameters(new_project, new_variant)
+            variables = effect_variables(variables, {"changes": changes}, native=saved_params)
             build_sfi(paths["sfi"], variables)
             record["output_definition"] = {"name": paths["sfi"].name, "sha256": fingerprint(paths["sfi"]),
                                            "generic_reference": is_generic_ref, "variables": variables}

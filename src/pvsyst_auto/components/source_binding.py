@@ -173,10 +173,13 @@ def _count_token(token):
 def _unit_matches(expected, token, *, strict_lexer: bool = True):
     """A unit token matches only by explicit literal alias; nothing is converted.
 
-    An integer count may be bare or use a counting noun. Ratios and
-    dimensional quantities still require literal unit evidence.
+    An integer count or bare dimensionless ratio may omit a unit token when no
+    conflicting unit follows the cited number; dimensional quantities still
+    require literal unit evidence.
     """
     if expected == "count" and isinstance(token, str) and (token == "" or _count_token(token)):
+        return True
+    if expected == "ratio" and token == "":
         return True
     normalized = _normalize_unit(token)
     if not normalized:
@@ -263,6 +266,8 @@ _COUNT_HYPHENS = ("-", "\u2010", "\u2011", "\u2013")
 def _bare_count_end(suffix):
     if not suffix:
         return True
+    if re.match(r"\s+in\s+(?:series|parallel)\b", suffix, re.I):
+        return True
     noun = re.match(r"(?:\s+|[\s]*[-\u2010\u2011\u2013][\s]*)(mppt trackers?|dc inputs?|\w+)\b", suffix, re.I)
     if noun and _COUNT_WORD.fullmatch(noun[1]):
         return True
@@ -288,10 +293,16 @@ def _unit_token_follows_number(text, value_token, unit_token, *, strict_lexer: b
     shared trailing length units like '2382 × 1134 × 30 mm' also pass.
     """
     if not unit_token:
-        if expected_unit != "count" or not value_token.isascii() or not value_token.isdigit():
+        if expected_unit == "count":
+            if not value_token.isascii() or not value_token.isdigit():
+                return False
+        elif expected_unit == "ratio":
+            if not DECIMAL_LITERAL.fullmatch(value_token):
+                return False
+        else:
             return False
-        # A blank token is evidence only for a genuinely bare whole count,
-        # never a way to strip a unit from "3 kW" or an identifier from "3F2".
+        # A blank token is evidence only for a genuinely bare count or decimal ratio,
+        # never a way to strip a unit from "3 kW" or "70%" or an identifier from "3F2".
         return any(_bare_count_end(text[end:])
                    for end in _number_token_positions(text, value_token))
     norm_tok = _normalize_unit(unit_token)
@@ -510,7 +521,7 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
         if len(excerpt) > MAX_EXCERPT_CHARS:
             _issue(result, field, "The declared excerpt exceeds " + str(MAX_EXCERPT_CHARS) + " characters")
             continue
-        if not unit_token.strip() and not (unit == "count" and unit_token == ""):
+        if not unit_token.strip() and not (unit in ("count", "ratio") and unit_token == ""):
             _issue(result, field, "The excerpt must carry an explicit unit token for this field")
             continue
         excerpt_norm = _norm_ws(excerpt)

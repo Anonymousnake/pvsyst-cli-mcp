@@ -27,7 +27,7 @@ _LABELS = {
     "VMppMin": r"minimum\s+mppt\s+voltage",
     "VMPPMax": r"maximum\s+mppt\s+voltage",
     "per": rf"{_MAX}\s+(?:dc\s+)?(?:input\s+)?current\s*(?:per|/)\s*mppt|每路\s*mppt\s*最大输入电流",
-    "IDCMax": rf"{_MAX}\s+(?:total\s+(?:dc\s+)?input|dc(?:\s+input)?)\s+current|最大(?:直流)?总输入电流|最大(?:直流)?输入总电流",
+    "IDCMax": rf"{_MAX}\s+(?:total\s+(?:dc\s+)?input|dc(?:\s+input)?)\s+current|{_MAX}\s+input\s+current(?=\s*\(\s*idcmax\s*\))|最大(?:直流)?总输入电流|最大(?:直流)?输入总电流",
     "phases": r"(?:number|no\.?)\s+of\s+phases|(?:ac\s+|grid\s+|output\s+)?phases?(?=\s*(?:[:=：|]|\d))|相数",
 }
 _ROWS = re.compile("|".join(f"(?P<{k}>{v}|{k})" for k, v in _LABELS.items()), re.I)
@@ -251,6 +251,9 @@ def extract_ond(text: str, model: str | None = None):
                     global_phase_hits.append(row_hits[0])
             if key == "phases":
                 continue
+        if key == "IDCMax":
+            # Allow a trailing parenthetical per-MPPT note when a total current value precedes it, e.g. "66 A (33 A per MPPT)".
+            tail = re.sub(r"\s*\([^)]*(?:per|/|每|mppt)[^)]*\)\s*$", "", tail, flags=re.I)
         if key in ("IDCMax", "NbInputs") and re.search(r"per|/|每|mppt", tail, re.I):
             continue
         cells = _cells(key, tail, row)
@@ -292,6 +295,31 @@ def extract_ond(text: str, model: str | None = None):
         value, unit, row, raw, token = fields.pop("apparent")
         meta["max_apparent_power"] = dict(value=value, unit=unit, excerpt=row,
                                           source_value_text=raw, source_unit_text=token)
+    # Extract single-model mechanical dimensions (W x H x D mm/m) and weight (kg) when unambiguous.
+    if len(names) <= 1:
+        num_p = r"(\d+(?:[.,]\d+)?)"
+        len_p = r"[ \t]*(mm|m)?"
+        cross_p = r"[ \t]*[×x*][ \t]*"
+        dim_re = rf"(?<![\w.,+\-−]){num_p}{len_p}{cross_p}{num_p}{len_p}{cross_p}{num_p}[ \t]*(mm|m)\b"
+        for m_dim in re.finditer(dim_re, text, re.I):
+            a, ua, b, ub, c, uc = m_dim.groups()
+            if bool(ua) != bool(ub):
+                continue
+            vals_m = []
+            for raw_v, u_tok in ((a, ua or uc), (b, ub or uc), (c, uc)):
+                val_f = float(raw_v.replace(",", "."))
+                metres = val_f * (0.001 if u_tok.lower() == "mm" else 1.0)
+                vals_m.append((metres, (val_f, u_tok.lower(), m_dim.group(0), raw_v, u_tok)))
+            if not all(0.05 <= m_val <= 6.0 for m_val, _ in vals_m):
+                continue
+            for k_dim, (_, hit_d) in zip(("Width", "Height", "Depth"), vals_m):
+                fields.setdefault(k_dim, hit_d)
+            break
+        m_wt = re.search(r"(?:weight|重量)[^\d\n]{0,25}(\d+(?:[.,]\d+)?)\s*(kg)\b", text, re.I)
+        if m_wt:
+            wt_val = float(m_wt.group(1).replace(",", "."))
+            if 1.0 <= wt_val <= 20000.0:
+                fields.setdefault("Weight", (wt_val, "kg", m_wt.group(0).strip(), m_wt.group(1), m_wt.group(2)))
     meta["ambiguous_fields"] = sorted(ambiguous)
     return fields, meta
 

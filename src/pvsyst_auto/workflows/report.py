@@ -564,10 +564,14 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
             "label": sc["label"],
             "csv_name": sc["csv_name"],
             "annual_e_grid_kwh": e_grid_val,
+            "net_grid_energy_kwh": sc["stats"].get("annual_net_grid_kwh", e_grid_val),
             "annual_glob_inc_kwh_m2": sc["stats"].get("annual_glob_inc_kwh_m2"),
             "pr_percent": round(float(pr_ratio) * 100.0, 2) if pr_ratio is not None else None,
             "specific_yield_kwh_kwp": spec_yield,
         }
+        night_aux_val = sc["stats"].get("night_auxiliary_import_kwh")
+        if night_aux_val is not None and float(night_aux_val) > 0.01:
+            s_row["night_auxiliary_import_kwh"] = round(float(night_aux_val), 2)
         if len(parsed_scenarios) > 1:
             delta_kwh = round(e_grid_val - base_e_grid, 2)
             s_row["delta_e_grid_kwh"] = delta_kwh

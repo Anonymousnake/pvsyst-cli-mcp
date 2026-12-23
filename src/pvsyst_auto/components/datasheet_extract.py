@@ -119,10 +119,10 @@ def _detect_model(text: str) -> str | None:
     return None
 
 
-def _intact_bare_count(src_text: str, excerpt: str, val_txt: str) -> bool:
+def _intact_bare_count(src_text: str, excerpt: str, val_txt: str, *, expected_unit: str = "count") -> bool:
     ex_norm = _norm_ws(excerpt)
     text_norm = _norm_ws(src_text)
-    if not ex_norm or not _unit_token_follows_number(ex_norm, val_txt, "", strict_lexer=True, expected_unit="count"):
+    if not ex_norm or not _unit_token_follows_number(ex_norm, val_txt, "", strict_lexer=True, expected_unit=expected_unit):
         return False
     for match in re.finditer(re.escape(ex_norm), text_norm):
         start, stop = match.span()
@@ -287,7 +287,11 @@ def extract_datasheet_draft(
             and ex in src_text_bounded
             and _intact_bare_count(src_text_bounded, ex, val_txt)
         )
-        if not bare_count:
+        bare_ratio = (
+            u == "ratio" and u_txt == "" and ex in src_text_bounded
+            and _intact_bare_count(src_text_bounded, ex, val_txt, expected_unit="ratio")
+        )
+        if not (bare_count or bare_ratio):
             if ex not in src_text_bounded or (ctype == "OND" and not _ond_bindable(extracted[k])):
                 extra_meta.setdefault("metadata_only_fields", {})[k] = {
                     "value": v, "unit": u, "excerpt": ex, "source_value_text": val_txt,

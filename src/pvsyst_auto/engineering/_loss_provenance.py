@@ -41,11 +41,25 @@ def build_loss_provenance(spec: dict[str, Any], purpose: str = "new_design", flo
     Values describe the requested loss assumptions, not verified native readback.
     """
     containers = [s for s in (spec.get("losses"), spec.get("loss_model"), spec) if isinstance(s, dict)]
+    subarrays = [s for s in (spec.get("subarrays") or ()) if isinstance(s, dict)]
+    subarray_loss_names = {"dc_cabling", "mismatch", "module_quality", "lid"}
     sources = {s.removeprefix("losses.").removeprefix("loss_model.") for s in source_fields or ()}
     items: dict[str, dict[str, Any]] = {}
     for name, (unit, default, status, aliases) in _DEFAULTS.items():
         keys = (name, *aliases)
         pair = next(((k, obj[k]) for obj in containers for k in keys if obj.get(k) is not None), None)
+        if pair is None and name in subarray_loss_names and subarrays:
+            sub_pairs = [
+                next(((k, sub[k]) for k in keys if sub.get(k) is not None), None)
+                for sub in subarrays
+            ]
+            declared_subs = [p for p in sub_pairs if p is not None]
+            if declared_subs and len(declared_subs) == len(subarrays):
+                first_k, first_v = declared_subs[0]
+                if all(v == first_v for _, v in declared_subs):
+                    pair = (first_k, first_v)
+                else:
+                    pair = (first_k, [v for _, v in declared_subs])
         if pair is None:
             value = 20.0 if name == "thermal_u_factor" and flow in ("roof", "rooftop", "house") else default
         else:

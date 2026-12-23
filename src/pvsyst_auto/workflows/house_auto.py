@@ -509,14 +509,8 @@ def _is_readable_pan(components, pan_name: str) -> bool:
             return inspected["format"] == "text" and not inspected["structural_errors"] and not inspected["known_value_errors"]
     return False
 def _validate_pan_ond_envelope(
-    store: VariantStore,
-    components,
-    *,
-    pan_name: str,
-    ond_name: str,
-    n_mod_serie: int | None,
-    target_dc_kw: float | None = None,
-    electrical_basis=None, common_dc_bus=False, max_dc_ac_ratio=None, check_series=True,
+    store: VariantStore, components, *, pan_name: str, ond_name: str, n_mod_serie: int | None,
+    target_dc_kw: float | None = None, electrical_basis=None, common_dc_bus=False, max_dc_ac_ratio=None, check_series=True,
 ) -> tuple[dict[str, Any] | None, int | None, int | None]:
     """Validate voltage/MPPT envelope via suggest_sizing and return (inv_limits, series_modules, eff_max_parallel)."""
     inv_limits = read_ond_electrical_limits(components, ond_name, common_dc_bus=common_dc_bus)
@@ -526,33 +520,18 @@ def _validate_pan_ond_envelope(
         env = inspect_pan_ond_envelope(store, pan_name=pan_name, ond_name=ond_name, electrical_basis=electrical_basis,
                                        **({"max_dc_ac_ratio": max_dc_ac_ratio} if max_dc_ac_ratio is not None else {}))
         if env.get("status") != "ready":
-            if not check_series:
-                return inv_limits, int(n_mod_serie), inv_limits["max_parallel_per_mppt"]
-            msgs = [str(i.get("message") or "") for i in (env.get("issues") or ())]
-            raise ValueError("Roof auto_layout electrical validation failed: " + ("; ".join(msgs) or "blocked"))
+            if not check_series: return inv_limits, int(n_mod_serie), inv_limits["max_parallel_per_mppt"]
+            raise ValueError("Roof auto_layout electrical validation failed: " + ("; ".join(str(i.get("message") or "") for i in (env.get("issues") or ())) or "blocked"))
         min_s, max_s = env["feasible_series_range"]
         if check_series and not (int(min_s) <= int(n_mod_serie) <= int(max_s)):
-            raise ValueError(
-                f"auto_layout.modules_per_string ({int(n_mod_serie)}) violates {pan_name}/{ond_name} voltage envelope [{int(min_s)}, {int(max_s)}]"
-            )
-        eff_parallel = (
-            int(env["max_parallel_per_mppt"])
-            if inv_limits.get("external_combiner_capable")
-            else min(inv_limits["max_parallel_per_mppt"], int(env["max_parallel_per_mppt"]))
-        )
+            raise ValueError(f"auto_layout.modules_per_string ({int(n_mod_serie)}) violates {pan_name}/{ond_name} voltage envelope [{int(min_s)}, {int(max_s)}]")
+        eff_parallel = int(env["max_parallel_per_mppt"]) if inv_limits.get("external_combiner_capable") else min(inv_limits["max_parallel_per_mppt"], int(env["max_parallel_per_mppt"]))
         return inv_limits, int(n_mod_serie), eff_parallel
     eff_target = target_dc_kw if target_dc_kw is not None else round(max(1.0, inv_limits["pnom_ac_kw"] * 1.05), 2)
     sizing = suggest_sizing(
-        store,
-        pan_name=pan_name,
-        ond_name=ond_name,
-        target_dc_kw=eff_target,
-        electrical_basis=electrical_basis,
-        min_dc_ac_ratio=0.5,
-        max_dc_ac_ratio=1.6 if max_dc_ac_ratio is None else max_dc_ac_ratio,
-        capacity_tolerance_pct=20.0,
-        allow_asymmetric_mppt=False,
-    )
+        store, pan_name=pan_name, ond_name=ond_name, target_dc_kw=eff_target, electrical_basis=electrical_basis,
+        min_dc_ac_ratio=0.5, max_dc_ac_ratio=1.6 if max_dc_ac_ratio is None else max_dc_ac_ratio,
+        capacity_tolerance_pct=20.0, allow_asymmetric_mppt=False)
     if sizing.get("status") != "ready":
         msgs = [str(i.get("message") or "") for i in (sizing.get("issues") or ())]
         raise ValueError("Roof auto_layout electrical validation failed: " + ("; ".join(msgs) or "blocked"))
@@ -787,58 +766,59 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
             }
             max_parallel = eff_max_parallel if eff_max_parallel is not None else inv_limits["max_parallel_per_mppt"]
             subarrays_built: list[dict[str, Any]] | None = None
+            raw_alloc_exc: ValueError | None = None
+            max_ratio = elec_opts["max_dc_ac_ratio"] or 2.2
             try:
                 subarrays_built = allocate_roof_subarrays(
                     planned["subarrays"], pan_name=pan_n, ond_name=ond_n, mod_wp=mod_geom["nom_power"],
-                    ond_ac_kw=inv_limits["pnom_ac_kw"], nb_mppt=inv_limits["nb_mppt"], max_parallel=max_parallel,
-                    max_dc_ac_ratio=elec_opts["max_dc_ac_ratio"] or 2.2,
-                )
+                    ond_ac_kw=inv_limits["pnom_ac_kw"], nb_mppt=inv_limits["nb_mppt"], max_parallel=max_parallel, max_dc_ac_ratio=max_ratio)
             except ValueError as alloc_exc:
-                # Only allow strictly bounded (<=15%) disclosed MPPT-alignment trimming on free-sized roofs without target_dc_kw
+                raw_alloc_exc = alloc_exc
+            prefer_trim = False
+            if subarrays_built and exact_by_orient is None and len(planned["subarrays"]) == 1 and len(subarrays_built) == 1:
+                s_raw = subarrays_built[0]
+                raw_dc = int(s_raw["n_string_ch"]) * int(s_raw["n_mod_serie"]) * mod_geom["nom_power"] / 1000.0
+                raw_ac = int(s_raw["n_inverter"]) * inv_limits["pnom_ac_kw"]
+                prefer_trim = raw_ac > 0 and (raw_dc / raw_ac) < 0.65 and int(s_raw["n_inverter"]) > 1
+            if subarrays_built is None or prefer_trim:
                 if exact_by_orient is not None or auto_cfg.get("target_dc_kw") is not None:
-                    raise
-                p_subs = planned["subarrays"]
-                counts = [int(s["n_string_ch"]) for s in p_subs]
-                for ks in _bounded_trim_candidates(counts):
-                    cand_subs = [{**s, "n_string_ch": k} for s, k in zip(p_subs, ks)]
-                    try:
-                        subarrays_built = allocate_roof_subarrays(
-                            cand_subs, pan_name=pan_n, ond_name=ond_n, mod_wp=mod_geom["nom_power"],
-                            ond_ac_kw=inv_limits["pnom_ac_kw"], nb_mppt=inv_limits["nb_mppt"], max_parallel=max_parallel,
-                            max_dc_ac_ratio=elec_opts["max_dc_ac_ratio"] or 2.2,
-                        )
-                    except ValueError:
-                        continue
-                    trimmed_exact = {s["orientation_id"]: k*int(s["n_mod_serie"]) for s, k in zip(p_subs, ks)}
-                    try:
-                        planned = _plan_auto_layout_dispatch(
-                            workspace=store.workspace, auto_layout=auto_cfg, module_geometry=mod_geom,
-                            modules_per_string=n_mod_serie, existing_house=orig_house,
-                            existing_obstacles=orig_obstacles, shading_mode=orig_shading,
-                            exact_modules_by_orient=trimmed_exact,
-                        )
-                    except ValueError:
-                        # Electrically valid counts may not compose whole-string tables.
-                        if len(set(counts)) == 1:
-                            raise
-                        subarrays_built = None
-                        continue
-                    req["house"] = planned["house"]
-                    req["layout"] = planned["layout"]
-                    if planned["obstacles"] is not None:
-                        req["obstacles"] = planned["obstacles"]
-                    if planned["string_layout"] is not None:
-                        req["string_layout"] = planned["string_layout"]
-                    else:
-                        req.pop("string_layout", None)
-                    dropped = sum(counts)-sum(ks)
-                    planned["summary"]["strings_trimmed_for_mppt_alignment"] = dropped
-                    planned["summary"].setdefault("warnings", []).append(
-                        f"Bounded MPPT-alignment trim removed {dropped} string(s) ({dropped / sum(counts) * 100:.1f}% of free-sized roof strings) to match {ond_n} MPPT channels."
-                    )
-                    break
-                if subarrays_built is None:
-                    raise alloc_exc
+                    if raw_alloc_exc is not None: raise raw_alloc_exc
+                else:
+                    p_subs = planned["subarrays"]
+                    counts = [int(s["n_string_ch"]) for s in p_subs]
+                    best_raw_inv = int(subarrays_built[0]["n_inverter"]) if subarrays_built else None
+                    trimmed_ok = None
+                    for ks in _bounded_trim_candidates(counts):
+                        cand_subs = [{**s, "n_string_ch": k} for s, k in zip(p_subs, ks)]
+                        try:
+                            cand_built = allocate_roof_subarrays(
+                                cand_subs, pan_name=pan_n, ond_name=ond_n, mod_wp=mod_geom["nom_power"],
+                                ond_ac_kw=inv_limits["pnom_ac_kw"], nb_mppt=inv_limits["nb_mppt"], max_parallel=max_parallel, max_dc_ac_ratio=max_ratio)
+                        except ValueError:
+                            continue
+                        if prefer_trim and best_raw_inv is not None and int(cand_built[0]["n_inverter"]) >= best_raw_inv:
+                            continue
+                        trimmed_exact = {s["orientation_id"]: k * int(s["n_mod_serie"]) for s, k in zip(p_subs, ks)}
+                        try:
+                            replanned = _plan_auto_layout_dispatch(
+                                workspace=store.workspace, auto_layout=auto_cfg, module_geometry=mod_geom,
+                                modules_per_string=n_mod_serie, existing_house=orig_house,
+                                existing_obstacles=orig_obstacles, shading_mode=orig_shading, exact_modules_by_orient=trimmed_exact)
+                        except ValueError:
+                            if len(set(counts)) == 1 and not prefer_trim: raise
+                            continue
+                        planned, trimmed_ok = replanned, cand_built
+                        req["house"], req["layout"] = planned["house"], planned["layout"]
+                        if planned["obstacles"] is not None: req["obstacles"] = planned["obstacles"]
+                        if planned["string_layout"] is not None: req["string_layout"] = planned["string_layout"]
+                        else: req.pop("string_layout", None)
+                        dropped = sum(counts) - sum(ks)
+                        planned["summary"]["strings_trimmed_for_mppt_alignment"] = dropped
+                        planned["summary"].setdefault("warnings", []).append(
+                            f"Bounded MPPT-alignment trim removed {dropped} string(s) ({dropped / sum(counts) * 100:.1f}% of roof strings) to match {ond_n} MPPT channels.")
+                        break
+                    if trimmed_ok is not None: subarrays_built = trimmed_ok
+                    elif subarrays_built is None and raw_alloc_exc is not None: raise raw_alloc_exc
             req["subarrays"] = subarrays_built
             _note_external_combiner(planned["summary"], inv_limits, subarrays_built, ond_n)
         else:

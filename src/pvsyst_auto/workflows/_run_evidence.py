@@ -12,6 +12,10 @@ from pvsyst_auto.project.paths import is_reparse_point, project_name, safe_filen
 from pvsyst_auto.results import fingerprint, verify_native_csv_context
 
 
+class _PreliminaryTierError(ValueError):
+    """Cryptographically verified run whose inputs use synthesized/reanalysis (non-measured) trust tiers."""
+
+
 def _measurements(components, asset):
     record = _source(components, asset["name"])
     return (record.get("sha256") == asset["sha256"] and record.get("source_type") in ("measured", "measured_8760")
@@ -23,7 +27,7 @@ def _resolve_inputs(store, manifest, csv_path, project, variant, diagnostics):
 
     run = load_engineering_run(store, manifest, project=project, variant=variant, csv_name=csv_path.name)
     if run["status"] != "completed":
-        raise ValueError("Native run still requires engineering review")
+        raise _PreliminaryTierError("Native run still requires engineering review")
     if Path(run["artifacts"]["csv"]).resolve() != csv_path.resolve() or run.get("database_references"):
         raise ValueError("The run has unresolved assets or a different CSV")
     project, variant = run["working_project"], run["working_variant"]
@@ -34,7 +38,7 @@ def _resolve_inputs(store, manifest, csv_path, project, variant, diagnostics):
     with met.open("rb") as stream:
         header = stream.read(65536).lower().replace(b" ", b"")
     if b"typem=synthetic" in header or not _measurements(store.components, assets["meteo"]):
-        raise ValueError("Missing measured weather source or digest mismatch")
+        raise _PreliminaryTierError("Missing measured weather source or digest mismatch")
     has_load = "E_User" in diagnostics.get("analyzed_columns", []) or "load_source" in assets
     if has_load and ("load_source" not in assets or not _measurements(store.components, assets["load_source"])):
         raise ValueError("Missing measured load source or digest mismatch")
@@ -56,10 +60,13 @@ def _resolve_inputs(store, manifest, csv_path, project, variant, diagnostics):
             raise ValueError("A built-in component has no workspace source record")
         source = _source(store.components, name)
         data = store.components._path(kind, name).read_bytes()
+        bound, clean = _sidecar_verifies_bytes(source, data)
         refs = source.get("provenance")
-        if (not _sidecar_verifies_bytes(source, data)[1] or source.get("sha256") != asset["sha256"]
+        if (not clean or source.get("sha256") != asset["sha256"]
                 or not isinstance(refs, list) or not refs
                 or not all(r.get("reference_match") is True and r.get("sourceID") and r.get("locator") for r in refs)):
+            if bound and source.get("sha256") == asset["sha256"]:
+                raise _PreliminaryTierError(f"Synthesized or preliminary component record for {name}")
             raise ValueError(f"Unverified references or electrical defaults for {name}")
         observed.append({"role": kind, "name": name, "trust_tier": "datasheet_verified"})
     if not required or {(item["role"], item["name"].casefold()) for item in observed} != required:
@@ -324,6 +331,9 @@ def _preliminary(store, rec, name, csv, csv_sha, project, variant):
         rows = [row for row in (*inv.get("assets", []), *inv.get("database_dependencies", []))
                 if _obj(row).get("kind") == kind]
         if not rows:
+            rows = [val for k, val in assets.items()
+                    if isinstance(k, str) and k.startswith(f"{kind}:") and isinstance(val, dict)]
+        if not rows:
             selected = _obj(_obj(rec.get("selected")).get(kind))
             base = {**selected, **_obj(equipment.get(kind)), **_obj(assets.get(kind))}
             refs = _obj(plan.get("component_references")).get(kind)
@@ -365,6 +375,8 @@ def evaluate_run_gate(diagnostics, *, store, csv_path, project, variant, provena
                         if record.get("operation") in {"engineering_revision", "engineering_house"}:
                             try:
                                 evidence = _resolve_inputs(store, manifest, csv, rp, rv, diagnostics)
+                            except _PreliminaryTierError:
+                                pass
                             except (ValueError, OSError, KeyError, TypeError, AttributeError):
                                 if record["operation"] != "engineering_house":
                                     raise

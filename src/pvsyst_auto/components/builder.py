@@ -459,6 +459,19 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
                     "field": "defaulted_fields",
                     "message": f"Mechanical dimensions/weight were not declared and auto-filled with defaults: {', '.join(mech_defaults)}.",
                 })
+            if component_type == "OND" and "VOutConv" in defaulted_fields:
+                result["warnings"].append({
+                    "field": "VOutConv",
+                    "message": (
+                        f"Critical AC grid voltage VOutConv was NOT declared and was only defaulted to "
+                        f"{defaulted_fields['VOutConv']['value']} V for preview. Declare cited VOutConv from the "
+                        "official datasheet (e.g., 400 V LV vs 800 V MV) before engineering design."
+                    ),
+                })
+            missing_critical = (
+                [f for f in ("VOutConv", "IDCMax") if f in defaulted_fields]
+                if component_type == "OND" else []
+            )
             web_queries = (
                 build_datasheet_web_queries(component_type, manufacturer, model, list(defaulted_fields.keys()))
                 if defaulted_fields else []
@@ -468,6 +481,7 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
                 synthesized=True, synthesized_metadata=synth_meta,
                 **({"advanced_physics": advanced_physics} if advanced_physics else {}),
                 defaulted_fields=defaulted_fields,
+                **({"missing_critical_fields": missing_critical} if missing_critical else {}),
                 **({"recommended_web_queries": web_queries} if web_queries else {}),
                 artifacts={"component": str(target), "source_record": str(manifest)},
                 template=None, requested_fields=requested, identity={"manufacturer": manufacturer, "model": model},

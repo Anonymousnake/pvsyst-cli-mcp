@@ -56,13 +56,13 @@ def _details(text: str) -> tuple[dict[str, _FieldHit], dict[str, Any]]:
             r"(?:bifaciality(?:\s+factor)?|双面率)[^\d\n]{0,30}(\d{2}(?:[.,]\d+)?)\s*(%)",
         )),
         ("muPmpReq", "pct_per_degC", "%/C", -0.65, -0.15, (
-            r"(?:temperature\s+coefficient\s+of\s+p(?:max|mp)|功率温度系数|mupmpreq)[^\d\-−\n]{0,35}([-−]?\d(?:[.,]\d+)?)\s*(%/°?C|%)",
+            r"(?:temp(?:erature)?\.?\s+coeff(?:icient)?\.?(?:\s+of)?\s+p(?:max|mp)(?:\s*\([^)\n]{1,20}\))?|功率温度系数|mupmpreq)[^\d\-−\n]{0,35}([-−]?\d(?:[.,]\d+)?)\s*(%/°?C|%)",
         )),
         ("muVocSpec", "pct_per_degC", "%/C", -0.55, -0.15, (
-            r"(?:temperature\s+coefficient\s+of\s+voc|开路电压温度系数|muvocspec)[^\d\-−\n]{0,35}([-−]?\d(?:[.,]\d+)?)\s*(%/°?C|%)",
+            r"(?:temp(?:erature)?\.?\s+coeff(?:icient)?\.?(?:\s+of)?\s+voc(?:\s*\([^)\n]{1,20}\))?|开路电压温度系数|muvocspec)[^\d\-−\n]{0,35}([-−]?\d(?:[.,]\d+)?)\s*(%/°?C|%)",
         )),
         ("MuISC", "pct_per_degC", "%/C", 0.01, 0.15, (
-            r"(?:temperature\s+coefficient\s+of\s+isc|短路电流温度系数|muisc)[^\d+\n]{0,35}(\+?\d(?:[.,]\d+)?)\s*(%/°?C|%)",
+            r"(?:temp(?:erature)?\.?\s+coeff(?:icient)?\.?(?:\s+of)?\s+isc(?:\s*\([^)\n]{1,20}\))?|短路电流温度系数|muisc)[^\d+\n]{0,35}(\+?\d(?:[.,]\d+)?)\s*(%/°?C|%)",
         )),
         ("Weight", "kg", "kg", 5.0, 80.0, (
             r"(?:weight|重量)[^\d\n]{0,25}(\d{1,2}(?:[.,]\d+)?)\s*(kg)\b",
@@ -72,6 +72,14 @@ def _details(text: str) -> tuple[dict[str, _FieldHit], dict[str, Any]]:
         hit = _search_field(text, pats, unit=unit, default_unit_txt=def_u, min_v=lo, max_v=hi)
         if hit is not None:
             fields[key] = hit
+    if "BifacialityFactor" not in fields:
+        hit_ratio = _search_field(
+            text,
+            (r"(?:bifaciality(?:\s+factor)?|双面率)[^\d\n]{0,30}(0[.,]\d{2,4})(?!\s*%)\b",),
+            unit="ratio", default_unit_txt="", min_v=0.40, max_v=0.98,
+        )
+        if hit_ratio is not None:
+            fields["BifacialityFactor"] = hit_ratio
 
     for key, label in (("Height", "height|length"), ("Width", "width"), ("Depth", "depth|thickness")):
         dim = re.search(rf"\b(?:{label})\b[\s:|=]*(\d+(?:[.,]\d+)?)\s*(mm|m)\b", text, re.I)
@@ -101,6 +109,20 @@ def _details(text: str) -> tuple[dict[str, _FieldHit], dict[str, Any]]:
             fields.setdefault(key, hit)
         break
 
+    # Explicit cell series / parallel / bypass diode counts
+    m_ser = re.search(r"\b(\d{2,3})\s+in\s+series\b", text, re.I)
+    if m_ser:
+        val_s = int(m_ser.group(1))
+        if 18 <= val_s <= 300:
+            fields.setdefault("NCelS", (float(val_s), "count", m_ser.group(0), m_ser.group(1), ""))
+    m_par = re.search(r"\b([1-6])\s+in\s+parallel\b", text, re.I)
+    if m_par:
+        val_p = int(m_par.group(1))
+        fields.setdefault("NCelP", (float(val_p), "count", m_par.group(0), m_par.group(1), ""))
+    m_diode = re.search(r"\b([1-9])\s+(bypass\s+diodes?)\b", text, re.I)
+    if m_diode:
+        fields.setdefault("NDiode", (float(int(m_diode.group(1))), "count", m_diode.group(0), m_diode.group(1), m_diode.group(2)))
+
     # Half-cut cell count e.g. 144 half-cut cells -> record metadata (not derived verbatim declaration that fails strict citation)
     m_cell = re.search(r"\b(144|132|120|108|156)\s*(?:half[- ]?cut|cells|\(\s*2\s*[×x]\s*\d+\s*\))", text, re.I)
     m_cell = m_cell or re.search(r"(?:number of cells|cell count|no\.? of cells|cell arrangement)\D{0,10}(144|132|120|108|156)\b", text, re.I)
@@ -112,7 +134,7 @@ def _details(text: str) -> tuple[dict[str, _FieldHit], dict[str, Any]]:
         m_full = re.search(r"\b(72|66|60|54)[ -]*(cells?)\b", text, re.I)
         if m_full:
             meta["cell_count"] = int(m_full[1])
-            fields["NCelS"] = (float(int(m_full.group(1))), "count", m_full.group(0), m_full.group(1), m_full.group(2))
+            fields.setdefault("NCelS", (float(int(m_full.group(1))), "count", m_full.group(0), m_full.group(1), m_full.group(2)))
 
     for tech, pat in _TECH_PATTERNS:
         if pat.search(text):

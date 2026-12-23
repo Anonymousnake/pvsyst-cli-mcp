@@ -127,8 +127,14 @@ def normalize_fixed(spec: dict) -> dict:
             if len(set(ports)) != 1:
                 raise ValueError('Unequal port loading needs separate uniform subarrays with a shared inverter group')
             row['n_inv_mppt'] = len(ports)
-        if 'independent_mppt' in row and (not fixed or type(row['independent_mppt']) is not bool):
-            raise ValueError('independent_mppt must be a boolean on a fixed array')
+        if 'independent_mppt' in row:
+            if type(row['independent_mppt']) is not bool:
+                raise ValueError('independent_mppt must be a boolean')
+            if not fixed:
+                raise ValueError(
+                    "independent_mppt is only accepted on scope='fixed_unshaded_grid'; "
+                    "omit it on ground_sheds/ground_dome (MPPT mode is derived from n_inv_mppt)"
+                )
         if fixed or purpose == 'as_built':
             if fixed and not planes and row.get('orientation_id', 1) != 1:
                 raise ValueError('A fixed project uses orientation_id=1')
