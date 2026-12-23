@@ -388,6 +388,18 @@ def pvsyst_build_sourced_component(
         for d in draft.get("declarations") or []:
             if d["field"] not in existing_fields:
                 decl_dump.append(d)
+        declared = {entry["field"] for entry in decl_dump}
+        missing = [key for key in draft.get("missing_required_fields") or [] if key not in declared]
+        if draft["status"] == "incomplete" and missing:
+            return {
+                "status": "blocked", "component_created": False, "dry_run": dry_run,
+                "issues": [f"Datasheet extraction is missing required {component_type} field(s): "
+                           f"{', '.join(missing)}. Supply complete datasheet_text or pass explicit declarations."],
+                "next_step": "Provide the missing required fields via declarations or complete datasheet_text "
+                             "before building the component.",
+                "datasheet_extraction": extract_meta, "extracted_fields": draft.get("extracted_fields", {}),
+                "missing_required_fields": missing,
+            }
         if cell_technology == "auto" and (draft.get("metadata") or {}).get("cell_technology"):
             cell_technology = draft["metadata"]["cell_technology"]
         if chemistry is None and (draft.get("metadata") or {}).get("chemistry") in ("LFP", "NMC"):

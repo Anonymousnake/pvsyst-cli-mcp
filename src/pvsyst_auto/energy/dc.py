@@ -669,7 +669,7 @@ def _iam_curve_points(parsed, *, require_profile_instance: bool = False):
     return [{"angle_deg": float(a), "factor": float(f)} for a, f in pts]
 
 
-def _read_iam(lines, bounds):
+def _read_iam(lines, bounds, *, inspect_siblings=False):
     if not isinstance(bounds, tuple) or len(bounds) != 2:
         raise ValueError("Require one owning subarray bounds")
     parsed = objects("".join(lines[bounds[0]:bounds[1] + 1]))
@@ -684,17 +684,36 @@ def _read_iam(lines, bounds):
         raise ValueError(f"IAM model editing requires subarray Version={TEXT_LABEL}")
     index, raw = one(fields, "Flags2")
     index += bounds[0]
-    if not _HEX_FLAG.fullmatch(raw) or int(raw[1:], 16) not in (0x20, 0x00):
-        raise ValueError("Require the verified subarray Flags2 $20 or $00")
+    if not _HEX_FLAG.fullmatch(raw) or int(raw[1:], 16) not in (0x00, 0x01, 0x20, 0x21):
+        raise ValueError("Require the verified subarray Flags2 $20 or $00 (with optional mixed-orientation bit $01)")
+    if int(raw[1:], 16) & 1 and ("NoOrientation2" not in fields
+                                  or not re.fullmatch(r"[1-9][0-9]*", one(fields, "NoOrientation2")[1])):
+        raise ValueError("Require the verified subarray Flags2 mixed-orientation bit to have a positive NoOrientation2")
     found = [b for b in parsed if b.path == IAM_PATH and b.object_type == IAM_TYPE]
     if len(found) > 1:
         raise ValueError("Require one owning pvIAM block")
-    total = sum(m is not None and m[2].startswith("PVObject_") and m[4] == IAM_TYPE for line in lines for m in [ASSIGNMENT.fullmatch(line.rstrip("\r\n"))])
+    # On inspection only, a different subarray may legitimately own its own IAM.
+    # Still reject stray IAM records outside the subarrays and retain the strict edit gate.
+    scope = lines
+    if inspect_siblings and sum(ln.strip() == "PVObject_=pvSubArray" for ln in lines) > 1:
+        scope, sibling = [], False
+        for i, ln in enumerate(lines):
+            if ln.strip() == "PVObject_=pvSubArray":
+                if sibling:
+                    raise ValueError("Nested pvSubArray in IAM scope")
+                sibling = i != bounds[0]
+            if not sibling:
+                scope.append(ln)
+            if ln.strip() == "End of PVObject pvSubArray":
+                sibling = False
+        if sibling:
+            raise ValueError("Unclosed pvSubArray in IAM scope")
+    total = sum(m is not None and m[2].startswith("PVObject_") and m[4] == IAM_TYPE for line in scope for m in [ASSIGNMENT.fullmatch(line.rstrip("\r\n"))])
     if total != (1 if found else 0):
         raise ValueError("Require pvIAM only in the owning subarray")
     block = found[0] if found else None
     for key in ("IAMMode", "B0_IAM"):
-        if _count_field(lines, key) != (len(block.fields.get(key, [])) if block is not None else 0):
+        if _count_field(scope, key) != (len(block.fields.get(key, [])) if block is not None else 0):
             raise ValueError(f"Require {key} only in the owning pvIAM")
     component = bool(int(raw[1:], 16) & COMPONENT_BIT)
     if block is None:
@@ -740,7 +759,7 @@ def _read_iam(lines, bounds):
 
 
 def iam_model_state(lines, bounds):
-    return _try_state(lambda: _read_iam(lines, bounds)[4], key="effective")
+    return _try_state(lambda: _read_iam(lines, bounds, inspect_siblings=True)[4], key="effective")
 
 
 def replace_iam_model(lines, bounds, updates):
@@ -767,7 +786,7 @@ def replace_iam_model(lines, bounds, updates):
         anchor = found[0]
     first = lines[bounds[0]]
     indent, newline = first[:len(first) - len(first.lstrip())] + "  ", ("\r\n" if first.endswith("\r\n") else "\n")
-    target = COMPONENT_BIT if mode == "component" else 0x00
+    target = (int(raw[1:], 16) & 0x01) | (COMPONENT_BIT if mode == "component" else 0)
     minimal = [f"{indent}{IAM_PATH}={IAM_TYPE}{newline}", f"{indent}  Flags=$00{newline}", f"{indent}  IAMMode=Ashrae{newline}", f"{indent}  B0_IAM={b0:.3f}{newline}", f"{indent}End of PVObject {IAM_TYPE}{newline}"] if mode == "ashrae" else []
     span, body = (None if block is None else (bounds[0] + block.line - 1, bounds[0] + block.end_line - 1)), []
     for i in range(bounds[0] + 1, bounds[1]):

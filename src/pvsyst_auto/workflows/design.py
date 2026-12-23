@@ -247,8 +247,8 @@ def _validate_spec(spec) -> list[dict]:
     if isinstance(capacity, dict) and capacity.get("allow_asymmetric_mppt") is True and not asym_supported:
         _bad(issues, "capacity.allow_asymmetric_mppt", "allow_asymmetric_mppt is only supported for single-orientation ground_sheds and ground_tracker")
     if raw_subarrays is not None:
-        if scope not in (SCOPE, "ground_sheds", "ground_tracker"):
-            _bad(issues, "subarrays", "Explicit subarrays require a fixed plane, ground_sheds or ground_tracker")
+        if scope not in (SCOPE, *UTILITY_SCOPES):
+            _bad(issues, "subarrays", "Explicit subarrays require a fixed plane or ground utility scope")
         elif not isinstance(raw_subarrays, list) or not 1 <= len(raw_subarrays) <= 32:
             _bad(issues, "subarrays", "spec.subarrays must contain 1..32 subarray entries")
     if raw_subarrays is not None:
@@ -551,12 +551,23 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
             utility_plan, stopped = _phase(result, "template_capacity", lambda: build_explicit_subarrays_plan(
                 store, components["PAN"], components["OND"], explicit_subarrays, target_dc_kw=target,
                 orientations_count=(len(gl_sub) if isinstance(gl_sub, list) else None),
-                sub_orientations=(gl_sub if isinstance(gl_sub, list) else None), **env_opts))
+                sub_orientations=(gl_sub if isinstance(gl_sub, list) else None),
+                enforce_mppt_window=spec.get("purpose") == "as_built", **env_opts))
         else:
             utility_plan, stopped = _phase(result, "template_capacity", lambda: plan_utility_capacity(
                 store, components["PAN"], components["OND"], flat_capacity, require_even_strings=(scope == "ground_dome")))
         if stopped is not None: return stopped
         result["preview"]["utility_capacity"] = utility_plan
+        if scope == "ground_dome":
+            from pvsyst_auto.workflows.design_helpers import disclose_dome_faces
+            disclose_dome_faces(spec, result)
+            if explicit_subarrays is not None:
+                from pvsyst_auto.workflows._fixed_design import dome_native_plan
+                try:
+                    utility_plan = dome_native_plan(utility_plan, target, as_built=spec.get("purpose") == "as_built")
+                except ValueError as exc:
+                    _issue(result, "subarrays", exc)
+                    return _stop(result, "template_capacity")
         _inherit(result, utility_plan, "template_capacity")
         if utility_plan.get("status") != "ready": return _stop(result, "template_capacity")
         if mode in ("csv", *REMOTE_WEATHER_MODES):

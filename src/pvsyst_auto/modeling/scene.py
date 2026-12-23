@@ -1,13 +1,13 @@
 """Unified internal 3D scene representation bridging rooftop and ground-mount PV designs."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import hashlib
 import json
 import math
 from typing import Any
 
-from pvsyst_auto.modeling._ground_geometry import tracker_geometry
+from pvsyst_auto.modeling._ground_geometry import resolved_geometry, tracker_geometry
 from pvsyst_auto.scene.author import _rotate_z
 
 _MIN_AREA = 1e-8
@@ -127,6 +127,7 @@ class SceneTable:
     tracker_axis_azimuth_deg: float | None = None
     tracker_phi_min_deg: float | None = None
     tracker_phi_max_deg: float | None = None
+    represented_tables: int = 1  # Unlimited arrays have one aggregate grid per orientation.
 
     @property
     def module_count(self) -> int:
@@ -234,9 +235,13 @@ class UnifiedScene:
         return sum(t.module_count for t in self.tables)
 
 
-def _stable_scene_id(source_kind: str, surface_ids: list[str], table_ids: list[str], obstacle_ids: list[str]) -> str:
+def _stable_scene_id(source_kind: str, surface_ids: list[str], table_ids: list[str], obstacle_ids: list[str],
+                     *, geometry: list | None = None) -> str:
+    identity = {"source_kind": source_kind, "surfaces": surface_ids, "tables": table_ids, "obstacles": obstacle_ids}
+    if geometry is not None:
+        identity["geometry"] = geometry
     payload = json.dumps(
-        {"source_kind": source_kind, "surfaces": surface_ids, "tables": table_ids, "obstacles": obstacle_ids},
+        identity,
         separators=(",", ":"),
         sort_keys=True,
     ).encode("utf-8")
@@ -406,7 +411,8 @@ def build_scene_from_ground(
     tables: list[SceneTable] = []
     dx = dy = 0.0
     panel_orientation = 'portrait'
-    if multi_layout:
+    geometry_tokens = []
+    if multi_layout and multi_layout.get("sub_orientations"):
         from pvsyst_auto.scene.orientations import build_multi_orient_3d_tables
         dx, dy = (float(multi_layout.get(key, 0.02)) for key in ('spacing_x_m', 'spacing_y_m'))
         panel_orientation = multi_layout.get('module_orientation', 'portrait')
@@ -420,6 +426,15 @@ def build_scene_from_ground(
             module_orient='moLandscape' if panel_orientation == 'landscape' else 'moPortrait',
             spacing_x_m=dx, spacing_y_m=dy, default_rows=multi_layout.get('module_rows', 2),
             default_clearance_m=multi_layout.get('ground_clearance_m', 0.5))
+    elif multi_layout is not None or tracker_spec:
+        # Non-3D layouts share the module dimensions supplied by the resolved design.
+        # A tracker also carries the canonical resolved layout in tracker_spec.
+        layout = multi_layout or tracker_spec or {}
+        scope = "ground_tracker" if is_tracker else "ground_sheds"
+        geometry = resolved_geometry(scope, layout, module_width_m, module_length_m)
+        geometry.update({k: layout[k] for k in ("shed_count",) if k in layout})
+        orientations = [{**geometry, **orient} for orient in orientations]
+        panel_orientation = layout.get("module_orientation", "portrait")
     for idx, orient in enumerate(orientations, 1):
         oid = int(orient.get("orientation_id", idx))
         tilt = float(orient.get("tilt_deg", 0.0))
@@ -431,6 +446,15 @@ def build_scene_from_ground(
         n_mods = max(1, int(orient.get("modules_assigned", orient.get("module_total", 1))))
         tname = orient.get('name', f'GroundOrient{oid}')
         west, south, up = orient.get('origin_m', (0.0, 0.0, 0.0))
+        rows = int(orient.get("module_rows", 1))
+        columns = orient.get("module_columns")
+        if columns is None:
+            # An aggregate grid represents all wired modules, not one full grid per shed.
+            if rows < 1 or n_mods % rows:
+                rows = 1
+            columns = n_mods // rows
+        geometry_tokens.append({k: orient[k] for k in ("module_rows", "pitch_m", "collector_width_m")
+                                if orient.get(k) is not None})
         tables.append(
             SceneTable(
                 table_id=f"table/ground/{_clean_key(tname)}",
@@ -444,8 +468,9 @@ def build_scene_from_ground(
                 field_azimuth_deg=field_azim,
                 origin_enu=(-west, -south, up),
                 world_rotation_deg=180.0 - compass_azim,
-                module_rows=int(orient.get("module_rows", 1)),
-                module_columns=int(orient.get("module_columns", n_mods)),
+                module_rows=rows,
+                module_columns=int(columns),
+                represented_tables=int(orient.get("shed_count", 1)),
                 module_orientation=panel_orientation,
                 module_width_m=float(module_width_m),
                 module_length_m=float(module_length_m),
@@ -458,7 +483,8 @@ def build_scene_from_ground(
         )
     tbl_t = tuple(tables)
     errs = _validate_scene(surfaces, tbl_t, ())
-    scene_id = _stable_scene_id(source_kind, [ground_id], [t.table_id for t in tbl_t], [])
+    scene_id = _stable_scene_id(source_kind, [ground_id], [t.table_id for t in tbl_t], [],
+                                geometry=[(asdict(t), token) for t, token in zip(tbl_t, geometry_tokens)])
     return UnifiedScene(
         scene_id=scene_id,
         source_kind=source_kind,
@@ -481,7 +507,7 @@ def scene_summary(scene: UnifiedScene) -> dict[str, Any]:
         "scene_id": scene.scene_id,
         "source_kind": scene.source_kind,
         "surface_count": len(scene.surfaces),
-        "table_count": len(scene.tables),
+        "table_count": sum(t.represented_tables for t in scene.tables),
         "obstacle_count": len(scene.obstacles),
         "total_modules": scene.total_modules,
         "mount_kinds": sorted({t.mount_kind for t in scene.tables}),

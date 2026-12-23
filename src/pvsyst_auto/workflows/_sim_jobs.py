@@ -64,7 +64,8 @@ def _public(record: dict) -> dict:
               "finished_at", "business_status", "result", "error")
     reply = {key: record[key] for key in fields if key in record}
     reply["background"] = True
-    reply["poll_hint"] = f"Poll with {record['tool_name']}(job_id='{record['job_id']}')"
+    if record.get("job_status") in ("queued", "running"):
+        reply["poll_hint"] = f"Poll with {record['tool_name']}(job_id='{record['job_id']}')"
     return reply
 
 

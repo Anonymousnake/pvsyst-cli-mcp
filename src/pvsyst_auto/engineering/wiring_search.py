@@ -166,7 +166,7 @@ def _candidates(w, e, target, minimum, maximum, tolerance, audit):
                 key = (round(abs(power-target),9), n, round(abs(ratio-1.1),9), -round(margin,9), series, par)
                 yield key, dict(series_modules=series, parallel_strings_per_mppt=par, mppt_per_inverter=ports,
                     inverter_count=n, string_count=n*strings_unit, module_count=modules, installed_dc_kw=round(power,6),
-                    installed_ac_kw=round(n*e['ac_kw'],6), dc_ac_ratio=round(ratio,6), capacity_error_pct=round((power-target)/target*100,6),
+                    installed_ac_kw=round(n*e['ac_kw'],6), dc_ac_ratio=round(ratio,6), capacity_error_pct=round((power-target)/target*100,6) + 0.0,
                     unused_slots=w['available_slots']-modules if 'available_slots' in w else None,
                     combiner_boxes=boxes, min_voltage_headroom_pct=round(100*margin,6),
                     mppt_operating_headroom_a=round(e['i_mppt']-par*e['hot_imp'],6),

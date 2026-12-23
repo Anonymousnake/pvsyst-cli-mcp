@@ -341,6 +341,115 @@ def module_layout_state(lines):
     except (ValueError, KeyError, OverflowError) as exc:
         return {"configured": True, "status": "needs_review", "issues": [str(exc)], "native_consumption_verified": False}
 
+def _dome_bindings(blocks, types, result, integer, number, raw_fields):
+    """Verify stored links and module allocations, not geometry or simulator consumption."""
+    domes, main_type, back_type = "pvShdArrayDome", "Dome", "DomeBackfaces"
+    shapes = [b for b in blocks if b.object_type in (domes, "pvShdGenObject", "pvShdElemObject")]
+    owners = [b for b in blocks if b.object_type == "pvShading"]
+    if (len(owners) != 1 or [b.object_type for b in shapes] != types
+            or any(not owners[0].line < b.line < b.end_line < owners[0].end_line for b in shapes)):
+        raise ValueError("Dome objects must belong to the declared shading list")
+    orient = [b for b in blocks if b.object_type in ("pvOrient", "pvDomeOrient")]
+    if len(orient) != 2 or {b.one("FieldType")[1] for b in orient} != {main_type, back_type}:
+        raise ValueError("Require one Dome orientation and one DomeBackfaces orientation")
+    planes = {integer(b, "NoOrient"): b for b in orient}
+    if len(planes) != 2:
+        raise ValueError("Dome orientation IDs must be distinct")
+    groups = {}
+    for oid, p in planes.items():
+        mate = integer(p, "NoPairOrient")
+        is_main = p.one("FieldType")[1] == main_type
+        if (mate not in planes or mate == oid or integer(planes[mate], "NoPairOrient") != oid
+                or p.one("IsMainOrient")[1] != ("True" if is_main else "False")):
+            raise ValueError("Dome orientations must declare reciprocal front/back roles")
+        if p.one("Flags")[1] != "$00" or any(
+                k in p.fields and p.one(k)[1] != "False" for k in ("UsesTiltAver", "UsesAzimAver", "UsesSlopeAver")):
+            raise ValueError("Dome bindings require ordinary non-averaged orientations")
+        groups[oid] = {"orientation_id": oid, "orientation_values": raw_fields(p), "subarray_ids": [],
+                       "table_paths": [], "electrical_module_count": 0, "scene_module_count": 0}
+    front = next(p for p in orient if p.one("FieldType")[1] == main_type)
+    back = planes[integer(front, "NoPairOrient")]
+    angle_bounds = {"FieldAzim": (-180, 180), "FieldTilt": (0, 90), "BaseSlope": (-45, 45)}
+    if any(not lo <= number(p.one(k)[1]) <= hi for p in orient for k, (lo, hi) in angle_bounds.items()):
+        raise ValueError("Dome orientation angles outside the native range")
+    if (abs(number(front.one("FieldAzim")[1]) - number(back.one("FieldAzim")[1])) != 180
+            or any(number(front.one(k)[1]) != number(back.one(k)[1]) for k in ("FieldTilt", "BaseSlope"))):
+        raise ValueError("Dome orientations require equal slopes and opposite azimuths")
+
+    array_ids = set()
+    for arr in (b for b in blocks if b.object_type == "pvSubArray"):
+        sid, primary = integer(arr, "SubArrayId"), integer(arr, "NoOrientation")
+        if sid in array_ids or primary not in groups:
+            raise ValueError("Invalid dome subarray ID or orientation reference")
+        array_ids.add(sid)
+        nseries, strings = integer(arr, "NModSerie"), integer(arr, "NStringCh")
+        nfirst = integer(arr, "NStrOrient1")
+        flags = arr.one("Flags2")[1]
+        mixed = "NoOrientation2" in arr.fields
+        if (not re.fullmatch(r"\$[0-9a-fA-F]{1,8}", flags) or int(flags[1:], 16) not in (0, 1, 32, 33)
+                or bool(int(flags[1:], 16) & 1) != mixed):
+            raise ValueError("Dome subarray Flags2 and orientation assignment disagree")
+        allocations = [(primary, nfirst)]
+        if mixed:
+            second = integer(arr, "NoOrientation2")
+            if second not in groups or second == primary or nfirst >= strings:
+                raise ValueError("Invalid mixed dome NoOrientation2 or NStrOrient1 allocation")
+            allocations.append((second, strings - nfirst))
+        elif nfirst != strings:
+            raise ValueError("Separate dome wiring must bind every string to its own orientation")
+        for oid, count in allocations:
+            groups[oid]["subarray_ids"].append(sid)
+            groups[oid]["electrical_module_count"] += nseries * count
+
+    by_id = {}
+    for b in shapes:
+        idx = integer(b, "NoObjCreated")
+        if idx in by_id or b.path != owners[0].path + f"/PVObject_{idx}":
+            raise ValueError("Invalid or duplicate dome scene object ID")
+        by_id[idx] = b
+    for idx, b in by_id.items():
+        if b.object_type != domes:
+            continue
+        pair_id, oid = integer(b, "NoPairField"), integer(b, "NoOrient")
+        partner = by_id.get(pair_id)
+        if (partner is None or partner.object_type != domes or pair_id == idx
+                or integer(partner, "NoPairField") != idx):
+            raise ValueError(f"{b.path}: NoPairField must point to a reciprocal dome partner")
+        if (oid not in planes or integer(partner, "NoOrient") != integer(planes[oid], "NoPairOrient")
+                or b.one("IsMainField")[1] != planes[oid].one("IsMainOrient")[1]):
+            raise ValueError(f"{b.path}: dome field roles or paired orientation references disagree")
+        if b.one("Source")[1] != "osPVsyst":
+            raise ValueError("Dome bindings require native osPVsyst field declarations")
+        origin = [float(number(v)) for v in b.one("DOrigine")[1].split(",")]
+        if (len(origin) != 3 or not all(math.isfinite(v) for v in origin)
+                or origin != [float(number(v)) for v in partner.one("DOrigine")[1].split(",")]):
+            raise ValueError(f"{b.path}: dome partners require the same finite origin")
+        # Both scene faces store the FRONT azimuth, including the backface.
+        for key, ref in (("DInclin", "FieldTilt"), ("DAzimut", "FieldAzim"), ("BaseSlope", "BaseSlope")):
+            value = number(b.one(key)[1])
+            lo, hi = angle_bounds[ref]
+            if not lo <= value <= hi or value != number(partner.one(key)[1]):
+                raise ValueError(f"{b.path}: dome partners disagree on {key}")
+            if abs(value - number(front.one(ref)[1])) > Decimal("0.001"):
+                result["issues"].append(f"{b.path}: {key} differs from the dome orientation")
+        grid_keys = ("NElemChamps", "NModInHeight", "NModInWidth")
+        grid = tuple(integer(b, k) for k in grid_keys)
+        if idx < pair_id and grid != tuple(integer(partner, k) for k in grid_keys):
+            result["issues"].append(f"{b.path} and {partner.path}: paired dome module grids differ")
+        count = math.prod(grid)
+        result["tables"].append({"object_path": b.path, "values": raw_fields(b), "orientation_id": oid,
+                                 "module_count": count, "origin_m": origin})
+        groups[oid]["table_paths"].append(b.path)
+        groups[oid]["scene_module_count"] += count
+    result["groups"] = list(groups.values())
+    for g in result["groups"]:
+        scene, electrical = g["scene_module_count"], g["electrical_module_count"]
+        if not g["subarray_ids"] or scene != electrical:
+            result["issues"].append(f"Orientation {g['orientation_id']}: scene module count {scene} "
+                                    f"differs from electrical module count {electrical}")
+    result["status"] = "needs_review" if result["issues"] else "verified"
+
+
 def _pv_bindings(lines, types):
     """Cross-check stored scene table bindings against orientations and subarrays."""
     result = {"status": "unsupported", "tables": [], "groups": [], "issues": [],
@@ -363,9 +472,15 @@ def _pv_bindings(lines, types):
         return {k: v[0][1] if len(v) == 1 else [val for _, val in v] for k, v in block.fields.items()}
 
     try:
-        if any(k not in ("pvShdArrayTable", "pvShdGenObject", "pvShdElemObject") for k in types):
-            raise ValueError("Stored binding review supports PV tables, generic objects, and native elementary objects only")
+        is_dome = "pvShdArrayDome" in types
+        pv_type = "pvShdArrayDome" if is_dome else "pvShdArrayTable"
+        if any(k not in (pv_type, "pvShdGenObject", "pvShdElemObject") for k in types):
+            raise ValueError("Stored binding review requires PV tables or paired domes (not both), "
+                             "with optional generic and native elementary objects")
         blocks = objects("\n".join(ln.rstrip("\r\n") for ln in lines))
+        if is_dome:
+            _dome_bindings(blocks, types, result, integer, number, raw_fields)
+            return result
         tables = [b for b in blocks if b.object_type == "pvShdArrayTable"]
         if len(tables) != types.count("pvShdArrayTable"):
             raise ValueError("PV table records must belong to the declared shading list")

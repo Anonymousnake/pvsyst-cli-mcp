@@ -4,7 +4,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from pvsyst_auto.modeling._ground_geometry import flat_layout, resolved_geometry, tracker_geometry
+from pvsyst_auto.modeling._ground_geometry import (
+    flat_layout, resolve_utility_field_type, resolved_geometry, tracker_geometry,
+)
 from pvsyst_auto.modeling.contracts import (
     BackendPlan,
     COMPILER_VERSION,
@@ -212,7 +214,7 @@ def resolve_generic_ground_design(
 
     if isinstance(sub_orients, list) and sub_orients:
         from pvsyst_auto.scene.orientations import orientation_dimensions
-        from pvsyst_auto.workflows.utility_validation import _apportion_sub_orientations, resolve_utility_field_type
+        from pvsyst_auto.workflows.utility_validation import _apportion_sub_orientations
         _, multi_3d = resolve_utility_field_type(scope, layout)
         if not cap_plan.get('explicit_subarrays'):
             try:
@@ -316,6 +318,10 @@ def resolve_generic_ground_design(
         subarrays=subarrays,
         resolved_layout=resolved_layout,
     )
+    if not sub_orients and not resolve_utility_field_type(scope, layout)[1]:
+        # The scene adapter uses module dimensions to pass the regular layout through.
+        # These preview-only dimensions must not invalidate existing native design digests.
+        resolved_layout["module_dimensions_m"] = [w_m, h_m]
     s_mod = int(cap_plan.get("series_modules") or subarrays[0]["n_mod_serie"])
     solved = SolvedDesign(
         design_digest=digest,

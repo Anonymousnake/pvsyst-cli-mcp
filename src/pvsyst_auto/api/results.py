@@ -17,6 +17,7 @@ from pvsyst_auto.native.cli import summarize_results
 
 _LAZY_EXPORTS = {
     "diagnose_simulation_csv": "pvsyst_auto.engineering.diagnostics",
+    "discover_companion_target": "pvsyst_auto.workflows._run_evidence",
     "evaluate_run_gate": "pvsyst_auto.workflows._run_evidence",
     "compare_results": "pvsyst_auto.results",
 }
@@ -204,16 +205,25 @@ def pvsyst_diagnose_results(
             store = variant_store()
         except (ValueError, RuntimeError, FileNotFoundError):
             store = None
+    # Keep caller identity unchanged for the independent verification gate.
+    diag_project, diag_variant = project, variant
     diagnostic_store = store if project or variant else None
+    if project is None and variant is None and store is not None:
+        target_identity = resolve_lazy_attr(
+            globals(), "discover_companion_target", "pvsyst_auto.workflows._run_evidence"
+        )(store, target, provenance=provenance)
+        if target_identity is not None:
+            diag_project, diag_variant = target_identity
+            diagnostic_store = store
     _diagnose = resolve_lazy_attr(globals(), "diagnose_simulation_csv", "pvsyst_auto.engineering.diagnostics")
     diag = _diagnose(
         target,
         store=diagnostic_store,
-        project=project,
-        variant=variant,
+        project=diag_project,
+        variant=diag_variant,
         thresholds=thresholds,
     )
-    gate_diag = _diagnose(target, store=diagnostic_store, project=project, variant=variant) if thresholds else diag
+    gate_diag = _diagnose(target, store=diagnostic_store, project=diag_project, variant=diag_variant) if thresholds else diag
     if scada_audit is not None or tx_thermal is not None:
         from pvsyst_auto.engineering.maintenance import enrich_diagnostics_with_om
 

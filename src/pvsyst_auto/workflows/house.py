@@ -123,6 +123,12 @@ def _weather_receipt(store, name, plan):
 
 def _public(record):
     public = {key: value for key, value in record.items() if key not in ("request", "guards")}
+    artifacts = record.get("artifacts") or {}
+    if record.get("phase") == "completed" and artifacts.get("native_variant") and artifacts.get("working_variant"):
+        # The checkpoint still binds working_variant to the VC0 used for import.
+        # Delivery can resolve that draft from the project name; expose distinct roles here.
+        public["artifacts"] = dict(artifacts)
+        public["artifacts"]["draft_variant"] = public["artifacts"].pop("working_variant")
     request = record.get("request", {})
     public["request_summary"] = {key: value for key, value in request.items()
                                  if key not in ("house", "layout", "module_geometry", "obstacles")}

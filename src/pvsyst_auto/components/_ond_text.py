@@ -4,11 +4,12 @@ from __future__ import annotations
 import re
 from decimal import Decimal
 
-from .source_binding import DECIMAL_LITERAL, _unit_matches, _unit_token_follows_number
+from .source_binding import (DECIMAL_LITERAL, _COUNT_WORD, _contains_model, _unit_matches,
+                             _unit_token_follows_number)
 
 Hit = tuple[float, str, str, str, str]
 _MODEL = re.compile(
-    r"(?<![\w.-])(?:PVP\d+|SUN\d+|SG\d+|GW\d+|STP[ -]?\d+|Solis[-\d]|S[56]-|"
+    r"(?<![\w.-])(?:PVS-\d+|PVP\d+|SUN\d+|SG\d+|GW\d+|STP[ -]?\d+|Solis[-\d]|S[56]-|"
     r"[A-Z]{2,8}\d+-)[A-Z0-9._-]*[A-Z0-9](?![\w.-])", re.I | re.ASCII)
 _MAX = r"max(?:imum)?\.?"
 _POWER = r"(?:ac\s+)?(?:output\s+)?(?:active\s+)?power"
@@ -20,7 +21,7 @@ _LABELS = {
     "VOutConv": r"(?:rated|nominal)\s+(?:ac\s+)?(?:output\s+|grid\s+)?voltage|grid\s+voltage|ac\s+output\s+voltage|(?:额定|标称)(?:交流)?(?:电网|输出|并网)?电压",
     "range": r"(?:mppt?|mpp tracker)\s*(?:operating\s+|working\s+)?voltage\s+(?:range|window)|(?:operating\s+)?voltage range of mppt|mppt?\s*(?:工作|跟踪)?电压范围",
     "EfficMax": rf"(?:{_MAX}|peak)\s+(?:inverter\s+|conversion\s+)?eff(?:iciency|\.)?|(?:最高|最大)(?:转换)?效率",
-    "EfficEuro": r"euro(?:pean)?\.?\s+(?:weighted\s+)?eff(?:iciency|\.)?|weighted efficiency\s*\(euro(?:pean)?\)|欧洲(?:加权)?效率",
+    "EfficEuro": r"(?:cec\s*/\s*)?euro(?:pean)?\.?\s*(?:/\s*cec\s+)?(?:weighted\s+)?eff(?:iciency|\.)?|weighted efficiency\s*\(euro(?:pean)?\)|欧洲(?:加权)?效率",
     "NbMPPT": r"(?:number|no\.?)\s+of\s+(?:independent\s+)?mpp(?:t)?(?:\s+trackers?|s)?|mppt\s+(?:tracker\s+)?count|mppt\s*(?:数量|路数|个数|数)|独立mppt路数",
     "NbInputs": r"(?:number|no\.?)\s+of\s+(?:dc\s+)?inputs|(?:total\s+)?dc\s+inputs|(?:dc\s+)?input\s+count",
     "VMppMin": r"minimum\s+mppt\s+voltage",
@@ -38,7 +39,12 @@ _LIMITS = {
     "IDCMax": ("A", 10, 20000), "per": ("A", 1, 2000),
 }
 _NUM = r"(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:[.,]\d+)?)"
-_UNIT = r"(?:k?VA(?!c)|k?W|V(?:ac|dc)?|%|A|count|MPPT(?:\s+trackers?)?s?|(?:DC\s+)?inputs?|strings?|channels?|pcs|units?|路|个)(?![a-z])"
+# The shared binder is authoritative about dimensional words in count phrases.
+_COUNT = rf"(?:[A-Za-z]+(?:-[A-Za-z]+)* ){{0,2}}(?:MPPT trackers?|{_COUNT_WORD.pattern})"
+_UNIT = rf"(?:k?VA(?!c)|k?W|V(?:ac|dc)?|%|A|{_COUNT}|路|个)(?![a-z])"
+_WIRING = (r"(?:(?:[13]|single|three)[ -]+phase|3\s*[WP]\s*\+\s*N\s*\+\s*PE|"
+           r"3\s*/\s*N\s*/\s*PE|L1\s*/\s*L2\s*/\s*L3|50\s*/\s*60\s*Hz)")
+_GRID_SUFFIX = re.compile(rf"(\d\s*V(?:ac)?)(?:[\s,，]+{_WIRING})+(?=\s*(?:[|;]|$))", re.I)
 _VALUE = re.compile(rf"({_NUM})\s*({_UNIT})?", re.I)
 _RANGE = re.compile(rf"({_NUM})\s*(V(?:dc)?)?\s*(?:[-~–—～至]|to)\s*({_NUM})\s*(V(?:dc)?)?", re.I)
 _PAIR = re.compile(rf"({_NUM})\s*(V(?:ac)?)?\s*/\s*({_NUM})\s*(V(?:ac)?)?", re.I)
@@ -74,12 +80,14 @@ def _hit(key, row, raw, unit):
 def _cells(key, tail, row):
     # Ignore wiring notation, not extra voltage choices.
     if key == "VOutConv":
-        tail = re.sub(r"[,，]?\s*3\s*W\s*\+\s*N\s*\+\s*PE", "", tail, flags=re.I)
+        tail = _GRID_SUFFIX.sub(r"\1", tail)
     # Strip only a parenthesized label alias before its delimiter. Numeric cells
     # still have to consume the entire remainder and carry the correct unit.
-    if key in ("PNomConv", "VAbsMax"):
-        alias = re.match(r"\s*\(([^()\r\n]{1,30})\)\s*[:：=]", tail)
-        if alias and not re.fullmatch(_UNIT, alias[1].strip(), re.I):
+    alias = re.match(r"\s*\(([A-Za-z][A-Za-z0-9 _.-]{0,29})\)\s*[:：=]", tail)
+    if alias:
+        name = alias[1].strip()
+        same_field = re.fullmatch(rf"(?:{_LABELS[key]}|{key})", name, re.I)
+        if same_field or (key == "PNomConv" and name.casefold() == "pnom"):
             tail = tail[alias.end():]
     heading = re.match(rf"[\s:：|]*(?:\(|\[)\s*({_UNIT})\s*[\])]", tail, re.I)
     if heading:
@@ -91,6 +99,8 @@ def _cells(key, tail, row):
         return []
     end = 0
     for match in matches:
+        if heading and any(u and u.casefold() != heading[1].casefold() for u in match.groups()[1::2]):
+            return []  # An explicit cell unit contradicts the heading.
         gap = tail[end:match.start()].strip()
         if gap not in ("", "|", ";") or (end and match.start() == end and not tail[end-1].isspace()):
             return []
@@ -129,6 +139,15 @@ def _headers(text):
     return headers
 
 
+def literal_model_alias(text: str, model: str, names) -> str | None:
+    """A longer marketed name must occur verbatim and identify exactly one header token."""
+    requested = " ".join(model.split())
+    if not _contains_model(" ".join(text.split()), requested):
+        return None
+    matches = [name for name in names if _contains_model(requested, name)]
+    return matches[0] if len(matches) == 1 else None
+
+
 def extract_ond(text: str, model: str | None = None):
     # Datasheets pasted as paragraphs may separate labeled clauses rather than
     # rows. Split only before a recognized label; preserve numeric table columns.
@@ -137,6 +156,8 @@ def extract_ond(text: str, model: str | None = None):
     names = {s.casefold(): s for group in headers.values() for s in group}
     selected = names.get(model.strip().casefold()) if model else (
         next(iter(names.values())) if len(names) == 1 else None)
+    if model and not selected:
+        selected = literal_model_alias(text, model, names.values())
     meta = {"detected_models": list(names.values()), "selected_model": selected}
     fields = {}
     ambiguous = set()

@@ -15,7 +15,7 @@ import re
 from typing import Any
 
 from ._pan_text import extract_pan as _extract_pan, _search_field
-from ._ond_text import bindable as _ond_bindable, extract_ond as _extract_ond
+from ._ond_text import bindable as _ond_bindable, extract_ond as _extract_ond, literal_model_alias
 
 _MAX_DATASHEET_BYTES = 32 * 1024 * 1024  # 32 MiB hard cap
 _MAX_PDF_PAGES = 20
@@ -227,6 +227,12 @@ def extract_datasheet_draft(
     detected_model = _detect_model(text)
     if ctype in ("PAN", "OND") and extra_meta["detected_models"]:
         detected_model = extra_meta["selected_model"]
+    if ctype == "OND" and model:
+        names = extra_meta["detected_models"]
+        if detected_model and literal_model_alias(text, model, names or [detected_model]) == detected_model:
+            detected_model = model.strip()
+        elif not detected_model and len(names) == 1:
+            detected_model = names[0]  # Preserve the genuine mismatch and actual source identity.
     det_mfg = manufacturer or detected_mfg or "Unknown"
     det_model = model or detected_model or "ExtractedModel"
     physics_issues = _physics_checks(ctype, extracted)

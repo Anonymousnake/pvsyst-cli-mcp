@@ -95,6 +95,7 @@ SUPPORTED_ANNUAL_STEPS = (5, 10, 15, 30, 60)
 
 ENERGY_BOUNDARY_COLUMNS = {"grid_ac": "E_Grid", "inverter_ac": "EOutInv", "array_dc": "EArray"}
 
+_NON_INTEGRABLE_POWER_COLUMNS = frozenset({"PGridLim"})  # A setpoint, not a flow.
 POWER_TO_KW = {"W": 0.001, "kW": 1.0}
 ENERGY_TO_KWH = {"Wh": 0.001, "kWh": 1.0}
 BATCH_ENERGY_TO_KWH = {**ENERGY_TO_KWH, "MWh": 1000.0, "GWh": 1_000_000.0}
@@ -203,7 +204,7 @@ def _summary_bounds(first, last, step, declared):
 
 
 def summarize_native_results(path, columns: tuple[str, ...]) -> dict:
-    """Summarize native values and integrate only energy boundaries with known units."""
+    """Summarize native values and integrate power and energy channels with known units."""
     units = result_units(path)
     period, declared = native_result_interval(path)
     stats = {name: {"samples": 0, "sum": 0.0, "max": -math.inf} for name in columns}
@@ -236,7 +237,7 @@ def summarize_native_results(path, columns: tuple[str, ...]) -> dict:
     for name, state in stats.items():
         samples, unit, observed = state["samples"], units.get(name, ""), None
         factor = interval_energy_factor(unit, step)
-        if ordered and samples and name in ENERGY_BOUNDARY_COLUMNS.values() and factor is not None:
+        if ordered and samples and name not in _NON_INTEGRABLE_POWER_COLUMNS and factor is not None:
             observed = state["sum"] * factor
             if not math.isfinite(observed):
                 raise ValueError(f"{name}: summary arithmetic exceeds finite numeric range")

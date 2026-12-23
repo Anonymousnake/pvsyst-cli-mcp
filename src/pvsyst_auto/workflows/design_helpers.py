@@ -422,12 +422,30 @@ def _collapse_rejected_template_warnings(warnings: list[str]) -> list[str]:
     return kept
 
 
+def disclose_dome_faces(spec: dict, result: dict) -> None:
+    from pvsyst_auto.scene.dome import opposite_azimuth_deg
+
+    azimuth = float(spec.get("azimuth", 0))
+    layout = spec.get("ground_layout") or {}
+    result.setdefault("design_summary", {})["dome"] = {
+        "front_azimuth_deg": azimuth, "back_azimuth_deg": opposite_azimuth_deg(azimuth),
+        "tilt_deg": float(spec.get("tilt", 20)), "dome_wiring": layout.get("dome_wiring", "auto")}
+    if abs(azimuth) < 1e-6:
+        result["warnings"].append("ground_dome with azimuth=0 deg creates a South/North (0°/180°) paired dome; "
+                                  "pass azimuth=-90 (or 90) for an East/West dome/canopy.")
+
+
 def compact_design_response(result: dict[str, Any], *, verbose: bool = False) -> dict[str, Any]:
     """Deduplicate and trim bulky nested preview/horizon payloads on design responses when verbose=False."""
     from pvsyst_auto._response_compact import order_response_keys, summarize_horizon
 
     if not isinstance(result, dict):
         return result
+    dome = (result.get("design_summary") or {}).get("dome")
+    if dome is not None:
+        native = ((result.get("utility_summary") or (result.get("preview") or {}).get("utility_preflight") or {}).get("dome"))
+        if native:
+            dome.update({k: native[k] for k in ("dome_wiring", "back_azimuth_deg")})
     if verbose:
         return order_response_keys(result)
     if isinstance(result.get("warnings"), list):

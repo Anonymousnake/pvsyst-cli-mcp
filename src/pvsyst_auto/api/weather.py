@@ -1,6 +1,7 @@
 """Weather MCP operations: location geocoding, remote download, and CSV-to-SIT/MET prep."""
 from __future__ import annotations
 
+from math import isfinite
 from pathlib import PureWindowsPath
 from typing import Literal
 
@@ -68,6 +69,50 @@ def pvsyst_resolve_location(query: StrictStr, country_code: StrictStr = "") -> d
     return resolve_lazy_attr(globals(), "search_locations", "pvsyst_auto.weather.acquisition")(query, country_code)
 
 
+def _compact_preparation(prepared: dict) -> dict:
+    """Summarize bulky evidence in the reply, not in the persisted preparation manifest."""
+    result = dict(prepared)
+    for key in ("inspection", "verification"):
+        if not isinstance(prepared.get(key), dict):
+            continue
+        report = result[key] = dict(prepared[key])
+        for table in ("months", "monthly"):
+            rows = report.get(table)
+            if not isinstance(rows, list):
+                continue
+            del report[table]
+            report["monthly_row_count"] = len(rows)
+            if key == "inspection" and table == "months" and report.get("valid") is True and len(rows) == 12:
+                # These are integrated monthly irradiation totals, not monthly means.
+                for variable in ("GHI", "DHI"):
+                    totals = [(row.get(variable) or {}).get("observed_kwh_m2") for row in rows]
+                    if all(isinstance(value, (int, float)) for value in totals):
+                        total = sum(totals)
+                        if isfinite(total):
+                            report.setdefault("annual_" + variable.lower() + "_kwh_m2", total)
+            result["details_omitted"] = True
+    met = prepared.get("met_declarations")
+    if isinstance(met, dict) and any(section in met for section in ("root", "site")):
+        summary = result["met_declarations"] = dict(met)
+        count = 0
+        for section in ("root", "site"):
+            for values in summary.pop(section, {}).values():
+                count += len(values)
+        summary["met_declaration_count"] = count
+        result["details_omitted"] = True
+    elif isinstance(met, list):
+        result.pop("met_declarations")
+        result.update(met_declaration_count=len(met), details_omitted=True)
+    for key in ("site_creation", "conversion"):
+        if isinstance(prepared.get(key), dict):
+            command = result[key] = dict(prepared[key])
+            for field in ("diagnostics", "stdout", "stderr"):
+                if isinstance(command.get(field), str):
+                    command[field + "_line_count"] = len(command.pop(field).splitlines())
+                    result["details_omitted"] = True
+    return result
+
+
 @categorized_tool()
 def pvsyst_acquire_weather(
     csv_name: StrictStr = "",
@@ -86,12 +131,12 @@ def pvsyst_acquire_weather(
     sit_name: StrictStr = "",
     met_name: StrictStr = "",
     dry_run: StrictBool = True,
+    verbose: StrictBool = False,
 ) -> dict:
-    """Use to download remote ERA5/PVGIS/NASA weather (set prepare=true to emit SIT/MET in one step).
-    Download a full-year hourly weather dataset from Open-Meteo ERA5, PVGIS v5.3 TMY, or
-    NASA POWER aligned to local winter standard time, saving raw JSON, CSV, and manifest.
-    By default, small twilight satellite inversion excess (0 < GHI < 30 W/m2 and DHI - GHI <= 15 W/m2)
-    is clamped to DHI = GHI with a manifest warning; pass strict_dhi=true to reject instead."""
+    """Download full-year hourly Open-Meteo ERA5, PVGIS v5.3 TMY or NASA POWER weather in local
+    standard time (raw JSON, CSV, manifest). Set prepare=true for SIT/MET; verbose=true for full
+    preparation evidence. Twilight excess (0 < GHI < 30 W/m2, DHI - GHI <= 15 W/m2) is clamped to GHI
+    with a manifest warning; strict_dhi=true rejects it instead."""
     current = cli()
     with current._lock:
         acquired = resolve_lazy_attr(globals(), "download_weather", "pvsyst_auto.weather.acquisition")(
@@ -146,4 +191,6 @@ def pvsyst_acquire_weather(
                 acquired["weather_manifest_name"] = name
                 if isinstance(acquired.get("artifacts"), dict):
                     acquired["artifacts"]["weather_manifest"] = name
+            if not verbose:
+                acquired["preparation"] = _compact_preparation(acquired["preparation"])
     return acquired

@@ -333,7 +333,9 @@ class ExplicitSubarraySpec(_StrictModel):
         return self
 class GroundLayoutRequest(_StrictModel):
     """Ground multi-row fixed sheds or horizontal N-S single-axis tracker geometry."""
-    model_mode: Literal["unlimited", "3d"] | None = None
+    model_mode: Literal["unlimited", "3d"] | None = Field(
+        default=None, description="'unlimited' or '3d' (scope='ground_dome' requires '3d')."
+    )
     pitch_m: StrictNum | None = None
     collector_width_m: StrictNum | None = None
     shed_count: Annotated[StrictInt, Field(ge=1, le=1000)] | None = None

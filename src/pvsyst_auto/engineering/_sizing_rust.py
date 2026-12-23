@@ -54,7 +54,7 @@ def find_best_ond_config(
         "actual_dc_kw": round(float(dc_total_kw), 3),
         "actual_ac_kw": round(float(ac_total_kw), 3),
         "dc_ac_ratio": round(float(dc_ac), 4),
-        "capacity_error_pct": round(float(cap_err_pct), 2),
+        "capacity_error_pct": round(float(cap_err_pct), 2) + 0.0,
         "string_voc_cold_v": round(n_ser * voc_cold, 2),
         "string_vmp_stc_v": round(vmp_stc_str, 2),
         "string_vmp_hot_v": round(n_ser * vmp_hot, 2),
@@ -98,7 +98,7 @@ def search_catalog_inverter_sizing_batch(
             "candidate_index": int(idx), "n_inverters": int(ni), "n_series": int(ns),
             "n_strings_per_inverter": int(nst), "actual_dc_kw": round(float(dc), 3),
             "actual_ac_kw": round(float(ac), 3), "dc_ac_ratio": round(float(r), 4),
-            "capacity_error_pct": round(float(ce), 2), "cost": round(float(cost), 6),
+            "capacity_error_pct": round(float(ce), 2) + 0.0, "cost": round(float(cost), 6),
             "max_strings_per_mppt": int(mpm),
         }
         for idx, ni, ns, nst, dc, ac, r, ce, cost, mpm in raw

@@ -108,6 +108,18 @@ def _identity(record):
     return project, variant, csv
 
 
+def _matches_csv(saved, csv, folder):
+    if not isinstance(saved, str) or not saved:
+        return False
+    target = Path(saved)
+    if target.name.casefold() != csv.name.casefold():
+        return False
+    if target.parent != Path(".") and (
+            not target.is_absolute() or is_reparse_point(target.parent) or target.parent.resolve() != folder):
+        raise ValueError("Recorded CSV is outside Results")
+    return True
+
+
 def _companion(store, csv, project, variant):
     folder = _results(store.workspace)
     if (is_reparse_point(csv) or is_reparse_point(csv.parent) or not csv.is_file()
@@ -130,19 +142,54 @@ def _companion(store, csv, project, variant):
         rp, rv, recorded_csv = _identity(record)
         if not all(isinstance(x, str) and x for x in (rp, rv, recorded_csv)):
             continue
-        target = Path(recorded_csv)
-        if target.name.casefold() != csv.name.casefold():
-            continue
         if ((project is not None and rp.casefold() != project.casefold()) or
                 (variant is not None and rv.casefold() != variant.casefold())):
             continue
-        if target.parent != Path(".") and (
-                not target.is_absolute() or is_reparse_point(target.parent) or target.parent.resolve() != folder):
-            raise ValueError("Recorded CSV is outside Results")
+        if not _matches_csv(recorded_csv, csv, folder):
+            continue
         if found is not None:
             raise ValueError("Ambiguous companion manifests identify this CSV")
         found = (path.name, record, project_name(rp), variant_id(rv))
     return found
+
+
+def _manifest(store, csv, name):
+    """Read a named companion only when its recorded CSV matches this Results file."""
+    folder = _results(store.workspace)
+    if (is_reparse_point(csv) or is_reparse_point(csv.parent) or not csv.is_file()
+            or csv.resolve().parent != folder):
+        return None
+    record = _record(folder / safe_filename(name, ".json"))
+    rp, rv, saved = _identity(record)
+    if not _matches_csv(saved, csv, folder):
+        return None
+    return name, record, project_name(rp), variant_id(rv)
+
+
+def discover_companion_target(store, csv_path, *, provenance=None) -> tuple[str, str] | None:
+    """Best-effort diagnostic context; only evaluate_run_gate decides verification."""
+    if store is None or not isinstance(getattr(store, "workspace", None), (str, Path)):
+        return None
+    try:
+        csv = Path(csv_path)
+        with store.lock:
+            if "run_manifest_name" in (provenance or {}):
+                candidate = _manifest(store, csv, provenance["run_manifest_name"])
+            else:
+                candidate = _companion(store, csv, None, None)
+            if not candidate:
+                return None
+            _, record, rp, rv = candidate
+            if record.get("status") not in ("completed", "needs_review"):
+                return None
+            _csv_hash(record, csv)
+            _crosscheck_csv(csv, rp, rv, None)
+            path = store._path(rp, rv)
+            if not is_reparse_point(path) and path.is_file():
+                return rp, rv
+    except (OSError, ValueError, RuntimeError, KeyError, csv_reader.Error):
+        pass
+    return None
 
 
 def _csv_hash(record, csv):

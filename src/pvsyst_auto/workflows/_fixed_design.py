@@ -36,6 +36,44 @@ def disclose_design_losses(spec, result, input_report, *, completed=False):
                                       ", ".join(ledger["defaulted_losses"] + ledger["zero_unmodeled_losses"]))
 
 
+def _normalize_dome_wiring(spec, rows):
+    """A native dome planner splits one uniform array across its reciprocal faces."""
+    hint = ("ground_dome requires one combined total-array subarray with even n_string_ch; "
+            "choose ground_layout.dome_wiring='mixed' or 'dual_mppt' (separate faces)")
+    if len(rows) != 1:
+        raise ValueError(hint)
+    row = rows[0]
+    n = row.get('n_string_ch')
+    if type(n) is not int or n < 2 or n % 2:
+        raise ValueError(hint + "; n_string_ch must be an even integer >= 2")
+    if row.get('orientation_id', 1) != 1 or row.get('power_sharing_inverter_id', -1) != -1:
+        raise ValueError(hint + "; omit per-face orientation and shared-inverter assignments")
+    layout = spec.get('ground_layout')
+    if not isinstance(layout, dict):
+        return spec  # The ordinary utility validator handles invalid/missing geometry.
+    layout = dict(layout)
+    if layout.get('dome_wiring') == 'separate':
+        layout['dome_wiring'] = 'dual_mppt'
+    # Infer only the unique integer width consistent with the declared circuits and grid.
+    series, sheds, height = row.get('n_mod_serie'), layout.get('shed_count'), layout.get('module_rows')
+    if (layout.get('module_columns') is None and all(type(v) is int and v > 0 for v in (series, sheds, height))
+            and not any(layout.get(k) is not None for k in ('pvc_name', 'dxf_name', 'gis_name', 'site_polygon'))):
+        columns, rem = divmod(series * n, 2 * sheds * height)
+        if rem or not columns:
+            raise ValueError('Declared dome wiring does not fill equal rectangular faces; reconcile shed_count and module_rows')
+        layout['module_columns'] = columns
+    return {**spec, 'ground_layout': layout}
+
+
+def dome_native_plan(plan, target, *, as_built):
+    """Keep validated electrical totals; let the native dome compiler assign the two faces."""
+    if len(plan.get('subarray_allocations') or ()) != 1:
+        raise ValueError('A ground_dome needs one uniform total-array circuit; uneven MPPT groups cannot be remapped')
+    if as_built and target is not None and abs(target - plan['installed_dc_kw']) > 0.00050001:
+        raise ValueError(f"As-built dome wiring gives {plan['installed_dc_kw']} kWp, inconsistent with target_dc_kw={target}")
+    return {k: v for k, v in plan.items() if k != 'subarray_allocations'}
+
+
 def normalize_fixed(spec: dict) -> dict:
     """Preserve submitted physical circuits. Never repartition a locked connection."""
     fixed = spec.get('scope', 'fixed_unshaded_grid') == 'fixed_unshaded_grid'
@@ -72,6 +110,8 @@ def normalize_fixed(spec: dict) -> dict:
         return spec
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         raise ValueError('subarrays must contain explicit objects')
+    if spec.get('scope') == 'ground_dome':
+        spec = _normalize_dome_wiring(spec, rows)
     if fixed and any(spec.get(k) for k in ('variant', 'template_project', 'shade_aware_mppt', 'shade_mppt_groups')):
         raise ValueError('Explicit fixed wiring uses a new unshaded project, without template or shade grouping')
     normalized = []
