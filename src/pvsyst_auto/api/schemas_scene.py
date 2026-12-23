@@ -156,7 +156,7 @@ class SynthesisSubArraySpec(_StrictModel):
     n_inv_mppt: Annotated[StrictInt, Field(ge=1)] | None = None
     independent_mppt: StrictBool | None = None
     power_sharing_inverter_id: StrictInt = -1
-    pnom_ac_in_mppt: StrictNum = 7.5
+    pnom_ac_in_mppt: StrictNum | None = Field(default=None, description="AC kW/MPPT; omit to derive from OND.")
     lid_loss: StrictNum = 0.0
     pmism_mpp: StrictNum | None = None
     module_quality_loss: StrictNum | None = None
@@ -325,7 +325,9 @@ class HouseElectricalBasis(_StrictModel):
     max_dc_ac_ratio: Annotated[StrictNum, Field(gt=0.5, le=2.5)] | None = None
 
 class HouseTaskRequest(_StrictModel):
-    """3D house task specification: authored house mesh, PV layout (or auto_layout), optional source variant, and run options."""
+    """3D house task spec: house mesh, PV layout/auto_layout, optional source, and run options."""
+    purpose: Literal["new_design", "as_built"] = Field(default="new_design", description="new_design or as_built.")
+    weather_manifest_name: StrictStr | None = Field(default=None, description="Prepared *_weather.json.")
     source_project: StrictStr | None = None
     source_variant: StrictStr | None = None
     site_name: StrictStr | None = None

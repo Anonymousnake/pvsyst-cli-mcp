@@ -13,10 +13,14 @@ from ._handover_files import AssetChanged, Workspace, delivery_filename
 from ._handover_inputs import Inventory, collect_run, collect_shards
 
 
+GREENFIELD_PACKAGE_FLAGS = {"package_kind": "greenfield_engineering_delivery", "replay_cli_supported": False}
+
+
 def _manifest(inventory, identity, external, context, result, members):
     missing = inventory.missing_required()
     return {
         "schema": "pvsyst.engineering_delivery.v1",
+        **GREENFIELD_PACKAGE_FLAGS,
         "design_identity": identity,
         "run_status": result.get("status"),
         "native_consumption_verified": result.get("native_consumption_verified") is True,
@@ -105,7 +109,7 @@ def build_delivery(store, *, result: dict, spec: dict, filename: str, dry_run: b
         raise TypeError("dry_run must be a boolean")
     filename = delivery_filename(filename, ".zip")
     output = f"Results/{filename}"
-    response = {"status": "blocked", "dry_run": dry_run, "artifact": None, "planned_artifact": output,
+    response = {**GREENFIELD_PACKAGE_FLAGS, "status": "blocked", "dry_run": dry_run, "artifact": None, "planned_artifact": output,
                 "package_complete": False, "issues": []}
     if result.get("dry_run") is True or result.get("status") not in ("completed", "needs_review"):
         response["issues"].append("A completed high-level execution result is required")

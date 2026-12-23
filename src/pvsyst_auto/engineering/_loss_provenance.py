@@ -72,6 +72,9 @@ def build_loss_provenance(spec: dict[str, Any], purpose: str = "new_design", flo
         advisory = (f"At {pr:.1f}% PR, {', '.join(missing)} are zero/unmodeled. Annual net yield in the field "
                     "is typically ~5–10% lower unless these losses are confirmed or modeled. "
                     "This is a screening advisory, not a site-specific correction.")
+    elif purpose == "as_built" and pr is not None and pr < 81 and len(missing) >= 3:
+        advisory = (f"At {pr:.1f}% PR, {', '.join(missing)} are zero/unmodeled. "
+                    "Confirm actual site losses before comparing this as-built simulation with meter data.")
     return {"purpose": purpose, "items": items, "defaulted_losses": defaulted, "zero_unmodeled_losses": unmodeled,
             "as_built_loss_confirmation_required": purpose == "as_built" and bool(defaulted or unmodeled),
             "conservative_pr_advisory": advisory}

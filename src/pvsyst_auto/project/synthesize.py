@@ -250,7 +250,7 @@ def _normalize_subarray(item: dict, *, default_pan: str, default_ond: str) -> di
         "comment": comment, "pan_name": pan_name, "ond_name": ond_name,
         "n_mod_serie": n_mod_serie, "n_string_ch": n_string_ch, "n_inverter": n_inverter, "n_inv_mppt": n_inv_mppt,
         "independent_mppt": independent_mppt, "power_sharing_inverter_id": ps_raw,
-        "pnom_ac_in_mppt": _finite(item.get("pnom_ac_in_mppt", 7.5), f"subarray {sid} pnom_ac_in_mppt", minimum=0.0),
+        "pnom_ac_in_mppt": _finite(7.5 if item.get("pnom_ac_in_mppt") is None else item["pnom_ac_in_mppt"], f"subarray {sid} pnom_ac_in_mppt", minimum=0.0),
         "lid_loss": _finite(item.get("lid_loss", 0.0), f"subarray {sid} lid_loss", minimum=0.0, maximum=100.0),
         "pmism_mpp": _finite(2.0 if pmism_raw is None else pmism_raw, f"subarray {sid} pmism_mpp", minimum=0.0, maximum=100.0),
         "pmism_mpp_explicit": bool(pmism_explicit),
@@ -472,12 +472,38 @@ def _synthesize_variant(*, variant_comment: str, site_body: list[str], meteo_lin
     return ("\ufeff" + body_text if with_bom else body_text), norm_orients, norm_subs
 
 
+def _ond_power_per_mppt(components, name: str) -> float:
+    """Read the owned converter and root fields together; never infer from active string counts."""
+    inspect = getattr(components, "inspect", None)
+    if inspect is not None:
+        for library in ("workspace", "builtin"):
+            if library == "builtin" and getattr(components, "builtin", None) is None:
+                continue
+            try:
+                report = inspect("OND", name, library)
+            except FileNotFoundError:
+                continue
+            # ComponentStore.inspect uses electrical_inventory("OND", text).
+            fields = (report.get("electrical") or {}).get("fields") or {}
+            if report.get("structural_errors"):
+                raise ValueError(f"Cannot derive per-MPPT AC power from malformed OND {name}")
+            power, ports = fields.get("PNomConv") or {}, fields.get("NbMPPT") or {}
+            if any(row.get("status") in ("ambiguous", "invalid") for row in (power, ports)):
+                raise ValueError(f"Cannot derive per-MPPT AC power from ambiguous/invalid OND fields: {name}")
+            if power.get("status") == "declared":
+                return round(power["value"] / max(1, ports.get("value") or 1), 4)
+            if fields:
+                raise ValueError(f"Cannot derive per-MPPT AC power without OND PNomConv: {name}")
+            break  # Uninspectable workspace asset shadows its builtin namesake.
+    return 7.5  # Legacy no-inspection / native-database fallback.
+
+
 def synthesize_project_and_variant(
     store=None, *, project_comment: str = "Synthesized PV Project", variant_comment: str = "Initial simulation",
     site_name: str | None = None, met_name: str | None = None, orientations: list[dict] | None = None,
     subarrays: list[dict] | None = None, pan_name: str | None = None, ond_name: str | None = None,
     n_mod_serie: int = 15, n_string_ch: int = 2, n_inverter: int = 1, n_inv_mppt: int | None = None,
-    independent_mppt: bool = True, pnom_ac_in_mppt: float = 7.5, tilt_deg: float = 25.0, azimuth_deg: float = 0.0,
+    independent_mppt: bool = True, pnom_ac_in_mppt: float | None = None, tilt_deg: float = 25.0, azimuth_deg: float = 0.0,
     u_factor: float = 20.0, shading_lines: list[str] | None = None, bifacial_lines: list[str] | None = None,
     storage_lines: list[str] | None = None, ageing: dict | None = None,
     p50_p90: dict | None = None, horizon: dict | None = None,
@@ -529,12 +555,18 @@ def synthesize_project_and_variant(
     if store is not None and getattr(store, "components", None) is not None:
         from pvsyst_auto.energy.dc import _resolve_pan_stc
         pan_cache: dict[str, dict | None] = {}
+        ond_cache: dict[str, float] = {}
         enriched_subs: list[dict] = []
         for sub in subarrays:
             item = dict(sub)
+            if item.get("pnom_ac_in_mppt") is None:
+                name = safe_filename(item.get("ond_name") or resolved_ond, ".OND")
+                if name not in ond_cache:
+                    ond_cache[name] = _ond_power_per_mppt(store.components, name)
+                item["pnom_ac_in_mppt"] = ond_cache[name]
             res_mohm = float(item.get("dc_wiring_resistance_mohm", 0.0) or 0.0)
             loss_pct = float(item.get("dc_wiring_loss_pct", 1.5))
-            if res_mohm == 0.0 and loss_pct > 0.0:
+            if res_mohm == 0.0 and loss_pct > 0.0 and callable(getattr(store.components, "_path", None)):
                 sp_name = item.get("pan_name") or resolved_pan
                 if sp_name not in pan_cache:
                     pan_cache[sp_name] = _resolve_pan_stc(store.components, sp_name)
@@ -576,7 +608,7 @@ def _infer_house_orientations_and_subarrays(request: dict, pocket: dict) -> tupl
         orientations = _inferred_roof_orientations(request, entries, meshes, has_explicit_oids)
 
     if explicit_subs := request.get("subarrays"):
-        subarrays = [_normalize_subarray(item, default_pan=default_pan, default_ond=default_ond) for item in explicit_subs]
+        subarrays = explicit_subs  # Normalize after store-backed enrichment, not before it.
     else:
         owner_totals: dict[int, dict] = {}
         for entry in entries:

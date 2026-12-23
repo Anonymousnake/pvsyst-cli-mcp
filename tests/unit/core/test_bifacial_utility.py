@@ -639,7 +639,7 @@ class BifacialAndUtilityTests(unittest.TestCase):
         for idx in range(5): (self.root / "Projects" / f"_DEMO_Junk_{idx}.PRJ").write_text("not a valid prj", encoding="utf-8")
         cli = _FakeUtilityCLI(self.root, year=1990, license_status="ACTIVATED", use_sfi_writer=True, site="Geneva_MN90.SIT", met="Geneva_MN90_SYN.MET")
         req = SingleDesignRequest(scope="ground_sheds", new_project="CompactLang.PRJ", year=1990,
-            target_dc_kw=360.0, tilt=22.0, azimuth=0.0, report_language="zh", sizing_mode="auto_from_components", module={"file_name": "Lab440.PAN"},
+            target_dc_kw=360.0, tilt=22.0, azimuth=0.0, report_language="zh", sizing_mode="auto_from_components", module={"manufacturer": "Lab", "model": "440W"},
             inverter={"file_name": "Lab50.OND"}, weather={"mode": "existing", "sit_name": "Geneva_MN90.SIT", "met_name": "Geneva_MN90_SYN.MET"})
         spec = req.model_dump(exclude_none=True)
         compact = simulate_design(cli, self.store, spec=spec, dry_run=True, verbose=False)

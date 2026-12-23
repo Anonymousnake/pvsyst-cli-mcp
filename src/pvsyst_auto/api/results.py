@@ -196,16 +196,24 @@ def pvsyst_diagnose_results(
 ) -> dict:
     """Use to audit an SFI simulation CSV for PR anomalies, inverter clipping, voltage/current limits, shading/curtailment, VC0 root causes, and optional IEC 60076-7 transformer thermal or IEC 61724-1 SCADA diagnostics."""
     target = result_path(folder, csv_name)
-    store = variant_store() if (project or variant or (provenance or {}).get("run_manifest_name")) else None
+    if project or variant or (provenance or {}).get("run_manifest_name"):
+        store = variant_store()
+    else:
+        # A CSV alone can have a companion manifest, but need not have a workspace.
+        try:
+            store = variant_store()
+        except (ValueError, RuntimeError, FileNotFoundError):
+            store = None
+    diagnostic_store = store if project or variant else None
     _diagnose = resolve_lazy_attr(globals(), "diagnose_simulation_csv", "pvsyst_auto.engineering.diagnostics")
     diag = _diagnose(
         target,
-        store=store,
+        store=diagnostic_store,
         project=project,
         variant=variant,
         thresholds=thresholds,
     )
-    gate_diag = _diagnose(target, store=store, project=project, variant=variant) if thresholds else diag
+    gate_diag = _diagnose(target, store=diagnostic_store, project=project, variant=variant) if thresholds else diag
     if scada_audit is not None or tx_thermal is not None:
         from pvsyst_auto.engineering.maintenance import enrich_diagnostics_with_om
 

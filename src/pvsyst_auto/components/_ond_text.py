@@ -75,6 +75,12 @@ def _cells(key, tail, row):
     # Ignore wiring notation, not extra voltage choices.
     if key == "VOutConv":
         tail = re.sub(r"[,，]?\s*3\s*W\s*\+\s*N\s*\+\s*PE", "", tail, flags=re.I)
+    # Strip only a parenthesized label alias before its delimiter. Numeric cells
+    # still have to consume the entire remainder and carry the correct unit.
+    if key in ("PNomConv", "VAbsMax"):
+        alias = re.match(r"\s*\(([^()\r\n]{1,30})\)\s*[:：=]", tail)
+        if alias and not re.fullmatch(_UNIT, alias[1].strip(), re.I):
+            tail = tail[alias.end():]
     heading = re.match(rf"[\s:：|]*(?:\(|\[)\s*({_UNIT})\s*[\])]", tail, re.I)
     if heading:
         tail = tail[heading.end():]

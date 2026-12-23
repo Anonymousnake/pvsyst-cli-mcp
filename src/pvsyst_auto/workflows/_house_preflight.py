@@ -148,6 +148,15 @@ def _prepare(store, components, request, *, resume=False, auto_layout_summary=No
         raise ValueError(" ".join(calendar["issues"]))
     refs = model_references(source_bytes)
     inventory = build_inventory(components, refs)
+    if zero_template and request.get("subarrays") and auto_layout_summary is None:
+        # Use synthesis-normalized circuit counts for caller-drawn roofs, too.
+        from dataclasses import replace
+        from pvsyst_auto.workflows.house_auto import _roof_electrical_options, verify_explicit_roof_subarrays
+        circuit = {}
+        verify_explicit_roof_subarrays(store, components, request, synth["subarrays"], None, circuit,
+                                       _roof_electrical_options(request), check_series=False)
+        if circuit.get("warnings"):
+            inventory = replace(inventory, warnings=(*inventory.warnings, *circuit["warnings"]))
     component_libraries, reference_names = {}, {}
     for kind in ("PAN", "OND"):
         names = sorted(name for (candidate, _), (name, _) in refs.items() if candidate == kind)

@@ -93,9 +93,14 @@ def _candidates(w, e, target, minimum, maximum, tolerance, audit):
     ports, kw = e['ports'], e['module_kw']
     lower = max(1, math.ceil(e['v_min'] / e['hot_vmp']))
     upper = min(100, math.floor(e['v_max'] / e['cold_vmp']), math.floor(e['v_abs'] / e['cold_voc']))
-    par_max = min(100, int(e['i_mppt']/e['hot_imp']), int(e['isc_mppt']/e['hot_isc']), int(e['idc']/(ports*e['hot_imp'])))
+    current_limit_par_max = min(int(e['i_mppt']/e['hot_imp']), int(e['isc_mppt']/e['hot_isc']),
+                                int(e['idc']/(ports*e['hot_imp'])))
+    par_max = min(100, current_limit_par_max)
     if not w.get('combiner_boxes') and e['connectors']:
-        par_max = min(par_max, e['connectors']//ports)
+        direct_cap = e['connectors']//ports
+        if direct_cap < current_limit_par_max:
+            audit['_direct_cap'] = direct_cap
+        par_max = min(par_max, direct_cap)
     audit.update(series_range=[lower, upper], max_parallel_per_mppt=par_max, physical_inverter_range=[1, 10000])
     if lower > upper or par_max < 1:
         raise ValueError('No valid string length or current/connector budget for the declared equipment')
@@ -212,6 +217,14 @@ def solve_wiring(store, *, pan_name, ond_name, target_dc_kw, wiring, **options):
         answer['issues'].append({'field':'wiring','message':str(exc)})
     finally:
         audit.pop('_divisors',None)
+        cap = audit.pop('_direct_cap', None)
+        # Every feasible group meets its locked counts, so an over-cap request
+        # (including one implied by module/series counts) also has no candidate.
+        if cap is not None and not audit['candidate_count']:
+            hint = (f"OND NbInputs={e['connectors']} caps direct strings per MPPT at {cap}. "
+                    "Set wiring.combiner_boxes to the actual number of external combiner boxes if present.")
+            audit['connector_cap_hint'] = hint
+            answer['issues'].append({'field':'wiring.combiner_boxes', 'message':hint})
     return answer
 
 

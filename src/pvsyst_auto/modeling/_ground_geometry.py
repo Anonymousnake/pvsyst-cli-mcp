@@ -100,11 +100,27 @@ def resolved_geometry(scope: str, layout: dict | None, width_m: float, height_m:
     flat = flat_layout(layout)
     pitch, rows = pitch_and_rows(scope, flat)
     gap = float(flat.get("spacing_y_m", 0.02))
-    chord = width_m if flat.get("module_orientation") == "landscape" else height_m
+    orientation = flat.get("module_orientation", "portrait")
+    chord = width_m if orientation == "landscape" else height_m
     width = collector_width_m(rows, chord, gap)
+    evidence: dict[str, Any] = {}
     if flat.get("collector_width_m") is not None and not resolve_utility_field_type(scope, flat)[1]:
         width = float(flat["collector_width_m"])
+        if not math.isfinite(chord) or chord <= 0 or not math.isfinite(gap) or gap < 0:
+            raise ValueError("Module chord must be positive and row spacing non-negative, both finite")
+        if "module_rows" not in flat or flat.get("_rows_from_width"):
+            rows = max(1, int(round((width + gap) / (chord + gap))))
+            evidence.update(module_rows_inferred=True, module_chord_m=chord)
+        else:
+            implied = collector_width_m(rows, chord, gap)
+            if abs(width - implied) > 0.5 * chord:
+                evidence["module_rows_width_mismatch"] = (
+                    f"Explicit module_rows={rows} ({orientation}) implies a collector width of {implied:.3f} m, "
+                    f"but collector_width_m is {width:.3f} m. Keeping NModInWidth={rows} "
+                    "for unlimited-shed electrical shading."
+                )
     result = {
+        **evidence,
         "module_rows": rows, "pitch_m": pitch, "spacing_y_m": gap, "collector_width_m": width,
         "gcr": ground_coverage_ratio(width, pitch, dome=scope == "ground_dome"),
     }

@@ -93,7 +93,7 @@ def _make_synthesized_workspace() -> tuple[Path, VariantStore, ComponentStore]:
     ond = synthesize_ond_from_datasheet(
         manufacturer="LabInv", model="Inv10K", pnom_ac_kw=10.0, pmax_ac_kw=11.0,
         vmpp_min_v=200.0, vmpp_max_v=850.0, vabs_max_v=1000.0,
-        nb_mppt=2, nb_inputs=4, idc_max_a=30.0, effic_max_pct=98.2, effic_euro_pct=97.8,
+        nb_mppt=2, nb_inputs=4, idc_max_a=50.0, effic_max_pct=98.2, effic_euro_pct=97.8,
     )[0]
     write_utf8_crlf(ws / "ComposPV" / "PVmodules" / "LabPV_440W.PAN", pan)
     write_utf8_crlf(ws / "ComposPV" / "Inverters" / "LabInv_10kW.OND", ond)

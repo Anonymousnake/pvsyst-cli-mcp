@@ -5,7 +5,7 @@ import math
 from pathlib import Path
 from typing import Any
 
-from pvsyst_auto.modeling._ground_geometry import flat_layout
+from pvsyst_auto.modeling._ground_geometry import flat_layout, resolve_utility_field_type, resolved_geometry
 from pvsyst_auto.modeling._resolve_pvc import _PVCOrientation, _PVCSolvedDesign, resolve_pvc_design
 from pvsyst_auto.modeling.contracts import DesignIntent, SolvedDesign
 from pvsyst_auto.modeling.diagnostics import PHYSICAL_INFEASIBLE, ModelingDiagnostic
@@ -98,6 +98,19 @@ def resolve_ground_design(store, *, spec: dict[str, Any], pan_info: dict[str, An
         and layout.get("dxf_name") is None
         and layout.get("gis_name") is None
     ):
+        rows = layout.get("module_rows")
+        if rows is None and layout.get("collector_width_m") is not None and not resolve_utility_field_type(scope, layout)[1]:
+            from pvsyst_auto.engineering.sizing import _resolve_loose_component
+            from pvsyst_auto.modeling.regular import ground_module_dimensions
+            from pvsyst_auto.pvobject import pan_validation_fields
+
+            # Reconcile slots with the width-derived rows, rather than letting grid
+            # factorization choose unrelated rows and then changing them after sizing.
+            _, _, pan_text = _resolve_loose_component(store.components, "PAN", pan_name)
+            dims = ground_module_dimensions(pan_validation_fields(pan_text))
+            rows = resolved_geometry(scope, layout, *dims)["module_rows"]
+            # The regular solver overlays its computed dimensions before binding geometry.
+            layout = {**layout, "_rows_from_width": True}
         return resolve_regular_fixed_design(
             store,
             pan_name=pan_name,
@@ -106,7 +119,7 @@ def resolve_ground_design(store, *, spec: dict[str, Any], pan_info: dict[str, An
             tilt_deg=float(spec.get("tilt") if spec.get("tilt") is not None else 20.0),
             azimuth_deg=float(spec.get("azimuth") if spec.get("azimuth") is not None else 0.0),
             locked_shed_count=layout.get("shed_count"),
-            locked_rows=layout.get("module_rows"),
+            locked_rows=rows,
             locked_cols=layout.get("module_columns"),
             auto_sizing=auto_opts,
             slot_policy=slot_policy,
@@ -331,7 +344,21 @@ def apply_ground_resolution(
         preview_scene_out.update(solved_design.preview_scene)
 
     updated = dict(spec)
-    updated["ground_layout"] = {**dict(spec.get("ground_layout") or {}), **backend_plan.ground_layout_overrides}
+    overrides = result["backend_plan"]["ground_layout_overrides"]
+    geometry = solved_design.resolved_layout
+    if geometry.get("module_rows_inferred"):
+        rows = geometry["module_rows"]
+        overrides["module_rows"] = rows
+        orientation = geometry.get("module_orientation", "portrait")
+        result["warnings"].append(
+            f"Inferred module_rows={rows} from collector_width_m={geometry['collector_width_m']:.3f} m, "
+            f"{orientation} module chord {geometry['module_chord_m']:.3f} m and row spacing "
+            f"{geometry['spacing_y_m']:.3f} m. Set ground_layout.module_rows explicitly to override "
+            f"NModInWidth={rows} for unlimited-shed electrical shading."
+        )
+    if geometry.get("module_rows_width_mismatch"):
+        result["warnings"].append(geometry["module_rows_width_mismatch"])
+    updated["ground_layout"] = {**dict(spec.get("ground_layout") or {}), **overrides}
     if solved_design.intent.source == "pvc" and spec.get("subarrays") is None:
         updated["subarrays"] = list(solved_design.subarrays)
     if updated.get("target_dc_kw") is None:

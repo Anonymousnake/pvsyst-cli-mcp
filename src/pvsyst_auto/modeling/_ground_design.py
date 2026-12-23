@@ -351,6 +351,39 @@ def resolve_generic_ground_design(
     return solved, bplan, [], raw_sugg
 
 
+def fast_lookup_explicit_components(store, spec: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Run only the component half of discovery for explicit, template-independent designs."""
+    if spec.get("template_project") or spec.get("variant"):
+        return None
+    selectors = [(kind, spec.get(key)) for kind, key in (("PAN", "module"), ("OND", "inverter"))]
+    if any(not isinstance(sel, dict) or not isinstance(sel.get("file_name"), str) or not sel["file_name"].strip()
+           for _, sel in selectors):
+        return None
+
+    # With a filename _resolve checks only the workspace/builtin paths, never the project catalog.
+    # Reuse the full discovery verifier, including identity filters and workspace shadowing.
+    from pvsyst_auto.engineering.review import _public, _resolve, _select
+    basic = {"status": "ready", "candidates": {"templates": []}, "issues": [], "warnings": [],
+             "fast_direct_lookup": True,
+             "selection_rule": "Explicit loose filenames and declared identities; no project template was inspected."}
+    components = {}
+    try:
+        for kind, sel in selectors:
+            manufacturer, model = sel.get("manufacturer") or "", sel.get("model") or ""
+            if not isinstance(manufacturer, str) or not isinstance(model, str):
+                return None
+            candidates = _resolve(store.components, kind, sel["file_name"], manufacturer, model, basic)
+            basic["candidates"][kind] = [_public(item) for item in candidates]
+            selected = _select(kind, candidates, basic)
+            if selected is None or basic["issues"]:
+                return None
+            components[kind] = _public(selected)
+    except (ValueError, OSError, KeyError):
+        return None
+    basic.update(selected=components, resolved_components=components)
+    return basic, components
+
+
 def preflight_digest_guard(
     store,
     *,
@@ -380,37 +413,7 @@ def preflight_digest_guard(
         result["modeling_diagnostics"] = [diag.to_dict()]
         result["issues"].append(diag.to_issue())
         return True, None
-    def _fast_components() -> tuple[dict[str, Any], dict[str, Any]] | None:
-        mod_s, inv_s = spec.get("module") or {}, spec.get("inverter") or {}
-        pan_fn = mod_s.get("file_name") if isinstance(mod_s, dict) else None
-        ond_fn = inv_s.get("file_name") if isinstance(inv_s, dict) else None
-        if not (isinstance(pan_fn, str) and pan_fn.strip() and isinstance(ond_fn, str) and ond_fn.strip()):
-            return None
-        try:
-            from pvsyst_auto.components.store import electrical_inventory
-            from pvsyst_auto.engineering.sizing import _resolve_loose_component
-            out_comps: dict[str, Any] = {}
-            for kind, fn in (("PAN", pan_fn.strip()), ("OND", ond_fn.strip())):
-                c_path, c_lib, c_text = _resolve_loose_component(store.components, kind, fn)
-                raw = store.components._read(c_path)
-                if raw.decode("utf-8-sig") != c_text:
-                    raise ValueError(f"{kind} changed during design lookup")
-                insp = store.components._inspect(kind, raw)
-                out_comps[kind] = {
-                    "name": Path(c_path).name,
-                    "library": c_lib,
-                    "manufacturer": insp.get("manufacturer") or "",
-                    "model": insp.get("model") or "",
-                    "path": str(c_path),
-                    "sha256": insp["sha256"],
-                    "electrical": electrical_inventory(kind, c_text),
-                }
-            basic_fast = {"status": "ready", "selected": out_comps, "resolved_components": out_comps, "fast_direct_lookup": True}
-            return basic_fast, out_comps
-        except Exception:
-            return None
-
-    fast_hit = _fast_components()
+    fast_hit = fast_lookup_explicit_components(store, spec)
     if fast_hit is not None:
         basic, components = fast_hit
     else:

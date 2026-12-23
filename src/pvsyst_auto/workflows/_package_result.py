@@ -3,7 +3,7 @@ from __future__ import annotations
 from pvsyst_auto.contracts.evidence import with_evidence
 
 from pvsyst_auto.workflows._handover_files import Workspace, delivery_filename
-from pvsyst_auto.workflows.engineering_delivery import build_delivery
+from pvsyst_auto.workflows.engineering_delivery import GREENFIELD_PACKAGE_FLAGS, build_delivery
 
 
 def delivery_preflight(store,filename,dry_run):
@@ -50,7 +50,7 @@ def finish_delivery(store,result,spec,filename,*,dry_run,verbose):
     if not verbose:
         result = compact_execution(result)
         delivery = {k:v for k,v in delivery.items() if k not in ('files','coverage','native_csv_context')}
-    result['delivery'] = delivery
+    result['delivery'] = {**GREENFIELD_PACKAGE_FLAGS, **delivery}
     if delivery.get('status') in ('partial','blocked') and result.get('status')=='completed':
         result['status'] = 'needs_review'
     return with_evidence(result)
@@ -58,8 +58,24 @@ def finish_delivery(store,result,spec,filename,*,dry_run,verbose):
 
 def compact_execution(result):
     keep = ('evidence_status','simulation_status','status','stage','phase','dry_run','issues','warnings','metrics','native_consumption_verified',
-            'design_digest','artifacts','working_project','variant','recovery','design_summary','iteration','delivery')
+            'design_digest','artifacts','working_project','working_variant','variant','loss_provenance','exported_columns',
+            'exported_column_count','recovery','design_summary','iteration','delivery')
     out = {k:v for k,v in result.items() if k in keep}
+    if any(key in result for key in ('scene_summary', 'capacity_summary', 'auto_layout_summary',
+                                     'scene_preflight', 'wiring_summary', 'plan')):
+        # Use the house inventory aliases before discarding the unabridged plan.
+        # Only copy scalar labels, never geometry or module/string mappings.
+        from pvsyst_auto._response_compact import _house_summaries
+        projection = dict(result)
+        _house_summaries(projection)
+        for key in ('scene_summary', 'capacity_summary'):
+            summary = {}
+            for source in (projection.get(key), result.get(key)):
+                if isinstance(source, dict):
+                    summary.update({k: v for k, v in source.items() if type(v) in (bool, int, float, str)
+                                    and (not isinstance(v, str) or len(v) <= 512)})
+            if summary:
+                out[key] = summary
     if (facts := result.get('design_facts')) and 'facts' in facts:
         from pvsyst_auto.workflows._input_resolution import summarize_sources
         out['design_facts'] = summarize_sources(facts)

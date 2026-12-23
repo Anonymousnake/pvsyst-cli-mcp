@@ -593,11 +593,11 @@ def build_roof_candidate(
     }
     combiner_warnings: list[str] = []
     if inv_limits.get("external_combiner_capable") and any(
-        int(s["n_string_ch"]) > int(s["n_inverter"]) for s in house_subarrays
+        int(s["n_string_ch"]) > int(s["n_inverter"]) * int(inv_limits["nb_inputs"]) for s in house_subarrays
     ):
         tot_s = sum(int(s["n_string_ch"]) for s in house_subarrays)
         combiner_warnings.append(
-            f"External DC combiner required: {tot_s} parallel strings feed {phys_inv_count} x 1 declared DC input on "
+            f"External DC combiner required: {tot_s} parallel strings feed {phys_inv_count} x {inv_limits['nb_inputs']} declared DC input(s) on "
             f"{ond_name} (validated against declared IDCMax={inv_limits['idc_max_a']:g} A)."
         )
     return {

@@ -644,8 +644,6 @@ def run_utility_design(
                 variables.append("viGlobShd")
             if scope == "ground_tracker":
                 variables.extend(["viPhiAng", "viPlTilt"])
-            if partition_enabled:
-                variables.append("viShdElec")
             if bifacial_enabled:
                 variables.extend(BIFACIAL_EXTRA_VARS)
             if trf_spec:
@@ -654,6 +652,11 @@ def run_utility_design(
                 variables.extend(["viDiffHor", "viT_Amb"])
             from pvsyst_auto.workflows._effects import effect_variables, record_effects
             native = store.inspect_parameters(new_project, variant)
+            # Read the synthesized Sheds flag (also respects per-orientation overrides).
+            shed_effect = any(v.get("FieldType") == "Sheds" and v.get("UsesElectricalEffect") == "True"
+                              for v in (o["values"] for o in native["orientations"]))
+            if partition_enabled or shed_effect:
+                variables.append("viShdElec")
             # Only a single, front-only orientation admits this plant-wide comparison.
             reference_kw = None
             if (not bifacial_enabled and len(native.get('orientations') or []) == 1

@@ -21,7 +21,7 @@ from pvsyst_auto.modeling.patch import (
     diff_obstacles,
     validate_edit_payload,
 )
-from pvsyst_auto.project.paths import variant_id, workspace_file, write_json as _save
+from pvsyst_auto.project.paths import is_reparse_point, variant_id, workspace_file, write_json as _save
 from pvsyst_auto.workflows._effects import effect_variables, record_effects
 from pvsyst_auto.workflows._house_assets import (
     compatibility_fields, inventory_for_record, model_references, verify_inventory,
@@ -52,7 +52,73 @@ def _normalize_house_request(req):
         out = {k: v for k, v in out.items() if k != "scene_import_method"}
     if "wiring_mode" in out and out.get("wiring_mode") in ("existing", None):
         out = {k: v for k, v in out.items() if k != "wiring_mode"}
+    if out.get("purpose") == "new_design":
+        out = {k: v for k, v in out.items() if k != "purpose"}  # Compatible with pre-v0.89 checkpoints.
+    if "weather_manifest_name" in out and out["weather_manifest_name"] is None:
+        out = {k: v for k, v in out.items() if k != "weather_manifest_name"}
     return out
+
+
+def _weather_receipt(store, name, plan):
+    """Bind a bounded weather record to the resolved files, including inherited source inputs."""
+    path = workspace_file(store.workspace, "Results", name, ".json")
+    folder = Path(store.workspace) / "Results"
+    if is_reparse_point(folder) or is_reparse_point(folder / name):
+        raise ValueError("Linked weather manifest or Results directory is not allowed")
+    if not path.is_file():
+        raise ValueError(f"Weather manifest not found: {name}")
+    with path.open("rb") as stream:
+        raw = stream.read(256 * 1024 + 1)
+    if len(raw) > 256 * 1024:
+        raise ValueError("Weather manifest exceeds 256 KiB")
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("Weather manifest must contain a JSON object")
+    if data.get("status") not in (None, "prepared", "needs_review") or data.get("source_preserved") is False:
+        raise ValueError("Weather manifest does not describe prepared, unchanged weather")
+    def section(obj, key):
+        child = obj.get(key, {})
+        if not isinstance(child, dict):
+            raise ValueError(f"Weather manifest {key} must be an object")
+        return child
+
+    created, artifacts = section(data, "created_files"), section(data, "artifacts")
+    for key, actual, asset_folder in (("met", plan["met"], "Meteo"), ("sit", plan["site"], "Sites")):
+        asset = section(created, key)
+        aliases = ("sit_name", "site_name") if key == "sit" else ("met_name",)
+        names = [data[k] for k in aliases if k in data]
+        if key in created:
+            names.append(asset["name"])
+        if key in artifacts:
+            names.append(Path(artifacts[key]).name)
+        if any(not isinstance(value, str) or value.casefold() != actual.casefold() for value in names):
+            raise ValueError(f"Weather manifest {key.upper()} differs from house input {actual}")
+        if key == "met" and not names:
+            raise ValueError("Weather manifest does not identify its MET")
+        if "sha256" in asset and asset["sha256"] != fingerprint(workspace_file(
+                store.workspace, asset_folder, actual, "." + key)):
+            raise ValueError(f"Weather manifest {key.upper()} digest differs from house input")
+    # prepare_weather stores the original CSV label in inspection.metadata rather than source.name.
+    label = section(section(data, "inspection"), "metadata").get("#Data Source")
+    provider = data.get("provider")
+    if isinstance(provider, dict):
+        provider = provider.get("name")
+    source, kind = data.get("source"), data.get("source_type")
+    if isinstance(source, dict):
+        kind = kind or source.get("source_type")
+        provider = provider or source.get("provider")
+        source = source.get("source")
+    if not isinstance(source, str):
+        source = label or kind or provider
+    if not all(value is None or isinstance(value, str) for value in (provider, source, kind)):
+        raise ValueError("Weather manifest provider/source/source_type must be text")
+    labels = " ".join(s.casefold() for s in (provider, source, label) if isinstance(s, str))
+    if not provider and ("open-meteo" in labels or "open_meteo" in labels):
+        provider = "open_meteo"
+    if not kind and "era5" in labels:
+        kind = "reanalysis_era5"
+    return path, {"manifest_name": name, "met_name": plan["met"], "sit_name": plan["site"],
+                  "provider": provider, "source": source, "source_type": kind, "year": data.get("year")}
 
 
 def _public(record):
@@ -99,6 +165,7 @@ def _annual(csv_path, pdf_path, request, plan, variant, *, require_pdf=True, gen
         if units.get(column) not in permitted:
             raise ValueError(f"Native house output lacks {column} with units {permitted}")
     rows = 0
+    headers: list[str] = []
     for headers, row in iter_result_csv(csv_path, strict=True):
         if any(not isinstance(value, (int, float)) or not math.isfinite(value) for value in row[1:]):
             raise ValueError("Native house output contains missing/nonfinite numeric data")
@@ -114,7 +181,7 @@ def _annual(csv_path, pdf_path, request, plan, variant, *, require_pdf=True, gen
         electrical = {"electrical_shading_output": {"column": "ShdElec", "unit": units["ShdElec"]}}
     diagnostics = compact_diagnostics_summary(diagnose_simulation_csv(csv_path))
     return {"metrics": metrics, "diagnostics": diagnostics, "native_context": context,
-            "numeric_columns": len(headers) - 1, **electrical,
+            "numeric_columns": len(headers) - 1, "exported_columns": [str(c) for c in headers[1:129]], **electrical,
             **({"simulated_year": summary_year} if generic_reference and summary_year != request["year"] else {}),
             "hourly_rows": rows, "shading_output": {"column": "GlobShd", "unit": units["GlobShd"]},
             "native_roof_hourly_outputs": {column: {"unit": unit, metric: round(totals[column] * scale, 6)}
@@ -153,7 +220,8 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
         # Only the public copy may contain the audit, never the persisted record.
         public = {**_public(state), **diagnostics, **overrides}
         if isinstance(roof := state.get("roof_evidence"), dict):
-            ledger = build_loss_provenance(request, flow="rooftop", metrics=state.get("metrics"))
+            ledger = build_loss_provenance(request, purpose=request.get("purpose", "new_design"),
+                                           flow="rooftop", metrics=state.get("metrics"))
             public["loss_provenance"] = ledger
             if verbose:  # The compact response carries the full receipt once, within the wire budget.
                 public["roof_evidence"] = {**roof, "loss_provenance": ledger}
@@ -171,6 +239,8 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 )
             explicit_string_layout = isinstance(request, dict) and request.get("string_layout") is not None
             request = _normalize_house_request(request)
+            if request.get("purpose", "new_design") not in ("new_design", "as_built"):
+                raise ValueError("House purpose must be new_design or as_built")
             if "coordinate_frame" in request or "geometry_audit" in request:
                 raise ValueError("coordinate_frame and geometry_audit are response-only fields")
             if request.get("auto_layout") is not None:
@@ -254,6 +324,10 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 generic_reference = False
             zero_template = synth_payload is not None
             sources = {key: path for key, path in paths.items() if key in ("source_project", "source_variant", "site", "met", "pan", "ond")}
+            weather_receipt = None
+            if (wname := request.get("weather_manifest_name")) is not None:
+                weather_path, weather_receipt = _weather_receipt(store, wname, plan)
+                sources["weather_manifest"] = weather_path
             if resume:
                 if paths["manifest"].stat().st_size > 32 * 1024 * 1024:
                     raise ValueError("House checkpoint exceeds 32MB")
@@ -338,6 +412,10 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
             for warning in (*calendar["warnings"], *(inventory.warnings if inventory is not None else ())):
                 if warning not in record["warnings"]:
                     record["warnings"].append(warning)
+            if weather_receipt is not None:
+                record["weather_provenance"] = weather_receipt
+                if weather_receipt["source_type"]:
+                    record["weather_source"] = weather_receipt["source_type"]
             record["plan"] = plan
             record["roof_evidence"] = roof_evidence
             for _meta_key in ("design_digest", "scene_summary", "projection_reports", "wiring_fidelity", "wiring_summary"):
@@ -571,6 +649,13 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                                    or inventory.retrospective_evidence_incomplete
                                    or diag_needs_review or (verified.get('diagnostics') or {}).get('needs_review')) else "completed",
                               phase="completed", stage="completed")
+                if request.get("purpose") == "as_built":
+                    ledger = build_loss_provenance(request, purpose="as_built", flow="rooftop", metrics=verified["metrics"])
+                    if ledger["as_built_loss_confirmation_required"]:
+                        record["status"] = "needs_review"
+                        warning = "Confirm as-built loss assumptions before relying on the modeled yield."
+                        if warning not in record["warnings"]:
+                            record["warnings"].append(warning)
                 record["artifacts"].update(csv=str(csv_path))
                 if require_pdf:
                     record["artifacts"]["pdf"] = str(pdf_path)

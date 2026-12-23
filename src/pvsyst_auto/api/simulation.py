@@ -436,6 +436,36 @@ def pvsyst_run_simulation(
     )
 
 
+_SIMULATION_MIRRORS = frozenset((
+    "design_evidence", "loss_provenance", "physical_effects", "selected", "scene_summary", "metrics",
+    "exported_columns", "utility_summary", "design_summary", "weather_comparison",
+))
+
+
+def _same_json(left, right):
+    # Python considers False == 0 even inside nested objects; those are different wire values.
+    if left is right:
+        return True
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_same_json(v, right[k]) for k, v in left.items())
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_same_json(a, b) for a, b in zip(left, right))
+    return left == right
+
+
+def _deduplicate_simulation_preview(result: dict) -> dict:
+    """Remove only exact mirrors at the response boundary; leave packaging inputs intact."""
+    preview = result.get("preview")
+    if not isinstance(preview, dict) or not isinstance(sim := preview.get("simulation"), dict):
+        return result
+    duplicate = {key for key in _SIMULATION_MIRRORS.intersection(sim, result) if _same_json(sim[key], result[key])}
+    if not duplicate:
+        return result
+    return {**result, "preview": {**preview, "simulation": {k: v for k, v in sim.items() if k not in duplicate}}}
+
+
 def _simulate_design_sync(
     spec: SingleDesignRequest,
     *,
@@ -471,8 +501,10 @@ def _simulate_design_sync(
                 raise ValueError('Delivery requires an executable project design')
             result,chosen = execute(raw,dry_run),raw
         if delivery:
-            return finish_delivery(store,result,chosen,delivery,dry_run=dry_run,verbose=verbose)
-        return with_evidence(result if verbose else compact_execution(result))
+            result = finish_delivery(store,result,chosen,delivery,dry_run=dry_run,verbose=verbose)
+        else:
+            result = with_evidence(result if verbose else compact_execution(result))
+        return result if verbose else _deduplicate_simulation_preview(result)
     spec_dict = spec.model_dump(exclude_none=True)
     input_report = None
     device_options = spec_dict.pop("device_check", None)
@@ -594,7 +626,7 @@ def _simulate_design_sync(
                 preview_html_name=preview_html_name, workspace=ws, spec=eff_spec, prep_result=res, overwrite=False,
                 solved_preview_scene=(solved_preview_scene or None),
             ))
-    return with_evidence(res)
+    return with_evidence(res if verbose else _deduplicate_simulation_preview(res))
 
 
 @categorized_tool(meta={"ui": {"resourceUri": "ui://pvsyst/preview/latest"}})

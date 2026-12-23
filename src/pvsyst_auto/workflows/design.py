@@ -438,8 +438,9 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
             template_project=spec.get("template_project") or project, variant=spec.get("variant") or member,
             capacity=flat_capacity, tilt=tilt if tilt is not None else 20.0)
     pre_res = None
+    if is_utility:
+        from pvsyst_auto.modeling._ground_design import fast_lookup_explicit_components, preflight_digest_guard
     if scope in UTILITY_SCOPES:
-        from pvsyst_auto.modeling._ground_design import preflight_digest_guard
         dg_blk, pre_res = preflight_digest_guard(store, spec=spec, discover_fn=discover, result=result, preview_scene_out=preview_scene_out, verbose=verbose, compact_fn=_compact_discovery)
         if dg_blk: return _stop(result, "design_envelope")
     native, error = _native_preflight(cli, mode, prepare_only=prepare_only, allow_window_creation=allow_window_creation)
@@ -452,7 +453,8 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
         basic, components, spec, utility_plan, auto_sizing_review = pre_res["basic"], pre_res["components"], pre_res["spec"], pre_res["utility_plan"], pre_res["auto_sizing_review"]
         fallback = False
     else:
-        basic, stopped = _phase(result, "discovery", lambda: discover(None))
+        fast = fast_lookup_explicit_components(store, spec) if is_utility else None
+        basic, stopped = _phase(result, "discovery", lambda: fast[0] if fast is not None else discover(None))
         if stopped is not None: return stopped
         result["preview"]["discovery"] = basic if verbose else _compact_discovery(basic)
         resolved = basic.get("resolved_components") or {}
@@ -799,7 +801,8 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
     for k in ("design_temperatures_c", "project_temperatures_c", "weather_comparison", "weather_provenance",
               "physical_effects", "native_meter_coverage", "report_status", "simulation_status", "preserved_csv",
               "diagnostics", "bifacial_metrics", "electrical_shading_metrics", "utility_summary", "shading_outcome", "p50_p90",
-              "generated_meteo", "generated_meteo_sha256", "synthetic_rebind_verified", "loss_baseline_disclosure"):
+              "generated_meteo", "generated_meteo_sha256", "synthetic_rebind_verified", "loss_baseline_disclosure",
+              "exported_columns", "exported_column_count"):
         if simulation.get(k) is not None: result[k] = simulation[k]
     result["recovery"] = list(simulation.get("recovery") or [])
     _inherit(result, simulation, phase_name)

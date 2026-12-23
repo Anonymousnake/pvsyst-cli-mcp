@@ -155,13 +155,28 @@ _COUNT_WORD = re.compile(r"(?:count|mppts?|mppt trackers?|(?:dc )?inputs?|string
                          r"cells?|diodes?|phases?|pcs|units?)", re.I | re.ASCII)
 
 
+_COUNT_PHRASE = re.compile(r"(?P<prefix>(?:[a-z]+(?:-[a-z]+)* ){1,2})" + _COUNT_WORD.pattern,
+                           re.I | re.ASCII)
+_DIMENSION_WORDS = ((set(UNIT_FORMS) - {"count", "cells", "strings"}) | {u.casefold() for u in CASE_SENSITIVE_UNIT_FORMS}
+                    | set("kv mv ma ka kva va cm km nm g mg c f k hz khz mhz ghz s ms h bar pa kpa "
+                          "vdc vac amp amps ampere amperes volt volts watt watts kilowatt kilowatts megawatt "
+                          "megawatts meter meters metre metres millimeters millimetres kilograms degrees celsius fahrenheit hertz".split()))
+
+
+def _count_token(token):
+    if _COUNT_WORD.fullmatch(token):
+        return True
+    phrase = _COUNT_PHRASE.fullmatch(token)
+    return bool(phrase and not _DIMENSION_WORDS.intersection(re.findall(r"[a-z]+", phrase["prefix"].lower())))
+
+
 def _unit_matches(expected, token, *, strict_lexer: bool = True):
     """A unit token matches only by explicit literal alias; nothing is converted.
 
     An integer count may be bare or use a counting noun. Ratios and
     dimensional quantities still require literal unit evidence.
     """
-    if expected == "count" and isinstance(token, str) and (token == "" or _COUNT_WORD.fullmatch(token)):
+    if expected == "count" and isinstance(token, str) and (token == "" or _count_token(token)):
         return True
     normalized = _normalize_unit(token)
     if not normalized:
@@ -305,7 +320,7 @@ def _unit_token_follows_number(text, value_token, unit_token, *, strict_lexer: b
             if unit_start < end:
                 continue
             gap = text[end:unit_start]
-            if not gap.strip() or (expected_unit == "count" and gap == "-" and _COUNT_WORD.fullmatch(unit_token)):
+            if not gap.strip() or (expected_unit == "count" and gap == "-" and _count_token(unit_token)):
                 return True
             if allow_dim_chain and _DIM_CHAIN_RE.fullmatch(gap):
                 return True
