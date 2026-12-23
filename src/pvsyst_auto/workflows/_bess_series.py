@@ -65,6 +65,7 @@ def load_baseline_series(
         has_etogrid = "EToGrid" in idx
         has_esolar = "E_Solar" in idx
         has_efrgrid = "EFrGrid" in idx
+        has_signed_net = "E_Grid" in idx
         has_clipping_col = bool(load_clipping and "IL_Pmax" in idx)
         n_rows = table.n_rows
         step_sec = table.regular_step_sec if table.regular_step_sec is not None else 3600
@@ -76,6 +77,7 @@ def load_baseline_series(
         pv_kw = array("d", [0.0]) * n_rows
         clipped_kw = array("d", [0.0]) * n_rows
         load_kw = array("d", [0.0]) * n_rows
+        night_aux_kw = array("d", [0.0]) * n_rows
         imp_rates = array("d", [0.0]) * n_rows
         exp_rates = array("d", [0.0]) * n_rows
         if has_clipping_col:
@@ -169,6 +171,22 @@ def load_baseline_series(
                 imp_rates[i] = imp_r
                 exp_rates[i] = exp_r
 
+        if not has_load_col:
+            if has_efrgrid:
+                aux_arr = table.column("EFrGrid")
+                aux_scale = reader.col_kw_scale("EFrGrid", dt_hours)
+                for i in range(n_rows):
+                    av = aux_arr[i]
+                    if _isfinite(av) and av > 0.0:
+                        night_aux_kw[i] = av * aux_scale
+            elif has_signed_net:
+                eg_arr = table.column("E_Grid")
+                eg_scale = reader.col_kw_scale("E_Grid", dt_hours)
+                for i in range(n_rows):
+                    ev = eg_arr[i]
+                    if _isfinite(ev) and ev < 0.0:
+                        night_aux_kw[i] = -ev * eg_scale
+
         if return_stamps or ext_mode == "hourly_csv":
             pv_stamps = list(table.iter_timestamps())
         if ext_mode == "hourly_csv":
@@ -183,7 +201,7 @@ def load_baseline_series(
         start_sec_meta = None
         step_sec_meta = None
         pv_col = None
-        has_load_col = has_etogrid = has_esolar = has_efrgrid = has_clipping_col = False
+        has_load_col = has_etogrid = has_esolar = has_efrgrid = has_signed_net = has_clipping_col = False
         months = array("B")
         hours = array("B")
         day_keys = array("I")
@@ -192,6 +210,7 @@ def load_baseline_series(
         pv_kw = array("d")
         clipped_kw = array("d")
         load_kw = array("d")
+        night_aux_kw = array("d")
         imp_rates = array("d")
         exp_rates = array("d")
 
@@ -204,6 +223,7 @@ def load_baseline_series(
                 has_etogrid = "EToGrid" in idx
                 has_esolar = "E_Solar" in idx
                 has_efrgrid = "EFrGrid" in idx
+                has_signed_net = "E_Grid" in idx
                 has_clipping_col = bool(load_clipping and "IL_Pmax" in idx)
 
             csv_l_kw = max(0.0, reader.cell_kw(row, "E_User", dt_hours)) if has_load_col else 0.0
@@ -239,9 +259,19 @@ def load_baseline_series(
             hours.append(stamp.hour)
             day_keys.append(stamp.toordinal())
             weekends.append(is_wknd)
+            if not has_load_col:
+                if has_efrgrid:
+                    aux_kw = max(0.0, reader.cell_kw(row, "EFrGrid", dt_hours))
+                elif has_signed_net:
+                    aux_kw = max(0.0, -reader.cell_kw(row, "E_Grid", dt_hours))
+                else:
+                    aux_kw = 0.0
+            else:
+                aux_kw = 0.0
             pv_kw.append(p_kw)
             clipped_kw.append(max(0.0, reader.cell_kw(row, "IL_Pmax", dt_hours)) if has_clipping_col else 0.0)
             load_kw.append(l_kw)
+            night_aux_kw.append(aux_kw)
             imp_rates.append(imp_r)
             exp_rates.append(exp_r)
 
@@ -276,6 +306,12 @@ def load_baseline_series(
             max_load = l_kw
     y1_energy_kwh = sum(pv_kw) * dt_h
     peak_pv_ac_kw = max(pv_kw) if pv_kw else 0.0
+    if not has_load_col and len(night_aux_kw) == len(pv_kw):
+        night_aux_kwh = math.fsum(night_aux_kw) * dt_h
+        night_aux_import_cost = math.fsum(a * r for a, r in zip(night_aux_kw, imp_rates)) * dt_h
+    else:
+        night_aux_kwh = 0.0
+        night_aux_import_cost = 0.0
 
     return {
         "rows": reader.rows_count,
@@ -295,6 +331,8 @@ def load_baseline_series(
         "base_month_peaks": base_month_peaks,
         "max_load": max_load,
         "y1_energy_kwh": y1_energy_kwh,
+        "night_aux_kwh": night_aux_kwh,
+        "night_aux_import_cost": night_aux_import_cost,
         **({"pv_stamps": pv_stamps} if return_stamps else {}),
         **({"spot_price_summary": spot_stats} if spot_stats is not None else {}),
     }

@@ -506,7 +506,7 @@ def register_guidance(server, active_tools: Collection[str] | None = None, *, ru
         return json.dumps({"configured": True, "workspace": str(ws), "components": catalog}, ensure_ascii=False, indent=2)
 
     @server.resource("pvsyst://workspace/results", name="pvsyst_workspace_results", title="Workspace Simulation Results & Reports",
-                     description="Recent CSV, PDF, HTML, JSON manifests, and ZIP handover packages in Results/ and UserHourly/.", mime_type="application/json")
+                     description="Recent CSV, PDF, HTML, XLSX, JSON manifests, and ZIP handover packages in Results/ and UserHourly/.", mime_type="application/json")
     def workspace_results_resource() -> str:
         ws = _active_workspace()
         if ws is None:
@@ -514,7 +514,7 @@ def register_guidance(server, active_tools: Collection[str] | None = None, *, ru
         entries = []
         for folder in ("Results", "UserHourly"):
             for p, info in _live_files(ws / folder):
-                if p.suffix.lower() in {".csv", ".pdf", ".html", ".json", ".zip"}:
+                if p.suffix.lower() in {".csv", ".pdf", ".html", ".xlsx", ".json", ".zip"}:
                     entries.append({"folder": folder, "name": p.name, "bytes": info.st_size, "mtime": round(info.st_mtime, 3)})
         entries.sort(key=lambda item: -item["mtime"])
         return json.dumps({"configured": True, "workspace": str(ws), "files": entries[:100]}, ensure_ascii=False, indent=2)

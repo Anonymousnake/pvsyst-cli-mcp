@@ -192,7 +192,8 @@ def _format_spot_sim_result(
     base_clip, clip_rec = raw["baseline_clipped_kwh"], raw["clipping_recovered_kwh"]
     clip_pct = (clip_rec / base_clip * 100.0) if base_clip > 1e-6 else 0.0
 
-    y1_post_cfd_benefit = float(raw["year1_energy_benefit"])
+    night_aux_cost = 0.0 if series.get("has_load") else float(series.get("night_aux_import_cost") or 0.0)
+    y1_post_cfd_benefit = float(raw["year1_energy_benefit"]) - night_aux_cost
     cfd_delta = float(raw.get("ppa_cfd_settlement_delta") or 0.0) if ppa_cfd is not None else 0.0
     y1_merchant_benefit = y1_post_cfd_benefit - cfd_delta
     cfd_info = None

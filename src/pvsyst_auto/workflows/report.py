@@ -551,11 +551,40 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
     html_bytes = excel_meta.pop("html_bytes", None)
     if prev_doc is not None and preview_3d_path is not None:
         preview_3d_path.parent.mkdir(parents=True, exist_ok=True); preview_3d_path.write_text(prev_doc, encoding="utf-8")
+    base_e_grid = float(parsed_scenarios[0]["stats"]["annual_e_grid_kwh"]) if parsed_scenarios else 0.0
+    scenario_summaries: list[dict[str, Any]] = []
+    for sc in parsed_scenarios:
+        e_grid_val = round(float(sc["stats"]["annual_e_grid_kwh"]), 2)
+        pr_ratio = sc["diagnostics"].get("weighted_pr")
+        if pr_ratio is None:
+            pr_ratio = sc["stats"].get("overall_weighted_pr")
+        dc_kw_val = sc.get("installed_dc_kw")
+        spec_yield = round(e_grid_val / float(dc_kw_val), 2) if (dc_kw_val is not None and float(dc_kw_val) > 0) else None
+        s_row: dict[str, Any] = {
+            "label": sc["label"],
+            "csv_name": sc["csv_name"],
+            "annual_e_grid_kwh": e_grid_val,
+            "annual_glob_inc_kwh_m2": sc["stats"].get("annual_glob_inc_kwh_m2"),
+            "pr_percent": round(float(pr_ratio) * 100.0, 2) if pr_ratio is not None else None,
+            "specific_yield_kwh_kwp": spec_yield,
+        }
+        if len(parsed_scenarios) > 1:
+            delta_kwh = round(e_grid_val - base_e_grid, 2)
+            s_row["delta_e_grid_kwh"] = delta_kwh
+            s_row["delta_e_grid_pct"] = round((delta_kwh / base_e_grid) * 100.0, 4) if base_e_grid > 0 else None
+        e_row = econ_by_label.get(sc["label"])
+        if e_row is not None and not suppress_econ:
+            fin = e_row.get("financials") or {}
+            s_row["year1_gross_benefit"] = fin.get("year1_gross_benefit")
+            s_row["npv"] = fin.get("npv")
+            s_row["irr_pct"] = fin.get("irr_pct")
+            s_row["lcoe"] = fin.get("lcoe")
+        scenario_summaries.append(s_row)
     out_res = {
         **binding_meta,
         "status": "generated", "dry_run": False, "report_path": str(out_path),
         "report_name": out_path.name, "bytes": html_bytes if html_bytes is not None else out_path.stat().st_size, "language": options.language,
-        "plotlyjs": options.plotlyjs, "scenario_count": len(parsed_scenarios), "chart_count": len(chart_sections),
+        "plotlyjs": options.plotlyjs, "scenario_count": len(parsed_scenarios), "scenario_summaries": scenario_summaries, "chart_count": len(chart_sections),
         "has_economics": econ_result is not None, "has_batch_sweep": fig_batch is not None,
         "has_p50_p90": fig_p50 is not None,
         "is_monthly_calendar": bool(financial_model and financial_model.is_monthly_calendar),

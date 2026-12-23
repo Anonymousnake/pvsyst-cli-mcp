@@ -108,7 +108,10 @@ def simulate_dc_coupled_dispatch(
     demand_savings, avg_peak_red = compute_demand_charge_savings(
         dc_cfg=dc_cfg, has_load=has_load, base_month_peaks=base_month_peaks, act_month_peaks=act_month_peaks,
     )
-    avoided = baseline_bill - actual_bill
+    night_aux_kwh = 0.0 if has_load else float(series.get("night_aux_kwh") or 0.0)
+    night_aux_cost = 0.0 if has_load else float(series.get("night_aux_import_cost") or 0.0)
+    grid_import_kwh += night_aux_kwh
+    avoided = baseline_bill - actual_bill - night_aux_cost
     y1_gross = export_rev + avoided + demand_savings
     y1_energy = pv_export_kwh + self_cons_kwh
     sc_pct = (self_cons_kwh / y1_energy * 100.0) if y1_energy > 0 else 0.0

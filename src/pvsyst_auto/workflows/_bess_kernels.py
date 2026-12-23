@@ -251,6 +251,8 @@ def sweep_bess_batch_opt(
         rs_cands,
     )
 
+    night_aux_kwh = 0.0 if has_load else float(series.get("night_aux_kwh") or 0.0)
+    night_aux_cost = 0.0 if has_load else float(series.get("night_aux_import_cost") or 0.0)
     out: list[dict[str, Any]] = []
     for (b_kwh, _pcs, strat, _ag), (scalars, act_month_peaks) in zip(jobs, raw_results):
         (
@@ -272,7 +274,8 @@ def sweep_bess_batch_opt(
         y1_demand_savings, avg_peak_red = compute_demand_charge_savings(
             dc_cfg, has_load, base_month_peaks, act_month_peaks,
         )
-        y1_energy_benefit = export_rev + (baseline_bill - actual_bill)
+        grid_import_kwh += night_aux_kwh
+        y1_energy_benefit = export_rev + (baseline_bill - actual_bill) - night_aux_cost
         eq_cycles = (bat_dis_dc_kwh / usable_kwh) if usable_kwh > 0.0 else 0.0
         sc_rate_pct = (self_cons_kwh / y1_energy_kwh * 100.0) if y1_energy_kwh > 0.0 else 0.0
         if strat == "tou_peak_shaving":

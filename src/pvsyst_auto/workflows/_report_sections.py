@@ -59,6 +59,8 @@ def _summarize_multi_csv_for_report(csv_paths: list[Path], weights: list[float])
     monthly_apk_kw = dict.fromkeys(range(1, 13), 0.0)
     monthly_pr_num = dict.fromkeys(range(1, 13), 0.0)
     monthly_pr_den = dict.fromkeys(range(1, 13), 0.0)
+    glob_inc_weighted_sum = 0.0
+    glob_inc_weight_total = 0.0
     loss_cols = ("EArray", "E_Grid", "EToGrid", "IL_Pmax", "IL_Vmax", "IL_Vmin", "IL_Imax", "ShdElec", "EGrdLim", "EUnused")
     loss_kwh_sums: dict[str, float] = {}
     loss_seen: set[str] = set()
@@ -79,6 +81,7 @@ def _summarize_multi_csv_for_report(csv_paths: list[Path], weights: list[float])
             has_load = any(m["has_load"] for m in per_meta)
             if has_load and any(m["has_load"] and not m["has_import"] and not m["has_solar"] and not m["has_signed_net"] for m in per_meta):
                 any_uninferable = True
+            glob_inc_weight_total = sum(w for m, w in zip(per_meta, weights) if "GlobInc" in m["idx"])
 
         step_load_kw, step_imp_kw = 0.0, 0.0
         for meta, w, (_, row_data, dt_k) in zip(per_meta, weights, items):
@@ -110,15 +113,19 @@ def _summarize_multi_csv_for_report(csv_paths: list[Path], weights: list[float])
                 monthly_pv_kwh[stamp.month] += w * e_exp
                 monthly_exp_kwh[stamp.month] += w * e_exp
 
-            if "PR" in idx and "GlobInc" in idx:
-                gi, pr = row_data[idx["GlobInc"]], row_data[idx["PR"]]
-                if isinstance(gi, (int, float)) and math.isfinite(gi) and gi > 0 and isinstance(pr, (int, float)) and math.isfinite(pr):
+            if "GlobInc" in idx:
+                gi = row_data[idx["GlobInc"]]
+                if isinstance(gi, (int, float)) and math.isfinite(gi) and gi > 0:
                     unit = reader_k.units.get("GlobInc", "")
                     if (info := IRRAD_UNIT_KIND.get(unit)) is None:
                         raise ValueError(f"GlobInc requires an irradiance or irradiation unit, got {unit!r}")
                     weight = w * gi * info[0] * (dt_k if info[1] else 1.0)
-                    monthly_pr_num[stamp.month] += weight * float(pr) * meta["pr_scale"]
-                    monthly_pr_den[stamp.month] += weight
+                    glob_inc_weighted_sum += weight
+                    if "PR" in idx:
+                        pr = row_data[idx["PR"]]
+                        if isinstance(pr, (int, float)) and math.isfinite(pr):
+                            monthly_pr_num[stamp.month] += weight * float(pr) * meta["pr_scale"]
+                            monthly_pr_den[stamp.month] += weight
         if has_load:
             monthly_bpk_kw[stamp.month] = max(monthly_bpk_kw[stamp.month], step_load_kw)
             monthly_apk_kw[stamp.month] = max(monthly_apk_kw[stamp.month], step_imp_kw)
@@ -139,6 +146,7 @@ def _summarize_multi_csv_for_report(csv_paths: list[Path], weights: list[float])
         "monthly_actual_peak_kw": [None if month_uninferable[m] else round(monthly_apk_kw[m], 2) for m in range(1, 13)],
         "monthly_pr_pct": [round((monthly_pr_num[m] / monthly_pr_den[m]) * 100.0, 2) if monthly_pr_den[m] > 0 else None for m in range(1, 13)],
         "overall_weighted_pr": round(overall_weighted_pr, 4) if overall_weighted_pr is not None else None,
+        "annual_glob_inc_kwh_m2": round(glob_inc_weighted_sum / glob_inc_weight_total, 2) if glob_inc_weight_total > 0 else None,
         "losses_kwh": {col: round(loss_kwh_sums[col], 2) for col in loss_cols if col in loss_seen},
         "annual_e_grid_kwh": round(sum(monthly_pv_kwh.values()), 2),
     }

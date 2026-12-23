@@ -246,7 +246,8 @@ def summarize_native_results(path, columns: tuple[str, ...]) -> dict:
                          "unit": unit, "missing_samples": span_samples - samples, "coverage": samples / span_samples,
                          "complete": complete, "file_complete": file_complete and complete,
                          "annual_complete": annual and complete, "observed_energy_kwh": observed,
-                         "energy_kwh": observed if file_complete and complete else None}
+                         "energy_kwh": observed if file_complete and complete else None,
+                         **({"mean_note": "Unweighted arithmetic mean across all rows (including nighttime zeros); use pvsyst_diagnose_results weighted_pr for irradiation-weighted annual PR."} if (name == "PR" and samples) else {})}
     return {"columns": headers, "rows": count, "first": str(first), "last": str(previous), "step_minutes": step,
             "expected_samples": expected, "missing_timestamp_samples": expected - count if expected is not None else None,
             "file_complete": file_complete, "annual_complete": annual, "summary": summary}

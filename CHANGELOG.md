@@ -2,6 +2,11 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.91.2 — Zero-BESS nighttime standby reconciliation, report JSON KPI summaries & `.xlsx` results discovery
+
+- **Zero-BESS / No-Load Nighttime Standby Accounting Parity (`workflows/{_bess_series,_bess_kernels,bess_dispatch,_bess_dc,_bess_spot}.py`)**: Fixed `BLIND-027` where `pvsyst_optimize_bess_sizing` clamped negative nighttime inverter standby `E_Grid` to zero on PV-only CSVs (`has_load=False`), causing `PV_Only_0kWh` Year-1 gross benefit and NPV to drift above `pvsyst_evaluate_economics` and `pvsyst_run_feasibility_study` by the standby grid import charge; preserved signed nighttime auxiliary import (`EFrGrid` / negative `E_Grid`) across columnar, streaming, AC, DC-coupled, and spot dispatch paths while remaining strictly neutral whenever a load column or external `load_profile` is present.
+- **Structured Report KPI Summaries, `.xlsx` Resource Listing & `PR` Mean Clarification (`workflows/{_report_sections,report}.py`, `api/context.py`, `results.py`)**: Fixed `BLIND-028` by returning concise per-scenario `scenario_summaries` (annual `E_Grid`, `GlobInc`, weighted `PR`, specific yield, multi-scenario deltas, and non-suppressed financial metrics) in `pvsyst_generate_report` JSON responses, including `.xlsx` workbooks in the `pvsyst://workspace/results` resource, and adding an explicit `mean_note` on `pvsyst_read_results` `PR` summaries pointing callers to irradiation-weighted `weighted_pr` in `pvsyst_diagnose_results`.
+
 ## v0.91.1 — Bare integer OND count binding, `Max DC Current` label matching & mixed `ground_dome` inverter orientation parity
 
 - **Bare Integer OND Count Binding & `Max DC Current` Matching (`components/{_ond_text,datasheet_extract,source_binding}.py`)**: Fixed `BLIND-025` where dimensionless OND integer count rows (`Number of MPPT: 1`, `DC Inputs: 12`, `Number of MPPTs | 4`) were extracted into `extracted_fields` but silently dropped during citation binding and reverted to defaults (`NbMPPT=2, NbInputs=4`); enabled intact bare-count binding across `:`/`=`/`|` tables while keeping dimensional units strictly guarded, matched `"Max DC Current (IDCMax): 900 A"` without matching per-MPPT current limits, and prioritized `per`-MPPT matching ahead of `IDCMax`.
