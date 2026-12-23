@@ -499,6 +499,8 @@ def publish_staged_report_files(
         ) as fh:
             fh.write(html_doc)
             tmp_html = Path(fh.name)
+        html_bytes = tmp_html.stat().st_size
+        excel_bytes: int | None = None
         if excel_path is not None:
             excel_path.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(
@@ -511,6 +513,7 @@ def publish_staged_report_files(
             if shard_bundle is not None:
                 kwargs["shard_bundle"] = shard_bundle
             excel_meta = generate_excel_workbook(output_path=tmp_xlsx, **kwargs)
+            excel_bytes = tmp_xlsx.stat().st_size
         pairs = [(tmp_html, html_path)]
         if tmp_xlsx is not None and excel_path is not None:
             pairs.append((tmp_xlsx, excel_path))
@@ -525,9 +528,8 @@ def publish_staged_report_files(
                             with tempfile.NamedTemporaryFile(
                                 dir=dst.parent, prefix=f".{dst.stem}.", suffix=f"{dst.suffix}.bak", delete=False,
                             ) as fb:
+                                fb.write(dst.read_bytes())
                                 bak = Path(fb.name)
-                            _safe_unlink(bak)
-                            os.replace(dst, bak)
                             backups.append((dst, bak))
                     for src, dst in pairs:
                         os.replace(src, dst)
@@ -553,8 +555,9 @@ def publish_staged_report_files(
         if publish_succeeded:
             for _, bak in backups:
                 _safe_unlink(bak)
+    excel_meta["html_bytes"] = html_bytes
     if excel_path is not None and excel_meta:
         excel_meta["excel_report_path"] = str(excel_path)
         excel_meta["excel_report_name"] = excel_path.name
-        excel_meta["excel_bytes"] = excel_path.stat().st_size
+        excel_meta["excel_bytes"] = excel_bytes if excel_bytes is not None else excel_path.stat().st_size
     return excel_meta

@@ -548,12 +548,13 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
         html_doc=doc, html_path=out_path, excel_path=excel_path, overwrite=options.overwrite,
         excel_kwargs=({"title": options.title, "language": options.language, "parsed_scenarios": parsed_scenarios, "primary": primary, "econ_result": econ_result, "financial": options.financial, "bess_optimization": options.bess_optimization, "display_ranking": display_ranking, "report_warnings": all_w, "financial_model": financial_model, "verification_gate": active_gate, "electrical_bom": options.electrical_bom, **({"meter_bundle": meter_bundle} if meter_bundle is not None else {})} if excel_path is not None else None),
     )
+    html_bytes = excel_meta.pop("html_bytes", None)
     if prev_doc is not None and preview_3d_path is not None:
         preview_3d_path.parent.mkdir(parents=True, exist_ok=True); preview_3d_path.write_text(prev_doc, encoding="utf-8")
     out_res = {
         **binding_meta,
         "status": "generated", "dry_run": False, "report_path": str(out_path),
-        "report_name": out_path.name, "bytes": out_path.stat().st_size, "language": options.language,
+        "report_name": out_path.name, "bytes": html_bytes if html_bytes is not None else out_path.stat().st_size, "language": options.language,
         "plotlyjs": options.plotlyjs, "scenario_count": len(parsed_scenarios), "chart_count": len(chart_sections),
         "has_economics": econ_result is not None, "has_batch_sweep": fig_batch is not None,
         "has_p50_p90": fig_p50 is not None,
