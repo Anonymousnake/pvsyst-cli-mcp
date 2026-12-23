@@ -2,6 +2,11 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.91.1 — Bare integer OND count binding, `Max DC Current` label matching & mixed `ground_dome` inverter orientation parity
+
+- **Bare Integer OND Count Binding & `Max DC Current` Matching (`components/{_ond_text,datasheet_extract,source_binding}.py`)**: Fixed `BLIND-025` where dimensionless OND integer count rows (`Number of MPPT: 1`, `DC Inputs: 12`, `Number of MPPTs | 4`) were extracted into `extracted_fields` but silently dropped during citation binding and reverted to defaults (`NbMPPT=2, NbInputs=4`); enabled intact bare-count binding across `:`/`=`/`|` tables while keeping dimensional units strictly guarded, matched `"Max DC Current (IDCMax): 900 A"` without matching per-MPPT current limits, and prioritized `per`-MPPT matching ahead of `IDCMax`.
+- **Mixed `ground_dome` Physical Inverter Orientation Ledger (`modeling/{_ground_design,electrical}.py`)**: Propagated paired dome face IDs `(1, 2)` into `build_physical_inverters` so `design_summary.physical_inverters[].orientations` accurately reports `[1, 2]` alongside the written `.VC0` (`NoOrientation=1, NoOrientation2=2`).
+
 ## v0.91.0 — CdTe thin-film PAN synthesis, verbatim non-hyphenated model & OND phase extraction, standalone house weather manifest, dome compaction & CI/release hardening
 
 - **CdTe Thin-Film (`mtCdTe`) PAN Support, Legacy 72-Cell Full-Cell Heuristic & Artifact SHA-256 Receipts (`components/{source_evidence,builder}.py`)**: Enabled cited `CdTe` / `CdS/CdTe` / `Cadmium Telluride` (`mtCdTe`) PAN synthesis end-to-end (deriving thin-film `NCelS = round(Voc / 0.85)`, `NCelP=1`, `NDiode=1`, `SubModuleLayout=slInLength` when omitted while preserving conflict and `mtCIS`/amorphous/perovskite/GaAs guards), extended full-cell `NCelP=1` defaults to legacy 72-cell polycrystalline and `<=385 W` / `<10.5 A` full-cell modules without half-cut hints, and exposed created `component_sha256` and `source_record_sha256` digests in `pvsyst_build_sourced_component` `artifacts` (using binary UTF-8 writes for cross-platform digest parity).

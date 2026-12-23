@@ -289,6 +289,7 @@ def resolve_generic_ground_design(
             for sa in subarrays
             for oid in (1, 2)
         ]
+        phys_subarrays = [{**sa, "orientation_ids": (1, 2)} for sa in subarrays]
     else:
         cluster_meta = [{
             "orientation_id": 1,
@@ -301,6 +302,7 @@ def resolve_generic_ground_design(
             "collector_area_m2": round(avail_slots * mod_area, 2),
         }]
         orient_subarrays = subarrays
+        phys_subarrays = subarrays
 
     orients = build_orientation_reconciliation(
         cluster_meta,
@@ -310,7 +312,7 @@ def resolve_generic_ground_design(
         source="regular",
     )
     phys_invs = build_physical_inverters(
-        subarrays,
+        phys_subarrays if not (isinstance(sub_orients, list) and sub_orients) else subarrays,
         ond_name=ond_name,
         pnom_ac_kw=pnom_ac_kw,
         mppt_per_inv=mppt_per_inv,

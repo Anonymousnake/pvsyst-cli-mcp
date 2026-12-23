@@ -26,8 +26,8 @@ _LABELS = {
     "NbInputs": r"(?:number|no\.?)\s+of\s+(?:dc\s+)?inputs|(?:total\s+)?dc\s+inputs|(?:dc\s+)?input\s+count",
     "VMppMin": r"minimum\s+mppt\s+voltage",
     "VMPPMax": r"maximum\s+mppt\s+voltage",
-    "IDCMax": rf"{_MAX}\s+(?:total\s+(?:dc\s+)?input|dc\s+input)\s+current|最大(?:直流)?总输入电流|最大(?:直流)?输入总电流",
-    "per": rf"{_MAX}\s+(?:dc\s+)?input current\s*(?:per|/)\s*mppt|每路\s*mppt\s*最大输入电流",
+    "per": rf"{_MAX}\s+(?:dc\s+)?(?:input\s+)?current\s*(?:per|/)\s*mppt|每路\s*mppt\s*最大输入电流",
+    "IDCMax": rf"{_MAX}\s+(?:total\s+(?:dc\s+)?input|dc(?:\s+input)?)\s+current|最大(?:直流)?总输入电流|最大(?:直流)?输入总电流",
     "phases": r"(?:number|no\.?)\s+of\s+phases|(?:ac\s+|grid\s+|output\s+)?phases?(?=\s*(?:[:=：|]|\d))|相数",
 }
 _ROWS = re.compile("|".join(f"(?P<{k}>{v}|{k})" for k, v in _LABELS.items()), re.I)
@@ -299,6 +299,7 @@ def extract_ond(text: str, model: str | None = None):
 def bindable(hit: Hit) -> bool:
     """Only emit literal citations. The binder never rescales or strips grouping."""
     value, unit, row, raw, token = hit
-    return bool(token and DECIMAL_LITERAL.fullmatch(raw) and Decimal(raw) == Decimal(str(value))
+    bare_count = (unit == "count" and token == "" and raw.isascii() and raw.isdigit())
+    return bool((token or bare_count) and DECIMAL_LITERAL.fullmatch(raw) and Decimal(raw) == Decimal(str(value))
                 and len(row) <= 4000 and _unit_matches(unit, token)
-                and _unit_token_follows_number(row, raw, token, strict_lexer=False, expected_unit=unit))
+                and _unit_token_follows_number(row, raw, token, strict_lexer=bare_count, expected_unit=unit))

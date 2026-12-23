@@ -267,11 +267,11 @@ def _bare_count_end(suffix):
     if noun and _COUNT_WORD.fullmatch(noun[1]):
         return True
     # A new, explicitly labeled field in a whitespace-normalized source.
-    label = re.match(r"\s+([A-Za-z_]\w*)\s*[:=]", suffix)
+    label = re.match(r"\s+([A-Za-z_]\w*)\s*[:=：|]", suffix)
     if (label and _normalize_unit(label[1]) == label[1]
             and label[1].casefold() not in UNIT_FORMS and label[1].casefold() not in _DIMENSION_WORDS):
         return True
-    multi_label = re.match(r"\s+([A-Za-z_][A-Za-z_.-]*(?:[ \t]+[A-Za-z_()/-]+){1,4})\s*[:=]", suffix)
+    multi_label = re.match(r"\s+([A-Za-z_][A-Za-z_.-]*(?:[ \t]+[A-Za-z_()/-]+){1,5})\s*[:=：|]", suffix)
     if multi_label:
         first = multi_label[1].split()[0].rstrip(".")
         if (len(first) >= 2 and _normalize_unit(first) == first

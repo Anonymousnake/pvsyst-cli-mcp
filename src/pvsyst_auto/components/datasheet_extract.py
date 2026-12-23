@@ -281,12 +281,13 @@ def extract_datasheet_draft(
     # Strict SourceTextRequest & SourceDeclarationRequest provenance contract
     declarations: list[dict[str, Any]] = []
     for k, (v, u, ex, val_txt, u_txt) in extracted.items():
-        bare_phase = (
-            ctype == "OND" and k == "phases" and u == "count" and u_txt == ""
-            and val_txt in ("1", "3") and ex in src_text_bounded
+        bare_count = (
+            u == "count" and u_txt == "" and val_txt.isascii() and val_txt.isdigit()
+            and (k != "phases" or val_txt in ("1", "3"))
+            and ex in src_text_bounded
             and _intact_bare_count(src_text_bounded, ex, val_txt)
         )
-        if not bare_phase:
+        if not bare_count:
             if ex not in src_text_bounded or (ctype == "OND" and not _ond_bindable(extracted[k])):
                 extra_meta.setdefault("metadata_only_fields", {})[k] = {
                     "value": v, "unit": u, "excerpt": ex, "source_value_text": val_txt,

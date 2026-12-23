@@ -8,6 +8,13 @@ from typing import Any
 from pvsyst_auto.modeling.contracts import OrientationReconciliation, PhysicalInverter
 
 
+def _subarray_orientations(sub: dict[str, Any]) -> tuple[int, ...]:
+    raw = sub.get("orientation_ids")
+    if isinstance(raw, (list, tuple)) and raw:
+        return tuple(sorted({int(x) for x in raw}))
+    return (int(sub.get("orientation_id", 1)),)
+
+
 def build_physical_inverters(
     subarrays: list[dict[str, Any]],
     *,
@@ -47,7 +54,7 @@ def build_physical_inverters(
                 shared_across_subarrays=False,
                 power_sharing_group_id=-1,
                 subarray_indices=(idx,),
-                orientations=(int(sub.get("orientation_id", 1)),),
+                orientations=_subarray_orientations(sub),
                 wired_modules=mods,
                 wired_dc_kw=dc_kw,
                 dc_ac_ratio=round(dc_kw / max(0.001, ac_kw), 4),
@@ -66,7 +73,7 @@ def build_physical_inverters(
         mods = sum(int(s["n_mod_serie"]) * int(s["n_string_ch"]) for _, s in members)
         dc_kw = round(mods * pnom_w / 1000.0, 3)
         ac_kw = round(unit_count * pnom_ac_kw, 4)
-        orients = tuple(sorted({int(s.get("orientation_id", 1)) for _, s in members}))
+        orients = tuple(sorted({oid for _, s in members for oid in _subarray_orientations(s)}))
         inverters.append(
             PhysicalInverter(
                 inverter_id=f"inv_shared_{ps_id}",
