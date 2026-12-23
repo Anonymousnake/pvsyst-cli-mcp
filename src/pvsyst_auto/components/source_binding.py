@@ -73,7 +73,7 @@ UNIT_FORMS = {
 _RELAXED_CN_UNITS = {
     "路": ("count", "strings"), "串": ("count", "strings", "cells"), "个": ("count",), "组": ("count",),
     "片": ("count", "cells"), "块": ("count", "cells"), "节": ("count", "cells"), "颗": ("count", "cells"),
-    "支": ("count",), "台": ("count",), "通道": ("count",), "次": ("cycles",), "循环": ("cycles",),
+    "支": ("count",), "台": ("count",), "通道": ("count",), "相": ("count",), "次": ("cycles",), "循环": ("cycles",),
     "年": ("years", "yr"), "瓦": ("W",), "千瓦": ("kW",), "兆瓦": ("MW",), "伏": ("V",), "伏特": ("V",),
     "安": ("A",), "安培": ("A",), "安时": ("Ah",), "千瓦时": ("kWh",), "度": ("kWh",), "瓦时": ("Wh",),
     "毫欧": ("mOhm",), "欧": ("Ohm",), "欧姆": ("Ohm",), "毫米": ("mm",), "米": ("m",),
@@ -257,16 +257,26 @@ _CN_LONGER_SUFFIX = {
 }
 
 
+_COUNT_HYPHENS = ("-", "\u2010", "\u2011", "\u2013")
+
+
 def _bare_count_end(suffix):
     if not suffix:
         return True
-    noun = re.match(r"(?:\s+|-)(mppt trackers?|dc inputs?|\w+)\b", suffix, re.I)
+    noun = re.match(r"(?:\s+|[\s]*[-\u2010\u2011\u2013][\s]*)(mppt trackers?|dc inputs?|\w+)\b", suffix, re.I)
     if noun and _COUNT_WORD.fullmatch(noun[1]):
         return True
     # A new, explicitly labeled field in a whitespace-normalized source.
     label = re.match(r"\s+([A-Za-z_]\w*)\s*[:=]", suffix)
-    if label and _normalize_unit(label[1]) == label[1] and label[1].casefold() not in UNIT_FORMS:
+    if (label and _normalize_unit(label[1]) == label[1]
+            and label[1].casefold() not in UNIT_FORMS and label[1].casefold() not in _DIMENSION_WORDS):
         return True
+    multi_label = re.match(r"\s+([A-Za-z_][A-Za-z_.-]*(?:[ \t]+[A-Za-z_()/-]+){1,4})\s*[:=]", suffix)
+    if multi_label:
+        first = multi_label[1].split()[0].rstrip(".")
+        if (len(first) >= 2 and _normalize_unit(first) == first
+                and first.casefold() not in UNIT_FORMS and first.casefold() not in _DIMENSION_WORDS):
+            return True
     return not re.match(r"[ \t]*[-\w%°/²]", suffix)
 
 
@@ -320,7 +330,7 @@ def _unit_token_follows_number(text, value_token, unit_token, *, strict_lexer: b
             if unit_start < end:
                 continue
             gap = text[end:unit_start]
-            if not gap.strip() or (expected_unit == "count" and gap == "-" and _count_token(unit_token)):
+            if not gap.strip() or (expected_unit == "count" and gap.strip() in _COUNT_HYPHENS and _count_token(unit_token)):
                 return True
             if allow_dim_chain and _DIM_CHAIN_RE.fullmatch(gap):
                 return True

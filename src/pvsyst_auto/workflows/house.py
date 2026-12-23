@@ -26,7 +26,10 @@ from pvsyst_auto.workflows._effects import effect_variables, record_effects
 from pvsyst_auto.workflows._house_assets import (
     compatibility_fields, inventory_for_record, model_references, verify_inventory,
 )
-from pvsyst_auto.workflows._house_preflight import _WiringBlockedError, _check_request_surfaces, _house_audit, _prepare
+from pvsyst_auto.workflows._house_preflight import (
+    _WiringBlockedError, _check_request_surfaces, _house_audit, _load_house_weather_manifest,
+    _manifest_section, _prepare, _verify_manifest_asset_digest, resolve_house_weather_inputs,
+)
 from pvsyst_auto.workflows.house_auto import hydrate_house_auto_layout
 from pvsyst_auto.engineering._loss_provenance import build_loss_provenance
 from pvsyst_auto.workflows.house_evidence import read_roof_variant
@@ -59,47 +62,19 @@ def _normalize_house_request(req):
     return out
 
 
-def _weather_receipt(store, name, plan):
+def _weather_receipt(store, name, plan, *, expected_year=None):
     """Bind a bounded weather record to the resolved files, including inherited source inputs."""
-    path = workspace_file(store.workspace, "Results", name, ".json")
-    folder = Path(store.workspace) / "Results"
-    if is_reparse_point(folder) or is_reparse_point(folder / name):
-        raise ValueError("Linked weather manifest or Results directory is not allowed")
-    if not path.is_file():
-        raise ValueError(f"Weather manifest not found: {name}")
-    with path.open("rb") as stream:
-        raw = stream.read(256 * 1024 + 1)
-    if len(raw) > 256 * 1024:
-        raise ValueError("Weather manifest exceeds 256 KiB")
-    data = json.loads(raw)
-    if not isinstance(data, dict):
-        raise ValueError("Weather manifest must contain a JSON object")
-    if data.get("status") not in (None, "prepared", "needs_review") or data.get("source_preserved") is False:
-        raise ValueError("Weather manifest does not describe prepared, unchanged weather")
-    def section(obj, key):
-        child = obj.get(key, {})
-        if not isinstance(child, dict):
-            raise ValueError(f"Weather manifest {key} must be an object")
-        return child
-
-    created, artifacts = section(data, "created_files"), section(data, "artifacts")
-    for key, actual, asset_folder in (("met", plan["met"], "Meteo"), ("sit", plan["site"], "Sites")):
-        asset = section(created, key)
-        aliases = ("sit_name", "site_name") if key == "sit" else ("met_name",)
-        names = [data[k] for k in aliases if k in data]
-        if key in created:
-            names.append(asset["name"])
-        if key in artifacts:
-            names.append(Path(artifacts[key]).name)
-        if any(not isinstance(value, str) or value.casefold() != actual.casefold() for value in names):
-            raise ValueError(f"Weather manifest {key.upper()} differs from house input {actual}")
-        if key == "met" and not names:
-            raise ValueError("Weather manifest does not identify its MET")
-        if "sha256" in asset and asset["sha256"] != fingerprint(workspace_file(
-                store.workspace, asset_folder, actual, "." + key)):
-            raise ValueError(f"Weather manifest {key.upper()} digest differs from house input")
+    path, data, info = _load_house_weather_manifest(
+        store, name, expected_year=expected_year, reparse_check=is_reparse_point,
+    )
+    if info["met"].casefold() != plan["met"].casefold():
+        raise ValueError(f"Weather manifest MET differs from house input {plan['met']}")
+    if info["sit"] is not None and info["sit"].casefold() != plan["site"].casefold():
+        raise ValueError(f"Weather manifest SIT differs from house input {plan['site']}")
+    _verify_manifest_asset_digest(store, "met", plan["met"], info["met_asset"])
+    _verify_manifest_asset_digest(store, "sit", plan["site"], info["sit_asset"])
     # prepare_weather stores the original CSV label in inspection.metadata rather than source.name.
-    label = section(section(data, "inspection"), "metadata").get("#Data Source")
+    label = _manifest_section(_manifest_section(data, "inspection"), "metadata").get("#Data Source")
     provider = data.get("provider")
     if isinstance(provider, dict):
         provider = provider.get("name")
@@ -251,6 +226,7 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 raise ValueError("coordinate_frame and geometry_audit are response-only fields")
             if request.get("auto_layout") is not None:
                 _check_request_surfaces(request)  # before the planner rotates caller meshes
+            request = resolve_house_weather_inputs(store, request, reparse_check=is_reparse_point)
             engineering_diff = None
             if isinstance(request, dict) and request.get("edit") is not None:
                 if resume:
@@ -332,7 +308,7 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
             sources = {key: path for key, path in paths.items() if key in ("source_project", "source_variant", "site", "met", "pan", "ond")}
             weather_receipt = None
             if (wname := request.get("weather_manifest_name")) is not None:
-                weather_path, weather_receipt = _weather_receipt(store, wname, plan)
+                weather_path, weather_receipt = _weather_receipt(store, wname, plan, expected_year=request.get("year"))
                 sources["weather_manifest"] = weather_path
             if resume:
                 if paths["manifest"].stat().st_size > 32 * 1024 * 1024:

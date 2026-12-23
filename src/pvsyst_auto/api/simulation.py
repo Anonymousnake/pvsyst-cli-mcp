@@ -457,13 +457,21 @@ def _same_json(left, right):
 
 def _deduplicate_simulation_preview(result: dict) -> dict:
     """Remove only exact mirrors at the response boundary; leave packaging inputs intact."""
-    preview = result.get("preview")
-    if not isinstance(preview, dict) or not isinstance(sim := preview.get("simulation"), dict):
-        return result
-    duplicate = {key for key in _SIMULATION_MIRRORS.intersection(sim, result) if _same_json(sim[key], result[key])}
-    if not duplicate:
-        return result
-    return {**result, "preview": {**preview, "simulation": {k: v for k, v in sim.items() if k not in duplicate}}}
+    out = result
+    preview = out.get("preview")
+    if isinstance(preview, dict) and isinstance(sim := preview.get("simulation"), dict):
+        duplicate = {key for key in _SIMULATION_MIRRORS.intersection(sim, out) if _same_json(sim[key], out[key])}
+        if duplicate:
+            out = {**out, "preview": {**preview, "simulation": {k: v for k, v in sim.items() if k not in duplicate}}}
+    evidence = out.get("design_evidence")
+    if (
+        isinstance(evidence, dict)
+        and "loss_provenance" in evidence
+        and "loss_provenance" in out
+        and _same_json(evidence["loss_provenance"], out["loss_provenance"])
+    ):
+        out = {**out, "design_evidence": {k: v for k, v in evidence.items() if k != "loss_provenance"}}
+    return out
 
 
 def _simulate_design_sync(

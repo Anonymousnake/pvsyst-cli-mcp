@@ -382,6 +382,17 @@ def build_scene_from_house(
     )
 
 
+def _is_paired_dome_orientations(orientations: list[dict[str, Any]]) -> bool:
+    if len(orientations) != 2:
+        return False
+    a, b = orientations
+    ta, tb = float(a.get("tilt_deg", 0.0)), float(b.get("tilt_deg", 0.0))
+    if ta <= 0.0 or abs(ta - tb) > 1e-3:
+        return False
+    aa, ab = float(a.get("azimuth_deg", 0.0)), float(b.get("azimuth_deg", 0.0))
+    return abs(((aa - ab) % 360.0) - 180.0) <= 1e-3
+
+
 def build_scene_from_ground(
     *,
     latitude_deg: float | None = None,
@@ -412,6 +423,7 @@ def build_scene_from_ground(
     dx = dy = 0.0
     panel_orientation = 'portrait'
     geometry_tokens = []
+    is_dome = False
     if multi_layout and multi_layout.get("sub_orientations"):
         from pvsyst_auto.scene.orientations import build_multi_orient_3d_tables
         dx, dy = (float(multi_layout.get(key, 0.02)) for key in ('spacing_x_m', 'spacing_y_m'))
@@ -427,14 +439,19 @@ def build_scene_from_ground(
             spacing_x_m=dx, spacing_y_m=dy, default_rows=multi_layout.get('module_rows', 2),
             default_clearance_m=multi_layout.get('ground_clearance_m', 0.5))
     elif multi_layout is not None or tracker_spec:
-        # Non-3D layouts share the module dimensions supplied by the resolved design.
+        # Regular ground layouts share the module dimensions supplied by the resolved design.
         # A tracker also carries the canonical resolved layout in tracker_spec.
-        layout = multi_layout or tracker_spec or {}
-        scope = "ground_tracker" if is_tracker else "ground_sheds"
+        layout = tracker_spec if is_tracker else (multi_layout or {})
+        is_dome = (not is_tracker) and (
+            any(k in layout for k in ("dome_wiring", "top_spacing_m"))
+            or _is_paired_dome_orientations(orientations)
+        )
+        scope = "ground_tracker" if is_tracker else ("ground_dome" if is_dome else "ground_sheds")
         geometry = resolved_geometry(scope, layout, module_width_m, module_length_m)
-        geometry.update({k: layout[k] for k in ("shed_count",) if k in layout})
+        geometry.update({k: layout[k] for k in ("shed_count", "top_spacing_m") if k in layout})
         orientations = [{**geometry, **orient} for orient in orientations]
         panel_orientation = layout.get("module_orientation", "portrait")
+    face_mult = 2 if (is_dome and len(orientations) == 1) else 1
     for idx, orient in enumerate(orientations, 1):
         oid = int(orient.get("orientation_id", idx))
         tilt = float(orient.get("tilt_deg", 0.0))
@@ -453,8 +470,14 @@ def build_scene_from_ground(
             if rows < 1 or n_mods % rows:
                 rows = 1
             columns = n_mods // rows
-        geometry_tokens.append({k: orient[k] for k in ("module_rows", "pitch_m", "collector_width_m")
+        geometry_tokens.append({k: orient[k] for k in ("module_rows", "pitch_m", "collector_width_m", "top_spacing_m")
                                 if orient.get(k) is not None})
+        if orient.get("table_count") is not None:
+            rep_tables = max(1, int(orient["table_count"]))
+        elif orient.get("shed_count") is not None:
+            rep_tables = max(1, int(orient["shed_count"])) * face_mult
+        else:
+            rep_tables = face_mult
         tables.append(
             SceneTable(
                 table_id=f"table/ground/{_clean_key(tname)}",
@@ -470,7 +493,7 @@ def build_scene_from_ground(
                 world_rotation_deg=180.0 - compass_azim,
                 module_rows=rows,
                 module_columns=int(columns),
-                represented_tables=int(orient.get("shed_count", 1)),
+                represented_tables=rep_tables,
                 module_orientation=panel_orientation,
                 module_width_m=float(module_width_m),
                 module_length_m=float(module_length_m),

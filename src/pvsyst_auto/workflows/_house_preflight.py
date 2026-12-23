@@ -1,6 +1,7 @@
 """Read-only house planning, surface validation and response-only roof diagnostics."""
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 import re
@@ -11,14 +12,18 @@ from pvsyst_auto.modeling.projectors import evaluate_projections
 from pvsyst_auto.modeling.scene import build_scene_from_house, scene_summary
 from pvsyst_auto.modeling.wiring import build_advisory_wiring, solve_shade_aware_string_layout
 from pvsyst_auto.native.cli import validate_report_pages
-from pvsyst_auto.project.paths import assert_no_pending_synthetic_bootstrap, safe_filename, variant_id, workspace_file
+from pvsyst_auto.project.paths import (
+    assert_no_pending_synthetic_bootstrap, is_reparse_point, safe_filename, variant_id, workspace_file,
+)
 from pvsyst_auto.project.synthesize import synthesize_house_source
 from pvsyst_auto.pvobject import objects
+from pvsyst_auto.results import fingerprint
 from pvsyst_auto.scene._roof_audit import build_roof_coordinate_audit
 from pvsyst_auto.scene._surface_topology import validate_scene_surfaces
 from pvsyst_auto.scene.author import check_tables, house_profile, obstacle_profiles, table_profiles
 from pvsyst_auto.scene.mapping import source_string_ranges
 from pvsyst_auto.scene.native_records import _source_snapshot, _source_snapshot_bytes
+from pvsyst_auto.weather._native_validation import native_load_blockers
 from pvsyst_auto.weather.preparation import inspect_met_calendar
 from pvsyst_auto.workflows._house_assets import build_inventory, model_references
 from pvsyst_auto.workflows._simulation_weather import reject_known_bad_met
@@ -35,6 +40,180 @@ class _WiringBlockedError(ValueError):
         self.advisory_wiring = advisory_wiring
         self.scene_summary = scene_info
         self.projection_reports = projections
+
+
+def _manifest_section(obj: dict, key: str) -> dict:
+    child = obj.get(key, {})
+    if not isinstance(child, dict):
+        raise ValueError(f"Weather manifest {key} must be an object")
+    return child
+
+
+def _extract_manifest_asset_names(data: dict, role: str) -> tuple[list[str], dict]:
+    """Collect and validate all declared SIT or MET filenames from a weather manifest."""
+    ext = ".MET" if role == "met" else ".SIT"
+    aliases = ("met_name",) if role == "met" else ("sit_name", "site_name")
+    created = _manifest_section(data, "created_files")
+    artifacts = _manifest_section(data, "artifacts")
+    outputs = _manifest_section(data, "outputs")
+    req_sec = _manifest_section(data, "request")
+    asset = _manifest_section(created, role) if role in created else {}
+    raw_names: list[tuple[object, bool]] = []
+    if role in created:
+        if "name" not in asset:
+            raise ValueError(f"Weather manifest created_files.{role} is missing 'name'")
+        raw_names.append((asset["name"], False))
+    if role in artifacts:
+        raw_names.append((artifacts[role], True))
+    if role in outputs:
+        out_val = outputs[role]
+        if isinstance(out_val, dict):
+            if "name" not in out_val:
+                raise ValueError(f"Weather manifest outputs.{role} is missing 'name'")
+            raw_names.append((out_val["name"], False))
+        else:
+            raw_names.append((out_val, True))
+    for alias in aliases:
+        if alias in outputs:
+            raw_names.append((outputs[alias], False))
+        if alias in data:
+            raw_names.append((data[alias], False))
+        if alias in req_sec and req_sec[alias] is not None:
+            raw_names.append((req_sec[alias], False))
+    names: list[str] = []
+    for raw_val, allow_path in raw_names:
+        if not isinstance(raw_val, str) or not raw_val.strip():
+            raise ValueError(f"Weather manifest {role.upper()} filename must be a non-empty {ext} string")
+        candidate = Path(raw_val.replace("\\", "/")).name if allow_path else raw_val
+        safe_filename(candidate, ext)
+        names.append(candidate)
+    if len({item.casefold() for item in names}) > 1:
+        raise ValueError(f"Weather manifest declares conflicting {role.upper()} names: {', '.join(names)}")
+    return names, asset
+
+
+def _load_house_weather_manifest(store, name, *, expected_year=None, reparse_check=is_reparse_point):
+    """Read and validate a prepared workspace Results/*_weather.json manifest."""
+    path = workspace_file(store.workspace, "Results", name, ".json")
+    folder = Path(store.workspace) / "Results"
+    if reparse_check(folder) or reparse_check(folder / name):
+        raise ValueError("Linked weather manifest or Results directory is not allowed")
+    if not path.is_file():
+        raise ValueError(f"Weather manifest not found: {name}")
+    with path.open("rb") as stream:
+        raw = stream.read(256 * 1024 + 1)
+    if len(raw) > 256 * 1024:
+        raise ValueError("Weather manifest exceeds 256 KiB")
+    try:
+        data = json.loads(raw)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Weather manifest is not valid JSON: {exc}") from None
+    if not isinstance(data, dict):
+        raise ValueError("Weather manifest must contain a JSON object")
+    if (
+        ("raw_preserved" in data or name.casefold().endswith("_acquisition.json"))
+        and "conversion" not in data
+        and "source_preserved" not in data
+    ):
+        raise ValueError(
+            f"Weather manifest {name} is a raw acquisition manifest, not a prepared *_weather.json manifest; "
+            "run pvsyst_prepare_weather (or pvsyst_acquire_weather with prepare=true) and pass its *_weather.json manifest"
+        )
+    if (
+        data.get("status") not in (None, "prepared", "needs_review")
+        or data.get("source_preserved") is False
+        or data.get("dry_run") is True
+        or data.get("conversion_status") not in (None, "succeeded")
+        or data.get("met_declarations_status") not in (None, "valid")
+    ):
+        raise ValueError("Weather manifest does not describe prepared, unchanged weather")
+    if (conversion := data.get("conversion")) is not None:
+        if not isinstance(conversion, dict):
+            raise ValueError("Weather manifest conversion must be an object")
+        conv_warnings = conversion.get("warnings", [])
+        conv_diag = conversion.get("diagnostics", "")
+        if (
+            not isinstance(conv_warnings, list)
+            or any(not isinstance(item, str) for item in conv_warnings)
+            or not isinstance(conv_diag, str)
+        ):
+            raise ValueError("Weather manifest conversion requires string diagnostics and string warnings")
+        if blockers := native_load_blockers({"warnings": conv_warnings, "diagnostics": conv_diag}):
+            raise ValueError("Weather manifest blocked by a native MET load error: " + " ".join(blockers))
+    if raw_blockers := data.get("native_met_load_blockers"):
+        if not isinstance(raw_blockers, list):
+            raise ValueError("Weather manifest native_met_load_blockers must be a list")
+        raise ValueError("Weather manifest blocked by a native MET load error: " + " ".join(str(b) for b in raw_blockers))
+    manifest_year = data.get("year")
+    if manifest_year is not None:
+        if type(manifest_year) is not int:
+            raise ValueError("Weather manifest year must be an integer")
+        if expected_year is not None and manifest_year != expected_year and manifest_year != 1990:
+            raise ValueError(
+                f"Weather manifest {name} was prepared for year {manifest_year}, "
+                f"which differs from requested year {expected_year}"
+            )
+    met_names, met_asset = _extract_manifest_asset_names(data, "met")
+    sit_names, sit_asset = _extract_manifest_asset_names(data, "sit")
+    if not met_names:
+        raise ValueError("Weather manifest does not identify its MET")
+    return path, data, {
+        "met": met_names[0], "met_asset": met_asset,
+        "sit": sit_names[0] if sit_names else None, "sit_asset": sit_asset,
+    }
+
+
+def _verify_manifest_asset_digest(store, role: str, actual: str, asset: dict) -> None:
+    if "sha256" not in asset:
+        return
+    folder = "Meteo" if role == "met" else "Sites"
+    target = workspace_file(store.workspace, folder, actual, "." + role)
+    if not target.is_file():
+        raise ValueError(f"Weather manifest {role.upper()} file not found: {actual}")
+    if asset["sha256"] != fingerprint(target):
+        raise ValueError(f"Weather manifest {role.upper()} digest differs from house input")
+
+
+def _is_omitted_text(value: object) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def resolve_house_weather_inputs(store, request, *, reparse_check=is_reparse_point):
+    """Fill omitted zero-template site_name/met_name from a validated prepared weather manifest."""
+    if not isinstance(request, dict):
+        return request
+    if request.get("source_project") is not None or request.get("source_variant") is not None:
+        return request
+    wname = request.get("weather_manifest_name")
+    if wname is None:
+        return request
+    raw_site, raw_met = request.get("site_name"), request.get("met_name")
+    need_site, need_met = _is_omitted_text(raw_site), _is_omitted_text(raw_met)
+    if not need_site and not isinstance(raw_site, str):
+        raise ValueError("site_name must be a non-empty string")
+    if not need_met and not isinstance(raw_met, str):
+        raise ValueError("met_name must be a non-empty string")
+    req_year = request.get("year") if type(request.get("year")) is int else None
+    _, _, info = _load_house_weather_manifest(store, wname, expected_year=req_year, reparse_check=reparse_check)
+    if need_site and not info["sit"]:
+        raise ValueError(
+            f"Weather manifest {wname} does not identify its SIT (.SIT); "
+            "pass a prepared *_weather.json manifest or explicit site_name"
+        )
+    if not need_site and info["sit"] and info["sit"].casefold() != raw_site.casefold():
+        raise ValueError(f"Weather manifest SIT differs from house input {raw_site}")
+    if not need_met and info["met"].casefold() != raw_met.casefold():
+        raise ValueError(f"Weather manifest MET differs from house input {raw_met}")
+    resolved_site = info["sit"] if need_site else raw_site
+    resolved_met = info["met"] if need_met else raw_met
+    _verify_manifest_asset_digest(store, "sit", resolved_site, info["sit_asset"])
+    _verify_manifest_asset_digest(store, "met", resolved_met, info["met_asset"])
+    if not need_site and not need_met:
+        return request
+    out = dict(request)
+    out["site_name"] = resolved_site
+    out["met_name"] = resolved_met
+    return out
 
 
 def _check_request_surfaces(request):
@@ -65,6 +244,12 @@ def _prepare(store, components, request, *, resume=False, auto_layout_summary=No
     if has_source_project != has_source_variant:
         raise ValueError("Provide both source_project and source_variant, or omit both for zero-template synthesis")
     zero_template = not has_source_project
+    if (
+        zero_template
+        and request.get("weather_manifest_name") is not None
+        and (_is_omitted_text(request.get("site_name")) or _is_omitted_text(request.get("met_name")))
+    ):
+        request = resolve_house_weather_inputs(store, request)
     target = request["new_project"]
     store._validate_display_name(request["variant_name"], "variant_name")
     year = request["year"]

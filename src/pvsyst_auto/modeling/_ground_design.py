@@ -253,21 +253,58 @@ def resolve_generic_ground_design(
                 "installed_modules": mods_o,
                 "collector_area_m2": round(slots_o * mod_area, 2),
             })
+        orient_subarrays = subarrays
+    elif scope == "ground_dome" and avail_slots % 2 == 0 and wired_mods % 2 == 0 and all(
+        int(sa["n_string_ch"]) % 2 == 0 for sa in subarrays
+    ):
+        from pvsyst_auto.scene.dome import opposite_azimuth_deg
+        face_tables = shed_cnt or 1
+        face_slots = avail_slots // 2
+        face_mods = wired_mods // 2
+        face_area = round(face_slots * mod_area, 2)
+        cluster_meta = [
+            {
+                "orientation_id": 1,
+                "label": "Dome_Front",
+                "tilt_deg": tilt_deg,
+                "azimuth_deg": azim_deg,
+                "table_count": face_tables,
+                "available_slots": face_slots,
+                "installed_modules": face_mods,
+                "collector_area_m2": face_area,
+            },
+            {
+                "orientation_id": 2,
+                "label": "Dome_Back",
+                "tilt_deg": tilt_deg,
+                "azimuth_deg": opposite_azimuth_deg(azim_deg),
+                "table_count": face_tables,
+                "available_slots": face_slots,
+                "installed_modules": face_mods,
+                "collector_area_m2": face_area,
+            },
+        ]
+        orient_subarrays = [
+            {**sa, "orientation_id": oid, "n_string_ch": int(sa["n_string_ch"]) // 2}
+            for sa in subarrays
+            for oid in (1, 2)
+        ]
     else:
         cluster_meta = [{
             "orientation_id": 1,
             "label": f"{field_type}_1",
             "tilt_deg": tilt_deg,
             "azimuth_deg": azim_deg,
-            "table_count": shed_cnt or 1,
+            "table_count": (shed_cnt or 1) * faces_per_shed,
             "available_slots": avail_slots,
             "installed_modules": wired_mods,
             "collector_area_m2": round(avail_slots * mod_area, 2),
         }]
+        orient_subarrays = subarrays
 
     orients = build_orientation_reconciliation(
         cluster_meta,
-        subarrays,
+        orient_subarrays,
         module_area_m2=mod_area,
         pnom_w=pnom_w,
         source="regular",
@@ -318,7 +355,7 @@ def resolve_generic_ground_design(
         subarrays=subarrays,
         resolved_layout=resolved_layout,
     )
-    if not sub_orients and not resolve_utility_field_type(scope, layout)[1]:
+    if not sub_orients:
         # The scene adapter uses module dimensions to pass the regular layout through.
         # These preview-only dimensions must not invalidate existing native design digests.
         resolved_layout["module_dimensions_m"] = [w_m, h_m]

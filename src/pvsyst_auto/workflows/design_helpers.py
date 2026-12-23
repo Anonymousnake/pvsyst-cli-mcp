@@ -435,6 +435,59 @@ def disclose_dome_faces(spec: dict, result: dict) -> None:
                                   "pass azimuth=-90 (or 90) for an East/West dome/canopy.")
 
 
+_EVIDENCE_DROP_KEYS = frozenset((
+    "electrical_checks", "modeled_geometry", "limitations", "temperature_sources",
+    "temperature_basis", "unavailability", "weather", "source_report", "design_input_sha256",
+))
+
+
+def _compact_design_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in evidence.items():
+        if k in _EVIDENCE_DROP_KEYS:
+            continue
+        if k == "declared":
+            if v:
+                out[k] = v
+        elif k == "reconstructed_components":
+            if v:
+                out[k] = v
+        elif k == "components" and isinstance(v, dict):
+            flagged = {
+                kind: {fk: comp[fk] for fk in ("name", "classification", "artifact_origin", "defaulted_fields") if comp.get(fk)}
+                for kind, comp in v.items()
+                if isinstance(comp, dict) and (
+                    comp.get("defaulted_fields") or comp.get("artifact_origin") in ("synthesis", "template_reconstruction")
+                )
+            }
+            if flagged:
+                out[k] = flagged
+        elif k == "saved_readback" and isinstance(v, dict):
+            out[k] = {sk: sv for sk, sv in v.items() if sk != "fields"}
+        else:
+            out[k] = v
+    return out
+
+
+def _compact_loss_baseline(disclosure: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k in ("origin", "thermal", "soiling", "unavailability", "ageing", "dc_wiring", "note"):
+        if k in disclosure and disclosure[k] is not None:
+            out[k] = disclosure[k]
+    if isinstance(ac := disclosure.get("ac_cabling"), dict):
+        out["ac_cabling"] = {ak: av for ak, av in ac.items() if av is not None and ak != "scope"}
+    if isinstance(trf := disclosure.get("transformers"), dict) and (trf.get("count") or trf.get("layers") or trf.get("issues")):
+        out["transformers"] = {tk: tv for tk, tv in trf.items() if tv not in (None, []) and tk != "scope"}
+    return out
+
+
+def _compact_capacity_plan(plan: dict[str, Any]) -> dict[str, Any]:
+    return {
+        k: v for k, v in plan.items()
+        if k not in ("electrical_checks", "design", "warnings", "issues") and v is not None
+    }
+
+
 def compact_design_response(result: dict[str, Any], *, verbose: bool = False) -> dict[str, Any]:
     """Deduplicate and trim bulky nested preview/horizon payloads on design responses when verbose=False."""
     from pvsyst_auto._response_compact import order_response_keys, summarize_horizon
@@ -448,10 +501,39 @@ def compact_design_response(result: dict[str, Any], *, verbose: bool = False) ->
             dome.update({k: native[k] for k in ("dome_wiring", "back_azimuth_deg")})
     if verbose:
         return order_response_keys(result)
+    if isinstance(ds := result.get("design_summary"), dict) and isinstance(rl := ds.get("resolved_layout"), dict):
+        if "module_dimensions_m" in rl:
+            result["design_summary"] = {**ds, "resolved_layout": {k: v for k, v in rl.items() if k != "module_dimensions_m"}}
     if isinstance(result.get("warnings"), list):
         result["warnings"] = _collapse_rejected_template_warnings(result["warnings"])
     if isinstance(result.get("horizon"), dict):
         result["horizon"] = summarize_horizon(result["horizon"])
+    if isinstance(projs := result.get("projection_reports"), list):
+        result["projection_reports"] = [
+            {k: v for k, v in item.items() if not isinstance(v, (list, tuple, dict))}
+            if isinstance(item, dict) else item
+            for item in projs
+        ]
+    result.pop("backend_plan", None)
+    if isinstance(ev := result.get("design_evidence"), dict):
+        result["design_evidence"] = _compact_design_evidence(ev)
+    is_executed = result.get("dry_run") is False and result.get("status") in ("completed", "needs_review", "prepared")
+    is_ready_dry_run = result.get("dry_run") is True and result.get("status") == "ready"
+    if isinstance(lbd := result.get("loss_baseline_disclosure"), dict):
+        if is_ready_dry_run and result.get("loss_provenance") is not None:
+            result.pop("loss_baseline_disclosure", None)
+        else:
+            result["loss_baseline_disclosure"] = _compact_loss_baseline(lbd)
+    if is_ready_dry_run and isinstance(arts := result.get("artifacts"), dict):
+        sim_vals = set((arts.get("simulate") or {}).values()) if isinstance(arts.get("simulate"), dict) else set()
+        compact_arts: dict[str, Any] = {}
+        for ak, av in arts.items():
+            if ak == "planned" and isinstance(av, dict) and sim_vals and set(av.values()) <= sim_vals:
+                continue
+            if ak in ("acquire", "prepare", "seed") and av == {}:
+                continue
+            compact_arts[ak] = av
+        result["artifacts"] = compact_arts
     sel = result.get("selected")
     if isinstance(sel, dict):
         compact_sel: dict[str, Any] = {}
@@ -466,7 +548,7 @@ def compact_design_response(result: dict[str, Any], *, verbose: bool = False) ->
         result["selected"] = compact_sel
     prev = result.get("preview")
     has_top_horizon = result.get("horizon") is not None
-    is_executed = result.get("dry_run") is False and result.get("status") in ("completed", "needs_review", "prepared")
+    has_design_summary = isinstance(result.get("design_summary"), dict)
     if isinstance(prev, dict):
         compact_prev: dict[str, Any] = {}
         for key, val in prev.items():
@@ -474,9 +556,18 @@ def compact_design_response(result: dict[str, Any], *, verbose: bool = False) ->
                 continue
             if is_executed and key in (
                 "simulation", "project_preparation", "discovery", "discovery_confirmed",
-                "seed_confirmed", "envelope",
+                "seed_confirmed", "envelope", "native",
             ):
                 continue
+            if is_ready_dry_run and key == "native":
+                continue
+            if is_ready_dry_run and key == "simulation" and isinstance(val, dict):
+                if not has_top_horizon and isinstance(val.get("horizon"), dict):
+                    compact_prev[key] = {"horizon": summarize_horizon(val["horizon"])}
+                continue
+            if is_ready_dry_run and key == "envelope" and isinstance(val, dict) and has_design_summary:
+                if not any(val.get(k) is not None for k in ("capacity", "assumptions")):
+                    continue
             if key == "horizon" and isinstance(val, dict):
                 compact_prev[key] = summarize_horizon(val)
             elif key in ("simulation", "project_preparation") and isinstance(val, dict):
@@ -487,27 +578,39 @@ def compact_design_response(result: dict[str, Any], *, verbose: bool = False) ->
                 sub_prev = {k: val[k] for k in keep_keys if k in val and val[k] is not None}
                 if isinstance(sub_prev.get("horizon"), dict):
                     sub_prev["horizon"] = summarize_horizon(sub_prev["horizon"])
+                if isinstance(sub_prev.get("capacity_plan"), dict):
+                    sub_prev["capacity_plan"] = _compact_capacity_plan(sub_prev["capacity_plan"])
                 compact_prev[key] = sub_prev
             elif key in ("discovery", "discovery_confirmed", "seed_confirmed") and isinstance(val, dict):
                 tpl_blk = val["candidates"].get("templates") if isinstance(val.get("candidates"), dict) else None
+                if isinstance(tpl_blk, dict):
+                    tpl_slim = dict(tpl_blk)
+                    if isinstance(tpl_slim.get("summary"), dict):
+                        tpl_slim["summary"] = {sk: sv for sk, sv in tpl_slim["summary"].items() if not (sk == "selected_template" and sv is None)}
+                    if tpl_slim.get("eligible") == []:
+                        tpl_slim.pop("eligible", None)
+                    tpl_blk = tpl_slim
                 compact_prev[key] = {
                     k: val[k] for k in ("status", "issues") if k in val and val[k]
                 } | ({"candidates": {"templates": tpl_blk}} if isinstance(tpl_blk, dict) else {})
             elif key == "envelope" and isinstance(val, dict):
                 compact_prev[key] = {k: val[k] for k in ("status", "capacity", "assumptions") if k in val and val[k] is not None}
             elif key == "utility_capacity" and isinstance(val, dict):
-                compact_prev[key] = {
-                    k: val[k] for k in (
-                        "status", "series_modules", "string_count", "inverter_count", "mppt_per_inverter",
-                        "module_count", "installed_dc_kw", "installed_ac_kw", "dc_ac_ratio",
-                        "explicit_subarrays", "asymmetric_mppt", "subarray_allocations",
-                    ) if k in val and val[k] is not None
-                }
+                uc_keys = (
+                    "series_modules", "string_count", "inverter_count", "module_count", "asymmetric_mppt",
+                ) + (() if has_design_summary else (
+                    "status", "mppt_per_inverter", "installed_dc_kw", "installed_ac_kw", "dc_ac_ratio",
+                    "explicit_subarrays", "subarray_allocations",
+                ))
+                compact_prev[key] = {k: val[k] for k in uc_keys if k in val and val[k] is not None}
             elif key == "utility_preflight":
                 if "utility_summary" not in result:
                     compact_prev[key] = val
             elif key == "workspace" and isinstance(val, dict):
-                compact_prev[key] = {k: val[k] for k in ("workspace", "created_directories", "escaped") if k in val and val[k] is not None}
+                ws_slim = {k: val[k] for k in ("workspace", "created_directories", "escaped") if k in val and val[k] is not None}
+                if is_ready_dry_run and ws_slim.get("escaped") == {}:
+                    ws_slim.pop("escaped", None)
+                compact_prev[key] = ws_slim
             elif key == "native" and isinstance(val, dict):
                 compact_prev[key] = {k: val[k] for k in ("version", "profile_family", "profile_verified") if k in val and val[k] is not None}
             else:

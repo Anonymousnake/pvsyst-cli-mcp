@@ -28,6 +28,7 @@ _LABELS = {
     "VMPPMax": r"maximum\s+mppt\s+voltage",
     "IDCMax": rf"{_MAX}\s+(?:total\s+(?:dc\s+)?input|dc\s+input)\s+current|最大(?:直流)?总输入电流|最大(?:直流)?输入总电流",
     "per": rf"{_MAX}\s+(?:dc\s+)?input current\s*(?:per|/)\s*mppt|每路\s*mppt\s*最大输入电流",
+    "phases": r"(?:number|no\.?)\s+of\s+phases|(?:ac\s+|grid\s+|output\s+)?phases?(?=\s*(?:[:=：|]|\d))|相数",
 }
 _ROWS = re.compile("|".join(f"(?P<{k}>{v}|{k})" for k, v in _LABELS.items()), re.I)
 _LIMITS = {
@@ -36,15 +37,21 @@ _LIMITS = {
     "VOutConv": ("V", 110, 1200), "VMppMin": ("V", 10, 2000),
     "VMPPMax": ("V", 50, 2000), "EfficMax": ("%", 85, 99.9),
     "EfficEuro": ("%", 85, 99.9), "NbMPPT": ("count", 1, 64), "NbInputs": ("count", 1, 2048),
-    "IDCMax": ("A", 10, 20000), "per": ("A", 1, 2000),
+    "IDCMax": ("A", 10, 20000), "per": ("A", 1, 2000), "phases": ("count", 1, 3),
 }
 _NUM = r"(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:[.,]\d+)?)"
 # The shared binder is authoritative about dimensional words in count phrases.
 _COUNT = rf"(?:[A-Za-z]+(?:-[A-Za-z]+)* ){{0,2}}(?:MPPT trackers?|{_COUNT_WORD.pattern})"
 _UNIT = rf"(?:k?VA(?!c)|k?W|V(?:ac|dc)?|%|A|{_COUNT}|路|个)(?![a-z])"
-_WIRING = (r"(?:(?:[13]|single|three)[ -]+phase|3\s*[WP]\s*\+\s*N\s*\+\s*PE|"
+_WIRING = (r"(?:(?:[13]|single|three)[ \-\u2010\u2011\u2013]+phase|3\s*[WP]\s*\+\s*N\s*\+\s*PE|"
            r"3\s*/\s*N\s*/\s*PE|L1\s*/\s*L2\s*/\s*L3|50\s*/\s*60\s*Hz)")
-_GRID_SUFFIX = re.compile(rf"(\d\s*V(?:ac)?)(?:[\s,，]+{_WIRING})+(?=\s*(?:[|;]|$))", re.I)
+_GRID_SUFFIX = re.compile(rf"(\d\s*V(?:ac)?)(?:[\s,，]+(?:\(\s*{_WIRING}\s*\)|{_WIRING}))+(?=\s*(?:[|;]|$))", re.I)
+_PHASE_LITERAL = re.compile(r"(?<![\w.+-])([13])(?:\s*[-\u2010\u2011\u2013]\s*|\s+)(phases?)\b", re.I | re.ASCII)
+_PHASE_INFERRED = re.compile(
+    r"(?<![\w-])(?:(?P<p3>three[ -]+phase|3\s*[WP]\s*\+\s*N\s*\+\s*PE|"
+    r"3\s*/\s*N\s*/\s*PE|L1\s*/\s*L2\s*/\s*L3)|(?P<p1>single[ -]+phase))(?![\w-])",
+    re.I | re.ASCII,
+)
 _VALUE = re.compile(rf"({_NUM})\s*({_UNIT})?", re.I)
 _RANGE = re.compile(rf"({_NUM})\s*(V(?:dc)?)?\s*(?:[-~–—～至]|to)\s*({_NUM})\s*(V(?:dc)?)?", re.I)
 _PAIR = re.compile(rf"({_NUM})\s*(V(?:ac)?)?\s*/\s*({_NUM})\s*(V(?:ac)?)?", re.I)
@@ -66,6 +73,8 @@ def _hit(key, row, raw, unit):
             value /= 1000
     elif canonical == "count":
         if not _unit_matches("count", unit, strict_lexer=False) or value != int(value):
+            return None
+        if key == "phases" and int(value) not in (1, 3):
             return None
     elif canonical == "V":
         if token not in ("v", "vac" if key == "VOutConv" else "vdc"):
@@ -148,6 +157,26 @@ def literal_model_alias(text: str, model: str, names) -> str | None:
     return matches[0] if len(matches) == 1 else None
 
 
+def _scan_phase_cell(cell: str, row: str, *, allow_bare: bool = False) -> tuple[set[int], list[Hit]]:
+    """Extract unambiguous phase counts from one cell without fabricating literals."""
+    values: set[int] = set()
+    hits: list[Hit] = []
+    for match in _PHASE_LITERAL.finditer(cell):
+        val = int(match[1])
+        values.add(val)
+        hits.append((float(val), "count", row, match[1], match[2]))
+    for match in _PHASE_INFERRED.finditer(cell):
+        values.add(3 if match.group("p3") else 1)
+    if allow_bare and not values:
+        stripped = cell.strip(" :=：|\t")
+        if re.fullmatch(r"\d+", stripped):
+            val = int(stripped)
+            values.add(val)
+            if val in (1, 3):
+                hits.append((float(val), "count", row, stripped, ""))
+    return values, hits
+
+
 def extract_ond(text: str, model: str | None = None):
     # Datasheets pasted as paragraphs may separate labeled clauses rather than
     # rows. Split only before a recognized label; preserve numeric table columns.
@@ -162,24 +191,70 @@ def extract_ond(text: str, model: str | None = None):
     fields = {}
     ambiguous = set()
     columns = []
+    global_phase_vals: set[int] = set()
+    global_phase_hits: list[Hit] = []
+    col_phase_vals: set[int] = set()
+    col_phase_hits: list[Hit] = []
     for n, line in enumerate(text.splitlines()):
-        if n in headers:
-            columns = headers[n]
-            continue
         row = line.strip()
         clean = row.strip("| \t*")
+        if n in headers:
+            columns = headers[n]
+            if len(columns) == 1:
+                vals, hits = _scan_phase_cell(clean, row)
+                global_phase_vals.update(vals)
+                global_phase_hits.extend(hits)
+            continue
         label = _ROWS.match(clean)
+        indices = [i for i, s in enumerate(columns) if selected and s.casefold() == selected.casefold()]
+        if columns and selected and not indices:
+            continue
         if not label:
+            if len(columns) > 1 and "|" in clean:
+                parts = [p.strip() for p in clean.split("|")]
+                if len(parts) == len(columns) + 1 and len(indices) == 1:
+                    vals, hits = _scan_phase_cell(parts[1 + indices[0]], row)
+                    col_phase_vals.update(vals)
+                    col_phase_hits.extend(hits)
+                    continue
+            vals, hits = _scan_phase_cell(clean, row)
+            global_phase_vals.update(vals)
+            global_phase_hits.extend(hits)
             continue
         key = label.lastgroup
         tail = clean[label.end():].lstrip("*")
+        if key in ("phases", "VOutConv"):
+            raw_tail = tail.strip(" :=：|\t")
+            parts = [p.strip() for p in re.split(r"[|;]", raw_tail)] if ("|" in raw_tail or ";" in raw_tail) else [raw_tail]
+            allow_bare = key == "phases"
+            if len(columns) > 1 and len(parts) == len(columns) and len(indices) == 1:
+                vals, hits = _scan_phase_cell(parts[indices[0]], row, allow_bare=allow_bare)
+                col_phase_vals.update(vals)
+                col_phase_hits.extend(hits)
+            elif len(parts) == 1:
+                vals, hits = _scan_phase_cell(parts[0], row, allow_bare=allow_bare)
+                global_phase_vals.update(vals)
+                global_phase_hits.extend(hits)
+            else:
+                row_vals: set[int] = set()
+                row_hits: list[Hit] = []
+                all_literal = True
+                for part in parts:
+                    p_vals, p_hits = _scan_phase_cell(part, row, allow_bare=allow_bare)
+                    row_vals.update(p_vals)
+                    if p_hits:
+                        row_hits.extend(p_hits)
+                    else:
+                        all_literal = False
+                global_phase_vals.update(row_vals)
+                if len(row_vals) == 1 and all_literal and row_hits:
+                    global_phase_hits.append(row_hits[0])
+            if key == "phases":
+                continue
         if key in ("IDCMax", "NbInputs") and re.search(r"per|/|每|mppt", tail, re.I):
             continue
         cells = _cells(key, tail, row)
         keys = ("VMppMin", "VMPPMax") if key == "range" else (key,)
-        indices = [i for i, s in enumerate(columns) if selected and s.casefold() == selected.casefold()]
-        if columns and selected and not indices:
-            continue
         if len(cells) == len(columns) and len(indices) == 1:
             cells = [cells[indices[0]]]
         elif len(cells) > 1 and len(cells) != len(columns):
@@ -192,6 +267,19 @@ def extract_ond(text: str, model: str | None = None):
                 ambiguous.add(field)
             else:
                 fields[field] = candidates[0]
+    phase_vals = col_phase_vals if col_phase_vals else global_phase_vals
+    phase_hits = col_phase_hits if col_phase_vals else global_phase_hits
+    if len(phase_vals) == 1:
+        val = next(iter(phase_vals))
+        if val in (1, 3):
+            explicit = [h for h in phase_hits if h[4]]
+            chosen = explicit[0] if explicit else (phase_hits[0] if phase_hits else None)
+            if chosen is not None:
+                fields["phases"] = chosen
+            else:
+                meta["inferred_phases"] = val
+    elif len(phase_vals) > 1:
+        ambiguous.add("phases")
     for field in ambiguous:
         fields.pop(field, None)
     if "per" in fields:

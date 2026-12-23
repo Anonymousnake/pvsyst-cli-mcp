@@ -474,6 +474,18 @@ def _publish_no_clobber(src: Path, dst: Path) -> None:
             _safe_unlink(dst)
             raise
         _safe_unlink(src)
+def _replace_file(src: Path, dst: Path) -> None:
+    """Replace ``dst`` with ``src``, tolerating brief Windows antivirus/indexer locks."""
+    for attempt in range(6):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == 5:
+                raise
+            time.sleep(0.02 * (attempt + 1))
+
+
 def publish_staged_report_files(
     *,
     html_doc: str,
@@ -532,7 +544,7 @@ def publish_staged_report_files(
                                 bak = Path(fb.name)
                             backups.append((dst, bak))
                     for src, dst in pairs:
-                        os.replace(src, dst)
+                        _replace_file(src, dst)
                         committed.append(dst)
                 else:
                     for src, dst in pairs:
@@ -547,7 +559,7 @@ def publish_staged_report_files(
                 for dst, bak in backups:
                     if bak.exists():
                         with contextlib.suppress(OSError):
-                            os.replace(bak, dst)
+                            _replace_file(bak, dst)
                 raise
     finally:
         _safe_unlink(tmp_html)

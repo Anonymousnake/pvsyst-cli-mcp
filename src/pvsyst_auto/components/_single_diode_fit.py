@@ -198,15 +198,19 @@ def derive_single_diode_parameters(
     n_cells_s = _int_range(n_cells_s, "NCelS", 1, 500)
     if vmp >= voc or imp >= isc:
         raise ValueError("Require Vmp < Voc and Imp < ISC at STC")
-    r_sh_base = (_pos_finite(r_shunt, "RShunt") if r_shunt is not None
-                 else max(300.0, min(1500.0, vmp / max(0.06 * (isc - imp), 1e-4))))
-    vt_mod = n_cells_s * _VT_25C
-
     tech_key = (cell_technology or "").strip().lower()
     if tech_key == "auto":
         tech_key = ""
     if tech_key and tech_key not in _CELL_TECH_GAMMA_WINDOWS:
         raise ValueError(f"cell_technology must be one of: {', '.join(_VALID_CELL_TECHNOLOGIES)}")
+    if r_shunt is not None:
+        r_sh_base = _pos_finite(r_shunt, "RShunt")
+    elif tech_key == "cdte":
+        # Thin-film CdTe modules have lower parallel resistance relative to Vmp/(Isc-Imp) than c-Si.
+        r_sh_base = max(250.0, min(1200.0, 2.3 * vmp / max(isc - imp, 1e-4)))
+    else:
+        r_sh_base = max(300.0, min(1500.0, vmp / max(0.06 * (isc - imp), 1e-4)))
+    vt_mod = n_cells_s * _VT_25C
     window = _CELL_TECH_GAMMA_WINDOWS.get(tech_key)
 
     def _eval_grid(gammas, *, target_g: float | None = None):
@@ -219,10 +223,16 @@ def derive_single_diode_parameters(
             rs, _, i_0 = solved
             g_d = (i_0 / a_mod) * math.exp(min((vmp + imp * rs) / a_mod, 700.0)) + (1.0 / r_sh_base)
             dp_dv = abs(imp - vmp * g_d / (1.0 + rs * g_d))
-            # For calibrated cell technologies, anchor Gamma tightly to the PVsyst target
-            # (within [g_lo, g_hi]) rather than letting dP/dV=0 drift Gamma up to ~1.18 and
-            # degrade 200 W/m2 low-light accuracy.
-            score = (abs(g - target_g) * 100.0 + (dp_dv / max(imp, 1e-6))) if target_g is not None else dp_dv
+            # For calibrated silicon technologies, anchor Gamma tightly to the PVsyst target
+            # rather than letting dP/dV=0 drift Gamma up and degrade 200 W/m2 low-light accuracy.
+            # For thin-film CdTe, prioritize STC MPP zero-slope accuracy inside the [0.95, 1.45] window
+            # so low-fill-factor I-V curves remain physically valid in native PVsyst simulations.
+            if target_g is None:
+                score = dp_dv
+            elif tech_key == "cdte":
+                score = (dp_dv / max(imp, 1e-6)) * 10.0 + abs(g - target_g) * 0.5
+            else:
+                score = abs(g - target_g) * 100.0 + (dp_dv / max(imp, 1e-6))
             if best_cand is None or score < best_cand[0]:
                 best_cand = (score, dp_dv, g, rs, i_0, r_sh_base)
         return best_cand

@@ -44,7 +44,7 @@ class OndDatasheetTests(unittest.TestCase):
             with self.subTest(model=model):
                 expected = dict(PNomConv=power, PMaxOUT=power, VOutConv=480, VMppMin=295,
                                 VMPPMax=500, VAbsMax=600, NbMPPT=1, NbInputs=inputs,
-                                IDCMax=amps, EfficMax=97, EfficEuro=96.5)
+                                IDCMax=amps, EfficMax=97, EfficEuro=96.5, phases=3)
                 parsed = draft(text, model)
                 self.assertEqual(parsed["status"], "ready", parsed)
                 self.assertEqual(parsed["missing_required_fields"], [])

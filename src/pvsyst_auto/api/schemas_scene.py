@@ -371,8 +371,9 @@ class HouseTaskRequest(_StrictModel):
             raise ValueError("Provide both source_project and source_variant, or omit both for zero-template synthesis")
         if has_proj and synth_fields:
             raise ValueError("Zero-template synthesis fields cannot be combined with source_project/source_variant: " + ", ".join(synth_fields))
-        if not has_proj and (not (self.site_name or "").strip() or not (self.met_name or "").strip()):
-            raise ValueError("Zero-template house task requires non-empty site_name (.SIT) and met_name (.MET) when source_project/source_variant are omitted")
+        has_weather_manifest = bool((self.weather_manifest_name or "").strip())
+        if not has_proj and not has_weather_manifest and (not (self.site_name or "").strip() or not (self.met_name or "").strip()):
+            raise ValueError("Zero-template house task requires non-empty site_name (.SIT) and met_name (.MET) or weather_manifest_name when source_project/source_variant are omitted")
         if self.physical_layout is not None:
             if has_proj or self.house is None or any(x is not None for x in (self.layout, self.string_layout, self.auto_layout,
                     self.subarrays, self.orientations, self.anchor_azimuth_deg, self.edit)):

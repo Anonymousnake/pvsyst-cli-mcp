@@ -122,8 +122,8 @@ def _details(text: str) -> tuple[dict[str, _FieldHit], dict[str, Any]]:
 
 
 _LABELS = {
-    "Vmp": (r"vmpp?|voltage at (?:maximum|max\.?) power|maximum power voltage|工作电压", "V", 10, 120),
-    "Imp": (r"impp?|current at (?:maximum|max\.?) power|maximum power current|工作电流", "A", 1, 35),
+    "Vmp": (r"vmpp?|voltage at (?:maximum|max\.?) power|(?:maximum|max\.?) power voltage|工作电压", "V", 10, 120),
+    "Imp": (r"impp?|current at (?:maximum|max\.?) power|(?:maximum|max\.?) power current|工作电流", "A", 1, 35),
     "Voc": (r"voc|open[- ]?circuit voltage|开路电压", "V", 12, 150),
     "ISC": (r"isc|short[- ]?circuit current|短路电流", "A", 1, 40),
     "PNom": (r"p(?:max|nom|mpp?)|(?:maximum|max\.?|rated|nominal|peak) power|power (?:bin|class|output)|峰值功率|标称功率", "W", 50, 1200),
@@ -156,7 +156,9 @@ def _rows(text):
         label = _ROW.match(row)
         if not label:
             names = _MODEL.findall(row)
-            if len(names) > 1 or (names and re.match(r"(?:module )?(?:model|type|型号)", row, re.I)):
+            model_row = bool(re.match(r"(?:module\s+)?(?:models?|type|型号)", row, re.I))
+            labeled_attr = bool(re.match(r"^[A-Za-z][A-Za-z0-9 /-]*\s*[:：]", row)) and not model_row
+            if (len(names) > 1 and not labeled_attr) or (names and model_row):
                 columns = names
                 continue
             if not numeric and not (re.match(r"^\d{3}(?:\b|W)", row, re.I) and re.search(r"Wp?\b", row, re.I)):

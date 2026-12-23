@@ -8,6 +8,7 @@ anomalies clear or no further deterministic patch applies.
 """
 from __future__ import annotations
 
+import inspect
 import math
 from pathlib import Path
 from typing import Any
@@ -341,6 +342,8 @@ def optimize_variant(
 
 
 def _synthesize_inline_component(comp_store, item: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    if not isinstance(item, dict):
+        raise ValueError("synthesize_components[] entries must be dicts")
     kind = str(item.get("component_type", "")).upper()
     if kind not in ("PAN", "OND", "BTR"):
         raise ValueError("synthesize_components[].component_type must be 'PAN', 'OND', or 'BTR'")
@@ -349,9 +352,53 @@ def _synthesize_inline_component(comp_store, item: dict[str, Any], *, dry_run: b
     model = str(item.get("model") or "").strip()
     if not new_name or not manufacturer or not model:
         raise ValueError("synthesize_components[] requires new_name, manufacturer, and model")
-    params = dict(item.get("params") or {})
+    raw_params = item.get("params", {})
+    if not isinstance(raw_params, dict):
+        raise ValueError(
+            f"synthesize_components[{new_name}].params must be a dict for {kind} synthesis "
+            f"(got {type(raw_params).__name__}). For datasheet_text extraction or cited-provenance "
+            "component synthesis, use pvsyst_build_sourced_component."
+        )
+    if any(not isinstance(k, str) for k in raw_params):
+        raise ValueError(f"synthesize_components[{new_name}].params keys must be strings")
+    params = dict(raw_params)
     synth_fn = {"PAN": synthesize_pan_from_datasheet, "OND": synthesize_ond_from_datasheet, "BTR": synthesize_btr_from_datasheet}[kind]
-    text, meta = synth_fn(manufacturer=manufacturer, model=model, **params)
+    sig = inspect.signature(synth_fn)
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    kw_params = [
+        (name, param) for name, param in sig.parameters.items()
+        if name not in ("manufacturer", "model")
+        and param.kind in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    allowed_params = sorted(name for name, _ in kw_params)
+    required_params = sorted(name for name, param in kw_params if param.default is inspect.Parameter.empty)
+    unknown = [] if has_var_kw else sorted(set(params) - set(allowed_params))
+    missing = [name for name in required_params if name not in params]
+    valid_hint = f"Valid {kind} params: {', '.join(allowed_params)}. " if allowed_params else ""
+    if unknown or missing:
+        problems: list[str] = []
+        if unknown:
+            problems.append(f"unknown param(s): {', '.join(unknown)}")
+        if missing:
+            problems.append(f"missing required param(s): {', '.join(missing)}")
+        raise ValueError(
+            f"Invalid synthesize_components params for {kind} ({new_name}): {'; '.join(problems)}. "
+            f"{valid_hint}"
+            "For datasheet_text extraction or cited-provenance component synthesis, use pvsyst_build_sourced_component."
+        )
+    try:
+        text, meta = synth_fn(manufacturer=manufacturer, model=model, **params)
+    except TypeError as exc:
+        detail = str(exc).strip() or repr(exc)
+        raise ValueError(
+            f"Invalid synthesize_components params for {kind} ({new_name}): {detail}. "
+            f"{valid_hint}"
+            "For datasheet_text extraction or cited-provenance component synthesis, use pvsyst_build_sourced_component."
+        ) from exc
+    except ValueError as exc:
+        if not str(exc).strip():
+            raise ValueError(f"Failed to synthesize {kind} component '{new_name}' ({manufacturer} {model}): invalid parameter value") from exc
+        raise
     target = comp_store._path(kind, new_name)
     exists = target.is_file()
     if not dry_run and not exists:
@@ -412,6 +459,8 @@ def run_feasibility_study(
     """Preview or execute a full end-to-end PV / PV+BESS feasibility study."""
     if any(type(flag) is not bool for flag in (dry_run, confirm, verbose, force_rerun)):
         raise ValueError("dry_run, confirm, verbose, and force_rerun must be strict booleans")
+    if not isinstance(spec, dict):
+        raise ValueError("spec must be a dict")
     if not dry_run and not confirm:
         raise ValueError("Executing pvsyst_run_feasibility_study (dry_run=False) requires confirm=True")
 
@@ -455,7 +504,10 @@ def run_feasibility_study(
         study_p50 = resolve_p50_p90_config(raw_study_p50)
         study_p50_pass = study_p50 if study_p50 is not None else {"enabled": False}
 
-    synth_items = spec.get("synthesize_components") or []
+    raw_synth = spec.get("synthesize_components")
+    if raw_synth is not None and not isinstance(raw_synth, list):
+        raise ValueError("spec.synthesize_components must be a list of component dicts")
+    synth_items = raw_synth or []
     synth_results = [_synthesize_inline_component(comp_store, item, dry_run=dry_run) for item in synth_items]
     if synth_items:
         stages.append({"stage": "components", "status": "ready" if dry_run else "completed", "count": len(synth_results)})
@@ -479,7 +531,8 @@ def run_feasibility_study(
             raise ValueError("spec.installed_dc_kw is required when reusing spec.existing_csv")
         stages.append({"stage": "simulation", "status": "reused", "csv_name": baseline_csv_name})
     else:
-        assert design_spec is not None
+        if design_spec is None:
+            raise ValueError("spec.design is required when neither spec.existing_csv nor spec.house_run_manifest is provided")
         est_cli_calls += 1
         if (design_spec.get("weather") or {}).get("mode") in ("csv", "open_meteo", "pvgis_tmy", "nasa_power"):
             est_cli_calls += 2
@@ -588,6 +641,8 @@ def run_feasibility_study(
     bess_result: dict[str, Any] | None = None
     enforce_sharded_stage2_preflight(spec, sharding_summary)
     if bess_cfg:
+        if not isinstance(bess_cfg, dict) or "bess_kwh_values" not in bess_cfg or "pcs_kw_values" not in bess_cfg:
+            raise ValueError("spec.bess_sizing must be a dict with bess_kwh_values and pcs_kw_values")
         if (not tariff_cfg and not spec.get("calendar")) or not financial_cfg:
             raise ValueError("spec.financial and either spec.tariff or spec.calendar are required when spec.bess_sizing is configured")
         verify_k = int(bess_cfg["verify_top_k"]) if bess_cfg.get("verify_top_k") is not None else 0

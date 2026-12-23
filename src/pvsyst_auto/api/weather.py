@@ -43,7 +43,7 @@ def pvsyst_prepare_weather(
 ) -> dict:
     """Use when you already have a local hourly or sub-hourly CSV in workspace/Meteo to convert into SIT/MET (use pvsyst_acquire_weather for remote Open-Meteo/PVGIS/NASA downloads).
     Convert a validated full-year hourly or sub-hourly (5/10/15/30/60 min) weather CSV into
-    new SIT and MET files and write a provenance manifest under workspace/Results.
+    new SIT and MET files (country_code: ISO alpha-2 e.g. US, IN, AU) and write a provenance manifest under workspace/Results.
     For station CSVs, supply source_format with the station dictionary, units, fixed offsets and interval label.
     Optional monthly_ghi_target scales hourly GHI and DHI proportionally per calendar month to match 12 measured target kWh/m2 totals while keeping source files immutable.
     An optional feb29_csv_name supplies only missing local leap-day rows in the same station format."""
@@ -85,11 +85,29 @@ def _compact_preparation(prepared: dict) -> dict:
             if key == "inspection" and table == "months" and report.get("valid") is True and len(rows) == 12:
                 # These are integrated monthly irradiation totals, not monthly means.
                 for variable in ("GHI", "DHI"):
-                    totals = [(row.get(variable) or {}).get("observed_kwh_m2") for row in rows]
-                    if all(isinstance(value, (int, float)) for value in totals):
+                    totals = [
+                        entry.get("observed_kwh_m2")
+                        if isinstance(row, dict) and isinstance((entry := row.get(variable)), dict)
+                        else None
+                        for row in rows
+                    ]
+                    if all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in totals):
                         total = sum(totals)
                         if isfinite(total):
                             report.setdefault("annual_" + variable.lower() + "_kwh_m2", total)
+                tamb_pairs = [
+                    (entry.get("finite_samples"), entry.get("observed_mean_degC"))
+                    for row in rows
+                    if isinstance(row, dict) and isinstance((entry := row.get("Tamb")), dict)
+                ]
+                if len(tamb_pairs) == 12 and all(
+                    isinstance(n, int) and not isinstance(n, bool) and n > 0
+                    and isinstance(v, (int, float)) and not isinstance(v, bool) and isfinite(v)
+                    for n, v in tamb_pairs
+                ):
+                    weighted_mean = sum(n * v for n, v in tamb_pairs) / sum(n for n, _ in tamb_pairs)
+                    if isfinite(weighted_mean):
+                        report.setdefault("annual_mean_tamb_c", round(weighted_mean, 3) + 0.0)
             result["details_omitted"] = True
     met = prepared.get("met_declarations")
     if isinstance(met, dict) and any(section in met for section in ("root", "site")):
@@ -134,9 +152,9 @@ def pvsyst_acquire_weather(
     verbose: StrictBool = False,
 ) -> dict:
     """Download full-year hourly Open-Meteo ERA5, PVGIS v5.3 TMY or NASA POWER weather in local
-    standard time (raw JSON, CSV, manifest). Set prepare=true for SIT/MET; verbose=true for full
-    preparation evidence. Twilight excess (0 < GHI < 30 W/m2, DHI - GHI <= 15 W/m2) is clamped to GHI
-    with a manifest warning; strict_dhi=true rejects it instead."""
+    standard time (raw JSON, CSV, manifest; country_code: ISO alpha-2 e.g. US, IN, AU). Set
+    prepare=true for SIT/MET; verbose=true for full evidence. Twilight excess (0<GHI<30, DHI-GHI<=15
+    W/m2) clamps to GHI with a warning; strict_dhi=true rejects it."""
     current = cli()
     with current._lock:
         acquired = resolve_lazy_attr(globals(), "download_weather", "pvsyst_auto.weather.acquisition")(

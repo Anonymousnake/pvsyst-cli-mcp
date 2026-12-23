@@ -264,6 +264,79 @@ def plan_capacity(store, lines, array_id, pan, inverter, request, *, require_eve
     return result
 
 # --------------------------------------------------------------------- sizing assistant
+_OPTIONAL_PAN_TEMP_WARNINGS = frozenset({
+    "Missing verified field: MuISC",
+    "Missing verified field: muVocSpec",
+})
+
+
+def _resolve_sizing_component(components, kind: str, filename: str) -> tuple[Path, str, str]:
+    try:
+        return _resolve_loose_component(components, kind, filename)
+    except ValueError as exc:
+        if kind != "PAN" or not str(exc).startswith("Incomplete template: ") or components is None:
+            raise
+        for library in ("workspace", "builtin"):
+            if library == "builtin" and getattr(components, "builtin", None) is None:
+                continue
+            path = components._path("PAN", filename, library)
+            if not path.is_file():
+                continue
+            raw = components._read(path)
+            info = components._inspect("PAN", raw)
+            warnings = info.get("warnings") or []
+            if (
+                info.get("format") == "text"
+                and not info.get("structural_errors")
+                and not info.get("known_value_errors")
+                and warnings
+                and set(warnings) <= _OPTIONAL_PAN_TEMP_WARNINGS
+            ):
+                return path, library, raw.decode("utf-8-sig")
+            raise
+        raise
+
+
+def _infer_alpha_isc_pct(
+    pan_fields: dict, isc: float, caller_pct: float | None, assumptions: list[str],
+) -> tuple[float, str]:
+    if caller_pct is not None:
+        val = _finite(caller_pct, "alpha_isc_pct_per_c", minimum=0.0, maximum=0.3)
+        assumptions.append(f"alpha_isc={val:.3f} %/degC (caller-supplied)")
+        return val, "caller"
+    raw_list = pan_fields.get("MuISC")
+    if raw_list is None:
+        raw_list = pan_fields.get("muISC") or []
+    if len(raw_list) == 1 and math.isfinite(isc) and isc > 0:
+        try:
+            raw_val = float(raw_list[0])
+            if math.isfinite(raw_val) and raw_val > 0:
+                pct_ma = (raw_val / (1000.0 * isc)) * 100.0
+                pct_a = (raw_val / isc) * 100.0
+                if 0.005 <= pct_ma <= 0.30:
+                    note = f"alpha_isc={pct_ma:.3f} %/degC derived from PAN MuISC={raw_val} (mA/degC) / ISC={isc:.2f} A"
+                    assumptions.append(note)
+                    return pct_ma, note
+                if 0.005 <= pct_a <= 0.30:
+                    note = f"alpha_isc={pct_a:.3f} %/degC derived from PAN MuISC={raw_val} (A/degC) / ISC={isc:.2f} A"
+                    assumptions.append(note)
+                    return pct_a, note
+        except ValueError:
+            pass
+    assumptions.append(
+        f"alpha_isc={DEFAULT_ALPHA_ISC_PCT_PER_C:.3f} %/degC (standard c-Si default; PAN MuISC absent or out of range)"
+    )
+    return DEFAULT_ALPHA_ISC_PCT_PER_C, "standard_c_si_default"
+
+
+def _sizing_provenance(
+    basis, assumptions, beta_voc_caller, beta_vmp_caller, alpha_isc_caller, alpha_isc_source: str,
+) -> dict[str, Any]:
+    prov = provenance(basis, assumptions, beta_voc_caller, beta_vmp_caller, alpha_isc_caller)
+    prov["temperature_coefficient_sources"]["alpha_isc"] = alpha_isc_source
+    return prov
+
+
 def inspect_pan_ond_envelope(
     store, *, pan_name: str, ond_name: str, voltage_standard: str = "IEC",
     min_ambient_c: float = -10.0, min_operating_c: float = 0.0, max_operating_c: float = 65.0,
@@ -284,7 +357,7 @@ def inspect_pan_ond_envelope(
         voltage_standard = basis.voltage_standard
         t_min, t_op_min, t_op_max = basis.min_ambient_temp_c, basis.winter_oper_temp_c, basis.summer_oper_temp_c
         max_ratio = _finite(max_dc_ac_ratio, "max_dc_ac_ratio", minimum=0.5, maximum=2.5)
-        pan_path, pan_lib, pan_text = _resolve_loose_component(store.components, "PAN", pan_name)
+        pan_path, pan_lib, pan_text = _resolve_sizing_component(store.components, "PAN", pan_name)
         ond_path, ond_lib, ond_text = _resolve_loose_component(store.components, "OND", ond_name)
         pan_elec, ond_elec, pan_fields = electrical_inventory("PAN", pan_text), electrical_inventory("OND", ond_text), pan_validation_fields(pan_text)
         _require_crystalline_estimate(pan_fields)
@@ -295,7 +368,7 @@ def inspect_pan_ond_envelope(
         nb_mppt = max(1, int(nb_mppt_f["value"]) if nb_mppt_f.get("status") == "declared" else 1)
         beta_voc = _infer_beta_voc_pct(pan_fields, voc, beta_voc_pct_per_c, assumptions)
         beta_vmp = _finite(beta_vmp_pct_per_c, "beta_vmp_pct_per_c", minimum=-1.0, maximum=-0.05) if beta_vmp_pct_per_c is not None else DEFAULT_BETA_VMP_PCT_PER_C
-        alpha_isc = _finite(alpha_isc_pct_per_c, "alpha_isc_pct_per_c", minimum=0.0, maximum=0.3) if alpha_isc_pct_per_c is not None else DEFAULT_ALPHA_ISC_PCT_PER_C
+        alpha_isc, alpha_isc_source = _infer_alpha_isc_pct(pan_fields, isc, alpha_isc_pct_per_c, assumptions)
     except (ValueError, OSError) as exc:
         return _issue("envelope", str(exc))
     cold_voc, cold_vmp = round(max(voc, voc * (1.0 + (beta_voc / 100.0) * (t_min - 25.0))), 3), round(max(vmp, vmp * (1.0 + (beta_vmp / 100.0) * (t_op_min - 25.0))), 3)
@@ -321,7 +394,7 @@ def inspect_pan_ond_envelope(
         return _issue("voltage_window", f"No feasible series count: hot Vmp requires >= {min_s} modules (VMppMin={vmpp_min} V) but cold Voc/Vmp caps at <= {max_s} modules (Vmax={v_abs} V, VMPPMax={vmpp_max} V)")
     if (max_par := int(min(100, mppt_op_a / mod_op_a, mppt_sc_a / mod_sc_a))) < 1:
         return _issue("current_window", f"Module current ({mod_op_a} A / {mod_sc_a} A) exceeds MPPT limit ({mppt_op_a} A)")
-    return {**provenance(basis, assumptions, beta_voc_pct_per_c, beta_vmp_pct_per_c, alpha_isc_pct_per_c), "status": "ready", "feasible_series_range": [min_s, max_s], "max_parallel_per_mppt": max_par, "issues": []}
+    return {**_sizing_provenance(basis, assumptions, beta_voc_pct_per_c, beta_vmp_pct_per_c, alpha_isc_pct_per_c, alpha_isc_source), "status": "ready", "feasible_series_range": [min_s, max_s], "max_parallel_per_mppt": max_par, "issues": []}
 
 
 def suggest_sizing(
@@ -355,7 +428,7 @@ def suggest_sizing(
         return result
 
     try:
-        pan_path, pan_lib, pan_text = _resolve_loose_component(store.components, "PAN", pan_name)
+        pan_path, pan_lib, pan_text = _resolve_sizing_component(store.components, "PAN", pan_name)
         ond_path, ond_lib, ond_text = _resolve_loose_component(store.components, "OND", ond_name)
         pan_elec, ond_elec, pan_fields = electrical_inventory("PAN", pan_text), electrical_inventory("OND", ond_text), pan_validation_fields(pan_text)
     except (ValueError, OSError) as exc:
@@ -387,8 +460,7 @@ def suggest_sizing(
         beta_voc = _infer_beta_voc_pct(pan_fields, voc, beta_voc_pct_per_c, assumptions)
         beta_vmp = _finite(beta_vmp_pct_per_c, "beta_vmp_pct_per_c", minimum=-1.0, maximum=-0.05) if beta_vmp_pct_per_c is not None else DEFAULT_BETA_VMP_PCT_PER_C
         assumptions.append(f"beta_vmp={beta_vmp:.3f} %/degC ({'caller-supplied' if beta_vmp_pct_per_c is not None else 'standard c-Si default'})")
-        alpha_isc = _finite(alpha_isc_pct_per_c, "alpha_isc_pct_per_c", minimum=0.0, maximum=0.3) if alpha_isc_pct_per_c is not None else DEFAULT_ALPHA_ISC_PCT_PER_C
-        assumptions.append(f"alpha_isc={alpha_isc:.3f} %/degC ({'caller-supplied' if alpha_isc_pct_per_c is not None else 'standard c-Si default'})")
+        alpha_isc, alpha_isc_source = _infer_alpha_isc_pct(pan_fields, isc, alpha_isc_pct_per_c, assumptions)
     except ValueError as exc:
         issue("coefficients", str(exc))
         return result
@@ -421,7 +493,7 @@ def suggest_sizing(
         mppt_sc_a = round(declared_uniform_isc_a, 3)
         assumptions.append(f"Capped per-MPPT short-circuit limit to declared OND IscMax={mppt_sc_a:g} A")
 
-    result.update(provenance(basis, assumptions, beta_voc_pct_per_c, beta_vmp_pct_per_c, alpha_isc_pct_per_c))
+    result.update(_sizing_provenance(basis, assumptions, beta_voc_pct_per_c, beta_vmp_pct_per_c, alpha_isc_pct_per_c, alpha_isc_source))
     assumptions.append("Provisional MPPT current limits estimated from converter; verify against datasheet.")
     v_abs_limit = min(vabs_max, v_max_mod)
     min_series, max_series = max(1, math.ceil(vmpp_min / hot_vmp)), min(100, math.floor(min(vmpp_max / cold_vmp, v_abs_limit / cold_voc)))
@@ -466,7 +538,7 @@ def suggest_sizing(
         "module_max_operating_current_a": mod_op_a, "module_max_short_circuit_current_a": mod_sc_a,
         "mppt_max_operating_current_a": mppt_op_a, "mppt_max_short_circuit_current_a": mppt_sc_a,
         "design_min_temperature_c": t_min, "design_min_operating_temperature_c": t_op_min, "design_max_operating_temperature_c": t_op_max,
-        "design_basis": f"Auto-estimated from {pan_path.name} ({pan_lib}) and {ond_path.name} ({ond_lib}): T=[{t_min:g}, {t_op_min:g}, {t_op_max:g}] degC, beta_voc={beta_voc:.2f}%/C, beta_vmp={beta_vmp:.2f}%/C, DC/AC in [{min_ratio:g}, {max_ratio:g}]",
+        "design_basis": f"Auto-estimated from {pan_path.name} ({pan_lib}) and {ond_path.name} ({ond_lib}): T=[{t_min:g}, {t_op_min:g}, {t_op_max:g}] degC, beta_voc={beta_voc:.2f}%/C, beta_vmp={beta_vmp:.2f}%/C, alpha_isc={alpha_isc:.3f}%/C, DC/AC in [{min_ratio:g}, {max_ratio:g}]",
     }
     if candidates:
         _, series, parallel, count, installed_dc, ratio, err_pct = min(candidates)

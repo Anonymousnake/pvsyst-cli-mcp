@@ -12,6 +12,19 @@ from pvsyst_auto.api.context import (
     categorized_tool, cli, component_call, components,
     resolve_lazy_attr, variant_call,
 )
+from pvsyst_auto.project.paths import VARIANT_ID_RE
+
+_PREFIXED_VARIANT_RE = re.compile(r"\.(V[C-Z][0-9A-Za-z])$", re.IGNORECASE | re.ASCII)
+
+
+def _reject_prefixed_variant(variant: str) -> None:
+    if isinstance(variant, str) and not VARIANT_ID_RE.fullmatch(variant):
+        if match := _PREFIXED_VARIANT_RE.search(variant.strip()):
+            bare = match.group(1).upper()
+            raise ValueError(
+                f"Variant must be a VC0-VZZ identifier without directories; "
+                f"pass bare variant ID {bare!r} without project prefix or extension"
+            )
 
 _LAZY_EXPORTS = {
     "build_sourced_component": "pvsyst_auto.components.builder",
@@ -211,8 +224,9 @@ def pvsyst_get_variant_parameters(
     include_topology: StrictBool = False,
 ) -> dict:
     """Inspect stored variant state (orientations, subarrays, inverter_state, main_array, losses,
-    energy management, transformers, cabling, storage, and shading_scene), optionally including
-    saved_results, economics, and raw pvCircuit topology."""
+    energy management, transformers, cabling, storage, shading_scene) plus optional saved_results,
+    economics, pvCircuit topology. Pass bare variant VC0-VZZ (e.g. 'VC0', not 'Project.VC0')."""
+    _reject_prefixed_variant(variant)
     return variant_call(
         "inspect_parameters", project, variant,
         include_saved_results=include_saved_results,

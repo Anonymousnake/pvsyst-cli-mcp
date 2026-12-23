@@ -16,6 +16,12 @@ from typing import Any
 
 from ._pan_text import extract_pan as _extract_pan, _search_field
 from ._ond_text import bindable as _ond_bindable, extract_ond as _extract_ond, literal_model_alias
+from .source_binding import (
+    _bare_count_end,
+    _contains_model,
+    _norm_ws,
+    _unit_token_follows_number,
+)
 
 _MAX_DATASHEET_BYTES = 32 * 1024 * 1024  # 32 MiB hard cap
 _MAX_PDF_PAGES = 20
@@ -99,12 +105,33 @@ def _detect_manufacturer(text: str, comp_type: str) -> str | None:
     return m.group(1).strip() if m else None
 
 
+_NON_MODEL_PREFIXES = ("IEC-", "IEEE-", "ISO-", "UL-", "EN-", "VDE-", "DIN-", "ANSI-", "NEMA-", "RS-", "AC-", "DC-")
+
+
 def _detect_model(text: str) -> str | None:
     m = re.search(r"(?:model(?:\s+name|\s+no\.?)?|型号)\s*[:：]\s*([A-Za-z0-9][A-Za-z0-9/._-]{2,48})", text, re.I)
     if m:
         return m.group(1).strip()
-    m2 = re.search(r"\b([A-Z]{2,6}\d*[A-Z0-9]*-[A-Z0-9]{2,}(?:-[A-Z0-9]+)?)\b", text)
-    return m2.group(1) if m2 else None
+    for m2 in re.finditer(r"\b([A-Z]{2,6}\d*[A-Z0-9]*-[A-Z0-9]{2,}(?:-[A-Z0-9]+)?)\b", text):
+        cand = m2.group(1)
+        if not cand.startswith(_NON_MODEL_PREFIXES):
+            return cand
+    return None
+
+
+def _intact_bare_count(src_text: str, excerpt: str, val_txt: str) -> bool:
+    ex_norm = _norm_ws(excerpt)
+    text_norm = _norm_ws(src_text)
+    if not ex_norm or not _unit_token_follows_number(ex_norm, val_txt, "", strict_lexer=True, expected_unit="count"):
+        return False
+    for match in re.finditer(re.escape(ex_norm), text_norm):
+        start, stop = match.span()
+        if ex_norm.startswith(val_txt) and start and re.match(r"[0-9A-Za-z_.+-]", text_norm[start - 1]):
+            continue
+        if stop < len(text_norm) and ex_norm.endswith(val_txt) and not _bare_count_end(text_norm[stop:]):
+            continue
+        return True
+    return False
 
 
 def _extract_btr(text: str) -> tuple[dict[str, _FieldHit], dict[str, Any]]:
@@ -227,12 +254,18 @@ def extract_datasheet_draft(
     detected_model = _detect_model(text)
     if ctype in ("PAN", "OND") and extra_meta["detected_models"]:
         detected_model = extra_meta["selected_model"]
-    if ctype == "OND" and model:
-        names = extra_meta["detected_models"]
-        if detected_model and literal_model_alias(text, model, names or [detected_model]) == detected_model:
+    src_text_bounded = text if len(text) <= 24000 else text[:24000]
+    if model:
+        names = extra_meta.get("detected_models") or []
+        if (detected_model and not extra_meta.get("ambiguities")
+                and literal_model_alias(src_text_bounded, model, names or [detected_model]) == detected_model):
             detected_model = model.strip()
-        elif not detected_model and len(names) == 1:
+        elif ctype == "OND" and not detected_model and len(names) == 1:
             detected_model = names[0]  # Preserve the genuine mismatch and actual source identity.
+        elif not detected_model and not names and not extra_meta.get("ambiguities"):
+            requested = " ".join(model.split())
+            if requested and _contains_model(" ".join(src_text_bounded.split()), requested):
+                detected_model = model.strip()
     det_mfg = manufacturer or detected_mfg or "Unknown"
     det_model = model or detected_model or "ExtractedModel"
     physics_issues = _physics_checks(ctype, extracted)
@@ -246,20 +279,25 @@ def extract_datasheet_draft(
 
     src_id = "datasheet_extract"
     # Strict SourceTextRequest & SourceDeclarationRequest provenance contract
-    src_text_bounded = text if len(text) <= 24000 else text[:24000]
     declarations: list[dict[str, Any]] = []
     for k, (v, u, ex, val_txt, u_txt) in extracted.items():
-        if ex not in src_text_bounded or (ctype == "OND" and not _ond_bindable(extracted[k])):
-            extra_meta.setdefault("metadata_only_fields", {})[k] = {
-                "value": v, "unit": u, "excerpt": ex, "source_value_text": val_txt,
-                "source_unit_text": u_txt, "reason": "Requires explicit canonical citation",
-            }
-            continue
-        # Only emit into strict declarations when the unit token actually appears after the value in the excerpt
-        v_pos = ex.find(val_txt)
-        if v_pos < 0 or not u_txt or ex.find(u_txt, v_pos + len(val_txt)) < 0:
-            extra_meta.setdefault("metadata_only_fields", {})[k] = {"value": v, "unit": u, "excerpt": ex}
-            continue
+        bare_phase = (
+            ctype == "OND" and k == "phases" and u == "count" and u_txt == ""
+            and val_txt in ("1", "3") and ex in src_text_bounded
+            and _intact_bare_count(src_text_bounded, ex, val_txt)
+        )
+        if not bare_phase:
+            if ex not in src_text_bounded or (ctype == "OND" and not _ond_bindable(extracted[k])):
+                extra_meta.setdefault("metadata_only_fields", {})[k] = {
+                    "value": v, "unit": u, "excerpt": ex, "source_value_text": val_txt,
+                    "source_unit_text": u_txt, "reason": "Requires explicit canonical citation",
+                }
+                continue
+            # Only emit into strict declarations when the unit token actually appears after the value in the excerpt
+            v_pos = ex.find(val_txt)
+            if v_pos < 0 or not u_txt or ex.find(u_txt, v_pos + len(val_txt)) < 0:
+                extra_meta.setdefault("metadata_only_fields", {})[k] = {"value": v, "unit": u, "excerpt": ex}
+                continue
         declarations.append({
             "field": k,
             "value": v,

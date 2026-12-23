@@ -16,6 +16,7 @@ _CIS = re.compile(
     r"\b(?:CIS|CIGS|CuInSe2|copper[\s-]+indium(?:[\s-]+gallium)?[\s-]+(?:di)?selenide)\b"
     r"|\bCu\(In\s*,\s*Ga\)Se[2₂]\b", re.IGNORECASE,
 )
+_CDTE = re.compile(r"\b(?:CdTe|CdS/CdTe|mtCdTe|cadmium[\s-]+telluride)\b|碲化镉", re.IGNORECASE)
 _OND_LIMITS = ("phases", "PNomConv", "PMaxOUT", "VOutConv", "VMppMin", "VMPPMax", "VAbsMax",
                "NbMPPT", "NbInputs", "IDCMax", "IMaxDC", "NbInputsMain", "NbInputsSec", "IscMaxMain", "IscMaxSec")
 
@@ -37,13 +38,16 @@ def cited_pan_technology(provenance: list[dict], sources: dict, model: str) -> t
         source_id = record["sourceID"]
         source = sources[source_id]
         citation = f"{source.get('title', '')}\n{source.get('text', '')}"
-        if re.search(r"(?i)\b(?:cell (?:type|technology|material)|thin[- ]film|semiconductor|CIS|CIGS|CdTe|amorphous|perovskite|GaAs|polycrystalline|multicrystalline)\b|薄膜|电池材料|电池类型", citation):
+        if re.search(
+            r"(?i)\b(?:cell (?:type|technology|material)|thin[- ]film|semiconductor|CIS|CIGS|CdTe|CdS/CdTe|mtCdTe|cadmium[\s-]+telluride|amorphous|perovskite|GaAs|polycrystalline|multicrystalline)\b|薄膜|电池材料|电池类型|碲化镉",
+            citation,
+        ):
             material_claim = True
-        if re.search(r"(?i)\b(?:CdTe|amorphous|perovskite|GaAs|unverified semiconductor)\b|非晶硅|碲化镉", citation):
+        if re.search(r"(?i)\b(?:amorphous|perovskite|GaAs|unverified semiconductor)\b|非晶硅", citation):
             unsupported = True
         if not _exact_model(record, model):
             continue
-        for pattern, value in ((_POLY, "mtSiPoly"), (_MONO, "mtSiMono"), (_CIS, "mtCIS")):
+        for pattern, value in ((_POLY, "mtSiPoly"), (_MONO, "mtSiMono"), (_CIS, "mtCIS"), (_CDTE, "mtCdTe")):
             if pattern is _MONO and re.search(r"(?i)\bTOPCon\b", citation) and not _POLY.search(citation):
                 matches.setdefault(value, set()).add(source_id)
             if pattern.search(citation):

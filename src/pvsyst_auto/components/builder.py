@@ -4,6 +4,7 @@ from typing import Any
 
 import difflib
 import json
+import re
 from pvsyst_auto.components._builder_metadata import (
     BTR_CURVE_ALIASES, BTR_KNOWN_TAGS, CAPACITY_ALIAS, CAPACITY_PATHS, CAPACITY_TAG,
     COMMERCIAL_PATH, FORM, MAX_REMARKS, MAX_TEXT, RATIO_RANGE, _btr_control,
@@ -51,6 +52,9 @@ SCALAR_UNITS = {
 _PAN_PERCENT_PER_K = ("%/K", "% / K")
 _PAN_TEMPERATURE_FIELDS = ("MuISC", "muVocSpec", "muPmpReq")
 DIMENSION_UNITS = {"Width": ("m", "mm"), "Height": ("m", "mm"), "Depth": ("m", "mm"), "Weight": ("kg",)}
+_HALF_CUT_MODEL_RE = re.compile(
+    r"(?i)(?:half[- ]?(?:cut|cell)|(?<![a-z])(?:hc|hl)(?![a-z])|(?<!\d)(?:108|120|132|144|156)(?!\d|\s*wp?\b))"
+)
 
 
 def _build_zero_template_candidate(
@@ -140,17 +144,43 @@ def _build_zero_template_candidate(
             return val
 
         cis = pan_technol == "mtCIS"
+        cdte = pan_technol == "mtCdTe"
         pnom = req("PNom")
-        ncels = opt_int("NCelS", None if cis else 72)
+        default_ncels = (
+            None if cis
+            else max(1, min(500, int(round(voc / 0.85)))) if cdte
+            else 72
+        )
+        ncels = opt_int("NCelS", default_ncels)
         legacy_aliases = ("al_bsf", "mono_full", "poly_full")
         # The public API uses 'auto' for an omitted technology.
         tech = str(cell_technology or "").strip().lower()
-        legacy = not cis and pnom <= 340 and ncels <= 66 and tech in ("", "auto", *legacy_aliases)
-        family = "legacy full-cell silicon (PNom <= 340 W, NCelS <= 66)"
-        ncelp = opt_int("NCelP", 1 if legacy else 2)
+        is_half_cut_hint = (ncels is not None and ncels >= 96) or bool(_HALF_CUT_MODEL_RE.search(model))
+        legacy_small = (not cis and not cdte) and pnom <= 340 and ncels <= 66
+        legacy_poly = (not cis and not cdte) and pan_technol == "mtSiPoly" and ncels <= 72 and pnom <= 385
+        legacy_72_low_isc = (not cis and not cdte) and ncels <= 72 and pnom <= 385 and isc < 10.5
+        legacy = (
+            not cis
+            and not cdte
+            and tech in ("", "auto", *legacy_aliases)
+            and not is_half_cut_hint
+            and (legacy_small or legacy_poly or legacy_72_low_isc)
+        )
+        family = (
+            "legacy full-cell silicon (PNom <= 340 W, NCelS <= 66)"
+            if legacy_small
+            else "legacy full-cell polycrystalline silicon (NCelS <= 72, PNom <= 385 W)"
+            if legacy_poly
+            else "legacy full-cell silicon (NCelS <= 72, PNom <= 385 W, ISC < 10.5 A)"
+        )
+        ncelp = opt_int("NCelP", 1 if (cdte or legacy) else 2)
+        ndiode = opt_int("NDiode", 1 if cdte else 3)
         coeff_voc = _temp_coeff("muVocSpec", "mV/degC", ("V_per_degC",), voc)
-        if coeff_voc is None and legacy:
-            coeff_voc = round(-0.32 * voc * 10.0, 2)
+        if coeff_voc is None:
+            if cdte:
+                coeff_voc = round(-0.28 * voc * 10.0, 2)
+            elif legacy:
+                coeff_voc = round(-0.32 * voc * 10.0, 2)
         vmax_iec = opt("VMaxIEC", opt("VMaxUL", 1500.0))
         vmax_ul = opt("VMaxUL", opt("VMaxIEC", 1500.0))
         text, meta = synthesize_pan_from_datasheet(
@@ -158,24 +188,53 @@ def _build_zero_template_candidate(
             imp_a=req("Imp"), vmp_v=req("Vmp"),
             width_m=opt("Width") if cis else req("Width"), height_m=opt("Height") if cis else req("Height"),
             depth_m=opt("Depth", 0.035), weight_kg=opt("Weight", 28.0),
-            n_cells_s=ncels, n_cells_p=ncelp, n_diode=opt_int("NDiode", 3),
+            n_cells_s=ncels, n_cells_p=ncelp, n_diode=ndiode,
             mu_isc_ma_per_c=_temp_coeff("MuISC", "mA/degC", ("A_per_degC",), isc),
             mu_voc_mv_per_c=coeff_voc,
-            mu_pmp_pct_per_c=opt("muPmpReq", None if cis else -0.42 if legacy else -0.32), bifaciality_factor=opt("BifacialityFactor"),
+            mu_pmp_pct_per_c=opt("muPmpReq", None if cis else -0.29 if cdte else -0.42 if legacy else -0.32),
+            bifaciality_factor=opt("BifacialityFactor"),
             vmax_iec_v=vmax_iec, vmax_ul_v=vmax_ul,
             technol=pan_technol, cell_technology="auto" if tech in legacy_aliases else cell_technology,
             iam_preset=iam_preset, source_note=source_note,
             **adv_kwargs,
         )
-        _mark_default("NCelS", 72, "count", "electrical", "default 72 series cells per half-cut string")
-        _mark_default("NCelP", ncelp, "count", "electrical",
-                      family + ": assumed one full-cell string" if legacy else "default 2 parallel twin half-cell strings")
-        _mark_default("NDiode", 3, "count", "electrical", "default 3 bypass diodes")
+        _mark_default(
+            "NCelS", ncels, "count", "electrical",
+            f"CdTe thin-film: derived {ncels} monolithic series cells from Voc / 0.85 V"
+            if cdte
+            else f"{family}: default 72 series cells"
+            if legacy
+            else "default 72 series cells per half-cut string",
+        )
+        _mark_default(
+            "NCelP", ncelp, "count", "electrical",
+            "CdTe thin-film: default 1 monolithic series string"
+            if cdte
+            else family + ": assumed one full-cell string"
+            if legacy
+            else "default 2 parallel twin half-cell strings",
+        )
+        _mark_default(
+            "NDiode", ndiode, "count", "electrical",
+            "CdTe thin-film: default 1 bypass diode" if cdte else "default 3 bypass diodes",
+        )
         _mark_default("MuISC", meta["mu_isc_ma_per_c"], "mA/degC", "electrical", "default +0.045%/degC Isc temperature coefficient")
-        _mark_default("muVocSpec", meta["mu_voc_mv_per_c"], "mV/degC", "electrical",
-                      family + ": assumed -0.32%/degC of Voc" if legacy else "default -0.26%/degC of Voc")
-        _mark_default("muPmpReq", meta["mu_pmp_pct_per_c"], "pct_per_degC", "electrical",
-                      family + ": assumed -0.42%/degC Pmp" if legacy else "default -0.32%/degC Pmp")
+        _mark_default(
+            "muVocSpec", meta["mu_voc_mv_per_c"], "mV/degC", "electrical",
+            "CdTe thin-film: assumed -0.28%/degC of Voc"
+            if cdte
+            else family + ": assumed -0.32%/degC of Voc"
+            if legacy
+            else "default -0.26%/degC of Voc",
+        )
+        _mark_default(
+            "muPmpReq", meta["mu_pmp_pct_per_c"], "pct_per_degC", "electrical",
+            "CdTe thin-film: assumed -0.29%/degC Pmp"
+            if cdte
+            else family + ": assumed -0.42%/degC Pmp"
+            if legacy
+            else "default -0.32%/degC Pmp",
+        )
         for key, other, voltage in (("VMaxIEC", "VMaxUL", vmax_iec), ("VMaxUL", "VMaxIEC", vmax_ul)):
             reason = (f"mirrored {other}; not separately cited" if other in parsed
                       else "default 1500 V; neither system voltage rating was declared")
@@ -256,6 +315,7 @@ def _commit_sourced_component(
     record = {k: v for k, v in result.items() if k not in ("diff", "stage", "component_created", "dry_run")}
     record["sha256"] = hashlib.sha256(data).hexdigest()
     encoded_record = json.dumps(record, ensure_ascii=False, indent=2, allow_nan=False)
+    encoded_record_bytes = encoded_record.encode("utf-8")
     with store.lock:
         if _new_paths(store, component_type, new_name)[1] != manifest:
             raise ValueError("Source record location changed")
@@ -265,14 +325,19 @@ def _commit_sourced_component(
         result["stage"] = "creation"
         created = False
         try:
-            with manifest.open("x", encoding="utf-8") as stream:
+            with manifest.open("xb") as stream:
                 created = True
-                stream.write(encoded_record)
+                stream.write(encoded_record_bytes)
             store._new(component_type, new_name, data)
         except BaseException:
             if created:
                 manifest.unlink(missing_ok=True)
             raise
+    result["artifacts"] = {
+        **result.get("artifacts", {}),
+        "component_sha256": record["sha256"],
+        "source_record_sha256": hashlib.sha256(encoded_record_bytes).hexdigest(),
+    }
     result.update(stage="created", component_created=True)
     if component_type in ("PAN", "OND", "BTR"):
         notes = list(result.get("notes") or ())
@@ -360,7 +425,7 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
             source_note = ("Zero-template datasheet synthesis; cited " + ", ".join(source_ids))[:1000]
             if component_type == "PAN" and pan_technol is None:
                 issue("Technol", "Cite unambiguous manufacturer material evidence for the exact PAN model "
-                      "(monocrystalline silicon, polycrystalline silicon, or CIS/CIGS)")
+                      "(monocrystalline silicon, polycrystalline silicon, CdTe thin-film, or CIS/CIGS)")
                 return result
             candidate, synth_meta, conversions, requested, defaulted_fields = _build_zero_template_candidate(
                 component_type, manufacturer=manufacturer, model=model, values=binding["values"],
@@ -385,9 +450,9 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
                         "Proactively search the official manufacturer datasheet online and supply cited values before final engineering sign-off."
                     ),
                 })
-            for key in ("NCelP", "muVocSpec", "muPmpReq", "VMaxIEC", "VMaxUL"):
+            for key in ("NCelS", "NCelP", "NDiode", "muVocSpec", "muPmpReq", "VMaxIEC", "VMaxUL"):
                 reason = defaulted_fields.get(key, {}).get("reason", "")
-                if reason.startswith(("legacy full-cell", "mirrored")):
+                if reason.startswith(("legacy full-cell", "CdTe thin-film", "mirrored")):
                     result["warnings"].append({"field": key, "message": reason})
             if mech_defaults:
                 result["warnings"].append({
