@@ -228,7 +228,7 @@ function createWebGL2Renderer(canvas, sc, bounds) {
   // Build 3D obstacles box static buffer + obstacle top quads for GPU shadow projection
   const obsData = [];
   const obsTopQuads = [];
-  [...(sc.obstacles || []), ...(sc.roof_meshes || [])].forEach(o => o.triangles.forEach(tri => {
+  [...(sc.obstacles || []), ...(sc.roof_meshes || [])].forEach(o => (o.triangles || []).forEach(tri => {
     const [a,b,c] = tri.map(index => o.vertices[index]);
     const u=b.map((v,i)=>v-a[i]), v=c.map((x,i)=>x-a[i]);
     const normal=[u[1]*v[2]-u[2]*v[1],u[2]*v[0]-u[0]*v[2],u[0]*v[1]-u[1]*v[0]];
@@ -436,7 +436,7 @@ function createWebGL2Renderer(canvas, sc, bounds) {
       const mpptGrp = (typeof tblList[i].group === 'number') ? tblList[i].group : -1.0;
       const grM = (typeof tblList[i].grading_m === 'number') ? tblList[i].grading_m : -999.0;
       const buried = isBuriedBelowTerrain(cs);
-      const addMembership=()=>{ if (needsMembership) membership.push(t.verified && t.string_ids.length ? t.string_ids[0]+1 : 0, t.has_contact ? 1 : 0); };
+      const addMembership=()=>{ if (needsMembership) membership.push(t.verified && Array.isArray(t.string_ids) && t.string_ids.length ? t.string_ids[0]+1 : 0, t.has_contact ? 1 : 0); };
       if (cs.length === 4) {
         addMembership();
         pushQuadInst(instRaw, cs[0], cs[1], cs[2], cs[3], isTrk, shdPct, mpptGrp, grM);
@@ -697,7 +697,7 @@ function tableCorners(t) {{
   (sc.site_polygon || []).forEach(p => addXY(p[0], p[1]));
   (sc.terrain_verts || []).forEach(v => addXY(v[0], v[1], v[2]));
   (sc.tables || []).forEach(t => tableCorners(t).forEach(p => addXY(p[0], p[1], p[2])));
-  [...sc.obstacles, ...sc.roof_meshes].forEach(o => o.vertices.forEach(p => addXY(...p)));
+  [...(sc.obstacles || []), ...(sc.roof_meshes || [])].forEach(o => (o.vertices || []).forEach(p => addXY(...p)));
   const ov0 = DATA.overlays;
   if (ov0) {{
     const addLn = ln => ln.forEach(p => addXY(p[0], p[1], p.length >= 3 ? p[2] : null));
@@ -747,7 +747,7 @@ function solarVec(doy, hour, latDeg) {{
 }}
 function tableFill2D(t, mode) {{
   if (t.has_contact) return '#ef4444';
-  if (mode === 'string' && t.verified && t.string_ids.length) return ['#0ea5e9','#10b981','#f59e0b','#ef4444','#a855f7','#ec4899'][t.string_ids[0]%6];
+  if (mode === 'string' && t.verified && Array.isArray(t.string_ids) && t.string_ids.length) return ['#0ea5e9','#10b981','#f59e0b','#ef4444','#a855f7','#ec4899'][t.string_ids[0]%6];
   if (mode === 'grading_cutfill' && typeof t.grading_m === 'number') return t.grading_m > 0.02 ? '#dc2626' : (t.grading_m < -0.02 ? '#2563eb' : '#64748b');
   if (mode === 'mppt_cluster' && typeof t.group === 'number') return ['#0ea5e9','#10b981','#f59e0b','#ef4444','#a855f7','#ec4899','#14b8a6','#f97316','#84cc16','#6366f1','#eab308','#06b6d4'][t.group % 12];
   if (mode === 'shadow_heatmap' && typeof t.shade === 'number') return ramp(Math.min(1, t.shade / 35.0));
@@ -815,7 +815,7 @@ function render3D() {{
     if (showShd) faces.push({{ pts: castShadow(pts), depth: -500, fill: 'rgba(2,6,23,0.42)', stroke: null }});
     faces.push({{ pts, depth: pts.reduce((a,p)=>a+project(p)[2],0)/4, fill: tableFill2D(t, tblColorMode), stroke: '#93c5fd' }});
   }});
-  [...sc.obstacles, ...sc.roof_meshes].forEach(o => o.triangles.forEach(tri => {{
+  [...(sc.obstacles || []), ...(sc.roof_meshes || [])].forEach(o => (o.triangles || []).forEach(tri => {{
     const pts = tri.map(i => o.vertices[i]);
     if (showShd) faces.push({{pts:castShadow(pts),depth:-490,fill:'rgba(2,6,23,0.4)'}});
     faces.push({{pts,depth:pts.reduce((d,p)=>d+project(p)[2],0)/3,fill:'#64748b',stroke:'#94a3b8'}});

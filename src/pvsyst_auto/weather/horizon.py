@@ -13,6 +13,7 @@ import urllib.request
 
 from pvsyst_auto.pvobject import FIELD
 from pvsyst_auto.native.load_records import _horizon_body, _horizon_check_name, _horizon_check_points
+from pvsyst_auto.project.paths import workspace_file
 from pvsyst_auto.validation import finite_number
 
 PVGIS_HORIZON_URL = "https://re.jrc.ec.europa.eu/api/v5_3/printhorizon"
@@ -623,7 +624,7 @@ def resolve_design_horizon(
     elif weather_spec.get("latitude") is not None and weather_spec.get("longitude") is not None:
         lat, lon, coord_source = float(weather_spec["latitude"]), float(weather_spec["longitude"]), "weather"
     elif sit_name:
-        if (coords := read_site_coordinates(workspace / "Sites" / sit_name)) is not None:
+        if (coords := read_site_coordinates(workspace_file(workspace, "Sites", sit_name, ".SIT"))) is not None:
             lat, lon, coord_source = coords[0], coords[1], "site_file"
 
     profile_name = norm.get("profile_name") if norm is not None else None

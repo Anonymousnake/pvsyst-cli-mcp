@@ -9,6 +9,7 @@ from __future__ import annotations
 from copy import deepcopy
 from importlib import import_module
 import json
+import logging
 import re
 from threading import RLock
 from typing import Any
@@ -16,6 +17,7 @@ from typing import Any
 from mcp.server.mcpserver.exceptions import ResourceNotFoundError
 from mcp.shared.exceptions import MCPError
 
+_LOG = logging.getLogger(__name__)
 _DEFS_KEY = "$defs"
 _REF_KEY = "$ref"
 _REF_PREFIX = "#/$defs/"
@@ -447,6 +449,7 @@ def _ensure_all_schema_models_loaded() -> None:
         try:
             mod = import_module(mod_name)
         except Exception:
+            _LOG.warning("Could not load schema module %s", mod_name, exc_info=True)
             continue
         for attr_name in sorted(vars(mod)):
             attr = getattr(mod, attr_name, None)
@@ -454,6 +457,7 @@ def _ensure_all_schema_models_loaded() -> None:
                 try:
                     raw = attr.model_json_schema()
                 except Exception:
+                    _LOG.warning("Could not generate schema for %s.%s", mod_name, attr_name, exc_info=True)
                     continue
                 comp = _compact_node(raw, trim_descriptions=False)
                 sub_defs = comp.pop(_DEFS_KEY, None)

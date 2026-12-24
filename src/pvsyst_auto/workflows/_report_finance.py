@@ -417,7 +417,7 @@ def _summary_card(
     preferred = (
         ("csv_name", "annual_load_kwh", "year1_self_consumed_kwh",
          "year1_exported_kwh", "year1_self_consumption_pct")
-        if kind == "load"
+        if kind == "load-self-consumption"
         else ("csv_name", "baseline_peak_kw", "post_pv_peak_kw",
               "residual_peak_kw", "demand_rate_per_kw_month",
               "rate_per_kw_month", "year1_demand_savings",

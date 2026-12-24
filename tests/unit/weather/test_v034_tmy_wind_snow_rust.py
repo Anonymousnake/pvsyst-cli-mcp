@@ -90,6 +90,17 @@ class TestV034TmyWindSnow(unittest.TestCase):
             self.assertEqual(qa["rows"], 8760)
             self.assertEqual(qa["missing_hours"], 0)
 
+            # A failed re-export must not replace the last usable weather year.
+            previous = csv_path.read_bytes()
+            invalid = dict(r_rs["series"])
+            invalid["dhi_w_m2"] = [*invalid["dhi_w_m2"][:-1], math.nan]
+            with self.assertRaises(ValueError):
+                write_pvsyst_tmy_csv(
+                    {"series": invalid}, csv_path, site="TestSite", country="China",
+                    latitude_deg=35.0, longitude_deg=105.0, altitude_m=1200.0, time_zone=8.0,
+                )
+            self.assertEqual(csv_path.read_bytes(), previous)
+
     def test_r1_regressions_single_year_leap_validation_and_legal_clock(self) -> None:
         # 1. Single complete year marks bankable IAV/P50-P99 and 50y Gumbel unavailable (never fakes 0% IAV)
         y1, m1, d1, h1, g1, dh1, t1, w1 = _build_multiyear_dataset(n_years=1, start_year=2021)
