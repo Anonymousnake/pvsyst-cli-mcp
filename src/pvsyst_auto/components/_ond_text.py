@@ -61,6 +61,7 @@ _UNIT = rf"(?:k?VA(?!c)|k?W|V(?:ac|dc)?|%|A|{_COUNT}|路|个|串)(?![a-z])"
 _WIRING = (r"(?:(?:[13]|single|three)[ \-\u2010\u2011\u2013]+phase|3\s*[WP]\s*\+\s*N\s*\+\s*PE|"
            r"3\s*/\s*N\s*/\s*PE|L1\s*/\s*L2\s*/\s*L3|50\s*/\s*60\s*Hz)")
 _GRID_SUFFIX = re.compile(rf"(\d\s*V(?:ac)?)(?:[\s,，]+(?:\(\s*{_WIRING}\s*\)|{_WIRING}))+(?=\s*(?:[|;]|$))", re.I)
+_FREQUENCY_SUFFIX = re.compile(r"([^|;\s])(?<!Hz)\s*;\s*(?:50(?:\s*/\s*60)?|60)\s*Hz(?=\s*(?:[|;]|$))", re.I)
 _TEMP_RATING_SUFFIX = re.compile(
     r"(\d(?:\s*k?(?:W|VA))?)[\s,，]*(?:"
     r"(?:@|at)\s*[+-]?\d+(?:[.,]\d+)?\s*(?:°\s*C|℃|deg\s*C|C\b|°\s*F|℉)"
@@ -209,6 +210,9 @@ def _scan_phase_cell(cell: str, row: str, *, allow_bare: bool = False) -> tuple[
         hits.append((float(val), "count", row, match[1], match[2]))
     for match in _PHASE_INFERRED.finditer(cell):
         values.add(3 if match.group("p3") else 1)
+    if allow_bare and values:
+        # A suffix may apply to only the last option in "1 or 3-phase".
+        values.update(int(v) for v in re.findall(r"(?<![\w.+-])[13](?![\w.])", cell))
     if allow_bare and not values:
         stripped = cell.strip(" :=：|\t")
         if re.fullmatch(r"\d+", stripped):
@@ -217,6 +221,19 @@ def _scan_phase_cell(cell: str, row: str, *, allow_bare: bool = False) -> tuple[
             if val in (1, 3):
                 hits.append((float(val), "count", row, stripped, ""))
     return values, hits
+
+
+def _table_row(line: str, model_count: int) -> str:
+    """Remove a Markdown frame, retaining empty cells and the original citation separately."""
+    raw = line.strip(" *")
+    if "|" in raw:
+        framed = raw.startswith("|")
+        raw = raw.removeprefix("|")
+        if framed or raw.count("|") > model_count:
+            raw = raw.removesuffix("|")
+    else:
+        raw = raw.lstrip("\t").replace("\t", "|")
+    return raw.lstrip(" \t*")
 
 
 def extract_ond(text: str, model: str | None = None):
@@ -251,14 +268,18 @@ def extract_ond(text: str, model: str | None = None):
         indices = [i for i, s in enumerate(columns) if selected and s.casefold() == selected.casefold()]
         if columns and selected and not indices:
             continue
+        if not label or label.lastgroup in ("phases", "VOutConv"):
+            table_row = _table_row(line, len(columns)) if len(columns) > 1 else clean
+            # Remove frequency metadata for parsing only. Cite the unmodified row.
+            table_row = _FREQUENCY_SUFFIX.sub(r"\1", table_row.replace("；", ";"))
         if not label:
-            if len(columns) > 1 and "|" in clean:
-                parts = [p.strip() for p in clean.split("|")]
+            if len(columns) > 1 and ("|" in table_row or ";" in table_row):
+                parts = table_row.split("|" if "|" in table_row else ";")
                 if len(parts) == len(columns) + 1 and len(indices) == 1:
                     vals, hits = _scan_phase_cell(parts[1 + indices[0]], row)
                     col_phase_vals.update(vals)
                     col_phase_hits.extend(hits)
-                    continue
+                continue  # Unaligned wiring cells are not shared model evidence.
             vals, hits = _scan_phase_cell(clean, row)
             global_phase_vals.update(vals)
             global_phase_hits.extend(hits)
@@ -267,19 +288,17 @@ def extract_ond(text: str, model: str | None = None):
         tail = clean[label.end():].lstrip("*")
         column_separator = None
         if key in ("phases", "VOutConv"):
-            if len(columns) > 1 and "|" in row:
-                # Remove the label separator and Markdown frame, preserving empty model cells.
-                tail = row.lstrip("| \t*")[label.end():].lstrip("* \t")
-                if row.startswith("|") or tail.count("|") >= len(columns):
-                    tail = tail.lstrip(" :=：\t")
-                tail = tail.removeprefix("|")
-                if row.startswith("|") or tail.count("|") >= len(columns):
-                    tail = tail.removesuffix("|")
-            # Only one frequency suffix belongs to each value. Keep the cited row verbatim.
-            tail = re.sub(r"([^|;\s])(?<!Hz)\s*;\s*(?:50(?:\s*/\s*60)?|60)\s*Hz(?=\s*(?:[|;]|$))",
-                          r"\1", tail.replace("；", ";"), flags=re.I)
+            tail = table_row[label.end():].lstrip("* ")
+            if len(columns) > 1:
+                if "|" in table_row:
+                    column_separator = "|"
+                    if tail.count("|") >= len(columns):
+                        tail = tail.lstrip(" :=：\t")
+                    tail = tail.removeprefix("|")
+                elif tail.count(";") >= len(columns):
+                    tail = tail.removeprefix(";")
             raw_tail = tail.strip(" :=：\t" if len(columns) > 1 else " :=：|\t")
-            delimiter = "|" if "|" in raw_tail or row.startswith("|") or len(columns) <= 1 else ";"
+            delimiter = column_separator or ("|" if len(columns) <= 1 else ";")
             parts = [p.strip() for p in raw_tail.split(delimiter)]
             if len(parts) > 1 or row.startswith("|"):
                 column_separator = delimiter

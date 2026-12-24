@@ -91,10 +91,27 @@ class OndDatasheetTests(unittest.TestCase):
         self.assertNotIn("phases", draft(sparse, "SG10K")["extracted_fields"])
         self.assertNotIn("VOutConv", draft(sparse, "SG5K")["extracted_fields"])
 
+    def test_sparse_grid_and_wiring_rows_only_cite_the_selected_model(self):
+        table = ("Model\tSG5K\tSG10K\nRated AC power\t5 kW\t10 kW\n"
+                 "MPPT Voltage Range: 295-500 V\nMaximum DC Voltage: 600 V\nMax Efficiency: 97%\n")
+        grid = "Grid Voltage\t\t400 V 3-phase; 60 Hz"
+        first = draft(table + grid, "SG5K")
+        self.assertEqual(first["missing_required_fields"], ["VOutConv"])
+        self.assertNotIn("phases", first["extracted_fields"])
+        last = draft(table + grid, "SG10K")
+        evidence = {d["field"]: (d["value"], d["excerpt"]) for d in last["declarations"]}
+        self.assertEqual(evidence["VOutConv"], (400, grid))
+        self.assertEqual(evidence["phases"], (3, grid))
+        for row in ("Grid Voltage\t230 V 1-phase\t400 V", "Grid Voltage | 230 V | 400 V\n| Wiring | 1-phase |  |"):
+            self.assertNotIn("phases", draft(table + row, "SG10K")["extracted_fields"])
+        ambiguous = draft(table + "Grid Voltage: 400 V\nPhases: 1 or 3-phase; 50 Hz", "SG5K")
+        self.assertNotIn("phases", ambiguous["extracted_fields"])
+
     def test_voltage_choices_inside_a_cell_are_not_model_columns(self):
         table = ("Model | SG5K | SG10K\nRated AC power | 5 kW | 10 kW\n"
                  "MPPT Voltage Range: 295-500 V\nMaximum DC Voltage: 600 V\nMax Efficiency: 97%\n")
         for row, model in (("| Grid Voltage |  | 230 V；400 V |", "SG10K"),
+                           ("Grid Voltage | 230 V; 50 Hz; 400 V; 60 Hz", "SG5K"),
                            ("Grid Voltage | 230 V; 50 Hz; 400 V; 60 Hz |", "SG5K")):
             with self.subTest(row=row):
                 parsed = draft(table + row, model)
