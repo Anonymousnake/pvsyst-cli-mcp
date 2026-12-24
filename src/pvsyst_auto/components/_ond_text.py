@@ -73,6 +73,11 @@ _PER_MPPT_PAREN = re.compile(
     r"|每路\s*mppt\s*(\d+)\s*(?:路|串)?)\s*[)\）]\s*$",
     re.I,
 )
+_CURRENT_NOTE = re.compile(
+    rf"(?<![\w.,+-])(({_NUM})\s*A)\s*[(（]\s*({_NUM})\s*A\s*"
+    r"(?:(?:per\s+|/\s*)(?:mppt(?:\s+tracker)?|input|string|tracker)|每路(?:\s*mppt)?)\s*[)）](?=\s*(?:[|;]|$))",
+    re.I,
+)
 _NON_MODEL_STD = re.compile(r"^(?:IEC|IEEE|ISO|UL|EN|VDE|DIN|ANSI|NEMA|GB|NB)\d*-", re.I)
 _PHASE_LITERAL = re.compile(r"(?<![\w.+-])([13])(?:\s*[-\u2010\u2011\u2013]\s*|\s+)(phases?)\b", re.I | re.ASCII)
 _PHASE_INFERRED = re.compile(
@@ -258,9 +263,13 @@ def extract_ond(text: str, model: str | None = None):
             continue
         key = label.lastgroup
         tail = clean[label.end():].lstrip("*")
+        if key == "VOutConv":
+            # A trailing grid frequency is metadata, not another model's voltage.
+            tail = re.sub(r"[;；]\s*(?:50(?:\s*/\s*60)?|60)\s*Hz(?=\s*(?:[|;]|$))", "", tail, flags=re.I)
         if key in ("phases", "VOutConv"):
             raw_tail = tail.strip(" :=：|\t")
-            parts = [p.strip() for p in re.split(r"[|;]", raw_tail)] if ("|" in raw_tail or ";" in raw_tail) else [raw_tail]
+            delimiter = "|" if "|" in raw_tail or (key == "VOutConv" and len(columns) <= 1) else ";"
+            parts = [p.strip() for p in raw_tail.split(delimiter)]
             allow_bare = key == "phases"
             if len(columns) > 1 and len(parts) == len(columns) and len(indices) == 1:
                 vals, hits = _scan_phase_cell(parts[indices[0]], row, allow_bare=allow_bare)
@@ -287,8 +296,12 @@ def extract_ond(text: str, model: str | None = None):
             if key == "phases":
                 continue
         if key == "IDCMax":
-            # Allow a trailing parenthetical per-MPPT note when a total current value precedes it, e.g. "66 A (33 A per MPPT)".
-            tail = re.sub(r"\s*[(\（][^)\）]*(?:per|/|每|mppt)[^)\）]*[)\）](?=\s*(?:[|;]|$))", "", tail, flags=re.I)
+            # Keep qualifiers unless a distinct, no-larger branch current is printed.
+            tail = _CURRENT_NOTE.sub(lambda m: m[1] if _decimal(m[2]) >= _decimal(m[3]) else m[0], tail)
+            if len(columns) > 1 and len(indices) == 1 and re.search(r"per|/|每|mppt", tail, re.I):
+                parts = re.split(r"[|;]", tail.strip(" :=：|\t"))
+                if len(parts) == len(columns) and all(re.match(r"\s*\d", p) for p in parts):
+                    tail = parts[indices[0]]
         extra_per_mppt: list[tuple[Hit,]] | None = None
         if key == "NbInputs":
             raw_in = tail.strip(" :=：|\t")

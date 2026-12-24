@@ -8,7 +8,7 @@ import re
 from typing import Any
 
 from pvsyst_auto.pvobject import ASSIGNMENT, Profile, objects, one, replace_value
-from pvsyst_auto.validation import NATIVE_TEXT_OR_SEED, SEED_LABEL, finite_number
+from pvsyst_auto.validation import NATIVE_TEXT_OR_SEED, SEED_LABEL, finite_number, pos_int
 
 AGEING_FLAG2_BIT = 0x00100000
 YEAR_FIELD, MEAN_FIELD = "NoYearSimul", "ModuleDegradFactor"
@@ -437,6 +437,7 @@ def interpolate_yearly_energy(anchors: dict[int, float], project_life_years: int
 
 def yearly_degradation_factors(anchors: dict[int, float], project_life_years: int) -> tuple[dict[int, float], dict[int, float]]:
     """Return (yearly_energy_kwh, year->relative_factor vs Year 1) for economics cashflows."""
+    pos_int(project_life_years, "project_life_years")
     yearly = interpolate_yearly_energy(anchors, project_life_years)
     base = yearly[1]
     if base <= 0.0:

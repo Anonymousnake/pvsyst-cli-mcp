@@ -58,7 +58,12 @@ def run_closed_loop_verification(
     max_retries: int = 1,
     retry_executor: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Run verification gate on Baseline A and at most 1 bounded reversible A/B retry."""
+    """Run the baseline gate and at most one reversible A/B retry.
+
+    In both the result and ab_comparison, recommended_variant is a deprecated
+    alias of active_variant for diagnostics. Use investment_recommended_variant
+    for investment decisions. It is None whenever recommendation_withheld is true.
+    """
     if type(allow_auto_retry) is not bool:
         raise ValueError("allow_auto_retry must be a strict boolean")
     if type(max_retries) is not int or not 0 <= max_retries <= _MAX_ALLOWED_RETRIES:
@@ -142,6 +147,13 @@ def run_closed_loop_verification(
     )
     recommended = "B" if gate_improved else "A"
     active_gate = gate_b if recommended == "B" else gate_a
+    selection = _variant_selection(recommended, active_gate)
+    if selection["recommendation_withheld"]:
+        note = f"Variant {recommended} is active for diagnostics only. Investment recommendation withheld."
+    elif gate_improved:
+        note = "Bounded 1-round A/B retry improved diagnostics; adopting Variant B."
+    else:
+        note = "Bounded 1-round A/B retry did not improve gate status; retaining Baseline A."
 
     ab_comparison = {
         "trigger_code": trigger,
@@ -174,19 +186,15 @@ def run_closed_loop_verification(
             "delta_yellow_count": gate_b["yellow_count"] - gate_a["yellow_count"],
         },
         "gate_improved": gate_improved,
-        **_variant_selection(recommended, active_gate),
-        "note": (
-            "Bounded 1-round A/B retry improved diagnostics; adopting Variant B."
-            if gate_improved
-            else "Bounded 1-round A/B retry did not improve gate status; retaining Baseline A."
-        ),
+        **selection,
+        "note": note,
     }
 
     return {
         "status": active_gate["confidence_tier"],
         "retry_performed": True,
         "retries_executed": 1,
-        **_variant_selection(recommended, active_gate),
+        **selection,
         "baseline_gate": gate_a,
         "retry_gate": gate_b,
         "active_gate": active_gate,

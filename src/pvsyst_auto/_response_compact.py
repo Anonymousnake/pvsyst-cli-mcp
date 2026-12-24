@@ -169,7 +169,7 @@ def compact_component_response(
             for item in prov
         ]
     if isinstance(diff := out.get("diff"), str):
-        if not isinstance(out.get("diff_lines"), int):
+        if type(out.get("diff_lines")) is not int:
             out["diff_lines"] = len(diff.splitlines())
         if dry_run:
             was_trunc = bool(out.get("diff_truncated")) or len(diff) > 1200
@@ -302,6 +302,10 @@ def _house_summaries(out: dict[str, Any]) -> None:
     def record(value):
         return value if isinstance(value, dict) else {}
 
+    def scalar(value):
+        return (type(value) is int or (type(value) is float and math.isfinite(value))
+                or (type(value) is str and len(value) <= 512))
+
     plan = record(out.get("plan"))
     source = record(plan.get("source"))
     roof = record(out.get("roof_evidence"))
@@ -325,7 +329,7 @@ def _house_summaries(out: dict[str, Any]) -> None:
                 continue
             for name in (key, *aliases):
                 value = row.get(name)
-                if type(value) in (int, float, str) and (not isinstance(value, str) or len(value) <= 512):
+                if scalar(value):
                     info[key] = value
                     break
     for row in (source, request, plan, auto):
@@ -340,18 +344,22 @@ def _house_summaries(out: dict[str, Any]) -> None:
             info[key] = len(plan[name])
     dc, ac = info.get("installed_dc_kw"), info.get("installed_ac_kw")
     if "dc_ac_ratio" not in info and type(dc) in (int, float) and type(ac) in (int, float) and ac > 0:
-        info["dc_ac_ratio"] = round(dc / ac, 6)
+        try:
+            ratio = dc / ac
+        except OverflowError:
+            ratio = math.inf
+        if math.isfinite(ratio):
+            info["dc_ac_ratio"] = round(ratio, 6)
     # Keep existing compact scalar labels (e.g. total_modules), not geometry or per-table arrays.
     scene_keys = ("table_count", "module_count", "string_count", "installed_dc_kw", "installed_ac_kw",
                   "dc_ac_ratio", "orientation_count", "obstacle_count", "exclusion_zone_count", "geometry_basis")
-    summary = {k: v for k, v in scene.items() if type(v) in (bool, int, float, str)
-               and (not isinstance(v, str) or len(v) <= 512)}
+    summary = {k: v for k, v in scene.items() if type(v) is bool or scalar(v)}
     summary.update((k, info[k]) for k in scene_keys if k in info)
-    if summary:
+    if summary or scene:
         out["scene_summary"] = summary
     capacity = {k: v for k, v in info.items()
                 if k not in ("orientation_count", "obstacle_count", "exclusion_zone_count", "geometry_basis")}
-    if capacity:
+    if capacity or record(out.get("capacity_summary")):
         out["capacity_summary"] = capacity
 
 

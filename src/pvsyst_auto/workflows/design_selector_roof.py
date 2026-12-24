@@ -14,7 +14,8 @@ from pvsyst_auto.scene.roof_geometry import net_polygon_area_2d
 from pvsyst_auto.scene.roof_layout import plan_roof_auto_layout
 from pvsyst_auto.validation import finite_number
 from pvsyst_auto.workflows.house_auto import (
-    allocate_roof_subarrays, electrical_max_parallel_per_mppt, read_ond_electrical_limits, verify_roof_circuit,
+    _note_external_combiner, allocate_roof_subarrays, electrical_max_parallel_per_mppt,
+    read_ond_electrical_limits, verify_roof_circuit,
 )
 
 ROOF_ARCHITECTURES = ("roof_flat_tilted", "roof_flat_dome", "roof_flush")
@@ -591,15 +592,8 @@ def build_roof_candidate(
         **({"obstacles": copy.deepcopy(final_plan["obstacles"])} if final_plan.get("obstacles") else {}),
         **({"string_layout": copy.deepcopy(final_plan["string_layout"])} if final_plan.get("string_layout") is not None else {}),
     }
-    combiner_warnings: list[str] = []
-    if inv_limits.get("external_combiner_capable") and any(
-        int(s["n_string_ch"]) > int(s["n_inverter"]) * int(inv_limits["nb_inputs"]) for s in house_subarrays
-    ):
-        tot_s = sum(int(s["n_string_ch"]) for s in house_subarrays)
-        combiner_warnings.append(
-            f"External DC combiner required: {tot_s} parallel strings feed {phys_inv_count} x {inv_limits['nb_inputs']} declared DC input(s) on "
-            f"{ond_name} (validated against declared IDCMax={inv_limits['idc_max_a']:g} A)."
-        )
+    combiner_summary: dict[str, Any] = {}
+    _note_external_combiner(combiner_summary, inv_limits, house_subarrays, ond_name)
     return {
         "label": label,
         "architecture": arch,
@@ -619,7 +613,7 @@ def build_roof_candidate(
         "inverter_count": phys_inv_count,
         "capex_total": capex_total,
         "annual_opex": annual_opex,
-        **({"external_dc_combiner_required": True, "warnings": combiner_warnings} if combiner_warnings else {}),
+        **combiner_summary,
         **({
             "multi_orientation": True,
             "orientation_count": len(final_plan.get("orientations") or ()),

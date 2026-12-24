@@ -540,6 +540,14 @@ pub fn plan_site_roads_and_fence_rs(
     if site_polygon.len() < 3 {
         return Err(PyValueError::new_err("site_polygon must have at least 3 vertices"));
     }
+    if site_polygon.iter().chain(exclusion_zones.iter().flatten()).chain(&pad_points)
+        .flatten()
+        .chain(&substation_pt)
+        .chain(terrain_verts.iter().flatten())
+        .any(|v| !v.is_finite())
+    {
+        return Err(PyValueError::new_err("Road, fence and terrain coordinates must be finite"));
+    }
     if !main_road_width_m.is_finite() || main_road_width_m <= 0.0
         || !branch_road_width_m.is_finite() || branch_road_width_m <= 0.0
         || !max_road_slope_deg.is_finite() || !(1.0..=35.0).contains(&max_road_slope_deg)

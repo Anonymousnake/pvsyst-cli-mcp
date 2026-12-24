@@ -124,6 +124,7 @@ class ConflictImpactAndQuestionsTests(unittest.TestCase):
 
     def test_inverter_ac_exceeds_grid_export_limit_triggers_blocking_conflict(self):
         text = (
+            "Installed capacity: 5.5 MWac\n"
             "Inverter model: SG110CX\n"
             "Inverter nominal AC power: 110 kW\n"
             "Inverter count: 50\n"

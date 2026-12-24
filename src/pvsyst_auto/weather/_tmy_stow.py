@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from pvsyst_auto._accel import require_rust_core
+from pvsyst_auto.project.paths import atomic_replace
 
 _MONTH_DAYS: tuple[int, ...] = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
 
@@ -115,8 +116,10 @@ def write_pvsyst_tmy_csv(
         raise ValueError("reference_year for an 8,760h TMY CSV must be a non-leap year (e.g. 1990)")
     ser = tmy_result["series"]
     ghis, dhis, tmbs, wnds = ser["ghi_w_m2"], ser["dhi_w_m2"], ser["tamb_c"], ser["wind_vel_ms"]
-    if len(ghis) != 8760:
-        raise ValueError(f"Expected 8,760 TMY hours, got {len(ghis)}")
+    if any(len(values) != 8760 for values in (ghis, dhis, tmbs, wnds)):
+        raise ValueError("Expected 8,760 TMY hours for each weather series")
+    if not all(math.isfinite(v) for v in (latitude_deg, longitude_deg, altitude_m, time_zone)):
+        raise ValueError("TMY site coordinates, altitude and time zone must be finite")
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     lines = [
@@ -139,11 +142,14 @@ def write_pvsyst_tmy_csv(
         m_num = m_idx + 1
         for d in range(1, mdays + 1):
             for h in range(24):
-                g = max(0.0, float(ghis[idx]))
-                dv = max(0.0, min(g, float(dhis[idx])))
-                lines.append(f"{reference_year};{m_num};{d};{h};{g:.2f};{dv:.2f};{float(tmbs[idx]):.2f};{max(0.0, float(wnds[idx])):.2f}")
+                ghi, dhi, temp, wind = (float(values[idx]) for values in (ghis, dhis, tmbs, wnds))
+                if not all(math.isfinite(v) for v in (ghi, dhi, temp, wind)):
+                    raise ValueError(f"Non-finite TMY value at hour {idx + 1}")
+                g = max(0.0, ghi)
+                dv = max(0.0, min(g, dhi))
+                lines.append(f"{reference_year};{m_num};{d};{h};{g:.2f};{dv:.2f};{temp:.2f};{max(0.0, wind):.2f}")
                 idx += 1
-    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    atomic_replace(out, ("\n".join(lines) + "\n").encode("utf-8"))
     return out
 
 

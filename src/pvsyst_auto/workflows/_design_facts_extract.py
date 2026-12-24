@@ -40,6 +40,7 @@ class _Field:
 
 _FIELDS = {
     "target_dc_kw": _Field("kWp", 0.001, 1e7, ("dc capacity", "array dc capacity", "dc system size", "直流容量", "光伏装机容量")),
+    "ac_capacity_kw": _Field("kW", 0.001, 1e7, ("ac capacity", "installed ac capacity", "交流装机容量", "交流容量")),
     "tilt": _Field("°", 0, 90, ("tilt", "tilt angle", "array tilt", "组件倾角", "倾角")),
     "azimuth": _Field("°", -180, 180, ("pvsyst azimuth", "pvsyst 方位角")),
     "azimuth_bearing": _Field("°", 0, 360, ("azimuth from north", "azimuth bearing", "true azimuth", "方位角（从北顺时针）")),
@@ -333,7 +334,7 @@ def _records(block, source, ext):
                         yield replace(record, label="target_dc_kw")
                         continue
                 elif unit in {"mwac", "kwac", "wac"}:
-                    yield replace(record, label="grid_export_limit_kw")
+                    yield replace(record, label="ac_capacity_kw")
                     continue
         yield record
 

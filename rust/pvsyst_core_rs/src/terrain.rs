@@ -611,6 +611,12 @@ pub fn cluster_pvc_orientations_rs(
             "All PVC clustering input arrays must have identical length",
         ));
     }
+    if [&tilts, &azims, &weights, &slopes, &areas_arr]
+        .iter()
+        .any(|values| values.iter().any(|v| !v.is_finite()))
+    {
+        return Err(PyValueError::new_err("PVC clustering inputs must be finite"));
+    }
     if !tolerance_deg.is_finite() || tolerance_deg < 0.0 {
         return Err(PyValueError::new_err("tolerance_deg must be a non-negative finite number"));
     }

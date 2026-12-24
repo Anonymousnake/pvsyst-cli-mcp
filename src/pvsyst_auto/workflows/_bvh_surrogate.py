@@ -39,7 +39,8 @@ def generate_clear_sky_meteo(
         b = 2.0 * math.pi * (day - 81.0) / 365.0
         eot = 9.87 * math.sin(2.0 * b) - 7.53 * math.cos(b) - 1.5 * math.sin(b)
         ha = ((hod - 12.0) * 15.0 + eot * 0.25 + meridian_offset_deg) * _DEG2RAD
-        sin_alt = max(0.0, math.sin(lat_rad) * math.sin(decl) + math.cos(lat_rad) * math.cos(decl) * math.cos(ha))
+        sin_alt = math.sin(lat_rad) * math.sin(decl) + math.cos(lat_rad) * math.cos(decl) * math.cos(ha)
+        sin_alt = min(1.0, max(0.0, sin_alt))
         if sin_alt > 0.02:
             am = 1.0 / (sin_alt + 0.50572 * ((math.asin(sin_alt) / _DEG2RAD + 6.07995) ** -1.6364))
             dni = 1367.0 * (0.7 ** (am ** 0.678))

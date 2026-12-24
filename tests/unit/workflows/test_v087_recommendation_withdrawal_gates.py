@@ -65,11 +65,14 @@ class RecommendationScopeTests(unittest.TestCase):
         diag = _finding_diag("INVERTER_CURRENT_LIMIT", "high", 2.5, 1)
         for executor in (None, lambda _: dict(diagnostics=diag)):
             result = closed_loop_verify.run_closed_loop_verification(baseline_diagnostics=diag, retry_executor=executor)
-            self.assertEqual(result["active_variant"], result["recommended_variant"])
-            self.assertTrue(result["recommendation_withheld"])
-            self.assertIsNone(result["investment_recommended_variant"])
+            for choice in ([result, result["ab_comparison"]] if executor else [result]):
+                self.assertEqual(choice["active_variant"], "A")
+                self.assertTrue(choice["recommendation_withheld"])
+                self.assertEqual(choice["active_variant"], choice["recommended_variant"])
+                self.assertIsNone(choice["investment_recommended_variant"])
             self.assertIn("No Eligible Variant (Diagnostic Only)", closed_loop_verify.render_ab_retry_html(result, language="en"))
         allowed = closed_loop_verify.run_closed_loop_verification(baseline_diagnostics=_clean_diag())
+        self.assertEqual(allowed["recommended_variant"], "A")
         self.assertEqual(allowed["investment_recommended_variant"], "A")
         self.assertFalse(allowed["recommendation_withheld"])
 
@@ -99,15 +102,20 @@ class RecommendationScopeTests(unittest.TestCase):
                      dict(gate_status="red"), dict(eligible_for_headline=False)):
             for payload in (gate, dict(verification_gate=gate)):
                 with self.subTest(payload=payload):
-                    settlement = dict(cycles=1, baseline_bill_total=80, storage_bill_total=70,
-                                      monthly_rows=[dict(month="2025-01", total_savings=10)])
+                    settlement = dict(cycles=1, baseline_bill_total=80, solar_bill_total=75, storage_bill_total=70,
+                                      monthly_rows=[dict(month="2025-01", baseline_bill=80, solar_bill=75,
+                                                         storage_bill=70, total_savings=10)])
                     _, docs = _documents(dict(payload, financing_summary={"npv": 22}, tax_summary={"tax": 2},
                                               meter_settlement=settlement, demand_charge_summary={"savings": 2},
                                               load_profile_summary={"kwh": 20}))
                     meter = docs["engineering/meter_validation.json"]["meter_validation"]["settlement"]
-                    self.assertNotIn("annual_savings", meter)
-                    self.assertNotIn("total_savings", meter["monthly_rows"][0])
+                    self.assertFalse({"annual_savings", "baseline_bill_total", "solar_bill_total", "storage_bill_total"}
+                                     & meter.keys())
+                    row = meter["monthly_rows"][0]
+                    self.assertEqual(row["month"], "2025-01")
+                    self.assertFalse({"total_savings", "baseline_bill", "solar_bill", "storage_bill"} & row.keys())
                     summary = docs["engineering/summary.json"]["engineering_summary"]
+                    self.assertEqual(summary["meter_validation"]["settlement"], meter)
                     self.assertFalse({"financing_summary", "tax_summary", "demand_charge_summary"} & summary.keys())
                     self.assertEqual(summary["load_profile_summary"]["kwh"], 20)
 

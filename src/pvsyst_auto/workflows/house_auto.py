@@ -774,19 +774,20 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
                     ond_ac_kw=inv_limits["pnom_ac_kw"], nb_mppt=inv_limits["nb_mppt"], max_parallel=max_parallel, max_dc_ac_ratio=max_ratio)
             except ValueError as alloc_exc:
                 raw_alloc_exc = alloc_exc
+            raw_inv = 0
             prefer_trim = False
-            if subarrays_built and exact_by_orient is None and len(planned["subarrays"]) == 1 and len(subarrays_built) == 1:
-                s_raw = subarrays_built[0]
-                raw_dc = int(s_raw["n_string_ch"]) * int(s_raw["n_mod_serie"]) * mod_geom["nom_power"] / 1000.0
-                raw_ac = int(s_raw["n_inverter"]) * inv_limits["pnom_ac_kw"]
-                prefer_trim = raw_ac > 0 and (raw_dc / raw_ac) < 0.65 and int(s_raw["n_inverter"]) > 1
+            if subarrays_built and exact_by_orient is None and len(planned["subarrays"]) == 1:
+                raw_inv = _physical_inverter_count(subarrays_built)
+                raw_modules = sum(int(s["n_string_ch"]) * int(s["n_mod_serie"]) for s in subarrays_built)
+                raw_dc = raw_modules * mod_geom["nom_power"] / 1000.0
+                raw_ac = raw_inv * inv_limits["pnom_ac_kw"]
+                prefer_trim = raw_inv > 1 and raw_ac > 0 and (raw_dc / raw_ac) < 0.65
             if subarrays_built is None or prefer_trim:
                 if exact_by_orient is not None or auto_cfg.get("target_dc_kw") is not None:
                     if raw_alloc_exc is not None: raise raw_alloc_exc
                 else:
                     p_subs = planned["subarrays"]
                     counts = [int(s["n_string_ch"]) for s in p_subs]
-                    best_raw_inv = int(subarrays_built[0]["n_inverter"]) if subarrays_built else None
                     trimmed_ok = None
                     for ks in _bounded_trim_candidates(counts):
                         cand_subs = [{**s, "n_string_ch": k} for s, k in zip(p_subs, ks)]
@@ -796,7 +797,7 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
                                 ond_ac_kw=inv_limits["pnom_ac_kw"], nb_mppt=inv_limits["nb_mppt"], max_parallel=max_parallel, max_dc_ac_ratio=max_ratio)
                         except ValueError:
                             continue
-                        if prefer_trim and best_raw_inv is not None and int(cand_built[0]["n_inverter"]) >= best_raw_inv:
+                        if prefer_trim and _physical_inverter_count(cand_built) >= raw_inv:
                             continue
                         trimmed_exact = {s["orientation_id"]: k * int(s["n_mod_serie"]) for s, k in zip(p_subs, ks)}
                         try:

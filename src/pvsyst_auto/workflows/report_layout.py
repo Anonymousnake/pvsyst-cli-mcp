@@ -1,6 +1,7 @@
 """VCx 3D shading auto-extraction and interactive Plotly 2D plan-view / 3D terrain & array layout builder."""
 from __future__ import annotations
 
+from html import escape
 import math
 from pathlib import Path
 from typing import Any
@@ -642,7 +643,11 @@ def build_layout_figures(
         cy = sum(c[1] for c in corners) / len(corners)
         tilt_v = tbl.get("axis_tilt_deg") if tbl.get("kind") == "tracker" or "axis_azimuth_deg" in tbl else tbl.get("tilt_deg", 0.0)
         az_v = tbl.get("axis_azimuth_deg") if tbl.get("kind") == "tracker" or "axis_azimuth_deg" in tbl else tbl.get("azimuth_deg", 0.0)
-        htxt = f"<b>{tbl.get('name', 'PV')}</b><br>{lbl['hover_tilt']}: {tilt_v}° | {lbl['hover_az']}: {az_v}°<br>{lbl['hover_mod']}: {tbl.get('module_count', '-')}"
+        htxt = (
+            f"<b>{escape(str(tbl.get('name', 'PV')))}</b><br>"
+            f"{lbl['hover_tilt']}: {escape(str(tilt_v))}° | {lbl['hover_az']}: {escape(str(az_v))}°<br>"
+            f"{lbl['hover_mod']}: {escape(str(tbl.get('module_count', '-')))}"
+        )
         if assignment:
             htxt += f"<br>{'Verified' if assignment.verified else 'Planned'} strings: {assignment.string_ids} | Subarray: {assignment.subarray_id}"
         if contact:
@@ -680,7 +685,9 @@ def build_layout_figures(
                 ox, oy = float(obs["origin_m"][0]), float(obs["origin_m"][1])
                 rad_c = 0.5 * float(obs.get("crown_diameter_m", 4.0))
                 tree_polys.append([(ox + rad_c * math.cos(2 * math.pi * k / 16), oy + rad_c * math.sin(2 * math.pi * k / 16)) for k in range(16)])
-                tree_hovers.append((ox, oy, f"<b>{obs.get('name', 'Tree')}</b><br>H={obs.get('top_height_m', '-')} m"))
+                name = escape(str(obs.get("name", "Tree")))
+                height = escape(str(obs.get("top_height_m", "-")))
+                tree_hovers.append((ox, oy, f"<b>{name}</b><br>H={height} m"))
             elif verts := obs.get("vertices"):
                 for face in obs.get("triangles", ()):
                     poly = [(verts[j][0], verts[j][1]) for j in face]
@@ -689,7 +696,8 @@ def build_layout_figures(
                         mesh_obs_polys.append(poly)
                 if verts:
                     center = [sum(v[i] for v in verts)/len(verts) for i in range(2)]
-                    mesh_obs_hovers.append((*center, f"<b>{obs.get('name', 'Obstacle')}</b><br>Z_max={max(v[2] for v in verts):.2f} m"))
+                    name = escape(str(obs.get("name", "Obstacle")))
+                    mesh_obs_hovers.append((*center, f"<b>{name}</b><br>Z_max={max(v[2] for v in verts):.2f} m"))
         if mesh_obs_polys:
             _add_poly_collection_2d(
                 fig_2d, go, mesh_obs_polys, name=lbl["obstacle"], line_color="#475569",

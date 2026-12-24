@@ -62,6 +62,7 @@ def load_baseline_series(
         idx = reader.idx
         pv_col = "E_Grid" if "E_Grid" in idx else "EToGrid"
         has_load_col = "E_User" in idx
+        has_load = has_load_col or ext_mode is not None
         has_etogrid = "EToGrid" in idx
         has_esolar = "E_Solar" in idx
         has_efrgrid = "EFrGrid" in idx
@@ -171,7 +172,7 @@ def load_baseline_series(
                 imp_rates[i] = imp_r
                 exp_rates[i] = exp_r
 
-        if not has_load_col:
+        if not has_load:
             if has_efrgrid:
                 aux_arr = table.column("EFrGrid")
                 aux_scale = reader.col_kw_scale("EFrGrid", dt_hours)
@@ -201,6 +202,7 @@ def load_baseline_series(
         start_sec_meta = None
         step_sec_meta = None
         pv_col = None
+        has_load = ext_mode is not None
         has_load_col = has_etogrid = has_esolar = has_efrgrid = has_signed_net = has_clipping_col = False
         months = array("B")
         hours = array("B")
@@ -220,6 +222,7 @@ def load_baseline_series(
                 idx = reader.idx
                 pv_col = "E_Grid" if "E_Grid" in idx else "EToGrid"
                 has_load_col = "E_User" in idx
+                has_load = has_load_col or ext_mode is not None
                 has_etogrid = "EToGrid" in idx
                 has_esolar = "E_Solar" in idx
                 has_efrgrid = "EFrGrid" in idx
@@ -259,7 +262,7 @@ def load_baseline_series(
             hours.append(stamp.hour)
             day_keys.append(stamp.toordinal())
             weekends.append(is_wknd)
-            if not has_load_col:
+            if not has_load:
                 if has_efrgrid:
                     aux_kw = max(0.0, reader.cell_kw(row, "EFrGrid", dt_hours))
                 elif has_signed_net:
@@ -306,7 +309,7 @@ def load_baseline_series(
             max_load = l_kw
     y1_energy_kwh = sum(pv_kw) * dt_h
     peak_pv_ac_kw = max(pv_kw) if pv_kw else 0.0
-    if not has_load_col and len(night_aux_kw) == len(pv_kw):
+    if not has_load and len(night_aux_kw) == len(pv_kw):
         night_aux_kwh = math.fsum(night_aux_kw) * dt_h
         night_aux_import_cost = math.fsum(a * r for a, r in zip(night_aux_kw, imp_rates)) * dt_h
     else:
@@ -316,7 +319,7 @@ def load_baseline_series(
     return {
         "rows": reader.rows_count,
         "dt_hours": dt_h,
-        "has_load": has_load_col or (ext_mode is not None),
+        "has_load": has_load,
         "has_clipping_col": has_clipping_col,
         "peak_pv_ac_kw": peak_pv_ac_kw,
         "months": months,

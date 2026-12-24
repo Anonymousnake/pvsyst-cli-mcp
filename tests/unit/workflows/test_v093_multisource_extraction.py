@@ -154,6 +154,17 @@ class DxfSourceExtractionTests(unittest.TestCase):
         self.assertEqual(capped_report["sources"][0]["dxf_summary"]["exclusion_area_m2"], 400.0)
         self.assertEqual(capped_report["sources"][0]["dxf_summary"]["available_area_m2"], 0.0)
 
+        # A sub-square-metre remainder belongs in the drawing summary only.
+        capped_path.write_text(_ascii_dxf([
+            _lwpoly("SITE_BOUNDARY", [(0, 0), (10, 0), (10, 10), (0, 10)]),
+            _lwpoly("EXCLUSION_1", [(0, 0), (10, 0), (10, 9.96), (0, 9.96)]),
+        ]), encoding="utf-8")
+        _, narrow = resolve_design_facts(
+            self.ws, {"design_sources": {"sources": [{"id": "net", "kind": "layout", "path": capped_path.name}]}},
+        )
+        self.assertEqual(narrow["sources"][0]["dxf_summary"]["available_area_m2"], 0.4)
+        self.assertNotIn("available_area_m2", narrow["resolved"])
+
     def test_malformed_and_binary_dxf_raise_clean_issue_without_crash(self):
         for name, content in (
             ("bad.dxf", b"not a valid dxf document"),
@@ -398,16 +409,20 @@ class AmbiguousCapacityAndVocabularyTests(unittest.TestCase):
                 )
                 self.assertEqual(spec.get("target_dc_kw"), expected_kw, report)
 
-        # Explicit MWac on ambiguous label routes cleanly to AC limit rather than ambiguous_capacity_kw.
-        for text in ("装机容量：10 MWac", "光伏装机容量：10 MWac"):
+        # AC nameplate capacity alone does not establish an export restriction.
+        for text in ("装机容量：10 MWac", "光伏装机容量：10 MWac", "Installed capacity: 10000 kWac"):
             with self.subTest(text=text):
+                text += "\nInverter model: SG110CX\nInverter nominal AC power: 110 kW\nInverter count: 100"
                 _, report = resolve_design_facts(
                     Path("."),
                     {"design_sources": {"sources": [{"id": "ac", "kind": "design", "text": text}]}},
                 )
                 vals = _resolved_values(report)
                 self.assertNotIn("ambiguous_capacity_kw", vals)
-                self.assertEqual(vals["grid_export_limit_kw"], 10000.0)
+                self.assertEqual(vals["ac_capacity_kw"], 10000.0)
+                self.assertEqual(vals["inverter.total_nominal_ac_kw"], 11000.0)
+                self.assertNotIn("grid_export_limit_kw", vals)
+                self.assertFalse(any(i["field"] == "grid_export_limit_kw" for i in report["issues"]))
 
     def test_new_v093_vocabulary_fields(self):
         doc = "\n".join([

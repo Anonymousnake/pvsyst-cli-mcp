@@ -16,10 +16,24 @@ class _PreliminaryTierError(ValueError):
     """Cryptographically verified run whose inputs use synthesized/reanalysis (non-measured) trust tiers."""
 
 
+def _matches_digest(value, sha):
+    return isinstance(value, str) and value.strip().casefold() == sha
+
+
+def _has_citation(record):
+    return all(isinstance(record.get(k), str) and record[k].strip() for k in ("sourceID", "locator"))
+
+
+def _verified_references(source):
+    refs = source.get("provenance")
+    return isinstance(refs, list) and bool(refs) and all(
+        isinstance(r, dict) and r.get("reference_match") is True and _has_citation(r) for r in refs)
+
+
 def _measurements(components, asset):
     record = _source(components, asset["name"])
-    return (record.get("sha256") == asset["sha256"] and record.get("source_type") in ("measured", "measured_8760")
-            and all(isinstance(record.get(k), str) and record[k].strip() for k in ("sourceID", "locator")))
+    return (_matches_digest(record.get("sha256"), asset["sha256"])
+            and record.get("source_type") in ("measured", "measured_8760") and _has_citation(record))
 
 
 def _resolve_inputs(store, manifest, csv_path, project, variant, diagnostics):
@@ -61,11 +75,9 @@ def _resolve_inputs(store, manifest, csv_path, project, variant, diagnostics):
         source = _source(store.components, name)
         data = store.components._path(kind, name).read_bytes()
         bound, clean = _sidecar_verifies_bytes(source, data)
-        refs = source.get("provenance")
-        if (not clean or source.get("sha256") != asset["sha256"]
-                or not isinstance(refs, list) or not refs
-                or not all(r.get("reference_match") is True and r.get("sourceID") and r.get("locator") for r in refs)):
-            if bound and source.get("sha256") == asset["sha256"]:
+        matches = _matches_digest(source.get("sha256"), asset["sha256"])
+        if not clean or not matches or not _verified_references(source):
+            if bound and matches:
                 raise _PreliminaryTierError(f"Synthesized or preliminary component record for {name}")
             raise ValueError(f"Unverified references or electrical defaults for {name}")
         observed.append({"role": kind, "name": name, "trust_tier": "datasheet_verified"})
@@ -121,8 +133,12 @@ def _matches_csv(saved, csv, folder):
     target = Path(saved)
     if target.name.casefold() != csv.name.casefold():
         return False
-    if target.parent != Path(".") and (
-            not target.is_absolute() or is_reparse_point(target.parent) or target.parent.resolve() != folder):
+    if target.parent == Path("."):
+        return True
+    if target.parent == Path("Results"):
+        target = folder.parent / target
+    if (not target.is_absolute() or is_reparse_point(target.parent) or target.parent.resolve() != folder
+            or is_reparse_point(target) or target.resolve().parent != folder):
         raise ValueError("Recorded CSV is outside Results")
     return True
 
@@ -203,14 +219,16 @@ def _csv_hash(record, csv):
     expected = []
     aliases = {"csv", "csv_sha256", csv.name.casefold(), "results/" + csv.name.casefold()}
     for key in ("output_guards", "result_files"):
-        entries = record.get(key, {})
+        entries = record.get(key)
+        if entries is None:
+            continue
         if not isinstance(entries, dict):
             raise ValueError("Invalid run output guards")
         for role, value in entries.items():
             same_path = False
             try:
                 same_path = Path(role).resolve() == csv.resolve()
-            except OSError:
+            except (OSError, ValueError, RuntimeError):
                 pass
             if role.replace("\\", "/").removeprefix("./").casefold() in aliases or same_path:
                 expected.append(value.get("sha256") if isinstance(value, dict) else value)
@@ -220,7 +238,7 @@ def _csv_hash(record, csv):
     if not expected:
         return None
     actual = fingerprint(csv)
-    if any(not isinstance(d, str) or d.casefold() != actual for d in expected):
+    if any(not _matches_digest(d, actual) for d in expected):
         raise ValueError("Stale run CSV: recorded SHA-256 differs from the diagnosed file")
     return actual
 
@@ -249,17 +267,15 @@ def _component(store, kind, row, fallback):
     if path.is_file():
         raw = store.components._read(path)
         sha = hashlib.sha256(raw).hexdigest()
-        if "sha256" in row and row["sha256"] != sha:
+        if "sha256" in row and not _matches_digest(row["sha256"], sha):
             raise ValueError(f"Stale run component: {name}")
         source = _source(store.components, name)
         bound, clean = _sidecar_verifies_bytes(source, raw)
-        refs = source.get("provenance")
-        if clean and isinstance(refs, list) and refs and all(
-                _obj(r).get("reference_match") is True and r.get("sourceID") and r.get("locator") for r in refs):
+        if clean and _verified_references(source):
             tier = "datasheet_verified"
         elif ((bound and (source.get("synthesized") or source.get("template") or
                           _obj(source.get("source_evidence")).get("artifact_origin") in ("synthesis", "template_reconstruction")))
-              or (row.get("sha256") == sha and row.get("artifact_origin") in ("synthesis", "template_reconstruction"))):
+              or ("sha256" in row and row.get("artifact_origin") in ("synthesis", "template_reconstruction"))):
             tier = "synthesized"
     elif row.get("sha256"):
         raise ValueError(f"Missing run component: {name}")
@@ -280,13 +296,12 @@ def _weather(store, rec, assets, req, plan):
         met = workspace_file(store.workspace, "Meteo", name, ".MET")
         if met.is_file():
             sha = fingerprint(met)
-            if "sha256" in row and row["sha256"] != sha:
+            if "sha256" in row and not _matches_digest(row["sha256"], sha):
                 raise ValueError(f"Stale run weather: {name}")
             source = _source(store.components, name)
-            if source.get("sha256") == sha:
+            if _matches_digest(source.get("sha256"), sha):
                 hints.extend((source.get("source_type"), source.get("source"), source.get("provider")))
-                measured = (source.get("source_type") in ("measured", "measured_8760") and
-                            all(isinstance(source.get(k), str) and source[k].strip() for k in ("sourceID", "locator")))
+                measured = source.get("source_type") in ("measured", "measured_8760") and _has_citation(source)
             with met.open("rb") as stream:
                 if b"typem=synthetic" in stream.read(65536).lower().replace(b" ", b""):
                     hints.append("synthetic")

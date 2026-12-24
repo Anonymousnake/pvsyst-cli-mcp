@@ -1,4 +1,4 @@
-"""Python-side PyO3 boundary regression tests for Issue #318 Rust fixes."""
+"""Python-side PyO3 boundary regression tests."""
 from __future__ import annotations
 
 from array import array
@@ -8,6 +8,21 @@ from pvsyst_auto._accel import require_rust_core
 
 
 class RustPyO3BoundaryTests(unittest.TestCase):
+    def test_invalid_grading_geometry_raises_value_error_instead_of_panicking(self) -> None:
+        rs = require_rust_core()
+        with self.assertRaises(ValueError):
+            rs.optimize_terrain_grading_and_piles_rs(
+                [(0., 0., 1., 2., 1.)], [(0., 0., float("nan"))], [],
+            )
+
+    def test_rbf_rejects_singular_fit_but_allows_distinct_unregularized_anchors(self) -> None:
+        rs = require_rust_core()
+        features = [[0.], [0.], [1.]]
+        with self.assertRaises(ValueError):
+            rs.fit_rbf_and_rank_rs(features, [0, 1], [10., 20.], ridge=0.)
+        ranking = rs.fit_rbf_and_rank_rs(features, [0, 2], [10., 20.], ridge=0.)
+        self.assertEqual({i: val for i, val, _ in ranking}, {0: 10., 1: 10., 2: 20.})
+
     def test_negative_rp_exp_rejected_with_value_error(self) -> None:
         rs = require_rust_core()
         with self.assertRaisesRegex(ValueError, "rp_exp"):

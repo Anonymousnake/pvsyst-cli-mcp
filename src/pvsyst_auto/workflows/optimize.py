@@ -804,7 +804,8 @@ def run_feasibility_study(
     exec_summary: dict[str, Any] = {"installed_dc_kw": installed_dc_kw, "estimated_cli_calls": est_cli_calls}
     meter_conflict = meter_conflict or _meter_conflict((report_result or {}).get("meter_validation"))
     if meter_conflict:
-        exec_summary.update(meter_boundary_conflict=True, warnings=[_METER_NOTE])
+        exec_summary["meter_boundary_conflict"] = True
+        exec_summary.setdefault("warnings", []).append(_METER_NOTE)
     if isinstance(sharding_summary, dict):
         exec_summary["shard_count"] = sharding_summary.get("shard_count")
     sim_needs_review = bool(sim_result and sim_result.get("status") == "needs_review")
@@ -861,7 +862,7 @@ def run_feasibility_study(
         "bess_optimization": bess_result, "economics": econ_result, "report": report_result,
     }
     if meter_conflict:
-        out["warnings"] = [_METER_NOTE]
+        out.setdefault("warnings", []).append(_METER_NOTE)
     if sharding_summary is not None:
         out["sharding_summary"] = sharding_summary
     if meter_args:

@@ -573,7 +573,7 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
                     raise ValueError("Candidate has invalid reference-point field: " + key)
             if declared["Vmp"]["value"] >= declared["Voc"]["value"] or declared["Imp"]["value"] >= declared["ISC"]["value"]:
                 raise ValueError("Require Vmp < Voc and Imp < Isc at the reference point")
-        else:
+        elif component_type == "OND":
             for key in ("PNomConv", "PMaxOUT", "VMppMin", "VMPPMax", "VAbsMax"):
                 if declared[key]["status"] != "declared":
                     raise ValueError("Candidate has invalid converter field: " + key)
@@ -584,6 +584,9 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
             converter, = [b for b in objects(candidate) if b.path == "Converter"]
             if "EfficEuro" in converter.fields and float(converter.one("EfficEuro")[1]) > float(converter.one("EfficMax")[1]):
                 raise ValueError("Require EfficEuro <= EfficMax")
+        elif component_type == "BTR":
+            if declared["CapNomC10"]["status"] != "declared":
+                raise ValueError("Candidate has invalid battery capacity: CapNomC10")
 
         edited_fields = {"Manufacturer", "Model", "DataSource", *scalar, *form}
         if component_type == "PAN":

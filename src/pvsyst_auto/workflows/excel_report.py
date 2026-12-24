@@ -509,8 +509,8 @@ def publish_staged_report_files(
             mode="w", encoding="utf-8", dir=html_path.parent,
             prefix=f".{html_path.stem}.", suffix=".html.tmp", delete=False,
         ) as fh:
-            fh.write(html_doc)
             tmp_html = Path(fh.name)
+            fh.write(html_doc)
         html_bytes = tmp_html.stat().st_size
         excel_bytes: int | None = None
         if excel_path is not None:
@@ -537,11 +537,16 @@ def publish_staged_report_files(
                 if overwrite:
                     for _, dst in pairs:
                         if dst.exists():
-                            with tempfile.NamedTemporaryFile(
-                                dir=dst.parent, prefix=f".{dst.stem}.", suffix=f"{dst.suffix}.bak", delete=False,
-                            ) as fb:
-                                fb.write(dst.read_bytes())
-                                bak = Path(fb.name)
+                            bak = None
+                            try:
+                                with tempfile.NamedTemporaryFile(
+                                    dir=dst.parent, prefix=f".{dst.stem}.", suffix=f"{dst.suffix}.bak", delete=False,
+                                ) as fb:
+                                    bak = Path(fb.name)
+                                    fb.write(dst.read_bytes())
+                            except BaseException:
+                                _safe_unlink(bak)
+                                raise
                             backups.append((dst, bak))
                     for src, dst in pairs:
                         _replace_file(src, dst)
@@ -557,7 +562,9 @@ def publish_staged_report_files(
                     if dst not in backed:
                         _safe_unlink(dst)
                 for dst, bak in backups:
-                    if bak.exists():
+                    if dst not in committed:
+                        _safe_unlink(bak)
+                    elif bak.exists():
                         with contextlib.suppress(OSError):
                             _replace_file(bak, dst)
                 raise
@@ -567,9 +574,9 @@ def publish_staged_report_files(
         if publish_succeeded:
             for _, bak in backups:
                 _safe_unlink(bak)
-    excel_meta["html_bytes"] = html_bytes
     if excel_path is not None and excel_meta:
         excel_meta["excel_report_path"] = str(excel_path)
         excel_meta["excel_report_name"] = excel_path.name
         excel_meta["excel_bytes"] = excel_bytes if excel_bytes is not None else excel_path.stat().st_size
+    excel_meta["html_bytes"] = html_bytes
     return excel_meta

@@ -38,7 +38,12 @@ def project_lonlat_to_enu(
     """Project (lon_deg, lat_deg, z_m) into local East-North-Up meters."""
     if not points_lonlatz:
         return []
-    lon0 = origin_lon if origin_lon is not None else sum(p[0] for p in points_lonlatz) / len(points_lonlatz)
+    lon0 = origin_lon
+    if lon0 is None:
+        # Average directions so a site straddling 180° stays local.
+        sin_sum = math.fsum(math.sin(math.radians(p[0])) for p in points_lonlatz)
+        cos_sum = math.fsum(math.cos(math.radians(p[0])) for p in points_lonlatz)
+        lon0 = math.degrees(math.atan2(sin_sum, cos_sum))
     lat0 = origin_lat if origin_lat is not None else sum(p[1] for p in points_lonlatz) / len(points_lonlatz)
     cos_lat0 = math.cos(math.radians(lat0))
     out: list[tuple[float, float, float]] = []

@@ -466,7 +466,7 @@ def compute_llcr(
     """Compute Loan Life Coverage Ratio: PV(CFADS over loan tenor at loan rate) / Debt."""
     if debt_principal <= 1e-9 or loan_tenor_years <= 0 or not cashflow_schedule:
         return None
-    r_debt = loan_interest_rate_pct / 100.0
+    r_debt = finite_number(loan_interest_rate_pct, "loan_interest_rate_pct", minimum=-100.0, strict_min=True) / 100.0
     pv_cfads = 0.0
     for row in cashflow_schedule:
         yr = row.get("year")

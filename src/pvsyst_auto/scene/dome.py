@@ -13,6 +13,8 @@ from pvsyst_auto.scene.partition import (
 from pvsyst_auto.scene.reader import emit_shading_obstacles, plan_ground_polygon_layout, pv_shading_header
 from pvsyst_auto.validation import SEED_RECORD_VERSION, SYNTH_VERSION, finite_number as _finite
 
+DEFAULT_DOME_TILT_DEG = 10.0
+
 
 def opposite_azimuth_deg(azimuth_deg: float) -> float:
     """Return the PVsyst opposite azimuth in (-180, 180] normalized cleanly."""
@@ -133,7 +135,7 @@ def synthesize_ground_dome_shading(
     *,
     shed_count: int = 10,
     pitch_m: float = 6.0,
-    tilt_deg: float = 10.0,
+    tilt_deg: float = DEFAULT_DOME_TILT_DEG,
     azimuth_deg: float = 90.0,
     base_slope_deg: float = 0.0,
     top_spacing_m: float = 0.2,

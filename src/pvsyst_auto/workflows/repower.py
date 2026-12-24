@@ -84,12 +84,12 @@ def _parse_component_targets(store, changes: dict, subarrays: list[dict], lines:
 
 def _run_suggest_sizing_with_fallback(
     store, *, pan_name: str, ond_name: str, target_dc_kw: float, auto_cfg: dict, allow_asymmetric: bool,
-    max_modules: int | None = None,
+    min_ambient_c: float, max_modules: int | None = None,
 ) -> dict:
     base_kwargs: dict[str, Any] = dict(
         pan_name=pan_name, ond_name=ond_name,
         voltage_standard=auto_cfg.get("voltage_standard", "IEC"),
-        min_ambient_c=auto_cfg.get("design_min_temperature_c", -10.0),
+        min_ambient_c=min_ambient_c,
         max_operating_c=auto_cfg.get("design_max_operating_temperature_c", 65.0),
     )
     if auto_cfg.get("target_dc_ac_ratio") is not None:
@@ -179,7 +179,8 @@ def _plan_repower(
                     pass
         if found_tmin:
             break
-    eff_design_min_t = float((auto_cfg or {}).get("design_min_temperature_c", source_design_min_t))
+    requested_min_t = (auto_cfg or {}).get("design_min_temperature_c")
+    eff_design_min_t = source_design_min_t if requested_min_t is None else float(requested_min_t)
 
     planned_subs: list[dict] = []
     warnings: list[str] = []
@@ -264,10 +265,11 @@ def _plan_repower(
             for _step in range(16):
                 sized_cand = _run_suggest_sizing_with_fallback(
                     store, pan_name=comp["target_pan"], ond_name=comp["target_ond"],
+                    min_ambient_c=eff_design_min_t,
                     target_dc_kw=eff_target_dc, auto_cfg=auto_cfg, allow_asymmetric=can_split_asym, max_modules=eff_cap_mods,
                 )
                 rec_c = sized_cand["recommended"]
-                if not (scene_info["shading_active"] and auto_cfg.get("fit_3d_area") and vals.get("NoOrientation2") and mod_area):
+                if not (scene_info["shading_active"] and auto_cfg.get("fit_3d_area") and vals.get("NoOrientation2") and mod_area and mod_w):
                     sized = sized_cand
                     break
                 c_series, c_strings = int(rec_c["series_modules"]), int(rec_c["string_count"])
@@ -290,6 +292,7 @@ def _plan_repower(
             if sized is None:
                 sized = _run_suggest_sizing_with_fallback(
                     store, pan_name=comp["target_pan"], ond_name=comp["target_ond"],
+                    min_ambient_c=eff_design_min_t,
                     target_dc_kw=eff_target_dc, auto_cfg=auto_cfg, allow_asymmetric=can_split_asym, max_modules=eff_cap_mods,
                 )
             rec = sized["recommended"]

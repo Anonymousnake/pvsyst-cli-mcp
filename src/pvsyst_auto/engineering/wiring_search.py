@@ -98,7 +98,7 @@ def _candidates(w, e, target, minimum, maximum, tolerance, audit):
     par_max = min(100, current_limit_par_max)
     if not w.get('combiner_boxes') and e['connectors']:
         direct_cap = e['connectors']//ports
-        if direct_cap < current_limit_par_max:
+        if lower <= upper and direct_cap < par_max:
             audit['_direct_cap'] = direct_cap
         par_max = min(par_max, direct_cap)
     audit.update(series_range=[lower, upper], max_parallel_per_mppt=par_max, physical_inverter_range=[1, 10000])

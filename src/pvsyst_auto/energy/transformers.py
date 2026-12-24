@@ -461,7 +461,8 @@ def _toggle_existing_mv_night_disconnect(
     new_flags = (flags_val | NIGHT_FLAG) if night_disconnect else (flags_val & ~NIGHT_FLAG)
     cand = list(clean_lines)
     flags_line = flags_entries[0][0]
-    cand[flags_line] = replace_value(cand[flags_line], f"${new_flags:08X}")
+    if new_flags != flags_val:
+        cand[flags_line] = replace_value(cand[flags_line], f"${new_flags:08X}")
     nd_line = mv_node.field_lines["NightDisconnect"][0]
     cand[nd_line] = replace_value(cand[nd_line], "True" if night_disconnect else "False")
     cand, _ = strip_result_cache(cand)
@@ -474,26 +475,26 @@ def _toggle_existing_mv_night_disconnect(
             + "; ".join(state["issues"] or [f"expected {expected_layers} layer(s)"])
         )
 
-    def _opt_float(block, key: str) -> float | None:
+    def _opt_float(block, key: str, fallback: float | None = None) -> float | None:
         if key not in block.fields:
-            return None
+            return fallback
         try:
             raw = block.one(key)
             val = raw[1] if isinstance(raw, tuple) else raw
             return float(val)
         except (TypeError, ValueError):
-            return None
+            return fallback
 
     v_out_mv = _opt_float(main_block, "VOutTransfo")
     mv_count = int(main_block.one("MVNbTransfos")[1]) if "MVNbTransfos" in main_block.fields else 1
-    stc_ref = _opt_float(mv_node, "STCRefPower") or ref_kw
+    stc_ref = _opt_float(mv_node, "STCRefPower", ref_kw)
     mv_summary = {
         "count": mv_count,
         "output_voltage_kv": round(v_out_mv / 1000.0, 5) if v_out_mv is not None else None,
         "output_voltage_v": int(round(v_out_mv)) if v_out_mv is not None else None,
         "stc_ref_power_kw": stc_ref,
-        "iron_loss_frac": _opt_float(mv_node, "STCIronLossFrac") or _opt_float(main_block, "TrfIronLossFrac"),
-        "copper_loss_frac": _opt_float(mv_node, "STCCopperLossFrac") or _opt_float(main_block, "TrfResLossFrac"),
+        "iron_loss_frac": _opt_float(mv_node, "STCIronLossFrac", _opt_float(main_block, "TrfIronLossFrac")),
+        "copper_loss_frac": _opt_float(mv_node, "STCCopperLossFrac", _opt_float(main_block, "TrfResLossFrac")),
         "iron_loss_kw": _opt_float(mv_node, "STCIronLoss"),
         "from_datasheet": bool(new_flags & MV_DS_FLAG),
         "night_disconnect": night_disconnect,
@@ -506,13 +507,13 @@ def _toggle_existing_mv_night_disconnect(
         hv_summary = {
             "output_voltage_kv": round(v_out_hv / 1000.0, 5) if v_out_hv is not None else None,
             "output_voltage_v": int(round(v_out_hv)) if v_out_hv is not None else None,
-            "stc_ref_power_kw": _opt_float(hv_node, "STCRefPower") or stc_ref,
+            "stc_ref_power_kw": _opt_float(hv_node, "STCRefPower", stc_ref),
             "iron_loss_frac": _opt_float(hv_node, "STCIronLossFrac"),
             "copper_loss_frac": _opt_float(hv_node, "STCCopperLossFrac"),
             "iron_loss_kw": _opt_float(hv_node, "STCIronLoss"),
-            "ds_nom_power": _opt_float(hv_node, "DSNomPower") or _opt_float(main_block, "HVTrfDSNomPower"),
-            "ds_iron_loss": _opt_float(hv_node, "DSIronLoss") or _opt_float(main_block, "HVTrfDSIronLoss"),
-            "ds_copper_loss": _opt_float(hv_node, "DSCopperLoss") or _opt_float(main_block, "HVTrfDSCopperLoss"),
+            "ds_nom_power": _opt_float(hv_node, "DSNomPower", _opt_float(main_block, "HVTrfDSNomPower")),
+            "ds_iron_loss": _opt_float(hv_node, "DSIronLoss", _opt_float(main_block, "HVTrfDSIronLoss")),
+            "ds_copper_loss": _opt_float(hv_node, "DSCopperLoss", _opt_float(main_block, "HVTrfDSCopperLoss")),
             "night_disconnect": (hv_nd[0] == "True") if hv_nd else None,
             "preserved_existing_hv": True,
         }

@@ -588,6 +588,18 @@ Short-Circuit Current - Isc (A) | 13.89 A | 11.21 A | 15.30 A | 13.95 A | 11.26 
         f_bnpi, _ = extract_pan(bnpi, "M-580")
         self.assertEqual(f_bnpi["PNom"][0], 580.0)
 
+    def test_single_module_without_model_header_uses_only_stc(self) -> None:
+        text = (
+            "Testing Condition | NOCT | STC\nPmax | 426 W | 570 W\n"
+            "Vmp | 41 V | 43 V\nImp | 10.39 A | 13.26 A\n"
+            "Voc | 47 V | 52 V\nIsc | 11 A | 14 A\n"
+        )
+        draft = extract_datasheet_draft(component_type="PAN", datasheet_text=text)
+        self.assertEqual(draft["status"], "ready", draft)
+        fields = draft["extracted_fields"]
+        self.assertEqual([fields[k]["value"] for k in ("PNom", "Vmp", "Imp", "Voc", "ISC")],
+                         [570, 43, 13.26, 52, 14])
+
     def test_ond_ambiguous_multi_temp_rejected_and_dedicated_per_mppt_labels(self) -> None:
         # Multi-temperature derating pair in one cell must NOT silently pick 100 kW
         f_amb, m_amb = extract_ond("Rated AC Active Power: 100 kW @ 40°C / 90 kW @ 50°C\n")

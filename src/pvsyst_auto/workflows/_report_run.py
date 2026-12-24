@@ -58,6 +58,7 @@ def _verify_hashes(workspace: Path, record: dict, project: str, variant: str, cs
     guards = record.get("output_guards", {})
     if not isinstance(guards, dict):
         raise ValueError("Invalid house run output guards")
+    native_guards = record.get("guards")
     variant_name = f"{Path(project).stem}.{variant}"
     verified = {}
     for kind, folder, filename, aliases, message in (
@@ -74,8 +75,8 @@ def _verify_hashes(workspace: Path, record: dict, project: str, variant: str, cs
         if record.get(kind + "_sha256") is not None:
             expected.append(record[kind + "_sha256"])
         # Native house manifests keep the saved simulation variant under guards.
-        if kind == "variant" and "native_variant" in (record.get("guards") or {}):
-            expected.append(record["guards"]["native_variant"])
+        if kind == "variant" and isinstance(native_guards, dict) and "native_variant" in native_guards:
+            expected.append(native_guards["native_variant"])
         if expected:
             path = (_bound(workspace, "Results", csv_name, ".csv") if kind == "csv"
                     else project_path(workspace, project, variant))
@@ -85,8 +86,11 @@ def _verify_hashes(workspace: Path, record: dict, project: str, variant: str, cs
                 if not isinstance(digest, str) or digest.lower() != actual:
                     raise ValueError(message)
             verified[kind + "_sha256"] = actual
-    return {**verified, "historical_binding_status": (
-        "verified_run_hashes" if verified else "unverified_legacy_manifest")}
+    if "csv_sha256" in verified and "variant_sha256" in verified:
+        status = "verified_run_hashes"
+    else:
+        status = "historical_binding_unavailable" if verified else "unverified_legacy_manifest"
+    return {**verified, "historical_binding_status": status}
 
 
 def _power_conflict(value: Any, power: Any) -> bool:

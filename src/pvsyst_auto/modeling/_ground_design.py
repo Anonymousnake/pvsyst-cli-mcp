@@ -204,7 +204,8 @@ def resolve_generic_ground_design(
         azim_deg = float(geometry["axis_azimuth_deg"])
         field_type = "Tracker"
     elif scope == "ground_dome":
-        tilt_deg = float(spec.get("tilt") if spec.get("tilt") is not None else 10.0)
+        from pvsyst_auto.scene.dome import DEFAULT_DOME_TILT_DEG, opposite_azimuth_deg
+        tilt_deg = float(spec["tilt"]) if spec.get("tilt") is not None else DEFAULT_DOME_TILT_DEG
         azim_deg = float(spec.get("azimuth") if spec.get("azimuth") is not None else 0.0)
         field_type = "Dome"
     else:
@@ -257,7 +258,6 @@ def resolve_generic_ground_design(
     elif scope == "ground_dome" and avail_slots % 2 == 0 and wired_mods % 2 == 0 and all(
         int(sa["n_string_ch"]) % 2 == 0 for sa in subarrays
     ):
-        from pvsyst_auto.scene.dome import opposite_azimuth_deg
         face_tables = shed_cnt or 1
         face_slots = avail_slots // 2
         face_mods = wired_mods // 2
