@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import math
 import re
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from contextlib import closing
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import Literal, Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from pvsyst_auto.engineering._meter_field_validation import field_validation, physical_coverage, relative_errors
 from pvsyst_auto.native.cli import iter_result_csv, result_units
 from pvsyst_auto.results import (
     ENERGY_BOUNDARY_COLUMNS, interval_energy_factor, is_full_result_year, native_result_interval, on_interval_grid,
@@ -299,11 +301,12 @@ def _gaps(complete: Iterable[int], window: tuple[int, int], interval: int) -> di
 
 def _audit(series: _Series, zone: tzinfo, step: int, window: tuple[int, int], interval: int) -> dict:
     expected = (window[1] - window[0]) // step
+    last_end = series.last + step if series.last is not None else None
     return {
-        "first_sample_start": _iso(series.first, zone),
-        "last_sample_end_exclusive": _iso(series.last + step, zone),
-        "first_sample_start_utc": _iso(series.first),
-        "last_sample_end_utc_exclusive": _iso(series.last + step),
+        "first_sample_start": _iso(series.first, zone) if series.first is not None else None,
+        "last_sample_end_exclusive": _iso(last_end, zone) if last_end is not None else None,
+        "first_sample_start_utc": _iso(series.first) if series.first is not None else None,
+        "last_sample_end_utc_exclusive": _iso(last_end) if last_end is not None else None,
         "rows_read": series.rows,
         "outside_window_samples": series.outside,
         "expected_samples": expected,
@@ -333,16 +336,32 @@ def _metrics(pairs: list[int], simulation: _Series, meter: _Series) -> dict:
                            rmse, _sum(error / n for error in errors))))
 
 
-def compare_meter(sim_path: Path, meter_path: Path, sim_folder: str, options: MeterComparisonOptions) -> dict:
+def _monthly(pairs: list[int], simulation: _Series, meter: _Series, window: tuple[int, int],
+             interval: int, zone: tzinfo) -> list[dict]:
+    """Group interval starts by simulation-local month, including months without pairs."""
+    start, end = window
+    offset = 0
+    monthly = []
+    while start < end:
+        local = (_EPOCH + timedelta(minutes=start)).astimezone(zone)
+        following = datetime(local.year + (local.month == 12), local.month % 12 + 1, 1, tzinfo=zone)
+        boundary = (following.astimezone(timezone.utc) - _EPOCH) // timedelta(minutes=1)
+        stop = min(end, boundary)
+        expected = (stop - start + interval - 1) // interval
+        limit = bisect_left(pairs, stop, lo=offset)
+        keys = pairs[offset:limit]
+        bias, nrmse = relative_errors(_metrics(keys, simulation, meter), len(keys))
+        monthly.append({"month": local.strftime("%Y-%m"), "paired_intervals": len(keys),
+                        "expected_intervals": expected, "signed_bias_pct": bias, "nrmse_pct": nrmse})
+        offset = limit
+        start += expected * interval
+    return monthly
+
+
+def compare_meter(sim_path: Path, meter_path: Path, sim_folder: str, options: MeterComparisonOptions,
+                  *, checked_coverage: dict | None = None) -> dict:
     """Compare signed interval energy using only complete, aligned samples from both files."""
-    native_scope = getattr(options, "simulation_scope", None)
-    meter_scope = getattr(options, "meter_scope", None)
-    if native_scope != meter_scope:
-        raise ValueError("Physical coverage mismatch. Supply matching simulation_scope and meter_scope including the same ID")
-    if native_scope is not None and native_scope.kind != "project":
-        raise ValueError("Native EArray, EOutInv and E_Grid are project totals. Branch comparison requires a separate verified export. Never divide by string or inverter count")
-    coverage = ({"status": "declared_match", **native_scope.model_dump()} if native_scope is not None else
-                {"status": "unverified", "warning": "No physical coverage was declared for this energy comparison"})
+    coverage = physical_coverage(options, checked_coverage)
     sim_zone = _time_zone(options.simulation_timezone, "simulation_timezone")
     meter_zone = _time_zone(options.timezone, "timezone")
     sim_step, meter_step, interval = options.simulation_step_minutes, options.step_minutes, options.interval_minutes
@@ -378,19 +397,14 @@ def compare_meter(sim_path: Path, meter_path: Path, sim_folder: str, options: Me
     window = (start, end)
     with closing(_read_meter(meter_path, meter_zone, options)) as meter_rows:
         meter = _aggregate(meter_rows, meter_step, interval, anchor, "Meter CSV", window)
-    if meter.first is None:
-        raise ValueError("Meter CSV contains no timestamped data rows")
-    if not meter.observed:
-        raise ValueError(f"Meter CSV has no samples in the simulation window [{_iso(start)}, {_iso(end)}); check the years and timezones")
     pairs = sorted(simulation.complete.keys() & meter.complete.keys())
     expected = (end - start) // interval
-    return {
+    comparison = {
         "status": "ok" if pairs else "no_complete_pairs",
         "boundary": options.boundary,
         "physical_coverage": coverage,
-        "evidence_tier": ("declared_scope_comparison" if coverage["status"] == "declared_match"
-                          else "statistical_only_unverified_scope"),
-        "field_validation_eligible": coverage["status"] == "declared_match" and bool(pairs) and file_complete,
+        "evidence_tier": ("statistical_only_unverified_scope" if coverage["status"] == "unverified"
+                          else "declared_scope_comparison"),
         "unit": "kWh",
         "interval_minutes": interval,
         "error_direction": "simulation_minus_meter",
@@ -410,3 +424,8 @@ def compare_meter(sim_path: Path, meter_path: Path, sim_folder: str, options: Me
                        **_audit(simulation, sim_zone, sim_step, window, interval)},
         "meter": _audit(meter, meter_zone, meter_step, window, interval),
     }
+    monthly = _monthly(pairs, simulation, meter, window, interval, sim_zone)
+    validation = field_validation(comparison, getattr(options, "field_evidence", None), first_local.year, monthly)
+    comparison["field_validation"] = validation
+    comparison["field_validation_eligible"] = validation["status"] == "assessed"
+    return comparison
