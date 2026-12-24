@@ -305,7 +305,7 @@ pub fn select_maximin_anchors_rs(
     Ok(chosen)
 }
 
-fn solve_linear_system(a: &[Vec<f64>], b: &[f64]) -> Vec<f64> {
+fn solve_linear_system(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
     let n = b.len();
     let mut m: Vec<Vec<f64>> = (0..n)
         .map(|i| {
@@ -325,8 +325,8 @@ fn solve_linear_system(a: &[Vec<f64>], b: &[f64]) -> Vec<f64> {
                 piv = r;
             }
         }
-        if max_v < 1e-12 {
-            continue;
+        if !max_v.is_finite() || max_v < 1e-12 {
+            return None;
         }
         if piv != col {
             m.swap(col, piv);
@@ -345,7 +345,7 @@ fn solve_linear_system(a: &[Vec<f64>], b: &[f64]) -> Vec<f64> {
             }
         }
     }
-    (0..n).map(|i| m[i][n]).collect()
+    Some((0..n).map(|i| m[i][n]).collect())
 }
 
 /// Fast Rust Gaussian RBF + linear-mean ridge surrogate fit and parallel scenario ranking,
@@ -400,7 +400,7 @@ pub fn fit_rbf_and_rank_rs(
                 }
             }
             let rhs: Vec<f64> = obs_values.iter().map(|&y| y - mean_y).collect();
-            let weights = solve_linear_system(&gram, &rhs);
+            let weights = solve_linear_system(&gram, &rhs)?;
 
             (0..n)
                 .into_par_iter()
@@ -435,7 +435,7 @@ pub fn fit_rbf_and_rank_rs(
             };
             ord.then_with(|| a.0.cmp(&b.0))
         });
-        out
+        Some(out)
     });
-    Ok(ranked)
+    ranked.ok_or_else(|| PyValueError::new_err("Singular RBF system: use distinct anchors or a positive ridge"))
 }

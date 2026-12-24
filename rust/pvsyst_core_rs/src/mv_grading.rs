@@ -775,6 +775,11 @@ pub fn optimize_terrain_grading_and_piles_rs(
     max_slope_deg: f64,
     pile_steel_kg_per_m: f64,
 ) -> PyResult<Vec<((usize, usize, usize, usize, usize, usize), (f64, f64, f64, f64, f64, f64, f64))>> {
+    if rows.iter().any(|&(x0, y0, x1, y1, w)| ![x0, y0, x1, y1, w].iter().all(|v| v.is_finite()))
+        || terrain_verts.iter().any(|&(x, y, z)| !x.is_finite() || !y.is_finite() || !z.is_finite())
+    {
+        return Err(PyValueError::new_err("Row and terrain coordinates must be finite"));
+    }
     if ![pile_spacing_m, min_reveal_m, max_reveal_m, embedment_m, max_slope_deg, pile_steel_kg_per_m]
         .iter()
         .all(|v| v.is_finite())

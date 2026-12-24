@@ -211,6 +211,8 @@ pub fn search_catalog_inverter_sizing_rs(
     .iter()
     .all(|v| v.is_finite())
         || target_dc_kw <= 0.0
+        || min_dc_ac_ratio <= 0.0
+        || max_dc_ac_ratio < min_dc_ac_ratio
         || pnom_w <= 0.0
         || imp_eff <= 0.0
         || isc_eff <= 0.0
