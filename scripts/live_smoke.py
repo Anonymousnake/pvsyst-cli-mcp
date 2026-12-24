@@ -259,6 +259,7 @@ def _native_ok(run: dict, *, roof: bool, csv_path, pdf_path) -> bool:
         receipt = run.get("run")
     artifacts = run.get("artifacts") or {}
     return (isinstance(receipt, dict) and isinstance(receipt.get("warnings"), list) and not receipt.get("error")
+            and not receipt.get("returncode") and not receipt.get("exit_code")
             and bool(csv_path) and receipt.get("csv") == artifacts.get("csv") == str(csv_path)
             and receipt.get("pdf") == artifacts.get("pdf") == (str(pdf_path) if pdf_path else None)
             and run.get("stage") == "completed" and run.get("status") in ("completed", "needs_review")

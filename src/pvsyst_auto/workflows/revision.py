@@ -91,6 +91,8 @@ def run_output_kinds(record):
     if record["operation"] != "engineering_house": return ("csv", "pdf")
     return ("csv",) if record["request"].get("report_pdf") is False else ("csv", "pdf")
 def _check_house_run(store, record, path, project, variant):
+    from pvsyst_auto.workflows.house import verify_house_receipt
+
     request, plan, runs = record["request"], record["plan"], record["runs"]
     year = record["year"]
     if (type(record.get("schema")) is not int or record["schema"] != 1
@@ -102,11 +104,8 @@ def _check_house_run(store, record, path, project, variant):
             or any(not isinstance(run, dict) for run in runs)):
         raise ValueError("Require a completed house checkpoint for this project, variant and year")
     kinds = run_output_kinds(record)
-    attempt = runs[-1]
-    if (attempt.get("status") != "returned" or type(attempt.get("number")) is not int
-            or attempt["number"] != len(runs) or not isinstance(attempt.get("native"), dict)
-            or not isinstance(attempt["native"].get("warnings"), list)
-            or not isinstance(record.get("output_guards"), dict)
+    verify_house_receipt(store, record)
+    if (not isinstance(record.get("output_guards"), dict)
             or set(record["output_guards"]) != set(kinds)
             or record.get("result_files") != record["output_guards"]):
         raise ValueError("House run lacks a returned native attempt and matching output guards")
@@ -118,10 +117,6 @@ def _check_house_run(store, record, path, project, variant):
     if expected["manifest"] != path: raise ValueError("House manifest name does not identify its project task")
     for kind, target in expected.items():
         if Path(record["artifacts"][kind]).resolve() != target: raise ValueError("House artifact does not match its controlled project path: " + kind)
-    for kind in kinds:
-        name = stem + f"_house_run{len(runs):02d}." + kind
-        if attempt.get(kind) != name or _result_path(store, record, kind).name != name:
-            raise ValueError("House outputs do not identify the last recorded native attempt")
     assets, guards = record["input_assets"], record["guards"]
     for label, key, folder in (("site", "site", "Sites"), ("meteo", "met", "Meteo")):
         if (assets[label].get("folder") != folder or assets[label].get("library") != "workspace"
@@ -136,7 +131,7 @@ def _check_house_run(store, record, path, project, variant):
     selected = Path(project).stem + "." + variant
     handoff = record["input_handoff"]
     if (guards["native_variant"] != record["working_files"][selected]
-            or not roof_handoff_matches(handoff, request)
+            or not roof_handoff_matches(store, record)
             or guards["working_project"] != record["working_files"][project]
             or handoff["input_snapshot"].get("project_file") != project
             or handoff["input_snapshot"].get("variant_file") != selected

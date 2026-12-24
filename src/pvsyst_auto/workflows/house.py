@@ -125,6 +125,26 @@ def _hydrate(store, components, request):
     return hydrated, summary
 
 
+def verify_house_receipt(store, record):
+    """Bind the returned native attempt to its controlled output names."""
+    request, runs = record["request"], record["runs"]
+    attempt = runs[-1]
+    native = attempt.get("native")
+    if (attempt.get("status") != "returned" or type(attempt.get("number")) is not int
+            or attempt["number"] != len(runs) or not isinstance(native, dict)
+            or not isinstance(native.get("warnings"), list) or native.get("error")
+            or native.get("returncode") or native.get("exit_code")):
+        raise ValueError("House simulation lacks a successful native receipt")
+    stem = Path(request["new_project"]).stem + f"_house_run{len(runs):02d}"
+    for kind in ("csv", "pdf"):
+        name = None if kind == "pdf" and request.get("report_pdf") is False else f"{stem}.{kind}"
+        target = str(workspace_file(store.workspace, "Results", name, "." + kind)) if name else None
+        # Older adapters omit paths. An explicit path must agree with the actual attempt.
+        if (attempt.get(kind) != name or native.get(kind, target) != target
+                or (record["phase"] == "completed" and record["artifacts"].get(kind) != target)):
+            raise ValueError("House simulation receipt disagrees with the requested output: " + kind)
+
+
 def _annual(csv_path, pdf_path, request, plan, variant, *, require_pdf=True, generic_reference=False):
     expected = {"Project": request["new_project"], "Simulation variant": Path(request["new_project"]).stem + "." + variant,
                 "Geographical Site": plan["site"], "Weather data": plan["met"]}
@@ -352,13 +372,11 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 simulated = PHASES.index(record["phase"]) >= PHASES.index("simulated")
                 if not simulated and request.get("allow_window_creation") is False:
                     raise ValueError("House shading recomputation requires allow_window_creation=true or unset; start a new task with that policy")
-                if simulated and (
-                        not record["runs"] or not isinstance(record.get("output_guards"), dict)
-                        or set(record["output_guards"]) != guard_keys
-                        or record["runs"][-1].get("status") != "returned"
-                        or not isinstance(record["runs"][-1].get("native"), dict)
-                        or not isinstance(record["runs"][-1]["native"].get("warnings"), list)):
-                    raise ValueError("Completed native checkpoint lacks its recorded run/output evidence")
+                if simulated:
+                    if (not record["runs"] or not isinstance(record.get("output_guards"), dict)
+                            or set(record["output_guards"]) != guard_keys):
+                        raise ValueError("Completed native checkpoint lacks its recorded run/output evidence")
+                    verify_house_receipt(store, record)
                 if "variant" in record:
                     paths["native_variant"] = store._path(request["new_project"], variant_id(record["variant"]))
             else:
@@ -438,7 +456,6 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                             or record.get("working_project") != request["new_project"]
                             or record.get("working_variant") != record.get("variant")
                             or record.get("year") != request["year"]
-                            or not roof_handoff_matches(handoff, request)
                             or handoff.get("input_snapshot", {}).get("variant_sha256") != record["guards"].get("native_variant")
                             or record.get("input_assets") != _engineering_assets(paths, plan, record["guards"])
                             or store.inspect_project(request["new_project"])["files"] != record.get("working_files")):
@@ -486,6 +503,8 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 record.update(phase=phase, status="running", issues=[])
                 _save(paths["manifest"], record)
             unchanged()
+            if record.get("operation") == "engineering_house" and not roof_handoff_matches(store, record):
+                raise ValueError("House declarations, missing inputs or review items differ from the saved design")
             if position() >= PHASES.index("scene_created"):
                 recovered = read_house_pv_scene(components, plan["scene_name"])
                 arguments = recovered.get("create_arguments", {})
@@ -610,6 +629,7 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                     recompute_shading=True, log_level=3,
                     allow_window_creation=request.get("allow_window_creation"))
                 attempt.update(status="returned", native=run)
+                verify_house_receipt(store, record)
                 record["output_guards"] = {"csv": fingerprint(csv_path)}
                 if require_pdf:
                     record["output_guards"]["pdf"] = fingerprint(pdf_path)
@@ -626,8 +646,7 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                     current_guards = {"csv": fingerprint(csv_path)}
                     if require_pdf:
                         current_guards["pdf"] = fingerprint(pdf_path)
-                    if (current_guards != record["output_guards"]
-                            or attempt["csv"] != csv_path.name or (require_pdf and attempt.get("pdf") != pdf_path.name) or attempt["status"] != "returned"):
+                    if current_guards != record["output_guards"]:
                         raise ValueError("Recorded native outputs changed or do not match this task attempt")
                 verified = _annual(csv_path, pdf_path, request, plan, record["variant"], require_pdf=require_pdf,
                                    **({"generic_reference": True} if generic_reference else {}))

@@ -127,21 +127,30 @@ class MultiPlaneSelectorTests(unittest.TestCase):
                 self.assertEqual(len(result["comparison_table"]), 1, result["rejected_candidates"])
                 row = result["comparison_table"][0]
                 name = Path(row["project"]).stem + "_house_task.json"
-                handoff = load_engineering_run(self.store, name)["input_handoff"]
+                record = load_engineering_run(self.store, name)
+                handoff = record["input_handoff"]
                 self.assertEqual(handoff["declarations"], declarations)
                 self.assertEqual({item["field"] for item in handoff["missing_items"]
                                   if item["reason"] == "engineering_basis_not_supplied"}, missing)
                 if missing:
                     self.assertEqual((row["sim_status"], handoff["status"]), ("needs_review", "needs_review"))
-                if prefix == "Partial":
-                    path = self.ws / "Results" / name
-                    record = json.loads(path.read_bytes())
-                    record["input_handoff"]["missing_items"] = []
-                    path.write_text(json.dumps(record), encoding="utf-8")
-                    delivery = export_engineering_delivery(self.store, manifest_name=name, output_name="partial.zip",
-                                                           dry_run=False)
-                    self.assertEqual(delivery["status"], "blocked")
-                    self.assertFalse((self.ws / "Results" / "partial.zip").exists())
+                if prefix == "Absent":
+                    record["runs"][-1]["native"]["csv"] = str(self.ws / "Results" / "other.csv")
+                elif prefix == "Partial":
+                    handoff["missing_items"] = []
+                else:
+                    self.assertTrue(handoff["review_items"])
+                    handoff.update(review_items=[], status="ready")
+                (self.ws / "Results" / name).write_text(json.dumps(record), encoding="utf-8")
+                delivery = export_engineering_delivery(self.store, manifest_name=name, output_name="invalid.zip",
+                                                       dry_run=False)
+                self.assertEqual(delivery["status"], "blocked")
+                self.assertFalse((self.ws / "Results" / "invalid.zip").exists())
+                if prefix == "Absent":
+                    resumed = run_house_task(self.store, self.store.components, self.cli, request=record["request"],
+                                             dry_run=False, confirm=True, resume=True)
+                    self.assertEqual(resumed["status"], "blocked")
+                    self.assertFalse(resumed["native_consumption_verified"])
 
     def test_single_roof_regression(self):
         result = self.compare({"site_dimensions_m": {"length_m": 64, "width_m": 72}}, ["roof_flat_tilted"])

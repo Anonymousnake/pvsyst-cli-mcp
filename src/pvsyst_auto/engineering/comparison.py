@@ -41,16 +41,17 @@ def _missing_declaration_fields(declared, required):
     return {f"declarations.{key}" for key in required if key not in declared}
 
 
-def roof_handoff_matches(handoff, request):
-    """Check the supplied basis and its unresolved gaps on resume and delivery."""
-    declared = roof_declarations(request.get("declarations"))
-    missing = handoff.get("missing_items")
-    if (handoff.get("declarations") != declared or not isinstance(missing, list)
-            or not all(isinstance(item, dict) for item in missing)):
-        return False
-    fields = {item.get("field") for item in missing if item.get("reason") == "engineering_basis_not_supplied"}
-    status = "needs_review" if missing or handoff.get("review_items") else "ready"
-    return fields == _missing_declaration_fields(declared, ROOF_DECLARATIONS) and handoff.get("status") == status
+def roof_handoff_matches(store, record):
+    """Recheck the recorded gaps and review items against the saved project."""
+    request, handoff = record["request"], record.get("input_handoff")
+    current = build_project_handoff(
+        store, project=request["new_project"], variant=record["variant"],
+        declarations=roof_declarations(request.get("declarations")), required_declarations=ROOF_DECLARATIONS,
+    )
+    return (isinstance(handoff, dict) and current["status"] != "blocked"
+            and not (record.get("status") == "completed" and current["status"] == "needs_review")
+            and all(handoff.get(key) == current[key]
+                    for key in ("declarations", "missing_items", "review_items", "status")))
 
 
 def _root_values(block, names):
