@@ -220,6 +220,8 @@ def _records_to_facts(report, selection, rows):
 
 def _conflict(report, field, facts, message, *, selected=None):
     conflict = {"field": field, "message": message, "facts": [fact["id"] for fact in facts]}
+    if selected is None and conflict in report["conflicts"]:
+        return
     if selected is None:
         _issue(report, field, message)
     else:
@@ -267,6 +269,11 @@ def _derive(report, values, facts, field, value, dependencies, *, unit="", statu
         values[field] = fact
 
 
+def _port_order(port):
+    inverter, label = port
+    return inverter, int(label) if label.isdigit() else 0, label
+
+
 def _topology(report, values, facts):
     links = {}
     for fact in facts.get("string_connection", []):
@@ -301,7 +308,8 @@ def _topology(report, values, facts):
             _derive(report, values, facts, "strings_per_mppt", next(iter(ports.values())), dependencies)
         elif "strings_per_mppt" in values:
             _conflict(report, "strings_per_mppt", [values.pop("strings_per_mppt"), *dependencies], "Declared uniform MPPT allocation conflicts with the drawing.")
-        _derive(report, values, facts, "mppt_allocation", dict(sorted((f"{inv}/{port}", count) for (inv, port), count in ports.items())), dependencies)
+        allocation = {f"{inv}/{port}": ports[inv, port] for inv, port in sorted(ports, key=_port_order)}
+        _derive(report, values, facts, "mppt_allocation", allocation, dependencies)
     if 'string_count' not in values and 'used_mppt_count' in values and 'strings_per_mppt' in values:
         a, b = (values[k] for k in ('used_mppt_count', 'strings_per_mppt'))
         if a['value'] * b['value'] <= _FIELDS['string_count'].maximum:
@@ -319,17 +327,42 @@ def _topology(report, values, facts):
             _derive(report, values, facts, "string_count", quotient, (a, b))
         else:
             _conflict(report, "string_count", [a, b], "Module count is not a supported whole number of strings.")
-    _multiply(report, values, facts, "target_dc_kw", "module_count", "module.pnom_wp", scale=0.001, unit="kWp")
-    _multiply(report, values, facts, "inverter.total_nominal_ac_kw", "inverter_count", "inverter.nominal_ac_kw", unit="kW")
-    if all(key in values for key in ("target_dc_kw", "inverter.total_nominal_ac_kw")):
+
+
+def _check_ratings(spec, report, values, facts):
+    """Evaluate equipment-dependent facts against the resolved wiring and its original citations."""
+    if "module_count" in values and "module.pnom_wp" in values:
+        count, rating = values["module_count"], values["module.pnom_wp"]
+        power = float(Decimal(str(rating["value"])) * count["value"] / 1000)
+        target = values.get("target_dc_kw")
+        if not target or abs(power - target["value"]) > 0.00050001:
+            if target and spec.get("purpose") == "new_design":
+                difference = round(power - target["value"], 9)
+                if report.get("capacity_difference_kw") != difference:
+                    report["capacity_difference_kw"] = difference
+                    _warn(report, "target_dc_kw", f"Nameplate inventory gives {power:g} kWp, different from the requested design target")
+            else:
+                _derive(report, values, facts, "target_dc_kw", power, (count, rating), unit="kWp")
+    if "target_dc_kw" not in values:
+        if ratio := values.pop("dc_ac_ratio", None):
+            ratio.update(status="invalid", value=None)
+        if "target_dc_kw" in report["applied"]:
+            report["applied"].pop("target_dc_kw")
+            spec.pop("target_dc_kw", None)
+    if "inverter.total_nominal_ac_kw" not in values:
+        _multiply(report, values, facts, "inverter.total_nominal_ac_kw", "inverter_count", "inverter.nominal_ac_kw", unit="kW")
+    if "dc_ac_ratio" not in values and all(key in values for key in ("target_dc_kw", "inverter.total_nominal_ac_kw")):
         dc, ac = (values[key] for key in ("target_dc_kw", "inverter.total_nominal_ac_kw"))
         _derive(report, values, facts, "dc_ac_ratio", round(dc["value"] / ac["value"], 9), (dc, ac))
+    _physical_checks(report, values)
+    analyze_conflict_impacts(spec, report, values)
+    report["resolved"] = {field: fact["id"] for field, fact in values.items()}
 
 
-def _multiply(report, values, facts, field, left, right, *, scale=1, unit=""):
+def _multiply(report, values, facts, field, left, right, *, unit=""):
     if left in values and right in values:
         a, b = values[left], values[right]
-        exact = Decimal(str(a["value"])) * Decimal(str(b["value"])) * Decimal(str(scale))
+        exact = Decimal(str(a["value"])) * Decimal(str(b["value"]))
         value = int(exact) if not unit else float(exact)
         _derive(report, values, facts, field, value, (a, b), unit=unit)
 
@@ -425,12 +458,25 @@ def _apply_equipment(spec, report, values):
             _question(report, role, "Provide the exact manufacturer and model, or a matching workspace component filename.")
 
 
+def _topology_blocked(report):
+    fields = _TOPOLOGY | _LINK_FIELDS | {"subarrays"}
+    return any(item["field"].split(".")[0] in fields for item in report["issues"])
+
+
 def _apply_topology(spec, report, values):
     layout = {key: values[key]["value"] for key in sorted(_TOPOLOGY | {"mppt_allocation"}) if key in values}
     report["topology"] = layout
     length, strings, inverters, used, uniform = (layout.get(key) for key in (
         "modules_per_string", "string_count", "inverter_count", "used_mppt_count", "strings_per_mppt"))
     ports = layout.get("mppt_allocation", {})
+    allocation = None
+    if ports and inverters == 1:
+        labels = [key.rsplit("/", 1)[1] for key in ports]
+        if all(label == str(index) for index, label in enumerate(labels, 1)):
+            allocation = list(ports.values())
+        else:
+            field = "physical_endpoints" if spec.get("subarrays") else "subarrays"
+            _question(report, field, "Confirm physical MPPT order; input labels must run from 1 without gaps or ambiguity.")
     if spec.get("subarrays") is not None:
         existing = spec["subarrays"]
         if layout and existing:
@@ -439,9 +485,11 @@ def _apply_topology(spec, report, values):
                 verify_source_totals(existing, layout, report)
             except (ValueError, KeyError, TypeError) as exc:
                 _issue(report, 'subarrays', str(exc))
-        if len(existing) == 1 and ports and inverters == 1 and existing[0].get('strings_per_mppt') is not None:
-            if not _same(existing[0]['strings_per_mppt'], list(ports.values())):
+        if len(existing) == 1 and allocation is not None and existing[0].get('strings_per_mppt') is not None:
+            if not _same(existing[0]['strings_per_mppt'], allocation):
                 _issue(report, 'subarrays.0.strings_per_mppt', 'Explicit subarray disagrees with source wiring')
+        return
+    if ports and inverters == 1 and allocation is None:
         return
     if any(spec.get(key) is not None for key in ("capacity", "electrical_design", "template_project")) or spec.get("sizing_mode") == "auto_from_components":
         if strings:
@@ -459,18 +507,12 @@ def _apply_topology(spec, report, values):
     if used > 256 or strings > 100000:
         _issue(report,'subarrays','Split aggregate counts into explicit native subarrays or use a network')
         return
-    port_labels = {key.rsplit("/", 1)[1]: count for key, count in ports.items()}
-    if port_labels and all(label.isascii() and label.isdigit() for label in port_labels):
-        if set(port_labels) != {str(n) for n in range(1, used + 1)}:
-            _question(report, "subarrays", "Confirm physical MPPT order; numbered inputs do not run from 1 without gaps.")
-            return
-        allocation = [port_labels[str(n)] for n in range(1, used + 1)]
-    else:
-        allocation = list(ports.values()) if ports else [uniform] * used
+    if not ports:
+        allocation = [uniform] * used
     if sum(allocation) != strings or len(allocation) != used or used > 256 or strings > 100000:
         _issue(report, "subarrays", "MPPT allocation does not agree with the supported string and input counts")
         return
-    if any(item["field"].split(".")[0] in _TOPOLOGY | {"string_connection", "subarrays"} for item in report["issues"]):
+    if _topology_blocked(report):
         return
     _put(spec, report, "subarrays", [{"label": "Array 1", "n_mod_serie": length, "n_string_ch": strings,
                                       "n_inverter": inverters, "n_inv_mppt": used, "strings_per_mppt": allocation}])
@@ -512,8 +554,39 @@ def _convert_azimuth(spec, report, values, facts):
     _derive(report, values, facts, "azimuth", float(angle), (bearing, hemisphere), unit="°")
 
 
+def _apply_target(spec, report, values):
+    if "target_dc_kw" in values:
+        _put(spec, report, "target_dc_kw", values["target_dc_kw"]["value"])
+    for path in ("capacity.target_dc_kw", "electrical_design.target_dc_kw"):
+        supplied, resolved = _get(spec, path), _get(spec, "target_dc_kw")
+        if supplied is not None and resolved is not None and not _same(supplied, resolved):
+            _issue(report, path, "Explicit nested target disagrees with source capacity")
+
+
+def revalidate_equipment(spec, report):
+    """Recheck the selected group's evidence after filling previously unknown ratings."""
+    facts = defaultdict(list)
+    values = {}
+    for fact in report["facts"]:
+        field = fact["field"]
+        facts[field].append(fact)
+        if report["resolved"].get(field) == fact["id"]:
+            values[field] = fact
+    previous_target = values.get("target_dc_kw")
+    _check_ratings(spec, report, values, facts)
+    if not previous_target and "target_dc_kw" in values:
+        _apply_target(spec, report, values)
+    if "subarrays" in report["applied"] and _topology_blocked(report):
+        report["applied"].pop("subarrays")
+        spec.pop("subarrays", None)
+        if "losses.dc_wiring" in report["applied"]:
+            report["applied"].pop("losses.dc_wiring")
+            spec["losses"].pop("dc_wiring")
+            _apply_wiring_losses(spec, report, values)
+
+
 def _apply_values(spec, config, report, values):
-    direct = {"target_dc_kw", "year", "tilt", "azimuth", "losses.dc_wiring_loss_pct"}
+    direct = {"year", "tilt", "azimuth", "losses.dc_wiring_loss_pct"}
     for field, fact in values.items():
         if field == "ambiguous_capacity_kw":
             continue
@@ -528,10 +601,12 @@ def _apply_values(spec, config, report, values):
         _put(spec, report, "weather.mode", "csv")
     _apply_equipment(spec, report, values)
     _apply_topology(spec, report, values)
-    for path in ("capacity.target_dc_kw", "electrical_design.target_dc_kw"):
-        supplied, resolved = _get(spec, path), _get(spec, "target_dc_kw")
-        if supplied is not None and resolved is not None and not _same(supplied, resolved):
-            _issue(report, path, "Explicit nested target disagrees with source capacity")
+    _apply_target(spec, report, values)
+    _apply_wiring_losses(spec, report, values)
+    _ask_missing_inputs(spec, config, report, values)
+
+
+def _apply_wiring_losses(spec, report, values):
     if resistance := values.get("dc_wiring_equivalent_mohm"):
         subarrays = spec.get("subarrays") or []
         if (isinstance(subarrays, list) and len(subarrays) == 1 and isinstance(subarrays[0], dict)
@@ -543,6 +618,9 @@ def _apply_values(spec, config, report, values):
             _question(report, "losses.dc_wiring", "Confirm which single labelled subarray the stated equivalent resistance applies to.")
     if "dc_wire_length_m" not in values and _get(spec, "losses.dc_wiring") is None:
         _question(report, "dc_wire_length_m", "Confirm DC route lengths and conductor details before deriving resistance.")
+
+
+def _ask_missing_inputs(spec, config, report, values):
     has_ambiguous_capacity = "ambiguous_capacity_kw" in values or any(
         item["field"] == "ambiguous_capacity_kw"
         or "module STC DC (MWp), inverter nameplate AC (MWac), or grid export limit" in str(item.get("message", ""))
@@ -595,9 +673,7 @@ def resolve_design_facts(workspace: Path, spec: dict, *, collected=None) -> tupl
             values = _resolve_facts(report, facts, raw)
             _convert_azimuth(result, report, values, facts)
             _topology(report, values, facts)
-            _physical_checks(report, values)
-            analyze_conflict_impacts(result, report, values)
-            report["resolved"] = {field: fact["id"] for field, fact in values.items()}
+            _check_ratings(result, report, values, facts)
             _apply_values(result, raw, report, values)
         except ValueError as exc:
             _issue(report, "design_sources", str(exc))

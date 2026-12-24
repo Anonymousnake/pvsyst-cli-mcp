@@ -1,9 +1,11 @@
 """Cross-document conflict quantification, dual-interpretation impact matrix, and question ranking."""
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Any
 
 _AMBIGUOUS_PHRASE = "module STC DC (MWp), inverter nameplate AC (MWac), or grid export limit"
+_AC_CAPACITY_TOLERANCE_PCT = 1
 _ROOF_KEYS = ("roof_length_m", "roof_width_m", "parapet_height_m")
 _ROOF_TOKENS, _GROUND_TOKENS = ("roof", "屋面", "屋顶"), ("ground", "site", "场区", "地块", "地面")
 _MISSING_DOCS = {
@@ -190,6 +192,35 @@ def _rule_capacity_vs_area(spec: dict[str, Any], report: dict[str, Any], values:
     )
 
 
+def _rule_inverter_vs_ac_capacity(report: dict[str, Any], values: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+    declared = values.get("ac_capacity_kw")
+    fleet = values.get("inverter.total_nominal_ac_kw")
+    if not declared or not fleet:
+        return None
+    declared_kw = Decimal(str(declared["value"]))
+    fleet_kw = Decimal(str(fleet["value"]))
+    tolerance = declared_kw * _AC_CAPACITY_TOLERANCE_PCT / 100
+    delta = fleet_kw - declared_kw
+    if abs(delta) <= tolerance:
+        return None
+    msg = (
+        f"Declared AC capacity ({declared_kw:g} kW) differs from total inverter nameplate ({fleet_kw:g} kW) "
+        f"by {abs(delta):g} kW, exceeding the {_AC_CAPACITY_TOLERANCE_PCT}% tolerance on declared AC capacity. "
+        "Confirm installed AC capacity, inverter count and nominal rating independently of the grid export limit."
+    )
+    _append_conflict(report, "ac_capacity_kw", msg, [fact["id"] for fact in (declared, fleet) if fact.get("id")])
+    return _impact(
+        "inverter_ac_vs_declared_capacity", "ac_capacity_kw", msg,
+        [
+            {"scenario": "verify_inverter_schedule", "declared_ac_kw": float(declared_kw), "fact_id": declared.get("id")},
+            {"scenario": "verify_installed_capacity", "inverter_total_nominal_ac_kw": float(fleet_kw), "fact_id": fleet.get("id")},
+        ],
+        metrics={"ac_capacity_kw": float(declared_kw), "inverter_total_nominal_ac_kw": float(fleet_kw),
+                 "delta_kw": float(delta), "tolerance_kw": float(tolerance), "tolerance_pct": _AC_CAPACITY_TOLERANCE_PCT},
+        missing_documents=["inverter_schedule", "installed_ac_capacity_declaration"],
+    )
+
+
 def _rule_inverter_vs_grid(report: dict[str, Any], values: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
     if "grid_export_limit_kw" not in values or "inverter.total_nominal_ac_kw" not in values:
         return None
@@ -318,7 +349,7 @@ def _declared_capacity_kw(spec: dict[str, Any], report: dict[str, Any], values: 
 def _warn_sld_scale_mismatch(spec: dict[str, Any], report: dict[str, Any], values: dict[str, dict[str, Any]]) -> None:
     if not any(
         fact["status"] not in {"invalid", "unknown"} and (
-            fact["field"] == "string_connection" or (
+            fact["field"] in {"string_connection", "feeder_summary"} or (
                 (fact.get("source") or {}).get("kind") == "single_line"
                 and fact["field"] in {"module_count", "string_count", "modules_per_string", "used_mppt_count"}
             )
@@ -337,7 +368,7 @@ def _warn_sld_scale_mismatch(spec: dict[str, Any], report: dict[str, Any], value
     factor = max(declared_kw, sld_kw) / min(declared_kw, sld_kw)
     if factor > 4.0:
         report.setdefault("warnings", []).append({
-            "field": "string_connection",
+            "field": "string_connection", "rule": "sld_scale_mismatch",
             "message": (
                 f"SLD/wiring excerpt totals {modules} modules (~{sld_kw:.1f} kWp{basis}), which differs by "
                 f"{factor:.1f}x from declared capacity ({declared_kw:g} kW); verify whether the SLD covers only "
@@ -362,7 +393,7 @@ def _warn_clean_dxf(report: dict[str, Any]) -> None:
         if (drawing.get("gross_area_m2", 0) > 0 and drawing.get("obstacle_count") == 0
                 and drawing.get("exclusion_area_m2") == 0):
             report.setdefault("warnings", []).append({
-                "field": "obstacle_count",
+                "field": "obstacle_count", "rule": "clean_dxf",
                 "message": (
                     "DXF layout reports 0 obstacles and 0 m² exclusion zones; confirm whether HVAC units, "
                     "skylights, vents, parapets, or walkways are omitted from the CAD layers."
@@ -373,15 +404,23 @@ def _warn_clean_dxf(report: dict[str, Any]) -> None:
 
 def analyze_conflict_impacts(spec: dict[str, Any], report: dict[str, Any], values: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     """Quantify cross-document conflicts, dual-interpretation impacts, and physical feasibility gates."""
+    generated = {(item["field"], item["summary"]) for item in report.get("conflict_impacts", ())
+                 if item["rule"] not in {"cross_source_conflict", "non_divisible_string_wiring"}}
+    if generated:
+        for key in ("issues", "conflicts"):
+            report[key] = [item for item in report.get(key, ()) if (item["field"], item["message"]) not in generated]
+    if report.get("warnings"):
+        report["warnings"] = [item for item in report["warnings"] if item.get("rule") not in {"sld_scale_mismatch", "clean_dxf"}]
     prior_conflicts = list(report.get("conflicts") or ())
     impacts = [e for e in (
         _rule_ambiguous_capacity(spec, report, values), _rule_capacity_vs_area(spec, report, values),
+        _rule_inverter_vs_ac_capacity(report, values),
         _rule_inverter_vs_grid(report, values), _rule_weather_vs_meter_year(spec, report, values),
     ) if e is not None]
     impacts.extend(_rule_enrich_conflicts(report, prior_conflicts))
     _warn_sld_scale_mismatch(spec, report, values)
     _warn_clean_dxf(report)
-    report.setdefault("conflict_impacts", []).extend(impacts)
+    report["conflict_impacts"] = impacts
     return impacts
 
 

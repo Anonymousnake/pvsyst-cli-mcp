@@ -8,12 +8,14 @@ from pathlib import Path
 from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.workflows._conflict_impact import prioritize_questions
 from pvsyst_auto.workflows.attachments import read_attachment
-from pvsyst_auto.workflows.design_facts import _add_fact, _issue, _key, _put, _same, _collect, _field, resolve_design_facts
+from pvsyst_auto.workflows.design_facts import (
+    _FIELDS, _add_fact, _collect, _field, _issue, _key, _same, resolve_design_facts, revalidate_equipment,
+)
 
 
 _RATINGS = {
     'module': {'pnom_wp':'pnom_w', 'vmp_v':'vmp_v', 'imp_a':'imp_a', 'voc_v':'voc_v', 'isc_a':'isc_a'},
-    'inverter': {'nominal_ac_kw':'pnom_ac_kw', 'max_dc_voltage_v':'vabs_max_v', 'mppt_count':'nb_mppt',
+    'inverter': {'nominal_ac_kw':'pnom_ac_kw', 'max_ac_kw':'pmax_ac_kw', 'max_dc_voltage_v':'vabs_max_v', 'mppt_count':'nb_mppt',
                  'mppt_min_v':'vmpp_min_v', 'mppt_max_v':'vmpp_max_v'},
 }
 
@@ -42,6 +44,10 @@ def _match(workspace, role, model, maker, confirmed_file, values):
                 continue
             specs = store._extract_specs(kind, store._text(kind, data)[1])
             fields = {f:specs.get(k) for f,k in _RATINGS[role].items()}
+            for key, value in fields.items():
+                desc = _FIELDS[f'{role}.{key}']
+                if value is not None and not desc.minimum <= value <= desc.maximum:
+                    raise ValueError('Equipment rating outside the supported range')
             supplied = {f:values[f'{role}.{f}'] for f in fields if f'{role}.{f}' in values}
             if any(fields[f] is None or abs(fields[f] - n) > 1e-6 for f,n in supplied.items()):
                 continue
@@ -62,14 +68,20 @@ def bind_equipment(workspace, config, spec, report):
     """Cross-check native file references and explicit equipment against exact workspace data."""
     by_id = {f['id']:f for f in report['facts']}
     values = {field: by_id[ref]['value'] for field,ref in report['resolved'].items()}
+    added_ratings = False
+
+    def match_issue(role, message):
+        if {'field': role, 'message': message} not in report['issues']:
+            _issue(report, role, message)
+
     for role in _RATINGS:
-        direct = spec.get(role, {})
+        direct = spec.get(role) or {}
         files = [item['component_files'][role] for item in report['sources'] if item.get('component_files')
                  and (not item.get('group') or _same(item['group'], report['selection'].get('group')))]
         if direct.get('file_name'):
             files.append(direct['file_name'])
         if len({f.casefold() for f in files}) > 1:
-            _issue(report, role, 'Project and supplied equipment filenames differ')
+            match_issue(role, 'Project and supplied equipment filenames differ')
             continue
         if not config.get('match_components') and not any(item.get('component_files') and
                 (not item.get('group') or _same(item['group'], report['selection'].get('group'))) for item in report['sources']):
@@ -81,36 +93,35 @@ def bind_equipment(workspace, config, spec, report):
         try:
             match = _match(Path(workspace), role, model, maker, files[0] if files else None, values)
         except (ValueError, OSError) as exc:
-            _issue(report, role, str(exc) if isinstance(exc, ValueError) else 'Cannot inspect the component folder')
+            match_issue(role, str(exc) if isinstance(exc, ValueError) else 'Cannot inspect the component folder')
+            continue
+        previous = report.get('equipment_matches', {}).get(role, {}).get('selected')
+        if previous:
+            if not match['selected'] or match['selected']['sha256'] != previous['sha256']:
+                match_issue(role, 'Equipment changed after document matching')
             continue
         report.setdefault('equipment_matches', {})[role] = match
         selected = match.get('selected')
         if not selected:
-            _issue(report, role, 'No unique verified equipment. Confirm the exact model, manufacturer and file. Partial matches are suggestions only')
+            match_issue(role, 'No unique verified equipment. Confirm the exact model, manufacturer and file. Partial matches are suggestions only')
             continue
         spec[role] = {'file_name':selected['name']}
         source = {'kind':'workspace_component', 'path':selected['name'], 'sha256':selected['sha256']}
         for key, value in {'file_name':selected['name'], **selected['ratings']}.items():
             field = f'{role}.{key}'
             if value is not None and field not in values:
-                fact = _add_fact(report, field, value, status='native_component', source=source)
+                unit = _FIELDS[field].unit if field in _FIELDS else ''
+                fact = _add_fact(report, field, value, status='native_component', source=source,
+                                 scope={'equipment': role, 'model': selected['model']}, canonical_unit=unit)
                 report['resolved'][field] = fact['id']
                 values[field] = value
+                added_ratings |= key != 'file_name'
         report['applied'][role+'.file_name'] = selected['name']
         report['review_required'] = True
-    if 'module.pnom_wp' in values and 'module_count' in values:
-        power = round(values['module.pnom_wp'] * values['module_count'] / 1000, 9)
-        if 'target_dc_kw' in values and abs(values['target_dc_kw']-power) > .00050001:
-            if spec.get('purpose') == 'new_design':
-                report['capacity_difference_kw'] = round(power-values['target_dc_kw'],9)
-                report['warnings'].append({'field':'target_dc_kw','message':f'Nameplate inventory gives {power:g} kWp, different from the requested design target'})
-            else:
-                _issue(report,'target_dc_kw','Matched component power and quantity conflict with the as-built rating')
-        if 'target_dc_kw' not in values:
-            dependencies = [report['resolved'][f] for f in ('module.pnom_wp','module_count')]
-            fact = _add_fact(report, 'target_dc_kw', power, status='derived', canonical_unit='kWp', depends=dependencies)
-            report['resolved']['target_dc_kw'] = fact['id']
-            _put(spec, report, 'target_dc_kw', power)
+    if added_ratings:
+        revalidate_equipment(spec, report)
+    if report.get('equipment_matches') or report['issues']:
+        decision_brief(spec, report)
 
 
 def decision_brief(spec, report):
