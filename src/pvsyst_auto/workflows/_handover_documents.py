@@ -1,6 +1,7 @@
 """Project scoped workflow evidence into delivery documents without source payloads."""
 from __future__ import annotations
 
+from collections import deque
 import json
 import math
 from pathlib import Path
@@ -9,7 +10,7 @@ import re
 from pvsyst_auto.pvobject import ObjectBlock
 
 from ._handover_files import digest
-from ._handover_inputs import get, mapping
+from ._handover_inputs import get, mapping, recorded_hash
 
 
 _PRIVATE_KEYS = {
@@ -45,10 +46,121 @@ _PHYSICAL_FIELDS = ("physical_layout", "placement", "routed_network", "device_ch
 _WIRING_FIELDS = ("wiring_fidelity", "wiring_summary", "electrical_bom", "bom", "cabling_summary", "dc_routes", "ac_routes", "mv_collection", "network_routes",
                   "string_layout", "string_mapping", "mppt_allocation", "dc_combiner_schedule", "wire_schedule")
 _DESIGN_FACT_ASSUMPTION_FIELDS = (
-    "issues", "warnings", "questions", "conflicts", "conflict_impacts",
-    "top_decision_question", "decisions", "decision_summary", "binding_sha256", "review_required",
+    "issues", "warnings", "questions", "conflict_impacts",
+    "top_decision_question", "decision_summary", "binding_sha256", "review_required",
 )
 _DESIGN_FACT_SOURCE_FIELDS = ("id", "kind", "format", "sha256", "bytes")
+_MAX_FACTS = 1000
+_FACT_ID = re.compile(r"\w[\w.-]{0,79}")
+_SOURCE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+
+
+def _fact_id(value):
+    return isinstance(value, str) and _FACT_ID.fullmatch(value) is not None and not _private_key(value)
+
+
+def _fact_ids(values):
+    if not isinstance(values, (list, tuple)):
+        return []
+    return list(dict.fromkeys(value for value in values[:_MAX_FACTS] if _fact_id(value)))
+
+
+def _fact_label(value):
+    if (isinstance(value, str) and len(value) <= 160 and value.isprintable()
+            and not _LOCATION.search(value) and "\\" not in value and "/" not in value):
+        return value
+    return None
+
+
+def _fact_entry(fact, dependencies):
+    field = fact["field"]
+    value = fact.get("canonical_value", fact.get("value"))
+    if isinstance(value, str):
+        value = None if field.endswith((".file_name", ".csv_name", ".sit_name", ".met_name")) else _fact_label(value)
+    elif type(value) not in (int, float, bool) or (isinstance(value, float) and not math.isfinite(value)):
+        value = None
+    unit = fact.get("canonical_unit", fact.get("unit"))
+    entry = {"field": field, "value": value, "unit": _fact_label(unit) or "", "depends_on": dependencies}
+    source = mapping(fact.get("source"))
+    source_id = source.get("source_id")
+    if isinstance(source_id, str) and _SOURCE_ID.fullmatch(source_id):
+        entry["source_id"] = source_id
+    for key in ("page", "line", "column"):
+        position = source.get(key)
+        if (type(position) is int and position > 0) or (key == "column" and _fact_label(position)):
+            entry[key] = position
+    return entry
+
+
+def _decision_references(report, ledger):
+    decisions = {}
+    pending = deque()
+    for field, decision in mapping(report.get("decisions")).items():
+        if not _fact_id(field):
+            continue
+        if isinstance(decision, str) and _fact_id(decision):
+            decisions[field] = decision
+            if decision not in ("A", "B", "C", "D", "E"):
+                pending.append(decision)
+        elif isinstance(decision, dict):
+            entry = {key: decision[key] for key in ("fact", "level") if _fact_id(decision.get(key))}
+            decisions[field] = entry
+            if "fact" in entry:
+                pending.append(entry["fact"])
+    if "decisions" in report:
+        ledger["decisions"] = decisions
+    pending.extend(ref for ref in mapping(report.get("resolved")).values() if _fact_id(ref))
+    conflicts = report.get("conflicts")
+    if isinstance(conflicts, list):
+        ledger["conflicts"] = []
+        for conflict in conflicts:
+            if not isinstance(conflict, dict):
+                continue
+            row = safe_evidence({key: conflict[key] for key in ("field", "message", "priority")
+                                 if isinstance(conflict.get(key), str)})
+            if _fact_id(conflict.get("selected")):
+                row["selected"] = conflict["selected"]
+                pending.append(row["selected"])
+            if "facts" in conflict:
+                row["facts"] = _fact_ids(conflict["facts"])
+                pending.extend(row["facts"])
+            ledger["conflicts"].append(row)
+    return pending
+
+
+def _index_design_facts(report, ledger):
+    """Follow only decision and conflict references, including transitive derivations."""
+    pending = _decision_references(report, ledger)
+    records = report.get("facts")
+    if not pending and not isinstance(records, list):
+        return
+    by_id = {}
+    if isinstance(records, list):
+        if len(records) > _MAX_FACTS:
+            ledger["fact_index_incomplete"] = True
+        for fact in records[:_MAX_FACTS]:
+            if isinstance(fact, dict) and _fact_id(fact.get("id")):
+                ref = fact["id"]
+                by_id[ref] = fact if ref not in by_id else None
+    index = ledger["fact_index"] = {}
+    seen = set()
+    remaining_edges = 4 * _MAX_FACTS
+    while pending:
+        ref = pending.popleft()
+        if ref in seen:
+            continue
+        seen.add(ref)
+        fact = by_id.get(ref)
+        if not fact or not _fact_id(fact.get("field")):
+            ledger["fact_index_incomplete"] = True
+            continue
+        dependencies = _fact_ids(fact.get("depends_on"))
+        if len(dependencies) > remaining_edges:
+            ledger["fact_index_incomplete"] = True
+            dependencies = dependencies[:remaining_edges]
+        remaining_edges -= len(dependencies)
+        index[ref] = _fact_entry(fact, dependencies)
+        pending.extend(dependencies)
 
 
 def _project_design_facts(raw_facts):
@@ -57,10 +169,13 @@ def _project_design_facts(raw_facts):
     if not facts:
         return {}, None
     assumptions_df = selected(facts, _DESIGN_FACT_ASSUMPTION_FIELDS)
+    _index_design_facts(facts, assumptions_df)
     raw_sources = facts.get("sources")
     if isinstance(raw_sources, list):
         assumptions_df["sources"] = [
-            selected(src, _DESIGN_FACT_SOURCE_FIELDS) for src in raw_sources if isinstance(src, dict)
+            {key: src[key] for key in _DESIGN_FACT_SOURCE_FIELDS
+             if _fact_label(src.get(key)) is not None or (key == "bytes" and type(src.get(key)) is int)}
+            for src in raw_sources if isinstance(src, dict)
         ]
     summary_df = {
         "source_count": facts["source_count"] if isinstance(facts.get("source_count"), int) else (
@@ -284,7 +399,12 @@ def engineering_documents(inventory, identity, result, spec, blocks, sidecars, *
     else:
         # Record absence in the summary without changing legacy inventory coverage.
         summary["meter_validation"] = {"status": "not_provided"}
-    design_facts_doc, design_facts_summary = _project_design_facts(result.get("design_facts"))
+    facts = mapping(result.get("design_facts"))
+    bound = mapping(evidence.get("source_report"))
+    if isinstance(bound.get("facts"), list) and not isinstance(facts.get("facts"), list):
+        recorded_hash(facts.get("binding_sha256"), bound.get("binding_sha256"))
+        facts = {**facts, **bound}
+    design_facts_doc, design_facts_summary = _project_design_facts(facts)
     if design_facts_summary is not None:
         summary["design_facts_summary"] = design_facts_summary
     write("engineering_summary", "engineering/summary.json", safe_evidence(summary))
@@ -347,20 +467,34 @@ def engineering_documents(inventory, identity, result, spec, blocks, sidecars, *
     return docs
 
 
+def _same_run(row, identity):
+    return isinstance(row, dict) and all(
+        isinstance(row.get(key), str) and isinstance(identity.get(key), str)
+        and row[key].casefold() == identity[key].casefold() for key in ("project", "variant")
+    )
+
+
+def _comparison_digest(record):
+    return recorded_hash(record.get("design_digest"), get(record, "design_identity", "design_digest"))
+
+
 def _scenario_matches(row, identity, csv_name):
-    return isinstance(identity.get("variant"), str) and isinstance(row, dict) and isinstance(row.get("project"), str) and isinstance(row.get("variant"), str) and (
-        row["project"].casefold(), row["variant"].casefold()
-    ) == (identity["project"].casefold(), identity["variant"].casefold()) and (
-        row.get("csv_name") is None or isinstance(row["csv_name"], str) and csv_name is not None
-        and row["csv_name"].casefold() == csv_name.casefold())
+    if not (_same_run(row, identity) and isinstance(csv_name, str) and csv_name.casefold().endswith(".csv")
+            and isinstance(row.get("csv_name"), str) and row["csv_name"].casefold() == csv_name.casefold()):
+        return False
+    try:
+        claimed = _comparison_digest(row)
+        return claimed is None or claimed == digest(identity.get("design_digest"))
+    except ValueError:
+        return False
 
 
 def comparison_documents(inventory, identity, comparison):
     if comparison is None:
         inventory.note("comparison", False, "not_provided")
         return {}
-    raw_digest = comparison.get("design_digest") or get(comparison, "design_identity", "design_digest")
-    if raw_digest is not None and digest(raw_digest) != identity["design_digest"]:
+    raw_digest = _comparison_digest(comparison)
+    if raw_digest is not None and raw_digest != digest(identity.get("design_digest")):
         raise ValueError("Comparison design digest does not match the delivery design")
     scenarios = comparison.get("scenarios")
     is_native = comparison.get("operation") == "engineering_scenario_comparison"
@@ -369,9 +503,15 @@ def comparison_documents(inventory, identity, comparison):
         available = {item.get("project", identity["project"]): Path(item["relative"]).name for item in inventory.coverage
                      if item["role"] == "csv" and item["state"] == "included"}
         candidates = identity.get("shards", [identity])
-        if not isinstance(scenarios, list) or not any(
-            _scenario_matches(row, child, available.get(child["project"])) for row in scenarios for child in candidates
-        ):
+        matched = False
+        for row in scenarios if isinstance(scenarios, list) else ():
+            for child in candidates:
+                if not _same_run(row, child):
+                    continue
+                if not _scenario_matches(row, child, available.get(child["project"])):
+                    raise ValueError("Comparison scenario CSV or design digest does not match the delivered native run")
+                matched = True
+        if not matched:
             raise ValueError("Comparison does not reference the delivered native run")
         binding = "scenario_project_variant_csv"
         if comparison.get("historical_input_binding_verified") is True:
