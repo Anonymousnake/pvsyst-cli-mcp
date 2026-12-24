@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Iterator
 
 from pvsyst_auto.native import _winlaunch
+from pvsyst_auto.project._workspace_layout import validate_root
 from pvsyst_auto.project.paths import (
     VARIANT_ID_RE, assert_no_pending_synthetic_bootstrap, project_name, project_root,
     native_path_for_io, native_workspace_layout, safe_filename, variant_id, workspace_file, workspace_folder,
@@ -200,8 +201,7 @@ class PVsystCLI:
         cli_path, workspace = cli_path or os.environ.get("PVSYST_CLI"), workspace or os.environ.get("PVSYST_WORKSPACE")
         if not cli_path or not workspace:
             raise ValueError("Set PVSYST_CLI and PVSYST_WORKSPACE or pass both paths")
-        if Path(workspace).absolute() != Path(workspace).resolve(strict=True):
-            raise ValueError("Workspace root must not be redirected through a link or junction")
+        validate_root(Path(workspace))
         self.cli, self.workspace = Path(cli_path).resolve(strict=True), Path(workspace).resolve(strict=True)
         if not self.cli.is_file() or not self.workspace.is_dir():
             raise ValueError("CLI must be a file and workspace must be a directory")

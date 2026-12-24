@@ -45,6 +45,7 @@ def inspect_layout(workspace: Path) -> dict:
     path = root
     try:
         validate_root(root)
+        root = root.resolve(strict=True)
         for label in ("ComposPV", *NATIVE_FOLDERS):
             path = root / label
             if not _directory(path):
@@ -61,6 +62,7 @@ def inspect_layout(workspace: Path) -> dict:
 def provision_services(workspace: Path) -> list[str]:
     """Only for confirmed new-project execution, never a general library repair."""
     missing = inspect_layout(workspace)["missing_markers"]
+    workspace = workspace.resolve(strict=True)
     if "Projects" in missing or any(path.suffix.casefold() == ".prj" for path in (workspace / "Projects").iterdir()):
         return []
     created = []

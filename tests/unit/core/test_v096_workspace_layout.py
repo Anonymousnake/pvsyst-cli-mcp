@@ -46,6 +46,22 @@ class NativeLayoutTests(unittest.TestCase):
         self.assertEqual(native_workspace_layout(self.ws)["missing_markers"], ["Sites", "ComposPV/PVmodules"])
         self.assertFalse(any(path.is_file() for path in self.ws.rglob("*")))
 
+    def test_workspace_alias_is_canonicalized_after_parent_checks(self):
+        with TemporaryDirectory(prefix="Native workspace alias ") as parent:
+            workspace = create_isolated_workspace(Path(parent))
+            alias = workspace / "Projects" / ".."
+            if os.name == "nt":
+                import ctypes
+                buffer = ctypes.create_unicode_buffer(32768)
+                length = ctypes.windll.kernel32.GetShortPathNameW(parent, buffer, len(buffer))
+                self.assertTrue(0 < length < len(buffer))
+                alias = Path(buffer.value) / workspace.name
+            self.assertTrue(alias.samefile(workspace))
+            self.assertEqual(PVsystCLI(sys.executable, alias).workspace, workspace.resolve())
+            (workspace / "DataMeas").rmdir()
+            self.assertEqual(provision_services(alias), ["DataMeas"])
+            self.assertEqual(native_workspace_layout(alias)["missing_markers"], [])
+
     def test_conflict_checked_before_any_provision(self):
         (self.ws / "DataMeas").rmdir()
         bad = self.ws / "ComposPV/RegulPmp"
@@ -77,6 +93,8 @@ class NativeLayoutTests(unittest.TestCase):
                 provision_services(self.ws)
             with self.assertRaisesRegex(ValueError, "junction"):
                 create_isolated_workspace(path)
+            with self.assertRaisesRegex(ValueError, "junction"):
+                PVsystCLI(sys.executable, path)
             self.assertEqual(list(target.iterdir()), [])
 
     def test_exit_zero_workspace_failure_keeps_inventory_even_with_output(self):
