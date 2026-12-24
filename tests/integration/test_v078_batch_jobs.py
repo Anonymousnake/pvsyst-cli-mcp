@@ -175,9 +175,10 @@ class BatchJobTests(unittest.TestCase):
                     warning = f"Warning: current limited at {row['parameters']['plane_tilt']:g} degrees"
                     self.assertEqual(row["warning"], warning)
                     self.assertIn(f"{row['id']}: {warning}", result["warnings"])
-                written = set((self.workspace / "UserBatch").glob(f"{mode}_*"))
+                # Windows runners can expose the temp directory via its 8.3 alias.
+                written = {p.resolve(strict=True) for p in (self.workspace / "UserBatch").glob(f"{mode}_*")}
                 self.assertTrue(written)
-                self.assertEqual({Path(path) for path in result["artifacts"].values()}, written)
+                self.assertEqual({Path(path).resolve(strict=True) for path in result["artifacts"].values()}, written)
 
     def test_sweep_does_not_rank_cached_values_in_different_units(self):
         self.enable_sweep_cache()
