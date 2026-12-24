@@ -1,8 +1,10 @@
 """Canonical projection of paired physical measurements and billing-cycle evidence."""
 from __future__ import annotations
 
+from dataclasses import fields
 from html import escape
 from math import isfinite
+import re
 
 from pvsyst_auto.contracts.meter_report import MeterComparisonPanel, MeterReportBundle, MeterSettlementSummary
 
@@ -50,7 +52,15 @@ def _blocked(*nodes):
 
 
 def _boundary_problem(node, boundary):
-    scopes = [_scope(node.get(key)) for key in ("meter_scope", "simulation_scope", "scope", "physical_coverage")]
+    coverage = _map(node.get("physical_coverage"))
+    scopes = [_scope(node.get(key)) for key in ("meter_scope", "simulation_scope", "scope")]
+    if coverage.get("status") == "verified_export_coverage" and coverage.get("boundary"):
+        if _scope(coverage["boundary"]) != _scope(boundary):
+            return "Physical scope mismatch: the checked export has a different meter boundary"
+        if _scope(coverage) != "ac_meter":
+            scopes.append(_scope(coverage))
+    else:
+        scopes.append(_scope(node.get("physical_coverage")))
     grid = {"ac_meter", "grid_ac", "grid_meter", "e_grid"}
     branch = {"inverter", "inverter_ac", "inverter_output", "subarray", "array_dc", "earray", "eoutinv"}
     scopes += [_scope(node.get(k)) for k in ("boundary", "meter_boundary", "simulation_boundary")]
@@ -76,6 +86,58 @@ _SEASON = ("season", "month", "period", "matched_intervals", "expected_intervals
            "signed_bias_pct", "bias_pct", "nrmse_pct", "measured_kwh", "modeled_kwh")
 _MONTH = ("month", "period", "start", "end_exclusive", "baseline_bill", "solar_bill", "storage_bill",
           "total_savings", "peak_demand_before_kw", "peak_demand_after_kw")
+_UNVERIFIED_REASON = "Statistical comparison only: physical meter scope not declared; field accuracy not assessed"
+_DESCRIPTIVE_REASON = "Statistical comparison only: insufficient field evidence; field accuracy not assessed"
+
+
+def _field_validation(source):
+    """Keep the public assessment metrics, never the input declarations or source rows."""
+    if not isinstance(source, dict):
+        return None
+    reasons = []
+    if isinstance(source.get("reasons"), list):
+        reasons = [item for item in source["reasons"][:16] if isinstance(item, str) and 0 < len(item) <= 240
+                   and item.isprintable() and not re.search(r"[\\/]|certifi", item, re.I)]
+    monthly = []
+    rows = source.get("monthly")
+    for row in rows[:12] if isinstance(rows, list) else ():
+        month = _text(_map(row).get("month"))
+        if not month or not re.fullmatch(r"[0-9]{4}-(?:0[1-9]|1[0-2])", month):
+            continue
+        paired = _count(row.get("paired_intervals"))
+        monthly.append({"month": month, "paired_intervals": paired,
+                        "expected_intervals": _count(row.get("expected_intervals")),
+                        "signed_bias_pct": _num(row.get("signed_bias_pct")) if paired else None,
+                        "nrmse_pct": _num(row.get("nrmse_pct")) if paired else None})
+    valid = _num(source.get("valid_coverage_pct"))
+    return {"status": _text(source.get("status")), "reasons": reasons,
+            "valid_coverage_pct": valid if valid is not None and 0 <= valid <= 100 else None,
+            "annual_signed_bias_pct": _num(source.get("annual_signed_bias_pct")), "monthly": monthly}
+
+
+def _comparison_status(data, coverage, validation):
+    """Never promote a paired statistic or billing result over the field assessment."""
+    unverified = (coverage.get("status") == "unverified" or
+                  data.get("evidence_tier") == "statistical_only_unverified_scope" or
+                  data.get("reason") == _UNVERIFIED_REASON)
+    if unverified:
+        return "descriptive_only", _UNVERIFIED_REASON
+    if data.get("status") == "descriptive_only":
+        return "descriptive_only", _DESCRIPTIVE_REASON
+    projected = all(field.name in data for field in fields(MeterComparisonPanel)) and "paired_intervals" not in data
+    if ("field_validation_eligible" not in data and
+            ("field_validation" not in data or (projected and data["field_validation"] is None))):
+        return "assessed", None
+    projected = projected and data.get("status") == "assessed" and not coverage
+    declared = coverage.get("status") == "declared_match" and coverage.get("kind") == "project"
+    checked = coverage.get("status") == "verified_export_coverage"
+    scoped = (declared or checked) and data.get("boundary") in ("grid_ac", "inverter_ac", "array_dc")
+    if (validation and validation["status"] == "assessed" and validation["valid_coverage_pct"]
+            and data.get("field_validation_eligible", projected) is True
+            and (scoped or projected)
+            and _map(data.get("simulation")).get("annual_complete") is not False):
+        return "assessed", None
+    return "descriptive_only", _DESCRIPTIVE_REASON
 
 
 def _comparison(raw):
@@ -120,8 +182,13 @@ def _comparison(raw):
                                   if native and not meter_id else None))
     if reason:
         return MeterComparisonPanel(status="blocked", reason=reason, **base)
+    validation = _field_validation(d.get("field_validation"))
     if not matched or d.get("status") in {"not_assessed", "no_complete_pairs"}:
-        return MeterComparisonPanel(status="not_assessed", reason="No usable paired intervals; field accuracy not assessed", **base)
+        if validation is not None:
+            validation.update(status="not_assessed", valid_coverage_pct=0, annual_signed_bias_pct=None,
+                              monthly=[row for row in validation["monthly"] if not row["paired_intervals"]])
+        return MeterComparisonPanel(status="not_assessed", reason="No usable paired intervals; field accuracy not assessed",
+                                    field_validation=validation, **base)
     bias = _num(d.get("signed_bias_pct", metrics.get("signed_bias_pct", d.get("paired_relative_change_pct"))))
     rmse = _num(d.get("nrmse_pct", metrics.get("nrmse_pct")))
     reference = _num(metrics.get("meter_kwh"))
@@ -130,12 +197,10 @@ def _comparison(raw):
             bias = 100 * metrics["bias_kwh"] * matched / reference
         if rmse is None and _num(metrics.get("rmse_kwh")) is not None:
             rmse = 100 * metrics["rmse_kwh"] * matched / abs(reference)
-    descriptive = (coverage.get("status") == "unverified" or
-                   d.get("evidence_tier") == "statistical_only_unverified_scope" or
-                   d.get("status") == "descriptive_only")
-    reason = ("Statistical comparison only: physical meter scope not declared; field accuracy not assessed"
-              if descriptive else None)
-    return MeterComparisonPanel(status="descriptive_only" if descriptive else "assessed", reason=reason,
+    status, reason = _comparison_status(d, coverage, validation)
+    if validation is not None:
+        validation["status"] = status
+    return MeterComparisonPanel(status=status, reason=reason, field_validation=validation,
                                 signed_bias_pct=_num(bias), nrmse_pct=_num(rmse),
                                 seasonal_bias=_rows(d.get("seasonal_bias", d.get("monthly_bias")), _SEASON), **base)
 
@@ -198,7 +263,9 @@ def build_meter_report_bundle(*, meter_comparison: dict | None = None, meter_set
     comparison = _comparison(meter_comparison) if meter_comparison is not None else None
     settlement = _settlement(meter_settlement) if meter_settlement is not None else None
     states = [panel.status for panel in (comparison, settlement) if panel]
-    status = next((s for s in ("blocked", "assessed", "descriptive_only") if s in states), "not_assessed")
+    status = states[0] if states else "not_assessed"
+    if "blocked" in states:
+        status = "blocked"
     return MeterReportBundle(comparison, settlement, status,
                              _strings(*(panel.warnings for panel in (comparison, settlement) if panel)))
 
@@ -207,6 +274,9 @@ _LABELS = {
     "title": ("Meter validation", "电表验证"), "overall_status": ("Overall status", "总体状态"),
     "comparison": ("Measured vs modeled", "实测与模拟对比"), "settlement": ("Meter settlement", "电表结算"),
     "status": ("Status", "状态"), "reason": ("Reason", "原因"), "warnings": ("Warnings", "提示"),
+    "field_validation": ("Field assessment", "现场评估"), "monthly": ("Monthly field metrics", "逐月现场指标"),
+    "valid_coverage_pct": ("Valid coverage (%)", "有效覆盖率 (%)"), "paired_intervals": ("Paired intervals", "配对时段数"),
+    "annual_signed_bias_pct": ("Annual signed bias (%)", "年度有符号偏差 (%)"),
     "meter_boundary": ("Meter boundary", "计量边界"), "meter_id": ("Meter ID", "电表编号"),
     "matched_intervals": ("Matched intervals", "配对时段数"), "expected_intervals": ("Expected intervals", "预期时段数"),
     "coverage_pct": ("Coverage (%)", "覆盖率 (%)"), "signed_bias_pct": ("Signed bias (%)", "有符号偏差 (%)"),
@@ -235,15 +305,23 @@ def _report_rows(bundle, language):
             continue
         yield [label(panel_name)]
         for key, value in panel.to_dict().items():
-            if key in ("seasonal_bias", "monthly_rows"):
+            if key in ("seasonal_bias", "monthly_rows", "field_validation"):
                 continue
             if key == "warnings":
                 for warning in value:
                     yield [label(key), warning]
             elif value is not None:
                 yield [label(key), value]
-        for key in ("seasonal_bias", "monthly_rows"):
-            rows = getattr(panel, key, ())
+        validation = getattr(panel, "field_validation", None) or {}
+        if validation:
+            yield [label("field_validation"), validation["status"]]
+            for reason in validation["reasons"]:
+                yield [label("reason"), reason]
+            for key in ("valid_coverage_pct", "annual_signed_bias_pct"):
+                if validation[key] is not None:
+                    yield [label(key), validation[key]]
+        for key in ("seasonal_bias", "monthly_rows", "monthly"):
+            rows = validation.get("monthly") if key == "monthly" else getattr(panel, key, ())
             if not rows:
                 continue
             yield [label(key)]
