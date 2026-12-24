@@ -25,7 +25,11 @@ python scripts/run_tests.py --suite unit --exclude-ci-checks --workers auto
 python -u scripts/live_smoke.py --report smoke.json
 ```
 
-The smoke report includes the CLI SHA-256, matching runtime version, wheel mode, profile protection and queue policy. Check that workspace selections are unchanged, all smoke cases pass and no recovery record remains. For realistic replay compare only frozen prediction columns on identical weather, equipment and hours. This checks regression, not field accuracy.
+The smoke report includes the CLI SHA-256, matching runtime version, wheel mode, profile protection and queue policy. Check that workspace selections are unchanged, all smoke cases pass and no recovery record remains.
+
+Each live case records native execution (`native_verified`), file and energy checks (`artifact_checks`, `artifacts_valid`), engineering findings (`review_reasons`) and the applicable `handoff_status`. A null check is listed under `unchecked_artifacts`. Comparison candidates carry individual results even when another candidate fails. A dry run leaves native artifacts unchecked.
+
+`passed` means the fixture produced the expected outcome. For example, the tree-shaded roof must raise `ELECTRICAL_SHADING_HIGH` and the two-cycle storage fixture must withhold its recommendation. Inspect `review_required` before deciding whether to release. The suite leaves `release_decision` at `not_assessed`. For realistic replay compare only frozen prediction columns on identical weather, equipment and hours.
 
 
 ## Embedding separate servers

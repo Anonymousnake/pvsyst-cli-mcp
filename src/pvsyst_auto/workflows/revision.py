@@ -136,6 +136,7 @@ def _check_house_run(store, record, path, project, variant):
     selected = Path(project).stem + "." + variant
     handoff = record["input_handoff"]
     if (guards["native_variant"] != record["working_files"][selected]
+            or handoff.get("declarations", {}) != request.get("declarations", {})
             or guards["working_project"] != record["working_files"][project]
             or handoff["input_snapshot"].get("project_file") != project
             or handoff["input_snapshot"].get("variant_file") != selected

@@ -9,6 +9,7 @@ import subprocess
 
 from pvsyst_auto.native.cli import VAR_GROUPS, build_sfi, iter_result_csv, result_units
 from pvsyst_auto.engineering.diagnostics import compact_diagnostics_summary, diagnose_simulation_csv
+from pvsyst_auto.engineering.comparison import ROOF_DECLARATIONS, roof_declarations
 from pvsyst_auto.results import annual_summary, fingerprint, verify_native_csv_context, verify_pdf_header
 from pvsyst_auto.scene._surface_topology import SceneValidationError
 from pvsyst_auto.scene.author import create_house_pv_scene, house_profile, obstacle_profiles
@@ -59,6 +60,11 @@ def _normalize_house_request(req):
         out = {k: v for k, v in out.items() if k != "purpose"}  # Compatible with pre-v0.89 checkpoints.
     if "weather_manifest_name" in out and out["weather_manifest_name"] is None:
         out = {k: v for k, v in out.items() if k != "weather_manifest_name"}
+    if "declarations" in out:
+        declared = roof_declarations(out["declarations"])
+        out = {k: v for k, v in out.items() if k != "declarations"}
+        if declared:
+            out["declarations"] = declared
     return out
 
 
@@ -432,6 +438,7 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                             or record.get("working_project") != request["new_project"]
                             or record.get("working_variant") != record.get("variant")
                             or record.get("year") != request["year"]
+                            or handoff.get("declarations", {}) != request.get("declarations", {})
                             or handoff.get("input_snapshot", {}).get("variant_sha256") != record["guards"].get("native_variant")
                             or record.get("input_assets") != _engineering_assets(paths, plan, record["guards"])
                             or store.inspect_project(request["new_project"])["files"] != record.get("working_files")):
@@ -445,7 +452,10 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 if "input_handoff" in record or record.get("operation") is not None:
                     raise ValueError("Incomplete native-house binding cannot be replaced")
                 from pvsyst_auto.engineering.comparison import build_project_handoff
-                handoff = build_project_handoff(store, project=request["new_project"], variant=record["variant"])
+                handoff = build_project_handoff(
+                    store, project=request["new_project"], variant=record["variant"],
+                    declarations=request.get("declarations"), required_declarations=ROOF_DECLARATIONS,
+                )
                 if handoff["status"] == "blocked" or not handoff.get("saved"):
                     raise ValueError("Saved native-house engineering handoff is blocked: " + str(handoff["issues"]))
                 assets = _engineering_assets(paths, plan, record["guards"])

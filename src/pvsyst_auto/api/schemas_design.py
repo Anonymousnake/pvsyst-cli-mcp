@@ -19,7 +19,7 @@ from pvsyst_auto.api.schemas_economics import (
     EconomicsTariffConfig,
     FeasibilityReportConfig,
 )
-from pvsyst_auto.api.schemas_scene import BifacialUpdates, ObstacleSpec, RoofPlaneSpec
+from pvsyst_auto.api.schemas_scene import BifacialUpdates, ObstacleSpec, RoofDeclarations, RoofPlaneSpec
 
 ArchitectureType = Literal["ground_sheds", "ground_tracker", "ground_dome", "roof_flat_tilted", "roof_flat_dome", "roof_flush"]
 RankMetricType = Literal["npv", "irr", "lcoe", "annual_yield_kwh", "specific_yield", "simple_payback_years"]
@@ -152,6 +152,7 @@ class DesignOptionsRequest(_StrictModel):
     project_prefix: Annotated[StrictStr, Field(min_length=1, max_length=48)]
     year: Annotated[StrictInt, Field(ge=1969, le=2068)]
     site: DesignSelectorSiteSpec
+    declarations: RoofDeclarations | None = Field(default=None, description="Shared roof handoff inputs.")
     module: EquipmentRequest
     inverter: EquipmentRequest
     weather: WeatherRequest

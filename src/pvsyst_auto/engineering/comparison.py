@@ -23,6 +23,18 @@ def _declarations(value):
     return json.loads(encoded)
 
 
+ROOF_DECLARATIONS = ("equipment", "weather", "site")
+
+
+def roof_declarations(value):
+    """Validate the roof handoff before creating any project or weather files."""
+    declared = _declarations(value)
+    if any(key not in ROOF_DECLARATIONS or not isinstance(text, str) or not text.strip()
+           for key, text in declared.items()):
+        raise ValueError("Roof declarations must use nonblank text for equipment, weather and site")
+    return declared
+
+
 def _root_values(block, names):
     return {name: block.one(name)[1] for name in names if name in block.fields}
 
@@ -86,7 +98,7 @@ def _load_path_matches_workspace(saved_path, workspace_dir):
         actual in (long, short) for actual, long, short in zip(saved_parts, long_parts, short_parts))
 
 
-def build_project_handoff(store, *, project, variant, declarations=None):
+def build_project_handoff(store, *, project, variant, declarations=None, required_declarations=()):
     """Collect saved project/variant inputs and caller declarations."""
     result = {"status": "blocked", "readonly": True, "issues": [], "saved": {},
               "declarations": {}, "external_dependencies": [], "missing_items": [],
@@ -197,6 +209,11 @@ def build_project_handoff(store, *, project, variant, declarations=None):
             if not declared:
                 missing.append({"field": "declarations", "reason": "engineering_basis_not_supplied",
                                 "action": "补充本项目设备来源、天气来源及现场设计条件；保存值和软件默认值不自动成为工程依据。"})
+            else:
+                for key in required_declarations:
+                    if key not in declared:
+                        missing.append({"field": f"declarations.{key}", "reason": "engineering_basis_not_supplied",
+                                        "action": f"补充本项目的 declarations.{key} 工程依据。"})
             if store._read(project_path) != project_bytes or store._read(variant_path) != variant_bytes:
                 raise ValueError("Project or variant changed while building the engineering handoff")
             saved = {"project": {"name": root.one("Comment")[1] if "Comment" in root.fields else None, "variant_name": parameters.get("variant_name"),

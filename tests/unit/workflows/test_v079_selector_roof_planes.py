@@ -5,10 +5,12 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from pvsyst_auto.api.schemas_design import DesignOptionsRequest
 from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.project.variants import VariantStore
 from pvsyst_auto.workflows.design_selector import _normalize_site, compare_design_options
 from pvsyst_auto.workflows.house import run_house_task
+from pvsyst_auto.workflows.revision import load_engineering_run
 from tests._fixtures import init_workspace
 from tests.unit.workflows.test_design_selector import (
     _base_spec, _DesignSelectorCli, _write_pan_and_ond, _write_site_and_met,
@@ -104,6 +106,32 @@ class MultiPlaneSelectorTests(unittest.TestCase):
         simulated_dc = {project: float(dc) for project, _, dc in self.cli.simulated}
         for c in result["candidates"]:
             self.assertAlmostEqual(simulated_dc[c["project"]], c["installed_dc_kw"], delta=0.051)
+
+    def test_roof_handoff_keeps_only_declared_sources(self):
+        sources = {"equipment": "Lab datasheets", "weather": "Synthetic reference year", "site": "Roof survey"}
+        for prefix, declarations, missing in (
+            ("Absent", {}, {"declarations"}),
+            ("Partial", {"weather": sources["weather"]}, {"declarations.equipment", "declarations.site"}),
+            ("Complete", sources, set()),
+        ):
+            with self.subTest(prefix=prefix):
+                spec = DesignOptionsRequest(**_base_spec(
+                    project_prefix=prefix, site={"site_dimensions_m": {"length_m": 45, "width_m": 30}},
+                    architectures=["roof_flat_tilted"], include_density_variants=False,
+                    financial={"discount_rate_pct": 6.0, "project_life_years": 25},
+                    declarations=declarations or None,
+                ))
+                result = compare_design_options(self.cli, self.store, spec=spec.model_dump(exclude_none=True),
+                                                dry_run=False, confirm=True)
+                self.assertEqual(len(result["comparison_table"]), 1, result["rejected_candidates"])
+                row = result["comparison_table"][0]
+                name = Path(row["project"]).stem + "_house_task.json"
+                handoff = load_engineering_run(self.store, name)["input_handoff"]
+                self.assertEqual(handoff["declarations"], declarations)
+                self.assertEqual({item["field"] for item in handoff["missing_items"]
+                                  if item["reason"] == "engineering_basis_not_supplied"}, missing)
+                if missing:
+                    self.assertEqual((row["sim_status"], handoff["status"]), ("needs_review", "needs_review"))
 
     def test_single_roof_regression(self):
         result = self.compare({"site_dimensions_m": {"length_m": 64, "width_m": 72}}, ["roof_flat_tilted"])
