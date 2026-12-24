@@ -7,7 +7,7 @@ import json
 import math
 from typing import Any
 
-from pvsyst_auto.modeling._ground_geometry import resolved_geometry, tracker_geometry
+from pvsyst_auto.modeling._ground_geometry import flat_layout, resolved_geometry, tracker_geometry
 from pvsyst_auto.scene.author import _rotate_z
 
 _MIN_AREA = 1e-8
@@ -426,6 +426,7 @@ def build_scene_from_ground(
     is_dome = False
     if multi_layout and multi_layout.get("sub_orientations"):
         from pvsyst_auto.scene.orientations import build_multi_orient_3d_tables
+        multi_layout = flat_layout(multi_layout)
         dx, dy = (float(multi_layout.get(key, 0.02)) for key in ('spacing_x_m', 'spacing_y_m'))
         panel_orientation = multi_layout.get('module_orientation', 'portrait')
         entries = []
@@ -441,7 +442,7 @@ def build_scene_from_ground(
     elif multi_layout is not None or tracker_spec:
         # Regular ground layouts share the module dimensions supplied by the resolved design.
         # A tracker also carries the canonical resolved layout in tracker_spec.
-        layout = tracker_spec if is_tracker else (multi_layout or {})
+        layout = flat_layout(tracker_spec if is_tracker else multi_layout)
         is_dome = (not is_tracker) and (
             any(k in layout for k in ("dome_wiring", "top_spacing_m"))
             or _is_paired_dome_orientations(orientations)

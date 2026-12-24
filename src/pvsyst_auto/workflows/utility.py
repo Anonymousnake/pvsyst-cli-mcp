@@ -17,6 +17,8 @@ from pvsyst_auto.project.paths import project_entries, project_path, workspace_f
 from pvsyst_auto.project.temperatures import design_limits, read_project_limits, verify_limits
 from pvsyst_auto.project.template import synthesize_utility_project
 from pvsyst_auto.results import IRRAD_UNIT_KIND, POWER_UNIT_KIND, fingerprint
+from pvsyst_auto.scene.dome import DEFAULT_DOME_TILT_DEG
+from pvsyst_auto.validation import is_finite_number
 from pvsyst_auto.weather.preparation import inspect_met_calendar
 from pvsyst_auto.project.synthesize import rebind_synthetic_meteo
 from pvsyst_auto.workflows._design_evidence import bind_design_evidence
@@ -125,10 +127,12 @@ def _build_utility_kwargs(spec: dict, *, pan_name: str, ond_name: str, site_name
         ]
     else:
         resolved_sub_orients = _apportion_sub_orientations(raw_sub_orients, plan) if raw_sub_orients else None
-    default_tilt = (
-        float(spec["tilt"]) if spec.get("tilt") is not None
-        else (resolved_sub_orients[0]["tilt_deg"] if resolved_sub_orients else 20.0)
-    )
+    if spec.get("tilt") is not None:
+        default_tilt = float(spec["tilt"])
+    elif resolved_sub_orients:
+        default_tilt = resolved_sub_orients[0]["tilt_deg"]
+    else:
+        default_tilt = DEFAULT_DOME_TILT_DEG if scope == "ground_dome" else 20.0
     default_azim = (
         float(spec["azimuth"]) if spec.get("azimuth") is not None
         else (resolved_sub_orients[0]["azimuth_deg"] if resolved_sub_orients else 0.0)
@@ -222,9 +226,9 @@ def _extract_bifacial_metrics(csv_path: Path, units: dict) -> dict:
     """Compute annual bifacial irradiance and loss summaries from hourly or sub-hourly SFI CSV."""
     if not units.get("GlobBak"):
         raise ValueError("Bifacial simulation output lacks GlobBak column/unit")
-    bak_info = IRRAD_UNIT_KIND.get(units["GlobBak"])
-    if bak_info is None:
-        raise ValueError(f"Unsupported GlobBak unit: {units['GlobBak']!r}")
+    for name, kinds in (("GlobBak", IRRAD_UNIT_KIND), ("GlobGnd", IRRAD_UNIT_KIND), ("MismBak", POWER_UNIT_KIND)):
+        if name in units and units[name] not in kinds:
+            raise ValueError(f"Unsupported {name} unit: {units[name]!r}")
     present = tuple(c for c in ("GlobBak", "GlobGnd", "DiffGnd", "BeamBak", "DifSBak", "MismBak", "PRBifi")
                     if c in units)
     res = summarize_results(csv_path, present)
@@ -232,15 +236,15 @@ def _extract_bifacial_metrics(csv_path: Path, units: dict) -> dict:
         raise ValueError("Bifacial simulation output does not have a regular timestamp cadence")
     step_hours = (res["step_minutes"] or 60.0) / 60.0
     summ = res["summary"]
-    bak_scale, bak_is_power = bak_info
+    bak_scale, bak_is_power = IRRAD_UNIT_KIND[units["GlobBak"]]
     out = {
         "rear_irradiation_kwh_m2": summ["GlobBak"]["sum"] * bak_scale * (step_hours if bak_is_power else 1.0),
     }
     if "GlobGnd" in summ:
-        gnd_scale, gnd_is_power = IRRAD_UNIT_KIND.get(units["GlobGnd"], (0.001, True))
+        gnd_scale, gnd_is_power = IRRAD_UNIT_KIND[units["GlobGnd"]]
         out["ground_irradiation_kwh_m2"] = summ["GlobGnd"]["sum"] * gnd_scale * (step_hours if gnd_is_power else 1.0)
     if "MismBak" in summ:
-        p_scale, p_is_power = POWER_UNIT_KIND.get(units["MismBak"], (1.0, True))
+        p_scale, p_is_power = POWER_UNIT_KIND[units["MismBak"]]
         out["rear_mismatch_loss_kwh"] = summ["MismBak"]["sum"] * p_scale * (step_hours if p_is_power else 1.0)
     if "PRBifi" in summ and summ["PRBifi"]["mean"] is not None:
         out["mean_pr_bifi"] = summ["PRBifi"]["mean"]
@@ -707,10 +711,12 @@ def run_utility_design(
                         }
                         if "GlobInc" in headers:
                             globinc_idx = headers.index("GlobInc")
+                    globinc = row[globinc_idx] if globinc_idx is not None else 0.0
+                    if not is_finite_number(globinc):
+                        raise ValueError("Native utility output contains missing/nonfinite numeric data in GlobInc")
                     for idx, value in enumerate(row[1:], start=1):
                         if idx in ratio_indices:
-                            if (globinc_idx is not None and row[globinc_idx] > 0
-                                    and (not isinstance(value, (int, float)) or not math.isfinite(value))):
+                            if globinc > 0 and not is_finite_number(value):
                                 raise ValueError(f"Native utility output has missing/nonfinite ratio {headers[idx]} during irradiation")
                         elif not isinstance(value, (int, float)) or not math.isfinite(value):
                             raise ValueError("Native utility output contains missing/nonfinite numeric data")

@@ -423,16 +423,18 @@ def _collapse_rejected_template_warnings(warnings: list[str]) -> list[str]:
 
 
 def disclose_dome_faces(spec: dict, result: dict) -> None:
-    from pvsyst_auto.scene.dome import opposite_azimuth_deg
+    from pvsyst_auto.scene.dome import DEFAULT_DOME_TILT_DEG, opposite_azimuth_deg
 
-    azimuth = float(spec.get("azimuth", 0))
+    azimuth = float(spec["azimuth"]) if spec.get("azimuth") is not None else 0.0
+    tilt = float(spec["tilt"]) if spec.get("tilt") is not None else DEFAULT_DOME_TILT_DEG
     layout = spec.get("ground_layout") or {}
     result.setdefault("design_summary", {})["dome"] = {
         "front_azimuth_deg": azimuth, "back_azimuth_deg": opposite_azimuth_deg(azimuth),
-        "tilt_deg": float(spec.get("tilt", 20)), "dome_wiring": layout.get("dome_wiring", "auto")}
+        "tilt_deg": tilt, "dome_wiring": layout.get("dome_wiring") or "auto"}
     if abs(azimuth) < 1e-6:
-        result["warnings"].append("ground_dome with azimuth=0 deg creates a South/North (0°/180°) paired dome; "
-                                  "pass azimuth=-90 (or 90) for an East/West dome/canopy.")
+        result.setdefault("warnings", []).append(
+            "ground_dome with azimuth=0 deg creates a South/North (0°/180°) paired dome; "
+            "pass azimuth=-90 (or 90) for an East/West dome/canopy.")
 
 
 _EVIDENCE_DROP_KEYS = frozenset((
@@ -498,7 +500,8 @@ def compact_design_response(result: dict[str, Any], *, verbose: bool = False) ->
     if dome is not None:
         native = ((result.get("utility_summary") or (result.get("preview") or {}).get("utility_preflight") or {}).get("dome"))
         if native:
-            dome.update({k: native[k] for k in ("dome_wiring", "back_azimuth_deg")})
+            dome.update({k: native[k] for k in ("dome_wiring", "back_azimuth_deg", "tilt_deg")
+                         if native.get(k) is not None})
     if verbose:
         return order_response_keys(result)
     if isinstance(ds := result.get("design_summary"), dict) and isinstance(rl := ds.get("resolved_layout"), dict):
