@@ -262,9 +262,11 @@ def engineering_documents(inventory, identity, result, spec, blocks, sidecars, *
             bundle["overall_status"] = "blocked"
         if _headline_blocked(result) and isinstance(bundle.get("settlement"), dict):
             settlement = bundle["settlement"]
-            settlement.pop("annual_savings", None)
+            for key in ("annual_savings", "baseline_bill_total", "solar_bill_total", "storage_bill_total"):
+                settlement.pop(key, None)
             for row in settlement.get("monthly_rows") or ():
-                row.pop("total_savings", None)
+                for key in ("total_savings", "baseline_bill", "solar_bill", "storage_bill"):
+                    row.pop(key, None)
         summary["meter_validation"] = safe_evidence(bundle)
         write("meter_validation", "engineering/meter_validation.json", summary["meter_validation"])
     else:

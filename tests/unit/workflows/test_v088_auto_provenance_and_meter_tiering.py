@@ -10,12 +10,14 @@ from pvsyst_auto.engineering.meter_comparison import compare_meter
 from pvsyst_auto.results import fingerprint
 from pvsyst_auto.workflows._report_meter import build_meter_report_bundle
 from pvsyst_auto.workflows._run_evidence import evaluate_run_gate
+from pvsyst_auto.workflows.optimize import run_feasibility_study
+from tests.unit.core.test_verification_gate import _write_clean_csv
 from tests.unit.workflows.test_simulation import _setup_workspace
 
 
 class CompanionEvidenceTests(unittest.TestCase):
     def setUp(self):
-        self.ws, _, _, self.store = _setup_workspace(self)
+        self.ws, _, self.cli, self.store = _setup_workspace(self)
         self.folder = self.ws / "Results"
         self.csv = self.folder / "Output.csv"
         self.csv.write_text("Project;Plant.PRJ\nSimulation variant;Plant.VC1\nWeather data;weather.MET\n")
@@ -67,6 +69,14 @@ class CompanionEvidenceTests(unittest.TestCase):
         self.assertEqual(gate["bound_inputs"]["components"][1]["trust_tier"], "builtin_proxy")
         self.assertIn("needs_review", str(gate["assumptions_disclosure"]))
 
+    def test_datasheet_requires_both_citation_fields(self):
+        self.save()
+        ref = dict(reference_match=True, sourceID="data", locator="p2")
+        for invalid in ({"sourceID": "  "}, {"locator": 2}):
+            with self.subTest(invalid=invalid):
+                self.sidecar(self.ond, {"sha256": fingerprint(self.ond), "provenance": [ref, ref | invalid]})
+                self.assertEqual(self.gate()["bound_inputs"]["components"][1]["trust_tier"], "unverified")
+
     def test_actual_house_plan_component_refs_and_weather_mode(self):
         del self.rec["inputs"]
         self.rec["plan"] = {"met": self.met.name, "component_references":
@@ -97,6 +107,19 @@ class CompanionEvidenceTests(unittest.TestCase):
             self.assertNotEqual(gate["traffic_light"], "green")
             del self.rec[field]
 
+    def test_house_reuse_requires_both_hashes_for_verified_binding(self):
+        digest = fingerprint(_write_clean_csv(self.csv))
+        self.rec.update(native_consumption_verified=True, variant="VC1", artifacts={"csv": self.csv.name},
+                        request={"new_project": "Template.PRJ"}, output_guards={"csv": digest}, guards=123)
+        spec = dict(study_name="Reuse", installed_dc_kw=100, house_run_manifest=self.save().name)
+        partial = run_feasibility_study(self.cli, self.store, spec=spec)["house_run_binding"]
+        self.assertEqual(partial["historical_binding_status"], "historical_binding_unavailable")
+        self.assertEqual(partial["repricing_basis"]["verified_csv_sha256"], digest)
+        self.rec["guards"] = {"native_variant": fingerprint(self.ws / "Projects/Template.VC1")}
+        self.save()
+        complete = run_feasibility_study(self.cli, self.store, spec=spec)["house_run_binding"]
+        self.assertEqual(complete["historical_binding_status"], "verified_run_hashes")
+
     def test_ambiguous_wrong_identity_and_explicit_bad_name(self):
         self.save()
         self.assertIsNone(self.gate(project="Elsewhere.PRJ")["bound_inputs"])
@@ -109,9 +132,10 @@ class CompanionEvidenceTests(unittest.TestCase):
         path = self.save()
         path.write_bytes(b" " * (5 * 1024 * 1024) + b"{}")
         self.assertIsNone(self.gate()["bound_inputs"])
-        self.rec["artifacts"]["csv"] = str(self.ws / self.csv.name)
-        self.save()
-        self.assertIsNone(self.gate()["bound_inputs"])
+        for saved in (str(self.ws / self.csv.name), "Results/../" + self.csv.name):
+            self.rec["artifacts"]["csv"] = saved
+            self.save()
+            self.assertIsNone(self.gate()["bound_inputs"])
 
     def test_native_csv_identity_cannot_be_overridden_by_matching_hash(self):
         self.csv.write_text("Project;Elsewhere.PRJ\n")
@@ -135,14 +159,31 @@ class CompanionEvidenceTests(unittest.TestCase):
         self.save()
         self.assertEqual(self.gate()["bound_inputs"]["weather_source"], "synthetic")
 
+    def test_relative_result_and_optional_guards_preserve_matching_evidence(self):
+        self.rec["artifacts"]["csv"] = "Results/" + self.csv.name
+        for asset in self.rec["inputs"].values():
+            asset["sha256"] = asset["sha256"].upper()
+        guards = {"bad\0key": "ignored", "csv": fingerprint(self.csv)}
+        for key, other in (("output_guards", "result_files"), ("result_files", "output_guards")):
+            self.rec[key], self.rec[other] = guards, None
+            self.save()
+            bound = self.gate()["bound_inputs"]
+            self.assertEqual(bound["csv_binding"], "verified_sha256")
+            self.assertEqual(bound["weather_source"], "reanalysis_era5")
+            self.assertEqual(bound["components"][1]["trust_tier"], "datasheet_verified")
+
     def test_unnormalized_or_short_path_alias_discovers_companion(self):
-        # Simulate Windows 8.3 short-path / drive-case alias where Path.absolute() != Path.resolve().
-        aliased_csv = Path(str(self.ws) + "/./Results/" + self.csv.name)
+        aliased_csv = self.ws / "Meteo" / ".." / "Results" / self.csv.name
+        self.assertNotEqual(aliased_csv.absolute().parent, aliased_csv.resolve().parent)
+        self.assertEqual(aliased_csv.resolve(), self.csv.resolve())
         self.rec["artifacts"]["csv"] = str(aliased_csv)
+        self.rec["output_guards"] = {str(aliased_csv): fingerprint(self.csv)}
         self.save("plant_house_task.json")
         diag = {"status": "ok", "findings": [], "evaluated_rule_count": 12, "rows": 8760, "step_minutes": 60}
         gate = evaluate_run_gate(diag, store=self.store, csv_path=aliased_csv, project="Plant.PRJ", variant="VC1")
         self.assertEqual((gate["manifest_name"], gate["auto_discovered_manifest"]), ("plant_house_task.json", True))
+        self.assertEqual(gate["bound_inputs"]["csv_binding"], "verified_sha256")
+        self.assertEqual(self.gate()["bound_inputs"]["csv_sha256"], fingerprint(self.csv))
 
 
 class MeterEvidenceTests(unittest.TestCase):
