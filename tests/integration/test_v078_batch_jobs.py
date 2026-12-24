@@ -31,6 +31,8 @@ class FakeCLI:
         self.resume = Event()
         self.resume.set()
         self.failure: Exception | None = None
+        self.warn = False
+        self.energy_unit = "kWh"
         self.runtime_slot: ContextVar | None = None
         self.worker_runtime = None
 
@@ -57,11 +59,13 @@ class FakeCLI:
         rows = [
             "PVsyst simulations Batch mode;;;;;",
             "Ident;Create hourly;Plane;Simul;Error;E_Grid",
-            ";file;tilt;Comment;;kWh",
+            f";file;tilt;Comment;;{self.energy_unit}",
         ]
         hourly = []
         for index, (ident, hourly_name, tilt, comment) in enumerate(submitted, 1):
-            rows.append(f"{ident};{hourly_name};{tilt};{comment};;{100 * index}")
+            warning = f"Warning: current limited at {tilt} degrees" if self.warn else ""
+            echo = hourly_name or "Demo_VC0_HourlyRes.CSV"
+            rows.append(f"{ident};{echo};{tilt};{comment};{warning};{100 * index}")
             if hourly_name:
                 path = self.workspace / "UserHourly" / hourly_name
                 path.parent.mkdir(exist_ok=True)
@@ -70,7 +74,8 @@ class FakeCLI:
         summary.write_bytes(("\r\n".join(rows) + "\r\n").encode("utf-8-sig"))
         if self.failure:
             raise self.failure
-        return {"batch_summary": str(summary), "batch_hourly": hourly, "batch_runs": len(submitted), "seconds": 1}
+        return {"batch_summary": str(summary), "batch_hourly": hourly, "batch_runs": len(submitted), "seconds": 1,
+                "warnings": ["Warning: low operating voltage"] if self.warn else []}
 
 
 class BatchJobTests(unittest.TestCase):
@@ -101,7 +106,11 @@ class BatchJobTests(unittest.TestCase):
         return self.workspace / "UserBatch" / f"{name}_job.json"
 
     def enable_sweep_cache(self):
-        self.cli.version = lambda: "PVsystCLI 8.1.7 (rev. 49382)"
+        def version():
+            with self.cli._lock:
+                return "PVsystCLI 8.1.7 (rev. 49382)"
+
+        self.cli.version = version
         for name, contents in {
             "Projects/Demo.PRJ": "SiteFile=Demo.SIT\nMeteoFileName=Demo.MET",
             "Projects/Demo.VC0": "NomF=Demo.PAN\nGInverter=Demo.OND",
@@ -121,11 +130,23 @@ class BatchJobTests(unittest.TestCase):
         self.enable_sweep_cache()
         scenarios = [{"plane_tilt": tilt} for tilt in (10, 20, 30, 40)]
         options = dict(background=None, use_cache=True, grid=None, scenarios=scenarios)
-        first = self.wait_for_job(self.sweep("first", **options)["job_id"])
+        self.cli.resume.clear()
+        try:
+            job_id = self.sweep("first", **options)["job_id"]
+            self.assertTrue(self.cli.entered.wait(timeout=4))
+            self.assertEqual(self.sweep("first", **options)["job_id"], job_id)
+            queued = self.sweep("queued", **options)["job_id"]
+        finally:
+            self.cli.resume.set()
+        first = self.wait_for_job(job_id)
         self.assertEqual(first["status"], "completed")
+        self.assertEqual(first["units"], {"E_Grid": "kWh"})
+        self.assertFalse(any(row["hourly_file"] for row in first["ranked_scenarios"]))
+        self.assertEqual(self.wait_for_job(queued)["cache_hits"], 4)
         for name in ("first", "repeat"):
             cached = self.sweep(name, **options)
             self.assertEqual(cached["cache_hits"], 4)
+            self.assertEqual(cached["units"], first["units"])
             self.assertFalse(cached["cli_invoked"])
             self.assertEqual(cached["best_scenario"], first["best_scenario"])
             self.assertEqual(cached["artifacts"], {})
@@ -140,6 +161,34 @@ class BatchJobTests(unittest.TestCase):
         hourly = self.workspace / "UserHourly" / "requested.csv"
         self.assertEqual(exported["artifacts"]["batch_hourly"], [str(hourly)])
         self.assertTrue(hourly.is_file())
+
+    def test_screened_sweeps_preserve_native_warnings_and_only_report_written_files(self):
+        self.enable_sweep_cache()
+        self.cli.warn = True
+        for mode in ("rbf", "physics_bvh"):
+            with self.subTest(mode=mode):
+                result = self.sweep(mode, grid={"plane_tilt": [75, 40, 20, 30, 5, 10]}, background=None,
+                                    use_cache=True, surrogate_top_k=2, surrogate_mode=mode)
+                self.assertEqual(result["status"], "completed", result)
+                self.assertIn("Warning: low operating voltage", result["warnings"])
+                for row in result["ranked_scenarios"]:
+                    warning = f"Warning: current limited at {row['parameters']['plane_tilt']:g} degrees"
+                    self.assertEqual(row["warning"], warning)
+                    self.assertIn(f"{row['id']}: {warning}", result["warnings"])
+                written = set((self.workspace / "UserBatch").glob(f"{mode}_*"))
+                self.assertTrue(written)
+                self.assertEqual({Path(path) for path in result["artifacts"].values()}, written)
+
+    def test_sweep_does_not_rank_cached_values_in_different_units(self):
+        self.enable_sweep_cache()
+        options = dict(background=False, use_cache=True)
+        self.sweep("small", grid={"plane_tilt": [10, 20]}, **options)
+        self.cli.energy_unit = "MWh"
+        self.sweep("large", grid={"plane_tilt": [30, 40]}, **options)
+        result = self.sweep("joint", **options)
+        self.assertTrue(result["execution_succeeded"])
+        self.assertEqual(result["units"], {"E_Grid": "MWh"})
+        self.assertEqual(self.sweep("joint_again", **options)["ranked_scenarios"], result["ranked_scenarios"])
 
     def test_sweep_cache_respects_native_log_level(self):
         self.enable_sweep_cache()

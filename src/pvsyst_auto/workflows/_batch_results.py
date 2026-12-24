@@ -86,7 +86,8 @@ def rank_batch_scenarios(
             "id": sid,
             "parameters": dict(inp.get("parameters", {})),
             "comment": inp.get("comment", ""),
-            "hourly_file": row.get("hourly_file", ""),
+            # PVsyst may echo a default CSV name even when no export was requested.
+            "hourly_file": row.get("hourly_file", "") if inp.get("hourly_file") else "",
             "error": row.get("error", ""),
             **({"warning": row["warning"]} if row.get("warning") else {}),
             "values": dict(row.get("values", {})),
