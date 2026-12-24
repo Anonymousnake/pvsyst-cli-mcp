@@ -209,23 +209,27 @@ class EngineeringTests(unittest.TestCase):
                 if has_source: values.update(FileName=expected_name, PathName=expected_path)
                 self.assertEqual(load["values"], values)
                 self.assertEqual(load["omitted_cache_fields"], ["Day_0101"])
-    @unittest.skipUnless(os.name == "nt", "Windows path aliases require Windows")
-    def test_handoff_recognizes_workspace_path_with_short_name_components(self):
+    def test_handoff_resolves_only_verifiable_workspace_path_aliases(self):
         root = self.workspace()
         load_dir = root / "UserHourlyParams"
         other_dir = root / "Other"
         for folder in (load_dir, other_dir):
             folder.mkdir()
             (folder / "Load.csv").write_text("sample", encoding="utf-8")
-        buf = ctypes.create_unicode_buffer(1024)
-        size = ctypes.windll.kernel32.GetShortPathNameW(str(load_dir), buf, len(buf))
-        if not 0 < size < len(buf) or Path(buf.value) == load_dir: self.skipTest("The workspace directory has no NTFS short alias")
-        short = Path(buf.value)
-        mixed = short.parent / load_dir.name if short.parent != load_dir.parent else load_dir.parent / short.name
+        cases = [(load_dir, True), (other_dir, False), (other_dir / ".." / load_dir.name, True)]
+        if os.name == "nt":
+            buf = ctypes.create_unicode_buffer(1024)
+            size = ctypes.windll.kernel32.GetShortPathNameW(str(load_dir), buf, len(buf))
+            if not 0 < size < len(buf) or Path(buf.value) == load_dir: self.skipTest("The workspace directory has no NTFS short alias")
+            short = Path(buf.value)
+            mixed = short.parent / load_dir.name if short.parent != load_dir.parent else load_dir.parent / short.name
+            cases.extend([(short, True), (mixed, True)])
+        else:
+            cases.append((root / "USERHO~1", False))
         project = root / "Projects" / "Work.PRJ"
         project.write_text("PVObject_=pvProject\nEnd of PVObject pvProject\n", encoding="utf-8")
         store = VariantStore(root, ComponentStore(root))
-        for directory, matches in ((load_dir, True), (short, True), (mixed, True), (other_dir, False)):
+        for directory, matches in cases:
             with self.subTest(directory=directory):
                 text = grouped_variant().replace("End of PVObject pvVCalcul\n", ("  PVObject_UserNeeds=pvLoad\n    HourlyLoad=THourlyParams\n"
                     f"      FileName=Load.csv\n      PathName={directory}\n"

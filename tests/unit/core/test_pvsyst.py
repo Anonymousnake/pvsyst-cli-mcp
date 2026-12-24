@@ -917,14 +917,22 @@ class WorkspaceIniTests(unittest.TestCase):
             with self.assertRaises(ini.WorkspaceSettingsError):
                 with ini.preserve_workspace_settings(self.executable, restore=True): self.path.write_bytes(native)
         self.assertEqual(self.path.read_bytes(), external)
-@unittest.skipUnless(os.name == "nt", "Windows profile coordination")
-class WorkspaceIniWindowsTests(unittest.TestCase):
+class WorkspaceIniPlatformTests(unittest.TestCase):
     def test_native_version_gate_and_profile_lock(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             profile = root / "PVsystCLI.ini"
             fake = root / "PVsystCLI.exe"
             fake.write_bytes(b"not a PE resource")
+            if os.name != "nt":
+                with patch.object(ini, "_file_version", return_value=(8, 1, 7, 49382)) as version, \
+                     patch.object(ini, "_profile_lock", side_effect=AssertionError("unexpected Windows lock")), \
+                     patch.object(ini, "_profile_ini", side_effect=AssertionError("unexpected profile access")), \
+                     self.assertWarnsRegex(RuntimeWarning, "Unverified PVsystCLI build"):
+                    with ini.preserve_workspace_settings(fake, restore=True):
+                        self.assertFalse(profile.exists())
+                version.assert_not_called()
+                return
             with patch.object(ini, "_profile_ini", side_effect=AssertionError("unexpected profile access")):
                 with ini.preserve_workspace_settings(fake, restore=True): pass
                 with patch.object(ini, "_file_version", return_value=(8, 1, 7, 49383)):
