@@ -169,11 +169,8 @@ def pvsyst_read_results(
             if scope is None or scope != options.meter_scope or scope.kind == 'project':
                 raise ValueError('For a scope_manifest supply the same non-project meter and simulation scopes')
             checked = verify_meter_manifest(variant_store().workspace,target,options.scope_manifest,scope,options.boundary)
-            options = options.model_copy(update={'simulation_scope':None,'meter_scope':None})
-        comparison = compare_meter(target, meter, folder, options)
+        comparison = compare_meter(target, meter, folder, options, checked_coverage=checked)
         comparison["excluded_intervals"] = comparison["expected_intervals"] - comparison["paired_intervals"]
-        if checked:
-            comparison['physical_coverage'] = checked
         meter_metadata = meter_comparison.model_dump(
             exclude={"boundary", "meter_scope", "simulation_scope", "simulation_timezone", "simulation_step_minutes", "interval_minutes", "field_evidence"}
         )

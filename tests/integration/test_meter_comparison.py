@@ -111,7 +111,12 @@ class MeterComparisonContracts(unittest.IsolatedAsyncioTestCase):
             result = await self.compare(session, boundary="array_dc", value_column="array_meter",
                                         simulation_scope=array, meter_scope=array)
             self.assertEqual(result["physical_coverage"], {"status": "declared_match", **array})
-            for sim, meas in ((array, branch), (branch, branch), (None, branch), (array, {**array, "id": "F"})):
+            mismatch = await self.compare(session, boundary="array_dc", value_column="array_meter",
+                                          simulation_scope=array, meter_scope={**array, "id": "F"})
+            self.assertEqual(mismatch["physical_coverage"]["status"], "unverified")
+            self.assertEqual(mismatch["field_validation"]["status"], "descriptive_only")
+            self.assertFalse(mismatch["field_validation_eligible"])
+            for sim, meas in ((array, branch), (branch, branch), (None, branch)):
                 query = dict(self.options, boundary="array_dc", value_column="array_meter", simulation_scope=sim, meter_scope=meas)
                 error, payload = decode_reply(await session.call_tool(
                     "pvsyst_read_results", {"csv_name": "native.csv", "meter_comparison": query}))

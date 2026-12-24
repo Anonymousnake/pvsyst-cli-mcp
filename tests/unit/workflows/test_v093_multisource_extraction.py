@@ -274,39 +274,17 @@ class BilingualSldWiringTests(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertEqual(parse_sld_line(line), [("string_connection", expected)])
 
-    def test_compact_mppt_feeder_expansion_and_topology_derivation(self):
-        self.assertEqual(
-            parse_sld_line("INV1/MPPT1: 2 strings x 18 modules"),
-            [
-                ("string_connection", "String INV1_M1_S1 -> INV1/MPPT 1"),
-                ("string_connection", "String INV1_M1_S2 -> INV1/MPPT 1"),
-                ("modules_per_string", "18"),
-            ],
-        )
-        self.assertEqual(
-            parse_sld_line("INV1-MPPT1: 2x18"),
-            [
-                ("string_connection", "String INV1_M1_S1 -> INV1/MPPT 1"),
-                ("string_connection", "String INV1_M1_S2 -> INV1/MPPT 1"),
-                ("modules_per_string", "18"),
-            ],
-        )
-        self.assertEqual(
-            parse_sld_line("1#逆变器 MPPT2: 2串×18块"),
-            [
-                ("string_connection", "String INV1_M2_S1 -> INV1/MPPT 2"),
-                ("string_connection", "String INV1_M2_S2 -> INV1/MPPT 2"),
-                ("modules_per_string", "18"),
-            ],
-        )
-        self.assertEqual(
-            parse_sld_line("INV1 / MPPT 1: 2串 x 18块"),
-            [
-                ("string_connection", "String INV1_M1_S1 -> INV1/MPPT 1"),
-                ("string_connection", "String INV1_M1_S2 -> INV1/MPPT 1"),
-                ("modules_per_string", "18"),
-            ],
-        )
+    def test_compact_mppt_feeder_constraints_and_topology_derivation(self):
+        for line, port in (
+            ("INV1/MPPT1: 2 strings x 18 modules", 1),
+            ("INV1-MPPT1: 2x18", 1),
+            ("1#逆变器 MPPT2: 2串×18块", 2),
+            ("INV1 / MPPT 1: 2串 x 18块", 1),
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(parse_sld_line(line), [
+                    ("feeder_summary", f"INV1/MPPT {port}: 2"), ("modules_per_string", "18"),
+                ])
 
         sld_text = "\n".join([
             "INV1/MPPT1: 2 strings x 18 modules",
