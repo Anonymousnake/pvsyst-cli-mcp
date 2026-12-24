@@ -12,6 +12,7 @@ from ._handover_documents import comparison_documents, encode, engineering_docum
 from ._shard_delivery import build_shard_delivery_documents
 from ._handover_files import AssetChanged, Workspace, delivery_filename
 from ._handover_inputs import Inventory, collect_run, collect_shards
+from ._handover_scope import add_handover_scope, eligible_greenfield
 
 
 GREENFIELD_PACKAGE_FLAGS = {"package_kind": "greenfield_engineering_delivery", "replay_cli_supported": False}
@@ -130,6 +131,9 @@ def build_delivery(store, *, result: dict, spec: dict, filename: str, dry_run: b
             workspace.require_new(parent, directory, filename)
             identity, external, context, docs, shard_index = _collect(inventory, result, spec)
             docs.update(comparison_documents(inventory, identity, comparison))
+            handover_scope = None
+            if eligible_greenfield(identity, result, spec):
+                handover_scope = add_handover_scope(inventory, identity, result, spec, context, docs)
             members = [{"relative": snap.relative, "sha256": checksum, "bytes": size}
                        for snap, archived in inventory.snapshots.values() if archived
                        for checksum, size in (inventory.delivered[snap.relative],)]
@@ -142,6 +146,8 @@ def build_delivery(store, *, result: dict, spec: dict, filename: str, dry_run: b
             if len({entry["relative"].casefold() for entry in members}) != len(members):
                 raise ValueError("Case-insensitive archive member collision")
             manifest = _manifest(inventory, identity, external, context, result, members)
+            if handover_scope is not None:
+                manifest["handover_scope"] = handover_scope
             if shard_index is not None:
                 manifest["shard_index"] = shard_index.to_dict()
             if dry_run:

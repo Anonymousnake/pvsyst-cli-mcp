@@ -2,6 +2,12 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.98.0 — Project quantities, equipment ratings and native handover
+
+- **Design sources:** Keep individual row and equipment quantities separate from project totals. Ask for confirmed coverage or complete wiring instead of deriving capacity from a local count. Read explicitly labelled front-STC, inverter-duty and mixed equipment tables with model and cell provenance.
+- **Revision delivery:** Set `native_handover=true` to preview and export a single verified fixed-grid revision for PVsyst. Only the archived copies can shorten bound absolute weather source names. The default replay route still requires the original bytes.
+- **Handover evidence:** Single fixed-ground and conventional rooftop native packages and native revision packages distinguish file completeness from owner acceptance. Where the bound annual output supports both channels, the monthly sidecar reports inverter output and signed net injection separately.
+
 ## v0.97.0 — Station data, drawing coverage and installed equipment
 
 - **Weather:** Map hourly station CSVs directly in design requests. Check fixed local interval starts, site coordinates, row widths and mapped observations. Disclose unused columns and measurements that PVsyst does not import.

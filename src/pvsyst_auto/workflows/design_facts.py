@@ -17,6 +17,9 @@ from pvsyst_auto.workflows._design_facts_extract import (
     _VALUE, _WIRE, _add_unit, _issue, _key, _native_block, _pdf_blocks, _question,
     _read_source, _records, _split_label, _table_records, _warn,
 )
+from pvsyst_auto.workflows._design_quantity_scope import (
+    COVERAGE_QUESTION, QUANTITY_FIELDS, check_quantity_coverage, quantity_identifiers, separate_quantities,
+)
 
 
 _AREA_M2_VALUE = re.compile(rf"(?P<number>{_NUMBER})\s*(?P<unit>m2)", re.I | re.ASCII)
@@ -114,6 +117,9 @@ def _collect(workspace, config, report):
             for block in blocks:
                 role = {"pan": "module", "ond": "inverter"}.get(source.format)
                 effective = {**entry, "equipment": role} if role else entry
+                effective = {**effective, "_model_selectors": {
+                    equipment: config.get(f"{equipment}_model") for equipment in _EQUIPMENT
+                }}
                 for record in _records(block, effective, source.format, report):
                     if len(entries) + len(rows) >= _MAX_RECORDS:
                         raise ValueError("Source set exceeds the 6,000-record limit")
@@ -179,8 +185,12 @@ def _selection(config, spec, report, rows):
 
 
 def _records_to_facts(report, selection, rows):
+    """Bind synthesized links to the same table row, never to a similarly numbered line in another block."""
     local_models = defaultdict(dict)
+    table_scopes = {}
     for source, row in rows:
+        if row.quantity_scope:
+            table_scopes[source.entry["id"], id(row.block), row.line] = row.quantity_scope
         field = _field(row)
         if field in ("module.model", "inverter.model"):
             role = field.split(".")[0]
@@ -212,6 +222,12 @@ def _records_to_facts(report, selection, rows):
         where["label"] = row.label[:160]
         scope = {key: val for key, val in (("equipment", role if role in _EQUIPMENT else None), ("group", row.group),
                                            ("model", model), ("feeder", row.feeder)) if val}
+        source_field = field
+        if field in _LINK_FIELDS and (identifiers := table_scopes.get((source.entry["id"], id(row.block), row.line))):
+            scope.update(identifiers)
+            field = f"local.{field}"
+        elif field in QUANTITY_FIELDS:
+            scope.update(row.quantity_scope)
         status = "transcribed" if row.block.page and row.block.region else source.entry.get("kind")
         if _key(row.value) in _MISSING:
             _question(report, field, f"Supply the missing value in {source.entry['id']}, line {row.line}.")
@@ -222,7 +238,7 @@ def _records_to_facts(report, selection, rows):
         if source.format in {"pan", "ond"}:
             status = "native_component"
         try:
-            value, raw, unit, canonical = _value(field, row.value)
+            value, raw, unit, canonical = _value(source_field, row.value)
         except ValueError as exc:
             fact = _add_fact(report, field, None, status="invalid", raw=row.value, source=where, scope=scope)
             facts[field].append(fact)
@@ -262,7 +278,13 @@ def _resolve_facts(report, facts, config):
     for field, choice in choices.items():
         if field in _LINK_FIELDS or not any(f['source']['source_id'] == choice and f['source']['kind'] != 'assumption'
                 and f['status'] not in {'invalid','unknown'} for f in facts.get(field, ())):
-            _issue(report, 'design_sources.select_sources', f'No eligible source {choice} for {field}')
+            if field == "module_count" and not facts.get(field) and any(
+                fact["field"] == field and fact["source"]["source_id"] == choice and quantity_identifiers(fact)
+                for fact in report["facts"]
+            ):
+                _issue(report, field, f"Selecting a local source cannot establish a project total. {COVERAGE_QUESTION}")
+            else:
+                _issue(report, 'design_sources.select_sources', f'No eligible source {choice} for {field}')
     for field, candidates in facts.items():
         if not candidates or field in _LINK_FIELDS or any(fact["status"] == "invalid" for fact in candidates):
             continue
@@ -429,7 +451,10 @@ def _check_ratings(spec, report, values, facts):
         dc, ac = (values[key] for key in ("target_dc_kw", "inverter.total_nominal_ac_kw"))
         _derive(report, values, facts, "dc_ac_ratio", round(dc["value"] / ac["value"], 9), (dc, ac))
     _physical_checks(report, values)
-    analyze_conflict_impacts(spec, report, values)
+    project = {**report, "facts": [fact for fact in report["facts"] if not quantity_identifiers(fact)]}
+    analyze_conflict_impacts(spec, project, values)
+    for key in ("issues", "warnings", "conflicts", "conflict_impacts"):
+        report[key] = project[key]
     report["resolved"] = {field: fact["id"] for field, fact in values.items()}
 
 
@@ -565,7 +590,7 @@ def _apply_topology(spec, report, values):
         return
     if ports and inverters == 1 and allocation is None:
         return
-    if not ports and any(fact["scope"].get("feeder") for fact in report["facts"]):
+    if not ports and any((fact.get("source") or {}).get("feeder") for fact in report["facts"]):
         _question(report, "subarrays", "Confirm the complete, unique feeder register before applying physical wiring.")
         return
     if any(spec.get(key) is not None for key in ("capacity", "electrical_design", "template_project")) or spec.get("sizing_mode") == "auto_from_components":
@@ -645,6 +670,8 @@ def revalidate_equipment(spec, report):
     facts = defaultdict(list)
     values = {}
     for fact in report["facts"]:
+        if quantity_identifiers(fact):
+            continue
         field = fact["field"]
         facts[field].append(fact)
         if report["resolved"].get(field) == fact["id"]:
@@ -747,10 +774,12 @@ def resolve_design_facts(workspace: Path, spec: dict, *, collected=None) -> tupl
             selection, rows = _selection(raw, result, report, rows)
             report["selection"] = selection
             facts = _records_to_facts(report, selection, rows)
+            details = separate_quantities(facts)
             values = _resolve_facts(report, facts, raw)
             _convert_azimuth(result, report, values, facts)
             _topology(report, values, facts)
             _check_ratings(result, report, values, facts)
+            check_quantity_coverage(report, values, details)
             _apply_values(result, raw, report, values)
         except ValueError as exc:
             _issue(report, "design_sources", str(exc))

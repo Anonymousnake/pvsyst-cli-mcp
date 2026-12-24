@@ -70,6 +70,18 @@ This example shows a partial design with a known topology. It leaves the actual 
 
 Group labels and exact model selectors isolate individual schedules. A conflict with an explicit input stops execution. For conflicting nominal inverter ratings, `inverter_rating_source` selects an explicitly supplied source and retains the discrepancy for review. For a fixed array the design digest includes the document bindings. Changing a source after planning requires a new preview. The ground digest includes the source binding as well. Inspect grouped schedules together and use a selected group for a single-zone project.
 
+### Which quantities and ratings can be used?
+
+`row_id,module_count` describes individual rows, not the project. The detailed facts keep each row identifier and its source cell, even if all counts match. Neither selecting the file nor choosing a group turns those counts into a site total. Provide an independently confirmed total (for example `Total modules: 144`) or complete project wiring. Resolve duplicate or empty identifiers against the original schedule. Do not sum a partial survey to answer a project-level question.
+
+For structured equipment tables, use unambiguous headers, units and exact model selectors (`module_model` or `inverter_model`):
+
+- `Condition,Quantity,Unit,<model columns>`: use front-side STC quantities. Other test conditions and rear gain are not substitutes.
+- `Section,Duty,Unit,<model columns>,Basis`: distinguish per-input and per-MPPT current, absolute DC voltage, rated and maximum active power. Apparent power in kVA is not active power in kW.
+- `item,manufacturer,model,field,value,unit` with optional source columns: identify `module` and `inverter` rows separately. A rack option does not establish the installed tilt. Units in a field label must agree with the unit column.
+
+Review the bound model, line, column and original units before execution. Resubmit the sources in the execution request; a previous inspection is not an implicit input.
+
 ## Search for feasible wiring
 
 Record the module's STC rating in **Wp per module**, the inverter's nominal continuous AC rating (`PNomConv`, `inverter.nominal_ac_kw`) in **kW per inverter**, and maximum AC power (`inverter.max_ac_kw`) separately. Neither maximum power nor apparent power in kVA substitutes for the nominal kW rating. For example, two nominal 50 kW units with a 55 kW maximum each give 100 kW installed AC, not 110 kW. An 80 kW injection approval is a separate `grid_export_limit_kw`, not a third nameplate value. Use `inverter_rating_source` only to identify the evidence for a conflicting **nominal** value, not to change the OND or erase a discrepancy. Check the exact model, voltage and operating conditions before accepting a match.

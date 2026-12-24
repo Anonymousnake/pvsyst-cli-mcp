@@ -45,7 +45,9 @@
 
 `monthly_peaks[].demand_savings` 表示采用相应计费方式的节省，`potential_demand_savings` 是按需量的对照。容量不变且按容量计费时节省为零。`compare` 分别给基线与项目选择全年费用较低的计费方式。`meter_step_minutes` 是输入步长。需量窗口、计量点和电价版本须与实际合同逐项核对，逐时数据无法恢复小时内尖峰。
 
-工程交付 ZIP 中的 `replay.json` 记录工程、变体、CLI 版本、依赖摘要、请求与保存变更、已记录的经济假设和基线差值。`source_artifacts_sha256` 用于检查包内来源文件的字节一致性，外部模型、负荷和气象须按清单自行准备。历史任务未记录的信息保留为空。按同一构建逐项做 A/B 仿真，核对改动的物理影响。`profile_scope=version_family` 只描述配置系列，`tracking_build_verified` 只适用于跟踪路径的已验证构建。
+默认修订重播 ZIP 中的 `replay.json` 记录工程、变体、CLI 版本、依赖摘要、请求与保存变更、已记录的经济假设和基线差值。`source_artifacts_sha256` 用于检查包内来源文件的字节一致性，外部模型、负荷和气象须按清单自行准备。历史任务未记录的信息保留为空。按同一构建逐项做 A/B 仿真，核对改动的物理影响。`profile_scope=version_family` 只描述配置系列，`tracking_build_verified` 只适用于跟踪路径的已验证构建。
+
+新建项目的 `spec.delivery_zip` 和修订的 `native_handover=True` 均是给 PVsyst 打开的原生包，不提供 `replay.json`。这两种包请按 `manifest.json` 和 `SHA256SUMS` 核对，不使用下述重播命令。文件齐全不等于业主签收或工程批准。
 
 `calendar.load_profile_csv` 与原生逐时输出按实际时标对齐，投产月决定先结算哪个自然月。不要将全年自用收益按光伏月占比拆分，也不要把需量节省均摊到十二个月。核对 `bess_kwh=0` 的候选行而非 `best`，用 `verbose=true` 比较 `phase_breakdown`、`monthly_cashflow_schedule`、年度现金流和 NPV。例：上半年零价全额上网，下半年自用每度 1 元、余电零价，逐日正午发 10 kWh；若负荷只在上半年同刻出现，首年收益为 0，若只在非闰年下半年同刻出现，则为 1,840 元。
 

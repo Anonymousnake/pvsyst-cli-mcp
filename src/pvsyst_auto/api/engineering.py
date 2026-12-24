@@ -393,9 +393,9 @@ def pvsyst_export_engineering_delivery(
     dxf_name: StrictStr = "",
     sld_name: StrictStr = "",
     engineering_audits: dict[StrictStr, Any] | None = None,
+    native_handover: Annotated[StrictBool, Field(description="Open in PVsyst instead of Python replay.")] = False,
 ) -> dict:
-    """Bundle a completed engineering run (and optional comparison/Excel/3D HTML preview/DXF layout/SLD schematic/pre-construction audits) with its PRJ/VC,
-    result CSV/PDF, and Markdown handoff summary into a ZIP archive under workspace/Results."""
+    """ZIP a completed revision in Results. Default: exact replay with optional attachments. native_handover=True: one bound grid revision for PVsyst, no attachments or replay.json. Preview with dry_run."""
     from pvsyst_auto.workflows.revision import export_engineering_delivery
 
     return export_engineering_delivery(
@@ -409,6 +409,7 @@ def pvsyst_export_engineering_delivery(
         dxf_name=dxf_name,
         sld_name=sld_name,
         engineering_audits=engineering_audits,
+        native_handover=native_handover,
     )
 
 

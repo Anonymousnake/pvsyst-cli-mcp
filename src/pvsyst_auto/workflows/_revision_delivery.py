@@ -195,7 +195,7 @@ def _comparison_report(store, comparison_name, load_run):
         bindings.append({"run_manifest_name": manifest, "project": project, "variant": variant,
                          "csv_name": csv_name, "label": scenario.get("label", project + "/" + variant), "task": task})
     return report, files, data, bindings
-def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=True, comparison_name="", excel_name="", preview_html_name="", dxf_name="", sld_name="", engineering_audits=None):
+def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=True, comparison_name="", excel_name="", preview_html_name="", dxf_name="", sld_name="", engineering_audits=None, native_handover=False):
     """Export a bound native run and an optional recorded comparison without changing their review states."""
     result = {"status": "blocked", "dry_run": dry_run, "issues": [], "included_files": [], "external_dependencies": [],
               "native_consumption_verified": False, "task_native_consumption_verified": False, "artifact": None}
@@ -203,11 +203,23 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
     with store.lock:
         try:
             if type(dry_run) is not bool: raise ValueError("Use a strict dry_run boolean")
+            if type(native_handover) is not bool:
+                raise ValueError("Use a strict native_handover boolean")
+            if native_handover:
+                result.update(package_kind="native_revision_handover", replay_cli_supported=False,
+                              package_complete=False, engineering_approval="not_assessed")
             if not isinstance(comparison_name, str): raise ValueError("comparison_name must be an optional Results JSON filename")
             if not isinstance(excel_name, str): raise ValueError("excel_name must be an optional Results XLSX filename")
             if not isinstance(preview_html_name, str): raise ValueError("preview_html_name must be an optional Results HTML filename")
             if not isinstance(dxf_name, str): raise ValueError("dxf_name must be an optional Results DXF filename")
             if not isinstance(sld_name, str): raise ValueError("sld_name must be an optional Results SLD (.svg/.dxf) filename")
+            if native_handover:
+                if any((comparison_name, excel_name, preview_html_name, dxf_name, sld_name)) or engineering_audits is not None:
+                    raise ValueError("Native handover accepts one revision without comparisons, attachments or audits")
+                from ._native_revision import export_native_revision
+
+                return export_native_revision(store, manifest_name=manifest_name, output_name=output_name,
+                                              dry_run=dry_run, load_run=_load_engineering_run)
             safe_filename(manifest_name, ".json")
             output = workspace_file(store.workspace, "Results", output_name, ".zip")
             if output.name.casefold() != output_name.casefold(): raise ValueError("Delivery filename resolves to a different file")
@@ -255,7 +267,7 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
                         from ._handover_native import normalize_weather
                         payloads[name] = store._read(path)
                         if path.suffix.lower() != ".prj" and normalize_weather(payloads[name], met=False) != payloads[name]:
-                            raise ValueError("Absolute weather NomFSource cannot be rewritten without invalidating revision replay; rerun with a portable source name")
+                            raise ValueError("Absolute weather NomFSource cannot be rewritten without invalidating revision replay; rerun with a portable source name or preview native_handover=True for PVsyst only")
                     elif run.get("operation") == "engineering_house" and name.casefold() == ("Results/" + binding["run_manifest_name"]).casefold():
                         raw_manifest = path.read_bytes()
                         original = json.loads(raw_manifest)
@@ -350,6 +362,7 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
             audit_files = list(audit_pack.get("planned_files", ())) if audit_pack else []
             result.update(
                 status="ready", task_status=task["status"], task_stage=task["stage"],
+                package_kind="revision_replay_delivery", replay_cli_supported=True,
                 task_native_consumption_verified=task.get("native_consumption_verified") is True,
                 included_files=["summary.md", "inputs.md", "differences.md", "replay.json", *sources, *audit_files], external_dependencies=external_dependencies,
                 **({"retrospective_evidence_incomplete": True} if incomplete_assets else {}),

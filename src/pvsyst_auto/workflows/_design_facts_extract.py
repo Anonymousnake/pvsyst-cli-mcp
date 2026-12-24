@@ -16,6 +16,8 @@ from pvsyst_auto.workflows._design_fact_lines import check_pdf_matrix, repeated_
 from pvsyst_auto.workflows._design_facts_geo import (
     dxf_source_blocks, extract_pdf_page_text, parse_scoped_sld,
 )
+from pvsyst_auto.workflows._equipment_ratings import front_stc
+from pvsyst_auto.workflows._equipment_tables import ModelColumnError, long_field, matrix_field, model_columns, table_style
 from pvsyst_auto.workflows.attachments import (
     SourceBlock as _Block, image_excerpts, project_blocks, read_attachment, spreadsheet,
 )
@@ -151,6 +153,8 @@ class _Record:
     column: str | None = None
     feeder: str | None = None
     original: str | None = None
+    quantity_scope: tuple[tuple[str, str], ...] = ()
+    rating_evidence: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -191,6 +195,7 @@ class _Source:
             where["text"] = record.original
         if record.feeder:
             where["feeder"] = record.feeder
+        where.update(record.rating_evidence)
         if record.block.region is not None and record.block.page is not None:
             where["transcription_sha256"] = hashlib.sha256(record.block.text.encode()).hexdigest()
         return where
@@ -438,23 +443,126 @@ def _add_unit(value, unit):
     return f"{value} {unit}" if re.fullmatch(_NUMBER, value.strip().translate(_DASHES)) else f"{value} [{unit}]"
 
 
+def _table_body(rows):
+    width = len(rows[0][1])
+    for line, cells in rows[1:]:
+        if len(cells) != width:
+            raise ValueError(f"Table row width differs from header at line {line}")
+        if not all(re.fullmatch(r":?-{2,}:?", cell) for cell in cells):
+            yield line, cells
+
+
+def _rating_record(field, value, unit, block, line, group, role, model, column, label, context):
+    evidence = (("original_label", label), ("unit", unit), *context)
+    if field.endswith("_ac_kw") and re.search(r"(?<![A-Za-z])mW(?:[Aa][Cc])?\b", f"{label} {unit} {value}"):
+        raise ValueError(f"Milliwatts cannot be interpreted as megawatts at line {line}")
+    if field == "inverter.max_dc_voltage_v" and _key(unit) == "v dc":
+        match = _VALUE.fullmatch(value.translate(_DASHES))
+        if match and _key(match["unit"]) == "v dc":
+            value = match["number"]
+        unit = "VDC"
+    return _Record(field, _add_unit(value, unit), block, line, group, role, model, column, rating_evidence=evidence)
+
+
+def _valid_model_label(text):
+    return len(text) <= 160 and not any(ord(char) < 32 for char in text) and _key(text) not in _MISSING
+
+
+def _equipment_matrix(rows, source, block, role, heads):
+    number, header = rows[0]
+    if source.get("equipment") and source["equipment"] != role:
+        raise ValueError(f"Table disagrees with the declared equipment role at line {number}")
+    selector = (source.get("_model_selectors") or {}).get(role) or ""
+    columns = model_columns(role, heads, _key(selector), number)
+    if isinstance(block, _PdfPage):
+        end = len(header) - int(role == "inverter")
+        check_pdf_matrix(header[2:end], [(line, cells[2:end]) for line, cells in rows])
+    group = source.get("group")
+    models = {}
+    for index, prefixed in columns:
+        column = header[index]
+        model = column.split(maxsplit=1)[1] if prefixed else column
+        if not _valid_model_label(column) or _key(_split_label(column)[0]) in _LABELS:
+            raise ModelColumnError(role, number)
+        models[index] = model
+        yield _Record("model", model, block, number, group, role, model, column,
+                      rating_evidence=(("original_label", column),))
+    for line, cells in _table_body(rows):
+        field = matrix_field(role, [_key(cell) for cell in cells], line)
+        if not field:
+            continue
+        context = (("condition", cells[0]),) if role == "module" else (("section", cells[0]), ("basis", cells[-1]))
+        for index, model in models.items():
+            yield _rating_record(field, cells[index], cells[2], block, line, group, role, model,
+                                 header[index], cells[1], context)
+
+
+def _equipment_long(rows, source, block, heads):
+    """Cite all identities, withholding ratings that would pool conflicting makers."""
+    columns = dict(zip(heads, rows[0][1]))
+    identities = set()
+    manufacturers = defaultdict(set)
+    ratings = []
+    for line, cells in _table_body(rows):
+        data = dict(zip(heads, cells))
+        role = _key(data["item"])
+        field = long_field({key: _key(value) for key, value in data.items()}, source.get("equipment"), line)
+        if not field:
+            continue
+        model = data["model"]
+        if not _valid_model_label(model):
+            raise ValueError(f"Supply the exact {role} model at line {line}")
+        group = data.get("group") or source.get("group")
+        maker = _key(data["manufacturer"])
+        identity_key = (_key(group or ""), role, _key(model))
+        if maker not in _MISSING:
+            manufacturers[identity_key].add(maker)
+        context = tuple((key, data[key]) for key in ("condition", "basis") if data.get(key))
+        notes = data.get("notes", "")
+        if not context and (front_stc(_key(notes)) if role == "module" else _key(notes) == "ac"):
+            context = (("condition" if role == "module" else "basis", notes),)
+        for key in ("model", "manufacturer"):
+            identity = (group, role, model, key, data[key])
+            if identity not in identities and _key(data[key]) not in _MISSING:
+                identities.add(identity)
+                yield _Record(key, data[key], block, line, group, role, model, columns[key],
+                              rating_evidence=(("original_label", columns[key]), *context))
+        rating = _rating_record(field, data["value"], data["unit"], block, line, group, role, model,
+                                columns["value"], data["field"], context)
+        ratings.append((identity_key, rating))
+        if len(identities) + len(ratings) > _MAX_RECORDS:
+            raise ValueError(f"Source set exceeds the {_MAX_RECORDS:,}-record limit")
+    for identity_key, rating in ratings:
+        if len(manufacturers[identity_key]) <= 1:
+            yield rating
+
+
 def _table_records(rows, source, block):
     line, header = rows[0]
     if not 2 <= len(header) <= 128:
         raise ValueError(f"Invalid table width at line {line}")
-    heads = [_key(_split_label(cell)[0]) for cell in header]
+    heads = [_key(cell) for cell in header]
+    style = table_style(heads)
+    if style not in _EQUIPMENT:
+        heads = [_key(_split_label(cell)[0]) for cell in header]
+        if table_style(heads) != style:
+            raise ValueError(f"Ambiguous equipment table headers at line {line}")
     if len(set(heads)) != len(heads) or not all(heads):
+        if style in _EQUIPMENT:
+            raise ModelColumnError(style, line)
         raise ValueError(f"Table has blank or duplicate headers at line {line}")
+    if style:
+        if style == "long":
+            yield from _equipment_long(rows, source, block, heads)
+        else:
+            yield from _equipment_matrix(rows, source, block, style, heads)
+        return
     matrix = heads[0] in {"model", "parameter", "field", "型号", "参数"} and "value" not in heads and not any(
         head in _LABELS or head in {"manufacturer", "equipment", "group", "model"} for head in heads[1:]
     )
     if matrix and isinstance(block, _PdfPage):
         check_pdf_matrix(header, rows)
-    for line, cells in rows[1:]:
-        if len(cells) != len(header):
-            raise ValueError(f"Table row width differs from header at line {line}")
-        if all(re.fullmatch(r":?-{2,}:?", cell) for cell in cells):
-            continue
+    for line, cells in _table_body(rows):
         if matrix:
             if not source.get("equipment"):
                 raise ValueError(f"Model-column table at line {line} needs a module or inverter equipment role")
@@ -473,17 +581,28 @@ def _table_records(rows, source, block):
             raise ValueError(f"Unknown equipment role in table at line {line}")
         group = data.get("group") or source.get("group")
         model = data.get("model") or data.get(f"{equipment}.model") or data.get(f"{equipment} model") or None
+        scope_keys = ("row_id", "zone_id", "area_id", "block_id", "array_id", "equipment_id", "device_id",
+                      "inverter_id", "feeder_id", "row", "zone", "area", "block", "array", "feeder")
+        quantity_scope = tuple((key, data[key]) for key in scope_keys if key in data)
         if {"field", "value"} <= data.keys():
-            yield _Record(data["field"], _add_unit(data["value"], data.get("unit", "")), block, line, group, equipment, model, "value")
+            yield _Record(data["field"], _add_unit(data["value"], data.get("unit", "")), block, line, group, equipment,
+                          model, "value", quantity_scope=quantity_scope)
         for column, label, value in zip(header, heads, cells):
             if label in {"group", "equipment", "field", "value", "unit"} or not value:
                 continue
             head, unit = _split_label(column)
-            yield _Record(head, _add_unit(value, unit), block, line, group, equipment, model, column)
+            yield _Record(head, _add_unit(value, unit), block, line, group, equipment, model, column,
+                          quantity_scope=quantity_scope)
 
 
 def _records(block, source, ext, report=None):
+    ratings = defaultdict(set)
+    selectors = source.get("_model_selectors") or {}
     for record in _source_records(block, source, ext, report):
+        if record.rating_evidence:
+            selected = selectors.get(record.equipment)
+            if not selected or _key(selected) == _key(record.model):
+                ratings[record.equipment].add(record.label)
         label_key = _key(record.label)
         if _LABELS.get(label_key) == "transformer_capacity_kw":
             match = _VALUE.fullmatch(record.value.strip().translate(_DASHES))
@@ -505,11 +624,21 @@ def _records(block, source, ext, report=None):
                     yield replace(record, label="ac_capacity_kw")
                     continue
         yield record
+    if report is not None:
+        for role, nameplate in (("module", "module.pnom_wp"), ("inverter", "inverter.nominal_ac_kw")):
+            if role in ratings and nameplate not in ratings[role]:
+                basis = "front STC power" if role == "module" else "nominal AC active power"
+                _question(report, nameplate, f"Supply the exact-model {basis} with units for {source['id']}.")
 
 
 def _text_table(rows, source, block, report):
     if not isinstance(block, _PdfPage) or report is None:
-        yield from _table_records(rows, source, block)
+        try:
+            yield from _table_records(rows, source, block)
+        except ModelColumnError as exc:
+            if report is not None:
+                _question(report, f"{exc.role}.model", str(exc))
+            raise
         return
     try:
         records = list(islice(_table_records(rows, source, block), _MAX_RECORDS + 1))
@@ -555,7 +684,7 @@ def _source_records(block, source, ext, report=None):
         rows = [(reader.line_num, [cell.strip() for cell in row]) for row in reader if any(cell.strip() for cell in row)]
         if not rows:
             raise ValueError("Design CSV is empty")
-        yield from _table_records(rows, source, block)
+        yield from _text_table(rows, source, block, report)
         return
     lines = block.text.splitlines()
     table = []

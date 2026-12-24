@@ -264,7 +264,7 @@ WORKFLOW_GUIDE_MD = """# PVsyst CLI MCP — Agent Workflow Playbook
 3. Optional location lookup: `pvsyst_resolve_location(query="<city>")` -> take `location_id`
 4. Optional sizing check: `pvsyst_suggest_sizing(pan_name=..., ond_name=..., target_dc_kw=...)`
 5. Preview the original request with `pvsyst_simulate_design(spec=..., dry_run=True)` (`scope`: `fixed_unshaded_grid`, `ground_sheds`, `ground_tracker`, `ground_dome`, or `stand_alone`). Use `purpose='as_built'` with installed `spec.subarrays`, or `purpose='new_design'` for a proposed system (default). After `pvsyst_acquire_weather(..., prepare=True, dry_run=False)`, use the prepared Results manifest in `spec.weather.weather_manifest_name`, not a provider file. For handover, set `spec.delivery_zip` to a fresh bare name such as `ground-01.zip` on this request.
-6. Copy the returned `design_digest` into `spec.expected_design_digest` and execute the approved spec with `pvsyst_simulate_design(spec=..., dry_run=False)`. Review `status`, `metrics`, `bifacial_metrics` and `diagnostics`. For the inline ZIP, inspect `delivery.status`, `delivery.package_complete` and `delivery.artifact` before claiming delivery.
+6. Copy the returned `design_digest` into `spec.expected_design_digest` and execute the approved spec with `pvsyst_simulate_design(spec=..., dry_run=False)`. Review `status`, `metrics`, `bifacial_metrics` and `diagnostics`. For the inline ZIP, inspect `delivery.status`, `delivery.package_complete` and `delivery.artifact`. Check `delivery.handover_scope` for missing evidence; native completeness is not owner acceptance.
 
 Fixed-plane 0° faces the equator (south in the Northern Hemisphere, north in the Southern Hemisphere), west positive. Inspect `stage`, `issues` and `error` even on successful MCP transport. Check `design_temperatures_c` against `project_temperatures_c` and review `design_evidence` and `weather_comparison` before interpreting production. The default `all_common` SFI includes grid AC (`E_Grid`), inverter AC (`EOutInv`) and array DC (`EArray`). Use `pvsyst_read_results(meter_comparison=...)` for a signed, complete-interval comparison with an explicit timestamp convention, step, units and source-specific quality rules. See `pvsyst://schemas/MeterComparisonRequest`.
 
@@ -272,7 +272,7 @@ Fixed-plane 0° faces the equator (south in the Northern Hemisphere, north in th
 1. Weather prep: `pvsyst_resolve_location` -> `pvsyst_acquire_weather(..., prepare=True, dry_run=False)` (or opt-in `expert` `pvsyst_prepare_weather` for local CSVs)
 2. Author `house` and `layout` or `auto_layout`, plus any obstacles and string layout. Record the source-backed survey of geometry and obstacles in `spec.roof_evidence`; native execution does not prove the survey. For handover, set `spec.delivery_zip` to a fresh bare name such as `roof-01.zip` on the original request.
 3. Preview: `pvsyst_run_house_task(spec=..., dry_run=True)`; review geometry, exclusions and evidence gaps.
-4. Execute the approved spec: `pvsyst_run_house_task(spec=..., dry_run=False, confirm=True)`. Inspect `delivery.status`, `delivery.package_complete` and `delivery.artifact` for the inline ZIP.
+4. Execute the approved spec: `pvsyst_run_house_task(spec=..., dry_run=False, confirm=True)`. Inspect `delivery.status`, `delivery.package_complete` and `delivery.artifact` for the inline ZIP. Check `delivery.handover_scope` separately for missing evidence; the ZIP is not a survey or engineering approval.
 
 ## 3. Existing Project + AC Storage / Load / Cabling / MV-HV Transformers
 1. `pvsyst_project_handoff(project=..., variant=...)` to inspect equipment, counts, weather, load, and storage
@@ -281,7 +281,7 @@ Fixed-plane 0° faces the equator (south in the Northern Hemisphere, north in th
 4. Revisions & Transformers: `pvsyst_run_engineering_task` applies isolated revisions (angles/losses, PAN/OND swaps, sizing, cabling, MV/HV transformers, AC storage)
 5. Simulate & read: `pvsyst_build_sfi(variables="grid_storage" | "transformers" | "stand_alone")` -> `pvsyst_run_simulation` -> `pvsyst_read_results`
 
-6. Only for a completed `pvsyst_run_engineering_task` revision: preview `pvsyst_export_engineering_delivery(manifest_name=..., output_name=..., dry_run=True)`, then export with `dry_run=False`. The revision ZIP includes `replay.json` for `python -m pvsyst_auto.replay`.
+6. For a completed `pvsyst_run_engineering_task` revision, preview `pvsyst_export_engineering_delivery(manifest_name=..., output_name=..., dry_run=True)`, then export with `dry_run=False`. Default ZIP: `replay.json` for `python -m pvsyst_auto.replay`. For a single bound grid revision without attachments, preview and export with `native_handover=True` to open in PVsyst instead (no `replay.json`). Use `spec.delivery_zip` for new designs.
 
 ## 4. Stand-Alone Off-Grid PV + BESS + Backup Genset (`pvsyst_simulate_design`)
 1. `pvsyst_simulate_design(spec={scope="stand_alone", new_project, tilt, azimuth, module, weather, standalone={battery_file, n_mod_serie, n_string_ch, n_batt_serie, n_batt_parall, controller_type="mppt"|"direct", genset_spec|genset_file, backup_operating_power_kw, load|daily_load_kwh, economics}}, dry_run=True)`

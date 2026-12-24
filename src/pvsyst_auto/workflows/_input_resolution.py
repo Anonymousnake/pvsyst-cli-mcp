@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from pvsyst_auto.engineering.wiring_search import solve_wiring
+from pvsyst_auto.workflows._design_quantity_scope import quantity_identifiers
 from pvsyst_auto.workflows._project_intake import bind_equipment, decision_brief, resolve_bundle
 from pvsyst_auto.workflows.design_facts import _get, _put, _same
 
@@ -283,6 +284,10 @@ def _redacted_sources(sources):
     ]
 
 
+def _local_quantity_count(report):
+    return sum(1 for fact in report.get('facts') or () if isinstance(fact, dict) and quantity_identifiers(fact))
+
+
 def summarize_sources(report):
     raw_sources = report.get('sources') or []
     raw_conflicts = report.get('conflicts') or []
@@ -300,6 +305,13 @@ def summarize_sources(report):
         'conflicts': raw_conflicts[:20] if isinstance(raw_conflicts, list) else [],
         'conflict_count': len(raw_conflicts) if isinstance(raw_conflicts, list) else int(report.get('conflict_count', 0)),
     }
+    if count := _local_quantity_count(report):
+        summary['local_quantity_count'] = count
+    local_groups = [{'group': brief.get('group'), 'local_quantity_count': count}
+                    for brief in report.get('group_briefs') or ()
+                    if isinstance(brief, dict) and (count := _local_quantity_count(brief))]
+    if local_groups:
+        summary['local_quantity_groups'] = local_groups[:16]
     if 'conflict_impacts' in report and isinstance(report['conflict_impacts'], list):
         summary['conflict_impacts'] = report['conflict_impacts'][:10]
     if 'decisions' in report:

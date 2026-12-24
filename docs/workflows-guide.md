@@ -314,7 +314,10 @@ async def check_design(session, spec):
 2. `pvsyst_run_engineering_task(..., dry_run=True/False)` 克隆并运行修订（支持既有电站的 `.PAN`/`.OND` 替换、重配组串/MPPT、DC/AC 线缆、MV/HV 变压器、双面/老化改型、`scene_conflict_policy` 及 `compare_with_baseline` 基线 A/B 对比；`nominal_dc_power_kw` 须显式声明；失败时现场保留在工作区，需换新 `new_project` 重试）。
 新建项目的 `spec.delivery_zip` 提供 `manifest.json` 和原生文件（PRJ/VCi、SIT/MET、CSV），不含 `replay.json`；按清单在 PVsyst 中打开工程。
 
-3. 仅对已完成的 `pvsyst_run_engineering_task` 修订，使用其清单调用 `pvsyst_export_engineering_delivery(manifest_name=..., output_name=..., dry_run=True)`，核对后再以 `dry_run=False` 打包。ZIP 中的 `replay.json` 供 `python -m pvsyst_auto.replay` 使用。此工具不用于补打新建地面或屋面项目的交付包。
+3. 仅对已完成的 `pvsyst_run_engineering_task` 修订，使用其清单调用 `pvsyst_export_engineering_delivery(manifest_name=..., output_name=..., dry_run=True)`，核对后再以 `dry_run=False` 打包。默认方式保留历史文件原字节和 `replay.json`，供 `python -m pvsyst_auto.replay` 使用。若气象来源是必须改写的绝对路径，默认方式会停止，不会自动换成交付副本。此工具不用于补打新建地面或屋面项目的交付包。
+4. 收件人只需在 PVsyst 打开工程时，预检和正式导出均指定 `native_handover=True`。仅适用于单个固定并网工程修订，要求已核实的本地设备、站点、气象、输出定义、全年逐时结果和原生报告。不能附带比较、审计或额外附件，也不适用于屋面任务修订。预检为 `ready` 后再导出，成功为 `created`；`blocked` 时按缺项补齐，不要手改原工程。只在包内副本中把核实过的气象绝对来源改成文件名。按 `SHA256SUMS` 校验文件，按 `manifest.json` 打开指定变体。此包没有 `replay.json`。
+
+单个固定地面、常规屋面新建包和上述原生修订包中，`package_complete` 只表示原生必需文件齐全。核对回执 `handover_scope` 和包内 `engineering/handover_scope.json`，按清单另交有授权的气象原件、端接图和未完成的校核。`owner_acceptance=not_assessed` 表示未判断业主是否验收；`needs_review` 仍须复核。全年逐时结果具备两个电量边界且绑定、单位、时标一致时，`engineering/monthly_ac.csv` 列出每月和全年的逆变器端电量、带符号净注入与差额（kWh）。保留夜间输入，差额不能直接认作线损。附表不是原生 PDF 的一部分。
 
 - **多方案对比 & Live Excel 财务底稿**：`pvsyst_compare_design_options` 同步支持地面与工商业屋面（`roof_flush`/`roof_flat_tilted`/`roof_flat_dome`）架构对比；`pvsyst_generate_report(..., excel_output_name=...)` 可额外生成兼容 Excel 2016+/WPS 的 5 工作表活公式 `.xlsx` 底稿（`Assumptions`/`Cashflow`/`Monthly_Energy`/`Scenario_Compare`/`Sensitivity`），单独生成的 HTML / Excel 是经济性报告，不是原生工程交付包；如另有已完成的工程修订，可通过导出器的 `excel_name` 校验并附带该底稿。
 - **阶段与打包细节**：`pvsyst_compare_design_options`（支持 `report.excel_output_name`）与 `pvsyst_optimize_bess_sizing`（`tou_peak_shaving` 两充两放+需量防倒升、8760 `hourly_csv` 负荷与 `pvsyst_native_pv_only` / `extended_grid_charge_delta` 双口径拆分）详见[工具参考](tool-reference.md)。
@@ -338,7 +341,7 @@ async def check_design(session, spec):
   ```sh
   python -m pip install build
   python -m build
-  python -m pip install dist/pvsyst_cli_mcp-0.97.0-cp310-abi3-*.whl
+  python -m pip install dist/pvsyst_cli_mcp-0.98.0-cp310-abi3-*.whl
   python scripts/ci_checks.py --workers auto --report dist/ci-report.json
   python scripts/run_tests.py --suite unit --exclude-ci-checks --workers auto --timings 10
   ```

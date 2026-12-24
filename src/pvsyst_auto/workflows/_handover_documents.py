@@ -9,6 +9,7 @@ import re
 
 from pvsyst_auto.pvobject import ObjectBlock
 
+from ._design_quantity_scope import quantity_identifiers
 from ._handover_files import digest
 from ._handover_inputs import get, mapping, recorded_hash
 
@@ -86,6 +87,13 @@ def _fact_entry(fact, dependencies):
     source_id = source.get("source_id")
     if isinstance(source_id, str) and _SOURCE_ID.fullmatch(source_id):
         entry["source_id"] = source_id
+    if identifiers := quantity_identifiers(fact):
+        if "group" in fact["scope"]:
+            identifiers["group"] = fact["scope"]["group"]
+        entry["scope"] = {key: _fact_label(label) for key, label in identifiers.items()}
+        checksum = source.get("sha256")
+        if isinstance(checksum, str) and re.fullmatch(r"[0-9a-f]{64}", checksum):
+            entry["sha256"] = checksum
     for key in ("page", "line", "column"):
         position = source.get(key)
         if (type(position) is int and position > 0) or (key == "column" and _fact_label(position)):
@@ -130,7 +138,7 @@ def _decision_references(report, ledger):
 
 
 def _index_design_facts(report, ledger):
-    """Follow only decision and conflict references, including transitive derivations."""
+    """Index decisions, conflicts, their dependencies and unapplied local quantities."""
     pending = _decision_references(report, ledger)
     records = report.get("facts")
     if not pending and not isinstance(records, list):
@@ -143,6 +151,8 @@ def _index_design_facts(report, ledger):
             if isinstance(fact, dict) and _fact_id(fact.get("id")):
                 ref = fact["id"]
                 by_id[ref] = fact if ref not in by_id else None
+                if _fact_id(fact.get("field")) and quantity_identifiers(fact):
+                    pending.append(ref)
     index = ledger["fact_index"] = {}
     seen = set()
     remaining_edges = 4 * _MAX_FACTS
@@ -164,7 +174,7 @@ def _index_design_facts(report, ledger):
         pending.extend(dependencies)
 
 
-def _project_design_facts(raw_facts):
+def _project_design_facts(raw_facts, *, include_groups=True):
     """Build redacted assumption ledger and compact summary for design_facts when present."""
     facts = mapping(raw_facts)
     if not facts:
@@ -191,6 +201,18 @@ def _project_design_facts(raw_facts):
         "review_required": bool(facts.get("review_required", False)),
         **selected(facts, ("decision_summary", "top_decision_question", "binding_sha256")),
     }
+    local_count = sum("scope" in entry for entry in assumptions_df.get("fact_index", {}).values())
+    if local_count:
+        summary_df["local_quantity_count"] = local_count
+    groups = facts.get("group_briefs")
+    if include_groups and isinstance(groups, list):
+        for brief in groups[:16]:
+            if not isinstance(brief, dict) or not brief:
+                continue
+            ledger, summary = _project_design_facts(brief, include_groups=False)
+            group = _fact_label(brief.get("group"))
+            assumptions_df.setdefault("group_briefs", []).append({"group": group, **ledger})
+            summary_df.setdefault("group_briefs", []).append({"group": group, **summary})
     return assumptions_df, safe_evidence(summary_df)
 
 
