@@ -70,6 +70,24 @@ class OndDatasheetTests(unittest.TestCase):
                 for field in expected:
                     self.assertEqual(evidence["field_status"][field], "cited_exact_model", field)
 
+    def test_semicolon_grid_frequency_keeps_literal_phase_and_voltage(self):
+        row = "Grid Voltage: 480 V 3-phase; 50/60 Hz"
+        parsed = draft(SATCON.replace("Grid Voltage: 480 V 3-phase", row))
+        self.assertEqual(parsed["status"], "ready", parsed)
+        phase = next(d for d in parsed["declarations"] if d["field"] == "phases")
+        self.assertEqual((phase["excerpt"], phase["source_value_text"], phase["source_unit_text"]),
+                         (row, "3", "phase"))
+
+    def test_device_current_requires_a_total_in_the_selected_column(self):
+        for note in ("per MPPT", "per input", "每路", "40 A per MPPT"):
+            text = SATCON.replace("270 A", f"33 A ({note})")
+            self.assertNotIn("IDCMax", draft(text)["extracted_fields"], note)
+        row = "Max DC Input Current | 33 A (per MPPT) | 66 A (33 A per MPPT)"
+        text = "Model | PVS-75 | PVS-100\nRated AC power | 75 kW | 100 kW\n" + row
+        self.assertNotIn("IDCMax", draft(text, "PVS-75")["extracted_fields"])
+        fields = {d["field"]: d for d in draft(text, "PVS-100")["declarations"]}
+        self.assertEqual((fields["IDCMax"]["source_value_text"], fields["IDCMax"]["excerpt"]), ("66", row))
+
     def test_only_recognized_trailing_grid_notation(self):
         for suffix in ("3-phase", "3 phase", "three-phase", "1-phase", "single-phase", "3P+N+PE",
                        "3/N/PE", "L1/L2/L3", "50/60 Hz", "3W + N + PE", "3 phase, 50/60 Hz"):

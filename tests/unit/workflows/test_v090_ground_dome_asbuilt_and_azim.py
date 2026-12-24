@@ -63,6 +63,10 @@ class DomeAsBuilt(unittest.TestCase):
         done = self.flow(False, expected_design_digest=plan["design_digest"])
         self.assertEqual(done["design_digest"], plan["design_digest"])
         self.assertEqual(done["status"], "needs_review", done["issues"])
+        for response in (plan, done):
+            summary = response["design_summary"]
+            self.assertEqual(summary["physical_inverter_count"], 1)
+            self.assertEqual([inv["orientations"] for inv in summary["physical_inverters"]], [[1, 2]])
         self.assertTrue(any("Confirm as-built loss assumptions" in s for s in done["warnings"]))
         text = (self.ws / "Projects/Canopy.VC0").read_text(encoding="utf-8-sig")
         for key, value in (("NoOrientation", 1), ("NoOrientation2", 2), ("NStrOrient1", 43), ("NStringCh", 86)):

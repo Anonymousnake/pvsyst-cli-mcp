@@ -109,16 +109,20 @@ def _details(text: str) -> tuple[dict[str, _FieldHit], dict[str, Any]]:
             fields.setdefault(key, hit)
         break
 
-    # Explicit cell series / parallel / bypass diode counts
-    m_ser = re.search(r"\b(\d{2,3})\s+in\s+series\b", text, re.I)
-    if m_ser:
-        val_s = int(m_ser.group(1))
-        if 18 <= val_s <= 300:
-            fields.setdefault("NCelS", (float(val_s), "count", m_ser.group(0), m_ser.group(1), ""))
-    m_par = re.search(r"\b([1-6])\s+in\s+parallel\b", text, re.I)
-    if m_par:
-        val_p = int(m_par.group(1))
-        fields.setdefault("NCelP", (float(val_p), "count", m_par.group(0), m_par.group(1), ""))
+    # String sizing uses the same wording. Require an unambiguous cell description.
+    cell_rows = [
+        row for row in re.split(r"[\r\n;；]+", text)
+        if re.search(r"\b(?:cells?|NCel[SP])\b", row, re.I)
+        and not re.search(r"\b(?:modules?|strings?|system\s+voltage)\b", row, re.I)
+        and row.strip(" \t|").count("|") <= 1
+    ]
+    for key, pattern in (("NCelS", r"\b(\d{2,3})\s+in\s+series\b"),
+                         ("NCelP", r"\b([1-6])\s+in\s+parallel\b")):
+        hits = [m for row in cell_rows for m in re.finditer(pattern, row, re.I)]
+        if hits and len({m[1] for m in hits}) == 1:
+            hit = hits[0]
+            if key == "NCelP" or 18 <= int(hit[1]) <= 300:
+                fields[key] = (float(hit[1]), "count", hit[0], hit[1], "")
     m_diode = re.search(r"\b([1-9])\s+(bypass\s+diodes?)\b", text, re.I)
     if m_diode:
         fields.setdefault("NDiode", (float(int(m_diode.group(1))), "count", m_diode.group(0), m_diode.group(1), m_diode.group(2)))

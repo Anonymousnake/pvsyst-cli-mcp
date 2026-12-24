@@ -1,4 +1,4 @@
-"""Regression tests for BLIND-025 (bare OND count binding & Max DC Current) and mixed dome orientations."""
+"""Regression tests for BLIND-025 (bare OND count binding & Max DC Current)."""
 from __future__ import annotations
 
 import tempfile
@@ -10,7 +10,6 @@ from pvsyst_auto.components.builder import build_sourced_component
 from pvsyst_auto.components.datasheet_extract import extract_datasheet_draft
 from pvsyst_auto.components.source_binding import _bare_count_end
 from pvsyst_auto.components.store import ComponentStore
-from pvsyst_auto.modeling.electrical import build_physical_inverters
 
 BARE_PVP260 = """PV Powered PVP260kW Central Inverter
 Nominal AC Power (Pnom AC): 260 kW
@@ -123,17 +122,6 @@ class Blind025BareCountAndDomeTests(unittest.TestCase):
         self.assertFalse(_bare_count_end(" kW | 5 kW"))
         self.assertFalse(_bare_count_end(" Vdc: 1000"))
         self.assertTrue(_bare_count_end(" Max. Input Current per MPPT | 26 A"))
-
-    def test_mixed_dome_physical_inverter_lists_both_orientations(self):
-        invs = build_physical_inverters(
-            [{"n_mod_serie": 12, "n_string_ch": 86, "n_inverter": 1, "n_inv_mppt": 1, "orientation_id": 1, "orientation_ids": (1, 2)}],
-            ond_name="PVP260.OND",
-            pnom_ac_kw=260.0,
-            mppt_per_inv=1,
-            pnom_w=235.0,
-        )
-        self.assertEqual(invs[0].orientations, (1, 2))
-        self.assertEqual(invs[0].to_dict()["orientations"], [1, 2])
 
 
 if __name__ == "__main__":

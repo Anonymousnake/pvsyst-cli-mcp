@@ -160,7 +160,8 @@ _COUNT_PHRASE = re.compile(r"(?P<prefix>(?:[a-z]+(?:-[a-z]+)* ){1,2})" + _COUNT_
 _DIMENSION_WORDS = ((set(UNIT_FORMS) - {"count", "cells", "strings"}) | {u.casefold() for u in CASE_SENSITIVE_UNIT_FORMS}
                     | set("kv mv ma ka kva va cm km nm g mg c f k hz khz mhz ghz s ms h bar pa kpa "
                           "vdc vac amp amps ampere amperes volt volts watt watts kilowatt kilowatts megawatt "
-                          "megawatts meter meters metre metres millimeters millimetres kilograms degrees celsius fahrenheit hertz".split()))
+                          "megawatts meter meters metre metres millimeters millimetres kilograms degrees celsius fahrenheit hertz "
+                          "ohms inch inches in ft foot feet lb lbs pound pounds oz ounce ounces".split()))
 
 
 def _count_token(token):
@@ -271,6 +272,8 @@ def _bare_count_end(suffix):
     noun = re.match(r"(?:\s+|[\s]*[-\u2010\u2011\u2013][\s]*)(mppt trackers?|dc inputs?|\w+)\b", suffix, re.I)
     if noun and _COUNT_WORD.fullmatch(noun[1]):
         return True
+    if re.match(r"\s+per\b", suffix, re.I):
+        return False
     # A new, explicitly labeled field in a whitespace-normalized source.
     label = re.match(r"\s+([A-Za-z_]\w*)\s*[:=：|]", suffix)
     if (label and _normalize_unit(label[1]) == label[1]

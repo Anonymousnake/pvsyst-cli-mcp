@@ -62,6 +62,31 @@ def bind(excerpt, raw, token, unit="count", kind="manufacturer", model="PVP260kW
 
 
 class SourcedErgonomics(unittest.TestCase):
+    def test_battery_template_creates_a_separate_cited_capacity(self):
+        with TemporaryDirectory() as tmp:
+            store = ComponentStore(Path(tmp))
+            store.create("BTR", "base.BTR", (
+                "PVObject_=pvBattery\n  Version=8.1.7\n  Flags=$00\n  BattTechnol=Pb_Sealed_AGM\n"
+                "  CapNomC10=160\n  AlphaSOC=0.2\n  PVObject_Commercial=pvCommercial\n"
+                "    Manufacturer=Lab\n    Model=Base\n  End of PVObject pvCommercial\nEnd of PVObject pvBattery\n"))
+            result = build_sourced_component(
+                store, component_type="BTR", template_name="base.BTR", new_name="new.BTR",
+                manufacturer="Lab", model="B180", dry_run=False, acknowledge_inherited_model=True,
+                sources={"s": dict(kind="manufacturer", title="Battery", locator="p1", model="B180",
+                                   text="Lab B180 C10 capacity 180 Ah")},
+                declarations=[dict(field="CapNomC10", value=180, unit="Ah", source_id="s",
+                                   excerpt="180 Ah", source_value_text="180", source_unit_text="Ah")])
+            self.assertTrue(result["component_created"], result)
+            self.assertEqual(store.inspect("BTR", "new.BTR")["fields"]["CapNomC10"], ["180"])
+            self.assertEqual(store.inspect("BTR", "base.BTR")["fields"]["CapNomC10"], ["160"])
+
+    def test_module_string_limits_are_not_cell_counts(self):
+        text = PAN.rstrip() + " (up to 24 in series)\nRecommended string: 20 in series, 2 in parallel"
+        fields = {d["field"]: d for d in draft("PAN", text)["declarations"]}
+        self.assertEqual(fields["NCelS"]["excerpt"], "60 cells")
+        self.assertNotIn("NCelP", fields)
+        self.assertNotIn("NCelS", draft("PAN", text.replace("60 cells", ""))["extracted_fields"])
+
     def test_dimensions_with_units_and_permutations(self):
         for dims, values, unit in [
                 ("1640 mm x 994 mm x 46 mm", [1640, 994, 46], "mm"),
@@ -153,6 +178,8 @@ class SourcedErgonomics(unittest.TestCase):
         for tok in ("kW", "V", "m", "mm", "A", "%"):
             self.assertTrue(bind("3 " + tok, "3", tok)["issues"])
             self.assertTrue(bind("3 " + tok, "3", "")["issues"])
+        for suffix in ("ohms", "inches", "ft", "lbs", "in", "oz", "per MPPT", "per string"):
+            self.assertTrue(bind("Inputs | 3", "3", "", text=f"PVP260kW Inputs | 3 {suffix} | 26 A")["issues"], suffix)
         self.assertTrue(bind("260kW", "260", "kW", "kW", text="Model PVP260kW")["issues"])
 
     def test_manual_declarations_with_grid_assumption(self):
