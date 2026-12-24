@@ -41,6 +41,7 @@ _DESIGN_FIELDS = (
     "declared", "temperature_sources", "temperature_basis", "weather", "components", "reconstructed_components",
     "engineering_grade_eligible", "limitations", "loss_decisions", "design_input_sha256", "purpose", "review_required",
     "electrical_checks", "modeled_geometry", "unavailability", "saved_readback", "spatial_observations", "ac_balance",
+    "grid_export_limit",
 )
 _PHYSICAL_FIELDS = ("physical_layout", "placement", "routed_network", "device_check")
 _WIRING_FIELDS = ("wiring_fidelity", "wiring_summary", "electrical_bom", "bom", "cabling_summary", "dc_routes", "ac_routes", "mv_collection", "network_routes",
@@ -355,6 +356,18 @@ def engineering_documents(inventory, identity, result, spec, blocks, sidecars, *
 
     evidence = mapping(result.get("design_evidence"))
     design = selected(evidence, _DESIGN_FIELDS)
+    if result.get("grid_export_limit"):
+        design["grid_export_limit"] = safe_evidence(result["grid_export_limit"])
+    for relative in mapping(getattr(inventory, "projections", None)):
+        checksum, size = inventory.delivered[relative]
+        original = inventory.snapshots[relative.casefold()][0].sha256
+        for section, key in ((design.get("design_input_sha256"), "met_name"), (design.get("weather"), "met_sha256"),
+                             (design.get("weather"), "meteo_sha256"), (design.get("weather"), "sha256"),
+                             (get(design, "grid_export_limit", "applied"), "variant_sha256")):
+            if isinstance(section, dict) and section.get(key) == original:
+                section[key] = checksum
+                if key.endswith("sha256") and (size_key := key.removesuffix("sha256") + "bytes") in section:
+                    section[size_key] = size
     metrics = selected(mapping(result.get("metrics")), _METRIC_FIELDS)
     summary = {"replay_note": _GREENFIELD_REPLAY_NOTE, "run_status": result.get("status"), "native_consumption_verified": result.get("native_consumption_verified") is True,
                "metrics": metrics, "design_evidence": design, **selected(result, ("design_summary", "utility_summary", "scene_summary",

@@ -338,7 +338,7 @@ async def check_design(session, spec):
   ```sh
   python -m pip install build
   python -m build
-  python -m pip install dist/pvsyst_cli_mcp-0.95.0-cp310-abi3-*.whl
+  python -m pip install dist/pvsyst_cli_mcp-0.96.0-cp310-abi3-*.whl
   python scripts/ci_checks.py --workers auto --report dist/ci-report.json
   python scripts/run_tests.py --suite unit --exclude-ci-checks --workers auto --timings 10
   ```

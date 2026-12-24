@@ -27,6 +27,8 @@ def _match(workspace, role, model, maker, confirmed_file, values):
     folder = store._folder(kind)
     paths = [folder / confirmed_file] if confirmed_file else folder.glob('*.' + kind)
     results, read_errors, inspected = [], 0, 0
+    supplied = {key: values[f'{role}.{key}'] for key in _RATINGS[role] if f'{role}.{key}' in values}
+    rejected = Counter()
     for path in paths:
         inspected += 1
         if inspected > 5000:
@@ -48,8 +50,9 @@ def _match(workspace, role, model, maker, confirmed_file, values):
                 desc = _FIELDS[f'{role}.{key}']
                 if value is not None and not desc.minimum <= value <= desc.maximum:
                     raise ValueError('Equipment rating outside the supported range')
-            supplied = {f:values[f'{role}.{f}'] for f in fields if f'{role}.{f}' in values}
-            if any(fields[f] is None or abs(fields[f] - n) > 1e-6 for f,n in supplied.items()):
+            mismatches = [key for key, value in supplied.items() if fields[key] is None or abs(fields[key] - value) > 1e-6]
+            if mismatches:
+                rejected.update(mismatches)
                 continue
             if not (model or confirmed_file or (maker and supplied)):
                 continue
@@ -61,7 +64,8 @@ def _match(workspace, role, model, maker, confirmed_file, values):
     results.sort(key=lambda item:(not item['exact'], item['name'].casefold(), item['name']))
     eligible = [i for i in results if (i['exact'] and (maker or confirmed_file)) or (confirmed_file and not model)]
     selected = eligible[0] if len(eligible) == 1 and not read_errors else None
-    return {'selected': selected, 'candidates':results[:5], 'candidate_count': len(results), 'unreadable':read_errors}
+    return {'selected': selected, 'candidates':results[:5], 'candidate_count': len(results), 'unreadable':read_errors,
+            'rating_filters': supplied, 'rejected_by_rating': dict(rejected)}
 
 
 def bind_equipment(workspace, config, spec, report):
@@ -83,7 +87,9 @@ def bind_equipment(workspace, config, spec, report):
         if len({f.casefold() for f in files}) > 1:
             match_issue(role, 'Project and supplied equipment filenames differ')
             continue
-        if not config.get('match_components') and not any(item.get('component_files') and
+        selected_rating = role == 'inverter' and files and (config.get('inverter_rating_source') or
+                           (config.get('select_sources') or {}).get('inverter.nominal_ac_kw'))
+        if not config.get('match_components') and not selected_rating and not any(item.get('component_files') and
                 (not item.get('group') or _same(item['group'], report['selection'].get('group'))) for item in report['sources']):
             continue
         model = values.get(role+'.model') or direct.get('model')
@@ -103,7 +109,15 @@ def bind_equipment(workspace, config, spec, report):
         report.setdefault('equipment_matches', {})[role] = match
         selected = match.get('selected')
         if not selected:
-            match_issue(role, 'No unique verified equipment. Confirm the exact model, manufacturer and file. Partial matches are suggestions only')
+            message = 'No unique verified equipment. Confirm the exact model, manufacturer and file. Partial matches are suggestions only.'
+            if match['rating_filters']:
+                message += f" Supplied ratings filter candidates before selection; {match['candidate_count']} remain."
+            if match['rejected_by_rating']:
+                names = ', '.join(f'{role}.{key}' for key in match['rejected_by_rating'])
+                message += f' Check missing or mismatched {names} in the workspace file.'
+            if role == 'inverter' and 'nominal_ac_kw' in match['rejected_by_rating']:
+                message += ' Compare rated AC power to OND PNomConv, not maximum AC power (PMaxOUT).'
+            match_issue(role, message)
             continue
         spec[role] = {'file_name':selected['name']}
         source = {'kind':'workspace_component', 'path':selected['name'], 'sha256':selected['sha256']}

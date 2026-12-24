@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from pvsyst_auto.contracts.evidence import describe_run
+from pvsyst_auto.project._workspace_layout import NATIVE_FOLDERS, inspect_layout
 import hashlib
 import os
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -35,7 +36,7 @@ def _manifest(inventory, identity, external, context, result, members):
         "missing_required": missing,
         "files": members,
         "checksum_file": "SHA256SUMS",
-        "checksum_scope": "All members except SHA256SUMS. The returned archive SHA-256 covers the entire ZIP.",
+        "checksum_scope": "All files except SHA256SUMS; directory entries are excluded. The archive SHA-256 covers the ZIP.",
     }
 
 
@@ -43,9 +44,13 @@ def _write_archive(workspace, inventory, parent, directory, name, documents, man
     assets = [snap for snap, archive in inventory.snapshots.values() if archive]
     with workspace.staging(parent, directory) as (stage, stream):
         with ZipFile(stream, "w", compression=ZIP_DEFLATED, compresslevel=6, allowZip64=True) as archive:
+            for folder in NATIVE_FOLDERS:
+                if not any(snap.relative.casefold().startswith(folder.casefold() + "/") for snap in assets):
+                    archive.writestr(folder + "/", b"")
             for snap in sorted(assets, key=lambda item: item.relative.casefold()):
                 with archive.open(snap.relative, "w", force_zip64=snap.size >= 2**31) as member:
-                    workspace.scan(snap.relative, sink=member, expected=snap)
+                    if inventory.stream(snap, member) != inventory.delivered[snap.relative]:
+                        raise AssetChanged(f"Delivered asset changed: {snap.relative}")
             sums = {entry["relative"]: entry["sha256"] for entry in manifest["files"]}
             for member, data in sorted(documents.items()):
                 archive.writestr(member, data)
@@ -121,11 +126,13 @@ def build_delivery(store, *, result: dict, spec: dict, filename: str, dry_run: b
     inventory = Inventory(workspace)
     try:
         with getattr(store, "lock", nullcontext()), workspace.directory("Results") as (parent, directory):
+            inspect_layout(workspace.root)
             workspace.require_new(parent, directory, filename)
             identity, external, context, docs, shard_index = _collect(inventory, result, spec)
             docs.update(comparison_documents(inventory, identity, comparison))
-            members = [{"relative": snap.relative, "sha256": snap.sha256, "bytes": snap.size}
-                       for snap, archived in inventory.snapshots.values() if archived]
+            members = [{"relative": snap.relative, "sha256": checksum, "bytes": size}
+                       for snap, archived in inventory.snapshots.values() if archived
+                       for checksum, size in (inventory.delivered[snap.relative],)]
             members.extend({"relative": path, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
                            for path, data in docs.items())
             members.sort(key=lambda entry: entry["relative"].casefold())

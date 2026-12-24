@@ -23,6 +23,7 @@ from pvsyst_auto.modeling.patch import (
     validate_edit_payload,
 )
 from pvsyst_auto.project.paths import is_reparse_point, variant_id, workspace_file, write_json as _save
+from pvsyst_auto.project._workspace_layout import inspect_layout, provision_services
 from pvsyst_auto.workflows._effects import effect_variables, record_effects
 from pvsyst_auto.workflows._house_assets import (
     compatibility_fields, inventory_for_record, model_references, verify_inventory,
@@ -315,6 +316,7 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
             # (absent/None/True). CSV-only runs still recompute shading.
             require_pdf = request.get("report_pdf") is not False
             guard_keys = {"csv", "pdf"} if require_pdf else {"csv"}
+            inspect_layout(store.workspace)
             paths, plan = _prepare(store, components, request, resume=resume, auto_layout_summary=auto_layout_summary)
             if before_house_snap is not None:
                 after_house_snap = {
@@ -557,6 +559,8 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 return response(record, status="ready" if dry_run else "confirmation_required",
                                 stage="preflight", resume=resume, native_consumption_verified=False)
             if not resume:
+                if zero_template:
+                    provision_services(store.workspace)
                 _save(paths["manifest"], record, first=True)
             write_enabled = record["phase"] != "completed"
             if record["phase"] == "initialized":

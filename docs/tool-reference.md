@@ -61,6 +61,24 @@ Detailed guides: [engineering delivery & AC storage](workflows-guide.md#5-ac-耦
 | `pvsyst_list_projects` | List workspace projects and their available variants |
 | `pvsyst_get_variant_parameters` | Read stored variant state, electrical layout, losses, orientation, storage, and SHA-256 hash |
 
+**Revise an existing variant with the default 24 tools.** `pvsyst_update_variant_parameters` belongs to the opt-in **Expert & Low-Level** group, not the default list. First call `pvsyst_get_variant_parameters` with `{"project":"Plant.PRJ","variant":"VC0"}`. Record the source hash, installed DC power and loss values. For an isolated thermal-loss revision, call `pvsyst_run_engineering_task` with a nested `spec`, for example:
+
+```json
+{
+  "spec": {
+    "source_project": "Plant.PRJ", "source_variant": "VC0",
+    "new_project": "PlantThermal.PRJ", "new_variant": "VC1",
+    "year": 2023, "nominal_dc_power_kw": 100,
+    "power_source": "Source variant: 200 modules at 500 Wp each",
+    "objective": "Check open-rack thermal losses against the surveyed mounting",
+    "changes": {"losses": {"UFactor": 29}}
+  },
+  "dry_run": true
+}
+```
+
+Substitute the actual names, simulation year and documented power basis. Review the preview and any blockers. Only after authorization, rerun the same request with `dry_run: false`. Read back `PlantThermal.PRJ` / `VC1` to check `UFactor` and reread `Plant.PRJ` / `VC0` to verify that the source hash is unchanged. A preview is not proof of a saved change. Do not pass `soiling_pct` as a revision loss key.
+
 Detailed matrix: [feature entry map](native-entry-map.md).
 
 ### Components (`components`, default: 2)

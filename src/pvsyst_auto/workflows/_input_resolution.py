@@ -249,6 +249,7 @@ def bind_source_evidence(report, spec, components):
                 raise ValueError(f'Equipment changed after matching group {group["group"]}')
     facts = {f['id']: f for f in report['facts']}
     for field, kind, key in [('module.pnom_wp','PAN','PNom'), ('inverter.nominal_ac_kw','OND','PNomConv'),
+                              ('inverter.max_ac_kw','OND','PMaxOUT'),
                               ('inverter.mppt_count','OND','NbMPPT'), ('inverter.max_dc_voltage_v','OND','VAbsMax')]:
         record = facts.get(report['resolved'].get(field))
         declared = components[kind]['electrical']['fields'].get(key, {})

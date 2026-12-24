@@ -409,6 +409,13 @@ def resolve_house_design_sources(
 
     bridge_spec = _build_bridge_spec(out, raw)
     resolved, report = resolve_project_inputs(store, bridge_spec, manifest=manifest)
+    from ._design_grid_limit import FIELD, resolve_limit
+    try:
+        if resolve_limit(report):
+            _add_issue(report, FIELD, "Roof native import cannot apply and verify a grid export limit")
+    except ValueError as exc:
+        if not _has_issue_for(report, FIELD):
+            _add_issue(report, FIELD, str(exc))
     has_weather_manifest = bool((out.get("weather_manifest_name") or "").strip())
     if report.get("issues") or report.get("group_briefs"):
         if has_weather_manifest:

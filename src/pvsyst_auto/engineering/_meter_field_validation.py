@@ -69,7 +69,17 @@ def field_validation(comparison: dict, evidence, year: int, monthly: list[dict])
         reasons.append(f"The weather year must match the simulation calendar year ({year})")
 
     excluded = meter["excluded_samples_by_reason"]
-    screened = bool(_QUALITY_FILTERS.intersection(excluded))
+    screened = sum(count for reason, count in excluded.items() if reason in _QUALITY_FILTERS)
+    missing = meter["missing_samples"]
+    other = sum(excluded.values()) - screened
+    if screened or missing or other:
+        note = (
+            f"In-window meter samples: {screened} quality-screened, {missing} missing timestamps, "
+            f"{other} other exclusions. Quality flags do not identify outages or curtailment."
+        )
+        warnings = comparison.setdefault("warnings", [])
+        if note not in warnings:
+            warnings.append(note)
     declared_exclusion = False
     for event in ("outages", "curtailment"):
         treatment = getattr(evidence, event, None)
@@ -83,10 +93,12 @@ def field_validation(comparison: dict, evidence, year: int, monthly: list[dict])
     usable_year = annual and len(monthly) == 12 and all(row["paired_intervals"] for row in monthly)
     if annual and not usable_year:
         reasons.append("Usable paired intervals are required in every calendar month")
-    explained_gaps = declared_exclusion and screened and not meter["missing_samples"] and set(excluded) <= _QUALITY_FILTERS
-    if annual and paired < expected and not explained_gaps:
-        reasons.append("Meter coverage has gaps not explained by disclosed quality exclusions")
-        usable_year = False
+    if annual and paired < expected:
+        if missing or other or not screened:
+            reasons.append("Meter coverage has gaps beyond configured quality exclusions")
+            usable_year = False
+        elif not declared_exclusion:
+            reasons.append("All meter gaps are quality-screened; no outage or curtailment exclusion was declared")
     bias, _ = relative_errors(comparison["metrics"], paired)
     if paired and bias is None:
         reasons.append("Paired meter energy must provide a usable nonzero reference")

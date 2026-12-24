@@ -83,7 +83,10 @@ class ShardDeliveryTests(unittest.TestCase):
                 self.assertIn(row["summary_member"], archive.namelist())
             sums = {name: sha for sha, name in (line.split("  ", 1) for line in
                     archive.read("SHA256SUMS").decode().splitlines())}
-            self.assertEqual(set(sums), set(archive.namelist()) - {"SHA256SUMS"})
+            directories = {info.filename for info in archive.infolist() if info.is_dir()}
+            self.assertTrue({"DataMeas/", "Shadings/", "ComposPV/Sellers/"} <= directories)
+            self.assertTrue(all(archive.getinfo(name).file_size == 0 for name in directories))
+            self.assertEqual(set(sums), set(archive.namelist()) - directories - {"SHA256SUMS"})
             for name, sha in sums.items():
                 self.assertEqual(sha, hashlib.sha256(archive.read(name)).hexdigest())
             self.assertTrue({"shards/index.json", "shards/OVERVIEW.md"} <= {r["relative"] for r in manifest["files"]})

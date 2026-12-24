@@ -11,8 +11,8 @@ from pathlib import Path
 from pvsyst_auto.project.paths import safe_filename
 from pvsyst_auto.workflows._conflict_impact import analyze_conflict_impacts
 from pvsyst_auto.workflows._design_facts_extract import (
-    _Block, _DASHES, _EQUIPMENT, _FIELDS, _Field, _INHERITED_MODEL_FIELDS, _LABELS,
-    _MAX_CHARS, _MAX_FACTS, _MAX_RECORDS, _MISSING, _NUMBER, _ROW, _Record,
+    _Block, _DASHES, _EQUIPMENT, _FIELDS, _Field, _INHERITED_MODEL_FIELDS, _INJECTION_LIMITS, _LABELS,
+    _MAX_CHARS, _MAX_FACTS, _MAX_RECORDS, _MISSING, _NUMBER, _PdfPage, _ROW, _Record,
     _SERIES_NOTE, _Source, _TAG, _TEXT_FIELDS, _TOPOLOGY, _UNITS, _UNIT_LABEL,
     _VALUE, _WIRE, _add_unit, _issue, _key, _native_block, _pdf_blocks, _question,
     _read_source, _records, _split_label, _table_records, _warn,
@@ -54,6 +54,8 @@ def _value(field, raw):
             safe_filename(text, "." + field[8:11])
         return (text.upper() if field == "weather.country_code" else text), raw, "", ""
     desc = _FIELDS[field]
+    if re.search(r"[:=：]", text):
+        raise ValueError(f"Repeat only {field} with a numeric value in matching parentheses; put other fields on separate lines")
     if field == "modules_per_string" and (note := _SERIES_NOTE.fullmatch(text)):
         text = note[1]
     match = _VALUE.fullmatch(text)
@@ -112,11 +114,13 @@ def _collect(workspace, config, report):
             for block in blocks:
                 role = {"pan": "module", "ond": "inverter"}.get(source.format)
                 effective = {**entry, "equipment": role} if role else entry
-                for record in _records(block, effective, source.format):
+                for record in _records(block, effective, source.format, report):
                     if len(entries) + len(rows) >= _MAX_RECORDS:
                         raise ValueError("Source set exceeds the 6,000-record limit")
                     rows.append(record)
             entries.extend((source, row) for row in rows)
+        except FileNotFoundError:
+            _issue(report, field, "Source not found. Use the exact workspace-relative path, e.g. UserData/readings.csv or Meteo/weather.csv; no folders are searched.")
         except (ValueError, OSError, csv.Error, RuntimeError) as exc:
             _issue(report, field, f"Cannot read source: {exc}" if not isinstance(exc, OSError) else "Cannot open or read the workspace source")
         except Exception as exc:
@@ -145,14 +149,27 @@ def _selection(config, spec, report, rows):
         chosen = config.get(f"{role}_model")
         if chosen and incoming and not _same(chosen, incoming):
             _issue(report, f"{role}.model", "Explicit spec and source model selector disagree")
-        models = {}
-        for _, row in rows:
+        models, pdf_models = {}, {}
+        for source, row in rows:
             field = _field(row) or ""
             if field == f"{role}.model":
-                models[_key(row.value)] = row.value
+                model = row.value
             elif row.model and row.equipment == role:
-                models[_key(row.model)] = row.model
+                model = row.model
+            else:
+                continue
+            if isinstance(row.block, _PdfPage) and row.column:
+                if field.startswith(role + "."):
+                    pdf_models[_key(model)] = model, source.entry["id"], row.block.page, row.line
+            else:
+                models[_key(model)] = model
         exact = chosen or incoming
+        if exact or not models and len(pdf_models) == 1:
+            models.update({key: item[0] for key, item in pdf_models.items()})
+        elif not models and pdf_models:
+            _, source_id, page, line = next(iter(pdf_models.values()))
+            _warn(report, f"design_sources.sources.{source_id}",
+                  f"PDF page {page}, line {line}: multiple {role} model columns; select an exact model to bind ratings.")
         if exact and _key(exact) not in models and (chosen or models):
             _issue(report, f"{role}.model", "Exact model was not found in the selected material; suffixes and grid variants are significant")
         if not exact and len(models) > 1:
@@ -193,7 +210,8 @@ def _records_to_facts(report, selection, rows):
                 continue
         where = source.evidence(row)
         where["label"] = row.label[:160]
-        scope = {key: val for key, val in (("equipment", role if role in _EQUIPMENT else None), ("group", row.group), ("model", model)) if val}
+        scope = {key: val for key, val in (("equipment", role if role in _EQUIPMENT else None), ("group", row.group),
+                                           ("model", model), ("feeder", row.feeder)) if val}
         status = "transcribed" if row.block.page and row.block.region else source.entry.get("kind")
         if _key(row.value) in _MISSING:
             _question(report, field, f"Supply the missing value in {source.entry['id']}, line {row.line}.")
@@ -210,6 +228,11 @@ def _records_to_facts(report, selection, rows):
             facts[field].append(fact)
             _issue(report, field, f"{source.entry['id']}, line {row.line}: {exc}")
             continue
+        if row.original and facts[field]:
+            previous = facts[field][-1]
+            if (_same(previous["value"], value) and previous["scope"] == scope
+                    and previous["source"] == {**where, "label": previous["source"]["label"]}):
+                continue
         facts[field].append(_add_fact(report, field, value, status=status, raw=raw, unit=unit, canonical_unit=canonical, source=where, scope=scope))
         if row.column and row.model and field != f"{role}.model" and role in _EQUIPMENT and not any(
             fact["source"]["source_id"] == source.entry["id"] for fact in facts[f"{role}.model"]
@@ -248,11 +271,21 @@ def _resolve_facts(report, facts, config):
             continue
         preferred = [f for f in candidates if f['source']['source_id'] == choices.get(field) and f['source']['kind'] != 'assumption']
         first = (preferred or candidates)[0]
-        if all(_same(first["value"], fact["value"]) for fact in candidates):
+        mixed_grid_basis = False
+        if field == "grid_export_limit_kw":
+            explicit = [fact for fact in candidates if _key(fact["source"]["label"]) in _INJECTION_LIMITS]
+            mixed_grid_basis = 0 < len(explicit) < len(candidates)
+            if mixed_grid_basis and (not preferred or any(fact not in explicit for fact in preferred)):
+                _conflict(report, field, candidates, "Select a separate source for the active grid injection limit; "
+                          "an AC capacity approval is not an export control.")
+                continue
+        if not mixed_grid_basis and all(_same(first["value"], fact["value"]) for fact in candidates):
             values[field] = first
             continue
         locked = preferred[0] if preferred and all(_same(preferred[0]["value"], f["value"]) for f in preferred) else None
-        _conflict(report, field, candidates, "Sources disagree on the selected field; review the cited evidence.", selected=locked)
+        message = ("Capacity approval and active injection limit have different meanings; review the selected source."
+                   if mixed_grid_basis else "Sources disagree on the selected field; review the cited evidence.")
+        _conflict(report, field, candidates, message, selected=locked)
         if locked:
             values[field] = locked
     return values
@@ -274,20 +307,59 @@ def _port_order(port):
     return inverter, int(label) if label.isdigit() else 0, label
 
 
+def _complete_feeder_registers(report, values, facts):
+    totals = {fact["source"]["source_id"]: fact for fact in facts.get("string_count", ()) if fact["scope"].get("feeder")}
+    registers = defaultdict(dict)
+    complete = True
+    for fact in facts.get("string_connection", ()):
+        if not fact["scope"].get("feeder") or fact["status"] in {"unknown", "invalid"}:
+            continue
+        source_id = fact["source"]["source_id"]
+        string = _WIRE.fullmatch(fact["value"])[1]
+        register = registers[source_id]
+        if previous := register.get(_key(string)):
+            _conflict(report, "string_connection", [previous, fact], f"{source_id}: duplicate physical string {string} in the feeder register.")
+            complete = False
+        else:
+            register[_key(string)] = fact
+    for source_id, register in registers.items():
+        total = totals.get(source_id)
+        if not total:
+            _question(report, "string_count", f"{source_id}: confirm the feeder total before using these connections as a complete register.")
+            complete = False
+        elif total["value"] != len(register):
+            _conflict(report, "string_count", [total, *register.values()],
+                      f"{source_id}: feeder total states {total['value']} strings but the register identifies {len(register)} distinct strings.")
+            values.pop("string_count", None)
+            values.pop("module_count", None)
+            complete = False
+    return complete and bool(registers) and not _topology_blocked(report)
+
+
 def _topology(report, values, facts):
+    feeders = {_key(fact["scope"]["feeder"]) for fact in facts.get("modules_per_string", ()) if fact["scope"].get("feeder")}
+    if len(feeders) > 1:
+        _issue(report, "feeder_summary", "Multiple physical feeders in one scope; select separate groups before using feeder totals or string tags.")
+        for field in _TOPOLOGY:
+            values.pop(field, None)
+        return
     links = {}
+    evidence = defaultdict(list)
+    disputed_links = False
     for fact in facts.get("string_connection", []):
         if fact["status"] in ("unknown", "invalid"):
             continue
         string, inverter, mppt = _WIRE.fullmatch(fact["value"]).groups()
-        if _key(string) in links and links[_key(string)][0] != (_key(inverter), _key(mppt)):
+        port = (_key(inverter), _key(mppt))
+        if _key(string) in links and links[_key(string)][0] != port:
             _conflict(report, "string_connection", [links[_key(string)][1], fact], f"String {string} is connected to more than one input.")
-            return
-        links[_key(string)] = ((_key(inverter), _key(mppt)), fact)
-    ports = Counter(port for port, _ in links.values())
-    evidence = defaultdict(list)
-    for port, fact in links.values():
+            disputed_links = True
+            continue
+        links.setdefault(_key(string), (port, fact))
         evidence[port].append(fact)
+    if disputed_links or (feeders and not _complete_feeder_registers(report, values, facts)):
+        return
+    ports = Counter(port for port, _ in links.values())
     for fact in facts.get("feeder_summary", []):
         if fact["status"] in ("unknown", "invalid"):
             continue
@@ -302,6 +374,8 @@ def _topology(report, values, facts):
     if ports:
         dependencies = [fact for records in evidence.values() for fact in records]
         _derive(report, values, facts, "string_count", sum(ports.values()), dependencies)
+        if feeders and "string_count" not in values:
+            return
         _derive(report, values, facts, "inverter_count", len({port[0] for port in ports}), dependencies)
         _derive(report, values, facts, "used_mppt_count", len(ports), dependencies)
         if len(set(ports.values())) == 1:
@@ -490,6 +564,9 @@ def _apply_topology(spec, report, values):
                 _issue(report, 'subarrays.0.strings_per_mppt', 'Explicit subarray disagrees with source wiring')
         return
     if ports and inverters == 1 and allocation is None:
+        return
+    if not ports and any(fact["scope"].get("feeder") for fact in report["facts"]):
+        _question(report, "subarrays", "Confirm the complete, unique feeder register before applying physical wiring.")
         return
     if any(spec.get(key) is not None for key in ("capacity", "electrical_design", "template_project")) or spec.get("sizing_mode") == "auto_from_components":
         if strings:

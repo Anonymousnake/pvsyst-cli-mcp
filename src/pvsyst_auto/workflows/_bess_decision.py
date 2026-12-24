@@ -84,6 +84,10 @@ def reconcile_bess(result, *, workspace, baseline, tariff, financial):
         "rank_by": result["rank_by"], "scope": "screening", "selected": None,
         "metric_source": "screening_model", "unverified_labels": [r["label"] for r in ranked if r["bess_kwh"] > 0],
     }
+    if result.get("ranking_withheld_reason"):
+        result.update(status="needs_review", best_source=None)
+        decision.update(scope="withheld", reason=result["ranking_withheld_reason"])
+        return
     if not stage["verify_top_k"] or result["dry_run"]:
         if _finite(result["best"].get(metric)):
             decision["selected"] = _summary(result["best"], result["best"])
@@ -145,6 +149,14 @@ def study_bess_gate(result, gate):
 def apply_study_ranking(result, econ, gate, baseline_label):
     """Use the study's final economics, including any ageing curve, for every headline."""
     decision = result.get("recommendation") or {}
+    if result.get("ranking_withheld_reason"):
+        if gate is not None:
+            gate.update(study_bess_gate(result, gate))
+        econ["best_scenario"] = None
+        for row in econ.get("ranking", []):
+            row["rank"] = None
+        decision.update(scope="withheld", selected=None, ranked_labels=[])
+        return
     if gate and gate["suppress_headline_economics"]:
         econ["best_scenario"] = None
         decision.update(scope="withheld", selected=None)

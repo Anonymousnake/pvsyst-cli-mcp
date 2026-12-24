@@ -251,7 +251,11 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
                         if sources[existing] != path: raise ValueError("Different scenario files have conflicting delivery names")
                         continue
                     sources[name] = path
-                    if folder == "Projects": payloads[name] = store._read(path)
+                    if folder == "Projects":
+                        from ._handover_native import normalize_weather
+                        payloads[name] = store._read(path)
+                        if path.suffix.lower() != ".prj" and normalize_weather(payloads[name], met=False) != payloads[name]:
+                            raise ValueError("Absolute weather NomFSource cannot be rewritten without invalidating revision replay; rerun with a portable source name")
                     elif run.get("operation") == "engineering_house" and name.casefold() == ("Results/" + binding["run_manifest_name"]).casefold():
                         raw_manifest = path.read_bytes()
                         original = json.loads(raw_manifest)

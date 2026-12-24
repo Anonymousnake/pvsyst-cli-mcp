@@ -8,11 +8,13 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from itertools import islice
 from pathlib import Path
 
 from pvsyst_auto.components.store import ComponentStore
+from pvsyst_auto.workflows._design_fact_lines import check_pdf_matrix, repeated_assignment, weather_header
 from pvsyst_auto.workflows._design_facts_geo import (
-    dxf_source_blocks, extract_pdf_page_text, parse_sld_line,
+    dxf_source_blocks, extract_pdf_page_text, parse_scoped_sld,
 )
 from pvsyst_auto.workflows.attachments import (
     SourceBlock as _Block, image_excerpts, project_blocks, read_attachment, spreadsheet,
@@ -23,7 +25,7 @@ _MAX_METER_ROWS = 600_000
 _MAX_METER_LINE = 64 * 1024
 _METER_TIMESTAMP = re.compile(r"(?<![a-z0-9])(?:time[ _-]?stamp|date[ _-]?time|date|time|ts)(?![a-z0-9])|时间|日期", re.I)
 _METER_DATE = re.compile(r"(\d{4}|\d{1,2})([-/.])(\d{1,2})\2(\d{4}|\d{1,2})(?:[ T](\d{1,2})(:\d{2}.*))?", re.ASCII)
-_DASHES = str.maketrans("−–—", "---")
+_DASHES = str.maketrans("−–—﹣－＋", "-----+")
 _NUMBER = r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
 _VALUE = re.compile(rf"(?P<number>{_NUMBER})\s*(?P<unit>(?:[^\d.,;+\-\s][^\d.,;+\-]*(?:(?<!\s)[23])?)?)", re.ASCII)
 _ROW = re.compile(r"(?P<label>[^:=：]{1,110})\s*[:=：]\s*(?P<value>.+)")
@@ -41,6 +43,11 @@ class _Field:
     maximum: float
     labels: tuple[str, ...]
     integer: bool = False
+
+
+_INJECTION_LABELS = ("grid export limit", "grid injection limit", "上网功率上限", "上网功率限制", "并网点上网功率上限")
+_APPROVAL_LABELS = ("grid approval capacity", "approved ac capacity", "并网容量", "接入容量", "并网批复容量", "核准交流容量")
+_INJECTION_LIMITS = frozenset(("grid_export_limit_kw", *_INJECTION_LABELS))
 
 
 _FIELDS = {
@@ -65,7 +72,7 @@ _FIELDS = {
     "module.voc_v": _Field("V", 0.1, 2000, ("voc", "open circuit voltage", "open-circuit voltage")),
     "module.imp_a": _Field("A", 0.01, 2000, ("imp", "impp", "current at maximum power", "maximum power current", "opt. operating current")),
     "module.isc_a": _Field("A", 0.01, 2000, ("isc", "short circuit current", "short-circuit current")),
-    "inverter.nominal_ac_kw": _Field("kW", 0.001, 1e6, ("inverter nominal ac power", "nominal ac power", "rated ac power", "ac nominal power", "pnomconv", "逆变器额定交流功率")),
+    "inverter.nominal_ac_kw": _Field("kW", 0.001, 1e6, ("inverter nominal ac power", "inverter rated ac power", "nominal ac power", "rated ac power", "ac nominal power", "pnomconv", "逆变器额定交流功率")),
     "inverter.max_ac_kw": _Field("kW", 0.001, 1e6, ("inverter maximum ac power", "maximum ac power", "max. ac power", "逆变器最大交流功率")),
     "inverter.max_dc_voltage_v": _Field("V", 1, 5000, ("maximum input voltage", "maximum dc voltage", "vabsmax", "max. input voltage")),
     "inverter.mppt_min_v": _Field("V", 1, 5000, ("mppt minimum voltage", "minimum mppt voltage", "vmppmin")),
@@ -79,7 +86,9 @@ _FIELDS = {
     "dc_wiring_equivalent_mohm": _Field("mΩ", 0, 1e7, ("array equivalent dc resistance", "dc wiring equivalent resistance")),
     "losses.dc_wiring_loss_pct": _Field("%", 0, 98.99, ("stc dc wiring loss", "dc wiring loss at stc")),
     "ambiguous_capacity_kw": _Field("kW", 0.001, 1e7, ("ambiguous capacity", "project capacity", "installed capacity", "system capacity", "plant capacity", "装机容量", "拟建容量", "项目容量")),
-    "grid_export_limit_kw": _Field("kW", 0.001, 1e7, ("grid export limit", "interconnection limit", "grid approval capacity", "approved ac capacity", "ac grid limit", "并网容量", "接入容量", "并网批复容量", "核准交流容量", "变压器容量上限")),
+    "grid_export_limit_kw": _Field("kW", 0.001, 1e7, (*_INJECTION_LABELS, *_APPROVAL_LABELS, "interconnection limit", "ac grid limit")),
+    "transformer_capacity_kw": _Field("kW", 0.001, 1e7, ("transformer capacity", "transformer nominal power", "transformer capacity limit", "变压器容量上限", "变压器容量")),
+    "transformer_capacity_kva": _Field("kVA", 0.001, 1e7, ("transformer apparent power",)),
     "available_area_m2": _Field("m²", 1.0, 1e9, ("available area", "net roof area", "usable roof area", "roof area", "usable area", "site area", "屋面净面积", "可用屋面面积", "屋面可用面积", "屋面面积", "场区可用面积", "场区净面积")),
     "gross_area_m2": _Field("m²", 1.0, 1e9, ("gross area", "gross roof area", "total roof area", "总屋面面积", "屋面总面积", "地块总面积")),
     "exclusion_area_m2": _Field("m²", 0.0, 1e9, ("exclusion area", "keepout area", "禁建区面积", "障碍物面积")),
@@ -87,11 +96,12 @@ _FIELDS = {
     "roof_length_m": _Field("m", 0.5, 2000.0, ("roof length", "屋面长度", "屋顶长度")),
     "roof_width_m": _Field("m", 0.5, 2000.0, ("roof width", "屋面宽度", "屋顶宽度")),
     "parapet_height_m": _Field("m", 0.0, 20.0, ("parapet height", "女儿墙高度")),
-    "design_min_temp_c": _Field("°C", -60.0, 40.0, ("design minimum temperature", "extreme minimum temperature", "min ambient temperature", "极端最低温度", "设计最低温度")),
+    "design_min_temp_c": _Field("°C", -60.0, 40.0, ("design minimum temperature", "minimum design temperature", "extreme minimum temperature", "min ambient temperature", "极端最低温度", "设计最低温度", "最低设计温度")),
     "meter_year": _Field("", 1969, 2068, ("meter year", "billing year", "measured year", "电表年份", "实测年份"), True),
     "annual_load_kwh": _Field("kWh", 1.0, 1e11, ("annual electricity consumption", "annual load", "年用电量")),
 }
 _UNITS = {
+    "kVA": {"va": .001, "kva": 1, "mva": 1000},
     "": {"": 1}, "kWp": {"wp": .001, "kwp": 1, "mwp": 1000, "w": .001, "kw": 1, "mw": 1000},
     "Wp": {"wp": 1, "kwp": 1000, "w": 1, "kw": 1000}, "kW": {"w": .001, "kw": 1, "mw": 1000, "wac": .001, "kwac": 1, "mwac": 1000},
     "°": {"°": 1, "deg": 1, "degree": 1, "degrees": 1, "度": 1}, "V": {"v": 1, "vdc": 1, "kv": 1000, "kvdc": 1000},
@@ -139,12 +149,24 @@ class _Record:
     equipment: str | None
     model: str | None = None
     column: str | None = None
+    feeder: str | None = None
+    original: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class _PdfPage(_Block):
+    line_numbers: list[int]
 
 
 @dataclass(frozen=True, kw_only=True)
 class _MeterYear(_Block):
     line: int
     column: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class _WeatherFile(_Block):
+    line: int
 
 
 @dataclass(frozen=True)
@@ -165,6 +187,10 @@ class _Source:
         for key, value in (("page", record.block.page), ("region", record.block.region), ("column", record.column)):
             if value is not None:
                 where[key] = value
+        if record.original:
+            where["text"] = record.original
+        if record.feeder:
+            where["feeder"] = record.feeder
         if record.block.region is not None and record.block.page is not None:
             where["transcription_sha256"] = hashlib.sha256(record.block.text.encode()).hexdigest()
         return where
@@ -181,6 +207,8 @@ def _checked_sha256(raw, entry):
 
 
 def _read_source(workspace, entry, report):
+    if entry.get("path"):
+        entry = {**entry, "path": entry["path"].replace("\\", "/")}
     ext = "text" if entry.get("path") is None else Path(entry.get("path")).suffix.lower().lstrip(".")
     meter_csv = ext == "csv" and entry.get("kind") == "meter"
     native = ext == "prj" or re.fullmatch(r"vc[a-z0-9]", ext)
@@ -213,12 +241,10 @@ def _read_source(workspace, entry, report):
         return source, [_native_block(workspace, path, raw, source, summary)]
     if ext == "csv" and entry.get("kind") == "weather":
         if path.parent != (workspace.resolve() / "Meteo"):
-            raise ValueError("Weather CSV must be in workspace/Meteo to map to weather.csv_name")
-        header = raw.split(b"\n", 1)[0].decode("utf-8-sig")
-        if not 2 <= len(next(csv.reader([header], strict=True))) <= 128:
-            raise ValueError("Expected a comma-separated weather header")
-        summary["header"] = header.rstrip("\r")[:1000]
-        return source, [_Block(f"Weather CSV: {path.name}")]
+            raise ValueError("Use a workspace-relative weather source path such as Meteo/weather.csv")
+        number, header = weather_header(raw)
+        summary.update(header=header[:1000], header_line=number)
+        return source, [_WeatherFile(path.name, line=number)]
     if meter_csv:
         with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8-sig", newline="") as stream:
             blocks = _meter_csv_blocks(stream, summary, report)
@@ -351,7 +377,8 @@ def _verified_pdf_blocks(raw, entry, report):
     blocks = []
     size = 0
     for page, pdf_page in enumerate(reader.pages, 1):
-        text = extract_pdf_page_text(pdf_page)
+        line_numbers = []
+        text = extract_pdf_page_text(pdf_page, line_numbers=line_numbers)
         if not any(char.isalnum() for char in text):
             _warn(report, field, f"PDF page {page} has no extractable text (scan or drawing); review its located transcription.")
             if not by_page[page]:
@@ -359,7 +386,7 @@ def _verified_pdf_blocks(raw, entry, report):
                     _issue(report, field, f'Unresolved single-line drawing on page {page}')
                 _question(report, field, f"Supply a checked transcription with page {page} and the drawing region if it contains relevant design values.")
         else:
-            blocks.append(_Block(text, page))
+            blocks.append(_PdfPage(text, page, line_numbers=line_numbers))
         blocks.extend(_Block(ex["text"], page, ex["region"]) for ex in by_page[page])
         size += len(text) + sum(len(ex["text"]) for ex in by_page[page])
         if size > _MAX_CHARS:
@@ -421,6 +448,8 @@ def _table_records(rows, source, block):
     matrix = heads[0] in {"model", "parameter", "field", "型号", "参数"} and "value" not in heads and not any(
         head in _LABELS or head in {"manufacturer", "equipment", "group", "model"} for head in heads[1:]
     )
+    if matrix and isinstance(block, _PdfPage):
+        check_pdf_matrix(header, rows)
     for line, cells in rows[1:]:
         if len(cells) != len(header):
             raise ValueError(f"Table row width differs from header at line {line}")
@@ -453,9 +482,14 @@ def _table_records(rows, source, block):
             yield _Record(head, _add_unit(value, unit), block, line, group, equipment, model, column)
 
 
-def _records(block, source, ext):
-    for record in _source_records(block, source, ext):
+def _records(block, source, ext, report=None):
+    for record in _source_records(block, source, ext, report):
         label_key = _key(record.label)
+        if _LABELS.get(label_key) == "transformer_capacity_kw":
+            match = _VALUE.fullmatch(record.value.strip().translate(_DASHES))
+            if match and _key(match['unit']) in _UNITS["kVA"]:
+                yield replace(record, label="transformer_capacity_kva", original=f"{record.label}: {record.value}")
+                continue
         if label_key in _AMBIGUOUS_CAPACITY_LABELS:
             match = _VALUE.fullmatch(record.value.strip().translate(_DASHES))
             if match:
@@ -473,7 +507,46 @@ def _records(block, source, ext):
         yield record
 
 
-def _source_records(block, source, ext):
+def _text_table(rows, source, block, report):
+    if not isinstance(block, _PdfPage) or report is None:
+        yield from _table_records(rows, source, block)
+        return
+    try:
+        records = list(islice(_table_records(rows, source, block), _MAX_RECORDS + 1))
+    except ValueError as exc:
+        _warn(report, f"design_sources.sources.{source['id']}",
+              f"PDF page {block.page}, line {rows[0][0]}: skipped ambiguous table ({exc}). Check model/STC alignment.")
+        return
+    yield from records
+
+
+def _labelled_records(row, block, number, group, equipment):
+    label, unit = _split_label(row[1])
+    value = row[2].strip()
+    field = _LABELS.get(_key(label))
+    repeat = repeated_assignment(value) if field in _FIELDS else None
+    primary = repeat['primary'].strip() if repeat else value
+    if (not unit and _key(label) == field and field in {"design_min_temp_c", "parapet_height_m"}
+            and re.fullmatch(_NUMBER, primary.translate(_DASHES))):
+        unit = _FIELDS[field].unit
+    if (repeat and _LABELS.get(_key(repeat['label'])) == field
+            and _key(repeat['primary']) not in _MISSING and _key(repeat['repeat']) not in _MISSING):
+        original = row[0]
+        yield _Record(label, _add_unit(primary, unit), block, number, group, equipment, original=original)
+        repeated = repeat['repeat'].strip()
+        if re.fullmatch(_NUMBER, repeated.translate(_DASHES)):
+            repeated = _add_unit(repeated, _FIELDS[field].unit)
+        yield _Record(repeat['label'].strip(), repeated, block, number, group, equipment, original=original)
+    elif field in _FIELDS and re.search(r"[:=：]", value):
+        yield _Record(label, value, block, number, group, equipment, original=row[0])
+    else:
+        yield _Record(label, _add_unit(value, unit), block, number, group, equipment)
+
+
+def _source_records(block, source, ext, report=None):
+    if isinstance(block, _WeatherFile):
+        yield _Record("Weather CSV", block.text, block, block.line, source.get("group"), None)
+        return
     if isinstance(block, _MeterYear):
         yield _Record("meter_year", block.text, block, block.line, source.get("group"), source.get("equipment"), column=block.column)
         return
@@ -487,28 +560,43 @@ def _source_records(block, source, ext):
     lines = block.text.splitlines()
     table = []
     for number, line in enumerate(lines, 1):
+        if isinstance(block, _PdfPage) and block.line_numbers:
+            number = block.line_numbers[number - 1]
         line = line.strip().lstrip("•").strip()
         if line.startswith("|") or (line.count("|") >= 2 and not re.match(r"^group\s+[^|]+\|", line, re.I)):
-            table.append((number, [cell.strip() for cell in line.strip("|").split("|")]))
+            cells = [cell.strip() for cell in line.removeprefix("|").removesuffix("|").split("|")]
+            if (table and isinstance(block, _PdfPage) and _key(cells[0]) in {"model", "parameter", "field", "型号", "参数"}
+                    and not (_key(table[0][1][0]) == "field" and _key(cells[0]) == "model")):
+                yield from _text_table(table, source, block, report)
+                table = []
+            table.append((number, cells))
             continue
         if table:
-            yield from _table_records(table, source, block)
+            yield from _text_table(table, source, block, report)
             table = []
         group = source.get("group")
         if scoped := re.fullmatch(r"group\s+([^|]{1,160})\|\s*(.+)", line, re.I):
             group, line = scoped[1].strip(), scoped[2]
         if link := _WIRE.fullmatch(line):
             yield _Record("string_connection", line, block, number, group, source.get("equipment"))
-        elif sld_items := parse_sld_line(line):
+            continue
+        try:
+            feeder, sld_items = parse_scoped_sld(line)
+        except ValueError as exc:
+            if report is None:
+                raise
+            _issue(report, "feeder_summary", f"{source['id']}, line {number}: {exc}")
+            continue
+        if sld_items:
             for sld_field, sld_value in sld_items:
-                yield _Record(sld_field, sld_value, block, number, group, source.get("equipment"))
+                yield _Record(sld_field, sld_value, block, number, group, source.get("equipment"),
+                              feeder=feeder, original=line if feeder else None)
         elif row := _ROW.fullmatch(line):
-            label, unit = _split_label(row[1])
-            yield _Record(label, _add_unit(row[2].strip(), unit), block, number, group, source.get("equipment"))
+            yield from _labelled_records(row, block, number, group, source.get("equipment"))
         elif note := _SERIES_NOTE.fullmatch(line.translate(_DASHES)):
             yield _Record("modules_per_string", note[1], block, number, group, source.get("equipment"))
     if table:
-        yield from _table_records(table, source, block)
+        yield from _text_table(table, source, block, report)
 
 
 def _issue(report, field, message):

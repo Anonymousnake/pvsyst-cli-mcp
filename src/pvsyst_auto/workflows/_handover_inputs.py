@@ -14,6 +14,7 @@ from pvsyst_auto.pvobject import objects
 
 from ._house_assets import component_references, inventory_for_record, verify_inventory
 from ._handover_files import AssetChanged, digest
+from ._handover_native import MET_HEADER_LIMIT, ProjectedStream, normalize_weather
 
 
 COMPONENTS = {"PAN": ("PVModule", "ComposPV/PVmodules"), "OND": ("GInverter", "ComposPV/Inverters")}
@@ -51,6 +52,16 @@ class Inventory:
         self.workspace = workspace
         self.coverage = []
         self.snapshots = {}
+        self.projections = {}
+        self.delivered = {}
+
+    def stream(self, snap, sink=None):
+        projection = self.projections.get(snap.relative)
+        output = ProjectedStream(*projection, sink=sink) if projection else sink
+        self.workspace.scan(snap.relative, expected=snap, sink=output)
+        if projection:
+            return output.checksum.hexdigest(), output.size
+        return snap.sha256, snap.size
 
     def note(self, role, required, state, *, relative=None, reason=None):
         entry = {"role": role, "required": required, "state": state}
@@ -67,6 +78,8 @@ class Inventory:
             self.note(role, required, "missing" if required else "not_provided")
             return None, None
         rel = self.workspace.bind(folder, value, suffix)
+        if role == "meteo":
+            prefix = MET_HEADER_LIMIT + 1
         try:
             snap, data = self.workspace.scan(rel, keep_bytes=capture, prefix=prefix, check_prefix=check_prefix)
         except FileNotFoundError:
@@ -82,9 +95,17 @@ class Inventory:
                 raise AssetChanged(f"Delivery asset changed: {rel}")
             snap = previous[0]
         self.snapshots[rel.casefold()] = (snap, archive or (previous is not None and previous[1]))
+        if role in ("native_variant", "source_variant", "cabling_variant", "meteo"):
+            projected = normalize_weather(data, met=role == "meteo")
+            if projected != data:
+                self.projections[snap.relative] = (len(data), projected)
+                self.delivered[snap.relative] = self.stream(snap)
+        checksum, size = self.delivered.setdefault(snap.relative, (snap.sha256, snap.size))
         entry = self.note(role, required, found_state, relative=snap.relative)
-        entry.update(sha256=snap.sha256, bytes=snap.size,
+        entry.update(sha256=checksum, bytes=size,
                      binding="recorded_sha256" if expected else "workspace_snapshot")
+        if snap.relative in self.projections:
+            entry["normalization"] = "absolute_weather_NomFSource_basename"
         return snap, data
 
     def document(self, role, relative):
@@ -123,6 +144,8 @@ def run_identity(result, spec):
 
 def _project_hashes(result, preview):
     hashes = dict(mapping(result.get("working_files")))
+    if not hashes and result.get("grid_export_limit"):
+        hashes.update(mapping(preview.get("working_files")))
     snapshot = mapping(get(result, "input_handoff", "input_snapshot"))
     artifacts = mapping(result.get("artifacts"))
     for field, role in (("project_sha256", "working_project"), ("variant_sha256", "native_variant")):
@@ -137,7 +160,11 @@ def _project_hashes(result, preview):
 
 
 def _check_model_bytes(data, root_type):
-    blocks = objects(data.decode("utf-8-sig"))
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = data.decode("cp1252")
+    blocks = objects(text)
     if not any(not block.path and block.object_type == root_type for block in blocks):
         raise ValueError(f"Saved model has no {root_type} root")
     return blocks
@@ -159,6 +186,9 @@ def _project_inputs(inventory, result, project, variant, house, preview):
         if locator and inventory.workspace.bind("Projects", locator, suffix).rsplit("/", 1)[1].casefold() != expected_name.casefold():
             raise ValueError(f"Artifact conflicts with the bound {role}")
         expected = records.get(expected_name.casefold())
+        if role == "native_variant":
+            expected = recorded_hash(expected, get(result, "grid_export_limit", "applied", "variant_sha256"),
+                                     get(result, "design_evidence", "grid_export_limit", "applied", "variant_sha256"))
         _, data = inventory.add(role, "Projects", locator or expected_name, suffix,
                                 expected=digest(expected) if expected is not None else None, capture=True)
         if data is not None:
@@ -184,8 +214,11 @@ def _weather_inputs(inventory, result, models):
         meta = asset_meta(result, role)
         provided = [meta.get("name"), evidence.get(keys[0]), plan.get(keys[2])]
         name = one_value(values + provided, f"Saved {role} conflicts with the run binding")
-        _, _ = inventory.add(role, folder, name, ext,
-                             expected=recorded_hash(meta.get("sha256"), input_hashes.get(keys[1])))
+        expected = recorded_hash(meta.get("sha256"), input_hashes.get(keys[1]))
+        if role == "meteo":
+            expected = recorded_hash(expected, evidence.get("met_sha256"), evidence.get("meteo_sha256"),
+                                     result.get("generated_meteo_sha256"))
+        inventory.add(role, folder, name, ext, expected=expected)
         if name:
             context[label] = safe_filename(name, ext)
     return context
@@ -344,6 +377,9 @@ def _result_files(inventory, result, project, variant, house, preview, context, 
         required = role in ("csv", "sfi") or role == "pdf" and (not house or spec.get("report_pdf") is not False)
         expected = recorded_hash(meta.get("sha256"), get(result, "output_guards", role), get(result, "result_files", role),
                                  get(result, "metrics", "sha256") if role == "csv" else None)
+        if role == "csv":
+            expected = recorded_hash(expected, get(result, "grid_export_limit", "observed", "csv_sha256"),
+                                     get(result, "design_evidence", "grid_export_limit", "observed", "csv_sha256"))
         validate = {"csv": lambda header: _check_csv(header, expected_context), "pdf": _check_pdf}.get(role)
         _, data = inventory.add(role, folder, value, ext, required=required, expected=expected,
                                 prefix={"csv": 65536, "pdf": 8}.get(role, 0), check_prefix=validate)

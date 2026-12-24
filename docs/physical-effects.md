@@ -50,6 +50,8 @@
 
 同名显式损耗冲突会阻断。缺少依据的参数列在 `missing_evidence`。固定面设置 IAM 或低压交流线缆时需要可解析的接线。单变量试验要求同一套已制备的站点和天气文件，适用于单个新建并网项目。每次只更改一个变量，记录逐月和全年变化。热损建议参考 [PVsyst 热损耗说明](https://www.pvsyst.com/help/project-design/array-and-system-losses/array-thermal-losses/index.html)。这些情景无法替代实测校准或概率分析。
 
+新建设计的物理假设与已有工程的修订字段不能互换。已有变体先用 `pvsyst_get_variant_parameters` 回读，再按[默认工具修订流程](tool-reference.md)在新项目中预检 `spec.changes.losses.UFactor`，授权执行后核对新值及源文件哈希。
+
 ## 屋面组件、串和障碍物
 
 `pvsyst_run_house_task` 保留原有 `string_layout`。可为 `roof_evidence.string_routes` 添加实测串序。下例只演示一个恰有两块组件的串，实际请求需逐格列出该串全部组件。
@@ -90,6 +92,8 @@
 ```
 
 限发对照须匹配时标、步长、`GlobHor`、`GlobInc`、`GlobEff` 和计量点。回跟对照检查相同天气和日间 `PhiAng`，允许入射辐照随角度变化。一次只能指定一个受控效应，控制文件必须独立，调用方仍需核实其余参数。主动损耗列可以单独提供响应证据。未观察到削减时，只有合格的不限发对照才能证明功率未达到限制。
+
+并网限额不是设备铭牌。区分组件阵列直流 kWp、逆变器额定交流 kW 合计、最大交流输出和并网点允许注入的 kW。例：100 kW 逆变器组受 80 kW 注入上限约束，不能把装机改成 80 kW。`grid_limit_point="injection"` 应在并网点核对 `E_Grid`，不是把逆变器输出 `EOutInv` 直接与限额比较；自用和线路损耗可能改变两者之差。先按时步和单位换算区间平均功率，再与同条件不限发对照比较。没有触及上限不证明控制已生效；仅凭削顶、负净上网或电表质量码也无法认定限发。交付包哈希检查不是控制器回放或现场验收。
 
 另可核验 `lv_cable`、`mv_cable`、`hv_cable`、`mv_transformer`、`hv_transformer`、`near_shading`、`electrical_shading`、`bifacial`、`tracking`、`backtracking`。`observed` 表示有原生响应，`no_excitation` 表示已禁用或没有可辨识的触发条件，`unobservable` 表示证据不足，`suspect` 表示需要复核。地平线条件不明时，缺少 `GlobHrz` 会限制近遮挡归因。缺列不补零，响应存在也不保证数值准确。
 

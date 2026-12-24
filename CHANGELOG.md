@@ -2,6 +2,14 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.96.0 — Wiring evidence, grid injection limits and native handover
+
+- **Project documents:** Reconcile labelled feeder and terminal records against complete string counts. Flag ambiguous equipment tables, conflicting revisions and repeated values. Recognize weather CSV preambles and distinguish source paths from meter filenames.
+- **Grid controls:** For supported single grid projects, bind an explicit active injection limit to its source, read it back from the saved variant and check the hourly export. Do not turn a nameplate or general AC approval into a limiter. Stop on ambiguous or unsupported controls.
+- **Native delivery:** Provision service directories on confirmed runs and include empty native directories in handovers. Replace absolute weather source paths in supported native records with basenames. Check the original files for changes and checksum the delivered bytes.
+- **Meter coverage:** Separate quality-screened blanks from missing timestamps and other gaps. Quality flags do not establish outage or curtailment treatment.
+- **Storage comparisons:** Settle the zero-storage baseline on the same monthly calendar as the economic evaluation. Withhold rankings and recommendations when storage dispatch cannot represent the tariff periods.
+
 ## v0.95.0 — Traceable design evidence and field-meter comparisons
 
 - **Source intake:** Record drawing stage and revision. Located PDF and drawing excerpts now require the inspected source SHA-256. Reconcile feeder summaries with individual strings without inventing identifiers or counting circuits twice. Resolve MPPT ports in numeric order and ask for clarification on ambiguous labels.

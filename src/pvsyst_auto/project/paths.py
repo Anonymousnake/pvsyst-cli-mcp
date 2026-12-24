@@ -12,6 +12,8 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 
+from ._workspace_layout import ISOLATED_FOLDERS, inspect_layout, validate_root
+
 
 def safe_filename(name: str, extension: str, max_length: int = 255) -> str:
     if (not isinstance(name, str) or len(name) <= len(extension) or name in (".", "..")
@@ -86,29 +88,19 @@ def native_path_for_io(path: Path) -> Path:
 
 def native_workspace_layout(workspace: Path) -> dict:
     """Inspect native workspace markers without assuming a required basename."""
-    missing = []
-    for folder in ("Projects", "Sites", "Meteo", "Models", "ComposPV", "Results"):
-        try:
-            marker = project_root(workspace) if folder == "Projects" else workspace_folder(workspace, folder)
-            if marker.is_dir():
-                next(marker.iterdir(), None)
-            elif marker.exists() or is_reparse_point(workspace / folder):
-                raise ValueError("expected a directory")
-            else:
-                missing.append(folder)
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"Workspace preflight failed at {workspace / folder}: {exc}") from None
-    if "Projects" in missing:
+    layout = inspect_layout(workspace)
+    if "Projects" in layout["missing_markers"]:
         raise ValueError(f"Workspace preflight failed at {workspace}: Projects directory is missing. "
                          "Select the workspace root containing Projects, or create an isolated native workspace.")
-    return {"missing_markers": missing, "directory_name": workspace.name}
+    return layout
 
 
 def workspace_load_error(workspace: Path, layout: dict, output: str) -> str | None:
-    if "does not contain a workspace" in output.casefold() or re.search(r"loading workspace .* failed", output, re.I):
-        missing = ", ".join(layout["missing_markers"]) or "none"
+    if "does not contain a workspace" in output.casefold() or re.search(r"loading workspace\b[^\r\n]*\bfailed\b", output, re.I):
+        missing = ", ".join(layout["missing_markers"]) or "none among the inspected paths; verify build and input files"
         return (f"Workspace load failed for {workspace} (missing layout markers: {missing}). "
-                "Use a workspace initialized by this PVsyst build or the verified isolated workspace layout.")
+                "Use a workspace initialized by this PVsyst build or restore the missing folders in an isolated copy. "
+                "Supply real project, component and weather inputs; empty directories cannot replace them.")
     return None
 
 
@@ -372,36 +364,12 @@ def assert_no_pending_synthetic_bootstrap(workspace_or_store, project: str) -> N
 
 
 def create_isolated_workspace(tmp_root: Path) -> Path:
-    """Create the empty directory tree required by both installed PVsyst 8.1 builds."""
+    """Create an isolated scaffold without synthesizing any native assets."""
     ws = tmp_root / "PVsyst8.1_Data"
+    validate_root(tmp_root, allow_missing=True)
     ws.mkdir(parents=True, exist_ok=False)
-    for sub in (
-        "ComposPV/Batteries",
-        "ComposPV/Clients",
-        "ComposPV/Gensets",
-        "ComposPV/Inverters",
-        "ComposPV/Pumps",
-        "ComposPV/PVmodules",
-        "ComposPV/Regulators",
-        "ComposPV/RegulPmp",
-        "ComposPV/Sellers",
-        "DataMeas",
-        "Meteo",
-        "Models",
-        "Other",
-        "Projects",
-        "Results",
-        "Shadings",
-        "Sites",
-        "Templates",
-        "UserBatch",
-        "UserData",
-        "UserHourly",
-        "UserHourlyParams",
-        "UserImages",
-        "UserOptimization",
-        "UserRecycleBin",
-    ):
+    inspect_layout(ws)
+    for sub in ISOLATED_FOLDERS:
         (ws / sub).mkdir(parents=True, exist_ok=True)
     return ws
 

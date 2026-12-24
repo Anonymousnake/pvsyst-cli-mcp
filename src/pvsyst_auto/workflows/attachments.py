@@ -24,8 +24,8 @@ def _local_file(workspace: Path, name: str) -> Path:
     root = workspace.resolve(strict=True)
     path = root
     for part in name.replace('\\', '/').split('/'):
-        if part != part.strip() or part in ('', '.', '..'):
-            raise ValueError('Source paths must use clean workspace-relative segments')
+        if part != part.strip() or part in ('', '.', '..') or ':' in part:
+            raise ValueError('Source paths must use clean workspace-relative segments, e.g. UserData/readings.csv or Meteo/weather.csv')
         path = path / safe_filename(part, Path(part).suffix)
         if is_reparse_point(path):
             raise ValueError('Source paths cannot contain links, junctions or other reparse points')
@@ -33,6 +33,18 @@ def _local_file(workspace: Path, name: str) -> Path:
     if root not in resolved.parents or not stat.S_ISREG(resolved.stat().st_mode):
         raise ValueError('Source must be a regular file inside the workspace')
     return resolved
+
+
+def checked_meter_file(workspace: Path, folder: str, name: str) -> Path:
+    if folder not in {'Results', 'UserHourly', 'UserData'}:
+        raise ValueError('Meter folder must be Results, UserHourly or UserData')
+    if name != name.strip() or '/' in name or '\\' in name or ':' in name:
+        raise ValueError("Expected a .csv filename without directories. For meter_comparison use folder='UserData', csv_name='readings.csv'; "
+                         "design_sources uses path='UserData/readings.csv'")
+    path = _local_file(workspace, f"{folder}/{safe_filename(name, '.csv')}")
+    if path.stat().st_nlink != 1:
+        raise ValueError('Meter CSV cannot be a hard link')
+    return path
 
 
 def read_attachment(workspace, name, limit=8 * 1024 * 1024):

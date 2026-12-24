@@ -156,9 +156,11 @@ def pvsyst_read_results(
         if compare_to or compare_folder is not None or columns != "E_Grid,PR":
             raise ValueError("meter_comparison selects its own boundary column and cannot be used with compare_to, compare_folder or custom columns")
         from pvsyst_auto.engineering.meter_comparison import compare_meter
+        from pvsyst_auto.api.context import cli
+        from pvsyst_auto.workflows.attachments import checked_meter_file
 
         target = result_path(folder, csv_name)
-        meter = result_path(meter_comparison.folder, meter_comparison.csv_name, allow_user_data=True)
+        meter = checked_meter_file(cli().workspace, meter_comparison.folder, meter_comparison.csv_name)
         if target == meter:
             raise ValueError("Meter and simulation must be distinct files")
         checked = None

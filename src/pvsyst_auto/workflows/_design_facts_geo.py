@@ -42,6 +42,16 @@ _MPPT_FEEDER_RE = re.compile(
     r"(?P<mods>\d{1,4})\s*(?:modules?|mods?|panels?|块组件|片组件|块|片|组件)?$",
     re.I,
 )
+_FEEDER_ID = r"(?P<feeder>F[0-9]{1,8})"
+_FEEDER_QUANTITY = r"(?P<count>[0-9]{1,7})\s+strings?\s*[x×*]\s*(?P<mods>[0-9]{1,3})\s+modules?"
+_FEEDER_TOTAL = re.compile(
+    rf"Feeder\s+{_FEEDER_ID}\s+total\s*[:：]\s*{_FEEDER_QUANTITY}\s*=\s*(?P<total>[0-9]{{1,8}})\s+modules?", re.I,
+)
+_FEEDER_ROW = re.compile(
+    rf"{_FEEDER_ID}\s+(?P<string>S[0-9]{{1,8}})\s+{_FEEDER_QUANTITY}\s*(?:->|→)\s*"
+    rf"{_INV_EXPLICIT}{_INV_MPPT_SEP}{_MPPT_PART}", re.I,
+)
+_FEEDER_START = re.compile(r"(?:Feeder\s+F[0-9]+\s+total\b|F[0-9]+\s+S[0-9]+\s+\S+\s+strings?\b)", re.I)
 
 
 def _fmt_num(value: float, places: int = 2) -> str:
@@ -130,7 +140,7 @@ def _looks_like_table_header(parts: list[str]) -> bool:
     return parts[0].casefold() in _TABLE_HEADER_STARTS or {"field", "value"} <= {p.casefold() for p in parts}
 
 
-def compact_pdf_layout_text(text: str) -> str:
+def compact_pdf_layout_text(text: str, *, line_numbers: list[int] | None = None) -> str:
     """Compact wide PDF layout column gaps (>=3 spaces) into pipe tables while keeping Label: Value rows."""
     classified = [_classify_pdf_line(raw_line) for raw_line in text.splitlines()]
     total = len(classified)
@@ -152,18 +162,24 @@ def compact_pdf_layout_text(text: str) -> str:
         return 0
 
     for idx, (kind, payload) in enumerate(classified):
+        if line_numbers is not None:
+            line_numbers.extend([idx + 1] * (1 + payload.count("\n")))
         if kind != "tabular":
             if payload == "" and active_cols is not None and idx + 1 < total:
                 nxt_kind, nxt_payload = classified[idx + 1]
                 if nxt_kind == "tabular" and not _looks_like_table_header(nxt_payload):
                     nxt_cols = len(nxt_payload)
                     if nxt_cols == active_cols or (active_unit_tail and nxt_cols == active_cols - 1):
+                        if line_numbers is not None:
+                            line_numbers.pop()
                         continue
             active_cols, active_unit_tail = None, False
             out.append(payload)
             continue
 
         cols = len(payload)
+        if active_cols is not None and {part.casefold() for part in payload} >= {"field", "value"}:
+            active_cols, active_unit_tail = None, False
         if active_cols is None:
             next_cols = _next_tabular_cols(idx + 1)
             unit_tail = cols >= 3 and payload[-1].casefold() in _UNIT_HEADS
@@ -184,10 +200,10 @@ def compact_pdf_layout_text(text: str) -> str:
     return "\n".join(out)
 
 
-def extract_pdf_page_text(pdf_page: Any) -> str:
+def extract_pdf_page_text(pdf_page: Any, *, line_numbers: list[int] | None = None) -> str:
     """Extract PDF page text using layout mode when supported, with safe fallback to plain mode."""
     text, used_layout = _extract_page_text(pdf_page)
-    return compact_pdf_layout_text(text) if used_layout else text
+    return compact_pdf_layout_text(text, line_numbers=line_numbers) if used_layout else text
 
 
 def _normalize_inverter(match: re.Match[str]) -> str | None:
@@ -204,8 +220,44 @@ def _normalize_inverter(match: re.Match[str]) -> str | None:
     return inv if (inv and len(inv) <= 32 and _TAG_RE.fullmatch(inv)) else None
 
 
+def parse_feeder_line(line: str) -> tuple[str, list[tuple[str, str]]] | None:
+    cleaned = line.translate(_DASHES).strip()
+    if not _FEEDER_START.match(cleaned):
+        return None
+    total = _FEEDER_TOTAL.fullmatch(cleaned)
+    match = total or _FEEDER_ROW.fullmatch(cleaned)
+    if not match:
+        raise ValueError("Expected a complete feeder total or a single tagged string and inverter/MPPT")
+    count, length = int(match['count']), int(match['mods'])
+    if not 1 <= length <= _MAX_MODULES_PER_STRING or not 1 <= count <= 3_200_000:
+        raise ValueError("Feeder string count or modules per string outside supported bounds")
+    items = [("modules_per_string", str(length))]
+    if total:
+        if count * length != int(total['total']) or count * length > 20_000_000:
+            raise ValueError("Feeder total must equal strings × modules per string within supported bounds")
+        items.extend([("string_count", str(count)), ("module_count", total['total'])])
+    else:
+        inverter = _normalize_inverter(match)
+        port = match['mppt']
+        if count != 1 or not inverter or not port.isdigit() or not 1 <= int(port) <= 256:
+            raise ValueError("A tagged feeder row must connect one string to one supported physical MPPT")
+        items.append(("string_connection", f"String {match['string']} -> {inverter}/MPPT {port}"))
+    return match['feeder'], items
+
+
 def parse_sld_line(line: str) -> list[tuple[str, str]]:
     """Parse bilingual SLD string links and compact MPPT feeder summaries into canonical tuples."""
+    try:
+        return parse_scoped_sld(line)[1]
+    except ValueError:
+        return []
+
+
+def parse_scoped_sld(line: str) -> tuple[str | None, list[tuple[str, str]]]:
+    return parse_feeder_line(line) or (None, _unscoped_sld(line))
+
+
+def _unscoped_sld(line: str) -> list[tuple[str, str]]:
     cleaned = line.translate(_DASHES).strip()
     if not cleaned:
         return []

@@ -200,6 +200,8 @@ class PVsystCLI:
         cli_path, workspace = cli_path or os.environ.get("PVSYST_CLI"), workspace or os.environ.get("PVSYST_WORKSPACE")
         if not cli_path or not workspace:
             raise ValueError("Set PVSYST_CLI and PVSYST_WORKSPACE or pass both paths")
+        if Path(workspace).absolute() != Path(workspace).resolve(strict=True):
+            raise ValueError("Workspace root must not be redirected through a link or junction")
         self.cli, self.workspace = Path(cli_path).resolve(strict=True), Path(workspace).resolve(strict=True)
         if not self.cli.is_file() or not self.workspace.is_dir():
             raise ValueError("CLI must be a file and workspace must be a directory")
@@ -591,6 +593,7 @@ class PVsystCLI:
                 append_launch_failure(launch_diags, cli_exe=self.cli, args=args, workspace=self.workspace,
                                       attempt=transient_retries + 1, allow_window_creation=allow_window_creation,
                                       exit_code=None, elapsed_s=time.monotonic() - t0, output=f"{exc}\n{getattr(exc, 'diagnostics', '') or ''}")
+                launch_diags[-1]["workspace_markers"].update(pre["workspace_layout"])
                 captured = getattr(exc, "diagnostics", None) or ""
                 if pdf_target and "Simulation done in " in captured:
                     saved_csv = csv_target if csv_target is not None and csv_target.is_file() else None
@@ -603,19 +606,21 @@ class PVsystCLI:
             completed = "Simulation done in " in text
             csv_written = csv_target is not None and csv_target.is_file()
             pdf_error = report_issue(pdf_target, text) if pdf_target is not None else None
-            failed = (result.returncode != 0 or (log_level in (None, 3) and not completed)
+            issue = workspace_load_error(self.workspace, pre["workspace_layout"], text)
+            failed = (issue is not None or result.returncode != 0 or (log_level in (None, 3) and not completed)
                       or (csv_target is not None and not csv_written) or pdf_error is not None)
             if not failed:
                 break
             append_launch_failure(launch_diags, cli_exe=self.cli, args=args, workspace=self.workspace,
                                   attempt=transient_retries + 1, allow_window_creation=allow_window_creation,
                                   exit_code=result.returncode, elapsed_s=elapsed_s, output=text)
+            launch_diags[-1]["workspace_markers"].update(pre["workspace_layout"])
+            if issue:
+                detail = self._redact(text)[-3000:]
+                raise PVsystError(f"{issue}\n{detail}", diagnostics=detail, launch_diagnostics=launch_diags)
             if pdf_error and (completed or (csv_written and (result.returncode == 0 or "generating report" in text.casefold()))):
                 raise PVsystReportError(pdf_error, csv_target if csv_written else None, self._redact(text)[-12000:],
                                        launch_diags, result.returncode)
-            if issue := workspace_load_error(self.workspace, pre["workspace_layout"], text):
-                detail = self._redact(text)[-3000:]
-                raise PVsystError(f"{issue}\n{detail}", diagnostics=detail, launch_diagnostics=launch_diags)
             if transient_retries < max_retries and _is_transient_simulation_abort(text):
                 transient_retries += 1
                 transient_evidence.append(self._redact(text)[-1000:])

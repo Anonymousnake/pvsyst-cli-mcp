@@ -17,6 +17,7 @@ from pvsyst_auto.project.paths import project_path, variant_id, workspace_file, 
 from pvsyst_auto.pvobject import ASSIGNMENT, direct_fields, one, pan_validation_fields, root_block
 from pvsyst_auto.weather.preparation import compare_native_weather, inspect_met_calendar
 from pvsyst_auto.workflows._design_evidence import bind_design_evidence
+from ._design_grid_limit import bound_limit, clone_with_limit, observe_limit, stage_limit, verify_saved_limit
 from pvsyst_auto.workflows._simulation_weather import collect_simulation_weather_assets, native_cli_weather_inputs
 from pvsyst_auto.results import (
     annual_summary, fingerprint, resolve_csv_calendar_year, verify_native_csv_context, verify_pdf_header,
@@ -188,6 +189,7 @@ def _simulate_template(cli, store, cfg: TemplateRun):
     original = parameters = structure = None
     paths = {}
     try:
+        grid_limit = bound_limit(cfg.design_evidence)
         project_path(cli.workspace, cfg.new_project)
         variant = variant_id(variant)
         original = store.inspect_project(cfg.template_project)
@@ -202,6 +204,11 @@ def _simulate_template(cli, store, cfg: TemplateRun):
             raise ValueError("Require a completely checked single-subarray, single-plane grid template: "
                              + "; ".join(structure["issues"] + structure["unchecked_checks"]))
         data = store._read(store._path(cfg.template_project, variant))
+        if grid_limit:
+            if tracking_mode:
+                raise ValueError("Tracking template clones cannot bind an export limit")
+            source_data = data
+            staged = stage_limit(store, source_data.decode("utf-8"), grid_limit)
         _, lines = store._text(data)
         child = next(i for i in range(1, len(lines)) if lines[i].strip().startswith("PVObject_"))
         corrected = store._field_indices(lines, (0, child), "PRCorrTemp")
@@ -403,7 +410,8 @@ def _simulate_template(cli, store, cfg: TemplateRun):
         if store.inspect_project(cfg.template_project)["files"] != original["files"]:
             raise ValueError("Template changed after preflight")
         check_inputs()
-        cloned = store.clone_project(cfg.template_project, cfg.new_project)
+        cloned = (clone_with_limit(store, cfg, variant, original, staged, source_data) if grid_limit
+                  else store.clone_project(cfg.template_project, cfg.new_project))
         transaction("clone_project", cloned)
         if not tracking_mode:
             state_dir = workspace_state_dir(store.workspace)
@@ -524,6 +532,7 @@ def _simulate_template(cli, store, cfg: TemplateRun):
             raise ValueError("Configured working variant failed structural validation")
         if cfg.prepare_only:
             check_inputs()
+            verify_saved_limit(store, cfg.new_project, variant, grid_limit)
             review = weather_warnings or result["preparation_context"].get("review_required", False)
             result.update(status="needs_review" if review else "prepared", stage="prepared",
                           prepared=True, working_project=cfg.new_project, working_variant=variant)
@@ -544,6 +553,7 @@ def _simulate_template(cli, store, cfg: TemplateRun):
                 assets, synthetic_weather=cfg.synthetic_weather, weather_report=weather_report,
             )
             omit_dates = cfg.synthetic_weather or (result.get("meteo_calendar") or {}).get("coverage") == "generic_reference"
+            verify_saved_limit(store, cfg.new_project, variant, grid_limit)
             run = cli.run_simulation(cfg.new_project, variant, sfi=paths["sfi"], out_csv=paths["csv"],
                                      report_pdf=paths["pdf"], time_step="hour",
                                      start_date=None if omit_dates else f"{cfg.year}.01.01",
@@ -557,6 +567,7 @@ def _simulate_template(cli, store, cfg: TemplateRun):
             native_columns = []
 
             def _validate_tracking():
+                observe_limit(paths["csv"], grid_limit)
                 if not tracking_mode:
                     native_columns.extend(result_units(paths["csv"], strict=True))
                     return
@@ -595,6 +606,9 @@ def _simulate_template(cli, store, cfg: TemplateRun):
                 rebound_ok = rebind_synthetic_meteo(
                     store, cfg.new_project, cfg.site_name, paths["csv"], result, bootstrap_met=sources.get("meteo") or "",
                 )
+                if grid_limit:
+                    verify_saved_limit(store, cfg.new_project, variant, grid_limit)
+                    result["working_files"] = store.inspect_project(cfg.new_project)["files"]
             if p50_cfg is not None and isinstance(result.get("metrics"), dict) and "grid_energy_kwh" in result["metrics"]:
                 from pvsyst_auto.energy.p50_p90 import compute_p50_p90_yields
                 p50_res = compute_p50_p90_yields(result["metrics"]["grid_energy_kwh"], p50_cfg, installed_dc_kw=nominal)

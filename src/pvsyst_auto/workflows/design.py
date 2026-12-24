@@ -11,6 +11,8 @@ from pvsyst_auto.native.profile import EXPECTED_WORKSPACE_BASENAME, resolve_prof
 from pvsyst_auto.engineering.review import discover_design_inputs
 from pvsyst_auto.engineering.sizing import NUMBERS as CAPACITY_NUMBERS, REQUEST_KEYS, prepare_design_envelope, suggest_sizing
 from pvsyst_auto.project.paths import project_name, variant_id
+from pvsyst_auto.project._workspace_layout import inspect_layout, provision_services
+from ._design_grid_limit import FIELD, resolve_limit
 from pvsyst_auto.workflows._design_evidence import RECONSTRUCTION_WARNING, design_evidence, validate_input_provenance
 from pvsyst_auto.workflows._simulation_weather import check_existing_weather
 from pvsyst_auto.workflows._fixed_design import disclose_design_losses
@@ -364,6 +366,19 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
                 _issue(result, "weather.monthly_ghi_target", str(exc))
                 return result
         if raw_edit is not None: spec["edit"] = raw_edit
+    try:
+        grid_limit = resolve_limit(input_report)
+        if grid_limit and isinstance(spec, dict):
+            if not DIGEST_HEX.fullmatch(str(input_report.get("binding_sha256", ""))):
+                raise ValueError("Require the resolved project input binding for a grid export limit")
+            if (spec.get("scope", SCOPE) not in (SCOPE, *UTILITY_SCOPES) or spec.get("zones") is not None
+                    or spec.get("variant_policy", "single") != "single"
+                    or len((spec.get("ground_layout") or {}).get("sub_orientations") or ()) > 8):
+                raise ValueError("A grid export limit requires one supported grid-connected project")
+            result["grid_export_limit"] = grid_limit
+    except ValueError as exc:
+        _issue(result, FIELD, exc)
+        return _stop(result, "design_sources")
     if isinstance(spec, dict) and spec.get("edit") is not None and spec.get("scope", SCOPE) not in UTILITY_SCOPES:
         _issue(result, "edit", "edit is supported only on ground_sheds, ground_tracker, and ground_dome scopes")
         return result
@@ -420,6 +435,10 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
     csv_name = weather.get("csv_name") or (f"{stem}_{csv_suffix}.csv" if mode in REMOTE_WEATHER_MODES else "")
     country_code = weather.get("country_code") or ""
     layout_issues, layout = _readonly_layout(cli)
+    try:
+        layout.update(inspect_layout(cli.workspace))
+    except ValueError as exc:
+        layout_issues.append({"field": "workspace", "message": str(exc)})
     result["preview"]["workspace"] = layout
     if layout_issues:
         result["issues"].extend(layout_issues)
@@ -575,6 +594,7 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
                 store, spec=spec, pan_info=components["PAN"], ond_info=components["OND"],
                 capacity_plan=utility_plan, sit_name=sit_name, met_name=met_name,
                 allow_missing_site=True, allow_missing_met=True, horizon=None, dry_run=dry_run,
+                grid_limit=grid_limit,
             )
             if up_issues:
                 result["issues"].extend(up_issues)
@@ -636,6 +656,8 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
             return _stop(result, "horizon")
     try:
         evidence = result["design_evidence"] = design_evidence(store, spec, components)
+        if grid_limit:
+            evidence["grid_export_limit"] = grid_limit
         if spec.get('loss_model'):
             evidence['loss_decisions'] = (input_report or {}).get('loss_decisions',{})
         if input_report is not None:
@@ -739,7 +761,22 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
             _issue(result, "weather_manifest_name", exc)
             return _stop(result, "weather_prepare")
     if not dry_run:
-        created, error = _init_layout(cli, store)
+        try:
+            missing = inspect_layout(cli.workspace)["missing_markers"]
+            if "Projects" in missing and not any(cli.workspace.iterdir()):
+                created, error = _init_layout(cli, store)
+            elif "Projects" in missing:
+                required = {"ComposPV", "Sites", "Meteo", "Models", "Results"}
+                if required.intersection(missing) or any(
+                    entry.name not in LAYOUT_ROOT_FOLDERS or not entry.is_dir() for entry in cli.workspace.iterdir()
+                ):
+                    raise ValueError("Select an initialized workspace with Projects or an isolated project scaffold")
+                (cli.workspace / "Projects").mkdir()
+                created, error = ["Projects", *provision_services(cli.workspace)], None
+            else:
+                created, error = provision_services(cli.workspace), None
+        except (ValueError, OSError) as exc:
+            created, error = [], str(exc)
         result["preview"]["workspace"]["created_directories"] = created
         if error is not None:
             _issue(result, "workspace_init", error)
@@ -821,6 +858,9 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
     if simulation.get("status") not in (("ready",) if dry_run else accepted):
         if simulation.get("status") == "failed": result["warnings"].append(RETAINED_NOTE)
         return _stop(result, simulation.get("stage") or phase_name, "failed" if simulation.get("status") == "failed" else "blocked")
+    if grid_limit and not dry_run and ("applied" not in grid_limit or (not prepare_only and "observed" not in grid_limit)):
+        _issue(result, FIELD, "Missing saved grid limit verification or hourly export evidence")
+        return _stop(result, phase_name, "failed")
     result["execution_preflight_complete"] = True
     if dry_run: return _stop(result, simulation.get("stage") or "preflight", "ready")
     if prepare_only:
@@ -847,8 +887,10 @@ def simulate_design(cli, store, *, spec: dict, dry_run=True, allow_window_creati
             result = _design_flow(cli, store, spec, dry_run, allow_window_creation=allow_window_creation, verbose=verbose,
                                   preview_scene_out=preview_scene_out, input_report=input_report)
         return compact_design_response(result, verbose=verbose)
-def prepare_design_project(cli, store, *, spec: dict, dry_run=True, source_context=None, allow_window_creation=None, verbose=False) -> DesignFlowResult:
+def prepare_design_project(cli, store, *, spec: dict, dry_run=True, source_context=None, allow_window_creation=None, verbose=False, input_report=None) -> DesignFlowResult:
     """Prepare without an annual run; optional already-bound source provenance stays metadata."""
     with store.lock:
+        if input_report is None and isinstance(source_context, dict):
+            input_report = source_context if "resolved" in source_context else source_context.get("source_report")
         return compact_design_response(_design_flow(cli, store, spec, dry_run, prepare_only=True, source_context=source_context,
-                            allow_window_creation=allow_window_creation, verbose=verbose), verbose=verbose)
+                            allow_window_creation=allow_window_creation, verbose=verbose, input_report=input_report), verbose=verbose)

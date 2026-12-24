@@ -111,26 +111,27 @@ def _cell(raw: str) -> str | float:
 
 def _meter_sample(value: str | float, quality: str | float | None, options: MeterComparisonOptions,
                   missing: set, invalid_quality: set, scale: float) -> _Sample:
-    if value == "" or value in missing:
-        return None, "missing_value"
-    if not isinstance(value, float):
+    blank = value == "" or value in missing
+    if not blank and not isinstance(value, float):
         try:
             float(value)
         except ValueError:
             return None, "non_numeric_value"
         return None, "non_finite_value"
-    if quality is not None:
-        if quality == "":
-            return None, "missing_quality"
+    if quality not in (None, ""):
         if quality in invalid_quality:
             return None, "invalid_quality_value"
-        if options.quality_min is not None or options.quality_max is not None:
-            if not isinstance(quality, float):
-                return None, "non_numeric_quality"
+        if isinstance(quality, float):
             if options.quality_min is not None and quality < options.quality_min:
                 return None, "quality_below_min"
             if options.quality_max is not None and quality > options.quality_max:
                 return None, "quality_above_max"
+        elif not blank and (options.quality_min is not None or options.quality_max is not None):
+            return None, "non_numeric_quality"
+    if blank:
+        return None, "missing_value"
+    if quality == "":
+        return None, "missing_quality"
     energy = value * scale
     if not math.isfinite(energy):
         return None, "non_finite_energy"
@@ -412,6 +413,7 @@ def compare_meter(sim_path: Path, meter_path: Path, sim_folder: str, options: Me
                    "start_simulation_local": _iso(start, sim_zone), "end_simulation_local_exclusive": _iso(end, sim_zone)},
         "expected_intervals": expected,
         "paired_intervals": len(pairs),
+        "excluded_intervals": expected - len(pairs),
         "coverage_fraction": len(pairs) / expected,
         "first_paired_start_utc": _iso(pairs[0]) if pairs else None,
         "last_paired_end_utc_exclusive": _iso(pairs[-1] + interval) if pairs else None,

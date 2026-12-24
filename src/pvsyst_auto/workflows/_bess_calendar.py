@@ -16,8 +16,10 @@ from pvsyst_auto.engineering.economics import (
     _battery_replacement_event,
     _resolve_result_csv,
     _resolve_system_capex,
+    _settle_csv_year1,
 )
 from pvsyst_auto.results import RegularResultCsv
+from pvsyst_auto.workflows._bess_calendar_settlement import dispatch_months, settle_pv, storage_blocker
 from pvsyst_auto.workflows._bess_decision import rank_candidates, reconcile_bess
 from pvsyst_auto.workflows._bess_kernels import sweep_bess_batch_opt
 from pvsyst_auto.workflows._bess_opt_helpers import (
@@ -78,7 +80,7 @@ def _phase_tariff_dict(phase: dict[str, Any], demand_charge: dict[str, Any] | No
     }
 
 
-def _monthly_pv_shares(series: dict[str, Any]) -> tuple[list[float], list[float]]:
+def _monthly_pv_energy(series: dict[str, Any]) -> list[float]:
     pv_kw = series["pv_kw"]
     months = series["months"]
     dt = float(series["dt_hours"])
@@ -86,9 +88,7 @@ def _monthly_pv_shares(series: dict[str, Any]) -> tuple[list[float], list[float]
     for kw, mo in zip(pv_kw, months):
         if 1 <= int(mo) <= 12:
             by_m[int(mo) - 1] += max(0.0, float(kw)) * dt
-    total = math.fsum(by_m)
-    shares = [v / total for v in by_m] if total > 1e-9 else [1.0 / 12.0] * 12
-    return by_m, shares
+    return by_m
 
 
 def _evaluate_candidate_calendar_cashflow(
@@ -96,7 +96,8 @@ def _evaluate_candidate_calendar_cashflow(
     timeline: dict[str, Any],
     phase_sims: list[dict[str, Any]],
     monthly_pv_kwh: list[float],
-    pv_shares: list[float],
+    pv_shares: list[float] | None = None,
+    include: bool = False,
     fin_cfg: dict[str, Any],
     dc_kw: float,
     bess_kwh: float,
@@ -149,8 +150,6 @@ def _evaluate_candidate_calendar_cashflow(
     for p_idx, phase in enumerate(timeline["plan"]):
         sim = phase_sims[p_idx]
         esc = phase["escalation"] if phase["escalation"] is not None else float(fin_cfg["tariff_escalation_pct"])
-        y1_dem_sav = float(sim.get("year1_demand_savings", 0.0))
-        y1_energy_ben = float(sim.get("year1_gross_benefit", 0.0)) - y1_dem_sav
         sub = {
             "label": phase["label"],
             "mode": phase["mode"],
@@ -180,13 +179,20 @@ def _evaluate_candidate_calendar_cashflow(
                                "gross_benefit": 0.0, "demand_savings": 0.0, "opex": 0.0, "net_cashflow": 0.0})
             price_scale = ((1.0 + esc / 100.0) ** (year - 1)) * deduction_factor
             energy_m = monthly_pv_kwh[mo] * deg
-            share = pv_shares[mo]
             if phase["mode"] == "feed_in":
                 gross_e = energy_m * float(phase["feed_in_tariff"]) * price_scale
                 dem_m = 0.0
+            elif "monthly_settlements" in sim:
+                benefit, demand = sim["monthly_settlements"][date]
+                gross_e = benefit * price_scale
+                dem_m = demand * price_scale
+            elif (pv_shares is not None and not bess_kwh and not include and not timeline.get("load_profile_csv")
+                  and len(timeline["plan"]) == 1 and count == 12):
+                demand = sim.get("year1_demand_savings", 0.)
+                gross_e = (sim["year1_gross_benefit"] - demand) * pv_shares[mo] * deg * price_scale
+                dem_m = demand * pv_shares[mo] * price_scale
             else:
-                gross_e = y1_energy_ben * share * deg * price_scale
-                dem_m = (y1_dem_sav / 12.0) * price_scale
+                raise ValueError("Calendar storage requires monthly dispatch settlements")
             gross_m = gross_e + dem_m
             repl_m = events.get(m, 0.0)
             salv_m = capex * salvage_rate if m == count else 0.0
@@ -207,20 +213,25 @@ def _evaluate_candidate_calendar_cashflow(
             yr["net_cashflow"] += net_m
             base_months.append({
                 "month_index": m,
+                "calendar_month": _month(date),
+                "phase": phase["label"],
                 "year": year,
                 "energy_kwh": energy_m,
                 "gross_benefit": gross_m,
+                "energy_benefit": gross_e,
+                "demand_savings": dem_m,
                 "opex": opex_m,
                 "replacement_cost": repl_m,
                 "salvage_value": salv_m,
                 "net_cashflow": net_m,
+                "discounted_cashflow": net_m * disc,
             })
         sub["energy_kwh"] = round(sub["energy_kwh"], 2)
         sub["gross_benefit"] = round(sub["gross_benefit"], 2)
         sub["demand_savings"] = round(sub["demand_savings"], 2)
 
     has_bankable = any(fin_cfg.get(k) is not None for k in ("vat", "cit", "financing"))
-    bankable = settle_bankable_monthly(base_months, annual, fin_cfg, capex, include=False) if has_bankable else {}
+    bankable = settle_bankable_monthly(base_months, annual, fin_cfg, capex, include=include) if has_bankable else {}
     if bankable:
         npv_val = float(bankable["npv"])
         irr_pct = bankable.get("irr_pct")
@@ -238,7 +249,7 @@ def _evaluate_candidate_calendar_cashflow(
         "capex_total": round(capex, 2),
         "year1_gross_benefit": round(first["gross_benefit"], 2),
         "year1_demand_savings": round(first["demand_savings"], 2),
-        "npv": round(npv_val, 2),
+        "npv": npv_val,
         "irr_pct": round(irr_pct, 4) if irr_pct is not None else None,
         "lcoe": round(cost_pv / energy_pv, 6) if energy_pv > 0.0 else None,
         "simple_payback_years": round(simple_pb, 3) if simple_pb is not None else None,
@@ -251,6 +262,9 @@ def _evaluate_candidate_calendar_cashflow(
         out["tax_summary"] = bankable["tax_summary"]
     if aug_summary is not None:
         out["bess_augmentation_summary"] = aug_summary
+    if include:
+        out["cashflow_schedule"] = bankable.get("annual", annual)
+        out["monthly_cashflow_schedule"] = bankable.get("months", base_months)
     return out
 
 
@@ -300,6 +314,8 @@ def run_calendar_bess_sizing(
         nonlocal cal_load_kw, cal_peaks
         kwargs = dict(tariff=tar_cfg, load_profile=load_profile, workspace=workspace, load_clipping=False)
         if cal_load_csv is None:
+            if load_profile is not None:
+                kwargs["return_stamps"] = True
             return load_series_fn(csv_path, **kwargs)
         try:
             s = load_series_fn(csv_path, return_stamps=True, **kwargs)
@@ -347,11 +363,17 @@ def run_calendar_bess_sizing(
     strat_list = list(strategies) if strategies else (["tou_arbitrage"] if has_tou else ["self_consumption"])
     grid_specs = _candidate_grid(strat_list, bess_grid, pcs_grid, None)
     allow_grid_default = bool(bp["allow_grid_charging"])
-    legacy_jobs, _, main_job_refs, pv_job_refs = _dispatch_jobs(grid_specs, allow_grid_default)
+    legacy_jobs, spot_jobs, main_job_refs, pv_job_refs = _dispatch_jobs(grid_specs, allow_grid_default)
+    if spot_jobs or set(strat_list) - {"self_consumption", "peak_shaving", "tou_arbitrage", "tou_peak_shaving"}:
+        raise ValueError("Unsupported calendar BESS strategy")
 
     neutral_tar = _validate_tariff({"mode": "feed_in", "feed_in_tariff": 0.0, "import_tariff": 0.0})
     base_series = _load_phase_series(neutral_tar)
-    monthly_pv_kwh, pv_shares = _monthly_pv_shares(base_series)
+    settlement = _settle_csv_year1(csv_path, neutral_tar, workspace=workspace)
+    if not settlement["is_full_year"] or not settlement["data_complete"]:
+        raise ValueError("Calendar sizing requires a complete full-year PV CSV")
+    blocker = storage_blocker(timeline, base_series) if max(bess_grid) > 0 else None
+    monthly_pv_kwh = _monthly_pv_energy(base_series)
     total_pv_y1 = math.fsum(monthly_pv_kwh)
 
     dc_cfg_raw = calendar.get("demand_charge")
@@ -379,13 +401,21 @@ def run_calendar_bess_sizing(
         p_windows, _ = resolve_monthly_tou_windows(
             tariff=p_tar_raw, tar_cfg=p_tar_cfg, bess_params=bp, max_pcs=max(pcs_grid),
         )
+        legacy_windows = "tou_arbitrage" in strat_list or ("peak_shaving" in strat_list and allow_grid_default)
+        if not blocker and max(bess_grid) > 0 and legacy_windows and len(set(p_windows.values())) > 1:
+            blocker = "storage_requires_monthly_dispatch_windows"
         p_series = _load_phase_series(p_tar_cfg)
         ch_h, dis_h = p_windows[(1, "weekday")]
-        batch = sweep_bess_batch_opt(
-            series=p_series, tariff=p_tar_cfg, bess_params=bp, windows=p_windows,
+        dispatch_args = dict(
+            tariff=p_tar_cfg, bess_params=bp, windows=p_windows,
             charge_hours=ch_h, discharge_hours=dis_h, jobs=legacy_jobs,
-            compute_demand_charge_savings=compute_demand_charge_savings,
         )
+        batch = sweep_bess_batch_opt(series=p_series, compute_demand_charge_savings=compute_demand_charge_savings,
+                                     **dispatch_args)
+        if max(bess_grid) > 0 and not blocker:
+            schedules = dispatch_months(sweep_bess_batch_opt, p_series, phase, timeline, fin_cfg, **dispatch_args)
+            for sim, schedule in zip(batch, schedules, strict=True):
+                sim["monthly_settlements"] = schedule
         mains: list[dict[str, Any]] = []
         pvs: list[dict[str, Any]] = []
         for idx_g in range(len(grid_specs)):
@@ -405,6 +435,11 @@ def run_calendar_bess_sizing(
         capex = _resolve_system_capex(
             fin_cfg, dc_kw=dc_kw, battery_kwh=b_kwh, pcs_kw=eff_pcs, pcs_capex_per_kw=pcs_capex_kw,
         )
+        if b_kwh > 0 and blocker:
+            candidates.append(dict(label=lbl, strategy=strat, bess_kwh=b_kwh, pcs_kw=eff_pcs,
+                                   capex_total=round(capex, 2), npv=None, year1_gross_benefit=None,
+                                   phase_breakdown=[], exclusion_reasons=[blocker]))
+            continue
         base_opex = dc_kw * float(fin_cfg["opex_per_kw_year"]) + capex * (float(fin_cfg["opex_pct_capex"]) / 100.0)
         reps = list(fin_cfg["replacement_events"])
         bat_rep = _battery_replacement_event(fin_cfg, battery_kwh=b_kwh, is_pv_only=(b_kwh == 0.0))
@@ -413,10 +448,15 @@ def run_calendar_bess_sizing(
 
         sims_main = [phase_main_sims[p][idx_g] for p in range(len(timeline["plan"]))]
         sims_pv = [phase_pv_sims[p][idx_g] for p in range(len(timeline["plan"]))]
-        fin_m = _evaluate_candidate_calendar_cashflow(
-            timeline=timeline, phase_sims=sims_main, monthly_pv_kwh=monthly_pv_kwh, pv_shares=pv_shares,
+        cashflow_args = dict(
+            timeline=timeline, monthly_pv_kwh=monthly_pv_kwh, include=verbose,
             fin_cfg=fin_cfg, dc_kw=dc_kw, bess_kwh=b_kwh, capex=capex, base_opex=base_opex, replacements=reps,
         )
+        if b_kwh == 0:
+            fin_m = settle_pv(timeline, fin_cfg, settlement, csv_path, workspace, dc_kw, capex, verbose,
+                              load_series=base_series if load_profile is not None else None)
+        else:
+            fin_m = _evaluate_candidate_calendar_cashflow(phase_sims=sims_main, **cashflow_args)
         rep_sim = sims_main[active_p]
         row: dict[str, Any] = {
             "label": lbl,
@@ -431,14 +471,17 @@ def run_calendar_bess_sizing(
             "lcoe": fin_m["lcoe"],
             "simple_payback_years": fin_m["simple_payback_years"],
             "discounted_payback_years": fin_m["discounted_payback_years"],
-            "self_consumption_pct": rep_sim["self_consumption_pct"],
+            "self_consumption_pct": fin_m.get("self_consumption_pct", rep_sim["self_consumption_pct"]),
             "battery_charge_kwh": rep_sim["battery_charge_kwh"],
             "battery_discharge_kwh": rep_sim["battery_discharge_kwh"],
             "equivalent_full_cycles": rep_sim["equivalent_full_cycles"],
-            "avg_monthly_peak_reduction_kw": rep_sim["avg_monthly_peak_reduction_kw"],
+            "avg_monthly_peak_reduction_kw": fin_m.get("avg_monthly_peak_reduction_kw", rep_sim["avg_monthly_peak_reduction_kw"]),
             "grid_to_bat_kwh": rep_sim.get("grid_to_bat_kwh", 0.0),
             "phase_breakdown": fin_m["phase_breakdown"],
         }
+        if verbose:
+            row.update(cashflow_schedule=fin_m["cashflow_schedule"],
+                       monthly_cashflow_schedule=fin_m["monthly_cashflow_schedule"])
         if fin_m.get("financing_summary") is not None:
             row["financing_summary"] = fin_m["financing_summary"]
         if fin_m.get("tax_summary") is not None:
@@ -449,21 +492,18 @@ def run_calendar_bess_sizing(
             fin_pv = (
                 fin_m
                 if not allow_grid_default
-                else _evaluate_candidate_calendar_cashflow(
-                    timeline=timeline, phase_sims=sims_pv, monthly_pv_kwh=monthly_pv_kwh, pv_shares=pv_shares,
-                    fin_cfg=fin_cfg, dc_kw=dc_kw, bess_kwh=b_kwh, capex=capex, base_opex=base_opex, replacements=reps,
-                )
+                else _evaluate_candidate_calendar_cashflow(phase_sims=sims_pv, **cashflow_args)
             )
             row["accounting_breakdown"] = build_accounting_breakdown(rep_sim, fin_m, sims_pv[active_p], fin_pv)
         candidates.append(row)
 
     metric_key = "irr_pct" if rank_by == "irr" else rank_by
-    ranked = rank_candidates(candidates, metric_key)
+    ranked = candidates if blocker else rank_candidates(candidates, metric_key)
     for r_i, item in enumerate(ranked, start=1):
-        item["rank"] = r_i
-    best = ranked[0]
-    pareto = compute_pareto_frontier(ranked)
-    heatmap = _candidate_heatmap(best, strat_list, bess_grid, pcs_grid, ranked, metric_key, rank_by)
+        item["rank"] = r_i if not blocker and item.get(metric_key) is not None else None
+    best = ranked[0] if ranked[0]["rank"] is not None else None
+    pareto = compute_pareto_frontier(ranked) if best else []
+    heatmap = _candidate_heatmap(best, strat_list, bess_grid, pcs_grid, ranked, metric_key, rank_by) if best else None
 
     out_payload: dict[str, Any] = {
         "status": "completed",
@@ -495,6 +535,8 @@ def run_calendar_bess_sizing(
             "verified_comparisons": [],
         },
     }
+    if best is None:
+        out_payload["ranking_withheld_reason"] = blocker or "missing_rank_metric"
     reconcile_bess(out_payload, workspace=workspace, baseline=csv_path, tariff=neutral_tar, financial=financial)
     from pvsyst_auto._response_compact import compact_bess_response
     return compact_bess_response(out_payload, verbose=verbose)

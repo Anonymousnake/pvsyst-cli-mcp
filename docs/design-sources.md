@@ -4,6 +4,16 @@
 
 ## Review and supplement a project bundle
 
+Resolve `spec.design_sources.manifest` and each `sources[].path` from the **PVsyst workspace root**, not from the manifest's directory, the MCP client or the current project. For example, even inside `UserData/brief.json` write `UserData/schedule.csv`, not `schedule.csv` unless the file is at the workspace root. Use existing, regular files with clean relative segments. Do not use absolute paths, `..`, links, junctions or hard links.
+
+| Evidence | Example workspace path |
+|---|---|
+| Schedule, approval or meter data | `UserData/schedule.csv`, `UserData/approval.pdf`, `UserData/meter.csv` |
+| Project and variant | `Projects/Existing.PRJ`, `Projects/Existing.VC0` |
+| Native module and inverter files | `ComposPV/PVmodules/Panel.PAN`, `ComposPV/Inverters/Converter.OND` |
+
+Native component sources must be in their respective component folders, not copied into `UserData`. In contrast, `calendar.load_profile_csv` takes a **filename** such as `load.csv` under `UserData`, and `meter_comparison` takes `folder` and `csv_name` separately. A document `path` is not a component selector.
+
 Put a JSON array in `UserData/brief.json`. Paths are relative to the workspace. Each row is data and cannot change the run mode. A manifest can contain up to 12 sources and 1 MiB of JSON. Add supplementary records in `sources` with distinct IDs. The same limits apply across both lists.
 
 ```json
@@ -61,6 +71,10 @@ This example shows a partial design with a known topology. It leaves the actual 
 Group labels and exact model selectors isolate individual schedules. A conflict with an explicit input stops execution. For conflicting nominal inverter ratings, `inverter_rating_source` selects an explicitly supplied source and retains the discrepancy for review. For a fixed array the design digest includes the document bindings. Changing a source after planning requires a new preview. The ground digest includes the source binding as well. Inspect grouped schedules together and use a selected group for a single-zone project.
 
 ## Search for feasible wiring
+
+Record the module's STC rating in **Wp per module**, the inverter's nominal continuous AC rating (`PNomConv`, `inverter.nominal_ac_kw`) in **kW per inverter**, and maximum AC power (`inverter.max_ac_kw`) separately. Neither maximum power nor apparent power in kVA substitutes for the nominal kW rating. For example, two nominal 50 kW units with a 55 kW maximum each give 100 kW installed AC, not 110 kW. An 80 kW injection approval is a separate `grid_export_limit_kw`, not a third nameplate value. Use `inverter_rating_source` only to identify the evidence for a conflicting **nominal** value, not to change the OND or erase a discrepancy. Check the exact model, voltage and operating conditions before accepting a match.
+
+For a supported single grid design, label the active injection control explicitly, for example `Grid export limit: 100 kW`. An `Approved AC capacity` alone never enables it. If both labels occur, cite separate sources and select the injection source with `design_sources.select_sources.grid_export_limit_kw`, even when the numbers agree. Document order cannot choose a control. Unresolved ratings or limits block execution; the roof house workflow does not apply this control. Verify the saved variant and hourly `E_Grid` separately.
 
 Use this input with `pvsyst_suggest_sizing`. Both files must exist in the local component store. The current limits are illustrative and require a project-specific reference.
 

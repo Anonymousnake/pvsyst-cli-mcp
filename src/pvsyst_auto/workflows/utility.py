@@ -22,6 +22,7 @@ from pvsyst_auto.validation import is_finite_number
 from pvsyst_auto.weather.preparation import inspect_met_calendar
 from pvsyst_auto.project.synthesize import rebind_synthetic_meteo
 from pvsyst_auto.workflows._design_evidence import bind_design_evidence
+from ._design_grid_limit import bound_limit, observe_limit, stage_limit, verify_saved_limit
 from pvsyst_auto.workflows._simulation_weather import collect_simulation_weather_assets, native_cli_weather_inputs
 from pvsyst_auto.workflows.simulation import (
     _record_exported_columns,
@@ -281,6 +282,7 @@ def preflight_utility_synthesis(
     met_name: str,
     allow_missing_site: bool = False,
     allow_missing_met: bool = False,
+    grid_limit: dict | None = None,
     horizon: dict | None = None,
     dry_run: bool = False,
 ) -> tuple[dict | None, list[dict], list[str]]:
@@ -399,6 +401,8 @@ def preflight_utility_synthesis(
             from pvsyst_auto.workflows._loss_model import apply_loss_settings, verify_loss_settings
             synth_preview['vc0_text'] = apply_loss_settings(synth_preview['vc0_text'],model)
             synth_preview['utility_summary']['loss_readback'] = verify_loss_settings(synth_preview['vc0_text'],model)
+        if grid_limit:
+            synth_preview["vc0_text"] = stage_limit(store, synth_preview["vc0_text"], grid_limit)
         synth_preview["loss_baseline_disclosure"] = build_loss_baseline_disclosure(
             vc0_text=synth_preview["vc0_text"], explicit_losses=spec.get("losses"), origin="synthesized",
             dc_wiring_readback=dc_readback,
@@ -484,6 +488,12 @@ def run_utility_design(
     def issue(field: str, message) -> None:
         result["issues"].append({"field": field, "message": str(message)})
 
+    try:
+        grid_limit = bound_limit(design_evidence)
+    except ValueError as exc:
+        issue("grid_export_limit_kw", exc)
+        return result
+
     assets: dict = {}
     for kind, info in (("PAN", pan_info), ("OND", ond_info)):
         if info.get("path") and Path(info["path"]).is_file():
@@ -534,6 +544,7 @@ def run_utility_design(
             capacity_plan=capacity_plan,
             sit_name=sit_name,
             met_name=effective_met,
+            grid_limit=grid_limit,
             allow_missing_met=synthetic_weather,
             horizon=horizon,
             dry_run=dry_run,
@@ -625,6 +636,7 @@ def run_utility_design(
             raise ValueError("Synthesized utility variant failed structural validation: "
                              + "; ".join(validated["issues"] + validated["unchecked_checks"]))
         if prepare_only:
+            verify_saved_limit(store, new_project, variant, grid_limit)
             review = bool(weather_warnings or result["preparation_context"].get("review_required", False))
             result.update(
                 status="needs_review" if review else "prepared",
@@ -674,6 +686,7 @@ def run_utility_design(
                 assets, synthetic_weather=synthetic_weather, weather_report=weather_report,
             )
             omit_dates = synthetic_weather or (result.get("meteo_calendar") or {}).get("coverage") == "generic_reference"
+            verify_saved_limit(store, new_project, variant, grid_limit)
             result["annual_attempts"] = 1
             run = cli.run_simulation(
                 new_project, variant,
@@ -694,6 +707,7 @@ def run_utility_design(
             stage("results")
 
             def _validate_utility():
+                observe_limit(paths["csv"], grid_limit)
                 units = result_units(paths["csv"], strict=True)
                 if has_shading_model and not units.get("GlobShd"):
                     raise ValueError("Native utility output lacks GlobShd column/unit")
@@ -777,6 +791,9 @@ def run_utility_design(
                 rebind_synthetic_meteo(store, new_project, sit_name, paths["csv"], result, bootstrap_met=effective_met)
                 if synthetic_weather else True
             )
+            if grid_limit and synthetic_weather:
+                verify_saved_limit(store, new_project, variant, grid_limit)
+                result["working_files"] = store.inspect_project(new_project)["files"]
             if spec.get("p50_p90") is not None and isinstance(result.get("metrics"), dict) and "grid_energy_kwh" in result["metrics"]:
                 from pvsyst_auto.energy.p50_p90 import compute_p50_p90_yields, resolve_p50_p90_config
                 if (p50_cfg := resolve_p50_p90_config(spec["p50_p90"])) is not None:

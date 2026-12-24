@@ -4,6 +4,10 @@
 
 并网方案查看 `design_evidence` 中的组件来源、现场声明、气象时标、排布差异和停机配置。`source_evidence` 或旧记录显示从规格书合成、从模板重构的器件，即使文件哈希匹配，也不能凭这份记录得到 `engineering_grade`。`weather_comparison` 记录源数据和原生输出的差异，不能把异常小时自动补零。按原始计量边界、时间窗与来源特定的质量规则进行[逐时对比](workflows-guide.md#计量对比)，留出未见过的时段评估预测精度。
 
+`pvsyst_read_results` 的 `meter_comparison` 只按显式 `invalid_quality_values`、`quality_min`、`quality_max` 筛选，不默认把质量码 0 或有符号电量 0 当作无效。明确无效的质量码与空读数同时出现时，按质量原因计一次。核对 `meter.excluded_samples_by_reason`、真正缺时间戳的 `meter.missing_samples`、`paired_intervals` 和 `expected_intervals`。同一小时内多个子样本被剔除，只损失一个配对小时。8,760 个逐小时段中分别筛掉 163、48 个时，应剩 8,597、8,712 对，不补点、不改分母。
+
+质量筛选能说明为何缺少配对，不能推断停机或限发。分别如实填写 `field_evidence.outages`、`curtailment`；声明 `excluded` 还须有窗口内实际筛选。未披露事件、同年实测气象不足、计量边界或物理范围未核对时仍仅供描述。空白且质量正常、格式错误、时间戳缺失或混合缺口不能一概归为质量剔除。核对 JSON 与报告的 `field_validation.status`、原因、覆盖率及各月配对数；有符号偏差按仿真减实测计算，描述性数值和合成算例都不是现场精度认证。
+
 ## 怎样读取推荐
 
 先看 `verification_gate.allow_investment_conclusion` 与 `confidence_tier`。`blocked_diagnostic_only` 只供诊断。`preliminary_with_assumptions` 允许比较经济假设，不能据此宣称输入已经过工程核验。`engineering_grade` 仍需复核人确认资料来源与现场适用性。
@@ -42,6 +46,10 @@
 `monthly_peaks[].demand_savings` 表示采用相应计费方式的节省，`potential_demand_savings` 是按需量的对照。容量不变且按容量计费时节省为零。`compare` 分别给基线与项目选择全年费用较低的计费方式。`meter_step_minutes` 是输入步长。需量窗口、计量点和电价版本须与实际合同逐项核对，逐时数据无法恢复小时内尖峰。
 
 工程交付 ZIP 中的 `replay.json` 记录工程、变体、CLI 版本、依赖摘要、请求与保存变更、已记录的经济假设和基线差值。`source_artifacts_sha256` 用于检查包内来源文件的字节一致性，外部模型、负荷和气象须按清单自行准备。历史任务未记录的信息保留为空。按同一构建逐项做 A/B 仿真，核对改动的物理影响。`profile_scope=version_family` 只描述配置系列，`tracking_build_verified` 只适用于跟踪路径的已验证构建。
+
+`calendar.load_profile_csv` 与原生逐时输出按实际时标对齐，投产月决定先结算哪个自然月。不要将全年自用收益按光伏月占比拆分，也不要把需量节省均摊到十二个月。核对 `bess_kwh=0` 的候选行而非 `best`，用 `verbose=true` 比较 `phase_breakdown`、`monthly_cashflow_schedule`、年度现金流和 NPV。例：上半年零价全额上网，下半年自用每度 1 元、余电零价，逐日正午发 10 kWh；若负荷只在上半年同刻出现，首年收益为 0，若只在非闰年下半年同刻出现，则为 1,840 元。
+
+储能筛选按完整自然年从设定初始荷电状态调度，月内及月间连续。年中进入或退出储能电价、非一月投产、缺少共享负荷或 `compare` 需量/容量择优等无法核对的组合，含非零储能的候选集不排序，`recommendation.scope=withheld`、`selected=null`。此时零容量现金流可单独复核，不能据此推荐不装储能，也不能将未核实的增量收益当成零。筛选结果不等于原生验证。
 
 ## 逐月复算工商业电费
 
@@ -140,6 +148,8 @@ timestamp,meter_id,tariff_version,load_kw,pv_kw
 - 输入账单可增加 `billing_mode`、`import_charge`、`basic_charge`、`export_credit`、`fixed_charge`、`tax`、`export_kwh` 列。每个账期标明实际情景及计费方式。`compare` 只用于选择假设计费方式，不能与账单同时使用。`calculated_minus_bill` 逐项列出差额，总额一致但明细不同也会标为 `needs_review`。
 
 ## 参数与运行证据
+
+交付包的文件完整性、指定构建的原生复算和外部基准对照是三种不同证据。`intact` 不代表已运行 PVsyst，也不能证明现场计量、并网限额、负荷或分期电价正确。原生复算不自动重放外部电表质量筛选、逐月结算或储能寻优；另留原始时序、质量规则、费率阶段和财务输入，逐项复核。缺少同构建、依赖或可核验器件时不得将无法复算写成通过。
 
 工程交付 ZIP 的 `differences.md` 逐个方案列出字段、修改前记录、保存目标、回读值及年指标差额。`replay.json` 的 `runs[].field_evidence` 提供机器可读记录。`matched` 表示目标值和工程读回值一致，`recorded` 保留原生分组字段，`unavailable` 表示缺少可比映射。`mismatch` 触发交付复核。`paired_delta_observed` 仅说明同一构建的单项对照观测到并网电量差，`no_resolved_energy_delta` 表示在汇总精度下未分辨出差异。多项同时变更、只有历史 CSV、缺少基线或回读不足时不作单项归因。
 
