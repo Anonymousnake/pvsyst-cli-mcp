@@ -87,7 +87,7 @@ class SelectorReportTests(unittest.TestCase):
             res = self.build()
         self.assertEqual(preview.call_args.kwargs["layout_preview"]["site_polygon"], record["layout_preview"]["site_polygon"])
         self.assertEqual(res["candidate_previews"][0]["preview_html_name"], "Cmp_01_preview.html")
-        self.assertEqual((self.results / "Cmp_01_preview.html").read_text(), "preview fixture")
+        self.assertEqual((self.results / "Cmp_01_preview.html").read_text(encoding="utf-8"), "preview fixture")
 
     def test_compare_routes_live_results_through_evidence_and_preview_writer(self):
         from pvsyst_auto.workflows.design_selector import compare_design_options
@@ -132,7 +132,7 @@ class SelectorReportTests(unittest.TestCase):
         self.assertEqual(result["recommended_design"]["label"], "Eligible")
         self.assertEqual(result["report"]["recommended_label"], "Eligible")
         self.assertEqual(result["recommended_design"]["preview_html_name"], "Cmp_01_preview.html")
-        self.assertIn("native_consumption_verified=False", (self.results / "cmp.html").read_text())
+        self.assertIn("native_consumption_verified=False", (self.results / "cmp.html").read_text(encoding="utf-8"))
 
     def test_two_candidate_report_artifacts(self):
         from openpyxl import load_workbook

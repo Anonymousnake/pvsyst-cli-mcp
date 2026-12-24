@@ -19,6 +19,7 @@ If the host dies or restoration fails, a surviving record blocks subsequent prot
 Install the versioned wheel into an isolated environment, then run the following from the repository with that environment active on a licensed Windows host.
 
 ```powershell
+$env:PYTHONUTF8 = '1'
 $env:PVSYST_TEST_INSTALLED = '1'
 python scripts/ci_checks.py --workers auto --report ci.json
 python scripts/run_tests.py --suite unit --exclude-ci-checks --workers auto
@@ -31,6 +32,69 @@ Each live case records native execution (`native_verified`), file and energy che
 
 `passed` means the fixture produced the expected outcome. For example, the tree-shaded roof must raise `ELECTRICAL_SHADING_HIGH` and the two-cycle storage fixture must withhold its recommendation. Inspect `review_required` before deciding whether to release. The suite leaves `release_decision` at `not_assessed`. For realistic replay compare only frozen prediction columns on identical weather, equipment and hours.
 
+
+## Publishing from main
+
+Run the release checks on the versioned commit first. CI tests the base wheels without `pypdf` on Windows and Ubuntu. A separate Ubuntu job installs the same wheel with `[pdf]` and requires real `pypdf.PdfReader` coverage of datasheets, design sources and inverter model selection, with zero skips.
+
+Use Bash with a clean `main` checkout. Confirm `origin` and `gh` refer to the same repository and replace `X.Y.Z` with the release version. Push the commit alone, not the tag. Use the **latest** `push` run for that SHA, not the latest successful run, a PR run or a manual run. If a run has not appeared yet, wait and repeat the lookup; never proceed with an empty run ID.
+
+```bash
+set -euo pipefail
+version=X.Y.Z
+tag="v$version"
+[[ $(git branch --show-current) == main && -z $(git status --porcelain) ]]
+sha=$(git rev-parse --verify 'HEAD^{commit}')
+git push --no-follow-tags origin "$sha:refs/heads/main"
+
+latest_ci() {
+  gh run list --workflow ci.yml --event push --branch main --commit "$sha" --limit 1 \
+    --json databaseId --jq '.[0].databaseId // empty'
+}
+ci_run=$(latest_ci)
+[[ -n "$ci_run" ]]
+gh run watch "$ci_run" --exit-status
+[[ $(latest_ci) == "$ci_run" ]]
+```
+
+Stop on any error or if `main` moved. Recheck the remote branch immediately before tagging, then verify the remote annotated tag's **commit**, not its tag object ID. Do not force-update tags. `--verify-tag` prevents GitHub from implicitly creating a tag at a different commit.
+
+```bash
+remote_sha() { git ls-remote --exit-code origin "$1" | cut -f1; }
+[[ $(remote_sha refs/heads/main) == "$sha" ]]
+git tag -a "$tag" -m "Release $tag" "$sha"
+git push origin "refs/tags/$tag"
+[[ $(remote_sha "refs/tags/$tag^{}") == "$sha" ]]
+[[ $(remote_sha refs/heads/main) == "$sha" ]]
+gh release create "$tag" --verify-tag --generate-notes
+```
+
+Both Release publication and manual production dispatch require the tagged SHA to remain at the tip of `main` and its latest same-repository `ci.yml` push run to be completed successfully. Missing, pending, failed or cancelled runs block publication. The optional manual `include_macos` upload uses the same production gate; it does not replace the two core wheels.
+
+```bash
+publish_run=$(gh run list --workflow publish-pypi.yml --event release --commit "$sha" --limit 1 \
+  --json databaseId --jq '.[0].databaseId // empty')
+[[ -n "$publish_run" ]]
+gh run watch "$publish_run" --exit-status
+gh release view "$tag" --json assets --jq '.assets[].name'
+```
+
+Check that the Linux and Windows wheels and the source archive for this version appear on both the Release and PyPI. Compare their SHA-256 digests with the publish run summary. Once PyPI has indexed the files, verify the installed wheel in a fresh supported Windows or Linux environment, without a source checkout on the import path. Confirm the extension path points to the installed `_core_rs.pyd` on Windows or `.so` on Linux.
+
+```bash
+python -I -m pip install --no-cache-dir --upgrade --only-binary=pvsyst-cli-mcp \
+  --index-url https://pypi.org/simple "pvsyst-cli-mcp==$version"
+python -I - "$version" <<'PY'
+import sys
+from importlib.metadata import version
+from pvsyst_auto import _core_rs
+from pvsyst_auto._accel import rust_accelerator_info
+
+assert version('pvsyst-cli-mcp') == _core_rs.__version__ == sys.argv[1]
+assert rust_accelerator_info()['enabled']
+print(_core_rs.__version__, _core_rs.__file__)
+PY
+```
 
 ## Embedding separate servers
 

@@ -13,6 +13,9 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  PYTHONUTF8: '1'
+
 jobs:
   build-wheels:
     name: Build wheel (${{ matrix.os }})

@@ -22,6 +22,9 @@ on:
 permissions:
   contents: read
 
+env:
+  PYTHONUTF8: '1'
+
 jobs:
   build-wheels:
     name: Build wheel (${{ matrix.os }})
@@ -220,9 +223,57 @@ jobs:
           repository-url: https://test.pypi.org/legacy/
           skip-existing: true
 
-  publish-pypi:
+  verify-main-ci:
+    name: Require successful main push CI for the release commit
     if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.repository == 'pypi')
     needs: [assemble, offline]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Resolve the tag and check the latest exact-SHA run and current main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import json
+          import os
+          import subprocess
+          from urllib.parse import quote
+
+          repo = os.environ['GITHUB_REPOSITORY']
+          ref = os.environ['GITHUB_REF']
+          if not ref.startswith('refs/tags/v'):
+              raise SystemExit('Production publishing requires a v* tag')
+
+          def api(path):
+              return json.loads(subprocess.check_output(['gh', 'api', f'repos/{repo}/{path}']))
+
+          tag = api('git/ref/' + quote(ref.removeprefix('refs/')))['object']
+          target = tag
+          while target['type'] == 'tag':
+              target = api(f"git/tags/{target['sha']}")['object']
+          sha = target['sha']
+          if target['type'] != 'commit' or os.environ['GITHUB_SHA'] not in (tag['sha'], sha):
+              raise SystemExit('Release tag does not resolve to the triggering commit')
+
+          runs = api(f'actions/workflows/ci.yml/runs?event=push&branch=main&head_sha={sha}&per_page=1')['workflow_runs']
+          if not runs:
+              raise SystemExit(f'No main push CI run for {sha}')
+          run = runs[0]
+          print(f"Latest main push CI for {sha}: {run['html_url']} ({run['status']}, {run['conclusion']})")
+          if (run['repository']['full_name'] != repo or run['head_repository']['full_name'] != repo
+                  or run['event'] != 'push' or run['head_branch'] != 'main' or run['head_sha'] != sha
+                  or run['status'] != 'completed' or run['conclusion'] != 'success'):
+              raise SystemExit('Latest same-repository main push CI must have completed successfully')
+          if api('git/ref/heads/main')['object']['sha'] != sha:
+              raise SystemExit(f'main no longer points to {sha}')
+
+  publish-pypi:
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.repository == 'pypi')
+    needs: [assemble, offline, verify-main-ci]
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -262,7 +313,7 @@ jobs:
   attach-release-assets:
     name: Attach core distributions to Release
     if: github.event_name == 'release'
-    needs: [assemble, offline]
+    needs: [assemble, offline, verify-main-ci]
     runs-on: ubuntu-latest
     permissions:
       contents: write
