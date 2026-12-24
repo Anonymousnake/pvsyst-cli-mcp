@@ -163,6 +163,44 @@ def _run_house_task_sync(
 
     request = spec.model_dump(exclude_none=True)
     delivery = request.pop("delivery_zip", None)
+    source_report = None
+    if spec.design_sources is not None:
+        if spec.design_sources.inspect_only and delivery is not None:
+            raise ValueError("Delivery requires an executable project design")
+        if spec.design_sources.inspect_only and not dry_run:
+            raise ValueError("inspect_only requires dry_run=true")
+        from pvsyst_auto.api.schemas_facts import expand_manifest
+        from pvsyst_auto.workflows._house_sources import resolve_house_design_sources
+        from pvsyst_auto.workflows.execution import summarize_sources
+
+        manifest = None
+        try:
+            request["design_sources"], manifest = expand_manifest(store.workspace, request["design_sources"])
+        except (OSError, ValueError) as exc:
+            return {
+                "status": "blocked", "stage": "design_sources", "dry_run": dry_run,
+                "native_consumption_verified": False,
+                "issues": [{"field": "design_sources.manifest",
+                            "message": "Invalid or unreadable workspace manifest" if isinstance(exc, OSError) or hasattr(exc, "errors") else str(exc)}],
+            }
+        request, source_report = resolve_house_design_sources(store, request, manifest=manifest)
+        if spec.design_sources.inspect_only:
+            return {
+                "status": "blocked" if source_report.get("issues") else "inspected",
+                "stage": "design_sources", "dry_run": True,
+                "issues": source_report.get("issues", []),
+                "warnings": source_report.get("warnings", []),
+                "design_facts": source_report,
+            }
+        if source_report.get("issues"):
+            return {
+                "status": "blocked", "stage": "design_sources", "dry_run": dry_run,
+                "native_consumption_verified": False,
+                "issues": source_report["issues"],
+                "warnings": source_report.get("warnings", []),
+                "design_facts": source_report if verbose else summarize_sources(source_report),
+            }
+        request = HouseTaskRequest.model_validate(request).model_dump(exclude_none=True)
     if delivery is not None:
         from pvsyst_auto.workflows.execution import delivery_preflight, finish_delivery
         if stopped := delivery_preflight(store, delivery, dry_run):
@@ -183,6 +221,9 @@ def _run_house_task_sync(
         dry_run=dry_run, confirm=confirm, resume=resume,
         retry_simulation=retry_simulation, verbose=verbose or bool(delivery),
     )
+    if source_report is not None:
+        from pvsyst_auto.workflows._house_sources import attach_house_design_facts
+        attach_house_design_facts(result, source_report, verbose=verbose or bool(delivery))
     if spec.physical_layout:
         from pvsyst_auto.workflows.physical_design import attach_roof
         attach_roof(result, layout_report, verbose or bool(delivery))
@@ -202,9 +243,8 @@ def pvsyst_run_house_task(
     background: StrictBool = False,
     job_id: StrictStr | None = None,
 ) -> dict:
-    """Use for 3D rooftop house PV modeling with custom roof planes and nearby shading obstacles (use pvsyst_simulate_design for greenfield flat/utility ground arrays).
-    Builds a .pvc2 3D house scene, writes a native headless variant, binds orientations, and runs a full-year CLI simulation with checkpoint resume.
-    Pass background=true with dry_run=false and confirm=true for long 3D runs, then poll with job_id only."""
+    """3D rooftop house PV modeling with custom roof planes, obstacles, and design_sources (use pvsyst_simulate_design for ground arrays).
+    Builds .pvc2 scene, native variant, orientations, and annual CLI run with checkpoint resume. Pass background=true, dry_run=false, confirm=true for long runs, then poll job_id."""
     if job_id is not None:
         if (spec is not None or background or not dry_run or confirm or resume or retry_simulation or verbose):
             raise ValueError("When job_id is provided, pass only job_id to poll an existing background house task")

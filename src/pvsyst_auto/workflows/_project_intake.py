@@ -6,6 +6,7 @@ import hashlib
 from pathlib import Path
 
 from pvsyst_auto.components.store import ComponentStore
+from pvsyst_auto.workflows._conflict_impact import prioritize_questions
 from pvsyst_auto.workflows.attachments import read_attachment
 from pvsyst_auto.workflows.design_facts import _add_fact, _issue, _key, _put, _same, _collect, _field, resolve_design_facts
 
@@ -145,12 +146,18 @@ def decision_brief(spec, report):
                 continue
         priority = 'blocker' if field in blockers else 'review' if field in optional or field.endswith('.file_name') else 'input'
         questions.setdefault(field, {**row, 'priority':priority})
-    report['questions'] = sorted(questions.values(), key=lambda q: (q['priority'], q['field']))
+    ranked_questions, top_question = prioritize_questions(report, list(questions.values()))
+    report['questions'] = ranked_questions
+    report['top_decision_question'] = top_question
     report['decisions'] = decisions
-    report['decision_summary'] = {'levels': dict(Counter(item['level'] for item in decisions.values())),
-                                  'unresolved': sorted(blockers), 'assumed_or_transcribed': sorted(
-                                      f for f, d in decisions.items() if d['level'] == 'D')}
-    report['review_required'] |= bool(questions or report['decision_summary']['assumed_or_transcribed'])
+    report['decision_summary'] = {
+        'levels': dict(Counter(item['level'] for item in decisions.values())),
+        'unresolved': sorted(blockers),
+        'assumed_or_transcribed': sorted(f for f, d in decisions.items() if d['level'] == 'D'),
+        'top_question_field': top_question['field'] if top_question else None,
+        'conflict_impact_count': len(report.get('conflict_impacts') or ()),
+    }
+    report['review_required'] |= bool(ranked_questions or report['decision_summary']['assumed_or_transcribed'])
     if report.get('issues'):
         report['decision_summary']['levels']['E'] = len(blockers)
     report['project_input'] = {k:v for k,v in spec.items() if k not in ('expected_design_digest','edit')}

@@ -41,6 +41,38 @@ _DESIGN_FIELDS = (
 _PHYSICAL_FIELDS = ("physical_layout", "placement", "routed_network", "device_check")
 _WIRING_FIELDS = ("wiring_fidelity", "wiring_summary", "electrical_bom", "bom", "cabling_summary", "dc_routes", "ac_routes", "mv_collection", "network_routes",
                   "string_layout", "string_mapping", "mppt_allocation", "dc_combiner_schedule", "wire_schedule")
+_DESIGN_FACT_ASSUMPTION_FIELDS = (
+    "issues", "warnings", "questions", "conflicts", "conflict_impacts",
+    "top_decision_question", "decisions", "decision_summary", "binding_sha256", "review_required",
+)
+_DESIGN_FACT_SOURCE_FIELDS = ("id", "kind", "format", "sha256", "bytes")
+
+
+def _project_design_facts(raw_facts):
+    """Build redacted assumption ledger and compact summary for design_facts when present."""
+    facts = mapping(raw_facts)
+    if not facts:
+        return {}, None
+    assumptions_df = selected(facts, _DESIGN_FACT_ASSUMPTION_FIELDS)
+    raw_sources = facts.get("sources")
+    if isinstance(raw_sources, list):
+        assumptions_df["sources"] = [
+            selected(src, _DESIGN_FACT_SOURCE_FIELDS) for src in raw_sources if isinstance(src, dict)
+        ]
+    summary_df = {
+        "source_count": facts["source_count"] if isinstance(facts.get("source_count"), int) else (
+            len(raw_sources) if isinstance(raw_sources, list) else 0
+        ),
+        "fact_count": facts["fact_count"] if isinstance(facts.get("fact_count"), int) else (
+            len(facts["facts"]) if isinstance(facts.get("facts"), list) else 0
+        ),
+        "conflict_count": facts["conflict_count"] if isinstance(facts.get("conflict_count"), int) else (
+            len(facts["conflicts"]) if isinstance(facts.get("conflicts"), list) else 0
+        ),
+        "review_required": bool(facts.get("review_required", False)),
+        **selected(facts, ("decision_summary", "top_decision_question", "binding_sha256")),
+    }
+    return assumptions_df, safe_evidence(summary_df)
 
 
 def _private_key(key):
@@ -238,6 +270,9 @@ def engineering_documents(inventory, identity, result, spec, blocks, sidecars, *
     else:
         # Record absence in the summary without changing legacy inventory coverage.
         summary["meter_validation"] = {"status": "not_provided"}
+    design_facts_doc, design_facts_summary = _project_design_facts(result.get("design_facts"))
+    if design_facts_summary is not None:
+        summary["design_facts_summary"] = design_facts_summary
     write("engineering_summary", "engineering/summary.json", safe_evidence(summary))
     issues = selected(result, ("warnings", "issues", "recovery"))
     declared = selected(spec, ("scope", "purpose", "year", "target_dc_kw", "tilt", "azimuth", "auto_sizing", "monthly_albedo",
@@ -247,7 +282,7 @@ def engineering_documents(inventory, identity, result, spec, blocks, sidecars, *
                    "roof": selected(mapping(result.get("roof_evidence")), ("geometry_basis", "input_geometry_level", "modeled_geometry_level",
                                                                          "missing_geometry", "approximations")),
                    "input_handoff": selected(mapping(result.get("input_handoff")), ("missing_items", "review_items", "external_dependencies")),
-                   "design_facts": selected(mapping(result.get("design_facts")), ("issues", "warnings", "questions", "conflicts", "review_required"))}
+                   "design_facts": design_facts_doc}
     write("assumptions_and_gaps", "engineering/assumptions.json", assumptions)
 
     physical = selected(result, ("physical_effects", "scene_summary", "projection_reports", "coordinate_frame", "geometry_audit"))

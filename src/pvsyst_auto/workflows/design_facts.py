@@ -9,6 +9,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from pvsyst_auto.project.paths import safe_filename
+from pvsyst_auto.workflows._conflict_impact import analyze_conflict_impacts
 from pvsyst_auto.workflows._design_facts_extract import (
     _Block, _DASHES, _EQUIPMENT, _FIELDS, _Field, _INHERITED_MODEL_FIELDS, _LABELS,
     _MAX_CHARS, _MAX_FACTS, _MAX_RECORDS, _MISSING, _NUMBER, _ROW, _Record,
@@ -16,6 +17,9 @@ from pvsyst_auto.workflows._design_facts_extract import (
     _VALUE, _WIRE, _add_unit, _issue, _key, _native_block, _pdf_blocks, _question,
     _read_source, _records, _split_label, _table_records, _warn,
 )
+
+
+_AREA_M2_VALUE = re.compile(rf"(?P<number>{_NUMBER})\s*(?P<unit>m2)", re.I | re.ASCII)
 
 
 def _field(record):
@@ -49,6 +53,8 @@ def _value(field, raw):
     if field == "modules_per_string" and (note := _SERIES_NOTE.fullmatch(text)):
         text = note[1]
     match = _VALUE.fullmatch(text)
+    if not match and desc.unit == "m²":
+        match = _AREA_M2_VALUE.fullmatch(text)
     if not match:
         raise ValueError("Expected one decimal number with the stated unit")
     number, unit = match["number"], match["unit"].strip()
@@ -491,6 +497,8 @@ def _convert_azimuth(spec, report, values, facts):
 def _apply_values(spec, config, report, values):
     direct = {"target_dc_kw", "year", "tilt", "azimuth", "losses.dc_wiring_loss_pct"}
     for field, fact in values.items():
+        if field == "ambiguous_capacity_kw":
+            continue
         if field in direct or field.startswith("weather."):
             if field == "azimuth" and isinstance(spec.get("azimuth"), (int, float)) and abs(spec["azimuth"]) == abs(fact["value"]) == 180:
                 continue
@@ -517,11 +525,18 @@ def _apply_values(spec, config, report, values):
             _question(report, "losses.dc_wiring", "Confirm which single labelled subarray the stated equivalent resistance applies to.")
     if "dc_wire_length_m" not in values and _get(spec, "losses.dc_wiring") is None:
         _question(report, "dc_wire_length_m", "Confirm DC route lengths and conductor details before deriving resistance.")
+    has_ambiguous_capacity = "ambiguous_capacity_kw" in values or any(
+        item["field"] == "ambiguous_capacity_kw"
+        or "module STC DC (MWp), inverter nameplate AC (MWac), or grid export limit" in str(item.get("message", ""))
+        for item in report["issues"]
+    )
     for field, message in (
         ("new_project", "Supply the name of the new modelling project."), ("year", "Confirm the simulation year."),
         ("target_dc_kw", "Confirm installed STC capacity or provide module count and STC power."),
         ("tilt", "Confirm the array tilt in degrees."), ("azimuth", "Confirm the azimuth convention and array azimuth."),
     ):
+        if field == "target_dc_kw" and has_ambiguous_capacity:
+            continue
         if _get(spec, field) is None:
             _question(report, field, message)
     mode = _get(spec, "weather.mode") or "existing"
@@ -543,6 +558,7 @@ def resolve_design_facts(workspace: Path, spec: dict, *, collected=None) -> tupl
     result = deepcopy(spec)
     raw = result.pop("design_sources", None)
     report = {"issues": [], "warnings": [], "facts": [], "questions": [], "conflicts": [],
+              "conflict_impacts": [], "top_decision_question": None,
               "sources": [], "selection": {}, "applied": {}, "topology": {}, "resolved": {}, "review_required": False}
     if raw is None:
         return result, report
@@ -562,6 +578,7 @@ def resolve_design_facts(workspace: Path, spec: dict, *, collected=None) -> tupl
             _convert_azimuth(result, report, values, facts)
             _topology(report, values, facts)
             _physical_checks(report, values)
+            analyze_conflict_impacts(result, report, values)
             report["resolved"] = {field: fact["id"] for field, fact in values.items()}
             _apply_values(result, raw, report, values)
         except ValueError as exc:

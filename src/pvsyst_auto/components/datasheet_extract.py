@@ -16,6 +16,7 @@ from typing import Any
 
 from ._pan_text import extract_pan as _extract_pan, _search_field
 from ._ond_text import bindable as _ond_bindable, extract_ond as _extract_ond, literal_model_alias
+from ._pdf_table import extract_pdf_layout_text, prioritize_pdf_text
 from .source_binding import (
     _bare_count_end,
     _contains_model,
@@ -72,24 +73,13 @@ def read_datasheet_source(
     sha = hashlib.sha256(raw_bytes).hexdigest()
     ext = path.suffix.lower()
     if ext == ".pdf":
-        try:
-            from pypdf import PdfReader  # type: ignore[import-not-found]
-        except ImportError as exc:
-            raise RuntimeError(
-                "PDF datasheet extraction requires the optional 'pdf' extra: "
-                "pip install \"pvsyst-cli-mcp[pdf]\" (or pass extracted text via datasheet_text)"
-            ) from exc
-        reader = PdfReader(str(path))
-        n_pages = len(reader.pages)
-        page_texts = [(reader.pages[i].extract_text() or "") for i in range(min(n_pages, _MAX_PDF_PAGES))]
-        text = "\n".join(page_texts)
+        text, pdf_meta = extract_pdf_layout_text(path, max_pages=_MAX_PDF_PAGES)
         return text, {
             "source_kind": "pdf",
             "filename": path.name,
             "sha256": sha,
             "bytes": size,
-            "pages": n_pages,
-            "pages_parsed": min(n_pages, _MAX_PDF_PAGES),
+            **pdf_meta,
         }
     if ext in (".txt", ".md", ".csv", ".json"):
         text = raw_bytes.decode("utf-8-sig", errors="replace")
@@ -254,7 +244,18 @@ def extract_datasheet_draft(
     detected_model = _detect_model(text)
     if ctype in ("PAN", "OND") and extra_meta["detected_models"]:
         detected_model = extra_meta["selected_model"]
-    src_text_bounded = text if len(text) <= 24000 else text[:24000]
+    if len(text) <= 24000:
+        src_text_bounded = text
+    elif src_meta.get("source_kind") == "pdf" and src_meta.get("page_char_counts"):
+        src_text_bounded = prioritize_pdf_text(
+            text,
+            src_meta["page_char_counts"],
+            max_chars=24000,
+            model=model or detected_model,
+            excerpts=tuple(ex for _, _, ex, _, _ in extracted.values()),
+        )
+    else:
+        src_text_bounded = text[:24000]
     if model:
         names = extra_meta.get("detected_models") or []
         if (detected_model and not extra_meta.get("ambiguities")

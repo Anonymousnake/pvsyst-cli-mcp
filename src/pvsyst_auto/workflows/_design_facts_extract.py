@@ -6,10 +6,13 @@ import hashlib
 import io
 import re
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from pvsyst_auto.components.store import ComponentStore
+from pvsyst_auto.workflows._design_facts_geo import (
+    dxf_source_blocks, extract_pdf_page_text, parse_sld_line,
+)
 from pvsyst_auto.workflows.attachments import (
     SourceBlock as _Block, image_excerpts, project_blocks, read_attachment, spreadsheet,
 )
@@ -17,7 +20,7 @@ from pvsyst_auto.workflows.attachments import (
 _MAX_CHARS, _MAX_RECORDS, _MAX_FACTS = 300_000, 6_000, 1_000
 _DASHES = str.maketrans("−–—", "---")
 _NUMBER = r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
-_VALUE = re.compile(rf"(?P<number>{_NUMBER})\s*(?P<unit>[^\d.,;+\-]*)", re.ASCII)
+_VALUE = re.compile(rf"(?P<number>{_NUMBER})\s*(?P<unit>(?:[^\d.,;+\-\s][^\d.,;+\-]*(?:(?<!\s)[23])?)?)", re.ASCII)
 _ROW = re.compile(r"(?P<label>[^:=：]{1,110})\s*[:=：]\s*(?P<value>.+)")
 _TAG = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"
 _WIRE = re.compile(rf"(?:pv\s+)?string\s+({_TAG})\s*(?:->|→)\s*(?:inverter\s+)?({_TAG})\s*[/,]\s*MPPT\s*({_TAG})", re.I)
@@ -69,13 +72,28 @@ _FIELDS = {
     "dc_wire_length_m": _Field("m", 0.01, 100000, ("dc cable length", "dc wire length", "直流线长")),
     "dc_wiring_equivalent_mohm": _Field("mΩ", 0, 1e7, ("array equivalent dc resistance", "dc wiring equivalent resistance")),
     "losses.dc_wiring_loss_pct": _Field("%", 0, 98.99, ("stc dc wiring loss", "dc wiring loss at stc")),
+    "ambiguous_capacity_kw": _Field("kW", 0.001, 1e7, ("ambiguous capacity", "project capacity", "installed capacity", "system capacity", "plant capacity", "装机容量", "拟建容量", "项目容量")),
+    "grid_export_limit_kw": _Field("kW", 0.001, 1e7, ("grid export limit", "interconnection limit", "grid approval capacity", "approved ac capacity", "ac grid limit", "并网容量", "接入容量", "并网批复容量", "核准交流容量", "变压器容量上限")),
+    "available_area_m2": _Field("m²", 1.0, 1e9, ("available area", "net roof area", "usable roof area", "roof area", "usable area", "site area", "屋面净面积", "可用屋面面积", "屋面可用面积", "屋面面积", "场区可用面积", "场区净面积")),
+    "gross_area_m2": _Field("m²", 1.0, 1e9, ("gross area", "gross roof area", "total roof area", "总屋面面积", "屋面总面积", "地块总面积")),
+    "exclusion_area_m2": _Field("m²", 0.0, 1e9, ("exclusion area", "keepout area", "禁建区面积", "障碍物面积")),
+    "obstacle_count": _Field("", 0, 10000, ("obstacle count", "obstacles", "障碍物数量"), True),
+    "roof_length_m": _Field("m", 0.5, 2000.0, ("roof length", "屋面长度", "屋顶长度")),
+    "roof_width_m": _Field("m", 0.5, 2000.0, ("roof width", "屋面宽度", "屋顶宽度")),
+    "parapet_height_m": _Field("m", 0.0, 20.0, ("parapet height", "女儿墙高度")),
+    "design_min_temp_c": _Field("°C", -60.0, 40.0, ("design minimum temperature", "extreme minimum temperature", "min ambient temperature", "极端最低温度", "设计最低温度")),
+    "meter_year": _Field("", 1969, 2068, ("meter year", "billing year", "measured year", "电表年份", "实测年份"), True),
+    "annual_load_kwh": _Field("kWh", 1.0, 1e11, ("annual electricity consumption", "annual load", "年用电量")),
 }
 _UNITS = {
     "": {"": 1}, "kWp": {"wp": .001, "kwp": 1, "mwp": 1000, "w": .001, "kw": 1, "mw": 1000},
-    "Wp": {"wp": 1, "kwp": 1000, "w": 1, "kw": 1000}, "kW": {"w": .001, "kw": 1, "mw": 1000},
+    "Wp": {"wp": 1, "kwp": 1000, "w": 1, "kw": 1000}, "kW": {"w": .001, "kw": 1, "mw": 1000, "wac": .001, "kwac": 1, "mwac": 1000},
     "°": {"°": 1, "deg": 1, "degree": 1, "degrees": 1, "度": 1}, "V": {"v": 1, "vdc": 1, "kv": 1000, "kvdc": 1000},
     "Vac": {"v": 1, "vac": 1, "kv": 1000, "kvac": 1000}, "A": {"a": 1, "ma": .001}, "Hz": {"hz": 1},
     "m": {"m": 1, "km": 1000, "ft": .3048}, "mΩ": {"mω": 1, "mohm": 1, "ω": 1000, "ohm": 1000}, "%": {"%": 1},
+    "m²": {"m2": 1, "m²": 1, "sqm": 1, "平方米": 1, "平米": 1, "ha": 10000, "公顷": 10000},
+    "°C": {"°c": 1, "c": 1, "degc": 1, "℃": 1},
+    "kWh": {"kwh": 1, "mwh": 1000, "gwh": 1000000, "度": 1, "万度": 10000},
 }
 _TEXT_FIELDS = {
     "module.model": ("module model", "组件型号"), "module.manufacturer": ("module manufacturer", "组件制造商"),
@@ -99,6 +117,10 @@ _LABELS.update({alias: field for field, desc in _FIELDS.items() for alias in (fi
 _TOPOLOGY = {"module_count", "modules_per_string", "string_count", "inverter_count", "used_mppt_count", "strings_per_mppt"}
 _MISSING = {"", "-", "n/a", "na", "unknown", "tbd", "未提供", "待确认"}
 _INHERITED_MODEL_FIELDS = ("model", "manufacturer", "region")
+_AMBIGUOUS_CAPACITY_LABELS = frozenset({
+    "光伏装机容量", "装机容量", "拟建容量", "项目容量",
+    "installed capacity", "project capacity", "system capacity", "plant capacity",
+})
 
 
 @dataclass(frozen=True)
@@ -133,8 +155,8 @@ class _Source:
 def _read_source(workspace, entry, report):
     ext = "text" if entry.get("path") is None else Path(entry.get("path")).suffix.lower().lstrip(".")
     native = ext == "prj" or re.fullmatch(r"vc[a-z0-9]", ext)
-    if entry.get("path") and not native and ext not in {"txt", "md", "csv", "pdf", "pan", "ond", "xlsx", "png", "jpg", "jpeg"}:
-        raise ValueError("Source extension must be TXT, MD, CSV, PDF, PAN, OND, XLSX, PNG, JPEG, PRJ or VCx")
+    if entry.get("path") and not native and ext not in {"txt", "md", "csv", "pdf", "pan", "ond", "xlsx", "dxf", "png", "jpg", "jpeg"}:
+        raise ValueError("Source extension must be TXT, MD, CSV, PDF, PAN, OND, XLSX, DXF, PNG, JPEG, PRJ or VCx")
     if entry.get("path"):
         path, raw = read_attachment(workspace, entry["path"])
     else:
@@ -157,6 +179,8 @@ def _read_source(workspace, entry, report):
         return source, project_blocks(raw, ext, summary)
     if ext == "pdf":
         return source, _pdf_blocks(raw, entry, report)
+    if ext == "dxf":
+        return source, dxf_source_blocks(workspace, path, raw, entry, summary)
     if ext in {"pan", "ond"}:
         return source, [_native_block(workspace, path, raw, source, summary)]
     if ext == "csv" and entry.get("kind") == "weather":
@@ -192,7 +216,7 @@ def _pdf_blocks(raw, entry, report):
     blocks = []
     size = 0
     for page, pdf_page in enumerate(reader.pages, 1):
-        text = pdf_page.extract_text() or ""
+        text = extract_pdf_page_text(pdf_page)
         if not any(char.isalnum() for char in text):
             _warn(report, field, f"PDF page {page} has no extractable text (scan or drawing); review its located transcription.")
             if not by_page[page]:
@@ -296,13 +320,21 @@ def _table_records(rows, source, block):
 
 def _records(block, source, ext):
     for record in _source_records(block, source, ext):
-        if _key(record.label) == "光伏装机容量":
+        label_key = _key(record.label)
+        if label_key in _AMBIGUOUS_CAPACITY_LABELS:
             match = _VALUE.fullmatch(record.value.strip().translate(_DASHES))
-            if match and _key(match["unit"]) in {"mw", "kw", "w"}:
-                raise ValueError(
-                    f"Line {record.line}: Ambiguous capacity unit (bare MW/kW/W on 光伏装机容量): "
-                    "clarify whether this is module STC DC (MWp), inverter nameplate AC (MWac), or grid export limit"
-                )
+            if match:
+                unit = _key(match["unit"])
+                if unit in {"mw", "kw", "w"}:
+                    yield replace(record, label="ambiguous_capacity_kw")
+                    continue
+                if unit in {"mwp", "kwp", "wp"}:
+                    if _LABELS.get(label_key) != "target_dc_kw":
+                        yield replace(record, label="target_dc_kw")
+                        continue
+                elif unit in {"mwac", "kwac", "wac"}:
+                    yield replace(record, label="grid_export_limit_kw")
+                    continue
         yield record
 
 
@@ -329,6 +361,9 @@ def _source_records(block, source, ext):
             group, line = scoped[1].strip(), scoped[2]
         if link := _WIRE.fullmatch(line):
             yield _Record("string_connection", line, block, number, group, source.get("equipment"))
+        elif sld_items := parse_sld_line(line):
+            for sld_field, sld_value in sld_items:
+                yield _Record(sld_field, sld_value, block, number, group, source.get("equipment"))
         elif row := _ROW.fullmatch(line):
             label, unit = _split_label(row[1])
             yield _Record(label, _add_unit(row[2].strip(), unit), block, number, group, source.get("equipment"))

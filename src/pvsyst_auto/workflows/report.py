@@ -34,6 +34,7 @@ from pvsyst_auto.workflows._report_sections import (
     _summarize_csv_for_report,
     _summarize_multi_csv_for_report,
     _try_float,
+    render_design_facts_html,
 )
 def generate_report(*, config: ReportRequest | None = None, **options) -> dict[str, Any]:
     """Generate an engineering report from typed options or legacy keyword arguments."""
@@ -56,6 +57,8 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
         raise ValueError("overwrite, dry_run, and include_3d_layout must be strict booleans")
     if options.layout_preview is not None and not isinstance(options.layout_preview, dict):
         raise ValueError("layout_preview must be an object")
+    if options.design_facts is not None and not isinstance(options.design_facts, dict):
+        raise ValueError("design_facts must be an object")
 
     out_path = workspace_file(options.workspace, "Results", safe_filename(options.output_name, ".html"), ".html") if options.workspace is not None else Path(options.output_name)
     if out_path.exists() and not options.overwrite: raise FileExistsError(f"Report already exists: {out_path.name}; choose a new output_name or set overwrite=true")
@@ -247,6 +250,7 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
             "has_excel_report": excel_path is not None, **shard_meta,
             **({"warnings": list(shard_bundle.reconciliation_warnings)} if shard_bundle and shard_bundle.reconciliation_warnings else {}),
             **({"has_meter_validation": True, "meter_validation_status": meter_bundle.overall_status} if meter_bundle is not None else {}),
+            **({"has_design_facts": True} if options.design_facts is not None else {}),
         }
 
     js_first, js_used = (True if options.plotlyjs == "embed" else "cdn"), False
@@ -515,6 +519,7 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
     if meter_bundle is not None:
         from pvsyst_auto.workflows._report_meter import render_meter_report_html
         meter_html = render_meter_report_html(meter_bundle, language=options.language)
+    design_facts_html = render_design_facts_html(options.design_facts, language=options.language) if options.design_facts is not None else ""
     ranking_section = (
         f"<section class='card'><h2>{html.escape(t['sec_ranking'])}</h2><p class='badge badge-high'>Diagnostic Only — Headline investment ranking suppressed due to red gate blockers.</p></section>"
         if suppress_econ else f"<section class='card'><h2>{html.escape(t['sec_ranking'])}</h2>{ranking_table}</section>"
@@ -538,7 +543,7 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
   @media print {{ body {{ background:#fff; }} .card {{ break-inside:avoid; box-shadow:none; }} }}
 </style></head><body><div class="wrap">
   <header><div><h1>{html.escape(options.title)}</h1><div class="sub">{html.escape(t["subtitle"])} · {html.escape(t["generated_at"])}: {generated} · {html.escape(t["scenarios_count"])}: {len(parsed_scenarios)}{primary_meta}</div></div><span class="badge {badge_cls}">{html.escape(badge_txt)}</span></header>
-  {gate_html}{ab_html}<div class="kpi-grid">{kpi_html}</div>{warn_html}{bess_banner_html}{dual_acct_html}{monthly_cal_html}{meter_html}{shard_html}{charts_html}{ranking_section}<section class="card"><h2>{html.escape(t["sec_diag"])}</h2>{diag_html}</section>
+  {gate_html}{ab_html}<div class="kpi-grid">{kpi_html}</div>{warn_html}{design_facts_html}{bess_banner_html}{dual_acct_html}{monthly_cal_html}{meter_html}{shard_html}{charts_html}{ranking_section}<section class="card"><h2>{html.escape(t["sec_diag"])}</h2>{diag_html}</section>
 </div></body></html>"""
     from pvsyst_auto.workflows.excel_report import publish_staged_report_files
     from pvsyst_auto.workflows.preview_html import render_report_preview_html_staged
@@ -597,6 +602,7 @@ def render_report(options: ReportRequest) -> dict[str, Any]:
         **shard_meta, "best_scenario": None if suppress_econ else best_label,
         **({"verification_gate": active_gate, "confidence_tier": active_gate["confidence_tier"], "allow_investment_conclusion": active_gate["allow_investment_conclusion"]} if active_gate else {}),
         **({"has_meter_validation": True, "meter_validation_status": meter_bundle.overall_status, "meter_validation": meter_bundle.to_dict()} if meter_bundle is not None else {}),
+        **({"has_design_facts": True} if options.design_facts is not None else {}),
         **({"warnings": all_w} if all_w else {}),
     }
     from pvsyst_auto.workflows.sld_export import maybe_export_report_sld

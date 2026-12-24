@@ -5,6 +5,7 @@ from typing import Annotated, Any, Literal
 from pydantic import Field, StrictBool, StrictInt, StrictStr, model_validator
 
 from pvsyst_auto.api._schema_base import StrictNum, _StrictModel, _STRICT_CONFIG as _STRICT_CONFIG
+from pvsyst_auto.api.schemas_facts import DesignSources
 from pvsyst_auto.contracts.layout import PhysicalLayout
 
 
@@ -325,7 +326,7 @@ class HouseElectricalBasis(_StrictModel):
     max_dc_ac_ratio: Annotated[StrictNum, Field(gt=0.5, le=2.5)] | None = None
 
 class HouseTaskRequest(_StrictModel):
-    """3D house task spec: house mesh, PV layout/auto_layout, optional source, and run options."""
+    """3D house task spec: house mesh, layout/auto_layout, design_sources, and run options."""
     purpose: Literal["new_design", "as_built"] = Field(default="new_design", description="new_design or as_built.")
     weather_manifest_name: StrictStr | None = Field(default=None, description="Prepared *_weather.json.")
     source_project: StrictStr | None = None
@@ -337,15 +338,16 @@ class HouseTaskRequest(_StrictModel):
     anchor_azimuth_deg: StrictNum | None = None
     orientations: Annotated[list[SynthesisOrientationSpec], Field(min_length=1, max_length=64)] | None = None
     subarrays: Annotated[list[SynthesisSubArraySpec], Field(min_length=1, max_length=64)] | None = None
-    new_project: StrictStr
-    variant_name: StrictStr
-    year: StrictInt
+    new_project: StrictStr = ""
+    variant_name: StrictStr = "VC0"
+    year: StrictInt | None = None
+    design_sources: DesignSources | None = None
     house: MeshHouseSpec | None = None
     layout: NamedPVTablesLayout | PlacedPVTableLayout | None = None
     auto_layout: RoofAutoLayoutSpec | None = None
     physical_layout: PhysicalLayout | None = None
     delivery_zip: StrictStr | None = Field(
-        default=None, description="Fresh bare .zip name for inline greenfield handover; inspect delivery.package_complete.")
+        default=None, description="Fresh bare .zip for inline greenfield handover; check delivery.package_complete.")
     obstacles: Annotated[list[ObstacleSpec], Field(min_length=1, max_length=64)] | None = None
     string_layout: StringLayoutBinding | None = None
     module_geometry: ModuleGeometry | None = None
@@ -353,18 +355,26 @@ class HouseTaskRequest(_StrictModel):
     report_pdf: StrictBool | None = None
     shading_mode: Literal["linear", "module_layout"] | None = None
     roof_evidence: RoofEvidence | None = Field(
-        default=None, description="Source-backed roof/obstacle survey; native run alone is not survey proof.")
+        default=None, description="Source-backed obstacle survey; native run is not survey proof.")
     soiling: StrictNum | Annotated[list[StrictNum], Field(min_length=12, max_length=12)] | None = Field(
-        default=None, description="Optional project-array soiling loss in percent, constant or January–December.")
+        default=None, description="Soiling loss (%), scalar or 12 monthly.")
     electrical_basis: HouseElectricalBasis | None = None
     wiring_mode: Literal["existing", "shade_aware_native"] | None = Field(
-        default=None, description="'shade_aware_native' requires whole-string tables (multiples of NModSerie); 'existing' allows cross-table strings.")
+        default=None, description="shade_aware_native: NModSerie whole-string; existing: cross-table.")
     edit: dict[str, Any] | None = None
     scene_import_method: Literal["native"] | None = None
     allow_window_creation: StrictBool | None = None
 
     @model_validator(mode="after")
     def _validate_source_or_zero_template(self):
+        if self.design_sources is not None and self.design_sources.inspect_only:
+            return self
+        defer_to_sources = self.design_sources is not None
+        if not defer_to_sources:
+            if not self.new_project.strip():
+                raise ValueError("new_project is required")
+            if self.year is None:
+                raise ValueError("year is required")
         has_proj, has_var = self.source_project is not None, self.source_variant is not None
         synth_fields = [name for name in ("site_name", "met_name", "pan_name", "ond_name", "anchor_azimuth_deg", "orientations", "subarrays", "electrical_basis") if getattr(self, name) is not None]
         if has_proj != has_var:
@@ -372,7 +382,7 @@ class HouseTaskRequest(_StrictModel):
         if has_proj and synth_fields:
             raise ValueError("Zero-template synthesis fields cannot be combined with source_project/source_variant: " + ", ".join(synth_fields))
         has_weather_manifest = bool((self.weather_manifest_name or "").strip())
-        if not has_proj and not has_weather_manifest and (not (self.site_name or "").strip() or not (self.met_name or "").strip()):
+        if not defer_to_sources and not has_proj and not has_weather_manifest and (not (self.site_name or "").strip() or not (self.met_name or "").strip()):
             raise ValueError("Zero-template house task requires non-empty site_name (.SIT) and met_name (.MET) or weather_manifest_name when source_project/source_variant are omitted")
         if self.physical_layout is not None:
             if has_proj or self.house is None or any(x is not None for x in (self.layout, self.string_layout, self.auto_layout,
@@ -381,7 +391,7 @@ class HouseTaskRequest(_StrictModel):
         elif self.auto_layout is not None:
             if self.layout is not None or self.string_layout is not None:
                 raise ValueError("auto_layout cannot be combined with explicit layout or string_layout")
-        elif self.house is None or self.layout is None:
+        elif not defer_to_sources and (self.house is None or self.layout is None):
             raise ValueError("Provide either auto_layout or both house and layout")
         return self
 class ConstantNativeLoad(_StrictModel):

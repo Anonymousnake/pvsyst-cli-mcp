@@ -86,6 +86,18 @@ def resolve_project_inputs(store, spec, *, manifest=None):
     if placement or routes:
         report['binding_sha256'] = hashlib.sha256(json.dumps([report['binding_sha256'], placement, routes,
             report.get('asset_summary')],sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
+    if spec.get('scope') == 'roof_house':
+        if (
+            spec.get('auto_layout')
+            or spec.get('layout')
+            or spec.get('physical_layout')
+            or not report.get('topology')
+        ):
+            report['questions'] = [
+                q for q in report.get('questions', [])
+                if not (isinstance(q, dict) and q.get('field') == 'subarrays'
+                        and q.get('message') == 'Map the extracted wiring manually for this design scope.')
+            ]
     if raw or network:
         decision_brief(spec, report)
     return spec, report
@@ -175,8 +187,51 @@ def bind_source_evidence(report, spec, components):
         raise ValueError('Unresolved as-built equipment connections')
 
 
+def _compact_decisions(decisions):
+    if not isinstance(decisions, dict):
+        return None
+    out = {}
+    for field, item in list(decisions.items())[:80]:
+        if isinstance(item, dict):
+            entry = {k: item[k] for k in ('fact', 'level') if k in item and item[k] is not None}
+            if entry:
+                out[field] = entry
+        elif isinstance(item, str):
+            out[field] = item
+    return out
+
+
+def _redacted_sources(sources):
+    if not isinstance(sources, list):
+        return []
+    return [
+        {k: src[k] for k in ('id', 'kind', 'format', 'sha256') if k in src and src[k] is not None}
+        for src in sources[:50]
+        if isinstance(src, dict)
+    ]
+
+
 def summarize_sources(report):
-    return {**{k:report[k] for k in ('issues','warnings','questions','review_required','selection','topology',
-                                     'groups','verified_totals','capacity_difference_kw','network_summary','device_check','asset_summary','routing_summary','decision_summary','loss_decisions','manifest','equipment_matches','applied','binding_sha256','wiring_search','wiring_constraints','requested_target_dc_kw') if k in report},
-            'source_count':len(report['sources']), 'fact_count':len(report['facts']),
-            'conflicts': report['conflicts'][:20], 'conflict_count':len(report['conflicts'])}
+    raw_sources = report.get('sources') or []
+    raw_conflicts = report.get('conflicts') or []
+    summary = {
+        **{k: report[k] for k in (
+            'issues', 'warnings', 'questions', 'review_required', 'selection', 'topology',
+            'groups', 'verified_totals', 'capacity_difference_kw', 'network_summary', 'device_check',
+            'asset_summary', 'routing_summary', 'decision_summary', 'top_decision_question',
+            'loss_decisions', 'manifest', 'equipment_matches', 'applied', 'binding_sha256',
+            'wiring_search', 'wiring_constraints', 'requested_target_dc_kw',
+        ) if k in report},
+        'sources': _redacted_sources(raw_sources),
+        'source_count': len(raw_sources) if isinstance(raw_sources, list) else int(report.get('source_count', 0)),
+        'fact_count': len(report['facts']) if isinstance(report.get('facts'), list) else int(report.get('fact_count', 0)),
+        'conflicts': raw_conflicts[:20] if isinstance(raw_conflicts, list) else [],
+        'conflict_count': len(raw_conflicts) if isinstance(raw_conflicts, list) else int(report.get('conflict_count', 0)),
+    }
+    if 'conflict_impacts' in report and isinstance(report['conflict_impacts'], list):
+        summary['conflict_impacts'] = report['conflict_impacts'][:10]
+    if 'decisions' in report:
+        compact_dec = _compact_decisions(report['decisions'])
+        if compact_dec is not None:
+            summary['decisions'] = compact_dec
+    return summary

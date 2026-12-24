@@ -18,14 +18,26 @@ _LABELS = {
     "PMaxOUT": rf"{_MAX}\s+(?:(?:ac|output)\s+)+(?:active\s+)?power|最大(?:交流)?(?:输出)?有功功率|最大(?:交流)?输出功率",
     "apparent": rf"{_MAX}\s+(?:ac\s+)?(?:output\s+)?apparent\s+power|最大(?:交流)?(?:输出)?视在功率",
     "VAbsMax": rf"{_MAX}\s+(?:(?:\(?dc\)?\s+)?input|dc)\s+voltage|最大(?:直流)?输入电压",
+    "nom_dc_v": r"(?:rated|nominal)\s+(?:dc\s+input|dc|input)\s+voltage|(?:额定|标称)(?:直流)?输入电压|(?:额定|标称)直流(?:工作)?电压",
     "VOutConv": r"(?:rated|nominal)\s+(?:ac\s+)?(?:output\s+|grid\s+)?voltage|grid\s+voltage|ac\s+output\s+voltage|(?:额定|标称)(?:交流)?(?:电网|输出|并网)?电压",
     "range": r"(?:mppt?|mpp tracker)\s*(?:operating\s+|working\s+)?voltage\s+(?:range|window)|(?:operating\s+)?voltage range of mppt|mppt?\s*(?:工作|跟踪)?电压范围",
     "EfficMax": rf"(?:{_MAX}|peak)\s+(?:inverter\s+|conversion\s+)?eff(?:iciency|\.)?|(?:最高|最大)(?:转换)?效率",
     "EfficEuro": r"(?:cec\s*/\s*)?euro(?:pean)?\.?\s*(?:/\s*cec\s+)?(?:weighted\s+)?eff(?:iciency|\.)?|weighted efficiency\s*\(euro(?:pean)?\)|欧洲(?:加权)?效率",
     "NbMPPT": r"(?:number|no\.?)\s+of\s+(?:independent\s+)?mpp(?:t)?(?:\s+trackers?|s)?|mppt\s+(?:tracker\s+)?count|mppt\s*(?:数量|路数|个数|数)|独立mppt路数",
-    "NbInputs": r"(?:number|no\.?)\s+of\s+(?:dc\s+)?inputs|(?:total\s+)?dc\s+inputs|(?:dc\s+)?input\s+count",
+    "in_per_mppt": (
+        rf"(?:{_MAX}\s+)?(?:(?:number|no\.?)\s+of\s+)?(?:dc\s+|pv\s+|input\s+)?(?:inputs?|strings?)\s*(?:per|/)\s*mppt"
+        rf"|每路\s*mppt\s*(?:最大)?(?:输入)?(?:组串|输入)(?:数|路数)|(?:最大)?(?:输入)?组串数\s*/\s*mppt"
+    ),
+    "NbInputs": (
+        r"(?:(?:max(?:imum)?\.?\s+)?(?:number|no\.?)\s+of\s+(?:dc\s+)?(?:input\s+strings?|inputs?))"
+        r"|(?:total\s+)?dc\s+inputs|(?:dc\s+)?input\s+count|(?:最大)?(?:直流)?输入(?:路数|组串数|总数)|直流组串数"
+    ),
     "VMppMin": r"minimum\s+mppt\s+voltage",
     "VMPPMax": r"maximum\s+mppt\s+voltage",
+    "isc_per": (
+        rf"(?:{_MAX}\s+)?(?:dc\s+|pv\s+|input\s+)?(?:short[- ]?circuit\s+current|isc(?:\s+pv)?)\s*(?:\(\s*)?(?:per|/)\s*mppt(?:\s*\))?"
+        rf"|每路\s*mppt\s*(?:最大)?短路电流|最大短路电流\s*(?:/|每路)\s*mppt"
+    ),
     "per": rf"{_MAX}\s+(?:dc\s+)?(?:input\s+)?current\s*(?:per|/)\s*mppt|每路\s*mppt\s*最大输入电流",
     "IDCMax": rf"{_MAX}\s+(?:total\s+(?:dc\s+)?input|dc(?:\s+input)?)\s+current|{_MAX}\s+input\s+current(?=\s*\(\s*idcmax\s*\))|最大(?:直流)?总输入电流|最大(?:直流)?输入总电流",
     "phases": r"(?:number|no\.?)\s+of\s+phases|(?:ac\s+|grid\s+|output\s+)?phases?(?=\s*(?:[:=：|]|\d))|相数",
@@ -34,18 +46,34 @@ _ROWS = re.compile("|".join(f"(?P<{k}>{v}|{k})" for k, v in _LABELS.items()), re
 _LIMITS = {
     "PNomConv": ("kW", 0.1, 10000), "PMaxOUT": ("kW", 0.1, 12000),
     "apparent": ("kVA", 0.1, 12000), "VAbsMax": ("V", 400, 2000),
+    "nom_dc_v": ("V", 100, 1800),
     "VOutConv": ("V", 110, 1200), "VMppMin": ("V", 10, 2000),
     "VMPPMax": ("V", 50, 2000), "EfficMax": ("%", 85, 99.9),
-    "EfficEuro": ("%", 85, 99.9), "NbMPPT": ("count", 1, 64), "NbInputs": ("count", 1, 2048),
-    "IDCMax": ("A", 10, 20000), "per": ("A", 1, 2000), "phases": ("count", 1, 3),
+    "EfficEuro": ("%", 85, 99.9), "NbMPPT": ("count", 1, 64),
+    "in_per_mppt": ("count", 1, 64), "NbInputs": ("count", 1, 2048),
+    "IDCMax": ("A", 10, 20000), "per": ("A", 1, 2000),
+    "isc_per": ("A", 1, 3000), "phases": ("count", 1, 3),
 }
 _NUM = r"(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:[.,]\d+)?)"
 # The shared binder is authoritative about dimensional words in count phrases.
 _COUNT = rf"(?:[A-Za-z]+(?:-[A-Za-z]+)* ){{0,2}}(?:MPPT trackers?|{_COUNT_WORD.pattern})"
-_UNIT = rf"(?:k?VA(?!c)|k?W|V(?:ac|dc)?|%|A|{_COUNT}|路|个)(?![a-z])"
+_UNIT = rf"(?:k?VA(?!c)|k?W|V(?:ac|dc)?|%|A|{_COUNT}|路|个|串)(?![a-z])"
 _WIRING = (r"(?:(?:[13]|single|three)[ \-\u2010\u2011\u2013]+phase|3\s*[WP]\s*\+\s*N\s*\+\s*PE|"
            r"3\s*/\s*N\s*/\s*PE|L1\s*/\s*L2\s*/\s*L3|50\s*/\s*60\s*Hz)")
 _GRID_SUFFIX = re.compile(rf"(\d\s*V(?:ac)?)(?:[\s,，]+(?:\(\s*{_WIRING}\s*\)|{_WIRING}))+(?=\s*(?:[|;]|$))", re.I)
+_TEMP_RATING_SUFFIX = re.compile(
+    r"(\d(?:\s*k?(?:W|VA))?)[\s,，]*(?:"
+    r"(?:@|at)\s*[+-]?\d+(?:[.,]\d+)?\s*(?:°\s*C|℃|deg\s*C|C\b|°\s*F|℉)"
+    r"|[(\（]\s*(?:(?:@|at)\s*)?[+-]?\d+(?:[.,]\d+)?\s*(?:°\s*C|℃|deg\s*C|°\s*F|℉)\s*[)\）]"
+    r")(?=\s*(?:[|;]|$))",
+    re.I,
+)
+_PER_MPPT_PAREN = re.compile(
+    r"\s*[(\（]\s*(?:(\d+)\s*(?:(?:dc\s+|pv\s+)?(?:inputs?|strings?|路|串)\s*)?(?:per|/)\s*mppt"
+    r"|每路\s*mppt\s*(\d+)\s*(?:路|串)?)\s*[)\）]\s*$",
+    re.I,
+)
+_NON_MODEL_STD = re.compile(r"^(?:IEC|IEEE|ISO|UL|EN|VDE|DIN|ANSI|NEMA|GB|NB)\d*-", re.I)
 _PHASE_LITERAL = re.compile(r"(?<![\w.+-])([13])(?:\s*[-\u2010\u2011\u2013]\s*|\s+)(phases?)\b", re.I | re.ASCII)
 _PHASE_INFERRED = re.compile(
     r"(?<![\w-])(?:(?P<p3>three[ -]+phase|3\s*[WP]\s*\+\s*N\s*\+\s*PE|"
@@ -90,11 +118,17 @@ def _cells(key, tail, row):
     # Ignore wiring notation, not extra voltage choices.
     if key == "VOutConv":
         tail = _GRID_SUFFIX.sub(r"\1", tail)
-    # Strip only a parenthesized label alias before its delimiter. Numeric cells
-    # still have to consume the entire remainder and carry the correct unit.
-    alias = re.match(r"\s*\(([A-Za-z][A-Za-z0-9 _.-]{0,29})\)\s*[:：=]", tail)
+    elif key in ("PNomConv", "PMaxOUT", "apparent"):
+        tail = _TEMP_RATING_SUFFIX.sub(r"\1", tail)
+    # Strip only a same-field alias (parenthesized or bilingual duplicate) before its delimiter.
+    # Numeric cells still have to consume the entire remainder and carry the correct unit.
+    alias = re.match(
+        r"\s*(?:[(（]\s*([^)）]{1,45})\s*[)）]|[/／]\s*([^|:=：\n\d]{2,45})"
+        r"|[ \t]+([\u4e00-\u9fff][^\d|:=：\n]{1,30})|[ \t]+([A-Za-z][A-Za-z0-9 ._-]{2,45}))\s*(?=[|:=：])",
+        tail,
+    )
     if alias:
-        name = alias[1].strip()
+        name = (alias[1] or alias[2] or alias[3] or alias[4]).strip()
         same_field = re.fullmatch(rf"(?:{_LABELS[key]}|{key})", name, re.I)
         if same_field or (key == "PNomConv" and name.casefold() == "pnom"):
             tail = tail[alias.end():]
@@ -140,9 +174,10 @@ def _cells(key, tail, row):
 def _headers(text):
     headers = {}
     for n, row in enumerate(text.splitlines()):
-        names = _MODEL.findall(row)
-        if not names and re.match(r"\s*(?:model|型号)", row, re.I):
-            names = re.findall(r"\b(?=[A-Z0-9.-]*\d)[A-Z][A-Z0-9._-]{2,}\b", row, re.I)
+        names = [m for m in _MODEL.findall(row) if not _NON_MODEL_STD.match(m)]
+        if not names and re.match(r"\s*(?:model|(?:产品|逆变器)?型号)", row, re.I):
+            names = [m for m in re.findall(r"\b(?=[A-Z0-9.-]*\d)[A-Z][A-Z0-9._-]{2,}\b", row, re.I)
+                     if not _NON_MODEL_STD.match(m)]
         if names:
             headers[n] = names
     return headers
@@ -253,7 +288,29 @@ def extract_ond(text: str, model: str | None = None):
                 continue
         if key == "IDCMax":
             # Allow a trailing parenthetical per-MPPT note when a total current value precedes it, e.g. "66 A (33 A per MPPT)".
-            tail = re.sub(r"\s*\([^)]*(?:per|/|每|mppt)[^)]*\)\s*$", "", tail, flags=re.I)
+            tail = re.sub(r"\s*[(\（][^)\）]*(?:per|/|每|mppt)[^)\）]*[)\）](?=\s*(?:[|;]|$))", "", tail, flags=re.I)
+        extra_per_mppt: list[tuple[Hit,]] | None = None
+        if key == "NbInputs":
+            raw_in = tail.strip(" :=：|\t")
+            in_parts = [p.strip() for p in re.split(r"[|;]", raw_in)] if ("|" in raw_in or ";" in raw_in) else [raw_in]
+            cleaned_parts: list[str] = []
+            per_raws: list[str | None] = []
+            found_paren = False
+            for part in in_parts:
+                m_per = _PER_MPPT_PAREN.search(part)
+                if m_per and part[:m_per.start()].strip():
+                    found_paren = True
+                    cleaned_parts.append(part[:m_per.start()].strip())
+                    per_raws.append(m_per.group(1) or m_per.group(2))
+                else:
+                    cleaned_parts.append(part)
+                    per_raws.append(None)
+            if found_paren:
+                tail = " | ".join(cleaned_parts)
+                if all(v is not None for v in per_raws):
+                    extra_per_mppt = _cells("in_per_mppt", " | ".join(str(v) for v in per_raws), row)
+                elif len(in_parts) == len(columns) and len(indices) == 1 and per_raws[indices[0]] is not None:
+                    extra_per_mppt = _cells("in_per_mppt", str(per_raws[indices[0]]), row)
         if key in ("IDCMax", "NbInputs") and re.search(r"per|/|每|mppt", tail, re.I):
             continue
         cells = _cells(key, tail, row)
@@ -270,6 +327,19 @@ def extract_ond(text: str, model: str | None = None):
                 ambiguous.add(field)
             else:
                 fields[field] = candidates[0]
+        if extra_per_mppt:
+            p_cells = extra_per_mppt
+            if len(p_cells) == len(columns) and len(indices) == 1:
+                p_cells = [p_cells[indices[0]]]
+            elif len(p_cells) > 1 and len(p_cells) != len(columns):
+                p_cells = []
+            p_cands = [cell[0] for cell in p_cells]
+            if "in_per_mppt" in fields:
+                p_cands.append(fields["in_per_mppt"])
+            if not p_cells or len({hit[0] for hit in p_cands}) != 1:
+                ambiguous.add("in_per_mppt")
+            else:
+                fields["in_per_mppt"] = p_cands[0]
     phase_vals = col_phase_vals if col_phase_vals else global_phase_vals
     phase_hits = col_phase_hits if col_phase_vals else global_phase_hits
     if len(phase_vals) == 1:
@@ -290,6 +360,12 @@ def extract_ond(text: str, model: str | None = None):
         meta["max_input_current_per_mppt_a"] = amps
         if "NbMPPT" in fields:
             meta["inferred_total_idc_max_a"] = round(amps * fields["NbMPPT"][0], 2)
+    if "isc_per" in fields:
+        meta["max_isc_per_mppt_a"] = fields.pop("isc_per")[0]
+    if "in_per_mppt" in fields:
+        meta["inputs_per_mppt"] = int(fields.pop("in_per_mppt")[0])
+    if "nom_dc_v" in fields:
+        meta["nominal_dc_voltage_v"] = fields.pop("nom_dc_v")[0]
     # Apparent power isn't active power. Keep its own evidence, never relabel VA as W.
     if "apparent" in fields:
         value, unit, row, raw, token = fields.pop("apparent")

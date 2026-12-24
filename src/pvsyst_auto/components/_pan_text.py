@@ -125,7 +125,7 @@ def _details(text: str) -> tuple[dict[str, _FieldHit], dict[str, Any]]:
 
     # Half-cut cell count e.g. 144 half-cut cells -> record metadata (not derived verbatim declaration that fails strict citation)
     m_cell = re.search(r"\b(144|132|120|108|156)\s*(?:half[- ]?cut|cells|\(\s*2\s*[×x]\s*\d+\s*\))", text, re.I)
-    m_cell = m_cell or re.search(r"(?:number of cells|cell count|no\.? of cells|cell arrangement)\D{0,10}(144|132|120|108|156)\b", text, re.I)
+    m_cell = m_cell or re.search(r"(?:number of cells|cell count|no\.? of cells|cell arrangement|电池片(?:数量|排列)?)\D{0,10}(144|132|120|108|156)\b", text, re.I)
     if m_cell:
         tot_c = int(m_cell.group(1))
         meta["cell_count"] = tot_c
@@ -144,44 +144,121 @@ def _details(text: str) -> tuple[dict[str, _FieldHit], dict[str, Any]]:
 
 
 _LABELS = {
-    "Vmp": (r"vmpp?|voltage at (?:maximum|max\.?) power|(?:maximum|max\.?) power voltage|工作电压", "V", 10, 120),
-    "Imp": (r"impp?|current at (?:maximum|max\.?) power|(?:maximum|max\.?) power current|工作电流", "A", 1, 35),
+    "Vmp": (r"vmpp?|voltage at (?:maximum|max\.?) power|(?:maximum|max\.?) power voltage|最大功率点?电压|最佳工作电压|工作电压", "V", 10, 120),
+    "Imp": (r"impp?|current at (?:maximum|max\.?) power|(?:maximum|max\.?) power current|最大功率点?电流|最佳工作电流|工作电流", "A", 1, 35),
     "Voc": (r"voc|open[- ]?circuit voltage|开路电压", "V", 12, 150),
     "ISC": (r"isc|short[- ]?circuit current|短路电流", "A", 1, 40),
-    "PNom": (r"p(?:max|nom|mpp?)|(?:maximum|max\.?|rated|nominal|peak) power|power (?:bin|class|output)|峰值功率|标称功率", "W", 50, 1200),
+    "PNom": (r"p(?:max|nom|mpp?)|(?:maximum|max\.?|rated|nominal|peak) power|power (?:bin|class|output)|最大功率|峰值功率|标称功率", "W", 50, 1200),
 }
 _ROW = re.compile("|".join(f"(?P<{k}>{v[0]})" for k, v in _LABELS.items()), re.I)
 _CELL = re.compile(r"(\d+(?:[.,]\d+)?)(?:\s*(Wp?|V|A)\b)?", re.I)
 _MODEL = re.compile(r"(?<![\w.-])(?=[A-Z0-9./_-]*\d)[A-Z][A-Z0-9./_-]{2,}", re.I | re.ASCII)
-_OTHER = re.compile(r"\b(?:nmot|noct|rear(?:[- ]side)?|bifacial)\b|背面|双面增益", re.I)
+_NON_MODEL_TOKEN = re.compile(
+    r"^(?:IEC|IEEE|ISO|UL|EN|VDE|DIN|ANSI|NEMA|TUV|IP|MC|AM|CLASS|TYPE)[- ]?\d",
+    re.I,
+)
+_NON_MODEL_ROW = re.compile(
+    r"^(?:certif|standard|junction|connector|cable|glass|frame|warranty|pack|loading|"
+    r"operating|mechanical|safety|fire|protection|bifacial|cell|dimension|weight|temp|"
+    r"认证|标准|接线盒|连接器|质保|尺寸|重量|机械)",
+    re.I,
+)
+_OTHER = re.compile(
+    r"\b(?:nmot|noct|bnpi|bstc|rear[- ]?(?:side|gain|power)|bifacial\s+(?:gain|power|output|characteristics|electrical))\b|背面|双面增益",
+    re.I,
+)
 _STC = re.compile(r"\bstc\b|standard test conditions|标准测试条件", re.I)
+_NON_STC = re.compile(r"\bnon[- ]?stc\b", re.I)
+_COND_TOKEN = re.compile(r"^(?:STC|NOCT|NMOT|BNPI|BSTC)$", re.I)
+_INTERLEAVED_LABEL = re.compile(
+    r"^(?:(?:testing|test|operating)?\s*conditions?|item|parameter|unit|测试条件|项目|单位)[\s:：]*",
+    re.I,
+)
+_PREFIX_REJECT = re.compile(
+    r"coeff(?:icient)?|temp(?:erature)?|tolerance|公差|温度系数|[%+±~]|[-−]$",
+    re.I,
+)
+
+
+def _parse_interleaved_header(row: str, n_cols: int) -> tuple[int, int] | None:
+    """Detect interleaved sub-header like 'Testing Condition | STC | NOCT | STC | NOCT' -> (stride, stc_offset)."""
+    if "|" in row:
+        parts = [p.strip() for p in row.split("|") if p.strip()]
+        idx = 0
+        while idx < len(parts) and idx < 2 and not _COND_TOKEN.match(parts[idx]):
+            if re.search(r"[\d.,;]", parts[idx]) or len(parts[idx]) > 35:
+                return None
+            idx += 1
+        tokens = parts[idx:]
+    else:
+        rest = _INTERLEAVED_LABEL.sub("", row).strip()
+        tokens = rest.split()
+    if len(tokens) < 2 or not all(_COND_TOKEN.match(tok) for tok in tokens):
+        return None
+    norm = [tok.upper() for tok in tokens]
+    if "STC" not in norm or all(tok == "STC" for tok in norm):
+        return None
+    if n_cols >= 1:
+        if len(norm) % n_cols != 0:
+            return None
+        stride = len(norm) // n_cols
+        if stride < 2:
+            return None
+        groups = [norm[i * stride : (i + 1) * stride] for i in range(n_cols)]
+    else:
+        stride = next((s for s in range(2, len(norm)) if len(norm) % s == 0 and norm == norm[:s] * (len(norm) // s)), 0)
+        if stride < 2:
+            return None
+        groups = [norm[i * stride : (i + 1) * stride] for i in range(len(norm) // stride)]
+    offsets = {tuple(i for i, tok in enumerate(g) if tok == "STC") for g in groups}
+    if len(offsets) != 1:
+        return None
+    stc_positions = next(iter(offsets))
+    if len(stc_positions) != 1:
+        return None
+    return stride, stc_positions[0]
 
 
 def _rows(text):
     enabled = True
-    columns = []
+    columns: list[str] = []
+    sub_layout: tuple[int, int] = (1, 0)
     for line in text.splitlines():
         row = line.strip(" \t|*#")
-        other = _OTHER.search(row)
-        if other and not (other[0].lower() == "bifacial" and re.search(r"module|glass", row, re.I)):
-            enabled = False
-            continue
-        if _STC.search(row):
+        interleaved = _parse_interleaved_header(row, len(columns))
+        if interleaved is not None:
             enabled = True
+            sub_layout = interleaved
+            continue
+        has_stc = bool(_STC.search(row)) and not bool(_NON_STC.search(row))
+        has_other = bool(_OTHER.search(row))
+        if has_other and not has_stc:
+            enabled = False
+            sub_layout = (1, 0)
+            continue
+        if has_stc:
+            enabled = True
+            if not has_other:
+                sub_layout = (1, 0)
             row = re.sub(r"^STC[\s:|]+", "", row, flags=re.I)
         if not enabled:
             continue
         # A model heading may itself consist solely of printed power bins.
-        numeric = re.match(r"^(?:module\s+)?(?:models?|type|型号)[\s:|]*(?=\d{3}\b)", row, re.I)
+        numeric = re.match(r"^(?:module\s+)?(?:models?|type|(?:组件|产品)?型号)[\s:|：]*(?=\d{3}\b)", row, re.I)
         if numeric:
             row = row[numeric.end():]
         label = _ROW.match(row)
         if not label:
-            names = _MODEL.findall(row)
-            model_row = bool(re.match(r"(?:module\s+)?(?:models?|type|型号)", row, re.I))
-            labeled_attr = bool(re.match(r"^[A-Za-z][A-Za-z0-9 /-]*\s*[:：]", row)) and not model_row
+            model_row = bool(re.match(r"(?:module\s+)?(?:models?|type|(?:组件|产品)?型号)", row, re.I))
+            raw_names = _MODEL.findall(row)
+            names = raw_names if model_row else [n for n in raw_names if not _NON_MODEL_TOKEN.match(n)]
+            labeled_attr = (
+                (bool(re.match(r"^[A-Za-z][A-Za-z0-9 /-]*\s*[:：]", row)) or bool(_NON_MODEL_ROW.match(row)))
+                and not model_row
+            )
             if (len(names) > 1 and not labeled_attr) or (names and model_row):
                 columns = names
+                sub_layout = (1, 0)
                 continue
             if not numeric and not (re.match(r"^\d{3}(?:\b|W)", row, re.I) and re.search(r"Wp?\b", row, re.I)):
                 continue
@@ -191,7 +268,7 @@ def _rows(text):
         if not cells or len(cells) > 64:
             continue
         prefix = tail[:cells[0].start()]
-        if re.search(r"coefficient|temperature|tolerance|[%+-]", prefix, re.I):
+        if _PREFIX_REJECT.search(prefix):
             continue
         if any(tail[a.end():b.start()].strip() not in ("", "|", ";") for a, b in zip(cells, cells[1:])):
             continue
@@ -200,7 +277,7 @@ def _rows(text):
         hits = []
         _, unit, lo, hi = _LABELS[key]
         valid_units = ("W", "WP") if unit == "W" else (unit,)
-        heading = re.search(r"\b(Wp?|V|A)\b", prefix, re.I)
+        heading = re.search(r"\b(W[pP]?|[VA])\b", prefix)
         if heading and heading[1].upper() not in valid_units:
             continue
         for cell in cells:
@@ -211,15 +288,18 @@ def _rows(text):
             else:
                 # Preserve units printed only in headings as context, never as inline evidence.
                 hits.append((value, unit, line.strip(), raw, token or ""))
-        yield columns, key, hits
+        yield columns, key, hits, sub_layout, bool(heading)
 
 
 def extract_pan(text: str, model: str | None = None) -> tuple[dict[str, _FieldHit], dict[str, Any]]:
     fields, meta = _details(text)
     rows = list(_rows(text))
-    names = {n.casefold(): n for group, _, _ in rows for n in group}
+    names = {n.casefold(): n for group, _, _, _, _ in rows for n in group}
     selected = names.get(model.strip().casefold()) if model else None
-    multi = len(names) > 1 or any(len(group) > 1 or len(cells) > 1 for group, _, cells in rows)
+    multi = len(names) > 1 or any(
+        len(group) > 1 or (len(cells) > stride if stride > 1 else len(cells) > 1)
+        for group, _, cells, (stride, _), _ in rows
+    )
     if not selected and len(names) == 1 and not multi:
         selected = next(iter(names.values()))
     errors = []
@@ -234,7 +314,14 @@ def extract_pan(text: str, model: str | None = None) -> tuple[dict[str, _FieldHi
     index = 0
     bins = []
     if multi and not names:
-        bins = next((cells for _, key, cells in rows if key == "PNom" and len(cells) > 1), [])
+        for _, key, cells, (stride, stc_offset), _ in rows:
+            if key == "PNom" and len(cells) > stride:
+                bins = (
+                    [cells[i * stride + stc_offset] for i in range(len(cells) // stride)]
+                    if stride > 1 and len(cells) % stride == 0
+                    else cells
+                )
+                break
         codes = set(re.findall(r"(?<!\d)\d{2,4}(?!\d)", model or ""))
         matches = [i for i, hit in enumerate(bins) if hit and f"{hit[0]:g}" in codes]
         if len(matches) != 1:
@@ -242,8 +329,9 @@ def extract_pan(text: str, model: str | None = None) -> tuple[dict[str, _FieldHi
             return fields, meta
         index = matches[0]
 
-    electrical = {}
-    for group, key, cells in rows:
+    electrical: dict[str, _FieldHit] = {}
+    heading_unit_keys: dict[str, bool] = {}
+    for group, key, cells, (stride, stc_offset), has_heading_unit in rows:
         if group:
             indices = [i for i, n in enumerate(group) if selected and n.casefold() == selected.casefold()]
             if not indices:
@@ -252,16 +340,28 @@ def extract_pan(text: str, model: str | None = None) -> tuple[dict[str, _FieldHi
                 errors.append("Duplicate model column")
                 break
             index = indices[0]
-        if len(cells) != (len(group) or len(bins) or 1):
+        expected_base = len(group) or len(bins) or 1
+        if stride > 1 and len(cells) == expected_base * stride:
+            cell_idx = index * stride + stc_offset
+        elif len(cells) == expected_base:
+            cell_idx = index
+        else:
             errors.append(f"{key}: column count does not match header")
             continue
         if meta["selected_model_column"] is None:
             meta["selected_model_column"] = index
-        hit = cells[index]
+        hit = cells[cell_idx]
         if not hit or (key in electrical and hit[0] != electrical[key][0]):
             errors.append(f"{key}: invalid or conflicting STC values")
         elif key not in electrical or hit[4]:
             electrical[key] = hit
+            heading_unit_keys[key] = has_heading_unit and not bool(hit[4])
+    if multi and meta["selected_model_column"] is not None:
+        meta["table_column_preview"] = {
+            "selected_model": selected,
+            "column_index": meta["selected_model_column"],
+            "heading_unit_fields": sorted(k for k, is_h in heading_unit_keys.items() if is_h),
+        }
     if not errors:
         fields.update(electrical)
     return fields, meta

@@ -330,3 +330,201 @@ def _diagnose_members(paths: list[Path], stats: dict[str, Any], **kwargs: Any) -
         "needs_review": any(m.get("needs_review") for m in members),
         "finding_count": len(findings), "findings": findings, "weighted_pr": stats.get("overall_weighted_pr"),
     }
+
+
+_DF_PRIORITY_ORDER = {"blocker": 0, "critical": 0, "high": 0, "conflict": 1, "input": 2, "medium": 2, "review": 3, "info": 4}
+_DF_BADGE_CLASS = {
+    "blocker": "badge-high", "critical": "badge-high", "high": "badge-high",
+    "conflict": "badge-medium", "input": "badge-medium", "medium": "badge-medium",
+    "review": "badge-info", "info": "badge-info",
+}
+
+
+def _extract_grade_counts(design_facts: dict[str, Any]) -> dict[str, int]:
+    counts = dict.fromkeys(("A", "B", "C", "D", "E"), 0)
+    summary = design_facts.get("decision_summary")
+    levels = summary.get("levels") if isinstance(summary, dict) else None
+    if isinstance(levels, dict):
+        for grade in counts:
+            val = levels.get(grade)
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                counts[grade] = val
+        return counts
+    decisions = design_facts.get("decisions")
+    if isinstance(decisions, dict):
+        for item in decisions.values():
+            lvl = item.get("level") if isinstance(item, dict) else (item if isinstance(item, str) else None)
+            if lvl in counts:
+                counts[lvl] += 1
+    issues = design_facts.get("issues")
+    if isinstance(issues, list) and issues and counts["E"] == 0:
+        counts["E"] = len({i.get("field") for i in issues if isinstance(i, dict) and i.get("field")} or issues)
+    return counts
+
+
+def _format_scenario_item(item: Any) -> str:
+    if isinstance(item, str):
+        return html.escape(item, quote=True)
+    if not isinstance(item, dict):
+        return html.escape(str(item), quote=True)
+    head = (
+        item.get("label") or item.get("interpretation") or item.get("scenario")
+        or item.get("name") or item.get("option") or item.get("source_id")
+    )
+    parts: list[str] = []
+    if head is not None:
+        parts.append(f"<strong>{html.escape(str(head), quote=True)}</strong>")
+    for key in (
+        "value", "unit", "value_text", "dc_kwp", "ac_kw", "dc_kw", "dc_kwp_range",
+        "implied_ac_kw_range", "implied_dc_kwp_range", "required_area_m2_range",
+        "target_max_ac_kw", "target_year", "annual_yield_kwh", "yield_delta_pct",
+        "delta_pct", "capacity_reduction_pct", "impact", "design_effect",
+        "grid_match_note", "summary", "note",
+    ):
+        val = item.get(key)
+        if val is not None and val != "":
+            parts.append(f"{html.escape(key, quote=True)}: {html.escape(str(val), quote=True)}")
+    if not parts:
+        parts = [
+            f"{html.escape(str(k), quote=True)}: {html.escape(str(v), quote=True)}"
+            for k, v in item.items() if v is not None and k not in {"path", "text", "raw", "raw_text"}
+        ]
+    return " · ".join(parts)
+
+
+def _render_top_decision_html(design_facts: dict[str, Any], *, is_en: bool) -> str:
+    top = design_facts.get("top_decision_question")
+    if not top:
+        return ""
+    heading = "Top Decision Question" if is_en else "关键待确认决策"
+    impact_hdr = "Impact Scenarios" if is_en else "影响情景对比"
+    if isinstance(top, str):
+        return (
+            f"<div style='background:#eff6ff;border-left:4px solid #2563eb;padding:12px 14px;border-radius:8px;margin:12px 0;'>"
+            f"<div style='font-weight:700;color:#1e3a8a;margin-bottom:4px;'>{html.escape(heading)}</div>"
+            f"<div>{html.escape(top, quote=True)}</div></div>"
+        )
+    if not isinstance(top, dict):
+        return ""
+    field = top.get("field")
+    msg = top.get("question") or top.get("message") or top.get("summary") or top.get("title") or top.get("prompt") or ""
+    priority = str(top.get("priority") or top.get("severity") or "").strip().lower()
+    badge_html = (
+        f" <span class='badge {_DF_BADGE_CLASS.get(priority, 'badge-info')}'>{html.escape(priority.upper(), quote=True)}</span>"
+        if priority else ""
+    )
+    field_html = f"<code>{html.escape(str(field), quote=True)}</code> — " if field else ""
+    scenarios = None
+    for key in ("impact_scenarios", "scenarios", "options", "candidates", "impacts", "branches"):
+        if isinstance(top.get(key), list) and top[key]:
+            scenarios = top[key]
+            break
+    if scenarios is None and field and isinstance(design_facts.get("conflict_impacts"), list):
+        for ci in design_facts["conflict_impacts"]:
+            if isinstance(ci, dict) and ci.get("field") == field:
+                for key in ("impact_scenarios", "scenarios", "options", "candidates"):
+                    if isinstance(ci.get(key), list) and ci[key]:
+                        scenarios = ci[key]
+                        break
+            if scenarios:
+                break
+    scen_html = ""
+    if scenarios:
+        items = "".join(f"<li>{_format_scenario_item(sc)}</li>" for sc in scenarios[:8])
+        scen_html = (
+            f"<div style='margin-top:8px;font-size:12px;color:#334155;'>"
+            f"<strong>{html.escape(impact_hdr)}:</strong>"
+            f"<ul style='margin:4px 0 0 18px;padding:0;'>{items}</ul></div>"
+        )
+    res_html = ""
+    if isinstance(top.get("resolution"), str) and top["resolution"].strip():
+        res_lbl = "Resolution" if is_en else "建议确认动作"
+        res_html = (
+            f"<div style='margin-top:6px;font-size:12px;color:#1e40af;'>"
+            f"<strong>{html.escape(res_lbl)}:</strong> {html.escape(top['resolution'], quote=True)}</div>"
+        )
+    return (
+        f"<div style='background:#eff6ff;border-left:4px solid #2563eb;padding:12px 14px;border-radius:8px;margin:12px 0;'>"
+        f"<div style='font-weight:700;color:#1e3a8a;margin-bottom:4px;'>{html.escape(heading)}{badge_html}</div>"
+        f"<div>{field_html}{html.escape(str(msg), quote=True)}</div>{scen_html}{res_html}</div>"
+    )
+
+
+def render_design_facts_html(design_facts: dict[str, Any] | None, language: str = "zh") -> str:
+    """Render a concise bilingual HTML provenance and open-decisions card from design_facts."""
+    if not isinstance(design_facts, dict) or not design_facts:
+        return ""
+    is_en = language == "en"
+    title = "Design Fact Provenance & Open Decisions" if is_en else "工程资料溯源与关键待确认项"
+    lbl_sources = "Sources" if is_en else "资料来源数"
+    lbl_grades = "Evidence Grades" if is_en else "证据分级"
+    lbl_sha = "Binding SHA-256" if is_en else "绑定指纹 (SHA-256)"
+    lbl_table = "Unresolved Conflicts & Open Questions" if is_en else "未解决冲突与待确认项"
+    col_prio = "Priority" if is_en else "优先级"
+    col_field = "Field" if is_en else "字段"
+    col_msg = "Message" if is_en else "说明"
+    empty_note = "No unresolved conflicts or open questions." if is_en else "当前无未解决冲突或待确认项。"
+
+    raw_sources = design_facts.get("sources")
+    source_count = (
+        design_facts["source_count"]
+        if isinstance(design_facts.get("source_count"), int) and not isinstance(design_facts.get("source_count"), bool)
+        else (len(raw_sources) if isinstance(raw_sources, list) else 0)
+    )
+    grades = _extract_grade_counts(design_facts)
+    grades_text = " · ".join(f"{g}: {grades[g]}" for g in ("A", "B", "C", "D", "E"))
+    raw_sha = design_facts.get("binding_sha256")
+    sha_short = str(raw_sha).strip()[:16] if isinstance(raw_sha, str) and raw_sha.strip() else "—"
+
+    meta_html = (
+        f"<div style='display:flex;flex-wrap:wrap;gap:14px;font-size:13px;color:#334155;margin-bottom:10px;'>"
+        f"<span><strong>{html.escape(lbl_sources)}:</strong> {source_count}</span>"
+        f"<span><strong>{html.escape(lbl_grades)}:</strong> {html.escape(grades_text)}</span>"
+        f"<span><strong>{html.escape(lbl_sha)}:</strong> <code>{html.escape(sha_short, quote=True)}</code></span>"
+        f"</div>"
+    )
+    top_html = _render_top_decision_html(design_facts, is_en=is_en)
+
+    rows_by_key: dict[tuple[str, str], tuple[int, str, str, str]] = {}
+
+    def _add_row(priority: str, field: str, message: str) -> None:
+        if not message:
+            return
+        p_norm = priority.strip().lower() or "input"
+        rank = _DF_PRIORITY_ORDER.get(p_norm, 3)
+        key = (field, message)
+        prev = rows_by_key.get(key)
+        if prev is None or rank < prev[0]:
+            rows_by_key[key] = (rank, p_norm, field, message)
+
+    for conflict in design_facts.get("conflicts") or ():
+        if isinstance(conflict, dict) and conflict.get("selected") is None:
+            _add_row(str(conflict.get("priority") or "blocker"), str(conflict.get("field") or ""), str(conflict.get("message") or ""))
+    for issue in design_facts.get("issues") or ():
+        if isinstance(issue, dict):
+            _add_row("blocker", str(issue.get("field") or ""), str(issue.get("message") or ""))
+        elif isinstance(issue, str):
+            _add_row("blocker", "", issue)
+    for question in design_facts.get("questions") or ():
+        if isinstance(question, dict):
+            _add_row(str(question.get("priority") or "input"), str(question.get("field") or ""), str(question.get("message") or ""))
+        elif isinstance(question, str):
+            _add_row("input", "", question)
+
+    ordered = sorted(rows_by_key.values(), key=lambda r: (r[0], r[2], r[3]))
+    if ordered:
+        body = "".join(
+            f"<tr><td><span class='badge {_DF_BADGE_CLASS.get(prio, 'badge-info')}'>{html.escape(prio.upper(), quote=True)}</span></td>"
+            f"<td><code>{html.escape(fld or '—', quote=True)}</code></td>"
+            f"<td>{html.escape(msg, quote=True)}</td></tr>"
+            for _, prio, fld, msg in ordered
+        )
+        table_html = (
+            f"<div style='font-weight:600;font-size:13px;color:#334155;margin:10px 0 6px;'>{html.escape(lbl_table)}</div>"
+            f"<table><thead><tr><th>{html.escape(col_prio)}</th><th>{html.escape(col_field)}</th><th>{html.escape(col_msg)}</th></tr></thead>"
+            f"<tbody>{body}</tbody></table>"
+        )
+    else:
+        table_html = f"<p class='ok-note'>{html.escape(empty_note)}</p>"
+
+    return f"<section class='card'><h2>{html.escape(title)}</h2>{meta_html}{top_html}{table_html}</section>"

@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, StrictBool, StrictInt, StrictStr, model_validator
 
-from pvsyst_auto.api.schemas_scene import _StrictModel
+from pvsyst_auto.api._schema_base import _StrictModel
 
 Label = Annotated[StrictStr, Field(min_length=1, max_length=160)]
 SourceId = Annotated[StrictStr, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")]
@@ -25,7 +25,7 @@ class DesignSource(_StrictModel):
     """One bounded local source. Group and equipment describe the document's scope."""
 
     id: SourceId
-    kind: Literal["design", "single_line", "schedule", "datasheet", "weather", "assumption"] = "design"
+    kind: Literal["design", "single_line", "schedule", "datasheet", "layout", "grid_approval", "tariff", "meter", "weather", "assumption"] = "design"
     path: Annotated[StrictStr, Field(min_length=1, max_length=240)] | None = None
     text: SourceText | None = None
     locator: Annotated[StrictStr, Field(min_length=1, max_length=400)] | None = None
