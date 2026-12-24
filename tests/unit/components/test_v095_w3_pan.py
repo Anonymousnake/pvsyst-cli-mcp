@@ -140,6 +140,16 @@ class PanScopeTests(unittest.TestCase):
         self.assertEqual(fields["VMaxUL"][0], 600)
         self.assertFalse({"VMaxIEC", "Weight", "BifacialityFactor"} & fields.keys())
 
+    def test_family_preamble_has_individually_labelled_specs_not_model_columns(self):
+        text = ("Dimensions: 2200 x 1100 x 35 mm | Weight: 27 kg | Maximum system voltage: 1500 V\n"
+                "Temp Coeff Pmax: -0.28 %/C | Temp Coeff Voc: -0.23 %/C | Temp Coeff Isc: +0.045 %/C\n"
+                "Bifaciality | 70% | 80%\nElectrical Characteristics (STC: 1000 W/m2 / NOCT: 800 W/m2)\n"
+                "Module Type | PV-440 | PV-450\nPmax | 440 W | 450 W\n")
+        fields, metadata = extract_pan(text, "PV-450")
+        self.assertEqual(metadata["detected_models"], ["PV-440", "PV-450"])
+        self.assertEqual([fields[key][0] for key in ("Width", "Weight", "VMaxIEC", "muVocSpec")], [1100, 27, 1500, -0.23])
+        self.assertNotIn("BifacialityFactor", fields)
+
     def test_interleaved_and_reordered_tables_and_numeric_bins(self):
         text = ("Model | PV-440 | PV-450\nNOCT STC NOCT STC\nPmax | 330 W | 440 W | 340 W | 450 W\n"
                 "VMaxIEC | 600 V | 1000 V | 600 V | 1500 V\nModel | PV-450 | PV-440\n"

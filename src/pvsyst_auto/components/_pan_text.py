@@ -173,7 +173,7 @@ _ROW = re.compile("|".join(f"(?P<{k}>{v[0]})" for k, v in _LABELS.items()), re.I
 _CELL = re.compile(r"(\d+(?:[.,]\d+)?)(?:\s*(Wp?|V|A)\b)?", re.I)
 _MODEL = re.compile(r"(?<![\w.-])(?=[A-Z0-9./_-]*\d)[A-Z][A-Z0-9./_-]{2,}", re.I | re.ASCII)
 _NON_MODEL_TOKEN = re.compile(
-    r"^(?:IEC|IEEE|ISO|UL|EN|VDE|DIN|ANSI|NEMA|TUV|IP|MC|AM|CLASS|TYPE)[- ]?\d",
+    r"^(?:W/m2$|(?:IEC|IEEE|ISO|UL|EN|VDE|DIN|ANSI|NEMA|TUV|IP|MC|AM|CLASS|TYPE)[- ]?\d)",
     re.I,
 )
 _NON_MODEL_ROW = re.compile(
@@ -378,6 +378,16 @@ def _project_column(line, count, index, sub_layout):
     return f"{parts[0]} | {cell}"
 
 
+def _family_detail(line):
+    parts = line.strip(" |\t").split("|")
+    if len(parts) <= 2:
+        return True
+    labels = [part.partition(":")[0].strip().casefold() for part in parts]
+    return len(set(labels)) == len(parts) and all(
+        ":" in part and label and not _MODEL.search(label) for part, label in zip(parts, labels)
+    )
+
+
 def _scoped_details(sections, selected, bins, index):
     fields, meta = {}, {}
     materials = []
@@ -399,7 +409,7 @@ def _scoped_details(sections, selected, bins, index):
                 projected = _project_column(line, len(bins), index, sub_layout)
                 if not projected and "|" not in line and len(_AUX_VALUE.findall(line)) <= 1:
                     projected = line
-            elif family and line.strip(" |\t").count("|") <= 1:
+            elif family and _family_detail(line):
                 projected = line
             else:
                 continue
