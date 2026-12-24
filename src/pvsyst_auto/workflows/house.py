@@ -9,6 +9,7 @@ import subprocess
 
 from pvsyst_auto.native.cli import VAR_GROUPS, build_sfi, iter_result_csv, result_units
 from pvsyst_auto.engineering.diagnostics import compact_diagnostics_summary, diagnose_simulation_csv
+from pvsyst_auto.engineering.comparison import ROOF_DECLARATIONS, roof_declarations, roof_handoff_matches
 from pvsyst_auto.results import annual_summary, fingerprint, verify_native_csv_context, verify_pdf_header
 from pvsyst_auto.scene._surface_topology import SceneValidationError
 from pvsyst_auto.scene.author import create_house_pv_scene, house_profile, obstacle_profiles
@@ -59,6 +60,11 @@ def _normalize_house_request(req):
         out = {k: v for k, v in out.items() if k != "purpose"}  # Compatible with pre-v0.89 checkpoints.
     if "weather_manifest_name" in out and out["weather_manifest_name"] is None:
         out = {k: v for k, v in out.items() if k != "weather_manifest_name"}
+    if "declarations" in out:
+        declared = roof_declarations(out["declarations"])
+        out = {k: v for k, v in out.items() if k != "declarations"}
+        if declared:
+            out["declarations"] = declared
     return out
 
 
@@ -117,6 +123,38 @@ def _hydrate(store, components, request):
     if hydrated is not request and request.get("electrical_basis") is None:
         hydrated.pop("electrical_basis", None)
     return hydrated, summary
+
+
+def verify_house_receipt(workspace, record):
+    """Bind the returned native attempt to its controlled output names."""
+    request, runs = record["request"], record["runs"]
+    if not isinstance(runs, list) or not 1 <= len(runs) <= 99 or not isinstance(runs[-1], dict):
+        raise ValueError("House simulation lacks a recorded attempt")
+    attempt = runs[-1]
+    native = attempt.get("native")
+    if (attempt.get("status") != "returned" or type(attempt.get("number")) is not int
+            or attempt["number"] != len(runs) or not isinstance(native, dict)
+            or not isinstance(native.get("warnings"), list) or native.get("error")
+            or native.get("returncode") or native.get("exit_code")):
+        raise ValueError("House simulation lacks a successful native receipt")
+    project = Path(request["new_project"]).stem
+    stem = project + f"_house_run{len(runs):02d}"
+    for kind in ("csv", "pdf"):
+        name = None if kind == "pdf" and request.get("report_pdf") is False else f"{stem}.{kind}"
+        target = str(workspace_file(workspace, "Results", name, "." + kind)) if name else None
+        # Older adapters omit paths. An explicit path must agree with the actual attempt.
+        if (attempt.get(kind) != name or native.get(kind, target) != target
+                or (record["phase"] == "completed" and record["artifacts"].get(kind) != target)):
+            raise ValueError("House simulation receipt disagrees with the requested output: " + kind)
+    if record["phase"] == "completed" and record.get("operation") == "engineering_house":
+        kinds = {"csv"} if request.get("report_pdf") is False else {"csv", "pdf"}
+        guards = record.get("output_guards")
+        if (not isinstance(guards, dict) or set(guards) != kinds or record.get("result_files") != guards
+                or not isinstance(record.get("metrics"), dict) or record["metrics"].get("sha256") != guards["csv"]):
+            raise ValueError("House result evidence differs from its recorded output guards")
+        manifest = workspace_file(workspace, "Results", project + "_house_task.json", ".json")
+        if record["artifacts"].get("manifest") != str(manifest):
+            raise ValueError("House manifest name does not identify its project task")
 
 
 def _annual(csv_path, pdf_path, request, plan, variant, *, require_pdf=True, generic_reference=False):
@@ -346,13 +384,11 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 simulated = PHASES.index(record["phase"]) >= PHASES.index("simulated")
                 if not simulated and request.get("allow_window_creation") is False:
                     raise ValueError("House shading recomputation requires allow_window_creation=true or unset; start a new task with that policy")
-                if simulated and (
-                        not record["runs"] or not isinstance(record.get("output_guards"), dict)
-                        or set(record["output_guards"]) != guard_keys
-                        or record["runs"][-1].get("status") != "returned"
-                        or not isinstance(record["runs"][-1].get("native"), dict)
-                        or not isinstance(record["runs"][-1]["native"].get("warnings"), list)):
-                    raise ValueError("Completed native checkpoint lacks its recorded run/output evidence")
+                if simulated:
+                    if (not record["runs"] or not isinstance(record.get("output_guards"), dict)
+                            or set(record["output_guards"]) != guard_keys):
+                        raise ValueError("Completed native checkpoint lacks its recorded run/output evidence")
+                    verify_house_receipt(store.workspace, record)
                 if "variant" in record:
                     paths["native_variant"] = store._path(request["new_project"], variant_id(record["variant"]))
             else:
@@ -445,7 +481,10 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 if "input_handoff" in record or record.get("operation") is not None:
                     raise ValueError("Incomplete native-house binding cannot be replaced")
                 from pvsyst_auto.engineering.comparison import build_project_handoff
-                handoff = build_project_handoff(store, project=request["new_project"], variant=record["variant"])
+                handoff = build_project_handoff(
+                    store, project=request["new_project"], variant=record["variant"],
+                    declarations=request.get("declarations"), required_declarations=ROOF_DECLARATIONS,
+                )
                 if handoff["status"] == "blocked" or not handoff.get("saved"):
                     raise ValueError("Saved native-house engineering handoff is blocked: " + str(handoff["issues"]))
                 assets = _engineering_assets(paths, plan, record["guards"])
@@ -476,6 +515,8 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 record.update(phase=phase, status="running", issues=[])
                 _save(paths["manifest"], record)
             unchanged()
+            if record.get("operation") == "engineering_house" and not roof_handoff_matches(store, record):
+                raise ValueError("House declarations, missing inputs or review items differ from the saved design")
             if position() >= PHASES.index("scene_created"):
                 recovered = read_house_pv_scene(components, plan["scene_name"])
                 arguments = recovered.get("create_arguments", {})
@@ -600,6 +641,7 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                     recompute_shading=True, log_level=3,
                     allow_window_creation=request.get("allow_window_creation"))
                 attempt.update(status="returned", native=run)
+                verify_house_receipt(store.workspace, record)
                 record["output_guards"] = {"csv": fingerprint(csv_path)}
                 if require_pdf:
                     record["output_guards"]["pdf"] = fingerprint(pdf_path)
@@ -616,8 +658,7 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                     current_guards = {"csv": fingerprint(csv_path)}
                     if require_pdf:
                         current_guards["pdf"] = fingerprint(pdf_path)
-                    if (current_guards != record["output_guards"]
-                            or attempt["csv"] != csv_path.name or (require_pdf and attempt.get("pdf") != pdf_path.name) or attempt["status"] != "returned"):
+                    if current_guards != record["output_guards"]:
                         raise ValueError("Recorded native outputs changed or do not match this task attempt")
                 verified = _annual(csv_path, pdf_path, request, plan, record["variant"], require_pdf=require_pdf,
                                    **({"generic_reference": True} if generic_reference else {}))

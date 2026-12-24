@@ -193,9 +193,13 @@ def _native_inputs(store, csv_path: Path, record) -> dict[str, str]:
 
 
 def compute_checkpoint_key(workspace: Path, *, scope: str, payload: dict[str, Any], cli_version="") -> str:
+    dependencies = payload
+    if scope == "compare_design_options" and payload.get("kind") == "roof" and isinstance(payload.get("spec"), dict):
+        # Source descriptions affect identity but never designate files to read.
+        dependencies = {**payload, "spec": {k: v for k, v in payload["spec"].items() if k != "declarations"}}
     envelope = {"schema": 2, "scope": scope, "workspace": str(workspace.resolve()), "payload": payload,
                 "solver_version": EXPECTED_RUST_CORE_VERSION, "cli_version": cli_version,
-                "inputs": _collect_input_hashes(workspace, payload)}
+                "inputs": _collect_input_hashes(workspace, dependencies)}
     raw = json.dumps(envelope, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 

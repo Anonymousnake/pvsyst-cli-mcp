@@ -23,6 +23,37 @@ def _declarations(value):
     return json.loads(encoded)
 
 
+ROOF_DECLARATIONS = ("equipment", "weather", "site")
+
+
+def roof_declarations(value):
+    """Validate the roof handoff before creating any project or weather files."""
+    declared = _declarations(value)
+    if any(key not in ROOF_DECLARATIONS or not isinstance(text, str) or not text.strip()
+           for key, text in declared.items()):
+        raise ValueError("Roof declarations must use nonblank text for equipment, weather and site")
+    return declared
+
+
+def _missing_declaration_fields(declared, required):
+    if not declared:
+        return {"declarations"}
+    return {f"declarations.{key}" for key in required if key not in declared}
+
+
+def roof_handoff_matches(store, record):
+    """Recheck the recorded gaps and review items against the saved project."""
+    request, handoff = record["request"], record.get("input_handoff")
+    current = build_project_handoff(
+        store, project=request["new_project"], variant=record["variant"],
+        declarations=roof_declarations(request.get("declarations")), required_declarations=ROOF_DECLARATIONS,
+    )
+    return (isinstance(handoff, dict) and current["status"] != "blocked"
+            and not (record.get("status") == "completed" and current["status"] == "needs_review")
+            and all(handoff.get(key) == current[key]
+                    for key in ("project", "variant", "input_snapshot", "declarations", "missing_items", "review_items", "status")))
+
+
 def _root_values(block, names):
     return {name: block.one(name)[1] for name in names if name in block.fields}
 
@@ -86,7 +117,7 @@ def _load_path_matches_workspace(saved_path, workspace_dir):
         actual in (long, short) for actual, long, short in zip(saved_parts, long_parts, short_parts))
 
 
-def build_project_handoff(store, *, project, variant, declarations=None):
+def build_project_handoff(store, *, project, variant, declarations=None, required_declarations=()):
     """Collect saved project/variant inputs and caller declarations."""
     result = {"status": "blocked", "readonly": True, "issues": [], "saved": {},
               "declarations": {}, "external_dependencies": [], "missing_items": [],
@@ -194,9 +225,10 @@ def build_project_handoff(store, *, project, variant, declarations=None):
             review.extend(str(item) for item in structure.get("issues", []))
             review.extend(str(item) for item in structure.get("warnings", []))
             review.extend("未完成的保存结构检查：" + str(item) for item in structure.get("unchecked_checks", []))
-            if not declared:
-                missing.append({"field": "declarations", "reason": "engineering_basis_not_supplied",
-                                "action": "补充本项目设备来源、天气来源及现场设计条件；保存值和软件默认值不自动成为工程依据。"})
+            for field in sorted(_missing_declaration_fields(declared, required_declarations)):
+                action = ("补充本项目设备来源、天气来源及现场设计条件；保存值和软件默认值不自动成为工程依据。"
+                          if field == "declarations" else f"补充本项目的 {field} 工程依据。")
+                missing.append({"field": field, "reason": "engineering_basis_not_supplied", "action": action})
             if store._read(project_path) != project_bytes or store._read(variant_path) != variant_bytes:
                 raise ValueError("Project or variant changed while building the engineering handoff")
             saved = {"project": {"name": root.one("Comment")[1] if "Comment" in root.fields else None, "variant_name": parameters.get("variant_name"),

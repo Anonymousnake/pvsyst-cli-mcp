@@ -243,8 +243,8 @@ def pvsyst_run_house_task(
     background: StrictBool = False,
     job_id: StrictStr | None = None,
 ) -> dict:
-    """3D rooftop house PV modeling with custom roof planes, obstacles, and design_sources (use pvsyst_simulate_design for ground arrays).
-    Builds .pvc2 scene, native variant, orientations, and annual CLI run with checkpoint resume. Pass background=true, dry_run=false, confirm=true for long runs, then poll job_id."""
+    """Model 3D rooftop PV with roof planes, obstacles and design_sources. Use pvsyst_simulate_design for ground arrays.
+    Build .pvc2 and a native variant. Run or resume annual CLI simulation. For long runs set background=true, dry_run=false, confirm=true and poll job_id."""
     if job_id is not None:
         if (spec is not None or background or not dry_run or confirm or resume or retry_simulation or verbose):
             raise ValueError("When job_id is provided, pass only job_id to poll an existing background house task")

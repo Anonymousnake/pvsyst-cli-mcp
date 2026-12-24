@@ -14,7 +14,7 @@ import subprocess
 import zipfile
 from pvsyst_auto.native.cli import PVsystError, VAR_GROUPS, build_sfi, iter_result_csv, result_units
 from pvsyst_auto.pvobject import objects
-from pvsyst_auto.engineering.comparison import build_project_handoff
+from pvsyst_auto.engineering.comparison import build_project_handoff, roof_handoff_matches
 from pvsyst_auto.project.paths import project_name, safe_filename, variant_id, workspace_file, write_json
 from pvsyst_auto.results import annual_summary, fingerprint, verify_native_csv_context, verify_pdf_header
 from pvsyst_auto.project.tracking import create_tracking_variant
@@ -91,6 +91,8 @@ def run_output_kinds(record):
     if record["operation"] != "engineering_house": return ("csv", "pdf")
     return ("csv",) if record["request"].get("report_pdf") is False else ("csv", "pdf")
 def _check_house_run(store, record, path, project, variant):
+    from pvsyst_auto.workflows.house import verify_house_receipt
+
     request, plan, runs = record["request"], record["plan"], record["runs"]
     year = record["year"]
     if (type(record.get("schema")) is not int or record["schema"] != 1
@@ -101,15 +103,7 @@ def _check_house_run(store, record, path, project, variant):
             or not isinstance(runs, list) or not 1 <= len(runs) <= 99
             or any(not isinstance(run, dict) for run in runs)):
         raise ValueError("Require a completed house checkpoint for this project, variant and year")
-    kinds = run_output_kinds(record)
-    attempt = runs[-1]
-    if (attempt.get("status") != "returned" or type(attempt.get("number")) is not int
-            or attempt["number"] != len(runs) or not isinstance(attempt.get("native"), dict)
-            or not isinstance(attempt["native"].get("warnings"), list)
-            or not isinstance(record.get("output_guards"), dict)
-            or set(record["output_guards"]) != set(kinds)
-            or record.get("result_files") != record["output_guards"]):
-        raise ValueError("House run lacks a returned native attempt and matching output guards")
+    verify_house_receipt(store.workspace, record)
     stem = Path(project).stem
     expected = {"manifest": workspace_file(store.workspace, "Results", stem + "_house_task.json", ".json"),
                 "scene": workspace_file(store.workspace, "UserData", stem + "_house.pvc2", ".pvc2"),
@@ -118,10 +112,6 @@ def _check_house_run(store, record, path, project, variant):
     if expected["manifest"] != path: raise ValueError("House manifest name does not identify its project task")
     for kind, target in expected.items():
         if Path(record["artifacts"][kind]).resolve() != target: raise ValueError("House artifact does not match its controlled project path: " + kind)
-    for kind in kinds:
-        name = stem + f"_house_run{len(runs):02d}." + kind
-        if attempt.get(kind) != name or _result_path(store, record, kind).name != name:
-            raise ValueError("House outputs do not identify the last recorded native attempt")
     assets, guards = record["input_assets"], record["guards"]
     for label, key, folder in (("site", "site", "Sites"), ("meteo", "met", "Meteo")):
         if (assets[label].get("folder") != folder or assets[label].get("library") != "workspace"
@@ -136,6 +126,7 @@ def _check_house_run(store, record, path, project, variant):
     selected = Path(project).stem + "." + variant
     handoff = record["input_handoff"]
     if (guards["native_variant"] != record["working_files"][selected]
+            or not roof_handoff_matches(store, record)
             or guards["working_project"] != record["working_files"][project]
             or handoff["input_snapshot"].get("project_file") != project
             or handoff["input_snapshot"].get("variant_file") != selected
@@ -153,8 +144,7 @@ def _check_house_run(store, record, path, project, variant):
         raise ValueError("House simulated_year disagrees with the recorded request year")
     expected_rows = 8784 if calendar.isleap(sim_year) else 8760
     if (record.get("hourly_rows") != expected_rows or record["metrics"].get("rows") != expected_rows
-            or record["metrics"].get("year") != sim_year or record["metrics"].get("complete_year") is not True
-            or record["metrics"].get("sha256") != record["result_files"]["csv"]):
+            or record["metrics"].get("year") != sim_year or record["metrics"].get("complete_year") is not True):
         raise ValueError("House annual result evidence is incomplete or differs from the recorded CSV")
     expected_context = {"Project": project, "Simulation variant": selected, "Geographical Site": plan["site"], "Weather data": plan["met"]}
     context = record.get("native_context")

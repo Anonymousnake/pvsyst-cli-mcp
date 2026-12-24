@@ -325,9 +325,18 @@ class HouseElectricalBasis(_StrictModel):
     summer_oper_temp_c: Annotated[StrictNum, Field(ge=0.0, le=100.0)] = 65.0
     max_dc_ac_ratio: Annotated[StrictNum, Field(gt=0.5, le=2.5)] | None = None
 
+
+class RoofDeclarations(_StrictModel):
+    """Caller-provided equipment and weather sources and site design conditions."""
+    equipment: StrictStr | None = None
+    weather: StrictStr | None = None
+    site: StrictStr | None = None
+
+
 class HouseTaskRequest(_StrictModel):
-    """3D house task spec: house mesh, layout/auto_layout, design_sources, and run options."""
-    purpose: Literal["new_design", "as_built"] = Field(default="new_design", description="new_design or as_built.")
+    """3D roof layout and simulation inputs."""
+    purpose: Literal["new_design", "as_built"] = "new_design"
+    declarations: RoofDeclarations | None = None
     weather_manifest_name: StrictStr | None = Field(default=None, description="Prepared *_weather.json.")
     source_project: StrictStr | None = None
     source_variant: StrictStr | None = None

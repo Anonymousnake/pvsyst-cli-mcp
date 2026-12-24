@@ -91,6 +91,8 @@ def plan_design_options(
         "recommended_design": None,
     }
     try:
+        from pvsyst_auto.engineering.comparison import roof_declarations
+        declared = roof_declarations(spec.get("declarations"))
         prefix = spec["project_prefix"]
         year = int(spec["year"])
         overflow_policy = spec.get("overflow_policy", "cap")
@@ -175,14 +177,17 @@ def plan_design_options(
             cost_cfg = arch_costs[arch]
             if is_roof_architecture(arch):
                 try:
-                    surviving.append(build_roof_candidate(
+                    candidate = build_roof_candidate(
                         preset, idx_c=idx_c, prefix=prefix, year=year, site_spec=spec["site"], site_ctx=site_ctx, store=store,
                         pan_name=pan_name, ond_name=ond_name, pan_mw=pan_mw, pan_ml=pan_ml, pan_w=pan_w, ond_ac_kw=ond_ac_kw,
                         cost_cfg=cost_cfg, grid_ac_limit=grid_ac_limit, max_budget=max_budget, overflow_policy=overflow_policy,
                         auto_cfg=auto_cfg, report_language=spec.get("report_language", "en"), losses_cfg=spec.get("losses"),
                         transformers_cfg=spec.get("transformers"), bifacial_cfg=spec.get("bifacial"),
                         weather_mode=spec["weather"].get("mode", "existing"),
-                    ))
+                    )
+                    if declared:
+                        candidate["house_request"]["declarations"] = declared
+                    surviving.append(candidate)
                 except ValueError as exc:
                     rej_code, rej_reason = classify_roof_rejection(str(exc))
                     rejected.append({"label": label, "architecture": arch, "code": rej_code, "reason": rej_reason})
