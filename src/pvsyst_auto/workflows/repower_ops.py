@@ -6,7 +6,7 @@ import math
 import re
 from typing import Any
 
-from pvsyst_auto.pvobject import objects, replace_value
+from pvsyst_auto.pvobject import finite, objects, replace_value
 from pvsyst_auto.energy.ageing import replace_ageing_enabled, replace_ageing_model
 from pvsyst_auto.energy.dc import _format_res, _number, _resolve_pan_stc
 from pvsyst_auto.energy.system import AC_FLAG, METALS as AC_METALS, SECTIONS as AC_SECTIONS, _ac_length
@@ -221,18 +221,21 @@ def _apply_asym_split_to_lines(lines: list[str], split_spec: dict, eol: str) -> 
             i += 1
         circ_lines = injected_circ
 
-    blocks = objects("".join(ln.rstrip("\r\n") + "\n" for ln in lines))
-    sub_blocks = [b for b in blocks if b.object_type == "pvSubArray"]
-    if not sub_blocks:
-        raise ValueError("Missing pvSubArray blocks for asymmetric split")
-    circ_start = next(i for i, ln in enumerate(lines) if ln.strip() == "PVObject_SystemCircuit=pvCircuit")
-    circ_end = next(i for i in range(circ_start, len(lines)) if lines[i].strip() == "End of PVObject pvCircuit")
-    sub_start = next(i for i, ln in enumerate(lines) if ln.strip() == "SubArrays=Start")
-    # Find the outer SubArrays EndTags *after* the last pvSubArray closes (never inner WiringResistance EndTags).
-    sub_end = next(i for i in range(sub_blocks[-1].end_line, len(lines)) if lines[i].strip() == "EndTags")
+    circuits = [b for b in blocks_src if b.object_type == "pvCircuit"]
+    if len(circuits) != 1 or src_sub_blk is None:
+        raise ValueError("Asymmetric split requires one circuit and an identifiable source subarray")
+    circuit = circuits[0]
+    sub_start = next((i for i, ln in enumerate(lines) if ln.strip() == "SubArrays=Start"), None)
+    # Skip any EndTags inside the source subarray, e.g. WiringResistance.
+    sub_end = next((i for i in range(src_sub_blk.end_line, len(lines)) if lines[i].strip() == "EndTags"), None)
+    if sub_start is None or sub_end is None or not sub_start < src_sub_blk.line - 1 < sub_end:
+        raise ValueError("Missing or invalid SubArrays section for asymmetric split")
+    edits = [(sub_start, sub_end + 1, sub_lines), (circuit.line - 1, circuit.end_line, circ_lines)]
+    if not (circuit.end_line <= sub_start or sub_end < circuit.line - 1):
+        raise ValueError("Overlapping circuit and SubArrays sections for asymmetric split")
     cand = list(lines)
-    cand[sub_start:sub_end + 1] = [ln + eol for ln in sub_lines]
-    cand[circ_start:circ_end + 1] = [ln + eol for ln in circ_lines]
+    for start, end, replacement in sorted(edits, reverse=True):
+        cand[start:end] = [ln + eol for ln in replacement]
     return cand
 
 
@@ -397,13 +400,15 @@ def apply_dc_cabling_multi(lines: list[str], store, dc_cfg: dict, warnings: list
         while stack:
             node = stack.pop()
             if node.kind == "StringNode":
-                sid = int(node.one("SubArrayId") or "1")
-                res_str = sub_res.get(sid, next(iter(sub_res.values())))[0]
+                owner = node.one("SubArrayId")
+                if not owner or not owner.isdecimal() or int(owner) not in sub_res:
+                    raise ValueError(f"StringNode at line {node.line}: missing or unknown SubArrayId={owner!r}")
+                res_str = sub_res[int(owner)][0]
                 res_line = next((i for i in range(node.line, node.end_line - 1) if cand[i].strip().startswith("Resistance=")), None)
                 if res_line is not None:
                     edits.append((res_line, res_line + 1, [replace_value(cand[res_line], f"{res_str} m\u03a9")]))
                 else:
-                    anchor = node.field_lines["SubArrayId"][0] if "SubArrayId" in node.field_lines else node.line
+                    anchor = node.field_lines["SubArrayId"][0]
                     ind = re.match(r"[ \t]*", cand[anchor]).group(0)
                     edits.append((anchor, anchor, [
                         f"{ind}CableDefinition=Start{eol}",
@@ -520,46 +525,39 @@ def apply_losses_multi(lines: list[str], losses: dict) -> list[str]:
         raise ValueError("Unsupported losses field; allowed: LIDLoss, PMismMPP, ModuleQualityLoss, UFactor, ageing")
     cand = list(lines)
     blocks = objects("".join(ln.rstrip("\r\n") + "\n" for ln in cand))
-    main = next(b for b in blocks if b.object_type == "pvMainArray")
-    subs = [b for b in blocks if b.object_type == "pvSubArray"]
     if "UFactor" in losses:
-        uval = float(losses["UFactor"])
-        if not math.isfinite(uval) or not 5.0 <= uval <= 60.0:
-            raise ValueError("UFactor must be within 5.0..60.0 W/m2K")
-        if "UFactor" in main.fields:
-            idx = main.one("UFactor")[0]
-            cand[idx] = replace_value(cand[idx], f"{uval:.3f}")
-    if "LIDLoss" in losses:
-        lid = float(losses["LIDLoss"])
-        if not math.isfinite(lid) or not 0.0 <= lid <= 20.0:
-            raise ValueError("LIDLoss must be within 0.0..20.0%")
-    if "PMismMPP" in losses:
-        pmism = float(losses["PMismMPP"])
-        if not math.isfinite(pmism) or not 0.0 <= pmism <= 20.0:
-            raise ValueError("PMismMPP must be within 0.0..20.0%")
-    if "ModuleQualityLoss" in losses:
-        mql = float(losses["ModuleQualityLoss"])
-        if not math.isfinite(mql) or not -10.0 <= mql <= 20.0:
-            raise ValueError("ModuleQualityLoss must be within -10.0..20.0%")
+        uval = finite(losses["UFactor"], "UFactor", 5.0, 60.0)
+        mains = [b for b in blocks if b.object_type == "pvMainArray"]
+        if len(mains) != 1:
+            raise ValueError("UFactor requires exactly one pvMainArray")
+        idx = mains[0].one("UFactor")[0]
+        cand[idx] = replace_value(cand[idx], f"{uval:.3f}")
+
+    updates = {}
+    clear_mask = 0
+    for name, minimum, fields, mask in (
+        ("LIDLoss", 0.0, ("LIDLoss",), 0),
+        ("PMismMPP", 0.0, ("PMismMPP",), 0x00040000),
+        ("ModuleQualityLoss", -10.0, ("PQualityModU", "PQualityModI", "PQualityModP"), 0x00100000),
+    ):
+        if name in losses:
+            value = finite(losses[name], name, minimum, 20.0)
+            updates.update(dict.fromkeys(fields, f"{value:.3f}"))
+            clear_mask |= mask
+    subs = [b for b in blocks if b.object_type == "pvSubArray"]
+    if updates and not subs:
+        raise ValueError("Subarray losses require a pvSubArray")
     for sub in subs:
-        sf = int(sub.one("Flags")[1][1:], 16)
-        if "LIDLoss" in losses and "LIDLoss" in sub.fields:
-            idx = sub.one("LIDLoss")[0]
-            cand[idx] = replace_value(cand[idx], f"{float(losses['LIDLoss']):.3f}")
-        if "PMismMPP" in losses:
-            sf &= ~0x00040000
-            if "PMismMPP" in sub.fields:
-                idx = sub.one("PMismMPP")[0]
-                cand[idx] = replace_value(cand[idx], f"{float(losses['PMismMPP']):.3f}")
-        if "ModuleQualityLoss" in losses:
-            sf &= ~0x00100000
-            val = f"{float(losses['ModuleQualityLoss']):.3f}"
-            for key in ("PQualityModU", "PQualityModI", "PQualityModP"):
-                if key in sub.fields:
-                    idx = sub.one(key)[0]
-                    cand[idx] = replace_value(cand[idx], val)
-        idx_f = sub.one("Flags")[0]
-        cand[idx_f] = replace_value(cand[idx_f], f"${sf:08X}")
+        for key, rendered in updates.items():
+            idx = sub.one(key)[0]
+            cand[idx] = replace_value(cand[idx], rendered)
+        if clear_mask:
+            idx, raw = sub.one("Flags")
+            if not re.fullmatch(r"\$[0-9a-fA-F]{1,8}", raw):
+                raise ValueError("Subarray loss updates require hexadecimal Flags")
+            flags = int(raw[1:], 16)
+            if flags & clear_mask:
+                cand[idx] = replace_value(cand[idx], f"${flags & ~clear_mask:0{len(raw) - 1}X}")
     return cand
 
 
@@ -673,11 +671,13 @@ def apply_repower_to_variant_lines(store, lines: list[str], changes: dict, plan:
             cand, tr_meta = apply_transformers_to_variant_lines(
                 cand, remove_transformers=True, default_ref_power_kw=plan["revised_nominal_dc_kw"], components=store.components
             )
-        else:
+        elif isinstance(tr_spec, dict):
             cand, tr_meta = apply_transformers_to_variant_lines(
                 cand, mv=tr_spec.get("mv"), hv=tr_spec.get("hv"),
                 default_ref_power_kw=plan["revised_nominal_dc_kw"], components=store.components,
             )
+        else:
+            raise ValueError("transformers must be an object or 'remove'")
         extra_warnings.extend(tr_meta.get("warnings") or [])
     if "losses" in changes:
         if "ageing" in changes and isinstance(changes["losses"], dict) and changes["losses"].get("ageing") is not None:
