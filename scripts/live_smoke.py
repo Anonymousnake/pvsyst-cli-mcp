@@ -249,12 +249,28 @@ def _manifest(path) -> dict:
 
 def _native_ok(run: dict, *, roof: bool, csv_path, pdf_path) -> bool:
     if roof:
-        attempts = run.get("runs") or []
-        readback = (run.get("roof_evidence") or {}).get("native_readback") or {}
-        attempt = attempts[-1] if attempts else {}
-        if attempt.get("status") != "returned" or readback.get("cli_consumed") is not True:
+        from pvsyst_auto.results import verify_native_csv_context
+        from pvsyst_auto.workflows.house import verify_house_receipt
+
+        if (run.get("operation") != "engineering_house" or run.get("phase") != "completed"
+                or run.get("hourly_rows") != 8760 or run["metrics"].get("rows") != 8760
+                or run["metrics"].get("year") != 1990):
             return False
-        receipt = attempt.get("native")
+        try:
+            verify_house_receipt(Path(csv_path).parent.parent, run)
+            project, variant = run["working_project"], run["working_variant"]
+            context = verify_native_csv_context(csv_path, {
+                "Project": project, "Simulation variant": f"{Path(project).stem}.{variant}",
+                "Geographical Site": run["plan"]["site"], "Weather data": run["plan"]["met"],
+            })
+            if (run["request"]["new_project"] != project or run["variant"] != variant
+                    or run["request"]["year"] != 1990 or run["year"] != 1990
+                    or run["native_context"] != context
+                    or run["roof_evidence"]["native_readback"]["cli_consumed"] is not True):
+                return False
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError, csv.Error):
+            return False
+        receipt = run["runs"][-1]["native"]
     else:
         receipt = run.get("run")
     artifacts = run.get("artifacts") or {}
@@ -306,7 +322,13 @@ def _run_evidence(path, *, roof: bool, csv_path, pdf_path=None):
             return {}, False, {"invalid_manifest"}
         native = (run.get("artifacts", {}).get("manifest") == str(path)
                   and _native_ok(run, roof=roof, csv_path=csv_path, pdf_path=pdf_path))
-        return run, native, _run_reviews(run)
+        reviews = _run_reviews(run)
+        if roof:
+            handoff = run.get("input_handoff") or {}
+            if (handoff.get("project") != run.get("working_project") or handoff.get("variant") != run.get("working_variant")
+                    or handoff.get("declarations") != run["request"].get("declarations", {})):
+                reviews.add("roof_handoff_mismatch")
+        return run, native, reviews
     except (KeyError, TypeError, AttributeError, IndexError):
         return {}, False, {"invalid_manifest"}
 
@@ -435,6 +457,13 @@ def _case_result(name: str, res: dict, ws: Path, dry: bool) -> dict:
         if design or repower:
             checks["pdf"] = None if dry else _valid_pdf(artifacts.get("pdf"))
         native = native and res.get("native_consumption_verified") is True
+        if not dry and not design and not repower:
+            native = (native and Path(artifacts["csv"]).parent == results
+                      and all(k in run and k in res and res[k] == run[k] for k in (
+                          "operation", "phase", "stage", "working_project", "working_variant",
+                          "variant", "year", "native_context", "hourly_rows", "result_files")))
+            if res.get("warnings") != run.get("warnings"):
+                reasons.add("roof_warning_mismatch")
         ok = dry or (run.get("status") == status and all(
             (res.get("metrics") or {}).get(k) == (run.get("metrics") or {}).get(k)
             for k in ("grid_energy_kwh", "sha256", "complete_year")))

@@ -125,9 +125,11 @@ def _hydrate(store, components, request):
     return hydrated, summary
 
 
-def verify_house_receipt(store, record):
+def verify_house_receipt(workspace, record):
     """Bind the returned native attempt to its controlled output names."""
     request, runs = record["request"], record["runs"]
+    if not isinstance(runs, list) or not 1 <= len(runs) <= 99 or not isinstance(runs[-1], dict):
+        raise ValueError("House simulation lacks a recorded attempt")
     attempt = runs[-1]
     native = attempt.get("native")
     if (attempt.get("status") != "returned" or type(attempt.get("number")) is not int
@@ -135,14 +137,24 @@ def verify_house_receipt(store, record):
             or not isinstance(native.get("warnings"), list) or native.get("error")
             or native.get("returncode") or native.get("exit_code")):
         raise ValueError("House simulation lacks a successful native receipt")
-    stem = Path(request["new_project"]).stem + f"_house_run{len(runs):02d}"
+    project = Path(request["new_project"]).stem
+    stem = project + f"_house_run{len(runs):02d}"
     for kind in ("csv", "pdf"):
         name = None if kind == "pdf" and request.get("report_pdf") is False else f"{stem}.{kind}"
-        target = str(workspace_file(store.workspace, "Results", name, "." + kind)) if name else None
+        target = str(workspace_file(workspace, "Results", name, "." + kind)) if name else None
         # Older adapters omit paths. An explicit path must agree with the actual attempt.
         if (attempt.get(kind) != name or native.get(kind, target) != target
                 or (record["phase"] == "completed" and record["artifacts"].get(kind) != target)):
             raise ValueError("House simulation receipt disagrees with the requested output: " + kind)
+    if record["phase"] == "completed" and record.get("operation") == "engineering_house":
+        kinds = {"csv"} if request.get("report_pdf") is False else {"csv", "pdf"}
+        guards = record.get("output_guards")
+        if (not isinstance(guards, dict) or set(guards) != kinds or record.get("result_files") != guards
+                or not isinstance(record.get("metrics"), dict) or record["metrics"].get("sha256") != guards["csv"]):
+            raise ValueError("House result evidence differs from its recorded output guards")
+        manifest = workspace_file(workspace, "Results", project + "_house_task.json", ".json")
+        if record["artifacts"].get("manifest") != str(manifest):
+            raise ValueError("House manifest name does not identify its project task")
 
 
 def _annual(csv_path, pdf_path, request, plan, variant, *, require_pdf=True, generic_reference=False):
@@ -376,7 +388,7 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                     if (not record["runs"] or not isinstance(record.get("output_guards"), dict)
                             or set(record["output_guards"]) != guard_keys):
                         raise ValueError("Completed native checkpoint lacks its recorded run/output evidence")
-                    verify_house_receipt(store, record)
+                    verify_house_receipt(store.workspace, record)
                 if "variant" in record:
                     paths["native_variant"] = store._path(request["new_project"], variant_id(record["variant"]))
             else:
@@ -629,7 +641,7 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                     recompute_shading=True, log_level=3,
                     allow_window_creation=request.get("allow_window_creation"))
                 attempt.update(status="returned", native=run)
-                verify_house_receipt(store, record)
+                verify_house_receipt(store.workspace, record)
                 record["output_guards"] = {"csv": fingerprint(csv_path)}
                 if require_pdf:
                     record["output_guards"]["pdf"] = fingerprint(pdf_path)
