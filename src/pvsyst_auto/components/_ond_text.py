@@ -119,7 +119,7 @@ def _hit(key, row, raw, unit):
     return None
 
 
-def _cells(key, tail, row):
+def _cells(key, tail, row, *, column_separator=None):
     # Ignore wiring notation, not extra voltage choices.
     if key == "VOutConv":
         tail = _GRID_SUFFIX.sub(r"\1", tail)
@@ -150,6 +150,8 @@ def _cells(key, tail, row):
         if heading and any(u and u.casefold() != heading[1].casefold() for u in match.groups()[1::2]):
             return []  # An explicit cell unit contradicts the heading.
         gap = tail[end:match.start()].strip()
+        if end and column_separator and gap != column_separator:
+            return []  # Alternatives inside one model cell cannot create more columns.
         if gap not in ("", "|", ";") or (end and match.start() == end and not tail[end-1].isspace()):
             return []
         end = match.end()
@@ -263,6 +265,7 @@ def extract_ond(text: str, model: str | None = None):
             continue
         key = label.lastgroup
         tail = clean[label.end():].lstrip("*")
+        column_separator = None
         if key in ("phases", "VOutConv"):
             if len(columns) > 1 and "|" in row:
                 # Remove the label separator and Markdown frame, preserving empty model cells.
@@ -276,8 +279,10 @@ def extract_ond(text: str, model: str | None = None):
             tail = re.sub(r"([^|;\s])(?<!Hz)\s*;\s*(?:50(?:\s*/\s*60)?|60)\s*Hz(?=\s*(?:[|;]|$))",
                           r"\1", tail.replace("；", ";"), flags=re.I)
             raw_tail = tail.strip(" :=：\t" if len(columns) > 1 else " :=：|\t")
-            delimiter = "|" if "|" in raw_tail or len(columns) <= 1 else ";"
+            delimiter = "|" if "|" in raw_tail or row.startswith("|") or len(columns) <= 1 else ";"
             parts = [p.strip() for p in raw_tail.split(delimiter)]
+            if len(parts) > 1 or row.startswith("|"):
+                column_separator = delimiter
             allow_bare = key == "phases"
             phase_values, phase_evidence = global_phase_vals, global_phase_hits
             if len(columns) > 1 and len(parts) == len(columns) and len(indices) == 1:
@@ -331,7 +336,7 @@ def extract_ond(text: str, model: str | None = None):
                     extra_per_mppt = _cells("in_per_mppt", str(per_raws[indices[0]]), row)
         if key in ("IDCMax", "NbInputs") and re.search(r"per|/|每|mppt", tail, re.I):
             continue
-        cells = _cells(key, tail, row)
+        cells = _cells(key, tail, row, column_separator=column_separator)
         keys = ("VMppMin", "VMPPMax") if key == "range" else (key,)
         if len(cells) == len(columns) and len(indices) == 1:
             cells = [cells[indices[0]]]

@@ -91,6 +91,17 @@ class OndDatasheetTests(unittest.TestCase):
         self.assertNotIn("phases", draft(sparse, "SG10K")["extracted_fields"])
         self.assertNotIn("VOutConv", draft(sparse, "SG5K")["extracted_fields"])
 
+    def test_voltage_choices_inside_a_cell_are_not_model_columns(self):
+        table = ("Model | SG5K | SG10K\nRated AC power | 5 kW | 10 kW\n"
+                 "MPPT Voltage Range: 295-500 V\nMaximum DC Voltage: 600 V\nMax Efficiency: 97%\n")
+        for row, model in (("| Grid Voltage |  | 230 V；400 V |", "SG10K"),
+                           ("Grid Voltage | 230 V; 50 Hz; 400 V; 60 Hz |", "SG5K")):
+            with self.subTest(row=row):
+                parsed = draft(table + row, model)
+                self.assertEqual(parsed["missing_required_fields"], ["VOutConv"])
+                self.assertNotIn("VOutConv", parsed["extracted_fields"])
+                self.assertNotEqual(parsed["status"], "ready")
+
     def test_device_current_requires_a_total_in_the_selected_column(self):
         equal = draft(SATCON.replace("270 A", "270 A (270 A per MPPT)"))
         self.assertEqual(equal["extracted_fields"]["IDCMax"]["value"], 270)
