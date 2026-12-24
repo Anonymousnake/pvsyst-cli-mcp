@@ -4,6 +4,7 @@ import tempfile
 import unittest
 
 from pvsyst_auto.components.single_diode import synthesize_ond_from_datasheet, synthesize_pan_from_datasheet
+from pvsyst_auto.engineering.wiring_search import solve_wiring
 from pvsyst_auto.workflows.house import run_house_task
 from pvsyst_auto.workflows.house_auto import _validate_pan_ond_envelope, hydrate_house_auto_layout
 from tests._fixtures import write_utf8_crlf
@@ -22,10 +23,10 @@ class CentralInverterTests(unittest.TestCase):
         write_utf8_crlf(self.ws / "ComposPV/PVmodules/Sharp235.PAN", pan)
         self.ond()
 
-    def ond(self, *, mppts=1, inputs=4, idc=270, kw=75, omit_current=False):
+    def ond(self, *, mppts=1, inputs=4, idc=270, kw=75, omit_current=False, vmpp_min=290):
         ond = synthesize_ond_from_datasheet(
             manufacturer="Satcon", model="PVS", pnom_ac_kw=kw, pmax_ac_kw=kw,
-            vmpp_min_v=290, vmpp_max_v=590, vabs_max_v=600, nb_mppt=mppts, nb_inputs=inputs,
+            vmpp_min_v=vmpp_min, vmpp_max_v=590, vabs_max_v=600, nb_mppt=mppts, nb_inputs=inputs,
             idc_max_a=idc, effic_max_pct=96.5, effic_euro_pct=96,
         )[0]
         if omit_current:
@@ -120,6 +121,19 @@ class CentralInverterTests(unittest.TestCase):
     def test_no_combiner_warning_for_connector_count(self):
         _, summary = self.hydrate(self.request(4, explicit=True))
         self.assertFalse(summary.get("external_dc_combiner_required"))
+
+    def test_no_combiner_hint_for_empty_voltage_window_or_search_limit(self):
+        for vmpp_min, inputs in ((500, 4), (290, 100)):
+            with self.subTest(vmpp_min=vmpp_min, inputs=inputs):
+                self.ond(vmpp_min=vmpp_min, inputs=inputs, idc=1100, kw=260)
+                result = solve_wiring(
+                    self.store, pan_name="Sharp235.PAN", ond_name="PVS.OND", target_dc_kw=None,
+                    wiring=dict(purpose="as_built", modules_per_string=12, module_count=12 * 101, inverter_count=1),
+                )
+                self.assertEqual(result["status"], "blocked")
+                self.assertEqual(result["search"]["max_parallel_per_mppt"], inputs)
+                self.assertNotIn("connector_cap_hint", result["search"])
+                self.assertNotIn("wiring.combiner_boxes", [issue["field"] for issue in result["issues"]])
 
     def test_connector_count_never_overrides_declared_current(self):
         self.ond(idc=20, kw=10)

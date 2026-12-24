@@ -214,6 +214,14 @@ class Wave5HouseWeatherManifestTests(unittest.TestCase):
                 self.assertEqual(paths["met"].name, self.met)
 
     # ------------------------------------------------------------------ Rejection / security cases
+    def test_malformed_weather_assets_block_even_with_other_valid_names(self):
+        for section, role, value in (("created_files", "met", {}), ("artifacts", "sit", 42)):
+            with self.subTest(section=section, role=role):
+                self._write_prepared_manifest(**{section: {role: value}})
+                out = self._run_api(self.base_spec, dry_run=True)
+                self.assertEqual(out["status"], "blocked")
+                self.assertIn(role, str(out["issues"]).lower())
+
     def test_acquisition_manifest_and_invalid_manifests_are_rejected_cleanly(self):
         # 1. Raw acquisition manifest (*_acquisition.json)
         acq_name = "Blind90_SRM104_Chennai_2020_acquisition.json"
