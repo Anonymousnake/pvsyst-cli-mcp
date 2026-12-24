@@ -40,7 +40,7 @@ _LABELS = {
     ),
     "per": rf"{_MAX}\s+(?:dc\s+)?(?:input\s+)?current\s*(?:per|/)\s*mppt|每路\s*mppt\s*最大输入电流",
     "IDCMax": rf"{_MAX}\s+(?:total\s+(?:dc\s+)?input|dc(?:\s+input)?)\s+current|{_MAX}\s+input\s+current(?=\s*\(\s*idcmax\s*\))|最大(?:直流)?总输入电流|最大(?:直流)?输入总电流",
-    "phases": r"(?:number|no\.?)\s+of\s+phases|(?:ac\s+|grid\s+|output\s+)?phases?(?=\s*(?:[:=：|]|\d))|相数",
+    "phases": r"(?:number|no\.?)\s+of\s+phases|(?:ac\s+|grid\s+|output\s+)?phases?(?=\s*(?:[:=：|;；]|\d))|相数",
 }
 _ROWS = re.compile("|".join(f"(?P<{k}>{v}|{k})" for k, v in _LABELS.items()), re.I)
 _LIMITS = {
@@ -61,7 +61,8 @@ _UNIT = rf"(?:k?VA(?!c)|k?W|V(?:ac|dc)?|%|A|{_COUNT}|路|个|串)(?![a-z])"
 _WIRING = (r"(?:(?:[13]|single|three)[ \-\u2010\u2011\u2013]+phase|3\s*[WP]\s*\+\s*N\s*\+\s*PE|"
            r"3\s*/\s*N\s*/\s*PE|L1\s*/\s*L2\s*/\s*L3|50\s*/\s*60\s*Hz)")
 _GRID_SUFFIX = re.compile(rf"(\d\s*V(?:ac)?)(?:[\s,，]+(?:\(\s*{_WIRING}\s*\)|{_WIRING}))+(?=\s*(?:[|;]|$))", re.I)
-_FREQUENCY_SUFFIX = re.compile(r"([^|;\s])(?<!Hz)\s*;\s*(?:50(?:\s*/\s*60)?|60)\s*Hz(?=\s*(?:[|;]|$))", re.I)
+_FREQUENCY = re.compile(r"(?:50(?:\s*/\s*60)?|60)\s*Hz", re.I)
+_FREQUENCY_SUFFIX = re.compile(rf"(?<=[^|;:=：\s])(?<!Hz)\s*;\s*{_FREQUENCY.pattern}(?=\s*(?:[|;]|$))", re.I)
 _TEMP_RATING_SUFFIX = re.compile(
     r"(\d(?:\s*k?(?:W|VA))?)[\s,，]*(?:"
     r"(?:@|at)\s*[+-]?\d+(?:[.,]\d+)?\s*(?:°\s*C|℃|deg\s*C|C\b|°\s*F|℉)"
@@ -272,10 +273,8 @@ def extract_ond(text: str, model: str | None = None):
             continue
         table_row = _table_row(line, len(columns)) if len(columns) > 1 else clean
         table_row = table_row.replace("；", ";")
-        if not label or label.lastgroup in ("phases", "VOutConv"):
-            # Remove frequency metadata for parsing only. Cite the unmodified row.
-            table_row = _FREQUENCY_SUFFIX.sub(r"\1", table_row)
         if not label:
+            table_row = _FREQUENCY_SUFFIX.sub("", table_row)
             if len(columns) > 1 and ("|" in table_row or ";" in table_row):
                 parts = table_row.split("|" if "|" in table_row else ";")
                 if len(parts) == len(columns) + 1 and len(indices) == 1:
@@ -290,6 +289,11 @@ def extract_ond(text: str, model: str | None = None):
         key = label.lastgroup
         keys = ("VMppMin", "VMPPMax") if key == "range" else (key,)
         tail, heading = _strip_heading(key, table_row[label.end():].lstrip("*"))
+        if key in ("phases", "VOutConv"):
+            # Remove frequency metadata for parsing only. Cite the unmodified row.
+            tail = _FREQUENCY_SUFFIX.sub("", tail)
+            if len(columns) <= 1:
+                tail = tail.strip(" ;")
         column_separator = None
         if len(columns) > 1 and ("|" in tail or ";" in tail):
             column_separator = "|" if "|" in tail else ";"
@@ -298,6 +302,8 @@ def extract_ond(text: str, model: str | None = None):
                 tail = tail.lstrip(" :=：\t")
             tail = tail.removeprefix(column_separator).strip(" :=：\t")
             parts = [p.strip() for p in tail.split(column_separator)]
+            if key in ("phases", "VOutConv"):
+                parts = ["" if _FREQUENCY.fullmatch(part) else part for part in parts]
             if len(parts) not in (1, len(columns)):
                 ambiguous.update(keys)
                 continue
