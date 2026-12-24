@@ -26,14 +26,17 @@ def resolve_bess_pack_counts(
     info = btr_info if isinstance(btr_info, dict) else {}
     v_mod = info.get("module_voltage_v") if info.get("module_voltage_v") is not None else info.get("v_nom_v")
     e_mod = info.get("nominal_energy_kwh") if info.get("nominal_energy_kwh") is not None else info.get("energy_kwh")
-    if v_mod is None or float(v_mod) <= 0 or e_mod is None or float(e_mod) <= 0:
+    if v_mod is None or e_mod is None:
         raise ValueError(
             f"Cannot auto-size {file_name}: module_voltage_v and nominal_energy_kwh could not be read from .BTR; "
             "provide explicit series_count and parallel_count instead"
         )
-    v_mod_f, e_mod_f = float(v_mod), float(e_mod)
-    dod = float(soc_max) - float(soc_min)
-    if not (0.0 < dod <= 1.0):
+    v_mod_f = finite_number(v_mod, "battery.module_voltage_v", positive=True)
+    e_mod_f = finite_number(e_mod, "battery.nominal_energy_kwh", positive=True)
+    soc_min = finite_number(soc_min, "battery.soc_min", minimum=0.0)
+    soc_max = finite_number(soc_max, "battery.soc_max", maximum=1.0)
+    dod = soc_max - soc_min
+    if dod <= 0.0:
         raise ValueError("Require 0.0 <= soc_min < soc_max <= 1.0 for battery auto-sizing")
 
     if target_usable_kwh is not None:

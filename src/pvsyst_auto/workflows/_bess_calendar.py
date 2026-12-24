@@ -315,6 +315,8 @@ def run_calendar_bess_sizing(
             stamps = s.get("pv_stamps")
             offset = None
             dt = float(s["dt_hours"])
+            if not math.isfinite(dt) or dt <= 0.0:
+                raise ValueError("Calendar load interval dt_hours must be finite and positive")
             cal_load_kw = array("d")
             cal_peaks = [0.0] * 13
             for i, (raw, value, (scale, is_power), indexed) in enumerate(rows):
@@ -339,7 +341,7 @@ def run_calendar_bess_sizing(
                 month = s["months"][i]
                 cal_peaks[month] = max(cal_peaks[month], kw)
         return dict(s, load_kw=cal_load_kw, has_load=True, base_month_peaks=cal_peaks,
-                    max_load=max(cal_peaks))
+                    max_load=max(cal_peaks), night_aux_kwh=0.0, night_aux_import_cost=0.0)
 
     has_tou = any(p["mode"] == "tou" for p in timeline["plan"])
     strat_list = list(strategies) if strategies else (["tou_arbitrage"] if has_tou else ["self_consumption"])

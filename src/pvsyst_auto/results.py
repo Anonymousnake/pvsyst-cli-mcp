@@ -294,27 +294,19 @@ class RegularResultCsv:
 
     def cell_kwh(self, row: list, col: str, dt_hours: float) -> float:
         """Convert one CSV cell to kWh, integrating power units over ``dt_hours``."""
-        col_i = self.idx.get(col)
-        if col_i is None:
-            return 0.0
-        factor, needs_dt = self.col_scale[col]
-        if factor == 0.0:
-            raise ValueError(f"{col} requires a power or energy unit, got {self.units.get(col, '')!r}")
-        raw = row[col_i]
-        val = float(raw) if isinstance(raw, (int, float)) and math.isfinite(raw) else 0.0
-        return val * factor * (dt_hours if needs_dt else 1.0)
+        value = self.cell_kwh_opt(row, col, dt_hours)
+        return value if value is not None else 0.0
 
     def cell_kw(self, row: list, col: str, dt_hours: float) -> float:
         """Convert one CSV cell to kW, dividing energy units by ``dt_hours``."""
         col_i = self.idx.get(col)
         if col_i is None:
             return 0.0
-        factor, is_power = self.col_scale[col]
-        if factor == 0.0:
-            raise ValueError(f"{col} requires a power or energy unit, got {self.units.get(col, '')!r}")
+        scale = self.col_kw_scale(col, dt_hours)
         raw = row[col_i]
-        val = float(raw) if isinstance(raw, (int, float)) and math.isfinite(raw) else 0.0
-        return val * factor if is_power else (val * factor / dt_hours)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+            return 0.0
+        return float(raw) * scale
 
     def load_columnar(self) -> tuple[ColumnarResultTable, float] | None:
         """Return ``(table, dt_hours)`` from the columnar cache when available and unpatched."""
@@ -354,6 +346,8 @@ class RegularResultCsv:
         factor, is_power = self.col_scale[col]
         if factor == 0.0:
             raise ValueError(f"{col} requires a power or energy unit, got {self.units.get(col, '')!r}")
+        if not is_power and (not math.isfinite(dt_hours) or dt_hours <= 0):
+            raise ValueError("dt_hours must be finite and positive for energy to power conversion")
         return factor if is_power else (factor / dt_hours)
 
     def iter_rows(self, *, validate_all_rows: bool = False):
