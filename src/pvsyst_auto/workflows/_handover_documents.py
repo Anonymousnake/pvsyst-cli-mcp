@@ -20,7 +20,7 @@ _PRIVATE_KEYS = {
     "token", "password", "apikey", "api_key", "secret", "access_token", "credentials", "authorization", "auth",
     "load_profile", "hourly_load", "hourly_profiles", "raw_weather", "measurements", "scada", "cache_key",
 }
-_LOCATION = re.compile(r"(?i)(?:\b[a-z]:[\\/]|\\\\|(?<![\w.])/(?:[\w.~%-]+/)+|\bfile:|(?:https?|s3|gs)://|(?:^|[\s'\"])\.\.[\\/])")
+_LOCATION = re.compile(r"(?i)(?:(?<![a-z0-9_])[a-z]:[\\/]|\\\\|(?<![\w.])/(?:[\w.~%-]+/)+|\bfile:|(?:https?|s3|gs)://|(?:^|[\s'\"])\.\.[\\/])")
 _SOURCE_FIELDS = (
     "component_type", "name", "new_name", "manufacturer", "model", "source_library", "cell_technology",
     "engineering_grade_eligible", "classification", "artifact_origin", "defaulted_fields", "inherited_fields",
@@ -283,7 +283,8 @@ def engineering_documents(inventory, identity, result, spec, blocks, sidecars, *
                    "design_limitations": design.get("limitations", []),
                    "roof": selected(mapping(result.get("roof_evidence")), ("geometry_basis", "input_geometry_level", "modeled_geometry_level",
                                                                          "missing_geometry", "approximations")),
-                   "input_handoff": selected(mapping(result.get("input_handoff")), ("missing_items", "review_items", "external_dependencies")),
+                   "input_handoff": selected(mapping(result.get("input_handoff")), (
+                       "status", "declarations", "missing_items", "review_items", "external_dependencies")),
                    "design_facts": design_facts_doc}
     write("assumptions_and_gaps", "engineering/assumptions.json", assumptions)
 

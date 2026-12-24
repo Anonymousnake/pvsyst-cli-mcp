@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 from importlib.metadata import version
 import json
@@ -49,7 +50,7 @@ def _valid_csv(path: Path | str | None, *, metrics: dict | None = None, storage:
         # export to its own run so a different valid CSV cannot stand in for it.
         return all(_positive(v) for v in totals.values()) and count == 8760 and (
             metrics is None or metrics.get("complete_year") is True and metrics.get("sha256") == fingerprint(path))
-    except (OSError, ValueError, TypeError, IndexError):
+    except (OSError, ValueError, TypeError, IndexError, csv.Error):
         return False
 
 
@@ -58,8 +59,12 @@ def _valid_pdf(path: Path | str | None) -> bool:
         return False
     try:
         with Path(path).open("rb") as stream:
-            return stream.read(5) == b"%PDF-"
-    except OSError:
+            if stream.read(5) != b"%PDF-":
+                return False
+            length = stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, length - 1024))
+            return stream.read().rstrip().endswith(b"%%EOF")
+    except (OSError, TypeError, ValueError):
         return False
 
 
@@ -190,19 +195,22 @@ def _positive(value) -> bool:
     return type(value) in (int, float) and math.isfinite(value) and value > 0
 
 
-def _valid_workbook(path, rows) -> bool:
+def _valid_workbook(report, rows) -> bool:
     """Read the actual workbook, including both scenarios and live formulas."""
     from openpyxl import load_workbook
 
     try:
         # Eager parsing also detects truncated XML in sheets after the first formula.
-        book = load_workbook(path, data_only=False)
+        book = load_workbook(report["excel_report_path"], data_only=False)
         try:
+            if (set(book.sheetnames) != set(report["excel_sheets"])
+                    or not {"Assumptions", "Cashflow", "Scenario_Compare", "Selector Evidence"} <= set(book.sheetnames)):
+                return False
             sheet = book["Selector Evidence"]
-            records = {(r[0], r[1]): r[11] for r in sheet.iter_rows(min_row=2, values_only=True) if r[1]}
-            linked = all(records.get((r["label"], r["architecture"])) == r["year1_energy_kwh"] for r in rows)
+            records = [(r[0], r[1], r[11]) for r in sheet.iter_rows(min_row=2, values_only=True) if r[1]]
+            linked = all((r["label"], r["architecture"], r["year1_energy_kwh"]) in records for r in rows)
             return (len(records) == len(ROOF_ARCHITECTURES) and linked
-                    and any(cell.data_type == "f" for ws in book for row in ws for cell in row))
+                    and any(cell.data_type == "f" for row in book["Cashflow"] for cell in row))
         finally:
             book.close()
     except Exception:
@@ -223,11 +231,13 @@ def _native_ok(run: dict, *, roof: bool) -> bool:
         attempts = run.get("runs") or []
         readback = (run.get("roof_evidence") or {}).get("native_readback") or {}
         attempt = attempts[-1] if attempts else {}
-        receipt = attempt.get("native") or {}
-        if (attempt.get("status") != "returned" or not isinstance(receipt.get("warnings"), list)
-                or receipt.get("error") or readback.get("cli_consumed") is not True):
+        if attempt.get("status") != "returned" or readback.get("cli_consumed") is not True:
             return False
-    return (run.get("stage") == "completed" and run.get("status") in ("completed", "needs_review")
+        receipt = attempt.get("native")
+    else:
+        receipt = run.get("run")
+    return (isinstance(receipt, dict) and isinstance(receipt.get("warnings"), list) and not receipt.get("error")
+            and run.get("stage") == "completed" and run.get("status") in ("completed", "needs_review")
             and run.get("native_consumption_verified") is True and not run.get("issues") and not run.get("error"))
 
 
@@ -325,7 +335,7 @@ def _comparison(res: dict, results: Path, *, roof: bool, dry: bool) -> dict:
         })
     report = res.get("report") or {}
     if roof:
-        checks["xlsx"] = None if dry else _valid_workbook(report.get("excel_report_path"), rows)
+        checks["xlsx"] = None if dry else _valid_workbook(report, rows)
     if report.get("status") == "failed":
         reasons.add("report_failed")
     if gate.get("top_blocked_by_gate"):
@@ -361,7 +371,8 @@ def _case_result(name: str, res: dict, ws: Path, dry: bool) -> dict:
         rows = stage.get("verified_comparisons") or []
         row = rows[0] if len(rows) == 1 else {}
         decision = res.get("recommendation") or {}
-        native = len(rows) == 1 and stage.get("executed_count") == 1 and not stage.get("error")
+        native = (len(rows) == 1 and stage.get("executed_count") == 1
+                  and not stage.get("error") and not row.get("error") and not row.get("issues"))
         checks["csv"] = _valid_csv(results / (row.get("csv_name") or ""), storage=True) if row and not dry else None
         checks["positive_energy"] = _positive((row.get("pvsyst_exact") or {}).get("year1_energy_kwh")) if row and not dry else None
         load = _manifest(results / "smoke_ci_load_1990_load.json").get("normalized_inspection") or {}
@@ -391,11 +402,17 @@ def _case_result(name: str, res: dict, ws: Path, dry: bool) -> dict:
         checks["csv"] = None if dry else _valid_csv(artifacts.get("csv"), metrics=run.get("metrics") or {})
         if design or repower:
             checks["pdf"] = None if dry else _valid_pdf(artifacts.get("pdf"))
-        native = native and res.get("native_consumption_verified") is not False
+        native = native and res.get("native_consumption_verified") is True
         ok = dry or run.get("status") == status
+        if not dry and not repower:
+            # The caller must receive the same engineering alerts as the saved run.
+            public_diag = res.get("diagnostics") or {}
+            saved_diag = run.get("diagnostics") or {}
+            if any(public_diag.get(k) != saved_diag.get(k) for k in ("needs_review", "max_severity", "top_findings")):
+                reasons.add("diagnostic_mismatch")
         if design and not dry:
-            if (run.get("design_evidence") or {}).get("review_required") is True and any(
-                    "sizing_mode='auto_from_components'" in w for w in warnings):
+            if (all((obj.get("design_evidence") or {}).get("review_required") is True for obj in (res, run))
+                    and any("sizing_mode='auto_from_components'" in w for w in warnings)):
                 reasons.add("auto_from_components")
         if not design and not dry:
             handoff = run.get("input_handoff") or {}

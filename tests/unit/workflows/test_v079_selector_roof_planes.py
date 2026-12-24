@@ -1,5 +1,6 @@
 """A selector candidate spans the roofs as one near-shading and electrical scene."""
 from copy import deepcopy
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -10,7 +11,7 @@ from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.project.variants import VariantStore
 from pvsyst_auto.workflows.design_selector import _normalize_site, compare_design_options
 from pvsyst_auto.workflows.house import run_house_task
-from pvsyst_auto.workflows.revision import load_engineering_run
+from pvsyst_auto.workflows.revision import export_engineering_delivery, load_engineering_run
 from tests._fixtures import init_workspace
 from tests.unit.workflows.test_design_selector import (
     _base_spec, _DesignSelectorCli, _write_pan_and_ond, _write_site_and_met,
@@ -132,6 +133,15 @@ class MultiPlaneSelectorTests(unittest.TestCase):
                                   if item["reason"] == "engineering_basis_not_supplied"}, missing)
                 if missing:
                     self.assertEqual((row["sim_status"], handoff["status"]), ("needs_review", "needs_review"))
+                if prefix == "Partial":
+                    path = self.ws / "Results" / name
+                    record = json.loads(path.read_bytes())
+                    record["input_handoff"]["missing_items"] = []
+                    path.write_text(json.dumps(record), encoding="utf-8")
+                    delivery = export_engineering_delivery(self.store, manifest_name=name, output_name="partial.zip",
+                                                           dry_run=False)
+                    self.assertEqual(delivery["status"], "blocked")
+                    self.assertFalse((self.ws / "Results" / "partial.zip").exists())
 
     def test_single_roof_regression(self):
         result = self.compare({"site_dimensions_m": {"length_m": 64, "width_m": 72}}, ["roof_flat_tilted"])

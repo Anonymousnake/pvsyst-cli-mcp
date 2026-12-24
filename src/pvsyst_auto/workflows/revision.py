@@ -14,7 +14,7 @@ import subprocess
 import zipfile
 from pvsyst_auto.native.cli import PVsystError, VAR_GROUPS, build_sfi, iter_result_csv, result_units
 from pvsyst_auto.pvobject import objects
-from pvsyst_auto.engineering.comparison import build_project_handoff
+from pvsyst_auto.engineering.comparison import build_project_handoff, roof_handoff_matches
 from pvsyst_auto.project.paths import project_name, safe_filename, variant_id, workspace_file, write_json
 from pvsyst_auto.results import annual_summary, fingerprint, verify_native_csv_context, verify_pdf_header
 from pvsyst_auto.project.tracking import create_tracking_variant
@@ -136,7 +136,7 @@ def _check_house_run(store, record, path, project, variant):
     selected = Path(project).stem + "." + variant
     handoff = record["input_handoff"]
     if (guards["native_variant"] != record["working_files"][selected]
-            or handoff.get("declarations", {}) != request.get("declarations", {})
+            or not roof_handoff_matches(handoff, request)
             or guards["working_project"] != record["working_files"][project]
             or handoff["input_snapshot"].get("project_file") != project
             or handoff["input_snapshot"].get("variant_file") != selected

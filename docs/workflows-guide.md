@@ -253,6 +253,8 @@ async def check_design(session, spec):
 
 三项均为可选的非空文本。比选时各屋顶候选共用这份声明。未提供的依据保留在 `input_handoff.missing_items`，不会从设备文件、天气文件或软件默认值推断。声明单独保存在 `input_handoff.declarations`，不改写仿真输入，也不会消除遮挡等独立复核项。住宅任务可用 `verbose=true` 查看完整交接信息，屋顶比选可逐个查看 `Results/<工程名>_house_task.json`。续跑须保持原声明一致。
 
+住宅任务指定 `spec.delivery_zip` 后，可在包内 `engineering/assumptions.json` 的 `assumptions_and_gaps.input_handoff` 核对声明、缺项和复核状态。请填写适合交付的来源描述。包内会隐去含本机绝对路径或网址的声明值。
+
 `pvsyst_run_house_task(spec, dry_run=True, confirm=False, resume=False, retry_simulation=False)` 全程无桌面 GUI 自动化，串联工作工程克隆、`.pvc2` 生成（含屋顶网格与 `building`/`tree`/`wall`/`mesh` 四类 `obstacles`）、免头写入含 3D 阴影/组件布局的 `.VCx`，再调 `PVsystCLI.exe` 跑全年仿真并支持断点续跑；正式执行（`dry_run=False`）与断点续跑（`resume=True`）都必须同时传入 `confirm=True`（未确认时返回 `status="confirmation_required"`）。若需使用自定义规格书组件，请先用 `pvsyst_build_sourced_component` 生成 `.PAN`/`.OND`，再将其文件名传入 `pvsyst_run_house_task`。
 
 新建住宅或工商业屋面交付也使用原始请求的 `spec.delivery_zip`。在 `spec.roof_evidence` 中注明屋面几何和障碍物的测绘来源，预检后以 `dry_run=False, confirm=True` 执行，并核对 `delivery` 回执；原生仿真不能替代现场测绘。

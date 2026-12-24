@@ -35,6 +35,24 @@ def roof_declarations(value):
     return declared
 
 
+def _missing_declaration_fields(declared, required):
+    if not declared:
+        return {"declarations"}
+    return {f"declarations.{key}" for key in required if key not in declared}
+
+
+def roof_handoff_matches(handoff, request):
+    """Check the supplied basis and its unresolved gaps on resume and delivery."""
+    declared = roof_declarations(request.get("declarations"))
+    missing = handoff.get("missing_items")
+    if (handoff.get("declarations") != declared or not isinstance(missing, list)
+            or not all(isinstance(item, dict) for item in missing)):
+        return False
+    fields = {item.get("field") for item in missing if item.get("reason") == "engineering_basis_not_supplied"}
+    status = "needs_review" if missing or handoff.get("review_items") else "ready"
+    return fields == _missing_declaration_fields(declared, ROOF_DECLARATIONS) and handoff.get("status") == status
+
+
 def _root_values(block, names):
     return {name: block.one(name)[1] for name in names if name in block.fields}
 
@@ -206,14 +224,10 @@ def build_project_handoff(store, *, project, variant, declarations=None, require
             review.extend(str(item) for item in structure.get("issues", []))
             review.extend(str(item) for item in structure.get("warnings", []))
             review.extend("未完成的保存结构检查：" + str(item) for item in structure.get("unchecked_checks", []))
-            if not declared:
-                missing.append({"field": "declarations", "reason": "engineering_basis_not_supplied",
-                                "action": "补充本项目设备来源、天气来源及现场设计条件；保存值和软件默认值不自动成为工程依据。"})
-            else:
-                for key in required_declarations:
-                    if key not in declared:
-                        missing.append({"field": f"declarations.{key}", "reason": "engineering_basis_not_supplied",
-                                        "action": f"补充本项目的 declarations.{key} 工程依据。"})
+            for field in sorted(_missing_declaration_fields(declared, required_declarations)):
+                action = ("补充本项目设备来源、天气来源及现场设计条件；保存值和软件默认值不自动成为工程依据。"
+                          if field == "declarations" else f"补充本项目的 {field} 工程依据。")
+                missing.append({"field": field, "reason": "engineering_basis_not_supplied", "action": action})
             if store._read(project_path) != project_bytes or store._read(variant_path) != variant_bytes:
                 raise ValueError("Project or variant changed while building the engineering handoff")
             saved = {"project": {"name": root.one("Comment")[1] if "Comment" in root.fields else None, "variant_name": parameters.get("variant_name"),
