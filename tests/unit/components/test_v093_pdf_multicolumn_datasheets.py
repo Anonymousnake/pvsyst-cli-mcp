@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+from tests._pdf_stub import ensure_pypdf_or_stub
 
 from pvsyst_auto.components._ond_text import extract_ond
 from pvsyst_auto.components._pan_text import extract_pan
@@ -297,6 +300,9 @@ class V093PdfMulticolumnDatasheetTests(unittest.TestCase):
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
         self.tmp = Path(td.name)
+        ctx = ensure_pypdf_or_stub()
+        ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
 
     def _preview(self, comp_type: str, parsed: dict, *, strict_lexer: bool = False) -> dict:
         ws = self.tmp / f"ws_{comp_type}_{parsed['model'].replace(' ', '_')}"
@@ -611,7 +617,7 @@ Short-Circuit Current - Isc (A) | 13.89 A | 11.21 A | 15.30 A | 13.95 A | 11.26 
         page_type_err = MagicMock()
         page_type_err.extract_text.side_effect = lambda **kw: (_ for _ in ()).throw(TypeError("no mode")) if kw else "Plain fallback text 100 kW"
         reader_mock = MagicMock(pages=[page_type_err])
-        with patch("pypdf.PdfReader", return_value=reader_mock):
+        with patch.dict(sys.modules, {"pypdf": types.SimpleNamespace(PdfReader=lambda *a, **kw: reader_mock)}):
             txt, meta = extract_pdf_layout_text(dummy_pdf)
         self.assertEqual(meta["extraction_mode"], "default")
         self.assertIn("Plain fallback text 100 kW", txt)
@@ -619,7 +625,7 @@ Short-Circuit Current - Isc (A) | 13.89 A | 11.21 A | 15.30 A | 13.95 A | 11.26 
         # Fallback to plain extract_text() when layout returns fewer alphanumeric chars
         page_sparse_layout = MagicMock()
         page_sparse_layout.extract_text.side_effect = lambda **kw: "short" if kw.get("extraction_mode") == "layout" else "Complete plain text with 580 W and 42.5 V"
-        with patch("pypdf.PdfReader", return_value=MagicMock(pages=[page_sparse_layout])):
+        with patch.dict(sys.modules, {"pypdf": types.SimpleNamespace(PdfReader=lambda *a, **kw: MagicMock(pages=[page_sparse_layout]))}):
             txt2, meta2 = extract_pdf_layout_text(dummy_pdf)
         self.assertEqual(meta2["extraction_mode"], "default")
         self.assertIn("580 W", txt2)

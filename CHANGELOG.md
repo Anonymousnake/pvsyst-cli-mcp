@@ -2,6 +2,10 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.93.1 — Clean CI optional `[pdf]` test isolation
+
+- **Zero-Skip Optional `[pdf]` Unit-Test Compatibility (`tests/_pdf_stub.py`, `tests/unit/components/test_v093_pdf_multicolumn_datasheets.py`, `tests/unit/workflows/test_v093_multisource_extraction.py`)**: Added a pure-Python fallback `PdfReader` test stub activated only when the optional `[pdf]` extra (`pypdf`) is not installed, keeping base-wheel CI matrices 100% green with zero skips while continuing to exercise real `pypdf.PdfReader` whenever `[pdf]` is installed.
+
 ## v0.93.0 — Project understanding wave 1: multi-column manufacturer PDF datasheets, multi-source DXF/SLD/grid-approval fact intake, quantified conflict impact matrices & rooftop handover decision ledgers
 
 - **Multi-Column Manufacturer PDF Datasheet Parsing (`components/{_pdf_table,datasheet_extract,_pan_text,_ond_text}.py`)**: Added layout-aware `pypdf` table extraction (`extraction_mode="layout"` with automatic fallback and page prioritization for >24k-char PDFs); supported interleaved `STC / NOCT` (`STC / NMOT` / `STC / BNPI`) multi-power-bin PAN columns without cross-column contamination, preserved extraction past mechanical `Bifaciality` / `Dual-Glass` lines and label-symbol hyphens (`Maximum Power - Pmax`), expanded bilingual PAN/OND labels, and extracted OND `max_isc_per_mppt_a`, `inputs_per_mppt` (including `20 (2 per MPPT)`), `nominal_dc_voltage_v`, and ambient-temperature ratings (`100 kW @ 40°C`).

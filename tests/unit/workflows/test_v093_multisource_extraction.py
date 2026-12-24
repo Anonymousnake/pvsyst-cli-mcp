@@ -13,6 +13,7 @@ from pvsyst_auto.workflows._design_facts_geo import (
     parse_sld_line,
 )
 from pvsyst_auto.workflows.design_facts import resolve_design_facts
+from tests._pdf_stub import ensure_pypdf_or_stub
 
 
 def _lwpoly(layer: str, pts: list[tuple[float, float]], *, elev: float = 0.0, thickness: float = 0.0) -> str:
@@ -174,6 +175,9 @@ class LayoutAwarePdfTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.ws = Path(self._tmp.name)
+        ctx = ensure_pypdf_or_stub()
+        ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
 
     def test_pdf_multicolumn_schedule_and_plain_kv_extraction(self):
         stream = "\n".join([
