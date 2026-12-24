@@ -343,7 +343,7 @@ def run_physics_bvh_batch_sweep(
         err = str((row or {}).get("error") or "").strip()
         val_ok = isinstance(vals, dict) and sort_metric in vals and isinstance(vals[sort_metric], (int, float)) and math.isfinite(float(vals[sort_metric]))
         if row and val_ok and not err.lower().startswith("error"):
-            verified_parsed.append({"id": sid, "values": dict(vals), "hourly_file": "", "error": err})
+            verified_parsed.append({**row, "id": sid, "values": dict(vals), "hourly_file": "", "error": err})
         else:
             failed_top.append({
                 "id": sid,
@@ -383,8 +383,8 @@ def run_physics_bvh_batch_sweep(
             "anchors_evaluated": 0,
             "topk_verified_additional": len(top_indices) - len(failed_top),
             "topk_failed": len(failed_top),
-            "total_cli_evaluated": len(verified_parsed),
-            "cli_calls_saved": max(0, n_total - len(verified_parsed)),
+            "total_cli_evaluated": base_result.get("batch_runs", len(verified_parsed)),
+            "cli_calls_saved": max(0, n_total - base_result.get("batch_runs", len(verified_parsed))),
             "surrogate_predictions": preds_sorted[:min(20, n_total)],
         },
         scenario_count=len(verified_parsed),

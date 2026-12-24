@@ -306,6 +306,8 @@ def _expand_scenarios(
                 hourly_name = f"{sweep_stem}_SIM_{idx}.CSV"
             if hourly_name:
                 safe_filename(hourly_name, ".csv")
+                if ";" in hourly_name or hourly_name != hourly_name.strip():
+                    raise ValueError("Scenario hourly_file must not contain semicolons or start with whitespace")
                 if hourly_name.casefold() in seen_hourly:
                     raise ValueError(f"Duplicate scenario hourly_file: {hourly_name}")
                 seen_hourly.add(hourly_name.casefold())
@@ -402,6 +404,7 @@ def _finalize_batch_result(
     out["stage"] = "parse_results"
     actual_summary = Path(sim["batch_summary"])
     parsed = parse_batch_results(actual_summary, columns=tuple(res_vars))
+    out["units"] = parsed.get("units", {})
     issues = submission_issues(parsed, expanded, res_vars, BATCH_PARAMETERS)
     out["artifacts"]["batch_summary"] = str(actual_summary)
     out.update(execution_succeeded=True, results_complete=False, recommendation_scope="none")
@@ -502,6 +505,7 @@ def run_batch_sweep(
         try:
             proj = project_name(project)
             var = variant_id(variant)
+            PVsystCLI._log_level(log_level)
             if proj not in cli.list_projects() or var not in cli.list_variants(proj):
                 raise ValueError(f"Project {proj} and variant {var} must exist in the workspace")
 
@@ -530,17 +534,20 @@ def run_batch_sweep(
                     "Decimal albedo values in (0, 1] were converted to [%] for PVsyst UserBatch CSV: "
                     + ", ".join(dict.fromkeys(albedo_notes))
                 )
-            will_surrogate = surrogate_top_k is not None and surrogate_top_k < len(expanded) and not export_hourly
+            # A single named hourly export also requires the original native batch.
+            hourly_names = [row["hourly_file"] for row in expanded if row["hourly_file"]]
+            will_surrogate = surrogate_top_k is not None and surrogate_top_k < len(expanded) and not hourly_names
             if will_surrogate and background is True:
                 raise ValueError("surrogate_top_k cannot be combined with background=True; set background=False or omit background")
             eff_background = False if (will_surrogate and background is None) else ((len(expanded) >= ASYNC_RECOMMENDED_THRESHOLD) if background is None else background)
+            scheduling_notice = []
             if dry_run and len(expanded) >= ASYNC_RECOMMENDED_THRESHOLD:
                 preflight_warnings.append(
                     f"Batch sweep has {len(expanded)} scenarios (>={ASYNC_RECOMMENDED_THRESHOLD}), which may exceed "
                     "synchronous MCP client timeouts; use background=True (or omit background in MCP for auto-async) and poll with job_id."
                 )
             elif not dry_run and background is None and eff_background:
-                preflight_warnings.append(
+                scheduling_notice.append(
                     f"Auto-enabled background=True for {len(expanded)} scenarios (>={ASYNC_RECOMMENDED_THRESHOLD}) to avoid synchronous MCP timeouts; poll completion with the returned job_id."
                 )
 
@@ -551,8 +558,6 @@ def run_batch_sweep(
             params_path = workspace_file(cli.workspace, "UserBatch", params_filename, ".csv")
             rvt_path = workspace_file(cli.workspace, "UserBatch", rvt_filename, ".rvt")
             summary_path = workspace_file(cli.workspace, "UserBatch", summary_filename, ".csv")
-
-            hourly_names = [row["hourly_file"] for row in expanded if row["hourly_file"]]
 
             def check_new_artifacts() -> None:
                 for path in (params_path, rvt_path, summary_path):
@@ -586,7 +591,7 @@ def run_batch_sweep(
                 scenario_count=len(expanded),
                 recommended_background=len(expanded) >= ASYNC_RECOMMENDED_THRESHOLD,
                 estimated_seconds=len(expanded) * 35,
-                warnings=preflight_warnings,
+                warnings=preflight_warnings + scheduling_notice,
                 planned_scenarios=[
                     {
                         "id": row["id"],
@@ -597,7 +602,7 @@ def run_batch_sweep(
                     }
                     for row in expanded
                 ],
-                artifacts={
+                artifacts={} if will_surrogate else {
                     "batch_params": str(params_path),
                     "batch_rvt": str(rvt_path),
                     "expected_batch_summary": str(summary_path),
@@ -608,21 +613,53 @@ def run_batch_sweep(
             if dry_run:
                 return result
 
+            workspace = Path(cli.workspace)
+            job_path = workspace.resolve(strict=True) / "UserBatch" / f"{sweep_name}_job.json"
             # Optional cross-run SHA-256 sweep cache lookup under PVSYST_STATE_DIR/sweep_cache
             cache_fps: list[str] = []
-            if use_cache and not export_hourly:
+
+            def lookup_cache():
                 from pvsyst_auto.workflows._sweep_cache import try_serve_cached_sweep
-                cached_res, cache_fps = try_serve_cached_sweep(
+                return try_serve_cached_sweep(
                     cli, proj=proj, var=var, expanded=expanded, res_vars=res_vars,
-                    sort_metric=sort_metric, sort_descending=sort_descending,
+                    sort_metric=sort_metric, sort_descending=sort_descending, log_level=log_level,
                     base_result=result, preflight_warnings=preflight_warnings, rank_fn=rank_batch_scenarios,
                 )
+
+            # CLI version queries take the workspace lock. An active worker must
+            # never hold up a retry or a new background reservation.
+            cache_enabled = use_cache and not hourly_names
+            defer_lookup = cache_enabled and eff_background and not cli._lock.acquire(blocking=False)
+            if cache_enabled and not defer_lookup:
+                try:
+                    cached_res, cache_fps = lookup_cache()
+                finally:
+                    if eff_background:
+                        cli._lock.release()
                 if cached_res is not None:
-                    return cached_res
+                    # A legacy sweep name must never resolve to a different result when polled.
+                    if not job_path.exists():
+                        if eff_background:
+                            check_new_artifacts()
+                        return cached_res
+                    previous = poll_batch_job(workspace, sweep_name)
+                    if previous.get("status") != "running" or not eff_background:
+                        fields = ("status", "project", "variant", "result_variables", "units", "sort_by",
+                                  "sort_descending", "planned_scenarios", "ranked_scenarios")
+                        if (any(previous.get(key) != cached_res[key] for key in fields)
+                                or previous.get("warnings") != result["warnings"]):
+                            raise ValueError("Batch job has different results; choose a fresh sweep_name")
+                        return cached_res
+                    # Active retries must go through the normal reservation and deduplication checks.
 
             # Optional two-stage surrogate coarse screening -> Top-K real CLI verification
             if will_surrogate and not eff_background:
                 from pvsyst_auto.workflows._sweep_cache import run_surrogate_batch_sweep
+
+                # Only the subsets run natively. Preserve their evidence under the
+                # original scenario IDs, including when a later subset fails.
+                result.update(warnings=preflight_warnings, batch_runs=0, cache_hits=0, cli_invoked=False)
+
                 def _run_subset(sub_expanded: list[dict[str, Any]], tag: str) -> list[dict[str, Any]]:
                     sub_res = run_batch_sweep(
                         cli, project=proj, variant=var, sweep_name=f"{sweep_name[:48]}_{tag}",
@@ -632,14 +669,28 @@ def run_batch_sweep(
                         allow_window_creation=allow_window_creation, use_cache=use_cache, surrogate_top_k=None,
                         _already_normalized=True,
                     )
+                    if sub_res.get("execution_succeeded"):
+                        result["cli_invoked"] = True
+                        result["batch_runs"] += len(sub_expanded)
+                        for key in ("batch_params", "batch_rvt", "batch_summary"):
+                            result["artifacts"][f"{tag}_{key}"] = sub_res["artifacts"][key]
+                    result["cache_hits"] += sub_res.get("cache_hits", 0)
+                    ids = {f"SIM_{i}": sc["id"] for i, sc in enumerate(sub_expanded, 1)}
+                    for warning in sub_res["warnings"]:
+                        sid, sep, detail = warning.partition(":")
+                        warning = ids.get(sid, sid) + sep + detail
+                        if warning not in preflight_warnings:
+                            preflight_warnings.append(warning)
                     if sub_res.get("stage") == "reconcile_results" or sub_res.get("status") in ("blocked", "failed"):
                         raise ValueError("; ".join(sub_res.get("issues") or sub_res.get("warnings") or ["Incomplete screening batch"]))
+                    if result.setdefault("units", sub_res["units"]) != sub_res["units"]:
+                        raise ValueError("Cannot rank screening batches with different result units")
                     rows_out = []
                     by_sub = {str(r.get("id")): r for r in [*(sub_res.get("ranked_scenarios") or []), *(sub_res.get("failed_scenarios") or [])]}
-                    for k_i, orig_sc in enumerate(sub_expanded, start=1):
-                        r = by_sub.get(f"SIM_{k_i}")
+                    for sid, original in ids.items():
+                        r = by_sub.get(sid)
                         if r:
-                            rows_out.append({**r, "id": orig_sc["id"]})
+                            rows_out.append({**r, "id": original})
                     return rows_out
                 if surrogate_mode == "physics_bvh":
                     from pvsyst_auto.workflows._bvh_surrogate import run_physics_bvh_batch_sweep
@@ -655,17 +706,30 @@ def run_batch_sweep(
                 )
 
             def cache_completed(response):
-                if not cache_fps or response.get("status") != "completed" or response.get("warnings"):
+                if not cache_fps:
                     return
-                from pvsyst_auto.workflows._sweep_cache import persist_sweep_cache, sweep_fingerprints
-                if cache_fps == sweep_fingerprints(cli, proj, var, expanded, res_vars):
-                    response["cache_stored"] = persist_sweep_cache(Path(cli.workspace), fingerprints=cache_fps,
-                                                                   final_result=response, expanded=expanded)
+                from pvsyst_auto.workflows._sweep_cache import invalidate_sweep_cache, persist_sweep_cache, sweep_fingerprints
+                if cache_fps == sweep_fingerprints(cli, proj, var, expanded, res_vars, log_level=log_level):
+                    try:
+                        if response.get("status") != "completed" or response.get("warnings"):
+                            invalidate_sweep_cache(workspace, cache_fps)
+                            return
+                        response["cache_stored"] = persist_sweep_cache(
+                            workspace, fingerprints=cache_fps, final_result=response, expanded=expanded,
+                        )
+                    except OSError as exc:
+                        response["warnings"].append(f"Could not update all sweep cache entries ({type(exc).__name__}).")
 
             def execute_batch(base_result: dict[str, Any]) -> dict[str, Any]:
                 # This is the worker's business lock, not the shared job registry lock.
+                nonlocal cache_fps
                 with cli._lock:
                     check_new_artifacts()
+                    if defer_lookup:
+                        cached_res, cache_fps = lookup_cache()
+                        if cached_res is not None:
+                            cached_res["warnings"].extend(scheduling_notice)
+                            return cached_res
                     license_state = cli.license_info(allow_window_creation=allow_window_creation)
                     if license_state.get("status") == "TRIAL" and license_state.get("remaining_executions") == 0:
                         raise ValueError("PVsystCLI reports no remaining trial executions")
@@ -686,12 +750,13 @@ def run_batch_sweep(
                         base_result, sim=sim, res_vars=res_vars, expanded=expanded,
                         sort_metric=sort_metric, sort_descending=sort_descending, extra_warnings=preflight_warnings,
                     )
+                    # Scheduling is informational. Keep all input, native and scenario
+                    # warnings in the cache eligibility check.
                     cache_completed(final_res)
+                    final_res["warnings"].extend(scheduling_notice)
                     return final_res
 
             if eff_background:
-                workspace = Path(cli.workspace)
-                job_path = workspace.resolve(strict=True) / "UserBatch" / f"{sweep_name}_job.json"
                 targets = batch_job_targets(
                     workspace, sweep_name=sweep_name, params_path=params_path,
                     summary_path=summary_path, rvt_path=rvt_path, job_meta_path=job_path,

@@ -13,11 +13,12 @@ import math
 import os
 import re
 from pathlib import Path
+import sys
 import tempfile
 import time
 from typing import Any
 
-from pvsyst_auto.project.paths import workspace_state_dir
+from pvsyst_auto.project.paths import get_sweep_cache_dir
 from pvsyst_auto._accel import EXPECTED_RUST_CORE_VERSION
 
 _CACHE_SUBDIR = "sweep_cache"
@@ -30,9 +31,6 @@ def _valid_fingerprint(fingerprint: Any) -> bool:
     return isinstance(fingerprint, str) and bool(_FINGERPRINT_RE.fullmatch(fingerprint))
 
 
-from pvsyst_auto.project.paths import get_sweep_cache_dir
-
-
 def compute_scenario_fingerprint(
     *,
     variant_bytes: bytes,
@@ -40,12 +38,18 @@ def compute_scenario_fingerprint(
     result_variables: list[str] | tuple[str, ...],
     weather_hashes: dict[str, str] | None = None,
     cli_version: str = "",
+    log_level: int | None = 3,
+    project: str = "",
+    variant: str = "",
+    formatted: dict[str, str] | None = None,
 ) -> str:
     """Compute a deterministic SHA-256 fingerprint for one parametric PVsystCLI scenario."""
     norm_vc = b"\n".join(line.rstrip(b"\r") for line in variant_bytes.splitlines())
     payload = {
-        "schema": 3, "solver": EXPECTED_RUST_CORE_VERSION,
+        "schema": 6, "solver": EXPECTED_RUST_CORE_VERSION,
+        "project": project, "variant": variant, "formatted": formatted,
         "cli_version": str(cli_version or ""),
+        "log_level": log_level,
         "vc_sha256": hashlib.sha256(norm_vc).hexdigest(),
         "params": {str(k): scenario_params[k] for k in sorted(scenario_params)},
         "vars": [str(v) for v in result_variables],
@@ -64,15 +68,24 @@ def load_cached_scenario(workspace: Path, fingerprint: str) -> dict[str, Any] | 
         return None
     try:
         data = json.loads(cache_path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or data.get("fingerprint") != fingerprint or "metrics" not in data:
+        if (not isinstance(data, dict) or data.get("schema") != 1
+                or data.get("fingerprint") != fingerprint or "metrics" not in data):
             return None
         try:
             os.utime(cache_path, None)
         except OSError:
             pass
         return data
-    except (OSError, json.JSONDecodeError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
+
+
+def invalidate_sweep_cache(workspace: Path, fingerprints: list[str]) -> None:
+    """Retire prior readings when a fresh batch could not confirm them."""
+    cache_dir = get_sweep_cache_dir(workspace)
+    for fingerprint in set(fingerprints):
+        if _valid_fingerprint(fingerprint):
+            (cache_dir / f"{fingerprint}.json").unlink(missing_ok=True)
 
 
 def _evict_cache_if_needed(cache_dir: Path, *, max_entries: int = _MAX_CACHE_ENTRIES, max_bytes: int = _MAX_CACHE_BYTES) -> None:
@@ -107,6 +120,7 @@ def store_cached_scenario(
     fingerprint: str,
     metrics: dict[str, Any],
     scenario_params: dict[str, Any],
+    units: dict[str, str] | None = None,
     max_entries: int = _MAX_CACHE_ENTRIES,
     max_bytes: int = _MAX_CACHE_BYTES,
 ) -> Path:
@@ -120,6 +134,7 @@ def store_cached_scenario(
         "fingerprint": fingerprint,
         "cached_at_epoch": round(time.time(), 3),
         "params": scenario_params,
+        "units": units or {},
         "metrics": metrics,
     }
     raw = json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
@@ -219,8 +234,11 @@ def _variant_fingerprint_context(cli: Any, proj: str, var: str) -> tuple[bytes, 
     refs = []
     for blob in blobs:
         for line in blob.decode("utf-8-sig").splitlines():
-            name = line.partition("=")[2].strip()
+            field, _, value = line.partition("=")
+            name = value.strip()
             if name:
+                if field.strip().casefold() in ("shdfile", "ombragefile", "shadingfile") and Path(name).suffix.lower() != ".shd":
+                    raise ValueError("Unresolved native shading file")
                 refs.append(name)
     deps = _collect_input_hashes(ws, refs)
     try:
@@ -230,7 +248,7 @@ def _variant_fingerprint_context(cli: Any, proj: str, var: str) -> tuple[bytes, 
     return b"\n---VC---\n".join(blobs), deps, version
 
 
-def sweep_fingerprints(cli, proj, var, expanded, res_vars):
+def sweep_fingerprints(cli, proj, var, expanded, res_vars, *, log_level: int | None = 3):
     from pvsyst_auto.workflows.progress import _collect_input_hashes
     try:
         native, deps, version = _variant_fingerprint_context(cli, proj, var)
@@ -240,8 +258,10 @@ def sweep_fingerprints(cli, proj, var, expanded, res_vars):
         deps.update(_collect_input_hashes(Path(cli.workspace), params))
         if not {".met", ".sit", ".pan", ".ond"}.issubset({Path(k).suffix.lower() for k in deps}):
             return []
-        return [compute_scenario_fingerprint(variant_bytes=native, scenario_params=sc, result_variables=res_vars,
-                                             weather_hashes=deps, cli_version=version) for sc in params]
+        return [compute_scenario_fingerprint(
+            variant_bytes=native, scenario_params=values, result_variables=res_vars, weather_hashes=deps,
+            cli_version=version, log_level=log_level, project=proj, variant=var, formatted=row.get("formatted"),
+        ) for row, values in zip(expanded, params)]
     except (ValueError, OSError):
         return []
 
@@ -258,20 +278,31 @@ def try_serve_cached_sweep(
     base_result: dict[str, Any],
     preflight_warnings: list[str],
     rank_fn: Any,
+    log_level: int | None = 3,
 ) -> tuple[dict[str, Any] | None, list[str]]:
     """Return ``(cached_result, fingerprints)``; cached_result is non-None when 100% of scenarios hit cache."""
-    fps = sweep_fingerprints(cli, proj, var, expanded, res_vars)
+    fps = sweep_fingerprints(cli, proj, var, expanded, res_vars, log_level=log_level)
     if not fps:
         return None, []
     parsed_scenarios: list[dict[str, Any]] = []
+    units = None
     for sc, fp in zip(expanded, fps):
         hit = load_cached_scenario(Path(cli.workspace), fp)
-        if (hit is None or not isinstance(hit.get("metrics"), dict)
-                or any(type(hit["metrics"].get(k)) not in (int, float) or not math.isfinite(hit["metrics"][k]) for k in res_vars)):
+        if (hit is None or hit.get("params") != sc.get("parameters", sc.get("params", {}))
+                or not isinstance(hit.get("units"), dict)
+                or any(k not in res_vars or not isinstance(u, str) for k, u in hit["units"].items())
+                or (units is not None and hit["units"] != units)
+                or not isinstance(hit.get("metrics"), dict)
+                or hit["metrics"].keys() != set(res_vars)
+                or any(type(value) not in (int, float) or not -sys.float_info.max <= value <= sys.float_info.max
+                       for value in hit["metrics"].values())):
             return None, fps
+        units = hit["units"]
         sid = str(sc.get("id") or sc.get("sim_id"))
         parsed_scenarios.append({"id": sid, "values": dict(hit["metrics"]), "hourly_file": "", "error": ""})
 
+    if fps != sweep_fingerprints(cli, proj, var, expanded, res_vars, log_level=log_level):
+        return None, []
     ranked = rank_fn({"scenarios": parsed_scenarios}, expanded, sort_by=sort_metric, sort_descending=sort_descending)
     c_status = (
         "completed" if ranked["ranked_scenarios"] and not ranked["failed_scenarios"]
@@ -284,9 +315,11 @@ def try_serve_cached_sweep(
         results_complete=c_status == "completed",
         recommendation_scope="full" if c_status == "completed" else "none",
         cache_used=True,
+        units=units,
         cache_hits=len(parsed_scenarios),
         cache_misses=0,
         cli_invoked=False,
+        artifacts={},
         native_consumption_verified=c_status != "failed",
         scenario_count=len(parsed_scenarios),
         ranked_scenarios=ranked["ranked_scenarios"],
@@ -315,7 +348,7 @@ def persist_sweep_cache(
         vals = (row.get("values") if row else None) or (row.get("metrics") if row else None)
         if row and isinstance(vals, dict) and vals:
             store_cached_scenario(
-                workspace, fingerprint=fp, metrics=vals,
+                workspace, fingerprint=fp, metrics=vals, units=final_result.get("units"),
                 scenario_params=sc.get("parameters") or sc.get("params") or {},
             )
             stored += 1
@@ -351,7 +384,7 @@ def run_surrogate_batch_sweep(
         if row and isinstance(vals, dict) and sort_metric in vals and not err.lower().startswith("error"):
             val = vals[sort_metric]
             if isinstance(val, (int, float)) and math.isfinite(float(val)):
-                observed_by_idx[i] = {"id": sid, "values": dict(vals), "hourly_file": "", "error": err}
+                observed_by_idx[i] = {**row, "id": sid, "values": dict(vals), "hourly_file": "", "error": err}
                 observed_scores[i] = float(val)
 
     if not observed_scores:
@@ -373,7 +406,7 @@ def run_surrogate_batch_sweep(
             err = str((row or {}).get("error") or "").strip()
             val_ok = isinstance(vals, dict) and sort_metric in vals and isinstance(vals[sort_metric], (int, float)) and math.isfinite(float(vals[sort_metric]))
             if row and val_ok and not err.lower().startswith("error"):
-                observed_by_idx[i] = {"id": sid, "values": dict(vals), "hourly_file": "", "error": err}
+                observed_by_idx[i] = {**row, "id": sid, "values": dict(vals), "hourly_file": "", "error": err}
             else:
                 failed_top.append({
                     "id": sid,
@@ -410,8 +443,8 @@ def run_surrogate_batch_sweep(
             "anchors_evaluated": len(anchor_idx),
             "topk_verified_additional": len(missing_top) - len(failed_top),
             "topk_failed": len(failed_top),
-            "total_cli_evaluated": len(verified_parsed),
-            "cli_calls_saved": max(0, n_total - len(verified_parsed)),
+            "total_cli_evaluated": base_result.get("batch_runs", len(verified_parsed)),
+            "cli_calls_saved": max(0, n_total - base_result.get("batch_runs", len(verified_parsed))),
             "surrogate_predictions": surrogate_rank[:min(20, n_total)],
         },
         scenario_count=len(verified_parsed),

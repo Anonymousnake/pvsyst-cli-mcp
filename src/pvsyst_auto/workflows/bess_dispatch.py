@@ -14,7 +14,9 @@ from pvsyst_auto.energy.profiles import load_snapshot
 from pvsyst_auto.energy.storage import plan_tou_storage_schedule
 from pvsyst_auto.project.paths import safe_filename, workspace_file
 from pvsyst_auto.validation import finite_number as _finite
-from pvsyst_auto.workflows._bess_kernels import dispatch_candidate_fast_py, dispatch_tou_peak_shaving_py
+from pvsyst_auto.workflows._bess_kernels import (
+    dispatch_candidate_fast_py, dispatch_tou_peak_shaving_py, encode_dispatch_windows,
+)
 
 _LOAD_COL_CANDIDATES = ("E_User", "P_Load", "P Load", "Load_kW", "Load", "Power_kW", "P_kW", "P_use")
 _LOAD_UNIT_SCALE = {"w": 0.001, "wh": 0.001, "kw": 1.0, "kwh": 1.0, "mw": 1000.0, "mwh": 1000.0}
@@ -467,16 +469,7 @@ def simulate_tou_peak_shaving(
             if l_kw > base_month_peaks[m]:
                 base_month_peaks[m] = l_kw
 
-    win_flags = bytearray(624)
-    for m_idx in range(1, 13):
-        base_m = m_idx * 48
-        for is_w, dt_key in ((0, "weekday"), (1, "weekend")):
-            ch_h, dis_h = windows[(m_idx, dt_key)]
-            off = base_m + (24 if is_w else 0)
-            for hr in ch_h:
-                win_flags[off + hr] |= 1
-            for hr in dis_h:
-                win_flags[off + hr] |= 2
+    win_flags = encode_dispatch_windows(windows)
 
     sc_ratio_no_load = (
         tariff["self_consumption_ratio"]

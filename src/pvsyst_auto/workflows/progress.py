@@ -105,7 +105,7 @@ def _is_contained_file(workspace: Path, candidate: Path) -> bool:
 _INPUT_DIRS = {
     ".pan": ("ComposPV/PVmodules",), ".ond": ("ComposPV/Inverters",), ".btr": ("ComposPV/Batteries",),
     ".gen": ("ComposPV/Gensets",), ".sit": ("Sites",), ".met": ("Meteo",),
-    ".hor": ("Horizons", "UserData", "Sites"), ".pvc2": ("ShadingScenes", "UserData"),
+    ".hor": ("Horizons", "UserData", "Sites"), ".pvc2": ("ShadingScenes", "UserData"), ".shd": ("Shadings",),
     ".csv": ("UserData", "Meteo", "LoadProfiles", "UserHourlyParams", "Results"),
     ".json": ("Results", "UserData"), ".sfi": ("Models",),
     **{ext: ("UserData",) for ext in (".pvc", ".dxf", ".geojson", ".kml", ".kmz", ".tif", ".tiff")},

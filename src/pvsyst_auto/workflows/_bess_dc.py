@@ -1,9 +1,32 @@
 """Analytical DC-coupled hybrid PV+BESS dispatch with DC clipping recovery (native Rust kernel)."""
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, NamedTuple
 
 from pvsyst_auto._accel import require_rust_core
+from pvsyst_auto.workflows._bess_kernels import _buf_arg, encode_dispatch_windows
+
+
+class DCInputs(NamedTuple):
+    buffers: tuple[Any, ...]
+    window_flags: bytes
+    peak_pv_ac: float
+    has_clipping: bool
+
+
+def prepare_dc_inputs(series: dict[str, Any], windows: dict) -> DCInputs:
+    """Pack a single baseline for all candidates and their PV-only comparisons."""
+    pv = series["pv_kw"]
+    buffers = (
+        _buf_arg(series["day_keys"], "I"),
+        *(_buf_arg(series[key], "B") for key in ("weekends", "months", "hours")),
+        *(_buf_arg(series[key], "d") for key in ("pv_kw", "clipped_kw", "load_kw", "imp_rates", "exp_rates")),
+    )
+    return DCInputs(
+        buffers, encode_dispatch_windows(windows),
+        float(series.get("peak_pv_ac_kw") or max(pv, default=0.0)),
+        bool(series.get("has_clipping_col") and sum(series["clipped_kw"]) > 0.0),
+    )
 
 
 def simulate_dc_coupled_dispatch(
@@ -17,6 +40,7 @@ def simulate_dc_coupled_dispatch(
     windows: dict[tuple[int, str], tuple[frozenset[int], frozenset[int]]],
     compute_demand_charge_savings: Any,
     allow_grid_override: bool | None = None,
+    prepared: DCInputs | None = None,
 ) -> dict[str, Any]:
     """Run analytical DC-coupled hybrid PV+BESS dispatch via Rust."""
     strat_map = {"self_consumption": 0, "tou_arbitrage": 1, "peak_shaving": 2, "tou_peak_shaving": 3}
@@ -25,15 +49,7 @@ def simulate_dc_coupled_dispatch(
     strat_code = strat_map[strategy]
 
     dt = series["dt_hours"]
-    months = series["months"]
-    hours = series["hours"]
-    day_keys = series["day_keys"]
-    weekends = series["weekends"]
-    pv_list = series["pv_kw"]
-    clipped_list = series["clipped_kw"]
-    ld_list = series["load_kw"]
-    imp_list = series["imp_rates"]
-    exp_list = series["exp_rates"]
+    inputs = prepared or prepare_dc_inputs(series, windows)
     has_load = series["has_load"]
 
     soc_min_f = bess_params["soc_min"]
@@ -44,11 +60,11 @@ def simulate_dc_coupled_dispatch(
     rte = bess_params["round_trip_efficiency"]
     dc_dc_eff = float(bess_params.get("dc_dc_efficiency", 0.98))
     inv_eff = float(bess_params.get("inverter_efficiency", 0.98))
-    peak_pv_ac = float(series.get("peak_pv_ac_kw") or (max(pv_list) if pv_list else 0.0))
+    peak_pv_ac = inputs.peak_pv_ac
     ac_limit_cfg = bess_params.get("inverter_ac_limit_kw")
     if ac_limit_cfg is not None:
         ac_limit_kw = float(ac_limit_cfg)
-    elif series.get("has_clipping_col") and sum(clipped_list) > 0.0:
+    elif inputs.has_clipping:
         ac_limit_kw = max(peak_pv_ac, pcs_kw)
     else:
         ac_limit_kw = peak_pv_ac + pcs_kw
@@ -61,17 +77,6 @@ def simulate_dc_coupled_dispatch(
     base_month_peaks = series["base_month_peaks"]
     max_load = series["max_load"]
 
-    win_flags = bytearray(624)
-    for m_idx in range(1, 13):
-        base_m = m_idx * 48
-        for is_w, dt_key in ((0, "weekday"), (1, "weekend")):
-            ch_h, dis_h = windows[(m_idx, dt_key)]
-            off = base_m + (24 if is_w else 0)
-            for hr in ch_h:
-                win_flags[off + hr] |= 1
-            for hr in dis_h:
-                win_flags[off + hr] |= 2
-
     sc_ratio_no_load = (
         tariff["self_consumption_ratio"]
         if (not has_load and tariff["mode"] != "feed_in" and tariff["self_consumption_ratio"] is not None)
@@ -80,10 +85,10 @@ def simulate_dc_coupled_dispatch(
 
     rust_mod = require_rust_core()
     sc_vals, act_month_peaks = rust_mod.dispatch_dc_coupled_rs(
-        dt, day_keys, weekends, months, hours, pv_list, clipped_list, ld_list, imp_list, exp_list,
+        dt, *inputs.buffers,
         has_load, bess_kwh, pcs_kw, soc_min_f, soc_max_f, soc_init_f, reserve_f,
         rte, dc_dc_eff, inv_eff, ac_limit_kw, allow_grid_ch, peak_limit_cfg, max_daily_cycles,
-        margin, dc_cfg is not None, sc_ratio_no_load, bytes(win_flags), base_month_peaks, max_load, strat_code,
+        margin, dc_cfg is not None, sc_ratio_no_load, inputs.window_flags, base_month_peaks, max_load, strat_code,
     )
 
     (

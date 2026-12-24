@@ -32,7 +32,7 @@ from pvsyst_auto.project.paths import project_entries, project_path, variant_id
 from pvsyst_auto.results import RegularResultCsv
 from pvsyst_auto.validation import finite_number as _finite
 from pvsyst_auto.workflows._bess_decision import audit_comparison, rank_candidates, reconcile_bess
-from pvsyst_auto.workflows._bess_dc import simulate_dc_coupled_dispatch
+from pvsyst_auto.workflows._bess_dc import prepare_dc_inputs, simulate_dc_coupled_dispatch
 from pvsyst_auto.workflows._bess_kernels import (
     load_baseline_series as _load_baseline_series_impl,
     sweep_bess_batch_opt,
@@ -340,6 +340,7 @@ def optimize_bess_sizing(
     allow_grid_default = bool(bp["allow_grid_charging"])
     legacy_jobs, spot_jobs, main_job_refs, pv_job_refs = _dispatch_jobs(grid_specs, allow_grid_default)
 
+    dc_inputs = prepare_dc_inputs(series, tou_windows) if is_dc_coupled and legacy_jobs else None
     batch_sims = None if (is_dc_coupled or not legacy_jobs) else sweep_bess_batch_opt(
         series=series, tariff=tar_cfg, bess_params=bp, windows=tou_windows,
         charge_hours=charge_hours, discharge_hours=discharge_hours,
@@ -373,7 +374,7 @@ def optimize_bess_sizing(
             )
         elif is_dc_coupled:
             sim = simulate_dc_coupled_dispatch(
-                series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs, strategy=strat,
+                prepared=dc_inputs, series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs, strategy=strat,
                 tariff=tar_cfg, bess_params=bp, windows=tou_windows,
                 compute_demand_charge_savings=compute_demand_charge_savings,
             )
@@ -496,7 +497,7 @@ def optimize_bess_sizing(
                     )
                 elif is_dc_coupled:
                     sim_pv = simulate_dc_coupled_dispatch(
-                        series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs, strategy=strat,
+                        prepared=dc_inputs, series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs, strategy=strat,
                         tariff=tar_cfg, bess_params=bp, windows=tou_windows,
                         compute_demand_charge_savings=compute_demand_charge_savings, allow_grid_override=False,
                     )
