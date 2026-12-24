@@ -206,14 +206,13 @@ def _parse_interleaved_header(row: str, n_cols: int) -> tuple[int, int] | None:
         if len(norm) % n_cols != 0:
             return None
         stride = len(norm) // n_cols
-        if stride < 2:
-            return None
-        groups = [norm[i * stride : (i + 1) * stride] for i in range(n_cols)]
     else:
         # Without a model row, a single group spans the entire condition header.
-        stride = next(s for s in range(2, len(norm) + 1)
-                      if len(norm) % s == 0 and norm == norm[:s] * (len(norm) // s))
-        groups = [norm[i * stride : (i + 1) * stride] for i in range(len(norm) // stride)]
+        stride = next((size for size in range(2, len(norm) + 1)
+                       if len(norm) % size == 0 and norm == norm[:size] * (len(norm) // size)), 0)
+    if stride < 2:
+        return None
+    groups = [norm[start : start + stride] for start in range(0, len(norm), stride)]
     offsets = {tuple(i for i, tok in enumerate(g) if tok == "STC") for g in groups}
     if len(offsets) != 1:
         return None
@@ -234,9 +233,9 @@ def _rows(text):
             enabled = True
             sub_layout = interleaved
             continue
-        has_stc = bool(_STC.search(row)) and not bool(_NON_STC.search(row))
+        has_stc = bool(_STC.search(row))
         has_other = bool(_OTHER.search(row))
-        if has_other and not has_stc:
+        if _NON_STC.search(row) or (has_other and not has_stc):
             enabled = False
             sub_layout = (1, 0)
             continue

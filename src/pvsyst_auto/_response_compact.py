@@ -351,7 +351,7 @@ def _house_summaries(out: dict[str, Any]) -> None:
         if math.isfinite(ratio):
             info["dc_ac_ratio"] = round(ratio, 6)
     # Keep existing compact scalar labels (e.g. total_modules), not geometry or per-table arrays.
-    scene_keys = ("table_count", "module_count", "string_count", "installed_dc_kw", "installed_ac_kw",
+    scene_keys = ("table_count", "module_count", "string_count", "inverter_count", "installed_dc_kw", "installed_ac_kw",
                   "dc_ac_ratio", "orientation_count", "obstacle_count", "exclusion_zone_count", "geometry_basis")
     summary = {k: v for k, v in scene.items() if type(v) is bool or scalar(v)}
     summary.update((k, info[k]) for k in scene_keys if k in info)

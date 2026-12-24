@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, StrictBool, StrictInt, StrictStr, model_validator
 
-from pvsyst_auto.api._schema_base import _StrictModel
+from pvsyst_auto.api._schema_base import StrictNum, _StrictModel
 
 Label = Annotated[StrictStr, Field(min_length=1, max_length=160)]
 SourceId = Annotated[StrictStr, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")]
@@ -32,6 +32,8 @@ class DesignSource(_StrictModel):
     group: Label | None = None
     equipment: EquipmentKind | None = None
     sheet: Label | None = None
+    dxf_layers: Annotated[dict[Label, Label | Annotated[list[Label], Field(min_length=1, max_length=64)]], Field(max_length=16)] | None = None
+    dxf_unit_scale: Annotated[StrictNum, Field(gt=0.0, le=10000.0)] | None = None
     sha256: Annotated[StrictStr, Field(pattern="^[0-9a-f]{64}$")] | None = None
     excerpts: Annotated[list[DesignSourceExcerpt], Field(max_length=12)] = Field(default_factory=list)
 
@@ -45,6 +47,8 @@ class DesignSource(_StrictModel):
             raise ValueError("Located excerpts require a workspace PDF, PNG or JPEG")
         if self.sheet is not None and not (self.path and self.path.lower().endswith(".xlsx") and self.sheet.strip()):
             raise ValueError("Specify sheet only for a workspace XLSX workbook")
+        if (self.dxf_layers is not None or self.dxf_unit_scale is not None) and not (self.path and self.path.lower().endswith(".dxf")):
+            raise ValueError("Specify dxf_layers and dxf_unit_scale only for a workspace DXF")
         if any(not entry.region.strip() or not entry.text.strip() for entry in self.excerpts):
             raise ValueError("Excerpt text and region cannot be blank")
         if any(value is not None and not value.strip() for value in (self.group, self.locator)):

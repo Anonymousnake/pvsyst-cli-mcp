@@ -140,6 +140,7 @@ class ConflictImpactAndQuestionsTests(unittest.TestCase):
         scenarios = {s["scenario"]: s for s in impact["impact_scenarios"]}
         self.assertEqual(set(scenarios), {"downsize_inverter_ac", "confirm_export_limiting"})
         self.assertEqual(scenarios["downsize_inverter_ac"]["max_inverter_count"], 45)
+        self.assertEqual(scenarios["downsize_inverter_ac"]["ac_reduction_pct"], 9.09)
         self.assertEqual(report["top_decision_question"]["field"], "grid_export_limit_kw")
         self.assertEqual(report["top_decision_question"]["impact_rank"], 1)
 

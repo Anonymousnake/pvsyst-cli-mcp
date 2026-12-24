@@ -60,6 +60,7 @@ _HALF_CUT_MODEL_RE = re.compile(
 def _build_zero_template_candidate(
     component_type, *, manufacturer, model, values, source_note, chemistry="LFP",
     cell_technology="auto", iam_preset="auto", advanced_physics=None, pan_technol="mtSiMono",
+    derived_idc_max: tuple[float, str] | None = None,
 ):
     """Synthesize a complete PVsyst 8.1.7 PAN, OND, or BTR directly from cited datasheet values."""
     conversions = []
@@ -250,12 +251,13 @@ def _build_zero_template_candidate(
             return tuple(supplied) if supplied else None
         pnom_kw = req("PNomConv")
         eff_max = opt("EfficMax", 98.5)
+        idc_default, idc_reason = derived_idc_max or (0.0, "0 A (no DC current clipping limit declared)")
         text, meta = synthesize_ond_from_datasheet(
             manufacturer=manufacturer, model=model, pnom_ac_kw=pnom_kw, pmax_ac_kw=opt("PMaxOUT"),
             vmpp_min_v=req("VMppMin"), vmpp_max_v=req("VMPPMax"), vabs_max_v=req("VAbsMax"),
             effic_max_pct=eff_max, effic_euro_pct=opt("EfficEuro"), vout_ac_v=opt("VOutConv"),
             phases=opt_int("phases", 3), nb_mppt=opt_int("NbMPPT", 2), nb_inputs=opt_int("NbInputs"),
-            idc_max_a=opt("IDCMax", 0.0), p_seuil_w=opt("PSeuil"), night_loss_w=opt("Night_Loss"),
+            idc_max_a=opt("IDCMax", idc_default), p_seuil_w=opt("PSeuil"), night_loss_w=opt("Night_Loss"),
             width_m=opt("Width", 0.70), height_m=opt("Height", 0.65), depth_m=opt("Depth", 0.35),
             weight_kg=opt("Weight", 75.0), three_voltage_voltages=tri("VNomEff"),
             three_voltage_effic_max=tri("EfficMaxV"), three_voltage_effic_euro=tri("EfficEuroV"),
@@ -269,7 +271,7 @@ def _build_zero_template_candidate(
         _mark_default("phases", 3, "count", "electrical", "default 3-phase inverter")
         _mark_default("NbMPPT", meta["nb_mppt"], "count", "electrical", "default 2 MPPT trackers")
         _mark_default("NbInputs", meta["nb_inputs"], "count", "electrical", "default 2 DC inputs per MPPT")
-        _mark_default("IDCMax", 0.0, "A", "electrical", "0 A (no DC current clipping limit declared)")
+        _mark_default("IDCMax", idc_default, "A", "electrical", idc_reason)
         _mark_default("PSeuil", round(max(5.0, 0.005 * pnom_w), 2), "W", "electrical", "default 0.5% PNom startup threshold")
         _mark_default("Night_Loss", round(max(1.0, 0.0001 * pnom_w), 2), "W", "electrical", "default 0.01% PNom standby night loss")
         for f, v, u in (("Width", 0.70, "m"), ("Height", 0.65, "m"), ("Depth", 0.35, "m"), ("Weight", 75.0, "kg")):
@@ -367,7 +369,8 @@ def _binding_fields(component_type, template_name=None):
 def build_sourced_component(store, *, component_type, new_name, manufacturer, model, sources, declarations,
                             template_name=None, chemistry="LFP", source_library="workspace",
                             dry_run=True, acknowledge_inherited_model=False, strict_lexer=False,
-                            cell_technology="auto", iam_preset="auto", advanced_physics=None, verbose=False):
+                            cell_technology="auto", iam_preset="auto", advanced_physics=None, verbose=False,
+                            derived_idc_max: tuple[float, str] | None = None):
     """Preview or create a new component from cited values (template-derived or zero-template)."""
     result = {"status": "blocked", "stage": "preflight", "dry_run": dry_run, "issues": [], "warnings": [],
               "provenance": [], "component_created": False, "artifacts": {}, "model_refitted": False}
@@ -422,7 +425,15 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
         if component_type == "PAN":
             pan_technol, technology_source_ids = cited_pan_technology(result["provenance"], sources, model)
         if not template_name:
-            source_note = ("Zero-template datasheet synthesis; cited " + ", ".join(source_ids))[:1000]
+            if (component_type != "OND" or "IDCMax" in binding["values"] or "NbMPPT" not in binding["values"]
+                    or binding["values"]["NbMPPT"][0]["source_kind"] == "assumption"):
+                derived_idc_max = None
+            source_note = "Zero-template datasheet synthesis; "
+            if derived_idc_max:
+                source_note += "IDCMax derived from NbMPPT x A per MPPT; "
+                idc_disclosure = f"IDCMax={derived_idc_max[0]:g} A {derived_idc_max[1]}."
+                result["warnings"].append({"field": "IDCMax", "message": idc_disclosure})
+            source_note = (source_note + "cited " + ", ".join(source_ids))[:1000]
             if component_type == "PAN" and pan_technol is None:
                 issue("Technol", "Cite unambiguous manufacturer material evidence for the exact PAN model "
                       "(monocrystalline silicon, polycrystalline silicon, CdTe thin-film, or CIS/CIGS)")
@@ -432,6 +443,7 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
                 source_note=source_note, chemistry=chemistry,
                 cell_technology=cell_technology, iam_preset=iam_preset,
                 advanced_physics=advanced_physics, pan_technol=pan_technol,
+                derived_idc_max=derived_idc_max,
             )
             if component_type == "PAN" and not technology_source_ids:
                 defaulted_fields["Technol"] = {"value": pan_technol, "unit": None, "impact": "electrical",
@@ -469,7 +481,8 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
                     ),
                 })
             missing_critical = (
-                [f for f in ("VOutConv", "IDCMax") if f in defaulted_fields]
+                [field for field in ("VOutConv", "IDCMax") if field in defaulted_fields
+                 and not (field == "IDCMax" and derived_idc_max and defaulted_fields[field]["value"] > 0)]
                 if component_type == "OND" else []
             )
             web_queries = (
@@ -493,6 +506,8 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
             if component_type in ("PAN", "OND"):
                 result["source_evidence"] = reconstruction_evidence(
                     component_type, model, result, electrical, technology_source_ids)
+                if derived_idc_max:
+                    result["source_evidence"]["limitations"].append(idc_disclosure)
             return _commit_sourced_component(
                 store, component_type, new_name, data, manifest, result,
                 acknowledge_inherited_model=acknowledge_inherited_model,

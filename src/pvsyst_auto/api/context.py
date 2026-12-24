@@ -760,8 +760,10 @@ def simulation_csv_path(filename: str) -> Path | None:
     return workspace_path("Results", filename, ".csv")
 
 
-def result_path(folder: str, csv_name: str) -> Path:
-    if folder not in ("Results", "UserHourly"):
+def result_path(folder: str, csv_name: str, *, allow_user_data: bool = False) -> Path:
+    if folder not in ("Results", "UserHourly") and not (allow_user_data and folder == "UserData"):
+        if allow_user_data:
+            raise ValueError("Meter folder must be Results, UserHourly or UserData")
         raise ValueError("Results folder must be Results or UserHourly")
     return workspace_path(folder, csv_name, ".csv")
 

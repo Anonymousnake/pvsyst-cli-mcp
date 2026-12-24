@@ -82,6 +82,14 @@ def _comparison(raw):
     wrapped = _map(raw.get("meter_comparison", raw.get("comparison", raw)))
     d = {**wrapped, **(_map(wrapped.get("summary")) if wrapped.get("mode") != "comparison" else {})}
     native = wrapped.get("mode") == "comparison"
+    request_fields = ({"timestamp_column", "value_column"} <= d.keys()
+                      or {"csv_name", "step_minutes", "timestamp_label"} <= d.keys())
+    result_fields = {"matched_intervals", "paired_intervals", "paired_samples", "metrics", "status"}
+    if request_fields and not native and result_fields.isdisjoint(d):
+        raise ValueError(
+            "meter_comparison requires the computed output of pvsyst_read_results(meter_comparison=...), "
+            "not raw MeterComparisonRequest parameters."
+        )
     column = next((col for col in ("E_Grid", "EOutInv", "EArray") if col in _map(wrapped.get("summary"))), "")
     if native and column:
         d.update(_map(wrapped["summary"][column]))

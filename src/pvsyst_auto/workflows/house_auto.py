@@ -10,6 +10,7 @@ from pvsyst_auto.scene.roof_layout import plan_roof_auto_layout
 from pvsyst_auto.pvobject import objects, pan_validation_fields
 from pvsyst_auto.project.synthesize import DEFAULT_OND_NAME, DEFAULT_PAN_NAME
 from pvsyst_auto.project.variants import VariantStore
+from pvsyst_auto.workflows._house_capacity import inverter_capacity, physical_inverters
 def read_ond_electrical_limits(components, ond_name: str, *, common_dc_bus: bool = False) -> dict[str, Any] | None:
     """Read PNomConv, NbMPPT, and max parallel strings/MPPT via electrical_inventory."""
     for library in ("workspace", "builtin"):
@@ -164,18 +165,7 @@ def verify_roof_circuit(
     return phys_inv, phys_ac_kw
 def _physical_inverter_count(subarrays: list[dict[str, Any]]) -> int:
     """Count physical inverters across subarrays, counting each shared power-sharing group once."""
-    seen_groups: set[int] = set()
-    total = 0
-    for s in subarrays:
-        gid = int(s.get("power_sharing_inverter_id", -1))
-        n_inv = int(s["n_inverter"])
-        if gid >= 0:
-            if gid not in seen_groups:
-                seen_groups.add(gid)
-                total += n_inv
-        else:
-            total += n_inv
-    return total
+    return sum(int(row["n_inverter"]) for row in physical_inverters(subarrays))
 def _divisors(n):
     for d in range(1, math.isqrt(n)+1):
         if n % d == 0:
@@ -854,6 +844,11 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
                 for o in planned["orientations"]
             ]
     summary = copy.deepcopy(planned["summary"])
+    if req.get("subarrays") and components is not None:
+        summary.update(inverter_capacity(
+            req["subarrays"], req.get("ond_name") or DEFAULT_OND_NAME, summary.get("installed_dc_kw"),
+            lambda name: read_ond_electrical_limits(components, name, common_dc_bus=elec_opts.get("common_dc_bus", False)),
+        ))
     bom_cfg = auto_cfg.get("electrical_bom") if isinstance(auto_cfg, dict) else None
     bom_requested = bool(bom_cfg is not None or any(k in auto_cfg for k in ("electrical", "electrical_options", "cable_options"))) if isinstance(auto_cfg, dict) else False
     if bom_cfg is not False:

@@ -2,6 +2,16 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.94.0 — Blind M4 and issue #335 fixes
+
+- **Inverter current limits (BLIND-036)**: Zero-template OND builds can derive `IDCMax` from a cited MPPT count and the selected model's per-MPPT input current. The result remains a documented default, not a cited total. Explicit totals take precedence; missing or conflicting evidence still requires review.
+- **Meter intake and reports (BLIND-037, BLIND-040)**: `pvsyst_read_results` accepts `UserData` for meter CSVs only. Project intake summarizes timestamped meter files and flags non-coincident weather years. Reports now direct callers to compute the comparison first when given raw meter settings.
+- **Rooftop design sources (BLIND-038)**: A unique `UserData` DXF can supply the roof boundary and exclusions without replacing explicit geometry. A weather manifest suppresses redundant SIT and MET questions.
+- **Capacity and conflict review (BLIND-039)**: Compact capacity and scene summaries include physical inverter count, installed AC power and DC/AC ratio. Review warnings call out high DC-to-export ratios, possible partial single-line diagrams and DXFs without obstacles or exclusions.
+- **Engineering checks**: Explicit non-STC sections no longer supply module STC ratings. Inverter downsizing uses the installed AC rating as its percentage base; export-limit exceedance still uses the approved limit.
+- **Audit follow-up (#335)**: Added antimeridian projection regressions, handled OND phase and branch-current notation, guarded malformed PAN condition headers and missing repower loss fields, and aligned the TestPyPI and PyPI `skip-existing` conditions for manual macOS backfills.
+- **Verification and performance (#334, #337)**: Check roof handoff identity and financial scenarios against simulation results, distinguish gross feed-in from net generation, and reuse annual results and battery sweep calculations with cache validation.
+
 ## v0.93.1 — Clean CI optional `[pdf]` test isolation
 
 - **Zero-Skip Optional `[pdf]` Unit-Test Compatibility (`tests/_pdf_stub.py`, `tests/unit/components/test_v093_pdf_multicolumn_datasheets.py`, `tests/unit/workflows/test_v093_multisource_extraction.py`)**: Added a pure-Python fallback `PdfReader` test stub activated only when the optional `[pdf]` extra (`pypdf`) is not installed, keeping base-wheel CI matrices 100% green with zero skips while continuing to exercise real `pypdf.PdfReader` whenever `[pdf]` is installed.

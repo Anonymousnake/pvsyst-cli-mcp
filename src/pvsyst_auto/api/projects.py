@@ -375,6 +375,7 @@ def pvsyst_build_sourced_component(
     src_dump = {key: entry.model_dump(exclude_none=True) for key, entry in sources.items()} if sources else {}
     decl_dump = [entry.model_dump(exclude_none=True) for entry in declarations] if declarations else []
     extract_meta: dict[str, Any] | None = None
+    derived_idc_max: tuple[float, str] | None = None
     if datasheet_text is not None or datasheet_name is not None:
         from pvsyst_auto.components.datasheet_extract import extract_datasheet_draft
         from pvsyst_auto.project.paths import safe_filename, workspace_file
@@ -418,6 +419,22 @@ def pvsyst_build_sourced_component(
             cell_technology = draft["metadata"]["cell_technology"]
         if chemistry is None and (draft.get("metadata") or {}).get("chemistry") in ("LFP", "NMC"):
             chemistry = draft["metadata"]["chemistry"]
+        if component_type == "OND" and not template_name and "IDCMax" not in declared:
+            meta = draft.get("metadata") or {}
+            inferred = meta.get("inferred_total_idc_max_a")
+            per_mppt = meta.get("max_input_current_per_mppt_a")
+            nb_mppt = next((entry.get("value") for entry in decl_dump if entry["field"] == "NbMPPT"), None)
+            if (
+                type(inferred) in (int, float) and inferred > 0
+                and type(per_mppt) in (int, float) and per_mppt > 0
+                and type(nb_mppt) in (int, float) and nb_mppt >= 1 and float(nb_mppt).is_integer()
+                and abs(float(inferred) - float(per_mppt) * float(nb_mppt)) <= 0.05
+            ):
+                reason = (
+                    f"derived from cited NbMPPT ({int(nb_mppt)}) x datasheet max input current per MPPT "
+                    f"({per_mppt:g} A); review per-MPPT limits separately"
+                )
+                derived_idc_max = (round(float(inferred), 2), reason)
     eff_chemistry = chemistry or "LFP"
     if not src_dump or not decl_dump:
         raise ValueError("Provide sources + declarations, or pass datasheet_text / datasheet_name to extract them")
@@ -438,6 +455,7 @@ def pvsyst_build_sourced_component(
         iam_preset=iam_preset,
         advanced_physics=advanced_physics,
         verbose=verbose,
+        **({"derived_idc_max": derived_idc_max} if derived_idc_max is not None else {}),
     )
     if extract_meta is not None:
         res["datasheet_extraction"] = extract_meta

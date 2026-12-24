@@ -7,6 +7,7 @@ import io
 import re
 from collections import defaultdict
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from pvsyst_auto.components.store import ComponentStore
@@ -18,6 +19,10 @@ from pvsyst_auto.workflows.attachments import (
 )
 
 _MAX_CHARS, _MAX_RECORDS, _MAX_FACTS = 300_000, 6_000, 1_000
+_MAX_METER_ROWS = 600_000
+_MAX_METER_LINE = 64 * 1024
+_METER_TIMESTAMP = re.compile(r"(?<![a-z0-9])(?:time[ _-]?stamp|date[ _-]?time|date|time|ts)(?![a-z0-9])|时间|日期", re.I)
+_METER_DATE = re.compile(r"(\d{4}|\d{1,2})([-/.])(\d{1,2})\2(\d{4}|\d{1,2})(?:[ T](\d{1,2})(:\d{2}.*))?", re.ASCII)
 _DASHES = str.maketrans("−–—", "---")
 _NUMBER = r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
 _VALUE = re.compile(rf"(?P<number>{_NUMBER})\s*(?P<unit>(?:[^\d.,;+\-\s][^\d.,;+\-]*(?:(?<!\s)[23])?)?)", re.ASCII)
@@ -136,6 +141,12 @@ class _Record:
     column: str | None = None
 
 
+@dataclass(frozen=True, kw_only=True)
+class _MeterYear(_Block):
+    line: int
+    column: str
+
+
 @dataclass(frozen=True)
 class _Source:
     entry: dict
@@ -155,10 +166,13 @@ class _Source:
 
 def _read_source(workspace, entry, report):
     ext = "text" if entry.get("path") is None else Path(entry.get("path")).suffix.lower().lstrip(".")
+    meter_csv = ext == "csv" and entry.get("kind") == "meter"
     native = ext == "prj" or re.fullmatch(r"vc[a-z0-9]", ext)
     if entry.get("path") and not native and ext not in {"txt", "md", "csv", "pdf", "pan", "ond", "xlsx", "dxf", "png", "jpg", "jpeg"}:
         raise ValueError("Source extension must be TXT, MD, CSV, PDF, PAN, OND, XLSX, DXF, PNG, JPEG, PRJ or VCx")
-    if entry.get("path"):
+    if meter_csv:
+        path, raw = read_attachment(workspace, entry["path"], limit=32 * 1024**2)
+    elif entry.get("path"):
         path, raw = read_attachment(workspace, entry["path"])
     else:
         path, raw = None, entry.get("text").encode("utf-8")
@@ -192,7 +206,108 @@ def _read_source(workspace, entry, report):
             raise ValueError("Expected a comma-separated weather header")
         summary["header"] = header.rstrip("\r")[:1000]
         return source, [_Block(f"Weather CSV: {path.name}")]
+    if meter_csv:
+        with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8-sig", newline="") as stream:
+            blocks = _meter_csv_blocks(stream, summary, report)
+        if blocks is not None:
+            return source, blocks
+        if len(raw) > 8 * 1024**2:
+            raise ValueError("Only interval meter CSVs may exceed the 8 MiB file limit")
     return source, [_Block(raw.decode("utf-8-sig"))]
+
+
+def _meter_timestamp(value: str) -> datetime | None:
+    match = _METER_DATE.fullmatch(value.strip()) if len(value) <= 64 else None
+    if not match:
+        return None
+    first, separator, month, last, hour, rest = match.groups()
+    if len(first) == 4 and len(last) <= 2:
+        year, day = int(first), last
+    elif len(first) <= 2 and len(last) == 4:
+        year, day = int(last), first
+    elif len(first) <= 2 and separator == "/" and len(last) == 2:
+        year, day = int(last) + (2000 if int(last) <= 68 else 1900), first
+    else:
+        return None
+    if not _FIELDS["meter_year"].minimum <= year <= _FIELDS["meter_year"].maximum:
+        return None
+    clock = f"T{hour.zfill(2)}{rest}".replace("Z", "+00:00") if hour else ""
+    try:
+        return datetime.fromisoformat(f"{year}-{month.zfill(2)}-{day.zfill(2)}{clock}")
+    except ValueError:
+        return None
+
+
+def _meter_lines(stream):
+    while line := stream.readline(_MAX_METER_LINE + 1):
+        if len(line) > _MAX_METER_LINE:
+            raise ValueError("Meter CSV line exceeds 64 KiB of text")
+        yield line
+
+
+def _meter_csv_blocks(stream, summary, report):
+    lines = _meter_lines(stream)
+    header_line, text = next(((number, line) for number, line in enumerate(lines, 1) if line.strip()), (0, ""))
+    separator = re.match(r'^(?:"(?:[^"]|"")*"|[^",;]*)([,;])', text)
+    if not separator:
+        raise ValueError("Expected a comma- or semicolon-separated meter CSV header")
+    delimiter = separator[1]
+    header = [cell.strip() for cell in next(csv.reader([text], delimiter=delimiter, strict=True))]
+    if not 2 <= len(header) <= 128:
+        raise ValueError("Meter CSV must have 2–128 columns")
+    labels = {_key(cell) for cell in header}
+    if "" in labels or len(labels) != len(header):
+        raise ValueError("Meter CSV has blank or duplicate headers")
+    if {"field", "value"} <= labels:
+        return None
+    timestamp = next((index for index, name in enumerate(header) if _METER_TIMESTAMP.search(name)), None)
+    reader = csv.reader(lines, delimiter=delimiter, strict=True)
+    years = set()
+    count = invalid = 0
+    year_start = step = None
+    for row in reader:
+        if not any(cell.strip() for cell in row):
+            continue
+        if len(row) != len(header):
+            raise ValueError(f"Meter CSV row {header_line + reader.line_num} has {len(row)} fields; expected {len(header)}")
+        if not count:
+            first_line = header_line + reader.line_num
+        stamp = _meter_timestamp(row[timestamp or 0])
+        if timestamp is None:
+            if stamp is None:
+                return None
+            timestamp = 0
+        count += 1
+        if count > _MAX_METER_ROWS:
+            raise ValueError(f"Meter CSV exceeds {_MAX_METER_ROWS:,} rows")
+        if stamp is None:
+            invalid += 1
+            continue
+        years.add(stamp.year)
+        if count == 1:
+            year_start = datetime(stamp.year, 1, 1, tzinfo=stamp.tzinfo)
+            offset = stamp - year_start
+            if timedelta(0) < offset <= timedelta(days=1):
+                step = offset
+        elif step and (stamp.tzinfo != year_start.tzinfo or stamp != year_start + count * step):
+            step = None
+    if timestamp is None:
+        return None
+    if step and not invalid and stamp == year_start.replace(year=year_start.year + 1):
+        years = {year_start.year}
+        summary["timestamp_label"] = "end"
+    column = header[timestamp][:160]
+    summary.update(header=delimiter.join(header)[:1000], row_count=count, timestamp_column=column, detected_years=sorted(years))
+    field = f"design_sources.sources.{summary['id']}"
+    if not years:
+        _warn(report, field, "Meter CSV timestamp column contains no recognizable calendar year.")
+    elif len(years) > 1:
+        _warn(report, field, "Meter CSV spans multiple calendar years; confirm the coincident comparison year.")
+    elif invalid:
+        _warn(report, field, f"Meter CSV has {invalid} unrecognized timestamps; confirm the meter year.")
+    else:
+        return [_MeterYear(str(next(iter(years))), region="Meter CSV summary", line=first_line, column=column)]
+    return []
 
 
 def _pdf_blocks(raw, entry, report):
@@ -340,6 +455,9 @@ def _records(block, source, ext):
 
 
 def _source_records(block, source, ext):
+    if isinstance(block, _MeterYear):
+        yield _Record("meter_year", block.text, block, block.line, source.get("group"), source.get("equipment"), column=block.column)
+        return
     if ext == "xlsx" or (ext == "csv" and source.get("kind") != "weather"):
         reader = csv.reader(io.StringIO(block.text, newline=""), strict=True)
         rows = [(reader.line_num, [cell.strip() for cell in row]) for row in reader if any(cell.strip() for cell in row)]

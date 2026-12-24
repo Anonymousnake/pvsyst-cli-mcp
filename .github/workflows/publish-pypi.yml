@@ -197,7 +197,7 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           repository-url: https://test.pypi.org/legacy/
-          skip-existing: ${{ inputs.include_macos }}
+          skip-existing: ${{ github.event_name == 'workflow_dispatch' && inputs.include_macos }}
 
   publish-testpypi-macos:
     name: Publish macOS wheel to TestPyPI

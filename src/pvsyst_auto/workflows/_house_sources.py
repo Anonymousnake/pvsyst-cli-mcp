@@ -5,6 +5,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from pvsyst_auto.workflows._conflict_impact import scoped_dxf_sources
 from pvsyst_auto.workflows._input_resolution import resolve_project_inputs, summarize_sources
 from pvsyst_auto.workflows._project_intake import decision_brief
 from pvsyst_auto.workflows.design_facts import _same
@@ -162,12 +163,27 @@ def _is_pydantic_default_parapet(roof_cfg: dict[str, Any]) -> bool:
     )
 
 
-def _map_auto_layout(out: dict[str, Any], report: dict[str, Any], values: dict[str, Any]) -> bool:
+def _userdata_dxf(report: dict[str, Any], raw: dict[str, Any]) -> dict[str, Any] | None:
+    """Bind only a single parsed, in-scope drawing directly under workspace/UserData."""
+    drawings = scoped_dxf_sources(report)
+    if len(drawings) != 1:
+        return None
+    drawing = drawings[0]
+    parts = drawing["path"].replace("\\", "/").split("/")
+    if len(parts) != 2 or Path(parts[0]) != Path("UserData") or not parts[1].lower().endswith(".dxf"):
+        return None
+    entry = next(item for item in raw["sources"] if item["id"] == drawing["id"])
+    options = {key: deepcopy(entry[key]) for key in ("dxf_layers", "dxf_unit_scale") if entry.get(key) is not None}
+    return {"dxf_name": parts[1], **options}
+
+
+def _map_auto_layout(out: dict[str, Any], report: dict[str, Any], values: dict[str, Any], raw: dict[str, Any]) -> bool:
     """Populate missing auto_layout parameters from resolved facts and block on explicit mismatches."""
     has_auto = isinstance(out.get("auto_layout"), dict)
-    has_explicit_geom = any(out.get(k) is not None for k in ("house", "layout", "physical_layout"))
+    has_explicit_geom = any(out.get(k) is not None for k in ("house", "layout", "physical_layout", "string_layout"))
+    drawing = None if has_explicit_geom else _userdata_dxf(report, raw)
     has_dims = "roof_length_m" in values and "roof_width_m" in values
-    if not has_auto and not (has_dims and not has_explicit_geom):
+    if not has_auto and (has_explicit_geom or not (has_dims or drawing)):
         return False
 
     purpose = out.get("purpose") or "new_design"
@@ -175,9 +191,18 @@ def _map_auto_layout(out: dict[str, Any], report: dict[str, Any], values: dict[s
     applied = report.setdefault("applied", {})
     before_issues = len(report.get("issues") or ())
 
-    if auto_cfg.get("planes") is None and any(k in values for k in ("roof_length_m", "roof_width_m", "parapet_height_m")):
+    has_roof_facts = any(key in values for key in ("roof_length_m", "roof_width_m", "parapet_height_m"))
+    if auto_cfg.get("planes") is None and (drawing or has_roof_facts):
         roof_cfg = dict(auto_cfg["roof"]) if isinstance(auto_cfg.get("roof"), dict) else {}
-        has_alt_boundary = any(roof_cfg.get(k) is not None for k in ("roof_polygon", "dxf_name", "roof_mesh"))
+        has_alt_boundary = has_explicit_geom or any(
+            roof_cfg.get(key) is not None for key in ("roof_polygon", "dxf_name", "roof_mesh")
+        )
+        if drawing and not has_alt_boundary and roof_cfg.get("length_m") is None and roof_cfg.get("width_m") is None:
+            for key, value in drawing.items():
+                if roof_cfg.get(key) is None:
+                    roof_cfg[key] = value
+                    applied[f"auto_layout.roof.{key}"] = value
+            has_alt_boundary = True
         for src_key, dst_key in (("roof_length_m", "length_m"), ("roof_width_m", "width_m")):
             if src_key not in values:
                 continue
@@ -340,6 +365,27 @@ def _build_roof_evidence(report: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def _refresh_house_questions(
+    resolved: dict[str, Any], report: dict[str, Any], *, has_weather_manifest: bool,
+    has_layout: bool = False, changed: bool = False,
+) -> None:
+    questions = report["questions"]
+    remaining = []
+    for question in questions:
+        if question.get("priority") != "blocker":
+            if has_weather_manifest and question["field"] in {"weather.sit_name", "weather.met_name"}:
+                continue
+            if has_layout and question["field"] == "subarrays" and question["message"] == _MANUAL_WIRING_MSG:
+                continue
+        remaining.append(question)
+    if changed or len(remaining) != len(questions):
+        report["questions"] = remaining
+        report["review_required"] = bool(report["issues"] or report["warnings"] or any(
+            fact["status"] in {"transcribed", "assumption", "native_component"} for fact in report["facts"]
+        ))
+        decision_brief(resolved, report)
+
+
 def resolve_house_design_sources(
     store,
     request: dict[str, Any],
@@ -354,13 +400,17 @@ def resolve_house_design_sources(
 
     bridge_spec = _build_bridge_spec(out, raw)
     resolved, report = resolve_project_inputs(store, bridge_spec, manifest=manifest)
+    has_weather_manifest = bool((out.get("weather_manifest_name") or "").strip())
     if report.get("issues") or report.get("group_briefs"):
+        if has_weather_manifest:
+            _refresh_house_questions(resolved, report, has_weather_manifest=True)
+            for brief in report.get("group_briefs", ()):
+                _refresh_house_questions(brief["project_input"], brief, has_weather_manifest=True)
         return out, report
 
     values = _resolved_values(report)
     applied = report.setdefault("applied", {})
     has_source_project = bool(out.get("source_project") or out.get("source_variant"))
-    has_weather_manifest = bool((out.get("weather_manifest_name") or "").strip())
     inspect_only = bool(raw.get("inspect_only"))
     mutated_report = False
 
@@ -404,26 +454,18 @@ def resolve_house_design_sources(
 
     if _check_subarrays(out, report, values, inspect_only=inspect_only):
         mutated_report = True
-    if _map_auto_layout(out, report, values):
+    if _map_auto_layout(out, report, values, raw):
         mutated_report = True
-
-    if isinstance(out.get("auto_layout"), dict) or out.get("layout") is not None or out.get("physical_layout") is not None:
-        old_q = report.get("questions") or []
-        filtered_q = [
-            q for q in old_q
-            if not (isinstance(q, dict) and q.get("field") == "subarrays" and q.get("message") == _MANUAL_WIRING_MSG)
-        ]
-        if len(filtered_q) != len(old_q):
-            report["questions"] = filtered_q
-            mutated_report = True
 
     if not report.get("issues") and out.get("roof_evidence") is None:
         evidence = _build_roof_evidence(report)
         if evidence is not None:
             out["roof_evidence"] = evidence
 
-    if mutated_report:
-        decision_brief(resolved, report)
+    _refresh_house_questions(
+        resolved, report, has_weather_manifest=has_weather_manifest, changed=mutated_report,
+        has_layout=any(out.get(key) is not None for key in ("auto_layout", "layout", "physical_layout")),
+    )
     return out, report
 
 

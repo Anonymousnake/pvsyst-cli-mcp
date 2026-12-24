@@ -61,7 +61,7 @@ class MeterComparisonRequest(BaseModel):
     timestamp_label: Literal["start", "end"]
     timezone: StrictStr
     simulation_timezone: StrictStr = Field(description="Timezone of the SFI interval-start labels.")
-    folder: Literal["Results", "UserHourly"] = "UserHourly"
+    folder: Literal["Results", "UserHourly", "UserData"] = "UserHourly"
     timestamp_format: StrictStr | None = None
     simulation_step_minutes: MeterStep = 60
     interval_minutes: MeterStep = 60
@@ -100,7 +100,7 @@ def pvsyst_read_results(
     physical_effects: EffectReview | None = None,
     ac_balance_losses: list[Literal["EACOhmL", "EMVOhmL", "EMVTrfL", "EHVOhmL", "EHVTrfL"]] | None = None,
 ) -> dict:
-    """Summarize native SFI CSVs, check physical_effects or compare one meter via meter_comparison. Summaries report signed observed energy and file and annual completeness. Meter mode uses the boundary column and is exclusive with compare_to."""
+    """Summarize native SFI CSVs (signed observed energy, file and annual completeness), check physical_effects or compare a meter (boundary column, no compare_to). Only meter_comparison.folder accepts UserData."""
     if physical_effects is not None:
         if ac_balance_losses is not None or meter_comparison is not None or compare_to or compare_folder or columns!='E_Grid,PR':
             raise ValueError('Select a single physical effect audit without additional result modes')
@@ -146,7 +146,7 @@ def pvsyst_read_results(
         from pvsyst_auto.engineering.meter_comparison import compare_meter
 
         target = result_path(folder, csv_name)
-        meter = result_path(meter_comparison.folder, meter_comparison.csv_name)
+        meter = result_path(meter_comparison.folder, meter_comparison.csv_name, allow_user_data=True)
         if target == meter:
             raise ValueError("Meter and simulation must be distinct files")
         checked = None
@@ -159,6 +159,7 @@ def pvsyst_read_results(
             checked = verify_meter_manifest(variant_store().workspace,target,options.scope_manifest,scope,options.boundary)
             options = options.model_copy(update={'simulation_scope':None,'meter_scope':None})
         comparison = compare_meter(target, meter, folder, options)
+        comparison["excluded_intervals"] = comparison["expected_intervals"] - comparison["paired_intervals"]
         if checked:
             comparison['physical_coverage'] = checked
         meter_metadata = meter_comparison.model_dump(

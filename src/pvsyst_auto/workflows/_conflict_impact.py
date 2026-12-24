@@ -75,8 +75,15 @@ def _grid_note(cap_kw: float, ac_range: list[float] | None, grid_kw: float) -> s
         lo, hi = ac_range
         if lo <= grid_kw <= hi:
             return f"Implied AC range ({lo:g}-{hi:g} kW) aligns with grid export limit ({grid_kw:g} kW)."
-        return (f"Implied AC minimum ({lo:g} kW) exceeds grid export limit ({grid_kw:g} kW); export limiting or higher DC/AC required."
-                if lo > grid_kw else f"Implied AC maximum ({hi:g} kW) stays below grid export limit ({grid_kw:g} kW).")
+        if hi < grid_kw:
+            return f"Implied AC maximum ({hi:g} kW) stays below grid export limit ({grid_kw:g} kW)."
+        excess = f"Implied AC minimum ({lo:g} kW) exceeds grid export limit ({grid_kw:g} kW)"
+        if grid_kw > 0 and cap_kw / grid_kw > 1.8:
+            return (
+                f"{excess} with DC/grid ratio {cap_kw / grid_kw:.2f}x (>1.8); requires substantial "
+                "behind-the-meter self-consumption or BESS to avoid severe export curtailment."
+            )
+        return f"{excess}; export limiting or higher DC/AC required."
     if _close(cap_kw, grid_kw):
         return f"AC interpretation ({cap_kw:g} kWac) matches declared grid export limit ({grid_kw:g} kW)."
     return (f"AC interpretation ({cap_kw:g} kWac) exceeds grid export limit ({grid_kw:g} kW) by {cap_kw - grid_kw:g} kW."
@@ -198,7 +205,8 @@ def _rule_inverter_vs_grid(report: dict[str, Any], values: dict[str, dict[str, A
     _append_conflict(report, "grid_export_limit_kw", msg, [fid for fid in (ac_fact.get("id"), grid_fact.get("id")) if fid])
     downsize: dict[str, Any] = {
         "scenario": "downsize_inverter_ac", "label": "Downsize inverter AC capacity to grid export limit",
-        "target_max_ac_kw": grid_kw, "ac_reduction_kw": excess_kw, "ac_reduction_pct": excess_pct,
+        "target_max_ac_kw": grid_kw, "ac_reduction_kw": excess_kw,
+        "ac_reduction_pct": round((total_ac - grid_kw) / total_ac * 100.0, 2),
         "note": f"Reduce total inverter AC nameplate from {total_ac:g} kW to <= {grid_kw:g} kW.",
     }
     if "inverter.nominal_ac_kw" in values and float(values["inverter.nominal_ac_kw"]["value"]) > 0:
@@ -289,6 +297,80 @@ def _rule_enrich_conflicts(report: dict[str, Any], prior_conflicts: list[dict[st
     return enriched
 
 
+def _declared_capacity_kw(spec: dict[str, Any], report: dict[str, Any], values: dict[str, dict[str, Any]]) -> float | None:
+    """Compare against a declaration, never the DC capacity derived from the wiring itself."""
+    target = values.get("target_dc_kw")
+    if target and target["status"] != "derived":
+        return target["value"]
+    if not target:
+        declared = {
+            fact["value"] for fact in report["facts"]
+            if fact["field"] == "target_dc_kw" and fact["status"] not in {"derived", "invalid", "unknown"}
+        }
+        if len(declared) == 1:
+            return declared.pop()
+    if "ambiguous_capacity_kw" in values:
+        return values["ambiguous_capacity_kw"]["value"]
+    explicit = spec.get("target_dc_kw")
+    return explicit if type(explicit) in (int, float) else None
+
+
+def _warn_sld_scale_mismatch(spec: dict[str, Any], report: dict[str, Any], values: dict[str, dict[str, Any]]) -> None:
+    if not any(
+        fact["status"] not in {"invalid", "unknown"} and (
+            fact["field"] == "string_connection" or (
+                (fact.get("source") or {}).get("kind") == "single_line"
+                and fact["field"] in {"module_count", "string_count", "modules_per_string", "used_mppt_count"}
+            )
+        ) for fact in report.get("facts", ())
+    ):
+        return
+    modules = values.get("module_count", {}).get("value")
+    if modules is None and "string_count" in values and "modules_per_string" in values:
+        modules = values["string_count"]["value"] * values["modules_per_string"]["value"]
+    declared_kw = _declared_capacity_kw(spec, report, values)
+    if not modules or not declared_kw or declared_kw <= 0:
+        return
+    pnom_wp = values.get("module.pnom_wp", {}).get("value")
+    basis = f" at {pnom_wp:g} Wp" if pnom_wp else " at 550 Wp reference"
+    sld_kw = modules * (pnom_wp or 550.0) / 1000.0
+    factor = max(declared_kw, sld_kw) / min(declared_kw, sld_kw)
+    if factor > 4.0:
+        report.setdefault("warnings", []).append({
+            "field": "string_connection",
+            "message": (
+                f"SLD/wiring excerpt totals {modules} modules (~{sld_kw:.1f} kWp{basis}), which differs by "
+                f"{factor:.1f}x from declared capacity ({declared_kw:g} kW); verify whether the SLD covers only "
+                "a partial block/typical feeder or the full plant."
+            ),
+        })
+
+
+def scoped_dxf_sources(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Source summaries span the bundle, but only facts from the selected group are in scope."""
+    active_ids = {(fact.get("source") or {}).get("source_id") for fact in report.get("facts", ())}
+    return [
+        source for source in report.get("sources", ())
+        if source.get("format") == "dxf" and source.get("dxf_summary")
+        and (not source.get("group") or source["id"] in active_ids)
+    ]
+
+
+def _warn_clean_dxf(report: dict[str, Any]) -> None:
+    for source in scoped_dxf_sources(report):
+        drawing = source["dxf_summary"]
+        if (drawing.get("gross_area_m2", 0) > 0 and drawing.get("obstacle_count") == 0
+                and drawing.get("exclusion_area_m2") == 0):
+            report.setdefault("warnings", []).append({
+                "field": "obstacle_count",
+                "message": (
+                    "DXF layout reports 0 obstacles and 0 m² exclusion zones; confirm whether HVAC units, "
+                    "skylights, vents, parapets, or walkways are omitted from the CAD layers."
+                ),
+            })
+            break
+
+
 def analyze_conflict_impacts(spec: dict[str, Any], report: dict[str, Any], values: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     """Quantify cross-document conflicts, dual-interpretation impacts, and physical feasibility gates."""
     prior_conflicts = list(report.get("conflicts") or ())
@@ -297,6 +379,8 @@ def analyze_conflict_impacts(spec: dict[str, Any], report: dict[str, Any], value
         _rule_inverter_vs_grid(report, values), _rule_weather_vs_meter_year(spec, report, values),
     ) if e is not None]
     impacts.extend(_rule_enrich_conflicts(report, prior_conflicts))
+    _warn_sld_scale_mismatch(spec, report, values)
+    _warn_clean_dxf(report)
     report.setdefault("conflict_impacts", []).extend(impacts)
     return impacts
 

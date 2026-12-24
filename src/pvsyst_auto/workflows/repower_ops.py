@@ -6,7 +6,7 @@ import math
 import re
 from typing import Any
 
-from pvsyst_auto.pvobject import finite, objects, replace_value
+from pvsyst_auto.pvobject import ObjectBlock, finite, objects, replace_value
 from pvsyst_auto.energy.ageing import replace_ageing_enabled, replace_ageing_model
 from pvsyst_auto.energy.dc import _format_res, _number, _resolve_pan_stc
 from pvsyst_auto.energy.system import AC_FLAG, METALS as AC_METALS, SECTIONS as AC_SECTIONS, _ac_length
@@ -520,6 +520,13 @@ def apply_ac_cabling_multi(lines: list[str], ac_cfg: dict) -> list[str]:
     return cand
 
 
+def _required_loss_field(block: ObjectBlock, key: str) -> tuple[int, str]:
+    field = block.one(key) if key in block.fields else None
+    if field is None:
+        raise ValueError(f"Cannot apply losses: missing {key} in {block.object_type} at line {block.line}")
+    return field
+
+
 def apply_losses_multi(lines: list[str], losses: dict) -> list[str]:
     if not isinstance(losses, dict) or set(losses) - LOSS_FIELDS:
         raise ValueError("Unsupported losses field; allowed: LIDLoss, PMismMPP, ModuleQualityLoss, UFactor, ageing")
@@ -530,7 +537,7 @@ def apply_losses_multi(lines: list[str], losses: dict) -> list[str]:
         mains = [b for b in blocks if b.object_type == "pvMainArray"]
         if len(mains) != 1:
             raise ValueError("UFactor requires exactly one pvMainArray")
-        idx = mains[0].one("UFactor")[0]
+        idx, _ = _required_loss_field(mains[0], "UFactor")
         cand[idx] = replace_value(cand[idx], f"{uval:.3f}")
 
     updates = {}
@@ -549,10 +556,10 @@ def apply_losses_multi(lines: list[str], losses: dict) -> list[str]:
         raise ValueError("Subarray losses require a pvSubArray")
     for sub in subs:
         for key, rendered in updates.items():
-            idx = sub.one(key)[0]
+            idx, _ = _required_loss_field(sub, key)
             cand[idx] = replace_value(cand[idx], rendered)
         if clear_mask:
-            idx, raw = sub.one("Flags")
+            idx, raw = _required_loss_field(sub, "Flags")
             if not re.fullmatch(r"\$[0-9a-fA-F]{1,8}", raw):
                 raise ValueError("Subarray loss updates require hexadecimal Flags")
             flags = int(raw[1:], 16)

@@ -588,6 +588,14 @@ Short-Circuit Current - Isc (A) | 13.89 A | 11.21 A | 15.30 A | 13.95 A | 11.26 
         f_bnpi, _ = extract_pan(bnpi, "M-580")
         self.assertEqual(f_bnpi["PNom"][0], 580.0)
 
+    def test_explicit_non_stc_section_is_ignored_until_stc_resumes(self) -> None:
+        text = "Electrical characteristics — Non-STC (800 W/m²)\nPmax | 432 W\n"
+        fields, _ = extract_pan(text)
+        self.assertNotIn("PNom", fields)
+        fields, metadata = extract_pan(text + "STC\nPmax | 580 W\n")
+        self.assertEqual(fields["PNom"][0], 580.0)
+        self.assertFalse(metadata["ambiguities"])
+
     def test_single_module_without_model_header_uses_only_stc(self) -> None:
         text = (
             "Testing Condition | NOCT | STC\nPmax | 426 W | 570 W\n"
