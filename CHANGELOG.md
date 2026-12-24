@@ -2,6 +2,14 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.95.0 — Traceable design evidence and field-meter comparisons
+
+- **Source intake:** Record drawing stage and revision. Located PDF and drawing excerpts now require the inspected source SHA-256. Reconcile feeder summaries with individual strings without inventing identifiers or counting circuits twice. Resolve MPPT ports in numeric order and ask for clarification on ambiguous labels.
+- **Equipment and sizing:** Scope PAN mechanical, protection and temperature data to the selected model. Recheck physical limits and installed AC capacity after matching workspace equipment. Apply the sourced site minimum to cold-Voc checks and preserve explicit roof dimensions, installed equipment and as-built string counts.
+- **Meter comparisons:** Add optional `field_evidence`, paired monthly signed bias, nRMSE, coverage and reasons. Incomplete or mismatched evidence stays descriptive; a paired statistic is not a field-accuracy certification.
+- **Delivery:** Resolve decisions and conflicts through a redacted fact index and validate scenario CSV and design identity against the delivered run. Reports, summaries and ZIP evidence use the same meter assessment.
+- **Release checks:** Exercise installed base wheels and the real PDF extra separately. Require successful main-branch push CI for the exact release commit before production publication.
+
 ## v0.94.0 — Blind M4 and issue #335 fixes
 
 - **Inverter current limits (BLIND-036)**: Zero-template OND builds can derive `IDCMax` from a cited MPPT count and the selected model's per-MPPT input current. The result remains a documented default, not a cited total. Explicit totals take precedence; missing or conflicting evidence still requires review.
