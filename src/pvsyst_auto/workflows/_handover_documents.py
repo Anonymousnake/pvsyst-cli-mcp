@@ -21,6 +21,9 @@ _PRIVATE_KEYS = {
     "load_profile", "hourly_load", "hourly_profiles", "raw_weather", "measurements", "scada", "cache_key",
 }
 _LOCATION = re.compile(r"(?i)(?:(?<![a-z0-9_])[a-z]:[\\/]|\\\\|(?<![\w.])/(?:[\w.~%-]+/)+|\bfile:|(?:https?|s3|gs)://|(?:^|[\s'\"])\.\.[\\/])")
+_DECLARATION_LOCATION = re.compile(
+    r"""(?:://|(?:^|[\s'"(（:=：])/(?=\S)|(?<=[^\x00-\x7f])/[^\s/]+(?:/|\.\w+))"""
+)
 _SOURCE_FIELDS = (
     "component_type", "name", "new_name", "manufacturer", "model", "source_library", "cell_technology",
     "engineering_grade_eligible", "classification", "artifact_origin", "defaulted_fields", "inherited_fields",
@@ -105,6 +108,15 @@ def safe_evidence(value):
 
 def selected(data, keys):
     return safe_evidence({key: data[key] for key in keys if key in data})
+
+
+def _handoff_projection(handoff):
+    projected = selected(handoff, ("status", "declarations", "missing_items", "review_items", "external_dependencies"))
+    # Free-text sources can include a root-level file or a path immediately after a CJK label.
+    for key, value in mapping(projected.get("declarations")).items():
+        if isinstance(value, str) and _DECLARATION_LOCATION.search(value):
+            projected["declarations"][key] = "[location omitted]"
+    return projected
 
 
 def _first_present(*values):
@@ -283,8 +295,7 @@ def engineering_documents(inventory, identity, result, spec, blocks, sidecars, *
                    "design_limitations": design.get("limitations", []),
                    "roof": selected(mapping(result.get("roof_evidence")), ("geometry_basis", "input_geometry_level", "modeled_geometry_level",
                                                                          "missing_geometry", "approximations")),
-                   "input_handoff": selected(mapping(result.get("input_handoff")), (
-                       "status", "declarations", "missing_items", "review_items", "external_dependencies")),
+                   "input_handoff": _handoff_projection(mapping(result.get("input_handoff"))),
                    "design_facts": design_facts_doc}
     write("assumptions_and_gaps", "engineering/assumptions.json", assumptions)
 

@@ -111,6 +111,8 @@ class CompactDeliveryTests(unittest.TestCase):
 
     def test_planned_and_built_inline_receipts_match_manifest(self):
         args = dict(result=house_result(False), spec={}, filename="inline.zip")
+        args["result"]["input_handoff"] = {"status": "needs_review", "declarations": {
+            "site": "/roof.csv", "weather": "记录/home/survey/annual.csv", "equipment": "Vendor A / B data.OND"}}
         planned = build_delivery(self.store, **args, dry_run=True)
         self.assert_flags(planned)
         self.assertEqual((planned["status"], planned["artifact"]), ("partial_plan", None))
@@ -118,6 +120,9 @@ class CompactDeliveryTests(unittest.TestCase):
         self.assertEqual(built["status"], "partial", built["issues"])
         with ZipFile(self.ws / built["artifact"]) as archive:
             manifest = json.loads(archive.read("manifest.json"))
+            assumptions = json.loads(archive.read("engineering/assumptions.json"))["assumptions_and_gaps"]
+            self.assertEqual(assumptions["input_handoff"], {"status": "needs_review", "declarations": {
+                "site": "[location omitted]", "weather": "[location omitted]", "equipment": "Vendor A / B data.OND"}})
             self.assert_flags(manifest)
             self.assert_flags(built)
             for key in ("schema", "files", "coverage", "package_complete", "checksum_file"):

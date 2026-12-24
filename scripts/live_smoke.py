@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from datetime import datetime, timedelta
 import hashlib
 from importlib.metadata import version
 import json
@@ -22,35 +23,56 @@ GROUND_ARCHITECTURES = ("ground_sheds", "ground_tracker", "ground_dome")
 ROOF_ARCHITECTURES = ("roof_flat_tilted", "roof_flat_dome")
 
 
-def _valid_csv(path: Path | str | None, *, metrics: dict | None = None, storage: bool = False) -> bool:
+def _valid_csv(path: Path | str | None, *, metrics: dict, storage: bool = False) -> bool:
     """Consume the entire native export, including any malformed trailing row."""
     from pvsyst_auto.native.csv_reader import iter_result_csv, result_units
     from pvsyst_auto.results import fingerprint
 
-    if not path:
+    if not path or not isinstance(metrics, dict):
         return False
     try:
         units = result_units(path, strict=True)
-        if units.get("E_Grid") not in ("W", "Wh", "kW", "kWh", "MW", "MWh"):
+        # All fixtures use one-hour intervals, so power and energy have the same scale.
+        scales = {"W": 0.001, "Wh": 0.001, "kW": 1.0, "kWh": 1.0, "MW": 1000.0, "MWh": 1000.0}
+        export_column = "EToGrid" if storage and "EToGrid" in units else "E_Grid"
+        if units.get("E_Grid") not in scales or units[export_column] not in scales:
             return False
         # The PV-only PowerShift export lacks E_User, so it cannot establish
         # load equivalence. Require actual charge and discharge in that case.
         if storage and "E_User" in units:
             return False
-        required = ("EArray", "EBatCh", "EBatDis") if storage else ("E_Grid",)
+        required = ("EArray", "EBatCh", "EBatDis") if storage else ()
         totals = dict.fromkeys(required, 0.0)
+        grid_total = 0.0
+        expected = datetime(1990, 1, 1)
+        hour = timedelta(hours=1)
         count = 0
         for headers, row in iter_result_csv(path, strict=True):
-            count += 1
-            if not math.isfinite(float(row[headers.index("E_Grid")])):
+            if not count and len(set(headers)) != len(headers):
                 return False
+            count += 1
+            grid = float(row[headers.index("E_Grid")])
+            if row[0] != expected or not math.isfinite(grid):
+                return False
+            expected += hour
+            # The storage financials count gross exports, annual PV metrics use net energy.
+            if export_column != "E_Grid":
+                grid = float(row[headers.index(export_column)])
+                if not math.isfinite(grid):
+                    return False
+            grid_total += max(0.0, grid) if storage else grid
             for column in required:
                 totals[column] += float(row[headers.index(column)])
         # These 1990 fixtures request a complete hourly year. Bind each annual
         # export to its own run so a different valid CSV cannot stand in for it.
-        return all(_positive(v) for v in totals.values()) and count == 8760 and (
-            metrics is None or metrics.get("complete_year") is True and metrics.get("sha256") == fingerprint(path))
-    except (OSError, ValueError, TypeError, IndexError, csv.Error):
+        if count != 8760 or not _positive(grid_total) or not all(_positive(v) for v in totals.values()):
+            return False
+        energy = grid_total * scales[units[export_column]]
+        if storage:
+            return round(energy, 2) == metrics.get("year1_energy_kwh")
+        return (metrics.get("complete_year") is True and metrics.get("sha256") == fingerprint(path)
+                and _positive(metrics.get("grid_energy_kwh")) and math.isclose(energy, metrics["grid_energy_kwh"]))
+    except (OSError, ValueError, TypeError, IndexError, OverflowError, csv.Error):
         return False
 
 
@@ -74,7 +96,6 @@ def _seed_workspace(tmp_root: Path, dataro: Path) -> Path:
     shutil.copy2(dataro / "Sites" / "Geneva_MN90.SIT", ws / "Sites" / "Geneva_MN90.SIT")
     shutil.copy2(dataro / "Meteo" / "Geneva_MN90_SYN.MET", ws / "Meteo" / "Geneva_MN90_SYN.MET")
 
-    from datetime import datetime, timedelta
     from pvsyst_auto.components.single_diode import (
         synthesize_ond_from_datasheet,
         synthesize_pan_from_datasheet,
@@ -226,7 +247,7 @@ def _manifest(path) -> dict:
         return {}
 
 
-def _native_ok(run: dict, *, roof: bool) -> bool:
+def _native_ok(run: dict, *, roof: bool, csv_path, pdf_path) -> bool:
     if roof:
         attempts = run.get("runs") or []
         readback = (run.get("roof_evidence") or {}).get("native_readback") or {}
@@ -236,7 +257,10 @@ def _native_ok(run: dict, *, roof: bool) -> bool:
         receipt = attempt.get("native")
     else:
         receipt = run.get("run")
+    artifacts = run.get("artifacts") or {}
     return (isinstance(receipt, dict) and isinstance(receipt.get("warnings"), list) and not receipt.get("error")
+            and bool(csv_path) and receipt.get("csv") == artifacts.get("csv") == str(csv_path)
+            and receipt.get("pdf") == artifacts.get("pdf") == (str(pdf_path) if pdf_path else None)
             and run.get("stage") == "completed" and run.get("status") in ("completed", "needs_review")
             and run.get("native_consumption_verified") is True and not run.get("issues") and not run.get("error"))
 
@@ -273,13 +297,15 @@ def _run_reviews(run: dict) -> set[str]:
     return reasons
 
 
-def _run_evidence(path, *, roof: bool):
+def _run_evidence(path, *, roof: bool, csv_path, pdf_path=None):
     """A broken run record must not prevent checking siblings or their artifacts."""
     run = _manifest(path)
     try:
         if not isinstance(run.get("metrics"), dict):
             return {}, False, {"invalid_manifest"}
-        return run, _native_ok(run, roof=roof), _run_reviews(run)
+        native = (run.get("artifacts", {}).get("manifest") == str(path)
+                  and _native_ok(run, roof=roof, csv_path=csv_path, pdf_path=pdf_path))
+        return run, native, _run_reviews(run)
     except (KeyError, TypeError, AttributeError, IndexError):
         return {}, False, {"invalid_manifest"}
 
@@ -302,16 +328,19 @@ def _comparison(res: dict, results: Path, *, roof: bool, dry: bool) -> dict:
         stem = project + ("_house_run01" if roof else "_annual_1990")
         check = bool(project) and not dry
         manifest = results / (project + "_house_task.json" if roof else stem + ".json")
-        run, native, found = _run_evidence(manifest, roof=roof) if check else ({}, False, set())
+        csv_path = results / f"{stem}.csv"
+        pdf_path = None if roof else results / f"{stem}.pdf"
+        run, native, found = (_run_evidence(manifest, roof=roof, csv_path=csv_path, pdf_path=pdf_path)
+                              if check else ({}, False, set()))
         metrics = run.get("metrics") or {}
         energy = row.get("year1_energy_kwh")
-        checks[f"{arch}.csv"] = _valid_csv(results / f"{stem}.csv", metrics=metrics) if check else None
+        checks[f"{arch}.csv"] = _valid_csv(csv_path, metrics=metrics) if check else None
         checks[f"{arch}.positive_energy"] = (
             _positive(energy) and _positive(metrics.get("grid_energy_kwh"))
             and round(metrics["grid_energy_kwh"], 2) == energy
         ) if check else None
         if not roof:
-            checks[f"{arch}.pdf"] = _valid_pdf(results / f"{stem}.pdf") if check else None
+            checks[f"{arch}.pdf"] = _valid_pdf(pdf_path) if check else None
         status = row.get("sim_status")
         found.update(row.get("review_reasons") or ())
         candidate_gate = gates.get(row.get("label"), {})
@@ -373,8 +402,9 @@ def _case_result(name: str, res: dict, ws: Path, dry: bool) -> dict:
         decision = res.get("recommendation") or {}
         native = (len(rows) == 1 and stage.get("executed_count") == 1
                   and not stage.get("error") and not row.get("error") and not row.get("issues"))
-        checks["csv"] = _valid_csv(results / (row.get("csv_name") or ""), storage=True) if row and not dry else None
-        checks["positive_energy"] = _positive((row.get("pvsyst_exact") or {}).get("year1_energy_kwh")) if row and not dry else None
+        exact = row.get("pvsyst_exact") or {}
+        checks["csv"] = _valid_csv(results / (row.get("csv_name") or ""), storage=True, metrics=exact) if row and not dry else None
+        checks["positive_energy"] = _positive(exact.get("year1_energy_kwh")) if row and not dry else None
         load = _manifest(results / "smoke_ci_load_1990_load.json").get("normalized_inspection") or {}
         checks["load_profile"] = load.get("valid") is True and load.get("rows") == 8760 and load.get("annual_load_kwh") == 503700
         reasons = set(row.get("exclusion_reasons") or ())
@@ -398,17 +428,21 @@ def _case_result(name: str, res: dict, ws: Path, dry: bool) -> dict:
         if design:
             artifacts = artifacts.get("simulate") or {}
         run, native, reasons = (({}, False, set()) if dry else
-                                _run_evidence(artifacts.get("manifest"), roof=not design and not repower))
+                                _run_evidence(artifacts.get("manifest"), roof=not design and not repower,
+                                              csv_path=artifacts.get("csv"), pdf_path=artifacts.get("pdf")))
         checks["csv"] = None if dry else _valid_csv(artifacts.get("csv"), metrics=run.get("metrics") or {})
         if design or repower:
             checks["pdf"] = None if dry else _valid_pdf(artifacts.get("pdf"))
         native = native and res.get("native_consumption_verified") is True
-        ok = dry or run.get("status") == status
+        ok = dry or (run.get("status") == status and all(
+            (res.get("metrics") or {}).get(k) == (run.get("metrics") or {}).get(k)
+            for k in ("grid_energy_kwh", "sha256", "complete_year")))
         if not dry and not repower:
             # The caller must receive the same engineering alerts as the saved run.
             public_diag = res.get("diagnostics") or {}
             saved_diag = run.get("diagnostics") or {}
-            if any(public_diag.get(k) != saved_diag.get(k) for k in ("needs_review", "max_severity", "top_findings")):
+            if any(k not in public_diag or k not in saved_diag or public_diag[k] != saved_diag[k]
+                   for k in ("needs_review", "max_severity", "top_findings")):
                 reasons.add("diagnostic_mismatch")
         if design and not dry:
             if (all((obj.get("design_evidence") or {}).get("review_required") is True for obj in (res, run))
@@ -783,7 +817,6 @@ def run_smoke(*, cli_path: Path, dataro_path: Path, dry_run_only: bool = False) 
             fixed_csv_name = (Path(fixed_res["artifacts"]["simulate"]["csv"]).name
                               if fixed_case["native_verified"] and fixed_case["artifact_checks"]["csv"] else None)
         else:
-            from datetime import datetime, timedelta
             dummy_lines = ["Project;SmokeFixed.PRJ", "Simulation variant;VC0", "date;E_Grid", ";kW"]
             d0 = datetime(1990, 1, 1, 0, 0)
             for s_i in range(365 * 24):
@@ -861,7 +894,8 @@ def run_smoke(*, cli_path: Path, dataro_path: Path, dry_run_only: bool = False) 
             pdf_out = ws / "Results" / "smoke_btr240s.pdf"
             try:
                 sim_btr = cli.run_simulation(btr_source, "VC9", report_pdf=str(pdf_out), log_level=3)
-                ok_sim = not sim_btr.get("error")
+                ok_sim = (not sim_btr.get("error") and sim_btr.get("pdf") == str(pdf_out)
+                          and isinstance(sim_btr.get("warnings"), list))
                 raw_diag = sim_btr.get("diagnostics")
                 diag_list = [raw_diag[:400]] if isinstance(raw_diag, str) and raw_diag.strip() else [str(d) for d in (raw_diag or ())[:3]]
             except Exception as exc:
