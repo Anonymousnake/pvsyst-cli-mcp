@@ -107,6 +107,16 @@ class OndDatasheetTests(unittest.TestCase):
         ambiguous = draft(table + "Grid Voltage: 400 V\nPhases: 1 or 3-phase; 50 Hz", "SG5K")
         self.assertNotIn("phases", ambiguous["extracted_fields"])
 
+    def test_empty_power_cell_blocks_preview_without_borrowing_another_models_rating(self):
+        table = ("Model\tSG5K\tSG10K\nRated AC power\t\t10 kW\nGrid Voltage\t230 V\t400 V\n"
+                 "MPPT Voltage Range: 295-500 V\nMaximum DC Voltage: 600 V\nMax Efficiency: 97%")
+        missing = preview(table, "Sungrow", "SG5K")
+        self.assertEqual(missing["status"], "blocked")
+        self.assertEqual(missing["missing_required_fields"], ["PNomConv"])
+        rated = draft(table, "SG10K")
+        self.assertEqual(rated["status"], "ready")
+        self.assertEqual(rated["extracted_fields"]["PNomConv"]["value"], 10)
+
     def test_voltage_choices_inside_a_cell_are_not_model_columns(self):
         table = ("Model | SG5K | SG10K\nRated AC power | 5 kW | 10 kW\n"
                  "MPPT Voltage Range: 295-500 V\nMaximum DC Voltage: 600 V\nMax Efficiency: 97%\n")
