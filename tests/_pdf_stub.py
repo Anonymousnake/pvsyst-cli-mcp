@@ -4,6 +4,8 @@ When real `pypdf` is installed, `ensure_pypdf_or_stub()` is a complete no-op so 
 exercise real `pypdf.PdfReader`. When optional `pypdf` is absent (e.g. base-wheel CI runners),
 this lightweight parser reads the positioned `Tm`/`Td`/`Tj` text streams and `/ToUnicode`
 CMap tables produced by the unit-test PDF builders so every test executes with zero skips.
+Fixtures use one font per document and one uncompressed content stream per page.
+Use real pypdf for documents outside that subset.
 """
 from __future__ import annotations
 
@@ -20,10 +22,6 @@ from unittest.mock import patch
 _OBJ_RE = re.compile(rb"(\d+)\s+0\s+obj\s*(.*?)\s*endobj", re.S)
 _STREAM_RE = re.compile(rb"stream\r?\n(.*?)\r?\nendstream", re.S)
 _BFCHAR_RE = re.compile(r"<([0-9A-Fa-f]{4})>\s*<([0-9A-Fa-f]{4})>")
-_TM_RE = re.compile(r"1\s+0\s+0\s+1\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+Tm")
-_TD_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+Td")
-_TJ_STR_RE = re.compile(r"\(((?:\\.|[^\\)])*)\)\s*Tj")
-_TJ_HEX_RE = re.compile(r"<([0-9A-Fa-f]+)>\s*Tj")
 _TOKEN_RE = re.compile(
     r"1\s+0\s+0\s+1\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+Tm"
     r"|(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+Td"
@@ -69,14 +67,12 @@ class _StubPage:
         for y_key in sorted(rows.keys(), reverse=True):
             cells = sorted(rows[y_key], key=lambda item: item[0])
             line_parts: list[str] = []
-            prev_x: float | None = None
-            prev_len = 0
+            right = cells[0][0]
             for cx, text in cells:
-                if prev_x is not None:
-                    gap = max(1, int((cx - (prev_x + prev_len * 4.0)) / 3.5))
-                    line_parts.append(" " * max(4, gap))
+                gap = max(0, round((cx - right) / 3.5))
+                line_parts.append(" " * gap)
                 line_parts.append(text)
-                prev_x, prev_len = cx, len(text)
+                right = max(cx, right) + len(text) * 4.0
             out_lines.append("".join(line_parts))
         return "\n".join(out_lines)
 
@@ -89,28 +85,32 @@ class _StubPdfReader:
             raw = src.read()
         else:
             raw = bytes(src)
-        self.is_encrypted = b"/Encrypt" in raw
+        trailer = re.search(rb"(?m)^trailer\s*<<(.*?)>>", raw, re.S)
+        self.is_encrypted = bool(trailer and re.search(rb"/Encrypt\s*(?:\d+\s+\d+\s+R\b|<<)", trailer[1]))
         objs: dict[int, bytes] = {int(m.group(1)): m.group(2) for m in _OBJ_RE.finditer(raw)}
-        cmap: dict[str, str] = {}
-        for body in objs.values():
-            if b"beginbfchar" in body:
-                sm = _STREAM_RE.search(body)
-                if sm:
-                    for code, uni in _BFCHAR_RE.findall(sm.group(1).decode("latin-1", errors="replace")):
-                        cmap[code.upper()] = chr(int(uni, 16))
-        pages: list[_StubPage] = []
-        for oid in sorted(objs):
-            body = objs[oid]
-            if b"/Type /Page" in body and b"/Type /Pages" not in body:
-                cm = re.search(rb"/Contents\s+(\d+)\s+0\s+R", body)
-                stream_txt = ""
-                if cm:
-                    cbody = objs.get(int(cm.group(1)), b"")
-                    sm = _STREAM_RE.search(cbody)
-                    if sm:
-                        stream_txt = sm.group(1).decode("latin-1", errors="replace")
-                pages.append(_StubPage(stream_txt, cmap))
-        self.pages = pages
+
+        def stream(ref: bytes) -> str:
+            match = _STREAM_RE.search(objs[int(ref)])
+            if not match:
+                raise ValueError("Expected an uncompressed PDF fixture stream")
+            return match[1].decode("latin-1")
+
+        dictionaries = [objs[oid].partition(b"stream")[0] for oid in sorted(objs)]
+        refs = {ref for body in dictionaries for ref in re.findall(rb"/ToUnicode\s+(\d+)\s+0\s+R\b", body)}
+        if len(refs) > 1:
+            raise ValueError("PDF fixtures support only one ToUnicode map")
+        cmap = {}
+        if refs:
+            for block in re.findall(r"beginbfchar(.*?)endbfchar", stream(refs.pop()), re.S):
+                for code, uni in _BFCHAR_RE.findall(block):
+                    cmap[code.upper()] = chr(int(uni, 16))
+        self.pages = []
+        for body in dictionaries:
+            if re.search(rb"/Type\s*/Page(?=[\s/<>\[\]()]|$)", body):
+                if re.search(rb"/Contents\s*\[", body):
+                    raise ValueError("PDF fixtures support one content stream per page")
+                content = re.search(rb"/Contents\s+(\d+)\s+0\s+R\b", body)
+                self.pages.append(_StubPage(stream(content[1]) if content else "", cmap))
 
 
 @contextmanager
