@@ -151,7 +151,7 @@ class Blind037UserDataMeterTests(WorkspaceTest):
             path = api_context.result_path(request.folder, request.csv_name, allow_user_data=True)
             self.assertEqual(path, (self.workspace / "UserData/meter_2023.csv").resolve())
             for folder in ("Results", "UserHourly"):
-                self.assertEqual(api_context.result_path(folder, "sim.csv"), self.workspace / folder / "sim.csv")
+                self.assertEqual(api_context.result_path(folder, "sim.csv"), (self.workspace / folder / "sim.csv").resolve())
             with self.assertRaisesRegex(ValueError, "Results folder must be Results or UserHourly"):
                 api_results.pvsyst_read_results("sim.csv", folder="UserData")
             with self.assertRaisesRegex(ValueError, "Results folder must be Results or UserHourly"):
