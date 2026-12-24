@@ -20,7 +20,7 @@ _OPTIONAL_REVIEW = frozenset({
 })
 _RANK1_FIELDS = frozenset({
     "ambiguous_capacity_kw", "available_area_m2", "gross_area_m2", "exclusion_area_m2",
-    "grid_export_limit_kw", "target_dc_kw", "capacity.target_dc_kw", "electrical_design.target_dc_kw",
+    "ac_capacity_kw", "grid_export_limit_kw", "target_dc_kw", "capacity.target_dc_kw", "electrical_design.target_dc_kw",
 })
 _RANK2_EXACT = frozenset({"module", "inverter", "device_check", "design_min_temp_c"})
 _RANK3_EXACT = frozenset({

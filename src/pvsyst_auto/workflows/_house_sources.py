@@ -19,7 +19,7 @@ _GEOMETRY_FIELDS = frozenset({
 _ELECTRICAL_FIELDS = frozenset({
     "target_dc_kw", "module_count", "modules_per_string", "string_count",
     "inverter_count", "used_mppt_count", "strings_per_mppt", "mppt_allocation",
-    "grid_export_limit_kw",
+    "ac_capacity_kw", "grid_export_limit_kw",
 })
 
 

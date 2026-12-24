@@ -210,9 +210,9 @@ def _parse_interleaved_header(row: str, n_cols: int) -> tuple[int, int] | None:
             return None
         groups = [norm[i * stride : (i + 1) * stride] for i in range(n_cols)]
     else:
-        stride = next((s for s in range(2, len(norm)) if len(norm) % s == 0 and norm == norm[:s] * (len(norm) // s)), 0)
-        if stride < 2:
-            return None
+        # Without a model row, a single group spans the entire condition header.
+        stride = next(s for s in range(2, len(norm) + 1)
+                      if len(norm) % s == 0 and norm == norm[:s] * (len(norm) // s))
         groups = [norm[i * stride : (i + 1) * stride] for i in range(len(norm) // stride)]
     offsets = {tuple(i for i, tok in enumerate(g) if tok == "STC") for g in groups}
     if len(offsets) != 1:

@@ -6,6 +6,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from pvsyst_auto.components._pdf_table import _extract_page_text
 from pvsyst_auto.project.paths import safe_filename
 from pvsyst_auto.scene.dxf_import import parse_ascii_dxf
 from pvsyst_auto.scene.exclusions import polygon_area
@@ -81,7 +82,7 @@ def dxf_source_blocks(workspace: Path, path: Path, raw: bytes, entry: dict, summ
         for zone in (parsed.get("exclusion_zones") or ()) if len(zone) >= 3
     )
     excl_m2 = round(min(gross_m2, max(0.0, raw_excl)), 2)
-    net_m2 = gross_m2 if excl_m2 <= 0.0 else (round(max(1.0, gross_m2 - excl_m2), 2) if gross_m2 > excl_m2 else 0.0)
+    net_m2 = round(max(0.0, gross_m2 - excl_m2), 2)
     obstacle_count = len(parsed.get("obstacles") or ())
     bounds = parsed["bounds_m"]
     span_x = round(float(bounds["max_x"]) - float(bounds["min_x"]), 3)
@@ -185,14 +186,8 @@ def compact_pdf_layout_text(text: str) -> str:
 
 def extract_pdf_page_text(pdf_page: Any) -> str:
     """Extract PDF page text using layout mode when supported, with safe fallback to plain mode."""
-    try:
-        layout = pdf_page.extract_text(extraction_mode="layout") or ""
-    except TypeError:
-        return pdf_page.extract_text() or ""
-    plain = pdf_page.extract_text() or ""
-    if sum(ch.isalnum() for ch in layout) < sum(ch.isalnum() for ch in plain):
-        return plain
-    return compact_pdf_layout_text(layout)
+    text, used_layout = _extract_page_text(pdf_page)
+    return compact_pdf_layout_text(text) if used_layout else text
 
 
 def _normalize_inverter(match: re.Match[str]) -> str | None:
