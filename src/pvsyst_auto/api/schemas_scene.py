@@ -173,7 +173,7 @@ class RoofParametricSpec(_StrictModel):
     dxf_unit_scale: Annotated[StrictNum, Field(gt=0.0, le=10000.0)] | None = None
     roof_mesh: StrictStr | None = None
     eave_height_m: Annotated[StrictNum, Field(gt=0.1, le=500.0)] = 4.0
-    parapet_height_m: Annotated[StrictNum, Field(ge=0.0, le=20.0)] = 0.0
+    parapet_height_m: Annotated[StrictNum, Field(ge=0.0, le=20.0)] | None = None
     parapet_thickness_m: Annotated[StrictNum, Field(gt=0.01, le=5.0)] = 0.25
     roof_tilt_deg: Annotated[StrictNum, Field(ge=0.0, le=60.0)] = 0.0
     roof_azimuth_deg: Annotated[StrictNum, Field(ge=-180.0, le=180.0)] = 0.0

@@ -19,6 +19,7 @@ class MeterComparisonPanel:
     nrmse_pct: float | None = None
     excluded_intervals: int = 0
     seasonal_bias: tuple[dict[str, Any], ...] = ()
+    field_validation: dict[str, Any] | None = None
     warnings: tuple[str, ...] = ()
     reason: str | None = None
 

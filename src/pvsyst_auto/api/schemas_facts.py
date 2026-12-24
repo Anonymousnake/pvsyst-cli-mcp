@@ -29,6 +29,8 @@ class DesignSource(_StrictModel):
     path: Annotated[StrictStr, Field(min_length=1, max_length=240)] | None = None
     text: SourceText | None = None
     locator: Annotated[StrictStr, Field(min_length=1, max_length=400)] | None = None
+    revision: Label | None = None
+    stage: Literal["design", "as_built"] | None = None
     group: Label | None = None
     equipment: EquipmentKind | None = None
     sheet: Label | None = None
@@ -45,14 +47,16 @@ class DesignSource(_StrictModel):
             raise ValueError("Source text cannot be blank")
         if self.excerpts and not (self.path and self.path.lower().endswith((".pdf", ".png", ".jpg", ".jpeg"))):
             raise ValueError("Located excerpts require a workspace PDF, PNG or JPEG")
+        if self.excerpts and not self.sha256:
+            raise ValueError("Bind located excerpts to the source sha256 from the initial inspection")
         if self.sheet is not None and not (self.path and self.path.lower().endswith(".xlsx") and self.sheet.strip()):
             raise ValueError("Specify sheet only for a workspace XLSX workbook")
         if (self.dxf_layers is not None or self.dxf_unit_scale is not None) and not (self.path and self.path.lower().endswith(".dxf")):
             raise ValueError("Specify dxf_layers and dxf_unit_scale only for a workspace DXF")
         if any(not entry.region.strip() or not entry.text.strip() for entry in self.excerpts):
             raise ValueError("Excerpt text and region cannot be blank")
-        if any(value is not None and not value.strip() for value in (self.group, self.locator)):
-            raise ValueError("Group and locator cannot be blank")
+        if any(value is not None and not value.strip() for value in (self.group, self.locator, self.revision)):
+            raise ValueError("Group, locator and revision cannot be blank")
         return self
 
 

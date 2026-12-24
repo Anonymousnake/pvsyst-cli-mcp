@@ -20,13 +20,15 @@ from pvsyst_auto.workflows._design_facts_extract import (
 
 
 _AREA_M2_VALUE = re.compile(rf"(?P<number>{_NUMBER})\s*(?P<unit>m2)", re.I | re.ASCII)
+_FEEDER = re.compile(rf"({_TAG})/MPPT ({_TAG}): ([1-9]|[1-5][0-9]|6[0-4])", re.I)
+_LINK_FIELDS = {"string_connection", "feeder_summary"}
 
 
 def _field(record):
     label = _key(record.label)
     if label in _INHERITED_MODEL_FIELDS and record.equipment:
         label = f"{record.equipment}.{label}"
-    return _LABELS.get(label, label if label in {"string_connection", "module.file_name", "inverter.file_name"} else None)
+    return _LABELS.get(label, label if label in _LINK_FIELDS | {"module.file_name", "inverter.file_name"} else None)
 
 
 def _value(field, raw):
@@ -44,6 +46,8 @@ def _value(field, raw):
             return hemisphere, raw, "", ""
         if field == "string_connection" and not _WIRE.fullmatch(text):
             raise ValueError("Expected a labelled string, inverter and MPPT connection")
+        if field == "feeder_summary" and not _FEEDER.fullmatch(text):
+            raise ValueError("Expected an inverter, MPPT and feeder string count")
         if field == "weather.country_code" and not re.fullmatch(r"[a-zA-Z]{2}", text):
             raise ValueError("Expected a two-letter country code")
         if field in {"weather.csv_name", "weather.sit_name", "weather.met_name"}:
@@ -132,7 +136,7 @@ def _selection(config, spec, report, rows):
         _issue(report, "design_sources.group", "Select one exact group supported by the documents")
         return {}, []
     scoped_docs = {source.entry["id"] for source, row in rows if row.group and _field(row)}
-    array_fields = _TOPOLOGY | {"string_connection", "target_dc_kw", "dc_wire_length_m", "dc_wiring_equivalent_mohm", "losses.dc_wiring_loss_pct"}
+    array_fields = _TOPOLOGY | _LINK_FIELDS | {"target_dc_kw", "dc_wire_length_m", "dc_wiring_equivalent_mohm", "losses.dc_wiring_loss_pct"}
     rows = [(source, row) for source, row in rows if (row.group is not None and _key(row.group) == group)
             or (row.group is None and not (source.entry["id"] in scoped_docs and _field(row) in array_fields))]
     selection = {"group": groups.get(group)}
@@ -231,11 +235,11 @@ def _resolve_facts(report, facts, config):
         if choices.setdefault('inverter.nominal_ac_kw', config['inverter_rating_source']) != config['inverter_rating_source']:
             _issue(report, 'design_sources', 'Conflicting inverter rating selectors')
     for field, choice in choices.items():
-        if field == 'string_connection' or not any(f['source']['source_id'] == choice and f['source']['kind'] != 'assumption'
+        if field in _LINK_FIELDS or not any(f['source']['source_id'] == choice and f['source']['kind'] != 'assumption'
                 and f['status'] not in {'invalid','unknown'} for f in facts.get(field, ())):
             _issue(report, 'design_sources.select_sources', f'No eligible source {choice} for {field}')
     for field, candidates in facts.items():
-        if not candidates or field == "string_connection" or any(fact["status"] == "invalid" for fact in candidates):
+        if not candidates or field in _LINK_FIELDS or any(fact["status"] == "invalid" for fact in candidates):
             continue
         candidates = [fact for fact in candidates if fact["status"] != "unknown"]
         if not candidates:
@@ -273,10 +277,24 @@ def _topology(report, values, facts):
             _conflict(report, "string_connection", [links[_key(string)][1], fact], f"String {string} is connected to more than one input.")
             return
         links[_key(string)] = ((_key(inverter), _key(mppt)), fact)
-    if links:
-        ports = Counter(port for port, _ in links.values())
-        dependencies = [fact for _, fact in links.values()]
-        _derive(report, values, facts, "string_count", len(links), dependencies)
+    ports = Counter(port for port, _ in links.values())
+    evidence = defaultdict(list)
+    for port, fact in links.values():
+        evidence[port].append(fact)
+    for fact in facts.get("feeder_summary", []):
+        if fact["status"] in ("unknown", "invalid"):
+            continue
+        inverter, mppt, count = _FEEDER.fullmatch(fact["value"]).groups()
+        port = (_key(inverter), _key(mppt))
+        if port in ports and ports[port] != int(count):
+            _conflict(report, "feeder_summary", [*evidence[port], fact],
+                      f"{inverter}/MPPT {mppt} has conflicting string counts: {ports[port]} and {count}.")
+            return
+        ports[port] = int(count)
+        evidence[port].append(fact)
+    if ports:
+        dependencies = [fact for records in evidence.values() for fact in records]
+        _derive(report, values, facts, "string_count", sum(ports.values()), dependencies)
         _derive(report, values, facts, "inverter_count", len({port[0] for port in ports}), dependencies)
         _derive(report, values, facts, "used_mppt_count", len(ports), dependencies)
         if len(set(ports.values())) == 1:

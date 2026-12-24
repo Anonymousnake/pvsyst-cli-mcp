@@ -40,6 +40,17 @@ class MeterScope(BaseModel):
     id: Annotated[StrictStr, Field(min_length=1, max_length=120)]
 
 
+class MeterFieldEvidence(BaseModel):
+    """Declared meter boundary, weather used in the run and treatment of event periods."""
+
+    model_config = ConfigDict(extra="forbid")
+    meter_boundary: Literal["grid_ac", "inverter_ac", "array_dc", "building", "mixed", "unknown"] = "unknown"
+    weather_year: Annotated[StrictInt, Field(ge=1900, le=2200)] | None = None
+    weather_source: Literal["measured", "reanalysis", "typical", "unknown"] = "unknown"
+    outages: Literal["none", "excluded", "included", "unknown"] = "unknown"
+    curtailment: Literal["none", "excluded", "included", "unknown"] = "unknown"
+
+
 class MeterComparisonRequest(BaseModel):
     """An interval meter CSV and the time basis of both sources."""
 
@@ -52,6 +63,7 @@ class MeterComparisonRequest(BaseModel):
     scope_manifest: StrictStr | None = None
     simulation_scope: MeterScope | None = None
     meter_scope: MeterScope | None = None
+    field_evidence: MeterFieldEvidence | None = None
     timestamp_column: StrictStr
     value_column: StrictStr
     unit: Literal["W", "kW", "Wh", "kWh", "MWh", "GWh"] = Field(
@@ -163,7 +175,7 @@ def pvsyst_read_results(
         if checked:
             comparison['physical_coverage'] = checked
         meter_metadata = meter_comparison.model_dump(
-            exclude={"boundary", "meter_scope", "simulation_scope", "simulation_timezone", "simulation_step_minutes", "interval_minutes"}
+            exclude={"boundary", "meter_scope", "simulation_scope", "simulation_timezone", "simulation_step_minutes", "interval_minutes", "field_evidence"}
         )
         comparison["meter"] = {**meter_metadata, **comparison["meter"]}
         return {"meter_comparison": comparison}
