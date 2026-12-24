@@ -3,6 +3,7 @@ from pathlib import Path
 from typing import Any
 from pydantic import ValidationError
 from pvsyst_auto.contracts.weather import MonthlyGhiTarget
+from pvsyst_auto.weather._station_request import station_format
 from pvsyst_auto.weather.acquisition import download_weather
 from pvsyst_auto.weather.preparation import prepare_weather
 
@@ -31,7 +32,10 @@ def prepare_shared_weather(
     cli, *, acquire=download_weather, prepare=prepare_weather, project_prefix: str, year: int, weather: dict[str, Any], allow_window_creation: bool | None = None
 ) -> tuple[dict[str, Any], list[str], dict[str, Any]]:
     """Prepare weather once for all surviving candidates and return existing weather reference."""
-    target_kwargs = monthly_target_kwargs(weather)
+    prepare_options = monthly_target_kwargs(weather)
+    mapping = station_format(weather)
+    if mapping is not None:
+        prepare_options.update(source_format=mapping, step_minutes=60)
     mode = weather["mode"]
     if mode in ("existing", "synthetic_from_site"):
         return dict(weather), [], {"mode": mode, "reused": True}
@@ -68,7 +72,7 @@ def prepare_shared_weather(
         cli, csv_name=csv_name, year=year, sit_name=sit_name, met_name=met_name,
         country_code=country_code,
         time_basis=weather.get("time_basis") or "local_standard_interval_start",
-        dry_run=False, allow_window_creation=allow_window_creation, **target_kwargs,
+        dry_run=False, allow_window_creation=allow_window_creation, **prepare_options,
     )
     if prep.get("status") not in ("prepared", "created", "ready", "needs_review"):
         raise ValueError("Shared weather preparation failed: " + str(prep.get("issues")))

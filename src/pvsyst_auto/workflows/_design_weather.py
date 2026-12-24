@@ -4,14 +4,14 @@ import re
 from pvsyst_auto.validation import (is_finite_number as _is_number,
     is_printable_text as _is_text, is_strict_int as _is_int)
 from pvsyst_auto.weather.shared import REMOTE_WEATHER_MODES, monthly_target_kwargs
+from pvsyst_auto.weather._station_request import TIME_BASIS, station_format
 
-TIME_BASIS = "local_standard_interval_start"
 TEMPERATURE_METHOD = "endpoint_mean"   # the only method verified inside pvsyst_weather_acquisition
 LOCATION_FIELDS = ("latitude", "longitude", "site_label", "altitude", "timezone_name")
 ISO_COUNTRY = re.compile(r"[A-Z]{2}")
 WEATHER_KEYS = frozenset(("mode", "sit_name", "met_name", "csv_name", "country_code", "time_basis", "location_id",
     "latitude", "longitude", "site_label", "altitude", "timezone_name", "temperature_method", "weather_manifest_name",
-    "strict_dhi", "fetch_horizon", "monthly_ghi_target"))
+    "strict_dhi", "fetch_horizon", "monthly_ghi_target", "source_format"))
 WEATHER_MODES = ("existing", "synthetic_from_site", "csv", *REMOTE_WEATHER_MODES)
 _PROVIDER_FOR_MODE = {"open_meteo": "open_meteo_era5", "pvgis_tmy": "pvgis_tmy", "nasa_power": "nasa_power"}
 
@@ -28,6 +28,10 @@ def _check_weather(weather, spec_issues):
     if mode not in WEATHER_MODES:
         _bad("weather.mode", "Choose existing, synthetic_from_site, csv, open_meteo, pvgis_tmy or nasa_power")
         return
+    try:
+        station_format(weather)
+    except ValueError as exc:
+        _bad("weather.source_format", exc)
     try:
         monthly_target_kwargs(weather)
     except ValueError as exc:
@@ -101,6 +105,9 @@ def request_weather(download, workspace, weather, *, csv_name, year, country_cod
 
 
 def prepare_design_weather(prepare, cli, weather, **kwargs):
+    mapping = station_format(weather)
+    if mapping is not None:
+        kwargs.update(source_format=mapping, step_minutes=60)
     if weather.get("monthly_ghi_target") is not None:
         kwargs["monthly_ghi_target"] = weather["monthly_ghi_target"]  # normalized before dispatch
     return prepare(cli, time_basis=TIME_BASIS, **kwargs)

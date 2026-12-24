@@ -34,6 +34,23 @@
 
 ## 站方气象 CSV
 
+在默认工具 `pvsyst_simulate_design` 中，可将下例作为 `spec.weather`，并在 `spec.year` 指定数据年份。仅适用于逐小时、当地标准时间、区间起点标记的完整年份。示例中 `Time` 为 `2025-01-01 00:00` 这样的时间，逗号分隔各列。必须根据站方说明填写时区、单位和时间口径，不能仅凭表头推定。若另填经纬度或海拔，须与站点信息一致。
+
+```json
+{
+  "mode":"csv", "csv_name":"station.csv", "country_code":"US",
+  "time_basis":"local_standard_interval_start",
+  "source_format":{
+    "site":{"name":"Station","country":"United States","data_source":"Station log","latitude":35.05,"longitude":-106.54,"altitude_m":1600,"utc_offset_minutes":-420},
+    "source_utc_offset_minutes":-420, "interval_label":"start", "delimiter":",",
+    "timestamp_column":"Time", "timestamp_format":"%Y-%m-%d %H:%M",
+    "columns":{"ghi":{"column":"Horizontal","unit":"W/m2"},"dhi":{"column":"Diffuse","unit":"W/m2"},"temperature":{"column":"AirTemp","unit":"degC"}}
+  }
+}
+```
+
+先用 `dry_run=true` 核查列映射。每行列数必须与表头一致，已映射的观测值必须是有效数字。未映射的列和仅留作来源记录的观测量会显示在警告中。若站方使用区间结束时刻、不同的固定时区或更短步长，请先用专家工具制备，再引用生成的清单，不要把结束时刻改称起点。
+
 在专家工具组使用 `pvsyst_prepare_weather`。标准 CSV 的旧请求仍然有效。以下请求假设 `Meteo/station.csv` 有齐全的固定时区整年数据。站点采用当地标准时间，右端分列标签可用 1 至 24 时。也可用 `timestamp_column` 代替 `calendar`，并指定 `timestamp_format`。
 
 ```json

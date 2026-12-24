@@ -358,6 +358,8 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
         raw_edit = spec.get("edit") if "edit" in spec else None
         raw_weather = spec.get("weather")
         spec = _prune_empty(spec)
+        if isinstance(raw_weather, dict) and raw_weather.get("source_format") is not None:
+            spec["weather"]["source_format"] = raw_weather["source_format"]
         if isinstance(raw_weather, dict) and raw_weather.get("monthly_ghi_target") is not None:
             # Don't prune invalid nested fields or blank values before contract validation.
             try:

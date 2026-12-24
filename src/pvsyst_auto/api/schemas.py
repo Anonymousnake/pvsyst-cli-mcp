@@ -5,7 +5,7 @@ from typing import Annotated, Any, Literal
 from pydantic import Field, StrictBool, StrictFloat, StrictInt, StrictStr, model_validator
 
 from pvsyst_auto.api.schemas_facts import DesignSources
-from pvsyst_auto.contracts.weather import MonthlyGhiTarget
+from pvsyst_auto.contracts.weather import MonthlyGhiTarget, WeatherSourceFormat
 from pvsyst_auto.api.schemas_devices import DeviceCheck
 from pvsyst_auto.api.schemas_iteration import IterationRequest
 from pvsyst_auto.contracts.routing import RoutedNetwork
@@ -188,6 +188,14 @@ class WeatherRequest(_StrictModel):
     strict_dhi: StrictBool = False
     fetch_horizon: StrictBool = False
     monthly_ghi_target: MonthlyGhiTarget | None = None
+    source_format: WeatherSourceFormat | None = None
+
+    @model_validator(mode="after")
+    def _validate_station(self):
+        if self.source_format is not None:
+            from pvsyst_auto.weather._station_request import station_format
+            station_format(dict(self))
+        return self
 class HorizonRequest(_StrictModel):
     """Opt-in far-horizon specification (explicit points, PVGIS v5.3 fetch, offline DEM ray-marching, auto, or none)."""
     mode: Literal["none", "points", "pvgis", "dem_local", "auto"] = "points"

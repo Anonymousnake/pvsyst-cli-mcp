@@ -8,8 +8,8 @@ from typing import Any
 
 from pvsyst_auto.components._pdf_table import _extract_page_text
 from pvsyst_auto.project.paths import safe_filename
-from pvsyst_auto.scene.dxf_import import parse_ascii_dxf
-from pvsyst_auto.scene.exclusions import polygon_area
+from pvsyst_auto.scene.dxf_import import normalize_dxf_layers, parse_ascii_dxf
+from pvsyst_auto.scene.roof_geometry import net_polygon_area_2d, signed_area_2d
 from pvsyst_auto.workflows.attachments import SourceBlock as _Block
 
 _DASHES = str.maketrans("−–—\u3000", "--- ")
@@ -59,6 +59,30 @@ def _fmt_num(value: float, places: int = 2) -> str:
     return "0" if text in ("", "-0") else text
 
 
+def _dxf_areas(parsed: dict, layers: dict | None) -> tuple[float, float, float]:
+    """Return gross, excluded and available areas only for a verified boundary selection."""
+    coverage = parsed["cad_coverage"]
+    if "unselected_boundary" in coverage["reduction_reasons"]:
+        raise ValueError(
+            "Incomplete DXF boundary coverage: only the largest of multiple non-nested polygons was imported. "
+            "Separate the boundaries into individual drawings or select a single-boundary layer via dxf_layers.boundary."
+        )
+    if "invalid_boundary_polygon" in coverage["reduction_reasons"]:
+        raise ValueError("Incomplete DXF boundary coverage: repair invalid boundary polygons before extracting area")
+    requested = normalize_dxf_layers(layers).get("boundary")
+    if requested:
+        covered = {layer.casefold() for layer in coverage["boundary_layers"]}
+        if coverage["boundary_selection_basis"] != "explicit_layer" or not requested.issubset(covered):
+            raise ValueError(
+                "Incomplete DXF boundary coverage: every layer in dxf_layers.boundary must contain a closed boundary"
+            )
+
+    boundary = parsed["site_polygon"]
+    gross = abs(signed_area_2d(boundary))
+    available = net_polygon_area_2d(boundary, parsed["exclusion_zones"])
+    return round(gross, 2), round(gross - available, 2), round(available, 2)
+
+
 def dxf_source_blocks(workspace: Path, path: Path, raw: bytes, entry: dict, summary: dict) -> list[_Block]:
     """Parse already-read workspace DXF bytes and emit verifiable geometric facts."""
     del workspace  # Parse strictly from already-validated/hashed bytes without re-reading workspace.
@@ -81,18 +105,12 @@ def dxf_source_blocks(workspace: Path, path: Path, raw: bytes, entry: dict, summ
                 tmp_root, dxf_name,
                 dxf_layers=entry.get("dxf_layers"), unit_scale=entry.get("dxf_unit_scale"),
             )
+        gross_m2, excl_m2, net_m2 = _dxf_areas(parsed, entry.get("dxf_layers"))
     except ValueError:
         raise
     except (RuntimeError, TypeError, KeyError, IndexError, OverflowError, ZeroDivisionError) as exc:
         raise ValueError(f"Malformed DXF ({path.name}): {exc}") from exc
 
-    gross_m2 = round(float(parsed["site_area_m2"]), 2)
-    raw_excl = sum(
-        polygon_area([(float(pt[0]), float(pt[1])) for pt in zone])
-        for zone in (parsed.get("exclusion_zones") or ()) if len(zone) >= 3
-    )
-    excl_m2 = round(min(gross_m2, max(0.0, raw_excl)), 2)
-    net_m2 = round(max(0.0, gross_m2 - excl_m2), 2)
     obstacle_count = len(parsed.get("obstacles") or ())
     bounds = parsed["bounds_m"]
     span_x = round(float(bounds["max_x"]) - float(bounds["min_x"]), 3)

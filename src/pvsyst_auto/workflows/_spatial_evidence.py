@@ -6,6 +6,7 @@ import math
 
 from pvsyst_auto.pvobject import objects, replace_value
 from pvsyst_auto.project.bifacial import bifacial_state
+from pvsyst_auto.workflows._installed_scene import fixed_scene_inventory, scene_limitation
 
 
 def _project_albedo(text):
@@ -44,12 +45,19 @@ def spatial_coverage(summary, plan, scope):
         omissions.append('No finite row ends, inter-zone geometry or local 3D obstacles')
     elif not summary.get('obstacle_count'):
         omissions.append('No separately declared obstacle inventory. Site obstructions remain unverified')
+    if scope == 'ground_sheds' and finite:
+        omissions.append(scene_limitation(summary))
     electrical = (summary.get('electrical_shading') or {}).get('mode')
     if not electrical:
         electrical = 'none' if fixed else 'orientation_settings'
     available = plan.get('reconciled_available_slots')
     installed = plan.get('module_count')
+    inventory = summary.get('scene_inventory')
+    cad = summary.get('cad_import') or {}
+    if inventory and cad.get('format') == 'pvc_1.4.1':
+        available = cad.get('available_slots') if cad.get('slot_basis') == 'table_grid_counts' else None
     return {'representation': mode, 'electrical_shading': electrical, 'native_module_layout': False,
+            **({'table_count': inventory['table_count'], 'scene_module_slots': inventory['module_slots']} if inventory else {}),
             'declared_obstacles': summary.get('obstacle_count'), 'unmodeled': omissions,
             'installed_modules': installed, 'available_slots': available,
             'unused_slots': available - installed if available is not None and installed is not None else None,
@@ -72,6 +80,13 @@ def ground_readback(store, project, variant, spec, plan, summary, pan, ond):
     subs = [b for b in blocks if b.object_type == 'pvSubArray']
     if not orient or not subs:
         raise ValueError('Missing native orientation or subarray in saved ground design')
+    scene_matches = None
+    if spec['scope'] == 'ground_sheds' and summary.get('include_3d_scene'):
+        saved_scene = fixed_scene_inventory(text, blocks, summary, spec, plan)
+        if summary.get('scene_inventory') is not None:
+            if saved_scene != summary['scene_inventory']:
+                raise ValueError('Saved fixed-tilt scene or orientation differs from preflight')
+            scene_matches = True
     layout = spec.get('ground_layout') or {}
     expected = summary.get('sub_orientations') or []
     if expected and len(expected) != len(orient):
@@ -136,7 +151,8 @@ def ground_readback(store, project, variant, spec, plan, summary, pan, ond):
             for k in ('ground_albedo', 'height_above_ground_m', 'bifaciality_factor', 'rear_shading_factor', 'mismatch_loss_factor'):
                 if k in (spec.get('bifacial') or {}):
                     _check('bifacial.' + k, saved.get(k), spec['bifacial'][k])
-    return {'verified': True, 'effect_verified': False,
+    return {'verified': True, 'effect_verified': False, 'site_geometry_verified': False,
+            'scene_matches_preflight': scene_matches,
             'fields': {'monthly_albedo': read_project_albedo(store, project, spec.get('monthly_albedo')),
                        'orientations': axes, 'bifacial': bifi, 'subarrays': wiring, 'physical_inverters': sum(groups.values()),
                        'modules': modules, 'shading_objects': dict(Counter(b.object_type for b in blocks if b.object_type.startswith('pvShd')))}}

@@ -5,7 +5,7 @@ hot-temperature Vmp window, bifacial-adjusted MPPT operating/short-circuit
 current limits, DC/AC ratio, AC grid voltage/phases, multi-orientation MPPT
 fit), scenario-aware multi-dimensional Top-K ranking, structured gap
 specifications when no catalog inverter qualifies, and explicit opt-in-only
-workspace Generic fallback with prominent red warnings.
+workspace or builtin Generic fallback with prominent red warnings.
 """
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import math
 from pathlib import Path
 from typing import Any
 
+from pvsyst_auto.engineering._catalog_origin import matches_ond_origin, workspace_ond_names
 from pvsyst_auto.engineering._workspace_catalog import (
     list_ond_candidates,
     load_workspace_pan_record,
@@ -729,6 +730,13 @@ def select_pv_inverter_from_catalog(
     rejected: list[dict[str, Any]] = []
 
     for ond_item, ond_norm in ond_entries:
+        if not matches_ond_origin(ond_item, "workspace"):
+            rejected.append({
+                "component_id": "", "manufacturer": "", "model": "", "trust_tier": "",
+                "rejected_reasons": [{"code": "INVALID_OND_IDENTITY", "message": "Missing or conflicting workspace OND identity",
+                                      "observed": None, "limit": None}],
+            })
+            continue
         ond_id = ond_item["component_id"]
         cand, reasons = _evaluate_ond_candidate(
             pan_specs=pan_specs, pan_temps=(b_voc, b_vmp, a_isc), ond_id=ond_id, ond_entry=ond_item,
@@ -779,16 +787,30 @@ def select_pv_inverter_from_catalog(
     if fallback_to_workspace_generic:
         fb_store = resolve_comp_store(workspace_store) if workspace_store is not None else comp_store
         generic_cands: list[dict[str, Any]] = []
-        for fb_pool in (
-            list_ond_candidates(fb_store, library="workspace", unverified_only=True, include_generic=True),
-            list_ond_candidates(fb_store, library="builtin", include_generic=True),
-        ):
+        workspace_names: set[str] = set()
+        for library in ("workspace", "builtin"):
+            fb_pool = list_ond_candidates(
+                fb_store, library=library, unverified_only=library == "workspace", include_generic=True,
+            )
+            if library == "builtin" and fb_pool:
+                try:
+                    workspace_names = workspace_ond_names(fb_store)
+                except (OSError, ValueError):
+                    gap_spec["fallback_identity_error"] = "Could not establish workspace OND filename precedence"
+                    break
             for ond_item, ond_norm in fb_pool:
-                ond_item["trust_tier"] = "unverified_workspace_fallback"
-                ond_item["assumption_fields"] = ["workspace_generic_fallback"]
+                if not matches_ond_origin(ond_item, library):
+                    continue
+                if library == "builtin" and ond_item["native_filename"].casefold() in workspace_names:
+                    gap_spec.setdefault("shadowed_builtin_ids", []).append(ond_item["component_id"])
+                    continue
+                fallback_entry = {
+                    **ond_item, "trust_tier": "unverified_workspace_fallback", "native_verified": False,
+                    "assumption_fields": [*(ond_item.get("assumption_fields") or ()), f"{library}_generic_fallback"],
+                }
                 cand, _rej = _evaluate_ond_candidate(
-                    pan_specs=pan_specs, pan_temps=(b_voc, b_vmp, a_isc), ond_id=f"workspace:{ond_item['native_filename']}",
-                    ond_entry=ond_item, ond_norm=ond_norm, temp_plan=temp_plan, bifacial_info=bi_info,
+                    pan_specs=pan_specs, pan_temps=(b_voc, b_vmp, a_isc), ond_id=f"{library}:{ond_item['native_filename']}",
+                    ond_entry=fallback_entry, ond_norm=ond_norm, temp_plan=temp_plan, bifacial_info=bi_info,
                     target_dc_kw=target_kw, voltage_standard=voltage_standard, min_dc_ac_ratio=min_ratio,
                     max_dc_ac_ratio=max_ratio, capacity_tolerance_pct=tol_pct, ac_voltage_v=ac_voltage_v,
                     phases=phases, orientation_count=orientation_count, scenario=scenario,
@@ -803,14 +825,19 @@ def select_pv_inverter_from_catalog(
         if generic_cands:
             for rank, cand in enumerate(generic_cands, start=1):
                 cand["rank"] = rank
+            red_warnings = [
+                "RED WARNING: Zero verified workspace inverters met hard electrical gates; fell back to unverified "
+                "Generic inverter per explicit fallback_to_workspace_generic=True. "
+                "Final investment conclusion MUST be blocked until verified datasheet equipment is built."
+            ]
+            if library == "builtin":
+                red_warnings.append(
+                    "Builtin OND candidates refer to installed files. Native filename lookup gives precedence "
+                    "to same-named workspace files, which are not verified substitutes."
+                )
             return {
                 "status": "fallback_generic_warning", **base_meta, "recommended": generic_cands[0],
                 "top_candidates": generic_cands, "rejected_candidates": rejected, "gap_specification": gap_spec,
-                "used_generic_fallback": True,
-                "red_warnings": [
-                    "RED WARNING: Zero verified workspace inverters met hard electrical gates; fell back to unverified "
-                    "Generic inverter per explicit fallback_to_workspace_generic=True. "
-                    "Final investment conclusion MUST be blocked until verified datasheet equipment is built."
-                ],
+                "used_generic_fallback": True, "red_warnings": red_warnings,
             }
     return {"status": "blocked_no_match", **base_meta, "recommended": None, "top_candidates": [], "rejected_candidates": rejected, "gap_specification": gap_spec, "used_generic_fallback": False}

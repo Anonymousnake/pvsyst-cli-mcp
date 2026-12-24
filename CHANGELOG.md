@@ -2,6 +2,13 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.97.0 — Station data, drawing coverage and installed equipment
+
+- **Weather:** Map hourly station CSVs directly in design requests. Check fixed local interval starts, site coordinates, row widths and mapped observations. Disclose unused columns and measurements that PVsyst does not import.
+- **Drawing evidence:** Compute available area from the selected boundary and the union of exclusions inside it. Withhold area facts when boundary coverage is incomplete.
+- **Installed arrays:** Check finite fixed-tilt ground scenes against as-built wiring by orientation and compare saved scene geometry with the planned variant. Matching counts do not prove surveyed positions or shading accuracy.
+- **Inverter selection:** Preserve workspace and built-in OND identities. Exclude built-in fallbacks shadowed by same-named workspace files. Generic fallback still requires explicit consent and remains unverified.
+
 ## v0.96.0 — Wiring evidence, grid injection limits and native handover
 
 - **Project documents:** Reconcile labelled feeder and terminal records against complete string counts. Flag ambiguous equipment tables, conflicting revisions and repeated values. Recognize weather CSV preambles and distinguish source paths from meter filenames.

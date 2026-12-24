@@ -5,7 +5,10 @@ import csv
 from datetime import datetime, timedelta
 import hashlib
 import io
-from pvsyst_auto.contracts.weather import QUALITY_LEDGER_COLUMNS, WeatherSourceFormat
+from pvsyst_auto.contracts.weather import QUALITY_LEDGER_COLUMNS
+from ._station_validation import station_records
+
+_NATIVE_ROLES = ("GHI", "DHI", "Tamb")
 
 
 def _encode(rows, delimiter):
@@ -36,31 +39,19 @@ def _label(row, spec, year):
     return stamp.replace(tzinfo=None), raw_label
 
 
-def _station_rows(data, spec, year, step, filename, *, supplement=False):
+def _station_rows(records, spec, year, step, filename, *, supplement=False):
     from .preparation import MAX_ROWS, number
 
-    reader = csv.DictReader(io.StringIO(data.decode("utf-8-sig")), delimiter=spec.delimiter, strict=True)
-    headers = reader.fieldnames or []
-    if not headers or len(headers) > 256 or len(headers) != len(set(headers)) or "" in headers:
-        raise ValueError(f"{filename}: expected at most 256 distinct nonempty headers")
-    keys = [field.column for field in spec.measures.values()]
-    keys.extend((spec.timestamp_column,) if spec.calendar is None else spec.calendar.model_dump(exclude_none=True).values())
     quality = spec.quality
-    if quality:
-        keys.extend(name for name in (quality.column, quality.reason_column) if name is not None)
-    if missing := set(keys) - set(headers):
-        raise ValueError(f"{filename}: missing mapped columns: {', '.join(sorted(missing))}")
+    measures = spec.measures
     label_shift = spec.site.utc_offset_minutes - spec.source_utc_offset_minutes
     if spec.interval_label == "end":
         label_shift -= step
     previous = None
-    for index, values in enumerate(reader, 1):
+    for index, (line_number, row) in enumerate(records, 1):
         if index > MAX_ROWS:
             raise ValueError(f"{filename}: too many weather rows")
         try:
-            if None in values or any(values[key] is None for key in keys):
-                raise ValueError("CSV row length differs from the header")
-            row = {key: values[key].strip() for key in keys}
             label, raw = _label(row, spec, year)
             stamp = label + timedelta(minutes=label_shift)
             if previous is not None and stamp <= previous:
@@ -76,36 +67,38 @@ def _station_rows(data, spec, year, step, filename, *, supplement=False):
             if supplement:
                 state = "supplement_" + state
             weather = []
-            for role, field in spec.measures.items():
+            for role, field in measures.items():
                 cell = row[field.column]
-                if role in ("GHI", "DHI", "Tamb"):
-                    try:
-                        number(cell)
-                    except ValueError:
-                        raise ValueError(f"{role} is missing or nonnumeric at {stamp.isoformat(timespec='minutes')}") from None
+                try:
+                    number(cell)
+                except ValueError:
+                    raise ValueError(f"{role} is missing or nonnumeric at {stamp.isoformat(timespec='minutes')}") from None
+                if role in _NATIVE_ROLES:
                     weather.append(cell)
             if len(raw) > 200 or len(flag) > 200 or len(reason) > 200 or any(not c.isprintable() for c in raw + flag + reason):
                 raise ValueError("timestamp and quality values must be printable and at most 200 characters each")
-            yield stamp, weather, (filename, reader.line_num, raw, state, flag, reason)
+            yield stamp, weather, (filename, line_number, raw, state, flag, reason)
         except (ValueError, OverflowError) as exc:
-            raise ValueError(f"{filename} line {reader.line_num}: {exc}") from None
+            raise ValueError(f"{filename} line {line_number}: {exc}") from None
 
 
 def translate_source(source, supplement, spec, year, step):
     """Return canonical CSV and the aligned quality ledger without writing anything."""
     from .preparation import MAX_BYTES, read_bytes
 
+    site = spec.site
+    if site.utc_offset_minutes % 6:
+        raise ValueError("Site UTC offset cannot be represented exactly by SIT TimeZone (one decimal hour, 6 minutes)")
     data = read_bytes(source)
-    if b"\x00" in data:
-        raise ValueError(f"{source.name}: weather CSV must not contain NUL bytes")
+    records, unmapped = station_records(data, spec, source.name)
     original = {"name": source.name, "sha256": hashlib.sha256(data).hexdigest()}
-    ordered = {stamp: (weather, quality) for stamp, weather, quality in _station_rows(data, spec, year, step, source.name)}
+    ordered = {stamp: (weather, quality) for stamp, weather, quality in _station_rows(records, spec, year, step, source.name)}
     if supplement is not None:
         data = read_bytes(supplement)
-        if b"\x00" in data:
-            raise ValueError(f"{supplement.name}: weather CSV must not contain NUL bytes")
+        records, additional = station_records(data, spec, supplement.name)
+        unmapped.extend(name for name in additional if name not in unmapped)
         supplied = 0
-        for stamp, weather, quality in _station_rows(data, spec, year, step, supplement.name, supplement=True):
+        for stamp, weather, quality in _station_rows(records, spec, year, step, supplement.name, supplement=True):
             if stamp in ordered:
                 raise ValueError("February 29 supplement would overwrite an existing source interval")
             ordered[stamp] = weather, quality
@@ -120,13 +113,12 @@ def translate_source(source, supplement, spec, year, step):
         feb29 = sum((stamp.month, stamp.day) == (2, 29) for stamp in missing)
         first = ", ".join(stamp.isoformat(timespec="minutes") for stamp in missing[:3])
         raise ValueError(f"Incomplete fixed local year: missing={len(missing)}, February 29 missing={feb29}; first: {first}")
-    site = spec.site
     headers = [
         ["#Weather data hourly data" if step == 60 else "#Weather data sub-hourly data"],
         ["#Site", site.name], ["#Country", site.country], ["#Data Source", site.data_source],
         ["#Time step", "Hour" if step == 60 else f"{step} min"], ["#Year", year], ["#Latitude", site.latitude],
         ["#Longitude", site.longitude], ["#Altitude", site.altitude_m], ["#Time Zone", site.utc_offset_minutes / 60],
-        ["Year", "Month", "Day", "Hour", "Minute", "GHI", "DHI", "Tamb"],
+        ["Year", "Month", "Day", "Hour", "Minute", *_NATIVE_ROLES],
         ["", "", "", "", "", spec.columns.ghi.unit, spec.columns.dhi.unit, spec.columns.temperature.unit],
     ]
     ledger = [QUALITY_LEDGER_COLUMNS]
@@ -136,8 +128,9 @@ def translate_source(source, supplement, spec, year, step):
         ledger.append([stamp.isoformat(timespec="minutes"), *quality])
         counts[quality[3]] = counts.get(quality[3], 0) + 1
     evidence = {"original": original, "format": spec.model_dump(mode="json", exclude_none=True),
-                "quality_counts": counts, "native_import_roles": ["GHI", "DHI", "Tamb"],
-                "not_imported_roles": [role for role in spec.measures if role in ("DNI", "POA")]}
+                "quality_counts": counts, "native_import_roles": list(_NATIVE_ROLES),
+                "unmapped_columns": unmapped,
+                "not_imported_roles": [role for role in spec.measures if role not in _NATIVE_ROLES]}
     canonical, quality = _encode(headers, ";"), _encode(ledger, ",")
     if max(len(canonical), len(quality)) > MAX_BYTES:
         raise ValueError("Station canonical CSV or quality ledger exceeds the 32 MiB reader limit")

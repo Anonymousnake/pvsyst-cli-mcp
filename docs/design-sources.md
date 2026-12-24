@@ -96,6 +96,14 @@ The same `wiring` object is available under `pvsyst_simulate_design.spec` for a 
 
 For `as_built` simulation, lock the installed PAN and OND and supply the installed wiring, not just a target capacity. A constrained search must preserve the actual string length, module or string count, inverter count and port loading. For rooftop synthesis supply explicit matching `subarrays` or use the existing project and variant. Do not substitute a new layout to make an infeasible installed design pass.
 
+## Drawing coverage and installed equipment
+
+For DXF area facts, select a closed boundary with `dxf_layers.boundary`. If the drawing contains several separate sites, split it or select a layer for just one site. The reported area applies only to that selection. Missing requested layers, invalid boundaries or an unresolved choice between sites block area extraction. Overlapping exclusion zones count once and only inside the boundary. Available plan area is not a module layout.
+
+For `ground_sheds` with a finite 3D scene, `scene_inventory` records the modeled tables, obstacles, module slots and a digest of the native orientation and shading records. In `as_built` mode each orientation must match its wired module count. Spare positions cannot be modeled as installed modules. The saved variant is checked against the planned scene; this does not establish surveyed positions or validate actual shading losses.
+
+When explicitly allowing Generic inverter fallback, check the returned library and component ID. A workspace OND takes precedence over a built-in file with the same name, even if the workspace file fails selection. Do not replace component files between selection and simulation. A Generic fallback is not a verified equipment recommendation.
+
 ## CIS modules and wiring loss
 
 An existing `mtCIS` PAN requires an explicit voltage, temperature and current envelope. For a fixed as-built system supply `capacity` alongside `subarrays`, the same explicit target in kWp, and `independent_mppt=false` for a single ordinary input if that is the declared circuit. Automatic silicon coefficients cannot be used for CIS. The sourced builder reports reference-point and low-light fit residuals when data allow. Creating a new CIS PAN remains blocked until its temperature model is supported. Legacy synthesis with no material statement keeps a provisional silicon default, marked `defaulted` and requiring review and acknowledgement before creation. Explicit unsupported material or conflicting citations block synthesis.

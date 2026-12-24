@@ -53,6 +53,8 @@ def weather_header(raw: bytes) -> tuple[int, str]:
         labels = {cell.strip().casefold() for cell in cells}
         if not 2 <= len(cells) <= 128 or "" in labels or len(labels) != len(cells):
             raise ValueError("Weather CSV needs 2–128 distinct nonblank headers")
+        if {"stamp_start", "ghi_wm2", "dhi_wm2", "tair_c", "wind_ms"} <= labels:
+            return number, text
         if not ({"month", "day", "hour"} <= labels or labels & {"timestamp", "date", "datetime", "time"}):
             raise ValueError("Weather CSV header needs Month, Day and Hour or a timestamp column")
         if not labels & {"ghi", "dhi", "dni", "gpi", "tamb", "globhor", "diffhor"}:

@@ -20,6 +20,7 @@ from ._met_calendar import MET_HEADER_LIMIT as MET_HEADER_LIMIT
 from ._met_calendar import declared_fields, parse_met_dates, read_object_prefix
 from ._monthly_bias import calibrated_rows, calibration, checked_calibration, site_report
 from ._native_validation import COUNTRY_LABELS, check_country_label, native_load_blockers
+from ._station_validation import station_import_warnings
 
 # --------------------------------------------------------------------- weather CSV inspection
 MAX_BYTES = 32 * 1024 * 1024
@@ -588,6 +589,7 @@ def prepare_weather(cli, *, csv_name="", year=None, sit_name="", met_name="", co
                 station_paths = {"station_canonical": source, "station_quality": workspace_file(
                     cli.workspace, "Meteo", stem + "_quality.csv", ".csv")}
                 result["station_source"] = station
+                result["warnings"].extend(station_import_warnings(station))
                 report = _inspect_weather(source, year, fingerprint_result=True, step_minutes=step_minutes, input_bytes=canonical)
             resolved_step, meta = report["step_minutes"], report["metadata"]
             result["inspection"] = report
@@ -638,8 +640,6 @@ def prepare_weather(cli, *, csv_name="", year=None, sit_name="", met_name="", co
                           mapping={"GHI": "GlobHor (W/m2)", "DHI": "DiffHor (W/m2)", "Tamb": "T_Amb (degC)"})
             result["warnings"].extend(report["warnings"])
             if source_format is not None:
-                if result["station_source"]["not_imported_roles"]:
-                    result["warnings"].append("DNI and POA are mapped in source provenance; the native import uses GHI, DHI and temperature")
                 if any("excluded" in state or state.startswith("supplement_") for state in station["quality_counts"]):
                     result["warnings"].append("Quality-marked or user-supplied leap-day intervals remain in simulation; see the quality ledger")
             if dry_run:
@@ -791,10 +791,14 @@ def load_weather_manifest(workspace, name, year, sit_name, met_name):
     report["native_import"] = assets["weather_normalized_csv"]
     report["met_file"] = {"sha256": assets["weather_met"]["sha256"], "declarations_valid": declarations["valid"],
                           "interval_payload_observed": False}
+    warnings = [*conversion["warnings"], *declarations["unchecked_checks"]]
     if "station_source" in data:
         report["station_source"] = {"quality_counts": station["quality_counts"], "format": station["format"],
                                     "quality_file": assets["weather_station_quality"]}
-    warnings = [*conversion["warnings"], *declarations["unchecked_checks"]]
+        warnings.extend(station_import_warnings(station))
+        for key in ("unmapped_columns", "not_imported_roles"):
+            if key in station:
+                report["station_source"][key] = station[key]
     if summary is not None:
         warnings.extend(summary["warnings"])
     if data["status"] == "needs_review":

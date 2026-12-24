@@ -22,6 +22,7 @@ from pvsyst_auto.validation import is_finite_number
 from pvsyst_auto.weather.preparation import inspect_met_calendar
 from pvsyst_auto.project.synthesize import rebind_synthetic_meteo
 from pvsyst_auto.workflows._design_evidence import bind_design_evidence
+from pvsyst_auto.workflows._installed_scene import check_scene_count, fixed_scene_inventory, scene_limitation
 from ._design_grid_limit import bound_limit, observe_limit, stage_limit, verify_saved_limit
 from pvsyst_auto.workflows._simulation_weather import collect_simulation_weather_assets, native_cli_weather_inputs
 from pvsyst_auto.workflows.simulation import (
@@ -89,14 +90,11 @@ def _build_utility_kwargs(spec: dict, *, pan_name: str, ond_name: str, site_name
         scene_modules = face_mult * shed_count * module_rows * module_columns
         electrical_modules = int(plan["module_count"])
         reconciled_slots = plan.get("reconciled_available_slots")
-        if scene_modules != electrical_modules and not (
-            isinstance(reconciled_slots, int) and reconciled_slots == scene_modules and scene_modules >= electrical_modules
-        ):
-            raise ValueError(
-                f"3D scene module count ({scene_modules} = {face_mult}x{shed_count}x{module_rows}x{module_columns}) "
-                f"disagrees with electrical module count ({electrical_modules}); "
-                "adjust ground_layout shed_count/module_rows/module_columns to match the electrical design"
-            )
+        as_built = spec.get("purpose") == "as_built"
+        spare_slots = (type(reconciled_slots) is int and reconciled_slots == scene_modules
+                       and scene_modules >= electrical_modules)
+        if as_built or not spare_slots:
+            check_scene_count("3D", scene_modules, electrical_modules, as_built=as_built)
     orient_str = "moLandscape" if layout.get("module_orientation") == "landscape" else "moPortrait"
     tracker = tracker_geometry(layout, spec.get("azimuth"))
 
@@ -336,22 +334,19 @@ def preflight_utility_synthesis(
             raise ValueError("A checked design temperature envelope is required to prepare a native project")
         else:
             warnings.append("Geometry preview only. No checked design temperatures were supplied.")
-        ground_3d = synth_preview["utility_summary"].get("ground_3d_layout")
+        summary = synth_preview["utility_summary"]
+        as_built = spec.get("purpose") == "as_built"
+        ground_3d = summary.get("ground_3d_layout")
         if isinstance(ground_3d, dict) and "total_modules" in ground_3d:
-            scene_modules = int(ground_3d["total_modules"])
-            electrical_modules = int(capacity_plan["module_count"])
-            if scene_modules != electrical_modules:
-                raise ValueError(
-                    f"3D site_polygon/dxf scene module count ({scene_modules}) "
-                    f"disagrees with electrical module count ({electrical_modules}); "
-                    "adjust site_polygon/dxf boundary, exclusion_zones, setback_m, pitch_m, module_rows, or target capacity to match the electrical design"
-                )
-        if (cad_meta := synth_preview["utility_summary"].get("cad_import")) is not None:
+            check_scene_count("3D site_polygon/dxf", ground_3d["total_modules"], capacity_plan["module_count"], as_built=as_built)
+        if (cad_meta := summary.get("cad_import")) is not None:
             for w in cad_meta.get("warnings") or ():
                 if w not in warnings:
                     warnings.append(w)
+            if as_built and cad_meta.get("format") == "pvc_1.4.1":
+                check_scene_count("Inferred .pvc", cad_meta["inferred_module_count"], capacity_plan["module_count"], as_built=True)
             from pvsyst_auto.scene.cad_import import check_pvc_electrical_area
-            check_pvc_electrical_area(cad_meta, synth_preview["utility_summary"], capacity_plan["module_count"], warnings)
+            check_pvc_electrical_area(cad_meta, summary, capacity_plan["module_count"], warnings)
         if synth_preview["utility_summary"]["bifacial_enabled"]:
             is_bifi_pan = _pan_is_bifacial(store, pan_info)
             if is_bifi_pan is False:
@@ -415,7 +410,13 @@ def preflight_utility_synthesis(
         if trf_spec:
             synth_preview["loss_baseline_disclosure"]["transformers"].update(source="explicit", requested=trf_spec)
         from pvsyst_auto.pvobject import objects as parse_objects
-        parse_objects(synth_preview["vc0_text"].lstrip("\ufeff"))
+        text = synth_preview["vc0_text"].lstrip("\ufeff")
+        blocks = parse_objects(text)
+        if spec.get("scope") == "ground_sheds":
+            if summary.get("include_3d_scene"):
+                summary["scene_inventory"] = fixed_scene_inventory(text, blocks, summary, spec, capacity_plan)
+            if as_built:
+                warnings.append(scene_limitation(summary))
         return synth_preview, issues, warnings
     except (ValueError, OSError, KeyError) as exc:
         issues.append({"field": "utility_synthesis", "message": str(exc)})
@@ -623,10 +624,13 @@ def run_utility_design(
             check_fixed_readback(store, new_project, variant, tilt=spec["tilt"], azimuth=spec["azimuth"],
                 pan=pan_name, ond=ond_name, rows=capacity_plan["subarray_allocations"], losses=spec.get("losses") or {},
                 evidence=design_evidence, albedo=spec.get("monthly_albedo"), planes=spec.get("fixed_planes"))
-        elif scope != "fixed_unshaded_grid" and design_evidence is not None:
+        elif scope != "fixed_unshaded_grid" and (design_evidence is not None or (
+                spec.get("purpose") == "as_built" and result["utility_summary"].get("scene_inventory"))):
             from pvsyst_auto.workflows._spatial_evidence import ground_readback
-            design_evidence["saved_readback"] = ground_readback(store, new_project, variant, spec, capacity_plan,
-                result["utility_summary"], pan_name, ond_name)
+            saved_readback = ground_readback(store, new_project, variant, spec, capacity_plan,
+                                             result["utility_summary"], pan_name, ond_name)
+            if design_evidence is not None:
+                design_evidence["saved_readback"] = saved_readback
         if 'loss_readback' in result['utility_summary']:
             from pvsyst_auto.workflows._loss_model import verify_loss_settings
             saved, _ = store._text(store._read(store._path(new_project,variant)))
