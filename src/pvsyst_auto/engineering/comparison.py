@@ -51,7 +51,7 @@ def roof_handoff_matches(store, record):
     return (isinstance(handoff, dict) and current["status"] != "blocked"
             and not (record.get("status") == "completed" and current["status"] == "needs_review")
             and all(handoff.get(key) == current[key]
-                    for key in ("declarations", "missing_items", "review_items", "status")))
+                    for key in ("project", "variant", "input_snapshot", "declarations", "missing_items", "review_items", "status")))
 
 
 def _root_values(block, names):

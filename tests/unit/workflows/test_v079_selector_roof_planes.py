@@ -134,6 +134,14 @@ class MultiPlaneSelectorTests(unittest.TestCase):
                                   if item["reason"] == "engineering_basis_not_supplied"}, missing)
                 if missing:
                     self.assertEqual((row["sim_status"], handoff["status"]), ("needs_review", "needs_review"))
+                if prefix == "Complete":
+                    wrong_project = deepcopy(record)
+                    wrong_project["input_handoff"]["project"] = "Other.PRJ"
+                    (self.ws / "Results" / name).write_text(json.dumps(wrong_project), encoding="utf-8")
+                    resumed = run_house_task(self.store, self.store.components, self.cli, request=record["request"],
+                                             dry_run=False, confirm=True, resume=True)
+                    self.assertEqual(resumed["status"], "blocked")
+                    self.assertFalse(resumed["native_consumption_verified"])
                 if prefix == "Absent":
                     record["runs"][-1]["native"]["csv"] = str(self.ws / "Results" / "other.csv")
                 elif prefix == "Partial":

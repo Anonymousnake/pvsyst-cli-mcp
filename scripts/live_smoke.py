@@ -229,8 +229,12 @@ def _valid_workbook(report, rows) -> bool:
                 return False
             sheet = book["Selector Evidence"]
             records = [(r[0], r[1], r[11]) for r in sheet.iter_rows(min_row=2, values_only=True) if r[1]]
-            linked = all((r["label"], r["architecture"], r["year1_energy_kwh"]) in records for r in rows)
-            return (len(records) == len(ROOF_ARCHITECTURES) and linked
+            scenarios = [(label, round(energy, 2)) for label, energy in book["Scenario_Compare"].iter_rows(
+                min_row=2, min_col=2, max_col=3, values_only=True) if label]
+            expected = {(row["label"], row["architecture"], row["year1_energy_kwh"]) for row in rows}
+            return (len(records) == len(scenarios) == len(expected) == len(ROOF_ARCHITECTURES)
+                    and set(records) == expected
+                    and set(scenarios) == {(label, energy) for label, _, energy in expected}
                     and any(cell.data_type == "f" for row in book["Cashflow"] for cell in row))
         finally:
             book.close()
@@ -464,6 +468,11 @@ def _case_result(name: str, res: dict, ws: Path, dry: bool) -> dict:
                           "variant", "year", "native_context", "hourly_rows", "result_files")))
             if res.get("warnings") != run.get("warnings"):
                 reasons.add("roof_warning_mismatch")
+            public_handoff = res.get("input_handoff") or {}
+            saved_handoff = run.get("input_handoff") or {}
+            handoff_fields = ("project", "variant", "input_snapshot", "status", "declarations", "missing_items", "review_items")
+            if any(key not in public_handoff or public_handoff[key] != saved_handoff.get(key) for key in handoff_fields):
+                reasons.add("roof_handoff_mismatch")
         ok = dry or (run.get("status") == status and all(
             (res.get("metrics") or {}).get(k) == (run.get("metrics") or {}).get(k)
             for k in ("grid_energy_kwh", "sha256", "complete_year")))
@@ -711,6 +720,7 @@ def run_smoke(*, cli_path: Path, dataro_path: Path, dry_run_only: bool = False) 
             },
             dry_run=dry_run_only,
             confirm=True,
+            verbose=True,
         )
         _record("run_house_task", house_res)
 
@@ -791,6 +801,7 @@ def run_smoke(*, cli_path: Path, dataro_path: Path, dry_run_only: bool = False) 
             },
             dry_run=dry_run_only,
             confirm=not dry_run_only,
+            verbose=True,
         )
         _record("run_house_task.auto_layout", auto_house_res)
 
