@@ -530,17 +530,20 @@ def run_batch_sweep(
                     "Decimal albedo values in (0, 1] were converted to [%] for PVsyst UserBatch CSV: "
                     + ", ".join(dict.fromkeys(albedo_notes))
                 )
-            will_surrogate = surrogate_top_k is not None and surrogate_top_k < len(expanded) and not export_hourly
+            # A single named hourly export also requires the original native batch.
+            hourly_names = [row["hourly_file"] for row in expanded if row["hourly_file"]]
+            will_surrogate = surrogate_top_k is not None and surrogate_top_k < len(expanded) and not hourly_names
             if will_surrogate and background is True:
                 raise ValueError("surrogate_top_k cannot be combined with background=True; set background=False or omit background")
             eff_background = False if (will_surrogate and background is None) else ((len(expanded) >= ASYNC_RECOMMENDED_THRESHOLD) if background is None else background)
+            scheduling_notice = []
             if dry_run and len(expanded) >= ASYNC_RECOMMENDED_THRESHOLD:
                 preflight_warnings.append(
                     f"Batch sweep has {len(expanded)} scenarios (>={ASYNC_RECOMMENDED_THRESHOLD}), which may exceed "
                     "synchronous MCP client timeouts; use background=True (or omit background in MCP for auto-async) and poll with job_id."
                 )
             elif not dry_run and background is None and eff_background:
-                preflight_warnings.append(
+                scheduling_notice.append(
                     f"Auto-enabled background=True for {len(expanded)} scenarios (>={ASYNC_RECOMMENDED_THRESHOLD}) to avoid synchronous MCP timeouts; poll completion with the returned job_id."
                 )
 
@@ -551,8 +554,6 @@ def run_batch_sweep(
             params_path = workspace_file(cli.workspace, "UserBatch", params_filename, ".csv")
             rvt_path = workspace_file(cli.workspace, "UserBatch", rvt_filename, ".rvt")
             summary_path = workspace_file(cli.workspace, "UserBatch", summary_filename, ".csv")
-
-            hourly_names = [row["hourly_file"] for row in expanded if row["hourly_file"]]
 
             def check_new_artifacts() -> None:
                 for path in (params_path, rvt_path, summary_path):
@@ -586,7 +587,7 @@ def run_batch_sweep(
                 scenario_count=len(expanded),
                 recommended_background=len(expanded) >= ASYNC_RECOMMENDED_THRESHOLD,
                 estimated_seconds=len(expanded) * 35,
-                warnings=preflight_warnings,
+                warnings=preflight_warnings + scheduling_notice,
                 planned_scenarios=[
                     {
                         "id": row["id"],
@@ -610,7 +611,7 @@ def run_batch_sweep(
 
             # Optional cross-run SHA-256 sweep cache lookup under PVSYST_STATE_DIR/sweep_cache
             cache_fps: list[str] = []
-            if use_cache and not export_hourly:
+            if use_cache and not hourly_names:
                 from pvsyst_auto.workflows._sweep_cache import try_serve_cached_sweep
                 cached_res, cache_fps = try_serve_cached_sweep(
                     cli, proj=proj, var=var, expanded=expanded, res_vars=res_vars,
@@ -659,8 +660,12 @@ def run_batch_sweep(
                     return
                 from pvsyst_auto.workflows._sweep_cache import persist_sweep_cache, sweep_fingerprints
                 if cache_fps == sweep_fingerprints(cli, proj, var, expanded, res_vars):
-                    response["cache_stored"] = persist_sweep_cache(Path(cli.workspace), fingerprints=cache_fps,
-                                                                   final_result=response, expanded=expanded)
+                    try:
+                        response["cache_stored"] = persist_sweep_cache(
+                            Path(cli.workspace), fingerprints=cache_fps, final_result=response, expanded=expanded,
+                        )
+                    except OSError as exc:
+                        response["warnings"].append(f"Could not save all sweep cache entries ({type(exc).__name__}).")
 
             def execute_batch(base_result: dict[str, Any]) -> dict[str, Any]:
                 # This is the worker's business lock, not the shared job registry lock.
@@ -686,7 +691,10 @@ def run_batch_sweep(
                         base_result, sim=sim, res_vars=res_vars, expanded=expanded,
                         sort_metric=sort_metric, sort_descending=sort_descending, extra_warnings=preflight_warnings,
                     )
+                    # Scheduling is informational. Keep all input, native and scenario
+                    # warnings in the cache eligibility check.
                     cache_completed(final_res)
+                    final_res["warnings"].extend(scheduling_notice)
                     return final_res
 
             if eff_background:

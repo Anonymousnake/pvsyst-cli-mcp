@@ -203,11 +203,8 @@ def _summary_bounds(first, last, step, declared):
     return int((last - first).total_seconds() / 60 / step) + 1
 
 
-def summarize_native_results(path, columns: tuple[str, ...]) -> dict:
-    """Summarize native values and integrate power and energy channels with known units."""
-    units = result_units(path)
-    period, declared = native_result_interval(path)
-    stats = {name: {"samples": 0, "sum": 0.0, "max": -math.inf} for name in columns}
+def _stream_summary(path, columns, stats):
+    """Project only requested cells when the file exceeds the columnar cache budget."""
     indices, first, previous, count = None, None, None, 0
     deltas: Counter = Counter()
     for headers, stamp, values in _iter_result_cells(path):
@@ -227,6 +224,39 @@ def summarize_native_results(path, columns: tuple[str, ...]) -> dict:
                 if not math.isfinite(state["sum"]):
                     raise ValueError(f"{name}: summary arithmetic exceeds finite numeric range")
                 state["max"] = max(state["max"], value)
+    return headers, first, previous, count, deltas
+
+
+def summarize_native_results(path, columns: tuple[str, ...]) -> dict:
+    """Summarize native values and integrate power and energy channels with known units."""
+    units = result_units(path)
+    period, declared = native_result_interval(path)
+    stats = {name: {"samples": 0, "sum": 0.0, "max": -math.inf} for name in columns}
+    table = get_cached_result_table(path, strict=False)
+    if table is None:
+        headers, first, previous, count, deltas = _stream_summary(path, columns, stats)
+    else:
+        headers = list(table.headers)
+        _validate_result_columns(headers, columns)
+        count = table.n_rows
+        first, previous = table.timestamp_at(0), table.timestamp_at(count - 1)
+        deltas = Counter()
+        if table.regular_step_sec is not None:
+            deltas[table.regular_step_sec / 60] = count - 1
+        elif count > 1:
+            stamps = table.timestamps_sec
+            deltas.update((b - a) / 60 for a, b in zip(stamps, stamps[1:]))
+        for name in stats:
+            samples, total, peak = 0, 0.0, -math.inf
+            for value in table.column(name):
+                if math.isfinite(value):
+                    samples += 1
+                    total += value
+                    if value > peak:
+                        peak = value
+            if not math.isfinite(total):
+                raise ValueError(f"{name}: summary arithmetic exceeds finite numeric range")
+            stats[name] = {"samples": samples, "sum": total, "max": peak}
     step = _summary_step(deltas, first, period, declared is not None)
     expected = _summary_bounds(first, previous, step, declared)
     file_complete = count == expected if expected is not None else None
@@ -449,6 +479,8 @@ def annual_summary(path, year, nominal_dc_power_kw):
             if len(set(headers)) != len(headers) or any(name not in headers for name in columns):
                 raise ValueError("Annual output requires unique E_Grid, EArray, IL_Pmax, GlobInc and PR columns")
             indices = {name: headers.index(name) for name in columns}
+            power_indices = [(name, indices[name]) for name in power_info]
+            grid, clip, glob, pr = (indices[name] for name in ("E_Grid", "IL_Pmax", "GlobInc", "PR"))
         if count == 0:
             if row[0] != first:
                 raise ValueError(f"Annual coverage mismatch at row 1: expected {first}, got {row[0]}")
@@ -465,21 +497,23 @@ def annual_summary(path, year, nominal_dc_power_kw):
         if count >= 1:
             if row[0] != expected or expected >= end:
                 raise ValueError(f"Annual coverage mismatch at row {count + 1}: expected {expected}, got {row[0]}")
-        values = {name: row[index] for name, index in indices.items()}
-        if any(not math.isfinite(values[name]) for name in (*power_info, "GlobInc")):
+        g = row[glob]
+        for name, index in power_indices:
+            value = row[index]
+            if not math.isfinite(value):
+                raise ValueError(f"Annual output has missing or nonfinite energy/irradiance at {row[0]}")
+            raw_totals[name] += value
+        if not math.isfinite(g):
             raise ValueError(f"Annual output has missing or nonfinite energy/irradiance at {row[0]}")
-        if values["GlobInc"] < 0 or values["IL_Pmax"] < 0:
+        if g < 0 or row[clip] < 0:
             raise ValueError("Annual output contains negative irradiation or clipping loss")
-        for name in power_info:
-            raw_totals[name] += values[name]
-        g = values["GlobInc"]
         raw_irradiation += g
         if g:
-            if not math.isfinite(values["PR"]):
+            if not math.isfinite(row[pr]):
                 raise ValueError(f"Annual output has missing PR during irradiation at {row[0]}")
-            raw_weighted_pr += g * values["PR"] * pr_scale
-        elif values["E_Grid"] < 0:
-            raw_dark_tare += values["E_Grid"]
+            raw_weighted_pr += g * row[pr] * pr_scale
+        elif row[grid] < 0:
+            raw_dark_tare += row[grid]
         if step_delta is not None:
             expected += step_delta
         count += 1
@@ -545,7 +579,7 @@ def compare_results(baseline, target, columns, *, include_key_periods=False):
                    "max_abs_delta": None, "max_abs_delta_at": None} for name in columns}
     key_periods = {}
     indices = None
-    first = last = previous = step = None
+    first = previous = step = None
     regular = True
     count = 0
     with closing(iter_result_csv(paths[0], strict=True, strict_numeric=False)) as left, closing(iter_result_csv(paths[1], strict=True, strict_numeric=False)) as right:
@@ -569,7 +603,7 @@ def compare_results(baseline, target, columns, *, include_key_periods=False):
                     step = delta
                 elif delta != step:
                     regular = False
-            previous, last = a[0], str(a[0])
+            previous = a[0]
             count += 1
             for name, (ia, ib) in zip(columns, indices):
                 state = stats[name]
@@ -581,16 +615,21 @@ def compare_results(baseline, target, columns, *, include_key_periods=False):
                     continue
                 difference = vb - va
                 state["paired_samples"] += 1
-                for key, value in (("paired_baseline_sum", va), ("paired_target_sum", vb), ("paired_delta_sum", difference)):
-                    state[key] += value
-                    if not math.isfinite(state[key]):
-                        raise ValueError(f"{name}: comparison arithmetic exceeds finite numeric range")
-                state["min_delta"] = difference if state["min_delta"] is None else min(state["min_delta"], difference)
-                state["max_delta"] = difference if state["max_delta"] is None else max(state["max_delta"], difference)
+                state["paired_baseline_sum"] += va
+                state["paired_target_sum"] += vb
+                state["paired_delta_sum"] += difference
+                if not (math.isfinite(state["paired_baseline_sum"]) and math.isfinite(state["paired_target_sum"])
+                        and math.isfinite(state["paired_delta_sum"])):
+                    raise ValueError(f"{name}: comparison arithmetic exceeds finite numeric range")
+                if state["min_delta"] is None or difference < state["min_delta"]:
+                    state["min_delta"] = difference
+                if state["max_delta"] is None or difference > state["max_delta"]:
+                    state["max_delta"] = difference
                 if state["max_abs_delta"] is None or abs(difference) > state["max_abs_delta"]:
-                    state["max_abs_delta"], state["max_abs_delta_at"] = abs(difference), last
+                    timestamp = str(previous)
+                    state["max_abs_delta"], state["max_abs_delta_at"] = abs(difference), timestamp
                     if include_key_periods:
-                        key_periods[name] = {"column": name, "timestamp": last, "unit": units[0][name],
+                        key_periods[name] = {"column": name, "timestamp": timestamp, "unit": units[0][name],
                                              "baseline": va, "target": vb, "delta": difference}
     if count == 0:
         raise ValueError("Result CSV contains no simulation rows")
@@ -625,7 +664,7 @@ def compare_results(baseline, target, columns, *, include_key_periods=False):
     result = {"mode": "comparison", "direction": "target minus baseline",
             "baseline": {"filename": paths[0].name, "sha256": hashes[0]},
             "target": {"filename": paths[1].name, "sha256": hashes[1]},
-            "columns": list(columns), "rows": count, "first": first, "last": last,
+            "columns": list(columns), "rows": count, "first": first, "last": str(previous),
             "step_minutes": step, "summary": stats}
     if include_key_periods:
         result["key_periods"] = [key_periods[name] for name in columns if name in key_periods]

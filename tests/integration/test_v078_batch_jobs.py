@@ -100,6 +100,34 @@ class BatchJobTests(unittest.TestCase):
     def pointer(self, name):
         return self.workspace / "UserBatch" / f"{name}_job.json"
 
+    def test_auto_batch_reuses_metrics_but_honors_named_hourly_exports(self):
+        self.cli.version = lambda: "PVsystCLI 8.1.7 (rev. 49382)"
+        for name, contents in {
+            "Projects/Demo.PRJ": "SiteFile=Demo.SIT\nMeteoFileName=Demo.MET",
+            "Projects/Demo.VC0": "NomF=Demo.PAN\nGInverter=Demo.OND",
+            "Sites/Demo.SIT": "site", "Meteo/Demo.MET": "weather",
+            "ComposPV/PVmodules/Demo.PAN": "module", "ComposPV/Inverters/Demo.OND": "inverter",
+        }.items():
+            path = self.workspace / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(contents, encoding="utf-8")
+        scenarios = [{"plane_tilt": tilt} for tilt in (10, 20, 30, 40)]
+        options = dict(background=None, use_cache=True, grid=None, scenarios=scenarios)
+        with TemporaryDirectory() as state, patch.dict(os.environ, {"PVSYST_STATE_DIR": state}):
+            first = self.wait_for_job(self.sweep("first", **options)["job_id"])
+            self.assertEqual(first["status"], "completed")
+            cached = self.sweep("repeat", **options)
+            self.assertEqual(cached["cache_hits"], 4)
+            self.assertFalse(cached["cli_invoked"])
+            self.assertEqual(cached["best_scenario"], first["best_scenario"])
+            self.assertEqual(cached["artifacts"], {})
+            scenarios[0]["hourly_file"] = "requested.csv"
+            exported = self.wait_for_job(self.sweep("export", surrogate_top_k=1, **options)["job_id"])
+            self.assertEqual(exported["status"], "completed")
+            hourly = self.workspace / "UserHourly" / "requested.csv"
+            self.assertEqual(exported["artifacts"]["batch_hourly"], [str(hourly)])
+            self.assertTrue(hourly.is_file())
+
     def test_sync_background_result_parity_and_both_polling_keys(self):
         direct = self.sweep("direct", background=False)
         self.assertEqual(direct["status"], "completed", direct)

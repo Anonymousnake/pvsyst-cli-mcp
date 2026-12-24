@@ -149,6 +149,33 @@ def compute_irr_roots(cashflows: list[float]) -> list[float]:
                 hi = mid
         return 0.5 * (lo + hi)
 
+    # With one initial outflow followed only by inflows (or the reverse),
+    # NPV is monotone. Find the same adjacent grid points as the full scan
+    # so the existing bisection and rounding stay identical. Unusual flows
+    # and grid hits within tolerance still use the multi-root search below.
+    if scaled[0] and all(math.isfinite(c) for c in scaled) and (
+        (scaled[0] < 0 and all(c >= 0 for c in scaled[1:]))
+        or (scaled[0] > 0 and all(c <= 0 for c in scaled[1:]))
+    ):
+        lo, hi = 0, len(_IRR_GRID) - 1
+        rising = scaled[0] > 0
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            value, _ = _npv_and_deriv(_IRR_GRID[mid])
+            if not math.isfinite(value) or abs(value) <= zero_tol:
+                break
+            if (value < 0) == rising:
+                lo = mid
+            else:
+                hi = mid
+        else:
+            left, _ = _npv_and_deriv(_IRR_GRID[lo])
+            right, _ = _npv_and_deriv(_IRR_GRID[hi])
+            if all(math.isfinite(v) and abs(v) > zero_tol for v in (left, right)):
+                if (left < 0) == (right < 0):
+                    return []
+                return [_bisect_root(_IRR_GRID[lo], _IRR_GRID[hi], left)]
+
     roots: list[float] = []
 
     def _record(r: float) -> None:

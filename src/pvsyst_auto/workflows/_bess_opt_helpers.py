@@ -255,6 +255,10 @@ def _dispatch_jobs(grid_specs, allow_grid_default):
         else:
             main_job_refs.append(("legacy", len(legacy_jobs)))
             legacy_jobs.append((b_kwh, eff_pcs, strat, allow_grid_default))
+        # Self-consumption never charges from the grid. Both views share one dispatch.
+        if strat == "self_consumption" and b_kwh > 0.0 and allow_grid_default:
+            pv_job_refs.append(main_job_refs[-1])
+            continue
         need_pv_baseline = b_kwh > 0.0 and allow_grid_default
         if need_pv_baseline:
             if is_spot:

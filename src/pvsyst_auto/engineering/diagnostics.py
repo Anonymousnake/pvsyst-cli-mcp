@@ -68,12 +68,18 @@ def diagnose_simulation_csv(
             if rows == 0:
                 headers, idx, step_hours = reader.headers, reader.idx, dt_hours
                 sums, counts = {name: 0.0 for name in idx}, {name: 0 for name in idx}
+                pr_scale = _PR_SCALE.get(units.get("PR", ""))
+                soc_col = "SOC_End" if "SOC_End" in idx else ("SOC" if "SOC" in idx else None)
+                generation_indices = [idx[col] for col in _GENERATION_COLUMNS if col in idx]
+                use_grid_fallback = not has_local_use and not any(col in idx for col in _LOCAL_USE_COLUMNS)
                 has_storage_ctx = has_grid_storage or (vc_info is None and any(c in idx for c in BATTERY_CSV_COLUMNS))
                 ebat_unit_ok = "EBatDis" in idx and _to_kwh(1.0, units.get("EBatDis", ""), step_hours) is not None
             rows += 1
             bat_dis = None
             for name, col_i in idx.items():
-                val = _finite_float(row[col_i])
+                # RegularResultCsv returns numeric cells, including NaN for blanks.
+                value = row[col_i]
+                val = value if math.isfinite(value) else None
                 if name == "EBatDis":
                     if val is not None and val < 0:
                         ebat_neg_rows += 1
@@ -96,7 +102,6 @@ def diagnose_simulation_csv(
             if eap_val is not None and (peak_eap_raw is None or eap_val > peak_eap_raw):
                 peak_eap_raw = eap_val
             pr_val = _finite_float(row[idx["PR"]]) if "PR" in idx else None
-            pr_scale = _PR_SCALE.get(units.get("PR", ""))
             hour_of_day = stamp.hour + stamp.minute / 60.0
 
             if gi_w_m2 is not None and gi_w_m2 > 0:
@@ -130,15 +135,17 @@ def diagnose_simulation_csv(
 
             if gi_w_m2 is not None and gi_w_m2 >= cfg["zero_output_irrad_min_w_m2"]:
                 boundaries.observe(stamp,row,idx)
-                out_val = next((v for col in _GENERATION_COLUMNS if col in idx and (v := _finite_float(row[idx[col]])) is not None), None)
-                if out_val is None and not has_local_use and not any(col in idx for col in _LOCAL_USE_COLUMNS):
-                    out_val = eg_val
+                for index in generation_indices:
+                    if math.isfinite(row[index]):
+                        out_val = row[index]
+                        break
+                else:
+                    out_val = eg_val if use_grid_fallback else None
                 if out_val is not None and out_val <= 1e-6:
                     zero_out_count += 1
                     if len(zero_out_stamps) < 5:
                         zero_out_stamps.append(str(stamp))
 
-            soc_col = "SOC_End" if "SOC_End" in idx else ("SOC" if "SOC" in idx else None)
             if soc_col is not None:
                 soc_val = _finite_float(row[idx[soc_col]])
                 if soc_val is not None:

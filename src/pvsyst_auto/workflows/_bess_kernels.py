@@ -158,6 +158,21 @@ def dispatch_candidate_fast_py(
     return (*scalars, peaks)
 
 
+def encode_dispatch_windows(windows: dict) -> bytes:
+    """Pack the 12 weekday/weekend schedules in the native 1-based month layout."""
+    win_flags = bytearray(624)
+    for m_idx in range(1, 13):
+        base_m = m_idx * 48
+        for is_w, dt_key in ((0, "weekday"), (1, "weekend")):
+            ch_h, dis_h = windows[(m_idx, dt_key)]
+            off = base_m + (24 if is_w else 0)
+            for hr in ch_h:
+                win_flags[off + hr] |= 1
+            for hr in dis_h:
+                win_flags[off + hr] |= 2
+    return bytes(win_flags)
+
+
 def sweep_bess_batch_opt(
     *,
     series: dict[str, Any],
@@ -195,17 +210,7 @@ def sweep_bess_batch_opt(
     max_load = float(series["max_load"])
     y1_energy_kwh = float(series["y1_energy_kwh"])
 
-    win_flags = bytearray(624)
-    for m_idx in range(1, 13):
-        base_m = m_idx * 48
-        for is_w, dt_key in ((0, "weekday"), (1, "weekend")):
-            ch_h, dis_h = windows[(m_idx, dt_key)]
-            off = base_m + (24 if is_w else 0)
-            for hr in ch_h:
-                win_flags[off + hr] |= 1
-            for hr in dis_h:
-                win_flags[off + hr] |= 2
-
+    win_flags = encode_dispatch_windows(windows)
     ch_mask = bytearray(24)
     for hr in charge_hours:
         ch_mask[hr] = 1
@@ -242,7 +247,7 @@ def sweep_bess_batch_opt(
         margin,
         dc_cfg is not None,
         sc_ratio_no_load,
-        bytes(win_flags),
+        win_flags,
         bytes(ch_mask),
         bytes(dis_mask),
         not charge_hours,

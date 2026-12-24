@@ -287,6 +287,7 @@ def try_serve_cached_sweep(
         cache_hits=len(parsed_scenarios),
         cache_misses=0,
         cli_invoked=False,
+        artifacts={},
         native_consumption_verified=c_status != "failed",
         scenario_count=len(parsed_scenarios),
         ranked_scenarios=ranked["ranked_scenarios"],
