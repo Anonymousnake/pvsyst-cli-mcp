@@ -153,15 +153,31 @@ class _Source:
     sha256: str
     format: str
 
+    def metadata(self) -> dict:
+        keys = ("path", "locator", "revision", "stage")
+        if self.format == "dxf":
+            keys += ("dxf_layers", "dxf_unit_scale")
+        return {key: self.entry[key] for key in keys if self.entry.get(key) is not None}
+
     def evidence(self, record: _Record) -> dict:
-        where = {"source_id": self.entry["id"], "sha256": self.sha256, "line": record.line, "kind": self.entry["kind"]}
-        for key, value in (("path", self.entry.get("path")), ("locator", self.entry.get("locator")), ("page", record.block.page),
-                           ("region", record.block.region), ("column", record.column)):
+        where = {"source_id": self.entry["id"], "sha256": self.sha256, "line": record.line,
+                 "kind": self.entry["kind"], **self.metadata()}
+        for key, value in (("page", record.block.page), ("region", record.block.region), ("column", record.column)):
             if value is not None:
                 where[key] = value
         if record.block.region is not None and record.block.page is not None:
             where["transcription_sha256"] = hashlib.sha256(record.block.text.encode()).hexdigest()
         return where
+
+
+def _checked_sha256(raw, entry):
+    expected = entry.get("sha256")
+    if entry.get("excerpts") and not expected:
+        raise ValueError("Bind located excerpts to the source sha256 from the initial inspection")
+    actual = hashlib.sha256(raw).hexdigest()
+    if expected is not None and actual != expected:
+        raise ValueError("Source SHA-256 mismatch. Recheck the revision and its transcription")
+    return actual
 
 
 def _read_source(workspace, entry, report):
@@ -176,13 +192,10 @@ def _read_source(workspace, entry, report):
         path, raw = read_attachment(workspace, entry["path"])
     else:
         path, raw = None, entry.get("text").encode("utf-8")
-    if ext in ('jpg', 'jpeg', 'png') and entry.get('excerpts') and not entry.get('sha256'):
-        raise ValueError('Bind drawing excerpts to the source sha256 from the initial inspection')
-    if entry.get('sha256') and hashlib.sha256(raw).hexdigest() != entry['sha256']:
-        raise ValueError('Source SHA-256 mismatch. Recheck the revision and its transcription')
-    source = _Source(entry, hashlib.sha256(raw).hexdigest(), ext)
-    summary = {"id": entry["id"], "sha256": source.sha256, "bytes": len(raw), "kind": entry.get("kind"), "format": ext}
-    summary.update({key: entry[key] for key in ("path", "locator", "group", "equipment") if entry.get(key) is not None})
+    source = _Source(entry, _checked_sha256(raw, entry), ext)
+    summary = {"id": entry["id"], "sha256": source.sha256, "bytes": len(raw), "kind": entry.get("kind"),
+               "format": ext, **source.metadata()}
+    summary.update({key: entry[key] for key in ("group", "equipment") if entry.get(key) is not None})
     report["sources"].append(summary)
     if ext in ('jpg', 'jpeg', 'png') and not entry.get('excerpts'):
         _issue(report, 'design_sources.sources.' + entry['id'], 'Image needs a located transcription and source sha256')
@@ -193,7 +206,7 @@ def _read_source(workspace, entry, report):
     if native:
         return source, project_blocks(raw, ext, summary)
     if ext == "pdf":
-        return source, _pdf_blocks(raw, entry, report)
+        return source, _verified_pdf_blocks(raw, entry, report)
     if ext == "dxf":
         return source, dxf_source_blocks(workspace, path, raw, entry, summary)
     if ext in {"pan", "ond"}:
@@ -311,6 +324,12 @@ def _meter_csv_blocks(stream, summary, report):
 
 
 def _pdf_blocks(raw, entry, report):
+    """Validate direct byte inputs just as the workspace source reader does."""
+    _checked_sha256(raw, entry)
+    return _verified_pdf_blocks(raw, entry, report)
+
+
+def _verified_pdf_blocks(raw, entry, report):
     field = f"design_sources.sources.{entry['id']}"
     try:
         from pypdf import PdfReader

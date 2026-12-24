@@ -38,7 +38,7 @@ _BILINGUAL_WIRE_RE = re.compile(
 )
 _MPPT_FEEDER_RE = re.compile(
     rf"^{_INV_EXPLICIT}{_INV_MPPT_SEP}{_MPPT_PART}\s*[:=：]\s*"
-    r"(?P<k>\d{1,3})\s*(?:strings?|str|组串|串)?\s*[xX×*]\s*"
+    r"(?P<count>\d{1,3})\s*(?:strings?|str|组串|串)?\s*[xX×*]\s*"
     r"(?P<mods>\d{1,4})\s*(?:modules?|mods?|panels?|块组件|片组件|块|片|组件)?$",
     re.I,
 )
@@ -196,7 +196,7 @@ def _normalize_inverter(match: re.Match[str]) -> str | None:
     elif raw := match.group("cn_post"):
         inv = f"INV{raw}" if raw.isdigit() else raw
     elif raw := match.group("en_inv"):
-        inv = raw
+        inv = "INV" + raw[3:]
     elif raw := match.group("en_word"):
         inv = f"INV{raw}" if raw.isdigit() else raw
     else:
@@ -218,15 +218,10 @@ def parse_sld_line(line: str) -> list[tuple[str, str]]:
         return []
     if match := _MPPT_FEEDER_RE.fullmatch(cleaned):
         inv, mppt = _normalize_inverter(match), match.group("mppt")
-        k, mods = int(match.group("k")), int(match.group("mods"))
+        count, mods = int(match.group("count")), int(match.group("mods"))
         if not inv or not _TAG_RE.fullmatch(mppt) or len(mppt) > 16:
             return []
-        if not (1 <= k <= _MAX_STRINGS_PER_MPPT and 1 <= mods <= _MAX_MODULES_PER_STRING):
+        if not (1 <= count <= _MAX_STRINGS_PER_MPPT and 1 <= mods <= _MAX_MODULES_PER_STRING):
             return []
-        items = [
-            ("string_connection", f"String {inv}_M{mppt}_S{idx} -> {inv}/MPPT {mppt}")
-            for idx in range(1, k + 1)
-        ]
-        items.append(("modules_per_string", str(mods)))
-        return items
+        return [("feeder_summary", f"{inv}/MPPT {mppt}: {count}"), ("modules_per_string", str(mods))]
     return []
