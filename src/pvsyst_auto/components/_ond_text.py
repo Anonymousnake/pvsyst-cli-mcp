@@ -40,7 +40,7 @@ _LABELS = {
     ),
     "per": rf"{_MAX}\s+(?:dc\s+)?(?:input\s+)?current\s*(?:per|/)\s*mppt|每路\s*mppt\s*最大输入电流",
     "IDCMax": rf"{_MAX}\s+(?:total\s+(?:dc\s+)?input|dc(?:\s+input)?)\s+current|{_MAX}\s+input\s+current(?=\s*\(\s*idcmax\s*\))|最大(?:直流)?总输入电流|最大(?:直流)?输入总电流",
-    "phases": r"(?:number|no\.?)\s+of\s+phases|(?:ac\s+|grid\s+|output\s+)?phases?(?=\s*(?:[:=：|]|\d))|相数",
+    "phases": r"(?:number|no\.?)\s+of\s+phases|(?:ac\s+|grid\s+|output\s+)?phases?(?=\s*(?:[:=：|;；]|\d))|相数",
 }
 _ROWS = re.compile("|".join(f"(?P<{k}>{v}|{k})" for k, v in _LABELS.items()), re.I)
 _LIMITS = {
@@ -61,6 +61,8 @@ _UNIT = rf"(?:k?VA(?!c)|k?W|V(?:ac|dc)?|%|A|{_COUNT}|路|个|串)(?![a-z])"
 _WIRING = (r"(?:(?:[13]|single|three)[ \-\u2010\u2011\u2013]+phase|3\s*[WP]\s*\+\s*N\s*\+\s*PE|"
            r"3\s*/\s*N\s*/\s*PE|L1\s*/\s*L2\s*/\s*L3|50\s*/\s*60\s*Hz)")
 _GRID_SUFFIX = re.compile(rf"(\d\s*V(?:ac)?)(?:[\s,，]+(?:\(\s*{_WIRING}\s*\)|{_WIRING}))+(?=\s*(?:[|;]|$))", re.I)
+_FREQUENCY = re.compile(r"(?:50(?:\s*/\s*60)?|60)\s*Hz", re.I)
+_FREQUENCY_SUFFIX = re.compile(rf"(?<=[^|;:=：\s])(?<!Hz)\s*;\s*{_FREQUENCY.pattern}(?=\s*(?:[|;]|$))", re.I)
 _TEMP_RATING_SUFFIX = re.compile(
     r"(\d(?:\s*k?(?:W|VA))?)[\s,，]*(?:"
     r"(?:@|at)\s*[+-]?\d+(?:[.,]\d+)?\s*(?:°\s*C|℃|deg\s*C|C\b|°\s*F|℉)"
@@ -119,17 +121,12 @@ def _hit(key, row, raw, unit):
     return None
 
 
-def _cells(key, tail, row):
-    # Ignore wiring notation, not extra voltage choices.
-    if key == "VOutConv":
-        tail = _GRID_SUFFIX.sub(r"\1", tail)
-    elif key in ("PNomConv", "PMaxOUT", "apparent"):
-        tail = _TEMP_RATING_SUFFIX.sub(r"\1", tail)
+def _strip_heading(key: str, tail: str) -> tuple[str, str | None]:
     # Strip only a same-field alias (parenthesized or bilingual duplicate) before its delimiter.
     # Numeric cells still have to consume the entire remainder and carry the correct unit.
     alias = re.match(
-        r"\s*(?:[(（]\s*([^)）]{1,45})\s*[)）]|[/／]\s*([^|:=：\n\d]{2,45})"
-        r"|[ \t]+([\u4e00-\u9fff][^\d|:=：\n]{1,30})|[ \t]+([A-Za-z][A-Za-z0-9 ._-]{2,45}))\s*(?=[|:=：])",
+        r"\s*(?:[(（]\s*([^)）]{1,45})\s*[)）]|[/／]\s*([^|;:=：\n\d]{2,45})"
+        r"|[ \t]+([\u4e00-\u9fff][^\d|;:=：\n]{1,30})|[ \t]+([A-Za-z][A-Za-z0-9 ._-]{2,45}))\s*(?=[|;:=：])",
         tail,
     )
     if alias:
@@ -137,9 +134,16 @@ def _cells(key, tail, row):
         same_field = re.fullmatch(rf"(?:{_LABELS[key]}|{key})", name, re.I)
         if same_field or (key == "PNomConv" and name.casefold() == "pnom"):
             tail = tail[alias.end():]
-    heading = re.match(rf"[\s:：|]*(?:\(|\[)\s*({_UNIT})\s*[\])]", tail, re.I)
-    if heading:
-        tail = tail[heading.end():]
+    heading = re.match(rf"[\s:：]*[|;]?\s*(?:\(|\[)\s*({_UNIT})\s*[\])]", tail, re.I)
+    return (tail[heading.end():], heading[1]) if heading else (tail, None)
+
+
+def _cells(key, tail, row, *, column_separator=None, heading=None):
+    # Ignore wiring notation, not extra voltage choices.
+    if key == "VOutConv":
+        tail = _GRID_SUFFIX.sub(r"\1", tail)
+    elif key in ("PNomConv", "PMaxOUT", "apparent"):
+        tail = _TEMP_RATING_SUFFIX.sub(r"\1", tail)
     tail = tail.strip(" :=：|\t")
     pattern = _RANGE if key == "range" else _PAIR if key == "VOutConv" and "/" in tail else _VALUE
     matches = list(pattern.finditer(tail))
@@ -147,15 +151,17 @@ def _cells(key, tail, row):
         return []
     end = 0
     for match in matches:
-        if heading and any(u and u.casefold() != heading[1].casefold() for u in match.groups()[1::2]):
+        if heading and any(u and u.casefold() != heading.casefold() for u in match.groups()[1::2]):
             return []  # An explicit cell unit contradicts the heading.
         gap = tail[end:match.start()].strip()
+        if end and column_separator and gap != column_separator:
+            return []  # Alternatives inside one model cell cannot create more columns.
         if gap not in ("", "|", ";") or (end and match.start() == end and not tail[end-1].isspace()):
             return []
         end = match.end()
     if tail[end:].strip():
         return []
-    shared = heading[1] if heading else matches[-1].groups()[-1] or ""
+    shared = heading or matches[-1].groups()[-1] or ""
     cells = []
     for match in matches:
         if pattern is _VALUE:
@@ -207,6 +213,9 @@ def _scan_phase_cell(cell: str, row: str, *, allow_bare: bool = False) -> tuple[
         hits.append((float(val), "count", row, match[1], match[2]))
     for match in _PHASE_INFERRED.finditer(cell):
         values.add(3 if match.group("p3") else 1)
+    if allow_bare and values:
+        # A suffix may apply to only the last option in "1 or 3-phase".
+        values.update(int(v) for v in re.findall(r"(?<![\w.+-])[13](?![\w.])", cell))
     if allow_bare and not values:
         stripped = cell.strip(" :=：|\t")
         if re.fullmatch(r"\d+", stripped):
@@ -215,6 +224,19 @@ def _scan_phase_cell(cell: str, row: str, *, allow_bare: bool = False) -> tuple[
             if val in (1, 3):
                 hits.append((float(val), "count", row, stripped, ""))
     return values, hits
+
+
+def _table_row(line: str, model_count: int) -> str:
+    """Remove a Markdown frame, retaining empty cells and the original citation separately."""
+    raw = line.strip(" *")
+    if "|" in raw:
+        framed = raw.startswith("|")
+        raw = raw.removeprefix("|")
+        if framed or raw.count("|") > model_count:
+            raw = raw.removesuffix("|")
+    else:
+        raw = raw.lstrip("\t").replace("\t", "|")
+    return raw.lstrip(" \t*")
 
 
 def extract_ond(text: str, model: str | None = None):
@@ -249,63 +271,77 @@ def extract_ond(text: str, model: str | None = None):
         indices = [i for i, s in enumerate(columns) if selected and s.casefold() == selected.casefold()]
         if columns and selected and not indices:
             continue
+        table_row = _table_row(line, len(columns)) if len(columns) > 1 else clean
+        table_row = table_row.replace("；", ";")
         if not label:
-            if len(columns) > 1 and "|" in clean:
-                parts = [p.strip() for p in clean.split("|")]
+            table_row = _FREQUENCY_SUFFIX.sub("", table_row)
+            if len(columns) > 1 and ("|" in table_row or ";" in table_row):
+                parts = table_row.split("|" if "|" in table_row else ";")
                 if len(parts) == len(columns) + 1 and len(indices) == 1:
                     vals, hits = _scan_phase_cell(parts[1 + indices[0]], row)
                     col_phase_vals.update(vals)
                     col_phase_hits.extend(hits)
-                    continue
+                continue  # Unaligned wiring cells are not shared model evidence.
             vals, hits = _scan_phase_cell(clean, row)
             global_phase_vals.update(vals)
             global_phase_hits.extend(hits)
             continue
         key = label.lastgroup
-        tail = clean[label.end():].lstrip("*")
-        if key == "VOutConv":
-            # A trailing grid frequency is metadata, not another model's voltage.
-            tail = re.sub(r"[;；]\s*(?:50(?:\s*/\s*60)?|60)\s*Hz(?=\s*(?:[|;]|$))", "", tail, flags=re.I)
+        keys = ("VMppMin", "VMPPMax") if key == "range" else (key,)
+        tail, heading = _strip_heading(key, table_row[label.end():].lstrip("*"))
         if key in ("phases", "VOutConv"):
-            raw_tail = tail.strip(" :=：|\t")
-            delimiter = "|" if "|" in raw_tail or (key == "VOutConv" and len(columns) <= 1) else ";"
-            parts = [p.strip() for p in raw_tail.split(delimiter)]
+            # Remove frequency metadata for parsing only. Cite the unmodified row.
+            tail = _FREQUENCY_SUFFIX.sub("", tail)
+            if len(columns) <= 1:
+                tail = tail.strip(" ;")
+        column_separator = None
+        if len(columns) > 1 and ("|" in tail or ";" in tail):
+            column_separator = "|" if "|" in tail else ";"
+            tail = tail.lstrip()
+            if tail.count(column_separator) >= len(columns):
+                tail = tail.lstrip(" :=：\t")
+            tail = tail.removeprefix(column_separator).strip(" :=：\t")
+            parts = [p.strip() for p in tail.split(column_separator)]
+            if key in ("phases", "VOutConv"):
+                parts = ["" if _FREQUENCY.fullmatch(part) else part for part in parts]
+            if len(parts) not in (1, len(columns)):
+                ambiguous.update(keys)
+                continue
+            # Preserve empty model cells before numeric parsing can turn a lone
+            # sibling rating into a shared specification.
+            if not all(parts):
+                if len(indices) != 1 or len(parts) != len(columns) or not parts[indices[0]]:
+                    continue
+                tail = parts[indices[0]]
+        else:
+            parts = [p.strip() for p in tail.strip(" :=：|\t").split("|")]
+        if key in ("phases", "VOutConv"):
             allow_bare = key == "phases"
+            phase_values, phase_evidence = global_phase_vals, global_phase_hits
             if len(columns) > 1 and len(parts) == len(columns) and len(indices) == 1:
-                vals, hits = _scan_phase_cell(parts[indices[0]], row, allow_bare=allow_bare)
-                col_phase_vals.update(vals)
-                col_phase_hits.extend(hits)
-            elif len(parts) == 1:
-                vals, hits = _scan_phase_cell(parts[0], row, allow_bare=allow_bare)
-                global_phase_vals.update(vals)
-                global_phase_hits.extend(hits)
-            else:
-                row_vals: set[int] = set()
-                row_hits: list[Hit] = []
-                all_literal = True
-                for part in parts:
-                    p_vals, p_hits = _scan_phase_cell(part, row, allow_bare=allow_bare)
-                    row_vals.update(p_vals)
-                    if p_hits:
-                        row_hits.extend(p_hits)
-                    else:
-                        all_literal = False
-                global_phase_vals.update(row_vals)
-                if len(row_vals) == 1 and all_literal and row_hits:
-                    global_phase_hits.append(row_hits[0])
+                parts = [parts[indices[0]]]
+                phase_values, phase_evidence = col_phase_vals, col_phase_hits
+            # Residual alternatives need consistent literal evidence, even in one model's cell.
+            if allow_bare:
+                parts = [part for cell in parts for part in cell.split(";")]
+            scans = [_scan_phase_cell(part, row, allow_bare=allow_bare) for part in parts]
+            for vals, _ in scans:
+                phase_values.update(vals)
+            if all(hits for _, hits in scans):
+                phase_evidence.extend(scans[0][1])
             if key == "phases":
                 continue
         if key == "IDCMax":
-            # Keep qualifiers unless a distinct, no-larger branch current is printed.
+            # A separately printed branch current can equal the total on a single-MPPT inverter.
             tail = _CURRENT_NOTE.sub(lambda m: m[1] if _decimal(m[2]) >= _decimal(m[3]) else m[0], tail)
-            if len(columns) > 1 and len(indices) == 1 and re.search(r"per|/|每|mppt", tail, re.I):
-                parts = re.split(r"[|;]", tail.strip(" :=：|\t"))
+            if column_separator and len(indices) == 1 and re.search(r"per|/|每|mppt", tail, re.I):
+                parts = tail.split(column_separator)
                 if len(parts) == len(columns) and all(re.match(r"\s*\d", p) for p in parts):
                     tail = parts[indices[0]]
         extra_per_mppt: list[tuple[Hit,]] | None = None
         if key == "NbInputs":
             raw_in = tail.strip(" :=：|\t")
-            in_parts = [p.strip() for p in re.split(r"[|;]", raw_in)] if ("|" in raw_in or ";" in raw_in) else [raw_in]
+            in_parts = [p.strip() for p in raw_in.split(column_separator)] if column_separator else [raw_in]
             cleaned_parts: list[str] = []
             per_raws: list[str | None] = []
             found_paren = False
@@ -319,15 +355,14 @@ def extract_ond(text: str, model: str | None = None):
                     cleaned_parts.append(part)
                     per_raws.append(None)
             if found_paren:
-                tail = " | ".join(cleaned_parts)
+                tail = (column_separator or "|").join(cleaned_parts)
                 if all(v is not None for v in per_raws):
                     extra_per_mppt = _cells("in_per_mppt", " | ".join(str(v) for v in per_raws), row)
                 elif len(in_parts) == len(columns) and len(indices) == 1 and per_raws[indices[0]] is not None:
                     extra_per_mppt = _cells("in_per_mppt", str(per_raws[indices[0]]), row)
         if key in ("IDCMax", "NbInputs") and re.search(r"per|/|每|mppt", tail, re.I):
             continue
-        cells = _cells(key, tail, row)
-        keys = ("VMppMin", "VMPPMax") if key == "range" else (key,)
+        cells = _cells(key, tail, row, column_separator=column_separator, heading=heading)
         if len(cells) == len(columns) and len(indices) == 1:
             cells = [cells[indices[0]]]
         elif len(cells) > 1 and len(cells) != len(columns):
