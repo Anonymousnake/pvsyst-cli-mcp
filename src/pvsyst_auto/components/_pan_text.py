@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import re
+from dataclasses import dataclass, field
 from typing import Any
 
 _FieldHit = tuple[float, str, str, str, str]
@@ -42,7 +43,14 @@ _TECH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("ibc", re.compile(r"\b(?:ibc|abc|hpbc|back\s*contact)\b", re.I)),
     ("cdte", re.compile(r"\b(?:cdte|cadmium\s+telluride)\b", re.I)),
     ("perc", re.compile(r"\b(?:perc|p-?type\s+mono)\b", re.I)),
+    ("poly", re.compile(r"\b(?:mtSiPoly|poly(?:crystalline)?|multicrystalline)\b", re.I)),
+    ("mono", re.compile(r"\b(?:mtSiMono|mono(?:crystalline)?)\b", re.I)),
 )
+
+
+_SYSTEM_VOLTAGE = r"(?:max(?:imum)?\.?\s+system\s+voltage|最大系统电压)"
+_VOLTAGE_VALUE = r"[^\d\n]{0,20}(1000|1500|600|2000)\s*(v)\b"
+
 
 def _details(text: str) -> tuple[dict[str, _FieldHit], dict[str, Any]]:
     fields: dict[str, _FieldHit] = {}
@@ -50,19 +58,24 @@ def _details(text: str) -> tuple[dict[str, _FieldHit], dict[str, Any]]:
 
     specs: tuple[tuple[str, str, str, float, float, tuple[str, ...]], ...] = (
         ("VMaxIEC", "V", "V", 600.0, 2000.0, (
-            r"(?:max(?:imum)?\.?\s+system\s+voltage|最大系统电压|vmaxiec)[^\d\n]{0,35}(1000|1500|600|2000)\s*(v)\b",
+            rf"(?:vmaxiec|IEC\s+{_SYSTEM_VOLTAGE}|{_SYSTEM_VOLTAGE}[^\d\n]{{0,15}}\bIEC\b){_VOLTAGE_VALUE}",
+            rf"(?<!UL ){_SYSTEM_VOLTAGE}(?![^\d\n]{{0,20}}\bUL\b){_VOLTAGE_VALUE}(?!\s*\(?UL\b)",
+        )),
+        ("VMaxUL", "V", "V", 600.0, 2000.0, (
+            rf"(?:vmaxul|UL\s+{_SYSTEM_VOLTAGE}|{_SYSTEM_VOLTAGE}[^\d\n]{{0,15}}\bUL\b){_VOLTAGE_VALUE}",
+            rf"{_VOLTAGE_VALUE}\s*\(?UL\b",
         )),
         ("BifacialityFactor", "%", "%", 40.0, 98.0, (
-            r"(?:bifaciality(?:\s+factor)?|双面率)[^\d\n]{0,30}(\d{2}(?:[.,]\d+)?)\s*(%)",
+            r"(?:bifaciality(?:\s*factor)?|双面率)[^\d\n]{0,30}(\d{2}(?:[.,]\d+)?)\s*(%)",
         )),
         ("muPmpReq", "pct_per_degC", "%/C", -0.65, -0.15, (
-            r"(?:temp(?:erature)?\.?\s+coeff(?:icient)?\.?(?:\s+of)?\s+p(?:max|mp)(?:\s*\([^)\n]{1,20}\))?|功率温度系数|mupmpreq)[^\d\-−\n]{0,35}([-−]?\d(?:[.,]\d+)?)\s*(%/°?C|%)",
+            r"(?:temp(?:erature)?\.?\s+coeff(?:icient)?\.?(?:\s+of)?\s+p(?:max|mp)(?:\s*\([^)\n]{1,20}\))?|功率温度系数|mupmpreq)[^\d\-−\n]{0,35}([-−]?\d(?:[.,]\d+)?)\s*(%/(?:°?C|degC|K)|%)",
         )),
         ("muVocSpec", "pct_per_degC", "%/C", -0.55, -0.15, (
-            r"(?:temp(?:erature)?\.?\s+coeff(?:icient)?\.?(?:\s+of)?\s+voc(?:\s*\([^)\n]{1,20}\))?|开路电压温度系数|muvocspec)[^\d\-−\n]{0,35}([-−]?\d(?:[.,]\d+)?)\s*(%/°?C|%)",
+            r"(?:temp(?:erature)?\.?\s+coeff(?:icient)?\.?(?:\s+of)?\s+voc(?:\s*\([^)\n]{1,20}\))?|开路电压温度系数|muvocspec)[^\d\-−\n]{0,35}([-−]?\d(?:[.,]\d+)?)\s*(%/(?:°?C|degC|K)|%)",
         )),
         ("MuISC", "pct_per_degC", "%/C", 0.01, 0.15, (
-            r"(?:temp(?:erature)?\.?\s+coeff(?:icient)?\.?(?:\s+of)?\s+isc(?:\s*\([^)\n]{1,20}\))?|短路电流温度系数|muisc)[^\d+\n]{0,35}(\+?\d(?:[.,]\d+)?)\s*(%/°?C|%)",
+            r"(?:temp(?:erature)?\.?\s+coeff(?:icient)?\.?(?:\s+of)?\s+isc(?:\s*\([^)\n]{1,20}\))?|短路电流温度系数|muisc)[^\d+\n]{0,35}(\+?\d(?:[.,]\d+)?)\s*(%/(?:°?C|degC|K)|%)",
         )),
         ("Weight", "kg", "kg", 5.0, 80.0, (
             r"(?:weight|重量)[^\d\n]{0,25}(\d{1,2}(?:[.,]\d+)?)\s*(kg)\b",
@@ -71,11 +84,13 @@ def _details(text: str) -> tuple[dict[str, _FieldHit], dict[str, Any]]:
     for key, unit, def_u, lo, hi, pats in specs:
         hit = _search_field(text, pats, unit=unit, default_unit_txt=def_u, min_v=lo, max_v=hi)
         if hit is not None:
+            if hit[4].casefold() == "%/k":
+                hit = (hit[0], "%/K", *hit[2:])
             fields[key] = hit
     if "BifacialityFactor" not in fields:
         hit_ratio = _search_field(
             text,
-            (r"(?:bifaciality(?:\s+factor)?|双面率)[^\d\n]{0,30}(0[.,]\d{2,4})(?!\s*%)\b",),
+            (r"(?:bifaciality(?:\s*factor)?|双面率)[^\d\n]{0,30}(0[.,]\d{2,4})(?!\s*%)\b",),
             unit="ratio", default_unit_txt="", min_v=0.40, max_v=0.98,
         )
         if hit_ratio is not None:
@@ -222,12 +237,46 @@ def _parse_interleaved_header(row: str, n_cols: int) -> tuple[int, int] | None:
     return stride, stc_positions[0]
 
 
-def _rows(text):
+_HEADER = re.compile(r"^(?:module\s+)?(?:models?\b(?:\s+(?:name|no\.?|number|type)\b)?|type\b|(?:组件|产品)?型号)[\s:|：=]*", re.I)
+_COMMON = re.compile(r"\b(?:all models|all variants|common (?:specifications|parameters|data)|shared (?:specifications|parameters|data))\b|全部型号|所有型号|通用参数", re.I)
+_BARE_MODEL = re.compile(r"[A-Z][A-Z0-9./_-]{2,}", re.I | re.ASCII)
+
+
+@dataclass
+class _Section:
+    names: list[str]
+    lines: list[tuple[str, tuple[int, int]]] = field(default_factory=list)
+    common: bool = False
+
+
+def _model_heading(row: str) -> list[str]:
+    header = _HEADER.match(row)
+    if header:
+        tail = row[header.end():].strip()
+        tokens = [token.strip() for token in re.split(r"[|\t]", tail)]
+        if len(tokens) > 1 and all(re.fullmatch(r"[A-Z][\w./-]*", token, re.I) for token in tokens):
+            return tokens
+        names = _MODEL.findall(tail)
+        if not names and re.fullmatch(r"[A-Z][\w./-]*", tail, re.I):
+            return [tail]
+        return names
+    if _NON_MODEL_ROW.match(row) or re.match(r"^[A-Za-z][A-Za-z0-9 /-]*\s*[:：]", row):
+        return []
+    names = [name for name in _MODEL.findall(row) if not _NON_MODEL_TOKEN.match(name)]
+    if len(names) > 1 or (names and _BARE_MODEL.fullmatch(row)):
+        return names
+    return []
+
+
+def _rows(text, sections):
     enabled = True
     columns: list[str] = []
+    sections.append(_Section(columns))
     sub_layout: tuple[int, int] = (1, 0)
     for line in text.splitlines():
         row = line.strip(" \t|*#")
+        if not row:
+            continue
         interleaved = _parse_interleaved_header(row, len(columns))
         if interleaved is not None:
             enabled = True
@@ -244,27 +293,30 @@ def _rows(text):
             if not has_other:
                 sub_layout = (1, 0)
             row = re.sub(r"^STC[\s:|]+", "", row, flags=re.I)
-        if not enabled:
-            continue
         # A model heading may itself consist solely of printed power bins.
         numeric = re.match(r"^(?:module\s+)?(?:models?|type|(?:组件|产品)?型号)[\s:|：]*(?=\d{3}\b)", row, re.I)
         if numeric:
             row = row[numeric.end():]
         label = _ROW.match(row)
         if not label:
-            model_row = bool(re.match(r"(?:module\s+)?(?:models?|type|(?:组件|产品)?型号)", row, re.I))
-            raw_names = _MODEL.findall(row)
-            names = raw_names if model_row else [n for n in raw_names if not _NON_MODEL_TOKEN.match(n)]
-            labeled_attr = (
-                (bool(re.match(r"^[A-Za-z][A-Za-z0-9 /-]*\s*[:：]", row)) or bool(_NON_MODEL_ROW.match(row)))
-                and not model_row
-            )
-            if (len(names) > 1 and not labeled_attr) or (names and model_row):
+            names = _model_heading(row) if not numeric else []
+            if names:
+                if not enabled and not columns and len(names) > 1:
+                    continue
                 columns = names
                 sub_layout = (1, 0)
+                sections.append(_Section(columns))
+                if len(names) == 1:
+                    sections[-1].lines.append((line.strip(), sub_layout))
                 continue
             if not numeric and not (re.match(r"^\d{3}(?:\b|W)", row, re.I) and re.search(r"Wp?\b", row, re.I)):
+                if _COMMON.search(row) and not re.search(r"\d", row):
+                    columns = []
+                    sections.append(_Section(columns, common=True))
+                sections[-1].lines.append((line.strip(), sub_layout))
                 continue
+        if not enabled:
+            continue
         key = label.lastgroup if label else "PNom"
         tail = row[label.end():] if label else row
         cells = list(_CELL.finditer(tail))
@@ -294,23 +346,107 @@ def _rows(text):
         yield columns, key, hits, sub_layout, bool(heading)
 
 
-def extract_pan(text: str, model: str | None = None) -> tuple[dict[str, _FieldHit], dict[str, Any]]:
-    fields, meta = _details(text)
-    rows = list(_rows(text))
-    names = {n.casefold(): n for group, _, _, _, _ in rows for n in group}
+_AUX_VALUE = re.compile(
+    r"(?:\d+(?:[.,]\d+)?\s*(?:mm|m)?\s*[×x*]\s*){2}\d+(?:[.,]\d+)?\s*(?:mm|m)\b"
+    r"|[+\-−]?\d+(?:[.,]\d+)?\s*(?:%/(?:°?C|degC|K)|%|kg\b|mm\b|m\b|V\b|cells?\b|bypass diodes?\b)"
+    r"|\b0[.,]\d+\b", re.I,
+)
+
+
+def _project_column(line, count, index, sub_layout):
+    row = line.strip(" \t|*#")
+    if "|" in row:
+        parts = [part.strip() for part in row.split("|")]
+    elif "\t" in row:
+        parts = [part.strip() for part in row.split("\t")]
+    else:
+        values = list(_AUX_VALUE.finditer(row))
+        if values and not row[values[-1].end():].strip() and all(
+                not row[left.end():right.start()].strip() for left, right in zip(values, values[1:])):
+            parts = [row[:values[0].start()].strip(), *(match[0] for match in values)]
+        else:
+            parts = re.split(r" {2,}", row)
+    stride, offset = sub_layout
+    if len(parts) == count + 1:
+        cell = parts[index + 1]
+    elif len(parts) == count * stride + 1:
+        cell = parts[index * stride + offset + 1]
+    else:
+        return None
+    if not cell or not parts[0]:
+        return None
+    return f"{parts[0]} | {cell}"
+
+
+def _scoped_details(sections, selected, bins, index):
+    fields, meta = {}, {}
+    materials = []
+    conflicts = set()
+    family = all(len(section.names) != 1 for section in sections)
+    for section in sections:
+        positions = [pos for pos, name in enumerate(section.names)
+                     if selected and name.casefold() == selected.casefold()]
+        for line, sub_layout in section.lines:
+            shared = section.common or bool(_COMMON.search(line))
+            if shared:
+                projected = line
+            elif section.names:
+                if len(positions) != 1:
+                    continue
+                projected = (line if len(section.names) == 1 else
+                             _project_column(line, len(section.names), positions[0], sub_layout))
+            elif bins:
+                projected = _project_column(line, len(bins), index, sub_layout)
+                if not projected and "|" not in line and len(_AUX_VALUE.findall(line)) <= 1:
+                    projected = line
+            elif family and line.strip(" |\t").count("|") <= 1:
+                projected = line
+            else:
+                continue
+            if not projected:
+                continue
+            materials.append(projected)
+            values, metadata = _details(projected)
+            for key, hit in values.items():
+                if key in fields and fields[key][:2] != hit[:2]:
+                    conflicts.add(key)
+                fields[key] = (hit[0], hit[1], line, hit[3], hit[4])
+            for key, value in metadata.items():
+                if key in meta and meta[key] != value:
+                    conflicts.add(key)
+                if key == "inferred_half_cut_cells":
+                    value["excerpt"] = line
+                meta[key] = value
+    for key in conflicts:
+        fields.pop(key, None)
+        meta.pop(key, None)
+    return fields, meta, "\n".join(materials)
+
+
+@dataclass
+class PanSelection:
+    fields: dict[str, _FieldHit]
+    metadata: dict[str, Any]
+    material_text: str | None
+
+
+def select_pan(text: str, model: str | None = None) -> PanSelection:
+    sections: list[_Section] = []
+    rows = list(_rows(text, sections))
+    names = {name.casefold(): name for section in sections for name in section.names}
     selected = names.get(model.strip().casefold()) if model else None
-    multi = len(names) > 1 or any(
+    multi = len(names) > 1 or any(len(section.names) > 1 for section in sections) or any(
         len(group) > 1 or (len(cells) > stride if stride > 1 else len(cells) > 1)
         for group, _, cells, (stride, _), _ in rows
     )
     if not selected and len(names) == 1 and not multi:
         selected = next(iter(names.values()))
     errors = []
-    meta.update(detected_models=list(names.values()), selected_model=selected,
+    meta = dict(detected_models=list(names.values()), selected_model=selected,
                 selected_model_column=None, ambiguities=errors)
     if multi and names and not selected:
         errors.append("Select an exact model: " + ", ".join(names.values()))
-        return fields, meta
+        return PanSelection({}, meta, "")
 
     # Numeric-only power-bin headings: never infer a rating from a model code.
     # Match its digit group against an actual STC row instead.
@@ -329,12 +465,20 @@ def extract_pan(text: str, model: str | None = None) -> tuple[dict[str, _FieldHi
         matches = [i for i, hit in enumerate(bins) if hit and f"{hit[0]:g}" in codes]
         if len(matches) != 1:
             errors.append("Select one unique STC power bin")
-            return fields, meta
+            return PanSelection({}, meta, "")
         index = matches[0]
 
+    if multi:
+        fields, details, material_text = _scoped_details(sections, selected, bins, index)
+    else:
+        fields, details = _details(text)
+        material_text = None
+    meta.update(details)
     electrical: dict[str, _FieldHit] = {}
     heading_unit_keys: dict[str, bool] = {}
     for group, key, cells, (stride, stc_offset), has_heading_unit in rows:
+        if multi and names and not group:
+            continue
         if group:
             indices = [i for i, n in enumerate(group) if selected and n.casefold() == selected.casefold()]
             if not indices:
@@ -367,4 +511,9 @@ def extract_pan(text: str, model: str | None = None) -> tuple[dict[str, _FieldHi
         }
     if not errors:
         fields.update(electrical)
-    return fields, meta
+    return PanSelection(fields, meta, material_text)
+
+
+def extract_pan(text: str, model: str | None = None) -> tuple[dict[str, _FieldHit], dict[str, Any]]:
+    selection = select_pan(text, model)
+    return selection.fields, selection.metadata

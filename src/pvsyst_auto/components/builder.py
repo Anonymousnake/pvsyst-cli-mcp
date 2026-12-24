@@ -423,7 +423,17 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
 
         pan_technol, technology_source_ids = None, []
         if component_type == "PAN":
-            pan_technol, technology_source_ids = cited_pan_technology(result["provenance"], sources, model)
+            from pvsyst_auto.components._pan_text import select_pan
+
+            material_sources = dict(sources)
+            for source_id in source_ids:
+                source = sources[source_id]
+                if source["kind"] != "manufacturer":
+                    continue
+                scoped = select_pan(source["text"], model).material_text
+                if scoped is not None:
+                    material_sources[source_id] = {**source, "title": "", "text": scoped}
+            pan_technol, technology_source_ids = cited_pan_technology(result["provenance"], material_sources, model)
         if not template_name:
             if (component_type != "OND" or "IDCMax" in binding["values"] or "NbMPPT" not in binding["values"]
                     or binding["values"]["NbMPPT"][0]["source_kind"] == "assumption"):

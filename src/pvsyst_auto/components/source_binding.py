@@ -465,6 +465,7 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
         return result
 
     accepted = {}
+    pan_selections = {}
     for index, declaration in enumerate(declarations):
         prefix = "declarations[" + str(index) + "]"
         if not isinstance(declaration, dict):
@@ -597,6 +598,20 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
                 continue
             _warn(result, field, "The source declares no applicable model; applicability is not established")
             uncertain_fields.add(field)
+
+        if "VMaxIEC" in field_specs and source.get("kind") != "assumption":
+            from pvsyst_auto.components._pan_text import select_pan
+
+            if source_id not in pan_selections:
+                pan_selections[source_id] = select_pan(source["text"], component_model or model or manufacturer_model)
+            selection = pan_selections[source_id]
+            if selection.material_text is not None:
+                hit = selection.fields.get(field)
+                if (not hit or hit[3:] != (value_token, unit_token)
+                        or excerpt_norm not in _norm_ws(hit[2])):
+                    _issue(result, field, "The cited value is not in the selected PAN model section or column; "
+                           "provide an unambiguous model-specific citation")
+                    continue
 
         if field == "temperatures.min_ambient_c" and source.get("kind") == "manufacturer":
             _warn(result, field, "A manufacturer document is cited for the design minimum ambient temperature; "

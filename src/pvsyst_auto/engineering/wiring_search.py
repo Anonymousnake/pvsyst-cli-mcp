@@ -15,6 +15,11 @@ from pvsyst_auto.validation import finite_number
 
 COUNTS = ('modules_per_string', 'module_count', 'inverter_count', 'string_count', 'available_slots', 'combiner_boxes')
 RATINGS = ('mppt_max_operating_current_a', 'mppt_max_short_circuit_current_a')
+_SEARCH_OPTIONS = {
+    'voltage_standard', 'min_ambient_c', 'min_operating_c', 'max_operating_c',
+    'min_dc_ac_ratio', 'max_dc_ac_ratio', 'capacity_tolerance_pct',
+    'beta_voc_pct_per_c', 'beta_vmp_pct_per_c', 'alpha_isc_pct_per_c',
+}
 
 
 def _field(inv, key, *, optional=False):
@@ -191,9 +196,26 @@ def solve_wiring(store, *, pan_name, ond_name, target_dc_kw, wiring, **options):
         standard = options.get('voltage_standard','IEC')
         if purpose not in ('as_built','new_design') or standard not in ('IEC','UL'):
             raise ValueError('Declare a supported design purpose and voltage standard')
+        if 'purpose' in options:
+            raise ValueError('Declare purpose only in wiring, not as a separate sizing option')
+        if purpose == 'as_built':
+            if not all(isinstance(name, str) and name.strip() for name in (pan_name, ond_name)):
+                raise ValueError('As-built reconstruction requires the installed PAN and OND file names')
+            unsupported = set(options) - _SEARCH_OPTIONS
+            for key in ('allow_asymmetric_mppt', 'slot_policy'):
+                if options.get(key) is None or options.get(key) is False:
+                    unsupported.discard(key)
+            if unsupported:
+                raise ValueError('Cannot ignore as-built constraints: ' + ', '.join(sorted(unsupported)))
+            if not any(key in wiring for key in ('module_count', 'modules_per_string', 'string_count', 'inverter_count')):
+                raise ValueError('A target alone cannot establish installed wiring. Supply as-built counts or string length')
+            audit['locked_equipment'] = {'pan_name': pan_name, 'ond_name': ond_name}
+            audit['locked_counts'] = {key: wiring[key] for key in COUNTS if key in wiring}
         e = answer['equipment'] = _equipment(store, pan_name, ond_name, standard, wiring, options, answer['assumptions'])
         if target_dc_kw is None and wiring.get('module_count'):
             target_dc_kw = wiring['module_count'] * e['module_kw']
+        if target_dc_kw is None and purpose == 'as_built' and 'modules_per_string' in wiring and 'string_count' in wiring:
+            target_dc_kw = wiring['modules_per_string'] * wiring['string_count'] * e['module_kw']
         target = _num(target_dc_kw, 'target_dc_kw', 0.000001, 1e10)
         low = _num(options.get('min_dc_ac_ratio', 0.85), 'min_dc_ac_ratio', 0.01, 2.5)
         high = _num(options.get('max_dc_ac_ratio', 1.25), 'max_dc_ac_ratio', low, 2.5)
@@ -207,8 +229,9 @@ def solve_wiring(store, *, pan_name, ond_name, target_dc_kw, wiring, **options):
         if not choices:
             raise ValueError('No connection meets all declared constraints. Inspect the string window, rejected groups and available slots')
         answer['alternatives'] = [data for key,data in choices]
-        if purpose == 'as_built' and audit['candidate_count'] != 1:
-            answer['questions'].append('Confirm modules per string, inverter count or active string count from the as-built single-line diagram')
+        if purpose == 'as_built' and (audit['candidate_count'] != 1 or 'inverter_count' not in wiring
+                                      or not ('modules_per_string' in wiring or 'string_count' in wiring)):
+            answer['questions'].append('Confirm inverter count and modules per string or active string count from the as-built single-line diagram')
             answer['status'] = 'needs_review'
         else:
             answer['recommended'] = answer['alternatives'].pop(0)
