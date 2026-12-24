@@ -16,7 +16,7 @@ from unittest.mock import patch
 from uuid import UUID, uuid4
 
 from pvsyst_auto.native.cli import batch_summary_name
-from pvsyst_auto.workflows import _batch_jobs
+from pvsyst_auto.workflows import _batch_jobs, _sweep_cache
 from pvsyst_auto.workflows._batch_jobs import TOOL_NAME, batch_job_targets, poll_batch_job
 from pvsyst_auto.workflows._sim_job_store import JobStore
 from pvsyst_auto.workflows.batch import poll_batch_sweep_job, run_batch_sweep
@@ -70,7 +70,7 @@ class FakeCLI:
                 path = self.workspace / "UserHourly" / hourly_name
                 path.parent.mkdir(exist_ok=True)
                 path.write_text("fake hourly output", encoding="utf-8")
-                hourly.append(str(path))
+                hourly.append(str(path.resolve(strict=True)))
         summary.write_bytes(("\r\n".join(rows) + "\r\n").encode("utf-8-sig"))
         if self.failure:
             raise self.failure
@@ -159,8 +159,71 @@ class BatchJobTests(unittest.TestCase):
         exported = self.wait_for_job(self.sweep("export", surrogate_top_k=1, **options)["job_id"])
         self.assertEqual(exported["status"], "completed")
         hourly = self.workspace / "UserHourly" / "requested.csv"
-        self.assertEqual(exported["artifacts"]["batch_hourly"], [str(hourly)])
+        self.assertEqual([Path(path).resolve(strict=True) for path in exported["artifacts"]["batch_hourly"]],
+                         [hourly.resolve(strict=True)])
         self.assertTrue(hourly.is_file())
+
+    def test_cache_binds_variant_and_external_shading_inputs(self):
+        self.enable_sweep_cache()
+        scene = self.workspace / "Shadings" / "Scene.SHD"
+        scene.parent.mkdir()
+        scene.write_text("original", encoding="utf-8")
+        variant = self.workspace / "Projects" / "Demo.VC0"
+        native = variant.read_text(encoding="utf-8") + "\nShdFile=Scene.SHD"
+        variant.write_text(native, encoding="utf-8")
+        options = dict(background=False, use_cache=True)
+        self.assertEqual(self.sweep("initial", **options)["cache_stored"], 2)
+        self.assertEqual(self.sweep("warm", **options)["cache_hits"], 2)
+        with patch.object(self.cli, "list_variants", return_value=["VC0", "VC1"]):
+            variant.with_suffix(".VC1").write_text(native, encoding="utf-8")
+            other = run_batch_sweep(self.cli, project="Demo.PRJ", variant="VC1", sweep_name="other",
+                                    grid={"plane_tilt": [20, 30]}, result_variables=["E_Grid"], dry_run=False, **options)
+            self.assertTrue(other.get("execution_succeeded"), other)
+        scene.write_text("changed", encoding="utf-8")
+        self.assertTrue(self.sweep("changed", **options).get("execution_succeeded"))
+        scene.unlink()
+        for name in ("unresolved", "still_unresolved"):
+            result = self.sweep(name, **options)
+            self.assertTrue(result.get("execution_succeeded"))
+            self.assertNotIn("cache_stored", result)
+
+    def test_cache_rechecks_inputs_after_loading_metrics(self):
+        self.enable_sweep_cache()
+        options = dict(background=False, use_cache=True)
+        self.sweep("original", **options)
+        load = _sweep_cache.load_cached_scenario
+
+        def change_weather(*args):
+            record = load(*args)
+            (self.workspace / "Meteo" / "Demo.MET").write_text("replaced", encoding="utf-8")
+            return record
+
+        with patch.object(_sweep_cache, "load_cached_scenario", side_effect=change_weather):
+            result = self.sweep("race", **options)
+        self.assertTrue(result.get("execution_succeeded"), result)
+        self.assertEqual(self.cli.calls, 2)
+
+    def test_untrusted_cache_records_miss_instead_of_being_ranked(self):
+        self.enable_sweep_cache()
+        options = dict(background=False, use_cache=True)
+        self.sweep("initial", **options)
+        cache_dir = _sweep_cache.get_sweep_cache_dir(self.workspace)
+        record_path = next(cache_dir.glob("*.json"))
+        for name, replacement in (("schema", {"schema": 999}),
+                                  ("extra", {"metrics": {"E_Grid": 1, "PR": 123}}),
+                                  ("overflow", {"metrics": {"E_Grid": 10 ** 400}})):
+            with self.subTest(name=name):
+                record = json.loads(record_path.read_text(encoding="utf-8"))
+                record_path.write_text(json.dumps({**record, **replacement}), encoding="utf-8")
+                self.assertTrue(self.sweep(name, **options).get("execution_succeeded"))
+
+    def test_contradicted_warm_metrics_are_not_reused_after_a_partial_miss(self):
+        self.enable_sweep_cache()
+        options = dict(background=False, use_cache=True)
+        self.sweep("initial", **options)
+        result = self.sweep("conflict", grid={"plane_tilt": [20, 20, 40]}, **options)
+        self.assertEqual(result["status"], "needs_review")
+        self.assertTrue(self.sweep("recheck", **options).get("execution_succeeded"))
 
     def test_screened_sweeps_preserve_native_warnings_and_only_report_written_files(self):
         self.enable_sweep_cache()

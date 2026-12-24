@@ -706,16 +706,19 @@ def run_batch_sweep(
                 )
 
             def cache_completed(response):
-                if not cache_fps or response.get("status") != "completed" or response.get("warnings"):
+                if not cache_fps:
                     return
-                from pvsyst_auto.workflows._sweep_cache import persist_sweep_cache, sweep_fingerprints
+                from pvsyst_auto.workflows._sweep_cache import invalidate_sweep_cache, persist_sweep_cache, sweep_fingerprints
                 if cache_fps == sweep_fingerprints(cli, proj, var, expanded, res_vars, log_level=log_level):
                     try:
+                        if response.get("status") != "completed" or response.get("warnings"):
+                            invalidate_sweep_cache(workspace, cache_fps)
+                            return
                         response["cache_stored"] = persist_sweep_cache(
-                            Path(cli.workspace), fingerprints=cache_fps, final_result=response, expanded=expanded,
+                            workspace, fingerprints=cache_fps, final_result=response, expanded=expanded,
                         )
                     except OSError as exc:
-                        response["warnings"].append(f"Could not save all sweep cache entries ({type(exc).__name__}).")
+                        response["warnings"].append(f"Could not update all sweep cache entries ({type(exc).__name__}).")
 
             def execute_batch(base_result: dict[str, Any]) -> dict[str, Any]:
                 # This is the worker's business lock, not the shared job registry lock.

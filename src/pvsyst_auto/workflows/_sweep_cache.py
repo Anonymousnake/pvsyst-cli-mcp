@@ -13,11 +13,12 @@ import math
 import os
 import re
 from pathlib import Path
+import sys
 import tempfile
 import time
 from typing import Any
 
-from pvsyst_auto.project.paths import workspace_state_dir
+from pvsyst_auto.project.paths import get_sweep_cache_dir
 from pvsyst_auto._accel import EXPECTED_RUST_CORE_VERSION
 
 _CACHE_SUBDIR = "sweep_cache"
@@ -30,9 +31,6 @@ def _valid_fingerprint(fingerprint: Any) -> bool:
     return isinstance(fingerprint, str) and bool(_FINGERPRINT_RE.fullmatch(fingerprint))
 
 
-from pvsyst_auto.project.paths import get_sweep_cache_dir
-
-
 def compute_scenario_fingerprint(
     *,
     variant_bytes: bytes,
@@ -41,11 +39,15 @@ def compute_scenario_fingerprint(
     weather_hashes: dict[str, str] | None = None,
     cli_version: str = "",
     log_level: int | None = 3,
+    project: str = "",
+    variant: str = "",
+    formatted: dict[str, str] | None = None,
 ) -> str:
     """Compute a deterministic SHA-256 fingerprint for one parametric PVsystCLI scenario."""
     norm_vc = b"\n".join(line.rstrip(b"\r") for line in variant_bytes.splitlines())
     payload = {
-        "schema": 5, "solver": EXPECTED_RUST_CORE_VERSION,
+        "schema": 6, "solver": EXPECTED_RUST_CORE_VERSION,
+        "project": project, "variant": variant, "formatted": formatted,
         "cli_version": str(cli_version or ""),
         "log_level": log_level,
         "vc_sha256": hashlib.sha256(norm_vc).hexdigest(),
@@ -66,15 +68,24 @@ def load_cached_scenario(workspace: Path, fingerprint: str) -> dict[str, Any] | 
         return None
     try:
         data = json.loads(cache_path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or data.get("fingerprint") != fingerprint or "metrics" not in data:
+        if (not isinstance(data, dict) or data.get("schema") != 1
+                or data.get("fingerprint") != fingerprint or "metrics" not in data):
             return None
         try:
             os.utime(cache_path, None)
         except OSError:
             pass
         return data
-    except (OSError, json.JSONDecodeError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
+
+
+def invalidate_sweep_cache(workspace: Path, fingerprints: list[str]) -> None:
+    """Retire prior readings when a fresh batch could not confirm them."""
+    cache_dir = get_sweep_cache_dir(workspace)
+    for fingerprint in set(fingerprints):
+        if _valid_fingerprint(fingerprint):
+            (cache_dir / f"{fingerprint}.json").unlink(missing_ok=True)
 
 
 def _evict_cache_if_needed(cache_dir: Path, *, max_entries: int = _MAX_CACHE_ENTRIES, max_bytes: int = _MAX_CACHE_BYTES) -> None:
@@ -223,8 +234,11 @@ def _variant_fingerprint_context(cli: Any, proj: str, var: str) -> tuple[bytes, 
     refs = []
     for blob in blobs:
         for line in blob.decode("utf-8-sig").splitlines():
-            name = line.partition("=")[2].strip()
+            field, _, value = line.partition("=")
+            name = value.strip()
             if name:
+                if field.strip().casefold() in ("shdfile", "ombragefile", "shadingfile") and Path(name).suffix.lower() != ".shd":
+                    raise ValueError("Unresolved native shading file")
                 refs.append(name)
     deps = _collect_input_hashes(ws, refs)
     try:
@@ -244,8 +258,10 @@ def sweep_fingerprints(cli, proj, var, expanded, res_vars, *, log_level: int | N
         deps.update(_collect_input_hashes(Path(cli.workspace), params))
         if not {".met", ".sit", ".pan", ".ond"}.issubset({Path(k).suffix.lower() for k in deps}):
             return []
-        return [compute_scenario_fingerprint(variant_bytes=native, scenario_params=sc, result_variables=res_vars,
-                                             weather_hashes=deps, cli_version=version, log_level=log_level) for sc in params]
+        return [compute_scenario_fingerprint(
+            variant_bytes=native, scenario_params=values, result_variables=res_vars, weather_hashes=deps,
+            cli_version=version, log_level=log_level, project=proj, variant=var, formatted=row.get("formatted"),
+        ) for row, values in zip(expanded, params)]
     except (ValueError, OSError):
         return []
 
@@ -277,12 +293,16 @@ def try_serve_cached_sweep(
                 or any(k not in res_vars or not isinstance(u, str) for k, u in hit["units"].items())
                 or (units is not None and hit["units"] != units)
                 or not isinstance(hit.get("metrics"), dict)
-                or any(type(hit["metrics"].get(k)) not in (int, float) or not math.isfinite(hit["metrics"][k]) for k in res_vars)):
+                or hit["metrics"].keys() != set(res_vars)
+                or any(type(value) not in (int, float) or not -sys.float_info.max <= value <= sys.float_info.max
+                       for value in hit["metrics"].values())):
             return None, fps
         units = hit["units"]
         sid = str(sc.get("id") or sc.get("sim_id"))
         parsed_scenarios.append({"id": sid, "values": dict(hit["metrics"]), "hourly_file": "", "error": ""})
 
+    if fps != sweep_fingerprints(cli, proj, var, expanded, res_vars, log_level=log_level):
+        return None, []
     ranked = rank_fn({"scenarios": parsed_scenarios}, expanded, sort_by=sort_metric, sort_descending=sort_descending)
     c_status = (
         "completed" if ranked["ranked_scenarios"] and not ranked["failed_scenarios"]
