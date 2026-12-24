@@ -22,11 +22,17 @@ def submission_issues(parsed, planned, columns, descriptors):
                       ("duplicate", {sid for sid, n in counts.items() if n > 1})):
         if ids:
             issues.append(f"{kind} batch IDs: {', '.join(sorted(ids))}")
+    seen = {}
     for row in rows:
         sid = row["id"]
         if sid not in expected or row.get("error"):
             continue
         values = row["values"]
+        # Identical native inputs share one cache entry. Never choose between conflicting readings.
+        params = tuple(expected[sid]["formatted"].items())
+        prior = seen.setdefault(params, row)
+        if prior["values"] != values:
+            issues.append(f"{prior['id']} and {sid}: identical parameters returned conflicting results")
         for key in columns:
             if values.get(key) is None or not math.isfinite(values[key]):
                 issues.append(f"{sid}: missing or invalid {key}")

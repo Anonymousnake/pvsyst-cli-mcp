@@ -40,12 +40,14 @@ def compute_scenario_fingerprint(
     result_variables: list[str] | tuple[str, ...],
     weather_hashes: dict[str, str] | None = None,
     cli_version: str = "",
+    log_level: int | None = 3,
 ) -> str:
     """Compute a deterministic SHA-256 fingerprint for one parametric PVsystCLI scenario."""
     norm_vc = b"\n".join(line.rstrip(b"\r") for line in variant_bytes.splitlines())
     payload = {
-        "schema": 3, "solver": EXPECTED_RUST_CORE_VERSION,
+        "schema": 4, "solver": EXPECTED_RUST_CORE_VERSION,
         "cli_version": str(cli_version or ""),
+        "log_level": log_level,
         "vc_sha256": hashlib.sha256(norm_vc).hexdigest(),
         "params": {str(k): scenario_params[k] for k in sorted(scenario_params)},
         "vars": [str(v) for v in result_variables],
@@ -230,7 +232,7 @@ def _variant_fingerprint_context(cli: Any, proj: str, var: str) -> tuple[bytes, 
     return b"\n---VC---\n".join(blobs), deps, version
 
 
-def sweep_fingerprints(cli, proj, var, expanded, res_vars):
+def sweep_fingerprints(cli, proj, var, expanded, res_vars, *, log_level: int | None = 3):
     from pvsyst_auto.workflows.progress import _collect_input_hashes
     try:
         native, deps, version = _variant_fingerprint_context(cli, proj, var)
@@ -241,7 +243,7 @@ def sweep_fingerprints(cli, proj, var, expanded, res_vars):
         if not {".met", ".sit", ".pan", ".ond"}.issubset({Path(k).suffix.lower() for k in deps}):
             return []
         return [compute_scenario_fingerprint(variant_bytes=native, scenario_params=sc, result_variables=res_vars,
-                                             weather_hashes=deps, cli_version=version) for sc in params]
+                                             weather_hashes=deps, cli_version=version, log_level=log_level) for sc in params]
     except (ValueError, OSError):
         return []
 
@@ -258,9 +260,10 @@ def try_serve_cached_sweep(
     base_result: dict[str, Any],
     preflight_warnings: list[str],
     rank_fn: Any,
+    log_level: int | None = 3,
 ) -> tuple[dict[str, Any] | None, list[str]]:
     """Return ``(cached_result, fingerprints)``; cached_result is non-None when 100% of scenarios hit cache."""
-    fps = sweep_fingerprints(cli, proj, var, expanded, res_vars)
+    fps = sweep_fingerprints(cli, proj, var, expanded, res_vars, log_level=log_level)
     if not fps:
         return None, []
     parsed_scenarios: list[dict[str, Any]] = []

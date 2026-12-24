@@ -100,7 +100,7 @@ class BatchJobTests(unittest.TestCase):
     def pointer(self, name):
         return self.workspace / "UserBatch" / f"{name}_job.json"
 
-    def test_auto_batch_reuses_metrics_but_honors_named_hourly_exports(self):
+    def enable_sweep_cache(self):
         self.cli.version = lambda: "PVsystCLI 8.1.7 (rev. 49382)"
         for name, contents in {
             "Projects/Demo.PRJ": "SiteFile=Demo.SIT\nMeteoFileName=Demo.MET",
@@ -111,22 +111,53 @@ class BatchJobTests(unittest.TestCase):
             path = self.workspace / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(contents, encoding="utf-8")
+        state = TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        env = patch.dict(os.environ, {"PVSYST_STATE_DIR": state.name})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_auto_batch_reuses_metrics_but_honors_named_hourly_exports(self):
+        self.enable_sweep_cache()
         scenarios = [{"plane_tilt": tilt} for tilt in (10, 20, 30, 40)]
         options = dict(background=None, use_cache=True, grid=None, scenarios=scenarios)
-        with TemporaryDirectory() as state, patch.dict(os.environ, {"PVSYST_STATE_DIR": state}):
-            first = self.wait_for_job(self.sweep("first", **options)["job_id"])
-            self.assertEqual(first["status"], "completed")
-            cached = self.sweep("repeat", **options)
+        first = self.wait_for_job(self.sweep("first", **options)["job_id"])
+        self.assertEqual(first["status"], "completed")
+        for name in ("first", "repeat"):
+            cached = self.sweep(name, **options)
             self.assertEqual(cached["cache_hits"], 4)
             self.assertFalse(cached["cli_invoked"])
             self.assertEqual(cached["best_scenario"], first["best_scenario"])
             self.assertEqual(cached["artifacts"], {})
-            scenarios[0]["hourly_file"] = "requested.csv"
-            exported = self.wait_for_job(self.sweep("export", surrogate_top_k=1, **options)["job_id"])
-            self.assertEqual(exported["status"], "completed")
-            hourly = self.workspace / "UserHourly" / "requested.csv"
-            self.assertEqual(exported["artifacts"]["batch_hourly"], [str(hourly)])
-            self.assertTrue(hourly.is_file())
+        self.assertEqual(self.sweep("first", sort_descending=False, **options)["status"], "blocked")
+        self.assertEqual(self.wait_for_job("first"), first)
+        for invalid in ("wrong;column.csv", " leading.csv"):
+            scenarios[0]["hourly_file"] = invalid
+            self.assertEqual(self.sweep("invalid", **options)["status"], "blocked")
+        scenarios[0]["hourly_file"] = "requested.csv"
+        exported = self.wait_for_job(self.sweep("export", surrogate_top_k=1, **options)["job_id"])
+        self.assertEqual(exported["status"], "completed")
+        hourly = self.workspace / "UserHourly" / "requested.csv"
+        self.assertEqual(exported["artifacts"]["batch_hourly"], [str(hourly)])
+        self.assertTrue(hourly.is_file())
+
+    def test_sweep_cache_respects_native_log_level(self):
+        self.enable_sweep_cache()
+        for level in (0, 1, 2, None, 3):
+            opts = dict(background=False, use_cache=True, log_level=level)
+            first = self.sweep(f"level_{level}", **opts)
+            self.assertTrue(first["execution_succeeded"])
+            self.assertEqual(self.sweep(f"repeat_{level}", **opts)["cache_hits"], 2)
+        self.assertEqual(self.sweep("invalid", background=False, use_cache=True, log_level=99)["status"], "blocked")
+
+    def test_conflicting_results_for_identical_inputs_cannot_be_ranked_or_reused(self):
+        self.enable_sweep_cache()
+        for name in ("initial", "repeat"):
+            result = self.sweep(name, grid={"plane_tilt": [20, 20]}, background=False, use_cache=True)
+            self.assertEqual(result["status"], "needs_review")
+            self.assertIsNone(result["best_scenario"])
+            self.assertEqual(result["recommendation_scope"], "none")
+            self.assertIn("conflicting", result["issues"][0])
 
     def test_sync_background_result_parity_and_both_polling_keys(self):
         direct = self.sweep("direct", background=False)

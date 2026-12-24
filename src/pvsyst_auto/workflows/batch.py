@@ -306,6 +306,8 @@ def _expand_scenarios(
                 hourly_name = f"{sweep_stem}_SIM_{idx}.CSV"
             if hourly_name:
                 safe_filename(hourly_name, ".csv")
+                if ";" in hourly_name or hourly_name != hourly_name.strip():
+                    raise ValueError("Scenario hourly_file must not contain semicolons or start with whitespace")
                 if hourly_name.casefold() in seen_hourly:
                     raise ValueError(f"Duplicate scenario hourly_file: {hourly_name}")
                 seen_hourly.add(hourly_name.casefold())
@@ -502,6 +504,7 @@ def run_batch_sweep(
         try:
             proj = project_name(project)
             var = variant_id(variant)
+            PVsystCLI._log_level(log_level)
             if proj not in cli.list_projects() or var not in cli.list_variants(proj):
                 raise ValueError(f"Project {proj} and variant {var} must exist in the workspace")
 
@@ -609,17 +612,32 @@ def run_batch_sweep(
             if dry_run:
                 return result
 
+            workspace = Path(cli.workspace)
+            job_path = workspace.resolve(strict=True) / "UserBatch" / f"{sweep_name}_job.json"
             # Optional cross-run SHA-256 sweep cache lookup under PVSYST_STATE_DIR/sweep_cache
             cache_fps: list[str] = []
             if use_cache and not hourly_names:
                 from pvsyst_auto.workflows._sweep_cache import try_serve_cached_sweep
                 cached_res, cache_fps = try_serve_cached_sweep(
                     cli, proj=proj, var=var, expanded=expanded, res_vars=res_vars,
-                    sort_metric=sort_metric, sort_descending=sort_descending,
+                    sort_metric=sort_metric, sort_descending=sort_descending, log_level=log_level,
                     base_result=result, preflight_warnings=preflight_warnings, rank_fn=rank_batch_scenarios,
                 )
                 if cached_res is not None:
-                    return cached_res
+                    # A legacy sweep name must never resolve to a different result when polled.
+                    if not job_path.exists():
+                        if eff_background:
+                            check_new_artifacts()
+                        return cached_res
+                    previous = poll_batch_job(workspace, sweep_name)
+                    if previous.get("status") != "running" or not eff_background:
+                        fields = ("status", "project", "variant", "result_variables", "sort_by",
+                                  "sort_descending", "planned_scenarios", "ranked_scenarios")
+                        if (any(previous.get(key) != cached_res[key] for key in fields)
+                                or previous.get("warnings") != result["warnings"]):
+                            raise ValueError("Batch job has different results; choose a fresh sweep_name")
+                        return cached_res
+                    # Active retries must go through the normal reservation and deduplication checks.
 
             # Optional two-stage surrogate coarse screening -> Top-K real CLI verification
             if will_surrogate and not eff_background:
@@ -659,7 +677,7 @@ def run_batch_sweep(
                 if not cache_fps or response.get("status") != "completed" or response.get("warnings"):
                     return
                 from pvsyst_auto.workflows._sweep_cache import persist_sweep_cache, sweep_fingerprints
-                if cache_fps == sweep_fingerprints(cli, proj, var, expanded, res_vars):
+                if cache_fps == sweep_fingerprints(cli, proj, var, expanded, res_vars, log_level=log_level):
                     try:
                         response["cache_stored"] = persist_sweep_cache(
                             Path(cli.workspace), fingerprints=cache_fps, final_result=response, expanded=expanded,
@@ -698,8 +716,6 @@ def run_batch_sweep(
                     return final_res
 
             if eff_background:
-                workspace = Path(cli.workspace)
-                job_path = workspace.resolve(strict=True) / "UserBatch" / f"{sweep_name}_job.json"
                 targets = batch_job_targets(
                     workspace, sweep_name=sweep_name, params_path=params_path,
                     summary_path=summary_path, rvt_path=rvt_path, job_meta_path=job_path,
