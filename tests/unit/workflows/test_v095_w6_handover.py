@@ -158,6 +158,9 @@ class MeterConclusionTests(unittest.TestCase):
 
     def test_missing_conflicting_and_unverified_evidence_cannot_be_upgraded_by_billing(self):
         for change in ({"field_validation_eligible": False}, {"field_validation": None}, {"physical_coverage": {}},
+                       {"simulation": {}}, {"physical_coverage": {"status": "verified_export_coverage", "id": "branch"}},
+                       {"field_validation": {**_assessment()["field_validation"], "reasons": ["weather_year_mismatch"]}},
+                       {"field_validation": {**_assessment()["field_validation"], "monthly": []}},
                        {"simulation": {"annual_complete": False}}, {"field_validation": {"status": "descriptive_only"}},
                        {"physical_coverage": {"status": "declared_match", "kind": "inverter"}, "boundary": "inverter_ac",
                         "simulation": {"column": "EOutInv"}}):

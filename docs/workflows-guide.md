@@ -212,6 +212,21 @@ Year;Month;Day;Hour;GHI;Tamb;DHI
 
 默认 `simulation_step_minutes=60`，`interval_minutes=60`。双方步长必须整除比较区间，比较区间必须整除一小时。功率按区间均值积分，电量按区间合计。查看 `meter_comparison.paired_intervals`、`coverage_fraction`、`paired_gaps` 和 `meter.excluded_samples_by_reason`。`metrics.bias_kwh` 是每个配对区间的平均仿真减实测，`mae_kwh` 和 `rmse_kwh` 单位也是 kWh。若 `status="no_complete_pairs"`，指标为空。报告误差时需同时给出计量点与有效覆盖率。
 
+只比较配对时段时不需要声明现场验证条件。若要评估现场误差，请在 `meter_comparison` 中另加以下字段，并按实际情况填写。例中电表覆盖全站逆变器交流输出，不是其中一台逆变器。支路数据需使用已核验覆盖范围的独立导出，不能按台数分摊全站电量。
+
+```json
+{
+  "simulation_scope": {"kind": "project", "id": "Plant"},
+  "meter_scope": {"kind": "project", "id": "Plant"},
+  "field_evidence": {
+    "meter_boundary": "inverter_ac", "weather_source": "measured", "weather_year": 2015,
+    "outages": "included", "curtailment": "none"
+  }
+}
+```
+
+`outages` 和 `curtailment` 分别声明停机、限电时段的处理方式：`none` 表示没有此类事件，`included` 表示保留，`excluded` 需要实际的质量筛选记录，未核实则用 `unknown`。`field_validation` 返回有效覆盖率、逐月有符号偏差、nRMSE 及判定原因。偏差以实测为基准，正值表示仿真偏高。只有计量边界匹配、气象为同期实测、仿真覆盖完整自然年、每月有有效配对且缺口与事件处理可解释，才可得到 `assessed`。`descriptive_only` 仅描述配对样本；没有有效配对为 `not_assessed`。年度偏差为空时不能用配对样本偏差代替。上述状态不代表独立认证，账单结算结果也不能提升现场验证等级。
+
 ### MCP 客户端检查
 
 `pvsyst_capabilities` 查询仿真命令用 `command="run-simulation"`。`pvsyst_run_simulation` 的日期用点分隔，例如 `start_date="2025.01.01"`、`end_date="2025.12.31"`。以下示例适用本次验证的 Python MCP SDK 2.2.0，`session` 已初始化，超时传数值秒。

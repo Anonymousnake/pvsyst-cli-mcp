@@ -189,6 +189,18 @@ class SourceTests(unittest.TestCase):
                 self.assertEqual({fact["source"]["source_id"] for fact in cited}, {"summary", "other"})
                 self.assertEqual(len(cited), len(other.splitlines()) + 1)
 
+    def test_revisions_quantify_inventory_conflict_without_selecting_a_feeder(self):
+        inventory = {"id": "list", "kind": "schedule", "stage": "as_built", "revision": "B",
+                     "text": "Module model: Lab580\nModule STC power: 580 Wp\nModule count: 40"}
+        spec, report = self.resolve(inventory, _sld("installed", "INV1/MPPT1: 2 x 20", stage="as_built", revision="B"),
+                                    _sld("old", "Module count: 60\nINV1/MPPT1: 3 x 20", stage="design", revision="A"))
+        self.assertNotIn("subarrays", spec)
+        impacts = {row["field"]: row for row in report["conflict_impacts"]}
+        self.assertNotIn("select_sources", impacts["feeder_summary"]["resolution"])
+        choices = impacts["module_count"]["impact_scenarios"]
+        self.assertEqual({row["source_id"]: row["installed_dc_kw"] for row in choices}, {"list": 23.2, "old": 34.8})
+        self.assertEqual({row["rating_fact_id"] for row in choices}, {report["resolved"]["module.pnom_wp"]})
+
     def test_feeder_does_not_mask_a_string_connected_to_two_inputs(self):
         spec, report = self.resolve(
             _sld("summary", "INV1/MPPT1: 1 x 20\nINV1/MPPT2: 1 x 20"),

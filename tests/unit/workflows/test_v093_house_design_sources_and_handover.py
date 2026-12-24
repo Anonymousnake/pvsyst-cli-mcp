@@ -307,6 +307,8 @@ class HouseDesignSourcesBridgeTests(unittest.TestCase):
         ok_req = {
             "purpose": "as_built",
             "new_project": "AsBuiltRoof.PRJ",
+            "pan_name": self.pan_name,
+            "ond_name": self.ond_name,
             "variant_name": "VC0",
             "year": 2024,
             "site_name": "S.SIT",

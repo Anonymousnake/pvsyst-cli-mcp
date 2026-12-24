@@ -29,7 +29,10 @@ Call `pvsyst_simulate_design` with this request to inspect the documents without
 }
 ```
 
+- Label each source with `stage` (`design` or `as_built`) and `revision` when known. These labels preserve provenance, not precedence. Resolve conflicting drawings explicitly. For **every** located excerpt, including scanned PDFs, first inspect the document without excerpts and copy `sources[].sha256` into that source. If the file changes, inspect and transcribe it again. The digest binds the bytes, not the accuracy of the transcription.
 - Use literal table headings such as `group,module count,modules per string` or `group,string,inverter,mppt`. For equal-length strings, `equal string lengths=1` permits an exact division of the module count by the string count. A nonintegral or ambiguous allocation needs clarification. Excel reads the named sheet or up to 16 visible sheets. Formulas and external workbook links are rejected. The limit is 6,001 rows per sheet, 128 columns, 60,000 cells, 32 MiB decompressed.
+- `INV1/MPPT1: 2 x 20` describes two strings of 20 modules. A matching pair of individual links corroborates that feeder instead of adding two more strings. Confirm ambiguous or missing port numbers before execution. The delivery file `engineering/assumptions.json` includes `design_facts.fact_index` under `assumptions_and_gaps` to trace decisions and conflicts without disclosing raw source documents. Check `fact_index_incomplete` before relying on the index.
+- A declared installed AC capacity differing by more than 1% from the fleet nameplate blocks execution independently of any grid export limit. A sourced design minimum temperature feeds cold-Voc checks; an incompatible explicit value blocks sizing. On roofs an omitted parapet height can be filled from evidence, while an explicit zero cannot.
 - Review `design_facts.group_briefs` for multiple groups, then provide `group` to scope the next request. A group can include facts from common documents. `project_input` is an inspection aid. Keep the original bundle in the request to preserve evidence. `inspected` indicates successful extraction. Read `questions` before design preflight.
 - For a drawing image, first inspect its path to obtain `sources[].sha256`. Have the client vision model read the image and supply that `sha256` plus `excerpts` with `page=1`, a precise `region` and labelled text. Use one line per connection, e.g. `String S1 -> INV1/MPPT 1`. For a scanned PDF use its actual page number. The adapter verifies identities, quantities and contradictions. A hash binds a transcription to the image but cannot confirm visual accuracy. An unresolved image or scanned single-line page blocks execution.
 - PRJ contributes site and weather names. A readable, single-subarray, fixed-plane VCx supplies orientation, native electrical grouping and component filenames. Supply the matching PAN/OND in the workspace. Native grouping describes the model, not a survey of the installed terminals. Keep other engineering choices explicit.
@@ -68,7 +71,7 @@ Use this input with `pvsyst_suggest_sizing`. Both files must exist in the local 
   "max_operating_c": 75, "min_dc_ac_ratio": 0.80, "max_dc_ac_ratio": 1.2,
   "wiring": {
     "purpose": "as_built", "module_count": 48, "inverter_count": 1,
-    "string_count": 4, "available_slots": 48,
+    "string_count": 4, "modules_per_string": 12, "available_slots": 48,
     "mppt_max_operating_current_a": 33, "mppt_max_short_circuit_current_a": 53,
     "rating_reference": "Example uniform input ratings for two identical ports"
   }
@@ -76,6 +79,8 @@ Use this input with `pvsyst_suggest_sizing`. Both files must exist in the local 
 ```
 
 The same `wiring` object is available under `pvsyst_simulate_design.spec` for a fixed array with explicit component filenames. Put temperatures, voltage standard and ratio constraints in `auto_sizing`. The result identifies the requested target and actual integral capacity. A supplied as-built module count can determine the exact target. With multiple feasible as-built layouts the assistant withholds a recommendation and asks for a discriminating quantity. No project is written until a unique solution is available. `new_design` ranks feasible layouts by absolute capacity error, inverter count, distance from 1.1 DC/AC, minimum relative voltage margin and then series and parallel counts. Up to three solutions are shown including the recommendation. The search is restricted to homogeneous, fully populated hardware, 100 modules per string, 100 parallel strings per port and 10,000 physical inverters. For mixed or uneven loads use [network sizing](physical-network.md) or explicit groups. Combiner counts constrain the possible connections. Individual conductors and terminal maps are not inferred.
+
+For `as_built` simulation, lock the installed PAN and OND and supply the installed wiring, not just a target capacity. A constrained search must preserve the actual string length, module or string count, inverter count and port loading. For rooftop synthesis supply explicit matching `subarrays` or use the existing project and variant. Do not substitute a new layout to make an infeasible installed design pass.
 
 ## CIS modules and wiring loss
 

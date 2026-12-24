@@ -27,7 +27,7 @@ _RANK1_FIELDS = frozenset({
 _RANK2_EXACT = frozenset({"module", "inverter", "device_check", "design_min_temp_c"})
 _RANK3_EXACT = frozenset({
     "module_count", "modules_per_string", "string_count", "inverter_count", "used_mppt_count",
-    "strings_per_mppt", "string_connection", "subarrays", "wiring", "network", "routed_network",
+    "strings_per_mppt", "string_connection", "feeder_summary", "subarrays", "wiring", "network", "routed_network",
     "placement", "losses.dc_wiring_loss_pct", "losses.dc_wiring", "dc_wiring_equivalent_mohm", "loss_model",
 })
 _DESIGN_EFFECTS = {
@@ -37,6 +37,7 @@ _DESIGN_EFFECTS = {
     "module_count": "Changes installed DC capacity, string topology, and required area.",
     "modules_per_string": "Changes string operating/open-circuit voltage and MPPT window compliance.",
     "string_count": "Changes DC parallel current, subarray balance, and total DC capacity.",
+    "feeder_summary": "Changes the string count, DC capacity and current on the affected MPPT input.",
     "inverter.nominal_ac_kw": "Changes inverter AC capacity, DC/AC ratio, and clipping losses.",
     "inverter.max_dc_voltage_v": "Affects cold-weather string open-circuit voltage safety compliance.",
 }
@@ -283,7 +284,7 @@ def _rule_weather_vs_meter_year(spec: dict[str, Any], report: dict[str, Any], va
     )
 
 
-def _rule_enrich_conflicts(report: dict[str, Any], prior_conflicts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _rule_enrich_conflicts(report: dict[str, Any], prior_conflicts: list[dict[str, Any]], values: dict) -> list[dict[str, Any]]:
     by_id = {fact["id"]: fact for fact in report.get("facts", ()) if isinstance(fact, dict) and "id" in fact}
     enriched: list[dict[str, Any]] = []
     for conflict in prior_conflicts:
@@ -317,9 +318,16 @@ def _rule_enrich_conflicts(report: dict[str, Any], prior_conflicts: list[dict[st
             "source_id": (f.get("source") or {}).get("source_id") or f.get("status") or f["id"], "fact_id": f["id"],
             "field": f.get("field"), "value": f.get("value"), "unit": f.get("unit", ""), "design_effect": effect,
         } for f in cited]
+        rating = values.get("module.pnom_wp")
+        if field == "module_count" and rating:
+            for scenario in scenarios:
+                if scenario["field"] == "module_count":
+                    scenario.update(installed_dc_kw=round(scenario["value"] * rating["value"] / 1000, 9),
+                                    rating_fact_id=rating["id"])
         resolution = (
             f"Choose the authoritative source via design_sources.select_sources['{field}'] (candidates: {', '.join(source_ids)})."
-            if len(source_ids) >= 2 else f"Reconcile conflicting evidence for '{field}' or confirm actual wiring before simulation."
+            if len(source_ids) >= 2 and field not in {"string_connection", "feeder_summary"}
+            else f"Reconcile conflicting evidence for '{field}' or confirm actual wiring before simulation."
         )
         enriched.append(_impact(
             "cross_source_conflict", field, str(conflict.get("message") or f"Unresolved conflict on {field}."),
@@ -417,7 +425,7 @@ def analyze_conflict_impacts(spec: dict[str, Any], report: dict[str, Any], value
         _rule_inverter_vs_ac_capacity(report, values),
         _rule_inverter_vs_grid(report, values), _rule_weather_vs_meter_year(spec, report, values),
     ) if e is not None]
-    impacts.extend(_rule_enrich_conflicts(report, prior_conflicts))
+    impacts.extend(_rule_enrich_conflicts(report, prior_conflicts, values))
     _warn_sld_scale_mismatch(spec, report, values)
     _warn_clean_dxf(report)
     report["conflict_impacts"] = impacts

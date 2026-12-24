@@ -62,9 +62,12 @@ jobs:
       - name: Integration tests (zero skips)
         run: python scripts/ci_checks.py --workers auto --report dist/ci-report.json
       - name: Unit tests (deduplicated from CI checks)
+        shell: bash
         env:
           PVSYST_TEST_INSTALLED: '1'
-        run: python scripts/run_tests.py --suite unit --exclude-ci-checks --workers auto --timings 10
+        run: |
+          python scripts/run_tests.py --suite unit --exclude-ci-checks --workers auto --timings 10 2>&1 | tee unit.log
+          if grep -Eq 'skipped=[1-9]' unit.log; then exit 1; fi
       - uses: actions/upload-artifact@v7
         if: always() && !inputs.release_wheels
         with:
@@ -109,6 +112,7 @@ jobs:
           for group in (
               'tests.unit.components.test_v093_pdf_multicolumn_datasheets',
               'tests.unit.workflows.test_v093_multisource_extraction.LayoutAwarePdfTests',
+              'tests.unit.workflows.test_v095_w1_sources.SourceTests',
               'tests.unit.workflows.test_v094_blind_m4_fixes.Blind036DerivedIdcMaxTests.'
               'test_userdata_pdf_uses_selected_model_and_not_short_circuit_rating',
           ):

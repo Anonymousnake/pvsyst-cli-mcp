@@ -148,6 +148,13 @@ def pvsyst_optimize_variant(
     )
 
 
+def _house_request(spec: HouseTaskRequest) -> dict:
+    request = spec.model_dump(exclude_none=True)
+    if spec.design_sources and spec.electrical_basis and "min_ambient_temp_c" not in spec.electrical_basis.model_fields_set:
+        request["electrical_basis"].pop("min_ambient_temp_c", None)
+    return request
+
+
 def _run_house_task_sync(
     current,
     store,
@@ -161,9 +168,15 @@ def _run_house_task_sync(
 ) -> dict:
     from pvsyst_auto.workflows.house import run_house_task
 
-    request = spec.model_dump(exclude_none=True)
+    request = _house_request(spec)
     delivery = request.pop("delivery_zip", None)
     source_report = None
+    if spec.design_sources is None and spec.purpose == "as_built":
+        from pvsyst_auto.workflows._house_sources import resolve_house_design_sources
+        request, locks = resolve_house_design_sources(store, request)
+        if locks.get("issues"):
+            return {"status": "blocked", "stage": "as_built", "dry_run": dry_run,
+                    "native_consumption_verified": False, "issues": locks["issues"]}
     if spec.design_sources is not None:
         if spec.design_sources.inspect_only and delivery is not None:
             raise ValueError("Delivery requires an executable project design")
@@ -261,7 +274,7 @@ def pvsyst_run_house_task(
         from pvsyst_auto.workflows._sim_jobs import house_job_targets, submit_sim_job
 
         req_payload = {
-            "spec": spec.model_dump(exclude_none=True),
+            "spec": _house_request(spec),
             "dry_run": False, "confirm": True, "resume": resume,
             "retry_simulation": retry_simulation, "verbose": verbose,
         }
@@ -599,13 +612,13 @@ def _simulate_design_sync(
         if device_options['mode'] != 'require' or device_result['status'] == 'blocked':
             return device_result
         input_report = bind_check(variant_store(), spec_dict, input_report, device_result)
-    if spec.subarrays is not None and spec.auto_sizing is not None:
+    if input_report is None and spec.subarrays is not None and spec.auto_sizing is not None:
         auto_unset = spec.auto_sizing.model_dump(exclude_unset=True, exclude_none=True)
         if auto_unset:
             spec_dict["auto_sizing"] = auto_unset
         else:
             spec_dict.pop("auto_sizing", None)
-    elif spec.auto_sizing is not None:
+    elif input_report is None and spec.auto_sizing is not None:
         for key in ("min_ambient_c", "min_operating_c", "max_operating_c"):
             if key not in spec.auto_sizing.model_fields_set:
                 spec_dict["auto_sizing"].pop(key, None)
@@ -710,6 +723,8 @@ def pvsyst_simulate_design(
         from pvsyst_auto.workflows._design_jobs import submit_design_job
         current = cli()
         spec_dump = spec.model_dump(exclude_none=True)
+        if spec.design_sources and spec.auto_sizing is not None:
+            spec_dump["auto_sizing"] = spec.auto_sizing.model_dump(exclude_unset=True, exclude_none=True)
         extras = dict(
             preview_html_name=preview_html_name, dxf_output_name=dxf_output_name,
             sld_output_name=sld_output_name, apply_cabling_feedback=apply_cabling_feedback,

@@ -39,6 +39,7 @@ class HouseProvenanceTests(unittest.TestCase):
         self.spec = dict(site_name=self.sit, met_name=self.met, pan_name="Lab440.PAN", ond_name="Central.OND",
                          new_project="Roof.PRJ", variant_name="Roof", year=1990, house=house, layout=layout,
                          report_pdf=False, shading_mode="linear")
+        self.installed = [dict(subarray_id=1, orientation_id=1, n_mod_serie=12, n_string_ch=1, n_inverter=1, n_inv_mppt=1)]
 
     def run_house(self, spec, **kwargs):
         with patch("pvsyst_auto.api.simulation.variant_store", return_value=self.store), \
@@ -72,7 +73,11 @@ class HouseProvenanceTests(unittest.TestCase):
         for spec in (self.spec, dict(source, source_project="Source.PRJ", source_variant="VC0")):
             for purpose in ("new_design", "as_built"):
                 with self.subTest(source="source_project" in spec, purpose=purpose):
-                    out = self.run_house(dict(spec, purpose=purpose, weather_manifest_name=self.manifest.name))
+                    request = dict(spec, purpose=purpose, weather_manifest_name=self.manifest.name)
+                    if purpose == "as_built" and "source_project" not in spec:
+                        self.assertEqual(self.run_house(request)["status"], "blocked")
+                        request["subarrays"] = self.installed
+                    out = self.run_house(request)
                     self.assertEqual(out["status"], "ready", out["issues"])
                     ledger = out["loss_provenance"]
                     self.assertEqual(ledger["purpose"], purpose)
@@ -91,7 +96,7 @@ class HouseProvenanceTests(unittest.TestCase):
         # Keep the CLI and the hourly parser out of this test; use the real preparation,
         # native variant writer, handoff, checkpoint, CSV hash, discovery and run gate.
         annual = dict(metrics={"diagnostic_flags": [], "pr": .82}, native_roof_hourly_outputs={})
-        spec = dict(self.spec, purpose="as_built", weather_manifest_name=self.manifest.name)
+        spec = dict(self.spec, purpose="as_built", subarrays=self.installed, weather_manifest_name=self.manifest.name)
         with patch.object(self.cli, "run_simulation", create=True, side_effect=simulate), \
                 patch("pvsyst_auto.workflows.house._annual", return_value=annual), \
                 patch("pvsyst_auto.workflows.house.record_effects", return_value=False):

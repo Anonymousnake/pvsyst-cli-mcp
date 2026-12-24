@@ -60,6 +60,30 @@ class SourceSizingTests(unittest.TestCase):
         self.assertEqual(sized["capacity"]["design_min_temperature_c"], -35)
         self.assertLess(sized["recommended"]["feasible_series_range"][1], 18)
 
+    def test_house_api_distinguishes_omission_from_an_explicit_default(self):
+        from pvsyst_auto.api.simulation import HouseTaskRequest, _house_request, _run_house_task_sync
+
+        for basis, expected in (({"voltage_standard": "UL"}, "inspected"), ({"min_ambient_temp_c": -10}, "blocked")):
+            request = HouseTaskRequest(electrical_basis=basis, design_sources=_sources(
+                "Design minimum temperature: -35 °C", inspect_only=True))
+            self.assertEqual("min_ambient_temp_c" in _house_request(request)["electrical_basis"], expected == "blocked")
+            result = _run_house_task_sync(None, self.store, request, dry_run=True, confirm=False,
+                                          resume=False, retry_simulation=False, verbose=True)
+            self.assertEqual(result["status"], expected, result.get("issues"))
+            if expected == "inspected":
+                self.assertEqual(result["design_facts"]["applied"]["electrical_basis.min_ambient_temp_c"], -35)
+
+    def test_ground_api_keeps_source_minimum_after_resolving_auto_sizing(self):
+        from pvsyst_auto.api import simulation
+
+        request = simulation.SingleDesignRequest(auto_sizing={"min_operating_c": -5},
+            design_sources=_sources("Design minimum temperature: -35 °C"))
+        with patch.object(simulation, "variant_store", return_value=self.store), \
+                patch.object(simulation, "cli", return_value=self.store), \
+                patch.object(simulation, "simulate_design", create=True, return_value={}) as run:
+            simulation.pvsyst_simulate_design(request, dry_run=True, verbose=True)
+        self.assertEqual(run.call_args.kwargs["spec"]["auto_sizing"], {"min_ambient_c": -35, "min_operating_c": -5})
+
     def test_explicit_and_as_built_reject_cold_voc_without_restringing(self):
         for purpose in ("new_design", "as_built"):
             with self.subTest(purpose=purpose):

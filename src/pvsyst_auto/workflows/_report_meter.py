@@ -7,6 +7,7 @@ from math import isfinite
 import re
 
 from pvsyst_auto.contracts.meter_report import MeterComparisonPanel, MeterReportBundle, MeterSettlementSummary
+from pvsyst_auto.engineering._meter_field_validation import _EXPORT_BOUNDARIES
 
 
 def _map(value):
@@ -130,12 +131,16 @@ def _comparison_status(data, coverage, validation):
         return "assessed", None
     projected = projected and data.get("status") == "assessed" and not coverage
     declared = coverage.get("status") == "declared_match" and coverage.get("kind") == "project"
-    checked = coverage.get("status") == "verified_export_coverage"
-    scoped = (declared or checked) and data.get("boundary") in ("grid_ac", "inverter_ac", "array_dc")
+    boundary = data.get("boundary")
+    checked = (coverage.get("status") == "verified_export_coverage"
+               and _EXPORT_BOUNDARIES.get(_scope(coverage)) == coverage.get("boundary") == boundary)
+    scoped = ((declared or checked) and boundary in ("grid_ac", "inverter_ac", "array_dc")
+              and (_text(coverage.get("id")) or "").strip() and _map(data.get("simulation")).get("annual_complete") is True)
     if (validation and validation["status"] == "assessed" and validation["valid_coverage_pct"]
+            and not validation["reasons"] and validation["annual_signed_bias_pct"] is not None
+            and len({row["month"] for row in validation["monthly"] if row["paired_intervals"]}) == 12
             and data.get("field_validation_eligible", projected) is True
-            and (scoped or projected)
-            and _map(data.get("simulation")).get("annual_complete") is not False):
+            and (scoped or projected)):
         return "assessed", None
     return "descriptive_only", _DESCRIPTIVE_REASON
 
