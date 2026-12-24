@@ -98,6 +98,14 @@ class EquipmentRevalidationTests(unittest.TestCase):
         decision_brief(spec, report)
         self.assertEqual((spec, report), before)
 
+    def test_equipment_paths_use_the_same_resolved_workspace_root(self):
+        alias = self.root / "ComposPV" / ".."
+        config = _config(_IDENTITY + _WIRING, match=True)
+        spec, report = resolve_design_facts(alias, {"design_sources": config})
+        bind_equipment(alias, config, spec, report)
+        self.assertEqual(report["issues"], [])
+        self.assertEqual([spec[role]["file_name"] for role in ("module", "inverter")], [self.pan.name, self.ond.name])
+
     def test_matched_and_explicit_ratings_produce_same_checks(self):
         text = _WIRING.replace(": 18", ": 32") + (
             "String S4 -> INV1/MPPT3\nMax operating current per MPPT: 20 A\n"

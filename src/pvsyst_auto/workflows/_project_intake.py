@@ -32,7 +32,7 @@ def _match(workspace, role, model, maker, confirmed_file, values):
         if inspected > 5000:
             raise ValueError('More than 5,000 equipment candidates. Select an exact file')
         try:
-            _, data = read_attachment(workspace, str(path.relative_to(workspace)))
+            _, data = read_attachment(store.workspace, str(path.relative_to(store.workspace)))
             info = store._inspect(kind, data)
             if info.get('format') != 'text' or info.get('structural_errors') or info.get('known_value_errors'):
                 raise ValueError('Unreadable equipment')
