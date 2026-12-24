@@ -51,7 +51,7 @@ class RoofSmokeTests(unittest.TestCase):
                 self.assertIn("roof_handoff_mismatch", case["review_reasons"])
         self.assertFalse(check({**run, "warnings": []})["passed"])
 
-    def test_workbook_checks_both_financial_scenarios_not_only_selector_evidence(self):
+    def test_workbook_checks_gross_feed_in_separately_from_net_selector_energy(self):
         from openpyxl import Workbook
 
         book = Workbook()
@@ -60,21 +60,24 @@ class RoofSmokeTests(unittest.TestCase):
         book.create_sheet("Cashflow")["A1"] = "=1+1"
         evidence = book.create_sheet("Selector Evidence")
         scenarios = book.create_sheet("Scenario_Compare")
+        financial_rows = []
         for index, row in enumerate(self.rows, 2):
             evidence.cell(index, 1, row["label"])
             evidence.cell(index, 2, row["architecture"])
             evidence.cell(index, 12, row["year1_energy_kwh"])
             scenarios.cell(index, 2, row["label"])
-            scenarios.cell(index, 3, row["year1_energy_kwh"])
+            gross_kwh = row["year1_energy_kwh"] + 1.25
+            financial_rows.append({"label": row["label"], "year1_energy_kwh": gross_kwh})
+            scenarios.cell(index, 3, gross_kwh)
         report = {"excel_report_path": self.results / "roof.xlsx", "excel_sheets": book.sheetnames}
         book.save(report["excel_report_path"])
-        self.assertTrue(smoke._valid_workbook(report, self.rows))
+        self.assertTrue(smoke._valid_workbook(report, self.rows, financial_rows))
         scenarios["C3"] = scenarios["C2"].value
         book.save(report["excel_report_path"])
-        self.assertFalse(smoke._valid_workbook(report, self.rows))
+        self.assertFalse(smoke._valid_workbook(report, self.rows, financial_rows))
         scenarios.delete_rows(3)
         book.save(report["excel_report_path"])
-        self.assertFalse(smoke._valid_workbook(report, self.rows))
+        self.assertFalse(smoke._valid_workbook(report, self.rows, financial_rows))
 
     def test_bad_first_csv_does_not_skip_second_candidate_or_workbook(self):
         name = "compare_design_options.roof"

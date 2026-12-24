@@ -216,8 +216,8 @@ def _positive(value) -> bool:
     return type(value) in (int, float) and math.isfinite(value) and value > 0
 
 
-def _valid_workbook(report, rows) -> bool:
-    """Read the actual workbook, including both scenarios and live formulas."""
+def _valid_workbook(report, rows, financial_rows) -> bool:
+    """Check net selector yields and gross feed-in yields against their respective sources."""
     from openpyxl import load_workbook
 
     try:
@@ -229,12 +229,14 @@ def _valid_workbook(report, rows) -> bool:
                 return False
             sheet = book["Selector Evidence"]
             records = [(r[0], r[1], r[11]) for r in sheet.iter_rows(min_row=2, values_only=True) if r[1]]
-            scenarios = [(label, round(energy, 2)) for label, energy in book["Scenario_Compare"].iter_rows(
-                min_row=2, min_col=2, max_col=3, values_only=True) if label]
+            scenarios = [row for row in book["Scenario_Compare"].iter_rows(
+                min_row=2, min_col=2, max_col=3, values_only=True) if row[0]]
             expected = {(row["label"], row["architecture"], row["year1_energy_kwh"]) for row in rows}
+            feed_in = {row["label"]: row["year1_energy_kwh"] for row in financial_rows}
             return (len(records) == len(scenarios) == len(expected) == len(ROOF_ARCHITECTURES)
                     and set(records) == expected
-                    and set(scenarios) == {(label, energy) for label, _, energy in expected}
+                    and len(feed_in) == len(scenarios) and all(_positive(energy) for energy in feed_in.values())
+                    and set(scenarios) == {(row["label"], feed_in[row["label"]]) for row in rows}
                     and any(cell.data_type == "f" for row in book["Cashflow"] for cell in row))
         finally:
             book.close()
@@ -391,7 +393,8 @@ def _comparison(res: dict, results: Path, *, roof: bool, dry: bool) -> dict:
         })
     report = res.get("report") or {}
     if roof:
-        checks["xlsx"] = None if dry else _valid_workbook(report, rows)
+        financial_rows = (res.get("economics_summary") or {}).get("scenarios") or []
+        checks["xlsx"] = None if dry else _valid_workbook(report, rows, financial_rows)
     if report.get("status") == "failed":
         reasons.add("report_failed")
     if gate.get("top_blocked_by_gate"):
