@@ -197,6 +197,7 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           repository-url: https://test.pypi.org/legacy/
+          skip-existing: ${{ inputs.include_macos }}
 
   publish-testpypi-macos:
     name: Publish macOS wheel to TestPyPI
@@ -235,6 +236,8 @@ jobs:
           path: dist
       - name: Publish core distributions to PyPI (OIDC Trusted Publishing)
         uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: ${{ github.event_name == 'workflow_dispatch' && inputs.include_macos }}
 
   publish-pypi-macos:
     name: Publish macOS wheel to PyPI
