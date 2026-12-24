@@ -15,6 +15,7 @@ from pvsyst_auto.project.temperatures import design_limits
 from pvsyst_auto.pvobject import objects
 from pvsyst_auto.results import fingerprint
 from pvsyst_auto.validation import is_finite_number
+from pvsyst_auto.workflows._input_resolution import _source_minimum, as_built_issues
 
 
 def disclose_design_losses(spec, result, input_report, *, completed=False):
@@ -104,9 +105,10 @@ def normalize_fixed(spec: dict) -> dict:
             raise ValueError('monthly_albedo requires 12 ratios in [0, 1] with at most 3 decimals')
     if fixed and rows and any(is_finite_number(spec.get(k)) and round(spec[k], 3) != spec[k] for k in ('tilt', 'azimuth')):
         raise ValueError('Fixed angles require at most three decimal places in the native project')
+    if purpose == 'as_built':
+        for field, message in as_built_issues(spec):
+            raise ValueError(f'{field}: {message}')
     if not rows:
-        if purpose == 'as_built':
-            raise ValueError('as_built requires declared subarrays. Supply the physical wiring or resolve missing facts first')
         return spec
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         raise ValueError('subarrays must contain explicit objects')
@@ -168,6 +170,9 @@ def fixed_capacity(store, spec, components, target, input_report=None):
     if capacity:
         env = dict(min_ambient_c=capacity['design_min_temperature_c'], min_operating_c=capacity['design_min_operating_temperature_c'],
                    max_operating_c=capacity['design_max_operating_temperature_c'], voltage_standard=capacity['voltage_standard'])
+    minimum = _source_minimum(input_report or {})
+    if minimum is not None and env.setdefault('min_ambient_c', minimum) != minimum:
+        raise ValueError('Locked cold Voc qualification conflicts with source design_min_temp_c')
     pf = _pan_physical_fields(store, pan)
     inv = ond['electrical']
     if (input_report or {}).get('wiring_search'):
@@ -178,7 +183,8 @@ def fixed_capacity(store, spec, components, target, input_report=None):
             mppt_max_operating_current_a=e['i_mppt'], mppt_max_short_circuit_current_a=e['isc_mppt'],
             max_dc_ac_ratio=2.5, design_min_temperature_c=env.get('min_ambient_c',-10),
             design_min_operating_temperature_c=env.get('min_operating_c',0),
-            design_max_operating_temperature_c=env.get('max_operating_c',65), design_basis=ratings['rating_reference'])
+            design_max_operating_temperature_c=env.get('max_operating_c',65),
+            design_basis=ratings.get('rating_reference') or 'Single-MPPT OND current limit')
     if capacity:
         from pvsyst_auto.engineering.wiring_search import check_declared_envelope
         check_declared_envelope(pan['electrical'], inv, capacity)

@@ -7,10 +7,58 @@ from pathlib import Path
 
 from pvsyst_auto.engineering.wiring_search import solve_wiring
 from pvsyst_auto.workflows._project_intake import bind_equipment, decision_brief, resolve_bundle
+from pvsyst_auto.workflows.design_facts import _get, _put, _same
 
 
 def _issue(report, field, message):
     report['issues'].append({'field': field, 'message': str(message)})
+
+
+def _source_minimum(report):
+    reference = report.get('resolved', {}).get('design_min_temp_c')
+    if reference is not None:
+        return next(fact['value'] for fact in report['facts'] if fact['id'] == reference)
+    return None
+
+
+def _apply_design_minimum(spec, report, minimum):
+    """Bind the selected site minimum to the envelope that actually qualifies cold Voc."""
+    if minimum is None:
+        return
+    paths = ('auto_sizing.min_ambient_c', 'capacity.design_min_temperature_c',
+             'electrical_design.temperatures.min_ambient_c', 'electrical_basis.min_ambient_temp_c')
+    destination = next((path for path in paths[1:] if spec.get(path.split('.')[0]) is not None), paths[0])
+    if spec.get('scope') == 'roof_house':
+        destination = 'electrical_basis.min_ambient_temp_c'
+    for path in paths:
+        explicit = _get(spec, path)
+        if explicit is not None and not _same(explicit, minimum):
+            _issue(report, path, f'Explicit {path} ({explicit}) conflicts with design_min_temp_c ({minimum}); '
+                                 'reconcile the cold Voc design temperature')
+            return
+    _put(spec, report, destination, minimum)
+
+
+def _bind_design_minimum(spec, report):
+    _apply_design_minimum(spec, report, _source_minimum(report))
+    for group in report.get('group_briefs', ()):
+        minimum = _source_minimum(group)
+        if minimum is None:
+            continue
+        _apply_design_minimum(group['project_input'], group, minimum)
+        if group['issues'] and not any(issue['field'] == 'design_sources.group.' + group['group']
+                                       for issue in report['issues']):
+            _issue(report, 'design_sources.group.' + group['group'], 'Resolve the group design temperature conflict')
+        if spec.get('network'):
+            _apply_design_minimum(spec, report, minimum)
+
+
+def as_built_issues(spec):
+    if not spec.get('subarrays'):
+        yield 'subarrays', 'as_built requires declared subarrays. Supply the physical wiring or resolve missing facts first'
+    for role in ('module', 'inverter'):
+        if not ((spec.get(role) or {}).get('file_name') or '').strip():
+            yield role + '.file_name', f'Lock the installed {role} file before as-built sizing'
 
 
 def resolve_project_inputs(store, spec, *, manifest=None):
@@ -24,6 +72,7 @@ def resolve_project_inputs(store, spec, *, manifest=None):
         return spec, None
     requested = {k:spec[k] for k in ('subarrays','electrical_design','capacity','template_project','wiring','edit','shade_aware_mppt','variant') if spec.get(k)}
     spec, report = resolve_bundle(store.workspace, spec)
+    _bind_design_minimum(spec, report)
     if manifest:
         report['manifest'] = manifest
     if raw and not report['issues'] and not report.get('group_briefs'):
@@ -67,6 +116,10 @@ def resolve_project_inputs(store, spec, *, manifest=None):
             _resolve_wiring(store, spec, wiring, report)
         except (ValueError, KeyError, OSError) as exc:
             _issue(report, 'wiring', exc)
+    if (spec.get('purpose') == 'as_built' and spec.get('scope') != 'roof_house'
+            and not (raw or {}).get('inspect_only') and not report['issues']):
+        for field, message in as_built_issues(spec):
+            _issue(report, field, message)
     if routes and not report['issues']:
         from pvsyst_auto.workflows.physical_design import bind_routes
         try:
@@ -120,19 +173,22 @@ def _resolve_wiring(store, spec, wiring, report):
     known = dict(report['topology'])
     if rows:
         for field, qty in [('modules_per_string','n_mod_serie'),('string_count','n_string_ch'),('inverter_count','n_inverter')]:
-            if qty in rows[0]:
-                known[field] = rows[0][qty]
+            value = rows[0].get(qty, 1)
+            if known.setdefault(field, value) != value:
+                raise ValueError(f'Locked {field} conflicts with explicit subarrays')
     for field in ('modules_per_string','module_count','string_count','inverter_count','combiner_boxes'):
         if field in known:
             if w.get(field,known[field]) != known[field]:
                 raise ValueError(f'Locked {field} conflicts with source wiring')
             w[field] = known[field]
     for role in ('module', 'inverter'):
-        if not (spec.get(role) or {}).get('file_name'):
+        if not ((spec.get(role) or {}).get('file_name') or '').strip():
             raise ValueError(f'Provide an exact {role}.file_name for constrained wiring search')
     opts = dict(spec.get('auto_sizing') or {})
     if opts.get('allow_asymmetric_mppt') or opts.get('slot_policy'):
         raise ValueError('Uniform search uses all declared MPPTs. Supply available_slots and uniform groups')
+    report['requested_target_dc_kw'] = spec.get('target_dc_kw')
+    report['wiring_constraints'] = w
     search = solve_wiring(store, pan_name=spec['module']['file_name'], ond_name=spec['inverter']['file_name'],
                           target_dc_kw=spec.get('target_dc_kw'), wiring=w, **opts)
     report['wiring_search'] = search
@@ -140,20 +196,35 @@ def _resolve_wiring(store, spec, wiring, report):
     report['issues'].extend(search['issues'])
     report['questions'].extend({'field':'wiring','message':message} for message in search.get('questions', []))
     plan = search['recommended']
-    if not plan:
-        if not search['issues']:
-            raise ValueError('Multiple feasible as-built connections. Confirm a locked quantity before simulation')
+    if search['issues']:
         return
+    if not plan:
+        raise ValueError('Multiple feasible as-built connections. Confirm a locked quantity before simulation')
     old = rows[0] if rows else {}
     ports = plan['inverter_count'] * plan['mppt_per_inverter']
+    if w['purpose'] == 'as_built':
+        if not w.get('modules_per_string') or not (w.get('module_count') or w.get('string_count')):
+            raise ValueError('Lock the installed modules_per_string and string_count or module_count before as-built sizing')
+        target = spec.get('target_dc_kw')
+        if target is not None and abs(plan['installed_dc_kw'] - target) > 0.00050001:
+            raise ValueError('As-built wiring cannot change the declared target_dc_kw')
+    for field, actual in (('modules_per_string', plan['series_modules']), ('string_count', plan['string_count']),
+                          ('module_count', plan['series_modules'] * plan['string_count']),
+                          ('inverter_count', plan['inverter_count'])):
+        if field in w and w[field] != actual:
+            raise ValueError(f'Proposed wiring would change locked {field}')
+    if known.get('used_mppt_count', ports) != ports:
+        raise ValueError('Proposed wiring would change the source used_mppt_count')
+    loading = plan['parallel_strings_per_mppt']
+    if known.get('strings_per_mppt', loading) != loading or any(
+            count != loading for count in known.get('mppt_allocation', {}).values()):
+        raise ValueError('Proposed wiring would change the source MPPT allocation')
     if old.get('n_inv_mppt', ports) != ports:
         raise ValueError('Declared MPPT count differs from the proposed wiring')
     if old.get('strings_per_mppt') and any(n != plan['parallel_strings_per_mppt'] for n in old['strings_per_mppt']):
         raise ValueError('Declared port wiring is not uniform')
     spec['subarrays'] = [{**old, 'n_mod_serie':plan['series_modules'], 'n_string_ch':plan['string_count'],
                           'n_inv_mppt':ports, 'n_inverter':plan['inverter_count']}]
-    report['requested_target_dc_kw'] = spec.get('target_dc_kw')
-    report['wiring_constraints'] = w
     spec.update(target_dc_kw=plan['installed_dc_kw'], purpose=w['purpose'], sizing_mode='strict')
     for k in ('min_dc_ac_ratio','max_dc_ac_ratio','capacity_tolerance_pct','allow_asymmetric_mppt','slot_policy'):
         opts.pop(k, None)

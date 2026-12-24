@@ -11,7 +11,6 @@ from pvsyst_auto.workflows._project_intake import decision_brief
 from pvsyst_auto.workflows.design_facts import _same
 
 _MANUAL_WIRING_MSG = "Map the extracted wiring manually for this design scope."
-_PYDANTIC_ROOF_DEFAULTS = frozenset({"eave_height_m", "parapet_thickness_m", "roof_tilt_deg", "roof_azimuth_deg"})
 _GEOMETRY_FIELDS = frozenset({
     "roof_length_m", "roof_width_m", "parapet_height_m",
     "available_area_m2", "gross_area_m2", "exclusion_area_m2",
@@ -20,7 +19,7 @@ _GEOMETRY_FIELDS = frozenset({
 _ELECTRICAL_FIELDS = frozenset({
     "target_dc_kw", "module_count", "modules_per_string", "string_count",
     "inverter_count", "used_mppt_count", "strings_per_mppt", "mppt_allocation",
-    "ac_capacity_kw", "grid_export_limit_kw",
+    "ac_capacity_kw", "grid_export_limit_kw", "design_min_temp_c",
 })
 
 
@@ -65,6 +64,8 @@ def _build_bridge_spec(out: dict[str, Any], raw: dict[str, Any]) -> dict[str, An
         bridge["module"] = {"file_name": out["pan_name"]}
     if isinstance(out.get("ond_name"), str) and out["ond_name"].strip():
         bridge["inverter"] = {"file_name": out["ond_name"]}
+    if out.get("electrical_basis") is not None:
+        bridge["electrical_basis"] = deepcopy(out["electrical_basis"])
     auto = out.get("auto_layout")
     if isinstance(auto, dict):
         bridge["auto_layout"] = deepcopy(auto)
@@ -89,7 +90,7 @@ def _resolved_values(report: dict[str, Any]) -> dict[str, Any]:
     return values
 
 
-def _check_subarrays(out: dict[str, Any], report: dict[str, Any], values: dict[str, Any], *, inspect_only: bool) -> bool:
+def _check_subarrays(out: dict[str, Any], report: dict[str, Any], values: dict[str, Any]) -> bool:
     """Verify explicit rooftop subarrays against source topology without mutating them."""
     added_issue = False
     topology = report.get("topology") or {}
@@ -134,33 +135,44 @@ def _check_subarrays(out: dict[str, Any], report: dict[str, Any], values: dict[s
             _add_issue(report, "subarrays", f"Explicit subarray n_mod_serie disagrees with source modules_per_string ({int(src_mps)})")
             added_issue = True
         src_mppt = topology.get("used_mppt_count", values.get("used_mppt_count"))
-        if src_mppt is not None and total_mppts is not None and total_mppts != int(src_mppt):
+        if src_mppt is not None and total_mppts != int(src_mppt):
             _add_issue(report, "subarrays", f"Explicit subarrays used_mppt_count ({total_mppts}) disagrees with source ({int(src_mppt)})")
             added_issue = True
-        return added_issue
-
-    purpose = out.get("purpose") or "new_design"
-    if (
-        purpose == "as_built"
-        and not inspect_only
-        and out.get("layout") is None
-        and out.get("physical_layout") is None
-        and (topology.get("string_count") is not None or topology.get("module_count") is not None)
-    ):
-        _add_issue(
-            report,
-            "subarrays",
-            "As-built sources lock module/string counts; provide explicit matching subarrays so auto_layout does not drop known string counts",
-        )
-        added_issue = True
+        loading = topology.get("strings_per_mppt")
+        if loading is not None and any(row.get("n_inv_mppt", 0) * loading != row["n_string_ch"] for row in subarrays):
+            _add_issue(report, "subarrays", "Explicit subarray loading disagrees with source strings_per_mppt")
+            added_issue = True
     return added_issue
 
 
-def _is_pydantic_default_parapet(roof_cfg: dict[str, Any]) -> bool:
-    return (
-        roof_cfg.get("parapet_height_m") == 0.0
-        and _PYDANTIC_ROOF_DEFAULTS <= roof_cfg.keys()
-    )
+def _lock_as_built(out: dict[str, Any], report: dict[str, Any]) -> None:
+    """Do not let rooftop defaults select devices, optimize strings or trim installed circuits."""
+    if out.get("purpose") != "as_built":
+        return
+    if out.get("wiring_mode") == "shade_aware_native":
+        _add_issue(report, "wiring_mode", "As-built projects must preserve existing string connections")
+    if out.get("source_project") and out.get("source_variant"):
+        return
+    rows = out.get("subarrays") or []
+    for key in ("pan_name", "ond_name"):
+        names = {row[key] for row in rows if (row.get(key) or "").strip()}
+        if not (out.get(key) or "").strip():
+            if len(names) == 1 and all((row.get(key) or "").strip() for row in rows):
+                out[key] = names.pop()
+            else:
+                _add_issue(report, key, f"Lock the installed {key} for as-built synthesis; no default equipment is allowed")
+        elif any(name.casefold() != out[key].casefold() for name in names):
+            _add_issue(report, key, f"As-built subarray equipment conflicts with the locked {key}")
+    if not rows:
+        _add_issue(report, "subarrays", "As-built synthesis requires explicit installed subarrays; do not infer or trim strings")
+        return
+    auto = out.get("auto_layout")
+    if auto is not None:
+        lengths = {row["n_mod_serie"] for row in rows}
+        if len(lengths) != 1 or (auto.get("modules_per_string") is not None and auto["modules_per_string"] not in lengths):
+            _add_issue(report, "auto_layout.modules_per_string", "Auto-layout cannot change locked as-built string lengths")
+        elif auto.get("modules_per_string") is None:
+            auto["modules_per_string"] = lengths.pop()
 
 
 def _userdata_dxf(report: dict[str, Any], raw: dict[str, Any]) -> dict[str, Any] | None:
@@ -223,7 +235,7 @@ def _map_auto_layout(out: dict[str, Any], report: dict[str, Any], values: dict[s
                 _add_issue(report, "auto_layout.roof.parapet_height_m", f"Source parapet_height_m ({val} m) is outside rooftop range [0, 20]")
             else:
                 existing = roof_cfg.get("parapet_height_m")
-                if existing is None or _is_pydantic_default_parapet(roof_cfg):
+                if existing is None:
                     roof_cfg["parapet_height_m"] = val
                     applied["auto_layout.roof.parapet_height_m"] = val
                 elif not _num_equal(existing, val):
@@ -274,12 +286,7 @@ def _map_auto_layout(out: dict[str, Any], report: dict[str, Any], values: dict[s
             if not _num_equal(existing, val_dc, tol=1e-3) and not _has_issue_for(report, "target_dc_kw", "auto_layout.target_dc_kw"):
                 _add_issue(report, "auto_layout.target_dc_kw", f"Explicit auto_layout.target_dc_kw ({existing}) disagrees with source target_dc_kw ({val_dc})")
         elif val_dc > 0.0:
-            can_apply = purpose == "new_design"
-            if not can_apply and purpose == "as_built" and not out.get("subarrays"):
-                if "module_count" in values and "module.pnom_wp" in values:
-                    expected_kw = float(values["module_count"]) * float(values["module.pnom_wp"]) / 1000.0
-                    can_apply = abs(expected_kw - val_dc) <= 1e-3
-            if can_apply:
+            if purpose == "new_design":
                 auto_cfg["target_dc_kw"] = val_dc
                 applied["auto_layout.target_dc_kw"] = val_dc
 
@@ -396,7 +403,9 @@ def resolve_house_design_sources(
     out = deepcopy(request)
     raw = out.pop("design_sources", None)
     if raw is None:
-        return out, {}
+        report = {}
+        _lock_as_built(out, report)
+        return out, report
 
     bridge_spec = _build_bridge_spec(out, raw)
     resolved, report = resolve_project_inputs(store, bridge_spec, manifest=manifest)
@@ -413,6 +422,14 @@ def resolve_house_design_sources(
     has_source_project = bool(out.get("source_project") or out.get("source_variant"))
     inspect_only = bool(raw.get("inspect_only"))
     mutated_report = False
+
+    if "design_min_temp_c" in values:
+        if has_source_project:
+            applied.pop("electrical_basis.min_ambient_temp_c", None)
+            _add_issue(report, "design_min_temp_c", "Verify the source project cold Voc limit before using a different design temperature")
+            mutated_report = True
+        else:
+            out["electrical_basis"] = deepcopy(resolved["electrical_basis"])
 
     src_year = resolved.get("year") if resolved.get("year") is not None else values.get("year")
     if src_year is not None:
@@ -452,10 +469,13 @@ def resolve_house_design_sources(
             out[req_key] = src_file
             applied[req_key] = src_file
 
-    if _check_subarrays(out, report, values, inspect_only=inspect_only):
+    if _check_subarrays(out, report, values):
         mutated_report = True
     if _map_auto_layout(out, report, values, raw):
         mutated_report = True
+    if not inspect_only:
+        _lock_as_built(out, report)
+        mutated_report |= bool(report["issues"])
 
     if not report.get("issues") and out.get("roof_evidence") is None:
         evidence = _build_roof_evidence(report)
