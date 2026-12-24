@@ -54,8 +54,9 @@ class NativeRevisionTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = init_workspace(Path(temporary.name) / "LabWorkspace")
-        self.store = VariantStore(self.root, components=ComponentStore(self.root))
+        workspace = init_workspace(Path(temporary.name) / "LabWorkspace")
+        self.store = VariantStore(workspace, components=ComponentStore(workspace))
+        self.root = self.store.workspace
         self.manifest = self.root / "Results/record.json"
         self.output = self.root / "Results/delivery.zip"
         self.csv = self.root / "Results/hour.csv"
@@ -371,6 +372,7 @@ class NativeRevisionTests(unittest.TestCase):
     def test_fresh_digests_do_not_authorize_substitute_assets_or_wrong_context(self):
         original = deepcopy(self.run)
         for update in (lambda: self.run["input_assets"]["PAN:Cell.PAN"].update(library="builtin"),
+                       lambda: self.run["artifacts"].update(manifest=str(self.root / "Models/../Results/record.json")),
                        lambda: self.run["input_assets"]["PAN:Cell.PAN"].update(folder="ComposPV/Inverters"),
                        lambda: self.run["input_assets"].pop("OND:Unit.OND"),
                        lambda: self.run["input_handoff"]["saved"].update(orientations=[]),
