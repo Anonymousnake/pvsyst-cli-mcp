@@ -71,14 +71,29 @@ class OndDatasheetTests(unittest.TestCase):
                     self.assertEqual(evidence["field_status"][field], "cited_exact_model", field)
 
     def test_semicolon_grid_frequency_keeps_literal_phase_and_voltage(self):
-        row = "Grid Voltage: 480 V 3-phase; 50/60 Hz"
-        parsed = draft(SATCON.replace("Grid Voltage: 480 V 3-phase", row))
-        self.assertEqual(parsed["status"], "ready", parsed)
-        phase = next(d for d in parsed["declarations"] if d["field"] == "phases")
-        self.assertEqual((phase["excerpt"], phase["source_value_text"], phase["source_unit_text"]),
-                         (row, "3", "phase"))
+        for row, unit in (("Grid Voltage: 480 V 3-phase; 50/60 Hz", "phase"),
+                          ("Phases: 3-phase; 50/60 Hz", "phase"), ("Phases: 3；60 Hz", "")):
+            with self.subTest(row=row):
+                grid = row if row.startswith("Grid") else "Grid Voltage: 480 V\n" + row
+                parsed = draft(SATCON.replace("Grid Voltage: 480 V 3-phase", grid))
+                self.assertEqual(parsed["status"], "ready", parsed)
+                fields = {d["field"]: d for d in parsed["declarations"]}
+                self.assertEqual(fields["VOutConv"]["value"], 480)
+                phase = fields["phases"]
+                self.assertEqual((phase["excerpt"], phase["source_value_text"], phase["source_unit_text"]),
+                                 (row, "3", unit))
+        table = ("Model | SG5K | SG10K\nGrid Voltage: 230 V；50 Hz；400 V；60 Hz\n"
+                 "Phases: 1-phase；50 Hz；3-phase；60 Hz")
+        for model, voltage, phases in (("SG5K", 230, 1), ("SG10K", 400, 3)):
+            fields = {d["field"]: d["value"] for d in draft(table, model)["declarations"]}
+            self.assertEqual((fields["VOutConv"], fields["phases"]), (voltage, phases))
+        sparse = "Model | SG5K | SG10K\n| Phases | 1；50 Hz |  |\n| Grid Voltage |  | 400 V；60 Hz |"
+        self.assertNotIn("phases", draft(sparse, "SG10K")["extracted_fields"])
+        self.assertNotIn("VOutConv", draft(sparse, "SG5K")["extracted_fields"])
 
     def test_device_current_requires_a_total_in_the_selected_column(self):
+        equal = draft(SATCON.replace("270 A", "270 A (270 A per MPPT)"))
+        self.assertEqual(equal["extracted_fields"]["IDCMax"]["value"], 270)
         for note in ("per MPPT", "per input", "每路", "40 A per MPPT"):
             text = SATCON.replace("270 A", f"33 A ({note})")
             self.assertNotIn("IDCMax", draft(text)["extracted_fields"], note)

@@ -263,40 +263,45 @@ def extract_ond(text: str, model: str | None = None):
             continue
         key = label.lastgroup
         tail = clean[label.end():].lstrip("*")
-        if key == "VOutConv":
-            # A trailing grid frequency is metadata, not another model's voltage.
-            tail = re.sub(r"[;；]\s*(?:50(?:\s*/\s*60)?|60)\s*Hz(?=\s*(?:[|;]|$))", "", tail, flags=re.I)
         if key in ("phases", "VOutConv"):
-            raw_tail = tail.strip(" :=：|\t")
-            delimiter = "|" if "|" in raw_tail or (key == "VOutConv" and len(columns) <= 1) else ";"
+            if len(columns) > 1 and "|" in row:
+                # Remove the label separator and Markdown frame, preserving empty model cells.
+                tail = row.lstrip("| \t*")[label.end():].lstrip("* \t")
+                if row.startswith("|") or tail.count("|") >= len(columns):
+                    tail = tail.lstrip(" :=：\t")
+                tail = tail.removeprefix("|")
+                if row.startswith("|") or tail.count("|") >= len(columns):
+                    tail = tail.removesuffix("|")
+            # Only one frequency suffix belongs to each value. Keep the cited row verbatim.
+            tail = re.sub(r"([^|;\s])(?<!Hz)\s*;\s*(?:50(?:\s*/\s*60)?|60)\s*Hz(?=\s*(?:[|;]|$))",
+                          r"\1", tail.replace("；", ";"), flags=re.I)
+            raw_tail = tail.strip(" :=：\t" if len(columns) > 1 else " :=：|\t")
+            delimiter = "|" if "|" in raw_tail or len(columns) <= 1 else ";"
             parts = [p.strip() for p in raw_tail.split(delimiter)]
             allow_bare = key == "phases"
+            phase_values, phase_evidence = global_phase_vals, global_phase_hits
             if len(columns) > 1 and len(parts) == len(columns) and len(indices) == 1:
-                vals, hits = _scan_phase_cell(parts[indices[0]], row, allow_bare=allow_bare)
-                col_phase_vals.update(vals)
-                col_phase_hits.extend(hits)
-            elif len(parts) == 1:
-                vals, hits = _scan_phase_cell(parts[0], row, allow_bare=allow_bare)
-                global_phase_vals.update(vals)
-                global_phase_hits.extend(hits)
-            else:
-                row_vals: set[int] = set()
-                row_hits: list[Hit] = []
-                all_literal = True
-                for part in parts:
-                    p_vals, p_hits = _scan_phase_cell(part, row, allow_bare=allow_bare)
-                    row_vals.update(p_vals)
-                    if p_hits:
-                        row_hits.extend(p_hits)
-                    else:
-                        all_literal = False
-                global_phase_vals.update(row_vals)
-                if len(row_vals) == 1 and all_literal and row_hits:
-                    global_phase_hits.append(row_hits[0])
+                if not all(parts):
+                    # A sparse voltage row cannot be passed as a shared value to _cells.
+                    tail = parts[indices[0]]
+                    if not tail:
+                        continue
+                parts = [parts[indices[0]]]
+                phase_values, phase_evidence = col_phase_vals, col_phase_hits
+            elif len(columns) > 1 and not all(parts):
+                continue
+            # Residual alternatives need consistent literal evidence, even in one model's cell.
+            if allow_bare:
+                parts = [part for cell in parts for part in cell.split(";")]
+            scans = [_scan_phase_cell(part, row, allow_bare=allow_bare) for part in parts]
+            for vals, _ in scans:
+                phase_values.update(vals)
+            if all(hits for _, hits in scans):
+                phase_evidence.extend(scans[0][1])
             if key == "phases":
                 continue
         if key == "IDCMax":
-            # Keep qualifiers unless a distinct, no-larger branch current is printed.
+            # A separately printed branch current can equal the total on a single-MPPT inverter.
             tail = _CURRENT_NOTE.sub(lambda m: m[1] if _decimal(m[2]) >= _decimal(m[3]) else m[0], tail)
             if len(columns) > 1 and len(indices) == 1 and re.search(r"per|/|每|mppt", tail, re.I):
                 parts = re.split(r"[|;]", tail.strip(" :=：|\t"))
