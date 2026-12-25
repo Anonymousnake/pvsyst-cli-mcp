@@ -11,13 +11,12 @@ env:
 
 jobs:
   offline:
-    name: Offline (${{ matrix.os }}, Python ${{ matrix.python }})
-    runs-on: ${{ matrix.os }}
+    name: Offline (windows-latest, Python ${{ matrix.python }})
+    runs-on: windows-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
         python: ['3.10', '3.12']
     steps:
       - uses: actions/checkout@v7
@@ -28,7 +27,7 @@ jobs:
           cache-dependency-path: pyproject.toml
       - uses: actions/download-artifact@v8
         with:
-          name: wheel-${{ matrix.os }}-${{ github.run_attempt }}
+          name: wheel-windows-latest-${{ github.run_attempt }}
           digest-mismatch: error
           path: dist
       - name: Install the base wheel without optional PDF dependencies
@@ -48,14 +47,13 @@ jobs:
           python scripts/run_tests.py --suite unit --exclude-ci-checks --workers auto --timings 10 2>&1 | tee unit.log
           if grep -Eq 'skipped=[1-9]' unit.log; then exit 1; fi
       - name: Exercise Windows short paths on the installed package
-        if: runner.os == 'Windows'
         env:
           PVSYST_TEST_INSTALLED: '1'
         run: python scripts/windows_shortpath.py
 
   pdf:
     name: PDF extra (real pypdf, zero skips)
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     timeout-minutes: 10
     env:
       PVSYST_TEST_INSTALLED: '1'
@@ -68,7 +66,7 @@ jobs:
           cache-dependency-path: pyproject.toml
       - uses: actions/download-artifact@v8
         with:
-          name: wheel-ubuntu-latest-${{ github.run_attempt }}
+          name: wheel-windows-latest-${{ github.run_attempt }}
           digest-mismatch: error
           path: dist
       - name: Install the matrix wheel with [pdf]

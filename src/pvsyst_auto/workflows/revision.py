@@ -32,6 +32,7 @@ from pvsyst_auto.workflows.repower import (
 from pvsyst_auto.workflows.repower_baseline import preflight_repower_economics
 from pvsyst_auto.workflows._roof_section import preflight_revision_constraints, verify_revision_roof
 from pvsyst_auto.workflows._physical_checks import record_inverter_check
+from pvsyst_auto.workflows._design_grid_limit import revision_terminal, terminal_controls, verify_saved_limit
 from pvsyst_auto.workflows._house_assets import inventory_for_record, model_references, verify_inventory
 from pvsyst_auto.workflows._change_evidence import baseline_files, change_evidence, difference_table
 from pvsyst_auto.validation import CLI_TRACKING_BUILDS
@@ -250,6 +251,7 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
                                            source_handoff=source_handoff, blocks=blocks,
                                            sensitivity_authorization=sensitivity_authorization,
                                            inverter_limit=inverter_limit, owner_settlement=owner_settlement)
+            terminal = revision_terminal(store, lines, parameters, record)
             if len(parameters["subarrays"]) != 1 or len(parameters["orientations"]) != 1:
                 raise ValueError("Revision supports one completely checked Grid subarray and orientation")
             if set(changes) & {"tilt", "azimuth", "tracking"}: store._require_no_geometry(lines)
@@ -418,6 +420,10 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
                 edited = (store.update_parameters(new_project, new_variant, cloned["sha256"], array["id"], orientation["id"],
                     orientation_updates=angles or None, subarray_updates=subarray_losses or None,
                     main_array_updates=main_losses or None) if angles or losses else cloned)
+                if terminal:
+                    control = store.update_parameters(new_project, new_variant, edited["sha256"], array["id"],
+                        orientation["id"], power_controls_updates=terminal_controls(terminal))
+                    edited = {**edited, "sha256": control["sha256"], "terminal_control": control}
             record["revision"] = edited
             if store.validate_structure(new_project, new_variant)["valid"] is not True:
                 raise ValueError("Revised design failed native structure checks")
@@ -425,6 +431,7 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
             record["input_handoff"] = build_project_handoff(store, project=new_project, variant=new_variant, declarations=declarations)
             if record["input_handoff"]["status"] == "blocked": raise ValueError("Revised input handoff is blocked")
             verify_revision_roof(store, record)
+            verify_saved_limit(store, new_project, new_variant, terminal)
             save("simulation")
             _check_assets(store, record)
             variables = list(VAR_GROUPS["grid_storage" if storage_mode else "all_common"])
@@ -444,6 +451,7 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
             record["run"] = run
             save("results")
             verify_revision_roof(store, record)
+            verify_saved_limit(store, new_project, new_variant, terminal)
             record["native_context"] = _context(paths["csv"], new_project, new_variant, assets["site"]["name"], assets["meteo"]["name"])
             if storage_mode:
                 record.update(read_storage_year(paths["csv"], paths["pdf"], year,

@@ -15,7 +15,7 @@ _MAX = r"max(?:imum)?\.?"
 _POWER = r"(?:ac\s+)?(?:output\s+)?(?:active\s+)?power"
 _LABELS = {
     "PNomConv": rf"pnom\s+ac|(?:rated|nominal)\s+{_POWER}|(?:额定|标称)(?:交流)?(?:输出)?(?:有功)?功率",
-    "PMaxOUT": rf"{_MAX}\s+(?:(?:ac|output)\s+)+(?:active\s+)?power|最大(?:交流)?(?:输出)?有功功率|最大(?:交流)?输出功率",
+    "PMaxOUT": rf"{_MAX}\s+(?:(?:ac|output)\s+)+(?:active\s+)?power|(?:ac\s+)?(?:{_MAX}\s+continuous|continuous\s+{_MAX})\s+(?:ac\s+)?active(?:\s+output)?(?:\s+power)?\b|最大(?:交流)?(?:输出)?有功功率|最大(?:交流)?输出功率",
     "apparent": rf"{_MAX}\s+(?:ac\s+)?(?:output\s+)?apparent\s+power|最大(?:交流)?(?:输出)?视在功率",
     "VAbsMax": rf"{_MAX}\s+(?:(?:\(?dc\)?\s+)?input|dc)\s+voltage|最大(?:直流)?输入电压",
     "nom_dc_v": r"(?:rated|nominal)\s+(?:dc\s+input|dc|input)\s+voltage|(?:额定|标称)(?:直流)?输入电压|(?:额定|标称)直流(?:工作)?电压",

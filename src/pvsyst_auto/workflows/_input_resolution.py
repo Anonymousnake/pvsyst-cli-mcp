@@ -153,6 +153,8 @@ def resolve_project_inputs(store, spec, *, manifest=None):
                         and q.get('message') == 'Map the extracted wiring manually for this design scope.')
             ]
     if raw or network:
+        if report.get('issues') and report.get('wiring_search'):
+            report['wiring_search']['recommended'] = None
         decision_brief(spec, report)
     return spec, report
 

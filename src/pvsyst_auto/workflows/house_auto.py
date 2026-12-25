@@ -653,7 +653,8 @@ def _resolve_auto_layout_inputs(store: VariantStore, components, request: dict[s
             inspected = components._inspect("PAN", raw_pan)
             if inspected["format"] == "text" and not inspected["structural_errors"] and not inspected["known_value_errors"]:
                 pan_readable = True
-                mod_geom = module_profile(pan_validation_fields(components._text("PAN", raw_pan)[1]), explicit_geom)
+                checked_geom = {**explicit_geom, "pan_filename": p.name} if explicit_geom else None
+                mod_geom = module_profile(pan_validation_fields(components._text("PAN", raw_pan)[1]), checked_geom)
             break
     if mod_geom is None:
         if explicit_geom is None:

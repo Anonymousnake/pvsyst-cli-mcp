@@ -27,6 +27,9 @@ class PromotionWorkflowTests(unittest.TestCase):
         self.assertLess(gate.index('release_origin.py --expect-run'), gate.index('actions/upload-artifact'))
         for name in ('publish-pypi', 'attach-release-assets'):
             self.assertIn('needs: verify-main-ci', jobs[name])
+            self.assertIn('ARTIFACT_ID: ${{ needs.verify-main-ci.outputs.artifact_id }}', jobs[name])
+            self.assertLess(jobs[name].index('"$ARTIFACT_ID" =~ ^[1-9][0-9]*$'),
+                            jobs[name].index('actions/download-artifact'))
             self.assertIn('artifact-ids: ${{ needs.verify-main-ci.outputs.artifact_id }}', jobs[name])
             self.assertIn('digest-mismatch: error', jobs[name])
             self.assertNotIn('actions/checkout', jobs[name])
@@ -40,7 +43,7 @@ class PromotionWorkflowTests(unittest.TestCase):
         for required in ('cargo test', 'test_rust_parity', 'twine check', 'release_bundle.py create',
                          'candidate-${{ github.run_id }}-${{ github.run_attempt }}'):
             self.assertIn(required, build)
-        for required in ("python: ['3.10', '3.12']", 'os: [ubuntu-latest, windows-latest]',
+        for required in ("python: ['3.10', '3.12']", 'runs-on: windows-latest',
                          'import pypdf', 'windows_shortpath.py', 'ci_checks.py', '--exclude-ci-checks',
                          'digest-mismatch: error', 'rust_accelerator_info'):
             self.assertIn(required, offline)
@@ -95,6 +98,25 @@ class ReleaseOriginTests(unittest.TestCase):
             self.check()
         self.jobs.pop()
         with self.assertRaises(ValueError):
+            self.check()
+
+    def test_other_platform_and_duplicate_jobs_do_not_certify_a_windows_attempt(self):
+        page = self.responses['actions/runs/73/attempts/2/jobs?per_page=100']
+        for name in ('Build wheel (ubuntu-latest)', self.jobs[0]['name']):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                page['jobs'] = [*self.jobs, {'name': name, 'conclusion': 'success'}]
+                page['total_count'] = len(page['jobs'])
+                self.check()
+
+    def test_tag_must_be_annotated_and_named_even_at_the_correct_commit(self):
+        tag = self.responses['git/ref/tags/v3.2.1']
+        original = tag['object']
+        tag['object'] = {'type': 'commit', 'sha': self.sha}
+        with self.assertRaisesRegex(ValueError, 'annotated tag'):
+            self.check()
+        tag['object'] = original
+        self.responses['git/tags/' + original['sha']]['tag'] = 'v3.2.0'
+        with self.assertRaisesRegex(ValueError, 'release commit'):
             self.check()
 
     def test_moved_main_wrong_or_lightweight_tag(self):

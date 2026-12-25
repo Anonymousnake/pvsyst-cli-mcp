@@ -16,6 +16,7 @@ from pvsyst_auto.energy.unavailability import (
 )
 from pvsyst_auto.pvobject import objects, replace_value
 from pvsyst_auto.validation import is_finite_number as _is_number
+from pvsyst_auto.workflows._pv_thermal import thermal_scope
 from pvsyst_auto.workflows._wind_native import read_native_thermal, thermal_pair, write_native_thermal
 from pvsyst_auto.workflows._dc_wiring import (
     apply_dc_wiring_resistance, normalize_dc_wiring,
@@ -135,7 +136,13 @@ def normalize_design_losses(losses: Any, *, allow_extended: bool = True) -> tupl
         elif not _is_number(value):
             issues.append((f"losses.{key}", "Require a supported finite numeric loss parameter"))
         elif key == "UFactor":
-            parsed["main_array_updates"][key] = value
+            try:
+                parsed["main_array_updates"][key] = _check_decimal_step(
+                    value, "losses.UFactor", minimum=15, maximum=100, inclusive_max=True,
+                    quantum="0.001" if "wind_factor" in losses else "0.1",
+                )
+            except ValueError as exc:
+                issues.append(("losses.UFactor", str(exc)))
         else:
             parsed["subarray_updates"][key] = value
     return parsed, issues
@@ -232,7 +239,8 @@ def apply_design_losses_to_vc0_text(
         pair = parsed_losses["main_array_updates"]
         body = write_native_thermal(body, u_factor=pair["UFactor"], wind_factor=pair["wind_factor"])
         lines = body.splitlines(keepends=True)
-        meta["thermal"] = {"UFactor": pair["UFactor"], "UVFactor": pair["wind_factor"], "effect_verified": False}
+        meta["thermal"] = {"UFactor": pair["UFactor"], "UVFactor": pair["wind_factor"],
+                           "effect_verified": False, **thermal_scope()}
     if parsed_losses.get("soiling") is not None:
         main_bounds = _find_section_bounds(lines, "pvMainArray")
         if main_bounds is None:
@@ -314,13 +322,15 @@ def build_loss_baseline_disclosure(
 ) -> dict[str, Any]:
     """Build a compact disclosure of effective soiling, unavailability, ageing, and DC wiring losses from VC0 text."""
     exp = explicit_losses if isinstance(explicit_losses, dict) else {}
-    wind = {}
+    wind = {"wind_source": "not_explicit", "effect_verified": False, **thermal_scope()}
     if "wind_factor" in exp:
         requested = thermal_pair(exp.get("UFactor"), exp["wind_factor"])
         if not vc0_text or read_native_thermal(vc0_text) != requested:
             raise ValueError("Native UFactor/UVFactor do not match the explicit thermal model")
-        wind = {"wind_factor_w_m2_k_per_m_s": requested[1], "wind_factor": requested[1],
-                "native_fields": {"UFactor": requested[0], "UVFactor": requested[1]}, "effect_verified": False}
+        wind.update(wind_factor_w_m2_k_per_m_s=requested[1], wind_factor=requested[1], wind_source="explicit",
+                    native_fields={"UFactor": requested[0], "UVFactor": requested[1]})
+    elif "UFactor" in exp and not vc0_text:
+        raise ValueError("Explicit UFactor requires native main-array readback")
     if not vc0_text:
         return {
             "soiling": {"mode": "unknown", "source": "unknown"},
@@ -418,6 +428,13 @@ def build_loss_baseline_disclosure(
     from pvsyst_auto.energy.system import ac_cabling_state
     from pvsyst_auto.project.circuit_core import transformer_state
     thermal = [float(b.one("UFactor")[1]) for b in parsed_objs if b.object_type == "pvMainArray" and "UFactor" in b.fields]
+    if "UFactor" in exp and (not _is_number(exp["UFactor"]) or thermal != [exp["UFactor"]]):
+        raise ValueError("Native UFactor differs from the explicit thermal model")
+    if "wind_factor" not in exp and any(block.object_type == "pvMainArray" and "UVFactor" in block.fields
+                                        for block in parsed_objs):
+        saved_uc, saved_uv = read_native_thermal(vc0_text)
+        wind.update(wind_factor_w_m2_k_per_m_s=saved_uv, wind_factor=saved_uv, wind_source=origin,
+                    native_fields={"UFactor": saved_uc, "UVFactor": saved_uv})
     sub_losses = []
     for index, sub in enumerate(subs, 1):
         entries = {k: float(sub.one(k)[1]) for k in ("PMismMPP", "LIDLoss", "PQualityModU", "PQualityModI",

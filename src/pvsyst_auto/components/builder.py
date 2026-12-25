@@ -250,6 +250,7 @@ def _build_zero_template_candidate(
                 raise ValueError(f"OND three-voltage synthesis requires the full input group: {', '.join(fields)}")
             return tuple(supplied) if supplied else None
         pnom_kw = req("PNomConv")
+        points = adv_kwargs.pop("input_output_points_w", None)
         eff_max = opt("EfficMax", 98.5)
         idc_default, idc_reason = derived_idc_max or (0.0, "0 A (no DC current clipping limit declared)")
         text, meta = synthesize_ond_from_datasheet(
@@ -263,6 +264,10 @@ def _build_zero_template_candidate(
             three_voltage_effic_max=tri("EfficMaxV"), three_voltage_effic_euro=tri("EfficEuroV"),
             source_note=source_note, **adv_kwargs,
         )
+        if points is not None:
+            from ._ac_ceiling import bind_input_output_curve
+            text, meta = bind_input_output_curve(text, meta, points, wake=req("PSeuil"),
+                                                 maximum_kw=req("PMaxOUT"))
         pnom_w = pnom_kw * 1000.0
         _mark_default("PMaxOUT", pnom_kw, "kW", "electrical", "defaulted equal to PNomConv")
         _mark_default("EfficMax", eff_max, "%", "electrical", "default 98.5% peak inverter efficiency")
@@ -516,6 +521,19 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
             if component_type in ("PAN", "OND"):
                 result["source_evidence"] = reconstruction_evidence(
                     component_type, model, result, electrical, technology_source_ids)
+                if synth_meta.get("curve_basis"):
+                    limitations = result["source_evidence"]["limitations"]
+                    result["source_evidence"]["limitations"] = [
+                        item for item in limitations if item != "Model curves are synthesized from selected parameters."
+                    ] + [synth_meta["curve_basis"]]
+                    result["warnings"].append({"field": "input_output_points_w", "message": synth_meta["curve_basis"]})
+                if (component_type == "OND" and "PMaxOUT" in requested
+                        and float(requested["PMaxOUT"]) > float(requested["PNomConv"])
+                        and not (synth_meta.get("thermal_derating") or {}).get("overload_enabled")):
+                    message = ("PMaxOUT exceeds PNomConv but native overload is not enabled. Do not assume "
+                               "extended duty without documented temperature conditions and EOutInv verification.")
+                    result["warnings"].append({"field": "PMaxOUT", "message": message})
+                    result["source_evidence"]["limitations"].append(message)
                 if derived_idc_max:
                     result["source_evidence"]["limitations"].append(idc_disclosure)
             return _commit_sourced_component(

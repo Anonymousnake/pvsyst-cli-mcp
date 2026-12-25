@@ -2,6 +2,13 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.101.0 — Windows releases and native inverter limits
+
+- Bind a documented aggregate active-power limit at inverter terminals on fixed PV-only designs and revisions. Read back both native control views and check every printed hourly `EOutInv` value independently. Keep export limits separate and withhold recommendations on any exceedance.
+- Preserve shared MPPT wiring, reconcile equipment references and tabular design records, and resolve loose rooftop PAN files only on a verified identity match.
+- Report native wind cooling separately from owner thermal formulas; do not claim equivalence without evidence.
+- Build, test and release on Windows only. Promote the exact tested Windows x64 wheel and source archive from the successful `main` CI attempt.
+
 ## v0.100.0 — Installed equipment, design conflicts and signed AC boundaries
 
 - Match installed article numbers to exact catalogue models and keep ground and rooftop quantities, wiring evidence and design choices separate.

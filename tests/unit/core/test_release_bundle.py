@@ -35,9 +35,8 @@ class ReleaseBundleTests(unittest.TestCase):
         stem = f"pvsyst_cli_mcp-{self.version}"
         wheel = f"{stem}-cp310-abi3-"
         self.windows = self.dist / f"{wheel}win_amd64.whl"
-        self.linux = self.dist / f"{wheel}manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
         self.sdist = self.dist / f"{stem}.tar.gz"
-        for path in (self.windows, self.linux, self.sdist):
+        for path in (self.windows, self.sdist):
             path.write_bytes(path.name.encode("ascii"))
 
     def _run(self, command: str, **overrides: object) -> None:
@@ -81,14 +80,11 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertEqual(self.manifest.read_bytes(), trusted)
         self.assertEqual(Path.cwd(), original_cwd)
 
-    def test_single_manylinux_tag_and_multiblock_hash(self) -> None:
-        renamed = self.linux.rename(self.linux.with_name(
-            self.linux.name.replace("manylinux_2_17_x86_64.manylinux2014_x86_64", "manylinux_2_28_x86_64")
-        ))
-        renamed.write_bytes(b"a" * (1024 * 1024) + b"one")
+    def test_windows_wheel_multiblock_hash(self) -> None:
+        self.windows.write_bytes(b"a" * (1024 * 1024) + b"one")
         self._run("create", tag=f"v{self.version}")
         self._run("verify")
-        with renamed.open("r+b") as stream:
+        with self.windows.open("r+b") as stream:
             stream.seek(-3, 2)
             stream.write(b"two")
         self._reject("verify")
@@ -126,12 +122,12 @@ class ReleaseBundleTests(unittest.TestCase):
 
     def test_tampered_swapped_and_missing_files(self) -> None:
         self._run("create")
-        windows, linux = self.windows.read_bytes(), self.linux.read_bytes()
-        self.windows.write_bytes(linux)
-        self.linux.write_bytes(windows)
+        windows, sdist = self.windows.read_bytes(), self.sdist.read_bytes()
+        self.windows.write_bytes(sdist)
+        self.sdist.write_bytes(windows)
         self._reject("verify")
         self.windows.write_bytes(windows)
-        self.linux.write_bytes(linux)
+        self.sdist.write_bytes(sdist)
         self.sdist.unlink()
         self._reject("verify")
         self.sdist.write_bytes(b"modified")
@@ -153,7 +149,7 @@ class ReleaseBundleTests(unittest.TestCase):
         self._reject("create", manifest=self.root / "new.json")
 
     def test_reject_duplicate_or_empty_payload_before_manifest_creation(self) -> None:
-        for payload in (self.linux.read_bytes(), b""):
+        for payload in (self.sdist.read_bytes(), b""):
             with self.subTest(size=len(payload)):
                 self.windows.write_bytes(payload)
                 self._reject("create")
@@ -162,15 +158,25 @@ class ReleaseBundleTests(unittest.TestCase):
     def test_reject_relabelled_distributions(self) -> None:
         for path, before, after in (
             (self.windows, "pvsyst_cli_mcp", "another_project"), (self.sdist, self.version, "999.0.0"),
-            (self.windows, "win_amd64", "win_arm64"), (self.linux, "cp310", "cp311"),
-            (self.linux, "abi3", "cp310"), (self.linux, "x86_64", "aarch64"),
-            (self.linux, "manylinux2014", "linux"), (self.linux, "manylinux_2_17", "musllinux_1_2"),
-            (self.linux, "manylinux2014", "manylinux_2_17"), (self.linux, "manylinux_2_17", "manylinux_2_017"),
+            (self.windows, "win_amd64", "win_arm64"), (self.windows, "cp310", "cp311"),
+            (self.windows, "abi3", "cp310"),
         ):
             with self.subTest(after=after):
                 renamed = path.rename(path.with_name(path.name.replace(before, after)))
                 self._reject("create")
                 renamed.rename(path)
+
+    def test_rejects_extra_linux_macos_or_ambiguous_wheels(self) -> None:
+        for name in (
+            f"pvsyst_cli_mcp-{self.version}-cp310-abi3-manylinux_2_17_x86_64.whl",
+            f"pvsyst_cli_mcp-{self.version}-cp310-abi3-macosx_11_0_arm64.whl",
+            f"pvsyst_cli_mcp-{self.version}-cp310-abi3-win_amd64.whl.bak",
+        ):
+            with self.subTest(name=name):
+                extra = self.dist / name
+                extra.write_bytes(b"extra")
+                self._reject("create")
+                extra.unlink()
 
     def test_manifest_format_integrity_and_unsafe_names(self) -> None:
         self._run("create")

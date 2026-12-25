@@ -88,10 +88,11 @@ def resolve_losses(spec, config):
         config = {**config,'u_factor':spec['losses']['UFactor']}
     if config.get('mounting') and 'u_factor' not in config:
         config = {**config, 'estimated_u_factor':_MOUNT[config['mounting']]}
-        evidence['assumptions'].append('Constant U with no wind term, selected from mounting and ventilation. Site fit unverified')
+        evidence['assumptions'].append('UFactor estimated from mounting and ventilation. Wind term not explicit; site fit unverified')
     losses = spec.setdefault('losses',{})
     if has_wind:
         losses['wind_factor'] = config.get('wind_factor', direct.get('wind_factor'))
+        evidence['assumptions'].append('Native heat coefficients only; a prescribed owner temperature law is unverified.')
         evidence['parameters']['wind_factor'] = {'value': losses['wind_factor'], 'basis': 'declared',
                                                 'unit': 'W/m2K per m/s', 'native_field': 'UVFactor'}
     for key,field in _FIELDS.items():
@@ -159,6 +160,10 @@ def apply_loss_settings(text, config):
 
 def verify_loss_settings(text, config):
     from pvsyst_auto.energy.cable_sections import section_index
+    if 'wind_factor' in config:
+        from pvsyst_auto.workflows._wind_native import read_native_thermal
+        if read_native_thermal(text) != thermal_pair(config.get('u_factor'), config['wind_factor']):
+            raise ValueError('Saved UFactor/UVFactor differ from the selected thermal model')
     lines = text.lstrip('\ufeff').splitlines(keepends=True)
     records = []
     if ac := config.get('ac_cabling'):

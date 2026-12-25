@@ -81,14 +81,15 @@ End of PVObject pvMainArray
 
 
 class ReleaseWorkflowTests(unittest.TestCase):
-    def test_only_manual_macos_backfills_allow_existing_distributions(self):
+    def test_publication_never_skips_existing_distributions(self):
         workflow = Path(__file__).resolve().parents[3] / ".github/workflows/publish-pypi.yml"
         jobs = re.split(r"(?m)^  ([\w-]+):\s*$", workflow.read_text(encoding="utf-8").split("\njobs:\n", 1)[1])
         bodies = dict(zip(jobs[1::2], jobs[2::2]))
-        expected = "${{ github.event_name == 'workflow_dispatch' && inputs.include_macos }}"
+        self.assertNotIn("--clobber", bodies["attach-release-assets"])
         for job in ("publish-testpypi", "publish-pypi"):
             with self.subTest(job=job):
-                self.assertEqual(re.findall(r"(?m)^ +skip-existing: (.+)$", bodies[job]), [expected])
+                self.assertIn("twine upload", bodies[job])
+                self.assertNotIn("skip-existing", bodies[job])
 
 
 if __name__ == "__main__":

@@ -357,7 +357,7 @@ def fit_single_diode_iec61853_lm(
 
 _ADVANCED_PHYSICS_KEYS: dict[str, frozenset[str]] = {
     "PAN": frozenset(("iam_profile_points", "low_light_200_rel_eff_pct", "calibrate_mu_gamma", "iec61853_matrix")),
-    "OND": frozenset(("thermal_derating",)),
+    "OND": frozenset(("thermal_derating", "input_output_points_w")),
     "BTR": frozenset((
         "capa_courant_points", "capa_temper_points", "nb_cycle_max_points",
         "soc_min", "soc_max", "temp_min_charge_c", "temp_min_disch_c",

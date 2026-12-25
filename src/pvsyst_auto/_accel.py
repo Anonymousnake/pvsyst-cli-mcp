@@ -1,7 +1,7 @@
 """Mandatory native Rust core (`pvsyst_auto._core_rs`) loader.
 
 Since ``v0.45.0``, the compiled PyO3/abi3 extension ``pvsyst_auto._core_rs`` is required
-(precompiled wheels are published on PyPI for Windows x64, Linux manylinux x64, and macOS arm64;
+(precompiled wheels are published on PyPI for Windows x64;
 source installs compile via maturin).
 """
 from __future__ import annotations
@@ -13,7 +13,7 @@ import sys
 import threading
 from types import ModuleType
 
-EXPECTED_RUST_CORE_VERSION = "0.100.0"
+EXPECTED_RUST_CORE_VERSION = "0.101.0"
 _RUST_CORE: ModuleType | None = None
 _LOAD_LOCK = threading.Lock()
 

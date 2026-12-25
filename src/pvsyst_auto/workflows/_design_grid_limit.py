@@ -1,4 +1,4 @@
-"""Bind one resolved active injection limit to one native pvSystem."""
+"""Bind one sourced active limit at either injection or the inverter terminals."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta
@@ -7,7 +7,7 @@ import hashlib
 import math
 from pathlib import Path
 
-from pvsyst_auto.energy._system_controls import power_controls_state
+from pvsyst_auto.energy._system_controls import power_controls_state, replace_power_controls
 from pvsyst_auto.native.load_records import grid_limit_state, replace_grid_limit
 from pvsyst_auto.results import fingerprint, interval_energy_factor, iter_result_csv, result_units
 from ._design_facts_extract import _APPROVAL_LABELS, _INJECTION_LIMITS, _key
@@ -63,11 +63,28 @@ def resolve_limit(report):
                           "quantity": "active", "point": "injection"}}
 
 
+def terminal_request(limit):
+    if limit is None:
+        return None
+    if not isinstance(limit, dict) or set(limit) != {"max_active_kw", "source"}:
+        raise ValueError("Require a documented aggregate inverter max_active_kw and source")
+    value, source = limit["max_active_kw"], limit["source"]
+    if (type(value) not in (int, float) or not 0 < value <= 1e7 or Decimal(str(value)) % Decimal("0.1")
+            or not isinstance(source, str) or not 1 <= len(source.strip()) <= 500):
+        raise ValueError("Require a sourced positive active inverter limit in 0.1 kW increments")
+    return {"requested": {"limit_kw": value, "source": source, "quantity": "active", "point": "inverter"}}
+
+
 def bound_limit(evidence):
     if not evidence:
         return None
     expected = resolve_limit(evidence.get("source_report"))
     receipt = evidence.get("grid_export_limit")
+    terminal = terminal_request(evidence.get("inverter_limit"))
+    if terminal or evidence.get("inverter_terminal") is not None:
+        if expected or receipt is not None or terminal != evidence.get("inverter_terminal"):
+            raise ValueError("Conflicting grid and inverter limits or stale inverter limit evidence")
+        return evidence["inverter_terminal"]
     if expected is None and receipt is None:
         return None
     if not expected or receipt != expected:
@@ -75,26 +92,54 @@ def bound_limit(evidence):
     return receipt
 
 
-def _readbacks(store, lines, limit):
+def _readbacks(store, lines, requested):
     _, system = store._sections(lines)
     direct = grid_limit_state(lines, system)
     controls = power_controls_state(lines, system)
     combined = controls.get("grid_limit") or {}
-    common = {"mode": "constant", "point": "injection", "separate_loss": True}
+    limit = requested["limit_kw"]
+    common = {"mode": "constant", "point": requested["point"], "separate_loss": requested["point"] == "injection"}
     if (direct != {**common, "limit_kw": limit} or controls.get("mode") != "configured"
             or combined != {**common, "limit": limit, "quantity": "active"}):
-        raise ValueError("Native grid limit and power controls do not confirm the requested active injection limit")
+        raise ValueError(f"Native grid limit and power controls do not confirm the requested active {requested['point']} limit")
     return {"grid_limit": direct, "power_controls": combined}
+
+
+def terminal_controls(evidence):
+    if not evidence:
+        return None
+    return {"power_factor": {"mode": "none", "pnom_limit": "native"},
+            "grid_limit": {"mode": "constant", "limit": evidence["requested"]["limit_kw"],
+                           "point": "inverter", "quantity": "active", "separate_loss": False}}
+
+
+def revision_terminal(store, lines, parameters, record):
+    terminal = terminal_request(record.get("inverter_limit"))
+    if terminal:
+        if any(row["values"].get("FieldType") != "FixedPlane" for row in parameters["orientations"]):
+            raise ValueError("Inverter limits require fixed PV-only orientations")
+        stage_limit(store, "".join(lines), terminal)
+        record["inverter_terminal"] = terminal
+    return terminal
 
 
 def stage_limit(store, text, evidence):
     _, lines = store._text(text.encode("utf-8"))
     _, system = store._sections(lines)
-    limit = evidence["requested"]["limit_kw"]
-    if grid_limit_state(lines, system).get("mode") == "constant":
-        _readbacks(store, lines, limit)
-    replace_grid_limit(lines, system, {"mode": "constant", "limit_kw": limit})
-    _readbacks(store, lines, limit)
+    requested = evidence["requested"]
+    limit = requested["limit_kw"]
+    direct = grid_limit_state(lines, system)
+    if direct.get("mode") == "constant":
+        _readbacks(store, lines, requested)
+        return text
+    if requested["point"] == "inverter":
+        controls = power_controls_state(lines, system)
+        if direct.get("mode") != "none" or controls.get("mode") != "configured":
+            raise ValueError("Require a plain PV-only grid system without PF, load, storage or other controls")
+        replace_power_controls(lines, system, terminal_controls(evidence))
+    else:
+        replace_grid_limit(lines, system, {"mode": "constant", "limit_kw": limit})
+    _readbacks(store, lines, requested)
     return ("\ufeff" if text.startswith("\ufeff") else "") + "".join(lines)
 
 
@@ -119,12 +164,13 @@ def verify_saved_limit(store, project, variant, evidence):
         return
     data = store._read(store._path(project, variant))
     _, lines = store._text(data)
-    readbacks = _readbacks(store, lines, evidence["requested"]["limit_kw"])
+    readbacks = _readbacks(store, lines, evidence["requested"])
     evidence["applied"] = {**readbacks, "variant": variant, "variant_sha256": hashlib.sha256(data).hexdigest()}
 
 
 def observe_limit(path, evidence):
-    if not evidence:
+    """Check injection only. The independent inverter audit uses EOutInv, never E_Grid."""
+    if not evidence or evidence["requested"].get("point") == "inverter":
         return
     before = fingerprint(path)
     unit = result_units(path, strict=True).get("E_Grid")

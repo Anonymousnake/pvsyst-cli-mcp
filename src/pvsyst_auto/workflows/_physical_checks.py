@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from pvsyst_auto.engineering.inverter_output import audit_inverter_output, native_inverter_limit
+from pvsyst_auto.workflows._design_grid_limit import terminal_request, verify_saved_limit
 from pvsyst_auto.workflows._owner_settlement import audit_settlement, validate_settlement
 from pvsyst_auto.workflows._roof_section import _fixed_tilt, check_roof_section
 
@@ -24,6 +25,14 @@ def preflight_physical(spec, result, *, house=False):
     losses = spec.get('losses') or {}
     wind = isinstance(losses, dict) and losses.get('wind_factor') is not None
     terms = spec.get('owner_settlement')
+    if spec.get('inverter_limit') is not None:
+        try:
+            terminal_request(spec['inverter_limit'])
+            if result.get('grid_export_limit') or spec.get('scope', 'fixed_unshaded_grid') not in (
+                    'fixed_unshaded_grid', 'ground_sheds'):
+                raise ValueError('Require a fixed PV-only design without a simultaneous grid export limit.')
+        except ValueError as exc:
+            result['issues'].append({'field': 'inverter_limit', 'message': str(exc)})
     if terms is not None:
         try:
             validate_settlement(terms)
@@ -88,6 +97,11 @@ def record_inverter_check(record, csv_path, year, *, limit=None, loading=False, 
     _settlement(record, csv_path, year, loading)
     if limit is None:
         limit = record.get('inverter_limit')
+    if loading and 'inverter_terminal' in record:
+        receipt = terminal_request(limit)
+        verify_saved_limit(store, project, variant, receipt)
+        if not receipt or receipt != record['inverter_terminal']:
+            raise ValueError('Saved inverter terminal evidence differs from the documented control')
     derived = None
     if not loading or record.get('native_inverter_envelope') is not None:
         derived = _stored_limit(store, project, variant)

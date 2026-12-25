@@ -22,10 +22,61 @@ _REASONS = {
 _DECISIONS = ("physical_checks", "review_required", "recommendation_withheld", "recommendation", "quote", "construction")
 _STAMP = re.compile(r"(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{2}/[0-9]{2}/[0-9]{2,4})[ T][0-9]{2}:[0-9]{2}(?::[0-9]{2})?")
 _READING = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?")
+_THERMAL_GROUPS = ("thermal", "native_fields", "readback", "saved_readback", "losses", "loss_model")
+_THERMAL_LABELS = ("original", "revised", "original_readback", "revised_readback")
 
 
 def _number(value):
     return type(value) is int or type(value) is float and math.isfinite(value)
+
+
+def _thermal_pair(record):
+    record = mapping(record)
+    for uc_key, uv_key in (("UFactor", "UVFactor"), ("UFactor", "wind_factor"),
+                           ("u_factor", "UVFactor"), ("u_factor", "wind_factor"),
+                           ("Uc", "Uv"), ("uc", "uv")):
+        uc, uv = record.get(uc_key), record.get(uv_key)
+        if _number(uc) and _number(uv):
+            return float(uc), float(uv)
+    for group in _THERMAL_GROUPS:
+        nested = record.get(group)
+        if isinstance(nested, dict) and (pair := _thermal_pair(nested)) is not None:
+            return pair
+    return None
+
+
+def _thermal_label_pair(record, label):
+    record = mapping(record)
+    candidate = record.get(label)
+    if isinstance(candidate, dict):
+        return _thermal_pair(candidate)
+    if label.endswith("_readback"):
+        base = record.get(label.removesuffix("_readback"))
+        if isinstance(base, dict):
+            return _thermal_pair(base)
+    return None
+
+
+def _thermal_readbacks(record):
+    record = mapping(record)
+    pairs = {}
+    for label in _THERMAL_LABELS:
+        if (pair := _thermal_label_pair(record, label)) is not None:
+            pairs[label.removesuffix("_readback")] = pair
+    nested = record.get("readback")
+    if isinstance(nested, dict):
+        for label in ("original", "revised"):
+            if (pair := _thermal_label_pair(nested, label)) is not None:
+                pairs[label] = pair
+    return pairs
+
+
+def _thermal_label_expected(inputs, label):
+    expected = []
+    for item in inputs:
+        if (pair := _thermal_label_pair(item, label)) is not None:
+            expected.append(pair)
+    return expected
 
 
 def _violations(record):
@@ -48,8 +99,13 @@ def _requested(field, result, spec):
             return True
         if field == "roof_section" and record.get("sensitivity_authorization") is not None:
             return True
-        if field == "wind_factor" and any(get(record, key, field) is not None for key in ("losses", "loss_model")):
-            return True
+        if field == "wind_factor":
+            candidates = (record, mapping(record.get("losses")), mapping(record.get("loss_model")),
+                          mapping(record.get("thermal")), mapping(record.get("native_fields")))
+            if any(_thermal_pair(candidate) is not None for candidate in candidates):
+                return True
+            if any(_thermal_label_pair(record, label) is not None for label in ("original", "revised")):
+                return True
     return False
 
 
@@ -90,12 +146,28 @@ def _inverter_consistent(record, check, schedule, inputs):
 
 
 def _thermal_consistent(check, inputs):
+    actual = _thermal_pair(check)
+    if actual is None:
+        return False
     for item in inputs:
-        for values in (item, mapping(item.get("losses")), mapping(item.get("loss_model"))):
-            for key in ("wind_factor", "u_factor"):
-                if values.get(key) is not None and (not _number(values[key]) or check.get(key) != values[key]):
+        values = mapping(item)
+        for group in (values, mapping(values.get("losses")), mapping(values.get("loss_model")),
+                      mapping(values.get("thermal")), mapping(values.get("native_fields"))):
+            for key, actual_value in (("UFactor", actual[0]), ("u_factor", actual[0]), ("Uc", actual[0]),
+                                      ("UVFactor", actual[1]), ("wind_factor", actual[1]), ("Uv", actual[1])):
+                if group.get(key) is not None and (not _number(group[key]) or float(group[key]) != actual_value):
                     return False
+    readbacks = _thermal_readbacks(check)
+    for label, pair in readbacks.items():
+        expected = [candidate for item in inputs for candidate in _thermal_label_expected((item,), label)]
+        if not expected or any(candidate != pair for candidate in expected):
+            return False
     return True
+
+
+def _thermal_scope_supported(record):
+    scope = mapping(record).get("owner_temperature_law")
+    return scope is None or scope == "verified"
 
 
 def physical_decision(result, spec, schedule):
@@ -137,7 +209,17 @@ def physical_decision(result, spec, schedule):
             if not _roof_consistent(check, inputs):
                 status = "unverified"
         elif name == "wind_thermal_check" and status == success:
-            if not linked or not get(schedule, "channels", "TArray") or not _thermal_consistent(check, inputs):
+            for key in ("owner_temperature_law", "native_fields", "thermal", "readback", "original_readback", "revised_readback"):
+                if key in record:
+                    check[key] = record[key]
+            if (thermal_pair := _thermal_pair(record)) is not None:
+                check.setdefault("u_factor", thermal_pair[0])
+                check.setdefault("wind_factor", thermal_pair[1])
+            if not linked or not get(schedule, "channels", "TArray") or not _thermal_consistent(record, inputs):
+                status = "unverified"
+            if not _thermal_scope_supported(record):
+                check["owner_temperature_law"] = record.get("owner_temperature_law")
+                check["thermal_scope"] = "native_response_only"
                 status = "unverified"
         if mismatch:
             check = {"binding_conflict": True}

@@ -11,17 +11,9 @@ env:
 
 jobs:
   build-wheels:
-    name: Build wheel (${{ matrix.os }})
+    name: Build wheel (windows-latest)
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            manylinux: auto
-          - os: windows-latest
-            manylinux: ""
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -30,32 +22,40 @@ jobs:
           cache: 'pip'
           cache-dependency-path: pyproject.toml
       - uses: dtolnay/rust-toolchain@stable
-        if: matrix.os != 'ubuntu-latest'
       - uses: Swatinem/rust-cache@v2
-        if: matrix.os != 'ubuntu-latest'
         with:
           workspaces: rust/pvsyst_core_rs
       - uses: PyO3/maturin-action@v1
         with:
           command: build
           args: --release --locked --out dist
-          manylinux: ${{ matrix.manylinux }}
       - name: Install and smoke-test built wheel
         shell: bash
         run: |
           python -m pip install --force-reinstall dist/*.whl
-          python -c "from importlib.metadata import version; from pathlib import Path; import tomllib; project = tomllib.loads(Path('pyproject.toml').read_text(encoding='utf-8'))['project']; assert version(project['name']) == project['version']"
-          python -c "from pvsyst_auto._accel import rust_accelerator_info; info = rust_accelerator_info(); print(info); assert info['enabled'], info"
+          python -I - <<'PY'
+          from importlib.metadata import version
+          from pathlib import Path
+          import tomllib
+          from pvsyst_auto import _core_rs
+          from pvsyst_auto._accel import rust_accelerator_info
+
+          project = tomllib.loads(Path('pyproject.toml').read_text(encoding='utf-8'))['project']
+          assert version(project['name']) == _core_rs.__version__ == project['version']
+          assert Path(_core_rs.__file__).suffix == '.pyd', _core_rs.__file__
+          assert rust_accelerator_info()['enabled']
+          print(_core_rs.__version__, _core_rs.__file__)
+          PY
           PVSYST_TEST_INSTALLED=1 python -m unittest tests.unit.core.test_rust_parity
       - uses: actions/upload-artifact@v7
         with:
-          name: wheel-${{ matrix.os }}-${{ github.run_attempt }}
+          name: wheel-windows-latest-${{ github.run_attempt }}
           path: dist/*.whl
           if-no-files-found: error
 
   sdist-check:
     name: Build and verify sdist
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
@@ -69,6 +69,7 @@ jobs:
         with:
           workspaces: rust/pvsyst_core_rs
       - name: Build sdist, run Rust tests and verify clean wheel rebuild
+        shell: bash
         env:
           MATURIN_PEP517_ARGS: "--locked"
           CARGO_TARGET_DIR: ${{ github.workspace }}/rust/pvsyst_core_rs/target
@@ -87,7 +88,7 @@ jobs:
   assemble:
     name: Assemble and validate core distributions
     needs: [build-wheels, sdist-check]
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
         with:
@@ -95,11 +96,6 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - uses: actions/download-artifact@v8
-        with:
-          name: wheel-ubuntu-latest-${{ github.run_attempt }}
-          digest-mismatch: error
-          path: candidate/dist
       - uses: actions/download-artifact@v8
         with:
           name: wheel-windows-latest-${{ github.run_attempt }}
@@ -111,9 +107,10 @@ jobs:
           digest-mismatch: error
           path: candidate/dist
       - name: Validate distributions
+        shell: bash
         run: |
-          python -m pip install twine
-          python -m twine check candidate/dist/*
+          python -I -m pip --isolated install --no-cache-dir --only-binary=:all: twine==7.0.0
+          python -I -m twine check candidate/dist/*
           python scripts/release_bundle.py create --dist candidate/dist --manifest candidate/release.json \
             --sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
           sha256sum candidate/dist/* >> "$GITHUB_STEP_SUMMARY"

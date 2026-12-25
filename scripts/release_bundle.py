@@ -11,7 +11,6 @@ import stat
 
 PROJECT = "pvsyst-cli-mcp"
 PYPROJECT = Path(__file__).resolve().parents[1] / "pyproject.toml"
-MANYLINUX = re.compile(r"manylinux(?:1|2010|2014|_[1-9][0-9]*_(?:0|[1-9][0-9]*))_x86_64")
 MAX_MANIFEST_BYTES = 16 * 1024
 
 
@@ -59,13 +58,8 @@ def _distributions(dist: Path, version: str) -> dict[str, str]:
     wheel = f"{stem}-cp310-abi3-"
     required = {f"{stem}.tar.gz", f"{wheel}win_amd64.whl"}
     files = {entry.name: entry for entry in dist.iterdir()}
-    if len(files) != 3 or not required.issubset(files):
-        raise ValueError("expected exactly the project sdist, Windows wheel and Linux wheel")
-    linux_name, = files.keys() - required
-    match = re.fullmatch(re.escape(wheel) + r"(.+)\.whl", linux_name)
-    platforms = match[1].split(".") if match else []
-    if not platforms or len(set(platforms)) != len(platforms) or not all(map(MANYLINUX.fullmatch, platforms)):
-        raise ValueError("expected a cp310-abi3 manylinux x86_64 wheel")
+    if set(files) != required:
+        raise ValueError("expected exactly the project sdist and Windows x64 wheel")
     for path in files.values():
         _check_file(path)
     hashes = {name: _sha256(path) for name, path in files.items()}

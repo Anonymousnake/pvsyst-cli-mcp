@@ -5,6 +5,7 @@ from pathlib import Path
 
 from pvsyst_auto.components.source_evidence import inspected_source_evidence
 from pvsyst_auto.results import fingerprint
+from ._design_grid_limit import terminal_request
 
 RECONSTRUCTION_WARNING = "Reconstructed component models require review of source fields, defaults and site wiring."
 _TEMPERATURE_OPTIONS = {"DesignTempMin": "min_ambient_c", "TempOperMin": "min_operating_c", "TempOperMax": "max_operating_c"}
@@ -65,7 +66,9 @@ def design_evidence(store, spec, components):
                    for key, option in _TEMPERATURE_OPTIONS.items()}
         basis = declared.get("temperature_basis")
     equipment = {k: _component(store, k, components[k]) for k in ("PAN", "OND")}
+    terminal = terminal_request(spec.get("inverter_limit"))
     return {
+        **({"inverter_limit": dict(spec["inverter_limit"]), "inverter_terminal": terminal} if terminal else {}),
         "declared": declared,
         "temperature_sources": sources,
         "temperature_basis": basis,

@@ -13,11 +13,6 @@ on:
         options:
           - testpypi
           - pypi
-      include_macos:
-        description: Also build and upload a macOS arm64 wheel (opt-in; macOS users can otherwise install via sdist)
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   contents: read
@@ -30,94 +25,45 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.repository == 'testpypi'
     uses: ./.github/workflows/build.yml
 
-  build-macos-wheel:
-    name: Build wheel (macos-latest)
-    if: github.event_name == 'workflow_dispatch' && inputs.include_macos
-    runs-on: macos-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-          cache: 'pip'
-          cache-dependency-path: pyproject.toml
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust/pvsyst_core_rs
-      - uses: PyO3/maturin-action@v1
-        with:
-          command: build
-          args: --release --locked --out dist
-      - name: Install and smoke-test built wheel
-        shell: bash
-        run: |
-          python -m pip install --force-reinstall dist/*.whl
-          python -c "from pvsyst_auto._accel import rust_accelerator_info; info = rust_accelerator_info(); print(info); assert info['enabled'], info"
-          if [[ "${GITHUB_EVENT_NAME}" == "release" || "${{ inputs.repository }}" == "pypi" ]]; then
-            [[ "$GITHUB_REF" == refs/tags/v* ]] || { echo 'Select the matching v* tag for PyPI'; exit 1; }
-            python -c "import importlib.metadata, os; assert os.environ['GITHUB_REF_NAME'] == 'v' + importlib.metadata.version('pvsyst-cli-mcp'), 'Release tag and built wheel version differ'"
-          fi
-          PVSYST_TEST_INSTALLED=1 python -m unittest tests.unit.core.test_rust_parity
-      - name: Validate macOS wheel metadata
-        run: |
-          python -m pip install twine
-          python -m twine check dist/*.whl
-          sha256sum dist/*.whl >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: wheel-macos-latest
-          path: dist/*.whl
-          if-no-files-found: error
-
   publish-testpypi:
     if: github.event_name == 'workflow_dispatch' && inputs.repository == 'testpypi'
     needs: build-test
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
+    timeout-minutes: 10
     environment:
       name: testpypi
       url: https://test.pypi.org/p/pvsyst-cli-mcp
     permissions:
       id-token: write
     steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install publishing tools before downloading the candidate
+        run: >-
+          python -I -m pip --isolated install --no-cache-dir --only-binary=:all:
+          twine==7.0.0 pypi-attestations==0.0.32
       - uses: actions/download-artifact@v8
         with:
           name: candidate-${{ github.run_id }}-${{ github.run_attempt }}
           path: candidate
           digest-mismatch: error
-      - name: Publish core distributions to TestPyPI (OIDC Trusted Publishing)
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: candidate/dist/
-          repository-url: https://test.pypi.org/legacy/
-          skip-existing: ${{ github.event_name == 'workflow_dispatch' && inputs.include_macos }}
-
-  publish-testpypi-macos:
-    name: Publish macOS wheel to TestPyPI
-    if: github.event_name == 'workflow_dispatch' && inputs.repository == 'testpypi' && inputs.include_macos
-    needs: [build-macos-wheel, publish-testpypi]
-    runs-on: ubuntu-latest
-    environment:
-      name: testpypi
-      url: https://test.pypi.org/p/pvsyst-cli-mcp
-    permissions:
-      id-token: write
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: wheel-macos-latest
-          path: dist
-      - name: Publish macOS wheel to TestPyPI (OIDC Trusted Publishing)
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          repository-url: https://test.pypi.org/legacy/
-          skip-existing: true
+      - name: Sign and publish to TestPyPI with OIDC Trusted Publishing
+        shell: bash
+        env:
+          PYTHON_KEYRING_BACKEND: keyring.backends.null.Keyring
+        run: |
+          [[ -n "$ACTIONS_ID_TOKEN_REQUEST_URL" && -n "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" ]]
+          unset TWINE_USERNAME TWINE_PASSWORD
+          python -I -m pypi_attestations sign candidate/dist/*.whl candidate/dist/*.tar.gz
+          python -I -m twine upload --non-interactive --attestations \
+            --repository-url https://test.pypi.org/legacy/ \
+            candidate/dist/*.whl candidate/dist/*.tar.gz candidate/dist/*.publish.attestation
 
   verify-main-ci:
     name: Verify and promote the exact tested distributions
     if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.repository == 'pypi')
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     timeout-minutes: 10
     permissions:
       contents: read
@@ -131,7 +77,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - name: Require the latest successful main push and intact tag
+      - name: Require success of the latest main push and an intact tag
         id: origin
         env:
           GH_TOKEN: ${{ github.token }}
@@ -144,6 +90,7 @@ jobs:
           digest-mismatch: error
           path: candidate
       - name: Verify each distribution, version, source and run before promotion
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           CI_RUN: ${{ steps.origin.outputs.run_id }}
@@ -163,78 +110,66 @@ jobs:
   publish-pypi:
     if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.repository == 'pypi')
     needs: verify-main-ci
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
+    timeout-minutes: 10
     environment:
       name: pypi
       url: https://pypi.org/p/pvsyst-cli-mcp
     permissions:
       id-token: write
     steps:
+      - name: Require a single promoted artifact ID
+        shell: bash
+        env:
+          ARTIFACT_ID: ${{ needs.verify-main-ci.outputs.artifact_id }}
+        run: '[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install publishing tools before downloading verified distributions
+        run: >-
+          python -I -m pip --isolated install --no-cache-dir --only-binary=:all:
+          twine==7.0.0 pypi-attestations==0.0.32
       - uses: actions/download-artifact@v8
         with:
           artifact-ids: ${{ needs.verify-main-ci.outputs.artifact_id }}
           merge-multiple: true
           digest-mismatch: error
           path: dist
-      - name: Publish core distributions to PyPI (OIDC Trusted Publishing)
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          skip-existing: ${{ github.event_name == 'workflow_dispatch' && inputs.include_macos }}
-
-  publish-pypi-macos:
-    name: Publish macOS wheel to PyPI
-    if: github.event_name == 'workflow_dispatch' && inputs.repository == 'pypi' && inputs.include_macos
-    needs: [build-macos-wheel, publish-pypi]
-    runs-on: ubuntu-latest
-    environment:
-      name: pypi
-      url: https://pypi.org/p/pvsyst-cli-mcp
-    permissions:
-      id-token: write
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: wheel-macos-latest
-          path: dist
-      - name: Publish macOS wheel to PyPI (OIDC Trusted Publishing)
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          skip-existing: true
+      - name: Sign and publish to PyPI with OIDC Trusted Publishing
+        shell: bash
+        env:
+          PYTHON_KEYRING_BACKEND: keyring.backends.null.Keyring
+        run: |
+          [[ -n "$ACTIONS_ID_TOKEN_REQUEST_URL" && -n "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" ]]
+          unset TWINE_USERNAME TWINE_PASSWORD
+          python -I -m pypi_attestations sign dist/*.whl dist/*.tar.gz
+          python -I -m twine upload --non-interactive --attestations \
+            --repository-url https://upload.pypi.org/legacy/ \
+            dist/*.whl dist/*.tar.gz dist/*.publish.attestation
 
   attach-release-assets:
     name: Attach core distributions to Release
     if: github.event_name == 'release'
     needs: verify-main-ci
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     permissions:
       contents: write
     steps:
+      - name: Require a single promoted artifact ID
+        shell: bash
+        env:
+          ARTIFACT_ID: ${{ needs.verify-main-ci.outputs.artifact_id }}
+        run: '[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
       - uses: actions/download-artifact@v8
         with:
           artifact-ids: ${{ needs.verify-main-ci.outputs.artifact_id }}
           merge-multiple: true
           digest-mismatch: error
           path: dist
-      - name: Upload tested wheels and sdist to GitHub Release
+      - name: Upload tested Windows wheel and sdist to GitHub Release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release upload "$GITHUB_REF_NAME" dist/*.whl dist/*.tar.gz --clobber
-
-  attach-macos-release-asset:
-    name: Attach macOS wheel to Release
-    if: github.event_name == 'workflow_dispatch' && inputs.repository == 'pypi' && inputs.include_macos && startsWith(github.ref, 'refs/tags/v')
-    needs: [build-macos-wheel, publish-pypi-macos]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: wheel-macos-latest
-          path: dist
-      - name: Upload tested macOS wheel to GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: gh release upload "$GITHUB_REF_NAME" dist/*.whl --clobber
+        run: gh release upload "$GITHUB_REF_NAME" dist/*.whl dist/*.tar.gz

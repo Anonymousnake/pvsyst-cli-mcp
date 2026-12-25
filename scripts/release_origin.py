@@ -10,13 +10,11 @@ from urllib.parse import quote
 
 
 REQUIRED_JOBS = {
-    'Build wheel (ubuntu-latest)',
     'Build wheel (windows-latest)',
     'Build and verify sdist',
     'Assemble and validate core distributions',
     'PDF extra (real pypdf, zero skips)',
-    *(f'Offline ({system}-latest, Python {version})'
-      for system in ('windows', 'ubuntu') for version in ('3.10', '3.12')),
+    *(f'Offline (windows-latest, Python {version})' for version in ('3.10', '3.12')),
 }
 
 
@@ -45,8 +43,8 @@ def resolve(api, repo, ref, sha):
     page = api(f'actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100')
     jobs = page['jobs']
     if (len(jobs) != page['total_count'] or any(job['conclusion'] != 'success' for job in jobs)
-            or not REQUIRED_JOBS.issubset(job['name'].rsplit(' / ', 1)[-1] for job in jobs)):
-        raise ValueError('A full successful CI attempt is required, including PDF and all platforms')
+            or sorted(job['name'].rsplit(' / ', 1)[-1] for job in jobs) != sorted(REQUIRED_JOBS)):
+        raise ValueError('A full successful Windows CI attempt is required, including real PDF checks')
     main = api('git/ref/heads/main')['object']
     if main['type'] != 'commit' or main['sha'] != sha:
         raise ValueError('main no longer points to the tested commit')

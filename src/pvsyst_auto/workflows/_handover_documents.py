@@ -404,6 +404,9 @@ def engineering_documents(inventory, identity, result, spec, blocks, sidecars, *
     summary = {"replay_note": _GREENFIELD_REPLAY_NOTE, "run_status": result.get("status"), "native_consumption_verified": result.get("native_consumption_verified") is True,
                "metrics": metrics, "design_evidence": design, **selected(result, ("design_summary", "utility_summary", "scene_summary",
                    "coordinate_frame", "geometry_audit", "diagnostics", "loss_baseline_disclosure", "electrical_shading_output", "native_roof_hourly_outputs"))}
+    if result.get("wind_thermal_check") or get(result, "loss_baseline_disclosure", "thermal"):
+        from ._pv_thermal import thermal_scope
+        summary["thermal_scope"] = thermal_scope()
     # These are optional audit-ledger projections.  Keep precedence deterministic
     # and avoid manufacturing null fields for legacy runs.
     for key in ("cad_coverage", "gable_ridge", "zone_breakdown", "orientations", "orientation_summary",

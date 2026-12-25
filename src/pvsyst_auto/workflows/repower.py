@@ -14,6 +14,7 @@ from pvsyst_auto.pvobject import objects
 from pvsyst_auto.workflows._effects import effect_variables, record_effects
 from pvsyst_auto.workflows._roof_section import preflight_revision_constraints, verify_revision_roof
 from pvsyst_auto.workflows._physical_checks import record_inverter_check
+from pvsyst_auto.workflows._design_grid_limit import revision_terminal, stage_limit, verify_saved_limit
 from pvsyst_auto.engineering.economics import evaluate_economics
 from pvsyst_auto.engineering.comparison import build_project_handoff
 from pvsyst_auto.engineering.sizing import suggest_sizing
@@ -544,6 +545,7 @@ def _run_repower(cli, store, snapshot, *, source_project, source_variant, new_pr
                                            source_handoff=source_handoff, blocks=blocks,
                                            sensitivity_authorization=sensitivity_authorization,
                                            inverter_limit=inverter_limit, owner_settlement=owner_settlement)
+            terminal = revision_terminal(store, lines, parameters, record)
             if any(b.object_type == "pvGridStorage" for b in blocks):
                 raise ValueError("Brownfield repowering currently excludes pvGridStorage variants; use storage updates instead")
             if next(b for b in blocks if not b.path).one("PRCorrTemp")[1] != "False":
@@ -664,6 +666,8 @@ def _run_repower(cli, store, snapshot, *, source_project, source_variant, new_pr
                 if w not in record["warnings"]:
                     record["warnings"].append(w)
             out_text = "".join(updated_lines).lstrip("\ufeff")
+            if terminal:
+                out_text = stage_limit(store, out_text, terminal)
             prefix = b"\xef\xbb\xbf" if (raw_vc.startswith(b"\xef\xbb\xbf") or not out_text.isascii()) else b""
             store._replace_checked(target_vc, raw_vc, prefix + out_text.encode("utf-8"))
             record["revision"] = {**cloned, "sha256": fingerprint(target_vc)}
@@ -673,6 +677,7 @@ def _run_repower(cli, store, snapshot, *, source_project, source_variant, new_pr
                 raise ValueError("Revised input handoff is blocked: " + str(record["input_handoff"]["issues"]))
 
             verify_revision_roof(store, record)
+            verify_saved_limit(store, new_project, new_variant, terminal)
             save("simulation")
             _check_assets(store, record)
             variables = list(VAR_GROUPS["all_common"])
@@ -705,6 +710,7 @@ def _run_repower(cli, store, snapshot, *, source_project, source_variant, new_pr
             record["run"] = run
             save("results")
             verify_revision_roof(store, record)
+            verify_saved_limit(store, new_project, new_variant, terminal)
             record["native_context"] = verify_native_csv_context(
                 paths["csv"],
                 {"Project": new_project, "Simulation variant": Path(new_project).stem + "." + new_variant,

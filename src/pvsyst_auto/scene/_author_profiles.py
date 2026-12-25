@@ -2,6 +2,7 @@
 from __future__ import annotations
 import math
 from pvsyst_auto.pvobject import pan_validation_fields
+from pvsyst_auto.scene._model_identity import same_pan_model
 from pvsyst_auto.scene._surface_topology import SceneValidationError as SurfaceValidationError, surface_loops
 from pvsyst_auto.validation import finite_number as _finite
 from pvsyst_auto.scene.geometry import coordinate_text as _num, rotate_z as _rotate_z
@@ -87,7 +88,10 @@ def module_profile(fields, explicit=None):
     _vfail(not math.isfinite(nom_power) or nom_power <= 0, "PAN nom_power must be a finite positive number")
     name, (depth, depth_source) = _pick(fields, ("Model",), "Model"), _resolve_depth(fields, explicit)
     if explicit is not None:
-        _vfail(explicit["name"] != name, "module_geometry.model_name disagrees with the loose PAN")
+        makers = fields.get("Manufacturer", ())
+        maker = makers[0] if len(makers) == 1 else ""
+        _vfail(not same_pan_model(explicit["name"], name, maker, filename=explicit.get("pan_filename")),
+               "module_geometry.model_name disagrees with the loose PAN")
         for label, actual, wanted in (("width_m", short_side, explicit["width_m"]),
                                       ("length_m", long_side, explicit["length_m"]), ("nom_power_wp", nom_power, explicit["nom_power"])):
             _vfail(abs(actual - wanted) > TOL * max(1.0, abs(actual)), f"module_geometry.{label} disagrees with the loose PAN")
@@ -122,6 +126,8 @@ def resolve_modules(components, pan_name, geometry):
         return explicit | {"metadata_source": "caller-provided-for-native-database-reference", "depth_source": "caller-provided"}, (pan_path, pan_bytes)
     _vfail(bool(inspected["structural_errors"]), "PAN has structural errors: " + "; ".join(inspected["structural_errors"]))
     _vfail(bool(inspected["known_value_errors"]), "PAN has value errors: " + "; ".join(inspected["known_value_errors"]))
+    if explicit:
+        explicit = {**explicit, "pan_filename": pan_path.name}
     return module_profile(pan_validation_fields(components._text("PAN", pan_bytes)[1]), explicit), (pan_path, pan_bytes)
 
 def _per_table_geometry(layout):

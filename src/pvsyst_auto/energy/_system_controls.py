@@ -312,7 +312,7 @@ _PWR_ORDER = (*_PWR_PF_OWN, *_PWR_GRID_OWN)
 _PWR_PF_BITS = 0x00F00000
 _PWR_PF_MODE_BITS = {"none": 0x00000000, "constant": 0x00100000, "monthly": 0x00300000}
 _PWR_LEGAL = frozenset((
-    0x00000000, 0x00100000, 0x00300000, 0x00500000, 0x00900000, 0x04000000, 0x05000000,
+    0x00000000, 0x00100000, 0x00300000, 0x00500000, 0x00900000, 0x01000000, 0x04000000, 0x05000000,
     0x06000000, 0x06100000, 0x05100000, 0x07100000, 0x05300000, 0x07300000, 0x01100000,
     0x03100000, 0x05900000, 0x07900000, 0x05500000, 0x07500000, 0x00B00000, 0x00700000, 0x05B00000, 0x05700000,
 ))
@@ -388,6 +388,8 @@ def _coupling(power_factor, grid):
         return
     strict = mode == "constant" and pnom == "native"
     separate, point = grid["separate_loss"], grid["point"]
+    if mode == "none" and pnom == "native" and grid["quantity"] == "active" and point == "inverter":
+        return
     if not separate and not (strict and point == "injection"):
         raise ValueError("A limit without separate loss is verified only for injection with native constant PF")
     if point == "inverter" and not (strict and separate):

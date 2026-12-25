@@ -12,7 +12,7 @@ _LABEL = re.compile(r"[\w][\w.+-]{0,99}")
 _HASH = re.compile(r"[0-9a-f]{64}")
 _UNIT = re.compile(r"[A-Za-z0-9%°²³·^._-]{1,16}(?:/[A-Za-z0-9²³°._-]{1,12})?")
 _MODEL_FIELDS = ("module_model", "inverter_model", "module.model", "inverter.model")
-_PARAMETERS = ("tilt", "tilt_deg", "azimuth", "azimuth_deg", "pitch_m", "u_factor", "wind_factor",
+_PARAMETERS = ("tilt", "tilt_deg", "azimuth", "azimuth_deg", "pitch_m", "u_factor", "UFactor", "wind_factor",
                "soiling_pct", "dc_wiring_loss_pct", "ac_wiring_loss_pct", "modules_in_series", "strings",
                "inverter_count", "target_dc_kw", "max_active_kw")
 

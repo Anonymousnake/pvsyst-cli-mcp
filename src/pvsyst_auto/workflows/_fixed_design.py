@@ -75,6 +75,28 @@ def dome_native_plan(plan, target, *, as_built):
     return {k: v for k, v in plan.items() if k != 'subarray_allocations'}
 
 
+def _shared_port_rows(rows):
+    """Represent a declared, uniformly wired shared bank as siblings of one native inverter node."""
+    from collections import Counter
+    groups = Counter(row.get('power_sharing_inverter_id', -1) for row in rows)
+    for row in rows:
+        group = row.get('power_sharing_inverter_id', -1)
+        if group < 0 or groups[group] > 1:
+            yield row
+            continue
+        count = row.get('n_inverter', 1)
+        ports = row['n_inv_mppt']
+        if (row.get('independent_mppt') is False or type(count) is not int or count < 1
+                or ports % count or ports < count * 2):
+            raise ValueError('A shared power stage needs at least two independent MPPTs per inverter')
+        first = (ports // count // 2) * count
+        for quantity in (first, ports - first):
+            member = dict(row, n_inv_mppt=quantity, n_string_ch=quantity * (row['n_string_ch'] // ports))
+            if row.get('strings_per_mppt') is not None:
+                member['strings_per_mppt'] = row['strings_per_mppt'][:quantity]
+            yield member
+
+
 def normalize_fixed(spec: dict) -> dict:
     """Preserve submitted physical circuits. Never repartition a locked connection."""
     fixed = spec.get('scope', 'fixed_unshaded_grid') == 'fixed_unshaded_grid'
@@ -155,6 +177,8 @@ def normalize_fixed(spec: dict) -> dict:
             if groups.setdefault(physical, key) != key or identities.setdefault(key, physical) != physical:
                 raise ValueError('inverter_id must have a unique correspondence to the physical inverter group')
         normalized.append(row)
+    if fixed:
+        normalized = list(_shared_port_rows(normalized))
     return {**spec, 'scope': spec.get('scope', 'fixed_unshaded_grid'), 'subarrays': normalized}
 
 
@@ -317,6 +341,11 @@ def check_fixed_readback(store, project, variant, *, tilt, azimuth, pan, ond, ro
         required = {'PVModule': row.get('pan_name',pan), 'GInverter': row.get('ond_name',ond), 'NModSerie': row['n_mod_serie'],
                     'NStringCh': row['n_string_ch'], 'NInverter': row['n_inverter'], 'NInvMPPT': row['n_inv_mppt']}
         if 'power_sharing_inverter_id' in row:
+            sharing = bool(int(sub.one('Flags')[1].lstrip('$'), 16) & 0x100)
+            if sharing != (row['power_sharing_inverter_id'] >= 0):
+                raise ValueError('Saved power sharing flag differs from the declared inverter group')
+            if 'pnom_ac_in_mppt' in row:
+                check(f'{idx}.PNomAC_InMPPT', sub.one('PNomAC_InMPPT')[1], float(f"{row['pnom_ac_in_mppt']:.2f}"))
             required['NoOrientation'] = row['orientation_id']
             required['SubArrayId'] = row['subarray_id']
             required['PowerSharingInverterId'] = row['power_sharing_inverter_id']

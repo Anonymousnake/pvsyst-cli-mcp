@@ -12,6 +12,7 @@ from pvsyst_auto.workflows.attachments import read_attachment
 from pvsyst_auto.workflows.design_facts import (
     _FIELDS, _add_fact, _collect, _field, _issue, _key, _same, resolve_design_facts, revalidate_equipment,
 )
+from pvsyst_auto.scene._model_identity import same_pan_model
 
 
 _RATINGS = {
@@ -43,7 +44,9 @@ def _match(workspace, role, model, maker, confirmed_file, values):
             manufacturer = info.get('manufacturer') or ''
             if maker and not _same(manufacturer, maker):
                 continue
-            if model and _key(model) not in _key(name):
+            exact = bool(model and (same_pan_model(model, name, manufacturer, filename=path.name)
+                                    if role == 'module' else _same(name, model)))
+            if model and not exact and _key(model) not in _key(name):
                 continue
             specs = store._extract_specs(kind, store._text(kind, data)[1])
             fields = {f:specs.get(k) for f,k in _RATINGS[role].items()}
@@ -57,7 +60,6 @@ def _match(workspace, role, model, maker, confirmed_file, values):
                 continue
             if not (model or confirmed_file or (maker and supplied)):
                 continue
-            exact = bool(model and _same(name, model))
             results.append({'name':path.name, 'model':name, 'manufacturer':manufacturer, 'exact':exact,
                             'ratings':fields, 'sha256':hashlib.sha256(data).hexdigest()})
         except (ValueError, OSError):

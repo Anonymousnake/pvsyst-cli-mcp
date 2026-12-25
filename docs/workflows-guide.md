@@ -207,7 +207,9 @@ Year;Month;Day;Hour;GHI;Tamb;DHI
 }
 ```
 
-`inverter_output_check` 逐时段比对打印的 `EOutInv`，保留原值、峰值和超限时刻。单组等配、无共享、无过载的受支持电路，可用原生回读台数乘以同型号厂家明确引用且相等的 `PMaxOUT` 与 `PNomConv`。其余情况请提供适用的全站硬上限。并网批复、kVA 和额定值本身都不能代替硬上限。未检出超限不代表已验证瞬时行为、单机分配或原生限幅控制。
+对固定式纯光伏并网项目，在设计和每次修订时明确提交 `inverter_limit`，以 0.1 kW 为步长填写全站有功硬上限及出处。仿真前在逆变器端设置原生限值，并回读限值和功率控制设置。该模式关闭单列限发损耗（`LimGrSeparLoss=False`），否则并网点可能已限发而 `EOutInv` 仍超限。不可同时设置并网点注入上限，也不覆盖已有冲突控制。
+
+`inverter_output_check` 逐时段比对打印的 `EOutInv`，保留原值、峰值和超限时刻。未明确提交硬上限时，受支持的单组等配、无共享、无过载电路可用原生回读台数乘以同型号厂家明确引用且相等的 `PMaxOUT` 与 `PNomConv`，仅作事后检查。并网批复、kVA 和额定值本身都不能代替硬上限。未检出小时超限不代表已验证瞬时行为或单机分配。
 
 `owner_settlement_check` 仅用于纯光伏并网的算术核对。令 `P` 为一小时内从逆变器端有符号电量求得的平均 kW，`F = max(P, 0)`，损耗率为 `f`。`forward_linear` 扣 `f × F`；`forward_squared` 扣 `f × F² / reference_kw`；`signed_squared` 扣 `f × P² / reference_kw`，反向时也有损耗。平方模型必须明确基准功率。每小时从 `P` 扣去上述损耗和连续服务功率，保留负值；不从 `E_Grid` 重复扣减。原生并网端减算术对照为正表示原生值更高。
 
@@ -364,8 +366,8 @@ async def check_design(session, spec):
   ```sh
   python -m pip install build
   python -m build
-  python -m pip install dist/pvsyst_cli_mcp-0.100.0-cp310-abi3-*.whl
+  python -m pip install dist/pvsyst_cli_mcp-0.101.0-cp310-abi3-win_amd64.whl
   python scripts/ci_checks.py --workers auto --report dist/ci-report.json
   python scripts/run_tests.py --suite unit --exclude-ci-checks --workers auto --timings 10
   ```
-- **CI/发布**：[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 在 `main` 与 PR 上按 OS 编译一次 `cp310-abi3` wheel（并跑 `cargo test`），再交给 Ubuntu / Windows × Python 3.10 / 3.12 矩阵运行去重并行校验（`ci_checks.py --workers auto` + `--suite unit --exclude-ci-checks --workers auto`）；发布 GitHub Release 时由 [`.github/workflows/publish-pypi.yml`](../.github/workflows/publish-pypi.yml) 并行构建 Linux/Windows wheel 与 sdist 并通过全量离线矩阵后发布至 PyPI 及 Release（macOS 用户可直接经 sdist 源码构建，或通过 `workflow_dispatch` 勾选 `include_macos=true` 按需补传 macOS wheel，避免托管 macOS runner 排队超时导致主发版误报失败）。
+- **CI/发布**：[Windows CI](../.github/workflows/ci.yml) 构建 Windows x64 `cp310-abi3` wheel 和源码包，在 Windows 上验证源码重建、Rust、Python 3.10 / 3.12 离线测试、短路径和真实 `pypdf`。只有 `main` 同一提交的最新推送检查全部通过后才能打标签。[发布流程](../.github/workflows/publish-pypi.yml) 核对提交、运行编号、重试次数和文件摘要后，直接发布这两个已验证的文件，不重新构建。

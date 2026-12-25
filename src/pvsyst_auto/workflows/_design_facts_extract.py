@@ -18,7 +18,8 @@ from pvsyst_auto.workflows._design_facts_geo import (
 )
 from pvsyst_auto.workflows._equipment_columns import EXTRA_RATINGS
 from pvsyst_auto.workflows._equipment_ratings import front_stc
-from pvsyst_auto.workflows._equipment_text import catalog_cells, context_rows, retired_sections
+from pvsyst_auto.workflows._equipment_text import context_rows, retired_sections
+from pvsyst_auto.workflows._pv_fact_tables import pv_cells
 from pvsyst_auto.workflows._equipment_tables import ModelColumnError, long_field, matrix_field, model_columns, table_style
 from pvsyst_auto.workflows.attachments import (
     SourceBlock as _Block, image_excerpts, project_blocks, read_attachment, spreadsheet,
@@ -32,7 +33,8 @@ _METER_DATE = re.compile(r"(\d{4}|\d{1,2})([-/.])(\d{1,2})\2(\d{4}|\d{1,2})(?:[ 
 _DASHES = str.maketrans("−–—﹣－＋", "-----+")
 _NUMBER = r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
 _SITE_ELEVATION = re.compile(
-    rf"(?P<height>{_NUMBER}\s*m)\s+(?:above (?:mean )?sea level|a(?:m)?sl)"
+    rf"(?:approximately\s+)?(?P<height>{_NUMBER}\s*m)\s+(?:above (?:mean )?sea level|a(?:m)?sl)"
+    r"(?:\s*\((?:design|planning) datum, not surveyed\))?"
     r"(?:,\s*(?:an?\s+)?(?:approximate\s+)?(?:planning|site|design) datum"
     r"(?:,\s*not\s+(?:(?:a|the)\s+)?(?:weather\s+)?station elevation)?)?\.?", re.I)
 _VALUE = re.compile(rf"(?P<number>{_NUMBER})\s*(?P<unit>(?:[^\d.,;+\-\s][^\d.,;+\-]*(?:(?<!\s)[23])?)?)", re.ASCII)
@@ -70,7 +72,9 @@ _FIELDS = {
     "year": _Field("", 1969, 2068, ("simulation year", "weather year", "仿真年份"), True),
     "module_count": _Field("", 1, 20_000_000, ("module count", "modules", "number of modules", "total modules", "组件数", "组件数量"), True),
     "uniform_strings": _Field("", 0, 1, ("equal string lengths", "等长组串"), True),
-    "modules_per_string": _Field("", 1, 200, ("modules per string", "module series count", "每串组件数"), True),
+    "modules_per_string": _Field("", 1, 200, ("modules per string", "module series count", "modules in series", "series modules", "每串组件数"), True),
+    "strings_per_inverter": _Field("", 1, 100000, ("strings per inverter", "strings per converter", "strings/inverter"), True),
+    "used_mppts_per_inverter": _Field("", 1, 256, ("used mppts per inverter", "used trackers per inverter"), True),
     "string_count": _Field("", 1, 3_200_000, ("string count", "total strings", "number of strings", "组串数"), True),
     "inverter_count": _Field("", 1, 320_000, ("inverter count", "number of inverters", "逆变器数量"), True),
     "used_mppt_count": _Field("", 1, 3_200_000, ("used mppts", "connected mppts", "已接入mppt数", "使用mppt数"), True),
@@ -141,7 +145,10 @@ def _key(value: str) -> str:
 
 _LABELS = {alias: field for field, aliases in _TEXT_FIELDS.items() for alias in (field, *aliases)}
 _LABELS.update({alias: field for field, desc in _FIELDS.items() for alias in (field, *desc.labels)})
-_TOPOLOGY = {"module_count", "modules_per_string", "string_count", "inverter_count", "used_mppt_count", "strings_per_mppt"}
+_LABELS.update({'station strings': 'string_count', 'plant total strings': 'string_count',
+                'maximum continuous active power': 'inverter.max_ac_kw', 'continuous active ceiling': 'inverter.max_ac_kw'})
+_TOPOLOGY = {"module_count", "modules_per_string", "string_count", "inverter_count", "used_mppt_count",
+             "strings_per_mppt", "strings_per_inverter", "used_mppts_per_inverter"}
 _MISSING = {"", "-", "n/a", "na", "unknown", "tbd", "未提供", "待确认"}
 _INHERITED_MODEL_FIELDS = ("model", "manufacturer", "region")
 _AMBIGUOUS_CAPACITY_LABELS = frozenset({
@@ -712,7 +719,7 @@ def _source_records(block, source, ext, report=None):
             for label, value, line, column, original in context_rows(lines):
                 yield _Record(label, value, block, line, source.get("group"), source.get("equipment"),
                               column=column, original=original)
-        for cell in catalog_cells(lines, source.get("equipment"), consumed, csv_file=ext == "csv"):
+        for cell in pv_cells(lines, source.get("equipment"), consumed, csv_file=ext == "csv"):
             group = source.get("group")
             table_group = dict(cell.context).get("table_group")
             if group and table_group and _key(group) != _key(table_group):

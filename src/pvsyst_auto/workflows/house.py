@@ -9,6 +9,7 @@ import subprocess
 
 from pvsyst_auto.native.cli import VAR_GROUPS, build_sfi, iter_result_csv, result_units
 from pvsyst_auto.workflows._physical_checks import observe_design, preflight_physical
+from pvsyst_auto.workflows._design_grid_limit import stage_limit, terminal_request, verify_saved_limit
 from pvsyst_auto.engineering.diagnostics import compact_diagnostics_summary, diagnose_simulation_csv
 from pvsyst_auto.engineering.comparison import ROOF_DECLARATIONS, roof_declarations, roof_handoff_matches
 from pvsyst_auto.results import annual_summary, fingerprint, verify_native_csv_context, verify_pdf_header
@@ -348,6 +349,14 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 # Native inspection labels matching 1990 data "declared"; use the requested dates.
                 generic_reference = False
             zero_template = synth_payload is not None
+            terminal = terminal_request(request.get("inverter_limit"))
+            if terminal:
+                if zero_template:
+                    synth_payload["vc0_text"] = stage_limit(store, synth_payload["vc0_text"], terminal)
+                else:
+                    if working_vc0 is None:
+                        working_vc0 = store._read(paths["source_variant"]).decode("utf-8-sig")
+                    working_vc0 = stage_limit(store, working_vc0, terminal)
             sources = {key: path for key, path in paths.items() if key in ("source_project", "source_variant", "site", "met", "pan", "ond")}
             weather_receipt = None
             if (wname := request.get("weather_manifest_name")) is not None:
@@ -622,6 +631,9 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
             ran_simulation = False
             if record["phase"] == "native_saved":
                 unchanged()
+                if terminal:
+                    verify_saved_limit(store, request["new_project"], record["variant"], terminal)
+                    record["inverter_terminal"] = terminal
                 bind_engineering_inputs()
                 if record["runs"] and not retry_simulation:
                     raise ValueError("Previous simulation attempt is retained; explicit retry_simulation=true creates new outputs")
@@ -656,6 +668,10 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 stage("simulated")
             if position() >= PHASES.index("simulated"):
                 unchanged()
+                if terminal:
+                    verify_saved_limit(store, request["new_project"], record["variant"], terminal)
+                    if terminal != record.get("inverter_terminal"):
+                        raise ValueError("Saved roof inverter control differs from the requested limit")
                 attempt = record["runs"][-1]
                 number = len(record["runs"])
                 stem = Path(request["new_project"]).stem + f"_house_run{number:02d}"

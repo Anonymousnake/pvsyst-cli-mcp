@@ -24,6 +24,7 @@ from pvsyst_auto.workflows._equipment_columns import EFFICIENCY_FIELD
 from pvsyst_auto.workflows._equipment_options import associate_catalogue, equipment_options
 from pvsyst_auto.workflows._equipment_text import superseded
 from pvsyst_auto.workflows._installation_evidence import bind_installations, installation_records
+from pvsyst_auto.workflows._pv_fact_registers import register_records
 
 
 _AREA_M2_VALUE = re.compile(rf"(?P<number>{_NUMBER})\s*(?P<unit>m2)", re.I | re.ASCII)
@@ -112,6 +113,7 @@ def _add_fact(report, field, value, *, status, raw=None, unit="", canonical_unit
 
 def _collect(workspace, config, report, *, document_blocks=None):
     entries = []
+    documents = []
     char_count = 0
     for entry in config["sources"]:
         field = f"design_sources.sources.{entry['id']}"
@@ -136,8 +138,8 @@ def _collect(workspace, config, report, *, document_blocks=None):
                         raise ValueError("Source set exceeds the 6,000-record limit")
                     rows.append(record)
             entries.extend((source, row) for row in rows)
-            if document_blocks is not None and source.format in ('txt', 'csv', 'text'):
-                document_blocks.extend((source, block) for block in blocks)
+            if source.format in ('txt', 'csv', 'text'):
+                documents.extend((source, block) for block in blocks)
         except FileNotFoundError:
             _issue(report, field, "Source not found. Use the exact workspace-relative path, e.g. UserData/readings.csv or Meteo/weather.csv; no folders are searched.")
         except (ValueError, OSError, csv.Error, RuntimeError) as exc:
@@ -146,6 +148,9 @@ def _collect(workspace, config, report, *, document_blocks=None):
             if not type(exc).__module__.startswith("pypdf"):
                 raise
             _issue(report, field, f"Malformed PDF ({type(exc).__name__})")
+    register_records(documents, entries, report, _MAX_RECORDS)
+    if document_blocks is not None:
+        document_blocks.extend(documents)
     return entries
 
 
@@ -264,7 +269,8 @@ def _records_to_facts(report, selection, rows):
         scope = {key: val for key, val in (("equipment", role if role in _EQUIPMENT else None), ("group", row.group),
                                            ("model", model), ("feeder", row.feeder)) if val}
         source_field = field
-        if field in _LINK_FIELDS and (identifiers := table_scopes.get((source.entry["id"], id(row.block), row.line))):
+        if field in _LINK_FIELDS and not where.get('wiring_sources') and (
+                identifiers := table_scopes.get((source.entry["id"], id(row.block), row.line))):
             scope.update(identifiers)
             field = f"local.{field}"
         elif field in QUANTITY_FIELDS:
@@ -465,6 +471,15 @@ def _topology(report, values, facts):
             _conflict(report, "strings_per_mppt", [values.pop("strings_per_mppt"), *dependencies], "Declared uniform MPPT allocation conflicts with the drawing.")
         allocation = {f"{inv}/{port}": ports[inv, port] for inv, port in sorted(ports, key=_port_order)}
         _derive(report, values, facts, "mppt_allocation", allocation, dependencies)
+    for local, total in (('strings_per_inverter', 'string_count'), ('used_mppts_per_inverter', 'used_mppt_count')):
+        if local not in values:
+            continue
+        if 'inverter_count' not in values:
+            _issue(report, 'inverter_count', f'Confirm the inverter count before using {local} as station wiring.')
+        elif values[local]['value'] * values['inverter_count']['value'] > _FIELDS[total].maximum:
+            _issue(report, total, 'Per-inverter wiring exceeds the supported project count.')
+        else:
+            _multiply(report, values, facts, total, local, 'inverter_count')
     if 'string_count' not in values and 'used_mppt_count' in values and 'strings_per_mppt' in values:
         a, b = (values[k] for k in ('used_mppt_count', 'strings_per_mppt'))
         if a['value'] * b['value'] <= _FIELDS['string_count'].maximum:
@@ -506,6 +521,11 @@ def _check_ratings(spec, report, values, facts):
             spec.pop("target_dc_kw", None)
     if "inverter.total_nominal_ac_kw" not in values:
         _multiply(report, values, facts, "inverter.total_nominal_ac_kw", "inverter_count", "inverter.nominal_ac_kw", unit="kW")
+    ceiling = values.get('inverter.max_ac_kw')
+    if ceiling and 'inverter.total_continuous_ac_kw' not in values:
+        source = ceiling.get('source') or {}
+        if 'continuous' in _key(source.get('original_label') or source.get('label', '')):
+            _multiply(report, values, facts, 'inverter.total_continuous_ac_kw', 'inverter_count', 'inverter.max_ac_kw', unit='kW')
     if "dc_ac_ratio" not in values and all(key in values for key in ("target_dc_kw", "inverter.total_nominal_ac_kw")):
         dc, ac = (values[key] for key in ("target_dc_kw", "inverter.total_nominal_ac_kw"))
         _derive(report, values, facts, "dc_ac_ratio", round(dc["value"] / ac["value"], 9), (dc, ac))
@@ -679,7 +699,7 @@ def _apply_topology(spec, report, values):
     if sum(allocation) != strings or len(allocation) != used or used > 256 or strings > 100000:
         _issue(report, "subarrays", "MPPT allocation does not agree with the supported string and input counts")
         return
-    if _topology_blocked(report):
+    if _topology_blocked(report) or report['issues']:
         return
     _put(spec, report, "subarrays", [{"label": "Array 1", "n_mod_serie": length, "n_string_ch": strings,
                                       "n_inverter": inverters, "n_inv_mppt": used, "strings_per_mppt": allocation}])

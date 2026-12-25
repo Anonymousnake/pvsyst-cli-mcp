@@ -2,7 +2,7 @@
 
 ## Supported environments
 
-Use Windows for PVsystCLI. Linux and macOS wheels support offline analysis where the required dependencies are available. Building a wheel on those platforms does not validate PVsyst interoperability. The historical CLI compatibility checks on 8.0.6 do not establish settings protection.
+Windows x64 is the only tested and released platform. CI builds the Windows wheel and verifies a Windows rebuild from the source archive. Historical CLI compatibility checks on 8.0.6 do not establish settings protection.
 
 On Windows the builds 8.1.6.49278 and 8.1.7.49382 have verified profile paths. Other builds emit a RuntimeWarning before launch and report `unverified` through `pvsyst_capabilities`. Their selections may change. Use a verified build when automatic restoration is required. The mutex coordinates participating Windows PVsystCLI clients only. External processes can edit the profile independently.
 
@@ -23,7 +23,7 @@ If the host dies or restoration fails, a surviving record blocks subsequent prot
 | Before merge | `python scripts/run_tests.py --tier offline` | Local unit and integration coverage, excluding the licensed CLI. For installed-package sign-off use the two complementary commands below instead. |
 | Native format, CLI or release | Licensed smoke, independent handover replay and fresh document cases | A release smoke pass alone does not establish engineering acceptance. |
 
-Do not run the MCP slice again after `ci_checks.py`: it is already included. The matching `--exclude-ci-checks` unit pass removes the classes that also ran in integration. Do not use that flag in isolation. Keep platform-sensitive installed-wheel, Rust, real PDF and Windows short-path checks separate from the inexpensive numerical counterexamples. Both OSes and Python versions still run the full offline checks once per CI attempt.
+Do not run the MCP slice again after `ci_checks.py`: it is already included. The matching `--exclude-ci-checks` unit pass removes the classes that also ran in integration. Do not use that flag in isolation. Keep installed-wheel, Rust, real PDF and Windows short-path checks separate from the inexpensive numerical counterexamples. Windows CI runs the full offline checks once each on Python 3.10 and 3.12 per attempt.
 
 The acceptance suite checks synthetic inverter hours against independently verified caps, controlled heat balance, roof geometry after modification, document selection and unit conflicts, staged cashflows, zero storage and handover privacy. It compares parsed or calculated product evidence to independent expectations. A rejected manipulated fixture demonstrates that the checker catches the defect; it does **not** show that a live simulator selected a wind model, a roof is buildable, or an unseen document was understood.
 
@@ -51,7 +51,7 @@ Each live case records native execution (`native_verified`), file and energy che
 
 ## Publishing from main
 
-Run the release checks on the versioned commit first. CI tests the base wheels without `pypdf` on Windows and Ubuntu. A separate Ubuntu job installs the same wheel with `[pdf]` and requires real `pypdf.PdfReader` coverage of datasheets, design sources and inverter model selection, with zero skips.
+Run the release checks on the versioned commit first. Windows CI tests the base wheel without `pypdf`. A separate Windows job installs the same wheel with `[pdf]` and requires real `pypdf.PdfReader` coverage of datasheets, design sources and inverter model selection, with zero skips.
 
 Use Bash with a clean `main` checkout. Confirm `origin` and `gh` refer to the same repository and replace `X.Y.Z` with the release version. Push the commit alone, not the tag. Use the **latest** `push` run for that SHA, not the latest successful run, a PR run or a manual run. If a run has not appeared yet, wait and repeat the lookup; never proceed with an empty run ID.
 
@@ -85,7 +85,7 @@ git push origin "refs/tags/$tag"
 gh release create "$tag" --verify-tag --generate-notes
 ```
 
-Both Release publication and manual production dispatch require the annotated version tag to point to the checkout and current `main`. The latest same-repository `ci.yml` push must have a complete successful attempt, including both builds, source rebuild, assembly, four offline jobs and real PDF. The CI run builds the core distributions once. Its candidate includes their SHA-256 values, project version, commit, run ID and attempt. A read-only job downloads only that candidate, checks the archive digest, verifies the three files and rechecks the tag, branch and CI identity. The publishing and Release jobs consume the same verified artifact ID; neither rebuilds or runs a replacement matrix. TestPyPI uses a separate build. The optional manual macOS backfill still requires the core production gate.
+Both Release publication and manual production dispatch require the annotated version tag to point to the checkout and current `main`. The latest same-repository `ci.yml` push must have a complete successful attempt, including the Windows wheel, source build and rebuild, assembly, two offline jobs and real PDF. The candidate records both distributions' SHA-256 values, project version, commit, run ID and attempt. A read-only job checks the archive digest, verifies both files and rechecks the tag, branch and CI identity. Publishing and Release jobs consume the same verified artifact ID without rebuilding. TestPyPI uses a separate build.
 
 Missing, expired or mismatched candidates, partial reruns, skipped checks and stale commits block promotion. Rerun **all** jobs of the exact current main push before retrying publication; never substitute a different run or rebuild in the publishing job. Windows runners need genuine NTFS 8.3 aliases. An unsupported temporary volume is a failed check, not a skip.
 
@@ -97,7 +97,7 @@ gh run watch "$publish_run" --exit-status
 gh release view "$tag" --json assets --jq '.assets[].name'
 ```
 
-Check that the Linux and Windows wheels and the source archive for this version appear on both the Release and PyPI. Compare their SHA-256 digests with the publish run summary. Once PyPI has indexed the files, verify the installed wheel in a fresh supported Windows or Linux environment, without a source checkout on the import path. Confirm the extension path points to the installed `_core_rs.pyd` on Windows or `.so` on Linux.
+Check that only the Windows x64 wheel and source archive for this version appear on both the Release and PyPI. Compare their SHA-256 digests with the publish run summary. Once PyPI has indexed the files, verify the installed wheel in a fresh Windows environment without a source checkout on the import path. Confirm the extension path points to the installed `_core_rs.pyd`.
 
 ```bash
 python -I -m pip install --no-cache-dir --upgrade --only-binary=pvsyst-cli-mcp \

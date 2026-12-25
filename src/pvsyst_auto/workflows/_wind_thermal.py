@@ -11,6 +11,7 @@ from pvsyst_auto.project.paths import variant_id, workspace_file
 from pvsyst_auto.pvobject import objects
 from pvsyst_auto.results import fingerprint
 from pvsyst_auto.weather.preparation import compare_native_weather
+from pvsyst_auto.workflows._pv_thermal import front_only_screen, hourly_profile, thermal_scope
 from pvsyst_auto.workflows._wind_native import read_native_thermal, thermal_pair, write_native_thermal
 from pvsyst_auto.workflows._wind_weather import wind_weather
 
@@ -140,14 +141,27 @@ def _response(target, control):
 def verify_wind_thermal(csv_path, *, weather_path, year, u_factor, wind_factor, variant_path=None,
                         control_csv_path=None, control_variant_path=None):
     """Require bound native inputs and an isolated same-weather UVFactor=0 counterfactual for proof."""
-    result = {"status": "unverified", "issues": []}
+    result = {"status": "unverified", "issues": [], **thermal_scope()}
     try:
         pair = thermal_pair(u_factor, wind_factor)
         result.update(u_factor=pair[0], wind_factor=pair[1], wind_unit="m/s")
+        if csv_path is None or type(year) is not int or not 1969 <= year <= 2068:
+            raise ValueError("Require a native hourly CSV and fixed year in 1969..2068")
+        hashes = {Path(csv_path): fingerprint(Path(csv_path))}
+        if variant_path is not None:
+            variant = Path(variant_path)
+            hashes[variant] = fingerprint(variant)
+            if read_native_thermal(variant.read_text(encoding="utf-8-sig")) != pair:
+                raise ValueError("Native UFactor/UVFactor differ from the requested pair")
+            result.update(native_fields={"UFactor": pair[0], "UVFactor": pair[1]}, variant_sha256=hashes[variant])
+        rows = _hourly(csv_path, year)
+        result.update(hourly_profile=hourly_profile(rows, pair), csv_sha256=hashes[Path(csv_path)])
+        if weather_path is None:
+            raise ValueError("Hourly observations alone do not bind the source wind; require a weather manifest")
         source, report, assets = wind_weather(weather_path, year)
-        observed = [Path(csv_path), Path(weather_path), source, *(Path(item["path"]) for item in assets.values())]
-        observed.extend(Path(path) for path in (variant_path, control_csv_path, control_variant_path) if path is not None)
-        hashes = {path: fingerprint(path) for path in observed}
+        observed = [Path(weather_path), source, *(Path(item["path"]) for item in assets.values())]
+        observed.extend(Path(path) for path in (control_csv_path, control_variant_path) if path is not None)
+        hashes.update({path: fingerprint(path) for path in observed if path not in hashes})
         if any(hashes[Path(item["path"])] != item["sha256"] for item in assets.values()):
             raise ValueError("Prepared wind evidence changed during verification")
         readback = compare_native_weather(csv_path, source, report)
@@ -156,10 +170,24 @@ def verify_wind_thermal(csv_path, *, weather_path, year, u_factor, wind_factor, 
                       source_sha256=report["sha256"], csv_sha256=hashes[Path(csv_path)])
         if readback["needs_review"]:
             raise ValueError("Native hourly weather differs from the source or normalized import")
-        rows = _hourly(csv_path, year)
-        if pair[1] == 0:
+        if pair[1] == 0 and variant_path is None:
             raise ValueError("PVsystCLI 8.1.7 changed TArray and EOutInv with wind at UVFactor=0; invariance unverified")
         text, inputs = _bound_variant(csv_path, variant_path, assets, pair, hashes)
+        result["native_inputs_bound"] = True
+        try:
+            modules = [name for name in inputs if name.lower().endswith(".pan")]
+            if len(modules) != 1:
+                raise ValueError("Require one front-only module type")
+            pan = workspace_file(Path(variant_path).resolve().parent.parent, "ComposPV/PVmodules", modules[0], ".PAN")
+            result["steady_state_screen"] = front_only_screen(rows, pair, text, pan.read_text(encoding="utf-8-sig"))
+        except (ValueError, OverflowError, KeyError) as exc:
+            result["steady_state_screen"] = {"status": "unverified", "reason": str(exc)}
+        if any(fingerprint(path) != expected for path, expected in hashes.items()):
+            result.pop("steady_state_screen", None)
+            result["native_inputs_bound"] = False
+            raise ValueError("Wind evidence changed during verification")
+        if pair[1] == 0:
+            raise ValueError("Explicit UVFactor=0 is not proof of wind invariance or a prescribed temperature law")
         if control_csv_path is None or control_variant_path is None:
             raise ValueError("Hourly persistence alone cannot prove cooling: supply a matched zero-coefficient control")
         if Path(variant_path).resolve().parent.parent == Path(control_variant_path).resolve().parent.parent:
