@@ -6,7 +6,7 @@ from pydantic import Field, StrictBool, StrictInt, StrictStr, model_validator
 
 from pvsyst_auto.api._schema_base import StrictNum, _StrictModel, _STRICT_CONFIG as _STRICT_CONFIG
 from pvsyst_auto.api.schemas_facts import DesignSources
-from pvsyst_auto.api.schemas_limits import InverterLimit, RoofSection
+from pvsyst_auto.api.schemas_limits import InverterLimit, OwnerSettlement, RoofSection
 from pvsyst_auto.contracts.layout import PhysicalLayout
 
 
@@ -353,6 +353,7 @@ class HouseTaskRequest(_StrictModel):
     year: StrictInt | None = None
     design_sources: DesignSources | None = None
     inverter_limit: InverterLimit | None = None
+    owner_settlement: OwnerSettlement | None = None
     roof_section: RoofSection | None = None
     house: MeshHouseSpec | None = None
     layout: NamedPVTablesLayout | PlacedPVTableLayout | None = None

@@ -2,6 +2,13 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.100.0 — Installed equipment, design conflicts and signed AC boundaries
+
+- Match installed article numbers to exact catalogue models and keep ground and rooftop quantities, wiring evidence and design choices separate.
+- Raise supported string voltage and row shading conflicts before lower-impact questions, with the calculations and source locations needed to resolve them.
+- Check printed inverter output against a documented plant maximum or a narrowly supported source-backed inverter bank. Preserve every reported exceedance and request array temperature on PV revisions.
+- Compare signed hourly owner terms with native grid injection in a separate schedule. Preserve native results and withhold approval rather than equating a calculated balance with verified settlement.
+
 ## v0.99.0 — Equipment constraints, weather evidence and verified delivery
 
 - **Project inputs:** Trace equipment options, roof sections, spacing and connection limits to their sources. Keep unresolved alternatives separate and ask for confirmation when they change the design.

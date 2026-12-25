@@ -50,6 +50,7 @@ def _house_evidence(task):
 
 def _revision_context(task):
     return {key: task[key] for key in ("roof_section_check", "roof_section", "inverter_limit", "inverter_output_check",
+                                        "owner_settlement_check", "native_inverter_envelope",
                                         "wind_thermal_check", "recommendation_withheld", "quotation_withheld", "construction_withheld") if key in task}
 
 

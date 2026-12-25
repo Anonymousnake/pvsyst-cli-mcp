@@ -60,6 +60,7 @@ def compact_execution(result):
     keep = ('evidence_status','simulation_status','status','stage','phase','dry_run','issues','warnings','metrics','native_consumption_verified',
             'design_digest','artifacts','working_project','working_variant','variant','loss_provenance','exported_columns',
             'exported_column_count','recovery','design_summary','iteration','delivery', 'inverter_output_check',
+            'owner_settlement_check', 'native_inverter_envelope',
             'roof_section_check','wind_thermal_check','recommendation_withheld','quotation_withheld','construction_withheld')
     out = {k:v for k,v in result.items() if k in keep}
     if any(key in result for key in ('scene_summary', 'capacity_summary', 'auto_layout_summary',

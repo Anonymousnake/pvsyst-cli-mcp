@@ -1,7 +1,10 @@
 """Apply declared physical constraints to the actual single-run outputs."""
 from __future__ import annotations
 
-from pvsyst_auto.engineering.inverter_output import audit_inverter_output
+from pathlib import Path
+
+from pvsyst_auto.engineering.inverter_output import audit_inverter_output, native_inverter_limit
+from pvsyst_auto.workflows._owner_settlement import audit_settlement, validate_settlement
 from pvsyst_auto.workflows._roof_section import _fixed_tilt, check_roof_section
 
 
@@ -20,7 +23,13 @@ def preflight_physical(spec, result, *, house=False):
     section = spec.get('roof_section')
     losses = spec.get('losses') or {}
     wind = isinstance(losses, dict) and losses.get('wind_factor') is not None
-    if not wind and section is None and spec.get('inverter_limit') is None:
+    terms = spec.get('owner_settlement')
+    if terms is not None:
+        try:
+            validate_settlement(terms)
+        except ValueError as exc:
+            result['issues'].append({'field': 'owner_settlement', 'message': str(exc)})
+    if not wind and section is None and spec.get('inverter_limit') is None and terms is None:
         return True
     if (spec.get('zones') is not None or spec.get('variant_policy') == 'independent'
             or spec.get('scope') == 'stand_alone'):
@@ -48,20 +57,66 @@ def _audit(csv_path, limit, year):
     return check
 
 
-def record_inverter_check(record, csv_path, year, *, limit=None, loading=False):
+def _stored_limit(store, project, variant):
+    if not project or not variant or not isinstance(getattr(store, 'workspace', None), Path):
+        return None
+    try:
+        native = store.inspect_parameters(project, variant, include_topology=True)
+        return native_inverter_limit(native, store.components)
+    except (OSError, KeyError, ValueError, TypeError, AttributeError, ArithmeticError):
+        return None
+
+
+def _settlement(record, csv_path, year, loading):
+    terms = record.get('owner_settlement')
+    if terms is None:
+        if loading and 'owner_settlement_check' in record:
+            raise ValueError('Missing owner settlement terms')
+        return
+    expected = (record.get('metrics') or {}).get('sha256') or (record.get('result_files') or {}).get('csv')
+    check = audit_settlement(csv_path, year, terms, expected)
+    if loading:
+        if (check != record.get('owner_settlement_check') or record.get('status') != 'needs_review'
+                or not all(record.get(key) is True for key in ('recommendation_withheld', 'construction_withheld', 'quotation_withheld'))):
+            raise ValueError('Owner settlement comparison or review decision differs from the recorded run')
+        return
+    record['owner_settlement_check'] = check
+    _hold(record, check)
+
+
+def record_inverter_check(record, csv_path, year, *, limit=None, loading=False, store=None, project=None, variant=None):
+    _settlement(record, csv_path, year, loading)
     if limit is None:
         limit = record.get('inverter_limit')
-    if limit is None:
+    derived = None
+    if not loading or record.get('native_inverter_envelope') is not None:
+        derived = _stored_limit(store, project, variant)
+        if loading and derived != record['native_inverter_envelope']:
+            raise ValueError('Stored inverter envelope differs from the bound equipment and circuit')
+        if derived is not None and not loading:
+            record['native_inverter_envelope'] = derived
+    if limit is None and derived is None and record.get('owner_settlement') is None:
         if loading and 'inverter_output_check' in record:
             raise ValueError('Inverter output check is missing its documented limit')
         return
-    check = _audit(csv_path, limit, year)
+    check = _audit(csv_path, limit if limit is not None else derived, year)
+    if derived and check['max_active_kw'] is not None and check['max_active_kw'] > derived['max_active_kw']:
+        check = _audit(csv_path, derived, year)
+        check['issues'].append('The declared maximum exceeds the source-backed inverter bank. Reconcile both limits.')
+        if check['status'] == 'within_limit':
+            check['status'] = 'unverified'
+    expected = (record.get('metrics') or {}).get('sha256') or (record.get('result_files') or {}).get('csv')
+    if expected and check['csv_sha256'] != expected:
+        check['status'] = 'unverified'
+        check['issues'].append('Inverter output does not match the recorded result hash.')
     if loading:
         if check != record.get('inverter_output_check') or (check['status'] != 'within_limit' and
                 (record.get('status') != 'needs_review' or record.get('recommendation_withheld') is not True)):
             raise ValueError('Inverter output check differs from the bound hourly results or review decision')
         return
-    record.update(inverter_limit=limit, inverter_output_check=check)
+    if limit is not None:
+        record['inverter_limit'] = limit
+    record['inverter_output_check'] = check
     if check['status'] != 'within_limit':
         _hold(record, check)
 
@@ -70,13 +125,15 @@ def observe_design(spec, result, store, simulation, *, house=False):
     limit = spec.get('inverter_limit')
     section = spec.get('roof_section')
     losses = spec.get('losses') or {}
-    if limit is None and section is None and losses.get('wind_factor') is None:
-        return
     csv_path = (simulation.get('artifacts') or {}).get('csv')
+    if spec.get('owner_settlement') is not None:
+        result['owner_settlement'] = spec['owner_settlement']
+    if not csv_path and limit is None and section is None and losses.get('wind_factor') is None and 'owner_settlement' not in result:
+        return
     year = simulation.get('simulated_year') or (simulation.get('metrics') or {}).get('year') or spec['year']
-    record_inverter_check(result, csv_path, year, limit=limit)
     project = spec['new_project']
-    variant = simulation.get('working_variant') or simulation.get('variant') or spec.get('variant', 'VC0')
+    variant = simulation.get('working_variant') or simulation.get('variant') or spec.get('variant') or 'VC0'
+    record_inverter_check(result, csv_path, year, limit=limit, store=store, project=project, variant=variant)
     if section is not None:
         native = store.inspect_parameters(project, variant)
         tilt = _fixed_tilt(native)

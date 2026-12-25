@@ -31,6 +31,10 @@ _METER_TIMESTAMP = re.compile(r"(?<![a-z0-9])(?:time[ _-]?stamp|date[ _-]?time|d
 _METER_DATE = re.compile(r"(\d{4}|\d{1,2})([-/.])(\d{1,2})\2(\d{4}|\d{1,2})(?:[ T](\d{1,2})(:\d{2}.*))?", re.ASCII)
 _DASHES = str.maketrans("−–—﹣－＋", "-----+")
 _NUMBER = r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
+_SITE_ELEVATION = re.compile(
+    rf"(?P<height>{_NUMBER}\s*m)\s+(?:above (?:mean )?sea level|a(?:m)?sl)"
+    r"(?:,\s*(?:an?\s+)?(?:approximate\s+)?(?:planning|site|design) datum"
+    r"(?:,\s*not\s+(?:(?:a|the)\s+)?(?:weather\s+)?station elevation)?)?\.?", re.I)
 _VALUE = re.compile(rf"(?P<number>{_NUMBER})\s*(?P<unit>(?:[^\d.,;+\-\s][^\d.,;+\-]*(?:(?<!\s)[23])?)?)", re.ASCII)
 _ROW = re.compile(r"(?P<label>[^:=：]{1,110})\s*[:=：]\s*(?P<value>.+)")
 _TAG = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"
@@ -666,10 +670,15 @@ def _text_table(rows, source, block, report):
     yield from records
 
 
-def _labelled_records(row, block, number, group, equipment):
+def _labelled_records(row, block, number, group, equipment, following=""):
     label, unit = _split_label(row[1])
     value = row[2].strip()
     field = _LABELS.get(_key(label))
+    if field == "weather.altitude" and (not unit or _key(unit) == "m"):
+        for continuation in ("", "\n" + following):
+            if height := _SITE_ELEVATION.fullmatch((value + continuation).translate(_DASHES)):
+                yield _Record(label, height["height"], block, number, group, equipment, original=row[0] + continuation)
+                return
     repeat = repeated_assignment(value) if field in _FIELDS else None
     primary = repeat['primary'].strip() if repeat else value
     if (not unit and _key(label) == field and field in {"design_min_temp_c", "parapet_height_m"}
@@ -770,7 +779,8 @@ def _source_records(block, source, ext, report=None):
                 yield _Record(sld_field, sld_value, block, number, group, source.get("equipment"),
                               feeder=feeder, original=line if feeder else None)
         elif row := _ROW.fullmatch(line):
-            yield from _labelled_records(row, block, number, group, source.get("equipment"))
+            following = lines[number] if number < len(lines) and not isinstance(block, _PdfPage) else ""
+            yield from _labelled_records(row, block, number, group, source.get("equipment"), following)
         elif note := _SERIES_NOTE.fullmatch(line.translate(_DASHES)):
             yield _Record("modules_per_string", note[1], block, number, group, source.get("equipment"))
     if table:

@@ -195,7 +195,8 @@ def load_engineering_run(store, manifest_name, *, project=None, variant=None, cs
                     raise ValueError("Run binding identifies a different result CSV")
                 if fingerprint(target) != record["result_files"][kind]: raise ValueError("A bound native output has changed: " + target.name)
                 if kind == 'csv':
-                    record_inverter_check(record, target, record.get('simulated_year') or record.get('year'), loading=True)
+                    record_inverter_check(record, target, record.get('simulated_year') or record.get('year'), loading=True,
+                                          store=store, project=actual_project, variant=actual_variant)
             manifest_path = workspace_file(store.workspace, "Results", Path(record["artifacts"]["manifest"]).name, ".json")
             if manifest_path != path or Path(record["artifacts"]["manifest"]).resolve() != path:
                 raise ValueError("Run manifest identifies a different manifest file")
@@ -212,7 +213,7 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
                          declarations=None, report_pages=None, dry_run=True,
                          load_manifest_name="", availability=None,
                          compare_with_baseline=False, baseline_csv_name=None, economics=None,
-                         roof_section=None, sensitivity_authorization=None, inverter_limit=None) -> RepowerResult:
+                         roof_section=None, sensitivity_authorization=None, inverter_limit=None, owner_settlement=None) -> RepowerResult:
     """One isolated revision and one native annual execution; no automatic retry."""
     record = {"operation": "engineering_revision", "schema_version": 1, "status": "blocked",
               "stage": "preflight", "dry_run": dry_run, "native_consumption_verified": False,
@@ -243,12 +244,12 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
                     dry_run=dry_run, compare_with_baseline=compare_with_baseline,
                     baseline_csv_name=baseline_csv_name, economics=economics,
                     roof_section=roof_section, sensitivity_authorization=sensitivity_authorization,
-                    inverter_limit=inverter_limit,
+                    inverter_limit=inverter_limit, owner_settlement=owner_settlement,
                 )
             preflight_revision_constraints(record, parameters, changes, roof_section=roof_section,
                                            source_handoff=source_handoff, blocks=blocks,
                                            sensitivity_authorization=sensitivity_authorization,
-                                           inverter_limit=inverter_limit)
+                                           inverter_limit=inverter_limit, owner_settlement=owner_settlement)
             if len(parameters["subarrays"]) != 1 or len(parameters["orientations"]) != 1:
                 raise ValueError("Revision supports one completely checked Grid subarray and orientation")
             if set(changes) & {"tilt", "azimuth", "tracking"}: store._require_no_geometry(lines)
@@ -428,8 +429,10 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
             _check_assets(store, record)
             variables = list(VAR_GROUPS["grid_storage" if storage_mode else "all_common"])
             if tracking_mode: variables.append("viGlobShd")
-            if record.get('roof_section'): variables.append('viTArray')
-            if record.get('inverter_limit') and 'viEOutInv' not in variables: variables.append('viEOutInv')
+            if not storage_mode:
+                variables.extend(name for name in ('viTArray', 'viEOutInv') if name not in variables)
+            elif record.get('inverter_limit') and 'viEOutInv' not in variables:
+                variables.append('viEOutInv')
             build_sfi(paths["sfi"], variables)
             record["output_definition"] = {"name": paths["sfi"].name, "sha256": fingerprint(paths["sfi"]),
                                            "generic_reference": is_generic_ref, "variables": variables}
@@ -460,7 +463,7 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
                 raise ValueError("Tracking output lacks native GlobShd in W/m2")
             verify_pdf_header(paths["pdf"])
             record["result_files"] = {"csv": record["metrics"]["sha256"], "pdf": fingerprint(paths["pdf"])}
-            record_inverter_check(record, paths['csv'], expected_sim_year)
+            record_inverter_check(record, paths['csv'], expected_sim_year, store=store, project=new_project, variant=new_variant)
             record["warnings"].extend(run.get("warnings", []))
             record["warnings"].extend(record["metrics"].get("diagnostic_flags", []))
             record["warnings"].extend(record.get("storage_output", {}).get("review_items", []))

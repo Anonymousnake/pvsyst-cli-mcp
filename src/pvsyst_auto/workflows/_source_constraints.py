@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 from ._account_constraints import account_check
+from ._beam_constraints import beam_check
 from ._constraint_text import SourceText
 from ._spacing_constraints import spacing_check
+from ._voltage_constraints import voltage_check
 
 
 def assess_constraints(documents):
     texts = [SourceText(source, block) for source, block in documents if block.text]
     checks = []
-    for assess in (account_check, spacing_check):
+    for assess in (account_check, spacing_check, voltage_check, beam_check):
         check = assess(texts)
         if not check:
             continue

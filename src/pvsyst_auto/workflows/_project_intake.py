@@ -143,7 +143,7 @@ def decision_brief(spec, report):
     grades = {}
     for fact in report['facts']:
         kind = (fact.get('source') or {}).get('kind')
-        grade = {'invalid':'E', 'unknown':'E', 'assumption':'D', 'derived':'C',
+        grade = {'invalid':'E', 'unknown':'E', 'selectable':'D', 'assumption':'D', 'derived':'C',
                  'transcribed':'D', 'native_component':'B', 'datasheet':'B'}.get(fact['status'], 'A')
         if kind == 'assumption':
             grade = 'D'

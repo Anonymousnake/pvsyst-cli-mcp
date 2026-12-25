@@ -5,7 +5,7 @@ from typing import Annotated, Any, Literal
 from pydantic import Field, StrictBool, StrictFloat, StrictInt, StrictStr, model_validator
 
 from pvsyst_auto.api.schemas_facts import DesignSources
-from pvsyst_auto.api.schemas_limits import InverterLimit, RoofSection
+from pvsyst_auto.api.schemas_limits import InverterLimit, OwnerSettlement, RoofSection
 from pvsyst_auto.contracts.weather import MonthlyGhiTarget, WeatherSourceFormat
 from pvsyst_auto.api.schemas_devices import DeviceCheck
 from pvsyst_auto.api.schemas_iteration import IterationRequest
@@ -544,6 +544,7 @@ class SingleDesignRequest(_StrictModel):
     wiring: WiringConstraints | None = None
     design_sources: DesignSources | None = None
     inverter_limit: InverterLimit | None = None
+    owner_settlement: OwnerSettlement | None = None
     roof_section: RoofSection | None = None
     network: ProjectNetwork | None = None
     device_check: DeviceCheck | None = None

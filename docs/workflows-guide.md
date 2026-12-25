@@ -190,6 +190,29 @@ Year;Month;Day;Hour;GHI;Tamb;DHI
 - `pvsyst_prepare_load_profile` 和原生停电计划目前要求整数 `utc_offset_hours`。不要把 `9.5` 四舍五入后与原气象混用。计量比较可单独声明 `UTC+09:30`。
 - `conversion_status`、`met_declarations_status`、`native_met_load_status` 分别报告转换、文件声明和已知加载阻断。严重晴空错误返回 `blocked`，保留诊断与 `created_files`，重试须换新输出名。一般告警保留 `needs_review`。`weather_comparison.simulation_readback_status` 才反映实际仿真回读。`difference_details` 提供原值、单位、归一值、回读值、时刻和截断计数。源数据永不按仿真电量修正。
 
+### 逆变器硬限额与业主结算
+
+地面设计、屋顶任务及已有工程改版均可在 `spec` 中逐次声明以下两项。改版时按改后设备和有效条款重新提交，不能把原方案的容量沿用到更换设备的方案。示例仅说明输入格式：
+
+```json
+{
+  "inverter_limit": {"max_active_kw": 800, "source": "供货保证表第 3 条，全站有功上限"},
+  "owner_settlement": {
+    "source": "交付点条款第 5 条",
+    "loss_basis": "forward_squared",
+    "loss_fraction": 0.01,
+    "reference_kw": 800,
+    "service_kw": 0.2
+  }
+}
+```
+
+`inverter_output_check` 逐时段比对打印的 `EOutInv`，保留原值、峰值和超限时刻。单组等配、无共享、无过载的受支持电路，可用原生回读台数乘以同型号厂家明确引用且相等的 `PMaxOUT` 与 `PNomConv`。其余情况请提供适用的全站硬上限。并网批复、kVA 和额定值本身都不能代替硬上限。未检出超限不代表已验证瞬时行为、单机分配或原生限幅控制。
+
+`owner_settlement_check` 仅用于纯光伏并网的算术核对。令 `P` 为一小时内从逆变器端有符号电量求得的平均 kW，`F = max(P, 0)`，损耗率为 `f`。`forward_linear` 扣 `f × F`；`forward_squared` 扣 `f × F² / reference_kw`；`signed_squared` 扣 `f × P² / reference_kw`，反向时也有损耗。平方模型必须明确基准功率。每小时从 `P` 扣去上述损耗和连续服务功率，保留负值；不从 `E_Grid` 重复扣减。原生并网端减算术对照为正表示原生值更高。
+
+通过来源和时序复核后，原生交付包另附 `engineering/owner_settlement.csv`，月度及年度对照见 `engineering/handover_scope.json`。原生表不变。即使差额为零，也不表示 PVsyst 已实现合同条款；保留复核要求，不据此签收、选型、报价或施工。资料不完整时不生成确定的结算量。
+
 ### 计量对比
 
 `pvsyst_build_sfi` 的 `all_common` 和并网设计的默认 SFI 会一起导出 `E_Grid`、`EOutInv`、`EArray`。交流并网表用 `grid_ac`，逆变器端用 `inverter_ac`，阵列直流端用 `array_dc`。缺列时重新导出，不能用另一测点替代。`pvsyst_read_results` 的计量模式与 `compare_to`、`compare_folder`、自选 `columns` 互斥。
@@ -341,7 +364,7 @@ async def check_design(session, spec):
   ```sh
   python -m pip install build
   python -m build
-  python -m pip install dist/pvsyst_cli_mcp-0.99.0-cp310-abi3-*.whl
+  python -m pip install dist/pvsyst_cli_mcp-0.100.0-cp310-abi3-*.whl
   python scripts/ci_checks.py --workers auto --report dist/ci-report.json
   python scripts/run_tests.py --suite unit --exclude-ci-checks --workers auto --timings 10
   ```

@@ -36,7 +36,7 @@ from pvsyst_auto.api.schemas import (
     _StrictModel,
 )
 from pvsyst_auto.api.schemas_design import DesignOptionsRequest
-from pvsyst_auto.api.schemas_limits import InverterLimit, Reference, RoofSection
+from pvsyst_auto.api.schemas_limits import InverterLimit, OwnerSettlement, Reference, RoofSection
 from pvsyst_auto.api.schemas_economics import EconomicsCalendarConfig, MeterSettlement
 from pvsyst_auto.api.schemas_repower import (
     ACCablingUpdates,
@@ -86,6 +86,7 @@ class EngineeringRevisionRequest(_StrictModel):
     power_source: StrictStr
     changes: EngineeringChanges
     inverter_limit: InverterLimit | None = None
+    owner_settlement: OwnerSettlement | None = None
     roof_section: RoofSection | None = None
     sensitivity_authorization: Reference | None = None
     declarations: dict[StrictStr, Any] | None = None

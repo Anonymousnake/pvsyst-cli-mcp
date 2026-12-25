@@ -122,6 +122,7 @@ def physical_decision(result, spec, schedule):
             else:
                 check["csv_binding"] = "not_supplied"
         if name == "inverter_output_check":
+            check['native_enforcement_verified'] = False
             count = record.get("exceedance_count")
             if type(count) is int and count >= 0:
                 check["exceedance_count"] = count

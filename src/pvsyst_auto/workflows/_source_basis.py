@@ -5,17 +5,21 @@ from collections import defaultdict
 import re
 
 from pvsyst_auto.workflows.design_facts import _MAX_FACTS, _add_fact, _conflict, _get, _issue, _key, _question
+from pvsyst_auto.workflows._ground_register import review_ground
+from pvsyst_auto.workflows._roof_register import review_roof
 from pvsyst_auto.workflows._source_constraints import assess_constraints
 
 
 _DECIMAL = r'\d{1,5}(?:\.\d{1,8})?'
-_HEAT_UNIT = r'W\s*/\s*\(m[2²]\s*K\)'
+_HEAT_UNIT = r'W\s*/\s*(?:\(m[2²]\s*K\)|m[2²]\s*/\s*K\b)'
 _HEAT = re.compile(
-    rf'\b(?:heat (?:transfer|rejection)|thermal loss)(?: coefficient)?\s*'
+    rf'\b(?:heat (?:transfer|rejection|removal|loss)|thermal loss)(?: coefficient)?'
+    rf'(?: from cell to\s+air)?\s*(?::\s*(?:(?:base|still-air term)\s+)?)?'
     rf'(?:(?P<uc>{_DECIMAL})\s*{_HEAT_UNIT}|,\s*{_HEAT_UNIT}\s+(?P<table>{_DECIMAL})(?![\d.]))', re.I)
 _WIND = re.compile(
-    rf'\s*(?:still air\s+)?plus\s+(?P<wind>{_DECIMAL})\s*{_HEAT_UNIT}\s+per\s+m/s\s+(?:of\s+)?wind\b', re.I)
-_ZERO = re.compile(r'\s*(?:constant\s*)?[,;]\s*(?:zero wind term|wind (?:term|coefficient) (?:zero|0(?:\.0+)?))(?=[.,;\s]|$)(?!\.\d)', re.I)
+    rf'\s*(?:(?:(?:still air|constant)\s+)?plus|;\s*add|[,;]\s*wind term)\s+'
+    rf'(?P<wind>{_DECIMAL})\s*{_HEAT_UNIT}\s+per\s+m/s\s+(?:of\s+)?(?:supplied\s+)?wind\b', re.I)
+_ZERO = re.compile(r'\s*(?:constant\s*)?(?:[,;]\s*|with\s+)(?:(?:zero|no) wind term|wind (?:term|coefficient) (?:zero|0(?:\.0+)?))(?=[.,;\s]|$)(?!\.\d)', re.I)
 _SOILING = re.compile(
     rf'\b(?:uniform (?:optical )?soiling|surface soiling|all-month soiling(?:, optical)?|dust allowance)\s+(?P<pct>{_DECIMAL})\s*%', re.I)
 _TILT = re.compile(
@@ -47,7 +51,7 @@ def _readings(text, report):
             yield 'losses.wind_factor', float(wind['wind']), 'W/(m² K)/(m/s)', match.start(), wind.end()
         elif zero:
             yield 'losses.wind_factor', 0.0, 'W/(m² K)/(m/s)', match.start(), zero.end()
-        elif re.match(r'\s*(?:still air\s+)?(?:plus\b|[,;]\s*(?:constant,\s*)?wind\b)', text[match.end():], re.I):
+        elif re.match(r'\s*(?:(?:still air|constant)\s+)?(?:plus\b|;\s*add\b|[,;]\s*(?:constant,\s*)?wind\b)', text[match.end():], re.I):
             _issue(report, 'losses.wind_factor', 'Confirm the wind coefficient in W/(m² K) per m/s or state a zero wind term.')
     for match in _SOILING.finditer(text):
         if float(match['pct']) <= 100:
@@ -109,6 +113,8 @@ def review_basis(documents, config, spec, report):
     relevant = [(source, block) for source, block in documents if not group or not source.entry.get('group')
                 or _key(source.entry['group']) == _key(group)]
     _review_constraints(relevant, report)
+    review_ground(relevant, config, spec, report)
+    review_roof(relevant, config, spec, report)
     for source, block in documents:
         entry = source.entry
         if source.format not in ('text', 'txt') or entry.get('kind') in ('meter', 'tariff', 'datasheet'):

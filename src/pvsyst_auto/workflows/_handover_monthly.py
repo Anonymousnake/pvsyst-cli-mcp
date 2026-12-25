@@ -192,6 +192,22 @@ def _aggregate(lines, year, metrics, result):
     return ("\n".join(output) + "\n").encode("ascii"), details, hourly_data, hourly_details
 
 
+def aggregate_stream(stream, year, metrics, result):
+    checksum = hashlib.sha256()
+
+    def lines():
+        for index, raw in enumerate(stream):
+            checksum.update(raw)
+            try:
+                yield raw.decode("utf-8" if index else "utf-8-sig")
+            except UnicodeDecodeError:
+                yield raw.decode("cp1252", errors="replace")
+
+    with localcontext(Context(prec=40)):
+        schedules = _aggregate(lines(), year, metrics, result)
+    return schedules, checksum.hexdigest()
+
+
 def ac_schedules(inventory, identity, result, spec, context):
     """Hash the stream actually parsed, in addition to checking its confined snapshot."""
     try:
@@ -202,20 +218,10 @@ def ac_schedules(inventory, identity, result, spec, context):
         if not re.search(rb"^\s*date[;,]", prefix, re.I | re.M):
             raise _Unavailable("Supply a native date header within the verified CSV context prefix.")
         _check_csv(prefix, expected)
-        checksum = hashlib.sha256()
-
-        def lines(stream):
-            for index, raw in enumerate(stream):
-                checksum.update(raw)
-                try:
-                    yield raw.decode("utf-8" if index else "utf-8-sig")
-                except UnicodeDecodeError:
-                    yield raw.decode("cp1252", errors="replace")
-
         try:
-            with inventory.workspace.read(snap.relative) as stream, localcontext(Context(prec=40)):
-                data, details, hourly, hourly_details = _aggregate(lines(stream), year, metrics, result)
-            if checksum.hexdigest() != snap.sha256:
+            with inventory.workspace.read(snap.relative) as stream:
+                (data, details, hourly, hourly_details), checksum = aggregate_stream(stream, year, metrics, result)
+            if checksum != snap.sha256:
                 raise AssetChanged("Target CSV changed during AC aggregation")
         finally:
             inventory.workspace.scan(snap.relative, expected=snap)

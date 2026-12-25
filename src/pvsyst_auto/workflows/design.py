@@ -45,7 +45,7 @@ SIMULATION_OPTIONS = ("input-sfi-file", "start-date", "end-date", "time-step")
 SITE_OPTIONS = ("site-name", "altitude", "timezone", "country-code")
 DIGEST_HEX = re.compile(r"[0-9a-fA-F]{64}")
 SPEC_KEYS = frozenset(("loss_model", "fixed_planes", "purpose", "monthly_albedo", "scope", "sizing_mode", "auto_sizing", "new_project", "year", "target_dc_kw", "tilt", "azimuth",
-    "input_provenance", "module", "inverter", "template_project", "variant", "capacity", "electrical_design", "losses", "inverter_limit", "roof_section",
+    "input_provenance", "module", "inverter", "template_project", "variant", "capacity", "electrical_design", "losses", "inverter_limit", "roof_section", "owner_settlement",
     "weather", "report_pages", "report_language", "ground_layout", "bifacial", "transformers", "standalone",
     "p50_p90", "horizon", "subarrays", "shade_aware_mppt", "shade_mppt_groups", "expected_design_digest", "edit", "variant_policy", "zones"))
 SIZING_MODES = ("strict", "auto_from_components")

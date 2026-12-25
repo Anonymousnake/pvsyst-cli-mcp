@@ -506,6 +506,7 @@ def execute_repower_revision(
     declarations: dict | None = None, report_pages: list[str] | None = None, dry_run: bool = True,
     compare_with_baseline: bool = False, baseline_csv_name: str | None = None, economics: dict | None = None,
     roof_section: dict | None = None, sensitivity_authorization: str | None = None, inverter_limit: dict | None = None,
+    owner_settlement: dict | None = None,
 ) -> RepowerResult:
     """Preflight, apply, simulate, and optionally A/B compare a brownfield repowering revision."""
     return _run_repower(
@@ -515,13 +516,14 @@ def execute_repower_revision(
         declarations=declarations, report_pages=report_pages, dry_run=dry_run,
         compare_with_baseline=compare_with_baseline, baseline_csv_name=baseline_csv_name, economics=economics,
         roof_section=roof_section, sensitivity_authorization=sensitivity_authorization, inverter_limit=inverter_limit,
+        owner_settlement=owner_settlement,
     )
 
 
 def _run_repower(cli, store, snapshot, *, source_project, source_variant, new_project, new_variant,
                  objective, year, nominal_dc_power_kw, power_source, changes, declarations,
                  report_pages, dry_run, compare_with_baseline, baseline_csv_name, economics,
-                 roof_section=None, sensitivity_authorization=None, inverter_limit=None) -> RepowerResult:
+                 roof_section=None, sensitivity_authorization=None, inverter_limit=None, owner_settlement=None) -> RepowerResult:
     record: dict[str, Any] = {
         "schema_version": 1, "operation": "engineering_revision", "scope": "brownfield_repowering",
         "dry_run": dry_run, "status": "blocked", "stage": "preflight",
@@ -541,7 +543,7 @@ def _run_repower(cli, store, snapshot, *, source_project, source_variant, new_pr
             preflight_revision_constraints(record, parameters, changes, roof_section=roof_section,
                                            source_handoff=source_handoff, blocks=blocks,
                                            sensitivity_authorization=sensitivity_authorization,
-                                           inverter_limit=inverter_limit)
+                                           inverter_limit=inverter_limit, owner_settlement=owner_settlement)
             if any(b.object_type == "pvGridStorage" for b in blocks):
                 raise ValueError("Brownfield repowering currently excludes pvGridStorage variants; use storage updates instead")
             if next(b for b in blocks if not b.path).one("PRCorrTemp")[1] != "False":
@@ -687,7 +689,7 @@ def _run_repower(cli, store, snapshot, *, source_project, source_variant, new_pr
                     variables.append("viGlobShd")
             saved_params = store.inspect_parameters(new_project, new_variant)
             variables = effect_variables(variables, {"changes": changes}, native=saved_params)
-            if record.get('roof_section'): variables.append('viTArray')
+            variables.extend(name for name in ('viTArray', 'viEOutInv') if name not in variables)
             build_sfi(paths["sfi"], variables)
             record["output_definition"] = {"name": paths["sfi"].name, "sha256": fingerprint(paths["sfi"]),
                                            "generic_reference": is_generic_ref, "variables": variables}
@@ -722,7 +724,7 @@ def _run_repower(cli, store, snapshot, *, source_project, source_variant, new_pr
                 count += 1
             verify_pdf_header(paths["pdf"])
             record["result_files"] = {"csv": record["metrics"]["sha256"], "pdf": fingerprint(paths["pdf"])}
-            record_inverter_check(record, paths['csv'], expected_sim_year)
+            record_inverter_check(record, paths['csv'], expected_sim_year, store=store, project=new_project, variant=new_variant)
             record["warnings"].extend(run.get("warnings", []))
             record["warnings"].extend(record["metrics"].get("diagnostic_flags", []))
 

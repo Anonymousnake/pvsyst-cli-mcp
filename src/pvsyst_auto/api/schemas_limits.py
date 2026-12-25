@@ -17,6 +17,16 @@ class InverterLimit(_StrictModel):
     source: Reference
 
 
+class OwnerSettlement(_StrictModel):
+    """Signed hourly comparison from EOutInv, separate from native E_Grid."""
+
+    source: Reference
+    loss_basis: Literal['forward_linear', 'forward_squared', 'signed_squared']
+    loss_fraction: Annotated[StrictNum, Field(ge=0, lt=1)]
+    service_kw: Nonnegative
+    reference_kw: Positive | None = None
+
+
 class RoofSection(_StrictModel):
     """One fixed section. The slope length is along the collector, not its projection."""
 

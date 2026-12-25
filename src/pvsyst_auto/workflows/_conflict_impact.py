@@ -441,7 +441,7 @@ def _impact_rank(question: dict[str, Any], blockers: set[str]) -> tuple[int, int
         rank = 6
     elif priority != "blocker":
         rank = 5
-    elif field in ('account_mppt_allocation', 'row_spacing_clearance'):
+    elif field in ('account_mppt_allocation', 'row_spacing_clearance', 'string_voltage_window', 'row_beam_clearance'):
         return 1, -1, field
     elif field in _RANK1_FIELDS or _AMBIGUOUS_PHRASE in message:
         rank = 1

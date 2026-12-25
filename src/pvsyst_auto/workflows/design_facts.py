@@ -23,6 +23,7 @@ from pvsyst_auto.workflows._design_quantity_scope import (
 from pvsyst_auto.workflows._equipment_columns import EFFICIENCY_FIELD
 from pvsyst_auto.workflows._equipment_options import associate_catalogue, equipment_options
 from pvsyst_auto.workflows._equipment_text import superseded
+from pvsyst_auto.workflows._installation_evidence import bind_installations, installation_records
 
 
 _AREA_M2_VALUE = re.compile(rf"(?P<number>{_NUMBER})\s*(?P<unit>m2)", re.I | re.ASCII)
@@ -130,6 +131,10 @@ def _collect(workspace, config, report, *, document_blocks=None):
                     if len(entries) + len(rows) >= _MAX_RECORDS:
                         raise ValueError("Source set exceeds the 6,000-record limit")
                     rows.append(record)
+                for record in installation_records(source, block):
+                    if len(entries) + len(rows) >= _MAX_RECORDS:
+                        raise ValueError("Source set exceeds the 6,000-record limit")
+                    rows.append(record)
             entries.extend((source, row) for row in rows)
             if document_blocks is not None and source.format in ('txt', 'csv', 'text'):
                 document_blocks.extend((source, block) for block in blocks)
@@ -158,6 +163,7 @@ def _selection(config, spec, report, rows):
     rows = [(source, row) for source, row in rows if (row.group is not None and _key(row.group) == group)
             or (row.group is None and not (source.entry["id"] in scoped_docs and _field(row) in array_fields))]
     rows = list(associate_catalogue(rows))
+    installed = bind_installations(rows, report)
     selection = {"group": groups.get(group)}
     for role in _EQUIPMENT:
         incoming = (spec.get(role) or {}).get("model") if isinstance(spec.get(role) or {}, dict) else None
@@ -181,6 +187,13 @@ def _selection(config, spec, report, rows):
                 models[_key(model)] = model
                 catalogue |= "header_line" in dict(row.rating_evidence)
         exact = chosen or incoming
+        if role in installed:
+            if len(installed[role]) > 1:
+                _issue(report, f"{role}.model", "Separate distinct installed models into scoped equipment groups")
+            elif not exact:
+                exact = next(iter(installed[role].values()))
+            elif _key(exact) not in installed[role]:
+                _issue(report, f"{role}.model", "Requested model differs from the installed equipment register")
         if exact or not models and len(pdf_models) == 1:
             models.update({key: item[0] for key, item in pdf_models.items()})
         elif not models and pdf_models:

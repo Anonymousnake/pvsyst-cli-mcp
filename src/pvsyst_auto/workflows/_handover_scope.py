@@ -10,11 +10,13 @@ from ._handover_documents import encode, safe_evidence, selected
 from ._handover_evidence import review_documents
 from ._handover_inputs import get, mapping, recorded_hash
 from ._handover_monthly import ac_schedules
+from ._owner_settlement import handover_settlement
 
 
 _SCOPE = "engineering/handover_scope.json"
 _MONTHLY = "engineering/monthly_ac.csv"
 _HOURLY = "engineering/hourly_ac.csv"
+_SETTLEMENT = "engineering/owner_settlement.csv"
 _SUMMARY = "engineering/summary.json"
 _REVIEW = {"design_basis": "engineering/design_basis.json", "terminal_schedule": "engineering/terminal_schedule.json"}
 
@@ -196,6 +198,14 @@ def add_handover_scope(inventory, identity, result, spec, context, documents) ->
     monthly, hourly = ac_schedules(inventory, identity, result, spec, context)
     bound = not identity.get("historical_binding_missing") and identity.get("historical_binding_status") in (None, "verified_run_hashes")
     decision = physical_decision(result, spec, hourly[1] if bound else {})
+    schedules = [("monthly_ac", _MONTHLY, monthly), ("hourly_ac", _HOURLY, hourly)]
+    settlement = handover_settlement(result, spec, hourly, bound)
+    if settlement is not None:
+        schedules.append(('owner_settlement', _SETTLEMENT, settlement))
+        decision.setdefault('physical_checks', {})['owner_settlement_check'] = {
+            key: value for key, value in settlement[1].items() if key not in ('monthly', 'source_csv')}
+        decision.update(review_required=True, recommendation_withheld=True, recommendation='withheld',
+                        quote='withheld', construction='withheld')
     compact = compact_decision(decision)
     if compact and _SUMMARY in documents:
         envelope = json.loads(documents[_SUMMARY])
@@ -204,7 +214,7 @@ def add_handover_scope(inventory, identity, result, spec, context, documents) ->
         envelope["engineering_summary"].update(compact)
         documents[_SUMMARY] = encode(envelope)
     roles = _roles(inventory, result, spec, documents)
-    for name, path, (data, details) in (("monthly_ac", _MONTHLY, monthly), ("hourly_ac", _HOURLY, hourly)):
+    for name, path, (data, details) in schedules:
         if data is not None:
             documents[path] = data
             inventory.document(name, path)
@@ -221,7 +231,7 @@ def add_handover_scope(inventory, identity, result, spec, context, documents) ->
         roles[name] = _role("reference_only", projection["limitations"], _members(inventory, documents, name))
     missing = [name for name, role in roles.items() if role["state"] == "missing"]
     summary = {"owner_acceptance": "not_assessed", "document": _SCOPE, "missing": missing, "run_status": result.get("status"),
-               "monthly_ac": roles["monthly_ac"]["state"], "hourly_ac": roles["hourly_ac"]["state"],
+               **{name: roles[name]['state'] for name, path, schedule in schedules},
                "details": {name: roles[name]["reason"] for name in missing}, **compact}
     document = {
         "schema": "pvsyst.handover_scope.v1", "owner_acceptance": "not_assessed", "engineering_approval": "not_assessed",
@@ -235,7 +245,8 @@ def add_handover_scope(inventory, identity, result, spec, context, documents) ->
             "limitations": "Manifest entries identify packaged run files and derived evidence, not rights to redistribute. "
                            "Obtain authorized originals separately and compare recorded hashes. Sidecars do not establish PDF content.",
         },
-        "scope": "Native package completeness does not establish owner acceptance or close outstanding review items.",
+        "scope": "Native package completeness does not establish owner acceptance, hard inverter enforcement "
+                 "or settlement. E_Grid is signed native injection, not a verified owner account.",
     }
     documents[_SCOPE] = encode(document)
     inventory.document("handover_scope", _SCOPE)
@@ -259,7 +270,14 @@ def verify_scope(inventory, summary, documents):
     if summary.get("hourly_ac") != summary.get("monthly_ac"):
         raise ValueError("Hourly and monthly AC schedules must share a verified source")
     sources = _members(inventory, documents, "csv")
-    for role, path in {"monthly_ac": _MONTHLY, "hourly_ac": _HOURLY, **_REVIEW}.items():
+    paths = {"monthly_ac": _MONTHLY, "hourly_ac": _HOURLY, **_REVIEW}
+    if 'owner_settlement' in roles or 'owner_settlement' in summary or _SETTLEMENT in documents:
+        paths['owner_settlement'] = _SETTLEMENT
+        check = get(summary, 'physical_checks', 'owner_settlement_check') or {}
+        if (check.get('native_settlement_verified') is not False or not summary.get('recommendation_withheld')
+                or (_SETTLEMENT in documents and check.get('schedule_sha256') != hashlib.sha256(documents[_SETTLEMENT]).hexdigest())):
+            raise ValueError('Conflicting owner settlement evidence')
+    for role, path in paths.items():
         state = roles[role]["state"]
         if role not in _REVIEW and state != summary.get(role):
             raise ValueError("Conflicting AC schedule status")

@@ -30,6 +30,47 @@ class SourceBasisTests(unittest.TestCase):
         self.assertNotIn('losses', project)
         self.assertTrue(report['review_required'])
 
+    def test_annotated_site_elevation_preserves_datum_without_losing_other_fields(self):
+        note = ('Site:  upland\nAltitude: 188.5 m above sea level, an approximate planning datum, not a\n'
+                'weather station elevation.\nTilt: 22 deg')
+        project, report = self.resolve(note)
+        self.assertEqual([], report['issues'])
+        altitude, = [fact for fact in report['facts'] if fact['field'] == 'weather.altitude']
+        self.assertEqual((188.5, 'm', 2), (altitude['value'], altitude['unit'], altitude['source']['line']))
+        self.assertIn('not a\nweather station elevation.', altitude['source']['text'])
+        self.assertEqual(188.5, project['weather']['altitude'])
+        self.assertEqual(22, project['tilt'])
+        _, report = self.resolve('Elevation: -8 m above mean sea level.', 'Altitude: 31 m ASL')
+        self.assertIn('weather.altitude', {item['field'] for item in report['conflicts']})
+
+    def test_unrecognized_datum_and_conflicting_height_are_not_discarded(self):
+        for value in ('17 ft above sea level', '19 m above roof', '21 m above sea level, revised to 23 m',
+                      '9001 m above sea level', '17 m above sea level, not confirmed'):
+            with self.subTest(value=value):
+                project, report = self.resolve('Altitude: ' + value + '\nTilt: 20 deg')
+                self.assertIn('weather.altitude', {item['field'] for item in report['issues']})
+                self.assertNotIn('altitude', project['weather'])
+                self.assertIn('tilt', {fact['field'] for fact in report['facts']})
+
+    def test_design_heat_terms_keep_constants_and_wind_separate(self):
+        for note, expected in (
+            ('Effective heat transfer 31 W/(m2 K) plus 0.65 W/(m2 K) per m/s of\nsupplied wind.', 0.65),
+            ('Heat removal: still-air term 31 W/(m² K), wind term\n1.45 W/(m² K) per m/s of supplied wind.', 1.45),
+            ('Heat rejection from cell to\nair: base 31 W/m2/K; add 1.9 W/m2/K per m/s of wind.', 1.9),
+            ('Cell to air heat transfer 31 W/m2/K constant plus 1.2 W/m2/K per m/s wind.', 1.2),
+            ('Heat loss 31 W/m2/K with zero wind term.', 0),
+            ('Heat removal coefficient 31 W/(m2 K), no wind term.', 0),
+        ):
+            with self.subTest(note=note):
+                project, report = self.resolve(note)
+                self.assertEqual([], report['issues'])
+                self.assertNotIn('losses', project)
+                self.assertEqual(31, report['source_basis']['losses.UFactor']['value'])
+                self.assertEqual(expected, report['source_basis']['losses.wind_factor']['value'])
+        _, report = self.resolve('Heat removal: still-air term 31 W/m2/K, wind term 1 W/m2/K per mph wind.')
+        self.assertNotIn('losses.wind_factor', report['source_basis'])
+        self.assertIn('losses.wind_factor', {issue['field'] for issue in report['issues']})
+
     def test_unsupported_wind_units_never_imply_zero_and_conflicting_design_blocks(self):
         _, report = self.resolve('Heat transfer 24 W/(m2 K), wind term zero.',
                                  'Heat transfer 24 W/(m2 K) plus 2 W/(m2 K) per km/h wind.')

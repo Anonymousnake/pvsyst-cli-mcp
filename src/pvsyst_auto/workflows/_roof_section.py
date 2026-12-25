@@ -144,10 +144,17 @@ def _fixed_tilt(parameters):
 
 
 def preflight_revision_constraints(record, parameters, changes, *, source_handoff, blocks, roof_section,
-                                   sensitivity_authorization, inverter_limit):
+                                   sensitivity_authorization, inverter_limit, owner_settlement=None):
     """Bind constraints after the shared preflight has verified an unused, isolated project."""
     if inverter_limit is not None:
         record["inverter_limit"] = deepcopy(inverter_limit)
+    if owner_settlement is not None:
+        from ._owner_settlement import validate_settlement
+
+        validate_settlement(owner_settlement)
+        if any(block.object_type in ('pvGridStorage', 'pvLoad') for block in blocks):
+            raise ValueError('Owner settlement requires a PV-only grid variant without storage or a load profile.')
+        record['owner_settlement'] = deepcopy(owner_settlement)
     required = roof_section is not None or sensitivity_authorization is not None
     if not required and "tilt" not in changes:
         return
