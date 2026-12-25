@@ -12,7 +12,8 @@ QUANTITY_FIELDS = _TOPOLOGY | {
 }
 _IDENTIFIERS = frozenset({
     "row_id", "zone_id", "area_id", "block_id", "array_id", "equipment_id", "device_id",
-    "inverter_id", "feeder_id", "row", "zone", "area", "block", "array", "feeder",
+    "inverter_id", "feeder_id", "circuit_id", "circuit", "terminal", "mppt", "phase",
+    "row", "zone", "area", "block", "array", "feeder",
 })
 COVERAGE_QUESTION = "Specify coverage and supply a confirmed whole-project module count or complete wiring for the project."
 

@@ -21,6 +21,7 @@ from pvsyst_auto.components.single_diode import (
     synthesize_ond_from_datasheet,
     synthesize_pan_from_datasheet,
 )
+from pvsyst_auto.components._ond_topology import derive_bound_topology
 from pvsyst_auto.project.paths import workspace_file
 from pvsyst_auto.validation import NATIVE_TEXT, TEXT_LABEL
 
@@ -311,8 +312,8 @@ def _commit_sourced_component(
                 "message": f"{ack_message} (pass acknowledge_inherited_model=true when calling with dry_run=false).",
             })
         preview = result
-        if not verbose and "source_evidence" in result and len(result.get("diff", "")) > 720:
-            preview = {**result, "diff": result["diff"][:720], "diff_truncated": True}
+        if not verbose and "source_evidence" in result and len(result.get("diff", "")) > 288:
+            preview = {**result, "diff": result["diff"][:288], "diff_truncated": True}
         return compact_component_response(preview, dry_run=True, verbose=verbose)
     if not acknowledge_inherited_model:
         issue("acknowledge_inherited_model", ack_message)
@@ -400,7 +401,35 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
     binding = bind_source_values(manufacturer_model=f"{manufacturer} {model}", sources=sources,
                       declarations=declarations, field_specs=fields, strict_lexer=strict_lexer,
                       component_model=model)
+    topology = None
+    if component_type == "OND" and not binding["issues"]:
+        topology = derive_bound_topology(
+            sources=sources, declarations=declarations, binding=binding, component_model=model,
+        )
+        if topology and topology.get("status") == "ambiguous":
+            result.update(issues=binding["issues"], warnings=binding["warnings"], provenance=binding["provenance"])
+            issue("NbInputs", "; ".join(topology.get("issues") or ["Ambiguous OND topology evidence"]))
+            result["topology_derivation"] = topology
+            return result
+        if topology and topology.get("value") is not None and "NbInputs" not in binding["values"]:
+            source_record = next(
+                (record for record in binding["provenance"]
+                 if record.get("field") == "NbMPPT" and record.get("sourceID") == topology["source_id"]),
+                {},
+            )
+            binding["values"]["NbInputs"] = [{
+                "value": topology["value"], "unit": "count", "target": ("scalar", "NbInputs"),
+                "source_id": topology["source_id"], "source_kind": "derived", "page": source_record.get("page"),
+                "label": source_record.get("locator"), "derivation": topology["derivation"],
+            }]
+            binding["provenance"].append({
+                **source_record, "field": "NbInputs", "value": topology["value"], "unit": "count",
+                "source_value_text": None, "source_unit_text": None, "derived": True,
+                "derivation": topology["derivation"], "reference_match": True,
+            })
     result.update(issues=binding["issues"], warnings=binding["warnings"], provenance=binding["provenance"])
+    if topology:
+        result["topology_derivation"] = topology
     if result["issues"]:
         result["allowed_fields"] = {k: list(v[0]) for k, v in sorted(fields.items())}
         if component_type == "OND":

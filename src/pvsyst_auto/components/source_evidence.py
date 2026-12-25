@@ -105,8 +105,27 @@ def reconstruction_evidence(kind: str, model: str, result: dict, electrical: dic
     if kind == "OND":
         limitations.append("NbMPPT and NbInputs are device counts. Converter IDCMax is the simulated DC clipping limit. "
                            "They do not establish current limits or short-circuit ratings per tracker, or actual string allocation.")
+    if kind == "PAN":
+        defaulted = result.get("defaulted_fields", {})
+        if any(field in defaulted for field in ("NCelS", "NCelP", "NDiode")):
+            limitations.append("NCelS, NCelP and NDiode are defaults unless separately cited by the manufacturer; review before sign-off.")
+        if "VMaxUL" in defaulted:
+            limitations.append("VMaxUL is not separately cited. A 1500 V maximum system limit is not UL certification.")
+        synthesized = result.get("synthesized_metadata") or {}
+        fitted = synthesized.get("cell_technology")
+        fitted_source = synthesized.get("cell_technology_source")
+        if fitted:
+            limitations.append(
+                f"Fitted cell technology is {fitted} ({fitted_source or 'unspecified'}); it is distinct from cited PAN Technol evidence."
+            )
+            result_evidence = {"fitted": fitted, "fitted_source": fitted_source}
+        else:
+            result_evidence = {}
+    else:
+        result_evidence = {}
     return {"classification": classification, "artifact_origin": "template_reconstruction" if template else "synthesis",
             "engineering_grade_eligible": False, "field_status": status, "limitations": limitations,
+            **({"technology_fit": result_evidence} if result_evidence else {}),
             **({"technology_source_ids": technology_source_ids} if technology_source_ids else {})}
 
 

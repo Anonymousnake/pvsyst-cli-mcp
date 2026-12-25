@@ -6,6 +6,7 @@ import re
 
 from ._equipment_catalog import Cell, model_code
 from ._equipment_columns import Column, column
+from ._schedule_csv import read_csv_rows
 from ._equipment_text import catalog_cells
 
 
@@ -200,20 +201,21 @@ def _single_ratings(lines, declared):
         yield from _cells(model, start + 1, specs, index + 1, declared, model, ())
 
 
-def pv_cells(lines, declared, consumed, *, csv_file):
+def pv_cells(lines, declared, consumed, *, csv_file, parsed_rows=None):
     remaining = lines.copy()
     if csv_file and lines:
-        header = [cell.strip() for cell in next(csv.reader([lines[0]], strict=True))]
+        if parsed_rows is None:
+            _, parsed_rows = read_csv_rows("\n".join(lines))
+        header = parsed_rows[0][1]
         keys = [_key(cell) for cell in header]
         long_form = {'characteristic', 'unit', 'value'} <= set(keys)
         by_row = bool({'article', 'code', 'order code'} & set(keys)) and (
             long_form or bool({'pmp w', 'pmp wp', 'nominal kw', 'continuous max kw', 'mppt count'} & set(keys)))
         by_column = keys[:2] in (['property', 'unit'], ['parameter', 'unit']) and any(
-            re.match(r'"?(?:rated )?pmp"?,|"?ac (?:continuous|nominal) ', line, re.I) for line in lines[1:])
+            re.match(r'(?:rated )?pmp\b|ac (?:continuous|nominal) ', row[0], re.I)
+            for _, row in parsed_rows[1:])
         if by_column or by_row:
-            reader = csv.reader(lines, strict=True)
-            next(reader)
-            body = [(reader.line_num, [cell.strip() for cell in cells]) for cells in reader if any(map(str.strip, cells))]
+            body = parsed_rows[1:]
             if by_column:
                 yield from _matrix(1, header, body, 2, declared)
             else:

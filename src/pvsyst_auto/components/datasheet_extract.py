@@ -15,6 +15,7 @@ import re
 from typing import Any
 
 from ._pan_text import extract_pan as _extract_pan, _search_field
+from ._pan_evidence import pan_field_provenance
 from ._ond_text import bindable as _ond_bindable, extract_ond as _extract_ond, literal_model_alias
 from ._pdf_table import extract_pdf_layout_text, prioritize_pdf_text
 from .source_binding import (
@@ -234,7 +235,8 @@ def extract_datasheet_draft(
         }
 
     if ctype == "PAN":
-        extracted, extra_meta = _extract_pan(text, model)
+        pan_manufacturer = manufacturer or _detect_manufacturer(text, ctype)
+        extracted, extra_meta = _extract_pan(text, model, manufacturer=pan_manufacturer)
     elif ctype == "OND":
         extracted, extra_meta = _extract_ond(text, model)
     else:
@@ -342,6 +344,8 @@ def extract_datasheet_draft(
         if binding["issues"]:
             extra_meta["binding_issues"] = binding["issues"]
     declared = {item["field"] for item in declarations}
+    if ctype == "PAN":
+        extra_meta["pan_provenance"] = pan_field_provenance(extracted, extra_meta, declared)
     missing_req = [k for k in _REQUIRED_FIELDS[ctype] if k not in declared]
     unsupported = [k for k in missing_req if k in extracted]
     if unsupported:

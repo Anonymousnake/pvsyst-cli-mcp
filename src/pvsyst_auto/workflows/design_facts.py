@@ -24,6 +24,8 @@ from pvsyst_auto.workflows._equipment_columns import EFFICIENCY_FIELD
 from pvsyst_auto.workflows._equipment_options import associate_catalogue, equipment_options
 from pvsyst_auto.workflows._equipment_text import superseded
 from pvsyst_auto.workflows._installation_evidence import bind_installations, installation_records
+from pvsyst_auto.workflows._intake_conflicts import detect_intake_conflicts
+from pvsyst_auto.workflows._intake_records import INTAKE_FIELDS, INTAKE_NUMERIC_FIELDS, collect_records
 from pvsyst_auto.workflows._pv_fact_registers import register_records
 
 
@@ -38,13 +40,13 @@ def _field(record):
         return label
     if label in _INHERITED_MODEL_FIELDS and record.equipment:
         label = f"{record.equipment}.{label}"
-    return _LABELS.get(label, label if label in _LINK_FIELDS | {"module.file_name", "inverter.file_name"} else None)
+    return _LABELS.get(label, label if label in _LINK_FIELDS | {"module.file_name", "inverter.file_name"} | INTAKE_FIELDS else None)
 
 
 def _value(field, raw):
     text = raw.strip().translate(_DASHES)
     efficiency = EFFICIENCY_FIELD.fullmatch(field)
-    if field not in _FIELDS and not efficiency:
+    if field not in _FIELDS and field not in INTAKE_NUMERIC_FIELDS and not efficiency:
         if field in {"module.file_name", "inverter.file_name"}:
             safe_filename(text, ".PAN" if field.startswith("module.") else ".OND")
         if not text or len(text) > 160 or any(ord(char) < 32 for char in text):
@@ -64,7 +66,9 @@ def _value(field, raw):
         if field in {"weather.csv_name", "weather.sit_name", "weather.met_name"}:
             safe_filename(text, "." + field[8:11])
         return (text.upper() if field == "weather.country_code" else text), raw, "", ""
-    desc = _Field("%", 0, 100, ()) if efficiency else _FIELDS[field]
+    desc = _Field("%", 0, 100, ()) if efficiency else (
+        INTAKE_NUMERIC_FIELDS[field] if field in INTAKE_NUMERIC_FIELDS else _FIELDS[field]
+    )
     if re.search(r"[:=：]", text):
         raise ValueError(f"Repeat only {field} with a numeric value in matching parentheses; put other fields on separate lines")
     if field == "modules_per_string" and (note := _SERIES_NOTE.fullmatch(text)):
@@ -129,7 +133,7 @@ def _collect(workspace, config, report, *, document_blocks=None):
                 effective = {**effective, "_model_selectors": {
                     equipment: config.get(f"{equipment}_model") for equipment in _EQUIPMENT
                 }}
-                for record in _records(block, effective, source.format, report):
+                for record in collect_records(block, source, effective, report):
                     if len(entries) + len(rows) >= _MAX_RECORDS:
                         raise ValueError("Source set exceeds the 6,000-record limit")
                     rows.append(record)
@@ -273,7 +277,7 @@ def _records_to_facts(report, selection, rows):
                 identifiers := table_scopes.get((source.entry["id"], id(row.block), row.line))):
             scope.update(identifiers)
             field = f"local.{field}"
-        elif field in QUANTITY_FIELDS:
+        elif field in QUANTITY_FIELDS or field == "wiring_status":
             scope.update(row.quantity_scope)
         status = "transcribed" if row.block.page and row.block.region else source.entry.get("kind")
         if _key(row.value) in _MISSING:
@@ -348,7 +352,7 @@ def _resolve_facts(report, facts, config):
             else:
                 _issue(report, 'design_sources.select_sources', f'No eligible source {choice} for {field}')
     for field, candidates in facts.items():
-        if not candidates or field in _LINK_FIELDS or any(fact["status"] == "invalid" for fact in candidates):
+        if not candidates or field in _LINK_FIELDS or field == "wiring_status" or any(fact["status"] == "invalid" for fact in candidates):
             continue
         candidates = [fact for fact in candidates if fact["status"] != "unknown"]
         live = [fact for fact in candidates if fact["status"] not in {"superseded", "ambiguous"}]
@@ -861,6 +865,7 @@ def resolve_design_facts(workspace: Path, spec: dict, *, collected=None) -> tupl
             facts = _records_to_facts(report, selection, rows)
             details = separate_quantities(facts)
             values = _resolve_facts(report, facts, raw)
+            detect_intake_conflicts(report)
             _convert_azimuth(result, report, values, facts)
             _topology(report, values, facts)
             _check_ratings(result, report, values, facts)

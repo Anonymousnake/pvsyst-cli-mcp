@@ -2,6 +2,13 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.102.0 — Source intake and equipment evidence
+
+- Read semicolon-delimited schedules and derive inverter input totals from the selected model’s tracker and socket counts. Keep calculated totals distinct from printed ratings.
+- Match module columns by model and rated power. Distinguish manufacturer evidence from inferred cell arrangements, fitted technology and electrical defaults that require review.
+- Route unclassified hourly weather CSVs through weather intake without raising the ordinary document limit or granting approval to use the data.
+- Read labelled coordinates on one line and flag conflicting circuit states, wiring totals and string lengths that cannot meet a documented capacity within the available row width.
+
 ## v0.101.1 — Windows publishing fix
 
 - Sign and upload attestations in UTF-8 on Windows so non-ASCII text in the signing metadata does not block PyPI or TestPyPI uploads.

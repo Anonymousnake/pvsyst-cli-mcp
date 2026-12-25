@@ -6,6 +6,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from ._pan_columns import heading_candidate, heading_matches, heading_model, resolve_pan_heading
+
 _FieldHit = tuple[float, str, str, str, str]
 
 
@@ -254,15 +256,15 @@ def _model_heading(row: str) -> list[str]:
     if header:
         tail = row[header.end():].strip()
         tokens = [token.strip() for token in re.split(r"[|\t]", tail)]
-        if len(tokens) > 1 and all(re.fullmatch(r"[A-Z][\w./-]*", token, re.I) for token in tokens):
+        if len(tokens) > 1 and all(heading_candidate(token) for token in tokens):
             return tokens
-        names = _MODEL.findall(tail)
-        if not names and re.fullmatch(r"[A-Z][\w./-]*", tail, re.I):
+        names = [name for name in _MODEL.findall(tail) if heading_model(name)]
+        if not names and heading_candidate(tail) and re.fullmatch(r"[A-Z][\w./-]*", tail, re.I):
             return [tail]
         return names
     if _NON_MODEL_ROW.match(row) or re.match(r"^[A-Za-z][A-Za-z0-9 /-]*\s*[:：]", row):
         return []
-    names = [name for name in _MODEL.findall(row) if not _NON_MODEL_TOKEN.match(name)]
+    names = [name for name in _MODEL.findall(row) if not _NON_MODEL_TOKEN.match(name) and heading_model(name)]
     if len(names) > 1 or (names and _BARE_MODEL.fullmatch(row)):
         return names
     return []
@@ -388,14 +390,17 @@ def _family_detail(line):
     )
 
 
-def _scoped_details(sections, selected, bins, index):
+def _scoped_details(sections, selected, bins, index, manufacturer=None, selected_column=None):
     fields, meta = {}, {}
     materials = []
     conflicts = set()
     family = all(len(section.names) != 1 for section in sections)
     for section in sections:
-        positions = [pos for pos, name in enumerate(section.names)
-                     if selected and name.casefold() == selected.casefold()]
+        positions = [position for position, name in enumerate(section.names)
+                     if selected and (name.casefold() == selected.casefold()
+                                      or heading_matches(name, selected, manufacturer))]
+        if len(positions) > 1 and selected_column in positions:
+            positions = [selected_column]
         for line, sub_layout in section.lines:
             shared = section.common or bool(_COMMON.search(line))
             if shared:
@@ -440,7 +445,13 @@ class PanSelection:
     material_text: str | None
 
 
-def select_pan(text: str, model: str | None = None) -> PanSelection:
+def select_pan(
+    text: str,
+    model: str | None = None,
+    *,
+    manufacturer: str | None = None,
+    nominal_power_w: float | None = None,
+) -> PanSelection:
     sections: list[_Section] = []
     rows = list(_rows(text, sections))
     names = {name.casefold(): name for section in sections for name in section.names}
@@ -449,13 +460,46 @@ def select_pan(text: str, model: str | None = None) -> PanSelection:
         len(group) > 1 or (len(cells) > stride if stride > 1 else len(cells) > 1)
         for group, _, cells, (stride, _), _ in rows
     )
+    selection_resolution = None
+    selected_column = None
+    heading_groups = [group for group, _, _, _, _ in rows if len(group) > 1]
+    if model and heading_groups:
+        first_group = heading_groups[0]
+        powers: list[float | None] = [None] * len(first_group)
+        for group, key, cells, (stride, stc_offset), _ in rows:
+            if group != first_group or key != "PNom":
+                continue
+            if stride > 1 and len(cells) == len(group) * stride:
+                powers = [cells[index * stride + stc_offset][0] if cells[index * stride + stc_offset] else None
+                          for index in range(len(group))]
+            elif len(cells) == len(group):
+                powers = [cell[0] if cell else None for cell in cells]
+            break
+        selection_resolution = resolve_pan_heading(
+            first_group, model, maker=manufacturer, nominal_power_w=nominal_power_w,
+            nominal_powers=powers, context_text=text,
+        )
+        if not selected and selection_resolution.index is not None:
+            selected = first_group[selection_resolution.index]
+        if selection_resolution.index is not None:
+            selected_column = selection_resolution.index
     if not selected and len(names) == 1 and not multi:
         selected = next(iter(names.values()))
-    errors = []
-    meta = dict(detected_models=list(names.values()), selected_model=selected,
+    errors = list(selection_resolution.issues) if selection_resolution else []
+    selected_display = model.strip() if selection_resolution is not None and model and selected else selected
+    meta = dict(detected_models=list(names.values()), selected_model=selected_display,
                 selected_model_column=None, ambiguities=errors)
-    if multi and names and not selected:
-        errors.append("Select an exact model: " + ", ".join(names.values()))
+    if selection_resolution is not None:
+        meta["column_selection"] = {
+            "requested_model": model,
+            "maker": manufacturer,
+            "target_nominal_power_w": selection_resolution.target_power_w,
+            "candidate_columns": list(selection_resolution.candidates),
+            "issues": list(selection_resolution.issues),
+        }
+    if multi and names and (not selected or errors):
+        if not errors:
+            errors.append("Select an exact model: " + ", ".join(names.values()))
         return PanSelection({}, meta, "")
 
     # Numeric-only power-bin headings: never infer a rating from a model code.
@@ -479,7 +523,9 @@ def select_pan(text: str, model: str | None = None) -> PanSelection:
         index = matches[0]
 
     if multi:
-        fields, details, material_text = _scoped_details(sections, selected, bins, index)
+        fields, details, material_text = _scoped_details(
+            sections, selected, bins, index, manufacturer, selected_column,
+        )
     else:
         fields, details = _details(text)
         material_text = None
@@ -490,7 +536,11 @@ def select_pan(text: str, model: str | None = None) -> PanSelection:
         if multi and names and not group:
             continue
         if group:
-            indices = [i for i, n in enumerate(group) if selected and n.casefold() == selected.casefold()]
+            indices = [column_index for column_index, heading in enumerate(group)
+                       if selected and (heading.casefold() == selected.casefold()
+                                        or heading_matches(heading, selected, manufacturer))]
+            if len(indices) != 1 and selected_column is not None and group == heading_groups[0]:
+                indices = [selected_column]
             if not indices:
                 continue
             if len(indices) != 1:
@@ -524,6 +574,12 @@ def select_pan(text: str, model: str | None = None) -> PanSelection:
     return PanSelection(fields, meta, material_text)
 
 
-def extract_pan(text: str, model: str | None = None) -> tuple[dict[str, _FieldHit], dict[str, Any]]:
-    selection = select_pan(text, model)
+def extract_pan(
+    text: str,
+    model: str | None = None,
+    *,
+    manufacturer: str | None = None,
+    nominal_power_w: float | None = None,
+) -> tuple[dict[str, _FieldHit], dict[str, Any]]:
+    selection = select_pan(text, model, manufacturer=manufacturer, nominal_power_w=nominal_power_w)
     return selection.fields, selection.metadata

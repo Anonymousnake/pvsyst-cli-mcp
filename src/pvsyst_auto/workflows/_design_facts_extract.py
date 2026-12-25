@@ -20,6 +20,8 @@ from pvsyst_auto.workflows._equipment_columns import EXTRA_RATINGS
 from pvsyst_auto.workflows._equipment_ratings import front_stc
 from pvsyst_auto.workflows._equipment_text import context_rows, retired_sections
 from pvsyst_auto.workflows._pv_fact_tables import pv_cells
+from pvsyst_auto.workflows._schedule_csv import read_csv_rows
+from pvsyst_auto.workflows._weather_csv_routing import classify_csv_entry
 from pvsyst_auto.workflows._equipment_tables import ModelColumnError, long_field, matrix_field, model_columns, table_style
 from pvsyst_auto.workflows.attachments import (
     SourceBlock as _Block, image_excerpts, project_blocks, read_attachment, spreadsheet,
@@ -241,7 +243,10 @@ def _read_source(workspace, entry, report):
         path, raw = read_attachment(workspace, entry["path"])
     else:
         path, raw = None, entry.get("text").encode("utf-8")
-    source = _Source(entry, _checked_sha256(raw, entry), ext)
+    digest = _checked_sha256(raw, entry)
+    if ext == "csv" and entry.get("kind", "design") == "design":
+        entry = classify_csv_entry(entry, path, raw, workspace)
+    source = _Source(entry, digest, ext)
     summary = {"id": entry["id"], "sha256": source.sha256, "bytes": len(raw), "kind": entry.get("kind"),
                "format": ext, **source.metadata()}
     summary.update({key: entry[key] for key in ("group", "equipment") if entry.get(key) is not None})
@@ -715,11 +720,14 @@ def _source_records(block, source, ext, report=None):
     consumed = set()
     if ext in {"csv", "txt", "text", "md"} and source.get("kind") not in {"weather", "meter"}:
         lines = block.text.splitlines()
+        csv_rows = None
+        if ext == "csv":
+            _, csv_rows = read_csv_rows(block.text)
         if ext != "csv":
             for label, value, line, column, original in context_rows(lines):
                 yield _Record(label, value, block, line, source.get("group"), source.get("equipment"),
                               column=column, original=original)
-        for cell in pv_cells(lines, source.get("equipment"), consumed, csv_file=ext == "csv"):
+        for cell in pv_cells(lines, source.get("equipment"), consumed, csv_file=ext == "csv", parsed_rows=csv_rows):
             group = source.get("group")
             table_group = dict(cell.context).get("table_group")
             if group and table_group and _key(group) != _key(table_group):
@@ -739,8 +747,11 @@ def _source_records(block, source, ext, report=None):
         if consumed and ext == "csv":
             return
     if ext == "xlsx" or (ext == "csv" and source.get("kind") != "weather"):
-        reader = csv.reader(io.StringIO(block.text, newline=""), strict=True)
-        rows = [(reader.line_num, [cell.strip() for cell in row]) for row in reader if any(cell.strip() for cell in row)]
+        if ext == "csv":
+            rows = csv_rows if source.get("kind") != "meter" else read_csv_rows(block.text)[1]
+        else:
+            reader = csv.reader(io.StringIO(block.text, newline=""), strict=True)
+            rows = [(reader.line_num, [cell.strip() for cell in row]) for row in reader if any(cell.strip() for cell in row)]
         if not rows:
             raise ValueError("Design CSV is empty")
         yield from _text_table(rows, source, block, report)

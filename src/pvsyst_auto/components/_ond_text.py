@@ -6,6 +6,7 @@ from decimal import Decimal
 
 from .source_binding import (DECIMAL_LITERAL, _COUNT_WORD, _contains_model, _unit_matches,
                              _unit_token_follows_number)
+from ._ond_topology import extract_ond_topology
 
 Hit = tuple[float, str, str, str, str]
 _MODEL = re.compile(
@@ -242,6 +243,7 @@ def _table_row(line: str, model_count: int) -> str:
 def extract_ond(text: str, model: str | None = None):
     # Datasheets pasted as paragraphs may separate labeled clauses rather than
     # rows. Split only before a recognized label; preserve numeric table columns.
+    original_text = text
     text = re.sub(r"[;,:，；][ \t]*(?=" + _ROWS.pattern + r")", "\n", text, flags=re.I)
     headers = _headers(text)
     names = {s.casefold(): s for group in headers.values() for s in group}
@@ -403,6 +405,44 @@ def extract_ond(text: str, model: str | None = None):
         ambiguous.add("phases")
     for field in ambiguous:
         fields.pop(field, None)
+    topology = extract_ond_topology(original_text, model or selected)
+    if topology is not None:
+        meta["topology"] = {
+            key: topology[key] for key in ("status", "issues", "socket_count", "derived_inputs", "excerpt", "source_position")
+        }
+        if topology["status"] != "ok":
+            ambiguous.add("NbInputs")
+            if any(issue.startswith(("Conflicting MPPT counts", "Bound MPPT declaration"))
+                   for issue in topology.get("issues", ())):
+                ambiguous.add("NbMPPT")
+            elif "NbMPPT" not in ambiguous:
+                fields["NbMPPT"] = topology["mppt_hit"]
+        else:
+            derived_input = topology.get("derived_inputs") if topology.get("inputs_hit") is None else None
+            if derived_input is not None and "NbInputs" in fields and fields["NbInputs"][0] != derived_input:
+                ambiguous.add("NbInputs")
+            for field, hit in (("NbMPPT", topology["mppt_hit"]), ("NbInputs", topology["inputs_hit"])):
+                if hit is None:
+                    continue
+                if field in ambiguous:
+                    continue
+                if field in fields and fields[field][0] != hit[0]:
+                    ambiguous.add(field)
+                else:
+                    fields[field] = fields.get(field, hit)
+            if topology.get("socket_count") is not None and "in_per_mppt" in fields:
+                if fields["in_per_mppt"][0] != topology["socket_count"]:
+                    ambiguous.add("NbInputs")
+            if topology.get("derived_hit") is not None and "NbInputs" not in ambiguous:
+                meta["derived_fields"] = {"NbInputs": {
+                    "value": int(topology["derived_hit"][0]),
+                    "unit": "count",
+                    "derivation": f"NbMPPT ({int(topology['mppt_hit'][0])}) x sockets per MPPT ({topology['socket_count']})",
+                    "excerpt": topology["excerpt"],
+                    "source_position": topology["source_position"],
+                }}
+        for field in ambiguous:
+            fields.pop(field, None)
     if "per" in fields:
         amps = fields.pop("per")[0]
         meta["max_input_current_per_mppt_a"] = amps
