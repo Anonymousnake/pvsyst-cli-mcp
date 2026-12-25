@@ -75,6 +75,14 @@ class TestTierSelection(unittest.TestCase):
                     execute.assert_not_called()
                     load.assert_not_called()
 
+    def test_numerical_and_platform_probes_are_disjoint_unit_subsets(self) -> None:
+        numeric = self.selection("--suite", "numeric")
+        platform = self.selection("--suite", "platform")
+        self.assertEqual(len(numeric), 2)
+        self.assertEqual(len(platform), 4)
+        self.assertFalse(numeric & platform)
+        self.assertTrue((numeric | platform) < self.selection("--suite", "unit"))
+
     def test_offline_includes_mcp_once_and_never_loads_live_or_e2e(self) -> None:
         mcp = self.selection("--suite", "mcp")
         self.assertEqual(self.selection(), mcp)

@@ -13,6 +13,16 @@ SUITES: dict[str, list[str]] = {
     "weather": ["tests/unit/weather"],
     "workflows": ["tests/unit/workflows"],
     "unit": ["tests/unit"],
+    "numeric": [
+        "tests/unit/core/test_v080_roof_gable_geom.py",
+        "tests/unit/workflows/test_v087_calendar_economics_guards.py",
+    ],
+    "platform": [
+        "tests/unit/core/test_native_profile.py",
+        "tests/unit/core/test_rust_parity.py",
+        "tests/unit/core/test_windows_shortpath.py",
+        "tests/unit/workflows/test_v096_source_paths.py",
+    ],
     "acceptance": [ACCEPTANCE],
     "fast": [
         ACCEPTANCE,

@@ -27,6 +27,8 @@ Do not run the MCP slice again after `ci_checks.py`: it is already included. The
 
 The acceptance suite checks synthetic inverter hours against independently verified caps, controlled heat balance, roof geometry after modification, document selection and unit conflicts, staged cashflows, zero storage and handover privacy. It compares parsed or calculated product evidence to independent expectations. A rejected manipulated fixture demonstrates that the checker catches the defect; it does **not** show that a live simulator selected a wind model, a roof is buildable, or an unseen document was understood.
 
+Use `--suite numeric` for in-memory roof geometry and calendar arithmetic, or `--suite platform` for native profiles, source paths, Rust parity and short-path gate logic. These are diagnostic slices, not extra CI passes. The real Windows alias probe is a separate installed-wheel check.
+
 ## Release checks
 
 Install the versioned wheel into an isolated environment, then run the following from the repository with that environment active on a licensed Windows host.
