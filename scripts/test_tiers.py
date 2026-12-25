@@ -7,6 +7,7 @@ from pathlib import Path
 
 
 ACCEPTANCE = "tests/unit/acceptance"
+REQUIRED_ACCEPTANCE = frozenset({"test_physics.py", "test_sources.py", "test_delivery.py"})
 SUITES: dict[str, list[str]] = {
     "core": ["tests/unit/core"],
     "energy": ["tests/unit/energy"],
@@ -87,6 +88,10 @@ def discover_test_modules(repo: Path, targets: list[str]) -> list[str]:
             files = [path]
         else:
             files = sorted(path.rglob("test_*.py"))
+            if target == ACCEPTANCE:
+                missing = REQUIRED_ACCEPTANCE.difference(file.name for file in files if file.parent == path)
+                if missing:
+                    raise SystemExit(f"Missing engineering checks: {', '.join(sorted(missing))}")
         for file_path in files:
             module = ".".join(file_path.relative_to(repo).with_suffix("").parts)
             if module != LIVE_MODULE:

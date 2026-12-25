@@ -41,15 +41,21 @@ SHARD_BY_CLASS_MODULES: frozenset[str] = frozenset({
     "tests.unit.core.test_variants",
 })
 
-# Only shard mega-case single-class modules whose individual methods exceed 20s.
 SHARD_BY_METHOD_MODULES: frozenset[str] = frozenset({
     "tests.unit.workflows.test_design_selector",
+    "tests.unit.workflows.test_v098_revision",
+    "tests.unit.workflows.test_v096_grid_export",
+    "tests.unit.energy.test_v096_meter_coverage",
 })
 
 # Schedule heavier modules first to minimize parallel tail latency.
 HEAVY_MODULE_PRIORITY: dict[str, int] = {
     "tests.unit.weather.test_weather": 105,
     "tests.unit.workflows.test_design_selector": 102,
+    "tests.unit.workflows.test_v098_handover": 101,
+    "tests.unit.workflows.test_v096_grid_export": 94,
+    "tests.unit.energy.test_v096_meter_coverage": 93,
+    "tests.unit.workflows.test_v098_revision": 92,
     "tests.integration.test_mcp_entrypoint": 100,
     "tests.integration.test_mcp_tools": 95,
     "tests.unit.workflows.test_excel_report": 90,

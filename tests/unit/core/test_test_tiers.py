@@ -27,8 +27,9 @@ class TestTierSelection(unittest.TestCase):
 
     def test_all_acceptance_modules_follow_fast_and_changed(self) -> None:
         directory = runner.REPO / "tests/unit/acceptance"
-        paths = [directory / "test_first.py", directory / "nested/test_second.py"]
-        redlines = {"tests.unit.acceptance.test_first", "tests.unit.acceptance.nested.test_second"}
+        paths = [directory / name for name in ("test_physics.py", "test_sources.py", "test_delivery.py", "nested/test_extra.py")]
+        redlines = {"tests.unit.acceptance.test_physics", "tests.unit.acceptance.test_sources",
+                    "tests.unit.acceptance.test_delivery", "tests.unit.acceptance.nested.test_extra"}
         self.assertEqual(runner.SUITES["acceptance"], ["tests/unit/acceptance"])
         with patch.object(Path, "rglob", return_value=paths):
             self.assertEqual(self.selection("--suite", "acceptance"), redlines)
@@ -37,6 +38,22 @@ class TestTierSelection(unittest.TestCase):
             self.assert_serial_matches(("--suite", "fast"), fast)
             selected, _ = runner.select_changed_modules([r"tests\unit\core\test_grid.py"])
         self.assertEqual(set(selected), redlines | set(runner.ALWAYS_GUARD_MODULES) | {"tests.unit.core.test_grid"})
+        with patch.object(Path, "rglob", return_value=paths[1:]):
+            with self.assertRaisesRegex(SystemExit, "Missing engineering checks: test_physics.py"):
+                self.selection("--tier", "small")
+            with self.assertRaisesRegex(SystemExit, "Missing engineering checks: test_physics.py"):
+                runner.select_changed_modules(["scripts/run_tests.py"])
+
+    def test_parallel_method_shards_match_unittest_discovery(self) -> None:
+        loader = unittest.TestLoader()
+        for module in runner.SHARD_BY_METHOD_MODULES:
+            with self.subTest(module=module):
+                layout = runner._module_test_layout(module)
+                self.assertTrue(layout)
+                planned = [f"{module}.{group}.{method}" for group, methods in layout.items() for method in methods]
+                discovered = [test.id() for group in loader.loadTestsFromName(module) for test in group]
+                self.assertCountEqual(planned, discovered)
+        self.assertFalse(loader.errors)
 
     def test_small_and_medium_are_focused_and_cumulative(self) -> None:
         fast = self.selection("--suite", "fast")
