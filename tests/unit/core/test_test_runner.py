@@ -65,12 +65,13 @@ class TestRunnerTests(unittest.TestCase):
                 "tests.unit.core.test_grid",
                 "tests.unit.core.test_architecture_guards",
                 "tests.unit.core.test_mcp_schema_budget",
+                *runner.discover_test_modules(["tests/unit/acceptance"]),
             }),
         )
 
         shared_mods, reason = runner.select_changed_modules(["tests/_fixtures.py"])
-        self.assertIn("fast suite", reason)
-        self.assertGreater(len(shared_mods), 20)
+        self.assertIn("unit suite", reason)
+        self.assertEqual(shared_mods, sorted(runner.discover_test_modules(["tests/unit"])))
 
     def test_rust_changes_select_core_including_parity(self) -> None:
         runner = _load_runner()
@@ -110,6 +111,7 @@ class TestRunnerTests(unittest.TestCase):
         self.assertIn("PackageEntrypointTests", excluded["tests.integration.test_mcp_entrypoint"])
         self.assertIn("ToolGroupGuidanceTests", excluded["tests.integration.test_mcp_entrypoint"])
         self.assertIn("ArchitectureGuardTests", excluded["tests.unit.core.test_architecture_guards"])
+        self.assertEqual(excluded["tests.unit.core.test_mcp_schema_budget"], {"McpSchemaBudgetTests"})
         self.assertNotIn("tests.integration.test_live_btr_and_pan_cli", excluded)
 
         class Alpha(unittest.TestCase):
@@ -262,10 +264,10 @@ class TestRunnerTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             runner.get_changed_files("nonexistent_ref_sol_r1_xyz")
 
-        # Deleted source module must fall back to fast suite.
         del_mods, del_reason = runner.select_changed_modules(["src/pvsyst_auto/deleted_module_sol_r1.py"])
         self.assertIn("deleted source module", del_reason)
-        self.assertGreater(len(del_mods), 20)
+        self.assertIn("unit suite", del_reason)
+        self.assertEqual(del_mods, sorted(runner.discover_test_modules(["tests/unit"])))
 
     def test_sol_r1_worker_crash_stdin_eof_unexpected_success_fsync_and_fractional_dc(self) -> None:
         runner = _load_runner()

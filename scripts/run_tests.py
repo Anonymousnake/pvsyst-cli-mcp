@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 import ast
-from collections import defaultdict, deque
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 import importlib.util
@@ -19,41 +19,18 @@ import time
 import traceback
 import unittest
 
+if __name__ == "__main__" and not __package__:
+    import test_tiers
+else:
+    from scripts import test_tiers
+
 REPO = Path(__file__).resolve().parents[1]
-
-SUITES: dict[str, list[str]] = {
-    "core": ["tests/unit/core"],
-    "energy": ["tests/unit/energy"],
-    "weather": ["tests/unit/weather"],
-    "workflows": ["tests/unit/workflows"],
-    "unit": ["tests/unit"],
-    "fast": ["tests/unit"],
-    "mcp": [
-        "tests/integration/test_mcp_tools.py",
-        "tests/integration/test_meter_comparison.py",
-        "tests/integration/test_native_outputs.py",
-        "tests/integration/test_source_design.py",
-    ],
-    "integration": ["tests/integration"],
-    "e2e": ["tests/e2e"],
-}
-
-ALWAYS_GUARD_MODULES: tuple[str, ...] = (
-    "tests.unit.core.test_architecture_guards",
-    "tests.unit.core.test_mcp_schema_budget",
-)
+SUITES = test_tiers.SUITES
+ALWAYS_GUARD_MODULES = test_tiers.ALWAYS_GUARD_MODULES
 
 # Modules that explicitly assert real os.fsync durability/ordering behavior.
 REAL_FSYNC_MODULES: frozenset[str] = frozenset({
     "tests.unit.core.test_pvsyst",
-})
-
-# Hub modules that re-export or register wide surfaces; do not traverse through them in --changed unless directly edited.
-DEPENDENCY_HUB_MODULES: frozenset[str] = frozenset({
-    "pvsyst_auto",
-    "pvsyst_auto.api",
-    "pvsyst_auto.api.context",
-    "pvsyst_auto.project.variants",
 })
 
 # Multi-class heavy modules sharded by TestCase class so they run across cores while keeping per-class cache locality.
@@ -108,22 +85,7 @@ def _path_to_module(path: Path) -> str:
 
 
 def discover_test_modules(targets: list[str]) -> list[str]:
-    seen: set[str] = set()
-    modules: list[str] = []
-    for target in targets:
-        path = REPO / target
-        if path.is_file():
-            mod = _path_to_module(path)
-            if mod not in seen:
-                seen.add(mod)
-                modules.append(mod)
-        elif path.is_dir():
-            for py in sorted(path.rglob("test_*.py")):
-                mod = _path_to_module(py)
-                if mod not in seen:
-                    seen.add(mod)
-                    modules.append(mod)
-    return modules
+    return test_tiers.discover_test_modules(REPO, targets)
 
 
 def load_ci_excluded_classes() -> dict[str, set[str]]:
@@ -324,61 +286,7 @@ def get_changed_files(base_ref: str | None) -> list[str]:
 
 
 def select_changed_modules(changed_paths: list[str]) -> tuple[list[str], str]:
-    selected: set[str] = set(ALWAYS_GUARD_MODULES)
-    changed_src_mods: set[str] = set()
-
-    for rel in changed_paths:
-        norm = rel.replace("\\", "/")
-        if norm in ("tests/_fixtures.py", "pyproject.toml"):
-            return discover_test_modules(SUITES["fast"]), f"shared file changed ({norm}) -> fast suite"
-        if norm in ("scripts/run_tests.py", "scripts/ci_checks.py"):
-            selected.add("tests.unit.core.test_test_runner")
-            selected.add("tests.integration.test_mcp_entrypoint")
-        elif norm.startswith("rust/pvsyst_core_rs/"):
-            # The core suite includes test_rust_parity as well as the Python callers.
-            selected.update(discover_test_modules(SUITES["core"]))
-        elif norm == "docs/tool-reference.md":
-            selected.add("tests.integration.test_mcp_entrypoint")
-        elif norm.startswith("tests/evals/"):
-            selected.add("tests.unit.core.test_tool_routing_eval")
-        elif norm.startswith("tests/") and not norm.startswith("tests/e2e/") and norm.endswith(".py"):
-            if Path(norm).name.startswith("test_") and (REPO / norm).is_file():
-                selected.add(_path_to_module(REPO / norm))
-        elif norm.startswith("src/pvsyst_auto/") and norm.endswith(".py"):
-            if not (REPO / norm).is_file():
-                return discover_test_modules(SUITES["fast"]), f"deleted source module ({norm}) -> fast suite"
-            parts = list(Path(norm).relative_to("src").with_suffix("").parts)
-            if parts[-1] == "__init__":
-                parts = parts[:-1]
-            changed_src_mods.add(".".join(parts))
-
-    if changed_src_mods:
-        reverse_src, src_to_tests = _build_dependency_index()
-        impacted: set[str] = set()
-        queue_bfs: deque[str] = deque(changed_src_mods)
-        while queue_bfs:
-            mod = queue_bfs.popleft()
-            if mod in impacted:
-                continue
-            impacted.add(mod)
-            for dep in reverse_src.get(mod, ()):
-                if dep in impacted:
-                    continue
-                if (dep in DEPENDENCY_HUB_MODULES or dep.startswith("pvsyst_auto.api.")) and dep not in changed_src_mods:
-                    continue
-                queue_bfs.append(dep)
-        src_hits: set[str] = set()
-        for mod in impacted:
-            src_hits.update(src_to_tests.get(mod, ()))
-        if not src_hits:
-            return discover_test_modules(SUITES["fast"]), (
-                f"{len(changed_paths)} changed path(s) had no non-hub test edges -> fast suite"
-            )
-        selected.update(src_hits)
-
-    ordered = sorted(selected)
-    reason = f"{len(changed_paths)} changed path(s) -> {len(ordered)} impacted module(s)"
-    return ordered, reason
+    return test_tiers.select_changed_modules(REPO, changed_paths, _build_dependency_index)
 
 
 def _parse_workers(raw: str, work_count: int) -> int:
@@ -794,11 +702,16 @@ def _run_parallel(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument(
         "--suite",
-        choices=(*SUITES, "all"),
-        default="mcp",
-        help="Test slice to execute (default: mcp fast in-process slice)",
+        choices=tuple(SUITES),
+        help="Test slice (default: mcp); fast = acceptance + smoke, related = engineering regressions",
+    )
+    selection.add_argument(
+        "--tier",
+        choices=tuple(test_tiers.TIERS),
+        help="small = fast; medium = fast + related; offline = unit + offline integration",
     )
     parser.add_argument(
         "--workers",
@@ -812,7 +725,7 @@ def main(argv: list[str] | None = None) -> int:
         const="__AUTO__",
         default=None,
         metavar="BASE_REF",
-        help="Run only tests impacted by git changes (optional BASE_REF like main)",
+        help="Add affected tests, acceptance and guards to any explicit --suite or --tier (optional BASE_REF)",
     )
     parser.add_argument(
         "--exclude-ci-checks",
@@ -853,22 +766,18 @@ def main(argv: list[str] | None = None) -> int:
         unittest.TestLoader.discover is not _ORIG_DISCOVER
         or unittest.TextTestRunner.run is not _ORIG_RUNNER_RUN
     )
-    if is_mocked or (
-        args.workers == "1"
+    targets = test_tiers.suite_targets(args.suite or "mcp", args.tier)
+    if (
+        (is_mocked or args.workers == "1")
         and args.changed is None
         and not args.exclude_ci_checks
         and args.timings == 0
     ):
-        targets = ["tests/unit", "tests/integration"] if args.suite == "all" else SUITES[args.suite]
         loader = unittest.TestLoader()
-        combined = unittest.TestSuite()
-        for target in targets:
-            path = REPO / target
-            if path.is_file():
-                module = ".".join(path.with_suffix("").relative_to(REPO).parts)
-                combined.addTests(loader.loadTestsFromName(module))
-            else:
-                combined.addTests(loader.discover(str(path), top_level_dir=str(REPO)))
+        if args.tier is None and args.suite in ("core", "energy", "weather", "workflows", "unit", "e2e"):
+            combined = loader.discover(str(REPO / targets[0]), top_level_dir=str(REPO))
+        else:
+            combined = loader.loadTestsFromNames(discover_test_modules(targets))
         result = unittest.TextTestRunner(verbosity=2 if args.verbose else 1, resultclass=_TextResult).run(combined)
         if not result.wasSuccessful():
             return 1
@@ -880,9 +789,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.changed is not None:
         changed_paths = get_changed_files(args.changed)
         modules, reason = select_changed_modules(changed_paths)
+        if args.tier or args.suite:
+            modules = sorted(set(modules).union(discover_test_modules(targets)))
+            reason += f"; with {args.tier or args.suite}: {len(modules)} total module(s)"
         print(f"[--changed] {reason}", flush=True)
     else:
-        targets = ["tests/unit", "tests/integration"] if args.suite == "all" else SUITES[args.suite]
         modules = discover_test_modules(targets)
 
     excluded_map = load_ci_excluded_classes() if args.exclude_ci_checks else {}
