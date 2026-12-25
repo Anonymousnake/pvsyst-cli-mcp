@@ -55,8 +55,8 @@ jobs:
         run: |
           [[ -n "$ACTIONS_ID_TOKEN_REQUEST_URL" && -n "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" ]]
           unset TWINE_USERNAME TWINE_PASSWORD
-          python -I -m pypi_attestations sign candidate/dist/*.whl candidate/dist/*.tar.gz
-          python -I -m twine upload --non-interactive --attestations \
+          python -I -X utf8 -m pypi_attestations sign candidate/dist/*.whl candidate/dist/*.tar.gz
+          python -I -X utf8 -m twine upload --non-interactive --attestations \
             --repository-url https://test.pypi.org/legacy/ \
             candidate/dist/*.whl candidate/dist/*.tar.gz candidate/dist/*.publish.attestation
 
@@ -143,8 +143,8 @@ jobs:
         run: |
           [[ -n "$ACTIONS_ID_TOKEN_REQUEST_URL" && -n "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" ]]
           unset TWINE_USERNAME TWINE_PASSWORD
-          python -I -m pypi_attestations sign dist/*.whl dist/*.tar.gz
-          python -I -m twine upload --non-interactive --attestations \
+          python -I -X utf8 -m pypi_attestations sign dist/*.whl dist/*.tar.gz
+          python -I -X utf8 -m twine upload --non-interactive --attestations \
             --repository-url https://upload.pypi.org/legacy/ \
             dist/*.whl dist/*.tar.gz dist/*.publish.attestation
 

@@ -74,7 +74,8 @@ class WindowsWorkflowTests(unittest.TestCase):
                 self.assertLess(job.index('actions/download-artifact'), job.index('pypi_attestations sign'))
                 self.assertIn('ACTIONS_ID_TOKEN_REQUEST_URL', job)
                 self.assertIn('keyring.backends.null.Keyring', job)
-                self.assertIn('twine upload --non-interactive --attestations', job)
+                self.assertIn('python -I -X utf8 -m pypi_attestations sign', job)
+                self.assertIn('python -I -X utf8 -m twine upload --non-interactive --attestations', job)
                 self.assertIn(f'--repository-url https://{host}/legacy/', job)
                 self.assertIn('*.publish.attestation', job)
 

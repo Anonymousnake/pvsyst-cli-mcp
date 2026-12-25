@@ -2,6 +2,10 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.101.1 — Windows publishing fix
+
+- Sign and upload attestations in UTF-8 on Windows so non-ASCII text in the signing metadata does not block PyPI or TestPyPI uploads.
+
 ## v0.101.0 — Windows releases and native inverter limits
 
 - Bind a documented aggregate active-power limit at inverter terminals on fixed PV-only designs and revisions. Read back both native control views and check every printed hourly `EOutInv` value independently. Keep export limits separate and withhold recommendations on any exceedance.
