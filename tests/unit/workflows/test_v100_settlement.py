@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from pvsyst_auto.project.variants import VariantStore
+from pvsyst_auto.workflows._native_revision import _members
 from pvsyst_auto.workflows._handover_scope import verify_scope
 from pvsyst_auto.workflows._owner_settlement import audit_settlement
 from pvsyst_auto.workflows._package_result import compact_execution
@@ -115,6 +116,10 @@ class SettlementTests(unittest.TestCase):
                 self.assertEqual('included', summary['owner_settlement'])
                 self.assertEqual(8760, len(handover.table(documents, OWNER)))
                 self.assertEqual(roles['owner_settlement']['schedule_sha256'], sha256(documents[OWNER]).hexdigest())
+                members = {item['relative']: item for item in _members(fixture.inventory, documents)}
+                self.assertEqual(roles['owner_settlement']['schedule_sha256'], members[OWNER]['sha256'])
+                with self.assertRaisesRegex(ValueError, 'Unexpected handover document'):
+                    _members(fixture.inventory, {**documents, 'engineering/unknown.csv': b'unrequested'})
                 self.assertNotIn('owner_grid_kwh', handover.table(documents, handover.HOURLY)[0])
                 documents[OWNER] += b'changed'
                 with self.assertRaises(ValueError):

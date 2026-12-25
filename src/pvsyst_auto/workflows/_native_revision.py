@@ -72,7 +72,7 @@ def _members(inventory, documents):
                         "transformation": "absolute_weather_NomFSource_basename" if projected else "unchanged"})
     for relative, data in documents.items():
         if relative not in ("README.md", "engineering/handover_scope.json", "engineering/monthly_ac.csv",
-                            "engineering/hourly_ac.csv", "engineering/design_basis.json"):
+                            "engineering/hourly_ac.csv", "engineering/owner_settlement.csv", "engineering/design_basis.json"):
             raise ValueError("Unexpected handover document")
         entries.append({"relative": relative, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data),
                         "original_sha256": None, "transformation": "generated"})

@@ -74,6 +74,17 @@ class DeliveryTests(unittest.TestCase):
     def build(self, dry_run=False):
         return build_delivery(self.store, result=self.result, spec={}, filename="pack.zip", dry_run=dry_run)
 
+    def test_final_simulation_hashes_supersede_setup_transactions_but_not_conflicting_run_records(self):
+        final = self.result.pop('working_files')
+        initial = {**final, 'Pack.VC0': sha256(b'earlier setup state').hexdigest()}
+        self.result['preview'] = {'simulation': {'working_files': final, 'transactions': [{'result': {'files': initial}}]}}
+        self.assertNotEqual('blocked', self.build(dry_run=True)['status'])
+        self.result['working_files'] = {'pack.vc0': initial['Pack.VC0']}
+        self.assertEqual('blocked', self.build(dry_run=True)['status'])
+        del self.result['working_files']
+        (self.ws / 'Projects' / 'Pack.VC0').write_bytes(self.files['Projects/Pack.VC0'] + b'\n')
+        self.assertEqual('blocked', self.build(dry_run=True)['status'])
+
     def test_projected_bytes_checksums_links_and_unrelated_extraction(self):
         weather = self.result["design_evidence"]["weather"]
         weather.update(met_sha256=sha256(self.files["Meteo/Pack.MET"]).hexdigest(), met_bytes=len(self.files["Meteo/Pack.MET"]))

@@ -143,14 +143,16 @@ def run_identity(result, spec):
 
 
 def _project_hashes(result, preview):
-    hashes = dict(mapping(result.get("working_files")))
-    if not hashes and result.get("grid_export_limit"):
-        hashes.update(mapping(preview.get("working_files")))
+    hashes = {}
+    for record in (result, preview):
+        for name, value in mapping(record.get("working_files")).items():
+            key = name.casefold()
+            hashes[key] = recorded_hash(hashes.get(key), digest(value))
     snapshot = mapping(get(result, "input_handoff", "input_snapshot"))
     artifacts = mapping(result.get("artifacts"))
     for field, role in (("project_sha256", "working_project"), ("variant_sha256", "native_variant")):
         if snapshot.get(field) and artifacts.get(role):
-            name = Path(artifacts[role]).name
+            name = Path(artifacts[role]).name.casefold()
             hashes[name] = recorded_hash(hashes.get(name), snapshot[field])
     if not hashes:
         for tx in preview.get("transactions", ()):
