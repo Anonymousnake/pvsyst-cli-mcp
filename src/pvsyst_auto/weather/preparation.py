@@ -408,10 +408,23 @@ MEF_TEMPLATE = """PVObject_=pvMeteoFormat
 End of PVObject pvMeteoFormat
 """
 
-def render_mef(step_minutes: int = 60) -> str:
+def render_mef(step_minutes: int = 60, *, include_wind: bool = False) -> str:
     """Render a pvMeteoFormat (.MEF) definition for hourly or sub-hourly (5/10/15/30/60 min) CSVs."""
     if type(step_minutes) is not int or step_minutes not in SUPPORTED_STEP_MINUTES:
         raise ValueError(f"step_minutes must be one of {SUPPORTED_STEP_MINUTES}")
+    if include_wind:
+        if step_minutes != 60:
+            raise ValueError("Wind import requires hourly fixed standard time")
+        wind = """    VarASCII=4
+      VarIdent=WindVel
+      VarType=WindVel
+      NoField=5
+      FieldMult=1.00000
+      UnitId=m_s
+    End of TVarASCII
+"""
+        end = "  End of List VarASCIIList"
+        return MEF_TEMPLATE.replace("list of=3 tVarASCII", "list of=4 tVarASCII").replace(end, wind + end)
     if step_minutes == 60:
         return MEF_TEMPLATE
     return (MEF_TEMPLATE.replace("Comment=Standard hourly import, fixed local standard time",
@@ -491,7 +504,7 @@ def check_generated_met(path, *, time_zone, expected_step_minutes: int = 60):
     return {"valid": not issues, "issues": issues, "unchecked_checks": unchecked,
             "step_minutes": expected_step_minutes, "header_read_stop": stop, "root": root, "site": site}
 
-def _source_weather_rows(path, report):
+def _source_weather_rows(path, report, *, include_wind=False):
     data = read_bytes(path)
     if report.get("sha256") and hashlib.sha256(data).hexdigest() != report["sha256"]:
         raise ValueError("Canonical weather source changed after inspection")
@@ -507,7 +520,13 @@ def _source_weather_rows(path, report):
         values = dict(zip(header, (cell.strip() for cell in row)))
         stamp = datetime(int(values.get("Year", report["expected_year"])), int(values["Month"]),
                          int(values["Day"]), int(values["Hour"]), int(values.get("Minute", "0")))
-        yield stamp, number(values["GHI"]), number(values["DHI"]), number(values["Tamb"])
+        weather = stamp, number(values["GHI"]), number(values["DHI"]), number(values["Tamb"])
+        if include_wind:
+            speed = number(values.get("WindVel", ""))
+            if speed < 0 or report["units"].get("WindVel") != "m/s":
+                raise ValueError("WindVel requires nonnegative m/s observations")
+            weather += (speed,)
+        yield weather
 
 
 def _irradiance_scales(report):
@@ -520,6 +539,16 @@ def normalized_rows(path, report):
     ghi_scale, dhi_scale = _irradiance_scales(report)
     for stamp, ghi, dhi, temp in _source_weather_rows(path, report):
         yield stamp, ghi * ghi_scale, dhi * dhi_scale, temp
+
+
+def _import_rows(source, report, summary, include_wind):
+    if not include_wind:
+        yield from calibrated_rows(normalized_rows(source, report), summary)
+        return
+    ghi_scale, dhi_scale = _irradiance_scales(report)
+    for stamp, ghi, dhi, temp, speed in _source_weather_rows(source, report, include_wind=True):
+        normalized = (stamp, ghi * ghi_scale, dhi * dhi_scale, temp)
+        yield (*next(calibrated_rows([normalized], summary)), speed)
 
 def check_site(path, report, country_code):
     root, = [obj for obj in objects(read_bytes(path).decode("utf-8-sig")) if not obj.path]
@@ -554,7 +583,9 @@ def _check_generated_met_for_step(met_path, met_tz, step_minutes):
 
 def prepare_weather(cli, *, csv_name="", year=None, sit_name="", met_name="", country_code="",
                     time_basis="", dry_run=True, step_minutes: int | None = None, allow_window_creation=None,
-                    source_format=None, monthly_ghi_target=None):
+                    source_format=None, monthly_ghi_target=None, wind_column=None):
+    from ._native_validation import check_wind_flags, validate_wind_column
+
     with cli._lock:
         result = {"status": "blocked", "stage": "preflight", "dry_run": dry_run, "issues": [], "warnings": [],
                   "artifacts": {}, "created_files": {}, "native_met_verified": False, "source_preserved": None,
@@ -583,7 +614,8 @@ def prepare_weather(cli, *, csv_name="", year=None, sit_name="", met_name="", co
                     raise ValueError("step_minutes is required for station CSVs")
                 supplement = (workspace_file(cli.workspace, "Meteo", source_format.feb29_csv_name, ".csv")
                               if source_format.feb29_csv_name else None)
-                canonical, quality, station = translate_source(source, supplement, source_format, year, step_minutes)
+                canonical, quality, station = translate_source(source, supplement, source_format, year, step_minutes,
+                                                              wind_column=wind_column)
                 stem = workspace_file(cli.workspace, "Meteo", met_name, ".met").stem
                 source = workspace_file(cli.workspace, "Meteo", stem + "_source.csv", ".csv")
                 station_paths = {"station_canonical": source, "station_quality": workspace_file(
@@ -605,6 +637,13 @@ def prepare_weather(cli, *, csv_name="", year=None, sit_name="", met_name="", co
             if isinstance(alt_val, bool) or not isinstance(alt_val, (int, float)) or not math.isfinite(alt_val):
                 raise ValueError("Altitude must be finite")
             extra = set(report["units"]) - DATE_COLUMNS - {"GHI", "DHI", "Tamb"}
+            include_wind = wind_column is not None
+            if include_wind:
+                column = validate_wind_column(wind_column, report["step_minutes"])
+                if (source_format is None and column != "WindVel") or report["units"].get("WindVel") != "m/s":
+                    raise ValueError("Canonical weather requires WindVel in m/s")
+                extra.discard("WindVel")
+                result["wind_column"] = dict(wind_column)
             if "DHI" not in report["units"] or extra:
                 raise ValueError("This verified import profile requires GHI, DHI, Tamb only; unmapped columns: " + ", ".join(sorted(extra)))
             for key in ("#Site", "#Country", "#Data Source"):
@@ -638,6 +677,8 @@ def prepare_weather(cli, *, csv_name="", year=None, sit_name="", met_name="", co
                           step_minutes=resolved_step, country_code=country_code, time_basis=time_basis,
                           artifacts={k: str(p) for k, p in paths.items()},
                           mapping={"GHI": "GlobHor (W/m2)", "DHI": "DiffHor (W/m2)", "Tamb": "T_Amb (degC)"})
+            if include_wind:
+                result["mapping"]["WindVel"] = "WindVel (m/s)"
             result["warnings"].extend(report["warnings"])
             if source_format is not None:
                 if any("excluded" in state or state.startswith("supplement_") for state in station["quality_counts"]):
@@ -660,10 +701,11 @@ def prepare_weather(cli, *, csv_name="", year=None, sit_name="", met_name="", co
                         stream.write(data)
             with paths["normalized_csv"].open("x", encoding="utf-8", newline="") as stream:
                 writer = csv.writer(stream, lineterminator="\n")
-                writer.writerow(["Date", "GHI", "DHI", "Tamb"])
-                writer.writerows([[s.strftime("%Y-%m-%d %H:%M"), g, d, t] for s, g, d, t in calibrated_rows(normalized_rows(source, report), summary)])
+                writer.writerow(["Date", "GHI", "DHI", "Tamb"] + (["WindVel"] if include_wind else []))
+                writer.writerows((stamp.strftime("%Y-%m-%d %H:%M"), *values)
+                                 for stamp, *values in _import_rows(source, report, summary, include_wind))
             with paths["mef"].open("xb") as stream:
-                stream.write(b"\xef\xbb\xbf" + render_mef(resolved_step).encode("ascii"))
+                stream.write(b"\xef\xbb\xbf" + render_mef(resolved_step, include_wind=include_wind).encode("ascii"))
             build_monthly_weather_csv(paths["monthly_csv"],
                                       [m["GHI"]["observed_kwh_m2"] for m in site_input["months"]],
                                       [m["Tamb"]["observed_mean_degC"] for m in site_input["months"]],
@@ -688,6 +730,9 @@ def prepare_weather(cli, *, csv_name="", year=None, sit_name="", met_name="", co
             result["warnings"].extend(result["conversion"]["warnings"])
             save()
             result["met_declarations"] = _check_generated_met_for_step(met, number(meta["#Time Zone"]), resolved_step)
+            if include_wind:
+                check_wind_flags(read_object_prefix(met)[0])
+                result["met_declarations"]["wind_speed_unit"] = "m/s"
             result["warnings"].extend(result["met_declarations"]["unchecked_checks"])
             valid_declarations = result["met_declarations"]["valid"]
             result["met_declarations_status"] = "valid" if valid_declarations else "invalid"
@@ -789,6 +834,16 @@ def load_weather_manifest(workspace, name, year, sit_name, met_name):
     if not declarations["valid"]:
         raise ValueError("Prepared MET time basis: " + "; ".join(declarations["issues"]) + "; prepare new SIT/MET files from the original CSV with LegalTime")
     report["native_import"] = assets["weather_normalized_csv"]
+    if "wind_column" in data or "WindVel" in report["units"]:
+        from ._native_validation import check_wind_flags, validate_wind_column
+
+        column = validate_wind_column(data.get("wind_column"), manifest_step)
+        if report["units"].get("WindVel") != "m/s" or ("station_source" not in data and column != "WindVel"):
+            raise ValueError("Source wind mapping differs from weather manifest")
+        check_wind_flags(read_object_prefix(Path(assets["weather_met"]["path"]))[0])
+        if Path(assets["weather_mef"]["path"]).read_text(encoding="utf-8-sig") != render_mef(include_wind=True):
+            raise ValueError("Weather import definition differs from verified WindVel mapping")
+        report["wind_column"] = data["wind_column"]
     report["met_file"] = {"sha256": assets["weather_met"]["sha256"], "declarations_valid": declarations["valid"],
                           "interval_payload_observed": False}
     warnings = [*conversion["warnings"], *declarations["unchecked_checks"]]

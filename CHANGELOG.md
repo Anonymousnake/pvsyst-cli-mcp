@@ -2,6 +2,14 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.99.0 — Equipment constraints, weather evidence and verified delivery
+
+- **Project inputs:** Trace equipment options, roof sections, spacing and connection limits to their sources. Keep unresolved alternatives separate and ask for confirmation when they change the design.
+- **Native checks:** Check inverter output against supported equipment limits, distinguish it from net grid injection, and verify the weather and thermal inputs used for the run.
+- **Handover:** Include hourly and monthly evidence when the saved output supports it. Remove nested customer identifiers, unstructured descriptions and marked source material from legacy engineering documents.
+- **PV-only costs:** Omitting battery capacity and setting it to zero now give the same cash flows. Neither incurs a battery replacement charge, even when a fixed replacement price is supplied.
+- **Release verification:** Publish the distributions tested by the exact main-branch CI run, with regression checks for source interpretation, physical constraints and engineering delivery.
+
 ## v0.98.0 — Project quantities, equipment ratings and native handover
 
 - **Design sources:** Keep individual row and equipment quantities separate from project totals. Ask for confirmed coverage or complete wiring instead of deriving capacity from a local count. Read explicitly labelled front-STC, inverter-duty and mixed equipment tables with model and cell provenance.

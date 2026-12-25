@@ -1,5 +1,22 @@
 """Country labels and load blockers observed in PVsyst native weather workflows."""
 
+import re
+
+
+def validate_wind_column(mapping, step):
+    if (step != 60 or not isinstance(mapping, dict) or set(mapping) != {"column", "unit"}
+            or not isinstance(mapping["column"], str) or not mapping["column"].strip() or mapping["unit"] != "m/s"):
+        raise ValueError("Wind requires an explicit hourly speed column and unit m/s")
+    if re.search(r"km[/_ ]?h|kph|mph|knots?|gust|direction", mapping["column"], re.I):
+        raise ValueError("Wind column label conflicts with wind speed in m/s")
+    return mapping["column"]
+
+
+def check_wind_flags(segments):
+    flags = segments.get("root", {}).get("Flags", [])
+    if len(flags) != 1 or flags[0]["value"].upper() != "$01C3":
+        raise ValueError("Generated MET lacks the verified hourly WindVel import flags")
+
 # Labels emitted by create-site. Other codes are checked against the actual SIT.
 COUNTRY_LABELS = {"AU": "Australia", "CN": "China", "US": "United States"}
 CLEARNESS_LOAD_BLOCKER = (

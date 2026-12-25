@@ -288,6 +288,29 @@ class EconomicsEngineTests(unittest.TestCase):
             self.assertEqual(summary["annual_demand_savings"], expected)
             self.assertEqual(sum(m["potential_demand_savings"] for m in summary["monthly_peaks"]), 6400.0)
 
+    def test_pv_only_replacement_cost_is_independent_of_capacity_spelling_and_peers(self):
+        financial = dict(fixed_capex=600, project_life_years=2, discount_rate_pct=0,
+                         battery_capex_per_kwh=150, battery_replacement_year=2, battery_replacement_cost=90,
+                         replacement_events=[dict(year=1, cost=12, label="Meter")])
+        tariff = dict(mode="feed_in", feed_in_tariff=.20)
+        calendar = dict(commissioning_month="2031-01", phases=[tariff], allow_annual_uniform_split=True)
+        for timing in ({"tariff": tariff}, {"calendar": calendar}):
+            with self.subTest(timing=timing):
+                def evaluate(**capacity):
+                    scenario = dict(label="PV", annual_yield_kwh=1500, **capacity)
+                    result = evaluate_economics(scenarios=[scenario], financial=financial, **timing)
+                    return result["scenarios"][0]["financials"]
+
+                baseline = evaluate(battery_kwh=0)
+                self.assertEqual(evaluate(), baseline)
+                self.assertEqual(evaluate(battery_kwh=None), baseline)
+                self.assertEqual([row["replacement_cost"] for row in baseline["cashflow_schedule"]], [12, 0])
+        mixed = evaluate_economics(scenarios=[dict(label="PV", annual_yield_kwh=1500),
+                                              dict(label="BESS", annual_yield_kwh=1500, battery_kwh=2)],
+                                   financial=financial, tariff=tariff)
+        self.assertEqual([row["financials"]["cashflow_schedule"][1]["replacement_cost"]
+                          for row in mixed["scenarios"]], [0, 90])
+
     def test_battery_replacement_and_sensitivity_tornado(self) -> None:
         base = evaluate_economics(scenarios=[{"label": "BESS", "annual_yield_kwh": 150000.0, "installed_dc_kw": 100.0, "battery_kwh": 200.0}],
             financial={"project_life_years": 20, "discount_rate_pct": 6.0, "capex_per_kw": 3500.0, "battery_capex_per_kwh": 1000.0, "opex_pct_capex": 1.0},

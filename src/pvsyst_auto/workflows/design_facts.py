@@ -20,6 +20,9 @@ from pvsyst_auto.workflows._design_facts_extract import (
 from pvsyst_auto.workflows._design_quantity_scope import (
     COVERAGE_QUESTION, QUANTITY_FIELDS, check_quantity_coverage, quantity_identifiers, separate_quantities,
 )
+from pvsyst_auto.workflows._equipment_columns import EFFICIENCY_FIELD
+from pvsyst_auto.workflows._equipment_options import associate_catalogue, equipment_options
+from pvsyst_auto.workflows._equipment_text import superseded
 
 
 _AREA_M2_VALUE = re.compile(rf"(?P<number>{_NUMBER})\s*(?P<unit>m2)", re.I | re.ASCII)
@@ -29,6 +32,8 @@ _LINK_FIELDS = {"string_connection", "feeder_summary"}
 
 def _field(record):
     label = _key(record.label)
+    if record.rating_evidence and EFFICIENCY_FIELD.fullmatch(label):
+        return label
     if label in _INHERITED_MODEL_FIELDS and record.equipment:
         label = f"{record.equipment}.{label}"
     return _LABELS.get(label, label if label in _LINK_FIELDS | {"module.file_name", "inverter.file_name"} else None)
@@ -36,7 +41,8 @@ def _field(record):
 
 def _value(field, raw):
     text = raw.strip().translate(_DASHES)
-    if field not in _FIELDS:
+    efficiency = EFFICIENCY_FIELD.fullmatch(field)
+    if field not in _FIELDS and not efficiency:
         if field in {"module.file_name", "inverter.file_name"}:
             safe_filename(text, ".PAN" if field.startswith("module.") else ".OND")
         if not text or len(text) > 160 or any(ord(char) < 32 for char in text):
@@ -56,7 +62,7 @@ def _value(field, raw):
         if field in {"weather.csv_name", "weather.sit_name", "weather.met_name"}:
             safe_filename(text, "." + field[8:11])
         return (text.upper() if field == "weather.country_code" else text), raw, "", ""
-    desc = _FIELDS[field]
+    desc = _Field("%", 0, 100, ()) if efficiency else _FIELDS[field]
     if re.search(r"[:=：]", text):
         raise ValueError(f"Repeat only {field} with a numeric value in matching parentheses; put other fields on separate lines")
     if field == "modules_per_string" and (note := _SERIES_NOTE.fullmatch(text)):
@@ -103,7 +109,7 @@ def _add_fact(report, field, value, *, status, raw=None, unit="", canonical_unit
     return fact
 
 
-def _collect(workspace, config, report):
+def _collect(workspace, config, report, *, document_blocks=None):
     entries = []
     char_count = 0
     for entry in config["sources"]:
@@ -125,6 +131,8 @@ def _collect(workspace, config, report):
                         raise ValueError("Source set exceeds the 6,000-record limit")
                     rows.append(record)
             entries.extend((source, row) for row in rows)
+            if document_blocks is not None and source.format in ('txt', 'csv', 'text'):
+                document_blocks.extend((source, block) for block in blocks)
         except FileNotFoundError:
             _issue(report, field, "Source not found. Use the exact workspace-relative path, e.g. UserData/readings.csv or Meteo/weather.csv; no folders are searched.")
         except (ValueError, OSError, csv.Error, RuntimeError) as exc:
@@ -149,6 +157,7 @@ def _selection(config, spec, report, rows):
     array_fields = _TOPOLOGY | _LINK_FIELDS | {"target_dc_kw", "dc_wire_length_m", "dc_wiring_equivalent_mohm", "losses.dc_wiring_loss_pct"}
     rows = [(source, row) for source, row in rows if (row.group is not None and _key(row.group) == group)
             or (row.group is None and not (source.entry["id"] in scoped_docs and _field(row) in array_fields))]
+    rows = list(associate_catalogue(rows))
     selection = {"group": groups.get(group)}
     for role in _EQUIPMENT:
         incoming = (spec.get(role) or {}).get("model") if isinstance(spec.get(role) or {}, dict) else None
@@ -156,6 +165,7 @@ def _selection(config, spec, report, rows):
         if chosen and incoming and not _same(chosen, incoming):
             _issue(report, f"{role}.model", "Explicit spec and source model selector disagree")
         models, pdf_models = {}, {}
+        catalogue = False
         for source, row in rows:
             field = _field(row) or ""
             if field == f"{role}.model":
@@ -169,6 +179,7 @@ def _selection(config, spec, report, rows):
                     pdf_models[_key(model)] = model, source.entry["id"], row.block.page, row.line
             else:
                 models[_key(model)] = model
+                catalogue |= "header_line" in dict(row.rating_evidence)
         exact = chosen or incoming
         if exact or not models and len(pdf_models) == 1:
             models.update({key: item[0] for key, item in pdf_models.items()})
@@ -180,7 +191,12 @@ def _selection(config, spec, report, rows):
             _issue(report, f"{role}.model", "Exact model was not found in the selected material; suffixes and grid variants are significant")
         if not exact and len(models) > 1:
             _issue(report, f"{role}.model", "Multiple exact models found; supply the model selector or a scoped equipment table")
-        selection[role] = exact or (next(iter(models.values())) if len(models) == 1 else None)
+        if not exact and catalogue and len(models) == 1:
+            _question(report, f"{role}.model", "Confirm the exact catalogue model before using its ratings.")
+        selection[role] = exact or (next(iter(models.values())) if len(models) == 1 and not catalogue else None)
+    options = equipment_options(rows, selection, _value)
+    if options:
+        report["equipment_options"] = options
     return selection, rows
 
 
@@ -188,6 +204,7 @@ def _records_to_facts(report, selection, rows):
     """Bind synthesized links to the same table row, never to a similarly numbered line in another block."""
     local_models = defaultdict(dict)
     table_scopes = {}
+    selected_catalogues = set()
     for source, row in rows:
         if row.quantity_scope:
             table_scopes[source.entry["id"], id(row.block), row.line] = row.quantity_scope
@@ -195,6 +212,8 @@ def _records_to_facts(report, selection, rows):
         if field in ("module.model", "inverter.model"):
             role = field.split(".")[0]
             local_models[(source.entry["id"], row.group, role)][_key(row.value)] = row.value
+            if "header_line" in dict(row.rating_evidence) and _same(row.value, selection.get(role)):
+                selected_catalogues.add(role)
         if row.model and row.equipment:
             local_models[(source.entry["id"], row.group, row.equipment)][_key(row.model)] = row.model
     facts = defaultdict(list)
@@ -214,12 +233,21 @@ def _records_to_facts(report, selection, rows):
                 model = row.value
             elif model is None and len(known) == 1:
                 model = next(iter(known.values()))
-            if model is None or not _same(model, selection.get(role)):
+            registry = bool(role in selected_catalogues and dict(row.rating_evidence).get("identity_register"))
+            if model is None or not registry and not _same(model, selection.get(role)):
                 if model is None:
                     _question(report, field, f"Identify the exact equipment model for {source.entry['id']}, line {row.line}.")
                 continue
         where = source.evidence(row)
         where["label"] = row.label[:160]
+        if field == f"{role}.model" and where.get("ambiguous_identity"):
+            _issue(report, field, f"{model} has ambiguous {where['ambiguous_identity']} evidence; provide one complete order code.")
+        if field == f"{role}.model" and superseded(where):
+            _issue(report, field, f"{model} has superseded evidence in {where['source_id']}; supply the current schedule.")
+        if field == f"{role}.model" and _key(where.get("status", "")) in {
+            "held", "hold", "on hold", "stock only", "withdrawn", "unavailable", "not offered",
+        }:
+            _issue(report, field, f"{model} is marked {where['status']} by {where['source_id']}, line {where['status_line']}; confirm eligibility.")
         scope = {key: val for key, val in (("equipment", role if role in _EQUIPMENT else None), ("group", row.group),
                                            ("model", model), ("feeder", row.feeder)) if val}
         source_field = field
@@ -249,11 +277,26 @@ def _records_to_facts(report, selection, rows):
             if (_same(previous["value"], value) and previous["scope"] == scope
                     and previous["source"] == {**where, "label": previous["source"]["label"]}):
                 continue
-        facts[field].append(_add_fact(report, field, value, status=status, raw=raw, unit=unit, canonical_unit=canonical, source=where, scope=scope))
+        if "header_line" in where:
+            unit = where.get("unit", unit)
+        depends = ()
+        if "basis_source" in where:
+            status = "derived"
+            depends = (facts["inverter.nominal_ac_kw"][-1]["id"],)
+        if role in _EQUIPMENT and superseded(where):
+            status = "superseded"
+        if where.get("ambiguous_identity"):
+            status = "ambiguous"
+        facts[field].append(_add_fact(report, field, value, status=status, raw=raw, unit=unit, canonical_unit=canonical,
+                                      source=where, scope=scope, depends=depends))
         if row.column and row.model and field != f"{role}.model" and role in _EQUIPMENT and not any(
             fact["source"]["source_id"] == source.entry["id"] for fact in facts[f"{role}.model"]
         ):
             facts[f"{role}.model"].append(_add_fact(report, f"{role}.model", model, status=status, raw=row.column, source=where, scope=scope))
+    for role in sorted(selected_catalogues):
+        nameplate = "module.pnom_wp" if role == "module" else "inverter.nominal_ac_kw"
+        if not facts.get(nameplate):
+            _question(report, nameplate, f"Supply the exact-model nameplate rating and unit for {selection[role]}.")
     return facts
 
 
@@ -277,7 +320,7 @@ def _resolve_facts(report, facts, config):
             _issue(report, 'design_sources', 'Conflicting inverter rating selectors')
     for field, choice in choices.items():
         if field in _LINK_FIELDS or not any(f['source']['source_id'] == choice and f['source']['kind'] != 'assumption'
-                and f['status'] not in {'invalid','unknown'} for f in facts.get(field, ())):
+                and f['status'] not in {'invalid', 'unknown', 'ambiguous', 'superseded'} for f in facts.get(field, ())):
             if field == "module_count" and not facts.get(field) and any(
                 fact["field"] == field and fact["source"]["source_id"] == choice and quantity_identifiers(fact)
                 for fact in report["facts"]
@@ -289,10 +332,13 @@ def _resolve_facts(report, facts, config):
         if not candidates or field in _LINK_FIELDS or any(fact["status"] == "invalid" for fact in candidates):
             continue
         candidates = [fact for fact in candidates if fact["status"] != "unknown"]
-        if not candidates:
+        live = [fact for fact in candidates if fact["status"] not in {"superseded", "ambiguous"}]
+        if not live:
+            if candidates and any(not _same(candidates[0]["value"], fact["value"]) for fact in candidates):
+                _conflict(report, field, candidates, "Conflicting inactive or ambiguous evidence cannot establish this rating.")
             continue
-        preferred = [f for f in candidates if f['source']['source_id'] == choices.get(field) and f['source']['kind'] != 'assumption']
-        first = (preferred or candidates)[0]
+        preferred = [f for f in live if f['source']['source_id'] == choices.get(field) and f['source']['kind'] != 'assumption']
+        first = (preferred or live)[0]
         mixed_grid_basis = False
         if field == "grid_export_limit_kw":
             explicit = [fact for fact in candidates if _key(fact["source"]["label"]) in _INJECTION_LIMITS]
@@ -470,6 +516,12 @@ def _physical_checks(report, values):
     for left, right, relation in (
         ("module.voc_v", "module.vmp_v", "gt"), ("module.isc_a", "module.imp_a", "ge"),
         ("inverter.max_ac_kw", "inverter.nominal_ac_kw", "ge"),
+        ("inverter.max_apparent_kva", "inverter.nominal_ac_kw", "ge"),
+        ("inverter.max_apparent_kva", "inverter.max_ac_kw", "ge"),
+        ("inverter.max_dc_voltage_v", "inverter.start_voltage_v", "ge"),
+        ("inverter.full_power_max_v", "inverter.full_power_min_v", "gt"),
+        ("inverter.port_max_short_circuit_current_a", "inverter.port_max_operating_current_a", "ge"),
+        ("inverter.unit_max_short_circuit_current_a", "inverter.unit_max_operating_current_a", "ge"),
         ("inverter.mppt_max_v", "inverter.mppt_min_v", "gt"), ("inverter.max_dc_voltage_v", "inverter.mppt_max_v", "ge"),
         ("inverter.mppt_max_short_circuit_current_a", "inverter.mppt_max_operating_current_a", "ge"),
     ):

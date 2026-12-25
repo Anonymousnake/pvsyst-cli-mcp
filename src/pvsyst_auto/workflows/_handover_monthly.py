@@ -3,20 +3,20 @@ from __future__ import annotations
 
 import csv
 from datetime import datetime, timedelta
-from decimal import Decimal
+from decimal import Context, Decimal, localcontext
 import hashlib
 from itertools import chain
 import math
 import re
 
-from pvsyst_auto.native.csv_reader import _iter_result_cells_stream, _result_timestamp, _rows_from_cells
+from pvsyst_auto.native.csv_reader import _iter_result_cells_stream, _result_timestamp
 from pvsyst_auto.results import SUPPORTED_ANNUAL_STEPS, energy_unit_scale, interval_energy_factor
 
 from ._handover_files import AssetChanged, digest
+from ._handover_hourly import AC_CHANNELS, HourlyAC
 from ._handover_inputs import _check_csv, get, mapping, recorded_hash
 
 
-_CHANNELS = ("EOutInv", "E_Grid")
 _PRECISION = Decimal("0.000001")
 
 
@@ -25,7 +25,10 @@ class _Unavailable(ValueError):
 
 
 def _year(identity, result, spec, metrics):
-    requested = [value for value in (identity.get("year"), result.get("year"), spec.get("year"),
+    identity_year = identity.get("year")
+    if identity.get("kind") == "engineering_revision" and identity_year == result.get("simulated_year") == 1990:
+        identity_year = None
+    requested = [value for value in (identity_year, result.get("year"), spec.get("year"),
                                     metrics.get("requested_year")) if value is not None]
     simulated = [value for value in (result.get("simulated_year"), metrics.get("year")) if value is not None]
     if (not (requested or simulated) or any(type(value) is not int or not 1 <= value < 9999 for value in requested + simulated)
@@ -55,6 +58,10 @@ def _binding(inventory, identity, result, context):
     relative = entry.get("relative")
     if not isinstance(relative, str) or not re.fullmatch(r"Results/[^/\\]+\.csv", relative, re.I):
         raise _Unavailable("Bind the result to one archived native CSV member.")
+    for target in (get(result, "artifacts", "csv"), get(result, "artifacts", "simulate", "csv"),
+                   get(result, "input_assets", "csv", "name")):
+        if target is not None and inventory.workspace.bind("Results", target, ".csv").casefold() != relative.casefold():
+            raise _Unavailable("Reconcile the recorded CSV filename with the target result member.")
     snap, archived = inventory.snapshots.get(relative.casefold(), (None, False))
     sha = recorded_hash(digest(entry.get("sha256")), get(result, "metrics", "sha256"), get(result, "result_files", "csv"),
                         get(result, "output_guards", "csv"), get(result, "input_assets", "csv", "sha256"))
@@ -82,12 +89,12 @@ def _header(lines, year):
     for line in lines:
         if re.match(r"^\s*date[;,]", line, re.I):
             units_line = next(lines, "")
-            reader = csv.reader((line, units_line), delimiter=line.lstrip()[4])
+            reader = csv.reader((line, units_line), delimiter=line.lstrip()[4], strict=True)
             names, units = ([cell.strip() for cell in row] for row in reader)
-            if len({name.casefold() for name in names}) != len(names) or len(names) != len(units) or units[0]:
+            if not all(names) or len({name.casefold() for name in names}) != len(names) or len(names) != len(units) or units[0]:
                 raise _Unavailable("Provide unique native columns and a complete, aligned units row.")
             by_name = dict(zip(names[1:], units[1:]))
-            for channel in _CHANNELS:
+            for channel in AC_CHANNELS:
                 if channel not in by_name:
                     raise _Unavailable(f"Request {channel} in the native output definition and rerun the full year.")
                 if not energy_unit_scale(by_name[channel])[0]:
@@ -105,7 +112,7 @@ def _header(lines, year):
                       or _result_timestamp(fields[3][3:] + " 00:00") != datetime(year, 12, 31)):
             raise _Unavailable("Reconcile the CSV simulation dates with the bound calendar year.")
         minutes = re.fullmatch(r"(\d+)\s*min(?:ute)?s?\.?\s+values", fields[1])
-        if minutes and int(minutes[1]) not in SUPPORTED_ANNUAL_STEPS:
+        if (not minutes and fields[1] != "hourly values") or (minutes and int(minutes[1]) not in SUPPORTED_ANNUAL_STEPS):
             raise _Unavailable("Use a supported native annual interval in minutes.")
         declared = 60 if dated and fields[1] == "hourly values" else 0
         if minutes:
@@ -113,20 +120,27 @@ def _header(lines, year):
     raise _Unavailable("Export native date, EOutInv and E_Grid headers with units.")
 
 
-def _aggregate(lines, year, metrics):
+def _aggregate(lines, year, metrics, result):
     units, declared, source = _header(lines, year)
-    rows = _rows_from_cells(_iter_result_cells_stream(source, strict=True), strict=True)
+    recorded = result.get("numeric_columns")
+    if recorded is not None:
+        expected = len(units) if type(recorded) is int else list(units)
+        if recorded != expected:
+            raise _Unavailable("Reconcile the recorded native columns with the target result header.")
+    for receipt in (result, metrics):
+        if ((receipt.get("exported_columns") is not None and receipt["exported_columns"] != list(units)[:128])
+                or receipt.get("exported_column_count", len(units)) != len(units)):
+            raise _Unavailable("Reconcile the recorded export column order with the target result header.")
+    rows = _iter_result_cells_stream(source, strict=True)
+    hourly = HourlyAC(units)
     first = datetime(year, 1, 1)
     end = datetime(year + 1, 1, 1)
     expected = first
     step = None
     loss_total = 0.0
-    samples = {name: [[] for month in range(12)] for name in _CHANNELS}
-    for count, (headers, row) in enumerate(rows, 1):
-        stamp = row[0]
-        if count == 1:
-            indices = {name: headers.index(name) for name in _CHANNELS}
-            loss_index = headers.index("EACOhmL") if "EACOhmL" in headers else None
+    loss_index = list(units).index("EACOhmL") if "EACOhmL" in units else None
+    other_indices = [index for index, name in enumerate(units) if name not in (*AC_CHANNELS, "TArray", "EACOhmL")]
+    for count, (_, stamp, cells) in enumerate(rows, 1):
         if count == 2:
             step = (stamp - first).total_seconds() / 60
             if step not in SUPPORTED_ANNUAL_STEPS or (declared and declared != step):
@@ -135,13 +149,12 @@ def _aggregate(lines, year, metrics):
             expected = first + interval
         if stamp != expected or stamp >= end:
             raise _Unavailable("Export the bound year from Jan 1 midnight without gaps, duplicates or extra rows.")
-        for name in _CHANNELS:
-            value = row[indices[name]]
-            if not math.isfinite(value):
-                raise _Unavailable(f"Provide finite {name} values at every interval, including overnight.")
-            samples[name][stamp.month - 1].append(value)
+        for index in other_indices:
+            if cells[index].strip():
+                float(cells[index])
+        hourly.add(stamp, cells)
         if loss_index is not None:
-            loss_total += row[loss_index]
+            loss_total += float(cells[loss_index].strip() or "nan")
         if step is not None:
             expected += interval
     if step is None or expected != end:
@@ -149,16 +162,14 @@ def _aggregate(lines, year, metrics):
     for key, value in (("rows", count), ("step_minutes", step), ("first", str(first)), ("last", str(end - interval))):
         if key in metrics and metrics[key] != value:
             raise _Unavailable("Reconcile the CSV clock and row count with the recorded annual summary.")
-    if metrics.get("complete_year", True) is not True:
+    if metrics.get("complete_year", True) is not True or result.get("hourly_rows", count) != count:
         raise _Unavailable("Verify complete annual coverage in the recorded run.")
-    totals = {}
     channels = {}
-    for name, months in samples.items():
-        factor = interval_energy_factor(units[name], step)
-        totals[name] = [Decimal(str(math.fsum(values) * factor)).quantize(_PRECISION) for values in months]
+    for name in AC_CHANNELS:
         channels[name] = {"unit": units[name], "integration": "power_times_step_hours" if energy_unit_scale(units[name])[1]
                           else "interval_energy_once"}
-    inverter, grid = (totals[name] for name in _CHANNELS)
+    hourly_data, hourly_details, totals = hourly.render(int(step), channels)
+    inverter, grid = ([amount.quantize(_PRECISION) for amount in totals[name]] for name in AC_CHANNELS)
     for key, annual in (("grid_energy_kwh", sum(grid)), ("inverter_energy_kwh", sum(inverter)),
                         ("inverter_minus_grid_kwh", sum(inverter) - sum(grid))):
         if key in metrics and (type(metrics[key]) not in (int, float)
@@ -170,17 +181,18 @@ def _aggregate(lines, year, metrics):
     output.append(f"annual,{sum(inverter):f},{sum(grid):f},{sum(inverter) - sum(grid):f}")
     details = {"year": year, "rows": count, "step_minutes": int(step), "channels": channels, "unit": "kWh",
                "time_basis": "Native interval starts, Jan 1 00:00 to next Jan 1 exclusive; no time-zone shift.",
-               "balance": "EOutInv minus signed E_Grid (including night imports); not a measure of cable loss.",
+               "balance": "EOutInv is inverter generation; E_Grid is signed grid injection (negative for imports). "
+                          "Their difference is not a measure of cable loss.",
                "precision": "Annual totals sum the monthly boundaries rounded to six decimals in kWh."}
     loss_factor = interval_energy_factor(units.get("EACOhmL", ""), step)
     recorded_loss = metrics.get("ac_cable_loss_kwh")
     if (loss_factor and type(recorded_loss) in (int, float) and math.isfinite(loss_total)
             and math.isclose(loss_total * loss_factor, recorded_loss, rel_tol=1e-10, abs_tol=1e-6)):
         details["verified_loss_channel"] = "EACOhmL"
-    return ("\n".join(output) + "\n").encode("ascii"), details
+    return ("\n".join(output) + "\n").encode("ascii"), details, hourly_data, hourly_details
 
 
-def monthly_ac(inventory, identity, result, spec, context):
+def ac_schedules(inventory, identity, result, spec, context):
     """Hash the stream actually parsed, in addition to checking its confined snapshot."""
     try:
         snap, expected = _binding(inventory, identity, result, context)
@@ -195,19 +207,30 @@ def monthly_ac(inventory, identity, result, spec, context):
         def lines(stream):
             for index, raw in enumerate(stream):
                 checksum.update(raw)
-                yield raw.decode("utf-8" if index else "utf-8-sig", errors="replace")
+                try:
+                    yield raw.decode("utf-8" if index else "utf-8-sig")
+                except UnicodeDecodeError:
+                    yield raw.decode("cp1252", errors="replace")
 
         try:
-            with inventory.workspace.read(snap.relative) as stream:
-                data, details = _aggregate(lines(stream), year, metrics)
+            with inventory.workspace.read(snap.relative) as stream, localcontext(Context(prec=40)):
+                data, details, hourly, hourly_details = _aggregate(lines(stream), year, metrics, result)
             if checksum.hexdigest() != snap.sha256:
-                raise AssetChanged("Target CSV changed during monthly aggregation")
+                raise AssetChanged("Target CSV changed during AC aggregation")
         finally:
             inventory.workspace.scan(snap.relative, expected=snap)
-        return data, {**details, "source_csv": snap.relative, "source_sha256": snap.sha256}
+        source = {"source_csv": snap.relative, "source_sha256": snap.sha256}
+        shared = {key: details[key] for key in ("year", "unit", "time_basis", "balance")}
+        return (data, {**details, **source}), (hourly, {**hourly_details, **shared, **source})
     except AssetChanged:
         raise
     except _Unavailable as exc:
-        return None, {"reason": str(exc)}
+        reason = str(exc)
     except (ValueError, TypeError, ArithmeticError, csv.Error):
-        return None, {"reason": "Check the run binding, native CSV context, timestamps, units and numeric cells."}
+        reason = "Check the run binding, native CSV context, timestamps, units and numeric cells."
+    return (None, {"reason": reason}), (None, {"reason": reason})
+
+
+def monthly_ac(inventory, identity, result, spec, context):
+    """Preserve the monthly-only entry point for callers outside the package builder."""
+    return ac_schedules(inventory, identity, result, spec, context)[0]

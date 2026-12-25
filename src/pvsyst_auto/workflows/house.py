@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 
 from pvsyst_auto.native.cli import VAR_GROUPS, build_sfi, iter_result_csv, result_units
+from pvsyst_auto.workflows._physical_checks import observe_design, preflight_physical
 from pvsyst_auto.engineering.diagnostics import compact_diagnostics_summary, diagnose_simulation_csv
 from pvsyst_auto.engineering.comparison import ROOF_DECLARATIONS, roof_declarations, roof_handoff_matches
 from pvsyst_auto.results import annual_summary, fingerprint, verify_native_csv_context, verify_pdf_header
@@ -259,6 +260,8 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 )
             explicit_string_layout = isinstance(request, dict) and request.get("string_layout") is not None
             request = _normalize_house_request(request)
+            if not preflight_physical(request, result, house=True):
+                return response(result)
             if request.get("purpose", "new_design") not in ("new_design", "as_built"):
                 raise ValueError("House purpose must be new_design or as_built")
             if "coordinate_frame" in request or "geometry_audit" in request:
@@ -587,7 +590,7 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                 variables = (list(VAR_GROUPS["shading"]) if plan["shading_mode"] == "module_layout"
                              else list(VAR_GROUPS["all_common"]) + ["viGlobShd"])
                 variables = effect_variables(variables, {**request, "shading_mode":plan["shading_mode"]})
-                build_sfi(paths["sfi"], variables, "House native hourly results")
+                build_sfi(paths["sfi"], [*variables, "viEOutInv", "viTArray"], "House native hourly results")
                 stage("prepared", ("sfi",))
             if record["phase"] == "prepared":
                 if record.get("native_import", {}).get("file"):
@@ -684,6 +687,7 @@ def run_house_task(store, components, cli, *, request, dry_run=True, confirm=Fal
                         if warning not in record["warnings"]:
                             record["warnings"].append(warning)
                 record["artifacts"].update(csv=str(csv_path))
+                observe_design(request, record, store, record, house=True)
                 if require_pdf:
                     record["artifacts"]["pdf"] = str(pdf_path)
                 if record.get("operation") == "engineering_house":

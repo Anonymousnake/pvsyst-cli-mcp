@@ -237,7 +237,7 @@ def _summarize_deferred_def(
     obj_type: str | list[str] = ["object", "null"] if nullable else "object"
     if "properties" in defn and isinstance(defn["properties"], dict):
         keys = list(defn["properties"].keys())
-        shown = ", ".join(keys[:6]) + (f", +{len(keys) - 6}" if len(keys) > 6 else "")
+        shown = ", ".join(keys[:4]) + (f", +{len(keys) - 4}" if len(keys) > 4 else "")
         prefix = (_trim_desc(field_desc, 75).rstrip(".") + ". ") if field_desc else ""
         stub = {
             "type": obj_type,

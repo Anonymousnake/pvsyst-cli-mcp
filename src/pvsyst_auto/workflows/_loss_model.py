@@ -7,6 +7,7 @@ import math
 from pvsyst_auto.engineering.electrical_bom import _rho_at_temp
 from pvsyst_auto.energy.dc import iam_model_state, replace_iam_model
 from pvsyst_auto.pvobject import objects
+from pvsyst_auto.workflows._wind_native import thermal_pair
 
 
 # Constant heat transfer coefficient with zero wind term, PVsyst thermal model guidance.
@@ -74,12 +75,25 @@ def resolve_losses(spec, config):
     if spec.get('zones') or spec.get('scope')=='stand_alone' or spec.get('variant_policy')=='independent':
         raise ValueError('Resolve one grid project at a time for a loss model')
     evidence = {'basis':config['reference'],'parameters':{},'assumptions':[], 'missing_evidence':[]}
+    direct = spec.get('losses') or {}
+    has_wind = 'wind_factor' in config or 'wind_factor' in direct
+    if has_wind:
+        if 'wind_factor' in direct:
+            thermal_pair(direct.get('UFactor'), direct['wind_factor'])
+        if 'wind_factor' in config:
+            thermal_pair(config.get('u_factor'), config['wind_factor'])
+        if 'wind_factor' in direct and 'wind_factor' in config and direct['wind_factor'] != config['wind_factor']:
+            raise ValueError('Conflicting explicit loss for wind_factor')
     if config.get('mounting') and 'u_factor' not in config and 'UFactor' in (spec.get('losses') or {}):
         config = {**config,'u_factor':spec['losses']['UFactor']}
     if config.get('mounting') and 'u_factor' not in config:
         config = {**config, 'estimated_u_factor':_MOUNT[config['mounting']]}
         evidence['assumptions'].append('Constant U with no wind term, selected from mounting and ventilation. Site fit unverified')
     losses = spec.setdefault('losses',{})
+    if has_wind:
+        losses['wind_factor'] = config.get('wind_factor', direct.get('wind_factor'))
+        evidence['parameters']['wind_factor'] = {'value': losses['wind_factor'], 'basis': 'declared',
+                                                'unit': 'W/m2K per m/s', 'native_field': 'UVFactor'}
     for key,field in _FIELDS.items():
         value = config.get(key,config.get('estimated_u_factor') if key=='u_factor' else None)
         if value is None:
@@ -88,7 +102,7 @@ def resolve_losses(spec, config):
             continue
         if field in losses and losses[field] != value:
             raise ValueError(f'Conflicting explicit loss for {field}')
-        digits = 1 if key in ('u_factor','soiling_pct') else 2
+        digits = 3 if key == 'u_factor' and has_wind else 1 if key in ('u_factor','soiling_pct') else 2
         if any(round(v,digits)!=v for v in (value if isinstance(value,list) else [value])):
             raise ValueError(f'{field} supports {digits} decimal places')
         losses[field] = value

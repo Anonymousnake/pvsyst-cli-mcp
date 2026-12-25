@@ -34,7 +34,7 @@ ALLOWED_SUBARRAY = {
     "ModuleQualityLoss": (-5, 20), "PNomAC_InMPPT": (0, math.inf),
 }
 ALLOWED_ORIENTATION = {"FieldTilt": (0, 90), "FieldAzim": (-180, 180)}
-ALLOWED_MAIN_ARRAY = {"UFactor": (15, 100), "UVFactor": (-math.inf, math.inf)}
+ALLOWED_MAIN_ARRAY = {"UFactor": (15, 100), "UVFactor": (-math.inf, math.inf), "wind_factor": (0, 50)}
 
 _EXCLUSIVE_CONTROLS = (
     ("system_unavailability_updates", "System-unavailability removal", "system_unavailability", "requires"),
@@ -543,13 +543,22 @@ def update_parameters(store, project: str, variant: str, expected_sha256: str | 
             name_change = {"before": FIELD.fullmatch(lines[index].rstrip("\r\n"))[2], "after": variant_name}
             lines[index] = replace_value(lines[index], variant_name)
         parameter_baseline = "".join(lines) if name_change else text
+        paired = main_array_updates is not None and "wind_factor" in main_array_updates
+        if paired and set(main_array_updates) != {"UFactor", "wind_factor"}:
+            raise ValueError("wind_factor requires exactly one paired UFactor")
         uv_changed, core_extras = _apply_core_edits(
             store, lines, arrays, system, subarray_id=subarray_id, orientation_id=orientation_id,
             subarray_updates=subarray_updates, orientation_updates=orientation_updates,
-            main_array_updates=main_array_updates, power_sharing_enabled=power_sharing_enabled,
+            main_array_updates=None if paired else main_array_updates, power_sharing_enabled=power_sharing_enabled,
             independent_mppt_enabled=independent_mppt_enabled,
         )
         generator = replace_generator(lines, arrays, system, generator_updates, store.components) if generator_updates is not None else None
+        if paired:
+            from pvsyst_auto.workflows._wind_native import write_native_thermal
+
+            candidate_text = write_native_thermal("".join(lines), u_factor=main_array_updates["UFactor"],
+                                                  wind_factor=main_array_updates["wind_factor"])
+            lines = candidate_text.splitlines(keepends=True)
         active = [(p, lbl, rkey) for p, lbl, rkey, _ in _EXCLUSIVE_CONTROLS if control_params.get(p) is not None]
         active.sort(key=lambda item: 0 if _is_removal_control(item[0], control_params[item[0]]) else 1)
         control_extras = {}

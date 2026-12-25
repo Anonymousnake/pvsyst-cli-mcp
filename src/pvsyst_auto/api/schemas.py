@@ -5,6 +5,7 @@ from typing import Annotated, Any, Literal
 from pydantic import Field, StrictBool, StrictFloat, StrictInt, StrictStr, model_validator
 
 from pvsyst_auto.api.schemas_facts import DesignSources
+from pvsyst_auto.api.schemas_limits import InverterLimit, RoofSection
 from pvsyst_auto.contracts.weather import MonthlyGhiTarget, WeatherSourceFormat
 from pvsyst_auto.api.schemas_devices import DeviceCheck
 from pvsyst_auto.api.schemas_iteration import IterationRequest
@@ -130,6 +131,7 @@ class WiringResistance(_StrictModel):
 
 class DesignLossRequest(LossRequest):
     """Design-only loss overrides extending LossRequest with native soiling, unavailability, and STC DC wiring loss."""
+    wind_factor: Annotated[StrictNum, Field(ge=0, le=50)] | None = None
     soiling: StrictNum | list[StrictNum] | None = None
     unavailability: dict[StrictStr, Any] | None = None
     dc_wiring_loss_pct: StrictNum | None = None
@@ -189,6 +191,7 @@ class WeatherRequest(_StrictModel):
     fetch_horizon: StrictBool = False
     monthly_ghi_target: MonthlyGhiTarget | None = None
     source_format: WeatherSourceFormat | None = None
+    wind_column: dict[StrictStr, StrictStr] | None = None
 
     @model_validator(mode="after")
     def _validate_station(self):
@@ -540,6 +543,8 @@ class SingleDesignRequest(_StrictModel):
     input_provenance: DesignInputProvenance | None = None
     wiring: WiringConstraints | None = None
     design_sources: DesignSources | None = None
+    inverter_limit: InverterLimit | None = None
+    roof_section: RoofSection | None = None
     network: ProjectNetwork | None = None
     device_check: DeviceCheck | None = None
     iteration: IterationRequest | None = None

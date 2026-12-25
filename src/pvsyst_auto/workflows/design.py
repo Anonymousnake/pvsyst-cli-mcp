@@ -13,6 +13,7 @@ from pvsyst_auto.engineering.sizing import NUMBERS as CAPACITY_NUMBERS, REQUEST_
 from pvsyst_auto.project.paths import project_name, variant_id
 from pvsyst_auto.project._workspace_layout import inspect_layout, provision_services
 from ._design_grid_limit import FIELD, resolve_limit
+from ._physical_checks import observe_design, preflight_physical
 from pvsyst_auto.workflows._design_evidence import RECONSTRUCTION_WARNING, design_evidence, validate_input_provenance
 from pvsyst_auto.workflows._simulation_weather import check_existing_weather
 from pvsyst_auto.workflows._fixed_design import disclose_design_losses
@@ -30,9 +31,7 @@ from pvsyst_auto.weather.shared import monthly_target_kwargs
 from pvsyst_auto.project.standalone import STANDALONE_SCOPE, run_standalone_design
 from pvsyst_auto.contracts.outcomes import DesignFlowResult
 from pvsyst_auto.workflows.design_helpers import (
-    LAYOUT_COMPOSPV_FOLDERS,
-    LAYOUT_ROOT_FOLDERS,
-    SUBARRAY_ENV_KEYS,
+    LAYOUT_COMPOSPV_FOLDERS, LAYOUT_ROOT_FOLDERS, SUBARRAY_ENV_KEYS,
     compact_design_response,
     compact_discovery as _compact_discovery,
     init_layout as _init_layout,
@@ -46,7 +45,7 @@ SIMULATION_OPTIONS = ("input-sfi-file", "start-date", "end-date", "time-step")
 SITE_OPTIONS = ("site-name", "altitude", "timezone", "country-code")
 DIGEST_HEX = re.compile(r"[0-9a-fA-F]{64}")
 SPEC_KEYS = frozenset(("loss_model", "fixed_planes", "purpose", "monthly_albedo", "scope", "sizing_mode", "auto_sizing", "new_project", "year", "target_dc_kw", "tilt", "azimuth",
-    "input_provenance", "module", "inverter", "template_project", "variant", "capacity", "electrical_design", "losses",
+    "input_provenance", "module", "inverter", "template_project", "variant", "capacity", "electrical_design", "losses", "inverter_limit", "roof_section",
     "weather", "report_pages", "report_language", "ground_layout", "bifacial", "transformers", "standalone",
     "p50_p90", "horizon", "subarrays", "shade_aware_mppt", "shade_mppt_groups", "expected_design_digest", "edit", "variant_policy", "zones"))
 SIZING_MODES = ("strict", "auto_from_components")
@@ -381,6 +380,8 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
     except ValueError as exc:
         _issue(result, FIELD, exc)
         return _stop(result, "design_sources")
+    if not preflight_physical(spec, result):
+        return result
     if isinstance(spec, dict) and spec.get("edit") is not None and spec.get("scope", SCOPE) not in UTILITY_SCOPES:
         _issue(result, "edit", "edit is supported only on ground_sheds, ground_tracker, and ground_dome scopes")
         return result
@@ -876,6 +877,7 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
     result["status"] = "needs_review" if inherited_review or simulation["status"] == "needs_review" else ("prepared" if prepare_only else "completed")
     result["stage"] = simulation.get("stage") or ("prepared" if prepare_only else "completed")
     if not prepare_only:
+        observe_design(spec, result, store, simulation)
         disclose_design_losses(spec, result, input_report, completed=True)
     return result
 def simulate_design(cli, store, *, spec: dict, dry_run=True, allow_window_creation=None, verbose=False, preview_scene_out=None, input_report=None) -> DesignFlowResult:

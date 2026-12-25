@@ -17,6 +17,32 @@ def repeated_assignment(value: str):
     return _ASSIGNMENT.fullmatch(value)
 
 
+def pipe_letterhead(lines, known_labels):
+    """Only skip a leading run of unframed, prose-like, ragged document metadata."""
+    widths = set()
+    metadata = False
+    end = 0
+    for number, raw in enumerate(lines, 1):
+        line = raw.strip()
+        if not line and not end:
+            continue
+        if line.count("|") < (1 if end else 2) or line.startswith("|") or line.endswith("|"):
+            break
+        cells = [part.strip().casefold() for part in line.split("|")]
+        if any(not part or re.fullmatch(r":?-{2,}:?", part) or part in known_labels for part in cells):
+            return 0
+        if set(cells) & {"model", "parameter", "field", "型号", "参数", "item", "equipment", "group", "condition",
+                         "section", "string", "inverter", "mppt", "manufacturer", "value", "unit", "type", "grade"}:
+            return 0
+        if not any(re.search(r"[a-z]\w*\s+[a-z0-9]", part) for part in cells):
+            return 0
+        metadata |= bool(re.search(r"\b(?:project controls|issue|revision|release \d+|latitude|longitude|estimate|elevation|"
+                                   r"\d{1,2} [a-z]{3,9} \d{4})\b", line, re.I))
+        widths.add(len(cells))
+        end = number
+    return end if metadata and len(widths) > 1 else 0
+
+
 def check_pdf_matrix(header, rows):
     models = header[1:]
     if any(_CONDITION.search(model) or not any(char.isalnum() for char in model)

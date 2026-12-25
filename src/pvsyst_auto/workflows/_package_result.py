@@ -59,7 +59,8 @@ def finish_delivery(store,result,spec,filename,*,dry_run,verbose):
 def compact_execution(result):
     keep = ('evidence_status','simulation_status','status','stage','phase','dry_run','issues','warnings','metrics','native_consumption_verified',
             'design_digest','artifacts','working_project','working_variant','variant','loss_provenance','exported_columns',
-            'exported_column_count','recovery','design_summary','iteration','delivery')
+            'exported_column_count','recovery','design_summary','iteration','delivery', 'inverter_output_check',
+            'roof_section_check','wind_thermal_check','recommendation_withheld','quotation_withheld','construction_withheld')
     out = {k:v for k,v in result.items() if k in keep}
     if any(key in result for key in ('scene_summary', 'capacity_summary', 'auto_layout_summary',
                                      'scene_preflight', 'wiring_summary', 'plan')):

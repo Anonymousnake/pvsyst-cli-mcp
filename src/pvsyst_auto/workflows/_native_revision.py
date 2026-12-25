@@ -15,6 +15,8 @@ from pvsyst_auto.project.variants import VariantStore
 from ._handover_documents import encode
 from ._handover_files import Workspace, delivery_filename, signature
 from ._handover_inputs import Inventory, mapping
+from ._handover_constraints import compact_decision
+from ._handover_scope import verify_scope
 from ._native_revision_inputs import bind_outputs, read_run, verify_run
 from .engineering_delivery import _write_archive
 
@@ -49,11 +51,12 @@ def _documents(inventory, identity, result, context):
     documents = {"README.md": instructions.encode("utf-8")}
     inventory.document("instructions", "README.md")
     summary = _add_scope(inventory, identity, result, mapping(result.get("parameters")), context, documents)
-    if (summary["document"] != "engineering/handover_scope.json" or summary["document"] not in documents
-            or summary["owner_acceptance"] != "not_assessed" or inventory.missing_required()
-            or summary["monthly_ac"] not in ("included", "missing")
-            or (summary["monthly_ac"] == "included") != ("engineering/monthly_ac.csv" in documents)):
-        raise ValueError("Missing handover scope")
+    verify_scope(inventory, summary, documents)
+    if inventory.missing_required():
+        raise ValueError("Incomplete handover inventory")
+    if summary.get("recommendation_withheld"):
+        documents["README.md"] += (b"\nPhysical review required. Recommendation, quotation and construction are withheld. "
+                                   b"Sensitivity-only results are not for construction. See engineering/handover_scope.json.\n")
     return documents, summary
 
 
@@ -68,7 +71,8 @@ def _members(inventory, documents):
                         "original_sha256": snap.sha256, "original_bytes": snap.size,
                         "transformation": "absolute_weather_NomFSource_basename" if projected else "unchanged"})
     for relative, data in documents.items():
-        if relative not in ("README.md", "engineering/handover_scope.json", "engineering/monthly_ac.csv"):
+        if relative not in ("README.md", "engineering/handover_scope.json", "engineering/monthly_ac.csv",
+                            "engineering/hourly_ac.csv", "engineering/design_basis.json"):
             raise ValueError("Unexpected handover document")
         entries.append({"relative": relative, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data),
                         "original_sha256": None, "transformation": "generated"})
@@ -176,6 +180,7 @@ def export_native_revision(store, *, manifest_name, output_name, dry_run, load_r
                 **FLAGS, **identity, "source_manifest": manifest_name, "cli_version": result["cli_version"],
                 "requested_year": result["year"], "run_status": result["status"],
                 "review_required": "needs_review" in (result["status"], result["input_handoff"]["status"]),
+                **compact_decision(scope),
                 "native_consumption_verified": True, "package_complete": True, "missing_required": [],
                 "native_csv_context": context, "handover_scope": scope, "coverage": inventory.coverage,
                 "files": _members(inventory, documents), "checksum_file": "SHA256SUMS",

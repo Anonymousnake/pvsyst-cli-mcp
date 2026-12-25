@@ -16,11 +16,12 @@ from pvsyst_auto.energy.unavailability import (
 )
 from pvsyst_auto.pvobject import objects, replace_value
 from pvsyst_auto.validation import is_finite_number as _is_number
+from pvsyst_auto.workflows._wind_native import read_native_thermal, thermal_pair, write_native_thermal
 from pvsyst_auto.workflows._dc_wiring import (
     apply_dc_wiring_resistance, normalize_dc_wiring,
 )
 
-CORE_LOSS_KEYS = frozenset(("LIDLoss", "PMismMPP", "ModuleQualityLoss", "UFactor", "ageing"))
+CORE_LOSS_KEYS = frozenset(("LIDLoss", "PMismMPP", "ModuleQualityLoss", "UFactor", "wind_factor", "ageing"))
 EXTENDED_LOSS_KEYS = frozenset(("soiling", "unavailability", "dc_wiring_loss_pct", "dc_wiring"))
 DESIGN_LOSS_KEYS = CORE_LOSS_KEYS | EXTENDED_LOSS_KEYS
 
@@ -46,6 +47,7 @@ def normalize_design_losses(losses: Any, *, allow_extended: bool = True) -> tupl
     parsed: dict[str, Any] = {
         "subarray_updates": {},
         "main_array_updates": {},
+        "wind_factor": None,
         "ageing": None,
         "soiling": None,
         "unavailability": None,
@@ -68,7 +70,13 @@ def normalize_design_losses(losses: Any, *, allow_extended: bool = True) -> tupl
         if key not in allowed:
             continue
         parsed["explicit_keys"].add(key)
-        if key == "ageing":
+        if key == "wind_factor":
+            try:
+                _, wind = thermal_pair(losses.get("UFactor"), value)
+                parsed["wind_factor"] = parsed["main_array_updates"][key] = wind
+            except ValueError as exc:
+                issues.append(("losses.wind_factor", str(exc)))
+        elif key == "ageing":
             try:
                 parsed["ageing"] = normalize_ageing_spec(value)
             except ValueError as exc:
@@ -220,6 +228,11 @@ def apply_design_losses_to_vc0_text(
     body = vc0_text[1:] if has_bom else vc0_text
     lines = body.splitlines(keepends=True)
     meta: dict[str, Any] = {}
+    if parsed_losses.get("wind_factor") is not None:
+        pair = parsed_losses["main_array_updates"]
+        body = write_native_thermal(body, u_factor=pair["UFactor"], wind_factor=pair["wind_factor"])
+        lines = body.splitlines(keepends=True)
+        meta["thermal"] = {"UFactor": pair["UFactor"], "UVFactor": pair["wind_factor"], "effect_verified": False}
     if parsed_losses.get("soiling") is not None:
         main_bounds = _find_section_bounds(lines, "pvMainArray")
         if main_bounds is None:
@@ -301,6 +314,13 @@ def build_loss_baseline_disclosure(
 ) -> dict[str, Any]:
     """Build a compact disclosure of effective soiling, unavailability, ageing, and DC wiring losses from VC0 text."""
     exp = explicit_losses if isinstance(explicit_losses, dict) else {}
+    wind = {}
+    if "wind_factor" in exp:
+        requested = thermal_pair(exp.get("UFactor"), exp["wind_factor"])
+        if not vc0_text or read_native_thermal(vc0_text) != requested:
+            raise ValueError("Native UFactor/UVFactor do not match the explicit thermal model")
+        wind = {"wind_factor_w_m2_k_per_m_s": requested[1], "wind_factor": requested[1],
+                "native_fields": {"UFactor": requested[0], "UVFactor": requested[1]}, "effect_verified": False}
     if not vc0_text:
         return {
             "soiling": {"mode": "unknown", "source": "unknown"},
@@ -410,7 +430,7 @@ def build_loss_baseline_disclosure(
                            "iam_source": origin if iams else "unknown"})
     disclosure: dict[str, Any] = {
         "basis": "native_variant_fields", "effect_verified": False,
-        "thermal": {"scope": "main_array", "u_factor_w_m2_k": thermal[0] if len(thermal) == 1 else None,
+        "thermal": {**wind, "scope": "main_array", "u_factor_w_m2_k": thermal[0] if len(thermal) == 1 else None,
                     "source": "explicit" if "UFactor" in exp else origin if thermal else "unknown"},
         "subarrays": sub_losses, "field_units": {"PMismMPP":"%", "PQualityModU":"%", "PQualityModI":"%",
             "PQualityModP":"%", "LIDLoss":"%", "RSCablagePC":"%", "RSCablageCh":"mOhm"},

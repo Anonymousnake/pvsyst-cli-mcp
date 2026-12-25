@@ -382,7 +382,7 @@ def preflight_utility_synthesis(
             return None, issues, warnings
         dc_resistances = parsed_losses["dc_wiring"]
         dc_readback = None
-        if any(parsed_losses[k] is not None for k in ("soiling", "unavailability", "dc_wiring_loss_pct", "dc_wiring")):
+        if any(parsed_losses.get(key) is not None for key in ("wind_factor", "soiling", "unavailability", "dc_wiring_loss_pct", "dc_wiring")):
             vc0_with_losses, ext_loss_meta = apply_design_losses_to_vc0_text(
                 synth_preview["vc0_text"], store=store, parsed_losses=parsed_losses,
                 capacity_plan=capacity_plan if dc_resistances is not None else None,
@@ -659,6 +659,11 @@ def run_utility_design(
             es_meta = (synth_preview["utility_summary"] or {}).get("electrical_shading")
             partition_enabled = isinstance(es_meta, dict) and es_meta.get("mode") == "partition"
             variables = list(VAR_GROUPS["all_common"])
+            if (spec.get('losses') or {}).get('wind_factor') is not None:
+                from pvsyst_auto.workflows._wind_thermal import thermal_variables
+                variables.extend(thermal_variables())
+            elif spec.get('roof_section') is not None:
+                variables.append('viTArray')
             has_shading_model = scope != "fixed_unshaded_grid"
             if has_shading_model:
                 variables.append("viGlobShd")

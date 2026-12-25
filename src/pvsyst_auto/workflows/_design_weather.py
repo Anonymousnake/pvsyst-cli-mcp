@@ -11,7 +11,7 @@ LOCATION_FIELDS = ("latitude", "longitude", "site_label", "altitude", "timezone_
 ISO_COUNTRY = re.compile(r"[A-Z]{2}")
 WEATHER_KEYS = frozenset(("mode", "sit_name", "met_name", "csv_name", "country_code", "time_basis", "location_id",
     "latitude", "longitude", "site_label", "altitude", "timezone_name", "temperature_method", "weather_manifest_name",
-    "strict_dhi", "fetch_horizon", "monthly_ghi_target", "source_format"))
+    "strict_dhi", "fetch_horizon", "monthly_ghi_target", "source_format", "wind_column"))
 WEATHER_MODES = ("existing", "synthetic_from_site", "csv", *REMOTE_WEATHER_MODES)
 _PROVIDER_FOR_MODE = {"open_meteo": "open_meteo_era5", "pvgis_tmy": "pvgis_tmy", "nasa_power": "nasa_power"}
 
@@ -32,6 +32,14 @@ def _check_weather(weather, spec_issues):
         station_format(weather)
     except ValueError as exc:
         _bad("weather.source_format", exc)
+    if weather.get('wind_column') is not None:
+        from pvsyst_auto.weather._native_validation import validate_wind_column
+        try:
+            validate_wind_column(weather['wind_column'], 60)
+            if mode != 'csv':
+                raise ValueError('A documented wind column requires a local hourly CSV.')
+        except ValueError as exc:
+            _bad('weather.wind_column', exc)
     try:
         monthly_target_kwargs(weather)
     except ValueError as exc:
@@ -106,6 +114,8 @@ def request_weather(download, workspace, weather, *, csv_name, year, country_cod
 
 def prepare_design_weather(prepare, cli, weather, **kwargs):
     mapping = station_format(weather)
+    if weather.get('wind_column') is not None:
+        kwargs['wind_column'] = weather['wind_column']
     if mapping is not None:
         kwargs.update(source_format=mapping, step_minutes=60)
     if weather.get("monthly_ghi_target") is not None:

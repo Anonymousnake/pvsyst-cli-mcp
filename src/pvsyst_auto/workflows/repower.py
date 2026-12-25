@@ -12,6 +12,8 @@ import subprocess
 from typing import Any
 from pvsyst_auto.pvobject import objects
 from pvsyst_auto.workflows._effects import effect_variables, record_effects
+from pvsyst_auto.workflows._roof_section import preflight_revision_constraints, verify_revision_roof
+from pvsyst_auto.workflows._physical_checks import record_inverter_check
 from pvsyst_auto.engineering.economics import evaluate_economics
 from pvsyst_auto.engineering.comparison import build_project_handoff
 from pvsyst_auto.engineering.sizing import suggest_sizing
@@ -483,7 +485,9 @@ def _preflight_revision(
     assert_no_pending_synthetic_bootstrap(store, source_project)
     if source_variant not in original["variants"]: raise ValueError("Source variant is missing")
     if new_variant in original["variants"]: raise ValueError("Choose a new variant absent from the source project")
-    if any(store._belongs_to_project(p, new_project) for p in store._root().iterdir()):
+    if source_project.casefold() == new_project.casefold() or any(
+        store._belongs_to_project(path, new_project) for path in store._root().iterdir()
+    ):
         raise FileExistsError("Choose a new isolated project name")
     source_handoff = build_project_handoff(store, project=source_project, variant=source_variant, declarations=declarations)
     if source_handoff["status"] == "blocked": raise ValueError("Source handoff is blocked: " + str(source_handoff["issues"]))
@@ -501,6 +505,7 @@ def execute_repower_revision(
     objective: str, year: int, nominal_dc_power_kw: float, power_source: str, changes: dict,
     declarations: dict | None = None, report_pages: list[str] | None = None, dry_run: bool = True,
     compare_with_baseline: bool = False, baseline_csv_name: str | None = None, economics: dict | None = None,
+    roof_section: dict | None = None, sensitivity_authorization: str | None = None, inverter_limit: dict | None = None,
 ) -> RepowerResult:
     """Preflight, apply, simulate, and optionally A/B compare a brownfield repowering revision."""
     return _run_repower(
@@ -509,12 +514,14 @@ def execute_repower_revision(
         nominal_dc_power_kw=nominal_dc_power_kw, power_source=power_source, changes=changes,
         declarations=declarations, report_pages=report_pages, dry_run=dry_run,
         compare_with_baseline=compare_with_baseline, baseline_csv_name=baseline_csv_name, economics=economics,
+        roof_section=roof_section, sensitivity_authorization=sensitivity_authorization, inverter_limit=inverter_limit,
     )
 
 
 def _run_repower(cli, store, snapshot, *, source_project, source_variant, new_project, new_variant,
                  objective, year, nominal_dc_power_kw, power_source, changes, declarations,
-                 report_pages, dry_run, compare_with_baseline, baseline_csv_name, economics) -> RepowerResult:
+                 report_pages, dry_run, compare_with_baseline, baseline_csv_name, economics,
+                 roof_section=None, sensitivity_authorization=None, inverter_limit=None) -> RepowerResult:
     record: dict[str, Any] = {
         "schema_version": 1, "operation": "engineering_revision", "scope": "brownfield_repowering",
         "dry_run": dry_run, "status": "blocked", "stage": "preflight",
@@ -531,6 +538,10 @@ def _run_repower(cli, store, snapshot, *, source_project, source_variant, new_pr
                 )
             (source_project, source_variant, new_project, new_variant, original,
              source_handoff, parameters, lines, blocks) = snapshot
+            preflight_revision_constraints(record, parameters, changes, roof_section=roof_section,
+                                           source_handoff=source_handoff, blocks=blocks,
+                                           sensitivity_authorization=sensitivity_authorization,
+                                           inverter_limit=inverter_limit)
             if any(b.object_type == "pvGridStorage" for b in blocks):
                 raise ValueError("Brownfield repowering currently excludes pvGridStorage variants; use storage updates instead")
             if next(b for b in blocks if not b.path).one("PRCorrTemp")[1] != "False":
@@ -659,6 +670,7 @@ def _run_repower(cli, store, snapshot, *, source_project, source_variant, new_pr
             if record["input_handoff"]["status"] == "blocked":
                 raise ValueError("Revised input handoff is blocked: " + str(record["input_handoff"]["issues"]))
 
+            verify_revision_roof(store, record)
             save("simulation")
             _check_assets(store, record)
             variables = list(VAR_GROUPS["all_common"])
@@ -675,6 +687,7 @@ def _run_repower(cli, store, snapshot, *, source_project, source_variant, new_pr
                     variables.append("viGlobShd")
             saved_params = store.inspect_parameters(new_project, new_variant)
             variables = effect_variables(variables, {"changes": changes}, native=saved_params)
+            if record.get('roof_section'): variables.append('viTArray')
             build_sfi(paths["sfi"], variables)
             record["output_definition"] = {"name": paths["sfi"].name, "sha256": fingerprint(paths["sfi"]),
                                            "generic_reference": is_generic_ref, "variables": variables}
@@ -689,6 +702,7 @@ def _run_repower(cli, store, snapshot, *, source_project, source_variant, new_pr
             )
             record["run"] = run
             save("results")
+            verify_revision_roof(store, record)
             record["native_context"] = verify_native_csv_context(
                 paths["csv"],
                 {"Project": new_project, "Simulation variant": Path(new_project).stem + "." + new_variant,
@@ -708,6 +722,7 @@ def _run_repower(cli, store, snapshot, *, source_project, source_variant, new_pr
                 count += 1
             verify_pdf_header(paths["pdf"])
             record["result_files"] = {"csv": record["metrics"]["sha256"], "pdf": fingerprint(paths["pdf"])}
+            record_inverter_check(record, paths['csv'], expected_sim_year)
             record["warnings"].extend(run.get("warnings", []))
             record["warnings"].extend(record["metrics"].get("diagnostic_flags", []))
 
@@ -736,7 +751,8 @@ def _run_repower(cli, store, snapshot, *, source_project, source_variant, new_pr
                 and record.get("baseline_vs_revised", {}).get("source", {}).get("historical_input_binding_verified") is False
             )
             review = (
-                check_effects or record["database_references"] or run.get("warnings") or calendar["warnings"]
+                record.get("recommendation_withheld") or record.get("sensitivity_authorization") or check_effects or record["database_references"]
+                or run.get("warnings") or calendar["warnings"]
                 or record["metrics"].get("diagnostic_flags")
                 or source_handoff.get("review_items") or source_handoff.get("missing_items")
                 or unverified_base or record.get("baseline_vs_revised", {}).get("warnings")

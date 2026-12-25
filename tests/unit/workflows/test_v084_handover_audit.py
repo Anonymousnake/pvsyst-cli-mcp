@@ -40,6 +40,31 @@ def _documents(result):
 
 
 class HandoverAuditProjectionTests(unittest.TestCase):
+    def test_legacy_nested_source_material_is_not_delivered(self):
+        detail = {
+            "customerId": 41, "Customer-ID": None, "customer.id": "private fragment",
+            "sourceText": "private fragment", "description": "arbitrary pasted excerpt",
+            "note": "Survey: RAW_SOURCE_PAYLOAD: private fragment",
+            "values": ["source_text=private fragment", {"customerID": 42}, "customerId=43", "raw source: private fragment"],
+            "OMIT_EXCERPT": 1, "label": "OMIT_FRAGMENT",
+            "unit": "kWh/kWp", "sunpath": "E/W", "drawdown_pct": 5,
+        }
+        for blocked in (False, True):
+            with self.subTest(blocked=blocked):
+                _, documents = _documents({
+                    "status": "completed", "scene_summary": {"zones": [{"arrays": [detail]}]},
+                    "design_facts": {"questions": [{"options": [detail]}]},
+                    "financing_summary": {"terms": [detail]},
+                    "verification_gate": {"suppress_headline_economics": blocked},
+                })
+                encoded = json.dumps(documents).casefold()
+                for private in ("customer", "private fragment", "pasted excerpt", "raw_source", "sourcetext", "omit_"):
+                    self.assertNotIn(private, encoded)
+                physical = documents["engineering/physical.json"]["physical_inventory"]
+                public = physical["scene_summary"]["zones"][0]["arrays"][0]
+                self.assertEqual((public["unit"], public["sunpath"], public["drawdown_pct"]), ("kWh/kWp", "E/W", 5))
+        self.assertEqual(detail["customerId"], 41)
+
     def test_full_projection_uses_layout_and_calendar_aliases(self):
         result = {
             "status": "completed",

@@ -2,15 +2,21 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 
+from ._handover_constraints import compact_decision, physical_decision
 from ._handover_documents import encode, safe_evidence, selected
+from ._handover_evidence import review_documents
 from ._handover_inputs import get, mapping, recorded_hash
-from ._handover_monthly import monthly_ac
+from ._handover_monthly import ac_schedules
 
 
 _SCOPE = "engineering/handover_scope.json"
 _MONTHLY = "engineering/monthly_ac.csv"
+_HOURLY = "engineering/hourly_ac.csv"
+_SUMMARY = "engineering/summary.json"
+_REVIEW = {"design_basis": "engineering/design_basis.json", "terminal_schedule": "engineering/terminal_schedule.json"}
 
 
 def eligible_greenfield(identity, result, spec):
@@ -73,7 +79,12 @@ def _public_identity(identity):
 def _sources(result, csv_sha):
     inputs = mapping(get(result, "design_evidence", "design_input_sha256"))
     preview = mapping(get(result, "preview", "simulation"))
-    run_inputs = mapping(preview.get("inputs")) if csv_sha and get(preview, "metrics", "sha256") == csv_sha else {}
+    same_run = csv_sha and get(preview, "metrics", "sha256") == csv_sha and all(
+        preview[key] == result[key] for key in ("working_project", "working_variant", "design_digest", "year")
+        if key in preview and key in result)
+    if get(preview, "metrics", "year") not in (None, get(result, "metrics", "year")):
+        same_run = False
+    run_inputs = mapping(preview.get("inputs")) if same_run else {}
     return {
         "original_weather": _reference("weather source", inputs.get("csv_name"),
                                        get(result, "input_assets", "weather_source", "sha256"),
@@ -127,7 +138,7 @@ def _roles(inventory, result, spec, documents):
     roles = _sources(result, csv_members[0]["sha256"] if len(csv_members) == 1 else None)
     for role, source, supplied, absent in (
         ("native_report", "pdf", "Native PDF only; its contents have not been assessed.", "Supply the run-bound native PDF."),
-        ("hourly_results", "csv", "Target CSV only; presence does not verify annual coverage. See monthly_ac.", "Supply a run-bound result CSV."),
+        ("hourly_results", "csv", "Target CSV only; see hourly_ac and monthly_ac for annual coverage.", "Supply a run-bound result CSV."),
         ("native_weather", "meteo", "Native MET input, not the original weather observations.", "Verify and supply the run MET."),
         ("assumptions", "assumptions_and_gaps", "Recorded assumptions and gaps only.", "Supply a reviewed assumptions register."),
     ):
@@ -182,24 +193,90 @@ def _roles(inventory, result, spec, documents):
 
 def add_handover_scope(inventory, identity, result, spec, context, documents) -> dict:
     """Add optional, indexed evidence without changing the native package requirements."""
+    monthly, hourly = ac_schedules(inventory, identity, result, spec, context)
+    bound = not identity.get("historical_binding_missing") and identity.get("historical_binding_status") in (None, "verified_run_hashes")
+    decision = physical_decision(result, spec, hourly[1] if bound else {})
+    compact = compact_decision(decision)
+    if compact and _SUMMARY in documents:
+        envelope = json.loads(documents[_SUMMARY])
+        if envelope.get("design_identity") != identity or not isinstance(envelope.get("engineering_summary"), dict):
+            raise ValueError("Engineering summary belongs to another run")
+        envelope["engineering_summary"].update(compact)
+        documents[_SUMMARY] = encode(envelope)
     roles = _roles(inventory, result, spec, documents)
-    data, details = monthly_ac(inventory, identity, result, spec, context)
-    if data is not None:
-        documents[_MONTHLY] = data
-        inventory.document("monthly_ac", _MONTHLY)
-        roles["monthly_ac"] = {"state": "included", "evidence": _members(inventory, documents, "monthly_ac"), **details}
-    else:
-        roles["monthly_ac"] = {"state": "missing", **details}
+    for name, path, (data, details) in (("monthly_ac", _MONTHLY, monthly), ("hourly_ac", _HOURLY, hourly)):
+        if data is not None:
+            documents[path] = data
+            inventory.document(name, path)
+            roles[name] = {"state": "included", "evidence": _members(inventory, documents, name), **details}
+        else:
+            roles[name] = {"state": "missing", **details}
+    public = _public_identity(identity)
+    roles["design_basis"] = _role("missing", "Supply parameters or source facts bound to the recorded run and design.")
+    projections = review_documents(public, result, roles) if bound else {}
+    for name, projection in projections.items():
+        path = _REVIEW[name]
+        documents[path] = encode(projection)
+        inventory.document(name, path)
+        roles[name] = _role("reference_only", projection["limitations"], _members(inventory, documents, name))
     missing = [name for name, role in roles.items() if role["state"] == "missing"]
     summary = {"owner_acceptance": "not_assessed", "document": _SCOPE, "missing": missing, "run_status": result.get("status"),
-               "monthly_ac": roles["monthly_ac"]["state"], "details": {name: roles[name]["reason"] for name in missing}}
+               "monthly_ac": roles["monthly_ac"]["state"], "hourly_ac": roles["hourly_ac"]["state"],
+               "details": {name: roles[name]["reason"] for name in missing}, **compact}
     document = {
         "schema": "pvsyst.handover_scope.v1", "owner_acceptance": "not_assessed", "engineering_approval": "not_assessed",
-        "identity": _public_identity(identity),
+        "identity": public, **decision,
         "run_status": result.get("status"), "roles": roles, "missing": missing,
-        "parameters": _parameters(result, spec, details),
+        "parameters": _parameters(result, spec, roles["monthly_ac"]),
+        "material_scope": {
+            "originals_transferred": False, "redistribution_permission": "not_assessed",
+            "references_only": [name for name in ("original_weather", "weather_provenance", "sources")
+                                if roles[name]["state"] == "reference_only"],
+            "limitations": "Manifest entries identify packaged run files and derived evidence, not rights to redistribute. "
+                           "Obtain authorized originals separately and compare recorded hashes. Sidecars do not establish PDF content.",
+        },
         "scope": "Native package completeness does not establish owner acceptance or close outstanding review items.",
     }
     documents[_SCOPE] = encode(document)
     inventory.document("handover_scope", _SCOPE)
     return summary
+
+
+def verify_scope(inventory, summary, documents):
+    """Verify the same scope and evidence references for a preview and a written ZIP."""
+    if summary.get("document") != _SCOPE or _SCOPE not in documents:
+        raise ValueError("Missing handover scope")
+    scope = json.loads(documents[_SCOPE])
+    if (scope.get("schema") != "pvsyst.handover_scope.v1" or scope.get("owner_acceptance") != "not_assessed"
+            or scope.get("engineering_approval") != "not_assessed" or compact_decision(scope) != compact_decision(summary)
+            or any(scope.get(key) != summary.get(key) for key in ("run_status", "owner_acceptance", "missing"))):
+        raise ValueError("Conflicting handover decisions")
+    roles = scope["roles"]
+    if _SUMMARY in documents and "physical_checks" in summary:
+        engineering = json.loads(documents[_SUMMARY]).get("engineering_summary")
+        if not isinstance(engineering, dict) or compact_decision(engineering) != compact_decision(summary):
+            raise ValueError("Conflicting engineering summary decisions")
+    if summary.get("hourly_ac") != summary.get("monthly_ac"):
+        raise ValueError("Hourly and monthly AC schedules must share a verified source")
+    sources = _members(inventory, documents, "csv")
+    for role, path in {"monthly_ac": _MONTHLY, "hourly_ac": _HOURLY, **_REVIEW}.items():
+        state = roles[role]["state"]
+        if role not in _REVIEW and state != summary.get(role):
+            raise ValueError("Conflicting AC schedule status")
+        expected = "reference_only" if role in _REVIEW else "included"
+        if state != (expected if path in documents else "missing"):
+            raise ValueError("Missing or unexpected handover evidence")
+        if path in documents:
+            if role not in _REVIEW and sources != [{"relative": roles[role]["source_csv"], "sha256": roles[role]["source_sha256"]}]:
+                raise ValueError("Disconnected AC source reference")
+            member = [{"relative": path, "sha256": hashlib.sha256(documents[path]).hexdigest()}]
+            if roles[role].get("evidence") != member or _members(inventory, documents, role) != member:
+                raise ValueError("Incorrect handover evidence digest")
+    for role in roles.values():
+        for entry in role.get("evidence", ()):
+            path = entry.get("relative")
+            if path is None:
+                continue
+            checksum = hashlib.sha256(documents[path]).hexdigest() if path in documents else inventory.delivered.get(path, (None,))[0]
+            if not checksum or checksum != entry.get("sha256"):
+                raise ValueError("Handover evidence does not match package bytes")

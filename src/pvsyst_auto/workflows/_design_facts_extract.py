@@ -12,11 +12,13 @@ from itertools import islice
 from pathlib import Path
 
 from pvsyst_auto.components.store import ComponentStore
-from pvsyst_auto.workflows._design_fact_lines import check_pdf_matrix, repeated_assignment, weather_header
+from pvsyst_auto.workflows._design_fact_lines import check_pdf_matrix, pipe_letterhead, repeated_assignment, weather_header
 from pvsyst_auto.workflows._design_facts_geo import (
     dxf_source_blocks, extract_pdf_page_text, parse_scoped_sld,
 )
+from pvsyst_auto.workflows._equipment_columns import EXTRA_RATINGS
 from pvsyst_auto.workflows._equipment_ratings import front_stc
+from pvsyst_auto.workflows._equipment_text import catalog_cells, context_rows, retired_sections
 from pvsyst_auto.workflows._equipment_tables import ModelColumnError, long_field, matrix_field, model_columns, table_style
 from pvsyst_auto.workflows.attachments import (
     SourceBlock as _Block, image_excerpts, project_blocks, read_attachment, spreadsheet,
@@ -102,7 +104,10 @@ _FIELDS = {
     "meter_year": _Field("", 1969, 2068, ("meter year", "billing year", "measured year", "电表年份", "实测年份"), True),
     "annual_load_kwh": _Field("kWh", 1.0, 1e11, ("annual electricity consumption", "annual load", "年用电量")),
 }
+_FIELDS.update({name: _Field(unit, minimum, maximum, (), integer=not unit)
+                for name, (unit, minimum, maximum) in EXTRA_RATINGS.items()})
 _UNITS = {
+    "W": {"w": 1, "wdc": 1, "w dc": 1, "kw": 1000},
     "kVA": {"va": .001, "kva": 1, "mva": 1000},
     "": {"": 1}, "kWp": {"wp": .001, "kwp": 1, "mwp": 1000, "w": .001, "kw": 1, "mw": 1000},
     "Wp": {"wp": 1, "kwp": 1000, "w": 1, "kw": 1000}, "kW": {"w": .001, "kw": 1, "mw": 1000, "wac": .001, "kwac": 1, "mwac": 1000},
@@ -154,7 +159,7 @@ class _Record:
     feeder: str | None = None
     original: str | None = None
     quantity_scope: tuple[tuple[str, str], ...] = ()
-    rating_evidence: tuple[tuple[str, str], ...] = ()
+    rating_evidence: tuple[tuple[str, str | int | dict], ...] = ()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -456,11 +461,17 @@ def _rating_record(field, value, unit, block, line, group, role, model, column, 
     evidence = (("original_label", label), ("unit", unit), *context)
     if field.endswith("_ac_kw") and re.search(r"(?<![A-Za-z])mW(?:[Aa][Cc])?\b", f"{label} {unit} {value}"):
         raise ValueError(f"Milliwatts cannot be interpreted as megawatts at line {line}")
-    if field == "inverter.max_dc_voltage_v" and _key(unit) == "v dc":
+    if field.endswith("_kva") and re.search(r"(?<![A-Za-z])mVA\b", f"{label} {unit} {value}"):
+        raise ValueError(f"Millivolt-amperes cannot be interpreted as megavolt-amperes at line {line}")
+    if _key(unit) == "v dc" and field.endswith("_v"):
         match = _VALUE.fullmatch(value.translate(_DASHES))
         if match and _key(match["unit"]) == "v dc":
             value = match["number"]
         unit = "VDC"
+    if field.endswith("_a") and _key(unit) == "a dc":
+        unit = "A"
+    if field.startswith("inverter.efficiency_at_") and _key(unit) in {"pct", "percent"}:
+        unit = "%"
     return _Record(field, _add_unit(value, unit), block, line, group, role, model, column, rating_evidence=evidence)
 
 
@@ -598,8 +609,14 @@ def _table_records(rows, source, block):
 def _records(block, source, ext, report=None):
     ratings = defaultdict(set)
     selectors = source.get("_model_selectors") or {}
+    retired = retired_sections(block.text) if ext in {"text", "txt", "md", "csv"} else {}
     for record in _source_records(block, source, ext, report):
-        if record.rating_evidence:
+        if record.line in retired:
+            if record.label in {"active_equivalence", "dc_load_basis", "eta_definition", "received_model", "offered_model"}:
+                continue
+            if record.rating_evidence:
+                record = replace(record, rating_evidence=(*record.rating_evidence, *retired[record.line]))
+        if record.rating_evidence and "header_line" not in dict(record.rating_evidence):
             selected = selectors.get(record.equipment)
             if not selected or _key(selected) == _key(record.model):
                 ratings[record.equipment].add(record.label)
@@ -679,6 +696,32 @@ def _source_records(block, source, ext, report=None):
     if isinstance(block, _MeterYear):
         yield _Record("meter_year", block.text, block, block.line, source.get("group"), source.get("equipment"), column=block.column)
         return
+    consumed = set()
+    if ext in {"csv", "txt", "text", "md"} and source.get("kind") not in {"weather", "meter"}:
+        lines = block.text.splitlines()
+        if ext != "csv":
+            for label, value, line, column, original in context_rows(lines):
+                yield _Record(label, value, block, line, source.get("group"), source.get("equipment"),
+                              column=column, original=original)
+        for cell in catalog_cells(lines, source.get("equipment"), consumed, csv_file=ext == "csv"):
+            group = source.get("group")
+            table_group = dict(cell.context).get("table_group")
+            if group and table_group and _key(group) != _key(table_group):
+                raise ValueError(f"Equipment group disagrees with declared scope at line {cell.line}")
+            group = table_group or group
+            if cell.field in {"model", "manufacturer"}:
+                yield _Record(cell.field, cell.value, block, cell.line, group, cell.role, cell.model, cell.heading,
+                              rating_evidence=(("original_label", cell.label), *cell.context))
+            else:
+                inline = _VALUE.fullmatch(cell.value.translate(_DASHES)) if not cell.unit else None
+                unit = inline["unit"].strip() if inline else cell.unit
+                record = _rating_record(cell.field, cell.value, unit, block, cell.line, group, cell.role,
+                                        cell.model, cell.heading, cell.label, cell.context)
+                if _key(cell.unit) == "count" and cell.field in {"inverter.mppt_count", "inverter.ports_per_mppt"}:
+                    record = replace(record, value=cell.value)
+                yield record
+        if consumed and ext == "csv":
+            return
     if ext == "xlsx" or (ext == "csv" and source.get("kind") != "weather"):
         reader = csv.reader(io.StringIO(block.text, newline=""), strict=True)
         rows = [(reader.line_num, [cell.strip() for cell in row]) for row in reader if any(cell.strip() for cell in row)]
@@ -687,12 +730,18 @@ def _source_records(block, source, ext, report=None):
         yield from _text_table(rows, source, block, report)
         return
     lines = block.text.splitlines()
+    header_end = pipe_letterhead(lines, _LABELS) if ext in {"txt", "text", "md"} else 0
     table = []
     for number, line in enumerate(lines, 1):
+        if number <= header_end or number in consumed:
+            if table:
+                yield from _text_table(table, source, block, report)
+                table = []
+            continue
         if isinstance(block, _PdfPage) and block.line_numbers:
             number = block.line_numbers[number - 1]
         line = line.strip().lstrip("•").strip()
-        if line.startswith("|") or (line.count("|") >= 2 and not re.match(r"^group\s+[^|]+\|", line, re.I)):
+        if line.startswith("|") or (line.count("|") >= (1 if table else 2) and not re.match(r"^group\s+[^|]+\|", line, re.I)):
             cells = [cell.strip() for cell in line.removeprefix("|").removesuffix("|").split("|")]
             if (table and isinstance(block, _PdfPage) and _key(cells[0]) in {"model", "parameter", "field", "型号", "参数"}
                     and not (_key(table[0][1][0]) == "field" and _key(cells[0]) == "model")):

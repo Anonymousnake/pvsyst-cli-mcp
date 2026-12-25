@@ -7,6 +7,7 @@ from pathlib import Path
 
 from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.workflows._conflict_impact import prioritize_questions
+from pvsyst_auto.workflows._source_basis import review_basis
 from pvsyst_auto.workflows.attachments import read_attachment
 from pvsyst_auto.workflows.design_facts import (
     _FIELDS, _add_fact, _collect, _field, _issue, _key, _same, resolve_design_facts, revalidate_equipment,
@@ -191,13 +192,14 @@ def decision_brief(spec, report):
 def resolve_bundle(workspace, spec):
     """Resolve each group against one immutable set of extracted rows in inspection mode."""
     config = spec.get('design_sources') or {}
-    if not config or (not config.get('inspect_only') and not spec.get('network')) or config.get('group'):
+    if not config or not isinstance(config.get('sources'), list):
         return resolve_design_facts(workspace, spec)
     initial = {'sources':[], 'issues':[], 'questions':[], 'warnings':[]}
-    rows = _collect(Path(workspace), config, initial)
+    documents = []
+    rows = _collect(Path(workspace), config, initial, document_blocks=documents)
     groups = {_key(row.group):row.group for _,row in rows if row.group and _field(row)}
     collected = (rows, initial['sources'])
-    if len(groups) > 1:
+    if len(groups) > 1 and not config.get('group') and (config.get('inspect_only') or spec.get('network')):
         result, report = resolve_design_facts(workspace, {k:v for k,v in spec.items() if k != 'design_sources'})
         report['groups'] = sorted(groups.values(), key=_key)
         report['group_briefs'] = []
@@ -212,6 +214,7 @@ def resolve_bundle(workspace, spec):
                     for field in ('tilt','azimuth','target_dc_kw','network'):
                         draft.pop(field, None)
                 resolved, sub = resolve_design_facts(workspace, draft, collected=collected)
+                review_basis(documents, draft['design_sources'], resolved, sub)
                 if not sub['issues']:
                     try:
                         bind_equipment(workspace, config, resolved, sub)
@@ -224,6 +227,7 @@ def resolve_bundle(workspace, spec):
             report['questions'].append({'field':'design_sources.group','message':'Select the array to simulate or bind the groups to a network'})
     else:
         result, report = resolve_design_facts(workspace, spec, collected=collected)
+        review_basis(documents, config, result, report)
     for key in ('issues','questions','warnings'):
         report[key].extend(initial[key])
     return result, report

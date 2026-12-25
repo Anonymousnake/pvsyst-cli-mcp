@@ -574,8 +574,6 @@ def evaluate_economics(*, workspace: Path | None = None, scenarios: list[dict] |
     if len(resolved_scenarios) > 100: raise ValueError("At most 100 scenarios can be evaluated in one call")
     if mc_cfg is not None and len(resolved_scenarios) * mc_cfg["trials"] > MAX_AGGREGATE_MONTE_CARLO_TRIALS:
         raise ValueError(f"Aggregate Monte-Carlo trials ({len(resolved_scenarios)} x {mc_cfg['trials']}) exceed limit {MAX_AGGREGATE_MONTE_CARLO_TRIALS}")
-    any_has_battery = any(isinstance(item, dict) and isinstance(item.get("battery_kwh"), (int, float))
-        and not isinstance(item.get("battery_kwh"), bool) and float(item["battery_kwh"]) > 0.0 for item in resolved_scenarios)
     results: list[dict] = []
     for index, sc in enumerate(resolved_scenarios):
         if not isinstance(sc, dict): raise ValueError(f"scenarios[{index}] must be an object")
@@ -588,7 +586,7 @@ def evaluate_economics(*, workspace: Path | None = None, scenarios: list[dict] |
         opex, opex_fixed, opex_pct_capex = scenario_opex(sc, index, label, fin_cfg, dc_kw, capex)
         sc_replacements = list(fin_cfg["replacement_events"])
         bat_rep_ev = _battery_replacement_event(fin_cfg, battery_kwh=bat_kwh,
-            is_pv_only=(bat_kwh == 0.0) and (sc.get("battery_kwh") is not None or any_has_battery),
+            is_pv_only=bat_kwh == 0.0,
             require_cost_basis=True, context=f"scenarios[{index}] ({label})")
         if bat_rep_ev is not None: sc_replacements.append(bat_rep_ev)
         sc_replacements.extend(_parse_replacement_events(sc.get("replacement_events"), fin_cfg["project_life_years"], f"scenarios[{index}]", scenario_mode=True))

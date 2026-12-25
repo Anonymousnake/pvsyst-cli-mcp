@@ -32,11 +32,21 @@ def compare_native_weather(csv_path, source, report):
     if units.get("T_Amb") not in ("degC", "deg.C", "\u00b0C"):
         raise ValueError("Native weather comparison requires T_Amb in degrees C")
     names = ("GlobHor", "DiffHor", "T_Amb")
+    wind = "WindVel" in report["units"]
+    if wind:
+        if units.get("WindVel") != "m/s" or report["units"]["WindVel"] != "m/s":
+            raise ValueError("Native wind comparison requires WindVel in m/s")
+        names += ("WindVel",)
     stats = {k: {"max_abs_delta": 0.0, "signed_delta_sum": 0.0, "outside_review_threshold": 0,
                  "samples": 0, "max_abs": 0.0, "abs_sum": 0.0, "squared_sum": 0.0} for k in names}
     months = {m: {k: {"samples": 0, "signed_delta_sum": 0.0, "max_abs_delta": 0.0} for k in names} for m in range(1, 13)}
     source_names = ("GHI", "DHI", "Tamb")
     scales = (*_irradiance_scales(report), 1)
+    thresholds = (0.1, 0.1, 0.01)
+    if wind:
+        source_names += ("WindVel",)
+        scales += (1,)
+        thresholds += (0.001,)
     detail_limit, differences, affected_hours = 10, [], set()
     count, previous, steps = 0, None, set()
     imported_asset, station = report.get("native_import"), report.get("station_source")
@@ -52,7 +62,8 @@ def compare_native_weather(csv_path, source, report):
 
         quality = _bound_csv(station["quality_file"], QUALITY_LEDGER_COLUMNS)
     by_quality = {}
-    for native, expected in zip_longest(iter_result_csv(csv_path, strict=True), _source_weather_rows(source, report)):
+    for native, expected in zip_longest(iter_result_csv(csv_path, strict=True),
+                                       _source_weather_rows(source, report, include_wind=wind)):
         if native is None or expected is None or native[1][0] != expected[0]:
             raise ValueError("Native weather labels/row count differ from the prepared CSV")
         header, row = native
@@ -71,10 +82,12 @@ def compare_native_weather(csv_path, source, report):
         if quality_row:
             quality_stats = by_quality.setdefault(quality_row["quality_state"], {"rows": 0, "outside_review_threshold": dict.fromkeys(names, 0)})
             quality_stats["rows"] += 1
-        for key, source_key, original, scale, thresh in zip(names, source_names, expected[1:], scales, (0.1, 0.1, 0.01)):
+        for key, source_key, original, scale, thresh in zip(names, source_names, expected[1:], scales, thresholds, strict=True):
             if header.count(key) != 1 or not math.isfinite(value := row[header.index(key)]):
                 raise ValueError("Missing/ambiguous/nonfinite native weather: " + key)
             ref = original * scale
+            if key == "WindVel" and value < 0:
+                raise ValueError("Negative native WindVel at " + iso_stamp)
             if summary is not None and source_key in ("GHI", "DHI"):
                 ref *= summary["months"][stamp.month - 1]["scale_factor"]
             imported_value = number(import_row[source_key]) if import_row is not None else None
@@ -143,7 +156,7 @@ def compare_native_weather(csv_path, source, report):
                                "affected_hours_truncated": len(affected_hours) > 100,
                                "total_outside_review_threshold": outside, "omitted_count": omitted,
                                "truncated": omitted > 0},
-        "review_thresholds": {"irradiance_w_m2": 0.1, "temperature_degC": 0.01},
+        "review_thresholds": {"irradiance_w_m2": 0.1, "temperature_degC": 0.01, **({"wind_m_s": 0.001} if wind else {})},
         "step_minutes": step_minutes, "regular_hourly_step": regular_hourly, "regular_step_minutes": regular_step,
         "signed_energy_delta_kwh_m2": {k: (stats[k]["signed_delta_sum"] * (regular_step / 60.0) / 1000.0 if regular_step is not None else None) for k in ("GlobHor", "DiffHor")},
         "temperature_mean_delta_degC": stats["T_Amb"]["mean_signed"],

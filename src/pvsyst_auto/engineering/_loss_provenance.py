@@ -76,6 +76,10 @@ def build_loss_provenance(spec: dict[str, Any], purpose: str = "new_design", flo
         items[name] = {"value": deepcopy(value), "unit": unit, "status": status}
         if name == "module_quality" and status == "native_default":
             items[name]["basis"] = "Native module-tolerance mode; 3% is the stored fallback, not a verified loss."
+    wind = next((obj["wind_factor"] for obj in containers if obj.get("wind_factor") is not None), None)
+    if wind is not None:
+        items["thermal_wind_factor"] = {"value": wind, "unit": "W/m2K per m/s",
+                                        "status": "source_backed" if "wind_factor" in sources else "declared"}
 
     defaulted = [k for k, v in items.items() if v["status"] == "native_default"]
     unmodeled = [k for k, v in items.items() if v["status"] == "zero_unmodeled"]

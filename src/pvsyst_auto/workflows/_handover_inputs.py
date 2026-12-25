@@ -344,13 +344,14 @@ def _components(inventory, result, spec, models, documents, *, house_bindings=No
 
 def _check_csv(data, expected):
     observed = {}
+    labels = {key.casefold() for key in expected}
     for row in csv.reader(io.StringIO(data.decode("utf-8-sig", errors="replace")), delimiter=";"):
         if row and row[0].strip().casefold() == "date":
             break
-        if len(row) >= 2 and row[0].strip() in expected:
+        if row and row[0].strip().casefold() in labels:
             key = row[0].strip()
-            if key in observed:
-                raise ValueError("Duplicate native CSV context field")
+            if key in observed or key not in expected or len(row) < 2:
+                raise ValueError("Duplicate or ambiguous native CSV context field")
             observed[key] = row[1].strip()
     if any(observed.get(key, "").casefold() != value.casefold() for key, value in expected.items()):
         raise ValueError("Native CSV is not bound to the recorded project, variant and weather")

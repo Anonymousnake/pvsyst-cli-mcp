@@ -8,11 +8,12 @@ import hashlib
 import os
 from zipfile import ZIP_DEFLATED, ZipFile
 
+from ._handover_constraints import compact_decision
 from ._handover_documents import comparison_documents, encode, engineering_documents, safe_evidence
 from ._shard_delivery import build_shard_delivery_documents
 from ._handover_files import AssetChanged, Workspace, delivery_filename
 from ._handover_inputs import Inventory, collect_run, collect_shards
-from ._handover_scope import add_handover_scope, eligible_greenfield
+from ._handover_scope import add_handover_scope, eligible_greenfield, verify_scope
 
 
 GREENFIELD_PACKAGE_FLAGS = {"package_kind": "greenfield_engineering_delivery", "replay_cli_supported": False}
@@ -54,6 +55,8 @@ def _write_archive(workspace, inventory, parent, directory, name, documents, man
                         raise AssetChanged(f"Delivered asset changed: {snap.relative}")
             sums = {entry["relative"]: entry["sha256"] for entry in manifest["files"]}
             for member, data in sorted(documents.items()):
+                if sums.get(member) != hashlib.sha256(data).hexdigest():
+                    raise AssetChanged("Generated document differs from the handover inventory")
                 archive.writestr(member, data)
             manifest_bytes = encode(manifest)
             archive.writestr("manifest.json", manifest_bytes)
@@ -134,6 +137,7 @@ def build_delivery(store, *, result: dict, spec: dict, filename: str, dry_run: b
             handover_scope = None
             if eligible_greenfield(identity, result, spec):
                 handover_scope = add_handover_scope(inventory, identity, result, spec, context, docs)
+                verify_scope(inventory, handover_scope, docs)
             members = [{"relative": snap.relative, "sha256": checksum, "bytes": size}
                        for snap, archived in inventory.snapshots.values() if archived
                        for checksum, size in (inventory.delivered[snap.relative],)]
@@ -148,9 +152,14 @@ def build_delivery(store, *, result: dict, spec: dict, filename: str, dry_run: b
             manifest = _manifest(inventory, identity, external, context, result, members)
             if handover_scope is not None:
                 manifest["handover_scope"] = handover_scope
+                manifest.update(compact_decision(handover_scope))
             if shard_index is not None:
                 manifest["shard_index"] = shard_index.to_dict()
             if dry_run:
+                encode(manifest)
+                for snap, _ in inventory.snapshots.values():
+                    workspace.scan(snap.relative, expected=snap)
+                workspace.require_new(parent, directory, filename)
                 return {**response, **manifest, "status": "planned" if manifest["package_complete"] else "partial_plan"}
             checksum, size = _write_archive(workspace, inventory, parent, directory, filename, docs, manifest)
             return {**response, **manifest, "status": "created" if manifest["package_complete"] else "partial",

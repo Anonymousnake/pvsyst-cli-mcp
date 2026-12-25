@@ -17,11 +17,18 @@ from ._handover_inputs import get, mapping, recorded_hash
 _PRIVATE_KEYS = {
     "request", "request_summary", "spec", "source_report", "source_text", "datasheet_text", "source_data",
     "text", "excerpt", "raw", "raw_data", "raw_source", "raw_text", "document", "contents", "content",
+    "description", "descriptions", "free_text", "raw_payload", "source_payload",
     "manifest", "source_files", "source_file", "csv_name", "csv", "pdf", "path", "file", "filename",
     "output_path", "input_path", "locator", "url", "uri", "license", "license_key", "host_id", "customer_id",
     "token", "password", "apikey", "api_key", "secret", "access_token", "credentials", "authorization", "auth",
     "load_profile", "hourly_load", "hourly_profiles", "raw_weather", "measurements", "scada", "cache_key",
+    "sensitivity_authorization", "originals_authorization", "quote", "original_text", "source_quote",
 }
+_PRIVATE_ALIASES = {key.replace("_", "") for key in _PRIVATE_KEYS}
+_SOURCE_MARKER = re.compile(
+    r"(?i)(?<![a-z0-9])(?:raw[_-]?(?:source|payload|data|text)|source[_-]?(?:text|payload)|"
+    r"(?:omit|redact)[_-][a-z0-9]+|customer[_. -]?id(?=\s*[:=])|raw source(?=\s*[:=]))(?![a-z0-9])"
+)
 _LOCATION = re.compile(r"(?i)(?:(?<![a-z0-9_])[a-z]:[\\/]|\\\\|(?<![\w.])/(?:[\w.~%-]+/)+|\bfile:|(?:https?|s3|gs)://|(?:^|[\s'\"])\.\.[\\/])")
 _DECLARATION_LOCATION = re.compile(
     r"""(?:://|(?:^|[\s'"(（:=：])/(?=\S)|(?<=[^\x00-\x7f])/[^\s/]+(?:/|\.\w+))"""
@@ -69,7 +76,7 @@ def _fact_ids(values):
 
 def _fact_label(value):
     if (isinstance(value, str) and len(value) <= 160 and value.isprintable()
-            and not _LOCATION.search(value) and "\\" not in value and "/" not in value):
+            and not _LOCATION.search(value) and not _SOURCE_MARKER.search(value) and "\\" not in value and "/" not in value):
         return value
     return None
 
@@ -85,7 +92,7 @@ def _fact_entry(fact, dependencies):
     entry = {"field": field, "value": value, "unit": _fact_label(unit) or "", "depends_on": dependencies}
     source = mapping(fact.get("source"))
     source_id = source.get("source_id")
-    if isinstance(source_id, str) and _SOURCE_ID.fullmatch(source_id):
+    if isinstance(source_id, str) and _SOURCE_ID.fullmatch(source_id) and not _SOURCE_MARKER.search(source_id):
         entry["source_id"] = source_id
     if identifiers := quantity_identifiers(fact):
         if "group" in fact["scope"]:
@@ -219,7 +226,7 @@ def _project_design_facts(raw_facts, *, include_groups=True):
 def _private_key(key):
     """Return whether a field is source material or a sensitive locator/credential."""
     folded = key.casefold()
-    if (folded in _PRIVATE_KEYS or _LOCATION.search(key)
+    if (re.sub(r"[\W_]+", "", folded) in _PRIVATE_ALIASES or _LOCATION.search(key) or _SOURCE_MARKER.search(key)
             or folded.endswith(("_path", "_paths", "_text", "_token", "_secret", "_password"))):
         return True
     # Also cover compound/camel-case forms such as sourcePath and rawPayload
@@ -232,9 +239,12 @@ def safe_evidence(value):
     """Preserve deliverable data while dropping source material and host path references."""
     if isinstance(value, dict):
         return {key: safe_evidence(item) for key, item in value.items()
-                if isinstance(key, str) and not _private_key(key)}
+                if isinstance(key, str) and not _private_key(key)
+                and not (key == "source" and ("max_active_kw" in value or "slope_length" in value))}
     if isinstance(value, (list, tuple)):
         return [safe_evidence(item) for item in value]
+    if isinstance(value, str) and _SOURCE_MARKER.search(value):
+        return "[source material omitted]"
     if isinstance(value, str) and _LOCATION.search(value):
         return "[location omitted]"
     if isinstance(value, float) and not math.isfinite(value):

@@ -47,6 +47,7 @@ class LossModel(_StrictModel):
     reference: Reference
     mounting: Literal['open_rack','semi_integrated','insulated_back'] | None = None
     u_factor: Annotated[StrictNum, Field(gt=0,le=100)] | None = None
+    wind_factor: Annotated[StrictNum, Field(ge=0, le=50)] | None = None
     soiling_pct: Percentage | Annotated[list[Percentage], Field(min_length=12,max_length=12)] | None = None
     mismatch_pct: Percentage | None = None
     module_quality_pct: Annotated[StrictNum, Field(ge=-20,le=20)] | None = None

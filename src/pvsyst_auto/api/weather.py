@@ -39,6 +39,7 @@ def pvsyst_prepare_weather(
     step_minutes: StrictInt | None = None,
     dry_run: StrictBool = True,
     source_format: WeatherSourceFormat | None = None,
+    wind_column: dict[StrictStr, StrictStr] | None = None,
     monthly_ghi_target: MonthlyGhiTarget | None = None,
 ) -> dict:
     """Use when you already have a local hourly or sub-hourly CSV in workspace/Meteo to convert into SIT/MET (use pvsyst_acquire_weather for remote Open-Meteo/PVGIS/NASA downloads).
@@ -58,6 +59,7 @@ def pvsyst_prepare_weather(
         step_minutes=step_minutes,
         dry_run=dry_run,
         **({"source_format": source_format} if source_format is not None else {}),
+        **({"wind_column": wind_column} if wind_column is not None else {}),
         **({"monthly_ghi_target": monthly_ghi_target} if monthly_ghi_target is not None else {}),
     )
 

@@ -47,7 +47,29 @@ def _house_evidence(task):
                         stored_module_layout_verified=imported.get("stored_module_layout_verified"),
                         native_consumption_verified=task.get("native_consumption_verified"))
     return evidence
-def _summary(task, handoff, manifest_name, comparison=None, delivery_review_required=False, house_runs=()):
+
+def _revision_context(task):
+    return {key: task[key] for key in ("roof_section_check", "roof_section", "inverter_limit", "inverter_output_check",
+                                        "wind_thermal_check", "recommendation_withheld", "quotation_withheld", "construction_withheld") if key in task}
+
+
+def _roof_summary(task):
+    check = task.get("roof_section_check")
+    if not check:
+        return []
+    status = check["status"]
+    decision = {"compliant": "仅核实本截面的限高和净距，不代表施工批准。",
+                "sensitivity_only": "仅限获准的隔离灵敏度分析，不可施工、选型或报价。"}.get(
+                    status, "未核实符合要求，不可据此施工、选型或报价。")
+    return ["", "## 屋面截面复核", "", _cell(task["working_project"] + "/" + task["working_variant"]),
+            "", f"**{_cell(status)}：{decision}**", "",
+            _table(("原倾角 (°)", "保存倾角 (°)", "高边 (m)", "限高 (m)", "水平投影 (m)", "净距 (m)", "最小净距 (m)"),
+                   [[check.get(field) for field in ("source_tilt_deg", "native_tilt_deg", "high_edge_m",
+                       "max_high_edge_m", "projection_m", "clearance_m", "min_clearance_m")]]),
+            *("- " + _cell(issue) for issue in check["issues"])]
+
+
+def _summary(task, handoff, manifest_name, comparison=None, delivery_review_required=False, house_runs=(), roof_runs=()):
     metrics = task.get("metrics") or {}
     storage = any(key in metrics for key in ("grid_import_kwh", "load_energy_kwh", "battery_charge_kwh", "initial_soc"))
     names = (("grid_import_kwh", "年电网购电", "kWh"), ("grid_export_kwh", "年上网电量", "kWh"), ("load_energy_kwh", "年用户负荷", "kWh"),
@@ -73,6 +95,8 @@ def _summary(task, handoff, manifest_name, comparison=None, delivery_review_requ
                     [(row.get("field"), row.get("before"), row.get("after"), row.get("reason", "调用方明确要求")) for row in changes[:6]])
              if changes else "本任务没有记录参数变更；以 inputs.md 中的实际保存输入为准。",
              "", "## 年度结果", "", _table(("指标", "原生结果汇总", "单位"), metric_rows) if metric_rows else "运行清单未提供上述年度指标。"]
+    for run in roof_runs or [task]:
+        lines.extend(_roof_summary(run))
     if storage:
         lines.extend(["", "电池充放电按原生电池侧导出量展示，不能直接当作AC侧功率限值；SOC采用0..1分数。"])
         if metrics.get("missing_metrics"): lines.append("未导出的指标保留未记录：" + _cell(metrics["missing_metrics"]) + "。")
@@ -122,6 +146,9 @@ def _inputs(handoff, task):
         "", "## 完整变更记录", "", _json_block(task.get("changes") or []), "", "## 保留的复核事项", "",
         *(("- " + _cell(item)) for item in list(task.get("warnings") or []) + list(handoff.get("review_items") or [])),
     ])
+    if context := _revision_context(task):
+        lines.extend(_roof_summary(task))
+        lines.extend(["", "## 声明约束与复核依据", "", _json_block(context)])
     if task.get("operation") == "engineering_house":
         lines.extend(["", "## 住宅屋面映射、保存与重载证据", "", _json_block(_house_evidence(task)),
             "", "## 随包提供的受控住宅复演资料", "",
@@ -218,8 +245,16 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
                     raise ValueError("Native handover accepts one revision without comparisons, attachments or audits")
                 from ._native_revision import export_native_revision
 
-                return export_native_revision(store, manifest_name=manifest_name, output_name=output_name,
-                                              dry_run=dry_run, load_run=_load_engineering_run)
+                context = {}
+
+                def load_with_context(*args, **kwargs):
+                    run = _load_engineering_run(*args, **kwargs)
+                    context.update(_revision_context(run))
+                    return run
+
+                native = export_native_revision(store, manifest_name=manifest_name, output_name=output_name,
+                                                dry_run=dry_run, load_run=load_with_context)
+                return {**native, **context}
             safe_filename(manifest_name, ".json")
             output = workspace_file(store.workspace, "Results", output_name, ".zip")
             if output.name.casefold() != output_name.casefold(): raise ValueError("Delivery filename resolves to a different file")
@@ -234,6 +269,7 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
                 task = _load_engineering_run(store, manifest_name)
                 bindings = [{"run_manifest_name": manifest_name, "project": task["working_project"], "variant": task["working_variant"],
                              "csv_name": Path(task["artifacts"]["csv"]).name, "label": task["working_project"] + "/" + task["working_variant"], "task": task}]
+            result.update(_revision_context(task))
             sources, payloads, external_dependencies = {}, {}, []
             for binding in bindings:
                 run = binding["task"]
@@ -339,13 +375,15 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
                         before.pop("Results/" + prev_path.name, None)
                         omitted_red_artifacts.append(prev_path.name)
             differences = difference_table(bindings, _table, _cell)
+            roof_runs = [binding["task"] for binding in bindings if binding["task"].get("roof_section_check")]
             incomplete_assets = any(b["task"].get("component_inventory", {}).get("retrospective_evidence_incomplete") for b in bindings)
             review = (incomplete_assets or any(row["readback"] == "mismatch" for b in bindings for row in change_evidence(b["task"]))
+                      or any(run["roof_section_check"]["status"] != "compliant" for run in roof_runs)
                       or any(item["task"]["status"] == "needs_review" or item["task"]["input_handoff"].get("status") == "needs_review" for item in bindings)
                       or bool(comparison and (comparison["status"] == "needs_review" or comparison.get("review_items")))
                       or exporter_gate_blocked
                       or bool(audit_pack and audit_pack.get("review_required")))
-            summary = _summary(task, handoff, manifest_name, comparison, review,
+            summary = _summary(task, handoff, manifest_name, comparison, review, roof_runs=roof_runs,
                                house_runs=[b["task"] for b in bindings if b["task"].get("operation") == "engineering_house"])
             summary += "\n## 复算与复核\n\n请先查看 `differences.md`，按 `replay.json` 核对版本、输入和文件摘要。逐项确认外部依赖及人审假设，在独立工作区复算。原生输出结构通过校验，单项参数的物理效果仍须通过对照仿真确认。\n"
             summary += "\nRevision delivery archive: inspect replay.json with python -m pvsyst_auto.replay.\n"
@@ -368,7 +406,9 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
                 **({"retrospective_evidence_incomplete": True} if incomplete_assets else {}),
                 review_required=review, comparison_status=comparison["status"] if comparison else None,
                 comparison_name=comparison_name,
-                scenarios=[{k: v for k, v in b.items() if k != "task"} | {"task_status": b["task"]["status"]} for b in bindings],
+                scenarios=[{key: value for key, value in binding.items() if key != "task"}
+                           | {"task_status": binding["task"]["status"], **_revision_context(binding["task"])}
+                           for binding in bindings],
                 artifact={"zip": str(output)}, summary_markdown=summary, inputs_markdown=inputs, source_manifest=manifest_name,
                 scope="Recorded engineering runs and an optional bound comparison; selected variants retain embedded geometry. "
                       "House runs also include their bound scene, SFI and original manifest; model, weather and load files are external dependencies",
@@ -392,6 +432,8 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
             output.parent.mkdir(parents=True, exist_ok=True)
             from pvsyst_auto.workflows._delivery_hooks import replay_manifest
             replay = replay_manifest(bindings, sources, payloads, gated_overrides, review_required=review)
+            for entry, binding in zip(replay["runs"], bindings, strict=True):
+                entry.update(_revision_context(binding["task"]))
             replay.update(package_kind="revision_replay_delivery", replay_cli_supported=True,
                           replay_note="Revision delivery archive: inspect replay.json with python -m pvsyst_auto.replay.")
             from hashlib import sha256

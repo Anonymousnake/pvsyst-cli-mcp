@@ -296,7 +296,7 @@ def summarize_sources(report):
             'issues', 'warnings', 'questions', 'review_required', 'selection', 'topology',
             'groups', 'verified_totals', 'capacity_difference_kw', 'network_summary', 'device_check',
             'asset_summary', 'routing_summary', 'decision_summary', 'top_decision_question',
-            'loss_decisions', 'manifest', 'equipment_matches', 'applied', 'binding_sha256',
+            'loss_decisions', 'manifest', 'equipment_matches', 'applied', 'binding_sha256', 'source_basis',
             'wiring_search', 'wiring_constraints', 'requested_target_dc_kw',
         ) if k in report},
         'sources': _redacted_sources(raw_sources),
@@ -314,6 +314,9 @@ def summarize_sources(report):
         summary['local_quantity_groups'] = local_groups[:16]
     if 'conflict_impacts' in report and isinstance(report['conflict_impacts'], list):
         summary['conflict_impacts'] = report['conflict_impacts'][:10]
+    if report.get('constraint_checks'):
+        summary['constraint_checks'] = [{key: check[key] for key in ('field', 'status', 'message', 'action', 'fact')
+                                         if key in check} for check in report['constraint_checks']]
     if 'decisions' in report:
         compact_dec = _compact_decisions(report['decisions'])
         if compact_dec is not None:
