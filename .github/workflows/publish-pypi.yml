@@ -26,51 +26,9 @@ env:
   PYTHONUTF8: '1'
 
 jobs:
-  build-wheels:
-    name: Build wheel (${{ matrix.os }})
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            manylinux: auto
-          - os: windows-latest
-            manylinux: ""
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-          cache: 'pip'
-          cache-dependency-path: pyproject.toml
-      - uses: dtolnay/rust-toolchain@stable
-        if: matrix.os != 'ubuntu-latest'
-      - uses: Swatinem/rust-cache@v2
-        if: matrix.os != 'ubuntu-latest'
-        with:
-          workspaces: rust/pvsyst_core_rs
-      - uses: PyO3/maturin-action@v1
-        with:
-          command: build
-          args: --release --locked --out dist
-          manylinux: ${{ matrix.manylinux }}
-      - name: Install and smoke-test built wheel
-        shell: bash
-        run: |
-          python -m pip install --force-reinstall dist/*.whl
-          python -c "from pvsyst_auto._accel import rust_accelerator_info; info = rust_accelerator_info(); print(info); assert info['enabled'], info"
-          if [[ "${GITHUB_EVENT_NAME}" == "release" || "${{ inputs.repository }}" == "pypi" ]]; then
-            [[ "$GITHUB_REF" == refs/tags/v* ]] || { echo 'Select the matching v* tag for PyPI'; exit 1; }
-            python -c "import importlib.metadata, os; assert os.environ['GITHUB_REF_NAME'] == 'v' + importlib.metadata.version('pvsyst-cli-mcp'), 'Release tag and built wheel version differ'"
-          fi
-          PVSYST_TEST_INSTALLED=1 python -m unittest tests.unit.core.test_rust_parity
-      - uses: actions/upload-artifact@v7
-        with:
-          name: wheel-${{ matrix.os }}
-          path: dist/*.whl
-          if-no-files-found: error
+  build-test:
+    if: github.event_name == 'workflow_dispatch' && inputs.repository == 'testpypi'
+    uses: ./.github/workflows/build.yml
 
   build-macos-wheel:
     name: Build wheel (macos-latest)
@@ -113,78 +71,9 @@ jobs:
           path: dist/*.whl
           if-no-files-found: error
 
-  sdist-check:
-    name: Build and verify sdist
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-          cache: 'pip'
-          cache-dependency-path: pyproject.toml
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust/pvsyst_core_rs
-      - name: Build sdist, run Rust tests and verify clean wheel rebuild
-        env:
-          MATURIN_PEP517_ARGS: "--locked"
-          CARGO_TARGET_DIR: ${{ github.workspace }}/rust/pvsyst_core_rs/target
-        run: |
-          python -m pip install maturin
-          maturin sdist --out dist
-          cargo test --manifest-path rust/pvsyst_core_rs/Cargo.toml --locked
-          mkdir -p sdist-wheel-check
-          python -m pip wheel --no-deps --no-build-isolation -w sdist-wheel-check dist/*.tar.gz
-      - uses: actions/upload-artifact@v7
-        with:
-          name: sdist
-          path: dist/*.tar.gz
-          if-no-files-found: error
-
-  offline:
-    needs: build-wheels
-    if: github.event_name == 'release' || inputs.repository == 'pypi'
-    uses: ./.github/workflows/offline.yml
-    with:
-      release_wheels: true
-
-  assemble:
-    name: Assemble and validate core distributions
-    needs: [build-wheels, sdist-check]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-      - uses: actions/download-artifact@v8
-        with:
-          name: wheel-ubuntu-latest
-          path: dist
-      - uses: actions/download-artifact@v8
-        with:
-          name: wheel-windows-latest
-          path: dist
-      - uses: actions/download-artifact@v8
-        with:
-          name: sdist
-          path: dist
-      - name: Validate distributions
-        run: |
-          python -m pip install twine
-          python -m twine check dist/*
-          sha256sum dist/* >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: pypi-distributions
-          path: dist/
-          if-no-files-found: error
-
   publish-testpypi:
     if: github.event_name == 'workflow_dispatch' && inputs.repository == 'testpypi'
-    needs: assemble
+    needs: build-test
     runs-on: ubuntu-latest
     environment:
       name: testpypi
@@ -194,11 +83,13 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: pypi-distributions
-          path: dist
+          name: candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: candidate
+          digest-mismatch: error
       - name: Publish core distributions to TestPyPI (OIDC Trusted Publishing)
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
+          packages-dir: candidate/dist/
           repository-url: https://test.pypi.org/legacy/
           skip-existing: ${{ github.event_name == 'workflow_dispatch' && inputs.include_macos }}
 
@@ -224,60 +115,54 @@ jobs:
           skip-existing: true
 
   verify-main-ci:
-    name: Require successful main push CI for the release commit
+    name: Verify and promote the exact tested distributions
     if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.repository == 'pypi')
-    needs: [assemble, offline]
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read
+    outputs:
+      artifact_id: ${{ steps.promote.outputs.artifact-id }}
     steps:
-      - name: Resolve the tag and check the latest exact-SHA run and current main
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Require the latest successful main push and intact tag
+        id: origin
         env:
           GH_TOKEN: ${{ github.token }}
-        shell: python
+        run: python scripts/release_origin.py
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.origin.outputs.run_id }}
+          name: candidate-${{ steps.origin.outputs.run_id }}-${{ steps.origin.outputs.attempt }}
+          digest-mismatch: error
+          path: candidate
+      - name: Verify each distribution, version, source and run before promotion
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_RUN: ${{ steps.origin.outputs.run_id }}
+          CI_ATTEMPT: ${{ steps.origin.outputs.attempt }}
         run: |
-          import json
-          import os
-          import subprocess
-          from urllib.parse import quote
-
-          repo = os.environ['GITHUB_REPOSITORY']
-          ref = os.environ['GITHUB_REF']
-          if not ref.startswith('refs/tags/v'):
-              raise SystemExit('Production publishing requires a v* tag')
-
-          def api(path):
-              return json.loads(subprocess.check_output(['gh', 'api', f'repos/{repo}/{path}']))
-
-          tag = api('git/ref/' + quote(ref.removeprefix('refs/')))['object']
-          target = tag
-          while target['type'] == 'tag':
-              target = api(f"git/tags/{target['sha']}")['object']
-          sha = target['sha']
-          if target['type'] != 'commit' or os.environ['GITHUB_SHA'] not in (tag['sha'], sha):
-              raise SystemExit('Release tag does not resolve to the triggering commit')
-
-          runs = api(f'actions/workflows/ci.yml/runs?event=push&branch=main&head_sha={sha}&per_page=1')['workflow_runs']
-          if not runs:
-              raise SystemExit(f'No main push CI run for {sha}')
-          run = runs[0]
-          print(f"Latest main push CI for {sha}: {run['html_url']} ({run['status']}, {run['conclusion']})")
-          if (run['repository']['full_name'] != repo or run['head_repository']['full_name'] != repo
-                  or run['event'] != 'push' or run['head_branch'] != 'main' or run['head_sha'] != sha
-                  or run['status'] != 'completed' or run['conclusion'] != 'success'):
-              raise SystemExit('Latest same-repository main push CI must have completed successfully')
-          jobs = api(f"actions/runs/{run['id']}/jobs?filter=latest&per_page=100")
-          if (not jobs['jobs'] or len(jobs['jobs']) != jobs['total_count']
-                  or any(job['conclusion'] != 'success' for job in jobs['jobs'])):
-              raise SystemExit('All main CI jobs must be present and successful, without skipped jobs')
-          if api('git/ref/heads/main')['object']['sha'] != sha:
-              raise SystemExit(f'main no longer points to {sha}')
+          python scripts/release_bundle.py verify --dist candidate/dist --manifest candidate/release.json \
+            --sha "$GITHUB_SHA" --run-id "$CI_RUN" --attempt "$CI_ATTEMPT" --tag "$GITHUB_REF_NAME"
+          python scripts/release_origin.py --expect-run "$CI_RUN" --expect-attempt "$CI_ATTEMPT"
+          sha256sum candidate/dist/* >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        id: promote
+        with:
+          name: verified-${{ github.run_attempt }}
+          path: candidate/dist/
+          if-no-files-found: error
 
   publish-pypi:
     if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.repository == 'pypi')
-    needs: [assemble, offline, verify-main-ci]
+    needs: verify-main-ci
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -287,7 +172,9 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: pypi-distributions
+          artifact-ids: ${{ needs.verify-main-ci.outputs.artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
           path: dist
       - name: Publish core distributions to PyPI (OIDC Trusted Publishing)
         uses: pypa/gh-action-pypi-publish@release/v1
@@ -297,7 +184,7 @@ jobs:
   publish-pypi-macos:
     name: Publish macOS wheel to PyPI
     if: github.event_name == 'workflow_dispatch' && inputs.repository == 'pypi' && inputs.include_macos
-    needs: [build-macos-wheel, offline, publish-pypi]
+    needs: [build-macos-wheel, publish-pypi]
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -317,14 +204,16 @@ jobs:
   attach-release-assets:
     name: Attach core distributions to Release
     if: github.event_name == 'release'
-    needs: [assemble, offline, verify-main-ci]
+    needs: verify-main-ci
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: pypi-distributions
+          artifact-ids: ${{ needs.verify-main-ci.outputs.artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
           path: dist
       - name: Upload tested wheels and sdist to GitHub Release
         env:
@@ -335,7 +224,7 @@ jobs:
   attach-macos-release-asset:
     name: Attach macOS wheel to Release
     if: github.event_name == 'workflow_dispatch' && inputs.repository == 'pypi' && inputs.include_macos && startsWith(github.ref, 'refs/tags/v')
-    needs: [build-macos-wheel, offline, publish-pypi-macos]
+    needs: [build-macos-wheel, publish-pypi-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write

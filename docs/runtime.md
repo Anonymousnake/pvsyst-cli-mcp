@@ -14,6 +14,19 @@ Under `%LOCALAPPDATA%/PVsystCLI/8.1/Admin`, a protected launch with an existing 
 
 If the host dies or restoration fails, a surviving record blocks subsequent protected execution. Close active CLI processes, back up both files, compare the saved fields to current selections and restore only those still needed. Preserve other settings. Move the record out of the profile directory after review. Automatic replay after a crash could overwrite newer user choices.
 
+## Choosing the test scope
+
+| When | Command | Evidence |
+| --- | --- | --- |
+| Editing | `python scripts/run_tests.py --tier small` | Synthetic acceptance cases and a few smoke modules. `--suite fast` is equivalent; `--suite acceptance` selects only the engineering cases. |
+| Reviewing a feature | `python scripts/run_tests.py --tier medium --changed` | Adds engineering regressions, impacted tests and repository guards. Unknown dependencies may expand to the unit suite. For a committed range pass `--changed <base-ref>`. |
+| Before merge | `python scripts/run_tests.py --tier offline` | Local unit and integration coverage, excluding the licensed CLI. For installed-package sign-off use the two complementary commands below instead. |
+| Native format, CLI or release | Licensed smoke, independent handover replay and fresh document cases | A release smoke pass alone does not establish engineering acceptance. |
+
+Do not run the MCP slice again after `ci_checks.py`: it is already included. The matching `--exclude-ci-checks` unit pass removes the classes that also ran in integration. Do not use that flag in isolation. Keep platform-sensitive installed-wheel, Rust, real PDF and Windows short-path checks separate from the inexpensive numerical counterexamples. Both OSes and Python versions still run the full offline checks once per CI attempt.
+
+The acceptance suite checks synthetic inverter hours against independently verified caps, controlled heat balance, roof geometry after modification, document selection and unit conflicts, staged cashflows, zero storage and handover privacy. It compares parsed or calculated product evidence to independent expectations. A rejected manipulated fixture demonstrates that the checker catches the defect; it does **not** show that a live simulator selected a wind model, a roof is buildable, or an unseen document was understood.
+
 ## Release checks
 
 Install the versioned wheel into an isolated environment, then run the following from the repository with that environment active on a licensed Windows host.
@@ -23,6 +36,7 @@ $env:PYTHONUTF8 = '1'
 $env:PVSYST_TEST_INSTALLED = '1'
 python scripts/ci_checks.py --workers auto --report ci.json
 python scripts/run_tests.py --suite unit --exclude-ci-checks --workers auto
+python scripts/windows_shortpath.py
 python -u scripts/live_smoke.py --report smoke.json
 ```
 
@@ -69,7 +83,9 @@ git push origin "refs/tags/$tag"
 gh release create "$tag" --verify-tag --generate-notes
 ```
 
-Both Release publication and manual production dispatch require the tagged SHA to remain at the tip of `main` and its latest same-repository `ci.yml` push run to be completed successfully. Missing, pending, failed or cancelled runs block publication. The optional manual `include_macos` upload uses the same production gate; it does not replace the two core wheels.
+Both Release publication and manual production dispatch require the annotated version tag to point to the checkout and current `main`. The latest same-repository `ci.yml` push must have a complete successful attempt, including both builds, source rebuild, assembly, four offline jobs and real PDF. The CI run builds the core distributions once. Its candidate includes their SHA-256 values, project version, commit, run ID and attempt. A read-only job downloads only that candidate, checks the archive digest, verifies the three files and rechecks the tag, branch and CI identity. The publishing and Release jobs consume the same verified artifact ID; neither rebuilds or runs a replacement matrix. TestPyPI uses a separate build. The optional manual macOS backfill still requires the core production gate.
+
+Missing, expired or mismatched candidates, partial reruns, skipped checks and stale commits block promotion. Rerun **all** jobs of the exact current main push before retrying publication; never substitute a different run or rebuild in the publishing job. Windows runners need genuine NTFS 8.3 aliases. An unsupported temporary volume is a failed check, not a skip.
 
 ```bash
 publish_run=$(gh run list --workflow publish-pypi.yml --event release --commit "$sha" --limit 1 \
