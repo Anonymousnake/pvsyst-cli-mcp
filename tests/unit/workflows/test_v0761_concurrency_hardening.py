@@ -171,18 +171,32 @@ class HardeningTests(unittest.TestCase):
             info._obj.active = next(counts)
             return True
 
-        counts = iter([1, 0])
+        counts = iter([0, 0, 1, 0])
         with (patch.object(win, "_TerminateJobObject", return_value=False) as terminate,
               patch.object(win, "_QueryInformationJobObject", side_effect=query) as accounting,
               patch.object(win.time, "sleep") as sleep):
             self.assertFalse(win._stop_job(42, 1))
-            accounting.assert_not_called()
+            accounting.assert_called_once()
             terminate.return_value = True
             self.assertTrue(win._stop_job(42, 1))
             sleep.assert_called_once()
-            counts = iter([1])
+            counts = iter([0, 1])
             with patch.object(win.time, "monotonic", side_effect=[0, 3]):
                 self.assertFalse(win._stop_job(42, 1))
+
+    def test_job_stop_rejects_unsignaled_or_unaccounted_descendants(self):
+        def query(handle, kind, info, size, returned):
+            info._obj.total, info._obj.active = next(counts)
+            return True
+
+        with (patch.object(win, "_TerminateJobObject", return_value=True),
+              patch.object(win, "_QueryInformationJobObject", side_effect=query),
+              patch.object(win, "_job_members", return_value=[11, 12]),
+              patch.object(win, "_WaitForSingleObject", side_effect=[0, 258, 0, 0])):
+            counts = iter([(2, 2)])
+            self.assertFalse(win._stop_job(42, 1))
+            counts = iter([(2, 2), (3, 0)])
+            self.assertFalse(win._stop_job(42, 1))
 
     def test_rust_fallback_serializes_cold_load(self):
         barrier = threading.Barrier(8)

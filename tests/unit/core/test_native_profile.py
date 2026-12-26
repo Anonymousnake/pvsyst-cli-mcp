@@ -72,7 +72,9 @@ except PVsystError:
                 self.assertEqual(ini._WaitForSingleObject(handle, 0), ini._WAIT_TIMEOUT)
                 handles.append(handle)
             self.assertEqual(other_process(), "queue_timeout")
-            return stop(job, code)
+            stopped = stop(job, code)
+            self.assertEqual([ini._WaitForSingleObject(handle, 0) for handle in handles], [0, 0])
+            return stopped
 
         with patch.object(ini, "_stop_job", side_effect=observe), self.assertRaises(subprocess.TimeoutExpired):
             self.python("child = subprocess.Popen([sys.executable, '-I', '-S', '-c', 'import time; time.sleep(12)']); "

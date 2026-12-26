@@ -22,7 +22,7 @@ import subprocess
 import tempfile
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from ctypes import wintypes
 from pathlib import Path
 
@@ -341,19 +341,55 @@ class _JobAccounting(ctypes.Structure):
                 ("total", wintypes.DWORD), ("active", wintypes.DWORD), ("terminated", wintypes.DWORD)]
 
 
+def _job_members(job, count, stack):
+    """Pin live processes before termination removes them from job accounting."""
+    import _winapi
+
+    class ProcessIds(ctypes.Structure):
+        _fields_ = [("assigned", wintypes.DWORD), ("listed", wintypes.DWORD),
+                    ("pids", ctypes.c_size_t * count)]
+
+    members = ProcessIds()
+    if not _QueryInformationJobObject(job, 3, ctypes.byref(members), ctypes.sizeof(members), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    handles = []
+    for pid in members.pids[:members.listed]:
+        try:
+            process = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, pid)
+        except OSError as exc:
+            if exc.winerror == 87:
+                continue
+            raise
+        stack.callback(_CloseHandle, process)
+        handles.append(process)
+    return handles
+
+
 def _stop_job(handle, code):
-    """Require zero active processes; a signaled job is not an exit proof."""
-    if not _TerminateJobObject(handle, code):
-        return False
+    """Require both signaled process handles and an empty, unchanged job."""
     info = _JobAccounting()
-    deadline = time.monotonic() + 2
-    while _QueryInformationJobObject(handle, 1, ctypes.byref(info), ctypes.sizeof(info), None):
-        if not info.active:
-            return True
-        if time.monotonic() >= deadline:
-            break
-        time.sleep(0.01)
-    return False
+    if not _QueryInformationJobObject(handle, 1, ctypes.byref(info), ctypes.sizeof(info), None):
+        return False
+    total = info.total
+    with ExitStack() as stack:
+        try:
+            processes = _job_members(handle, info.active, stack) if info.active else []
+        except OSError:
+            return False
+        if not _TerminateJobObject(handle, code):
+            return False
+        deadline = time.monotonic() + 2
+        for process in processes:
+            remaining = max(0, math.ceil((deadline - time.monotonic()) * 1000))
+            if _WaitForSingleObject(process, remaining) != _WAIT_OBJECT_0:
+                return False
+        while _QueryInformationJobObject(handle, 1, ctypes.byref(info), ctypes.sizeof(info), None):
+            if not info.active:
+                return info.total == total
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
+        return False
 
 
 def _wait_for_exit(handle, timeout_ms, attempt):
