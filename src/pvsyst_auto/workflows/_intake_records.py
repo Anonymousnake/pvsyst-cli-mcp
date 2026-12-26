@@ -73,16 +73,6 @@ _MPPT = re.compile(r"\bMPPT\s*[:=#-]?\s*(?P<value>[A-Za-z0-9_.-]+)", re.I)
 _PHASE = re.compile(r"\b(?:phase|leg)\s*[:=#-]?\s*(?P<value>[A-Za-z])\b", re.I)
 
 
-def _decimal_text(value: str) -> str:
-    return format(Decimal(value).normalize(), "f")
-
-
-def _record(source, block, line: int, field: str, value: str, *, original, scope=(), quantity=False):
-    evidence = (("intake_quantity", "true"),) if quantity else ()
-    return _Record(field, value, block, line, source.entry.get("group"), source.entry.get("equipment"),
-                   original=original, quantity_scope=scope, rating_evidence=evidence)
-
-
 def _scope(line: str) -> tuple[tuple[str, str], ...]:
     values = {}
     if match := _CIRCUIT.search(line):
@@ -93,8 +83,7 @@ def _scope(line: str) -> tuple[tuple[str, str], ...]:
     return tuple(values.items())
 
 
-def _coordinate_records(source, block, line_number, text):
-    records = []
+def _coordinates(text):
     for field, pattern in _COORDINATES:
         match = pattern.search(text)
         if not match:
@@ -105,101 +94,85 @@ def _coordinate_records(source, block, line_number, text):
             value = -abs(value)
         elif direction in {"N", "E"}:
             value = abs(value)
-        records.append(_record(source, block, line_number, field, f"{_decimal_text(str(value))}°", original=text))
+        yield field, f"{value.normalize():f}°"
     if match := _ALTITUDE.search(text):
-        records.append(_record(source, block, line_number, "weather.altitude",
-                               f"{_decimal_text(match['number'])} {match['unit']}", original=text))
-    return records
+        yield "weather.altitude", f"{Decimal(match['number']).normalize():f} {match['unit']}"
 
 
-def _quantity_records(source, block, line_number, text):
+def _quantities(text, line_number):
     normalized = text.translate(_DASHES)
-    records = []
-    scope = _scope(text)
-    replaced = False
-
     match = _MODULE_RANGE.search(normalized) or _MODULE_RANGE_SUFFIX.search(normalized)
     if match:
-        replaced = True
         if int(match["low"]) > int(match["high"]):
             raise ValueError(f"Reversed string-length range at line {line_number}")
-        for field, bound in (("string_length_min", "low"), ("string_length_max", "high")):
-            records.append(_record(source, block, line_number, field, match[bound], original=text))
-
+        yield "string_length_min", match["low"]
+        yield "string_length_max", match["high"]
     triple = _TRIPLE.search(normalized)
     if match := triple or _PAIR.search(normalized):
-        replaced = True
-        quantities = [("string_count", match["strings"]), ("schedule_module_wp", f"{match['watts']} Wp")]
+        if triple and triple["first"]:
+            yield "string_count", triple["first"]
+        yield "string_count", match["strings"]
         if triple:
-            quantities.insert(1, ("modules_per_string", triple["modules"]))
-            if triple["first"]:
-                quantities.insert(0, ("string_count", triple["first"]))
-        for field, value in quantities:
-            records.append(_record(source, block, line_number, field, value, scope=scope, original=text, quantity=True))
-
+            yield "modules_per_string", triple["modules"]
+        yield "schedule_module_wp", f"{match['watts']} Wp"
     if triple or re.search(r"\b(?:schedule\s+total|total\s+dc)\b", normalized, re.I):
         if total := _TOTAL.search(normalized):
-            records.append(_record(source, block, line_number, "schedule_dc_kw",
-                                   f"{total['value']} {total['unit']}", original=text))
+            yield "schedule_dc_kw", f"{total['value']} {total['unit']}"
     if match := _GEOMETRY.search(normalized):
-        replaced = True
-        records.extend((
-            _record(source, block, line_number, "row_geometry",
-                    f"{match['factor']}s modules across; module width {match['width']} m; gap {match['gap']} m",
-                    original=text),
-            _record(source, block, line_number, "module_across_factor", match["factor"], original=text),
-            _record(source, block, line_number, "module_width_m", f"{match['width']} m", original=text),
-            _record(source, block, line_number, "module_gap_m", f"{match['gap']} m", original=text),
-        ))
+        yield "row_geometry", f"{match['factor']}s modules across; module width {match['width']} m; gap {match['gap']} m"
+        yield "module_across_factor", match["factor"]
+        yield "module_width_m", f"{match['width']} m"
+        yield "module_gap_m", f"{match['gap']} m"
     if match := _WIDTH.search(normalized):
-        replaced = True
-        records.append(_record(source, block, line_number, "row_width_limit_m",
-                               f"{match['value']} m", original=text))
+        yield "row_width_limit_m", f"{match['value']} m"
     if match := _CAPACITY.search(normalized):
-        replaced = True
-        records.append(_record(source, block, line_number, "target_dc_kw",
-                               f"{match['value']} {match['unit']}", scope=scope,
-                               original=text, quantity=True))
-    return records, replaced
+        yield "target_dc_kw", f"{match['value']} {match['unit']}"
 
 
 def collect_records(block, source, effective, report):
     retired = retired_sections(block.text) if source.format in {"txt", "text", "md", "csv"} else {}
-    yield from _document_records(block, source, effective, report, retired)
+    yield from term_records(source, block, retired)
+    filtered = block
+    if (source.format in {"txt", "text", "md", "csv"} and not source.entry.get("equipment")
+            and source.entry.get("kind") in {"design", "schedule", "single_line", "layout", None}
+            and not superseded(source.entry)):
+        filtered = yield from _document_records(block, source, retired)
+    for record in _records(filtered, effective, source.format, report, retired):
+        yield record if filtered is block else replace(record, block=block)
     yield from installation_records(source, block, retired)
 
 
-def _document_records(block, source, effective, report, retired):
-    yield from term_records(source, block, retired)
-    if (source.format not in {"txt", "text", "md", "csv"} or source.entry.get("equipment")
-            or source.entry.get("kind") not in {"design", "schedule", "single_line", "layout", None}
-            or superseded(source.entry)):
-        yield from _records(block, effective, source.format, report, retired)
-        return
+def _document_records(block, source, retired):
     lines = block.text.splitlines()
+    group, equipment = source.entry.get("group"), source.entry.get("equipment")
     changed = False
     for number, raw in enumerate(lines, 1):
         text = raw.strip()
         if not text or number in retired:
             continue
         if (status := _STATUS.search(text)) and _CIRCUIT.search(text) and not re.search(r"\b(?:socket|port)\b", text, re.I):
-            yield _record(source, block, number, "wiring_status", status[0].casefold(), scope=_scope(text), original=text)
+            yield _Record("wiring_status", status[0].casefold(), block, number, group, equipment,
+                          original=text, quantity_scope=_scope(text))
         if source.format == "csv" or text.startswith("|"):
             continue
-        coordinates = _coordinate_records(source, block, number, text)
-        if len(coordinates) >= 2:
-            yield from coordinates
+        readings = list(_coordinates(text))
+        if len(readings) < 2:
+            if "|" in text:
+                if number > 3 or not re.search(r"\b(?:weather|climate|meteo)\s+(?:notes?|method|basis)\b", text, re.I):
+                    continue
+                readings = []
+            else:
+                readings = list(_quantities(text, number))
+                if not readings:
+                    continue
+        scope = None
+        for field, value in readings:
+            quantity = field in {"string_count", "modules_per_string", "schedule_module_wp", "target_dc_kw"}
+            if quantity and scope is None:
+                scope = _scope(text)
+            yield _Record(field, value, block, number, group, equipment, original=text,
+                          quantity_scope=scope if quantity else (), rating_evidence=(("intake_quantity", "true"),) if quantity else ())
+        if len(readings) != 1 or readings[0][0] != "schedule_dc_kw":
             lines[number - 1] = ""
             changed = True
-        elif number <= 3 and "|" in text and re.search(r"\b(?:weather|climate|meteo)\s+(?:notes?|method|basis)\b", text, re.I):
-            lines[number - 1] = ""
-            changed = True
-        elif "|" not in text:
-            records, replaced = _quantity_records(source, block, number, text)
-            yield from records
-            if replaced:
-                lines[number - 1] = ""
-                changed = True
-    filtered = replace(block, text="\n".join(lines)) if changed else block
-    for record in _records(filtered, effective, source.format, report, retired):
-        yield replace(record, block=block) if changed else record
+    return replace(block, text="\n".join(lines)) if changed else block

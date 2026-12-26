@@ -132,10 +132,24 @@ class EconomicsEngineTests(unittest.TestCase):
             settle()
 
     def test_export_with_incompatible_units_does_not_settle_as_zero(self):
-        path = _write_sfi_csv(self.root / "Results" / "export.csv", [("E_Grid", "%")], [["01/01/24 00:00", 10]])
-        with self.assertRaisesRegex(ValueError, "E_Grid.*%"):
-            evaluate_economics(workspace=self.root, scenarios=[{"csv_name": path.name, "capex_total": 100}],
-                               financial={}, tariff={"mode": "feed_in", "feed_in_tariff": 0.4})
+        from pvsyst_auto.workflows.bess_optimize import optimize_bess_sizing
+        from pvsyst_auto.workflows.report import generate_report
+
+        for unit, minutes, error in (("%", (0,), "E_Grid.*%"), ("kW", (0, 15, 45), "regular cadence")):
+            with self.subTest(unit=unit):
+                rows = [[f"01/06/24 08:{minute:02d}", 10] for minute in minutes]
+                path = _write_sfi_csv(self.root / "Results" / "export.csv", [("E_Grid", unit)], rows)
+                scenarios = [dict(label="PV", csv_name=path.name, capex_total=100)]
+                tariff = dict(mode="feed_in", feed_in_tariff=0.4)
+                with self.assertRaisesRegex(ValueError, error):
+                    evaluate_economics(workspace=self.root, scenarios=scenarios, financial={}, tariff=tariff)
+                with self.assertRaisesRegex(ValueError, error):
+                    generate_report(workspace=self.root, title="Invalid", output_name="invalid.html", scenarios=scenarios)
+                with self.assertRaisesRegex(ValueError, error):
+                    optimize_bess_sizing(workspace=self.root, baseline_csv=path.name, installed_dc_kw=100,
+                                         bess_kwh_values=[0], pcs_kw_values=[50], tariff=tariff,
+                                         financial={"fixed_capex": 1000})
+
     def test_flat_feed_in_closed_form_lcoe_npv_irr_and_payback(self):
         # 100 kW PV, 150,000 kWh/yr, CAPEX=400,000 CNY, OPEX=5,000/yr, FIT=0.40/kWh, 0% deg, 0% esc, 6% disc, 25 yr
         res = evaluate_economics(scenarios=[{"label": "Utility_100kW", "annual_yield_kwh": 150_000.0, "installed_dc_kw": 100.0, "capex_total": 400_000.0,
@@ -247,11 +261,13 @@ class EconomicsEngineTests(unittest.TestCase):
             financial={"first_year_degradation_pct": 0.0})
         self.assertEqual([s["year1_energy_kwh"] for s in res["scenarios"]], [80.0, 20.0])
     def test_validation_guards(self):
-        with self.assertRaisesRegex(ValueError, "rank_by"): evaluate_economics(scenarios=[{"label": "A", "annual_yield_kwh": 1000.0}], rank_by="bad")
-        with self.assertRaisesRegex(ValueError, "tou_schedule"):
-            evaluate_economics(scenarios=[{"label": "A", "annual_yield_kwh": 1000.0}], tariff={"mode": "tou"})
-        with self.assertRaisesRegex(ValueError, "installed_dc_kw"):
-            evaluate_economics(scenarios=[{"label": "A", "annual_yield_kwh": 1000.0}], financial={"capex_per_kw": 3500.0})
+        for error, options in (
+            ("rank_by", dict(rank_by="bad")), ("tou_schedule", dict(tariff={"mode": "tou"})),
+            ("installed_dc_kw", dict(financial={"capex_per_kw": 3500})),
+        ):
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                evaluate_economics(scenarios=[dict(label="A", annual_yield_kwh=1000)], **options)
+
     def test_two_part_demand_charge_and_capacity_comparison(self) -> None:
         # 2 months (Jan & Feb) across a contiguous hourly boundary: load peak 200 kW, import peak 120 kW -> 80 kW shaved each month
         rows = [("31/01/24 22:00", 80.0, 200.0, 120.0, 0.0, 0.0),
@@ -259,34 +275,30 @@ class EconomicsEngineTests(unittest.TestCase):
             ("01/02/24 01:00", 50.0, 140.0, 90.0, 0.0, 0.0)]
         csv_path = self.root / "Results" / "demand_case.csv"
         _write_sfi_csv(csv_path, [("EToGrid", "kW"), ("E_User", "kW"), ("EFrGrid", "kW"), ("EBatCh", "kW"), ("EBatDis", "kW")], [list(r) for r in rows])
-        tariff_demand = {"mode": "self_consumption_flat", "import_tariff": 0.8, "feed_in_tariff": 0.3,
-            "demand_charge": {"billing_mode": "demand", "demand_rate_per_kw_month": 40.0, "months": [1, 2]}}
-        res_dc = evaluate_economics(workspace=self.root, scenarios=[{"label": "Demand", "csv_name": csv_path.name, "capex_total": 100000.0}],
-            financial={"project_life_years": 10, "discount_rate_pct": 6.0}, tariff=tariff_demand)
-        dc = res_dc["scenarios"][0]["settlement"]["demand_charge_summary"]
-        self.assertIsNotNone(dc)
-        # 2 active months * (200 - 120) kW * 40 CNY/kW = 6400 CNY
-        self.assertAlmostEqual(dc["baseline_annual_demand_charge"], 16000.0, places=2)
-        self.assertAlmostEqual(dc["actual_annual_demand_charge"], 9600.0, places=2)
-        self.assertAlmostEqual(dc["annual_demand_savings"], 6400.0, places=2)
-        self.assertAlmostEqual(res_dc["scenarios"][0]["financials"]["year1_demand_savings"], 6400.0, places=2)
-        # Compare mode vs transformer capacity billing (400 kVA * 28 CNY/kVA * 2 mo = 22400 > 9600 => recommend demand)
-        tariff_cmp = {"mode": "self_consumption_flat", "import_tariff": 0.8, "feed_in_tariff": 0.3,
-            "demand_charge": {"billing_mode": "compare", "demand_rate_per_kw_month": 40.0, "capacity_rate_per_kva_month": 28.0,
-                "contract_capacity_kva": 400.0, "months": [1, 2]}}
-        res_cmp = evaluate_economics(workspace=self.root, scenarios=[{"label": "Compare", "csv_name": csv_path.name, "capex_total": 100000.0}],
-            financial={"project_life_years": 10, "discount_rate_pct": 6.0}, tariff=tariff_cmp)
-        dc_cmp = res_cmp["scenarios"][0]["settlement"]["demand_charge_summary"]
-        self.assertEqual(dc_cmp["recommended_billing_mode"], "demand")
-        self.assertAlmostEqual(dc_cmp["annual_capacity_charge"], 22400.0, places=2)
-        for mode, expected in (("capacity", 0.0), ("compare", 1600.0)):
-            tariff_cmp["demand_charge"].update(billing_mode=mode, contract_capacity_kva=200.0)
-            evaluated = evaluate_economics(workspace=self.root, scenarios=[{"label": mode, "csv_name": csv_path.name,
-                "capex_total": 100000.0}], financial={"project_life_years": 10}, tariff=tariff_cmp)
-            summary = evaluated["scenarios"][0]["settlement"]["demand_charge_summary"]
-            self.assertEqual(sum(m["demand_savings"] for m in summary["monthly_peaks"]), expected)
-            self.assertEqual(summary["annual_demand_savings"], expected)
-            self.assertEqual(sum(m["potential_demand_savings"] for m in summary["monthly_peaks"]), 6400.0)
+        scenario = dict(label="PV", csv_name=csv_path.name, capex_total=100000)
+        for mode, capacity, savings in (
+            ("demand", None, 6400), ("compare", 400, 6400), ("capacity", 200, 0), ("compare", 200, 1600),
+        ):
+            with self.subTest(mode=mode, capacity=capacity):
+                charge = dict(billing_mode=mode, demand_rate_per_kw_month=40, months=[1, 2])
+                if capacity:
+                    charge.update(contract_capacity_kva=capacity, capacity_rate_per_kva_month=28)
+                tariff = dict(mode="self_consumption_flat", import_tariff=0.8, feed_in_tariff=0.3, demand_charge=charge)
+                result = evaluate_economics(workspace=self.root, scenarios=[scenario], tariff=tariff,
+                                            financial=dict(project_life_years=10, discount_rate_pct=6))
+                evaluated = result["scenarios"][0]
+                summary = evaluated["settlement"]["demand_charge_summary"]
+                peaks = summary["monthly_peaks"]
+                self.assertEqual(sum(row["potential_demand_savings"] for row in peaks), 6400)
+                self.assertEqual(sum(row["demand_savings"] for row in peaks), savings)
+                self.assertEqual(summary["annual_demand_savings"], savings)
+                self.assertEqual(evaluated["financials"]["year1_demand_savings"], savings)
+                if mode == "demand":
+                    self.assertEqual(summary["baseline_annual_demand_charge"], 16000)
+                    self.assertEqual(summary["actual_annual_demand_charge"], 9600)
+                if capacity == 400:
+                    self.assertEqual(summary["recommended_billing_mode"], "demand")
+                    self.assertEqual(summary["annual_capacity_charge"], 22400)
 
     def test_pv_only_replacement_cost_is_independent_of_capacity_spelling_and_peers(self):
         financial = dict(fixed_capex=600, project_life_years=2, discount_rate_pct=0,
@@ -305,21 +317,27 @@ class EconomicsEngineTests(unittest.TestCase):
                 self.assertEqual(evaluate(), baseline)
                 self.assertEqual(evaluate(battery_kwh=None), baseline)
                 self.assertEqual([row["replacement_cost"] for row in baseline["cashflow_schedule"]], [12, 0])
-        mixed = evaluate_economics(scenarios=[dict(label="PV", annual_yield_kwh=1500),
-                                              dict(label="BESS", annual_yield_kwh=1500, battery_kwh=2)],
-                                   financial=financial, tariff=tariff)
-        self.assertEqual([row["financials"]["cashflow_schedule"][1]["replacement_cost"]
-                          for row in mixed["scenarios"]], [0, 90])
+        for year, cost in ((2, 90), (12, 90000)):
+            with self.subTest(year=year):
+                config = dict(financial, project_life_years=max(2, year), battery_replacement_year=year,
+                              battery_replacement_cost=cost)
+                mixed = evaluate_economics(scenarios=[dict(label="PV", annual_yield_kwh=1500),
+                                                      dict(label="Zero", annual_yield_kwh=1500, battery_kwh=0),
+                                                      dict(label="BESS", annual_yield_kwh=1500, battery_kwh=2)],
+                                           financial=config, tariff=tariff)
+                self.assertEqual([row["financials"]["cashflow_schedule"][year - 1]["replacement_cost"]
+                                  for row in mixed["scenarios"]], [0, 0, cost])
 
     def test_battery_replacement_and_sensitivity_tornado(self) -> None:
-        base = evaluate_economics(scenarios=[{"label": "BESS", "annual_yield_kwh": 150000.0, "installed_dc_kw": 100.0, "battery_kwh": 200.0}],
-            financial={"project_life_years": 20, "discount_rate_pct": 6.0, "capex_per_kw": 3500.0, "battery_capex_per_kwh": 1000.0, "opex_pct_capex": 1.0},
-            tariff={"mode": "self_consumption_flat", "import_tariff": 0.9, "feed_in_tariff": 0.35, "self_consumption_ratio": 0.8})
-        with_rep = evaluate_economics(scenarios=[{"label": "BESS", "annual_yield_kwh": 150000.0, "installed_dc_kw": 100.0, "battery_kwh": 200.0}],
-            financial={"project_life_years": 20, "discount_rate_pct": 6.0, "capex_per_kw": 3500.0,
-                "battery_capex_per_kwh": 1000.0, "opex_pct_capex": 1.0, "battery_replacement_year": 12, "battery_replacement_cost_ratio": 0.6,
-            }, tariff={"mode": "self_consumption_flat", "import_tariff": 0.9, "feed_in_tariff": 0.35, "self_consumption_ratio": 0.8},
-            sensitivity={"enabled": True, "variation_pct": 15.0})
+        scenario = dict(label="BESS", annual_yield_kwh=150000, installed_dc_kw=100, battery_kwh=200)
+        financial = dict(project_life_years=20, discount_rate_pct=6, capex_per_kw=3500,
+                         battery_capex_per_kwh=1000, opex_pct_capex=1)
+        tariff = dict(mode="self_consumption_flat", import_tariff=0.9, feed_in_tariff=0.35, self_consumption_ratio=0.8)
+        base = evaluate_economics(scenarios=[scenario], financial=financial, tariff=tariff)
+        with_rep = evaluate_economics(
+            scenarios=[scenario], tariff=tariff, sensitivity={"enabled": True, "variation_pct": 15},
+            financial=dict(financial, battery_replacement_year=12, battery_replacement_cost_ratio=0.6),
+        )
         sc_rep = with_rep["scenarios"][0]
         # Year 12 replacement = 200 kWh * 1000 * 0.6 = 120,000
         yr12 = sc_rep["financials"]["cashflow_schedule"][11]
@@ -336,26 +354,13 @@ class EconomicsEngineTests(unittest.TestCase):
         by_name = {f["factor"]: f for f in sens["factors"]}
         self.assertGreater(by_name["tariff"]["high"]["npv"], by_name["tariff"]["low"]["npv"])
         self.assertLess(by_name["capex"]["high"]["npv"], by_name["capex"]["low"]["npv"])
-        # Explicit battery_replacement_cost must NOT be charged to a PV-only (battery_kwh=0) scenario
-        cmp_rep = evaluate_economics(scenarios=[{"label": "PV_Only", "annual_yield_kwh": 150000.0, "installed_dc_kw": 100.0, "battery_kwh": 0.0},
-                {"label": "PV_BESS", "annual_yield_kwh": 150000.0, "installed_dc_kw": 100.0, "battery_kwh": 200.0}], financial={"project_life_years": 20,
-                "discount_rate_pct": 6.0, "capex_per_kw": 3500.0, "battery_capex_per_kwh": 1000.0, "battery_replacement_year": 12,
-                "battery_replacement_cost": 90000.0}, tariff={"mode": "feed_in", "feed_in_tariff": 0.4})
-        self.assertEqual(cmp_rep["scenarios"][0]["financials"]["cashflow_schedule"][11]["replacement_cost"], 0.0)
-        self.assertEqual(cmp_rep["scenarios"][1]["financials"]["cashflow_schedule"][11]["replacement_cost"], 90000.0)
+
     def test_tou_period_name_requires_consistent_rates(self):
         csv = _write_sfi_csv(self.root / "Results" / "seasons.csv", [("E_Grid", "kWh")], [["31/05/24 23:00", 10.0], ["01/06/24 00:00", 10.0]])
         may = {"name": "off_peak", "months": [5], "hours": [23], "export_rate": 0.3}
         june = {"name": "off_peak", "months": [6], "hours": [0], "export_rate": 0.4}
         with self.assertRaisesRegex(ValueError, "off_peak.*different rates"):
             evaluate_economics(workspace=self.root, scenarios=[{"csv_name": csv.name}], tariff={"mode": "tou", "tou_schedule": [may, june]})
-    def test_irregular_timestamp_cadence_is_rejected(self):
-        gap_csv = self.root / "Results" / "gap_econ.csv"
-        gap_csv.write_text("PVSYST 8.1.7\n" "date;E_Grid\n" ";kW\n"
-            "01/06/24 08:00;10.0\n" "01/06/24 08:15;10.0\n" "01/06/24 08:45;10.0\n", encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "regular cadence"):
-            evaluate_economics(workspace=self.root, scenarios=[{"label": "Gap", "csv_name": "gap_econ.csv"}], financial={"fixed_capex": 100_000.0},
-                tariff={"mode": "feed_in", "feed_in_tariff": 0.4})
     def test_no_best_scenario_when_ranking_metric_is_unavailable(self):
         res = evaluate_economics(scenarios=[{"label": "A", "annual_yield_kwh": 1_000.0}, {"label": "B", "annual_yield_kwh": 2_000.0}],
             financial={"fixed_capex": 50_000.0}, tariff={"feed_in_tariff": 0.4}, rank_by="simple_payback_years")

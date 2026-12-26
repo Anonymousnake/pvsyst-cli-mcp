@@ -395,38 +395,56 @@ def run_surrogate_batch_sweep(
     surrogate_rank = fit_and_rank_surrogate(raw_params, observed_values=observed_scores, descending=sort_descending)
     top_indices = [item["scenario_index"] for item in surrogate_rank[:surrogate_top_k]]
     missing_top = [i for i in top_indices if i not in observed_by_idx]
-    failed_top: list[dict[str, Any]] = []
-    if missing_top:
-        stage2_rows = run_subset_fn([expanded[i] for i in missing_top], "topk")
-        s2_by_id = {str(r.get("id") or r.get("sim_id")): r for r in stage2_rows}
-        for i in missing_top:
-            sid = str(expanded[i].get("id") or expanded[i].get("sim_id"))
-            row = s2_by_id.get(sid)
-            vals = (row.get("values") if row else None) or (row.get("metrics") if row else None)
-            err = str((row or {}).get("error") or "").strip()
-            val_ok = isinstance(vals, dict) and sort_metric in vals and isinstance(vals[sort_metric], (int, float)) and math.isfinite(float(vals[sort_metric]))
-            if row and val_ok and not err.lower().startswith("error"):
-                observed_by_idx[i] = {**row, "id": sid, "values": dict(vals), "hourly_file": "", "error": err}
-            else:
-                failed_top.append({
-                    "id": sid,
-                    "parameters": dict(expanded[i].get("parameters") or expanded[i].get("params") or {}),
-                    "comment": str(expanded[i].get("comment") or ""),
-                    "hourly_file": "",
-                    "error": err or f"Top-K verification failed or omitted {sort_metric}",
-                    "values": dict(vals) if isinstance(vals, dict) else {},
-                })
+    rows = run_subset_fn([expanded[index] for index in missing_top], "topk") if missing_top else []
+    return _finish_surrogate_sweep(
+        expanded, missing_top, rows, sort_metric, sort_descending, rank_fn, base_result, preflight_warnings,
+        surrogate_rank, n_total, anchors=len(anchor_idx), observed=observed_by_idx,
+    )
 
-    verified_parsed = list(observed_by_idx.values())
+
+def _finish_surrogate_sweep(
+    expanded, indices, rows, sort_metric, sort_descending, rank_fn, base_result, preflight_warnings,
+    predictions, n_total, *, anchors=0, observed=None, physics=None,
+):
+    by_id = {str(row.get("id") or row.get("sim_id")): row for row in rows}
+    verified_parsed = []
+    failed_top: list[dict[str, Any]] = []
+    for index in indices:
+        scenario = expanded[index]
+        sid = str(scenario.get("id") or scenario.get("sim_id"))
+        row = by_id.get(sid)
+        vals = (row.get("values") if row else None) or (row.get("metrics") if row else None)
+        err = str((row or {}).get("error") or "").strip()
+        val_ok = (isinstance(vals, dict) and sort_metric in vals
+                  and isinstance(vals[sort_metric], (int, float)) and math.isfinite(float(vals[sort_metric])))
+        if row and val_ok and not err.lower().startswith("error"):
+            verified = {**row, "id": sid, "values": dict(vals), "hourly_file": "", "error": err}
+            if observed is None:
+                verified_parsed.append(verified)
+            else:
+                observed[index] = verified
+        else:
+            failed_top.append({
+                "id": sid,
+                "parameters": dict(scenario.get("parameters") or scenario.get("params") or {}),
+                "comment": str(scenario.get("comment") or ""),
+                "hourly_file": "",
+                "error": err or f"Top-K verification failed or omitted {sort_metric}",
+                "values": dict(vals) if isinstance(vals, dict) else {},
+            })
+
+    if observed is not None:
+        verified_parsed = list(observed.values())
     ranked = rank_fn({"scenarios": verified_parsed}, expanded, sort_by=sort_metric, sort_descending=sort_descending)
     all_failed = [*ranked["failed_scenarios"], *failed_top]
     warnings_out = list(preflight_warnings)
     issues_out = list(base_result.get("issues") or [])
     if failed_top:
-        msg = f"Surrogate Top-K verification failed for {len(failed_top)} of {len(missing_top)} candidate(s)"
+        label = "Physics BVH" if physics else "Surrogate"
+        msg = f"{label} Top-K verification failed for {len(failed_top)} of {len(indices)} candidate(s)"
         warnings_out.append(msg)
         issues_out.append(msg)
-        status_out = "failed" if len(failed_top) == len(missing_top) else "needs_review"
+        status_out = "failed" if len(failed_top) == len(indices) else "needs_review"
     else:
         status_out = "completed"
     res = dict(base_result)
@@ -439,13 +457,14 @@ def run_surrogate_batch_sweep(
         results_complete=not bool(failed_top),
         surrogate_screening={
             "enabled": True,
+            **(physics or {}),
             "total_candidates": n_total,
-            "anchors_evaluated": len(anchor_idx),
-            "topk_verified_additional": len(missing_top) - len(failed_top),
+            "anchors_evaluated": anchors,
+            "topk_verified_additional": len(indices) - len(failed_top),
             "topk_failed": len(failed_top),
             "total_cli_evaluated": base_result.get("batch_runs", len(verified_parsed)),
             "cli_calls_saved": max(0, n_total - base_result.get("batch_runs", len(verified_parsed))),
-            "surrogate_predictions": surrogate_rank[:min(20, n_total)],
+            "surrogate_predictions": predictions[:min(20, n_total)],
         },
         scenario_count=len(verified_parsed),
         ranked_scenarios=ranked["ranked_scenarios"],

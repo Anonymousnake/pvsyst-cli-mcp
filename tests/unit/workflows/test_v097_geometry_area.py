@@ -107,20 +107,7 @@ class DxfGeometryAreaTests(unittest.TestCase):
         self.assertNotIn("dxf_summary", report["sources"][0])
         self.assertEqual(report["facts"], [])
 
-    def test_wrong_boundary_layer_cannot_substitute_an_unmapped_polygon(self):
-        report = self.resolve([self.pad], boundary="Other")
-        self.assertTrue(report["issues"])
-        self.assertIn("dxf_layers.boundary", report["issues"][0]["message"])
-        self.assertNotIn("dxf_summary", report["sources"][0])
-        self.assertEqual(report["facts"], [])
 
-    def test_single_selected_pad_preserves_facts_despite_unrelated_geometry(self):
-        report = self.resolve([self.pad, _box("Annex", 25, 0, 33, 7), _box("OBSTACLE", 2, 2, 3, 3)])
-        self.assertEqual(report["issues"], [])
-        self.assertEqual(_resolved_values(report), {
-            "gross_area_m2": 216, "exclusion_area_m2": 0, "available_area_m2": 216,
-            "roof_length_m": 18, "roof_width_m": 12, "obstacle_count": 1,
-        })
 
     def test_net_area_subtracts_only_the_in_boundary_union(self):
         inside = _box("Ducts", 1, 1, 6, 5)

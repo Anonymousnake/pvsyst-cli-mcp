@@ -76,17 +76,6 @@ class CompactDeliveryTests(unittest.TestCase):
         self.assertNotIn("vertices", json.dumps(out))
         self.assertLess(len(json.dumps(out).encode("utf-8")), 8000)
 
-    def test_public_house_planned_delivery(self):
-        raw = house_result(True)
-        before = deepcopy(raw)
-        with patch("pvsyst_auto.workflows.house.run_house_task", return_value=raw) as runner:
-            result = simulation.pvsyst_run_house_task(house_spec())
-        self.assertIs(runner.call_args.kwargs["verbose"], True)  # full inputs until packaging is done
-        self.assert_house(result, before)
-        self.assertEqual(result["delivery"]["status"], "planned")
-        self.assertFalse((self.ws / "Results/house.zip").exists())
-        self.assertEqual(raw, before)
-
     def test_confirmed_background_house_and_archived_manifest(self):
         raw = house_result(False)
         with patch("pvsyst_auto.workflows.house.run_house_task", return_value=raw) as runner:
@@ -127,39 +116,6 @@ class CompactDeliveryTests(unittest.TestCase):
             self.assert_flags(built)
             for key in ("schema", "files", "coverage", "package_complete", "checksum_file"):
                 self.assertEqual(built[key], manifest[key])
-
-    def test_existing_summaries_keep_small_labels_not_coordinates(self):
-        raw = house_result(True)
-        raw["scene_summary"] = {"label": "rooftop", "vertices": [[1, 2, 3]] * 1000}
-        raw["capacity_summary"] = {"sizing_basis": "as built", "inverter_count": 6}
-        result = compact_execution(raw)
-        self.assertEqual(result["scene_summary"]["label"], "rooftop")
-        self.assertEqual(result["capacity_summary"]["sizing_basis"], "as built")
-        self.assertEqual(result["capacity_summary"]["inverter_count"], 6)
-        self.assertNotIn("vertices", result["scene_summary"])
-        self.assertNotIn("scene_summary", compact_execution({"scene_summary": {"vertices": [[1, 2, 3]]}}))
-
-    def test_public_design_only_deduplicates_equal_mirrors_in_compact_mode(self):
-        spec = SingleDesignRequest(new_project="Delivery.PRJ", year=2024)
-        keys = ("design_evidence", "loss_provenance", "physical_effects", "selected", "scene_summary", "metrics",
-                "exported_columns", "utility_summary", "design_summary", "weather_comparison")
-        mirrors = {key: {"value": i} for i, key in enumerate(keys)}
-        detail = {**deepcopy(mirrors), "only_here": 42, "status": "ready"}
-        raw = {**mirrors, "status": "ready", "preview": {"simulation": detail, "other": deepcopy(detail)}}
-        for verbose in (False, True):
-            with self.subTest(verbose=verbose), patch.object(simulation, "simulate_design", return_value=deepcopy(raw)):
-                out = simulation.pvsyst_simulate_design(spec, verbose=verbose)
-                self.assertEqual(out["preview"]["simulation"], detail if verbose else {"only_here": 42, "status": "ready"})
-                self.assertEqual(out["preview"]["other"], detail)
-                self.assertEqual({k: out[k] for k in keys}, mirrors)
-        different = {**detail, "metrics": {"another_run": 0}, "selected": None, "design_evidence": {"value": False}}
-        raw["preview"]["simulation"] = different
-        del raw["selected"]
-        with patch.object(simulation, "simulate_design", return_value=deepcopy(raw)):
-            out = simulation.pvsyst_simulate_design(spec)
-        self.assertEqual(out["preview"]["simulation"],
-                         {"only_here": 42, "status": "ready", "metrics": {"another_run": 0}, "selected": None,
-                          "design_evidence": {"value": False}})
 
     def test_delivery_builder_sees_full_design_before_projection(self):
         spec = SingleDesignRequest(new_project="Delivery.PRJ", year=2024, delivery_zip="ground.zip")

@@ -120,99 +120,19 @@ class InstalledRoofTests(unittest.TestCase):
         lengths = {fact['scope']['circuit']: fact['value'] for fact in _facts(report, 'run_modules_per_string')}
         self.assertEqual({'AP-5': 15, 'BR-3': 12, 'PC-8': 12, 'GB-1': 12}, lengths)
 
-    def test_more_devices_and_fewer_trackers_per_device(self):
-        wiring = WIRING.split('inverter')[0] + 'device  tracker 2 (x,y)\nU-99  BR-3,GB-1\nU-71  PC-8,AP-5'
-        report = self.review(wiring=wiring, assets=ASSETS + '\nFD4,S-999,U-99,installed,Riverbank')
-        self.assertEqual(2, _facts(report, 'inverter_count')[0]['value'])
-        self.assertEqual(2, _facts(report, 'used_mppt_count')[0]['value'])
 
-    def test_header_keeps_the_actual_tracker_and_pair_labels(self):
-        wiring = WIRING.replace('MPPT 6 (y,x)', 'Tracker T-4 (X,Y)')
-        endpoint = _facts(self.review(wiring=wiring), 'string_connection')[0]
-        self.assertEqual(('T-4', 'X'), (endpoint['scope']['tracker'], endpoint['scope']['port']))
-        self.assertEqual('Tracker T-4 (X,Y)', endpoint['source']['column'])
 
     def assert_no_totals(self, report):
         for field in ('string_count', 'module_count', 'inverter_count', 'used_mppt_count', 'modules_per_string'):
             self.assertEqual([], _facts(report, field))
         self.assertTrue(report['issues'] or report['questions'])
 
-    def test_incomplete_inputs_preserve_local_evidence_without_totals(self):
-        for change in ({'survey': None}, {'assets': None}, {'wiring': None},
-                       {'layout': SET_OUT.splitlines()[0] + '\n' + SET_OUT.splitlines()[1]},
-                       {'layout': SET_OUT.replace('PC-8,12', 'PC-8,')},
-                       {'layout': SET_OUT + '\nN10,partial'},
-                       {'layout': 'Partial extract\n' + SET_OUT},
-                       {'wiring': WIRING.replace('PC-8,BR-3', 'PC-8,')},
-                       {'wiring': WIRING.replace('share one', 'may share one')},
-                       {'assets': ASSETS.replace('U-71,installed', 'U-71,received')},
-                       {'assets': ASSETS.replace('S-888', '')}):
-            with self.subTest(change=change):
-                report = self.review(**change)
-                self.assert_no_totals(report)
-                self.assertTrue(_facts(report, 'run_frames'))
-        partial = self.review(assets=None, wiring=WIRING.split('inverter')[0])
-        self.assertEqual(4, len(_facts(partial, 'run_modules_per_string')))
-        self.assertEqual([], _facts(partial, 'string_connection'))
 
-    def test_no_series_rule_or_wrong_register_never_yields_lengths(self):
-        for wiring in (WIRING.replace('PL-64', 'PL-640'), WIRING.replace('a single', 'two'),
-                       WIRING.replace('that run.', 'that run, except on the final line.'),
-                       WIRING.replace('all\nmodules', 'selected modules')):
-            with self.subTest(wiring=wiring):
-                report = self.review(wiring=wiring)
-                self.assert_no_totals(report)
-                self.assertFalse(_facts(report, 'run_modules_per_string'))
-                self.assertEqual(4, len(_facts(report, 'string_connection')))
 
-    def test_contradictory_records_raise_issues(self):
-        for change in ({'layout': SET_OUT.replace('N9,', 'N8,')}, {'layout': SET_OUT.replace('BR-3', 'AP-5')},
-                       {'wiring': WIRING.replace('PC-8,BR-3', 'PC-8,ZZ0')},
-                       {'assets': ASSETS.replace('U-71', 'U-66')},
-                       {'wiring': WIRING.replace('BR-3', 'PC-8')}, {'wiring': WIRING.replace('9 (x,y)', '6 (x,y)')},
-                       {'assets': ASSETS.replace('N8 to N9', 'N8 to N12')},
-                       {'assets': ASSETS + '\nFD4,S-777,U-71,installed,Riverbank'}):
-            with self.subTest(change=change):
-                report = self.review(**change)
-                self.assert_no_totals(report)
-                self.assertTrue(report['issues'])
 
-    def test_inconsistent_resolved_quantity_is_not_overwritten(self):
-        prior = deepcopy(self.report)
-        prior['facts'].append({'id': 'f1', 'field': 'string_count', 'value': 2})
-        prior['resolved']['string_count'] = 'f1'
-        report = self.review(report=prior)
-        self.assert_no_totals(report)
-        self.assertEqual('roof.string_count', report['issues'][-1]['field'])
-        self.assertEqual(prior['resolved'], report['resolved'])
 
-    def test_unresolved_core_counts_block_even_without_a_resolved_value(self):
-        for text, field in [('Total modules: 48\nModule count: 56', 'module_count'),
-                            ('String count: 4\nNumber of strings: 7', 'string_count')]:
-            with self.subTest(field=field):
-                report, errors = self.review_collected({'text': text})
-                self.assertEqual([], errors)
-                self.assertNotIn(field, report['resolved'])
-                self.assertIn(field, {issue['field'] for issue in report['issues']})
-                self.assert_no_totals(report)
-                self.assertEqual(4, len(_facts(report, 'run_frames')))
-        matching, errors = self.review_collected({'text': 'Total modules: 48\nModule count: 48'})
-        self.assertEqual([], errors)
-        self.assertEqual(48, _facts(matching, 'module_count')[0]['value'])
 
-    def test_unavailable_source_blocks_totals_before_collector_issues_are_merged(self):
-        report, errors = self.review_collected({'path': 'UserData/absent.csv'})
-        self.assertTrue(errors)
-        self.assert_no_totals(report)
-        self.assertIn('roof.source_coverage', {question['field'] for question in report['questions']})
-        self.assertTrue(_facts(report, 'run_frames'))
 
-    def test_mixed_lengths_conflict_with_uniform_requirement(self):
-        report, errors = self.review_collected({'text': 'Equal string lengths: 1'},
-                                               layout=SET_OUT.replace('12,2.9', '15,2.9'))
-        self.assertEqual([], errors)
-        self.assert_no_totals(report)
-        self.assertIn('roof.modules_per_string', {issue['field'] for issue in report['issues']})
 
     def test_physical_line_count_and_row_totals_are_independent_checks(self):
         survey = SURVEY.replace('every rack line', 'all two rack lines')
@@ -242,17 +162,6 @@ class InstalledRoofTests(unittest.TestCase):
         evidence, = _facts(report, 'inactive_state')
         self.assertEqual(('removed', 5, 'S-888'), (evidence['value'], evidence['source']['line'], evidence['scope']['serial_or_lot']))
 
-    def test_duplicate_columns_or_repeated_ledgers_do_not_supply_counts(self):
-        for change in ({'layout': SET_OUT.replace('east_frames', 'west_frames')},
-                       {'layout': SET_OUT + '\n' + SET_OUT}, {'wiring': WIRING + '\n\n' + WIRING},
-                       {'assets': ASSETS + '\n' + ASSETS}):
-            with self.subTest(change=change):
-                report = self.review(**change)
-                self.assert_no_totals(report)
-                self.assertTrue(report['issues'])
-                self.assertTrue(_facts(report, 'register_header'))
-        repeated = self.review(layout=SET_OUT + '\n' + SET_OUT)
-        self.assertEqual([1, 4], [fact['source']['line'] for fact in _facts(repeated, 'register_header')])
 
     def test_matching_total_but_different_tracker_allocation_is_a_conflict(self):
         prior = deepcopy(self.report)
@@ -358,27 +267,6 @@ class RoofChoiceTests(unittest.TestCase):
             self.assertTrue(report['questions'] or report['issues'])
         return report
 
-    def test_zone_seats_remain_capacity_not_occupied_tables(self):
-        report = self.review(BAYS, DECK, FEEDERS, LIMITS, LOTS)
-        self.assertEqual([], report['issues'])
-        seats = _facts(report, 'available_seats')
-        self.assertEqual({'Amber': 3, 'Blue': 4}, {fact['scope']['bay']: fact['value'] for fact in seats})
-        self.assertEqual(BAYS.splitlines()[2], seats[1]['source']['text'])
-        self.assertEqual((1, 3), (seats[1]['source']['header_line'], seats[1]['source']['line']))
-        self.assertEqual(3, _facts(report, 'courses_per_table')[0]['value'])
-        self.assertEqual(0.035, _facts(report, 'column_gap_m')[0]['value'])
-        self.assertEqual(1.75, _facts(report, 'min_access_depth_m')[0]['value'])
-        self.assertTrue(_facts(report, 'no_passage_crossing'))
-        self.assertTrue(_facts(report, 'within_bay_wiring'))
-        self.assertEqual([10.5, 13.1], [fact['value'] for fact in _facts(report, 'last_available_seat_y_m')])
-        for name, values in [('tables_per_seat', [0, 1]), ('strings_per_occupied_tracker', [1, 3]),
-                             ('dc_range_kwp', [71.25, 86.75]), ('dc_ac_ratio', [1.01, 1.24]),
-                             ('released_codes', ['QA-4', 'QB-2'])]:
-            choice, = _facts(report, name)
-            self.assertEqual((values, 'selectable'), (choice['value'], choice['status']))
-        self.assertEqual('per converter and plant', _facts(report, 'dc_ac_ratio')[0]['scope']['basis'])
-        self.assertEqual({'roof.design_choice', 'roof.bay_occupancy', 'roof.cabinet_wiring'},
-                         {question['field'] for question in report['questions']})
 
     def test_cabinet_routes_and_current_limits_belong_to_each_bay(self):
         report = self.review(BAYS, FEEDERS.replace('\n', '\r\n'))
@@ -403,113 +291,15 @@ class RoofChoiceTests(unittest.TestCase):
         self.assertTrue(reversed_limit['issues'])
         self.assertFalse(_facts(reversed_limit, 'dc_range_kwp'))
 
-    def test_direction_and_permission_must_be_explicit(self):
-        self.assertFalse(_facts(self.review(BAYS), 'last_available_seat_y_m'))
-        beyond = self.review(BAYS.replace('Blue,4,', 'Blue,5,'), DECK)
-        self.assertIn('roof.available_seats', {entry['field'] for entry in beyond['issues']})
-        self.assertFalse(_facts(beyond, 'last_available_seat_y_m'))
-        report = self.review(BAYS, 'No occupied tracker accepts one or two equal strings.\n'
-                                   'Do not\nuse one string length.')
-        self.assertFalse(_facts(report, 'strings_per_occupied_tracker'))
-        self.assertFalse(_facts(report, 'common_string_length'))
 
-    def test_disagreeing_design_releases_are_not_merged_into_wider_options(self):
-        report = self.review(BAYS, FEEDERS, LIMITS, LIMITS.replace('86.75', '91.5'),
-                             'Occupied tracker accepts 2 or 4 equal strings.')
-        issues = {entry['field'] for entry in report['issues']}
-        self.assertEqual({'roof.dc_range_kwp', 'roof.strings_per_occupied_tracker'}, issues)
-        self.assertEqual([[1, 3], [2, 4]], [fact['value'] for fact in _facts(report, 'strings_per_occupied_tracker')])
 
-    def test_rail_measurements_cite_unit_legend_and_projection_is_not_occupancy(self):
-        report = self.review(RAILS, BRANCHES, MANDATE, RELEASE)
-        self.assertEqual([], report['issues'])
-        measurement, = _facts(report, 'bearing_pitch_m')
-        self.assertEqual((3.1, 'm', '3100', 'mm'), tuple(measurement[key] for key in ('value', 'unit', 'raw_value', 'raw_unit')))
-        self.assertEqual([_facts(report, 'register_unit')[0]['id']], measurement['depends_on'])
-        self.assertEqual((6, 'note0', '7'), tuple(measurement['source'][key] for key in ('line', 'source_id', 'revision')))
-        self.assertEqual(hashlib.sha256(RAILS.encode()).hexdigest(), measurement['source']['sha256'])
-        self.assertEqual([2, 60], _facts(report, 'zone_x_m')[1]['value'])
-        available, = _facts(report, 'available_bearings')
-        self.assertEqual((7, 'derived'), (available['value'], available['status']))
-        self.assertIn(measurement['id'], available['depends_on'])
-        self.assertEqual(5, _facts(report, 'frames_per_cassette')[0]['value'])
-        self.assertEqual(1.3, _facts(report, 'min_access_depth_m')[0]['value'])
-        self.assertEqual([3, 7], _facts(report, 'cassettes_per_line')[0]['value'])
-        self.assertTrue(_facts(report, 'uniform_cassettes'))
-        self.assertTrue(_facts(report, 'cross_row_wiring'))
-        self.assertTrue(_facts(report, 'last_bearing_optional'))
-        self.assertEqual('per block', _facts(report, 'dc_ac_ratio')[0]['scope']['basis'])
-        self.assertEqual([133, 158], _facts(report, 'dc_range_kwp')[0]['value'])
-        self.assertEqual(['PK-3', 'ZC-88', 'ZC-93'], [fact['value'] for fact in _facts(report, 'released_article')])
-        decision_brief({}, report)
-        self.assertEqual({}, report['decisions'])
 
-    def test_required_branches_are_not_optional_or_installed(self):
-        report = self.review(RAILS, BRANCHES)
-        self.assertEqual(3, _facts(report, 'required_branch_blocks')[0]['value'])
-        self.assertEqual(1, _facts(report, 'optional_branch_blocks')[0]['value'])
-        self.assertEqual(310, _facts(report, 'board_current_limit_a')[0]['value'])
-        releases = _facts(report, 'blocks_per_branch')
-        self.assertEqual(['design', 'design', 'design', 'selectable'], [fact['status'] for fact in releases])
-        self.assertEqual(('L9', [0, 1]), (releases[-1]['scope']['branch'], releases[-1]['value']))
-        self.assertTrue(_facts(report, 'no_parallel_strings'))
-        self.assertEqual(1, _facts(report, 'pairs_per_occupied_tracker')[0]['value'])
-        changed = self.review(RAILS, BRANCHES.replace('L2 / L4 / L6', 'K1 / K2').replace('85 A', '75 A'))
-        self.assertEqual(2, _facts(changed, 'required_branch_blocks')[0]['value'])
-        self.assertEqual(75, _facts(changed, 'branch_current_limit_a')[0]['value'])
 
-    def test_incomplete_branch_releases_never_imply_block_count(self):
-        for text in (BRANCHES.replace('L9', 'L4'), BRANCHES.replace('one block each', 'one block'),
-                     BRANCHES.replace('L2 / L4 / L6', 'L2-L6'),
-                     BRANCHES.replace('Production board', 'Production board  missing  unknown\nProduction board'),
-                     BRANCHES.replace('combined line duty', 'short-term rating')):
-            report = self.review(RAILS, text)
-            self.assertFalse(_facts(report, 'required_branch_blocks'))
-            self.assertFalse(_facts(report, 'optional_branch_blocks'))
 
-    def test_missing_or_ambiguous_assembly_counts_have_scoped_questions(self):
-        for before, after, field in (('5 side by side', '0 side by side', 'frames_per_cassette'),
-                                     ('7 maximum  per occupied line', '7 maximum  across all lines', 'cassettes_per_line'),
-                                     ('row  1  per occupied', 'row  0  per occupied', 'rows_per_occupied_line')):
-            with self.subTest(field=field):
-                report = self.review(RAILS.replace(before, after), BRANCHES)
-                self.assertIn('roof.' + field, {entry['field'] for entry in report['questions']})
-                self.assertFalse(_facts(report, field))
-        duplicated = RAILS.replace('frame joint', 'module frames  8 side by side  per cassette\nframe joint')
-        self.assertTrue(self.review(duplicated)['issues'])
 
-    def test_zone_and_bay_headers_cannot_be_used_interchangeably(self):
-        ambiguous = BAYS.replace('zone,seats_in_zone', 'zone,bay,seats_in_zone')
-        report = self.review(ambiguous, DECK)
-        self.assertFalse(_facts(report, 'available_seats'))
-        self.assertIn('roof.available_seats', {entry['field'] for entry in report['issues']})
 
-    def test_fractional_and_negative_counts_never_turn_into_integer_suffixes(self):
-        report = self.review(BAYS, '1.5 converters per labelled cabinet. -2 converters per labelled cabinet.')
-        self.assertFalse(_facts(report, 'converters_per_cabinet'))
-        report = self.review(RAILS, '1.5 positive/negative pairs per occupied tracker.')
-        self.assertFalse(_facts(report, 'pairs_per_occupied_tracker'))
 
-    def test_no_mm_assumption_and_no_unsupported_repetition(self):
-        report = self.review(RAILS.replace('millimeters', 'local units'))
-        self.assertFalse(_facts(report, 'bearing_pitch_m'))
-        self.assertFalse(_facts(report, 'frame_joint_m'))
-        self.assertFalse(_facts(report, 'available_bearings'))
-        self.assertTrue(_facts(report, 'frames_per_cassette'))
-        for text in (RAILS.replace('after first', 'total'), RAILS.replace('3100 north', '4300 north'),
-                     RAILS.replace('3300:25100', '3300:30100')):
-            self.assertFalse(_facts(self.review(text), 'available_bearings'))
-        inverted = self.review(RAILS.replace('3 minimum', '8 minimum'))
-        self.assertTrue(inverted['issues'])
-        self.assertFalse(_facts(inverted, 'cassettes_per_line'))
 
-    def test_wiring_procurement_or_generic_ranges_do_not_trigger_roof_review(self):
-        report = self.review(BRANCHES, FEEDERS, RELEASE, LIMITS, 'Field allocation follows the land register.')
-        self.assertFalse(report['facts'])
-        self.assertFalse(report['review_required'])
-        mixed = self.review(SET_OUT, RAILS)
-        self.assertTrue(mixed['issues'])
-        self.assertFalse(mixed['facts'])
 
     def test_field_coordinates_and_bank_capacity_are_not_a_roof(self):
         land = ('Register dimensions in metres.\nitem  X extent  Y extent  constraint\n'

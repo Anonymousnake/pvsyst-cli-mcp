@@ -243,24 +243,6 @@ class DxfWriter:
         return "".join(out)
 
 
-def _table_3d_corners(g: dict[str, float]) -> list[tuple[float, float, float]]:
-    """Compute the 4 tilted 3D world corners of a normalized PV array table."""
-    cx, cy, cz = g["x"], g["y"], g["z"]
-    w, l = g["width_m"], g["length_m"]
-    tilt = math.radians(g["tilt_deg"])
-    az = math.radians(g["azimuth_deg"])
-    ux, uy = math.cos(az), -math.sin(az)
-    vx, vy = math.sin(az) * math.cos(tilt), math.cos(az) * math.cos(tilt)
-    vz = math.sin(tilt)
-    hw, hl = 0.5 * w, 0.5 * l
-    return [
-        (cx - hw * ux - hl * vx, cy - hw * uy - hl * vy, cz - hl * vz),
-        (cx + hw * ux - hl * vx, cy + hw * uy - hl * vy, cz - hl * vz),
-        (cx + hw * ux + hl * vx, cy + hw * uy + hl * vy, cz + hl * vz),
-        (cx - hw * ux + hl * vx, cy - hw * uy + hl * vy, cz + hl * vz),
-    ]
-
-
 def _draw_titleblock(writer: DxfWriter, *, title: str, summary_rows: list[tuple[str, str]]) -> None:
     min_x, min_y, max_x, max_y = writer.bounds()
     span_x = max(40.0, max_x - min_x)

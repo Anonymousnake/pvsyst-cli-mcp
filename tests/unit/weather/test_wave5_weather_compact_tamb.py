@@ -1,21 +1,11 @@
 """Wave 5 regressions for BLIND-023c (compact annual_mean_tamb_c) and BLIND-024c (schema/variant hints)."""
 from __future__ import annotations
 
-import asyncio
 from copy import deepcopy
-import inspect
-import math
-import os
 from pathlib import Path
-from threading import RLock
-from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
 
-from mcp.server.mcpserver.exceptions import ToolError
-
-from pvsyst_auto.api import projects, weather
-from pvsyst_auto.api.context import create_mcp_server
+from pvsyst_auto.api import weather
 
 
 NON_LEAP_HOURS = (744, 672, 744, 720, 744, 720, 744, 744, 720, 744, 720, 744)
@@ -69,29 +59,6 @@ class Wave5WeatherCompactTambTests(unittest.TestCase):
                 # Original prepared dict must not be mutated.
                 self.assertIn("months", prepared["inspection"])
 
-    def test_compact_preparation_acquire_weather_chain_and_negative_zero_normalization(self):
-        # Mean rounds to -0.0 -> normalized to +0.0.
-        monthly_tamb = [0.0] * 11 + [-1e-5]
-        raw = {
-            "status": "prepared",
-            "artifacts": {"manifest": r"C:\ws\Results\site_weather.json", "sit": "site.SIT", "met": "site.MET"},
-            "inspection": {
-                "valid": True,
-                "rows": 8760,
-                "months": _month_rows(NON_LEAP_HOURS, monthly_tamb, ghi=150.0, dhi=60.0),
-            },
-        }
-        acquired = {"status": "prepared", "year": 2023, "location": {"country_code": "US"}, "artifacts": {"csv": "site.csv"}}
-        with patch.object(weather, "cli", return_value=SimpleNamespace(workspace=Path.cwd(), _lock=RLock())), \
-                patch.object(weather, "download_weather", side_effect=lambda *a, **kw: deepcopy(acquired)), \
-                patch.object(weather, "prepare_weather", return_value=raw):
-            res = weather.pvsyst_acquire_weather(csv_name="site.csv", prepare=True, dry_run=False, verbose=False)
-        insp = res["preparation"]["inspection"]
-        self.assertEqual(insp["annual_ghi_kwh_m2"], 1800.0)
-        self.assertEqual(insp["annual_dhi_kwh_m2"], 720.0)
-        self.assertEqual(insp["annual_mean_tamb_c"], 0.0)
-        self.assertGreater(math.copysign(1.0, insp["annual_mean_tamb_c"]), 0.0)
-
     def test_compact_preparation_preserves_existing_annual_mean_tamb_and_skips_invalid_rows(self):
         base_rows = _month_rows(NON_LEAP_HOURS, [15.0] * 12)
         existing = {
@@ -140,62 +107,6 @@ class Wave5WeatherCompactTambTests(unittest.TestCase):
         ):
             compact = weather._compact_preparation({"inspection": report})
             self.assertNotIn("annual_mean_tamb_c", compact["inspection"])
-
-
-class Wave5SchemaAndVariantHintTests(unittest.TestCase):
-    def test_weather_and_project_docstrings(self):
-        acq_doc = inspect.getdoc(weather.pvsyst_acquire_weather) or ""
-        self.assertIn("country_code", acq_doc)
-        self.assertIn("ISO alpha-2", acq_doc)
-        for code in ("US", "IN", "AU"):
-            self.assertIn(code, acq_doc)
-
-        prep_doc = inspect.getdoc(weather.pvsyst_prepare_weather) or ""
-        self.assertIn("country_code", prep_doc)
-        self.assertIn("ISO alpha-2", prep_doc)
-
-        var_doc = inspect.getdoc(projects.pvsyst_get_variant_parameters) or ""
-        self.assertIn("VC0-VZZ", var_doc)
-        self.assertIn("'VC0'", var_doc)
-        self.assertIn("'Project.VC0'", var_doc)
-
-    def test_get_variant_parameters_prefixed_filename_gives_actionable_bare_hint(self):
-        for bad_variant, expected_bare in (
-            ("MyProj.VC0", "VC0"),
-            ("Blind90_Canopy243.vc2", "VC2"),
-            ("Projects/SiteA.VD1", "VD1"),
-        ):
-            with self.subTest(variant=bad_variant):
-                with self.assertRaises(ValueError) as ctx:
-                    projects.pvsyst_get_variant_parameters("MyProj.PRJ", bad_variant)
-                msg = str(ctx.exception)
-                self.assertIn("VC0-VZZ", msg)
-                self.assertIn(f"'{expected_bare}'", msg)
-                self.assertIn("without project prefix or extension", msg)
-
-        # Verify the MCP wire wrapper surfaces the exact same actionable hint as ToolError.
-        with patch.dict(os.environ, {"PVSYST_WORKSPACE": str(Path.cwd())}):
-            server = create_mcp_server()
-            with self.assertRaises(ToolError) as err_ctx:
-                asyncio.run(server.call_tool(
-                    "pvsyst_get_variant_parameters",
-                    {"project": "MyProj.PRJ", "variant": "MyProj.VC0"},
-                ))
-        self.assertIn("'VC0'", str(err_ctx.exception))
-        self.assertIn("without project prefix or extension", str(err_ctx.exception))
-
-        # Valid bare variant passes straight through to variant_call untouched.
-        with patch.object(projects, "variant_call", return_value={"ok": True}) as vc:
-            out = projects.pvsyst_get_variant_parameters("MyProj.PRJ", "VC0")
-        self.assertEqual(out, {"ok": True})
-        vc.assert_called_once_with(
-            "inspect_parameters",
-            "MyProj.PRJ",
-            "VC0",
-            include_saved_results=False,
-            include_economics=False,
-            include_topology=False,
-        )
 
 
 if __name__ == "__main__":

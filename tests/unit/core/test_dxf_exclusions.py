@@ -29,74 +29,6 @@ from tests._fixtures import init_full_workspace
 from tests.unit.core.test_cad_pvc_dxf_import import CadWorkspace, _design_spec
 
 
-class ExclusionsUnitTests(unittest.TestCase):
-    def test_validate_exclusion_zones_and_rejections(self) -> None:
-        self.assertEqual(validate_exclusion_zones(None), [])
-        closed_dup = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]]
-        parsed = validate_exclusion_zones([closed_dup])
-        self.assertEqual(len(parsed), 1)
-        self.assertEqual(len(parsed[0]), 4)
-
-        bad_cases = [
-            "not-a-list",
-            [[[0, 0], [10, 0], [10, 10]]] * (MAX_EXCLUSION_ZONES + 1),
-            [[[0, 0], [10, 0]]],
-            [[[i, 0] for i in range(65)]],
-            [[[0, 0], [10, 0, 1], [10, 10]]],
-            [[[True, 0], [10, 0], [10, 10]]],
-            [[[float("nan"), 0], [10, 0], [10, 10]]],
-            [[[0, 0], [5, 0], [10, 0]]],  # collinear zero area
-        ]
-        for bad in bad_cases:
-            with self.subTest(bad=str(bad)[:40]):
-                with self.assertRaises(ValueError):
-                    validate_exclusion_zones(bad)
-
-    def test_point_in_polygon_and_rect_overlap(self) -> None:
-        u_poly = [(0.0, 0.0), (30.0, 0.0), (30.0, 20.0), (20.0, 20.0), (20.0, 5.0), (10.0, 5.0), (10.0, 20.0), (0.0, 20.0)]
-        self.assertTrue(point_in_polygon(5.0, 10.0, u_poly))
-        self.assertTrue(point_in_polygon(0.0, 10.0, u_poly))  # boundary
-        self.assertFalse(point_in_polygon(15.0, 10.0, u_poly))  # open interior bay
-
-        # Exact touching edge allowed, overlap > tol detected, including UTM scale
-        rect_poly = [(20.0, 0.0), (30.0, 0.0), (30.0, 10.0), (20.0, 10.0)]
-        self.assertFalse(rect_overlaps_polygon(10.0, 20.0, 0.0, 10.0, rect_poly))
-        self.assertTrue(rect_overlaps_polygon(10.0, 20.01, 0.0, 10.0, rect_poly))
-        self.assertTrue(rect_overlaps_polygon(15.0, 35.0, 2.0, 8.0, [(22.0, 0.0), (28.0, 0.0), (28.0, 10.0), (22.0, 10.0)]))
-
-        utm_poly = [(500020.0, 4500000.0), (500030.0, 4500000.0), (500030.0, 4500010.0), (500020.0, 4500010.0)]
-        self.assertFalse(rect_overlaps_polygon(500010.0, 500020.0, 4500000.0, 4500010.0, utm_poly))
-        self.assertTrue(rect_overlaps_polygon(500010.0, 500020.05, 4500000.0, 4500010.0, utm_poly))
-
-        # Consistent unshrunk-box overlap semantics (touching=False, tiny interior overlap/corner poke=True)
-        self.assertFalse(rect_overlaps_polygon(10.0, 20.0, 0.0, 10.0, rect_poly, tol=0.0))
-        self.assertTrue(rect_overlaps_polygon(10.0, 20.001, 0.0, 10.0, rect_poly))
-        self.assertFalse(rect_overlaps_polygon(10.0, 20.001, 0.0, 10.0, rect_poly, tol=0.05))
-        self.assertTrue(rect_overlaps_polygon(10.0, 20.005, 0.0, 10.0, [(20.0, 4.0), (25.0, 4.0), (25.0, 6.0), (20.0, 6.0)]))
-        # Concave U-poly: open bay allowed, overlapping arms rejected
-        self.assertFalse(rect_overlaps_polygon(10.0, 20.0, 5.0, 15.0, u_poly))
-        self.assertTrue(rect_overlaps_polygon(9.99, 20.0, 5.0, 15.0, u_poly))
-
-    def test_interval_subtraction_trapezoid_slab_cases(self) -> None:
-        # 1. Small pad completely inside band (y0=0, y1=10)
-        pad = [(12.0, 3.0), (18.0, 3.0), (18.0, 7.0), (12.0, 7.0)]
-        self.assertEqual(subtract_exclusions_from_intervals([(0.0, 40.0)], [pad], 0.0, 10.0), [(0.0, 12.0), (18.0, 40.0)])
-
-        # 2. Diagonal road crossing band y0=0..10: swept shadow [15, 25]
-        road = [(15.0, 0.0), (18.0, 0.0), (25.0, 10.0), (22.0, 10.0)]
-        self.assertEqual(subtract_exclusions_from_intervals([(0.0, 40.0)], [road], 0.0, 10.0), [(0.0, 15.0), (25.0, 40.0)])
-
-        # 3. Concave U-shape: open bay [10, 20] stays open when band is in y=[8, 18], blocked when band hits bottom y=[0, 10]
-        u_poly = [(0.0, 0.0), (30.0, 0.0), (30.0, 20.0), (20.0, 20.0), (20.0, 5.0), (10.0, 5.0), (10.0, 20.0), (0.0, 20.0)]
-        self.assertEqual(polygon_x_shadow_in_band(u_poly, 8.0, 18.0), [(0.0, 10.0), (20.0, 30.0)])
-        self.assertEqual(polygon_x_shadow_in_band(u_poly, 0.0, 10.0), [(0.0, 30.0)])
-
-        # 4. Overlapping exclusions + zero-height band (y0 == y1)
-        ex1 = [(10.0, 0.0), (20.0, 0.0), (20.0, 10.0), (10.0, 10.0)]
-        ex2 = [(15.0, 2.0), (25.0, 2.0), (25.0, 8.0), (15.0, 8.0)]
-        self.assertEqual(subtract_exclusions_from_intervals([(0.0, 40.0)], [ex1, ex2], 5.0, 5.0), [(0.0, 10.0), (25.0, 40.0)])
-
-
 def _lwpoly(layer, points, *, elevation=None):
     lines = ["0", "LWPOLYLINE", "8", layer, "90", str(len(points)), "70", "1"]
     if elevation is not None:
@@ -119,7 +51,6 @@ class DxfBlocksAndCurvesTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.ws = init_full_workspace(Path(self._tmp.name))
         self.components = ComponentStore(self.ws)
-
     def test_obstacle_overflow_63_64_65_and_inline_merge_rejects(self):
         boundary = _lwpoly("BOUNDARY", [(0, 0), (200, 0), (200, 200), (0, 200)])
         obstacles = [_lwpoly("OBSTACLE", [(left, 0), (left + 1, 0), (left + 1, 1), (left, 1)], elevation=5.0)
@@ -556,58 +487,6 @@ class ThreeScopeExclusionLayoutTests(CadWorkspace):
                     f"{scope} table {tbl['name']} [{u0:.2f},{u1:.2f}]x[{v0:.2f},{v1:.2f}] overlaps exclusion #{e_idx}",
                 )
 
-    def test_carving_and_backward_compat_across_all_three_scopes(self) -> None:
-        site = [[0.0, 0.0], [90.0, 0.0], [90.0, 70.0], [0.0, 70.0]]
-        pad = [[38.0, 26.0], [52.0, 26.0], [52.0, 42.0], [38.0, 42.0]]
-        diag_road = [[18.0, 0.0], [23.0, 0.0], [35.0, 70.0], [30.0, 70.0]]
-        u_shape = [[62.0, 12.0], [82.0, 12.0], [82.0, 36.0], [76.0, 36.0], [76.0, 20.0], [68.0, 20.0], [68.0, 36.0], [62.0, 36.0]]
-        excls = [pad, diag_road, u_shape]
-
-        # 1. ground_sheds (with rotated azimuth=15 deg)
-        shed_base = plan_ground_polygon_layout(
-            site, tilt_deg=20.0, azimuth_deg=15.0, pitch_m=8.0, module_width_m=1.052, module_length_m=2.131,
-            module_rows=2, setback_m=1.0, max_table_columns=30,
-        )
-        shed_carved = plan_ground_polygon_layout(
-            site, tilt_deg=20.0, azimuth_deg=15.0, pitch_m=8.0, module_width_m=1.052, module_length_m=2.131,
-            module_rows=2, setback_m=1.0, max_table_columns=30, exclusion_zones=excls,
-        )
-        self.assertEqual(shed_base["exclusion_zone_count"], 0)
-        self.assertEqual(shed_carved["exclusion_zone_count"], 3)
-        self.assertLess(shed_carved["total_modules"], shed_base["total_modules"])
-        self._assert_zero_table_overlap(shed_carved["tables"], excls, scope="ground_sheds", proj_depth=shed_carved["proj_depth_m"])
-
-        # 2. ground_tracker (with axis_azimuth_deg=-10 deg & integer string divisibility n_mod_serie=10, 2P -> mult 5)
-        trk_base = plan_tracker_polygon_layout(
-            site, axis_azimuth_deg=-10.0, pitch_ew_m=8.0, module_width_m=1.052, module_length_m=2.131,
-            module_rows=2, setback_m=1.0, max_table_columns=30, n_mod_serie=10,
-        )
-        trk_carved = plan_tracker_polygon_layout(
-            site, axis_azimuth_deg=-10.0, pitch_ew_m=8.0, module_width_m=1.052, module_length_m=2.131,
-            module_rows=2, setback_m=1.0, max_table_columns=30, n_mod_serie=10, exclusion_zones=excls,
-        )
-        self.assertLess(trk_carved["total_modules"], trk_base["total_modules"])
-        self.assertTrue(all(t["module_columns"] % 5 == 0 and t["module_count"] % 10 == 0 for t in trk_carved["tables"]))
-        self._assert_zero_table_overlap(trk_carved["tables"], excls, scope="ground_tracker")
-
-        # 3. ground_dome
-        _, dome_base = build_dome_3d_shading(
-            site_polygon=site, terrain_mesh=None, terrain_opts=None, shed_count=4, pitch_m=6.0, tilt_deg=10.0,
-            azimuth_deg=90.0, base_slope_deg=0.0, top_spacing_m=0.2, module_rows=1, module_columns=20,
-            module_width_m=1.052, module_length_m=2.131, module_name="Bifi", module_orient="moPortrait",
-            spacing_x_m=0.02, spacing_y_m=0.02, setback_m=1.0, ground_clearance_m=0.5, max_table_columns=25,
-        )
-        _, dome_carved = build_dome_3d_shading(
-            site_polygon=site, terrain_mesh=None, terrain_opts=None, shed_count=4, pitch_m=6.0, tilt_deg=10.0,
-            azimuth_deg=90.0, base_slope_deg=0.0, top_spacing_m=0.2, module_rows=1, module_columns=20,
-            module_width_m=1.052, module_length_m=2.131, module_name="Bifi", module_orient="moPortrait",
-            spacing_x_m=0.02, spacing_y_m=0.02, setback_m=1.0, ground_clearance_m=0.5, max_table_columns=25,
-            exclusion_zones=excls,
-        )
-        self.assertLess(dome_carved["total_modules"], dome_base["total_modules"])
-        dome_depth = dome_footprint_depth_m(1 * 2.131, 10.0, 0.2)
-        self._assert_zero_table_overlap(dome_carved["tables"], excls, scope="ground_dome", proj_depth=dome_depth)
-
     def test_end_to_end_prepare_with_dxf_and_inline_exclusions_all_three_scopes(self) -> None:
         # DXF with BLOCK/INSERT transformer pad + circular pond + outer boundary
         dxf_tmpl = "\n".join([
@@ -712,35 +591,6 @@ class ThreeScopeExclusionLayoutTests(CadWorkspace):
             dome_ex, scope="ground_dome", proj_depth=dome_lay["dome_footprint_depth_m"],
         )
         self.assertTrue(self.store.validate_structure("DomeEx.PRJ", "VC0")["valid"])
-
-
-class ValidationSchemaAndBudgetTests(unittest.TestCase):
-    def test_schema_validation_guards_and_budget(self) -> None:
-        ex = [[[1.0, 1.0], [5.0, 1.0], [5.0, 5.0], [1.0, 5.0]]]
-        req = SingleDesignRequest(
-            scope="ground_sheds", new_project="ExVal.PRJ", year=2023, target_dc_kw=50.0, tilt=20.0, azimuth=0.0,
-            ground_layout={"model_mode": "3d", "site_polygon": [[0, 0], [40, 0], [40, 30], [0, 30]], "exclusion_zones": ex},
-        )
-        issues: list[dict] = []
-        validate_utility_spec(req.model_dump(exclude_none=True), "ground_sheds", issues)
-        self.assertEqual(issues, [])
-
-        # Reject invalid/incompatible combinations
-        bad_layouts = [
-            {"model_mode": "unlimited", "site_polygon": [[0, 0], [40, 0], [40, 30], [0, 30]], "exclusion_zones": ex},
-            {"sub_orientations": [{"tilt": 20.0, "azimuth": 0.0, "weight": 1.0}], "exclusion_zones": ex},
-            {"pvc_name": "Plant.pvc", "exclusion_zones": ex},
-            {"exclusion_zones": ex},  # missing site_polygon or dxf_name
-            {"site_polygon": [[0, 0], [40, 0], [40, 30], [0, 30]], "exclusion_zones": [[[0, 0], [5, 0], [10, 0]]]},
-        ]
-        for gl in bad_layouts:
-            bad_issues: list[dict] = []
-            validate_utility_spec({"scope": "ground_sheds", "tilt": 20.0, "azimuth": 0.0, "ground_layout": gl}, "ground_sheds", bad_issues)
-            self.assertTrue(bad_issues, f"Expected validation rejection for {gl}")
-
-        # Verify strict schema accepts GroundLayoutRequest with exclusion_zones
-        gl_model = GroundLayoutRequest(site_polygon=[[0, 0], [20, 0], [20, 20], [0, 20]], exclusion_zones=ex)
-        self.assertEqual(gl_model.exclusion_zones, ex)
 
 
 if __name__ == "__main__":

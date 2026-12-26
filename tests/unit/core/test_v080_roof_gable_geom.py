@@ -80,12 +80,3 @@ class GableGeometryTests(unittest.TestCase):
             change(c)
             with self.subTest(match=match), self.assertRaisesRegex(ValueError, match):
                 prepare_planes(c, None)
-
-    def test_original_coplanar(self):
-        c = config()
-        for p in c["planes"]:
-            p.update(roof_tilt_deg=0, roof_azimuth_deg=0)
-        planes, pivot = prepare_planes(c, None)
-        self.assertEqual(pivot, (5, 0))
-        self.assertFalse(any("gable" in p for p in planes))
-        self.assertEqual([p["roof"]["exclusion_zones"] for p in planes], [[], []])

@@ -344,15 +344,6 @@ def sweep_spot_bess_batch_opt(
             compute_demand_charge_savings=compute_demand_charge_savings, stack_cfg=stack_cfg,
             project_life_years=project_life_years,
         )
-        if sp_res is None:
-            sp_res = [
-                simulate_spot_dp_dispatch(
-                    series=series, bess_kwh=bk, pcs_kw=pk, strategy=st, tariff=tariff,
-                    bess_params=bess_params, compute_demand_charge_savings=compute_demand_charge_savings,
-                    stack_cfg=stack_cfg, allow_grid_override=ag,
-                )
-                for bk, pk, st, ag in sp_jobs
-            ]
         for i, r in zip(sp_idx, sp_res):
             out[i] = r
         return out  # type: ignore[return-value]

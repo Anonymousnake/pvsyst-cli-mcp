@@ -17,9 +17,21 @@ from tests.unit.workflows import test_optimize as fixtures
 from tests.unit.workflows.test_v078_study_jobs import stage2
 
 
+def completed_study(workspace, job):
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        item = jobs.poll_feasibility_job(workspace, job_id=job["job_id"])
+        if item["job_status"] == "completed":
+            return item["result"]
+        if item["job_status"] not in ("queued", "running"):
+            raise AssertionError(item)
+        time.sleep(.02)
+    raise AssertionError("Background study did not finish")
+
+
 class HouseStudyTests(unittest.TestCase):
-    def setUp(self):
-        fixtures.FeasibilityStudyTests.setUp(self)
+    def setUp(self, *, days=365):
+        fixtures.FeasibilityStudyTests.setUp(self, days=days)
         self.manifest = self.root / "Results" / "BessOpt_house_task.json"
         self.record = {"status": "completed", "phase": "completed", "native_consumption_verified": True,
                        "request": {"new_project": "BessOpt.PRJ"}, "variant": "VC0",
@@ -155,14 +167,7 @@ class HouseStudyTests(unittest.TestCase):
                 submit({**spec, "study_name": "Another"})
         finally:
             gate.set()
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            polled = jobs.poll_feasibility_job(self.root, job_id=job["job_id"])
-            if polled["job_status"] not in ("queued", "running"):
-                self.assertEqual(polled["result"]["house_run_binding"]["csv_name"], self.base_csv.name)
-                self.assertTrue((self.root / "Results" / "shared.html").is_file())
-                break
-            time.sleep(0.02)
-        else:
-            self.fail("Background study never completed")
+        result = completed_study(self.root, job)
+        self.assertEqual(result["house_run_binding"]["csv_name"], self.base_csv.name)
+        self.assertTrue((self.root / "Results" / "shared.html").is_file())
 

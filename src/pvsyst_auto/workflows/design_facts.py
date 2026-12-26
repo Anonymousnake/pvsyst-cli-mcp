@@ -31,15 +31,16 @@ from pvsyst_auto.workflows._source_wiring import merge_trackers
 _AREA_M2_VALUE = re.compile(rf"(?P<number>{_NUMBER})\s*(?P<unit>m2)", re.I | re.ASCII)
 _FEEDER = re.compile(rf"({_TAG})/MPPT ({_TAG}): ([1-9]|[1-5][0-9]|6[0-4])", re.I)
 _LINK_FIELDS = {"string_connection", "feeder_summary"}
+_FACT_LABELS = {**{name: name for name in _LINK_FIELDS | {"module.file_name", "inverter.file_name"} | INTAKE_FIELDS}, **_LABELS}
 
 
 def _field(record):
-    label = _key(record.label)
+    label = record.label_key
     if record.rating_evidence and EFFICIENCY_FIELD.fullmatch(label):
         return label
     if label in _INHERITED_MODEL_FIELDS and record.equipment:
         label = f"{record.equipment}.{label}"
-    return _LABELS.get(label, label if label in _LINK_FIELDS | {"module.file_name", "inverter.file_name"} | INTAKE_FIELDS else None)
+    return _FACT_LABELS.get(label)
 
 
 def _value(field, raw):
@@ -135,8 +136,8 @@ def _collect(workspace, config, report, *, document_blocks=None):
                 for record in collect_records(block, source, effective, report):
                     if len(entries) + len(rows) >= _MAX_RECORDS:
                         raise ValueError("Source set exceeds the 6,000-record limit")
-                    rows.append(record)
-            entries.extend((source, row) for row in rows)
+                    rows.append((source, record))
+            entries.extend(rows)
             if source.format in ('txt', 'csv', 'text'):
                 documents.extend((source, block) for block in blocks)
         except FileNotFoundError:
@@ -153,8 +154,12 @@ def _collect(workspace, config, report, *, document_blocks=None):
     return entries
 
 
+def _groups(rows):
+    return {_key(row.group): row.group for _, row in rows if row.group and _field(row)}
+
+
 def _selection(config, spec, report, rows):
-    groups = {_key(row.group): row.group for _, row in rows if row.group and _field(row)}
+    groups = _groups(rows)
     report['groups'] = sorted(groups.values(), key=_key)
     group = _key(config.get("group")) if config.get("group") else None
     if group is None and len(groups) == 1:
@@ -170,7 +175,7 @@ def _selection(config, spec, report, rows):
     installed = bind_installations(rows, report)
     selection = {"group": groups.get(group)}
     for role in _EQUIPMENT:
-        incoming = (spec.get(role) or {}).get("model") if isinstance(spec.get(role) or {}, dict) else None
+        incoming = _get(spec, f"{role}.model")
         chosen = config.get(f"{role}_model")
         if chosen and incoming and not _same(chosen, incoming):
             _issue(report, f"{role}.model", "Explicit spec and source model selector disagree")
@@ -189,7 +194,7 @@ def _selection(config, spec, report, rows):
                     pdf_models[_key(model)] = model, source.entry["id"], row.block.page, row.line
             else:
                 models[_key(model)] = model
-                catalogue |= "header_line" in dict(row.rating_evidence)
+                catalogue |= "header_line" in row.metadata
         exact = chosen or incoming
         if role in installed:
             if len(installed[role]) > 1:
@@ -230,14 +235,14 @@ def _records_to_facts(report, selection, rows):
         field = _field(row)
         if field in ("module.model", "inverter.model"):
             role = field.split(".")[0]
-            local_models[(source.entry["id"], row.group, role)][_key(row.value)] = row.value
-            metadata = dict(row.rating_evidence)
-            if metadata.get("installed"):
-                installed[role].add(_key(row.value))
+            identity = _key(row.value)
+            local_models[(source.entry["id"], row.group, role)][identity] = row.value
+            if row.metadata.get("installed"):
+                installed[role].add(identity)
             elif (source.entry["kind"] == "datasheet" or source.entry.get("equipment") or source.format in {"pan", "ond"}
                   or row.column) and not superseded(source.entry):
-                suppliers[source.entry["id"], role].add(_key(row.value))
-            if "header_line" in metadata and _same(row.value, selection.get(role)):
+                suppliers[source.entry["id"], role].add(identity)
+            if "header_line" in row.metadata and _same(row.value, selection.get(role)):
                 selected_catalogues.add(role)
         if row.model and row.equipment:
             local_models[(source.entry["id"], row.group, row.equipment)][_key(row.model)] = row.model
@@ -260,12 +265,12 @@ def _records_to_facts(report, selection, rows):
                 model = row.value
             elif model is None and len(known) == 1:
                 model = next(iter(known.values()))
-            evidence = dict(row.rating_evidence)
-            registry = (evidence.get("installed") or role in selected_catalogues and evidence.get("identity_register")
+            if model is None:
+                _question(report, field, f"Identify the exact equipment model for {source.entry['id']}, line {row.line}.")
+                continue
+            registry = (row.metadata.get("installed") or role in selected_catalogues and row.metadata.get("identity_register")
                         or field == f"{role}.model" and (source.entry["id"], role) in unmatched)
-            if model is None or not registry and not _same(model, selection.get(role)):
-                if model is None:
-                    _question(report, field, f"Identify the exact equipment model for {source.entry['id']}, line {row.line}.")
+            if not registry and not _same(model, selection.get(role)):
                 continue
         where = source.evidence(row)
         where["label"] = row.label[:160]
@@ -789,8 +794,6 @@ def _apply_values(spec, config, report, values):
         return
     direct = {"year", "tilt", "azimuth", "losses.dc_wiring_loss_pct"}
     for field, fact in values.items():
-        if field == "ambiguous_capacity_kw":
-            continue
         if field in direct or field.startswith("weather."):
             if field == "azimuth" and isinstance(spec.get("azimuth"), (int, float)) and abs(spec["azimuth"]) == abs(fact["value"]) == 180:
                 continue

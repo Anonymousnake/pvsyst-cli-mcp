@@ -7,8 +7,8 @@ from pvsyst_auto.engineering._roof_electrical_bom import compute_roof_electrical
 
 
 class RoofElectricalBomTests(unittest.TestCase):
-    def _result(self):
-        return compute_roof_electrical_bom(
+    def test_geometry_basis_routes_and_plant_totals(self):
+        result = compute_roof_electrical_bom(
             orientations=[
                 {"id": "east", "origin_m": [0.0, 0.0, 6.0], "inverter_position": [0.0, -2.0, 5.5]},
                 {"id": "west", "origin_m": [20.0, 0.0, 6.0], "inverter_position": [20.0, -2.0, 5.5]},
@@ -27,8 +27,6 @@ class RoofElectricalBomTests(unittest.TestCase):
             options={"dc_operating_temp_c": 70.0, "dc_section_mm2": 4.0},
         )
 
-    def test_geometry_basis_routes_and_plant_totals(self):
-        result = self._result()
         self.assertEqual(result["basis"], "geometry_3d_manhattan")
         self.assertEqual({row["orientation_id"] for row in result["orientations"]}, {"east", "west"})
         self.assertEqual(len(result["routes"]), 2)
@@ -36,8 +34,8 @@ class RoofElectricalBomTests(unittest.TestCase):
         self.assertGreater(result["plant_totals"]["weighted_dc_ohmic_loss_pct"], 0.0)
         self.assertEqual(result["bom_items"][0]["unit"], "m")
 
-    def test_iec_temperature_resistivity(self):
-        result = self._result()
+        total = sum(route["length_1way_m"] * route["string_count"] * 2 for route in result["routes"])
+        self.assertAlmostEqual(result["total_dc_cable_m"], total, places=8)
         expected = 0.017241 * (1.0 + 0.00393 * 50.0)
         self.assertAlmostEqual(result["rho_ohm_mm2_m"], expected, places=12)
         self.assertTrue(all(math.isfinite(route["loss_w"]) for route in result["routes"]))
@@ -48,11 +46,6 @@ class RoofElectricalBomTests(unittest.TestCase):
                 orientations=[{"id": "bad", "origin_m": [float("nan"), 0.0, 0.0]}],
                 subarrays=[{"subarray_id": "S", "orientation_id": "bad", "n_string_ch": 1}],
             )
-
-    def test_two_conductor_bom_quantity(self):
-        result = self._result()
-        total = sum(route["length_1way_m"] * route["string_count"] * 2 for route in result["routes"])
-        self.assertAlmostEqual(result["total_dc_cable_m"], total, places=8)
 
 
 if __name__ == "__main__":

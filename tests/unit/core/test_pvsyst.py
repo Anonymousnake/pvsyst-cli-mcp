@@ -116,12 +116,6 @@ class PVsystTests(unittest.TestCase):
             return subprocess.CompletedProcess([], 0, "Conversion ended successfully...", "")
         with patch.object(self.client, "_run", side_effect=run): self.assertEqual(self.client.convert_meteo(*inputs, target), target)
         with self.assertRaises(ValueError): self.client.convert_meteo(*inputs, target, timeshift=31)
-    def test_mcp_project_listing_and_path_confinement(self):
-        server._cli = self.client
-        self.assertEqual(api_projects.pvsyst_list_projects(), ["Example.PRJ"])
-        with self.assertRaises(ValueError): server.workspace_path("Results", "..\\secret.csv", ".csv")
-        with self.assertRaises(ValueError): server.workspace_path("Results", "../secret.csv", ".csv")
-        with self.assertRaises(ValueError): server.workspace_path("Results", "C:\\secret.csv", ".csv")
     def test_mcp_single_run_bare_csv_name_and_no_overwrite(self):
         server._cli = self.client
         target = self.workspace / "Results" / "single_run.csv"
@@ -140,17 +134,6 @@ class PVsystTests(unittest.TestCase):
                         "Example.PRJ", "VC0", sfi_name="demo.sfi",
                         csv_name="single_run.csv")
                 command.assert_called_once()
-    def test_mcp_single_run_csv_name_validation(self):
-        server._cli = self.client
-        target = self.workspace / "Results"
-        self.assertEqual(server.simulation_csv_path("run01"), target / "run01.csv")
-        self.assertEqual(server.simulation_csv_path("run01.CSV"), target / "run01.CSV")
-        self.assertIsNone(server.simulation_csv_path(""))
-        for name in ("run01.pdf", "run01.", ".", "..", "../escape", "..\\escape",
-                     "C:\\escape", "/escape", "../escape.csv", "..\\escape.csv"):
-            with self.subTest(name=name):
-                with self.assertRaises(ValueError): server.simulation_csv_path(name)
-        self.assertFalse((self.workspace / "escape.csv").exists())
     def test_old_cli_rejects_new_options_before_launch(self):
         with patch.object(self.client, "_run") as command:
             with self.assertRaisesRegex(PVsystError, "lacks run-simulation --time-step"):
@@ -159,26 +142,6 @@ class PVsystTests(unittest.TestCase):
                                            time_step="subhour")
             command.assert_not_called()
             self.assertFalse((self.workspace / "Results" / "new.csv").exists())
-    def test_invalid_date_rejected_before_invocation(self):
-        with patch.object(self.client, "_run") as command:
-            with self.assertRaisesRegex(ValueError, "Invalid calendar date"):
-                self.client.run_simulation("Example.PRJ", "VC0", sfi=self.sfi,
-                                           out_csv=self.workspace / "Results" / "new.csv",
-                                           start_date="1990.13.40")
-            command.assert_not_called()
-        server._cli = self.client
-        target = self.workspace / "Results" / "new.csv"
-        with patch.object(self.client, "license_info", return_value={"status": "UNSPECIFIED"}), patch.object(self.client, "_run") as command:
-            for updates, message in (({"start_date": "1990-01-01"}, "Date must use"),
-                                     ({"start_date": "1990.13.40"}, "Invalid calendar date"),
-                                     ({"time_step": "subhour"}, "lacks run-simulation --time-step"),
-                                     ({"csv_name": "../escape.csv"}, "filename")):
-                with self.assertRaisesRegex(server.ToolError, message):
-                    asyncio.run(server.mcp.call_tool("pvsyst_run_simulation", {
-                        "project": "Example.PRJ", "variant": "VC0", "sfi_name": "demo.sfi",
-                        "csv_name": "new.csv", **updates}))
-                self.assertFalse(target.exists())
-            command.assert_not_called()
     def test_new_cli_optional_simulation_flags(self):
         self.client._help_cache["run-simulation"] += (
             " --time-step|-ts: --site|-s: --synthetic-weatherdata-generation|-swg "
@@ -301,55 +264,6 @@ class PVsystTests(unittest.TestCase):
             with patch.object(self.client, "_run", return_value=subprocess.CompletedProcess(
                     [], 0, "Loading workspace failed", "")):
                 with self.assertRaises(PVsystError): self.client.run_simulation("Example.PRJ", "VC0", batch_params=batch)
-    def test_comma_batch_hourly_and_minute_energy(self):
-        batch_file = self.workspace / "Results" / "batch_hourly.csv"
-        batch_file.write_text(CSV_TEXT.replace(";", ",").replace("    ,kW,ratio", "    ,W,ratio"),
-                              encoding="utf-8")
-        parsed = list(iter_result_csv(batch_file))
-        self.assertEqual(len(parsed), 2)
-        self.assertEqual(parsed[0][0][1], "E_Grid")
-        self.assertEqual(result_units(batch_file)["E_Grid"], "W")
-        self.assertAlmostEqual(summarize_results(batch_file, ("E_Grid",))["summary"]["E_Grid"]["energy_kwh"], 0.0045)
-        minute_file = self.workspace / "Results" / "minute.csv"
-        minute_file.write_text(CSV_TEXT + "01/01/90 01:01;60;0.8\n", encoding="utf-8")
-        self.assertIsNone(summarize_results(minute_file, ("E_Grid",))["summary"]["E_Grid"]["energy_kwh"])
-        minute_file.write_text(CSV_TEXT.split("01/01/90 00:00")[0] +
-                               "01/01/90 00:00;60;0.8\n"
-                               "01/01/90 00:01;60;0.8\n"
-                               "01/01/90 00:02;60;0.8\n", encoding="utf-8")
-        minute_summary = summarize_results(minute_file, ("E_Grid",))
-        self.assertEqual(minute_summary["step_minutes"], 1)
-        self.assertAlmostEqual(minute_summary["summary"]["E_Grid"]["energy_kwh"], 3)
-        server._cli = self.client
-        report = api_results.pvsyst_read_results("minute.csv")
-        self.assertEqual(report["step_minutes"], 1)
-        self.assertAlmostEqual(report["summary"]["E_Grid"]["energy_kwh"], 3)
-        with self.assertRaisesRegex(ValueError, "Choose columns from"): summarize_results(minute_file, ("not_a_column",))
-        bad_header = self.workspace / "Results" / "missing_sep.csv"
-        bad_header.write_text("date\n01/01/90 00:00\n", encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "Missing SFI result header"): list(iter_result_csv(bad_header))
-        with self.assertRaises(ValueError): api_results.pvsyst_read_results("batch_hourly.csv", folder="../outside")
-    def test_monthly_weather_and_create_site(self):
-        self.client._help_cache["create-site"] = "--site-name|-sn:\n --weather-data-file|-wdf:"
-        monthly = build_monthly_weather_csv(self.workspace / "Meteo" / "monthly.csv",
-                                            [100.0] * 12, [20.0] * 12)
-        self.assertEqual(len(monthly.read_text(encoding="utf-8").splitlines()), 14)
-        target = self.workspace / "Sites" / "site.sit"
-        def run(*args):
-            self.assertIn("-lat:19.7", args)
-            self.assertIn("-lon:-155.0", args)
-            self.assertIn("-tz:-10", args)
-            target.write_text("PVObject_=pvSite", encoding="utf-8")
-            return subprocess.CompletedProcess([], 0, "File created successfully", "")
-        with patch.object(self.client, "_run", side_effect=run):
-            self.assertEqual(self.client.create_site("Test Site", 19.7, -155.0,
-                                                      monthly, target, timezone=-10), target)
-        with self.assertRaises(ValueError):
-            build_monthly_weather_csv(self.workspace / "Meteo" / "bad.csv",
-                                      [100.0] * 11, [20.0] * 12)
-        with self.assertRaises(ValueError):
-            self.client.create_site("Bad", 100.0, 0, monthly,
-                                    self.workspace / "Sites" / "bad.sit")
     def test_export_logs_and_bounded_rows(self):
         folder = self.workspace / "Results"
         def run(*args):
@@ -386,45 +300,6 @@ class PVsystTests(unittest.TestCase):
             target.unlink(missing_ok=True)
             self.assertEqual(self.client.list_variants("Example.PRJ"), ["VC0"])
             with patch.object(self.client, "_run", side_effect=run): self.client.run_simulation("Example.PRJ", req, sfi=self.sfi, out_csv=target)
-    def test_batch_summary_matching(self):
-        self.client._help_cache["run-simulation"] += "\n --batch-params-file|-bpf:"
-        batch_dir, hourly_dir = self.workspace / "UserBatch", self.workspace / "UserHourly"
-        batch_dir.mkdir()
-        hourly_dir.mkdir()
-        batch = batch_dir / "batch_params.CSV"
-        batch.write_text("Ident;Create hourly\nSIM_1;one.CSV\n", encoding="utf-8")
-        def writes(summary):
-            def run(*args):
-                (batch_dir / summary).write_text("Ident;Create hourly;Error;E_Grid;PR\nSIM_1;one.CSV;;12;0.7\n", encoding="utf-8")
-                (hourly_dir / "one.CSV").write_text(CSV_TEXT, encoding="utf-8")
-                return subprocess.CompletedProcess([], 0, "Simulation done in 0min 1sec", "")
-            return run
-        with patch.object(self.client, "_run", side_effect=writes("other_Results.CSV")):
-            with self.assertRaisesRegex(PVsystError, "batch_Results.CSV"): self.client.run_simulation("Example.PRJ", "VC0", batch_params=batch)
-        (hourly_dir / "one.CSV").unlink()
-        with patch.object(self.client, "_run", side_effect=writes("batch_Results.CSV")):
-            result = self.client.run_simulation("Example.PRJ", "VC0", batch_params=batch)
-        self.assertEqual(Path(result["batch_summary"]).name, "batch_Results.CSV")
-        # Quiet batch runs must still forward native refusal text
-        (hourly_dir / "one.CSV").unlink(missing_ok=True)
-        (batch_dir / "batch_Results.CSV").unlink(missing_ok=True)
-        refusal_out = (
-            "Simulation cannot be run.\n"
-            "The hourly load cannot be used with the Peak Shaving strategy.\n"
-        )
-        for level in (0, 2):
-            with self.subTest(log_level=level):
-                with patch.object(
-                    self.client, "_run",
-                    return_value=subprocess.CompletedProcess([], 0, refusal_out, ""),
-                ):
-                    with self.assertRaises(PVsystError) as caught:
-                        self.client.run_simulation(
-                            "Example.PRJ", "VC0", batch_params=batch, log_level=level,
-                        )
-                self.assertIn("batch_Results.CSV", str(caught.exception))
-                self.assertIn("Simulation cannot be run.", str(caught.exception))
-                self.assertIn("Peak Shaving", str(caught.exception))
     def test_batch_hourly_symlink_cannot_escape_workspace(self):
         self.client._help_cache["run-simulation"] += "\n --batch-params-file|-bpf:"
         (self.workspace / "UserBatch").mkdir()
@@ -507,18 +382,6 @@ class PVsystTests(unittest.TestCase):
                     self.assertRaises(ToolError) as raised:
                 asyncio.run(all_srv.call_tool("pvsyst_read_results", {"csv_name": "locked.csv"}))
             self.assertIn(message, str(raised.exception))
-    def test_centralized_version_allowlists_stay_explicit_and_reject_unverified(self):
-        from pvsyst_auto import validation as versions
-        for name in ("NATIVE_TEXT", "NATIVE_TEXT_OR_SEED", "CLI_TRACKING_BUILDS"):
-            value = getattr(versions, name)
-            self.assertIsInstance(value, tuple, name)
-            self.assertTrue(value and len(set(value)) == len(value), name)
-        self.assertTrue(set(versions.NATIVE_TEXT) < set(versions.NATIVE_TEXT_OR_SEED))
-        self.assertEqual(versions.NATIVE_TEXT, ("8.1.6", "8.1.7"))
-        self.assertIn("8.1.0", versions.NATIVE_TEXT_OR_SEED)
-        self.assertIn("PVsystCLI 8.1.7 (rev. 49382)", versions.CLI_TRACKING_BUILDS)
-        self.assertIn(versions.HEADLESS_RECORD_VERSION, versions.NATIVE_TEXT)
-        for token in ("8.1.5", "8.1.8", "8.2.0", "9.0.0"): self.assertNotIn(token, versions.NATIVE_TEXT_OR_SEED)
     def test_cli_control_chars_bool_guards_csv_encoding_headers_and_leap_day(self):
         import warnings
         from pvsyst_auto.native.cli import (
@@ -717,37 +580,6 @@ class PVsystTests(unittest.TestCase):
                     "Example.PRJ", "VC0", sfi=self.sfi,
                     out_csv=out_csv, report_pdf=out_pdf,
                 )
-    def test_e2e_ini_paths_and_plain_csv_helper(self):
-        import importlib.util
-        repo_root = Path(__file__).resolve().parents[3]
-        spec = importlib.util.spec_from_file_location(
-            "_e2e_full", repo_root / "tests" / "e2e" / "test_mcp_full_workflows_e2e.py"
-        )
-        e2e_full = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(e2e_full)
-        with patch.dict(os.environ, {"LOCALAPPDATA": ""}, clear=False):
-            expected_local = Path.home() / "AppData" / "Local"
-            self.assertEqual(
-                e2e_full._ini_paths()[0],
-                expected_local / "PVsyst" / "8.1" / "Admin" / "PVsyst.ini",
-            )
-        case = e2e_full.RealMcpServerWorkflowsE2E("test_mcp_dc_cabling_unavail_and_storage_combo_e2e")
-        case.ws = self.workspace
-        ok_csv = self.workspace / "Results" / "e2e_ok.csv"
-        ok_csv.write_text(
-            "date;EArray;E_Grid\n;kW;kW\n01/01/90 00:00;0;0\n01/01/90 01:00;5;4.5\n",
-            encoding="utf-8",
-        )
-        case._assert_plain_csv_result({
-            "csv": str(ok_csv), "pdf": None, "batch_summary": None,
-            "batch_runs": None, "batch_hourly": [], "seconds": 1,
-        }, "e2e_ok.csv")
-        for bad in (
-            {"csv": str(ok_csv), "pdf": "extra.pdf", "batch_hourly": []},
-            {"csv": str(ok_csv), "batch_hourly": ["x.csv"]},
-            {"csv": str(self.workspace / "Results" / "other.csv"), "batch_hourly": []},
-        ):
-            with self.assertRaises(AssertionError): case._assert_plain_csv_result(bad, "e2e_ok.csv")
 class FileioTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -1058,48 +890,4 @@ class CliTransientRetryAndResourcesTests(unittest.TestCase):
             with self.assertRaisesRegex(PVsystError, "partial.*locked"):
                 pvsyst_run_simulation(project="Demo.PRJ", variant="VC0", csv_name="locked.csv", log_level=3)
         self.assertEqual(len(calls), 1)
-    def test_dynamic_mcp_workspace_resources_and_new_prompts(self) -> None:
-        from pvsyst_auto.api.context import mcp
-        (self.root / "Results" / "report_a.html").write_text("<html></html>", encoding="utf-8")
-        (self.root / "Results" / "run_a.csv").write_text("date;E_Grid\n", encoding="utf-8")
-        (self.root / "Projects" / "Demo.VD0").write_text("PVObject_=pvVCalcul\n", encoding="utf-8")
-        async def _check():
-            resources = await mcp.list_resources()
-            uris = {str(r.uri) for r in resources}
-            for expected in (
-                "pvsyst://guide/workflows",
-                "pvsyst://guide/variables",
-                "pvsyst://workspace/projects",
-                "pvsyst://workspace/components",
-                "pvsyst://workspace/results",
-            ):
-                self.assertIn(expected, uris)
-            prompts = await mcp.list_prompts()
-            p_names = {p.name for p in prompts}
-            self.assertIn("ci_bess_feasibility_study", p_names)
-            self.assertIn("optimize_bess_sizing", p_names)
-            # Unconfigured workspace returns graceful configured=False
-            with patch.dict(os.environ, {"PVSYST_WORKSPACE": ""}):
-                raw = await mcp.read_resource("pvsyst://workspace/projects")
-                payload = json.loads(raw[0].content)
-                self.assertFalse(payload["configured"])
-            # Configured workspace returns projects and results cleanly
-            with patch.dict(os.environ, {"PVSYST_WORKSPACE": str(self.root)}):
-                raw_proj = await mcp.read_resource("pvsyst://workspace/projects")
-                proj_data = json.loads(raw_proj[0].content)
-                self.assertTrue(proj_data["configured"])
-                demo = next(p for p in proj_data["projects"] if p["project"] == "Demo.PRJ")
-                self.assertIn("VC0", demo["variants"])
-                self.assertIn("VD0", demo["variants"])
-                raw_res = await mcp.read_resource("pvsyst://workspace/results")
-                res_data = json.loads(raw_res[0].content)
-                self.assertTrue(res_data["configured"])
-                names = {f["name"] for f in res_data["files"]}
-                self.assertIn("report_a.html", names)
-                self.assertIn("run_a.csv", names)
-                raw_comp = await mcp.read_resource("pvsyst://workspace/components")
-                comp_data = json.loads(raw_comp[0].content)
-                self.assertTrue(comp_data["configured"])
-                self.assertIn("PAN", comp_data["components"])
-        asyncio.run(_check())
 if __name__ == "__main__": unittest.main()

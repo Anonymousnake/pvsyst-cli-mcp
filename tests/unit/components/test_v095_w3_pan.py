@@ -67,34 +67,7 @@ def _preview(draft):
 
 
 class PanScopeTests(unittest.TestCase):
-    def test_all_auxiliary_columns_bind_to_the_selected_model(self):
-        draft = _draft(TABLE)
-        self.assertEqual(draft["status"], "ready", draft["metadata"])
-        self.assertEqual(draft["metadata"]["cell_technology"], "topcon")
-        expected = dict(Height=2200, Width=1100, Depth=35, Weight=27, VMaxIEC=1500, VMaxUL=1000,
-                        BifacialityFactor=80, muVocSpec=-0.27, MuISC=0.04, muPmpReq=-0.32,
-                        NCelS=72, NCelP=2, NDiode=3)
-        citations = {item["field"]: item for item in draft["declarations"]}
-        for key, expected_value in expected.items():
-            with self.subTest(field=key):
-                self.assertEqual(citations[key]["value"], expected_value)
-                self.assertIn(citations[key]["excerpt"], TABLE)
-        self.assertEqual(citations["Weight"]["excerpt"], "Weight | 24 kg | 27 kg")
-        first, metadata = extract_pan(TABLE, "PV-440")
-        self.assertEqual(metadata["cell_technology"], "poly")
-        self.assertEqual([first[key][0] for key in ("VMaxIEC", "VMaxUL", "Height", "Weight")], [1000, 600, 2100, 24])
-        self.assertEqual(extract_pan(TABLE)[0], {})
 
-    def test_section_without_stc_is_still_a_boundary(self):
-        for text in (SECTIONS, "Model: PV-450" + SECTIONS.split("Model: PV-450")[1] + SECTIONS.split("Model: PV-450")[0]):
-            fields, metadata = extract_pan(text, "PV-450")
-            self.assertEqual(metadata["cell_technology"], "topcon")
-            self.assertNotIn("cell_count", metadata)
-            self.assertNotIn("inferred_half_cut_cells", metadata)
-            self.assertEqual(fields["VMaxIEC"][0], 1500)
-            self.assertEqual(fields["Height"][0], 2200)
-            self.assertFalse({"Weight", "VMaxUL", "muVocSpec", "BifacialityFactor"} & fields.keys())
-        self.assertEqual(extract_pan(SECTIONS, "PV-45")[0], {})
 
     def test_builder_does_not_mix_material_or_numeric_evidence(self):
         for text in (SECTIONS, TABLE):
@@ -131,34 +104,8 @@ class PanScopeTests(unittest.TestCase):
             self.assertEqual(preview["status"], "blocked")
             self.assertFalse(preview["component_created"])
 
-    def test_shared_and_malformed_rows_are_distinct(self):
-        text = ("Dimensions: 2200 x 1100 x 35 mm\nModel | PV-440 | PV-450\nPmax | 440 W | 450 W\n"
-                "Weight | 24 kg\nVMaxIEC | 1000 V | -\nBifaciality | 70% | 75% | 80%\n"
-                "Common specifications\nVMaxUL: 600 V\n")
-        fields, _ = extract_pan(text, "PV-450")
-        self.assertEqual(fields["Height"][0], 2200)
-        self.assertEqual(fields["VMaxUL"][0], 600)
-        self.assertFalse({"VMaxIEC", "Weight", "BifacialityFactor"} & fields.keys())
 
-    def test_family_preamble_has_individually_labelled_specs_not_model_columns(self):
-        text = ("Dimensions: 2200 x 1100 x 35 mm | Weight: 27 kg | Maximum system voltage: 1500 V\n"
-                "Temp Coeff Pmax: -0.28 %/C | Temp Coeff Voc: -0.23 %/C | Temp Coeff Isc: +0.045 %/C\n"
-                "Bifaciality | 70% | 80%\nElectrical Characteristics (STC: 1000 W/m2 / NOCT: 800 W/m2)\n"
-                "Module Type | PV-440 | PV-450\nPmax | 440 W | 450 W\n")
-        fields, metadata = extract_pan(text, "PV-450")
-        self.assertEqual(metadata["detected_models"], ["PV-440", "PV-450"])
-        self.assertEqual([fields[key][0] for key in ("Width", "Weight", "VMaxIEC", "muVocSpec")], [1100, 27, 1500, -0.23])
-        self.assertNotIn("BifacialityFactor", fields)
 
-    def test_interleaved_and_reordered_tables_and_numeric_bins(self):
-        text = ("Model | PV-440 | PV-450\nNOCT STC NOCT STC\nPmax | 330 W | 440 W | 340 W | 450 W\n"
-                "VMaxIEC | 600 V | 1000 V | 600 V | 1500 V\nModel | PV-450 | PV-440\n"
-                "Weight 27 kg 24 kg\nBifaciality | 0.80 | 0.70\n")
-        fields, _ = extract_pan(text, "PV-450")
-        self.assertEqual([fields[key][0] for key in ("PNom", "VMaxIEC", "Weight", "BifacialityFactor")],
-                         [450, 1500, 27, 0.8])
-        fields, _ = extract_pan("Pmax | 440 W | 450 W\nWeight | 24 kg | 27 kg", "PV-450")
-        self.assertEqual(fields["Weight"][0], 27)
 
 
 class AsBuiltWiringTests(unittest.TestCase):
@@ -174,29 +121,7 @@ class AsBuiltWiringTests(unittest.TestCase):
                 self.assertEqual(lookup.call_args.args[1:3], ("Installed.PAN", "Installed.OND"))
             return result
 
-    def test_only_confirmed_uniform_reconstruction_is_recommended(self):
-        locked = dict(module_count=40, inverter_count=1)
-        ambiguous = self.solve(locked)
-        self.assertEqual(ambiguous["status"], "needs_review")
-        self.assertIsNone(ambiguous["recommended"])
-        self.assertEqual({item["series_modules"] for item in ambiguous["alternatives"]}, {10, 20})
-        for constraints in (dict(**locked, string_count=4), dict(**locked, modules_per_string=10),
-                            dict(string_count=4, modules_per_string=10, inverter_count=1)):
-            result = self.solve(constraints)
-            self.assertEqual(result["status"], "ready", result["issues"])
-            plan = result["recommended"]
-            self.assertEqual((plan["series_modules"], plan["string_count"], plan["inverter_count"]), (10, 4, 1))
-            self.assertEqual((plan["mppt_per_inverter"], plan["parallel_strings_per_mppt"]), (2, 2))
-            self.assertFalse(result["alternatives"])
 
-    def test_capacity_is_not_permission_to_replace_or_restring(self):
-        for constraints in (dict(module_count=40, modules_per_string=10), dict(module_count=38, inverter_count=1)):
-            result = self.solve(constraints)
-            self.assertEqual(result["search"]["candidate_count"], 1)
-            self.assertEqual(result["status"], "needs_review")
-            self.assertIsNone(result["recommended"])
-        self.assertEqual(self.solve({}, target=20)["status"], "blocked")
-        self.assertEqual(self.solve(dict(purpose="new_design"), target=20)["status"], "ready")
 
     def test_conflicting_counts_and_unrepresentable_port_locks_fail_closed(self):
         locked = dict(module_count=40, inverter_count=1, modules_per_string=10, string_count=4)

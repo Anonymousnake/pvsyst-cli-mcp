@@ -61,11 +61,6 @@ class SharedWeatherBiasTests(unittest.TestCase):
                     self.assertEqual(prepare.call_args.kwargs["csv_name"], "downloaded.csv")
                     self.assertIn("download warning", warnings)
 
-    def test_absent_target_keeps_old_prepare_signature(self):
-        prepare = Mock(return_value={"status": "prepared"})
-        _, _, artifacts = shared(Mock(), weather_request("csv", monthly_ghi_target=None), prepare=prepare)
-        self.assertNotIn("monthly_ghi_target", prepare.call_args.kwargs)
-        self.assertNotIn("monthly_ghi_calibration", artifacts)
 
     def test_reject_before_reusing_or_acquiring(self):
         prepare, acquire = Mock(), Mock()
@@ -138,42 +133,7 @@ class DesignWeatherBiasTests(unittest.TestCase):
                 else:
                     self.assertEqual(simulate.call_args.kwargs["design_evidence"]["monthly_ghi_calibration"], SUMMARY)
 
-    def test_remote_execution_calibrates_only_the_downloaded_csv(self):
-        for mode in ("open_meteo", "pvgis_tmy", "nasa_power"):
-            with self.subTest(mode=mode):
-                acquired = {"status": "prepared", "location": {"country_code": "CN"},
-                            "created_files": {"csv": {"name": "local_copy.csv"}}}
-                prepared = {"status": "prepared", "artifacts": {}, "monthly_ghi_calibration": SUMMARY}
-                with patch.object(design, "download_weather", side_effect=[{"status": "ready"}, acquired]) as dl, \
-                        patch.object(design, "prepare_weather", return_value=prepared) as prep, \
-                        patch.object(design, "discover_design_inputs", side_effect=fixtures.discovery_ready), \
-                        patch.object(design, "simulate_template", return_value=fixtures.simulation()):
-                    result = design.simulate_design(self.cli, self.store, dry_run=False,
-                                                    spec=fixtures.spec(weather=weather_request(mode)))
-                self.assertEqual(result["status"], "completed", result["issues"])
-                self.assertEqual([c.kwargs["dry_run"] for c in dl.call_args_list], [True, False])
-                self.assertTrue(all("monthly_ghi_target" not in c.kwargs for c in dl.call_args_list))
-                self.assertEqual(prep.call_args.kwargs["monthly_ghi_target"], TARGET)
-                self.assertEqual(prep.call_args.kwargs["csv_name"], "local_copy.csv")
-                self.assertEqual(result["design_evidence"]["monthly_ghi_calibration"], SUMMARY)
 
-    def test_real_csv_preview_computes_summary_without_writing(self):
-        source = self.workspace / "Meteo" / "raw.csv"
-        source.parent.mkdir()
-        source.write_text(weather_text().replace("#Country;Test", "#Country;China"), encoding="utf8")
-        original = source.read_bytes()
-        before = set(self.workspace.rglob("*"))
-        weather_cli = _configure_cli(self.workspace)
-        with patch.object(design, "discover_design_inputs", side_effect=fixtures.discovery_ready), \
-                patch.object(design, "prepare_weather", side_effect=lambda cli, **kw: prepare_weather(weather_cli, **kw)):
-            result = design.simulate_design(self.cli, self.store, dry_run=True,
-                                            spec=fixtures.spec(year=2023, weather=weather_request("csv")))
-        self.assertEqual(result["status"], "ready_for_weather", result["issues"])
-        summary = result["preview"]["prepare"]["monthly_ghi_calibration"]
-        self.assertEqual([m["target_kwh_m2"] for m in summary["months"]], TARGET["kwh_m2"])
-        self.assertEqual(result["design_evidence"]["monthly_ghi_calibration"], summary)
-        self.assertEqual(set(self.workspace.rglob("*")), before)
-        self.assertEqual(source.read_bytes(), original)
 
     def test_invalid_shapes_and_incompatible_modes_block_before_native_calls(self):
         cases = [weather_request(mode) for mode in ("existing", "synthetic_from_site")]

@@ -80,27 +80,6 @@ class SourcedErgonomics(unittest.TestCase):
             self.assertEqual(store.inspect("BTR", "new.BTR")["fields"]["CapNomC10"], ["180"])
             self.assertEqual(store.inspect("BTR", "base.BTR")["fields"]["CapNomC10"], ["160"])
 
-    def test_module_string_limits_are_not_cell_counts(self):
-        text = PAN.rstrip() + " (up to 24 in series)\nRecommended string: 20 in series, 2 in parallel"
-        fields = {d["field"]: d for d in draft("PAN", text)["declarations"]}
-        self.assertEqual(fields["NCelS"]["excerpt"], "60 cells")
-        self.assertNotIn("NCelP", fields)
-        self.assertNotIn("NCelS", draft("PAN", text.replace("60 cells", ""))["extracted_fields"])
-
-    def test_dimensions_with_units_and_permutations(self):
-        for dims, values, unit in [
-                ("1640 mm x 994 mm x 46 mm", [1640, 994, 46], "mm"),
-                ("994 * 46 * 1640 mm", [1640, 994, 46], "mm"),
-                ("0.994 m × 1.640 m × 0.046 m", [1.64, .994, .046], "m")]:
-            with self.subTest(dims=dims):
-                result = draft("PAN", PAN.replace("1640 mm x 994 mm x 46 mm", dims))
-                d = {i["field"]: i for i in result["declarations"]}
-                for key, value in zip(("Height", "Width", "Depth"), values):
-                    self.assertEqual((d[key]["value"], d[key]["unit"]), (value, unit))
-                    self.assertIn(d[key]["excerpt"], dims)
-        self.assertEqual(extract_pan(PAN + "Width: 1001 mm")[0]["Width"][0], 1001)
-        for invalid in ("1640 x 994 x 900 mm", "1640 x 40 x 4 mm", "1 x 2 x 3", "-1640 x 994 x 46 mm"):
-            self.assertFalse(set(("Height", "Width", "Depth")).intersection(extract_pan(invalid)[0]))
 
     def test_sharp_extracted_and_synthesized(self):
         parsed = draft("PAN", PAN)
@@ -163,48 +142,3 @@ class SourcedErgonomics(unittest.TestCase):
         self.assertIn("PNomConv", draft("OND", text)["missing_required_fields"])
         text = OND.replace("295-500 V", "295-500 A")
         self.assertIn("VMppMin", draft("OND", text)["missing_required_fields"])
-
-    def test_binding_tokens_and_counts(self):
-        for sep in ("-", "–", "—", "~", "/"):
-            self.assertFalse(bind("295" + sep + "500 V", "500", "V", "V")["issues"])
-        for bad, val, u in (("-500 V", "500", "V"), ("−500 V", "500", "V"),
-                             ("PVP260kW", "260", "kW"), ("NU-U235F2", "235", ""),
-                             ("PVP260-500 V", "500", "V")):
-            self.assertTrue(bind(bad, val, u, u or "count")["issues"])
-        for tok in ("", "count", "MPPT", "mppts", "MPPT tracker", "MPPT trackers", "input", "Inputs",
-                    "DC INPUT", "dc inputs", "string", "strings", "channel", "channels", "cell", "cells",
-                    "diode", "diodes", "phase", "phases", "pcs", "unit", "units"):
-            self.assertFalse(bind(("3 " + tok).strip(), "3", tok)["issues"], tok)
-        for tok in ("kW", "V", "m", "mm", "A", "%"):
-            self.assertTrue(bind("3 " + tok, "3", tok)["issues"])
-            self.assertTrue(bind("3 " + tok, "3", "")["issues"])
-        for suffix in ("ohms", "inches", "ft", "lbs", "in", "oz", "per MPPT", "per string"):
-            self.assertTrue(bind("Inputs | 3", "3", "", text=f"PVP260kW Inputs | 3 {suffix} | 26 A")["issues"], suffix)
-        self.assertTrue(bind("260kW", "260", "kW", "kW", text="Model PVP260kW")["issues"])
-
-    def test_manual_declarations_with_grid_assumption(self):
-        parsed = draft("OND", OND.replace("Model: PVP260kW", "AE PVP260kW"))
-        self.assertEqual(parsed["sources"]["datasheet_extract"]["model"], "PVP260kW")
-        parsed["declarations"] = [d for d in parsed["declarations"] if d["field"] != "VOutConv"]
-        phrase = "Assumed 480 V 3-phase US grid connection"
-        parsed["sources"]["grid"] = dict(kind="assumption", title="Grid basis", locator="memo",
-                                         model="PVP260kW", text=phrase)
-        for field, val, unit, token in [("VOutConv", 480, "V", "V"), ("phases", 3, "count", "")]:
-            parsed["declarations"].append(dict(field=field, value=val, unit=unit, source_id="grid",
-                excerpt=phrase, source_value_text=str(val), source_unit_text=token))
-        result = preview("OND", parsed)
-        self.assertEqual(result["issues"], [])
-        self.assertEqual(result["source_evidence"]["field_status"]["phases"], "assumed")
-        self.assertEqual(result["source_evidence"]["field_status"]["VOutConv"], "assumed")
-        self.assertEqual(result["source_evidence"]["field_status"]["PNomConv"], "cited_exact_model")
-
-    def test_model_scoped_assumption(self):
-        text = "Assumed 480 V 3-phase US grid connection"
-        for kind in ("manufacturer", "site"):
-            self.assertTrue(bind(text, "480", "V", "V", kind=kind, text=text)["issues"])
-        for bad in ("PVP261kW", "AE", None):
-            self.assertTrue(bind(text, "480", "V", "V", kind="assumption", text=text, model=bad)["issues"])
-        for raw, token, unit in (("3", "phase", "count"), ("480", "V", "V")):
-            r = bind(text, raw, token, unit, kind="assumption", text=text)
-            self.assertEqual(r["status"], "needs_review", r["issues"])
-            self.assertEqual(r["provenance"][0]["kind"], "assumption")

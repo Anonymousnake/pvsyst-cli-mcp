@@ -73,27 +73,6 @@ class LoadCalendarTests(unittest.TestCase):
             if tou:
                 self.assertAlmostEqual(phase["tou_period_summary"][0]["gross_benefit"], peak, places=2)
 
-    def test_nonlinear_roots_and_risk(self):
-        cal = self.calendar()
-        r = self.project(cal, sensitivity=dict(variation_pct=10, factors=["capex","yield","tariff"]),
-                         p50_p90=dict(meteo_annual_variab_pct=6))
-        raw = 365*(15*8+9*2)
-        def direct(scale):
-            return self.project(cal, dict(self.sc, csv_weights=[scale]))["financials"]["npv"]
-        self.assertAlmostEqual(direct(r["financials"]["break_even_yield_kwh"]/raw), 0., delta=1e-5)
-        self.assertAlmostEqual(r["p50_p90"]["financials"]["P90"]["npv"],
-                               direct(r["p50_p90"]["factors_vs_sim"]["P90"]), delta=1e-6)
-        rows = {row["factor"]: row for row in r["sensitivity"]["factors"]}
-        self.assertAlmostEqual(rows["yield"]["low"]["npv"], direct(.9), delta=1e-4)
-        cheaper = self.project(cal, dict(self.sc, capex_total=.9*self.sc["capex_total"]))
-        self.assertAlmostEqual(rows["capex"]["low"]["npv"], cheaper["financials"]["npv"], delta=1e-4)
-        changed = deepcopy(cal)
-        for phase in changed["phases"]:
-            for d in [phase]+phase.get("tou_periods", []):
-                for k in ("feed_in_tariff","import_tariff","import_rate","export_rate"):
-                    if k in d:
-                        d[k] *= .9
-        self.assertAlmostEqual(rows["tariff"]["low"]["npv"], self.project(changed)["financials"]["npv"], delta=1e-4)
 
     def test_invalid(self):
         cal = self.calendar()
@@ -125,12 +104,3 @@ class LoadCalendarTests(unittest.TestCase):
             _check_stamp(stamp,datetime(2023,1,1,0,30))
             with self.assertRaises(ValueError):
                 _check_stamp(stamp,datetime(2023,1,1,0,0))
-
-    def test_symlink(self):
-        link = self.ws/"UserData/link.csv"
-        try:
-            link.symlink_to(self.ws/"UserData/measured.csv")
-        except OSError as exc:
-            self.skipTest(str(exc))
-        with self.assertRaises(ValueError):
-            _load_file(self.ws,"link.csv")

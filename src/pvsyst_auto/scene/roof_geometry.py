@@ -47,13 +47,6 @@ def ensure_ccw(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
     return clean if signed_area_2d(clean) >= 0.0 else list(reversed(clean))
 
 
-def _point_in_tri_2d(p: tuple[float, float], a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> bool:
-    def _cross(o: tuple[float, float], u: tuple[float, float], v: tuple[float, float]) -> float:
-        return (u[0] - o[0]) * (v[1] - o[1]) - (u[1] - o[1]) * (v[0] - o[0])
-
-    return _cross(a, b, p) >= -1e-9 and _cross(b, c, p) >= -1e-9 and _cross(c, a, p) >= -1e-9
-
-
 def triangulate_polygon_2d(poly: list[tuple[float, float]]) -> list[tuple[int, int, int]]:
     """Ear-clipping triangulation of a simple 2D polygon returning CCW triangle index triples."""
     pts = ensure_ccw(poly)

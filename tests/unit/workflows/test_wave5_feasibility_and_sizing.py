@@ -8,10 +8,9 @@ from unittest.mock import patch
 
 from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.engineering.sizing import inspect_pan_ond_envelope, suggest_sizing
-from pvsyst_auto.native.cli import PVsystCLI
 from pvsyst_auto.project.variants import VariantStore
-from pvsyst_auto.workflows.optimize import _synthesize_inline_component, run_feasibility_study
-from tests._fixtures import init_full_workspace
+from pvsyst_auto.workflows.optimize import run_feasibility_study
+from tests._fixtures import FakeCliBase, init_full_workspace
 from tests.unit.core.test_bifacial_utility import UTILITY_OND, UTILITY_PAN
 
 
@@ -55,124 +54,42 @@ class InlineComponentSynthesisValidationTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.ws = init_full_workspace(Path(self._tmp.name))
-        self.comp = ComponentStore(self.ws)
-        self.store = VariantStore(self.ws, self.comp)
-        self.fake_cli = Path(self._tmp.name) / "PVsystCLI.exe"
-        self.fake_cli.write_bytes(b"stub")
-        self.cli = PVsystCLI(self.fake_cli, self.ws)
+        self.store = VariantStore(self.ws, ComponentStore(self.ws))
+        self.cli = FakeCliBase(self.ws)
+        csv = self.ws / "Results" / "base.csv"
+        csv.write_text("PVSYST 8.1.7\ndate;GlobInc;E_Grid\n;W/m2;kW\n01/01/24 12:00;500;10\n", encoding="utf-8")
 
-    def test_unknown_params_keys_raise_descriptive_value_error(self) -> None:
-        item = {
-            "component_type": "PAN",
-            "new_name": "UQ_Mod.PAN",
-            "manufacturer": "FirstSolar",
-            "model": "TestMod",
-            "params": {
-                "PNom": 440.0,
-                "Voc": 49.6,
-                "datasheet_text": "PNom 440 W Voc 49.6 V",
-                "pnom_w": 440.0,
-                "isc_a": 11.05,
-                "voc_v": 49.6,
-                "imp_a": 10.45,
-                "vmp_v": 42.1,
-                "width_m": 1.032,
-                "height_m": 1.996,
-            },
-        }
-        with self.assertRaises(ValueError) as ctx:
-            _synthesize_inline_component(self.comp, item, dry_run=True)
-        msg = str(ctx.exception)
-        self.assertIn("PNom", msg)
-        self.assertIn("Voc", msg)
-        self.assertIn("datasheet_text", msg)
-        self.assertIn("pnom_w", msg)
-        self.assertIn("voc_v", msg)
-        self.assertIn("pvsyst_build_sourced_component", msg)
-
-    def test_missing_required_params_raise_descriptive_value_error(self) -> None:
-        pan_item = {
-            "component_type": "PAN",
-            "new_name": "MissingReq.PAN",
-            "manufacturer": "Lab",
-            "model": "M500",
-            "params": {"pnom_w": 500.0, "voc_v": 49.5},
-        }
-        with self.assertRaises(ValueError) as pan_ctx:
-            _synthesize_inline_component(self.comp, pan_item, dry_run=True)
-        pan_msg = str(pan_ctx.exception)
-        for missing_key in ("height_m", "imp_a", "isc_a", "vmp_v", "width_m"):
-            self.assertIn(missing_key, pan_msg)
-        self.assertIn("Valid PAN params:", pan_msg)
-        self.assertIn("pvsyst_build_sourced_component", pan_msg)
-
-        ond_item = {
-            "component_type": "OND",
-            "new_name": "MissingReq.OND",
-            "manufacturer": "Lab",
-            "model": "Inv50",
-            "params": {"pnom_ac_kw": 50.0},
-        }
-        with self.assertRaises(ValueError) as ond_ctx:
-            _synthesize_inline_component(self.comp, ond_item, dry_run=True)
-        ond_msg = str(ond_ctx.exception)
-        for missing_key in ("vabs_max_v", "vmpp_max_v", "vmpp_min_v"):
-            self.assertIn(missing_key, ond_msg)
-        self.assertIn("Valid OND params:", ond_msg)
-
-    def test_non_dict_params_and_type_error_wrapping(self) -> None:
-        for bad_params in (None, ["pnom_w"], "datasheet_text", 42):
-            with self.subTest(bad_params=bad_params):
-                item = {
-                    "component_type": "PAN",
-                    "new_name": "BadParams.PAN",
-                    "manufacturer": "Lab",
-                    "model": "M500",
-                    "params": bad_params,
-                }
-                with self.assertRaisesRegex(ValueError, "must be a dict"):
-                    _synthesize_inline_component(self.comp, item, dry_run=True)
-
-        valid_ond = {
-            "component_type": "OND",
-            "new_name": "TypeErr.OND",
-            "manufacturer": "Lab",
-            "model": "Inv50",
-            "params": {"pnom_ac_kw": 50.0, "vmpp_min_v": 200.0, "vmpp_max_v": 1000.0, "vabs_max_v": 1500.0},
-        }
-        def _bad_ond(*, manufacturer: str, model: str, pnom_ac_kw: float, vmpp_min_v: float, vmpp_max_v: float, vabs_max_v: float):
-            raise TypeError("bad numeric argument type")
-
-        with patch("pvsyst_auto.workflows.optimize.synthesize_ond_from_datasheet", _bad_ond):
-            with self.assertRaises(ValueError) as ctx:
-                _synthesize_inline_component(self.comp, valid_ond, dry_run=True)
-        msg = str(ctx.exception)
-        self.assertIn("bad numeric argument type", msg)
-        self.assertIn("Valid OND params:", msg)
-        self.assertIn("pvsyst_build_sourced_component", msg)
+    def _check_invalid_component(self, kind, params, *details):
+        item = dict(component_type=kind, new_name=f"Test.{kind}", manufacturer="Lab", model="Test", params=params)
+        spec = dict(study_name="Inline", existing_csv="base.csv", installed_dc_kw=100,
+                    synthesize_components=[item])
+        with self.assertRaises(ValueError) as raised:
+            run_feasibility_study(self.cli, self.store, spec=spec, dry_run=True)
+        for detail in (*details, "pvsyst_build_sourced_component"):
+            self.assertIn(detail, str(raised.exception))
 
     def test_feasibility_study_dry_run_surfaces_descriptive_error_for_bad_inline_params(self) -> None:
-        csv_path = self.ws / "Results" / "base.csv"
-        csv_path.write_text("PVSYST 8.1.7\ndate;GlobInc;E_Grid\n;W/m2;kW\n01/01/24 12:00;500;10\n", encoding="utf-8")
-        spec = {
-            "study_name": "UQ_Gatton_DryRun",
-            "existing_csv": "base.csv",
-            "installed_dc_kw": 100.0,
-            "synthesize_components": [{
-                "component_type": "PAN",
-                "new_name": "UQ_Bad.PAN",
-                "manufacturer": "Maker",
-                "model": "Mod440",
-                "params": {"PNom": 440.0, "datasheet_text": "raw datasheet"},
-            }],
-        }
-        with self.assertRaises(ValueError) as ctx:
-            run_feasibility_study(self.cli, self.store, spec=spec, dry_run=True)
-        msg = str(ctx.exception)
-        self.assertTrue(msg.strip())
-        self.assertIn("PNom", msg)
-        self.assertIn("datasheet_text", msg)
-        self.assertIn("pvsyst_build_sourced_component", msg)
+        required = dict(pnom_w=440, voc_v=49.6, isc_a=11.05, imp_a=10.45, vmp_v=42.1,
+                        width_m=1.032, height_m=1.996)
+        for kind, params, details in (
+            ("PAN", dict(required, PNom=440, Voc=49.6, datasheet_text="raw"),
+             ("PNom", "Voc", "datasheet_text", "pnom_w", "voc_v")),
+            ("PAN", {"PNom": 440, "datasheet_text": "raw"}, ("PNom", "datasheet_text", "missing required")),
+            ("PAN", {"pnom_w": 500, "voc_v": 49.5}, ("height_m", "imp_a", "isc_a", "vmp_v", "width_m")),
+            ("OND", {"pnom_ac_kw": 50}, ("vabs_max_v", "vmpp_max_v", "vmpp_min_v")),
+        ):
+            with self.subTest(kind=kind, params=params):
+                self._check_invalid_component(kind, params, f"Valid {kind} params:", *details)
+
+    def test_non_dict_params_and_type_error_wrapping(self) -> None:
+        for params in (None, ["pnom_w"], "datasheet_text", 42):
+            with self.subTest(params=params):
+                self._check_invalid_component("PAN", params, "must be a dict")
+
+        params = dict(pnom_ac_kw=50, vmpp_min_v=200, vmpp_max_v=1000, vabs_max_v=1500)
+        with patch("pvsyst_auto.workflows.optimize.synthesize_ond_from_datasheet", autospec=True,
+                   side_effect=TypeError("bad numeric argument type")):
+            self._check_invalid_component("OND", params, "bad numeric argument type", "Valid OND params:")
 
 
 class SizingAlphaIscAttributionTests(unittest.TestCase):
@@ -188,74 +105,40 @@ class SizingAlphaIscAttributionTests(unittest.TestCase):
         (self.ws / "ComposPV" / "PVmodules" / name).write_text(text, encoding="utf-8")
 
     def test_explicit_mu_isc_ma_per_c_is_attributed_to_pan_and_drives_isc_adjustment(self) -> None:
-        # Exact SRM Chennai Blind90_SRM104_Lubi325.PAN parameters: ISC=9.06 A, MuISC=4.53 mA/degC (+0.050 %/degC)
-        self._write_pan("Blind90_SRM104_Lubi325.PAN", _make_lubi325_pan(mu_isc_line="  MuISC=4.53\n"))
+        for name, coefficient, temperature, alpha, source in (
+            ("Blind90_SRM104_Lubi325", "MuISC=4.53", 65, 0.0005, "0.050 %/degC"),
+            ("Cold", "MuISC=4.53", 20, 0.0005, "0.050 %/degC"),
+            ("HighAlpha", "muISC=9.06", 75, 0.001, "0.100 %/degC"),
+            ("NoMuIsc", None, 65, 0.0005, None),
+            ("ZeroMuIsc", "MuISC=0", 65, 0.0005, None),
+            ("WildMuIsc", "MuISC=999", 65, 0.0005, None),
+        ):
+            with self.subTest(name=name):
+                pan = f"{name}.PAN"
+                self._write_pan(pan, _make_lubi325_pan(mu_isc_line=f"  {coefficient}" if coefficient else None))
+                inputs = dict(pan_name=pan, ond_name="Inv50.OND", min_ambient_c=-10, min_operating_c=0,
+                              max_operating_c=temperature)
+                result = suggest_sizing(self.store, target_dc_kw=52, **inputs)
+                self.assertEqual(result["status"], "ready", result["issues"])
+                sources = result["temperature_coefficient_sources"]
+                self.assertIn("PAN", sources["beta_voc"])
+                if source is None:
+                    self.assertEqual(sources["alpha_isc"], "standard_c_si_default")
+                else:
+                    self.assertIn("PAN", sources["alpha_isc"])
+                    self.assertIn(source, sources["alpha_isc"])
+                    if coefficient == "MuISC=4.53":
+                        self.assertIn(coefficient, sources["alpha_isc"])
+                factor = 1 + alpha * max(0, temperature - 25)
+                capacity = result["capacity"]
+                self.assertEqual(capacity["module_max_short_circuit_current_a"], round(9.06 * factor, 3))
+                self.assertEqual(capacity["module_max_operating_current_a"], round(8.55 * factor, 3))
 
-        hot = suggest_sizing(
-            self.store,
-            pan_name="Blind90_SRM104_Lubi325.PAN",
-            ond_name="Inv50.OND",
-            target_dc_kw=52.0,
-            min_ambient_c=10.0,
-            min_operating_c=15.0,
-            max_operating_c=65.0,
-        )
-        self.assertEqual(hot["status"], "ready", hot["issues"])
-        sources = hot["temperature_coefficient_sources"]
-        self.assertIn("PAN", sources["beta_voc"])
-        self.assertNotEqual(sources["alpha_isc"], "standard_c_si_default")
-        self.assertIn("PAN", sources["alpha_isc"])
-        self.assertIn("MuISC=4.53", sources["alpha_isc"])
-        self.assertIn("0.050 %/degC", sources["alpha_isc"])
-        expected_hot_isc = round(9.06 * (1.0 + (4.53 / (1000.0 * 9.06)) * (65.0 - 25.0)), 3)
-        expected_hot_imp = round(8.55 * (1.0 + (4.53 / (1000.0 * 9.06)) * (65.0 - 25.0)), 3)
-        self.assertEqual(hot["capacity"]["module_max_short_circuit_current_a"], expected_hot_isc)
-        self.assertEqual(hot["capacity"]["module_max_operating_current_a"], expected_hot_imp)
-
-        # Cold max operating temperature <= 25 C clamps current envelope at STC ISC/Imp
-        cold = suggest_sizing(
-            self.store,
-            pan_name="Blind90_SRM104_Lubi325.PAN",
-            ond_name="Inv50.OND",
-            target_dc_kw=52.0,
-            min_ambient_c=-10.0,
-            min_operating_c=0.0,
-            max_operating_c=20.0,
-        )
-        self.assertEqual(cold["status"], "ready", cold["issues"])
-        self.assertNotEqual(cold["temperature_coefficient_sources"]["alpha_isc"], "standard_c_si_default")
-        self.assertEqual(cold["capacity"]["module_max_short_circuit_current_a"], 9.06)
-        self.assertEqual(cold["capacity"]["module_max_operating_current_a"], 8.55)
-
-        # inspect_pan_ond_envelope uses the same PAN alpha_isc attribution
-        env = inspect_pan_ond_envelope(
-            self.store,
-            pan_name="Blind90_SRM104_Lubi325.PAN",
-            ond_name="Inv50.OND",
-            min_ambient_c=10.0,
-            min_operating_c=15.0,
-            max_operating_c=65.0,
-        )
-        self.assertEqual(env["status"], "ready", env["issues"])
-        self.assertIn("MuISC=4.53", env["temperature_coefficient_sources"]["alpha_isc"])
-
-    def test_non_default_mu_isc_and_lowercase_alias_change_hot_isc(self) -> None:
-        # MuISC=9.06 mA/degC at ISC=9.06 A => alpha_isc = 0.100 %/degC (2x the 0.05 %/degC default)
-        self._write_pan("HighAlpha.PAN", _make_lubi325_pan(mu_isc_line="  muISC=9.06\n"))
-        res = suggest_sizing(
-            self.store,
-            pan_name="HighAlpha.PAN",
-            ond_name="Inv50.OND",
-            target_dc_kw=52.0,
-            max_operating_c=75.0,
-        )
-        self.assertEqual(res["status"], "ready", res["issues"])
-        self.assertIn("0.100 %/degC", res["temperature_coefficient_sources"]["alpha_isc"])
-        self.assertIn("PAN", res["temperature_coefficient_sources"]["alpha_isc"])
-        expected_isc = round(9.06 * (1.0 + 0.0010 * (75.0 - 25.0)), 3)
-        default_isc = round(9.06 * (1.0 + 0.0005 * (75.0 - 25.0)), 3)
-        self.assertNotEqual(expected_isc, default_isc)
-        self.assertEqual(res["capacity"]["module_max_short_circuit_current_a"], expected_isc)
+        envelope = inspect_pan_ond_envelope(self.store, pan_name="Blind90_SRM104_Lubi325.PAN",
+                                            ond_name="Inv50.OND", min_ambient_c=10,
+                                            min_operating_c=15, max_operating_c=65)
+        self.assertEqual(envelope["status"], "ready", envelope["issues"])
+        self.assertIn("MuISC=4.53", envelope["temperature_coefficient_sources"]["alpha_isc"])
 
     def test_a_per_c_mu_isc_and_caller_override(self) -> None:
         # Legacy A/degC fixture format (UTILITY_PAN: ISC=11.05, MuISC=0.0055 A/degC => 0.0498 %/degC)
@@ -279,25 +162,6 @@ class SizingAlphaIscAttributionTests(unittest.TestCase):
             caller_res["capacity"]["module_max_short_circuit_current_a"],
             round(11.05 * (1.0 + 0.0008 * 40.0), 3),
         )
-
-    def test_omitting_mu_isc_or_out_of_range_falls_back_to_standard_default(self) -> None:
-        self._write_pan("NoMuIsc.PAN", _make_lubi325_pan(mu_isc_line=None))
-        self._write_pan("ZeroMuIsc.PAN", _make_lubi325_pan(mu_isc_line="  MuISC=0\n"))
-        self._write_pan("WildMuIsc.PAN", _make_lubi325_pan(mu_isc_line="  MuISC=999\n"))
-
-        expected_default_isc = round(9.06 * (1.0 + 0.0005 * (65.0 - 25.0)), 3)
-        for pan_name in ("NoMuIsc.PAN", "ZeroMuIsc.PAN", "WildMuIsc.PAN"):
-            with self.subTest(pan_name=pan_name):
-                res = suggest_sizing(
-                    self.store,
-                    pan_name=pan_name,
-                    ond_name="Inv50.OND",
-                    target_dc_kw=52.0,
-                    max_operating_c=65.0,
-                )
-                self.assertEqual(res["status"], "ready", res["issues"])
-                self.assertEqual(res["temperature_coefficient_sources"]["alpha_isc"], "standard_c_si_default")
-                self.assertEqual(res["capacity"]["module_max_short_circuit_current_a"], expected_default_isc)
 
 
 if __name__ == "__main__":

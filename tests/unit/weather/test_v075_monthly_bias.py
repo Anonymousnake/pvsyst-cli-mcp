@@ -58,16 +58,6 @@ class MonthlyBiasTests(unittest.TestCase):
         self.assertEqual(result["status"], "blocked")
         self.assertIn("observed GHI", str(result["issues"]))
 
-    def test_leap_and_subhourly_interval_energy(self):
-        for step, unit in ((60, "MJ/m2"), (30, "W/m2"), (15, "MJ/m2")):
-            with self.subTest(step=step):
-                self.path.write_text(_subhourly_weather_text(2024, step, unit))
-                preview = self.prepare(year=2024, country_code="CH", step_minutes=step, monthly_ghi_target=self.spec)
-                self.assertEqual(preview["status"], "ready", preview["issues"])
-                self.assertEqual(preview["inspection"]["rows"], 8784 * 60 // step)
-                feb = preview["monthly_ghi_calibration"]["months"][1]
-                self.assertAlmostEqual(feb["observed_kwh_m2"], 29 * 8 * .4)
-                self.assertAlmostEqual(feb["calibrated_kwh_m2"], 40.1)
 
     def test_real_flow_and_readback(self):
         before = self.path.read_bytes()

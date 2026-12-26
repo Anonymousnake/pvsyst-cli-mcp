@@ -480,24 +480,6 @@ class Wave5CdTeAndLegacyPanTests(unittest.TestCase):
         self.assertEqual(legacy_120w["defaulted_fields"]["NCelP"]["value"], 1)
         self.assertIn("SubModuleLayout=slInLength", legacy_120w["diff"])
 
-    def test_compact_component_response_preserves_artifact_hashes(self):
-        payload = {
-            "status": "needs_review",
-            "stage": "created",
-            "dry_run": False,
-            "component_created": True,
-            "artifacts": {
-                "component": "/tmp/FS395.PAN",
-                "source_record": "/tmp/FS395.PAN.sources.json",
-                "component_sha256": "a" * 64,
-                "source_record_sha256": "b" * 64,
-            },
-            "diff": "+line\n" * 50,
-            "inherited_fields": {"root": {"Technol": ["mtCdTe"]}},
-        }
-        out = compact_component_response(payload, dry_run=False, verbose=False)
-        self.assertEqual(out["artifacts"]["component_sha256"], "a" * 64)
-        self.assertEqual(out["artifacts"]["source_record_sha256"], "b" * 64)
 
 
 if __name__ == "__main__":

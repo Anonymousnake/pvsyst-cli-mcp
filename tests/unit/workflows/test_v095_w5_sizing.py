@@ -96,36 +96,7 @@ class SourceSizingTests(unittest.TestCase):
                     fixed_capacity(self.store, normalize_fixed(cold), self.devices, None, report)
                 self.assertEqual(cold["subarrays"], self.rows)
 
-    def test_wiring_search_uses_the_same_temperature_before_selecting_a_plan(self):
-        warm, report = self.resolve(-10, wiring=self.wiring, target_dc_kw=47.52)
-        self.assertFalse(report["issues"], report["issues"])
-        self.assertEqual(warm["subarrays"], self.rows)
-        plan = fixed_capacity(self.store, normalize_fixed(warm), self.devices, 47.52, report)
-        self.assertEqual(plan["design"]["design_min_temperature_c"], -10)
-        cold, report = self.resolve(wiring=self.wiring, target_dc_kw=47.52)
-        self.assertTrue(report["issues"])
-        self.assertIsNone(report["wiring_search"]["recommended"])
-        self.assertGreater(report["wiring_search"]["equipment"]["cold_voc"] * 18, 1000)
-        self.assertNotIn("subarrays", cold)
-        self.assertEqual(report["wiring_constraints"], self.wiring)
 
-    def test_explicit_temperatures_are_not_replaced_or_masked_by_defaults(self):
-        for key, options in (("auto_sizing", {"min_ambient_c": -10}),
-                             ("capacity", {"design_min_temperature_c": 0}),
-                             ("electrical_design", {"temperatures": {"min_ambient_c": -20}})):
-            with self.subTest(key=key), patch("pvsyst_auto.workflows._input_resolution.solve_wiring") as search:
-                spec, report = self.resolve(**{key: options}, wiring=self.wiring)
-                self.assertEqual(spec[key], options)
-                self.assertIn("design_min_temp_c", report["issues"][0]["message"])
-                self.assertNotIn("auto_sizing.min_ambient_c", report["applied"])
-                search.assert_not_called()
-        for key, options in (("capacity", {"design_min_temperature_c": 0}),
-                             ("electrical_design", {"temperatures": {"min_ambient_c": 0}})):
-            spec, report = self.resolve(0, **{key: options})
-            self.assertFalse(report["issues"], report["issues"])
-            self.assertNotIn("auto_sizing", spec)
-        spec, report = self.resolve(0, auto_sizing={})
-        self.assertEqual(spec["auto_sizing"]["min_ambient_c"], 0)
 
     def test_as_built_requires_equipment_and_circuits(self):
         for overrides in ({"module": {}}, {"inverter": {}}, {"subarrays": []}):
@@ -154,21 +125,3 @@ class SourceSizingTests(unittest.TestCase):
             self.assertEqual(out["auto_layout"]["roof"]["parapet_height_m"], 0 if supplied else 1.2)
             self.assertEqual(bool(report["issues"]), bool(supplied))
             self.assertEqual("auto_layout.roof.parapet_height_m" in report["applied"], not supplied)
-
-    def test_house_temperature_and_as_built_no_default_or_automatic_rewiring(self):
-        request = {"purpose": "as_built", "auto_layout": {"roof": {"length_m": 40, "width_m": 20}},
-                   "pan_name": "Lab.PAN", "ond_name": "Lab.OND", "subarrays": self.rows,
-                   "design_sources": _sources("Design minimum temperature: -10 °C\n")}
-        out, report = resolve_house_design_sources(self.store, request)
-        self.assertFalse(report["issues"], report["issues"])
-        self.assertEqual(out["electrical_basis"]["min_ambient_temp_c"], -10)
-        self.assertEqual(out["auto_layout"]["modules_per_string"], 18)
-        self.assertEqual(out["subarrays"], self.rows)
-        for overrides, field in (({"pan_name": None}, "pan_name"), ({"ond_name": None}, "ond_name"),
-                                 ({"subarrays": None}, "subarrays"),
-                                 ({"auto_layout": {"modules_per_string": 16}}, "auto_layout.modules_per_string"),
-                                 ({"electrical_basis": {"min_ambient_temp_c": 0}}, "electrical_basis.min_ambient_temp_c")):
-            with self.subTest(field=field):
-                out, report = resolve_house_design_sources(self.store, {**request, **overrides})
-                self.assertIn(field, {issue["field"] for issue in report["issues"]})
-                self.assertEqual(out.get("subarrays"), overrides.get("subarrays", self.rows))

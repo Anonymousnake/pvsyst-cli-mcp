@@ -45,13 +45,13 @@ from pvsyst_auto.workflows._bess_spot import (
     validate_spot_optimizer_guards,
 )
 from pvsyst_auto.workflows.bess_dispatch import (
-    _simulate_candidate_fast,
+    _simulate_candidate_fast as _simulate_candidate_fast,
     build_accounting_breakdown,
     compute_demand_charge_savings,
     compute_pareto_frontier,
     resolve_hourly_csv_load,
     resolve_monthly_tou_windows,
-    simulate_tou_peak_shaving,
+    simulate_tou_peak_shaving as simulate_tou_peak_shaving,
     validate_bess_params,
     windows_vary_across_year,
 )
@@ -367,29 +367,15 @@ def optimize_bess_sizing(
         pv_ref = pv_job_refs[spec_idx]
         is_spot = j_kind == "spot"
         if is_spot:
-            sim = spot_batch_sims[j_idx] if spot_batch_sims is not None else simulate_spot_dp_dispatch(
-                series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs, strategy=strat,
-                tariff=tar_cfg, bess_params=bp, compute_demand_charge_savings=compute_demand_charge_savings,
-                stack_cfg=stack_cfg,
-            )
+            sim = spot_batch_sims[j_idx]
         elif is_dc_coupled:
             sim = simulate_dc_coupled_dispatch(
                 prepared=dc_inputs, series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs, strategy=strat,
                 tariff=tar_cfg, bess_params=bp, windows=tou_windows,
                 compute_demand_charge_savings=compute_demand_charge_savings,
             )
-        elif batch_sims is not None:
-            sim = batch_sims[j_idx]
-        elif strat == "tou_peak_shaving":
-            sim = simulate_tou_peak_shaving(
-                series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs,
-                tariff=tar_cfg, bess_params=bp, windows=tou_windows,
-            )
         else:
-            sim = _simulate_candidate_fast(
-                series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs, strategy=strat,
-                tariff=tar_cfg, bess_params=bp, charge_hours=charge_hours, discharge_hours=discharge_hours,
-            )
+            sim = batch_sims[j_idx]
 
         # Compute total CAPEX & OPEX & battery replacement (use nameplate rated kWh/kW for discrete catalog cabinets)
         capex_bess_kwh = (unit_cnt * float(rec_unit_specs["rated_energy_kwh"])) if (unit_cnt > 0 and rec_unit_specs) else b_kwh
@@ -486,36 +472,15 @@ def optimize_bess_sizing(
                 sim_pv, fin_pv = sim, fin_m
             else:
                 if is_spot:
-                    sim_pv = (
-                        spot_batch_sims[pv_ref[1]]
-                        if (spot_batch_sims is not None and pv_ref is not None)
-                        else simulate_spot_dp_dispatch(
-                            series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs, strategy=strat,
-                            tariff=tar_cfg, bess_params=bp, compute_demand_charge_savings=compute_demand_charge_savings,
-                            stack_cfg=stack_cfg, allow_grid_override=False,
-                        )
-                    )
+                    sim_pv = spot_batch_sims[pv_ref[1]]
                 elif is_dc_coupled:
                     sim_pv = simulate_dc_coupled_dispatch(
                         prepared=dc_inputs, series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs, strategy=strat,
                         tariff=tar_cfg, bess_params=bp, windows=tou_windows,
                         compute_demand_charge_savings=compute_demand_charge_savings, allow_grid_override=False,
                     )
-                elif batch_sims is not None and pv_ref is not None:
-                    sim_pv = batch_sims[pv_ref[1]]
                 else:
-                    sim_pv = (
-                        simulate_tou_peak_shaving(
-                            series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs,
-                            tariff=tar_cfg, bess_params=bp, windows=tou_windows, allow_grid_override=False,
-                        )
-                        if strat == "tou_peak_shaving"
-                        else _simulate_candidate_fast(
-                            series=series, bess_kwh=b_kwh, pcs_kw=eff_pcs, strategy=strat,
-                            tariff=tar_cfg, bess_params=bp, charge_hours=charge_hours, discharge_hours=discharge_hours,
-                            allow_grid_override=False,
-                        )
-                    )
+                    sim_pv = batch_sims[pv_ref[1]]
                 pv_stack = build_bess_candidate_stacking(
                     stack_cfg=stack_cfg, fin_cfg=fin_cfg, tar_cfg=tar_cfg, series=series, bp=bp, sim=sim_pv,
                     strat=strat, bess_kwh=b_kwh, pcs_kw=eff_pcs, capex_bess_kwh=capex_bess_kwh, capex_pcs_kw=capex_pcs_kw,

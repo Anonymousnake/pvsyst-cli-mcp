@@ -127,18 +127,6 @@ class AccountConstraintsTest(unittest.TestCase):
         self.assertEqual(check["status"], "blocked")
         self.assertEqual(check["calculations"]["required_mppts"], 6)
 
-    def test_before_rounding_and_parallel_current_limits(self):
-        good = ORDER.replace("7            10", "4            12\nArchive       2            11")
-        exact = LIMITS.replace("680 V", "673.2 V").replace("340 to 560", "343 to 540")
-        self.assertEqual(self.check_order(supply=good, limits=exact)["status"], "compliant")
-        for change in ("673.19999 V", "670 V"):
-            check = self.check_order(supply=good, limits=exact.replace("673.2 V", change))
-            self.assertEqual(check["status"], "blocked")
-            self.assertEqual(check["calculations"]["electrical"]["modules_per_string"], [10, 11])
-            self.assertNotIn("replacement", check["calculations"])
-        limited = self.check_order(limits=LIMITS.replace("23 A", "21.99 A"))
-        self.assertEqual(limited["calculations"]["required_mppts"], 10)
-        self.assertNotIn("replacement", limited["calculations"])
 
     def test_missing_evidence_never_passes_or_hides_known_shortfall(self):
         for missing in ("0 deg C and 50 deg C", "1.1 times Imp", "900 V system rating"):
@@ -159,104 +147,6 @@ class AccountConstraintsTest(unittest.TestCase):
         self.assertNotIn("replacement", conflict["calculations"])
         self.assertEqual(_assess(ordinary="An account was billed for 3 MPPT inputs."), [])
         self.assertEqual(_assess(), [])
-
-    def test_reordered_schedule_and_numbered_terminals(self):
-        order = "The reels are uncut.\n" + ORDER[ORDER.index("The reservation"):]
-        cuts = "modules_per_string,account,string_count\n11,Dispatch,3\n10,Archive,7\n"
-        limits = LIMITS.replace("five independent MPPTs.", "5 independent MPPTs: M07 through M11.")
-        check = self.check_order(supply=order, cuts_csv=cuts, limits=limits)
-        self.assertEqual(check["status"], "blocked")
-        loading = check["calculations"]["replacement"]["loading"]
-        self.assertEqual([row["tracker_id"] for row in loading], ["M07", "M08", "M09", "M10", "M11"])
-        mismatch = self.check_order(limits=limits.replace("M11", "M12"))
-        self.assertNotIn("replacement", mismatch["calculations"])
-        self.assertNotIn("available_mppts", mismatch["calculations"])
-        self.assertIn("Conflicting MPPT identifiers", mismatch["message"])
-
-    def test_power_and_socket_bounds_are_not_aggregate_permissions(self):
-        for label, change in (("10 kWp", "4 kWp"), ("45 kWp", "40 kWp"), ("14 A", "13.74 A")):
-            check = self.check_order(limits=LIMITS.replace(label, change))
-            self.assertEqual(check["status"], "blocked")
-            self.assertNotIn("replacement", check["calculations"])
-        cross_bay = self.check_order(mandate=OWNER.split("Strings may")[0])
-        self.assertNotIn("replacement", cross_bay["calculations"])
-        smaller = self.check_order(supply=ORDER.replace("10 pairs", "8 pairs"))
-        self.assertNotIn("replacement", smaller["calculations"])
-
-    def test_register_and_return_pair_must_be_linked_to_their_physical_units(self):
-        indirect = OWNER.replace("Each MPPT must serve a single account", "Each register is assigned to one account")
-        no_link = self.check_order(mandate=indirect)
-        self.assertEqual(no_link["status"], "unverified")
-        self.assertNotIn("required_mppts", no_link["calculations"])
-        linked = indirect + "One energy register per MPPT."
-        pairs = ORDER.replace("Strings    ", "Return pairs    ")
-        unknown = self.check_order(mandate=linked, supply=pairs)
-        self.assertEqual(unknown["status"], "unverified")
-        self.assertNotIn("replacement", unknown["calculations"])
-        confirmed = self.check_order(mandate=linked, supply="Each return pair serves one string.\n" + pairs)
-        self.assertEqual(confirmed["status"], "blocked")
-        self.assertIn("replacement", confirmed["calculations"])
-        self.assertEqual(_assess(unrelated="The register is assigned to one account for bookkeeping."), [])
-
-    def test_do_not_merge_unapproved_inventory_bins_or_inverter_scope(self):
-        for changes in (dict(mandate=OWNER.replace("All positions", "Only selected positions")),
-                        dict(mandate=OWNER.replace("a single inverter", "two inverters")),
-                        dict(limits=LIMITS.replace("same electrical ratings", "different electrical ratings")),
-                        dict(limits=LIMITS.replace("applied to", "not applied to")),
-                        dict(limits=LIMITS.replace("of the hot string Vmp", "of reference voltage")),
-                        dict(limits=LIMITS.replace("may have different", "must have identical")),
-                        dict(supply=ORDER.replace("Dispatch", "Other"))):
-            with self.subTest(changes=changes):
-                check = self.check_order(**changes)
-                self.assertNotEqual(check["status"], "compliant")
-                self.assertNotIn("replacement", check["calculations"])
-                self.assertTrue(check["calculations"]["unverified"])
-        multi = self.check_order(mandate=OWNER.replace("a single inverter", "two inverters"))
-        self.assertNotIn("available_mppts", multi["calculations"])
-        self.assertNotIn("only 5 available", multi["message"])
-
-    def test_signing_power_is_not_taken_from_the_purchasing_copy(self):
-        for changes in (dict(mandate=OWNER.replace("cannot amend", "may amend")),
-                        dict(mandate=OWNER.replace("controls cut changes", "cannot change the cuts")),
-                        dict(supply=ORDER.replace("are uncut", "were cut yesterday")),
-                        dict(supply=ORDER.replace("Facilities signature", "Buyer signature")),
-                        dict(supply=ORDER.replace("a Facilities signature", "no signature"))):
-            with self.subTest(changes=changes):
-                check = self.check_order(**changes)
-                self.assertEqual(check["status"], "blocked")
-                self.assertNotIn("replacement", check["calculations"])
-                self.assertNotIn("Obtain the Buyer signature", check["action"])
-                self.assertNotIn("No change to the quoted sum", check["action"])
-        limited = self.check_order(supply=ORDER.replace("quoted sum.", "quoted sum for labels only."))
-        self.assertNotIn("No change to the quoted sum", limited["action"])
-
-    def test_equipment_and_inventory_references_must_match_the_actual_tables(self):
-        owner = OWNER + "Plant interface EL-8 is incorporated in this approval. Bay book AB-2 is fixed."
-        limits = "EL-8 / Electrical acceptance schedule\n" + LIMITS
-        inventory = "\n".join(("book," if index == 0 else "AB-2,") + line
-                               for index, line in enumerate(LAYOUT.splitlines()))
-        correct = self.check_order(mandate=owner, limits=limits, lots_csv=inventory)
-        self.assertIn("replacement", correct["calculations"])
-        for book, equipment in ((inventory.replace("AB-2", "AB-3", 1), limits),
-                                (inventory, limits.replace("EL-8", "EL-7"))):
-            check = self.check_order(mandate=owner, limits=equipment, lots_csv=book)
-            self.assertNotIn("replacement", check["calculations"])
-            self.assertTrue(check["calculations"]["unverified"])
-        self.assertEqual(_assess(billing="One account per tracker. Location tracking subscription."), [])
-        self.assertEqual(_assess(sheet_csv="account,modules_per_string\nShipping,14\n"), [])
-
-    def test_distinct_source_groups_never_create_a_merged_proposal(self):
-        check = self.check_order(source_groups={"mandate": "Roof 1", "lots_csv": "Roof 2"})
-        self.assertEqual(check["status"], "unverified")
-        self.assertEqual(check["calculations"]["groups"], ["Roof 1", "Roof 2"])
-        self.assertNotIn("replacement", check["calculations"])
-        self.assertIn("replacement", self.check_order(source_groups={"mandate": "Roof 1"})["calculations"])
-
-    def test_kilovolt_and_volt_limits_are_equivalent(self):
-        equivalent = LIMITS.replace("900 V", "0.90 kV").replace("680 V", "0.680 kV")
-        self.assertEqual(self.check_order(limits=equivalent)["calculations"], self.check_order()["calculations"])
-
-
 SECTION = """Field issue PX-4
 The rows stand on a common level datum. The section is common to both fields.
 Horizontal depth: 1500 mm. Vertical rise: 0.90 m.
@@ -296,7 +186,6 @@ The extension rates are additive and apply to each step on each field.
 Item C is charged once if the two settings differ.
 For one common setting the tooling is included in the base sum.
 """
-
 
 class SpacingConstraintsTest(unittest.TestCase):
     def inspect(self, **overrides):
@@ -343,14 +232,6 @@ class SpacingConstraintsTest(unittest.TestCase):
         self.assertTrue(calc["authority"]["authorized"])
         self.assertIn("EUR", check["action"])
 
-    def test_cheaper_split_and_tie_do_not_impose_one_setting(self):
-        calc = self.inspect(prices=PRICES.replace("250 lump", "80 lump"))["calculations"]
-        self.assertEqual(calc["least_cost"]["total_cost"], 380)
-        self.assertEqual(calc["least_cost"]["setup_cost"], 80)
-        self.assertEqual(calc["least_cost"]["settings_m"], {"Orchard": 3.05, "Pier": 3.8})
-        tied = self.inspect(prices=PRICES.replace("250 lump", "210 lump"))["calculations"]
-        self.assertEqual(len(tied["tied_minima"]), 2)
-        self.assertNotIn("least_cost", tied)
 
     def test_nominal_passes_but_installed_interval_fails_before_rounding(self):
         sheet = SECTION.replace("3050 mm", "3730 mm")
@@ -412,45 +293,8 @@ class SpacingConstraintsTest(unittest.TestCase):
         self.assertNotIn("least_cost", unsupported)
         self.assertTrue(unsupported["authority"]["authorized"])
 
-    def test_compliant_but_overpriced_is_not_a_daylight_failure(self):
-        split = SECTION.replace("3050 mm", "3800 mm")
-        check = self.inspect(sheet=split)
-        self.assertEqual(check["status"], "blocked")
-        calc = check["calculations"]
-        self.assertEqual(calc["clearance_status"], "compliant")
-        self.assertEqual(calc["cost_status"], "not_minimum")
-        self.assertEqual(calc["field_minima"]["total_cost"], 550)
-        self.assertEqual(calc["field_minima"]["setup_cost"], 250)
-        self.assertEqual(calc["least_cost"]["total_cost"], 510)
-        self.assertNotIn("misses", check["message"])
-        physical_only = self.inspect(sheet=split, owner="")
-        self.assertEqual(physical_only["status"], "unverified")
-        self.assertNotIn("least_cost", physical_only["calculations"])
 
-    def test_no_release_on_negation_supersession_or_scope_conflicts(self):
-        for changes in (dict(owner=RELEASE.replace("is the complete", "is not the complete")),
-                        dict(owner=RELEASE.replace("is binding", "is not binding")),
-                        dict(extra="The commercial authority is revoked."),
-                        dict(prices=PRICES.replace("Q-2 /", "Q-9 /") + "Previous issue Q-2 is obsolete."),
-                        dict(prices=PRICES + "Total including VAT."),
-                        dict(sheet=SECTION.replace("PX-4", "PX-8")),
-                        dict(extra="Field instructions may override the covenant.")):
-            with self.subTest(changes=changes):
-                calc = self.inspect(**changes)["calculations"]
-                self.assertEqual(calc["clearance_status"], "blocked")
-                self.assertFalse(calc["authority"]["authorized"])
-                self.assertNotIn("least_cost", calc)
-        self.assertEqual(_assess(notes="Survey alignment: facing vector (east, north) is (2,4)."), [])
 
-    def test_irrational_normal_and_submillimetre_difference(self):
-        layout = SECTION.replace("(4, 3)", "(1, 1)")
-        required = 1.55 + 3 / (2 ** 0.5)
-        for pitch, expected in (("3671.32034355 mm", "blocked"), ("3671.32034357 mm", "compliant")):
-            check = self.inspect(sheet=layout.replace("3050 mm", pitch))
-            field = check["calculations"]["fields"]["Pier"]
-            self.assertAlmostEqual(field["minimum_nominal_m"], required)
-            self.assertEqual(field["current"]["status"], expected)
-            self.assertNotIn("by 0.000 mm", check["message"])
 
     def test_scope_and_withdrawal_cannot_be_ignored_by_the_price_solver(self):
         for changes in (dict(sheet=SECTION.replace("PX-4", "PX-4, superseded")),

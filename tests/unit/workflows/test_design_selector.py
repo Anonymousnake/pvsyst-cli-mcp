@@ -263,52 +263,31 @@ class DesignSelectorTests(unittest.TestCase):
                 self.assertEqual(winner, res["comparison_table"][0]["label"])
                 self.assertIn(winner, (ws / "Results" / "LcoeRank.html").read_text(encoding="utf-8"))
 
-            # Dimensions & area dry-run normalization checks
             _write_site_and_met(ws)
-            dim_dry = compare_design_options(
-                cli, store, dry_run=True, confirm=False,
-                spec=_base_spec(site={"site_dimensions_m": {"length_m": 120.0, "width_m": 80.0}}),
-            )
-            self.assertEqual(dim_dry["status"], "ready", dim_dry)
-            self.assertEqual(dim_dry["site_summary"]["source_mode"], "site_dimensions_m")
-            self.assertAlmostEqual(dim_dry["site_summary"]["site_area_m2"], 9600.0, places=1)
-
-            area_dry = compare_design_options(
-                cli, store, dry_run=True, confirm=False,
-                spec=_base_spec(site={"site_area_m2": 10000.0}),
-            )
-            self.assertEqual(area_dry["status"], "ready", area_dry)
-            self.assertEqual(area_dry["site_summary"]["source_mode"], "site_area_m2")
-            self.assertAlmostEqual(area_dry["site_summary"]["site_area_m2"], 10000.0, places=1)
+            for mode, value, area in (("site_dimensions_m", {"length_m": 120.0, "width_m": 80.0}, 9600.0),
+                                      ("site_area_m2", 10000.0, 10000.0)):
+                with self.subTest(mode=mode):
+                    result = compare_design_options(cli, store, dry_run=True, confirm=False,
+                                                    spec=_base_spec(site={mode: value}))
+                    self.assertEqual(result["status"], "ready", result)
+                    self.assertEqual(result["site_summary"]["source_mode"], mode)
+                    self.assertAlmostEqual(result["site_summary"]["site_area_m2"], area, places=1)
 
     def test_reject_overflow_policy_constraints_and_budget_cap(self):
         with tempfile.TemporaryDirectory() as tmp:
             _, cli, store = _selector_workspace(tmp)
-
-            # Reject mode with tight grid_ac_limit -> all oversized candidates rejected cleanly
-            rej_ac = compare_design_options(
-                cli, store, dry_run=True, confirm=False,
-                spec=_base_spec(
-                    site={"site_dimensions_m": {"length_m": 200.0, "width_m": 120.0}},
-                    grid_ac_limit_kw=300.0,
-                    overflow_policy="reject",
-                ),
-            )
-            self.assertEqual(rej_ac["status"], "blocked")
-            self.assertTrue(all(r["code"] == "EXCEEDS_GRID_AC_LIMIT" for r in rej_ac["rejected_candidates"]))
-
-            # Reject mode when AC fits, but tight max_budget rejects high-CAPEX tracker while keeping lower-CAPEX dome if custom small
-            rej_budget = compare_design_options(
-                cli, store, dry_run=True, confirm=False,
-                spec=_base_spec(
-                    site={"site_dimensions_m": {"length_m": 120.0, "width_m": 80.0}},
-                    grid_ac_limit_kw=5000.0,
-                    max_budget=50000.0,
-                    overflow_policy="reject",
-                ),
-            )
-            self.assertEqual(rej_budget["status"], "blocked")
-            self.assertTrue(all(r["code"] == "OVER_BUDGET" for r in rej_budget["rejected_candidates"]))
+            for length, width, limits, code in (
+                (200, 120, {"grid_ac_limit_kw": 300.0}, "EXCEEDS_GRID_AC_LIMIT"),
+                (120, 80, {"grid_ac_limit_kw": 5000.0, "max_budget": 50000.0}, "OVER_BUDGET"),
+                (50, 40, {"grid_ac_limit_kw": 150.0, "architectures": ["ground_sheds"],
+                          "include_density_variants": False}, "EXCEEDS_GRID_AC_LIMIT"),
+            ):
+                with self.subTest(limits=limits):
+                    site = {"site_dimensions_m": {"length_m": length, "width_m": width}}
+                    spec = _base_spec(site=site, overflow_policy="reject", **limits)
+                    result = compare_design_options(cli, store, spec=spec, dry_run=True, confirm=False)
+                    self.assertEqual(result["status"], "blocked", result)
+                    self.assertEqual({row["code"] for row in result["rejected_candidates"]}, {code})
 
             # Cap mode with tight budget shrinks installed capacity & marks binding_constraint == "budget"
             cap_budget = compare_design_options(
@@ -326,21 +305,13 @@ class DesignSelectorTests(unittest.TestCase):
                 self.assertLessEqual(c["capex_total"], 1_000_000.0 + 1e-6)
 
     def test_strict_schema_and_confirmation_guards(self):
-        with self.assertRaises(ValidationError):
-            DesignOptionsRequest.model_validate(
-                _base_spec(site={"site_area_m2": 5000.0, "site_dimensions_m": {"length_m": 100.0, "width_m": 50.0}})
-            )
-        with self.assertRaises(ValidationError):
-            DesignOptionsRequest.model_validate(
-                _base_spec(site={"site_area_m2": 5000.0}, architectures=["ground_sheds", "ground_sheds"])
-            )
-        with self.assertRaises(ValidationError):
-            DesignOptionsRequest.model_validate(
-                _base_spec(
-                    site={"site_area_m2": 5000.0},
-                    custom_candidates=[{"label": f"C{i}", "architecture": "ground_sheds"} for i in range(13)],
-                )
-            )
+        for invalid in (
+            {"site": {"site_area_m2": 5000.0, "site_dimensions_m": {"length_m": 100.0, "width_m": 50.0}}},
+            {"architectures": ["ground_sheds", "ground_sheds"]},
+            {"custom_candidates": [{"label": f"C{index}", "architecture": "ground_sheds"} for index in range(13)]},
+        ):
+            with self.subTest(field=next(iter(invalid))), self.assertRaises(ValidationError):
+                DesignOptionsRequest.model_validate({**_base_spec(site={"site_area_m2": 5000.0}), **invalid})
         res = compare_design_options(
             None, None, spec=_base_spec(site={"site_area_m2": 5000.0}), dry_run=False, confirm=False,
         )
@@ -459,19 +430,6 @@ class DesignSelectorTests(unittest.TestCase):
             )
             self.assertEqual(l_res["status"], "ready", l_res)
 
-            # 7) overflow_policy="reject" rejects when grid_ac_limit falls between whole inverter sizes
-            inter_rej = compare_design_options(
-                cli, store, dry_run=True, confirm=False,
-                spec=_base_spec(
-                    site={"site_dimensions_m": {"length_m": 50.0, "width_m": 40.0}},  # ~175 kWp fits
-                    architectures=["ground_sheds"], include_density_variants=False,
-                    grid_ac_limit_kw=150.0, overflow_policy="reject",  # 100 kW inv -> max whole AC inv cap = 125 kWp
-                ),
-            )
-            self.assertEqual(inter_rej["status"], "blocked", inter_rej)
-            self.assertEqual(inter_rej["rejected_candidates"][0]["code"], "EXCEEDS_GRID_AC_LIMIT")
-
-            # 8) max_table_columns & 2x10 multi-row tracker whole-string factor + 64-exclusion speed & thin-exclusion clip
             max_col_res = compare_design_options(
                 cli, store, dry_run=True, confirm=False,
                 spec=_base_spec(

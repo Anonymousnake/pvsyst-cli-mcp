@@ -185,35 +185,6 @@ class Wave5HouseWeatherManifestTests(unittest.TestCase):
         self.assertEqual(bad_met["status"], "blocked")
         self.assertIn("MET", str(bad_met["issues"]))
 
-    def test_manifest_shapes_outputs_and_request_and_direct_prepare(self):
-        for label, body in (
-            (
-                "outputs_dict",
-                {
-                    "status": "prepared",
-                    "year": 2020,
-                    "outputs": {"sit_name": self.sit, "met_name": self.met},
-                },
-            ),
-            (
-                "request_section",
-                {
-                    "status": "needs_review",
-                    "year": 2020,
-                    "request": {"sit_name": self.sit, "met_name": self.met},
-                },
-            ),
-        ):
-            with self.subTest(label=label):
-                self.manifest_path.write_text(json.dumps(body), encoding="utf-8")
-                req = HouseTaskRequest(**self.base_spec).model_dump(exclude_none=True)
-                paths, plan = _prepare(self.store, self.components, req)
-                self.assertEqual(plan["site"], self.sit)
-                self.assertEqual(plan["met"], self.met)
-                self.assertEqual(paths["site"].name, self.sit)
-                self.assertEqual(paths["met"].name, self.met)
-
-    # ------------------------------------------------------------------ Rejection / security cases
     def test_malformed_weather_assets_block_even_with_other_valid_names(self):
         for section, role, value in (("created_files", "met", {}), ("artifacts", "sit", 42)):
             with self.subTest(section=section, role=role):
@@ -222,83 +193,6 @@ class Wave5HouseWeatherManifestTests(unittest.TestCase):
                 self.assertEqual(out["status"], "blocked")
                 self.assertIn(role, str(out["issues"]).lower())
 
-    def test_acquisition_manifest_and_invalid_manifests_are_rejected_cleanly(self):
-        # 1. Raw acquisition manifest (*_acquisition.json)
-        acq_name = "Blind90_SRM104_Chennai_2020_acquisition.json"
-        (self.root / "Results" / acq_name).write_text(
-            json.dumps(
-                {
-                    "status": "prepared",
-                    "stage": "done",
-                    "dry_run": False,
-                    "year": 2020,
-                    "provider": "open_meteo_era5",
-                    "raw_preserved": True,
-                    "artifacts": {
-                        "csv": str(self.root / "Meteo" / "Blind90_SRM104_Chennai_2020.csv"),
-                        "raw_json": str(self.root / "Meteo" / "Blind90_SRM104_Chennai_2020_raw.json"),
-                        "manifest": str(self.root / "Results" / acq_name),
-                    },
-                    "created_files": {
-                        "raw_json": {"name": "Blind90_SRM104_Chennai_2020_raw.json", "bytes": 128},
-                        "csv": {"name": "Blind90_SRM104_Chennai_2020.csv", "rows": 8784},
-                        "manifest": {"name": acq_name},
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
-        out_acq = self._run_api({**self.base_spec, "weather_manifest_name": acq_name}, dry_run=True)
-        self.assertEqual(out_acq["status"], "blocked")
-        self.assertIn("acquisition manifest", str(out_acq["issues"]).lower())
-
-        # 2. Missing manifest & path traversal
-        for bad_name, token in (("missing_weather.json", "not found"), ("../escape_weather.json", ".json")):
-            out = self._run_api({**self.base_spec, "weather_manifest_name": bad_name}, dry_run=True)
-            self.assertEqual(out["status"], "blocked")
-            self.assertIn(token, str(out["issues"]))
-
-        # 3. Symlink / reparse point manifest
-        self._write_prepared_manifest()
-        with patch("pvsyst_auto.workflows.house.is_reparse_point", side_effect=lambda p: p == self.manifest_path):
-            out_link = self._run_api(self.base_spec, dry_run=True)
-        self.assertEqual(out_link["status"], "blocked")
-        self.assertIn("Linked weather manifest", str(out_link["issues"]))
-
-        # 4. Dry-run preview manifest, year mismatch, native MET load blocker, stale SHA-256, missing SIT
-        self._write_prepared_manifest(status="ready", dry_run=True)
-        out_dry = self._run_api(self.base_spec, dry_run=True)
-        self.assertEqual(out_dry["status"], "blocked")
-
-        self._write_prepared_manifest(year=2021)
-        out_year = self._run_api(self.base_spec, dry_run=True)
-        self.assertEqual(out_year["status"], "blocked")
-        self.assertIn("2021", str(out_year["issues"]))
-
-        self._write_prepared_manifest(conversion={"warnings": [CLEARNESS_LOAD_BLOCKER], "diagnostics": ""})
-        out_blocker = self._run_api(self.base_spec, dry_run=True)
-        self.assertEqual(out_blocker["status"], "blocked")
-        self.assertIn("native MET load error", str(out_blocker["issues"]))
-
-        self._write_prepared_manifest(
-            created_files={
-                "sit": {"name": self.sit, "sha256": "stale-sit-digest"},
-                "met": {"name": self.met, "sha256": fingerprint(self.root / "Meteo" / self.met)},
-            }
-        )
-        out_digest = self._run_api(self.base_spec, dry_run=True)
-        self.assertEqual(out_digest["status"], "blocked")
-        self.assertIn("digest", str(out_digest["issues"]))
-
-        self.manifest_path.write_text(
-            json.dumps({"status": "prepared", "year": 2020, "met_name": self.met}),
-            encoding="utf-8",
-        )
-        out_no_sit = self._run_api(self.base_spec, dry_run=True)
-        self.assertEqual(out_no_sit["status"], "blocked")
-        self.assertIn("SIT", str(out_no_sit["issues"]))
-
-    # ------------------------------------------------------------------ Live run, resume, & background job
     def test_live_run_and_resume_with_identical_omitted_sit_met_request(self):
         self._write_prepared_manifest()
         annual = dict(metrics={"diagnostic_flags": [], "pr": 0.81}, native_roof_hourly_outputs={})

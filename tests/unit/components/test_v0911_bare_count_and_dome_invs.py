@@ -84,34 +84,6 @@ class Blind025BareCountAndDomeTests(unittest.TestCase):
             self.assertIn("NbInputs=12", ond_text)
             self.assertIn("IDCMax=900", ond_text)
 
-    def test_pipe_table_bare_counts_bind_under_strict_lexer(self):
-        draft = extract_datasheet_draft(
-            component_type="OND",
-            datasheet_text=HUAWEI_TABLE,
-            manufacturer="Huawei",
-            model="SUN2000-50KTL-M3",
-        )
-        decl_map = {d["field"]: d for d in draft["declarations"]}
-        self.assertEqual(decl_map["NbMPPT"]["value"], 4.0)
-        self.assertEqual(decl_map["NbInputs"]["value"], 8.0)
-        with tempfile.TemporaryDirectory() as td:
-            ws = Path(td)
-            (ws / "ComposPV" / "Inverters").mkdir(parents=True)
-            (ws / "Results").mkdir()
-            preview = build_sourced_component(
-                ComponentStore(ws),
-                component_type="OND",
-                new_name="sun50_bare.OND",
-                manufacturer="Huawei",
-                model="SUN2000-50KTL-M3",
-                sources=draft["sources"],
-                declarations=draft["declarations"],
-                dry_run=True,
-                strict_lexer=True,
-            )
-            self.assertEqual(preview["issues"], [])
-            self.assertNotIn("NbMPPT", preview.get("defaulted_fields") or {})
-            self.assertNotIn("NbInputs", preview.get("defaulted_fields") or {})
 
     def test_dimensional_and_per_mppt_guards_remain_strict(self):
         fields, meta = extract_ond("Max DC Current per MPPT: 30 A")

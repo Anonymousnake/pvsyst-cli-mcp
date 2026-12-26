@@ -38,26 +38,6 @@ class NativeHandoverRoutingTests(unittest.TestCase):
                 self.assertIs(export.call_args.kwargs["native_handover"], options.get("native_handover", False))
                 self.assertIs(export.call_args.kwargs["dry_run"], options.get("dry_run", True))
 
-    def test_workflow_never_ignores_attachments_or_coerces_flags(self):
-        for invalid in ("true", "false", 1, 0, None):
-            with self.subTest(value=invalid):
-                result = export_engineering_delivery(self.store, **self.request, native_handover=invalid)
-                self.assertEqual(result["status"], "blocked")
-                self.assertIn("native_handover", result["issues"][0])
-        extras = {"comparison_name": "options.json", "excel_name": "cost.xlsx", "preview_html_name": "layout.html",
-                  "dxf_name": "roof.dxf", "sld_name": "scheme.svg", "engineering_audits": {}}
-        for dry_run in (True, False):
-            for field, value in extras.items():
-                with self.subTest(dry_run=dry_run, field=field):
-                    result = export_engineering_delivery(self.store, **self.request, dry_run=dry_run,
-                                                         native_handover=True, **{field: value})
-                    self.assertEqual(result["status"], "blocked")
-                    self.assertEqual(result["package_kind"], "native_revision_handover")
-                    self.assertIs(result["replay_cli_supported"], False)
-                    self.assertIs(result["package_complete"], False)
-                    self.assertIsNone(result["artifact"])
-                    self.assertIn("without comparisons", result["issues"][0])
-
     def test_compact_inline_receipt_keeps_scope_separate_from_completeness(self):
         scope = {"owner_acceptance": "not_assessed", "missing": ["monthly_ac"], "monthly_ac": "missing",
                  "document": "engineering/handover_scope.json"}

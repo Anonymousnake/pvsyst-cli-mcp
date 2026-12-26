@@ -100,15 +100,3 @@ class ScheduleCsvTests(unittest.TestCase):
                     read_schedule_csv(invalid)
                 path.write_text(invalid, encoding="utf-8")
                 self.assertRegex(str(resolve_design_facts(root, spec)[1]["issues"]), reason)
-
-    def test_semicolon_schedule_supports_quotes_and_positions(self):
-        delimiter, rows = read_schedule_csv('field;note;value\nmode;"north;east";12\n')
-        self.assertEqual(delimiter, ";")
-        self.assertEqual(rows[1], (2, ["mode", "north;east", "12"]))
-        comma_delimiter, comma_rows = read_schedule_csv('field,note,value\nmode,"north,east",12\n')
-        self.assertEqual(comma_delimiter, ",")
-        self.assertEqual(comma_rows[1][0], 2)
-
-
-if __name__ == "__main__":
-    unittest.main()

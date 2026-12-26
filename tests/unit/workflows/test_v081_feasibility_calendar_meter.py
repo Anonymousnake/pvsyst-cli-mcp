@@ -1,6 +1,5 @@
 """Feasibility: settlement evidence and phased calendar survive sync and job paths."""
 from pathlib import Path
-import time
 import unittest
 from unittest.mock import patch
 
@@ -14,12 +13,8 @@ class CalendarStudyTests(unittest.TestCase):
     save = house.HouseStudyTests.save
 
     def setUp(self):
-        house.HouseStudyTests.setUp(self)
-        self.root = Path(self._tmp.name).resolve() / "ws"
-        # The older house fixture covers 365 days of leap year 2024.
-        house.fixtures._write_pv_load_csv(self.base_csv, days=366)
-        self.record["output_guards"]["csv"] = house.fingerprint(self.base_csv)
-        self.save()
+        house.HouseStudyTests.setUp(self, days=366)
+        self.root = self.root.resolve()
 
     def spec(self, house_source=True):
         return {
@@ -79,16 +74,7 @@ class CalendarStudyTests(unittest.TestCase):
         job = jobs.submit_feasibility_job(workspace=self.root, spec_dict=spec, verbose=False,
             force_rerun=False, runtime=None, runner=lambda: optimize.run_feasibility_study(
                 self.cli, self.store, spec=spec, dry_run=False, confirm=True))
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            item = jobs.poll_feasibility_job(self.root, job_id=job["job_id"])
-            if item["job_status"] not in ("queued", "running"):
-                self.assertEqual(item["job_status"], "completed", item)
-                result = item["result"]
-                self.assertEqual(result["house_run_binding"]["csv_name"], self.base_csv.name)
-                self.assertEqual(result["meter_validation"]["comparison"]["coverage_pct"], 75)
-                self.assertIsNotNone(result["economics"])
-                break
-            time.sleep(.02)
-        else:
-            self.fail("Background study did not finish")
+        result = house.completed_study(self.root, job)
+        self.assertEqual(result["house_run_binding"]["csv_name"], self.base_csv.name)
+        self.assertEqual(result["meter_validation"]["comparison"]["coverage_pct"], 75)
+        self.assertIsNotNone(result["economics"])

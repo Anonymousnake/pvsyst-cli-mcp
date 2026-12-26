@@ -7,7 +7,7 @@ All notable changes to `pvsyst-cli-mcp` are documented here.
 - Check fixed ground sheds against native row geometry. Apply an explicit tilt increment to each documented roof orientation and keep authorized sensitivity studies separate from construction approval.
 - Read supplier text supplied as `.PAN` separately from native component files. Reconcile repeated inverter rows by MPPT and socket, and flag contradictory terminal states or contractual metering boundaries.
 - Include reconciled hourly, monthly and annual owner energy schedules, rounding rules and digests in the handover. These schedules do not establish a financial tariff.
-- Share repeated Windows fixtures and remove redundant source validation and duplicate test setup.
+- Consolidate duplicate tests and Windows fixtures. Remove redundant validation and forwarding wrappers while retaining source checks and native readback for BLIND-085 through BLIND-091.
 
 ## v0.102.0 — Source intake and equipment evidence
 

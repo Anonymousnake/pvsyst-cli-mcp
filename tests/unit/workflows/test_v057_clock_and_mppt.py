@@ -2,51 +2,17 @@
 from __future__ import annotations
 
 import math
-from pathlib import Path
-import tempfile
 import unittest
 
-from pvsyst_auto.components.single_diode import synthesize_ond_from_datasheet, synthesize_pan_from_datasheet
-from pvsyst_auto.components.store import ComponentStore
+from pvsyst_auto.components.single_diode import synthesize_ond_from_datasheet
 from pvsyst_auto.modeling._mppt_allocation import allocate_uneven_mppt_subarrays
-from pvsyst_auto.project.variants import VariantStore
 from pvsyst_auto.scene.roof_layout import plan_roof_auto_layout
 from pvsyst_auto.weather._hourly_clock import classify_utc_offset, rebin_half_hour_cyclic, rebin_half_hour_linear
 from pvsyst_auto.weather.acquisition import resolve_standard_clock
 from pvsyst_auto.workflows.design import simulate_design
 from pvsyst_auto.workflows.house import run_house_task
-from tests._fixtures import FakeCliBase, init_workspace, write_utf8_crlf
-
-
-def _seed_workspace() -> tuple[Path, VariantStore, FakeCliBase]:
-    root = Path(tempfile.mkdtemp(prefix="pvsyst_v057_"))
-    ws = init_workspace(root / "PVsyst8.1_Data")
-    pan = synthesize_pan_from_datasheet(
-        manufacturer="JASolar", model="JAM72D40-595", pnom_w=595.0,
-        isc_a=14.42, voc_v=52.2, imp_a=13.65, vmp_v=43.59,
-        width_m=1.134, height_m=2.333, bifaciality_factor=0.80,
-    )[0]
-    ond = synthesize_ond_from_datasheet(
-        manufacturer="Sungrow", model="SG350HX-20", pnom_ac_kw=320.0, pmax_ac_kw=352.0,
-        vmpp_min_v=500.0, vmpp_max_v=1500.0, vabs_max_v=1500.0,
-        nb_mppt=6, nb_inputs=30, idc_max_a=450.0, effic_max_pct=99.0, effic_euro_pct=98.8,
-    )[0]
-    write_utf8_crlf(ws / "ComposPV" / "PVmodules" / "Ejea_595W.PAN", pan)
-    write_utf8_crlf(ws / "ComposPV" / "Inverters" / "SG350HX.OND", ond)
-    write_utf8_crlf(
-        ws / "Sites" / "Ejea.SIT",
-        "PVObject_=pvSite\n  Version=8.1.7\n  Site=Ejea\n  Country=ES\n  Latitude=42.12\n  Longitude=-1.18\n  Altitude=300.0\n  TimeZone=1.0\nEnd of PVObject pvSite\n",
-    )
-    write_utf8_crlf(
-        ws / "Meteo" / "Ejea.MET",
-        "PVObject_=pvMeteo\n  Version=8.1.7\n  Comment=Synthetic\n  Site=Ejea\n  Year=2024\n"
-        + "\n".join(f"2024/{m:02d}/01 00:00,0,20" for m in range(1, 13))
-        + "\nEnd of PVObject pvMeteo\n",
-    )
-    comps = ComponentStore(ws)
-    store = VariantStore(ws, comps)
-    cli = FakeCliBase(ws, version="8.1.7")
-    return ws, comps, store, cli
+from tests._fixtures import write_utf8_crlf
+from tests.unit.workflows.test_v056_field_fixes import _seed_workspace
 
 
 class V057ClockAndMpptTests(unittest.TestCase):
@@ -110,7 +76,7 @@ class V057ClockAndMpptTests(unittest.TestCase):
         self.assertIn("15 inv x 6 MPPT @ 4 str", note)
         self.assertIn("1 shared inv (4 MPPT @ 5 str + 2 MPPT @ 4 str)", note)
         # End-to-end simulate_design dry_run with single unsplit 388-string entry succeeds!
-        _, _, store, cli = _seed_workspace()
+        _, store, cli = _seed_workspace(self, sungrow=True)
         spec = {
             "scope": "ground_tracker",
             "new_project": "EjeaAuto388.PRJ",
@@ -131,7 +97,7 @@ class V057ClockAndMpptTests(unittest.TestCase):
         self.assertAlmostEqual(dry["design_summary"]["installed_ac_kw"], 5120.0, places=2)
 
         # Non-uniform NbInputs (not divisible by NbMPPT) must refuse auto-splitting!
-        ws_nu, _, store_nu, cli_nu = _seed_workspace()
+        ws_nu, store_nu, cli_nu = _seed_workspace(self, sungrow=True)
         ond_nu = synthesize_ond_from_datasheet(
             manufacturer="Test", model="NonUniformInputs", pnom_ac_kw=320.0, pmax_ac_kw=352.0,
             vmpp_min_v=500.0, vmpp_max_v=1500.0, vabs_max_v=1500.0,
@@ -151,7 +117,8 @@ class V057ClockAndMpptTests(unittest.TestCase):
             )
 
     def test_string_aligned_roof_tables_work_with_shade_aware_native(self):
-        ws, comps, store, cli = _seed_workspace()
+        ws, store, cli = _seed_workspace(self, sungrow=True)
+        comps = store.components
         plan = plan_roof_auto_layout(
             workspace=ws,
             auto_layout={

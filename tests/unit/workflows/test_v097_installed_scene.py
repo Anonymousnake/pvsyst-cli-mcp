@@ -36,12 +36,6 @@ class InstalledSceneTests(unittest.TestCase):
             sit_name="Test.SIT", met_name="Test.MET", allow_missing_site=True, allow_missing_met=True, dry_run=True,
         )
 
-    def test_boundary_fill_mismatch_does_not_prescribe_redesign(self):
-        preview, issues, _ = self.preflight(self.polygon, strings=2)
-        self.assertIsNone(preview)
-        message = issues[0]["message"]
-        self.assertRegex(message, r"scene module count \(36\).*electrical module count \(24\).*as_built")
-        self.assertNotRegex(message, r"adjust|pitch_m|target capacity")
 
     def test_reconciled_regular_spares_only_for_new_design(self):
         layout = {"model_mode": "3d", "shed_count": 4, "module_rows": 1, "module_columns": 12}

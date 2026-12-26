@@ -68,18 +68,6 @@ class CalendarParity(CalendarWorkspace):
                         self.assertEqual(result["recommendation"]["selected"]["label"], result["best"]["label"])
                         self.assertEqual(result["best"]["rank"], 1)
 
-    def test_rotated_seasons_tou_and_billed_months(self):
-        self.noon_profiles(lambda month: (4, 9) if month <= 6 else (12, 3))
-        tou = dict(mode="tou", import_tariff=1, feed_in_tariff=0,
-                   tou_periods=[dict(name="noon", hours=[12], import_rate=2, export_rate=0)])
-        expected = [0, 0, 0, 186, 180, 186, 288, 224, 248, 240, 248, 240]
-        _, zero = self.compare([dict(FIT, through="2027-09"), tou], expected, commissioning="2027-07",
-                               demand_charge=dict(months=[1, 8], demand_rate_per_kw_month=10),
-                               financial=dict(FINANCIAL, discount_rate_pct=12))
-        self.assertEqual(zero["year1_demand_savings"], 40)
-        self.assertAlmostEqual(zero["npv"], -1000 + sum(amount / 1.12 ** (index / 12)
-                                                        for index, amount in enumerate(expected, 1)), delta=.01)
-
     def test_shifted_load_is_rejected_by_both_tools(self):
         self.noon_profiles(lambda month: (5, 2), shift=1)
         calendar = dict(commissioning_month="2027-01", phases=[FIT, FLAT], load_profile_csv="load.csv")

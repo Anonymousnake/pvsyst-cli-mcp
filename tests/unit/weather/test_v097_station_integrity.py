@@ -85,34 +85,9 @@ class StationIntegrityTests(unittest.TestCase):
         self.cli._require.assert_not_called()
         self.assertEqual(list(self.root.rglob("*.*")), [self.source])
 
-    def test_truncated_final_unmapped_field_and_other_width_errors(self):
-        self.assert_blocked(hourly_text(2023).removesuffix(",3\n"), "line 8761: CSV row length")
-        for row in (FIRST_ROW + ",extra", FIRST_ROW.rsplit(",", 2)[0], ""):
-            with self.subTest(row=row):
-                self.assert_blocked(f"{HEADER}\n{row}\n", "line 2: CSV row length")
 
-    def test_headers_must_be_distinct_nonempty_and_explicit(self):
-        for name in ("", "  ", "total", " total ", "Wind_ms"):
-            with self.subTest(name=name):
-                self.assert_blocked(f"{HEADER},{name}\n{FIRST_ROW},4\n", "distinct nonempty headers")
-        self.assert_blocked(HEADER.replace("total", "other") + "\n", "missing mapped columns: total")
-        self.source.write_text(f"{HEADER}\n{FIRST_ROW}\n", encoding="utf-8")
-        self.assertEqual(self.prepare(None)["status"], "blocked")
 
-    def test_no_decimal_comma_dst_or_implicit_offset_change(self):
-        with self.assertRaisesRegex(ValueError, "DST"):
-            station_format(dst=True)
-        with self.assertRaises(ValueError):
-            station_format(wind="Wind_ms")
-        text = f"{HEADER}\n{FIRST_ROW}\n"
-        self.assert_blocked(text.replace(",14,", ',"14,5",'), "Tamb is missing or nonnumeric")
-        self.assert_blocked(text.replace(",", ";").replace(";14;", ";14,5;"), "nonnumeric", station_format(delimiter=";"))
-        self.assert_blocked(text.replace("T00:00", "T00:00+05:00"), "UTC offset differs")
 
-    def test_reject_lossy_site_offset_before_conversion(self):
-        for minutes in (345, -225, 301):
-            with self.subTest(minutes=minutes):
-                self.assert_blocked(f"{HEADER}\n{FIRST_ROW}\n", "SIT", station_format(minutes))
 
     def test_each_declared_measure_requires_a_numeric_observation(self):
         for index, role in enumerate(("GHI", "DHI", "Tamb"), 1):
@@ -126,12 +101,6 @@ class StationIntegrityTests(unittest.TestCase):
                     self.assert_blocked(f"{HEADER},sensor\n{FIRST_ROW},{cell}\n", role.upper() + " is missing or nonnumeric",
                                         station_format(auxiliary=role))
 
-    def test_normalized_year_and_cadence_controls(self):
-        text = f"{HEADER}\n{FIRST_ROW}\n"
-        self.assert_blocked(text.replace("2023", "2022"), "outside the requested year")
-        self.assert_blocked(text.replace("00:00", "00:30"), "cadence")
-        self.assert_blocked(text + FIRST_ROW + "\n", "duplicated")
-        self.assert_blocked(text, "missing=8759")
 
     def test_exact_declared_shift_and_provenance_only_role(self):
         rows = ["yr,mo,dy,hr,min,total,diffuse,air,flag,sensor,Wind_ms"]

@@ -93,19 +93,8 @@ def _competition_ranks(ordered: list[dict[str, Any]], rank_by: str) -> dict[str,
     return ranks
 
 
-def _winner_set(rows: list[dict[str, Any]], rank_by: str, orig_pos: dict[str, int]) -> frozenset[str]:
-    ordered = _sort_rows(rows, rank_by, orig_pos)
-    ranks = _competition_ranks(ordered, rank_by)
-    return frozenset(lbl for lbl, rk in ranks.items() if rk == 1)
-
-
-def _winner_label(rows: list[dict[str, Any]], rank_by: str, orig_pos: dict[str, int]) -> str | None:
-    wset = _winner_set(rows, rank_by, orig_pos)
-    if not wset:
-        return None
-    if len(wset) == 1:
-        return next(iter(wset))
-    return " / ".join(sorted(wset))
+def _winner_label(winners: frozenset[str]) -> str | None:
+    return " / ".join(sorted(winners)) if winners else None
 
 
 def _classify_impact(field: str, low: float, base: float, high: float, declared: str, arch_target: str | None) -> str:
@@ -134,14 +123,12 @@ def validate_intent_assumptions(
 ) -> tuple[list[NormalizedAssumption], list[ModelingDiagnostic]]:
     """Strictly validate intent_assumptions, resolving effective impact and deterministic base values."""
     diags: list[ModelingDiagnostic] = []
+
+    def invalid(path: str, message: str) -> None:
+        diags.append(ModelingDiagnostic(PHYSICAL_INFEASIBLE, path, message))
+
     if not isinstance(raw_items, list) or not (1 <= len(raw_items) <= 16):
-        diags.append(
-            ModelingDiagnostic(
-                PHYSICAL_INFEASIBLE,
-                "intent_assumptions",
-                "intent_assumptions must be a non-empty list of 1..16 range assumptions.",
-            )
-        )
+        invalid("intent_assumptions", "intent_assumptions must be a non-empty list of 1..16 range assumptions.")
         return [], diags
 
     seen_fields: set[str] = set()
@@ -149,46 +136,37 @@ def validate_intent_assumptions(
     for idx, item in enumerate(raw_items):
         path = f"intent_assumptions[{idx}]"
         if not isinstance(item, dict):
-            diags.append(ModelingDiagnostic(PHYSICAL_INFEASIBLE, path, "Each assumption must be an object."))
+            invalid(path, "Each assumption must be an object.")
             continue
         field = str(item.get("field") or "").strip()
         arch_target: str | None = None
         if field.startswith("architecture_capex."):
             arch_target = field.split(".", 1)[1]
             if arch_target not in _VALID_ARCHITECTURES:
-                diags.append(
-                    ModelingDiagnostic(
-                        PHYSICAL_INFEASIBLE,
-                        f"{path}.field",
-                        f"Unknown architecture in {field!r}; expected one of {sorted(_VALID_ARCHITECTURES)}.",
-                    )
-                )
+                invalid(f"{path}.field", f"Unknown architecture in {field!r}; expected one of {sorted(_VALID_ARCHITECTURES)}.")
                 continue
-        elif field not in _ECONOMIC_FIELDS and field not in _CONSTRAINT_FIELDS:
-            diags.append(
-                ModelingDiagnostic(
-                    PHYSICAL_INFEASIBLE,
-                    f"{path}.field",
-                    f"Unsupported assumption field {field!r}; supported fields: {sorted(_ECONOMIC_FIELDS | _CONSTRAINT_FIELDS)} or 'architecture_capex.<architecture>'.",
-                )
+        elif field not in _HIGH_LEVERAGE_FIELDS:
+            invalid(
+                f"{path}.field",
+                f"Unsupported assumption field {field!r}; supported fields: {sorted(_HIGH_LEVERAGE_FIELDS)} or 'architecture_capex.<architecture>'.",
             )
             continue
 
         if field in seen_fields:
-            diags.append(ModelingDiagnostic(PHYSICAL_INFEASIBLE, f"{path}.field", f"Duplicate assumption field {field!r}."))
+            invalid(f"{path}.field", f"Duplicate assumption field {field!r}.")
             continue
         seen_fields.add(field)
 
         low_raw, high_raw = item.get("low"), item.get("high")
         if not _is_num(low_raw) or not _is_num(high_raw):
-            diags.append(ModelingDiagnostic(PHYSICAL_INFEASIBLE, path, f"{field!r} requires finite numeric low and high bounds."))
+            invalid(path, f"{field!r} requires finite numeric low and high bounds.")
             continue
         low, high = float(low_raw), float(high_raw)
         if low > high:
-            diags.append(ModelingDiagnostic(PHYSICAL_INFEASIBLE, path, f"{field!r} requires low ({low}) <= high ({high})."))
+            invalid(path, f"{field!r} requires low ({low}) <= high ({high}).")
             continue
         if field == "yield_uncertainty_pct" and low < -100.0:
-            diags.append(ModelingDiagnostic(PHYSICAL_INFEASIBLE, f"{path}.low", "yield_uncertainty_pct low cannot be below -100%."))
+            invalid(f"{path}.low", "yield_uncertainty_pct low cannot be below -100%.")
             continue
         base_raw = item.get("base")
         if base_raw is None:
@@ -196,21 +174,20 @@ def validate_intent_assumptions(
         elif _is_num(base_raw):
             base = float(base_raw)
             if not (low <= base <= high):
-                diags.append(ModelingDiagnostic(PHYSICAL_INFEASIBLE, f"{path}.base", f"{field!r} base ({base}) must lie within [{low}, {high}]."))
+                invalid(f"{path}.base", f"{field!r} base ({base}) must lie within [{low}, {high}].")
                 continue
         else:
-            diags.append(ModelingDiagnostic(PHYSICAL_INFEASIBLE, f"{path}.base", f"{field!r} base must be a finite number."))
+            invalid(f"{path}.base", f"{field!r} base must be a finite number.")
             continue
 
         declared = item.get("impact", "auto")
         if declared not in ("auto", "high", "medium", "low"):
-            diags.append(ModelingDiagnostic(PHYSICAL_INFEASIBLE, f"{path}.impact", f"Invalid impact {declared!r}."))
+            invalid(f"{path}.impact", f"Invalid impact {declared!r}.")
             continue
-        raw_conf = item.get("confirmed", False)
-        if type(raw_conf) is not bool:
-            diags.append(ModelingDiagnostic(PHYSICAL_INFEASIBLE, f"{path}.confirmed", f"{field!r} confirmed must be a strict boolean."))
+        confirmed = item.get("confirmed", False)
+        if type(confirmed) is not bool:
+            invalid(f"{path}.confirmed", f"{field!r} confirmed must be a strict boolean.")
             continue
-        confirmed = raw_conf
         if confirmed and isinstance(spec, dict):
             spec_val: float | None = None
             spec_path: str | None = None
@@ -235,21 +212,15 @@ def validate_intent_assumptions(
                 spec_val, spec_path = float(spec["site"]["site_area_m2"]), "site.site_area_m2"
             if spec_val is not None:
                 if base_raw is not None and abs(base - spec_val) > 1e-6:
-                    diags.append(
-                        ModelingDiagnostic(
-                            PHYSICAL_INFEASIBLE,
-                            f"{path}.base",
-                            f"Confirmed {field!r} base ({base}) conflicts with {spec_path} ({spec_val}); align spec before simulation.",
-                        )
+                    invalid(
+                        f"{path}.base",
+                        f"Confirmed {field!r} base ({base}) conflicts with {spec_path} ({spec_val}); align spec before simulation.",
                     )
                     continue
                 if not (low <= spec_val <= high):
-                    diags.append(
-                        ModelingDiagnostic(
-                            PHYSICAL_INFEASIBLE,
-                            path,
-                            f"Confirmed {field!r} range [{low}, {high}] does not cover {spec_path} ({spec_val}); align spec before simulation.",
-                        )
+                    invalid(
+                        path,
+                        f"Confirmed {field!r} range [{low}, {high}] does not cover {spec_path} ({spec_val}); align spec before simulation.",
                     )
                     continue
         eff_impact = _classify_impact(field, low, base, high, declared, arch_target)
@@ -393,10 +364,15 @@ def evaluate_ranged_intent(
     )
     rank_by = str(spec.get("rank_by", "npv"))
     orig_pos = {str(r["label"]): i for i, r in enumerate(base_rows)}
-    base_ordered = _sort_rows(base_rows, rank_by, orig_pos)
-    base_ranks = _competition_ranks(base_ordered, rank_by)
-    base_wset = _winner_set(base_rows, rank_by, orig_pos)
-    base_winner = _winner_label(base_rows, rank_by, orig_pos)
+
+    def rank_rows(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, int], frozenset[str]]:
+        ordered = _sort_rows(rows, rank_by, orig_pos)
+        ranks = _competition_ranks(ordered, rank_by)
+        winners = frozenset(label for label, rank in ranks.items() if rank == 1)
+        return ordered, ranks, winners
+
+    base_ordered, base_ranks, base_wset = rank_rows(base_rows)
+    base_winner = _winner_label(base_wset)
 
     # Track per-candidate metric min/max and joint competition rank min/max across observed OAT scenarios.
     cand_vals: dict[str, list[float]] = {str(r["label"]): [] for r in base_rows}
@@ -422,31 +398,57 @@ def evaluate_ranged_intent(
         extra_q: dict[str, Any] = {}
         can_sweep = (a.field in _ECONOMIC_FIELDS or a.arch_target is not None) and bool(base_rows)
         can_constraint_sweep = (a.field in _CONSTRAINT_FIELDS) and (store is not None)
+        scenarios = None
+        budget_filtered = False
         if can_constraint_sweep:
             from pvsyst_auto.workflows._design_plan import re_evaluate_constraint_scenario
             low_sc = re_evaluate_constraint_scenario(store, spec=spec, field=a.field, value=a.low)
             high_sc = re_evaluate_constraint_scenario(store, spec=spec, field=a.field, value=a.high)
             if low_sc is not None and high_sc is not None:
-                low_rows_c = low_sc["rows"]
-                high_rows_c = high_sc["rows"]
-                low_wset = _winner_set(low_rows_c, rank_by, orig_pos) if low_rows_c else frozenset()
-                high_wset = _winner_set(high_rows_c, rank_by, orig_pos) if high_rows_c else frozenset()
-                win_low = _winner_label(low_rows_c, rank_by, orig_pos) if low_rows_c else None
-                win_high = _winner_label(high_rows_c, rank_by, orig_pos) if high_rows_c else None
-                if not base_wset or not low_wset or not high_wset:
-                    flips = None
-                else:
-                    flips = (low_wset != base_wset) or (high_wset != base_wset) or (low_wset != high_wset)
+                scenarios = low_sc["rows"], high_sc["rows"]
+        elif can_sweep:
+            win_low = win_high = None
+            low_rows, high_rows = (
+                _evaluate_scenario_rows(
+                    base_rows, spec=spec, workspace=workspace,
+                    override_field=a.field, override_val=value, arch_target=a.arch_target,
+                )
+                for value in (a.low, a.high)
+            )
+            if low_rows is not None and high_rows is not None:
+                raw_budget = spec.get("max_budget")
+                if not (_is_num(raw_budget) and float(raw_budget) > 0.0
+                        and (a.field == "capex_per_kw_dc" or a.arch_target is not None)):
+                    scenarios = low_rows, high_rows
+                elif not has_budget_rejected:
+                    budget_limit = float(raw_budget)
+                    scenarios = tuple(
+                        [row for row in rows if float(row["capex_total"]) <= budget_limit + 1e-6]
+                        for rows in (low_rows, high_rows)
+                    )
+                    budget_filtered = len(scenarios[0]) != len(low_rows) or len(scenarios[1]) != len(high_rows)
+
+        if scenarios is not None:
+            low_rows, high_rows = scenarios
+            low_ranked, high_ranked = rank_rows(low_rows), rank_rows(high_rows)
+            low_wset, high_wset = low_ranked[2], high_ranked[2]
+            win_low, win_high = _winner_label(low_wset), _winner_label(high_wset)
+            if base_wset and low_wset and high_wset:
+                if low_wset != base_wset or high_wset != base_wset:
+                    flips = True
+                elif not budget_filtered:
+                    flips = False
+            if can_constraint_sweep:
                 capacities = [
                     {str(r["label"]): r.get("installed_dc_kw") for r in rows}
-                    for rows in (base_rows, low_rows_c, high_rows_c)
+                    for rows in (base_rows, low_rows, high_rows)
                 ]
                 cap_changed: bool | None = None
                 if all(_is_num(v) for group in capacities for v in group.values()):
                     cap_changed = not (capacities[0] == capacities[1] == capacities[2])
                 extra_q["capacity_changed"] = cap_changed
-                low_binds = sorted({str(r.get("binding_constraint")) for r in low_rows_c if r.get("binding_constraint")})
-                high_binds = sorted({str(r.get("binding_constraint")) for r in high_rows_c if r.get("binding_constraint")})
+                low_binds = sorted({str(r.get("binding_constraint")) for r in low_rows if r.get("binding_constraint")})
+                high_binds = sorted({str(r.get("binding_constraint")) for r in high_rows if r.get("binding_constraint")})
                 if low_binds:
                     extra_q["binding_constraints_at_low"] = low_binds
                 if high_binds:
@@ -456,82 +458,28 @@ def evaluate_ranged_intent(
                         f"Installed DC capacity remained unchanged across [{a.low}, {a.high}] "
                         f"(binding constraints: low={low_binds or ['other']}, high={high_binds or ['other']})."
                     )
-                for sc_rows in (low_rows_c, high_rows_c):
-                    for sr in sc_rows:
-                        lbl = str(sr["label"])
-                        if lbl not in orig_pos:
-                            orig_pos[lbl] = len(orig_pos)
-                            cand_vals[lbl] = []
-                            cand_ranks[lbl] = []
-                            cand_base_val[lbl] = None
-                            cand_meta[lbl] = {
-                                "architecture": sr.get("architecture"),
-                                "metric_source": sr.get("metric_source", "estimated_proxy"),
+            for rows, ranked in zip(scenarios, (low_ranked, high_ranked)):
+                if can_constraint_sweep:
+                    for row in rows:
+                        label = str(row["label"])
+                        if label not in orig_pos:
+                            orig_pos[label] = len(orig_pos)
+                            cand_vals[label] = []
+                            cand_ranks[label] = []
+                            cand_base_val[label] = None
+                            cand_meta[label] = {
+                                "architecture": row.get("architecture"),
+                                "metric_source": row.get("metric_source", "estimated_proxy"),
                             }
-                    sc_ord = _sort_rows(sc_rows, rank_by, orig_pos)
-                    sc_ranks = _competition_ranks(sc_ord, rank_by)
-                    for sr in sc_ord:
-                        lbl = str(sr["label"])
-                        sv = _extract_val(sr, rank_by)
-                        if sv is not None:
-                            cand_vals[lbl].append(sv)
-                            if lbl in sc_ranks:
-                                cand_ranks[lbl].append(sc_ranks[lbl])
-        elif can_sweep:
-            win_low = win_high = None
-            low_rows = _evaluate_scenario_rows(
-                base_rows, spec=spec, workspace=workspace,
-                override_field=a.field, override_val=a.low, arch_target=a.arch_target,
-            )
-            high_rows = _evaluate_scenario_rows(
-                base_rows, spec=spec, workspace=workspace,
-                override_field=a.field, override_val=a.high, arch_target=a.arch_target,
-            )
-            if low_rows is not None and high_rows is not None:
-                raw_budget = spec.get("max_budget")
-                budget_limit = (
-                    float(raw_budget)
-                    if _is_num(raw_budget)
-                    and float(raw_budget) > 0.0
-                    and (a.field == "capex_per_kw_dc" or a.arch_target is not None)
-                    else None
-                )
-                if budget_limit is not None and has_budget_rejected:
-                    flips = None
-                    win_low = None
-                    win_high = None
-                else:
-                    eff_low = (
-                        [sr for sr in low_rows if float(sr["capex_total"]) <= budget_limit + 1e-6]
-                        if budget_limit is not None
-                        else low_rows
-                    )
-                    eff_high = (
-                        [sr for sr in high_rows if float(sr["capex_total"]) <= budget_limit + 1e-6]
-                        if budget_limit is not None
-                        else high_rows
-                    )
-                    low_wset = _winner_set(eff_low, rank_by, orig_pos)
-                    high_wset = _winner_set(eff_high, rank_by, orig_pos)
-                    win_low = _winner_label(eff_low, rank_by, orig_pos)
-                    win_high = _winner_label(eff_high, rank_by, orig_pos)
-                    if not base_wset or not low_wset or not high_wset:
-                        flips = None  # indeterminate loss of finite/feasible winner
-                    else:
-                        flips = (low_wset != base_wset) or (high_wset != base_wset) or (low_wset != high_wset)
-                    if budget_limit is not None and flips is False:
-                        if len(eff_low) != len(low_rows) or len(eff_high) != len(high_rows):
-                            flips = None
-                    for sc_rows in (eff_low, eff_high):
-                        sc_ord = _sort_rows(sc_rows, rank_by, orig_pos)
-                        sc_ranks = _competition_ranks(sc_ord, rank_by)
-                        for sr in sc_ord:
-                            lbl = str(sr["label"])
-                            sv = _extract_val(sr, rank_by)
-                            if sv is not None:
-                                cand_vals[lbl].append(sv)
-                                if lbl in sc_ranks:
-                                    cand_ranks[lbl].append(sc_ranks[lbl])
+                    ranked = rank_rows(rows)
+                ordered, ranks, _ = ranked
+                for row in ordered:
+                    label = str(row["label"])
+                    value = _extract_val(row, rank_by)
+                    if value is not None:
+                        cand_vals[label].append(value)
+                        if label in ranks:
+                            cand_ranks[label].append(ranks[label])
         questions.append(
             {
                 "field": a.field,
@@ -600,7 +548,7 @@ def evaluate_ranged_intent(
     elif 2 <= len(non_blocking_unconf) <= 4 and base_rows and base_wset:
         for combo in itertools.product(*(((a.field, a.low, a.arch_target), (a.field, a.high, a.arch_target)) for a in non_blocking_unconf)):
             j_rows = _evaluate_scenario_rows(base_rows, spec=spec, workspace=workspace, overrides=list(combo))
-            if j_rows is None or _winner_set(j_rows, rank_by, orig_pos) != base_wset:
+            if j_rows is None or rank_rows(j_rows)[2] != base_wset:
                 joint_flip_detected = True
                 break
         if joint_flip_detected:

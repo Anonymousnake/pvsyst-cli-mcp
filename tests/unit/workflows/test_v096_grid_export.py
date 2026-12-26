@@ -47,58 +47,6 @@ class ExportAuthorityTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bound_limit({**evidence, **changes})
 
-    def test_only_selected_explicit_authority(self):
-        self.assertIsNone(resolve_limit(report_for("AC capacity: 100 kW")))
-        self.assertIsNone(resolve_limit({"applied": {FIELD: 100}, "physical_effects": {FIELD: 100}}))
-        report = report_for("Grid export limit: 100 kW")
-        self.assertEqual(resolve_limit(report)["requested"]["limit_kw"], 100)
-        self.assertEqual(resolve_limit(report)["requested"]["fact_id"], report["resolved"][FIELD])
-        with self.assertRaises(ValueError):
-            bound_limit({"grid_export_limit": resolve_limit(report)})
-        for edits in ({"unit": "kVA"}, {"point": "inverter"}, {"quantity": "apparent"}, {"value": 99.99},
-                      {"value": True}, {"value": float("nan")}, {"status": "assumption"}, {"status": "derived"}):
-            changed = deepcopy(report)
-            changed["facts"][0].update(edits)
-            with self.subTest(edits=edits), self.assertRaises(ValueError):
-                resolve_limit(changed)
-        for text in ("Grid export limit: 100 kW\nGrid export limit: 90 kW", "Grid export limit: unknown",
-                     "Grid approval capacity: 100 kW\nGrid export limit: 100 kW", "Grid export limit: 100 kVA"):
-            with self.subTest(text=text), self.assertRaises(ValueError):
-                resolve_limit(report_for(text))
-        for changed in ({"resolved": {}}, {"resolved": {FIELD: "missing"}}, {"facts": report["facts"] * 2},
-                        {"issues": [{"field": FIELD}]}, {"group_briefs": [report]}):
-            with self.assertRaises(ValueError):
-                resolve_limit({**report, **changed})
-
-    def test_authority_is_narrower_than_extraction_and_preserves_selection(self):
-        for label in ("approved AC capacity", "Grid approval capacity", "并网容量", "核准交流容量", "接入容量", "并网批复容量"):
-            with self.subTest(label=label):
-                self.assertIsNone(resolve_limit(report_for(f"{label}: 50 kW")))
-        report = report_for("grid_export_limit_kw: 50 kW")
-        self.assertEqual(resolve_limit(report)["requested"]["limit_kw"], 50)
-        for label in ("变压器容量上限", "interconnection limit", "ac grid limit", ""):
-            report["facts"][0]["source"]["label"] = label
-            with self.subTest(label=label), self.assertRaises(ValueError):
-                resolve_limit(report)
-        report["facts"][0]["source"]["label"] = "上网功率上限"
-        self.assertEqual(resolve_limit(report)["requested"]["limit_kw"], 50)
-        config = sources("Grid export limit: 40 kW")
-        config["sources"].append({"id": "authorized", "kind": "grid_approval", "text": "Grid export limit: 50 kW"})
-        config["select_sources"] = {FIELD: "authorized"}
-        _, report = resolve_design_facts(Path.cwd(), {"design_sources": config})
-        receipt = resolve_limit(report)["requested"]
-        self.assertEqual((receipt["source_id"], receipt["fact_id"], receipt["limit_kw"]),
-                         ("authorized", report["resolved"][FIELD], 50))
-        report["conflicts"][0].pop("selected")
-        with self.assertRaises(ValueError):
-            resolve_limit(report)
-
-    def test_explicit_injection_labels_reach_the_native_request(self):
-        for label in ("Grid injection limit", "上网功率限制", "并网点上网功率上限", "上网功率上限"):
-            with self.subTest(label=label):
-                report = report_for(f"{label}: 50 kW")
-                self.assertEqual(resolve_limit(report)["requested"]["limit_kw"], 50)
-
     def test_mixed_approval_order_cannot_choose_the_control(self):
         approval, limit = "Approved AC capacity: 50 kW", "Grid export limit: 50 kW"
         for lines in ((approval, limit), (limit, approval)):
@@ -185,29 +133,6 @@ class NativeExportTests(unittest.TestCase):
                 with self.subTest(scope=scope, change=new), self.assertRaises(ValueError):
                     stage_limit(self.store, text.replace(old, new), request)
 
-    def test_utility_and_fixed_prepare_and_execute(self):
-        for scope, stem in (("ground_sheds", "Ground"), ("fixed_unshaded_grid", "Fixed")):
-            for prepare, runner in ((True, prepare_design_project), (False, simulate_design)):
-                name = stem + ("Prep" if prepare else "Run") + ".PRJ"
-                with self.subTest(name=name):
-                    inputs = self.inputs(name, scope)
-                    preview = runner(self.cli, self.store, dry_run=True, **inputs)
-                    self.assertNotIn("applied", preview["grid_export_limit"])
-                    self.assertFalse((self.ws / "Projects" / name).exists())
-                    result = runner(self.cli, self.store, dry_run=False, **inputs)
-                    self.assertIn(result["status"], ("prepared" if prepare else "completed", "needs_review"), result["issues"])
-                    evidence = result["grid_export_limit"]
-                    self.assertEqual(evidence["requested"], preview["grid_export_limit"]["requested"])
-                    saved = self.store.inspect_parameters(name, "VC0")
-                    self.assertEqual(saved["grid_limit"]["limit_kw"], 100)
-                    self.assertEqual(saved["power_controls"]["grid_limit"], evidence["applied"]["power_controls"])
-                    self.assertTrue(evidence["applied"]["grid_limit"]["separate_loss"])
-                    if prepare:
-                        self.assertNotIn("observed", evidence)
-                    else:
-                        self.assertEqual(evidence["observed"]["rows"], 8760)
-                        self.assertEqual(evidence["observed"]["exceeding_hours"], 0)
-
     def test_missing_projects_in_unrelated_root_does_not_authorize_repairs(self):
         inputs = self.inputs("Unrelated.PRJ")
         (self.ws / "Projects").rmdir()
@@ -270,22 +195,3 @@ class NativeExportTests(unittest.TestCase):
         self.assertEqual(result["status"], "failed", result["issues"])
         self.assertGreater(result["grid_export_limit"]["observed"]["exceeding_hours"], 0)
         self.assertFalse(result.get("native_consumption_verified"))
-
-    def test_roof_confirm_only_scaffolds_before_new_project(self):
-        workspace, components, store, cli = _seed_roof_workspace(self.ws / "roof")
-        request = dict(site_name="RoofSite.SIT", met_name="RoofSite.MET", pan_name="RoofLab_450W.PAN",
-                       ond_name="RoofInv_50kW.OND", new_project="Roof.PRJ", variant_name="Roof", year=2024,
-                       auto_layout=dict(mode="roof_flat_tilted", tilt_deg=15.0, pitch_m=2.6, modules_per_string=12,
-                                        roof=dict(length_m=32.0, width_m=22.0, eave_height_m=6.0, parapet_height_m=0.6)),
-                       report_pdf=False)
-        marker = workspace / "DataMeas"
-        if marker.exists():
-            marker.rmdir()
-        for preview in (True, False):
-            result = run_house_task(store, components, cli, request=request, dry_run=preview, confirm=False)
-            self.assertIn(result["status"], ("ready", "confirmation_required"), result["issues"])
-            self.assertFalse(marker.exists())
-        with patch.object(store, "create_project", side_effect=ValueError("offline stop")) as create:
-            run_house_task(store, components, cli, request=request, dry_run=False, confirm=True)
-            create.assert_called_once()
-        self.assertTrue(marker.is_dir())

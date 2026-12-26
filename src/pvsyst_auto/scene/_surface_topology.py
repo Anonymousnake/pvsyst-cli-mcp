@@ -5,6 +5,8 @@ import math
 from collections import Counter, defaultdict
 from itertools import product
 
+from pvsyst_auto.scene.geometry import cross as _cross
+
 COORD_TOL = 2e-5
 NORMAL_TOL = 1e-7
 
@@ -46,10 +48,6 @@ def _dot(a, b):
     if not math.isfinite(value):
         raise ValueError("Derived geometry is not finite")
     return value
-
-
-def _cross(a, b):
-    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
 
 
 def face_normal(points, face):

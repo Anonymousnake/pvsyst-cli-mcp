@@ -144,17 +144,20 @@ def _house_request() -> dict:
     }
 
 
+def _house_scene(*obstacles):
+    raw_house, layout, modules, source = _sample_house_fixture()
+    pocket = house_profile(raw_house)
+    profiles = obstacle_profiles(list(obstacles), existing_names=["SouthRoof"]) if obstacles else []
+    tables = table_profiles(layout, pocket, modules, source)
+    return build_scene_from_house(pocket, tables, profiles, source, modules), tables
+
+
 class UnifiedSceneAndProjectionTests(unittest.TestCase):
     def test_house_scene_stable_ids_and_mesh_order_preserved(self):
-        raw_house, raw_layout, modules, source = _sample_house_fixture()
-        pocket = house_profile(raw_house)
-        obs = obstacle_profiles(
-            [{"kind": "wall", "name": "WestWall", "start_m": [-1.5, -3.0, 0.0], "end_m": [-1.5, 8.0, 0.0], "height_m": 12.0}],
-            existing_names=["SouthRoof"],
-        )
-        tables = table_profiles(raw_layout, pocket, modules, source)
-        scene_a = build_scene_from_house(pocket, tables, obs, source, modules)
-        scene_b = build_scene_from_house(pocket, tables, obs, source, modules)
+        wall = {"kind": "wall", "name": "WestWall", "start_m": [-1.5, -3.0, 0.0],
+                "end_m": [-1.5, 8.0, 0.0], "height_m": 12.0}
+        scene_a, _ = _house_scene(wall)
+        scene_b, _ = _house_scene(wall)
         self.assertEqual(scene_a.scene_id, scene_b.scene_id)
         self.assertEqual(scene_a.validation_errors, ())
         self.assertEqual(scene_a.total_modules, 24)
@@ -183,33 +186,12 @@ class UnifiedSceneAndProjectionTests(unittest.TestCase):
         self.assertTrue(any("tracker" in reason.lower() for reason in reports["pvsyst_module_layout"]["unsupported_reasons"]))
         self.assertEqual(reports["dxf_bom"]["fidelity"], "approximate")
 
-    def test_house_projection_reports_exact_when_module_layout_active(self):
-        raw_house, raw_layout, modules, source = _sample_house_fixture()
-        pocket = house_profile(raw_house)
-        tables = table_profiles(raw_layout, pocket, modules, source)
-        scene = build_scene_from_house(pocket, tables, [], source, modules)
-        reports = {
-            r["backend"]: r
-            for r in evaluate_projections(
-                scene, shading_mode="module_layout", wiring_mode="shade_aware_native", has_string_layout=True
-            )
-        }
-        self.assertEqual(reports["pvsyst_vc0"]["fidelity"], "exact")
-        self.assertEqual(reports["pvsyst_module_layout"]["fidelity"], "exact")
-        self.assertEqual(reports["webgl_preview"]["fidelity"], "exact")
-
-
 class ShadeAwareWiringSolverTests(unittest.TestCase):
     def test_west_obstacle_selects_left_right_2x6_blocks_and_matches_headless_builder(self):
-        raw_house, raw_layout, modules, source = _sample_house_fixture()
-        pocket = house_profile(raw_house)
-        obs = obstacle_profiles(
-            [{"kind": "wall", "name": "WestTower", "start_m": [-1.5, -4.0, 0.0], "end_m": [-1.5, 9.0, 0.0], "height_m": 12.0}],
-            existing_names=["SouthRoof"],
-        )
-        tables = table_profiles(raw_layout, pocket, modules, source)
-        scene = build_scene_from_house(pocket, tables, obs, source, modules)
-
+        scene, tables = _house_scene({
+            "kind": "wall", "name": "WestTower", "start_m": [-1.5, -4.0, 0.0],
+            "end_m": [-1.5, 9.0, 0.0], "height_m": 12.0,
+        })
         store, comps = _house_stores(self)
         req = dict(_house_request(), new_project="SynthCheck.PRJ", variant_name="VC0")
         vc0 = synthesize_house_source(store, comps, req)["vc0_text"].lstrip("\ufeff")
@@ -238,34 +220,22 @@ class ShadeAwareWiringSolverTests(unittest.TestCase):
         self.assertEqual(ml_meta[0]["global_strings"], [1, 2])
         self.assertEqual(ml_meta[0]["module_count"], 24)
 
-    def test_south_front_wall_selects_row_grouping(self):
-        raw_house, raw_layout, modules, source = _sample_house_fixture()
-        pocket = house_profile(raw_house)
-        # Uniform parapet wall along the full South eave casting shade mainly on bottom row (row 1)
-        obs = obstacle_profiles(
-            [{"kind": "wall", "name": "SouthParapet", "start_m": [-2.0, -1.5, 0.0], "end_m": [20.0, -1.5, 0.0], "height_m": 7.5}],
-            existing_names=["SouthRoof"],
-        )
-        tables = table_profiles(raw_layout, pocket, modules, source)
-        scene = build_scene_from_house(pocket, tables, obs, source, modules)
-        binding, summary = solve_shade_aware_string_layout(scene, {1: (1, 2, 12)})
-        cells = binding["tables"][0]["cells"]
-        row1_strs = {c["global_string"] for c in cells if c["row"] == 1}
-        row2_strs = {c["global_string"] for c in cells if c["row"] == 2}
-        self.assertEqual(len(row1_strs), 1)
-        self.assertEqual(len(row2_strs), 1)
-        self.assertNotEqual(row1_strs, row2_strs)
-        self.assertEqual(summary["wiring_fidelity"], "exact_module_layout")
-
-    def test_no_obstacles_selects_deterministic_row_serpentine(self):
-        raw_house, raw_layout, modules, source = _sample_house_fixture()
-        pocket = house_profile(raw_house)
-        tables = table_profiles(raw_layout, pocket, modules, source)
-        scene = build_scene_from_house(pocket, tables, [], source, modules)
-        binding, summary = solve_shade_aware_string_layout(scene, {1: (1, 2, 12)})
-        self.assertEqual(summary["tables"][0]["strategy"], "row_serpentine")
-        self.assertEqual(summary["estimated_mismatch_reduction_pct"], 0.0)
-        self.assertEqual(len(binding["tables"][0]["cells"]), 24)
+    def test_row_grouping_with_and_without_south_parapet(self):
+        wall = {"kind": "wall", "name": "SouthParapet", "start_m": [-2.0, -1.5, 0.0],
+                "end_m": [20.0, -1.5, 0.0], "height_m": 7.5}
+        for obstacles in ([], [wall]):
+            with self.subTest(obstacles=obstacles):
+                scene, _ = _house_scene(*obstacles)
+                binding, summary = solve_shade_aware_string_layout(scene, {1: (1, 2, 12)})
+                self.assertEqual(summary["wiring_fidelity"], "exact_module_layout")
+                cells = binding["tables"][0]["cells"]
+                self.assertEqual(len(cells), 24)
+                rows = [{cell["global_string"] for cell in cells if cell["row"] == row} for row in (1, 2)]
+                self.assertEqual([len(group) for group in rows], [1, 1])
+                self.assertNotEqual(*rows)
+                if not obstacles:
+                    self.assertEqual(summary["tables"][0]["strategy"], "row_serpentine")
+                    self.assertEqual(summary["estimated_mismatch_reduction_pct"], 0.0)
 
     def test_shadow_clustered_candidate_builds_valid_12_module_strings(self):
         from pvsyst_auto.modeling.wiring import _shadow_clustered_candidate
@@ -295,46 +265,13 @@ class ShadeAwareWiringSolverTests(unittest.TestCase):
             ],
         }
         pocket = house_profile(raw_house)
-        modules = {
-            "name": "Mono_440W",
-            "nom_power": 440.0,
-            "width_m": 1.052,
-            "length_m": 2.115,
-            "depth_m": 0.035,
-            "metadata_source": "caller",
-        }
-        source = {
-            "tilt_deg": 35.0,
-            "field_azimuth_deg": 0.0,
-            "azimuth_deg": 180.0,
-            "module_total": 24,
-            "pan_name": "Mono_440W.PAN",
-            "site": {"latitude": 46.2, "longitude": 6.15, "altitude": 400.0},
-        }
-        # Front table close to back table on flat roof casts winter low-sun shadow onto back table row 1
+        _, _, modules, source = _sample_house_fixture()
+        source["tilt_deg"] = 35.0
         tables = [
-            {
-                "name": "FrontRow",
-                "module_rows": 2,
-                "module_columns": 6,
-                "orientation": "portrait",
-                "row_spacing_m": 0.02,
-                "column_spacing_m": 0.02,
-                "origin_m": [1.0, 1.0, 4.1],
-                "roof_mesh": "FlatRoof",
-                "tilt_deg": 35.0,
-            },
-            {
-                "name": "BackRow",
-                "module_rows": 2,
-                "module_columns": 6,
-                "orientation": "portrait",
-                "row_spacing_m": 0.02,
-                "column_spacing_m": 0.02,
-                "origin_m": [1.0, 5.2, 4.1],
-                "roof_mesh": "FlatRoof",
-                "tilt_deg": 35.0,
-            },
+            {"name": name, "module_rows": 2, "module_columns": 6, "orientation": "portrait",
+             "row_spacing_m": 0.02, "column_spacing_m": 0.02, "origin_m": [1.0, offset, 4.1],
+             "roof_mesh": "FlatRoof", "tilt_deg": 35.0}
+            for name, offset in (("FrontRow", 1.0), ("BackRow", 5.2))
         ]
         scene = build_scene_from_house(pocket, tables, [], source, modules)
         back_shadow, _ = compute_table_shadow_matrix(scene, scene.tables[1])
@@ -361,31 +298,31 @@ class HouseTaskShadeAwareRefusalTests(unittest.TestCase):
         }
         return run_house_task(store, comps, None, request=req, dry_run=True)
 
-    def test_shade_aware_native_refuses_linear_shading_with_advisory_wiring(self):
-        res = self._dry_run(shading_mode="linear")
-        self.assertEqual(res["status"], "blocked", res)
-        self.assertEqual(res["stage"], "wiring")
-        self.assertEqual(res["modeling_diagnostics"][0]["category"], BACKEND_UNSUPPORTED)
-        self.assertIn("advisory_wiring", res)
-        self.assertFalse(res["advisory_wiring"]["applied_to_simulation"])
-        self.assertEqual(res["advisory_wiring"]["recommendations"][0]["suggested_grouping"], "group_by_columns_or_vertical_blocks")
-        self.assertIn("scene_summary", res)
-        self.assertIn("projection_reports", res)
-
-    def test_shade_aware_native_refuses_explicit_string_layout_conflict(self):
+    def test_unsupported_native_wiring_returns_advice_without_applying_it(self):
+        table = _house_request()["layout"]["tables"][0]
+        split = [
+            dict(table, name=name, module_columns=columns, origin_m=[offset, *table["origin_m"][1:]])
+            for name, columns, offset in (("SouthLeft18", 9, 0.5), ("SouthRight6", 3, 11.5))
+        ]
         explicit = {
-            "tables": [
-                {
-                    "name": "SouthPortrait",
-                    "subarray_id": 1,
-                    "cells": [{"row": r, "col": c, "global_string": r} for r in (1, 2) for c in range(1, 13)],
-                }
-            ]
+            "name": table["name"], "subarray_id": 1,
+            "cells": [{"row": row, "col": column, "global_string": row}
+                      for row in (1, 2) for column in range(1, 13)],
         }
-        res = self._dry_run(string_layout=explicit)
-        self.assertEqual(res["status"], "blocked", res)
-        self.assertEqual(res["modeling_diagnostics"][0]["category"], BACKEND_UNSUPPORTED)
-        self.assertIn("advisory_wiring", res)
+        for conflict in ({"shading_mode": "linear"}, {"string_layout": {"tables": [explicit]}},
+                         {"layout": {"tables": split}}):
+            with self.subTest(conflict=next(iter(conflict))):
+                result = self._dry_run(**conflict)
+                self.assertEqual(result["status"], "blocked", result)
+                self.assertEqual(result["stage"], "wiring")
+                self.assertEqual(result["modeling_diagnostics"][0]["category"], BACKEND_UNSUPPORTED)
+                advice = result["advisory_wiring"]
+                self.assertFalse(advice["applied_to_simulation"])
+                self.assertIn("scene_summary", result)
+                self.assertIn("projection_reports", result)
+                if "shading_mode" in conflict:
+                    self.assertEqual(advice["recommendations"][0]["suggested_grouping"],
+                                     "group_by_columns_or_vertical_blocks")
 
     def test_shade_aware_native_dry_run_ready_with_exact_module_layout(self):
         res = self._dry_run()
@@ -394,39 +331,9 @@ class HouseTaskShadeAwareRefusalTests(unittest.TestCase):
         self.assertIn(res["wiring_summary"]["tables"][0]["strategy"], ("col_serpentine", "rect_2x6"))
         self.assertGreater(res["wiring_summary"]["estimated_mismatch_reduction_pct"], 20.0)
         self.assertEqual(res["scene_summary"]["total_modules"], 24)
-        projs = {p["backend"]: p for p in res["projection_reports"]}
-        self.assertEqual(projs["pvsyst_module_layout"]["fidelity"], "exact")
-
-    def test_shade_aware_native_refuses_non_divisible_split_tables_with_advisory(self):
-        t = math.radians(25.0)
-        split_layout = {
-            "tables": [
-                {
-                    "name": "SouthLeft18",
-                    "module_rows": 2,
-                    "module_columns": 9,
-                    "orientation": "portrait",
-                    "row_spacing_m": 0.03,
-                    "column_spacing_m": 0.04,
-                    "origin_m": [0.5, 0.5, 4.0 + 0.5 * math.tan(t) + 0.15],
-                    "roof_mesh": "SouthRoof",
-                },
-                {
-                    "name": "SouthRight6",
-                    "module_rows": 2,
-                    "module_columns": 3,
-                    "orientation": "portrait",
-                    "row_spacing_m": 0.03,
-                    "column_spacing_m": 0.04,
-                    "origin_m": [11.5, 0.5, 4.0 + 0.5 * math.tan(t) + 0.15],
-                    "roof_mesh": "SouthRoof",
-                },
-            ]
-        }
-        res = self._dry_run(layout=split_layout)
-        self.assertEqual(res["status"], "blocked", res)
-        self.assertEqual(res["modeling_diagnostics"][0]["category"], BACKEND_UNSUPPORTED)
-        self.assertIn("advisory_wiring", res)
+        fidelity = {report["backend"]: report["fidelity"] for report in res["projection_reports"]}
+        for backend in ("pvsyst_vc0", "pvsyst_module_layout", "webgl_preview"):
+            self.assertEqual(fidelity[backend], "exact", backend)
 
 
 if __name__ == "__main__":

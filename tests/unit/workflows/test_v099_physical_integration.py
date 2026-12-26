@@ -65,14 +65,3 @@ class PhysicalIntegrationTests(unittest.TestCase):
             new_record = {'inverter_limit': LIMIT}
             record_inverter_check(new_record, path, 2025)
             self.assertEqual('within_limit', new_record['inverter_output_check']['status'])
-
-    def test_wind_column_forwarding_and_missing_control_do_not_imply_verification(self):
-        mapping = {'column': 'WindVel', 'unit': 'm/s'}
-        prepare = Mock()
-        prepare_design_weather(prepare, None, {'mode': 'csv', 'wind_column': mapping})
-        self.assertEqual(mapping, prepare.call_args.kwargs['wind_column'])
-        record = {'status': 'completed'}
-        spec = {'year': 2025, 'new_project': 'Study.PRJ', 'losses': {'UFactor': 26, 'wind_factor': 0}}
-        observe_design(spec, record, Mock(), {})
-        self.assertEqual('unverified', record['wind_thermal_check']['status'])
-        self.assertTrue(record['recommendation_withheld'])

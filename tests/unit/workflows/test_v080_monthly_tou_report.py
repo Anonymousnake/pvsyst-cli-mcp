@@ -19,6 +19,8 @@ def _monthly_workbook(test: unittest.TestCase, model: ReportFinancialModel):
             wb = load_workbook(stream, data_only=False)
     test.addCleanup(wb.close)
     test.assertEqual(meta["excel_sheets"], wb.sheetnames)
+    for sheet in wb:
+        test.assertFalse(any(cell.data_type == "f" for row in sheet for cell in row), sheet.title)
     return wb
 
 
@@ -65,8 +67,6 @@ class MonthlyTouReportTests(unittest.TestCase):
         self.assertEqual(wb["Phase_Subtotals"]["I4"].value, 0.2)
         self.assertEqual(wb["Phase_Subtotals"]["I5"].value, 0.4012)
         self.assertEqual(wb["Monthly_Schedule"]["K4"].value, 0.3456)
-        for sheet in ("Phase_Subtotals", "TOU_Periods"):
-            self.assertFalse(any(c.data_type == "f" for row in wb[sheet] for c in row))
 
     def test_legacy_schedule_and_blocked_only_periods(self):
         zero = dict(self.flat, energy_kwh=0)

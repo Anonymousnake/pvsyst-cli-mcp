@@ -82,10 +82,6 @@ class WindNativeTests(unittest.TestCase):
             with self.subTest(after=after), self.assertRaises(ValueError):
                 write_native_thermal(VARIANT.replace(before, after), u_factor=21, wind_factor=0)
 
-    def test_no_implicit_coefficient_or_rounding(self):
-        for uc, uv in ((None, 1), (24, None), (24, False), (24, -1), (24, 0.0001), (24, float("nan"))):
-            with self.subTest(uc=uc, uv=uv), self.assertRaises(ValueError):
-                write_native_thermal(VARIANT, u_factor=uc, wind_factor=uv)
 
     def test_hourly_import_and_export_fields(self):
         self.assertEqual(render_mef(), MEF_TEMPLATE)
@@ -179,50 +175,8 @@ class WindWeatherTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed"):
             compare_native_weather(self.native, self.source, report)
 
-    def test_input_match_is_not_proof_and_zero_remains_unverified(self):
-        self._write_year()
-        for wind, reason in ((0, "invariance"), (1.35, "variant")):
-            result = self._verify(wind)
-            self.assertEqual(result["weather_status"], "matched", result)
-            self.assertEqual(result["rows"], 8760)
-            self.assertEqual(result["status"], "unverified")
-            self.assertIn(reason, result["issues"][0])
-        original = self.native.read_text(encoding="utf-8")
-        self.native.write_text(original.replace(";18;0.5;25", ";18;3.5;25", 1), encoding="utf-8")
-        mismatch = self._verify()
-        self.assertEqual(mismatch["status"], "unverified")
-        self.assertEqual(mismatch["max_wind_delta_m_s"], 3)
-        self.native.write_text(original.replace(";m/s;", ";km/h;"), encoding="utf-8")
-        self.assertIn("m/s", self._verify()["issues"][0])
-        self.native.write_text(original.replace(";TArray;", ";Other;"), encoding="utf-8")
-        self.assertIn("TArray", self._verify()["issues"][0])
 
-    def test_no_inference_from_flags_or_stale_import(self):
-        check_wind_flags({"root": {"Flags": [{"value": "$01C3"}]}})
-        for flags in ([], [{"value": "$0143"}], [{"value": "$01C3"}] * 2):
-            with self.assertRaises(ValueError):
-                check_wind_flags({"root": {"Flags": flags}})
-        self._write_year()
-        report = inspect_weather_csv(self.source, self.year)
-        prepared = self.folder / "import.csv"
-        prepared.write_text("Date,GHI,DHI,Tamb,WindVel\n2021-01-01 00:00,0,0,18,1\n", encoding="utf-8")
-        report["native_import"] = {"path": str(prepared), "sha256": hashlib.sha256(prepared.read_bytes()).hexdigest()}
-        with self.assertRaisesRegex(ValueError, "WindVel differs"):
-            compare_native_weather(self.native, self.source, report)
-        prepared.write_text("stale", encoding="utf-8")
-        with self.assertRaises(ValueError):
-            compare_native_weather(self.native, self.source, report)
 
-    def test_equal_weather_and_both_physical_responses_required(self):
-        control = dict(month=1, GlobHor=500, DiffHor=100, T_Amb=22, WindVel=4, GlobInc=510, GlobEff=490,
-                       TArray=40, EArray=100, EOutInv=98)
-        active = dict(control, TArray=37, EArray=101, EOutInv=99)
-        self.assertEqual(_response([active], [control])["simultaneous_response_hours"], 1)
-        for altered in (control, dict(active, WindVel=5), dict(active, TArray=40), dict(active, EOutInv=98)):
-            with self.assertRaises(ValueError):
-                _response([altered], [control])
-        with self.assertRaisesRegex(ValueError, "month"):
-            _response([active, dict(control, month=2)], [control, dict(control, month=2)])
 
     def test_control_binds_native_project_components_and_stale_variant(self):
         paths = ("Projects/Plant.PRJ", "Sites/Plain.SIT", "Meteo/Plain.MET", "ComposPV/PVmodules/Mod.PAN",

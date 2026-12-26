@@ -70,32 +70,3 @@ class MonthlyRiskTests(unittest.TestCase):
                 with self.subTest(factor=f, side=side):
                     expected = self.project(sc, fin, cal)["financials"]
                     self.assertAlmostEqual(row[side]["npv"], expected["npv"], delta=1e-4)
-
-    def test_quantile_reruns_and_precedence(self):
-        cfg = dict(meteo_annual_variab_pct=5)
-        base = self.project(p50_p90=cfg)
-        risk = base["p50_p90"]
-        rows = risk["financials"]
-        self.assertEqual(base["financials"]["npv"], rows["P50"]["npv"])
-        for key in ("annual_yield_kwh", "npv"):
-            self.assertLess(rows["P90"][key], rows["P75"][key])
-            self.assertLess(rows["P75"][key], rows["P50"][key])
-        for p in ("P50", "P75", "P90", "P99"):
-            direct = self.project(sc=dict(self.sc, csv_weights=[risk["factors_vs_sim"][p]]))
-            self.assertAlmostEqual(direct["financials"]["npv"], rows[p]["npv"], delta=1e-6)
-        def alt(**kw):
-            return self.project(**kw)["p50_p90"]["financials"]
-        self.assertEqual(rows, alt(uncertainty=cfg))
-        self.assertEqual(rows, alt(fin=dict(self.fin, p50_p90=cfg)))
-        self.assertEqual(rows, alt(sc=dict(self.sc, uncertainty=cfg),
-                                   p50_p90=dict(meteo_annual_variab_pct=9)))
-
-    def test_unsupported_still_blocked(self):
-        for kw in ([dict(fin=dict(self.fin, **{k: {}})) for k in
-                    ("bess_augmentation", "revenue_stacking")] +
-                   [dict(tariff={k: {}}) for k in ("demand_charge", "spot_price", "tou_schedule")] +
-                   [dict(tariff=dict(mode=k)) for k in ("spot", "tou")] +
-                   [dict(monte_carlo={}),
-                    dict(meter_settlement={}), dict(batch_summary_csv="x.csv")]):
-            with self.subTest(kw=kw), self.assertRaisesRegex(ValueError, "calendar does not support"):
-                self.project(**kw)

@@ -120,6 +120,14 @@ class RepowerWorkflowTests(unittest.TestCase):
             + "\nEnd of PVObject pvMeteo\n",
         )
 
+    def _repower(self, source, target, dc_kw, *, source_variant="VC0", new_variant="VC1",
+                 dry_run=True, **options):
+        return run_engineering_task(
+            self.cli, self.store, source_project=source, source_variant=source_variant,
+            new_project=target, new_variant=new_variant, year=2024,
+            nominal_dc_power_kw=dc_kw, power_source="source", dry_run=dry_run, **options,
+        )
+
     def _seed_project(
         self,
         project_name: str,
@@ -184,25 +192,22 @@ class RepowerWorkflowTests(unittest.TestCase):
             "repower_capex_total": 450000.0,
             "baseline_remaining_capex": 0.0,
         }
-        dry = run_engineering_task(
-            self.cli, self.store,
-            source_project="MultiShed.PRJ", source_variant="VC0",
-            new_project="MultiShed_Repow.PRJ", new_variant="VC1",
-            objective="Swap to 580W modules & 100kW inverter on sub1 with MV + cabling",
-            year=2024, nominal_dc_power_kw=216.0, power_source="source",
-            changes=changes, compare_with_baseline=True, economics=economics, dry_run=True,
-        )
+
+        def run(dry_run):
+            return self._repower(
+                "MultiShed.PRJ", "MultiShed_Repow.PRJ", 216.0,
+                objective="Swap to 580W modules & 100kW inverter on sub1 with MV + cabling",
+                dry_run=dry_run,
+                changes=changes,
+                compare_with_baseline=True,
+                economics=economics,
+            )
+
+        dry = run(True)
         self.assertEqual(dry["status"], "ready", dry.get("issues"))
         self.assertFalse((self.ws / "Projects" / "MultiShed_Repow.PRJ").exists())
 
-        res = run_engineering_task(
-            self.cli, self.store,
-            source_project="MultiShed.PRJ", source_variant="VC0",
-            new_project="MultiShed_Repow.PRJ", new_variant="VC1",
-            objective="Swap to 580W modules & 100kW inverter on sub1 with MV + cabling",
-            year=2024, nominal_dc_power_kw=216.0, power_source="source",
-            changes=changes, compare_with_baseline=True, economics=economics, dry_run=False,
-        )
+        res = run(False)
         self.assertIn(res["status"], ("completed", "needs_review"), res)
         self.assertTrue(res["native_consumption_verified"])
         self.assertTrue(res["source_preserved"])
@@ -276,13 +281,11 @@ class RepowerWorkflowTests(unittest.TestCase):
         )
 
         # 1) OND swap ONLY preserves pvShading & pvModuleLayout with zero warnings
-        ond_only = run_engineering_task(
-            self.cli, self.store,
-            source_project="Shaded3D.PRJ", source_variant="VC0",
-            new_project="Shaded3D_Ond.PRJ", new_variant="VC1",
-            objective="Upgrade inverter only", year=2024, nominal_dc_power_kw=72.0, power_source="source",
-            changes={"components": {"ond_name": "NewInv_100kW.OND"}, "losses": {"LIDLoss": 1.0}},
+        ond_only = self._repower(
+            "Shaded3D.PRJ", "Shaded3D_Ond.PRJ", 72.0,
             dry_run=False,
+            objective="Upgrade inverter only",
+            changes={"components": {"ond_name": "NewInv_100kW.OND"}, "losses": {"LIDLoss": 1.0}},
         )
         self.assertIn(ond_only["status"], ("completed", "needs_review"), ond_only)
         self.assertEqual(ond_only["repower_plan"]["warnings"], [])
@@ -291,43 +294,35 @@ class RepowerWorkflowTests(unittest.TestCase):
         self.assertEqual(shading_state(vc1_lines)["mode"], "active")
 
         # 2) PAN swap without policy blocks cleanly
-        blocked_ml = run_engineering_task(
-            self.cli, self.store,
-            source_project="Shaded3D.PRJ", source_variant="VC0",
-            new_project="Shaded3D_Blk.PRJ", new_variant="VC1",
-            objective="Blocked PAN swap", year=2024, nominal_dc_power_kw=72.0, power_source="source",
+        blocked_ml = self._repower(
+            "Shaded3D.PRJ", "Shaded3D_Blk.PRJ", 72.0,
+            objective="Blocked PAN swap",
             changes={"components": {"pan_name": "CompactMod_550W.PAN"}},
-            dry_run=True,
         )
         self.assertEqual(blocked_ml["status"], "blocked")
         self.assertIn("pvModuleLayout", blocked_ml["issues"][0])
 
         # 3) PAN swap with strip_module_layout AND too-large count without fit_3d_area blocks by ShdArea
-        blocked_area = run_engineering_task(
-            self.cli, self.store,
-            source_project="Shaded3D.PRJ", source_variant="VC0",
-            new_project="Shaded3D_AreaBlk.PRJ", new_variant="VC1",
-            objective="Area overflow check", year=2024, nominal_dc_power_kw=72.0, power_source="source",
+        blocked_area = self._repower(
+            "Shaded3D.PRJ", "Shaded3D_AreaBlk.PRJ", 72.0,
+            objective="Area overflow check",
             changes={"components": {"pan_name": "NewMod_580W.PAN"},
                      "subarray_sizing": [{"subarray_id": 1, "n_mod_serie": 25, "n_string_ch": 12}],
                      "scene_conflict_policy": "strip_module_layout"},
-            dry_run=True,
         )
         self.assertEqual(blocked_area["status"], "blocked")
         self.assertIn("3D shading collector area", blocked_area["issues"][0])
 
         # 4) Compact PAN swap + auto_resize(fit_3d_area=True) + strip_module_layout succeeds
-        stripped = run_engineering_task(
-            self.cli, self.store,
-            source_project="Shaded3D.PRJ", source_variant="VC0",
-            new_project="Shaded3D_Strip.PRJ", new_variant="VC1",
-            objective="Fit inside 3D area and strip module_layout", year=2024, nominal_dc_power_kw=72.0, power_source="source",
+        stripped = self._repower(
+            "Shaded3D.PRJ", "Shaded3D_Strip.PRJ", 72.0,
+            dry_run=False,
+            objective="Fit inside 3D area and strip module_layout",
             changes={
                 "components": {"pan_name": "CompactMod_550W.PAN", "ond_name": "OldInv_50kW.OND"},
                 "auto_resize": {"target_dc_kw": 120.0, "fit_3d_area": True},
                 "scene_conflict_policy": "strip_module_layout",
             },
-            dry_run=False,
         )
         self.assertIn(stripped["status"], ("completed", "needs_review"), stripped)
         self.assertTrue(any("Stripped pvModuleLayout" in w for w in stripped["warnings"]))
@@ -358,14 +353,11 @@ class RepowerWorkflowTests(unittest.TestCase):
             ],
             shading_lines=dome_shd,
         )
-        res = run_engineering_task(
-            self.cli, self.store,
-            source_project="DomePlant.PRJ", source_variant="VC0",
-            new_project="DomePlant_Swap.PRJ", new_variant="VC1",
-            objective="Swap inverter on dual-face Dome plant", year=2024,
-            nominal_dc_power_kw=23.2, power_source="source",
-            changes={"components": {"ond_name": "NewInv_100kW.OND"}, "losses": {"PMismMPP": 1.5}},
+        res = self._repower(
+            "DomePlant.PRJ", "DomePlant_Swap.PRJ", 23.2,
             dry_run=False,
+            objective="Swap inverter on dual-face Dome plant",
+            changes={"components": {"ond_name": "NewInv_100kW.OND"}, "losses": {"PMismMPP": 1.5}},
         )
         self.assertIn(res["status"], ("completed", "needs_review"), res)
         self.assertEqual(shading_state((self.ws / "Projects" / "DomePlant_Swap.VC1").read_text(encoding="utf-8-sig").splitlines())["mode"], "active")
@@ -400,23 +392,18 @@ class RepowerWorkflowTests(unittest.TestCase):
             ],
         )
         # First add active Aluminium/ISO60228_70 AC cabling, then run length-only edit + OND swap
-        res_ac1 = run_engineering_task(
-            self.cli, self.store,
-            source_project="MixedOrd.PRJ", source_variant="VC0",
-            new_project="MixedOrd_AC1.PRJ", new_variant="VC1",
-            objective="Set Alu 70mm2 AC cable", year=2024, nominal_dc_power_kw=36.0, power_source="source",
-            changes={"ac_cabling": {"length_m": 25.0, "metal": "Aluminium", "section": "ISO60228_70"}},
+        res_ac1 = self._repower(
+            "MixedOrd.PRJ", "MixedOrd_AC1.PRJ", 36.0,
             dry_run=False,
+            objective="Set Alu 70mm2 AC cable",
+            changes={"ac_cabling": {"length_m": 25.0, "metal": "Aluminium", "section": "ISO60228_70"}},
         )
         self.assertIn(res_ac1["status"], ("completed", "needs_review"), res_ac1)
-        res_ac2 = run_engineering_task(
-            self.cli, self.store,
-            source_project="MixedOrd_AC1.PRJ", source_variant="VC1",
-            new_project="MixedOrd_AC2.PRJ", new_variant="VC2",
+        res_ac2 = self._repower(
+            "MixedOrd_AC1.PRJ", "MixedOrd_AC2.PRJ", 36.0,
+            source_variant="VC1", new_variant="VC2", dry_run=False,
             objective="Length-only AC edit + OND swap preserves mixed orient, ordinary MPPT=1, Alu 70mm2",
-            year=2024, nominal_dc_power_kw=36.0, power_source="source",
             changes={"components": {"ond_name": "NewInv_100kW.OND"}, "ac_cabling": {"length_m": 60.0}},
-            dry_run=False,
         )
         self.assertIn(res_ac2["status"], ("completed", "needs_review"), res_ac2)
         vc2 = (self.ws / "Projects" / "MixedOrd_AC2.VC2").read_text(encoding="utf-8-sig")
@@ -439,14 +426,11 @@ class RepowerWorkflowTests(unittest.TestCase):
             self.ws / "ComposPV/Inverters/HighV.OND",
             _ond_text(manufacturer="Lab", model="HighV", pnom_kw=100.0, nb_mppt=4, vmin=820),
         )
-        asym_dry = run_engineering_task(
-            self.cli, self.store,
-            source_project="SingleFixed.PRJ", source_variant="VC0",
-            new_project="SingleFixed_Asym.PRJ", new_variant="VC1",
-            objective="Test asymmetric split cleanly", year=2024, nominal_dc_power_kw=108.0, power_source="source",
+        asym_dry = self._repower(
+            "SingleFixed.PRJ", "SingleFixed_Asym.PRJ", 108.0,
+            objective="Test asymmetric split cleanly",
             changes={"components": {"pan_name": "NewMod_580W.PAN", "ond_name": "HighV.OND"},
                      "auto_resize": {"target_dc_kw": 93.38, "allow_asymmetric_mppt": True}},
-            dry_run=True,
         )
         self.assertEqual(asym_dry["status"], "ready", asym_dry.get("issues"))
         split = asym_dry["repower_plan"]["split_asym_spec"]
@@ -463,14 +447,13 @@ class RepowerWorkflowTests(unittest.TestCase):
             ("BadBifi.PRJ", {"bifacial": {"enabled": True, "model": "Sheds2D", "ground_albedo": 0.2}}, {}),
             ("BadEcon.PRJ", {"losses": {"LIDLoss": 1.0}}, {"economics": {"financial": {"discount_rate_pct": 6.0, "capex_per_kw": 3500.0}}}),
         ):
-            r = run_engineering_task(
-                self.cli, self.store,
-                source_project="SingleFixed.PRJ", source_variant="VC0",
-                new_project=bad_name, new_variant="VC1",
-                objective="Preflight reject check", year=2024, nominal_dc_power_kw=108.0, power_source="source",
-                changes=bad_changes, dry_run=True, **bad_extra,
+            result = self._repower(
+                "SingleFixed.PRJ", bad_name, 108.0,
+                objective="Preflight reject check",
+                changes=bad_changes,
+                **bad_extra,
             )
-            self.assertEqual(r["status"], "blocked", f"{bad_name} should block: {r}")
+            self.assertEqual(result["status"], "blocked", f"{bad_name} should block: {result}")
 
         # D. Stripping $20100900 detailed shading produces $20000100 linear flag
         from pvsyst_auto.workflows.repower_ops import strip_module_layout_and_shdelec
@@ -499,26 +482,20 @@ class RepowerWorkflowTests(unittest.TestCase):
                         "n_mod_serie": 20, "n_string_ch": 4, "n_inverter": 1, "n_inv_mppt": 2,
                         "independent_mppt": True, "pnom_ac_in_mppt": 10.0, "dc_wiring_loss_pct": 2.1}],
         )
-        asym = run_engineering_task(
-            self.cli, self.store,
-            source_project="AsymReal.PRJ", source_variant="VC0",
-            new_project="AsymReal_Rev.PRJ", new_variant="VC1",
-            objective="Asym 27.0kW real sizer", year=2024, nominal_dc_power_kw=36.0, power_source="source",
+        asym = self._repower(
+            "AsymReal.PRJ", "AsymReal_Rev.PRJ", 36.0,
+            objective="Asym 27.0kW real sizer",
             changes={"auto_resize": {"target_dc_kw": 27.0, "target_dc_ac_ratio": 1.35, "allow_asymmetric_mppt": True}},
-            dry_run=True,
         )
         self.assertEqual(asym["status"], "ready", asym.get("issues"))
         self.assertIsNotNone(asym["repower_plan"].get("split_asym_spec"), asym["repower_plan"])
         self.assertEqual(len(asym["repower_plan"]["split_asym_spec"]["recommended"]["subarray_allocations"]), 2)
 
         # 2. MPPT physical port ceiling, compatible shared swap, & ordinary PNomAC_InMPPT
-        bad_mppt = run_engineering_task(
-            self.cli, self.store,
-            source_project="AsymReal.PRJ", source_variant="VC0",
-            new_project="BadMppt.PRJ", new_variant="VC1",
-            objective="Impossible 4 MPPT on 2-port OND", year=2024, nominal_dc_power_kw=36.0, power_source="source",
+        bad_mppt = self._repower(
+            "AsymReal.PRJ", "BadMppt.PRJ", 36.0,
+            objective="Impossible 4 MPPT on 2-port OND",
             changes={"subarray_sizing": [{"subarray_id": 1, "n_inv_mppt": 4}]},
-            dry_run=True,
         )
         self.assertEqual(bad_mppt["status"], "blocked")
 
@@ -534,13 +511,10 @@ class RepowerWorkflowTests(unittest.TestCase):
                  "power_sharing_inverter_id": 0, "pnom_ac_in_mppt": 25.0},
             ],
         )
-        shared_swap = run_engineering_task(
-            self.cli, self.store,
-            source_project="Shared2.PRJ", source_variant="VC0",
-            new_project="Shared2_Swap.PRJ", new_variant="VC1",
-            objective="Compatible shared 2-port swap", year=2024, nominal_dc_power_kw=27.0, power_source="source",
+        shared_swap = self._repower(
+            "Shared2.PRJ", "Shared2_Swap.PRJ", 27.0,
+            objective="Compatible shared 2-port swap",
             changes={"components": {"ond_name": "Dual20K.OND"}},
-            dry_run=True,
         )
         self.assertEqual(shared_swap["status"], "ready", shared_swap.get("issues"))
         self.assertEqual([s["n_inv_mppt"] for s in shared_swap["repower_plan"]["subarrays"]], [1, 1])
@@ -553,13 +527,10 @@ class RepowerWorkflowTests(unittest.TestCase):
                         "n_mod_serie": 20, "n_string_ch": 6, "n_inverter": 1, "n_inv_mppt": 1,
                         "independent_mppt": False, "pnom_ac_in_mppt": 50.0}],
         )
-        ord_swap = run_engineering_task(
-            self.cli, self.store,
-            source_project="OrdFixed.PRJ", source_variant="VC0",
-            new_project="OrdSwap.PRJ", new_variant="VC1",
-            objective="Ordinary 100kW OND swap", year=2024, nominal_dc_power_kw=54.0, power_source="source",
+        ord_swap = self._repower(
+            "OrdFixed.PRJ", "OrdSwap.PRJ", 54.0,
+            objective="Ordinary 100kW OND swap",
             changes={"components": {"ond_name": "NewInv_100kW.OND"}},
-            dry_run=True,
         )
         self.assertEqual(ord_swap["status"], "ready", ord_swap.get("issues"))
         self.assertAlmostEqual(ord_swap["repower_plan"]["subarrays"][0]["pnom_ac_in_mppt"], 100.0, places=2)
@@ -604,13 +575,10 @@ class RepowerWorkflowTests(unittest.TestCase):
         self.assertIn("34 mΩ", series_res)
 
         # 4. Manual sizing voltage limit rejected (100 * 49.5V > 1500V)
-        bad_voc = run_engineering_task(
-            self.cli, self.store,
-            source_project="OrdFixed.PRJ", source_variant="VC0",
-            new_project="BadVoc.PRJ", new_variant="VC1",
-            objective="Overvoltage check", year=2024, nominal_dc_power_kw=54.0, power_source="source",
+        bad_voc = self._repower(
+            "OrdFixed.PRJ", "BadVoc.PRJ", 54.0,
+            objective="Overvoltage check",
             changes={"subarray_sizing": [{"subarray_id": 1, "n_mod_serie": 100}]},
-            dry_run=True,
         )
         self.assertEqual(bad_voc["status"], "blocked")
 
@@ -623,13 +591,10 @@ class RepowerWorkflowTests(unittest.TestCase):
                         "n_mod_serie": 20, "n_string_ch": 6, "n_inverter": 1, "n_inv_mppt": 1, "independent_mppt": False, "pnom_ac_in_mppt": 50.0}],
             add_module_layout=True,
         )
-        bad_tilt_ml = run_engineering_task(
-            self.cli, self.store,
-            source_project="MLFixed.PRJ", source_variant="VC0",
-            new_project="BadTiltML.PRJ", new_variant="VC1",
-            objective="Tilt on pvModuleLayout", year=2024, nominal_dc_power_kw=54.0, power_source="source",
+        bad_tilt_ml = self._repower(
+            "MLFixed.PRJ", "BadTiltML.PRJ", 54.0,
+            objective="Tilt on pvModuleLayout",
             changes={"tilt": 25.0},
-            dry_run=True,
         )
         self.assertEqual(bad_tilt_ml["status"], "blocked")
 
@@ -644,13 +609,10 @@ class RepowerWorkflowTests(unittest.TestCase):
                  "n_mod_serie": 20, "n_string_ch": 4, "n_inverter": 1, "n_inv_mppt": 4, "independent_mppt": True, "pnom_ac_in_mppt": 25.0},
             ],
         )
-        db_scale = run_engineering_task(
-            self.cli, self.store,
-            source_project="DbMix.PRJ", source_variant="VC0",
-            new_project="DbMix_Scaled.PRJ", new_variant="VC1",
-            objective="Scale DB subarray", year=2024, nominal_dc_power_kw=76.0, power_source="source",
+        db_scale = self._repower(
+            "DbMix.PRJ", "DbMix_Scaled.PRJ", 76.0,
+            objective="Scale DB subarray",
             changes={"subarray_sizing": [{"subarray_id": 2, "n_string_ch": 8}]},
-            dry_run=True,
         )
         self.assertEqual(db_scale["status"], "ready", db_scale.get("issues"))
         self.assertAlmostEqual(db_scale["nominal_dc_power_kw"], 116.0, places=2)
@@ -679,24 +641,22 @@ class RepowerWorkflowTests(unittest.TestCase):
             apply_ac_cabling_multi(vc_custom, {"length_m": 60.0})
 
         # 9 & 10. Preflight catches baseline_csv_name without compare_with_baseline & malformed csv.Error
-        bad_opt = run_engineering_task(
-            self.cli, self.store,
-            source_project="OrdFixed.PRJ", source_variant="VC0",
-            new_project="BadOpt.PRJ", new_variant="VC1",
-            objective="Ignored baseline csv check", year=2024, nominal_dc_power_kw=54.0, power_source="source",
+        bad_opt = self._repower(
+            "OrdFixed.PRJ", "BadOpt.PRJ", 54.0,
+            objective="Ignored baseline csv check",
             changes={"losses": {"LIDLoss": 1.0}},
-            compare_with_baseline=False, baseline_csv_name="Base_2024.csv", dry_run=True,
+            compare_with_baseline=False,
+            baseline_csv_name="Base_2024.csv",
         )
         self.assertEqual(bad_opt["status"], "blocked")
 
         write_utf8_crlf(self.ws / "Results" / "Malformed.csv", 'Project;"unclosed quote\n')
-        bad_csv = run_engineering_task(
-            self.cli, self.store,
-            source_project="OrdFixed.PRJ", source_variant="VC0",
-            new_project="BadCsv.PRJ", new_variant="VC1",
-            objective="Malformed csv blocked cleanly", year=2024, nominal_dc_power_kw=54.0, power_source="source",
+        bad_csv = self._repower(
+            "OrdFixed.PRJ", "BadCsv.PRJ", 54.0,
+            objective="Malformed csv blocked cleanly",
             changes={"losses": {"LIDLoss": 1.0}},
-            compare_with_baseline=True, baseline_csv_name="Malformed.csv", dry_run=True,
+            compare_with_baseline=True,
+            baseline_csv_name="Malformed.csv",
         )
         self.assertEqual(bad_csv["status"], "blocked")
 
@@ -717,13 +677,10 @@ class RepowerWorkflowTests(unittest.TestCase):
                 {"subarray_id": 2, "orientation_id": 2, "comment": "Sub2", "pan_name": "OldMod_450W.PAN", "ond_name": "OldInv_50kW.OND", "n_mod_serie": 20, "n_string_ch": 2, "n_inverter": 1, "n_inv_mppt": 1, "independent_mppt": True, "power_sharing_inverter_id": 0, "pnom_ac_in_mppt": 25.0},
             ],
         )
-        bad_share = run_engineering_task(
-            self.cli, self.store,
-            source_project="ShareZero.PRJ", source_variant="VC0",
-            new_project="ShareZero_Swap.PRJ", new_variant="VC1",
-            objective="Swap shared 0-id inverter to 1-MPPT OND", year=2024, nominal_dc_power_kw=36.0, power_source="source",
+        bad_share = self._repower(
+            "ShareZero.PRJ", "ShareZero_Swap.PRJ", 36.0,
+            objective="Swap shared 0-id inverter to 1-MPPT OND",
             changes={"components": {"ond_name": "Mono1P_50kW.OND"}},
-            dry_run=True,
         )
         self.assertEqual(bad_share["status"], "blocked", bad_share)
 
@@ -734,13 +691,10 @@ class RepowerWorkflowTests(unittest.TestCase):
             subarrays=[{"subarray_id": 1, "orientation_id": 1, "comment": "Main", "pan_name": "OldMod_450W.PAN", "ond_name": "OldInv_50kW.OND", "n_mod_serie": 20, "n_string_ch": 12, "n_inverter": 2, "n_inv_mppt": 4, "independent_mppt": True, "pnom_ac_in_mppt": 25.0}],
         )
         for bad_n_mod in (30, 10):  # 30*voc(-10C) > 1500V VAbsMax; 10*41.5 = 415V < 500V VMppMin
-            bad_v = run_engineering_task(
-                self.cli, self.store,
-                source_project="VoltCheck.PRJ", source_variant="VC0",
-                new_project=f"VoltBad_{bad_n_mod}.PRJ", new_variant="VC1",
-                objective="Voltage bounds check", year=2024, nominal_dc_power_kw=round(bad_n_mod * 12 * 0.45, 1), power_source="source",
+            bad_v = self._repower(
+                "VoltCheck.PRJ", f"VoltBad_{bad_n_mod}.PRJ", round(bad_n_mod * 12 * 0.45, 1),
+                objective="Voltage bounds check",
                 changes={"subarray_sizing": [{"subarray_id": 1, "n_mod_serie": bad_n_mod}]},
-                dry_run=True,
             )
             self.assertEqual(bad_v["status"], "blocked", (bad_n_mod, bad_v))
 
@@ -763,16 +717,14 @@ class RepowerWorkflowTests(unittest.TestCase):
         )
         write_utf8_crlf(vc0_path, vc0_txt)
         # With vmin=820..1200V, 23..24 mod/str is forced; at 112 kW both 10*24 and 11*23 force asym split on 3 MPPTs
-        split_res = run_engineering_task(
-            self.cli, self.store,
-            source_project="VoltCheck.PRJ", source_variant="VC0",
-            new_project="VoltCheck_Asym.PRJ", new_variant="VC1",
-            objective="Asym split preserves raw wiring fields", year=2024, nominal_dc_power_kw=112.0, power_source="source",
+        split_res = self._repower(
+            "VoltCheck.PRJ", "VoltCheck_Asym.PRJ", 112.0,
+            dry_run=False,
+            objective="Asym split preserves raw wiring fields",
             changes={
                 "components": {"ond_name": "Tight3M_100kW.OND"},
                 "auto_resize": {"target_dc_kw": 112.0, "allow_asymmetric_mppt": True},
             },
-            dry_run=False,
         )
         self.assertIn(split_res["status"], ("completed", "needs_review"), split_res)
         vc1_txt = (self.ws / "Projects" / "VoltCheck_Asym.VC1").read_text(encoding="utf-8-sig")
@@ -800,17 +752,14 @@ class RepowerWorkflowTests(unittest.TestCase):
                 front_orient_id=1, back_orient_id=2,
             ),
         )
-        fit_res = run_engineering_task(
-            self.cli, self.store,
-            source_project="MixedShd.PRJ", source_variant="VC0",
-            new_project="MixedShd_Fit.PRJ", new_variant="VC1",
-            objective="Mixed orient fit 3d area", year=2024, nominal_dc_power_kw=120.0, power_source="source",
+        fit_res = self._repower(
+            "MixedShd.PRJ", "MixedShd_Fit.PRJ", 120.0,
+            objective="Mixed orient fit 3d area",
             changes={
                 "components": {"pan_name": "NewMod_580W.PAN"},
                 "auto_resize": {"fit_3d_area": True},
                 "scene_conflict_policy": "keep_with_warning",
             },
-            dry_run=True,
         )
         self.assertEqual(fit_res["status"], "ready", fit_res)
         self.assertEqual(set(fit_res["repower_plan"]["scene"]["collector_area_by_orient_m2"]), {1, 2})
@@ -826,22 +775,17 @@ class RepowerWorkflowTests(unittest.TestCase):
         mdb_vc0 = self.ws / "Projects" / "MultiDb.VC0"
         mdb_txt = mdb_vc0.read_text(encoding="utf-8-sig").replace("PVModule=OldMod_450W.PAN", "PVModule=MissingA.PAN", 1).replace("PVModule=OldMod_450W.PAN", "PVModule=MissingB.PAN", 1)
         write_utf8_crlf(mdb_vc0, mdb_txt)
-        bad_db = run_engineering_task(
-            self.cli, self.store,
-            source_project="MultiDb.PRJ", source_variant="VC0",
-            new_project="MultiDb_Bad.PRJ", new_variant="VC1",
-            objective="Block resize on distinct unreadable DB PANs", year=2024, nominal_dc_power_kw=80.0, power_source="source",
+        bad_db = self._repower(
+            "MultiDb.PRJ", "MultiDb_Bad.PRJ", 80.0,
+            objective="Block resize on distinct unreadable DB PANs",
             changes={"auto_resize": {"target_dc_kw": 80.0}},
-            dry_run=True,
         )
         self.assertEqual(bad_db["status"], "blocked", bad_db)
 
         # 5) capex_per_kw_dc=0 accepted + short baseline CSV blocked + TRIAL remaining=1 blocked for fresh A/B
-        zero_capex = run_engineering_task(
-            self.cli, self.store,
-            source_project="VoltCheck.PRJ", source_variant="VC0",
-            new_project="ZeroCapex.PRJ", new_variant="VC1",
-            objective="Zero repower capex preflight", year=2024, nominal_dc_power_kw=108.0, power_source="source",
+        zero_capex = self._repower(
+            "VoltCheck.PRJ", "ZeroCapex.PRJ", 108.0,
+            objective="Zero repower capex preflight",
             changes={"losses": {"LIDLoss": 1.0}},
             compare_with_baseline=True,
             economics={
@@ -849,7 +793,6 @@ class RepowerWorkflowTests(unittest.TestCase):
                 "tariff": {"mode": "feed_in", "feed_in_tariff": 0.1},
                 "capex_per_kw_dc": 0.0,
             },
-            dry_run=True,
         )
         self.assertEqual(zero_capex["status"], "ready", zero_capex)
 
@@ -857,25 +800,22 @@ class RepowerWorkflowTests(unittest.TestCase):
             self.ws / "Results" / "Short.csv",
             "PVsyst export\nProject;VoltCheck.PRJ\nSimulation variant;VoltCheck.VC0\nGeographical Site;Site.SIT\nWeather data;Weather.MET\n\ndate;E_Grid\n;kW\n01/01/24 00:00;0.0\n",
         )
-        short_rev = run_engineering_task(
-            self.cli, self.store,
-            source_project="VoltCheck.PRJ", source_variant="VC0",
-            new_project="ShortRev.PRJ", new_variant="VC1",
-            objective="Short CSV preflight", year=2024, nominal_dc_power_kw=90.0, power_source="source",
+        short_rev = self._repower(
+            "VoltCheck.PRJ", "ShortRev.PRJ", 90.0,
+            objective="Short CSV preflight",
             changes={"losses": {"LIDLoss": 1.0}},
-            compare_with_baseline=True, baseline_csv_name="Short.csv", dry_run=True,
+            compare_with_baseline=True,
+            baseline_csv_name="Short.csv",
         )
         self.assertEqual(short_rev["status"], "blocked", short_rev)
 
         from unittest import mock
         with mock.patch.object(self.cli, "license_info", return_value={"status": "TRIAL", "remaining_executions": 1}):
-            trial_rev = run_engineering_task(
-                self.cli, self.store,
-                source_project="VoltCheck.PRJ", source_variant="VC0",
-                new_project="TrialRev.PRJ", new_variant="VC1",
-                objective="TRIAL remaining=1 blocked", year=2024, nominal_dc_power_kw=90.0, power_source="source",
+            trial_rev = self._repower(
+                "VoltCheck.PRJ", "TrialRev.PRJ", 90.0,
+                objective="TRIAL remaining=1 blocked",
                 changes={"losses": {"LIDLoss": 1.0}},
-                compare_with_baseline=True, dry_run=True,
+                compare_with_baseline=True,
             )
             self.assertEqual(trial_rev["status"], "blocked", trial_rev)
 
@@ -884,16 +824,13 @@ class RepowerWorkflowTests(unittest.TestCase):
             self.ws / "ComposPV" / "Inverters" / "Vmax1080_50kW.OND",
             _ond_text(manufacturer="Lab", model="Vmax1080", pnom_kw=50.0, nb_mppt=2, vmin=500.0, vmax=980.0, vabs=1080.0),
         )
-        temp_ok = run_engineering_task(
-            self.cli, self.store,
-            source_project="VoltCheck.PRJ", source_variant="VC0",
-            new_project="Temp0C.PRJ", new_variant="VC1",
-            objective="design_min_temperature_c=0.0 honors user temperature", year=2024, nominal_dc_power_kw=108.0, power_source="source",
+        temp_ok = self._repower(
+            "VoltCheck.PRJ", "Temp0C.PRJ", 108.0,
+            objective="design_min_temperature_c=0.0 honors user temperature",
             changes={
                 "components": {"ond_name": "Vmax1080_50kW.OND"},
                 "auto_resize": {"target_dc_kw": 90.0, "design_min_temperature_c": 0.0},
             },
-            dry_run=True,
         )
         self.assertEqual(temp_ok["status"], "ready", temp_ok)
 

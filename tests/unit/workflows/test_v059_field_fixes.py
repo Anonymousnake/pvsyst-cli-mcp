@@ -208,147 +208,79 @@ class V059FieldFixesTests(unittest.TestCase):
 
     # --- Finding 3: CSV-only storage PR diagnostics ---
 
-    def _write_diag_csv(self, path: Path, cols: list[str], units: list[str], rows: list[list[str]]) -> None:
-        header = [
-            "PVsyst Hourly Results",
-            "", "", "", "", "", "", "", "", "",
-            ";".join(["date", *cols]),
-            ";".join(["", *units]),
-            *[";".join(r) for r in rows],
-        ]
-        path.write_text("\n".join(header) + "\n", encoding="utf-8")
+    def _storage_csv(self, path, daylight, night, *, discharge_unit="kW", user_only=False,
+                     partial=False, disjoint=False, export_hour=None, thresholds=None):
+        columns = ["GlobHor", "GlobInc", "EArray", "E_Grid", "PR", "E_User" if user_only else "EBatCh"]
+        units = ["W/m2", "W/m2", "kW", "kW", "ratio", "kW"]
+        if discharge_unit and not user_only:
+            columns.append("EBatDis")
+            units.append(discharge_unit)
+        lines = ["PVsyst Hourly Results", *([""] * 9), ";".join(["date", *columns]), ";".join(["", *units])]
+        for hour in range(24):
+            sunny = hour < 12 if disjoint else 6 <= hour <= 17
+            values = list(daylight if sunny else night)
+            if not sunny and export_hour is not None and hour != export_hour:
+                values[3] = 0
+            if hour == 2 and partial:
+                values[-1] = ""
+            lines.append(";".join([f"01/06/19 {hour:02}:00", *map(str, values)]))
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return diagnose_simulation_csv(path, thresholds=thresholds)
 
     def test_csv_only_storage_pr_and_battery_evidence(self):
-        from datetime import datetime, timedelta
-        with tempfile.TemporaryDirectory() as td:
-            p = Path(td)
-            t0 = datetime(2019, 6, 1, 0, 0)
-            # Case A: active battery discharge (>= 3%), PR=0.7465 under custom pr_min=0.80 -> medium (not high)
-            rows_a = []
-            for i in range(24):
-                dt = (t0 + timedelta(hours=i)).strftime("%d/%m/%y %H:%M")
-                day = 6 <= i <= 17
-                rows_a.append([
-                    dt, "500" if day else "0", "500" if day else "0",
-                    "100" if day else "0", "40" if day else "15", "0.7465" if day else "0",
-                    "30" if day else "0", "0" if day else "15",
-                ])
-            csv_a = p / "storage_7465.csv"
-            self._write_diag_csv(csv_a, ["GlobHor", "GlobInc", "EArray", "E_Grid", "PR", "EBatCh", "EBatDis"], ["W/m2", "W/m2", "kW", "kW", "ratio", "kW", "kW"], rows_a)
-            res_a = diagnose_simulation_csv(csv_a, thresholds={"pr_min": 0.80})
-            self.assertFalse(res_a["variant_attribution_used"])
-            self.assertEqual(res_a["storage_pr_metrics"]["evidence_source"], "csv_battery_discharge")
-            self.assertIsNone(res_a["storage_pr_metrics"]["array_dc_pr"])
-            pr_f = [f for f in res_a["findings"] if f["code"] == "PR_TOO_LOW"]
-            self.assertEqual(len(pr_f), 1)
-            self.assertEqual(pr_f[0]["severity"], "medium")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "storage.csv"
+            for ratio, charge, discharge, severity, active in (
+                (0.7465, 30, 15, "medium", True),
+                (0.25, 30, 15, "critical", True),
+                (0.7465, 3, 3, "medium", True),
+                (0.7465, 2.8, 2.8, "high", False),
+                (0.60, 0, -4, "high", False),
+            ):
+                with self.subTest(ratio=ratio, discharge=discharge):
+                    result = self._storage_csv(
+                        path, [500, 500, 100, 40, ratio, charge, min(discharge, 0)],
+                        [0, 0, 0, 15, 0, 0, discharge], thresholds={"pr_min": 0.80} if ratio == 0.7465 else None,
+                    )
+                    self.assertFalse(result["variant_attribution_used"])
+                    metrics = result.get("storage_pr_metrics")
+                    if active:
+                        self.assertEqual(metrics["evidence_source"], "csv_battery_discharge")
+                        self.assertIsNone(metrics["array_dc_pr"])
+                    else:
+                        self.assertIsNone(metrics)
+                    self.assertEqual([item["severity"] for item in result["findings"]
+                                      if item["code"] == "PR_TOO_LOW"], [severity])
+            disjoint = self._storage_csv(path, [500, 500, 100, 60, 0.60, 0, ""],
+                                         [0, 0, "", "", 0, "", 5], disjoint=True)
+            self.assertIsNone(disjoint.get("storage_pr_metrics"))
+            self.assertEqual([item["severity"] for item in disjoint["findings"]
+                              if item["code"] == "PR_TOO_LOW"], ["high"])
 
-            # Case B: PR=0.25 with active discharge and no VC0 -> stays critical (never masked)
-            rows_b = [[r[0], r[1], r[2], r[3], r[4], "0.25" if float(r[2]) > 0 else "0", r[6], r[7]] for r in rows_a]
-            csv_b = p / "storage_025.csv"
-            self._write_diag_csv(csv_b, ["GlobHor", "GlobInc", "EArray", "E_Grid", "PR", "EBatCh", "EBatDis"], ["W/m2", "W/m2", "kW", "kW", "ratio", "kW", "kW"], rows_b)
-            res_b = diagnose_simulation_csv(csv_b)
-            pr_fb = [f for f in res_b["findings"] if f["code"] == "PR_TOO_LOW"]
-            self.assertEqual(pr_fb[0]["severity"], "critical")
-
-            # Case C: Genuine zero-discharge nighttime export is still flagged even with battery columns present
-            rows_c = []
-            for i in range(24):
-                dt = (t0 + timedelta(hours=i)).strftime("%d/%m/%y %H:%M")
-                day = 6 <= i <= 17
-                rows_c.append([
-                    dt, "500" if day else "0", "500" if day else "0",
-                    "100" if day else "0", "90" if day else ("5" if i == 2 else "0"), "0.85" if day else "0",
-                    "0", "0",
-                ])
-            csv_c = p / "zero_dis_night.csv"
-            self._write_diag_csv(csv_c, ["GlobHor", "GlobInc", "EArray", "E_Grid", "PR", "EBatCh", "EBatDis"], ["W/m2", "W/m2", "kW", "kW", "ratio", "kW", "kW"], rows_c)
-            res_c = diagnose_simulation_csv(csv_c)
-            self.assertIsNone(res_c.get("storage_pr_metrics"))
-            self.assertIn("NIGHTTIME_EXPORT", [f["code"] for f in res_c["findings"]])
-
-            # Case D: Battery SOC/charge present without EBatDis skips unclassifiable nighttime export & reports missing_column
-            rows_d = [[r[0], r[1], r[2], r[3], r[4], r[5], "10"] for r in rows_c]
-            csv_d = p / "missing_ebatdis.csv"
-            self._write_diag_csv(csv_d, ["GlobHor", "GlobInc", "EArray", "E_Grid", "PR", "EBatCh"], ["W/m2", "W/m2", "kW", "kW", "ratio", "kW"], rows_d)
-            res_d = diagnose_simulation_csv(csv_d)
-            cov_d = {c["code"]: c for c in res_d["coverage"]}
-            self.assertFalse(cov_d["NIGHTTIME_EXPORT"]["evaluated"])
-            self.assertEqual(cov_d["NIGHTTIME_EXPORT"]["reason"], "missing_column")
-            self.assertFalse(cov_d["E_GRID_EXCEEDS_EARRAY"]["evaluated"])
-
-            # Case E: Exact 3% discharge boundary vs <3% boundary + unrecognized EBatDis unit + E_User-only non-storage
-            # 12 daytime hours * 100 kW = 1200 kWh EArray; 3.0% = 36 kWh -> 12 night hours * 3.0 kW = 36 kWh
-            rows_e3 = [
-                [r[0], r[1], r[2], r[3], r[4], "0.7465" if float(r[2]) > 0 else "0", "3.0" if float(r[2]) > 0 else "0", "0" if float(r[2]) > 0 else "3.0"]
-                for r in rows_a
-            ]
-            csv_e3 = p / "storage_3pct.csv"
-            self._write_diag_csv(csv_e3, ["GlobHor", "GlobInc", "EArray", "E_Grid", "PR", "EBatCh", "EBatDis"], ["W/m2", "W/m2", "kW", "kW", "ratio", "kW", "kW"], rows_e3)
-            res_e3 = diagnose_simulation_csv(csv_e3, thresholds={"pr_min": 0.80})
-            self.assertEqual(res_e3["storage_pr_metrics"]["evidence_source"], "csv_battery_discharge")
-            self.assertEqual([f for f in res_e3["findings"] if f["code"] == "PR_TOO_LOW"][0]["severity"], "medium")
-
-            rows_e29 = [
-                [r[0], r[1], r[2], r[3], r[4], "0.7465" if float(r[2]) > 0 else "0", "2.8" if float(r[2]) > 0 else "0", "0" if float(r[2]) > 0 else "2.8"]
-                for r in rows_a
-            ]
-            csv_e29 = p / "storage_29pct.csv"
-            self._write_diag_csv(csv_e29, ["GlobHor", "GlobInc", "EArray", "E_Grid", "PR", "EBatCh", "EBatDis"], ["W/m2", "W/m2", "kW", "kW", "ratio", "kW", "kW"], rows_e29)
-            res_e29 = diagnose_simulation_csv(csv_e29, thresholds={"pr_min": 0.80})
-            self.assertIsNone(res_e29.get("storage_pr_metrics"))
-            self.assertEqual([f for f in res_e29["findings"] if f["code"] == "PR_TOO_LOW"][0]["severity"], "high")
-
-            # Unrecognized EBatDis unit with EBatCh reports unrecognized_unit on E_GRID_EXCEEDS_EARRAY & NIGHTTIME_EXPORT
-            csv_badu = p / "bad_unit_ebatdis.csv"
-            self._write_diag_csv(csv_badu, ["GlobHor", "GlobInc", "EArray", "E_Grid", "PR", "EBatCh", "EBatDis"], ["W/m2", "W/m2", "kW", "kW", "ratio", "kW", "bogus"], rows_a)
-            res_badu = diagnose_simulation_csv(csv_badu)
-            cov_badu = {c["code"]: c for c in res_badu["coverage"]}
-            self.assertEqual(cov_badu["NIGHTTIME_EXPORT"]["reason"], "unrecognized_unit")
-            self.assertEqual(cov_badu["E_GRID_EXCEEDS_EARRAY"]["reason"], "unrecognized_unit")
-
-            # Pure E_User column without battery columns does NOT mark storage context
-            rows_u = [[r[0], r[1], r[2], r[3], r[4], "0.85" if float(r[2]) > 0 else "0", "20"] for r in rows_c]
-            csv_u = p / "load_only.csv"
-            self._write_diag_csv(csv_u, ["GlobHor", "GlobInc", "EArray", "E_Grid", "PR", "E_User"], ["W/m2", "W/m2", "kW", "kW", "ratio", "kW"], rows_u)
-            res_u = diagnose_simulation_csv(csv_u)
-            self.assertIn("NIGHTTIME_EXPORT", [f["code"] for f in res_u["findings"]])
-
-            # Partial missing EBatDis cell marks E_GRID_EXCEEDS_EARRAY & NIGHTTIME_EXPORT incomplete_column
-            rows_part = [list(r) for r in rows_a]
-            rows_part[2][7] = ""  # missing EBatDis on one night hour
-            csv_part = p / "partial_ebatdis.csv"
-            self._write_diag_csv(csv_part, ["GlobHor", "GlobInc", "EArray", "E_Grid", "PR", "EBatCh", "EBatDis"], ["W/m2", "W/m2", "kW", "kW", "ratio", "kW", "kW"], rows_part)
-            res_part = diagnose_simulation_csv(csv_part)
-            cov_part = {c["code"]: c for c in res_part["coverage"]}
-            self.assertFalse(cov_part["NIGHTTIME_EXPORT"]["evaluated"])
-            self.assertEqual(cov_part["NIGHTTIME_EXPORT"]["reason"], "incomplete_column")
-            self.assertFalse(cov_part["E_GRID_EXCEEDS_EARRAY"]["evaluated"])
-            self.assertEqual(cov_part["E_GRID_EXCEEDS_EARRAY"]["reason"], "incomplete_column")
-
-            # Disjoint EArray/E_Grid vs EBatDis intervals must NOT downgrade high PR_TOO_LOW
-            rows_disj = []
-            for i in range(24):
-                dt = (t0 + timedelta(hours=i)).strftime("%d/%m/%y %H:%M")
-                first = i < 12
-                rows_disj.append([
-                    dt, "500" if first else "0", "500" if first else "0",
-                    "100" if first else "", "60" if first else "", "0.60" if first else "0",
-                    "0" if first else "", "" if first else "5.0",
-                ])
-            csv_disj = p / "disjoint_ebatdis.csv"
-            self._write_diag_csv(csv_disj, ["GlobHor", "GlobInc", "EArray", "E_Grid", "PR", "EBatCh", "EBatDis"], ["W/m2", "W/m2", "kW", "kW", "ratio", "kW", "kW"], rows_disj)
-            res_disj = diagnose_simulation_csv(csv_disj)
-            self.assertIsNone(res_disj.get("storage_pr_metrics"))
-            self.assertEqual([f for f in res_disj["findings"] if f["code"] == "PR_TOO_LOW"][0]["severity"], "high")
-
-            # Negative EBatDis must NOT be abs()-converted into active discharge evidence
-            rows_neg = [[r[0], r[1], r[2], r[3], r[4], "0.60" if float(r[2]) > 0 else "0", "0", "-4.0"] for r in rows_a]
-            csv_neg = p / "negative_ebatdis.csv"
-            self._write_diag_csv(csv_neg, ["GlobHor", "GlobInc", "EArray", "E_Grid", "PR", "EBatCh", "EBatDis"], ["W/m2", "W/m2", "kW", "kW", "ratio", "kW", "kW"], rows_neg)
-            res_neg = diagnose_simulation_csv(csv_neg)
-            self.assertIsNone(res_neg.get("storage_pr_metrics"))
-            self.assertEqual([f for f in res_neg["findings"] if f["code"] == "PR_TOO_LOW"][0]["severity"], "high")
+    def test_night_export_requires_classifiable_discharge(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "export.csv"
+            for tail, options, reason in (
+                ([0, 0], {"export_hour": 2}, None),
+                ([20], {"user_only": True, "export_hour": 2}, None),
+                ([10], {"discharge_unit": None, "export_hour": 2}, "missing_column"),
+                ([30, 0], {"discharge_unit": "bogus"}, "unrecognized_unit"),
+                ([30, 0], {"partial": True}, "incomplete_column"),
+            ):
+                with self.subTest(options=options):
+                    if reason in ("unrecognized_unit", "incomplete_column"):
+                        day, night = [500, 500, 100, 40, 0.7465, *tail], [0, 0, 0, 15, 0, 0, 15]
+                    else:
+                        day, night = [500, 500, 100, 90, 0.85, *tail], [0, 0, 0, 5, 0, *tail]
+                    result = self._storage_csv(path, day, night, **options)
+                    if reason is None:
+                        self.assertIsNone(result.get("storage_pr_metrics"))
+                        self.assertIn("NIGHTTIME_EXPORT", [item["code"] for item in result["findings"]])
+                    else:
+                        coverage = {item["code"]: item for item in result["coverage"]}
+                        for code in ("NIGHTTIME_EXPORT", "E_GRID_EXCEEDS_EARRAY"):
+                            self.assertFalse(coverage[code]["evaluated"])
+                            self.assertEqual(coverage[code]["reason"], reason)
 
     # --- Finding 4: Roof central/combiner inverter & zero silent trimming ---
 

@@ -2,16 +2,15 @@
 from __future__ import annotations
 
 from collections import Counter
-import hashlib
 from pathlib import Path
 
 from pvsyst_auto.components.store import ComponentStore
-from pvsyst_auto.workflows._conflict_impact import prioritize_questions
+from pvsyst_auto.workflows._conflict_impact import _OPTIONAL_REVIEW, prioritize_questions
 from pvsyst_auto.workflows._intake_records import TERM_FIELDS
 from pvsyst_auto.workflows._source_basis import review_basis
 from pvsyst_auto.workflows.attachments import read_attachment
 from pvsyst_auto.workflows.design_facts import (
-    _FIELDS, _add_fact, _collect, _field, _issue, _key, _same, resolve_design_facts, revalidate_equipment,
+    _FIELDS, _add_fact, _collect, _groups, _issue, _key, _same, resolve_design_facts, revalidate_equipment,
 )
 from pvsyst_auto.scene._model_identity import same_pan_model
 
@@ -62,7 +61,7 @@ def _match(workspace, role, model, maker, confirmed_file, values):
             if not (model or confirmed_file or (maker and supplied)):
                 continue
             results.append({'name':path.name, 'model':name, 'manufacturer':manufacturer, 'exact':exact,
-                            'ratings':fields, 'sha256':hashlib.sha256(data).hexdigest()})
+                            'ratings':fields, 'sha256':info['sha256']})
         except (ValueError, OSError):
             read_errors += 1
     results.sort(key=lambda item:(not item['exact'], item['name'].casefold(), item['name']))
@@ -155,8 +154,6 @@ def decision_brief(spec, report):
     decisions = {} if blockers & TERM_FIELDS else {
         field: {'fact':ref, 'level':grades[ref]} for field, ref in report['resolved'].items()
     }
-    optional = {'dc_wire_length_m', 'losses.dc_wiring', 'module.imp_a', 'module.isc_a',
-                'inverter.mppt_max_operating_current_a', 'inverter.mppt_max_short_circuit_current_a'}
     questions = {}
     for row in report['issues'] + report['questions']:
         field = row['field']
@@ -175,7 +172,7 @@ def decision_brief(spec, report):
                 continue
             if field == 'dc_wire_length_m' and (spec.get('losses') or {}).get('dc_wiring_loss_pct') is not None:
                 continue
-        priority = 'blocker' if field in blockers else 'review' if field in optional or field.endswith('.file_name') else 'input'
+        priority = 'blocker' if field in blockers else 'review' if field in _OPTIONAL_REVIEW or field.endswith('.file_name') else 'input'
         questions.setdefault(field, {**row, 'priority':priority})
     ranked_questions, top_question = prioritize_questions(report, list(questions.values()))
     report['questions'] = ranked_questions
@@ -202,7 +199,7 @@ def resolve_bundle(workspace, spec):
     initial = {'sources':[], 'issues':[], 'questions':[], 'warnings':[]}
     documents = []
     rows = _collect(Path(workspace), config, initial, document_blocks=documents)
-    groups = {_key(row.group):row.group for _,row in rows if row.group and _field(row)}
+    groups = _groups(rows)
     if len(groups) > 1 and not config.get('group') and (config.get('inspect_only') or spec.get('network')):
         result, report = resolve_design_facts(workspace, {k:v for k,v in spec.items() if k != 'design_sources'})
         report['groups'] = sorted(groups.values(), key=_key)

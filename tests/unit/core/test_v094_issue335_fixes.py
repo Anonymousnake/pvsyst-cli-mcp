@@ -18,22 +18,6 @@ class AntimeridianTests(unittest.TestCase):
         self.assertEqual(west[1:], (0, 11))
         self.assertEqual(east[1:], (0, 15))
 
-    def test_explicit_origins_wrap_in_both_directions_at_nonzero_latitude(self):
-        for origin, longitude, east_m in [(179.9, -179.9, 11119.5), (-179.9, 179.9, -11119.5)]:
-            with self.subTest(origin=origin):
-                point, = project_lonlat_to_enu([(longitude, 60, 42)], origin_lon=origin, origin_lat=60)
-                self.assertAlmostEqual(point[0], east_m, delta=0.1)
-                self.assertEqual(point[1:], (0, 42))
-
-
-class PanHeaderTests(unittest.TestCase):
-    def test_short_and_malformed_condition_headers_are_not_groups(self):
-        for row in ("", "STC", "Testing Condition | STC", "| NOCT |", "STC STC", "STC | other"):
-            with self.subTest(row=row):
-                self.assertIsNone(_parse_interleaved_header(row, 0))
-        self.assertIsNone(_parse_interleaved_header("STC NOCT", 2))
-        self.assertIsNone(_parse_interleaved_header("STC NOCT NOCT STC", 2))
-
     def test_without_model_row_detects_one_group_or_shortest_repeating_group(self):
         self.assertEqual(_parse_interleaved_header("Testing Condition | STC | NOCT", 0), (2, 0))
         self.assertEqual(_parse_interleaved_header("NMOT STC NMOT STC", 0), (2, 1))

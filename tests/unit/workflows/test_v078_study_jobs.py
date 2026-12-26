@@ -114,15 +114,6 @@ class StudyJobTests(unittest.TestCase):
                   "results/t.pan.sources.json", "results/t.ond.sources.json", "results/t.btr.sources.json"}
         self.assertFalse(needed - targets, needed - targets)
 
-    def test_reject_dynamic_before_registration(self):
-        for spec in ({"design": {"iteration": {}}}, {"design": {"zones": []}},
-                     {"design": {"variant_policy": "independent",
-                                 "ground_layout": {"sub_orientations": [{}] * 9}}},
-                     {"pareto": {}}, {"tmy_synthesis": {}}, {"ageing_years": [1, 10]}):
-            with self.subTest(spec=spec), self.assertRaises(BackgroundJobUnsupportedError):
-                self.feas(spec)
-        self.assertFalse((self.ws / ".pvsyst_mcp_jobs").exists())
-
     def test_stage1_public_wrapper_readonly_baseline_and_dedup(self):
         call = storage.pvsyst_optimize_bess_sizing
         kwargs = dict(baseline_csv="base.csv", installed_dc_kw=10, bess_kwh_values=[10],
@@ -166,20 +157,27 @@ class StudyJobTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "conflict"):
                 call(background=True, **{**kwargs, "baseline_csv": "b.csv"})
 
-    def test_stage2_fail_closed(self):
-        p = stage2()
-        for changes, err in (({"verify_config": None}, ValueError), ({"dry_run": True}, ValueError),
-                             ({"confirm": False}, ValueError), ({"catalog_bess": {}}, BackgroundJobUnsupportedError),
-                             ({"verify_config": {**p["verify_config"], "variant_prefix": None}},
-                              BackgroundJobUnsupportedError)):
-            with self.subTest(changes=changes), self.assertRaises(err):
-                self.bess({**p, **changes})
+    def test_invalid_submissions_fail_before_registration(self):
+        for spec in ({"design": {"iteration": {}}}, {"design": {"zones": []}},
+                     {"design": {"variant_policy": "independent",
+                                 "ground_layout": {"sub_orientations": [{}] * 9}}},
+                     {"pareto": {}}, {"tmy_synthesis": {}}, {"ageing_years": [1, 10]}):
+            with self.subTest(spec=spec), self.assertRaises(BackgroundJobUnsupportedError):
+                self.feas(spec)
+        payload = stage2()
+        for changes, error in (({"verify_config": None}, ValueError), ({"dry_run": True}, ValueError),
+                               ({"confirm": False}, ValueError), ({"catalog_bess": {}}, BackgroundJobUnsupportedError),
+                               ({"verify_config": {**payload["verify_config"], "variant_prefix": None}},
+                                BackgroundJobUnsupportedError)):
+            with self.subTest(changes=changes), self.assertRaises(error):
+                self.bess({**payload, **changes})
+        for call, extra in ((engineering.pvsyst_run_feasibility_study, {"verbose": True}),
+                            (storage.pvsyst_optimize_bess_sizing, {"verify_top_k": 1})):
+            with self.subTest(call=call.__name__), self.assertRaisesRegex(ValueError, "only job_id"):
+                call(job_id="a", **extra)
+        self.assertFalse((self.ws / ".pvsyst_mcp_jobs").exists())
 
-    def test_job_id_exclusivity_and_worker_failure(self):
-        with self.assertRaisesRegex(ValueError, "only job_id"):
-            engineering.pvsyst_run_feasibility_study(job_id="a", verbose=True)
-        with self.assertRaisesRegex(ValueError, "only job_id"):
-            storage.pvsyst_optimize_bess_sizing(job_id="b", verify_top_k=1)
+    def test_worker_failure(self):
         fail = Mock(side_effect=RuntimeError("native refused"))
         job = self.feas({"study_name": "Failed", "existing_csv": "a.csv"}, fail)
         done = self.terminal(job["job_id"])

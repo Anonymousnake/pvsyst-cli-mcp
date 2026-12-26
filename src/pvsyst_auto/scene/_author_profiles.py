@@ -3,9 +3,9 @@ from __future__ import annotations
 import math
 from pvsyst_auto.pvobject import pan_validation_fields
 from pvsyst_auto.scene._model_identity import same_pan_model
-from pvsyst_auto.scene._surface_topology import SceneValidationError as SurfaceValidationError, surface_loops
+from pvsyst_auto.scene._surface_topology import SceneValidationError as SurfaceValidationError, _dot, _sub, surface_loops
 from pvsyst_auto.validation import finite_number as _finite
-from pvsyst_auto.scene.geometry import coordinate_text as _num, rotate_z as _rotate_z
+from pvsyst_auto.scene.geometry import coordinate_text as _num, cross, rotate_z as _rotate_z
 
 TOL, SMALLEST = 1e-6, 5e-7
 HOUSE_KEYS = ("length_m", "width_m", "eave_height_m", "roof")
@@ -178,17 +178,8 @@ def _vector(values, label):
 def _vec_num(values, label):
     return [float(_num(v)) for v in _vector(values, label)]
 
-def _sub(a, b):
-    return [a[i] - b[i] for i in range(3)]
-
-def _dot(a, b):
-    value = sum(a[i] * b[i] for i in range(3))
-    _vfail(not math.isfinite(value), "Derived geometry is not finite")
-    return value
-
 def _normal(a, b, c):
-    u, v = _sub(b, a), _sub(c, a)
-    normal = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+    normal = cross(_sub(b, a), _sub(c, a))
     length = math.hypot(*normal)
     _vfail(not math.isfinite(length) or length == 0, "Mesh triangles must be finite and non-degenerate")
     return [value / length for value in normal]

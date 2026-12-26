@@ -125,17 +125,3 @@ class WeatherResourceAndSizingPolishTests(unittest.TestCase):
                                     "target_dc_kw": 10.00000001, "wiring": {"modules_per_string": 20}})
         self.assertEqual(result["status"], "ready", result["issues"])
         self.assert_positive_zero(result["recommended"]["capacity_error_pct"])
-
-    def test_both_rust_adapters_normalize_signed_zero(self):
-        shared = dict(pnom_w=500, target_dc_kw=10, target_dc_ac=1, min_dc_ac_ratio=0.9, max_dc_ac_ratio=1.2,
-                      capacity_tolerance_pct=1, orientation_count=1, voc_cold=45, vmp_hot=35, vmp_cold=42,
-                      imp_eff=10, isc_eff=12)
-        with patch.object(_sizing_rust, "require_rust_core") as core:
-            core.return_value.find_best_ond_config_rs.return_value = (1, 20, 1, 10., 10., 1., -0., 0.)
-            one = _sizing_rust.find_best_ond_config(**shared, n_inv_min=1, n_inv_max=1, n_series_min=20,
-                  n_series_max=20, max_strings_per_inv=1, nb_mppt=1, pnom_ac_kw=10, vmp_v=40, vnom_eff=800,
-                  max_str_per_mppt=1)
-            core.return_value.search_catalog_inverter_sizing_rs.return_value = [(0, 1, 20, 1, 10., 10., 1., -0.001, 0., 1)]
-            batch, _ = _sizing_rust.search_catalog_inverter_sizing_batch(**shared, candidates=[], vmp_stc=40, vmax_std=1000)
-        for hit in (one, batch[0]):
-            self.assert_positive_zero(hit["capacity_error_pct"])

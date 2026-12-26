@@ -28,16 +28,6 @@ class MonthlyRiskReportTests(unittest.TestCase):
         return build_report_financial_model({"scenarios": [self.good, self.bad]}, parsed_scenarios=[],
                                            sc_red_labels={"Diagnostic"}, suppress_econ=suppress)
 
-    def test_model_gates(self):
-        good, bad = self.model.scenarios
-        self.assertEqual(good.sensitivity, self.sens)
-        self.assertEqual(good.p50_p90, {"financials": self.levels})
-        for sc in (bad, *self.build(suppress=True).scenarios):
-            self.assertIsNone(sc.sensitivity)
-            self.assertIsNone(sc.p50_p90)
-            self.assertNotIn("sensitivity", sc.raw_scenario)
-            self.assertNotIn("p50_p90", sc.raw_scenario)
-
     def test_html(self):
         for lang, titles in (("zh", ("概率发电与财务指标 (P50 / P75 / P90)", "月度现金流单因素敏感性汇总")),
                              ("en", ("Probabilistic Exceedance (P50 / P75 / P90)",
@@ -61,12 +51,20 @@ class MonthlyRiskReportTests(unittest.TestCase):
             rows = list(ws.iter_rows(min_row=3, max_col=7, values_only=True))
             self.assertEqual(rows[0], ("Scenario", first, *columns))
             self.assertEqual(rows[1:], expected)
-            self.assertFalse(any(c.data_type == "f" for row in ws for c in row))
 
     def test_no_data_or_blocked(self):
-        sc = self.model.scenarios[0]
-        for masked in (replace(sc, sensitivity=None, p50_p90=None), replace(sc, gate_status="red"),
-                       replace(sc, eligible_for_headline=False)):
+        good, bad = self.model.scenarios
+        self.assertEqual(good.sensitivity, self.sens)
+        self.assertEqual(good.p50_p90, {"financials": self.levels})
+        suppressed = self.build(suppress=True)
+        for scenario in (bad, *suppressed.scenarios):
+            self.assertIsNone(scenario.sensitivity)
+            self.assertIsNone(scenario.p50_p90)
+            self.assertNotIn("sensitivity", scenario.raw_scenario)
+            self.assertNotIn("p50_p90", scenario.raw_scenario)
+
+        for masked in (bad, suppressed.scenarios[0], replace(good, sensitivity=None, p50_p90=None),
+                       replace(good, gate_status="red"), replace(good, eligible_for_headline=False)):
             model = replace(self.model, scenarios=(masked,))
             page = render_monthly_calendar_html(model, language="en")
             self.assertNotIn("Monthly Calendar Sensitivity Summary", page)

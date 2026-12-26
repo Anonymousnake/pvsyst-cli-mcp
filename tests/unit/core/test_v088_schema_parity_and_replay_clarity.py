@@ -70,21 +70,6 @@ class HandoffParityTests(unittest.TestCase):
                 self.assertIsNone(result["recommended"])
                 self.assertTrue(result["issues"])
 
-    def test_published_schema_hints(self):
-        server = create_mcp_server()
-        for model, field, tokens in (
-            ("ExplicitSubarraySpec", "n_inv_mppt", ("Required", "n_inv_mppt or strings_per_mppt")),
-            ("SingleDesignRequest", "year", ("Required", "1969..2068", "weather file")),
-            ("RoofEvidence", "geometry_level", ("equivalent_rows", "plane_only", "finite_3d", "module_coordinates_and_strings")),
-            ("HouseTaskRequest", "wiring_mode", ("whole-string", "NModSerie", "cross-table")),
-            ("EconomicsFinancialConfig", "opex_escalation_pct", ("2.0", "0 for flat OPEX")),
-        ):
-            with self.subTest(model=model, field=field):
-                resource, = asyncio.run(server.read_resource("pvsyst://schemas/" + model))
-                hint = json.loads(resource.content)["definition"]["properties"][field]["description"]
-                for token in tokens:
-                    self.assertIn(token, hint)
-
     def test_packages_identify_replay_mode_in_actual_archive(self):
         files = {
             "Projects/Blind.PRJ": "PVObject_=pvProject\nEnd of PVObject pvProject\n",

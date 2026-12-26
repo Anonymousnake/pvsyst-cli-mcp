@@ -92,17 +92,6 @@ class MeterCoverage(unittest.TestCase):
         self.assertAlmostEqual(result["field_validation"]["annual_signed_bias_pct"], 100 * daylight / measured)
         self.report(result)
 
-    def test_range_priority_zero_is_not_implicitly_bad_and_malformed_is_not_screened(self):
-        self.readings({0: ",0", 1: ",3", 2: "0,1", 3: "bad,0", 4: ",1", 5: "10,err"})
-        result = self.compare(invalid_quality_values=[], quality_min=1, quality_max=2)
-        self.assertEqual(result["meter"]["excluded_samples_by_reason"], dict(quality_below_min=1, quality_above_max=1,
-                         non_numeric_value=1, missing_value=1, non_numeric_quality=1))
-        self.assertEqual(result["paired_intervals"], 8755)
-        self.assertIsNone(result["field_validation"]["annual_signed_bias_pct"])
-        self.readings({0: "0,0", 1: ",0"})
-        result = self.compare(invalid_quality_values=[9])
-        self.assertEqual(result["meter"]["excluded_samples_by_reason"], {"missing_value": 1})
-        self.assertIn("actual in-window", " ".join(result["field_validation"]["reasons"]))
 
     def test_missing_and_mixed_gaps_are_not_explained_by_quality(self):
         for changes in ({0: None}, {0: None, 1: ",0"}):

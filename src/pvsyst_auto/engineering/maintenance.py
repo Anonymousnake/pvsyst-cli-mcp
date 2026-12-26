@@ -11,7 +11,7 @@ from typing import Any
 from pvsyst_auto.engineering._scada_diag import diagnose_scada_iec61724
 from pvsyst_auto.engineering._tx_thermal import simulate_transformer_thermal_ageing
 from pvsyst_auto.project.paths import workspace_file
-from pvsyst_auto.results import ENERGY_TO_KWH, IRRAD_UNIT_KIND, POWER_TO_KW, RegularResultCsv
+from pvsyst_auto.results import RegularResultCsv
 
 MAX_SCADA_CSV_BYTES = 16 * 1024 * 1024
 
@@ -28,24 +28,6 @@ _ALLOWED_SCADA_KEYS = frozenset({
     "poa_wm2", "tamb_c", "tmod_c", "inv_power_kw", "inv_rated_dc_kw", "inv_rated_ac_kw",
     "inv_names", "dt_hours", "gamma_p_per_c", "poa_min_wm2", "t_ref_c", "curtailment_limit_kw",
 })
-
-
-def _scale_kw_value(val: float, unit: str, dt_hours: float) -> float | None:
-    if unit in POWER_TO_KW:
-        return val * POWER_TO_KW[unit]
-    if unit in ENERGY_TO_KWH and dt_hours > 0.0:
-        return val * ENERGY_TO_KWH[unit] / dt_hours
-    return None
-
-
-def _scale_wm2_value(val: float, unit: str, dt_hours: float) -> float | None:
-    info = IRRAD_UNIT_KIND.get(unit)
-    if info is None:
-        return None
-    scale, is_power = info
-    if not is_power and dt_hours <= 0.0:
-        return None
-    return val * (scale * 1000.0) / (1.0 if is_power else dt_hours)
 
 
 def extract_hourly_load_and_tamb_from_sfi(

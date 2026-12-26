@@ -248,27 +248,16 @@ def _dispatch_jobs(grid_specs, allow_grid_default):
     main_job_refs: list[tuple[str, int]] = []
     pv_job_refs: list[tuple[str, int] | None] = []
     for strat, b_kwh, eff_pcs, _lbl, unit_cnt in grid_specs:
-        is_spot = strat in _SPOT_STRATEGIES
-        if is_spot:
-            main_job_refs.append(("spot", len(spot_jobs)))
-            spot_jobs.append((b_kwh, eff_pcs, strat, allow_grid_default))
-        else:
-            main_job_refs.append(("legacy", len(legacy_jobs)))
-            legacy_jobs.append((b_kwh, eff_pcs, strat, allow_grid_default))
-        # Self-consumption never charges from the grid. Both views share one dispatch.
-        if strat == "self_consumption" and b_kwh > 0.0 and allow_grid_default:
-            pv_job_refs.append(main_job_refs[-1])
-            continue
-        need_pv_baseline = b_kwh > 0.0 and allow_grid_default
-        if need_pv_baseline:
-            if is_spot:
-                pv_job_refs.append(("spot", len(spot_jobs)))
-                spot_jobs.append((b_kwh, eff_pcs, strat, False))
-            else:
-                pv_job_refs.append(("legacy", len(legacy_jobs)))
-                legacy_jobs.append((b_kwh, eff_pcs, strat, False))
-        else:
+        kind, jobs = ("spot", spot_jobs) if strat in _SPOT_STRATEGIES else ("legacy", legacy_jobs)
+        main_job_refs.append((kind, len(jobs)))
+        jobs.append((b_kwh, eff_pcs, strat, allow_grid_default))
+        if not (b_kwh > 0.0 and allow_grid_default):
             pv_job_refs.append(None)
+        elif strat == "self_consumption":
+            pv_job_refs.append(main_job_refs[-1])
+        else:
+            pv_job_refs.append((kind, len(jobs)))
+            jobs.append((b_kwh, eff_pcs, strat, False))
     return legacy_jobs, spot_jobs, main_job_refs, pv_job_refs
 
 

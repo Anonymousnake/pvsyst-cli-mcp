@@ -40,15 +40,3 @@ class VoltageCatalog(unittest.TestCase):
         self.assertEqual(self.names("IEC"), ["dual.PAN", "iec.PAN"])
         self.assertEqual(self.names("UL"), ["ul.PAN"])
         self.assertEqual(self.names("UL", 0), ["dual.PAN", "ul.PAN"])
-
-    def test_bulk_parity(self):
-        self.add("iec.PAN", "VMaxIEC=1500")
-        for item in self.store.list("PAN")["items"]:
-            raw = (self.folder / item["name"]).read_text(encoding="utf8")
-            specs = item["specs"]
-            self.assertEqual(specs, self.store._extract_specs("PAN", raw))
-            self.assertEqual(specs, self.store.inspect("PAN", item["name"])["specs"])
-            self.assertEqual(specs["v_max_iec"], 1500)
-            self.assertEqual(specs["vmax_v"], 1500)
-            self.assertEqual(specs["max_system_voltage_v"], 1500)
-            self.assertEqual(specs.get("v_max_ul"), 1000 if item["name"] == "dual.PAN" else None)

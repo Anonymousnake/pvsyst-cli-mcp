@@ -495,17 +495,6 @@ class VariantTests(unittest.TestCase):
                     self.store.update_parameters("Example.PRJ", "VC0", blocked_state["sha256"], 1, 1, **updates)
                 self.assertEqual(self.original.read_bytes(), blocked)
             self.assertEqual(list((self.workspace / "Projects" / ".mcp-variant-backups").iterdir()), backups)
-    def test_structure_validator_reports_missing_orientation(self):
-        checked = self.store.validate_structure("Example.PRJ", "VC0")
-        self.assertFalse(checked["valid"])
-        self.assertEqual(checked["subarray_ids"], [1, 2])
-        self.assertTrue(any("needs one NoOrientation" in message for message in checked["issues"]))
-    def test_inspect_parameters_ignores_shading_object_orientation_ids(self):
-        data = self.original.read_bytes().replace(b"End of PVObject pvVCalcul\r\n",
-            b"PVObject_Ombrage=pvShading\r\n    NoOrient=1\r\n" b"End of PVObject pvShading\r\nEnd of PVObject pvVCalcul\r\n")
-        self.original.write_bytes(data)
-        inspected = self.store.inspect_parameters("Example.PRJ", "VC0")
-        self.assertEqual([item["id"] for item in inspected["orientations"]], [1])
     def test_orientation_edit_rejects_active_scene_layout_and_shading_table(self):
         with self.subTest(case="active_scene_and_module_layout"):
             data = self.original.read_bytes().replace(b"End of PVObject pvVCalcul\r\n",
@@ -719,56 +708,6 @@ class VariantTests(unittest.TestCase):
         self.assertEqual(added.read_bytes(), originals["Example.VC1"])
         for name, data in originals.items(): self.assertEqual((self.workspace / "Projects" / name).read_bytes(), data)
         self.assertEqual(list((self.workspace / "Projects").glob("*.tmp")), [])
-    def test_clone_project_rejects_orphan_destination_members(self):
-        for name in ("Copied.VC9", "Copied.SHDP"):
-            with self.subTest(name=name):
-                orphan = self.workspace / "Projects" / name
-                orphan.write_bytes(b"existing orphan")
-                with self.assertRaises(FileExistsError): self.store.clone_project("Example.PRJ", "Copied.PRJ")
-                self.assertFalse((self.workspace / "Projects" / "Copied.PRJ").exists())
-                self.assertEqual(orphan.read_bytes(), b"existing orphan")
-                orphan.unlink()
-    def test_clone_project_copies_all_variants_and_rejects_sidecars(self):
-        second = self.workspace / "Projects" / "Example.VC1"
-        second.write_bytes(self.original.read_bytes())
-        result = self.store.clone_project("Example.PRJ", "Copied.PRJ")
-        self.assertEqual(set(result["variants"]), {"VC0", "VC1"})
-        self.assertEqual((self.workspace / "Projects" / "Copied.PRJ").read_bytes(), (self.workspace / "Projects" / "Example.PRJ").read_bytes())
-        self.assertEqual((self.workspace / "Projects" / "Copied.VC0").read_bytes(), self.original.read_bytes())
-        with self.assertRaises(FileExistsError): self.store.clone_project("Example.PRJ", "Copied.PRJ")
-        (self.workspace / "Projects" / "Example.SHDP").write_bytes(b"scene")
-        with self.assertRaisesRegex(ValueError, "sidecar"): self.store.clone_project("Example.PRJ", "Another.PRJ")
-        self.assertFalse((self.workspace / "Projects" / "Another.PRJ").exists())
-        project_text = (self.workspace / "Projects" / "Example.PRJ").read_bytes().decode("utf-8")
-        variant_text = self.original.read_bytes().decode("utf-8")
-        variants = {"vc0": variant_text, "VC1": variant_text}
-        created = self.store.create_project("Fresh.PRJ", project_text, variants)
-        self.assertEqual(created["variants"], ["VC0", "VC1"])
-        self.assertEqual((self.workspace / "Projects" / "Fresh.VC0").read_bytes(), self.original.read_bytes())
-        with self.assertRaises(FileExistsError): self.store.create_project("Fresh.PRJ", project_text, variants)
-        for content, members in (("broken", variants), (project_text, {}), (project_text, {"VC0": variant_text, "vc0": variant_text}),
-                                 (project_text, {"VC0": variant_text, "VC1": "broken"}), (project_text, {"../VC0": variant_text})):
-            with self.assertRaises(ValueError): self.store.create_project("Invalid.PRJ", content, members)
-            self.assertEqual(list((self.workspace / "Projects").glob("Invalid.*")), [])
-        opened = Path.open
-        def fail_second(path, *args, **kwargs):
-            if path.name == "Partial.VC1": raise OSError("injected second variant write failure")
-            return opened(path, *args, **kwargs)
-        with patch.object(Path, "open", fail_second), self.assertRaises(OSError): self.store.create_project("Partial.PRJ", project_text, variants)
-        self.assertEqual(list((self.workspace / "Projects").glob("Partial.*")), [])
-        self.assertEqual(self.original.read_bytes().decode("utf-8"), variant_text)
-    def test_optional_hash_guards_succeed_when_omitted_and_reject_when_stale(self):
-        self._prepare_project_sources()
-        renamed = self.store.update_project_parameters("Example.PRJ", project_name="Renamed")
-        self.assertEqual(renamed["name_change"]["after"], "Renamed")
-        sources_updated = self.store.update_project_sources("Example.PRJ", "New.SIT", "New.MET")
-        self.assertEqual(sources_updated["site"], "New.SIT")
-        params = self.store.update_parameters("Example.PRJ", "VC0", subarray_updates={"NModSerie": 21})
-        self.assertTrue(params["changed"])
-        with self.assertRaisesRegex(ValueError, "changed since inspection"):
-            self.store.update_parameters("Example.PRJ", "VC0", expected_sha256="0" * 64, subarray_updates={"NModSerie": 22})
-        comp = self.store.update("Example.PRJ", "VC0", {"PAN": "new.PAN"})
-        self.assertIn("backup_name", comp)
     def test_size_limit_dotted_projects_and_system_validation(self):
         before = self.original.read_bytes()
         with patch("pvsyst_auto.project.variants.MAX_PROJECT_BYTES", len(before)):
@@ -866,25 +805,6 @@ class OrientationSpectralAndNativeEcoTests(unittest.TestCase):
         self.assertEqual(res2["spectral"]["after"]["use_default_coeffs"], False)
         res3 = self.store.update_parameters(self.project, self.variant, spectral_updates={"enabled": False}, dry_run=False)
         self.assertEqual(res3["spectral"]["after"]["enabled"], False)
-    def test_convert_orientation_all_targets(self) -> None:
-        targets = [("fixed", {"tilt_deg": 28.0, "azimuth_deg": 10.0}, "FieldType=FixedPlane"),
-            ("seasonal", {"summer_tilt_deg": 15.0, "winter_tilt_deg": 45.0, "winter_months": [1, 2, 11, 12]}, "FieldType=SeasonalTilt"),
-            ("sheds", {"tilt_deg": 20.0, "pitch_m": 8.0, "collector_width_m": 4.0, "shed_count": 12}, "FieldType=Sheds"),
-            ("tracker_ns", {"min_phi_deg": -55.0, "max_phi_deg": 55.0, "pitch_m": 6.0, "collector_width_m": 2.2, "backtracking": True}, "FieldType=UnlimTracking"),
-            ("tracker_2axis", {"min_tilt_deg": 15.0, "max_tilt_deg": 75.0, "min_phi_deg": -120.0, "max_phi_deg": 120.0}, "FieldType=TrackTwoAxis")]
-        for idx, (target, params, expected_marker) in enumerate(targets, start=1):
-            with self.subTest(target=target):
-                new_vc = f"VC{idx}"
-                res = convert_orientation(self.store, project=self.project, source_variant=self.variant,
-                    new_variant=new_vc, target_type=target, params=params, dry_run=False)
-                self.assertFalse(res["dry_run"], target)
-                self.assertEqual(res["orientation_conversion"]["target_type"], target)
-                txt = (self.ws / "Projects" / f"Phase5Test.{new_vc}").read_text(encoding="latin-1")
-                self.assertIn(expected_marker, txt)
-                self.assertIn("PVObject_Ombrage=pvShading", txt)
-                self.assertIn("Flags=$00080000", txt)
-                self.assertNotIn("ListeObjets", txt)
-                self.assertFalse(res["orientation_conversion"]["stripped_3d_shading"])
     def test_public_convert_orientation_dome_and_paired_subarray_guards(self) -> None:
         source = self.ws / "Projects" / "Phase5Test.VC0"
         blocked_vc = self.ws / "Projects" / "Phase5Test.VC9"

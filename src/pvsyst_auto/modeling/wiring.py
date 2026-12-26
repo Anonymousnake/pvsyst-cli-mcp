@@ -7,6 +7,7 @@ import math
 from typing import Any
 
 from pvsyst_auto.modeling.scene import SceneTable, UnifiedScene
+from pvsyst_auto.scene.geometry import _dot, cross as _cross, subtract as _sub
 
 _RAY_EPS = 1e-7
 _CELL_NORMAL_OFFSET_M = 0.005
@@ -21,22 +22,6 @@ class _TriangleBatch:
     aabb_max: tuple[float, float, float]
     triangles: tuple[tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]], ...]
     owner_table_id: str | None = None
-
-
-def _sub(a: tuple[float, float, float], b: tuple[float, float, float]) -> tuple[float, float, float]:
-    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
-
-
-def _dot(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-
-
-def _cross(a: tuple[float, float, float], b: tuple[float, float, float]) -> tuple[float, float, float]:
-    return (
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    )
 
 
 def _ray_hits_aabb(

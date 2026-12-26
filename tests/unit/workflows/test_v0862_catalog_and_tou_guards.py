@@ -54,21 +54,19 @@ class CatalogCurrentTests(unittest.TestCase):
 
 class LoadTimestampTests(unittest.TestCase):
     def test_accept_iso_and_legacy(self):
-        stamp = datetime(2024, 1, 1)
-        for raw in ("2024-01-01T00:00:00.000", "2024-01-01 00:00:00.000",
-                    "01.01.2024 00:00", "01/01/2024 00:00"):
+        midnight = datetime(2024, 1, 1)
+        precise = midnight.replace(microsecond=500001)
+        for raw, expected in (
+            ("2024-01-01T00:00:00.000", midnight), ("2024-01-01 00:00:00.000", midnight),
+            ("01.01.2024 00:00", midnight), ("01/01/2024 00:00", midnight),
+            ("2024-01-01 00:00:00.500001", precise),
+        ):
             with self.subTest(raw=raw):
-                _check_stamp(raw, stamp)
-
-    def test_match_exact_microseconds(self):
-        stamp = datetime(2024, 1, 1, microsecond=500001)
-        _check_stamp("2024-01-01 00:00:00.500001", stamp)
+                _check_stamp(raw, expected)
         with self.assertRaisesRegex(ValueError, "not aligned"):
-            _check_stamp("2024-01-01 00:00:00.500000", stamp)
-
-    def test_reject_misalignment_and_timezones(self):
+            _check_stamp("2024-01-01 00:00:00.500000", precise)
         for raw in ("2024-01-01T00:00:00.500", "2024-01-01 00:00:00.500", "01/01/2024 00:01",
                     "2024-01-01T00:00:00.000+00:00", "2024-01-01 00:00:00-05:00",
                     "2024-01-01T00:00:00Z", ""):
             with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, "not aligned"):
-                _check_stamp(raw, datetime(2024, 1, 1))
+                _check_stamp(raw, midnight)

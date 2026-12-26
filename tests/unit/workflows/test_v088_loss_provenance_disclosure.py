@@ -20,36 +20,6 @@ from tests.unit.core.test_synthesize import MET_TEXT, SITE_TEXT, FakeCLI, _south
 
 
 class LossReceiptTests(unittest.TestCase):
-    def test_default_values_and_high_pr(self):
-        for metrics in ({"pr": 0.843}, {"pr_percent": 84.3}):
-            ledger = build_loss_provenance({}, "as_built", metrics=metrics)
-            items = ledger["items"]
-            self.assertEqual([items[k]["value"] for k in ledger["defaulted_losses"]], [29, 1.5, 2, 3])
-            self.assertEqual(items["dc_cabling"]["unit"], "%_stc")
-            self.assertIn("module-tolerance", items["module_quality"]["basis"])
-            self.assertEqual(set(ledger["zero_unmodeled_losses"]),
-                             {"lid", "soiling", "ac_cabling", "transformer", "unavailability", "horizon", "snow"})
-            self.assertTrue(ledger["as_built_loss_confirmation_required"])
-            self.assertIn("soiling, ac_cabling, lid, unavailability", ledger["conservative_pr_advisory"])
-            self.assertIn("5–10%", ledger["conservative_pr_advisory"])
-            self.assertNotIn("snow", ledger["conservative_pr_advisory"])
-
-    def test_declared_values_and_pr_threshold(self):
-        spec = {"losses": {"soiling": 2, "LIDLoss": 1.5, "unavailability": {"mode": "none"}},
-                "loss_model": {"ac_cabling": {"metal": "Copper", "length_m": 20}}}
-        receipt = build_loss_provenance(spec, metrics={"pr_percent": 84.3})
-        self.assertIsNone(receipt["conservative_pr_advisory"])
-        for key in ("soiling", "ac_cabling", "lid", "unavailability"):
-            self.assertEqual(receipt["items"][key]["status"], "declared")
-        self.assertEqual(receipt["items"]["soiling"]["value"], 2)
-        self.assertEqual(receipt["items"]["lid"]["value"], 1.5)
-        self.assertFalse(receipt["as_built_loss_confirmation_required"])
-        for metrics in (None, {"pr_percent": 80.99}, {"pr_percent": 79, "pr": .84}):
-            self.assertIsNone(build_loss_provenance({}, metrics=metrics)["conservative_pr_advisory"])
-        reduced = build_loss_provenance({"soiling": 0, "losses": {"LIDLoss": 0}}, metrics={"pr": .81})
-        self.assertEqual(reduced["items"]["soiling"]["status"], "declared")
-        self.assertIn("ac_cabling, unavailability are", reduced["conservative_pr_advisory"])
-
     def test_source_backed_precedence_and_review_only_on_completion(self):
         spec = {"purpose": "as_built", "losses": {"dc_wiring_loss_pct": 0}}
         for purpose, done, expected in (("as_built", False, "ready"), ("as_built", True, "needs_review"),

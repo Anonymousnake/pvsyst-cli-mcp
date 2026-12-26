@@ -6,6 +6,7 @@ from typing import Any, Callable
 from pvsyst_auto.energy.p50_p90 import compute_probabilistic_economics, resolve_p50_p90_config
 from pvsyst_auto.engineering._bess_augmentation import validate_bess_augmentation
 from pvsyst_auto.engineering._economics_helpers import (
+    _int_range_h as _int_range, _opt_fin_h as _opt_fin, _strict_bool_h as _strict_bool,
     validate_cit_config as _validate_cit, validate_financing_config as _validate_financing,
     validate_vat_config as _validate_vat,
 )
@@ -13,15 +14,8 @@ from pvsyst_auto.engineering._revenue_stacking import validate_revenue_stacking_
 from pvsyst_auto.validation import finite_number as _finite
 
 _VALID_SENSITIVITY_FACTORS = ("tariff", "capex", "yield", "degradation")
-def _int_range(val: Any, label: str, lo: int, hi: int) -> int:
-    if type(val) is not int or not lo <= val <= hi: raise ValueError(f"{label} must be an integer in {lo}..{hi}")
-    return val
-def _strict_bool(raw: dict, key: str, label: str, default: bool) -> bool:
-    val = raw.get(key, default)
-    if type(val) is not bool: raise ValueError(f"{label} must be a strict boolean")
-    return val
-def _opt_fin(raw: dict, key: str, label: str, **kw) -> float | None:
-    return _finite(raw[key], label, **kw) if raw.get(key) is not None else None
+
+
 def _validate_opex_tiers(raw_tiers: list | None, life: int) -> list[dict]:
     if not raw_tiers: return []
     if not isinstance(raw_tiers, list): raise ValueError("financial.opex_tiers must be a list of tier objects")

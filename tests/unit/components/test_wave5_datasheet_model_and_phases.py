@@ -124,28 +124,6 @@ class Wave5ModelBindingAndPhasesTests(unittest.TestCase):
         self.assertEqual(bound["warnings"], [])
         return bound
 
-    def test_lubi_pan_non_hyphenated_model_binds_exact_and_unblocks_technol(self) -> None:
-        parsed = extract_datasheet_draft(
-            component_type="PAN",
-            datasheet_text=LUBI_PAN,
-            manufacturer="Lubi Electronics",
-            model="LE24P325",
-        )
-        self.assertEqual(parsed["status"], "ready", parsed)
-        self.assertEqual(parsed["physics_issues"], [])
-        self.assertEqual(parsed["missing_required_fields"], [])
-        self.assertEqual(parsed["sources"]["datasheet_extract"].get("model"), "LE24P325")
-
-        self._assert_bound(parsed, "PAN")
-
-        built = _preview("PAN", parsed)
-        self.assertEqual(built["issues"], [], built)
-        self.assertEqual(built["stage"], "preview")
-        self.assertFalse(any("declares no applicable model" in w["message"] for w in built["warnings"]))
-        evidence = built["source_evidence"]
-        self.assertEqual(evidence["classification"], "exact_model_reconstruction")
-        self.assertEqual(evidence["field_status"]["Technol"], "cited_exact_model")
-        self.assertIn("Technol=mtSiPoly", built["diff"])
 
     def test_sma_sunny_central_multi_word_model_and_phases_bind_cleanly(self) -> None:
         parsed = extract_datasheet_draft(
@@ -253,30 +231,7 @@ class Wave5ModelBindingAndPhasesTests(unittest.TestCase):
                 self.assertEqual(decls["phases"]["source_unit_text"], expected_tok)
                 self.assertEqual(_preview("OND", p)["issues"], [])
 
-    def test_btr_non_hyphenated_multi_word_model_binds(self) -> None:
-        parsed = extract_datasheet_draft(
-            component_type="BTR",
-            datasheet_text=TESLA_BTR,
-            manufacturer="Tesla",
-            model="Megapack 2 XL",
-        )
-        self.assertEqual(parsed["status"], "ready", parsed)
-        self.assertEqual(parsed["sources"]["datasheet_extract"].get("model"), "Megapack 2 XL")
-        self._assert_bound(parsed, "BTR")
 
-    def test_multi_column_ond_phase_selection_and_ambiguity(self) -> None:
-        table = (
-            "Model | SG5K | SG10K\n"
-            "Rated AC Power | 5 kW | 10 kW\n"
-            "Grid Voltage | 230 V 1-phase | 400 V 3-phase\n"
-        )
-        f5, _ = extract_ond(table, "SG5K")
-        self.assertEqual((f5["VOutConv"][0], f5["phases"][0]), (230.0, 1.0))
-        f10, _ = extract_ond(table, "SG10K")
-        self.assertEqual((f10["VOutConv"][0], f10["phases"][0]), (400.0, 3.0))
-        f_none, meta_none = extract_ond(table)
-        self.assertNotIn("phases", f_none)
-        self.assertIn("phases", meta_none["ambiguous_fields"])
 
     def test_negative_no_fabricated_model_and_genuine_mismatch_preserved(self) -> None:
         for ctype, text in (("PAN", LUBI_PAN), ("OND", SMA_720CP_OND), ("BTR", TESLA_BTR)):
@@ -307,29 +262,6 @@ class Wave5ModelBindingAndPhasesTests(unittest.TestCase):
         self.assertTrue(any("does not match" in msg for msg in mismatch_pan["physics_issues"]))
         self.assertEqual(mismatch_pan["sources"]["datasheet_extract"].get("model"), "LE24P325")
 
-    def test_negative_ambiguous_or_non_literal_phases_never_fabricated(self) -> None:
-        for text in (
-            "Grid Voltage: 230 V 1-phase / 400 V 3-phase",
-            "AC Output: 1-phase / 3-phase",
-            "Grid Voltage: 230 V 1-phase\nConnection: three-phase",
-            "Model: SG110CX\nGrid Voltage: 400 V 3-phase\nNote: 1-phase variant also available",
-        ):
-            with self.subTest(text=text):
-                fields, meta = extract_ond(text)
-                self.assertNotIn("phases", fields)
-                self.assertIn("phases", meta["ambiguous_fields"])
-
-        # Word-only / wiring-only phase descriptions must not fabricate a literal numeric declaration
-        for line, expected_inferred in [
-            ("Grid Voltage: 480 V three-phase", 3),
-            ("Grid Voltage: 230 V single-phase", 1),
-            ("Grid Voltage: 400 V 3P+N+PE", 3),
-            ("Grid Voltage: 400 V 3/N/PE", 3),
-        ]:
-            with self.subTest(line=line):
-                fields, meta = extract_ond(line)
-                self.assertNotIn("phases", fields)
-                self.assertEqual(meta.get("inferred_phases"), expected_inferred)
 
     def test_source_binding_phase_boundary_hygiene(self) -> None:
         def _bind(text: str, excerpt: str, raw: str, token: str, strict: bool = True) -> dict:

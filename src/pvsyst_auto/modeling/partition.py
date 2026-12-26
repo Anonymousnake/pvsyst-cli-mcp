@@ -70,46 +70,30 @@ def _bboxes_overlap(a: tuple[float, float, float, float], b: tuple[float, float,
 def _check_coupling(spec: dict[str, Any], zones: list[dict[str, Any]]) -> list[ModelingDiagnostic]:
     """Strictly refuse electrical, shading, or AC-coupled multi-zone designs under independent sharding."""
     diags: list[ModelingDiagnostic] = []
+
+    def unsupported(field: str, message: str) -> None:
+        diags.append(ModelingDiagnostic(BACKEND_UNSUPPORTED, field, message))
+
     # Even a single zone declaring unmodeled AC grid cap / shared AC BESS must refuse rather than silently strip it.
     for idx, z in enumerate(zones):
         zname = str(z.get("name") or f"zone_{idx + 1}")
         if z.get("shared_ac_bess") or z.get("grid_ac_limit_kw") is not None:
-            diags.append(
-                ModelingDiagnostic(
-                    BACKEND_UNSUPPORTED,
-                    f"zones[{idx}]",
-                    f"Zone {zname!r} declares shared AC BESS or plant grid AC limit coupling, which requires composite AC evaluation (not independent sum).",
-                )
+            unsupported(
+                f"zones[{idx}]",
+                f"Zone {zname!r} declares shared AC BESS or plant grid AC limit coupling, which requires composite AC evaluation (not independent sum).",
             )
     if len(zones) <= 1:
         return diags
 
     # 1. Shared AC transformer / standalone / plant-level AC BESS or grid limit
-    if spec.get("transformers") is not None:
-        diags.append(
-            ModelingDiagnostic(
-                BACKEND_UNSUPPORTED,
-                "transformers",
-                "Shared plant-level MV/HV transformer losses couple zones nonlinearly and cannot be split under "
-                "variant_policy='independent'; run as a single variant or remove shared transformers.",
-            )
-        )
-    if spec.get("standalone") is not None:
-        diags.append(
-            ModelingDiagnostic(
-                BACKEND_UNSUPPORTED,
-                "standalone",
-                "Off-grid standalone battery/genset dispatch couples zones and is not supported under variant_policy='independent'.",
-            )
-        )
-    if spec.get("p50_p90") is not None:
-        diags.append(
-            ModelingDiagnostic(
-                BACKEND_UNSUPPORTED,
-                "p50_p90",
-                "Plant-level P50/P90 uncertainty cannot be summed across independent shard variants.",
-            )
-        )
+    for field, message in (
+        ("transformers", "Shared plant-level MV/HV transformer losses couple zones nonlinearly and cannot be split under "
+                         "variant_policy='independent'; run as a single variant or remove shared transformers."),
+        ("standalone", "Off-grid standalone battery/genset dispatch couples zones and is not supported under variant_policy='independent'."),
+        ("p50_p90", "Plant-level P50/P90 uncertainty cannot be summed across independent shard variants."),
+    ):
+        if spec.get(field) is not None:
+            unsupported(field, message)
 
     # 2. Shared DC / shared inverter across zones or subarrays
     root_subs = spec.get("subarrays") or []
@@ -120,13 +104,10 @@ def _check_coupling(spec: dict[str, Any], zones: list[dict[str, Any]]) -> list[M
         and int(s["power_sharing_inverter_id"]) >= 0
         for s in root_subs
     ):
-        diags.append(
-            ModelingDiagnostic(
-                BACKEND_UNSUPPORTED,
-                "subarrays",
-                "Shared inverters (power_sharing_inverter_id >= 0) couple subarrays on the DC/inverter bus and "
-                "cannot be split across independent variants.",
-            )
+        unsupported(
+            "subarrays",
+            "Shared inverters (power_sharing_inverter_id >= 0) couple subarrays on the DC/inverter bus and "
+            "cannot be split across independent variants.",
         )
 
     root_gl = spec.get("ground_layout") if isinstance(spec.get("ground_layout"), dict) else {}
@@ -142,54 +123,39 @@ def _check_coupling(spec: dict[str, Any], zones: list[dict[str, Any]]) -> list[M
                 if ps_raw is not None and not isinstance(ps_raw, bool) and int(ps_raw) >= 0:
                     ps_id = int(ps_raw)
                     if ps_id in seen_ps_ids and seen_ps_ids[ps_id] != idx:
-                        diags.append(
-                            ModelingDiagnostic(
-                                BACKEND_UNSUPPORTED,
-                                f"zones[{idx}].subarrays",
-                                f"Zones {seen_ps_ids[ps_id]} and {idx} reuse power_sharing_inverter_id={ps_id}; shared inverters cannot be split independently.",
-                            )
+                        unsupported(
+                            f"zones[{idx}].subarrays",
+                            f"Zones {seen_ps_ids[ps_id]} and {idx} reuse power_sharing_inverter_id={ps_id}; shared inverters cannot be split independently.",
                         )
                     else:
                         seen_ps_ids[ps_id] = idx
         if z.get("shared_inverter") or z.get("shared_dc"):
-            diags.append(
-                ModelingDiagnostic(
-                    BACKEND_UNSUPPORTED,
-                    f"zones[{idx}]",
-                    f"Zone {zname!r} declares shared DC or shared inverter coupling, which cannot be split across independent variants.",
-                )
+            unsupported(
+                f"zones[{idx}]",
+                f"Zone {zname!r} declares shared DC or shared inverter coupling, which cannot be split across independent variants.",
             )
         if z.get("inverter_group_id") is not None:
             gid = z["inverter_group_id"]
             if gid in seen_inv_groups:
-                diags.append(
-                    ModelingDiagnostic(
-                        BACKEND_UNSUPPORTED,
-                        f"zones[{idx}].inverter_group_id",
-                        f"Zones {seen_inv_groups[gid]} and {idx} share inverter_group_id={gid!r}; shared inverters cannot be split independently.",
-                    )
+                unsupported(
+                    f"zones[{idx}].inverter_group_id",
+                    f"Zones {seen_inv_groups[gid]} and {idx} share inverter_group_id={gid!r}; shared inverters cannot be split independently.",
                 )
             else:
                 seen_inv_groups[gid] = idx
         if z.get("cross_zone_shading") or z.get("shading_coupled"):
-            diags.append(
-                ModelingDiagnostic(
-                    BACKEND_UNSUPPORTED,
-                    f"zones[{idx}]",
-                    f"Zone {zname!r} declares cross-zone shading coupling; mutually shaded zones must be modeled in one 3D scene.",
-                )
+            unsupported(
+                f"zones[{idx}]",
+                f"Zone {zname!r} declares cross-zone shading coupling; mutually shaded zones must be modeled in one 3D scene.",
             )
         z_gl = z.get("ground_layout") if isinstance(z.get("ground_layout"), dict) else {}
         eff_gl = {**root_gl, **z_gl}
         if (bbox := _poly_bbox(eff_gl.get("site_polygon"))) is not None:
             for prev_idx, prev_name, prev_box in zone_bboxes:
                 if _bboxes_overlap(prev_box, bbox):
-                    diags.append(
-                        ModelingDiagnostic(
-                            BACKEND_UNSUPPORTED,
-                            f"zones[{idx}].ground_layout.site_polygon",
-                            f"Zone {zname!r} site_polygon overlaps zone {prev_name!r} (index {prev_idx}); overlapping zones have cross-zone shading and cannot be sharded independently.",
-                        )
+                    unsupported(
+                        f"zones[{idx}].ground_layout.site_polygon",
+                        f"Zone {zname!r} site_polygon overlaps zone {prev_name!r} (index {prev_idx}); overlapping zones have cross-zone shading and cannot be sharded independently.",
                     )
             zone_bboxes.append((idx, zname, bbox))
         for skey in ("pvc_name", "dxf_name", "gis_name"):
@@ -198,18 +164,13 @@ def _check_coupling(spec: dict[str, Any], zones: list[dict[str, Any]]) -> list[M
                 subset_tag = str(eff_gl.get("pvc_subset") or "") if skey == "pvc_name" else ""
                 file_key = (skey, sval.strip().casefold())
                 prev_map = seen_scene_subsets.setdefault(file_key, {})
-                conflict_idx = (
-                    prev_map.get(subset_tag)
-                    if subset_tag in prev_map
-                    else (prev_map.get("") if "" in prev_map else (next(iter(prev_map.values())) if (subset_tag == "" and prev_map) else None))
-                )
+                conflict_idx = prev_map.get(subset_tag, prev_map.get(""))
+                if not subset_tag and conflict_idx is None and prev_map:
+                    conflict_idx = next(iter(prev_map.values()))
                 if conflict_idx is not None:
-                    diags.append(
-                        ModelingDiagnostic(
-                            BACKEND_UNSUPPORTED,
-                            f"zones[{idx}].ground_layout.{skey}",
-                            f"Zones {conflict_idx} and {idx} reference overlapping {skey}={sval!r}; shared site geometry cannot be sharded independently.",
-                        )
+                    unsupported(
+                        f"zones[{idx}].ground_layout.{skey}",
+                        f"Zones {conflict_idx} and {idx} reference overlapping {skey}={sval!r}; shared site geometry cannot be sharded independently.",
                     )
                 else:
                     prev_map[subset_tag] = idx
@@ -217,9 +178,21 @@ def _check_coupling(spec: dict[str, Any], zones: list[dict[str, Any]]) -> list[M
     return diags
 
 
+def _shared_spec(spec: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: copy.deepcopy(value)
+        for key, value in spec.items()
+        if key not in ("zones", "variant_policy", "new_project", "expected_design_digest", "edit")
+    }
+
+
 def analyze_and_partition(spec: dict[str, Any]) -> tuple[list[dict[str, Any]] | None, list[ModelingDiagnostic], dict[str, Any]]:
     """Validate variant_policy & coupling rules and split into independent single-variant shard specs."""
     diags: list[ModelingDiagnostic] = []
+
+    def unsupported(field: str, message: str) -> tuple[None, list[ModelingDiagnostic], dict[str, Any]]:
+        return None, [ModelingDiagnostic(BACKEND_UNSUPPORTED, field, message)], {}
+
     policy = spec.get("variant_policy", "single")
     if policy not in ("single", "independent"):
         diags.append(ModelingDiagnostic(PHYSICAL_INFEASIBLE, "variant_policy", f"variant_policy must be 'single' or 'independent', got {policy!r}."))
@@ -234,23 +207,15 @@ def analyze_and_partition(spec: dict[str, Any]) -> tuple[list[dict[str, Any]] | 
             diags.append(ModelingDiagnostic(PHYSICAL_INFEASIBLE, "zones", "zones must be a list of 1..16 zone specifications."))
             return None, diags, {}
         if policy == "single" and len(raw_zones) > 1:
-            diags.append(
-                ModelingDiagnostic(
-                    BACKEND_UNSUPPORTED,
-                    "variant_policy",
-                    f"Multi-zone design ({len(raw_zones)} zones) requires variant_policy='independent' (got 'single').",
-                )
+            return unsupported(
+                "variant_policy",
+                f"Multi-zone design ({len(raw_zones)} zones) requires variant_policy='independent' (got 'single').",
             )
-            return None, diags, {}
         if spec.get("edit") is not None or spec.get("expected_design_digest") is not None:
-            diags.append(
-                ModelingDiagnostic(
-                    BACKEND_UNSUPPORTED,
-                    "edit" if spec.get("edit") is not None else "expected_design_digest",
-                    "edit and expected_design_digest are not supported on multi-zone sharded specs; omit them or run per-zone single variants.",
-                )
+            return unsupported(
+                "edit" if spec.get("edit") is not None else "expected_design_digest",
+                "edit and expected_design_digest are not supported on multi-zone sharded specs; omit them or run per-zone single variants.",
             )
-            return None, diags, {}
         root_gl = spec.get("ground_layout") if isinstance(spec.get("ground_layout"), dict) else {}
         for idx, z in enumerate(raw_zones):
             if not isinstance(z, dict):
@@ -286,19 +251,14 @@ def analyze_and_partition(spec: dict[str, Any]) -> tuple[list[dict[str, Any]] | 
             return None, coupling_diags, {}
 
         shard_specs: list[dict[str, Any]] = []
-        base_shared = {
-            k: copy.deepcopy(v)
-            for k, v in spec.items()
-            if k not in ("zones", "variant_policy", "new_project", "expected_design_digest", "edit")
-        }
+        base_shared = _shared_spec(spec)
         for idx, z in enumerate(raw_zones, start=1):
             z_clean = {k: copy.deepcopy(v) for k, v in z.items() if k != "name" and k not in _COUPLING_MARKER_KEYS}
             merged = {**base_shared, **z_clean}
-            if isinstance(root_gl, dict) and isinstance(z_clean.get("ground_layout"), dict):
+            if isinstance(z_clean.get("ground_layout"), dict):
                 merged["ground_layout"] = {**copy.deepcopy(root_gl), **z_clean["ground_layout"]}
             merged["new_project"] = f"{stem}_z{idx:02d}.PRJ"
             merged["variant_policy"] = "single"
-            merged.pop("zones", None)
             shard_specs.append({"zone_name": str(z.get("name") or f"zone_{idx}"), "spec": merged})
         return shard_specs, [], {"trigger": "explicit_zones", "shard_count": len(shard_specs)}
 
@@ -307,33 +267,21 @@ def analyze_and_partition(spec: dict[str, Any]) -> tuple[list[dict[str, Any]] | 
     sub_orients = gl.get("sub_orientations")
     if isinstance(sub_orients, list) and len(sub_orients) > _MAX_ORIENTS_PER_VARIANT:
         if policy != "independent":
-            diags.append(
-                ModelingDiagnostic(
-                    BACKEND_UNSUPPORTED,
-                    "ground_layout.sub_orientations",
-                    f"{len(sub_orients)} orientations exceed PVsyst's 8-orientation single-variant ceiling; "
-                    "set variant_policy='independent' to auto-shard into independent sub-variants.",
-                )
+            return unsupported(
+                "ground_layout.sub_orientations",
+                f"{len(sub_orients)} orientations exceed PVsyst's 8-orientation single-variant ceiling; "
+                "set variant_policy='independent' to auto-shard into independent sub-variants.",
             )
-            return None, diags, {}
         if spec.get("edit") is not None or spec.get("expected_design_digest") is not None:
-            diags.append(
-                ModelingDiagnostic(
-                    BACKEND_UNSUPPORTED,
-                    "edit" if spec.get("edit") is not None else "expected_design_digest",
-                    "edit and expected_design_digest are not supported when auto-sharding >8 orientations.",
-                )
+            return unsupported(
+                "edit" if spec.get("edit") is not None else "expected_design_digest",
+                "edit and expected_design_digest are not supported when auto-sharding >8 orientations.",
             )
-            return None, diags, {}
         if any(spec.get(k) is not None for k in ("capacity", "electrical_design", "subarrays")):
-            diags.append(
-                ModelingDiagnostic(
-                    BACKEND_UNSUPPORTED,
-                    "subarrays",
-                    "Auto-sharding >8 sub_orientations requires sizing_mode='auto_from_components' without fixed root capacity, electrical_design, or subarrays (or use explicit zones).",
-                )
+            return unsupported(
+                "subarrays",
+                "Auto-sharding >8 sub_orientations requires sizing_mode='auto_from_components' without fixed root capacity, electrical_design, or subarrays (or use explicit zones).",
             )
-            return None, diags, {}
         coupling_diags = _check_coupling(spec, [{"name": "chunk_1"}, {"name": "chunk_2"}])
         if coupling_diags:
             return None, coupling_diags, {}
@@ -347,11 +295,7 @@ def analyze_and_partition(spec: dict[str, Any]) -> tuple[list[dict[str, Any]] | 
         tot_w = sum(weights) or float(len(sub_orients))
         root_target = spec.get("target_dc_kw")
         shard_specs = []
-        base_shared = {
-            k: copy.deepcopy(v)
-            for k, v in spec.items()
-            if k not in ("zones", "variant_policy", "new_project", "expected_design_digest", "edit")
-        }
+        base_shared = _shared_spec(spec)
         for ci in range(n_chunks):
             chunk = copy.deepcopy(sub_orients[ci * _MAX_ORIENTS_PER_VARIANT : (ci + 1) * _MAX_ORIENTS_PER_VARIANT])
             chunk_w = sum(weights[ci * _MAX_ORIENTS_PER_VARIANT : (ci + 1) * _MAX_ORIENTS_PER_VARIANT])

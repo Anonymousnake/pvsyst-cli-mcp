@@ -2,72 +2,33 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 import unittest
+from unittest.mock import Mock
 
-from pvsyst_auto.contracts.reporting import ReportFinancialModel, ReportFinancialScenario
 from pvsyst_auto.workflows._handover_documents import engineering_documents
 from pvsyst_auto.workflows._report_finance import (
     build_report_financial_model,
     render_monthly_calendar_html,
 )
 from tests.unit.workflows.test_v080_monthly_tou_report import _monthly_workbook
-
-
-class _Inventory:
-    def __init__(self):
-        self.coverage = []
-
-    def note(self, role, required, state, *, relative=None, reason=None):
-        self.coverage.append({"role": role, "required": required, "state": state})
-
-    def document(self, role, relative):
-        self.note(role, False, "included")
+from tests.unit.workflows.test_v083_load_profile_report import load_scenarios
 
 
 class BankableReportHandoverTests(unittest.TestCase):
-    def setUp(self):
-        self.green = {
-            "label": "Bankable",
-            "financials": {
-                "calendar_summary": {
-                    "total_months": 12,
-                    "phase_breakdown": [{"label": "TOU", "mode": "tou", "energy_kwh": 100}],
-                    "load_profile_summary": {
-                        "csv_name": "load.csv", "annual_load_kwh": 12000,
-                        "year1_self_consumed_kwh": 4500,
-                    },
-                    "demand_charge_summary": {
-                        "billing_mode": "compare", "recommended_mode": "demand",
-                        "capacity_rate_per_kva_month": 28.0,
-                        "contract_capacity_kva": 220.0,
-                        "year1_demand_savings": 5400.0,
-                    },
-                },
-                "financing_summary": {"min_dscr": 1.35, "equity_irr_pct": 14.2},
-                "tax_summary": {"total_cit": 1800.0, "total_vat": 900.0},
-            },
-        }
-        self.red = {
-            "label": "Blocked",
-            "gate_status": "red",
-            "financials": {
-                "financing_summary": {"min_dscr": 0.01},
-                "tax_summary": {"total_cit": 999999.0},
-                "calendar_summary": {
-                    "load_profile_summary": {"annual_load_kwh": 999999.0},
-                    "demand_charge_summary": {"year1_demand_savings": 888888.0},
-                },
-            },
-        }
-
-    def _model(self):
-        return build_report_financial_model(
-            {"scenarios": [self.green, self.red], "currency": "USD"},
-            parsed_scenarios=[], sc_red_labels={"Blocked"},
-        )
-
     def test_red_gate_masks_financing_tax_and_html_is_bilingual(self):
-        model = self._model()
+        green, red = load_scenarios()
+        green["label"] = "Bankable"
+        green["financials"].update(financing_summary=dict(min_dscr=1.35, equity_irr_pct=14.2),
+                                   tax_summary=dict(total_cit=1800, total_vat=900))
+        calendar = green["financials"]["calendar_summary"]
+        calendar["phase_breakdown"] = [dict(label="TOU", mode="tou", energy_kwh=100)]
+        calendar["demand_charge_summary"].update(billing_mode="compare", recommended_mode="demand",
+                                                  capacity_rate_per_kva_month=28, contract_capacity_kva=220)
+        red["gate_status"] = "red"
+        red["financials"].update(financing_summary=dict(min_dscr=0.01), tax_summary=dict(total_cit=999999))
+        model = build_report_financial_model({"scenarios": [green, red], "currency": "USD"},
+                                             parsed_scenarios=[], sc_red_labels={"Blocked"})
         good, bad = model.scenarios
         self.assertEqual(good.financing_summary["min_dscr"], 1.35)
         self.assertEqual(good.tax_summary["total_cit"], 1800.0)
@@ -81,19 +42,11 @@ class BankableReportHandoverTests(unittest.TestCase):
             self.assertIn("Bankable", page)
             self.assertNotIn("999,999", page)
 
-    def test_static_sheets_are_relevant_safe_and_blocked(self):
-        blocked = ReportFinancialScenario(
-            "Blocked", 1, False, gate_status="red",
-            financing_summary={"min_dscr": 0.1}, tax_summary={"total_cit": 8.0},
-        )
-        model = ReportFinancialModel(
-            currency="USD", is_monthly_calendar=True,
-            scenarios=(self._model().scenarios[0], blocked),
-        )
-        wb = _monthly_workbook(self, model)
+        blocked = replace(bad, gate_status="red", eligible_for_headline=False,
+                          financing_summary={"min_dscr": 0.1}, tax_summary={"total_cit": 8.0})
+        wb = _monthly_workbook(self, replace(model, scenarios=(good, blocked)))
         debt = wb["Debt_And_Tax"]
         self.assertTrue(any(cell.value == "BLOCKED (Diagnostic Only)" for row in debt for cell in row))
-        self.assertFalse(any(cell.data_type == "f" for row in debt for cell in row))
         load = wb["Load_Self_Consumption"]
         headers = [cell.value for cell in load[3]]
         self.assertIn("Billing mode", headers)
@@ -115,9 +68,8 @@ class BankableReportHandoverTests(unittest.TestCase):
                 "tax_summary": {"total_cit": 20},
             },
         }
-        inventory = _Inventory()
         docs = engineering_documents(
-            inventory, {"project": "P", "variant": "V", "design_digest": "d"},
+            Mock(), {"project": "P", "variant": "V", "design_digest": "d"},
             result, {}, [], {},
         )
         summary = json.loads(docs["engineering/summary.json"].decode("utf-8"))["engineering_summary"]

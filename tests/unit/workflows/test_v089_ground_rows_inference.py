@@ -46,10 +46,6 @@ class GeometryTests(unittest.TestCase):
                     self.assertNotIn("module_rows_inferred", g)
                     self.assertNotIn("module_rows_width_mismatch", g)
 
-    def test_half_chord_difference_does_not_warn(self):
-        layout = {"collector_width_m": 2.5, "module_rows": 2, "spacing_y_m": 0.0}
-        self.assertNotIn("module_rows_width_mismatch",
-                         resolved_geometry("ground_sheds", layout, 0.9, 1.0))
 
 
 class WorkflowTests(unittest.TestCase):

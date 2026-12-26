@@ -8,6 +8,7 @@ from typing import Any
 from pvsyst_auto.scene._cad_coverage import CadCoverage, check_obstacle_capacity, pvc_obstacle_mesh
 from pvsyst_auto.scene._pvc_capacity import _infer_grid_counts, pvc_capacity
 from pvsyst_auto.scene.dxf_import import downsample_xyz_points, read_bounded_cad_bytes
+from pvsyst_auto.scene.geometry import _dot, cross as _cross, subtract as _sub
 from pvsyst_auto.scene.pvc_clustering import estimate_pvc_pitch as _estimate_pvc_pitch, filter_pvc_subset, normalize_azimuth_deg
 from pvsyst_auto.validation import finite_number as _finite
 
@@ -18,18 +19,6 @@ MAX_PVC_INSTANCES = 50_000
 MAX_PVC_TERRAIN_POINTS = 500_000
 _EPS = 1e-9
 _TERRAIN_RE = re.compile(r"(?:topo|terrain|dtm|dem|contour|elev|ground|grade|surf)", re.I)
-
-
-def _sub(a: tuple[float, float, float], b: tuple[float, float, float]) -> tuple[float, float, float]:
-    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
-
-
-def _dot(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-
-
-def _cross(a: tuple[float, float, float], b: tuple[float, float, float]) -> tuple[float, float, float]:
-    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
 
 
 def _norm(v: tuple[float, float, float]) -> tuple[float, float, float] | None:

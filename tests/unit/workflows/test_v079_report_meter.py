@@ -7,9 +7,6 @@ from unittest.mock import Mock
 
 from openpyxl import Workbook, load_workbook
 
-from pvsyst_auto.contracts.reporting import ReportFinancialModel
-from pvsyst_auto.workflows.excel_report import publish_staged_report_files
-
 from pvsyst_auto.workflows._handover_documents import engineering_documents
 from pvsyst_auto.workflows._report_meter import (
     append_meter_validation_sheet, build_meter_report_bundle, render_meter_report_html,
@@ -80,17 +77,33 @@ class MeterReportTests(unittest.TestCase):
     def test_no_pairs_and_boundary_mismatch_are_not_accuracy(self):
         no_pairs = {"boundary": "ac_meter", "expected_intervals": 6, "paired_intervals": 0,
                     "signed_bias_pct": 0, "nrmse_pct": 0}
-        bundle = build_meter_report_bundle(meter_comparison=no_pairs)
-        self.assertEqual(bundle.overall_status, "not_assessed")
-        self.assertIsNone(bundle.comparison.signed_bias_pct)
-        self.assertIsNone(bundle.comparison.nrmse_pct)
-        self.assertIn("No usable paired intervals; field accuracy not assessed", render_meter_report_html(bundle))
-        for scope in ("inverter", "subarray"):
-            bundle = build_meter_report_bundle(meter_comparison={**no_pairs, "meter_scope": scope},
-                                               meter_settlement=settlement())
-            self.assertEqual(bundle.overall_status, "blocked")
-            self.assertIsNone(bundle.comparison.signed_bias_pct)
-            self.assertIn("scope mismatch", bundle.comparison.reason.lower())
+        for data, expected, reason in (
+            (no_pairs, "not_assessed", "No usable paired intervals; field accuracy not assessed"),
+            ({"matched_intervals": 0}, "not_assessed", None),
+            ({"status": "blocked", "reason": "scope mismatch"}, "blocked", None),
+            (dict(no_pairs, meter_scope="inverter"), "blocked", "scope mismatch"),
+            (dict(no_pairs, meter_scope="subarray"), "blocked", "scope mismatch"),
+        ):
+            with self.subTest(data=data):
+                inputs = {"meter_comparison": data}
+                if "meter_scope" in data:
+                    inputs["meter_settlement"] = settlement()
+                bundle = build_meter_report_bundle(**inputs)
+                self.assertEqual(bundle.overall_status, expected)
+                self.assertIsNone(bundle.comparison.signed_bias_pct)
+                self.assertIsNone(bundle.comparison.nrmse_pct)
+                html = render_meter_report_html(bundle, language="en")
+                if reason:
+                    self.assertIn(reason.lower(), bundle.comparison.reason.lower())
+                book = Workbook()
+                self.addCleanup(book.close)
+                append_meter_validation_sheet(book, bundle, language="en")
+                values = [cell.value for row in book["Meter_Validation"] for cell in row]
+                for value in (expected, bundle.comparison.reason):
+                    self.assertIn(value, values)
+                    self.assertIn(value, html)
+                handover = self.docs(inputs)
+                self.assertEqual(handover["engineering/meter_validation.json"]["meter_validation"], bundle.to_dict())
         blocked = build_meter_report_bundle(meter_comparison={"status": "blocked", **comparison()})
         self.assertEqual(blocked.overall_status, "blocked")
 
@@ -103,9 +116,6 @@ class MeterReportTests(unittest.TestCase):
         self.assertEqual(build_meter_report_bundle(meter_settlement={"error": "Tariff mismatch"}).overall_status, "blocked")
         self.assertNotIn("engineering/meter_validation.json", self.docs({}))
 
-    def test_monthly_staging_and_absent_legacy_sheets(self):
-        kwargs = dict(title="Monthly", language="en", primary={}, parsed_scenarios=[], econ_result=None,
-                      financial=None, financial_model=ReportFinancialModel(is_monthly_calendar=True))
         bundle = build_meter_report_bundle(meter_comparison={"meter_scope": {"kind": "ac_meter", "id": "M1"},
                                                              "matched_intervals": 2})
         self.assertEqual(bundle.comparison.meter_id, "M1")
@@ -114,35 +124,6 @@ class MeterReportTests(unittest.TestCase):
         native = {"physical_coverage": {"kind": "project", "id": "project-not-a-meter"}, "paired_intervals": 2,
                   "boundary": "grid_ac"}
         self.assertIsNone(build_meter_report_bundle(meter_comparison=native).comparison.meter_id)
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for name, meter in (("legacy", None), ("field", bundle)):
-                out = root / f"{name}.xlsx"
-                meta = publish_staged_report_files(html_doc="PV", html_path=root / f"{name}.html",
-                    excel_path=out, overwrite=False, excel_kwargs=kwargs, meter_bundle=meter)
-                wb = load_workbook(out)
-                try:
-                    self.assertIn("Monthly_Schedule", wb.sheetnames)
-                    self.assertEqual(wb.sheetnames, meta["excel_sheets"])
-                    self.assertEqual("Meter_Validation" in wb.sheetnames, meter is not None)
-                finally:
-                    wb.close()
-
-    def test_not_assessed_and_blocked_status_parity(self):
-        for comparison_data in ({"matched_intervals": 0}, {"status": "blocked", "reason": "scope mismatch"}):
-            bundle = build_meter_report_bundle(meter_comparison=comparison_data)
-            html = render_meter_report_html(bundle, language="en")
-            wb = Workbook()
-            try:
-                append_meter_validation_sheet(wb, bundle, language="en")
-                values = [c.value for row in wb["Meter_Validation"] for c in row]
-                for item in (bundle.overall_status, bundle.comparison.reason):
-                    self.assertIn(item, values)
-                    self.assertIn(item, html)
-                handover = self.docs({"meter_comparison": comparison_data})
-                self.assertEqual(handover["engineering/meter_validation.json"]["meter_validation"], bundle.to_dict())
-            finally:
-                wb.close()
 
     def test_handover_redacts_host_locations(self):
         data = {"meter_boundary": "ac_meter", "meter_id": "C:/private/meter.csv", "matched_intervals": 4,

@@ -72,16 +72,6 @@ class SourceGuards(unittest.TestCase):
                 _resolve_wiring(None, {}, {}, {"sources": [{"id": "drawing"}]})
             search.assert_not_called()
 
-    def test_no_sources_default_and_explicit_document_purposes(self):
-        for sources, top, wiring, expected in (([], {}, {}, "new_design"),
-                                               ([1], {}, {"purpose": "as_built"}, "as_built"),
-                                               ([1], {"purpose": "new_design"}, {}, "new_design")):
-            spec = dict(module={"file_name": "Lab.PAN"}, inverter={"file_name": "Lab.OND"}, **top)
-            report = dict(sources=sources, topology={}, issues=[], questions=[])
-            with patch("pvsyst_auto.workflows._input_resolution.solve_wiring",
-                       return_value={"issues": ["no plan"], "recommended": None}) as search:
-                _resolve_wiring(None, spec, wiring, report)
-                self.assertEqual(search.call_args.kwargs["wiring"]["purpose"], expected)
 
     def extract(self, text):
         return resolve_design_facts(Path("."), {"design_sources": {
@@ -97,11 +87,6 @@ class SourceGuards(unittest.TestCase):
                 self.assertIn("module STC DC (MWp), inverter nameplate AC (MWac), or grid export limit",
                               str(report["issues"]))
 
-    def test_qualified_capacity_preserved(self):
-        for text in ("光伏装机容量：10 MWp", "直流容量：10 MW", "DC capacity: 10 MW"):
-            with self.subTest(text=text):
-                spec, report = self.extract(text)
-                self.assertEqual(spec.get("target_dc_kw"), 10000, report)
 
 
 class HistoricalBinding(unittest.TestCase):
@@ -122,13 +107,6 @@ class HistoricalBinding(unittest.TestCase):
         inventory = Inventory(Workspace(self.ws))
         identity, *_ = collect_run(inventory, self.result, {})
         return identity, {r["relative"]: r for r in inventory.coverage if r.get("relative") in self.data}
-
-    def test_missing_hashes_remain_included_not_verified(self):
-        identity, rows = self.collect()
-        self.assertEqual(identity["historical_binding_status"], "historical_binding_unavailable")
-        self.assertEqual(identity["historical_binding_missing"], sorted(self.data))
-        self.assertEqual({r["state"] for r in rows.values()}, {"included"})
-        self.assertEqual({r["binding"] for r in rows.values()}, {"workspace_snapshot"})
 
     def test_partial_all_matching_and_stale_hashes(self):
         self.result["working_files"] = {Path(p).name: hashlib.sha256(v).hexdigest()

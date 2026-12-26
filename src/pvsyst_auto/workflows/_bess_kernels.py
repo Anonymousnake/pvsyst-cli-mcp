@@ -173,6 +173,64 @@ def encode_dispatch_windows(windows: dict) -> bytes:
     return bytes(win_flags)
 
 
+def _reserve_soc(bess_params, soc_min, soc_max):
+    raw = bess_params.get("demand_reserve_soc")
+    reserve = soc_min if raw is None else float(raw)
+    if not soc_min <= reserve <= soc_max:
+        raise ValueError(
+            f"bess_params.demand_reserve_soc ({reserve}) must lie within [soc_min={soc_min}, soc_max={soc_max}]"
+        )
+    return reserve
+
+
+def _hour_mask(hours):
+    mask = bytearray(24)
+    for hour in hours:
+        mask[hour] = 1
+    return mask
+
+
+def _no_load_ratio(tariff, has_load):
+    if not has_load and tariff["mode"] != "feed_in" and tariff["self_consumption_ratio"] is not None:
+        return tariff["self_consumption_ratio"]
+    return 0.0
+
+
+def _ac_result(scalars, *, combined, usable_kwh, y1_energy_kwh, demand_savings, avg_peak_red,
+               night_aux_kwh, night_aux_cost, base_month_peaks, act_month_peaks):
+    (pv_export_kwh, grid_import_kwh, self_cons_kwh, bat_ch_ac_kwh, bat_dis_ac_kwh, bat_dis_dc_kwh,
+     pv_to_bat_kwh, grid_to_bat_kwh, grid_charge_cost, export_rev, baseline_bill, actual_bill, max_day_dis_kwh) = scalars
+    grid_import_kwh += night_aux_kwh
+    energy_benefit = export_rev + (baseline_bill - actual_bill) - night_aux_cost
+    eq_cycles = bat_dis_dc_kwh / usable_kwh if usable_kwh > 0.0 else 0.0
+    sc_rate_pct = self_cons_kwh / y1_energy_kwh * 100.0 if y1_energy_kwh > 0 else 0.0
+    result = {
+        "year1_energy_kwh": y1_energy_kwh,
+        "year1_energy_benefit": energy_benefit,
+        "year1_demand_savings": demand_savings,
+        "year1_gross_benefit": energy_benefit + demand_savings,
+        "pv_export_kwh": round(pv_export_kwh, 2),
+        "grid_import_kwh": round(grid_import_kwh, 2),
+        "self_consumed_kwh": round(self_cons_kwh, 2),
+        "self_consumption_pct": round(sc_rate_pct, 2),
+        "battery_charge_kwh": round(bat_ch_ac_kwh, 2),
+        "battery_discharge_kwh": round(bat_dis_ac_kwh, 2),
+    }
+    if combined:
+        result["pv_to_bat_kwh"] = round(pv_to_bat_kwh, 2)
+    result["grid_to_bat_kwh"] = round(grid_to_bat_kwh, 2)
+    result["grid_charge_cost"] = round(grid_charge_cost, 2)
+    result["equivalent_full_cycles"] = round(eq_cycles, 1)
+    if combined:
+        result["max_daily_cycles_observed"] = round(max_day_dis_kwh / usable_kwh if usable_kwh > 0.0 else 0.0, 3)
+    result["avg_monthly_peak_reduction_kw"] = round(avg_peak_red, 2)
+    if combined:
+        result["max_monthly_peak_increase_kw"] = round(
+            max((act_month_peaks[month] - base_month_peaks[month] for month in range(1, 13)), default=0.0), 4
+        )
+    return result
+
+
 def sweep_bess_batch_opt(
     *,
     series: dict[str, Any],
@@ -195,12 +253,7 @@ def sweep_bess_batch_opt(
     soc_min_f = float(bess_params["soc_min"])
     soc_max_f = float(bess_params["soc_max"])
     soc_init_f = float(bess_params["initial_soc"])
-    reserve_raw = bess_params.get("demand_reserve_soc")
-    reserve_f = soc_min_f if reserve_raw is None else float(reserve_raw)
-    if not (soc_min_f <= reserve_f <= soc_max_f):
-        raise ValueError(
-            f"bess_params.demand_reserve_soc ({reserve_f}) must lie within [soc_min={soc_min_f}, soc_max={soc_max_f}]"
-        )
+    reserve_f = _reserve_soc(bess_params, soc_min_f, soc_max_f)
     rte = float(bess_params["round_trip_efficiency"])
     peak_limit_cfg = bess_params.get("peak_shaving_limit_kw")
     max_daily_cycles = bess_params.get("max_daily_cycles")
@@ -211,18 +264,9 @@ def sweep_bess_batch_opt(
     y1_energy_kwh = float(series["y1_energy_kwh"])
 
     win_flags = encode_dispatch_windows(windows)
-    ch_mask = bytearray(24)
-    for hr in charge_hours:
-        ch_mask[hr] = 1
-    dis_mask = bytearray(24)
-    for hr in discharge_hours:
-        dis_mask[hr] = 1
-
-    sc_ratio_no_load = (
-        float(tariff["self_consumption_ratio"])
-        if (not has_load and tariff["mode"] != "feed_in" and tariff["self_consumption_ratio"] is not None)
-        else 0.0
-    )
+    ch_mask = _hour_mask(charge_hours)
+    dis_mask = _hour_mask(discharge_hours)
+    sc_ratio_no_load = float(_no_load_ratio(tariff, has_load))
     strat_map = {"self_consumption": 0, "peak_shaving": 1, "tou_arbitrage": 2, "tou_peak_shaving": 3}
     rs_cands = [(float(b), float(p), strat_map[s], bool(ag)) for b, p, s, ag in jobs]
 
@@ -260,67 +304,13 @@ def sweep_bess_batch_opt(
     night_aux_cost = 0.0 if has_load else float(series.get("night_aux_import_cost") or 0.0)
     out: list[dict[str, Any]] = []
     for (b_kwh, _pcs, strat, _ag), (scalars, act_month_peaks) in zip(jobs, raw_results):
-        (
-            pv_export_kwh,
-            grid_import_kwh,
-            self_cons_kwh,
-            bat_ch_ac_kwh,
-            bat_dis_ac_kwh,
-            bat_dis_dc_kwh,
-            pv_to_bat_kwh,
-            grid_to_bat_kwh,
-            grid_charge_cost,
-            export_rev,
-            baseline_bill,
-            actual_bill,
-            max_day_dis_kwh,
-        ) = scalars
         usable_kwh = max(0.0, b_kwh * (soc_max_f - soc_min_f))
-        y1_demand_savings, avg_peak_red = compute_demand_charge_savings(
+        demand_savings, avg_peak_red = compute_demand_charge_savings(
             dc_cfg, has_load, base_month_peaks, act_month_peaks,
         )
-        grid_import_kwh += night_aux_kwh
-        y1_energy_benefit = export_rev + (baseline_bill - actual_bill) - night_aux_cost
-        eq_cycles = (bat_dis_dc_kwh / usable_kwh) if usable_kwh > 0.0 else 0.0
-        sc_rate_pct = (self_cons_kwh / y1_energy_kwh * 100.0) if y1_energy_kwh > 0.0 else 0.0
-        if strat == "tou_peak_shaving":
-            max_day_cycles_obs = (max_day_dis_kwh / usable_kwh) if usable_kwh > 0.0 else 0.0
-            out.append({
-                "year1_energy_kwh": y1_energy_kwh,
-                "year1_energy_benefit": y1_energy_benefit,
-                "year1_demand_savings": y1_demand_savings,
-                "year1_gross_benefit": y1_energy_benefit + y1_demand_savings,
-                "pv_export_kwh": round(pv_export_kwh, 2),
-                "grid_import_kwh": round(grid_import_kwh, 2),
-                "self_consumed_kwh": round(self_cons_kwh, 2),
-                "self_consumption_pct": round(sc_rate_pct, 2),
-                "battery_charge_kwh": round(bat_ch_ac_kwh, 2),
-                "battery_discharge_kwh": round(bat_dis_ac_kwh, 2),
-                "pv_to_bat_kwh": round(pv_to_bat_kwh, 2),
-                "grid_to_bat_kwh": round(grid_to_bat_kwh, 2),
-                "grid_charge_cost": round(grid_charge_cost, 2),
-                "equivalent_full_cycles": round(eq_cycles, 1),
-                "max_daily_cycles_observed": round(max_day_cycles_obs, 3),
-                "avg_monthly_peak_reduction_kw": round(avg_peak_red, 2),
-                "max_monthly_peak_increase_kw": round(
-                    max((act_month_peaks[m] - base_month_peaks[m] for m in range(1, 13)), default=0.0), 4
-                ),
-            })
-        else:
-            out.append({
-                "year1_energy_kwh": y1_energy_kwh,
-                "year1_energy_benefit": y1_energy_benefit,
-                "year1_demand_savings": y1_demand_savings,
-                "year1_gross_benefit": y1_energy_benefit + y1_demand_savings,
-                "pv_export_kwh": round(pv_export_kwh, 2),
-                "grid_import_kwh": round(grid_import_kwh, 2),
-                "self_consumed_kwh": round(self_cons_kwh, 2),
-                "self_consumption_pct": round(sc_rate_pct, 2),
-                "battery_charge_kwh": round(bat_ch_ac_kwh, 2),
-                "battery_discharge_kwh": round(bat_dis_ac_kwh, 2),
-                "grid_to_bat_kwh": round(grid_to_bat_kwh, 2),
-                "grid_charge_cost": round(grid_charge_cost, 2),
-                "equivalent_full_cycles": round(eq_cycles, 1),
-                "avg_monthly_peak_reduction_kw": round(avg_peak_red, 2),
-            })
+        out.append(_ac_result(
+            scalars, combined=strat == "tou_peak_shaving", usable_kwh=usable_kwh, y1_energy_kwh=y1_energy_kwh,
+            demand_savings=demand_savings, avg_peak_red=avg_peak_red, night_aux_kwh=night_aux_kwh,
+            night_aux_cost=night_aux_cost, base_month_peaks=base_month_peaks, act_month_peaks=act_month_peaks,
+        ))
     return out

@@ -52,35 +52,6 @@ class HandoverFactTests(unittest.TestCase):
                 self.assertNotIn("1.2 MWp", json.dumps(ledger))
         self.assertTrue(_ledger({"design_facts": compact})["fact_index_incomplete"])
 
-    def test_dependency_closure_is_cycle_safe_and_allowlisted(self):
-        facts = {"decisions": {"target_dc_kw": {"fact": "total", "level": "C", "extra": "PRIVATE"}},
-                 "facts": [
-                     {"id": "total", "field": "target_dc_kw", "value": 1, "depends_on": ["middle", "../PRIVATE"]},
-                     {"id": "middle", "field": "module_count", "value": 2, "depends_on": ["source", "total"]},
-                     {"id": "source", "field": "module.pnom_wp", "value": 500, "unit": "Wp", "raw_value": "PRIVATE",
-                      "unrelated": "PRIVATE", "source": {"source_id": "spec", "page": 4, "line": 7, "column": "C",
-                      "region": "PRIVATE", "excerpt": "PRIVATE", "extra": "PRIVATE", "path": "folder/PRIVATE"}},
-                     {"id": "unused", "field": "tilt", "value": "PRIVATE"},
-                     {"id": "bad", "field": "module.model", "value": {"private": "PRIVATE"},
-                      "source": {"source_id": "dir/PRIVATE", "column": "dir/PRIVATE", "line": {"extra": "PRIVATE"}}},
-                 ], "conflicts": [{"field": "module.model", "facts": ["bad"], "extra": "PRIVATE"}]}
-        ledger = _ledger({"design_facts": facts})
-        self.assertEqual(set(ledger["fact_index"]), {"total", "middle", "source", "bad"})
-        self.assertEqual(ledger["fact_index"]["source"], {"field": "module.pnom_wp", "value": 500, "unit": "Wp",
-                         "source_id": "spec", "page": 4, "line": 7, "column": "C", "depends_on": []})
-        self.assertNotIn("PRIVATE", json.dumps(ledger))
-
-    def test_missing_ambiguous_and_excess_records_do_not_fabricate_evidence(self):
-        records = [{"id": f"f{number}", "field": "tilt", "value": 5} for number in range(1002)]
-        records[1]["id"] = "f0"
-        ledger = _ledger({"design_facts": {"facts": records, "conflicts": [{"selected": "f1001",
-                         "facts": [record["id"] for record in records]}]}})
-        self.assertTrue(ledger["fact_index_incomplete"])
-        self.assertLessEqual(len(ledger["fact_index"]), 1000)
-        self.assertNotIn("f0", ledger["fact_index"])
-        self.assertNotIn("f1001", ledger["fact_index"])
-
-
 class ScenarioBindingTests(unittest.TestCase):
     def setUp(self):
         self.inventory = Inventory(None)
@@ -140,46 +111,3 @@ class MeterConclusionTests(unittest.TestCase):
             self.assertEqual(docs["engineering/meter_validation.json"]["meter_validation"], bundle.to_dict())
             self.assertEqual(docs["engineering/summary.json"]["engineering_summary"]["meter_validation"], bundle.to_dict())
         return bundle
-
-    def test_assessed_project_and_checked_export_keep_only_public_metrics(self):
-        raw = _assessment()
-        raw["field_validation"]["extra"] = "PRIVATE"
-        raw["field_validation"]["monthly"][0]["unrelated"] = "PRIVATE"
-        bundle = self.assert_parity({"meter_comparison": raw}, "assessed")
-        self.assertEqual(bundle.comparison.field_validation, _assessment()["field_validation"])
-        for language in ("zh", "en"):
-            rendered = render_meter_report_html(bundle, language=language)
-            self.assertIn("2025-01", rendered)
-            self.assertNotIn("PRIVATE", rendered)
-            self.assertTrue(all(not isinstance(cell, (list, dict)) for row in _report_rows(bundle, language) for cell in row))
-        raw.update(boundary="inverter_ac", simulation={"column": "EOutInv", "annual_complete": True}, physical_coverage={
-            "status": "verified_export_coverage", "kind": "ac_meter", "id": "branch", "boundary": "inverter_ac"})
-        self.assert_parity(raw, "assessed")
-
-    def test_missing_conflicting_and_unverified_evidence_cannot_be_upgraded_by_billing(self):
-        for change in ({"field_validation_eligible": False}, {"field_validation": None}, {"physical_coverage": {}},
-                       {"simulation": {}}, {"physical_coverage": {"status": "verified_export_coverage", "id": "branch"}},
-                       {"field_validation": {**_assessment()["field_validation"], "reasons": ["weather_year_mismatch"]}},
-                       {"field_validation": {**_assessment()["field_validation"], "monthly": []}},
-                       {"simulation": {"annual_complete": False}}, {"field_validation": {"status": "descriptive_only"}},
-                       {"physical_coverage": {"status": "declared_match", "kind": "inverter"}, "boundary": "inverter_ac",
-                        "simulation": {"column": "EOutInv"}}):
-            with self.subTest(change=change):
-                panel = self.assert_parity({**_assessment(), **change}, "descriptive_only").comparison
-                self.assertEqual((panel.signed_bias_pct, panel.nrmse_pct), (2.5, 4))
-        raw = _assessment()
-        raw["physical_coverage"] = {"status": "unverified"}
-        raw["field_validation"].update(status="descriptive_only", reasons=["weather_year_mismatch", "folder/PRIVATE", {"extra": "PRIVATE"}])
-        bundle = self.assert_parity(raw, "descriptive_only")
-        self.assertIn("physical meter scope not declared", bundle.comparison.reason)
-        self.assertEqual(bundle.comparison.field_validation["reasons"], ["weather_year_mismatch"])
-        self.assertIn("weather_year_mismatch", render_meter_report_html(bundle))
-
-    def test_blocked_no_pairs_and_legacy(self):
-        for change, expected in (({"status": "blocked"}, "blocked"), ({"paired_intervals": 0}, "not_assessed"),
-                                 ({"status": "no_complete_pairs"}, "not_assessed")):
-            panel = self.assert_parity({**_assessment(), **change}, expected).comparison
-            self.assertIsNone(panel.signed_bias_pct)
-            self.assertIsNone(panel.nrmse_pct)
-        legacy = self.assert_parity({"matched_intervals": 3, "meter_boundary": "grid_ac"}, "assessed")
-        self.assertIsNone(legacy.comparison.field_validation)

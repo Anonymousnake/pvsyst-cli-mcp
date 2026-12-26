@@ -48,16 +48,6 @@ class RoofSectionTests(unittest.TestCase):
         self.assertEqual((vertical["status"], vertical["projection_m"]), ("compliant", 0))
         self.assertEqual(self.check(section(max_high_edge=2200, min_clearance=2100), tilt_deg=60)["status"], "compliant")
 
-    def test_reported_boundary_is_inclusive_at_arbitrary_tilts(self):
-        metric = section(unit="m", low_edge=0.2, slope_length=2, pitch=3.1, max_high_edge=3, min_clearance=0)
-        for tilt in (15, 30, 35, 45, 60, 75):
-            with self.subTest(tilt=tilt):
-                measured = self.check(metric, tilt_deg=tilt)
-                limits = dict(metric, max_high_edge=measured["high_edge_m"], min_clearance=measured["clearance_m"])
-                self.assertEqual(self.check(limits, tilt_deg=tilt)["status"], "compliant")
-                limits["max_high_edge"] = math.nextafter(limits["max_high_edge"], 0)
-                limits["min_clearance"] = math.nextafter(limits["min_clearance"], math.inf)
-                self.assertEqual(len(self.check(limits, tilt_deg=tilt)["issues"]), 2)
 
     def test_height_and_clearance_failures_accumulate(self):
         geometry = section(max_high_edge=700, pitch=1500, min_clearance=0)
@@ -98,22 +88,7 @@ class RoofSectionTests(unittest.TestCase):
         self.assertEqual(result["status"], "blocked")
         self.assertIn("source", str(result["issues"]))
 
-    def test_mixed_units_and_nested_approvals_do_not_override_the_section(self):
-        for overrides in ({"low_edge_unit": "m"}, {"min_clearance_m": 2.0}, {"slope_length": "2 m"},
-                          {"max_high_edge": {"value": 1.2, "unit": "m"}}, {"unit": "mm/m"},
-                          {"sensitivity_authorization": "Study"}, {"source": "\u200b"}, {"source": "N/A"}):
-            with self.subTest(overrides=overrides):
-                check = self.check(section(**overrides), tilt_deg=25, sensitivity_authorization="Owner study")
-                self.assertEqual(check["status"], "unverified")
-                self.assertTrue(check["construction_withheld"])
 
-    def test_tokens_placeholders_and_denials_are_not_study_authority(self):
-        for authority in (True, 1, {}, "\u200b", "\x00", "n/a", "false", "yes", "0", "No authorization",
-                          "Owner denied this study", "Not approved", "未获授权", "x" * 501):
-            with self.subTest(authority=authority):
-                check = self.check(section(), tilt_deg=40, sensitivity_authorization=authority)
-                self.assertEqual(check["status"], "blocked")
-                self.assertIn("sensitivity_authorization", str(check["issues"]))
 
 
 class TiltRevisionFixture(unittest.TestCase):
@@ -174,47 +149,8 @@ class RoofRevisionTests(TiltRevisionFixture):
         self.assertFalse(list((self.store.workspace / "Results").iterdir()))
         self.assertEqual(self.original, self.store.inspect_project("Office.PRJ")["files"])
 
-    def test_single_section_cannot_bind_even_to_two_equal_native_tilts(self):
-        orientations = [{"id": identifier, "field_type": "FixedPlane", "tilt_deg": 20, "azimuth_deg": azimuth}
-                        for identifier, azimuth in ((1, -10), (2, 10))]
-        subarrays = [{"subarray_id": identifier, "orientation_id": identifier, "pan_name": "Panel.PAN",
-                      "ond_name": "Unit.OND", "n_mod_serie": 15, "n_string_ch": 2, "n_inverter": 1,
-                      "n_inv_mppt": 2, "independent_mppt": True, "pnom_ac_in_mppt": 5.0} for identifier in (1, 2)]
-        project = self.synthesize(orientations=orientations, subarrays=subarrays)
-        (self.projects / "Office.VC0").write_text(project["vc0_text"], encoding="utf-8", newline="")
-        result = self.revise(sensitivity_authorization="Owner study", dry_run=False)
-        self.assertEqual(result["status"], "blocked", result["issues"])
-        self.assertEqual(result["roof_section_check"]["status"], "unverified")
-        self.assertFalse(self.cli.calls)
-        self.assertFalse((self.projects / "Copy.PRJ").exists())
 
-    def test_loss_only_revision_still_requires_unambiguous_fixed_native_tilt(self):
-        source = self.projects / "Office.VC0"
-        original = source.read_text(encoding="utf-8-sig")
-        for field, replacement in (("UsesTiltAver=False", "UsesTiltAver=True"),
-                                   ("UsesSlopeAver=False", "UsesSlopeAver=False\n    UsesSlopeAver=True"),
-                                   ("FieldTilt=20.0", "FieldTilt=20.0\n    FieldTilt=21.0"),
-                                   ("FieldTilt=20.0", "FieldTilt=20.0000000000000001"),
-                                   ("FieldTilt=20.0", "FieldTilt=2_0"), ("FieldTilt=20.0", "")):
-            with self.subTest(replacement=replacement):
-                self.assertIn(field, original)
-                source.write_text(original.replace(field, replacement), encoding="utf-8-sig")
-                result = self.revise(changes={"losses": {"UFactor": 26}}, sensitivity_authorization="Owner study")
-                self.assertEqual(result["status"], "blocked", result["issues"])
-        self.assertFalse(self.cli.calls)
 
-    def test_source_handoff_conflict_is_caught_before_clone(self):
-        def conflicting_handoff(*args, **kwargs):
-            handoff = build_project_handoff(*args, **kwargs)
-            handoff["saved"]["orientations"][0]["values"]["FieldTilt"] = "19.5"
-            return handoff
-
-        with patch("pvsyst_auto.workflows.repower.build_project_handoff", side_effect=conflicting_handoff):
-            result = self.revise(sensitivity_authorization="Owner study", dry_run=False)
-        self.assertEqual((result["stage"], result["status"]), ("preflight", "blocked"))
-        self.assertIn("source", str(result["issues"]))
-        self.assertFalse((self.projects / "Copy.PRJ").exists())
-        self.assertEqual(self.original, self.store.inspect_project("Office.PRJ")["files"])
 
     def test_saved_tilt_drift_invalidates_preflight_before_simulation(self):
         update = self.store.update_parameters
@@ -305,52 +241,3 @@ class RoofRevisionTests(TiltRevisionFixture):
         manifest.write_text(json.dumps(stale), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "[Rr]oof"):
             load_engineering_run(self.store, manifest.name)
-
-    def test_repower_recomputes_a_new_tilt_instead_of_inheriting_a_pass(self):
-        result = self.revise(dry_run=False, changes={"tilt": 25, "scene_conflict_policy": "block"})
-        self.assertEqual(result["stage"], "completed", result.get("error", result["issues"]))
-        self.assertEqual(result["scope"], "brownfield_repowering")
-        self.assertEqual(result["roof_section_check"]["status"], "compliant")
-        self.assertEqual(result["roof_section_check"]["native_tilt_deg"], 25)
-        next_run = self.revise(source_project="Copy.PRJ", source_variant="VC1", new_project="Next.PRJ",
-                               new_variant="VC2", roof_section=section(tilt_deg=25), dry_run=False)
-        self.assertEqual(next_run["status"], "blocked", next_run["issues"])
-        self.assertIn("max_high_edge", str(next_run["issues"]))
-        self.assertFalse((self.projects / "Next.PRJ").exists())
-
-    def test_lower_tilt_can_breach_clearance_and_native_rounding_is_not_silent(self):
-        result = self.revise(changes={"tilt": 0}, roof_section=section(min_clearance=1200))
-        self.assertEqual(result["status"], "blocked")
-        self.assertIn("min_clearance", str(result["issues"]))
-        self.assertNotIn("max_high_edge", str(result["issues"]))
-        rounded = self.revise(changes={"tilt": 29.9999}, sensitivity_authorization="Study")
-        self.assertEqual(rounded["status"], "blocked")
-        self.assertIn("precision", str(rounded["issues"]))
-        self.assertFalse(self.cli.calls)
-
-    def test_authority_requires_isolation_and_matching_source(self):
-        for options in ({"new_project": "office.PRJ"}, {"new_variant": "VC0"}, {"roof_section": section(tilt_deg=35)},
-                        {"roof_section": None}, {"roof_section": section(slope_length=None)}):
-            with self.subTest(options=options):
-                result = self.revise(**options, sensitivity_authorization="Owner study")
-                self.assertEqual(result["status"], "blocked", result["issues"])
-        (self.projects / "Copy.VC9").write_text("occupied", encoding="utf-8")
-        self.assertEqual(self.revise(sensitivity_authorization="Owner study")["status"], "blocked")
-        self.assertFalse(self.cli.calls)
-
-    def test_preflight_records_evidence_and_keeps_legacy_requests_usable(self):
-        limit = {"max_active_kw": 11, "source": "Data sheet"}
-        authorized = self.revise(sensitivity_authorization="Owner study", inverter_limit=limit)
-        self.assertEqual(authorized["status"], "ready", authorized["issues"])
-        self.assertEqual(authorized["roof_section_check"]["status"], "sensitivity_only")
-        self.assertEqual(authorized["roof_section"], section())
-        self.assertEqual(authorized["sensitivity_authorization"], "Owner study")
-        self.assertEqual(authorized["inverter_limit"], limit)
-        self.assertIn("not for construction", str(authorized["warnings"]).lower())
-        compliant = self.revise(changes={"tilt": 30})
-        self.assertEqual(compliant["status"], "ready", compliant["issues"])
-        self.assertEqual(compliant["roof_section_check"]["status"], "compliant")
-        legacy = self.revise(roof_section=None)
-        self.assertEqual(legacy["status"], "ready", legacy["issues"])
-        self.assertEqual(legacy["roof_section_check"]["status"], "unverified")
-        self.assertFalse((self.projects / "Copy.PRJ").exists())

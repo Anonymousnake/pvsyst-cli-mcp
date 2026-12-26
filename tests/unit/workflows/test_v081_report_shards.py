@@ -8,6 +8,7 @@ from openpyxl import load_workbook
 
 from pvsyst_auto.contracts.reporting import ReportFinancialModel
 from pvsyst_auto.contracts.sharded_delivery import ShardDeliveryIndex, ShardEntry
+from pvsyst_auto.workflows._report_meter import build_meter_report_bundle
 from pvsyst_auto.workflows._report_shards import build_shard_report_bundle
 from pvsyst_auto.workflows.excel_report import publish_staged_report_files
 from pvsyst_auto.workflows.report import generate_report
@@ -112,14 +113,19 @@ class ShardReportTests(unittest.TestCase):
     def test_monthly_and_legacy(self):
         kwargs = dict(title="PV", language="en", primary={}, parsed_scenarios=[], econ_result=None,
                       financial=None, financial_model=ReportFinancialModel(is_monthly_calendar=True))
-        for name, bundle in (("zones", build_shard_report_bundle(index())), ("legacy", None)):
+        meter = build_meter_report_bundle(meter_comparison={"meter_scope": {"kind": "ac_meter", "id": "M1"},
+                                                             "matched_intervals": 2})
+        for name, options, extra in (
+            ("legacy", {}, set()), ("field", {"meter_bundle": meter}, {"Meter_Validation"}),
+            ("zones", {"shard_bundle": build_shard_report_bundle(index())}, {"Zone_Breakdown"}),
+        ):
             out = self.root / f"{name}.xlsx"
             meta = publish_staged_report_files(html_doc="PV", html_path=out.with_suffix(".html"), excel_path=out,
-                                               overwrite=False, excel_kwargs=kwargs, shard_bundle=bundle)
+                                               overwrite=False, excel_kwargs=kwargs, **options)
             wb = load_workbook(out)
             try:
                 self.assertEqual(meta["excel_sheets"], wb.sheetnames)
                 self.assertIn("Monthly_Schedule", wb.sheetnames)
-                self.assertEqual("Zone_Breakdown" in wb.sheetnames, bundle is not None)
+                self.assertEqual({"Zone_Breakdown", "Meter_Validation"}.intersection(wb.sheetnames), extra)
             finally:
                 wb.close()

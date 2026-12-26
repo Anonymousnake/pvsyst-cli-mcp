@@ -16,7 +16,7 @@ def _compatible(source, row, other, term):
         return False
     if superseded(other.metadata()):
         return False
-    revisions = dict(row.rating_evidence).get("table_revision") or source.entry.get("revision"), other.entry.get("revision")
+    revisions = row.metadata.get("table_revision") or source.entry.get("revision"), other.entry.get("revision")
     return not all(revisions) or revisions[0] == revisions[1]
 
 
@@ -30,7 +30,7 @@ def _scoped_basis(source, row, rules, offers, open_exports):
         if scope:
             matches.append({**other.evidence(term), "scope_source": other.evidence(scope)})
         elif (revision and other.entry.get("revision") == revision and
-              _key(dict(row.rating_evidence).get("status", "")) == "open" and
+              _key(row.metadata.get("status", "")) == "open" and
               len(open_exports[revision]) == 1 and len(open_exports[revision][source.entry["id"]]) == 2 and
               re.search(r"\bclauses apply to both open grades\b", " ".join(term.block.text.split()), re.I)):
             matches.append(other.evidence(term))
@@ -39,15 +39,13 @@ def _scoped_basis(source, row, rules, offers, open_exports):
 
 def associate_catalogue(rows):
     roles = defaultdict(set)
-    definitions = []
+    terms = {"eta_definition": [], "active_equivalence": [], "dc_load_basis": []}
     exports = set()
-    rules = []
-    curve_rules = []
     offers = {}
     open_exports = defaultdict(lambda: defaultdict(set))
     qualifiers = defaultdict(lambda: defaultdict(set))
     for source, row in rows:
-        evidence = dict(row.rating_evidence)
+        evidence = row.metadata
         if row.label == "model" and row.model and row.rating_evidence:
             model = _key(row.model)
             for key in ("manufacturer", "variant", "suffix", "region", "grid"):
@@ -56,16 +54,13 @@ def associate_catalogue(rows):
             roles[model].add(row.equipment)
             if row.equipment == "inverter" and _key(evidence.get("status", "")) == "open":
                 open_exports[source.entry.get("revision")][source.entry["id"]].add(model)
-        if row.label == "eta_definition" and row.original:
-            definitions.append((source, row))
-        if row.label == "active_equivalence" and row.original:
-            rules.append((source, row))
-        if row.label == "dc_load_basis" and row.original:
-            curve_rules.append((source, row))
+        if row.label in terms and row.original:
+            terms[row.label].append((source, row))
         if row.label == "offered_model" and row.original:
             offers[source.entry["id"], _key(row.value)] = row
         if evidence.get("unscaled_eta"):
             exports.add(source.entry["id"])
+    definitions = terms["eta_definition"]
     for source, row in rows:
         if row.model and row.rating_evidence:
             details = qualifiers.get((row.equipment, _key(row.model)), {})
@@ -79,21 +74,21 @@ def associate_catalogue(rows):
                 continue
             row = replace(row, label="model", model=row.value, equipment=next(iter(matches)),
                           rating_evidence=(("original_label", row.column), ("identity_register", 1)))
-        if dict(row.rating_evidence).get("unscaled_eta") and len(exports) == len(definitions) == 1:
+        if row.metadata.get("unscaled_eta") and len(exports) == len(definitions) == 1:
             other, term = definitions[0]
             revision = source.entry.get("revision")
             if _compatible(source, row, other, term) and (source is other or revision and revision == other.entry.get("revision")):
-                context = dict(row.rating_evidence)
+                context = row.metadata.copy()
                 del context["unscaled_eta"]
                 context.update(unit="%", unit_source=other.evidence(term))
                 row = replace(row, value=_add_unit(row.value, "%"), rating_evidence=tuple(context.items()))
-        if row.model and row.label.startswith("inverter.efficiency_at_") and not dict(row.rating_evidence).get("basis"):
-            basis = _scoped_basis(source, row, curve_rules, offers, open_exports)
+        if row.model and row.label.startswith("inverter.efficiency_at_") and not row.metadata.get("basis"):
+            basis = _scoped_basis(source, row, terms["dc_load_basis"], offers, open_exports)
             if basis:
                 row = replace(row, rating_evidence=(*row.rating_evidence, ("load_basis_source", basis)))
         yield source, row
-        if row.label == "inverter.nominal_ac_kw" and row.model and "header_line" in dict(row.rating_evidence):
-            basis = _scoped_basis(source, row, rules, offers, open_exports)
+        if row.label == "inverter.nominal_ac_kw" and row.model and "header_line" in row.metadata:
+            basis = _scoped_basis(source, row, terms["active_equivalence"], offers, open_exports)
             if basis:
                 yield source, replace(row, label="inverter.max_ac_kw",
                                       rating_evidence=(*row.rating_evidence, ("basis_source", basis)))

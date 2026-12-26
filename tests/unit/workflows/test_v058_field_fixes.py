@@ -48,9 +48,10 @@ class _CountingBrokenCli(FakeCliBase):
         raise PVsystError("CLI binary should not be called")
 
 
-def _seed_central_ws() -> tuple[Path, VariantStore, FakeCliBase]:
-    root = Path(tempfile.mkdtemp(prefix="pvsyst_v058_"))
-    ws = init_workspace(root / "PVsyst8.1_Data")
+def _seed_central_ws(test: unittest.TestCase) -> tuple[Path, VariantStore, FakeCliBase]:
+    folder = tempfile.TemporaryDirectory()
+    test.addCleanup(folder.cleanup)
+    ws = init_workspace(Path(folder.name) / "PVsyst8.1_Data")
     pan = synthesize_pan_from_datasheet(
         manufacturer="Ramagundam", model="Poly-225W", pnom_w=225.0,
         isc_a=8.09, voc_v=36.42, imp_a=7.58, vmp_v=29.7,
@@ -80,7 +81,9 @@ def _seed_central_ws() -> tuple[Path, VariantStore, FakeCliBase]:
 
 class V058FieldFixesTests(unittest.TestCase):
     def test_1_build_sfi_deduplicates_variables_while_annual_summary_rejects_dup_csv(self):
-        tmp = Path(tempfile.mkdtemp(prefix="pvsyst_v058_sfi_"))
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        tmp = Path(folder.name)
         sfi_path = build_sfi(
             tmp / "dedup.SFI",
             ["viGlobHor", "viGlobInc", "viE_Grid", "viGlobHor", "viDiffHor", "viE_Grid"],
@@ -183,7 +186,7 @@ class V058FieldFixesTests(unittest.TestCase):
             )
 
         # End-to-end simulate_design dry_run with single unsplit 1852-string central inverter entry
-        _, store, cli = _seed_central_ws()
+        _, store, cli = _seed_central_ws(self)
         spec = {
             "scope": "ground_sheds",
             "new_project": "RamCentral1852.PRJ",
@@ -240,7 +243,7 @@ class V058FieldFixesTests(unittest.TestCase):
         from pvsyst_auto.energy.system import create_grid_storage_system
         from pvsyst_auto.project.synthesize import synthesize_project_and_variant
 
-        ws, store, _ = _seed_central_ws()
+        ws, store, _ = _seed_central_ws(self)
         tmp = ws.parent
         pan_500 = synthesize_pan_from_datasheet(
             manufacturer="Test", model="Mod500W", pnom_w=500.0,
@@ -338,7 +341,7 @@ class V058FieldFixesTests(unittest.TestCase):
         dumped_ok["auto_sizing"] = req_ok.auto_sizing.model_dump(exclude_unset=True, exclude_none=True)
         self.assertEqual(set(dumped_ok["auto_sizing"].keys()), {"min_ambient_c", "min_operating_c", "max_operating_c"})
 
-        _, store, cli = _seed_central_ws()
+        _, store, cli = _seed_central_ws(self)
         dry_ok = simulate_design(cli, store, spec=dumped_ok, dry_run=True)
         self.assertEqual(dry_ok["status"], "ready", dry_ok)
         real_digest = dry_ok["design_digest"]

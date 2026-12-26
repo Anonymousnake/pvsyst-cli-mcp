@@ -4,7 +4,6 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from pathlib import Path
 import tempfile
-import time
 import unittest
 from unittest.mock import patch
 
@@ -15,6 +14,7 @@ from pvsyst_auto.project.variants import VariantStore
 from pvsyst_auto.workflows import _study_jobs as study_jobs
 from pvsyst_auto.workflows import optimize
 from tests._fixtures import FakeCliBase, init_workspace
+from tests.unit.workflows.test_v079_feasibility_house import completed_study
 
 
 def _write_merged_csv(path: Path, *, dc_kw: float = 220.0, year: int = 2024) -> Path:
@@ -64,35 +64,13 @@ class ShardedFeasibilityTests(unittest.TestCase):
         self.merged_csv = _write_merged_csv(self.ws / "Results" / "TwoZone_sharded_2024.csv", dc_kw=220.0, year=2024)
 
     def _fake_sim_result(self, *, dry_run: bool) -> dict:
-        sharding_summary = {
-            "variant_policy": "independent",
-            "coupling_check": "independent_verified",
-            "shard_count": 2,
-            "total_dc_kw": 220.0,
-            "total_modules": 400,
-            "shards": [
-                {
-                    "zone": "SouthZone",
-                    "project": "TwoZone_Z01_SouthZone.PRJ",
-                    "variant": "VC0",
-                    "scope": "ground_sheds",
-                    "module_count": 200,
-                    "installed_dc_kw": 110.0,
-                    "annual_e_grid_kwh": 165000.0,
-                    "status": "completed",
-                },
-                {
-                    "zone": "EastZone",
-                    "project": "TwoZone_Z02_EastZone.PRJ",
-                    "variant": "VC0",
-                    "scope": "ground_sheds",
-                    "module_count": 200,
-                    "installed_dc_kw": 110.0,
-                    "annual_e_grid_kwh": 155000.0,
-                    "status": "completed",
-                },
-            ],
-        }
+        shards = [
+            dict(zone=zone, project=f"TwoZone_{suffix}_{zone}.PRJ", variant="VC0", scope="ground_sheds",
+                 module_count=200, installed_dc_kw=110, annual_e_grid_kwh=energy, status="completed")
+            for zone, suffix, energy in (("SouthZone", "Z01", 165000), ("EastZone", "Z02", 155000))
+        ]
+        sharding_summary = dict(variant_policy="independent", coupling_check="independent_verified",
+                                shard_count=2, total_dc_kw=220, total_modules=400, shards=shards)
         return {
             "status": "ready" if dry_run else "completed",
             "stage": "preflight" if dry_run else "completed",
@@ -104,15 +82,19 @@ class ShardedFeasibilityTests(unittest.TestCase):
             "metrics": {"nominal_dc_power_kw": 220.0},
         }
 
+    def _study(self, name, *, report=None, verify=None):
+        spec = dict(study_name=name, design=_sharded_design_spec(),
+                    financial=dict(currency="USD", capex_per_kw=900, discount_rate_pct=6),
+                    tariff=dict(mode="feed_in", feed_in_tariff=0.12))
+        if report:
+            spec["report"] = dict(output_name=f"{report}.html", excel_output_name=f"{report}.xlsx", language="en")
+        if verify is not None:
+            spec["bess_sizing"] = dict(bess_kwh_values=[0, 50], pcs_kw_values=[25],
+                                       strategies=["self_consumption"], verify_top_k=verify)
+        return spec
+
     def test_sharded_feasibility_sync_and_zone_breakdown_report(self):
-        spec = {
-            "study_name": "TwoZoneStudy",
-            "design": _sharded_design_spec(),
-            "financial": {"currency": "USD", "capex_per_kw": 900.0, "discount_rate_pct": 6.0},
-            "tariff": {"mode": "feed_in", "feed_in_tariff": 0.12},
-            "bess_sizing": {"bess_kwh_values": [0.0, 50.0], "pcs_kw_values": [25.0], "strategies": ["self_consumption"], "verify_top_k": 0},
-            "report": {"output_name": "sharded_study.html", "excel_output_name": "sharded_study.xlsx", "language": "en"},
-        }
+        spec = self._study("TwoZoneStudy", report="sharded_study", verify=0)
         with patch.object(optimize, "simulate_design", side_effect=lambda cli, store, spec, dry_run, verbose=False: self._fake_sim_result(dry_run=dry_run)):
             dry = optimize.run_feasibility_study(self.cli, self.store, spec=spec, dry_run=True, confirm=False)
             self.assertEqual(dry["executive_summary"]["shard_count"], 2)
@@ -138,13 +120,7 @@ class ShardedFeasibilityTests(unittest.TestCase):
                 wb.close()
 
     def test_sharded_stage2_bess_verify_rejected_at_preflight(self):
-        spec = {
-            "study_name": "BlockedStage2",
-            "design": _sharded_design_spec(),
-            "financial": {"currency": "USD", "capex_per_kw": 900.0},
-            "tariff": {"mode": "feed_in", "feed_in_tariff": 0.12},
-            "bess_sizing": {"bess_kwh_values": [50.0], "pcs_kw_values": [25.0], "verify_top_k": 1},
-        }
+        spec = self._study("BlockedStage2", verify=1)
         with patch.object(optimize, "simulate_design") as sim_mock:
             with self.assertRaisesRegex(ValueError, "Stage-2 native BESS verification"):
                 optimize.run_feasibility_study(self.cli, self.store, spec=spec, dry_run=True, confirm=False)
@@ -153,13 +129,7 @@ class ShardedFeasibilityTests(unittest.TestCase):
             sim_mock.assert_not_called()
 
     def test_sharded_background_job_targets_and_execution(self):
-        spec = {
-            "study_name": "BgSharded",
-            "design": _sharded_design_spec(),
-            "financial": {"currency": "USD", "capex_per_kw": 900.0},
-            "tariff": {"mode": "feed_in", "feed_in_tariff": 0.12},
-            "report": {"output_name": "bg_sharded.html", "excel_output_name": "bg_sharded.xlsx", "language": "en"},
-        }
+        spec = self._study("BgSharded", report="bg_sharded")
         plan = study_jobs.feasibility_job_targets(self.ws, spec)
         lowered = {t.lower() for t in plan.targets}
         self.assertIn("results/twozone_sharded_2024.csv", lowered)
@@ -175,17 +145,9 @@ class ShardedFeasibilityTests(unittest.TestCase):
                 runtime=None,
                 runner=lambda: optimize.run_feasibility_study(self.cli, self.store, spec=spec, dry_run=False, confirm=True),
             )
-            deadline = time.monotonic() + 30.0
-            while time.monotonic() < deadline:
-                polled = study_jobs.poll_feasibility_job(self.ws, job_id=job["job_id"])
-                if polled["job_status"] not in ("queued", "running"):
-                    self.assertEqual(polled["job_status"], "completed", polled)
-                    self.assertEqual(polled["result"]["sharding_summary"]["shard_count"], 2)
-                    self.assertTrue((self.ws / "Results" / "bg_sharded.html").is_file())
-                    break
-                time.sleep(0.05)
-            else:
-                self.fail("Background sharded feasibility study timed out")
+            result = completed_study(self.ws, job)
+            self.assertEqual(result["sharding_summary"]["shard_count"], 2)
+            self.assertTrue((self.ws / "Results" / "bg_sharded.html").is_file())
 
 
 if __name__ == "__main__":

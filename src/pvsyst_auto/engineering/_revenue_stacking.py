@@ -8,7 +8,9 @@ from typing import Sequence
 from array import array
 from typing import Any
 
+from pvsyst_auto.engineering._economics_helpers import _int_range_h as _strict_int_range
 from pvsyst_auto.engineering._spot_prices import (
+    _strict_bool,
     load_spot_price_series,
     settle_spot_multi_csv_year1,
     validate_spot_price_config,
@@ -27,18 +29,6 @@ __all__ = [
     "resolve_scenario_revenue_stacking",
     "scale_stacking_revenues",
 ]
-
-
-def _strict_bool(val: Any, label: str) -> bool:
-    if type(val) is not bool:
-        raise ValueError(f"{label} must be a strict boolean")
-    return val
-
-
-def _strict_int_range(val: Any, label: str, lo: int, hi: int) -> int:
-    if type(val) is not int or not (lo <= val <= hi):
-        raise ValueError(f"{label} must be an integer in {lo}..{hi}")
-    return val
 
 
 def validate_revenue_stacking_config(raw: Any, life: int) -> dict[str, Any] | None:

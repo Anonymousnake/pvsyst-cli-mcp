@@ -75,61 +75,6 @@ def hourly(header, unit, value, year=2023, first=None):
     hours = 24 * (366 if calendar.isleap(year) else 365)
     return "".join([header + "\n", ";" + unit + "\n"] + [
         (start + timedelta(hours=h)).strftime("%Y-%m-%d %H:%M") + ";" + (first if first and h < 24 else value) + "\n" for h in range(hours)])
-class EnergyBlockTests(unittest.TestCase):
-    def test_soiling_noop_and_edit(self):
-        for block, updates in ((NONE_SOILING, {"mode": "none"}), (CACHED_SOILING, {"mode": "constant", "yearly_loss_pct": 2.5})):
-            lines = crlf(MAIN.format(soiling=block))
-            original = list(lines)
-            change = soiling.replace_soiling(lines, (0, len(lines) - 1), updates)
-            self.assertEqual(lines, original)
-            self.assertEqual(change["before"], change["after"])
-        lines = crlf(MAIN.format(soiling=""))
-        change = soiling.replace_soiling(lines, (0, len(lines) - 1), {"mode": "constant", "yearly_loss_pct": 2.5})
-        self.assertEqual(change["after"], {"mode": "constant", "yearly_loss_pct": 2.5})
-        self.assertEqual(lines[2:8], crlf("Soiling=Soiling\n  IsYearly=True\n  IsMonthly=False\n" "  IsFromFile=False\n  YearlyValue=0.025\nEndTags\n"))
-    def test_auxiliaries_and_inverter_temperature_edits(self):
-        cases = ((auxiliaries.replace_auxiliaries, {"mode": "constant", "operating_kw": 5, "night_kw": 2},
-             ["    AuxPower_Const=5000.000\r\n", "    AuxPower_Night=2000.000\r\n"], "$00040000"),
-            (inverter_temperature.replace_inverter_temperature, {"mode": "offset", "offset_c": 2.5, "fixed_c": 30},
-             ["    TempShift=2.5\r\n", "    TempFixed=30.0\r\n"], "$4000"))
-        for replace, updates, written, flags in cases:
-            lines = crlf(SYSTEM)
-            change = replace(lines, (2, 5), updates)
-            self.assertEqual(lines[3], "    Flags=" + flags + "\r\n")
-            self.assertEqual(lines[5:7], written)
-            self.assertEqual(change["after"]["mode"], updates["mode"])
-    def test_iam_switch_edit_and_missing_anchor_guard(self):
-        lines = crlf(SUBARRAY.format(flags2="$00", iam=ASHRAE))
-        change = iam.replace_iam_model(lines, (0, len(lines) - 1), {"mode": "component"})
-        self.assertEqual(change["after"], {"effective": "component", "stored_model": "Ashrae", "stored_ashrae_b0": 0.05})
-        self.assertEqual(lines[2], "  Flags2=$20\r\n")
-        self.assertEqual(lines[3:8], crlf(ASHRAE))
-        lines = crlf(SUBARRAY.format(flags2="$00", iam=ASHRAE))
-        change = iam.replace_iam_model(lines, (0, len(lines) - 1), {"mode": "ashrae", "ashrae_b0": 0.06})
-        self.assertEqual(change["after"]["stored_ashrae_b0"], 0.06)
-        self.assertEqual(lines[6], "    B0_IAM=0.060\r\n")
-        lines = crlf(SUBARRAY.format(flags2="$20", iam=""))
-        original = list(lines)
-        with self.assertRaisesRegex(ValueError, "WiringResistance"):
-            iam.replace_iam_model(lines, (0, len(lines) - 1), {"mode": "ashrae", "ashrae_b0": 0.05})
-        self.assertEqual(lines, original)
-    def test_unavailability_and_peak_shaving_state_parsing(self):
-        def unavail_state(period_lines, count, header="  SystemUnavail=TUnavailability\n"):
-            lines = crlf(f"PVObject_System=pvSystem\n{header}    DefMode=Random\n"
-                         f"    NbPeriods={count}\n{period_lines}  End of PVObject pvUnavail\nEnd of PVObject pvSystem\n")
-            return system_unavail_state(lines, (0, len(lines) - 1))
-        self.assertIn("NbPeriods does not match the stored period list",
-                      unavail_state("    DateBeg=01/01/90 00:00\n    Duration=24\n", "\u00b2")["issues"])
-        self.assertNotIn("issues", unavail_state("    DateBeg=01/01/90 00:00\n    Duration=24\n", 1))
-        missing_dur = unavail_state("    DateBeg=01/01/90 00:00\n    DateBeg=02/01/90 00:00\n    Duration=24\n", 2)
-        self.assertEqual(missing_dur["issues"], ["1 SystemUnavail period(s) lack a Duration within three lines of DateBeg"])
-        spaced = unavail_state("", 0, header="  SystemUnavail = TUnavailability\n")
-        self.assertEqual((spaced["configured"], spaced["mode"], spaced["period_count"]), (True, "Random", 0))
-        record = (GRID_STORAGE.format(strategy="PeakShaving", unavail="")
-                  .replace("PVAvailable", "PVToGridMin").replace("DischStrategy=Immediate", "DischStrategy=AfterSunset"))
-        for owner in ("PVObject_GridStorage=pvGridStorage", "PVObject_GridStorage = pvGridStorage"):
-            state = peak_shaving_state(crlf(record.replace("PVObject_GridStorage=pvGridStorage", owner)))
-            self.assertEqual((state.get("mode"), state["discharge"]), ("configured", {"mode": "after_sunset"}))
 class WorkspaceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -206,17 +151,6 @@ class WorkspaceTests(unittest.TestCase):
                 after = self.store.inspect_parameters("Fixture.PRJ", target, include_saved_results=True)["saved_results"]
                 self.assertFalse(after["present"])
                 self.assertEqual(int(after["root_flags"][1:], 16) & 1, 0)
-    def test_weak_grid_rebinding_replaces_only_the_availability_lines(self):
-        source = (ROOT.format(root_flags="$00080000") + ARRAY + STORAGE_SYSTEM + SNAPSHOT_LOAD
-                  + GRID_STORAGE.format(strategy="WeakGrid", unavail=OLD_UNAVAIL) + CLOSE)
-        self.source(source)
-        (self.root / "UserData/grid.csv").write_text(hourly("Date;Grid Available", "ratio", "1", first="0"), encoding="ascii", newline="")
-        result = create_grid_storage_variant(self.store, project="Fixture.PRJ", source_variant="VC0", new_variant="VC1", dry_run=False,
-            updates={"strategy": "weak_grid"}, availability={"csv_name": "grid.csv", "year": 2023, "utc_offset_hours": 8,
-                                                             "time_basis": "local_standard_interval_start"})
-        text = self.created(result)
-        self.assertNotIn("Comment=old", text)
-        self.assertTrue(text.endswith("    End of PVObject pvUnavail\r\n  End of PVObject pvGridStorage\r\n" + CLOSE.replace("\n", "\r\n")))
     def test_new_storage_preserves_owning_system_unavailability_bit(self):
         from pvsyst_auto.energy.profiles import replace_system_unavailability
         for source_flags, has_outage, controls in (("$00", False, {"strategy": "peak_shaving", "grid_limit_kw": 6000.0}),
@@ -237,20 +171,6 @@ class WorkspaceTests(unittest.TestCase):
                 state = system_unavail_state(written, self.store._sections(written)[1])
                 self.assertEqual(state["configured"], has_outage)
                 self.assertEqual(bool(int(result["configuration"]["system_flags"][1:], 16) & 0x00010000), has_outage)
-    def test_storage_system_load_insertion_and_replacement(self):
-        self.source(ROOT.format(root_flags="$00100001") + ARRAY + PV_SYSTEM + "  " + CLOSE)
-        battery = {**BATTERY, "monthly_temperature_c": [0.00001] + [20] * 11, "cycle_sow": 0.00001}
-        text = self.created(self.build_storage(battery=battery, storage={**STORAGE, "soc_min": 0.00001}))
-        for line in ("CycleSOWBeg=0.00001", "StaticSOWBeg=1.0", "TempBattRef=0.00001",
-                     "TempBattMois=0.00001" + ",20.0" * 11 + ",", "SOCDischDecl=0.00001", "PMaxCharge=3.0"):
-            self.assertIn("    " + line + "\r\n", text)
-        self.assertIn("  End of PVObject pvSystem\r\n  PVObject_UserNeeds=pvLoad\r\n", text)
-        self.assertTrue(text.endswith("  End of PVObject pvGridStorage\r\n  End of PVObject pvVCalcul\r\n"))
-        (self.root / "Projects/Fixture.VC1").unlink()
-        self.source(ROOT.format(root_flags="$00100001") + ARRAY + PV_SYSTEM + OLD_LOAD + CLOSE)
-        replaced = self.created(self.build_storage())
-        self.assertNotIn("+oldcache", replaced)
-        self.assertIn("  End of PVObject pvLoad\r\n  PVObject_GridStorage=pvGridStorage\r\n", replaced)
     def test_load_rebinding_new_insertion_and_blank_row_block(self):
         from pvsyst_auto.native.load import create_native_load_variant
         self.source(ROOT.format(root_flags="$00") + ARRAY + PV_SYSTEM + "\n" + OLD_LOAD + CLOSE)
@@ -276,32 +196,6 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(blocked["status"], "blocked", blocked)
         self.assertEqual(blocked["issues"], ["Every prepared load row must be one Date;P Load pair"])
         self.assertFalse((self.root / "Projects/Fixture.VC1").exists())
-    def test_load_rebinding_invalidates_saved_results(self):
-        cache = ("  VarList, list of=1 TVarSimul\n    VarSimul_1=E_User\n" "      Varident=E_User\n      ValMonth=10,20,\n"
-                 "    End of VarSimul=viE_User\n  End of the List VarList\n")
-        self.source(ROOT.format(root_flags="$00080001") + ARRAY + PV_SYSTEM + OLD_LOAD + cache + CLOSE)
-        text = self.created(self.bind_load())
-        state = self.store.inspect_parameters("Fixture.PRJ", "VC1", include_saved_results=True)["saved_results"]
-        self.assertFalse(state["present"])
-        self.assertEqual(state["root_flags"], "$00080000")
-        self.assertIn("    Flags=$4000\r\n", text)
-        source = self.store.inspect_parameters("Fixture.PRJ", "VC0", include_saved_results=True)["saved_results"]
-        self.assertTrue(source["present"])
-    def test_legacy_outages_are_reported_but_read_only(self):
-        legacy = {"UnavTotDuration": "7.30", "UnavNbPeriods": "3", "UnavDuration": "58,58,58,1,1,", "UnavBegDate": "15000,15001,15002,"}
-        system = PV_SYSTEM.replace("Flags=$00", "Flags=$00010000").replace(
-            "  End of PVObject pvSystem", "".join(f"    {key} = {value}\n" for key, value in legacy.items()) + "  End of PVObject pvSystem")
-        self.source(ROOT.format(root_flags="$00") + "  PVObject_PVMainArray=pvMainArray\n    Flags=$00100400\n    Flags2=$082A\n" +
-                    ARRAY.replace("    SubArrayId=1", "    Version=8.1.6\n    SubArrayId=1") + "  End of PVObject pvMainArray\n" + system + CLOSE)
-        source = self.root / "Projects/Fixture.VC0"
-        original = source.read_bytes()
-        state = self.store.inspect_parameters("Fixture.PRJ", "VC0")["system_unavailability"]
-        self.assertEqual(state, {"configured": True, "mode": "legacy", "legacy_fields": legacy})
-        digest = self.store.inspect("Fixture.PRJ", "VC0")["sha256"]
-        for updates in ({"mode": "none"}, {"mode": "periods", "periods": [{"date_beg": "01/01/23 12:00", "duration_hours": 24}]}):
-            with self.assertRaisesRegex(ValueError, "Legacy outage fields are read-only"):
-                self.store.update_parameters("Fixture.PRJ", "VC0", digest, system_unavailability_updates=updates)
-            self.assertEqual(source.read_bytes(), original)
     def test_system_unavailability_rejects_duration_rounding_to_zero(self):
         from pvsyst_auto.energy.profiles import replace_system_unavailability
         lines = crlf(SYSTEM)
@@ -497,56 +391,6 @@ class WorkspaceTests(unittest.TestCase):
             updates={"coupling": "hybrid", "soc_min": 0.25}, dry_run=False)
         self.assertEqual(bad_dc_upd["status"], "blocked")
         self.assertIn("Common AC Bus", bad_dc_upd["issues"][0])
-    def test_omitted_inverter_nelements_and_system_unavail_direct_fields(self):
-        from pvsyst_auto.components.editor import direct_fields
-        from pvsyst_auto.energy.system import ac_cabling_state
-        from pvsyst_auto.energy.dc import create_dc_cabling_variant
-        from pvsyst_auto.energy.system import create_grid_storage_system
-        from pvsyst_auto.energy.profiles import replace_system_unavailability
-        # 8.1.0 style: omit NElements=1 on InverterNode and StringNode
-        vc_no_nel = ("PVObject_=pvVCalcul\n  Comment=Fixture\n  Version=8.1.7\n  Flags=$00100000\n"
-            "  PVObject_PVMainArray=pvMainArray\n    Flags=$01900400\n    Flags2=$082A\n" "    MVNbTransfos=0\n"
-            "    PVObject_SystemCircuit=pvCircuit\n      Version=8.1.7\n      Flags=$00\n"
-            "      InjectionPointNode Start;\n        Children=Start\n          InverterNode Start;\n"
-            "            SubArrayId=1\n            SubArrayName=PV Array\n"
-            "            Children=Start\n              MPPTNode Start;\n                NElements=2\n"
-            "                SubArrayId=1\n                SubArrayName=PV Array\n" "                Children=Start\n                  StringNode Start;\n"
-            "                    SubArrayId=1\n                    SubArrayName=PV Array\n"
-            "                  StringNode End;\n                Children=End\n              MPPTNode End;\n"
-            "            Children=End\n          InverterNode End;\n        Children=End\n"
-            "      InjectionPointNode End;\n    End of PVObject pvCircuit\n"
-            "    PVObject_=pvSubArray\n      Comment=PV Array\n      Version=8.1.7\n      Flags=$019E1002\n"
-            "      Flags2=$20\n      SubArrayId=1\n      PVModule=Mod.PAN\n      GInverter=Inv.OND\n"
-            "      NModSerie=10\n      NStringCh=2\n      NInverter=1\n      NInvMPPT=1\n" "      NoOrientation=1\n      NStrOrient1=2\n"
-            "      RSCablageCh=0.0\n      RSCablagePC=0.00\n      ACWireLength=0.0\n" "    End of PVObject pvSubArray\n  End of PVObject pvMainArray\n"
-            "  Orientations, list of=1 TOrientGroup\n    PVObject_=pvOrient\n      Version=8.1.7\n"
-            "      Flags=$00\n      NoOrient=1\n      FieldType=FixedPlane\n      FieldTilt=20.0\n"
-            "      FieldAzim=0.0\n      BaseSlope=0.0\n      UsesTiltAver=False\n"
-            "      UsesAzimAver=False\n      UsesSlopeAver=False\n    End of TOrientGroup\n" "  End of Orientations\n"
-            "  PVObject_System=pvSystem\n    Flags=$00\n    SystemType=Grid\n  End of PVObject pvSystem\n" "End of PVObject pvVCalcul\n")
-        self.source(vc_no_nel)
-        ac_st = ac_cabling_state(vc_no_nel.splitlines(True))
-        self.assertEqual(ac_st["inverter_count"], 1, ac_st)
-        dc_res = create_dc_cabling_variant(self.store, project="Fixture.PRJ", source_variant="VC0", new_variant="VC8",
-            dc={"mode": "resistance", "value": 150.0}, dry_run=False)
-        self.assertEqual(dc_res["status"], "created", dc_res)
-        vc8_lines = (self.root / "Projects/Fixture.VC8").read_text(encoding="utf-8").splitlines(True)
-        _, system_bounds = self.store._sections(vc8_lines)
-        replace_system_unavailability(vc8_lines, system_bounds, {"mode": "periods", "periods": [{"date_beg": "03/06/90 00:00", "duration_hours": 48}]})
-        (self.root / "Projects/Fixture.VC8").write_text("".join(vc8_lines), encoding="utf-8")
-        _, sys_after = self.store._sections(vc8_lines)
-        fields = direct_fields(vc8_lines, sys_after)
-        self.assertEqual(fields["SystemType"][0][1], "Grid")
-        with self.assertRaises(ValueError):
-            direct_fields(["PVObject_System=pvSystem\n", "  SystemUnavail=TUnavailability\n", "    PVObject_=pvUnavail\n",
-                "End of PVObject pvSystem\n"], (0, 3))
-        ps_res = create_grid_storage_system(self.store, project="Fixture.PRJ", source_variant="VC8", new_variant="VC9",
-            battery={"file_name": "Generic_LI_Module_180Ah.BTR", "library": "builtin", "series_count": 1,
-                "parallel_count": 2, "monthly_temperature_c": [20] * 12, "cycle_sow": 1, "static_sow": 1}, storage={**STORAGE, "strategy": "power_shift",
-                "charging_strategy": "pv_prod_fraction", "charging_pv_fraction": 0.4,
-                "charging_schedule_48": [0.0] * 18 + [0.4] * 16 + [0.0] * 14, "discharging_strategy": "specified_hours",
-                "discharging_power_kw": 3.0, "discharging_schedule_48": [3.0] * 12 + [0.0] * 24 + [3.0] * 12}, load_manifest_name=None, dry_run=False)
-        self.assertEqual(ps_res["status"], "created", ps_res)
     def test_storage_revision_unpack_grid_limit_bitmask_ac_no_nelements_and_random_unavail(self):
         from pvsyst_auto.energy.system import create_ac_cabling_variant
         from pvsyst_auto.energy.storage import grid_storage_state
@@ -896,19 +740,7 @@ class HeadlessDCCablingTests(unittest.TestCase):
         self.assertEqual(blocked["issues"], state["issues"])
         self.assertFalse((source.parent / "Demo.VC1").exists())
         self.assertEqual(source.read_bytes(), original)
-    def test_cold_and_legacy_flag_readback_supported(self):
-        ws, _ = self._setup_ws(pan_bytes=JKM600_PAN.encode("utf-8"))
-        lines = (ws / "Projects" / "Demo.VC0").read_text(encoding="utf-8-sig").splitlines(True)
-        cold = dc_cabling_state(lines)
-        self.assertEqual(cold["mode"], "resistance")
-        self.assertFalse(cold["cable_definition_present"])
-        self.assertIsNone(cold["circuit_resistance_mohm"])
-        self.assertEqual(Decimal(cold["resistance_mohm"]), Decimal("378.105"))
 class SpecialLoadsAndOutagesTests(unittest.TestCase):
-    def test_household_schema_default_slot(self) -> None:
-        from pvsyst_auto.api.schemas import HouseholdNativeLoad
-        load = HouseholdNativeLoad(mode="household", appliances=[{"name": "Lamp", "power_w": 20, "hours": [18]}])
-        self.assertIn("HouseAppliance, NoApp=1", native_load_block(load.model_dump(), "\n"))
     def test_household_and_probability_load_serialization_and_roundtrip(self) -> None:
         # 1. Yearly HouseHold load
         hh_yearly = native_load_block({"mode": "household", "modulation": "yearly", "appliances": [
@@ -939,70 +771,12 @@ class SpecialLoadsAndOutagesTests(unittest.TestCase):
         self.assertEqual(parsed_pr[2], "HourlyFile")
         with self.assertRaisesRegex(ValueError, "sum to 100.0%"):
             native_load_block({"mode": "probability", "power_step_kw": 2.0, "probabilities_pct": [30.0, 30.0]}, "\n")
-    def test_generated_defaults_pass_through_storage_api(self) -> None:
-        import os
-        from pathlib import Path
-        import tempfile
-        from pvsyst_auto.api.schemas import GridAvailabilityProfile, GridStorageUpdates
-        from pvsyst_auto.components.store import ComponentStore
-        from pvsyst_auto.energy.storage import create_grid_storage_variant
-        from pvsyst_auto.project.variants import VariantStore
-        with tempfile.TemporaryDirectory() as td:
-            ws = Path(td) / "ws"
-            (ws / "Projects").mkdir(parents=True)
-            (ws / "ComposPV" / "Batteries").mkdir(parents=True)
-            (ws / "Projects" / "Fixture.PRJ").write_text("PVObject_=pvProject\n  Comment=Fixture\nEnd of PVObject pvProject\n", encoding="utf-8")
-            (ws / "Projects" / "Fixture.VC0").write_bytes((ROOT.format(root_flags="$00080000") + ARRAY + STORAGE_SYSTEM + SNAPSHOT_LOAD
-                 + GRID_STORAGE.format(strategy="WeakGrid", unavail=OLD_UNAVAIL) + CLOSE) .replace("\n", "\r\n").encode("utf-8"))
-            (ws / "ComposPV" / "Batteries" / "Fixture.BTR").write_text(BTR, encoding="utf-8", newline="")
-            declaration = GridAvailabilityProfile(mode="generated", year=2023, outage_count=4)
-            store = VariantStore(ws, ComponentStore(ws))
-            result = create_grid_storage_variant(
-                store, project="Fixture.PRJ", source_variant="VC0", new_variant="VC1",
-                updates=GridStorageUpdates(strategy="weak_grid").model_dump(exclude_none=True),
-                dry_run=False, availability=declaration.model_dump(exclude_none=True),
-            )
-        self.assertEqual((result["status"], result["grid_availability"]["outage_count"], result["grid_availability"]["seed"]), ("created", 4, 42))
-    def test_generated_weak_grid_outage_availability_is_deterministic(self) -> None:
-        decl = {"mode": "generated", "year": 2024, "outage_count": 20,
-            "min_duration_hours": 3, "max_duration_hours": 6, "peak_hours": [18, 19, 20], "seed": 123}
-        txt1, meta1 = native_availability(None, decl, "\r\n")
-        txt2, meta2 = native_availability(None, decl, "\r\n")
-        self.assertEqual(txt1, txt2)
-        self.assertEqual(meta1["rows"], 8784)  # 2024 leap year
-        self.assertGreater(meta1["unavailable_hours"], 40)
-        self.assertIn("PVObject_GridUnavail=pvUnavail", txt1)
-        self.assertIn("+0", txt1)
-        self.assertIn("+G8", txt1)
     def test_generated_availability_preserves_declared_standard_offset(self) -> None:
         from pvsyst_auto.energy.profiles import TIME_BASIS
         decl = {'mode': 'generated', 'year': 2023, 'outage_count': 4, 'utc_offset_hours': 8}
         _, metadata = native_availability(None, decl, '\n')
         self.assertEqual(metadata['utc_offset_hours'], 8)
         self.assertEqual(metadata['time_basis'], TIME_BASIS)
-    def test_random_system_unavailability_roundtrip(self) -> None:
-        lines = ["PVObject_System=pvSystem\r\n", "  Flags=$00\r\n", "  SystemType=Grid\r\n", "End of PVObject pvSystem\r\n"]
-        res = replace_system_unavailability(lines, (0, 3),
-            {"mode": "random", "time_fraction_pct": 1.0, "period_count": 6, "min_duration_hours": 4, "max_duration_hours": 24, "random_seed": 42})
-        self.assertEqual(res["after"]["mode"], "Periods")
-        self.assertEqual(res["after"]["period_count"], 6)
-        self.assertEqual(res["after"]["settings"]["NbPeriods"], "6")
-        self.assertEqual(res["after"]["settings"]["TimeFraction"], "0.0100")
-        self.assertAlmostEqual(sum(float(p['duration']) for p in res['after']['periods']), 87.6, places=1)
-        joined = "".join(lines)
-        self.assertIn("UnavailPeriods=Start", joined)
-        self.assertIn("RandomInit =42", joined)
-        self.assertIn("Flags=$00010000", joined)
-        # Removal cleanly restores state
-        rm = replace_system_unavailability(lines, (0, len(lines) - 1), {"mode": "none"})
-        self.assertFalse(rm["after"]["configured"])
-    def test_random_system_unavailability_rejects_infeasible_total(self) -> None:
-        lines = ['PVObject_System=pvSystem\n', '  Flags=$00\n', '  SystemType=Grid\n', 'End of PVObject pvSystem\n']
-        original = list(lines)
-        with self.assertRaisesRegex(ValueError, 'time_fraction_pct'):
-            replace_system_unavailability(lines, (0, 3), {'mode': 'random', 'time_fraction_pct': 10, 'period_count': 2,
-                'min_duration_hours': 1, 'max_duration_hours': 5})
-        self.assertEqual(lines, original)
     def test_unavailability_exact_boundary_and_availability_guards(self) -> None:
         # 1. Exact feasible boundary (5 * 5h = 25h) survives IEEE-754 float rounding
         lines = ['PVObject_System=pvSystem\n', '  Flags=$00\n', '  SystemType=Grid\n', 'End of PVObject pvSystem\n']

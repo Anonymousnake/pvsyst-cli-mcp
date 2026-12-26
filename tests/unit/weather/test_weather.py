@@ -172,32 +172,6 @@ class WeatherTests(unittest.TestCase):
                 r = self.inspect(text)
                 self.assertFalse(r["valid"])
                 self.assertIn(expected, " ".join(r["issues"]))
-    def test_metadata_year_and_reordered_columns_with_optional_weather(self):
-        original = list(csv.reader(io.StringIO(weather_text()), delimiter=";"))
-        output = io.StringIO()
-        writer = csv.writer(output, delimiter=",", lineterminator="\n")
-        header_index = next(i for i, row in enumerate(original) if row[0] == "Year")
-        writer.writerows(original[:header_index])
-        writer.writerow(["#Year", "2023"])
-        writer.writerow(["Hour", "Day", "Month", "Tamb", "GHI", "DHI", "WindVel", "RH"])
-        writer.writerow(["", "", "", "deg.C", "W/m2", "W/m2", "m/s", "%"])
-        writer.writerows([[row[3], row[2], row[1], row[5], row[4], row[6], 2, 50] for row in original[header_index + 2:]])
-        r = self.inspect(output.getvalue())
-        self.assertTrue(r["valid"])
-        self.assertEqual(r["expected_year"], 2023)
-        bad_rh = self.inspect(output.getvalue().replace(",2,50\n", ",2,101\n"))
-        self.assertFalse(bad_rh["valid"])
-        self.assertEqual((bad_rh["issue_count"], len(bad_rh["issues"]), bad_rh["issues_truncated"]), (8760, 50, True))
-    def test_unknown_units_do_not_produce_mislabeled_temperature_or_energy(self):
-        source = weather_text()
-        r = self.inspect(source.replace("W/m2;deg.C;W/m2", "kWh/m2;degF;W/m2"))
-        self.assertFalse(r["valid"])
-        self.assertIsNone(r["months"][0]["GHI"]["observed_kwh_m2"])
-        self.assertIsNone(r["months"][0]["Tamb"]["observed_mean_degC"])
-        bad_step = self.inspect(self._head_slice(source).replace("#Time step;Hour", "#Time step;Day"))
-        self.assertFalse(bad_step["valid"])
-        self.assertIn("#Time step must be Hour", " ".join(bad_step["issues"]))
-        self.assertIsNone(bad_step["months"][0]["GHI"]["observed_kwh_m2"])
     def test_explicit_time_shift_reference_poa_and_missing_diffuse(self):
         source = weather_text()
         for tag in ("#Hour Shift;1", "#Time Shift;30", "#Time reference;UT"):
@@ -222,41 +196,6 @@ class WeatherTests(unittest.TestCase):
         self.assertFalse(r["raw_hourly_coverage_complete"])
         invalid = self.inspect(source.replace("2023;1;1;0", "2023;2;29;0", 1))
         self.assertEqual(invalid["invalid_dates"], 1)
-    def test_change_during_inspection_large_input_mcp_and_expected_year(self):
-        head = self._head_slice(weather_text())
-        self.path.write_text(head, encoding="utf-8")
-        raw = self.path.read_bytes()
-        with patch.object(pvsyst_weather, "read_bytes", side_effect=[raw, raw + b"\n"]):
-            with self.assertRaisesRegex(ValueError, "changed during"): inspect_weather_csv(self.path)
-        with patch.object(pvsyst_weather, "MAX_BYTES", 100):
-            with self.assertRaisesRegex(ValueError, "reader limit"): inspect_weather_csv(self.path)
-        self.path.write_text(weather_text(), encoding="utf-8")
-        self.assertTrue(inspect_weather_csv(self.path, 2023)["valid"])
-        for year in (True, 0, 9999, "2023", 2023.0):
-            with self.subTest(expected_year=year):
-                with self.assertRaises(ValueError): inspect_weather_csv(self.path, year)
-    def test_trailing_delimiters_and_nonempty_trailing_cells(self):
-        plain = self._plain_2023
-        for sep in (";", ","):
-            with self.subTest(separator=sep):
-                trailed = "".join(line + sep + "\n" for line in weather_text(2023, sep).splitlines())
-                report = self.inspect(trailed)
-                self.assertIs(report["valid"], True, report["issues"])
-                self.assertEqual((report["units"], report["ignored_columns"], report["months"], report["metadata"]), (plain["units"], [], plain["months"], plain["metadata"]))
-                if sep == ",":
-                    rows = list(normalized_rows(self.path, report))
-                    self.assertEqual((len(rows), rows[6]), (8760, (datetime(2023, 1, 1, 6), 100.0, 50.0, 20.0)))
-        data_only = "".join(line + (";" if line[:1].isdigit() else "") + "\n" for line in weather_text(2023).splitlines())
-        data_report = self.inspect(data_only)
-        self.assertIs(data_report["valid"], True, data_report["issues"])
-        self.assertEqual(data_report["rows"], 8760)
-        head = self._head_slice(weather_text(2023))
-        with self.assertRaisesRegex(ValueError, "distinct nonempty column names"): self.inspect(head.replace("Year;Month;", "Year;;Month;"))
-        with self.assertRaisesRegex(ValueError, "Unit row must have one cell"):
-            self.inspect(head.replace(";deg.C;W/m2\n", ";deg.C;W/m2;m/s\n").replace("GHI;Tamb;DHI\n", "GHI;Tamb;DHI;\n"))
-        extra = self.inspect(weather_text(2023).replace("2023;1;1;6;100.0;20;50.0\n", "2023;1;1;6;100.0;20;50.0;7\n"))
-        self.assertIs(extra["valid"], False)
-        self.assertIn("data width differs", " ".join(extra["issues"]))
     def test_prepare_weather_provenance_review_and_failure(self):
         self.path.write_text(weather_text(year=2020).replace("#Country;Test", "#Country;China"), encoding="utf-8-sig")
         raw = self.path.read_bytes()
@@ -592,60 +531,6 @@ class AcquisitionTests(unittest.TestCase):
                        timezone_name="Asia/Shanghai", altitude=49.0, dry_run=False)
         options.update(overrides)
         with patch.object(acquisition, "_provider_get", provider_callable): return download_weather(workspace or self.workspace, **options)
-    def test_provider_read_and_decode_failures_become_acquisition_errors(self):
-        def response(read_effect):
-            stream = MagicMock()
-            stream.__enter__.return_value.read.side_effect = read_effect
-            return stream
-        for effect, message in ((http.client.IncompleteRead(b"{"), "transport failure"), (ConnectionResetError("reset by peer"), "transport failure"),
-                                ([b"\xff\xfe", b""], "invalid UTF-8")):
-            with self.subTest(message=message, effect=type(effect).__name__):
-                with patch.object(acquisition.urllib.request, "urlopen", return_value=response(effect)):
-                    with self.assertRaisesRegex(WeatherAcquisitionError, message): acquisition._provider_get(acquisition.ARCHIVE_URL, {"x": 1})
-    def test_provider_body_deadline_prompt_read_and_bounded_sockets(self):
-        slow = FakeResponse([b"{"] + [b" "] * 9 + [b"}"])
-        with patch.object(acquisition.urllib.request, "urlopen", return_value=slow), \
-                patch.object(acquisition, "time", SteppingClock(100.0), create=True):
-            with self.assertRaisesRegex(WeatherAcquisitionError, "request deadline"): acquisition._provider_get(acquisition.ARCHIVE_URL, {"x": 1})
-        self.assertTrue(slow.chunks, "the read must stop before the body is exhausted")
-        prompt = FakeResponse([b'{"ok": ', b"true}"])
-        with patch.object(acquisition.urllib.request, "urlopen", return_value=prompt), \
-                patch.object(acquisition, "time", SteppingClock(0.0), create=True):
-            payload, raw, _url = acquisition._provider_get(acquisition.ARCHIVE_URL, {"x": 1})
-        self.assertEqual((payload, raw), ({"ok": True}, '{"ok": true}'))
-        body = json.dumps({"hourly": list(range(5000))}).encode()
-        framed = (b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body)) + body
-        chunked = (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + b"".join(b"%x\r\n%s\r\n" % (len(part), part) for part in (body[:7000], body[7000:]))
-                   + b"0\r\n\r\n")
-        for framing, raw in (("Content-Length", framed), ("chunked", chunked)):
-            with self.subTest(framing=framing):
-                response = http.client.HTTPResponse(FakeSocket(raw))
-                response.begin()
-                self.assertEqual(acquisition._read_bounded(response, deadline=float("inf")), body)
-    def test_search_locations_returns_candidates_without_hashes(self):
-        with patch.object(acquisition, "_provider_get", fake_provider()): result = search_locations("Beijing", country_code="CN")
-        self.assertEqual(result["status"], "ready")
-        self.assertEqual(result["candidate_count"], 2)
-        self.assertTrue(result["ambiguous"])
-        self.assertTrue(result["selection_required"])
-        self.assertEqual([item["location_id"] for item in result["candidates"]], [1816670, 8404324])
-        self.assertEqual(result["candidates"][0]["timezone_name"], "Asia/Shanghai")
-        self.assertEqual(result["candidates"][0]["country_code"], "CN")
-        self.assertEqual(collected_keys(result) & set(HASH_KEYS), set())
-    def test_search_locations_empty_and_http_error(self):
-        with patch.object(acquisition, "_provider_get", fake_provider(search={})): empty = search_locations("Nowhere")
-        self.assertEqual((empty["status"], empty["candidates"], empty["selection_required"]), ("blocked", [], True))
-        self.assertIn("no geocoding candidate", empty["issues"][0])
-        for bad_results in ({}, False, 0, ""):
-            with self.subTest(bad_results=bad_results), \
-                    patch.object(acquisition, "_provider_get", fake_provider(search={"results": bad_results})):
-                malformed = search_locations("Nowhere")
-            self.assertEqual(malformed["status"], "blocked")
-            self.assertEqual(malformed["issues"], ["provider returned a non-list geocoding result set"])
-        failure = WeatherAcquisitionError("HTTP 429 from geocoding-api.open-meteo.com: slow down")
-        with patch.object(acquisition, "_provider_get", fake_provider(error=failure)): failed = search_locations("Beijing")
-        self.assertEqual(failed["status"], "blocked")
-        self.assertIn("HTTP 429", failed["issues"][0])
     def test_dry_run_plan_standard_offsets_ignore_daylight_saving(self):
         cases = (("Asia/Shanghai", "CN", 2024, 8, 8784, True, ["2023-12-31T16:00:00Z", "2024-12-31T16:00:00Z"]),
             ("Pacific/Honolulu", "US", 2023, -10, 8760, False, ["2023-01-01T10:00:00Z", "2024-01-01T10:00:00Z"]),
@@ -686,82 +571,6 @@ class AcquisitionTests(unittest.TestCase):
                 result = self.run_download(fake_provider(), dry_run=True, **overrides)
                 self.assertEqual(result["status"], "blocked")
                 for snippet in snippets: self.assertIn(snippet, result["issues"][0])
-    def test_unknown_iana_zone_and_missing_tzdata(self):
-        unknown = self.run_download(fake_provider(), dry_run=True, timezone_name="Mars/Olympus")
-        self.assertEqual(unknown["status"], "blocked")
-        self.assertIn("unknown IANA zone", unknown["issues"][0])
-        with patch.object(acquisition, "_have_timezone_database", lambda: False), \
-                patch.object(acquisition, "ZoneInfo", side_effect=ZoneInfoNotFoundError("no zone data")):
-            missing = self.run_download(fake_provider(), dry_run=True, timezone_name="Asia/Shanghai")
-        self.assertEqual(missing["status"], "blocked")
-        self.assertIn("no IANA time zone database", missing["issues"][0])
-    def test_geocoding_location_id_resolution_and_preflight(self):
-        resolved = self.run_download(fake_provider(), dry_run=True, location_id=1816670, latitude=None, longitude=None, site_name="",
-                                     country_code="", timezone_name="", altitude=None)
-        self.assertEqual((resolved["status"], resolved["location"]["location_id"], resolved["location"]["elevation_m"]), ("ready", 1816670, 49.0))
-        self.assertIn("geocoding", resolved["location"]["evidence"]["coordinates"])
-        conflict = self.run_download(fake_provider(), dry_run=True, location_id=1816670, latitude=None, longitude=None, site_name="",
-                                     country_code="US", timezone_name="", altitude=None)
-        self.assertEqual(conflict["status"], "blocked")
-        self.assertIn("contradicts the geocoded ISO code", conflict["issues"][0])
-        base = geocoding_search_payload()["results"][0]
-        for overrides, msg in (({"id": 999999}, "refusing to use a different place"), ({"latitude": 95.0}, "is outside -90..90"),
-            ({"country_code": "USA"}, "is not an uppercase ISO alpha-2 code"),):
-            with self.subTest(overrides=overrides):
-                res = self.run_download(fake_provider(single=dict(base, **overrides)), dry_run=True, location_id=1816670, latitude=None, longitude=None,
-                                        site_name="", country_code="", timezone_name="", altitude=None)
-                self.assertEqual(res["status"], "blocked")
-                self.assertIn(msg, res["issues"][0])
-    def test_explicit_location_validation_and_coordinate_bounds(self):
-        for overrides, snippets in (({"location_id": 1816670}, ("not both",)), ({"timezone_name": ""}, ("timezone_name", "nothing is inferred")),
-            ({"site_name": "x" * 201}, ("1..200 printable UTF-8 bytes",)), ({"site_name": "two\nlines"}, ("1..200 printable UTF-8 bytes",)),
-            ({"site_name": ""}, ("explicit coordinates require",)), ({"latitude": 91.0}, ("latitude must lie",)), ({"longitude": 181.0}, ("longitude must lie",)),
-            ({"temperature_method": "instant"}, ("temperature_method",)),):
-            with self.subTest(overrides=overrides):
-                result = self.run_download(fake_provider(), dry_run=True, **overrides)
-                self.assertEqual(result["status"], "blocked")
-                for snippet in snippets: self.assertIn(snippet, result["issues"][0])
-    def test_era5_and_prepared_year_bounds_block_before_request(self):
-        provider = MagicMock(side_effect=fake_provider())
-        for year, dry_run in ((1940, True), (1950, True), (1968, False)):
-            with self.subTest(year=year, dry_run=dry_run):
-                result = self.run_download(provider, year=year, dry_run=dry_run)
-                self.assertEqual(result["status"], "blocked", result)
-                self.assertIn("1969..2068", result["issues"][0])
-                self.assertIn("two-digit", result["issues"][0])
-        too_old = self.run_download(provider, year=1939, dry_run=True)
-        self.assertEqual(too_old["status"], "blocked")
-        self.assertIn("1940..2068", too_old["issues"][0])
-        self.assertEqual(provider.call_count, 0)
-        self.assertEqual(list((self.workspace / "Meteo").iterdir()), [])
-        self.assertEqual(list((self.workspace / "Results").iterdir()), [])
-        self.assertEqual(self.run_download(provider, year=1969, dry_run=True)["status"], "ready")
-    def test_unpublished_year_and_era5_lag_block_before_request(self):
-        provider = MagicMock(side_effect=fake_provider())
-        future = datetime.now(timezone.utc).year + 1
-        res_future = self.run_download(provider, year=future, csv_name="future.csv", dry_run=True)
-        self.assertEqual(res_future["status"], "blocked")
-        self.assertIn("not fully published", res_future["issues"][0])
-        early = frozen_datetime(datetime(2026, 1, 3, 12, tzinfo=timezone.utc))
-        with patch.object(acquisition, "datetime", early):
-            for dry_run in (True, False):
-                with self.subTest(dry_run=dry_run):
-                    res = self.run_download(provider, year=2025, dry_run=dry_run)
-                    self.assertEqual(res["status"], "blocked", res)
-                    self.assertIn("not fully published", res["issues"][0])
-        self.assertEqual(provider.call_count, 0)
-        self.assertEqual(list((self.workspace / "Meteo").iterdir()), [])
-        later = frozen_datetime(datetime(2026, 1, 7, 12, tzinfo=timezone.utc))
-        with patch.object(acquisition, "datetime", later): self.assertEqual(self.run_download(provider, year=2025, dry_run=True)["status"], "ready")
-    def test_number_text_never_writes_negative_zero(self):
-        for value in (-1e-7, -4e-7, -0.0, 0, 1e-7):
-            with self.subTest(value=value): self.assertEqual(acquisition._number_text(value), "0")
-        self.assertEqual(acquisition._number_text(-1.5), "-1.5")
-        self.assertEqual(acquisition._number_text(2.000001), "2.000001")
-        site = {"name": "Equator", "country_code": "EC", "latitude": -1e-7, "longitude": -78.5, "elevation_m": 2850.0}
-        text = acquisition._standard_csv_text([(datetime(2024, 1, 1), 0.0, 0.0, -2e-7)], site=site, year=2024, offset_hours=-5)
-        self.assertIn("#Latitude;0\n", text)
-        self.assertTrue(text.endswith("2024;1;1;0;0;0;0\n"), text)
     def test_execution_writes_csv_endpoint_mean_and_manifest_without_hashes(self):
         result = self.run_download(fake_provider())
         self.assertEqual((result["status"], result["stage"], result["raw_preserved"]), ("prepared", "done", True))
@@ -787,67 +596,6 @@ class AcquisitionTests(unittest.TestCase):
         self.assertEqual(manifest["created_files"]["csv"]["rows"], 8784)
         self.assertEqual(manifest["created_files"]["manifest"], {"name": "beijing_2024_acquisition.json"})
         self.assertEqual(manifest, result)
-    def test_execution_creates_folders_while_plan_never_does(self):
-        with tempfile.TemporaryDirectory() as raw:
-            workspace = Path(raw)
-            plan = self.run_download(fake_provider(), workspace=workspace, dry_run=True)
-            self.assertEqual((plan["status"], list(workspace.iterdir())), ("ready", []))
-            executed = self.run_download(fake_provider(), workspace=workspace, dry_run=False)
-            self.assertEqual(executed["status"], "prepared")
-            self.assertTrue((workspace / "Meteo" / "beijing_2024.csv").is_file())
-            self.assertTrue((workspace / "Results" / "beijing_2024_acquisition.json").is_file())
-            empty = self.run_download(fake_provider(), workspace=workspace, csv_name="", dry_run=True)
-            self.assertEqual((empty["status"], empty["created_files"]), ("ready", {}))
-    def test_missing_provider_hours_block_and_keep_raw_response(self):
-        missing = (datetime(2024, 6, 1, 3, 0), datetime(2024, 6, 1, 4, 0))
-        result = self.run_download(fake_provider(archive_kwargs={"missing": missing}))
-        self.assertEqual((result["status"], result["stage"], result["raw_preserved"]), ("blocked", "validation", True))
-        self.assertTrue((self.workspace / "Meteo" / "beijing_2024_openmeteo_raw.json").is_file())
-        self.assertFalse((self.workspace / "Meteo" / "beijing_2024.csv").exists())
-        self.assertIn("nothing is filled", result["issues"][0])
-        manifest_path = self.workspace / "Results" / "beijing_2024_acquisition.json"
-        self.assertTrue(manifest_path.is_file())
-        self.assertEqual(json.loads(manifest_path.read_text(encoding="utf-8")), result)
-    def test_http_failure_is_reported_as_failed(self):
-        failure = WeatherAcquisitionError("HTTP 429 from archive-api.open-meteo.com: rate limited")
-        result = self.run_download(fake_provider(error=failure))
-        self.assertEqual((result["status"], result["stage"]), ("failed", "request"))
-        self.assertIn("HTTP 429", result["issues"][0])
-        self.assertFalse(list((self.workspace / "Meteo").iterdir()))
-        manifest_path = self.workspace / "Results" / "beijing_2024_acquisition.json"
-        self.assertTrue(manifest_path.is_file())
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        self.assertEqual((manifest["status"], manifest["issues"], manifest["raw_preserved"]), ("failed", result["issues"], False))
-    def test_existing_csv_or_manifest_is_never_overwritten(self):
-        for target_rel, content, forbid_raw in (("Results/beijing_2024_acquisition.json", '{"status": "existing"}\n', False),
-            ("Meteo/beijing_2024.csv", "existing content\n", True),):
-            with self.subTest(target=target_rel), tempfile.TemporaryDirectory() as raw:
-                ws = Path(raw)
-                (ws / "Meteo").mkdir()
-                (ws / "Results").mkdir()
-                target = ws / target_rel
-                target.write_text(content, encoding="utf-8")
-                result = self.run_download(fake_provider(), workspace=ws)
-                self.assertEqual(result["status"], "blocked")
-                self.assertIn("refusing to overwrite", result["issues"][0])
-                self.assertEqual(target.read_text(encoding="utf-8"), content)
-                if forbid_raw: self.assertFalse((ws / "Meteo" / "beijing_2024_openmeteo_raw.json").exists())
-    def test_provider_validation_rejects_dhi_gt_ghi_bad_unit_and_non_gmt_echo(self):
-        def bad_echo(url, params, **_kwargs):
-            payload = archive_payload(params)
-            payload["utc_offset_seconds"] = 3600
-            return payload, json.dumps(payload), url + "?" + urlencode(params)
-        cases = (("dhi_above_ghi", fake_provider(archive_kwargs={"dhi_above_ghi": True}), "exceeds global horizontal irradiance"),
-            ("bad_unit", fake_provider(archive_kwargs={"unit": "kJ/m\u00b2"}), "is not one of"), ("non_gmt", bad_echo, "did not echo the requested GMT context"),)
-        for label, provider, expected in cases:
-            with self.subTest(case=label), tempfile.TemporaryDirectory() as raw:
-                ws = Path(raw)
-                (ws / "Meteo").mkdir()
-                (ws / "Results").mkdir()
-                result = self.run_download(provider, workspace=ws)
-                self.assertEqual(result["status"], "blocked")
-                self.assertIn(expected, result["issues"][0])
-                self.assertFalse((ws / "Meteo" / "beijing_2024.csv").exists())
 OFFSET = 8
 def year_hours(year):
     return (366 if calendar.isleap(year) else 365) * 24
@@ -1085,28 +833,6 @@ class SubHourlyPipelineUnitTests(unittest.TestCase):
             # Requesting mismatched step_minutes must flag an issue
             bad = inspect_weather_csv(p_w, 2023, step_minutes=30)
             self.assertFalse(bad["valid"])
-    def test_render_mef_and_check_generated_met_for_subhourly(self):
-        mef15 = render_mef(15)
-        self.assertIn("MeasureStep=15", mef15)
-        self.assertIn("15-minute sub-hourly", mef15)
-        with self.assertRaises(ValueError): render_mef(7)
-        with tempfile.TemporaryDirectory() as tmp:
-            met = Path(tmp) / "Site_15m.MET"
-            met.write_text(
-                'PVObject_=pvMeteo\n  IsSourceUt=False\n  HourShift=0\n  TimeShift=0\n  TimeShiftTotalMin=0\n  PasAccum=15\n  VarMeteoVarAcc=SubHour\n  VarMeteoStepDuration=15\n  PVObject_SiteMet=pvSite\n    HLeg=True\n    TimeZone=1.0\n  End of PVObject pvSite\nEnd of PVObject pvMeteo' + "\n",
-                encoding="utf-8",)
-            ok = check_generated_met(met, time_zone=1.0, expected_step_minutes=15)
-            self.assertTrue(ok["valid"], ok["issues"])
-            self.assertEqual(ok["step_minutes"], 15)
-            wrong = check_generated_met(met, time_zone=1.0, expected_step_minutes=60)
-            self.assertFalse(wrong["valid"])
-    def test_build_sfi_time_step_subhour(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            sfi = Path(tmp) / "Sub15.SFI"
-            build_sfi(sfi, "all_common", time_step="subhour")
-            text = sfi.read_text(encoding="utf-8")
-            self.assertIn("TypeValW=SubHour", text)
-            with self.assertRaises(ValueError): build_sfi(Path(tmp) / "Bad.SFI", "energy", time_step="15min")
     def test_annual_summary_and_compare_native_weather_15min(self):
         with tempfile.TemporaryDirectory() as tmp:
             wcsv = Path(tmp) / "w15.csv"
@@ -1130,18 +856,6 @@ class SubHourlyPipelineUnitTests(unittest.TestCase):
             self.assertTrue(cmp["timestamps_match"])
             self.assertEqual(cmp["regular_step_minutes"], 15.0)
             self.assertAlmostEqual(cmp["signed_energy_delta_kwh_m2"]["GlobHor"], 0.0, places=6)
-    def test_summarize_results_sums_wh_and_kwh_interval_energy_directly(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            stamps = ("01/06/23 08:00", "01/06/23 08:15", "01/06/23 08:30", "01/06/23 08:45")
-            for unit, val in (("kWh", "1.0"), ("Wh", "1000.0")):
-                with self.subTest(unit=unit):
-                    csv_path = Path(tmp) / f"energy_{unit}.csv"
-                    lines = ["PVSYST 8.1.7", "date;E_Grid", f";{unit}"] + [f"{s};{val}" for s in stamps]
-                    csv_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-                    res = summarize_results(csv_path, ("E_Grid",))
-                    self.assertEqual(res["step_minutes"], 15.0)
-                    self.assertAlmostEqual(res["summary"]["E_Grid"]["energy_kwh"], 4.0, places=6)
-                    self.assertAlmostEqual(res["summary"]["E_Grid"]["observed_energy_kwh"], 4.0, places=6)
     def test_prepare_weather_blocks_utc_plus_13_in_preflight_before_writing(self):
         from pvsyst_auto.native.cli import PVsystCLI
         from pvsyst_auto.weather.preparation import prepare_weather
@@ -1280,15 +994,6 @@ class MultiProviderWeatherTests(unittest.TestCase):
                 failed = api_weather.pvsyst_acquire_weather(csv_name="chain_tmy2.csv", dry_run=False, **args)
             self.assertEqual((failed["status"], failed["stage"]), ("blocked", "preparation"))
             self.assertEqual(failed["preparation"]["issues"], ["SIT exists"])
-    def test_nasa_power_blocks_future_year_in_preflight_with_zero_requests(self):
-        future_year = datetime.now(timezone.utc).year + 1
-        with patch.object(acquisition, "_provider_get") as mock_get:
-            for dry_run in (True, False):
-                with self.subTest(dry_run=dry_run):
-                    res = self._dl("future.csv", future_year, "nasa_power", dry_run=dry_run)
-                    self.assertEqual((res["status"], res["stage"]), ("blocked", "preflight"), res)
-                    self.assertTrue(res["issues"])
-        mock_get.assert_not_called()
     def test_region_error_and_schema_expose_allowed_values(self):
         fake_exe = self.root / "PVsystCLI.exe"
         fake_exe.write_bytes(b"fake")

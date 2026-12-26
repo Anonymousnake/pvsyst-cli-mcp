@@ -219,14 +219,6 @@ class BifacialAndUtilityTests(unittest.TestCase):
         self.assertIn("FieldType=UnlimTracking", utrk["vc0_text"])
         self.assertIn("ParamOrigin=UnlimSheds", utrk["vc0_text"])
         self.assertNotIn("pvShdArrayTracking", utrk["vc0_text"])
-    def test_bifacial_sfi_var_group(self):
-        self.assertIn("bifacial", VAR_GROUPS)
-        for v in ("viGlobBak", "viGlobGnd", "viBeamBak", "viDifSBak", "viPRBifi"): self.assertIn(v, VAR_GROUPS["bifacial"])
-        sfi_path = self.root / "Models" / "bifi.SFI"
-        build_sfi(sfi_path, VAR_GROUPS["bifacial"])
-        content = sfi_path.read_text(encoding="utf-8")
-        self.assertIn("viGlobBak", content)
-        self.assertIn("viPRBifi", content)
     def test_design_flow_utility_validation_boundaries(self):
         cli = _FakeUtilityCLI(self.root)
         # ground_layout/bifacial rejected on fixed_unshaded_grid
@@ -308,25 +300,6 @@ class BifacialAndUtilityTests(unittest.TestCase):
             self.assertEqual(info_t["orientations"][0]["values"]["FieldType"], "TrackHorizNSAxis")
             self.assertEqual(info_t["orientations"][0]["values"]["MinPhi"], "-55.0")
             self.assertEqual(info_t["orientations"][0]["bifacial"]["model"], "Trackers2D")
-    def test_utility_rejects_options_unavailable_in_model_mode(self):
-        cli = _FakeUtilityCLI(self.root)
-        req = SingleDesignRequest(scope="ground_tracker", new_project="Geometry.PRJ", year=2024, target_dc_kw=100.0,
-            module={"file_name": "Lab440.PAN"}, inverter={"file_name": "Lab50.OND"},
-            weather={"mode": "existing", "sit_name": "Geneva_MN90.SIT", "met_name": "Geneva_MN90_SYN.MET"}, capacity=_capacity_spec(),
-            ground_layout={"model_mode": "3d", "shed_count": 6, "module_columns": 19}).model_dump(exclude_none=True)
-        checks = (({"electrical_effect": True}, "requires model_mode='unlimited'"),
-            ({"model_mode": "unlimited", "wind_stow": True}, "requires model_mode='3d'"))
-        for overrides, error in checks:
-            spec = {**req, "ground_layout": {**req["ground_layout"], **overrides}}
-            for tool in (prepare_design_project, simulate_design):
-                for dry_run in (True, False):
-                    with self.subTest(overrides=overrides, tool=tool.__name__, dry_run=dry_run):
-                        result = tool(cli, self.store, spec=spec, dry_run=dry_run)
-                        self.assertEqual(result["status"], "blocked")
-                        self.assertIn(error, str(result["issues"]))
-                        self.assertFalse(list((self.root / "Projects").iterdir()))
-                        self.assertFalse(list((self.root / "Results").iterdir()))
-        self.assertEqual(cli.runs, [])
     def test_partial_bifacial_edit_preserves_native_omissions_and_flags(self):
         # 1. Commercial-style shed pvBiFacial: PitchUser absent, NShedsUser=-9999, ShedTransparentFrac=0.005.
         shed_synth = synthesize_utility_project(self.store, site_name="Geneva_MN90.SIT", met_name="Geneva_MN90_SYN.MET",
@@ -387,20 +360,6 @@ class BifacialAndUtilityTests(unittest.TestCase):
                 self.assertIn("500", msg)
                 self.assertIn("228", msg)
             self.assertEqual(list((self.root / "Projects").iterdir()), [])
-    def test_variant_update_rejects_mounting_bifacial_on_monofacial_pan(self):
-        write_utf8_crlf(self.root / "ComposPV/PVmodules/Mono440.PAN", UTILITY_MONO_PAN)
-        cli = _FakeUtilityCLI(self.root, year=2024)
-        fake_cal = {"issues": [], "warnings": [], "year": 2024, "rows": 8784}
-        req = SingleDesignRequest(scope="ground_sheds", new_project="MonoShed.PRJ", year=2024, target_dc_kw=100.0,
-            tilt=20.0, azimuth=0.0, module={"file_name": "Mono440.PAN"}, inverter={"file_name": "Lab50.OND"},
-            weather={"mode": "existing", "sit_name": "Geneva_MN90.SIT", "met_name": "Geneva_MN90_SYN.MET"}, capacity=_capacity_spec(),
-            ground_layout={"model_mode": "unlimited"}).model_dump(exclude_none=True)
-        with patch("pvsyst_auto.workflows.utility.inspect_met_calendar", return_value=fake_cal):
-            prep = prepare_design_project(cli, self.store, spec=req, dry_run=False)
-        self.assertEqual(prep["status"], "prepared", prep)
-        info = self.store.inspect_parameters("MonoShed.PRJ", "VC0")
-        with self.assertRaisesRegex(ValueError, "monofacial.*bit 23"):
-            self.store.update_parameters("MonoShed.PRJ", "VC0", expected_sha256=info["sha256"], bifacial_updates={"ground_albedo": 0.30}, dry_run=True)
     def test_utility_preserves_default_loss_bits_unless_explicitly_set(self):
         # Omitted pmism_mpp / module_quality_loss keep both default bits set ($001E0002 / $001E0402).
         default_synth = synthesize_utility_project(self.store, site_name="Geneva_MN90.SIT", met_name="Geneva_MN90_SYN.MET",
@@ -436,19 +395,6 @@ class BifacialAndUtilityTests(unittest.TestCase):
         write_utf8_crlf(self.root / "Sites" / "TestSite.SIT", site_text)
         return _FakeUtilityCLI(self.root, year=2024, license_status="ACTIVATED",
             use_sfi_writer=True, site="TestSite.SIT", met="Synthetic_TestSite.MET", synthetic_met="Synthetic_TestSite.MET")
-    def test_validate_utility_spec_multi_orientation_rules(self):
-        spec = {"scope": "ground_sheds", "ground_layout": {"model_mode": "unlimited", "pitch_m": 10.0, "sub_orientations": [
-                    {"label": "South", "tilt": 25.0, "azimuth": 0.0, "weight": 0.5}, {"label": "East", "tilt": 20.0, "azimuth": -90.0, "weight": 0.3},
-                    {"label": "West", "tilt": 20.0, "azimuth": 90.0, "weight": 0.2}]}}
-        issues: list[dict] = []
-        validate_utility_spec(spec, "ground_sheds", issues)
-        self.assertEqual(issues, [])
-        bad_spec = {"scope": "ground_sheds",
-            "ground_layout": {"sub_orientations": [{"tilt": 25.0, "azimuth": 0.0, "weight": 0.5}, {"tilt": 20.0, "azimuth": 90.0, "target_dc_kw": 1000.0}],
-            }}
-        bad_issues: list[dict] = []
-        validate_utility_spec(bad_spec, "ground_sheds", bad_issues)
-        self.assertTrue(any("not a mix" in i["message"] for i in bad_issues))
     def test_prepare_and_validate_multi_orientation_ground_sheds_project(self):
         cli = self._seed_multi_orientation_assets()
         spec = {"scope": "ground_sheds", "new_project": "Hillside_3Slope.PRJ", "year": 2024,
@@ -491,22 +437,6 @@ class BifacialAndUtilityTests(unittest.TestCase):
             "target_dc_kw": 360.0, "tilt": 22.0, "azimuth": 0.0, "module": {"file_name": "TestSolar_TS600.PAN"},
             "inverter": {"file_name": "TestInv_300K.OND"}, "sizing_mode": "auto_from_components",
             "weather": {"mode": "synthetic_from_site", "sit_name": "TestSite.SIT"}}
-
-    def test_synthetic_from_site_runs_simulation_without_met(self):
-        cli = self._seed_multi_orientation_assets()
-        spec = self._synthetic_shed_spec("SynthWeather.PRJ", year=2024)
-        sim = simulate_design(cli, self.store, spec=spec, dry_run=False)
-        self.assertIn(sim["status"], ("completed", "needs_review"), sim)
-        self.assertEqual(len(cli.runs), 1)
-        call = cli.runs[0]
-        self.assertTrue(call["synthetic_weather"])
-        self.assertEqual(Path(call["site"]).name, "TestSite.SIT")
-        self.assertIsNone(call.get("met"))
-        self.assertIsNone(call.get("start_date"))
-        self.assertIsNone(call.get("end_date"))
-        prj_txt = (self.root / "Projects" / "SynthWeather.PRJ").read_text(encoding="utf-8-sig")
-        self.assertNotIn("TestSite_Synthetic.MET", prj_txt)
-        self.assertIn("MeteoFileName=", prj_txt)
 
     def test_synthetic_from_site_rebinds_prj_to_generated_met(self):
         from pvsyst_auto.project.synthesize import assert_no_pending_synthetic_bootstrap
@@ -604,24 +534,6 @@ class BifacialAndUtilityTests(unittest.TestCase):
         self.assertIsNone(cli.runs[0].get("end_date"))
         self.assertEqual(sim["metrics"]["year"], 1990)
         self.assertEqual(sim["metrics"]["requested_year"], 2025)
-
-    def test_prepare_synthetic_from_site_both_scopes(self):
-        from pvsyst_auto.project.synthesize import assert_no_pending_synthetic_bootstrap
-        cli = self._seed_multi_orientation_assets()
-        for p in (self.root / "Meteo").glob("*.MET"):
-            p.unlink()
-        for scope, prj in (("fixed_unshaded_grid", "PrepFixedSyn.PRJ"), ("ground_sheds", "PrepUtilSyn.PRJ")):
-            spec = {"scope": scope, "new_project": prj, "year": 2025,
-                "target_dc_kw": 360.0, "tilt": 22.0, "azimuth": 0.0, "module": {"file_name": "TestSolar_TS600.PAN"},
-                "inverter": {"file_name": "TestInv_300K.OND"}, "sizing_mode": "auto_from_components",
-                "weather": {"mode": "synthetic_from_site", "sit_name": "TestSite.SIT"}}
-            prep = prepare_design_project(cli, self.store, spec=spec, dry_run=False)
-            self.assertTrue(prep.get("prepared"), (scope, prep.get("issues")))
-            pp = prep["prepared_project"]
-            self.assertTrue(pp.get("synthetic_weather"))
-            self.assertTrue(pp.get("bootstrap_met"))
-            with self.assertRaises(ValueError):
-                assert_no_pending_synthetic_bootstrap(self.store, prj)
 
     def test_compact_preview_folds_rejected_templates_unless_verbose(self):
         init_full_workspace(self.root.parent)

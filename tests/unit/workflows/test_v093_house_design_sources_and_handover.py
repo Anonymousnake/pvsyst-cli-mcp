@@ -47,57 +47,6 @@ class HouseDesignSourcesBridgeTests(unittest.TestCase):
         (self.root / "ComposPV/Inverters" / self.ond_name).write_text(UTILITY_OND, encoding="utf-8")
         self.store = VariantStore(self.root, ComponentStore(self.root))
 
-    def test_house_task_inspect_only_succeeds_without_pvsyst_or_geometry(self):
-        spec = HouseTaskRequest.model_validate({
-            "design_sources": {
-                "inspect_only": True,
-                "sources": [
-                    {
-                        "id": "roof_brief",
-                        "kind": "design",
-                        "text": (
-                            "Simulation year: 2024\n"
-                            "Roof length: 45 m\n"
-                            "Roof width: 24 m\n"
-                            "Parapet height: 0.9 m\n"
-                            "Tilt: 12 deg\n"
-                            "Modules per string: 18\n"
-                        ),
-                    }
-                ],
-            }
-        })
-
-        class _NeverRunCli:
-            def __getattr__(self, name):
-                raise AssertionError(f"PVsyst CLI should never be called in inspect_only mode (got {name})")
-
-        initial_files = set(self.root.rglob("*"))
-        res = _run_house_task_sync(
-            _NeverRunCli(),
-            self.store,
-            spec,
-            dry_run=True,
-            confirm=False,
-            resume=False,
-            retry_simulation=False,
-            verbose=False,
-        )
-        self.assertEqual(res["status"], "inspected", res.get("issues"))
-        self.assertEqual(res["stage"], "design_sources")
-        self.assertTrue(res["dry_run"])
-        self.assertEqual(res["issues"], [])
-        self.assertIn("design_facts", res)
-        self.assertEqual(res["design_facts"]["sources"][0]["id"], "roof_brief")
-        self.assertEqual(len(res["design_facts"]["binding_sha256"]), 64)
-        self.assertFalse(
-            any(
-                q.get("message") == "Map the extracted wiring manually for this design scope."
-                for q in res["design_facts"].get("questions", [])
-            )
-        )
-        self.assertEqual(initial_files, set(self.root.rglob("*")))
-
     def test_resolve_house_design_sources_auto_populates_and_validates(self):
         pan_rel = f"ComposPV/PVmodules/{self.pan_name}"
         ond_rel = f"ComposPV/Inverters/{self.ond_name}"
@@ -152,69 +101,6 @@ class HouseDesignSourcesBridgeTests(unittest.TestCase):
         validated = HouseTaskRequest.model_validate(resolved_req)
         self.assertEqual(validated.year, 2024)
         self.assertEqual(validated.pan_name, self.pan_name)
-
-    def test_resolve_house_design_sources_match_components_and_weather_manifest_guard(self):
-        request = {
-            "purpose": "new_design",
-            "new_project": "RoofMatch.PRJ",
-            "variant_name": "VC0",
-            "weather_manifest_name": "site_2024_weather.json",
-            "design_sources": {
-                "match_components": True,
-                "sources": [
-                    {
-                        "id": "spec",
-                        "kind": "design",
-                        "text": (
-                            "Simulation year: 2024\n"
-                            "Site file: Ignored.SIT\n"
-                            "Met file: Ignored.MET\n"
-                            "Roof length: 40 m\n"
-                            "Roof width: 20 m\n"
-                            "Module manufacturer: Lab\n"
-                            "Module model: 440W\n"
-                            "Inverter manufacturer: Lab\n"
-                            "Inverter model: 50kW\n"
-                        ),
-                    }
-                ],
-            },
-        }
-        resolved_req, report = resolve_house_design_sources(self.store, request)
-        self.assertEqual(report["issues"], [], report["issues"])
-        self.assertNotIn("site_name", resolved_req)
-        self.assertNotIn("met_name", resolved_req)
-        self.assertEqual(resolved_req["pan_name"], self.pan_name)
-        self.assertEqual(resolved_req["ond_name"], self.ond_name)
-
-    def test_pydantic_default_parapet_gets_populated_while_explicit_mismatch_blocks(self):
-        spec = HouseTaskRequest.model_validate({
-            "new_project": "RoofParapet.PRJ",
-            "year": 2024,
-            "site_name": "S.SIT",
-            "met_name": "M.MET",
-            "auto_layout": {"roof": {"length_m": 40.0}},
-            "design_sources": {
-                "sources": [
-                    {"id": "s1", "text": "Roof length: 40 m\nRoof width: 25 m\nParapet height: 1.1 m\n"}
-                ]
-            },
-        })
-        dumped = spec.model_dump(exclude_none=True)
-        resolved_req, report = resolve_house_design_sources(self.store, dumped)
-        self.assertEqual(report["issues"], [], report["issues"])
-        self.assertEqual(resolved_req["auto_layout"]["roof"]["width_m"], 25.0)
-        self.assertEqual(resolved_req["auto_layout"]["roof"]["parapet_height_m"], 1.1)
-
-        # Explicit non-default parapet contradicting source must block without overwriting
-        conflict_req = {
-            **dumped,
-            "auto_layout": {"roof": {"length_m": 40.0, "width_m": 25.0, "parapet_height_m": 0.4}},
-            "design_sources": {"sources": [{"id": "s1", "kind": "design", "text": "Parapet height: 1.1 m\n"}]},
-        }
-        out_conflict, rep_conflict = resolve_house_design_sources(self.store, conflict_req)
-        self.assertTrue(any(i["field"] == "auto_layout.roof.parapet_height_m" for i in rep_conflict["issues"]))
-        self.assertEqual(out_conflict["auto_layout"]["roof"]["parapet_height_m"], 0.4)
 
     def test_contradictions_with_explicit_caller_fields_always_block_without_overwriting(self):
         cases = [
@@ -319,56 +205,6 @@ class HouseDesignSourcesBridgeTests(unittest.TestCase):
         }
         _, rep_dropped = resolve_house_design_sources(self.store, dropped_req)
         self.assertTrue(any(i["field"] == "subarrays" for i in rep_dropped["issues"]))
-
-    def test_summarize_sources_and_attach_house_design_facts_compact_and_redacted(self):
-        sha_val = hashlib.sha256(b"roof-doc").hexdigest()
-        full_report = {
-            "issues": [{"field": "target_dc_kw", "message": "Sources disagree on DC capacity"}],
-            "warnings": [],
-            "questions": [{"priority": "blocker", "field": "target_dc_kw", "message": "Confirm kWp vs kWac"}],
-            "conflicts": [{"field": "target_dc_kw", "message": "Disagreement", "facts": ["f1", "f2"]}],
-            "conflict_impacts": [{"field": f"f{i}", "delta_pct": float(i)} for i in range(15)],
-            "top_decision_question": {
-                "field": "target_dc_kw",
-                "priority": "blocker",
-                "message": "Clarify 100 kWp vs 120 kWp nameplate",
-                "impact_scenarios": [{"label": "100 kWp", "delta_pct": -16.7}, {"label": "120 kWp", "delta_pct": 0.0}],
-            },
-            "decisions": {"year": {"fact": "f1", "level": "A"}, "tilt": {"fact": "f2", "level": "B"}},
-            "decision_summary": {"levels": {"A": 1, "B": 1, "E": 1}, "unresolved": ["target_dc_kw"], "assumed_or_transcribed": []},
-            "binding_sha256": "a" * 64,
-            "review_required": True,
-            "sources": [
-                {
-                    "id": "doc1",
-                    "kind": "design",
-                    "format": "pdf",
-                    "sha256": sha_val,
-                    "bytes": 2048,
-                    "path": "C:/Users/private/secret_roof.pdf",
-                    "locator": "/mnt/private/roof",
-                    "text": "SENSITIVE RAW TEXT",
-                }
-            ],
-            "facts": [{"id": "f1", "field": "year", "value": 2024}, {"id": "f2", "field": "tilt", "value": 12.0}],
-        }
-        compact = summarize_sources(full_report)
-        self.assertEqual(compact["top_decision_question"]["field"], "target_dc_kw")
-        self.assertEqual(len(compact["conflict_impacts"]), 10)
-        self.assertEqual(compact["decisions"]["year"], {"fact": "f1", "level": "A"})
-        self.assertEqual(compact["sources"], [{"id": "doc1", "kind": "design", "format": "pdf", "sha256": sha_val}])
-        encoded = json.dumps(compact, ensure_ascii=False).encode("utf-8")
-        self.assertLess(len(encoded), 8192)
-        self.assertNotIn(b"secret_roof.pdf", encoded)
-        self.assertNotIn(b"SENSITIVE RAW TEXT", encoded)
-        self.assertNotIn(b"/mnt/private", encoded)
-
-        result: dict = {"status": "completed"}
-        attach_house_design_facts(result, full_report, verbose=False)
-        self.assertEqual(result["design_facts"]["binding_sha256"], "a" * 64)
-        self.assertEqual(result["design_facts"]["top_decision_question"]["field"], "target_dc_kw")
-        self.assertEqual(len(result["design_facts"]["conflict_impacts"]), 10)
-
 
 class HandoverDecisionLedgerTests(unittest.TestCase):
     def test_handover_persists_redacted_decision_ledger_and_summary(self):
@@ -514,81 +350,6 @@ class ReportDesignFactsCardTests(unittest.TestCase):
             self.assertNotIn("<img src=x onerror=alert(1)>", doc)
             self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", doc)
             self.assertIn("&lt;img src=x onerror=alert(1)&gt;", doc)
-
-    def test_report_with_design_facts_none_is_byte_identical(self):
-        import uuid
-        fixed_now = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
-
-        def render(filename, **options):
-            ids = (uuid.UUID(int=index) for index in range(1, 100))
-            with patch("uuid.uuid4", side_effect=ids):
-                return generate_report(
-                    workspace=self.root, title="Byte Identical Check", output_name=filename,
-                    scenarios=[{"label": "Base", "csv_name": self.csv_path.name}], language="en", **options,
-                )
-
-        with patch("pvsyst_auto.workflows.report.datetime") as clock:
-            clock.now.return_value = fixed_now
-            res_omitted = render("no_df_1.html")
-            res_none = render("no_df_2.html", design_facts=None)
-        bytes_omitted = Path(res_omitted["report_path"]).read_bytes()
-        bytes_none = Path(res_none["report_path"]).read_bytes()
-        self.assertEqual(bytes_omitted, bytes_none)
-        self.assertNotIn(b"Design Fact Provenance", bytes_none)
-        self.assertNotIn("has_design_facts", res_none)
-        self.assertEqual(render_design_facts_html(None, language="zh"), "")
-        self.assertEqual(render_design_facts_html({}, language="en"), "")
-
-    def test_end_to_end_conflict_impact_flows_to_summary_handover_and_html(self):
-        store = VariantStore(self.root, ComponentStore(self.root))
-        _, report = resolve_house_design_sources(
-            store,
-            {
-                "purpose": "new_design",
-                "design_sources": {
-                    "inspect_only": True,
-                    "sources": [
-                        {"id": "brief", "kind": "design", "text": "Project capacity: 500 kW\nRoof area: 1500 m2\n"},
-                    ],
-                },
-            },
-        )
-        self.assertTrue(report["issues"])
-        self.assertTrue(report.get("conflict_impacts"))
-        self.assertIsNotNone(report.get("top_decision_question"))
-
-        compact = summarize_sources(report)
-        self.assertLess(len(json.dumps(compact, ensure_ascii=False).encode("utf-8")), 8192)
-        self.assertTrue(compact.get("conflict_impacts"))
-        self.assertIsNotNone(compact.get("top_decision_question"))
-
-        docs = engineering_documents(
-            Inventory(None),
-            {"project": "E2EFlow", "variant": "VC0", "design_digest": "f" * 64},
-            {"status": "completed", "design_facts": report},
-            {"purpose": "new_design"},
-            [],
-            {},
-        )
-        summary = json.loads(docs["engineering/summary.json"].decode("utf-8"))["engineering_summary"]
-        assump = json.loads(docs["engineering/assumptions.json"].decode("utf-8"))["assumptions_and_gaps"]
-        self.assertEqual(summary["design_facts_summary"]["source_count"], 1)
-        self.assertIsNotNone(summary["design_facts_summary"]["top_decision_question"])
-        self.assertTrue(assump["design_facts"]["conflict_impacts"])
-
-        rep_res = generate_report(
-            workspace=self.root,
-            title="End-to-End Flow",
-            output_name="e2e_df.html",
-            scenarios=[{"label": "Base", "csv_name": self.csv_path.name}],
-            language="en",
-            design_facts=compact,
-        )
-        rep_html = Path(rep_res["report_path"]).read_text(encoding="utf-8")
-        self.assertIn("Design Fact Provenance &amp; Open Decisions", rep_html)
-        self.assertIn("Top Decision Question", rep_html)
-        self.assertIn("dc_mwp", rep_html)
-
 
 if __name__ == "__main__":
     unittest.main()

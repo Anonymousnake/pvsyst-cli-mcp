@@ -85,44 +85,6 @@ class Issue312RegressionsTests(unittest.TestCase):
         self.store = VariantStore(self.ws, self.comp)
         self.cli = _FakeUtilityCLI(self.ws, year=2024, nominal_dc_kw=52.8, use_sfi_writer=False)
 
-    def test_readonly_component_listing_and_dry_run_do_not_write_index_file(self) -> None:
-        index_path = self.ws / "ComposPV" / ".mcp-component-index.json"
-        self.assertFalse(index_path.exists())
-
-        res = self.comp.list("PAN")
-        self.assertEqual(res["total"], 1)
-        self.assertFalse(index_path.exists())
-
-        with patch.dict("os.environ", {"PVSYST_WORKSPACE": str(self.ws)}):
-            async def _read_comp():
-                return await api_context.mcp.read_resource("pvsyst://workspace/components")
-            raw = asyncio.run(_read_comp())
-        self.assertIn("Mono440.PAN", raw[0].content)
-        self.assertFalse(index_path.exists())
-
-        dry = prepare_design_project(
-            self.cli, self.store, dry_run=True,
-            spec={
-                "scope": "ground_sheds",
-                "new_project": "NoIdxDry.PRJ",
-                "year": 2024,
-                "target_dc_kw": 52.8,
-                "tilt": 20.0,
-                "azimuth": 0.0,
-                "module": {"file_name": "Mono440.PAN"},
-                "inverter": {"file_name": "Inv50_2MPPT.OND"},
-                "capacity": _capacity_spec(target_dc_kw=52.8),
-                "weather": {"mode": "existing", "sit_name": "Geneva_MN90.SIT", "met_name": "Geneva_MN90_SYN.MET"},
-                "ground_layout": {"model_mode": "unlimited", "pitch_m": 6.0, "shed_count": 4, "module_rows": 2, "module_columns": 15},
-            },
-        )
-        self.assertEqual(dry["status"], "ready")
-        self.assertFalse(index_path.exists())
-
-        self.comp.list("PAN", persist_index=True)
-        self.assertTrue(index_path.is_file())
-        self.assertIn("PAN", json.loads(index_path.read_text(encoding="utf-8")))
-
     def test_pvc_depth_instance_terrain_and_dxf_minsert_vertex_bounds(self) -> None:
         # 1. Deep COLLADA node nesting raises ValueError instead of RecursionError
         (self.ws / "UserData" / "deep.pvc").write_text(_nested_pvc_xml(cad_import.MAX_PVC_NODE_DEPTH + 5), encoding="utf-8")
@@ -165,42 +127,6 @@ class Issue312RegressionsTests(unittest.TestCase):
         with patch.object(dxf_import, "MAX_DXF_VERTICES", 10):
             with self.assertRaisesRegex(ValueError, "expanded vertex count"):
                 parse_ascii_dxf(self.ws, "base_over.dxf")
-
-    def test_docs_and_context_guidance_match_schemas(self) -> None:
-        root = Path(__file__).resolve().parents[3]
-        entry_map = (root / "docs" / "native-entry-map.md").read_text(encoding="utf-8")
-        tool_ref = (root / "docs" / "tool-reference.md").read_text(encoding="utf-8")
-        instructions = api_context.SERVER_INSTRUCTIONS
-        guide = api_context.WORKFLOW_GUIDE_MD
-
-        # IamUpdates actual field
-        self.assertIn("ashrae_b0", IamUpdates.model_fields)
-        self.assertIn("ashrae_b0", entry_map)
-
-        # SpectralUpdates actual fields vs removed legacy wording
-        for field_name in ("enabled", "coeff_set", "use_default_coeffs", "use_rel_hum", "coefficients"):
-            self.assertIn(field_name, SpectralUpdates.model_fields)
-            self.assertIn(field_name, entry_map)
-        self.assertNotIn('mode="first_solar"', entry_map)
-        self.assertNotIn('mode="user_monthly"', entry_map)
-
-        # OrientationConvertParams + dome + ground_dome synced in docs & context guidance
-        self.assertIn("dome", entry_map)
-        self.assertNotIn("拒绝 `dome`", entry_map)
-        self.assertIn("dome", tool_ref)
-        self.assertNotIn("dome conversions are rejected", tool_ref)
-        self.assertNotIn("dome conversions are not supported", tool_ref)
-        self.assertIn("ground_dome", repr(SingleDesignRequest.model_fields["scope"].annotation))
-        self.assertIn("ground_dome", instructions)
-        self.assertIn("dome", instructions)
-        self.assertIn("dome", guide)
-
-
-        # Low #2: pvsyst_list_components stays read-only while ComponentStore.list holds persist_index=True
-        self.assertNotIn("persist_index", api_components_sig := str(__import__("inspect").signature(__import__("pvsyst_auto.api.projects", fromlist=["pvsyst_list_components"]).pvsyst_list_components)))
-        self.assertIn("ComponentStore.list", entry_map)
-        self.assertIn("pvsyst_list_components", entry_map)
-
 
 if __name__ == "__main__":
     unittest.main()

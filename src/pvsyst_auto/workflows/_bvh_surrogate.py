@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from pvsyst_auto._accel import require_rust_core
+from ._sweep_cache import _finish_surrogate_sweep
 
 _DEG2RAD = math.pi / 180.0
 
@@ -332,65 +333,12 @@ def run_physics_bvh_batch_sweep(
     top_indices = [item["scenario_index"] for item in preds_sorted[:surrogate_top_k]]
 
     # Authoritative real PVsystCLI verification of Top-K candidates
-    stage2_rows = run_subset_fn([expanded[i] for i in top_indices], "bvh_topk")
-    s2_by_id = {str(r.get("id") or r.get("sim_id")): r for r in stage2_rows}
-    verified_parsed: list[dict[str, Any]] = []
-    failed_top: list[dict[str, Any]] = []
-    for i in top_indices:
-        sid = str(expanded[i].get("id") or expanded[i].get("sim_id"))
-        row = s2_by_id.get(sid)
-        vals = (row.get("values") if row else None) or (row.get("metrics") if row else None)
-        err = str((row or {}).get("error") or "").strip()
-        val_ok = isinstance(vals, dict) and sort_metric in vals and isinstance(vals[sort_metric], (int, float)) and math.isfinite(float(vals[sort_metric]))
-        if row and val_ok and not err.lower().startswith("error"):
-            verified_parsed.append({**row, "id": sid, "values": dict(vals), "hourly_file": "", "error": err})
-        else:
-            failed_top.append({
-                "id": sid,
-                "parameters": dict(expanded[i].get("parameters") or expanded[i].get("params") or {}),
-                "comment": str(expanded[i].get("comment") or ""),
-                "hourly_file": "",
-                "error": err or f"Top-K verification failed or omitted {sort_metric}",
-                "values": dict(vals) if isinstance(vals, dict) else {},
-            })
-
-    ranked = rank_fn({"scenarios": verified_parsed}, expanded, sort_by=sort_metric, sort_descending=sort_descending)
-    all_failed = [*ranked["failed_scenarios"], *failed_top]
-    warnings_out = list(preflight_warnings)
-    issues_out = list(base_result.get("issues") or [])
-    if failed_top:
-        msg = f"Physics BVH Top-K verification failed for {len(failed_top)} of {len(top_indices)} candidate(s)"
-        warnings_out.append(msg)
-        issues_out.append(msg)
-        status_out = "failed" if len(failed_top) == len(top_indices) else "needs_review"
-    else:
-        status_out = "completed"
-
-    res = dict(base_result)
-    res.update(
-        status=status_out,
-        stage="completed",
-        native_consumption_verified=not bool(failed_top),
-        issues=issues_out,
-        recommendation_scope="verified_subset" if verified_parsed else "none",
-        results_complete=not bool(failed_top),
-        surrogate_screening={
-            "enabled": True,
+    rows = run_subset_fn([expanded[index] for index in top_indices], "bvh_topk")
+    return _finish_surrogate_sweep(
+        expanded, top_indices, rows, sort_metric, sort_descending, rank_fn, base_result, preflight_warnings,
+        preds_sorted, n_total, physics={
             "surrogate_mode": "physics_bvh",
             "physics_backend": backend,
             "scene_obstacle_triangles": len(obs_tris),
-            "total_candidates": n_total,
-            "anchors_evaluated": 0,
-            "topk_verified_additional": len(top_indices) - len(failed_top),
-            "topk_failed": len(failed_top),
-            "total_cli_evaluated": base_result.get("batch_runs", len(verified_parsed)),
-            "cli_calls_saved": max(0, n_total - base_result.get("batch_runs", len(verified_parsed))),
-            "surrogate_predictions": preds_sorted[:min(20, n_total)],
         },
-        scenario_count=len(verified_parsed),
-        ranked_scenarios=ranked["ranked_scenarios"],
-        best_scenario=ranked["best_scenario"],
-        failed_scenarios=all_failed,
-        warnings=warnings_out,
     )
-    return res

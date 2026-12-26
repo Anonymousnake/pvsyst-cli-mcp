@@ -94,21 +94,21 @@ def bind_installations(rows, report):
     roles = defaultdict(set)
     bindings = defaultdict(dict)
     for source, row in rows:
-        metadata = dict(row.rating_evidence)
-        if metadata.get('installed'):
+        if row.metadata.get('installed'):
             bindings[row.equipment][_key(row.value)] = row.value
-        if row.label == 'model' and row.model and 'header_line' in metadata and not (
-                superseded(source.metadata()) or superseded(metadata) or metadata.get('ambiguous_identity')):
+        if row.label == 'model' and row.model and 'header_line' in row.metadata and not (
+                superseded(source.metadata()) or superseded(row.metadata) or row.metadata.get('ambiguous_identity')):
             roles[_key(row.model), _key(row.group or '')].add(row.equipment)
     for index, (source, row) in enumerate(rows):
         if row.label != 'installed_article':
             continue
-        matches = roles[_key(row.value), _key(row.group or '')]
+        model = _key(row.value)
+        matches = roles[model, _key(row.group or '')]
         if len(matches) != 1 or row.equipment and row.equipment not in matches:
             _issue(report, 'installed_article', f"{source.entry['id']}, line {row.line}: confirm the exact installed article and catalogue role.")
             continue
         role, = matches
-        bindings[role][_key(row.value)] = row.value
+        bindings[role][model] = row.value
         rows[index] = source, replace(row, label='model', equipment=role, model=row.value,
                                       rating_evidence=(*row.rating_evidence, ('identity_register', 1), ('installed', True)))
     return bindings

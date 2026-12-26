@@ -205,17 +205,6 @@ class CadWorkspace(UtilityWorkspace):
         self.cli = _FakeUtilityCLI(self.ws, year=1990, nominal_dc_kw=52.80, use_sfi_writer=False)
 
 
-class InstallationGuideTests(unittest.TestCase):
-    def test_install_guide_uses_package_version(self) -> None:
-        root = Path(__file__).resolve().parents[3]
-        pyproj = (root / "pyproject.toml").read_text(encoding="utf-8")
-        match = re.search(r'^version\s*=\s*"([^"]+)"', pyproj, re.MULTILINE)
-        self.assertIsNotNone(match)
-        self.assertGreaterEqual(tuple(int(part) for part in match.group(1).split(".")), (0, 9, 0))
-        guide = (root / "docs" / "workflows-guide.md").read_text(encoding="utf-8")
-        self.assertIn(f"pvsyst_cli_mcp-{match.group(1)}-cp310-abi3-", guide)
-
-
 class CadPvcDxfImportTests(CadWorkspace):
     def test_pvc_fixed_parse_preview_and_prepare(self) -> None:
         (self.ws / "UserData" / "FixedPlant.pvc").write_text(_make_pvc_fixed(rows=2, cols=2), encoding="utf-8")

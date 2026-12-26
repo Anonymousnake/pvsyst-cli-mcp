@@ -195,19 +195,13 @@ def _project_design_facts(raw_facts, *, include_groups=True):
              if _fact_label(src.get(key)) is not None or (key == "bytes" and type(src.get(key)) is int)}
             for src in raw_sources if isinstance(src, dict)
         ]
-    summary_df = {
-        "source_count": facts["source_count"] if isinstance(facts.get("source_count"), int) else (
-            len(raw_sources) if isinstance(raw_sources, list) else 0
-        ),
-        "fact_count": facts["fact_count"] if isinstance(facts.get("fact_count"), int) else (
-            len(facts["facts"]) if isinstance(facts.get("facts"), list) else 0
-        ),
-        "conflict_count": facts["conflict_count"] if isinstance(facts.get("conflict_count"), int) else (
-            len(facts["conflicts"]) if isinstance(facts.get("conflicts"), list) else 0
-        ),
-        "review_required": bool(facts.get("review_required", False)),
-        **selected(facts, ("decision_summary", "top_decision_question", "binding_sha256")),
-    }
+    summary_df = {}
+    for name in ("source", "fact", "conflict"):
+        key = name + "_count"
+        count, rows = facts.get(key), facts.get(name + "s")
+        summary_df[key] = count if isinstance(count, int) else len(rows) if isinstance(rows, list) else 0
+    summary_df["review_required"] = bool(facts.get("review_required", False))
+    summary_df.update(selected(facts, ("decision_summary", "top_decision_question", "binding_sha256")))
     local_count = sum("scope" in entry for entry in assumptions_df.get("fact_index", {}).values())
     if local_count:
         summary_df["local_quantity_count"] = local_count

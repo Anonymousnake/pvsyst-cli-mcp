@@ -101,26 +101,6 @@ class StationDesignTests(unittest.TestCase):
         self.assertEqual(set(self.workspace.rglob("*")), before)
         self.assertEqual(hashlib.sha256(self.source.read_bytes()).hexdigest(), digest)
 
-    def test_resource_and_dispatch_accept_dict_or_contract_model(self):
-        registry = json.loads(get_schema_index_json())["schemas"]
-        self.assertIn("source_format", registry["WeatherRequest"]["keys"])
-        self.assertIn("WeatherSourceFormat", registry)
-        root = json.loads(get_schema_by_name_json("SingleDesignRequest"))["definition"]
-        resource = root["$defs"]["WeatherRequest"]
-        self.assertIn({"$ref": "#/$defs/WeatherSourceFormat"}, resource["properties"]["source_format"]["anyOf"])
-        self.assertFalse(root["$defs"]["WeatherSourceFormat"]["additionalProperties"])
-        self.assertNotIn("source_format", resource.get("required", []))
-        mapping = station_mapping(delimiter=";")
-        typed = WeatherSourceFormat.model_validate(mapping)
-        for value in (mapping, typed):
-            request = weather(source_format=value)
-            issues = []
-            _check_weather(request, issues)
-            self.assertEqual(issues, [])
-            prepare = Mock()
-            prepare_design_weather(prepare, self.cli, request, csv_name=self.source.name, year=2023, country_code="US")
-            self.assertEqual(prepare.call_args.kwargs["source_format"], typed)
-            self.assertEqual(prepare.call_args.kwargs["step_minutes"], 60)
 
     def test_untrusted_fields_and_ambiguous_station_metadata_fail_closed(self):
         typed = WeatherSourceFormat.model_validate(station_mapping())
@@ -175,36 +155,7 @@ class StationDesignTests(unittest.TestCase):
                 result = self.dry_run(fixtures.spec(weather=weather(**{key: value})))
                 self.assertIn("weather." + key, [issue["field"] for issue in result["issues"]])
 
-    def test_shared_preparation_forwards_validated_station_format_once(self):
-        mapping = station_mapping()
-        request = weather(source_format=mapping)
-        prepare = Mock(return_value={"status": "prepared", "warnings": ["unmapped wind"],
-                                     "artifacts": {"manifest": "Station.json"}})
-        reference, warnings, _ = prepare_shared_weather(
-            self.cli, weather=request, year=2023, project_prefix="Group", prepare=prepare)
-        prepare.assert_called_once()
-        self.assertEqual(prepare.call_args.kwargs["source_format"], WeatherSourceFormat.model_validate(mapping))
-        self.assertEqual(prepare.call_args.kwargs["step_minutes"], 60)
-        self.assertEqual(warnings, ["unmapped wind"])
-        self.assertEqual(reference["weather_manifest_name"], "Station.json")
-        self.assertNotIn("source_format", reference)
-        with self.assertRaisesRegex(ValueError, "source_format"):
-            prepare_shared_weather(self.cli, weather={**request, "mode": "existing"}, year=2023,
-                                   project_prefix="Group", prepare=prepare)
-        prepare.assert_called_once()
 
-    def test_non_csv_modes_reject_mapping_instead_of_ignoring_it(self):
-        for mode in ("existing", "synthetic_from_site", "open_meteo", "pvgis_tmy", "nasa_power"):
-            with self.subTest(mode=mode):
-                request = weather(mode=mode)
-                with self.assertRaisesRegex(ValueError, "source_format"):
-                    WeatherRequest.model_validate(request)
-                result = self.dry_run(fixtures.spec(weather=request))
-                self.assertIn("weather.source_format", [issue["field"] for issue in result["issues"]])
-                prepare = Mock()
-                with self.assertRaisesRegex(ValueError, "source_format"):
-                    prepare_design_weather(prepare, self.cli, request)
-                prepare.assert_not_called()
 
     def test_header_is_only_filename_evidence_and_never_supplies_a_mapping(self):
         for separator in (",", ";"):

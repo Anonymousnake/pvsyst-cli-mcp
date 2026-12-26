@@ -91,112 +91,55 @@ def load_baseline_series(
 
         user_arr = table.column("E_User") if has_load_col else None
         user_scale = reader.col_kw_scale("E_User", dt_hours) if has_load_col else 0.0
-        if has_etogrid and (has_esolar or has_load_col):
-            exp_arr = table.column("EToGrid")
-            exp_scale = reader.col_kw_scale("EToGrid", dt_hours)
-            sol_arr = table.column("E_Solar") if has_esolar else None
-            sol_scale = reader.col_kw_scale("E_Solar", dt_hours) if has_esolar else 0.0
-            fr_arr = table.column("EFrGrid") if (not has_esolar and has_efrgrid) else None
-            fr_scale = reader.col_kw_scale("EFrGrid", dt_hours) if (not has_esolar and has_efrgrid) else 0.0
-            for i in range(n_rows):
-                u_kw = 0.0
-                if has_load_col:
-                    uv = user_arr[i]
-                    if _isfinite(uv) and uv > 0.0:
-                        u_kw = uv * user_scale
-                ev = exp_arr[i]
-                ek = (ev * exp_scale) if (_isfinite(ev) and ev > 0.0) else 0.0
-                if has_esolar:
-                    sv = sol_arr[i]
-                    sk = (sv * sol_scale) if (_isfinite(sv) and sv > 0.0) else 0.0
-                elif fr_arr is not None:
-                    fv = fr_arr[i]
-                    fk = (fv * fr_scale) if (_isfinite(fv) and fv > 0.0) else 0.0
-                    sk = (u_kw - fk) if u_kw > fk else 0.0
+        explicit_export = has_etogrid and (has_esolar or has_load_col)
+        grid_col = "EToGrid" if explicit_export else pv_col
+        grid_arr = table.column(grid_col)
+        grid_scale = reader.col_kw_scale(grid_col, dt_hours)
+        solar_arr = table.column("E_Solar") if has_esolar else None
+        solar_scale = reader.col_kw_scale("E_Solar", dt_hours) if has_esolar else 0.0
+        import_arr = table.column("EFrGrid") if has_load_col and not has_esolar and has_efrgrid else None
+        import_scale = reader.col_kw_scale("EFrGrid", dt_hours) if import_arr is not None else 0.0
+        for index in range(n_rows):
+            user_kw = 0.0
+            if has_load_col:
+                user = user_arr[index]
+                if _isfinite(user) and user > 0.0:
+                    user_kw = user * user_scale
+            grid = grid_arr[index]
+            grid_kw = grid * grid_scale if _isfinite(grid) else 0.0
+            production = max(0.0, grid_kw)
+            if has_esolar:
+                solar = solar_arr[index]
+                if _isfinite(solar) and solar > 0.0:
+                    production += solar * solar_scale
+            elif has_load_col and (import_arr is not None or not explicit_export):
+                if import_arr is not None:
+                    imported = import_arr[index]
+                    import_kw = imported * import_scale if _isfinite(imported) and imported > 0.0 else 0.0
                 else:
-                    sk = 0.0
-                pv_kw[i] = ek + sk
-                if ext_mode == "constant":
-                    load_kw[i] = ext_const_kw
-                elif ext_mode == "daily":
-                    load_kw[i] = ext_daily_kw[hours[i]]
-                elif has_load_col:
-                    load_kw[i] = u_kw
-                _, imp_r, exp_r = rate_table[months[i] * 48 + (24 if weekends[i] else 0) + hours[i]]
-                imp_rates[i] = imp_r
-                exp_rates[i] = exp_r
-        elif has_esolar:
-            pv_arr = table.column(pv_col)
-            pv_scale = reader.col_kw_scale(pv_col, dt_hours)
-            sol_arr = table.column("E_Solar")
-            sol_scale = reader.col_kw_scale("E_Solar", dt_hours)
-            for i in range(n_rows):
-                pv_v = pv_arr[i]
-                sv = sol_arr[i]
-                pv_kw[i] = (
-                    ((pv_v * pv_scale) if (_isfinite(pv_v) and pv_v > 0.0) else 0.0)
-                    + ((sv * sol_scale) if (_isfinite(sv) and sv > 0.0) else 0.0)
-                )
-                if ext_mode == "constant":
-                    load_kw[i] = ext_const_kw
-                elif ext_mode == "daily":
-                    load_kw[i] = ext_daily_kw[hours[i]]
-                elif has_load_col:
-                    uv = user_arr[i]
-                    load_kw[i] = (uv * user_scale) if (_isfinite(uv) and uv > 0.0) else 0.0
-                _, imp_r, exp_r = rate_table[months[i] * 48 + (24 if weekends[i] else 0) + hours[i]]
-                imp_rates[i] = imp_r
-                exp_rates[i] = exp_r
-        else:
-            pv_arr = table.column(pv_col)
-            pv_scale = reader.col_kw_scale(pv_col, dt_hours)
-            fr_arr = table.column("EFrGrid") if has_load_col and has_efrgrid else None
-            fr_scale = reader.col_kw_scale("EFrGrid", dt_hours) if fr_arr is not None else 0.0
-            for i in range(n_rows):
-                grid_kw = pv_arr[i] * pv_scale if _isfinite(pv_arr[i]) else 0.0
-                pv_kw[i] = max(0.0, grid_kw)
-                if has_load_col:
-                    u_kw = max(0.0, user_arr[i] * user_scale) if _isfinite(user_arr[i]) else 0.0
-                    if fr_arr is not None:
-                        imp_kw = max(0.0, fr_arr[i] * fr_scale) if _isfinite(fr_arr[i]) else 0.0
-                    else:
-                        imp_kw = max(0.0, -grid_kw)
-                    pv_kw[i] += max(0.0, u_kw - imp_kw)
-                if ext_mode == "constant":
-                    load_kw[i] = ext_const_kw
-                elif ext_mode == "daily":
-                    load_kw[i] = ext_daily_kw[hours[i]]
-                elif has_load_col:
-                    load_kw[i] = u_kw
-                _, imp_r, exp_r = rate_table[months[i] * 48 + (24 if weekends[i] else 0) + hours[i]]
-                imp_rates[i] = imp_r
-                exp_rates[i] = exp_r
+                    import_kw = max(0.0, -grid_kw)
+                production += max(0.0, user_kw - import_kw)
+            pv_kw[index] = production
+            if ext_mode == "constant":
+                load_kw[index] = ext_const_kw
+            elif ext_mode == "daily":
+                load_kw[index] = ext_daily_kw[hours[index]]
+            else:
+                load_kw[index] = user_kw
+            rate_index = months[index] * 48 + (24 if weekends[index] else 0) + hours[index]
+            _, imp_rates[index], exp_rates[index] = rate_table[rate_index]
 
-        if not has_load:
-            if has_efrgrid:
-                aux_arr = table.column("EFrGrid")
-                aux_scale = reader.col_kw_scale("EFrGrid", dt_hours)
-                for i in range(n_rows):
-                    av = aux_arr[i]
-                    if _isfinite(av) and av > 0.0:
-                        night_aux_kw[i] = av * aux_scale
-            elif has_signed_net:
-                eg_arr = table.column("E_Grid")
-                eg_scale = reader.col_kw_scale("E_Grid", dt_hours)
-                for i in range(n_rows):
-                    ev = eg_arr[i]
-                    if _isfinite(ev) and ev < 0.0:
-                        night_aux_kw[i] = -ev * eg_scale
+        if not has_load and (has_efrgrid or has_signed_net):
+            aux_col = "EFrGrid" if has_efrgrid else "E_Grid"
+            aux_arr = table.column(aux_col)
+            aux_scale = reader.col_kw_scale(aux_col, dt_hours)
+            for index in range(n_rows):
+                demand = aux_arr[index] if has_efrgrid else -aux_arr[index]
+                if _isfinite(demand) and demand > 0.0:
+                    night_aux_kw[index] = demand * aux_scale
 
         if return_stamps or ext_mode == "hourly_csv":
             pv_stamps = list(table.iter_timestamps())
-        if ext_mode == "hourly_csv":
-            if reader.step_minutes is not None and abs(reader.step_minutes - 60.0) > 1e-6:
-                raise ValueError(
-                    f"load_profile.mode='hourly_csv' requires an hourly (60-minute) baseline PV CSV, "
-                    f"got {reader.step_minutes}-minute cadence"
-                )
-            load_kw = array("d", resolve_hourly_csv_load(workspace, load_profile, n_rows, pv_stamps=pv_stamps))
     else:
         idx = {}
         start_sec_meta = None
@@ -281,13 +224,14 @@ def load_baseline_series(
         if len(pv_stamps) >= 2:
             start_sec_meta = calendar.timegm(pv_stamps[0].timetuple())
             step_sec_meta = int(round((pv_stamps[1] - pv_stamps[0]).total_seconds()))
-        if ext_mode == "hourly_csv":
-            if reader.step_minutes is not None and abs(reader.step_minutes - 60.0) > 1e-6:
-                raise ValueError(
-                    f"load_profile.mode='hourly_csv' requires an hourly (60-minute) baseline PV CSV, "
-                    f"got {reader.step_minutes}-minute cadence"
-                )
-            load_kw = array("d", resolve_hourly_csv_load(workspace, load_profile, len(pv_kw), pv_stamps=pv_stamps))
+
+    if ext_mode == "hourly_csv":
+        if reader.step_minutes is not None and abs(reader.step_minutes - 60.0) > 1e-6:
+            raise ValueError(
+                f"load_profile.mode='hourly_csv' requires an hourly (60-minute) baseline PV CSV, "
+                f"got {reader.step_minutes}-minute cadence"
+            )
+        load_kw = array("d", resolve_hourly_csv_load(workspace, load_profile, len(pv_kw), pv_stamps=pv_stamps))
 
     spot_stats: dict[str, Any] | None = None
     if tariff.get("spot_price") is not None:

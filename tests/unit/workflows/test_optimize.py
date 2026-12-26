@@ -366,6 +366,13 @@ class TouPlannerAndBessOptimizeTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "month.*day"):
                         pvsyst_optimize_bess_sizing(baseline_csv=csv_path.name, installed_dc_kw=120, bess_kwh_values=[100],
                             pcs_kw_values=[50], tariff=tariff, financial=EconomicsFinancialConfig(fixed_capex=1000), strategies=["tou_arbitrage"])
+        full_year_tou = [dict(period, months=list(range(1, 13))) for period in _china_ci_tou()]
+        res_full = optimize_bess_sizing(workspace=self.root, baseline_csv=csv_path.name, installed_dc_kw=100.0,
+            bess_kwh_values=[100.0], pcs_kw_values=[50.0],
+            strategies=["tou_arbitrage"], tariff={"mode": "tou", "import_tariff": 0.7, "feed_in_tariff": 0.3, "tou_schedule": full_year_tou},
+            financial={"fixed_capex": 1000.0, "battery_capex_per_kwh": 900.0})
+        self.assertEqual(len(res_full["candidates"]), 1)
+
     def test_plan_tou_two_charge_two_discharge_and_schema_compat(self) -> None:
         plan = plan_tou_storage_schedule(tou_schedule=_china_ci_tou(), charge_power_kw=100.0, discharge_power_kw=100.0,
             usable_energy_kwh=200.0, cycles_per_day=2, round_trip_efficiency=0.88, min_spread=0.10)
@@ -404,35 +411,63 @@ class TouPlannerAndBessOptimizeTests(unittest.TestCase):
                 schedule = [{"hours": [h for h in range(24) if rates[h] == rate], "import_rate": rate} for rate in sorted(set(rates))]
                 plan = plan_tou_storage_schedule(tou_schedule=schedule, charge_power_kw=10, cycles_per_day=1, round_trip_efficiency=1, min_spread=spread)
                 self.assertEqual([cycle["charge_hours"] for cycle in plan["cycles"]], [list(window)])
-    def test_public_stage2_allocates_available_variants(self) -> None:
+    def _public_stage2(self, cli, *, prefix=None, count=1, dry_run=True):
         from pvsyst_auto.api.schemas import BessVerifyConfig, EconomicsFinancialConfig, EconomicsTariffConfig
         from pvsyst_auto.api.simulation import pvsyst_optimize_bess_sizing
-        csv_path = _write_pv_load_csv(self.root / "Results" / "variant.csv", days=2)
+
+        config = BessVerifyConfig(project="Demo.PRJ", source_variant="VC0", battery_file_name="Cell.BTR",
+                                  battery_unit_kwh=100, variant_prefix=prefix)
+        store = VariantStore(self.root, ComponentStore(self.root))
+        with patch("pvsyst_auto.api.storage.cli", return_value=cli), \
+             patch("pvsyst_auto.api.storage.variant_store", return_value=store):
+            return pvsyst_optimize_bess_sizing(
+                baseline_csv="variant.csv", installed_dc_kw=100, bess_kwh_values=[100, 200][:count],
+                pcs_kw_values=[50], tariff=EconomicsTariffConfig(mode="self_consumption_flat", import_tariff=1),
+                financial=EconomicsFinancialConfig(fixed_capex=1000), verify_top_k=count, verify_config=config,
+                dry_run=dry_run, confirm=not dry_run,
+            )
+
+    def _stage2_cli(self):
+        _write_pv_load_csv(self.root / "Results" / "variant.csv", days=2)
         projects = self.root / "Projects"
-        for suffix in ("VC0", "VC1", "VC3", "vc4"): (projects / f"Demo.{suffix}").write_text("stub", encoding="utf-8")
-        store = MagicMock()
-        store._path.return_value = projects / "Demo.PRJ"
-        fake_cli = MagicMock(workspace=self.root)
-        def fake_sim(project, variant, *, sfi, out_csv, log_level):
-            _write_pv_load_csv(out_csv, days=2)
+        (projects / "Demo.PRJ").write_text("PVObject_=pvProject\n", encoding="utf-8")
+        (projects / "Demo.VC0").write_text("PVObject_=pvVariant\n", encoding="utf-8")
+        return MagicMock(workspace=self.root)
+
+    def test_public_stage2_allocates_available_variants(self) -> None:
+        cli = self._stage2_cli()
+        for suffix in ("VC1", "VC3", "vc4"):
+            (self.root / "Projects" / f"Demo.{suffix}").write_text("PVObject_=pvVariant\n", encoding="utf-8")
+        for prefix, error, message in (("VC1", ValueError, "three characters"),
+                                       ("VC", FileExistsError, "already exists")):
+            with self.subTest(prefix=prefix), self.assertRaisesRegex(error, message):
+                self._public_stage2(cli, prefix=prefix)
+
+        def simulate(project, variant, *, sfi, out_csv, log_level):
+            _write_pv_load_csv(Path(out_csv), days=2)
             return {"warnings": []}
-        fake_cli.run_simulation.side_effect = fake_sim
-        kwargs = dict(baseline_csv=csv_path.name, installed_dc_kw=100, bess_kwh_values=[100, 200],
-                      pcs_kw_values=[50], tariff=EconomicsTariffConfig(mode="self_consumption_flat", import_tariff=1),
-                      financial=EconomicsFinancialConfig(fixed_capex=1000), verify_top_k=2,
-                      verify_config=BessVerifyConfig(project="Demo.PRJ", source_variant="VC0", battery_file_name="Cell.BTR", battery_unit_kwh=100))
-        with patch("pvsyst_auto.api.storage.cli", return_value=fake_cli), \
-             patch("pvsyst_auto.api.storage.variant_store", return_value=store), \
-             patch("pvsyst_auto.energy.system.create_grid_storage_system", return_value={"status": "created"}) as create:
-            preview = pvsyst_optimize_bess_sizing(**kwargs)
-            result = pvsyst_optimize_bess_sizing(**kwargs, dry_run=False, confirm=True)
-            names = [p["new_variant"] for p in preview["stage2_verification"]["planned_variants"]]
-            self.assertEqual(names, ["VC2", "VC5"])
-            self.assertEqual([p["new_variant"] for p in result["stage2_verification"]["planned_variants"]], names)
-            self.assertEqual([c.kwargs["new_variant"] for c in create.call_args_list], names)
-            self.assertEqual([c.args[1] for c in fake_cli.run_simulation.call_args_list], names)
-            kwargs["verify_config"].variant_prefix = "VC1"
-            with self.assertRaisesRegex(ValueError, "three characters"): pvsyst_optimize_bess_sizing(**kwargs)
+
+        cli.run_simulation.side_effect = simulate
+        with patch("pvsyst_auto.energy.system.create_grid_storage_system", return_value={"status": "created"}) as create:
+            for count, expected in ((1, [("VC2", 100)]), (2, [("VC2", 200), ("VC5", 100)])):
+                with self.subTest(count=count):
+                    create.reset_mock()
+                    cli.run_simulation.reset_mock()
+                    preview = self._public_stage2(cli, count=count)
+                    create.assert_not_called()
+                    result = self._public_stage2(cli, count=count, dry_run=False)
+                    names = [variant for variant, capacity in expected]
+                    for response in (preview, result):
+                        plan = response["stage2_verification"]["planned_variants"]
+                        self.assertEqual([item["new_variant"] for item in plan], names)
+                    self.assertEqual([call.kwargs["new_variant"] for call in create.call_args_list], names)
+                    calls = cli.run_simulation.call_args_list
+                    self.assertEqual([call.args[1] for call in calls], names)
+                    verified = result["stage2_verification"]["verified_comparisons"]
+                    self.assertEqual([item["variant"] for item in verified], names)
+                    self.assertEqual([Path(call.kwargs["out_csv"]).name for call in calls],
+                                     [f"{variant}_{capacity}kWh_50kW.csv" for variant, capacity in expected])
+
     def test_plan_tou_idle_when_spread_too_small(self) -> None:
         flat_tou = [{"name": "low", "hours": list(range(0, 12)), "import_rate": 0.50}, {"name": "high", "hours": list(range(12, 24)), "import_rate": 0.55}]
         plan = plan_tou_storage_schedule(tou_schedule=flat_tou, charge_power_kw=50.0, round_trip_efficiency=0.88, min_spread=0.05)
@@ -518,21 +553,13 @@ class TouPlannerAndBessOptimizeTests(unittest.TestCase):
         # 120*3500 + 100*900 + 50*600 = 540,000
         self.assertEqual(verified_ps["stage2_verification"]["verified_comparisons"][0]["capex_total"], 540_000.0)
     def test_public_stage2_stops_on_blocked_storage_creation(self) -> None:
-        from pvsyst_auto.api.schemas import BessVerifyConfig, EconomicsFinancialConfig, EconomicsTariffConfig
-        from pvsyst_auto.api.simulation import pvsyst_optimize_bess_sizing
-        csv_path = _write_pv_load_csv(self.root / "Results" / "blocked.csv", days=2)
-        fake_cli = MagicMock(workspace=self.root)
-        fake_cli.run_simulation.side_effect = RuntimeError("unexpected simulation")
-        with patch("pvsyst_auto.api.storage.cli", return_value=fake_cli), \
-             patch("pvsyst_auto.api.storage.variant_store"), \
-             patch("pvsyst_auto.energy.system.create_grid_storage_system", return_value={"status": "blocked", "issues": ["battery missing"]}):
+        cli = self._stage2_cli()
+        blocked = {"status": "blocked", "issues": ["battery missing"]}
+        with patch("pvsyst_auto.energy.system.create_grid_storage_system", return_value=blocked):
             with self.assertRaisesRegex(ValueError, "battery missing"):
-                pvsyst_optimize_bess_sizing(baseline_csv=csv_path.name, installed_dc_kw=100, bess_kwh_values=[100], pcs_kw_values=[50],
-                    tariff=EconomicsTariffConfig(mode="self_consumption_flat", import_tariff=1),
-                    financial=EconomicsFinancialConfig(fixed_capex=1000), verify_top_k=1,
-                    verify_config=BessVerifyConfig(project="Demo.PRJ", source_variant="VC0",
-                        battery_file_name="Cell.BTR", battery_unit_kwh=100, variant_prefix="VC"), dry_run=False, confirm=True)
-        fake_cli.run_simulation.assert_not_called()
+                self._public_stage2(cli, prefix="VC", dry_run=False)
+        cli.run_simulation.assert_not_called()
+
     def test_tou_wraparound_no_load_sc_totals_self_cons_pv_reconstruction_and_irregular_cadence(self) -> None:
         # 1. TOU planner must not schedule daytime charge after segment-0 peak when a later peak exists
         wrap_tou = [{"name": "midnight_peak", "hours": [0, 1], "import_rate": 1.50, "export_rate": 0.30},
@@ -548,35 +575,20 @@ class TouPlannerAndBessOptimizeTests(unittest.TestCase):
         ev_cycles = [c for c in plan["cycles"] if c["discharge_hours"] == [18, 19, 20, 21, 22, 23]]
         self.assertEqual(len(ev_cycles), 1)
         self.assertEqual(ev_cycles[0]["charge_hours"], [2, 3, 4, 5, 6, 7])
-        # 2. No-load self_consumption_ratio must reflect in self_consumed_kwh, self_consumption_pct, and pv_export_kwh
-        pv_only_csv = self.root / "Results" / "pv_only_sc.csv"
-        pv_only_csv.write_text("PVSYST 8.1.7\ndate;E_Grid\n;kWh\n" "01/06/24 12:00;100.0\n01/06/24 13:00;100.0\n", encoding="utf-8")
-        res_sc = optimize_bess_sizing(workspace=self.root, baseline_csv=pv_only_csv.name, installed_dc_kw=100.0,
-            bess_kwh_values=[0.0], pcs_kw_values=[50.0],
-            tariff={"mode": "self_consumption_flat", "import_tariff": 0.8, "feed_in_tariff": 0.3, "self_consumption_ratio": 0.6},
-            financial={"fixed_capex": 1000.0})
-        self.assertAlmostEqual(res_sc["candidates"][0]["self_consumption_pct"], 60.0, places=2)
-        # 3. True PVsyst self-consumption CSV (EToGrid + EFrGrid + E_User, negative net E_Grid) reconstructs total PV
-        real_sc_csv = self.root / "Results" / "real_sc.csv"
-        real_sc_csv.write_text("PVSYST 8.1.7\ndate;E_Grid;EToGrid;EFrGrid;E_User\n;kWh;kWh;kWh;kWh\n"
-            "01/06/24 12:00;20;20;0;60\n01/06/24 13:00;-80;0;80;80\n", encoding="utf-8")
-        res_real = optimize_bess_sizing(workspace=self.root, baseline_csv=real_sc_csv.name, installed_dc_kw=100.0,
-            bess_kwh_values=[0.0], pcs_kw_values=[50.0],
-            tariff={"mode": "self_consumption_flat", "import_tariff": 0.8, "feed_in_tariff": 0.3}, financial={"fixed_capex": 1000.0})
-        # Total PV = 20 export + 60 direct self-consumption = 80 kWh -> self_consumption_pct = 75%
-        self.assertAlmostEqual(res_real["candidates"][0]["self_consumption_pct"], 75.0, places=2)
-        # 4. Irregular cadence baseline CSV is rejected instead of falling back to 60 minutes
-        gap_csv = self.root / "Results" / "bess_gap.csv"
-        gap_csv.write_text("PVSYST 8.1.7\ndate;E_Grid\n;kW\n" "01/06/24 08:00;10\n01/06/24 08:15;10\n01/06/24 08:45;10\n", encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "regular cadence"):
-            optimize_bess_sizing(workspace=self.root, baseline_csv=gap_csv.name, installed_dc_kw=100.0,
-                bess_kwh_values=[0.0], pcs_kw_values=[50.0], tariff={"mode": "feed_in", "feed_in_tariff": 0.4}, financial={"fixed_capex": 1000.0})
-        # 5. Incompatible unit on E_Grid must raise ValueError instead of valuing PV at 0 kW
-        bad_unit_csv = self.root / "Results" / "bess_bad_unit.csv"
-        bad_unit_csv.write_text("PVSYST 8.1.7\ndate;E_Grid\n;%\n01/06/24 08:00;10\n", encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "E_Grid.*%"):
-            optimize_bess_sizing(workspace=self.root, baseline_csv=bad_unit_csv.name, installed_dc_kw=100.0,
-                bess_kwh_values=[0.0], pcs_kw_values=[50.0], tariff={"mode": "feed_in", "feed_in_tariff": 0.4}, financial={"fixed_capex": 1000.0})
+        tariff = dict(mode="self_consumption_flat", import_tariff=0.8, feed_in_tariff=0.3)
+        for columns, midday, afternoon, adjustments, expected in (
+            ("E_Grid", "100", "100", {"self_consumption_ratio": 0.6}, 60),
+            ("E_Grid;EToGrid;EFrGrid;E_User", "20;20;0;60", "-80;0;80;80", {}, 75),
+        ):
+            with self.subTest(columns=columns):
+                path = self.root / "Results" / "self_use.csv"
+                units = ";kWh" * len(columns.split(";"))
+                path.write_text(f"PVSYST 8.1.7\ndate;{columns}\n{units}\n01/06/24 12:00;{midday}\n"
+                                f"01/06/24 13:00;{afternoon}\n", encoding="utf-8")
+                result = optimize_bess_sizing(workspace=self.root, baseline_csv=path.name, installed_dc_kw=100,
+                                              bess_kwh_values=[0], pcs_kw_values=[50], tariff=dict(tariff, **adjustments),
+                                              financial={"fixed_capex": 1000})
+                self.assertAlmostEqual(result["candidates"][0]["self_consumption_pct"], expected, places=2)
         # 6. Grid-charged TOU arbitrage BESS must not inflate PV self_consumption_pct above 100%
         small_pv_csv = self.root / "Results" / "small_pv_large_load.csv"
         rows = ["PVSYST 8.1.7", "date;E_Grid;E_User", ";kW;kW"]
@@ -593,55 +605,10 @@ class TouPlannerAndBessOptimizeTests(unittest.TestCase):
         cand = res_grid_ch["candidates"][0]
         self.assertGreater(cand["battery_discharge_kwh"], 0.0)
         self.assertLessEqual(cand["self_consumption_pct"], 100.0)
-    def test_full_year_months_allowed_and_stage2_unique_csv_and_prefix_preflight(self) -> None:
-        from pvsyst_auto.api.schemas import BessVerifyConfig, EconomicsFinancialConfig, EconomicsTariffConfig
-        from pvsyst_auto.api.simulation import pvsyst_optimize_bess_sizing
-        # 1. Explicit full-year months=[1..12] is accepted by BESS TOU dispatch
-        csv_path = _write_pv_load_csv(self.root / "Results" / "full_months.csv", days=2)
-        full_year_tou = [dict(p, months=list(range(1, 13))) for p in _china_ci_tou()]
-        res_full = optimize_bess_sizing(workspace=self.root, baseline_csv=csv_path.name, installed_dc_kw=100.0,
-            bess_kwh_values=[100.0], pcs_kw_values=[50.0],
-            strategies=["tou_arbitrage"], tariff={"mode": "tou", "import_tariff": 0.7, "feed_in_tariff": 0.3, "tou_schedule": full_year_tou},
-            financial={"fixed_capex": 1000.0, "battery_capex_per_kwh": 900.0})
-        self.assertEqual(len(res_full["candidates"]), 1)
-        # 2. Explicit variant_prefix detects occupied variant on disk during dry_run=True
-        proj_dir = self.root / "Projects"
-        proj_dir.mkdir(exist_ok=True)
-        (proj_dir / "Demo.VC1").write_text("existing\n", encoding="utf-8")
-        fake_cli = MagicMock(workspace=self.root)
-        with patch("pvsyst_auto.api.storage.cli", return_value=fake_cli), \
-             patch("pvsyst_auto.api.storage.variant_store"):
-            with self.assertRaisesRegex(FileExistsError, "already exists"):
-                pvsyst_optimize_bess_sizing(baseline_csv=csv_path.name, installed_dc_kw=100, bess_kwh_values=[100], pcs_kw_values=[50],
-                    tariff=EconomicsTariffConfig(mode="self_consumption_flat", import_tariff=1),
-                    financial=EconomicsFinancialConfig(fixed_capex=1000), verify_top_k=1,
-                    verify_config=BessVerifyConfig(project="Demo.PRJ", source_variant="VC0",
-                        battery_file_name="Cell.BTR", battery_unit_kwh=100, variant_prefix="VC"), dry_run=True)
-        # 3. Auto-allocated Stage 2 variant names output CSV with new_var so reruns never collide
-        from pvsyst_auto.components.store import ComponentStore
-        from pvsyst_auto.project.variants import VariantStore
-        (proj_dir / "Demo2.PRJ").write_text("PVObject_=pvProject\n", encoding="utf-8")
-        (proj_dir / "Demo2.VC0").write_text("PVObject_=pvVariant\n", encoding="utf-8")
-        (proj_dir / "Demo2.VC1").write_text("PVObject_=pvVariant\n", encoding="utf-8")
-        recorded_csvs: list[str] = []
-        def fake_run(project, variant, *, out_csv, **kwargs):
-            recorded_csvs.append(Path(out_csv).name)
-            _write_pv_load_csv(Path(out_csv), days=2)
-            return {}
-        fake_cli2 = MagicMock(workspace=self.root)
-        fake_cli2.run_simulation.side_effect = fake_run
-        with patch("pvsyst_auto.api.storage.cli", return_value=fake_cli2), \
-             patch("pvsyst_auto.api.storage.variant_store", return_value=VariantStore(self.root, ComponentStore(self.root))), \
-             patch("pvsyst_auto.energy.system.create_grid_storage_system", return_value={"status": "created"}):
-            res2 = pvsyst_optimize_bess_sizing(baseline_csv=csv_path.name, installed_dc_kw=100, bess_kwh_values=[100], pcs_kw_values=[50],
-                tariff=EconomicsTariffConfig(mode="self_consumption_flat", import_tariff=1),
-                financial=EconomicsFinancialConfig(fixed_capex=1000), verify_top_k=1,
-                verify_config=BessVerifyConfig(project="Demo2.PRJ", source_variant="VC0", battery_file_name="Cell.BTR", battery_unit_kwh=100),
-                dry_run=False, confirm=True)
-        self.assertEqual(res2["stage2_verification"]["verified_comparisons"][0]["variant"], "VC2")
-        self.assertEqual(recorded_csvs, ["VC2_100kWh_50kW.csv"])
+
+
 class FeasibilityStudyTests(unittest.TestCase):
-    def setUp(self) -> None:
+    def setUp(self, *, days=365) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name) / "ws"
@@ -652,7 +619,7 @@ class FeasibilityStudyTests(unittest.TestCase):
         self.cli = PVsystCLI(self.fake_cli_exe, self.root)
         self.comp = ComponentStore(self.root)
         self.store = VariantStore(self.root, self.comp)
-        self.base_csv = _write_pv_load_csv(self.root / "Results" / "suzhou_base.csv", days=365)
+        self.base_csv = _write_pv_load_csv(self.root / "Results" / "suzhou_base.csv", days=days)
     def _sample_spec(self) -> dict:
         return {"study_name": "Suzhou_120kW_CI", "existing_csv": self.base_csv.name, "installed_dc_kw": 120.0,
             "synthesize_components": [{"component_type": "BTR", "new_name": "Study_LFP200.BTR", "manufacturer": "CellPower", "model": "LFP-51V200Ah",

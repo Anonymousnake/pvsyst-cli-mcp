@@ -15,6 +15,7 @@ from pvsyst_auto.energy.storage import plan_tou_storage_schedule
 from pvsyst_auto.project.paths import safe_filename, workspace_file
 from pvsyst_auto.validation import finite_number as _finite
 from pvsyst_auto.workflows._bess_kernels import (
+    _ac_result, _hour_mask, _no_load_ratio, _reserve_soc,
     dispatch_candidate_fast_py, dispatch_tou_peak_shaving_py, encode_dispatch_windows,
 )
 
@@ -433,11 +434,21 @@ def simulate_tou_peak_shaving(
     allow_grid_override: bool | None = None,
 ) -> dict[str, Any]:
     """C&I combined two-charge-two-discharge TOU + demand peak-shaving dispatch model."""
+    return _simulate_ac(series, bess_kwh, pcs_kw, tariff, bess_params, allow_grid_override, windows=windows)
+
+
+def _simulate_ac(series, bess_kwh, pcs_kw, tariff, bess_params, allow_grid_override, *, windows=None, fixed_hours=None):
+    combined = fixed_hours is None
     dt = series["dt_hours"]
-    months = series["months"]
-    hours = series["hours"]
-    day_keys = series["day_keys"]
-    weekends = series["weekends"]
+    if combined:
+        months = series["months"]
+        hours = series["hours"]
+        day_keys = series["day_keys"]
+        weekends = series["weekends"]
+    else:
+        day_keys = series.get("day_keys") or list(range(len(series["hours"])))
+        months = series["months"]
+        hours = series["hours"]
     pv_list = series["pv_kw"]
     ld_list = series["load_kw"]
     imp_list = series["imp_rates"]
@@ -447,15 +458,14 @@ def simulate_tou_peak_shaving(
     soc_min_f = bess_params["soc_min"]
     soc_max_f = bess_params["soc_max"]
     soc_init_f = bess_params["initial_soc"]
-    reserve_f = bess_params.get("demand_reserve_soc")
-    reserve_f = soc_min_f if reserve_f is None else float(reserve_f)
-    if not (soc_min_f <= reserve_f <= soc_max_f):
-        raise ValueError(f"bess_params.demand_reserve_soc ({reserve_f}) must lie within [soc_min={soc_min_f}, soc_max={soc_max_f}]")
+    if combined:
+        reserve_f = _reserve_soc(bess_params, soc_min_f, soc_max_f)
     rte = bess_params["round_trip_efficiency"]
     allow_grid_ch = bess_params["allow_grid_charging"] if allow_grid_override is None else allow_grid_override
     peak_limit_cfg = bess_params.get("peak_shaving_limit_kw")
     max_daily_cycles = bess_params.get("max_daily_cycles")
-    margin = float(bess_params.get("grid_charge_peak_margin", 0.98))
+    if combined:
+        margin = float(bess_params.get("grid_charge_peak_margin", 0.98))
 
     usable_kwh = max(0.0, bess_kwh * (soc_max_f - soc_min_f))
     max_load = series.get("max_load")
@@ -465,98 +475,48 @@ def simulate_tou_peak_shaving(
     base_month_peaks = series.get("base_month_peaks")
     if base_month_peaks is None:
         base_month_peaks = [0.0] * 13
-        for m, l_kw in zip(months, ld_list):
-            if l_kw > base_month_peaks[m]:
-                base_month_peaks[m] = l_kw
+        for month, load_kw in zip(months, ld_list):
+            if load_kw > base_month_peaks[month]:
+                base_month_peaks[month] = load_kw
 
-    win_flags = encode_dispatch_windows(windows)
-
-    sc_ratio_no_load = (
-        tariff["self_consumption_ratio"]
-        if (not has_load and tariff["mode"] != "feed_in" and tariff["self_consumption_ratio"] is not None)
-        else 0.0
+    if combined:
+        win_flags = encode_dispatch_windows(windows)
+    else:
+        strategy, charge_hours, discharge_hours = fixed_hours
+        ch_mask = _hour_mask(charge_hours)
+        dis_mask = _hour_mask(discharge_hours)
+    inputs = dict(
+        dt=dt, day_keys=day_keys, months=months, hours=hours, pv_list=pv_list, ld_list=ld_list,
+        imp_list=imp_list, exp_list=exp_list, has_load=has_load, bess_kwh=bess_kwh, pcs_kw=pcs_kw,
+        soc_min_f=soc_min_f, soc_max_f=soc_max_f, soc_init_f=soc_init_f, rte=rte, allow_grid_ch=allow_grid_ch,
+        peak_limit_cfg=peak_limit_cfg, max_daily_cycles=max_daily_cycles, sc_ratio_no_load=_no_load_ratio(tariff, has_load),
+        base_month_peaks=base_month_peaks, max_load=max_load,
     )
-    (
-        pv_export_kwh,
-        grid_import_kwh,
-        self_cons_kwh,
-        bat_ch_ac_kwh,
-        bat_dis_ac_kwh,
-        bat_dis_dc_kwh,
-        pv_to_bat_kwh,
-        grid_to_bat_kwh,
-        grid_charge_cost,
-        export_rev,
-        baseline_bill,
-        actual_bill,
-        max_day_dis_kwh,
-        act_month_peaks,
-    ) = dispatch_tou_peak_shaving_py(
-        dt=dt,
-        day_keys=day_keys,
-        weekends=weekends,
-        months=months,
-        hours=hours,
-        pv_list=pv_list,
-        ld_list=ld_list,
-        imp_list=imp_list,
-        exp_list=exp_list,
-        has_load=has_load,
-        bess_kwh=bess_kwh,
-        pcs_kw=pcs_kw,
-        soc_min_f=soc_min_f,
-        soc_max_f=soc_max_f,
-        soc_init_f=soc_init_f,
-        reserve_f=reserve_f,
-        rte=rte,
-        allow_grid_ch=allow_grid_ch,
-        peak_limit_cfg=peak_limit_cfg,
-        max_daily_cycles=max_daily_cycles,
-        margin=margin,
-        dc_cfg=dc_cfg,
-        sc_ratio_no_load=sc_ratio_no_load,
-        win_flags=win_flags,
-        base_month_peaks=base_month_peaks,
-        max_load=max_load,
-    )
+    if combined:
+        *scalars, act_month_peaks = dispatch_tou_peak_shaving_py(
+            **inputs, weekends=weekends, reserve_f=reserve_f, margin=margin, dc_cfg=dc_cfg, win_flags=win_flags,
+        )
+    else:
+        strat_code = 0 if strategy == "self_consumption" else (1 if strategy == "peak_shaving" else 2)
+        (export, grid_import, self_cons, charge, discharge, discharge_dc, grid_to_bat, charge_cost,
+         revenue, baseline, actual, act_month_peaks) = dispatch_candidate_fast_py(
+            **inputs, strat_code=strat_code, has_dc=dc_cfg is not None, ch_mask=ch_mask, dis_mask=dis_mask,
+            no_charge_hours=not charge_hours,
+        )
+        scalars = (export, grid_import, self_cons, charge, discharge, discharge_dc, None, grid_to_bat, charge_cost,
+                   revenue, baseline, actual, None)
 
-    max_day_cycles_obs = (max_day_dis_kwh / usable_kwh) if usable_kwh > 0.0 else 0.0
-    y1_demand_savings, avg_peak_red = compute_demand_charge_savings(
-        dc_cfg, has_load, base_month_peaks, act_month_peaks,
-    )
-
+    demand_savings, avg_peak_red = compute_demand_charge_savings(dc_cfg, has_load, base_month_peaks, act_month_peaks)
     night_aux_kwh = 0.0 if has_load else float(series.get("night_aux_kwh") or 0.0)
     night_aux_cost = 0.0 if has_load else float(series.get("night_aux_import_cost") or 0.0)
-    grid_import_kwh += night_aux_kwh
     y1_energy_kwh = series.get("y1_energy_kwh")
     if y1_energy_kwh is None:
         y1_energy_kwh = sum(pv_list) * dt
-    y1_energy_benefit = export_rev + (baseline_bill - actual_bill) - night_aux_cost
-    y1_gross_benefit = y1_energy_benefit + y1_demand_savings
-    eq_cycles = (bat_dis_dc_kwh / usable_kwh) if usable_kwh > 0 else 0.0
-    sc_rate_pct = (self_cons_kwh / y1_energy_kwh * 100.0) if y1_energy_kwh > 0 else 0.0
-
-    return {
-        "year1_energy_kwh": y1_energy_kwh,
-        "year1_energy_benefit": y1_energy_benefit,
-        "year1_demand_savings": y1_demand_savings,
-        "year1_gross_benefit": y1_gross_benefit,
-        "pv_export_kwh": round(pv_export_kwh, 2),
-        "grid_import_kwh": round(grid_import_kwh, 2),
-        "self_consumed_kwh": round(self_cons_kwh, 2),
-        "self_consumption_pct": round(sc_rate_pct, 2),
-        "battery_charge_kwh": round(bat_ch_ac_kwh, 2),
-        "battery_discharge_kwh": round(bat_dis_ac_kwh, 2),
-        "pv_to_bat_kwh": round(pv_to_bat_kwh, 2),
-        "grid_to_bat_kwh": round(grid_to_bat_kwh, 2),
-        "grid_charge_cost": round(grid_charge_cost, 2),
-        "equivalent_full_cycles": round(eq_cycles, 1),
-        "max_daily_cycles_observed": round(max_day_cycles_obs, 3),
-        "avg_monthly_peak_reduction_kw": round(avg_peak_red, 2),
-        "max_monthly_peak_increase_kw": round(
-            max((act_month_peaks[m] - base_month_peaks[m] for m in range(1, 13)), default=0.0), 4
-        ),
-    }
+    return _ac_result(
+        scalars, combined=combined, usable_kwh=usable_kwh, y1_energy_kwh=y1_energy_kwh,
+        demand_savings=demand_savings, avg_peak_red=avg_peak_red, night_aux_kwh=night_aux_kwh,
+        night_aux_cost=night_aux_cost, base_month_peaks=base_month_peaks, act_month_peaks=act_month_peaks,
+    )
 
 
 def format_bess_accounting_html(bess_optimization: dict[str, Any], *, language: str, currency: str) -> str:
@@ -652,117 +612,10 @@ def _simulate_candidate_fast(
     allow_grid_override: bool | None = None,
 ) -> dict[str, Any]:
     """Deterministic hourly/sub-hourly AC-coupled BESS dispatch model with cycle-cap and demand-charge tracking."""
-    dt = series["dt_hours"]
-    day_keys = series.get("day_keys") or list(range(len(series["hours"])))
-    months = series["months"]
-    hours = series["hours"]
-    pv_list = series["pv_kw"]
-    ld_list = series["load_kw"]
-    imp_list = series["imp_rates"]
-    exp_list = series["exp_rates"]
-    has_load = series["has_load"]
-
-    soc_min_f = bess_params["soc_min"]
-    soc_max_f = bess_params["soc_max"]
-    soc_init_f = bess_params["initial_soc"]
-    rte = bess_params["round_trip_efficiency"]
-    allow_grid_ch = bess_params["allow_grid_charging"] if allow_grid_override is None else allow_grid_override
-    peak_limit_cfg = bess_params.get("peak_shaving_limit_kw")
-    max_daily_cycles = bess_params.get("max_daily_cycles")
-
-    usable_kwh = max(0.0, bess_kwh * (soc_max_f - soc_min_f))
-    max_load = series.get("max_load")
-    if max_load is None:
-        max_load = max(ld_list) if ld_list else 0.0
-    dc_cfg = tariff.get("demand_charge")
-    base_month_peaks = series.get("base_month_peaks")
-    if base_month_peaks is None:
-        base_month_peaks = [0.0] * 13
-        for m, l_kw in zip(months, ld_list):
-            if l_kw > base_month_peaks[m]:
-                base_month_peaks[m] = l_kw
-
-    ch_mask = bytearray(24)
-    for hr in charge_hours:
-        ch_mask[hr] = 1
-    dis_mask = bytearray(24)
-    for hr in discharge_hours:
-        dis_mask[hr] = 1
-    sc_ratio_no_load = (
-        tariff["self_consumption_ratio"]
-        if (not has_load and tariff["mode"] != "feed_in" and tariff["self_consumption_ratio"] is not None)
-        else 0.0
+    return _simulate_ac(
+        series, bess_kwh, pcs_kw, tariff, bess_params, allow_grid_override,
+        fixed_hours=(strategy, charge_hours, discharge_hours),
     )
-    strat_code = 0 if strategy == "self_consumption" else (1 if strategy == "peak_shaving" else 2)
-    (
-        pv_export_kwh,
-        grid_import_kwh,
-        self_cons_kwh,
-        bat_ch_ac_kwh,
-        bat_dis_ac_kwh,
-        bat_dis_dc_kwh,
-        grid_to_bat_kwh,
-        grid_charge_cost,
-        export_rev,
-        baseline_bill,
-        actual_bill,
-        act_month_peaks,
-    ) = dispatch_candidate_fast_py(
-        dt=dt,
-        day_keys=day_keys,
-        months=months,
-        hours=hours,
-        pv_list=pv_list,
-        ld_list=ld_list,
-        imp_list=imp_list,
-        exp_list=exp_list,
-        has_load=has_load,
-        bess_kwh=bess_kwh,
-        pcs_kw=pcs_kw,
-        strat_code=strat_code,
-        soc_min_f=soc_min_f,
-        soc_max_f=soc_max_f,
-        soc_init_f=soc_init_f,
-        rte=rte,
-        allow_grid_ch=allow_grid_ch,
-        peak_limit_cfg=peak_limit_cfg,
-        max_daily_cycles=max_daily_cycles,
-        has_dc=dc_cfg is not None,
-        sc_ratio_no_load=sc_ratio_no_load,
-        ch_mask=ch_mask,
-        dis_mask=dis_mask,
-        no_charge_hours=not charge_hours,
-        base_month_peaks=base_month_peaks,
-        max_load=max_load,
-    )
-
-    y1_demand_savings, avg_peak_red = compute_demand_charge_savings(dc_cfg, has_load, base_month_peaks, act_month_peaks)
-    night_aux_kwh = 0.0 if has_load else float(series.get("night_aux_kwh") or 0.0)
-    night_aux_cost = 0.0 if has_load else float(series.get("night_aux_import_cost") or 0.0)
-    grid_import_kwh += night_aux_kwh
-    y1_energy_kwh = series.get("y1_energy_kwh")
-    if y1_energy_kwh is None:
-        y1_energy_kwh = sum(pv_list) * dt
-    y1_energy_benefit = export_rev + (baseline_bill - actual_bill) - night_aux_cost
-    eq_cycles = (bat_dis_dc_kwh / usable_kwh) if usable_kwh > 0 else 0.0
-    sc_rate_pct = (self_cons_kwh / y1_energy_kwh * 100.0) if y1_energy_kwh > 0 else 0.0
-
-    return {
-        "year1_energy_kwh": y1_energy_kwh,
-        "year1_energy_benefit": y1_energy_benefit,
-        "year1_demand_savings": y1_demand_savings,
-        "year1_gross_benefit": y1_energy_benefit + y1_demand_savings,
-        "pv_export_kwh": round(pv_export_kwh, 2),
-        "grid_import_kwh": round(grid_import_kwh, 2),
-        "self_consumed_kwh": round(self_cons_kwh, 2),
-        "self_consumption_pct": round(sc_rate_pct, 2),
-        "battery_charge_kwh": round(bat_ch_ac_kwh, 2),
-        "battery_discharge_kwh": round(bat_dis_ac_kwh, 2),
-        "grid_to_bat_kwh": round(grid_to_bat_kwh, 2),
-        "grid_charge_cost": round(grid_charge_cost, 2),
-        "equivalent_full_cycles": round(eq_cycles, 1),
-        "avg_monthly_peak_reduction_kw": round(avg_peak_red, 2),
-    }
 
 
 def build_accounting_breakdown(

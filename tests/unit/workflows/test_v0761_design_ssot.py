@@ -14,9 +14,8 @@ from tests.unit.workflows.test_v056_field_fixes import _seed_workspace
 
 
 class GroundDesignParityTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        _, cls.store, cls.cli = _seed_workspace()
+    def setUp(self):
+        _, self.store, self.cli = _seed_workspace(self)
 
     def tracker_spec(self, **layout):
         request = SingleDesignRequest(
@@ -59,6 +58,11 @@ class GroundDesignParityTests(unittest.TestCase):
         for field in ("AxisAzim=17.0", "MinPhi=-46.0", "MaxPhi=53.0"):
             self.assertIn(field, variants[-1])
 
+        expected = {"module_rows": 2, "pitch_m": 12.0, "collector_width_m": 4.731, "gcr": round(4.731 / 12.0, 4)}
+        for key, value in expected.items():
+            self.assertEqual(result["design_summary"]["resolved_layout"][key], value)
+            self.assertEqual(result["utility_summary"][key], value)
+
     def test_nested_tracker_is_equivalent_and_preserves_explicit_zero(self):
         spec = self.tracker_spec(backtracking=False)
         spec["azimuth"] = 0.0
@@ -76,13 +80,6 @@ class GroundDesignParityTests(unittest.TestCase):
                          for speed in (12.0, 18.0)]
         self.assertNotEqual(first["design_digest"], second["design_digest"])
         self.assertEqual(second["design_summary"]["resolved_layout"]["wind_stow_speed_ms"], 18.0)
-
-    def test_default_tracker_rows_include_inter_module_gap(self):
-        result = self.solve(self.tracker_spec())
-        expected = {"module_rows": 2, "pitch_m": 12.0, "collector_width_m": 4.731, "gcr": round(4.731 / 12.0, 4)}
-        for key, value in expected.items():
-            self.assertEqual(result["design_summary"]["resolved_layout"][key], value)
-            self.assertEqual(result["utility_summary"][key], value)
 
     def test_dome_default_and_landscape_pair_count_both_faces(self):
         for layout, width in [({}, 2.333), ({"module_rows": 2, "spacing_y_m": 0.04,
@@ -113,12 +110,6 @@ class GroundDesignParityTests(unittest.TestCase):
 
 
 class IntentHygieneTests(unittest.TestCase):
-    def test_explicit_empty_impact_and_out_of_bounds_base_rejected(self):
-        for bad in ({"impact": ""}, {"base": 1.0 + 1e-13}):
-            items, diagnostics = validate_intent_assumptions([{"field": "tariff_rate", "low": 0, "high": 1, **bad}])
-            self.assertFalse(items)
-            self.assertTrue(diagnostics)
-
     def test_missing_inputs_do_not_become_zero_cost_or_zero_energy(self):
         assumptions, diagnostics = validate_intent_assumptions([
             {"field": "tariff_rate", "low": 0.08, "high": 0.09, "impact": "low"},

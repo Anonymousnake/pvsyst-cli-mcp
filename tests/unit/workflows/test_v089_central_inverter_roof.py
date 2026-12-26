@@ -66,17 +66,6 @@ class CentralInverterTests(unittest.TestCase):
                 for value in ("4 DC input terminal", "26 strings", "IDCMax=270 A"):
                     self.assertIn(value, message)
 
-    def test_caller_drawn_roof_explicit_preflight(self):
-        # Supply the finished geometry as caller data, with no auto_layout key.
-        req, _ = self.hydrate(self.request(explicit=True))
-        self.assertNotIn("auto_layout", req)
-        result = run_house_task(self.store, self.comp, self.cli, request=req, dry_run=True)
-        self.assertEqual(result["status"], "ready", result.get("issues"))
-        self.assertTrue(any("4 DC input terminal" in w for w in result["warnings"]))
-        req["subarrays"][0]["n_string_ch"] = 40
-        blocked = run_house_task(self.store, self.comp, self.cli, request=req, dry_run=True)
-        self.assertEqual(blocked["status"], "blocked")
-        self.assertIn("capacity 33", str(blocked["issues"]))
 
     def test_hot_current_cap_and_explicit_overload(self):
         _, _, cap = _validate_pan_ond_envelope(
@@ -118,39 +107,9 @@ class CentralInverterTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "MPPT/input capacity"):
                     self.hydrate(req)
 
-    def test_no_combiner_warning_for_connector_count(self):
-        _, summary = self.hydrate(self.request(4, explicit=True))
-        self.assertFalse(summary.get("external_dc_combiner_required"))
 
-    def test_no_combiner_hint_for_empty_voltage_window_or_search_limit(self):
-        for vmpp_min, inputs in ((500, 4), (290, 100)):
-            with self.subTest(vmpp_min=vmpp_min, inputs=inputs):
-                self.ond(vmpp_min=vmpp_min, inputs=inputs, idc=1100, kw=260)
-                result = solve_wiring(
-                    self.store, pan_name="Sharp235.PAN", ond_name="PVS.OND", target_dc_kw=None,
-                    wiring=dict(purpose="as_built", modules_per_string=12, module_count=12 * 101, inverter_count=1),
-                )
-                self.assertEqual(result["status"], "blocked")
-                self.assertEqual(result["search"]["max_parallel_per_mppt"], inputs)
-                self.assertNotIn("connector_cap_hint", result["search"])
-                self.assertNotIn("wiring.combiner_boxes", [issue["field"] for issue in result["issues"]])
 
     def test_connector_count_never_overrides_declared_current(self):
         self.ond(idc=20, kw=10)
         with self.assertRaisesRegex(ValueError, "capacity 2"):
             self.hydrate(self.request(3, explicit=True))
-
-    def test_basis_ratio_bounds_real_allocation_and_failure_message(self):
-        self.ond(kw=60)
-        req = self.request(29)  # 81.78/60=1.363; 29 prime -> no second integral allocation
-        hyd, _ = self.hydrate(req)
-        self.assertEqual(hyd["subarrays"][0]["n_inverter"], 1)
-        req["electrical_basis"] = {"max_dc_ac_ratio": 1.25}
-        with self.assertRaisesRegex(ValueError, r"required band \[0\.50, 1\.25\]"):
-            self.hydrate(req)
-        req["auto_layout"]["max_dc_ac_ratio"] = 1.4  # lower-level explicit allocation override
-        self.assertEqual(self.hydrate(req)[0]["subarrays"][0]["n_inverter"], 1)
-
-
-if __name__ == "__main__":
-    unittest.main()

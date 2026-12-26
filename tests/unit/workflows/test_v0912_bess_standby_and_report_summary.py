@@ -47,91 +47,32 @@ class V0912StandbyAndReportSummaryTests(unittest.TestCase):
         _write_pv_csv(cls.csv_alt, scale=1.05, night_kw=-0.02)
 
     def test_blind027_zero_bess_matches_evaluate_economics_with_night_standby(self) -> None:
-        tariff = {
-            "mode": "self_consumption_flat",
-            "import_tariff": 0.18,
-            "feed_in_tariff": 0.18,
-            "self_consumption_ratio": 0.7,
-        }
-        financial = {
-            "currency": "USD",
-            "fixed_capex": 120000.0,
-            "opex_per_kw_year": 15.0,
-            "project_life_years": 25,
-            "discount_rate_pct": 7.0,
-            "first_year_degradation_pct": 1.0,
-            "annual_degradation_pct": 0.5,
-        }
-        econ = evaluate_economics(
-            workspace=self.ws,
-            scenarios=[{"label": "PV_Base", "csv_name": self.csv_base.name, "installed_dc_kw": 100.0}],
-            tariff=tariff,
-            financial=financial,
-            include_cashflow_schedule=False,
-        )
-        sc = econ["scenarios"][0]
-        self.assertGreater(sc["night_auxiliary_import_kwh"], 100.0)
-        econ_fin = sc["financials"]
-
-        for streaming in (False, True):
-            ctx = patch.object(RegularResultCsv, "load_columnar", return_value=None) if streaming else nullcontext()
-            with self.subTest(streaming=streaming), ctx:
-                opt = optimize_bess_sizing(
-                    workspace=self.ws,
-                    baseline_csv=self.csv_base.name,
-                    installed_dc_kw=100.0,
-                    bess_kwh_values=[0.0],
-                    pcs_kw_values=[20.0],
-                    strategies=["self_consumption"],
-                    tariff=tariff,
-                    financial=financial,
-                    verbose=True,
-                )
-                pv0 = opt["best"]
-                self.assertEqual(pv0["bess_kwh"], 0.0)
-                self.assertAlmostEqual(pv0["year1_gross_benefit"], econ_fin["year1_gross_benefit"], delta=0.01)
-                self.assertAlmostEqual(pv0["npv"], econ_fin["npv"], delta=0.05)
-
-    def test_blind027_spot_zero_bess_reconciles_night_standby(self) -> None:
-        tariff = {
-            "mode": "spot",
-            "spot_price": {
-                "import_prices": [0.22] * 8760,
-                "export_prices": [0.10] * 8760,
-            },
-        }
-        financial = {
-            "currency": "USD",
-            "fixed_capex": 100000.0,
-            "project_life_years": 1,
-            "first_year_degradation_pct": 0.0,
-            "annual_degradation_pct": 0.0,
-            "discount_rate_pct": 0.0,
-            "tariff_escalation_pct": 0.0,
-        }
-        econ = evaluate_economics(
-            workspace=self.ws,
-            scenarios=[{"label": "PV_Spot", "csv_name": self.csv_base.name, "installed_dc_kw": 100.0}],
-            tariff=tariff,
-            financial=financial,
-            include_cashflow_schedule=False,
-        )
-        opt = optimize_bess_sizing(
-            workspace=self.ws,
-            baseline_csv=self.csv_base.name,
-            installed_dc_kw=100.0,
-            bess_kwh_values=[0.0],
-            pcs_kw_values=[20.0],
-            strategies=["spot_dp"],
-            tariff=tariff,
-            financial=financial,
-            verbose=True,
-        )
-        self.assertAlmostEqual(
-            opt["best"]["year1_gross_benefit"],
-            econ["scenarios"][0]["financials"]["year1_gross_benefit"],
-            delta=0.02,
-        )
+        flat = dict(mode="self_consumption_flat", import_tariff=0.18, feed_in_tariff=0.18,
+                    self_consumption_ratio=0.7)
+        spot = dict(mode="spot", spot_price=dict(import_prices=[0.22] * 8760, export_prices=[0.10] * 8760))
+        long_term = dict(currency="USD", fixed_capex=120000, opex_per_kw_year=15, project_life_years=25,
+                         discount_rate_pct=7, first_year_degradation_pct=1, annual_degradation_pct=0.5)
+        annual = dict(currency="USD", fixed_capex=100000, project_life_years=1, first_year_degradation_pct=0,
+                      annual_degradation_pct=0, discount_rate_pct=0, tariff_escalation_pct=0)
+        scenario = dict(label="PV", csv_name=self.csv_base.name, installed_dc_kw=100)
+        for strategy, tariff, financial, tolerance in (
+            ("self_consumption", flat, long_term, 0.01), ("spot_dp", spot, annual, 0.02),
+        ):
+            inputs = dict(workspace=self.ws, tariff=tariff, financial=financial)
+            econ = evaluate_economics(scenarios=[scenario], include_cashflow_schedule=False, **inputs)
+            measured = econ["scenarios"][0]
+            self.assertAlmostEqual(measured["night_auxiliary_import_kwh"], 365 * 16 * 0.02, delta=0.01)
+            for streaming in (False, True):
+                reader = patch.object(RegularResultCsv, "load_columnar", return_value=None) if streaming else nullcontext()
+                with self.subTest(strategy=strategy, streaming=streaming), reader:
+                    candidate = optimize_bess_sizing(
+                        baseline_csv=self.csv_base.name, installed_dc_kw=100, bess_kwh_values=[0],
+                        pcs_kw_values=[20], strategies=[strategy], verbose=True, **inputs,
+                    )["best"]
+                    self.assertEqual(candidate["bess_kwh"], 0)
+                    self.assertAlmostEqual(candidate["year1_gross_benefit"],
+                                           measured["financials"]["year1_gross_benefit"], delta=tolerance)
+                    self.assertAlmostEqual(candidate["npv"], measured["financials"]["npv"], delta=0.05)
 
     def test_blind028_report_scenario_summaries_and_pr_mean_note_and_xlsx_resource(self) -> None:
         # 1) generate_report returns structured per-scenario KPIs and deltas

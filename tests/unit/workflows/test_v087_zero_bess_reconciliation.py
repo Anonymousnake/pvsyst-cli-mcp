@@ -53,38 +53,33 @@ class ZeroBessReconciliationTests(unittest.TestCase):
                                    installed_dc_kw=10.0, bess_kwh_values=[0.0], pcs_kw_values=[1.0],
                                    financial=FIN, tariff=tariff, calendar=calendar, verbose=True, **kwargs)
 
-    def parity(self, csv_name, tariff=None, calendar=None):
-        result = evaluate_economics(workspace=self.ws, financial=FIN, tariff=tariff, calendar=calendar,
-                                    scenarios=[dict(label="PV", csv_name=csv_name, installed_dc_kw=10.0)])
-        measured = result["scenarios"][0]["financials"]["year1_gross_benefit"]
-        candidate = self.size(csv_name, tariff, calendar)["best"]
-        self.assertEqual(candidate["bess_kwh"], 0.0)
-        self.assertAlmostEqual(measured, 1840.0, delta=1e-6)
-        self.assertAlmostEqual(candidate["year1_gross_benefit"], measured, delta=1e-6)
-
-    def test_signed_tou(self):
-        self.parity("signed.csv", TOU)
-
-    def test_ratio_tou(self):
-        self.parity("pure.csv", dict(TOU, self_consumption_ratio=0.5))
-
-    def test_ratio_calendar(self):
-        self.parity("pure.csv", calendar=dict(commissioning_month="2023-01",
-                                              phases=[dict(PHASE, self_consumption_ratio=0.5)]))
-
     def test_external_calendar_and_peak_metadata(self):
-        cal = dict(commissioning_month="2023-01", phases=[PHASE], load_profile_csv="external.csv")
-        with patch.object(_bess_calendar, "sweep_bess_batch_opt",
-                          wraps=_bess_calendar.sweep_bess_batch_opt) as dispatch:
-            self.parity("pure.csv", calendar=cal)
-        series = dispatch.call_args.kwargs["series"]
-        self.assertTrue(series["has_load"])
-        self.assertEqual(series["max_load"], 12)
-        self.assertEqual(series["base_month_peaks"], list(range(13)))
-
-    def test_signed_spot(self):
-        self.parity("signed.csv", dict(mode="spot", spot_price=dict(
-            import_prices=[2.0] * 8760, export_prices=[0.0] * 8760)))
+        spot = dict(mode="spot", spot_price=dict(import_prices=[2.0] * 8760, export_prices=[0.0] * 8760))
+        ratio = dict(commissioning_month="2023-01", phases=[dict(PHASE, self_consumption_ratio=0.5)])
+        external = dict(commissioning_month="2023-01", phases=[PHASE], load_profile_csv="external.csv")
+        for csv_name, tariff, calendar in (
+            ("signed.csv", TOU, None), ("signed.csv", spot, None),
+            ("pure.csv", dict(TOU, self_consumption_ratio=0.5), None),
+            ("pure.csv", None, ratio), ("pure.csv", None, external),
+        ):
+            with self.subTest(csv=csv_name, mode=tariff and tariff["mode"], calendar=calendar):
+                scenario = dict(label="PV", csv_name=csv_name, installed_dc_kw=10)
+                result = evaluate_economics(workspace=self.ws, scenarios=[scenario], financial=FIN,
+                                            tariff=tariff, calendar=calendar)
+                measured = result["scenarios"][0]["financials"]["year1_gross_benefit"]
+                self.assertAlmostEqual(measured, 1840.0, delta=1e-6)
+                capture = nullcontext()
+                if calendar is external:
+                    capture = patch.object(_bess_calendar, "sweep_bess_batch_opt", wraps=_bess_calendar.sweep_bess_batch_opt)
+                with capture as dispatch:
+                    candidate = self.size(csv_name, tariff, calendar)["best"]
+                self.assertEqual(candidate["bess_kwh"], 0.0)
+                self.assertAlmostEqual(candidate["year1_gross_benefit"], measured, delta=1e-6)
+                if dispatch is not None:
+                    series = dispatch.call_args.kwargs["series"]
+                    self.assertTrue(series["has_load"])
+                    self.assertEqual(series["max_load"], 12)
+                    self.assertEqual(series["base_month_peaks"], list(range(13)))
 
     def test_external_load_alignment_and_conflict(self):
         rows = (self.ud / "external.csv").read_text(encoding="utf-8").splitlines()

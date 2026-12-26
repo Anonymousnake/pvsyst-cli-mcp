@@ -114,6 +114,10 @@ def subtract(a: tuple[float, float, float], b: tuple[float, float, float]) -> tu
     return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
 
 
+def _dot(left: tuple[float, float, float], right: tuple[float, float, float]) -> float:
+    return left[0] * right[0] + left[1] * right[1] + left[2] * right[2]
+
+
 def cross(a: tuple[float, float, float], b: tuple[float, float, float]) -> tuple[float, float, float]:
     return (
         a[1] * b[2] - a[2] * b[1],

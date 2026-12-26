@@ -85,11 +85,6 @@ class CatalogOriginTests(unittest.TestCase):
         self.assertFalse(selected["used_generic_fallback"])
         self.assert_fallback(self.select(), "workspace")
 
-    def test_same_name_prefers_eligible_workspace(self):
-        self.write_ond("builtin")
-        self.write_ond("workspace")
-        self.assert_fallback(self.select(), "workspace")
-
     def test_shadowed_builtin_cannot_be_replayed_as_rejected_workspace_equipment(self):
         self.write_ond("workspace", voltage=600)
         self.write_ond("builtin")

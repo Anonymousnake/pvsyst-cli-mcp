@@ -4,19 +4,24 @@ from __future__ import annotations
 from pathlib import Path
 import tempfile
 import unittest
+from types import SimpleNamespace
 
-from pvsyst_auto.workflows._optimize_helpers import validate_calendar_storage
 from pvsyst_auto.workflows.bess_optimize import optimize_bess_sizing
 from pvsyst_auto.workflows.optimize import run_feasibility_study
 from tests.unit.workflows.test_v085_calendar_bankable import _write_pv_and_load_csvs
 
 
-def _seed_pv_and_load(ws: Path) -> tuple[str, str]:
-    loads = [140.0 if 10 <= hour <= 21 else 40.0 for hour in range(24)]
-    return _write_pv_and_load_csvs(ws, peak_irradiance=600.0, peak_kw=90.0, hourly_load=loads)
-
-
 class CalendarBessSizingTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.workspace = Path(tmp.name)
+        loads = [140.0 if 10 <= hour <= 21 else 40.0 for hour in range(24)]
+        pv, load = _write_pv_and_load_csvs(self.workspace, peak_irradiance=600, peak_kw=90, hourly_load=loads)
+        self.inputs = dict(installed_dc_kw=100, financial=self._financial(), calendar=self._calendar(load))
+        self.sizing = dict(bess_kwh_values=[0, 100], pcs_kw_values=[50], strategies=["tou_arbitrage"])
+        self.pv = pv
+
     def _calendar(self, load_csv: str) -> dict:
         return {
             "commissioning_month": "2027-01",
@@ -50,79 +55,38 @@ class CalendarBessSizingTests(unittest.TestCase):
         }
 
     def test_calendar_bess_sizing_dual_accounting_and_bankable(self):
-        with tempfile.TemporaryDirectory() as td:
-            ws = Path(td)
-            pv_csv, load_csv = _seed_pv_and_load(ws)
-            res = optimize_bess_sizing(
-                workspace=ws,
-                baseline_csv=pv_csv,
-                installed_dc_kw=100.0,
-                bess_kwh_values=[0.0, 100.0, 200.0],
-                pcs_kw_values=[50.0, 100.0],
-                tariff=None,
-                financial=self._financial(),
-                calendar=self._calendar(load_csv),
-                strategies=["tou_arbitrage"],
-                dry_run=True,
-                verbose=True,
-            )
-            self.assertTrue(res["calendar_mode"])
-            self.assertEqual(res["evaluated_count"], 5)
-            self.assertEqual(res["calendar_summary"]["phase_count"], 2)
-            self.assertIsNotNone(res["best"])
-            nonzero = [c for c in res["candidates"] if c["bess_kwh"] > 0]
-            self.assertTrue(all("accounting_breakdown" in c for c in nonzero))
-            self.assertTrue(all("pvsyst_native_pv_only" in c["accounting_breakdown"] for c in nonzero))
-            self.assertTrue(all("extended_grid_charge_delta" in c["accounting_breakdown"] for c in nonzero))
-            self.assertTrue(all("financing_summary" in c and "tax_summary" in c for c in nonzero))
-            self.assertTrue(all(len(c["phase_breakdown"]) == 2 for c in res["candidates"]))
-
-    def test_multiphase_stage2_verify_fails_closed(self):
-        with tempfile.TemporaryDirectory() as td:
-            ws = Path(td)
-            pv_csv, load_csv = _seed_pv_and_load(ws)
-            with self.assertRaisesRegex(ValueError, "Stage 2|verify_top_k"):
-                optimize_bess_sizing(
-                    workspace=ws,
-                    baseline_csv=pv_csv,
-                    installed_dc_kw=100.0,
-                    bess_kwh_values=[0.0, 100.0],
-                    pcs_kw_values=[50.0],
-                    tariff=None,
-                    financial=self._financial(),
-                    calendar=self._calendar(load_csv),
-                    verify_top_k=1,
-                    dry_run=True,
-                )
+        result = optimize_bess_sizing(
+            workspace=self.workspace, baseline_csv=self.pv, **self.inputs,
+            bess_kwh_values=[0, 100, 200], pcs_kw_values=[50, 100], strategies=["tou_arbitrage"],
+            tariff=None, dry_run=True, verbose=True,
+        )
+        self.assertTrue(result["calendar_mode"])
+        self.assertEqual(result["evaluated_count"], 5)
+        self.assertEqual(result["calendar_summary"]["phase_count"], 2)
+        self.assertIsNotNone(result["best"])
+        nonzero = [candidate for candidate in result["candidates"] if candidate["bess_kwh"] > 0]
+        self.assertEqual(len(nonzero), 4)
+        for candidate in nonzero:
+            self.assertIn("pvsyst_native_pv_only", candidate["accounting_breakdown"])
+            self.assertIn("extended_grid_charge_delta", candidate["accounting_breakdown"])
+            self.assertIn("financing_summary", candidate)
+            self.assertIn("tax_summary", candidate)
+        for candidate in result["candidates"]:
+            self.assertEqual(len(candidate["phase_breakdown"]), 2)
 
     def test_feasibility_study_calendar_with_bess_sizing_preflight_and_exec(self):
-        with tempfile.TemporaryDirectory() as td:
-            ws = Path(td)
-            pv_csv, load_csv = _seed_pv_and_load(ws)
-            spec = {
-                "study_name": "CalendarBessStudy",
-                "existing_csv": pv_csv,
-                "installed_dc_kw": 100.0,
-                "financial": self._financial(),
-                "calendar": self._calendar(load_csv),
-                "bess_sizing": {
-                    "bess_kwh_values": [0.0, 100.0],
-                    "pcs_kw_values": [50.0],
-                    "strategies": ["tou_arbitrage"],
-                },
-            }
-            validate_calendar_storage(spec)
-            with self.assertRaisesRegex(ValueError, "Stage 2|verify_top_k"):
-                validate_calendar_storage({**spec, "bess_sizing": {**spec["bess_sizing"], "verify_top_k": 1}})
+        store = SimpleNamespace(workspace=self.workspace, components=None)
+        spec = dict(study_name="CalendarBessStudy", existing_csv=self.pv, bess_sizing=self.sizing, **self.inputs)
+        result = run_feasibility_study(store, store, spec=spec, dry_run=True, verbose=True)
+        self.assertTrue(result["bess_optimization"]["calendar_mode"])
+        self.assertEqual(result["bess_optimization"]["evaluated_count"], 2)
 
-            class _DummyStore:
-                workspace = ws
-                components = None
-
-            out = run_feasibility_study(_DummyStore(), _DummyStore(), spec=spec, dry_run=True, verbose=True)
-            bess_out = out.get("bess_optimization") or {}
-            self.assertTrue(bess_out.get("calendar_mode"), out)
-            self.assertEqual(bess_out.get("evaluated_count"), 2)
+        stage_two = dict(self.sizing, verify_top_k=1)
+        with self.assertRaisesRegex(ValueError, "Stage 2|verify_top_k"):
+            run_feasibility_study(store, store, spec=dict(spec, bess_sizing=stage_two), dry_run=True)
+        with self.assertRaisesRegex(ValueError, "Stage 2|verify_top_k"):
+            optimize_bess_sizing(workspace=self.workspace, baseline_csv=self.pv, tariff=None,
+                                 **self.inputs, **stage_two, dry_run=True)
 
 
 if __name__ == "__main__":

@@ -21,21 +21,30 @@ from pvsyst_auto.workflows.design_selector import compare_design_options
 from tests._fixtures import FakeCliBase, init_workspace, write_utf8_crlf
 
 
-def _seed_workspace() -> tuple[Path, VariantStore, FakeCliBase]:
-    root = Path(tempfile.mkdtemp(prefix="pvsyst_v056_"))
-    ws = init_workspace(root / "PVsyst8.1_Data")
+def _seed_workspace(test: unittest.TestCase, *, sungrow=False) -> tuple[Path, VariantStore, FakeCliBase]:
+    folder = tempfile.TemporaryDirectory()
+    test.addCleanup(folder.cleanup)
+    ws = init_workspace(Path(folder.name) / "PVsyst8.1_Data")
+    if sungrow:
+        panel = ("JASolar", "JAM72D40-595", "Ejea_595W.PAN")
+        inverter = ("Sungrow", "SG350HX-20", "SG350HX.OND", 352.0, 30)
+    else:
+        panel = ("LabPV", "Mono595Bifi", "LabPV_595W.PAN")
+        inverter = ("LabInv", "Inv320K", "LabInv_320kW.OND", 350.0, 12)
+    manufacturer, model, pan_name = panel
     pan = synthesize_pan_from_datasheet(
-        manufacturer="LabPV", model="Mono595Bifi", pnom_w=595.0,
+        manufacturer=manufacturer, model=model, pnom_w=595.0,
         isc_a=14.42, voc_v=52.2, imp_a=13.65, vmp_v=43.59,
         width_m=1.134, height_m=2.333, bifaciality_factor=0.80,
     )[0]
+    manufacturer, model, ond_name, maximum, inputs = inverter
     ond = synthesize_ond_from_datasheet(
-        manufacturer="LabInv", model="Inv320K", pnom_ac_kw=320.0, pmax_ac_kw=350.0,
+        manufacturer=manufacturer, model=model, pnom_ac_kw=320.0, pmax_ac_kw=maximum,
         vmpp_min_v=500.0, vmpp_max_v=1500.0, vabs_max_v=1500.0,
-        nb_mppt=6, nb_inputs=12, idc_max_a=450.0, effic_max_pct=99.0, effic_euro_pct=98.8,
+        nb_mppt=6, nb_inputs=inputs, idc_max_a=450.0, effic_max_pct=99.0, effic_euro_pct=98.8,
     )[0]
-    write_utf8_crlf(ws / "ComposPV" / "PVmodules" / "LabPV_595W.PAN", pan)
-    write_utf8_crlf(ws / "ComposPV" / "Inverters" / "LabInv_320kW.OND", ond)
+    write_utf8_crlf(ws / "ComposPV" / "PVmodules" / pan_name, pan)
+    write_utf8_crlf(ws / "ComposPV" / "Inverters" / ond_name, ond)
     write_utf8_crlf(
         ws / "Sites" / "Ejea.SIT",
         "PVObject_=pvSite\n  Version=8.1.7\n  Site=Ejea\n  Country=ES\n  Latitude=42.12\n  Longitude=-1.18\n  Altitude=300.0\n  TimeZone=1.0\nEnd of PVObject pvSite\n",
@@ -64,7 +73,7 @@ class _ForbiddenCli:
 
 class V056FieldFixesUnitTests(unittest.TestCase):
     def test_zero_cli_intent_gate_never_touches_cli(self):
-        ws, store, _ = _seed_workspace()
+        ws, store, _ = _seed_workspace(self)
         spec = {
             "project_prefix": "ZeroCliGate",
             "year": 2024,
@@ -93,7 +102,7 @@ class V056FieldFixesUnitTests(unittest.TestCase):
             self.assertLess(opt["low_value"], opt["high_value"], opt)
 
     def test_ground_tracker_emits_design_digest_and_supports_semantic_pitch_and_azimuth_edit(self):
-        _, store, cli = _seed_workspace()
+        _, store, cli = _seed_workspace(self)
         base_spec = {
             "scope": "ground_tracker",
             "new_project": "EjeaTrkBase.PRJ",
@@ -140,7 +149,7 @@ class V056FieldFixesUnitTests(unittest.TestCase):
         self.assertGreater(diff["before"]["gcr"], diff["after"]["gcr"])
 
     def test_shade_aware_mppt_explicit_shading_outcome_and_warning_on_fallback(self):
-        _, store, cli = _seed_workspace()
+        _, store, cli = _seed_workspace(self)
         spec = {
             "scope": "ground_tracker",
             "new_project": "TrkShadeOutcome.PRJ",
@@ -195,7 +204,7 @@ class V056FieldFixesUnitTests(unittest.TestCase):
             self.assertIn(";GlobHor;", merged.read_text(encoding="utf-8"))
 
     def test_launch_diagnostics_and_wiring_compatibility_and_env_alias(self):
-        ws, _, _ = _seed_workspace()
+        ws, _, _ = _seed_workspace(self)
         markers = inspect_workspace_markers(ws)
         self.assertTrue(markers["exists"])
         self.assertEqual(markers["missing_markers"], [])

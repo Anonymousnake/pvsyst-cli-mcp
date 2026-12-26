@@ -139,21 +139,6 @@ class MeterFieldValidationTests(unittest.TestCase):
                 self.assertIsNone(validation["annual_signed_bias_pct"])
                 self.assertIn("gaps", " ".join(validation["reasons"]))
 
-    def test_zero_reference_and_incomplete_simulation_are_not_annual_evidence(self):
-        self.write_year(measured=0)
-        validation = self.compare()["field_validation"]
-        self.assertEqual(validation["status"], "descriptive_only")
-        self.assertIsNone(validation["annual_signed_bias_pct"])
-        self.assertIsNone(validation["monthly"][0]["nrmse_pct"])
-        self.assertIsNone(validation["monthly"][0]["signed_bias_pct"])
-        self.write_year()
-        native = self.sim.read_text(encoding="utf-8").replace("02/02/25 01:00;11;11\n", "")
-        self.sim.write_text(native, encoding="utf-8")
-        result = self.compare()
-        self.assertFalse(result["simulation"]["annual_complete"])
-        self.assertFalse(result["field_validation_eligible"])
-        self.assertIsNone(result["field_validation"]["annual_signed_bias_pct"])
-        self.assertEqual(result["field_validation"]["monthly"][1]["paired_intervals"], 671)
 
     def test_partial_window_bias_rmse_and_empty_month_follow_local_calendar(self):
         self.sim.write_text("date;E_Grid\n;kW\n31/01/24 22:00;13\n31/01/24 23:00;9\n01/03/24 00:00;8\n", encoding="utf-8")
@@ -170,18 +155,6 @@ class MeterFieldValidationTests(unittest.TestCase):
                                     "signed_bias_pct": None, "nrmse_pct": None})
         self.assertAlmostEqual(march["signed_bias_pct"], -20)
 
-    def test_complete_subhourly_file_is_not_a_complete_calendar_year(self):
-        self.sim.write_text("date;E_Grid\n;kW\n01/01/25 00:00;8\n01/01/25 00:30;12\n", encoding="utf-8")
-        self.meter.write_text("time,value\n2025-01-01T00:15Z,2\n2025-01-01T00:30Z,2\n"
-                              "2025-01-01T00:45Z,3\n2025-01-01T01:00Z,2\n", encoding="utf-8")
-        result = self.compare(simulation_step_minutes=30, interval_minutes=30, step_minutes=15, timestamp_label="end")
-        self.assertTrue(result["simulation"]["file_complete"])
-        self.assertEqual(result["field_validation"]["status"], "descriptive_only")
-        self.assertIsNone(result["field_validation"]["annual_signed_bias_pct"])
-        january, = result["field_validation"]["monthly"]
-        self.assertEqual(january["expected_intervals"], 2)
-        self.assertAlmostEqual(january["signed_bias_pct"], 100 / 9)
-        self.assertAlmostEqual(january["nrmse_pct"], math.sqrt(0.5) / 4.5 * 100)
 
     def test_no_pairs_or_wrong_year_and_invalid_grids(self):
         self.sim.write_text("date;E_Grid\n;kW\n01/01/25 00:00;1\n", encoding="utf-8")

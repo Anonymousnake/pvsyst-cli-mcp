@@ -29,6 +29,7 @@ from pvsyst_auto.validation import CLI_TRACKING_BUILDS, NATIVE_TEXT_OR_SEED, SEE
 
 
 from pvsyst_auto.workflows import _simulation_helpers
+from ._simulation_helpers import _blocks_request, _inspect_blocks, _owner_values, prepare_block_project
 
 
 def verify_and_read_simulation_results(*args, **kwargs):
@@ -638,27 +639,3 @@ def _simulate_template(cli, store, cfg: TemplateRun):
         result["native_consumption_verified"] = result["status"] in ("completed", "needs_review") and result["stage"] == "completed"
     save()
     return result
-
-
-
-def _blocks_request(blocks):
-    return _simulation_helpers._blocks_request(blocks)
-
-
-def _owner_values(root):
-    return _simulation_helpers._owner_values(root)
-
-
-def _inspect_blocks(store, data):
-    return _simulation_helpers._inspect_blocks(store, data)
-
-
-def prepare_block_project(store, source_project, source_variant, new_project, blocks, dry_run=True):
-    # Synchronize legacy monkeypatch points before delegating extracted logic.
-    if globals()["_blocks_request"] is not _blocks_request:
-        _simulation_helpers._blocks_request = globals()["_blocks_request"]
-    if globals()["_owner_values"] is not _owner_values:
-        _simulation_helpers._owner_values = globals()["_owner_values"]
-    if globals()["_inspect_blocks"] is not _inspect_blocks:
-        _simulation_helpers._inspect_blocks = globals()["_inspect_blocks"]
-    return _simulation_helpers.prepare_block_project(store, source_project, source_variant, new_project, blocks, dry_run)

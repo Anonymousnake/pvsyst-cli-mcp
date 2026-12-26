@@ -42,14 +42,22 @@ class RangedIntentUnitTests(unittest.TestCase):
         self.assertEqual(items[0].effective_impact, "high")
         self.assertEqual(items[1].arch_target, "ground_tracker")
 
-        _, bad_diags = validate_intent_assumptions([
+        invalid = [
             {"field": "unknown_knob", "low": 1.0, "high": 2.0},
             {"field": "architecture_capex.bogus_arch", "low": 500.0, "high": 700.0},
             {"field": "tariff_rate", "low": 0.15, "high": 0.05},
             {"field": "discount_rate", "low": 5.0, "high": 7.0, "confirmed": "false"},
             {"field": "yield_uncertainty_pct", "low": -120.0, "high": 5.0},
-        ])
-        self.assertEqual(len(bad_diags), 5)
+        ]
+        for assumptions in (
+            invalid,
+            [{"field": "tariff_rate", "low": 0, "high": 1, "impact": ""}],
+            [{"field": "tariff_rate", "low": 0, "high": 1, "base": 1.0 + 1e-13}],
+        ):
+            with self.subTest(assumptions=assumptions):
+                items, diagnostics = validate_intent_assumptions(assumptions)
+                self.assertFalse(items)
+                self.assertEqual(len(diagnostics), len(assumptions))
 
     def test_sensitivity_detects_winner_flip_and_sorts_questions_first(self):
         folder = tempfile.TemporaryDirectory()
@@ -105,16 +113,11 @@ class RangedIntentUnitTests(unittest.TestCase):
         self.assertIn("decision_flipping_questions", dry)
         self.assertFalse(dry["intent_status"]["ready_for_formal_simulation"])
 
-        # 2. dry_run=False with unconfirmed high-impact assumptions MUST block BEFORE any CLI run!
-        with patch("pvsyst_auto.workflows.design_selector.simulate_design") as mock_sim:
-            mock_sim.return_value = {"status": "ready", "warnings": []}
+        with patch("pvsyst_auto.workflows.design_selector.simulate_design") as simulate:
             blocked = compare_design_options(cli, store, spec=spec_unconfirmed, dry_run=False, confirm=True)
-            self.assertEqual(blocked["status"], "blocked", blocked)
-            self.assertEqual(blocked["stage"], "intent_gate")
-            self.assertGreater(len(blocked["unconfirmed_assumptions"]), 0)
-            # Zero dry_run=False simulation calls allowed!
-            for call in mock_sim.call_args_list:
-                self.assertTrue(call.kwargs.get("dry_run", True), "Formal simulation was invoked despite unconfirmed high-impact assumptions!")
+        self.assertEqual((blocked["status"], blocked["stage"]), ("blocked", "intent_gate"))
+        self.assertTrue(blocked["unconfirmed_assumptions"])
+        self.assertTrue(all(call.kwargs.get("dry_run", True) for call in simulate.call_args_list))
 
     def test_schema_rejects_inverted_intent_bounds(self):
         with self.assertRaises(ValidationError):
@@ -122,16 +125,23 @@ class RangedIntentUnitTests(unittest.TestCase):
                 {"field": "tariff_rate", "low": 0.20, "high": 0.05},
             ]))
 
-    def test_confirmed_base_conflict_and_budget_crossing_block(self):
-        ws, store, cli = _seed_workspace(self)
-        spec_conflict = _base_compare_spec([
-            {"field": "discount_rate", "low": 5.0, "base": 8.0, "high": 10.0, "confirmed": True},
-        ])
-        res = compare_design_options(cli, store, spec=spec_conflict, dry_run=True)
-        self.assertEqual(res["status"], "blocked")
-        self.assertEqual(res["stage"], "intent_gate")
-        self.assertIn("conflicts with financial.discount_rate_pct", str(res["issues"][0]["message"]))
+    def test_intent_gate_rejects_conflicting_base_and_invalid_confirmation(self):
+        _, store, cli = _seed_workspace(self)
+        confirmed = {"field": "tariff_rate", "low": 0.08, "base": 0.09, "high": 0.10, "confirmed": True}
+        conflict = {"field": "discount_rate", "low": 5.0, "base": 8.0, "high": 10.0, "confirmed": True}
+        for assumption, dry_run, confirm in ((conflict, True, False), (confirmed, "false", True),
+                                             (confirmed, False, False)):
+            with self.subTest(dry_run=dry_run, confirm=confirm):
+                result = compare_design_options(cli, store, spec=_base_compare_spec([assumption]),
+                                                dry_run=dry_run, confirm=confirm)
+                self.assertEqual((result["status"], result["stage"]), ("blocked", "intent_gate"))
+                if assumption is conflict:
+                    self.assertIn("conflicts with financial.discount_rate_pct", result["issues"][0]["message"])
 
+    def test_budget_crossing_prevents_winner_determination(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        ws = Path(folder.name)
         # CAPEX sweep breaching max_budget marks flips_winner=None and blocks unconfirmed run
         base_rows = [
             {
@@ -158,19 +168,6 @@ class RangedIntentUnitTests(unittest.TestCase):
         ev = evaluate_ranged_intent(base_rows, assumptions, spec=spec, workspace=ws)
         self.assertIsNone(ev["decision_flipping_questions"][0]["flips_winner"])
         self.assertFalse(ev["intent_status"]["ready_for_formal_simulation"])
-
-    def test_confirmed_assumptions_allow_formal_simulation_and_strict_bool_guard(self):
-        _, store, cli = _seed_workspace(self)
-        spec_ok = _base_compare_spec([
-            {"field": "tariff_rate", "low": 0.08, "base": 0.09, "high": 0.10, "confirmed": True},
-        ])
-        bad_bool = compare_design_options(cli, store, spec=spec_ok, dry_run="false", confirm=True)  # type: ignore[arg-type]
-        self.assertEqual(bad_bool["status"], "blocked")
-        self.assertEqual(bad_bool["stage"], "intent_gate")
-
-        unconfirmed_flag = compare_design_options(cli, store, spec=spec_ok, dry_run=False, confirm=False)
-        self.assertEqual(unconfirmed_flag["status"], "blocked")
-        self.assertEqual(unconfirmed_flag["stage"], "intent_gate")
 
     def test_joint_corner_flip_blocks_even_when_individual_oat_sweeps_do_not_flip(self):
         _, store, cli = _seed_workspace(self)

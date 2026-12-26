@@ -19,6 +19,7 @@ from pvsyst_auto.native.cli import PVsystCLI, PVsystError
 from pvsyst_auto.workflows import _sim_job_store as registry
 from pvsyst_auto.workflows import batch, excel_report as reports
 from pvsyst_auto.workflows._sim_jobs import poll_sim_job, submit_sim_job
+from tests.unit.workflows.test_v076_sim_jobs import _wait_for_job
 
 
 class HardeningTests(unittest.TestCase):
@@ -76,12 +77,7 @@ class HardeningTests(unittest.TestCase):
         with self.assertLogs(registry.__name__, "WARNING"):
             job = submit_sim_job(workspace=self.ws, tool_name="test", request_payload={},
                                  output_targets=["Results/file.csv"], runtime=None, runner=lambda: {})
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            result = poll_sim_job(self.ws, tool_name="test", job_id=job["job_id"])
-            if result["job_status"] not in registry.ACTIVE:
-                break
-            time.sleep(0.01)
+        result = _wait_for_job(self.ws, poll_sim_job, job["job_id"], tool_name="test")
         self.assertEqual(result["job_status"], "completed")
         with store.locked():
             record = store.read(job["job_id"])

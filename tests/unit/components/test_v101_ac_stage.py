@@ -71,21 +71,7 @@ class SharedStageTests(unittest.TestCase):
         self.row = dict(n_mod_serie=16, n_string_ch=12, n_inv_mppt=6, n_inverter=2,
                         strings_per_mppt=[2] * 6, inverter_id="Bank", power_sharing_inverter_id=0)
 
-    def test_one_shared_bank_preserves_ports_and_strings(self):
-        spec = normalize_fixed({"subarrays": [self.row]})
-        members = spec["subarrays"]
-        self.assertEqual([2, 4], [row["n_inv_mppt"] for row in members])
-        self.assertEqual(12, sum(row["n_string_ch"] for row in members))
-        self.assertEqual([2] * 6, sum((row["strings_per_mppt"] for row in members), []))
-        self.assertEqual(spec, normalize_fixed(spec))
-        self.assertEqual((6, 12), (self.row["n_inv_mppt"], self.row["n_string_ch"]))
 
-    def test_without_sharing_no_new_group(self):
-        row = dict(self.row, power_sharing_inverter_id=-1)
-        self.assertEqual([row], normalize_fixed({"subarrays": [row]})["subarrays"])
-        for change in ({"independent_mppt": False}, {"n_inverter": 6}, {"n_inverter": 4}):
-            with self.subTest(change=change), self.assertRaises(ValueError):
-                normalize_fixed({"subarrays": [dict(self.row, **change)]})
 
     def test_shared_native_readback_survives_tilt_revision(self):
         members = normalize_fixed({"subarrays": [self.row]})["subarrays"]

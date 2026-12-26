@@ -22,18 +22,6 @@ class V085MultiOrientationRoofTests(unittest.TestCase):
     def setUp(self):
         self.geom = {"name": "M", "width_m": 1.134, "length_m": 2.278, "nom_power": 550.0}
 
-    def test_greedy_clusters_with_half_degree_tolerance(self):
-        planes = [
-            {"name": "A", "poly": _rect(0, 0, 10, 10), "roof": {"roof_tilt_deg": 18, "roof_azimuth_deg": 0}},
-            {"name": "B", "poly": _rect(12, 0, 10, 10), "roof": {"roof_tilt_deg": 18.4, "roof_azimuth_deg": 0.4}},
-            {"name": "C", "poly": _rect(24, 0, 10, 10), "roof": {"roof_tilt_deg": 18.6, "roof_azimuth_deg": 90}},
-        ]
-        clusters = cluster_orientations(planes)
-        self.assertEqual(len(clusters), 2)
-        prepared, _ = prepare_multi_orientation_planes(planes)
-        self.assertEqual([p["orientation_id"] for p in prepared], [1, 1, 2])
-        self.assertTrue(all(p["tags"]["sheet_upward"] for p in prepared))
-
     def test_upward_sheet_and_watertight_slab(self):
         from pvsyst_auto.scene.roof_geometry import extract_mesh_roof_surface
 

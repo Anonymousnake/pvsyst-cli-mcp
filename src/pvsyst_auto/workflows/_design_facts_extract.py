@@ -8,6 +8,7 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from functools import cached_property
 from itertools import islice
 from pathlib import Path
 
@@ -158,6 +159,13 @@ _AMBIGUOUS_CAPACITY_LABELS = frozenset({
     "光伏装机容量", "装机容量", "拟建容量", "项目容量",
     "installed capacity", "project capacity", "system capacity", "plant capacity",
 })
+_CAPACITY_UNITS = {
+    'mw': 'ambiguous_capacity_kw', 'kw': 'ambiguous_capacity_kw', 'w': 'ambiguous_capacity_kw',
+    'mwp': 'target_dc_kw', 'kwp': 'target_dc_kw', 'wp': 'target_dc_kw',
+    'mwac': 'ac_capacity_kw', 'kwac': 'ac_capacity_kw', 'wac': 'ac_capacity_kw',
+}
+_SCOPE_KEYS = ("row_id", "zone_id", "area_id", "block_id", "array_id", "equipment_id", "device_id",
+               "inverter_id", "feeder_id", "row", "zone", "area", "block", "array", "feeder")
 
 
 @dataclass(frozen=True)
@@ -174,6 +182,14 @@ class _Record:
     original: str | None = None
     quantity_scope: tuple[tuple[str, str], ...] = ()
     rating_evidence: tuple[tuple[str, str | int | dict], ...] = ()
+
+    @cached_property
+    def metadata(self):
+        return dict(self.rating_evidence)
+
+    @cached_property
+    def label_key(self):
+        return _key(self.label)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -214,7 +230,7 @@ class _Source:
             where["text"] = record.original
         if record.feeder:
             where["feeder"] = record.feeder
-        where.update(record.rating_evidence)
+        where.update(record.metadata)
         if record.block.region is not None and record.block.page is not None:
             where["transcription_sha256"] = hashlib.sha256(record.block.text.encode()).hexdigest()
         return where
@@ -483,14 +499,15 @@ def _rating_record(field, value, unit, block, line, group, role, model, column, 
         raise ValueError(f"Milliwatts cannot be interpreted as megawatts at line {line}")
     if field.endswith("_kva") and re.search(r"(?<![A-Za-z])mVA\b", f"{label} {unit} {value}"):
         raise ValueError(f"Millivolt-amperes cannot be interpreted as megavolt-amperes at line {line}")
-    if _key(unit) == "v dc" and field.endswith("_v"):
+    unit_key = _key(unit)
+    if unit_key == "v dc" and field.endswith("_v"):
         match = _VALUE.fullmatch(value.translate(_DASHES))
         if match and _key(match["unit"]) == "v dc":
             value = match["number"]
         unit = "VDC"
-    if field.endswith("_a") and _key(unit) == "a dc":
+    elif field.endswith("_a") and unit_key == "a dc":
         unit = "A"
-    if field.startswith("inverter.efficiency_at_") and _key(unit) in {"pct", "percent"}:
+    elif field.startswith("inverter.efficiency_at_") and unit_key in {"pct", "percent"}:
         unit = "%"
     return _Record(field, _add_unit(value, unit), block, line, group, role, model, column, rating_evidence=evidence)
 
@@ -537,7 +554,8 @@ def _equipment_matrix(rows, source, block, role, heads):
         yield _Record("model", model, block, number, group, role, model, column,
                       rating_evidence=(("original_label", column),))
     for line, cells in _table_body(rows):
-        field = matrix_field(role, [_key(cell) for cell in cells], line)
+        parts = (cells[0], cells[1], cells[-1] if role == "inverter" else cells[2])
+        field = matrix_field(role, [_key(part) for part in parts], line)
         if not field:
             continue
         context = (("condition", cells[0]),) if role == "module" else (("section", cells[0]), ("basis", cells[-1]))
@@ -596,10 +614,12 @@ def _table_records(rows, source, block):
     heads = [_key(cell) for cell in header]
     style = table_style(heads)
     if style not in _EQUIPMENT:
-        heads = [_key(_split_label(cell)[0]) for cell in header]
+        labels = [_split_label(cell) for cell in header]
+        heads = [_key(label) for label, _ in labels]
         if table_style(heads) != style:
             raise ValueError(f"Ambiguous equipment table headers at line {line}")
-    if len(set(heads)) != len(heads) or not all(heads):
+    fields = set(heads)
+    if len(fields) != len(heads) or not all(heads):
         if style in _EQUIPMENT:
             raise ModelColumnError(style, line)
         raise ValueError(f"Table has blank or duplicate headers at line {line}")
@@ -621,18 +641,25 @@ def _table_records(rows, source, block):
     matrix = heads[0] in {"model", "parameter", "field", "型号", "参数"} and "value" not in heads and not any(
         head in _LABELS or head in {"manufacturer", "equipment", "group", "model"} for head in heads[1:]
     )
-    if matrix and isinstance(block, _PdfPage):
-        check_pdf_matrix(header, rows)
-    for line, cells in _table_body(rows):
-        if matrix:
+    if matrix:
+        if isinstance(block, _PdfPage):
+            check_pdf_matrix(header, rows)
+        for line, cells in _table_body(rows):
             if not source.get("equipment"):
                 raise ValueError(f"Model-column table at line {line} needs a module or inverter equipment role")
             label, unit = _split_label(cells[0])
             for model, value in zip(header[1:], cells[1:]):
                 yield _Record(label, _add_unit(value, unit), block, line, source.get("group"), source.get("equipment"), model, model)
-            continue
+        return
+    scope_keys = _SCOPE_KEYS + (("mppt", "socket", "terminal", "port") if "inverter_id" in heads else ())
+    scoped = [key for key in scope_keys if key in heads]
+    columns = [(index, head, unit) for index, (head, unit) in enumerate(labels)
+               if heads[index] not in {"group", "equipment", "field", "value", "unit"}]
+    wiring = {"string", "inverter", "mppt"} <= fields
+    labelled = {"field", "value"} <= fields
+    for line, cells in _table_body(rows):
         data = dict(zip(heads, cells))
-        if {"string", "inverter", "mppt"} <= data.keys():
+        if wiring:
             link = f"String {data['string']} -> {data['inverter']}/MPPT {data['mppt']}"
             if not _WIRE.fullmatch(link):
                 raise ValueError(f"Invalid connection at line {line}")
@@ -642,20 +669,14 @@ def _table_records(rows, source, block):
             raise ValueError(f"Unknown equipment role in table at line {line}")
         group = data.get("group") or source.get("group")
         model = data.get("model") or data.get(f"{equipment}.model") or data.get(f"{equipment} model") or None
-        scope_keys = ("row_id", "zone_id", "area_id", "block_id", "array_id", "equipment_id", "device_id",
-                      "inverter_id", "feeder_id", "row", "zone", "area", "block", "array", "feeder")
-        if "inverter_id" in data:
-            scope_keys += ("mppt", "socket", "terminal", "port")
-        quantity_scope = tuple((key, data[key]) for key in scope_keys if key in data)
-        if {"field", "value"} <= data.keys():
+        quantity_scope = tuple((key, data[key]) for key in scoped)
+        if labelled:
             yield _Record(data["field"], _add_unit(data["value"], data.get("unit", "")), block, line, group, equipment,
                           model, "value", quantity_scope=quantity_scope)
-        for column, label, value in zip(header, heads, cells):
-            if label in {"group", "equipment", "field", "value", "unit"} or not value:
-                continue
-            head, unit = _split_label(column)
-            yield _Record(head, _add_unit(value, unit), block, line, group, equipment, model, column,
-                          quantity_scope=quantity_scope)
+        for index, head, unit in columns:
+            if value := cells[index]:
+                yield _Record(head, _add_unit(value, unit), block, line, group, equipment, model, header[index],
+                              quantity_scope=quantity_scope)
 
 
 def _records(block, source, ext, report=None, retired=None):
@@ -670,30 +691,21 @@ def _records(block, source, ext, report=None, retired=None):
             if record.rating_evidence:
                 record = replace(record, rating_evidence=(*record.rating_evidence, *retired[record.line]))
         if (record.rating_evidence and record.equipment and record.label.startswith(record.equipment + ".")
-                and "header_line" not in dict(record.rating_evidence)):
+                and "header_line" not in record.metadata):
             selected = selectors.get(record.equipment)
             if not selected or _key(selected) == _key(record.model):
                 ratings[record.equipment].add(record.label)
-        label_key = _key(record.label)
-        if _LABELS.get(label_key) == "transformer_capacity_kw":
-            match = _VALUE.fullmatch(record.value.strip().translate(_DASHES))
-            if match and _key(match['unit']) in _UNITS["kVA"]:
-                yield replace(record, label="transformer_capacity_kva", original=f"{record.label}: {record.value}")
-                continue
-        if label_key in _AMBIGUOUS_CAPACITY_LABELS:
+        label_key = record.label_key
+        field = _LABELS.get(label_key)
+        if field == "transformer_capacity_kw" or label_key in _AMBIGUOUS_CAPACITY_LABELS:
             match = _VALUE.fullmatch(record.value.strip().translate(_DASHES))
             if match:
                 unit = _key(match["unit"])
-                if unit in {"mw", "kw", "w"}:
-                    yield replace(record, label="ambiguous_capacity_kw")
-                    continue
-                if unit in {"mwp", "kwp", "wp"}:
-                    if _LABELS.get(label_key) != "target_dc_kw":
-                        yield replace(record, label="target_dc_kw")
-                        continue
-                elif unit in {"mwac", "kwac", "wac"}:
-                    yield replace(record, label="ac_capacity_kw")
-                    continue
+                if field == "transformer_capacity_kw":
+                    if unit in _UNITS["kVA"]:
+                        record = replace(record, label="transformer_capacity_kva", original=f"{record.label}: {record.value}")
+                elif unit in _CAPACITY_UNITS and not (field == _CAPACITY_UNITS[unit] == "target_dc_kw"):
+                    record = replace(record, label=_CAPACITY_UNITS[unit])
         yield record
     if report is not None:
         for role, nameplate in (("module", "module.pnom_wp"), ("inverter", "inverter.nominal_ac_kw")):
@@ -723,7 +735,8 @@ def _text_table(rows, source, block, report):
 def _labelled_records(row, block, number, group, equipment, following=""):
     label, unit = _split_label(row[1])
     value = row[2].strip()
-    field = _LABELS.get(_key(label))
+    label_key = _key(label)
+    field = _LABELS.get(label_key)
     if field == "weather.altitude" and (not unit or _key(unit) == "m"):
         for continuation in ("", "\n" + following):
             if height := _SITE_ELEVATION.fullmatch((value + continuation).translate(_DASHES)):
@@ -731,7 +744,7 @@ def _labelled_records(row, block, number, group, equipment, following=""):
                 return
     repeat = repeated_assignment(value) if field in _FIELDS else None
     primary = repeat['primary'].strip() if repeat else value
-    if (not unit and _key(label) == field and field in {"design_min_temp_c", "parapet_height_m"}
+    if (not unit and label_key == field and field in {"design_min_temp_c", "parapet_height_m"}
             and re.fullmatch(_NUMBER, primary.translate(_DASHES))):
         unit = _FIELDS[field].unit
     if (repeat and _LABELS.get(_key(repeat['label'])) == field

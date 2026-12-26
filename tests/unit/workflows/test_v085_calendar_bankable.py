@@ -77,21 +77,17 @@ class BankableMonthlyCalendarTests(unittest.TestCase):
                 "repayment_method": "equal_principal",
             },
         }
-        base_no_tax = evaluate_economics(
-            scenarios=[{"label": "Base", "annual_yield_kwh": 160000.0, "installed_dc_kw": 100.0}],
-            financial={k: v for k, v in financial.items() if k not in ("vat", "cit", "financing")},
-            calendar=calendar,
-            include_cashflow_schedule=True,
-        )
-        res = evaluate_economics(
-            scenarios=[{"label": "Bankable", "annual_yield_kwh": 160000.0, "installed_dc_kw": 100.0}],
-            financial=financial,
-            calendar=calendar,
-            sensitivity={"enabled": True, "variation_pct": 10.0},
-            include_cashflow_schedule=True,
-        )
-        fin = res["scenarios"][0]["financials"]
-        pre_tax_npv = base_no_tax["scenarios"][0]["financials"]["npv"]
+
+        def evaluate(config=financial, *, sensitivity=None, **options):
+            scenario = dict(label="Bankable", annual_yield_kwh=160000, installed_dc_kw=100)
+            scenario.update(options)
+            return evaluate_economics(scenarios=[scenario], financial=config, calendar=calendar,
+                                      sensitivity=sensitivity, include_cashflow_schedule=True)["scenarios"][0]
+
+        untaxed = {key: value for key, value in financial.items() if key not in ("vat", "cit", "financing")}
+        pre_tax_npv = evaluate(untaxed)["financials"]["npv"]
+        bankable = evaluate(sensitivity={"enabled": True, "variation_pct": 10})
+        fin = bankable["financials"]
         self.assertLess(fin["npv"], pre_tax_npv)
         self.assertIn("tax_summary", fin)
         self.assertIn("financing_summary", fin)
@@ -108,26 +104,12 @@ class BankableMonthlyCalendarTests(unittest.TestCase):
         months = fin["monthly_cashflow_schedule"]
         y1_month_sum = sum(m["net_cashflow"] for m in months[:12])
         self.assertAlmostEqual(y1_month_sum, ann[0]["net_cashflow"], places=4)
-        # Verify exact non-linear bisection break_even_capex gives NPV ≈ 0!
-        be_capex = fin["break_even_capex"]
-        self.assertIsNotNone(be_capex)
-        check_capex = evaluate_economics(
-            scenarios=[{"label": "CheckCapex", "annual_yield_kwh": 160000.0, "installed_dc_kw": 100.0, "capex_total": be_capex}],
-            financial=financial,
-            calendar=calendar,
-        )
-        self.assertAlmostEqual(check_capex["scenarios"][0]["financials"]["npv"], 0.0, delta=1.0)
-        # Verify exact non-linear bisection break_even_yield_kwh gives NPV ≈ 0!
-        be_yield = fin["break_even_yield_kwh"]
-        self.assertIsNotNone(be_yield)
-        check_yield = evaluate_economics(
-            scenarios=[{"label": "CheckYield", "annual_yield_kwh": be_yield, "installed_dc_kw": 100.0}],
-            financial=financial,
-            calendar=calendar,
-        )
-        self.assertAlmostEqual(check_yield["scenarios"][0]["financials"]["npv"], 0.0, delta=1.0)
+        for field, root in (("capex_total", "break_even_capex"), ("annual_yield_kwh", "break_even_yield_kwh")):
+            with self.subTest(root=root):
+                self.assertIsNotNone(fin[root])
+                self.assertAlmostEqual(evaluate(**{field: fin[root]})["financials"]["npv"], 0.0, delta=1.0)
         # Sensitivity ran on full after-tax model
-        sens = res["scenarios"][0].get("sensitivity")
+        sens = bankable.get("sensitivity")
         self.assertIsNotNone(sens)
         self.assertAlmostEqual(sens["base"]["npv"], fin["npv"], places=2)
 
@@ -148,10 +130,6 @@ class BankableMonthlyCalendarTests(unittest.TestCase):
                     {"label": "SC", "mode": "self_consumption_flat", "import_tariff": 0.18, "feed_in_tariff": 0.05},
                 ],
             }
-            calendar_cmp = {
-                **calendar_cap,
-                "demand_charge": {**calendar_cap["demand_charge"], "billing_mode": "compare"},
-            }
             financial = {
                 "currency": "USD",
                 "project_life_years": 15,
@@ -166,31 +144,24 @@ class BankableMonthlyCalendarTests(unittest.TestCase):
                     "repayment_method": "equal_payment",
                 },
             }
-            res_cap = evaluate_economics(
-                scenarios=[{"label": "CapMode", "csv_name": pv_csv, "installed_dc_kw": 100.0}],
-                financial=financial,
-                calendar=calendar_cap,
-                workspace=ws,
-            )
-            dcs_cap = res_cap["scenarios"][0]["financials"]["calendar_summary"]["demand_charge_summary"]
-            self.assertEqual(dcs_cap["billing_mode"], "capacity")
-            self.assertEqual(dcs_cap["recommended_mode"], "capacity")
-            self.assertAlmostEqual(dcs_cap["year1_demand_savings"], 0.0, places=4)
-            self.assertAlmostEqual(dcs_cap["annual_capacity_charge"], 12 * 180.0 * 25.0, places=2)
-
-            res_cmp = evaluate_economics(
-                scenarios=[{"label": "CmpMode", "csv_name": pv_csv, "installed_dc_kw": 100.0}],
-                financial=financial,
-                calendar=calendar_cmp,
-                workspace=ws,
-            )
-            fin_cmp = res_cmp["scenarios"][0]["financials"]
-            dcs_cmp = fin_cmp["calendar_summary"]["demand_charge_summary"]
-            self.assertEqual(dcs_cmp["billing_mode"], "compare")
-            self.assertIn(dcs_cmp["recommended_mode"], ("demand", "capacity"))
-            self.assertGreater(dcs_cmp["year1_demand_savings"], 0.0)
-            self.assertEqual(fin_cmp["financing_summary"]["repayment_method"], "equal_payment")
-            self.assertGreater(fin_cmp["financing_summary"]["min_dscr"], 1.0)
+            scenario = dict(label="PV", csv_name=pv_csv, installed_dc_kw=100)
+            for mode in ("capacity", "compare"):
+                with self.subTest(mode=mode):
+                    charge = dict(calendar_cap["demand_charge"], billing_mode=mode)
+                    result = evaluate_economics(scenarios=[scenario], financial=financial, workspace=ws,
+                                                calendar=dict(calendar_cap, demand_charge=charge))
+                    finance = result["scenarios"][0]["financials"]
+                    summary = finance["calendar_summary"]["demand_charge_summary"]
+                    self.assertEqual(summary["billing_mode"], mode)
+                    self.assertEqual(finance["financing_summary"]["repayment_method"], "equal_payment")
+                    self.assertGreater(finance["financing_summary"]["min_dscr"], 1.0)
+                    if mode == "capacity":
+                        self.assertEqual(summary["recommended_mode"], "capacity")
+                        self.assertAlmostEqual(summary["year1_demand_savings"], 0.0, places=4)
+                        self.assertAlmostEqual(summary["annual_capacity_charge"], 12 * 180 * 25, places=2)
+                    else:
+                        self.assertIn(summary["recommended_mode"], ("demand", "capacity"))
+                        self.assertGreater(summary["year1_demand_savings"], 0.0)
 
 
 if __name__ == "__main__":

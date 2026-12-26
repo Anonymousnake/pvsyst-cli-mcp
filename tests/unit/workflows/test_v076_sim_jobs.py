@@ -3,9 +3,10 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import json
-import multiprocessing
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -33,19 +34,21 @@ def _wait_for_job(workspace, poll, job_id, *, timeout=5, **kwargs):
     raise AssertionError(f"Timed out waiting on {job_id}")
 
 
-def _child_submit(workspace, ready, release, reply):
+def _child_submit(workspace):
     """A second server process, with no PVsyst client or native process."""
+    ready = threading.Event()
+
     def runner():
         ready.set()
-        release.wait(15)
+        sys.stdin.readline()
         return {"status": "blocked"}
 
     result = submit_sim_job(workspace=workspace, tool_name=SIM, request_payload={"n": 1},
                             output_targets=["Results/one.csv"], runtime=None, runner=runner)
-    reply.send(result)
-    reply.close()
-    release.wait(15)
-    record = _wait_for_job(workspace, poll_sim_job, result["job_id"], tool_name=SIM)
+    if not ready.wait(5):
+        raise AssertionError("Worker did not start")
+    print(json.dumps(result), flush=True)
+    record = _wait_for_job(workspace, poll_sim_job, result["job_id"], tool_name=SIM, timeout=20)
     if record["job_status"] != "completed":
         raise AssertionError(f"Unexpected job status: {record['job_status']}")
 
@@ -71,14 +74,16 @@ class SimJobTests(unittest.TestCase):
 
     def test_simultaneous_reordered_submissions_launch_once_and_conflict(self):
         gate, started = threading.Event(), threading.Event()
+        lock = threading.RLock()
         barrier = threading.Barrier(10)
         launches = []
 
         def runner():
             launches.append(threading.current_thread().daemon)
-            started.set()
-            gate.wait(10)
-            return {"status": "needs_review"}
+            with lock:
+                started.set()
+                gate.wait(10)
+                return {"status": "needs_review"}
 
         def register(n):
             barrier.wait(timeout=5)
@@ -92,6 +97,9 @@ class SimJobTests(unittest.TestCase):
             self.assertEqual(len({r["job_id"] for r in receipts}), 1)
             self.assertEqual(sum(not r["deduplicated"] for r in receipts), 1)
             job = receipts[0]
+            start = time.monotonic()
+            self.assertEqual(self.poll(job)["job_status"], "running")
+            self.assertLess(time.monotonic() - start, 1.0)
             self.assertEqual(job["poll_hint"], f"Poll with {SIM}(job_id='{job['job_id']}')")
             self.assertTrue(job["background"])
             record = json.loads(self.record_path(job).read_text())
@@ -110,25 +118,6 @@ class SimJobTests(unittest.TestCase):
         self.assertEqual(done["job_status"], "completed")
         self.assertEqual(done["result"]["status"], "needs_review")
         self.assertEqual(done["business_status"], "needs_review")
-
-    def test_poll_is_independent_of_business_lock(self):
-        lock, entered, release = threading.RLock(), threading.Event(), threading.Event()
-
-        def runner():
-            with lock:
-                entered.set()
-                release.wait(8)
-                return {"status": "needs_review"}
-
-        job = self.submit(runner)
-        try:
-            self.assertTrue(entered.wait(3))
-            start = time.monotonic()
-            self.assertEqual(self.poll(job)["job_status"], "running")
-            self.assertLess(time.monotonic() - start, 1.0)
-        finally:
-            release.set()
-        self.assertEqual(self.terminal(job)["result"]["status"], "needs_review")
 
     def test_exception_redacted_and_terminal_jobs_release_targets(self):
         def fail():
@@ -187,33 +176,38 @@ class SimJobTests(unittest.TestCase):
         self.assertEqual(calls, [1, 2])
 
     def test_external_live_worker_deduplicates_and_terminal_survives_exit(self):
-        ctx = multiprocessing.get_context("spawn")
-        ready, release = ctx.Event(), ctx.Event()
-        reader, sender = ctx.Pipe(duplex=False)
-        process = ctx.Process(target=_child_submit, args=(self.ws, ready, release, sender))
-        process.start()
-        sender.close()
-        try:
-            self.assertTrue(reader.poll(10))
-            job = reader.recv()
-            self.assertTrue(ready.wait(5))
-            self.assertEqual(self.poll(job)["job_status"], "running")
-            duplicate_launched = threading.Event()
+        command = (
+            "import sys; from pathlib import Path; "
+            "from tests.unit.workflows.test_v076_sim_jobs import _child_submit; "
+            "_child_submit(Path(sys.argv[1]))"
+        )
+        with ThreadPoolExecutor(max_workers=1) as reader, subprocess.Popen(
+            [sys.executable, "-c", command, str(self.ws)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+        ) as process:
+            try:
+                receipt = reader.submit(process.stdout.readline).result(timeout=10)
+                job = json.loads(receipt)
+                self.assertEqual(self.poll(job)["job_status"], "running")
+                duplicate_launched = threading.Event()
 
-            def unexpected_runner():
-                duplicate_launched.set()
-                return {}
+                def unexpected_runner():
+                    duplicate_launched.set()
+                    return {}
 
-            duplicate = self.submit(unexpected_runner)
-            self.assertTrue(duplicate["deduplicated"])
-            self.assertEqual(duplicate["job_id"], job["job_id"])
-            with self.assertRaisesRegex(ValueError, job["job_id"]):
-                self.submit(lambda: {}, request={"n": 2})
-        finally:
-            reader.close()
-            release.set()
-            process.join(10)
-        self.assertEqual(process.exitcode, 0)
+                duplicate = self.submit(unexpected_runner)
+                self.assertTrue(duplicate["deduplicated"])
+                self.assertEqual(duplicate["job_id"], job["job_id"])
+                with self.assertRaisesRegex(ValueError, job["job_id"]):
+                    self.submit(lambda: {}, request={"n": 2})
+            finally:
+                process.stdin.close()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    raise
+        self.assertEqual(process.returncode, 0)
         self.assertEqual(self.poll(job)["result"]["status"], "blocked")
         self.assertFalse(duplicate_launched.is_set(), "unexpected duplicate launch")
 

@@ -45,26 +45,7 @@ def _preview(draft: dict) -> dict:
 
 
 class V102PanColumnTests(unittest.TestCase):
-    def test_repeated_family_uses_stc_and_excludes_non_module_headings(self):
-        model = "Vertex S+ TSM-NEG9R.28 450 W"
-        heading = VERTEX.splitlines()[2]
-        text = VERTEX.replace(heading, "Model | TSM-NEG9R.28 | TSM-NEG9R.28")
-        fields, metadata = extract_pan(text, model, manufacturer="Trina Solar")
-        self.assertEqual(fields["Voc"][0], 49.2)
-        self.assertEqual(metadata["selected_model_column"], 1)
-        text = VERTEX.replace(heading, "Model | CORE1 | W/m2K")
-        for requested in (None, "CORE1", "W/m2K"):
-            fields, metadata = extract_pan(text, requested, manufacturer="Trina Solar")
-            self.assertFalse(fields)
-            self.assertFalse(metadata["detected_models"])
 
-    def test_uncited_material_is_not_a_manufacturer_declaration(self):
-        text = VERTEX.replace("Cell technology | N-type TOPCon | N-type TOPCon", "")
-        draft = extract_datasheet_draft(component_type="PAN", datasheet_text=text,
-                                        model="Vertex S+ TSM-NEG9R.28 450 W", manufacturer="Trina Solar")
-        statuses = draft["metadata"]["pan_provenance"]["field_status"]
-        self.assertEqual(statuses["Technol"], "required_review")
-        self.assertEqual(statuses["VMaxUL"], "defaulted_requires_review")
 
     def test_joint_identity_selects_450_w_and_preview_exposes_review(self) -> None:
         fields, metadata = extract_pan(

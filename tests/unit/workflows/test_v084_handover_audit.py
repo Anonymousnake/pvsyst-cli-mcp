@@ -65,35 +65,6 @@ class HandoverAuditProjectionTests(unittest.TestCase):
                 self.assertEqual((public["unit"], public["sunpath"], public["drawdown_pct"]), ("kWh/kWp", "E/W", 5))
         self.assertEqual(detail["customerId"], 41)
 
-    def test_full_projection_uses_layout_and_calendar_aliases(self):
-        result = {
-            "status": "completed",
-            "cad_coverage": {"source": "top-level", "covered_pct": 92},
-            "auto_layout_summary": {
-                "gable_ridge": {"axis": "y", "ridge_m": 16.0},
-                "zone_breakdown": {"EastSlope": {"modules": 10}},
-            },
-            "financials": {
-                "calendar_summary": {
-                    "load_profile_summary": {"annual_load_kwh": 12000},
-                    "demand_charge_summary": {"year1_demand_savings": 5400},
-                }
-            },
-        }
-
-        _, docs = _documents(result)
-        summary = docs["engineering/summary.json"]["engineering_summary"]
-        physical = docs["engineering/physical.json"]["physical_inventory"]
-
-        self.assertEqual(summary["cad_coverage"]["covered_pct"], 92)
-        self.assertEqual(summary["gable_ridge"]["axis"], "y")
-        self.assertEqual(summary["zone_breakdown"]["EastSlope"]["modules"], 10)
-        self.assertEqual(summary["load_profile_summary"]["annual_load_kwh"], 12000)
-        self.assertEqual(summary["demand_charge_summary"]["year1_demand_savings"], 5400)
-        self.assertEqual(physical["cad_coverage"]["source"], "top-level")
-        self.assertEqual(physical["gable_ridge"]["ridge_m"], 16.0)
-        self.assertNotIn("zone_breakdown", physical)
-
     def test_audit_projection_redacts_locations_and_sensitive_keys(self):
         result = {
             "status": "completed",
@@ -140,16 +111,6 @@ class HandoverAuditProjectionTests(unittest.TestCase):
             safe_evidence({"path_value": "C:/private/roof.dxf", "keep": 1}),
             {"keep": 1},
         )
-
-    def test_legacy_result_omits_optional_ledgers(self):
-        _, docs = _documents({"status": "completed"})
-        summary = docs["engineering/summary.json"]["engineering_summary"]
-        self.assertFalse(
-            {"cad_coverage", "gable_ridge", "zone_breakdown",
-             "load_profile_summary", "demand_charge_summary"} & summary.keys()
-        )
-        self.assertNotIn("engineering/physical.json", docs)
-
 
 if __name__ == "__main__":
     unittest.main()

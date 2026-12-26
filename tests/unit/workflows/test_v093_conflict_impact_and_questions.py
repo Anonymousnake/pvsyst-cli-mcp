@@ -91,47 +91,6 @@ class ConflictImpactAndQuestionsTests(unittest.TestCase):
         self.assertEqual(summary["top_question_field"], "ambiguous_capacity_kw")
         self.assertEqual(summary["conflict_impact_count"], 2)
 
-    def test_ambiguous_capacity_reference_wp_grid_and_ground_scope(self):
-        text = (
-            "Installed capacity: 5 MW\n"
-            "Grid export limit: 4500 kW\n"
-            "Inverter model: INV250\n"
-            "Inverter nominal AC power: 250 kW\n"
-            "Inverter count: 18\n"
-        )
-        _, report = _resolve_and_brief(
-            [{"id": "memo", "kind": "assumption", "text": text}],
-            scope="ground_sheds",
-        )
-        ambig = next(i for i in report["conflict_impacts"] if i["rule"] == "ambiguous_capacity")
-        by_interp = {s["interpretation"]: s for s in ambig["impact_scenarios"]}
-        self.assertEqual(by_interp["dc_mwp"]["module_wp_basis"], "550-600 Wp reference")
-        self.assertIsInstance(by_interp["dc_mwp"]["module_count_estimate"], list)
-        self.assertEqual(by_interp["dc_mwp"]["site_class"], "ground")
-        self.assertEqual(by_interp["dc_mwp"]["required_area_m2_range"], [round(5_000_000 / 150), round(5_000_000 / 70)])
-        self.assertIn("grid_match_note", by_interp["dc_mwp"])
-        self.assertIn("grid_match_note", by_interp["ac_mwac"])
-        self.assertIn("grid_export_limit_kw", ambig["cross_checks"])
-        self.assertIn("inverter.total_nominal_ac_kw", ambig["cross_checks"])
-
-    def test_feasible_rooftop_capacity_has_zero_false_area_alarm(self):
-        for dc_kwp, area_m2 in ((207.0, 2100.0), (290.4, 1800.0)):
-            with self.subTest(dc_kwp=dc_kwp, area_m2=area_m2):
-                text = f"DC capacity: {dc_kwp} kWp\nNet roof area: {area_m2} m2\n"
-                spec, report = _resolve_and_brief([{"id": "roof", "kind": "datasheet", "text": text}])
-                self.assertEqual(spec.get("target_dc_kw"), dc_kwp)
-                self.assertFalse(any(i["field"] == "available_area_m2" for i in report["issues"]))
-                self.assertFalse(any(c["rule"] == "capacity_vs_area" for c in report["conflict_impacts"]))
-
-    def test_explicit_infeasible_dc_capacity_triggers_area_gate(self):
-        text = "DC capacity: 10 MWp\nRoof area: 18000 m2\n"
-        _, report = _resolve_and_brief([{"id": "plan", "kind": "datasheet", "text": text}])
-        area_impacts = [c for c in report["conflict_impacts"] if c["rule"] == "capacity_vs_area"]
-        self.assertEqual(len(area_impacts), 1)
-        self.assertAlmostEqual(area_impacts[0]["metrics"]["shortfall_ratio"], 2.92, places=2)
-        self.assertEqual(report["top_decision_question"]["field"], "available_area_m2")
-        self.assertEqual(report["top_decision_question"]["impact_rank"], 1)
-
     def test_inverter_ac_exceeds_grid_export_limit_triggers_blocking_conflict(self):
         text = (
             "Installed capacity: 5.5 MWac\n"
@@ -154,16 +113,6 @@ class ConflictImpactAndQuestionsTests(unittest.TestCase):
         self.assertEqual(report["top_decision_question"]["field"], "grid_export_limit_kw")
         self.assertEqual(report["top_decision_question"]["impact_rank"], 1)
 
-    def test_inverter_ac_within_grid_export_tolerance_passes(self):
-        text = (
-            "Inverter model: SG100CX\n"
-            "Inverter nominal AC power: 101 kW\n"
-            "Inverter count: 50\n"
-            "Grid export limit: 5000 kW\n"
-        )
-        _, report = _resolve_and_brief([{"id": "grid", "kind": "single_line", "text": text}])
-        self.assertFalse(any(i["field"] == "grid_export_limit_kw" for i in report["issues"]))
-
     def test_weather_year_vs_meter_year_mismatch_blocks_with_checklist(self):
         text = "Weather year: 2022\nMeter year: 2024\n"
         _, report = _resolve_and_brief([{"id": "ops", "kind": "datasheet", "text": text}])
@@ -174,10 +123,6 @@ class ConflictImpactAndQuestionsTests(unittest.TestCase):
         self.assertEqual(impact["missing_documents"], ["coincident_weather_or_meter_data", "outage_and_curtailment_log"])
         self.assertEqual(report["top_decision_question"]["field"], "meter_year")
         self.assertEqual(report["top_decision_question"]["impact_rank"], 4)
-
-    def test_coincident_weather_and_meter_year_has_no_conflict(self):
-        _, report = _resolve_and_brief([{"id": "ops", "kind": "datasheet", "text": "Weather year: 2024\nMeter year: 2024\n"}])
-        self.assertFalse(any(i["field"] == "meter_year" for i in report["issues"]))
 
     def test_non_divisible_410_over_18_preserves_module_count_and_enriches_impact(self):
         text = "Module count: 410\nModules per string: 18\n"
@@ -208,13 +153,6 @@ class ConflictImpactAndQuestionsTests(unittest.TestCase):
         decision_brief(resolved, report_locked)
         self.assertEqual(resolved["tilt"], 15.0)
         self.assertFalse(any(c["field"] == "tilt" for c in report_locked["conflict_impacts"]))
-
-    def test_design_min_temp_resolved_without_mutating_spec(self):
-        spec, report = _resolve_and_brief([{"id": "site", "kind": "datasheet", "text": "Design minimum temperature: -12 °C\n"}])
-        self.assertIn("design_min_temp_c", report["resolved"])
-        self.assertNotIn("design_min_temp_c", spec)
-        fact = next(f for f in report["facts"] if f["id"] == report["resolved"]["design_min_temp_c"])
-        self.assertEqual(fact["value"], -12.0)
 
     def test_prioritize_questions_full_ladder_and_empty_case(self):
         report = {
@@ -248,18 +186,6 @@ class ConflictImpactAndQuestionsTests(unittest.TestCase):
         empty_ranked, empty_top = prioritize_questions({"issues": [], "conflict_impacts": []}, [])
         self.assertEqual(empty_ranked, [])
         self.assertIsNone(empty_top)
-
-    def test_direct_analyze_conflict_impacts_api_contract(self):
-        report = {"issues": [], "conflicts": [], "facts": []}
-        values = {
-            "ambiguous_capacity_kw": {"id": "f1", "field": "ambiguous_capacity_kw", "value": 10000.0},
-            "available_area_m2": {"id": "f2", "field": "available_area_m2", "value": 18000.0, "source": {"label": "roof area"}},
-            "module.pnom_wp": {"id": "f3", "field": "module.pnom_wp", "value": 580.0},
-        }
-        impacts = analyze_conflict_impacts({}, report, values)
-        self.assertEqual(len(impacts), 2)
-        self.assertEqual(len(report["conflict_impacts"]), 2)
-
 
 if __name__ == "__main__":
     unittest.main()

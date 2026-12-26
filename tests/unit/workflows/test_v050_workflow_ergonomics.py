@@ -96,24 +96,21 @@ def _make_multi_orient_pvc(path: Path) -> None:
     path.write_text(xml, encoding="utf-8")
 
 
+def _pvc_store(workspace: Path) -> VariantStore:
+    for name, contents in (("PVmodules/Lab440.PAN", UTILITY_PAN), ("Inverters/Lab50.OND", UTILITY_OND)):
+        path = workspace / "ComposPV" / name
+        path.parent.mkdir(parents=True)
+        path.write_text(contents, encoding="utf-8")
+    _make_multi_orient_pvc(workspace / "UserData" / "MultiRoof.pvc")
+    return VariantStore(workspace, ComponentStore(workspace))
+
+
 class V050WorkflowErgonomicsTests(unittest.TestCase):
     def test_feature1_pvc_suggest_sizing_multi_orientation_full_fill_and_target_scaling(self):
         with tempfile.TemporaryDirectory() as td:
-            ws = Path(td)
-            (ws / "ComposPV" / "PVmodules").mkdir(parents=True)
-            (ws / "ComposPV" / "Inverters").mkdir(parents=True)
-            (ws / "ComposPV" / "PVmodules" / "Lab440.PAN").write_text(UTILITY_PAN, encoding="utf-8")
-            (ws / "ComposPV" / "Inverters" / "Lab50.OND").write_text(UTILITY_OND, encoding="utf-8")
-            _make_multi_orient_pvc(ws / "UserData" / "MultiRoof.pvc")
-            store = VariantStore(ws, ComponentStore(ws))
-
-            res = suggest_pvc_sizing(
-                store,
-                pan_name="Lab440.PAN",
-                ond_name="Lab50.OND",
-                pvc_name="MultiRoof.pvc",
-                pvc_orientation_tolerance_deg=3.0,
-            )
+            store = _pvc_store(Path(td))
+            files = dict(pan_name="Lab440.PAN", ond_name="Lab50.OND", pvc_name="MultiRoof.pvc")
+            res = suggest_pvc_sizing(store, **files, pvc_orientation_tolerance_deg=3.0)
             self.assertEqual(res["status"], "ready", res)
             self.assertEqual(res["mode"], "pvc_multi_orientation_subarrays")
             self.assertEqual(res["scope"], "ground_sheds")
@@ -122,21 +119,12 @@ class V050WorkflowErgonomicsTests(unittest.TestCase):
             self.assertGreater(res["recommended"]["utilization_pct"], 80.0)
             self.assertEqual(res["drop_in_ground_layout"]["pvc_name"], "MultiRoof.pvc")
 
-            # Explicit smaller target_dc_kw scales down cleanly below full 3D capacity
-            scaled = suggest_pvc_sizing(
-                store,
-                pan_name="Lab440.PAN",
-                ond_name="Lab50.OND",
-                pvc_name="MultiRoof.pvc",
-                target_dc_kw=40.0,
-            )
+            scaled = suggest_pvc_sizing(store, **files, target_dc_kw=40.0)
             self.assertEqual(scaled["status"], "ready", scaled)
             self.assertLess(scaled["recommended"]["installed_dc_kw"], res["recommended"]["installed_dc_kw"])
-            # Reject invalid tolerance bounds cleanly
-            with self.assertRaises(ValueError):
-                suggest_pvc_sizing(store, pan_name="Lab440.PAN", ond_name="Lab50.OND", pvc_name="MultiRoof.pvc", pvc_orientation_tolerance_deg=0.1)
-            with self.assertRaises(ValueError):
-                suggest_pvc_sizing(store, pan_name="Lab440.PAN", ond_name="Lab50.OND", pvc_name="MultiRoof.pvc", pvc_orientation_tolerance_deg=True)  # type: ignore[arg-type]
+            for tolerance in (0.1, True):
+                with self.subTest(tolerance=tolerance), self.assertRaises(ValueError):
+                    suggest_pvc_sizing(store, **files, pvc_orientation_tolerance_deg=tolerance)
 
     def test_feature2_bess_auto_sp_sizing_and_grid_storage_integration(self):
         btr = lookup_builtin_btr("Generic_LI_Module_180Ah.BTR")
@@ -219,39 +207,19 @@ class V050WorkflowErgonomicsTests(unittest.TestCase):
                 return {"status": "completed", "metrics": {"grid_energy_kwh": 100.0}, "artifacts": {"simulate": {"csv": str(csv_file)}}}
 
             with patch.dict(os.environ, {"PVSYST_STATE_DIR": str(state)}):
-                r1, res1 = run_or_resume_design_candidate(
-                    ws, scope="compare_design_options", cache_payload={"label": "c1", "gcr": 0.4},
-                    runner=_runner, extract_csv=lambda r: r["artifacts"]["simulate"]["csv"],
-                )
-                self.assertFalse(res1)
-                self.assertEqual(calls["n"], 1)
-
-                # Identical payload with intact CSV serves cached result without re-running
-                r2, res2 = run_or_resume_design_candidate(
-                    ws, scope="compare_design_options", cache_payload={"label": "c1", "gcr": 0.4},
-                    runner=_runner, extract_csv=lambda r: r["artifacts"]["simulate"]["csv"],
-                )
-                self.assertTrue(res2)
-                self.assertEqual(calls["n"], 1)
-                self.assertEqual(r2["metrics"]["grid_energy_kwh"], 100.0)
-
-                # Modifying CSV invalidates checkpoint automatically
-                csv_file.write_text("date;E_Grid\n01/01/24 00:00;99.0\n", encoding="utf-8")
-                _, res3 = run_or_resume_design_candidate(
-                    ws, scope="compare_design_options", cache_payload={"label": "c1", "gcr": 0.4},
-                    runner=_runner, extract_csv=lambda r: r["artifacts"]["simulate"]["csv"],
-                )
-                self.assertFalse(res3)
-                self.assertEqual(calls["n"], 2)
-
-                # force_rerun=True always bypasses valid checkpoint
-                _, res4 = run_or_resume_design_candidate(
-                    ws, scope="compare_design_options", cache_payload={"label": "c1", "gcr": 0.4},
-                    runner=_runner, extract_csv=lambda r: r["artifacts"]["simulate"]["csv"],
-                    force_rerun=True,
-                )
-                self.assertFalse(res4)
-                self.assertEqual(calls["n"], 3)
+                for step, resumed, count in (("first", False, 1), ("cached", True, 1),
+                                             ("modified", False, 2), ("forced", False, 3)):
+                    with self.subTest(step=step):
+                        if step == "modified":
+                            csv_file.write_text("date;E_Grid\n01/01/24 00:00;99.0\n", encoding="utf-8")
+                        result, reused = run_or_resume_design_candidate(
+                            ws, scope="compare_design_options", cache_payload={"label": "c1", "gcr": 0.4},
+                            runner=_runner, extract_csv=lambda record: record["artifacts"]["simulate"]["csv"],
+                            force_rerun=step == "forced",
+                        )
+                        self.assertEqual(reused, resumed)
+                        self.assertEqual(calls["n"], count)
+                        self.assertEqual(result["metrics"]["grid_energy_kwh"], 100.0)
 
                 # Guard against invalid checkpoint key or workspace-escaping csv_path
                 from pvsyst_auto.workflows._progress_checkpoint import (

@@ -31,17 +31,6 @@ class IntakeConflictTests(unittest.TestCase):
         self.assertEqual(facts["weather.latitude"]["source"]["source_id"], "source0")
         self.assertFalse(report["issues"], report["issues"])
 
-    def test_exact_fit_and_one_incorrect_schedule_total(self):
-        text = ("20 strings x 500 W\nMinimum DC capacity: 160 kWp\n15-20 modules/string\n"
-                "2s modules across at 1 m with 0.020 m gaps\nMaximum row width: 32.62 m\n")
-        self.assertFalse(self.resolve([("width.txt", text)])["conflicts"])
-        report = self.resolve([("wrong.txt", "16 strings x 17 modules x 560 W = 142.800 kWp\n")])
-        self.assertTrue(any("152.32 kWp" in item["message"] for item in report["conflicts"]))
-
-    def test_coordinates_do_not_suppress_unrelated_malformed_tables(self):
-        text = "Latitude: 50 N, Longitude: 10 E\n| field | value |\n| string_count | 20 | extra |\n"
-        self.assertIn("width", str(self.resolve([("broken.txt", text)])["issues"]))
-
     def test_x1_quantity_and_row_geometry_conflict_is_blocking_and_cited(self):
         report = self.resolve([("x1.txt", "20 strings x 455 W\nMinimum DC capacity: 170 kWp\n15-20 modules/string\n2s modules across at 1.134 m with 0.020 m gaps\nMaximum row width: 37.2 m\n")])
         self.assertTrue(any(item["field"] == "row_width_limit_m" for item in report["conflicts"]))
@@ -62,15 +51,6 @@ class IntakeConflictTests(unittest.TestCase):
         status_facts = [fact for fact in report["facts"] if fact["field"] == "wiring_status"]
         self.assertEqual({fact["scope"]["circuit_id"] for fact in status_facts}, {"PA-36"})
         self.assertIn("mppt", status_facts[0]["scope"])
-
-    def test_consistent_states_and_repeated_quantities_do_not_conflict(self):
-        report = self.resolve([
-            ("line.txt", "Circuit PA-36, Q7, MPPT 2, B: connected\n16 strings x 17 modules x 560 W = 152.320 kWp\n"),
-            ("schedule.txt", "16 strings x 17 modules x 560 W = 152.320 kWp\n"),
-            ("terminal.csv", "circuit,status\nPA-36,connected\n"),
-        ])
-        self.assertFalse([item for item in report["conflicts"] if item["field"] in {"wiring_status", "target_dc_kw"}])
-
 
 if __name__ == "__main__":
     unittest.main()

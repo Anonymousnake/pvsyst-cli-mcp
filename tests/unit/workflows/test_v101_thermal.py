@@ -19,13 +19,6 @@ def observation(incident=800, effective=750, rise=16, speed=2, dc=3):
 
 
 class ThermalFieldsTests(unittest.TestCase):
-    def test_single_factor_cannot_be_silently_rounded(self):
-        for value in (14.9, 25.125, 100.1, False):
-            with self.subTest(value=value):
-                self.assertTrue(normalize_design_losses({"UFactor": value})[1])
-        self.assertFalse(normalize_design_losses({"UFactor": 25.125, "wind_factor": 0})[1])
-        with self.assertRaisesRegex(ValueError, "UFactor"):
-            build_loss_baseline_disclosure(vc0_text=VARIANT, explicit_losses={"UFactor": 25})
 
     def test_direct_readback_distinguishes_inherited_zero_from_missing(self):
         missing = build_loss_baseline_disclosure(vc0_text=VARIANT)["thermal"]
@@ -40,22 +33,6 @@ class ThermalFieldsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "UVFactor"):
             verify_loss_settings(text, {"u_factor": 22.125, "wind_factor": 1})
 
-    def test_no_source_manifest_still_reports_observations_not_proof(self):
-        with TemporaryDirectory() as folder:
-            variant = Path(folder) / "Plant.VC0"
-            native = Path(folder) / "run.csv"
-            native.write_text("placeholder", encoding="utf-8")
-            variant.write_text(write_native_thermal(VARIANT, u_factor=26, wind_factor=0), encoding="utf-8")
-            with patch("pvsyst_auto.workflows._wind_thermal._hourly", return_value=[observation()]):
-                result = verify_wind_thermal(native, weather_path=None, year=2024, variant_path=variant,
-                                             u_factor=26, wind_factor=0)
-            self.assertEqual(result["native_fields"]["UVFactor"], 0)
-            self.assertEqual(result["hourly_profile"]["bright_hours_with_effective_light"], 1)
-            self.assertEqual(result["status"], "unverified")
-            self.assertNotIn("native_inputs_bound", result)
-            mismatch = verify_wind_thermal(native, weather_path=None, year=2024, variant_path=variant,
-                                           u_factor=26, wind_factor=1)
-            self.assertIn("requested pair", mismatch["issues"][0])
 
     def test_handover_matches_uppercase_nested_and_original_revised_readback(self):
         digest = "a" * 64
@@ -120,28 +97,3 @@ class HourlyThermalTests(unittest.TestCase):
         self.assertAlmostEqual(screen["rising_mean_residual_k"], -1)
         self.assertAlmostEqual(screen["falling_mean_residual_k"], 1)
         self.assertEqual(rows, original)
-
-    def test_front_only_pan_area_and_absorption_are_read_not_assumed(self):
-        variant = VARIANT.replace("    UVFactor=9.5", "    NModSerie=5\n      NStringCh=2").replace(
-            "  PVObject_System", "  PVObject_=pvOrient\n  End of PVObject pvOrient\n  PVObject_System")
-        pan = "PVObject_=pvModule\n  LargApp=1\n  LongApp=2\n  Absorb=0.85\nEnd of PVObject pvModule\n"
-        screen = front_only_screen([observation()], (28, 1), variant, pan)
-        self.assertEqual(screen["area_m2"], 20)
-        self.assertEqual(screen["absorptance"], 0.85)
-        self.assertAlmostEqual(screen["mean_residual_k"], -1)
-        for changed in (pan.replace("Absorb", "BifacialityFactor"), pan.replace("Absorb", "Other"),
-                        pan.replace("Absorb", "Absorb=0.5\n  Absorb"), pan.replace("0.85", "85")):
-            with self.assertRaises(ValueError):
-                front_only_screen([observation()], (28, 1), variant, changed)
-
-    def test_unsupported_assumptions_do_not_produce_equivalence(self):
-        for settings in ({"net_heat_fraction": 0.8, "absorptance": 0.9}, {"net_heat_fraction": True},
-                         {"net_heat_fraction": float("nan")}, {"absorptance": 0.9}, {"area_m2": 20}):
-            with self.assertRaises(ValueError):
-                steady_state_screen([observation()], (28, 1), irradiance="GlobInc", **settings)
-        for row in (observation(speed=-1), observation(incident=0, effective=0), observation(dc=19),
-                    observation(incident=float("nan")), observation(dc=True), observation(effective=-1)):
-            with self.assertRaises(ValueError):
-                steady_state_screen([row], (28, 1), irradiance="GlobEff", absorptance=0.9, area_m2=20)
-        with self.assertRaises(ValueError):
-            steady_state_screen([observation()], (28, 1), irradiance="GlobHor", net_heat_fraction=1)

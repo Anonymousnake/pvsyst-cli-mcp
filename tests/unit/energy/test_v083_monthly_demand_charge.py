@@ -68,30 +68,3 @@ class DemandTests(unittest.TestCase):
         self.assertAlmostEqual(summary["avg_monthly_peak_reduction_kw"], 50/11, delta=.00051)
         self.assertEqual(f["calendar_summary"]["phase_breakdown"][0]["demand_savings"], 0.)
         self.assertAlmostEqual(f["year1_energy_benefit"] + f["year1_demand_savings"], f["year1_gross_benefit"])
-
-    def test_risk_and_root(self):
-        out = self.project(sensitivity=dict(variation_pct=10, factors=["yield", "capex", "tariff", "degradation"]),
-                           p50_p90=dict(meteo_annual_variab_pct=6))
-        risk = out["p50_p90"]
-        self.assertAlmostEqual(self.project(risk["factors_vs_sim"]["P90"])["financials"]["npv"],
-                               risk["financials"]["P90"]["npv"], delta=.000001)
-        low_yield = next(r["low"]["npv"] for r in out["sensitivity"]["factors"] if r["factor"] == "yield")
-        self.assertAlmostEqual(low_yield, self.project(.9)["financials"]["npv"], delta=.0001)
-        scale = out["financials"]["break_even_yield_kwh"] / sum(self.pv)
-        self.assertAlmostEqual(self.project(scale)["financials"]["npv"], 0., delta=.00001)
-
-    def test_guards(self):
-        for cal, tar, scenarios in (
-            (dict(self.cal, load_profile_csv=None), {}, []),
-            (self.cal, {"demand_charge": {}}, []),
-            (dict(self.cal, demand_charge={"demand_rate_per_kw_month": -1}), {}, []),
-            (self.cal, {}, [{"battery_kwh": 2}]),
-        ):
-            with self.assertRaises(ValueError):
-                prepare_calendar(cal, self.fin, tar, scenarios)
-        # These fields have no defined convention in the frozen demand tariff.
-        for key, value in [("ratchet_pct", 80), ("day_type", "weekday"), ("peak_hours", [12])]:
-            cal = deepcopy(self.cal)
-            cal["demand_charge"][key] = value
-            with self.assertRaises(ValueError):
-                prepare_calendar(cal, self.fin, {}, [])

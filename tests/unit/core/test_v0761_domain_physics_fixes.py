@@ -75,11 +75,6 @@ class DomainPhysicsFixes(TestCase):
             self.assertEqual(plans[day], plan_tou_storage_schedule(**opts, day_type=day))
             self.assertGreater(plans[day]["discharging_schedule_48"][2 * peak], 0)
 
-    def test_all_days_common_schedule_retains_48_slots(self):
-        plan = plan_tou_storage_schedule(tou_schedule=[dict(hours=[12], import_rate=.9)],
-                                         charge_power_kw=10, day_type="all")
-        self.assertEqual(len(plan["storage_updates"]["discharging_schedule_48"]), 48)
-
     def test_required_declarations_outside_source_window(self):
         for kind, head, tail, field in (
             ("PAN", "LONGi Monocrystalline Silicon\nModel: LP-600\nVmp: 44 V\nImp: 13.6 A\nVoc: 52 V\nIsc: 14.4 A",
@@ -94,12 +89,6 @@ class DomainPhysicsFixes(TestCase):
                 self.assertIn(field, draft["extracted_fields"])
                 self.assertNotEqual(draft["status"], "ready")
                 self.assertIn(field, draft["missing_required_fields"])
-
-    def test_absent_unit_is_not_a_citation(self):
-        text = "LONGi Monocrystalline Silicon\nModel: LP-600\nVmp: 44 V\nImp: 13.6 A\nVoc: 52 V\nIsc: 14.4 A\nPmax: 600"
-        draft = extract_datasheet_draft(component_type="PAN", datasheet_text=text)
-        self.assertNotEqual(draft["status"], "ready")
-        self.assertIn("PNom", draft["missing_required_fields"])
 
     def test_provisional_fit_does_not_patch_native_terms(self):
         text, _ = synthesize_pan_from_datasheet(
@@ -119,14 +108,6 @@ class DomainPhysicsFixes(TestCase):
             with self.subTest(label=label), self.assertRaises(acquisition.WeatherAcquisitionError):
                 acquisition._pvgis_timestamp(label, 2021)
         self.assertEqual(acquisition._pvgis_timestamp("20150101:0015", 2021), datetime(2021, 1, 1, 0, 15))
-
-    def test_wrong_site_or_source_is_a_cache_miss(self):
-        valid = dict(mode="none", points=[], latitude=46.2, longitude=6.15, source="pvgis_v5_3")
-        for mismatch in (dict(latitude=46.3), dict(longitude=6.25), dict(source="other")):
-            with patch.object(horizon, "_safe_cache_read", return_value={**valid, **mismatch}), \
-                    patch.object(horizon, "_pvgis_horizon_get", side_effect=horizon.HorizonFetchError("cache miss")):
-                with self.assertRaisesRegex(horizon.HorizonFetchError, "cache miss"):
-                    horizon.fetch_pvgis_horizon(46.2, 6.15, cache_dir=Path("cache"))
 
     def test_bad_terrain_row_rejected_even_with_three_good_points(self):
         for bad in (None, [1, 2], [1, 2, 3, 4]):

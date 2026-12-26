@@ -159,28 +159,7 @@ class GroundRegisterTests(unittest.TestCase):
                 self.assertFalse(self.items('module_count'))
                 self.assertFalse(self.items('string_connection'))
 
-    def test_unproven_coverage_and_unbound_groups(self):
-        self.review(_RECORD.replace('Total rack rows: 2', ''))
-        self.assertTrue(self.report['questions'])
-        self.assertFalse(self.items('table_count'))
-        self.review(groups=('East', 'West'))
-        self.assertTrue(self.report['issues'])
-        self.assertFalse(self.items('table'))
 
-    def test_incomplete_or_conflicting_terminals_do_not_create_strings(self):
-        for record, rows, ratings in (
-                (_RECORD.split('No other')[0], _ROWS, {}),
-                (_RECORD.replace('landed on D', 'landed on C'), _ROWS, {}),
-                (_RECORD, _ROWS.replace('M-21', 'M-39'), {}),
-                (_RECORD, _ROWS.replace('M-21', ''), {}),
-                (_RECORD, _ROWS, {'inverter.mppt_count': 2}),
-                (_RECORD, _ROWS, {'inverter.ports_per_mppt': 1})):
-            with self.subTest(record=record, rows=rows, ratings=ratings):
-                self.review(record, rows, ratings)
-                self.assertTrue(self.report['issues'] or self.report['questions'])
-                self.assertTrue(self.items('module_count'))
-                self.assertFalse(self.items('string_connection'))
-                self.assertFalse(self.items('string_count'))
 
     def test_bound_expansion_and_ignore_roof(self):
         self.review(rows=_ROWS.replace(',3,0.4', ',90000,0.4'))
@@ -190,12 +169,6 @@ class GroundRegisterTests(unittest.TestCase):
         self.assertFalse(self.report['review_required'])
         self.assertFalse(self.report['facts'])
 
-    def test_choices_are_not_completed_quantities(self):
-        self.review('Field setout. Rack rows: 5 to 9. Row pitch options: 7 or 8 m.', '')
-        self.assertEqual({'range': [5, 9]}, self.facts['ground.row_count'])
-        self.assertEqual({'options': [7, 8]}, self.facts['ground.row_pitch_m'])
-        self.assertEqual({'selectable'}, {item['status'] for item in self.report['facts']})
-        self.assertTrue(self.report['questions'])
 
     def test_exhaustive_schedule_without_declared_row_count_and_partial_override(self):
         record = _RECORD.replace('Total rack rows: 2', 'Row schedule lists every row.')
@@ -207,26 +180,7 @@ class GroundRegisterTests(unittest.TestCase):
         self.assertFalse(self.items('table_count'))
         self.assertEqual(2, len(self.items('row_setout')))
 
-    def test_mismatched_job_and_mismatched_fabrication_are_not_joined(self):
-        rows = '\n'.join(['Job,' + _ROWS.splitlines()[0], *('West,' + line for line in _ROWS.splitlines()[1:])])
-        self.review('East / completion register\n' + _RECORD, rows)
-        self.assertTrue(self.report['issues'])
-        self.assertFalse(self.items('row_count'))
-        self.review('Ground table H32 each T position\nH12 fabrication ticket\n' + _RECORD)
-        self.assertTrue(self.report['issues'])
-        self.assertFalse(self.items('module_count'))
 
-    def test_survey_and_branches_have_distinct_evidence(self):
-        self.review(_RECORD + '\nLand sheet\nPlan control (meters)\n'
-                    'Flat rectangle E -5 to 93, N 2 to 118. Keep 4 clear to each boundary.\n'
-                    'Fixed plane: 9 degrees from level.', _ROWS.replace('B3,2', 'B3,1'))
-        self.assertEqual(-5, self.facts['ground.land_bounds_m']['west'])
-        self.assertEqual(4, self.facts['ground.setback_m'])
-        self.assertEqual('m', self.items('setback_m')[0]['unit'])
-        self.assertEqual(9, self.facts['ground.tilt_deg'])
-        self.assertTrue(self.report['issues'])
-        self.assertFalse(self.items('branch_count'))
-        self.assertEqual(10, len(self.items('string_connection')))
 
     def test_bank_quantities_remain_local_to_rows_and_occupied_bays(self):
         self.review(_STRIPS, _BAYS)
@@ -251,54 +205,8 @@ class GroundRegisterTests(unittest.TestCase):
         for field in ('table_count', 'module_count', 'inverter_count', 'string_connection', 'string_count'):
             self.assertFalse(self.items(field))
 
-    def test_bad_bank_records_do_not_establish_row_connections(self):
-        for old, new in (('Blue northing', 'Red northing'), ('13.5', 'TBD'), ('06 or 07', '07 or 08'),
-                         ('01              08', '01              04'), ('all three', 'all five')):
-            with self.subTest(new=new):
-                self.review(_STRIPS.replace(old, new), _BAYS)
-                self.assertTrue(self.report['issues'])
-                self.assertFalse(self.items('bay_row_connection'))
-        self.review(_STRIPS, _BAYS.replace('ports K', 'ports J'))
-        self.assertTrue(self.report['issues'])
-        self.assertFalse(self.items('bay_row_connection'))
 
-    def test_block_and_alternative_level_strings_are_not_an_installation(self):
-        self.review(_LANES, _BEDS)
-        self.assertFalse(self.report['issues'])
-        self.assertTrue(self.report['questions'])
-        self.assertEqual(5, self.facts['ground.available_lane_count'])
-        lanes = self.items('lane_northing_m')
-        self.assertEqual([5.35, 14.55, 36.8, 46.8, 56.8], [item['value'] for item in lanes])
-        self.assertEqual({'block': 'Ridge', 'lane': 1}, lanes[2]['scope'])
-        self.assertEqual([3, 5, 7], self.facts['ground.tables_per_lane']['options'])
-        self.assertEqual(2, self.facts['ground.bed_tracker_rule']['first_input'])
-        self.assertEqual({('Z5', 'A1'): 15, ('Z5', 'B5'): 10, ('Z8', 'A1'): 24, ('Z8', 'B5'): 16},
-                         {(fact['scope']['bed'], fact['scope']['port']): fact['value']
-                          for fact in self.items('modules_per_string')})
-        ranges = self.items('dc_capacity_range')[0]
-        self.assertEqual(('MWp', 'kWp', [820, 1010]), (ranges['raw_unit'], ranges['unit'], ranges['value']['range']))
-        self.assertEqual({'selectable'}, {fact['status'] for field in ('bed_format', 'tables_per_lane',
-                         'dc_capacity_range', 'dc_ac_ratio_range') for fact in self.items(field)})
-        bed = self.items('bed_format')[0]
-        self.assertIn('Clear slope joint mm', bed['source']['text'])
-        self.assertEqual('Z5', bed['source']['column'])
-        self.assertFalse(self.items('module_count'))
-        self.assertFalse(self.items('string_count'))
 
-    def test_incomplete_level_rules_and_invalid_lane_data(self):
-        self.review(_LANES, _BEDS.split('No inter-bed')[0])
-        self.assertFalse(self.items('modules_per_string'))
-        self.assertTrue(self.items('bed_format'))
-        for label, replacement in (('upper two', 'upper one'), ('port B5', 'port A1')):
-            self.review(_LANES, _BEDS.replace(label, replacement))
-            self.assertTrue(self.report['issues'])
-            self.assertFalse(self.items('modules_per_string'))
-        for label, replacement in (('9.20', '0'), ('Ridge', 'Lake'), ('36.8', '24.7'), ('two service', 'five service')):
-            self.review(_LANES.replace(label, replacement), _BEDS)
-            self.assertTrue(self.report['issues'])
-            self.assertFalse(self.items('modules_per_string'))
-            self.assertFalse(self.items('available_lane_count'))
-            self.assertFalse(self.items('lane_northing_m'))
 
     def test_ranges_are_not_discrete_counts_or_silent_selections(self):
         self.review(_LANES.replace('3, 5 or 7', '3 to 7'), _BEDS)
@@ -313,25 +221,7 @@ class GroundRegisterTests(unittest.TestCase):
         self.assertTrue(self.report['issues'])
         self.assertFalse(self.items('bay_row_connection'))
 
-    def test_order_codes_must_match_the_local_formats(self):
-        self.review(_STRIPS, _BAYS + '\nRack cassette  1 F4 or F7 assembly per cassette position')
-        self.assertTrue(self.report['issues'])
-        self.assertFalse(self.items('modules_per_string'))
-        self.review(_LANES, _BEDS + '\nSteel bed  Z8 / Z5  each table')
-        self.assertFalse(self.report['issues'])
-        code = self.items('bed_codes')[0]
-        self.assertEqual('selectable', code['status'])
-        self.assertIn(code['id'], self.items('modules_per_bed')[0]['depends_on'])
 
-    def test_negative_orders_or_missing_openings_do_not_bind_strings(self):
-        for clause in ('one per lane', 'every bed opening'):
-            self.review(_LANES, _BEDS.replace(clause, 'not ' + clause))
-            self.assertFalse(self.items('modules_per_string'))
-            self.assertTrue(self.report['questions'])
-        self.review(_STRIPS, _BAYS.replace('1 per frame opening', 'unknown quantity'))
-        self.assertFalse(self.items('modules_per_bay'))
-        self.assertFalse(self.items('modules_per_string'))
-        self.assertTrue(self.items('strings_per_bay'))
 
     def test_csv_matrix_and_conflicting_per_inverter_conditions(self):
         matrix = ('Metric,Short bed A6,Long bed A9\nFrames across east,6,9\nLevels up slope,5,5')
@@ -341,119 +231,13 @@ class GroundRegisterTests(unittest.TestCase):
         self.assertIn('ground.dc_ac_ratio_range', {item['field'] for item in self.report['issues']})
         self.assertFalse(self.items('modules_per_string'))
 
-    def test_other_scopes_and_unrelated_tables_do_not_emit_ground_choices(self):
-        self.review('Roof deck runs and rail bays. Choose 4 or 7 complete tables per lane.', '')
-        self.assertFalse(self.report['facts'])
-        self.review(_LANES, _BEDS, groups=('first', 'second'))
-        self.assertTrue(self.report['issues'])
-        self.assertFalse(self.items('modules_per_string'))
 
-    def test_truncated_schedule_is_not_complete_just_because_labels_are_consecutive(self):
-        record = _RECORD.replace('Total rack rows: 2', 'Row register covers all rows. Two outgoing groups.')
-        self.review(record, _BANKED_ROWS)
-        self.assertEqual(264, self.facts['ground.module_count'])
-        lines = _BANKED_ROWS.splitlines()
-        for excluded in ((1,), (2,), (4,), (3, 4)):
-            with self.subTest(excluded=excluded):
-                rows = '\n'.join(line for number, line in enumerate(lines) if number not in excluded)
-                self.review(record, rows)
-                self.assertTrue(self.report['issues'] or self.report['questions'])
-                self.assertEqual(4 - len(excluded), len(self.items('row_setout')))
-                self.assertFalse(self.items('row_count'))
-                self.assertFalse(self.items('table_count'))
-                self.assertFalse(self.items('string_connection'))
-        self.review(record + '\nTotal rack rows: 3', '\n'.join(lines[:-1]))
-        self.assertEqual(198, self.facts['ground.module_count'])
 
-    def test_unknown_identity_and_mismatched_sequence_do_not_create_table_ids(self):
-        for label in ('TBD', '-', 'unknown', 'NA'):
-            self.review(rows=_ROWS.replace('Q2', label))
-            self.assertTrue(self.report['issues'])
-            self.assertFalse(self.items('table'))
-            self.review(rows=_ROWS.replace('M-21', label))
-            self.assertTrue(self.items('row_setout'))
-            self.assertFalse(self.items('string_connection'))
-            self.assertTrue(self.report['questions'])
-        self.review(_RECORD + '\nGround table Steel12 each F position')
-        self.assertTrue(self.report['issues'])
-        self.assertFalse(self.items('table'))
 
-    def test_conflicting_counts_keep_sources_but_cannot_confirm_wiring(self):
-        for field in ('module_count', 'inverter_count', 'string_count', 'modules_per_string',
-                      'used_mppt_count', 'strings_per_mppt'):
-            with self.subTest(field=field):
-                self.review(ratings={field: 99})
-                self.assertIn('ground.' + field, {item['field'] for item in self.report['issues']})
-                self.assertEqual(2, len(self.items('row_setout')))
-                self.assertFalse(self.items(field))
-                self.assertFalse(self.items('string_connection'))
-                self.assertFalse(self.items('string_count'))
-        self.review(_RECORD + '\nTotal ground tables: 6')
-        self.assertTrue(self.report['issues'])
-        self.assertFalse(self.items('table_count'))
-        self.assertFalse(self.items('module_count'))
 
-    def test_resolver_conflicts_and_source_errors_survive_review(self):
-        for notes in (['Module count: 106'], ['Module count: 110', 'Module count: 120']):
-            with self.subTest(notes=notes), TemporaryDirectory() as directory:
-                workspace = Path(directory)
-                sources = [{'id': f'doc{index}', 'kind': 'design', 'text': text}
-                           for index, text in enumerate((_RECORD, _ROWS, *notes))]
-                config = {'inspect_only': True, 'sources': sources}
-                initial = {'sources': [], 'issues': [], 'warnings': [], 'questions': []}
-                documents = []
-                rows = _collect(workspace, config, initial, document_blocks=documents)
-                spec, report = resolve_design_facts(workspace, {'design_sources': config},
-                                                    collected=(rows, initial['sources']))
-                original = deepcopy((spec, report['resolved'], report['selection'], report['conflicts']))
-                review_ground(documents, config, spec, report)
-                self.assertEqual(original, (spec, report['resolved'], report['selection'], report['conflicts']))
-                self.assertIn('ground.module_count', {item['field'] for item in report['issues']})
-                self.assertNotIn('ground.module_count', {fact['field'] for fact in report['facts']})
-                self.assertNotIn('ground.string_connection', {fact['field'] for fact in report['facts']})
-                failed = {'facts': [], 'questions': [], 'issues': [{'field': 'design_sources.sources.lost',
-                                                                     'message': 'Invalid source'}]}
-                review_ground(documents, config, spec, failed)
-                self.assertEqual('Invalid source', failed['issues'][0]['message'])
-                self.assertTrue(failed['questions'])
-                self.assertNotIn('ground.row_count', {fact['field'] for fact in failed['facts']})
 
-    def test_missing_or_mismatched_take_up_does_not_extend_to_an_unlisted_bank(self):
-        line = next(line for line in _STRIPS.splitlines() if line.startswith('Red ') and 'bays' in line)
-        for substitute in ('', line.replace('Red', 'Teal')):
-            self.review(_STRIPS.replace(line, substitute), _BAYS)
-            self.assertTrue(self.report['issues'])
-            self.assertTrue(self.items('bank_rows'))
-            self.assertFalse(self.items('bay_row_connection'))
 
-    def test_non_ground_or_inactive_context_does_not_request_a_layout(self):
-        for record, rows in (
-                ('Roof deck schedule only.\nTotal rack rows: 2', _ROWS),
-                ('This is not a ground array.\nChoose 4 or 7 complete tables per lane.', ''),
-                ('Illustration: field setout.\n' + _RECORD, _ROWS),
-                ('Example field setout\n' + _RECORD, _ROWS),
-                ('The following is an example only.\n' + _RECORD, _ROWS),
-                ('Superseded field setout.\n' + _RECORD, _ROWS),
-                ('Rail runs on the roof. Two outgoing banks.\nPlant DC at STC between 1 and 2 MWp inclusive.', ''),
-                ('Tracking window 520 to 780 V; fixed 12 degrees from horizontal.', '')):
-            with self.subTest(record=record):
-                self.review(record, rows)
-                self.assertFalse(self.report['facts'])
-                self.assertFalse(self.report['questions'])
-                self.assertFalse(self.report['issues'])
-                self.assertFalse(self.report['review_required'])
 
-    def test_qualified_or_negated_assignments_are_not_coverage(self):
-        self.review(_RECORD.replace('one per rack row', 'not one per rack row'), _ROWS)
-        self.assertFalse(self.items('inverter_count'))
-        self.assertFalse(self.items('string_connection'))
-        self.assertTrue(self.items('module_count'))
-        for replacement in ('Row schedule lists every row except Q4.', 'Row register covers all rows, excluding Q3.'):
-            self.review(_RECORD.replace('Total rack rows: 2', replacement), _ROWS)
-            self.assertFalse(self.items('row_count'))
-            self.assertTrue(self.report['questions'])
-        self.review(_RECORD + '\nNo missing rows.', _ROWS)
-        self.assertEqual(10, self.facts['ground.string_count'])
 
     def test_missing_field_schedules_leave_an_explicit_open_question(self):
         self.review('Surveyed strips. Local meters.\nEach bay spans all three rows of its own bank.', _BAYS)

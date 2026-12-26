@@ -646,40 +646,6 @@ class GridTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "module layout"): operation()
             self.assertEqual(self.path.read_bytes(), original)
             self.assertEqual(list((self.root / "Projects" / ".mcp-variant-backups").iterdir()), backups)
-    def test_explicit_counts_and_flag_spelling_are_preserved(self):
-        port = ("MPPTNode Start;\nNElements=1\nSubArrayId=1\nSubArrayName=Array A\nChildren=Start\n"
-                "StringNode Start;\nSubArrayId=1\nSubArrayName=Array A\nStringNode End;\nChildren=End\nMPPTNode End;\n")
-        group = "InverterNode Start;\nSubArrayId=1\nSubArrayName=Array A\nChildren=Start\n" + port * 2 + "Children=End\nInverterNode End;\n"
-        base_lines = grid_text(group).splitlines(keepends=True)
-        added = _declare_explicit_counts(base_lines, 1)
-        self.assertEqual(sorted(item["node"] for item in added), ["InverterNode", "StringNode", "StringNode"])
-        for item in added:
-            self.assertEqual(base_lines[item["line"] - 1].strip(), "NElements=1")
-            self.assertEqual(base_lines[item["line"] - 2].strip(), f"{item['node']} Start;")
-        exclusive = ("InverterNode Start;\nNElements=2\nSubArrayId=1\nSubArrayName=Array A\nChildren=Start\n"
-                     + port.replace("NElements=1", "NElements=3") + "Children=End\nInverterNode End;\n")
-        for before, after in (("$019e1002", "$019e1402"), ("$0000080a", "$00000c0a"), ("$019E1002", "$019E1402")):
-            lines = grid_text(exclusive, ARRAY.replace("NInvMPPT=1", f"Version=8.1.6\n  NInvMPPT=1\n  PowerSharingInverterId=-1\n  Flags={before}")).splitlines(keepends=True)
-            arrays, _ = VariantStore._sections(lines)
-            orig = list(lines)
-            set_independent_mppt(lines, arrays, 1, True)
-            self.assertIn(f"  Flags={after}\n", lines)
-            set_independent_mppt(lines, arrays, 1, False)
-            self.assertEqual(lines, orig)
-        shared = ("InverterNode Start;\nNElements=2\nSubArrayName=Array A; Array B\nChildren=Start\n"
-                  + port.replace("StringNode Start;", "StringNode Start;\nNElements=3")
-                  + port.replace("SubArrayId=1", "SubArrayId=2").replace("Array A", "Array B").replace("StringNode Start;", "StringNode Start;\nNElements=3")
-                  + "Children=End\nInverterNode End;\n")
-        members = "".join(ARRAY.replace("SubArrayId=1", f"SubArrayId={i}").replace("Array A", f"Array {n}")
-                          .replace("NInvMPPT=1", "Version=8.1.6\n  NInvMPPT=2\n  PowerSharingInverterId=-1\n  Flags=$001e0402\n  GInverter=Shared.OND")
-                          for i, n in ((1, "A"), (2, "B")))
-        lines = grid_text(shared, members).splitlines(keepends=True)
-        arrays, _ = VariantStore._sections(lines)
-        orig = list(lines)
-        set_power_sharing(lines, arrays, 1, True)
-        self.assertEqual([l.strip() for l in lines if l.strip().startswith("Flags=")], ["Flags=$001e0502"] * 2)
-        set_power_sharing(lines, arrays, 1, False)
-        self.assertEqual(lines, orig)
     def test_grid_limit_load_horizon_and_p50_edge_guards(self):
         import math
         from pvsyst_auto.native.load import (_horizon_number as horizon_number, _number as load_number, _p50_step as p50_step,

@@ -78,67 +78,31 @@ def _seed_workspace(test: unittest.TestCase) -> tuple[Path, VariantStore, FakeCl
 
 
 class CouplingRefusalAndPartitionTests(unittest.TestCase):
-    def test_refuses_multi_zone_under_single_policy(self):
-        shards, diags, _ = analyze_and_partition({
-            "new_project": "Plant.PRJ",
-            "variant_policy": "single",
-            "zones": [
-                {"name": "Z1", "scope": "ground_sheds", "target_dc_kw": 200.0},
-                {"name": "Z2", "scope": "ground_tracker", "target_dc_kw": 200.0},
-            ],
-        })
-        self.assertIsNone(shards)
-        self.assertEqual(diags[0].category, BACKEND_UNSUPPORTED)
-
-    def test_refuses_shared_inverter_overlapping_polygons_transformers_and_ac_bess(self):
-        # Shared inverter group
-        s1, d1, _ = analyze_and_partition({
-            "new_project": "P1.PRJ",
-            "variant_policy": "independent",
-            "zones": [
-                {"name": "A", "scope": "ground_sheds", "target_dc_kw": 100.0, "inverter_group_id": 1},
-                {"name": "B", "scope": "ground_sheds", "target_dc_kw": 100.0, "inverter_group_id": 1},
-            ],
-        })
-        self.assertIsNone(s1)
-        self.assertEqual(d1[0].category, BACKEND_UNSUPPORTED)
-
-        # Overlapping site polygons (cross-zone shading)
-        s2, d2, _ = analyze_and_partition({
-            "new_project": "P2.PRJ",
-            "variant_policy": "independent",
-            "zones": [
-                {"name": "A", "scope": "ground_sheds", "target_dc_kw": 100.0, "ground_layout": {"site_polygon": [[0, 0], [50, 0], [50, 50], [0, 50]]}},
-                {"name": "B", "scope": "ground_sheds", "target_dc_kw": 100.0, "ground_layout": {"site_polygon": [[40, 0], [90, 0], [90, 50], [40, 50]]}},
-            ],
-        })
-        self.assertIsNone(s2)
-        self.assertIn("overlap", d2[0].message.lower())
-
-        # Shared plant MV transformer
-        s3, d3, _ = analyze_and_partition({
-            "new_project": "P3.PRJ",
-            "variant_policy": "independent",
-            "transformers": {"mv_iron_loss_kw": 2.5},
-            "zones": [
-                {"name": "A", "scope": "ground_sheds", "target_dc_kw": 200.0},
-                {"name": "B", "scope": "ground_tracker", "target_dc_kw": 200.0},
-            ],
-        })
-        self.assertIsNone(s3)
-        self.assertEqual(d3[0].category, BACKEND_UNSUPPORTED)
-
-        # Shared AC BESS / grid AC limit
-        s4, d4, _ = analyze_and_partition({
-            "new_project": "P4.PRJ",
-            "variant_policy": "independent",
-            "zones": [
-                {"name": "A", "scope": "ground_sheds", "target_dc_kw": 200.0, "grid_ac_limit_kw": 300.0},
-                {"name": "B", "scope": "ground_tracker", "target_dc_kw": 200.0},
-            ],
-        })
-        self.assertIsNone(s4)
-        self.assertEqual(d4[0].category, BACKEND_UNSUPPORTED)
+    def test_incompatible_zones_cannot_be_partitioned(self):
+        sheds = {"name": "A", "scope": "ground_sheds", "target_dc_kw": 200.0}
+        tracker = {"name": "B", "scope": "ground_tracker", "target_dc_kw": 200.0}
+        shared = [dict(sheds, name=name, target_dc_kw=100.0, inverter_group_id=1) for name in ("A", "B")]
+        overlapping = [
+            dict(sheds, name=name, target_dc_kw=100.0, ground_layout={"site_polygon": [
+                [left, 0], [left + 50, 0], [left + 50, 50], [left, 50],
+            ]}) for name, left in (("A", 0), ("B", 40))
+        ]
+        for reason, zones, options in (
+            ("single", [sheds, tracker], {"variant_policy": "single"}),
+            ("shared inverter", shared, {}),
+            ("overlap", overlapping, {}),
+            ("transformer", [sheds, tracker], {"transformers": {"mv_iron_loss_kw": 2.5}}),
+            ("AC limit", [dict(sheds, grid_ac_limit_kw=300.0), tracker], {}),
+        ):
+            with self.subTest(reason=reason):
+                shards, diagnostics, _ = analyze_and_partition({
+                    "new_project": "Plant.PRJ", "variant_policy": "independent", "zones": zones, **options,
+                })
+                self.assertIsNone(shards)
+                if reason == "overlap":
+                    self.assertIn(reason, diagnostics[0].message.lower())
+                else:
+                    self.assertEqual(diagnostics[0].category, BACKEND_UNSUPPORTED)
 
     def test_auto_shards_ten_orientations_into_two_independent_variants(self):
         sub_orients = [{"tilt": 15.0 + i, "azimuth": -40.0 + 10.0 * i, "weight": 1.0} for i in range(10)]

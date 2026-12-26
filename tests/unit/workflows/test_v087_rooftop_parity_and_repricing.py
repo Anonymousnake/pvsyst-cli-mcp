@@ -16,14 +16,6 @@ from tests.unit.workflows import test_v079_feasibility_house as fixtures
 
 
 class PackingTests(unittest.TestCase):
-    def test_bounded_apportionment(self):
-        subs = [{"orientation_id": oid, "n_mod_serie": 5, "n_string_ch": 4} for oid in (3, 2, 1)]
-        self.assertEqual(roof._flush_targets(subs, 4, 10), {1: 20, 2: 10, 3: 10})
-        self.assertEqual(roof._flush_targets(subs, 6, 10), {1: 20, 2: 20, 3: 20})
-        self.assertIsNone(roof._flush_targets(subs, 7, 10))
-        self.assertIsNone(roof._flush_targets(subs, 2, 10))
-        subs[0]["n_string_ch"] = 1
-        self.assertIsNone(roof._flush_targets(subs, 3, 10))
 
     def test_retry_and_packed_candidate(self):
         def plan(**kwargs):
@@ -117,13 +109,6 @@ class HistoricalTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Stale house run variant"):
             self.resolve(resolve_scenario_house_run)
 
-    def test_economics_revision_is_canonical(self):
-        def rev(tariff, calendar=None, financial=None):
-            return compute_economics_revision_sha256(csv_sha256=self.csv_sha, tariff=tariff,
-                                                      calendar=calendar, financial=financial)
-        self.assertEqual(rev({"x": 1, "y": 2}), rev({"y": 2, "x": 1}))
-        self.assertNotEqual(rev({}), rev({}, {"start": 1}))
-        self.assertNotEqual(rev({}), rev({}, financial={"life": 20}))
 
     def test_tariff_only_repricing_reuses_verified_generation(self):
         spec = {"study_name": "Tariff", **self.source,

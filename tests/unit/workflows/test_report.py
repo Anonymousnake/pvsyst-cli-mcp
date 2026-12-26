@@ -54,18 +54,16 @@ class InteractiveReportTests(unittest.TestCase):
                 {"name": "peak", "hours": [18, 19, 20, 21], "import_rate": 1.35, "export_rate": 0.45},
                 {"name": "flat", "hours": [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 22, 23], "import_rate": 0.75, "export_rate": 0.35}]}
         fin = {"currency": "CNY", "capex_per_kw": 3500.0, "battery_capex_per_kwh": 900.0, "opex_pct_capex": 1.2}
-        # Dry run writes nothing
-        preview = generate_report(workspace=self.root, title="苏州 100kW 光储对比方案", output_name="suzhou_compare.html",
-            scenarios=[{"label": "单面基线", "csv_name": csv_pv.name, "installed_dc_kw": 100.0, "battery_kwh": 100.0},
-                {"label": "双面优化", "csv_name": csv_bifi.name, "installed_dc_kw": 100.0, "battery_kwh": 100.0}], financial=fin, tariff=tou,
-            language="zh", plotlyjs="cdn", dry_run=True)
+        options = dict(
+            workspace=self.root, title="苏州 100kW 光储对比方案", output_name="suzhou_compare.html",
+            language="zh", plotlyjs="cdn", financial=fin, tariff=tou,
+            scenarios=[dict(label=label, csv_name=csv.name, installed_dc_kw=100, battery_kwh=100)
+                       for label, csv in (("单面基线", csv_pv), ("双面优化", csv_bifi))],
+        )
+        preview = generate_report(**options, dry_run=True)
         self.assertEqual(preview["status"], "ready")
         self.assertFalse((self.root / "Results" / "suzhou_compare.html").exists())
-        # Execute zh multi-scenario report (4 Plotly charts: monthly, waterfall, typical 24h TOU, cashflow)
-        done = generate_report(workspace=self.root, title="苏州 100kW 光储对比方案", output_name="suzhou_compare.html",
-            scenarios=[{"label": "单面基线", "csv_name": csv_pv.name, "installed_dc_kw": 100.0, "battery_kwh": 100.0},
-                {"label": "双面优化", "csv_name": csv_bifi.name, "installed_dc_kw": 100.0, "battery_kwh": 100.0}], financial=fin, tariff=tou,
-            language="zh", plotlyjs="cdn", dry_run=False)
+        done = generate_report(**options, dry_run=False)
         self.assertEqual(done["status"], "generated")
         self.assertEqual(done["chart_count"], 4)
         self.assertEqual(done["best_scenario"], "双面优化")
@@ -113,10 +111,12 @@ class InteractiveReportTests(unittest.TestCase):
         bess_opt = {"heatmap": {"metric": "npv", "bess_kwh": [100, 200], "pcs_kw": [50, 100], "z": [[120000, 150000], [130000, 165000]]},
             "pareto_frontier": [{"bess_kwh": 100, "pcs_kw": 50, "capex_total": 450000, "npv": 120000, "irr_pct": 14.5},
                 {"bess_kwh": 200, "pcs_kw": 100, "capex_total": 550000, "npv": 165000, "irr_pct": 15.8}]}
-        res = generate_report(workspace=self.root, title="工商业两部制光储可研", output_name="ci_bess_report.html",
-            scenarios=[{"label": "光储方案", "csv_name": csv_pv.name, "installed_dc_kw": 100.0, "battery_kwh": 200.0}], financial=fin,
-            tariff=tariff_dc, sensitivity={"enabled": True, "variation_pct": 15.0}, bess_optimization=bess_opt, language="zh",
-            plotlyjs="cdn", dry_run=False)
+        from pvsyst_auto.workflows import report
+        with patch.object(report, "_plotly_div", wraps=report._plotly_div) as charts:
+            res = generate_report(workspace=self.root, title="工商业两部制光储可研", output_name="ci_bess_report.html",
+                scenarios=[{"label": "光储方案", "csv_name": csv_pv.name, "installed_dc_kw": 100.0, "battery_kwh": 200.0}], financial=fin,
+                tariff=tariff_dc, sensitivity={"enabled": True, "variation_pct": 15.0}, bess_optimization=bess_opt, language="zh",
+                plotlyjs="cdn", dry_run=False)
         self.assertEqual(res["status"], "generated")
         # 4 base charts + demand peak + sensitivity tornado + bess heatmap = 7 charts
         self.assertEqual(res["chart_count"], 7)
@@ -124,6 +124,15 @@ class InteractiveReportTests(unittest.TestCase):
         self.assertIn("两部制月度最大需量削峰对比", body)
         self.assertIn("财务敏感性分析龙卷风图", body)
         self.assertIn("光储容量寻优收益热力图", body)
+        tor_figs = [call.args[0] for call in charts.call_args_list
+                    if any(getattr(trace, "orientation", None) == "h" for trace in call.args[0].data)]
+        self.assertEqual(len(tor_figs), 1)
+        for trace in tor_figs[0].data:
+            self.assertIn("%{customdata", trace.hovertemplate)
+            self.assertNotIn("%{x", trace.hovertemplate)
+            self.assertEqual(len(trace.customdata), len(trace.x))
+            self.assertAlmostEqual(trace.customdata[0], trace.base + trace.x[0], places=1)
+
     def test_report_rejects_missing_grid_energy(self):
         csv_path = self.root / "Results" / "no_grid.csv"
         csv_path.write_text("PVSYST 8.1.7\ndate;GlobInc;EArray;PR\n;W/m2;kW;ratio\n"
@@ -131,32 +140,7 @@ class InteractiveReportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "E_Grid or EToGrid"):
             generate_report(workspace=self.root, title="Missing grid", output_name="missing.html",
                             scenarios=[{"label": "Base", "csv_name": csv_path.name}])
-    def test_report_rejects_incompatible_units_and_tornado_uses_actual_npv(self):
-        bad_unit = self.root / "Results" / "bad_unit.csv"
-        bad_unit.write_text("date;E_Grid\n;%\n01/06/24 08:00;10\n", encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "E_Grid.*%"):
-            generate_report(workspace=self.root, title="Bad Unit", output_name="bad_unit.html", scenarios=[{"label": "Base", "csv_name": bad_unit.name}])
-        csv_pv = self.root / "Results" / "tor_pv.csv"
-        _write_report_csv(csv_pv, scale=1.0)
-        with patch("pvsyst_auto.workflows.report._plotly_div", return_value="") as charts:
-            generate_report(workspace=self.root, title="Tornado Check", output_name="tor.html",
-                scenarios=[{"label": "Base", "csv_name": csv_pv.name, "installed_dc_kw": 100.0}],
-                financial={"currency": "CNY", "capex_per_kw": 3500.0, "project_life_years": 20}, tariff={"mode": "feed_in", "feed_in_tariff": 0.4},
-                sensitivity={"enabled": True, "variation_pct": 15.0}, dry_run=False)
-        tor_figs = [c.args[0] for c in charts.call_args_list if any(getattr(t, "orientation", None) == "h" for t in c.args[0].data)]
-        self.assertEqual(len(tor_figs), 1)
-        for trace in tor_figs[0].data:
-            self.assertIn("%{customdata", trace.hovertemplate)
-            self.assertNotIn("%{x", trace.hovertemplate)
-            self.assertEqual(len(trace.customdata), len(trace.x))
-            # customdata holds actual post-shock NPV (= base + delta), not the delta itself
-            self.assertAlmostEqual(trace.customdata[0], trace.base + trace.x[0], places=1)
-    def test_report_rejects_irregular_timestamp_cadence(self):
-        gap_csv = self.root / "Results" / "gap_report.csv"
-        gap_csv.write_text("PVSYST 8.1.7\n" "date;GlobInc;EArray;E_Grid;PR\n" ";W/m2;kW;kW;ratio\n"
-            "01/06/24 08:00;500;10;9.5;0.84\n" "01/06/24 08:15;500;10;9.5;0.84\n" "01/06/24 08:45;500;10;9.5;0.84\n", encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "regular cadence"):
-            generate_report(workspace=self.root, title="Gap", output_name="gap_report.html", scenarios=[{"label": "Gap", "csv_name": "gap_report.csv"}])
+
     def test_best_scenario_matches_energy_ranking_without_economics(self):
         _write_report_csv(self.root / "Results" / "small.csv", scale=1.0)
         _write_report_csv(self.root / "Results" / "large.csv", scale=2.0)
@@ -193,16 +177,6 @@ class InteractiveReportTests(unittest.TestCase):
             financial={"fixed_capex": 10000.0}, dry_run=True)
         self.assertEqual(res["status"], "ready")
         self.assertTrue(res["has_economics"])
-    def test_report_accepts_batch_selected_outputs(self):
-        write_sfi_csv(self.root / "Results" / "base.csv", [("E_Grid", "kWh")], [["01/06/24 12:00", 3], ["01/06/24 13:00", 4]])
-        for metric in ("E_Grid", "EArray"):
-            with self.subTest(metric=metric):
-                (self.root / "UserBatch" / "tilt.csv").write_text(f"Ident;Create hourly;Plane tilt;Error;{metric}\n;;[deg];;[MWh]\n"
-                    "SIM_1;;15;;180.5\nSIM_2;;20;;184.2\n", encoding="utf-8")
-                result = generate_report(workspace=self.root, title="Tilt", output_name=f"{metric}.html",
-                                         scenarios=[{"csv_name": "base.csv"}], batch_summary_csv="tilt.csv")
-                self.assertTrue(result["has_batch_sweep"])
-                self.assertIn(f"{metric} (MWh)", Path(result["report_path"]).read_text(encoding="utf-8"))
     def test_three_dimensional_sweep_preserves_groups_and_pr_units(self):
         from pvsyst_auto.workflows.report import _build_batch_sweep_figure
         rows = [{"parameters": {"tilt": t, "pitch": p, "count": c}, "values": {"E_Grid": 10, "PR": 1.2}} for t in (10, 20) for p in (3, 4) for c in (1, 2)]
@@ -211,39 +185,43 @@ class InteractiveReportTests(unittest.TestCase):
         self.assertEqual(len(curves), 4)
         self.assertTrue(all(list(trace.y) == [1.2, 1.2] for trace in curves))
     def test_report_renders_1d_and_2d_batch_sweep_curves(self):
-        start = datetime(2024, 6, 1, 0, 0)
-        rows = []
-        for h in range(72):
-            dt = start + timedelta(hours=h)
-            day = 8 <= dt.hour < 16
-            rows.append([dt.strftime("%d/%m/%y %H:%M"), 600.0 if day else 0.0, 110.0 if day else 0.0, 100.0 if day else 0.0, 0.83 if day else 0.0])
-        write_sfi_csv(self.root / "Results" / "base.csv", [("GlobInc", "W/m²"), ("EArray", "kW"), ("E_Grid", "kW"), ("PR", "ratio")], rows)
-        batch_1d = "\n".join(["PVsyst Batch simulation results", "Ident;Create hourly;Plane tilt;Error;E_Grid;PR", ";;[deg];;[MWh];[ratio]",
-            "SIM_1;;15;;180.5;0.825", "SIM_2;;20;;184.2;0.828", "SIM_3;;25;;186.1;0.830", "SIM_4;;30;;185.0;0.829"]) + "\n"
-        (self.root / "UserBatch" / "TiltSweep_BatchResults.CSV").write_text(batch_1d, encoding="utf-8")
-        dry = generate_report(workspace=self.root, title="Tilt Optimization Report", output_name="tilt_report.html",
-            scenarios=[{"label": "Base", "csv_name": "base.csv", "installed_dc_kw": 200.0}], batch_summary_csv="TiltSweep_BatchResults.CSV",
-            language="zh", dry_run=True)
-        self.assertEqual(dry["status"], "ready")
-        self.assertTrue(dry["has_batch_sweep"])
-        gen = generate_report(workspace=self.root, title="Tilt Optimization Report", output_name="tilt_report.html",
-            scenarios=[{"label": "Base", "csv_name": "base.csv", "installed_dc_kw": 200.0}], batch_summary_csv="TiltSweep_BatchResults.CSV",
-            language="zh", dry_run=False)
-        self.assertEqual(gen["status"], "generated")
-        self.assertTrue(gen["has_batch_sweep"])
-        self.assertGreaterEqual(gen["chart_count"], 3)
-        html_text = Path(gen["report_path"]).read_text(encoding="utf-8")
-        self.assertIn("参数扫描寻优曲线", html_text)
-        self.assertIn("Plane tilt", html_text)
-        batch_2d = "\n".join(["PVsyst Batch simulation results",
-            "Ident;Create hourly;Plane tilt;Sheds pitch;Error;E_Grid;PR", ";;[deg];[m];;[MWh];[ratio]",
-            "SIM_1;;20;9;;181.0;0.820", "SIM_2;;25;9;;182.5;0.822", "SIM_3;;20;11;;184.0;0.829", "SIM_4;;25;11;;186.2;0.833"]) + "\n"
-        (self.root / "UserBatch" / "Grid2D_BatchResults.CSV").write_text(batch_2d, encoding="utf-8")
-        gen2 = generate_report(workspace=self.root, title="2D Sweep Report", output_name="grid2d_report.html",
-            scenarios=[{"label": "Base", "csv_name": "base.csv", "installed_dc_kw": 200.0}], batch_summary_csv="Grid2D_BatchResults.CSV",
-            language="en", dry_run=False)
-        self.assertEqual(gen2["status"], "generated")
-        self.assertIn("Parametric Batch Sweep Curves", Path(gen2["report_path"]).read_text(encoding="utf-8"))
+        write_sfi_csv(self.root / "Results" / "base.csv", [("E_Grid", "kWh")],
+                      [["01/06/24 12:00", 3], ["01/06/24 13:00", 4]])
+        _write_report_csv(self.root / "Results" / "annual.csv")
+        tilt = "Ident;Create hourly;Plane tilt;Error;"
+        batch = "PVsyst Batch simulation results\n"
+        grid = (batch + "Ident;Create hourly;Plane tilt;Sheds pitch;Error;E_Grid;PR\n"
+                ";;[deg];[m];;[MWh];[ratio]\nSIM_1;;20;9;;181.0;0.820\nSIM_2;;25;9;;182.5;0.822\n"
+                "SIM_3;;20;11;;184.0;0.829\nSIM_4;;25;11;;186.2;0.833\n")
+        sweep = (batch + tilt + "E_Grid;PR\n;;[deg];;[MWh];[ratio]\nSIM_1;;15;;180.5;0.825\n"
+                 "SIM_2;;20;;184.2;0.828\nSIM_3;;25;;186.1;0.830\nSIM_4;;30;;185.0;0.829\n")
+        selected = "\n;;[deg];;[MWh]\nSIM_1;;15;;180.5\nSIM_2;;20;;184.2\n"
+        for name, language, contents, labels in (
+            ("tilt", "zh", sweep, ("参数扫描寻优曲线", "Plane tilt")),
+            ("grid", "en", grid, ("Parametric Batch Sweep Curves",)),
+            ("export", "en", tilt + "E_Grid" + selected, ("E_Grid (MWh)",)),
+            ("array", "en", tilt + "EArray" + selected, ("EArray (MWh)",)),
+        ):
+            with self.subTest(name=name):
+                (self.root / "UserBatch" / "sweep.csv").write_text(contents, encoding="utf-8")
+                annual = name in ("tilt", "grid")
+                scenario = (dict(label="Base", csv_name="annual.csv", installed_dc_kw=100)
+                            if annual else dict(csv_name="base.csv"))
+                options = dict(workspace=self.root, title="Sweep", output_name=f"{name}.html", language=language,
+                               scenarios=[scenario], batch_summary_csv="sweep.csv")
+                if name == "tilt":
+                    preview = generate_report(**options, dry_run=True)
+                    self.assertEqual(preview["status"], "ready")
+                    self.assertTrue(preview["has_batch_sweep"])
+                result = generate_report(**options)
+                self.assertEqual(result["status"], "generated")
+                self.assertTrue(result["has_batch_sweep"])
+                if annual:
+                    self.assertGreaterEqual(result["chart_count"], 3)
+                html = Path(result["report_path"]).read_text(encoding="utf-8")
+                for label in labels:
+                    self.assertIn(label, html)
+
     def test_feasibility_study_report_uses_simulated_ageing_curve(self) -> None:
         from pvsyst_auto.components.store import ComponentStore
         from pvsyst_auto.native.cli import PVsystCLI

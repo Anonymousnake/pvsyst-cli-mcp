@@ -84,22 +84,6 @@ class QuantityScopeTests(unittest.TestCase):
                                              ("inventory", number, "module_count"))
                             self.assertEqual(source["sha256"], hashlib.sha256(body.encode()).hexdigest())
 
-    def test_other_local_identifiers_cannot_form_a_project_or_a_recommendation(self):
-        for header in ("zone_id", "equipment_id", "device_id", "feeder_id", "area", "block", "array", "feeder"):
-            with self.subTest(header=header):
-                body = f"{header},module_count,string_count,modules_per_string,inverter_count,target_dc_kw\nU2,24,2,12,1,10.2 kWp\n"
-                with patch("pvsyst_auto.workflows._input_resolution._resolve_wiring") as search:
-                    _, report = self.resolve(resolve_project_inputs, body, request={"wiring": {}}, inspect_only=False)
-                    search.assert_not_called()
-                self.assert_scope_block(report)
-                self.assertEqual(report["topology"], {})
-                self.assertEqual(report["facts"][0]["scope"], {header: "U2"})
-        _, roof = self.resolve(resolve_house_design_sources, "row_id,field,value\n Q1 ,Modules,32\n",
-                               request={"auto_layout": {}}, inspect_only=False)
-        self.assert_scope_block(roof)
-        self.assertEqual(roof["facts"][0]["scope"], {"row_id": "Q1"})
-        self.assertEqual(roof["facts"][0]["source"]["column"], "value")
-
     def test_repeated_contradictory_and_blank_identifiers_are_not_silently_merged(self):
         for resolver in _RESOLVERS:
             for rows, term in (("P4,9\np4,9", "Duplicate"), ("P4,9\nP4,11", "Conflicting"), ("  ,9", "Empty")):
@@ -133,16 +117,6 @@ class QuantityScopeTests(unittest.TestCase):
             self.assert_scope_block(chosen)
             self.assertEqual(summarize_sources(chosen)["local_quantity_count"], 1)
             self.assertEqual(chosen["facts"][0]["scope"], {"group": "Echo", "row_id": "S3"})
-
-    def test_duplicate_scope_uses_the_group_and_revision_not_the_source_id(self):
-        first = {"id": "area1", "kind": "schedule", "revision": "B", "text": "| row_id | module_count |\n| X9 | 27 |"}
-        second = {**first, "id": "area2", "text": "| row_id | module_count |\n| X9 | 29 |"}
-        _, report = self.resolve(resolve_project_inputs, _LOCAL, first, second, _TOTAL)
-        self.assertIn("Conflicting", report["top_decision_question"]["message"])
-        self.assertEqual(report["conflicts"][0]["field"], "scope.row_id")
-        _, revised = self.resolve(resolve_project_inputs, _LOCAL, first, {**second, "revision": "C"}, _TOTAL)
-        self.assertFalse(revised["issues"] or revised["conflicts"])
-        self.assertEqual(revised["topology"]["module_count"], 108)
 
     def test_composite_identifier_collisions_do_not_depend_on_header_order_or_case(self):
         first = "area_id,row_id,module_count\nT1,Q,11\n"
@@ -181,30 +155,6 @@ class QuantityScopeTests(unittest.TestCase):
             self.assertNotIn("inventory.csv", json.dumps(ledger))
             self.assertNotIn("raw_value", json.dumps(ledger))
 
-    def test_complete_wiring_can_derive_a_total_despite_local_counts(self):
-        drawing = {"kind": "single_line", "id": "circuit", "text": "INV3/MPPT1: 3 x 18"}
-        feeder = {"kind": "single_line", "id": "panelboard", "text": (
-            "Feeder F03 total: 2 strings x 15 modules = 30 modules\n"
-            "F03 S05 1 string x 15 modules -> INV-02 MPPT1\nF03 S07 1 string x 15 modules -> INV-02 MPPT2")}
-        for source, count in ((drawing, 54), (feeder, 30)):
-            for resolver in _RESOLVERS:
-                with self.subTest(source=source["id"], route=resolver.__name__):
-                    spec, report = self.resolve(resolver, _LOCAL, source)
-                    self.assertFalse(report["issues"], report["issues"])
-                    self.assertEqual(report["topology"]["module_count"], count)
-                    self.assertEqual(report["applied"]["target_dc_kw"], count * 0.425)
-                    self.assertNotIn(report["resolved"]["module_count"], {"f1", "f2"})
-                    revalidate_equipment(spec, report)
-                    self.assertFalse(report["issues"])
-
-    def test_handover_does_not_publish_a_path_like_scope_label(self):
-        _, report = self.resolve(resolve_project_inputs, "row_id,module_count\nbay/detail,15\n", _TOTAL)
-        self.assertEqual(report["facts"][0]["scope"]["row_id"], "bay/detail")
-        ledger, summary = _handover(report)
-        self.assertNotIn("bay/detail", json.dumps([ledger, summary]))
-        self.assertEqual(summary["local_quantity_count"], 1)
-        self.assertEqual(ledger["fact_index"]["f1"]["scope"], {"row_id": None})
-
     def test_local_links_cannot_complete_partial_wiring_or_inflate_an_independent_sld(self):
         length = {"kind": "design", "id": "length", "text": "Modules per string: 15"}
         drawing = {"kind": "single_line", "id": "circuit", "text": "INV2/MPPT1: 3 x 15"}
@@ -229,61 +179,6 @@ class QuantityScopeTests(unittest.TestCase):
                     local_ids = {fact["id"] for fact in complete["facts"] if fact["scope"].get("row_id")}
                     self.assertEqual(len(local_ids), 2)
                     self.assertFalse(any(local_ids.intersection(fact["depends_on"]) for fact in complete["facts"]))
-
-    def test_local_connections_do_not_replace_independent_network_strings_on_matching_lines(self):
-        body = "zone_id,string,inverter,mppt\nZ3,S1,INV1,1\nZ3,S4,INV1,2\n"
-        wiring = {"id": "wiring", "kind": "single_line", "text": (
-            "| string | inverter | mppt |\n| S2 | INV2 | 1 |\n| S3 | INV2 | 1 |\nModules per string: 15")}
-        _, report = self.resolve(resolve_project_inputs, body, wiring)
-        self.assertFalse(report["issues"] or report["conflicts"])
-        self.assertEqual(report["topology"]["module_count"], 30)
-        zones = [{"id": "main"}]
-        _evidence(zones, [{"id": "inv2"}], report, {}, [])
-        self.assertEqual([item["id"] for item in zones[0]["strings"]], ["S2", "S3"])
-
-    def test_partial_feeder_register_cannot_use_local_counts_to_supply_the_missing_total(self):
-        body = "feeder_id,module_count,string_count\nF03,15,1\n"
-        part = {"kind": "single_line", "id": "circuit", "text": "F03 S05 1 string x 15 modules -> INV-02 MPPT1"}
-        for resolver in _RESOLVERS:
-            _, report = self.resolve(resolver, body, part, inspect_only=False)
-            self.assert_scope_block(report)
-            self.assertEqual(report["topology"], {"modules_per_string": 15})
-
-    def test_partial_and_complete_project_counts_with_selected_detail(self):
-        strings = {"id": "strings", "kind": "design", "text": "Total strings: 6"}
-        length = {"id": "series", "kind": "design", "text": "Modules per string: 15"}
-        body = "group,row_id,module_count,modules_per_string\nBlue,R1,12,12\nGold,R1,21,21\n"
-        for resolver in _RESOLVERS:
-            for group in ("Blue", "Gold"):
-                with self.subTest(route=resolver.__name__, group=group):
-                    _, partial = self.resolve(resolver, body, strings, group=group, inspect_only=False,
-                                              select_sources={"module_count": "inventory"})
-                    self.assertEqual(partial["top_decision_question"]["field"], "module_count")
-                    self.assertEqual(partial["topology"], {"string_count": 6})
-                    self.assertNotIn("target_dc_kw", partial["applied"])
-                    _, full = self.resolve(resolver, body, length, strings, group=group)
-                    self.assertFalse(full["issues"] or full["conflicts"])
-                    self.assertEqual(full["topology"]["module_count"], 90)
-                    self.assertEqual(full["applied"]["target_dc_kw"], 38.25)
-                    _, disagreement = self.resolve(resolver, body, length, strings, _TOTAL, group=group,
-                                                   select_sources={"module_count": "declaration"})
-                    self.assertEqual(disagreement["top_decision_question"]["field"], "module_count")
-                    self.assertNotIn("module_count", disagreement["resolved"])
-                    self.assertNotIn("target_dc_kw", disagreement["applied"])
-                    self.assertEqual(len(disagreement["conflicts"]), 1)
-                    self.assertIn("Derived value", disagreement["conflicts"][0]["message"])
-
-    def test_local_selection_cannot_resolve_contradictory_project_totals(self):
-        conflicting = {"id": "revision", "kind": "design", "text": "Module count: 144"}
-        _, report = self.resolve(resolve_project_inputs, _LOCAL, _TOTAL, conflicting,
-                                 select_sources={"module_count": "inventory"})
-        self.assertTrue(report["issues"])
-        self.assertNotIn("module_count", report["resolved"])
-        self.assertNotIn("target_dc_kw", report["applied"])
-        conflict = next(item for item in report["conflicts"] if item["field"] == "module_count")
-        self.assertEqual(len(conflict["facts"]), 2)
-        self.assertFalse(set(conflict["facts"]) & {"f1", "f2"})
-        self.assertNotIn("selected", conflict)
 
     def test_equipment_and_wiring_conflicts_keep_their_original_citations(self):
         rating = {**_PANEL, "id": "amendment", "text": "Model: PV-425\nModule STC power: 430 Wp"}

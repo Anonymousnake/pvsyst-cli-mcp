@@ -209,23 +209,19 @@ def _allocate_unequal(subs, pan, ond, wp, ac, mppt, parallel, sizing, lo, hi, ex
     return best[1]
 def _group_allocations(counts, indices, *, nb_mppt, max_parallel, ond_ac_kw, group_id):
     from itertools import product
-    if len(indices) < 2:
-        return
     common = math.gcd(*(counts[i] for i in indices))
     for n_inv in sorted(_divisors(common)):
         opts = [[m for m in range(1, nb_mppt + 1)
                  if counts[i] % (n_inv*m) == 0 and counts[i]//(n_inv*m) <= max_parallel]
                 for i in indices]
-        if any(not x for x in opts):
-            continue
         for picked in product(*opts):
             if sum(picked) > nb_mppt:
                 continue
             yield [
-                {"index": i, "power_sharing_inverter_id": group_id, "n_inverter": n_inv,
-                 "n_inv_mppt": n_inv*m, "independent_mppt": True,
-                 "pnom_ac_in_mppt": round(ond_ac_kw/max(1, nb_mppt), 4)}
-                for i, m in zip(indices, picked)
+                (index, {"power_sharing_inverter_id": group_id, "n_inverter": n_inv,
+                         "n_inv_mppt": n_inv * trackers, "independent_mppt": True,
+                         "pnom_ac_in_mppt": round(ond_ac_kw/max(1, nb_mppt), 4)})
+                for index, trackers in zip(indices, picked)
             ]
 def _multi_orientation_allocations(subs, *, pan_name, ond_name, mod_wp, ond_ac_kw,
                                    nb_mppt, max_parallel, sizing_rec,
@@ -236,7 +232,10 @@ def _multi_orientation_allocations(subs, *, pan_name, ond_name, mod_wp, ond_ac_k
     dc = sum(int(s["n_mod_serie"])*k*mod_wp/1000 for s, k in zip(subs, counts))
     wanted = int(sizing_rec["inverter_count"]) if sizing_rec else None
     best = None
-    def evaluate(rows):
+    def evaluate(allocations):
+        by_idx = dict(allocations)
+        rows = [{**sub, "pan_name": pan_name, "ond_name": ond_name, **by_idx[index], **extras}
+                for index, sub in enumerate(subs)]
         physical = _physical_inverter_count(rows)
         ratio = dc/(physical*ond_ac_kw) if physical else 0
         if not min_dc_ac_ratio <= ratio <= max_dc_ac_ratio or wanted is not None and physical != wanted:
@@ -253,10 +252,6 @@ def _multi_orientation_allocations(subs, *, pan_name, ond_name, mod_wp, ond_ac_k
         nonlocal best
         if best is None or key < best[0]:
             best = key, rows
-    def decorate(raw):
-        by_idx = {a.pop("index"): a for a in raw}
-        return [{**s, "pan_name": pan_name, "ond_name": ond_name, **by_idx[i], **extras}
-                for i, s in enumerate(subs)]
     def parts(left, gid=0, chosen=()):
         if not left:
             yield chosen
@@ -266,8 +261,7 @@ def _multi_orientation_allocations(subs, *, pan_name, ond_name, mod_wp, ond_ac_k
             alloc = _pick_mppt_allocation(counts[first], n_inv=n, nb_mppt=nb_mppt,
                                           max_parallel=max_parallel, ond_ac_kw=ond_ac_kw)
             if alloc:
-                yield from parts(rest, gid, (*chosen,
-                    (first, [dict(index=first, power_sharing_inverter_id=-1, **alloc)])))
+                yield from parts(rest, gid, (*chosen, (first, dict(power_sharing_inverter_id=-1, **alloc))))
         if rest:
             from itertools import combinations
             for size in range(1, len(rest)+1):
@@ -276,8 +270,7 @@ def _multi_orientation_allocations(subs, *, pan_name, ond_name, mod_wp, ond_ac_k
                     for alloc in _group_allocations(
                         counts, group, nb_mppt=nb_mppt, max_parallel=max_parallel,
                         ond_ac_kw=ond_ac_kw, group_id=gid):
-                        yield from parts([i for i in left if i not in group], gid+1,
-                                         (*chosen, (group, alloc)))
+                        yield from parts([index for index in left if index not in group], gid+1, (*chosen, *alloc))
     # Evaluate the pure all-shared circuit first so a valid 3..8 face
     # solution is never hidden behind the bounded hybrid enumeration.
     all_indices = tuple(range(len(subs)))
@@ -285,15 +278,11 @@ def _multi_orientation_allocations(subs, *, pan_name, ond_name, mod_wp, ond_ac_k
         counts, all_indices, nb_mppt=nb_mppt, max_parallel=max_parallel,
         ond_ac_kw=ond_ac_kw, group_id=0,
     ):
-        evaluate(decorate([*alloc]))
-    for num, groups in enumerate(parts(list(range(len(subs))))):
+        evaluate(alloc)
+    for num, allocations in enumerate(parts(all_indices)):
         if num >= 20000:
             break
-        raw = []
-        for group, allocs in groups:
-            idxs = (group,) if isinstance(group, int) else tuple(group)
-            raw.extend({**a, "index": i} for i, a in zip(idxs, allocs))
-        evaluate(decorate(raw))
+        evaluate(allocations)
     if best is None:
         raise ValueError(
             f"Cannot allocate {len(subs)} roof orientations {counts} within DC/AC band "
@@ -400,27 +389,24 @@ def allocate_roof_subarrays(
         total_dc_kw = sum(int(s["n_mod_serie"]) * int(s["n_string_ch"]) * mod_wp / 1000.0 for s in plan_subs)
         desired = max(1, round(total_dc_kw / (ond_ac_kw * 1.15)))
         def _try_dome_count(n_inv_total: int) -> list[dict[str, Any]] | None:
+            alloc = None
+            group_id = -1
             if n_inv_total % 2 == 0:
-                n_per_side = n_inv_total // 2
-                alloc = _pick_mppt_allocation(n_str_0, n_inv=n_per_side, nb_mppt=nb_mppt, max_parallel=max_parallel, ond_ac_kw=ond_ac_kw)
-                if alloc is not None:
-                    return [{
-                        "subarray_id": s["subarray_id"], "orientation_id": s["orientation_id"],
-                        "pan_name": pan_name, "ond_name": ond_name, "n_mod_serie": s["n_mod_serie"],
-                        "n_string_ch": int(s["n_string_ch"]), "power_sharing_inverter_id": -1, **alloc, **extras,
-                    } for s in plan_subs]
-            if nb_mppt >= 2:
+                alloc = _pick_mppt_allocation(n_str_0, n_inv=n_inv_total // 2, nb_mppt=nb_mppt,
+                                              max_parallel=max_parallel, ond_ac_kw=ond_ac_kw)
+            if alloc is None and nb_mppt >= 2:
+                group_id = 0
                 alloc = _pick_mppt_allocation(
                     n_str_0, n_inv=n_inv_total, nb_mppt=nb_mppt, max_parallel=max_parallel,
                     ond_ac_kw=ond_ac_kw, max_mppt_per_inv=nb_mppt // 2,
                 )
-                if alloc is not None and alloc["independent_mppt"]:
-                    return [{
-                        "subarray_id": s["subarray_id"], "orientation_id": s["orientation_id"],
-                        "pan_name": pan_name, "ond_name": ond_name, "n_mod_serie": s["n_mod_serie"],
-                        "n_string_ch": int(s["n_string_ch"]), "power_sharing_inverter_id": 0, **alloc, **extras,
-                    } for s in plan_subs]
-            return None
+            if alloc is None:
+                return None
+            return [{
+                "subarray_id": sub["subarray_id"], "orientation_id": sub["orientation_id"],
+                "pan_name": pan_name, "ond_name": ond_name, "n_mod_serie": sub["n_mod_serie"],
+                "n_string_ch": int(sub["n_string_ch"]), "power_sharing_inverter_id": group_id, **alloc, **extras,
+            } for sub in plan_subs]
         if sizing_rec is not None:
             built = _try_dome_count(int(sizing_rec["inverter_count"]))
             if built is None:
@@ -739,16 +725,18 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
                 "pnom_ac_kw": 50.0, "nb_mppt": 1, "nb_inputs": 1, "max_parallel_per_mppt": 1,
             }
             max_parallel = eff_max_parallel if eff_max_parallel is not None else inv_limits["max_parallel_per_mppt"]
-            subarrays_built: list[dict[str, Any]] | None = None
             raw_alloc_exc: ValueError | None = None
             max_ratio = elec_opts["max_dc_ac_ratio"] or 2.2
+            def allocate(subarrays):
+                return allocate_roof_subarrays(
+                    subarrays, pan_name=pan_n, ond_name=ond_n, mod_wp=mod_geom["nom_power"],
+                    ond_ac_kw=inv_limits["pnom_ac_kw"], nb_mppt=inv_limits["nb_mppt"],
+                    max_parallel=max_parallel, max_dc_ac_ratio=max_ratio)
             try:
-                subarrays_built = allocate_roof_subarrays(
-                    planned["subarrays"], pan_name=pan_n, ond_name=ond_n, mod_wp=mod_geom["nom_power"],
-                    ond_ac_kw=inv_limits["pnom_ac_kw"], nb_mppt=inv_limits["nb_mppt"], max_parallel=max_parallel, max_dc_ac_ratio=max_ratio)
+                subarrays_built = allocate(planned["subarrays"])
             except ValueError as alloc_exc:
+                subarrays_built = None
                 raw_alloc_exc = alloc_exc
-            raw_inv = 0
             prefer_trim = False
             if subarrays_built and exact_by_orient is None and len(planned["subarrays"]) == 1:
                 raw_inv = _physical_inverter_count(subarrays_built)
@@ -762,13 +750,10 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
                 else:
                     p_subs = planned["subarrays"]
                     counts = [int(s["n_string_ch"]) for s in p_subs]
-                    trimmed_ok = None
                     for ks in _bounded_trim_candidates(counts):
                         cand_subs = [{**s, "n_string_ch": k} for s, k in zip(p_subs, ks)]
                         try:
-                            cand_built = allocate_roof_subarrays(
-                                cand_subs, pan_name=pan_n, ond_name=ond_n, mod_wp=mod_geom["nom_power"],
-                                ond_ac_kw=inv_limits["pnom_ac_kw"], nb_mppt=inv_limits["nb_mppt"], max_parallel=max_parallel, max_dc_ac_ratio=max_ratio)
+                            cand_built = allocate(cand_subs)
                         except ValueError:
                             continue
                         if prefer_trim and _physical_inverter_count(cand_built) >= raw_inv:
@@ -782,7 +767,7 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
                         except ValueError:
                             if len(set(counts)) == 1 and not prefer_trim: raise
                             continue
-                        planned, trimmed_ok = replanned, cand_built
+                        planned, subarrays_built = replanned, cand_built
                         req["house"], req["layout"] = planned["house"], planned["layout"]
                         if planned["obstacles"] is not None: req["obstacles"] = planned["obstacles"]
                         if planned["string_layout"] is not None: req["string_layout"] = planned["string_layout"]
@@ -792,8 +777,7 @@ def hydrate_house_auto_layout(store: VariantStore, components, request: dict[str
                         planned["summary"].setdefault("warnings", []).append(
                             f"Bounded MPPT-alignment trim removed {dropped} string(s) ({dropped / sum(counts) * 100:.1f}% of roof strings) to match {ond_n} MPPT channels.")
                         break
-                    if trimmed_ok is not None: subarrays_built = trimmed_ok
-                    elif subarrays_built is None and raw_alloc_exc is not None: raise raw_alloc_exc
+                    if subarrays_built is None and raw_alloc_exc is not None: raise raw_alloc_exc
             req["subarrays"] = subarrays_built
             _note_external_combiner(planned["summary"], inv_limits, subarrays_built, ond_n)
         else:

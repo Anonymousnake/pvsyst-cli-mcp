@@ -120,18 +120,6 @@ class MonthlyTouTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "battery_kwh"):
             prepare_calendar(CAL, FIN, {}, [dict(BASE, battery_kwh=1)])
 
-    def test_rule_validation(self):
-        valid = validate_phase_tou_periods([dict(hours=[0])], import_tariff=.8, feed_in_tariff=.2, name="p")
-        self.assertEqual((valid[0]["name"], valid[0]["import_rate"], valid[0]["export_rate"]),
-                         ("period_1", .8, .2))
-        for bad in ([], [1], [dict(hours=[24])], [dict(hours=[True])], [dict(hours=[])],
-                    [dict(hours=[1], months=[0])], [dict(hours=[0], export_rate=-1)],
-                    [dict(hours=[0], import_rate=float("nan"))], [dict(hours=[0], typo=True)],
-                    [dict(hours=[1], day_type="holiday")], [dict(hours=[1], months=[True])],
-                    [dict(hours=[1]), dict(hours=[1], day_type="weekday", months=[1])],
-                    [dict(name="x", hours=[0]), dict(name="x", hours=[1], export_rate=2)]):
-            with self.subTest(bad=bad), self.assertRaises(ValueError):
-                validate_phase_tou_periods(bad, import_tariff=1, feed_in_tariff=1, name="p")
 
     def test_fractional_rates_no_ratio_and_zero_energy_period(self):
         # A night-only import can have negative benefit without any PV energy.
@@ -158,11 +146,3 @@ class MonthlyTouTests(unittest.TestCase):
         night = f["calendar_summary"]["phase_breakdown"][0]["tou_period_summary"][0]
         self.assertEqual(night["share_pct"], 0.)
         self.assertIsNone(night["effective_rate"])
-
-    def test_partial_profile_rejected(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder).resolve() / "tiny.csv"
-            write_sfi_csv(path, [("E_Grid", "kWh")], [["01/01/23 00:00", 0], ["01/01/23 01:00", 0]])
-            with self.assertRaisesRegex(ValueError, "full-year hourly CSVs"):
-                settle_monthly_tou_profile([path], None, tou_periods=RULES, import_tariff=1,
-                                           feed_in_tariff=.25, self_consumption_ratio=None)

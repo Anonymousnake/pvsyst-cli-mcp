@@ -273,10 +273,11 @@ class ProbabilisticEconomicsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             normal_inv_cdf(1.0)
 
-        spec_1y = normalize_p50_spec({"evaluation_years": 1, "meteo_annual_variab_pct": 4.0})
-        spec_10y = normalize_p50_spec({"evaluation_years": 10, "meteo_annual_variab_pct": 4.0})
-        self.assertAlmostEqual(combined_uncertainty_pct(spec_1y["native"], evaluation_years=1), (16.0 + 3.25) ** 0.5, places=8)
-        self.assertAlmostEqual(combined_uncertainty_pct(spec_10y["native"], evaluation_years=10), (1.6 + 3.25) ** 0.5, places=8)
+        for years, variance in ((1, 16.0), (10, 1.6)):
+            with self.subTest(years=years):
+                spec = normalize_p50_spec({"evaluation_years": years, "meteo_annual_variab_pct": 4})
+                combined = combined_uncertainty_pct(spec["native"], evaluation_years=years)
+                self.assertAlmostEqual(combined, (variance + 3.25) ** 0.5, places=8)
 
         res = compute_p50_p90_yields(
             105_000.0,
@@ -284,12 +285,9 @@ class ProbabilisticEconomicsTests(unittest.TestCase):
             installed_dc_kw=100.0,
         )
         self.assertAlmostEqual(res["p50_yield_kwh"], 100_000.0, places=2)
-        y = res["yields_kwh"]
-        self.assertGreater(y["P50"], y["P75"])
-        self.assertGreater(y["P75"], y["P85"])
-        self.assertGreater(y["P85"], y["P90"])
-        self.assertGreater(y["P90"], y["P92"])
-        self.assertGreater(y["P92"], y["P99"])
+        levels = [res["yields_kwh"][level] for level in ("P50", "P75", "P85", "P90", "P92", "P99")]
+        for higher, lower in zip(levels, levels[1:]):
+            self.assertGreater(higher, lower)
         self.assertAlmostEqual(res["specific_yields_kwh_per_kwp"]["P50"], 1000.0, places=2)
         probs = [pt["probability_pct"] for pt in res["exceedance_curve"]]
         yields = [pt["annual_yield_kwh"] for pt in res["exceedance_curve"]]
@@ -356,39 +354,27 @@ class ReportExceedanceTests(unittest.TestCase):
                "financing": {"equity_ratio_pct": 30.0, "loan_tenor_years": 10, "loan_interest_rate_pct": 4.0}}
         tariff = {"mode": "feed_in", "feed_in_tariff": 0.45}
 
-        base_rep = generate_report(
-            workspace=self.root, title="Base Report", output_name="base_report.html",
-            scenarios=scenarios, financial=fin, tariff=tariff, language="en", dry_run=False,
-        )
-        self.assertFalse(base_rep["has_p50_p90"])
-
-        p50_cfg = {"meteo_annual_variab_pct": 4.0, "pv_model_variab_pct": 1.5}
-        dry_p50 = generate_report(
-            workspace=self.root, title="P50 Report EN", output_name="p50_en.html",
-            scenarios=scenarios, financial=fin, tariff=tariff, p50_p90=p50_cfg, language="en", dry_run=True,
-        )
-        self.assertTrue(dry_p50["has_p50_p90"])
-
-        rep_en = generate_report(
-            workspace=self.root, title="P50 Report EN", output_name="p50_en.html",
-            scenarios=scenarios, financial=fin, tariff=tariff, p50_p90=p50_cfg, language="en", dry_run=False,
-        )
-        self.assertTrue(rep_en["has_p50_p90"])
-        self.assertEqual(rep_en["chart_count"], base_rep["chart_count"] + 1)
-        html_en = Path(rep_en["report_path"]).read_text(encoding="utf-8")
-        for needle in ("Annual Yield Exceedance Probability", "P90 Yield", "P90 Min DSCR", "P90 LLCR", "plotly"):
-            self.assertIn(needle, html_en)
-
-        # Standalone report (no economics) + Chinese i18n
-        rep_zh = generate_report(
-            workspace=self.root, title="P50 概率报告", output_name="p50_zh.html",
-            scenarios=[{"label": "Solo", "csv_name": self.csv.name, "installed_dc_kw": 100.0}],
-            p50_p90=p50_cfg, language="zh", dry_run=False,
-        )
-        self.assertTrue(rep_zh["has_p50_p90"])
-        html_zh = Path(rep_zh["report_path"]).read_text(encoding="utf-8")
-        for needle in ("发电量超越概率分布", "P90 年发电量", "综合不确定度"):
-            self.assertIn(needle, html_zh)
+        inputs = dict(workspace=self.root, title="P50", scenarios=scenarios, financial=fin, tariff=tariff)
+        base = generate_report(**inputs, output_name="base_report.html", language="en", dry_run=False)
+        self.assertFalse(base["has_p50_p90"])
+        config = dict(meteo_annual_variab_pct=4.0, pv_model_variab_pct=1.5)
+        solo = dict(workspace=self.root, title="P50", scenarios=[dict(label="Solo", csv_name=self.csv.name,
+                                                                       installed_dc_kw=100)])
+        for language, options, labels in (
+            ("en", inputs, ("Annual Yield Exceedance Probability", "P90 Yield", "P90 Min DSCR", "P90 LLCR", "plotly")),
+            ("zh", solo, ("发电量超越概率分布", "P90 年发电量", "综合不确定度")),
+        ):
+            with self.subTest(language=language):
+                report = dict(options, output_name=f"p50_{language}.html", language=language, p50_p90=config)
+                if language == "en":
+                    self.assertTrue(generate_report(**report, dry_run=True)["has_p50_p90"])
+                result = generate_report(**report, dry_run=False)
+                self.assertTrue(result["has_p50_p90"])
+                if language == "en":
+                    self.assertEqual(result["chart_count"], base["chart_count"] + 1)
+                html = Path(result["report_path"]).read_text(encoding="utf-8")
+                for label in labels:
+                    self.assertIn(label, html)
 
 
 class PvgisHorizonFetcherTests(unittest.TestCase):

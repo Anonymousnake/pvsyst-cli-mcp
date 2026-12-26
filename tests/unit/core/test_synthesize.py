@@ -102,42 +102,6 @@ class ZeroTemplateSynthesizerTests(unittest.TestCase):
         self.assertEqual(v_multi["subarray_ids"], [1, 2])
         self.assertIn("PowerSharingInverterId=0", multi["vc0_text"])
         self.assertIn("SubArrayName=East Array; West Array", multi["vc0_text"])
-    def test_prepare_standard_template_allow_synthesize_without_dataro(self):
-        # No DataRO directory exists next to FakeCLI.
-        install = self.root / "no_dataro_install"
-        install.mkdir()
-        (install / "PVsystCLI.exe").write_bytes(b"stub")
-        (self.root / "ComposPV/PVmodules/Generic_Mono_300W.PAN").write_bytes(PAN_TEXT.replace("\n", "\r\n").encode("utf-8"))
-        (self.root / "ComposPV/Inverters/Generic_7.5kW.OND").write_bytes(ond_text(4).replace("\n", "\r\n").encode("utf-8"))
-        cli = FakeCLI(install / "PVsystCLI.exe", self.root)
-        store = VariantStore(self.root, FixtureComponents(self.root))
-        ond_elec = electrical_inventory("OND", ond_text(4).replace("\n", "\r\n"))
-        preview = prepare_standard_template(cli, store, ond_electrical=ond_elec,
-            pan_name="Generic_Mono_300W.PAN", ond_name="Generic_7.5kW.OND", new_project="ZeroTemplate_template.PRJ",
-            dry_run=True, capacity=CAPACITY, allow_synthesize=True)
-        self.assertEqual((preview["status"], preview["source"]["mode"], preview["source"]["version"]), ("ready", "synthesized", SYNTH_VERSION), preview)
-        self.assertEqual(list((self.root / "Projects").iterdir()), [])
-        created = prepare_standard_template(cli, store, ond_electrical=ond_elec,
-            pan_name="Generic_Mono_300W.PAN", ond_name="Generic_7.5kW.OND", new_project="ZeroTemplate_template.PRJ",
-            dry_run=False, capacity=CAPACITY, allow_synthesize=True)
-        self.assertEqual(created["status"], "created", created)
-        check = store.validate_structure("ZeroTemplate_template.PRJ", "VC0")
-        self.assertTrue(check["valid"], check)
-    def test_auto_pan_geometry_resolution_and_opaque_fail_closed(self):
-        # Readable loose PAN without Depth -> auto dimensions + default frame depth 0.035m
-        mods, snap = resolve_modules(self.components, "Lab440.PAN", None)
-        self.assertIsNotNone(snap)
-        self.assertEqual((mods["width_m"], mods["length_m"], mods["nom_power"], mods["depth_m"]), (1.032, 1.996, 440.0, DEFAULT_MODULE_DEPTH_M))
-        self.assertEqual((mods["metadata_source"], mods["depth_source"]), ("source-pan", "default-frame-depth"))
-        # Readable loose PAN with PVObject_Commercial/Depth -> uses PAN commercial Depth
-        mods_d, _ = resolve_modules(self.components, "Lab440Depth.PAN", None)
-        self.assertEqual((mods_d["depth_m"], mods_d["depth_source"]), (0.030, "pan-commercial-depth"))
-        # Explicit module_geometry mismatch still fails closed
-        with self.assertRaisesRegex(ValueError, "disagrees with the loose PAN"):
-            resolve_modules(self.components, "Lab440.PAN", {"model_name": "440W", "nom_power_wp": 500.0,
-                "width_m": 1.032, "length_m": 1.996, "geometry_depth_m": 0.035})
-        # Missing / opaque encrypted DB PAN without explicit module_geometry still fails closed
-        with self.assertRaisesRegex(ValueError, "module_geometry is required"): resolve_modules(self.components, "OpaqueBuiltIn.PAN", None)
     def test_house_task_schema_and_zero_template_end_to_native_saved(self):
         house, layout = _south_roof_house_and_layout()
         # Schema rejects mixing source_project and zero-template fields, or omitting site/met.
@@ -340,63 +304,6 @@ class ZeroTemplateSynthesizerTests(unittest.TestCase):
         self.assertEqual([r["status"] for r in res2["runs"]], ["failed", "failed"])
         saved2 = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertEqual([r["status"] for r in saved2["runs"]], ["failed", "failed"])
-    def test_house_task_rechecks_protected_inputs_after_native_save(self):
-        import json
-        from datetime import datetime, timedelta
-        from unittest.mock import patch
-        from pvsyst_auto.native.cli import PVsystError
-        from pvsyst_auto.workflows import house as house_flow
-        from tests._fixtures import write_sfi_csv
-        house, layout = _south_roof_house_and_layout()
-        request = HouseTaskRequest(site_name="Geneva_MN90.SIT", met_name="Geneva_MN90_SYN.MET",
-            pan_name="Lab440.PAN", ond_name="Lab50.OND", new_project="GuardHouse.PRJ", variant_name="Guard", year=1990, house=house, layout=layout,
-            report_pdf=False, shading_mode="linear").model_dump(exclude_none=True)
-        cli = FakeCLI(self.root / "PVsystCLI.exe", self.root)
-        save = house_flow._save
-        snapshot = None
-        def edit_sfi_after_save(path, record, **kwargs):
-            nonlocal snapshot
-            save(path, record, **kwargs)
-            if record["phase"] == "native_saved" and snapshot is None:
-                sfi = Path(record["artifacts"]["sfi"])
-                original = sfi.read_bytes()
-                snapshot = (sfi, original, dict(record["guards"]))
-                sfi.write_bytes(original.replace(b"House native hourly results", b"Edited SFI"))
-        with patch.object(house_flow, "_save", side_effect=edit_sfi_after_save), \
-                patch.object(cli, "run_simulation", create=True, side_effect=PVsystError("Unexpected simulation attempt")) as simulate:
-            result = run_house_task(self.store, self.components, cli, request=request, dry_run=False, confirm=True)
-        simulate.assert_not_called()
-        self.assertEqual((result["status"], result["phase"], result["runs"]), ("needs_attention", "native_saved", []), result)
-        self.assertIn("A protected source or prepared artifact changed", result["issues"][0])
-        sfi, original, guards = snapshot
-        manifest = Path(result["artifacts"]["manifest"])
-        saved = manifest.read_bytes()
-        saved_record = json.loads(saved)
-        self.assertEqual((saved_record["phase"], saved_record["guards"], saved_record["runs"]), ("native_saved", guards, []))
-        sfi.write_bytes(original.replace(b"House native hourly results", b"Edited while stopped"))
-        with patch.object(cli, "run_simulation", create=True) as simulate:
-            resumed = run_house_task(self.store, self.components, cli, request=request, dry_run=False, confirm=True, resume=True)
-        simulate.assert_not_called()
-        self.assertEqual((resumed["status"], resumed["phase"], resumed["runs"]), ("blocked", "native_saved", []), resumed)
-        self.assertIn("A protected source or prepared artifact changed", resumed["issues"][-1])
-        self.assertEqual(manifest.read_bytes(), saved)
-        def simulate_annual(project, variant, *, out_csv, site, met, **kwargs):
-            start = datetime(1990, 1, 1)
-            columns = [("GlobInc", "W/m2"), ("GlobShd", "W/m2"), ("E_Grid", "kW"), ("EArray", "kW"), ("IL_Pmax", "kW"), ("PR", "ratio")]
-            rows = []
-            for offset in range(8760):
-                stamp = start + timedelta(hours=offset)
-                values = (500, 450, 2.112, 2.2, 0, 0.8) if 8 <= stamp.hour <= 16 else (0, 0, 0, 0, 0, 0)
-                rows.append([stamp.strftime("%d/%m/%y %H:%M"), *values])
-            write_sfi_csv(out_csv, columns, rows, project=project, site=site.name, met=met.name, variant=f"{Path(project).stem}.{variant}")
-            return {"warnings": []}
-        sfi.write_bytes(original)
-        with patch.object(cli, "run_simulation", create=True, side_effect=simulate_annual) as simulate:
-            completed = run_house_task(self.store, self.components, cli, request=request, dry_run=False, confirm=True, resume=True)
-        simulate.assert_called_once()
-        self.assertIn(completed["status"], ("completed", "needs_review"), completed)
-        self.assertEqual(completed["phase"], "completed")
-        self.assertTrue(completed["native_consumption_verified"])
     def test_house_v070_compat_scene_import_and_gui_closed_resume(self):
         """Issue #274: v0.7.0 scene_import_method='native' and phase='gui_closed' resume cleanly."""
         import json

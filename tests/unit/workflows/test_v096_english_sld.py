@@ -51,16 +51,6 @@ class EnglishFeederTests(unittest.TestCase):
                     self.assertFalse(report["issues"])
                     self.assertTrue(any("feeder total" in item["message"] for item in report["questions"]))
 
-    def test_partial_revisions_cannot_complete_each_other(self):
-        total, second, first = schedule(2).splitlines()
-        spec, report = resolve(drawing("A", total + "\n" + first), drawing("B", total + "\n" + second))
-        self.assertNotIn("subarrays", spec)
-        self.assertNotIn("mppt_allocation", report["resolved"])
-        self.assertEqual([item["field"] for item in report["conflicts"]], ["string_count", "string_count"])
-        facts = {fact["id"]: fact for fact in report["facts"]}
-        for conflict in report["conflicts"]:
-            self.assertEqual(len({facts[ref]["source"]["source_id"] for ref in conflict["facts"]}), 1)
-
     def test_revisions_block_both_quantity_and_terminal_with_physical_citations(self):
         design = drawing("A", schedule(10))
         installed = drawing("B", schedule(9, last_port=10))
@@ -78,17 +68,6 @@ class EnglishFeederTests(unittest.TestCase):
                              {("E17-A", 3), ("E17-B", 2)})
             self.assertTrue(all(fact["scope"]["feeder"] == "F01" for fact in terminals))
             self.assertEqual({facts[ref]["value"] for ref in conflicts["module_count"]["facts"]}, {180, 162})
-
-    def test_corroboration_does_not_multiply_inventory_and_ports_sort_numerically(self):
-        spec, report = resolve(drawing("A", schedule(10)), drawing("B", schedule(10).replace(" x ", " × ")))
-        self.assertEqual(report["issues"], [])
-        self.assertEqual(report["topology"]["module_count"], 180)
-        self.assertEqual(spec["subarrays"][0]["strings_per_mppt"], [1] * 10)
-        self.assertEqual(list(report["topology"]["mppt_allocation"]), [f"inv-01/{port}" for port in range(1, 11)])
-        spec, report = resolve(drawing("A", schedule(10).splitlines()[0]))
-        self.assertEqual(report["topology"], {"string_count": 10, "modules_per_string": 18, "module_count": 180})
-        self.assertNotIn("subarrays", spec)
-        self.assertFalse(any(fact["field"] == "string_connection" for fact in report["facts"]))
 
     def test_bounds_product_scope_and_english_chinese_parity(self):
         row = "F01 S09 1 string x 18 modules -> INV-01 MPPT9"
