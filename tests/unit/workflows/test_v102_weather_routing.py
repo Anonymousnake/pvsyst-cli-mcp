@@ -68,6 +68,26 @@ class WeatherCsvRoutingTests(unittest.TestCase):
                 self.assertEqual(report["sources"][0]["kind"], "weather")
                 self.assertEqual(report["sources"][0]["sha256"], entry["sha256"])
 
+    def test_recorder_requires_a_matching_ordered_station_key_even_for_explicit_weather(self):
+        header = "interval_start,CH11,CH14,CH07,CH08,station"
+        rows = [f"2023-01-01 {hour:02}:00,0,0,4,2,AB" for hour in range(3)]
+        raw = "\n".join([header, *rows]).encode()
+        entry = self.source(self.write_csv("Meteo/logger.csv", raw), raw)
+        key = (f"Meteo/logger.csv | {header}\nIn order: start of hour YYYY-MM-DD HH:MM, horizontal diffuse W/m2, "
+               "horizontal global W/m2, ambient degC, wind m/s, station ID. Comma separated, UTF-8.")
+        for kind in ("design", "weather"):
+            for text in (key, "", key.replace("logger.csv", "other.csv"), key.replace("CH14", "CH19"),
+                         key.replace("W/m2", "kWh"), key.replace("diffuse", "global")):
+                with self.subTest(kind=kind, text=text):
+                    sources = [dict(entry, kind=kind), {"id": "station", "kind": "weather", "text": text}]
+                    _, report = resolve_design_facts(self.workspace, {"design_sources": {"sources": sources}})
+                    self.assertEqual("weather.csv_name" in report["resolved"], text == key)
+                    if text == key:
+                        self.assertFalse(report["issues"], report["issues"])
+                        self.assertEqual(report["sources"][0]["channel_mapping"]["GHI"], "CH14")
+                        self.assertEqual(report["sources"][0]["sha256"], entry["sha256"])
+                    elif kind == "weather":
+                        self.assertTrue(report["issues"])
 
     def test_oversized_default_design_csv_routes_before_document_budget(self):
         rows = hourly_rows(8760)

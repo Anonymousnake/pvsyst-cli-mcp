@@ -1,6 +1,7 @@
 """Cross-document conflict quantification, dual-interpretation impact matrix, and question ranking."""
 from __future__ import annotations
 
+from calendar import isleap
 from decimal import Decimal
 from typing import Any
 
@@ -284,15 +285,40 @@ def _rule_weather_vs_meter_year(spec: dict[str, Any], report: dict[str, Any], va
     )
 
 
+def _settlement_effect(scenario):
+    boundary = scenario["value"]
+    if boundary == "gross upstream":
+        return "Pay positive export before deductions"
+    if boundary == "net downstream":
+        return "Pay positive export after delivery fees and service consumption"
+    effect = f"{boundary} only."
+    if scenario.get("service_included"):
+        return effect + " Station service is already included; no further deduction."
+    if scenario.get("deduct_service"):
+        return effect + " Station service must be deducted separately."
+    if "service_kw" not in scenario:
+        return effect
+    effect += f" Station service deduction: {scenario['service_kw']:g} kW."
+    period = scenario["period"]
+    if scenario.get("continuous_service") and (len(period) == 4 or period.endswith("-01-01")):
+        hours = 8784 if isleap(int(period[:4])) else 8760
+        annual = round(scenario["service_kw"] * hours, 9)
+        scenario.update(service_hours=hours, service_kwh_per_year=annual)
+        effect += f" Service component alone: {annual:.12g} kWh/year."
+    return effect
+
+
 def _term_impact(field, message, cited, values):
     scenarios = [{"source_id": fact["source"]["source_id"], "line": fact["source"]["line"],
                   "fact_id": fact["id"], "value": fact["value"], **fact["scope"]}
                  for fact in cited if fact["field"] == field]
+    metrics = {}
     if field == "settlement_boundary":
         for scenario in scenarios:
-            scenario["design_effect"] = ("Pay positive export before deductions" if scenario["value"] == "gross upstream"
-                                         else "Pay positive export after delivery fees and service consumption")
+            scenario["design_effect"] = _settlement_effect(scenario)
         resolution = "Obtain signed confirmation of the controlling meter and deduction order before settlement."
+        if any("service_kw" in scenario for scenario in scenarios):
+            resolution += " The service component is not the annual net settlement difference; that requires verified hourly inputs."
     else:
         register = next((fact for fact in cited if fact["field"] == "feeder_summary"), None)
         installed = values.get("module_count")
@@ -303,10 +329,11 @@ def _term_impact(field, message, cited, values):
                 row = register["source"]["register"]
                 scenario.update(register_fact_id=register["id"], register_source_id=register["source"]["source_id"],
                                 register_line=register["source"]["line"])
-            if not installed:
+            if installed and "installed_modules" not in scenario:
+                scenario.update(installed_modules=installed["value"], installed_fact_id=installed["id"])
+            count = scenario.get("installed_modules")
+            if not count:
                 continue
-            count = installed["value"]
-            scenario.update(installed_modules=count, installed_fact_id=installed["id"])
             if register and scenarios[0].get("coverage") == "all" and "mppt_allocation" in values:
                 removed = row["modules_per_string"] if scenario["value"] == "disconnected" else 0
                 if scenario.get("modules_per_string", row["modules_per_string"]) == row["modules_per_string"]:
@@ -314,10 +341,15 @@ def _term_impact(field, message, cited, values):
             if rating or (target and (target["source"] or {}).get("lot_capacity") and "module.model" in values):
                 power = rating["value"] / 1000 if rating else target["value"] / count
                 scenario.update(installed_dc_kw=round(count * power, 9), power_fact_id=(rating or target)["id"])
-                if "energized_modules" in scenario:
+                if "energized_modules" in scenario and "energized_dc_kw" not in scenario:
                     scenario["energized_dc_kw"] = round(scenario["energized_modules"] * power, 9)
+        for unit in ("strings", "circuits", "terminals", "modules", "dc_kw"):
+            key = "energized_" + unit
+            readings = [item[key] for item in scenarios if key in item]
+            if len(set(readings)) > 1:
+                metrics["delta_" + unit] = round(max(readings) - min(readings), 9)
         resolution = "Confirm the signed acceptance-time terminal state and energized inventory before simulation."
-    return _impact("cross_source_conflict", field, message, scenarios, resolution=resolution)
+    return _impact("cross_source_conflict", field, message, scenarios, resolution=resolution, metrics=metrics or None)
 
 
 def _rule_enrich_conflicts(report: dict[str, Any], prior_conflicts: list[dict[str, Any]], values: dict) -> list[dict[str, Any]]:

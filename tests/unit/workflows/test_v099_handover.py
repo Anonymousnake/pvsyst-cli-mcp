@@ -330,6 +330,12 @@ class HourlyHandoverTests(HandoverFixture):
     def test_scope_verification_refuses_changed_decision_and_generated_bytes(self):
         self.adverse()
         summary, documents, _ = self.export()
+        verify_scope(self.inventory, summary, documents)
+        for role in ("hourly_ac", "other"):
+            self.inventory.document(role, HOURLY)
+            with self.subTest(role=role), self.assertRaises(ValueError):
+                verify_scope(self.inventory, summary, documents)
+            self.inventory.coverage.pop()
         with self.assertRaises(ValueError):
             verify_scope(self.inventory, {**summary, "construction": "allowed"}, documents)
         with self.assertRaises(ValueError):

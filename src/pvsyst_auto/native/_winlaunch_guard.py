@@ -18,46 +18,12 @@ from ctypes import wintypes
 from contextvars import ContextVar
 from types import MappingProxyType
 from typing import NamedTuple
-from pvsyst_auto.project.paths import atomic_replace, publish_new
-_WAIT_OBJECT_0 = 0
-_TerminateJobObject = _WaitForSingleObject = _QueryInformationJobObject = None
+from pvsyst_auto.project.paths import publish_new, stage
 
 
 def _wl(name: str, default):
     mod = sys.modules.get("pvsyst_auto.native._winlaunch")
     return getattr(mod, name, default) if mod is not None else default
-
-class NativeProcessNotStopped(OSError):
-    """Native process exit could not be confirmed during cleanup."""
-
-
-class _LARGE_INTEGER(ctypes.Union):
-    _fields_ = [("QuadPart", ctypes.c_longlong)]
-
-class _JobAccounting(ctypes.Structure):
-    _fields_ = [("times", _LARGE_INTEGER * 4), ("page_faults", wintypes.DWORD),
-                ("total", wintypes.DWORD), ("active", wintypes.DWORD), ("terminated", wintypes.DWORD)]
-
-
-def _stop_job(handle, code):
-    """Confirm the whole assigned tree is gone, not merely the root process."""
-    term = _wl("_TerminateJobObject", _TerminateJobObject)
-    query = _wl("_QueryInformationJobObject", _QueryInformationJobObject)
-    wait_fn = _wl("_WaitForSingleObject", _WaitForSingleObject)
-    if not term(handle, code):
-        return False
-    info = _JobAccounting()
-    deadline = time.monotonic() + 2
-    while True:
-        # JobObjectBasicAccountingInformation = 1
-        if not query(handle, 1, ctypes.byref(info), ctypes.sizeof(info), None):
-            return wait_fn(handle, 2000) == _WAIT_OBJECT_0
-        if not info.active:
-            return True
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(0.01)
-
 
 _SUPPORTED = {(8, 1, 6, 49278), (8, 1, 7, 49382)}
 _LOCK_TIMEOUT_MS = 3_600_000
@@ -134,6 +100,7 @@ class _LaunchAttempt:
     def __init__(self, owner):
         self.owner = owner
         self.attempt_id = uuid.uuid4().hex
+        self.selection = None
         self.status = "idle"
         self.wait_seconds = 0.0
         self.protection = "unchecked"
@@ -143,10 +110,12 @@ class _LaunchAttempt:
                                      status=self.status, wait_seconds=self.wait_seconds,
                                      protection=self.protection, timeout_s=self.owner.timeout))
 
-    def check_cancel(self, name):
+    def check_cancel(self, name=None):
         cancel = self.owner.policy.cancel_event
         if cancel is not None and cancel.is_set():
             self.status = "cancelled"
+            if name is None:
+                raise WorkspaceSettingsError("Cancelled during PVsystCLI execution")
             raise WorkspaceSettingsError(f"Cancelled while waiting for the PVsystCLI {name} lock")
 
     def acquire(self, wait, handle):
@@ -194,6 +163,10 @@ class WorkspaceSettingsError(OSError):
     """Could not safely guard or restore the native workspace settings."""
 
 
+class NativeProcessNotStopped(WorkspaceSettingsError):
+    """Native process exit could not be confirmed during cleanup."""
+
+
 def _file_version(executable: Path) -> tuple[int, int, int, int] | None:
     version = ctypes.WinDLL("version", use_last_error=True)
     size_of, read, query = version.GetFileVersionInfoSizeW, version.GetFileVersionInfoW, version.VerQueryValueW
@@ -234,9 +207,14 @@ def _profile_ini() -> Path:
     return _profile_directory() / "PVsystCLI.ini"
 
 
+def _profile_key(path: Path) -> str:
+    canonical = os.path.normcase(path.parent.resolve() / path.name)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 @contextmanager
 def _profile_lock(path: Path):
-    identity = hashlib.sha256(os.path.normcase(path).encode("utf-8")).hexdigest()
+    identity = _profile_key(path)
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     create, wait = kernel.CreateMutexW, kernel.WaitForSingleObject
     create.argtypes, create.restype = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR), wintypes.HANDLE
@@ -337,6 +315,133 @@ def _merge(snapshot, current: bytes | None) -> bytes | None:
                          for i, line in enumerate(result)).encode(encoding, errors=errors)
 
 
+def _job_name(owner: str) -> str:
+    return f"Global\\pvsyst_auto_launch_{owner}"
+
+
+def _job_gone(owner: str) -> bool:
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    query = kernel.OpenJobObjectW
+    query.argtypes, query.restype = (wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR), wintypes.HANDLE
+    handle = query(0x0004, False, _job_name(owner))
+    if not handle:
+        return ctypes.get_last_error() == 2
+    kernel.CloseHandle(wintypes.HANDLE(handle))
+    return False
+
+
+def _digest(data: bytes | None) -> str:
+    return hashlib.sha256(data).hexdigest() if data is not None else "missing"
+
+
+def _selected_workspace(snapshot):
+    paths = snapshot[1].get("system", ())
+    if len(paths) > 1:
+        raise WorkspaceSettingsError("Duplicate PVsystCLI DataPath settings")
+    value = paths[0].partition("=")[2].strip().strip('"') if paths else ""
+    return Path(value) if value else None
+
+
+def _replace_once(path, data, verify):
+    """Never retry a sharing violation using a pre-conflict verification."""
+    temporary = stage(path, data)
+    try:
+        verify()
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+class _Selection:
+    """One mutex-held, selection-only transaction for a verified CLI profile."""
+
+    def __init__(self, path, attempt):
+        self.path = path
+        self.journal = path.with_suffix(".workspace-recovery") if attempt and path.parent.is_dir() else None
+        self.initial = _read_ini(path)
+        if self.journal:
+            self.record = _read_ini(self.journal)
+            if self.record is not None:
+                self.initial = self._recover(self.initial)
+        self.snapshot = _snapshot(self.initial)
+        self.workspace = _selected_workspace(self.snapshot)
+        if self.journal:
+            self.owner = attempt.attempt_id
+            self.saved = _merge(self.snapshot, None) or b""
+            self.record = self._entry(self.owner, _digest(self.initial), "running", self.saved)
+            try:
+                _wl("publish_new", publish_new)(self.journal, self.record)
+            except FileExistsError:
+                raise self._pending() from None
+
+    def _entry(self, owner, source, target, saved):
+        header = f"; pvsyst-auto-v1 {owner} {source} {target}".encode("ascii")
+        checksum = _digest(_profile_key(self.path).encode("ascii") + header + b"\r\n" + saved)
+        return header + b" " + checksum.encode("ascii") + b"\r\n" + saved
+
+    def _pending(self):
+        return WorkspaceSettingsError(f"Review pending PVsystCLI selection recovery before launch: {self.journal}")
+
+    def _recover(self, current):
+        header, _, saved = self.record.partition(b"\r\n")
+        match = re.fullmatch(rb"; pvsyst-auto-v1 ([a-f0-9]{32}) ([a-f0-9]{64}|missing) "
+                             rb"([a-f0-9]{64}|running) [a-f0-9]{64}", header)
+        if not match:
+            raise self._pending()
+        owner, source, target = (field.decode("ascii") for field in match.groups())
+        if self.record != self._entry(owner, source, target, saved):
+            raise self._pending()
+        restored = current
+        if target == "running":
+            if _digest(current) != source or not _job_gone(owner):
+                raise self._pending()
+        elif _digest(current) != target:
+            if _digest(current) != source:
+                raise self._pending()
+            restored = _merge(_snapshot(saved), current)
+            if _digest(restored) != target:
+                raise self._pending()
+        self._apply(current, restored)
+        return restored
+
+    def verify(self, expected):
+        if self.journal and _read_ini(self.journal) != self.record:
+            raise self._pending()
+        if _read_ini(self.path) != expected:
+            raise WorkspaceSettingsError("PVsystCLI INI changed during selection protection")
+
+    def _apply(self, current, restored):
+        if restored != current:
+            _wl("atomic_replace", _replace_once)(self.path, restored, lambda: self.verify(current))
+        self.verify(restored)
+        if self.journal:
+            self.journal.unlink()
+
+    def restore(self, argv=None, *, launched=True):
+        try:
+            current = _read_ini(self.path) if launched else self.initial
+            if current == self.initial:
+                self._apply(current, current)
+                return
+            if self.initial is not None and not current:
+                raise WorkspaceSettingsError("PVsystCLI INI disappeared or was emptied; review pending recovery")
+            if argv:
+                selected = _selected_workspace(_snapshot(current))
+                workspace = next((Path(arg[3:]) for arg in argv[1:] if arg.startswith("-w:")), None)
+                if selected != self.workspace and (selected is None or selected != workspace):
+                    raise WorkspaceSettingsError("PVsystCLI selected a different workspace; review pending recovery")
+            restored = _merge(self.snapshot, current)
+            if self.journal and restored != current:
+                ready = self._entry(self.owner, _digest(current), _digest(restored), self.saved)
+                _replace_once(self.journal, ready, lambda: self.verify(current))
+                self.record = ready
+            self._apply(current, restored)
+        except WorkspaceSettingsError:
+            raise
+        except (OSError, UnicodeError) as exc:
+            raise WorkspaceSettingsError("Could not restore the PVsystCLI workspace settings") from exc
+
+
 @contextmanager
 def preserve_workspace_settings(executable: Path, *, restore: bool):
     """Serialize supported CLI launches and optionally restore workspace and selection fields."""
@@ -361,41 +466,21 @@ def preserve_workspace_settings(executable: Path, *, restore: bool):
             yield
             return
         try:
-            snapshot = _snapshot(_read_ini(path))
-            journal = path.with_suffix(".workspace-recovery")
-            if policy and path.parent.is_dir():
-                # Only the four selected fields are retained. Never replay a stale journal over external edits.
-                if journal.exists() or journal.is_symlink():
-                    raise WorkspaceSettingsError(f"Review pending PVsystCLI selection recovery before launch: {journal}")
-                data = _merge(snapshot, None) or b""
-                try:
-                    _wl("publish_new", publish_new)(journal, data)
-                except FileExistsError:
-                    raise WorkspaceSettingsError(
-                        f"Review pending PVsystCLI selection recovery before launch: {journal}"
-                    ) from None
-            else:
-                journal = None
+            selection = _Selection(path, policy)
         except WorkspaceSettingsError:
             raise
         except (OSError, UnicodeError) as exc:
             raise WorkspaceSettingsError("Could not snapshot the PVsystCLI workspace settings") from exc
+        if policy:
+            policy.selection = selection
+        stopped = True
         try:
             yield
+        except NativeProcessNotStopped:
+            stopped = False
+            raise
         finally:
-            if not isinstance(sys.exc_info()[1], NativeProcessNotStopped):
-                try:
-                    current = _read_ini(path)
-                    restored = _merge(snapshot, current)
-                    if restored is not None and restored != current:
-                        def unchanged():
-                            if _read_ini(path) != current:
-                                raise WorkspaceSettingsError("PVsystCLI INI changed during restoration")
-
-                        _wl("atomic_replace", atomic_replace)(path, restored, unchanged)
-                    if _read_ini(path) != restored:
-                        raise WorkspaceSettingsError("PVsystCLI settings verification failed after restoration")
-                    if journal is not None:
-                        journal.unlink()
-                except (OSError, UnicodeError) as exc:
-                    raise WorkspaceSettingsError("Could not restore the PVsystCLI workspace settings") from exc
+            if policy:
+                selection, policy.selection = policy.selection, None
+            if stopped and selection:
+                selection.restore(launched=policy is None)

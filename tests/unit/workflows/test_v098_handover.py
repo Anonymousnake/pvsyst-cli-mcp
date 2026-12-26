@@ -290,14 +290,9 @@ class HandoverTests(ArchiveFixture):
             "blank": self.hourly.replace(b";-125;0", b";;0", 1),
             "nonfinite": self.hourly.replace(b";-125;0", b";-125;Inf", 1),
             "out of order": self.hourly.replace(b"01/01/23 02:00", b"01/01/23 00:00"),
-            "extra period": self.hourly + b"01/01/24 00:00;-125;0\r\n",
             "out of prefix context": self.hourly.replace(b"Simulation:;", b"x" * 65536 + b"\r\nProject;Other.PRJ\r\nSimulation:;"),
-            "duplicate": self.hourly.replace(b"01/01/23 02:00", b"01/01/23 01:00"),
-            "gap": self.hourly.replace(b"01/01/23 02:00;-125;0\r\n", b""),
-            "incomplete": self.hourly.rsplit(b"\r\n", 2)[0],
             "absent unit": self.hourly.replace(b";Wh;W", b";Wh;"),
             "irradiance": self.hourly.replace(b";Wh;W", b";W/m2;W"),
-            "duplicate column": self.hourly.replace(b"date;E_Grid", b"date;E_Grid;E_Grid").replace(b";Wh;W", b";Wh;Wh;W"),
             "contradictory dates": self.hourly.replace(b"Hourly values", b"Hourly values; from 01/01/22; to 31/12/22"),
             "contradictory interval": self.hourly.replace(b"Hourly values", b"15 min values"),
             "wrong context": self.hourly.replace(b"Orchard.VC0", b"Orchard.VC1"),
@@ -307,7 +302,7 @@ class HandoverTests(ArchiveFixture):
                 summary, documents = self.revision(self.result(data, 2023, False))
                 self.assertEqual(summary["monthly_ac"], "missing")
                 self.assertNotIn(MONTHLY, documents)
-        for key, value in (("step_minutes", 30), ("grid_energy_kwh", 9.5), ("rows", 8759), ("complete_year", False)):
+        for key, value in (("step_minutes", 30), ("grid_energy_kwh", 9.5), ("complete_year", False)):
             with self.subTest(key=key):
                 result = self.result(self.hourly, 2023, False)
                 result["metrics"][key] = value

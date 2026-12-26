@@ -26,6 +26,7 @@ from pvsyst_auto.workflows._intake_conflicts import detect_intake_conflicts
 from pvsyst_auto.workflows._intake_records import INTAKE_FIELDS, INTAKE_NUMERIC_FIELDS, TERM_FIELDS, collect_records
 from pvsyst_auto.workflows._pv_fact_registers import register_records
 from pvsyst_auto.workflows._source_wiring import merge_trackers
+from pvsyst_auto.workflows._weather_csv_routing import needs_station_key
 
 
 _AREA_M2_VALUE = re.compile(rf"(?P<number>{_NUMBER})\s*(?P<unit>m2)", re.I | re.ASCII)
@@ -70,7 +71,7 @@ def _value(field, raw):
         INTAKE_NUMERIC_FIELDS[field] if field in INTAKE_NUMERIC_FIELDS else _FIELDS[field]
     )
     if re.search(r"[:=：]", text):
-        raise ValueError(f"Repeat only {field} with a numeric value in matching parentheses; put other fields on separate lines")
+        raise ValueError(f"Expected one value for {field}; separate labelled fields with periods or semicolons")
     if field == "modules_per_string" and (note := _SERIES_NOTE.fullmatch(text)):
         text = note[1]
     match = _VALUE.fullmatch(text)
@@ -119,10 +120,11 @@ def _collect(workspace, config, report, *, document_blocks=None):
     entries = []
     documents = []
     char_count = 0
-    for entry in config["sources"]:
+    order = {entry["id"]: index for index, entry in enumerate(config["sources"])}
+    for entry in sorted(config["sources"], key=needs_station_key):
         field = f"design_sources.sources.{entry['id']}"
         try:
-            source, blocks = _read_source(workspace, entry, report)
+            source, blocks = _read_source(workspace, entry, report, documents=documents)
             char_count += sum(len(block.text) for block in blocks)
             if char_count > _MAX_CHARS:
                 raise ValueError("Combined extracted material exceeds 300,000 characters")
@@ -148,6 +150,9 @@ def _collect(workspace, config, report, *, document_blocks=None):
             if not type(exc).__module__.startswith("pypdf"):
                 raise
             _issue(report, field, f"Malformed PDF ({type(exc).__name__})")
+    report["sources"].sort(key=lambda item: order[item["id"]])
+    for records in (entries, documents):
+        records.sort(key=lambda item: order[item[0].entry["id"]])
     register_records(documents, entries, report, _MAX_RECORDS)
     if document_blocks is not None:
         document_blocks.extend(documents)
@@ -474,8 +479,12 @@ def _topology(report, values, facts):
         _derive(report, values, facts, "string_count", sum(ports.values()), dependencies)
         if feeders and "string_count" not in values:
             return
-        _derive(report, values, facts, "inverter_count", len({port[0] for port in ports}), dependencies)
+        per_inverter = Counter(inverter for inverter, tracker in ports)
+        _derive(report, values, facts, "inverter_count", len(per_inverter), dependencies)
         _derive(report, values, facts, "used_mppt_count", len(ports), dependencies)
+        if "used_mppts_per_inverter" in values and len(set(per_inverter.values())) > 1:
+            _conflict(report, "used_mppts_per_inverter", [values.pop("used_mppts_per_inverter"), *dependencies],
+                      "Declared uniform MPPT count per inverter conflicts with the drawing.")
         if len(set(ports.values())) == 1:
             _derive(report, values, facts, "strings_per_mppt", next(iter(ports.values())), dependencies)
         elif "strings_per_mppt" in values:
@@ -491,10 +500,9 @@ def _topology(report, values, facts):
             _issue(report, total, 'Per-inverter wiring exceeds the supported project count.')
         else:
             _multiply(report, values, facts, total, local, 'inverter_count')
-    if 'string_count' not in values and 'used_mppt_count' in values and 'strings_per_mppt' in values:
-        a, b = (values[k] for k in ('used_mppt_count', 'strings_per_mppt'))
-        if a['value'] * b['value'] <= _FIELDS['string_count'].maximum:
-            _derive(report, values, facts, 'string_count', a['value'] * b['value'], (a, b))
+    if not ports and 'used_mppt_count' in values and 'strings_per_mppt' in values:
+        if values['used_mppt_count']['value'] * values['strings_per_mppt']['value'] <= _FIELDS['string_count'].maximum:
+            _multiply(report, values, facts, 'string_count', 'used_mppt_count', 'strings_per_mppt')
     if 'modules_per_string' not in values and 'module_count' in values and 'string_count' in values:
         a, b = (values[k] for k in ('module_count', 'string_count'))
         length, left = divmod(a['value'], b['value'])

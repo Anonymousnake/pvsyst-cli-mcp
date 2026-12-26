@@ -1,17 +1,153 @@
 """Tests for PVsyst release profile matching, fallback warnings, and re-exported constants."""
 from __future__ import annotations
 
+from contextlib import ExitStack
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
+from threading import Event
 import unittest
 
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from pvsyst_auto import validation
-from pvsyst_auto.native import headless, profile
+from pvsyst_auto.native import _winlaunch as ini, headless, profile
+from pvsyst_auto.native.cli import PVsystCLI, PVsystError
 from pvsyst_auto.workflows import design
 from tests._fixtures import init_workspace
 from tests.unit.workflows.test_design_flow import spec as valid_design_spec
+
+
+@unittest.skipUnless(os.name == "nt", "Windows profile and job objects")
+class WindowsSelectionTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.path = self.root / "PVsystCLI.ini"
+        self.journal = self.path.with_suffix(".workspace-recovery")
+        self.original = b"[System]\r\nDataPath=original\r\nOther=1\r\n"
+        self.path.write_bytes(self.original)
+        self.cancel = Event()
+        self.client = PVsystCLI(sys.executable, self.root, timeout=1, queue_timeout=0, cancel_event=self.cancel)
+        stack.enter_context(patch.object(ini, "_profile_ini", return_value=self.path))
+        stack.enter_context(patch.object(ini, "_is_supported", return_value=True))
+
+    def python(self, body):
+        setup = "import os, subprocess, sys, time; from pathlib import Path; profile = Path(sys.argv[1]); "
+        return self.client._run("-I", "-S", "-c", setup + body, str(self.path), "-w:batch", "-bpf:revision.csv")
+
+    def test_timeout_reaps_owned_tree_and_releases_profile_to_another_process(self):
+        import _winapi
+        workspace = self.root / "second"
+        workspace.mkdir()
+        probe = """
+import sys
+from pathlib import Path
+from pvsyst_auto.native import _winlaunch as ini
+from pvsyst_auto.native.cli import PVsystCLI, PVsystError
+workspace = Path(sys.argv[1])
+ini._profile_ini = lambda: workspace.parent / 'PVsystCLI.ini'
+ini._is_supported = lambda executable: True
+client = PVsystCLI(sys.executable, workspace, timeout=3, queue_timeout=0.05)
+try:
+    print(client._run('-I', '-S', '-c', 'print(42)').stdout.strip())
+except PVsystError:
+    with ini.LaunchQueue(0).activate(), ini._profile_lock(workspace / 'PVsystCLI.ini'):
+        print(client.queue.status)
+"""
+        def other_process():
+            env = dict(os.environ, PYTHONPATH=str(Path(ini.__file__).resolve().parents[2]))
+            command = [sys.executable, "-c", probe, str(workspace)]
+            return subprocess.check_output(command, env=env, timeout=8, text=True).strip()
+
+        handles = []
+        stop = ini._stop_job
+        def observe(job, code):
+            for pid in self.path.with_suffix(".pids").read_text().split():
+                handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, int(pid))
+                self.addCleanup(ini._CloseHandle, handle)
+                self.assertEqual(ini._WaitForSingleObject(handle, 0), ini._WAIT_TIMEOUT)
+                handles.append(handle)
+            self.assertEqual(other_process(), "queue_timeout")
+            return stop(job, code)
+
+        with patch.object(ini, "_stop_job", side_effect=observe), self.assertRaises(subprocess.TimeoutExpired):
+            self.python("child = subprocess.Popen([sys.executable, '-I', '-S', '-c', 'import time; time.sleep(12)']); "
+                        "profile.with_suffix('.pids').write_text(f'{os.getpid()} {child.pid}'); "
+                        "profile.write_bytes(profile.read_bytes().replace(b'original', b'batch')); time.sleep(12)")
+        self.assertEqual([ini._WaitForSingleObject(handle, 0) for handle in handles], [0, 0])
+        self.assertEqual(self.path.read_bytes(), self.original)
+        self.assertFalse(self.journal.exists())
+        self.assertEqual(other_process(), "42")
+
+    def test_cancel_and_failed_resume_leave_no_pending_selection(self):
+        wait = ini._WaitForSingleObject
+        def cancel_running(handle, milliseconds):
+            if not self.cancel.is_set():
+                self.assertLessEqual(milliseconds, 200)
+                self.cancel.set()
+            return wait(handle, milliseconds)
+
+        with patch.object(ini, "_ResumeThread", return_value=0xFFFFFFFF), self.assertRaisesRegex(OSError, "ResumeThread"):
+            self.python("profile.unlink()")
+        self.assertFalse(self.journal.exists())
+        with patch.object(ini, "_WaitForSingleObject", side_effect=cancel_running), self.assertRaisesRegex(PVsystError, "Cancelled"):
+            self.python("time.sleep(12)")
+        self.assertEqual(self.client.queue.status, "cancelled")
+        self.assertEqual(self.path.read_bytes(), self.original)
+        self.assertFalse(self.journal.exists())
+
+    def test_interrupted_restore_retries_only_unchanged_stopped_selection(self):
+        native = self.original.replace(b"original", b"batch").replace(b"Other=1", b"Other=2")
+        with self.path.open("rb"), self.assertRaisesRegex(PVsystError, "restore"):
+            self.python(f"profile.write_bytes({native!r})")
+        record = self.journal.read_bytes()
+        self.assertNotIn(b"Other=", record)
+        external = native.replace(b"batch", b"external")
+        self.path.write_bytes(external)
+        with self.assertRaisesRegex(PVsystError, "Review pending"):
+            self.python("pass")
+        self.assertEqual((self.path.read_bytes(), self.journal.read_bytes()), (external, record))
+        self.path.write_bytes(native)
+        restored = self.python("print(profile.read_bytes())").stdout.strip()
+        self.assertEqual(restored, repr(self.original.replace(b"Other=1", b"Other=2")))
+        self.assertFalse(self.journal.exists())
+
+    def test_unowned_selection_or_journal_blocks_rollback(self):
+        with self.assertRaisesRegex(PVsystError, "different workspace"):
+            self.python("profile.write_bytes(profile.read_bytes().replace(b'original', b'external'))")
+        self.assertIn(b"DataPath=external", self.path.read_bytes())
+        self.assertTrue(self.journal.is_file())
+        self.path.write_bytes(self.original)
+        with self.assertRaisesRegex(PVsystError, "Review pending"):
+            self.python("profile.with_suffix('.workspace-recovery').write_bytes(b'different owner')")
+        self.assertEqual(self.journal.read_bytes(), b"different owner")
+
+    def test_lost_owner_requires_absent_job_and_intact_unchanged_profile(self):
+        with patch.object(ini, "_QueryInformationJobObject", return_value=0), self.assertRaisesRegex(PVsystError, "tree stopped"):
+            self.python("pass")
+        record = self.journal.read_bytes()
+        owner = self.client.queue.snapshot()["attempt_id"]
+        handle = ini._CreateJobObjectW(None, ini._guard._job_name(owner))
+        self.assertTrue(handle)
+        try:
+            with self.assertRaisesRegex(PVsystError, "Review pending"):
+                self.python("pass")
+        finally:
+            ini._CloseHandle(handle)
+        for pending, current in ((self.original, self.original), (record + b"!", self.original),
+                                 (record, self.original.replace(b"original", b"external"))):
+            self.journal.write_bytes(pending)
+            self.path.write_bytes(current)
+            with self.assertRaisesRegex(PVsystError, "Review pending"):
+                self.python("pass")
+            self.assertEqual((self.path.read_bytes(), self.journal.read_bytes()), (current, pending))
+        self.path.write_bytes(self.original)
+        self.assertEqual(self.python("print(42)").stdout, "42\n")
+        self.assertFalse(self.journal.exists())
 
 
 class NativeProfileTests(unittest.TestCase):

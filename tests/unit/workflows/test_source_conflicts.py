@@ -119,6 +119,49 @@ class SourceConflicts(unittest.TestCase):
         for report in self.reports(survey=first, terminal=second.replace('4 May', '5 May')):
             self.assertFalse(report['conflicts'])
 
+    def test_effective_inventory_and_exclusive_account_block_both_routes(self):
+        signed = 'Signed as-built, effective 2025-01-01.\nDesign minimum temperature: -15 C\n'
+        line = signed + ('Energized strings: 4. Energized modules: 48. Connected DC capacity: 24 kWp.\n'
+                         'Energized terminals: 4. Every numbered terminal is energized, including S04.')
+        test = signed + ('Installed modules: 48. Energized modules: 36. Energized strings: 3. Energized terminals: 3.\n'
+                         'Disconnected strings: S04. U01 MPPT 2 input 2 is locked open.\nConnected DC capacity: 18 kWp.')
+        owner = 'Signed owner settlement contract, effective 2025-01-01, exclusive full-year energy account.\n'
+        meter = owner + ('Settlement boundary: grid injection (E_Grid). Use E_Grid only. Station service already included; '
+                         'no further deductions. EOutInv is not a permitted settlement input.')
+        output = owner + ('Settlement boundary: inverter output (EOutInv). Use EOutInv only. Native E_Grid is separate.\n'
+                          'Loss basis: forward_squared; f = 0.012; service = 0.25 kW 24/7; R = 20 kW.')
+        for report in self.reports(survey=line, terminal=test, rider=meter, deed=output):
+            impacts = {item['field']: item for item in report['conflict_impacts']}
+            self.assertEqual({item['field'] for item in report['conflicts']}, {'wiring_status', 'settlement_boundary'})
+            self.assertFalse(report['applied'] or report['topology'] or report['decisions'])
+            wiring = impacts['wiring_status']
+            self.assertEqual({(item['source_id'], item['line']) for item in wiring['impact_scenarios']},
+                             {('survey', 4), ('terminal', 4)})
+            self.assertEqual(wiring['metrics'], dict(delta_strings=1, delta_modules=12, delta_terminals=1, delta_dc_kw=6))
+            self.assertIn('S04', wiring['summary'])
+            terms = impacts['settlement_boundary']['impact_scenarios']
+            self.assertEqual({(item['source_id'], item['line'], item['value']) for item in terms},
+                             {('rider', 2, 'E_Grid'), ('deed', 2, 'EOutInv')})
+            service = next(item for item in terms if item['source_id'] == 'deed')
+            self.assertEqual((service['service_line'], service['service_kwh_per_year']), (3, 2190))
+            self.assertIn('hourly', impacts['settlement_boundary']['resolution'])
+        for clause in ('Service = 0.3 kW.', 'Station service already included.'):
+            for report in self.reports(rider=output + '\nSettlement boundary: EOutInv. ' + clause):
+                self.assertEqual({item['line'] for item in report['top_decision_question']['impact_scenarios']}, {2, 4})
+        for alternative in (meter, output.replace('exclusive', 'non-exclusive'), 'Project: Other\n' + output,
+                            owner + 'Settlement boundary: E_Grid. Optional service = 1 kW.', 'settlement_boundary: EOutInv'):
+            for report in self.reports(survey=line, terminal=test.replace('2025-', '2024-'), rider=meter, deed=alternative):
+                self.assertFalse(report['conflicts'])
+
+    def test_locked_open_requires_the_same_effective_circuit_or_terminal(self):
+        signed = 'Signed acceptance, effective 2025-04-01. '
+        for address, other in [('Circuit PA-36', 'Circuit PA-37'), ('U01 MPPT 2 input 1', 'U01 MPPT 2 input 2')]:
+            for endpoint in (address, other):
+                for report in self.reports(survey=signed + address + ' is energized.',
+                                           terminal=signed + endpoint + ' is locked open.'):
+                    self.assertEqual([item['field'] for item in report['conflicts']],
+                                     ['wiring_status'] if address == endpoint else [])
+
     def test_only_effective_terms_with_the_same_scope_block_both_routes(self):
         for report in self.reports(rider=_RIDER, deed=_DEED):
             top = report['top_decision_question']

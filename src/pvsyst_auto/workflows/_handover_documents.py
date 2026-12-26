@@ -114,7 +114,7 @@ def _decision_references(report, ledger):
     for field, decision in mapping(report.get("decisions")).items():
         if not _fact_id(field):
             continue
-        if isinstance(decision, str) and _fact_id(decision):
+        if _fact_id(decision):
             decisions[field] = decision
             if decision not in ("A", "B", "C", "D", "E"):
                 pending.append(decision)
@@ -520,8 +520,8 @@ def _comparison_digest(record):
     return recorded_hash(record.get("design_digest"), get(record, "design_identity", "design_digest"))
 
 
-def _scenario_matches(row, identity, csv_name):
-    if not (_same_run(row, identity) and isinstance(csv_name, str) and csv_name.casefold().endswith(".csv")
+def _scenario_assets_match(row, identity, csv_name):
+    if not (isinstance(csv_name, str) and csv_name.casefold().endswith(".csv")
             and isinstance(row.get("csv_name"), str) and row["csv_name"].casefold() == csv_name.casefold()):
         return False
     try:
@@ -550,7 +550,7 @@ def comparison_documents(inventory, identity, comparison):
             for child in candidates:
                 if not _same_run(row, child):
                     continue
-                if not _scenario_matches(row, child, available.get(child["project"])):
+                if not _scenario_assets_match(row, child, available.get(child["project"])):
                     raise ValueError("Comparison scenario CSV or design digest does not match the delivered native run")
                 matched = True
         if not matched:

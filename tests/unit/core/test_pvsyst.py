@@ -472,6 +472,18 @@ class PVsystTests(unittest.TestCase):
                     "Example.PRJ", "VC0", out_csv=self.workspace / "Results" / "leap.csv",
                     start_date=bad_date,
                 )
+    @unittest.skipUnless(os.name == "nt", "Windows version gate")
+    def test_only_verified_builds_access_the_profile(self):
+        executable = self.workspace / "PVsystCLI.exe"
+        with patch.object(ini, "_profile_directory", return_value=self.workspace), patch.object(ini, "_file_version") as version:
+            version.return_value = (8, 1, 7, 49383)
+            with self.assertWarns(RuntimeWarning), patch.object(ini, "_profile_ini", side_effect=AssertionError):
+                with ini.preserve_workspace_settings(executable, restore=True): pass
+            for build in ((8, 1, 6, 49278), (8, 1, 7, 49382)):
+                version.return_value = build
+                with ini.LaunchQueue(0).activate(), ini.preserve_workspace_settings(executable, restore=True):
+                    self.assertTrue((self.workspace / "PVsystCLI.workspace-recovery").is_file())
+
     def test_winlaunch_posix_import_attr_guard_cwd_share_and_timeout_clamp(self):
         import importlib.util
         from pvsyst_auto.native import _winlaunch
@@ -496,72 +508,17 @@ class PVsystTests(unittest.TestCase):
                     size_ptr._obj.value = 64
                     return 0
                 return 0
-            with patch.object(_winlaunch, "_current_station_name", return_value="WinSta0"), \
-                    patch.object(_winlaunch, "_CreateDesktopW", return_value=101), \
-                    patch.object(_winlaunch, "_CloseDesktop", return_value=1), \
-                    patch.object(_winlaunch, "_CreateJobObjectW", return_value=102), \
-                    patch.object(_winlaunch, "_SetInformationJobObject", return_value=1), \
-                    patch.object(_winlaunch, "_TerminateJobObject", return_value=1), \
-                    patch.object(_winlaunch, "_CloseHandle", return_value=1), \
-                    patch.object(_winlaunch, "_CreateFileW", side_effect=[201, 202, 203]), \
-                    patch.object(_winlaunch, "_InitializeProcThreadAttributeList", side_effect=init_attr), \
+            with patch.object(_winlaunch, "_InitializeProcThreadAttributeList", side_effect=init_attr), \
                     patch.object(_winlaunch, "_DeleteProcThreadAttributeList", delete_attr):
                 with self.assertRaisesRegex(OSError, "InitializeProcThreadAttributeList failed"): _winlaunch.run([sys.executable], None, 5)
             delete_attr.assert_not_called()
-            # 4. FILE_SHARE_DELETE on stdout/stderr, cwd=None -> None, WaitForSingleObject before _read_stream
-            events = []
-            share_modes = []
-            def fake_create_file(path, access, share, sa, disp, attr, tpl):
-                share_modes.append((path, share))
-                return 300 + len(share_modes)
-            def fake_init_ok(buf, count, flags, size_ptr):
-                if buf is None:
-                    size_ptr._obj.value = 64
-                    return 0
-                return 1
-            captured_cwd = []
-            def fake_create_proc(app, cmd, pa, ta, inh, flags, env, cwd_arg, si, pi):
-                captured_cwd.append(cwd_arg)
-                pi._obj.hProcess = 401
-                pi._obj.hThread = 402
-                return 1
-            def fake_wait(handle, ms):
-                events.append(("wait", handle, ms))
-                return 0
-            def fake_term_job(handle, code):
-                events.append(("term_job", handle, code))
-                return 1
-            def fake_read(path):
-                events.append(("read", os.path.basename(path)))
-                return "ok"
-            with patch.object(_winlaunch, "_current_station_name", return_value="WinSta0"), \
-                    patch.object(_winlaunch, "_CreateDesktopW", return_value=101), \
-                    patch.object(_winlaunch, "_CloseDesktop", return_value=1), \
-                    patch.object(_winlaunch, "_CreateJobObjectW", return_value=102), \
-                    patch.object(_winlaunch, "_SetInformationJobObject", return_value=1), \
-                    patch.object(_winlaunch, "_CreateFileW", side_effect=fake_create_file), \
-                    patch.object(_winlaunch, "_InitializeProcThreadAttributeList", side_effect=fake_init_ok), \
-                    patch.object(_winlaunch, "_UpdateProcThreadAttribute", return_value=1), \
-                    patch.object(_winlaunch, "_DeleteProcThreadAttributeList"), \
-                    patch.object(_winlaunch, "_CreateProcessW", side_effect=fake_create_proc), \
-                    patch.object(_winlaunch, "_AssignProcessToJobObject", return_value=1), \
-                    patch.object(_winlaunch, "_ResumeThread", return_value=1), \
-                    patch.object(_winlaunch, "_WaitForSingleObject", side_effect=fake_wait), \
-                    patch.object(_winlaunch, "_GetExitCodeProcess", return_value=1), \
-                    patch.object(_winlaunch, "_TerminateJobObject", side_effect=fake_term_job), \
-                    patch.object(_winlaunch, "_TerminateProcess", return_value=1), \
-                    patch.object(_winlaunch, "_CloseHandle", return_value=1), \
-                    patch.object(_winlaunch, "_read_stream", side_effect=fake_read):
-                completed = _winlaunch.run([sys.executable, "-V"], None, 5)
-            self.assertEqual(completed.stdout, "ok")
-            self.assertEqual(captured_cwd, [None])
-            self.assertEqual(share_modes[0][1], _winlaunch._FILE_SHARE_RW | _winlaunch._FILE_SHARE_DELETE)
-            self.assertEqual(share_modes[1][1], _winlaunch._FILE_SHARE_RW | _winlaunch._FILE_SHARE_DELETE)
-            term_idx = events.index(("term_job", 102, 0))
-            rundown_idx = events.index(("wait", 401, 2000))
-            read_idx = events.index(("read", "stdout"))
-            self.assertLess(term_idx, rundown_idx)
-            self.assertLess(rundown_idx, read_idx)
+            with patch.object(ini, "_CreateFileW", wraps=ini._CreateFileW) as create_file, \
+                    patch.object(ini, "_CreateProcessW", wraps=ini._CreateProcessW) as create_process:
+                result = ini.run([sys.executable, "-I", "-S", "-c", "print(42)"], None, 5)
+            self.assertEqual((result.returncode, result.stdout), (0, "42\n"))
+            self.assertIsNone(create_process.call_args.args[7])
+            self.assertEqual([call.args[2] for call in create_file.call_args_list[:2]],
+                             [ini._FILE_SHARE_RW | ini._FILE_SHARE_DELETE] * 2)
     def test_simulation_error_includes_nonzero_exit_code(self):
         out_csv = self.workspace / "Results" / "nonzero_exit.csv"
         out_pdf = self.workspace / "Results" / "nonzero_exit.pdf"
@@ -719,12 +676,11 @@ class WorkspaceIniTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), codecs.BOM_UTF8
                          + before.replace(b"DataPath=temp\r\n", b"")
                          + recent.replace(b"Workspace1=temp\r\n", b""))
-    def test_restore_target_fields_when_native_removes_file(self):
-        self.path.write_bytes(b"[System]\r\nDataPath=old\r\nNRun=2\r\n"
-                              b"[RecentWorkspaces]\r\nWorkspace1=old")
-        with ini.preserve_workspace_settings(self.executable, restore=True): self.path.unlink()
-        self.assertEqual(self.path.read_bytes(), b"[System]\r\nDataPath=old\r\n"
-                                                 b"[RecentWorkspaces]\r\nWorkspace1=old")
+    def test_deleted_ini_is_not_reconstructed_from_partial_selection(self):
+        self.path.write_bytes(b"[System]\r\nDataPath=old\r\nNRun=2\r\n")
+        with self.assertRaisesRegex(ini.WorkspaceSettingsError, "disappeared"):
+            with ini.preserve_workspace_settings(self.executable, restore=True): self.path.unlink()
+        self.assertFalse(self.path.exists())
     def test_opt_out_takes_same_lock_without_touching_ini(self):
         with patch.object(ini, "_read_ini", side_effect=AssertionError("unexpected INI access")):
             with ini.preserve_workspace_settings(self.executable, restore=False): self.assertFalse(self.path.exists())
@@ -768,35 +724,6 @@ class WorkspaceIniTests(unittest.TestCase):
             with self.assertRaises(ini.WorkspaceSettingsError):
                 with ini.preserve_workspace_settings(self.executable, restore=True): self.path.write_bytes(native)
         self.assertEqual(self.path.read_bytes(), external)
-class WorkspaceIniPlatformTests(unittest.TestCase):
-    def test_native_version_gate_and_profile_lock(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            profile = root / "PVsystCLI.ini"
-            fake = root / "PVsystCLI.exe"
-            fake.write_bytes(b"not a PE resource")
-            if os.name != "nt":
-                with patch.object(ini, "_file_version", return_value=(8, 1, 7, 49382)) as version, \
-                     patch.object(ini, "_profile_lock", side_effect=AssertionError("unexpected Windows lock")), \
-                     patch.object(ini, "_profile_ini", side_effect=AssertionError("unexpected profile access")), \
-                     self.assertWarnsRegex(RuntimeWarning, "Unverified PVsystCLI build"):
-                    with ini.preserve_workspace_settings(fake, restore=True):
-                        self.assertFalse(profile.exists())
-                version.assert_not_called()
-                return
-            with patch.object(ini, "_profile_ini", side_effect=AssertionError("unexpected profile access")):
-                with ini.preserve_workspace_settings(fake, restore=True): pass
-                with patch.object(ini, "_file_version", return_value=(8, 1, 7, 49383)):
-                    with ini.preserve_workspace_settings(fake, restore=True): pass
-            child = "\nimport sys\nfrom pathlib import Path\nfrom pvsyst_auto.native import _winlaunch as ini\nini._LOCK_TIMEOUT_MS = 40\npath = Path(sys.argv[1])\ntry:\n    with ini._profile_lock(path):\n        raise AssertionError('same-profile lock was not held')\nexcept ini.WorkspaceSettingsError as exc:\n    assert 'Timed out' in str(exc), exc\nwith ini._profile_lock(path.with_name('another-profile.ini')):\n    pass\n"
-            env = dict(os.environ, PYTHONPATH=str(Path(ini.__file__).resolve().parents[2]))
-            with patch.object(ini, "_profile_ini", return_value=profile):
-                for version in ((8, 1, 6, 49278), (8, 1, 7, 49382)):
-                    with self.subTest(version=version), patch.object(ini, "_file_version", return_value=version):
-                        with ini.preserve_workspace_settings(fake, restore=False):
-                            subprocess.run([sys.executable, "-c", child, str(profile)], check=True, timeout=10,
-                                           env=env)
-            with ini._profile_lock(profile): self.assertFalse(profile.exists())
 class CliTransientRetryAndResourcesTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()

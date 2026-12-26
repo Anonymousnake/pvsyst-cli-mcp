@@ -298,13 +298,16 @@ def verify_scope(inventory, summary, documents):
         if role not in _REVIEW and state != summary.get(role):
             raise ValueError("Conflicting AC schedule status")
         expected = "reference_only" if role in _REVIEW else "included"
-        if state != (expected if path in documents else "missing"):
+        present = path in documents
+        included = [(row["role"], row.get("relative")) for row in inventory.coverage
+                    if row["state"] == "included" and (row["role"] == role or row.get("relative") == path)]
+        if state != (expected if present else "missing") or included != ([(role, path)] if present else []):
             raise ValueError("Missing or unexpected handover evidence")
-        if path in documents:
+        if present:
             if role not in _REVIEW and sources != [{"relative": roles[role]["source_csv"], "sha256": roles[role]["source_sha256"]}]:
                 raise ValueError("Disconnected AC source reference")
             member = [{"relative": path, "sha256": hashlib.sha256(documents[path]).hexdigest()}]
-            if roles[role].get("evidence") != member or _members(inventory, documents, role) != member:
+            if roles[role].get("evidence") != member:
                 raise ValueError("Incorrect handover evidence digest")
     for role in roles.values():
         for entry in role.get("evidence", ()):

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from pvsyst_auto.engineering.wiring_search import solve_wiring
 from pvsyst_auto.workflows._design_quantity_scope import quantity_identifiers
+from pvsyst_auto.workflows._intake_records import TERM_FIELDS
 from pvsyst_auto.workflows._project_intake import bind_equipment, decision_brief, resolve_bundle
 from pvsyst_auto.workflows.design_facts import _get, _put, _same
 
@@ -16,6 +17,8 @@ def _issue(report, field, message):
 
 
 def _source_minimum(report):
+    if any(conflict['field'] in TERM_FIELDS for conflict in report['conflicts']):
+        return None
     reference = report.get('resolved', {}).get('design_min_temp_c')
     if reference is not None:
         return next(fact['value'] for fact in report['facts'] if fact['id'] == reference)

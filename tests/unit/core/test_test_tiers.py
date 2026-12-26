@@ -125,7 +125,7 @@ class TestTierSelection(unittest.TestCase):
     def test_ci_exclusions_skip_complete_modules_and_keep_partial_modules(self) -> None:
         profile = "tests.unit.core.test_native_profile"
         schema = "tests.unit.core.test_mcp_schema_budget"
-        excluded = {profile: {"NativeProfileTests"}, schema: {"McpSchemaBudgetTests"}}
+        excluded = {profile: {"NativeProfileTests", "WindowsSelectionTests"}, schema: {"McpSchemaBudgetTests"}}
         row = dict(module=schema, tests_run=1, completed=1, failures=[], errors=[], skipped=[])
         with patch.object(runner, "discover_test_modules", return_value=[profile, schema]), \
                 patch.object(runner, "load_ci_excluded_classes", return_value=excluded), \

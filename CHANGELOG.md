@@ -2,6 +2,13 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.104.0 — Concurrent revisions and original document checks
+
+- Serialize PVsystCLI launches that share a Windows profile. Confirm the owned process tree has stopped before restoring selections. Unverified recovery records still require review.
+- Flag conflicting energized circuits and exclusive owner settlement terms in both design and rooftop inspections. Cite the competing documents and distinguish a known service deduction from an unknown net energy difference.
+- Read multiple inverter ratings on one line, distinguish document captions from malformed tables, and match recorder channels to their station legend. Check the declared MPPT counts against the wiring schedule.
+- Reject duplicate handover evidence or a document claimed by the wrong role. Remove redundant handover checks and fixtures.
+
 ## v0.103.0 — Fixed-tilt revisions and owner evidence
 
 - Check fixed ground sheds against native row geometry. Apply an explicit tilt increment to each documented roof orientation and keep authorized sensitivity studies separate from construction approval.

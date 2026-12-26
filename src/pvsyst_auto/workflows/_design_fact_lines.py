@@ -29,18 +29,60 @@ def pipe_letterhead(lines, known_labels):
         if line.count("|") < (1 if end else 2) or line.startswith("|") or line.endswith("|"):
             break
         cells = [part.strip().casefold() for part in line.split("|")]
+        prose = metadata and len(cells[-1].split()) >= 5 and cells[-1].endswith(".")
         if any(not part or re.fullmatch(r":?-{2,}:?", part) or part in known_labels for part in cells):
+            return 0
+        if any(re.fullmatch(r"[+-]?\d+(?:[.,]\d+)?", part) and not (prose and re.fullmatch(r"(?:19|20)\d\d", part))
+               for part in cells):
             return 0
         if set(cells) & {"model", "parameter", "field", "型号", "参数", "item", "equipment", "group", "condition",
                          "section", "string", "inverter", "mppt", "manufacturer", "value", "unit", "type", "grade"}:
             return 0
-        if not any(re.search(r"[a-z]\w*\s+[a-z0-9]", part) for part in cells):
+        caption = end and metadata and cells[0] in {"order", "survey", "notes", "issue", "revision"}
+        if not caption and not any(re.search(r"[a-z]\w*\s+[a-z0-9]", part) for part in cells):
             return 0
-        metadata |= bool(re.search(r"\b(?:project controls|issue|revision|release \d+|latitude|longitude|estimate|elevation|"
-                                   r"\d{1,2} [a-z]{3,9} \d{4})\b", line, re.I))
+        if not end and re.fullmatch(r"[a-z][a-z0-9-]*\d[a-z0-9-]*", cells[0]):
+            metadata = all(re.search(r"[a-z]", part) for part in cells[1:])
+        metadata |= bool(re.search(r"\b(?:project controls|purchase order|survey notes|issue|revision|release \d+|"
+                                   r"latitude|longitude|estimate|elevation|\d{1,2} [a-z]{3,9} \d{4})\b", line, re.I))
         widths.add(len(cells))
         end = number
     return end if metadata and len(widths) > 1 else 0
+
+
+def labelled_parts(line, known_label):
+    """Split only at a sentence boundary followed by another explicit field."""
+    start = 0
+    for boundary in re.finditer(r"[.;,]\s+(?=([^:=：;,]{1,110})[:=：]\s*\S)", line):
+        if known_label(boundary[1]):
+            yield line[start:boundary.start()]
+            start = boundary.end()
+    yield line[start:].removesuffix(".")
+
+
+def inverter_readings(label, field, value):
+    """Keep rating qualifiers local to their field and require the entire clause to match."""
+    if field == "inverter.nominal_ac_kw" and value.casefold().endswith(" per inverter"):
+        return [(field, value[:-len(" per inverter")])]
+    if field == "inverter.max_ac_kw":
+        match = re.fullmatch(r"(.+?) continuous(?:, no overload)?(?:\. Unity power factor)?", value, re.I)
+        if match:
+            return [(field, match[1])]
+    if label == "mppt voltage range":
+        match = re.fullmatch(r"(\d+(?:\.\d+)?) to (\d+(?:\.\d+)?) (k?V)", value, re.I)
+        if match:
+            return [("inverter.mppt_min_v", match[1] + match[3]), ("inverter.mppt_max_v", match[2] + match[3])]
+    if label == "output":
+        match = re.fullmatch(r"(\d+(?:\.\d+)? V) line-line, three phase, (\d+(?:\.\d+)? Hz)"
+                             r"(?:\. Transformerless)?(?:\. Grid matched at LV bus)?", value, re.I)
+        if match:
+            return [("inverter.ac_voltage_v", match[1]), ("inverter.frequency_hz", match[2])]
+    if field == "inverter.mppt_count":
+        match = re.fullmatch(r"(\d+)\. (one|two|three|four|\d+) direct string inputs? per MPPT in parallel, "
+                             r"one string per terminal", value, re.I)
+        if match:
+            count = {"one": "1", "two": "2", "three": "3", "four": "4"}.get(match[2].casefold(), match[2])
+            return [(field, match[1]), ("inverter.ports_per_mppt", count)]
 
 
 def check_pdf_matrix(header, rows):
@@ -53,7 +95,7 @@ def check_pdf_matrix(header, rows):
             raise ValueError(f"Ambiguous model/STC alignment at line {number}")
 
 
-def weather_header(raw: bytes) -> tuple[int, str]:
+def weather_header(raw: bytes, *, recorder_header=None) -> tuple[int, str]:
     stream = io.BytesIO(raw)
     for number in range(1, 201):
         line = stream.readline(65537)
@@ -79,9 +121,13 @@ def weather_header(raw: bytes) -> tuple[int, str]:
         labels = {cell.strip().casefold() for cell in cells}
         if not 2 <= len(cells) <= 128 or "" in labels or len(labels) != len(cells):
             raise ValueError("Weather CSV needs 2–128 distinct nonblank headers")
-        if {"stamp_start", "ghi_wm2", "dhi_wm2", "tair_c", "wind_ms"} <= labels:
+        if "interval_start" in labels and any(re.fullmatch(r"ch[0-9]+", name) for name in labels):
+            if text != recorder_header:
+                raise ValueError("Recorder channels need a matching station key with ordered columns and units")
             return number, text
-        if not ({"month", "day", "hour"} <= labels or labels & {"timestamp", "date", "datetime", "time"}):
+        if labels & {"stamp_start", "interval_start"} and {"ghi_wm2", "dhi_wm2", "tair_c", "wind_ms"} <= labels:
+            return number, text
+        if not ({"month", "day", "hour"} <= labels or labels & {"timestamp", "interval_start", "date", "datetime", "time"}):
             raise ValueError("Weather CSV header needs Month, Day and Hour or a timestamp column")
         if not labels & {"ghi", "dhi", "dni", "gpi", "tamb", "globhor", "diffhor"}:
             raise ValueError("Weather CSV header needs a weather column such as GHI or Tamb")

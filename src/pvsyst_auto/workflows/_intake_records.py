@@ -8,7 +8,7 @@ from decimal import Decimal
 from ._design_facts_extract import _DASHES, _Field, _NUMBER, _Record, _records
 from ._equipment_text import retired_sections, superseded
 from ._installation_evidence import installation_records
-from ._source_terms import term_records
+from ._source_terms import EFFECTIVE, term_records
 
 
 INTAKE_NUMERIC_FIELDS = {
@@ -145,12 +145,13 @@ def collect_records(block, source, effective, report):
 def _document_records(block, source, retired):
     lines = block.text.splitlines()
     group, equipment = source.entry.get("group"), source.entry.get("equipment")
+    dated = source.format != "csv" and EFFECTIVE.search(block.text)
     changed = False
     for number, raw in enumerate(lines, 1):
         text = raw.strip()
         if not text or number in retired:
             continue
-        if (status := _STATUS.search(text)) and _CIRCUIT.search(text) and not re.search(r"\b(?:socket|port)\b", text, re.I):
+        if not dated and (status := _STATUS.search(text)) and _CIRCUIT.search(text) and not re.search(r"\b(?:socket|port|input)\b", text, re.I):
             yield _Record("wiring_status", status[0].casefold(), block, number, group, equipment,
                           original=text, quantity_scope=_scope(text))
         if source.format == "csv" or text.startswith("|"):

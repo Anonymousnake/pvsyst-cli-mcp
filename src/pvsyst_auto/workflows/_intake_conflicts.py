@@ -3,34 +3,85 @@ from __future__ import annotations
 
 from collections import defaultdict
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+from itertools import combinations
 
 from ._design_facts_extract import _conflict, _key
 
 
+def _cite(fact):
+    source = fact["source"]
+    return f"{source['source_id']}, line {source['line']}"
+
+
 def _settlement_conflicts(report, boundaries):
+    projects = {fact["scope"].get("project") for fact in boundaries if "effective" not in fact["scope"]} - {None}
     terms = {}
     for fact in boundaries:
         scope = fact["scope"]
         if "account" not in scope:
             continue
-        key = _key(scope.get("group", "")), _key(scope["account"]), scope["period"]
-        terms.setdefault(key, {}).setdefault(fact["value"], fact)
-    for (_, _, period), alternatives in terms.items():
-        if len(alternatives) > 1:
-            records = list(alternatives.values())
-            account = records[0]["scope"]["account"]
-            _conflict(report, "settlement_boundary", records,
-                      f"Account {account}, {period}: equally effective terms pay gross upstream export before deductions "
-                      "or net downstream export after deductions. Obtain a signed settlement boundary and deduction order.")
+        project = scope.get("project") if "effective" in scope or len(projects) > 1 else None
+        key = _key(scope.get("group", "")), project, _key(scope["account"]), scope["period"], "effective" in scope
+        service = 0 if scope.get("service_included") else scope.get("service_kw")
+        if scope.get("deduct_service"):
+            service = "extra"
+        terms.setdefault(key, {}).setdefault((fact["value"], service), fact)
+    for alternatives in terms.values():
+        meters = {value for value, _ in alternatives}
+        rates = {service for _, service in alternatives if service is not None}
+        if 0 not in rates:
+            rates.discard("extra")
+        if len(meters) == 1 and len(rates) < 2:
+            continue
+        records = list(alternatives.values())
+        scope = records[0]["scope"]
+        details = []
+        for (value, service), fact in alternatives.items():
+            detail = f"{value} ({_cite(fact)})"
+            if fact["scope"].get("service_included"):
+                detail += ", service already included"
+            elif service == "extra":
+                detail += ", deduct station service"
+            elif service is not None:
+                detail += f", service {service:g} kW (line {fact['scope']['service_line']})"
+            details.append(detail)
+        _conflict(report, "settlement_boundary", records,
+                  f"Account {scope['account']}, {scope['period']}: incompatible settlement terms: {' versus '.join(details)}. "
+                  "Obtain a signed settlement boundary and deduction order.")
+
+
+def _inventory_conflicts(report, records):
+    for first, second in combinations(records, 2):
+        left, right = first["scope"], second["scope"]
+        differences = []
+        for unit in ("strings", "circuits", "terminals", "modules", "dc_kw"):
+            field = "energized_" + unit
+            if field in left and field in right and left[field] != right[field]:
+                differences.append(f"{left[field]} vs {right[field]} {'kWp' if unit == 'dc_kw' else unit}")
+        for live, off in ((left, right), (right, left)):
+            disconnected = set(off.get("disconnected_ids", ()))
+            if not live.get("coverage"):
+                disconnected.intersection_update(live.get("energized_ids", ()))
+            if disconnected:
+                differences.append(f"{', '.join(sorted(disconnected))} energized versus disconnected/locked open")
+        if differences:
+            _conflict(report, "wiring_status", [first, second],
+                      f"Effective {left['effective']}, {_cite(first)} and {_cite(second)} disagree on energized inventory: "
+                      f"{'; '.join(differences)}. Confirm the signed circuit states before modeling connected DC.")
 
 
 def _terminal_conflicts(report, statuses, summaries):
     states = {}
+    inventories = defaultdict(list)
     for fact in statuses:
         scope = fact["scope"]
+        if "effective" in scope:
+            inventories[_key(scope.get("group", "")), scope["effective"], scope.get("project")].append(fact)
         if "instant" in scope:
             key = _key(scope.get("group", "")), scope["instant"], scope.get("project")
             states.setdefault(key, []).append(fact)
+    for records in inventories.values():
+        _inventory_conflicts(report, records)
     registers = [fact for fact in summaries if "register" in fact["source"]]
     for (group, instant, project), records in states.items():
         live = {}

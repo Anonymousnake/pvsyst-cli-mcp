@@ -13,29 +13,26 @@ replaces. Non-Windows callers keep using ``subprocess.run`` directly.
 """
 from __future__ import annotations
 
-import codecs
 import ctypes
-import hashlib
 import locale
 import math
 import os
-import re
 import shutil
-import stat
 import subprocess
-import sys
 import tempfile
-import uuid
-import warnings
-import threading
 import time
-from contextvars import ContextVar
-from types import MappingProxyType
-from typing import NamedTuple
-from pvsyst_auto.native._budget import record_launch
+import uuid
 from contextlib import contextmanager
+from ctypes import wintypes
+from pathlib import Path
+
 from pvsyst_auto.native import _winlaunch_guard as _guard
-from pvsyst_auto.native._winlaunch_guard import NativeProcessNotStopped, _JobAccounting, _stop_job, _queue, LaunchQueue, WorkspaceSettingsError, _SUPPORTED, _profile_directory, _profile_ini, _profile_lock, _read_ini, _decode, _sections, _snapshot, _merge, _is_supported, _file_version
+from pvsyst_auto.native._budget import record_launch
+from pvsyst_auto.native._winlaunch_guard import (
+    NativeProcessNotStopped, _queue, LaunchQueue, WorkspaceSettingsError, _SUPPORTED, _profile_directory,
+    _profile_ini, _profile_lock, _read_ini, _decode, _sections, _snapshot, _merge, _is_supported, _file_version,
+    _replace_once as atomic_replace,
+)
 
 
 @contextmanager
@@ -48,11 +45,6 @@ def preserve_workspace_settings(executable: Path, *, restore: bool):
     with _guard.preserve_workspace_settings(executable, restore=restore):
         yield
 
-from ctypes import wintypes
-from pathlib import Path
-
-from pvsyst_auto.project.paths import atomic_replace
-
 # Desktop access without SWITCHDESKTOP (0x0100): we never switch the visible
 # desktop and never need to.
 _DESKTOP_ACCESS = 0x0001 | 0x0002 | 0x0040 | 0x0080
@@ -61,6 +53,7 @@ _CREATE_SUSPENDED = 0x00000004
 _EXTENDED_STARTUPINFO_PRESENT = 0x00080000
 # PROC_THREAD_ATTRIBUTE_HANDLE_LIST = ProcThreadAttributeValue(2, FALSE, TRUE, FALSE)
 _PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
+_PROC_THREAD_ATTRIBUTE_JOB_LIST = 0x0002000D
 _GENERIC_WRITE = 0x40000000
 _GENERIC_READ = 0x80000000
 _FILE_SHARE_RW = 0x00000003
@@ -72,8 +65,8 @@ _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 _WAIT_OBJECT_0 = 0
 _WAIT_TIMEOUT = 0x00000102
-_WAIT_FAILED = 0xFFFFFFFF
 _INFINITE = 0xFFFFFFFF
+_ERROR_ALREADY_EXISTS = 183
 # CreateFileW reports failure with INVALID_HANDLE_VALUE (-1), never with NULL.
 _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
@@ -92,9 +85,9 @@ _DACL_SECURITY_INFORMATION = 0x00000004
 
 _u = _k = _adv = None
 _CreateDesktopW = _CloseDesktop = _CreateProcessW = _CreateFileW = _CloseHandle = None
-_TerminateProcess = _WaitForSingleObject = _GetExitCodeProcess = _ResumeThread = None
+_WaitForSingleObject = _GetExitCodeProcess = _ResumeThread = None
 _QueryInformationJobObject = None
-_CreateJobObjectW = _SetInformationJobObject = _AssignProcessToJobObject = None
+_CreateJobObjectW = _SetInformationJobObject = None
 _TerminateJobObject = _InitializeProcThreadAttributeList = _UpdateProcThreadAttribute = None
 _DeleteProcThreadAttributeList = _GetProcessWindowStation = _GetUserObjectInformationW = None
 _SetUserObjectSecurity = _GetCurrentProcess = _LocalFree = _OpenProcessToken = None
@@ -192,9 +185,6 @@ if os.name == "nt":
     _CloseHandle = _k.CloseHandle
     _CloseHandle.argtypes = (wintypes.HANDLE,)
     _CloseHandle.restype = wintypes.BOOL
-    _TerminateProcess = _k.TerminateProcess
-    _TerminateProcess.argtypes = (wintypes.HANDLE, wintypes.UINT)
-    _TerminateProcess.restype = wintypes.BOOL
     _WaitForSingleObject = _k.WaitForSingleObject
     _WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
     _WaitForSingleObject.restype = wintypes.DWORD
@@ -210,9 +200,6 @@ if os.name == "nt":
     _SetInformationJobObject = _k.SetInformationJobObject
     _SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
     _SetInformationJobObject.restype = wintypes.BOOL
-    _AssignProcessToJobObject = _k.AssignProcessToJobObject
-    _AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
-    _AssignProcessToJobObject.restype = wintypes.BOOL
     _TerminateJobObject = _k.TerminateJobObject
     _TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
     _TerminateJobObject.restype = wintypes.BOOL
@@ -349,6 +336,46 @@ def _deny_window_creation(hdesk) -> None:
 
 
 
+class _JobAccounting(ctypes.Structure):
+    _fields_ = [("times", _LARGE_INTEGER * 4), ("page_faults", wintypes.DWORD),
+                ("total", wintypes.DWORD), ("active", wintypes.DWORD), ("terminated", wintypes.DWORD)]
+
+
+def _stop_job(handle, code):
+    """Require zero active processes; a signaled job is not an exit proof."""
+    if not _TerminateJobObject(handle, code):
+        return False
+    info = _JobAccounting()
+    deadline = time.monotonic() + 2
+    while _QueryInformationJobObject(handle, 1, ctypes.byref(info), ctypes.sizeof(info), None):
+        if not info.active:
+            return True
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.01)
+    return False
+
+
+def _wait_for_exit(handle, timeout_ms, attempt):
+    policy = attempt.owner.policy if attempt else None
+    poll = policy is not None and policy.cancel_event is not None
+    deadline = time.monotonic() + timeout_ms / 1000
+    remaining = timeout_ms
+    while True:
+        if poll:
+            attempt.check_cancel()
+        interval = min(remaining, int(policy.poll_interval_s * 1000)) if poll else remaining
+        result = _WaitForSingleObject(handle, interval)
+        if result == _WAIT_OBJECT_0:
+            return True
+        if result != _WAIT_TIMEOUT:
+            raise _fail("WaitForSingleObject")
+        if interval == remaining:
+            return False
+        if timeout_ms != _INFINITE:
+            remaining = max(0, math.ceil((deadline - time.monotonic()) * 1000))
+
+
 def run(argv: list[str], cwd, timeout, *,
         allow_window_creation: bool = True) -> subprocess.CompletedProcess[str]:
     """Launch ``argv`` on a private non-input desktop and reap its owned tree.
@@ -366,10 +393,6 @@ def run(argv: list[str], cwd, timeout, *,
     """
     if os.name != "nt":
         raise OSError("_winlaunch requires Windows")
-    # The extracted process guard retains these Win32 patch points without a cycle.
-    _guard._TerminateJobObject = _TerminateJobObject
-    _guard._WaitForSingleObject = _WaitForSingleObject
-    _guard._QueryInformationJobObject = _QueryInformationJobObject
     argv = [str(item) for item in argv]
     work_dir = None if cwd is None else os.fsdecode(os.fspath(cwd))
     if timeout is None:
@@ -390,7 +413,8 @@ def run(argv: list[str], cwd, timeout, *,
     out_path = os.path.join(tmpdir, "stdout")
     err_path = os.path.join(tmpdir, "stderr")
     hdesk = hjob = hproc = hthread = None
-    assigned = tree_stopped = False
+    attempt = _queue.get()
+    selection = attempt.selection if attempt else None
     hout = herr = hnin = None
     attr = None
     try:
@@ -404,9 +428,13 @@ def run(argv: list[str], cwd, timeout, *,
         if not allow_window_creation:
             _deny_window_creation(hdesk)
 
-        hjob = _CreateJobObjectW(None, None)
+        job_name = _guard._job_name(attempt.attempt_id) if selection and selection.journal else None
+        ctypes.set_last_error(0)
+        hjob = _CreateJobObjectW(None, job_name)
         if not hjob:
             raise _fail("CreateJobObjectW")
+        if job_name and ctypes.get_last_error() == _ERROR_ALREADY_EXISTS:
+            raise WorkspaceSettingsError("PVsystCLI job already exists; refusing to attach")
         limits = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
         limits.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         if not _SetInformationJobObject(hjob, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -422,19 +450,19 @@ def run(argv: list[str], cwd, timeout, *,
         hnin = _open_file("NUL", _GENERIC_READ, _OPEN_EXISTING, sa, "CreateFileW(stdin)")
 
         size = ctypes.c_size_t(0)
-        _InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(size))
+        _InitializeProcThreadAttributeList(None, 2, 0, ctypes.byref(size))
         if not size.value:
             raise _fail("InitializeProcThreadAttributeList(size)")
         attr_buffer = ctypes.create_string_buffer(size.value)
         raw_attr = ctypes.cast(attr_buffer, ctypes.c_void_p)
-        if not _InitializeProcThreadAttributeList(raw_attr, 1, 0, ctypes.byref(size)):
+        if not _InitializeProcThreadAttributeList(raw_attr, 2, 0, ctypes.byref(size)):
             raise _fail("InitializeProcThreadAttributeList")
         attr = raw_attr
         handles = (wintypes.HANDLE * 3)(hnin, hout, herr)
-        if not _UpdateProcThreadAttribute(attr, 0, _PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                                          ctypes.cast(handles, ctypes.c_void_p),
-                                          ctypes.sizeof(handles), None, None):
-            raise _fail("UpdateProcThreadAttribute")
+        jobs = (wintypes.HANDLE * 1)(hjob)
+        for kind, values in ((_PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles), (_PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs)):
+            if not _UpdateProcThreadAttribute(attr, 0, kind, values, ctypes.sizeof(values), None, None):
+                raise _fail("UpdateProcThreadAttribute")
 
         siex = _STARTUPINFOEXW()
         siex.StartupInfo.cb = ctypes.sizeof(_STARTUPINFOEXW)
@@ -447,7 +475,6 @@ def run(argv: list[str], cwd, timeout, *,
         pi = _PROCESS_INFORMATION()
         command_line = ctypes.create_unicode_buffer(subprocess.list2cmdline(argv))
         flags = _EXTENDED_STARTUPINFO_PRESENT | _CREATE_SUSPENDED
-        attempt = _queue.get()
         if attempt:
             attempt.check_cancel("workspace settings")
         created = _CreateProcessW(
@@ -456,59 +483,41 @@ def run(argv: list[str], cwd, timeout, *,
         if not created:
             raise _fail("CreateProcessW")
         hproc, hthread = pi.hProcess, pi.hThread
-        # Parent copies no longer needed; the child holds its own.
-        _CloseHandle(hout); hout = None
-        _CloseHandle(herr); herr = None
-        _CloseHandle(hnin); hnin = None
-
-        if not _AssignProcessToJobObject(hjob, hproc):
-            raise _fail("AssignProcessToJobObject")
-        assigned = True
-        if attempt:
-            attempt.check_cancel("workspace settings")
-        if _ResumeThread(hthread) == 0xFFFFFFFF:
-            raise _fail("ResumeThread")
-
-        record_launch(argv[1:])
-        wait = _WaitForSingleObject(hproc, timeout_ms)
-        if wait == _WAIT_FAILED:
-            raise _fail("WaitForSingleObject")
-        timed_out = wait == _WAIT_TIMEOUT
-        code = wintypes.DWORD(0)
-        _GetExitCodeProcess(hproc, ctypes.byref(code))
-        # Reap only our owned subtree; never touch processes by image name.
-        tree_stopped = _stop_job(hjob, 1 if timed_out else 0)
-        if not tree_stopped or _WaitForSingleObject(hproc, 2000) != _WAIT_OBJECT_0:
-            raise NativeProcessNotStopped("Could not confirm that the PVsystCLI process tree stopped")
+        resumed = exited = False
+        try:
+            if selection:
+                attempt.selection = None
+            _CloseHandle(hout); hout = None
+            _CloseHandle(herr); herr = None
+            _CloseHandle(hnin); hnin = None
+            if selection:
+                selection.verify(selection.initial)
+            if attempt:
+                attempt.check_cancel("workspace settings")
+            if _ResumeThread(hthread) == 0xFFFFFFFF:
+                raise _fail("ResumeThread")
+            resumed = True
+            record_launch(argv[1:])
+            exited = _wait_for_exit(hproc, timeout_ms, attempt)
+            code = wintypes.DWORD()
+            if exited and not _GetExitCodeProcess(hproc, ctypes.byref(code)):
+                raise _fail("GetExitCodeProcess")
+        finally:
+            if not _stop_job(hjob, 0 if exited else 1) or _WaitForSingleObject(hproc, 2000) != _WAIT_OBJECT_0:
+                raise NativeProcessNotStopped("Could not confirm that the PVsystCLI process tree stopped")
+            if selection:
+                selection.restore(argv, launched=resumed)
         stdout = _read_stream(out_path)
         stderr = _read_stream(err_path)
-        if timed_out:
+        if not exited:
             raise subprocess.TimeoutExpired(argv, timeout, output=stdout, stderr=stderr)
         return subprocess.CompletedProcess(argv, int(code.value), stdout, stderr)
     finally:
-        stopped = True
-        for handle in (hout, herr, hnin):
+        for handle in (hout, herr, hnin, hthread, hproc, hjob):
             if handle:
                 _CloseHandle(handle)
-        if hthread:
-            _CloseHandle(hthread)
-        if hproc:
-            # No-op if it already exited; kills a child left suspended by a
-            # failed assign/resume step.
-            _TerminateProcess(hproc, 1)
-            stopped = _WaitForSingleObject(hproc, 2000) == _WAIT_OBJECT_0
-            _CloseHandle(hproc)
-        if hjob:
-            if assigned and not tree_stopped:
-                stopped = _stop_job(hjob, 1) and stopped
-            _CloseHandle(hjob)  # last handle close -> KILL_ON_JOB_CLOSE reaps stragglers
         if attr:
             _DeleteProcThreadAttributeList(attr)
         if hdesk:
             _CloseDesktop(hdesk)
         shutil.rmtree(tmpdir, ignore_errors=True)
-        if not stopped:
-            raise NativeProcessNotStopped("Could not confirm that PVsystCLI stopped; workspace settings were not restored")
-
-
-# --------------------------------------------------------------------- PVsystCLI workspace INI preservation

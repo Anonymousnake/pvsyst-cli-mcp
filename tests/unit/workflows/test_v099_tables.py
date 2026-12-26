@@ -156,6 +156,8 @@ Net efficiency, % at nominal DC:
                     "Thermal loss coefficient 21 W/(m2 K), wind coefficient zero.\n")
         dated = "XY-7 | electrical specification | 19 January 2022\nLower depot | utility records office\n"
         for text, accepted in ((metadata, True), (dated, True), ("Code | Revision | Price\nA7 | C | 120 | 240\n", False),
+                               ("AR34 | Eastern Field | Park Electric\nSurvey | issued\n", True),
+                               ("AR34 | Eastern Field | Park Electric\nSolar panel | 120\n", False),
                                ("Model | Pmax_W | Voc_V\nB9 | 410\n", False),
                                ("|Title | First | Last|\n|Data | 14 | 21 | 23|\n", False)):
             with self.subTest(text=text), tempfile.TemporaryDirectory() as directory:
@@ -170,6 +172,47 @@ Net efficiency, % at nominal DC:
                     self.assertEqual(block.text, text)
                     self.assertEqual(source.metadata()["revision"], "D")
                     self.assertEqual(source.sha256, hashlib.sha256(text.encode()).hexdigest())
+
+    def test_pipe_note_ends_a_document_table_but_cannot_excuse_a_short_csv_row(self):
+        text = "Field | Value | Unit\nTilt | 19 | deg\nNote: preliminary | do not use for construction\n"
+        report, facts = self.resolve(("txt", text))
+        self.assertFalse(report["issues"], report["issues"])
+        self.assertEqual(facts["tilt"]["value"], 19)
+        report, facts = self.resolve(("csv", text.replace(" | ", ",")))
+        self.assertIn("width mismatch", report["issues"][0]["message"])
+        self.assertNotIn("tilt", facts)
+
+    def test_single_line_agrees_with_physical_tracker_register_and_exact_ratings(self):
+        topology = "Inverter count: 12. MPPT per inverter: 7. Parallel strings per MPPT: 2. Modules per string: 17."
+        ratings = "Nominal AC power: 100000 W per inverter. Maximum active power: 100.5 kW continuous, no overload. Unity power factor."
+        text = ("AR34 | Eastern Field | Park Electric\nnew_design | ground PV | 2023 | Use the reserved equipment and circuits.\n"
+                f"Module model: Sun-4.8. Inverter model: Grid-100.\n{topology}\nModule STC power: 480 W.\n{ratings}\n")
+        wiring = "inverter,mppt,strings,modules_per_string\n" + "".join(
+            f"INV-{unit},{tracker},2,17\n" for unit in range(12) for tracker in range(1, 8))
+        report, facts = self.resolve(("txt", text), ("csv", wiring))
+        self.assertFalse(report["issues"], report["issues"])
+        for name, expected in {"module.model": "Sun-4.8", "inverter.model": "Grid-100", "used_mppt_count": 84,
+                               "string_count": 168, "module_count": 2856, "target_dc_kw": 1370.88,
+                               "inverter.total_nominal_ac_kw": 1200, "inverter.max_ac_kw": 100.5}.items():
+            self.assertEqual(facts[name]["value"], expected, name)
+        self.assertEqual(facts["inverter.nominal_ac_kw"]["raw_unit"], "W")
+        for name, number, original in (("used_mppts_per_inverter", 4, topology), ("inverter.max_ac_kw", 6, ratings)):
+            source = facts[name]["source"]
+            self.assertEqual((source["line"], source["text"]), (number, original))
+        mismatched = wiring.replace("INV-0,7,", "INV-1,8,")
+        report, _ = self.resolve(("txt", text), ("csv", mismatched))
+        self.assertTrue(report["conflicts"], report["issues"])
+        report, facts = self.resolve(("txt", text + "Maximum active power: 106 kW.\n"))
+        self.assertIn("inverter.max_ac_kw", {item["field"] for item in report["conflicts"]})
+        self.assertNotIn("inverter.max_ac_kw", facts)
+
+    def test_compound_lines_do_not_hide_invalid_or_conflicting_counts(self):
+        for value in ("12.5", "12 or 13", "12. Inverter count: 13"):
+            with self.subTest(value=value):
+                report, facts = self.resolve(("txt", f"Inverter count: {value}. Modules per string: 17."))
+                self.assertTrue(report["issues"])
+                self.assertNotIn("inverter_count", facts)
+                self.assertEqual(facts["modules_per_string"]["value"], 17)
 
     def test_shared_module_limits_have_their_own_lines_and_no_implicit_broadcast(self):
         text = """Parameter               ND-1A    ND-1B

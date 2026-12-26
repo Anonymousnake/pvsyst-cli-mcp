@@ -13,7 +13,9 @@ from itertools import islice
 from pathlib import Path
 
 from pvsyst_auto.components.store import ComponentStore
-from pvsyst_auto.workflows._design_fact_lines import check_pdf_matrix, pipe_letterhead, repeated_assignment, weather_header
+from pvsyst_auto.workflows._design_fact_lines import (
+    check_pdf_matrix, inverter_readings, labelled_parts, pipe_letterhead, repeated_assignment,
+)
 from pvsyst_auto.workflows._design_facts_geo import (
     dxf_source_blocks, extract_pdf_page_text, parse_scoped_sld,
 )
@@ -23,7 +25,7 @@ from pvsyst_auto.workflows._equipment_text import context_rows, retired_sections
 from pvsyst_auto.workflows._equipment_catalog import model_code
 from pvsyst_auto.workflows._pv_fact_tables import converter_cells, model_matrix, pv_cells
 from pvsyst_auto.workflows._schedule_csv import read_csv_rows
-from pvsyst_auto.workflows._weather_csv_routing import classify_csv_entry
+from pvsyst_auto.workflows._weather_csv_routing import classify_csv_entry, weather_csv_info
 from pvsyst_auto.workflows._equipment_tables import ModelColumnError, long_field, matrix_field, model_columns, table_style
 from pvsyst_auto.workflows.attachments import (
     SourceBlock as _Block, image_excerpts, project_blocks, read_attachment, spreadsheet,
@@ -78,11 +80,11 @@ _FIELDS = {
     "uniform_strings": _Field("", 0, 1, ("equal string lengths", "等长组串"), True),
     "modules_per_string": _Field("", 1, 200, ("modules per string", "module series count", "modules in series", "series modules", "每串组件数"), True),
     "strings_per_inverter": _Field("", 1, 100000, ("strings per inverter", "strings per converter", "strings/inverter"), True),
-    "used_mppts_per_inverter": _Field("", 1, 256, ("used mppts per inverter", "used trackers per inverter"), True),
+    "used_mppts_per_inverter": _Field("", 1, 256, ("mppt per inverter", "mppts per inverter", "used mppts per inverter", "used trackers per inverter"), True),
     "string_count": _Field("", 1, 3_200_000, ("string count", "total strings", "number of strings", "组串数"), True),
     "inverter_count": _Field("", 1, 320_000, ("inverter count", "number of inverters", "逆变器数量"), True),
     "used_mppt_count": _Field("", 1, 3_200_000, ("used mppts", "connected mppts", "已接入mppt数", "使用mppt数"), True),
-    "strings_per_mppt": _Field("", 1, 100_000, ("strings per mppt", "每路mppt串数"), True),
+    "strings_per_mppt": _Field("", 1, 100_000, ("strings per mppt", "parallel strings per mppt", "每路mppt串数"), True),
     "module.pnom_wp": _Field("Wp", 1, 5000, ("module stc power", "module nominal power", "nominal maximum power", "maximum power at stc", "pmax at stc", "nominal max. power", "pnom", "组件额定功率")),
     "module.vmp_v": _Field("V", 0.1, 2000, ("vmp", "vmpp", "voltage at maximum power", "maximum power voltage", "opt. operating voltage")),
     "module.voc_v": _Field("V", 0.1, 2000, ("voc", "open circuit voltage", "open-circuit voltage")),
@@ -150,6 +152,18 @@ def _key(value: str) -> str:
 _LABELS = {alias: field for field, aliases in _TEXT_FIELDS.items() for alias in (field, *aliases)}
 _LABELS.update({alias: field for field, desc in _FIELDS.items() for alias in (field, *desc.labels)})
 _LABELS.update({'station strings': 'string_count', 'plant total strings': 'string_count',
+                'nominal ac active power': 'inverter.nominal_ac_kw', 'rated ac active power': 'inverter.nominal_ac_kw',
+                'maximum ac active power': 'inverter.max_ac_kw', 'maximum active power': 'inverter.max_ac_kw',
+                'maximum apparent power': 'inverter.max_apparent_kva', 'maximum ac apparent power': 'inverter.max_apparent_kva',
+                'independent mppt count': 'inverter.mppt_count', 'inputs per mppt': 'inverter.ports_per_mppt',
+                'independent mppts per inverter': 'inverter.mppt_count', 'string sockets per tracker': 'inverter.ports_per_mppt',
+                'dc absolute maximum': 'inverter.max_dc_voltage_v', 'absolute maximum dc voltage': 'inverter.max_dc_voltage_v',
+                'nominal input': 'inverter.reference_dc_v', 'start-up': 'inverter.start_voltage_v',
+                'maximum operating current per mppt': 'inverter.mppt_max_operating_current_a',
+                'maximum short circuit current per mppt': 'inverter.mppt_max_short_circuit_current_a',
+                'terminal rating': 'inverter.port_max_operating_current_a', 'maximum connected dc': 'inverter.max_connected_kwp',
+                'total dc operating limit': 'inverter.unit_max_operating_current_a',
+                'total short circuit limit': 'inverter.unit_max_short_circuit_current_a',
                 'maximum continuous active power': 'inverter.max_ac_kw', 'continuous active ceiling': 'inverter.max_ac_kw'})
 _TOPOLOGY = {"module_count", "modules_per_string", "string_count", "inverter_count", "used_mppt_count",
              "strings_per_mppt", "strings_per_inverter", "used_mppts_per_inverter"}
@@ -246,7 +260,7 @@ def _checked_sha256(raw, entry):
     return actual
 
 
-def _read_source(workspace, entry, report):
+def _read_source(workspace, entry, report, *, documents=()):
     if entry.get("path"):
         entry = {**entry, "path": entry["path"].replace("\\", "/")}
     ext = "text" if entry.get("path") is None else Path(entry.get("path")).suffix.lower().lstrip(".")
@@ -260,7 +274,7 @@ def _read_source(workspace, entry, report):
         path, raw = None, entry.get("text").encode("utf-8")
     digest = _checked_sha256(raw, entry)
     if ext == "csv" and entry.get("kind", "design") == "design":
-        entry = classify_csv_entry(entry, path, raw, workspace)
+        entry = classify_csv_entry(entry, path, raw, workspace, documents=documents)
     source = _Source(entry, digest, ext)
     summary = {"id": entry["id"], "sha256": source.sha256, "bytes": len(raw), "kind": entry.get("kind"),
                "format": ext, **source.metadata()}
@@ -287,9 +301,8 @@ def _read_source(workspace, entry, report):
     if ext == "csv" and entry.get("kind") == "weather":
         if path.parent != (workspace.resolve() / "Meteo"):
             raise ValueError("Use a workspace-relative weather source path such as Meteo/weather.csv")
-        number, header = weather_header(raw)
-        summary.update(header=header[:1000], header_line=number)
-        return source, [_WeatherFile(path.name, line=number)]
+        summary.update(weather_csv_info(path, raw, documents))
+        return source, [_WeatherFile(path.name, line=summary["header_line"])]
     if meter_csv:
         with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8-sig", newline="") as stream:
             blocks = _meter_csv_blocks(stream, summary, report)
@@ -732,11 +745,20 @@ def _text_table(rows, source, block, report):
     yield from records
 
 
+def _known_label(label):
+    return _LABELS.get(_key(_split_label(label)[0]))
+
+
 def _labelled_records(row, block, number, group, equipment, following=""):
     label, unit = _split_label(row[1])
     value = row[2].strip()
     label_key = _key(label)
     field = _LABELS.get(label_key)
+    if readings := inverter_readings(label_key, field, value):
+        for name, reading in readings:
+            yield _Record(name, _add_unit(reading, unit), block, number, group, equipment, original=row[0],
+                          rating_evidence=(("original_label", row[0]),))
+        return
     if field == "weather.altitude" and (not unit or _key(unit) == "m"):
         for continuation in ("", "\n" + following):
             if height := _SITE_ELEVATION.fullmatch((value + continuation).translate(_DASHES)):
@@ -770,6 +792,8 @@ def _source_records(block, source, ext, report=None):
         return
     consumed = set()
     lines = block.text.splitlines()
+    if ext in {"txt", "text", "md"}:
+        lines = ["" if "|" in line and re.match(r"\s*(?:notes?|remarks?)\s*[:：]", line, re.I) else line for line in lines]
     if ext in {"pdf", "text", "txt", "md"} and source.get("kind") in {"datasheet", "design", "schedule"}:
         for cell in converter_cells(lines, block.line_numbers if isinstance(block, _PdfPage) else None):
             yield _cell_record(cell, block, source)
@@ -833,7 +857,15 @@ def _source_records(block, source, ext, report=None):
                               feeder=feeder, original=line if feeder else None)
         elif row := _ROW.fullmatch(line):
             following = lines[number] if number < len(lines) and not isinstance(block, _PdfPage) else ""
-            yield from _labelled_records(row, block, number, group, source.get("equipment"), following)
+            field = _known_label(row[1])
+            compound = field in _FIELDS or field in {"module.model", "inverter.model"} or _key(row[1]) in {"mppt voltage range", "output"}
+            parts = labelled_parts(line, _known_label) if compound else [line]
+            for part in parts:
+                clause = row if part == line else _ROW.fullmatch(part)
+                if not clause:
+                    raise ValueError(f"Missing labelled value at line {number}")
+                for record in _labelled_records(clause, block, number, group, source.get("equipment"), following):
+                    yield replace(record, original=line) if part != line else record
         elif note := _SERIES_NOTE.fullmatch(line.translate(_DASHES)):
             yield _Record("modules_per_string", note[1], block, number, group, source.get("equipment"))
     if table:
