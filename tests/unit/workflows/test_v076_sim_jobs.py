@@ -23,6 +23,16 @@ SIM = "pvsyst_run_simulation"
 HOUSE = "pvsyst_run_house_task"
 
 
+def _wait_for_job(workspace, poll, job_id, *, timeout=5, **kwargs):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        result = poll(workspace, job_id=job_id, **kwargs)
+        if result["job_status"] not in registry.ACTIVE:
+            return result
+        time.sleep(0.01)
+    raise AssertionError(f"Timed out waiting on {job_id}")
+
+
 def _child_submit(workspace, ready, release, reply):
     """A second server process, with no PVsyst client or native process."""
     def runner():
@@ -35,13 +45,9 @@ def _child_submit(workspace, ready, release, reply):
     reply.send(result)
     reply.close()
     release.wait(15)
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        record = poll_sim_job(workspace, tool_name=SIM, job_id=result["job_id"])
-        if record["job_status"] == "completed":
-            return
-        time.sleep(0.01)
-    raise AssertionError("Background job did not finish")
+    record = _wait_for_job(workspace, poll_sim_job, result["job_id"], tool_name=SIM)
+    if record["job_status"] != "completed":
+        raise AssertionError(f"Unexpected job status: {record['job_status']}")
 
 
 class SimJobTests(unittest.TestCase):
@@ -58,13 +64,7 @@ class SimJobTests(unittest.TestCase):
         return poll_sim_job(self.ws, tool_name=tool, job_id=job["job_id"])
 
     def terminal(self, job, *, tool=SIM):
-        limit = time.monotonic() + 5
-        while time.monotonic() < limit:
-            result = self.poll(job, tool=tool)
-            if result["job_status"] not in registry.ACTIVE:
-                return result
-            time.sleep(0.01)
-        self.fail(f"Timed out waiting on {job['job_id']}")
+        return _wait_for_job(self.ws, poll_sim_job, job["job_id"], tool_name=tool)
 
     def record_path(self, job):
         return self.ws / ".pvsyst_mcp_jobs" / job["job_id"] / "job.json"

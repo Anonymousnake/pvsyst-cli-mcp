@@ -22,14 +22,8 @@ from pvsyst_auto.project.tracking import _decimal, _require_scope
 from pvsyst_auto.project.transactions import run_new_variant_transaction
 from pvsyst_auto.validation import NATIVE_TEXT, NATIVE_TEXT_OR_SEED, TEXT_LABEL
 from pvsyst_auto.energy._system_controls import (
-    _HEX_FLAG, _apply_system_fields, _system_eol_indent, _step_limit, _native_parse, _TEMP_FIELDS,
-    _TEMP_KNOWN, _TEMP_FLAGS, _temp_limit, _read_inverter_temp, inverter_temperature_state,
-    replace_inverter_temperature, _PF_FIELDS, _PF_KNOWN, _PF_BITS, _PNOM_BITS, _tan, _read_pf,
-    power_factor_state, replace_power_factor, _AUX_POWER_FIELDS, _AUX_PROFILE_FIELDS, _AUX_OWNED,
-    _AUX_STEPS, _coupled_p50, _profile_family, _read_aux, auxiliary_state, replace_auxiliaries,
-    _PWR_COMMON, _PWR_PF_OWN, _PWR_GRID_OWN, _PWR_ORDER, _PWR_PF_BITS, _PWR_PF_MODE_BITS, _PWR_LEGAL,
-    _pwr_owning, _masked_view, _own_lines, _coupling, _pwr_parts, power_controls_state,
-    replace_power_controls,
+    _HEX_FLAG, auxiliary_state, inverter_temperature_state, power_controls_state, power_factor_state,
+    replace_auxiliaries, replace_inverter_temperature, replace_power_controls, replace_power_factor,
 )
 
 
@@ -143,7 +137,7 @@ def ac_cabling_state(lines):
         if state['mode'] == 'active' and sub.one('ACWireNoSect')[1] != section_index(state['section']):
             raise ValueError('ACWireNoSect differs from the inverter cable. Reapply the AC section on a new variant')
         return state
-    except (ValueError, TypeError, KeyError, StopIteration) as exc:
+    except ValueError as exc:
         return {"mode": "unsupported", "issues": [str(exc)]}
 
 
@@ -178,17 +172,16 @@ def create_ac_cabling_variant(store, *, project, source_variant, new_variant, ac
         if metal not in METALS or section not in SECTIONS:
             raise ValueError("Use recorded native metal and standard section identifiers")
         newline = "\r\n" if "\r\n" in text else "\n"
+        flag_index = main.one("Flags")[0]
         edits = [
-            (main.one("Flags")[0], main.one("Flags")[0] + 1, [replace_value(lines[main.one("Flags")[0]], "$01B00400")]),
+            (flag_index, flag_index + 1, [replace_value(lines[flag_index], "$01B00400")]),
             *ac_subarray_edits(lines, sub, length, section),
         ]
         if state["mode"] == "active":
             idx = main.one("ACWireMetal")[0]
             edits.append((idx, idx + 1, [replace_value(lines[idx], metal)]))
         else:
-            anchor_field = next((k for k in ("UFAverEffic", "MVNbTransfos", "Flags2", "Flags") if k in main.fields), None)
-            if anchor_field is None:
-                raise ValueError("Main array lacks an anchor field for AC cable declarations")
+            anchor_field = "UFAverEffic" if "UFAverEffic" in main.fields else "MVNbTransfos"
             idx = main.one(anchor_field)[0] + 1
             indent = re.match(r"\s*", lines[idx - 1]).group(0)
             edits.append((idx, idx, [f"{indent}{k}={v}{newline}" for k, v in (("ACWireNoSect", "0"), ("ACWireLength", "0.0"), ("ACWireMetal", metal))]))

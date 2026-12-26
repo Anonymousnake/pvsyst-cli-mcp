@@ -5,7 +5,7 @@ import math
 from typing import Any
 
 from pvsyst_auto._accel import require_rust_core
-from pvsyst_auto.validation import pos_finite as _pos_finite
+from pvsyst_auto.validation import is_finite_number, pos_finite as _pos_finite
 
 _EG_SI_EV = 1.12
 
@@ -164,7 +164,7 @@ def resolve_ond_thermal_derating(
 
     def _temp(key: str, default: float) -> float:
         raw = thermal_derating.get(key, default)
-        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
+        if not is_finite_number(raw):
             raise ValueError(f"thermal_derating.{key} must be a finite number")
         val = float(raw)
         if not -20.0 <= val <= 100.0:
@@ -174,7 +174,7 @@ def resolve_ond_thermal_derating(
     tp_nom = _temp("tp_nom_c", 45.0)
     tp_lim1 = _temp("tp_lim1_c", tp_nom + 10.0)
     tp_lim_abs = _temp("tp_lim_abs_c", tp_lim1 + 10.0)
-    if not (tp_nom < tp_lim1 < tp_lim_abs) or not (round(tp_nom, 1) < round(tp_lim1, 1) < round(tp_lim_abs, 1)):
+    if not round(tp_nom, 1) < round(tp_lim1, 1) < round(tp_lim_abs, 1):
         raise ValueError("thermal_derating requires tp_nom_c < tp_lim1_c < tp_lim_abs_c at 0.1 degC resolution")
 
     p_lim1 = (
@@ -195,7 +195,7 @@ def resolve_ond_thermal_derating(
         tp_max = _temp("tp_max_c", 25.0)
     else:
         tp_max = min(25.0, tp_nom - 10.0) if overload_enabled else tp_nom
-    if overload_enabled and (tp_max >= tp_nom or round(tp_max, 1) >= round(tp_nom, 1)):
+    if overload_enabled and round(tp_max, 1) >= round(tp_nom, 1):
         raise ValueError("thermal_derating.tp_max_c must be < tp_nom_c at 0.1 degC resolution when PMaxOUT > PNomConv")
 
     extra_flags = 0x00080000  # Bit 19: HasTempLimitation
@@ -271,7 +271,7 @@ def _parse_iec61853_matrix(raw_matrix: Any) -> list[tuple[float, float, float, f
         else:
             raise ValueError(f"iec61853_matrix[{idx}] must be a dict or [g_wm2, temp_c, pmp_w(, vmp_v, imp_a)]")
         for label, val in (("g_wm2", g_raw), ("temp_c", t_raw), ("pmp_w", p_raw)):
-            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            if not is_finite_number(val):
                 raise ValueError(f"iec61853_matrix[{idx}].{label} must be a finite number")
         g, t, p = float(g_raw), float(t_raw), float(p_raw)
         if not 20.0 <= g <= 1500.0:
@@ -280,16 +280,10 @@ def _parse_iec61853_matrix(raw_matrix: Any) -> list[tuple[float, float, float, f
             raise ValueError(f"iec61853_matrix[{idx}].temp_c must be in [-40, 100] degC")
         if p <= 0.0:
             raise ValueError(f"iec61853_matrix[{idx}].pmp_w must be positive")
-        vo = io = None
-        if v_raw is not None:
-            if isinstance(v_raw, bool) or not isinstance(v_raw, (int, float)) or not math.isfinite(float(v_raw)) or float(v_raw) <= 0.0:
-                raise ValueError(f"iec61853_matrix[{idx}].vmp_v must be a positive finite number")
-            vo = float(v_raw)
-        if i_raw is not None:
-            if isinstance(i_raw, bool) or not isinstance(i_raw, (int, float)) or not math.isfinite(float(i_raw)) or float(i_raw) <= 0.0:
-                raise ValueError(f"iec61853_matrix[{idx}].imp_a must be a positive finite number")
-            io = float(i_raw)
-        parsed.append((g, t, p, vo, io))
+        for label, value in (("vmp_v", v_raw), ("imp_a", i_raw)):
+            if value is not None and (not is_finite_number(value) or value <= 0):
+                raise ValueError(f"iec61853_matrix[{idx}].{label} must be a positive finite number")
+        parsed.append((g, t, p, None if v_raw is None else float(v_raw), None if i_raw is None else float(i_raw)))
     return parsed
 
 
@@ -324,9 +318,9 @@ def fit_single_diode_iec61853_lm(
     for name, val in (
         ("mu_isc_a_per_c", mu_isc_a_per_c), ("mu_gamma_init", mu_gamma_init), ("rp_exp", rp_exp),
     ):
-        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+        if not is_finite_number(val):
             raise ValueError(f"{name} must be a finite number")
-    if mu_pmp_pct_per_c is not None and (isinstance(mu_pmp_pct_per_c, bool) or not isinstance(mu_pmp_pct_per_c, (int, float)) or not math.isfinite(float(mu_pmp_pct_per_c))):
+    if mu_pmp_pct_per_c is not None and not is_finite_number(mu_pmp_pct_per_c):
         raise ValueError("mu_pmp_pct_per_c must be a finite number")
     r_sh_init = _pos_finite(r_sh_init, "r_sh_init")
     gamma_init = _pos_finite(gamma_init, "gamma_init")
@@ -337,11 +331,11 @@ def fit_single_diode_iec61853_lm(
         raise ValueError("max_iter must be an integer in 1..500")
     pts = _parse_iec61853_matrix(iec61853_matrix)
     params, metrics, iters, conv, per_pt = require_rust_core().fit_single_diode_iec61853_lm_rs(
-        float(voc_stc), float(isc_stc), float(vmp_stc), float(imp_stc), int(n_cells_s),
+        voc_stc, isc_stc, vmp_stc, imp_stc, n_cells_s,
         float(mu_isc_a_per_c), pts,
         None if mu_pmp_pct_per_c is None else float(mu_pmp_pct_per_c),
-        float(r_sh_init), float(gamma_init), float(rs_init), float(mu_gamma_init),
-        float(rp_exp), float(eg_ev), int(max_iter), float(tol),
+        r_sh_init, gamma_init, rs_init, float(mu_gamma_init),
+        float(rp_exp), eg_ev, max_iter, tol,
     )
     rs_v, r_sh_v, rp_0_v, rp_exp_v, gamma_v, mg_v, i_0_v = params
     rmse_pct, max_abs_pct, stc_err_pct = metrics

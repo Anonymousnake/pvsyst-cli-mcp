@@ -36,7 +36,7 @@ from pvsyst_auto.components.editor import (
     replace_value,
 )
 from pvsyst_auto.native.builtin_btr import list_builtin_btr_entries, lookup_builtin_btr, parse_btr_electrical
-from pvsyst_auto.project.paths import is_reparse_point, project_name, project_path, replace_checked, variant_id, workspace_state_dir, write_json
+from pvsyst_auto.project.paths import is_reparse_point, project_name, project_path, publish_new, replace_checked, variant_id, workspace_state_dir, write_json
 KINDS = {
     "PAN": ("PVmodules", "PVModules", "pvModule"),
     "OND": ("Inverters", "Inverters", "pvGInverter"),
@@ -431,9 +431,8 @@ class ComponentStore(ComponentInspectionMixin):
         path.parent.mkdir(parents=True, exist_ok=True)
         if any(p.name.casefold() == name.casefold() for p in path.parent.iterdir()):
             raise FileExistsError(name)
-        with path.open("xb") as stream:
-            stream.write(data)
-        out = {"name": name, "type": kind, "format": result["format"], "sha256": hashlib.sha256(data).hexdigest()}
+        publish_new(path, data)
+        out = {"name": name, "type": kind, "format": result["format"], "sha256": result["sha256"]}
         if kind in ("PAN", "OND", "BTR"):
             out["notes"] = ["If PVsyst GUI is currently open, restart PVsyst GUI to detect newly created ComposPV/ components."]
         return out

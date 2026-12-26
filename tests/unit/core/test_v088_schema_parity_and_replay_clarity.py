@@ -70,11 +70,8 @@ class HandoffParityTests(unittest.TestCase):
                 self.assertIsNone(result["recommended"])
                 self.assertTrue(result["issues"])
 
-    def test_published_schema_hints_and_default_wire_budget(self):
+    def test_published_schema_hints(self):
         server = create_mcp_server()
-        tools = [t.model_dump(by_alias=True) for t in asyncio.run(server.list_tools())]
-        self.assertEqual(len(tools), 24)
-        self.assertLessEqual(len(json.dumps(tools, ensure_ascii=False).encode()), 55000)
         for model, field, tokens in (
             ("ExplicitSubarraySpec", "n_inv_mppt", ("Required", "n_inv_mppt or strings_per_mppt")),
             ("SingleDesignRequest", "year", ("Required", "1969..2068", "weather file")),

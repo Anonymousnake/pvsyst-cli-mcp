@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -14,11 +13,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
-from pvsyst_auto.api.context import resolve_tool_groups, tool_names_for_groups
+from pvsyst_auto.api.context import CORE_TOOL_NAMES, resolve_tool_groups, tool_names_for_groups
 from tests.integration._session import mcp_session
 
 REPO = Path(__file__).resolve().parents[2]
@@ -50,6 +49,15 @@ PREFLIGHT_CASES = (
 
 
 class PackageEntrypointTests(unittest.TestCase):
+    _checkout_snapshot = None
+
+    async def _checkout(self):
+        cls = type(self)
+        if cls._checkout_snapshot is None:
+            cls._checkout_snapshot = await self._capture([sys.executable, "-m", "pvsyst_auto"], True)
+            cls.addClassCleanup(setattr, cls, "_checkout_snapshot", None)
+        return cls._checkout_snapshot
+
     async def _capture(self, command, source_checkout=False):
         with tempfile.TemporaryDirectory(prefix="pvsyst-entry-") as temporary:
             root = Path(temporary) / "PVsyst8.1_Data"
@@ -80,15 +88,8 @@ class PackageEntrypointTests(unittest.TestCase):
                     })
                     tools = (await session.list_tools()).tools
                     names = {tool.name for tool in tools}
-                    self.assertEqual(len(names), 24)
-                    self.assertTrue({"pvsyst_capabilities", "pvsyst_license_info", "pvsyst_suggest_sizing",
-                                     "pvsyst_diagnose_results", "pvsyst_run_batch_sweep",
-                                     "pvsyst_project_handoff", "pvsyst_export_engineering_delivery",
-                                     "pvsyst_run_engineering_task", "pvsyst_simulate_design",
-                                     "pvsyst_run_house_task", "pvsyst_create_grid_storage_system"}.issubset(names))
-                    self.assertTrue({"pvsyst_license_activate", "pvsyst_update_variant_parameters",
-                                     "pvsyst_update_component", "pvsyst_prepare_weather",
-                                     "pvsyst_clone_project", "pvsyst_simulate_template"}.isdisjoint(names))
+                    self.assertEqual(names, tool_names_for_groups(resolve_tool_groups(None)))
+                    self.assertTrue({"pvsyst_clone_project", "pvsyst_simulate_template"}.isdisjoint(names))
                     reply = await session.call_tool("pvsyst_run_engineering_task", {
                         "spec": {
                             "source_project": "Missing.PRJ", "source_variant": "VC0",
@@ -110,11 +111,13 @@ class PackageEntrypointTests(unittest.TestCase):
 
     def test_checkout_module_and_legacy_launch(self):
         async def check():
-            module, legacy = await asyncio.gather(
-                self._capture([sys.executable, "-m", "pvsyst_auto"], True),
+            module, legacy, context = await asyncio.gather(
+                self._checkout(),
                 self._capture([sys.executable, str(REPO / "pvsyst_mcp_server.py")]),
+                self._capture([sys.executable, "-m", "pvsyst_auto.api.context"], True),
             )
             self.assertEqual(module, legacy)
+            self.assertEqual(module, context)
         asyncio.run(check())
 
     def test_installed_console_and_module_launch(self):
@@ -129,45 +132,35 @@ class PackageEntrypointTests(unittest.TestCase):
             module, entry, source = await asyncio.gather(
                 self._capture([python, "-m", "pvsyst_auto"]),
                 self._capture([console]),
-                self._capture([sys.executable, "-m", "pvsyst_auto"], True),
+                self._checkout(),
             )
             self.assertEqual(module, entry)
             self.assertEqual(source, entry)
         asyncio.run(check())
 
     def test_run_tests_prepends_src_unless_installed_flag_set(self):
-        spec = importlib.util.spec_from_file_location("run_tests_script", REPO / "scripts" / "run_tests.py")
-        runner_mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(runner_mod)
-        src_str = str(REPO / "src")
-        ok_result = MagicMock(wasSuccessful=MagicMock(return_value=True), testsRun=1)
-        original_path = list(sys.path)
-        try:
-            sys.path[:] = [p for p in original_path if p != src_str]
-            with patch.dict(os.environ, {}, clear=False), \
-                    patch.object(unittest.TestLoader, "discover", return_value=unittest.TestSuite()), \
-                    patch.object(unittest.TextTestRunner, "run", return_value=ok_result):
-                os.environ.pop("PVSYST_TEST_INSTALLED", None)
-                self.assertEqual(runner_mod.main(["--suite", "core"]), 0)
-                self.assertEqual(sys.path[0], src_str)
+        from scripts import run_tests
 
-            sys.path[:] = [p for p in original_path if p != src_str]
-            with patch.dict(os.environ, {"PVSYST_TEST_INSTALLED": "1"}), \
-                    patch.object(unittest.TestLoader, "discover", return_value=unittest.TestSuite()), \
-                    patch.object(unittest.TextTestRunner, "run", return_value=ok_result):
-                self.assertEqual(runner_mod.main(["--suite", "core"]), 0)
-                self.assertNotIn(src_str, sys.path)
-        finally:
-            sys.path[:] = original_path
+        src = str(REPO / "src")
+        with patch.object(sys, "path", [path for path in sys.path if path != src]), \
+                patch.dict(os.environ, {"PVSYST_TEST_INSTALLED": "1"}):
+            run_tests._configure_sys_path()
+            self.assertNotIn(src, sys.path)
+            del os.environ["PVSYST_TEST_INSTALLED"]
+            run_tests._configure_sys_path()
+            self.assertEqual(sys.path[0], src)
 
     def test_submodule_import_order_and_schema_exports(self):
         env = dict(os.environ, PYTHONPATH=str(REPO / "src"), PYTHONDONTWRITEBYTECODE="1")
         env.pop("PVSYST_TOOL_GROUPS", None)
         checks = (
             "import pvsyst_auto.api.projects, pvsyst_auto.api.context as c; import asyncio; assert len(asyncio.run(c.mcp.list_tools())) == 24",
-            "import pvsyst_auto.api.simulation, pvsyst_auto.api.context as c; import asyncio; assert len(asyncio.run(c.mcp.list_tools())) == 24",
+            "import pvsyst_auto.api.simulation as s\n"
+            "assert all(hasattr(s, n) for n in ('GridStorageDesign', 'DesignOptionsRequest', 'FeasibilityStudyRequest', 'pvsyst_read_results', 'pvsyst_optimize_bess_sizing'))\n"
+            "ns = {}; exec('from pvsyst_auto.api.simulation import *', ns)\n"
+            "assert {'EngineeringChanges', 'SingleDesignRequest', 'HouseTaskRequest', 'DesignOptionsRequest', 'pvsyst_prepare_weather'}.issubset(ns)\n"
+            "import asyncio, pvsyst_auto.api.context as c; assert len(asyncio.run(c.mcp.list_tools())) == 24",
             "import pvsyst_auto.api.engineering, pvsyst_auto.api.weather, pvsyst_auto.api.context as c; import asyncio; assert len(asyncio.run(c.mcp.list_tools())) == 24",
-            "import pvsyst_auto.api.simulation as s; assert all(hasattr(s, n) for n in ('GridStorageDesign', 'DesignOptionsRequest', 'FeasibilityStudyRequest', 'pvsyst_read_results', 'pvsyst_optimize_bess_sizing')); ns = {}; exec('from pvsyst_auto.api.simulation import *', ns); assert {'EngineeringChanges', 'SingleDesignRequest', 'HouseTaskRequest', 'DesignOptionsRequest', 'pvsyst_prepare_weather'}.issubset(ns)",
             "import asyncio, pvsyst_auto.api.context as c; assert len(asyncio.run(c.load_active_tools().list_tools())) == 24",
             "import threading, importlib\n"
             "b = threading.Barrier(2)\n"
@@ -185,7 +178,6 @@ class PackageEntrypointTests(unittest.TestCase):
             "assert not errs, errs\n"
             "import asyncio; assert len(asyncio.run(c.mcp.list_tools())) == 24",
             "import pvsyst_auto.api.schemas as s, pvsyst_auto.api.context as c; assert 'GeneratorUpdates' in dir(s) and 'EngineeringChanges' in dir(s); ns = {}; exec('from pvsyst_auto.api.schemas import *', ns); assert 'GeneratorUpdates' in ns and 'EngineeringChanges' in ns; import asyncio; assert len(asyncio.run(c.mcp.list_tools())) == 24",
-            "import runpy; from unittest.mock import patch; from mcp.server.mcpserver import MCPServer\nwith patch.object(MCPServer, 'run') as r:\n    runpy.run_module('pvsyst_auto.api.context', run_name='__main__')\nassert r.call_count == 1",
         )
         def _run_check(code: str) -> tuple[str, subprocess.CompletedProcess[str]]:
             proc = subprocess.run(
@@ -287,12 +279,9 @@ class ToolGroupsTests(unittest.TestCase):
                     key=lambda item: item["name"],
                 )
 
-            async def capture_stdio(groups, module=False):
-                current = dict(env)
-                if groups is not None:
-                    current["PVSYST_TOOL_GROUPS"] = groups
-                args = ["-m", "pvsyst_auto"] if module else [str(REPO / "pvsyst_mcp_server.py")]
-                parameters = StdioServerParameters(command=sys.executable, args=args, cwd=str(directory), env=current)
+            async def capture_stdio(groups):
+                parameters = StdioServerParameters(command=sys.executable, args=["-m", "pvsyst_auto"],
+                                                   cwd=str(directory), env=dict(env, PVSYST_TOOL_GROUPS=groups))
                 async with stdio_client(parameters) as (read, write):
                     async with ClientSession(read, write) as session:
                         await session.initialize()
@@ -310,37 +299,35 @@ class ToolGroupsTests(unittest.TestCase):
                         self.assertTrue(reply.is_error)
                         self.assertIn("Unknown argument(s) for pvsyst_get_variant_parameters: dryrun",
                                       "\n".join(i.text for i in reply.content if hasattr(i, "text")))
-                    return dump_tools((await session.list_tools()).tools)
+                    tools = (await session.list_tools()).tools
+                    names = {tool.name for tool in tools}
+                    self.assertEqual(len(names), len(tools), groups)
+                    return names
 
             full, selected = await asyncio.gather(
-                capture_stdio("all", module=True),
-                capture_stdio("setup, engineering,results", module=True),
+                capture_stdio("all"),
+                capture_stdio("setup, engineering,results"),
             )
-            default_tools = await capture_session(None)
-            core_only = await capture_session("core")
+            default_names = await capture_session(None)
+            self.assertEqual(await capture_session("core"), CORE_TOOL_NAMES)
             expert_only = await capture_session("expert")
             admin_only = await capture_session("admin")
-            default_names = {item["name"] for item in default_tools}
             full_names = {item["name"] for item in full}
-            self.assertEqual(len(default_names), 24)
-            self.assertEqual(len(core_only), 12)
-            self.assertEqual(len(full_names), 34)
-            self.assertTrue({"pvsyst_license_info", "pvsyst_suggest_sizing", "pvsyst_diagnose_results",
+            self.assertEqual(default_names, tool_names_for_groups(resolve_tool_groups(None)))
+            self.assertTrue({"pvsyst_capabilities", "pvsyst_license_info", "pvsyst_suggest_sizing", "pvsyst_diagnose_results",
+                             "pvsyst_run_engineering_task", "pvsyst_simulate_design", "pvsyst_run_house_task",
+                             "pvsyst_create_grid_storage_system",
                              "pvsyst_run_batch_sweep", "pvsyst_evaluate_economics",
                              "pvsyst_generate_report", "pvsyst_optimize_bess_sizing",
                              "pvsyst_run_feasibility_study", "pvsyst_project_handoff",
                              "pvsyst_export_engineering_delivery"}.issubset(default_names))
-            self.assertTrue({"pvsyst_license_activate", "pvsyst_update_variant_parameters",
-                             "pvsyst_update_component", "pvsyst_prepare_weather",
-                             "pvsyst_prepare_load_profile", "pvsyst_optimize_variant",
-                             "pvsyst_compare_design_options"}.isdisjoint(default_names))
-            self.assertTrue({"pvsyst_license_activate", "pvsyst_update_variant_parameters",
-                             "pvsyst_prepare_weather", "pvsyst_compare_design_options"}.issubset(full_names))
-            self.assertEqual({item["name"] for item in admin_only},
-                             {"pvsyst_license_activate", "pvsyst_license_deactivate",
-                              "pvsyst_license_sync", "pvsyst_export_logs"})
-            self.assertEqual(len(expert_only), 6)
-            self.assertEqual(default_names | {i["name"] for i in expert_only} | {i["name"] for i in admin_only}, full_names)
+            self.assertEqual(expert_only, {"pvsyst_update_variant_parameters", "pvsyst_update_component",
+                                           "pvsyst_prepare_weather", "pvsyst_prepare_load_profile",
+                                           "pvsyst_optimize_variant", "pvsyst_compare_design_options"})
+            self.assertEqual(admin_only, {"pvsyst_license_activate", "pvsyst_license_deactivate",
+                                          "pvsyst_license_sync", "pvsyst_export_logs"})
+            self.assertTrue(default_names.isdisjoint(expert_only | admin_only))
+            self.assertEqual(default_names | expert_only | admin_only, full_names)
             expected = [item for item in full if item["description"].split("]", 1)[0][1:]
                         in {"Setup & License", "Engineering", "Results"}]
             self.assertEqual(selected, expected)

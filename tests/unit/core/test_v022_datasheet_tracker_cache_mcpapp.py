@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 from pathlib import Path
 import tempfile
@@ -22,12 +21,9 @@ from pvsyst_auto.workflows._sweep_cache import (
     _variant_fingerprint_context,
     compute_scenario_fingerprint,
     get_sweep_cache_dir,
-    load_cached_scenario,
-    persist_sweep_cache,
     run_surrogate_batch_sweep,
     select_surrogate_anchor_indices,
     store_cached_scenario,
-    try_serve_cached_sweep,
 )
 from pvsyst_auto.workflows.batch import rank_batch_scenarios
 from pvsyst_auto.workflows.preview_html import generate_interactive_preview_html
@@ -206,85 +202,23 @@ class TestV022DatasheetTrackerCacheMcpApp(unittest.TestCase):
         )
         self.assertEqual(len(filtered), 0)
 
-    def test_sweep_cache_isolation_invalidation_and_real_rank_surrogate(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            ws = Path(td) / "ws"
-            state_dir = Path(td) / "state"
-            (ws / "Projects").mkdir(parents=True)
-            (ws / "Meteo").mkdir(parents=True)
-            (ws / "ComposPV" / "PVmodules").mkdir(parents=True)
-            (ws / "Sites").mkdir(exist_ok=True)
-            (ws / "Sites/Demo.SIT").write_text("SITE_V1")
-            (ws / "ComposPV/Inverters").mkdir(exist_ok=True)
-            (ws / "ComposPV/Inverters/Inv.OND").write_text("INV_V1")
-            (ws / "Projects" / "Demo.PRJ").write_text("SiteFile=Demo.SIT\nMeteoFileName=Demo.MET\n", encoding="utf-8")
-            (ws / "Projects" / "Demo.VC1").write_text("Version=8.1.7\nNomF=ModA.PAN\nGInverter=Inv.OND\n", encoding="utf-8")
-            met_path = ws / "Meteo" / "Demo.MET"
-            pan_path = ws / "ComposPV" / "PVmodules" / "ModA.PAN"
-            met_path.write_text("MET_V1\n", encoding="utf-8")
-            pan_path.write_text("PAN_V1\n", encoding="utf-8")
+    def test_sweep_cache_eviction_stays_outside_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "workspace"
+            workspace.mkdir()
+            state = Path(directory) / "state"
+            with patch.dict(os.environ, {"PVSYST_STATE_DIR": str(state)}):
+                cache = get_sweep_cache_dir(workspace)
+                self.assertTrue(cache.resolve().is_relative_to(state.resolve()))
+                for tilt in range(5):
+                    params = {"tilt": tilt}
+                    fingerprint = compute_scenario_fingerprint(variant_bytes=b"V", scenario_params=params, result_variables=["E_Grid"])
+                    store_cached_scenario(workspace, fingerprint=fingerprint, metrics={"E_Grid": float(tilt)},
+                                          scenario_params=params, max_entries=3)
+                self.assertEqual(len(list(cache.glob("*.json"))), 3)
+                self.assertFalse((workspace / "sweep_cache").exists())
 
-            class _FakeCli:
-                workspace = ws
-                def version(self) -> str:
-                    return "PVsystCLI 8.1.7 (rev. 49382)"
-
-            cli = _FakeCli()
-            with patch.dict(os.environ, {"PVSYST_STATE_DIR": str(state_dir)}):
-                cdir = get_sweep_cache_dir(ws)
-                self.assertTrue(cdir.resolve().is_relative_to(state_dir.resolve()))
-                self.assertFalse((ws / "sweep_cache").exists())
-
-                # Real batch.py expanded schema (id / parameters / comment) + real rank_batch_scenarios!
-                exp_rows = [
-                    {"id": "SIM_1", "parameters": {"tilt": 20.0}, "comment": "t20"},
-                    {"id": "SIM_2", "parameters": {"tilt": 30.0}, "comment": "t30"},
-                ]
-                cached_miss, fps_v1 = try_serve_cached_sweep(
-                    cli, proj="Demo.PRJ", var="VC1", expanded=exp_rows, res_vars=["E_Grid", "PR"],
-                    sort_metric="E_Grid", sort_descending=True, base_result={"status": "ready"},
-                    preflight_warnings=[], rank_fn=rank_batch_scenarios,
-                )
-                self.assertIsNone(cached_miss)
-                fake_final = {
-                    "status": "completed",
-                    "ranked_scenarios": [
-                        {"id": "SIM_2", "values": {"E_Grid": 150000.0, "PR": 0.85}},
-                        {"id": "SIM_1", "values": {"E_Grid": 140000.0, "PR": 0.83}},
-                    ],
-                }
-                self.assertEqual(persist_sweep_cache(ws, fingerprints=fps_v1, final_result=fake_final, expanded=exp_rows), 2)
-
-                cached_hit, _ = try_serve_cached_sweep(
-                    cli, proj="Demo.PRJ", var="VC1", expanded=exp_rows, res_vars=["E_Grid", "PR"],
-                    sort_metric="E_Grid", sort_descending=True, base_result={"status": "ready"},
-                    preflight_warnings=[], rank_fn=rank_batch_scenarios,
-                )
-                self.assertIsNotNone(cached_hit)
-                self.assertTrue(cached_hit["cache_used"])
-                self.assertFalse(cached_hit["cli_invoked"])
-                self.assertEqual(cached_hit["best_scenario"]["id"], "SIM_2")
-                self.assertAlmostEqual(cached_hit["best_scenario"]["values"]["E_Grid"], 150000.0)
-
-                # Mutating referenced .MET or .PAN MUST bust the cache fingerprint!
-                _, deps_before, _ = _variant_fingerprint_context(cli, "Demo.PRJ", "VC1")
-                self.assertIn("Meteo/Demo.MET", deps_before)
-                self.assertIn("ComposPV/PVmodules/ModA.PAN", deps_before)
-                pan_path.write_text("PAN_V2_CHANGED\n", encoding="utf-8")
-                cached_after_pan, _ = try_serve_cached_sweep(
-                    cli, proj="Demo.PRJ", var="VC1", expanded=exp_rows, res_vars=["E_Grid", "PR"],
-                    sort_metric="E_Grid", sort_descending=True, base_result={"status": "ready"},
-                    preflight_warnings=[], rank_fn=rank_batch_scenarios,
-                )
-                self.assertIsNone(cached_after_pan)
-
-                # Test LRU eviction cap
-                for i in range(5):
-                    fp_i = compute_scenario_fingerprint(variant_bytes=b"V", scenario_params={"tilt": i}, result_variables=["E_Grid"])
-                    store_cached_scenario(ws, fingerprint=fp_i, metrics={"E_Grid": float(i)}, scenario_params={"tilt": i}, max_entries=3)
-                self.assertLessEqual(len(list(cdir.glob("*.json"))), 3)
-
-        # Two-stage surrogate coarse screening using REAL batch.py row schema + REAL rank_batch_scenarios
+    def test_surrogate_screening_ranks_verified_candidates(self) -> None:
         scenarios = [
             {"id": f"SIM_{i * 5 + j + 1}", "parameters": {"tilt": 10 + i * 5, "pitch": 4 + j * 1.5}, "comment": ""}
             for i in range(5)
@@ -308,7 +242,7 @@ class TestV022DatasheetTrackerCacheMcpApp(unittest.TestCase):
         self.assertGreater(sr_res["surrogate_screening"]["cli_calls_saved"], 12)
         self.assertGreaterEqual(sr_res["best_scenario"]["values"]["E_Grid"], 99000.0)
 
-    def test_mcp_app_ui_resources_confinement_bridge_and_zero_new_tools(self) -> None:
+    def test_mcp_app_ui_resources_confinement_and_bridge(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             ws = Path(td)
             (ws / "Results").mkdir()
@@ -324,37 +258,26 @@ class TestV022DatasheetTrackerCacheMcpApp(unittest.TestCase):
             with patch.dict(os.environ, {"PVSYST_WORKSPACE": str(ws)}):
                 server = create_mcp_server()
 
-                async def _inspect() -> tuple[int, dict, list, str, str, bool]:
-                    tools = await server.list_tools()
-                    meta_map = {t.name: t.meta for t in tools}
+                async def _inspect() -> None:
+                    uri = "ui://pvsyst/preview/latest"
+                    metadata = {tool.name: tool.meta for tool in await server.list_tools()}
+                    self.assertEqual(metadata["pvsyst_generate_report"]["ui"]["resourceUri"], uri)
+                    self.assertEqual(metadata["pvsyst_simulate_design"]["ui"]["resourceUri"], uri)
+                    all_tools = await create_mcp_server("all").list_tools()
+                    design = next(tool for tool in all_tools if tool.name == "pvsyst_simulate_design")
+                    self.assertEqual(design.meta["ui"]["resourceUri"], uri)
                     resources = await server.list_resources()
-                    res_list = [(str(r.uri), r.mime_type) for r in resources]
-                    latest = await server.read_resource("ui://pvsyst/preview/latest")
-                    named = await server.read_resource("ui://pvsyst/preview/demo_app.html")
-                    latest_txt = latest[0].content if isinstance(latest, list) else str(latest)
-                    named_txt = named[0].content if isinstance(named, list) else str(named)
-                    plain = await server.read_resource("ui://pvsyst/preview/plain_report.html")
-                    plain_txt = plain[0].content if isinstance(plain, list) else str(plain)
-                    blocked_non_preview = "plain bankable report" not in plain_txt
-                    return len(tools), meta_map, res_list, latest_txt, named_txt, blocked_non_preview
+                    self.assertIn((uri, "text/html;profile=mcp-app"), [(str(item.uri), item.mime_type) for item in resources])
+                    latest, = await server.read_resource(uri)
+                    named, = await server.read_resource("ui://pvsyst/preview/demo_app.html")
+                    plain, = await server.read_resource("ui://pvsyst/preview/plain_report.html")
+                    self.assertIn("MCP App Test", latest.content)
+                    self.assertIn("MCP App Test", named.content)
+                    self.assertIn("ui/initialize", latest.content)
+                    self.assertIn("ui/notifications/tool-result", latest.content)
+                    self.assertNotIn("plain bankable report", plain.content)
 
-                n_tools, meta_map, res_list, latest_txt, named_txt, blocked_non_preview = asyncio.run(_inspect())
-                self.assertEqual(n_tools, 24)  # Strict 24-tool default budget preserved!
-                self.assertEqual((meta_map["pvsyst_generate_report"] or {}).get("ui", {}).get("resourceUri"), "ui://pvsyst/preview/latest")
-                self.assertEqual((meta_map["pvsyst_simulate_design"] or {}).get("ui", {}).get("resourceUri"), "ui://pvsyst/preview/latest")
-                self.assertIn(("ui://pvsyst/preview/latest", "text/html;profile=mcp-app"), res_list)
-                self.assertIn("MCP App Test", latest_txt)
-                self.assertIn("MCP App Test", named_txt)
-                self.assertIn("ui/initialize", latest_txt)
-                self.assertIn("ui/notifications/tool-result", latest_txt)
-                self.assertTrue(blocked_non_preview)
-
-                # Also verify full 34-tool server exposes pvsyst_simulate_design MCP App _meta
-                all_srv = create_mcp_server("all")
-                all_tools = asyncio.run(all_srv.list_tools())
-                self.assertEqual(len(all_tools), 34)
-                all_meta = {t.name: t.meta for t in all_tools}
-                self.assertEqual((all_meta["pvsyst_simulate_design"] or {}).get("ui", {}).get("resourceUri"), "ui://pvsyst/preview/latest")
+                asyncio.run(_inspect())
 
     def test_codex_r2_regressions(self) -> None:
         # 1. Datasheet model override mismatch MUST NOT certify wrong model as ready

@@ -2,6 +2,13 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.103.0 — Fixed-tilt revisions and owner evidence
+
+- Check fixed ground sheds against native row geometry. Apply an explicit tilt increment to each documented roof orientation and keep authorized sensitivity studies separate from construction approval.
+- Read supplier text supplied as `.PAN` separately from native component files. Reconcile repeated inverter rows by MPPT and socket, and flag contradictory terminal states or contractual metering boundaries.
+- Include reconciled hourly, monthly and annual owner energy schedules, rounding rules and digests in the handover. These schedules do not establish a financial tariff.
+- Share repeated Windows fixtures and remove redundant source validation and duplicate test setup.
+
 ## v0.102.0 — Source intake and equipment evidence
 
 - Read semicolon-delimited schedules and derive inverter input totals from the selected model’s tracker and socket counts. Keep calculated totals distinct from printed ratings.

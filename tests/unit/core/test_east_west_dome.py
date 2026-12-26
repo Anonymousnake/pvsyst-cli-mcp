@@ -6,7 +6,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from pvsyst_auto.api.context import TOOL_GROUPS
 from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.project.circuit import validate_structure
 from pvsyst_auto.project.synthesize import synthesize_project_and_variant
@@ -68,12 +67,6 @@ class EastWestDomeTests(unittest.TestCase):
         (self.ws / "ComposPV" / "Inverters" / "Inv50_1MPPT.OND").write_text(single_mppt_ond, encoding="utf-8")
         self.components = ComponentStore(self.ws)
         self.store = VariantStore(self.ws, self.components)
-
-    def test_tool_budget_preserved(self) -> None:
-        all_tools = {name for group in TOOL_GROUPS.values() for name in group}
-        default_tools = all_tools - set(TOOL_GROUPS["Admin & Diagnostics"]) - set(TOOL_GROUPS["Expert & Low-Level"])
-        self.assertEqual(len(default_tools), 24)
-        self.assertEqual(len(all_tools), 34)
 
     def test_opposite_azimuth_and_paired_dome_orientation_validation(self) -> None:
         self.assertEqual(opposite_azimuth_deg(90.0), -90.0)

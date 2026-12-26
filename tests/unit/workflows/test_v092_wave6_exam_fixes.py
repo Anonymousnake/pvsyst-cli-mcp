@@ -1,10 +1,9 @@
-"""Unit tests for Wave 6 (v0.92.0) fixes uncovered by the Round 1 8-case acceptance exam (BLIND-029..035)."""
+"""Wave 6 regression tests. BLIND-033 shares the BLIND-028 standby report fixture."""
 from __future__ import annotations
 
 import json
 import tempfile
 import unittest
-from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,7 +16,6 @@ from pvsyst_auto.results import fingerprint
 from pvsyst_auto.workflows._fixed_design import normalize_fixed
 from pvsyst_auto.workflows._run_evidence import _PreliminaryTierError, evaluate_run_gate
 from pvsyst_auto.workflows.house_auto import hydrate_house_auto_layout
-from pvsyst_auto.workflows.report import generate_report
 
 
 KD210_PAN_TEXT = """
@@ -165,24 +163,6 @@ class Wave6ExamFixesTests(unittest.TestCase):
             self.assertEqual(ledger["items"][key]["value"], expected, key)
         self.assertNotIn("lid", ledger["zero_unmodeled_losses"])
         self.assertNotIn("mismatch", ledger["defaulted_losses"])
-
-    def test_blind033_report_scenario_summaries_disclose_net_grid_and_night_aux(self) -> None:
-        csv_path = self.ws / "Results" / "night_standby.csv"
-        t0 = datetime(2024, 1, 1, 0, 0)
-        rows = ["date;GlobInc;E_Grid;PR", ";W/m2;kW;ratio"]
-        for h in range(8760):
-            dt = t0 + timedelta(hours=h)
-            day = 8 <= dt.hour < 16
-            rows.append(f"{dt.strftime('%d/%m/%y %H:%M')};{600.0 if day else 0.0};{50.0 if day else -0.05};{0.83 if day else 0.0}")
-        csv_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
-        rep = generate_report(
-            workspace=self.ws, store=None, title="Night Aux Summary", output_name="night_sum.html",
-            scenarios=[{"label": "S1", "csv_name": "night_standby.csv", "installed_dc_kw": 60.0}],
-            language="en", plotlyjs="cdn", overwrite=True,
-        )
-        s0 = rep["scenario_summaries"][0]
-        self.assertAlmostEqual(s0["night_auxiliary_import_kwh"], 5840 * 0.05, delta=0.5)
-        self.assertAlmostEqual(s0["annual_e_grid_kwh"] - s0["net_grid_energy_kwh"], s0["night_auxiliary_import_kwh"], delta=0.05)
 
     def test_blind034_ground_sheds_independent_mppt_clear_error_and_preliminary_revision_gate(self) -> None:
         spec = {

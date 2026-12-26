@@ -11,6 +11,17 @@ from pvsyst_auto.workflows._excel_monthly import monthly_workbook
 from pvsyst_auto.workflows._report_finance import render_monthly_calendar_html
 
 
+def _monthly_workbook(test: unittest.TestCase, model: ReportFinancialModel):
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp).resolve() / "calendar.xlsx"
+        meta = monthly_workbook(path, "en", model, None, [])
+        with path.open("rb") as stream:
+            wb = load_workbook(stream, data_only=False)
+    test.addCleanup(wb.close)
+    test.assertEqual(meta["excel_sheets"], wb.sheetnames)
+    return wb
+
+
 class MonthlyTouReportTests(unittest.TestCase):
     def setUp(self):
         self.period = dict(name='=HYPERLINK("<script>")', energy_kwh=7.5, share_pct=37.5,
@@ -28,17 +39,6 @@ class MonthlyTouReportTests(unittest.TestCase):
         self.model = ReportFinancialModel(currency="X<currency>", is_monthly_calendar=True,
                                           scenarios=(self.good, self.bad))
 
-    def workbook(self, model):
-        tmp = TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        path = Path(tmp.name).resolve() / "calendar.xlsx"
-        meta = monthly_workbook(path, "en", model, None, [])
-        with path.open("rb") as stream:
-            wb = load_workbook(stream, data_only=False)
-        self.addCleanup(wb.close)
-        self.assertEqual(meta["excel_sheets"], wb.sheetnames)
-        return wb
-
     def test_bilingual_html(self):
         for lang, title, mode, avg in (("zh", "分阶段峰谷电价明细", "峰谷分时 (TOU)", "综合电价"),
                                        ("en", "Phased TOU Period Breakdown", "TOU", "Avg Rate")):
@@ -52,7 +52,7 @@ class MonthlyTouReportTests(unittest.TestCase):
                     self.assertNotIn(value, html)
 
     def test_static_excel(self):
-        wb = self.workbook(self.model)
+        wb = _monthly_workbook(self, self.model)
         self.assertEqual(wb.sheetnames, ["Monthly_Schedule", "Phase_Subtotals", "TOU_Periods",
                                          "Break_Even", "Scenario_Compare"])
         period = wb["TOU_Periods"]
@@ -74,7 +74,7 @@ class MonthlyTouReportTests(unittest.TestCase):
                           (self.bad,)):
             model = replace(self.model, scenarios=scenarios)
             self.assertNotIn("Phased TOU Period Breakdown", render_monthly_calendar_html(model, language="en"))
-            wb = self.workbook(model)
+            wb = _monthly_workbook(self, model)
             self.assertEqual(wb.sheetnames, ["Monthly_Schedule", "Phase_Subtotals",
                                              "Break_Even", "Scenario_Compare"])
             self.assertIsNone(wb["Phase_Subtotals"]["I4"].value)

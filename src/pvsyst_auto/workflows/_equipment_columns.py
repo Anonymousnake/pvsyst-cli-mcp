@@ -145,12 +145,13 @@ def column(label, unit, line, context=""):
     embedded = _UNIT.findall(raw)
     if len(embedded) > 1:
         return None
-    stem = " ".join(_UNIT.sub(" ", raw).casefold().replace("-", " ").split())
+    stem = norm
     if embedded:
         if unit and (unit.casefold() != embedded[0].casefold() or
                      unit[0] != embedded[0][0] and unit[0] in "mM"):
             raise ValueError(f"Conflicting equipment units at line {line}")
         unit = embedded[0]
+        stem = " ".join(_UNIT.sub(" ", raw).casefold().replace("-", " ").split())
     if stem in {"start", "nominal", "ref", "rated", "wake"} and not unit:
         return None
     if stem in _COMPOUNDS:
@@ -169,6 +170,4 @@ def column(label, unit, line, context=""):
                  "a": "inverter.max_line_current_a"}.get(unit.casefold())
     if stem == "start" and unit.casefold().replace(" ", "") in {"wdc", "w"}:
         field = "inverter.start_power_w"
-    if field:
-        return Column((field,), unit)
-    return None
+    return Column((field,), unit) if field else None

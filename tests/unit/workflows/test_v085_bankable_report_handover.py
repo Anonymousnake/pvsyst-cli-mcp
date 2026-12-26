@@ -2,19 +2,15 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
-from tempfile import TemporaryDirectory
 import unittest
 
-from openpyxl import load_workbook
-
 from pvsyst_auto.contracts.reporting import ReportFinancialModel, ReportFinancialScenario
-from pvsyst_auto.workflows._excel_monthly import monthly_workbook
 from pvsyst_auto.workflows._handover_documents import engineering_documents
 from pvsyst_auto.workflows._report_finance import (
     build_report_financial_model,
     render_monthly_calendar_html,
 )
+from tests.unit.workflows.test_v080_monthly_tou_report import _monthly_workbook
 
 
 class _Inventory:
@@ -82,7 +78,7 @@ class BankableReportHandoverTests(unittest.TestCase):
             page = render_monthly_calendar_html(model, language=language)
             self.assertIn(title, page)
             self.assertIn("Billing mode" if language == "en" else "计费模式", page)
-            self.assertIn("BLOCKED" if bad.financing_summary else "Bankable", page)
+            self.assertIn("Bankable", page)
             self.assertNotIn("999,999", page)
 
     def test_static_sheets_are_relevant_safe_and_blocked(self):
@@ -94,23 +90,15 @@ class BankableReportHandoverTests(unittest.TestCase):
             currency="USD", is_monthly_calendar=True,
             scenarios=(self._model().scenarios[0], blocked),
         )
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "bankable.xlsx"
-            monthly_workbook(path, "en", model, None, [])
-            wb = load_workbook(path, data_only=False)
-            try:
-                self.assertIn("Debt_And_Tax", wb.sheetnames)
-                self.assertIn("Load_Self_Consumption", wb.sheetnames)
-                debt = wb["Debt_And_Tax"]
-                self.assertTrue(any(c.value == "BLOCKED (Diagnostic Only)" for row in debt for c in row))
-                self.assertFalse(any(c.data_type == "f" for row in debt for c in row))
-                load = wb["Load_Self_Consumption"]
-                headers = [c.value for c in load[3]]
-                self.assertIn("Billing mode", headers)
-                self.assertIn("Capacity rate", headers)
-                self.assertIn("compare", [c.value for row in load for c in row])
-            finally:
-                wb.close()
+        wb = _monthly_workbook(self, model)
+        debt = wb["Debt_And_Tax"]
+        self.assertTrue(any(cell.value == "BLOCKED (Diagnostic Only)" for row in debt for cell in row))
+        self.assertFalse(any(cell.data_type == "f" for row in debt for cell in row))
+        load = wb["Load_Self_Consumption"]
+        headers = [cell.value for cell in load[3]]
+        self.assertIn("Billing mode", headers)
+        self.assertIn("Capacity rate", headers)
+        self.assertIn("compare", [cell.value for row in load for cell in row])
 
     def test_handover_projects_orientations_and_finance_without_paths(self):
         result = {

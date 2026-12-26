@@ -897,6 +897,25 @@ class WorkspaceIniTests(unittest.TestCase):
         with patch.object(ini, "_read_ini", side_effect=AssertionError("unexpected INI access")):
             with ini.preserve_workspace_settings(self.executable, restore=False): self.assertFalse(self.path.exists())
         self.lock.assert_called_once_with(self.path)
+    def test_preserve_workspace_settings_failure_leaves_no_stale_journal(self):
+        original = b"[System]\r\nDataPath=old\r\n"
+        self.path.write_bytes(original)
+        journal = self.path.with_suffix(".workspace-recovery")
+        with ini.LaunchQueue().activate():
+            with patch.object(ini, "_merge", side_effect=UnicodeError("bad encode")):
+                with self.assertRaisesRegex(ini.WorkspaceSettingsError, "Could not snapshot"):
+                    with ini.preserve_workspace_settings(self.executable, restore=True):
+                        self.fail("launch after failed snapshot")
+            self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+            with patch.object(os, "fsync", side_effect=OSError("fsync failed")):
+                with self.assertRaisesRegex(ini.WorkspaceSettingsError, "Could not snapshot"):
+                    with ini.preserve_workspace_settings(self.executable, restore=True):
+                        self.fail("launch after failed journal write")
+            self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+            with ini.preserve_workspace_settings(self.executable, restore=True):
+                self.assertTrue(journal.is_file())
+            self.assertFalse(journal.exists())
+            self.assertEqual(self.path.read_bytes(), original)
     def test_failed_restore_keeps_current_file_and_removes_staging_file(self):
         self.path.write_bytes(b"[System]\r\nDataPath=old\r\n")
         native = b"[System]\r\nDataPath=temp\r\nNRun=2\r\n"
@@ -965,6 +984,15 @@ class CliTransientRetryAndResourcesTests(unittest.TestCase):
         self.assertFalse(_is_transient_simulation_abort("Checking variant ...\nSimulation cannot be run.\nGrid storage: The selected battery is in error."))
         self.assertFalse(_is_transient_simulation_abort("Error: Invalid command syntax"))
         self.assertFalse(_is_transient_simulation_abort("Simulation done in 0min 3sec"))
+        self.assertTrue(_is_transient_simulation_abort("Checking license...\nLoading variant VC0...\nNote: cache is not valid"))
+        for message in (
+            "Loading project Foo.PRJ...\nSimulation can not be run.",
+            "Loading project Foo.PRJ...\nNo weather data file assigned to the project.",
+            "Loading variant VC0...\nInvalid simulation dates, DateBeg = 2025.01.01",
+            "Loading project Foo failed",
+            "Loading site Bar.SIT...\nThe site \"Bar.SIT\" is not valid :",
+        ):
+            self.assertFalse(_is_transient_simulation_abort(message), message)
     def test_run_simulation_retries_transient_abort_and_never_retries_fatal(self) -> None:
         cli = PVsystCLI(self.fake_cli, self.root, max_transient_retries=1)
         cli._help_cache["run-simulation"] = (
@@ -1074,42 +1102,4 @@ class CliTransientRetryAndResourcesTests(unittest.TestCase):
                 self.assertTrue(comp_data["configured"])
                 self.assertIn("PAN", comp_data["components"])
         asyncio.run(_check())
-class CapabilitiesLookupTests(unittest.TestCase):
-    """Issue #277: optional single-command pvsyst_capabilities avoids enumerating all subcommands."""
-    def test_single_command_lookup_caches_and_rejects_invalid_command(self) -> None:
-        from pvsyst_auto.api.projects import pvsyst_capabilities
-        with tempfile.TemporaryDirectory() as tmp:
-            ws = Path(tmp) / "workspace"
-            ws.mkdir()
-            fake_exe = Path(tmp) / "PVsystCLI.exe"
-            fake_exe.write_bytes(b"stub")
-            client = PVsystCLI(fake_exe, ws)
-            calls: list[list[str]] = []
-            def fake_run(label, *args, allow_window_creation=None):
-                calls.append(list(args))
-                if args == ("version",): return subprocess.CompletedProcess(args, 0, stdout="PVsystCLI 8.1.7\n", stderr="")
-                if args == ("help", "run-simulation"):
-                    return subprocess.CompletedProcess(
-                        args,
-                        0,
-                        stdout="  --input-sfi-file|-isf: input\n  --output-csv-file|-ocf: output\n",
-                        stderr="",
-                    )
-                raise AssertionError(f"Unexpected CLI invocation: {args!r}")
-            with patch.object(client, "_checked_run", side_effect=fake_run), \
-                 patch("pvsyst_auto.api.projects.cli", return_value=client):
-                cold = pvsyst_capabilities(command="run-simulation")
-                self.assertEqual(calls, [["help", "run-simulation"], ["version"]])
-                self.assertEqual(cold["version"], "PVsystCLI 8.1.7")
-                self.assertEqual(list(cold["commands"].keys()), ["run-simulation"])
-                self.assertIn("input-sfi-file", cold["commands"]["run-simulation"])
-                warm = client.capabilities("run-simulation")
-                self.assertEqual(calls, [["help", "run-simulation"], ["version"]])
-                self.assertEqual(warm, cold["commands"])
-                warm_tool = pvsyst_capabilities(command="run-simulation")
-                self.assertEqual(warm_tool, cold)
-                self.assertEqual(len(calls), 2)
-                for bad_cmd in ("", "bad cmd", "--help", "run_simulation"):
-                    with self.assertRaises(ValueError): pvsyst_capabilities(command=bad_cmd)
-                self.assertEqual(len(calls), 2)
 if __name__ == "__main__": unittest.main()

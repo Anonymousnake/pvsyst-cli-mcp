@@ -280,14 +280,11 @@ def _house_component_bindings(workspace, result, models):
     if builtin_recorded and not installed:
         import sys
         ctx_mod = sys.modules.get("pvsyst_auto.api.context")
-        configured_fn = getattr(ctx_mod, "components", None) if ctx_mod is not None else None
+        configured_fn = getattr(ctx_mod, "components", None)
         if callable(configured_fn):
-            try:
-                configured = configured_fn()
-                if configured.workspace == workspace.root.resolve():
-                    installed = configured.builtin
-            except (ValueError, OSError, RuntimeError):
-                pass  # A missing trusted installed library cannot pass hash verification.
+            configured = configured_fn()
+            if configured.workspace == workspace.root.resolve():
+                installed = configured.builtin
     store = ComponentStore(workspace.root, installed)
     house_inventory = inventory_for_record(store, result, refs)
     paths = verify_inventory(store, house_inventory, refs)

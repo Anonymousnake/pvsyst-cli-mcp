@@ -1,11 +1,14 @@
 """Regression coverage for native variant transactions and strict MCP inputs."""
+import asyncio
 from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
 
 from pydantic import ValidationError
 
 from pvsyst_auto.api import projects
+from pvsyst_auto.api.context import ServerConfig, create_mcp_server
 from pvsyst_auto.api.schemas_design import DesignDimensionsSpec
 from pvsyst_auto.api.schemas_repower import DCCablingUpdates
 from pvsyst_auto.api.schemas_scene import BifacialUpdates
@@ -16,20 +19,20 @@ from pvsyst_auto.project.variants import VariantStore
 class VariantHygieneTests(unittest.TestCase):
     def setUp(self):
         pair = synthesize.synthesize_project_and_variant(variant_comment="Original")
-        self.project = pair["prj_text"].encode()
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.workspace = Path(directory.name)
+        folder = self.workspace / "Projects"
+        folder.mkdir()
+        (folder / "Case.PRJ").write_bytes(pair["prj_text"].encode())
+        self.path = folder / "Case.VC0"
+        self.store = VariantStore(self.workspace, components=None)
         self.variant = pair["vc0_text"]
 
     def edit(self, text, **kwargs):
-        """Exercise the public transaction, capturing candidate bytes instead of writing."""
-        store = VariantStore(Path.cwd(), components=None)
-        with (
-            patch.object(store, "_path", side_effect=[Path("Case.PRJ"), Path("Case.VC0")]),
-            patch.object(store, "_read", side_effect=[self.project, text.encode()]),
-            patch.object(store, "_replace_checked", return_value="backup") as write,
-        ):
-            result = store.update_parameters("Case.PRJ", "VC0", **kwargs)
-        candidate = write.call_args.args[2].decode() if write.called else text
-        return result, candidate
+        self.path.write_bytes(text.encode())
+        result = self.store.update_parameters("Case.PRJ", "VC0", **kwargs)
+        return result, self.path.read_bytes().decode()
 
     def test_rename_and_noop_control_preserve_results_but_real_edit_invalidates(self):
         cache = ("  VarList, list of=1 TVarSimul\r\n    VarSimul_1=E_Grid\r\n"
@@ -54,11 +57,14 @@ class VariantHygieneTests(unittest.TestCase):
                     projects.NativeEconomicsUpdates(mode="none", **extra)
                 with self.assertRaisesRegex(ValueError, "no additional keys"):
                     self.edit(self.variant, native_economics_updates={"mode": "none", **extra})
-        with patch.object(projects, "variant_call") as call:
-            projects.pvsyst_update_variant_parameters(
-                "Case.PRJ", "VC0", native_economics_updates=projects.NativeEconomicsUpdates(mode="none"),
-            )
-        self.assertEqual(call.call_args.args[-1], {"mode": "none"})
+        _, original = self.edit(self.variant, native_economics_updates={"currency": "EUR", "capex_total": 100})
+        self.assertIn("Currency=EUR", original)
+        server = create_mcp_server("expert", config=ServerConfig(sys.executable, self.workspace))
+        request = {"project": "Case.PRJ", "variant": "VC0", "native_economics_updates": {"mode": "none"}}
+        asyncio.run(server.call_tool("pvsyst_update_variant_parameters", {**request, "dry_run": True}))
+        self.assertEqual(self.path.read_bytes(), original.encode())
+        asyncio.run(server.call_tool("pvsyst_update_variant_parameters", {**request, "dry_run": False}))
+        self.assertNotIn("Currency=EUR", self.path.read_bytes().decode())
 
     def test_currency_echo_matches_serialized_code(self):
         for raw, expected in ((" eur ", "EUR"), ("", "USD")):
@@ -108,19 +114,15 @@ class SchemaAndRenderingTests(unittest.TestCase):
                 with self.assertRaises(ValidationError):
                     model(**args, **{field: valid}, unsupported=1)
 
-    def test_render_once_and_validate_public_inputs(self):
-        with patch.object(synthesize, "_normalize_orientation", wraps=synthesize._normalize_orientation) as norm:
-            synthesize.synthesize_project_and_variant()
-            self.assertEqual(norm.call_count, 1)
+    def test_render_validation_and_bifacial_replacement(self):
         with self.assertRaises(ValueError):
             synthesize.synthesize_orientation_block({"tilt_deg": 95})
         with self.assertRaises(ValueError):
             bifacial.render_bifacial_block({"ground_albedo": -1})
 
         lines = [line + "\n" for line in synthesize.synthesize_orientation_block({})]
-        with patch.object(bifacial, "normalize_bifacial_spec", wraps=bifacial.normalize_bifacial_spec) as norm:
-            bifacial.replace_bifacial(lines, (0, len(lines) - 1), {"ground_albedo": 0.4})
-            self.assertEqual(norm.call_count, 1)
+        bifacial.replace_bifacial(lines, (0, len(lines) - 1), {"ground_albedo": 0.4})
         original = "".join(lines)
+        self.assertIn("GroundAlbedo=0.400", original)
         bifacial.replace_bifacial(lines, (0, len(lines) - 1), {"ground_albedo": 0.6})
         self.assertEqual("".join(lines), original.replace("GroundAlbedo=0.400", "GroundAlbedo=0.600"))

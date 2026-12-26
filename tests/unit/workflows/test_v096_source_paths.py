@@ -21,21 +21,6 @@ def resolve(root, kind, path, **spec):
 
 
 class SourcePathTests(unittest.TestCase):
-    def test_normalized_sources_and_meter_request_keep_distinct_shapes(self):
-        root = Path.cwd()
-        path = root / "UserData/readings.csv"
-        raw = b"timestamp,energy_kwh\n2023-01-01 00:00,1\n"
-        with patch("pvsyst_auto.workflows._design_facts_extract.read_attachment", return_value=(path, raw)) as read:
-            _, report = resolve(root, "meter", r"UserData\readings.csv", year=2024)
-        read.assert_called_once_with(root, "UserData/readings.csv", limit=32 * 1024**2)
-        self.assertEqual(report["facts"][0]["source"]["path"], "UserData/readings.csv")
-        self.assertIn("meter_year", [issue["field"] for issue in report["issues"]])
-        with patch.object(context, "cli", return_value=SimpleNamespace(workspace=root)):
-            for name in ("UserData/readings.csv", r"UserData\readings.csv", "../readings.csv"):
-                request = results.MeterComparisonRequest(**dict(METER_REQUEST, csv_name=name))
-                with self.assertRaisesRegex(ValueError, "filename without directories.*folder='UserData'.*csv_name='readings.csv'"):
-                    results.pvsyst_read_results("simulation.csv", meter_comparison=request)
-
     def test_workspace_relative_source_and_bare_meter_name_reach_the_same_file(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -43,24 +28,32 @@ class SourcePathTests(unittest.TestCase):
                 (root / folder).mkdir()
             meter = root / "UserData/readings.csv"
             meter.write_text("timestamp,energy_kwh\n2023-01-01 00:00,1\n", encoding="utf-8")
+            (root / "Results/simulation.csv").write_text("date;E_Grid\n;kW\n01/01/23 00:00;2\n", encoding="utf-8")
             (root / "Meteo/weather.csv").write_text(_WEATHER, encoding="utf-8")
             for separator in ("/", "\\"):
-                _, report = resolve(root, "meter", f"UserData{separator}readings.csv", year=2024)
+                with patch("pvsyst_auto.workflows._design_facts_extract.read_attachment", wraps=read_attachment) as read:
+                    _, report = resolve(root, "meter", f"UserData{separator}readings.csv", year=2024)
+                read.assert_called_once_with(root, "UserData/readings.csv", limit=32 * 1024**2)
                 self.assertEqual(report["sources"][0]["path"], "UserData/readings.csv")
+                self.assertEqual(report["facts"][0]["source"]["path"], "UserData/readings.csv")
                 self.assertIn("meter_year", [issue["field"] for issue in report["issues"]])
                 weather, report = resolve(root, "weather", f"Meteo{separator}weather.csv")
                 self.assertEqual(weather["weather"], {"mode": "csv", "csv_name": "weather.csv"})
                 self.assertEqual(report["sources"][0]["header"], _HEADER)
             _, missing = resolve(root, "meter", "readings.csv")
             self.assertIn("UserData/readings.csv", missing["issues"][0]["message"])
-            request = results.MeterComparisonRequest(**dict(METER_REQUEST, csv_name="readings.csv"))
-            compared = {"expected_intervals": 1, "paired_intervals": 1, "meter": {}}
-            with patch.object(context, "cli", return_value=SimpleNamespace(workspace=root)), patch(
-                    "pvsyst_auto.engineering.meter_comparison.compare_meter", return_value=compared) as compare:
-                results.pvsyst_read_results("simulation.csv", meter_comparison=request)
-                self.assertEqual(compare.call_args.args[1], meter.resolve())
+            with patch.object(context, "cli", return_value=SimpleNamespace(workspace=root)):
+                request = results.MeterComparisonRequest(**dict(METER_REQUEST, csv_name=meter.name))
+                compared = results.pvsyst_read_results("simulation.csv", meter_comparison=request)["meter_comparison"]
+                self.assertEqual(compared["paired_intervals"], 1)
+                self.assertEqual(compared["metrics"]["meter_kwh"], 1)
                 self.assertEqual(compared["meter"]["folder"], "UserData")
                 self.assertEqual(compared["meter"]["csv_name"], "readings.csv")
+                for name in ("UserData/readings.csv", r"UserData\readings.csv", "../readings.csv"):
+                    request = results.MeterComparisonRequest(**dict(METER_REQUEST, csv_name=name))
+                    message = "filename without directories.*folder='UserData'.*csv_name='readings.csv'"
+                    with self.subTest(name=name), self.assertRaisesRegex(ValueError, message):
+                        results.pvsyst_read_results("simulation.csv", meter_comparison=request)
 
     def test_wrong_shapes_traversal_and_reparse_points_are_not_stripped(self):
         for path in ("../data.csv", "UserData/../data.csv", r"UserData\.\data.csv", "UserData//data.csv",

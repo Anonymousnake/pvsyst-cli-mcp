@@ -1,10 +1,9 @@
 """Read electrical releases with explicit model axes and scoped ratings."""
 from __future__ import annotations
 
-import csv
 import re
 
-from ._equipment_catalog import Cell, model_code
+from ._equipment_catalog import Cell, _role, model_code
 from ._equipment_columns import Column, column
 from ._schedule_csv import read_csv_rows
 from ._equipment_text import catalog_cells
@@ -12,6 +11,7 @@ from ._equipment_text import catalog_cells
 
 _NAMES = {
     'pmp': 'module.pnom_wp', 'rated pmp': 'module.pnom_wp', 'peak power': 'module.pnom_wp',
+    'nominal power': 'module.pnom_wp', 'series fuse': 'module.max_series_fuse_a',
     'system maximum': 'module.max_system_voltage_v', 'system max': 'module.max_system_voltage_v',
     'max system': 'module.max_system_voltage_v',
     'ac nominal active': 'inverter.nominal_ac_kw', 'nominal': 'inverter.nominal_ac_kw',
@@ -68,14 +68,11 @@ def _rating(label, unit, line, scope=''):
 
 
 def _cells(model, line, specs, header_line, declared, identity, context):
-    roles = {item.fields[0].split('.')[0] for item, *_ in specs}
-    if not roles:
+    role = _role((item for item, *_ in specs), declared, line)
+    if not role:
         return
-    if len(roles) != 1 or declared and declared not in roles:
-        raise ValueError(f'Ambiguous equipment role at line {line}')
     if not model_code(model):
         raise ValueError(f'Expected an exact equipment code at line {line}')
-    role = roles.pop()
     context = (('header_line', header_line), *context)
     yield Cell(role, model, 'model', model, '', line, identity, identity, context)
     for item, number, value, label, heading in specs:
@@ -84,7 +81,7 @@ def _cells(model, line, specs, header_line, declared, identity, context):
             yield Cell(role, model, field, part, item.unit, number, heading, label, context + (('raw_cell', value),))
 
 
-def _matrix(header_line, header, body, offset, declared):
+def model_matrix(header_line, header, body, offset, declared):
     models = header[offset:]
     if len(models) > 128 or len({model.casefold().replace('–', '-') for model in models}) != len(models):
         raise ValueError(f'Duplicate or excessive equipment columns at line {header_line}')
@@ -107,6 +104,7 @@ def _row_table(number, header, body, declared, long_form):
     if len(identities) != 1:
         raise ValueError(f'Ambiguous model identity at line {number}')
     code = identities[0]
+    columns = None
     for line, cells in body:
         if len(cells) != len(keys):
             raise ValueError(f'Equipment table row width differs from header at line {line}')
@@ -122,17 +120,16 @@ def _row_table(number, header, body, declared, long_form):
             scope = _key(data.get('scope', ''))
             label = data['characteristic']
             item = _rating(label, data['unit'], line, scope)
-            if not item:
-                continue
-            if scope and scope not in _SCOPE:
+            if not item or (scope and scope not in _SCOPE):
                 continue
             if scope in {'input', 'port', 'tracker', 'mppt'} and not item.fields[0].startswith(('inverter.mppt_', 'inverter.port_', 'inverter.full_power_', 'inverter.ports_')):
                 continue
             specs = [(item, line, data['value'], label, header[keys.index('value')])]
             context += (('rating_scope', scope),)
         else:
-            specs = [(item, line, value, label, label) for label, value in zip(header, cells)
-                     if (item := _rating(label, '', number))]
+            if columns is None:
+                columns = [(index, label, item) for index, label in enumerate(header) if (item := _rating(label, '', number))]
+            specs = [(item, line, cells[index], label, label) for index, label, item in columns]
         yield from _cells(data[code], line, specs, number, declared, header[keys.index(code)], context)
 
 
@@ -141,12 +138,11 @@ def _split(line):
 
 
 def _single_ratings(lines, declared):
-    headings = []
-    for index, line in enumerate(lines):
+    for start, line in enumerate(lines):
         parts = re.split(r'\s+[|/]\s+', line.strip())
-        if len(parts) >= 3 and model_code(parts[1]) and re.search(r'\b(?:converter|inverter)\b', parts[2], re.I):
-            headings.append((index, parts[1]))
-    for start, model in headings:
+        if len(parts) < 3 or not model_code(parts[1]) or not re.search(r'\b(?:converter|inverter)\b', parts[2], re.I):
+            continue
+        model = parts[1]
         specs = []
         for index in range(start + 1, min(len(lines), start + 6)):
             text = lines[index].strip()
@@ -201,6 +197,39 @@ def _single_ratings(lines, declared):
         yield from _cells(model, start + 1, specs, index + 1, declared, model, ())
 
 
+_CONVERTER = re.compile(r'\b(?:converter|inverter) manufacturer\s*:\s*(.+?)\.\s*Model\s*:\s*([\w./+-]+?)(?:\.(?:\s|$)|$)', re.I)
+_SPEC = re.compile(r'\b(continuous AC active power|maximum AC active power|independent MPPT count|'
+                   r'(?:string )?sockets per tracker|DC absolute maximum|MPPT window|start|socket fuse|'
+                   r'max operating input per tracker|short-circuit limit per tracker|permitted DC)\s*:?\s*'
+                   r'(\d+(?:\.\d+)?(?: to \d+(?:\.\d+)?)?)\s*(kWp|kW|V|A)?(?=[.;,]|$)', re.I)
+_SPEC_NAMES = {'independent mppt count': 'mppt count', 'string sockets per tracker': 'ports per mppt',
+               'sockets per tracker': 'ports per mppt', 'mppt window': 'mppt range',
+               'max operating input per tracker': 'run mppt', 'short circuit limit per tracker': 'isc mppt',
+               'permitted dc': 'maximum connected dc'}
+
+
+def converter_cells(lines, line_numbers):
+    """A named converter section may follow a separate module matrix on the same page."""
+    for start, text in enumerate(lines):
+        identity = _CONVERTER.search(text)
+        if not identity:
+            continue
+        maker, model = identity.groups()
+        number = line_numbers[start] if line_numbers else start + 1
+        specs = []
+        for index in range(start, min(start + 16, len(lines))):
+            if index > start and re.search(r'\b(?:model|manufacturer)\s*:', lines[index], re.I):
+                break
+            line = line_numbers[index] if line_numbers else index + 1
+            for match in _SPEC.finditer(lines[index]):
+                label, value, unit = match.groups()
+                if item := _rating(_SPEC_NAMES.get(_key(label), label), unit or '', line):
+                    specs.append((item, line, value, label, model))
+        if specs:
+            yield from _cells(model, number, specs, number, 'inverter', model, ())
+            yield Cell('inverter', model, 'manufacturer', maker, '', number, model, 'manufacturer', ())
+
+
 def pv_cells(lines, declared, consumed, *, csv_file, parsed_rows=None):
     remaining = lines.copy()
     if csv_file and lines:
@@ -208,16 +237,17 @@ def pv_cells(lines, declared, consumed, *, csv_file, parsed_rows=None):
             _, parsed_rows = read_csv_rows("\n".join(lines))
         header = parsed_rows[0][1]
         keys = [_key(cell) for cell in header]
-        long_form = {'characteristic', 'unit', 'value'} <= set(keys)
-        by_row = bool({'article', 'code', 'order code'} & set(keys)) and (
-            long_form or bool({'pmp w', 'pmp wp', 'nominal kw', 'continuous max kw', 'mppt count'} & set(keys)))
+        fields = set(keys)
+        long_form = {'characteristic', 'unit', 'value'} <= fields
+        by_row = not fields.isdisjoint({'article', 'code', 'order code'}) and (
+            long_form or not fields.isdisjoint({'pmp w', 'pmp wp', 'nominal kw', 'continuous max kw', 'mppt count'}))
         by_column = keys[:2] in (['property', 'unit'], ['parameter', 'unit']) and any(
             re.match(r'(?:rated )?pmp\b|ac (?:continuous|nominal) ', row[0], re.I)
             for _, row in parsed_rows[1:])
         if by_column or by_row:
             body = parsed_rows[1:]
             if by_column:
-                yield from _matrix(1, header, body, 2, declared)
+                yield from model_matrix(1, header, body, 2, declared)
             else:
                 yield from _row_table(1, header, body, declared, long_form)
             consumed.update(range(1, len(lines) + 1))
@@ -244,7 +274,7 @@ def pv_cells(lines, declared, consumed, *, csv_file, parsed_rows=None):
             if not body:
                 continue
             if matrix:
-                yield from _matrix(start + 1, header, body, 1, declared)
+                yield from model_matrix(start + 1, header, body, 1, declared)
             else:
                 yield from _row_table(start + 1, header, body, declared, False)
             for index in range(start, start + len(body) + 1):

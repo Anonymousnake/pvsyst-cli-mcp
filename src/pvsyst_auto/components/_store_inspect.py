@@ -88,9 +88,9 @@ class ComponentInspectionMixin:
             return {**result, "structural_errors": [], "warnings": ["Legacy binary PAN: inspect by filename and copy bytes only"]}
         lines = [line.strip() for line in text.splitlines() if line.strip()]
         errors = []
-        if not lines or lines[0] != f"PVObject_={KINDS[kind][2]}":
+        if lines[0] != f"PVObject_={KINDS[kind][2]}":
             errors.append("Invalid top-level object header")
-        if not lines or lines[-1] != f"End of PVObject {KINDS[kind][2]}":
+        if lines[-1] != f"End of PVObject {KINDS[kind][2]}":
             errors.append("Invalid top-level object closing tag")
         stack = []
         for line in lines:

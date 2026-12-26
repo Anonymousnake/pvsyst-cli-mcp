@@ -325,6 +325,15 @@ def _simulation_options(
     )
 
 
+def _preflight_simulation(current, project, variant, options, met_name, batch_params_name, synthetic_weather,
+                          start_date, end_date):
+    current.preflight_run_simulation(project, variant, **options)
+    if not synthetic_weather and not batch_params_name:
+        from pvsyst_auto.workflows.execution import check_run_weather
+        check_run_weather(current.workspace, project, variant, met_name,
+                          start_date=start_date or None, end_date=end_date or None)
+
+
 def _run_simulation_sync(
     current,
     project: str,
@@ -343,15 +352,8 @@ def _run_simulation_sync(
 ) -> dict:
     with current._lock:
         # Pure filename/path/date/output checks run before any license query or help launch.
-        current.preflight_run_simulation(project, variant, **options)
-        if not synthetic_weather and not batch_params_name:
-            from pvsyst_auto.workflows.execution import check_run_weather
-            date_kw = {}
-            if start_date:
-                date_kw["start_date"] = start_date
-            if end_date:
-                date_kw["end_date"] = end_date
-            check_run_weather(current.workspace, project, variant, met_name, **date_kw)
+        _preflight_simulation(current, project, variant, options, met_name, batch_params_name, synthetic_weather,
+                              start_date, end_date)
         from pvsyst_auto.project.paths import read_pending_synthetic_bootstrap
         pending = read_pending_synthetic_bootstrap(current.workspace, project) if synthetic_weather else None
         should_rebind = bool(
@@ -379,7 +381,6 @@ def _run_simulation_sync(
         if sim_result.get("csv") and not options.get("batch_params"):
             from pvsyst_auto.engineering.diagnostics import compact_diagnostics_summary, diagnose_simulation_csv
 
-            diag = None
             try:
                 active_store = store if store is not None else variant_store()
                 diag = diagnose_simulation_csv(
@@ -441,16 +442,19 @@ def pvsyst_run_simulation(
         report_pages=report_pages, recompute_shading=recompute_shading,
         log_level=log_level, allow_window_creation=allow_window_creation,
     )
+
+    def run():
+        return _run_simulation_sync(
+            current, project, variant,
+            options=options, met_name=met_name, site_name=site_name,
+            csv_name=csv_name, batch_params_name=batch_params_name,
+            synthetic_weather=synthetic_weather, start_date=start_date,
+            end_date=end_date, allow_window_creation=allow_window_creation,
+        )
+
     if background:
-        current.preflight_run_simulation(project, variant, **options)
-        if not synthetic_weather and not batch_params_name:
-            from pvsyst_auto.workflows.execution import check_run_weather
-            date_kw = {}
-            if start_date:
-                date_kw["start_date"] = start_date
-            if end_date:
-                date_kw["end_date"] = end_date
-            check_run_weather(current.workspace, project, variant, met_name, **date_kw)
+        _preflight_simulation(current, project, variant, options, met_name, batch_params_name, synthetic_weather,
+                              start_date, end_date)
         from pvsyst_auto.api.runtime import current_runtime
         from pvsyst_auto.workflows._sim_jobs import simulation_job_targets, submit_sim_job
 
@@ -465,28 +469,15 @@ def pvsyst_run_simulation(
             "recompute_shading": recompute_shading, "log_level": log_level,
             "allow_window_creation": allow_window_creation,
         }
-        bound_rt = current_runtime.get()
         return submit_sim_job(
             workspace=current.workspace,
             tool_name="pvsyst_run_simulation",
             request_payload=req_payload,
             output_targets=simulation_job_targets(current.workspace, options),
-            runtime=bound_rt,
-            runner=lambda: _run_simulation_sync(
-                current, project, variant,
-                options=options, met_name=met_name, site_name=site_name,
-                csv_name=csv_name, batch_params_name=batch_params_name,
-                synthetic_weather=synthetic_weather, start_date=start_date,
-                end_date=end_date, allow_window_creation=allow_window_creation,
-            ),
+            runtime=current_runtime.get(),
+            runner=run,
         )
-    return _run_simulation_sync(
-        current, project, variant,
-        options=options, met_name=met_name, site_name=site_name,
-        csv_name=csv_name, batch_params_name=batch_params_name,
-        synthetic_weather=synthetic_weather, start_date=start_date,
-        end_date=end_date, allow_window_creation=allow_window_creation,
-    )
+    return run()
 
 
 _SIMULATION_MIRRORS = frozenset((

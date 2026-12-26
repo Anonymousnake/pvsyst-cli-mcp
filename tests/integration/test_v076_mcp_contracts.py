@@ -1,8 +1,7 @@
-"""Contract & schema checks for v0.76.0 background/polling and nullable entrypoints."""
+"""Published workflow inputs and direct API polling contracts."""
 from __future__ import annotations
 
 import asyncio
-import json
 import unittest
 
 from pvsyst_auto.api.context import create_mcp_server
@@ -10,30 +9,18 @@ from pvsyst_auto.api.simulation import pvsyst_run_house_task, pvsyst_run_simulat
 
 
 class V076McpContractsTests(unittest.TestCase):
-    def test_house_and_simulation_schemas_keep_budget_and_structure(self):
-        srv = create_mcp_server()
-        tools = asyncio.run(srv.list_tools())
-        by_name = {t.name: t for t in tools}
-        self.assertEqual(len(tools), 24)
-        total_bytes = len(json.dumps([t.model_dump() for t in tools], ensure_ascii=False).encode("utf-8"))
-        self.assertLessEqual(total_bytes, 55_000, f"Default schema size {total_bytes} exceeded 55000")
-
-        house_schema = by_name["pvsyst_run_house_task"].input_schema
-        house_props = house_schema.get("properties", {})
-        self.assertIn("background", house_props)
-        self.assertIn("job_id", house_props)
-        self.assertIn("spec", house_props)
-        # Nullable spec must preserve HouseTaskRequest structure in schema or $defs.
-        serialized_house = json.dumps(house_schema, ensure_ascii=False)
-        self.assertIn("auto_layout", serialized_house)
-        self.assertIn("new_project", serialized_house)
-
-        sim_schema = by_name["pvsyst_run_simulation"].input_schema
-        sim_props = sim_schema.get("properties", {})
-        self.assertIn("background", sim_props)
-        self.assertIn("job_id", sim_props)
-        self.assertIn("project", sim_props)
-        self.assertIn("variant", sim_props)
+    def test_default_workflow_inputs_and_polling_fields(self):
+        tools = asyncio.run(create_mcp_server().list_tools())
+        schemas = {tool.name: tool.input_schema for tool in tools}
+        house = schemas["pvsyst_run_house_task"]
+        self.assertLessEqual({"background", "job_id", "spec"}, house["properties"].keys())
+        self.assertLessEqual({"auto_layout", "new_project"}, house["$defs"]["HouseTaskRequest"]["properties"].keys())
+        simulation = schemas["pvsyst_run_simulation"]["properties"]
+        self.assertLessEqual({"background", "job_id", "project", "variant"}, simulation.keys())
+        study = schemas["pvsyst_run_feasibility_study"]["$defs"]["FeasibilityStudyRequest"]
+        self.assertLessEqual({"pareto", "tmy_synthesis"}, study["properties"].keys())
+        self.assertIn("engineering_audits", schemas["pvsyst_export_engineering_delivery"]["properties"])
+        self.assertLessEqual({"scada_audit", "tx_thermal"}, schemas["pvsyst_diagnose_results"]["properties"].keys())
 
     def test_house_task_argument_mutual_exclusion(self):
         with self.assertRaisesRegex(ValueError, "job_id"):

@@ -11,6 +11,11 @@ from pvsyst_auto.project.template import _mppt_inputs
 from pvsyst_auto.validation import is_finite_number as _is_number, is_strict_int as _is_int
 
 
+def _requires_partition(spec: dict) -> bool:
+    return (spec.get("zones") is not None or spec.get("variant_policy", "single") != "single"
+            or len((spec.get("ground_layout") or {}).get("sub_orientations") or ()) > 8)
+
+
 def _pan_float(pan_fields: dict, *keys: str) -> float | None:
     for k in keys:
         vals = pan_fields.get(k)
@@ -448,10 +453,7 @@ def _compact_design_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
     for k, v in evidence.items():
         if k in _EVIDENCE_DROP_KEYS:
             continue
-        if k == "declared":
-            if v:
-                out[k] = v
-        elif k == "reconstructed_components":
+        if k in ("declared", "reconstructed_components"):
             if v:
                 out[k] = v
         elif k == "components" and isinstance(v, dict):
@@ -528,7 +530,7 @@ def compact_design_response(result: dict[str, Any], *, verbose: bool = False) ->
         else:
             result["loss_baseline_disclosure"] = _compact_loss_baseline(lbd)
     if is_ready_dry_run and isinstance(arts := result.get("artifacts"), dict):
-        sim_vals = set((arts.get("simulate") or {}).values()) if isinstance(arts.get("simulate"), dict) else set()
+        sim_vals = set(simulate.values()) if isinstance(simulate := arts.get("simulate"), dict) else set()
         compact_arts: dict[str, Any] = {}
         for ak, av in arts.items():
             if ak == "planned" and isinstance(av, dict) and sim_vals and set(av.values()) <= sim_vals:

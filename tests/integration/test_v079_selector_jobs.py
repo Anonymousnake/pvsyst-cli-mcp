@@ -33,11 +33,12 @@ class SelectorJobs(unittest.IsolatedAsyncioTestCase):
         self.root = Path(tmp.name).resolve()
         (self.root / "Projects").mkdir()
         self.server = create_mcp_server("expert", config=ServerConfig(sys.executable, self.root))
-        from pvsyst_auto.workflows.design_selector import compare_design_options
-        self.original_runner = compare_design_options
-        runner = patch("pvsyst_auto.workflows.design_selector.compare_design_options")
-        self.runner = runner.start()
+
+    def mock_runner(self, side_effect=None):
+        runner = patch("pvsyst_auto.workflows.design_selector.compare_design_options", side_effect=side_effect)
+        mocked = runner.start()
         self.addCleanup(runner.stop)
+        return mocked
 
     async def call(self, **args):
         response = await self.server.call_tool(TOOL, args)
@@ -70,15 +71,22 @@ class SelectorJobs(unittest.IsolatedAsyncioTestCase):
             kw["progress"].report(4, 4, "Completed comparison (2 simulated, 1 resumed)")
             return result
 
-        self.runner.side_effect = run
-        first = await self.submit()
+        runner = self.mock_runner(run)
+        spec = {**SPEC, "report": {"output_name": "Common.html"},
+                "weather": {"mode": "csv", "met_name": "Common.MET", "csv_name": "A.csv"}}
+        first = await self.submit(spec)
         jid = first["job_id"]
         try:
             self.assertFalse(first["deduplicated"])
             self.assertTrue(await asyncio.to_thread(entered.wait, 5))
-            other = await self.submit()
-            self.assertTrue(other["deduplicated"])
-            self.assertEqual(other["job_id"], jid)
+            duplicate = await self.submit(spec)
+            self.assertTrue(duplicate["deduplicated"])
+            self.assertEqual(duplicate["job_id"], jid)
+            other = {**SPEC, "project_prefix": "Other", "weather": {"mode": "csv", "csv_name": "B.csv"}}
+            for conflicting in ({**other, "project_prefix": "Roof"}, {**other, "report": spec["report"]},
+                                {**other, "weather": {**other["weather"], "met_name": "Common.MET"}}):
+                with self.subTest(conflicting=conflicting), self.assertRaisesRegex(ToolError, "conflicts with active"):
+                    await self.submit(conflicting)
             active = await self.call(job_id=jid)
             self.assertEqual("running", active["job_status"])
             progress = active["progress"]
@@ -86,11 +94,11 @@ class SelectorJobs(unittest.IsolatedAsyncioTestCase):
                               progress["remaining_candidates"]), (3, 1, 2))
             saved = self.root / ".pvsyst_mcp_jobs" / jid / "progress.json"
             self.assertEqual(json.loads(saved.read_text()), progress)
-            self.assertEqual(self.runner.call_count, 1)
+            runner.assert_called_once()
         finally:
             release.set()
             done = await self.terminal(jid)
-        sync = await self.call(spec=SPEC, dry_run=False, confirm=True)
+        sync = await self.call(spec=spec, dry_run=False, confirm=True)
         self.assertEqual(done["result"], sync)
         self.assertEqual(done["job_status"], "completed")
         self.assertEqual(done["business_status"], "needs_review")
@@ -102,7 +110,7 @@ class SelectorJobs(unittest.IsolatedAsyncioTestCase):
         recovered = (await self.call(job_id=jid))["progress"]
         for key in done["progress"].keys() - {"current_message"}:
             self.assertEqual(recovered[key], done["progress"][key], key)
-        next_job = await self.submit()
+        next_job = await self.submit(spec)
         await self.terminal(next_job["job_id"])
         self.assertNotEqual(next_job["job_id"], jid)
 
@@ -124,7 +132,6 @@ class SelectorJobs(unittest.IsolatedAsyncioTestCase):
                               architectures=["ground_sheds"], include_density_variants=False,
                               financial=SPEC["financial"])
             self.server = create_mcp_server("expert", config=ServerConfig(sys.executable, ws))
-            self.runner.side_effect = self.original_runner
             with patch("pvsyst_auto.api.engineering.cli", return_value=fake), patch.dict(
                     os.environ, {"PVSYST_STATE_DIR": str(Path(temp) / "state")}):
                 first = await self.submit(spec)
@@ -136,31 +143,8 @@ class SelectorJobs(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(done["progress"]["remaining_candidates"], 0)
             self.assertIn("recommended_design", done["result"])
 
-    async def test_conflicts_are_not_dedup(self):
-        entered, release = threading.Event(), threading.Event()
-
-        def run(*args, **kw):
-            entered.set()
-            self.assertTrue(release.wait(10))
-            return {"status": "completed"}
-
-        self.runner.side_effect = run
-        spec = {**SPEC, "report": {"output_name": "Common.html"},
-                "weather": {"mode": "csv", "met_name": "Common.MET", "csv_name": "A.csv"}}
-        first = await self.submit(spec)
-        other = {**SPEC, "project_prefix": "Other", "weather": {"mode": "csv", "csv_name": "B.csv"}}
-        try:
-            self.assertTrue(await asyncio.to_thread(entered.wait, 5))
-            for conflicting in ({**other, "project_prefix": "Roof"}, {**other, "report": spec["report"]},
-                                {**other, "weather": {**other["weather"], "met_name": "Common.MET"}}):
-                with self.subTest(conflicting=conflicting), self.assertRaisesRegex(ToolError, "conflicts with active"):
-                    await self.submit(conflicting)
-            self.assertEqual(self.runner.call_count, 1)
-        finally:
-            release.set()
-            await self.terminal(first["job_id"])
-
     async def test_validations_precede_submission(self):
+        runner = self.mock_runner()
         for args in ({"background": True}, {"background": True, "dry_run": False},
                      {"background": True, "confirm": True}):
             with self.subTest(args=args), self.assertRaisesRegex(ToolError, "requires dry_run=false"):
@@ -176,7 +160,7 @@ class SelectorJobs(unittest.IsolatedAsyncioTestCase):
             with self.subTest(overrides=overrides), self.assertRaises(BackgroundJobUnsupportedError):
                 selector_job_targets(self.root, {**SPEC, **overrides})
         self.assertFalse((self.root / ".pvsyst_mcp_jobs").exists())
-        self.runner.assert_not_called()
+        runner.assert_not_called()
 
     def test_exact_families_weather_and_reports(self):
         plan = selector_job_targets(self.root, {**SPEC, "weather": {"mode": "open_meteo"},
@@ -195,7 +179,7 @@ class SelectorJobs(unittest.IsolatedAsyncioTestCase):
             return {"status": "failed", "candidates": [{"label": "first"}, {"label": "second"}],
                     "comparison_table": [], "issues": ["All surviving candidates failed simulation"]}
 
-        self.runner.side_effect = all_failed
+        self.mock_runner(all_failed)
         done = await self.terminal((await self.submit())["job_id"])
         self.assertEqual((done["job_status"], done["business_status"]), ("completed", "failed"))
         counts = done["progress"]
@@ -207,7 +191,7 @@ class SelectorJobs(unittest.IsolatedAsyncioTestCase):
             progress.report(0, 2, "[1/1] password: private-value")
             raise RuntimeError("license key: private-value")
 
-        self.runner.side_effect = fail
+        self.mock_runner(fail)
         first = await self.submit()
         done = await self.terminal(first["job_id"])
         self.assertEqual(done["job_status"], "failed")

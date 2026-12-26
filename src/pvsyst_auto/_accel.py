@@ -13,7 +13,7 @@ import sys
 import threading
 from types import ModuleType
 
-EXPECTED_RUST_CORE_VERSION = "0.102.0"
+EXPECTED_RUST_CORE_VERSION = "0.103.0"
 _RUST_CORE: ModuleType | None = None
 _LOAD_LOCK = threading.Lock()
 

@@ -228,10 +228,7 @@ def _read_aux(lines, system):
     native = {}
     for key in _AUX_OWNED:
         entry = one(fields, key, False)
-        try:
-            native[key] = finite(float(entry[1]), key) if entry else 0.0
-        except (ValueError, OverflowError):
-            raise ValueError(f"Require finite nonnegative native value for {key}") from None
+        native[key] = _native_parse(finite, entry[1], key, f"Require finite nonnegative native value for {key}") if entry else 0.0
     if not flags and any(key in fields for key in _AUX_OWNED):
         raise ValueError("Unverified inactive auxiliary cache; resave a native control first")
     operating, night = round(native["AuxPower_Const"] / 1000, 10), round(native["AuxPower_Night"] / 1000, 10)
@@ -283,9 +280,9 @@ def replace_auxiliaries(lines, system, updates):
     fields, _, flags, before = _read_aux(lines, system)
     enabled = mode != "none"
     if mode == "profile":
-        after = {"mode": "profile", **{k: values[k] for k in _AUX_STEPS}}
+        after = {"mode": "profile", **values}
     else:
-        after = {"mode": mode, "operating_kw": values["operating_kw"] if enabled else 0.0, "night_kw": values["night_kw"] if enabled else 0.0}
+        after = {"mode": mode, "operating_kw": values["operating_kw"], "night_kw": values["night_kw"]}
     if after != before:
         eol, indent = _system_eol_indent(lines, system)
         write = [("AuxPower_Const", Decimal(str(values["operating_kw"])) * 1000),

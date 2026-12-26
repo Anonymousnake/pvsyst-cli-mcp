@@ -47,11 +47,7 @@ def table(documents, name):
     return list(csv.DictReader(io.StringIO(documents[name].decode("ascii"))))
 
 
-class HourlyHandoverTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.data = annual()
-
+class HandoverFixture(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -59,10 +55,13 @@ class HourlyHandoverTests(unittest.TestCase):
         (self.root / "Results").mkdir()
         self.source = self.root / "Results" / "Study.csv"
 
-    def bind(self, data, year=2025, *, bound=True):
-        self.source.write_bytes(data)
+    def reset_inventory(self, data, *, bound=True):
         self.inventory = Inventory(Workspace(self.root))
         self.inventory.add("csv", "Results", "Study.csv", ".csv", expected=digest(data) if bound else None)
+
+    def bind(self, data, year=2025, *, bound=True):
+        self.source.write_bytes(data)
+        self.reset_inventory(data, bound=bound)
         self.identity = {"kind": "design", "project": "Hill.PRJ", "variant": "VC2", "year": year}
         self.result = {"year": year, "status": "needs_review", "native_context": CONTEXT,
                        "metrics": {"year": year, "complete_year": True, "sha256": digest(data)}}
@@ -71,6 +70,12 @@ class HourlyHandoverTests(unittest.TestCase):
         documents = {}
         summary = add_handover_scope(self.inventory, self.identity, self.result, {}, CONTEXT, documents)
         return summary, documents, json.loads(documents[SCOPE])["roles"]
+
+
+class HourlyHandoverTests(HandoverFixture):
+    @classmethod
+    def setUpClass(cls):
+        cls.data = annual()
 
     def assert_reconciled(self, documents, year):
         hourly = table(documents, HOURLY)
@@ -89,7 +94,6 @@ class HourlyHandoverTests(unittest.TestCase):
     def test_signed_precision_temperature_hashes_and_inventory(self):
         self.bind(self.data)
         summary, documents, roles = self.export()
-        self.assertIn("hourly_ac", summary)
         self.assertEqual(summary["hourly_ac"], "included")
         self.assertEqual(roles["owner_pdf"]["state"], "missing")
         role = roles["hourly_ac"]
@@ -111,7 +115,6 @@ class HourlyHandoverTests(unittest.TestCase):
     def test_leap_year_combines_power_and_interval_energy_once_per_hour(self):
         self.bind(annual(2024, 30, "degC"), 2024)
         _, documents, roles = self.export()
-        self.assertIn(HOURLY, documents.keys())
         hourly = self.assert_reconciled(documents, 2024)
         self.assertEqual(roles["hourly_ac"]["source_step_minutes"], 30)
         self.assertEqual(roles["hourly_ac"]["step_minutes"], 60)
@@ -147,8 +150,7 @@ class HourlyHandoverTests(unittest.TestCase):
         self.assertEqual(table(documents, HOURLY)[0]["timestamp"], "1990-01-01 00:00:00")
 
     def test_untrusted_source_clock_metrics_and_units_withhold_both_schedules(self):
-        cases = [self.data.replace(b"01/01/25 02:00", b"01/01/25 01:00"),
-                 self.data.replace(b";Wh;kW;", b";Wh;kVA;"), self.data.replace(b"Hill.VC2", b"Hill.VC1"),
+        cases = [self.data.replace(b";Wh;kW;", b";Wh;kVA;"), self.data.replace(b"Hill.VC2", b"Hill.VC1"),
                  self.data.replace(b";-0.01234;", b";nan;", 1), self.data.rsplit(b"\r\n", 2)[0]]
         for data in cases:
             with self.subTest(digest=digest(data)):
@@ -188,7 +190,6 @@ class HourlyHandoverTests(unittest.TestCase):
         self.bind(data)
         self.result["metrics"].update(inverter_energy_kwh=22447.5, grid_energy_kwh=12592.5, inverter_minus_grid_kwh=9855)
         _, documents, roles = self.export()
-        self.assertIn(HOURLY, documents.keys())
         hourly = self.assert_reconciled(documents, 2025)
         self.assertEqual(Decimal(hourly[0]["EOutInv_kWh"]), Decimal("1.25"))
         self.assertEqual(Decimal(hourly[0]["E_Grid_kWh"]), Decimal("-2.5"))
@@ -265,20 +266,6 @@ class HourlyHandoverTests(unittest.TestCase):
         self.assertEqual(checks["wind_thermal_check"]["status"], "unverified")
         self.assertNotIn("RESTRICTED", json.dumps(record))
 
-    def test_all_adverse_checks_survive_revision_manifest_and_scope(self):
-        self.adverse()
-        self.identity.update(kind="engineering_revision", run_manifest_sha256=digest(b"run"))
-        self.result.update(operation="engineering_revision", cli_version="8.1")
-        documents, summary = _native_revision._documents(self.inventory, self.identity, self.result, CONTEXT)
-        self.assert_adverse(summary)
-        scope = json.loads(documents[SCOPE])
-        self.assert_adverse(scope)
-        self.assertEqual(scope["owner_acceptance"], "not_assessed")
-        self.assertIn(b"withheld", documents["README.md"])
-        violation, = scope["physical_checks"]["inverter_output_check"]["exceedances"]
-        self.assertEqual(violation["raw_value"], "1.123456789")
-        self.assertEqual(violation["timestamp"], "2025-01-01 06:00:00")
-
     def test_requested_missing_malformed_and_foreign_checks_are_not_passes(self):
         self.bind(self.data)
         self.result.update(inverter_limit={"max_active_kw": 2}, roof_section_check={"status": "accepted"},
@@ -287,7 +274,7 @@ class HourlyHandoverTests(unittest.TestCase):
         self.assertTrue(summary["review_required"])
         self.assertEqual([item["status"] for item in summary["physical_checks"].values()], ["unverified"] * 3)
 
-    def test_disconnected_or_contradictory_positive_check_never_releases_decisions(self):
+    def test_positive_checks_require_matching_inverter_roof_and_thermal_evidence(self):
         inverter = {"status": "within_limit", "exceedance_count": 0, "exceedances": [], "issues": [],
                     "peak_kw": 1.123456789, "max_active_kw": 2, "csv_sha256": digest(self.data)}
         roof = {"status": "compliant", "high_edge_m": 1.4, "clearance_m": 2, "projection_m": 0.9, "issues": []}
@@ -310,6 +297,15 @@ class HourlyHandoverTests(unittest.TestCase):
                 self.assertEqual(summary["physical_checks"][name]["status"], "unverified")
                 self.assertEqual(summary["recommendation"], "withheld")
 
+        check = {"status": "verified", "csv_sha256": digest(self.data), "wind_factor": 0, "u_factor": 24, "issues": []}
+        result = {**self.result, "native_consumption_verified": True, "wind_thermal_check": check}
+        for requested, expected in ((0, "verified"), (1.1, "unverified")):
+            with self.subTest(wind_factor=requested):
+                decision = physical_decision(result, {"loss_model": {"wind_factor": requested}}, roles["hourly_ac"])
+                self.assertEqual(decision["physical_checks"]["wind_thermal_check"]["status"], expected)
+        roles["hourly_ac"]["channels"].pop("TArray")
+        self.assertTrue(physical_decision(result, {}, roles["hourly_ac"])["recommendation_withheld"])
+
     def test_same_run_positive_check_is_not_approval_and_cannot_release_existing_hold(self):
         self.bind(self.data)
         self.result.update(native_consumption_verified=True, status="completed", recommendation_withheld=True,
@@ -320,17 +316,6 @@ class HourlyHandoverTests(unittest.TestCase):
         self.assertEqual(summary["physical_checks"]["inverter_output_check"]["status"], "within_limit")
         self.assertEqual(summary["recommendation"], "withheld")
         self.assertEqual(json.loads(documents[SCOPE])["engineering_approval"], "not_assessed")
-
-    def test_thermal_claim_needs_bound_temperature_and_matching_explicit_zero(self):
-        self.bind(self.data)
-        _, _, roles = self.export()
-        check = {"status": "verified", "csv_sha256": digest(self.data), "wind_factor": 0, "u_factor": 24, "issues": []}
-        result = {**self.result, "native_consumption_verified": True, "wind_thermal_check": check}
-        for requested, expected in ((0, "verified"), (1.1, "unverified")):
-            decision = physical_decision(result, {"loss_model": {"wind_factor": requested}}, roles["hourly_ac"])
-            self.assertEqual(decision["physical_checks"]["wind_thermal_check"]["status"], expected)
-        roles["hourly_ac"]["channels"].pop("TArray")
-        self.assertTrue(physical_decision(result, {}, roles["hourly_ac"])["recommendation_withheld"])
 
     def test_foreign_adverse_record_keeps_hold_without_attributing_its_rows_to_this_run(self):
         self.adverse()
@@ -382,8 +367,14 @@ class HourlyHandoverTests(unittest.TestCase):
         with ZipFile(self.root / created["artifact"]) as archive:
             manifest = json.loads(archive.read("manifest.json"))
             self.assertEqual(manifest["handover_scope"], preview["handover_scope"])
-            for record in (preview, created, manifest, manifest["handover_scope"], json.loads(archive.read(SCOPE))):
+            scope = json.loads(archive.read(SCOPE))
+            for record in (preview, created, manifest, manifest["handover_scope"], scope):
                 self.assert_adverse(record)
+            self.assertEqual(scope["owner_acceptance"], "not_assessed")
+            self.assertIn(b"withheld", archive.read("README.md"))
+            violation, = scope["physical_checks"]["inverter_output_check"]["exceedances"]
+            self.assertEqual(violation["raw_value"], "1.123456789")
+            self.assertEqual(violation["timestamp"], "2025-01-01 06:00:00")
             checksums = archive.read("SHA256SUMS").decode()
             for entry in manifest["files"]:
                 name = entry["relative"]

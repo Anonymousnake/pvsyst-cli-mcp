@@ -9,7 +9,7 @@ import re
 from typing import Any
 
 from pvsyst_auto.components.editor import generator_state, replace_generator
-from pvsyst_auto.pvobject import ASSIGNMENT, has_object, objects, replace_value
+from pvsyst_auto.pvobject import ASSIGNMENT, has_object, replace_value, root_block
 from pvsyst_auto.pvobject import FIELD
 from pvsyst_auto.native.load_records import grid_limit_state, horizon_state, p50_state, replace_grid_limit, replace_horizon, replace_p50
 from pvsyst_auto.project.circuit import (
@@ -186,31 +186,29 @@ def _validate_request(store, *, requested, generator_updates, dry_run, add_utf8_
                       power_sharing_enabled, independent_mppt_enabled, control_params):
     if (ae := control_params.get("ageing_enabled")) is not None and type(ae) is not bool:
         raise ValueError("ageing_enabled must be a strict boolean")
-    has_core_edit = (any(changes for changes, _ in requested) or generator_updates is not None
-                     or power_sharing_enabled is not None or independent_mppt_enabled is not None)
-    active = [(p, lbl, v) for p, lbl, _, v in _EXCLUSIVE_CONTROLS if control_params.get(p) is not None]
-    for param_key, _, _ in active:
+    has_changes = any(changes for changes, _ in requested)
+    has_switch = power_sharing_enabled is not None or independent_mppt_enabled is not None
+    has_core_edit = has_changes or generator_updates is not None or has_switch
+    active = {key: (label, result_key, verb) for key, label, result_key, verb in _EXCLUSIVE_CONTROLS
+              if control_params.get(key) is not None}
+    for param_key in active:
         if param_key != "ageing_enabled" and not isinstance(control_params[param_key], dict):
             raise ValueError(f"{param_key} must be an object")
-    if active and (has_core_edit or (len(active) > 1 and not all(p in _COMPOSABLE_CONTROLS for p, _, _ in active))):
-        _, label, verb = active[0]
-        if any(p == "system_unavailability_updates" for p, _, _ in active):
-            label, verb = "System-unavailability removal", "requires"
+    if active and (has_core_edit or (len(active) > 1 and not active.keys() <= _COMPOSABLE_CONTROLS)):
+        label, _, verb = next(iter(active.values()))
         raise ValueError(f"{label} {verb} a separate transaction; variant_name may accompany it")
     if len(active) > 1:
-        active_keys = {p for p, _, _ in active}
-        if "power_controls_updates" in active_keys and (active_keys & {"grid_limit_updates", "power_factor_updates", "auxiliary_updates"}):
+        if "power_controls_updates" in active and (active.keys() & {"grid_limit_updates", "power_factor_updates", "auxiliary_updates"}):
             raise ValueError("power_controls_updates already manages grid limit, power factor, and auxiliary settings; do not combine with individual pvSystem controls")
         pv_sys_setters = [
-            p for p, _, _ in active
-            if p in _PV_SYSTEM_CONTROLS and not _is_removal_control(p, control_params[p])
+            key for key in active.keys() & _PV_SYSTEM_CONTROLS if not _is_removal_control(key, control_params[key])
         ]
         if len(pv_sys_setters) > 1:
             raise ValueError("Multiple active pvSystem flag-owning controls cannot be combined in one transaction; use power_controls_updates for combined grid limit and power factor")
         hz = control_params.get("horizon_updates")
         aux = control_params.get("auxiliary_updates")
-        aux_profile = isinstance(aux, dict) and aux.get("mode") == "profile"
-        if hz is not None and not _is_removal_control("horizon_updates", hz) and ((active_keys & _HORIZON_SENSITIVE_CONTROLS) or aux_profile):
+        aux_profile = aux is not None and aux.get("mode") == "profile"
+        if hz is not None and not _is_removal_control("horizon_updates", hz) and ((active.keys() & _HORIZON_SENSITIVE_CONTROLS) or aux_profile):
             raise ValueError("Horizon updates cannot be combined with horizon-sensitive pvSystem or auxiliary profile controls in one transaction")
         p50 = control_params.get("p50_p90_updates")
         if p50 is not None and not _is_removal_control("p50_p90_updates", p50) and aux_profile:
@@ -225,11 +223,10 @@ def _validate_request(store, *, requested, generator_updates, dry_run, add_utf8_
         if switch is not None:
             if not isinstance(switch, bool):
                 raise ValueError(f"{name} must be a boolean")
-            if (any(changes for changes, _ in requested) or generator_updates is not None
+            if (has_changes or generator_updates is not None
                     or variant_name is not None or (power_sharing_enabled is not None and independent_mppt_enabled is not None)):
                 raise ValueError("Mode/sharing changes require separate parameter transactions")
-    if (not any(c for c, _ in requested) and not generator_updates and variant_name is None
-            and power_sharing_enabled is None and independent_mppt_enabled is None and not active) or any(
+    if (not has_changes and not generator_updates and variant_name is None and not has_switch and not active) or any(
             c is not None and (not isinstance(c, dict) or any(k not in allowed for k in c)) for c, allowed in requested):
         raise ValueError("Provide supported parameter updates or variant_name")
     if generator_updates is not None:
@@ -237,6 +234,7 @@ def _validate_request(store, *, requested, generator_updates, dry_run, add_utf8_
             raise ValueError("generator_updates must be a nonempty dictionary")
         if set(requested[0][0] or {}) & {"VBkUpEncl_syst", "VBkUpDecl_syst"}:
             raise ValueError("Use generator_updates.thresholds for thresholds in a generator transaction")
+    return active
 
 
 def _apply_core_edits(store, lines, arrays, system, *, subarray_id, orientation_id, subarray_updates,
@@ -260,12 +258,12 @@ def _apply_core_edits(store, lines, arrays, system, *, subarray_id, orientation_
     if (subarray_updates or power_sharing_enabled is not None or independent_mppt_enabled is not None) and (
             not isinstance(subarray_id, int) or isinstance(subarray_id, bool) or subarray_id not in arrays):
         raise ValueError("Subarray ID does not exist")
-    for loss in set(subarray_updates or {}) & {"LIDLoss", "PMismMPP", "ModuleQualityLoss"}:
+    if losses := set(subarray_updates or {}) & {"LIDLoss", "PMismMPP", "ModuleQualityLoss"}:
         versions = store._field_indices(lines, arrays[subarray_id], "Version")
         kinds = store._field_indices(lines, system, "SystemType") if system is not None else []
         if (len(versions) != 1 or FIELD.fullmatch(lines[versions[0]].rstrip("\r\n"))[2] not in NATIVE_TEXT_OR_SEED
                 or len(kinds) != 1 or FIELD.fullmatch(lines[kinds[0]].rstrip("\r\n"))[2] != "Grid"):
-            raise ValueError(f"{loss} editing requires a verified {SEED_LABEL} grid subarray")
+            raise ValueError(f"{next(iter(losses))} editing requires a verified {SEED_LABEL} grid subarray")
     if "NModSerie" in (subarray_updates or {}):
         store._require_no_geometry(lines)
     loss_modes = {}
@@ -394,7 +392,7 @@ def _apply_one_control(store, lines, arrays, system, *, param_key, control, resu
         control = "Combined power controls"
     if param_key == "bifacial_updates":
         orient_bounds = store._orientation(lines, orientation_id)
-        if isinstance(payload, dict) and payload.get("enabled", True) is not False and bifacial_state(lines, orient_bounds).get("enabled") is False:
+        if payload.get("enabled", True) is not False and bifacial_state(lines, orient_bounds).get("enabled") is False:
             for bounds in arrays.values():
                 orient_idx = store._field_indices(lines, bounds, "NoOrientation")
                 if len(orient_idx) == 1 and FIELD.fullmatch(lines[orient_idx[0]].rstrip("\r\n"))[2].strip() == str(orientation_id):
@@ -462,23 +460,18 @@ def _apply_one_control(store, lines, arrays, system, *, param_key, control, resu
             raise ValueError("System unavailability requires hexadecimal root Flags")
         return {result_key: replace_system_unavailability(lines, system, payload)}
 
-    horizon_sensitive = param_key in _HORIZON_SENSITIVE_CONTROLS or (
-        param_key == "auxiliary_updates" and payload.get("mode") == "profile"
-    )
-    if (not whole_system_control and orientation_id != 1
-            or (not whole_system_control and [g[2] for g in store._orientation_list(lines)[1]] != [1])
-            or (param_key not in ("inverter_temperature_updates", "power_factor_updates", "power_controls_updates", "p50_p90_updates", "horizon_updates", "auxiliary_updates")
-                and has_object(lines, "pvLoad"))
+    horizon_sensitive = param_key in _HORIZON_SENSITIVE_CONTROLS or param_key == "auxiliary_updates"
+    if (not whole_system_control and (orientation_id != 1 or [g[2] for g in store._orientation_list(lines)[1]] != [1]
+                                     or has_object(lines, "pvLoad"))
             or (horizon_sensitive and any("PVObject_Horizon=" in line for line in lines))):
         raise ValueError(f"{control} editing requires one orientation, no loads and a supported horizon state")
-    if param_key not in ("inverter_temperature_updates", "power_factor_updates", "power_controls_updates", "p50_p90_updates", "horizon_updates", "auxiliary_updates"):
+    bounds = None
+    if not whole_system_control:
         flags = store._field_indices(lines, system, "Flags")
         if len(flags) != 1 or not re.fullmatch(r"\$0{1,8}", FIELD.fullmatch(lines[flags[0]].rstrip("\r\n"))[2]):
             raise ValueError(f"{control} editing requires plain Grid system Flags=$00")
-    bounds = None
-    if not whole_system_control:
         bounds = next(iter(arrays.values()))
-        root = next(b for b in objects("".join(lines[bounds[0]:bounds[1] + 1])) if not b.path)
+        root = root_block(lines, bounds)
         strings = root.one("NStringCh")[1]
         if (root.one("NoOrientation")[1] != "1" or not strings.isdigit() or int(strings) < 1
                 or root.one("NStrOrient1")[1] != strings
@@ -506,7 +499,7 @@ def _apply_one_control(store, lines, arrays, system, *, param_key, control, resu
     if param_key in dispatch:
         return {result_key: dispatch[param_key]()}
     name_key = "orientation_name" if param_key == "seasonal_updates" else "profile_name"
-    display_name = payload.get(name_key) if isinstance(payload, dict) else None
+    display_name = payload.get(name_key)
     if display_name is not None:
         store._validate_display_name(display_name, name_key)
         if not display_name.isascii() and not bom_prefix:
@@ -524,7 +517,7 @@ def update_parameters(store, project: str, variant: str, expected_sha256: str | 
     if unknown := (set(control_params) - expected_controls):
         raise TypeError(f"Unexpected update parameter(s): {sorted(unknown)}")
     requested = ((subarray_updates, ALLOWED_SUBARRAY), (orientation_updates, ALLOWED_ORIENTATION), (main_array_updates, ALLOWED_MAIN_ARRAY))
-    _validate_request(
+    active = _validate_request(
         store, requested=requested, generator_updates=generator_updates, dry_run=dry_run, add_utf8_bom=add_utf8_bom,
         variant_name=variant_name, power_sharing_enabled=power_sharing_enabled,
         independent_mppt_enabled=independent_mppt_enabled, control_params=control_params,
@@ -559,10 +552,9 @@ def update_parameters(store, project: str, variant: str, expected_sha256: str | 
             candidate_text = write_native_thermal("".join(lines), u_factor=main_array_updates["UFactor"],
                                                   wind_factor=main_array_updates["wind_factor"])
             lines = candidate_text.splitlines(keepends=True)
-        active = [(p, lbl, rkey) for p, lbl, rkey, _ in _EXCLUSIVE_CONTROLS if control_params.get(p) is not None]
-        active.sort(key=lambda item: 0 if _is_removal_control(item[0], control_params[item[0]]) else 1)
         control_extras = {}
-        for param_key, control, result_key in active:
+        for param_key in sorted(active, key=lambda key: not _is_removal_control(key, control_params[key])):
+            control, result_key, _ = active[param_key]
             cur_arrays, cur_system = store._sections(lines)
             control_extras.update(_apply_one_control(
                 store, lines, cur_arrays, cur_system, param_key=param_key, control=control,
@@ -583,7 +575,7 @@ def update_parameters(store, project: str, variant: str, expected_sha256: str | 
                 )
                 if has_aux_prof and has_p50:
                     raise ValueError("Coupled P50 parameter block with profile auxiliary fields requires separate review")
-                if "p50_p90_updates" in dict.fromkeys(p for p, _, _ in active):
+                if "p50_p90_updates" in active:
                     if (p50_after := p50_state(lines)).get("mode") is None:
                         raise ValueError(p50_after.get("issue") or "Candidate P50/P90 state is invalid")
         cache_clear = None

@@ -244,6 +244,20 @@ _COMMON = re.compile(r"\b(?:all models|all variants|common (?:specifications|par
 _BARE_MODEL = re.compile(r"[A-Z][A-Z0-9./_-]{2,}", re.I | re.ASCII)
 
 
+def supplier_pan_text(raw: bytes) -> str:
+    """Accept a labelled supplier sheet, never a native object or an arbitrary renamed file."""
+    text = raw.decode("utf-8-sig")
+    if len(text) > 300_000 or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ufffd]", text):
+        raise ValueError("Expected bounded supplier PAN text without binary or replacement characters")
+    if re.search(r"(?im)^\s*(?:end\s+of\s+)?pvobject|^\s*(?:pvmodule|pvversion|versionpvsyst)\s*[=;]", text):
+        raise ValueError("Native PAN objects belong in the workspace component library")
+    lines = [line.strip(" \t|*#") for line in text.splitlines()]
+    if not any(_HEADER.match(line) and _model_heading(line) for line in lines) or not any(
+            _ROW.match(line) and _CELL.search(line) for line in lines):
+        raise ValueError("Supply a labelled module model and electrical ratings in supplier PAN text")
+    return text
+
+
 @dataclass
 class _Section:
     names: list[str]
@@ -275,7 +289,7 @@ def _rows(text, sections):
     columns: list[str] = []
     sections.append(_Section(columns))
     sub_layout: tuple[int, int] = (1, 0)
-    for line in text.splitlines():
+    for number, line in enumerate(text.splitlines(), 1):
         row = line.strip(" \t|*#")
         if not row:
             continue
@@ -345,7 +359,7 @@ def _rows(text, sections):
             else:
                 # Preserve units printed only in headings as context, never as inline evidence.
                 hits.append((value, unit, line.strip(), raw, token or ""))
-        yield columns, key, hits, sub_layout, bool(heading)
+        yield columns, key, hits, sub_layout, bool(heading), number
 
 
 _AUX_VALUE = re.compile(
@@ -390,15 +404,21 @@ def _family_detail(line):
     )
 
 
+def _matching_columns(headings, selected, manufacturer):
+    if not selected:
+        return []
+    exact = selected.casefold()
+    return [index for index, heading in enumerate(headings)
+            if heading.casefold() == exact or heading_matches(heading, selected, manufacturer)]
+
+
 def _scoped_details(sections, selected, bins, index, manufacturer=None, selected_column=None):
     fields, meta = {}, {}
     materials = []
     conflicts = set()
     family = all(len(section.names) != 1 for section in sections)
     for section in sections:
-        positions = [position for position, name in enumerate(section.names)
-                     if selected and (name.casefold() == selected.casefold()
-                                      or heading_matches(name, selected, manufacturer))]
+        positions = _matching_columns(section.names, selected, manufacturer)
         if len(positions) > 1 and selected_column in positions:
             positions = [selected_column]
         for line, sub_layout in section.lines:
@@ -457,16 +477,14 @@ def select_pan(
     names = {name.casefold(): name for section in sections for name in section.names}
     selected = names.get(model.strip().casefold()) if model else None
     multi = len(names) > 1 or any(len(section.names) > 1 for section in sections) or any(
-        len(group) > 1 or (len(cells) > stride if stride > 1 else len(cells) > 1)
-        for group, _, cells, (stride, _), _ in rows
+        len(cells) > stride for _, _, cells, (stride, _), _, _ in rows
     )
     selection_resolution = None
     selected_column = None
-    heading_groups = [group for group, _, _, _, _ in rows if len(group) > 1]
-    if model and heading_groups:
-        first_group = heading_groups[0]
+    first_group = next((group for group, *_ in rows if len(group) > 1), None)
+    if model and first_group:
         powers: list[float | None] = [None] * len(first_group)
-        for group, key, cells, (stride, stc_offset), _ in rows:
+        for group, key, cells, (stride, stc_offset), _, _ in rows:
             if group != first_group or key != "PNom":
                 continue
             if stride > 1 and len(cells) == len(group) * stride:
@@ -479,14 +497,13 @@ def select_pan(
             first_group, model, maker=manufacturer, nominal_power_w=nominal_power_w,
             nominal_powers=powers, context_text=text,
         )
-        if not selected and selection_resolution.index is not None:
-            selected = first_group[selection_resolution.index]
-        if selection_resolution.index is not None:
-            selected_column = selection_resolution.index
+        selected_column = selection_resolution.index
+        if not selected and selected_column is not None:
+            selected = first_group[selected_column]
     if not selected and len(names) == 1 and not multi:
         selected = next(iter(names.values()))
     errors = list(selection_resolution.issues) if selection_resolution else []
-    selected_display = model.strip() if selection_resolution is not None and model and selected else selected
+    selected_display = model.strip() if selection_resolution and selected else selected
     meta = dict(detected_models=list(names.values()), selected_model=selected_display,
                 selected_model_column=None, ambiguities=errors)
     if selection_resolution is not None:
@@ -507,7 +524,7 @@ def select_pan(
     index = 0
     bins = []
     if multi and not names:
-        for _, key, cells, (stride, stc_offset), _ in rows:
+        for _, key, cells, (stride, stc_offset), _, _ in rows:
             if key == "PNom" and len(cells) > stride:
                 bins = (
                     [cells[i * stride + stc_offset] for i in range(len(cells) // stride)]
@@ -532,14 +549,12 @@ def select_pan(
     meta.update(details)
     electrical: dict[str, _FieldHit] = {}
     heading_unit_keys: dict[str, bool] = {}
-    for group, key, cells, (stride, stc_offset), has_heading_unit in rows:
+    for group, key, cells, (stride, stc_offset), has_heading_unit, number in rows:
         if multi and names and not group:
             continue
         if group:
-            indices = [column_index for column_index, heading in enumerate(group)
-                       if selected and (heading.casefold() == selected.casefold()
-                                        or heading_matches(heading, selected, manufacturer))]
-            if len(indices) != 1 and selected_column is not None and group == heading_groups[0]:
+            indices = _matching_columns(group, selected, manufacturer)
+            if len(indices) != 1 and selected_column is not None and group == first_group:
                 indices = [selected_column]
             if not indices:
                 continue
@@ -562,6 +577,7 @@ def select_pan(
             errors.append(f"{key}: invalid or conflicting STC values")
         elif key not in electrical or hit[4]:
             electrical[key] = hit
+            meta.setdefault("field_lines", {})[key] = number
             heading_unit_keys[key] = has_heading_unit and not bool(hit[4])
     if multi and meta["selected_model_column"] is not None:
         meta["table_column_preview"] = {

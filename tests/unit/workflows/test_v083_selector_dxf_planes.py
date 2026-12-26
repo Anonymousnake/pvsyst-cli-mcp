@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 import json
+import math
 import tempfile
 import unittest
 from copy import deepcopy
 from pathlib import Path
 
 from pvsyst_auto.scene._roof_dxf_planes import resolve_dxf_plane_specs
+from pvsyst_auto.workflows.design_selector import compare_design_options
 from pvsyst_auto.workflows.design_selector_roof import normalize_multiplane_selector_site
+from tests.unit.workflows.test_design_selector import _base_spec, _selector_workspace
+from tests.unit.workflows.test_v079_selector_roof_planes import RoofCli
 
 
 def rect(x, y, w, h):
@@ -19,8 +23,8 @@ class SelectorDxfPlanesV083(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.ws = Path(tmp.name).resolve()
-        (self.ws / "UserData").mkdir()
+        self.ws = Path(tmp.name).resolve() / "PVsyst8.1_Data"
+        (self.ws / "UserData").mkdir(parents=True)
         self.write_dxf(
             [
                 ("ROOF_HIGH", rect(5, 5, 10, 10)),
@@ -61,6 +65,11 @@ class SelectorDxfPlanesV083(unittest.TestCase):
         self.assertEqual(ctx["cad_coverage"]["holes_extracted"], 1)
         self.assertEqual(len(ctx["planes"][0]["exclusion_zones"]), 1)
         self.assertNotIn(str(self.ws), json.dumps(ctx["cad_coverage"]))
+        _, cli, store = _selector_workspace(str(self.ws.parent), RoofCli)
+        spec = _base_spec(site=site, architectures=["roof_flat_tilted"], include_density_variants=False)
+        plan = compare_design_options(cli, store, spec=spec, dry_run=True)
+        self.assertEqual(plan["status"], "ready", (plan["issues"], plan["rejected_candidates"]))
+        self.assertEqual(plan["site_summary"]["cad_coverage"], ctx["cad_coverage"])
 
     def test_opposite_gable_slopes_y_use_resolved_polygons(self):
         self.write_dxf(
@@ -88,6 +97,8 @@ class SelectorDxfPlanesV083(unittest.TestCase):
         )
         self.assertEqual(ctx["source_mode"], "dxf_planes")
         self.assertEqual(ctx["gable_ridge_axis"], "y")
+        self.assertTrue(math.isfinite(ctx["site_area_m2"]))
+        self.assertGreater(ctx["site_area_m2"], 0)
         self.assertEqual(ctx["cad_coverage"]["planes_bound"], ["East", "West"])
         self.assertEqual([p["roof_polygon"][0] for p in ctx["planes"]], [(20.0, 0.0), (0.0, 0.0)])
 

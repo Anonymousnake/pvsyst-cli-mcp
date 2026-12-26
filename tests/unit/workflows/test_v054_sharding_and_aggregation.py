@@ -14,7 +14,8 @@ from pvsyst_auto.modeling.diagnostics import BACKEND_UNSUPPORTED
 from pvsyst_auto.modeling.partition import analyze_and_partition
 from pvsyst_auto.project.variants import VariantStore
 from pvsyst_auto.workflows.design import simulate_design
-from tests._fixtures import FakeCliBase, init_workspace, write_utf8_crlf
+from tests._fixtures import FakeCliBase, write_utf8_crlf
+from tests.unit.workflows.test_v052_scene_and_wiring import _geneva_workspace
 
 
 def _write_synthetic_pvsyst_csv(
@@ -51,9 +52,8 @@ def _write_synthetic_pvsyst_csv(
     return path
 
 
-def _seed_workspace() -> tuple[Path, VariantStore, FakeCliBase]:
-    root = Path(tempfile.mkdtemp(prefix="pvsyst_v054_"))
-    ws = init_workspace(root / "PVsyst8.1_Data")
+def _ground_workspace(test: unittest.TestCase) -> Path:
+    ws = _geneva_workspace(test)
     pan = synthesize_pan_from_datasheet(
         manufacturer="LabPV", model="Mono550", pnom_w=550.0,
         isc_a=13.9, voc_v=49.8, imp_a=13.1, vmp_v=42.0,
@@ -66,16 +66,11 @@ def _seed_workspace() -> tuple[Path, VariantStore, FakeCliBase]:
     )[0]
     write_utf8_crlf(ws / "ComposPV" / "PVmodules" / "LabPV_550W.PAN", pan)
     write_utf8_crlf(ws / "ComposPV" / "Inverters" / "LabInv_100kW.OND", ond)
-    write_utf8_crlf(
-        ws / "Sites" / "Geneva.SIT",
-        "PVObject_=pvSite\n  Version=8.1.7\n  Site=Geneva\n  Country=CH\n  Latitude=46.2\n  Longitude=6.15\n  Altitude=400.0\n  TimeZone=1.0\nEnd of PVObject pvSite\n",
-    )
-    write_utf8_crlf(
-        ws / "Meteo" / "Geneva.MET",
-        "PVObject_=pvMeteo\n  Version=8.1.7\n  Comment=Synthetic\n  Site=Geneva\n  Year=2024\n"
-        + "\n".join(f"2024/{m:02d}/01 00:00,0,20" for m in range(1, 13))
-        + "\nEnd of PVObject pvMeteo\n",
-    )
+    return ws
+
+
+def _seed_workspace(test: unittest.TestCase) -> tuple[Path, VariantStore, FakeCliBase]:
+    ws = _ground_workspace(test)
     comps = ComponentStore(ws)
     store = VariantStore(ws, comps)
     cli = FakeCliBase(ws, version="8.1.7")
@@ -165,7 +160,9 @@ class CouplingRefusalAndPartitionTests(unittest.TestCase):
 
 class HourlyAggregationTests(unittest.TestCase):
     def test_aggregate_shard_csvs_conserves_energy_and_recomputes_weighted_pr(self):
-        tmp = Path(tempfile.mkdtemp(prefix="pvsyst_agg_"))
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        tmp = Path(folder.name)
         csv_a = _write_synthetic_pvsyst_csv(tmp / "zone_a.csv", year=2024, dc_kw=200.0, pr=0.80, peak_globinc_kw_m2=0.80)
         csv_b = _write_synthetic_pvsyst_csv(tmp / "zone_b.csv", year=2024, dc_kw=300.0, pr=0.85, peak_globinc_kw_m2=0.90)
         merged = tmp / "merged.csv"
@@ -189,7 +186,7 @@ class HourlyAggregationTests(unittest.TestCase):
         self.assertIn("area_weighted_globinc_kwh_m2", out)
 
     def test_simulate_design_sharded_mixed_fixed_and_tracker_dry_run(self):
-        _, store, cli = _seed_workspace()
+        _, store, cli = _seed_workspace(self)
         req = SingleDesignRequest.model_validate({
             "scope": "ground_sheds",
             "new_project": "MixedPlant.PRJ",

@@ -2,23 +2,16 @@
 from __future__ import annotations
 
 import re
-import tempfile
-import unittest
 from pathlib import Path
 
-from pvsyst_auto.api.context import TOOL_GROUPS
-from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.project.template import synthesize_utility_project
-from pvsyst_auto.project.variants import VariantStore
 from pvsyst_auto.scene.tracker_layout import (
     build_tracker_3d_shading,
     plan_tracker_polygon_layout,
 )
 from pvsyst_auto.workflows.design import prepare_design_project, simulate_design
 from pvsyst_auto.workflows.utility import resolve_utility_field_type, validate_utility_spec
-from tests._fixtures import init_full_workspace
-from tests.unit.core.test_bifacial_utility import UTILITY_PAN, UTILITY_OND, _FakeUtilityCLI, _capacity_spec
-from tests.unit.core.test_synthesize import MET_TEXT, SITE_TEXT
+from tests.unit.core.test_bifacial_utility import UtilityWorkspace, _FakeUtilityCLI, _capacity_spec
 
 
 def _tracker_dem_csv(path: Path) -> str:
@@ -31,24 +24,7 @@ def _tracker_dem_csv(path: Path) -> str:
     return path.name
 
 
-class Tracker3DPolygonTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.ws = init_full_workspace(Path(self._tmp.name))
-        (self.ws / "Sites" / "Geneva_MN90.SIT").write_text(SITE_TEXT, encoding="utf-8")
-        (self.ws / "Meteo" / "Geneva_MN90_SYN.MET").write_text(MET_TEXT, encoding="utf-8")
-        (self.ws / "ComposPV" / "PVmodules" / "Bifi440.PAN").write_text(UTILITY_PAN, encoding="utf-8")
-        (self.ws / "ComposPV" / "Inverters" / "Inv50.OND").write_text(UTILITY_OND, encoding="utf-8")
-        self.components = ComponentStore(self.ws)
-        self.store = VariantStore(self.ws, self.components)
-
-    def test_tool_budget_preserved(self) -> None:
-        all_tools = {name for group in TOOL_GROUPS.values() for name in group}
-        default_tools = all_tools - set(TOOL_GROUPS["Admin & Diagnostics"]) - set(TOOL_GROUPS["Expert & Low-Level"])
-        self.assertEqual(len(default_tools), 24)
-        self.assertEqual(len(all_tools), 34)
-
+class Tracker3DPolygonTests(UtilityWorkspace):
     def test_tracker_partition_consistency_and_whole_string_contract(self) -> None:
         _tracker_dem_csv(self.ws / "UserData" / "trk_dem.csv")
         common = dict(

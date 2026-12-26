@@ -9,6 +9,7 @@ from pathlib import Path
 import stat
 from zipfile import ZipFile, BadZipFile
 
+from pvsyst_auto.components._pan_text import supplier_pan_text
 from pvsyst_auto.project.paths import is_reparse_point, safe_filename
 from pvsyst_auto.pvobject import objects
 
@@ -63,6 +64,15 @@ def read_attachment(workspace, name, limit=8 * 1024 * 1024):
     if len(raw) > limit:
         raise ValueError(f'Source exceeds the {limit // 1048576} MiB file limit')
     return path, raw
+
+
+def supplier_pan_block(raw, entry, summary):
+    """Preserve literal text and line/column positions for the equipment table reader."""
+    if entry.get('equipment') not in (None, 'module'):
+        raise ValueError('Supplier PAN evidence must describe a module')
+    text = supplier_pan_text(raw)
+    summary.update(format='txt', component_origin='supplier_text', equipment='module')
+    return SourceBlock(text, region='Supplier module text')
 
 
 def spreadsheet(raw, entry):
@@ -123,8 +133,6 @@ def spreadsheet(raw, entry):
             return blocks
         finally:
             book.close()
-    except ValueError:
-        raise
     except (BadZipFile, KeyError, IndexError, TypeError, AttributeError, OSError, RuntimeError) as exc:
         raise ValueError('Invalid XLSX workbook or sheet selection') from exc
     except Exception as exc:
@@ -170,7 +178,7 @@ def project_blocks(raw, ext, summary):
                 name = line.partition('=')[2].strip()
                 if name:
                     lines.append(f"MET file: {safe_filename(name, '.MET')}")
-    if ext != 'prj':
+    else:
         arrays = [b for b in blocks if b.object_type == 'pvSubArray']
         orientations = [b for b in blocks if 'FieldType' in b.fields]
         if len(arrays) != 1 or len(orientations) != 1 or orientations[0].one('FieldType')[1] != 'FixedPlane':

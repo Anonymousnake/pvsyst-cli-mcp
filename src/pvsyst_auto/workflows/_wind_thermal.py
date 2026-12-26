@@ -167,7 +167,7 @@ def verify_wind_thermal(csv_path, *, weather_path, year, u_factor, wind_factor, 
         readback = compare_native_weather(csv_path, source, report)
         result.update(rows=readback["rows"], weather_status=readback["simulation_readback_status"],
                       max_wind_delta_m_s=readback["columns"]["WindVel"]["max_abs_delta"],
-                      source_sha256=report["sha256"], csv_sha256=hashes[Path(csv_path)])
+                      source_sha256=report["sha256"])
         if readback["needs_review"]:
             raise ValueError("Native hourly weather differs from the source or normalized import")
         if pair[1] == 0 and variant_path is None:
@@ -200,7 +200,7 @@ def verify_wind_thermal(csv_path, *, weather_path, year, u_factor, wind_factor, 
         result.update(_response(rows, _hourly(control_csv_path, year)))
         if any(fingerprint(path) != expected for path, expected in hashes.items()):
             raise ValueError("Wind evidence changed during verification")
-        result.update(status="verified", variant_sha256=hashes[Path(variant_path)],
+        result.update(status="verified",
                       control_csv_sha256=hashes[Path(control_csv_path)], control_variant_sha256=hashes[Path(control_variant_path)],
                       met_sha256=assets["weather_met"]["sha256"], proof="paired_hourly_zero_coefficient_control")
     except OSError:

@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from functools import partial
 import math
 import os
 from pathlib import Path
-import tempfile
 import time
 import unittest
 from unittest.mock import patch
@@ -15,8 +15,6 @@ from pydantic import ValidationError
 from pvsyst_auto.api.schemas import GroundLayoutRequest, ReportScenarioInput
 import pvsyst_auto.api.engineering as api_sim
 from pvsyst_auto.components.editor import objects
-from pvsyst_auto.components.store import ComponentStore
-from pvsyst_auto.project.variants import VariantStore
 from pvsyst_auto.scene.cad_import import COLLADA_141_NS, build_pvc_3d_shading, parse_pvc_141
 from pvsyst_auto.scene.pvc_clustering import (
     apportion_pvc_orientations,
@@ -27,9 +25,9 @@ from pvsyst_auto.scene.reader import read_house_pv_scene
 from pvsyst_auto.workflows.design import prepare_design_project
 from pvsyst_auto.workflows.report import generate_report
 from pvsyst_auto.workflows.report_layout import _table_corners_3d, extract_vc_layout_preview
-from tests._fixtures import init_full_workspace, write_sfi_csv
-from tests.unit.core.test_bifacial_utility import UTILITY_OND, UTILITY_PAN, _FakeUtilityCLI
-from tests.unit.core.test_synthesize import MET_TEXT, SITE_TEXT
+from tests._fixtures import write_sfi_csv
+from tests.unit.core.test_bifacial_utility import UTILITY_OND
+from tests.unit.core.test_cad_pvc_dxf_import import CadWorkspace, _design_spec as _cad_design_spec
 
 
 def _fixed_geom_and_inst(
@@ -172,42 +170,15 @@ def _write_short_sfi_csv(path: Path) -> Path:
     return path
 
 
-def _design_spec(project: str, *, scope: str, target_kw: float, ground_layout: dict, ond_name: str = "Inv50.OND",
-                 tilt: float | None = None, azim: float | None = None) -> dict:
-    spec: dict = {
-        "scope": scope,
-        "new_project": project,
-        "year": 1990,
-        "sizing_mode": "auto_from_components",
-        "auto_sizing": {"capacity_tolerance_pct": 12.0},
-        "target_dc_kw": target_kw,
-        "module": {"file_name": "Bifi440.PAN"},
-        "inverter": {"file_name": ond_name},
-        "weather": {"mode": "existing", "sit_name": "Geneva_MN90.SIT", "met_name": "Geneva_MN90_SYN.MET"},
-        "ground_layout": ground_layout,
-    }
-    if tilt is not None:
-        spec["tilt"] = tilt
-    if azim is not None:
-        spec["azimuth"] = azim
-    return spec
+_design_spec = partial(_cad_design_spec, tilt=None, azim=None)
 
 
-class PvcMultiOrientAndReportMapTests(unittest.TestCase):
+class PvcMultiOrientAndReportMapTests(CadWorkspace):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.ws = init_full_workspace(Path(self._tmp.name))
-        (self.ws / "Sites" / "Geneva_MN90.SIT").write_text(SITE_TEXT, encoding="utf-8")
-        (self.ws / "Meteo" / "Geneva_MN90_SYN.MET").write_text(MET_TEXT, encoding="utf-8")
-        (self.ws / "ComposPV" / "PVmodules" / "Bifi440.PAN").write_text(UTILITY_PAN, encoding="utf-8")
-        (self.ws / "ComposPV" / "Inverters" / "Inv50.OND").write_text(UTILITY_OND, encoding="utf-8")
+        super().setUp()
         (self.ws / "ComposPV" / "Inverters" / "Inv50_4MPPT.OND").write_text(
             UTILITY_OND.replace("NbMPPT=2", "NbMPPT=4"), encoding="utf-8",
         )
-        self.components = ComponentStore(self.ws)
-        self.store = VariantStore(self.ws, self.components)
-        self.cli = _FakeUtilityCLI(self.ws, year=1990, nominal_dc_kw=52.80, use_sfi_writer=False)
 
     def _write_mixed_pvc(
         self, filename: str = "MixedSite.pvc", *, multi_fixed: bool = False, fixed_specs: list[tuple] | None = None

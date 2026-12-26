@@ -16,6 +16,7 @@ from pvsyst_auto.results import IRRAD_UNIT_KIND, POWER_UNIT_KIND
 from ._handover_files import delivery_filename, digest
 from ._handover_inputs import _check_csv, _check_pdf
 from ._revision_assets import bind_assets, required
+from ._revision_geometry import SCOPE as FIXED_TILT_SCOPE
 
 
 def _unique_object(pairs):
@@ -50,7 +51,7 @@ def read_run(inventory, manifest_name):
             or type(run["schema_version"]) is not int or run["schema_version"] != 1
             or run["status"] not in ("completed", "needs_review") or run["stage"] != "completed"
             or run["native_consumption_verified"] is not True
-            or run.get("scope") not in (None, "brownfield_repowering")
+            or run.get("scope") not in (None, "brownfield_repowering", FIXED_TILT_SCOPE)
             or run.get("database_references") != [] or run.get("baseline_database_references")
             or any(run.get(key) for key in ("sharding_summary", "runs", "scenarios", "comparison",
                                            "baseline_vs_revised", "load_binding", "storage_output"))

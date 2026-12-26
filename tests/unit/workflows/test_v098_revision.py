@@ -156,12 +156,31 @@ class NativeRevisionTests(unittest.TestCase):
                                                 effic_max_pct=98.6, effic_euro_pct=98.2)
         return pan.encode(), ond.encode()
 
-    def test_public_producer_loss_revision_binds_original_variant(self):
+    def _single_plane(self):
         model = synthesize_project_and_variant(self.store, site_name="Plain.SIT", met_name="Station.MET",
                                                pan_name="Cell.PAN", ond_name="Unit.OND", n_mod_serie=12,
                                                n_string_ch=3, n_inv_mppt=3, pnom_ac_in_mppt=6.0)
         for filename, key in (("Single.PRJ", "prj_text"), ("Single.VC0", "vc0_text")):
             (self.root / "Projects" / filename).write_bytes(model[key].encode())
+
+    def test_fixed_plane_sensitivity_exports_settlement_without_approval(self):
+        self._single_plane()
+        result = run_engineering_task(
+            _OfflineRevision(self.root), self.store, source_project="Single.PRJ", source_variant="VC0",
+            new_project="Tilt.PRJ", new_variant="VC2", objective="Compare tilts", year=2024,
+            nominal_dc_power_kw=18.0, power_source="Schedule", changes={"tilt": 2}, dry_run=False,
+            declarations={"tilt_mode": "per_slope_increment"}, sensitivity_authorization="Owner study 4",
+            owner_settlement=dict(source="Term sheet", loss_basis="forward_linear", loss_fraction=0.01, service_kw=0.25),
+        )
+        self.assertEqual(result["status"], "needs_review", result.get("error") or result.get("issues"))
+        self.manifest = Path(result["artifacts"]["manifest"])
+        preview = self._export()
+        self.assertEqual(preview["status"], "ready", preview["issues"])
+        self.assertTrue(preview["review_required"])
+        self.assertEqual(preview["handover_scope"]["owner_settlement"], "included")
+
+    def test_public_producer_loss_revision_binds_original_variant(self):
+        self._single_plane()
         result = run_engineering_task(
             _OfflineRevision(self.root), self.store, source_project="Single.PRJ", source_variant="VC0",
             new_project="Loss.PRJ", new_variant="VC2", objective="Revise thermal loss", year=2024,
@@ -196,7 +215,9 @@ class NativeRevisionTests(unittest.TestCase):
 
     def test_preview_and_write_shared_grid_preserve_inputs_and_cover_delivered_bytes(self):
         before = {path: fingerprint(path) for path in self.root.rglob("*") if path.is_file()}
-        preview = self._export()
+        with patch.object(native.Workspace, "publish") as publish:
+            preview = self._export()
+            publish.assert_not_called()
         self.assertEqual(preview["status"], "ready", preview["issues"])
         self.assertTrue(preview["review_required"])
         self.assertEqual(preview["run_status"], "needs_review")
@@ -319,8 +340,6 @@ class NativeRevisionTests(unittest.TestCase):
     def test_publication_error_keeps_all_originals_and_no_partial_archive(self):
         before = {path: fingerprint(path) for path in self.root.rglob("*") if path.is_file()}
         with patch.object(native.Workspace, "publish", side_effect=PermissionError(str(self.root))) as publish:
-            self.assertEqual(self._export()["status"], "ready")
-            publish.assert_not_called()
             result = self._blocked(dry_run=False)
             publish.assert_called_once()
         self.assertIsNone(result["artifact"])
@@ -429,7 +448,6 @@ class NativeRevisionTests(unittest.TestCase):
             self._blocked(dry_run=False)
 
     def test_missing_changed_and_linked_inputs(self):
-        self.assertEqual(self._export()["status"], "ready")
         for relative in ("Projects/Lab.VC0", "Projects/Lab.VC4", "Projects/Lab.PRJ", "Sites/Plain.SIT",
                          "Meteo/Station.MET", "ComposPV/PVmodules/Cell.PAN", "ComposPV/Inverters/Unit.OND",
                          "Models/hour.SFI", "Results/hour.csv", "Results/native.pdf"):

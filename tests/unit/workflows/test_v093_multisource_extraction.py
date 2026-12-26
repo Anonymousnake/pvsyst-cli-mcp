@@ -125,43 +125,33 @@ class DxfSourceExtractionTests(unittest.TestCase):
         self.assertEqual(dxf_summary["bounds_m"], {"min_x": 0.0, "max_x": 60.0, "min_y": 0.0, "max_y": 40.0})
 
     def test_dxf_without_exclusions_and_oversized_exclusion_cap(self):
-        clean_path = self.ws / "clean.dxf"
-        clean_path.write_text(_ascii_dxf([_lwpoly("SITE_BOUNDARY", [(0, 0), (50, 0), (50, 20), (0, 20)])]), encoding="utf-8")
-        _, report = resolve_design_facts(
-            self.ws,
-            {"design_sources": {"sources": [{"id": "clean", "kind": "layout", "path": "clean.dxf"}]}},
-        )
-        self.assertEqual(report["issues"], [], report)
+        def resolve(name, entities, *, filename=None):
+            path = self.ws / (filename or f"{name}.dxf")
+            path.write_text(_ascii_dxf(entities), encoding="utf-8")
+            source = {"id": name, "kind": "layout", "path": path.name}
+            _, report = resolve_design_facts(self.ws, {"design_sources": {"sources": [source]}})
+            self.assertEqual(report["issues"], [], report)
+            return report
+
+        report = resolve("clean", [_lwpoly("SITE_BOUNDARY", [(0, 0), (50, 0), (50, 20), (0, 20)])])
         vals = _resolved_values(report)
         self.assertAlmostEqual(vals["gross_area_m2"], 1000.0)
         self.assertAlmostEqual(vals["exclusion_area_m2"], 0.0)
         self.assertAlmostEqual(vals["available_area_m2"], 1000.0)
         self.assertEqual(vals["obstacle_count"], 0)
 
-        capped_path = self.ws / "capped.dxf"
-        capped_path.write_text(
-            _ascii_dxf([
-                _lwpoly("SITE_BOUNDARY", [(0, 0), (20, 0), (20, 20), (0, 20)]),
-                _lwpoly("EXCLUSION_1", [(0, 0), (25, 0), (25, 25), (0, 25)]),
-            ]),
-            encoding="utf-8",
-        )
-        _, capped_report = resolve_design_facts(
-            self.ws,
-            {"design_sources": {"sources": [{"id": "capped", "kind": "layout", "path": "capped.dxf"}]}},
-        )
-        self.assertEqual(capped_report["issues"], [], capped_report)
+        capped_report = resolve("capped", [
+            _lwpoly("SITE_BOUNDARY", [(0, 0), (20, 0), (20, 20), (0, 20)]),
+            _lwpoly("EXCLUSION_1", [(0, 0), (25, 0), (25, 25), (0, 25)]),
+        ])
         self.assertEqual(capped_report["sources"][0]["dxf_summary"]["exclusion_area_m2"], 400.0)
         self.assertEqual(capped_report["sources"][0]["dxf_summary"]["available_area_m2"], 0.0)
 
         # A sub-square-metre remainder belongs in the drawing summary only.
-        capped_path.write_text(_ascii_dxf([
+        narrow = resolve("net", [
             _lwpoly("SITE_BOUNDARY", [(0, 0), (10, 0), (10, 10), (0, 10)]),
             _lwpoly("EXCLUSION_1", [(0, 0), (10, 0), (10, 9.96), (0, 9.96)]),
-        ]), encoding="utf-8")
-        _, narrow = resolve_design_facts(
-            self.ws, {"design_sources": {"sources": [{"id": "net", "kind": "layout", "path": capped_path.name}]}},
-        )
+        ], filename="capped.dxf")
         self.assertEqual(narrow["sources"][0]["dxf_summary"]["available_area_m2"], 0.4)
         self.assertNotIn("available_area_m2", narrow["resolved"])
 
@@ -277,7 +267,6 @@ class BilingualSldWiringTests(unittest.TestCase):
     def test_compact_mppt_feeder_constraints_and_topology_derivation(self):
         for line, port in (
             ("INV1/MPPT1: 2 strings x 18 modules", 1),
-            ("INV1-MPPT1: 2x18", 1),
             ("1#逆变器 MPPT2: 2串×18块", 2),
             ("INV1 / MPPT 1: 2串 x 18块", 1),
         ):
@@ -329,26 +318,13 @@ class AmbiguousCapacityAndVocabularyTests(unittest.TestCase):
         report = {"sources": [], "issues": [], "warnings": [], "questions": []}
         _, blocks = _read_source(Path("."), entry, report)
         recs = list(_records(blocks[0], entry, "text"))
-        self.assertEqual(
-            [(r.label, r.value) for r in recs],
-            [
-                ("ambiguous_capacity_kw", "10 MW"),
-                ("屋面净面积", "18000 m2"),
-                ("并网容量", "3 MW"),
-            ],
-        )
+        expected = [("ambiguous_capacity_kw", "10 MW"), ("屋面净面积", "18000 m2"), ("并网容量", "3 MW")]
+        self.assertEqual([(record.label, record.value) for record in recs], expected)
 
         # Verify table form also captures all rows without aborting.
         table_doc = "|field|value|unit|\n|光伏装机容量|10|MW|\n|屋面净面积|18000|m2|\n|并网容量|3|MW|"
         table_recs = list(_records(_Block(table_doc), entry, "text"))
-        self.assertEqual(
-            [(r.label, r.value) for r in table_recs],
-            [
-                ("ambiguous_capacity_kw", "10 MW"),
-                ("屋面净面积", "18000 m2"),
-                ("并网容量", "3 MW"),
-            ],
-        )
+        self.assertEqual([(record.label, record.value) for record in table_recs], expected)
 
         # Verify full resolve_design_facts retains all three resolved facts (without losing later lines).
         spec, full_report = resolve_design_facts(

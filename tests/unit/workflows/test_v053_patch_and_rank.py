@@ -1,16 +1,14 @@
 """Offline contract tests for v0.53.0 stateless semantic edit patch and calibrated Top-K ranking."""
 from __future__ import annotations
 
-import math
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
 
 from pvsyst_auto.api.schemas import SingleDesignRequest
 from pvsyst_auto.api.schemas_design import DesignOptionsRequest
 from pvsyst_auto.api.schemas_scene import HouseTaskRequest
-from pvsyst_auto.components.single_diode import synthesize_ond_from_datasheet, synthesize_pan_from_datasheet
+from pvsyst_auto.components.single_diode import synthesize_ond_from_datasheet
 from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.modeling.patch import (
     apply_ops_to_ground_spec,
@@ -25,106 +23,32 @@ from pvsyst_auto.modeling.rank import (
 )
 from pvsyst_auto.modeling.resolve import apply_ground_resolution
 from pvsyst_auto.project.variants import VariantStore
-from pvsyst_auto.workflows.design_selector import compare_design_options
 from pvsyst_auto.workflows.house import run_house_task
-from tests._fixtures import FakeCliBase, init_workspace, write_utf8_crlf
+from tests._fixtures import FakeCliBase, write_utf8_crlf
+from tests.unit.workflows.test_v052_scene_and_wiring import _house_request as _base_house_request, _write_house_module
+from tests.unit.workflows.test_v054_sharding_and_aggregation import _ground_workspace
 
 
-def _seed_workspace() -> tuple[Path, VariantStore, ComponentStore, FakeCliBase]:
-    root = Path(tempfile.mkdtemp(prefix="pvsyst_v053_"))
-    ws = init_workspace(root / "PVsyst8.1_Data")
-    pan_a = synthesize_pan_from_datasheet(
-        manufacturer="LabPV", model="Mono440", pnom_w=440.0,
-        isc_a=11.4, voc_v=49.2, imp_a=10.7, vmp_v=41.2,
-        width_m=1.052, height_m=2.115,
-    )[0]
-    pan_b = synthesize_pan_from_datasheet(
-        manufacturer="LabPV", model="Mono550", pnom_w=550.0,
-        isc_a=13.9, voc_v=49.8, imp_a=13.1, vmp_v=42.0,
-        width_m=1.134, height_m=2.278,
-    )[0]
-    ond_a = synthesize_ond_from_datasheet(
+def _seed_workspace(test: unittest.TestCase) -> tuple[VariantStore, ComponentStore, FakeCliBase]:
+    ws = _ground_workspace(test)
+    _write_house_module(ws)
+    ond = synthesize_ond_from_datasheet(
         manufacturer="LabInv", model="Inv50K", pnom_ac_kw=50.0, pmax_ac_kw=55.0,
         vmpp_min_v=250.0, vmpp_max_v=950.0, vabs_max_v=1100.0,
         nb_mppt=4, nb_inputs=8, idc_max_a=120.0, effic_max_pct=98.4, effic_euro_pct=98.0,
     )[0]
-    ond_b = synthesize_ond_from_datasheet(
-        manufacturer="LabInv", model="Inv100K", pnom_ac_kw=100.0, pmax_ac_kw=110.0,
-        vmpp_min_v=250.0, vmpp_max_v=950.0, vabs_max_v=1100.0,
-        nb_mppt=8, nb_inputs=16, idc_max_a=240.0, effic_max_pct=98.6, effic_euro_pct=98.2,
-    )[0]
-    write_utf8_crlf(ws / "ComposPV" / "PVmodules" / "LabPV_440W.PAN", pan_a)
-    write_utf8_crlf(ws / "ComposPV" / "PVmodules" / "LabPV_550W.PAN", pan_b)
-    write_utf8_crlf(ws / "ComposPV" / "Inverters" / "LabInv_50kW.OND", ond_a)
-    write_utf8_crlf(ws / "ComposPV" / "Inverters" / "LabInv_100kW.OND", ond_b)
-    write_utf8_crlf(
-        ws / "Sites" / "Geneva.SIT",
-        "PVObject_=pvSite\n  Version=8.1.7\n  Site=Geneva\n  Country=CH\n  Latitude=46.2\n  Longitude=6.15\n  Altitude=400.0\n  TimeZone=1.0\nEnd of PVObject pvSite\n",
-    )
-    write_utf8_crlf(
-        ws / "Meteo" / "Geneva.MET",
-        "PVObject_=pvMeteo\n  Version=8.1.7\n  Comment=Synthetic\n  Site=Geneva\n  Year=2024\n"
-        + "\n".join(f"2024/{m:02d}/01 00:00,0,20" for m in range(1, 13))
-        + "\nEnd of PVObject pvMeteo\n",
-    )
+    write_utf8_crlf(ws / "ComposPV" / "Inverters" / "LabInv_50kW.OND", ond)
     comps = ComponentStore(ws)
-    store = VariantStore(ws, comps)
-    cli = FakeCliBase(ws, version="8.1.7")
-    return ws, store, comps, cli
+    return VariantStore(ws, comps), comps, FakeCliBase(ws, version="8.1.7")
 
 
 def _house_request() -> dict:
-    t = math.radians(25.0)
-    down = 8.0 * math.cos(t)
-    drop = 8.0 * math.sin(t)
     return {
-        "site_name": "Geneva.SIT",
-        "met_name": "Geneva.MET",
-        "pan_name": "LabPV_440W.PAN",
+        **_base_house_request(),
         "ond_name": "LabInv_50kW.OND",
-        "orientations": [{"id": 1, "tilt_deg": 25.0, "azimuth_deg": 0.0, "base_slope_deg": 0.0}],
-        "subarrays": [
-            {
-                "subarray_id": 1,
-                "orientation_id": 1,
-                "n_mod_serie": 12,
-                "n_string_ch": 2,
-                "n_inverter": 1,
-                "n_inv_mppt": 1,
-            }
-        ],
         "new_project": "HousePatch.PRJ",
         "variant_name": "PatchTest",
         "year": 2024,
-        "house": {
-            "kind": "mesh",
-            "meshes": [
-                {
-                    "name": "SouthRoof",
-                    "vertices": [
-                        [0.0, 0.0, 4.0],
-                        [18.0, 0.0, 4.0],
-                        [18.0, down, 4.0 + drop],
-                        [0.0, down, 4.0 + drop],
-                    ],
-                    "triangles": [[0, 1, 2], [0, 2, 3]],
-                }
-            ],
-        },
-        "layout": {
-            "tables": [
-                {
-                    "name": "SouthPortrait",
-                    "module_rows": 2,
-                    "module_columns": 12,
-                    "orientation": "portrait",
-                    "row_spacing_m": 0.03,
-                    "column_spacing_m": 0.04,
-                    "origin_m": [1.0, 0.5, 4.0 + 0.5 * math.tan(t) + 0.15],
-                    "roof_mesh": "SouthRoof",
-                }
-            ]
-        },
         "obstacles": [
             {"kind": "wall", "name": "WestWall", "start_m": [-1.5, -4.0, 0.0], "end_m": [-1.5, 9.0, 0.0], "height_m": 12.0}
         ],
@@ -137,7 +61,6 @@ def _house_request() -> dict:
                 }
             ]
         },
-        "shading_mode": "module_layout",
         "report_pdf": False,
     }
 
@@ -224,7 +147,7 @@ class SemanticPatchValidationTests(unittest.TestCase):
 
 class SemanticPatchWorkflowTests(unittest.TestCase):
     def test_ground_edit_matches_explicit_spec_and_rejects_stale_digest(self):
-        _, store, _, _ = _seed_workspace()
+        store, _, _ = _seed_workspace(self)
         from pvsyst_auto.engineering.review import discover_design_inputs
         disc = discover_design_inputs(store, pan_name="LabPV_440W.PAN", ond_name="LabInv_50kW.OND")
         components = dict(disc["resolved_components"])
@@ -294,7 +217,7 @@ class SemanticPatchWorkflowTests(unittest.TestCase):
     def test_simulate_design_entrypoint_accepts_edit_and_emits_engineering_diff(self):
         from pvsyst_auto.workflows.design import simulate_design
 
-        _, store, _, cli = _seed_workspace()
+        store, _, cli = _seed_workspace(self)
         base_spec = {
             "scope": "ground_sheds",
             "new_project": "SimEditBase.PRJ",
@@ -326,7 +249,7 @@ class SemanticPatchWorkflowTests(unittest.TestCase):
         self.assertEqual(r1["engineering_diff"]["orientation_changes"][0]["after"]["tilt_deg"], 25.0)
 
     def test_house_edit_modifies_obstacle_and_switches_wiring_mode(self):
-        _, store, comps, _ = _seed_workspace()
+        store, comps, _ = _seed_workspace(self)
         base_req = _house_request()
         base_res = run_house_task(store, comps, None, request=base_req, dry_run=True)
         self.assertEqual(base_res["status"], "ready", base_res)
@@ -377,7 +300,9 @@ class CalibratedRankingTests(unittest.TestCase):
             verified_grid_energy_kwh({"grid_energy_kwh": True})
 
     def test_prepare_ranking_selection_band_and_verify_top_k_filtering(self):
-        ws, _, _, _ = _seed_workspace()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        ws = Path(folder.name)
         spec = {
             "rank_by": "npv",
             "verify_top_k": 2,

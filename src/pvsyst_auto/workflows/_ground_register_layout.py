@@ -23,7 +23,7 @@ def valid_tag(value):
 
 
 def _column(cell):
-    key = re.sub(r'\s+', '_', cell.strip().lower())
+    key = re.sub(r'\s+', '_', cell.lower())
     if key.endswith(('_group', '_bank')):
         return 'bank'
     return _COLUMNS.get(key, key)
@@ -32,7 +32,7 @@ def _column(cell):
 def _parse_row(columns, cells):
     if len(cells) != len(columns):
         return None
-    row = {name: cell.strip() for name, cell in zip(columns, cells) if name in _COLUMNS.values()}
+    row = {name: cell for name, cell in zip(columns, cells) if name in _COLUMNS.values()}
     if not valid_tag(row['row']) or not re.fullmatch(r'[1-9]\d{0,5}', row['tables']):
         return None
     row['tables'] = int(row['tables'])
@@ -51,7 +51,7 @@ def read_rows(register, doc):
             continue
         delimiter = max((',', ';', '\t'), key=line.count)
         try:
-            columns = [_column(cell) for cell in next(csv.reader([line], delimiter=delimiter, strict=True))]
+            columns = [_column(cell) for cell in _split_table(line, delimiter)]
         except csv.Error:
             continue
         if not {'row', 'tables'}.issubset(columns):
@@ -66,7 +66,7 @@ def read_rows(register, doc):
             if not body.strip():
                 continue
             try:
-                row = _parse_row(columns, next(csv.reader([body], delimiter=delimiter, strict=True)))
+                row = _parse_row(columns, _split_table(body, delimiter))
             except csv.Error:
                 row = None
             evidence = doc.evidence(number, header_line=first, header=line.rstrip('\r\n'))
@@ -366,10 +366,13 @@ def read_field_tables(register, doc):
                         break
                     matrix.append(cells)
                     continue
-                if field == 'cassette_format' and not _ID.fullmatch(cells[0]) and number > first + 1:
+                missing_type = field == 'cassette_format' and not valid_tag(cells[0])
+                if missing_type and number > first + 1:
                     break
                 if len(cells) != len(heads):
                     raise ValueError('Column count differs from the header')
+                if missing_type:
+                    raise ValueError('Missing cassette type')
                 evidence = doc.evidence(number, header_line=first, header=line.rstrip('\r\n'))
                 if metric and metric[1]['line'] < first:
                     evidence.update(coordinate_unit='m', unit_line=metric[1]['line'], unit_text=metric[1]['text'])
@@ -380,8 +383,6 @@ def read_field_tables(register, doc):
                 elif field == 'block':
                     _block(register, doc, cells, evidence)
                 elif field == 'cassette_format':
-                    if not _ID.fullmatch(cells[0]):
-                        raise ValueError('Missing cassette type')
                     register.explicit(doc, field, {'courses': _positive(cells[1]), 'frames_across': _positive(cells[2])},
                                       evidence, selectable=True, scope={'cassette': cells[0]})
             if field == 'bed_format':

@@ -25,13 +25,8 @@ def ond_text(topology: str) -> str:
 
 
 class OndTopologyTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.store = ComponentStore(Path(self.temp.name))
-
     def preview(self, text: str):
-        with patch.object(projects, "components", return_value=self.store):
+        with tempfile.TemporaryDirectory() as root, patch.object(projects, "components", return_value=ComponentStore(Path(root))):
             return projects.pvsyst_build_sourced_component(
                 "OND", "v102-topology.OND", "Acme", "69S", datasheet_text=text, verbose=True,
             )
@@ -82,19 +77,29 @@ class OndTopologyTests(unittest.TestCase):
             self.assertEqual(float(built["requested_fields"][field]), 12)
             self.assertNotIn(field, built["defaulted_fields"])
 
+
+class ScheduleCsvTests(unittest.TestCase):
     def test_semicolon_schedule_binds_through_design_sources(self):
-        root = Path(self.temp.name)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
         path = root / "UserData" / "schedule.csv"
         path.parent.mkdir(exist_ok=True)
         spec = {"design_sources": {"inspect_only": True, "sources": [
             {"id": "schedule", "kind": "schedule", "path": "UserData/schedule.csv"}
         ]}}
-        path.write_text('field;value\nsite name;"West;Roof"\nlatitude;35 °\n', encoding="utf-8")
+        source = 'field;value\nsite name;"West;Roof"\nlatitude;35 °\n'
+        path.write_text(source, encoding="utf-8")
         report = resolve_design_facts(root, spec)[1]
         self.assertFalse(report["issues"], report["issues"])
         self.assertIn("West;Roof", [fact["value"] for fact in report["facts"]])
-        path.write_text('field;value\nlatitude;35;extra\n', encoding="utf-8")
-        self.assertIn("row 2", str(resolve_design_facts(root, spec)[1]["issues"]))
+        for invalid, reason in (("field;value\nlatitude;35;extra\n", "row 2"),
+                                ("field;note;value\nmode;ok;12\nbad;row\n", "row 3.*expected 3")):
+            with self.subTest(reason=reason):
+                with self.assertRaisesRegex(ValueError, reason):
+                    read_schedule_csv(invalid)
+                path.write_text(invalid, encoding="utf-8")
+                self.assertRegex(str(resolve_design_facts(root, spec)[1]["issues"]), reason)
 
     def test_semicolon_schedule_supports_quotes_and_positions(self):
         delimiter, rows = read_schedule_csv('field;note;value\nmode;"north;east";12\n')
@@ -103,10 +108,6 @@ class OndTopologyTests(unittest.TestCase):
         comma_delimiter, comma_rows = read_schedule_csv('field,note,value\nmode,"north,east",12\n')
         self.assertEqual(comma_delimiter, ",")
         self.assertEqual(comma_rows[1][0], 2)
-
-    def test_semicolon_schedule_rejects_invalid_width(self):
-        with self.assertRaisesRegex(ValueError, "row 3.*expected 3"):
-            read_schedule_csv("field;note;value\nmode;ok;12\nbad;row\n")
 
 
 if __name__ == "__main__":

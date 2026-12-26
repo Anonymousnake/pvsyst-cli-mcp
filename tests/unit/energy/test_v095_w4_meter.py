@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from pvsyst_auto.api.results import MeterComparisonRequest
+from pvsyst_auto.engineering._meter_field_validation import field_validation
 from pvsyst_auto.engineering.meter_comparison import compare_meter
 
 
@@ -38,11 +39,14 @@ class MeterFieldValidationTests(unittest.TestCase):
                 stamp = first + timedelta(minutes=minute + meter_shift)
                 readings.write(f"{stamp.isoformat(timespec='minutes')}Z,{measured},good\n")
 
-    def compare(self, *, checked_coverage=None, **settings):
+    def request(self, **settings):
         defaults = dict(csv_name=self.meter.name, boundary="grid_ac", timestamp_column="time", value_column="value",
                         unit="kWh", step_minutes=60, timestamp_label="start", timezone="UTC", simulation_timezone="UTC",
                         simulation_scope=PROJECT, meter_scope=PROJECT, field_evidence=EVIDENCE)
-        request = MeterComparisonRequest(**{**defaults, **settings})
+        return MeterComparisonRequest(**{**defaults, **settings})
+
+    def compare(self, *, checked_coverage=None, **settings):
+        request = self.request(**settings)
         result = compare_meter(self.sim, self.meter, "Results", request, checked_coverage=checked_coverage)
         validation = result["field_validation"]
         self.assertIs(result["field_validation_eligible"], validation["status"] == "assessed")
@@ -91,19 +95,26 @@ class MeterFieldValidationTests(unittest.TestCase):
         self.assertEqual(raw["evidence_tier"], "statistical_only_unverified_scope")
         self.assertIn("Statistical comparison only: physical meter scope not declared; field accuracy not assessed",
                       raw["field_validation"]["reasons"])
-        cases = [({"meter_scope": {**PROJECT, "id": "other"}}, "mismatch"), ({"simulation_scope": None}, "mismatch"),
-                 ({"field_evidence": None}, "boundary")]
+        for settings in ({"meter_scope": {**PROJECT, "id": "other"}}, {"simulation_scope": None}):
+            with self.subTest(settings=settings):
+                result = self.compare(**settings)
+                self.assertEqual(result["field_validation"]["status"], "descriptive_only")
+                self.assertIn("mismatch", " ".join(result["field_validation"]["reasons"]))
+                self.assertAlmostEqual(result["metrics"]["bias_kwh"], 1)
+        result = self.compare(field_evidence=None)
+        validation = result["field_validation"]
+        self.assertEqual(validation["status"], "descriptive_only")
+        self.assertIn("boundary", " ".join(validation["reasons"]))
+        self.assertAlmostEqual(result["metrics"]["bias_kwh"], 1)
         for key, value, reason in (("meter_boundary", "building", "boundary"), ("meter_boundary", "inverter_ac", "boundary"),
                                    ("weather_source", "typical", "measured"), ("weather_source", "reanalysis", "measured"),
                                    ("weather_year", 2024, "weather year"), ("outages", "unknown", "outages"),
                                    ("curtailment", "unknown", "curtailment"), ("outages", "excluded", "quality")):
-            cases.append(({"field_evidence": {**EVIDENCE, key: value}}, reason))
-        for settings, reason in cases:
-            with self.subTest(settings=settings):
-                result = self.compare(**settings)
-                self.assertEqual(result["field_validation"]["status"], "descriptive_only")
-                self.assertIn(reason, " ".join(result["field_validation"]["reasons"]))
-                self.assertAlmostEqual(result["metrics"]["bias_kwh"], 1)
+            with self.subTest(field=key, value=value):
+                evidence = self.request(field_evidence={**EVIDENCE, key: value}).field_evidence
+                decision = field_validation(result, evidence, 2025, validation["monthly"])
+                self.assertEqual(decision["status"], "descriptive_only")
+                self.assertIn(reason, " ".join(decision["reasons"]))
 
     def test_exclusions_require_observed_quality_flags_not_unexplained_gaps(self):
         self.write_year()

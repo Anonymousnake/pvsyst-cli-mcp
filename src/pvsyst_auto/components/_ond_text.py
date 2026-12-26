@@ -259,6 +259,21 @@ def extract_ond(text: str, model: str | None = None):
     global_phase_hits: list[Hit] = []
     col_phase_vals: set[int] = set()
     col_phase_hits: list[Hit] = []
+
+    def merge_cells(keys, cells, indices):
+        if len(cells) == len(columns) and len(indices) == 1:
+            cells = [cells[indices[0]]]
+        elif len(cells) > 1 and len(cells) != len(columns):
+            cells = []
+        for position, field in enumerate(keys):
+            candidates = [cell[position] for cell in cells]
+            if field in fields:
+                candidates.append(fields[field])
+            if not cells or len({hit[0] for hit in candidates}) != 1:
+                ambiguous.add(field)
+            else:
+                fields[field] = candidates[0]
+
     for n, line in enumerate(text.splitlines()):
         row = line.strip()
         clean = row.strip("| \t*")
@@ -365,31 +380,9 @@ def extract_ond(text: str, model: str | None = None):
         if key in ("IDCMax", "NbInputs") and re.search(r"per|/|每|mppt", tail, re.I):
             continue
         cells = _cells(key, tail, row, column_separator=column_separator, heading=heading)
-        if len(cells) == len(columns) and len(indices) == 1:
-            cells = [cells[indices[0]]]
-        elif len(cells) > 1 and len(cells) != len(columns):
-            cells = []
-        for i, field in enumerate(keys):
-            candidates = [cell[i] for cell in cells]
-            if field in fields:
-                candidates.append(fields[field])
-            if not cells or len({hit[0] for hit in candidates}) != 1:
-                ambiguous.add(field)
-            else:
-                fields[field] = candidates[0]
+        merge_cells(keys, cells, indices)
         if extra_per_mppt:
-            p_cells = extra_per_mppt
-            if len(p_cells) == len(columns) and len(indices) == 1:
-                p_cells = [p_cells[indices[0]]]
-            elif len(p_cells) > 1 and len(p_cells) != len(columns):
-                p_cells = []
-            p_cands = [cell[0] for cell in p_cells]
-            if "in_per_mppt" in fields:
-                p_cands.append(fields["in_per_mppt"])
-            if not p_cells or len({hit[0] for hit in p_cands}) != 1:
-                ambiguous.add("in_per_mppt")
-            else:
-                fields["in_per_mppt"] = p_cands[0]
+            merge_cells(("in_per_mppt",), extra_per_mppt, indices)
     phase_vals = col_phase_vals if col_phase_vals else global_phase_vals
     phase_hits = col_phase_hits if col_phase_vals else global_phase_hits
     if len(phase_vals) == 1:
@@ -412,28 +405,23 @@ def extract_ond(text: str, model: str | None = None):
         }
         if topology["status"] != "ok":
             ambiguous.add("NbInputs")
-            if any(issue.startswith(("Conflicting MPPT counts", "Bound MPPT declaration"))
-                   for issue in topology.get("issues", ())):
+            if any(issue.startswith("Conflicting MPPT counts") for issue in topology["issues"]):
                 ambiguous.add("NbMPPT")
             elif "NbMPPT" not in ambiguous:
                 fields["NbMPPT"] = topology["mppt_hit"]
         else:
-            derived_input = topology.get("derived_inputs") if topology.get("inputs_hit") is None else None
+            derived_input = topology["derived_inputs"] if topology["inputs_hit"] is None else None
             if derived_input is not None and "NbInputs" in fields and fields["NbInputs"][0] != derived_input:
                 ambiguous.add("NbInputs")
             for field, hit in (("NbMPPT", topology["mppt_hit"]), ("NbInputs", topology["inputs_hit"])):
-                if hit is None:
+                if hit is None or field in ambiguous:
                     continue
-                if field in ambiguous:
-                    continue
-                if field in fields and fields[field][0] != hit[0]:
+                if fields.setdefault(field, hit)[0] != hit[0]:
                     ambiguous.add(field)
-                else:
-                    fields[field] = fields.get(field, hit)
-            if topology.get("socket_count") is not None and "in_per_mppt" in fields:
+            if topology["socket_count"] is not None and "in_per_mppt" in fields:
                 if fields["in_per_mppt"][0] != topology["socket_count"]:
                     ambiguous.add("NbInputs")
-            if topology.get("derived_hit") is not None and "NbInputs" not in ambiguous:
+            if topology["derived_hit"] is not None and "NbInputs" not in ambiguous:
                 meta["derived_fields"] = {"NbInputs": {
                     "value": int(topology["derived_hit"][0]),
                     "unit": "count",

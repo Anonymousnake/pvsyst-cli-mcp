@@ -52,14 +52,6 @@ class DomeVC0ReadbackTests(unittest.TestCase):
                          [(1, 516, 516, array_ids[0]), (2, 516, 516, array_ids[1])])
         self.assertEqual([t["module_count"] for t in binding["tables"]], [516, 516])
 
-    def test_mixed_synthesized(self):
-        text = _variant()
-        self.assertIn("Flags2=$0021", text)
-        result = _inspect(text)
-        self.assertEqual(result["subarrays"][0]["iam"]["effective"], "component")
-        self.assertNotIn("issue", result["subarrays"][0]["iam"])
-        self.assert_verified(result, ([1], [1]))
-
     def test_no_stored_iam_and_edit_round_trip(self):
         text, n = re.subn(r"(?ms)^ +PVObject_IAM=pvIAM\r\n.*?^ +End of PVObject pvIAM\r\n", "", _variant())
         self.assertEqual(n, 1)
@@ -80,10 +72,14 @@ class DomeVC0ReadbackTests(unittest.TestCase):
         from pvsyst_auto.api.engineering import pvsyst_project_handoff
         from pvsyst_auto.api.projects import pvsyst_get_variant_parameters
 
-        with _store(_variant()) as store, patch("pvsyst_auto.api.context.variant_store", return_value=store), \
+        text = _variant()
+        self.assertIn("Flags2=$0021", text)
+        with _store(text) as store, patch("pvsyst_auto.api.context.variant_store", return_value=store), \
                 patch("pvsyst_auto.api.engineering.variant_store", return_value=store):
             params = pvsyst_get_variant_parameters("Dome.PRJ", "VC0")
             handoff = pvsyst_project_handoff("Dome.PRJ", "VC0")
+        self.assertEqual(params["subarrays"][0]["iam"]["effective"], "component")
+        self.assertNotIn("issue", params["subarrays"][0]["iam"])
         self.assert_verified(params, ([1], [1]))
         self.assertNotEqual(handoff["status"], "blocked", handoff["issues"])
         self.assertEqual(handoff["saved"]["shading_scene"]["pv_bindings"], params["shading_scene"]["pv_bindings"])

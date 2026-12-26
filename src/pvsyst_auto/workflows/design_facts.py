@@ -11,11 +11,9 @@ from pathlib import Path
 from pvsyst_auto.project.paths import safe_filename
 from pvsyst_auto.workflows._conflict_impact import analyze_conflict_impacts
 from pvsyst_auto.workflows._design_facts_extract import (
-    _Block, _DASHES, _EQUIPMENT, _FIELDS, _Field, _INHERITED_MODEL_FIELDS, _INJECTION_LIMITS, _LABELS,
-    _MAX_CHARS, _MAX_FACTS, _MAX_RECORDS, _MISSING, _NUMBER, _PdfPage, _ROW, _Record,
-    _SERIES_NOTE, _Source, _TAG, _TEXT_FIELDS, _TOPOLOGY, _UNITS, _UNIT_LABEL,
-    _VALUE, _WIRE, _add_unit, _issue, _key, _native_block, _pdf_blocks, _question,
-    _read_source, _records, _split_label, _table_records, _warn,
+    _DASHES, _EQUIPMENT, _FIELDS, _Field, _INHERITED_MODEL_FIELDS, _INJECTION_LIMITS, _LABELS,
+    _MAX_CHARS, _MAX_FACTS, _MAX_RECORDS, _MISSING, _NUMBER, _PdfPage, _SERIES_NOTE, _TAG,
+    _TOPOLOGY, _UNITS, _VALUE, _WIRE, _conflict, _issue, _key, _question, _read_source, _warn,
 )
 from pvsyst_auto.workflows._design_quantity_scope import (
     COVERAGE_QUESTION, QUANTITY_FIELDS, check_quantity_coverage, quantity_identifiers, separate_quantities,
@@ -23,10 +21,11 @@ from pvsyst_auto.workflows._design_quantity_scope import (
 from pvsyst_auto.workflows._equipment_columns import EFFICIENCY_FIELD
 from pvsyst_auto.workflows._equipment_options import associate_catalogue, equipment_options
 from pvsyst_auto.workflows._equipment_text import superseded
-from pvsyst_auto.workflows._installation_evidence import bind_installations, installation_records
+from pvsyst_auto.workflows._installation_evidence import bind_installations
 from pvsyst_auto.workflows._intake_conflicts import detect_intake_conflicts
-from pvsyst_auto.workflows._intake_records import INTAKE_FIELDS, INTAKE_NUMERIC_FIELDS, collect_records
+from pvsyst_auto.workflows._intake_records import INTAKE_FIELDS, INTAKE_NUMERIC_FIELDS, TERM_FIELDS, collect_records
 from pvsyst_auto.workflows._pv_fact_registers import register_records
+from pvsyst_auto.workflows._source_wiring import merge_trackers
 
 
 _AREA_M2_VALUE = re.compile(rf"(?P<number>{_NUMBER})\s*(?P<unit>m2)", re.I | re.ASCII)
@@ -127,17 +126,13 @@ def _collect(workspace, config, report, *, document_blocks=None):
             if char_count > _MAX_CHARS:
                 raise ValueError("Combined extracted material exceeds 300,000 characters")
             rows = []
+            effective = {**source.entry, "_model_selectors": {
+                equipment: config.get(f"{equipment}_model") for equipment in _EQUIPMENT
+            }}
+            if source.format in {"pan", "ond"}:
+                effective["equipment"] = "module" if source.format == "pan" else "inverter"
             for block in blocks:
-                role = {"pan": "module", "ond": "inverter"}.get(source.format)
-                effective = {**entry, "equipment": role} if role else entry
-                effective = {**effective, "_model_selectors": {
-                    equipment: config.get(f"{equipment}_model") for equipment in _EQUIPMENT
-                }}
                 for record in collect_records(block, source, effective, report):
-                    if len(entries) + len(rows) >= _MAX_RECORDS:
-                        raise ValueError("Source set exceeds the 6,000-record limit")
-                    rows.append(record)
-                for record in installation_records(source, block):
                     if len(entries) + len(rows) >= _MAX_RECORDS:
                         raise ValueError("Source set exceeds the 6,000-record limit")
                     rows.append(record)
@@ -227,6 +222,8 @@ def _records_to_facts(report, selection, rows):
     local_models = defaultdict(dict)
     table_scopes = {}
     selected_catalogues = set()
+    installed = defaultdict(set)
+    suppliers = defaultdict(set)
     for source, row in rows:
         if row.quantity_scope:
             table_scopes[source.entry["id"], id(row.block), row.line] = row.quantity_scope
@@ -234,10 +231,18 @@ def _records_to_facts(report, selection, rows):
         if field in ("module.model", "inverter.model"):
             role = field.split(".")[0]
             local_models[(source.entry["id"], row.group, role)][_key(row.value)] = row.value
-            if "header_line" in dict(row.rating_evidence) and _same(row.value, selection.get(role)):
+            metadata = dict(row.rating_evidence)
+            if metadata.get("installed"):
+                installed[role].add(_key(row.value))
+            elif (source.entry["kind"] == "datasheet" or source.entry.get("equipment") or source.format in {"pan", "ond"}
+                  or row.column) and not superseded(source.entry):
+                suppliers[source.entry["id"], role].add(_key(row.value))
+            if "header_line" in metadata and _same(row.value, selection.get(role)):
                 selected_catalogues.add(role)
         if row.model and row.equipment:
             local_models[(source.entry["id"], row.group, row.equipment)][_key(row.model)] = row.model
+    unmatched = {(name, role) for (name, role), models in suppliers.items()
+                 if role in installed and models.isdisjoint(installed[role])}
     facts = defaultdict(list)
     for source, row in rows:
         if not (field := _field(row)):
@@ -255,7 +260,9 @@ def _records_to_facts(report, selection, rows):
                 model = row.value
             elif model is None and len(known) == 1:
                 model = next(iter(known.values()))
-            registry = bool(role in selected_catalogues and dict(row.rating_evidence).get("identity_register"))
+            evidence = dict(row.rating_evidence)
+            registry = (evidence.get("installed") or role in selected_catalogues and evidence.get("identity_register")
+                        or field == f"{role}.model" and (source.entry["id"], role) in unmatched)
             if model is None or not registry and not _same(model, selection.get(role)):
                 if model is None:
                     _question(report, field, f"Identify the exact equipment model for {source.entry['id']}, line {row.line}.")
@@ -277,7 +284,7 @@ def _records_to_facts(report, selection, rows):
                 identifiers := table_scopes.get((source.entry["id"], id(row.block), row.line))):
             scope.update(identifiers)
             field = f"local.{field}"
-        elif field in QUANTITY_FIELDS or field == "wiring_status":
+        elif field in QUANTITY_FIELDS or field in TERM_FIELDS:
             scope.update(row.quantity_scope)
         status = "transcribed" if row.block.page and row.block.region else source.entry.get("kind")
         if _key(row.value) in _MISSING:
@@ -323,18 +330,6 @@ def _records_to_facts(report, selection, rows):
     return facts
 
 
-def _conflict(report, field, facts, message, *, selected=None):
-    conflict = {"field": field, "message": message, "facts": [fact["id"] for fact in facts]}
-    if selected is None and conflict in report["conflicts"]:
-        return
-    if selected is None:
-        _issue(report, field, message)
-    else:
-        conflict["selected"] = selected["id"]
-        _warn(report, field, message)
-    report["conflicts"].append(conflict)
-
-
 def _resolve_facts(report, facts, config):
     values = {}
     choices = dict(config.get('select_sources') or {})
@@ -342,7 +337,7 @@ def _resolve_facts(report, facts, config):
         if choices.setdefault('inverter.nominal_ac_kw', config['inverter_rating_source']) != config['inverter_rating_source']:
             _issue(report, 'design_sources', 'Conflicting inverter rating selectors')
     for field, choice in choices.items():
-        if field in _LINK_FIELDS or not any(f['source']['source_id'] == choice and f['source']['kind'] != 'assumption'
+        if field in _LINK_FIELDS | TERM_FIELDS or not any(f['source']['source_id'] == choice and f['source']['kind'] != 'assumption'
                 and f['status'] not in {'invalid', 'unknown', 'ambiguous', 'superseded'} for f in facts.get(field, ())):
             if field == "module_count" and not facts.get(field) and any(
                 fact["field"] == field and fact["source"]["source_id"] == choice and quantity_identifiers(fact)
@@ -352,7 +347,7 @@ def _resolve_facts(report, facts, config):
             else:
                 _issue(report, 'design_sources.select_sources', f'No eligible source {choice} for {field}')
     for field, candidates in facts.items():
-        if not candidates or field in _LINK_FIELDS or field == "wiring_status" or any(fact["status"] == "invalid" for fact in candidates):
+        if not candidates or field in _LINK_FIELDS | TERM_FIELDS or any(fact["status"] == "invalid" for fact in candidates):
             continue
         candidates = [fact for fact in candidates if fact["status"] != "unknown"]
         live = [fact for fact in candidates if fact["status"] not in {"superseded", "ambiguous"}]
@@ -398,21 +393,18 @@ def _port_order(port):
     return inverter, int(label) if label.isdigit() else 0, label
 
 
-def _complete_feeder_registers(report, values, facts):
+def _complete_feeder_registers(report, values, facts, connections):
     totals = {fact["source"]["source_id"]: fact for fact in facts.get("string_count", ()) if fact["scope"].get("feeder")}
     registers = defaultdict(dict)
     complete = True
-    for fact in facts.get("string_connection", ()):
-        if not fact["scope"].get("feeder") or fact["status"] in {"unknown", "invalid"}:
-            continue
+    for key, string, fact in connections:
         source_id = fact["source"]["source_id"]
-        string = _WIRE.fullmatch(fact["value"])[1]
         register = registers[source_id]
-        if previous := register.get(_key(string)):
+        if previous := register.get(key):
             _conflict(report, "string_connection", [previous, fact], f"{source_id}: duplicate physical string {string} in the feeder register.")
             complete = False
         else:
-            register[_key(string)] = fact
+            register[key] = fact
     for source_id, register in registers.items():
         total = totals.get(source_id)
         if not total:
@@ -435,24 +427,32 @@ def _topology(report, values, facts):
             values.pop(field, None)
         return
     links = {}
+    connections = []
     evidence = defaultdict(list)
     disputed_links = False
     for fact in facts.get("string_connection", []):
         if fact["status"] in ("unknown", "invalid"):
             continue
         string, inverter, mppt = _WIRE.fullmatch(fact["value"]).groups()
+        key = _key(string)
+        if feeders and fact["scope"].get("feeder"):
+            connections.append((key, string, fact))
         port = (_key(inverter), _key(mppt))
-        if _key(string) in links and links[_key(string)][0] != port:
-            _conflict(report, "string_connection", [links[_key(string)][1], fact], f"String {string} is connected to more than one input.")
+        previous_port, previous = links.setdefault(key, (port, fact))
+        if previous_port != port:
+            _conflict(report, "string_connection", [previous, fact], f"String {string} is connected to more than one input.")
             disputed_links = True
             continue
-        links.setdefault(_key(string), (port, fact))
         evidence[port].append(fact)
-    if disputed_links or (feeders and not _complete_feeder_registers(report, values, facts)):
+    if disputed_links or (feeders and not _complete_feeder_registers(report, values, facts, connections)):
         return
     ports = Counter(port for port, _ in links.values())
+    register = []
     for fact in facts.get("feeder_summary", []):
         if fact["status"] in ("unknown", "invalid"):
+            continue
+        if "register" in fact["source"]:
+            register.append(fact)
             continue
         inverter, mppt, count = _FEEDER.fullmatch(fact["value"]).groups()
         port = (_key(inverter), _key(mppt))
@@ -462,6 +462,8 @@ def _topology(report, values, facts):
             return
         ports[port] = int(count)
         evidence[port].append(fact)
+    if not merge_trackers(register, ports, evidence, report):
+        return
     if ports:
         dependencies = [fact for records in evidence.values() for fact in records]
         _derive(report, values, facts, "string_count", sum(ports.values()), dependencies)
@@ -578,6 +580,10 @@ def _physical_checks(report, values):
 
     slots = values.get("mppt_allocation", {}).get("value", {})
     parallel = max(slots.values()) if slots else values.get("strings_per_mppt", {}).get("value")
+    sockets = values.get("inverter.ports_per_mppt")
+    if sockets and parallel and parallel > sockets["value"]:
+        _conflict(report, "strings_per_mppt", [values.get("mppt_allocation") or values["strings_per_mppt"], sockets],
+                  "More parallel strings than available inverter sockets per MPPT. Confirm the physical terminations.")
     for quantity, multiplier, boundary, less in (
         ("module.voc_v", "modules_per_string", "inverter.max_dc_voltage_v", False),
         ("module.vmp_v", "modules_per_string", "inverter.mppt_max_v", False),
@@ -700,10 +706,10 @@ def _apply_topology(spec, report, values):
         return
     if not ports:
         allocation = [uniform] * used
-    if sum(allocation) != strings or len(allocation) != used or used > 256 or strings > 100000:
+    if sum(allocation) != strings or len(allocation) != used:
         _issue(report, "subarrays", "MPPT allocation does not agree with the supported string and input counts")
         return
-    if _topology_blocked(report) or report['issues']:
+    if report['issues']:
         return
     _put(spec, report, "subarrays", [{"label": "Array 1", "n_mod_serie": length, "n_string_ch": strings,
                                       "n_inverter": inverters, "n_inv_mppt": used, "strings_per_mppt": allocation}])
@@ -779,6 +785,8 @@ def revalidate_equipment(spec, report):
 
 
 def _apply_values(spec, config, report, values):
+    if any(conflict["field"] in TERM_FIELDS for conflict in report["conflicts"]):
+        return
     direct = {"year", "tilt", "azimuth", "losses.dc_wiring_loss_pct"}
     for field, fact in values.items():
         if field == "ambiguous_capacity_kw":
@@ -842,7 +850,7 @@ def _ask_missing_inputs(spec, config, report, values):
 def resolve_design_facts(workspace: Path, spec: dict, *, collected=None) -> tuple[dict, dict]:
     """Consume an optional API-validated design_sources dict and return spec plus evidence.
 
-    The workflow accepts the Python dump of DesignSources. Callers gate backend use on issues.
+    Precollected rows and sources may be followed by collection issues that block automatic wiring.
     """
     result = deepcopy(spec)
     raw = result.pop("design_sources", None)
@@ -858,8 +866,8 @@ def resolve_design_facts(workspace: Path, spec: dict, *, collected=None) -> tupl
             if collected is None:
                 rows = _collect(Path(workspace), raw, report)
             else:
-                rows, sources = collected
-                report['sources'] = sources
+                rows, sources, *issues = collected
+                report.update(sources=sources, issues=issues)
             selection, rows = _selection(raw, result, report, rows)
             report["selection"] = selection
             facts = _records_to_facts(report, selection, rows)

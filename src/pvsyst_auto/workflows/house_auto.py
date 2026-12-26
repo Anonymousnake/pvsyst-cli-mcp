@@ -488,16 +488,20 @@ def electrical_max_parallel_per_mppt(
         elec_cap = int(min(100, mppt_op / mod_op, mppt_sc / mod_sc))
         return elec_cap if external_combiner_capable else min(fallback, elec_cap)
     return fallback
-def _is_readable_pan(components, pan_name: str) -> bool:
+def _readable_pan(components, pan_name: str):
     for library in ("workspace", "builtin"):
         if library == "builtin" and components.builtin is None:
             continue
-        p = components._path("PAN", pan_name, library)
-        if p.is_file():
-            raw_pan = components._read(p)
+        path = components._path("PAN", pan_name, library)
+        if path.is_file():
+            raw_pan = components._read(path)
             inspected = components._inspect("PAN", raw_pan)
-            return inspected["format"] == "text" and not inspected["structural_errors"] and not inspected["known_value_errors"]
-    return False
+            if inspected["format"] == "text" and not inspected["structural_errors"] and not inspected["known_value_errors"]:
+                return path, raw_pan
+            break
+    return None
+def _is_readable_pan(components, pan_name: str) -> bool:
+    return _readable_pan(components, pan_name) is not None
 def _validate_pan_ond_envelope(
     store: VariantStore, components, *, pan_name: str, ond_name: str, n_mod_serie: int | None,
     target_dc_kw: float | None = None, electrical_basis=None, common_dc_bus=False, max_dc_ac_ratio=None, check_series=True,
@@ -642,49 +646,31 @@ def _resolve_auto_layout_inputs(store: VariantStore, components, request: dict[s
             if len(series_set) != 1:
                 raise ValueError("Source subarrays use mixed NModSerie; specify auto_layout.modules_per_string")
             inferred_series = next(iter(series_set))
-    pan_readable = False
-    mod_geom = None
-    for library in ("workspace", "builtin"):
-        if library == "builtin" and components.builtin is None:
-            continue
-        p = components._path("PAN", pan_name, library)
-        if p.is_file():
-            raw_pan = components._read(p)
-            inspected = components._inspect("PAN", raw_pan)
-            if inspected["format"] == "text" and not inspected["structural_errors"] and not inspected["known_value_errors"]:
-                pan_readable = True
-                checked_geom = {**explicit_geom, "pan_filename": p.name} if explicit_geom else None
-                mod_geom = module_profile(pan_validation_fields(components._text("PAN", raw_pan)[1]), checked_geom)
-            break
-    if mod_geom is None:
-        if explicit_geom is None:
-            if not source_proj:
-                mod_geom = {
-                    "name": "Standard 440Wp Roof Module",
-                    "nom_power": 440.0,
-                    "width_m": 1.134,
-                    "length_m": 1.722,
-                    "depth_m": 0.030,
-                }
-            else:
-                raise ValueError(
-                    f"PAN {pan_name!r} is binary or missing; provide module_geometry for roof auto_layout"
-                )
-        else:
-            mod_geom = dict(explicit_geom)
+    if readable := _readable_pan(components, pan_name):
+        path, raw_pan = readable
+        checked_geom = {**explicit_geom, "pan_filename": path.name} if explicit_geom else None
+        mod_geom = module_profile(pan_validation_fields(components._text("PAN", raw_pan)[1]), checked_geom)
+    elif explicit_geom is not None:
+        mod_geom = dict(explicit_geom)
+    elif source_proj:
+        raise ValueError(f"PAN {pan_name!r} is binary or missing; provide module_geometry for roof auto_layout")
+    else:
+        mod_geom = {
+            "name": "Standard 440Wp Roof Module",
+            "nom_power": 440.0,
+            "width_m": 1.134,
+            "length_m": 1.722,
+            "depth_m": 0.030,
+        }
     eff_max_parallel: int | None = None
     if not source_proj:
         raw_target = float(auto_cfg["target_dc_kw"]) if auto_cfg.get("target_dc_kw") is not None else None
-        inv_limits, inferred_series, eff_max_parallel = _validate_pan_ond_envelope(
+        _, inferred_series, eff_max_parallel = _validate_pan_ond_envelope(
             store, components, pan_name=pan_name, ond_name=ond_name,
             n_mod_serie=inferred_series, target_dc_kw=raw_target,
             electrical_basis=request.get("electrical_basis"), **_roof_electrical_options(request),
         )
-        if inferred_series is None:
-            raise ValueError(
-                "Specify auto_layout.modules_per_string when PAN or OND electrical specs are binary or unavailable"
-            )
-    elif inferred_series is None:
+    if inferred_series is None:
         raise ValueError(
             "Specify auto_layout.modules_per_string when PAN or OND electrical specs are binary or unavailable"
         )
@@ -692,13 +678,10 @@ def _resolve_auto_layout_inputs(store: VariantStore, components, request: dict[s
 def _plan_auto_layout_dispatch(*, workspace, auto_layout, module_geometry, modules_per_string, existing_house, existing_obstacles, shading_mode, exact_modules_by_orient):
     if isinstance(auto_layout, dict) and auto_layout.get("planes"):
         from pvsyst_auto.workflows._roof_multiplane import plan_multiplane_roof_auto_layout
-        return plan_multiplane_roof_auto_layout(
-            workspace=workspace, auto_layout=auto_layout, module_geometry=module_geometry,
-            modules_per_string=modules_per_string, existing_house=existing_house,
-            existing_obstacles=existing_obstacles, shading_mode=shading_mode,
-            exact_modules_by_orient=exact_modules_by_orient,
-        )
-    return plan_roof_auto_layout(
+        planner = plan_multiplane_roof_auto_layout
+    else:
+        planner = plan_roof_auto_layout
+    return planner(
         workspace=workspace, auto_layout=auto_layout, module_geometry=module_geometry,
         modules_per_string=modules_per_string, existing_house=existing_house,
         existing_obstacles=existing_obstacles, shading_mode=shading_mode,

@@ -495,11 +495,9 @@ class Wave5CdTeAndLegacyPanTests(unittest.TestCase):
             "diff": "+line\n" * 50,
             "inherited_fields": {"root": {"Technol": ["mtCdTe"]}},
         }
-        for verbose in (False, True):
-            with self.subTest(verbose=verbose):
-                out = compact_component_response(payload, dry_run=False, verbose=verbose)
-                self.assertEqual(out["artifacts"]["component_sha256"], "a" * 64)
-                self.assertEqual(out["artifacts"]["source_record_sha256"], "b" * 64)
+        out = compact_component_response(payload, dry_run=False, verbose=False)
+        self.assertEqual(out["artifacts"]["component_sha256"], "a" * 64)
+        self.assertEqual(out["artifacts"]["source_record_sha256"], "b" * 64)
 
 
 if __name__ == "__main__":

@@ -227,14 +227,18 @@ class InverterOutputTests(unittest.TestCase):
         self.assert_unverified(self.audit(missing_leap_day, year=2024))
 
     def test_bad_intervals_fail_closed_without_erasing_later_evidence(self):
-        text = export(readings={1: "8.01", 2: "NaN", 3: "", 4: "1e9999", 5: "8.00;1", 8759: "8.020"})
-        result = self.audit(text)
+        bad_cells = ("NaN", "", "1e9999", "8.00;1", "nan", "-Inf", "1_0", "8 kW", "1;2", "8,1", "?")
+        readings = dict(enumerate(bad_cells, start=2))
+        readings.update({1: "8.01", 8759: "8.020"})
+        result = self.audit(export(readings=readings))
         self.assert_unverified(result)
         self.assertEqual([row["raw_value"] for row in result["exceedances"]], ["8.01", "8.020"])
         self.assertEqual(result["peak_kw"], 8.02)
-        self.assertEqual(result["provenance"]["invalid_rows"], 4)
+        self.assertEqual(result["provenance"]["invalid_rows"], len(bad_cells))
         self.assertFalse(result["provenance"]["complete_year"])
         self.assertEqual(result["provenance"]["source_sha256"], hashlib.sha256(self.path.read_bytes()).hexdigest())
+        self.assert_unverified(self.audit(self.hourly.replace("8.000", '"8')))
+        self.assert_unverified(self.audit(self.hourly.replace(";8.000;99", ";8.000")))
 
     def test_malformed_other_cells_cannot_disguise_a_shifted_column(self):
         bad_cells = ('99"', "x", "1e9999", "nan")
@@ -246,25 +250,13 @@ class InverterOutputTests(unittest.TestCase):
         self.assertEqual(result["provenance"]["invalid_rows"], len(bad_cells))
         self.assert_unverified(self.audit(self.hourly.replace("8.000;99", "8.000;9\x009")))
 
-    def test_invalid_rows_cannot_be_skipped_or_treated_as_zero(self):
-        bad_cells = ("", "nan", "-Inf", "1_0", "1e9999", "8 kW", "1;2", "8,1")
-        result = self.audit(export(readings=dict(enumerate(bad_cells))))
-        self.assert_unverified(result)
-        self.assertEqual(result["provenance"]["invalid_rows"], len(bad_cells))
-        self.assert_unverified(self.audit(self.hourly.replace("8.000", '"8')))
-        self.assert_unverified(self.audit(self.hourly.replace(";8.000;99", ";8.000")))
-        partial = self.audit(self.hourly.replace("8.000", "8.01").replace("7.9999", "?"))
-        self.assert_unverified(partial)
-        self.assertFalse(partial["provenance"]["complete_year"])
-        self.assertEqual(partial["exceedances"][0]["raw_value"], "8.01")
-
     def test_unavailable_csv_does_not_leak_path(self):
         result = audit_inverter_output(self.path, limit=LIMIT, year=2025)
         self.assert_unverified(result)
         self.assertNotIn(self.path.parent.name, json.dumps(result))
 
 
-class NativeLimitTests(unittest.TestCase):
+class NativeLimitFixture(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -298,6 +290,8 @@ class NativeLimitTests(unittest.TestCase):
                                          declarations=declarations, acknowledge_inherited_model=True, dry_run=False)
         self.assertTrue(result["component_created"], result["issues"])
 
+
+class NativeLimitTests(NativeLimitFixture):
     def derive(self, parameters=None):
         return inverter_output.native_inverter_limit(self.parameters if parameters is None else parameters,
                                                      self.components)

@@ -364,7 +364,7 @@ def pvsyst_build_sourced_component(
     datasheet_name: StrictStr | None = None,
     verbose: StrictBool = False,
 ) -> dict:
-    """Build a user-defined PAN, OND, or Li-ion BTR from cited datasheet values or raw datasheet_text / workspace UserData datasheet_name (.pdf/.txt/.md).
+    """Build PAN, OND or Li-ion BTR from citations, datasheet_text or UserData datasheet_name (.pdf/.txt/.md; PAN also accepts supplier text .PAN).
     Canonical fields: PAN (PNom, Vmp, Imp, Voc, ISC, MuISC, muVocSpec, muPmpReq), OND (PNomConv, VOutConv, VMppMin, VMPPMax, VAbsMax, VNomEff1..3), BTR (CapNomC10, EnergyKWh, VNom).
     If user inputs are incomplete or defaulted_fields/recommended_web_queries are returned, proactively search the official manufacturer datasheet before finalizing.
     Optional advanced_physics (zero-template only) accepts PAN (iam_profile_points,
@@ -378,13 +378,16 @@ def pvsyst_build_sourced_component(
     derived_idc_max: tuple[float, str] | None = None
     if datasheet_text is not None or datasheet_name is not None:
         from pvsyst_auto.components.datasheet_extract import extract_datasheet_draft
-        from pvsyst_auto.project.paths import safe_filename, workspace_file
+        from pvsyst_auto.project.paths import workspace_file
         ds_path = None
         if datasheet_name is not None:
             ext = Path(datasheet_name).suffix.lower()
-            if ext not in (".pdf", ".txt", ".md"):
-                raise ValueError("datasheet_name must end with .pdf, .txt, or .md under workspace UserData")
-            ds_path = workspace_file(cli().workspace, "UserData", safe_filename(datasheet_name, ext), ext)
+            if ext not in (".pdf", ".txt", ".md") and not (ext == ".pan" and component_type == "PAN"):
+                raise ValueError("Use .pdf, .txt or .md in UserData, or supplier text .PAN for modules only")
+            workspace = cli().workspace
+            ds_path = workspace_file(workspace, "UserData", datasheet_name, ext)
+            if ext == ".pan" and ds_path != workspace.resolve() / "UserData" / datasheet_name:
+                raise ValueError("Supplier PAN must be a direct UserData file")
         draft = extract_datasheet_draft(
             component_type=component_type, datasheet_text=datasheet_text, datasheet_path=ds_path,
             manufacturer=manufacturer, model=model,

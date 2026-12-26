@@ -44,7 +44,8 @@ def _tracker_columns(review, table, shared):
 
 def _connections(review, table, shared):
     connections = defaultdict(list)
-    devices = Counter()
+    devices = set()
+    folded = Counter()
     if not table:
         review.ask('string_connection', 'Supply the device, tracker and ordered input pairs for every run.')
         return {}, set()
@@ -54,7 +55,8 @@ def _connections(review, table, shared):
         if not device or not valid_tag(device):
             review.ask('string_connection', 'Identify the inverter on each termination row.')
             continue
-        devices[device] += 1
+        devices.add(device)
+        folded[device.casefold()] += 1
         if row.get('ac way'):
             review.explicit('ac_way', row['ac way'], evidence, {'device': device}, column='ac way')
         for tracker, (column, ports) in trackers.items():
@@ -69,14 +71,13 @@ def _connections(review, table, shared):
                 scope = {'device': device, 'tracker': tracker, 'port': port, 'circuit': tag}
                 reference = review.explicit('string_connection', tag, evidence, scope, column=column)
                 connections[tag].append((scope, reference))
-    folded = Counter(device.casefold() for device in devices.elements())
     if any(count > 1 for count in folded.values()):
         review.issue('string_connection', 'Resolve duplicate inverter rows in the roof terminations.')
     if any(len(links) > 1 for links in connections.values()):
         review.issue('string_connection', 'A physical run is assigned to more than one input pair.')
     unique = {tag: links[0] for tag, links in connections.items()
               if len(links) == 1 and folded[links[0][0]['device'].casefold()] == 1}
-    return unique, set(devices)
+    return unique, devices
 
 
 def _line_order(line):

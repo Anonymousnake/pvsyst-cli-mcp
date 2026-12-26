@@ -1,22 +1,13 @@
-"""External-contract unit tests for PR 4: asymmetric MPPT remainder sizing fallback & v0.9.0."""
+"""External contracts for asymmetric MPPT remainder sizing fallback."""
 from __future__ import annotations
 
 import re
-import tempfile
-import unittest
-from pathlib import Path
 
-from pvsyst_auto.api.context import TOOL_GROUPS
-from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.engineering.sizing import suggest_sizing
-from pvsyst_auto.project.variants import VariantStore
 from pvsyst_auto.scene.tracker_layout import plan_tracker_polygon_layout
 from pvsyst_auto.workflows.design import prepare_design_project
-from tests._fixtures import init_full_workspace
-from tests.unit.core.test_bifacial_utility import UTILITY_OND, UTILITY_PAN, _FakeUtilityCLI
-from tests.unit.core.test_synthesize import MET_TEXT, SITE_TEXT
+from tests.unit.core.test_bifacial_utility import UTILITY_OND, UtilityWorkspace, _FakeUtilityCLI
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
 OND_100KW_4MPPT = (
     UTILITY_OND.replace("Model=50kW", "Model=100kW")
     .replace("PNomConv=50", "PNomConv=100")
@@ -25,31 +16,11 @@ OND_100KW_4MPPT = (
 )
 
 
-class AsymmetricMpptSizingTests(unittest.TestCase):
+class AsymmetricMpptSizingTests(UtilityWorkspace):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.ws = init_full_workspace(Path(self._tmp.name))
-        (self.ws / "Sites" / "Geneva_MN90.SIT").write_text(SITE_TEXT, encoding="utf-8")
-        (self.ws / "Meteo" / "Geneva_MN90_SYN.MET").write_text(MET_TEXT, encoding="utf-8")
-        (self.ws / "ComposPV" / "PVmodules" / "Bifi440.PAN").write_text(UTILITY_PAN, encoding="utf-8")
-        (self.ws / "ComposPV" / "Inverters" / "Inv50.OND").write_text(UTILITY_OND, encoding="utf-8")
+        super().setUp()
         (self.ws / "ComposPV" / "Inverters" / "Inv100_4MPPT.OND").write_text(OND_100KW_4MPPT, encoding="utf-8")
-        self.components = ComponentStore(self.ws)
-        self.store = VariantStore(self.ws, self.components)
         self.cli = _FakeUtilityCLI(self.ws, year=2024, nominal_dc_kw=52.36, use_sfi_writer=False)
-
-    def test_version_0_9_0_and_tool_budget_preserved(self) -> None:
-        pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        match = re.search(r'^version\s*=\s*"([^"]+)"', pyproject_text, re.MULTILINE)
-        self.assertIsNotNone(match)
-        assert match is not None
-        ver_tuple = tuple(int(part) for part in match.group(1).split("."))
-        self.assertGreaterEqual(ver_tuple, (0, 9, 0))
-        all_tools = {name for group in TOOL_GROUPS.values() for name in group}
-        default_tools = all_tools - set(TOOL_GROUPS["Admin & Diagnostics"]) - set(TOOL_GROUPS["Expert & Low-Level"])
-        self.assertEqual(len(default_tools), 24)
-        self.assertEqual(len(all_tools), 34)
 
     def test_uniform_first_when_uniform_fits_tolerance(self) -> None:
         # 56.32 kW = 128 mods = 8 * 16 fits uniformly (4 strings/MPPT on 1x 50kW 2-MPPT inverter)

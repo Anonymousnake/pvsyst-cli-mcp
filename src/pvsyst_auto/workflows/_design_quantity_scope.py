@@ -12,7 +12,7 @@ QUANTITY_FIELDS = _TOPOLOGY | {
 }
 _IDENTIFIERS = frozenset({
     "row_id", "zone_id", "area_id", "block_id", "array_id", "equipment_id", "device_id",
-    "inverter_id", "feeder_id", "circuit_id", "circuit", "terminal", "mppt", "phase",
+    "inverter_id", "feeder_id", "circuit_id", "circuit", "terminal", "mppt", "phase", "socket", "port",
     "row", "zone", "area", "block", "array", "feeder",
 })
 COVERAGE_QUESTION = "Specify coverage and supply a confirmed whole-project module count or complete wiring for the project."
@@ -20,13 +20,9 @@ COVERAGE_QUESTION = "Specify coverage and supply a confirmed whole-project modul
 
 def quantity_identifiers(fact):
     """A parsed single-line feeder has its own register and completeness checks."""
-    scope = fact.get("scope")
-    if not isinstance(scope, dict) or fact.get("field") not in QUANTITY_FIELDS:
+    if fact.get("field") not in QUANTITY_FIELDS or (fact.get("source") or {}).get("feeder"):
         return {}
-    source = fact.get("source")
-    if isinstance(source, dict) and source.get("feeder"):
-        return {}
-    return {key: value for key, value in scope.items() if key in _IDENTIFIERS}
+    return {key: value for key, value in (fact.get("scope") or {}).items() if key in _IDENTIFIERS}
 
 
 def separate_quantities(facts):

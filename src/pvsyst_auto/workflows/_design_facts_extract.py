@@ -19,7 +19,8 @@ from pvsyst_auto.workflows._design_facts_geo import (
 from pvsyst_auto.workflows._equipment_columns import EXTRA_RATINGS
 from pvsyst_auto.workflows._equipment_ratings import front_stc
 from pvsyst_auto.workflows._equipment_text import context_rows, retired_sections
-from pvsyst_auto.workflows._pv_fact_tables import pv_cells
+from pvsyst_auto.workflows._equipment_catalog import model_code
+from pvsyst_auto.workflows._pv_fact_tables import converter_cells, model_matrix, pv_cells
 from pvsyst_auto.workflows._schedule_csv import read_csv_rows
 from pvsyst_auto.workflows._weather_csv_routing import classify_csv_entry
 from pvsyst_auto.workflows._equipment_tables import ModelColumnError, long_field, matrix_field, model_columns, table_style
@@ -237,10 +238,8 @@ def _read_source(workspace, entry, report):
     native = ext == "prj" or re.fullmatch(r"vc[a-z0-9]", ext)
     if entry.get("path") and not native and ext not in {"txt", "md", "csv", "pdf", "pan", "ond", "xlsx", "dxf", "png", "jpg", "jpeg"}:
         raise ValueError("Source extension must be TXT, MD, CSV, PDF, PAN, OND, XLSX, DXF, PNG, JPEG, PRJ or VCx")
-    if meter_csv:
-        path, raw = read_attachment(workspace, entry["path"], limit=32 * 1024**2)
-    elif entry.get("path"):
-        path, raw = read_attachment(workspace, entry["path"])
+    if entry.get("path"):
+        path, raw = read_attachment(workspace, entry["path"], limit=(32 if meter_csv else 8) * 1024**2)
     else:
         path, raw = None, entry.get("text").encode("utf-8")
     digest = _checked_sha256(raw, entry)
@@ -263,6 +262,10 @@ def _read_source(workspace, entry, report):
         return source, _verified_pdf_blocks(raw, entry, report)
     if ext == "dxf":
         return source, dxf_source_blocks(workspace, path, raw, entry, summary)
+    if ext == "pan" and path.parent == workspace.resolve() / "UserData":
+        from .attachments import supplier_pan_block
+        block = supplier_pan_block(raw, entry, summary)
+        return _Source({**entry, "equipment": "module"}, digest, "txt"), [block]
     if ext in {"pan", "ond"}:
         return source, [_native_block(workspace, path, raw, source, summary)]
     if ext == "csv" and entry.get("kind") == "weather":
@@ -452,7 +455,8 @@ def _split_label(label):
         return label, ""
     stem, suffix = match[1].strip(), match[2].strip()
     symbol = {"pmax": "module.pnom_wp", "vmp": "module.vmp_v", "imp": "module.imp_a", "voc": "module.voc_v", "isc": "module.isc_a"}
-    return stem, "" if symbol.get(_key(suffix)) == _LABELS.get(_key(stem)) and _key(suffix) in symbol else suffix
+    field = symbol.get(_key(suffix))
+    return stem, "" if field and field == _LABELS.get(_key(stem)) else suffix
 
 
 def _add_unit(value, unit):
@@ -495,6 +499,24 @@ def _valid_model_label(text):
     return len(text) <= 160 and not any(ord(char) < 32 for char in text) and _key(text) not in _MISSING
 
 
+def _cell_record(cell, block, source):
+    group = source.get("group")
+    table_group = dict(cell.context).get("table_group")
+    if group and table_group and _key(group) != _key(table_group):
+        raise ValueError(f"Equipment group disagrees with declared scope at line {cell.line}")
+    group = table_group or group
+    if cell.field in {"model", "manufacturer"}:
+        return _Record(cell.field, cell.value, block, cell.line, group, cell.role, cell.model, cell.heading,
+                       rating_evidence=(("original_label", cell.label), *cell.context))
+    inline = _VALUE.fullmatch(cell.value.translate(_DASHES)) if not cell.unit else None
+    unit = inline["unit"].strip() if inline else cell.unit
+    record = _rating_record(cell.field, cell.value, unit, block, cell.line, group, cell.role,
+                            cell.model, cell.heading, cell.label, cell.context)
+    if _key(cell.unit) == "count" and cell.field in {"inverter.mppt_count", "inverter.ports_per_mppt"}:
+        return replace(record, value=cell.value)
+    return record
+
+
 def _equipment_matrix(rows, source, block, role, heads):
     number, header = rows[0]
     if source.get("equipment") and source["equipment"] != role:
@@ -532,25 +554,26 @@ def _equipment_long(rows, source, block, heads):
     ratings = []
     for line, cells in _table_body(rows):
         data = dict(zip(heads, cells))
-        role = _key(data["item"])
-        field = long_field({key: _key(value) for key, value in data.items()}, source.get("equipment"), line)
+        normalized = {key: _key(value) for key, value in data.items()}
+        field = long_field(normalized, source.get("equipment"), line)
         if not field:
             continue
+        role = normalized["item"]
         model = data["model"]
         if not _valid_model_label(model):
             raise ValueError(f"Supply the exact {role} model at line {line}")
         group = data.get("group") or source.get("group")
-        maker = _key(data["manufacturer"])
-        identity_key = (_key(group or ""), role, _key(model))
+        maker = normalized["manufacturer"]
+        identity_key = (_key(group or ""), role, normalized["model"])
         if maker not in _MISSING:
             manufacturers[identity_key].add(maker)
         context = tuple((key, data[key]) for key in ("condition", "basis") if data.get(key))
-        notes = data.get("notes", "")
-        if not context and (front_stc(_key(notes)) if role == "module" else _key(notes) == "ac"):
-            context = (("condition" if role == "module" else "basis", notes),)
+        notes = normalized.get("notes", "")
+        if not context and (front_stc(notes) if role == "module" else notes == "ac"):
+            context = (("condition" if role == "module" else "basis", data["notes"]),)
         for key in ("model", "manufacturer"):
             identity = (group, role, model, key, data[key])
-            if identity not in identities and _key(data[key]) not in _MISSING:
+            if identity not in identities and normalized[key] not in _MISSING:
                 identities.add(identity)
                 yield _Record(key, data[key], block, line, group, role, model, columns[key],
                               rating_evidence=(("original_label", columns[key]), *context))
@@ -565,6 +588,8 @@ def _equipment_long(rows, source, block, heads):
 
 
 def _table_records(rows, source, block):
+    from ._source_wiring import register_columns, tracker_records
+
     line, header = rows[0]
     if not 2 <= len(header) <= 128:
         raise ValueError(f"Invalid table width at line {line}")
@@ -583,6 +608,15 @@ def _table_records(rows, source, block):
             yield from _equipment_long(rows, source, block, heads)
         else:
             yield from _equipment_matrix(rows, source, block, style, heads)
+        return
+    if columns := register_columns(heads):
+        yield from tracker_records(rows, source, block, columns)
+        return
+    if heads[0] == "module model" and all(map(model_code, header[1:])):
+        if isinstance(block, _PdfPage):
+            check_pdf_matrix(header, rows)
+        for cell in model_matrix(line, header, _table_body(rows), 1, "module"):
+            yield _cell_record(cell, block, source)
         return
     matrix = heads[0] in {"model", "parameter", "field", "型号", "参数"} and "value" not in heads and not any(
         head in _LABELS or head in {"manufacturer", "equipment", "group", "model"} for head in heads[1:]
@@ -610,6 +644,8 @@ def _table_records(rows, source, block):
         model = data.get("model") or data.get(f"{equipment}.model") or data.get(f"{equipment} model") or None
         scope_keys = ("row_id", "zone_id", "area_id", "block_id", "array_id", "equipment_id", "device_id",
                       "inverter_id", "feeder_id", "row", "zone", "area", "block", "array", "feeder")
+        if "inverter_id" in data:
+            scope_keys += ("mppt", "socket", "terminal", "port")
         quantity_scope = tuple((key, data[key]) for key in scope_keys if key in data)
         if {"field", "value"} <= data.keys():
             yield _Record(data["field"], _add_unit(data["value"], data.get("unit", "")), block, line, group, equipment,
@@ -622,17 +658,19 @@ def _table_records(rows, source, block):
                           quantity_scope=quantity_scope)
 
 
-def _records(block, source, ext, report=None):
+def _records(block, source, ext, report=None, retired=None):
     ratings = defaultdict(set)
     selectors = source.get("_model_selectors") or {}
-    retired = retired_sections(block.text) if ext in {"text", "txt", "md", "csv"} else {}
+    if retired is None:
+        retired = retired_sections(block.text) if ext in {"text", "txt", "md", "csv"} else {}
     for record in _source_records(block, source, ext, report):
         if record.line in retired:
             if record.label in {"active_equivalence", "dc_load_basis", "eta_definition", "received_model", "offered_model"}:
                 continue
             if record.rating_evidence:
                 record = replace(record, rating_evidence=(*record.rating_evidence, *retired[record.line]))
-        if record.rating_evidence and "header_line" not in dict(record.rating_evidence):
+        if (record.rating_evidence and record.equipment and record.label.startswith(record.equipment + ".")
+                and "header_line" not in dict(record.rating_evidence)):
             selected = selectors.get(record.equipment)
             if not selected or _key(selected) == _key(record.model):
                 ratings[record.equipment].add(record.label)
@@ -718,45 +756,29 @@ def _source_records(block, source, ext, report=None):
         yield _Record("meter_year", block.text, block, block.line, source.get("group"), source.get("equipment"), column=block.column)
         return
     consumed = set()
+    lines = block.text.splitlines()
+    if ext in {"pdf", "text", "txt", "md"} and source.get("kind") in {"datasheet", "design", "schedule"}:
+        for cell in converter_cells(lines, block.line_numbers if isinstance(block, _PdfPage) else None):
+            yield _cell_record(cell, block, source)
+    csv_rows = read_csv_rows(block.text)[1] if ext == "csv" and source.get("kind") != "weather" else None
     if ext in {"csv", "txt", "text", "md"} and source.get("kind") not in {"weather", "meter"}:
-        lines = block.text.splitlines()
-        csv_rows = None
-        if ext == "csv":
-            _, csv_rows = read_csv_rows(block.text)
-        if ext != "csv":
+        if csv_rows is None:
             for label, value, line, column, original in context_rows(lines):
                 yield _Record(label, value, block, line, source.get("group"), source.get("equipment"),
                               column=column, original=original)
-        for cell in pv_cells(lines, source.get("equipment"), consumed, csv_file=ext == "csv", parsed_rows=csv_rows):
-            group = source.get("group")
-            table_group = dict(cell.context).get("table_group")
-            if group and table_group and _key(group) != _key(table_group):
-                raise ValueError(f"Equipment group disagrees with declared scope at line {cell.line}")
-            group = table_group or group
-            if cell.field in {"model", "manufacturer"}:
-                yield _Record(cell.field, cell.value, block, cell.line, group, cell.role, cell.model, cell.heading,
-                              rating_evidence=(("original_label", cell.label), *cell.context))
-            else:
-                inline = _VALUE.fullmatch(cell.value.translate(_DASHES)) if not cell.unit else None
-                unit = inline["unit"].strip() if inline else cell.unit
-                record = _rating_record(cell.field, cell.value, unit, block, cell.line, group, cell.role,
-                                        cell.model, cell.heading, cell.label, cell.context)
-                if _key(cell.unit) == "count" and cell.field in {"inverter.mppt_count", "inverter.ports_per_mppt"}:
-                    record = replace(record, value=cell.value)
-                yield record
-        if consumed and ext == "csv":
-            return
-    if ext == "xlsx" or (ext == "csv" and source.get("kind") != "weather"):
-        if ext == "csv":
-            rows = csv_rows if source.get("kind") != "meter" else read_csv_rows(block.text)[1]
-        else:
-            reader = csv.reader(io.StringIO(block.text, newline=""), strict=True)
-            rows = [(reader.line_num, [cell.strip() for cell in row]) for row in reader if any(cell.strip() for cell in row)]
+        for cell in pv_cells(lines, source.get("equipment"), consumed, csv_file=csv_rows is not None, parsed_rows=csv_rows):
+            yield _cell_record(cell, block, source)
+    if csv_rows is not None:
+        if not consumed:
+            yield from _text_table(csv_rows, source, block, report)
+        return
+    if ext == "xlsx":
+        reader = csv.reader(io.StringIO(block.text, newline=""), strict=True)
+        rows = [(reader.line_num, [cell.strip() for cell in row]) for row in reader if any(cell.strip() for cell in row)]
         if not rows:
             raise ValueError("Design CSV is empty")
         yield from _text_table(rows, source, block, report)
         return
-    lines = block.text.splitlines()
     header_end = pipe_letterhead(lines, _LABELS) if ext in {"txt", "text", "md"} else 0
     table = []
     for number, line in enumerate(lines, 1):
@@ -807,6 +829,18 @@ def _source_records(block, source, ext, report=None):
 
 def _issue(report, field, message):
     report["issues"].append({"field": field, "message": message})
+
+
+def _conflict(report, field, facts, message, *, selected=None):
+    conflict = {"field": field, "message": message, "facts": [fact["id"] for fact in facts]}
+    if selected is None:
+        if conflict in report["conflicts"]:
+            return
+        _issue(report, field, message)
+    else:
+        conflict["selected"] = selected["id"]
+        _warn(report, field, message)
+    report["conflicts"].append(conflict)
 
 
 def _warn(report, field, message):

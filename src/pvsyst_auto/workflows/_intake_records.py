@@ -5,10 +5,10 @@ import re
 from dataclasses import replace
 from decimal import Decimal
 
-from ._design_facts_extract import (
-    _DASHES, _Field, _Record, _records,
-)
+from ._design_facts_extract import _DASHES, _Field, _NUMBER, _Record, _records
 from ._equipment_text import retired_sections, superseded
+from ._installation_evidence import installation_records
+from ._source_terms import term_records
 
 
 INTAKE_NUMERIC_FIELDS = {
@@ -21,9 +21,9 @@ INTAKE_NUMERIC_FIELDS = {
     "module_width_m": _Field("m", 0.001, 100, ()),
     "module_gap_m": _Field("m", 0, 10, ()),
 }
-INTAKE_FIELDS = frozenset({"wiring_status", "row_geometry"} | set(INTAKE_NUMERIC_FIELDS))
+TERM_FIELDS = {"wiring_status", "settlement_boundary"}
+INTAKE_FIELDS = frozenset(TERM_FIELDS | {"row_geometry"} | set(INTAKE_NUMERIC_FIELDS))
 
-_NUMBER = r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
 _COORDINATES = (
     ("weather.latitude", re.compile(rf"\b(?:latitude|lat)\b\s*[:=]?\s*(?P<number>{_NUMBER})\s*°?\s*(?P<direction>[NS])?", re.I)),
     ("weather.longitude", re.compile(rf"\b(?:longitude|lon)\b\s*[:=]?\s*(?P<number>{_NUMBER})\s*°?\s*(?P<direction>[EW])?", re.I)),
@@ -41,14 +41,9 @@ _MODULE_RANGE_SUFFIX = re.compile(
     rf"(?P<low>\d+)\s*(?:-|to|through)\s*(?P<high>\d+)\s*modules?\s*/\s*string\b",
     re.I,
 )
-_ALTERNATIVE_TRIPLE = re.compile(
-    rf"(?P<first>\d+)\s*(?:vs\.?|versus|or)\s*(?P<second>\d+)\s*[x×*]\s*(?P<modules>\d+)"
-    rf"\s*(?:modules?|panels?|mods?)?\s*[x×*]\s*(?P<watts>{_NUMBER})\s*(?P<unit>W(?:p|dc)?)\b",
-    re.I,
-)
 _TRIPLE = re.compile(
-    rf"(?P<strings>\d+)\s*(?:strings?|circuits?)?\s*[x×*]\s*(?P<modules>\d+)"
-    rf"\s*(?:modules?|panels?|mods?)?\s*[x×*]\s*(?P<watts>{_NUMBER})\s*(?P<unit>W(?:p|dc)?)\b",
+    r"\b(?:(?P<first>\d+)\s*(?:vs\.?|versus|or)\s*)?(?P<strings>\d+)\s*(?:strings?|circuits?)?\s*[x×*]\s*"
+    rf"(?P<modules>\d+)\s*(?:modules?|panels?|mods?)?\s*[x×*]\s*(?P<watts>{_NUMBER})\s*W(?:p|dc)?\b",
     re.I,
 )
 _PAIR = re.compile(
@@ -82,11 +77,10 @@ def _decimal_text(value: str) -> str:
     return format(Decimal(value).normalize(), "f")
 
 
-def _record(source, block, line: int, field: str, value: str, *, scope=(), original=None, quantity=False):
+def _record(source, block, line: int, field: str, value: str, *, original, scope=(), quantity=False):
     evidence = (("intake_quantity", "true"),) if quantity else ()
     return _Record(field, value, block, line, source.entry.get("group"), source.entry.get("equipment"),
-                   original=original or block.text.splitlines()[line - 1].strip(), quantity_scope=tuple(scope),
-                   rating_evidence=evidence)
+                   original=original, quantity_scope=scope, rating_evidence=evidence)
 
 
 def _scope(line: str) -> tuple[tuple[str, str], ...]:
@@ -132,32 +126,18 @@ def _quantity_records(source, block, line_number, text):
         for field, bound in (("string_length_min", "low"), ("string_length_max", "high")):
             records.append(_record(source, block, line_number, field, match[bound], original=text))
 
-    alternatives = _ALTERNATIVE_TRIPLE.search(normalized)
-    triples = []
-    if alternatives:
-        triples = [(alternatives["first"], alternatives["modules"], alternatives["watts"]),
-                   (alternatives["second"], alternatives["modules"], alternatives["watts"])]
-    elif match := _TRIPLE.search(normalized):
-        triples = [(match["strings"], match["modules"], match["watts"])]
-    if triples:
+    triple = _TRIPLE.search(normalized)
+    if match := triple or _PAIR.search(normalized):
         replaced = True
-        for strings, modules, watts in triples:
-            records.extend((
-                _record(source, block, line_number, "string_count", strings, scope=scope, original=text, quantity=True),
-                _record(source, block, line_number, "modules_per_string", modules, scope=scope, original=text, quantity=True),
-                _record(source, block, line_number, "schedule_module_wp", f"{watts} Wp", scope=scope,
-                        original=text, quantity=True),
-            ))
-    elif match := _PAIR.search(normalized):
-        replaced = True
-        records.extend((
-            _record(source, block, line_number, "string_count", match["strings"], scope=scope,
-                    original=text, quantity=True),
-            _record(source, block, line_number, "schedule_module_wp", f"{match['watts']} Wp", scope=scope,
-                    original=text, quantity=True),
-        ))
+        quantities = [("string_count", match["strings"]), ("schedule_module_wp", f"{match['watts']} Wp")]
+        if triple:
+            quantities.insert(1, ("modules_per_string", triple["modules"]))
+            if triple["first"]:
+                quantities.insert(0, ("string_count", triple["first"]))
+        for field, value in quantities:
+            records.append(_record(source, block, line_number, field, value, scope=scope, original=text, quantity=True))
 
-    if triples or re.search(r"\b(?:schedule\s+total|total\s+dc)\b", normalized, re.I):
+    if triple or re.search(r"\b(?:schedule\s+total|total\s+dc)\b", normalized, re.I):
         if total := _TOTAL.search(normalized):
             records.append(_record(source, block, line_number, "schedule_dc_kw",
                                    f"{total['value']} {total['unit']}", original=text))
@@ -183,28 +163,27 @@ def _quantity_records(source, block, line_number, text):
     return records, replaced
 
 
-def _wiring_records(source, block, line_number, text):
-    if not _STATUS.search(text) or not _CIRCUIT.search(text):
-        return []
-    scope = _scope(text)
-    status = _STATUS.search(text)["status"].casefold()
-    return [_record(source, block, line_number, "wiring_status", status, scope=scope, original=text)]
-
-
 def collect_records(block, source, effective, report):
+    retired = retired_sections(block.text) if source.format in {"txt", "text", "md", "csv"} else {}
+    yield from _document_records(block, source, effective, report, retired)
+    yield from installation_records(source, block, retired)
+
+
+def _document_records(block, source, effective, report, retired):
+    yield from term_records(source, block, retired)
     if (source.format not in {"txt", "text", "md", "csv"} or source.entry.get("equipment")
             or source.entry.get("kind") not in {"design", "schedule", "single_line", "layout", None}
             or superseded(source.entry)):
-        yield from _records(block, effective, source.format, report)
+        yield from _records(block, effective, source.format, report, retired)
         return
     lines = block.text.splitlines()
-    retired = retired_sections(block.text)
     changed = False
     for number, raw in enumerate(lines, 1):
         text = raw.strip()
         if not text or number in retired:
             continue
-        yield from _wiring_records(source, block, number, text)
+        if (status := _STATUS.search(text)) and _CIRCUIT.search(text) and not re.search(r"\b(?:socket|port)\b", text, re.I):
+            yield _record(source, block, number, "wiring_status", status[0].casefold(), scope=_scope(text), original=text)
         if source.format == "csv" or text.startswith("|"):
             continue
         coordinates = _coordinate_records(source, block, number, text)
@@ -222,5 +201,5 @@ def collect_records(block, source, effective, report):
                 lines[number - 1] = ""
                 changed = True
     filtered = replace(block, text="\n".join(lines)) if changed else block
-    for record in _records(filtered, effective, source.format, report):
+    for record in _records(filtered, effective, source.format, report, retired):
         yield replace(record, block=block) if changed else record

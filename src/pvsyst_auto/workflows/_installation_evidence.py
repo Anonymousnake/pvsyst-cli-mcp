@@ -16,6 +16,28 @@ _ROLE = {
     'conversion unit': 'inverter', 'converter': 'inverter', 'inverter': 'inverter',
 }
 _INSTALLED = {'installed', 'commissioned', 'fitted', 'in service', 'as built', 'as-built'}
+_LOT = re.compile(r'\b(?:accepted|installed|contracted) lot\s*[:=]\s*([^;\n]+)', re.I)
+_ITEM = re.compile(r'\b(\d+)\s+(modules?|inverters?|converters?)\s+([\w./+-]+?)(?:\s+from\s+([^,;]+?))?(?=,|\.(?:\s|$)|$)', re.I)
+_CAPACITIES = re.compile(r'\brequired total dc\s+(\d+(?:\.\d+)?\s*kWp)\b(?:,\s*continuous ac\s+(\d+(?:\.\d+)?\s*kW)\b)?', re.I)
+
+
+def _lot_records(lines, block, group, retired):
+    for number, line in enumerate(lines, 1):
+        if number in retired or not (lot := _LOT.search(line)):
+            continue
+        for match in _ITEM.finditer(lot[1]):
+            role = 'module' if match[2].lower().startswith('module') else 'inverter'
+            model = match[3]
+            yield _Record(role + '_count', match[1], block, number, group, None, original=match[0])
+            yield _Record('model', model, block, number, group, role, model, original=match[0],
+                          rating_evidence=(('installed', True), ('identity_register', 1)))
+            if match[4]:
+                yield _Record('manufacturer', match[4], block, number, group, role, model, original=match[0])
+        if capacity := _CAPACITIES.search(line):
+            yield _Record('target_dc_kw', capacity[1], block, number, group, None, original=capacity[0],
+                          rating_evidence=(('lot_capacity', True),))
+            if capacity[2]:
+                yield _Record('ac_capacity_kw', capacity[2], block, number, group, None, original=capacity[0])
 
 
 def _entries(lines):
@@ -48,13 +70,17 @@ def _entries(lines):
             yield number, candidates[0], role, cells[2], 'type / order line'
 
 
-def installation_records(source, block):
+def installation_records(source, block, retired=None):
     if source.format not in ('txt', 'text', 'csv') or source.entry['kind'] not in ('design', 'schedule', 'single_line'):
         return
     lines = block.text.splitlines()
-    if not lines or superseded(source.metadata()) or not re.search(r'\b(?:installed item|article)\b', block.text, re.I):
+    if not lines or superseded(source.entry):
         return
-    retired = retired_sections(block.text)
+    if retired is None:
+        retired = retired_sections(block.text)
+    yield from _lot_records(lines, block, source.entry.get('group'), retired)
+    if not re.search(r'\b(?:installed item|article)\b', block.text, re.I):
+        return
     for line, model, role, extent, column in _entries(lines):
         if line in retired:
             continue
@@ -66,12 +92,14 @@ def installation_records(source, block):
 
 def bind_installations(rows, report):
     roles = defaultdict(set)
+    bindings = defaultdict(dict)
     for source, row in rows:
         metadata = dict(row.rating_evidence)
+        if metadata.get('installed'):
+            bindings[row.equipment][_key(row.value)] = row.value
         if row.label == 'model' and row.model and 'header_line' in metadata and not (
                 superseded(source.metadata()) or superseded(metadata) or metadata.get('ambiguous_identity')):
             roles[_key(row.model), _key(row.group or '')].add(row.equipment)
-    bindings = defaultdict(dict)
     for index, (source, row) in enumerate(rows):
         if row.label != 'installed_article':
             continue

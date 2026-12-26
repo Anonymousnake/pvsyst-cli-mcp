@@ -53,9 +53,7 @@ class ToolRoutingEvalTests(unittest.TestCase):
         server = create_mcp_server()
         dumped = [tool.model_dump(by_alias=True) for tool in asyncio.run(server.list_tools())]
         wire_bytes = len(json.dumps(dumped, ensure_ascii=False).encode("utf-8"))
-        self.assertEqual(len(dumped), 24)
-        self.assertLessEqual(wire_bytes, 55_000)
-        self.assertLessEqual(wire_bytes, min(52_000, 50_014 + 1_000))
+        self.assertLessEqual(wire_bytes, 51_014)
         schemas = {t["name"]: t["inputSchema"]["$defs"] for t in dumped if "$defs" in t["inputSchema"]}
         ground = schemas["pvsyst_simulate_design"]["SingleDesignRequest"]["properties"]
         roof = schemas["pvsyst_run_house_task"]["HouseTaskRequest"]["properties"]
@@ -80,17 +78,9 @@ class ToolRoutingEvalTests(unittest.TestCase):
         self.assertIn("not raw provider file", manifest["description"])
 
     def test_llm_pick_batch_codex_resolves_executable_and_reasoning_effort(self):
-        captured = {}
-
-        def _fake_run(cmd, **kwargs):
-            captured["cmd"] = cmd
-            captured["input"] = kwargs.get("input", "")
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=json.dumps({"case_1": "pvsyst_simulate_design"}), stderr=""
-            )
-
+        reply = subprocess.CompletedProcess([], 0, stdout='{"case_1": "pvsyst_simulate_design"}')
         with patch.object(eval_tool_routing.shutil, "which", return_value="C:/Tools/codex.cmd"), \
-                patch.object(eval_tool_routing.subprocess, "run", side_effect=_fake_run):
+                patch.object(eval_tool_routing.subprocess, "run", return_value=reply) as run:
             picked = eval_tool_routing._llm_pick_batch_codex(
                 [{"id": "case_1", "prompt": "Design a fixed PV plant"}],
                 [{"name": "pvsyst_simulate_design", "description": "Design plant", "inputSchema": {"type": "object"}}],
@@ -99,8 +89,9 @@ class ToolRoutingEvalTests(unittest.TestCase):
             )
 
         self.assertEqual(picked, {"case_1": "pvsyst_simulate_design"})
+        run.assert_called_once()
         self.assertEqual(
-            captured["cmd"],
+            run.call_args.args[0],
             [
                 "C:/Tools/codex.cmd",
                 "exec",
@@ -114,7 +105,7 @@ class ToolRoutingEvalTests(unittest.TestCase):
                 "-",
             ],
         )
-        self.assertIn("inputSchema", captured["input"])
+        self.assertIn("inputSchema", run.call_args.kwargs["input"])
 
     def test_codex_arg_validation_and_reasoning_effort_scope(self):
         with self.assertRaises(ValueError):

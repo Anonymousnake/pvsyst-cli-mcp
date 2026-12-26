@@ -43,10 +43,7 @@ def finish_delivery(store,result,spec,filename,*,dry_run,verbose):
             comparison = dict(operation='native_design_iteration',design_digest=result.get('design_digest'),
                 status=study['status'],summary={k:v for k,v in study.items() if k not in ('candidates','gaps')},
                 comparison_table=study['candidates'],review_items=study['gaps'])
-        try:
-            delivery = build_delivery(store,result=data,spec=spec,filename=filename,comparison=comparison)
-        except (ValueError,OSError,RuntimeError) as exc:
-            delivery = {'status':'blocked','issues':[str(exc)],'artifact':None,'package_complete':False}
+        delivery = build_delivery(store,result=data,spec=spec,filename=filename,comparison=comparison)
     if not verbose:
         result = compact_execution(result)
         delivery = {k:v for k,v in delivery.items() if k not in ('files','coverage','native_csv_context')}

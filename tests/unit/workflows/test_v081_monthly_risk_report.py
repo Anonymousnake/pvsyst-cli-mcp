@@ -1,13 +1,9 @@
 """Regression coverage for evaluator-only monthly risk presentation."""
 from dataclasses import replace
-from pathlib import Path
-from tempfile import TemporaryDirectory
 import unittest
 
-from openpyxl import load_workbook
-
-from pvsyst_auto.workflows._excel_monthly import monthly_workbook
 from pvsyst_auto.workflows._report_finance import build_report_financial_model, render_monthly_calendar_html
+from tests.unit.workflows.test_v080_monthly_tou_report import _monthly_workbook
 
 
 class MonthlyRiskReportTests(unittest.TestCase):
@@ -32,17 +28,6 @@ class MonthlyRiskReportTests(unittest.TestCase):
         return build_report_financial_model({"scenarios": [self.good, self.bad]}, parsed_scenarios=[],
                                            sc_red_labels={"Diagnostic"}, suppress_econ=suppress)
 
-    def workbook(self, model):
-        tmp = TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        path = Path(tmp.name).resolve() / "risk.xlsx"
-        meta = monthly_workbook(path, "en", model, None, [])
-        with path.open("rb") as stream:
-            wb = load_workbook(stream, data_only=False)
-        self.addCleanup(wb.close)
-        self.assertEqual(meta["excel_sheets"], wb.sheetnames)
-        return wb
-
     def test_model_gates(self):
         good, bad = self.model.scenarios
         self.assertEqual(good.sensitivity, self.sens)
@@ -64,7 +49,7 @@ class MonthlyRiskReportTests(unittest.TestCase):
                 self.assertNotIn(s, page)
 
     def test_excel(self):
-        wb = self.workbook(self.model)
+        wb = _monthly_workbook(self, self.model)
         for name, first, columns, expected in (
             ("Sensitivity", "Factor", ["Variation (%)", "Low NPV", "Base NPV", "High NPV", "NPV Swing"],
              [(self.label, self.factor, 15, 50.5, 100.25, 140.5, 90)]),
@@ -86,5 +71,5 @@ class MonthlyRiskReportTests(unittest.TestCase):
             page = render_monthly_calendar_html(model, language="en")
             self.assertNotIn("Monthly Calendar Sensitivity Summary", page)
             self.assertNotIn("Probabilistic Exceedance", page)
-            self.assertEqual(self.workbook(model).sheetnames, [
+            self.assertEqual(_monthly_workbook(self, model).sheetnames, [
                 "Monthly_Schedule", "Phase_Subtotals", "Break_Even", "Scenario_Compare"])

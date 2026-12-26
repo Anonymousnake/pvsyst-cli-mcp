@@ -3,19 +3,14 @@ from __future__ import annotations
 
 import math
 import re
-import tempfile
 import unittest
 from pathlib import Path
 
-from pvsyst_auto.components.store import ComponentStore
-from pvsyst_auto.project.variants import VariantStore
 from pvsyst_auto.scene.cad_import import COLLADA_141_NS, parse_pvc_141
 from pvsyst_auto.scene.dxf_import import parse_ascii_dxf
 from pvsyst_auto.scene.reader import read_house_pv_scene
 from pvsyst_auto.workflows.design import prepare_design_project
-from tests._fixtures import init_full_workspace
-from tests.unit.core.test_bifacial_utility import UTILITY_OND, UTILITY_PAN, _FakeUtilityCLI
-from tests.unit.core.test_synthesize import MET_TEXT, SITE_TEXT
+from tests.unit.core.test_bifacial_utility import UtilityWorkspace, _FakeUtilityCLI
 
 
 def _make_pvc_fixed(*, rows: int = 2, cols: int = 2, xx_doctype: bool = False) -> str:
@@ -183,7 +178,8 @@ def _dxf_text(*, insunits: int = 6, scale: float = 1.0, poly_pts: int = 4, rect:
     return "\n".join(lines) + "\n"
 
 
-def _design_spec(project_name: str, *, scope: str, target_kw: float, ground_layout: dict, tilt: float | None = 25.0, azim: float | None = 0.0) -> dict:
+def _design_spec(project_name: str, *, scope: str, target_kw: float, ground_layout: dict,
+                 tilt: float | None = 25.0, azim: float | None = 0.0, ond_name: str = "Inv50.OND") -> dict:
     spec: dict = {
         "scope": scope,
         "new_project": project_name,
@@ -192,7 +188,7 @@ def _design_spec(project_name: str, *, scope: str, target_kw: float, ground_layo
         "auto_sizing": {"capacity_tolerance_pct": 12.0},
         "target_dc_kw": target_kw,
         "module": {"file_name": "Bifi440.PAN"},
-        "inverter": {"file_name": "Inv50.OND"},
+        "inverter": {"file_name": ond_name},
         "weather": {"mode": "existing", "sit_name": "Geneva_MN90.SIT", "met_name": "Geneva_MN90_SYN.MET"},
         "ground_layout": ground_layout,
     }
@@ -203,27 +199,24 @@ def _design_spec(project_name: str, *, scope: str, target_kw: float, ground_layo
     return spec
 
 
-class CadPvcDxfImportTests(unittest.TestCase):
+class CadWorkspace(UtilityWorkspace):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.ws = init_full_workspace(Path(self._tmp.name))
-        (self.ws / "Sites" / "Geneva_MN90.SIT").write_text(SITE_TEXT, encoding="utf-8")
-        (self.ws / "Meteo" / "Geneva_MN90_SYN.MET").write_text(MET_TEXT, encoding="utf-8")
-        (self.ws / "ComposPV" / "PVmodules" / "Bifi440.PAN").write_text(UTILITY_PAN, encoding="utf-8")
-        (self.ws / "ComposPV" / "Inverters" / "Inv50.OND").write_text(UTILITY_OND, encoding="utf-8")
-        self.components = ComponentStore(self.ws)
-        self.store = VariantStore(self.ws, self.components)
+        super().setUp()
         self.cli = _FakeUtilityCLI(self.ws, year=1990, nominal_dc_kw=52.80, use_sfi_writer=False)
 
+
+class InstallationGuideTests(unittest.TestCase):
     def test_install_guide_uses_package_version(self) -> None:
         root = Path(__file__).resolve().parents[3]
         pyproj = (root / "pyproject.toml").read_text(encoding="utf-8")
         match = re.search(r'^version\s*=\s*"([^"]+)"', pyproj, re.MULTILINE)
         self.assertIsNotNone(match)
+        self.assertGreaterEqual(tuple(int(part) for part in match.group(1).split(".")), (0, 9, 0))
         guide = (root / "docs" / "workflows-guide.md").read_text(encoding="utf-8")
         self.assertIn(f"pvsyst_cli_mcp-{match.group(1)}-cp310-abi3-", guide)
 
+
+class CadPvcDxfImportTests(CadWorkspace):
     def test_pvc_fixed_parse_preview_and_prepare(self) -> None:
         (self.ws / "UserData" / "FixedPlant.pvc").write_text(_make_pvc_fixed(rows=2, cols=2), encoding="utf-8")
         parsed = parse_pvc_141(self.ws, "FixedPlant.pvc")

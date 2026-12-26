@@ -16,6 +16,8 @@ from typing import Any
 
 from pvsyst_auto.engineering._catalog_origin import matches_ond_origin, workspace_ond_names
 from pvsyst_auto.engineering._workspace_catalog import (
+    _finite_float,
+    _opt_float as _as_optional_float,
     list_ond_candidates,
     load_workspace_pan_record,
     resolve_comp_store,
@@ -31,29 +33,6 @@ _DEFAULT_BIFACIALITY_FALLBACK = 0.75
 _DEFAULT_BETA_VOC_PCT = -0.27
 _DEFAULT_BETA_VMP_PCT = -0.34
 _DEFAULT_ALPHA_ISC_PCT = 0.045
-
-
-def _finite_float(val: Any, label: str, *, minimum: float | None = None, maximum: float | None = None) -> float:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        raise ValueError(f"{label} must be a finite number, got {val!r}")
-    out = float(val)
-    if not math.isfinite(out):
-        raise ValueError(f"{label} must be finite, got {val!r}")
-    if minimum is not None and out < minimum:
-        raise ValueError(f"{label} must be >= {minimum}, got {out}")
-    if maximum is not None and out > maximum:
-        raise ValueError(f"{label} must be <= {maximum}, got {out}")
-    return out
-
-
-def _as_optional_float(val: Any) -> float | None:
-    if val is None or isinstance(val, bool):
-        return None
-    try:
-        out = float(val)
-    except (TypeError, ValueError):
-        return None
-    return out if math.isfinite(out) else None
 
 
 def extract_meteo_min_temperature_c(csv_path: str | Path) -> dict[str, Any]:
@@ -389,9 +368,6 @@ def _evaluate_ond_candidate(
     if rejections:
         return None, rejections
 
-    assert pnom_ac_kw is not None and vmpp_min is not None and vmpp_max is not None
-    assert vabs_max is not None and nb_mppt is not None and nb_inputs is not None and idc_per_mppt is not None
-
     b_voc, b_vmp, a_isc = pan_temps
     pnom_w = float(pan_specs["pnom_w"])
     voc_v = float(pan_specs["voc_v"])
@@ -725,6 +701,11 @@ def select_pv_inverter_from_catalog(
     if bi_info.get("assumption"):
         pan_assumptions.append(bi_info["assumption"])
 
+    design = dict(
+        pan_specs=pan_specs, pan_temps=(b_voc, b_vmp, a_isc), temp_plan=temp_plan, bifacial_info=bi_info,
+        target_dc_kw=target_kw, voltage_standard=voltage_standard, min_dc_ac_ratio=min_ratio,
+        max_dc_ac_ratio=max_ratio, ac_voltage_v=ac_voltage_v, phases=phases, orientation_count=orientation_count,
+    )
     ond_entries = list_ond_candidates(comp_store, library="workspace", manufacturer=manufacturer, verified_only=verified_only)
     passing: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
@@ -739,11 +720,8 @@ def select_pv_inverter_from_catalog(
             continue
         ond_id = ond_item["component_id"]
         cand, reasons = _evaluate_ond_candidate(
-            pan_specs=pan_specs, pan_temps=(b_voc, b_vmp, a_isc), ond_id=ond_id, ond_entry=ond_item,
-            ond_norm=ond_norm, temp_plan=temp_plan, bifacial_info=bi_info, target_dc_kw=target_kw,
-            voltage_standard=voltage_standard, min_dc_ac_ratio=min_ratio, max_dc_ac_ratio=max_ratio,
-            capacity_tolerance_pct=tol_pct, ac_voltage_v=ac_voltage_v, phases=phases,
-            orientation_count=orientation_count, scenario=scenario, require_explicit_isc_limit=verified_only,
+            **design, ond_id=ond_id, ond_entry=ond_item, ond_norm=ond_norm,
+            capacity_tolerance_pct=tol_pct, scenario=scenario, require_explicit_isc_limit=verified_only,
         )
         if cand is not None:
             cand["assumptions"] = list(dict.fromkeys([*pan_assumptions, *cand["assumptions"]]))
@@ -778,12 +756,7 @@ def select_pv_inverter_from_catalog(
             "top_candidates": top_candidates, "rejected_candidates": rejected, "used_generic_fallback": False,
         }
 
-    gap_spec = _build_gap_specification(
-        pan_specs=pan_specs, pan_temps=(b_voc, b_vmp, a_isc), temp_plan=temp_plan, bifacial_info=bi_info,
-        target_dc_kw=target_kw, voltage_standard=voltage_standard, min_dc_ac_ratio=min_ratio,
-        max_dc_ac_ratio=max_ratio, ac_voltage_v=ac_voltage_v, phases=phases,
-        orientation_count=orientation_count, rejected_candidates=rejected,
-    )
+    gap_spec = _build_gap_specification(**design, rejected_candidates=rejected)
     if fallback_to_workspace_generic:
         fb_store = resolve_comp_store(workspace_store) if workspace_store is not None else comp_store
         generic_cands: list[dict[str, Any]] = []
@@ -809,11 +782,8 @@ def select_pv_inverter_from_catalog(
                     "assumption_fields": [*(ond_item.get("assumption_fields") or ()), f"{library}_generic_fallback"],
                 }
                 cand, _rej = _evaluate_ond_candidate(
-                    pan_specs=pan_specs, pan_temps=(b_voc, b_vmp, a_isc), ond_id=f"{library}:{ond_item['native_filename']}",
-                    ond_entry=fallback_entry, ond_norm=ond_norm, temp_plan=temp_plan, bifacial_info=bi_info,
-                    target_dc_kw=target_kw, voltage_standard=voltage_standard, min_dc_ac_ratio=min_ratio,
-                    max_dc_ac_ratio=max_ratio, capacity_tolerance_pct=tol_pct, ac_voltage_v=ac_voltage_v,
-                    phases=phases, orientation_count=orientation_count, scenario=scenario,
+                    **design, ond_id=f"{library}:{ond_item['native_filename']}", ond_entry=fallback_entry,
+                    ond_norm=ond_norm, capacity_tolerance_pct=tol_pct, scenario=scenario,
                 )
                 if cand is not None:
                     cand["is_generic_fallback"] = True

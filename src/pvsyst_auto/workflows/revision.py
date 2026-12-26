@@ -2,16 +2,11 @@
 from __future__ import annotations
 import calendar
 import csv
-from copy import deepcopy
-from datetime import datetime, timedelta
-from decimal import Decimal
-import html
 import json
 import math
 from pathlib import Path
-import re
 import subprocess
-import zipfile
+from pvsyst_auto.contracts.outcomes import RepowerResult
 from pvsyst_auto.native.cli import PVsystError, VAR_GROUPS, build_sfi, iter_result_csv, result_units
 from pvsyst_auto.pvobject import objects
 from pvsyst_auto.engineering.comparison import build_project_handoff, roof_handoff_matches
@@ -23,18 +18,20 @@ from pvsyst_auto.weather.preparation import inspect_met_calendar
 from pvsyst_auto.energy.storage import create_grid_storage_variant
 from pvsyst_auto.workflows.revision_storage import prepare_storage_revision, read_storage_year
 from pvsyst_auto.workflows.repower import (
+    _plan_repower,
     _preflight_revision,
     build_baseline_comparison,
     check_baseline_csv_binding,
     _run_repower,
     should_use_repower_pipeline,
 )
-from pvsyst_auto.workflows.repower_baseline import preflight_repower_economics
-from pvsyst_auto.workflows._roof_section import preflight_revision_constraints, verify_revision_roof
+from pvsyst_auto.workflows.repower_baseline import _collect_source_assets, preflight_repower_economics
+from pvsyst_auto.workflows._roof_section import bind_revision_limits, preflight_revision_constraints, verify_revision_roof
+from pvsyst_auto.workflows import _revision_geometry as geometry
+from pvsyst_auto.workflows._revision_delivery import export_engineering_delivery
 from pvsyst_auto.workflows._physical_checks import record_inverter_check
 from pvsyst_auto.workflows._design_grid_limit import revision_terminal, terminal_controls, verify_saved_limit
 from pvsyst_auto.workflows._house_assets import inventory_for_record, model_references, verify_inventory
-from pvsyst_auto.workflows._change_evidence import baseline_files, change_evidence, difference_table
 from pvsyst_auto.validation import CLI_TRACKING_BUILDS
 ASSET_FOLDERS = {"Sites": (".SIT",), "Meteo": (".MET",), "ComposPV/PVmodules": (".PAN",),
                  "ComposPV/Inverters": (".OND",), "ComposPV/Batteries": (".BTR",),
@@ -46,11 +43,13 @@ def _asset_extension(folder, name):
     if extensions is None: raise ValueError("Unsupported run input location")
     if not isinstance(name, str): raise ValueError("Run input asset name must be a filename")
     extension = Path(name).suffix
-    if extension.casefold() not in {item.casefold() for item in extensions}: raise ValueError(f"Unsupported {folder} asset extension: {name}")
-    return next(item for item in extensions if item.casefold() == extension.casefold())
+    for item in extensions:
+        if item.casefold() == extension.casefold():
+            return item
+    raise ValueError(f"Unsupported {folder} asset extension: {name}")
 def _asset_path(store, asset):
     folder, name, library = asset["folder"], asset["name"], asset["library"]
-    if folder not in ASSET_FOLDERS or library not in ("workspace", "builtin"): raise ValueError("Unsupported run input location")
+    if library not in ("workspace", "builtin"): raise ValueError("Unsupported run input location")
     extension = _asset_extension(folder, name)
     safe_filename(name, extension)
     if folder in COMPONENT_KINDS:
@@ -186,7 +185,7 @@ def load_engineering_run(store, manifest_name, *, project=None, variant=None, cs
             if record.get("operation") == "engineering_house":
                 _check_house_run(store, record, path, actual_project, actual_variant)
             else:
-                verify_revision_roof(store, record, loading=True)
+                _verify_geometry(store, record, loading=True)
             inventory = _check_assets(store, record)
             if inventory is not None:
                 record.setdefault("component_inventory", inventory.to_manifest_dict())
@@ -207,7 +206,14 @@ def load_engineering_run(store, manifest_name, *, project=None, variant=None, cs
 def _context(path, project, variant, site, meteo):
     expected = {"Project": project, "Simulation variant": Path(project).stem + "." + variant, "Geographical Site": site, "Weather data": meteo}
     return verify_native_csv_context(path, expected, mismatch_message="Native output identifies a different project/variant/site/weather")
-from pvsyst_auto.contracts.outcomes import RepowerResult
+
+
+def _verify_geometry(store, record, *, loading=False):
+    if (record.get("scope") == geometry.SCOPE or "ground_geometry_check" in record
+            or "ground_geometry_check" in record["input_handoff"] or "planes" in record.get("roof_section_check", {})):
+        geometry.verify_geometry(store, record, loading=loading)
+    else:
+        verify_revision_roof(store, record, loading=loading)
 
 def run_engineering_task(cli, store, *, source_project, source_variant, new_project, new_variant,
                          objective, year, nominal_dc_power_kw, power_source, changes,
@@ -215,7 +221,13 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
                          load_manifest_name="", availability=None,
                          compare_with_baseline=False, baseline_csv_name=None, economics=None,
                          roof_section=None, sensitivity_authorization=None, inverter_limit=None, owner_settlement=None) -> RepowerResult:
-    """One isolated revision and one native annual execution; no automatic retry."""
+    """Run one isolated revision. changes.tilt is absolute by default.
+
+    For +2 degrees on each slope use changes={"tilt": 2} and
+    declarations={"tilt_mode": "per_slope_increment"}. Supply complete
+    declarations.roof_sections keyed by native NoOrient (e.g. "1", "2"), or
+    cite sensitivity_authorization for a study without construction clearance.
+    """
     record = {"operation": "engineering_revision", "schema_version": 1, "status": "blocked",
               "stage": "preflight", "dry_run": dry_run, "native_consumption_verified": False,
               "issues": [], "warnings": [], "changes": [], "metrics": None, "artifacts": {}}
@@ -234,7 +246,9 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
             if not storage_mode and (any(block.object_type == "pvLoad" for block in blocks)
                                      or load_manifest_name or availability is not None or "storage" in changes):
                 raise ValueError("Load/profile declarations require an existing native AC storage system")
-            if not storage_mode and should_use_repower_pipeline(parameters, shading_state(lines), changes):
+            state = shading_state(lines)
+            fixed_geometry = geometry.geometry_requested(changes, declarations or {}, blocks)
+            if not storage_mode and not fixed_geometry and should_use_repower_pipeline(parameters, state, changes):
                 return _run_repower(
                     cli, store, snapshot,
                     source_project=source_project, source_variant=source_variant,
@@ -247,21 +261,36 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
                     roof_section=roof_section, sensitivity_authorization=sensitivity_authorization,
                     inverter_limit=inverter_limit, owner_settlement=owner_settlement,
                 )
-            preflight_revision_constraints(record, parameters, changes, roof_section=roof_section,
-                                           source_handoff=source_handoff, blocks=blocks,
-                                           sensitivity_authorization=sensitivity_authorization,
-                                           inverter_limit=inverter_limit, owner_settlement=owner_settlement)
-            terminal = revision_terminal(store, lines, parameters, record)
-            if len(parameters["subarrays"]) != 1 or len(parameters["orientations"]) != 1:
-                raise ValueError("Revision supports one completely checked Grid subarray and orientation")
-            if set(changes) & {"tilt", "azimuth", "tracking"}: store._require_no_geometry(lines)
+            if fixed_geometry:
+                if storage_mode:
+                    raise ValueError("Existing AC storage revisions accept storage updates only.")
+                bind_revision_limits(record, blocks, inverter_limit, owner_settlement)
+                candidate = geometry.prepare_geometry(store, record, lines, blocks, state, changes, source_handoff,
+                                                      roof_section, sensitivity_authorization)
+                terminal = record.get("inverter_terminal")
+            else:
+                preflight_revision_constraints(record, parameters, changes, roof_section=roof_section,
+                                               source_handoff=source_handoff, blocks=blocks,
+                                               sensitivity_authorization=sensitivity_authorization,
+                                               inverter_limit=inverter_limit, owner_settlement=owner_settlement)
+                if len(parameters["subarrays"]) != 1 or len(parameters["orientations"]) != 1:
+                    raise ValueError("Revision supports one completely checked Grid subarray and orientation")
+                if set(changes) & {"tilt", "azimuth", "tracking"}:
+                    store._require_no_geometry(lines)
+                terminal = revision_terminal(store, lines, parameters, record)
             root = next(block for block in blocks if not block.path)
             if not storage_mode and root.one("PRCorrTemp")[1] != "False": raise ValueError("Standard annual grid PR requires PRCorrTemp=False")
             array = parameters["subarrays"][0]
             orientation = parameters["orientations"][0]
             tracking_mode = orientation["values"].get("FieldType") == "UnlimTracking"
             storage_preparation = None
-            if storage_mode:
+            component_cache = {}
+            if fixed_geometry:
+                preview = _plan_repower(store, lines, parameters, {}, float(nominal_dc_power_kw), component_cache,
+                                        source_project=source_project)
+                record["warnings"].extend(preview["warnings"])
+                subarrays = preview["subarrays"]
+            elif storage_mode:
                 if set(changes) != {"storage"} or orientation["values"].get("FieldType") != "FixedPlane":
                     raise ValueError("Existing AC storage revisions accept explicit storage updates only on a fixed plane")
                 storage_preparation = prepare_storage_revision(store, source_project, source_variant,
@@ -309,31 +338,18 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
                     before = ({key: owner.get(key) for key in ("PQualityModU", "PQualityModI")} if field == "ModuleQualityLoss" else owner.get(field))
                     record["changes"].append({"field": ("main_array." if field == "UFactor" else "subarrays.") + field,
                                               "before": before, "after": f"{value:.3f}"})
-            references = original["sources"]
-            project_refs, variant_refs = references[source_project], references[Path(source_project).stem + "." + source_variant]
-            assets = {}
-            for label, folder in (("site", "Sites"), ("meteo", "Meteo")):
-                name = variant_refs[label]["name"]
-                if not name or name.casefold() != (project_refs[label]["name"] or "").casefold():
-                    raise ValueError("Project and variant must bind the same explicit " + label)
-                asset = {"folder": folder, "name": name, "library": "workspace"}
-                asset["sha256"] = fingerprint(_asset_path(store, asset))
-                assets[label] = asset
-            record["input_assets"], record["database_references"] = assets, []
+            if not fixed_geometry:
+                refs = store.inspect(source_project, source_variant)["subarrays"][0]["references"]
+                if len(refs["PAN"]) != 1 or len(refs["OND"]) != 1:
+                    raise ValueError("Require one explicit PAN and OND reference")
+                subarrays = [{"target_pan": refs["PAN"][0], "target_ond": refs["OND"][0]}]
+            assets, database, _ = _collect_source_assets(store, original, source_project, source_variant, subarrays, component_cache)
+            if not fixed_geometry:
+                assets = {label.partition(":")[0]: asset for label, asset in assets.items()}
+            record["input_assets"], record["database_references"] = assets, database
             if storage_preparation is not None:
                 assets.update(storage_preparation["input_assets"])
                 record["database_references"].extend(storage_preparation["database_references"])
-            component_refs = store.inspect(source_project, source_variant)["subarrays"][0]["references"]
-            for kind, folder in (("PAN", "ComposPV/PVmodules"), ("OND", "ComposPV/Inverters")):
-                if len(component_refs[kind]) != 1: raise ValueError("Require one explicit " + kind + " reference")
-                name = component_refs[kind][0]
-                libraries = ("workspace", "builtin") if store.components.builtin else ("workspace",)
-                library = next((item for item in libraries if store.components._path(kind, name, item).is_file()), None)
-                if library is None: record["database_references"].append({"kind": kind, "name": name, "resolution": "native_database_uninspected"})
-                else:
-                    asset = {"folder": folder, "name": name, "library": library}
-                    asset["sha256"] = fingerprint(_asset_path(store, asset))
-                    assets[kind] = asset
             calendar = inspect_met_calendar(_asset_path(store, assets["meteo"]), year)
             if calendar["issues"]: raise ValueError("Weather calendar: " + "; ".join(calendar["issues"]))
             record["warnings"].extend(calendar["warnings"])
@@ -405,7 +421,10 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
             _check_assets(store, record)
             store.clone_project(source_project, new_project)
             save("revision")
-            if storage_mode:
+            if fixed_geometry:
+                cloned = store.clone(new_project, source_variant, new_variant)
+                edited = geometry.write_geometry(store, cloned, candidate)
+            elif storage_mode:
                 if changes["storage"] or availability is not None:
                     edited = create_grid_storage_variant(store, project=new_project, source_variant=source_variant,
                         new_variant=new_variant, updates=changes["storage"], availability=availability, dry_run=False)
@@ -430,12 +449,12 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
             record["working_files"] = store.inspect_project(new_project)["files"]
             record["input_handoff"] = build_project_handoff(store, project=new_project, variant=new_variant, declarations=declarations)
             if record["input_handoff"]["status"] == "blocked": raise ValueError("Revised input handoff is blocked")
-            verify_revision_roof(store, record)
+            _verify_geometry(store, record)
             verify_saved_limit(store, new_project, new_variant, terminal)
             save("simulation")
             _check_assets(store, record)
             variables = list(VAR_GROUPS["grid_storage" if storage_mode else "all_common"])
-            if tracking_mode: variables.append("viGlobShd")
+            if tracking_mode or state.get("mode") == "active": variables.append("viGlobShd")
             if not storage_mode:
                 variables.extend(name for name in ('viTArray', 'viEOutInv') if name not in variables)
             elif record.get('inverter_limit') and 'viEOutInv' not in variables:
@@ -450,7 +469,7 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
                 report_language="en", report_pages=report_pages, log_level=3)
             record["run"] = run
             save("results")
-            verify_revision_roof(store, record)
+            _verify_geometry(store, record)
             verify_saved_limit(store, new_project, new_variant, terminal)
             record["native_context"] = _context(paths["csv"], new_project, new_variant, assets["site"]["name"], assets["meteo"]["name"])
             if storage_mode:
@@ -511,8 +530,8 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
             if manifest_owned:
                 try:
                     save()
-                except Exception:
-                    pass  # a failed save must not replace the original error
+                except Exception as save_error:
+                    raise exc from save_error
             raise
         try:
             record["source_preserved"] = store.inspect_project(source_project)["files"] == original["files"]
@@ -522,28 +541,3 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
         record["recovery"] = "Retain the isolated project and outputs for review; no automatic retry, overwrite, deletion or rollback. Use a new project name for a new execution."
         if manifest_owned: save()
         return record
-from pvsyst_auto.workflows._revision_delivery import (
-    _bind_revision_dependencies,
-    _cell,
-    _comparison_report,
-    _delivery_result_path,
-    _house_evidence,
-    _inputs,
-    _json_block,
-    _saved_inputs,
-    _saved_inputs_match,
-    _stamp,
-    _summary,
-    _table,
-    export_engineering_delivery,
-)
-
-def _delivery_load_engineering_run(*args, **kwargs):
-    return load_engineering_run(*args, **kwargs)
-
-
-def _delivery_build_project_handoff(*args, **kwargs):
-    return build_project_handoff(*args, **kwargs)
-
-
-_bind_revision_dependencies(_asset_path, run_output_kinds, _delivery_load_engineering_run, _delivery_build_project_handoff)

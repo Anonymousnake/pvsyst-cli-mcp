@@ -4,33 +4,25 @@ from __future__ import annotations
 from typing import Any
 
 
-_INFERRED_LAYOUT = {
-    "NCelS": "inferred_half_cut_layout",
-    "NCelP": "inferred_half_cut_layout",
-}
-
-
 def pan_field_provenance(
     extracted_fields: dict[str, Any],
     metadata: dict[str, Any],
     declared_fields: set[str],
 ) -> dict[str, Any]:
-    field_status: dict[str, str] = {}
-    for field in extracted_fields:
-        if field in declared_fields:
-            field_status[field] = "manufacturer_evidence"
-        else:
-            field_status[field] = "extracted_requires_review"
+    supplier = metadata.get("component_origin") == "supplier_text"
+    evidence = "supplier_evidence" if supplier else "manufacturer_evidence"
+    field_status = {field: evidence if field in declared_fields else "extracted_requires_review"
+                    for field in extracted_fields}
     inferred = metadata.get("inferred_half_cut_cells")
     if isinstance(inferred, dict):
-        for field in _INFERRED_LAYOUT:
+        for field in ("NCelS", "NCelP"):
             if field in inferred and field not in declared_fields:
                 field_status[field] = "inferred"
     for field in ("NCelS", "NCelP", "NDiode", "VMaxUL"):
         field_status.setdefault(field, "defaulted_requires_review")
     field_status.setdefault(
         "Technol",
-        "manufacturer_material_evidence" if metadata.get("cell_technology") else "required_review",
+        "manufacturer_material_evidence" if metadata.get("cell_technology") and not supplier else "required_review",
     )
     review_fields = [
         field for field, status in field_status.items()

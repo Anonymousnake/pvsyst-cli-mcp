@@ -120,10 +120,8 @@ def build_delivery(store, *, result: dict, spec: dict, filename: str, dry_run: b
     output = f"Results/{filename}"
     response = {**GREENFIELD_PACKAGE_FLAGS, "status": "blocked", "dry_run": dry_run, "artifact": None, "planned_artifact": output,
                 "package_complete": False, "issues": []}
-    if result.get("dry_run") is True or result.get("status") not in ("completed", "needs_review"):
-        response["issues"].append("A completed high-level execution result is required")
-        return response
-    if (result.get("stage") or result.get("phase")) not in (None, "completed"):
+    if (result.get("dry_run") is True or result.get("status") not in ("completed", "needs_review")
+            or (result.get("stage") or result.get("phase")) not in (None, "completed")):
         response["issues"].append("A completed high-level execution result is required")
         return response
     workspace = Workspace(store.workspace)
@@ -164,8 +162,6 @@ def build_delivery(store, *, result: dict, spec: dict, filename: str, dry_run: b
             checksum, size = _write_archive(workspace, inventory, parent, directory, filename, docs, manifest)
             return {**response, **manifest, "status": "created" if manifest["package_complete"] else "partial",
                     "artifact": output, "sha256": checksum, "bytes": size}
-    except AssetChanged as exc:
-        response["issues"].append(str(exc))
     except ValueError as exc:
         response["issues"].append(str(exc))
     except FileExistsError:

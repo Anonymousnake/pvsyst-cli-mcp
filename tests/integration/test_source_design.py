@@ -1,4 +1,5 @@
 """Public MCP contracts for resolving evidence and locked equipment counts without a native run."""
+from contextlib import contextmanager
 from pathlib import Path
 import hashlib
 import json
@@ -8,12 +9,18 @@ import unittest
 from tests.integration._session import decode_reply, mcp_session
 
 
+@contextmanager
+def _design_workspace():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        cli = root / 'PVsystCLI.exe'
+        cli.touch()
+        yield root, cli
+
+
 class SourceDesignContracts(unittest.IsolatedAsyncioTestCase):
     async def test_evidence_and_conflicts_precede_native_execution(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            cli = root / 'PVsystCLI.exe'
-            cli.touch()
+        with _design_workspace() as (root, cli):
             (root / 'Projects').mkdir()
             source = root / 'evidence.csv'
             source.write_text('field,value\nModule count,48\nModules per string,12\nDC capacity,13.2 kWp\n', encoding='utf8')
@@ -35,10 +42,7 @@ class SourceDesignContracts(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(initial,set(root.rglob('*')))
 
     async def test_revision_bound_bundle_and_independent_zones(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            cli = root / 'PVsystCLI.exe'
-            cli.touch()
+        with _design_workspace() as (root, cli):
             drawing = root / 'layout.csv'
             drawing.write_text('group,module count,string count,equal string lengths\nA,48,4,1\nB,20,2,1\n', encoding='utf8')
             sources = [{'id':'design','path':drawing.name,'sha256':hashlib.sha256(drawing.read_bytes()).hexdigest()}]
@@ -64,10 +68,7 @@ class SourceDesignContracts(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(list(root.rglob('*.PRJ')))
 
     async def test_plant_inventory_and_routed_loss_evidence_are_conserved(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            cli = root / 'PVsystCLI.exe'
-            cli.touch()
+        with _design_workspace() as (root, cli):
             async with mcp_session(root, cli) as session:
                 async def inspect(text, rows, **extra):
                     spec = {'design_sources':{'inspect_only':True, 'sources':[{'id':'schedule','text':text}]},
@@ -98,10 +99,7 @@ class SourceDesignContracts(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(list(root.rglob('*.PRJ')))
 
     async def test_invalid_experiment_cannot_start_a_project(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            cli = root / 'PVsystCLI.exe'
-            cli.touch()
+        with _design_workspace() as (root, cli):
             async with mcp_session(root, cli) as session:
                 initial = set(root.rglob('*'))
                 for budget, value in ((True, 3), (5, 3), (2, False), (2, -1)):
@@ -114,10 +112,7 @@ class SourceDesignContracts(unittest.IsolatedAsyncioTestCase):
 
     async def test_physical_network_respects_locked_inputs_and_native_port_count(self):
         from tests.unit.core.test_bifacial_utility import UTILITY_OND, UTILITY_PAN
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            cli = root / 'PVsystCLI.exe'
-            cli.touch()
+        with _design_workspace() as (root, cli):
             for folder,name,text in [('PVmodules','Mod.PAN',UTILITY_PAN),
                                      ('Inverters','Inv.OND',UTILITY_OND.replace('    PMaxOUT=50','    IDCMax=60\n    PMaxOUT=50'))]:
                 path = root / 'ComposPV' / folder / name
@@ -148,10 +143,7 @@ class SourceDesignContracts(unittest.IsolatedAsyncioTestCase):
 
     async def test_ambiguous_wiring_never_silently_selects_hardware(self):
         from tests.unit.core.test_bifacial_utility import UTILITY_OND, UTILITY_PAN
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            cli = root / 'PVsystCLI.exe'
-            cli.touch()
+        with _design_workspace() as (root, cli):
             for sub, name, text in [('Inverters','INV.OND',UTILITY_OND.replace('    PMaxOUT=50','    IDCMax=60\n    PMaxOUT=50')),
                                     ('PVmodules','MOD.PAN',UTILITY_PAN)]:
                 path = root/'ComposPV'/sub/name
@@ -178,10 +170,7 @@ class SourceDesignContracts(unittest.IsolatedAsyncioTestCase):
 
     async def test_device_source_locks_and_native_evidence_cannot_be_bypassed(self):
         from tests.unit.core.test_bifacial_utility import UTILITY_OND, UTILITY_PAN
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            cli = root / 'PVsystCLI.exe'
-            cli.touch()
+        with _design_workspace() as (root, cli):
             for folder, name, text in [('PVmodules','M.PAN',UTILITY_PAN), ('Inverters','I.OND',UTILITY_OND)]:
                 path = root/'ComposPV'/folder/name
                 path.parent.mkdir(parents=True)
@@ -214,10 +203,7 @@ class SourceDesignContracts(unittest.IsolatedAsyncioTestCase):
 
     async def test_feeder_current_is_aggregated_once_and_never_crosses_mppts(self):
         from tests.unit.core.test_bifacial_utility import UTILITY_OND, UTILITY_PAN
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            cli = root/'PVsystCLI.exe'
-            cli.touch()
+        with _design_workspace() as (root, cli):
             for folder, name, text in [('PVmodules','M.PAN',UTILITY_PAN), ('Inverters','I.OND',
                     UTILITY_OND.replace('    PMaxOUT=50','    IDCMax=60\n    PMaxOUT=50'))]:
                 p = root/'ComposPV'/folder/name
@@ -261,10 +247,7 @@ class SourceDesignContracts(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(list(root.rglob('*.PRJ')))
 
     async def test_iteration_never_mutates_locked_designs_or_existing_delivery_files(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            cli = root/'PVsystCLI.exe'
-            cli.touch()
+        with _design_workspace() as (root, cli):
             (root/'Results').mkdir()
             existing = root/'Results'/'signed.zip'
             existing.write_bytes(b'original')

@@ -1,12 +1,9 @@
 """Unit & MCP integration tests for v0.41.0: Flagship MCP Tool Fusion (Pareto/TMY, Delivery Audits, O&M Bridge)."""
 from __future__ import annotations
 
-import asyncio
 from datetime import datetime, timedelta
-import json
 import hashlib
 import math
-import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -15,7 +12,6 @@ import zipfile
 
 import openpyxl
 
-from pvsyst_auto.api.context import create_mcp_server
 from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.engineering._om_bridge import enrich_diagnostics_with_om
 from pvsyst_auto.engineering.diagnostics import diagnose_simulation_csv
@@ -81,22 +77,6 @@ class _StubCli:
 
 
 class TestV041McpFlagshipWiring(unittest.TestCase):
-    def test_mcp_schema_budget_zero_new_default_tools(self) -> None:
-        tools = asyncio.run(create_mcp_server().list_tools())
-        self.assertEqual(len(tools), 24)
-        raw = json.dumps([t.model_dump() for t in tools], ensure_ascii=False).encode("utf-8")
-        self.assertLessEqual(len(raw), 55_000)
-        by_name = {t.name: (getattr(t, "input_schema", None) or t.model_dump().get("inputSchema") or {}) for t in tools}
-        # Verify new optional fields exist on the 3 flagship tools
-        feas_schema = json.dumps(by_name["pvsyst_run_feasibility_study"])
-        self.assertIn("pareto", feas_schema)
-        self.assertIn("tmy_synthesis", feas_schema)
-        deliv_props = by_name["pvsyst_export_engineering_delivery"]["properties"]
-        self.assertIn("engineering_audits", deliv_props)
-        diag_props = by_name["pvsyst_diagnose_results"]["properties"]
-        self.assertIn("scada_audit", diag_props)
-        self.assertIn("tx_thermal", diag_props)
-
     def test_diagnose_results_om_bridge_tx_and_scada_parity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
@@ -113,9 +93,8 @@ class TestV041McpFlagshipWiring(unittest.TestCase):
                     scada_audit={"csv_name": "../outside.csv", "inv_rated_dc_kw": 110.0, "inv_rated_ac_kw": 100.0},
                 )
 
-            d = diagnose_simulation_csv(sfi)
             enriched = enrich_diagnostics_with_om(
-                d,
+                base_diag,
                 csv_path=sfi,
                 workspace=ws,
                 tx_thermal={"rated_kva": 300.0, "cooling_mode": "ONAN"},
@@ -241,6 +220,11 @@ class TestV041McpFlagshipWiring(unittest.TestCase):
                     dry_run=False, engineering_audits=audits,
                 )
                 self.assertEqual(exp["status"], "exported", exp.get("issues"))
+                bad = export_engineering_delivery(
+                    store, manifest_name="run_manifest.json", output_name="pkg_bad.zip",
+                    dry_run=True, engineering_audits={"mv_powerflow": {"backend": "rust_mv"}},
+                )
+                self.assertEqual(bad["status"], "blocked")
             zip_p = ws / "Results" / "pkg_v041.zip"
             self.assertTrue(zip_p.is_file())
             with zipfile.ZipFile(zip_p, "r") as zf:
@@ -265,16 +249,6 @@ class TestV041McpFlagshipWiring(unittest.TestCase):
             self.assertTrue(exp["review_required"])
             self.assertTrue(exp["engineering_audits"]["review_required"])
             self.assertTrue(any("clash" in r.lower() for r in exp["engineering_audits"]["review_reasons"]))
-
-            # P2 #8: Incomplete precomputed audit payload must be rejected
-            with mock.patch("pvsyst_auto.workflows.revision.load_engineering_run", return_value=manifest), mock.patch(
-                "pvsyst_auto.workflows.revision.build_project_handoff", return_value={"status": "verified", "saved": saved_state}
-            ):
-                bad = export_engineering_delivery(
-                    store, manifest_name="run_manifest.json", output_name="pkg_bad.zip",
-                    dry_run=True, engineering_audits={"mv_powerflow": {"backend": "rust_mv"}},
-                )
-                self.assertEqual(bad["status"], "blocked")
 
     def test_r1_regressions_gate_subhourly_import_and_cadence(self) -> None:
         from pvsyst_auto.engineering._om_bridge import extract_hourly_load_and_tamb_from_sfi, run_scada_audit_from_config

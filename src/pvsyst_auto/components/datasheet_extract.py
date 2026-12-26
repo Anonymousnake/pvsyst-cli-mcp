@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from ._pan_text import extract_pan as _extract_pan, _search_field
+from ._pan_text import extract_pan as _extract_pan, _search_field, supplier_pan_text
 from ._pan_evidence import pan_field_provenance
 from ._ond_text import bindable as _ond_bindable, extract_ond as _extract_ond, literal_model_alias
 from ._pdf_table import extract_pdf_layout_text, prioritize_pdf_text
@@ -65,34 +65,32 @@ def read_datasheet_source(
     if datasheet_path is None:
         raise ValueError("Provide either datasheet_text or datasheet_path")
     path = Path(datasheet_path)
-    if not path.is_file():
-        raise FileNotFoundError(f"Datasheet file not found: {path}")
-    size = path.stat().st_size
+    with path.open("rb") as stream:
+        raw_bytes = stream.read(_MAX_DATASHEET_BYTES + 1)
+    size = len(raw_bytes)
     if size > _MAX_DATASHEET_BYTES:
         raise ValueError(f"Datasheet file exceeds {_MAX_DATASHEET_BYTES // (1024 * 1024)} MiB limit")
-    raw_bytes = path.read_bytes()
     sha = hashlib.sha256(raw_bytes).hexdigest()
     ext = path.suffix.lower()
+    kind = ext[1:]
+    page_meta = {"pages": 1}
     if ext == ".pdf":
-        text, pdf_meta = extract_pdf_layout_text(path, max_pages=_MAX_PDF_PAGES)
-        return text, {
-            "source_kind": "pdf",
-            "filename": path.name,
-            "sha256": sha,
-            "bytes": size,
-            **pdf_meta,
-        }
-    if ext in (".txt", ".md", ".csv", ".json"):
+        text, page_meta = extract_pdf_layout_text(path, max_pages=_MAX_PDF_PAGES)
+    elif ext == ".pan":
+        text = supplier_pan_text(raw_bytes)
+        kind = "supplier_text"
+    elif ext in (".txt", ".md", ".csv", ".json"):
         text = raw_bytes.decode("utf-8-sig", errors="replace")
-        return text, {"source_kind": ext.lstrip("."), "filename": path.name, "sha256": sha, "bytes": size, "pages": 1}
-    raise ValueError(f"Unsupported datasheet extension {ext!r}; use .pdf, .txt, or .md")
+    else:
+        raise ValueError(f"Unsupported datasheet extension {ext!r}; use .pdf, .txt, .md, .csv, .json or supplier text .pan")
+    return text, {"source_kind": kind, "filename": path.name, "sha256": sha, "bytes": size, **page_meta}
 
 
 def _detect_manufacturer(text: str, comp_type: str) -> str | None:
     for mfg in _MFG_HINTS.get(comp_type, ()):
         if re.search(rf"\b{re.escape(mfg)}\b", text, re.I):
             return mfg
-    m = re.search(r"(?:manufacturer|brand|厂家|制造商)\s*[:：]\s*([A-Za-z0-9][A-Za-z0-9 ._-]{1,40})", text, re.I)
+    m = re.search(r"(?:manufacturer|brand|厂家|制造商)\s*[:：=]\s*([A-Za-z0-9][A-Za-z0-9 ._-]{1,40})", text, re.I)
     return m.group(1).strip() if m else None
 
 
@@ -218,8 +216,10 @@ def extract_datasheet_draft(
         raise ValueError("component_type must be 'PAN', 'OND', or 'BTR'")
 
     text, src_meta = read_datasheet_source(datasheet_text=datasheet_text, datasheet_path=datasheet_path)
-    alnum_count = sum(ch.isalnum() for ch in text)
-    if alnum_count < 60:
+    supplier = src_meta["source_kind"] == "supplier_text"
+    if supplier and ctype != "PAN":
+        raise ValueError("Supplier PAN text can only describe a module")
+    if not supplier and (alnum_count := sum(ch.isalnum() for ch in text)) < 60:
         return {
             "status": "needs_ocr_or_vision",
             "component_type": ctype,
@@ -234,18 +234,29 @@ def extract_datasheet_draft(
             ),
         }
 
+    detected_mfg = _detect_manufacturer(text, ctype)
     if ctype == "PAN":
-        pan_manufacturer = manufacturer or _detect_manufacturer(text, ctype)
-        extracted, extra_meta = _extract_pan(text, model, manufacturer=pan_manufacturer)
+        extracted, extra_meta = _extract_pan(text, model, manufacturer=manufacturer or detected_mfg)
+        if supplier:
+            selected = extra_meta["selected_model"]
+            names = {name.casefold() for name in extra_meta['detected_models']}
+            if not extra_meta['ambiguities'] and (not selected or selected.casefold() not in names
+                                                  or model and selected.casefold() != model.strip().casefold()):
+                extra_meta["ambiguities"].append("Select an exact model from the supplier PAN text")
+            if extra_meta["ambiguities"]:
+                extracted = {}
+                extra_meta.pop("field_lines", None)
+                extra_meta.update(selected_model=None, selected_model_column=None)
+            extra_meta["component_origin"] = "supplier_text"
     elif ctype == "OND":
         extracted, extra_meta = _extract_ond(text, model)
     else:
         extracted, extra_meta = _extract_btr(text)
 
-    detected_mfg = _detect_manufacturer(text, ctype)
-    detected_model = _detect_model(text)
     if ctype in ("PAN", "OND") and extra_meta["detected_models"]:
         detected_model = extra_meta["selected_model"]
+    else:
+        detected_model = _detect_model(text)
     if len(text) <= 24000:
         src_text_bounded = text
     elif src_meta.get("source_kind") == "pdf" and src_meta.get("page_char_counts"):
@@ -317,9 +328,9 @@ def extract_datasheet_draft(
         })
     sources = {
         src_id: {
-            "kind": "manufacturer",
-            "title": f"{det_mfg} {detected_model or det_model} Datasheet",
-            "locator": f"{src_meta.get('filename', 'inline_datasheet')} (sha256={src_meta['sha256'][:12]})",
+            "kind": "site" if supplier else "manufacturer",
+            "title": f"{det_mfg} {detected_model or det_model} " + ("Supplier record" if supplier else "Datasheet"),
+            "locator": f"{src_meta.get('filename', 'inline_datasheet')} (sha256={src_meta['sha256'] if supplier else src_meta['sha256'][:12]})",
             **({"model": detected_model} if detected_model else {}),
             "text": src_text_bounded,
         }

@@ -54,18 +54,17 @@ def _normalize_house_request(req):
     """Strip legacy default scene_import_method='native' and wiring_mode='existing' so checkpoints compare equal."""
     if not isinstance(req, dict):
         return req
-    out = req
-    if "scene_import_method" in out and out.get("scene_import_method") in ("native", None):
-        out = {k: v for k, v in out.items() if k != "scene_import_method"}
-    if "wiring_mode" in out and out.get("wiring_mode") in ("existing", None):
-        out = {k: v for k, v in out.items() if k != "wiring_mode"}
+    out = dict(req)
+    if out.get("scene_import_method") in ("native", None):
+        out.pop("scene_import_method", None)
+    if out.get("wiring_mode") in ("existing", None):
+        out.pop("wiring_mode", None)
     if out.get("purpose") == "new_design":
-        out = {k: v for k, v in out.items() if k != "purpose"}  # Compatible with pre-v0.89 checkpoints.
-    if "weather_manifest_name" in out and out["weather_manifest_name"] is None:
-        out = {k: v for k, v in out.items() if k != "weather_manifest_name"}
+        out.pop("purpose")  # Compatible with pre-v0.89 checkpoints.
+    if out.get("weather_manifest_name") is None:
+        out.pop("weather_manifest_name", None)
     if "declarations" in out:
-        declared = roof_declarations(out["declarations"])
-        out = {k: v for k, v in out.items() if k != "declarations"}
+        declared = roof_declarations(out.pop("declarations"))
         if declared:
             out["declarations"] = declared
     return out

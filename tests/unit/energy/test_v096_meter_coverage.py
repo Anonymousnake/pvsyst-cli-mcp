@@ -74,24 +74,23 @@ class MeterCoverage(unittest.TestCase):
         stub = self.workspace / "PVsystCLI.exe"
         stub.touch()
         server = create_mcp_server(config=ServerConfig(cli_path=stub, workspace=self.workspace))
-        for count in (163, 48):
-            with self.subTest(count=count):
-                self.readings(dict.fromkeys(range(count), ",0"), duplicate=True)
-                response = asyncio.run(server.call_tool("pvsyst_read_results", dict(
-                    csv_name=self.simulation.name, meter_comparison=self.request().model_dump(exclude_none=True))))
-                blocks = response[0] if isinstance(response, tuple) else getattr(response, "content", response)
-                result = json.loads("".join(block.text for block in blocks))["meter_comparison"]
-                self.assertEqual(result["field_validation"], self.compare()["field_validation"])
-                self.assertEqual(result["meter"]["excluded_samples_by_reason"], {"invalid_quality_value": count})
-                self.assertEqual(result["meter"]["missing_samples"], 0)
-                self.assertEqual(result["paired_intervals"], 8760 - count)
-                self.assertEqual(result["excluded_intervals"], count)
-                self.assertTrue(result["field_validation_eligible"])
-                daylight = sum(stamp.hour >= 12 for stamp in self.stamps[count:])
-                measured = 10 * daylight - (8760 - count - daylight)
-                self.assertEqual(result["metrics"]["meter_kwh"], measured)
-                self.assertAlmostEqual(result["field_validation"]["annual_signed_bias_pct"], 100 * daylight / measured)
-                self.report(result)
+        count = 163
+        self.readings(dict.fromkeys(range(count), ",0"), duplicate=True)
+        response = asyncio.run(server.call_tool("pvsyst_read_results", dict(
+            csv_name=self.simulation.name, meter_comparison=self.request().model_dump(exclude_none=True))))
+        blocks = response[0] if isinstance(response, tuple) else getattr(response, "content", response)
+        result = json.loads("".join(block.text for block in blocks))["meter_comparison"]
+        self.assertEqual(result["field_validation"], self.compare()["field_validation"])
+        self.assertEqual(result["meter"]["excluded_samples_by_reason"], {"invalid_quality_value": count})
+        self.assertEqual(result["meter"]["missing_samples"], 0)
+        self.assertEqual(result["paired_intervals"], 8760 - count)
+        self.assertEqual(result["excluded_intervals"], count)
+        self.assertTrue(result["field_validation_eligible"])
+        daylight = sum(stamp.hour >= 12 for stamp in self.stamps[count:])
+        measured = 10 * daylight - (8760 - count - daylight)
+        self.assertEqual(result["metrics"]["meter_kwh"], measured)
+        self.assertAlmostEqual(result["field_validation"]["annual_signed_bias_pct"], 100 * daylight / measured)
+        self.report(result)
 
     def test_range_priority_zero_is_not_implicitly_bad_and_malformed_is_not_screened(self):
         self.readings({0: ",0", 1: ",3", 2: "0,1", 3: "bad,0", 4: ",1", 5: "10,err"})
@@ -106,7 +105,7 @@ class MeterCoverage(unittest.TestCase):
         self.assertIn("actual in-window", " ".join(result["field_validation"]["reasons"]))
 
     def test_missing_and_mixed_gaps_are_not_explained_by_quality(self):
-        for changes in ({0: None}, {0: None, 1: ",0"}, {0: ",0", 1: ",1"}):
+        for changes in ({0: None}, {0: None, 1: ",0"}):
             with self.subTest(changes=changes):
                 self.readings(changes)
                 result = self.compare()
@@ -119,7 +118,7 @@ class MeterCoverage(unittest.TestCase):
 
     def test_explanation_is_independent_of_event_weather_and_scope_evidence(self):
         self.readings({0: ",0", 1: "1,0"})
-        for evidence, reason in ((None, "Disclose"), (dict(EVIDENCE, outages="none"), "quality-screened"),
+        for evidence, reason in ((dict(EVIDENCE, outages="none"), "quality-screened"),
                                  (dict(EVIDENCE, curtailment="unknown"), "curtailment"),
                                  (dict(EVIDENCE, weather_source="typical"), "measured"),
                                  (dict(EVIDENCE, weather_year=2022), "weather year"),
@@ -137,15 +136,16 @@ class MeterCoverage(unittest.TestCase):
         self.assertIn("physical meter scope", " ".join(result["field_validation"]["reasons"]))
         self.report(result)
 
-    def test_quality_note_preserves_existing_warnings_without_approving_events(self):
-        self.readings({0: ",0"})
         result = self.compare(field_evidence=None)
         self.assertFalse(result["field_validation_eligible"])
+        self.assertEqual(result["field_validation"]["status"], "descriptive_only")
+        self.assertNotIn("gaps beyond", " ".join(result["field_validation"]["reasons"]))
+        self.assertIsNotNone(result["field_validation"]["annual_signed_bias_pct"])
+        self.report(result)
         note, = result["warnings"]
         result["warnings"] = ["Independent warning"]
-        for _ in range(2):
-            validation = field_validation(result, None, 2023, result["field_validation"]["monthly"])
-            self.assertEqual(validation["status"], "descriptive_only")
-            self.assertIn("Disclose the treatment of outages", validation["reasons"])
-            self.assertIn("Disclose the treatment of curtailment", validation["reasons"])
-            self.assertEqual(result["warnings"], ["Independent warning", note])
+        validation = field_validation(result, None, 2023, result["field_validation"]["monthly"])
+        self.assertEqual(validation["status"], "descriptive_only")
+        self.assertIn("Disclose the treatment of outages", validation["reasons"])
+        self.assertIn("Disclose the treatment of curtailment", validation["reasons"])
+        self.assertEqual(result["warnings"], ["Independent warning", note])

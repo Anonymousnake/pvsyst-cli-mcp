@@ -1,57 +1,15 @@
 """Opt-in live Windows PVsystCLI E2E acceptance for v0.81.0 gable selector, monthly risk feasibility, and sharded report breakdown."""
 from __future__ import annotations
 
-import os
 from pathlib import Path
 import unittest
-from unittest.mock import patch
 
 from openpyxl import load_workbook
 
-from tests.e2e import test_mcp_full_workflows_e2e as workflows
+from tests.e2e._native import NativeWorkflowCase
 
 
-class RealV081GableSelectorAndMonthlyRiskE2E(unittest.TestCase):
-    _restore_inis = workflows.RealMcpServerWorkflowsE2E._restore_inis
-
-    def setUp(self):
-        setup = workflows.RealMcpServerWorkflowsE2E.setUp
-        if os.getenv("PVSYST_CLI") and not (os.getenv("PVSYST_E2E_CLI") or os.getenv("PVSYST_CONTRACT_CLI")):
-            with patch.dict(os.environ, PVSYST_E2E_CLI=os.environ["PVSYST_CLI"]):
-                setup(self)
-        else:
-            setup(self)
-
-        from pvsyst_auto.api.runtime import Runtime, ServerConfig, current_runtime
-
-        runtime = Runtime(ServerConfig(
-            cli_path=self.cli, workspace=self.ws,
-            builtin_components=self.dataro / "ComposPV",
-        ))
-        self.addCleanup(current_runtime.reset, current_runtime.set(runtime))
-        self.client = runtime.client()
-
-    def _seed_pan_ond(self) -> tuple[str, str]:
-        from pvsyst_auto.components.single_diode import synthesize_ond_from_datasheet, synthesize_pan_from_datasheet
-
-        pan_txt = synthesize_pan_from_datasheet(
-            manufacturer="E2E", model="Mod550V81", pnom_w=550.0, vmp_v=41.8, imp_a=13.16,
-            voc_v=49.8, isc_a=13.95, width_m=1.134, height_m=2.278, depth_m=0.030,
-            n_cells_s=72, n_cells_p=2, vmax_iec_v=1500.0,
-        )[0]
-        ond_txt = synthesize_ond_from_datasheet(
-            manufacturer="E2E", model="Inv50V81", pnom_ac_kw=50.0, pmax_ac_kw=50.0,
-            vmpp_min_v=200.0, vmpp_max_v=950.0, vabs_max_v=1100.0,
-            nb_mppt=4, nb_inputs=8, idc_max_a=120.0, effic_max_pct=98.5, effic_euro_pct=98.1,
-        )[0]
-        pan_dir = self.ws / "ComposPV" / "PVModules"
-        ond_dir = self.ws / "ComposPV" / "Inverters"
-        pan_dir.mkdir(parents=True, exist_ok=True)
-        ond_dir.mkdir(parents=True, exist_ok=True)
-        (pan_dir / "Mod550_v081.PAN").write_text(pan_txt, encoding="utf-8")
-        (ond_dir / "Inv50_v081.OND").write_text(ond_txt, encoding="utf-8")
-        return "Mod550_v081.PAN", "Inv50_v081.OND"
-
+class RealV081GableSelectorAndMonthlyRiskE2E(NativeWorkflowCase):
     def test_v081_gable_selector_and_monthly_risk_feasibility_e2e(self):
         from pvsyst_auto.api.engineering import (
             FeasibilityStudyRequest,
@@ -69,7 +27,7 @@ class RealV081GableSelectorAndMonthlyRiskE2E(unittest.TestCase):
             P50P90Spec,
         )
 
-        pan_name, ond_name = self._seed_pan_ond()
+        pan_name, ond_name = self.seed_components("v081", "V81")
         # 1. Compare gable roof option through pvsyst_compare_design_options
         cmp_spec = DesignOptionsRequest(
             project_prefix="V081GableSel",
@@ -198,7 +156,7 @@ class RealV081GableSelectorAndMonthlyRiskE2E(unittest.TestCase):
         from pvsyst_auto.api.schemas_economics import ReportScenarioInput
         from pvsyst_auto.api.simulation import pvsyst_simulate_design
 
-        pan_name, ond_name = self._seed_pan_ond()
+        pan_name, ond_name = self.seed_components("v081", "V81")
         req = SingleDesignRequest.model_validate({
             "scope": "ground_sheds",
             "new_project": "V081ShardedRep.PRJ",

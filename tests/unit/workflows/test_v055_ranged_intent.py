@@ -9,43 +9,9 @@ from unittest.mock import patch
 from pydantic import ValidationError
 
 from pvsyst_auto.api.schemas_design import DesignOptionsRequest
-from pvsyst_auto.components.single_diode import synthesize_ond_from_datasheet, synthesize_pan_from_datasheet
-from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.modeling.intent import evaluate_ranged_intent, validate_intent_assumptions
-from pvsyst_auto.project.variants import VariantStore
 from pvsyst_auto.workflows.design_selector import compare_design_options
-from tests._fixtures import FakeCliBase, init_workspace, write_utf8_crlf
-
-
-def _seed_workspace() -> tuple[Path, VariantStore, FakeCliBase]:
-    root = Path(tempfile.mkdtemp(prefix="pvsyst_v055_"))
-    ws = init_workspace(root / "PVsyst8.1_Data")
-    pan = synthesize_pan_from_datasheet(
-        manufacturer="LabPV", model="Mono550", pnom_w=550.0,
-        isc_a=13.9, voc_v=49.8, imp_a=13.1, vmp_v=42.0,
-        width_m=1.134, height_m=2.278,
-    )[0]
-    ond = synthesize_ond_from_datasheet(
-        manufacturer="LabInv", model="Inv100K", pnom_ac_kw=100.0, pmax_ac_kw=110.0,
-        vmpp_min_v=250.0, vmpp_max_v=950.0, vabs_max_v=1100.0,
-        nb_mppt=8, nb_inputs=16, idc_max_a=240.0, effic_max_pct=98.6, effic_euro_pct=98.2,
-    )[0]
-    write_utf8_crlf(ws / "ComposPV" / "PVmodules" / "LabPV_550W.PAN", pan)
-    write_utf8_crlf(ws / "ComposPV" / "Inverters" / "LabInv_100kW.OND", ond)
-    write_utf8_crlf(
-        ws / "Sites" / "Geneva.SIT",
-        "PVObject_=pvSite\n  Version=8.1.7\n  Site=Geneva\n  Country=CH\n  Latitude=46.2\n  Longitude=6.15\n  Altitude=400.0\n  TimeZone=1.0\nEnd of PVObject pvSite\n",
-    )
-    write_utf8_crlf(
-        ws / "Meteo" / "Geneva.MET",
-        "PVObject_=pvMeteo\n  Version=8.1.7\n  Comment=Synthetic\n  Site=Geneva\n  Year=2024\n"
-        + "\n".join(f"2024/{m:02d}/01 00:00,0,20" for m in range(1, 13))
-        + "\nEnd of PVObject pvMeteo\n",
-    )
-    comps = ComponentStore(ws)
-    store = VariantStore(ws, comps)
-    cli = FakeCliBase(ws, version="8.1.7")
-    return ws, store, cli
+from tests.unit.workflows.test_v054_sharding_and_aggregation import _seed_workspace
 
 
 def _base_compare_spec(intent_assumptions: list[dict]) -> dict:
@@ -86,7 +52,9 @@ class RangedIntentUnitTests(unittest.TestCase):
         self.assertEqual(len(bad_diags), 5)
 
     def test_sensitivity_detects_winner_flip_and_sorts_questions_first(self):
-        ws, _, _ = _seed_workspace()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        ws = Path(folder.name)
         base_rows = [
             {
                 "label": "Sheds", "architecture": "ground_sheds", "metric_source": "estimated_proxy",
@@ -121,7 +89,7 @@ class RangedIntentUnitTests(unittest.TestCase):
         self.assertTrue(by_lbl["Tracker"]["can_win"])
 
     def test_compare_design_options_dry_run_and_formal_gate_blocks_before_cli(self):
-        _, store, cli = _seed_workspace()
+        _, store, cli = _seed_workspace(self)
         spec_unconfirmed = _base_compare_spec([
             {"field": "tariff_rate", "low": 0.05, "high": 0.14, "unit": "USD/kWh", "confirmed": False},
             {"field": "architecture_capex.ground_tracker", "low": 700.0, "high": 1350.0, "unit": "USD/kWp", "confirmed": False},
@@ -155,7 +123,7 @@ class RangedIntentUnitTests(unittest.TestCase):
             ]))
 
     def test_confirmed_base_conflict_and_budget_crossing_block(self):
-        ws, store, cli = _seed_workspace()
+        ws, store, cli = _seed_workspace(self)
         spec_conflict = _base_compare_spec([
             {"field": "discount_rate", "low": 5.0, "base": 8.0, "high": 10.0, "confirmed": True},
         ])
@@ -192,7 +160,7 @@ class RangedIntentUnitTests(unittest.TestCase):
         self.assertFalse(ev["intent_status"]["ready_for_formal_simulation"])
 
     def test_confirmed_assumptions_allow_formal_simulation_and_strict_bool_guard(self):
-        _, store, cli = _seed_workspace()
+        _, store, cli = _seed_workspace(self)
         spec_ok = _base_compare_spec([
             {"field": "tariff_rate", "low": 0.08, "base": 0.09, "high": 0.10, "confirmed": True},
         ])
@@ -205,7 +173,7 @@ class RangedIntentUnitTests(unittest.TestCase):
         self.assertEqual(unconfirmed_flag["stage"], "intent_gate")
 
     def test_joint_corner_flip_blocks_even_when_individual_oat_sweeps_do_not_flip(self):
-        _, store, cli = _seed_workspace()
+        _, store, cli = _seed_workspace(self)
         # Identical output and O&M. A starts $25k cheaper; either adverse
         # endpoint closes only $15k, but together they put B ahead by $5k.
         common = {"installed_dc_kw": 500.0, "year1_energy_kwh": 650000.0, "annual_opex": 6000.0}

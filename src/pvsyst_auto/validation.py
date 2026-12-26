@@ -45,13 +45,8 @@ def finite_number(
 
 
 def pos_finite(value: Any, name: str, *, allow_zero: bool = False) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be a finite number")
-    try:
-        number = float(value)
-    except OverflowError:
-        raise ValueError(f"{name} is too large to represent") from None
-    if not math.isfinite(number) or (number < 0.0 if allow_zero else number <= 0.0):
+    number = finite_number(value, name)
+    if number < 0 or (not allow_zero and number == 0):
         raise ValueError(f"{name} must be {'non-negative' if allow_zero else 'positive'} and finite")
     return number
 

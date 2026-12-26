@@ -20,22 +20,22 @@ def _cite(source, block, number):
                                    original=block.text.splitlines()[number - 1].strip()[:320]))
 
 
-def _register(source, block, number, model, column, role=None, maker=None):
+def _register(source, block, number, line, model, column, role=None, maker=None):
     if not model_code(model):
         raise ValueError(f'Expected one exact installed model at line {number}')
     group = source.entry.get('group')
-    original = block.text.splitlines()[number - 1].strip()[:320]
+    original = line.strip()[:320]
     yield source, _Record('installed_article', model, block, number, group, role, column=column, original=original)
     if maker and role:
         yield source, _Record('manufacturer', maker, block, number, group, role, model, 'maker', original=original)
 
 
-def _receipts(source, block, rows, runs, positions):
+def _receipts(source, block, lines, rows, runs, positions):
     for number, data in rows:
         role = _ITEMS.get(_key(data['item']))
         if not role or not re.fullmatch(r'yes|true|accepted|1|\d{4}-\d{2}-\d{2}', data['accepted'], re.I):
             continue
-        yield from _register(source, block, number, data['order_code'], 'order_code', role, data.get('maker'))
+        yield from _register(source, block, number, lines[number - 1], data['order_code'], 'order_code', role, data.get('maker'))
         scope = data.get('quantity_scope', '')
         count = data.get('quantity', '')
         if role == 'module' and (match := re.fullmatch(r'per (\w+) run in every row', scope, re.I)):
@@ -44,8 +44,7 @@ def _receipts(source, block, rows, runs, positions):
             positions.append(_key(data.get('location', '')))
 
 
-def _termination(source, block, runs, positions):
-    lines = block.text.splitlines()
+def _termination(source, block, lines, runs, positions):
     series = re.search(r'\b(?:each|every) run(?: on [\w.-]+)? is (?:one|a single) series (?:circuit|string)\b', block.text, re.I)
     if not series or not runs or not positions:
         return
@@ -68,10 +67,11 @@ def _termination(source, block, runs, positions):
             mapped.append(_key(cells[0]))
             for column, cell in zip(header[1:], cells[1:]):
                 for tag in cell.split():
-                    matches = [kind for kind in runs if _key(tag).endswith(kind)]
-                    if len(matches) != 1 or not re.fullmatch(_TAG, tag) or _key(tag) in tags:
+                    key = _key(tag)
+                    matches = [kind for kind in runs if key.endswith(kind)]
+                    if len(matches) != 1 or not re.fullmatch(_TAG, tag) or key in tags:
                         raise ValueError(f'Ambiguous or repeated string termination at line {number}')
-                    tags.add(_key(tag))
+                    tags.add(key)
                     kinds.update(matches)
                     link = f'String {tag} -> {cells[0]}/{column}'
                     links.append(_Record('string_connection', link, block, number, group, None,
@@ -89,11 +89,11 @@ def _termination(source, block, runs, positions):
 
 def _bay_wiring(source, block, rows, texts):
     references = {data['record'] for _, data in rows}
-    if len(references) != 1 or not next(iter(references)):
+    if len(references) != 1 or '' in references:
         return
-    reference = re.escape(next(iter(references)))
+    reference = re.escape(references.pop())
     proofs = {}
-    for other, document in texts:
+    for other, document, _ in texts:
         text = document.text
         if not re.search(rf'(?<![\w-]){reference}(?![\w-])', text, re.I):
             continue
@@ -134,8 +134,9 @@ def _scope_records(documents, models):
             continue
         if source.format == 'csv':
             header = [_key(cell) for cell in next(csv.reader([lines[0]]))]
-            receipt = {'item', 'accepted', 'order_code'} <= set(header)
-            if not receipt and not _BAY_FIELDS <= set(header):
+            fields = set(header)
+            receipt = {'item', 'accepted', 'order_code'} <= fields
+            if not receipt and not _BAY_FIELDS <= fields:
                 continue
             reader = csv.reader(lines, strict=True)
             next(reader)
@@ -143,15 +144,15 @@ def _scope_records(documents, models):
             for cells in reader:
                 if not cells:
                     continue
-                if len(cells) != len(header) or len(set(header)) != len(header):
+                if len(cells) != len(header) or len(fields) != len(header):
                     raise ValueError(f'Invalid installation register at line {reader.line_num}')
                 rows.append((reader.line_num, dict(zip(header, map(str.strip, cells)))))
             if receipt:
-                yield from _receipts(source, block, rows, runs, positions)
+                yield from _receipts(source, block, lines, rows, runs, positions)
             else:
                 bays.append((source, block, rows))
             continue
-        texts.append((source, block))
+        texts.append((source, block, lines))
         index = None
         for number, line in enumerate(lines, 1):
             cells = re.split(r'\s{2,}|\t', line.strip())
@@ -167,9 +168,9 @@ def _scope_records(documents, models):
                 if matches:
                     if len(matches) != 1 or re.search(r'\b(?:or|not|spare|alternative)\b', line, re.I):
                         raise ValueError(f'Ambiguous installed designation at line {number}')
-                    yield from _register(source, block, number, matches[0], 'installed designation')
-    for source, block in texts:
-        yield from _termination(source, block, runs, positions)
+                    yield from _register(source, block, number, line, matches[0], 'installed designation')
+    for source, block, lines in texts:
+        yield from _termination(source, block, lines, runs, positions)
     for source, block, rows in bays:
         yield from _bay_wiring(source, block, rows, texts)
 

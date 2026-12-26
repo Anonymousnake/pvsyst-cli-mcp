@@ -2,22 +2,18 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from pvsyst_auto.api.context import TOOL_GROUPS
-from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.engineering.economics import evaluate_economics
 from pvsyst_auto.native.cli import PVsystCLI
-from pvsyst_auto.project.variants import VariantStore
+from pvsyst_auto.project.synthesize import synthesize_project_and_variant
 from pvsyst_auto.workflows.design import prepare_design_project
 from pvsyst_auto.workflows.optimize import run_feasibility_study
 from pvsyst_auto.workflows.simulation import simulate_template
-from tests._fixtures import init_full_workspace, write_sfi_csv, write_utf8_crlf
-from tests.unit.core.test_bifacial_utility import UTILITY_OND, UTILITY_PAN, _FakeUtilityCLI
-from tests.unit.core.test_synthesize import MET_TEXT, SITE_TEXT
+from tests._fixtures import write_sfi_csv, write_utf8_crlf
+from tests.unit.core.test_bifacial_utility import UtilityWorkspace, _FakeUtilityCLI
 
 
 def _make_batch_ageing_csv(path: Path, rows: list[tuple[str, int, float, str]], *, unit: str = "kWh") -> Path:
@@ -45,26 +41,18 @@ def _make_tou_sfi_csv(path: Path, *, days: int = 365) -> Path:
     return write_sfi_csv(path, cols, rows, project="TouAge.PRJ", site="Geneva_MN90.SIT", met="Geneva_MN90_SYN.MET", variant="TouAge.VC0")
 
 
-class ZeroTemplateAgeingTests(unittest.TestCase):
+class ZeroTemplateAgeingTests(UtilityWorkspace):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.ws = init_full_workspace(Path(self._tmp.name))
-        (self.ws / "UserBatch").mkdir(exist_ok=True)
-        (self.ws / "UserHourly").mkdir(exist_ok=True)
-        (self.ws / "Sites" / "Geneva_MN90.SIT").write_text(SITE_TEXT, encoding="utf-8")
-        (self.ws / "Meteo" / "Geneva_MN90_SYN.MET").write_text(MET_TEXT, encoding="utf-8")
-        (self.ws / "ComposPV" / "PVmodules" / "Bifi440.PAN").write_text(UTILITY_PAN, encoding="utf-8")
-        (self.ws / "ComposPV" / "Inverters" / "Inv50.OND").write_text(UTILITY_OND, encoding="utf-8")
-        self.components = ComponentStore(self.ws)
-        self.store = VariantStore(self.ws, self.components)
+        super().setUp()
         self.cli = _FakeUtilityCLI(self.ws, year=1990, nominal_dc_kw=52.80, use_sfi_writer=False)
 
-    def test_tool_budget_preserved(self) -> None:
-        all_tools = {name for group in TOOL_GROUPS.values() for name in group}
-        default_tools = all_tools - set(TOOL_GROUPS["Admin & Diagnostics"]) - set(TOOL_GROUPS["Expert & Low-Level"])
-        self.assertEqual(len(default_tools), 24)
-        self.assertEqual(len(all_tools), 34)
+    def _create_fixed_project(self, name: str) -> None:
+        synth = synthesize_project_and_variant(
+            self.store, site_name="Geneva_MN90.SIT", met_name="Geneva_MN90_SYN.MET",
+            pan_name="Bifi440.PAN", ond_name="Inv50.OND", n_mod_serie=17, n_string_ch=6,
+            n_inverter=1, n_inv_mppt=2, pnom_ac_in_mppt=25.0,
+        )
+        self.store.create_project(name, synth["prj_text"], {"VC0": synth["vc0_text"]})
 
     def test_zero_template_mount_toggle_update_and_multi_subarray_support(self) -> None:
         # Prepare a multi-subarray asymmetric MPPT project without any pvAgeing block
@@ -237,23 +225,7 @@ class ZeroTemplateAgeingTests(unittest.TestCase):
                 self.assertTrue(uf_edit["changed"])
 
         # Seed / template path also accepts losses.ageing cleanly
-        write_utf8_crlf(
-            self.ws / "Projects" / "SeedAge.PRJ",
-            (self.ws / "Projects" / "ShedAge.PRJ").read_text(encoding="utf-8-sig"),
-            bom=True,
-        )
-        seed_vc = (self.ws / "Projects" / "ShedAge.VC0").read_text(encoding="utf-8-sig")
-        seed_vc = seed_vc.replace("PVObject_PVMainArray=pvMainArray", "  Flags=$00100400").replace(
-            "  Flags=$00100400\r\n    Flags=$00100400", "PVObject_PVMainArray=pvMainArray\r\n    Flags=$00100400"
-        )
-        # Simpler: inspect ShedAge VC0 via strip or use simulate_template on an unshaded FixedPlane template
-        from pvsyst_auto.project.synthesize import synthesize_project_and_variant
-        fixed = synthesize_project_and_variant(
-            self.store, site_name="Geneva_MN90.SIT", met_name="Geneva_MN90_SYN.MET",
-            pan_name="Bifi440.PAN", ond_name="Inv50.OND", n_mod_serie=17, n_string_ch=6,
-            n_inverter=1, n_inv_mppt=2, pnom_ac_in_mppt=25.0,
-        )
-        self.store.create_project("FixedSeed.PRJ", fixed["prj_text"], {"VC0": fixed["vc0_text"]})
+        self._create_fixed_project("FixedSeed.PRJ")
         tpl_run = simulate_template(
             self.cli, self.store, template_project="FixedSeed.PRJ", variant="VC0", new_project="TplAgedRun.PRJ",
             pan_name="Bifi440.PAN", ond_name="Inv50.OND", site_name="Geneva_MN90.SIT", met_name="Geneva_MN90_SYN.MET",
@@ -340,13 +312,7 @@ class ZeroTemplateAgeingTests(unittest.TestCase):
 
     def test_feasibility_study_ageing_years_dry_run_and_execute(self) -> None:
         base_csv = _make_tou_sfi_csv(self.ws / "Results" / "fs_base.csv", days=365)
-        from pvsyst_auto.project.synthesize import synthesize_project_and_variant
-        synth = synthesize_project_and_variant(
-            self.store, site_name="Geneva_MN90.SIT", met_name="Geneva_MN90_SYN.MET",
-            pan_name="Bifi440.PAN", ond_name="Inv50.OND", n_mod_serie=17, n_string_ch=6,
-            n_inverter=1, n_inv_mppt=2, pnom_ac_in_mppt=25.0,
-        )
-        self.store.create_project("FsStudy.PRJ", synth["prj_text"], {"VC0": synth["vc0_text"]})
+        self._create_fixed_project("FsStudy.PRJ")
 
         spec = {
             "study_name": "AgeFeas 2026",
@@ -410,14 +376,8 @@ class ZeroTemplateAgeingTests(unittest.TestCase):
 
     def test_ageing_preserves_soiling_and_survives_transformer_configuration(self) -> None:
         from pvsyst_auto.energy.transformers import configure_transformers
-        from pvsyst_auto.project.synthesize import synthesize_project_and_variant
 
-        synth = synthesize_project_and_variant(
-            self.store, site_name="Geneva_MN90.SIT", met_name="Geneva_MN90_SYN.MET",
-            pan_name="Bifi440.PAN", ond_name="Inv50.OND", n_mod_serie=17, n_string_ch=6,
-            n_inverter=1, n_inv_mppt=2, pnom_ac_in_mppt=25.0,
-        )
-        self.store.create_project("AgeSoilTrf.PRJ", synth["prj_text"], {"VC0": synth["vc0_text"]})
+        self._create_fixed_project("AgeSoilTrf.PRJ")
         r1 = self.store.update_parameters(
             "AgeSoilTrf.PRJ", "VC0", None, 1, 1,
             soiling_updates={"mode": "constant", "yearly_loss_pct": 2.0},

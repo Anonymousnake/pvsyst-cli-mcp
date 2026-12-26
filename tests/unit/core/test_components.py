@@ -348,12 +348,17 @@ class ComponentTests(unittest.TestCase):
 CAPACITY_POINTS = [[5, 0.85], [10, 1], [25, 1.1], [70, 1.25], [130, 1.35], [200, 1.4]]
 CAPACITY_PROFILE = '  Capa_DischRate=TCubicProfile\n    NPtsMax=8\n    NPtsEff=6\n    Mode=1\n    LastCompile=$008D\n    Point_1=5,0.85\n    Point_2=10,1\n    Point_3=25,1.1\n    Point_4=70,1.25\n    Point_5=130,1.35\n    Point_6=200,1.4\n    Point_7=0,0\n    Point_8=0,0\n  End of TCubicProfile\n'
 CURVED_BTR = BTR.replace("End of PVObject pvBattery", CAPACITY_PROFILE + "End of PVObject pvBattery")
-class BatteryEditorTests(unittest.TestCase):
+class ComponentWorkspace(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.store = ComponentStore(self.root)
+
+
+class BatteryEditorTests(ComponentWorkspace):
+    def setUp(self):
+        super().setUp()
         self.store.create("BTR", "test.BTR", CURVED_BTR)
         self.path = self.root / "ComposPV" / "Batteries" / "test.BTR"
     def sha(self):
@@ -463,12 +468,9 @@ class BatteryEditorTests(unittest.TestCase):
         for points in point_cases:
             with self.subTest(points=points): self.rejected(updates={"Model": "Should not write"}, curve_updates={"Capa_DischRate": points})
 COMMERCIAL = '    DataSource=Fixture\n    Width = 1.032\n    Height=1.996\n    Weight=24.5\n    Remarks, Count=2\n      Str_1=First\n      Str_2=Second\n    End of Remarks=Second\n'
-class CommercialTests(unittest.TestCase):
+class CommercialTests(ComponentWorkspace):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
-        self.store = ComponentStore(self.root)
+        super().setUp()
         self.paths = {}
         for kind, content in {"PAN": PAN, "OND": OND, "BTR": BTR, "GEN": GEN}.items():
             content = content.replace("  Version=", "  Comment=Lab\tFixture\tStatus\n  Version=")
@@ -826,12 +828,9 @@ class CommercialComponentTests(unittest.TestCase):
 POINTS = [[100.0, 80.0], [200.0, 180.0], [500.0, 470.0], [1000.0, 950.0]]
 PROFILE = '      NPtsMax=6\n      NPtsEff=4\n      Mode=1\n      LastCompile=$008D\n      Point_1=100,80\n      Point_2=200,180\n      Point_3=500,470\n      Point_4=1000,950\n      Point_5=0,0\n      Point_6=0,0\n'
 CURVED_OND = OND.replace("      Point_1=500,470\n", PROFILE)
-class ComponentEditorTests(unittest.TestCase):
+class ComponentEditorTests(ComponentWorkspace):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
-        self.store = ComponentStore(self.root)
+        super().setUp()
         self.store.create("OND", "test.OND", CURVED_OND)
         self.path = self.root / "ComposPV" / "Inverters" / "test.OND"
     def sha(self):
@@ -972,12 +971,9 @@ def table(kind, path, points):
     writer.writerow(HEADERS[kind, path])
     writer.writerows(points)
     return stream.getvalue()
-class CurveTests(unittest.TestCase):
+class CurveTests(ComponentWorkspace):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
-        self.store = ComponentStore(self.root)
+        super().setUp()
         for kind, content in (("OND", CURVED_OND), ("BTR", CURVED_BTR)): self.store.create(kind, "curve." + kind, "\ufeff" + content.replace("\n", "\r\n"))
     def info(self, kind, **kwargs):
         return self.store.inspect(kind, "curve." + kind, **kwargs)
@@ -1198,12 +1194,9 @@ class GeneratorTests(unittest.TestCase):
             self.assertEqual(self.path.read_bytes(), original)
 GUI_PAN = (PAN.replace("    Model=440W", "    Model=440W\n    Width=1.032\n    Height=1.996")
            .replace("  LargApp=1.032\n", "").replace("  LongApp=1.996\n", "") .replace("  ISC=", "  Isc=").replace("  MuISC=", "  muISC="))
-class PanGUIFormatTests(unittest.TestCase):
+class PanGUIFormatTests(ComponentWorkspace):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
-        self.store = ComponentStore(self.root)
+        super().setUp()
         self.store.create("PAN", "gui.PAN", "\ufeff" + GUI_PAN.replace("\n", "\r\n"))
         self.path = self.store._path("PAN", "gui.PAN")
     def test_gui_spelling_inspect_edit_and_noop(self):

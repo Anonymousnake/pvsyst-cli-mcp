@@ -106,8 +106,6 @@ def dxf_source_blocks(workspace: Path, path: Path, raw: bytes, entry: dict, summ
                 dxf_layers=entry.get("dxf_layers"), unit_scale=entry.get("dxf_unit_scale"),
             )
         gross_m2, excl_m2, net_m2 = _dxf_areas(parsed, entry.get("dxf_layers"))
-    except ValueError:
-        raise
     except (RuntimeError, TypeError, KeyError, IndexError, OverflowError, ZeroDivisionError) as exc:
         raise ValueError(f"Malformed DXF ({path.name}): {exc}") from exc
 
@@ -141,7 +139,7 @@ def _classify_pdf_line(raw_line: str) -> tuple[str, Any]:
     stripped = raw_line.strip()
     if not stripped or "|" in stripped or "->" in stripped or "→" in stripped:
         return "plain", stripped
-    parts = [part.strip() for part in _WIDE_GAP.split(stripped) if part.strip()]
+    parts = [part for part in map(str.strip, _WIDE_GAP.split(stripped)) if part]
     if len(parts) < 2:
         return "plain", stripped
     if len(parts) == 2:
@@ -183,38 +181,35 @@ def compact_pdf_layout_text(text: str, *, line_numbers: list[int] | None = None)
         if line_numbers is not None:
             line_numbers.extend([idx + 1] * (1 + payload.count("\n")))
         if kind != "tabular":
-            if payload == "" and active_cols is not None and idx + 1 < total:
-                nxt_kind, nxt_payload = classified[idx + 1]
-                if nxt_kind == "tabular" and not _looks_like_table_header(nxt_payload):
-                    nxt_cols = len(nxt_payload)
-                    if nxt_cols == active_cols or (active_unit_tail and nxt_cols == active_cols - 1):
-                        if line_numbers is not None:
-                            line_numbers.pop()
-                        continue
+            if payload == "" and active_cols is not None:
+                next_cols = _next_tabular_cols(idx)
+                if next_cols == active_cols or (active_unit_tail and next_cols == active_cols - 1):
+                    if line_numbers is not None:
+                        line_numbers.pop()
+                    continue
             active_cols, active_unit_tail = None, False
             out.append(payload)
             continue
 
         cols = len(payload)
-        if active_cols is not None and {part.casefold() for part in payload} >= {"field", "value"}:
+        labels = {part.casefold() for part in payload}
+        if {"field", "value"} <= labels:
             active_cols, active_unit_tail = None, False
         if active_cols is None:
             next_cols = _next_tabular_cols(idx + 1)
             unit_tail = cols >= 3 and payload[-1].casefold() in _UNIT_HEADS
             compatible_next = next_cols == cols or (unit_tail and next_cols == cols - 1)
-            unique_headers = len({p.casefold() for p in payload}) == cols
-            if not compatible_next and not (non_empty == 1 and unique_headers):
+            if not compatible_next and not (non_empty == 1 and len(labels) == cols):
                 out.append(" ".join(payload))
                 continue
             active_cols, active_unit_tail = cols, unit_tail
-            out.append("| " + " | ".join(payload) + " |")
-        elif cols == active_cols:
-            out.append("| " + " | ".join(payload) + " |")
         elif active_unit_tail and cols == active_cols - 1:
-            out.append("| " + " | ".join([*payload, ""]) + " |")
-        else:
+            payload = [*payload, ""]
+        elif cols != active_cols:
             active_cols, active_unit_tail = None, False
             out.append(" ".join(payload))
+            continue
+        out.append("| " + " | ".join(payload) + " |")
     return "\n".join(out)
 
 

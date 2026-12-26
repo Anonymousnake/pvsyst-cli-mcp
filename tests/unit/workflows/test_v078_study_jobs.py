@@ -5,7 +5,6 @@ import json
 from pathlib import Path
 import tempfile
 from threading import Event
-import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -13,6 +12,7 @@ from unittest.mock import Mock, patch
 from pvsyst_auto.api import engineering, storage
 from pvsyst_auto.contracts.jobs import BackgroundJobUnsupportedError
 from pvsyst_auto.workflows import _study_jobs as jobs
+from tests.unit.workflows.test_v076_sim_jobs import _wait_for_job
 
 
 def model(data):
@@ -33,33 +33,26 @@ class StudyJobTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.ws = Path(folder.name).resolve()
         self.gate = Event()
-        self.active = []
-        self.addCleanup(self.finish)
-        self.client = SimpleNamespace(workspace=self.ws)
+        self.active = {}
+        client = SimpleNamespace(workspace=self.ws)
         for module in (engineering, storage):
-            p_cli = patch.object(module, "cli", return_value=self.client)
-            p_cli.start()
-            self.addCleanup(p_cli.stop)
-            p_store = patch.object(module, "variant_store", return_value=object())
-            p_store.start()
-            self.addCleanup(p_store.stop)
+            bindings = patch.multiple(module, cli=Mock(return_value=client), variant_store=Mock(return_value=object()))
+            bindings.start()
+            self.addCleanup(bindings.stop)
+        self.addCleanup(self.finish)
 
     def finish(self):
         self.gate.set()
-        for poll, job in self.active:
-            self.terminal(poll, job)
+        for job_id in list(self.active):
+            self.terminal(job_id)
 
-    def terminal(self, poll, job):
-        deadline = time.monotonic() + 6
-        while time.monotonic() < deadline:
-            value = poll(self.ws, job_id=job["job_id"])
-            if value["job_status"] not in ("running", "queued"):
-                return value
-            time.sleep(0.01)
-        self.fail(f"Job {job['job_id']} did not finish")
+    def terminal(self, job_id):
+        result = _wait_for_job(self.ws, self.active[job_id], job_id, timeout=6)
+        del self.active[job_id]
+        return result
 
     def track(self, poll, job):
-        self.active.append((poll, job))
+        self.active[job["job_id"]] = poll
         return job
 
     def worker(self, *args, **kwargs):
@@ -87,7 +80,7 @@ class StudyJobTests(unittest.TestCase):
             self.assertTrue(duplicate["deduplicated"])
             self.assertEqual(duplicate["job_id"], first["job_id"])
             self.gate.set()
-            self.terminal(jobs.poll_feasibility_job, first)
+            self.terminal(first["job_id"])
             done = call(job_id=first["job_id"])
             self.assertEqual(done["business_status"], "needs_review")
             self.assertEqual(run.call_count, 1)
@@ -145,7 +138,7 @@ class StudyJobTests(unittest.TestCase):
             self.assertEqual(record["output_targets"], [])
             self.assertRegex(record["dedup_key"], r"^[a-f0-9]{64}$")
             self.gate.set()
-            self.terminal(jobs.poll_bess_job, first)
+            self.terminal(first["job_id"])
             self.assertEqual(call(job_id=first["job_id"])["result"], call(**kwargs))
 
     def test_stage2_exact_native_names_and_cross_tool_project_conflict(self):
@@ -189,7 +182,7 @@ class StudyJobTests(unittest.TestCase):
             storage.pvsyst_optimize_bess_sizing(job_id="b", verify_top_k=1)
         fail = Mock(side_effect=RuntimeError("native refused"))
         job = self.feas({"study_name": "Failed", "existing_csv": "a.csv"}, fail)
-        done = self.terminal(jobs.poll_feasibility_job, job)
+        done = self.terminal(job["job_id"])
         self.assertEqual(done["job_status"], "failed")
         self.assertIn("native refused", done["error"])
         self.assertNotIn("result", done)

@@ -125,9 +125,11 @@ def project_path(workspace: Path, project: str, variant: str | None = None) -> P
 def stage(path: Path, data: bytes) -> Path:
     """Write `data` to a new hidden temporary file beside `path` and flush it to disk."""
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    stream = temporary.open("xb")
     try:
-        with temporary.open("xb") as stream:
-            stream.write(data)
+        with stream:
+            if stream.write(data) != len(data):
+                raise OSError(f"Incomplete write while staging {path.name}")
             # Persist the bytes before any rename, so a crash cannot publish an empty file.
             stream.flush()
             os.fsync(stream.fileno())
@@ -238,54 +240,38 @@ def write_json(path: Path, record, first: bool = False) -> None:
 _BUILTIN_BOOTSTRAP_METS_CF = frozenset({"geneva_mn90_syn.met", "geneva_mn82_syn.met", "geneva_mn81_syn.met"})
 
 
-def _legacy_pending_synthetic_marker(workspace: Path, project: str, *, create_dir: bool = False) -> Path | None:
-    project_name(project)
-    ws = Path(workspace).resolve()
-    root = project_root(ws)
-    folder = root / ".mcp-synthetic-pending"
-    if is_reparse_point(folder):
-        raise ValueError("Legacy pending synthetic marker folder resolves outside workspace")
-    if create_dir:
-        folder.mkdir(parents=True, exist_ok=True)
-        if is_reparse_point(folder):
-            raise ValueError("Legacy pending synthetic marker folder resolves outside workspace")
-    elif not folder.exists():
-        return None
-    resolved_folder = folder.resolve(strict=False)
-    if resolved_folder.parent != root:
-        raise ValueError("Legacy pending synthetic marker folder resolves outside workspace")
-    marker = resolved_folder / f"{Path(project).stem.casefold()}.pending.json"
-    if is_reparse_point(marker) or marker.resolve(strict=False).parent != resolved_folder:
-        raise ValueError("Legacy pending synthetic marker file resolves outside workspace")
-    return marker
-
-
-def _pending_synthetic_marker(workspace: Path, project: str, *, create_dir: bool = False) -> tuple[Path | None, bool]:
+def _pending_synthetic_marker(workspace: Path, project: str, *, create_dir: bool = False,
+                              legacy: bool = False) -> tuple[Path | None, bool]:
     """Return ``(marker_path, is_external_state_dir)``."""
     project_name(project)
     ws = Path(workspace).resolve()
-    state_dir = workspace_state_dir(ws, create=create_dir)
-    if state_dir is not None:
-        folder = state_dir / "synthetic-pending"
+    state_dir = None if legacy else workspace_state_dir(ws, create=create_dir)
+    external = state_dir is not None
+    root = state_dir if external else project_root(ws)
+    folder = root / ("synthetic-pending" if external else ".mcp-synthetic-pending")
+    label = "Pending synthetic marker" if external else "Legacy pending synthetic marker"
+    boundary = "PVSYST_STATE_DIR" if external else "workspace"
+    folder_error = f"{label} folder resolves outside {boundary}"
+    if is_reparse_point(folder):
+        raise ValueError(folder_error)
+    if create_dir:
+        folder.mkdir(parents=True, exist_ok=True)
         if is_reparse_point(folder):
-            raise ValueError("Pending synthetic marker folder resolves outside PVSYST_STATE_DIR")
-        if create_dir:
-            folder.mkdir(parents=True, exist_ok=True)
-            if is_reparse_point(folder):
-                raise ValueError("Pending synthetic marker folder resolves outside PVSYST_STATE_DIR")
-        resolved = folder.resolve(strict=False)
-        if resolved.parent != state_dir:
-            raise ValueError("Pending synthetic marker folder resolves outside PVSYST_STATE_DIR")
-        marker = resolved / f"{Path(project).stem.casefold()}.pending.json"
-        if is_reparse_point(marker) or marker.resolve(strict=False).parent != resolved:
-            raise ValueError("Pending synthetic marker file resolves outside PVSYST_STATE_DIR")
-        return marker, True
-    return _legacy_pending_synthetic_marker(ws, project, create_dir=create_dir), False
+            raise ValueError(folder_error)
+    elif not external and not folder.exists():
+        return None, False
+    resolved_folder = folder.resolve(strict=False)
+    if resolved_folder.parent != root:
+        raise ValueError(folder_error)
+    marker = resolved_folder / f"{Path(project).stem.casefold()}.pending.json"
+    if is_reparse_point(marker) or marker.resolve(strict=False).parent != resolved_folder:
+        raise ValueError(f"{label} file resolves outside {boundary}")
+    return marker, external
 
 
 def mark_pending_synthetic_bootstrap(workspace: Path, project: str, *, site_name: str, bootstrap_met: str) -> None:
     """Persist a pending synthetic-bootstrap marker cleared only after verified weather binding."""
-    marker, is_external = _pending_synthetic_marker(workspace, project, create_dir=True)
+    marker, _ = _pending_synthetic_marker(workspace, project, create_dir=True)
     assert marker is not None
     # When PVSYST_STATE_DIR is active, external state is authoritative and never mutates workspace legacy files.
     write_json(marker, {"status": "pending", "project": project, "site": site_name, "bootstrap_met": bootstrap_met}, first=False)
@@ -294,39 +280,34 @@ def mark_pending_synthetic_bootstrap(workspace: Path, project: str, *, site_name
 def read_pending_synthetic_bootstrap(workspace: Path, project: str) -> dict | None:
     """Read an active pending synthetic-bootstrap marker if present."""
     marker, is_external = _pending_synthetic_marker(workspace, project, create_dir=False)
-    if marker is not None and marker.is_file():
-        try:
-            data = json.loads(marker.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {"project": project, "site": "", "bootstrap_met": ""}
-        if isinstance(data, dict) and data.get("status") == "cleared":
+    fallback = False
+    if marker is None or not marker.is_file():
+        if not is_external:
             return None
-        return data if isinstance(data, dict) else {"project": project, "site": "", "bootstrap_met": ""}
-    if is_external:
-        legacy = _legacy_pending_synthetic_marker(workspace, project, create_dir=False)
-        if legacy is None or not legacy.is_file():
+        marker, _ = _pending_synthetic_marker(workspace, project, legacy=True)
+        if marker is None or not marker.is_file():
             return None
-        try:
-            data = json.loads(legacy.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {"project": project, "site": "", "bootstrap_met": ""}
-        except (OSError, ValueError):
-            return {"project": project, "site": "", "bootstrap_met": ""}
-    return None
+        fallback = True
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = None
+    if not isinstance(data, dict):
+        return {"project": project, "site": "", "bootstrap_met": ""}
+    return None if not fallback and data.get("status") == "cleared" else data
 
 
 def clear_pending_synthetic_bootstrap(workspace: Path, project: str) -> None:
     """Remove any pending synthetic-bootstrap marker after verified weather rebinding."""
     marker, is_external = _pending_synthetic_marker(workspace, project, create_dir=False)
     if is_external:
-        legacy = _legacy_pending_synthetic_marker(workspace, project, create_dir=False)
+        legacy, _ = _pending_synthetic_marker(workspace, project, legacy=True)
         if legacy is not None and legacy.is_file():
             # Record an authoritative external tombstone without touching or unlinking legacy workspace files.
             ext_marker, _ = _pending_synthetic_marker(workspace, project, create_dir=True)
             assert ext_marker is not None
             write_json(ext_marker, {"status": "cleared", "project": project}, first=False)
-        elif marker is not None:
-            marker.unlink(missing_ok=True)
-        return
+            return
     if marker is not None:
         marker.unlink(missing_ok=True)
 

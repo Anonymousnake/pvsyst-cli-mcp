@@ -16,7 +16,7 @@ from ._handover_documents import encode
 from ._handover_files import Workspace, delivery_filename, signature
 from ._handover_inputs import Inventory, mapping
 from ._handover_constraints import compact_decision
-from ._handover_scope import verify_scope
+from ._handover_scope import add_handover_scope as _add_scope, verify_scope
 from ._native_revision_inputs import bind_outputs, read_run, verify_run
 from .engineering_delivery import _write_archive
 
@@ -28,12 +28,6 @@ FLAGS = {
     "self_contained_native_replay": False,
     "engineering_approval": "not_assessed",
 }
-
-
-def _add_scope(inventory, identity, result, spec, context, documents):
-    from ._handover_scope import add_handover_scope
-
-    return add_handover_scope(inventory, identity, result, spec, context, documents)
 
 
 def _documents(inventory, identity, result, context):
@@ -72,7 +66,8 @@ def _members(inventory, documents):
                         "transformation": "absolute_weather_NomFSource_basename" if projected else "unchanged"})
     for relative, data in documents.items():
         if relative not in ("README.md", "engineering/handover_scope.json", "engineering/monthly_ac.csv",
-                            "engineering/hourly_ac.csv", "engineering/owner_settlement.csv", "engineering/design_basis.json"):
+                            "engineering/hourly_ac.csv", "engineering/owner_settlement.csv", "engineering/design_basis.json",
+                            "engineering/owner_settlement_monthly.csv", "engineering/owner_settlement_annual.csv"):
             raise ValueError("Unexpected handover document")
         entries.append({"relative": relative, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data),
                         "original_sha256": None, "transformation": "generated"})

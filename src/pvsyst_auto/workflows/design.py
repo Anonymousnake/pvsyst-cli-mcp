@@ -32,6 +32,7 @@ from pvsyst_auto.project.standalone import STANDALONE_SCOPE, run_standalone_desi
 from pvsyst_auto.contracts.outcomes import DesignFlowResult
 from pvsyst_auto.workflows.design_helpers import (
     LAYOUT_COMPOSPV_FOLDERS, LAYOUT_ROOT_FOLDERS, SUBARRAY_ENV_KEYS,
+    _requires_partition,
     compact_design_response,
     compact_discovery as _compact_discovery,
     init_layout as _init_layout,
@@ -350,11 +351,11 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
     if type(verbose) is not bool:
         _issue(result, "verbose", "Use a strict boolean")
         return result
-    if (isinstance(spec, dict) and isinstance(spec.get("capacity"), dict) and _is_number(spec.get("target_dc_kw"))
-            and "target_dc_kw" not in spec["capacity"]):
-        spec = {**spec, "capacity": {**spec["capacity"], "target_dc_kw": spec["target_dc_kw"]}}
     if isinstance(spec, dict):
-        raw_edit = spec.get("edit") if "edit" in spec else None
+        if (isinstance(spec.get("capacity"), dict) and _is_number(spec.get("target_dc_kw"))
+                and "target_dc_kw" not in spec["capacity"]):
+            spec = {**spec, "capacity": {**spec["capacity"], "target_dc_kw": spec["target_dc_kw"]}}
+        raw_edit = spec.get("edit")
         raw_weather = spec.get("weather")
         spec = _prune_empty(spec)
         if isinstance(raw_weather, dict) and raw_weather.get("source_format") is not None:
@@ -369,12 +370,13 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
         if raw_edit is not None: spec["edit"] = raw_edit
     try:
         grid_limit = resolve_limit(input_report)
-        if grid_limit and isinstance(spec, dict):
+        if not isinstance(spec, dict):
+            result["issues"] = _validate_spec(spec)
+            return result
+        if grid_limit:
             if not DIGEST_HEX.fullmatch(str(input_report.get("binding_sha256", ""))):
                 raise ValueError("Require the resolved project input binding for a grid export limit")
-            if (spec.get("scope", SCOPE) not in (SCOPE, *UTILITY_SCOPES) or spec.get("zones") is not None
-                    or spec.get("variant_policy", "single") != "single"
-                    or len((spec.get("ground_layout") or {}).get("sub_orientations") or ()) > 8):
+            if spec.get("scope", SCOPE) not in (SCOPE, *UTILITY_SCOPES) or _requires_partition(spec):
                 raise ValueError("A grid export limit requires one supported grid-connected project")
             result["grid_export_limit"] = grid_limit
     except ValueError as exc:
@@ -382,10 +384,10 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
         return _stop(result, "design_sources")
     if not preflight_physical(spec, result):
         return result
-    if isinstance(spec, dict) and spec.get("edit") is not None and spec.get("scope", SCOPE) not in UTILITY_SCOPES:
+    if spec.get("edit") is not None and spec.get("scope", SCOPE) not in UTILITY_SCOPES:
         _issue(result, "edit", "edit is supported only on ground_sheds, ground_tracker, and ground_dome scopes")
         return result
-    if isinstance(spec, dict) and spec.get("scope") == STANDALONE_SCOPE:
+    if spec.get("scope") == STANDALONE_SCOPE:
         if any(spec.get(k) is not None for k in ("purpose", "monthly_albedo", "subarrays", "expected_design_digest")):
             _issue(result, "scope", "Grid wiring, design locks and monthly albedo require a grid-connected design")
             return result
@@ -400,23 +402,18 @@ def _design_flow(cli, store, spec, dry_run, *, prepare_only=False, source_contex
         except (ValueError, FileNotFoundError, FileExistsError, PVsystError) as exc:
             _issue(result, "standalone", str(exc))
             return result
-    if isinstance(spec, dict) and (
-        spec.get("zones") is not None
-        or spec.get("variant_policy", "single") != "single"
-        or len((spec.get("ground_layout") or {}).get("sub_orientations") or ()) > 8
-    ):
+    if _requires_partition(spec):
         if isinstance(spec.get("losses"), dict) and spec["losses"].get("dc_wiring") is not None:
             _issue(result, "losses.dc_wiring", "Assign equivalent resistance within each zone. A root resistance cannot be duplicated across projects")
             return result
         from pvsyst_auto.modeling.partition import run_sharded_design
         return run_sharded_design(cli, store, spec, dry_run=dry_run, prepare_only=prepare_only, runner=_design_flow, allow_window_creation=allow_window_creation, verbose=verbose)
-    if isinstance(spec, dict):
-        from pvsyst_auto.workflows._fixed_design import normalize_fixed
-        try:
-            spec = normalize_fixed(spec)
-        except ValueError as exc:
-            _issue(result, "subarrays", exc)
-            return result
+    from pvsyst_auto.workflows._fixed_design import normalize_fixed
+    try:
+        spec = normalize_fixed(spec)
+    except ValueError as exc:
+        _issue(result, "subarrays", exc)
+        return result
     if issues := _validate_spec(spec):
         result["issues"] = issues
         return result

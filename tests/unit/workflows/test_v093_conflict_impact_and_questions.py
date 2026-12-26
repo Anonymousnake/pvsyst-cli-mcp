@@ -75,6 +75,16 @@ class ConflictImpactAndQuestionsTests(unittest.TestCase):
         self.assertEqual(len(top["impact_scenarios"]), 2)
         self.assertTrue(top["missing_documents"])
 
+        by_field = {question["field"]: question for question in report["questions"]}
+        self.assertEqual(by_field["ambiguous_capacity_kw"]["impact_rank"], 1)
+        self.assertEqual(by_field["available_area_m2"]["impact_rank"], 1)
+        self.assertEqual(by_field["tilt"]["impact_rank"], 5)
+        self.assertEqual(by_field["dc_wire_length_m"]["impact_rank"], 6)
+        indices = {question["field"]: index for index, question in enumerate(report["questions"])}
+        self.assertLess(indices["ambiguous_capacity_kw"], indices["tilt"])
+        self.assertLess(indices["available_area_m2"], indices["tilt"])
+        self.assertLess(indices["tilt"], indices["dc_wire_length_m"])
+
         summary = report["decision_summary"]
         for key in ("levels", "unresolved", "assumed_or_transcribed"):
             self.assertIn(key, summary)
@@ -205,20 +215,6 @@ class ConflictImpactAndQuestionsTests(unittest.TestCase):
         self.assertNotIn("design_min_temp_c", spec)
         fact = next(f for f in report["facts"] if f["id"] == report["resolved"]["design_min_temp_c"])
         self.assertEqual(fact["value"], -12.0)
-
-    def test_question_prioritization_orders_rank1_before_missing_tilt_and_dc_wire(self):
-        text = "Project capacity: 10 MW\nAvailable area: 18000 m2\n"
-        _, report = _resolve_and_brief([{"id": "brief", "kind": "assumption", "text": text}])
-        by_field = {q["field"]: q for q in report["questions"]}
-        indices = {q["field"]: idx for idx, q in enumerate(report["questions"])}
-
-        self.assertEqual(by_field["ambiguous_capacity_kw"]["impact_rank"], 1)
-        self.assertEqual(by_field["available_area_m2"]["impact_rank"], 1)
-        self.assertEqual(by_field["tilt"]["impact_rank"], 5)
-        self.assertEqual(by_field["dc_wire_length_m"]["impact_rank"], 6)
-        self.assertLess(indices["ambiguous_capacity_kw"], indices["tilt"])
-        self.assertLess(indices["available_area_m2"], indices["tilt"])
-        self.assertLess(indices["tilt"], indices["dc_wire_length_m"])
 
     def test_prioritize_questions_full_ladder_and_empty_case(self):
         report = {

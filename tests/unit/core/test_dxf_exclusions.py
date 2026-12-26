@@ -9,6 +9,7 @@ from pathlib import Path
 from pvsyst_auto.api.schemas import GroundLayoutRequest, SingleDesignRequest
 from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.project.variants import VariantStore
+from pvsyst_auto.scene._cad_coverage import AmbiguousDxfBoundaryError, merge_obstacles
 from pvsyst_auto.scene.cad_import import resolve_cad_synthesis_inputs
 from pvsyst_auto.scene.dome import build_dome_3d_shading, dome_footprint_depth_m
 from pvsyst_auto.scene.dxf_import import MAX_DXF_ENTITIES, parse_ascii_dxf
@@ -25,36 +26,7 @@ from pvsyst_auto.scene.tracker_layout import plan_tracker_polygon_layout
 from pvsyst_auto.workflows.design import prepare_design_project
 from pvsyst_auto.workflows.utility_validation import validate_utility_spec
 from tests._fixtures import init_full_workspace
-from tests.unit.core.test_bifacial_utility import UTILITY_OND, UTILITY_PAN, _FakeUtilityCLI
-from tests.unit.core.test_synthesize import MET_TEXT, SITE_TEXT
-
-
-def _design_spec(
-    project_name: str,
-    *,
-    scope: str,
-    target_kw: float,
-    ground_layout: dict,
-    tilt: float | None = 20.0,
-    azim: float | None = 0.0,
-) -> dict:
-    spec: dict = {
-        "scope": scope,
-        "new_project": project_name,
-        "year": 1990,
-        "sizing_mode": "auto_from_components",
-        "auto_sizing": {"capacity_tolerance_pct": 12.0},
-        "target_dc_kw": target_kw,
-        "module": {"file_name": "Bifi440.PAN"},
-        "inverter": {"file_name": "Inv50.OND"},
-        "weather": {"mode": "existing", "sit_name": "Geneva_MN90.SIT", "met_name": "Geneva_MN90_SYN.MET"},
-        "ground_layout": ground_layout,
-    }
-    if tilt is not None:
-        spec["tilt"] = tilt
-    if azim is not None:
-        spec["azimuth"] = azim
-    return spec
+from tests.unit.core.test_cad_pvc_dxf_import import CadWorkspace, _design_spec
 
 
 class ExclusionsUnitTests(unittest.TestCase):
@@ -125,12 +97,67 @@ class ExclusionsUnitTests(unittest.TestCase):
         self.assertEqual(subtract_exclusions_from_intervals([(0.0, 40.0)], [ex1, ex2], 5.0, 5.0), [(0.0, 10.0), (25.0, 40.0)])
 
 
+def _lwpoly(layer, points, *, elevation=None):
+    lines = ["0", "LWPOLYLINE", "8", layer, "90", str(len(points)), "70", "1"]
+    if elevation is not None:
+        lines.extend(["38", str(elevation)])
+    for east, north in points:
+        lines.extend(["10", f"{east:.4f}", "20", f"{north:.4f}"])
+    return "\n".join(lines)
+
+
+def _write_dxf(path: Path, entities: list[str]) -> str:
+    body = "\n".join(entities)
+    text = f"0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n6\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n{body}\n0\nENDSEC\n0\nEOF\n"
+    path.write_text(text, encoding="ascii")
+    return path.name
+
+
 class DxfBlocksAndCurvesTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.ws = init_full_workspace(Path(self._tmp.name))
         self.components = ComponentStore(self.ws)
+
+    def test_obstacle_overflow_63_64_65_and_inline_merge_rejects(self):
+        boundary = _lwpoly("BOUNDARY", [(0, 0), (200, 0), (200, 200), (0, 200)])
+        obstacles = [_lwpoly("OBSTACLE", [(left, 0), (left + 1, 0), (left + 1, 1), (left, 1)], elevation=5.0)
+                     for left in range(0, 2 * 65, 2)]
+
+        def parse(count):
+            name = _write_dxf(self.ws / "UserData" / f"obs_{count}.dxf", [boundary, *obstacles[:count]])
+            return parse_ascii_dxf(self.ws, name)
+
+        for count in (63, 64):
+            parsed = parse(count)
+            self.assertEqual(len(parsed["obstacles"]), count)
+            coverage = parsed["cad_coverage"]
+            self.assertEqual(coverage["candidate_obstacles"], count)
+            self.assertEqual(coverage["accepted_obstacles"], count)
+            self.assertEqual(coverage["fidelity"], "full")
+            if count == 64:
+                with self.assertRaisesRegex(ValueError, "exceed the maximum of 64"):
+                    merge_obstacles(parsed["obstacles"], [{"kind": "box", "name": "NeighborTower"}])
+        with self.assertRaisesRegex(ValueError, "exceed the maximum of 64"):
+            parse(65)
+
+    def test_multi_building_dxf_requires_explicit_selection_and_discloses_assumed_height(self):
+        name = _write_dxf(self.ws / "UserData" / "multi_bldg.dxf", [
+            _lwpoly("ROOF_A", [(0, 0), (40, 0), (40, 30), (0, 30)]),
+            _lwpoly("ROOF_B", [(60, 0), (100, 0), (100, 30), (60, 30)]),
+            _lwpoly("OBSTACLE", [(10, 10), (12, 10), (12, 12), (10, 12)]),
+        ])
+        with self.assertRaises(AmbiguousDxfBoundaryError) as ctx:
+            parse_ascii_dxf(self.ws, name)
+        self.assertEqual(ctx.exception.cad_coverage["boundary_selection_basis"], "ambiguous")
+        selected = parse_ascii_dxf(self.ws, name, dxf_layers={"boundary": ["ROOF_B"], "obstacles": ["OBSTACLE"]})
+        self.assertAlmostEqual(selected["site_area_m2"], 1200.0, places=1)
+        coverage = selected["cad_coverage"]
+        self.assertEqual(coverage["boundary_selection_basis"], "explicit_layer")
+        self.assertEqual(coverage["fidelity"], "reduced")
+        self.assertEqual(coverage["assumed_height_obstacles"], 1)
+        self.assertIn("obstacle_height_assumed", coverage["reduction_reasons"])
 
     def test_blocks_insert_transforms_layer0_inheritance_and_guards(self) -> None:
         dxf = "\n".join([
@@ -505,19 +532,7 @@ class DxfBlocksAndCurvesTests(unittest.TestCase):
         self.assertEqual(len(validate_exclusion_zones([l_shape])), 1)
 
 
-class ThreeScopeExclusionLayoutTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.ws = init_full_workspace(Path(self._tmp.name))
-        (self.ws / "Sites" / "Geneva_MN90.SIT").write_text(SITE_TEXT, encoding="utf-8")
-        (self.ws / "Meteo" / "Geneva_MN90_SYN.MET").write_text(MET_TEXT, encoding="utf-8")
-        (self.ws / "ComposPV" / "PVmodules" / "Bifi440.PAN").write_text(UTILITY_PAN, encoding="utf-8")
-        (self.ws / "ComposPV" / "Inverters" / "Inv50.OND").write_text(UTILITY_OND, encoding="utf-8")
-        self.components = ComponentStore(self.ws)
-        self.store = VariantStore(self.ws, self.components)
-        self.cli = _FakeUtilityCLI(self.ws, year=1990, nominal_dc_kw=52.80, use_sfi_writer=False)
-
+class ThreeScopeExclusionLayoutTests(CadWorkspace):
     def _assert_zero_table_overlap(
         self, tables: list[dict], excl_world: list[list[float]], *, scope: str, proj_depth: float | None = None,
     ) -> None:

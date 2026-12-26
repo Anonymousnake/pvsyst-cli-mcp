@@ -7,22 +7,9 @@ import json
 from pathlib import Path
 import zipfile
 
-from pvsyst_auto.engineering.comparison import build_project_handoff
 from pvsyst_auto.project.paths import project_name, safe_filename, variant_id, workspace_file
 from pvsyst_auto.results import fingerprint
 from pvsyst_auto.workflows._change_evidence import baseline_files, change_evidence, difference_table
-
-_asset_path = None
-_run_output_kinds = None
-_load_engineering_run = None
-
-def _bind_revision_dependencies(asset_path, output_kinds, load_run, handoff):
-    """Bind revision-owned validation helpers without importing revision back."""
-    global _asset_path, _run_output_kinds, _load_engineering_run, build_project_handoff
-    _asset_path = asset_path
-    _run_output_kinds = output_kinds
-    _load_engineering_run = load_run
-    build_project_handoff = handoff
 
 
 def _cell(value):
@@ -49,24 +36,28 @@ def _house_evidence(task):
     return evidence
 
 def _revision_context(task):
-    return {key: task[key] for key in ("roof_section_check", "roof_section", "inverter_limit", "inverter_output_check",
+    return {key: task[key] for key in ("ground_geometry_check", "roof_section_check", "roof_section", "inverter_limit", "inverter_output_check",
                                         "owner_settlement_check", "native_inverter_envelope",
                                         "wind_thermal_check", "recommendation_withheld", "quotation_withheld", "construction_withheld") if key in task}
 
 
-def _roof_summary(task):
-    check = task.get("roof_section_check")
+def _geometry_summary(task):
+    check = task.get("roof_section_check") or task.get("ground_geometry_check")
     if not check:
         return []
     status = check["status"]
-    decision = {"compliant": "仅核实本截面的限高和净距，不代表施工批准。",
+    decision = {"compliant": "仅核实所列截面的限高和净距，不代表施工批准。",
+                "verified": "仅核实地面棚架的排距和投影，不代表施工批准。",
                 "sensitivity_only": "仅限获准的隔离灵敏度分析，不可施工、选型或报价。"}.get(
                     status, "未核实符合要求，不可据此施工、选型或报价。")
-    return ["", "## 屋面截面复核", "", _cell(task["working_project"] + "/" + task["working_variant"]),
+    heading = "地面棚架几何复核" if "ground_geometry_check" in task else "屋面截面复核"
+    fields = ("orientation_id", "azimuth_deg", "source_tilt_deg", "native_tilt_deg", "high_edge_m", "max_high_edge_m",
+              "pitch_m", "projection_m", "clearance_m", "min_clearance_m", "source", "status")
+    return ["", "## " + heading, "", _cell(task["working_project"] + "/" + task["working_variant"]),
             "", f"**{_cell(status)}：{decision}**", "",
-            _table(("原倾角 (°)", "保存倾角 (°)", "高边 (m)", "限高 (m)", "水平投影 (m)", "净距 (m)", "最小净距 (m)"),
-                   [[check.get(field) for field in ("source_tilt_deg", "native_tilt_deg", "high_edge_m",
-                       "max_high_edge_m", "projection_m", "clearance_m", "min_clearance_m")]]),
+            _table(("坡面编号", "方位角 (°)", "原倾角 (°)", "保存倾角 (°)", "高边 (m)", "限高 (m)", "排距 (m)",
+                    "水平投影 (m)", "净距 (m)", "最小净距 (m)", "依据", "状态"),
+                   [[plane.get(field) for field in fields] for plane in check.get("planes", [check])]),
             *("- " + _cell(issue) for issue in check["issues"])]
 
 
@@ -97,7 +88,7 @@ def _summary(task, handoff, manifest_name, comparison=None, delivery_review_requ
              if changes else "本任务没有记录参数变更；以 inputs.md 中的实际保存输入为准。",
              "", "## 年度结果", "", _table(("指标", "原生结果汇总", "单位"), metric_rows) if metric_rows else "运行清单未提供上述年度指标。"]
     for run in roof_runs or [task]:
-        lines.extend(_roof_summary(run))
+        lines.extend(_geometry_summary(run))
     if storage:
         lines.extend(["", "电池充放电按原生电池侧导出量展示，不能直接当作AC侧功率限值；SOC采用0..1分数。"])
         if metrics.get("missing_metrics"): lines.append("未导出的指标保留未记录：" + _cell(metrics["missing_metrics"]) + "。")
@@ -148,7 +139,7 @@ def _inputs(handoff, task):
         *(("- " + _cell(item)) for item in list(task.get("warnings") or []) + list(handoff.get("review_items") or [])),
     ])
     if context := _revision_context(task):
-        lines.extend(_roof_summary(task))
+        lines.extend(_geometry_summary(task))
         lines.extend(["", "## 声明约束与复核依据", "", _json_block(context)])
     if task.get("operation") == "engineering_house":
         lines.extend(["", "## 住宅屋面映射、保存与重载证据", "", _json_block(_house_evidence(task)),
@@ -225,6 +216,8 @@ def _comparison_report(store, comparison_name, load_run):
     return report, files, data, bindings
 def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=True, comparison_name="", excel_name="", preview_html_name="", dxf_name="", sld_name="", engineering_audits=None, native_handover=False):
     """Export a bound native run and an optional recorded comparison without changing their review states."""
+    from .revision import _asset_path, build_project_handoff, load_engineering_run, run_output_kinds
+
     result = {"status": "blocked", "dry_run": dry_run, "issues": [], "included_files": [], "external_dependencies": [],
               "native_consumption_verified": False, "task_native_consumption_verified": False, "artifact": None}
     writing = False
@@ -249,7 +242,7 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
                 context = {}
 
                 def load_with_context(*args, **kwargs):
-                    run = _load_engineering_run(*args, **kwargs)
+                    run = load_engineering_run(*args, **kwargs)
                     context.update(_revision_context(run))
                     return run
 
@@ -262,12 +255,12 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
             if output.exists(): raise FileExistsError("Delivery already exists; use a new output_name")
             comparison, comparison_files, comparison_bytes = None, {}, None
             if comparison_name:
-                comparison, comparison_files, comparison_bytes, bindings = _comparison_report(store, comparison_name, _load_engineering_run)
+                comparison, comparison_files, comparison_bytes, bindings = _comparison_report(store, comparison_name, load_engineering_run)
                 primary = next((item for item in bindings if item["run_manifest_name"].casefold() == manifest_name.casefold()), None)
                 if primary is None: raise ValueError("The explicit comparison must include the requested primary native-run manifest")
                 task = primary["task"]
             else:
-                task = _load_engineering_run(store, manifest_name)
+                task = load_engineering_run(store, manifest_name)
                 bindings = [{"run_manifest_name": manifest_name, "project": task["working_project"], "variant": task["working_variant"],
                              "csv_name": Path(task["artifacts"]["csv"]).name, "label": task["working_project"] + "/" + task["working_variant"], "task": task}]
             result.update(_revision_context(task))
@@ -284,7 +277,7 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
                 if current["status"] == "blocked" or not _saved_inputs_match(current["saved"], handoff.get("saved")):
                     raise ValueError("Saved inputs differ from the run-time handoff; no mismatched delivery was created")
                 files = [("Projects", store._path(project)), ("Projects", store._path(project, variant)),
-                         *(("Results", _delivery_result_path(store, run["artifacts"][kind], "." + kind)) for kind in _run_output_kinds(run))]
+                         *(("Results", _delivery_result_path(store, run["artifacts"][kind], "." + kind)) for kind in run_output_kinds(run))]
                 files.extend(baseline_files(store, run, _delivery_result_path))
                 if definition := run.get("output_definition"):
                     sfi = workspace_file(store.workspace, "Models", definition["name"], ".SFI")
@@ -376,10 +369,12 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
                         before.pop("Results/" + prev_path.name, None)
                         omitted_red_artifacts.append(prev_path.name)
             differences = difference_table(bindings, _table, _cell)
-            roof_runs = [binding["task"] for binding in bindings if binding["task"].get("roof_section_check")]
+            roof_runs = [binding["task"] for binding in bindings
+                         if "roof_section_check" in binding["task"] or "ground_geometry_check" in binding["task"]]
             incomplete_assets = any(b["task"].get("component_inventory", {}).get("retrospective_evidence_incomplete") for b in bindings)
             review = (incomplete_assets or any(row["readback"] == "mismatch" for b in bindings for row in change_evidence(b["task"]))
-                      or any(run["roof_section_check"]["status"] != "compliant" for run in roof_runs)
+                      or any((run.get("roof_section_check") or run["ground_geometry_check"])["status"]
+                             not in ("compliant", "verified") for run in roof_runs)
                       or any(item["task"]["status"] == "needs_review" or item["task"]["input_handoff"].get("status") == "needs_review" for item in bindings)
                       or bool(comparison and (comparison["status"] == "needs_review" or comparison.get("review_items")))
                       or exporter_gate_blocked

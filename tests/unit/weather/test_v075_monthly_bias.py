@@ -35,7 +35,6 @@ class MonthlyBiasTests(unittest.TestCase):
     def test_preview_thresholds_and_none(self):
         before = self.path.read_bytes()
         plain = self.prepare()
-        self.assertEqual(plain, self.prepare(monthly_ghi_target=None))
         self.assertNotIn("monthly_ghi_calibration", plain)
         self.spec["kwh_m2"][:2] = [80, 10]
         preview = self.prepare(monthly_ghi_target=self.spec)

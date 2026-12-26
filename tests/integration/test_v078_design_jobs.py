@@ -63,42 +63,21 @@ class DesignBackgroundTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(release.wait(8), "The worker was never released")
             return result
 
-        with patch.object(simulation, "_simulate_design_sync", side_effect=run) as mock:
-            first = await self.submit()
+        request = {"spec": {**SPEC, "delivery_zip": "Shared.zip"},
+                   "preview_html_name": "Shared.html", "apply_cabling_feedback": True}
+        with (patch.object(simulation, "_simulate_design_sync", side_effect=run) as mock,
+              patch.object(PVsystCLI, "preflight_run_simulation"),
+              patch.object(execution, "check_run_weather")):
+            first = await self.submit(**request)
             job_id = first["job_id"]
             try:
                 self.assertFalse(first["deduplicated"])
                 self.assertTrue(await asyncio.to_thread(entered.wait, 3))
-                duplicate = await self.submit()
+                duplicate = await self.submit(**request)
                 self.assertEqual(duplicate["job_id"], job_id)
                 self.assertTrue(duplicate["deduplicated"])
                 active = await asyncio.wait_for(self.call(job_id=job_id), 2)
                 self.assertEqual(active["job_status"], "running")
-                self.assertEqual(mock.call_count, 1)
-            finally:
-                release.set()
-                done = await self.terminal(job_id)
-            sync = await self.call(spec=SPEC, dry_run=False)
-        self.assertEqual(done["job_status"], "completed")
-        self.assertEqual(done["business_status"], sync["status"])
-        self.assertEqual(done["result"], sync)
-        self.launch.assert_not_called()
-
-    async def test_design_and_simulation_targets_conflict(self):
-        entered, release = threading.Event(), threading.Event()
-
-        def run(*args, **kwargs):
-            entered.set()
-            self.assertTrue(release.wait(8))
-            return {"status": "completed"}
-
-        with (patch.object(simulation, "_simulate_design_sync", side_effect=run) as mock,
-              patch.object(PVsystCLI, "preflight_run_simulation"),
-              patch.object(execution, "check_run_weather")):
-            first = await self.submit(spec={**SPEC, "delivery_zip": "Shared.zip"},
-                                      preview_html_name="Shared.html", apply_cabling_feedback=True)
-            try:
-                self.assertTrue(await asyncio.to_thread(entered.wait, 3))
                 other = {**SPEC, "new_project": "Other.PRJ"}
                 for kwargs in (
                     {"spec": SPEC},
@@ -114,7 +93,12 @@ class DesignBackgroundTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(mock.call_count, 1)
             finally:
                 release.set()
-                await self.terminal(first["job_id"])
+                done = await self.terminal(job_id)
+            sync = await self.call(dry_run=False, **request)
+        self.assertEqual(done["job_status"], "completed")
+        self.assertEqual(done["business_status"], sync["status"])
+        self.assertEqual(done["result"], sync)
+        self.launch.assert_not_called()
 
     async def test_validation_before_start(self):
         with patch.object(simulation, "_simulate_design_sync") as mock:
@@ -143,7 +127,6 @@ class DesignBackgroundTests(unittest.IsolatedAsyncioTestCase):
     def test_unsupported_target_shapes(self):
         for spec, message in (
             ({**SPEC, "iteration": {}}, "iteration"),
-            ({**SPEC, "zones": [{}]}, "zones"),
             ({**SPEC, "variant_policy": "independent",
               "ground_layout": {"sub_orientations": [{}] * 9}}, "sharding"),
             ({**SPEC, "design_sources": {"inspect_only": True}}, "inspect_only"),

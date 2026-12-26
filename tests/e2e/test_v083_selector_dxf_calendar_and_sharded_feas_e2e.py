@@ -2,31 +2,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-import os
 from pathlib import Path
 import unittest
-from unittest.mock import patch
 
 from openpyxl import load_workbook
 
-from tests.e2e import test_mcp_full_workflows_e2e as workflows
-
-
-def _lwpolyline_dxf(layer: str, points: list[tuple[float, float]]) -> str:
-    lines = ["0", "LWPOLYLINE", "8", layer, "90", str(len(points)), "70", "1"]
-    for x, y in points:
-        lines.extend(["10", f"{x:.4f}", "20", f"{y:.4f}"])
-    return "\n".join(lines)
-
-
-def _write_gable_dxf(path: Path) -> None:
-    entities = "\n".join([
-        _lwpolyline_dxf("ROOF_EAST", [(16.0, 0.0), (32.0, 0.0), (32.0, 24.0), (16.0, 24.0)]),
-        _lwpolyline_dxf("ROOF_EAST", [(22.0, 10.0), (26.0, 10.0), (26.0, 14.0), (22.0, 14.0)]),
-        _lwpolyline_dxf("ROOF_WEST", [(0.0, 0.0), (16.0, 0.0), (16.0, 24.0), (0.0, 24.0)]),
-    ])
-    dxf = f"0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n6\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n{entities}\n0\nENDSEC\n0\nEOF\n"
-    path.write_text(dxf, encoding="ascii")
+from tests.e2e._native import NativeWorkflowCase, write_gable_dxf
 
 
 def _write_daytime_peak_load_csv(path: Path, year: int = 1990) -> None:
@@ -45,55 +26,15 @@ def _write_daytime_peak_load_csv(path: Path, year: int = 1990) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-class RealV083SelectorDxfCalendarAndShardedFeasE2E(unittest.TestCase):
-    _restore_inis = workflows.RealMcpServerWorkflowsE2E._restore_inis
-
-    def setUp(self):
-        setup = workflows.RealMcpServerWorkflowsE2E.setUp
-        if os.getenv("PVSYST_CLI") and not (os.getenv("PVSYST_E2E_CLI") or os.getenv("PVSYST_CONTRACT_CLI")):
-            with patch.dict(os.environ, PVSYST_E2E_CLI=os.environ["PVSYST_CLI"]):
-                setup(self)
-        else:
-            setup(self)
-
-        from pvsyst_auto.api.runtime import Runtime, ServerConfig, current_runtime
-
-        runtime = Runtime(ServerConfig(
-            cli_path=self.cli, workspace=self.ws,
-            builtin_components=self.dataro / "ComposPV",
-        ))
-        self.addCleanup(current_runtime.reset, current_runtime.set(runtime))
-        self.client = runtime.client()
-
-    def _seed_pan_ond(self) -> tuple[str, str]:
-        from pvsyst_auto.components.single_diode import synthesize_ond_from_datasheet, synthesize_pan_from_datasheet
-
-        pan_txt = synthesize_pan_from_datasheet(
-            manufacturer="E2E", model="Mod550V83", pnom_w=550.0, vmp_v=41.8, imp_a=13.16,
-            voc_v=49.8, isc_a=13.95, width_m=1.134, height_m=2.278, depth_m=0.030,
-            n_cells_s=72, n_cells_p=2, vmax_iec_v=1500.0,
-        )[0]
-        ond_txt = synthesize_ond_from_datasheet(
-            manufacturer="E2E", model="Inv50V83", pnom_ac_kw=50.0, pmax_ac_kw=50.0,
-            vmpp_min_v=200.0, vmpp_max_v=950.0, vabs_max_v=1100.0,
-            nb_mppt=4, nb_inputs=8, idc_max_a=120.0, effic_max_pct=98.5, effic_euro_pct=98.1,
-        )[0]
-        pan_dir = self.ws / "ComposPV" / "PVModules"
-        ond_dir = self.ws / "ComposPV" / "Inverters"
-        pan_dir.mkdir(parents=True, exist_ok=True)
-        ond_dir.mkdir(parents=True, exist_ok=True)
-        (pan_dir / "Mod550_v083.PAN").write_text(pan_txt, encoding="utf-8")
-        (ond_dir / "Inv50_v083.OND").write_text(ond_txt, encoding="utf-8")
-        return "Mod550_v083.PAN", "Inv50_v083.OND"
-
+class RealV083SelectorDxfCalendarAndShardedFeasE2E(NativeWorkflowCase):
     def test_v083_dxf_gable_selector_with_calendar_load_and_demand_charge_e2e(self):
         from pvsyst_auto.api.engineering import pvsyst_compare_design_options
         from pvsyst_auto.api.schemas_design import DesignOptionsRequest
 
-        pan_name, ond_name = self._seed_pan_ond()
+        pan_name, ond_name = self.seed_components("v083", "V83")
         user_data = self.ws / "UserData"
         user_data.mkdir(parents=True, exist_ok=True)
-        _write_gable_dxf(user_data / "v083_gable.dxf")
+        write_gable_dxf(user_data / "v083_gable.dxf")
         _write_daytime_peak_load_csv(user_data / "v083_load.csv", year=1990)
 
         spec = DesignOptionsRequest(
@@ -173,7 +114,7 @@ class RealV083SelectorDxfCalendarAndShardedFeasE2E(unittest.TestCase):
     def test_v083_sharded_feasibility_study_zone_breakdown_e2e(self):
         from pvsyst_auto.api.engineering import FeasibilityStudyRequest, pvsyst_run_feasibility_study
 
-        pan_name, ond_name = self._seed_pan_ond()
+        pan_name, ond_name = self.seed_components("v083", "V83")
         spec = FeasibilityStudyRequest.model_validate({
             "study_name": "V083ShardedFeas",
             "design": {

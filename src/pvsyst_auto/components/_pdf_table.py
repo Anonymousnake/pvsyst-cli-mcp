@@ -92,10 +92,7 @@ def _compact_layout_line(raw_line: str) -> str:
         return _DOUBLE_SPACE.sub(" ", line)
     gaps = [len(m.group(0)) for m in _WIDE_GAP.finditer(line)]
     chunks = [_DOUBLE_SPACE.sub(" ", part.strip()) for part in _WIDE_GAP.split(line)]
-    chunks = [c for c in chunks if c]
-    if len(chunks) < 2:
-        return chunks[0] if chunks else ""
-    chunks = _merge_split_units(chunks)
+    chunks = _merge_split_units([chunk for chunk in chunks if chunk])
     if len(chunks) < 2:
         return chunks[0]
     if _looks_like_justified_prose(chunks, gaps):
@@ -107,17 +104,11 @@ def _compact_layout_line(raw_line: str) -> str:
 def _compact_layout_page(text: str) -> str:
     clean = _sanitize_control_chars(text)
     out: list[str] = []
-    prev_blank = True
     for raw_line in clean.splitlines():
         compacted = _compact_layout_line(raw_line)
-        if not compacted:
-            if not prev_blank:
-                out.append("")
-                prev_blank = True
-            continue
-        out.append(compacted)
-        prev_blank = False
-    while out and not out[-1]:
+        if compacted or (out and out[-1]):
+            out.append(compacted)
+    if out and not out[-1]:
         out.pop()
     return "\n".join(out)
 
@@ -128,10 +119,7 @@ def _extract_page_text(page: Any) -> tuple[str, bool]:
         layout_text = page.extract_text(extraction_mode="layout") or ""
     except TypeError:
         return (page.extract_text() or ""), False
-    try:
-        plain_text = page.extract_text() or ""
-    except Exception:
-        plain_text = ""
+    plain_text = page.extract_text() or ""
     if _alnum_count(layout_text) < _alnum_count(plain_text):
         return plain_text, False
     return layout_text, True
@@ -150,18 +138,18 @@ def extract_pdf_layout_text(path: Path, max_pages: int = 20) -> tuple[str, dict[
     page_texts: list[str] = []
     page_alnum_counts: list[int] = []
     page_char_counts: list[int] = []
-    used_layout_flags: list[bool] = []
+    any_layout = False
     for i in range(pages_parsed):
         raw_text, used_layout = _extract_page_text(reader.pages[i])
         compacted = _compact_layout_page(raw_text)
         page_texts.append(compacted)
         page_alnum_counts.append(_alnum_count(compacted))
         page_char_counts.append(len(compacted))
-        used_layout_flags.append(used_layout)
+        any_layout |= used_layout
 
     joined = "\n\n".join(page_texts)
     meta: dict[str, Any] = {
-        "extraction_mode": "layout" if any(used_layout_flags) else "default",
+        "extraction_mode": "layout" if any_layout else "default",
         "pages": n_pages,
         "pages_parsed": pages_parsed,
         "page_alnum_counts": page_alnum_counts,
@@ -212,7 +200,7 @@ def _trim_at_newline(text: str, budget: int) -> str:
 
 
 def _window_large_page(page: str, budget: int, *, model: str | None, excerpts: tuple[str, ...]) -> str:
-    anchors = [page.find(ex) for ex in excerpts if ex and page.find(ex) >= 0]
+    anchors = [position for ex in excerpts if ex and (position := page.find(ex)) >= 0]
     if model and model.strip():
         pos = page.casefold().find(model.strip().casefold())
         if pos >= 0:
@@ -223,8 +211,6 @@ def _window_large_page(page: str, budget: int, *, model: str | None, excerpts: t
     if start > 0:
         nl = page.find("\n", max(0, start - 200), start + 1)
         start = (nl + 1) if nl >= 0 else start
-    if len(page) - start <= budget:
-        return page[start:]
     return _trim_at_newline(page[start:], budget)
 
 
@@ -256,7 +242,6 @@ def prioritize_pdf_text(
     if not chosen:
         best_idx = scored[0][0]
         chosen[best_idx] = _window_large_page(pages[best_idx], max_chars, model=model, excerpts=excerpts)
-        used = len(chosen[best_idx])
     else:
         remaining = max_chars - used - 2
         if remaining >= 256:

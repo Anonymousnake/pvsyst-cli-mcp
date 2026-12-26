@@ -193,7 +193,6 @@ class TestV044SchemaCompaction(unittest.TestCase):
                 _SCHEMA_CATALOG.pop("_TestRecB", None)
 
     def test_profiles_resources_error_codes_determinism_and_prompt_awareness(self) -> None:
-        self.assertEqual(len(CORE_TOOL_NAMES), 12)
         self.assertEqual(resolve_tool_groups("core"), ("core",))
         self.assertEqual(tool_names_for_groups(("core",)), CORE_TOOL_NAMES)
         with self.assertRaises(ValueError):
@@ -204,13 +203,8 @@ class TestV044SchemaCompaction(unittest.TestCase):
         all_srv = create_mcp_server("all")
 
         async def _check() -> None:
-            for srv, expected_count, max_wire_bytes in (
-                (core_srv, 12, 32_000),
-                (def_srv, 24, 55_000),
-                (all_srv, 34, 75_000),
-            ):
+            for srv, max_wire_bytes in ((core_srv, 32_000), (all_srv, 75_000)):
                 tools = await srv.list_tools()
-                self.assertEqual(len(tools), expected_count)
                 wire = json.dumps(
                     [t.model_dump(by_alias=True, exclude_none=True) for t in tools],
                     ensure_ascii=False,

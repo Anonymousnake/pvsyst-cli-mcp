@@ -44,9 +44,7 @@ def heading_power(value: str) -> float | None:
 def heading_model(value: str) -> str | None:
     candidates = [candidate for candidate in _MODEL.findall(value)
                   if not _ROLE_TOKEN.fullmatch(candidate) and not _UNIT_TOKEN.fullmatch(candidate)]
-    if not candidates:
-        return None
-    return max(candidates, key=lambda item: ("-" in item or "." in item, len(item)))
+    return max(candidates, key=lambda item: ("-" in item or "." in item, len(item)), default=None)
 
 
 def _family_text(value: str, model: str | None, power: float | None, maker: str | None) -> str:
@@ -68,9 +66,7 @@ def parse_heading(value: str, maker: str | None = None) -> PanHeading:
 
 
 def requested_identity(model: str | None, maker: str | None = None) -> PanHeading:
-    value = str(model or "").strip()
-    parsed = parse_heading(value, maker)
-    return parsed
+    return parse_heading((model or "").strip(), maker)
 
 
 def heading_candidate(value: str) -> bool:
@@ -106,15 +102,17 @@ def resolve_pan_heading(
     if target_power is not None:
         target_power = float(target_power)
     parsed = [parse_heading(heading, maker) for heading in headings]
+    target_model = normalize_heading(target.model) if target.model else None
+    family_tokens = [token for token in target.family.split() if len(token) > 1]
     candidates: list[int] = []
     conflicts: list[str] = []
     for index, heading in enumerate(parsed):
-        if target.model and heading.model and normalize_heading(target.model) != normalize_heading(heading.model):
-            continue
-        if target.model and not heading.model and normalize_heading(target.model) not in normalize_heading(heading.raw):
-            continue
-        if target.family:
-            family_tokens = [token for token in target.family.split() if len(token) > 1]
+        if target_model:
+            if heading.model and target_model != normalize_heading(heading.model):
+                continue
+            if not heading.model and target_model not in normalize_heading(heading.raw):
+                continue
+        if family_tokens:
             candidate_text = normalize_heading(heading.raw + " " + context_text)
             if any(token not in candidate_text for token in family_tokens):
                 continue
@@ -128,24 +126,14 @@ def resolve_pan_heading(
         candidates.append(index)
     if conflicts:
         return PanColumnResolution(None, None, target_power, tuple(candidates), tuple(conflicts))
-    if not candidates:
-        if target_power is None and len(headings) > 1:
-            issue = "Nominal power is absent; sibling PAN columns cannot be distinguished"
-        elif target_power is None:
-            issue = "Nominal power is absent from the selected PAN column"
-        else:
-            issue = f"No PAN column matches nominal power {target_power:g} W"
-        return PanColumnResolution(None, None, target_power, (), (issue,))
-    if target_power is None and len(candidates) > 1:
-        return PanColumnResolution(
-            None,
-            None,
-            target_power,
-            tuple(candidates),
-            ("Nominal power is absent; sibling PAN columns cannot be distinguished",),
-        )
     if len(candidates) != 1:
-        issue = "Duplicate or conflicting PAN columns match the requested model and nominal power"
+        if target_power is None:
+            issue = ("Nominal power is absent; sibling PAN columns cannot be distinguished" if len(headings) > 1
+                     else "Nominal power is absent from the selected PAN column")
+        elif not candidates:
+            issue = f"No PAN column matches nominal power {target_power:g} W"
+        else:
+            issue = "Duplicate or conflicting PAN columns match the requested model and nominal power"
         return PanColumnResolution(None, None, target_power, tuple(candidates), (issue,))
     index = candidates[0]
     return PanColumnResolution(index, parsed[index].raw, target_power, tuple(candidates), ())

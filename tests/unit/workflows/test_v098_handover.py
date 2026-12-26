@@ -40,12 +40,7 @@ def annual(year=2023, step=60):
     return "".join(lines).encode("utf-8-sig")
 
 
-class HandoverTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.hourly = annual()
-        cls.half_hourly = annual(2024, 30)
-
+class ArchiveFixture(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -88,6 +83,13 @@ class HandoverTests(unittest.TestCase):
             inputs["weather_manifest"] = {"sha256": self.source_hash, "raw": "RESTRICTED-METADATA"}
             result["design_facts"] = {"binding_sha256": self.design_hash, "text": "RESTRICTED-ORIGINAL"}
         return result
+
+
+class HandoverTests(ArchiveFixture):
+    @classmethod
+    def setUpClass(cls):
+        cls.hourly = annual()
+        cls.half_hourly = annual(2024, 30)
 
     def greenfield(self, result, *, house=False, dry_run=False, scope=None):
         spec = {"year": result["year"], "losses": {"dc_wiring_loss_pct": 1.25}}
@@ -186,6 +188,11 @@ class HandoverTests(unittest.TestCase):
                     self.assertEqual(response["handover_scope"], summary)
                     self.assertEqual(planned["handover_scope"], summary)
                     self.assertEqual(summary["monthly_ac"], "included")
+                    if not sources:
+                        engineering = json.loads(package.read("engineering/summary.json"))["engineering_summary"]
+                        assumptions = json.loads(package.read("engineering/assumptions.json"))["assumptions_and_gaps"]
+                        self.assertNotIn("design_facts_summary", engineering)
+                        self.assertEqual(assumptions["design_facts"], {})
                     self.assertEqual(package.read("Results/Run.pdf"), self.files["Results/Run.pdf"])
                     self.assertFalse(any(name.endswith("Unbound.csv") for name in package.namelist()))
                     documents = {path: package.read(path) for path in (SCOPE, MONTHLY)}

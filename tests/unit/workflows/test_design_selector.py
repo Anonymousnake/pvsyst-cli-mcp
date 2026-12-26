@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import functools
-import json
 import tempfile
 import unittest
 from datetime import datetime, timedelta
@@ -73,13 +72,10 @@ def _design_selector_csv_body(dc_kw: float, pr: float, sp_scale: float, has_shd_
     if has_shd_elec:
         day_tail += f";{round(shd_day * 0.5, 3)}"
         night_tail += ";0.0"
-    rows: list[str] = []
-    dt = datetime(2024, 1, 1)
-    end = datetime(2025, 1, 1)
-    while dt < end:
-        rows.append(f"{dt:%d/%m/%y %H:%M};{day_tail if 8 <= dt.hour <= 16 else night_tail}")
-        dt += timedelta(hours=1)
-    return "\n".join(rows) + "\n"
+    hours = [f"{hour:02}:00;{day_tail if 8 <= hour <= 16 else night_tail}\n" for hour in range(24)]
+    start = datetime(2024, 1, 1)
+    dates = ((start + timedelta(days=offset)).strftime("%d/%m/%y") for offset in range(366))
+    return "".join(f"{date} {hour}" for date in dates for hour in hours)
 
 
 class _DesignSelectorCli(FakeCliBase):
@@ -150,6 +146,14 @@ class _DesignSelectorCli(FakeCliBase):
         return {"returncode": 0, "warnings": [], "stdout": "OK", "stderr": ""}
 
 
+def _selector_workspace(tmp: str, cli_type=_DesignSelectorCli, *, existing_weather=True):
+    ws = init_workspace(Path(tmp).resolve() / "PVsyst8.1_Data")
+    _write_pan_and_ond(ws)
+    if existing_weather:
+        _write_site_and_met(ws)
+    return ws, cli_type(ws), VariantStore(ws, components=ComponentStore(ws))
+
+
 def _base_spec(*, site: dict, **overrides) -> dict:
     spec = {
         "project_prefix": "SelSite",
@@ -174,11 +178,7 @@ def _base_spec(*, site: dict, **overrides) -> dict:
 class DesignSelectorTests(unittest.TestCase):
     def test_compare_three_architectures_site_polygon_and_report(self):
         with tempfile.TemporaryDirectory() as tmp:
-            ws = init_workspace(Path(tmp) / "PVsyst8.1_Data")
-            _write_pan_and_ond(ws)
-            _write_site_and_met(ws)
-            cli = _DesignSelectorCli(ws)
-            store = VariantStore(ws, components=ComponentStore(ws))
+            ws, cli, store = _selector_workspace(tmp)
 
             spec = _base_spec(
                 site={"site_polygon": [[0, 0], [160, 0], [160, 90], [0, 90]], "setback_m": 2.0, "latitude_deg": 32.0},
@@ -222,11 +222,8 @@ class DesignSelectorTests(unittest.TestCase):
 
     def test_dxf_dimensions_and_area_site_inputs_and_shared_remote_weather_once(self):
         with tempfile.TemporaryDirectory() as tmp:
-            ws = init_workspace(Path(tmp) / "PVsyst8.1_Data")
-            _write_pan_and_ond(ws)
+            ws, cli, store = _selector_workspace(tmp, existing_weather=False)
             _write_simple_dxf(ws / "UserData" / "parcel.dxf")
-            cli = _DesignSelectorCli(ws)
-            store = VariantStore(ws, components=ComponentStore(ws))
 
             with (
                 mock.patch("pvsyst_auto.workflows.design_selector.download_weather") as m_dl,
@@ -252,6 +249,8 @@ class DesignSelectorTests(unittest.TestCase):
                     weather={"mode": "open_meteo", "latitude": 48.1, "longitude": 11.5},
                     include_density_variants=False,
                     architectures=["ground_sheds", "ground_tracker", "ground_dome"],
+                    rank_by="lcoe",
+                    report={"output_name": "LcoeRank.html"},
                 )
                 res = compare_design_options(cli, store, spec=dxf_spec, dry_run=False, confirm=True)
                 self.assertIn(res["status"], ("completed", "needs_review"), res)
@@ -260,6 +259,9 @@ class DesignSelectorTests(unittest.TestCase):
                 self.assertEqual(m_dl.call_count, 1)
                 self.assertEqual(m_prep.call_count, 1)
                 self.assertEqual(len(cli.simulated), 3)
+                winner = res["recommended_design"]["label"]
+                self.assertEqual(winner, res["comparison_table"][0]["label"])
+                self.assertIn(winner, (ws / "Results" / "LcoeRank.html").read_text(encoding="utf-8"))
 
             # Dimensions & area dry-run normalization checks
             _write_site_and_met(ws)
@@ -281,11 +283,7 @@ class DesignSelectorTests(unittest.TestCase):
 
     def test_reject_overflow_policy_constraints_and_budget_cap(self):
         with tempfile.TemporaryDirectory() as tmp:
-            ws = init_workspace(Path(tmp) / "PVsyst8.1_Data")
-            _write_pan_and_ond(ws)
-            _write_site_and_met(ws)
-            cli = _DesignSelectorCli(ws)
-            store = VariantStore(ws, components=ComponentStore(ws))
+            _, cli, store = _selector_workspace(tmp)
 
             # Reject mode with tight grid_ac_limit -> all oversized candidates rejected cleanly
             rej_ac = compare_design_options(
@@ -343,17 +341,13 @@ class DesignSelectorTests(unittest.TestCase):
                     custom_candidates=[{"label": f"C{i}", "architecture": "ground_sheds"} for i in range(13)],
                 )
             )
-        with tempfile.TemporaryDirectory() as tmp:
-            ws = init_workspace(Path(tmp) / "PVsyst8.1_Data")
-            res = compare_design_options(
-                _DesignSelectorCli(ws), VariantStore(ws, components=ComponentStore(ws)),
-                spec=_base_spec(site={"site_area_m2": 5000.0}),
-                dry_run=False, confirm=False,
-            )
-            self.assertEqual(res["status"], "blocked")
-            self.assertIn("confirm=true", res["issues"][0])
+        res = compare_design_options(
+            None, None, spec=_base_spec(site={"site_area_m2": 5000.0}), dry_run=False, confirm=False,
+        )
+        self.assertEqual(res["status"], "blocked")
+        self.assertIn("confirm=true", res["issues"][0])
 
-    def test_codex_round1_regressions(self):
+    def test_selector_preflight_and_report_edge_cases(self):
         from pvsyst_auto.workflows.design_selector import _factor_regular_3d_grid
 
         # Parcel bounds strictly enforced by _factor_regular_3d_grid
@@ -365,11 +359,7 @@ class DesignSelectorTests(unittest.TestCase):
         )
 
         with tempfile.TemporaryDirectory() as tmp:
-            ws = init_workspace(Path(tmp) / "PVsyst8.1_Data")
-            _write_pan_and_ond(ws)
-            _write_site_and_met(ws)
-            cli = _DesignSelectorCli(ws)
-            store = VariantStore(ws, components=ComponentStore(ws))
+            ws, cli, store = _selector_workspace(tmp)
 
             # 1) "prepared" weather status accepted + fetch_horizon preserved
             with (
@@ -386,17 +376,23 @@ class DesignSelectorTests(unittest.TestCase):
                 m_prep.side_effect = lambda c, *, csv_name, year, sit_name, met_name, **kw: (
                     _write_site_and_met(ws, sit_name, met_name) or {"status": "prepared", "artifacts": {}, "warnings": []}
                 )
-                w_res = compare_design_options(
+                null_irr = compare_design_options(
                     cli, store, dry_run=False, confirm=True,
                     spec=_base_spec(
-                        project_prefix="PrepW",
+                        project_prefix="NullIrr",
                         site={"site_dimensions_m": {"length_m": 120.0, "width_m": 80.0}},
                         architectures=["ground_sheds"], include_density_variants=False,
                         weather={"mode": "open_meteo", "latitude": 48.1, "longitude": 11.5, "fetch_horizon": True},
+                        tariff={"mode": "feed_in", "feed_in_tariff": 0.0},
+                        rank_by="irr",
+                        report={"output_name": "NullIrr.html"},
                     ),
                 )
-                self.assertIn(w_res["status"], ("completed", "needs_review"), w_res)
-                self.assertEqual(len(w_res["comparison_table"]), 1)
+                self.assertIn(null_irr["status"], ("completed", "needs_review"), null_irr)
+                self.assertEqual(len(null_irr["comparison_table"]), 1)
+                self.assertIsNone(null_irr["recommended_design"])
+                self.assertIsNone(null_irr["comparison_table"][0]["rank"])
+                self.assertIn("<td>—</td>", (ws / "Results" / "NullIrr.html").read_text(encoding="utf-8"))
 
             # 2) Order-independent preflight rejects Dome+bifacial while keeping Sheds ready, and strips label whitespace
             bif_pan = synthesize_pan_from_datasheet(
@@ -424,22 +420,6 @@ class DesignSelectorTests(unittest.TestCase):
                 self.assertEqual([c["label"] for c in ord_dry["candidates"]], ["Clean_Sheds"])
                 self.assertEqual(ord_dry["rejected_candidates"][0]["code"], "PREFLIGHT_BLOCKED")
 
-            # 3) rank_by="lcoe" propagates to HTML best_scenario AND report failure keeps comparison_table with needs_review
-            lcoe_res = compare_design_options(
-                cli, store, dry_run=False, confirm=True,
-                spec=_base_spec(
-                    project_prefix="LcoeRank",
-                    site={"site_dimensions_m": {"length_m": 120.0, "width_m": 80.0}},
-                    architectures=["ground_sheds", "ground_tracker"], include_density_variants=False,
-                    rank_by="lcoe",
-                    report={"output_name": "LcoeRank.html"},
-                ),
-            )
-            self.assertIn(lcoe_res["status"], ("completed", "needs_review"), lcoe_res)
-            self.assertEqual(lcoe_res["recommended_design"]["label"], lcoe_res["comparison_table"][0]["label"])
-            html_txt = (ws / "Results" / "LcoeRank.html").read_text(encoding="utf-8")
-            self.assertIn(lcoe_res["recommended_design"]["label"], html_txt)
-
             write_utf8_crlf(ws / "Results" / "AlreadyExists.html", "<html>existing</html>")
             rep_err = compare_design_options(
                 cli, store, dry_run=False, confirm=True,
@@ -453,23 +433,6 @@ class DesignSelectorTests(unittest.TestCase):
             self.assertEqual(rep_err["status"], "needs_review", rep_err)
             self.assertEqual(len(rep_err["comparison_table"]), 1)
             self.assertEqual(rep_err["report"]["status"], "failed")
-
-            # 4) Null winner if IRR is undefined -> ranked rows show em-dash instead of #1 in HTML
-            null_irr = compare_design_options(
-                cli, store, dry_run=False, confirm=True,
-                spec=_base_spec(
-                    project_prefix="NullIrr",
-                    site={"site_dimensions_m": {"length_m": 120.0, "width_m": 80.0}},
-                    architectures=["ground_sheds"], include_density_variants=False,
-                    tariff={"mode": "feed_in", "feed_in_tariff": 0.0},
-                    rank_by="irr",
-                    report={"output_name": "NullIrr.html"},
-                ),
-            )
-            self.assertIn(null_irr["status"], ("completed", "needs_review"), null_irr)
-            self.assertIsNone(null_irr["recommended_design"])
-            self.assertIsNone(null_irr["comparison_table"][0]["rank"])
-            self.assertIn("<td>—</td>", (ws / "Results" / "NullIrr.html").read_text(encoding="utf-8"))
 
             # 5) Invalid economics (tou without tou_schedule) blocked BEFORE running any simulation
             pre_calls = len(cli.simulated)
@@ -519,7 +482,6 @@ class DesignSelectorTests(unittest.TestCase):
             self.assertEqual(max_col_res["status"], "ready", max_col_res)
 
             from pvsyst_auto.scene.exclusions import usable_rects_for_parcel
-            from pvsyst_auto.workflows.design_selector import _factor_regular_3d_grid
             from pvsyst_auto.workflows.report import generate_report
             import time
 
@@ -578,13 +540,12 @@ class DesignSelectorTests(unittest.TestCase):
             self.assertEqual(rot45["status"], "ready", rot45)
 
             # 9) Tied annual_yield_kwh in generate_report keeps First scenario at #1 even when Second has better NPV
-            csv1 = (ws / "Results" / "LcoeRank_01_Sheds_Standard_annual_2024.csv")
-            write_utf8_crlf(ws / "Results" / "TieA.csv", csv1.read_text(encoding="utf-8-sig"))
-            write_utf8_crlf(ws / "Results" / "TieB.csv", csv1.read_text(encoding="utf-8-sig"))
+            csv1 = ws / "Results" / "NullIrr_01_Sheds_Standard_annual_2024.csv"
+            (ws / "Results" / "TieB.csv").write_bytes(csv1.read_bytes())
             tie_rep = generate_report(
                 workspace=ws, store=store, output_name="TieYield.html", title="Tie Check",
                 scenarios=[
-                    {"label": "First", "csv_name": "TieA.csv", "installed_dc_kw": 500.0, "capex_total": 2000000.0, "annual_opex": 10000.0},
+                    {"label": "First", "csv_name": csv1.name, "installed_dc_kw": 500.0, "capex_total": 2000000.0, "annual_opex": 10000.0},
                     {"label": "Second", "csv_name": "TieB.csv", "installed_dc_kw": 500.0, "capex_total": 1000000.0, "annual_opex": 5000.0},
                 ],
                 financial={"currency": "USD", "project_life_years": 25, "discount_rate_pct": 6.5},

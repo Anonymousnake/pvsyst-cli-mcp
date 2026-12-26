@@ -133,19 +133,21 @@ def _fixed_tilt(parameters):
     values = orientations[0].get("values") or {}
     if values.get("FieldType") != "FixedPlane" or any(values.get(flag, "False") != "False" for flag in _AVERAGING):
         return math.nan
-    value = values.get("FieldTilt")
-    if _angle(value):
+    tilt = _native_number(values.get("FieldTilt"))
+    return tilt if 0 <= tilt <= 90 else math.nan
+
+
+def _native_number(value):
+    if _number(value):
         return value
     if isinstance(value, str) and re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)", value):
         angle = float(value)
-        if _angle(angle) and Decimal(value) == Decimal(str(angle)):
+        if Decimal(value) == Decimal(str(angle)):
             return angle
     return math.nan
 
 
-def preflight_revision_constraints(record, parameters, changes, *, source_handoff, blocks, roof_section,
-                                   sensitivity_authorization, inverter_limit, owner_settlement=None):
-    """Bind constraints after the shared preflight has verified an unused, isolated project."""
+def bind_revision_limits(record, blocks, inverter_limit, owner_settlement):
     if inverter_limit is not None:
         record["inverter_limit"] = deepcopy(inverter_limit)
     if owner_settlement is not None:
@@ -155,6 +157,12 @@ def preflight_revision_constraints(record, parameters, changes, *, source_handof
         if any(block.object_type in ('pvGridStorage', 'pvLoad') for block in blocks):
             raise ValueError('Owner settlement requires a PV-only grid variant without storage or a load profile.')
         record['owner_settlement'] = deepcopy(owner_settlement)
+
+
+def preflight_revision_constraints(record, parameters, changes, *, source_handoff, blocks, roof_section,
+                                   sensitivity_authorization, inverter_limit, owner_settlement=None):
+    """Bind constraints after the shared preflight has verified an unused, isolated project."""
+    bind_revision_limits(record, blocks, inverter_limit, owner_settlement)
     required = roof_section is not None or sensitivity_authorization is not None
     if not required and "tilt" not in changes:
         return
@@ -179,7 +187,8 @@ def preflight_revision_constraints(record, parameters, changes, *, source_handof
     if check["status"] in ("blocked", "unverified"):
         raise ValueError("Roof section: " + "; ".join(check["issues"]))
     if check["status"] == "sensitivity_only":
-        record["sensitivity_authorization"] = sensitivity_authorization
+        record.update(sensitivity_authorization=sensitivity_authorization, recommendation_withheld=True,
+                      construction_withheld=True, quotation_withheld=True)
         record["warnings"].append(_STUDY_WARNING)
 
 

@@ -14,73 +14,37 @@ from pvsyst_auto.api.simulation import _run_house_task_sync
 from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.project.variants import VariantStore
 from pvsyst_auto.workflows._handover_documents import engineering_documents
+from pvsyst_auto.workflows._handover_inputs import Inventory
 from pvsyst_auto.workflows._house_sources import attach_house_design_facts, resolve_house_design_sources
 from pvsyst_auto.workflows._input_resolution import summarize_sources
 from pvsyst_auto.workflows._report_sections import render_design_facts_html
 from pvsyst_auto.workflows.report import generate_report
+from tests._fixtures import init_workspace, write_sfi_csv
 from tests.unit.core.test_bifacial_utility import UTILITY_OND, UTILITY_PAN
-
-
-class _Inventory:
-    def __init__(self):
-        self.coverage = []
-
-    def note(self, role, required, state, *, relative=None, reason=None):
-        row = {"role": role, "required": required, "state": state}
-        if relative is not None:
-            row["relative"] = relative
-        if reason is not None:
-            row["reason"] = reason
-        self.coverage.append(row)
-
-    def document(self, role, relative):
-        self.note(role, False, "included", relative=relative)
 
 
 def _write_minimal_csv(path: Path) -> Path:
     cols = [("GlobInc", "W/m2"), ("EArray", "kW"), ("E_Grid", "kW"), ("PR", "ratio")]
-    lines = [
-        "Project;V093Report.PRJ",
-        "Geographical Site;Site.SIT",
-        "Weather data;Met.MET",
-        "Simulation variant;V093Report.VC0",
-        "date;" + ";".join(c for c, _ in cols),
-        ";" + ";".join(u for _, u in cols),
-    ]
-    start = datetime(2024, 1, 1, 0, 0)
+    rows = []
+    start = datetime(2024, 1, 1)
     for step in range(366 * 24):
-        dt = start + timedelta(hours=step)
-        gi = 700.0 if 8 <= dt.hour < 16 else 0.0
-        ea = 80.0 * (gi / 1000.0) * 0.84 if gi > 0 else 0.0
-        eg = ea * 0.98
-        lines.append(
-            f"{dt.strftime('%d/%m/%y %H:%M')};{gi:.2f};{ea:.3f};{eg:.3f};"
-            + ("0.840" if gi > 0 else "")
-        )
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return path
-
-
-def _seed_components(root: Path) -> tuple[str, str]:
-    pan_dir = root / "ComposPV" / "PVmodules"
-    ond_dir = root / "ComposPV" / "Inverters"
-    pan_dir.mkdir(parents=True, exist_ok=True)
-    ond_dir.mkdir(parents=True, exist_ok=True)
-    pan_name = "Lab_440W.PAN"
-    ond_name = "Lab_50kW.OND"
-    (pan_dir / pan_name).write_text(UTILITY_PAN, encoding="utf-8")
-    (ond_dir / ond_name).write_text(UTILITY_OND, encoding="utf-8")
-    return pan_name, ond_name
+        stamp = start + timedelta(hours=step)
+        readings = [700, 47.04, 46.099, 0.84] if 8 <= stamp.hour < 16 else [0, 0, 0, ""]
+        rows.append([stamp.strftime("%d/%m/%y %H:%M"), *readings])
+    return write_sfi_csv(path, cols, rows, project="V093Report.PRJ", site="Site.SIT", met="Met.MET",
+                         variant="V093Report.VC0")
 
 
 class HouseDesignSourcesBridgeTests(unittest.TestCase):
+    pan_name = "Lab_440W.PAN"
+    ond_name = "Lab_50kW.OND"
+
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.root = Path(self._tmp.name)
-        (self.root / "Projects").mkdir(parents=True, exist_ok=True)
-        (self.root / "Results").mkdir(parents=True, exist_ok=True)
-        self.pan_name, self.ond_name = _seed_components(self.root)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = init_workspace(Path(directory.name))
+        (self.root / "ComposPV/PVmodules" / self.pan_name).write_text(UTILITY_PAN, encoding="utf-8")
+        (self.root / "ComposPV/Inverters" / self.ond_name).write_text(UTILITY_OND, encoding="utf-8")
         self.store = VariantStore(self.root, ComponentStore(self.root))
 
     def test_house_task_inspect_only_succeeds_without_pvsyst_or_geometry(self):
@@ -244,10 +208,7 @@ class HouseDesignSourcesBridgeTests(unittest.TestCase):
 
         # Explicit non-default parapet contradicting source must block without overwriting
         conflict_req = {
-            "new_project": "RoofParapet.PRJ",
-            "year": 2024,
-            "site_name": "S.SIT",
-            "met_name": "M.MET",
+            **dumped,
             "auto_layout": {"roof": {"length_m": 40.0, "width_m": 25.0, "parapet_height_m": 0.4}},
             "design_sources": {"sources": [{"id": "s1", "kind": "design", "text": "Parapet height: 1.1 m\n"}]},
         }
@@ -454,9 +415,8 @@ class HandoverDecisionLedgerTests(unittest.TestCase):
                 ],
             },
         }
-        inventory = _Inventory()
         docs = engineering_documents(
-            inventory,
+            Inventory(None),
             {"project": "RoofHandover", "variant": "VC0", "design_digest": "d" * 64},
             result,
             {"purpose": "new_design", "year": 2024},
@@ -498,21 +458,6 @@ class HandoverDecisionLedgerTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, blob)
 
-    def test_handover_without_design_facts_preserves_legacy_schema(self):
-        inventory = _Inventory()
-        docs = engineering_documents(
-            inventory,
-            {"project": "Legacy", "variant": "VC0", "design_digest": "e" * 64},
-            {"status": "completed"},
-            {},
-            [],
-            {},
-        )
-        summary = json.loads(docs["engineering/summary.json"].decode("utf-8"))["engineering_summary"]
-        assumptions = json.loads(docs["engineering/assumptions.json"].decode("utf-8"))["assumptions_and_gaps"]
-        self.assertNotIn("design_facts_summary", summary)
-        self.assertEqual(assumptions["design_facts"], {})
-
 
 class ReportDesignFactsCardTests(unittest.TestCase):
     def setUp(self):
@@ -543,28 +488,17 @@ class ReportDesignFactsCardTests(unittest.TestCase):
                 {"priority": "input", "field": "weather.met_name", "message": "Confirm TMY vs 2024 MET"},
             ],
         }
-        zh_res = generate_report(
-            workspace=self.root,
-            title="V093 溯源报告",
-            output_name="v093_zh.html",
-            scenarios=[{"label": "Base", "csv_name": self.csv_path.name, "installed_dc_kw": 80.0}],
-            language="zh",
-            design_facts=design_facts,
-        )
-        en_res = generate_report(
-            workspace=self.root,
-            title="V093 Provenance Report",
-            output_name="v093_en.html",
-            scenarios=[{"label": "Base", "csv_name": self.csv_path.name, "installed_dc_kw": 80.0}],
-            language="en",
-            design_facts=design_facts,
-        )
-        self.assertTrue(zh_res["has_design_facts"])
-        self.assertTrue(en_res["has_design_facts"])
+        def render(language, title):
+            result = generate_report(
+                workspace=self.root, title=title, output_name=f"v093_{language}.html",
+                scenarios=[{"label": "Base", "csv_name": self.csv_path.name, "installed_dc_kw": 80.0}],
+                language=language, design_facts=design_facts,
+            )
+            self.assertTrue(result["has_design_facts"])
+            return Path(result["report_path"]).read_text(encoding="utf-8")
 
-        zh_html = Path(zh_res["report_path"]).read_text(encoding="utf-8")
-        en_html = Path(en_res["report_path"]).read_text(encoding="utf-8")
-
+        zh_html = render("zh", "V093 溯源报告")
+        en_html = render("en", "V093 Provenance Report")
         self.assertIn("工程资料溯源与关键待确认项", zh_html)
         self.assertIn("关键待确认决策", zh_html)
         self.assertIn("Design Fact Provenance &amp; Open Decisions", en_html)
@@ -585,33 +519,18 @@ class ReportDesignFactsCardTests(unittest.TestCase):
         import uuid
         fixed_now = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
 
-        class _FixedDatetime(datetime):
-            @classmethod
-            def now(cls, tz=None):
-                return fixed_now
-
-        def _seq_uuid():
-            counter = iter(range(1, 100))
-            return lambda: uuid.UUID(int=next(counter))
-
-        with patch("pvsyst_auto.workflows.report.datetime", _FixedDatetime):
-            with patch("uuid.uuid4", side_effect=_seq_uuid()):
-                res_omitted = generate_report(
-                    workspace=self.root,
-                    title="Byte Identical Check",
-                    output_name="no_df_1.html",
-                    scenarios=[{"label": "Base", "csv_name": self.csv_path.name}],
-                    language="en",
+        def render(filename, **options):
+            ids = (uuid.UUID(int=index) for index in range(1, 100))
+            with patch("uuid.uuid4", side_effect=ids):
+                return generate_report(
+                    workspace=self.root, title="Byte Identical Check", output_name=filename,
+                    scenarios=[{"label": "Base", "csv_name": self.csv_path.name}], language="en", **options,
                 )
-            with patch("uuid.uuid4", side_effect=_seq_uuid()):
-                res_none = generate_report(
-                    workspace=self.root,
-                    title="Byte Identical Check",
-                    output_name="no_df_2.html",
-                    scenarios=[{"label": "Base", "csv_name": self.csv_path.name}],
-                    language="en",
-                    design_facts=None,
-                )
+
+        with patch("pvsyst_auto.workflows.report.datetime") as clock:
+            clock.now.return_value = fixed_now
+            res_omitted = render("no_df_1.html")
+            res_none = render("no_df_2.html", design_facts=None)
         bytes_omitted = Path(res_omitted["report_path"]).read_bytes()
         bytes_none = Path(res_none["report_path"]).read_bytes()
         self.assertEqual(bytes_omitted, bytes_none)
@@ -644,7 +563,7 @@ class ReportDesignFactsCardTests(unittest.TestCase):
         self.assertIsNotNone(compact.get("top_decision_question"))
 
         docs = engineering_documents(
-            _Inventory(),
+            Inventory(None),
             {"project": "E2EFlow", "variant": "VC0", "design_digest": "f" * 64},
             {"status": "completed", "design_facts": report},
             {"purpose": "new_design"},

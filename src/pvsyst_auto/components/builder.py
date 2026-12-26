@@ -22,7 +22,7 @@ from pvsyst_auto.components.single_diode import (
     synthesize_pan_from_datasheet,
 )
 from pvsyst_auto.components._ond_topology import derive_bound_topology
-from pvsyst_auto.project.paths import workspace_file
+from pvsyst_auto.project.paths import publish_new, workspace_file
 from pvsyst_auto.validation import NATIVE_TEXT, TEXT_LABEL
 
 SCALAR_UNITS = {
@@ -331,15 +331,11 @@ def _commit_sourced_component(
             before_commit()
         manifest.parent.mkdir(parents=True, exist_ok=True)
         result["stage"] = "creation"
-        created = False
+        publish_new(manifest, encoded_record_bytes)
         try:
-            with manifest.open("xb") as stream:
-                created = True
-                stream.write(encoded_record_bytes)
             store._new(component_type, new_name, data)
         except BaseException:
-            if created:
-                manifest.unlink(missing_ok=True)
+            manifest.unlink(missing_ok=True)
             raise
     result["artifacts"] = {
         **result.get("artifacts", {}),
@@ -347,10 +343,9 @@ def _commit_sourced_component(
         "source_record_sha256": hashlib.sha256(encoded_record_bytes).hexdigest(),
     }
     result.update(stage="created", component_created=True)
-    if component_type in ("PAN", "OND", "BTR"):
-        notes = list(result.get("notes") or ())
-        notes.append("If PVsyst GUI is currently open, restart PVsyst GUI to detect newly created ComposPV/ components.")
-        result["notes"] = notes
+    notes = list(result.get("notes") or ())
+    notes.append("If PVsyst GUI is currently open, restart PVsyst GUI to detect newly created ComposPV/ components.")
+    result["notes"] = notes
     return compact_component_response(result, dry_run=False, verbose=verbose)
 
 
@@ -401,17 +396,17 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
     binding = bind_source_values(manufacturer_model=f"{manufacturer} {model}", sources=sources,
                       declarations=declarations, field_specs=fields, strict_lexer=strict_lexer,
                       component_model=model)
-    topology = None
+    result.update(issues=binding["issues"], warnings=binding["warnings"], provenance=binding["provenance"])
     if component_type == "OND" and not binding["issues"]:
         topology = derive_bound_topology(
             sources=sources, declarations=declarations, binding=binding, component_model=model,
         )
-        if topology and topology.get("status") == "ambiguous":
-            result.update(issues=binding["issues"], warnings=binding["warnings"], provenance=binding["provenance"])
-            issue("NbInputs", "; ".join(topology.get("issues") or ["Ambiguous OND topology evidence"]))
+        if topology:
             result["topology_derivation"] = topology
-            return result
-        if topology and topology.get("value") is not None and "NbInputs" not in binding["values"]:
+            if topology["status"] == "ambiguous":
+                issue("NbInputs", "; ".join(topology["issues"]))
+                return result
+        if topology and "NbInputs" not in binding["values"]:
             source_record = next(
                 (record for record in binding["provenance"]
                  if record.get("field") == "NbMPPT" and record.get("sourceID") == topology["source_id"]),
@@ -427,9 +422,6 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
                 "source_value_text": None, "source_unit_text": None, "derived": True,
                 "derivation": topology["derivation"], "reference_match": True,
             })
-    result.update(issues=binding["issues"], warnings=binding["warnings"], provenance=binding["provenance"])
-    if topology:
-        result["topology_derivation"] = topology
     if result["issues"]:
         result["allowed_fields"] = {k: list(v[0]) for k, v in sorted(fields.items())}
         if component_type == "OND":

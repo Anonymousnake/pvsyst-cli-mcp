@@ -1,0 +1,138 @@
+import hashlib
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+
+from pvsyst_auto.workflows._house_sources import resolve_house_design_sources
+from pvsyst_auto.workflows._input_resolution import resolve_project_inputs, summarize_sources
+
+
+_REGISTER = """Project;Inverter_ID;Inverter_model;MPPT;Strings;Modules_per_string;Module_model;Plane
+Mill;U01;AC-20;1;2;12;PV-500;East
+Mill;U01;AC-20;2;2;12;PV-500;West
+"""
+_LOT = "Accepted lot: 48 modules PV-500 from Solar, 1 converter AC-20 from Power. Required total DC 24 kWp, continuous AC 20 kW."
+_SUPPLY = """| Module model | PV-480 | PV-500 |
+| Nominal power W | 480 | 500 |
+| Vmpp V | 40 | 40 |
+| Impp A | 12 | 12.5 |
+Converter manufacturer: Power. Model: AC-20. Three phase.
+Continuous AC active power 20 kW. Maximum AC active power 20 kW.
+Independent MPPT count: 2. String sockets per tracker: 2. DC absolute maximum: 1000 V."""
+_SURVEY = "The register is signed as of 4 May 2024 at 18:30 local time. Assign sockets alphabetically from A.\nAll sockets in the register occupied and live."
+_TERMINAL = "Signed terminal test. At 2024-05-04 18:30 U01 MPPT 2 socket B had its 12-module string disconnected and capped. All other strings were live."
+_RIDER = "Mill | Utility | issued / 2024\nAccount M-9. Meter M is downstream of D and L. N=G-D-L. The sole payable export is max(N,0)."
+_DEED = "Signed deed for account M-9, valid throughout 2024. The sole payable export is the positive part of G before the service load and delivery fee. Neither document supersedes the other."
+
+
+class SourceConflicts(unittest.TestCase):
+    def test_loose_pan_is_cited_text_never_a_native_file(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / 'UserData' / 'vendor.PAN'
+            path.parent.mkdir()
+            raw = b'Format=Supplier loose text\nManufacturer=Solar\nModel=PV-500\nPNom=500 W\nVmp=40 V\nImp=12.5 A\n'
+            path.write_bytes(raw)
+            request = {'design_sources': {'sources': [{'id': 'supply', 'kind': 'datasheet', 'path': 'UserData/vendor.PAN'}],
+                                          'module_model': 'PV-500', 'inspect_only': True}}
+            for resolver in (resolve_project_inputs, resolve_house_design_sources):
+                result, report = resolver(SimpleNamespace(workspace=root), request)
+                self.assertFalse(report['issues'], report['issues'])
+                self.assertNotIn('pan_name', result)
+                self.assertNotIn('module.file_name', report['resolved'])
+                fact = next(item for item in report['facts'] if item['id'] == report['resolved']['module.pnom_wp'])
+                self.assertEqual((fact['scope']['model'], fact['value'], fact['source']['line']), ('PV-500', 500, 4))
+                self.assertEqual(fact['source']['sha256'], hashlib.sha256(raw).hexdigest())
+                self.assertEqual(report['sources'][0]['component_origin'], 'supplier_text')
+            path.write_bytes(b'PVObject_=pvModule\n' + raw)
+            self.assertTrue(resolve_project_inputs(SimpleNamespace(workspace=root), request)[1]['issues'])
+
+    def reports(self, register=_REGISTER, lot=_LOT, supply=_SUPPLY, **terms):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'UserData').mkdir()
+            (root / 'UserData' / 'ports.csv').write_bytes(register.encode())
+            sources = [{'id': 'ports', 'kind': 'schedule', 'path': 'UserData/ports.csv'},
+                       {'id': 'lot', 'kind': 'design', 'text': lot},
+                       {'id': 'supply', 'kind': 'datasheet', 'text': supply}]
+            for name, text in terms.items():
+                kind = 'tariff' if name == 'rider' else 'grid_approval' if name == 'deed' else 'design'
+                sources.append({'id': name, 'kind': kind, 'text': text})
+            request = {'design_sources': {'sources': sources, 'inspect_only': True}}
+            for resolver in (resolve_project_inputs, resolve_house_design_sources):
+                with self.subTest(route=resolver.__name__):
+                    result, report = resolver(SimpleNamespace(workspace=root), request)
+                    if report['conflicts']:
+                        self.assertNotIn('subarrays', result)
+                        self.assertNotIn('subarrays', report['applied'])
+                    yield report
+
+    def test_complete_register_keeps_original_cells_and_selected_supplier_column(self):
+        for report in self.reports(survey=_SURVEY, rider=_RIDER):
+            self.assertFalse(report['issues'], report['issues'])
+            self.assertEqual(report['topology']['mppt_allocation'], {'u01/1': 2, 'u01/2': 2})
+            self.assertEqual(report['topology']['module_count'], 48)
+            facts = {fact['id']: fact for fact in report['facts']}
+            for field, value, line, column in [('module.pnom_wp', 500, 2, 'PV-500'), ('inverter.mppt_count', 2, 7, 'AC-20')]:
+                rating = facts[report['resolved'][field]]
+                source = rating['source']
+                self.assertEqual((rating['value'], source['line'], source['column']), (value, line, column))
+                self.assertEqual(source['sha256'], hashlib.sha256(_SUPPLY.encode()).hexdigest())
+            ports = facts[report['resolved']['mppt_allocation']]['depends_on']
+            self.assertEqual([facts[ref]['source']['line'] for ref in ports], [2, 3])
+
+    def test_named_socket_merge_and_true_overlap_or_inventory_disagreement(self):
+        table = 'Inverter_ID,MPPT,Socket,Modules_per_string\nU01,1,A,12\nU01,1,B,12\nU01,2,A,12\nU01,2,B,12\n'
+        for report in self.reports(register=table):
+            self.assertFalse(report['issues'], report['issues'])
+            self.assertEqual(report['topology']['string_count'], 4)
+        for field, changes in [('feeder_summary', {'register': table + 'u01,02,b,12\n'}),
+                               ('module_count', {'lot': _LOT.replace('48 modules', '49 modules')}),
+                               ('inverter_count', {'lot': _LOT.replace('1 converter', '2 converters')}),
+                               ('module.model', {'register': _REGISTER.replace('PV-500', 'PV-500B')}),
+                               ('inverter.model', {'supply': _SUPPLY.replace('AC-20', 'AC-20X')})]:
+            with self.subTest(field=field):
+                for report in self.reports(**changes):
+                    found = [item for item in report['conflicts'] if item['field'] == field]
+                    self.assertTrue(found, report['issues'])
+                    self.assertGreaterEqual(len(found[0]['facts']), 2)
+
+    def test_terminal_conflict_distinguishes_installed_and_energized(self):
+        for report in self.reports(survey=_SURVEY, terminal=_TERMINAL):
+            decision = summarize_sources(report)['top_decision_question']
+            self.assertEqual(decision['field'], 'wiring_status')
+            self.assertIn('U01 MPPT 2 socket B', decision['message'])
+            scenarios = decision['impact_scenarios']
+            self.assertEqual({(item['source_id'], item['installed_modules'], item['energized_modules'], item['energized_dc_kw'])
+                              for item in scenarios}, {('survey', 48, 48, 24), ('terminal', 48, 36, 18)})
+            self.assertEqual({(item['register_source_id'], item['register_line']) for item in scenarios}, {('ports', 3)})
+            self.assertFalse(report['applied'] or report['topology'] or report['decisions'])
+
+    def test_energized_counts_are_compared_only_at_the_same_instant(self):
+        first = 'At 2024-05-04 18:30, 48 modules installed. Energized module count: 36.'
+        second = 'At 4 May 2024, 18:30, 48 modules energized.'
+        for report in self.reports(survey=first, terminal=second):
+            top = report['top_decision_question']
+            self.assertEqual(top['field'], 'wiring_status')
+            self.assertEqual({item['energized_modules'] for item in top['impact_scenarios']}, {36, 48})
+        for report in self.reports(survey=first, terminal=second.replace('4 May', '5 May')):
+            self.assertFalse(report['conflicts'])
+
+    def test_only_effective_terms_with_the_same_scope_block_both_routes(self):
+        for report in self.reports(rider=_RIDER, deed=_DEED):
+            top = report['top_decision_question']
+            self.assertEqual((top['field'], top['priority']), ('settlement_boundary', 'blocker'))
+            self.assertEqual({(item['source_id'], item['value'], item['account'], item['period'])
+                              for item in top['impact_scenarios']}, {('rider', 'net downstream', 'M-9', '2024'),
+                                                                    ('deed', 'gross upstream', 'M-9', '2024')})
+            self.assertFalse(report['applied'] or report['decisions'])
+        for changes in ({'terminal': _TERMINAL.replace('18:30', '18:31')},
+                        {'terminal': _TERMINAL.replace('socket B', 'socket C')},
+                        {'terminal': _TERMINAL.replace('disconnected and capped', 'energized')},
+                        {'terminal': 'At 2024-05-04 18:30, 48 modules installed, 36 energized.'},
+                        {'deed': _DEED.replace('M-9', 'M-91')}, {'deed': _DEED.replace('2024', '2023')},
+                        {'deed': 'Draft: ' + _DEED}, {'deed': _DEED.replace('Neither document', 'This deed')},
+                        {'deed': _DEED.replace('sole payable export', 'upstream measurement')}):
+            for report in self.reports(survey=_SURVEY, rider=_RIDER, **changes):
+                self.assertFalse(report['conflicts'], (changes, report['conflicts']))

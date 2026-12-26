@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 
 from pvsyst_auto.components.store import FIELD
-from pvsyst_auto.pvobject import objects
+from pvsyst_auto.pvobject import objects, root_block
 
 VAR_LIST_HEADER = re.compile(r"^\s*VarList,\s*list of=([0-9]+)\s+TVarSimul\s*$")
 VAR_SIMUL_OPEN = re.compile(r"^\s*VarSimul_([0-9]+)=(.*?)\s*$")
@@ -177,12 +177,12 @@ def orientation_list(store, lines):
     header, match = headers[0]
     open_tags = {"PVObject_=pvOrient": "End of TOrientGroup", "PVObject_=pvDomeOrient": "End of TDomeOrientGroup"}
     starts = [i for i in range(header + 1, ends[0]) if lines[i].strip() in open_tags]
-    closings = [i for i in range(header + 1, ends[0]) if lines[i].strip() in ("End of TOrientGroup", "End of TDomeOrientGroup")]
+    closings = [i for i in range(header + 1, ends[0]) if lines[i].strip() in open_tags.values()]
     if len(starts) != sum(line.strip() in open_tags for line in lines):
         raise ValueError("Only listed TOrientGroup orientation records are supported")
     if not starts or len(starts) != len(closings) or int(match[1]) != len(starts):
         raise ValueError("Orientation list count differs from its records")
-    groups, dome_meta = [], {}
+    groups, dome_meta, identifiers = [], {}, set()
     for pos, (first, last) in enumerate(zip(starts, closings)):
         if first >= last or (pos and closings[pos - 1] >= first):
             raise ValueError("Overlapping orientation records")
@@ -193,8 +193,9 @@ def orientation_list(store, lines):
         if not (raw := FIELD.fullmatch(lines[ids[0]].rstrip("\r\n"))[2]).isdigit() or not 1 <= int(raw) <= 2147483647:
             raise ValueError("Orientation ID must be a positive 32-bit integer")
         gid = int(raw)
-        if store._orientation(lines, gid) != (first, last):
-            raise ValueError("Orientation is outside its declared list")
+        if raw != str(gid) or gid in identifiers:
+            raise ValueError("Orientation ID must occur exactly once")
+        identifiers.add(gid)
         if lines[first].strip() == "PVObject_=pvDomeOrient":
             ft_idx = store._field_indices(lines, (first, last), "FieldType")
             pr_idx = store._field_indices(lines, (first, last), "NoPairOrient")
@@ -213,9 +214,9 @@ def orientation_list(store, lines):
         if pair_id == gid or pair_id not in dome_meta or dome_meta[pair_id][0] != gid or {ft_val, dome_meta[pair_id][1]} != {"Dome", "DomeBackfaces"}:
             raise ValueError(f"Dome orientation {gid} lacks a valid paired partner")
     arrays, _ = store._sections(lines)
-    identifiers, referenced = {gid for _, _, gid in groups}, set()
-    for first, last in arrays.values():
-        block = next(b for b in objects("".join(lines[first:last + 1])) if not b.path)
+    referenced = set()
+    for bounds in arrays.values():
+        block = root_block(lines, bounds)
         raw = block.one("NoOrientation")[1]
         if not raw.isdigit() or int(raw) not in identifiers:
             raise ValueError("Subarray references an orientation outside its declared list")

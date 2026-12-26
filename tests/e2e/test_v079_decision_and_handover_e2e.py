@@ -1,75 +1,20 @@
 """Opt-in live Windows PVsystCLI 8.1.7 E2E acceptance for v0.79.0 decision gating, background comparison, and roof feasibility handover."""
 from __future__ import annotations
 
-import os
 from pathlib import Path
-import time
 import unittest
-from unittest.mock import patch
 
 from openpyxl import load_workbook
 
-from tests.e2e import test_mcp_full_workflows_e2e as workflows
+from tests.e2e._native import NativeWorkflowCase, poll_until_done
 
 
-def _poll_until_done(poll_fn, job_id: str, *, timeout_s: float = 300.0) -> dict:
-    deadline = time.monotonic() + timeout_s
-    last: dict = {}
-    while time.monotonic() < deadline:
-        last = poll_fn(job_id)
-        status = last.get("job_status") or last.get("status")
-        if status in ("completed", "failed", "needs_attention"):
-            return last
-        time.sleep(0.5)
-    raise TimeoutError(f"Background job {job_id} did not finish within {timeout_s}s; last={last}")
-
-
-class RealV079DecisionAndHandoverE2E(unittest.TestCase):
-    _restore_inis = workflows.RealMcpServerWorkflowsE2E._restore_inis
-
-    def setUp(self):
-        setup = workflows.RealMcpServerWorkflowsE2E.setUp
-        if os.getenv("PVSYST_CLI") and not (os.getenv("PVSYST_E2E_CLI") or os.getenv("PVSYST_CONTRACT_CLI")):
-            with patch.dict(os.environ, PVSYST_E2E_CLI=os.environ["PVSYST_CLI"]):
-                setup(self)
-        else:
-            setup(self)
-
-        from pvsyst_auto.api.runtime import Runtime, ServerConfig, current_runtime
-
-        runtime = Runtime(ServerConfig(
-            cli_path=self.cli, workspace=self.ws,
-            builtin_components=self.dataro / "ComposPV",
-        ))
-        self.addCleanup(current_runtime.reset, current_runtime.set(runtime))
-        self.client = runtime.client()
-
-    def _seed_pan_ond(self) -> tuple[str, str]:
-        from pvsyst_auto.components.single_diode import synthesize_ond_from_datasheet, synthesize_pan_from_datasheet
-
-        pan_txt = synthesize_pan_from_datasheet(
-            manufacturer="E2E", model="Mod550V79", pnom_w=550.0, vmp_v=41.8, imp_a=13.16,
-            voc_v=49.8, isc_a=13.95, width_m=1.134, height_m=2.278, depth_m=0.030,
-            n_cells_s=72, n_cells_p=2, vmax_iec_v=1500.0,
-        )[0]
-        ond_txt = synthesize_ond_from_datasheet(
-            manufacturer="E2E", model="Inv30V79", pnom_ac_kw=30.0, pmax_ac_kw=30.0,
-            vmpp_min_v=200.0, vmpp_max_v=950.0, vabs_max_v=1100.0,
-            nb_mppt=3, nb_inputs=6, idc_max_a=90.0, effic_max_pct=98.4, effic_euro_pct=98.0,
-        )[0]
-        pan_dir = self.ws / "ComposPV" / "PVModules"
-        ond_dir = self.ws / "ComposPV" / "Inverters"
-        pan_dir.mkdir(parents=True, exist_ok=True)
-        ond_dir.mkdir(parents=True, exist_ok=True)
-        (pan_dir / "Mod550_v079.PAN").write_text(pan_txt, encoding="utf-8")
-        (ond_dir / "Inv30_v079.OND").write_text(ond_txt, encoding="utf-8")
-        return "Mod550_v079.PAN", "Inv30_v079.OND"
-
+class RealV079DecisionAndHandoverE2E(NativeWorkflowCase):
     def test_v079_background_multiplane_roof_comparison_with_evidence_gate_e2e(self):
         from pvsyst_auto.api.engineering import pvsyst_compare_design_options
         from pvsyst_auto.api.schemas_design import DesignOptionsRequest
 
-        pan_name, ond_name = self._seed_pan_ond()
+        pan_name, ond_name = self.seed_components("v079", "V79", three_mppt=True)
         spec = DesignOptionsRequest(
             project_prefix="V079RoofCmp",
             year=1990,
@@ -101,7 +46,7 @@ class RealV079DecisionAndHandoverE2E(unittest.TestCase):
         )
         bg = pvsyst_compare_design_options(spec=spec, dry_run=False, confirm=True, background=True)
         self.assertTrue(bg.get("background"), bg)
-        done = _poll_until_done(lambda jid: pvsyst_compare_design_options(job_id=jid), bg["job_id"])
+        done = poll_until_done(lambda jid: pvsyst_compare_design_options(job_id=jid), bg["job_id"], timeout_s=300.0)
         self.assertEqual(done["job_status"], "completed", done)
         res = done["result"]
         self.assertIn(res.get("status"), ("completed", "needs_review"), res)
@@ -119,7 +64,7 @@ class RealV079DecisionAndHandoverE2E(unittest.TestCase):
         from pvsyst_auto.api.schemas_economics import ReportScenarioInput
         from pvsyst_auto.api.simulation import pvsyst_run_house_task
 
-        pan_name, ond_name = self._seed_pan_ond()
+        pan_name, ond_name = self.seed_components("v079", "V79", three_mppt=True)
         house_spec = HouseTaskRequest(
             new_project="V079HouseFeas.PRJ",
             variant_name="V079 Roof Feasibility",

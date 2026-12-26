@@ -132,10 +132,7 @@ def _report_unknown_keys(container, allowed, prefix, result, label="Unknown key"
         _issue(result, prefix + "." + key, label)
     if len(text_keys) != len(unknown):
         _issue(result, prefix, "Every object key must be a printable string")
-
-
-def _is_text(value, limit=MAX_META_CHARS):
-    return is_printable_text(value, limit)
+    return bool(unknown)
 
 
 def _norm_ws(value):
@@ -372,22 +369,18 @@ def _has_control_characters(text):
                for character in text)
 
 
-def _record(field, source_id, source, page, excerpt, value, unit, value_token, unit_token):
+def _record(field, source_id, source, text, page, excerpt, value, unit, value_token, unit_token):
     """A citation record that keeps everything needed to replay the binding."""
-    text = _norm_ws(source.get("text"))
-    return {"field": field, "sourceID": source_id, "title": source.get("title"),
-            "locator": source.get("locator"), "model": source.get("model"), "page": page,
+    return {"field": field, "sourceID": source_id, "title": source["title"],
+            "locator": source["locator"], "model": source.get("model"), "page": page,
             "excerpt": excerpt, "value": value, "unit": unit,
             "source_value_text": value_token, "source_unit_text": unit_token,
-            "source_text_head": text[:160], "kind": source.get("kind"), "reference_match": False}
+            "source_text_head": text[:160], "kind": source["kind"], "reference_match": False}
 
 
 def _source_label(source_id, source, page, excerpt):
     """'sourceID title locator page excerpt' as a bounded, single-line citation."""
-    parts = [str(source_id)]
-    for name in ("title", "locator"):
-        if source.get(name):
-            parts.append(_norm_ws(source[name]))
+    parts = [source_id, _norm_ws(source["title"]), _norm_ws(source["locator"])]
     if page is not None:
         parts.append("page " + str(page))
     parts.append(excerpt)
@@ -404,7 +397,7 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
     uncertain_fields = set()
     review_fields = set()
 
-    if not _is_text(manufacturer_model, MAX_IDENTITY_CHARS):
+    if not is_printable_text(manufacturer_model, MAX_IDENTITY_CHARS):
         _issue(result, "manufacturer_model",
                "Provide the caller-resolved component identity as printable text up to "
                + str(MAX_IDENTITY_CHARS) + " characters")
@@ -420,21 +413,18 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
             _issue(result, "sources", "Declare at most " + str(MAX_SOURCES) + " sources")
         for source_id, entry in sources.items():
             prefix = "sources." + str(source_id)
-            usable = True
             if not isinstance(source_id, str) or SOURCE_ID.fullmatch(source_id) is None:
                 _issue(result, prefix, "Use a short id of at most 80 characters from letters, digits, _ . : -")
                 continue
             if not isinstance(entry, dict):
                 _issue(result, prefix, "Provide a source object")
                 continue
-            _report_unknown_keys(entry, set(SOURCE_KEYS), prefix, result, label="Unknown source key")
-            if entry.keys() - set(SOURCE_KEYS):
-                usable = False
+            usable = not _report_unknown_keys(entry, SOURCE_KEYS, prefix, result, label="Unknown source key")
             if entry.get("kind") not in SOURCE_KINDS:
                 _issue(result, prefix + ".kind", "Declare the kind as manufacturer, site or assumption")
                 usable = False
             for name in ("title", "locator"):
-                if not _is_text(entry.get(name)):
+                if not is_printable_text(entry.get(name), MAX_META_CHARS):
                     _issue(result, prefix + "." + name, "Provide printable text up to " + str(MAX_META_CHARS) + " characters")
                     usable = False
             if not isinstance(entry.get("text"), str) or not entry.get("text").strip():
@@ -450,11 +440,11 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
                     _issue(result, "sources", "Declared source text exceeds "
                            + str(MAX_SOURCE_TEXT_CHARS) + " characters")
                     return result
-            if entry.get("model") is not None and not _is_text(entry.get("model")):
+            if entry.get("model") is not None and not is_printable_text(entry["model"], MAX_META_CHARS):
                 _issue(result, prefix + ".model", "Use printable text for the applicable model")
                 usable = False
             if usable:
-                clean_sources[source_id] = entry
+                clean_sources[source_id] = entry, _norm_ws(entry["text"])
 
     # ---- 3. declarations: structure, then citation binding ----
     if not isinstance(declarations, list):
@@ -471,7 +461,7 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
         if not isinstance(declaration, dict):
             _issue(result, prefix, "Provide a declaration object")
             continue
-        _report_unknown_keys(declaration, set(DECLARATION_KEYS), prefix, result,
+        _report_unknown_keys(declaration, DECLARATION_KEYS, prefix, result,
                              label="Unknown declaration key")
         field = declaration.get("field")
         if not isinstance(field, str) or field not in field_specs:
@@ -505,10 +495,10 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
             })
             continue
         source_id = declaration.get("source_id")
-        if not isinstance(source_id, str) or not source_id.strip() or source_id not in clean_sources:
+        if not isinstance(source_id, str) or source_id not in clean_sources:
             _issue(result, field, "Declare a source_id that exists in sources")
             continue
-        source = clean_sources[source_id]
+        source, text_norm = clean_sources[source_id]
         excerpt = declaration.get("excerpt")
         value_token = declaration.get("source_value_text")
         unit_token = declaration.get("source_unit_text")
@@ -519,7 +509,8 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
         if page is not None and (isinstance(page, bool) or not isinstance(page, int) or page <= 0):
             _issue(result, field, "Use a positive integer page number")
             continue
-        record = _record(field, source_id, source, page, _norm_ws(excerpt)[:MAX_EXCERPT_CHARS],
+        excerpt_norm = _norm_ws(excerpt)
+        record = _record(field, source_id, source, text_norm, page, excerpt_norm[:MAX_EXCERPT_CHARS],
                          value, unit, value_token, unit_token)
         records.append(record)
         if len(excerpt) > MAX_EXCERPT_CHARS:
@@ -528,8 +519,6 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
         if not unit_token.strip() and not (unit in ("count", "ratio") and unit_token == ""):
             _issue(result, field, "The excerpt must carry an explicit unit token for this field")
             continue
-        excerpt_norm = _norm_ws(excerpt)
-        text_norm = _norm_ws(source.get("text"))
         if not excerpt_norm:
             _issue(result, field, "The declared excerpt is empty")
             continue
@@ -579,7 +568,7 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
         model = source.get("model")
         if model:
             identity = manufacturer_model
-            scoped_assumption = (source.get("kind") == "assumption" and (
+            scoped_assumption = (source["kind"] == "assumption" and (
                 model.strip().casefold() == component_model.strip().casefold() if component_model is not None
                 else (identity.casefold() == model.strip().casefold()
                       or identity.casefold().endswith(" " + model.strip().casefold()))))
@@ -592,14 +581,14 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
                        "selected identity " + repr(identity) + "; the document may not apply to this design")
                 continue
         else:
-            if (source.get("kind") == "assumption" and component_model
+            if (source["kind"] == "assumption" and component_model
                     and not _contains_model(text_norm, component_model)):
                 _issue(result, field, "An assumption without the component model in its text must declare that exact model")
                 continue
             _warn(result, field, "The source declares no applicable model; applicability is not established")
             uncertain_fields.add(field)
 
-        if "VMaxIEC" in field_specs and source.get("kind") != "assumption":
+        if "VMaxIEC" in field_specs and source["kind"] != "assumption":
             from pvsyst_auto.components._pan_text import select_pan
 
             if source_id not in pan_selections:
@@ -613,7 +602,7 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
                            "provide an unambiguous model-specific citation")
                     continue
 
-        if field == "temperatures.min_ambient_c" and source.get("kind") == "manufacturer":
+        if field == "temperatures.min_ambient_c" and source["kind"] == "manufacturer":
             _warn(result, field, "A manufacturer document is cited for the design minimum ambient temperature; "
                   "the quote does not establish a site extreme")
             review_fields.add(field)
@@ -621,7 +610,7 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
         record["reference_match"] = True
         accepted.setdefault(field, []).append({
             "value": value, "unit": unit, "target": target, "source_id": source_id,
-            "source_kind": source.get("kind"), "page": page,
+            "source_kind": source["kind"], "page": page,
             "label": _source_label(source_id, source, page, excerpt_norm)})
 
     # ---- 4. one value per field: a duplicate is never resolved by last-wins ----

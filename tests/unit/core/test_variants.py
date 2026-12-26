@@ -12,6 +12,7 @@ from pvsyst_auto.project import bifacial as seasonal
 from pvsyst_auto.project.tracking import convert_orientation
 from pvsyst_auto.project.synthesize import synthesize_project_and_variant
 from pvsyst_auto.project.tracking import tracking_values
+from pvsyst_auto.project.transactions import run_new_variant_transaction
 from pvsyst_auto.project.variants import VariantStore
 from tests._fixtures import write_utf8_crlf
 from tests.unit.core.test_bifacial_utility import UTILITY_OND, UTILITY_PAN
@@ -649,10 +650,29 @@ class VariantTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Expected one SiteM"): self.store.update_project_sources("Example.PRJ", "New.SIT", "New.MET", current)
         self.assertEqual(self.store.inspect_project("Example.PRJ")["files"], current)
         self.assertFalse((self.workspace / "Projects" / ".mcp-variant-backups").exists())
+    def test_transaction_fsync_failure_leaves_no_partial_variant_and_allows_retry(self):
+        original = self.original.read_bytes()
+        members = set(self.original.parent.iterdir())
+        def create():
+            return run_new_variant_transaction(
+                self.store, project="Example.PRJ", source_variant="VC0", new_variant="VC1", dry_run=False,
+                build=lambda text, **kwargs: {"candidate_text": text.replace("FieldTilt=20.0", "FieldTilt=25.0")},
+            )
+        with patch.object(os, "fsync", side_effect=OSError("disk full")):
+            failed = create()
+        self.assertEqual((failed["status"], failed["stage"]), ("failed", "write"))
+        self.assertIn("disk full", failed["issues"])
+        self.assertFalse(failed["variant_created"])
+        self.assertEqual(set(self.original.parent.iterdir()), members)
+        self.assertEqual(self.original.read_bytes(), original)
+        retried = create()
+        self.assertEqual(retried["status"], "created")
+        self.assertTrue(retried["variant_created"])
+        self.assertEqual(self.original.with_suffix(".VC1").read_bytes(), original.replace(b"FieldTilt=20.0", b"FieldTilt=25.0"))
     def test_source_update_rolls_back_partial_write_failure(self):
-        self._prepare_project_sources()
+        before, originals = self._prepare_project_sources()
         real_replace = os.replace
-        baseline = self.store.inspect_project("Example.PRJ")["files"]
+        baseline = before["files"]
         writes = 0
         def fail_second_replace(source, target):
             nonlocal writes
@@ -662,19 +682,20 @@ class VariantTests(unittest.TestCase):
         with patch("pvsyst_auto.project.variants.os.replace", side_effect=fail_second_replace):
             with self.assertRaisesRegex(OSError, "injected replacement"): self.store.update_project_sources("Example.PRJ", "New.SIT", "New.MET", baseline)
         self.assertEqual(self.store.inspect_project("Example.PRJ")["files"], baseline)
+        for name, data in originals.items():
+            self.assertEqual((self.workspace / "Projects" / name).read_bytes(), data)
         self.assertEqual(list((self.workspace / "Projects").glob("*.tmp")), [])
     def test_source_transaction_preserves_external_edits_before_commit(self):
-        self._prepare_project_sources()
+        before, original_bytes = self._prepare_project_sources()
+        baseline = before["files"]
+        real_backup = self.store._backup
+        external = original_bytes["Example.VC1"].replace(b"NModSerie=14", b"NModSerie=13")
+        def backup_then_edit(path, data, transaction_id=None):
+            name = real_backup(path, data, transaction_id)
+            if path.name == "Example.VC1": path.write_bytes(external)
+            return name
         for operation in ("update", "project_name"):
             with self.subTest(operation=operation):
-                baseline = self.store.inspect_project("Example.PRJ")["files"]
-                original_bytes = {name: (self.workspace / "Projects" / name).read_bytes() for name in baseline}
-                real_backup = self.store._backup
-                external = original_bytes["Example.VC1"].replace(b"NModSerie=14", b"NModSerie=13")
-                def backup_then_edit(path, data, transaction_id=None):
-                    name = real_backup(path, data, transaction_id)
-                    if path.name == "Example.VC1": path.write_bytes(external)
-                    return name
                 with patch.object(self.store, "_backup", side_effect=backup_then_edit):
                     with self.assertRaisesRegex(ValueError, "changed while preparing"):
                         if operation == "update": self.store.update_project_sources("Example.PRJ", "New.SIT", "New.MET", baseline)
@@ -845,16 +866,6 @@ class OrientationSpectralAndNativeEcoTests(unittest.TestCase):
         self.assertEqual(res2["spectral"]["after"]["use_default_coeffs"], False)
         res3 = self.store.update_parameters(self.project, self.variant, spectral_updates={"enabled": False}, dry_run=False)
         self.assertEqual(res3["spectral"]["after"]["enabled"], False)
-    def test_native_economics_reads_both_cost_lists(self) -> None:
-        self.store.update_parameters(
-            self.project, self.variant,
-            native_economics_updates={"capex_total": 100, "annual_opex": 7}, dry_run=False,
-        )
-        result = self.store.inspect_parameters(self.project, self.variant, include_economics=True)
-        self.assertEqual(result["economics"]["lists"], {
-            "InvestmentCosts": {"type": "InvestmentCost", "declared_count": 1},
-            "OperatingCosts": {"type": "OperatingCost", "declared_count": 1},
-        })
     def test_convert_orientation_all_targets(self) -> None:
         targets = [("fixed", {"tilt_deg": 28.0, "azimuth_deg": 10.0}, "FieldType=FixedPlane"),
             ("seasonal", {"summer_tilt_deg": 15.0, "winter_tilt_deg": 45.0, "winter_months": [1, 2, 11, 12]}, "FieldType=SeasonalTilt"),
@@ -922,9 +933,15 @@ class OrientationSpectralAndNativeEcoTests(unittest.TestCase):
         self.assertIn("EconomicEval=TEcoEvaluation", txt)
         self.assertIn("Currency=EUR", txt)
         self.assertIn("UnitPrice=450000.00000", txt)
+        self.assertIn("Price=8000.00", txt)
         self.assertIn("OwnFunds=400000.00", txt)
         self.assertIn("Subsidies=50000.00", txt)
         self.assertIn("End of TEcoEvaluation", txt)
+        result = self.store.inspect_parameters(self.project, self.variant, include_economics=True)
+        self.assertEqual(result["economics"]["lists"], {
+            "InvestmentCosts": {"type": "InvestmentCost", "declared_count": 1},
+            "OperatingCosts": {"type": "OperatingCost", "declared_count": 1},
+        })
         res2 = self.store.update_parameters(self.project, self.variant, native_economics_updates={"mode": "none"}, dry_run=False)
         self.assertFalse(res2["native_economics"]["configured"])
         txt2 = (self.ws / "Projects" / "Phase5Test.VC0").read_text(encoding="latin-1")

@@ -7,13 +7,13 @@ launch boundary and simulate losing the live worker registry.
 from __future__ import annotations
 
 import math
-import os
 from pathlib import Path
 import time
 import unittest
 from unittest.mock import patch
 
 from tests.e2e import test_mcp_full_workflows_e2e as workflows
+from tests.e2e._native import NativeWorkflowCase
 
 
 _AZIMUTH = 18.5
@@ -25,26 +25,7 @@ def _apply(transform, xy):
     return [a * xy[0] + b * xy[1] + t for a, b, t in transform["matrix_2x3"]]
 
 
-class RealRoofJobsE2E(unittest.TestCase):
-    # Reuse the Windows/opt-in/CLI/DataRO guards, isolated DemoHouse workspace
-    # and byte-for-byte INI cleanup without inheriting the other live tests.
-    _restore_inis = workflows.RealMcpServerWorkflowsE2E._restore_inis
-
-    def setUp(self):
-        setup = workflows.RealMcpServerWorkflowsE2E.setUp
-        if os.getenv("PVSYST_CLI") and not (os.getenv("PVSYST_E2E_CLI") or os.getenv("PVSYST_CONTRACT_CLI")):
-            with patch.dict(os.environ, PVSYST_E2E_CLI=os.environ["PVSYST_CLI"]):
-                setup(self)
-        else:
-            setup(self)
-
-        from pvsyst_auto.api.runtime import Runtime, ServerConfig, current_runtime
-
-        runtime = Runtime(ServerConfig(cli_path=self.cli, workspace=self.ws,
-                                       builtin_components=self.dataro / "ComposPV"))
-        self.addCleanup(current_runtime.reset, current_runtime.set(runtime))
-        self.client = runtime.client()
-
+class RealRoofJobsE2E(NativeWorkflowCase):
     def _roof_spec(self):
         from pvsyst_auto.api.schemas import HouseTaskRequest
         from pvsyst_auto.components.single_diode import (

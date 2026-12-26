@@ -43,6 +43,35 @@ def _check_decimal_step(val: Any, label: str, *, minimum: float, maximum: float,
     return fval
 
 
+def _normalize_soiling(value):
+    def percentage(amount):
+        return _check_decimal_step(amount, "losses.soiling", minimum=0.0, maximum=100.0, inclusive_max=True, quantum="0.1")
+
+    if isinstance(value, list):
+        if len(value) != 12:
+            raise ValueError("Monthly soiling requires exactly 12 percentage values (Jan..Dec)")
+        return {"mode": "monthly", "monthly_loss_pct": [percentage(month) for month in value]}
+    if not _is_number(value):
+        raise ValueError("Provide a scalar percentage (0..100) or 12 monthly percentages")
+    return {"mode": "constant", "yearly_loss_pct": percentage(value)}
+
+
+def _normalize_unavailability(value):
+    if not isinstance(value, dict) or value.get("mode") not in ("none", "periods", "random"):
+        raise ValueError("Provide unavailability with mode='none', 'periods', or 'random'")
+    if value["mode"] == "none":
+        if not set(value) <= {"mode", "periods"} or value.get("periods") is not None:
+            raise ValueError("Unavailability mode='none' does not accept periods or extra fields")
+        return {"mode": "none"}
+    if value["mode"] == "periods":
+        if not set(value) <= {"mode", "periods"}:
+            raise ValueError("Unknown field in losses.unavailability")
+        _validate_periods(value.get("periods"))
+    else:
+        _materialize_random_periods(_validate_random_settings(value))
+    return dict(value)
+
+
 def normalize_design_losses(losses: Any, *, allow_extended: bool = True) -> tuple[dict[str, Any], list[tuple[str, str]]]:
     """Validate and normalize design losses into native update payloads and (field, message) issues."""
     parsed: dict[str, Any] = {
@@ -71,80 +100,33 @@ def normalize_design_losses(losses: Any, *, allow_extended: bool = True) -> tupl
         if key not in allowed:
             continue
         parsed["explicit_keys"].add(key)
-        if key == "wind_factor":
-            try:
+        try:
+            if key == "wind_factor":
                 _, wind = thermal_pair(losses.get("UFactor"), value)
-                parsed["wind_factor"] = parsed["main_array_updates"][key] = wind
-            except ValueError as exc:
-                issues.append(("losses.wind_factor", str(exc)))
-        elif key == "ageing":
-            try:
-                parsed["ageing"] = normalize_ageing_spec(value)
-            except ValueError as exc:
-                issues.append(("losses.ageing", str(exc)))
-        elif key == "soiling":
-            if isinstance(value, list):
-                if len(value) != 12:
-                    issues.append(("losses.soiling", "Monthly soiling requires exactly 12 percentage values (Jan..Dec)"))
-                else:
-                    try:
-                        months = [_check_decimal_step(v, "losses.soiling", minimum=0.0, maximum=100.0, inclusive_max=True, quantum="0.1") for v in value]
-                        parsed["soiling"] = {"mode": "monthly", "monthly_loss_pct": months}
-                    except ValueError as exc:
-                        issues.append(("losses.soiling", str(exc)))
-            elif _is_number(value):
-                try:
-                    pct = _check_decimal_step(value, "losses.soiling", minimum=0.0, maximum=100.0, inclusive_max=True, quantum="0.1")
-                    parsed["soiling"] = {"mode": "constant", "yearly_loss_pct": pct}
-                except ValueError as exc:
-                    issues.append(("losses.soiling", str(exc)))
-            else:
-                issues.append(("losses.soiling", "Provide a scalar percentage (0..100) or 12 monthly percentages"))
-        elif key == "unavailability":
-            if not isinstance(value, dict) or value.get("mode") not in ("none", "periods", "random"):
-                issues.append(("losses.unavailability", "Provide unavailability with mode='none', 'periods', or 'random'"))
-            else:
-                mode = value["mode"]
-                try:
-                    if mode == "none":
-                        if not set(value) <= {"mode", "periods"} or value.get("periods") is not None:
-                            raise ValueError("Unavailability mode='none' does not accept periods or extra fields")
-                        parsed["unavailability"] = {"mode": "none"}
-                    elif mode == "periods":
-                        if not set(value) <= {"mode", "periods"}:
-                            raise ValueError("Unknown field in losses.unavailability")
-                        _validate_periods(value.get("periods"))
-                        parsed["unavailability"] = dict(value)
-                    else:
-                        cfg = _validate_random_settings(value)
-                        _materialize_random_periods(cfg)
-                        parsed["unavailability"] = dict(value)
-                except ValueError as exc:
-                    issues.append(("losses.unavailability", str(exc)))
-        elif key == "dc_wiring":
-            try:
-                parsed["dc_wiring"] = normalize_dc_wiring(value)
-            except ValueError as exc:
-                issues.append(("losses.dc_wiring", str(exc)))
-        elif key == "dc_wiring_loss_pct":
-            try:
-                parsed["dc_wiring_loss_pct"] = _check_decimal_step(
+                parsed[key] = parsed["main_array_updates"][key] = wind
+            elif key == "ageing":
+                parsed[key] = normalize_ageing_spec(value)
+            elif key == "soiling":
+                parsed[key] = _normalize_soiling(value)
+            elif key == "unavailability":
+                parsed[key] = _normalize_unavailability(value)
+            elif key == "dc_wiring":
+                parsed[key] = normalize_dc_wiring(value)
+            elif key == "dc_wiring_loss_pct":
+                parsed[key] = _check_decimal_step(
                     value, "losses.dc_wiring_loss_pct", minimum=0.0, maximum=99.0, inclusive_max=False, quantum="0.01"
                 )
-            except ValueError as exc:
-                issues.append(("losses.dc_wiring_loss_pct", str(exc)))
-        elif not _is_number(value):
-            issues.append((f"losses.{key}", "Require a supported finite numeric loss parameter"))
-        elif key == "UFactor":
-            try:
+            elif not _is_number(value):
+                raise ValueError("Require a supported finite numeric loss parameter")
+            elif key == "UFactor":
                 parsed["main_array_updates"][key] = _check_decimal_step(
                     value, "losses.UFactor", minimum=15, maximum=100, inclusive_max=True,
                     quantum="0.001" if "wind_factor" in losses else "0.1",
                 )
-            except ValueError as exc:
-                issues.append(("losses.UFactor", str(exc)))
-        else:
-            parsed["subarray_updates"][key] = value
+            else:
+                parsed["subarray_updates"][key] = value
+        except ValueError as exc:
+            issues.append((f"losses.{key}", str(exc)))
     return parsed, issues
 
 
@@ -233,14 +215,13 @@ def apply_design_losses_to_vc0_text(
     """Apply extended native design losses to VC0 text in memory."""
     has_bom = vc0_text.startswith("\ufeff")
     body = vc0_text[1:] if has_bom else vc0_text
-    lines = body.splitlines(keepends=True)
     meta: dict[str, Any] = {}
     if parsed_losses.get("wind_factor") is not None:
         pair = parsed_losses["main_array_updates"]
         body = write_native_thermal(body, u_factor=pair["UFactor"], wind_factor=pair["wind_factor"])
-        lines = body.splitlines(keepends=True)
         meta["thermal"] = {"UFactor": pair["UFactor"], "UVFactor": pair["wind_factor"],
                            "effect_verified": False, **thermal_scope()}
+    lines = body.splitlines(keepends=True)
     if parsed_losses.get("soiling") is not None:
         main_bounds = _find_section_bounds(lines, "pvMainArray")
         if main_bounds is None:
@@ -340,7 +321,7 @@ def build_loss_baseline_disclosure(
         }
     body = vc0_text[1:] if vc0_text.startswith("\ufeff") else vc0_text
     lines = body.splitlines(keepends=True)
-    parsed_objs = objects("".join(lines))
+    parsed_objs = objects(body)
     main_b = next(((b.line - 1, b.end_line - 1) for b in parsed_objs if b.object_type == "pvMainArray" and b.line >= 1 and b.end_line >= b.line), None)
     sys_b = next(((b.line - 1, b.end_line - 1) for b in parsed_objs if b.object_type == "pvSystem" and b.line >= 1 and b.end_line >= b.line), None)
 
@@ -355,16 +336,17 @@ def build_loss_baseline_disclosure(
     )
 
     unav_raw = system_unavail_state(lines, sys_b) if sys_b is not None else {"configured": None}
-    unav_src = "explicit" if "unavailability" in exp else ("unknown" if unav_raw.get("issue") or unav_raw.get("configured") is None else origin)
-    periods = unav_raw.get("periods") if isinstance(unav_raw.get("periods"), list) else []
-    sched_h = round(sum(float(p.get("duration") if p.get("duration") is not None else (p.get("duration_hours") or 0.0)) for p in periods if isinstance(p, dict)), 3)
+    configured = unav_raw["configured"]
+    unav_src = "explicit" if "unavailability" in exp else ("unknown" if unav_raw.get("issue") or configured is None else origin)
+    periods = unav_raw.get("periods", [])
+    sched_h = round(sum(float(period["duration"]) if period["duration"] is not None else 0.0 for period in periods), 3)
     req_unav = exp.get("unavailability") if isinstance(exp.get("unavailability"), dict) else {}
     unav_mode = (
-        "none" if unav_raw.get("configured") is False
-        else ("random" if req_unav.get("mode") == "random" else ("periods" if unav_raw.get("configured") else "unknown"))
+        "none" if configured is False
+        else ("random" if req_unav.get("mode") == "random" else ("periods" if configured else "unknown"))
     )
     unav_out: dict[str, Any] = {
-        "configured": unav_raw.get("configured"),
+        "configured": configured,
         "mode": unav_mode,
         "period_count": len(periods),
         "scheduled_hours": sched_h,
@@ -373,12 +355,11 @@ def build_loss_baseline_disclosure(
     if req_unav.get("mode") == "random":
         unav_out["random_seed"] = req_unav.get("random_seed", 7)
         unav_out["time_fraction_note"] = "Scheduled unavailable time fraction does not equal lost energy percentage."
-    unav_is_zero = unav_raw.get("configured") is False or len(periods) == 0
+    unav_is_zero = configured is False or not periods
 
     age_blk = next((b for b in parsed_objs if b.object_type == "pvAgeing"), None)
     age_src = "explicit" if "ageing" in exp else origin
-    if "ageing" in exp and isinstance(exp.get("ageing"), dict):
-        req_age = exp["ageing"]
+    if isinstance(req_age := exp.get("ageing"), dict):
         age_enabled = bool(req_age.get("enabled", True))
         age_out: dict[str, Any] = {"enabled": age_enabled, "source": "explicit"}
         if age_enabled:
@@ -388,43 +369,10 @@ def build_loss_baseline_disclosure(
         if age_blk is not None and "Year" in age_blk.fields:
             try:
                 age_out["simulation_year"] = int(float(age_blk.one("Year")[1]))
-            except (ValueError, TypeError):
+            except ValueError:
                 pass
 
     subs = [b for b in parsed_objs if b.object_type == "pvSubArray"]
-    pcts, ress = [], []
-    for sb in subs:
-        if "RSCablagePC" in sb.fields:
-            try:
-                pcts.append(round(float(sb.one("RSCablagePC")[1]), 2))
-            except (ValueError, TypeError):
-                pass
-        if "RSCablageCh" in sb.fields:
-            try:
-                ress.append(round(float(sb.one("RSCablageCh")[1]), 3))
-            except (ValueError, TypeError):
-                pass
-    dc_src = "explicit" if "dc_wiring_loss_pct" in exp or "dc_wiring" in exp else ("unknown" if not pcts and not ress else origin)
-    dc_out: dict[str, Any] = {
-        "loss_pct": pcts[0] if len(set(pcts)) == 1 else (pcts if pcts else None),
-        "resistance_mohm": ress[0] if len(set(ress)) == 1 else (ress if ress else None),
-        "source": dc_src,
-    }
-
-    modes = []
-    for sub in subs:
-        try:
-            modes.append("percent" if int(sub.one("Flags")[1].removeprefix("$"), 16) & 1 else "resistance")
-        except (ValueError, KeyError):
-            modes.append("unknown")
-    dc_out["saved_mode"] = modes[0] if len(set(modes)) == 1 else modes or None
-    if "dc_wiring_loss_pct" in exp:
-        dc_out["requested_mode"] = "percent"
-        dc_out["conversion_basis"] = "PAN one-diode STC MPP, or nominal STC when solving the MPP is unavailable"
-    if dc_wiring_readback is not None:
-        dc_out.update(dc_wiring_readback)
-        dc_out["requested_mode"] = "resistance"
-
     from pvsyst_auto.energy.system import ac_cabling_state
     from pvsyst_auto.project.circuit_core import transformer_state
     thermal = [float(b.one("UFactor")[1]) for b in parsed_objs if b.object_type == "pvMainArray" and "UFactor" in b.fields]
@@ -435,16 +383,37 @@ def build_loss_baseline_disclosure(
         saved_uc, saved_uv = read_native_thermal(vc0_text)
         wind.update(wind_factor_w_m2_k_per_m_s=saved_uv, wind_factor=saved_uv, wind_source=origin,
                     native_fields={"UFactor": saved_uc, "UVFactor": saved_uv})
-    sub_losses = []
+    dc_explicit = "dc_wiring_loss_pct" in exp or "dc_wiring" in exp
+    sub_losses, pcts, ress, modes = [], [], [], []
     for index, sub in enumerate(subs, 1):
         entries = {k: float(sub.one(k)[1]) for k in ("PMismMPP", "LIDLoss", "PQualityModU", "PQualityModI",
                    "PQualityModP", "RSCablagePC", "RSCablageCh") if k in sub.fields}
+        if "RSCablagePC" in entries:
+            pcts.append(round(entries["RSCablagePC"], 2))
+        if "RSCablageCh" in entries:
+            ress.append(round(entries["RSCablageCh"], 3))
+        try:
+            modes.append("percent" if int(sub.one("Flags")[1].removeprefix("$"), 16) & 1 else "resistance")
+        except ValueError:
+            modes.append("unknown")
         iams = [b.one("IAMMode")[1] for b in parsed_objs if b.object_type == "pvIAM" and "IAMMode" in b.fields
                 and sub.line < b.line < sub.end_line]
         sub_losses.append({"subarray": index, "fields": entries, "iam_mode": iams[0] if len(iams) == 1 else None,
                            "source": {k: "explicit" if ("ModuleQualityLoss" if k.startswith("PQuality") else k) in exp
-                                      else dc_src if k.startswith("RSCablage") else origin for k in entries},
+                                      else "explicit" if dc_explicit and k.startswith("RSCablage") else origin for k in entries},
                            "iam_source": origin if iams else "unknown"})
+    dc_out: dict[str, Any] = {
+        "loss_pct": pcts[0] if len(set(pcts)) == 1 else pcts or None,
+        "resistance_mohm": ress[0] if len(set(ress)) == 1 else ress or None,
+        "source": "explicit" if dc_explicit else origin if pcts or ress else "unknown",
+        "saved_mode": modes[0] if len(set(modes)) == 1 else modes or None,
+    }
+    if "dc_wiring_loss_pct" in exp:
+        dc_out["requested_mode"] = "percent"
+        dc_out["conversion_basis"] = "PAN one-diode STC MPP, or nominal STC when solving the MPP is unavailable"
+    if dc_wiring_readback is not None:
+        dc_out.update(dc_wiring_readback)
+        dc_out["requested_mode"] = "resistance"
     disclosure: dict[str, Any] = {
         "basis": "native_variant_fields", "effect_verified": False,
         "thermal": {**wind, "scope": "main_array", "u_factor_w_m2_k": thermal[0] if len(thermal) == 1 else None,

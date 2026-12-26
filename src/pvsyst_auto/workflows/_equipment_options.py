@@ -47,14 +47,15 @@ def associate_catalogue(rows):
     open_exports = defaultdict(lambda: defaultdict(set))
     qualifiers = defaultdict(lambda: defaultdict(set))
     for source, row in rows:
+        evidence = dict(row.rating_evidence)
         if row.label == "model" and row.model and row.rating_evidence:
-            evidence = dict(row.rating_evidence)
+            model = _key(row.model)
             for key in ("manufacturer", "variant", "suffix", "region", "grid"):
                 if key in evidence:
-                    qualifiers[row.equipment, _key(row.model)][key].add(_key(evidence[key]))
-            roles[_key(row.model)].add(row.equipment)
-            if row.equipment == "inverter" and _key(dict(row.rating_evidence).get("status", "")) == "open":
-                open_exports[source.entry.get("revision")][source.entry["id"]].add(_key(row.model))
+                    qualifiers[row.equipment, model][key].add(_key(evidence[key]))
+            roles[model].add(row.equipment)
+            if row.equipment == "inverter" and _key(evidence.get("status", "")) == "open":
+                open_exports[source.entry.get("revision")][source.entry["id"]].add(model)
         if row.label == "eta_definition" and row.original:
             definitions.append((source, row))
         if row.label == "active_equivalence" and row.original:
@@ -63,7 +64,7 @@ def associate_catalogue(rows):
             curve_rules.append((source, row))
         if row.label == "offered_model" and row.original:
             offers[source.entry["id"], _key(row.value)] = row
-        if dict(row.rating_evidence).get("unscaled_eta"):
+        if evidence.get("unscaled_eta"):
             exports.add(source.entry["id"])
     for source, row in rows:
         if row.model and row.rating_evidence:
@@ -103,9 +104,10 @@ def equipment_options(rows, selection, parse_value):
     for source, row in rows:
         if not row.model or not row.equipment or not row.rating_evidence:
             continue
-        if _key(row.model) == _key(selection.get(row.equipment) or ""):
+        model = _key(row.model)
+        if model == _key(selection.get(row.equipment) or ""):
             continue
-        key = row.equipment, _key(row.model), row.group
+        key = row.equipment, model, row.group
         evidence = source.evidence(row)
         option = options.setdefault(key, {"equipment": row.equipment, "model": row.model, "ratings": {}})
         if row.group:

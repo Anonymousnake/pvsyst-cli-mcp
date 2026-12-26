@@ -29,7 +29,8 @@ _MAX_CACHE_ENTRIES = 24
 _MAX_ENTRY_CELLS = 4_000_000
 _MAX_CACHE_CELLS = 10_000_000
 _LOCK = threading.Lock()
-_CACHE: OrderedDict[tuple[bytes, bool, bool, bool], "ColumnarResultTable"] = OrderedDict()
+_CacheKey = tuple[bytes, bool, bool]
+_CACHE: OrderedDict[_CacheKey, "ColumnarResultTable"] = OrderedDict()
 _TOTAL_CELLS = 0
 
 
@@ -152,22 +153,10 @@ def decode_csv_bytes(raw: bytes) -> str:
 _DEFAULT_DECODE_CSV_BYTES = decode_csv_bytes
 
 
-def _bytes_to_d_array(buf: bytes) -> array:
-    arr = array("d")
-    arr.frombytes(buf)
-    return arr
-
-
-def _bytes_to_q_array(buf: bytes) -> array:
-    arr = array("q")
-    arr.frombytes(buf)
-    return arr
-
-
 def _parse_raw_via_rust(
     raw: bytes, *, strict: bool, strict_numeric: bool, max_cells: int,
 ) -> ColumnarResultTable | None:
-    if decode_csv_bytes is not _DEFAULT_DECODE_CSV_BYTES or max_cells <= 0:
+    if max_cells <= 0:
         return None
     parsed = require_rust_core().parse_sfi_csv_columnar(raw, bool(strict), bool(strict_numeric), int(max_cells))
     if parsed is None:
@@ -269,29 +258,28 @@ def _result_number(value: str) -> float:
         return math.nan
 
 
-def _rows_from_cells(cell_iter, *, strict: bool = False):
-    _float, _nan = float, math.nan
-    for headers, stamp, values in cell_iter:
+def _numeric_values(headers, stamp, values, strict):
+    number, missing = float, math.nan
+    try:
+        return [number(value) if value else missing for value in values]
+    except ValueError:
+        if not strict:
+            return [_result_number(value) for value in values]
+    row = []
+    for index, raw in enumerate(values, 1):
+        text = raw.strip()
         try:
-            yield headers, [stamp] + [_float(v) if v else _nan for v in values]
+            row.append(number(text) if text else missing)
         except ValueError:
-            if not strict:
-                yield headers, [stamp] + [_result_number(v) for v in values]
-                continue
-            parsed: list[float] = []
-            for idx, raw in enumerate(values):
-                text = raw.strip()
-                if not text:
-                    parsed.append(_nan)
-                    continue
-                try:
-                    parsed.append(_float(text))
-                except ValueError:
-                    col_name = headers[idx + 1] if (idx + 1) < len(headers) else f"col_{idx + 1}"
-                    raise ValueError(
-                        f"Non-numeric value {raw!r} in column '{col_name}' at timestamp {stamp}"
-                    ) from None
-            yield headers, [stamp] + parsed
+            raise ValueError(
+                f"Non-numeric value {raw!r} in column '{headers[index]}' at timestamp {stamp}"
+            ) from None
+    return row
+
+
+def _rows_from_cells(cell_iter, *, strict: bool = False):
+    for headers, stamp, values in cell_iter:
+        yield headers, [stamp, *_numeric_values(headers, stamp, values, strict)]
 
 
 def clear_csv_cache() -> None:
@@ -302,7 +290,7 @@ def clear_csv_cache() -> None:
         _TOTAL_CELLS = 0
 
 
-def _store_table(key: tuple[bytes, bool, bool, bool], table: ColumnarResultTable) -> None:
+def _store_table(key: _CacheKey, table: ColumnarResultTable) -> None:
     global _TOTAL_CELLS
     cells = table.cells
     if cells > _MAX_ENTRY_CELLS or cells > _MAX_CACHE_CELLS:
@@ -323,7 +311,6 @@ class _ColumnarBuilder:
 
     __slots__ = (
         "headers",
-        "n_cols",
         "columns",
         "appends",
         "n_rows",
@@ -339,7 +326,6 @@ class _ColumnarBuilder:
     def __init__(self, headers: list[str], max_cells: int) -> None:
         self.headers = tuple(headers)
         n_val_cols = len(headers) - 1
-        self.n_cols = len(headers)
         self.columns = tuple(array("d") for _ in range(n_val_cols))
         self.appends = tuple(col.append for col in self.columns)
         self.n_rows = 0
@@ -351,17 +337,15 @@ class _ColumnarBuilder:
         self.oversized = False
         self.max_cells = max_cells
 
-    def add_row(self, row: list) -> None:
-        if self.oversized:
-            return
-        self.cells += len(row)
+    def add_row(self, stamp: datetime, values: list[float]) -> None:
+        self.cells += 1 + len(values)
         if self.cells > self.max_cells:
             self.oversized = True
             for col in self.columns:
                 del col[:]
             self.ts_arr = None
             return
-        sec = _dt_to_epoch_sec(row[0])
+        sec = _dt_to_epoch_sec(stamp)
         n = self.n_rows
         if n == 0:
             self.start_sec = sec
@@ -375,7 +359,6 @@ class _ColumnarBuilder:
                     self.step_sec = delta
                 else:
                     self.ts_arr = array("q", (self.start_sec, sec))
-                    self.step_sec = None
             elif delta != self.step_sec:
                 # Materialize previously implicit regular timestamps up to n-1, then append sec.
                 step = self.step_sec
@@ -386,8 +369,8 @@ class _ColumnarBuilder:
                 self.ts_arr = arr
                 self.step_sec = None
             self.prev_sec = sec
-        for idx, append_fn in enumerate(self.appends, start=1):
-            append_fn(row[idx])
+        for index, append_fn in enumerate(self.appends):
+            append_fn(values[index])
         self.n_rows = n + 1
 
     def build(self) -> ColumnarResultTable:
@@ -396,7 +379,7 @@ class _ColumnarBuilder:
             columns=self.columns,
             n_rows=self.n_rows,
             start_sec=self.start_sec,
-            regular_step_sec=self.step_sec if self.ts_arr is None else None,
+            regular_step_sec=self.step_sec,
             timestamps_sec=self.ts_arr,
             cells=self.cells,
         )
@@ -411,41 +394,22 @@ def _parse_text_to_columnar(
     # Fast line-split path when there are no CSV quotes and no bare CR line breaks.
     use_fast_split = '"' not in text and ("\r" not in text or text.count("\r") == text.count("\r\n"))
     if use_fast_split:
-        lines = text.split("\n")
+        lines = iter(text.split("\n"))
         # Strip trailing CR only (never split on \x1c/\x1f control chars).
-        header_idx = -1
-        separator = ";"
-        headers: list[str] = []
-        for idx, raw_line in enumerate(lines):
-            line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
-            if _HEADER_RE.match(line):
-                separator = line.lstrip()[4]
-                headers = [h.strip() for h in line.split(separator)]
-                header_idx = idx
+        for raw_line in lines:
+            if _HEADER_RE.match(raw_line):
+                separator = raw_line.lstrip()[4]
+                headers = [part.strip() for part in raw_line.split(separator)]
+                next(lines, None)
                 break
-        if header_idx < 0:
+        else:
             raise ValueError("Missing SFI result header (date; or date,)")
         n_headers = len(headers)
-        if n_headers < 2:
-            raise ValueError("SFI result has no numeric columns")
         max_rows = max_cells // n_headers
         if max_rows <= 0:
             return None
-        data_lines = lines[header_idx + 2 :]
-        n_val_cols = n_headers - 1
-        columns = tuple(array("d") for _ in range(n_val_cols))
-        appends = tuple(col.append for col in columns)
-        _float, _nan = float, math.nan
-        parse_ts = _result_timestamp
-        dt_to_sec = _dt_to_epoch_sec
-        n_rows = 0
-        start_sec = 0
-        prev_sec = 0
-        step_sec: int | None = None
-        ts_arr: array | None = None
-        for raw_line in data_lines:
-            if not raw_line:
-                continue
+        builder = _ColumnarBuilder(headers, max_cells=max_cells)
+        for raw_line in lines:
             line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
             if not line:
                 continue
@@ -454,84 +418,30 @@ def _parse_text_to_columnar(
             if not first and not any(p.strip() for p in parts):
                 continue
             try:
-                stamp = parse_ts(first)
+                stamp = _result_timestamp(first)
             except ValueError:
                 if strict:
                     raise ValueError("Invalid timestamp or unexpected row after SFI header") from None
                 continue
-            if n_rows >= max_rows:
+            if builder.n_rows >= max_rows:
                 return None
             n_parts = len(parts)
             if strict and n_parts > n_headers:
                 raise ValueError("Result row contains more values than its header")
             if n_parts < n_headers:
                 parts.extend([""] * (n_headers - n_parts))
-            # Parse numeric values before mutating columns so any strict error stays clean.
-            vals: list[float] | None = None
-            try:
-                vals = [_float(parts[i]) if parts[i] else _nan for i in range(1, n_headers)]
-            except ValueError:
-                if not strict_numeric:
-                    vals = [_result_number(parts[i]) for i in range(1, n_headers)]
-                else:
-                    vals = []
-                    for i in range(1, n_headers):
-                        raw_v = parts[i]
-                        cleaned = raw_v.strip()
-                        if not cleaned:
-                            vals.append(_nan)
-                            continue
-                        try:
-                            vals.append(_float(cleaned))
-                        except ValueError:
-                            raise ValueError(
-                                f"Non-numeric value {raw_v!r} in column '{headers[i]}' at timestamp {stamp}"
-                            ) from None
-            sec = dt_to_sec(stamp)
-            if n_rows == 0:
-                start_sec = sec
-                prev_sec = sec
-            elif ts_arr is not None:
-                ts_arr.append(sec)
-            else:
-                delta = sec - prev_sec
-                if n_rows == 1:
-                    if delta > 0:
-                        step_sec = delta
-                    else:
-                        ts_arr = array("q", (start_sec, sec))
-                        step_sec = None
-                elif delta != step_sec:
-                    assert step_sec is not None
-                    arr = array("q", (start_sec + k * step_sec for k in range(n_rows)))
-                    arr.append(sec)
-                    ts_arr = arr
-                    step_sec = None
-                prev_sec = sec
-            for append_fn, v in zip(appends, vals):
-                append_fn(v)
-            n_rows += 1
-        if n_rows == 0:
+            builder.add_row(stamp, _numeric_values(headers, stamp, parts[1:n_headers], strict_numeric))
+        if not builder.n_rows:
             raise ValueError("Result CSV contains no simulation rows")
-        return ColumnarResultTable(
-            headers=tuple(headers),
-            columns=columns,
-            n_rows=n_rows,
-            start_sec=start_sec,
-            regular_step_sec=step_sec if ts_arr is None else None,
-            timestamps_sec=ts_arr,
-            cells=n_rows * n_headers,
-        )
+        return builder.build()
 
     # Fallback through standard csv.reader for quoted fields / unusual line endings.
     builder: _ColumnarBuilder | None = None
-    for headers, row in _rows_from_cells(
-        _iter_result_cells_stream(io.StringIO(text, newline=""), strict=strict),
-        strict=strict_numeric,
-    ):
+    for headers, stamp, values in _iter_result_cells_stream(io.StringIO(text, newline=""), strict=strict):
+        numbers = _numeric_values(headers, stamp, values, strict_numeric)
         if builder is None:
             builder = _ColumnarBuilder(headers, max_cells=max_cells)
-        builder.add_row(row)
+        builder.add_row(stamp, numbers)
         if builder.oversized:
             return None
     if builder is None:
@@ -543,28 +453,14 @@ def _read_bounded_bytes(path: str | os.PathLike, limit: int) -> bytes | None:
     """Read up to ``limit`` bytes without pre-allocating a ``limit``-sized buffer for small files."""
     try:
         with open(path, "rb") as fh:
-            try:
-                size = os.fstat(fh.fileno()).st_size
-            except OSError:
-                size = 0
+            size = os.fstat(fh.fileno()).st_size
             if size > limit:
                 return None
-            if size > 0:
-                first = fh.read(size)
-                probe = fh.read(1)
-                if not probe:
-                    return first if len(first) <= limit else None
-                chunks = [first, probe]
-                total = len(first) + len(probe)
-                while total <= limit:
-                    chunk = fh.read(min(262_144, limit - total + 1))
-                    if not chunk:
-                        break
-                    chunks.append(chunk)
-                    total += len(chunk)
-                return b"".join(chunks) if total <= limit else None
-            chunks: list[bytes] = []
-            total = 0
+            first = fh.read(size + 1)
+            if len(first) <= size:
+                return first
+            chunks = [first]
+            total = len(first)
             while total <= limit:
                 chunk = fh.read(min(262_144, limit - total + 1))
                 if not chunk:
@@ -574,6 +470,23 @@ def _read_bounded_bytes(path: str | os.PathLike, limit: int) -> bytes | None:
             return b"".join(chunks) if total <= limit else None
     except OSError:
         return None
+
+
+def _cached_or_native(raw: bytes, strict: bool, strict_numeric: bool, max_cells: int) -> tuple[_CacheKey, ColumnarResultTable | None]:
+    key = (hashlib.blake2b(raw, digest_size=16).digest(), bool(strict), strict_numeric)
+    with _LOCK:
+        hit = _CACHE.get(key)
+        if hit is not None:
+            _CACHE.move_to_end(key)
+            return key, hit
+    try:
+        table = _parse_raw_via_rust(raw, strict=bool(strict), strict_numeric=strict_numeric, max_cells=max_cells)
+    except ValueError:
+        # Defer row-level strict validation errors to the streaming path to preserve lazy yield-before-raise timing.
+        return key, None
+    if table is not None:
+        _store_table(key, table)
+    return key, table
 
 
 def get_cached_result_table(
@@ -588,31 +501,20 @@ def get_cached_result_table(
         return None
 
     eff_strict_num = bool(strict) if strict_numeric is None else bool(strict_numeric)
-    default_decoder = decode_csv_bytes is _DEFAULT_DECODE_CSV_BYTES
     max_cells = min(_MAX_ENTRY_CELLS, _MAX_CACHE_CELLS)
-    if not default_decoder:
+    if decode_csv_bytes is not _DEFAULT_DECODE_CSV_BYTES:
         return _parse_text_to_columnar(
             decode_csv_bytes(raw), strict=bool(strict), strict_numeric=eff_strict_num, max_cells=max_cells,
         )
 
-    key = (hashlib.blake2b(raw, digest_size=16).digest(), bool(strict), eff_strict_num, True)
-    with _LOCK:
-        hit = _CACHE.get(key)
-        if hit is not None:
-            _CACHE.move_to_end(key)
-            return hit
-
-    try:
-        table = _parse_raw_via_rust(raw, strict=bool(strict), strict_numeric=eff_strict_num, max_cells=max_cells)
-    except ValueError:
-        table = None
-    if table is None:
-        table = _parse_text_to_columnar(
-            decode_csv_bytes(raw), strict=bool(strict), strict_numeric=eff_strict_num, max_cells=max_cells,
-        )
-    if table is None:
-        return None
-    _store_table(key, table)
+    key, table = _cached_or_native(raw, strict, eff_strict_num, max_cells)
+    if table is not None:
+        return table
+    table = _parse_text_to_columnar(
+        decode_csv_bytes(raw), strict=bool(strict), strict_numeric=eff_strict_num, max_cells=max_cells,
+    )
+    if table is not None:
+        _store_table(key, table)
     return table
 
 
@@ -642,24 +544,10 @@ def cached_iter_result_csv(
         yield from stream_from_text(text_stream)
         return
 
-    key = (hashlib.blake2b(raw, digest_size=16).digest(), bool(strict), eff_strict_num, True)
-    with _LOCK:
-        hit = _CACHE.get(key)
-        if hit is not None:
-            _CACHE.move_to_end(key)
-    if hit is not None:
-        yield from hit.iter_rows()
-        return
-
     max_cells = min(_MAX_ENTRY_CELLS, _MAX_CACHE_CELLS)
-    try:
-        rs_table = _parse_raw_via_rust(raw, strict=bool(strict), strict_numeric=eff_strict_num, max_cells=max_cells)
-    except ValueError:
-        # Defer row-level strict validation errors to the streaming path to preserve lazy yield-before-raise timing.
-        rs_table = None
-    if rs_table is not None:
-        _store_table(key, rs_table)
-        yield from rs_table.iter_rows()
+    key, table = _cached_or_native(raw, strict, eff_strict_num, max_cells)
+    if table is not None:
+        yield from table.iter_rows()
         return
 
     text_stream = io.StringIO(decode_csv_bytes(raw), newline="")
@@ -667,7 +555,8 @@ def cached_iter_result_csv(
     for headers, row in stream_from_text(text_stream):
         if builder is None:
             builder = _ColumnarBuilder(headers, max_cells=max_cells)
-        builder.add_row(row)
+        if not builder.oversized:
+            builder.add_row(row[0], row[1:])
         yield headers, row
     if builder is not None and not builder.oversized:
         _store_table(key, builder.build())

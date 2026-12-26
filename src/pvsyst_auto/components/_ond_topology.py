@@ -65,7 +65,7 @@ def _model_column(lines: list[str], model: str | None) -> int | None:
     requested = " ".join(model.split()).casefold()
     for line in lines:
         cells = _cells(line)
-        if len(cells) < 2 or not _MODEL_HEADER.match(cells[0].strip()):
+        if len(cells) < 2 or not _MODEL_HEADER.match(cells[0]):
             continue
         for index, cell in enumerate(cells[1:], 1):
             if " ".join(cell.split()).casefold() == requested:
@@ -83,57 +83,40 @@ def _selected_data(cells: list[str], selected_column: int | None) -> tuple[str, 
     return "", None
 
 
-def _semantic_candidate(line: str, selected_column: int | None) -> dict[str, Any] | None:
-    excerpt = line.strip()
-    cells = _cells(line)
-    label_index = next((index for index, cell in enumerate(cells) if _MPPT_LABEL.search(cell)), None)
-    if label_index is None:
-        return None
-    label_match = _MPPT_LABEL.search(cells[label_index])
+def _semantic_candidate(line: str, cells: list[str], data: str, column: int | None) -> dict[str, Any] | None:
+    label_match = next((match for cell in cells if (match := _MPPT_LABEL.search(cell))), None)
     if label_match is None:
         return None
     if len(cells) == 1:
-        data = cells[label_index][label_match.end():].lstrip(" :=：|;")
-        column = None
-    else:
-        data, column = _selected_data(cells, selected_column)
-        if not data:
-            return None
+        data = data[label_match.end():].lstrip(" :=：|;")
     mppt_match = _MPPT_VALUE.match(data)
     if mppt_match is None:
         return None
     mppt_token = mppt_match["value"]
-    mppt_value = _count_value(mppt_token)
-    mppt_hit = _hit(mppt_value, excerpt, mppt_token, mppt_match["unit"] or "")
+    mppt_hit = _hit(int(mppt_token), line, mppt_token, mppt_match["unit"] or "")
     socket_match = _SOCKET_VALUE.search(data) or _SOCKET_VALUE_AFTER.search(data)
     socket_value = _count_value(socket_match["value"]) if socket_match else None
     return {
         "mppt_hit": mppt_hit,
         "socket_count": socket_value,
-        "line_excerpt": excerpt,
+        "line_excerpt": line,
         "column": column,
     }
 
 
-def _explicit_candidate(line: str, selected_column: int | None) -> dict[str, Any] | None:
-    cells = _cells(line)
-    data, column = _selected_data(cells, selected_column)
+def _explicit_candidate(line: str, data: str, column: int | None) -> dict[str, Any] | None:
     match = _EXPLICIT_PAIR.search(data)
-    excerpt = line.strip()
-    if match is None:
+    mppt_hit = None
+    if match:
+        mppt_hit = _hit(int(match["mppt"]), line, match["mppt"], match["mppt_unit"])
+    else:
         match = _TOTAL_INPUT.search(data)
         if match is None:
             return None
-        return {
-            "mppt_hit": None,
-            "inputs_hit": _hit(_count_value(match["inputs"]), excerpt, match["inputs"], match["input_unit"] or ""),
-            "line_excerpt": excerpt,
-            "column": column,
-        }
     return {
-        "mppt_hit": _hit(int(match["mppt"]), excerpt, match["mppt"], match["mppt_unit"]),
-        "inputs_hit": _hit(int(match["inputs"]), excerpt, match["inputs"], match["input_unit"]),
-        "line_excerpt": excerpt,
+        "mppt_hit": mppt_hit,
+        "inputs_hit": _hit(int(match["inputs"]), line, match["inputs"], match["input_unit"] or ""),
+        "line_excerpt": line,
         "column": column,
     }
 
@@ -147,13 +130,17 @@ def extract_ond_topology(text: str, model: str | None = None) -> dict[str, Any] 
     """Return literal topology hits and a separately disclosed input derivation."""
     lines = [line.strip() for line in text.splitlines()]
     selected_column = _model_column(lines, model)
-    semantic = [candidate for line in lines if (candidate := _semantic_candidate(line, selected_column))]
-    explicit = [candidate for line in lines if (candidate := _explicit_candidate(line, selected_column))]
-    if not semantic and not explicit:
-        return None
+    semantic, explicit = [], []
+    for line in lines:
+        cells = _cells(line)
+        data, column = _selected_data(cells, selected_column)
+        if candidate := _semantic_candidate(line, cells, data, column):
+            semantic.append(candidate)
+        if candidate := _explicit_candidate(line, data, column):
+            explicit.append(candidate)
 
     issues: list[str] = []
-    mppt_candidates = [*semantic, *(candidate for candidate in explicit if candidate.get("mppt_hit"))]
+    mppt_candidates = [*semantic, *(candidate for candidate in explicit if candidate["mppt_hit"])]
     if not mppt_candidates:
         return None
     mppt_values = {int(candidate["mppt_hit"][0]) for candidate in mppt_candidates}
@@ -163,7 +150,7 @@ def extract_ond_topology(text: str, model: str | None = None) -> dict[str, Any] 
     socket_count, socket_conflict = _same_value(semantic, "socket_count")
     if socket_conflict:
         issues.append("Conflicting sockets-per-MPPT counts in the selected OND source")
-    input_values = {int(candidate["inputs_hit"][0]) for candidate in explicit if candidate.get("inputs_hit")}
+    input_values = {int(candidate["inputs_hit"][0]) for candidate in explicit}
     if len(input_values) > 1:
         issues.append("Conflicting total input counts in the selected OND source")
     explicit_inputs = next(iter(input_values)) if len(input_values) == 1 else None
@@ -172,7 +159,7 @@ def extract_ond_topology(text: str, model: str | None = None) -> dict[str, Any] 
         issues.append("Total inputs disagree with MPPTs multiplied by sockets per MPPT")
 
     preferred = mppt_candidates[0]
-    inputs_hit = next((candidate["inputs_hit"] for candidate in explicit if candidate.get("inputs_hit")), None)
+    inputs_hit = explicit[0]["inputs_hit"] if explicit else None
     derived_hit = None
     if derived_inputs is not None and inputs_hit is None:
         derived_hit = _hit(derived_inputs, preferred["line_excerpt"], preferred["mppt_hit"][3], "")
@@ -185,7 +172,7 @@ def extract_ond_topology(text: str, model: str | None = None) -> dict[str, Any] 
         "socket_count": socket_count,
         "derived_inputs": derived_inputs if inputs_hit is None else explicit_inputs,
         "excerpt": preferred["line_excerpt"],
-        "source_position": {"line": lines.index(preferred["line_excerpt"]) + 1, "column": preferred.get("column")},
+        "source_position": {"line": lines.index(preferred["line_excerpt"]) + 1, "column": preferred["column"]},
     }
 
 
@@ -193,8 +180,6 @@ def derive_bound_topology(*, sources: dict[str, dict[str, Any]], declarations: l
                           binding: dict[str, Any], component_model: str) -> dict[str, Any] | None:
     """Derive total inputs only from an accepted, non-assumption MPPT citation."""
     bound_mppt = binding.get("values", {}).get("NbMPPT") or []
-    if not bound_mppt:
-        return None
     for entry in bound_mppt:
         source_id = entry.get("source_id")
         source = sources.get(source_id, {})
@@ -211,7 +196,7 @@ def derive_bound_topology(*, sources: dict[str, dict[str, Any]], declarations: l
         topology = extract_ond_topology(source.get("text", ""), component_model)
         if topology is None:
             topology = extract_ond_topology(declaration["excerpt"], component_model)
-        if topology is None or topology.get("mppt_hit") is None:
+        if topology is None:
             continue
         if topology["status"] != "ok":
             return topology

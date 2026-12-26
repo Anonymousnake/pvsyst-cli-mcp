@@ -2,12 +2,8 @@
 from __future__ import annotations
 
 import math
-from pathlib import Path
-import tempfile
 import unittest
 
-from pvsyst_auto.components.store import ComponentStore
-from pvsyst_auto.project.variants import VariantStore
 from pvsyst_auto.scene.cad_import import COLLADA_141_NS, parse_pvc_141, read_cad_scene_preview
 from pvsyst_auto.scene.dome import build_dome_3d_shading, dome_footprint_depth_m
 from pvsyst_auto.scene.dxf_import import parse_ascii_dxf
@@ -16,9 +12,7 @@ from pvsyst_auto.scene.reader import plan_ground_polygon_layout
 from pvsyst_auto.scene.terrain import build_terrain_mesh, drape_shed_tables_on_terrain
 from pvsyst_auto.workflows.design import prepare_design_project
 from pvsyst_auto.workflows.report_layout import _table_corners_3d, build_layout_figures, resolve_report_layout
-from tests._fixtures import init_full_workspace
-from tests.unit.core.test_bifacial_utility import UTILITY_OND, UTILITY_PAN, _FakeUtilityCLI
-from tests.unit.core.test_synthesize import MET_TEXT, SITE_TEXT
+from tests.unit.core.test_bifacial_utility import UtilityWorkspace, _FakeUtilityCLI
 
 
 def _make_sloped_pvc(
@@ -75,17 +69,9 @@ def _make_sloped_pvc(
 </COLLADA>"""
 
 
-class Issue309RegressionsTests(unittest.TestCase):
+class Issue309RegressionsTests(UtilityWorkspace):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.ws = init_full_workspace(Path(self._tmp.name))
-        (self.ws / "Sites" / "Geneva_MN90.SIT").write_text(SITE_TEXT, encoding="utf-8")
-        (self.ws / "Meteo" / "Geneva_MN90_SYN.MET").write_text(MET_TEXT, encoding="utf-8")
-        (self.ws / "ComposPV" / "PVmodules" / "Bifi440.PAN").write_text(UTILITY_PAN, encoding="utf-8")
-        (self.ws / "ComposPV" / "Inverters" / "Inv50.OND").write_text(UTILITY_OND, encoding="utf-8")
-        self.components = ComponentStore(self.ws)
-        self.store = VariantStore(self.ws, self.components)
+        super().setUp()
         self.cli = _FakeUtilityCLI(self.ws, year=2024, nominal_dc_kw=52.8, use_sfi_writer=False)
 
     def test_type_origine2_footprints_stay_inside_site_and_clear_exclusions(self) -> None:

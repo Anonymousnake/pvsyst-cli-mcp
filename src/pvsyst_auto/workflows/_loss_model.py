@@ -76,20 +76,20 @@ def resolve_losses(spec, config):
         raise ValueError('Resolve one grid project at a time for a loss model')
     evidence = {'basis':config['reference'],'parameters':{},'assumptions':[], 'missing_evidence':[]}
     direct = spec.get('losses') or {}
-    has_wind = 'wind_factor' in config or 'wind_factor' in direct
-    if has_wind:
-        if 'wind_factor' in direct:
-            thermal_pair(direct.get('UFactor'), direct['wind_factor'])
-        if 'wind_factor' in config:
-            thermal_pair(config.get('u_factor'), config['wind_factor'])
-        if 'wind_factor' in direct and 'wind_factor' in config and direct['wind_factor'] != config['wind_factor']:
+    if 'wind_factor' in direct:
+        thermal_pair(direct.get('UFactor'), direct['wind_factor'])
+    if 'wind_factor' in config:
+        thermal_pair(config.get('u_factor'), config['wind_factor'])
+        if 'wind_factor' in direct and direct['wind_factor'] != config['wind_factor']:
             raise ValueError('Conflicting explicit loss for wind_factor')
-    if config.get('mounting') and 'u_factor' not in config and 'UFactor' in (spec.get('losses') or {}):
-        config = {**config,'u_factor':spec['losses']['UFactor']}
     if config.get('mounting') and 'u_factor' not in config:
-        config = {**config, 'estimated_u_factor':_MOUNT[config['mounting']]}
-        evidence['assumptions'].append('UFactor estimated from mounting and ventilation. Wind term not explicit; site fit unverified')
+        if 'UFactor' in direct:
+            config = {**config, 'u_factor':direct['UFactor']}
+        else:
+            config = {**config, 'estimated_u_factor':_MOUNT[config['mounting']]}
+            evidence['assumptions'].append('UFactor estimated from mounting and ventilation. Wind term not explicit; site fit unverified')
     losses = spec.setdefault('losses',{})
+    has_wind = 'wind_factor' in config or 'wind_factor' in direct
     if has_wind:
         losses['wind_factor'] = config.get('wind_factor', direct.get('wind_factor'))
         evidence['assumptions'].append('Native heat coefficients only; a prescribed owner temperature law is unverified.')
@@ -164,30 +164,33 @@ def verify_loss_settings(text, config):
         from pvsyst_auto.workflows._wind_native import read_native_thermal
         if read_native_thermal(text) != thermal_pair(config.get('u_factor'), config['wind_factor']):
             raise ValueError('Saved UFactor/UVFactor differ from the selected thermal model')
-    lines = text.lstrip('\ufeff').splitlines(keepends=True)
+    body = text.lstrip('\ufeff')
+    lines = body.splitlines(keepends=True)
+    blocks = objects(body)
     records = []
     if ac := config.get('ac_cabling'):
-        main = next((b for b in objects(''.join(lines)) if b.object_type == 'pvMainArray'), None)
+        main = next((block for block in blocks if block.object_type == 'pvMainArray'), None)
         if main is None or main.one('ACWireMetal')[1] != ac['metal']:
             raise ValueError('Saved AC conductor differs from the supplied material')
-    for start,end in _iam_slices(lines):
-        part = lines[start:end]
+    for subarray in blocks:
+        if subarray.object_type != 'pvSubArray':
+            continue
+        part = lines[subarray.line - 1:subarray.end_line]
         record = {}
         if 'iam' in config:
             actual = iam_model_state(part,(0,len(part)-1))
             if actual['effective'] != config['iam'] or (config['iam']=='ashrae' and actual['stored_ashrae_b0']!=config['ashrae_b0']):
                 raise ValueError('Saved IAM model differs from the selected optical evidence')
             record['iam'] = actual
-        if ac := config.get('ac_cabling'):
+        if ac:
             block = objects(''.join(part))[0]
-            if (block.one('ACWireNoSect')[1]!=section_index(ac['section']) or
-                    abs(float(block.one('ACWireLength')[1])-ac['length_m'])>0.00001):
+            section = block.one('ACWireNoSect')[1]
+            if (section != section_index(ac['section']) or
+                    abs((length := float(block.one('ACWireLength')[1])) - ac['length_m']) > 0.00001):
                 raise ValueError('Saved AC geometry differs from the supplied run')
-            record['ac_metal'] = ac['metal']
-            record['ac_section_id'] = block.one('ACWireNoSect')[1]
-            record['ac_length_m'] = float(block.one('ACWireLength')[1])
+            record.update(ac_metal=ac['metal'], ac_section_id=section, ac_length_m=length)
         if record:
             records.append(record)
-    if (config.get('iam') or config.get('ac_cabling')) and not records:
+    if (config.get('iam') or ac) and not records:
         raise ValueError('No native subarray for optical and cable readback')
     return records

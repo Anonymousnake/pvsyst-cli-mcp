@@ -116,20 +116,28 @@ class RoofSectionTests(unittest.TestCase):
                 self.assertIn("sensitivity_authorization", str(check["issues"]))
 
 
-class RoofRevisionTests(unittest.TestCase):
+class TiltRevisionFixture(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = init_workspace(Path(temporary.name) / "Workspace")
         self.store = VariantStore(root, components=ComponentStore(root))
         self.cli = _OfflineRevision(root)
+        self.projects = root / "Projects"
         write_utf8_crlf(root / "Sites/Plain.SIT", "PVObject_=pvSite\n  Site=Office\n  TimeZone=1.0\n"
                         "  Latitude=40.2\n  Longitude=12.3\nEnd of PVObject pvSite\n")
         write_utf8_crlf(root / "Meteo/Station.MET", "PVObject_=pvMeteo\n  Site=Office\n  Year=2024\n"
                         + "\n".join(f"2024/{month:02d}/01 00:00,0,20" for month in range(1, 13))
                         + "\nEnd of PVObject pvMeteo\n")
-        project = synthesize_project_and_variant(self.store, site_name="Plain.SIT", met_name="Station.MET", tilt_deg=20)
-        self.projects = root / "Projects"
+
+    def synthesize(self, **geometry):
+        return synthesize_project_and_variant(self.store, site_name="Plain.SIT", met_name="Station.MET", **geometry)
+
+
+class RoofRevisionTests(TiltRevisionFixture):
+    def setUp(self):
+        super().setUp()
+        project = self.synthesize(tilt_deg=20)
         (self.projects / "Office.PRJ").write_text(project["prj_text"], encoding="utf-8", newline="")
         (self.projects / "Office.VC0").write_text(project["vc0_text"], encoding="utf-8", newline="")
         self.original = self.store.inspect_project("Office.PRJ")["files"]
@@ -172,8 +180,7 @@ class RoofRevisionTests(unittest.TestCase):
         subarrays = [{"subarray_id": identifier, "orientation_id": identifier, "pan_name": "Panel.PAN",
                       "ond_name": "Unit.OND", "n_mod_serie": 15, "n_string_ch": 2, "n_inverter": 1,
                       "n_inv_mppt": 2, "independent_mppt": True, "pnom_ac_in_mppt": 5.0} for identifier in (1, 2)]
-        project = synthesize_project_and_variant(self.store, site_name="Plain.SIT", met_name="Station.MET",
-                                                 orientations=orientations, subarrays=subarrays)
+        project = self.synthesize(orientations=orientations, subarrays=subarrays)
         (self.projects / "Office.VC0").write_text(project["vc0_text"], encoding="utf-8", newline="")
         result = self.revise(sensitivity_authorization="Owner study", dry_run=False)
         self.assertEqual(result["status"], "blocked", result["issues"])

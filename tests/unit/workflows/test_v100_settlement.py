@@ -74,53 +74,54 @@ class SettlementTests(unittest.TestCase):
         self.assertNotIn('annual', result['owner_settlement_check'])
         self.assertTrue(result['construction_withheld'])
 
+
+class NativeSettlementTests(power.NativeLimitFixture):
     def test_saved_bank_rechecked_and_weaker_requested_limit_cannot_hide_violation(self):
-        fixture = power.NativeLimitTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
-        fixture.build()
-        store = VariantStore(fixture.root, fixture.components)
-        self.path.write_bytes(power.export(readings={2: '18.001'}).encode())
+        self.build()
+        store = VariantStore(self.root, self.components)
+        path = self.root / 'Results/year.csv'
+        path.write_bytes(power.export(readings={2: '18.001'}).encode())
         context = dict(store=store, project='Panel.PRJ', variant='VC0')
         for limit in (None, {'max_active_kw': 19, 'source': 'Another declaration'}):
             result = {'status': 'completed'}
-            record_inverter_check(result, self.path, 2025, limit=limit, **context)
+            record_inverter_check(result, path, 2025, limit=limit, **context)
             self.assertEqual(18, result['native_inverter_envelope']['max_active_kw'])
             self.assertEqual('exceeded', result['inverter_output_check']['status'])
             self.assertEqual('18.001', result['inverter_output_check']['exceedances'][0]['raw_value'])
             self.assertEqual(limit, result.get('inverter_limit'))
-            record_inverter_check(result, self.path, 2025, loading=True, **context)
-        fixture.sidecar.unlink()
+            record_inverter_check(result, path, 2025, loading=True, **context)
+        self.sidecar.unlink()
         with self.assertRaises(ValueError):
-            record_inverter_check(result, self.path, 2025, loading=True, **context)
+            record_inverter_check(result, path, 2025, loading=True, **context)
 
+
+class SettlementHandoverTests(handover.HandoverFixture):
     def test_handover_recomputes_separate_schedule_and_rejects_stale_claims(self):
-        for stale in (False, True):
-            fixture = handover.HourlyHandoverTests()
-            fixture.setUp()
-            self.addCleanup(fixture.doCleanups)
-            fixture.bind(handover.annual())
-            result = fixture.result
-            result.update(native_consumption_verified=True, owner_settlement=TERMS.copy())
-            record_inverter_check(result, fixture.source, 2025, limit=power.LIMIT)
-            if stale:
-                result['owner_settlement_check']['annual']['owner_grid_kwh'] = 0
-            summary, documents, roles = fixture.export()
-            verify_scope(fixture.inventory, summary, documents)
-            self.assertTrue(summary['recommendation_withheld'])
-            self.assertNotIn(TERMS['source'], json.dumps(roles))
-            if stale:
-                self.assertNotIn(OWNER, documents)
-                self.assertEqual('missing', summary['owner_settlement'])
-            else:
-                self.assertEqual('included', summary['owner_settlement'])
-                self.assertEqual(8760, len(handover.table(documents, OWNER)))
-                self.assertEqual(roles['owner_settlement']['schedule_sha256'], sha256(documents[OWNER]).hexdigest())
-                members = {item['relative']: item for item in _members(fixture.inventory, documents)}
-                self.assertEqual(roles['owner_settlement']['schedule_sha256'], members[OWNER]['sha256'])
-                with self.assertRaisesRegex(ValueError, 'Unexpected handover document'):
-                    _members(fixture.inventory, {**documents, 'engineering/unknown.csv': b'unrequested'})
-                self.assertNotIn('owner_grid_kwh', handover.table(documents, handover.HOURLY)[0])
-                documents[OWNER] += b'changed'
-                with self.assertRaises(ValueError):
-                    verify_scope(fixture.inventory, summary, documents)
+        data = handover.annual()
+        self.bind(data)
+        self.result.update(native_consumption_verified=True, owner_settlement=TERMS.copy())
+        record_inverter_check(self.result, self.source, 2025, limit=power.LIMIT)
+        summary, documents, roles = self.export()
+        verify_scope(self.inventory, summary, documents)
+        self.assertTrue(summary['recommendation_withheld'])
+        self.assertNotIn(TERMS['source'], json.dumps(roles))
+        self.assertEqual('included', summary['owner_settlement'])
+        self.assertEqual(8760, len(handover.table(documents, OWNER)))
+        checksum = roles['owner_settlement']['schedule_sha256']
+        self.assertEqual(checksum, sha256(documents[OWNER]).hexdigest())
+        members = {item['relative']: item for item in _members(self.inventory, documents)}
+        self.assertEqual(checksum, members[OWNER]['sha256'])
+        with self.assertRaisesRegex(ValueError, 'Unexpected handover document'):
+            _members(self.inventory, {**documents, 'engineering/unknown.csv': b'unrequested'})
+        self.assertNotIn('owner_grid_kwh', handover.table(documents, handover.HOURLY)[0])
+        with self.assertRaises(ValueError):
+            verify_scope(self.inventory, summary, {**documents, OWNER: documents[OWNER] + b'changed'})
+
+        self.reset_inventory(data)
+        self.result['owner_settlement_check']['annual']['owner_grid_kwh'] = 0
+        summary, documents, roles = self.export()
+        verify_scope(self.inventory, summary, documents)
+        self.assertTrue(summary['recommendation_withheld'])
+        self.assertNotIn(TERMS['source'], json.dumps(roles))
+        self.assertNotIn(OWNER, documents)
+        self.assertEqual('missing', summary['owner_settlement'])

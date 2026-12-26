@@ -11,6 +11,19 @@ from pvsyst_auto.engineering.sizing import _inspect_ond_mppt_limits
 from pvsyst_auto.project.paths import is_reparse_point, workspace_file
 
 
+def _finite_float(val: Any, label: str, *, minimum: float | None = None, maximum: float | None = None) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{label} must be a finite number, got {val!r}")
+    out = float(val)
+    if not math.isfinite(out):
+        raise ValueError(f"{label} must be finite, got {val!r}")
+    if minimum is not None and out < minimum:
+        raise ValueError(f"{label} must be >= {minimum}, got {out}")
+    if maximum is not None and out > maximum:
+        raise ValueError(f"{label} must be <= {maximum}, got {out}")
+    return out
+
+
 def _opt_float(val: Any) -> float | None:
     if val is None or isinstance(val, bool):
         return None
@@ -162,7 +175,7 @@ def parse_ond_entry(comp_store: ComponentStore, name: str, library: str = "works
         if not text:
             return None
         rf = comp_store._fields(text)
-    except (ValueError, OSError, FileNotFoundError):
+    except (ValueError, OSError):
         return None
     f = lambda key: (rf.get(key) or [None])[0]
     nb_mppt = int(_opt_float(f("NbMPPT")) or 1)
@@ -242,7 +255,7 @@ def list_ond_candidates(
     while True:
         try:
             listed = comp_store.list("OND", library=library, offset=offset, limit=page_size)
-        except (ValueError, OSError, FileNotFoundError):
+        except (ValueError, OSError):
             break
         items = listed.get("items") or ()
         for item in items:

@@ -103,6 +103,8 @@ class WindNativeTests(unittest.TestCase):
 
 
 class WindWeatherTests(unittest.TestCase):
+    year = 2021
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -110,30 +112,35 @@ class WindWeatherTests(unittest.TestCase):
         self.source = self.folder / "source.csv"
         self.native = self.folder / "hourly.csv"
         self.station = self.folder / "station.csv"
-        self.year = 2021
 
-    def _write_year(self):
+    @classmethod
+    def setUpClass(cls):
         source = ["#Weather data hourly data", "#Site;Plain", "#Country;China", "#Data Source;Test",
                   "#Time step;Hour", "#Latitude;35", "#Longitude;120", "#Altitude;200", "#Time Zone;8",
                   "Year;Month;Day;Hour;GHI;DHI;Tamb;WindVel", ";;;;W/m2;W/m2;deg.C;m/s"]
         native = ["PVSYST 8.1.7", "date;GlobHor;DiffHor;T_Amb;WindVel;TArray;GlobInc;GlobEff;EArray;EOutInv;E_Grid",
                   ";W/m2;W/m2;degC;m/s;degC;W/m2;W/m2;kW;kW;kW"]
         station = ["time,total,sky,air,speed"]
+        start = datetime(cls.year, 1, 1)
         for hour in range(8760):
-            stamp = datetime(self.year, 1, 1) + timedelta(hours=hour)
+            stamp = start + timedelta(hours=hour)
             ghi = 480 if 7 <= stamp.hour < 17 else 0
             speed = (hour % 10) / 2
             source.append(f"{stamp:%Y;%m;%d;%H};{ghi};{ghi // 3};18;{speed}")
             native.append(f"{stamp:%d/%m/%y %H:%M};{ghi};{ghi // 3};18;{speed};25;{ghi};{ghi};3;2;2")
             station.append(f"{stamp:%Y-%m-%d %H:%M},{ghi},{ghi // 3},18,{speed}")
-        for file, text in ((self.source, source), (self.native, native), (self.station, station)):
-            file.write_text("\n".join(text) + "\n", encoding="utf-8")
+        cls.source_text, cls.native_text, cls.station_text = ("\n".join(rows) + "\n" for rows in (source, native, station))
+
+    def _write_year(self):
+        self.source.write_text(self.source_text, encoding="utf-8")
+        self.native.write_text(self.native_text, encoding="utf-8")
 
     def _verify(self, wind_factor=1.3, year=2021):
         return verify_wind_thermal(self.native, weather_path=self.source, year=year, u_factor=24, wind_factor=wind_factor)
 
     def test_station_wind_is_opt_in_and_requires_units_and_distinct_mapping(self):
-        self._write_year()
+        self.station.write_text(self.station_text, encoding="utf-8")
+        self.native.write_text(self.native_text, encoding="utf-8")
         spec = WeatherSourceFormat.model_validate({
             "site": {"name": "Plain", "country": "China", "data_source": "Test", "latitude": 35,
                      "longitude": 120, "altitude_m": 200, "utc_offset_minutes": 480},

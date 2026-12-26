@@ -72,28 +72,29 @@ def transposed(number, header, body, declared, offset):
     revision = None
     for line, cells in body:
         label = cells[0]
-        if len(cells) == 1 and "efficiency" in label.casefold():
+        name = label.casefold()
+        if len(cells) == 1 and "efficiency" in name:
             context = label
             continue
-        if label.casefold() == "status":
+        if name == "status":
             if status:
                 raise ValueError(f"Competing equipment status rows at line {line}")
             status = line, cells
-        if label.casefold() in {"condition", "basis", "test condition"}:
+        elif name in {"condition", "basis", "test condition"}:
             conditions.append((line, cells))
-        if label.casefold() in {"revision", "version"}:
+        elif name in {"revision", "version"}:
             if revision:
                 raise ValueError(f"Competing equipment revision rows at line {line}")
             revision = line, cells
         unit = cells[1] if offset == 2 and len(cells) > 1 else ""
         item = column(label, unit, line, context)
-        if item and item.load and "rated ac load" in label.casefold():
+        if item and item.load and "rated ac load" in name:
             context += " " + label
         entries.append((line, cells, item, context))
-    role = _role([row[2] for row in entries], declared, number)
+    role = _role((row[2] for row in entries), declared, number)
     if not role:
         return
-    _validate(number, header, [(line, cells) for line, cells, _, _ in entries])
+    _validate(number, header, ((line, cells) for line, cells, _, _ in entries))
     common = [index for index in range(offset, len(header)) if header[index].casefold() in SHARED]
     indices = [index for index in range(offset, len(header)) if index not in common]
     if not indices or not all(model_code(header[index]) for index in indices):

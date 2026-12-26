@@ -159,6 +159,9 @@ class V0912StandbyAndReportSummaryTests(unittest.TestCase):
         self.assertEqual(s0["label"], "Base_20deg")
         self.assertEqual(s1["label"], "Edit_25deg")
         self.assertGreater(s0["annual_e_grid_kwh"], 200000.0)
+        self.assertAlmostEqual(s0["night_auxiliary_import_kwh"], 365 * 16 * 0.02, delta=0.01)
+        self.assertAlmostEqual(s0["annual_e_grid_kwh"] - s0["net_grid_energy_kwh"],
+                               s0["night_auxiliary_import_kwh"], delta=0.05)
         self.assertGreater(s0["annual_glob_inc_kwh_m2"], 1500.0)
         self.assertAlmostEqual(s0["pr_percent"], 82.0, delta=0.1)
         self.assertAlmostEqual(s0["delta_e_grid_kwh"], 0.0, delta=0.01)

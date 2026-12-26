@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import Any
 
 from pvsyst_auto._accel import require_rust_core
-from pvsyst_auto.pvobject import ASSIGNMENT, Profile, direct_fields, finite, objects, one, pan_validation_fields, replace_value, root_block
+from pvsyst_auto.pvobject import ASSIGNMENT, direct_fields, finite, objects, one, pan_validation_fields, replace_value, root_block
 from pvsyst_auto.native.variant_cache import strip_result_cache
 from pvsyst_auto.project.circuit import circuit_nodes as circuit_roots, inventory as grid_inventory
 from pvsyst_auto.project.transactions import run_new_variant_transaction
@@ -21,9 +21,7 @@ def _count_field(lines, key: str) -> int:
     return sum(m is not None and m[2] == key for line in lines for m in [ASSIGNMENT.fullmatch(line.rstrip("\r\n"))])
 
 
-def _step_check(value, label: str, *, scale: int, minimum: float, maximum: float, step_err: str, strict_number: bool = False):
-    if strict_number and (isinstance(value, bool) or not isinstance(value, (int, float))):
-        raise ValueError(f"{label} must be a strict number")
+def _step_check(value, label: str, *, scale: int, minimum: float, maximum: float, step_err: str):
     num = finite(value, label, minimum=minimum, maximum=maximum)
     scaled = Decimal(str(num)) * scale
     if scaled != scaled.to_integral_value():
@@ -31,17 +29,9 @@ def _step_check(value, label: str, *, scale: int, minimum: float, maximum: float
     return num
 
 
-def _finite_entry(block, key: str, label: str | None = None) -> float:
-    lbl = label or key
+def _try_state(fn, *, key: str = "mode"):
     try:
-        return finite(float(one(block.fields, key)[1]), lbl)
-    except (ValueError, OverflowError):
-        raise ValueError(f"Require a finite native {lbl}") from None
-
-
-def _try_state(fn, *args, key: str = "mode", **kwargs):
-    try:
-        return fn(*args, **kwargs)
+        return fn()
     except ValueError as exc:
         return {key: None, "issue": str(exc)}
 
@@ -77,11 +67,9 @@ def _solve_pan_stc_mpp(pan_text: str) -> dict | None:
     rs, rsh = _first_float(fields, "RSerie", default=0.0), _first_float(fields, "RShunt", default=1e9)
     if None in (isc, voc, imp, vmp, ncels, rs, rsh) or ncels < 1 or not (0 < imp < isc) or not (0 < vmp < voc) or rs < 0 or rsh <= 0:
         return None
-    fallback = {"vmp_stc": vmp, "imp_stc": imp, "source": "pan_nominal_fallback"}
-
-    solved_rs = require_rust_core().solve_pan_stc_mpp_rs(float(isc), float(voc), float(imp), float(vmp), float(ncels), float(rs), float(rsh))
+    solved_rs = require_rust_core().solve_pan_stc_mpp_rs(isc, voc, imp, vmp, ncels, rs, rsh)
     if solved_rs is None:
-        return fallback
+        return {"vmp_stc": vmp, "imp_stc": imp, "source": "pan_nominal_fallback"}
     v_peak, i_peak, gamma = solved_rs
     return {"vmp_stc": v_peak, "imp_stc": i_peak, "gamma": gamma, "source": "one_diode_stc"}
 
@@ -223,7 +211,7 @@ def _state(lines):
 def dc_cabling_state(lines):
     try:
         return _state(lines)[0]
-    except (ValueError, ArithmeticError, TypeError, KeyError, StopIteration) as exc:
+    except (ValueError, ArithmeticError) as exc:
         return {"mode": "unsupported", "issues": [str(exc)]}
 
 
@@ -465,7 +453,7 @@ def replace_soiling(lines, bounds, updates):
     if not isinstance(supplied, list) or (mode == "monthly" and len(supplied) != 12):
         raise ValueError("Monthly soiling requires exactly twelve percentage values")
     for val in supplied:
-        _step_check(val, "Soiling percentages", scale=10, minimum=0, maximum=100, step_err="Use 0.1 percentage-point increments, matching native GUI save precision", strict_number=True)
+        _step_check(val, "Soiling percentages", scale=10, minimum=0, maximum=100, step_err="Use 0.1 percentage-point increments, matching native GUI save precision")
     before, (begin, end), yearly_raw = _soiling_profile(lines, bounds)
     after: dict[str, Any] = {"mode": mode, **({"yearly_loss_pct": supplied[0]} if mode == "constant" else {"monthly_loss_pct": list(supplied)} if mode == "monthly" else {})}
     if before == after:
@@ -532,7 +520,7 @@ def replace_string_mismatch(lines, bounds, updates):
         raise ValueError("default accepts only mode; constant requires loss_percent")
     value = None if mode == "default" else _step_check(
         updates["loss_percent"], "loss_percent", scale=100, minimum=0.01, maximum=100,
-        step_err="loss_percent must use 0.01 increments", strict_number=True,
+        step_err="loss_percent must use 0.01 increments",
     )
     fields, flags, before = _read_mismatch(lines, bounds)
     after = {"mode": mode, "loss_percent": value}
@@ -653,20 +641,24 @@ OPTIC_KEYS = ("N_Glass", "N_EVA", "N_ARCoating", "DGlass", "DArCoating")
 FRESNEL_KEYS = ("Flags", "IAMMode") + OPTIC_KEYS
 
 
-def _iam_curve_points(parsed, *, require_profile_instance: bool = False):
+def _iam_curve_points(parsed, block):
+    for key in OPTIC_KEYS:
+        if key in block.fields:
+            try:
+                finite(float(one(block.fields, key)[1]), key)
+            except (ValueError, OverflowError):
+                raise ValueError(f"Require a finite native {key}") from None
     children = [b for b in parsed if b.path.startswith(IAM_PATH + "/")]
     if len(children) != 1 or children[0].path != PROFILE_PATH or children[0].object_type != PROFILE_TYPE:
         raise ValueError(f"Require exactly one {PROFILE_PATH}/{PROFILE_TYPE} child")
     curve = children[0]
-    if require_profile_instance and not isinstance(curve, Profile):
-        raise ValueError("Require one owning IAMProfile/TCubicProfile")
     extra = set(curve.fields) - ({"NPtsMax", "NPtsEff", "LastCompile", "Mode"} | {f"Point_{i}" for i in range(1, 10)})
     if extra:
         raise ValueError(f"Refusing to drop unknown TCubicProfile field {sorted(extra)[0]}")
     pts = curve.points()
     for key in ("LastCompile", "Mode"):
         one(curve.fields, key)
-    return [{"angle_deg": float(a), "factor": float(f)} for a, f in pts]
+    return [{"angle_deg": angle, "factor": factor} for angle, factor in pts]
 
 
 def _read_iam(lines, bounds, *, inspect_siblings=False):
@@ -709,7 +701,7 @@ def _read_iam(lines, bounds, *, inspect_siblings=False):
         if sibling:
             raise ValueError("Unclosed pvSubArray in IAM scope")
     total = sum(m is not None and m[2].startswith("PVObject_") and m[4] == IAM_TYPE for line in scope for m in [ASSIGNMENT.fullmatch(line.rstrip("\r\n"))])
-    if total != (1 if found else 0):
+    if total != len(found):
         raise ValueError("Require pvIAM only in the owning subarray")
     block = found[0] if found else None
     for key in ("IAMMode", "B0_IAM"):
@@ -726,7 +718,7 @@ def _read_iam(lines, bounds, *, inspect_siblings=False):
             raise ValueError("Require exactly Flags/IAMMode/B0_IAM in the Ashrae pvIAM")
         if any(b.path.startswith(IAM_PATH + "/") for b in parsed):
             raise ValueError("Require no nested objects inside the Ashrae pvIAM")
-        if one(block.fields, "Flags")[1] != "$00" or one(block.fields, "IAMMode")[1] != "Ashrae":
+        if one(block.fields, "Flags")[1] != "$00":
             raise ValueError("Require native Flags=$00 and IAMMode=Ashrae")
         try:
             b0 = _step_check(float(one(block.fields, "B0_IAM")[1]), "B0_IAM", scale=1000, minimum=0, maximum=1, step_err="Use 0.001 increments for B0_IAM")
@@ -735,11 +727,9 @@ def _read_iam(lines, bounds, *, inspect_siblings=False):
     elif model == "FresnelAR" and component:
         if set(block.fields) != set(FRESNEL_KEYS):
             raise ValueError("Require exactly Flags/IAMMode and the five optics fields in the FresnelAR pvIAM")
-        if one(block.fields, "Flags")[1] != "$00" or one(block.fields, "IAMMode")[1] != "FresnelAR":
+        if one(block.fields, "Flags")[1] != "$00":
             raise ValueError("Require native Flags=$00 and IAMMode=FresnelAR")
-        for key in OPTIC_KEYS:
-            _finite_entry(block, key)
-        _iam_curve_points(parsed, require_profile_instance=True)
+        _iam_curve_points(parsed, block)
         b0 = None
     elif model in ("FresnelSmooth", "UserProfile"):
         if component:
@@ -749,10 +739,7 @@ def _read_iam(lines, bounds, *, inspect_siblings=False):
             raise ValueError(f"Require exactly the recorded {model} pvIAM fields")
         if one(block.fields, "Flags")[1] != "$00":
             raise ValueError("Require native Flags=$00")
-        for key in expected:
-            if key not in ("Flags", "IAMMode", "IAMProfile"):
-                _finite_entry(block, key)
-        return fields, index, raw, block, {"effective": model, "stored_model": model, "stored_ashrae_b0": None, "points": _iam_curve_points(parsed)}
+        return fields, index, raw, block, {"effective": model, "stored_model": model, "stored_ashrae_b0": None, "points": _iam_curve_points(parsed, block)}
     else:
         raise ValueError("Require a verified Ashrae, component FresnelAR, FresnelSmooth or UserProfile pvIAM state")
     return fields, index, raw, block, {"effective": "component" if component else "ashrae", "stored_model": model, "stored_ashrae_b0": b0}
@@ -770,7 +757,7 @@ def replace_iam_model(lines, bounds, updates):
         raise ValueError("component accepts only mode; ashrae requires ashrae_b0")
     b0 = None if mode == "component" else _step_check(updates["ashrae_b0"], "ashrae_b0", scale=1000, minimum=0, maximum=1, step_err="Use 0.001 increments for ashrae_b0")
     fields, index, raw, block, before = _read_iam(lines, bounds)
-    if before.get("stored_model") in ("FresnelSmooth", "UserProfile"):
+    if before["stored_model"] in ("FresnelSmooth", "UserProfile"):
         raise ValueError("The stored IAM table is read-only in this entry point; replace or regenerate it through the native software")
     anchor = None
     if mode == "ashrae" and block is None:

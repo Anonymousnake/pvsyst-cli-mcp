@@ -336,6 +336,9 @@ async def check_design(session, spec):
 ### 工程修订与 ZIP 交付（`pvsyst_export_engineering_delivery`）
 
 1. `pvsyst_project_handoff(project, variant, declarations?)` 只读导出保存态与缺失项。
+
+固定支架改倾角时，`changes.tilt` 默认是绝对角度。逐坡增加 2° 应传 `changes={"tilt": 2}` 和 `declarations={"tilt_mode": "per_slope_increment"}`；各坡方位角保持不变。地面排架按原生排距和斜面宽度核查，不填屋面断面。多坡屋面须用 `declarations.roof_sections` 按原生 `NoOrient` 编号（字符串键）逐坡提供断面，不能共用一个断面。资料不全时，仅在有明确 `sensitivity_authorization` 的情况下做独立灵敏度分析，不据此批准施工、报价或推荐方案。
+
 2. `pvsyst_run_engineering_task(..., dry_run=True/False)` 克隆并运行修订（支持既有电站的 `.PAN`/`.OND` 替换、重配组串/MPPT、DC/AC 线缆、MV/HV 变压器、双面/老化改型、`scene_conflict_policy` 及 `compare_with_baseline` 基线 A/B 对比；`nominal_dc_power_kw` 须显式声明；失败时现场保留在工作区，需换新 `new_project` 重试）。
 新建项目的 `spec.delivery_zip` 提供 `manifest.json` 和原生文件（PRJ/VCi、SIT/MET、CSV），不含 `replay.json`；按清单在 PVsyst 中打开工程。
 
@@ -366,7 +369,7 @@ async def check_design(session, spec):
   ```sh
   python -m pip install build
   python -m build
-  python -m pip install dist/pvsyst_cli_mcp-0.102.0-cp310-abi3-win_amd64.whl
+  python -m pip install dist/pvsyst_cli_mcp-0.103.0-cp310-abi3-win_amd64.whl
   python scripts/ci_checks.py --workers auto --report dist/ci-report.json
   python scripts/run_tests.py --suite unit --exclude-ci-checks --workers auto --timings 10
   ```

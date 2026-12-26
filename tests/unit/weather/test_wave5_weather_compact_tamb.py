@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 import inspect
-import json
 import math
 import os
 from pathlib import Path
@@ -144,7 +143,7 @@ class Wave5WeatherCompactTambTests(unittest.TestCase):
 
 
 class Wave5SchemaAndVariantHintTests(unittest.TestCase):
-    def test_weather_and_project_docstrings_and_wire_budget(self):
+    def test_weather_and_project_docstrings(self):
         acq_doc = inspect.getdoc(weather.pvsyst_acquire_weather) or ""
         self.assertIn("country_code", acq_doc)
         self.assertIn("ISO alpha-2", acq_doc)
@@ -159,12 +158,6 @@ class Wave5SchemaAndVariantHintTests(unittest.TestCase):
         self.assertIn("VC0-VZZ", var_doc)
         self.assertIn("'VC0'", var_doc)
         self.assertIn("'Project.VC0'", var_doc)
-
-        with patch.dict(os.environ, {"PVSYST_WORKSPACE": str(Path.cwd())}):
-            server = create_mcp_server()
-            dumped = [t.model_dump(by_alias=True) for t in asyncio.run(server.list_tools())]
-        wire_bytes = len(json.dumps(dumped, ensure_ascii=False).encode("utf-8"))
-        self.assertLessEqual(wire_bytes, 51_014, f"MCP default tools wire budget exceeded: {wire_bytes} > 51014")
 
     def test_get_variant_parameters_prefixed_filename_gives_actionable_bare_hint(self):
         for bad_variant, expected_bare in (

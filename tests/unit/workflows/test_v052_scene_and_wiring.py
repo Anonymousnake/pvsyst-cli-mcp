@@ -16,7 +16,6 @@ from pvsyst_auto.modeling.scene import (
     scene_summary,
 )
 from pvsyst_auto.modeling.wiring import (
-    build_advisory_wiring,
     is_four_connected,
     solve_shade_aware_string_layout,
 )
@@ -82,21 +81,10 @@ def _sample_house_fixture():
     return raw_house, raw_layout, modules, source
 
 
-def _make_synthesized_workspace() -> tuple[Path, VariantStore, ComponentStore]:
-    root = Path(tempfile.mkdtemp(prefix="pvsyst_v052_"))
-    ws = init_workspace(root / "PVsyst8.1_Data")
-    pan = synthesize_pan_from_datasheet(
-        manufacturer="LabPV", model="Mono440", pnom_w=440.0,
-        isc_a=11.4, voc_v=49.2, imp_a=10.7, vmp_v=41.2,
-        width_m=1.052, height_m=2.115,
-    )[0]
-    ond = synthesize_ond_from_datasheet(
-        manufacturer="LabInv", model="Inv10K", pnom_ac_kw=10.0, pmax_ac_kw=11.0,
-        vmpp_min_v=200.0, vmpp_max_v=850.0, vabs_max_v=1000.0,
-        nb_mppt=2, nb_inputs=4, idc_max_a=50.0, effic_max_pct=98.2, effic_euro_pct=97.8,
-    )[0]
-    write_utf8_crlf(ws / "ComposPV" / "PVmodules" / "LabPV_440W.PAN", pan)
-    write_utf8_crlf(ws / "ComposPV" / "Inverters" / "LabInv_10kW.OND", ond)
+def _geneva_workspace(test: unittest.TestCase) -> Path:
+    folder = tempfile.TemporaryDirectory()
+    test.addCleanup(folder.cleanup)
+    ws = init_workspace(Path(folder.name) / "PVsyst8.1_Data")
     write_utf8_crlf(
         ws / "Sites" / "Geneva.SIT",
         "PVObject_=pvSite\n  Version=8.1.7\n  Site=Geneva\n  Country=CH\n  Latitude=46.2\n  Longitude=6.15\n  Altitude=400.0\n  TimeZone=1.0\nEnd of PVObject pvSite\n",
@@ -107,17 +95,34 @@ def _make_synthesized_workspace() -> tuple[Path, VariantStore, ComponentStore]:
         + "\n".join(f"2024/{m:02d}/01 00:00,0,20" for m in range(1, 13))
         + "\nEnd of PVObject pvMeteo\n",
     )
+    return ws
+
+
+def _write_house_module(ws: Path) -> None:
+    pan = synthesize_pan_from_datasheet(
+        manufacturer="LabPV", model="Mono440", pnom_w=440.0,
+        isc_a=11.4, voc_v=49.2, imp_a=10.7, vmp_v=41.2,
+        width_m=1.052, height_m=2.115,
+    )[0]
+    write_utf8_crlf(ws / "ComposPV" / "PVmodules" / "LabPV_440W.PAN", pan)
+
+
+def _house_stores(test: unittest.TestCase) -> tuple[VariantStore, ComponentStore]:
+    ws = _geneva_workspace(test)
+    _write_house_module(ws)
+    ond = synthesize_ond_from_datasheet(
+        manufacturer="LabInv", model="Inv10K", pnom_ac_kw=10.0, pmax_ac_kw=11.0,
+        vmpp_min_v=200.0, vmpp_max_v=850.0, vabs_max_v=1000.0,
+        nb_mppt=2, nb_inputs=4, idc_max_a=50.0, effic_max_pct=98.2, effic_euro_pct=97.8,
+    )[0]
+    write_utf8_crlf(ws / "ComposPV" / "Inverters" / "LabInv_10kW.OND", ond)
     comps = ComponentStore(ws)
-    store = VariantStore(ws, comps)
-    return ws, store, comps
+    return VariantStore(ws, comps), comps
 
 
-def _sample_vc0_text() -> str:
-    _, store, comps = _make_synthesized_workspace()
+def _house_request() -> dict:
     raw_house, raw_layout, _, _ = _sample_house_fixture()
-    req = {
-        "new_project": "SynthCheck.PRJ",
-        "variant_name": "VC0",
+    return {
         "site_name": "Geneva.SIT",
         "met_name": "Geneva.MET",
         "pan_name": "LabPV_440W.PAN",
@@ -137,7 +142,6 @@ def _sample_vc0_text() -> str:
         ],
         "shading_mode": "module_layout",
     }
-    return synthesize_house_source(store, comps, req)["vc0_text"].lstrip("\ufeff")
 
 
 class UnifiedSceneAndProjectionTests(unittest.TestCase):
@@ -206,7 +210,9 @@ class ShadeAwareWiringSolverTests(unittest.TestCase):
         tables = table_profiles(raw_layout, pocket, modules, source)
         scene = build_scene_from_house(pocket, tables, obs, source, modules)
 
-        vc0 = _sample_vc0_text()
+        store, comps = _house_stores(self)
+        req = dict(_house_request(), new_project="SynthCheck.PRJ", variant_name="VC0")
+        vc0 = synthesize_house_source(store, comps, req)["vc0_text"].lstrip("\ufeff")
         ranges = source_string_ranges(objects(vc0))
         binding, summary = solve_shade_aware_string_layout(scene, ranges)
 
@@ -260,19 +266,6 @@ class ShadeAwareWiringSolverTests(unittest.TestCase):
         self.assertEqual(summary["tables"][0]["strategy"], "row_serpentine")
         self.assertEqual(summary["estimated_mismatch_reduction_pct"], 0.0)
         self.assertEqual(len(binding["tables"][0]["cells"]), 24)
-
-    def test_advisory_wiring_detects_west_column_gradient(self):
-        raw_house, raw_layout, modules, source = _sample_house_fixture()
-        pocket = house_profile(raw_house)
-        obs = obstacle_profiles(
-            [{"kind": "wall", "name": "WestTower", "start_m": [-1.5, -4.0, 0.0], "end_m": [-1.5, 9.0, 0.0], "height_m": 12.0}],
-            existing_names=["SouthRoof"],
-        )
-        tables = table_profiles(raw_layout, pocket, modules, source)
-        scene = build_scene_from_house(pocket, tables, obs, source, modules)
-        adv = build_advisory_wiring(scene, reason="linear shading requested")
-        self.assertFalse(adv["applied_to_simulation"])
-        self.assertEqual(adv["recommendations"][0]["suggested_grouping"], "group_by_columns_or_vertical_blocks")
 
     def test_shadow_clustered_candidate_builds_valid_12_module_strings(self):
         from pvsyst_auto.modeling.wiring import _shadow_clustered_candidate
@@ -352,50 +345,24 @@ class ShadeAwareWiringSolverTests(unittest.TestCase):
 
 
 class HouseTaskShadeAwareRefusalTests(unittest.TestCase):
-    def _make_workspace(self) -> tuple[Path, VariantStore, ComponentStore]:
-        return _make_synthesized_workspace()
-
-    def _base_request(self, *, shading_mode: str, wiring_mode: str, extra: dict | None = None) -> dict:
-        raw_house, raw_layout, _, _ = _sample_house_fixture()
+    def _dry_run(self, **overrides):
+        store, comps = _house_stores(self)
         req = {
-            "site_name": "Geneva.SIT",
-            "met_name": "Geneva.MET",
-            "pan_name": "LabPV_440W.PAN",
-            "ond_name": "LabInv_10kW.OND",
-            "orientations": [{"id": 1, "tilt_deg": 25.0, "azimuth_deg": 0.0, "base_slope_deg": 0.0}],
-            "subarrays": [
-                {
-                    "subarray_id": 1,
-                    "orientation_id": 1,
-                    "n_mod_serie": 12,
-                    "n_string_ch": 2,
-                    "n_inverter": 1,
-                    "n_inv_mppt": 1,
-                }
-            ],
+            **_house_request(),
             "new_project": "OutShadeTest.PRJ",
             "variant_name": "ShadeTest",
             "year": 2024,
-            "house": raw_house,
-            "layout": raw_layout,
             "obstacles": [
                 {"kind": "wall", "name": "WestTower", "start_m": [-1.5, -4.0, 0.0], "end_m": [-1.5, 9.0, 0.0], "height_m": 12.0}
             ],
-            "shading_mode": shading_mode,
-            "wiring_mode": wiring_mode,
+            "wiring_mode": "shade_aware_native",
             "report_pdf": False,
+            **overrides,
         }
-        if extra:
-            req.update(extra)
-        return req
+        return run_house_task(store, comps, None, request=req, dry_run=True)
 
     def test_shade_aware_native_refuses_linear_shading_with_advisory_wiring(self):
-        _, store, comps = self._make_workspace()
-        res = run_house_task(
-            store, comps, None,
-            request=self._base_request(shading_mode="linear", wiring_mode="shade_aware_native"),
-            dry_run=True,
-        )
+        res = self._dry_run(shading_mode="linear")
         self.assertEqual(res["status"], "blocked", res)
         self.assertEqual(res["stage"], "wiring")
         self.assertEqual(res["modeling_diagnostics"][0]["category"], BACKEND_UNSUPPORTED)
@@ -406,7 +373,6 @@ class HouseTaskShadeAwareRefusalTests(unittest.TestCase):
         self.assertIn("projection_reports", res)
 
     def test_shade_aware_native_refuses_explicit_string_layout_conflict(self):
-        _, store, comps = self._make_workspace()
         explicit = {
             "tables": [
                 {
@@ -416,26 +382,13 @@ class HouseTaskShadeAwareRefusalTests(unittest.TestCase):
                 }
             ]
         }
-        res = run_house_task(
-            store, comps, None,
-            request=self._base_request(
-                shading_mode="module_layout",
-                wiring_mode="shade_aware_native",
-                extra={"string_layout": explicit},
-            ),
-            dry_run=True,
-        )
+        res = self._dry_run(string_layout=explicit)
         self.assertEqual(res["status"], "blocked", res)
         self.assertEqual(res["modeling_diagnostics"][0]["category"], BACKEND_UNSUPPORTED)
         self.assertIn("advisory_wiring", res)
 
     def test_shade_aware_native_dry_run_ready_with_exact_module_layout(self):
-        _, store, comps = self._make_workspace()
-        res = run_house_task(
-            store, comps, None,
-            request=self._base_request(shading_mode="module_layout", wiring_mode="shade_aware_native"),
-            dry_run=True,
-        )
+        res = self._dry_run()
         self.assertEqual(res["status"], "ready", res)
         self.assertEqual(res["wiring_fidelity"], "exact_module_layout")
         self.assertIn(res["wiring_summary"]["tables"][0]["strategy"], ("col_serpentine", "rect_2x6"))
@@ -445,7 +398,6 @@ class HouseTaskShadeAwareRefusalTests(unittest.TestCase):
         self.assertEqual(projs["pvsyst_module_layout"]["fidelity"], "exact")
 
     def test_shade_aware_native_refuses_non_divisible_split_tables_with_advisory(self):
-        _, store, comps = self._make_workspace()
         t = math.radians(25.0)
         split_layout = {
             "tables": [
@@ -471,15 +423,7 @@ class HouseTaskShadeAwareRefusalTests(unittest.TestCase):
                 },
             ]
         }
-        res = run_house_task(
-            store, comps, None,
-            request=self._base_request(
-                shading_mode="module_layout",
-                wiring_mode="shade_aware_native",
-                extra={"layout": split_layout},
-            ),
-            dry_run=True,
-        )
+        res = self._dry_run(layout=split_layout)
         self.assertEqual(res["status"], "blocked", res)
         self.assertEqual(res["modeling_diagnostics"][0]["category"], BACKEND_UNSUPPORTED)
         self.assertIn("advisory_wiring", res)

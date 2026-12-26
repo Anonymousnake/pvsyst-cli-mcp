@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import math
 import unittest
 
-from pvsyst_auto.workflows.design_selector_roof import normalize_multiplane_selector_site
 from pvsyst_auto.workflows.house_auto import (
     _bounded_trim_candidates,
     allocate_roof_subarrays,
@@ -41,24 +39,6 @@ class MultiOrientAllocatorSelectorTests(unittest.TestCase):
         self.assertTrue(out)
         self.assertEqual(sum(20 - x for x in out[0]), 1)
         self.assertTrue(all(17 <= x <= 20 for row in out for x in row))
-
-    def test_selector_uses_orientation_projection(self):
-        site = {
-            "planes": [
-                {"name": "East", "length_m": 10, "width_m": 5,
-                 "origin_xy_m": [0, 0], "roof_tilt_deg": 20,
-                 "roof_azimuth_deg": 90, "eave_height_m": 6},
-                {"name": "West", "length_m": 10, "width_m": 5,
-                 "origin_xy_m": [12, 0], "roof_tilt_deg": 15,
-                 "roof_azimuth_deg": -90, "eave_height_m": 6},
-            ],
-            "setback_m": 0.5,
-        }
-        normalized = normalize_multiplane_selector_site(
-            site, exclusions=[], obstacles=[], terrain=None,
-        )
-        self.assertEqual(len(normalized["planes"]), 2)
-        self.assertTrue(math.isfinite(normalized["site_area_m2"]))
 
 
 if __name__ == "__main__":

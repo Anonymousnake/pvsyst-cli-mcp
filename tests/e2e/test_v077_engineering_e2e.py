@@ -1,14 +1,12 @@
 """Opt-in live Windows PVsystCLI 8.1.7 E2E acceptance for v0.77.0 engineering contracts."""
 from __future__ import annotations
 
-import os
 from pathlib import Path
 import unittest
-from unittest.mock import patch
 
 from openpyxl import load_workbook
 
-from tests.e2e import test_mcp_full_workflows_e2e as workflows
+from tests.e2e._native import NativeWorkflowCase
 
 
 _MULTI_BIN_PAN_TEXT = """
@@ -31,24 +29,7 @@ Cells: 144 half-cut N-type TOPCon cells
 """
 
 
-class RealV077EngineeringE2E(unittest.TestCase):
-    _restore_inis = workflows.RealMcpServerWorkflowsE2E._restore_inis
-
-    def setUp(self):
-        setup = workflows.RealMcpServerWorkflowsE2E.setUp
-        if os.getenv("PVSYST_CLI") and not (os.getenv("PVSYST_E2E_CLI") or os.getenv("PVSYST_CONTRACT_CLI")):
-            with patch.dict(os.environ, PVSYST_E2E_CLI=os.environ["PVSYST_CLI"]):
-                setup(self)
-        else:
-            setup(self)
-
-        from pvsyst_auto.api.runtime import Runtime, ServerConfig, current_runtime
-
-        runtime = Runtime(ServerConfig(cli_path=self.cli, workspace=self.ws,
-                                       builtin_components=self.dataro / "ComposPV"))
-        self.addCleanup(current_runtime.reset, current_runtime.set(runtime))
-        self.client = runtime.client()
-
+class RealV077EngineeringE2E(NativeWorkflowCase):
     def test_v077_multi_bin_pan_house_electrical_basis_and_phased_report_e2e(self):
         from pvsyst_auto.api.engineering import pvsyst_generate_report
         from pvsyst_auto.api.projects import pvsyst_build_sourced_component, pvsyst_list_components

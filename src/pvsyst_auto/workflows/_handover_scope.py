@@ -10,7 +10,7 @@ from ._handover_documents import encode, safe_evidence, selected
 from ._handover_evidence import review_documents
 from ._handover_inputs import get, mapping, recorded_hash
 from ._handover_monthly import ac_schedules
-from ._owner_settlement import handover_settlement
+from ._owner_settlement import handover_settlement, settlement_periods
 
 
 _SCOPE = "engineering/handover_scope.json"
@@ -202,8 +202,13 @@ def add_handover_scope(inventory, identity, result, spec, context, documents) ->
     settlement = handover_settlement(result, spec, hourly, bound)
     if settlement is not None:
         schedules.append(('owner_settlement', _SETTLEMENT, settlement))
+        data, details = settlement
+        if data is not None:
+            source = {key: details[key] for key in ('source_csv', 'source_sha256')}
+            for role, table in settlement_periods(details):
+                schedules.append((role, f'engineering/{role}.csv', (table, source)))
         decision.setdefault('physical_checks', {})['owner_settlement_check'] = {
-            key: value for key, value in settlement[1].items() if key not in ('monthly', 'source_csv')}
+            key: value for key, value in details.items() if key != 'source_csv'}
         decision.update(review_required=True, recommendation_withheld=True, recommendation='withheld',
                         quote='withheld', construction='withheld')
     compact = compact_decision(decision)
@@ -271,12 +276,23 @@ def verify_scope(inventory, summary, documents):
         raise ValueError("Hourly and monthly AC schedules must share a verified source")
     sources = _members(inventory, documents, "csv")
     paths = {"monthly_ac": _MONTHLY, "hourly_ac": _HOURLY, **_REVIEW}
-    if 'owner_settlement' in roles or 'owner_settlement' in summary or _SETTLEMENT in documents:
+    check = get(summary, 'physical_checks', 'owner_settlement_check')
+    if check is not None or 'owner_settlement' in roles or 'owner_settlement' in summary or _SETTLEMENT in documents:
         paths['owner_settlement'] = _SETTLEMENT
-        check = get(summary, 'physical_checks', 'owner_settlement_check') or {}
-        if (check.get('native_settlement_verified') is not False or not summary.get('recommendation_withheld')
-                or (_SETTLEMENT in documents and check.get('schedule_sha256') != hashlib.sha256(documents[_SETTLEMENT]).hexdigest())):
+        role = roles.get('owner_settlement', {})
+        if (not check or check.get('native_settlement_verified') is not False or not summary.get('recommendation_withheld')
+                or check != {key: value for key, value in role.items() if key not in ('state', 'evidence', 'source_csv')}):
             raise ValueError('Conflicting owner settlement evidence')
+        if _SETTLEMENT in documents:
+            if (check.get('status') != 'comparison_only' or check.get('csv_sha256') != role.get('source_sha256')
+                    or check.get('schedule_sha256') != hashlib.sha256(documents[_SETTLEMENT]).hexdigest()):
+                raise ValueError('Conflicting owner settlement digest')
+            for name, expected in settlement_periods(check):
+                paths[name] = f'engineering/{name}.csv'
+                if documents.get(paths[name]) != expected:
+                    raise ValueError('Conflicting owner settlement totals')
+        elif check.get('status') != 'unverified':
+            raise ValueError('Missing owner settlement schedule')
     for role, path in paths.items():
         state = roles[role]["state"]
         if role not in _REVIEW and state != summary.get(role):

@@ -7,7 +7,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from pvsyst_auto._accel import require_rust_core
-from pvsyst_auto.validation import NATIVE_TEXT, NATIVE_TEXT_OR_SEED, SEED_LABEL, TEXT_LABEL
+from pvsyst_auto.validation import NATIVE_TEXT, NATIVE_TEXT_OR_SEED, SEED_LABEL, TEXT_LABEL, finite_number
 
 ASSIGNMENT = re.compile(r"^([ \t]*)([A-Za-z_][A-Za-z0-9_#]*)([ \t]*=[ \t]*)(.*?)([ \t]*)$")
 LINE_BREAK = re.compile(r"[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
@@ -154,10 +154,11 @@ def objects(text: str, *, include_private: bool = False) -> list[ObjectBlock]:
 
 def root_block(text_or_lines: str | list[str], bounds: tuple[int, int] | None = None) -> ObjectBlock:
     """The top-level object of a text, or of lines[bounds[0]:bounds[1] + 1]."""
-    lines = text_or_lines.splitlines(keepends=True) if isinstance(text_or_lines, str) else text_or_lines
     if bounds is not None:
-        lines = lines[bounds[0]:bounds[1] + 1]
-    root = next((block for block in objects("".join(lines)) if not block.path), None)
+        lines = text_or_lines.splitlines(keepends=True) if isinstance(text_or_lines, str) else text_or_lines
+        text_or_lines = lines[bounds[0]:bounds[1] + 1]
+    text = text_or_lines if isinstance(text_or_lines, str) else "".join(text_or_lines)
+    root = next((block for block in objects(text) if not block.path), None)
     if root is None:
         raise ValueError(f"{'Project file' if bounds is None else 'Section'} has no root PVObject block")
     return root
@@ -225,11 +226,8 @@ def direct_fields(lines, bounds):
             if stack and stack[-1] == "TVarSimul":
                 stack.pop()
         elif line.startswith("End of PVObject ") or line.startswith("End of T"):
-            kind = OBJECT_CLOSE_ALIAS.get(
-                line.removeprefix("End of PVObject ").removeprefix("End of "),
-                line.removeprefix("End of PVObject ").removeprefix("End of "),
-            )
-            if not stack or stack.pop() != kind:
+            kind = line.removeprefix("End of PVObject ").removeprefix("End of ")
+            if not stack or stack.pop() != OBJECT_CLOSE_ALIAS.get(kind, kind):
                 raise ValueError("Unmatched nested object in generator configuration scope")
         elif line == "EndTags":
             if not stack:
@@ -252,13 +250,8 @@ def one(fields, name, required=True):
 
 
 def finite(value, label, minimum=0, maximum=math.inf, positive=False):
-    if not isinstance(value, (float, int)) or isinstance(value, bool):
-        raise ValueError(f"{label} must be a finite number")
-    try:
-        number = float(value)
-    except (ValueError, OverflowError):
-        raise ValueError(f"{label} must be a finite number") from None
-    if not math.isfinite(number) or not minimum <= number <= maximum or (positive and number <= 0):
+    number = finite_number(value, label)
+    if not minimum <= number <= maximum or (positive and number <= 0):
         raise ValueError(f"{label} is outside the supported range")
     return number
 

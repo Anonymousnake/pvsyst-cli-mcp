@@ -1,5 +1,4 @@
 """Selector reports preserve numeric order but highlight only evidence-eligible options."""
-from contextlib import ExitStack
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -85,73 +84,75 @@ class SelectorReportTests(unittest.TestCase):
             report, "render_report_preview_html_staged", return_value=("preview fixture", {})
         ) as preview:
             res = self.build()
+        self.assertIn("<td>PASS</td>", (self.results / "cmp.html").read_text(encoding="utf-8"))
         self.assertEqual(preview.call_args.kwargs["layout_preview"]["site_polygon"], record["layout_preview"]["site_polygon"])
         self.assertEqual(res["candidate_previews"][0]["preview_html_name"], "Cmp_01_preview.html")
         self.assertEqual((self.results / "Cmp_01_preview.html").read_text(encoding="utf-8"), "preview fixture")
 
     def test_compare_routes_live_results_through_evidence_and_preview_writer(self):
-        from pvsyst_auto.workflows.design_selector import compare_design_options
-
-        self.results.mkdir()
-        self.spec["report"].pop("excel_output_name")
-        base = dict(project="P.PRJ", binding_constraint="area", gcr=0.4, pitch_m=6.0, installed_ac_kw=40,
-                    installed_dc_kw=50, dc_ac_ratio=1.25, capex_total=100, annual_opex=2, simulate_spec={})
-        candidates = [{**base, "architecture": r["architecture"], "label": r["label"]} for r in self.rows]
-        sim = []
-        for i, r in enumerate(self.rows):
-            csv = self.results / r["csv_name"]
-            csv.write_text("fixture", encoding="utf-8")
-            sim.append((dict(status="completed", metrics={"grid_energy_kwh": 100}, native_consumption_verified=i == 0,
-                             scene_preview=r.get("layout_preview") or r.get("scene_preview"),
-                             artifacts={"simulate": {"csv": str(csv), "variant": "VC0"}}), False))
-        fin = dict(lcoe=1, simple_payback_years=2, irr_pct=3, discounted_payback_years=4, year1_net_benefit=5)
-        econ = {"scenarios": [{"label": r["label"], "financials": {**fin, "npv": n}}
-                              for r, n in zip(self.rows, (100, 1000))]}
-
-        def render(**kwargs):
-            out = self.results / kwargs["output_name"]
-            out.write_text("<html><body></body></html>", encoding="utf-8")
-            return {"status": "generated", "report_path": str(out)}
-
-        root = "pvsyst_auto.workflows."
-        with ExitStack() as stack:
-            for target, kw in [
-                ("_design_plan.plan_design_options", dict(return_value=dict(status="ready", prefix="Cmp",
-                    year=2024, surviving=candidates, rejected=[], result={"warnings": [], "issues": []}))),
-                ("design_selector._prepare_shared_weather", dict(return_value=({}, [], {}))),
-                ("progress.run_or_resume_design_candidate", dict(side_effect=sim)),
-                ("_selector_gate._csv_diagnostics", dict(side_effect=ValueError("mock CSV"))),
-                ("design_selector.evaluate_economics", dict(return_value=econ)),
-                ("_selector_report.generate_report", dict(side_effect=render)),
-                ("_selector_report.render_report_preview_html_staged", dict(return_value=("scene", {}))),
-            ]:
-                stack.enter_context(patch(root + target, **kw))
-            result = compare_design_options(None, SimpleNamespace(workspace=self.workspace),
-                                            spec=self.spec, dry_run=False, confirm=True)
-        self.assertEqual(result["numeric_top_design"]["label"], "Risk<script>")
-        self.assertEqual(result["recommended_design"]["label"], "Eligible")
-        self.assertEqual(result["report"]["recommended_label"], "Eligible")
-        self.assertEqual(result["recommended_design"]["preview_html_name"], "Cmp_01_preview.html")
-        self.assertIn("native_consumption_verified=False", (self.results / "cmp.html").read_text(encoding="utf-8"))
-
-    def test_two_candidate_report_artifacts(self):
         from openpyxl import load_workbook
+        from pvsyst_auto.workflows.design_selector import compare_design_options
+        from pvsyst_auto.workflows.report import generate_report
 
         self.results.mkdir()
+        candidates, simulations = [], []
         for row in self.rows:
-            text = ("PVsyst export\n\n"
-                    "date;E_Grid;EArray;GlobInc;GlobShd;IL_Pmax;PR\n"
-                    ";kW;kW;W/m2;kW;kW;ratio\n"
-                    + _design_selector_csv_body(row["installed_dc_kw"], 0.82, 1, False))
-            (self.results / row["csv_name"]).write_text(text, encoding="utf-8")
-        with patch.object(report, "generate_report", wraps=report.generate_report) as render:
-            res = self.build()
-        self.assertEqual([x["label"] for x in render.call_args.kwargs["scenarios"]], ["Risk<script>", "Eligible"])
-        self.assertEqual((res["status"], res["recommended_label"], res["diagnostic_only_labels"]),
-                         ("generated", "Eligible", ["Risk<script>"]))
+            csv = self.results / row["csv_name"]
+            csv.write_text("PVsyst export\n\ndate;E_Grid;EArray;GlobInc;GlobShd;IL_Pmax;PR\n"
+                           ";kW;kW;W/m2;kW;kW;ratio\n"
+                           + _design_selector_csv_body(row["installed_dc_kw"], 0.82, 1, False), encoding="utf-8")
+            candidate = {key: row[key] for key in ("architecture", "label", "installed_dc_kw", "capex_total", "annual_opex")}
+            candidates.append(dict(candidate, project="Cmp.PRJ", binding_constraint="area", gcr=0.4,
+                                   pitch_m=6.0, installed_ac_kw=row["installed_dc_kw"] / 1.25, dc_ac_ratio=1.25,
+                                   simulate_spec={}))
+            sim = dict(status="completed", metrics={"grid_energy_kwh": row["installed_dc_kw"] * 0.52 * 0.82 * 9 * 366},
+                       scene_preview=row.get("layout_preview") or row.get("scene_preview"),
+                       artifacts={"simulate": {"csv": str(csv), "variant": "VC0"}})
+            if row["label"] == "Risk<script>":
+                sim["native_consumption_verified"] = False
+                sim["physical_diagnostics"] = {"findings": [{"severity": "high", "code": self.gate["candidates"][1]["blockers"][0]}]}
+            simulations.append((sim, False))
+        plan = dict(status="ready", prefix="Cmp", year=2024, surviving=candidates, rejected=[],
+                    result={"warnings": [], "issues": [], "candidates": candidates})
+
+        def render_csv_evidence(*, scenarios, **options):
+            self.assertEqual([item["label"] for item in scenarios], ["Risk<script>", "Eligible"])
+            for item in scenarios:
+                self.assertEqual((item.pop("project"), item.pop("variant")), ("Cmp.PRJ", "VC0"))
+            return generate_report(scenarios=scenarios, **options)
+
+        with (
+            patch("pvsyst_auto.workflows._design_plan.plan_design_options", return_value=plan),
+            patch("pvsyst_auto.workflows.design_selector._prepare_shared_weather", return_value=({}, [], {})),
+            patch("pvsyst_auto.workflows.progress.run_or_resume_design_candidate", side_effect=simulations),
+            patch.object(report, "generate_report", new=render_csv_evidence),
+        ):
+            store = SimpleNamespace(workspace=self.workspace)
+            result = compare_design_options(None, store, spec=self.spec, dry_run=False, confirm=True)
+        self.assertEqual(result["status"], "needs_review", result.get("issues"))
+        leader, winner = result["comparison_table"]
+        self.assertEqual((leader["rank"], winner["rank"]), (1, 2))
+        self.assertEqual(result["numeric_top_design"]["label"], leader["label"])
+        self.assertEqual(result["recommended_design"]["label"], winner["label"])
+        self.assertEqual(result["recommended_design"]["rank"], 2)
+        self.assertEqual((leader["label"], winner["label"]), ("Risk<script>", "Eligible"))
+        self.assertEqual((leader["recommendation_role"], winner["recommendation_role"]), ("diagnostic_only", "recommended"))
+        self.assertIn("native_consumption_verified=False", leader["gate_blockers"])
+        decision = result["evidence_gate"]
+        self.assertTrue(decision["top_blocked_by_gate"])
+        self.assertEqual(decision["numeric_top_label"], leader["label"])
+        self.assertEqual(decision["recommended_label"], winner["label"])
+        self.assertFalse(result["diagnostic_only"])
+        self.assertFalse(decision["diagnostic_only"])
+        self.assertTrue(any("native_consumption_verified" in warning and "Eligible" in warning for warning in result["warnings"]))
+        res = result["report"]
+        self.assertEqual(res["status"], "generated", res.get("issues"))
+        self.assertEqual(result["recommended_design"]["preview_html_name"], "Cmp_01_preview.html")
+        self.assertEqual((res["recommended_label"], res["diagnostic_only_labels"]), ("Eligible", ["Risk<script>"]))
         doc = (self.results / "cmp.html").read_text(encoding="utf-8")
+        self.assertIn("native_consumption_verified=False", doc)
         index = doc.split('id="selector-comparison"', 1)[1].split("</section>", 1)[0]
-        for phrase in ("Eligible", "Recommended", "Risk&lt;script&gt;", "Diagnostic Only", "PASS", "BLOCKED",
+        for phrase in ("Eligible", "Recommended", "Risk&lt;script&gt;", "Diagnostic Only", "REVIEW", "BLOCKED",
                        "Unverified &lt;script&gt;"):
             self.assertIn(phrase, index)
         self.assertNotIn(str(self.workspace), doc)
@@ -166,7 +167,8 @@ class SelectorReportTests(unittest.TestCase):
             evidence = list(wb["Selector Evidence"].values)
             self.assertEqual(evidence[1][:5], ("Risk<script>", "ground_tracker", 100, "BLOCKED", "Diagnostic Only"))
             self.assertEqual(evidence[1][7:11], ("BLOCKED",) * 4)
-            self.assertEqual((evidence[2][4], evidence[2][7]), ("Recommended", 100))
+            self.assertEqual(evidence[2][4], "Recommended")
+            self.assertAlmostEqual(evidence[2][7], winner["npv"], places=5)
             # Check the base report's ranking, not just the additional evidence sheet.
             self.assertTrue(any(row[0] == "BLOCKED" and row[1] == "Risk<script>" and
                                 all(str(cell).startswith("BLOCKED") for cell in row[3:8])

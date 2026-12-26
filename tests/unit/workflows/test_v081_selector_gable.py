@@ -1,17 +1,13 @@
 """Selector integration: preserve a gable's physical faces through the native house request."""
 from collections import Counter
 from math import atan, degrees, radians, tan
-from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from pvsyst_auto.components.store import ComponentStore
-from pvsyst_auto.project.variants import VariantStore
 from pvsyst_auto.workflows.design_selector import _normalize_site, compare_design_options
 from pvsyst_auto.workflows.house import run_house_task
-from tests._fixtures import init_workspace
-from tests.unit.workflows.test_design_selector import _base_spec, _write_pan_and_ond, _write_site_and_met
+from tests.unit.workflows.test_design_selector import _base_spec, _selector_workspace
 from tests.unit.workflows.test_v079_selector_roof_planes import RoofCli
 
 
@@ -35,11 +31,7 @@ class SelectorGableTests(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.ws = init_workspace(Path(tmp.name).resolve() / "PVsyst8.1_Data")
-        _write_pan_and_ond(self.ws)
-        _write_site_and_met(self.ws)
-        self.cli = RoofCli(self.ws)
-        self.store = VariantStore(self.ws, components=ComponentStore(self.ws))
+        self.ws, self.cli, self.store = _selector_workspace(tmp.name, RoofCli)
 
     def compare(self, site, archs=("roof_flush",), live=False):
         spec = _base_spec(site=site, architectures=list(archs), include_density_variants=False,

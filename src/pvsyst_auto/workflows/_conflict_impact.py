@@ -284,6 +284,42 @@ def _rule_weather_vs_meter_year(spec: dict[str, Any], report: dict[str, Any], va
     )
 
 
+def _term_impact(field, message, cited, values):
+    scenarios = [{"source_id": fact["source"]["source_id"], "line": fact["source"]["line"],
+                  "fact_id": fact["id"], "value": fact["value"], **fact["scope"]}
+                 for fact in cited if fact["field"] == field]
+    if field == "settlement_boundary":
+        for scenario in scenarios:
+            scenario["design_effect"] = ("Pay positive export before deductions" if scenario["value"] == "gross upstream"
+                                         else "Pay positive export after delivery fees and service consumption")
+        resolution = "Obtain signed confirmation of the controlling meter and deduction order before settlement."
+    else:
+        register = next((fact for fact in cited if fact["field"] == "feeder_summary"), None)
+        installed = values.get("module_count")
+        rating = values.get("module.pnom_wp")
+        target = values.get("target_dc_kw")
+        for scenario in scenarios:
+            if register:
+                row = register["source"]["register"]
+                scenario.update(register_fact_id=register["id"], register_source_id=register["source"]["source_id"],
+                                register_line=register["source"]["line"])
+            if not installed:
+                continue
+            count = installed["value"]
+            scenario.update(installed_modules=count, installed_fact_id=installed["id"])
+            if register and scenarios[0].get("coverage") == "all" and "mppt_allocation" in values:
+                removed = row["modules_per_string"] if scenario["value"] == "disconnected" else 0
+                if scenario.get("modules_per_string", row["modules_per_string"]) == row["modules_per_string"]:
+                    scenario["energized_modules"] = count - removed
+            if rating or (target and (target["source"] or {}).get("lot_capacity") and "module.model" in values):
+                power = rating["value"] / 1000 if rating else target["value"] / count
+                scenario.update(installed_dc_kw=round(count * power, 9), power_fact_id=(rating or target)["id"])
+                if "energized_modules" in scenario:
+                    scenario["energized_dc_kw"] = round(scenario["energized_modules"] * power, 9)
+        resolution = "Confirm the signed acceptance-time terminal state and energized inventory before simulation."
+    return _impact("cross_source_conflict", field, message, scenarios, resolution=resolution)
+
+
 def _rule_enrich_conflicts(report: dict[str, Any], prior_conflicts: list[dict[str, Any]], values: dict) -> list[dict[str, Any]]:
     by_id = {fact["id"]: fact for fact in report.get("facts", ()) if isinstance(fact, dict) and "id" in fact}
     enriched: list[dict[str, Any]] = []
@@ -292,6 +328,9 @@ def _rule_enrich_conflicts(report: dict[str, Any], prior_conflicts: list[dict[st
             continue
         field = str(conflict.get("field") or "")
         cited = [by_id[fid] for fid in conflict.get("facts", ()) if fid in by_id]
+        if field in {"wiring_status", "settlement_boundary"}:
+            enriched.append(_term_impact(field, conflict["message"], cited, values))
+            continue
         by_field = {fact.get("field"): fact for fact in cited}
         if field == "string_count" and "module_count" in by_field and "modules_per_string" in by_field:
             mc, mps = int(by_field["module_count"]["value"]), int(by_field["modules_per_string"]["value"])
@@ -441,7 +480,8 @@ def _impact_rank(question: dict[str, Any], blockers: set[str]) -> tuple[int, int
         rank = 6
     elif priority != "blocker":
         rank = 5
-    elif field in ('account_mppt_allocation', 'row_spacing_clearance', 'string_voltage_window', 'row_beam_clearance'):
+    elif field in ('wiring_status', 'settlement_boundary', 'account_mppt_allocation', 'row_spacing_clearance',
+                   'string_voltage_window', 'row_beam_clearance'):
         return 1, -1, field
     elif field in _RANK1_FIELDS or _AMBIGUOUS_PHRASE in message:
         rank = 1

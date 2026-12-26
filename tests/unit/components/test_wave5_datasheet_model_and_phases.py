@@ -110,6 +110,20 @@ def _preview(comp_type: str, parsed: dict, **kwargs) -> dict:
 
 
 class Wave5ModelBindingAndPhasesTests(unittest.TestCase):
+    def _assert_bound(self, parsed: dict, component_type: str) -> dict:
+        bound = bind_source_values(
+            manufacturer_model=f"{parsed['manufacturer']} {parsed['model']}",
+            sources=parsed["sources"],
+            declarations=parsed["declarations"],
+            field_specs=_binding_fields(component_type),
+            strict_lexer=False,
+            component_model=parsed["model"],
+        )
+        self.assertEqual(bound["status"], "ready", bound)
+        self.assertEqual(bound["issues"], [])
+        self.assertEqual(bound["warnings"], [])
+        return bound
+
     def test_lubi_pan_non_hyphenated_model_binds_exact_and_unblocks_technol(self) -> None:
         parsed = extract_datasheet_draft(
             component_type="PAN",
@@ -122,17 +136,7 @@ class Wave5ModelBindingAndPhasesTests(unittest.TestCase):
         self.assertEqual(parsed["missing_required_fields"], [])
         self.assertEqual(parsed["sources"]["datasheet_extract"].get("model"), "LE24P325")
 
-        bound = bind_source_values(
-            manufacturer_model="Lubi Electronics LE24P325",
-            sources=parsed["sources"],
-            declarations=parsed["declarations"],
-            field_specs=_binding_fields("PAN"),
-            strict_lexer=False,
-            component_model="LE24P325",
-        )
-        self.assertEqual(bound["status"], "ready", bound)
-        self.assertEqual(bound["issues"], [])
-        self.assertEqual(bound["warnings"], [])
+        self._assert_bound(parsed, "PAN")
 
         built = _preview("PAN", parsed)
         self.assertEqual(built["issues"], [], built)
@@ -161,17 +165,7 @@ class Wave5ModelBindingAndPhasesTests(unittest.TestCase):
         self.assertEqual(decls["phases"]["source_value_text"], "3")
         self.assertEqual(decls["phases"]["source_unit_text"], "phase")
 
-        bound = bind_source_values(
-            manufacturer_model="SMA Sunny Central 720CP XT",
-            sources=parsed["sources"],
-            declarations=parsed["declarations"],
-            field_specs=_binding_fields("OND"),
-            strict_lexer=False,
-            component_model="Sunny Central 720CP XT",
-        )
-        self.assertEqual(bound["status"], "ready", bound)
-        self.assertEqual(bound["issues"], [])
-        self.assertEqual(bound["warnings"], [])
+        self._assert_bound(parsed, "OND")
 
         strict_phases = bind_source_values(
             manufacturer_model="SMA Sunny Central 720CP XT",
@@ -268,16 +262,7 @@ class Wave5ModelBindingAndPhasesTests(unittest.TestCase):
         )
         self.assertEqual(parsed["status"], "ready", parsed)
         self.assertEqual(parsed["sources"]["datasheet_extract"].get("model"), "Megapack 2 XL")
-        bound = bind_source_values(
-            manufacturer_model="Tesla Megapack 2 XL",
-            sources=parsed["sources"],
-            declarations=parsed["declarations"],
-            field_specs=_binding_fields("BTR"),
-            strict_lexer=False,
-            component_model="Megapack 2 XL",
-        )
-        self.assertEqual(bound["status"], "ready", bound)
-        self.assertEqual(bound["warnings"], [])
+        self._assert_bound(parsed, "BTR")
 
     def test_multi_column_ond_phase_selection_and_ambiguity(self) -> None:
         table = (

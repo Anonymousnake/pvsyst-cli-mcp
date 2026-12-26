@@ -1,15 +1,11 @@
 """Regression coverage for v0.83 calendar load and demand report parity."""
-from pathlib import Path
-from tempfile import TemporaryDirectory
 import unittest
 
-from openpyxl import load_workbook
-
-from pvsyst_auto.workflows._excel_monthly import monthly_workbook
 from pvsyst_auto.workflows._report_finance import (
     build_report_financial_model,
     render_monthly_calendar_html,
 )
+from tests.unit.workflows.test_v080_monthly_tou_report import _monthly_workbook
 
 
 class MonthlyLoadProfileReportTests(unittest.TestCase):
@@ -63,17 +59,6 @@ class MonthlyLoadProfileReportTests(unittest.TestCase):
             sc_red_labels={"Blocked"},
         )
 
-    def workbook(self, model):
-        tmp = TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        path = Path(tmp.name) / "load.xlsx"
-        meta = monthly_workbook(path, "en", model, None, [])
-        with path.open("rb") as stream:
-            wb = load_workbook(stream, data_only=False)
-        self.addCleanup(wb.close)
-        self.assertEqual(meta["excel_sheets"], wb.sheetnames)
-        return wb
-
     def test_model_and_html_gate(self):
         good, bad = self.model.scenarios
         self.assertEqual(good.load_profile_summary, self.load)
@@ -95,7 +80,7 @@ class MonthlyLoadProfileReportTests(unittest.TestCase):
             self.assertNotIn(value, page)
 
     def test_excel_static_sheet_and_formula_safe(self):
-        wb = self.workbook(self.model)
+        wb = _monthly_workbook(self, self.model)
         self.assertIn("Load_Self_Consumption", wb.sheetnames)
         ws = wb["Load_Self_Consumption"]
         self.assertEqual(ws["A4"].value, self.good["label"])
@@ -110,7 +95,7 @@ class MonthlyLoadProfileReportTests(unittest.TestCase):
         page = render_monthly_calendar_html(model, language="en")
         self.assertNotIn("Load Self-Consumption", page)
         self.assertNotIn("Demand-Charge Savings", page)
-        self.assertNotIn("Load_Self_Consumption", self.workbook(model).sheetnames)
+        self.assertNotIn("Load_Self_Consumption", _monthly_workbook(self, model).sheetnames)
 
 
 if __name__ == "__main__":

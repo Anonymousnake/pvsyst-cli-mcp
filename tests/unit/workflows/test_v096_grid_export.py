@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.project.variants import VariantStore
-from pvsyst_auto.workflows._design_grid_limit import FIELD, bound_limit, observe_limit, resolve_limit
+from pvsyst_auto.workflows._design_grid_limit import FIELD, bound_limit, observe_limit, resolve_limit, stage_limit, terminal_request
 from pvsyst_auto.workflows._house_sources import resolve_house_design_sources
 from pvsyst_auto.workflows._input_resolution import resolve_project_inputs
 from pvsyst_auto.workflows.design import prepare_design_project, simulate_design
@@ -20,6 +20,9 @@ from tests.unit.core.test_synthesize import MET_TEXT, SITE_TEXT
 from tests.unit.workflows.test_roof_auto_layout import _seed_roof_workspace
 
 
+TERMINAL_LIMIT = {"max_active_kw": 45.2, "source": "Signed plant continuous active-power schedule"}
+
+
 def sources(text):
     return {"sources": [{"id": "approval", "kind": "grid_approval", "text": text}]}
 
@@ -29,6 +32,21 @@ def report_for(text):
 
 
 class ExportAuthorityTests(unittest.TestCase):
+    def test_only_explicit_representable_limits_bind(self):
+        self.assertIsNone(bound_limit({"native_inverter_envelope": TERMINAL_LIMIT}))
+        for invalid in (True, 0, -1, float("inf"), float("nan"), 45.21, "45.2"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                terminal_request(dict(TERMINAL_LIMIT, max_active_kw=invalid))
+        for invalid in (dict(TERMINAL_LIMIT, source=" "), dict(TERMINAL_LIMIT, quantity="apparent"), {"max_kva": 45.2}):
+            with self.assertRaises(ValueError):
+                terminal_request(invalid)
+        evidence = {"inverter_limit": TERMINAL_LIMIT, "inverter_terminal": terminal_request(TERMINAL_LIMIT)}
+        self.assertEqual(bound_limit(evidence)["requested"]["point"], "inverter")
+        for changes in ({"inverter_limit": dict(TERMINAL_LIMIT, source="Revised")}, {"inverter_limit": None},
+                        {"inverter_terminal": None}, {"grid_export_limit": {}}):
+            with self.assertRaises(ValueError):
+                bound_limit({**evidence, **changes})
+
     def test_only_selected_explicit_authority(self):
         self.assertIsNone(resolve_limit(report_for("AC capacity: 100 kW")))
         self.assertIsNone(resolve_limit({"applied": {FIELD: 100}, "physical_effects": {FIELD: 100}}))
@@ -135,14 +153,37 @@ class NativeExportTests(unittest.TestCase):
         self.store = VariantStore(self.ws, ComponentStore(self.ws))
         self.cli = _FakeUtilityCLI(self.ws, year=1990, nominal_dc_kw=52.80)
 
-    def inputs(self, name, scope="ground_sheds", text="Grid export limit: 100 kW"):
-        spec = dict(scope=scope, new_project=name, year=1990, sizing_mode="auto_from_components", target_dc_kw=52.80,
+    def design(self, name, scope, **limits):
+        return dict(scope=scope, new_project=name, year=1990, sizing_mode="auto_from_components", target_dc_kw=52.80,
                     tilt=20.0, azimuth=0.0, module={"file_name": "Bifi440.PAN"}, inverter={"file_name": "Inv50.OND"},
-                    weather={"mode": "existing", "sit_name": self.cli.site, "met_name": self.cli.met},
-                    design_sources=sources(text))
+                    weather={"mode": "existing", "sit_name": self.cli.site, "met_name": self.cli.met}, **limits)
+
+    def inputs(self, name, scope="ground_sheds", text="Grid export limit: 100 kW"):
+        spec = self.design(name, scope, design_sources=sources(text))
         spec, report = resolve_project_inputs(self.store, spec)
         self.assertFalse(report["issues"], report["issues"])
         return dict(spec=spec, input_report=report, verbose=True)
+
+    def test_saved_fixed_and_ground_limit_and_conflicts(self):
+        for scope, name in (("ground_sheds", "Ground.PRJ"), ("fixed_unshaded_grid", "Fixed.PRJ")):
+            spec = self.design(name, scope, inverter_limit=TERMINAL_LIMIT)
+            result = prepare_design_project(self.cli, self.store, spec=spec, dry_run=False, verbose=True)
+            self.assertIn(result["status"], ("prepared", "needs_review"), result["issues"])
+            evidence = result["design_evidence"]["inverter_terminal"]
+            saved = self.store.inspect_parameters(name, "VC0")
+            self.assertEqual(saved["grid_limit"], {"mode": "constant", "limit_kw": 45.2,
+                                                   "point": "inverter", "separate_loss": False})
+            self.assertEqual(saved["power_controls"]["grid_limit"], evidence["applied"]["power_controls"])
+            self.assertEqual(saved["power_controls"]["power_factor"]["mode"], "none")
+            text = self.store._read(self.store._path(name, "VC0")).decode("utf-8")
+            request = terminal_request(TERMINAL_LIMIT)
+            self.assertEqual(stage_limit(self.store, text, request), text)
+            for old, new in (("$01000000", "$05000000"), ("$01000000", "$01100000"),
+                             ("$01000000", "$03000000"), ("PLimGrid=45.2", "PLimGrid=44.9"),
+                             ("LimGrSeparLoss=False", "LimGrSeparLoss=True"), ("SystemType=Grid", "SystemType=Battery")):
+                self.assertIn(old, text)
+                with self.subTest(scope=scope, change=new), self.assertRaises(ValueError):
+                    stage_limit(self.store, text.replace(old, new), request)
 
     def test_utility_and_fixed_prepare_and_execute(self):
         for scope, stem in (("ground_sheds", "Ground"), ("fixed_unshaded_grid", "Fixed")):

@@ -48,13 +48,11 @@ def _thermal_pair(record):
 def _thermal_label_pair(record, label):
     record = mapping(record)
     candidate = record.get(label)
-    if isinstance(candidate, dict):
-        return _thermal_pair(candidate)
-    if label.endswith("_readback"):
+    if not isinstance(candidate, dict) and label.endswith("_readback"):
         base = record.get(label.removesuffix("_readback"))
         if isinstance(base, dict):
-            return _thermal_pair(base)
-    return None
+            candidate = base
+    return _thermal_pair(candidate) if isinstance(candidate, dict) else None
 
 
 def _thermal_readbacks(record):
@@ -69,14 +67,6 @@ def _thermal_readbacks(record):
             if (pair := _thermal_label_pair(nested, label)) is not None:
                 pairs[label] = pair
     return pairs
-
-
-def _thermal_label_expected(inputs, label):
-    expected = []
-    for item in inputs:
-        if (pair := _thermal_label_pair(item, label)) is not None:
-            expected.append(pair)
-    return expected
 
 
 def _violations(record):
@@ -159,7 +149,8 @@ def _thermal_consistent(check, inputs):
                     return False
     readbacks = _thermal_readbacks(check)
     for label, pair in readbacks.items():
-        expected = [candidate for item in inputs for candidate in _thermal_label_expected((item,), label)]
+        expected = [candidate for item in inputs
+                    if (candidate := _thermal_label_pair(item, label)) is not None]
         if not expected or any(candidate != pair for candidate in expected):
             return False
     return True

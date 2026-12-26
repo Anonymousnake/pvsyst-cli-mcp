@@ -60,6 +60,7 @@ class ShardDeliveryTests(unittest.TestCase):
         self.assertIn("shard_index", plan, plan.get("issues"))
         self.assertEqual(plan["status"], "planned", plan.get("missing_required"))
         self.assertFalse(self.file.exists())
+        self.result["metrics"] = {"installed_dc_kw": 13.04, "annual_e_grid_kwh": 13060}
         result = self.build()
         self.assertEqual(result["status"], "created", result.get("issues"))
         self.assertEqual(plan["shard_index"], result["shard_index"])
@@ -117,10 +118,6 @@ class ShardDeliveryTests(unittest.TestCase):
         self.assertFalse(index["reconciled"])
         self.assertIsNone(index["total_modules"])
         self.assertIn("East.PRJ: incomplete", " ".join(index["reconciliation_notes"]))
-
-    def test_small_rounding_differences_reconcile(self):
-        self.result["metrics"] = {"installed_dc_kw": 13.04, "annual_e_grid_kwh": 13060}
-        self.assertTrue(self.build(True)["shard_index"]["reconciled"])
 
     def test_host_path_redaction(self):
         self.shards[0]["zone"] = str(self.ws / "private")

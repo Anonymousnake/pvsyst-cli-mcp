@@ -22,6 +22,7 @@ class CliQueryRetryTests(unittest.TestCase):
         self.workspace.mkdir(parents=True)
         self.fake_cli = root / ("PVsystCLI.exe" if os.name == "nt" else "PVsystCLI")
         self.fake_cli.write_text("", encoding="utf-8")
+        self.cli = PVsystCLI(self.fake_cli, self.workspace, max_transient_retries=1)
 
     @contextlib.contextmanager
     def _process_boundary(self, handler):
@@ -45,7 +46,7 @@ class CliQueryRetryTests(unittest.TestCase):
             yield launches
 
     def test_license_info_retries_transient_empty_and_startup_abort_but_not_deterministic_errors(self) -> None:
-        cli = PVsystCLI(self.fake_cli, self.workspace, max_transient_retries=1)
+        cli = self.cli
 
         with self._process_boundary(
             lambda args, attempt: (0, "", "") if attempt == 1 else (0, "Status: LICENSED\nRemaining days: 120\n", "")
@@ -69,11 +70,10 @@ class CliQueryRetryTests(unittest.TestCase):
         self.assertEqual(launches, [("lic-info",)])
 
     def test_version_retries_whitespace_and_respects_zero_retry_budget(self) -> None:
-        cli = PVsystCLI(self.fake_cli, self.workspace, max_transient_retries=1)
         with self._process_boundary(
             lambda args, attempt: (0, "   \n", "") if attempt == 1 else (0, "PVsystCLI 8.1.7\n", "")
         ) as launches:
-            self.assertEqual(cli.version(), "PVsystCLI 8.1.7")
+            self.assertEqual(self.cli.version(), "PVsystCLI 8.1.7")
         self.assertEqual(launches, [("version",), ("version",)])
 
         cli_zero = PVsystCLI(self.fake_cli, self.workspace, max_transient_retries=0)
@@ -82,8 +82,29 @@ class CliQueryRetryTests(unittest.TestCase):
                 cli_zero.version()
         self.assertEqual(launches, [("version",)])
 
+    def test_single_command_lookup_caches_and_rejects_invalid_command(self) -> None:
+        from pvsyst_auto.api.projects import pvsyst_capabilities
+
+        replies = {
+            ("help", "run-simulation"): "  --input-sfi-file|-isf: input\n  --output-csv-file|-ocf: output\n",
+            ("version",): "PVsystCLI 8.1.7\n",
+        }
+        with patch("pvsyst_auto.api.projects.cli", return_value=self.cli), self._process_boundary(
+            lambda args, attempt: (0, replies[args], "")
+        ) as launches:
+            cold = pvsyst_capabilities(command="run-simulation")
+            self.assertEqual(launches, list(replies))
+            self.assertEqual(cold["version"], "PVsystCLI 8.1.7")
+            self.assertEqual(cold["commands"], {"run-simulation": ["input-sfi-file", "output-csv-file"]})
+            self.assertEqual(self.cli.capabilities("run-simulation"), cold["commands"])
+            self.assertEqual(pvsyst_capabilities(command="run-simulation"), cold)
+            for invalid in ("", "bad cmd", "--help", "run_simulation"):
+                with self.subTest(command=invalid), self.assertRaises(ValueError):
+                    pvsyst_capabilities(command=invalid)
+            self.assertEqual(launches, list(replies))
+
     def test_help_and_capabilities_retry_cache_only_success_and_recover_after_failure(self) -> None:
-        cli = PVsystCLI(self.fake_cli, self.workspace, max_transient_retries=1)
+        cli = self.cli
         responses = {
             ("help", "run-simulation"): [
                 (0, "", ""),

@@ -69,11 +69,8 @@ def _audit(csv_path, limit, year):
 def _stored_limit(store, project, variant):
     if not project or not variant or not isinstance(getattr(store, 'workspace', None), Path):
         return None
-    try:
-        native = store.inspect_parameters(project, variant, include_topology=True)
-        return native_inverter_limit(native, store.components)
-    except (OSError, KeyError, ValueError, TypeError, AttributeError, ArithmeticError):
-        return None
+    native = store.inspect_parameters(project, variant, include_topology=True)
+    return native_inverter_limit(native, store.components)
 
 
 def _settlement(record, csv_path, year, loading):

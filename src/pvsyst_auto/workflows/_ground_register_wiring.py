@@ -180,9 +180,6 @@ def _branches(register, rows, units):
             register.issue('branch', 'Duplicate bank and way allocation. Confirm each row branch termination.')
             return
         pairs.add(pair)
-    if banks and len({bank for bank, way in pairs}) != banks['value']:
-        register.issue('bank_count', 'The branch schedule does not cover the declared outgoing groups.')
-        return
     register.derive('branch_count', len(pairs), units, *rows, *([banks] if banks else []))
 
 

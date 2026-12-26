@@ -16,32 +16,10 @@ from pathlib import Path
 from typing import Any
 
 from pvsyst_auto.components.store import ComponentStore
+from pvsyst_auto.engineering._workspace_catalog import _finite_float, _opt_float
 from pvsyst_auto.project.paths import is_reparse_point
 
 VALID_COUPLING_TYPES = ("ac_cabinet", "dc_hybrid", "central_container")
-
-
-def _finite_float(val: Any, label: str, *, minimum: float | None = None, maximum: float | None = None) -> float:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        raise ValueError(f"{label} must be a finite number, got {val!r}")
-    out = float(val)
-    if not math.isfinite(out):
-        raise ValueError(f"{label} must be finite, got {val!r}")
-    if minimum is not None and out < minimum:
-        raise ValueError(f"{label} must be >= {minimum}, got {out}")
-    if maximum is not None and out > maximum:
-        raise ValueError(f"{label} must be <= {maximum}, got {out}")
-    return out
-
-
-def _opt_float(val: Any) -> float | None:
-    if val is None or isinstance(val, bool):
-        return None
-    try:
-        out = float(val)
-    except (TypeError, ValueError):
-        return None
-    return out if math.isfinite(out) else None
 
 
 def compute_bess_unit_deliverables(

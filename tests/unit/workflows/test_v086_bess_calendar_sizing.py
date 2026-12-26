@@ -1,7 +1,6 @@
 """Unit tests for v0.86.0 calendar-aware phased BESS sizing and feasibility study integration."""
 from __future__ import annotations
 
-import math
 from pathlib import Path
 import tempfile
 import unittest
@@ -9,38 +8,12 @@ import unittest
 from pvsyst_auto.workflows._optimize_helpers import validate_calendar_storage
 from pvsyst_auto.workflows.bess_optimize import optimize_bess_sizing
 from pvsyst_auto.workflows.optimize import run_feasibility_study
+from tests.unit.workflows.test_v085_calendar_bankable import _write_pv_and_load_csvs
 
 
 def _seed_pv_and_load(ws: Path) -> tuple[str, str]:
-    res_dir = ws / "Results"
-    ud_dir = ws / "UserData"
-    res_dir.mkdir(parents=True, exist_ok=True)
-    ud_dir.mkdir(parents=True, exist_ok=True)
-    pv_lines = [
-        "PVsyst simulated hourly results",
-        "",
-        "date;GlobInc;E_Grid",
-        ";W/m2;kW",
-    ]
-    load_lines = ["hour,load_kw"]
-    days = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-    h_idx = 0
-    for m_idx, nd in enumerate(days, 1):
-        for d in range(1, nd + 1):
-            for hr in range(24):
-                h_idx += 1
-                if 8 <= hr <= 17:
-                    g = 600.0 * math.sin(math.pi * (hr - 7) / 11.0)
-                    p = 90.0 * math.sin(math.pi * (hr - 7) / 11.0)
-                else:
-                    g = 0.0
-                    p = 0.0
-                load = 140.0 if 10 <= hr <= 21 else 40.0
-                pv_lines.append(f"{d:02d}/{m_idx:02d}/90 {hr:02d}:00;{g:.2f};{p:.3f}")
-                load_lines.append(f"{h_idx},{load:.2f}")
-    (res_dir / "pv_8760.csv").write_text("\n".join(pv_lines) + "\n", encoding="utf-8")
-    (ud_dir / "load_8760.csv").write_text("\n".join(load_lines) + "\n", encoding="utf-8")
-    return "pv_8760.csv", "load_8760.csv"
+    loads = [140.0 if 10 <= hour <= 21 else 40.0 for hour in range(24)]
+    return _write_pv_and_load_csvs(ws, peak_irradiance=600.0, peak_kw=90.0, hourly_load=loads)
 
 
 class CalendarBessSizingTests(unittest.TestCase):

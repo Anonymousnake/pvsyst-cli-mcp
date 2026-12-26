@@ -64,6 +64,7 @@ class Register:
         self.local = defaultdict(list)
         self.errors = set()
         self.existing = {fact['id']: fact for fact in report['facts']}
+        self.disputed = {item['field'] for item in report.get('conflicts', [])}
 
     def issue(self, field, message):
         if field not in self.errors:
@@ -114,19 +115,16 @@ class Register:
 
     def resolved(self, field):
         fact = self.existing.get(self.report.get('resolved', {}).get(field))
-        if fact and fact['value'] is not None and not any(
-                item['field'] == field for item in self.report.get('conflicts', [])):
+        if fact and fact['value'] is not None and field not in self.disputed:
             return fact
         return None
 
     def agrees(self, field, value):
-        disputed = any(item['field'] == field for item in self.report.get('conflicts', []))
-        invalid = any(item['field'] == field for item in self.report['issues'])
-        prior = self.resolved(field)
         label = field.replace('_', ' ')
-        if disputed or invalid:
+        if field in self.disputed or any(item['field'] == field for item in self.report['issues']):
             self.issue(field, f'Reconcile the disputed {label} before using the ground schedule.')
             return False
+        prior = self.resolved(field)
         if prior and prior['value'] != value:
             self.issue(field, f'The recorded {label} is {prior["value"]}; the ground schedule gives {value}. Confirm the governing record.')
             return False

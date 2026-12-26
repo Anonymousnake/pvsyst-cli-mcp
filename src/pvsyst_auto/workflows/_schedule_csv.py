@@ -31,8 +31,9 @@ def read_csv_rows(text: str, *, delimiter: str | None = None, label: str = "CSV"
     reader = csv.reader(io.StringIO(text, newline=""), delimiter=separator, strict=True)
     rows: list[tuple[int, list[str]]] = []
     for row in reader:
-        if any(cell.strip() for cell in row):
-            rows.append((reader.line_num, [cell.strip() for cell in row]))
+        cells = [cell.strip() for cell in row]
+        if any(cells):
+            rows.append((reader.line_num, cells))
     if not rows:
         raise ValueError(f"{label} is empty")
     width = len(rows[0][1])

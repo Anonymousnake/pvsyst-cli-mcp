@@ -151,35 +151,40 @@ def pvsyst_suggest_sizing(
 ) -> dict:
     """Read-only sizing assistant: derive recommended series/parallel/inverter counts and a drop-in
     capacity envelope from PAN/OND files, catalog selection, or a workspace .pvc 3D multi-orientation scene (pvc_name)."""
+    common = dict(
+        target_dc_kw=target_dc_kw,
+        voltage_standard=voltage_standard,
+        min_dc_ac_ratio=min_dc_ac_ratio,
+        max_dc_ac_ratio=max_dc_ac_ratio,
+        beta_voc_pct_per_c=beta_voc_pct_per_c,
+        beta_vmp_pct_per_c=beta_vmp_pct_per_c,
+        alpha_isc_pct_per_c=alpha_isc_pct_per_c,
+    )
+    pair = dict(
+        pan_name=pan_name,
+        ond_name=ond_name,
+        min_ambient_c=min_ambient_c,
+        min_operating_c=min_operating_c,
+        max_operating_c=max_operating_c,
+        **common,
+    )
     if wiring is not None:
         if pvc_name is not None or catalog_selection is not None:
             raise ValueError("Uniform wiring constraints require one specified PAN/OND pair")
         from pvsyst_auto.engineering.wiring_search import solve_wiring
-        return solve_wiring(variant_store(), pan_name=pan_name, ond_name=ond_name, target_dc_kw=target_dc_kw,
-            wiring=wiring.model_dump(exclude_none=True), voltage_standard=voltage_standard,
-            min_ambient_c=min_ambient_c, min_operating_c=min_operating_c, max_operating_c=max_operating_c,
-            min_dc_ac_ratio=min_dc_ac_ratio, max_dc_ac_ratio=max_dc_ac_ratio, capacity_tolerance_pct=capacity_tolerance_pct,
-            beta_voc_pct_per_c=beta_voc_pct_per_c, beta_vmp_pct_per_c=beta_vmp_pct_per_c, alpha_isc_pct_per_c=alpha_isc_pct_per_c)
+        return solve_wiring(
+            variant_store(), **pair, wiring=wiring.model_dump(exclude_none=True),
+            capacity_tolerance_pct=capacity_tolerance_pct,
+        )
     if pvc_name is not None:
         if catalog_selection is not None:
             raise ValueError("Provide either pvc_name or catalog_selection, not both")
         from pvsyst_auto.engineering.pvc_sizing import suggest_pvc_sizing
         return suggest_pvc_sizing(
             variant_store(),
-            pan_name=pan_name,
-            ond_name=ond_name,
+            **pair,
             pvc_name=pvc_name,
             pvc_orientation_tolerance_deg=pvc_orientation_tolerance_deg,
-            target_dc_kw=target_dc_kw,
-            voltage_standard=voltage_standard,
-            min_ambient_c=min_ambient_c,
-            min_operating_c=min_operating_c,
-            max_operating_c=max_operating_c,
-            min_dc_ac_ratio=min_dc_ac_ratio,
-            max_dc_ac_ratio=max_dc_ac_ratio,
-            beta_voc_pct_per_c=beta_voc_pct_per_c,
-            beta_vmp_pct_per_c=beta_vmp_pct_per_c,
-            alpha_isc_pct_per_c=alpha_isc_pct_per_c,
             pvc_subset=pvc_subset,
         )
     if target_dc_kw is None:
@@ -214,32 +219,15 @@ def pvsyst_suggest_sizing(
         return select_pv_inverter_from_catalog(
             store,
             pan_name=pan_id,
-            target_dc_kw=target_dc_kw,
-            voltage_standard=voltage_standard,
-            min_dc_ac_ratio=min_dc_ac_ratio,
-            max_dc_ac_ratio=max_dc_ac_ratio,
+            **common,
             capacity_tolerance_pct=capacity_tolerance_pct,
-            beta_voc_pct_per_c=beta_voc_pct_per_c,
-            beta_vmp_pct_per_c=beta_vmp_pct_per_c,
-            alpha_isc_pct_per_c=alpha_isc_pct_per_c,
             workspace_store=store if cfg.get("fallback_to_workspace_generic") else None,
             **cfg,
         )
     return resolve_lazy_attr(globals(), "suggest_sizing", "pvsyst_auto.engineering.sizing")(
         variant_store(),
-        pan_name=pan_name,
-        ond_name=ond_name,
-        target_dc_kw=target_dc_kw,
-        voltage_standard=voltage_standard,
-        min_ambient_c=min_ambient_c,
-        min_operating_c=min_operating_c,
-        max_operating_c=max_operating_c,
-        min_dc_ac_ratio=min_dc_ac_ratio,
-        max_dc_ac_ratio=max_dc_ac_ratio,
+        **pair,
         capacity_tolerance_pct=capacity_tolerance_pct,
-        beta_voc_pct_per_c=beta_voc_pct_per_c,
-        beta_vmp_pct_per_c=beta_vmp_pct_per_c,
-        alpha_isc_pct_per_c=alpha_isc_pct_per_c,
         allow_asymmetric_mppt=allow_asymmetric_mppt,
     )
 

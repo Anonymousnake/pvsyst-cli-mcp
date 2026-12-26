@@ -19,7 +19,7 @@ IRON_DEFAULT_FLAG, RES_DEFAULT_FLAG, NIGHT_FLAG = 0x00800000, 0x01000000, 0x2000
 NATIVE_MIN_POWER_RATIO, NATIVE_MAX_POWER_RATIO = 0.80, 2.00
 NATIVE_MAX_IRON_LOSS_FRAC, NATIVE_MAX_COPPER_LOSS_FRAC = 0.01, 0.05
 NATIVE_MIN_DATASHEET_VALUE = 1e-9
-_GRID_LIMIT_ENABLED_BIT, _INDEPENDENT_MPPT_BIT, _BOUND_EPS = GRID_LIMIT_ENABLED_BIT, INDEPENDENT_MPPT_BIT, 1e-9
+_BOUND_EPS = 1e-9
 METALS = ("Copper", "Aluminium")
 _MAIN_TRF_KEYS = {
     "VOutTransfo", "MVWireNoSect", "MVWireLength", "MVWireMetal",
@@ -28,8 +28,6 @@ _MAIN_TRF_KEYS = {
     "MVTrfDSNomPower", "MVTrfDSIronLoss", "MVTrfDSCopperLoss",
     "HVTrfDSNomPower", "HVTrfDSIronLoss", "HVTrfDSCopperLoss",
 }
-def ln_strip(s: str) -> str:
-    return s.strip()
 
 
 def _finite_pos(val: Any, name: str, *, allow_zero: bool = False) -> float:
@@ -185,6 +183,15 @@ def _subarray_int_field(sa, key: str) -> int:
         return 0
 
 
+def _positive_power(block, field: str, *, strip: bool = True) -> float | None:
+    try:
+        raw = block.one(field)[1]
+        value = float(raw.strip() if strip else raw)
+    except (ValueError, TypeError):
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
 def _infer_inverter_ac_power_kw(lines: list[str], *, components=None) -> tuple[float | None, str]:
     """Infer total inverter nominal AC power (TMainArray.PNomInvAC in PVsyst 8.1.7)."""
     subarrays = [b for b in objects("".join(lines)) if b.object_type == "pvSubArray"]
@@ -193,25 +200,19 @@ def _infer_inverter_ac_power_kw(lines: list[str], *, components=None) -> tuple[f
     total_ac, sources = 0.0, set()
     ac_by_id: dict[int, float] = {}
     fallback_ratings: dict[int, float] = {}
-    shared_ond_ratings: dict[int, tuple[float, int, float, float]] = {}
+    shared_ond_ratings: dict[int, tuple[float, int, float]] = {}
     for sa in subarrays:
         raw_flags = sa.one("Flags")[1].strip() if "Flags" in sa.fields else ""
         flags_int = int(raw_flags[1:], 16) if re.fullmatch(r"\$[0-9a-fA-F]{1,8}", raw_flags) else 0
-        is_indep = bool(flags_int & _INDEPENDENT_MPPT_BIT)
+        is_indep = bool(flags_int & INDEPENDENT_MPPT_BIT)
         ps_id = sa.one("PowerSharingInverterId")[1].strip() if "PowerSharingInverterId" in sa.fields else "-1"
         is_shared = (ps_id != "-1") or bool(flags_int & 0x100)
-        pnom_mppt = None
-        if "PNomAC_InMPPT" in sa.fields:
-            try:
-                val = float(sa.one("PNomAC_InMPPT")[1].strip())
-                if math.isfinite(val) and val > 0:
-                    pnom_mppt = val
-            except (ValueError, TypeError):
-                pass
+        pnom_mppt = _positive_power(sa, "PNomAC_InMPPT")
         ond_pnom = _read_component_positive_float(components, "OND", sa.one("GInverter")[1].strip() if "GInverter" in sa.fields else "", ("TConverter", "pvGInverter"), "PNomConv")
+        identifier = _subarray_int_field(sa, "SubArrayId")
+        n_inv = _subarray_int_field(sa, "NInverter")
         sub_ac = None
         if is_indep and (n_mppt := _subarray_int_field(sa, "NInvMPPT")) > 0 and pnom_mppt is not None:
-            n_inv = _subarray_int_field(sa, "NInverter")
             if not is_shared and n_inv > 0 and ond_pnom is not None and n_mppt % n_inv == 0 and abs(pnom_mppt - round(ond_pnom / (n_mppt // n_inv), 2)) <= 1e-6:
                 sub_ac = n_inv * ond_pnom
                 sources.add("ond_subarray_ac")
@@ -219,21 +220,19 @@ def _infer_inverter_ac_power_kw(lines: list[str], *, components=None) -> tuple[f
                 sub_ac = n_mppt * pnom_mppt
                 sources.add("subarray_independent_mppt")
                 if is_shared and ond_pnom is not None:
-                    shared_ond_ratings[_subarray_int_field(sa, "SubArrayId")] = (ond_pnom, n_mppt, sub_ac, pnom_mppt)
-        if sub_ac is None:
-            n_inv = _subarray_int_field(sa, "NInverter")
-            if n_inv > 0 and ond_pnom is not None:
-                sub_ac = n_inv * ond_pnom
-                sources.add("ond_subarray_ac")
-                if is_indep:
-                    fallback_ratings[_subarray_int_field(sa, "SubArrayId")] = ond_pnom
-            elif not is_indep and n_inv > 0 and pnom_mppt is not None:
-                sub_ac = n_inv * pnom_mppt
-                sources.add("subarray_pnom_ac_in_mppt")
+                    shared_ond_ratings[identifier] = (ond_pnom, n_mppt, pnom_mppt)
+        elif n_inv > 0 and ond_pnom is not None:
+            sub_ac = n_inv * ond_pnom
+            sources.add("ond_subarray_ac")
+            if is_indep:
+                fallback_ratings[identifier] = ond_pnom
+        elif not is_indep and n_inv > 0 and pnom_mppt is not None:
+            sub_ac = n_inv * pnom_mppt
+            sources.add("subarray_pnom_ac_in_mppt")
         if sub_ac is None or sub_ac <= 0:
             return None, "unknown"
         total_ac += sub_ac
-        ac_by_id[_subarray_int_field(sa, "SubArrayId")] = sub_ac
+        ac_by_id[identifier] = sub_ac
     if (fallback_ratings or shared_ond_ratings) and len(subarrays) > 1:
         bounds = {_subarray_int_field(sa, "SubArrayId"): (sa.line - 1, sa.end_line - 1) for sa in subarrays}
         if len(bounds) != len(subarrays) or 0 in bounds:
@@ -243,8 +242,7 @@ def _infer_inverter_ac_power_kw(lines: list[str], *, components=None) -> tuple[f
             return None, "unknown"
         groups = circuit["inverter_groups"]
         memberships = [set(g.get("subarray_ids", [g["subarray_id"]])) for g in groups]
-        used_shared_rating = False
-        for identifier, rating in fallback_ratings.items():
+        for identifier in (*fallback_ratings, *shared_ond_ratings):
             if identifier not in ac_by_id:
                 continue
             members = {identifier}
@@ -253,39 +251,31 @@ def _infer_inverter_ac_power_kw(lines: list[str], *, components=None) -> tuple[f
                 if connected == members:
                     break
                 members = connected
-            if len(members) > 1:
+            if len(members) == 1:
+                continue
+            inverter_count = sum(g["inverters"] for g, ids in zip(groups, memberships) if ids & members)
+            if identifier in fallback_ratings:
                 total_ac -= sum(ac_by_id.pop(sid) for sid in members)
-                total_ac += rating * sum(g["inverters"] for g, ids in zip(groups, memberships) if ids & members)
-                used_shared_rating = True
-        for identifier in list(shared_ond_ratings):
-            if identifier not in ac_by_id:
+                total_ac += fallback_ratings[identifier] * inverter_count
                 continue
-            members = {identifier}
-            while True:
-                connected = members.union(*(ids for ids in memberships if members & ids))
-                if connected == members:
-                    break
-                members = connected
-            if len(members) > 1 and members <= set(shared_ond_ratings):
-                ratings = {shared_ond_ratings[sid][0] for sid in members}
-                if len(ratings) == 1:
-                    rating = next(iter(ratings))
-                    mppt_sum = sum(shared_ond_ratings[sid][1] for sid in members)
-                    ac_sum = sum(shared_ond_ratings[sid][2] for sid in members)
-                    exact_group_ac = rating * sum(g["inverters"] for g, ids in zip(groups, memberships) if ids & members)
-                    rounded_group_ac = mppt_sum * round(exact_group_ac / mppt_sum, 2) if mppt_sum > 0 else exact_group_ac
-                    unit_round = round(exact_group_ac / mppt_sum, 2) if mppt_sum > 0 else exact_group_ac
-                    matches_uniform_round = (
-                        mppt_sum > 0
-                        and abs(ac_sum - rounded_group_ac) <= 1e-6
-                        and all(abs(shared_ond_ratings[sid][3] - unit_round) <= 1e-6 for sid in members)
-                    )
-                    if abs(ac_sum - exact_group_ac) <= 1e-6 or matches_uniform_round:
-                        for sid in members:
-                            total_ac -= ac_by_id.pop(sid)
-                        total_ac += exact_group_ac
-                        used_shared_rating = True
-        if used_shared_rating:
+            if not members <= shared_ond_ratings.keys():
+                continue
+            ratings = {shared_ond_ratings[sid][0] for sid in members}
+            if len(ratings) != 1:
+                continue
+            exact_group_ac = ratings.pop() * inverter_count
+            mppt_sum = sum(shared_ond_ratings[sid][1] for sid in members)
+            ac_sum = sum(ac_by_id[sid] for sid in members)
+            unit_round = round(exact_group_ac / mppt_sum, 2)
+            matches_uniform_round = (
+                abs(ac_sum - mppt_sum * unit_round) <= 1e-6
+                and all(abs(shared_ond_ratings[sid][2] - unit_round) <= 1e-6 for sid in members)
+            )
+            if abs(ac_sum - exact_group_ac) <= 1e-6 or matches_uniform_round:
+                for sid in members:
+                    total_ac -= ac_by_id.pop(sid)
+                total_ac += exact_group_ac
+        if len(ac_by_id) < len(subarrays):
             sources = {"subarray_mixed_ac" if ac_by_id else "shared_circuit_ond_ac"}
     return (round(total_ac, 5), next(iter(sources)) if len(sources) == 1 else "subarray_mixed_ac") if total_ac > 0 else (None, "unknown")
 
@@ -296,13 +286,9 @@ def _infer_grid_limit_kw(lines: list[str]) -> float | None:
     if len(systems) != 1 or "PLimGrid" not in systems[0].fields:
         return None
     raw_flags = systems[0].one("Flags")[1].strip() if "Flags" in systems[0].fields else ""
-    if not re.fullmatch(r"\$[0-9a-fA-F]{1,8}", raw_flags) or not (int(raw_flags[1:], 16) & _GRID_LIMIT_ENABLED_BIT):
+    if not re.fullmatch(r"\$[0-9a-fA-F]{1,8}", raw_flags) or not (int(raw_flags[1:], 16) & GRID_LIMIT_ENABLED_BIT):
         return None
-    try:
-        val = float(systems[0].one("PLimGrid")[1].strip())
-        return val if math.isfinite(val) and val > 0 else None
-    except (ValueError, TypeError):
-        return None
+    return _positive_power(systems[0], "PLimGrid")
 
 
 def _infer_ref_power_kw(lines: list[str], default_ref_kw: float | None = None, *, components=None) -> tuple[float | None, str]:
@@ -312,13 +298,8 @@ def _infer_ref_power_kw(lines: list[str], default_ref_kw: float | None = None, *
     subarrays = [b for b in blocks if b.object_type == "pvSubArray"]
     total_pnom = 0.0
     for sa in subarrays:
-        if "PNomSizing" not in sa.fields:
-            break
-        try:
-            val = float(sa.one("PNomSizing")[1])
-        except (ValueError, TypeError):
-            break
-        if not math.isfinite(val) or val <= 0:
+        val = _positive_power(sa, "PNomSizing", strip=False)
+        if val is None:
             break
         total_pnom += val
     else:
@@ -604,7 +585,7 @@ def apply_transformers_to_variant_lines(lines: list[str], *, mv: dict[str, Any] 
     new_inj = [f"{base_indent}InjectionPointNode Start;{eol}", f"{child_indent}Children=Start{eol}", *inner_inj, f"{child_indent}Children=End{eol}", f"{base_indent}InjectionPointNode End;{eol}"]
     cand = list(clean_lines[:inj_start]) + new_inj + list(clean_lines[inj_end:])
     main_start = next(i for i, ln in enumerate(cand) if ln.strip() == "PVObject_PVMainArray=pvMainArray")
-    circ_start = next(i for i in range(main_start, len(cand)) if ln_strip(cand[i]) == "PVObject_SystemCircuit=pvCircuit")
+    circ_start = next(i for i in range(main_start, len(cand)) if cand[i].strip() == "PVObject_SystemCircuit=pvCircuit")
     flags_val &= ~(MV_FLAG | HV_FLAG | MV_DS_FLAG | NIGHT_FLAG)
     if not remove_transformers:
         assert mv_norm is not None

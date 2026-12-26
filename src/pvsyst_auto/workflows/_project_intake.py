@@ -7,6 +7,7 @@ from pathlib import Path
 
 from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.workflows._conflict_impact import prioritize_questions
+from pvsyst_auto.workflows._intake_records import TERM_FIELDS
 from pvsyst_auto.workflows._source_basis import review_basis
 from pvsyst_auto.workflows.attachments import read_attachment
 from pvsyst_auto.workflows.design_facts import (
@@ -75,6 +76,8 @@ def bind_equipment(workspace, config, spec, report):
     """Cross-check native file references and explicit equipment against exact workspace data."""
     by_id = {f['id']:f for f in report['facts']}
     values = {field: by_id[ref]['value'] for field,ref in report['resolved'].items()}
+    components = [item['component_files'] for item in report['sources'] if item.get('component_files')
+                  and (not item.get('group') or _same(item['group'], report['selection'].get('group')))]
     added_ratings = False
 
     def match_issue(role, message):
@@ -83,8 +86,7 @@ def bind_equipment(workspace, config, spec, report):
 
     for role in _RATINGS:
         direct = spec.get(role) or {}
-        files = [item['component_files'][role] for item in report['sources'] if item.get('component_files')
-                 and (not item.get('group') or _same(item['group'], report['selection'].get('group')))]
+        files = [item[role] for item in components]
         if direct.get('file_name'):
             files.append(direct['file_name'])
         if len({f.casefold() for f in files}) > 1:
@@ -92,8 +94,7 @@ def bind_equipment(workspace, config, spec, report):
             continue
         selected_rating = role == 'inverter' and files and (config.get('inverter_rating_source') or
                            (config.get('select_sources') or {}).get('inverter.nominal_ac_kw'))
-        if not config.get('match_components') and not selected_rating and not any(item.get('component_files') and
-                (not item.get('group') or _same(item['group'], report['selection'].get('group'))) for item in report['sources']):
+        if not config.get('match_components') and not selected_rating and not components:
             continue
         model = values.get(role+'.model') or direct.get('model')
         maker = values.get(role+'.manufacturer') or direct.get('manufacturer')
@@ -150,8 +151,10 @@ def decision_brief(spec, report):
         if kind == 'assumption':
             grade = 'D'
         fact['grade'] = grades[fact['id']] = max([grade, *(grades[d] for d in fact['depends_on'])])
-    decisions = {field: {'fact':ref, 'level':grades[ref]} for field, ref in report['resolved'].items()}
     blockers = {entry['field'] for entry in report['issues']}
+    decisions = {} if blockers & TERM_FIELDS else {
+        field: {'fact':ref, 'level':grades[ref]} for field, ref in report['resolved'].items()
+    }
     optional = {'dc_wire_length_m', 'losses.dc_wiring', 'module.imp_a', 'module.isc_a',
                 'inverter.mppt_max_operating_current_a', 'inverter.mppt_max_short_circuit_current_a'}
     questions = {}
@@ -194,22 +197,22 @@ def decision_brief(spec, report):
 def resolve_bundle(workspace, spec):
     """Resolve each group against one immutable set of extracted rows in inspection mode."""
     config = spec.get('design_sources') or {}
-    if not config or not isinstance(config.get('sources'), list):
+    if not isinstance(config, dict) or not isinstance(config.get('sources'), list):
         return resolve_design_facts(workspace, spec)
     initial = {'sources':[], 'issues':[], 'questions':[], 'warnings':[]}
     documents = []
     rows = _collect(Path(workspace), config, initial, document_blocks=documents)
     groups = {_key(row.group):row.group for _,row in rows if row.group and _field(row)}
-    collected = (rows, initial['sources'])
     if len(groups) > 1 and not config.get('group') and (config.get('inspect_only') or spec.get('network')):
         result, report = resolve_design_facts(workspace, {k:v for k,v in spec.items() if k != 'design_sources'})
         report['groups'] = sorted(groups.values(), key=_key)
         report['group_briefs'] = []
         report['sources'] = initial['sources']
-        if len(groups) > 16 or initial['issues']:
-            if len(groups) > 16:
-                _issue(report, 'design_sources.group', 'Choose a group to inspect more than 16 arrays')
-        else:
+        if len(groups) > 16:
+            _issue(report, 'design_sources.group', 'Choose a group to inspect more than 16 arrays')
+        report['issues'].extend(initial['issues'])
+        if not report['issues']:
+            collected = (rows, initial['sources'])
             for group in report['groups']:
                 draft = {**spec,'design_sources':{**config,'group':group}}
                 if spec.get('network'):
@@ -228,8 +231,8 @@ def resolve_bundle(workspace, spec):
                     _issue(report, 'design_sources.group.'+group, 'Resolve the conflicts in this group before use')
             report['questions'].append({'field':'design_sources.group','message':'Select the array to simulate or bind the groups to a network'})
     else:
-        result, report = resolve_design_facts(workspace, spec, collected=collected)
+        result, report = resolve_design_facts(workspace, spec, collected=(rows, initial['sources'], *initial['issues']))
         review_basis(documents, config, result, report)
-    for key in ('issues','questions','warnings'):
+    for key in ('questions','warnings'):
         report[key].extend(initial[key])
     return result, report

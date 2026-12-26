@@ -4,42 +4,26 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta
 import json
-from pathlib import Path
-import tempfile
-import unittest
 
 from pvsyst_auto.api.context import create_mcp_server
 from pvsyst_auto.api.runtime import ServerConfig
+from tests.unit.workflows.test_v096_decision_consistency import CalendarWorkspace, FIT, FLAT
 
 
 FINANCIAL = dict(fixed_capex=1000, project_life_years=1, discount_rate_pct=0,
                  first_year_degradation_pct=0, annual_degradation_pct=0, tariff_escalation_pct=0,
                  opex_per_kw_year=0, opex_pct_capex=0, currency="USD")
-FLAT = dict(mode="self_consumption_flat", import_tariff=1, feed_in_tariff=0)
-FIT = dict(mode="feed_in", feed_in_tariff=0, through="2027-06")
 
 
-class CalendarParity(unittest.TestCase):
+class CalendarParity(CalendarWorkspace):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.workspace = Path(temp.name)
-        for folder in ("Results", "UserData"):
-            (self.workspace / folder).mkdir()
+        super().setUp()
         stub = self.workspace / "PVsystCLI.exe"
         stub.touch()
         self.server = create_mcp_server(config=ServerConfig(cli_path=stub, workspace=self.workspace))
 
-    def profiles(self, noon, shift=0):
-        result = ["date;E_Grid", ";kW"]
-        demand = ["datetime,load_kw"]
-        for index in range(8760):
-            stamp = datetime(2023, 1, 1) + timedelta(hours=index)
-            pv, load = noon(stamp.month) if stamp.hour == 12 else (0, 0)
-            result.append(f"{stamp:%d/%m/%y %H:%M};{pv}")
-            demand.append(f"{(stamp + timedelta(hours=shift)).isoformat()},{load}")
-        (self.workspace / "Results" / "pv.csv").write_text("\n".join(result) + "\n", encoding="utf-8")
-        (self.workspace / "UserData" / "load.csv").write_text("\n".join(demand) + "\n", encoding="utf-8")
+    def noon_profiles(self, noon, shift=0):
+        self.profiles(lambda stamp: noon(stamp.month) if stamp.hour == 12 else (0, 0), shift)
 
     def call(self, name, **arguments):
         response = asyncio.run(self.server.call_tool(name, arguments))
@@ -69,7 +53,7 @@ class CalendarParity(unittest.TestCase):
     def test_half_year_coincidence_and_flat_controls(self):
         days = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
         for first_half in (True, False):
-            self.profiles(lambda month: (10, 10 if (month <= 6) == first_half else 0))
+            self.noon_profiles(lambda month: (10, 10 if (month <= 6) == first_half else 0))
             for phased in (True, False):
                 with self.subTest(first_half=first_half, phased=phased):
                     expected = [10 * count if (month <= 6) == first_half and (not phased or month > 6) else 0
@@ -85,7 +69,7 @@ class CalendarParity(unittest.TestCase):
                         self.assertEqual(result["best"]["rank"], 1)
 
     def test_rotated_seasons_tou_and_billed_months(self):
-        self.profiles(lambda month: (4, 9) if month <= 6 else (12, 3))
+        self.noon_profiles(lambda month: (4, 9) if month <= 6 else (12, 3))
         tou = dict(mode="tou", import_tariff=1, feed_in_tariff=0,
                    tou_periods=[dict(name="noon", hours=[12], import_rate=2, export_rate=0)])
         expected = [0, 0, 0, 186, 180, 186, 288, 224, 248, 240, 248, 240]
@@ -97,7 +81,7 @@ class CalendarParity(unittest.TestCase):
                                                         for index, amount in enumerate(expected, 1)), delta=.01)
 
     def test_shifted_load_is_rejected_by_both_tools(self):
-        self.profiles(lambda month: (5, 2), shift=1)
+        self.noon_profiles(lambda month: (5, 2), shift=1)
         calendar = dict(commissioning_month="2027-01", phases=[FIT, FLAT], load_profile_csv="load.csv")
         for name, args in (("pvsyst_evaluate_economics", dict(scenarios=[dict(label="pv", csv_name="pv.csv",
                                                                             installed_dc_kw=10)])),
