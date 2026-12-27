@@ -30,8 +30,8 @@ def _add_issue(report: dict[str, Any], field: str, message: str) -> None:
 def _build_bridge_spec(out, raw):
     for entry in raw.get("sources", ()):
         entry.setdefault("kind", "design")
-    bridge = {"purpose": out.get("purpose") or "new_design", "scope": "roof_house", "design_sources": raw}
-    for key in ("new_project", "year", "electrical_basis", "auto_layout"):
+    bridge = {"scope": "roof_house", "design_sources": raw}
+    for key in ("purpose", "new_project", "year", "electrical_basis", "auto_layout"):
         if out.get(key) is not None:
             bridge[key] = out[key]
     for key, field in (("site_name", "sit_name"), ("met_name", "met_name")):
@@ -58,6 +58,27 @@ def _check_subarrays(rows, report):
     for key in ("module_count", "string_count", "inverter_count", "used_mppt_count"):
         if key in layout and totals.get(key) != layout[key]:
             _add_issue(report, "subarrays", f"Explicit subarrays {key} ({totals.get(key)}) disagrees with source ({layout[key]})")
+
+
+def _bind_house_wiring(out, resolved, report, has_source_project):
+    from ._fixed_design import _shared_port_rows
+
+    rows = report['applied'].get('subarrays')
+    if not rows:
+        return
+    manual = has_source_project or out.get('subarrays') is not None
+    if manual or any(plane.get('id') != 1 for plane in out.get('orientations') or ()) or (out.get('auto_layout') or {}).get('planes'):
+        for target in (resolved, report['project_input'], report['applied']):
+            target.pop('subarrays', None)
+        if not manual:
+            report['questions'].append({'field': 'physical_endpoints', 'message':
+                'Map the documented MPPT groups to explicit roof orientations before binding subarrays.'})
+            report['review_required'] = True
+        return
+    fields = ('n_mod_serie', 'n_string_ch', 'n_inverter', 'n_inv_mppt', 'independent_mppt', 'power_sharing_inverter_id')
+    out['subarrays'] = report['applied']['subarrays'] = [
+        dict(subarray_id=index, orientation_id=1, comment=row['label'], **{key: row[key] for key in fields})
+        for index, row in enumerate(_shared_port_rows(rows), 1)]
 
 
 def _lock_as_built(out: dict[str, Any], report: dict[str, Any]) -> None:
@@ -275,8 +296,9 @@ def resolve_house_design_sources(
         else:
             out["electrical_basis"] = resolved["electrical_basis"]
 
-    if out.get("year") is None and resolved.get("year") is not None:
-        out["year"] = applied["year"] = resolved["year"]
+    for key in ('purpose', 'year'):
+        if key in applied:
+            out[key] = applied[key]
     if not has_source_project:
         for key, section, name in (("site_name", "weather", "sit_name"), ("met_name", "weather", "met_name"),
                                    ("pan_name", "module", "file_name"), ("ond_name", "inverter", "file_name")):
@@ -284,6 +306,7 @@ def resolve_house_design_sources(
                 continue
             if value := (resolved.get(section) or {}).get(name):
                 out[key] = applied[key] = value
+    _bind_house_wiring(out, resolved, report, has_source_project)
     if out.get("subarrays"):
         _check_subarrays(out["subarrays"], report)
     _map_auto_layout(out, report, values, raw)

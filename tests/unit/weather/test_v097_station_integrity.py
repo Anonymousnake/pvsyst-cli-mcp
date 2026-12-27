@@ -11,10 +11,14 @@ from unittest.mock import MagicMock
 
 from pvsyst_auto.contracts.weather import WeatherSourceFormat
 from pvsyst_auto.weather.preparation import load_weather_manifest, prepare_weather
+from pvsyst_auto.workflows.design_facts import resolve_design_facts
 
 
 HEADER = "sample,total,diffuse,air,flag,Wind_ms"
 FIRST_ROW = "2023-01-01T00:00,0,0,14,ok,3"
+LOGGER = "record_time,CH19,CH03,CH14,CH08,station_id"
+LEGEND = ("record_time = interval start YYYY-MM-DD HH:MM; CH19 = horizontal global W/m2; "
+          "CH03 = horizontal diffuse W/m2; CH14 = ambient degC; CH08 = wind m/s; station_id = station ID.")
 
 
 def station_format(offset=330, *, auxiliary=None, **changes):
@@ -85,9 +89,58 @@ class StationIntegrityTests(unittest.TestCase):
         self.cli._require.assert_not_called()
         self.assertEqual(list(self.root.rglob("*.*")), [self.source])
 
+    def intake(self, header, *keys, kind="design", wind="2"):
+        rows = [f"2023-01-01 {hour:02}:00,100,20,14,{wind},ABC" for hour in range(3)]
+        self.source.write_text("\n".join([header, *rows]), encoding="utf-8")
+        sources = [{"id": "year", "kind": kind, "path": "Meteo/series.csv"}]
+        sources.extend({"id": f"key{index}", "kind": "weather", "text": key} for index, key in enumerate(keys))
+        return resolve_design_facts(self.root, {"design_sources": {"sources": sources}})[1]
 
+    def test_named_station_and_ordered_logger_route_with_original_column_names(self):
+        named = "interval_start,GHI_Wm2,DHI_Wm2,Tamb_C,Wind_ms,station_id"
+        key = f"Meteo/series.csv | {LOGGER}\n{LEGEND}"
+        named_key = key
+        for channel, column in zip(LOGGER.split(","), named.split(",")):
+            named_key = named_key.replace(channel, column)
+        for header, keys in ((named, ()), (named, (named_key,)), (LOGGER, (key,)),
+                             ("Interval Start,ch19,CH 03,ch14,CH08,Station", (key, key.replace(",", ", ").upper()))):
+            with self.subTest(header=header):
+                report = self.intake(header, *keys)
+                self.assertFalse(report["issues"], report["issues"])
+                self.assertIn("weather.csv_name", report["resolved"])
+                source = report["sources"][0]
+                self.assertEqual(source["kind"], "weather")
+                if keys:
+                    self.assertEqual(source["channel_mapping"], dict(zip(
+                        ("GHI", "DHI", "Tamb", "WindVel"), header.split(",")[1:-1])))
+                    self.assertEqual(source["station_key"]["line"], 1)
+        self.assertNotIn("weather.csv_name", self.intake(named + ",GHI", kind="weather")["resolved"])
+        self.assertTrue(self.intake(named, named_key.replace("global", "diffuse"))["issues"])
+        conflict = self.intake(named, "Weather CSV: other.csv")
+        self.assertEqual(conflict["conflicts"][0]["field"], "weather.csv_name")
 
+    def test_station_key_cannot_override_order_roles_units_or_finite_values(self):
+        key = f"Meteo/series.csv | {LOGGER}\n{LEGEND}"
+        swapped = LEGEND.replace("global", "temp").replace("diffuse", "global").replace("temp", "diffuse")
+        self.assertTrue(self.intake(LOGGER.replace("CH19,CH03", "CH03,CH19"), key)["issues"])
+        for keys in ((), (key.replace("CH03,", ""),),
+                     (key.replace("CH03 =", "CH19 ="),), (key.replace("global", "diffuse"),),
+                     (key.replace("W/m2", "kWh"),), (key, key.replace(LEGEND, swapped))):
+            with self.subTest(keys=keys):
+                report = self.intake(LOGGER, *keys, kind="design" if keys else "weather")
+                self.assertTrue(report["issues"])
+                self.assertNotIn("weather.csv_name", report["resolved"])
+        self.assertTrue(self.intake(LOGGER, key, kind="weather", wind="NaN")["issues"])
 
+    def test_station_id_is_disclosed_without_warning_about_a_lost_measurement(self):
+        data = hourly_text(2023).replace("Wind_ms", "station_id").replace(",ok,3", ",ok,ABC")
+        self.assert_blocked(data.replace("ABC", "XYZ", 1), "conflicting station ID")
+        self.source.write_text(data, encoding="utf-8")
+        result = self.prepare(station_format(), dry_run=False)
+        self.assertEqual(result["station_source"]["unmapped_columns"], ["station_id"])
+        _, report, warnings = load_weather_manifest(self.root, "Hill_weather.json", 2023, "Hill.SIT", "Hill.MET")
+        self.assertEqual(report["station_source"]["unmapped_columns"], ["station_id"])
+        self.assertNotIn("station_id", " ".join(result["warnings"] + warnings))
 
     def test_each_declared_measure_requires_a_numeric_observation(self):
         for index, role in enumerate(("GHI", "DHI", "Tamb"), 1):

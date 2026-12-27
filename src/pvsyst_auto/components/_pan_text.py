@@ -172,6 +172,10 @@ _LABELS = {
     "PNom": (r"p(?:max|nom|mpp?)|(?:maximum|max\.?|rated|nominal|peak) power|power (?:bin|class|output)|最大功率|峰值功率|标称功率", "W", 50, 1200),
 }
 _ROW = re.compile("|".join(f"(?P<{k}>{v[0]})" for k, v in _LABELS.items()), re.I)
+_MM_ROW = re.compile(
+    r"(?:(?P<Height>height|length)|(?P<Width>width)|(?P<Depth>depth|thickness))"
+    r"(?=_mm\s*[:=]|\s*(?:\[mm\]|[|\t]\s*mm)\s*[|\t])", re.I,
+)
 _CELL = re.compile(r"(\d+(?:[.,]\d+)?)(?:\s*(Wp?|V|A)\b)?", re.I)
 _MODEL = re.compile(r"(?<![\w.-])(?=[A-Z0-9./_-]*\d)[A-Z][A-Z0-9./_-]{2,}", re.I | re.ASCII)
 _NON_MODEL_TOKEN = re.compile(
@@ -240,6 +244,7 @@ def _parse_interleaved_header(row: str, n_cols: int) -> tuple[int, int] | None:
 
 
 _HEADER = re.compile(r"^(?:module\s+)?(?:models?\b(?:\s+(?:name|no\.?|number|type)\b)?|type\b|(?:组件|产品)?型号)[\s:|：=]*", re.I)
+_UNIT_HEADER = re.compile(r"^(?:parameter|model)\s*[|\t]\s*units?\s*[|\t]\s*", re.I)
 _COMMON = re.compile(r"\b(?:all models|all variants|common (?:specifications|parameters|data)|shared (?:specifications|parameters|data))\b|全部型号|所有型号|通用参数", re.I)
 _BARE_MODEL = re.compile(r"[A-Z][A-Z0-9./_-]{2,}", re.I | re.ASCII)
 
@@ -263,9 +268,13 @@ class _Section:
     names: list[str]
     lines: list[tuple[str, tuple[int, int]]] = field(default_factory=list)
     common: bool = False
+    unit_column: bool = False
 
 
 def _model_heading(row: str) -> list[str]:
+    if header := _UNIT_HEADER.match(row):
+        headings = [part.strip() for part in re.split(r"[|\t]", row[header.end():])]
+        return headings if all(heading_candidate(part) for part in headings) else []
     header = _HEADER.match(row)
     if header:
         tail = row[header.end():].strip()
@@ -313,7 +322,7 @@ def _rows(text, sections):
         numeric = re.match(r"^(?:module\s+)?(?:models?|type|(?:组件|产品)?型号)[\s:|：]*(?=\d{3}\b)", row, re.I)
         if numeric:
             row = row[numeric.end():]
-        label = _ROW.match(row)
+        label = _ROW.match(row) or _MM_ROW.match(row)
         if not label:
             names = _model_heading(row) if not numeric else []
             if names:
@@ -321,7 +330,7 @@ def _rows(text, sections):
                     continue
                 columns = names
                 sub_layout = (1, 0)
-                sections.append(_Section(columns))
+                sections.append(_Section(columns, unit_column=bool(_UNIT_HEADER.match(row))))
                 if len(names) == 1:
                     sections[-1].lines.append((line.strip(), sub_layout))
                 continue
@@ -346,20 +355,31 @@ def _rows(text, sections):
         if tail[cells[-1].end():].strip(" |;*"):
             continue
         hits = []
-        _, unit, lo, hi = _LABELS[key]
-        valid_units = ("W", "WP") if unit == "W" else (unit,)
-        heading = re.search(r"\b(W[pP]?|[VA])\b", prefix)
+        _, unit, lo, hi = _LABELS.get(key, (None, "mm", 1, 5000))
+        valid_units = ("W", "WP") if unit == "W" else (unit.upper(),)
+        heading = re.search(r"\b(W[pP]?|[VA]|mm)\b", prefix)
         if heading and heading[1].upper() not in valid_units:
             continue
+        shared = None
+        if columns and sub_layout == (1, 0) and len(cells) == len(columns):
+            unit_column = sections[-1].unit_column
+            parts = [part.strip() for part in re.split(r"[|\t]", row)]
+            if unit_column:
+                if len(parts) != len(columns) + 2 or parts[1].upper() not in valid_units:
+                    continue
+                shared = parts[1]
+            elif len(parts) == len(columns) + 1 and (bracket := re.fullmatch(r"\s*\[(Wp?|V|A|mm)\]\s*[|\t]\s*", prefix)):
+                shared = bracket[1]
+            if shared and not all(_CELL.fullmatch(part) for part in parts[-len(columns):]):
+                continue
         for cell in cells:
             raw, token = cell.groups()
             value = float(raw.replace(",", "."))
             if not lo <= value <= hi or (token and token.upper() not in valid_units):
                 hits.append(None)
             else:
-                # Preserve units printed only in headings as context, never as inline evidence.
                 hits.append((value, unit, line.strip(), raw, token or ""))
-        yield columns, key, hits, sub_layout, bool(heading), number
+        yield columns, key, hits, sub_layout, (bool(heading), shared), number
 
 
 _AUX_VALUE = re.compile(
@@ -465,6 +485,42 @@ class PanSelection:
     material_text: str | None
 
 
+def _associate_separate_units(text, fields, meta):
+    """Cite a single model's explicit legend or a unit on the following line verbatim."""
+    lines = text.splitlines(keepends=True)
+    legends = [index for index, line in enumerate(lines) if re.match(r"\s*units\s*[:=]", line, re.I)]
+    legend_units = {}
+    if len(legends) == 1:
+        legend_end = legends[0]
+        legend = re.split(r"[:=]", lines[legend_end], maxsplit=1)[1].strip()
+        if not legend and legend_end + 1 < len(lines):
+            legend_end += 1
+            legend = lines[legend_end].strip()
+        tokens = re.split(r"\s*[,;|]\s*", legend.partition(".")[0].strip())
+        if all(token in ("W", "Wp", "V", "A", "mm", "kg") for token in tokens):
+            legend_units = {token.removesuffix("p"): token for token in tokens}
+            if len(legend_units) != len(tokens):
+                legend_units.clear()
+    for key, number in meta.get("field_lines", {}).items():
+        value, unit, row, raw, token = fields[key]
+        label = _ROW.match(row) or _MM_ROW.match(row)
+        delimiter = r"_mm\s*[:=]\s*" if unit == "mm" else r"\s*[:=|]\s*"
+        if token or not label or not re.fullmatch(delimiter + re.escape(raw), row[label.end():]):
+            continue
+        following = lines[number].strip() if number < len(lines) else ""
+        separate = re.fullmatch(r"(?:[Uu]nits?\s*[:=]\s*)?([A-Za-z]{1,4}|\[[A-Za-z]{1,4}\])", following)
+        if separate:
+            token, end = separate[1].strip("[]"), number
+        elif unit in legend_units and legends[0] >= number:
+            token, end = legend_units[unit], legend_end
+        else:
+            continue
+        excerpt = "".join(lines[number - 1:end + 1]).strip()
+        if token in (("W", "Wp") if unit == "W" else (unit,)) and len(excerpt) <= 4000:
+            fields[key] = (value, unit, excerpt, raw, token)
+            meta.setdefault("context_unit_fields", {})[key] = "separate_line" if separate else "legend"
+
+
 def select_pan(
     text: str,
     model: str | None = None,
@@ -482,7 +538,8 @@ def select_pan(
     selection_resolution = None
     selected_column = None
     first_group = next((group for group, *_ in rows if len(group) > 1), None)
-    if model and first_group:
+    unit_table = any(section.names is first_group and section.unit_column for section in sections)
+    if model and first_group and not unit_table:
         powers: list[float | None] = [None] * len(first_group)
         for group, key, cells, (stride, stc_offset), _, _ in rows:
             if group != first_group or key != "PNom":
@@ -549,11 +606,12 @@ def select_pan(
     meta.update(details)
     electrical: dict[str, _FieldHit] = {}
     heading_unit_keys: dict[str, bool] = {}
-    for group, key, cells, (stride, stc_offset), has_heading_unit, number in rows:
+    for group, key, cells, (stride, stc_offset), (has_heading_unit, shared), number in rows:
         if multi and names and not group:
             continue
         if group:
-            indices = _matching_columns(group, selected, manufacturer)
+            indices = ([index for index, name in enumerate(group) if name.casefold() == selected.casefold()]
+                       if unit_table else _matching_columns(group, selected, manufacturer))
             if len(indices) != 1 and selected_column is not None and group == first_group:
                 indices = [selected_column]
             if not indices:
@@ -579,6 +637,11 @@ def select_pan(
             electrical[key] = hit
             meta.setdefault("field_lines", {})[key] = number
             heading_unit_keys[key] = has_heading_unit and not bool(hit[4])
+            if shared and not hit[4] and selected and selected in group:
+                electrical[key] = (*hit[:4], shared)
+                meta.setdefault("context_unit_fields", {})[key] = "table"
+            elif "context_unit_fields" in meta:
+                meta["context_unit_fields"].pop(key, None)
     if multi and meta["selected_model_column"] is not None:
         meta["table_column_preview"] = {
             "selected_model": selected,
@@ -586,7 +649,11 @@ def select_pan(
             "heading_unit_fields": sorted(k for k, is_h in heading_unit_keys.items() if is_h),
         }
     if not errors:
+        if not multi and selected and len(names) == 1:
+            _associate_separate_units(text, electrical, meta)
         fields.update(electrical)
+    else:
+        meta.pop("context_unit_fields", None)
     return PanSelection(fields, meta, material_text)
 
 

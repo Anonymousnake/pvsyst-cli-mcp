@@ -19,6 +19,35 @@ def _design_workspace():
 
 
 class SourceDesignContracts(unittest.IsolatedAsyncioTestCase):
+    async def test_named_station_legend_binds_original_recorder_columns(self):
+        with _design_workspace() as (root, cli):
+            path = root / 'Meteo' / 'hourly.csv'
+            path.parent.mkdir()
+            header = 'record_time,CH19,CH03,CH14,CH08,station_id'
+            path.write_text(header + '\n' + ''.join(f'2025-01-01 0{hour}:00,0,0,15,2,A\n' for hour in range(3)), encoding='utf-8')
+            legend = (f'Site Mill, US. Latitude 30.25, longitude -92.39, elevation 10 m.\nMeteo/hourly.csv | {header}\n'
+                      'record_time = interval start YYYY-MM-DD HH:MM; CH19 = horizontal global W/m2; '
+                      'CH03 = horizontal diffuse W/m2; CH14 = ambient degC; CH08 = wind m/s; station_id = station ID.\n'
+                      '2025 local standard time, UTC offset -360 minutes (America/Chicago standard only), no DST. '
+                      '8760 one-hour means, first interval begins January 1 at 00:00.')
+            sources = [dict(id='weather', path='Meteo/hourly.csv'), dict(id='station', text=legend)]
+            spec = dict(design_sources=dict(sources=sources, inspect_only=True))
+            async with mcp_session(root, cli) as session:
+                for channel in ('CH19', 'CH11'):
+                    sources[1]['text'] = legend.replace('CH19', channel)
+                    error, result = decode_reply(await session.call_tool('pvsyst_simulate_design', {'spec': spec}))
+                    self.assertFalse(error, result)
+                    if channel == 'CH11':
+                        self.assertEqual(result['status'], 'blocked')
+                        self.assertIn('header differs', str(result['issues']))
+                        continue
+                    self.assertEqual(result['status'], 'inspected', result['issues'])
+                    applied = result['design_facts']['applied']
+                    mapping = applied['weather.source_format']
+                    self.assertEqual((mapping['timestamp_column'], mapping['source_utc_offset_minutes']), ('record_time', -360))
+                    self.assertEqual(mapping['columns']['ghi']['column'], 'CH19')
+                    self.assertEqual(applied['weather.wind_column'], {'column': 'CH08', 'unit': 'm/s'})
+
     async def test_evidence_and_conflicts_precede_native_execution(self):
         with _design_workspace() as (root, cli):
             (root / 'Projects').mkdir()

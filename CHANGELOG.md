@@ -2,6 +2,12 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.105.0 — Original equipment, weather and wiring records
+
+- Check selected module ratings against PDF unit columns and supplier unit legends. Read inverter ratings in compound sentences without discarding conflicting values.
+- Match hourly weather headers and logger channels to the station legend. Flag missing or contradictory mappings before import.
+- Bind signed equipment and circuit schedules to fixed arrays. Derive MPPT sharing only from explicit evidence and identify the affected subarray when wiring disagrees.
+
 ## v0.104.0 — Concurrent revisions and original document checks
 
 - Serialize PVsystCLI launches that share a Windows profile. Confirm the owned process tree has stopped before restoring selections. Unverified recovery records still require review.

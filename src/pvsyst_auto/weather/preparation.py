@@ -581,6 +581,33 @@ def _check_generated_met_for_step(met_path, met_tz, step_minutes):
     return (check_generated_met(met_path, time_zone=met_tz) if step_minutes == 60
             else check_generated_met(met_path, time_zone=met_tz, expected_step_minutes=step_minutes))
 
+def _station_warnings(station, original, supplement=None):
+    """Keep station identity in provenance, not in the list of unused measurements."""
+    warnings = station_import_warnings(station)
+    columns = station.get("unmapped_columns", [])
+    identifiers = {name for name in columns if re.fullmatch(r"station(?:[_\s]+id)?", name.strip(), re.I)}
+    if not identifiers:
+        return warnings
+    identity = None
+    for path in (original, supplement):
+        if path is None:
+            continue
+        path = Path(path)
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            reader = csv.reader(stream, delimiter=station["format"].get("delimiter", ","), strict=True)
+            indexes = [index for index, name in enumerate(next(reader, [])) if name in identifiers]
+            if not indexes:
+                continue
+            if len(indexes) != 1:
+                raise ValueError(f"{path.name}: ambiguous station ID columns")
+            for row in reader:
+                value = row[indexes[0]].strip() if len(row) > indexes[0] else ""
+                if not value or (identity is not None and identity != value):
+                    raise ValueError(f"{path.name} line {reader.line_num}: missing or conflicting station ID")
+                identity = value
+    return station_import_warnings({**station, "unmapped_columns": [name for name in columns if name not in identifiers]})
+
+
 def prepare_weather(cli, *, csv_name="", year=None, sit_name="", met_name="", country_code="",
                     time_basis="", dry_run=True, step_minutes: int | None = None, allow_window_creation=None,
                     source_format=None, monthly_ghi_target=None, wind_column=None):
@@ -621,7 +648,7 @@ def prepare_weather(cli, *, csv_name="", year=None, sit_name="", met_name="", co
                 station_paths = {"station_canonical": source, "station_quality": workspace_file(
                     cli.workspace, "Meteo", stem + "_quality.csv", ".csv")}
                 result["station_source"] = station
-                result["warnings"].extend(station_import_warnings(station))
+                result["warnings"].extend(_station_warnings(station, station_source, supplement))
                 report = _inspect_weather(source, year, fingerprint_result=True, step_minutes=step_minutes, input_bytes=canonical)
             resolved_step, meta = report["step_minutes"], report["metadata"]
             result["inspection"] = report
@@ -850,7 +877,8 @@ def load_weather_manifest(workspace, name, year, sit_name, met_name):
     if "station_source" in data:
         report["station_source"] = {"quality_counts": station["quality_counts"], "format": station["format"],
                                     "quality_file": assets["weather_station_quality"]}
-        warnings.extend(station_import_warnings(station))
+        warnings.extend(_station_warnings(station, assets["weather_station_original"]["path"],
+                                          assets.get("weather_station_feb29", {}).get("path")))
         for key in ("unmapped_columns", "not_imported_roles"):
             if key in station:
                 report["station_source"][key] = station[key]

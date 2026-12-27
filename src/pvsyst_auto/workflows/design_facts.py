@@ -23,7 +23,7 @@ from pvsyst_auto.workflows._equipment_options import associate_catalogue, equipm
 from pvsyst_auto.workflows._equipment_text import superseded
 from pvsyst_auto.workflows._installation_evidence import bind_installations
 from pvsyst_auto.workflows._intake_conflicts import detect_intake_conflicts
-from pvsyst_auto.workflows._intake_records import INTAKE_FIELDS, INTAKE_NUMERIC_FIELDS, TERM_FIELDS, collect_records
+from pvsyst_auto.workflows._intake_records import INTAKE_FIELDS, INTAKE_NUMERIC_FIELDS, TERM_FIELDS
 from pvsyst_auto.workflows._pv_fact_registers import register_records
 from pvsyst_auto.workflows._source_wiring import merge_trackers
 from pvsyst_auto.workflows._weather_csv_routing import needs_station_key
@@ -37,6 +37,8 @@ _FACT_LABELS = {**{name: name for name in _LINK_FIELDS | {"module.file_name", "i
 
 def _field(record):
     label = record.label_key
+    if record.original and (label == 'power_sharing' or label == 'purpose' and record.value in {'as_built', 'new_design'}):
+        return label
     if record.rating_evidence and EFFICIENCY_FIELD.fullmatch(label):
         return label
     if label in _INHERITED_MODEL_FIELDS and record.equipment:
@@ -117,6 +119,8 @@ def _add_fact(report, field, value, *, status, raw=None, unit="", canonical_unit
 
 
 def _collect(workspace, config, report, *, document_blocks=None):
+    from ._fixed_design import _original_records
+
     entries = []
     documents = []
     char_count = 0
@@ -135,7 +139,7 @@ def _collect(workspace, config, report, *, document_blocks=None):
             if source.format in {"pan", "ond"}:
                 effective["equipment"] = "module" if source.format == "pan" else "inverter"
             for block in blocks:
-                for record in collect_records(block, source, effective, report):
+                for record in _original_records(block, source, effective, report):
                     if len(entries) + len(rows) >= _MAX_RECORDS:
                         raise ValueError("Source set exceeds the 6,000-record limit")
                     rows.append((source, record))
@@ -670,64 +674,6 @@ def _topology_blocked(report):
     return any(item["field"].split(".")[0] in fields for item in report["issues"])
 
 
-def _apply_topology(spec, report, values):
-    layout = {key: values[key]["value"] for key in sorted(_TOPOLOGY | {"mppt_allocation"}) if key in values}
-    report["topology"] = layout
-    length, strings, inverters, used, uniform = (layout.get(key) for key in (
-        "modules_per_string", "string_count", "inverter_count", "used_mppt_count", "strings_per_mppt"))
-    ports = layout.get("mppt_allocation", {})
-    allocation = None
-    if ports and inverters == 1:
-        labels = [key.rsplit("/", 1)[1] for key in ports]
-        if all(label == str(index) for index, label in enumerate(labels, 1)):
-            allocation = list(ports.values())
-        else:
-            field = "physical_endpoints" if spec.get("subarrays") else "subarrays"
-            _question(report, field, "Confirm physical MPPT order; input labels must run from 1 without gaps or ambiguity.")
-    if spec.get("subarrays") is not None:
-        existing = spec["subarrays"]
-        if layout and existing:
-            from pvsyst_auto.workflows._source_totals import verify_source_totals
-            try:
-                verify_source_totals(existing, layout, report)
-            except (ValueError, KeyError, TypeError) as exc:
-                _issue(report, 'subarrays', str(exc))
-        if len(existing) == 1 and allocation is not None and existing[0].get('strings_per_mppt') is not None:
-            if not _same(existing[0]['strings_per_mppt'], allocation):
-                _issue(report, 'subarrays.0.strings_per_mppt', 'Explicit subarray disagrees with source wiring')
-        return
-    if ports and inverters == 1 and allocation is None:
-        return
-    if not ports and any((fact.get("source") or {}).get("feeder") for fact in report["facts"]):
-        _question(report, "subarrays", "Confirm the complete, unique feeder register before applying physical wiring.")
-        return
-    if any(spec.get(key) is not None for key in ("capacity", "electrical_design", "template_project")) or spec.get("sizing_mode") == "auto_from_components":
-        if strings:
-            _question(report, "subarrays", "Reconcile the solved or template wiring with the source topology.")
-        return
-    if spec.get("scope") not in (None, "fixed_unshaded_grid", "ground_sheds", "ground_tracker"):
-        _question(report, "subarrays", "Map the extracted wiring manually for this design scope.")
-        return
-    if not all(item is not None for item in (length, strings, inverters, used)) or (not ports and uniform is None):
-        _question(report, "subarrays", "Confirm string length, string and inverter counts, and wiring per used MPPT.")
-        return
-    if inverters != 1:
-        _question(report, "subarrays", "Provide an explicit plan for the source's multi-inverter wiring.")
-        return
-    if used > 256 or strings > 100000:
-        _issue(report,'subarrays','Split aggregate counts into explicit native subarrays or use a network')
-        return
-    if not ports:
-        allocation = [uniform] * used
-    if sum(allocation) != strings or len(allocation) != used:
-        _issue(report, "subarrays", "MPPT allocation does not agree with the supported string and input counts")
-        return
-    if report['issues']:
-        return
-    _put(spec, report, "subarrays", [{"label": "Array 1", "n_mod_serie": length, "n_string_ch": strings,
-                                      "n_inverter": inverters, "n_inv_mppt": used, "strings_per_mppt": allocation}])
-
-
 def _convert_azimuth(spec, report, values, facts):
     bearing = values.get("azimuth_bearing")
     if not bearing:
@@ -798,9 +744,11 @@ def revalidate_equipment(spec, report):
 
 
 def _apply_values(spec, config, report, values):
+    from ._fixed_design import _apply_station, _apply_topology
+
     if any(conflict["field"] in TERM_FIELDS for conflict in report["conflicts"]):
         return
-    direct = {"year", "tilt", "azimuth", "losses.dc_wiring_loss_pct"}
+    direct = {"year", "purpose", "tilt", "azimuth", "losses.dc_wiring_loss_pct"}
     for field, fact in values.items():
         if field in direct or field.startswith("weather."):
             if field == "azimuth" and isinstance(spec.get("azimuth"), (int, float)) and abs(spec["azimuth"]) == abs(fact["value"]) == 180:
@@ -811,6 +759,7 @@ def _apply_values(spec, config, report, values):
             _put(spec, report, field, fact["value"])
     if "weather.csv_name" in values:
         _put(spec, report, "weather.mode", "csv")
+        _apply_station(spec, report, values)
     _apply_equipment(spec, report, values)
     _apply_topology(spec, report, values)
     _apply_target(spec, report, values)

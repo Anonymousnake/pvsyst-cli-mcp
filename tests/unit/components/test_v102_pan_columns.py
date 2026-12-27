@@ -46,6 +46,28 @@ def _preview(draft: dict) -> dict:
 
 class V102PanColumnTests(unittest.TestCase):
 
+    def test_supplier_pan_separate_units_require_literal_model_scoped_evidence(self) -> None:
+        ratings = ("Manufacturer=Example\nModel=Lot-485\nPNom=485\nVmp=40.00\nImp=12.125\n"
+                   "Voc=48.80\nIsc=12.805\nHeight_mm=2140\nWidth_mm=1130\n")
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "Dispatch.PAN"
+            path.write_text(ratings + "Units:\nW, V, A, mm. Coefficients in percent per C.\n", encoding="utf-8")
+            draft = extract_datasheet_draft(component_type="PAN", datasheet_path=path, model="Lot-485")
+        self.assertEqual(draft["status"], "ready", draft)
+        source = draft["sources"]["datasheet_extract"]
+        self.assertEqual(source["kind"], "site")
+        self.assertFalse(draft["metadata"]["pan_provenance"]["manufacturer_evidence_fields"])
+        for item in draft["declarations"]:
+            self.assertIn(item["excerpt"], source["text"])
+            self.assertIn("Units:", item["excerpt"])
+        self.assertFalse(_preview(draft)["issues"])
+        source["text"] = ratings
+        self.assertTrue(_preview(draft)["issues"])
+        for suffix in ("", "Units: W, kV, A, mm.", "Model=Lot-490\nUnits: W, V, A, mm."):
+            draft = extract_datasheet_draft(component_type="PAN", datasheet_text=ratings + suffix, model="Lot-485")
+            self.assertIn("Vmp", draft["missing_required_fields"])
+        fields, _ = extract_pan(ratings.replace("Vmp=40.00", "Vmp=40.00\n[V]"), "Lot-485")
+        self.assertEqual(fields["Vmp"][2:], ("Vmp=40.00\n[V]", "40.00", "V"))
 
     def test_joint_identity_selects_450_w_and_preview_exposes_review(self) -> None:
         fields, metadata = extract_pan(

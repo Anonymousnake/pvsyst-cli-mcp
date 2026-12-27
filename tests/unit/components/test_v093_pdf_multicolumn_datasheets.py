@@ -320,6 +320,63 @@ class V093PdfMulticolumnDatasheetTests(unittest.TestCase):
             strict_lexer=strict_lexer,
         )
 
+    def test_pan_row_units_bind_only_the_selected_pdf_column(self) -> None:
+        text = """Monocrystalline silicon modules at STC
+Parameter | Unit | Model A | Model B
+Pmax | W | 480 | 500
+Vmp | V | 40 | 40
+Imp | A | 12 | 12.5
+Voc | V | 47 | 48
+Isc | A | 13 | 14
+Length | mm | 2100 | 2140
+Width | mm | 1100 | 1130"""
+        for header, table in (("Parameter", text), ("Model", text.replace("Parameter | Unit", "Model")
+                               .replace(" | W |", " [W] |").replace(" | A |", " [A] |")
+                               .replace(" | V |", " [V] |").replace(" | mm |", " [mm] |"))):
+            with self.subTest(header=header):
+                if header == "Model":
+                    table = table.replace("Model A", "PV-480").replace("Model B", "PV-500")
+                model = "Model B" if header == "Parameter" else "PV-500"
+                meta = dict(source_kind="pdf", filename="Series.pdf", sha256="a" * 64,
+                            pages=2, page_char_counts=[5, len(table)])
+                with patch("pvsyst_auto.components.datasheet_extract.read_datasheet_source",
+                           return_value=("Cover\n\n" + table, meta)):
+                    draft = extract_datasheet_draft(component_type="PAN", manufacturer="Example", model=model)
+                self.assertEqual(draft["status"], "ready", draft)
+                self.assertEqual(draft["selected_model_column"], 1)
+                cited = {item["field"]: item for item in draft["declarations"]}
+                self.assertEqual(cited["Width"]["value"], 1130)
+                self.assertEqual(cited["PNom"]["excerpt"], table.splitlines()[2])
+                self.assertEqual(cited["PNom"]["page"], 2)
+                self.assertFalse(self._preview("PAN", draft, strict_lexer=True)["issues"])
+                for page in (1, None):
+                    cited["PNom"]["page"] = page
+                    self.assertTrue(self._preview("PAN", draft)["issues"])
+                cited["PNom"]["page"] = 2
+                cited["PNom"].update(value=480, source_value_text="480")
+                self.assertTrue(self._preview("PAN", draft)["issues"])
+        for model in (None, "Model", "Model C"):
+            self.assertFalse(extract_pan(text, model)[0])
+        self.assertNotIn("Vmp", extract_pan(text.replace("Vmp | V", "Vmp | kV"), "Model B")[0])
+
+    def test_ond_compound_ratings_keep_literal_clauses(self) -> None:
+        text = """Model: Arcus-125K
+Nominal AC power: 125 kW per inverter. Maximum active power: 125 kW continuous at unity PF. No overload.
+Transformerless three phase output, 400 V line-line, 60 Hz. MPPT voltage range: 300 to 960 V. Nominal DC: 680 V. Startup: 310 V. Absolute maximum DC voltage: 1100 V.
+Efficiency test voltages 450, 680, 850 V. Peak efficiency 98.6%; European efficiency 97.8%; night draw 2 W."""
+        draft = extract_datasheet_draft(component_type="OND", datasheet_text=text, model="Arcus-125K")
+        self.assertEqual(draft["status"], "ready", draft)
+        cited = {item["field"]: item for item in draft["declarations"]}
+        for field, value in dict(PNomConv=125, VMppMin=300, VMPPMax=960, VAbsMax=1100, VOutConv=400, EfficMax=98.6).items():
+            self.assertEqual(cited[field]["value"], value)
+            self.assertIn(cited[field]["excerpt"], text)
+        self.assertEqual(cited["VMppMin"]["excerpt"], "MPPT voltage range: 300 to 960 V")
+        self.assertFalse(self._preview("OND", draft)["issues"])
+        for invalid in (text.replace("400 V", "400 kV"), text + " Grid voltage: 480 V.",
+                        "Grid voltage: 400 V; alternatively 480 V"):
+            self.assertNotIn("VOutConv", extract_ond(invalid)[0])
+        self.assertEqual(extract_ond("Grid voltage: 400 V; night draw 2 W")[0]["VOutConv"][0], 400)
+
     def test_5bin_longi_pan_pdf_interleaved_stc_noct_and_model_disambiguation(self) -> None:
         pdf_path = self.tmp / "longi_5bin_stc_noct.pdf"
         pdf_path.write_bytes(_build_pdf_bytes([_positioned_stream(_longi_5bin_pan_items())]))

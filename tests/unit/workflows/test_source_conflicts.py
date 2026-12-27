@@ -27,6 +27,31 @@ _DEED = "Signed deed for account M-9, valid throughout 2024. The sole payable ex
 
 
 class SourceConflicts(unittest.TestCase):
+    def test_original_register_requires_proven_per_unit_sharing_on_both_routes(self):
+        header = 'inverter_id;inverter_model;mppt;terminal;string_id;modules_per_string;module_model;plane;tilt_deg;azimuth_deg;status\n'
+        register = header + ''.join(f'INV-{unit};AC-20;{port};{socket};S{unit}{port}{socket};12;PV-500;A;8;-17;required\n'
+                                    for unit in (1, 2) for port in (1, 2) for socket in (1, 2))
+        device = ('Manufacturer: Power\nModel: AC-20\nIndependent MPPTs per inverter: 2. '
+                  'Two parallel direct inputs per MPPT, one fused string per terminal.')
+        mandate = ('new_design | mono | calendar year 2025.\nBuy list: 96 physical modules, Solar PV-500 (500 W, see lot.PAN); '
+                   '2 converters, Power AC-20 (20 kW AC each).\n0 deg azimuth south, positive west, negative east.\n'
+                   'Plane A: tilt 8 deg, azimuth -17 deg.\nAll inverters to A.')
+        sharing = device + '\nPowerSharing: enabled within each physical inverter only.'
+        for report in self.reports(register, mandate, sharing):
+            self.assertFalse(report['issues'], report['issues'])
+            applied = report['applied']
+            self.assertEqual((applied['purpose'], applied['target_dc_kw'], applied['azimuth']), ('new_design', 48, -17))
+            rows = applied['subarrays']
+            self.assertEqual(sum(row['n_string_ch'] for row in rows), 8)
+            self.assertEqual({row['power_sharing_inverter_id'] for row in rows}, {0, 1})
+        for schedule, supply in [(register, device), (register.replace('required', 'open', 1), sharing),
+                                 (register.replace('S121', 'S111'), sharing), (register, sharing + '\nPowerSharing: disabled.')]:
+            for report in self.reports(schedule, mandate, supply):
+                self.assertNotIn('subarrays', report['applied'])
+                self.assertTrue(report['review_required'])
+                self.assertTrue(any(question['field'] in {'power_sharing_inverter_id', 'subarrays', 'power_sharing'}
+                                    for question in report['questions']))
+
     def test_loose_pan_is_cited_text_never_a_native_file(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)

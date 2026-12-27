@@ -16,11 +16,11 @@ _MAX = r"max(?:imum)?\.?"
 _POWER = r"(?:ac\s+)?(?:output\s+)?(?:active\s+)?power"
 _LABELS = {
     "PNomConv": rf"pnom\s+ac|(?:rated|nominal)\s+{_POWER}|(?:额定|标称)(?:交流)?(?:输出)?(?:有功)?功率",
-    "PMaxOUT": rf"{_MAX}\s+(?:(?:ac|output)\s+)+(?:active\s+)?power|(?:ac\s+)?(?:{_MAX}\s+continuous|continuous\s+{_MAX})\s+(?:ac\s+)?active(?:\s+output)?(?:\s+power)?\b|最大(?:交流)?(?:输出)?有功功率|最大(?:交流)?输出功率",
+    "PMaxOUT": rf"{_MAX}\s+(?:(?:ac|output)\s+)+(?:active\s+)?power|{_MAX}\s+active\s+power|(?:ac\s+)?(?:{_MAX}\s+continuous|continuous\s+{_MAX})\s+(?:ac\s+)?active(?:\s+output)?(?:\s+power)?\b|最大(?:交流)?(?:输出)?有功功率|最大(?:交流)?输出功率",
     "apparent": rf"{_MAX}\s+(?:ac\s+)?(?:output\s+)?apparent\s+power|最大(?:交流)?(?:输出)?视在功率",
-    "VAbsMax": rf"{_MAX}\s+(?:(?:\(?dc\)?\s+)?input|dc)\s+voltage|最大(?:直流)?输入电压",
+    "VAbsMax": rf"(?:absolute\s+)?{_MAX}\s+(?:(?:\(?dc\)?\s+)?input|dc)\s+voltage|最大(?:直流)?输入电压",
     "nom_dc_v": r"(?:rated|nominal)\s+(?:dc\s+input|dc|input)\s+voltage|(?:额定|标称)(?:直流)?输入电压|(?:额定|标称)直流(?:工作)?电压",
-    "VOutConv": r"(?:rated|nominal)\s+(?:ac\s+)?(?:output\s+|grid\s+)?voltage|grid\s+voltage|ac\s+output\s+voltage|(?:额定|标称)(?:交流)?(?:电网|输出|并网)?电压",
+    "VOutConv": r"(?:rated|nominal)\s+(?:ac\s+)?(?:output\s+|grid\s+)?voltage|grid\s+voltage|ac\s+output\s+voltage|(?:transformerless\s+)?(?:single|three)[ -]+phase\s+output|(?:额定|标称)(?:交流)?(?:电网|输出|并网)?电压",
     "range": r"(?:mppt?|mpp tracker)\s*(?:operating\s+|working\s+)?voltage\s+(?:range|window)|(?:operating\s+)?voltage range of mppt|mppt?\s*(?:工作|跟踪)?电压范围",
     "EfficMax": rf"(?:{_MAX}|peak)\s+(?:inverter\s+|conversion\s+)?eff(?:iciency|\.)?|(?:最高|最大)(?:转换)?效率",
     "EfficEuro": r"(?:cec\s*/\s*)?euro(?:pean)?\.?\s*(?:/\s*cec\s+)?(?:weighted\s+)?eff(?:iciency|\.)?|weighted efficiency\s*\(euro(?:pean)?\)|欧洲(?:加权)?效率",
@@ -143,8 +143,13 @@ def _cells(key, tail, row, *, column_separator=None, heading=None):
     # Ignore wiring notation, not extra voltage choices.
     if key == "VOutConv":
         tail = _GRID_SUFFIX.sub(r"\1", tail)
+        if column_separator is None:
+            tail = re.sub(rf"(?<=V)\s+line[- ](?:to[- ])?line(?:,\s*{_FREQUENCY.pattern})?$", "", tail, flags=re.I)
+            tail = tail.lstrip(", ")
     elif key in ("PNomConv", "PMaxOUT", "apparent"):
         tail = _TEMP_RATING_SUFFIX.sub(r"\1", tail)
+        if column_separator is None:
+            tail = re.sub(r"(?<=kW)\s+(?:per inverter|continuous(?: at unity PF)?)$", "", tail, flags=re.I)
     tail = tail.strip(" :=：|\t")
     pattern = _RANGE if key == "range" else _PAIR if key == "VOutConv" and "/" in tail else _VALUE
     matches = list(pattern.finditer(tail))
@@ -240,11 +245,25 @@ def _table_row(line: str, model_count: int) -> str:
     return raw.lstrip(" \t*")
 
 
+def _prose_rows(text: str) -> str:
+    rows = []
+    for line in text.splitlines():
+        if "|" in line or "\t" in line:
+            rows.append(line)
+            continue
+        sentences = re.split(r"(?<!\bMax)(?<!\bNo)(?<!\bEff)\.(?=\s+[A-Za-z]|\s*$)", line, flags=re.I)
+        for sentence in sentences:
+            clauses = re.sub(r"(?:[;；,:，]\s*(?:and\s+)?|\s+and\s+)(?=" + _ROWS.pattern
+                             + r"|(?:nominal\s+dc|start[- ]?up(?:\s+voltage)?)\s*[:=])",
+                             "\n", sentence, flags=re.I)
+            rows.append(re.sub(r"[;；](?=\s*[A-Za-z])(?!\s*(?:or|alternatively)\b)"
+                               r"(?![^\n]*\d\s*k?V(?:ac|dc|olts?)?\b)", "\n", clauses, flags=re.I))
+    return "\n".join(rows)
+
+
 def extract_ond(text: str, model: str | None = None):
-    # Datasheets pasted as paragraphs may separate labeled clauses rather than
-    # rows. Split only before a recognized label; preserve numeric table columns.
     original_text = text
-    text = re.sub(r"[;,:，；][ \t]*(?=" + _ROWS.pattern + r")", "\n", text, flags=re.I)
+    text = _prose_rows(text)
     headers = _headers(text)
     names = {s.casefold(): s for group in headers.values() for s in group}
     selected = names.get(model.strip().casefold()) if model else (
@@ -335,6 +354,7 @@ def extract_ond(text: str, model: str | None = None):
         if key in ("phases", "VOutConv"):
             allow_bare = key == "phases"
             phase_values, phase_evidence = global_phase_vals, global_phase_hits
+            global_phase_vals.update(_scan_phase_cell(label[0], row)[0])
             if len(columns) > 1 and len(parts) == len(columns) and len(indices) == 1:
                 parts = [parts[indices[0]]]
                 phase_values, phase_evidence = col_phase_vals, col_phase_hits

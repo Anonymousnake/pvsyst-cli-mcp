@@ -95,6 +95,40 @@ def check_pdf_matrix(header, rows):
             raise ValueError(f"Ambiguous model/STC alignment at line {number}")
 
 
+STATION_MEASURES = {"ghi_wm2": "GHI", "dhi_wm2": "DHI", "tamb_c": "Tamb", "wind_ms": "WindVel"}
+_WEATHER_ALIASES = {"record_time": "interval_start", "stamp_start": "interval_start",
+                    "station_id": "station", "tair_c": "tamb_c"}
+_WEATHER_ROLES = {**STATION_MEASURES, "ghi": "GHI", "globhor": "GHI", "dhi": "DHI", "diffhor": "DHI",
+                  "tamb": "Tamb", "tair": "Tamb", "t_amb": "Tamb", "windvel": "WindVel"}
+
+
+def weather_label(value: str) -> str:
+    label = value.strip().casefold()
+    if channel := re.fullmatch(r"ch\s+([0-9]+)", label):
+        return "ch" + channel[1]
+    label = re.sub(r"\s+", "_", label)
+    return _WEATHER_ALIASES.get(label, label)
+
+
+def weather_columns(text: str):
+    parts = text.split('"')
+    separators = set(''.join(parts[::2])) & {',', ';'}
+    if len(parts) % 2 == 0 or len(separators) != 1 or "\x00" in text:
+        raise ValueError("Expected an unambiguous comma- or semicolon-separated weather CSV header")
+    delimiter = separators.pop()
+    cell = r'(?:"(?:[^"]|"")*"|[^",;]*)'
+    if not re.fullmatch(rf'{cell}(?:{delimiter}{cell})+', text):
+        raise ValueError("Weather CSV header contains malformed quoting or mixed separators")
+    cells = next(csv.reader([text], delimiter=delimiter, strict=True))
+    labels = tuple(map(weather_label, cells))
+    if not 2 <= len(cells) <= 128 or "" in labels or len(set(labels)) != len(cells):
+        raise ValueError("Weather CSV needs 2–128 distinct nonblank headers")
+    roles = [_WEATHER_ROLES[name] for name in labels if name in _WEATHER_ROLES]
+    if len(roles) != len(set(roles)):
+        raise ValueError("Weather CSV has duplicate measurement roles")
+    return delimiter, cells, labels
+
+
 def weather_header(raw: bytes, *, recorder_header=None) -> tuple[int, str]:
     stream = io.BytesIO(raw)
     for number in range(1, 201):
@@ -104,28 +138,17 @@ def weather_header(raw: bytes, *, recorder_header=None) -> tuple[int, str]:
         text = line.decode("utf-8-sig" if number == 1 else "utf-8").strip()
         if not text or text.startswith("#"):
             continue
-        quoted = False
-        separators = set()
-        for char in text:
-            if char == '"':
-                quoted = not quoted
-            elif not quoted and char in ",;":
-                separators.add(char)
-        if quoted or len(separators) != 1 or "\x00" in text:
-            raise ValueError("Expected an unambiguous comma- or semicolon-separated weather CSV header")
-        delimiter = separators.pop()
-        cell = r'(?:"(?:[^"]|"")*"|[^",;]*)'
-        if not re.fullmatch(rf'{cell}(?:{delimiter}{cell})+', text):
-            raise ValueError("Weather CSV header contains malformed quoting or mixed separators")
-        cells = next(csv.reader([text], delimiter=delimiter, strict=True))
-        labels = {cell.strip().casefold() for cell in cells}
-        if not 2 <= len(cells) <= 128 or "" in labels or len(labels) != len(cells):
-            raise ValueError("Weather CSV needs 2–128 distinct nonblank headers")
+        delimiter, _, ordered = weather_columns(text)
+        labels = set(ordered)
+        if recorder_header is not None:
+            separator, _, declared = weather_columns(recorder_header)
+            if (delimiter, ordered) != (separator, declared):
+                raise ValueError("Recorder header differs from the station key")
         if "interval_start" in labels and any(re.fullmatch(r"ch[0-9]+", name) for name in labels):
-            if text != recorder_header:
+            if recorder_header is None:
                 raise ValueError("Recorder channels need a matching station key with ordered columns and units")
             return number, text
-        if labels & {"stamp_start", "interval_start"} and {"ghi_wm2", "dhi_wm2", "tair_c", "wind_ms"} <= labels:
+        if "interval_start" in labels and STATION_MEASURES.keys() <= labels:
             return number, text
         if not ({"month", "day", "hour"} <= labels or labels & {"timestamp", "interval_start", "date", "datetime", "time"}):
             raise ValueError("Weather CSV header needs Month, Day and Hour or a timestamp column")

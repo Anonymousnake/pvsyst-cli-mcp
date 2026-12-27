@@ -17,7 +17,7 @@ from typing import Any
 from ._pan_text import extract_pan as _extract_pan, _search_field, supplier_pan_text
 from ._pan_evidence import pan_field_provenance
 from ._ond_text import bindable as _ond_bindable, extract_ond as _extract_ond, literal_model_alias
-from ._pdf_table import extract_pdf_layout_text, prioritize_pdf_text
+from ._pdf_table import _split_pages, extract_pdf_layout_text, prioritize_pdf_text
 from .source_binding import (
     _bare_count_end,
     _contains_model,
@@ -292,9 +292,12 @@ def extract_datasheet_draft(
         physics_issues.append("Select an exact datasheet model: " + ", ".join(extra_meta["detected_models"]))
 
     src_id = "datasheet_extract"
+    pages = _split_pages(text, src_meta["page_char_counts"]) if src_meta.get("page_char_counts") else []
     # Strict SourceTextRequest & SourceDeclarationRequest provenance contract
     declarations: list[dict[str, Any]] = []
     for k, (v, u, ex, val_txt, u_txt) in extracted.items():
+        contextual = k in extra_meta.get("context_unit_fields", {})
+        locations = [number for number, content in enumerate(pages, 1) if ex in content]
         bare_count = (
             u == "count" and u_txt == "" and val_txt.isascii() and val_txt.isdigit()
             and (k != "phases" or val_txt in ("1", "3"))
@@ -312,9 +315,9 @@ def extract_datasheet_draft(
                     "source_unit_text": u_txt, "reason": "Requires explicit canonical citation",
                 }
                 continue
-            # Only emit into strict declarations when the unit token actually appears after the value in the excerpt
             v_pos = ex.find(val_txt)
-            if v_pos < 0 or not u_txt or ex.find(u_txt, v_pos + len(val_txt)) < 0:
+            if (v_pos < 0 or not u_txt or (not contextual and ex.find(u_txt, v_pos + len(val_txt)) < 0)
+                    or (contextual and pages and len(locations) != 1)):
                 extra_meta.setdefault("metadata_only_fields", {})[k] = {"value": v, "unit": u, "excerpt": ex}
                 continue
         declarations.append({
@@ -325,12 +328,18 @@ def extract_datasheet_draft(
             "excerpt": ex,
             "source_value_text": val_txt,
             "source_unit_text": u_txt,
+            **({"page": locations[0]} if len(locations) == 1 else {}),
         })
+    digest = src_meta["sha256"] if supplier else src_meta["sha256"][:12]
+    locator = f"{src_meta.get('filename', 'inline_datasheet')} (sha256={digest})"
+    page_refs = [f"{item['field']}={item['page']}" for item in declarations if "page" in item]
+    if page_refs:
+        locator += "; PDF pages: " + ", ".join(page_refs)
     sources = {
         src_id: {
             "kind": "site" if supplier else "manufacturer",
             "title": f"{det_mfg} {detected_model or det_model} " + ("Supplier record" if supplier else "Datasheet"),
-            "locator": f"{src_meta.get('filename', 'inline_datasheet')} (sha256={src_meta['sha256'] if supplier else src_meta['sha256'][:12]})",
+            "locator": locator,
             **({"model": detected_model} if detected_model else {}),
             "text": src_text_bounded,
         }

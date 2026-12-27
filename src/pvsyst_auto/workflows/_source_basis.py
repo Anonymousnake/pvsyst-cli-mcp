@@ -115,11 +115,9 @@ def review_basis(documents, config, spec, report):
     _review_constraints(relevant, report)
     review_ground(relevant, config, spec, report)
     review_roof(relevant, config, spec, report)
-    for source, block in documents:
+    for source, block in relevant:
         entry = source.entry
         if source.format not in ('text', 'txt') or entry.get('kind') in ('meter', 'tariff', 'datasheet'):
-            continue
-        if entry.get('group') and _key(entry['group']) != _key(group or ''):
             continue
         for offset, statement in _statements(block.text):
             for field, value, unit, start, end in _readings(statement, report):

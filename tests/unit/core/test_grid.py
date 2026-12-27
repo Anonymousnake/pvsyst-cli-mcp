@@ -57,6 +57,29 @@ class GridTests(unittest.TestCase):
         snapshot = (self.root / "Projects" / ".mcp-variant-backups" / backup_name).read_bytes()
         self.assertEqual(snapshot, expected)
         self.path.write_bytes(snapshot)
+    def test_fixed_preview_without_sources_checks_the_named_mppt_bank(self):
+        from pvsyst_auto.components.store import electrical_inventory
+        from pvsyst_auto.workflows._fixed_design import fixed_capacity, normalize_fixed
+        from tests.unit.core.test_bifacial_utility import UTILITY_MONO_PAN, UTILITY_OND
+
+        devices = {}
+        ond = UTILITY_OND.replace('VAbsMax=1500', 'VAbsMax=1000\n    IDCMax=100')
+        for kind, folder, text in [('PAN', 'PVmodules', UTILITY_MONO_PAN), ('OND', 'Inverters', ond)]:
+            path = self.root / 'ComposPV' / folder / ('Lab.' + kind)
+            path.parent.mkdir(parents=True)
+            path.write_text(text, encoding='utf-8')
+            devices[kind] = {'name': path.name, 'electrical': electrical_inventory(kind, text)}
+        row = dict(label='East', n_mod_serie=18, n_string_ch=4, n_inv_mppt=2, power_sharing_inverter_id=7)
+        spec = normalize_fixed({'subarrays': [row]})
+        for report in (None, {'wiring_constraints': {}}):
+            plan = fixed_capacity(self.store, spec, devices, None, report)
+            self.assertEqual((plan['module_count'], len(plan['physical_inverters'])), (72, 1))
+        with self.assertRaisesRegex(ValueError, r'subarrays\[0\] \(East\).*n_inv_mppt=1.*power_sharing_inverter_id=7.*two independent MPPTs'):
+            normalize_fixed({'subarrays': [dict(row, n_inv_mppt=1)]})
+        bad = normalize_fixed({'subarrays': [dict(row, power_sharing_inverter_id=-1, n_inv_mppt=1)]})
+        with self.assertRaisesRegex(ValueError, r'subarrays\[0\] \(East\).*n_inv_mppt=1.*NbMPPT=2.*Allocate'):
+            fixed_capacity(self.store, bad, devices, None)
+
     def test_circuit_inventory_counts_metadata_and_structural_guards(self):
         with self.subTest(case="uneven_groups_same_array"):
             groups = GROUP + GROUP.replace("NElements=2", "NElements=1").replace("NElements=3", "NElements=4")

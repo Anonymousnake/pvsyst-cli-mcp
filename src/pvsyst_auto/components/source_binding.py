@@ -444,7 +444,8 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
                 _issue(result, prefix + ".model", "Use printable text for the applicable model")
                 usable = False
             if usable:
-                clean_sources[source_id] = entry, _norm_ws(entry["text"])
+                page_refs = entry["locator"].partition("; PDF pages: ")[2]
+                clean_sources[source_id] = entry, _norm_ws(entry["text"]), dict(re.findall(r"(\w+)=(\d+)", page_refs))
 
     # ---- 3. declarations: structure, then citation binding ----
     if not isinstance(declarations, list):
@@ -498,7 +499,7 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
         if not isinstance(source_id, str) or source_id not in clean_sources:
             _issue(result, field, "Declare a source_id that exists in sources")
             continue
-        source, text_norm = clean_sources[source_id]
+        source, text_norm, original_pages = clean_sources[source_id]
         excerpt = declaration.get("excerpt")
         value_token = declaration.get("source_value_text")
         unit_token = declaration.get("source_unit_text")
@@ -508,6 +509,9 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
         page = declaration.get("page")
         if page is not None and (isinstance(page, bool) or not isinstance(page, int) or page <= 0):
             _issue(result, field, "Use a positive integer page number")
+            continue
+        if field in original_pages and str(page) != original_pages[field]:
+            _issue(result, field, "Cite the original PDF page for this field")
             continue
         excerpt_norm = _norm_ws(excerpt)
         record = _record(field, source_id, source, text_norm, page, excerpt_norm[:MAX_EXCERPT_CHARS],
@@ -544,7 +548,26 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
         if not _contains_number_token(excerpt_norm, value_token):
             _issue(result, field, "source_value_text does not occur in the excerpt as a standalone numeric token")
             continue
-        if not _unit_token_follows_number(excerpt_norm, value_token, unit_token, strict_lexer=strict_lexer, expected_unit=unit):
+        selection = None
+        if "VMaxIEC" in field_specs and source["kind"] != "assumption":
+            from pvsyst_auto.components._pan_text import select_pan
+
+            if source_id not in pan_selections:
+                pan_selections[source_id] = select_pan(source["text"], component_model or source.get("model") or manufacturer_model)
+            selection = pan_selections[source_id]
+        contextual = selection and field in selection.metadata.get("context_unit_fields", {})
+        if contextual:
+            hit = selection.fields[field]
+            model = source.get("model")
+            if field not in original_pages and re.search(r"\.pdf\b", source["locator"], re.I):
+                _issue(result, field, "Missing original PDF page for this PAN unit citation")
+                continue
+            if (not model or model.strip().casefold() != selection.metadata["selected_model"].casefold()
+                    or (component_model and model.strip().casefold() != component_model.strip().casefold())
+                    or hit[3:] != (value_token, unit_token) or _norm_ws(hit[2]) != excerpt_norm):
+                _issue(result, field, "Use the complete PAN unit citation for the exact selected model")
+                continue
+        elif not _unit_token_follows_number(excerpt_norm, value_token, unit_token, strict_lexer=strict_lexer, expected_unit=unit):
             _issue(result, field, "source_unit_text is not a standalone unit written after the cited number token")
             continue
         if not _unit_matches(unit, unit_token, strict_lexer=strict_lexer):
@@ -588,19 +611,13 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
             _warn(result, field, "The source declares no applicable model; applicability is not established")
             uncertain_fields.add(field)
 
-        if "VMaxIEC" in field_specs and source["kind"] != "assumption":
-            from pvsyst_auto.components._pan_text import select_pan
-
-            if source_id not in pan_selections:
-                pan_selections[source_id] = select_pan(source["text"], component_model or model or manufacturer_model)
-            selection = pan_selections[source_id]
-            if selection.material_text is not None:
-                hit = selection.fields.get(field)
-                if (not hit or hit[3:] != (value_token, unit_token)
-                        or excerpt_norm not in _norm_ws(hit[2])):
-                    _issue(result, field, "The cited value is not in the selected PAN model section or column; "
-                           "provide an unambiguous model-specific citation")
-                    continue
+        if not contextual and selection and selection.material_text is not None:
+            hit = selection.fields.get(field)
+            if (not hit or hit[3:] != (value_token, unit_token)
+                    or excerpt_norm not in _norm_ws(hit[2])):
+                _issue(result, field, "The cited value is not in the selected PAN model section or column; "
+                       "provide an unambiguous model-specific citation")
+                continue
 
         if field == "temperatures.min_ambient_c" and source["kind"] == "manufacturer":
             _warn(result, field, "A manufacturer document is cited for the design minimum ambient temperature; "
