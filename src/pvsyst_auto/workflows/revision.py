@@ -1,6 +1,7 @@
 """Revise an existing native design and bind its annual outputs to the run inputs."""
 from __future__ import annotations
 import calendar
+from copy import copy
 import csv
 import json
 import math
@@ -28,6 +29,7 @@ from pvsyst_auto.workflows.repower import (
 from pvsyst_auto.workflows.repower_baseline import _collect_source_assets, preflight_repower_economics
 from pvsyst_auto.workflows._roof_section import bind_revision_limits, preflight_revision_constraints, verify_revision_roof
 from pvsyst_auto.workflows import _revision_geometry as geometry
+from pvsyst_auto.workflows._native_revision_inputs import check_sfi_columns, require_completed_dispatch, sfi_definition
 from pvsyst_auto.workflows._revision_delivery import export_engineering_delivery
 from pvsyst_auto.workflows._physical_checks import record_inverter_check
 from pvsyst_auto.workflows._design_grid_limit import revision_terminal, terminal_controls, verify_saved_limit
@@ -60,6 +62,11 @@ def _asset_path(store, asset):
     if library != "workspace": raise ValueError("Non-component run inputs must be workspace assets")
     return workspace_file(store.workspace, folder, name, extension)
 def _check_assets(store, record):
+    definition = record.get("output_definition")
+    if definition and definition.get("supplied"):
+        path = workspace_file(store.workspace, "Models", definition["name"], ".SFI")
+        if fingerprint(path) != definition["sha256"]:
+            raise ValueError("The supplied SFI changed since the tilt revision preflight")
     assets = record.get("input_assets")
     if not isinstance(assets, dict) or not {"site", "meteo"} <= set(assets): raise ValueError("Run input asset record is incomplete")
     is_house = record.get("operation") == "engineering_house"
@@ -215,6 +222,19 @@ def _verify_geometry(store, record, *, loading=False):
     else:
         verify_revision_roof(store, record, loading=loading)
 
+def _supplied_sfi(store, declarations, generic):
+    name = declarations.get("sfi_name")
+    path = workspace_file(store.workspace, "Models", name, ".SFI")
+    definition = sfi_definition(store._read(path), name)
+    if declarations.get("sfi_sha256", definition["sha256"]) != definition["sha256"]:
+        raise ValueError("Supplied SFI differs from declarations.sfi_sha256; restore the checked delivery file")
+    required = {"viE_Grid", "viEArray", "viGlobInc", "viIL_Pmax", "viPR", "viEOutInv"}
+    missing = sorted(required.difference(definition["variables"]))
+    if definition["time_step"] != "hour" or missing:
+        raise ValueError(f"Tilt-only annual revision requires the original hourly SFI with {sorted(required)}; missing {missing}")
+    return path, {**definition, "generic_reference": generic, "supplied": True}
+
+
 def run_engineering_task(cli, store, *, source_project, source_variant, new_project, new_variant,
                          objective, year, nominal_dc_power_kw, power_source, changes,
                          declarations=None, report_pages=None, dry_run=True,
@@ -227,12 +247,22 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
     declarations={"tilt_mode": "per_slope_increment"}. Supply complete
     declarations.roof_sections keyed by native NoOrient (e.g. "1", "2"), or
     cite sensitivity_authorization for a study without construction clearance.
+    Installed example: Plant.PRJ/VC0 -> TiltStudy.PRJ/VC1. Set declarations
+    tilt_planes=[1, 2], sfi_name="Plant.SFI", sfi_sha256=<checked handover hash>.
+    Native ground rows use saved geometry. Do not supply templates or wiring.
     """
     record = {"operation": "engineering_revision", "schema_version": 1, "status": "blocked",
               "stage": "preflight", "dry_run": dry_run, "native_consumption_verified": False,
               "issues": [], "warnings": [], "changes": [], "metrics": None, "artifacts": {}}
+    controlled = isinstance(declarations, dict) and bool(geometry.CONTROLLED.intersection(declarations))
+    if controlled:
+        record.update(safe_to_correct=True, native_dispatched=False)
     with store.lock:
         try:
+            if controlled and (not isinstance(changes, dict) or set(changes) != {"tilt"}
+                               or compare_with_baseline and not baseline_csv_name):
+                raise ValueError("Use only changes.tilt for an installed revision, without template, wiring or "
+                                 "other changes. Supply a bound baseline CSV instead of generating another SFI.")
             snapshot = _preflight_revision(
                 store, source_project, source_variant, new_project, new_variant, objective, year,
                 nominal_dc_power_kw, power_source, changes, declarations, report_pages, dry_run,
@@ -366,7 +396,11 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
             paths = {kind: workspace_file(store.workspace, folder, prefix + extension, extension)
                      for kind, folder, extension in (("manifest", "Results", ".json"), ("csv", "Results", ".csv"),
                                                      ("pdf", "Results", ".pdf"), ("sfi", "Models", ".SFI"))}
-            if any(path.exists() for path in paths.values()): raise FileExistsError("An engineering output already exists; choose a new project name")
+            supplied = bool({"sfi_name", "sfi_sha256"}.intersection(declarations or {}))
+            if supplied:
+                paths["sfi"], record["output_definition"] = _supplied_sfi(store, declarations, is_generic_ref)
+            if any(path.exists() for kind, path in paths.items() if not supplied or kind != "sfi"):
+                raise FileExistsError("An engineering output already exists; choose a new project name")
             for option in ("input-sfi-file", "start-date", "end-date", "time-step", "site", "input-met-file"): cli._require("run-simulation", option)
             license_state = cli.license_info()
             needed_runs = 2 if (compare_with_baseline and not baseline_csv_name and not storage_mode) else 1
@@ -453,22 +487,38 @@ def run_engineering_task(cli, store, *, source_project, source_variant, new_proj
             verify_saved_limit(store, new_project, new_variant, terminal)
             save("simulation")
             _check_assets(store, record)
-            variables = list(VAR_GROUPS["grid_storage" if storage_mode else "all_common"])
-            if tracking_mode or state.get("mode") == "active": variables.append("viGlobShd")
-            if not storage_mode:
-                variables.extend(name for name in ('viTArray', 'viEOutInv') if name not in variables)
-            elif record.get('inverter_limit') and 'viEOutInv' not in variables:
-                variables.append('viEOutInv')
-            build_sfi(paths["sfi"], variables)
-            record["output_definition"] = {"name": paths["sfi"].name, "sha256": fingerprint(paths["sfi"]),
-                                           "generic_reference": is_generic_ref, "variables": variables}
+            if supplied:
+                variables = record["output_definition"]["variables"]
+            else:
+                variables = list(VAR_GROUPS["grid_storage" if storage_mode else "all_common"])
+                if tracking_mode or state.get("mode") == "active": variables.append("viGlobShd")
+                if not storage_mode:
+                    variables.extend(name for name in ('viTArray', 'viEOutInv') if name not in variables)
+                elif record.get('inverter_limit') and 'viEOutInv' not in variables:
+                    variables.append('viEOutInv')
+                build_sfi(paths["sfi"], variables)
+                record["output_definition"] = {"name": paths["sfi"].name, "sha256": fingerprint(paths["sfi"]),
+                                               "generic_reference": is_generic_ref, "variables": variables, "time_step": "hour"}
+            if controlled:
+                if getattr(cli, "max_transient_retries", 0):
+                    cli = copy(cli)
+                    cli.max_transient_retries = 0
+                record.update(safe_to_correct=False, native_dispatched=True)
+                save()
             run = cli.run_simulation(new_project, new_variant, sfi=paths["sfi"], out_csv=paths["csv"],
                 report_pdf=paths["pdf"], site=_asset_path(store, assets["site"]), met=_asset_path(store, assets["meteo"]),
                 time_step="hour", start_date=None if is_generic_ref else f"{year}.01.01",
                 end_date=None if is_generic_ref else f"{year}.12.31",
                 report_language="en", report_pages=report_pages, log_level=3)
             record["run"] = run
+            if controlled:
+                require_completed_dispatch(run)
             save("results")
+            if supplied:
+                _check_assets(store, record)
+                units = result_units(paths["csv"], strict=True)
+                check_sfi_columns(record["output_definition"], units)
+                record["output_definition"].update(columns=list(units), units=units)
             _verify_geometry(store, record)
             verify_saved_limit(store, new_project, new_variant, terminal)
             record["native_context"] = _context(paths["csv"], new_project, new_variant, assets["site"]["name"], assets["meteo"]["name"])

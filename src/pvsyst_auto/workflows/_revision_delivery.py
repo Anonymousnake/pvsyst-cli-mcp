@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from hashlib import sha256
 import html
 import json
 from pathlib import Path
@@ -10,6 +11,7 @@ import zipfile
 from pvsyst_auto.project.paths import project_name, safe_filename, variant_id, workspace_file
 from pvsyst_auto.results import fingerprint
 from pvsyst_auto.workflows._change_evidence import baseline_files, change_evidence, difference_table
+from ._owner_settlement import contractual_manifest, replay_settlement, settlement_export
 
 
 def _cell(value):
@@ -214,14 +216,17 @@ def _comparison_report(store, comparison_name, load_run):
         bindings.append({"run_manifest_name": manifest, "project": project, "variant": variant,
                          "csv_name": csv_name, "label": scenario.get("label", project + "/" + variant), "task": task})
     return report, files, data, bindings
-def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=True, comparison_name="", excel_name="", preview_html_name="", dxf_name="", sld_name="", engineering_audits=None, native_handover=False):
+def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=True, comparison_name="", excel_name="",
+                                preview_html_name="", dxf_name="", sld_name="", engineering_audits=None,
+                                native_handover=False, tariff=None, settlement_sources=None):
     """Export a bound native run and an optional recorded comparison without changing their review states."""
     from .revision import _asset_path, build_project_handoff, load_engineering_run, run_output_kinds
 
     result = {"status": "blocked", "dry_run": dry_run, "issues": [], "included_files": [], "external_dependencies": [],
-              "native_consumption_verified": False, "task_native_consumption_verified": False, "artifact": None}
+              "native_consumption_verified": False, "task_native_consumption_verified": False, "artifact": None,
+              "contractual_complete": False}
     writing = False
-    with store.lock:
+    with store.lock, settlement_export(store.workspace, tariff, settlement_sources) as bind_pricing:
         try:
             if type(dry_run) is not bool: raise ValueError("Use a strict dry_run boolean")
             if type(native_handover) is not bool:
@@ -238,16 +243,22 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
                 if any((comparison_name, excel_name, preview_html_name, dxf_name, sld_name)) or engineering_audits is not None:
                     raise ValueError("Native handover accepts one revision without comparisons, attachments or audits")
                 from ._native_revision import export_native_revision
+                from .engineering_delivery import settlement_inventory
 
                 context = {}
 
                 def load_with_context(*args, **kwargs):
                     run = load_engineering_run(*args, **kwargs)
+                    bind_pricing(run)
                     context.update(_revision_context(run))
                     return run
 
                 native = export_native_revision(store, manifest_name=manifest_name, output_name=output_name,
                                                 dry_run=dry_run, load_run=load_with_context)
+                if dry_run and native['package_complete']:
+                    native.update(settlement_inventory(native))
+                if native.setdefault('contractual_complete', False):
+                    context['owner_settlement_check'] = native['physical_checks']['owner_settlement_check']
                 return {**native, **context}
             safe_filename(manifest_name, ".json")
             output = workspace_file(store.workspace, "Results", output_name, ".zip")
@@ -337,6 +348,16 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
                     if sources[existing] != sld_path: raise ValueError("SLD schematic conflicts with another delivery file name")
                 else: sources[sl_key] = sld_path
             before = {name: _stamp(path) for name, path in sources.items()}
+            priced, check = {}, None
+            for binding in bindings:
+                run = binding['task']
+                if bind_pricing(run):
+                    if len(bindings) != 1:
+                        raise ValueError('Export each priced revision separately to bind one tariff per ZIP.')
+                    priced, check = replay_settlement(run, sources['Results/' + binding['csv_name']])
+                    binding['task'] = dict(run, owner_settlement_check=check)
+                    result['owner_settlement_check'] = check
+            contract = contractual_manifest(check, {name: sha256(data).hexdigest() for name, data in priced.items()})
             handoff = task["input_handoff"]
             from pvsyst_auto.workflows._delivery_audit_pack import _is_gate_blocked, prepare_delivery_audit_pack
 
@@ -398,7 +419,8 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
                 status="ready", task_status=task["status"], task_stage=task["stage"],
                 package_kind="revision_replay_delivery", replay_cli_supported=True,
                 task_native_consumption_verified=task.get("native_consumption_verified") is True,
-                included_files=["summary.md", "inputs.md", "differences.md", "replay.json", *sources, *audit_files], external_dependencies=external_dependencies,
+                included_files=["summary.md", "inputs.md", "differences.md", "replay.json", *sources, *audit_files, *priced],
+                external_dependencies=external_dependencies, **contract,
                 **({"retrospective_evidence_incomplete": True} if incomplete_assets else {}),
                 review_required=review, comparison_status=comparison["status"] if comparison else None,
                 comparison_name=comparison_name,
@@ -432,10 +454,11 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
                 entry.update(_revision_context(binding["task"]))
             replay.update(package_kind="revision_replay_delivery", replay_cli_supported=True,
                           replay_note="Revision delivery archive: inspect replay.json with python -m pvsyst_auto.replay.")
-            from hashlib import sha256
+            replay.update(contract)
             extra = {"summary.md": summary.encode(), "inputs.md": inputs.encode(), "differences.md": differences.encode()}
             if audit_pack:
                 extra.update(audit_pack["extra_payloads"])
+            extra.update(priced)
             replay["attachment_sha256"] = {name: sha256(data).hexdigest() for name, data in extra.items()}
             with zipfile.ZipFile(output, "x", compression=zipfile.ZIP_DEFLATED) as archive:
                 writing = True
@@ -458,7 +481,7 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
             result["status"] = "exported"
             return result
         except (ValueError, OSError, KeyError, TypeError, RuntimeError, zipfile.BadZipFile) as exc:
-            result.update(status="failed" if writing else "blocked", issues=[str(exc)])
+            result.update(status="failed" if writing else "blocked", contractual_complete=False, issues=[str(exc)])
             if writing:
                 result["retained_artifact"] = result["artifact"]
                 result["recovery"] = "保留本次ZIP供查看；解决输入变化或写入问题后，使用新的output_name重新导出。"

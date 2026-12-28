@@ -12,6 +12,8 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
+from pvsyst_auto.native.inputs import SFI_TEMPLATE
+from pvsyst_auto.replay import check_archive, replay_package
 from pvsyst_auto.workflows._handover_files import AssetChanged, Workspace
 from pvsyst_auto.workflows._handover_inputs import Inventory
 from pvsyst_auto.workflows._handover_scope import add_handover_scope, eligible_greenfield
@@ -99,6 +101,107 @@ class HandoverTests(ArchiveFixture):
             spec["scope"] = scope
         return build_delivery(SimpleNamespace(workspace=self.root), result=result, spec=spec,
                               filename="Handover.zip", dry_run=dry_run)
+
+    def _replay_zip(self, *, variables="viE_Grid,viEOutInv", step="Hour", data=None):
+        definition = SFI_TEMPLATE.format(variables=variables, type_val_w=step, comment="Delivered, not a preset")
+        self.sfi = definition.encode()
+        (self.root / "Models/Run.SFI").write_bytes(self.sfi)
+        self.hashes["Run.SFI"] = digest(self.sfi)
+        self.recorded = data or self.hourly.replace(b";Wh;W", b";kW;kW")
+        result = self.greenfield(self.result(self.recorded, 2023, False))
+        self.assertTrue(result["package_complete"], result.get("missing_required"))
+        return self.root / result["artifact"]
+
+    def test_checked_zip_replays_delivered_definition_and_normalizes_power(self):
+        package = self._replay_zip()
+        receipt = check_archive(package)
+        self.assertEqual(receipt["status"], "intact", receipt)
+        self.assertEqual(receipt["replay_request"]["sfi_name"], "Run.SFI")
+        definition = receipt["output_definition"]
+        self.assertEqual(definition["sha256"], digest(self.sfi))
+        self.assertEqual(definition["variables"], ["viE_Grid", "viEOutInv"])
+        self.assertEqual(definition["units"], {"E_Grid": "kW", "EOutInv": "kW"})
+
+        def simulate(project, variant, *, sfi, time_step, out_csv, **options):
+            self.assertEqual((project, variant, sfi.name, time_step), ("Orchard.PRJ", "VC0", "Run.SFI", "hour"))
+            self.assertEqual(sfi.read_bytes(), self.sfi)
+            self.assertNotEqual(sfi.parent, self.root / "Models")
+            self.assertEqual(options["start_date"], "2023.01.01")
+            out_csv.write_bytes(self.recorded.replace(b";kW;kW", b";W;W").replace(b";-125;0", b";-125000;0")
+                                .replace(b";825;2000", b";825000;2000000"))
+            return {"warnings": []}
+
+        with patch("pvsyst_auto.replay.PVsystCLI") as native:
+            native.return_value.run_simulation.side_effect = simulate
+            native.return_value.version.return_value = "8.1.7"
+            result = replay_package(package, cli_path="offline", inverter_limit={"max_active_kw": 2001, "source": "Study"})
+            self.assertEqual(native.call_args.kwargs["max_transient_retries"], 0)
+            native.return_value.run_simulation.assert_called_once()
+        self.assertEqual(result["status"], "matched", result.get("error"))
+        self.assertFalse(result["exact_match"])
+        self.assertEqual(result["output_columns"], ["E_Grid", "EOutInv"])
+        self.assertEqual(result["units"], {"E_Grid": "W", "EOutInv": "W"})
+        self.assertEqual(result["inverter_output_check"]["status"], "within_limit")
+        for stats in result["interval_differences"].values():
+            self.assertEqual((stats["expected_unit"], stats["observed_unit"], stats["unit"]), ("kW", "W", "kW"))
+            self.assertEqual(stats["max_abs_delta"], 0)
+
+    def test_replay_preflight_refuses_missing_ambiguous_or_changed_sfi_before_cli(self):
+        package = self._replay_zip()
+        with ZipFile(package) as original:
+            files = {name: original.read(name) for name in original.namelist() if not name.endswith("/")}
+        for issue in ("missing", "ambiguous", "digest", "role", "pending"):
+            content = dict(files)
+            manifest = json.loads(content["manifest.json"])
+            entry = next(item for item in manifest["coverage"] if item["role"] == "sfi")
+            if issue == "missing":
+                del content[entry["relative"]]
+            elif issue == "ambiguous":
+                manifest["coverage"].append(entry)
+            elif issue == "digest":
+                entry["sha256"] = "0" * 64
+            elif issue == "role":
+                entry["role"] = "attachment"
+            else:
+                manifest["run_status"] = "pending"
+            content["manifest.json"] = json.dumps(manifest).encode()
+            content["SHA256SUMS"] = "".join(f"{digest(data)}  {name}\n" for name, data in sorted(content.items())
+                                            if name != "SHA256SUMS").encode()
+            changed = package.with_name(issue + ".zip")
+            with ZipFile(changed, "w") as archive:
+                for name, data in content.items():
+                    archive.writestr(name, data)
+            with self.subTest(issue=issue), patch("pvsyst_auto.replay.PVsystCLI") as native:
+                blocked = replay_package(changed, cli_path="offline")
+                self.assertEqual(blocked["status"], "blocked")
+                self.assertIn("pending" if issue == "pending" else "sfi", blocked["error"].lower())
+                self.assertEqual(blocked["safe_to_correct"], issue != "pending")
+                native.assert_not_called()
+
+    def test_limit_never_uses_grid_as_inverter_output(self):
+        data = self.hourly.replace(b";EOutInv", b"").replace(b";Wh;W", b";kW")
+        data = data.replace(b";-125;0", b";-125").replace(b";825;2000", b";825")
+        package = self._replay_zip(variables="viE_Grid", data=data)
+        with patch("pvsyst_auto.replay.PVsystCLI") as native:
+            result = replay_package(package, cli_path="offline", inverter_limit={"max_active_kw": 2001, "source": "Study"})
+            native.assert_not_called()
+        self.assertIn("EOutInv", result["error"])
+        self.assertNotIn("inverter_output_check", result)
+
+    def test_sfi_clock_mismatch_is_safe_but_uncertain_dispatch_is_not(self):
+        with patch("pvsyst_auto.replay.PVsystCLI") as native:
+            package = self._replay_zip(step="SubHour")
+            result = replay_package(package, cli_path="offline")
+            self.assertIn("time step", result["error"])
+            self.assertTrue(result["safe_to_correct"])
+            native.assert_not_called()
+            package.unlink()
+            package = self._replay_zip()
+            native.return_value.run_simulation.return_value = {"status": "pending"}
+            result = replay_package(package, cli_path="offline")
+            self.assertEqual(result["status"], "blocked")
+            self.assertFalse(result["safe_to_correct"])
+            native.return_value.run_simulation.assert_called_once()
 
     def revision(self, result, *, bound=True, context=None, inventory=None, year=None):
         result["operation"] = "engineering_revision"

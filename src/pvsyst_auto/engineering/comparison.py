@@ -1,14 +1,48 @@
-"""Readonly engineering project handoff over saved PVsyst records."""
+"""Read-only engineering handoff and native replay comparisons."""
 from __future__ import annotations
 
 import ctypes
 import json
+import math
 import ntpath
 import os
 from pathlib import PureWindowsPath
 
 from pvsyst_auto.pvobject import objects
 from pvsyst_auto.project.paths import project_name, safe_filename, variant_id, workspace_file
+from pvsyst_auto.results import POWER_UNIT_KIND, RegularResultCsv, iter_aligned_result_rows
+
+
+def compare_replay_outputs(expected, observed, columns=None):
+    """Compare aligned native samples; only convert explicit W and kW, never energy or absent power."""
+    readers = [RegularResultCsv(path) for path in (expected, observed)]
+    before, after = (reader.units for reader in readers)
+    if columns is None and list(before) != list(after):
+        raise ValueError(f"Replay output columns differ: expected {list(before)}, observed {list(after)}")
+    scales, differences = [], {}
+    for name in columns or before:
+        left, right = before.get(name), after.get(name)
+        if not left or not right or left != right and {left, right} != {"W", "kW"}:
+            raise ValueError(f"{name}: require matching explicit units or W/kW in both native outputs")
+        power = left in ("W", "kW")
+        scales.append((list(before).index(name) + 1, list(after).index(name) + 1,
+                       POWER_UNIT_KIND[left][0] if power else 1, POWER_UNIT_KIND[right][0] if power else 1))
+        differences[name] = {"expected_unit": left, "observed_unit": right, "unit": "kW" if power else left,
+                             "max_abs_delta": 0.0, "max_abs_delta_at": None, "missing_pairs": 0}
+    for stamp, _, pair in iter_aligned_result_rows(readers, count_mismatch_message="Replay row counts differ"):
+        baseline, replayed = pair[0][1], pair[1][1]
+        for stats, (source, target, left_scale, right_scale) in zip(differences.values(), scales):
+            delta = abs(replayed[target] * right_scale - baseline[source] * left_scale)
+            if not math.isfinite(delta):
+                raise ValueError("Missing or nonfinite native replay values")
+            if delta > stats["max_abs_delta"] or stats["max_abs_delta_at"] is None:
+                stats.update(max_abs_delta=delta, max_abs_delta_at=str(stamp))
+    if not differences or any(reader.headers[1:] != list(reader.units) for reader in readers):
+        raise ValueError("Require unique native replay columns")
+    return {"rows": readers[0].rows_count, "matched": all(row["max_abs_delta"] <= 1e-6 for row in differences.values()),
+            "exact_match": list(before.items()) == list(after.items()) and len(differences) == len(before)
+                           and all(row["max_abs_delta"] == 0 for row in differences.values()),
+            "interval_differences": differences, "output_columns": list(after), "units": after}
 
 
 def _declarations(value):

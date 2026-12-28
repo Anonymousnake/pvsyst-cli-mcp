@@ -14,6 +14,7 @@ from pvsyst_auto.api.context import (
     optional_path,
     resolve_lazy_attr,
     simulation_csv_path,
+    simulation_preflight,
     variant_store,
     workspace_path,
 )
@@ -298,6 +299,7 @@ def pvsyst_run_house_task(
     )
 
 
+@simulation_preflight
 def _simulation_options(
     *,
     sfi_name: str, csv_name: str, pdf_name: str, met_name: str, rvt_name: str,
@@ -325,6 +327,7 @@ def _simulation_options(
     )
 
 
+@simulation_preflight
 def _preflight_simulation(current, project, variant, options, met_name, batch_params_name, synthetic_weather,
                           start_date, end_date):
     current.preflight_run_simulation(project, variant, **options)
@@ -415,22 +418,34 @@ def pvsyst_run_simulation(
     allow_window_creation: StrictBool | None = None,
     background: StrictBool = False,
     job_id: StrictStr | None = None,
+    replay_zip: StrictStr = "",
 ) -> dict:
-    """Use to run PVsystCLI.exe directly on an ALREADY PREPARED project/variant (use pvsyst_simulate_design for end-to-end greenfield synthesis + weather + simulation).
-    Dates use dots, e.g. start_date="2025.01.01" and end_date="2025.12.31". Writes CSV/PDF outputs to Results or batch outputs to UserBatch/UserHourly.
-    Pass background=true for long runs, then poll with job_id only."""
+    """Run a prepared project/variant. Use dotted dates (2025.01.01), hour/subhour, an existing Models SFI and language codes (en). PDF requires windows. Poll background runs with job_id only.
+    Or check replay_zip in Results; add only a fresh csv_name to replay its SFI in isolation."""
     if job_id is not None:
         has_exec_arg = any((
             project, variant, sfi_name, csv_name, pdf_name, met_name, rvt_name,
             params_name, batch_params_name, batch_rvt_name, site_name, synthetic_weather,
             time_step, start_date, end_date, report_language, report_pages,
             recompute_shading is not None, log_level is not None,
-            allow_window_creation is not None, background,
+            allow_window_creation is not None, background, replay_zip,
         ))
         if has_exec_arg:
             raise ValueError("When job_id is provided, pass only job_id to poll an existing background simulation")
         from pvsyst_auto.workflows._sim_jobs import poll_sim_job
         return poll_sim_job(cli().workspace, tool_name="pvsyst_run_simulation", job_id=job_id)
+    if replay_zip:
+        from pvsyst_auto.replay import check_archive, replay_package
+
+        if any((project, variant, sfi_name, pdf_name, met_name, rvt_name, params_name, batch_params_name,
+                batch_rvt_name, site_name, synthetic_weather, time_step, start_date, end_date, report_language,
+                report_pages, recompute_shading is not None, log_level is not None, allow_window_creation is not None,
+                background)):
+            raise ValueError("Use replay_zip with only a fresh csv_name; the checked ZIP supplies the run settings")
+        package = workspace_path("Results", replay_zip, ".zip")
+        if not csv_name:
+            return check_archive(package)
+        return replay_package(package, cli_path=cli().cli, output_csv=simulation_csv_path(csv_name))
     if not project or not variant:
         raise ValueError("Provide project and variant to run a simulation, or job_id to poll an existing background job")
     current = cli()

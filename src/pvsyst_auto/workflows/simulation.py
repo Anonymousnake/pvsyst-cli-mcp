@@ -550,6 +550,7 @@ def _simulate_template(cli, store, cfg: TemplateRun):
             from pvsyst_auto.workflows._effects import effect_variables, record_effects
             effect_spec = {'scope':'ground_tracker' if tracking_mode else 'fixed_unshaded_grid','losses':cfg.losses or {}}
             build_sfi(paths["sfi"], effect_variables(variables,effect_spec))
+            result["output_guards"] = {"sfi": fingerprint(paths["sfi"])}
             native_inputs = native_cli_weather_inputs(
                 assets, synthetic_weather=cfg.synthetic_weather, weather_report=weather_report,
             )
@@ -562,6 +563,8 @@ def _simulate_template(cli, store, cfg: TemplateRun):
                                      report_language=cfg.report_language, log_level=3,
                                      report_pages=cfg.report_pages, **native_inputs)
             result["run"] = run
+            if fingerprint(paths["sfi"]) != result["output_guards"]["sfi"]:
+                raise ValueError("Output definition changed during the native run")
             result["warnings"].extend(run.get("warnings", []))
             stage("results")
 

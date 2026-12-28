@@ -5,14 +5,124 @@ import json
 import unittest
 from unittest.mock import patch
 
-from pvsyst_auto.api import results
+from mcp.server.mcpserver.exceptions import ToolError
+
+from pvsyst_auto._response_compact import native_receipt
+from pvsyst_auto.api import context, results, simulation
 from pvsyst_auto.engineering._loss_provenance import build_loss_provenance
 from pvsyst_auto.engineering.diagnostics import DEFAULT_THRESHOLDS, diagnose_simulation_csv
 from pvsyst_auto.engineering.wiring_search import solve_wiring
 from pvsyst_auto.results import fingerprint
 from tests.unit.components.test_v088_sourced_component_ergonomics import OND, bind, draft
 from tests.unit.core.test_bifacial_utility import UTILITY_OND, UTILITY_PAN
+from tests.unit.weather.test_v097_station_integrity import station_format
 from tests.unit.workflows.test_simulation import _setup_workspace
+
+
+class RequestReceiptTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.root, _, self.client, _ = _setup_workspace(self)
+        for module in (context, simulation):
+            client = patch.object(module, 'cli', return_value=self.client)
+            client.start()
+            self.addCleanup(client.stop)
+        self.server = context.create_mcp_server()
+        self.request = dict(project='Template.PRJ', variant='VC0', csv_name='fresh.csv')
+
+    async def rejected(self, name, request):
+        with self.assertRaises(ToolError) as caught:
+            await self.server.call_tool(name, request)
+        return json.loads(str(caught.exception))
+
+    async def test_replay_collects_all_corrections_before_launch(self):
+        request = dict(self.request, sfi_name='missing.SFI', time_step='1h', report_language='English',
+                       pdf_name='out.pdf', allow_window_creation=False)
+        with patch.object(self.client, 'command_help') as help_call, patch.object(simulation, '_run_simulation_sync') as run:
+            result = await self.rejected('pvsyst_run_simulation', request)
+            self.assertEqual(result, await self.rejected('pvsyst_run_simulation', dict(reversed(request.items()))))
+            self.assertEqual([row['field'] for row in result['issues']], ['time_step', 'sfi_name', 'report_language', 'pdf_name'])
+            mixed = await self.rejected('pvsyst_run_simulation', dict(request, log_level='bad'))
+            self.assertEqual({item['field'] for item in mixed['issues']},
+                             {'log_level', 'time_step', 'sfi_name', 'report_language', 'pdf_name'})
+            self.assertIs(result['native_started'], False)
+            self.assertIs(result['safe_to_correct'], True)
+            run.assert_not_called()
+            help_call.assert_not_called()
+            self.client.license_info.assert_not_called()
+            (self.root / 'Models/Study.SFI').write_text('viEOutInv\nviE_Grid\n')
+            run.return_value = {'status': 'completed', 'csv': 'fresh.csv'}
+            reply = await self.server.call_tool('pvsyst_run_simulation', dict(self.request, sfi_name='Study.SFI',
+                                                                             time_step='subhour', report_language='en'))
+            success = json.loads(reply.content[0].text)
+            self.assertEqual(success['run_identity'], self.request)
+            self.assertIs(success['native_started'], True)
+            self.assertIs(success['safe_to_correct'], False)
+            run.assert_called_once()
+
+    async def test_pending_failed_and_uncertain_runs_are_never_retries(self):
+        with patch('pvsyst_auto.workflows._sim_jobs.poll_sim_job') as poll:
+            for status in ('queued', 'running', 'failed'):
+                poll.return_value = {'job_id': 'job-1', 'job_status': status}
+                reply = await self.server.call_tool('pvsyst_run_simulation', {'job_id': 'job-1'})
+                result = json.loads(reply.content[0].text)
+                self.assertIsNone(result['native_started'])
+                self.assertFalse(result['safe_to_correct'])
+                self.assertEqual(result['run_identity'], {'job_id': 'job-1'})
+        rejected = await self.rejected('pvsyst_run_simulation', dict(self.request, start_date='2025-01-01'))
+        self.assertTrue(rejected['safe_to_correct'])
+        self.client.license_info.assert_not_called()
+        with (patch.object(self.client, 'run_simulation', side_effect=ValueError(rejected['issues'][0]['message'])) as run,
+              patch('pvsyst_auto.workflows.execution.check_run_weather')):
+            result = await self.rejected('pvsyst_run_simulation', self.request)
+            run.assert_called_once()
+            self.assertEqual('uncertain', result['status'])
+            self.assertIsNone(result['native_started'])
+            self.assertFalse(result['safe_to_correct'])
+
+    def test_explicit_uncertainty_or_stop_wins_over_preflight_label(self):
+        for evidence in ({'native_started': None}, {'native_started': True}, {'safe_to_correct': False},
+                         {'native_dispatched': True}, {'job_status': 'running'}):
+            receipt = native_receipt({'project': {'nested': 'private'}}, dict(status='blocked', stage='preflight', **evidence))
+            self.assertFalse(receipt['safe_to_correct'])
+            self.assertIsNone(receipt['run_identity'])
+            if 'native_started' in evidence:
+                self.assertIs(receipt['native_started'], evidence['native_started'])
+
+    async def test_revision_semantics_and_missing_fields_share_one_receipt(self):
+        spec = dict(source_project='Base', source_variant='VC0', new_project='New', new_variant='vc0',
+                    year=2200, nominal_dc_power_kw=-1, objective=' ', baseline_csv_name='base.csv', changes={'tilt': 2})
+        with patch('pvsyst_auto.workflows.revision.run_engineering_task') as run:
+            result = await self.rejected('pvsyst_run_engineering_task', {'spec': spec})
+            self.assertEqual({row['field'] for row in result['issues']}, {
+                'source_project', 'new_project', 'new_variant', 'year', 'nominal_dc_power_kw', 'objective',
+                'baseline_csv_name', 'power_source'})
+            self.assertTrue(result['safe_to_correct'])
+            run.assert_not_called()
+            spec.update(source_project='Base.PRJ', new_project='New.PRJ', new_variant='VC1', year=2025,
+                        nominal_dc_power_kw=12, power_source='register', objective='Tilt study', compare_with_baseline=True)
+            with patch('pvsyst_auto.api.engineering.cli'), patch('pvsyst_auto.api.engineering.variant_store'):
+                for state, stage, safe in [('blocked', 'preflight', True), ('failed', 'simulation', False),
+                                           ('failed', 'preflight', False), ('running', 'simulation', False)]:
+                    run.return_value = {'stage': stage, 'status': state, 'issues': ['check inputs']}
+                    reply = await self.server.call_tool('pvsyst_run_engineering_task', {'spec': spec, 'dry_run': False})
+                    receipt = json.loads(reply.content[0].text)
+                    self.assertIs(receipt['safe_to_correct'], safe)
+                    self.assertEqual(receipt['run_identity']['new_variant'], 'VC1')
+
+    async def test_station_conflicts_do_not_hide_design_and_wiring_errors(self):
+        weather = dict(mode='csv', source_format=station_format().model_dump(), latitude=0, longitude=1,
+                       altitude=2, time_basis='local_standard_interval_start')
+        wiring = dict(mode='resistance', by_subarray=[dict(label='West', equivalent_mohm=1.2345)])
+        spec = dict(new_project='bare', weather=weather, wiring={}, auto_sizing={'slot_policy': 'locked'},
+                    losses={'dc_wiring': wiring})
+        with patch.object(simulation, '_simulate_design_sync') as planner:
+            result = await self.rejected('pvsyst_simulate_design', {'spec': spec})
+            fields = {item['field'] for item in result['issues']}
+            self.assertTrue({'new_project', 'weather.latitude', 'weather.longitude', 'weather.altitude',
+                             'wiring.mppt_max_operating_current_a', 'wiring.mppt_max_short_circuit_current_a',
+                             'wiring.rating_reference', 'auto_sizing.slot_policy', 'losses.dc_wiring'} <= fields)
+            self.assertIn('three decimal places', str(result['issues']))
+            planner.assert_not_called()
 
 
 class CsvDiagnosisTests(unittest.TestCase):

@@ -223,9 +223,7 @@ def pvsyst_get_variant_parameters(
     include_economics: StrictBool = False,
     include_topology: StrictBool = False,
 ) -> dict:
-    """Inspect stored variant state (orientations, subarrays, inverter_state, main_array, losses,
-    energy management, transformers, cabling, storage, shading_scene) plus optional saved_results,
-    economics, pvCircuit topology. Pass bare variant VC0-VZZ (e.g. 'VC0', not 'Project.VC0')."""
+    """Read orientations, subarrays, inverter_state, losses, storage and shading_scene; optional saved_results, economics and pvCircuit topology. Use bare VC0-VZZ. For installed tilt changes use pvsyst_run_engineering_task, not template wiring."""
     _reject_prefixed_variant(variant)
     return variant_call(
         "inspect_parameters", project, variant,

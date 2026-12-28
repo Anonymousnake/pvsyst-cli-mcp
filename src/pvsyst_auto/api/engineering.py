@@ -36,7 +36,7 @@ from pvsyst_auto.api.schemas import (
     _StrictModel,
 )
 from pvsyst_auto.api.schemas_design import DesignOptionsRequest
-from pvsyst_auto.api.schemas_limits import InverterLimit, OwnerSettlement, Reference, RoofSection
+from pvsyst_auto.api.schemas_limits import InverterLimit, OwnerSettlement, OwnerTariff, Reference, RoofSection
 from pvsyst_auto.api.schemas_economics import EconomicsCalendarConfig, MeterSettlement
 from pvsyst_auto.api.schemas_repower import (
     ACCablingUpdates,
@@ -252,8 +252,7 @@ def pvsyst_project_handoff(
 
 @categorized_tool()
 def pvsyst_run_engineering_task(spec: EngineeringRevisionRequest, dry_run: StrictBool = True) -> dict:
-    """Use to modify or repower an EXISTING project (swap PAN/OND, resize strings, AC/DC cabling, MV/HV transformers, AC storage, or A/B baseline delta; use pvsyst_simulate_design for greenfield plants).
-    Applies an isolated revision in a new project and runs a full-year simulation."""
+    """Revise or repower an existing project in a fresh copy. Preview Plant.PRJ/VC0 to Study.PRJ/VC1. For +2° use changes.tilt=2, declarations={"tilt_mode":"per_slope_increment","tilt_planes":[1],"sfi_name":"Plant.SFI"}. Use wired plane IDs, saved ground geometry or roof_sections by ID / documented sensitivity_authorization."""
     from pvsyst_auto.workflows.revision import run_engineering_task
 
     return run_engineering_task(cli(), variant_store(), **spec.model_dump(exclude_none=True), dry_run=dry_run)
@@ -387,8 +386,10 @@ def pvsyst_export_engineering_delivery(
     sld_name: StrictStr = "",
     engineering_audits: dict[StrictStr, Any] | None = None,
     native_handover: Annotated[StrictBool, Field(description="Open in PVsyst instead of Python replay.")] = False,
+    tariff: OwnerTariff | None = None,
+    settlement_sources: list[StrictStr] | None = None,
 ) -> dict:
-    """ZIP a completed revision in Results. Default: exact replay with optional attachments. native_handover=True: one bound grid revision for PVsyst, no attachments or replay.json. Preview with dry_run."""
+    """ZIP a completed revision in Results. Default: replay with attachments. native_handover=True: one PVsyst revision, no attachments or replay.json. Price recorded owner terms with tariff or settlement_sources (workspace Invoice.txt and Bands.csv paths). Preview with dry_run."""
     from pvsyst_auto.workflows.revision import export_engineering_delivery
 
     return export_engineering_delivery(
@@ -403,6 +404,8 @@ def pvsyst_export_engineering_delivery(
         sld_name=sld_name,
         engineering_audits=engineering_audits,
         native_handover=native_handover,
+        tariff=tariff.model_dump(exclude_none=True) if tariff is not None else None,
+        settlement_sources=settlement_sources,
     )
 
 

@@ -20,15 +20,34 @@ from ._roof_section import _AVERAGING, _native_number, _number, _study_authorize
 SCOPE = "fixed_tilt_geometry"
 _STUDY = "Isolated tilt sensitivity only; not for construction, selection or quotation."
 _COLLECTORS = {"pvShdArrayTable", "pvShdArrayShed"}
+CONTROLLED = {"tilt_planes", "sfi_name", "sfi_sha256"}
 
 
 def geometry_requested(changes, declarations, blocks):
-    if "tilt_mode" in declarations or "roof_sections" in declarations:
+    if (CONTROLLED | {"tilt_mode", "roof_sections"}).intersection(declarations):
         return True
     return "tilt" in changes and any(
         block.object_type in _COLLECTORS or block.object_type == "pvOrient" and block.one("FieldType")[1] == "Sheds"
         for block in blocks
     )
+
+
+def _selected_planes(grouped, declarations):
+    wired = set()
+    for array in grouped["pvSubArray"]:
+        wired.add(_positive_int(array, "NoOrientation"))
+        if "NoOrientation2" in array.fields:
+            if _positive_int(array, "NStrOrient1") >= _positive_int(array, "NStringCh"):
+                raise ValueError("A split subarray must have active strings on both planes.")
+            wired.add(_positive_int(array, "NoOrientation2"))
+    native = {_positive_int(block, "NoOrient") for block in grouped["pvOrient"]}
+    if not wired or not wired <= native:
+        raise ValueError("Reconcile the wired NoOrientation IDs with the saved fixed planes before revising tilt.")
+    selected = declarations.get("tilt_planes", sorted(wired))
+    if (not isinstance(selected, list) or not selected or any(type(ident) is not int for ident in selected)
+            or len(selected) != len(set(selected)) or not set(selected) <= wired):
+        raise ValueError(f"Use declarations.tilt_planes with unique active NoOrient IDs from {sorted(wired)}.")
+    return set(selected)
 
 
 def _value(block, field):
@@ -76,7 +95,7 @@ def _ground_rows(plane, tables):
     plane["pitch_basis"] = "minimum native row spacing perpendicular to the collector axis"
 
 
-def _scene(blocks, grouped, state, planes, candidate):
+def _scene(blocks, grouped, state, planes, candidate, selected):
     if state.get("issue") or "pvShdTable" in grouped:
         raise ValueError(state.get("issue") or "Cannot revise tilt with a dependent native shading table.")
     if state["mode"] != "active":
@@ -105,6 +124,8 @@ def _scene(blocks, grouped, state, planes, candidate):
     slots = Counter()
     for block in collectors:
         ident = _positive_int(block, "NoOrient")
+        if ident not in planes:
+            raise ValueError(f"Collector references unknown NoOrient {ident}; reconcile the native scene first.")
         plane = planes[ident]
         width = _value(block, "LargShed")
         if width <= 0 or _value(block, "LongShed") <= 0:
@@ -123,8 +144,9 @@ def _scene(blocks, grouped, state, planes, candidate):
             slots[ident] = count * _positive_int(block, "NModInHeight") * _positive_int(block, "NModInWidth")
         elif count != 1 or width != plane.setdefault("collector_width_m", width):
             raise ValueError(f"Orientation {ident} requires a common slope length for all fixed tables.")
-        index = block.one("DInclin")[0]
-        candidate[index] = replace_value(candidate[index], f"{plane['tilt_deg']:.6f}")
+        if ident in selected:
+            index = block.one("DInclin")[0]
+            candidate[index] = replace_value(candidate[index], f"{plane['tilt_deg']:.6f}")
     if repeated:
         _check_installed_orientations(blocks, slots, {})
         if set(slots) != set(planes):
@@ -169,6 +191,11 @@ def prepare_geometry(store, record, lines, blocks, state, changes, handoff, sect
     if changes.keys() - {"scene_conflict_policy"} != {"tilt"} or changes.get("scene_conflict_policy", "block") != "block":
         raise ValueError("A fixed-scene revision requires only changes.tilt; azimuth and other inputs stay unchanged.")
     declarations = handoff["declarations"]
+    controlled = bool(CONTROLLED.intersection(declarations))
+    if controlled and (record.get("inverter_limit") or declarations.keys() & {
+            "template", "wiring", "orientations", "tilt", "tilt_deg", "plane_tilts", "roof_section"}):
+        raise ValueError("Tilt-only revision inherits the saved wiring and controls. Remove template, wiring, "
+                         "inverter_limit and competing angles; use changes.tilt and declarations.tilt_planes only.")
     mode = declarations.get("tilt_mode", "absolute")
     value = changes["tilt"]
     if mode not in ("absolute", "per_slope_increment") or not _number(value) or not -90 <= value <= 90:
@@ -183,6 +210,7 @@ def prepare_geometry(store, record, lines, blocks, state, changes, handoff, sect
     kinds = {block.one("FieldType")[1] for block in grouped["pvOrient"]}
     if kinds not in ({"Sheds"}, {"FixedPlane"}) or "pvDomeOrient" in grouped or "Sheds" in kinds and state["mode"] == "active":
         raise ValueError("Require ordinary fixed orientations or unlimited sheds, not mixed geometry.")
+    selected = _selected_planes(grouped, declarations)
     for block in grouped["pvOrient"]:
         ident = _positive_int(block, "NoOrient")
         if (ident in planes or block.one("Flags")[1] != "$00"
@@ -190,24 +218,29 @@ def prepare_geometry(store, record, lines, blocks, state, changes, handoff, sect
                 or "BaseSlope" in block.fields and _value(block, "BaseSlope") != 0):
             raise ValueError("Require distinct, fixed, non-averaged orientations on level bases.")
         source, azimuth = _value(block, "FieldTilt"), _value(block, "FieldAzim")
-        target = Decimal(str(value))
-        if mode == "per_slope_increment":
+        target = Decimal(str(value if ident in selected else source))
+        if ident in selected and mode == "per_slope_increment":
             target += Decimal(str(source))
         if not (0 <= source <= 90 and -180 <= azimuth <= 180 and 0 <= target <= 90 and target == round(target, 3)):
             raise ValueError(f"Orientation {ident}: require valid native angles and a tilt in [0, 90] at 0.001 degree precision.")
         plane = planes[ident] = dict(orientation_id=ident, source_tilt_deg=source, tilt_deg=float(target), azimuth_deg=azimuth)
         if "Sheds" in kinds:
             _shed(plane, _value(block, "Pitch"), _value(block, "CollectorWidth"), _positive_int(block, "NSheds"))
-        index = block.one("FieldTilt")[0]
-        candidate[index] = replace_value(candidate[index], f"{target:.3f}")
-    ground = _scene(blocks, grouped, state, planes, candidate) or "Sheds" in kinds
+        if ident in selected and target != Decimal(str(source)):
+            index = block.one("FieldTilt")[0]
+            candidate[index] = replace_value(candidate[index], f"{target:.3f}")
+    changed = {ident: plane for ident, plane in planes.items() if ident in selected
+               and plane["tilt_deg"] != plane["source_tilt_deg"]}
+    if controlled and not changed:
+        raise ValueError("Choose a different tilt for at least one selected active plane.")
+    ground = _scene(blocks, grouped, state, planes, candidate, changed) or "Sheds" in kinds
     sections = declarations.get("roof_sections")
     if ground:
         if section is not None or sections is not None:
             raise ValueError("Roof sections are not applicable to native fixed ground sheds.")
         name, status = "ground_geometry_check", "verified"
     else:
-        _roof(planes, sections, section, authorization)
+        _roof({ident: plane for ident, plane in planes.items() if ident in selected}, sections, section, authorization)
         name, status = "roof_section_check", "compliant"
     rows = list(planes.values())
     _match_handoff(handoff, rows, "source_tilt_deg")
@@ -220,8 +253,10 @@ def prepare_geometry(store, record, lines, blocks, state, changes, handoff, sect
         text = stage_limit(store, text, terminal)
         record["inverter_terminal"] = terminal
     record.update(scope=SCOPE, **{name: check})
+    if controlled:
+        check.update(selected_planes=sorted(selected), changed_planes=sorted(changed))
     record["changes"] = [{"field": f"orientations.{row['orientation_id']}.FieldTilt",
-                          "before": row["source_tilt_deg"], "after": row["tilt_deg"]} for row in check["planes"]]
+                          "before": row["source_tilt_deg"], "after": row["tilt_deg"]} for row in changed.values()]
     if section is not None:
         record["roof_section"] = deepcopy(section)
     if authorization:

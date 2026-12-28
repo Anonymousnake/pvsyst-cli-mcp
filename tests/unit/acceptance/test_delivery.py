@@ -7,8 +7,12 @@ import unittest
 from unittest.mock import patch
 
 from pvsyst_auto.engineering.economics import evaluate_economics
+from pvsyst_auto.workflows._handover_scope import verify_scope
+from pvsyst_auto.workflows._physical_checks import record_inverter_check
 from pvsyst_auto.workflows.bess_optimize import optimize_bess_sizing
 from pvsyst_auto.workflows.engineering_delivery import Inventory, build_delivery, engineering_documents
+from tests.unit.workflows import test_v099_handover as handover
+from tests.unit.workflows.test_v100_settlement import TERMS
 
 from .delivery_checks import assert_public_documents, assert_staged_pricing, assert_zero_bess
 
@@ -159,6 +163,62 @@ def handover_documents(blocked, **extra):
     identity = {"project": "Grove.PRJ", "variant": "VC1"}
     documents = engineering_documents(Inventory(None), identity, result, {}, [], {})
     return {name: json.loads(data) for name, data in documents.items()}
+
+
+class ReadinessTests(handover.HandoverFixture):
+    def test_one_readback_reuses_bound_channels_limits_and_settlement(self):
+        data = handover.annual(step=30)
+        self.bind(data)
+        definition = self.root / 'Models/Study.SFI'
+        definition.parent.mkdir()
+        definition.write_text('viEOutInv\nviE_Grid\nviTArray\n')
+        checksum = handover.digest(definition.read_bytes())
+        self.inventory.add('sfi', 'Models', definition.name, '.sfi', expected=checksum)
+        self.result.update(native_consumption_verified=True, owner_settlement=TERMS.copy(),
+                           wind_thermal_check={'status': 'verified', 'csv_sha256': handover.digest(data),
+                                               'wind_factor': 0, 'u_factor': 24, 'issues': []})
+        record_inverter_check(self.result, self.source, 2025, limit={'source': 'Test', 'max_active_kw': 2})
+        summary, documents, roles = self.export()
+        verify_scope(self.inventory, summary, documents)
+        readback = summary['readiness']
+        self.assertEqual(readback, json.loads(documents[handover.SCOPE])['readiness'])
+        self.assertNotIn(TERMS['source'], json.dumps(readback, allow_nan=False))
+        self.assertEqual(readback['replay']['inputs'], dict(project='Hill.PRJ', variant='VC2', sfi_name='Study.SFI',
+                                                           time_step='subhour', start_date='2025.01.01', end_date='2025.12.31'))
+        self.assertTrue(readback['revision']['dry_run'])
+        self.assertEqual(readback['revision']['spec']['source_variant'], 'VC2')
+        parity = readback['source_sfi_parity']
+        self.assertEqual((parity['run_binding'], parity['replay_comparison']), ('recorded_hashes', 'not_assessed'))
+        self.assertEqual((parity['sfi_sha256'], parity['csv_sha256']), (checksum, handover.digest(data)))
+        self.assertEqual(parity['units']['E_Grid'], 'Wh')
+        self.assertEqual(readback['ac_ceiling']['peak_kw'], roles['hourly_ac']['source_inverter_peak_kw'])
+        self.assertEqual(readback['ac_ceiling']['status'], summary['physical_checks']['inverter_output_check']['status'])
+        self.assertEqual(readback['thermal']['status'], 'verified')
+        self.assertEqual(readback['settlement']['annual'], roles['owner_settlement']['annual'])
+        self.assertEqual(readback['settlement']['status'], 'comparison_only')
+        self.assertFalse(readback['settlement']['native_settlement_verified'])
+        self.assertEqual(summary['owner_acceptance'], 'not_assessed')
+        readback['thermal']['status'] = 'changed'
+        with self.assertRaisesRegex(ValueError, 'Conflicting handover'):
+            verify_scope(self.inventory, summary, documents)
+
+    def test_incomplete_evidence_and_conflicts_cannot_become_acceptance(self):
+        self.bind(b'incomplete', bound=False)
+        self.result.update(status='completed', native_consumption_verified=True, package_complete=True,
+                           design_facts={'issues': [{'field': 'wiring_status'}, {'field': 'settlement_boundary'}]},
+                           wind_thermal_check={'status': 'verified', 'csv_sha256': handover.digest(b'foreign')})
+        summary, documents, _ = self.export()
+        verify_scope(self.inventory, summary, documents)
+        readback = summary['readiness']
+        self.assertEqual(readback['review']['status'], 'INCOMPLETE')
+        self.assertGreater(readback['review']['reserve_seconds'], 0)
+        self.assertGreater(readback['review']['reserve_actions'], 0)
+        self.assertEqual(readback['review']['conflict_stops'], ['settlement_boundary', 'wind_thermal_check', 'wiring_status'])
+        self.assertNotIn('sfi_name', readback['replay']['inputs'])
+        self.assertEqual(readback['source_sfi_parity']['run_binding'], 'unverified')
+        self.assertEqual(readback['thermal']['status'], 'unverified')
+        self.assertEqual(readback['settlement']['status'], 'not_assessed')
+        self.assertEqual(summary['recommendation'], 'withheld')
 
 
 class HandoverPrivacyTests(unittest.TestCase):

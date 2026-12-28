@@ -25,6 +25,65 @@ def _number(value):
     return type(value) is int or type(value) is float and math.isfinite(value)
 
 
+def readiness_summary(identity, result, roles, decision, definitions, bound):
+    """Project the already reconciled evidence, never a verdict on a future replay."""
+    from ._intake_records import TERM_FIELDS
+
+    hourly = roles["hourly_ac"]
+    checks = decision.get("physical_checks", {})
+    ceiling = checks.get("inverter_output_check", {})
+    thermal = checks.get("wind_thermal_check", {})
+    settlement = checks.get("owner_settlement_check", {})
+    definition = definitions[0] if len(definitions) == 1 else {}
+    source = hourly.get("source_sha256")
+    verified = bool(bound and source and definition and result.get("native_consumption_verified") is True)
+    reports = (result.get("design_facts"), get(result, "design_evidence", "source_report"))
+    conflicts = {name for name, check in (*roles.items(), *checks.items()) if check.get("binding_conflict")}
+    for report in reports:
+        unresolved = mapping(get(report, "decision_summary")).get("unresolved")
+        if isinstance(unresolved, list):
+            conflicts.update(field for field in TERM_FIELDS if field in unresolved)
+        for issue in _rows(mapping(report), "issues"):
+            field = mapping(issue).get("field")
+            if isinstance(field, str) and field in TERM_FIELDS:
+                conflicts.add(field)
+    replay = {"project": identity["project"], "variant": identity["variant"]}
+    if definition:
+        replay["sfi_name"] = definition["relative"].rsplit("/", 1)[-1]
+    if step := hourly.get("source_step_minutes"):
+        replay["time_step"] = "hour" if step == 60 else "subhour"
+    year = hourly.get("year", identity.get("year"))
+    if year:
+        replay.update(start_date=f"{year}.01.01", end_date=f"{year}.12.31")
+    missing = [key for key, value in (("hourly_ac", source), ("sfi", definition), ("year", year),
+                                        ("run_binding", verified)) if not value]
+    return {
+        "review": {"status": "INCOMPLETE", "conflict_stops": sorted(conflicts), "missing": missing,
+                   "reserve_seconds": 120, "reserve_actions": 1,
+                   "instruction": "Stop on conflicts. Reserve the last two minutes and one action for the receipt. "
+                                  "If time or session capacity runs out, record INCOMPLETE, even for a valid ZIP."},
+        "source_sfi_parity": {
+            "run_binding": "recorded_hashes" if verified else "unverified", "replay_comparison": "not_assessed",
+            "csv_sha256": source, "sfi_sha256": definition.get("sha256"),
+            "source_set": roles["sources"]["state"], "rows": hourly.get("source_rows"),
+            "units": {name: channel["unit"] for name, channel in hourly.get("channels", {}).items()},
+        },
+        "replay": {"inputs": replay, "requires": "Resolve missing evidence first. Verify both hashes, use the supplied SFI and a fresh csv_name. "
+                   "Compare matching channels, units and intervals before drawing conclusions."},
+        "revision": {"dry_run": True, "spec": {"source_project": identity["project"],
+                     "source_variant": identity["variant"], "year": year},
+                     "required": ["new_project", "new_variant", "objective", "nominal_dc_power_kw", "power_source", "changes"],
+                     "requires": "Choose a fresh .PRJ and unused variant. For roof tilt changes supply section evidence per plane."},
+        "ac_ceiling": {"status": ceiling.get("status", "not_assessed"), "peak_kw": hourly.get("source_inverter_peak_kw"),
+                       "max_active_kw": ceiling.get("max_active_kw"), "exceedance_count": ceiling.get("exceedance_count")},
+        "thermal": {"status": thermal.get("status", "not_assessed"), "u_factor": thermal.get("u_factor"),
+                    "wind_factor": thermal.get("wind_factor"), "temperature_available": "TArray" in hourly.get("channels", {})},
+        "roof_section": get(checks, "roof_section_check", "status") or "not_assessed",
+        "settlement": {"status": settlement.get("status", "not_assessed"),
+                       "native_settlement_verified": False, "annual": settlement.get("annual")},
+    }
+
+
 def _rows(record, key):
     rows = record.get(key)
     return rows if isinstance(rows, list) else []

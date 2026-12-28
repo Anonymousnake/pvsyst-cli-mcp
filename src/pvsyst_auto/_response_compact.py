@@ -17,6 +17,9 @@ _FRONT_KEYS: tuple[str, ...] = (
     "phase",
     "stage",
     "dry_run",
+    "native_started",
+    "safe_to_correct",
+    "run_identity",
     "component_created",
     "prepared",
     "native_consumption_verified",
@@ -90,6 +93,34 @@ _TAIL_KEYS: tuple[str, ...] = (
 
 _FRONT_SET = frozenset(_FRONT_KEYS)
 _TAIL_SET = frozenset(_TAIL_KEYS)
+
+
+def native_receipt(request: dict, result: dict) -> dict:
+    """Describe one attempt. An error or queued job alone cannot prove a launch."""
+    status = result.get("status")
+    job = result.get("job_status")
+    job_id = result.get("job_id") or request.get("job_id")
+    if isinstance(job_id, str) and job_id:
+        identity = {"job_id": job_id}
+    else:
+        identity = {key: request[key] for key in ("project", "variant", "csv_name", "pdf_name", "batch_params_name", "replay_zip",
+                                                   "new_project", "new_variant")
+                    if isinstance(request.get(key), str) and request[key]}
+        if type(request.get("year")) is int:
+            identity["year"] = request["year"]
+    preflight = job_id is None and not job and result.get("stage") == "preflight" and status in ("blocked", "ready", "intact")
+    outcome = result.get("result", {}) if job == "completed" else result
+    started = outcome.get("native_started")
+    if "native_started" not in outcome:
+        if outcome.get("status") in ("completed", "needs_review", "matched", "different") or any(
+            outcome.get(key) for key in ("report_error", "csv", "pdf", "batch_summary", "native_consumption_verified")
+        ):
+            started = True
+        elif preflight and not result.get("native_dispatched"):
+            started = False
+    safe = (preflight and status == "blocked" and started is False and not result.get("native_dispatched")
+            and result.get("safe_to_correct", True) is True)
+    return {"native_started": started, "run_identity": identity or None, "safe_to_correct": safe}
 
 
 def order_response_keys(payload: Any) -> Any:

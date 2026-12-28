@@ -376,6 +376,7 @@ def _result_files(inventory, result, project, variant, house, preview, context, 
                 raise ValueError("Only the generated house scene is a deliverable")
         required = role in ("csv", "sfi") or role == "pdf" and (not house or spec.get("report_pdf") is not False)
         expected = recorded_hash(meta.get("sha256"), get(result, "output_guards", role), get(result, "result_files", role),
+                                 get(preview, "output_guards", role) if role == "sfi" else None,
                                  get(result, "metrics", "sha256") if role == "csv" else None)
         if role == "csv":
             expected = recorded_hash(expected, get(result, "grid_export_limit", "observed", "csv_sha256"),

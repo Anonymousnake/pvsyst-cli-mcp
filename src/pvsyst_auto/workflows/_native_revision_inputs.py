@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 from datetime import datetime, timedelta
+import hashlib
 import io
 import json
 import math
@@ -117,6 +118,49 @@ def _hourly(data, run, year):
         expected += step
     if expected != end:
         raise ValueError("Incomplete native result")
+    return dict(zip(headers[1:], units[1:]))
+
+
+def sfi_definition(data, name):
+    """Read the actual native request, never substitute a preset for a delivered SFI."""
+    delivery_filename(name, ".SFI")
+    lines = [line.strip() for line in data.decode("utf-8-sig").splitlines()]
+    if not lines or lines[0] != "PVObject_=pvSimulFile" or lines[-1] != "End of TSimulFich":
+        raise ValueError("Invalid SFI output definition")
+    fields = {}
+    for line in lines[1:-1]:
+        key, _, value = line.partition("=")
+        key = key.strip().casefold()
+        if key in fields:
+            raise ValueError(f"Ambiguous SFI field: {key}")
+        fields[key] = value.strip()
+    variables = fields.get("varidentwr", "").removesuffix(",").split(",")
+    step = fields.get("typevalw", "").lower()
+    unit = {"uikW": "kW", "uiW": "W"}.get(fields.get("units", "").partition(",")[0])
+    if (step not in ("hour", "subhour") or not unit or fields.get("filenamewr") != "results.CSV"
+            or fields.get("separator") != "$003B" or fields.get("decimalsep") != "$002E"
+            or len(set(map(str.casefold, variables))) != len(variables)
+            or any(not re.fullmatch(r"vi[A-Za-z0-9_]+", variable) for variable in variables)):
+        raise ValueError("Require unambiguous SFI variables, hour/subhour time step and explicit W or kW units")
+    return {"name": name, "sha256": hashlib.sha256(data).hexdigest(), "variables": variables,
+            "time_step": step, "power_unit": unit}
+
+
+def check_sfi_columns(definition, units):
+    requested = {variable[2:].casefold() for variable in definition["variables"]}
+    if (not units or any(name.casefold() not in requested for name in units)
+            or any(name not in units for name in ("E_Grid", "EOutInv") if name.casefold() in requested)):
+        raise ValueError("SFI variables disagree with recorded CSV columns; check E_Grid and EOutInv")
+    for name in ("E_Grid", "EOutInv", "EArray", "IL_Pmax"):
+        if name in units and units[name] != definition["power_unit"]:
+            raise ValueError(f"SFI power unit disagrees with the recorded {name} unit")
+
+
+def require_completed_dispatch(response):
+    if (not isinstance(response, dict) or response.get("status") not in (None, "completed", "needs_review")
+            or response.get("returncode", 0) or response.get("exit_code", 0)
+            or response.get("pending") or response.get("uncertain")):
+        raise ValueError("Native run pending or uncertain; inspect the original execution, do not retry")
 
 
 def bind_outputs(inventory, run, identity):
@@ -126,24 +170,10 @@ def bind_outputs(inventory, run, identity):
     if inventory.workspace.bind("Models", artifacts["sfi"], ".SFI") != "Models/" + name:
         raise ValueError("Conflicting SFI filename")
     _, sfi = required(inventory, "sfi", "Models", name, ".SFI", definition["sha256"], capture=True)
-    lines = [line.strip() for line in sfi.decode("utf-8-sig").splitlines()]
+    observed = sfi_definition(sfi, name)
     variables = definition["variables"]
-    if (not isinstance(variables, list) or not variables
-            or any(not re.fullmatch(r"vi[A-Za-z0-9_]+", variable) for variable in variables)):
-        raise ValueError("Invalid native output variables")
-    expected = {"typevalw": "Hour", "varidentwr": ",".join(dict.fromkeys(variables)) + ",",
-                "filenamewr": "results.CSV", "separator": "$003B", "decimalsep": "$002E"}
-    if lines[0] != "PVObject_=pvSimulFile" or lines[-1] != "End of TSimulFich":
-        raise ValueError("Invalid native output definition")
-    observed = {}
-    for line in lines[1:-1]:
-        key, _, value = line.partition("=")
-        field = key.strip().casefold()
-        if field in expected:
-            if field in observed:
-                raise ValueError("Ambiguous native output definition")
-            observed[field] = value.strip()
-    if observed != expected:
+    if (not isinstance(variables, list) or observed["variables"] != list(dict.fromkeys(variables))
+            or observed["time_step"] != "hour" or definition.get("time_step", "hour") != "hour"):
         raise ValueError("Conflicting native output definition")
     required(inventory, "pdf", "Results", artifacts["pdf"], ".pdf", hashes["pdf"], prefix=8, check_prefix=_check_pdf)
     snap, data = required(inventory, "csv", "Results", artifacts["csv"], ".csv", hashes["csv"], capture=True)
@@ -155,8 +185,9 @@ def bind_outputs(inventory, run, identity):
                                 "Weather data": run["input_assets"]["meteo"]["name"]})
     if context != run["native_context"]:
         raise ValueError("Wrong recorded CSV context")
-    _hourly(data, run, identity["year"])
-    return context
+    units = _hourly(data, run, identity["year"])
+    return context, {**observed, "generic_reference": definition["generic_reference"],
+                     "columns": list(units), "units": units}
 
 
 def verify_run(store, inventory, manifest_name, run, identity, load_run):

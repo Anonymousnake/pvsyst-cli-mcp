@@ -2,6 +2,12 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.107.0 — Priced handovers and installed-project replay
+
+- Bundle signed hourly credits, monthly rates and annual totals with the handover. Check contractual pricing separately from native package completeness.
+- Replay a checked handover with its original SFI and units. Revise selected installed plane tilts without rebuilding the wiring or changing the source project.
+- Report correctable input errors together, distinguish uncertain runs from preflight stops and summarize review evidence in one readback.
+
 ## v0.106.0 — Signed equipment and physical inverter wiring
 
 - Bind module ratings to the ordered model and its units. Report missing evidence and unsupported declarations together, and use signed inverter ratings instead of defaults.

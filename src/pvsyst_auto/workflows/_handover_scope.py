@@ -7,7 +7,7 @@ import math
 
 from ._handover_constraints import compact_decision, physical_decision
 from ._handover_documents import encode, safe_evidence, selected
-from ._handover_evidence import review_documents
+from ._handover_evidence import readiness_summary, review_documents
 from ._handover_inputs import get, mapping, recorded_hash
 from ._handover_monthly import ac_schedules
 from ._owner_settlement import handover_settlement, settlement_periods
@@ -59,7 +59,8 @@ def _reference(label, *digests):
     try:
         checksum = recorded_hash(*digests)
     except ValueError:
-        return _role("missing", f"Resolve inconsistent or invalid {label} hashes and supply authorized originals separately.")
+        return {**_role("missing", f"Resolve inconsistent or invalid {label} hashes and supply authorized originals separately."),
+                "binding_conflict": True}
     if not checksum:
         return _role("missing", f"No bound {label}. Obtain permission and transfer originals with checksums separately.")
     return _role("reference_only", f"Only a recorded {label} digest. Transfer authorized originals separately and verify it.",
@@ -87,11 +88,14 @@ def _sources(result, csv_sha):
     if get(preview, "metrics", "year") not in (None, get(result, "metrics", "year")):
         same_run = False
     run_inputs = mapping(preview.get("inputs")) if same_run else {}
+
+    def original(assets):
+        station = get(assets, "weather_station_original", "sha256")
+        return station if station is not None else get(assets, "weather_source", "sha256")
+
     return {
         "original_weather": _reference("weather source", inputs.get("csv_name"),
-                                       get(result, "input_assets", "weather_source", "sha256"),
-                                       get(result, "inputs", "weather_source", "sha256"),
-                                       get(run_inputs, "weather_source", "sha256")),
+                                       original(result.get("input_assets")), original(result.get("inputs")), original(run_inputs)),
         "weather_provenance": _reference("weather manifest", inputs.get("weather_manifest_name"),
                                          get(result, "input_assets", "weather_manifest", "sha256"),
                                          get(result, "inputs", "weather_manifest", "sha256"),
@@ -235,12 +239,16 @@ def add_handover_scope(inventory, identity, result, spec, context, documents) ->
         inventory.document(name, path)
         roles[name] = _role("reference_only", projection["limitations"], _members(inventory, documents, name))
     missing = [name for name, role in roles.items() if role["state"] == "missing"]
+    definitions = _members(inventory, documents, "sfi")
+    snapshots = definitions or _members(inventory, documents, "sfi", binding="workspace_snapshot")
+    readiness = readiness_summary(public, result, roles, compact, snapshots, bound and bool(definitions))
     summary = {"owner_acceptance": "not_assessed", "document": _SCOPE, "missing": missing, "run_status": result.get("status"),
+               "readiness": readiness,
                **{name: roles[name]['state'] for name, path, schedule in schedules},
                "details": {name: roles[name]["reason"] for name in missing}, **compact}
     document = {
         "schema": "pvsyst.handover_scope.v1", "owner_acceptance": "not_assessed", "engineering_approval": "not_assessed",
-        "identity": public, **decision,
+        "identity": public, "readiness": readiness, **decision,
         "run_status": result.get("status"), "roles": roles, "missing": missing,
         "parameters": _parameters(result, spec, roles["monthly_ac"]),
         "material_scope": {
@@ -265,7 +273,7 @@ def verify_scope(inventory, summary, documents):
     scope = json.loads(documents[_SCOPE])
     if (scope.get("schema") != "pvsyst.handover_scope.v1" or scope.get("owner_acceptance") != "not_assessed"
             or scope.get("engineering_approval") != "not_assessed" or compact_decision(scope) != compact_decision(summary)
-            or any(scope.get(key) != summary.get(key) for key in ("run_status", "owner_acceptance", "missing"))):
+            or any(scope.get(key) != summary.get(key) for key in ("run_status", "owner_acceptance", "missing", "readiness"))):
         raise ValueError("Conflicting handover decisions")
     roles = scope["roles"]
     if _SUMMARY in documents and "physical_checks" in summary:

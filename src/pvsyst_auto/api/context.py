@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection
-from functools import wraps
+from functools import partial, wraps
 from importlib import import_module
 import inspect
 import json
@@ -15,7 +15,8 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from pvsyst_auto._response_compact import order_response_keys
+from pydantic import ValidationError
+from pvsyst_auto._response_compact import native_receipt, order_response_keys
 from pvsyst_auto.api._schema_compact import register_schema_resources
 from pvsyst_auto.api.runtime import ProjectServer, Runtime, ServerConfig, current_runtime
 from pvsyst_auto.native.cli import PVsystCLI, PVsystError, REPORT_PAGES, VAR_GROUPS
@@ -250,6 +251,9 @@ def build_server_instructions(active_tools: Collection[str] | None = None) -> st
     lines.append(f"   - For mutating tools whose schema declares a `dry_run` parameter{dry_note}, always preview with `dry_run=true` before executing `dry_run=false`.")
     if direct_writers := _any("pvsyst_build_sfi", "pvsyst_run_simulation"):
         lines.append("   - Direct writers without a `dry_run` parameter (" + ", ".join(f"`{t}`" for t in direct_writers) + ") write immediately; never overwrite existing projects/outputs and always pick fresh output filenames.")
+    if _any("pvsyst_run_simulation", "pvsyst_run_engineering_task"):
+        lines.append("   - Keep one receipt per run. Correct only rejected requests with native_started=false and safe_to_correct=true. Poll pending jobs by job_id only. Never repeat a failed or uncertain run.")
+        lines.append("   - Check handover_scope.readiness once. Stop on conflicting records. Reserve two minutes and one action for the final receipt; record INCOMPLETE if time or session capacity runs out.")
     lines.append("   - Consult on-demand resources `pvsyst://schemas/index` & `pvsyst://schemas/{schema_name}` (full nested sub-model JSON Schemas), `pvsyst://guide/workflows`, `pvsyst://guide/variables`, `pvsyst://workspace/projects`, `pvsyst://workspace/components`, and `pvsyst://workspace/results` for live workspace state, deep parameter schemas, SFI variables, and multi-step recipes.")
     return "\n".join(lines) + "\n"
 
@@ -294,7 +298,7 @@ For a documented hard inverter AC ceiling pass `inverter_limit` (total max_activ
 - `prepared`: project/weather files written; simulation not run yet.
 - `completed` (`native_consumption_verified=true`): PVsystCLI ran and passed output/unit/calendar checks.
 - `needs_review`: completed with caveats (e.g., `auto_from_components` sizing assumptions, weather shifts, or physical diagnostic anomalies).
-- `blocked` / `failed`: preflight or CLI failed; inspect `issues` and use a new output name on retry.
+- Replay or revision: correct all `issues` together only when `native_started=false` and `safe_to_correct=true`. Poll pending jobs by `job_id` only. Never repeat a failed or uncertain run.
 
 ## Handover & Recommendation Honesty
 - Greenfield ground or roof: request the inline ZIP with `spec.delivery_zip` on the original run; a successful simulation alone is not a package receipt.
@@ -648,15 +652,111 @@ def _tool_error(exc: Exception) -> ToolError:
     return ToolError(f"{type(exc).__name__}: {exc}")
 
 
+_REPLAY = "pvsyst_run_simulation"
+_REVISION = "pvsyst_run_engineering_task"
+_DESIGN = "pvsyst_simulate_design"
+
+
+class SimulationPreflightError(ValueError):
+    """Input rejected before native dispatch."""
+
+
+def simulation_preflight(check):
+    @wraps(check)
+    def validate(*args, **kwargs):
+        try:
+            return check(*args, **kwargs)
+        except _REPORTED_ERRORS as error:
+            raise SimulationPreflightError(str(_tool_error(error))) from error
+    return validate
+
+
+class _RequestError(ToolError):
+    """A JSON receipt on the existing MCP error channel."""
+
+
+def _blocked(request, issues):
+    result = {"status": "blocked", "stage": "preflight", "native_consumption_verified": False, "issues": issues}
+    return {**result, **native_receipt(request, result)}
+
+
+class _RequestServer(ProjectServer):
+    async def call_tool(self, name, arguments, context=None):
+        try:
+            return await super().call_tool(name, arguments, context)
+        except ToolError as error:
+            cause = error.__cause__
+            if isinstance(cause, _RequestError):
+                raise cause from None
+            if name not in (_REPLAY, _REVISION, _DESIGN) or not isinstance(arguments, dict) or not cause:
+                raise
+            request = arguments if name == _REPLAY else arguments.get("spec")
+            if not isinstance(request, dict):
+                request = {}
+            if isinstance(cause, ValidationError) and cause.title == name + "Arguments":
+                from pvsyst_auto.workflows._inspection_evidence import design_issues, replay_issues, revision_issues
+                issues = [{"field": ".".join(map(str, item["loc"])).removeprefix("spec."), "message": item["msg"]}
+                          for item in cause.errors(include_input=False, include_url=False)]
+                invalid = {row["field"] for row in issues}
+                if name == _REPLAY:
+                    workspace = self.runtime.config.workspace
+                    resolve = partial(workspace_file, workspace) if workspace else workspace_path
+                    valid = {key: value for key, value in request.items() if key not in invalid}
+                    extra = [] if "job_id" in request else replay_issues(valid, resolve)
+                else:
+                    extra = (revision_issues if name == _REVISION else design_issues)(request)
+                issues.extend(item for item in extra if item["field"] not in invalid)
+                result = _blocked(arguments if arguments.get("job_id") is not None else request, issues)
+            elif name != _DESIGN:
+                result = {"status": "uncertain", "issues": [{"field": "run", "message": str(cause)}]}
+                result.update(native_receipt(request, result))
+            else:
+                raise
+            raise ToolError(json.dumps(result, ensure_ascii=False)) from None
+
+
+def _checked_request(func, arguments):
+    from pvsyst_auto.workflows._inspection_evidence import design_issues, replay_issues, revision_issues
+
+    name = func.__name__
+    spec = arguments.get("spec")
+    if name == _DESIGN and arguments.get("job_id") is not None:
+        return func(**arguments)
+    if name == _REPLAY:
+        request = arguments
+        issues = [] if request.get("job_id") is not None else replay_issues(request, workspace_path)
+    elif spec is not None:
+        request = spec.model_dump(exclude_none=True, exclude_unset=True)
+        issues = (revision_issues if name == _REVISION else design_issues)(request)
+    else:
+        return func(**arguments)
+    if issues:
+        result = _blocked(request, issues)
+        if name == _REPLAY:
+            raise _RequestError(json.dumps(result, ensure_ascii=False))
+        return {**result, "dry_run": arguments.get("dry_run", True)}
+    try:
+        result = func(**arguments)
+    except SimulationPreflightError as error:
+        result = _blocked(request, [{"field": "simulation", "message": str(error)}])
+        raise _RequestError(json.dumps(result, ensure_ascii=False)) from None
+    if name != _DESIGN:
+        result = {**result, **native_receipt(request, result)}
+    return result
+
+
 def categorized_tool(meta: dict[str, Any] | None = None):
     """Label MCP descriptions without changing established wire-level tool names."""
     def register(func):
         category = TOOL_CATEGORY[func.__name__]
-        params = frozenset(name for name in inspect.signature(func).parameters if name != "ctx")
+        signature = inspect.signature(func)
+        params = frozenset(name for name in signature.parameters if name != "ctx")
 
         @wraps(func)
         def guarded(*args, **kwargs):
             try:
+                if func.__name__ in (_REPLAY, _REVISION, _DESIGN):
+                    return order_response_keys(_checked_request(func, signature.bind(*args, **kwargs).arguments))
                 return order_response_keys(func(*args, **kwargs))
             except _REPORTED_ERRORS as exc:
                 raise _tool_error(exc) from None
@@ -672,7 +772,7 @@ def _build_server(tool_groups: str | None, runtime: Runtime | None) -> ProjectSe
     groups = resolve_tool_groups(tool_groups)
     names = tool_names_for_groups(groups)
     modules = [import_module(f".{mod}", __package__) for mod in import_modules_for_groups(groups)]
-    server = ProjectServer(build_server_instructions(names), runtime, groups)
+    server = _RequestServer(build_server_instructions(names), runtime, groups)
     register_guidance(server, active_tools=names, runtime=runtime)
     for name in sorted(names):
         owners = [vars(module)[name] for module in modules if name in vars(module)

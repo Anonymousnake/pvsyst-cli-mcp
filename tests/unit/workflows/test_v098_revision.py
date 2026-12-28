@@ -19,9 +19,10 @@ from pvsyst_auto.engineering.comparison import build_project_handoff
 from pvsyst_auto.native.inputs import build_sfi
 from pvsyst_auto.project.synthesize import synthesize_project_and_variant
 from pvsyst_auto.project.variants import VariantStore
+from pvsyst_auto.replay import check_archive
 from pvsyst_auto.results import fingerprint
 from pvsyst_auto.workflows import _native_revision as native
-from pvsyst_auto.workflows.revision import export_engineering_delivery, run_engineering_task
+from pvsyst_auto.workflows.revision import export_engineering_delivery, load_engineering_run, run_engineering_task
 from tests._fixtures import FakeCliBase, init_workspace
 
 
@@ -162,6 +163,83 @@ class NativeRevisionTests(unittest.TestCase):
                                                n_string_ch=3, n_inv_mppt=3, pnom_ac_in_mppt=6.0)
         for filename, key in (("Single.PRJ", "prj_text"), ("Single.VC0", "vc0_text")):
             (self.root / "Projects" / filename).write_bytes(model[key].encode())
+
+    def _controlled(self, **options):
+        request = dict(source_project="Lab.PRJ", source_variant="VC4", new_project="Study.PRJ", new_variant="VC2",
+                       year=2024, nominal_dc_power_kw=18, objective="Test installed tilts", power_source="Schedule",
+                       changes={"tilt": 2}, sensitivity_authorization="Owner study 4", dry_run=False,
+                       declarations={"tilt_mode": "per_slope_increment", "tilt_planes": [1], "sfi_name": "hour.SFI",
+                                     "sfi_sha256": self.run["output_definition"]["sha256"]})
+        return run_engineering_task(_OfflineRevision(self.root), self.store, **{**request, **options})
+
+    def test_installed_shared_tilt_uses_exact_delivered_sfi_and_readback(self):
+        self.assertEqual(self._export(dry_run=False)["status"], "created")
+        checked = check_archive(self.output)
+        self.assertEqual(checked["status"], "intact", checked)
+        self.assertEqual(checked["output_definition"]["columns"], COLUMNS)
+        self.assertEqual(checked["output_definition"]["sha256"], self.run["output_definition"]["sha256"])
+        original = self.target.read_bytes()
+        with patch("pvsyst_auto.workflows.revision.build_sfi", side_effect=AssertionError("do not regenerate")):
+            result = self._controlled()
+        self.assertTrue(result["native_consumption_verified"], result.get("error") or result["issues"])
+        self.assertEqual(self.target.read_bytes(), original)
+        self.assertEqual(result["artifacts"]["sfi"], self.run["artifacts"]["sfi"])
+        self.assertEqual(result["output_definition"]["units"]["EOutInv"], "kW")
+        check = result["roof_section_check"]
+        self.assertEqual(check["changed_planes"], [1])
+        plane, = check["planes"]
+        self.assertEqual(plane["native_tilt_deg"], plane["source_tilt_deg"] + 2)
+        self.assertTrue(check["readback_verified"])
+        revised = (self.root / "Projects/Study.VC2").read_bytes()
+        self.assertIn(b"PowerSharingInverterId=1", revised)
+        self.assertEqual([line for line in original.splitlines() if b"FieldTilt=" not in line],
+                         [line for line in revised.splitlines() if b"FieldTilt=" not in line])
+        manifest = Path(result["artifacts"]["manifest"]).name
+        self.assertEqual(load_engineering_run(self.store, manifest)["changes"], result["changes"])
+        Path(result["artifacts"]["sfi"]).write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "SFI"):
+            load_engineering_run(self.store, manifest)
+
+    def test_controlled_ground_and_roof_select_only_declared_wired_planes(self):
+        arrays = [dict(subarray_id=ident, orientation_id=ident, pan_name="Cell.PAN", ond_name="Unit.OND",
+                       n_mod_serie=12, n_string_ch=ident, n_inverter=1, n_inv_mppt=ident,
+                       independent_mppt=True, power_sharing_inverter_id=1, pnom_ac_in_mppt=6) for ident in (1, 2)]
+        for kind, selected in (("Roof", [2]), ("Ground", [1, 2])):
+            with self.subTest(kind=kind):
+                planes = [dict(id=1, tilt_deg=20, azimuth_deg=-90), dict(id=2, tilt_deg=28, azimuth_deg=90)]
+                if kind == "Ground":
+                    for plane in planes:
+                        plane.update(field_type="Sheds", pitch_m=5, collector_width_m=2, shed_count=2)
+                model = synthesize_project_and_variant(self.store, site_name="Plain.SIT", met_name="Station.MET",
+                                                       orientations=planes, subarrays=arrays)
+                for suffix in ("prj", "vc0"):
+                    (self.root / "Projects" / f"{kind}.{suffix.upper()}").write_bytes(model[suffix + "_text"].encode())
+                declarations = {"tilt_mode": "per_slope_increment", "tilt_planes": selected, "sfi_name": "hour.SFI"}
+                result = self._controlled(source_project=kind + ".PRJ", source_variant="VC0",
+                                          new_project=kind + "Study.PRJ", declarations=declarations)
+                self.assertTrue(result["native_consumption_verified"], result.get("error") or result["issues"])
+                check = result["roof_section_check" if kind == "Roof" else "ground_geometry_check"]
+                self.assertEqual(check["changed_planes"], selected)
+                self.assertEqual([row["native_tilt_deg"] for row in check["planes"]], [20 if kind == "Roof" else 22, 30])
+                self.assertEqual(len(result["changes"]), len(selected))
+
+    def test_controlled_tilt_rejects_conflicts_and_missing_sfi_without_touching_source(self):
+        before = self.store.inspect_project("Lab.PRJ")["files"]
+        requests = [{"changes": {"tilt": 2, "losses": {"UFactor": 20}}}, {"changes": {"azimuth": 5}},
+                    {"declarations": {"tilt_planes": [1], "template": "Base.PRJ", "wiring": {}}},
+                    {"declarations": {"sfi_name": "absent.SFI"}},
+                    {"declarations": {"sfi_name": "hour.SFI", "sfi_sha256": "0" * 64}}]
+        requests.extend({"declarations": {"tilt_planes": planes}} for planes in ([1, 2], [1, 1], [], [True]))
+        with patch.object(_OfflineRevision, "run_simulation") as dispatch:
+            for options in requests:
+                with self.subTest(options=options):
+                    result = self._controlled(**options)
+                    self.assertEqual(result["status"], "blocked")
+                    self.assertEqual(len(result["issues"]), 1)
+                    self.assertTrue(result["safe_to_correct"])
+            dispatch.assert_not_called()
+        self.assertEqual(self.store.inspect_project("Lab.PRJ")["files"], before)
+        self.assertFalse((self.root / "Projects/Study.PRJ").exists())
 
     def test_fixed_plane_sensitivity_exports_settlement_without_approval(self):
         self._single_plane()

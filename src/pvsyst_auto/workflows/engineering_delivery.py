@@ -14,6 +14,7 @@ from ._shard_delivery import build_shard_delivery_documents
 from ._handover_files import AssetChanged, Workspace, delivery_filename
 from ._handover_inputs import Inventory, collect_run, collect_shards
 from ._handover_scope import add_handover_scope, eligible_greenfield, verify_scope
+from ._owner_settlement import contractual_manifest, settlement_export
 
 
 GREENFIELD_PACKAGE_FLAGS = {"package_kind": "greenfield_engineering_delivery", "replay_cli_supported": False}
@@ -42,7 +43,14 @@ def _manifest(inventory, identity, external, context, result, members):
     }
 
 
+def settlement_inventory(manifest):
+    check = manifest.get('physical_checks', {}).get('owner_settlement_check')
+    sums = {entry['relative']: entry['sha256'] for entry in manifest['files']}
+    return contractual_manifest(check, sums)
+
+
 def _write_archive(workspace, inventory, parent, directory, name, documents, manifest):
+    manifest.update(settlement_inventory(manifest))
     assets = [snap for snap, archive in inventory.snapshots.values() if archive]
     with workspace.staging(parent, directory) as (stage, stream):
         with ZipFile(stream, "w", compression=ZIP_DEFLATED, compresslevel=6, allowZip64=True) as archive:
@@ -119,7 +127,7 @@ def build_delivery(store, *, result: dict, spec: dict, filename: str, dry_run: b
     filename = delivery_filename(filename, ".zip")
     output = f"Results/{filename}"
     response = {**GREENFIELD_PACKAGE_FLAGS, "status": "blocked", "dry_run": dry_run, "artifact": None, "planned_artifact": output,
-                "package_complete": False, "issues": []}
+                "package_complete": False, "contractual_complete": False, "issues": []}
     if (result.get("dry_run") is True or result.get("status") not in ("completed", "needs_review")
             or (result.get("stage") or result.get("phase")) not in (None, "completed")):
         response["issues"].append("A completed high-level execution result is required")
@@ -127,9 +135,11 @@ def build_delivery(store, *, result: dict, spec: dict, filename: str, dry_run: b
     workspace = Workspace(store.workspace)
     inventory = Inventory(workspace)
     try:
-        with getattr(store, "lock", nullcontext()), workspace.directory("Results") as (parent, directory):
+        with (getattr(store, "lock", nullcontext()), workspace.directory("Results") as (parent, directory),
+              settlement_export(workspace.root) as bind_pricing):
             inspect_layout(workspace.root)
             workspace.require_new(parent, directory, filename)
+            bind_pricing(result, spec)
             identity, external, context, docs, shard_index = _collect(inventory, result, spec)
             docs.update(comparison_documents(inventory, identity, comparison))
             handover_scope = None
@@ -154,6 +164,7 @@ def build_delivery(store, *, result: dict, spec: dict, filename: str, dry_run: b
             if shard_index is not None:
                 manifest["shard_index"] = shard_index.to_dict()
             if dry_run:
+                manifest.update(settlement_inventory(manifest))
                 encode(manifest)
                 for snap, _ in inventory.snapshots.values():
                     workspace.scan(snap.relative, expected=snap)

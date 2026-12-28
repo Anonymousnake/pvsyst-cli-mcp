@@ -35,8 +35,9 @@ def _documents(inventory, identity, result, context):
         "# Native PVsyst revision handover\n\n"
         f"Verify SHA256SUMS, extract into an empty workspace and open Projects/{identity['project']} "
         f"in PVsyst (CLI version {result['cli_version']}). Select {identity['variant']} for "
-        f"simulation year {identity['year']}. Use the included Models output definition.\n\n"
-        "This is not a Python replay package. Only archive copies of absolute native weather "
+        f"simulation year {identity['year']}. Use the included Models SFI unchanged.\n\n"
+        "For a checked native rerun, pass the Results ZIP as replay_zip to pvsyst_run_simulation, "
+        "then add a fresh csv_name. This is not a replay.json revision bundle. Only archive copies of absolute native weather "
         "source references may be shortened to filenames. The original run manifest and raw "
         "weather source are not included. See manifest.json for the original hashes and changes.\n\n"
         f"Recorded run status: {result['status']}. Review engineering/handover_scope.json before use. "
@@ -165,7 +166,7 @@ def export_native_revision(store, *, manifest_name, output_name, dry_run, load_r
             issue = "Require one completed, verified engineering revision with a bound native year and local dependencies"
             run, identity = read_run(inventory, manifest_name)
             issue = "Verify the recorded SFI, PDF and complete hourly CSV, including project, variant, weather and year"
-            context = bind_outputs(inventory, run, identity)
+            context, definition = bind_outputs(inventory, run, identity)
             issue = ("Check the saved fixed-grid inputs, all working variants, workspace PAN/OND, SIT/MET and unique "
                      "weather NomFSource; unbound dependencies, scenes and loads are unsupported")
             result = verify_run(store, inventory, manifest_name, run, identity, load_run)
@@ -177,7 +178,8 @@ def export_native_revision(store, *, manifest_name, output_name, dry_run, load_r
                 "review_required": "needs_review" in (result["status"], result["input_handoff"]["status"]),
                 **compact_decision(scope),
                 "native_consumption_verified": True, "package_complete": True, "missing_required": [],
-                "native_csv_context": context, "handover_scope": scope, "coverage": inventory.coverage,
+                "native_csv_context": context, "output_definition": definition,
+                "handover_scope": scope, "coverage": inventory.coverage,
                 "files": _members(inventory, documents), "checksum_file": "SHA256SUMS",
                 "checksum_scope": "All files including manifest.json except SHA256SUMS; directory entries excluded.",
             }

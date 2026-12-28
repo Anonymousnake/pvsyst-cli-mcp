@@ -355,7 +355,7 @@ class HourlyHandoverTests(HandoverFixture):
         def bind_outputs(inventory, run, identity):
             inventory.add("csv", "Results", "Study.csv", ".csv", expected=digest(self.data))
             inventory.add("working_project", "Projects", "Hill.PRJ", ".PRJ", expected=digest(b"synthetic project"))
-            return CONTEXT
+            return CONTEXT, {"name": "Study.SFI"}
 
         def delivery(dry_run):
             return _native_revision.export_native_revision(SimpleNamespace(workspace=self.root), manifest_name="Run.json",

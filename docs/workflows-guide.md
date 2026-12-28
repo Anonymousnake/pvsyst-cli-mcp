@@ -213,6 +213,10 @@ Year;Month;Day;Hour;GHI;Tamb;DHI
 
 `owner_settlement_check` 仅用于纯光伏并网的算术核对。令 `P` 为一小时内从逆变器端有符号电量求得的平均 kW，`F = max(P, 0)`，损耗率为 `f`。`forward_linear` 扣 `f × F`；`forward_squared` 扣 `f × F² / reference_kw`；`signed_squared` 扣 `f × P² / reference_kw`，反向时也有损耗。平方模型必须明确基准功率。每小时从 `P` 扣去上述损耗和连续服务功率，保留负值；不从 `E_Grid` 重复扣减。原生并网端减算术对照为正表示原生值更高。
 
+合同计价：在 `owner_settlement.tariff` 中填写 `account`、`year`、三字母 `currency` 和 12 个不重复的 `months`。每月给出 `month` 和 `rate_per_kwh`，或覆盖 0–24 时的 `periods`，或末档不限量的 `tiers`。也可在 `design_sources` 提供 `Invoice.txt` 和 `Bands.csv`，或在条款来源明确引用 `UserData/Invoice.txt` 与 `UserData/Bands.csv`。修订导出可传 `tariff` 或 `settlement_sources`。表格与条款冲突时先更正，不能用外置表格代替包内结算表。
+
+只转交一个 ZIP 时，核对 `contractual_complete` 和 `priced_artifacts` 中逐时、月度、年度三个 CSV 的名称与 SHA-256。先加总未舍入金额，再分别按月和全年舍入到分（中点取偶），不累加已显示的月金额。`package_complete` 不代表合同齐备或业主已签收。
+
 通过来源和时序复核后，原生交付包另附 `engineering/owner_settlement.csv`，月度及年度对照见 `engineering/handover_scope.json`。原生表不变。即使差额为零，也不表示 PVsyst 已实现合同条款；保留复核要求，不据此签收、选型、报价或施工。资料不完整时不生成确定的结算量。
 
 ### 计量对比
@@ -253,6 +257,12 @@ Year;Month;Day;Hour;GHI;Tamb;DHI
 `outages` 和 `curtailment` 分别声明停机、限电时段的处理方式：`none` 表示没有此类事件，`included` 表示保留，`excluded` 需要实际的质量筛选记录，未核实则用 `unknown`。`field_validation` 返回有效覆盖率、逐月有符号偏差、nRMSE 及判定原因。偏差以实测为基准，正值表示仿真偏高。只有计量边界匹配、气象为同期实测、仿真覆盖完整自然年、每月有有效配对且缺口与事件处理可解释，才可得到 `assessed`。`descriptive_only` 仅描述配对样本；没有有效配对为 `not_assessed`。年度偏差为空时不能用配对样本偏差代替。上述状态不代表独立认证，账单结算结果也不能提升现场验证等级。
 
 ### MCP 客户端检查
+
+收件复算：将原生交付 ZIP 放入 `Results`，先单独传 `replay_zip="Plant.zip"` 给 `pvsyst_run_simulation`，核对返回的项目、SFI 哈希、变量、步长和单位；再加新的 `csv_name="Check.csv"` 在隔离工作区复算。`matched` 允许 W/kW 换算；`exact_match` 要求所有列、单位和值一致。无 `EOutInv` 时不能判断逆变器是否超限。
+
+只改倾角：在独立工作区打开交付工程，用 `pvsyst_run_engineering_task` 从 `Plant.PRJ` 的 `VC0` 新建 `Study.PRJ` 的 `VC1`，先 `dry_run=true`。沿用 `tilt_revision_inputs`，补齐功率、来源和目的；`changes.tilt=2` 配 `declarations.tilt_mode="per_slope_increment"`，按接线的 `NoOrient` 选择 `tilt_planes`。地面阵列核对原排距，屋面按编号提供 `roof_sections` 或明确的 `sensitivity_authorization`，不重填模板或接线。
+
+仅在 `native_started=false` 且 `safe_to_correct=true` 时一次修正所有输入问题。待处理任务只按 `job_id` 查询；执行失败或状态不明时不要重跑。检查 `handover_scope.readiness`，遇到冲突即停止，证据或时间不足记为 `INCOMPLETE`。
 
 `pvsyst_capabilities` 查询仿真命令用 `command="run-simulation"`。`pvsyst_run_simulation` 的日期用点分隔，例如 `start_date="2025.01.01"`、`end_date="2025.12.31"`。以下示例适用本次验证的 Python MCP SDK 2.2.0，`session` 已初始化，超时传数值秒。
 
@@ -339,7 +349,7 @@ async def check_design(session, spec):
 
 固定支架改倾角时，`changes.tilt` 默认是绝对角度。逐坡增加 2° 应传 `changes={"tilt": 2}` 和 `declarations={"tilt_mode": "per_slope_increment"}`；各坡方位角保持不变。地面排架按原生排距和斜面宽度核查，不填屋面断面。多坡屋面须用 `declarations.roof_sections` 按原生 `NoOrient` 编号（字符串键）逐坡提供断面，不能共用一个断面。资料不全时，仅在有明确 `sensitivity_authorization` 的情况下做独立灵敏度分析，不据此批准施工、报价或推荐方案。
 
-2. `pvsyst_run_engineering_task(..., dry_run=True/False)` 克隆并运行修订（支持既有电站的 `.PAN`/`.OND` 替换、重配组串/MPPT、DC/AC 线缆、MV/HV 变压器、双面/老化改型、`scene_conflict_policy` 及 `compare_with_baseline` 基线 A/B 对比；`nominal_dc_power_kw` 须显式声明；失败时现场保留在工作区，需换新 `new_project` 重试）。
+2. `pvsyst_run_engineering_task(..., dry_run=True/False)` 克隆并运行修订（支持既有电站的 `.PAN`/`.OND` 替换、重配组串/MPPT、DC/AC 线缆、MV/HV 变压器、双面/老化改型、`scene_conflict_policy` 及 `compare_with_baseline` 基线 A/B 对比；`nominal_dc_power_kw` 须显式声明；失败时保留现场，先核实执行状态，不要自动重试）。
 新建项目的 `spec.delivery_zip` 提供 `manifest.json` 和原生文件（PRJ/VCi、SIT/MET、CSV），不含 `replay.json`；按清单在 PVsyst 中打开工程。
 
 3. 仅对已完成的 `pvsyst_run_engineering_task` 修订，使用其清单调用 `pvsyst_export_engineering_delivery(manifest_name=..., output_name=..., dry_run=True)`，核对后再以 `dry_run=False` 打包。默认方式保留历史文件原字节和 `replay.json`，供 `python -m pvsyst_auto.replay` 使用。若气象来源是必须改写的绝对路径，默认方式会停止，不会自动换成交付副本。此工具不用于补打新建地面或屋面项目的交付包。
@@ -369,7 +379,7 @@ async def check_design(session, spec):
   ```sh
   python -m pip install build
   python -m build
-  python -m pip install dist/pvsyst_cli_mcp-0.106.0-cp310-abi3-win_amd64.whl
+  python -m pip install dist/pvsyst_cli_mcp-0.107.0-cp310-abi3-win_amd64.whl
   python scripts/ci_checks.py --workers auto --report dist/ci-report.json
   python scripts/run_tests.py --suite unit --exclude-ci-checks --workers auto --timings 10
   ```
