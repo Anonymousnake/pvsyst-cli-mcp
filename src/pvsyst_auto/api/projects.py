@@ -347,6 +347,36 @@ def pvsyst_update_component(
     )
 
 
+def _extraction_conflicts(draft, declarations, sources, dry_run):
+    from pvsyst_auto.components.source_binding import _normalize_unit
+
+    conflicts = []
+    preview_warnings = []
+    metadata = draft.get("metadata", {})
+    topology = metadata.get("topology") or {}
+    if draft["status"] == "ambiguous_model":
+        conflicts.append({"field": "model", "message": "Select an unambiguous datasheet model"})
+    if topology.get("status") == "ambiguous":
+        conflicts.append({"field": "NbInputs", "message": "; ".join(topology["issues"])})
+    for field in metadata.get("ambiguous_fields", []):
+        conflicts.append({"field": field, "message": "Resolve conflicting or ambiguous datasheet evidence before synthesis"})
+    ratings = {**metadata.get("derived_fields", {}), **draft.get("extracted_fields", {})}
+    for item in declarations:
+        field = item["field"]
+        rating = ratings.get(field)
+        if not rating or (item["value"] == rating["value"] and _normalize_unit(item["unit"]) == _normalize_unit(rating["unit"])):
+            continue
+        source = sources.get(item["source_id"], {})
+        issue = {"field": field, "message": f"Declaration conflicts with the extracted {field} rating "
+                 f"({rating['value']} {rating['unit']}); reconcile the sources before building"}
+        if (dry_run and source.get("kind") == "manufacturer" and field == "NbMPPT"
+                and not topology and metadata.get("inferred_total_idc_max_a") is not None):
+            preview_warnings.append(issue)
+        else:
+            conflicts.append(issue)
+    return conflicts, preview_warnings
+
+
 @categorized_tool()
 def pvsyst_build_sourced_component(
     component_type: Literal["PAN", "OND", "BTR"], new_name: StrictStr,
@@ -371,13 +401,13 @@ def pvsyst_build_sourced_component(
     low_light_200_rel_eff_pct, calibrate_mu_gamma), OND (thermal_derating), and BTR
     (capa_courant_points, capa_temper_points, nb_cycle_max_points, soc_min/max, temp_min_charge/disch_c,
     peukert_coeff, activ_e_res_int)."""
-    from pvsyst_auto.components.builder import build_sourced_component
+    from pvsyst_auto.components.builder import _component_preflight, build_sourced_component
     src_dump = {key: entry.model_dump(exclude_none=True) for key, entry in sources.items()} if sources else {}
     decl_dump = [entry.model_dump(exclude_none=True) for entry in declarations] if declarations else []
     extract_meta: dict[str, Any] | None = None
     derived_idc_max: tuple[float, str] | None = None
     if datasheet_text is not None or datasheet_name is not None:
-        from pvsyst_auto.components.datasheet_extract import extract_datasheet_draft
+        from pvsyst_auto.components.datasheet_extract import _REQUIRED_FIELDS, extract_datasheet_draft
         from pvsyst_auto.project.paths import workspace_file
         ds_path = None
         if datasheet_name is not None:
@@ -398,31 +428,48 @@ def pvsyst_build_sourced_component(
             "physics_issues": draft.get("physics_issues", []),
             **({k: draft[k] for k in ("selected_model_column", "ambiguities", "missing_bindable_fields") if k in draft}),
         }
-        if draft["status"] in ("needs_ocr_or_vision", "ambiguous_model", "incomplete_citations") and not decl_dump:
+        if draft["status"] == "needs_ocr_or_vision" and not decl_dump:
             return draft
+        conflicts, preview_warnings = _extraction_conflicts(draft, decl_dump, src_dump, dry_run)
         for sk, sv in (draft.get("sources") or {}).items():
-            src_dump.setdefault(sk, sv)
+            if sk in src_dump and src_dump[sk] != sv:
+                conflicts.append({"field": "sources." + sk, "message": "Use a separate ID for explicit sources; "
+                                  "the extracted source cannot be replaced."})
+            src_dump[sk] = sv
+        if component_type == "PAN":
+            from pvsyst_auto.components._citation_spans import pan_header_declarations
+
+            draft["declarations"].extend(pan_header_declarations(draft))
         existing_fields = {d["field"] for d in decl_dump}
         for d in draft.get("declarations") or []:
             if d["field"] not in existing_fields:
                 decl_dump.append(d)
         declared = {entry["field"] for entry in decl_dump}
-        missing = [key for key in draft.get("missing_required_fields") or [] if key not in declared]
-        if draft["status"] == "incomplete" and missing:
-            return {
-                "status": "blocked", "component_created": False, "dry_run": dry_run,
-                "issues": [f"Datasheet extraction is missing required {component_type} field(s): "
-                           f"{', '.join(missing)}. Supply complete datasheet_text or pass explicit declarations."],
-                "next_step": "Provide the missing required fields via declarations or complete datasheet_text "
-                             "before building the component.",
-                "datasheet_extraction": extract_meta, "extracted_fields": draft.get("extracted_fields", {}),
-                "missing_required_fields": missing,
-            }
-        if cell_technology == "auto" and (draft.get("metadata") or {}).get("cell_technology"):
-            cell_technology = draft["metadata"]["cell_technology"]
+        if conflicts or draft.get("missing_required_fields") or existing_fields or advanced_physics:
+            binding, details = _component_preflight(
+                component_type, template_name, manufacturer, model, src_dump, decl_dump, advanced_physics,
+                required=(*_REQUIRED_FIELDS[component_type], *draft.get("missing_required_fields", [])),
+                conflicts=conflicts,
+            )
+            if details:
+                issues = binding["issues"]
+                missing = details.get("missing_required_fields", [])
+                if missing and len(issues) == 1:
+                    issues = [issues[0]["message"]]
+                return {
+                    "status": "blocked", "stage": "preflight", "component_created": False, "dry_run": dry_run,
+                    "issues": issues, "warnings": binding["warnings"], "provenance": binding["provenance"],
+                    "datasheet_extraction": extract_meta, "extracted_fields": draft.get("extracted_fields", {}),
+                    **details,
+                }
+            if draft.get("missing_required_fields"):
+                extract_meta["resolved_by_declarations"] = draft["missing_required_fields"]
+        detected_tech = (draft.get("metadata") or {}).get("cell_technology")
+        if cell_technology == "auto" and detected_tech in ("perc", "topcon", "hjt", "ibc", "cdte"):
+            cell_technology = detected_tech
         if chemistry is None and (draft.get("metadata") or {}).get("chemistry") in ("LFP", "NMC"):
             chemistry = draft["metadata"]["chemistry"]
-        if component_type == "OND" and not template_name and "IDCMax" not in declared:
+        if component_type == "OND" and not template_name and "IDCMax" not in declared and "NbMPPT" not in existing_fields:
             meta = draft.get("metadata") or {}
             inferred = meta.get("inferred_total_idc_max_a")
             per_mppt = meta.get("max_input_current_per_mppt_a")
@@ -440,7 +487,10 @@ def pvsyst_build_sourced_component(
                 derived_idc_max = (round(float(inferred), 2), reason)
     eff_chemistry = chemistry or "LFP"
     if not src_dump or not decl_dump:
-        raise ValueError("Provide sources + declarations, or pass datasheet_text / datasheet_name to extract them")
+        binding, details = _component_preflight(component_type, template_name, manufacturer, model, src_dump,
+                                               decl_dump, advanced_physics)
+        return {"status": "blocked", "stage": "preflight", "component_created": False, "dry_run": dry_run,
+                "issues": binding["issues"], "warnings": binding["warnings"], **details}
     res = build_sourced_component(
         components(),
         component_type=component_type,
@@ -462,6 +512,7 @@ def pvsyst_build_sourced_component(
     )
     if extract_meta is not None:
         res["datasheet_extraction"] = extract_meta
+        res["warnings"].extend(preview_warnings)
     return res
 
 

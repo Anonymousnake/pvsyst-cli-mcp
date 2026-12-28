@@ -278,8 +278,8 @@ def synthesize_circuit_and_subarrays(subarrays: list[dict], *, default_pan: str 
         if sub["power_sharing_inverter_id"] >= 0:
             shared_groups[sub["power_sharing_inverter_id"]].append(sub)
     for gid, members in shared_groups.items():
-        if len(members) < 2:
-            raise ValueError(f"PowerSharingInverterId={gid} requires at least two member subarrays")
+        if len(members) == 1 and members[0]["n_inv_mppt"] < 2 * members[0]["n_inverter"]:
+            raise ValueError(f"PowerSharingInverterId={gid} requires at least two independent MPPTs per inverter")
         if len({m["ond_name"].casefold() for m in members}) != 1:
             raise ValueError(f"PowerSharingInverterId={gid} members must share the same OND inverter")
         if len({m["n_inverter"] for m in members}) != 1:
@@ -296,7 +296,7 @@ def synthesize_circuit_and_subarrays(subarrays: list[dict], *, default_pan: str 
     emitted_groups: set[int] = set()
     for sub in normalized:
         gid = sub["power_sharing_inverter_id"]
-        if gid >= 0:
+        if gid >= 0 and len(shared_groups[gid]) > 1:
             if gid in emitted_groups:
                 continue
             emitted_groups.add(gid)

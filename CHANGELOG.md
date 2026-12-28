@@ -2,6 +2,12 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.106.0 — Signed equipment and physical inverter wiring
+
+- Bind module ratings to the ordered model and its units. Report missing evidence and unsupported declarations together, and use signed inverter ratings instead of defaults.
+- Read required circuits across roof planes and keep uniformly wired inverters in one subarray each. Check per-inverter MPPT allocations and preserve sharing within each physical unit.
+- Identify missing wiring for wind-dependent losses separately from coefficient readback and hourly thermal verification.
+
 ## v0.105.0 — Original equipment, weather and wiring records
 
 - Check selected module ratings against PDF unit columns and supplier unit legends. Read inverter ratings in compound sentences without discarding conflicting values.

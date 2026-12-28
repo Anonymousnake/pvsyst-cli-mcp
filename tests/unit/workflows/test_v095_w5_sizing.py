@@ -98,6 +98,24 @@ class SourceSizingTests(unittest.TestCase):
 
 
 
+    def test_uniform_power_sharing_preserves_each_physical_inverter(self):
+        from pvsyst_auto.project.synthesize import synthesize_circuit_and_subarrays
+
+        for count, ports in ((17, 6), (22, 5), (32, 2)):
+            rows = [dict(inverter_id=f'INV-{index}', n_mod_serie=19, n_string_ch=2 * ports,
+                         strings_per_mppt=[2] * ports, power_sharing_inverter_id=index) for index in range(count)]
+            normalized = normalize_fixed({'subarrays': rows})['subarrays']
+            self.assertEqual(normalized, [dict(row, n_inv_mppt=ports) for row in rows])
+            circuit, _, native = synthesize_circuit_and_subarrays([
+                dict(row, subarray_id=index, orientation_id=1, comment=row['inverter_id'], n_inverter=1)
+                for index, row in enumerate(normalized, 1)])
+            self.assertEqual([row['power_sharing_inverter_id'] for row in native], list(range(count)))
+            self.assertEqual(sum('InverterNode Start;' in line for line in circuit), count)
+            self.assertNotIn('SubArrayId=0', '\n'.join(circuit))
+        for rows, problem in (([], '0;.*1..32'), ([{}] * 33, '33;.*1..32'), ([None], r'subarrays\[0\]')):
+            with self.assertRaisesRegex(ValueError, problem):
+                normalize_fixed({'subarrays': rows})
+
     def test_as_built_requires_equipment_and_circuits(self):
         for overrides in ({"module": {}}, {"inverter": {}}, {"subarrays": []}):
             inputs = {"purpose": "as_built", "subarrays": self.rows, **overrides}

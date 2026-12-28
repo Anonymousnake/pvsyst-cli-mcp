@@ -22,6 +22,7 @@ from pvsyst_auto.workflows._design_facts_extract import _FIELDS, _NUMBER, _PdfPa
 from pvsyst_auto.workflows._equipment_text import retired_sections, superseded
 from pvsyst_auto.workflows._intake_records import collect_records
 from pvsyst_auto.workflows._input_resolution import _source_minimum, as_built_issues
+from pvsyst_auto.workflows._source_totals import mppt_scope
 
 
 def disclose_design_losses(spec, result, input_report, *, completed=False):
@@ -88,9 +89,6 @@ def _original_records(block, source, effective, report):
         labels = re.findall(r'^\| ([^|]+?) \|', block.text, re.M)
         if labels[:6] == ['Model', 'Pmax [W]', 'Vmp [V]', 'Imp [A]', 'Voc [V]', 'Isc [A]'] and 'STC' in block.text:
             block = replace(block, text=block.text.replace('| Model |', '| Module model |', 1))
-    if source.format == 'csv':
-        yield from _register_evidence(collect_records(block, source, effective, report), block)
-        return
     if source.format not in {'txt', 'text', 'md'} or superseded(source.entry):
         yield from collect_records(block, source, effective, report)
         return
@@ -147,22 +145,6 @@ def _apply_station(spec, report, values):
     _put(spec, report, 'weather.wind_column', dict(column=channels['WindVel'], unit='m/s'))
 
 
-def _register_evidence(records, block):
-    from ._schedule_csv import read_schedule_csv
-
-    details = None
-    for record in records:
-        register = record.metadata.get('register')
-        if register:
-            if details is None:
-                _, rows = read_schedule_csv(block.text)
-                fields = {index: _key(name) for index, name in enumerate(rows[0][1]) if _key(name) in {'status', 'string_id'}}
-                details = {number: {name: cells[index] for index, name in fields.items()} for number, cells in rows[1:]}
-            record = replace(record, rating_evidence=tuple({**record.metadata,
-                             'register': {**register, **details[record.line]}}.items()))
-        yield record
-
-
 def _document_lines(block, source, lines):
     group = source.entry.get('group')
     south = any(re.search(r'0 deg azimuth south, positive west, negative east\b', line, re.I) for line in lines.values())
@@ -209,50 +191,9 @@ def _document_lines(block, source, lines):
             yield reading('azimuth', plane[3] + ' deg')
 
 
-def _sharing_rows(report, values):
-    layout = report['topology']
-    ports = layout.get('mppt_allocation', {})
-    sharing = values.get('power_sharing', {})
-    rating = values.get('inverter.mppt_count', {})
-    trackers = rating.get('value')
-    uniform = layout.get('strings_per_mppt')
-    registers = [fact['source']['register'] for fact in report['facts'] if fact['field'] == 'feeder_summary'
-                 and fact['status'] != 'assumption' and 'register' in fact['source']]
-    if sharing.get('value') == 'disabled':
-        _question(report, 'subarrays', 'PowerSharing is disabled. Supply dedicated subarrays with power_sharing_inverter_id=-1.')
-        return
-    if sharing.get('value') != 'within_inverter' or sharing.get('status') == 'assumption':
-        _question(report, 'power_sharing_inverter_id', 'Confirm whether PowerSharing is enabled within each physical '
-                  'inverter. Supply a signed sharing scope and an inverter_id / MPPT / string register; do not infer it from parallel strings.')
-        return
-    names = {_key(row['inverter_id']): row['inverter_id'] for row in registers}
-    planes = {(row.get('plane'), row.get('tilt_deg'), row.get('azimuth_deg')) for row in registers}
-    strings = {_key(row.get('string_id', '')) for row in registers}
-    model = rating.get('scope', {}).get('model')
-    active = all(row.get('plane') and row.get('socket') and _key(row.get('status', '')) in {'required', 'energized', 'live', 'connected'}
-                 and model and _key(row.get('inverter_model', '')) == _key(model) for row in registers)
-    if (not active or not trackers or trackers < 2 or rating['status'] == 'assumption' or not uniform
-            or not 1 <= len(names) <= 16 or len(planes) != 1 or not layout.get('modules_per_string')
-            or len(registers) != layout.get('string_count') or '' in strings or len(strings) != len(registers)
-            or ports != {f'{name}/{port}': uniform for name in names for port in range(1, trackers + 1)}):
-        _question(report, 'subarrays', f'Found {len(names)} inverter IDs, {len(ports)} MPPTs, NbMPPT={trackers}. '
-                  'Supply a single-plane register with inverter_model, terminal, unique string_id, active status, uniform loading '
-                  'and contiguous MPPTs 1..NbMPPT per inverter, plus the exact inverter MPPT rating. For mixed wiring '
-                  'supply explicit subarrays with one power_sharing_inverter_id per physical inverter.')
-        return
-    for field in ('tilt', 'azimuth'):
-        angle = registers[0].get(field + '_deg')
-        if angle is not None and field in values and (not re.fullmatch(r'[+-]?\d+(?:\.\d+)?', angle) or float(angle) != values[field]['value']):
-            _issue(report, field, f"Register {field}_deg={angle} disagrees with source {field}={values[field]['value']}; reconcile the plane.")
-            return
-    return [dict(label=names[name], inverter_id=names[name], independent_mppt=True, power_sharing_inverter_id=index,
-                 n_inverter=1, n_inv_mppt=trackers, strings_per_mppt=[uniform] * trackers,
-                 n_string_ch=uniform * trackers, n_mod_serie=layout['modules_per_string'])
-            for index, name in enumerate(sorted(names))]
-
-
 def _apply_topology(spec, report, values):
     from .design_facts import _put, _same
+    from ._register_arrays import apply_register
 
     layout = {key: values[key]["value"] for key in sorted(_TOPOLOGY | {"mppt_allocation"}) if key in values}
     report["topology"] = layout
@@ -267,10 +208,17 @@ def _apply_topology(spec, report, values):
         else:
             field = "physical_endpoints" if spec.get("subarrays") else "subarrays"
             _question(report, field, "Confirm physical MPPT order; input labels must run from 1 without gaps or ambiguity.")
+    registered = any((fact.get('source') or {}).get('register') for fact in report['facts'])
+    fixed = spec.get('scope') in (None, 'fixed_unshaded_grid', 'roof_house')
     if spec.get("subarrays") is not None:
         existing = spec["subarrays"]
         if layout and existing:
             from pvsyst_auto.workflows._source_totals import verify_source_totals
+            if registered and fixed:
+                if not report['issues'] and not report['conflicts']:
+                    apply_register(spec, report, values)
+                if report['issues'] or report['conflicts']:
+                    return
             try:
                 verify_source_totals(existing, layout, report)
             except (ValueError, KeyError, TypeError) as exc:
@@ -289,12 +237,11 @@ def _apply_topology(spec, report, values):
         if strings:
             _question(report, "subarrays", "Reconcile the solved or template wiring with the source topology.")
         return
-    registered = any((fact.get('source') or {}).get('register') for fact in report['facts'])
-    if spec.get('scope') in (None, 'fixed_unshaded_grid', 'roof_house') and (registered or 'power_sharing' in values):
-        if any(spec.get(key) for key in ('network', 'wiring', 'fixed_planes', 'placement')):
+    if fixed and (registered or 'power_sharing' in values):
+        if any(spec.get(key) for key in ('network', 'wiring', 'placement')):
             return
-        if not report['issues'] and not report['conflicts'] and (rows := _sharing_rows(report, values)):
-            _put(spec, report, 'subarrays', rows)
+        if not report['issues'] and not report['conflicts']:
+            apply_register(spec, report, values)
         return
     if spec.get("scope") not in (None, "fixed_unshaded_grid", "ground_sheds", "ground_tracker"):
         _question(report, "subarrays", "Map the extracted wiring manually for this design scope.")
@@ -323,30 +270,8 @@ def _wiring_context(index, row):
     label = row.get('label') or row.get('comment') or row.get('inverter_id')
     name = f'subarrays[{index}]' + (f' ({label})' if label else '')
     return (f"{name}: n_string_ch={row.get('n_string_ch')}, n_inv_mppt={row.get('n_inv_mppt')}, "
-            f"n_inverter={row.get('n_inverter', 1)}, power_sharing_inverter_id={row.get('power_sharing_inverter_id', -1)}")
-
-
-def _shared_port_rows(rows):
-    """Represent a declared, uniformly wired shared bank as siblings of one native inverter node."""
-    groups = Counter(row.get('power_sharing_inverter_id', -1) for row in rows)
-    for index, row in enumerate(rows):
-        group = row.get('power_sharing_inverter_id', -1)
-        if group < 0 or groups[group] > 1:
-            yield row
-            continue
-        count = row.get('n_inverter', 1)
-        ports = row['n_inv_mppt']
-        if (row.get('independent_mppt') is False or type(count) is not int or count < 1
-                or ports % count or ports < count * 2):
-            raise ValueError(f"{_wiring_context(index, row)}, independent_mppt={row.get('independent_mppt', True)}. "
-                             'A shared power stage needs at least two independent MPPTs per inverter; '
-                             'supply equal per-inverter MPPT counts or use -1 for a dedicated inverter.')
-        first = (ports // count // 2) * count
-        for quantity in (first, ports - first):
-            member = dict(row, n_inv_mppt=quantity, n_string_ch=quantity * (row['n_string_ch'] // ports))
-            if row.get('strings_per_mppt') is not None:
-                member['strings_per_mppt'] = row['strings_per_mppt'][:quantity]
-            yield member
+            f"n_inverter={row.get('n_inverter', 1)}, power_sharing_inverter_id={row.get('power_sharing_inverter_id', -1)}"
+            f"{mppt_scope(row)}")
 
 
 def normalize_fixed(spec: dict) -> dict:
@@ -356,6 +281,13 @@ def normalize_fixed(spec: dict) -> dict:
     if purpose not in ('new_design', 'as_built'):
         raise ValueError('Choose as_built or new_design')
     rows = spec.get('subarrays')
+    if rows is not None:
+        if not isinstance(rows, list) or not 1 <= len(rows) <= 32:
+            actual = len(rows) if isinstance(rows, list) else type(rows).__name__
+            raise ValueError(f'spec.subarrays received {actual}; supply 1..32 rows, one per uniform wiring group.')
+        for index, row in enumerate(rows):
+            if not isinstance(row, dict):
+                raise ValueError(f'spec.subarrays[{index}] must be an object with n_mod_serie, n_string_ch and n_inv_mppt.')
     planes = spec.get('fixed_planes')
     if planes is not None:
         if not fixed or not rows or not isinstance(planes,list) or not 1 <= len(planes) <= 8:
@@ -384,8 +316,6 @@ def normalize_fixed(spec: dict) -> dict:
             raise ValueError(f'{field}: {message}')
     if not rows:
         return spec
-    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
-        raise ValueError('subarrays must contain explicit objects')
     if spec.get('scope') == 'ground_dome':
         spec = _normalize_dome_wiring(spec, rows)
     if fixed and any(spec.get(k) for k in ('variant', 'template_project', 'shade_aware_mppt', 'shade_mppt_groups')):
@@ -421,6 +351,9 @@ def normalize_fixed(spec: dict) -> dict:
             if type(n) is not int or type(m) is not int or m < 1 or n < 1 or n % m:
                 raise ValueError(f'{context}. Locked strings must divide evenly per subarray. '
                                  'Declare separate uniform rows with the same sharing ID for unequal wiring.')
+            count = row.get('n_inverter', 1)
+            if type(count) is not int or count < 1 or m % count:
+                raise ValueError(f'{context}. Group n_inv_mppt must divide evenly across n_inverter.')
         group = row.get('power_sharing_inverter_id', -1)
         if type(group) is not int or group < -1:
             raise ValueError(f'{context}. Use -1 for dedicated inverters or a non-negative integer for each shared group.')
@@ -435,7 +368,13 @@ def normalize_fixed(spec: dict) -> dict:
                                  'to the physical inverter group. Use the same ID only for siblings on that inverter.')
         normalized.append(row)
     if fixed:
-        normalized = list(_shared_port_rows(normalized))
+        groups_by_id = Counter(row.get('power_sharing_inverter_id', -1) for row in normalized)
+        for index, row in enumerate(normalized):
+            group = row.get('power_sharing_inverter_id', -1)
+            if group >= 0 and groups_by_id[group] == 1:
+                count = row.get('n_inverter', 1)
+                if row.get('independent_mppt') is False or row['n_inv_mppt'] < count * 2:
+                    raise ValueError(f'{_wiring_context(index, row)}: a shared power stage needs at least two independent MPPTs per inverter.')
     return {**spec, 'scope': spec.get('scope', 'fixed_unshaded_grid'), 'subarrays': normalized}
 
 
@@ -453,7 +392,7 @@ def _check_mppt_capacity(rows, available):
             context = '; '.join(_wiring_context(index, row) for index, row in members)
             raise ValueError(f'{context}. Combined n_inv_mppt={used}, OND NbMPPT={available:g} per inverter. '
                              'Allocate all hardware MPPTs evenly across identical n_inverter counts; use a common '
-                             'power_sharing_inverter_id only for rows on the same physical inverter bank.')
+                             'power_sharing_inverter_id only for rows on the same physical inverter.')
 
 
 def fixed_capacity(store, spec, components, target, input_report=None):
@@ -585,13 +524,24 @@ def bind_fixed_design(workspace, spec, plan, template, evidence, result):
 
 def check_fixed_readback(store, project, variant, *, tilt, azimuth, pan, ond, rows, losses, evidence, albedo=None, planes=None):
     """Compare the saved fields independently of the writer and fail before simulating a divergent design."""
-    text, _ = store._text(store._read(store._path(project, variant)))
+    from pvsyst_auto.project.circuit_core import inventory
+
+    text, lines = store._text(store._read(store._path(project, variant)))
     blocks = list(objects(text.lstrip('\ufeff')))
     subs = [b for b in blocks if b.object_type == 'pvSubArray']
     orientations = store.inspect_parameters(project, variant)['orientations']
     planes = planes or [{'tilt':tilt,'azimuth':azimuth}]
     if len(orientations) != len(planes) or len(subs) != len(rows):
         raise ValueError('Unexpected saved subarray or orientation count')
+    expected = {row['subarray_id']: row['power_sharing_inverter_id'] for row in rows if row.get('power_sharing_inverter_id', -1) >= 0}
+    if expected:
+        circuit = inventory(lines, store._sections(lines)[0])
+        owners = {member: group['power_sharing_id'] for group in circuit['inverter_groups']
+                  for member in group.get('subarray_ids', ())}
+        sizes = Counter(expected.values())
+        siblings = {member: group for member, group in expected.items() if sizes[group] > 1}
+        if circuit['counts_valid'] is not True or owners != siblings:
+            raise ValueError('Saved MPPT branches do not match the planned physical inverter groups and string counts')
     values = orientations[0]['values']
     if values.get('FieldType') != 'FixedPlane':
         raise ValueError('Saved orientation is not the requested fixed plane')

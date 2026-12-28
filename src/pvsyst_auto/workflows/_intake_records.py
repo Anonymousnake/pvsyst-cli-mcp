@@ -133,12 +133,17 @@ def collect_records(block, source, effective, report):
     retired = retired_sections(block.text) if source.format in {"txt", "text", "md", "csv"} else {}
     yield from term_records(source, block, retired)
     filtered = block
-    if (source.format in {"txt", "text", "md", "csv"} and not source.entry.get("equipment")
-            and source.entry.get("kind") in {"design", "schedule", "single_line", "layout", None}
-            and not superseded(source.entry)):
+    document = (not source.entry.get("equipment") and not superseded(source.entry)
+                and source.entry.get("kind") in {"design", "schedule", "single_line", "layout", None})
+    if document and source.format in {"txt", "text", "md"}:
         filtered = yield from _document_records(block, source, retired)
+    registered = False
     for record in _records(filtered, effective, source.format, report, retired):
+        if record.label == "feeder_summary" and "register" in record.metadata:
+            registered = True
         yield record if filtered is block else replace(record, block=block)
+    if document and source.format == "csv" and not registered:
+        yield from _document_records(block, source, retired)
     yield from installation_records(source, block, retired)
 
 

@@ -22,7 +22,8 @@ def pan_field_provenance(
         field_status.setdefault(field, "defaulted_requires_review")
     field_status.setdefault(
         "Technol",
-        "manufacturer_material_evidence" if metadata.get("cell_technology") and not supplier else "required_review",
+        "manufacturer_material_evidence" if (metadata.get("cell_material") or metadata.get("cell_technology"))
+        and not supplier else "required_review",
     )
     review_fields = [
         field for field, status in field_status.items()

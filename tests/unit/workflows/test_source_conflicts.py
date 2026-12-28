@@ -42,6 +42,7 @@ class SourceConflicts(unittest.TestCase):
             applied = report['applied']
             self.assertEqual((applied['purpose'], applied['target_dc_kw'], applied['azimuth']), ('new_design', 48, -17))
             rows = applied['subarrays']
+            self.assertEqual(len(rows), 2)
             self.assertEqual(sum(row['n_string_ch'] for row in rows), 8)
             self.assertEqual({row['power_sharing_inverter_id'] for row in rows}, {0, 1})
         for schedule, supply in [(register, device), (register.replace('required', 'open', 1), sharing),

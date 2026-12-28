@@ -359,6 +359,42 @@ Width | mm | 1100 | 1130"""
             self.assertFalse(extract_pan(text, model)[0])
         self.assertNotIn("Vmp", extract_pan(text.replace("Vmp | V", "Vmp | kV"), "Model B")[0])
 
+    def test_pan_named_legend_keeps_model_scoped_rows_and_real_units(self) -> None:
+        table = """Monocrystalline silicon STC
+Model | AX-480 | AX-500
+Pmax | 480 | 500
+Vmp | 40 | 40
+Imp | 12 | 12.5
+Voc | 47 | 48
+Isc | 13 | 14
+Isc coefficient | 0.041 | 0.043
+Voc coefficient | -0.25 | -0.247
+Pmax coefficient | -0.33 | -0.318
+Length | 2100 | 2140
+Width | 1100 | 1130
+Cells in series | 64 | 66
+Units: Pmax in W; Vmp, Voc and system voltage in V; Imp, Isc and series fuse in A; dimensions in mm.
+All temperature coefficients in %/C."""
+        fields, meta = extract_pan(table, 'AX-500')
+        self.assertEqual(meta['selected_model_column'], 1)
+        self.assertEqual(meta['cell_material'], 'mono')
+        self.assertNotIn('cell_technology', meta)
+        for key, expected in {'PNom': 500, 'Width': 1130, 'Height': 2140, 'MuISC': 0.043,
+                              'muVocSpec': -0.247, 'muPmpReq': -0.318}.items():
+            self.assertEqual(fields[key][0], expected)
+            self.assertEqual(meta['context_unit_fields'][key], 'legend')
+            self.assertIn(fields[key][2], table)
+            self.assertEqual(fields[key][2].splitlines()[0], table.splitlines()[meta['field_lines'][key] - 1])
+        self.assertEqual(fields['NCelS'][:2], (66, 'count'))
+        self.assertEqual(fields['PNom'][2], '\n'.join(table.splitlines()[2:14]))
+        self.assertTrue(fields['muVocSpec'][2].endswith('coefficients in %/C.'))
+        for invalid in (table + '\nUnits: Pmax in kW.', table.replace('Pmax in W', 'Pmax in W; Pmax in kW'),
+                        table.replace('AX-480', 'AX-500'), table.replace('Pmax in W', 'system power in W'),
+                        table.replace('Pmax |', 'Pmax system |'), table.split('Units:')[0]):
+            with self.subTest(last=invalid.splitlines()[-1]):
+                draft = extract_datasheet_draft(component_type='PAN', datasheet_text=invalid, model='AX-500', manufacturer='Sun')
+                self.assertNotIn('PNom', {item['field'] for item in draft['declarations']})
+
     def test_ond_compound_ratings_keep_literal_clauses(self) -> None:
         text = """Model: Arcus-125K
 Nominal AC power: 125 kW per inverter. Maximum active power: 125 kW continuous at unity PF. No overload.

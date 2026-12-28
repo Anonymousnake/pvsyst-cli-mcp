@@ -60,7 +60,7 @@ UNIT_FORMS = {
     "kw": "kW",
     "ratio": "ratio",
     "%": "%", "pct": "%", "percent": "%",
-    "pct_per_degc": "pct_per_degC", "%/°c": "pct_per_degC", "%/degc": "pct_per_degC", "%/c": "pct_per_degC",
+    "pct_per_degc": "pct_per_degC", "pct_c": "pct_per_degC", "%/°c": "pct_per_degC", "%/degc": "pct_per_degC", "%/c": "pct_per_degC",
     "v_per_degc": "V_per_degC", "v/°c": "V_per_degC", "v/degc": "V_per_degC",
     "a_per_degc": "A_per_degC", "a/°c": "A_per_degC", "a/degc": "A_per_degC",
     "ma/degc": "mA/degC", "ma/°c": "mA/degC", "ma/c": "mA/degC",
@@ -210,7 +210,9 @@ def _continues_number_right(text, index):
     if index >= len(text):
         return False
     character = text[index]
-    if "0" <= character <= "9" or character == ".":
+    if character == ".":
+        return index + 1 < len(text) and not text[index + 1].isspace()
+    if "0" <= character <= "9":
         return True
     if character in "eE":
         tail = text[index + 1:index + 2]
@@ -248,6 +250,9 @@ def _contains_number_token(text, token):
 _LENGTH_UNITS = ("mm", "m")
 _RANGE_UNITS = ("V", "A", "W", "kW", "kVA", "Hz")
 _RANGE_CHAIN_RE = re.compile(r"^\s*(?:[-~–—]|to)\s*\d+(?:\.\d+)?\s*$", re.I)
+_TEST_VOLTAGES = ("VNomEff1", "VNomEff2", "VNomEff3")
+_VOLTAGE = r"(\d+(?:\.\d+)?)\s*(V)"
+_VOLTAGE_SERIES = re.compile(rf"(?<![\w.+-]){_VOLTAGE}?\s*,\s+{_VOLTAGE}?\s*,\s+{_VOLTAGE}\b")
 _CN_LONGER_PREFIX = {
     u: tuple(k for k in _RELAXED_CN_UNITS if len(k) > len(u) and k.startswith(u))
     for u in _RELAXED_CN_UNITS
@@ -264,6 +269,8 @@ _COUNT_HYPHENS = ("-", "\u2010", "\u2011", "\u2013")
 def _bare_count_end(suffix):
     if not suffix:
         return True
+    if re.match(r",\d", suffix):
+        return False
     if re.match(r"\s+in\s+(?:series|parallel)\b", suffix, re.I):
         return True
     noun = re.match(r"(?:\s+|[\s]*[-\u2010\u2011\u2013][\s]*)(mppt trackers?|dc inputs?|\w+)\b", suffix, re.I)
@@ -285,27 +292,31 @@ def _bare_count_end(suffix):
     return not re.match(r"[ \t]*[-\w%°/²]", suffix)
 
 
-def _unit_token_follows_number(text, value_token, unit_token, *, strict_lexer: bool = True, expected_unit: str | None = None):
-    """The unit must be its own word and written right after the cited number.
-
-    '-0.25%/℃' and '30 A' both pass; 'mA' never yields 'A' and 'kV' never
-    yields 'V', because those units start with a letter. When strict_lexer=False,
-    shared trailing length units like '2382 × 1134 × 30 mm' also pass.
-    """
+def _unit_pairs(text, value_token, unit_token, *, strict_lexer, expected_unit, field=None):
     if not unit_token:
         if expected_unit == "count":
             if not value_token.isascii() or not value_token.isdigit():
-                return False
+                return
         elif expected_unit == "ratio":
             if not DECIMAL_LITERAL.fullmatch(value_token):
-                return False
+                return
         else:
-            return False
-        # A blank token is evidence only for a genuinely bare count or decimal ratio,
-        # never a way to strip a unit from "3 kW" or "70%" or an identifier from "3F2".
-        return any(_bare_count_end(text[end:])
-                   for end in _number_token_positions(text, value_token))
+            return
+        for end in _number_token_positions(text, value_token):
+            if _bare_count_end(text[end:]):
+                yield end, end, "bare"
+        return
     norm_tok = _normalize_unit(unit_token)
+    if not strict_lexer and unit_token == "V" and (field is None or field in _TEST_VOLTAGES) and "," in text:
+        for vector in _VOLTAGE_SERIES.finditer(text):
+            if re.search(r"\d\s*[A-Za-z%]*,\s*$", text[:vector.start()]) or re.match(r"\s*,\s*\d", text[vector.end():]):
+                continue
+            for name, index in zip(_TEST_VOLTAGES, (1, 3, 5)):
+                if (not field or name == field) and vector[index] == value_token:
+                    offset = vector.start(index + 1) if vector[index + 1] else vector.start(6)
+                    yield vector.end(index), offset, "suffix" if vector[2] and vector[4] else "shared_suffix"
+        if field and re.search(r"\d\s*[A-Za-z%]*,\s+\d", text):
+            return
     allow_dim_chain = (
         not strict_lexer
         and norm_tok in _LENGTH_UNITS
@@ -334,7 +345,7 @@ def _unit_token_follows_number(text, value_token, unit_token, *, strict_lexer: b
             starts.append(index)
         start = index + 1
     if not starts:
-        return False
+        return
     ends = _number_token_positions(text, value_token)
     for unit_start in starts:
         for end in ends:
@@ -342,12 +353,15 @@ def _unit_token_follows_number(text, value_token, unit_token, *, strict_lexer: b
                 continue
             gap = text[end:unit_start]
             if not gap.strip() or (expected_unit == "count" and gap.strip() in _COUNT_HYPHENS and _count_token(unit_token)):
-                return True
-            if allow_dim_chain and _DIM_CHAIN_RE.fullmatch(gap):
-                return True
-            if allow_range_chain and _RANGE_CHAIN_RE.fullmatch(gap):
-                return True
-    return False
+                yield end, unit_start, "suffix"
+            elif allow_dim_chain and _DIM_CHAIN_RE.fullmatch(gap):
+                yield end, unit_start, "dimensions"
+            elif allow_range_chain and _RANGE_CHAIN_RE.fullmatch(gap):
+                yield end, unit_start, "range"
+
+
+def _unit_token_follows_number(text, value_token, unit_token, *, strict_lexer: bool = True, expected_unit: str | None = None):
+    return any(_unit_pairs(text, value_token, unit_token, strict_lexer=strict_lexer, expected_unit=expected_unit))
 
 
 def _contains_model(text, model):
@@ -447,6 +461,9 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
                 page_refs = entry["locator"].partition("; PDF pages: ")[2]
                 clean_sources[source_id] = entry, _norm_ws(entry["text"]), dict(re.findall(r"(\w+)=(\d+)", page_refs))
 
+    if component_model:
+        result["registered_source_ids"] = sorted(clean_sources)
+
     # ---- 3. declarations: structure, then citation binding ----
     if not isinstance(declarations, list):
         _issue(result, "declarations", "Provide declarations as a list")
@@ -457,6 +474,7 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
 
     accepted = {}
     pan_selections = {}
+    citation_texts = {}
     for index, declaration in enumerate(declarations):
         prefix = "declarations[" + str(index) + "]"
         if not isinstance(declaration, dict):
@@ -468,11 +486,15 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
         if not isinstance(field, str) or field not in field_specs:
             allowed_fields = sorted(field_specs.keys())
             suggestions = _suggest_fields(field, allowed_fields) if isinstance(field, str) else []
+            if isinstance(field, str) and field.strip().casefold() == "imaxdc" and "IDCMax" in field_specs:
+                suggestions = []
             msg = (
                 f"Unknown field {field!r}; use one of the supported numeric fields for this entry point"
                 + (f". Did you mean: {', '.join(suggestions)}?" if suggestions else "")
                 + f" Allowed fields: {', '.join(allowed_fields)}"
             )
+            if component_model and "IDCMax" in field_specs and str(field).strip().casefold() == "imaxdc":
+                msg = f"Unknown field {field!r}. Native IMaxDC is a separate rating, not the IDCMax clipping limit."
             entry_issue: dict = {
                 "field": prefix + ".field",
                 "message": msg,
@@ -497,7 +519,7 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
             continue
         source_id = declaration.get("source_id")
         if not isinstance(source_id, str) or source_id not in clean_sources:
-            _issue(result, field, "Declare a source_id that exists in sources")
+            _issue(result, field, "Declare a source_id that exists in sources: " + ", ".join(sorted(clean_sources)))
             continue
         source, text_norm, original_pages = clean_sources[source_id]
         excerpt = declaration.get("excerpt")
@@ -555,7 +577,9 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
             if source_id not in pan_selections:
                 pan_selections[source_id] = select_pan(source["text"], component_model or source.get("model") or manufacturer_model)
             selection = pan_selections[source_id]
-        contextual = selection and field in selection.metadata.get("context_unit_fields", {})
+        contextual = selection and selection.metadata.get("context_unit_fields", {}).get(field)
+        if contextual and field in ("Width", "Height", "Depth") and re.match(r"\w+_mm\s*[:=]", excerpt_norm):
+            contextual = None
         if contextual:
             hit = selection.fields[field]
             model = source.get("model")
@@ -567,9 +591,6 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
                     or hit[3:] != (value_token, unit_token) or _norm_ws(hit[2]) != excerpt_norm):
                 _issue(result, field, "Use the complete PAN unit citation for the exact selected model")
                 continue
-        elif not _unit_token_follows_number(excerpt_norm, value_token, unit_token, strict_lexer=strict_lexer, expected_unit=unit):
-            _issue(result, field, "source_unit_text is not a standalone unit written after the cited number token")
-            continue
         if not _unit_matches(unit, unit_token, strict_lexer=strict_lexer):
             _issue(result, field, "source_unit_text " + repr(unit_token) + " does not map to the declared unit "
                    + unit + "; no unit conversion is inferred")
@@ -608,13 +629,44 @@ def bind_source_values(*, manufacturer_model, sources, declarations, field_specs
                     and not _contains_model(text_norm, component_model)):
                 _issue(result, field, "An assumption without the component model in its text must declare that exact model")
                 continue
-            _warn(result, field, "The source declares no applicable model; applicability is not established")
+            if not component_model:
+                _warn(result, field, "The source declares no applicable model; applicability is not established")
             uncertain_fields.add(field)
+
+        if component_model or selection or "PNomConv" in field_specs or "CapNomC10" in field_specs:
+            from ._citation_spans import CitationText
+
+            if source_id not in citation_texts:
+                citation_texts[source_id] = CitationText(source["text"], component_model or model)
+            spans = citation_texts[source_id].locate(
+                excerpt_norm, field, value_token, unit_token, unit, strict=strict_lexer,
+                selection=selection, context=contextual,
+            )
+            if not spans:
+                scope = "selected PAN model" if selection else "selected model"
+                _issue(result, field, f"No unambiguous number and standalone unit in the {scope} section or column")
+                continue
+            if spans["unit_binding"] in ("header", "key", "shared_suffix"):
+                if not model or (component_model and model.strip().casefold() != component_model.strip().casefold()):
+                    _issue(result, field, "Contextual units require the exact component model")
+                    continue
+                if selection and selection.metadata.get("ambiguities"):
+                    _issue(result, field, "The selected PAN model or unit column is ambiguous")
+                    continue
+            record.update(spans)
+        elif not _unit_token_follows_number(excerpt_norm, value_token, unit_token, strict_lexer=strict_lexer, expected_unit=unit):
+            _issue(result, field, "source_unit_text is not a standalone unit written after the cited number token")
+            continue
 
         if not contextual and selection and selection.material_text is not None:
             hit = selection.fields.get(field)
-            if (not hit or hit[3:] != (value_token, unit_token)
-                    or excerpt_norm not in _norm_ws(hit[2])):
+            header = record.get("unit_binding") == "header" and record.get("model_column") is not None
+            if hit:
+                matches = (hit[3] == value_token and (header or hit[4] == unit_token)
+                           and excerpt_norm in _norm_ws(hit[2]))
+            else:
+                matches = header and field in ("MuISC", "muVocSpec", "muPmpReq", "VMaxIEC", "NCelS", "BifacialityFactor")
+            if not matches:
                 _issue(result, field, "The cited value is not in the selected PAN model section or column; "
                        "provide an unambiguous model-specific citation")
                 continue

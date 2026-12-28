@@ -19,15 +19,19 @@ _COUNT_WORDS = {
     "nine": 9,
     "ten": 10,
 }
-_COUNT = r"(?:\d+|" + "|".join(_COUNT_WORDS) + r")"
+_COUNT = r"(?:\d{1,3}|" + "|".join(_COUNT_WORDS) + r")"
 _MPPT_LABEL = re.compile(
     r"\bindependent\s+mppts?\s+per\s+(?:complete\s+)?(?:unit|inverter|cabinet)\b", re.I
 )
-_MPPT_VALUE = re.compile(r"^\s*(?P<value>\d+)(?:\s+(?P<unit>mppts?))?(?=\s*(?:[,;:]|each\b|$))", re.I)
-_SOCKET_VALUE = re.compile(
-    rf"\beach\s+(?:with\s+)?(?P<value>{_COUNT})\s+(?:dc\s+)?sockets?\b", re.I
+_MPPT_VALUE = re.compile(
+    rf"\s*(?P<value>\d{{1,3}})(?:\s+(?P<unit>mppts?))?"
+    rf"(?:(?:\s*[,;:]\s*|\s+)(?:each\s+(?:with\s+)?(?P<each>{_COUNT})\s+(?:dc\s+)?sockets?"
+    rf"|(?P<after>{_COUNT})\s+(?:dc\s+)?sockets?\s+each))?", re.I,
 )
-_SOCKET_VALUE_AFTER = re.compile(rf"(?P<value>{_COUNT})\s+(?:dc\s+)?sockets?\s+each\b", re.I)
+_TRACKER_INPUTS = re.compile(
+    rf"each\s+(?:tracker|mppt)\s+accepts\s+(?P<value>{_COUNT})\s+(?:parallel\s+)?(?:dc\s+)?inputs?"
+    r"(?:,?\s+and\s+each\s+terminal\s+carries\s+.+)?", re.I,
+)
 _EXPLICIT_PAIR = re.compile(
     r"(?<![\w.+-])(?P<mppt>\d+)\s*(?P<mppt_unit>mppts?)\s*(?:/|,|;|\|)\s*"
     r"(?P<inputs>\d+)\s*(?P<input_unit>inputs?)\b", re.I
@@ -37,6 +41,13 @@ _TOTAL_INPUT = re.compile(
     r"(?:\s+(?P<input_unit>inputs?))?\s*$", re.I
 )
 _MODEL_HEADER = re.compile(r"^(?:model|models|order\s+code|product|inverter|型号)\b", re.I)
+MODEL_SECTION = re.compile(r"(?:inverter\s+)?model\s*[:=]\s*([^|;\t]+)", re.I)
+
+
+def prose_sentences(line: str) -> list[str]:
+    if "|" in line or "\t" in line:
+        return [line]
+    return re.split(r"(?<!\bMax)(?<!\bNo)(?<!\bEff)\.(?=\s+[A-Za-z]|\s*$)", line, flags=re.I)
 
 
 def _count_value(token: str) -> int:
@@ -59,20 +70,6 @@ def _cells(line: str) -> list[str]:
         return []
 
 
-def _model_column(lines: list[str], model: str | None) -> int | None:
-    if not model:
-        return None
-    requested = " ".join(model.split()).casefold()
-    for line in lines:
-        cells = _cells(line)
-        if len(cells) < 2 or not _MODEL_HEADER.match(cells[0]):
-            continue
-        for index, cell in enumerate(cells[1:], 1):
-            if " ".join(cell.split()).casefold() == requested:
-                return index
-    return None
-
-
 def _selected_data(cells: list[str], selected_column: int | None) -> tuple[str, int | None]:
     if len(cells) == 1:
         return cells[0], None
@@ -89,16 +86,14 @@ def _semantic_candidate(line: str, cells: list[str], data: str, column: int | No
         return None
     if len(cells) == 1:
         data = data[label_match.end():].lstrip(" :=：|;")
-    mppt_match = _MPPT_VALUE.match(data)
+    mppt_match = _MPPT_VALUE.fullmatch(data)
     if mppt_match is None:
         return None
     mppt_token = mppt_match["value"]
     mppt_hit = _hit(int(mppt_token), line, mppt_token, mppt_match["unit"] or "")
-    socket_match = _SOCKET_VALUE.search(data) or _SOCKET_VALUE_AFTER.search(data)
-    socket_value = _count_value(socket_match["value"]) if socket_match else None
     return {
         "mppt_hit": mppt_hit,
-        "socket_count": socket_value,
+        "socket_token": mppt_match["each"] or mppt_match["after"],
         "line_excerpt": line,
         "column": column,
     }
@@ -121,34 +116,56 @@ def _explicit_candidate(line: str, data: str, column: int | None) -> dict[str, A
     }
 
 
-def _same_value(candidates: list[dict[str, Any]], key: str) -> tuple[int | None, bool]:
-    values = {candidate[key] for candidate in candidates if candidate.get(key) is not None}
-    return (next(iter(values)) if len(values) == 1 else None, len(values) > 1)
-
-
 def extract_ond_topology(text: str, model: str | None = None) -> dict[str, Any] | None:
     """Return literal topology hits and a separately disclosed input derivation."""
-    lines = [line.strip() for line in text.splitlines()]
-    selected_column = _model_column(lines, model)
-    semantic, explicit = [], []
-    for line in lines:
-        cells = _cells(line)
-        data, column = _selected_data(cells, selected_column)
-        if candidate := _semantic_candidate(line, cells, data, column):
-            semantic.append(candidate)
-        if candidate := _explicit_candidate(line, data, column):
-            explicit.append(candidate)
-
+    requested = " ".join(model.split()).casefold() if model else None
+    selected_column = None
     issues: list[str] = []
+    semantic, explicit = [], []
+    sockets = {}
+    selected = True
+    for number, line in enumerate(text.splitlines(), 1):
+        for row in prose_sentences(line):
+            row = row.strip()
+            cells = _cells(row)
+            if header := MODEL_SECTION.fullmatch(row):
+                selected = not requested or " ".join(header[1].split()).casefold() == requested
+                selected_column = None
+                continue
+            if len(cells) > 1 and _MODEL_HEADER.fullmatch(cells[0]):
+                selected_column = next((index for index, cell in enumerate(cells[1:], 1)
+                                        if " ".join(cell.split()).casefold() == requested), None)
+                selected = not requested or selected_column is not None
+                continue
+            if not selected or not row:
+                continue
+            data, column = _selected_data(cells, selected_column)
+            token = None
+            if candidate := _semantic_candidate(row, cells, data, column):
+                semantic.append(dict(candidate, line=number))
+                token = candidate["socket_token"]
+            elif _MPPT_LABEL.search(row) and data:
+                issues.append("Conflicting MPPT counts or invalid units in the selected OND source")
+            if candidate := _explicit_candidate(row, data, column):
+                explicit.append(dict(candidate, line=number))
+            if match := _TRACKER_INPUTS.fullmatch(data):
+                token = match["value"]
+            elif re.match(r"each\s+(?:tracker|mppt)\s+accepts\b.*\binputs?\b", data, re.I):
+                issues.append("Ambiguous inputs per MPPT in the selected OND source")
+            if token:
+                sockets[_count_value(token)] = {"socket_excerpt": row, "socket_value_text": token,
+                                                "socket_position": {"line": number, "column": column}}
     mppt_candidates = [*semantic, *(candidate for candidate in explicit if candidate["mppt_hit"])]
-    if not mppt_candidates:
+    if sockets and not mppt_candidates:
+        issues.append("No independent MPPT count for the stated tracker inputs")
+    if not mppt_candidates and not issues:
         return None
     mppt_values = {int(candidate["mppt_hit"][0]) for candidate in mppt_candidates}
-    if len(mppt_values) != 1:
-        issues.append("Conflicting MPPT counts in the selected OND source")
     mppt_value = next(iter(mppt_values)) if len(mppt_values) == 1 else None
-    socket_count, socket_conflict = _same_value(semantic, "socket_count")
-    if socket_conflict:
+    if mppt_values and (mppt_value is None or not 1 <= mppt_value <= 64):
+        issues.append("Conflicting MPPT counts in the selected OND source")
+    socket_count = next(iter(sockets)) if len(sockets) == 1 else None
+    if len(sockets) > 1 or (socket_count is not None and not 1 <= socket_count <= 64):
         issues.append("Conflicting sockets-per-MPPT counts in the selected OND source")
     input_values = {int(candidate["inputs_hit"][0]) for candidate in explicit}
     if len(input_values) > 1:
@@ -157,22 +174,20 @@ def extract_ond_topology(text: str, model: str | None = None) -> dict[str, Any] 
     derived_inputs = mppt_value * socket_count if mppt_value is not None and socket_count is not None else None
     if explicit_inputs is not None and derived_inputs is not None and explicit_inputs != derived_inputs:
         issues.append("Total inputs disagree with MPPTs multiplied by sockets per MPPT")
+    total = explicit_inputs if explicit_inputs is not None else derived_inputs
 
-    preferred = mppt_candidates[0]
+    preferred = mppt_candidates[0] if mppt_candidates else None
     inputs_hit = explicit[0]["inputs_hit"] if explicit else None
-    derived_hit = None
-    if derived_inputs is not None and inputs_hit is None:
-        derived_hit = _hit(derived_inputs, preferred["line_excerpt"], preferred["mppt_hit"][3], "")
     return {
         "status": "ambiguous" if issues else "ok",
         "issues": issues,
-        "mppt_hit": preferred["mppt_hit"],
+        "mppt_hit": preferred["mppt_hit"] if preferred else None,
         "inputs_hit": inputs_hit,
-        "derived_hit": derived_hit,
         "socket_count": socket_count,
-        "derived_inputs": derived_inputs if inputs_hit is None else explicit_inputs,
-        "excerpt": preferred["line_excerpt"],
-        "source_position": {"line": lines.index(preferred["line_excerpt"]) + 1, "column": preferred["column"]},
+        **sockets.get(socket_count, {}),
+        "derived_inputs": None if issues else total,
+        "excerpt": preferred["line_excerpt"] if preferred else None,
+        "source_position": {"line": preferred["line"], "column": preferred["column"]} if preferred else None,
     }
 
 

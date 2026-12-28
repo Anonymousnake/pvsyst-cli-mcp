@@ -43,8 +43,18 @@ def preflight_physical(spec, result, *, house=False):
     if (spec.get('zones') is not None or spec.get('variant_policy') == 'independent'
             or spec.get('scope') == 'stand_alone'):
         result['issues'].append({'field': 'scope', 'message': 'Physical checks require one grid-connected variant.'})
-    if wind and (spec.get('scope', 'fixed_unshaded_grid') == 'fixed_unshaded_grid' and not spec.get('subarrays')):
-        result['issues'].append({'field': 'losses.wind_factor', 'message': 'Require explicit wiring for wind-dependent synthesis.'})
+    if wind and spec.get('scope', 'fixed_unshaded_grid') == 'fixed_unshaded_grid' and not spec.get('subarrays'):
+        message = 'Supply spec.subarrays with the installed string and MPPT counts per inverter.'
+        if not house:
+            message += (' Or reuse spec.network instead of automatic sizing. Keep the original inverter_id, '
+                        'string ID, modules_per_string and MPPT for every circuit; replace the example ratings with signed limits.')
+            result['network_example'] = {
+                'zones': [{'id': 'A', 'strings': [{'id': 'S001', 'modules_per_string': 20, 'inverter_id': 'INV-01', 'mppt': 1}]}],
+                'inverters': [{'id': 'INV-01', 'required': True}], 'mppt_max_operating_current_a': 36,
+                'mppt_max_short_circuit_current_a': 46, 'rating_reference': 'Inverter datasheet, per MPPT'}
+        result['issues'].append({'field': 'losses.wind_factor', 'message': message})
+        result['wind_thermal_check'] = {'status': 'unverified', 'native_coefficients': 'not_written',
+                                        'wind_source': 'not_checked', 'temperature_law': 'not_checked'}
     if section is not None:
         layout = spec.get('auto_layout') or {} if house else spec
         tilt = layout.get('tilt_deg' if house else 'tilt') if isinstance(layout, dict) else None

@@ -367,6 +367,111 @@ def _binding_fields(component_type, template_name=None):
     return fields
 
 
+_DERATING_KEYS = ("p_lim1_kw", "p_lim_abs_kw", "tp_lim1_c", "tp_lim_abs_c", "tp_max_c", "tp_nom_c")
+
+
+def _declaration_example(binding, declarations, sources, fields, identity, model, strict_lexer):
+    from ._citation_spans import rating_example
+    from .source_binding import DECLARATION_KEYS, bind_source_values
+
+    registered = binding.get("registered_source_ids", [])
+    for record in binding["provenance"]:
+        if record["reference_match"] and record["field"] in binding["values"]:
+            return {"source_id": record["sourceID"],
+                    **{key: record[key] for key in DECLARATION_KEYS if record.get(key) is not None}}
+    for source_id in registered:
+        source = sources[source_id]
+        examples = [{**item, "source_id": source_id} for item in declarations
+                    if item.get("source_id") not in registered and isinstance(item.get("excerpt"), str)
+                    and item["excerpt"] in source["text"]]
+        examples.append(rating_example(source_id, source, fields))
+        for example in examples:
+            if not example:
+                continue
+            checked = bind_source_values(manufacturer_model=identity, component_model=model,
+                                         sources={source_id: source}, declarations=[example],
+                                         field_specs=fields, strict_lexer=strict_lexer)
+            if not checked["issues"]:
+                return example
+    return None
+
+
+def _component_preflight(component_type, template_name, manufacturer, model, sources, declarations,
+                         advanced_physics, *, strict_lexer=False, required=(), conflicts=()):
+    from .source_binding import bind_source_values
+
+    fields = _binding_fields(component_type, template_name)
+    identity = f"{manufacturer} {model}"
+    binding = bind_source_values(manufacturer_model=identity, sources=sources, declarations=declarations,
+                                 field_specs=fields, strict_lexer=strict_lexer, component_model=model)
+    issues = binding["issues"]
+    issues.extend(conflicts)
+    values = binding["values"]
+    if not declarations:
+        issues.append({"field": "declarations", "message": "Supply at least one cited numeric field"})
+    try:
+        extract_advanced_physics_kwargs(component_type, advanced_physics)
+    except ValueError as exc:
+        issues.append({"field": "advanced_physics", "message": str(exc)})
+    if not isinstance(advanced_physics, dict):
+        advanced_physics = {}
+    derating = advanced_physics.get("thermal_derating")
+    bad_keys = []
+    if component_type == "OND" and derating is not None:
+        if not isinstance(derating, dict):
+            issues.append({"field": "advanced_physics.thermal_derating", "message": "thermal_derating must be an object"})
+        else:
+            bad_keys = sorted(str(key) for key in derating.keys() - _DERATING_KEYS)
+            if bad_keys:
+                issues.append({"field": "advanced_physics.thermal_derating", "message":
+                               "thermal_derating contains unsupported key(s): " + ", ".join(bad_keys)})
+    needed = list(required)
+    if not template_name:
+        if component_type == "PAN":
+            needed.extend(("PNom", "Vmp", "Imp", "Voc", "ISC"))
+            if "Width" not in values or "Height" not in values:
+                material, _ = cited_pan_technology(binding["provenance"], sources, model)
+                if material != "mtCIS":
+                    needed.extend(("Width", "Height"))
+        elif component_type == "OND":
+            needed.extend(("PNomConv", "VMppMin", "VMPPMax", "VAbsMax"))
+            for prefix in ("VNomEff", "EfficMaxV", "EfficEuroV"):
+                group = [prefix + str(index) for index in (1, 2, 3)]
+                if any(key in values for key in group):
+                    needed.extend(group)
+            if advanced_physics.get("input_output_points_w") is not None:
+                needed.extend(("PSeuil", "PMaxOUT"))
+        elif not {"EnergyKWh", "CapNomC10"}.intersection(values):
+            issues.append({"field": "declarations", "message": "Declare CapNomC10 or EnergyKWh"})
+    missing = [key for key in dict.fromkeys(needed) if key not in values]
+    if missing:
+        issues.append({"field": "declarations", "message": "Missing required fields: " + ", ".join(missing)})
+    if not issues:
+        return binding, {}
+    registered = binding.get("registered_source_ids", [])
+    items = [item for item in declarations if isinstance(item, dict)] if isinstance(declarations, list) else []
+    bad_sources = sorted({item["source_id"] for item in items if isinstance(item.get("source_id"), str)
+                          and item["source_id"] not in registered})
+    bad_fields = sorted({item["field"] for item in items if isinstance(item.get("field"), str)
+                         and item["field"] not in fields})
+    details = {"allowed_fields": {key: list(spec[0]) for key, spec in sorted(fields.items())},
+               "registered_source_ids": registered, "unknown_source_ids": bad_sources,
+               "unsupported_fields": bad_fields, "missing_required_fields": missing,
+               "next_step": "Supply declarations using registered source IDs, supported fields and verbatim citations."}
+    if component_type == "OND":
+        details.update(allowed_derating_keys=list(_DERATING_KEYS), unsupported_derating_keys=bad_keys)
+        if bad_fields:
+            details["field_guidance"] = (
+                "Use phases=1 or 3 (native Converter.MonoTri) and VNomEff1/VNomEff2/VNomEff3 for the voltage vector. "
+                "IDCMax is the Converter.IDCMax clipping limit. Native IMaxDC is a separate rating. "
+                "IMaxDC and per-MPPT fields such as IscMaxMain/IscMaxSec have no sourced synthesis input."
+            )
+    example = _declaration_example(binding, items, sources, fields, identity, model, strict_lexer)
+    if example:
+        details["declaration_template"] = example
+    return binding, details
+
+
 def build_sourced_component(store, *, component_type, new_name, manufacturer, model, sources, declarations,
                             template_name=None, chemistry="LFP", source_library="workspace",
                             dry_run=True, acknowledge_inherited_model=False, strict_lexer=False,
@@ -386,18 +491,16 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
             issue(name, "Use 1..80 UTF-8 bytes of single-line printable text without surrounding spaces")
     if type(dry_run) is not bool or type(acknowledge_inherited_model) is not bool or type(verbose) is not bool:
         issue("options", "Use strict booleans")
-    if not isinstance(declarations, list) or not declarations:
-        issue("declarations", "Supply at least one cited numeric field")
     if result["issues"]:
         return result
 
-    fields = _binding_fields(component_type, template_name)
-    from pvsyst_auto.components.source_binding import bind_source_values
-    binding = bind_source_values(manufacturer_model=f"{manufacturer} {model}", sources=sources,
-                      declarations=declarations, field_specs=fields, strict_lexer=strict_lexer,
-                      component_model=model)
+    binding, details = _component_preflight(component_type, template_name, manufacturer, model, sources,
+                                           declarations, advanced_physics, strict_lexer=strict_lexer)
     result.update(issues=binding["issues"], warnings=binding["warnings"], provenance=binding["provenance"])
-    if component_type == "OND" and not binding["issues"]:
+    if details:
+        result.update(details)
+        return result
+    if component_type == "OND":
         topology = derive_bound_topology(
             sources=sources, declarations=declarations, binding=binding, component_model=model,
         )
@@ -418,26 +521,11 @@ def build_sourced_component(store, *, component_type, new_name, manufacturer, mo
                 "label": source_record.get("locator"), "derivation": topology["derivation"],
             }]
             binding["provenance"].append({
-                **source_record, "field": "NbInputs", "value": topology["value"], "unit": "count",
+                **{key: value for key, value in source_record.items() if key not in ("value_span", "unit_span", "unit_binding")},
+                "field": "NbInputs", "value": topology["value"], "unit": "count",
                 "source_value_text": None, "source_unit_text": None, "derived": True,
                 "derivation": topology["derivation"], "reference_match": True,
             })
-    if result["issues"]:
-        result["allowed_fields"] = {k: list(v[0]) for k, v in sorted(fields.items())}
-        if component_type == "OND":
-            for entry in result["issues"]:
-                if not entry["field"].endswith(".field") or "allowed_fields" not in entry:
-                    continue
-                if entry["message"].startswith("Unknown field 'IMaxDC';"):
-                    entry.pop("did_you_mean", None)
-                    entry["message"] = "Unknown field 'IMaxDC'. Allowed fields: " + ", ".join(entry["allowed_fields"]) + "."
-                entry["message"] += (
-                    " Zero-template OND inputs use phases=1 or 3 (native Converter.MonoTri), IDCMax (native "
-                    "Converter.IDCMax clipping limit), and VNomEff1/VNomEff2/VNomEff3 (native Converter.VNomEff "
-                    "voltage vector). Native IMaxDC is a separate rating. Native IMaxDC and per-MPPT fields "
-                    "such as IscMaxMain/IscMaxSec have no sourced synthesis input."
-                )
-        return result
 
     try:
         with store.lock:

@@ -303,8 +303,6 @@ def build_explicit_subarrays_plan(
 
     shared_inverters = 0
     for gid, members in shared_groups.items():
-        if len(members) < 2:
-            raise ValueError(f"power_sharing_inverter_id={gid} requires at least 2 subarrays sharing the inverter(s)")
         inv_counts = {m["n_inverter"] for m in members}
         if len(inv_counts) != 1:
             raise ValueError(f"power_sharing_inverter_id={gid} members must declare identical n_inverter")

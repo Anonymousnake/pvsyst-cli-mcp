@@ -136,9 +136,11 @@ def _details(text: str) -> tuple[dict[str, _FieldHit], dict[str, Any]]:
     for key, pattern in (("NCelS", r"\b(\d{2,3})\s+in\s+series\b"),
                          ("NCelP", r"\b([1-6])\s+in\s+parallel\b")):
         hits = [m for row in cell_rows for m in re.finditer(pattern, row, re.I)]
+        hits.extend(match for row in cell_rows if (match := re.fullmatch(rf"{key}\s*[:=]\s*(\d+)", row.strip(), re.I)))
         if hits and len({m[1] for m in hits}) == 1:
             hit = hits[0]
-            if key == "NCelP" or 18 <= int(hit[1]) <= 300:
+            low, high = (1, 6) if key == "NCelP" else (18, 300)
+            if low <= int(hit[1]) <= high:
                 fields[key] = (float(hit[1]), "count", hit[0], hit[1], "")
     m_diode = re.search(r"\b([1-9])\s+(bypass\s+diodes?)\b", text, re.I)
     if m_diode:
@@ -159,7 +161,7 @@ def _details(text: str) -> tuple[dict[str, _FieldHit], dict[str, Any]]:
 
     for tech, pat in _TECH_PATTERNS:
         if pat.search(text):
-            meta["cell_technology"] = tech
+            meta["cell_material" if tech in ("mono", "poly") else "cell_technology"] = tech
             break
     return fields, meta
 
@@ -203,6 +205,66 @@ _PREFIX_REJECT = re.compile(
     r"coeff(?:icient)?|temp(?:erature)?|tolerance|公差|温度系数|[%+±~]|[-−]$",
     re.I,
 )
+
+
+_TABLE_DETAILS = {
+    'length': ('Height', 'mm', 1, 5000), 'height': ('Height', 'mm', 1, 5000),
+    'width': ('Width', 'mm', 1, 5000), 'thickness': ('Depth', 'mm', 1, 5000), 'depth': ('Depth', 'mm', 1, 5000),
+    'isc coefficient': ('MuISC', 'pct_per_degC', 0.01, 0.15),
+    'voc coefficient': ('muVocSpec', 'pct_per_degC', -0.55, -0.15),
+    'pmax coefficient': ('muPmpReq', 'pct_per_degC', -0.65, -0.15),
+    'system voltage iec': ('VMaxIEC', 'V', 600, 2000),
+    'cells in series': ('NCelS', 'count', 18, 300),
+}
+_UNIT_GROUPS = {
+    'dimensions': ('height', 'length', 'width', 'depth', 'thickness'),
+    'temperature coefficients': ('isc coefficient', 'voc coefficient', 'pmax coefficient'),
+    'system voltage': ('system voltage iec',),
+}
+_PRINTED_UNITS = {'W': ('W', 'Wp'), 'pct_per_degC': ('%/C', '%/\u00b0C', '%/degC')}
+_DECIMAL_CELL = re.compile(r'[+-]?\d+(?:\.\d+)?')
+
+
+def named_pan_units(numbered):
+    """Map explicitly named quantities to printed units and original line numbers."""
+    units = {}
+    legend = None
+    for number, text in numbered:
+        if match := re.match(r'\s*Units\s*[:=]\s*(.+)', text, re.I):
+            if not re.search(r'\s+in\s+', match[1], re.I):
+                continue
+            if legend is not None:
+                raise ValueError(f'Multiple unit legends at lines {legend} and {number}')
+            legend = number
+            clauses = match[1].strip().rstrip('.').split(';')
+        elif legend and re.match(r'\s*(?:All )?temperature coefficients in ', text, re.I):
+            clauses = [text.strip().partition('.')[0]]
+        else:
+            continue
+        for clause in clauses:
+            match = re.fullmatch(r'(.+?)\s+in\s+(\S+)', clause.strip(), re.I)
+            if not match:
+                continue
+            for name in re.split(r',\s*|\s+and\s+', match[1], flags=re.I):
+                key = ' '.join(name.casefold().split()).removeprefix('all ')
+                for label in _UNIT_GROUPS.get(key, (key,)):
+                    if label in units and units[label][0] != match[2]:
+                        raise ValueError(f'Conflicting units for {label} at line {number}')
+                    units[label] = match[2], number
+    return units
+
+
+def _table_detail(parts, line, unit_column):
+    key, unit, low, high = _TABLE_DETAILS[parts[0].casefold()]
+    token = parts[1] if unit_column else ''
+    if unit_column and token not in _PRINTED_UNITS.get(unit, (unit,)):
+        return None
+    hits = []
+    for raw in parts[1 + int(unit_column):]:
+        numeric = raw.isascii() and raw.isdigit() if unit == 'count' else _DECIMAL_CELL.fullmatch(raw)
+        value = float(raw) if numeric else None
+        hits.append((value, unit, line.strip(), raw, '') if value is not None and low <= value <= high else None)
+    return key, hits, (unit_column, token)
 
 
 def _parse_interleaved_header(row: str, n_cols: int) -> tuple[int, int] | None:
@@ -318,6 +380,22 @@ def _rows(text, sections):
             if not has_other:
                 sub_layout = (1, 0)
             row = re.sub(r"^STC[\s:|]+", "", row, flags=re.I)
+        if enabled and len(columns) == 1 and (coefficient := re.fullmatch(
+                r'(MuIsc|MuVoc|MuPmp)_(pct_C)\s*[:=]\s*([+-]?\d+(?:\.\d+)?)', row, re.I)):
+            label = {'muisc': 'isc', 'muvoc': 'voc', 'mupmp': 'pmax'}[coefficient[1].casefold()]
+            key, unit, low, high = _TABLE_DETAILS[label + ' coefficient']
+            value = float(coefficient[3])
+            hit = (value, unit, row, coefficient[3], '') if low <= value <= high else None
+            yield columns, key, [hit], (1, 0), (True, coefficient[2]), number
+            continue
+        if enabled and len(columns) > 1 and sub_layout == (1, 0):
+            parts = [part.strip() for part in re.split(r'[|\t]', row)]
+            if (parts[0].casefold() in _TABLE_DETAILS and len(parts) > 1 and
+                    (sections[-1].unit_column or all(_DECIMAL_CELL.fullmatch(part) for part in parts[1:]))):
+                if detail := _table_detail(parts, line, sections[-1].unit_column):
+                    key, hits, units = detail
+                    yield columns, key, hits, sub_layout, units, number
+                continue
         # A model heading may itself consist solely of printed power bins.
         numeric = re.match(r"^(?:module\s+)?(?:models?|type|(?:组件|产品)?型号)[\s:|：]*(?=\d{3}\b)", row, re.I)
         if numeric:
@@ -348,7 +426,7 @@ def _rows(text, sections):
         if not cells or len(cells) > 64:
             continue
         prefix = tail[:cells[0].start()]
-        if _PREFIX_REJECT.search(prefix):
+        if _PREFIX_REJECT.search(prefix) or re.search(r'\bsystem\b', prefix, re.I):
             continue
         if any(tail[a.end():b.start()].strip() not in ("", "|", ";") for a, b in zip(cells, cells[1:])):
             continue
@@ -521,6 +599,34 @@ def _associate_separate_units(text, fields, meta):
             meta.setdefault("context_unit_fields", {})[key] = "separate_line" if separate else "legend"
 
 
+def _associate_named_units(text, fields, meta, group, model, sections):
+    lines = text.splitlines(keepends=True)
+    units = named_pan_units(enumerate(lines, 1))
+    if not units:
+        return
+    if (sum(bool(section.names) for section in sections) != 1 or
+            sum(name.casefold() == model.strip().casefold() for name in group) != 1):
+        raise ValueError('Named unit legends require one exact printed model column')
+    for key, number in meta.get('field_lines', {}).items():
+        value, unit, row, raw, token = fields[key]
+        parts = [part.strip() for part in re.split(r'[|\t]', row.strip(' |\t'))]
+        label = parts[0].casefold()
+        if label in units and units[label][0] not in _PRINTED_UNITS.get(unit, (unit,)):
+            raise ValueError(f'Conflicting units for {label} at line {units[label][1]}')
+        if token or unit == 'count':
+            continue
+        if label not in units or len(parts) != len(group) + 1:
+            fields.pop(key)
+            continue
+        printed, end = units[label]
+        if end <= number or not all(_DECIMAL_CELL.fullmatch(part) for part in parts[1:]):
+            continue
+        excerpt = ''.join(lines[number - 1:end]).strip()
+        if len(excerpt) <= 4000:
+            fields[key] = value, unit, excerpt, raw, printed
+            meta.setdefault('context_unit_fields', {})[key] = 'legend'
+
+
 def select_pan(
     text: str,
     model: str | None = None,
@@ -648,10 +754,15 @@ def select_pan(
             "column_index": meta["selected_model_column"],
             "heading_unit_fields": sorted(k for k, is_h in heading_unit_keys.items() if is_h),
         }
+    if not errors and model and first_group:
+        try:
+            _associate_named_units(text, electrical, meta, first_group, model, sections)
+        except ValueError as exc:
+            errors.append(str(exc))
     if not errors:
         if not multi and selected and len(names) == 1:
             _associate_separate_units(text, electrical, meta)
-        fields.update(electrical)
+        fields.update({key: hit for key, hit in electrical.items() if key in _LABELS or hit[4] or hit[1] == 'count' or not multi})
     else:
         meta.pop("context_unit_fields", None)
     return PanSelection(fields, meta, material_text)

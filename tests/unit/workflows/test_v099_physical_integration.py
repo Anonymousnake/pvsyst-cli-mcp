@@ -17,6 +17,18 @@ SECTION = {'source': 'Fixed rack schedule A', 'unit': 'm', 'low_edge': 0.3, 'slo
 
 
 class PhysicalIntegrationTests(unittest.TestCase):
+    def test_wind_preflight_shows_only_supported_wiring_and_no_thermal_claim(self):
+        from pvsyst_auto.api.schemas_network import ProjectNetwork
+        for house in (False, True):
+            result = {'issues': []}
+            self.assertFalse(preflight_physical({'losses': {'UFactor': 25, 'wind_factor': 1}}, result, house=house))
+            self.assertEqual(result['wind_thermal_check']['status'], 'unverified')
+            self.assertIn('spec.subarrays', result['issues'][0]['message'])
+            self.assertEqual('network_example' in result, not house)
+            if not house:
+                network = ProjectNetwork.model_validate(result['network_example'])
+                self.assertEqual(network.zones[0].strings[0].inverter_id, network.inverters[0].id)
+
     def test_both_design_flows_refuse_height_before_opening_project(self):
         from contextlib import nullcontext
         store = Mock(lock=nullcontext())

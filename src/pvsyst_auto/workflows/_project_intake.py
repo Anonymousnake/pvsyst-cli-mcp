@@ -7,6 +7,8 @@ from pathlib import Path
 from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.workflows._conflict_impact import _OPTIONAL_REVIEW, prioritize_questions
 from pvsyst_auto.workflows._intake_records import TERM_FIELDS
+from pvsyst_auto.workflows._inspection_evidence import inspection_questions, inspection_summary, review_planes
+from pvsyst_auto.workflows._ordered_model import ordered_columns
 from pvsyst_auto.workflows._source_basis import review_basis
 from pvsyst_auto.workflows.attachments import read_attachment
 from pvsyst_auto.workflows.design_facts import (
@@ -174,6 +176,7 @@ def decision_brief(spec, report):
                 continue
         priority = 'blocker' if field in blockers else 'review' if field in _OPTIONAL_REVIEW or field.endswith('.file_name') else 'input'
         questions.setdefault(field, {**row, 'priority':priority})
+    inspection_questions(report, questions)
     ranked_questions, top_question = prioritize_questions(report, list(questions.values()))
     report['questions'] = ranked_questions
     report['top_decision_question'] = top_question
@@ -185,6 +188,7 @@ def decision_brief(spec, report):
         'top_question_field': top_question['field'] if top_question else None,
         'conflict_impact_count': len(report.get('conflict_impacts') or ()),
     }
+    inspection_summary(report)
     report['review_required'] |= bool(ranked_questions or report['decision_summary']['assumed_or_transcribed'])
     if report.get('issues'):
         report['decision_summary']['levels']['E'] = len(blockers)
@@ -200,6 +204,25 @@ def resolve_bundle(workspace, spec):
     documents = []
     rows = _collect(Path(workspace), config, initial, document_blocks=documents)
     groups = _groups(rows)
+
+    def resolve_scope(draft):
+        settings = draft['design_sources']
+        group = settings.get('group')
+
+        def included(name):
+            return not name or not group or _key(name) == _key(group)
+
+        tables = [dict(table) for table in initial.get('model_tables', ()) if included(table.get('group'))]
+        scoped = [(source, row) for source, row in rows if included(row.group)] if tables else rows
+        scoped = ordered_columns(scoped, tables, settings, draft)
+        collected = (scoped, initial['sources'], *initial['issues'])
+        resolved, brief = resolve_design_facts(workspace, draft, collected=collected)
+        if tables:
+            brief['model_tables'] = tables
+        review_planes(brief, [plane for plane in initial.get('plane_evidence', ()) if included(plane['group'])])
+        review_basis(documents, settings, resolved, brief)
+        return resolved, brief
+
     if len(groups) > 1 and not config.get('group') and (config.get('inspect_only') or spec.get('network')):
         result, report = resolve_design_facts(workspace, {k:v for k,v in spec.items() if k != 'design_sources'})
         report['groups'] = sorted(groups.values(), key=_key)
@@ -209,14 +232,12 @@ def resolve_bundle(workspace, spec):
             _issue(report, 'design_sources.group', 'Choose a group to inspect more than 16 arrays')
         report['issues'].extend(initial['issues'])
         if not report['issues']:
-            collected = (rows, initial['sources'])
             for group in report['groups']:
                 draft = {**spec,'design_sources':{**config,'group':group}}
                 if spec.get('network'):
                     for field in ('tilt','azimuth','target_dc_kw','network'):
                         draft.pop(field, None)
-                resolved, sub = resolve_design_facts(workspace, draft, collected=collected)
-                review_basis(documents, draft['design_sources'], resolved, sub)
+                resolved, sub = resolve_scope(draft)
                 if not sub['issues']:
                     try:
                         bind_equipment(workspace, config, resolved, sub)
@@ -228,8 +249,7 @@ def resolve_bundle(workspace, spec):
                     _issue(report, 'design_sources.group.'+group, 'Resolve the conflicts in this group before use')
             report['questions'].append({'field':'design_sources.group','message':'Select the array to simulate or bind the groups to a network'})
     else:
-        result, report = resolve_design_facts(workspace, spec, collected=(rows, initial['sources'], *initial['issues']))
-        review_basis(documents, config, result, report)
+        result, report = resolve_scope(spec)
     for key in ('questions','warnings'):
         report[key].extend(initial[key])
     return result, report

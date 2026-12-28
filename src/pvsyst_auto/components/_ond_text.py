@@ -6,7 +6,8 @@ from decimal import Decimal
 
 from .source_binding import (DECIMAL_LITERAL, _COUNT_WORD, _contains_model, _unit_matches,
                              _unit_token_follows_number)
-from ._ond_topology import extract_ond_topology
+from ._ond_ratings import finish_ratings, prose_ratings
+from ._ond_topology import MODEL_SECTION, extract_ond_topology, prose_sentences
 
 Hit = tuple[float, str, str, str, str]
 _MODEL = re.compile(
@@ -19,13 +20,16 @@ _LABELS = {
     "PMaxOUT": rf"{_MAX}\s+(?:(?:ac|output)\s+)+(?:active\s+)?power|{_MAX}\s+active\s+power|(?:ac\s+)?(?:{_MAX}\s+continuous|continuous\s+{_MAX})\s+(?:ac\s+)?active(?:\s+output)?(?:\s+power)?\b|最大(?:交流)?(?:输出)?有功功率|最大(?:交流)?输出功率",
     "apparent": rf"{_MAX}\s+(?:ac\s+)?(?:output\s+)?apparent\s+power|最大(?:交流)?(?:输出)?视在功率",
     "VAbsMax": rf"(?:absolute\s+)?{_MAX}\s+(?:(?:\(?dc\)?\s+)?input|dc)\s+voltage|最大(?:直流)?输入电压",
-    "nom_dc_v": r"(?:rated|nominal)\s+(?:dc\s+input|dc|input)\s+voltage|(?:额定|标称)(?:直流)?输入电压|(?:额定|标称)直流(?:工作)?电压",
-    "VOutConv": r"(?:rated|nominal)\s+(?:ac\s+)?(?:output\s+|grid\s+)?voltage|grid\s+voltage|ac\s+output\s+voltage|(?:transformerless\s+)?(?:single|three)[ -]+phase\s+output|(?:额定|标称)(?:交流)?(?:电网|输出|并网)?电压",
+    "nominal_dc_voltage_v": r"(?:rated|nominal)\s+(?:dc\s+input|dc|input)\s+voltage|nominal\s+dc(?=\s*[:=])|(?:额定|标称)(?:直流)?输入电压|(?:额定|标称)直流(?:工作)?电压",
+    "start_voltage_v": r"start[- ]?up(?:\s+voltage)?(?=\s*[:=]|\s+\d)",
+    "terminal_rating_a": r"terminal\s+rating",
+    "Night_Loss": r"night\s+(?:draw|loss|consumption)",
+    "VOutConv": r"(?:rated|nominal)\s+(?:ac\s+)?(?:output\s+|grid\s+)?voltage|grid\s+voltage|ac\s+output\s+voltage|(?:transformerless\s+)?(?:single|three)[ -]+phase\s+output(?=\s*[,|:=\d])|(?:额定|标称)(?:交流)?(?:电网|输出|并网)?电压",
     "range": r"(?:mppt?|mpp tracker)\s*(?:operating\s+|working\s+)?voltage\s+(?:range|window)|(?:operating\s+)?voltage range of mppt|mppt?\s*(?:工作|跟踪)?电压范围",
     "EfficMax": rf"(?:{_MAX}|peak)\s+(?:inverter\s+|conversion\s+)?eff(?:iciency|\.)?|(?:最高|最大)(?:转换)?效率",
     "EfficEuro": r"(?:cec\s*/\s*)?euro(?:pean)?\.?\s*(?:/\s*cec\s+)?(?:weighted\s+)?eff(?:iciency|\.)?|weighted efficiency\s*\(euro(?:pean)?\)|欧洲(?:加权)?效率",
     "NbMPPT": r"(?:number|no\.?)\s+of\s+(?:independent\s+)?mpp(?:t)?(?:\s+trackers?|s)?|mppt\s+(?:tracker\s+)?count|mppt\s*(?:数量|路数|个数|数)|独立mppt路数",
-    "in_per_mppt": (
+    "inputs_per_mppt": (
         rf"(?:{_MAX}\s+)?(?:(?:number|no\.?)\s+of\s+)?(?:dc\s+|pv\s+|input\s+)?(?:inputs?|strings?)\s*(?:per|/)\s*mppt"
         rf"|每路\s*mppt\s*(?:最大)?(?:输入)?(?:组串|输入)(?:数|路数)|(?:最大)?(?:输入)?组串数\s*/\s*mppt"
     ),
@@ -35,11 +39,11 @@ _LABELS = {
     ),
     "VMppMin": r"minimum\s+mppt\s+voltage",
     "VMPPMax": r"maximum\s+mppt\s+voltage",
-    "isc_per": (
+    "max_isc_per_mppt_a": (
         rf"(?:{_MAX}\s+)?(?:dc\s+|pv\s+|input\s+)?(?:short[- ]?circuit\s+current|isc(?:\s+pv)?)\s*(?:\(\s*)?(?:per|/)\s*mppt(?:\s*\))?"
         rf"|每路\s*mppt\s*(?:最大)?短路电流|最大短路电流\s*(?:/|每路)\s*mppt"
     ),
-    "per": rf"{_MAX}\s+(?:dc\s+)?(?:input\s+)?current\s*(?:per|/)\s*mppt|每路\s*mppt\s*最大输入电流",
+    "max_input_current_per_mppt_a": rf"{_MAX}\s+(?:dc\s+)?(?:operating\s+)?(?:input\s+)?current\s*(?:per|/)\s*mppt|每路\s*mppt\s*最大输入电流",
     "IDCMax": rf"{_MAX}\s+(?:total\s+(?:dc\s+)?input|dc(?:\s+input)?)\s+current|{_MAX}\s+input\s+current(?=\s*\(\s*idcmax\s*\))|最大(?:直流)?总输入电流|最大(?:直流)?输入总电流",
     "phases": r"(?:number|no\.?)\s+of\s+phases|(?:ac\s+|grid\s+|output\s+)?phases?(?=\s*(?:[:=：|;；]|\d))|相数",
 }
@@ -47,13 +51,14 @@ _ROWS = re.compile("|".join(f"(?P<{k}>{v}|{k})" for k, v in _LABELS.items()), re
 _LIMITS = {
     "PNomConv": ("kW", 0.1, 10000), "PMaxOUT": ("kW", 0.1, 12000),
     "apparent": ("kVA", 0.1, 12000), "VAbsMax": ("V", 400, 2000),
-    "nom_dc_v": ("V", 100, 1800),
+    "nominal_dc_voltage_v": ("V", 100, 1800), "start_voltage_v": ("V", 1, 2000),
+    "terminal_rating_a": ("A", 0.1, 2000), "Night_Loss": ("W", 0, 10000),
     "VOutConv": ("V", 110, 1200), "VMppMin": ("V", 10, 2000),
     "VMPPMax": ("V", 50, 2000), "EfficMax": ("%", 85, 99.9),
     "EfficEuro": ("%", 85, 99.9), "NbMPPT": ("count", 1, 64),
-    "in_per_mppt": ("count", 1, 64), "NbInputs": ("count", 1, 2048),
-    "IDCMax": ("A", 10, 20000), "per": ("A", 1, 2000),
-    "isc_per": ("A", 1, 3000), "phases": ("count", 1, 3),
+    "inputs_per_mppt": ("count", 1, 64), "NbInputs": ("count", 1, 2048),
+    "IDCMax": ("A", 10, 20000), "max_input_current_per_mppt_a": ("A", 1, 2000),
+    "max_isc_per_mppt_a": ("A", 1, 3000), "phases": ("count", 1, 3),
 }
 _NUM = r"(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:[.,]\d+)?)"
 # The shared binder is authoritative about dimensional words in count phrases.
@@ -193,8 +198,10 @@ def _headers(text):
     for n, row in enumerate(text.splitlines()):
         names = [m for m in _MODEL.findall(row) if not _NON_MODEL_STD.match(m)]
         if not names and re.match(r"\s*(?:model|(?:产品|逆变器)?型号)", row, re.I):
-            names = [m for m in re.findall(r"\b(?=[A-Z0-9.-]*\d)[A-Z][A-Z0-9._-]{2,}\b", row, re.I)
+            names = [m for m in re.findall(r"\b(?=[A-Z0-9.-]*\d)(?=[A-Z0-9.-]*[A-Z])[A-Z0-9._-]{3,}\b", row, re.I)
                      if not _NON_MODEL_STD.match(m)]
+        if not names and (section := MODEL_SECTION.fullmatch(row.strip())):
+            names = [section[1].strip()]
         if names:
             headers[n] = names
     return headers
@@ -251,10 +258,8 @@ def _prose_rows(text: str) -> str:
         if "|" in line or "\t" in line:
             rows.append(line)
             continue
-        sentences = re.split(r"(?<!\bMax)(?<!\bNo)(?<!\bEff)\.(?=\s+[A-Za-z]|\s*$)", line, flags=re.I)
-        for sentence in sentences:
-            clauses = re.sub(r"(?:[;；,:，]\s*(?:and\s+)?|\s+and\s+)(?=" + _ROWS.pattern
-                             + r"|(?:nominal\s+dc|start[- ]?up(?:\s+voltage)?)\s*[:=])",
+        for sentence in prose_sentences(line):
+            clauses = re.sub(r"(?:[;；,:，]\s*(?:and\s+)?|\s+and\s+)(?=" + _ROWS.pattern + r")",
                              "\n", sentence, flags=re.I)
             rows.append(re.sub(r"[;；](?=\s*[A-Za-z])(?!\s*(?:or|alternatively)\b)"
                                r"(?![^\n]*\d\s*k?V(?:ac|dc|olts?)?\b)", "\n", clauses, flags=re.I))
@@ -271,6 +276,8 @@ def extract_ond(text: str, model: str | None = None):
     if model and not selected:
         selected = literal_model_alias(text, model, names.values())
     meta = {"detected_models": list(names.values()), "selected_model": selected}
+    if model and names and not selected:
+        return {}, {**meta, "ambiguous_fields": []}
     fields = {}
     ambiguous = set()
     columns = []
@@ -291,22 +298,26 @@ def extract_ond(text: str, model: str | None = None):
             if not cells or len({hit[0] for hit in candidates}) != 1:
                 ambiguous.add(field)
             else:
-                fields[field] = candidates[0]
+                fields[field] = (candidates[0] if len(candidates) == 1 else
+                                 max(candidates, key=lambda hit: (bindable(hit), len(hit[2]))))
 
     for n, line in enumerate(text.splitlines()):
         row = line.strip()
         clean = row.strip("| \t*")
         if n in headers:
             columns = headers[n]
-            if len(columns) == 1:
+            if len(columns) == 1 and selected == columns[0]:
                 vals, hits = _scan_phase_cell(clean, row)
                 global_phase_vals.update(vals)
                 global_phase_hits.extend(hits)
             continue
         label = _ROWS.match(clean)
         indices = [i for i, s in enumerate(columns) if selected and s.casefold() == selected.casefold()]
-        if columns and selected and not indices:
+        if columns and not indices and (selected or len(columns) == 1):
             continue
+        if len(columns) <= 1 and (len(names) <= 1 or indices):
+            for field, hit in prose_ratings(clean):
+                merge_cells((field,), [(hit,)] if hit else [], indices)
         table_row = _table_row(line, len(columns)) if len(columns) > 1 else clean
         table_row = table_row.replace("；", ";")
         if not label:
@@ -394,15 +405,15 @@ def extract_ond(text: str, model: str | None = None):
             if found_paren:
                 tail = (column_separator or "|").join(cleaned_parts)
                 if all(v is not None for v in per_raws):
-                    extra_per_mppt = _cells("in_per_mppt", " | ".join(str(v) for v in per_raws), row)
+                    extra_per_mppt = _cells("inputs_per_mppt", " | ".join(str(v) for v in per_raws), row)
                 elif len(in_parts) == len(columns) and len(indices) == 1 and per_raws[indices[0]] is not None:
-                    extra_per_mppt = _cells("in_per_mppt", str(per_raws[indices[0]]), row)
+                    extra_per_mppt = _cells("inputs_per_mppt", str(per_raws[indices[0]]), row)
         if key in ("IDCMax", "NbInputs") and re.search(r"per|/|每|mppt", tail, re.I):
             continue
         cells = _cells(key, tail, row, column_separator=column_separator, heading=heading)
         merge_cells(keys, cells, indices)
         if extra_per_mppt:
-            merge_cells(("in_per_mppt",), extra_per_mppt, indices)
+            merge_cells(("inputs_per_mppt",), extra_per_mppt, indices)
     phase_vals = col_phase_vals if col_phase_vals else global_phase_vals
     phase_hits = col_phase_hits if col_phase_vals else global_phase_hits
     if len(phase_vals) == 1:
@@ -418,14 +429,12 @@ def extract_ond(text: str, model: str | None = None):
         ambiguous.add("phases")
     for field in ambiguous:
         fields.pop(field, None)
-    topology = extract_ond_topology(original_text, model or selected)
+    topology = extract_ond_topology(original_text, selected or model) if selected or len(names) <= 1 else None
     if topology is not None:
-        meta["topology"] = {
-            key: topology[key] for key in ("status", "issues", "socket_count", "derived_inputs", "excerpt", "source_position")
-        }
+        meta["topology"] = {key: value for key, value in topology.items() if key not in ("mppt_hit", "inputs_hit")}
         if topology["status"] != "ok":
             ambiguous.add("NbInputs")
-            if any(issue.startswith("Conflicting MPPT counts") for issue in topology["issues"]):
+            if not topology["mppt_hit"] or any(issue.startswith("Conflicting MPPT counts") for issue in topology["issues"]):
                 ambiguous.add("NbMPPT")
             elif "NbMPPT" not in ambiguous:
                 fields["NbMPPT"] = topology["mppt_hit"]
@@ -438,30 +447,22 @@ def extract_ond(text: str, model: str | None = None):
                     continue
                 if fields.setdefault(field, hit)[0] != hit[0]:
                     ambiguous.add(field)
-            if topology["socket_count"] is not None and "in_per_mppt" in fields:
-                if fields["in_per_mppt"][0] != topology["socket_count"]:
-                    ambiguous.add("NbInputs")
-            if topology["derived_hit"] is not None and "NbInputs" not in ambiguous:
+            if topology["socket_count"] is not None:
+                socket = (topology["socket_count"], "count", topology["socket_excerpt"], topology["socket_value_text"], "")
+                if fields.setdefault("inputs_per_mppt", socket)[0] != socket[0]:
+                    ambiguous.add("inputs_per_mppt")
+            if "NbMPPT" in ambiguous or "inputs_per_mppt" in ambiguous:
+                ambiguous.add("NbInputs")
+            if derived_input is not None and "NbInputs" not in ambiguous and "NbInputs" not in fields:
                 meta["derived_fields"] = {"NbInputs": {
-                    "value": int(topology["derived_hit"][0]),
+                    "value": derived_input,
                     "unit": "count",
                     "derivation": f"NbMPPT ({int(topology['mppt_hit'][0])}) x sockets per MPPT ({topology['socket_count']})",
-                    "excerpt": topology["excerpt"],
-                    "source_position": topology["source_position"],
+                    **{key: topology[key] for key in ("excerpt", "source_position", "socket_excerpt", "socket_position")},
                 }}
         for field in ambiguous:
             fields.pop(field, None)
-    if "per" in fields:
-        amps = fields.pop("per")[0]
-        meta["max_input_current_per_mppt_a"] = amps
-        if "NbMPPT" in fields:
-            meta["inferred_total_idc_max_a"] = round(amps * fields["NbMPPT"][0], 2)
-    if "isc_per" in fields:
-        meta["max_isc_per_mppt_a"] = fields.pop("isc_per")[0]
-    if "in_per_mppt" in fields:
-        meta["inputs_per_mppt"] = int(fields.pop("in_per_mppt")[0])
-    if "nom_dc_v" in fields:
-        meta["nominal_dc_voltage_v"] = fields.pop("nom_dc_v")[0]
+    finish_ratings(fields, meta, ambiguous)
     # Apparent power isn't active power. Keep its own evidence, never relabel VA as W.
     if "apparent" in fields:
         value, unit, row, raw, token = fields.pop("apparent")

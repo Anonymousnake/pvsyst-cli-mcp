@@ -61,8 +61,6 @@ def _check_subarrays(rows, report):
 
 
 def _bind_house_wiring(out, resolved, report, has_source_project):
-    from ._fixed_design import _shared_port_rows
-
     rows = report['applied'].get('subarrays')
     if not rows:
         return
@@ -77,8 +75,8 @@ def _bind_house_wiring(out, resolved, report, has_source_project):
         return
     fields = ('n_mod_serie', 'n_string_ch', 'n_inverter', 'n_inv_mppt', 'independent_mppt', 'power_sharing_inverter_id')
     out['subarrays'] = report['applied']['subarrays'] = [
-        dict(subarray_id=index, orientation_id=1, comment=row['label'], **{key: row[key] for key in fields})
-        for index, row in enumerate(_shared_port_rows(rows), 1)]
+        dict(subarray_id=index, orientation_id=row.get('orientation_id', 1), comment=row['label'], **{key: row[key] for key in fields})
+        for index, row in enumerate(rows, 1)]
 
 
 def _lock_as_built(out: dict[str, Any], report: dict[str, Any]) -> None:

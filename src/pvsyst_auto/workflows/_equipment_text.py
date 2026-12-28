@@ -48,6 +48,15 @@ def context_rows(lines):
     identity = None
     offer = None
     for number, text in enumerate(lines, 1):
+        totals = re.match(r'\s*DC totals per inverter:\s*(\d+(?:\.\d+)? A) operating,\s*'
+                          r'(\d+(?:\.\d+)? A) short[- ]circuit(?=[,.;]|$)', text, re.I)
+        if totals:
+            yield 'inverter.unit_max_operating_current_a', totals[1], number, None, text.strip()
+            yield 'inverter.unit_max_short_circuit_current_a', totals[2], number, None, text.strip()
+        if re.match(r'\s*Each tracker\b', text, re.I):
+            for match in re.finditer(r'[.;]\s+(Maximum (?:operating|short[- ]circuit) current per MPPT|Terminal rating)'
+                                     r':\s*(\d+(?:\.\d+)? A)(?=[.;]|$)', text, re.I):
+                yield match[1].replace('-', ' '), match[2], number, None, text.strip()
         if re.search(r"\b(?:eta|continuous|active rating|load)\b", text, re.I):
             quote = " ".join(part.strip() for part in lines[number - 1:number + 3])
             if (match := _ETA.search(quote)) and match.start() < len(text.strip()):

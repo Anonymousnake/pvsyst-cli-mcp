@@ -10,6 +10,7 @@ from ._equipment_text import superseded
 
 _ALIASES = {"inverter": "inverter_id", "tracker": "mppt", "string_count": "strings",
             "port": "socket", "terminal": "socket", "socket_id": "socket"}
+_ACTIVE = {"required", "energized", "energised", "live", "connected"}
 
 
 def register_columns(heads):
@@ -49,7 +50,7 @@ def tracker_records(rows, source, block, names):
         if ("project" in data and not data["project"]) or _key(data.get("coverage", "complete")) not in {
                 "complete", "full", "project", "whole project", "all"}:
             raise ValueError(f"Confirm whole-project MPPT register coverage at line {line}")
-        details = {key: data[key] for key in ("project", "plane", "socket", "inverter_model", "module_model",
+        details = {key: data[key] for key in ("project", "plane", "socket", "string_id", "status", "inverter_model", "module_model",
                                               "tilt_deg", "azimuth_deg", "coverage") if key in data}
         details.update(inverter_id=inverter, mppt=str(int(mppt)), strings=int(strings), modules_per_string=int(length))
         yield _Record("feeder_summary", f"{inverter}/MPPT {int(mppt)}: {strings}", block, line, group, None,
@@ -73,6 +74,8 @@ def tracker_records(rows, source, block, names):
 def merge_trackers(records, ports, evidence, report):
     registers = defaultdict(dict)
     coverage = set()
+    strings = {}
+    names = {}
     for fact in records:
         source = fact["source"]
         row = source["register"]
@@ -82,12 +85,38 @@ def merge_trackers(records, ports, evidence, report):
             return False
         port = _key(row["inverter_id"]), row["mppt"]
         socket = _key(row.get("socket", ""))
+        if socket.isdecimal():
+            socket = str(int(socket))
         previous = registers[port]
         if previous and (not socket or "" in previous or socket in previous):
             other = previous.get(socket) or next(iter(previous.values()))
             _conflict(report, "feeder_summary", [other, fact],
                       f"Overlapping register rows for {row['inverter_id']} MPPT {port[1]} {socket.upper()}. Confirm socket coverage.")
             return False
+        if 'status' in row and _key(row['status']) not in _ACTIVE:
+            _conflict(report, 'subarrays', [fact], f"{row['inverter_id']} MPPT {port[1]} terminal {socket}: "
+                      f"status {row['status']!r} is not confirmed active. Reconcile the register before assigning strings.")
+            return False
+        for field in ('inverter_id', 'plane'):
+            if field in row:
+                original = names.setdefault((field, _key(row[field])), fact)
+                label = original['source']['register'][field]
+                if label != row[field]:
+                    _conflict(report, 'subarrays', [original, fact], f"Ambiguous {field} aliases {label!r} and {row[field]!r}.")
+                    return False
+        if previous:
+            other = next(iter(previous.values()))
+            plane = other["source"]["register"].get("plane", "")
+            if _key(plane) != _key(row.get("plane", "")):
+                _conflict(report, "subarrays", [other, fact],
+                          f"{row['inverter_id']} MPPT {port[1]} crosses planes {plane} and {row.get('plane', '')}.")
+                return False
+        if string := _key(row.get("string_id", "")):
+            if string in strings:
+                _conflict(report, "subarrays", [strings[string], fact],
+                          f"Duplicate string_id {row['string_id']} in the MPPT register. Assign each string once.")
+                return False
+            strings[string] = fact
         previous[socket] = fact
     for port, sockets in registers.items():
         count = sum(fact["source"]["register"]["strings"] for fact in sockets.values())

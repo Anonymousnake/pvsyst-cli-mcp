@@ -137,6 +137,22 @@ def summarize_horizon(horizon: Any) -> Any:
     return out
 
 
+def _compact_citation(item):
+    if not isinstance(item, dict):
+        return item
+    keys = ("field", "sourceID", "source_id", "model", "model_column", "page", "value", "unit",
+            "value_span", "unit_span", "derived")
+    compact = {key: item[key] for key in keys if item.get(key) is not None}
+    contextual = item.get("unit_binding") != "suffix"
+    if contextual:
+        compact.update({key: item[key] for key in ("unit_binding", "reference_match") if key in item})
+    for key in ("value", "unit"):
+        literal = "source_" + key + "_text"
+        if item.get(literal) is not None and (contextual or item[literal] != str(item.get(key))):
+            compact[literal] = item[literal]
+    return compact
+
+
 def compact_component_response(
     result: dict[str, Any],
     *,
@@ -162,12 +178,9 @@ def compact_component_response(
             summary["errors"] = list(ic["errors"])
         out["inherited_curves_summary"] = summary
     if isinstance(prov := out.get("provenance"), list):
-        out["provenance"] = [
-            {k: item[k] for k in ("field", "sourceID", "source_id", "value", "unit") if k in item}
-            if isinstance(item, dict)
-            else item
-            for item in prov
-        ]
+        out["provenance"] = [_compact_citation(item) for item in prov]
+    if isinstance(queries := out.get("recommended_web_queries"), list):
+        out["recommended_web_queries"] = [{"query": item["query"]} for item in queries]
     if isinstance(diff := out.get("diff"), str):
         if type(out.get("diff_lines")) is not int:
             out["diff_lines"] = len(diff.splitlines())

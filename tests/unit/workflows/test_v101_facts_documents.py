@@ -2,11 +2,13 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from pvsyst_auto.scene._author_profiles import module_profile
 from pvsyst_auto.workflows.house_auto import hydrate_house_auto_layout
 from pvsyst_auto.workflows._house_sources import resolve_house_design_sources
 from pvsyst_auto.workflows._input_resolution import resolve_project_inputs
+from pvsyst_auto.workflows._design_facts_extract import _PdfPage
 from pvsyst_auto.components.store import ComponentStore
 from pvsyst_auto.project.variants import VariantStore
 from pvsyst_auto.components.single_diode import synthesize_ond_from_datasheet, synthesize_pan_from_datasheet
@@ -76,6 +78,92 @@ class DocumentTests(unittest.TestCase):
         self.assertEqual(facts['module.pnom_wp']['source']['column'], 'AX-400')
         self.assertEqual(facts['modules_per_string']['source']['series_source']['line'], 1)
         self.assertEqual(len(facts['string_count']['depends_on']), 8)
+
+    def inspect_bins(self, order, *, units=True, models=('AX-390', 'AX-400', 'AX-410'), pages=1, heading='STC',
+                     legend='Units: Pmax in W; Vmp, Voc and system voltage in V; Imp, Isc and series fuse in A.'):
+        rows = [('Model', 'Unit', *models), ('Pmax', 'W', '390', '400', '410'), ('Vmp', 'V', '40', '40', '40'),
+                ('Imp', 'A', '9.75', '10', '10.25'), ('Voc', 'V', '47', '48', '49'), ('Isc', 'A', '11', '12', '13')]
+        lines = [heading, *['| ' + ' | '.join(row if units else (row[0], *row[2:])) + ' |' for row in rows]]
+        if not units:
+            lines.append(legend)
+        blocks = [_PdfPage('\n'.join(lines), page, line_numbers=list(range(2, 2 * len(lines) + 1, 2)))
+                  for page in range(1, pages + 1)]
+        sources = [{'id': 'bins', 'kind': 'datasheet', 'path': 'UserData/bins.pdf'},
+                   {'id': 'release', 'kind': 'design', 'text': order}]
+        spec = {'design_sources': {'sources': sources, 'inspect_only': True}}
+        (self.root / 'UserData/bins.pdf').write_bytes(b'%PDF-1.4')
+        with patch('pvsyst_auto.workflows._design_facts_extract._verified_pdf_blocks', return_value=blocks):
+            _, report = resolve_project_inputs(SimpleNamespace(workspace=self.root), spec)
+        bound = {item['field']: item for item in report['facts'] if report['resolved'].get(item['field']) == item['id']}
+        return report, bound
+
+    def test_signed_model_binds_only_its_stc_column_and_cites_units(self):
+        for units, model, power, current, position in ((True, 'AX-400', 400, 10, 4), (False, 'AX-410', 410, 10.25, 4),
+                                                       (False, 'AX-390', 390, 9.75, 2)):
+            with self.subTest(model=model):
+                order = f'Signed single-line release S2.\nModule model: {model}. Inverter model: AC-20.'
+                report, facts = self.inspect_bins(order, units=units)
+                self.assertFalse(report['issues'] or report['warnings'])
+                self.assertEqual(facts['module.pnom_wp']['value'], power)
+                self.assertEqual(facts['module.imp_a']['value'], current)
+                source = facts['module.imp_a']['source']
+                self.assertEqual((source['page'], source['header_line'], source['line'], source['unit_line']),
+                                 (1, 4, 10, 10 if units else 16))
+                self.assertEqual((source['column'], source['column_index']), (model, position))
+                table, = report['decision_summary']['model_tables']
+                self.assertEqual((table['selected'], table['equipment']), (model, 'module'))
+                self.assertEqual(table['order_sources'], [{'source_id': 'release', 'line': 2, 'model': model}])
+                self.assertEqual(table['candidates'], ['AX-390', 'AX-400', 'AX-410'])
+                questions = {row['field']: row['message'] for row in report['questions']}
+                self.assertNotIn('module.imp_a', questions)
+                self.assertIn('manufacturer for ' + model, questions['module'])
+
+    def test_column_ambiguities_never_fall_back_to_the_first_or_nearest_bin(self):
+        signed = 'Signed purchase order S2.\nModule model: AX-400'
+        for order, options in ((signed + 'B', {}), (signed.replace('Signed', 'Unsigned'), {}),
+                               ('Physical inventory: 20 Sun AX-400 modules at 400 W (ordered bin in bins.pdf).', {}),
+                               (signed, {'models': ('AX-400', 'AX-400', 'AX-410')}), (signed, {'pages': 2}),
+                               (signed, {'units': False, 'legend': ''}), (signed, {'heading': 'STC / NMOT'})):
+            with self.subTest(order=order, options=options):
+                report, facts = self.inspect_bins(order, **options)
+                self.assertNotIn('module.pnom_wp', facts)
+                self.assertNotIn('module.imp_a', facts)
+                questions = [row for row in report['questions'] if row['field'].startswith('module')]
+                self.assertEqual(len(questions), 1, questions)
+                self.assertIn('page 1, table at line 4', questions[0]['message'])
+                self.assertIn('AX-400', questions[0]['message'])
+        report, facts = self.inspect_bins(signed + '\nModule model: AX-390')
+        self.assertNotIn('module.pnom_wp', facts)
+        self.assertIn('module.model', {issue['field'] for issue in report['issues']})
+        self.assertEqual([row['field'] for row in report['questions'] if row['field'].startswith('module')], ['module.model'])
+
+    def test_multiplane_inspection_keeps_missing_routes_and_scopes_tracker_limits(self):
+        planes = ('Orientation schedule\nFixed PV | PVsyst azimuth: south zero, west positive, east negative.\n'
+                  'Plane A: tilt 17 deg, azimuth -90 deg.\nPlane B: tilt 17 deg, azimuth 90 deg.')
+        drive = ('Inverter model: BX-30\nEach tracker accepts two parallel inputs, with a 25 A fuse. '
+                 'Maximum operating current per MPPT: 36 A. Maximum short circuit current per MPPT: 46 A. '
+                 'Terminal rating: 26 A.\nDC totals per inverter: 216 A operating, 276 A short circuit, maximum connected power 100 kWp.')
+        report, facts = self.resolve(planes, drive)
+        self.assertFalse(report['issues'])
+        for scope, limits in [('mppt', (36, 46)), ('unit', (216, 276))]:
+            for label, value in zip(('operating', 'short_circuit'), limits):
+                key = f'inverter.{scope}_max_{label}_current_a'
+                self.assertEqual(facts[key]['value'], value)
+                self.assertEqual(report['decision_summary']['equipment_evidence'][key]['line'], 2 if scope == 'mppt' else 3)
+        self.assertEqual(facts['inverter.port_max_operating_current_a']['value'], 26)
+        self.assertEqual([(row['plane'], row['line'], row['azimuth']) for row in report['plane_evidence']],
+                         [('A', 3, -90), ('B', 4, 90)])
+        questions = {row['field'] for row in report['questions']}
+        self.assertFalse({'tilt', 'azimuth'} & questions)
+        self.assertNotIn('azimuth', facts)
+        self.assertIn('dc_wire_length_m', questions)
+        report, facts = self.resolve(planes.split('Plane B')[0], drive.replace('Maximum operating', 'Measured operating'))
+        self.assertEqual((facts['tilt']['value'], facts['azimuth']['value']), (17, -90))
+        self.assertNotIn('inverter.mppt_max_operating_current_a', facts)
+        self.assertIn('inverter.mppt_max_operating_current_a', {row['field'] for row in report['questions']})
+        report, facts = self.resolve(planes.replace('azimuth 90 deg', 'azimuth pending'))
+        self.assertNotIn('azimuth', facts)
+        self.assertIn('fixed_planes', {issue['field'] for issue in report['issues']})
 
     def test_partial_and_duplicate_terminations_never_establish_station_totals(self):
         for wiring in (WIRING.split('D2')[0], WIRING.replace('R3A', 'R2A')):

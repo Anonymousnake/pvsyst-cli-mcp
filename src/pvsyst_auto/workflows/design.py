@@ -251,9 +251,6 @@ def _validate_spec(spec) -> list[dict]:
     if raw_subarrays is not None:
         if scope not in (SCOPE, *UTILITY_SCOPES):
             _bad(issues, "subarrays", "Explicit subarrays require a fixed plane or ground utility scope")
-        elif not isinstance(raw_subarrays, list) or not 1 <= len(raw_subarrays) <= 32:
-            _bad(issues, "subarrays", "spec.subarrays must contain 1..32 subarray entries")
-    if raw_subarrays is not None:
         if capacity is not None and scope == SCOPE and spec.get("purpose") == "as_built" and sizing_mode == "strict" and design is None:
             _check_capacity(capacity, target, issues)
             if auto_sizing is not None or not _is_number(target):

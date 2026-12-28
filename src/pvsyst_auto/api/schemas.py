@@ -339,7 +339,10 @@ class ExplicitSubarraySpec(_StrictModel):
             raise ValueError("Specify n_inv_mppt or strings_per_mppt")
         if allocation is not None:
             if len(allocation) != (self.n_inv_mppt or len(allocation)) or sum(allocation) != self.n_string_ch:
-                raise ValueError("MPPT allocation must agree with n_inv_mppt and n_string_ch")
+                from pvsyst_auto.workflows._source_totals import mppt_scope
+                raise ValueError(f"strings_per_mppt covers {len(allocation)} MPPTs and {sum(allocation)} strings; "
+                                 f"expected n_inv_mppt={self.n_inv_mppt}, n_string_ch={self.n_string_ch}"
+                                 + mppt_scope(self.model_dump(exclude_none=True)))
             self.n_inv_mppt = len(allocation)
         return self
 class GroundLayoutRequest(_StrictModel):

@@ -16,6 +16,7 @@ from typing import Any
 
 from ._pan_text import extract_pan as _extract_pan, _search_field, supplier_pan_text
 from ._pan_evidence import pan_field_provenance
+from ._ond_ratings import TEST_VOLTAGES
 from ._ond_text import bindable as _ond_bindable, extract_ond as _extract_ond, literal_model_alias
 from ._pdf_table import _split_pages, extract_pdf_layout_text, prioritize_pdf_text
 from .source_binding import (
@@ -295,6 +296,10 @@ def extract_datasheet_draft(
     pages = _split_pages(text, src_meta["page_char_counts"]) if src_meta.get("page_char_counts") else []
     # Strict SourceTextRequest & SourceDeclarationRequest provenance contract
     declarations: list[dict[str, Any]] = []
+    cite_voltages = ctype == "OND" and all(
+        key in extracted and extracted[key][2] in src_text_bounded and _ond_bindable(extracted[key])
+        for key in TEST_VOLTAGES
+    )
     for k, (v, u, ex, val_txt, u_txt) in extracted.items():
         contextual = k in extra_meta.get("context_unit_fields", {})
         locations = [number for number, content in enumerate(pages, 1) if ex in content]
@@ -309,7 +314,8 @@ def extract_datasheet_draft(
             and _intact_bare_count(src_text_bounded, ex, val_txt, expected_unit="ratio")
         )
         if not (bare_count or bare_ratio):
-            if ex not in src_text_bounded or (ctype == "OND" and not _ond_bindable(extracted[k])):
+            if ex not in src_text_bounded or (ctype == "OND" and not _ond_bindable(extracted[k])) or (
+                    k in TEST_VOLTAGES and not cite_voltages):
                 extra_meta.setdefault("metadata_only_fields", {})[k] = {
                     "value": v, "unit": u, "excerpt": ex, "source_value_text": val_txt,
                     "source_unit_text": u_txt, "reason": "Requires explicit canonical citation",
@@ -367,6 +373,21 @@ def extract_datasheet_draft(
     if ctype == "PAN":
         extra_meta["pan_provenance"] = pan_field_provenance(extracted, extra_meta, declared)
     missing_req = [k for k in _REQUIRED_FIELDS[ctype] if k not in declared]
+    unresolved = set()
+    if ctype == "OND":
+        ambiguous = set(extra_meta["ambiguous_fields"])
+        topology = extra_meta.get("topology", {})
+        if topology.get("status") == "ambiguous" and "NbMPPT" in declared:
+            physics_issues.extend(topology["issues"])
+            ambiguous.discard("NbInputs")
+        for key in ("PMaxOUT", "NbMPPT", "NbInputs", "IDCMax", "EfficEuro", "Night_Loss", "phases", *TEST_VOLTAGES):
+            if key in ambiguous:
+                missing_req.append(key)
+        if extra_meta.get("inferred_phases") == 1:
+            missing_req.append("phases")
+        unresolved = ambiguous.difference(missing_req)
+        if unresolved:
+            physics_issues.append("Ambiguous OND ratings: " + ", ".join(sorted(unresolved)))
     unsupported = [k for k in missing_req if k in extracted]
     if unsupported:
         physics_issues.append("Provide canonical citations for: " + ", ".join(unsupported))
@@ -377,7 +398,7 @@ def extract_datasheet_draft(
         pan_info["missing_bindable_fields"] = unsupported
     if pan_info.get("ambiguities"):
         status = "ambiguous_model"
-    elif pan_info.get("missing_bindable_fields"):
+    elif pan_info.get("missing_bindable_fields") or unresolved:
         status = "incomplete_citations"
     elif physics_issues:
         status = "needs_review"

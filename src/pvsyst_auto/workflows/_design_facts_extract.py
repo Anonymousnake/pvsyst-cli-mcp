@@ -9,7 +9,6 @@ from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from functools import cached_property
-from itertools import islice
 from pathlib import Path
 
 from pvsyst_auto.components.store import ComponentStore
@@ -151,7 +150,7 @@ def _key(value: str) -> str:
 
 _LABELS = {alias: field for field, aliases in _TEXT_FIELDS.items() for alias in (field, *aliases)}
 _LABELS.update({alias: field for field, desc in _FIELDS.items() for alias in (field, *desc.labels)})
-_LABELS.update({'station strings': 'string_count', 'plant total strings': 'string_count',
+_LABELS.update({'station strings': 'string_count', 'plant total strings': 'string_count', 'ordered module model': 'module.model',
                 'nominal ac active power': 'inverter.nominal_ac_kw', 'rated ac active power': 'inverter.nominal_ac_kw',
                 'maximum ac active power': 'inverter.max_ac_kw', 'maximum active power': 'inverter.max_ac_kw',
                 'maximum apparent power': 'inverter.max_apparent_kva', 'maximum ac apparent power': 'inverter.max_apparent_kva',
@@ -697,6 +696,10 @@ def _records(block, source, ext, report=None, retired=None):
     selectors = source.get("_model_selectors") or {}
     if retired is None:
         retired = retired_sections(block.text) if ext in {"text", "txt", "md", "csv"} else {}
+    if ext in {"text", "txt", "md"} and source.get('kind') in {'design', 'schedule', 'layout', 'single_line'}:
+        from ._inspection_evidence import document_records
+
+        yield from document_records(block, source, retired, report)
     for record in _source_records(block, source, ext, report):
         if record.line in retired:
             if record.label in {"active_equivalence", "dc_load_basis", "eta_definition", "received_model", "offered_model"}:
@@ -736,13 +739,9 @@ def _text_table(rows, source, block, report):
                 _question(report, f"{exc.role}.model", str(exc))
             raise
         return
-    try:
-        records = list(islice(_table_records(rows, source, block), _MAX_RECORDS + 1))
-    except ValueError as exc:
-        _warn(report, f"design_sources.sources.{source['id']}",
-              f"PDF page {block.page}, line {rows[0][0]}: skipped ambiguous table ({exc}). Check model/STC alignment.")
-        return
-    yield from records
+    from ._ordered_model import pdf_table_records
+
+    yield from pdf_table_records(rows, source, block, report)
 
 
 def _known_label(label):
