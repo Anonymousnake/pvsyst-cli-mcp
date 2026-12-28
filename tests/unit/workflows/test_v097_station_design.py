@@ -1,10 +1,12 @@
 """Offline station CSV intake and the single-design weather boundary."""
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from pvsyst_auto.api import simulation
@@ -15,6 +17,8 @@ from pvsyst_auto.weather.shared import prepare_shared_weather
 from pvsyst_auto.workflows import design
 from pvsyst_auto.workflows._design_fact_lines import weather_header
 from pvsyst_auto.workflows._design_weather import _check_weather, prepare_design_weather
+from pvsyst_auto.workflows._house_sources import resolve_house_design_sources
+from pvsyst_auto.workflows._input_resolution import resolve_project_inputs
 from pvsyst_auto.workflows.design_facts import resolve_design_facts
 from tests.unit.workflows import test_design_flow as fixtures
 
@@ -155,7 +159,75 @@ class StationDesignTests(unittest.TestCase):
                 result = self.dry_run(fixtures.spec(weather=weather(**{key: value})))
                 self.assertIn("weather." + key, [issue["field"] for issue in result["issues"]])
 
+    def test_staged_weather_path_matches_only_its_verified_filename(self):
+        raw = ('#logger\n' + HEADER + '\n').encode()
+        self.source.write_bytes(raw)
+        entry = dict(id='logger', kind='weather', path=r'.\Meteo\hourly.csv', sha256=hashlib.sha256(raw).hexdigest())
+        spec = {'design_sources': {'sources': [entry], 'inspect_only': True}}
+        store = SimpleNamespace(workspace=self.workspace)
+        _, roof = resolve_house_design_sources(store, spec)
+        self.assertFalse(roof['issues'], roof['issues'])
+        citation = roof['facts'][0]['source']
+        self.assertEqual((citation['path'], citation['sha256'], citation['line']), ('Meteo/hourly.csv', entry['sha256'], 2))
+        names = ['hourly.csv', 'Meteo/hourly.csv', r'Meteo\hourly.csv', './Meteo/hourly.csv', r'.\Meteo\hourly.csv']
+        if os.name == 'nt':
+            names.append(r'.\METEO\HOURLY.CSV')
+        for name in names:
+            with self.subTest(name=name):
+                request = {**spec, 'weather': {'csv_name': name}}
+                resolved, report = resolve_project_inputs(store, request)
+                self.assertFalse(report['issues'], report['issues'])
+                self.assertEqual(request['weather']['csv_name'], name)
+                self.assertEqual(resolved['weather']['csv_name'], 'hourly.csv')
+                self.assertEqual(report['facts'], roof['facts'])
 
+    def test_weather_path_does_not_mask_conflicts_or_unverified_evidence(self):
+        raw = (HEADER + '\n').encode()
+        self.source.write_bytes(raw)
+        self.source.with_name('other.csv').write_bytes(b'#other\n' + raw)
+        (self.workspace / 'UserData').mkdir()
+        (self.workspace / 'UserData/hourly.csv').write_bytes(b'#different\n' + raw)
+        entry = dict(id='logger', kind='weather', path='Meteo/hourly.csv')
+        other = dict(entry, id='second', path='Meteo/other.csv')
+        note = dict(id='note', kind='design', text='Weather CSV: hourly.csv')
+        cases = [('UserData/hourly.csv', [entry]), ('Meteo/../Meteo/hourly.csv', [entry]),
+                 (entry['path'], [dict(entry, path='./Meteo/../Meteo/hourly.csv')]),
+                 ('Meteo/sub/hourly.csv', [entry]), ('Meteo/other.csv', [entry]),
+                 (entry['path'], [entry, other]), (entry['path'], [note]),
+                 (entry['path'], [dict(entry, sha256='0' * 64)])]
+        for name, sources in cases:
+            with self.subTest(name=name, sources=sources):
+                request = {'weather': {'csv_name': name}, 'design_sources': {'sources': sources}}
+                resolved, report = resolve_design_facts(self.workspace, request)
+                self.assertTrue(report['issues'])
+                self.assertEqual(resolved['weather']['csv_name'], name)
+
+    def test_same_weather_path_with_changed_bytes_is_not_one_source(self):
+        sources = [dict(id=name, kind='weather', path='Meteo/hourly.csv') for name in ('old', 'new')]
+        snapshots = [(self.source, (prefix + HEADER + '\n').encode()) for prefix in ('', '#revision\n')]
+        spec = {'weather': {'csv_name': 'hourly.csv'}, 'design_sources': {'sources': sources}}
+        with patch('pvsyst_auto.workflows._design_facts_extract.read_attachment', side_effect=snapshots):
+            _, report = resolve_design_facts(self.workspace, spec)
+        self.assertEqual(report['conflicts'][0]['facts'], [fact['id'] for fact in report['facts']])
+        self.assertNotIn('weather.csv_name', report['resolved'])
+
+    def test_weather_filenames_are_not_folded_like_equipment_labels(self):
+        names = ('site-east.csv', 'site\u2013east.csv')
+        entries = []
+        for index, name in enumerate(names):
+            self.source.with_name(name).write_text(HEADER + '\n', encoding='utf-8')
+            entries.append(dict(id=f'logger{index}', kind='weather', path=f'Meteo/{name}'))
+        spec = {'weather': {'csv_name': entries[1]['path']}, 'design_sources': {'sources': entries[1:]}}
+        resolved, report = resolve_design_facts(self.workspace, spec)
+        self.assertFalse(report['issues'], report['issues'])
+        self.assertEqual(resolved['weather']['csv_name'], names[1])
+        spec['weather']['csv_name'] = names[0]
+        _, report = resolve_design_facts(self.workspace, spec)
+        self.assertIn('weather.csv_name', [item['field'] for item in report['issues']])
+        spec['design_sources']['sources'] = entries
+        _, report = resolve_design_facts(self.workspace, spec)
+        self.assertIn('weather.csv_name', [item['field'] for item in report['conflicts']])
+        self.assertNotIn('weather.csv_name', report['resolved'])
 
     def test_header_is_only_filename_evidence_and_never_supplies_a_mapping(self):
         for separator in (",", ";"):

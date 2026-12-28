@@ -709,7 +709,7 @@ def _records(block, source, ext, report=None, retired=None):
         if (record.rating_evidence and record.equipment and record.label.startswith(record.equipment + ".")
                 and "header_line" not in record.metadata):
             selected = selectors.get(record.equipment)
-            if not selected or _key(selected) == _key(record.model):
+            if not selected or (record.model and _key(selected) == _key(record.model)):
                 ratings[record.equipment].add(record.label)
         label_key = record.label_key
         field = _LABELS.get(label_key)

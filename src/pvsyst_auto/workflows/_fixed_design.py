@@ -21,7 +21,7 @@ from pvsyst_auto.validation import is_finite_number
 from pvsyst_auto.workflows._design_facts_extract import _FIELDS, _NUMBER, _PdfPage, _Record, _TOPOLOGY, _issue, _key, _question
 from pvsyst_auto.workflows._equipment_text import retired_sections, superseded
 from pvsyst_auto.workflows._intake_records import collect_records
-from pvsyst_auto.workflows._input_resolution import _source_minimum, as_built_issues
+from pvsyst_auto.workflows._input_resolution import _source_minimum, as_built_issues, layout_conflict
 from pvsyst_auto.workflows._source_totals import mppt_scope
 
 
@@ -153,7 +153,7 @@ def _document_lines(block, source, lines):
         def reading(field, value, role=None, model=None, **evidence):
             return _Record(field, value, block, number, group, role, model, original=line, rating_evidence=tuple(evidence.items()))
 
-        if match := re.match(r'(as_built|new_design)\s*\|[^|]+\|\s*calendar year (\d{4})\b', line, re.I):
+        if match := re.match(r'(as_built|new_design)\s*\|[^|]+\|\s*(?:calendar\s+year\s+)?(\d{4})\b', line, re.I):
             yield reading('year', match[2])
             yield reading('purpose', _key(match[1]))
         if line.lower().startswith('buy list:'):
@@ -289,11 +289,19 @@ def normalize_fixed(spec: dict) -> dict:
             if not isinstance(row, dict):
                 raise ValueError(f'spec.subarrays[{index}] must be an object with n_mod_serie, n_string_ch and n_inv_mppt.')
     planes = spec.get('fixed_planes')
+    if conflict := layout_conflict(spec):
+        raise ValueError(conflict)
     if planes is not None:
-        if not fixed or not rows or not isinstance(planes,list) or not 1 <= len(planes) <= 8:
-            raise ValueError('Use one to eight fixed planes with locked wiring')
-        if {row.get('orientation_id',1) for row in rows} != set(range(1,len(planes)+1)):
-            raise ValueError('Every plane must have a connected subarray with a valid orientation ID')
+        if not isinstance(planes, list) or not 1 <= len(planes) <= 8:
+            actual = len(planes) if isinstance(planes, list) else type(planes).__name__
+            raise ValueError(f'fixed_planes={actual}; supply 1..8 orientations, not one plane per inverter.')
+        if not rows:
+            raise ValueError(f'fixed_planes={len(planes)}, subarrays missing. Connect each plane using subarrays '
+                             'or network, or omit fixed_planes for automatic sizing.')
+        connected = {row.get('orientation_id', 1) for row in rows}
+        if connected != set(range(1, len(planes) + 1)):
+            raise ValueError(f'fixed_planes={len(planes)}, subarrays.orientation_id={sorted(connected)}. '
+                             f'Connect every orientation_id from 1 to {len(planes)}; multiple groups may share one plane.')
         for i, plane in enumerate(planes):
             for key, lo, hi in [('tilt',0,90),('azimuth',-180,180)]:
                 value = plane.get(key) if isinstance(plane,dict) else None

@@ -161,6 +161,30 @@ class RepowerWorkflowTests(unittest.TestCase):
         (self.ws / "Projects" / project_name).write_bytes(synth["prj_text"].encode("utf-8"))
         (self.ws / "Projects" / f"{stem}.VC0").write_bytes(vc_text.encode("utf-8"))
 
+    def test_only_swapped_or_resized_mppts_are_rerated(self):
+        write_utf8_crlf(self.ws / "ComposPV/Inverters/Triple.OND",
+                        _ond_text(manufacturer="Lab", model="Triple", pnom_kw=100, nb_mppt=3))
+        self._seed_project(
+            "Rated.PRJ", orientations=[dict(id=1, tilt_deg=20, azimuth_deg=0)],
+            subarrays=[dict(subarray_id=ident, orientation_id=1, pan_name="OldMod_450W.PAN", ond_name="OldInv_50kW.OND",
+                            n_mod_serie=20, n_string_ch=6, n_inverter=1, n_inv_mppt=1, independent_mppt=True,
+                            pnom_ac_in_mppt=power) for ident, power in enumerate((14, 15, 13, 0, 12), 1)],
+        )
+        source = self.ws / "Projects/Rated.VC0"
+        native = source.read_text(encoding="utf-8").replace("PNomAC_InMPPT=13.00", "PNomAC_InMPPT=13.1250")
+        source.write_text(native.replace("      PNomAC_InMPPT=12.00\n", ""), encoding="utf-8")
+        result = self._repower(
+            "Rated.PRJ", "Swapped.PRJ", 270, dry_run=False, objective="Swap one inverter and resize another",
+            changes={"components": {"by_subarray": [{"subarray_id": 1, "ond_name": "Triple.OND"}]},
+                     "subarray_sizing": [{"subarray_id": 2, "n_inv_mppt": 2}]},
+        )
+        self.assertIn(result["status"], ("completed", "needs_review"), result.get("issues"))
+        expected = [33.33, 25.0, 13.125, 0.0, None]
+        self.assertEqual([row["pnom_ac_in_mppt"] for row in result["repower_plan"]["subarrays"]], expected)
+        saved = self.store.inspect_parameters("Swapped.PRJ", "VC1")["subarrays"]
+        self.assertEqual([row["inverter_state"].get("PNomAC_InMPPT") for row in saved], expected)
+        self.assertIn("PNomAC_InMPPT=13.1250", (self.ws / "Projects/Swapped.VC1").read_text(encoding="utf-8"))
+
     def test_multi_subarray_sheds_swap_sizing_cabling_trf_bifacial_ageing_and_baseline_ab(self):
         self._seed_project(
             "MultiShed.PRJ",
@@ -484,12 +508,14 @@ class RepowerWorkflowTests(unittest.TestCase):
         )
         asym = self._repower(
             "AsymReal.PRJ", "AsymReal_Rev.PRJ", 36.0,
-            objective="Asym 27.0kW real sizer",
+            objective="Asym 27.0kW real sizer", dry_run=False,
             changes={"auto_resize": {"target_dc_kw": 27.0, "target_dc_ac_ratio": 1.35, "allow_asymmetric_mppt": True}},
         )
-        self.assertEqual(asym["status"], "ready", asym.get("issues"))
-        self.assertIsNotNone(asym["repower_plan"].get("split_asym_spec"), asym["repower_plan"])
-        self.assertEqual(len(asym["repower_plan"]["split_asym_spec"]["recommended"]["subarray_allocations"]), 2)
+        self.assertIn(asym["status"], ("completed", "needs_review"), asym.get("issues"))
+        allocations = asym["repower_plan"]["split_asym_spec"]["recommended"]["subarray_allocations"]
+        self.assertEqual([row["pnom_ac_in_mppt"] for row in allocations], [13.33, 6.67])
+        saved = self.store.inspect_parameters("AsymReal_Rev.PRJ", "VC1")["subarrays"]
+        self.assertEqual([row["inverter_state"]["PNomAC_InMPPT"] for row in saved], [13.33, 6.67])
 
         # 2. MPPT physical port ceiling, compatible shared swap, & ordinary PNomAC_InMPPT
         bad_mppt = self._repower(
@@ -518,6 +544,7 @@ class RepowerWorkflowTests(unittest.TestCase):
         )
         self.assertEqual(shared_swap["status"], "ready", shared_swap.get("issues"))
         self.assertEqual([s["n_inv_mppt"] for s in shared_swap["repower_plan"]["subarrays"]], [1, 1])
+        self.assertEqual([s["pnom_ac_in_mppt"] for s in shared_swap["repower_plan"]["subarrays"]], [10.0, 10.0])
 
         self._seed_project(
             "OrdFixed.PRJ",

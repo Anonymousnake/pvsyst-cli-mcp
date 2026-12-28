@@ -265,8 +265,10 @@ def replace_inverter_branches(lines: list[str], sub_plan: list[dict], split_asym
             "NInverter": str(s["n_inverter"]),
             "NInvMPPT": str(s["n_inv_mppt"]),
         }
-        if s["pnom_ac_in_mppt"] > 0:
-            updates["PNomAC_InMPPT"] = f"{s['pnom_ac_in_mppt']:.2f}"
+        power = s["pnom_ac_in_mppt"]
+        if power is not None and power > 0 and "PNomAC_InMPPT" in blk.fields:
+            if float(blk.one("PNomAC_InMPPT")[1]) != power:
+                updates["PNomAC_InMPPT"] = f"{power:.2f}"
         if "NStrOrient1" in blk.fields and s["n_string_ch"] != s["before"]["n_string_ch"]:
             if s.get("orientation_id_2") is not None:
                 if s["n_string_ch"] < 2:

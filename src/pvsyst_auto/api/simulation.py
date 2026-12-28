@@ -151,6 +151,8 @@ def pvsyst_optimize_variant(
 
 def _house_request(spec: HouseTaskRequest) -> dict:
     request = spec.model_dump(exclude_none=True)
+    if spec.design_sources and "purpose" not in spec.model_fields_set:
+        request.pop("purpose", None)
     if spec.design_sources and spec.electrical_basis and "min_ambient_temp_c" not in spec.electrical_basis.model_fields_set:
         request["electrical_basis"].pop("min_ambient_temp_c", None)
     return request

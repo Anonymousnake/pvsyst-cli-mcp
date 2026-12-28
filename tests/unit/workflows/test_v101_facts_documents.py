@@ -67,6 +67,32 @@ class DocumentTests(unittest.TestCase):
         bound = {item['field']: item for item in report['facts'] if report['resolved'].get(item['field']) == item['id']}
         return report, bound
 
+    def test_selected_model_keeps_common_ratings_only_with_local_identity(self):
+        store = SimpleNamespace(workspace=self.root)
+        ratings = 'MPPT voltage range: 120 to 900 V\nNominal AC power: 30 kW per inverter\nTilt: 15 deg'
+        for resolve in (resolve_project_inputs, resolve_house_design_sources):
+            for model in ('BX-30', None, 'BX-20'):
+                with self.subTest(entrypoint=resolve.__name__, model=model):
+                    identity = f'Inverter model: {model}\n' if model else ''
+                    sources = [dict(id='order', kind='design', text='Inverter model: BX-30'),
+                               dict(id='drive', kind='datasheet', equipment='inverter', text=identity + ratings)]
+                    config = dict(sources=sources, inspect_only=True, inverter_model='BX-30')
+                    _, report = resolve(store, {'design_sources': config})
+                    facts = {fact['field']: fact for fact in report['facts']}
+                    self.assertEqual(facts['tilt']['value'], 15)
+                    self.assertEqual(facts['inverter.model']['value'], 'BX-30')
+                    if model == 'BX-30':
+                        self.assertFalse(report['issues'], report['issues'])
+                        self.assertEqual(facts['inverter.nominal_ac_kw']['value'], 30)
+                        self.assertEqual(facts['inverter.mppt_min_v']['value'], 120)
+                        source = facts['inverter.mppt_max_v']['source']
+                        self.assertEqual((source['source_id'], source['line']), ('drive', 2))
+                    else:
+                        self.assertNotIn('inverter.nominal_ac_kw', facts)
+                        self.assertNotIn('inverter.mppt_min_v', facts)
+                        if not model:
+                            self.assertTrue(any('drive, line 1' in item['message'] for item in report['questions']))
+
     def test_receipt_and_port_register_bind_exact_models_and_station_counts(self):
         report, facts = self.resolve(MODULES, DRIVES, RECEIPT, WIRING)
         self.assertFalse(report['issues'])

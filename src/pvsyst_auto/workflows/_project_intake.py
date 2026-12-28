@@ -193,6 +193,9 @@ def decision_brief(spec, report):
     if report.get('issues'):
         report['decision_summary']['levels']['E'] = len(blockers)
     report['project_input'] = {k:v for k,v in spec.items() if k not in ('expected_design_digest','edit')}
+    if blockers & TERM_FIELDS and (ref := report['resolved'].get('purpose')):
+        purpose = next(fact['value'] for fact in report['facts'] if fact['id'] == ref)
+        report['project_input'].setdefault('purpose', purpose)
 
 
 def resolve_bundle(workspace, spec):

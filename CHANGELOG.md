@@ -2,6 +2,12 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.108.0 — Consistent project intake and revision previews
+
+- Keep shared equipment evidence when selecting a model, and recognize a staged weather CSV by its workspace path or filename.
+- Use the same project purpose for design and rooftop inspections. Name conflicting layout and wiring fields and show compatible alternatives.
+- Show the saved AC power per MPPT when previewing a tilt change without changing the wiring.
+
 ## v0.107.0 — Priced handovers and installed-project replay
 
 - Bundle signed hourly credits, monthly rates and annual totals with the handover. Check contractual pricing separately from native package completeness.

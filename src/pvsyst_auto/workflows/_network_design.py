@@ -170,8 +170,6 @@ def resolve_network(store, spec, report, request):
                 raise ValueError('Supply a complete set of at most eight fixed planes')
             planes = [dict(tilt=t,azimuth=a) for t,a in angles]
     if planes:
-        if not fixed or (spec.get('fixed_planes') and spec['fixed_planes'] != planes):
-            raise ValueError('Fixed planes require one consistent fixed-plane design')
         spec['fixed_planes'] = planes
         for key in ('tilt','azimuth'):
             _lock(spec,key,planes[0][key],'fixed_planes.0')

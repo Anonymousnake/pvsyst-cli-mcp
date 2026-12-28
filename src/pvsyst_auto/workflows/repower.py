@@ -196,18 +196,10 @@ def _plan_repower(
         comp = comp_targets[sid]
         old_series, old_strings = int(vals["NModSerie"]), int(vals["NStringCh"])
         old_inv, old_mppt = int(vals["NInverter"]), int(vals["NInvMPPT"])
-        old_pnom_mppt = float(vals.get("PNomAC_InMPPT") or 0.0)
         independent = bool(vals.get("Flags") and int(vals["Flags"][1:], 16) & 0x0400)
 
         new_series, new_strings, new_inv, new_mppt = old_series, old_strings, old_inv, old_mppt
-        new_pnom_mppt = old_pnom_mppt
         ond_ports = comp["ond_meta"].get("nb_mppt")
-        ond_ac = comp["ond_meta"].get("pnom_ac_kw")
-        if comp["target_ond"] != comp["source_ond"] and ond_ac:
-            if not independent:
-                new_pnom_mppt = round(float(ond_ac), 3)
-            else:
-                new_pnom_mppt = round(float(ond_ac) / max(1, ond_ports or 1), 3)
 
         split_dc_override: float | None = None
         is_asym_split = False
@@ -404,6 +396,16 @@ def _plan_repower(
             n_str_o1 = max(1, min(new_strings - 1, round(new_strings * (old_o1 / max(2, old_strings)))))
         else:
             n_str_o1 = int(vals.get("NStrOrient1") or new_strings) if oid2 is not None else new_strings
+
+        ports_changed = independent and new_mppt * old_inv != old_mppt * new_inv
+        if is_asym_split:
+            new_pnom_mppt = None
+        elif comp["target_ond"] != comp["source_ond"] or ports_changed:
+            ond_ac = comp["ond_meta"].get("pnom_ac_kw")
+            ports = ond_ports if independent else 1
+            new_pnom_mppt = round(ond_ac / ports, 2) if ond_ac and ports else None
+        else:
+            new_pnom_mppt = sub["inverter_state"].get("PNomAC_InMPPT")
 
         planned_subs.append({
             "id": sid,

@@ -126,17 +126,127 @@ class RegisterTopologyTests(unittest.TestCase):
                     lines.append(f'INV-{unit:02},AC-90,{tracker},{terminal},S{len(lines):03},19,PV-500,{plane},required')
         return '\n'.join(lines)
 
-    def inspect(self, text, trackers=6, *, house=False, **fields):
+    def register_sources(self, text, trackers=6):
         self.path.write_text(text, encoding='utf-8-sig')
-        sources = [dict(id='circuits', kind='schedule', path='UserData/circuits.csv'),
-                   dict(id='wiring', kind='single_line', text='PowerSharing enabled within each physical inverter only.'),
-                   dict(id='device', kind='datasheet', text=f'Model: AC-90\nIndependent MPPTs per inverter: {trackers}.')]
+        return [dict(id='circuits', kind='schedule', path='UserData/circuits.csv'),
+                dict(id='wiring', kind='single_line', text='PowerSharing enabled within each physical inverter only.'),
+                dict(id='device', kind='datasheet', text=f'Model: AC-90\nIndependent MPPTs per inverter: {trackers}.')]
+
+    def inspect(self, text, trackers=6, *, house=False, purpose='new_design', declaration=None, **fields):
+        sources = self.register_sources(text, trackers)
+        if declaration:
+            sources.append(dict(id='brief', kind='design', text=declaration))
+        if purpose is not None:
+            fields['purpose'] = purpose
+        return self.inspect_sources(sources, house=house, **fields)
+
+    def inspect_sources(self, sources, *, house=False, **fields):
         model, run = ((simulation.HouseTaskRequest, simulation.pvsyst_run_house_task) if house else
                       (simulation.SingleDesignRequest, simulation.pvsyst_simulate_design))
-        request = model(new_project='Plant.PRJ', purpose='new_design', year=2026,
+        request = model(new_project='Plant.PRJ', year=2026,
                         design_sources=dict(inspect_only=True, sources=sources), **fields)
         with patch.multiple(simulation, variant_store=lambda: self.store, cli=lambda: self.store):
             return run(request)['design_facts']
+
+    def test_inspection_distinguishes_proposed_and_installed_registers(self):
+        proposal = 'new_design | industrial roof | 2026. Full reserved inventory.'
+        for status, declaration, purpose, expected in (
+                ('required', proposal, None, 'new_design'), ('required', None, None, 'new_design'),
+                ('connected', None, None, 'as_built'), ('connected', None, 'new_design', 'new_design'),
+                ('required', 'as_built | retrofit | 2026', None, 'as_built')):
+            with self.subTest(status=status, declaration=declaration, purpose=purpose):
+                text = self.register().replace('required', status)
+                reports = [self.inspect(text, house=house, purpose=purpose, declaration=declaration)
+                           for house in (False, True)]
+                self.assertEqual(reports[0]['topology'], reports[1]['topology'])
+                self.assertTrue(reports[0]['applied']['subarrays'])
+                for report in reports:
+                    self.assertFalse(report['issues'], report['issues'])
+                    self.assertEqual(report['project_input']['purpose'], expected)
+                    if declaration:
+                        self.assertEqual(report['applied']['purpose'], expected)
+                        self.assertIn('year', report['resolved'])
+
+    def test_blocked_inspection_keeps_only_resolved_purpose_as_context(self):
+        inventory = [dict(id='first', kind='design', text='At 2024-05-04 18:30, 48 modules installed. Energized module count: 36.'),
+                     dict(id='second', kind='design', text='At 4 May 2024, 18:30, 48 modules energized.')]
+        signed = dict(id='brief', kind='design', text='as_built | office | 2026.\nLatitude: 36 deg')
+        proposal = dict(id='proposal', kind='design', text='new_design | office | calendar year 2026')
+        for house in (False, True):
+            for extra, expected in (([], None), ([signed], 'as_built'), ([signed, proposal], None)):
+                with self.subTest(house=house, extra=extra):
+                    report = self.inspect_sources(inventory + extra, house=house)
+                    self.assertIn('wiring_status', {item['field'] for item in report['issues']})
+                    self.assertEqual(report['project_input'].get('purpose'), expected)
+                    self.assertFalse(report['applied'] or report['topology'] or report['decisions'])
+            report = self.inspect_sources([signed], house=house, purpose='new_design')
+            self.assertIn('purpose', {item['field'] for item in report['issues']})
+            self.assertEqual(report['project_input']['purpose'], 'new_design')
+
+    def test_house_execution_uses_resolved_purpose_before_equipment_selection(self):
+        from pvsyst_auto.workflows._house_sources import resolve_house_design_sources
+
+        sources = self.register_sources(self.register(dual=False).replace('required', 'connected'))
+        for options, expected in (({}, 'as_built'), ({'purpose': 'new_design'}, 'new_design')):
+            request = simulation.HouseTaskRequest(new_project='Plant.PRJ', year=2026, design_sources=dict(sources=sources), **options)
+            out, report = resolve_house_design_sources(self.store, simulation._house_request(request))
+            self.assertEqual(out['purpose'], expected)
+            self.assertEqual(report['project_input']['purpose'], expected)
+            self.assertEqual({issue['field'] for issue in report['issues']}, {'pan_name', 'ond_name'} if not options else set())
+
+    def test_purpose_does_not_depend_on_generating_native_subarrays(self):
+        schedule = 'Inverter count: 1. MPPT per inverter: 3. Parallel strings per MPPT: 2. Modules per string: 17.'
+        for house in (False, True):
+            for text, fields, expected in (('Latitude: 36 deg', {}, 'new_design'),
+                                           ('Latitude: 36 deg', {'purpose': 'as_built'}, 'as_built'),
+                                           (schedule, {}, 'as_built')):
+                with self.subTest(house=house, text=text, fields=fields):
+                    report = self.inspect_sources([dict(id='brief', kind='design', text=text)], house=house, **fields)
+                    self.assertFalse(report['issues'], report['issues'])
+                    self.assertEqual(report['project_input']['purpose'], expected)
+        sources = [dict(id='brief', kind='design', text='as_built | Roof | calendar year 2026')]
+        self.assertIn('explicit purpose', str(self.inspect_sources(sources, wiring={})['issues']))
+        for fields in (dict(purpose='as_built', wiring={}), dict(wiring=dict(purpose='as_built'))):
+            self.assertIn('module.file_name', str(self.inspect_sources(sources, **fields)['issues']))
+
+    def test_one_plane_preserves_separate_inverters_and_mppts(self):
+        planes = [dict(tilt=17, azimuth=-90)]
+        report = self.inspect(self.register(units=17, trackers=7, dual=False), 7, fixed_planes=planes)
+        self.assertFalse(report['issues'], report['issues'])
+        rows = normalize_fixed(dict(subarrays=report['applied']['subarrays'], fixed_planes=planes))['subarrays']
+        self.assertEqual(len({row['power_sharing_inverter_id'] for row in rows}), 17)
+        self.assertEqual(subarray_totals(rows, report['topology']), dict(inverter_count=17, module_count=4522,
+                         string_count=238, used_mppt_count=119))
+
+    def test_layout_conflicts_identify_geometry_and_wiring_choices(self):
+        planes = [dict(tilt=21, azimuth=0)]
+        ground = dict(scope='ground_sheds', ground_layout=dict(shed_count=17, module_rows=2, module_columns=19), fixed_planes=planes)
+        rows = [dict(n_mod_serie=19, n_string_ch=14, n_inv_mppt=7, power_sharing_inverter_id=index) for index in range(17)]
+        network = dict(zones=[dict(id='field')], inverters=[dict(id=f'unit-{index}') for index in range(17)], rating_reference='sheet',
+                       mppt_max_operating_current_a=30, mppt_max_short_circuit_current_a=45)
+        cases = [(dict(wiring=dict(inverter_count=17), subarrays=rows), ('wiring.inverter_count=17', 'subarrays=17')),
+                 (dict(subarrays=rows), ('subarrays=17',)), (dict(network=network), ('network.inverters=17',)),
+                 (dict(network=dict(network, fixed_planes=planes)), ('network.fixed_planes=1', 'network.inverters=17'))]
+        with patch.multiple(simulation, variant_store=lambda: self.store, cli=lambda: self.store):
+            for options, detail in cases:
+                with self.subTest(options=options):
+                    request = simulation.SingleDesignRequest(new_project='Plant.PRJ', year=2026, **ground, **options)
+                    result = simulation.pvsyst_simulate_design(request)
+                    self.assertEqual(len(result['issues']), 1, result['issues'])
+                    message = result['issues'][0]['message']
+                    for part in ("scope='ground_sheds'", 'ground_layout.shed_count=17', 'fixed_planes=1', *detail,
+                                 'fixed_unshaded_grid', 'omit', 'subarrays', 'network'):
+                        self.assertIn(part, message)
+            request = simulation.SingleDesignRequest(new_project='Plant.PRJ', year=2026, fixed_planes=planes,
+                network=dict(network, fixed_planes=[dict(tilt=32, azimuth=0)]))
+            message = simulation.pvsyst_simulate_design(request)['issues'][0]['message']
+            for part in ('fixed_planes=', 'network.fixed_planes=', '21', '32'):
+                self.assertIn(part, message)
+            request = simulation.SingleDesignRequest(new_project='Plant.PRJ', year=2026, fixed_planes=planes,
+                network=dict(network, fixed_planes=planes))
+            self.assertIn('PAN and OND', simulation.pvsyst_simulate_design(request)['issues'][0]['message'])
+        self.assertEqual(normalize_fixed(dict(scope='ground_sheds', ground_layout=ground['ground_layout'],
+                                              subarrays=rows))['subarrays'], rows)
 
     def test_required_terminals_bind_by_inverter_plane_and_tracker(self):
         for separator in (',', ';'):

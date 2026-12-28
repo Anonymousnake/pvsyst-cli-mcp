@@ -294,9 +294,10 @@ def resolve_house_design_sources(
         else:
             out["electrical_basis"] = resolved["electrical_basis"]
 
-    for key in ('purpose', 'year'):
-        if key in applied:
-            out[key] = applied[key]
+    if 'purpose' in resolved:
+        out['purpose'] = resolved['purpose']
+    if 'year' in applied:
+        out['year'] = applied['year']
     if not has_source_project:
         for key, section, name in (("site_name", "weather", "sit_name"), ("met_name", "weather", "met_name"),
                                    ("pan_name", "module", "file_name"), ("ond_name", "inverter", "file_name")):

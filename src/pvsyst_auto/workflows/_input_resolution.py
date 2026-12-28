@@ -65,6 +65,59 @@ def as_built_issues(spec):
             yield role + '.file_name', f'Lock the installed {role} file before as-built sizing'
 
 
+def layout_conflict(spec, *, wiring=None, network=None, explicit_rows=False):
+    """Explain incompatible geometry and circuit choices before solving or normalizing them."""
+    scope = spec.get('scope', 'fixed_unshaded_grid')
+    fixed = scope == 'fixed_unshaded_grid'
+    ground = spec.get('ground_layout')
+    planes = spec.get('fixed_planes')
+    nested = (network or {}).get('fixed_planes')
+    rows = spec.get('subarrays') or []
+    if not fixed and (planes or nested or wiring is not None):
+        reason = 'Incompatible geometry and wiring'
+    elif fixed and ground is not None:
+        reason = 'ground_layout requires a ground scope'
+    elif planes and nested and planes != nested:
+        return (f'fixed_planes={planes!r} conflicts with network.fixed_planes={nested!r}. '
+                'Declare the planes once or match both lists in orientation order.')
+    elif network and (explicit_rows or wiring is not None):
+        reason = 'network replaces explicit subarrays and wiring search'
+    elif wiring is not None and (len(planes or []) > 1 or len(rows) > 1
+                                 or rows and rows[0].get('power_sharing_inverter_id', -1) >= 0):
+        reason = 'Uniform wiring search requires one plane and at most one unshared subarray'
+    else:
+        return None
+
+    fields = [f'scope={scope!r}']
+    if ground is not None:
+        fields.append(f"ground_layout.shed_count={ground['shed_count']}" if 'shed_count' in ground else 'ground_layout')
+    for name, items in (('fixed_planes', planes), ('network.fixed_planes', nested), ('subarrays', rows)):
+        if items:
+            fields.append(f'{name}={len(items)}')
+    if wiring is not None:
+        fields.append(f"wiring.inverter_count={wiring['inverter_count']}" if 'inverter_count' in wiring else 'wiring')
+        if len(rows) == 1 and rows[0].get('power_sharing_inverter_id', -1) >= 0:
+            fields.append(f"subarrays[0].power_sharing_inverter_id={rows[0]['power_sharing_inverter_id']}")
+    if network:
+        fields.extend(f'network.{key}={len(network[key])}' for key in ('zones', 'inverters') if key in network)
+    return (f"{reason}: {', '.join(fields)}. "
+            "ground_sheds/ground_tracker: use ground_layout with subarrays or network; omit fixed_planes, "
+            "network.fixed_planes and wiring. fixed_unshaded_grid: omit ground_layout; use fixed_planes with "
+            "subarrays or network, or wiring for one uniform plane.")
+
+
+def _source_purpose(report, declared_rows):
+    statuses = {row['status'].casefold() for fact in report['facts']
+                if fact['field'] == 'feeder_summary' and fact['status'] != 'assumption'
+                and (row := (fact['source'] or {}).get('register')) and row.get('status')}
+    if statuses == {'required'}:
+        return 'new_design'
+    circuit = {'modules_per_string', 'string_count', 'inverter_count', 'used_mppt_count'}
+    if declared_rows or circuit <= report['topology'].keys() or statuses & {'connected', 'energized', 'energised', 'live'}:
+        return 'as_built'
+    return 'new_design'
+
+
 def resolve_project_inputs(store, spec, *, manifest=None):
     raw = spec.get('design_sources')
     wiring = spec.get('wiring')
@@ -97,8 +150,14 @@ def resolve_project_inputs(store, spec, *, manifest=None):
     spec.pop('routed_network', None)
     spec.pop('wiring', None)
     spec.pop('network', None)
-    if network and requested:
+    conflict = layout_conflict(spec, wiring=wiring, network=network, explicit_rows='subarrays' in requested)
+    if conflict:
+        _issue(report, 'network' if network else 'wiring' if wiring is not None else 'fixed_planes', conflict)
+    elif network and requested:
         _issue(report, 'network', 'Do not combine network with ' + ', '.join(requested))
+    if (raw and 'purpose' not in spec and wiring is None and not report['issues']
+            and not report['conflicts'] and not report.get('group_briefs')):
+        spec['purpose'] = _source_purpose(report, 'subarrays' in requested)
     if network and not report['issues']:
         from pvsyst_auto.workflows._network_design import resolve_network
         try:
@@ -110,8 +169,6 @@ def resolve_project_inputs(store, spec, *, manifest=None):
             _issue(report, 'network', exc)
     if spec.get('scope') == 'stand_alone' or spec.get('zones') or spec.get('variant_policy') == 'independent':
         _issue(report, 'scope', 'Resolve design sources separately for each grid project')
-    if spec.get('subarrays') and raw and 'purpose' not in spec and not wiring:
-        spec['purpose'] = 'as_built'
     if raw and not report['facts'] and not report.get('group_briefs'):
         _issue(report, 'design_sources', 'No labelled design values could be bound to the supplied sources')
     spec.setdefault('weather', {}).setdefault('mode', 'existing')
@@ -163,19 +220,16 @@ def resolve_project_inputs(store, spec, *, manifest=None):
 
 
 def _resolve_wiring(store, spec, wiring, report):
-    if report.get('sources') and not (spec.get('purpose') or wiring.get('purpose')):
+    explicit = wiring.get('purpose') or (spec.get('purpose') and 'purpose' not in report.get('applied', {}))
+    if report.get('sources') and not explicit:
         raise ValueError("Document-backed wiring search requires an explicit purpose ('as_built' or 'new_design') "
                          "to prevent altering installed wiring")
-    if spec.get('scope', 'fixed_unshaded_grid') != 'fixed_unshaded_grid':
-        raise ValueError('Uniform wiring search supports fixed planes. Use explicit groups for other layouts')
     if any(spec.get(k) is not None for k in ('electrical_design', 'capacity', 'template_project', 'variant')):
         raise ValueError('Choose either wiring search or a template/declared design envelope')
     if spec.get('purpose') and wiring.get('purpose') and spec['purpose'] != wiring['purpose']:
         raise ValueError('Conflicting design purpose')
     w = {**wiring, 'purpose':spec.get('purpose') or wiring.get('purpose', 'new_design')}
     rows = spec.get('subarrays')
-    if rows and (len(rows) != 1 or rows[0].get('power_sharing_inverter_id', -1) >= 0):
-        raise ValueError('Use separate explicit subarrays for shared or mixed wiring')
     known = dict(report['topology'])
     if rows:
         for field, qty in [('modules_per_string','n_mod_serie'),('string_count','n_string_ch'),('inverter_count','n_inverter')]:

@@ -40,6 +40,9 @@ class RevisionGeometryTests(TiltRevisionFixture):
         arrays = [dict(subarray_id=plane["id"], orientation_id=plane["id"], pan_name="Panel.PAN",
                        ond_name="Unit.OND", n_mod_serie=15, n_string_ch=2, n_inverter=1, n_inv_mppt=2,
                        independent_mppt=True, pnom_ac_in_mppt=5) for plane in planes]
+        if kind == "dual":
+            for group, array in enumerate(arrays):
+                array.update(n_mod_serie=10, n_string_ch=3, n_inv_mppt=3, power_sharing_inverter_id=group, pnom_ac_in_mppt=14)
         project = self.synthesize(orientations=planes, subarrays=arrays, shading_lines=shading)
         for suffix in ("prj", "vc0"):
             (self.projects / ("Base." + suffix.upper())).write_text(project[suffix + "_text"], encoding="utf-8", newline="")
@@ -50,6 +53,22 @@ class RevisionGeometryTests(TiltRevisionFixture):
                     changes={"tilt": 2, "scene_conflict_policy": "block"}, declarations={"tilt_mode": "per_slope_increment"},
                     sensitivity_authorization="Owner study 4")
         return run_engineering_task(self.cli, self.store, **{**spec, **options})
+
+    def test_tilt_preserves_mppt_allocation_by_physical_inverter(self):
+        self.seed("dual")
+
+        def readback(name, variant):
+            rows = self.store.inspect_parameters(name, variant)["subarrays"]
+            return [(row["inverter_state"]["PowerSharingInverterId"], row["inverter_state"]["PNomAC_InMPPT"]) for row in rows]
+
+        expected = [(0, 14.0), (1, 14.0)]
+        self.assertEqual(readback("Base.PRJ", "VC0"), expected)
+        for dry_run in (True, False):
+            result = self.revise(dry_run=dry_run, inverter_limit={"max_active_kw": 84, "source": "Plant schedule"})
+            self.assertEqual(result["status"], "ready" if dry_run else "needs_review", result.get("issues"))
+            rows = result["configuration_preview"]["subarrays"]
+            self.assertEqual([(row["power_sharing_inverter_id"], row["pnom_ac_in_mppt"]) for row in rows], expected)
+        self.assertEqual(readback("Copy.PRJ", "VC1"), expected)
 
     def test_native_tilt_round_trip(self):
         for kind in ("ground", "rows", "sheds", "single", "dual"):

@@ -6,6 +6,7 @@ import re
 from collections import Counter, defaultdict
 from copy import deepcopy
 from decimal import Decimal, InvalidOperation
+from os.path import normcase
 from pathlib import Path
 
 from pvsyst_auto.project.paths import safe_filename
@@ -47,7 +48,7 @@ def _field(record):
 
 
 def _value(field, raw):
-    text = raw.strip().translate(_DASHES)
+    text = raw.strip() if field == "weather.csv_name" else raw.strip().translate(_DASHES)
     efficiency = EFFICIENCY_FIELD.fullmatch(field)
     if field not in _FIELDS and field not in INTAKE_NUMERIC_FIELDS and not efficiency:
         if field in {"module.file_name", "inverter.file_name"}:
@@ -98,8 +99,10 @@ def _value(field, raw):
     return int(value) if desc.integer else float(value), number, unit, desc.unit
 
 
-def _same(first, second):
+def _same(first, second, field=None):
     if isinstance(first, str) and isinstance(second, str):
+        if field == "weather.csv_name":
+            return normcase(first) == normcase(second)
         return _key(first) == _key(second)
     if isinstance(first, bool) != isinstance(second, bool):
         return False
@@ -118,6 +121,14 @@ def _add_fact(report, field, value, *, status, raw=None, unit="", canonical_unit
     return fact
 
 
+def _station_entry(entry):
+    path = entry.get("path") or ""
+    if not path.startswith(("./", ".\\")):
+        return entry
+    relative = {**entry, "path": path[2:]}
+    return relative if needs_station_key(relative) else entry
+
+
 def _collect(workspace, config, report, *, document_blocks=None):
     from ._fixed_design import _original_records
 
@@ -125,7 +136,7 @@ def _collect(workspace, config, report, *, document_blocks=None):
     documents = []
     char_count = 0
     order = {entry["id"]: index for index, entry in enumerate(config["sources"])}
-    for entry in sorted(config["sources"], key=needs_station_key):
+    for entry in sorted(map(_station_entry, config["sources"]), key=needs_station_key):
         field = f"design_sources.sources.{entry['id']}"
         try:
             source, blocks = _read_source(workspace, entry, report, documents=documents)
@@ -318,7 +329,7 @@ def _records_to_facts(report, selection, rows):
             continue
         if row.original and facts[field]:
             previous = facts[field][-1]
-            if (_same(previous["value"], value) and previous["scope"] == scope
+            if (_same(previous["value"], value, field) and previous["scope"] == scope
                     and previous["source"] == {**where, "label": previous["source"]["label"]}):
                 continue
         if "header_line" in where:
@@ -366,7 +377,7 @@ def _resolve_facts(report, facts, config):
         candidates = [fact for fact in candidates if fact["status"] != "unknown"]
         live = [fact for fact in candidates if fact["status"] not in {"superseded", "ambiguous"}]
         if not live:
-            if candidates and any(not _same(candidates[0]["value"], fact["value"]) for fact in candidates):
+            if candidates and any(not _same(candidates[0]["value"], fact["value"], field) for fact in candidates):
                 _conflict(report, field, candidates, "Conflicting inactive or ambiguous evidence cannot establish this rating.")
             continue
         preferred = [f for f in live if f['source']['source_id'] == choices.get(field) and f['source']['kind'] != 'assumption']
@@ -379,10 +390,10 @@ def _resolve_facts(report, facts, config):
                 _conflict(report, field, candidates, "Select a separate source for the active grid injection limit; "
                           "an AC capacity approval is not an export control.")
                 continue
-        if not mixed_grid_basis and all(_same(first["value"], fact["value"]) for fact in candidates):
+        if not mixed_grid_basis and all(_same(first["value"], fact["value"], field) for fact in candidates):
             values[field] = first
             continue
-        locked = preferred[0] if preferred and all(_same(preferred[0]["value"], f["value"]) for f in preferred) else None
+        locked = preferred[0] if preferred and all(_same(preferred[0]["value"], f["value"], field) for f in preferred) else None
         message = ("Capacity approval and active injection limit have different meanings; review the selected source."
                    if mixed_grid_basis else "Sources disagree on the selected field; review the cited evidence.")
         _conflict(report, field, candidates, message, selected=locked)
@@ -641,8 +652,31 @@ def _put(spec, report, path, value):
     if old is None:
         current[keys[-1]] = value
         report["applied"][path] = value
-    elif not _same(old, value):
+    elif not _same(old, value, path):
         _issue(report, path, "Explicit spec and source-derived value disagree; explicit value retained")
+
+
+def _bind_staged_csv(spec, report, facts, values):
+    field = "weather.csv_name"
+    if field not in values:
+        return
+    staged = {}
+    for fact in facts[field]:
+        source = fact["source"]
+        if source["kind"] != "weather" or not needs_station_key(source):
+            continue
+        path = normcase(source["path"])
+        if staged.setdefault(path, source["sha256"]) != source["sha256"]:
+            _conflict(report, field, facts[field], "The same staged weather file has conflicting SHA-256 digests.")
+            del values[field]
+            return
+    name = _get(spec, field)
+    if len(staged) != 1 or not isinstance(name, str):
+        return
+    requested = normcase(name.replace("\\", "/").removeprefix("./"))
+    filename = values[field]["value"]
+    if requested in staged and requested == normcase(f"Meteo/{filename}"):
+        spec["weather"]["csv_name"] = filename
 
 
 def _apply_equipment(spec, report, values):
@@ -833,6 +867,7 @@ def resolve_design_facts(workspace: Path, spec: dict, *, collected=None) -> tupl
             facts = _records_to_facts(report, selection, rows)
             details = separate_quantities(facts)
             values = _resolve_facts(report, facts, raw)
+            _bind_staged_csv(result, report, facts, values)
             detect_intake_conflicts(report)
             _convert_azimuth(result, report, values, facts)
             _topology(report, values, facts)
