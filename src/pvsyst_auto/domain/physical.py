@@ -7,7 +7,7 @@ from .evidence import EvidenceLedger
 from .values import Digest, HoldSet, Value, Version, distinct, fingerprint, require
 
 
-Variable = Literal["E_Grid", "EArray", "IL_Imax", "IL_Pmax", "EGrdLim", "WindVel", "GlobInc", "T_Amb"]
+Variable = Literal["E_Grid", "EOutInv", "EArray", "IL_Imax", "IL_Pmax", "EGrdLim", "WindVel", "GlobInc", "T_Amb"]
 ChangeField = Literal["equipment", "geometry", "wiring", "weather", "losses", "capacity", "export_limit"]
 Requirement = Literal["native_readback", "IL_Imax", "IL_Pmax", "settlement"]
 

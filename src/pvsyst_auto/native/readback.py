@@ -49,6 +49,15 @@ def _sample(token: str) -> float:
     return result
 
 
+def _energy_units(names, units, columns, cadence):
+    canonical = {"°C": "degC", "W/m²": "W/m2"}
+    for name, unit in zip(names, units, strict=True):
+        if unit == "kW" and name in ("E_Grid", "EOutInv", "EArray", "IL_Imax", "IL_Pmax", "EGrdLim"):
+            columns[name] = [sample * (cadence / 3600) for sample in columns[name]]
+            unit = "kWh"
+        yield name, canonical.get(unit, unit)
+
+
 def intervals(data: bytes, *, contract: OutputContract, source_sha256: str, sfi: bytes,
               utc_offset_minutes: int) -> IntervalReadback:
     selected = value(lines(sfi), "VarIdentWr")
@@ -67,9 +76,8 @@ def intervals(data: bytes, *, contract: OutputContract, source_sha256: str, sfi:
         for name, token in zip(names[1:], row[1:], strict=True):
             columns[name].append(_sample(token))
     timestamps = tuple(stamps)
-    canonical = {"°C": "degC", "W/m²": "W/m2"}
-    series = tuple(IntervalSeries(name, canonical.get(unit, unit), timestamps, tuple(columns[name]))
-                   for name, unit in zip(names[1:], units[1:], strict=True))
+    converted = _energy_units(names[1:], units[1:], columns, contract.cadence_seconds)
+    series = tuple(IntervalSeries(name, unit, timestamps, tuple(columns[name])) for name, unit in converted)
     try:
         losses = tuple(LossObservation(name, math.fsum(columns[name]), math.fsum(columns["EArray"]))
                        for name in contract.loss_channels)

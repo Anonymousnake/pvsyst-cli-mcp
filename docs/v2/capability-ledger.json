@@ -56,13 +56,23 @@
       "id": "fixed_ground",
       "bucket": "A",
       "description": "Fixed unshaded and shed arrays, new design and reconstruction, exclusions, physical layout and capacity",
-      "status": "pending_v2"
+      "status": "pending_v2",
+      "w3": {
+        "status": "verified",
+        "gate": "PVsystCLI 8.1.7.49382: synthetic as-built fixed field, 2,916 modules, 54 inverters, 18 degrees, 1837388.0910 kWh, 8760 hours, zero AC excess hours and exact isolated replay.",
+        "evidence": ["tests/live/test_w3_vertical_slices.py::VerticalSliceTests::test_as_built_ground_and_authorized_tilt_revision"]
+      }
     },
     {
       "id": "ci_roof",
       "bucket": "A",
       "description": "Conventional commercial roof, flat and pitched sections, multiple orientations, plane-level constraints and layout",
-      "status": "pending_v2"
+      "status": "pending_v2",
+      "w3": {
+        "status": "verified",
+        "gate": "PVsystCLI 8.1.7.49382: synthetic new C&I roof, one documented 10-degree section, 108 modules, two inverters, saved scene and orientation, 65092.0589 kWh, 8760 hours, zero AC excess hours and exact isolated replay. Tariff-only repricing reused the receipt without a launch.",
+        "evidence": ["tests/live/test_w3_vertical_slices.py::VerticalSliceTests::test_new_commercial_roof_and_tariff_only_reprice"]
+      }
     },
     {
       "id": "scene",
@@ -92,7 +102,12 @@
       "id": "native",
       "bucket": "A",
       "description": "SFI, CLI diagnostics, materialization, native CSV/PDF, saved-state readback, results and hash-bound receipts",
-      "status": "pending_v2"
+      "status": "pending_v2",
+      "w3": {
+        "status": "verified",
+        "gate": "PVsystCLI 8.1.7.49382: licensed site and weather conversion, SFI, saved variants, wiring, scene, native hourly CSV and receipt verification on three runs and three independent replays. No native PDF claim.",
+        "evidence": ["tests/live/test_w3_vertical_slices.py"]
+      }
     },
     {
       "id": "jobs",
@@ -104,7 +119,12 @@
       "id": "authorized_revision",
       "bucket": "A",
       "description": "Baseline reuse and cited equipment, geometry, weather and loss changes; preserve installed parent",
-      "status": "pending_v2"
+      "status": "pending_v2",
+      "w3": {
+        "status": "verified",
+        "gate": "PVsystCLI 8.1.7.49382: authorized 18 to 20 degree tilt revision, retained installed circuits and parent variant, 1851579.3278 kWh, zero AC excess hours and exact isolated replay of both generations.",
+        "evidence": ["tests/live/test_w3_vertical_slices.py::VerticalSliceTests::test_as_built_ground_and_authorized_tilt_revision"]
+      }
     },
     {
       "id": "comparison",
@@ -133,7 +153,12 @@
       "id": "handover",
       "bucket": "A",
       "description": "Engineering JSON/CSV/Markdown, native PDF, attachments, manifests, ZIP, integrity and independent replay",
-      "status": "pending_v2"
+      "status": "pending_v2",
+      "w3": {
+        "status": "verified",
+        "gate": "PVsystCLI 8.1.7.49382: zero-start ZIP export, original evidence, independent restriction reconstruction and clean-workspace replay. Each run matched every hourly sample (0.0000% deviation). Offline controls reject changed replay values and a resealed study with a deleted restriction.",
+        "evidence": ["tests/live/test_w3_vertical_slices.py", "tests/integration/test_service_verify.py"]
+      }
     },
     {
       "id": "bess",
@@ -331,19 +356,25 @@
       "id": "D3",
       "bucket": "A",
       "description": "A verified zero clipping channel is observed, not inconsistent; stop a loss claim unless independently authorized.",
-      "status": "approved_correction"
+      "status": "approved_correction",
+      "gate": "W3 offline: zero IL_Imax with positive denominator withholds before any challenger start; only a cited independent basis permits a new approval.",
+      "evidence": ["tests/integration/test_service_verify.py::ServiceVerificationTests::test_d3_verified_zero_stops_before_challenger_unless_independently_authorized"]
     },
     {
       "id": "D5",
       "bucket": "A",
       "description": "Propagate explicit recommendation, construction and quotation holds across receipt reuse, delivery and replay.",
-      "status": "approved_correction"
+      "status": "approved_correction",
+      "gate": "W3 offline: study-only roof restrictions survive receipt, decision projections, archive and verification. A rehashed deletion fails independent reconstruction.",
+      "evidence": ["tests/integration/test_service_verify.py::ServiceVerificationTests::test_d5_reconstructed_restrictions_reject_even_a_consistently_resealed_study"]
     },
     {
       "id": "mapped_wind",
       "bucket": "A",
       "description": "Generate exactly one viWindVel for mapped wind and require aligned WindVel in m/s.",
-      "status": "approved_correction"
+      "status": "approved_correction",
+      "gate": "W3 live on PVsystCLI 8.1.7.49382: one viWindVel and all 8760 hourly WindVel values in m/s matched the input for ground, revision and roof.",
+      "evidence": ["tests/live/test_w3_vertical_slices.py"]
     }
   ],
   "v1_tools": [

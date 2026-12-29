@@ -11,7 +11,7 @@ from .values import Digest, HoldSet, Value, Version, distinct, fingerprint, logi
 
 LossChannel = Literal["IL_Imax", "IL_Pmax"]
 _UNITS = MappingProxyType({
-    "E_Grid": "kWh", "EArray": "kWh", "IL_Imax": "kWh", "IL_Pmax": "kWh",
+    "E_Grid": "kWh", "EOutInv": "kWh", "EArray": "kWh", "IL_Imax": "kWh", "IL_Pmax": "kWh",
     "EGrdLim": "kWh", "WindVel": "m/s", "GlobInc": "W/m2", "T_Amb": "degC",
 })
 
@@ -124,7 +124,7 @@ class Runtime(Value):
 
 @dataclass(frozen=True, slots=True)
 class Dependency(Value):
-    role: Literal["PRJ", "variant", "PAN", "OND", "SIT", "MET", "scene", "SFI", "transitive"]
+    role: Literal["PRJ", "variant", "parent_variant", "PAN", "OND", "SIT", "MET", "scene", "SFI", "transitive"]
     name: str
     sha256: Digest
     redistributable: bool

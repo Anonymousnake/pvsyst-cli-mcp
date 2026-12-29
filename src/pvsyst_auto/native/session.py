@@ -4,6 +4,8 @@ from contextlib import AbstractContextManager
 import re
 from typing import Protocol
 
+from .codecs import decode_component
+
 from ..domain import (
     Dependency, ModelPlan, NativeExecutionPlan, NativeReceipt, OutputContract, Runtime, require,
 )
@@ -42,6 +44,20 @@ class WorkspaceRun(Protocol):
 class WorkspaceBackend(Protocol):
     def request(self, plan: NativeExecutionPlan, *, request_id: str, original_request_sha256: str,
                 effective_request_sha256: str) -> AbstractContextManager[WorkspaceRun]: ...
+
+
+class NativeProvider(Protocol):
+    runtime: Runtime
+
+    def backend(self, inputs, *, case_id, budget, replay) -> WorkspaceBackend: ...
+
+    def convert(self, station, weather) -> tuple[bytes, bytes]: ...
+
+    def compile(self, model, field, origins, station, weather, met, sit, panel, inverter, *, parent_variant): ...
+
+    def results(self, receipt: NativeReceipt, *, replay: bool) -> bytes: ...
+
+    def validate(self, receipt: NativeReceipt, inputs, results, weather, origins) -> None: ...
 
 
 class NativeWorkspaceSession:

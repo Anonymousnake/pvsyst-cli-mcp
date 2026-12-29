@@ -13,7 +13,7 @@ from .outputs import emit_sfi
 
 
 FOLDERS = {
-    "PRJ": "Projects", "variant": "Projects", "SIT": "Sites", "MET": "Meteo",
+    "PRJ": "Projects", "variant": "Projects", "parent_variant": "Projects", "SIT": "Sites", "MET": "Meteo",
     "scene": "Shadings", "SFI": "Models", "PAN": "ComposPV/PVmodules", "OND": "ComposPV/Inverters",
 }
 EXTRA_FOLDERS = (
@@ -22,7 +22,8 @@ EXTRA_FOLDERS = (
     "ComposPV/Clients", "ComposPV/Gensets", "ComposPV/Pumps", "ComposPV/Regulators",
     "ComposPV/RegulPmp", "ComposPV/Sellers",
 )
-RESULT = "Results/results.CSV"
+RESULT = "UserHourly/Intervals.csv"
+_EMPTY_FAVORITES = {"ComposPV/PVmodules/PVModule.Fav", "ComposPV/Inverters/Inverter.Fav"}
 _REFERENCE = re.compile(r"\.(?:pan|ond|sit|met|shd|sfi|prj|v[c-z][a-z0-9]|hor|btr|rvt|csv|pvc2?|dat|txt)$", re.I)
 _AUXILIARY = {".hor", ".btr", ".rvt", ".csv", ".pvc", ".pvc2", ".dat", ".txt"}
 
@@ -48,7 +49,8 @@ def relative(item: Dependency) -> str:
                 (*FOLDERS.values(), *EXTRA_FOLDERS)} - {"Results", "UserImages"}, "invalid transitive directory")
         require(name.suffix.casefold() in _AUXILIARY, "unsupported or misclassified transitive format")
         return item.name
-    suffix = {"variant": r"V[C-Z][0-9A-Z]", "scene": "SHD|PVC2"}.get(item.role, item.role)
+    suffix = {"variant": r"V[C-Z][0-9A-Z]", "parent_variant": r"V[C-Z][0-9A-Z]",
+              "scene": "SHD|PVC2"}.get(item.role, item.role)
     require(re.fullmatch(suffix, name.suffix[1:], re.ASCII | re.I), "dependency role/extension mismatch")
     folder = "UserData" if name.suffix.casefold() == ".pvc2" else FOLDERS[item.role]
     target = folder + "/" + name.name
@@ -82,6 +84,10 @@ def _references(data: bytes, role: str) -> set[str]:
     for line in native_text(data).splitlines():
         key, sep, raw = line.partition("=")
         key = key.strip().casefold()
+        if role == "MET" and key in ("nomfsource", "nomformat"):
+            continue
+        if key == "iamprofile" and raw.strip() == "TCubicProfile":
+            continue
         if not sep or key in ("comment", "subarrayname", "isfromfile") or role == "SFI" and key == "filenamewr":
             continue
         value = raw.strip()
@@ -185,8 +191,11 @@ def inventory(root: Path, plan: NativeExecutionPlan, *, completed: bool) -> dict
                 if entry.is_dir(follow_symlinks=False):
                     pending.append(path)
                 else:
-                    _check_entry(path.lstat(), directory=False)
-                    actual.add(path.relative_to(root).as_posix())
+                    info = path.lstat()
+                    _check_entry(info, directory=False)
+                    name = path.relative_to(root).as_posix()
+                    if not (completed and name in _EMPTY_FAVORITES and info.st_size == 0):
+                        actual.add(name)
     require(actual == expected, "missing, stale or unbound workspace files")
     inputs = {item.name: read_regular(root / relative(item)) for item in plan.dependencies}
     check_inventory(plan, inputs)

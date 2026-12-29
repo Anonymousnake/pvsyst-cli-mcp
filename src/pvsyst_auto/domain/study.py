@@ -1,6 +1,6 @@
 """Sealed study inputs and structural proof obligations, not a ranking engine."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal
 
 from .execution import NativeExecutionPlan, NativeReceipt
@@ -86,6 +86,8 @@ class StudyPlan(Value):
         prior = self.baseline.execution
         for role in ("PRJ", "variant"):
             observed = next(item for item in prior.dependencies if item.role == role)
+            if role == "variant" and any(item.role == "parent_variant" for item in execution.dependencies):
+                observed = replace(observed, role="parent_variant")
             require(observed in execution.dependencies, "baseline project or variant mismatch")
         require(prior.output.calendar == execution.output.calendar
                 and prior.output.start_utc == execution.output.start_utc

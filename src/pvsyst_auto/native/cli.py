@@ -34,7 +34,7 @@ class Simulation:
         step = "hour" if self.plan.output.cadence_seconds == 3600 else "subhour"
         return ["run-simulation", f"-w:{self.workspace}", f"-p:{self.path('PRJ').name}",
                 f"-v:{self.path('variant').suffix[1:].upper()}", f"-isf:{self.path('SFI')}",
-                f"-imf:{self.path('MET')}", f"-ts:{step}", f"-ocf:{self.result}"]
+                f"-imf:{self.path('MET')}", f"-ts:{step}", "-rst:1", f"-ocf:{self.result}"]
 
 
 class Transport(Protocol):

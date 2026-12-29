@@ -73,7 +73,7 @@ def profile_queue(path: Path, timeout: float):
         close(handle)
 
 
-_SELECTION = {"system": "datapath", "working": "project", "last used": "region",
+_SELECTION = {"system": "datapath", "working": "project", "last used": "region", "database": "nb pvmodules|nb inverters",
               "recentworkspaces": r"workspace[0-9]+"}
 
 
@@ -345,9 +345,18 @@ def run_contained(argv: list[str], directory: Path, timeout: float, resumed, *, 
             if result == 258:
                 raise TimeoutError("native process timed out")
             code = wintypes.DWORD()
-            require(result == 0 and status(process.process, ctypes.byref(code)) and code.value == 0,
-                    "PVsystCLI simulation failed")
+            require(result == 0 and status(process.process, ctypes.byref(code)), "PVsystCLI status unavailable")
         finally:
             _stop(kernel, job, process.process, wait)
         output.seek(0)
-        require(b"Simulation done in " in output.read(), "missing native simulation completion diagnostic")
+        transcript = output.read()
+        if code.value:
+            categories = (b"no license", b"license expired", b"unknown command", b"invalid command",
+                          b"not found", b"cannot open", b"does not exist", b"invalid file", b"access violation")
+            reason = next((item.decode() for item in categories if item in transcript.lower()), "check native log")
+            raise ValueError(f"PVsystCLI exit {code.value}: {reason}")
+        if argv[1] not in ("create-site", "convert-meteo"):
+            require(b"Simulation done in " in transcript, "missing native simulation completion diagnostic")
+            require(b"the simulation cannot be executed" not in transcript.lower()
+                    and b"output csv file generation failed" not in transcript.lower(),
+                    "PVsystCLI rejected simulation inputs or failed to write results")
