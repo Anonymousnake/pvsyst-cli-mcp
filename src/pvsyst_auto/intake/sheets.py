@@ -11,6 +11,26 @@ PROJECT = {"project", "project id", "project scope", "scope"}
 REVISION = {"revision", "rev", "document revision"}
 OPTION = {"option", "option id", "candidate", "candidate id", "alternative"}
 PROVENANCE = PROJECT | REVISION | {"document id", "date", "prepared by", "survey date", "source"}
+SUFFIXES = {
+    "deg": "deg", "degrees": "deg", "m": "m", "mm": "mm", "cm": "cm", "km": "km", "ft": "ft",
+    "mm2": "mm2", "mm²": "mm²", "pct": "%", "percent": "%", "fraction": "fraction",
+    "w": "W", "kw": "kW", "mw": "MW", "wh": "Wh", "kwh": "kWh", "mwh": "MWh",
+    "s": "s", "sec": "s", "seconds": "s", "min": "min", "minutes": "min", "h": "h", "hours": "h",
+}
+UNIT_SPELLINGS = {
+    "degrees": "deg", "degree": "deg", "°": "deg", "mm²": "mm2", "percent": "%",
+    "minutes": "min", "minute": "min", "mins": "min", "seconds": "s", "sec": "s",
+    "hr": "h", "hour": "h", "hours": "h",
+}
+MONEY = re.compile(r"(.+?)_([A-Za-z]{3})(?:_(?:per_)?(yr|year|a|kwh|mwh|wh))?", re.I)
+PRICE_NAMES = ("cost", "capex", "opex", "rate", "tariff", "tolerance", "price", "import", "export")
+LISTS = {"options", "candidates", "authorized options", "approved options", "alternatives", "study only planes",
+         "sensitivity only planes", "locked fields", "immutable items"}
+ORIGINS = {"origin", "plane origin", "site origin", "coordinates"}
+LEGENDS = {"channel legend", "weather channels", "weather legend"}
+CAPTION = r"(?:interval start|station id|horizontal global|horizontal diffuse|ambient|wind)\b"
+SEPARATORS = re.compile(r'"(?:[^"]|"")*"|\([^()]*\)|\[[^\[\]]*\]|[;|]|\.(?=\s|$)')
+LABEL = re.compile(r"([^:=;,|]+?)\s*[:=]\s*(.*)")
 
 
 def identifier(value):
@@ -24,16 +44,26 @@ def column(option):
 
 def heading(token):
     match = re.fullmatch(r"(.+?)\s*(?:\[([^]]+)\]|\(([^)]+)\))", token.value)
-    if not match:
-        return token.key, ""
-    return key(match[1]), match[2] or match[3]
+    if match:
+        return key(match[1]), match[2] or match[3]
+    base, _, suffix = token.value.rpartition("_")
+    match = MONEY.fullmatch(token.value)
+    if match and (match[3] or suffix.casefold() not in SUFFIXES) and key(match[1]).endswith(PRICE_NAMES):
+        period = (match[3] or "").casefold()
+        denominator = SUFFIXES.get(period, "year")
+        return key(match[1]), match[2].upper() + ("/" + denominator if period else "")
+    if base and suffix.casefold() in SUFFIXES:
+        return key(base), SUFFIXES[suffix.casefold()]
+    return token.key, ""
 
 
 def unit_value(token, unit):
     if not unit:
         return token
     match = NUMBER.fullmatch(token.value)
-    require(match and (not match[2] or match[2] == unit), "incompatible_units")
+    require(match, "incompatible_units")
+    supplied = match[2]
+    require(not supplied or UNIT_SPELLINGS.get(supplied, supplied) == UNIT_SPELLINGS.get(unit, unit), "incompatible_units")
     return token.part(f"{match[1]} {unit}")
 
 
@@ -66,36 +96,114 @@ def one(entries, names, *, required=False):
     return cited(hits[0], *hits[1:]) if hits else None
 
 
-def labels(text):
-    first = next((line for line in text.splitlines() if line.strip()), "")
-    if not re.search(r"[:=]", first) and any(symbol in first for symbol in ",;\t|"):
-        for row in records(text):
-            if len(row) == 1 and not row[0].value:
-                continue
-            require(2 <= len(row) <= 3, "invalid labelled sheet at " + row[0].locator)
-            if row[0].key in ("field", "parameter", "label") and row[1].key == "value":
-                continue
-            name, unit = heading(row[0])
-            token = cited(row[1], row[0], *row[2:])
-            yield name, unit_value(unit_value(token, unit), row[2].value if len(row) == 3 else "")
-        return
-    for index, line in enumerate(text.splitlines(), 1):
-        if not line.strip():
+def _cell_labels(text):
+    for row in records(text):
+        if len(row) == 1 and not row[0].value:
             continue
-        token = Token(line.strip(), f"line:{index}")
-        parts = re.split(r"\s*[:=]\s*", token.value, maxsplit=1)
-        if len(parts) == 1:
-            yield "", token
-        else:
-            name, unit = heading(token.part(parts[0]))
-            yield name, unit_value(cited(token.part(parts[1]), token), unit)
+        require(2 <= len(row) <= 3, "invalid labelled sheet at " + row[0].locator)
+        if row[0].key in ("field", "parameter", "label") and row[1].key == "value":
+            continue
+        name, unit = heading(row[0])
+        token = cited(row[1], row[0], *row[2:])
+        yield name, unit_value(unit_value(token, unit), row[2].value if len(row) == 3 else "")
+
+
+def _label(fragment):
+    match = LABEL.fullmatch(fragment)
+    if match and not re.search(r"(?:^|[\s+\-T])\d{1,2}:\d{2}\b", fragment[:match.start(2) + 2]):
+        return match
+    return None
+
+
+def _continued(fragment, rest):
+    match = _label(fragment)
+    if not match:
+        return False
+    name = key(match[1])
+    if name in LEGENDS or re.match(CAPTION, match[2], re.I):
+        return re.match(r"[^;|:=]+\s*=\s*" + CAPTION, rest, re.I)
+    if name in LISTS:
+        continuation = re.split(r"[;|]|\.(?=\s|$)", rest, maxsplit=1)[0].strip()
+        return re.fullmatch(r"\w[\w.-]*(?:\s*,\s*\w[\w.-]*)*", continuation)
+    if name in ORIGINS and not re.search(r"[,;]", match[2]):
+        return re.match(r"[+\-.\d]", rest)
+    return False
+
+
+def _abbreviation(fragment, rest):
+    if fragment.endswith("p.u"):
+        return True
+    if not rest or not re.search(r"\b(?:[A-Z]|Mr|Ms|Mrs|Dr|Prof)$", fragment):
+        return False
+    match = _label(fragment)
+    if match and key(match[1]) in PROJECT | REVISION | OPTION | LISTS:
+        return False
+    return not _label(re.split(r"\.\s|[;|]", rest, maxsplit=1)[0])
+
+
+def _clauses(line, index):
+    start = 0
+    for mark in SEPARATORS.finditer(line):
+        if mark[0] not in (";", "|", "."):
+            continue
+        fragment = line[start:mark.start()].strip()
+        rest = line[mark.end():].lstrip()
+        if mark[0] == ".":
+            if _abbreviation(fragment, rest):
+                continue
+        elif _continued(fragment, rest):
+            continue
+        if fragment:
+            yield Token(fragment, f"line:{index}:char:{line.index(fragment, start) + 1}")
+        start = mark.end()
+    if fragment := line[start:].strip():
+        yield Token(fragment, f"line:{index}:char:{line.index(fragment, start) + 1}")
+
+
+def labels(text):
+    lines = text.splitlines()
+    first, following = _first_lines(lines)
+    if _tabular(first, following):
+        yield from _cell_labels(text)
+        return
+    for index, line in enumerate(lines, 1):
+        for token in _clauses(line, index):
+            match = _label(token.value)
+            if not match:
+                yield "", token
+            else:
+                label = token.part(match[1])
+                name, unit = heading(label)
+                yield name, unit_value(cited(token.part(match[2]), token if unit else label), unit)
+
+
+def _first_lines(lines):
+    nonempty = (line for line in lines if line.strip())
+    return next(nonempty, ""), next(nonempty, "")
+
+
+def _tabular(line, following):
+    if not line or re.search(r"[:=]|[.!?](?:\s|$)", re.sub(r'"[^"]*"', '', line)):
+        return False
+    delimiter = max(",;\t|", key=line.count)
+    if delimiter not in line:
+        return False
+    if re.match(r"\s*(?:field|parameter|label)\s*[,;\t|]\s*value\b", line, re.I):
+        return True
+    if following is None:
+        return line.count(delimiter) >= 2
+    return delimiter in following and not _label(following.strip())
 
 
 def table_parts(text):
     lines = text.splitlines()
-    for index, line in enumerate(lines):
-        if re.match(r"^[^,;\t|:=]+[:=]", line) or not any(mark in line for mark in ",;\t|"):
-            continue
+    nonempty = (index for index, line in enumerate(lines) if line.strip())
+    index = next(nonempty, None)
+    for following in nonempty:
+        if _tabular(lines[index], lines[following]):
+            return "\n".join(lines[:index]), "\n" * index + "\n".join(lines[index:])
+        index = following
+    if index is not None and _tabular(lines[index], None):
         return "\n".join(lines[:index]), "\n" * index + "\n".join(lines[index:])
     return text, ""
 
