@@ -6,6 +6,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+from random import Random
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -151,6 +152,9 @@ class StdioBoundaryTests(unittest.IsolatedAsyncioTestCase):
             listing = await self.exchange(process, b'{"jsonrpc":"2.0","id":2,"method":"tools/list"}')
             metrics = arch_report.evaluate_mcp(listing["result"])
             self.assertEqual(metrics["findings"], [])
+            self.assertEqual(len(metrics["tools"]), 16)
+            self.assertLessEqual(metrics["bytes"], 30000)
+            self.assertLessEqual(metrics["schema_depth"], 10)
             params = {"name": "pv_inspect", "arguments": {"evidence_id": inspected["evidence_id"]}}
             request = json.dumps(dict(jsonrpc="2.0", id=3, method="tools/call", params=params)).encode()
             reply = await self.exchange(process, request)
@@ -209,6 +213,67 @@ class StdioBoundaryTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SurfaceParityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_original_files_preserve_authority_restrictions_and_stale_remedies(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        order = root / "authorization.txt"
+        order.write_bytes(b"Authorization: Owner approval signed F-532\nSite: Tidal Kiln\n"
+                          b"Zero loss comparison basis: Independent meter check")
+        (root / "outline.txt").write_bytes(b"Plane: Loft\nStudy only authority: Owner sensitivity permit L-29")
+        (root / "purchases.txt").write_bytes(b"Export rate: 114 USD/MWh")
+        sources = ["outline.txt", "authorization.txt", "purchases.txt"]
+        Random(853).shuffle(sources)
+        command = ["inspect", "--json", "-"]
+        code, inspected = await asyncio.to_thread(cli_call, build_operations(root=root), command,
+                                                 dict(project="tidal", sources=sources))
+        self.assertEqual(code, 0, inspected.get("remedy"))
+        facts = {item["field"]: item for item in inspected["facts"]}
+        self.assertEqual(facts["authorization"]["source_id"], order.name)
+        self.assertEqual(facts["authorization"]["applicability"], "tidal")
+        self.assertEqual(facts["tariff"]["normalized"], 0.114)
+        self.assertEqual(len(inspected["holds"]), 4)
+        for hold in inspected["holds"]:
+            self.assertIn(facts["study_only_authority"]["fact_id"], hold["evidence_ids"])
+        binding = dict(evidence_id=inspected["evidence_id"])
+        async with Client(create_server(build_operations(root=root))) as client:
+            resumed = await client.call_tool("pv_inspect", binding)
+            self.assertEqual(resumed.structured_content, inspected)
+            reordered = await client.call_tool("pv_inspect", dict(project="tidal", sources=list(reversed(sources))))
+            self.assertEqual(reordered.structured_content, inspected)
+            wrong = dict(binding, case_id="tidal", authority_id=facts["zero_loss_comparison_basis"]["fact_id"],
+                         family="ci_roof", purpose="design", budget=1)
+            blocked = await client.call_tool("pv_plan_design", wrong)
+            self.assertEqual(blocked.structured_content["status"], "blocked")
+            self.assertIn("owner authorization", blocked.structured_content["remedy"])
+            correct = dict(wrong, authority_id=facts["authorization"]["fact_id"])
+            missing = await client.call_tool("pv_plan_design", correct)
+            self.assertEqual(missing.structured_content["status"], "blocked")
+            self.assertIn("PAN", missing.structured_content["remedy"])
+            for request, detail in ((dict(binding, project="elsewhere"), "scope"), (binding, "stale")):
+                if detail == "stale":
+                    order.write_bytes(order.read_bytes() + b"\n")
+                response = await client.call_tool("pv_inspect", request)
+                cli = await asyncio.to_thread(cli_call, build_operations(root=root), command, request)
+                self.assertEqual(cli, (3, response.structured_content))
+                self.assertIn(detail, response.structured_content["remedy"])
+
+    async def test_revision_without_client_changes_and_comparison_parent_reach_both_transports(self):
+        requests = (("pv_plan_revision", dict(BINDING, **VARIANT, baseline_run_id=RUN)),
+                    ("pv_plan_comparison", dict(BINDING, candidate_ids=["Amber", "Beryl"], policy_id=STUDY,
+                                                baseline_run_id=RUN)))
+        sdk, cli = FakeStudyService(), FakeStudyService()
+        async with Client(create_server(sdk)) as client:
+            for name, payload in requests:
+                result = await client.call_tool(name, payload)
+                command = [REGISTRY[name].command, "--json", "-"]
+                direct = await asyncio.to_thread(cli_call, cli, command, payload)
+                self.assertEqual(direct, (0, result.structured_content))
+                self.assertEqual(sdk.calls[-1], cli.calls[-1])
+                self.assertEqual(sdk.calls[-1][1]["baseline_run_id"], RUN)
+                self.assertNotIn("changes", sdk.calls[-1][1])
+        self.assertEqual((sdk.starts, cli.starts), (0, 0))
+
     async def test_every_operation_reaches_one_identical_service_call_and_response(self):
         self.assertEqual(tuple(name for name, _, _ in CASES), tuple(REGISTRY))
         sdk, flags, stdin, python = (FakeStudyService() for index in range(4))
