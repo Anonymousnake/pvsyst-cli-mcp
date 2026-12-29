@@ -136,6 +136,7 @@ class W4LiveTests(unittest.TestCase):
         geometry = [item.model.spec.ledger.cite(item.model.spec.planes[0].geometry_fact_id, "geometry")
                     for item in plan.candidates]
         self.assertEqual([json.loads(fact.normalized)["wiring_loss"] for fact in geometry], [0.015, 0.04])
+        self.assertEqual([json.loads(fact.normalized)["tilt_deg"] for fact in geometry], [20, 8])
         self.assertEqual(self.launched, [])
         return plan
 
@@ -165,8 +166,9 @@ class W4LiveTests(unittest.TestCase):
         self.assertEqual(result.budget_used, 2)
         receipts = self.service.get_results(result)
         self.assertEqual(len(receipts), 2)
-        for receipt in receipts:
-            self.check_receipt(receipt, devices=54, tilt=20)
+        for receipt, tilt in zip(receipts, (20, 8), strict=True):
+            self.check_receipt(receipt, devices=54, tilt=tilt)
+            self.assertEqual(receipt.saved_model.losses, receipt.execution.model.losses)
         delta = grid_total(receipts[0]) - grid_total(receipts[1])
         self.assertAlmostEqual(result.outcome.margin, delta, places=6)
         archive = self.check_replay(result, "candidate-1")

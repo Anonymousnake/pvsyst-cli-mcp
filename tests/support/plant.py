@@ -218,6 +218,7 @@ def comparison_documents(scope, parent):
              "Compare proposed designs candidate-1 and candidate-2 and authorize proposed wiring.\n"
              "Candidates: candidate-1, candidate-2; Reference candidate: candidate-1\n"
              "Authorized changes: candidate-2 changes wiring loss of South to 4 %.\n"
+             "Authorized changes: candidate-2 changes tilt of South to 8 deg.\n"
              "Maximize annual grid energy. At most 2 native simulations.")
     permit = next(item for item in sources if item.name == "Permit.txt")
     terms = b"\n".join(line for line in permit.data.splitlines() if not line.startswith(b"Authorization:"))
