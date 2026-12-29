@@ -16,7 +16,7 @@ def _verified_values(plan, receipts, settlement):
     distinct((item.run_id for item in settlement), "settlements", required=False)
     prices = {item.run_id: item.amount_minor for item in settlement}
     if "settlement" in plan.policy.required_evidence:
-        return {binding.candidate_id: Decimal(prices[run_id]) for binding in receipts
+        return {binding.candidate_id: prices[run_id] for binding in receipts
                 if (run_id := binding.receipt.run_id) in prices}
     values = {}
     for binding in receipts:
@@ -48,7 +48,9 @@ def _outcome(plan, state, values, uncertainty):
     close = tuple(key for key in ranked if gaps[key] <= threshold)
     if len(close) > 1:
         return Tie(close, uncertainty)
-    return Recommended(ranked[0], plan.policy.scope, float(gaps[ranked[1]]), holds=state.holds)
+    gap = gaps[ranked[1]]
+    margin = gap if type(gap) is int else float(gap)
+    return Recommended(ranked[0], plan.policy.scope, margin, holds=state.holds)
 
 
 def adjudicate(plan: StudyPlan, receipts: tuple[ReceiptBinding, ...], *, settlement: tuple[Settlement, ...],

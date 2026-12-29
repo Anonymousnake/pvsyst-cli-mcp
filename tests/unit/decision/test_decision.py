@@ -1,7 +1,7 @@
 """Synthetic in-memory SFI and W1 constructor proofs, without simulator I/O."""
 
 from dataclasses import FrozenInstanceError, replace
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from decimal import localcontext
 from hashlib import sha256
 import unittest
@@ -14,7 +14,7 @@ from pvsyst_auto.decision.settlement import RatePeriod, TariffSchedule, settle_c
 from pvsyst_auto.decision.study import next_candidates
 
 
-START = int(datetime(2025, 1, 31, 22, tzinfo=UTC).timestamp())
+START = int(datetime(2025, 1, 31, 22, tzinfo=timezone.utc).timestamp())
 WEATHER = "e" * 64
 REQUEST = "4" * 64
 CLEAR = domain.HoldSet(())
@@ -107,7 +107,7 @@ class DiagnosticsTests(unittest.TestCase):
                                                 "ZERO_OUTPUT_HIGH_IRRADIANCE", "IRRADIANCE_OUTPUT_PHASE_MISMATCH"})
 
     def test_no_leap_does_not_drop_a_day(self):
-        stamp = int(datetime(2024, 2, 29, tzinfo=UTC).timestamp())
+        stamp = int(datetime(2024, 2, 29, tzinfo=timezone.utc).timestamp())
         output = domain.OutputContract(WEATHER, ("E_Grid",), "no_leap", stamp, 3600, 1, False)
         with self.assertRaisesRegex(ValueError, "calendar"):
             diagnose_simulation_csv(b"date;E_Grid\n;kWh\n29/02/24 00:00;1\n", contract=output)
@@ -384,6 +384,21 @@ class ComparisonTests(DecisionCase):
         with self.assertRaisesRegex(ValueError, "inconsistent_results"):
             replace(run, readback=replace(run.readback, loss_totals=observations))
 
+    def test_clipping_blockers_have_one_order_across_receipt_permutations(self):
+        codes = ("required_channel_missing", "inconsistent_results", "baseline_loss_not_observed")
+        holds = tuple(domain.Hold(code, "base", "project", ("compare", "recommend"), ("survey",), "Review proof")
+                      for code in codes)
+        first, second = self.bindings
+        first = replace(first, receipt=replace(first.receipt, holds=domain.HoldSet(holds[1:])))
+        second = replace(second, receipt=replace(second.receipt, holds=domain.HoldSet(holds[:1])))
+        expected = tuple(code + ": Review proof" for code in codes)
+        for bindings in ((first, second), (second, first)):
+            with self.assertRaisesRegex(ValueError, "^" + "; ".join(expected) + "$"):
+                next_candidates(self.plan, bindings, scores=())
+            result = adjudicate(self.plan, bindings, settlement=(), uncertainty=0)
+            self.assertEqual(result.outcome, domain.Withheld(expected))
+            self.assertEqual(result.permitted_uses, ())
+
     def test_binding_controls_apply_before_debit_and_at_adjudication(self):
         first, second = self.bindings
         foreign = replace(first.receipt, original_request_sha256="8" * 64)
@@ -494,6 +509,26 @@ class ComparisonTests(DecisionCase):
                     (prices[0], replace(prices[1], currency="EUR"))):
             with self.assertRaises(ValueError):
                 adjudicate(plan, self.bindings, settlement=bad, uncertainty=1)
+
+    def test_minor_unit_ranking_preserves_small_gaps_at_large_signed_offsets(self):
+        plan = replace(self.plan, policy=replace(self.policy, required_evidence=("native_readback", "settlement")))
+        for offset in (10 ** 700, -(10 ** 700)):
+            prices = tuple(domain.Settlement(binding.receipt.run_id, "a" * 64, offset + increment, "EUR")
+                           for binding, increment in zip(self.bindings, (0, 3), strict=True))
+            for bindings in (self.bindings, self.bindings[::-1]):
+                with self.subTest(negative=offset < 0, first=bindings[0].candidate_id):
+                    result = adjudicate(plan, bindings, settlement=prices[::-1], uncertainty=2)
+                    self.assertEqual(result.outcome, domain.Recommended("b", "site", 3, holds=CLEAR))
+                    tie = adjudicate(plan, bindings, settlement=prices, uncertainty=3)
+                    self.assertEqual(tie.outcome, domain.Tie(("b", "a"), 3))
+
+    def test_unrepresentable_minor_unit_margin_cannot_be_rounded_into_a_claim(self):
+        plan = replace(self.plan, policy=replace(self.policy, required_evidence=("native_readback", "settlement")))
+        for gap in (2 ** 53 + 1, 10 ** 500):
+            prices = tuple(domain.Settlement(binding.receipt.run_id, "b" * 64, amount, "USD")
+                           for binding, amount in zip(self.bindings, (gap, 0), strict=True))
+            with self.subTest(digits=len(str(gap))), self.assertRaises(ValueError):
+                adjudicate(plan, self.bindings, settlement=prices, uncertainty=0)
 
     def test_different_observation_periods_block_comparison_before_spend(self):
         execution = replace(self.second, output=replace(self.second.output, start_utc=START + 3600))

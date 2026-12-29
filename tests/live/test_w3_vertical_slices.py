@@ -42,7 +42,9 @@ class VerticalSliceTests(unittest.TestCase):
             self.launched.append(simulation.workspace)
             return dispatch(transport, simulation, resumed)
 
-        self.enterContext(patch.object(PVsystCLI, "dispatch", record))
+        dispatch_patch = patch.object(PVsystCLI, "dispatch", record)
+        dispatch_patch.start()
+        self.addCleanup(dispatch_patch.stop)
 
     def assert_no_process(self):
         listing = subprocess.check_output(["tasklist", "/FI", "IMAGENAME eq PVsystCLI.exe", "/FO", "CSV", "/NH"])

@@ -2,9 +2,23 @@
 
 from dataclasses import dataclass
 
-from ..domain import CandidatePlan, HoldSet, NativeExecutionPlan, ReceiptBinding, StudyPlan
+from ..domain import (
+    CandidatePlan, ConstraintPolicy, HoldSet, NativeExecutionPlan, NativeReceipt, ReceiptBinding, StudyPlan,
+)
 from ..domain.values import distinct, require
 from .screening import ScreeningScore
+
+
+def prepare_study_plan(physical_request_sha256: str, policy: ConstraintPolicy, candidates: tuple[CandidatePlan, ...],
+                       authority_id: str, baseline: NativeReceipt | None) -> StudyPlan:
+    """Check the entire clipping proof before the plan evaluates individual zero-loss claims."""
+    require(type(policy) is ConstraintPolicy, "expected constraint policy")
+    required = {"IL_Imax", "IL_Pmax"}.intersection(policy.required_evidence)
+    if required:
+        require(type(baseline) is NativeReceipt, "required_channel_missing: baseline")
+        observed = {loss.channel for loss in baseline.readback.loss_totals}
+        require(required <= observed, "required_channel_missing")
+    return StudyPlan(physical_request_sha256, policy, candidates, authority_id, baseline)
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,7 +62,8 @@ def _comparison_blockers(plan, feasible, holds):
         reasons.append("missing_coverage: align comparison intervals")
     if not feasible:
         reasons.append("no_feasible_option")
-    return tuple(dict.fromkeys(reasons))
+    priority = {"required_channel_missing": 0, "inconsistent_results": 1, "baseline_loss_not_observed": 2}
+    return tuple(sorted(dict.fromkeys(reasons), key=lambda reason: priority.get(reason.partition(":")[0], 3)))
 
 
 def comparison_state(plan: StudyPlan, receipts: tuple[ReceiptBinding, ...]) -> ComparisonState:

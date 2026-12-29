@@ -6,7 +6,9 @@ or in a separate units row. Interval energy is converted to mean power over
 the declared cadence; PVsyst's P Load is already power.
 """
 
+from collections.abc import Mapping
 import csv
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Context, Decimal, DecimalException, localcontext
 from hashlib import sha256
@@ -29,8 +31,10 @@ _ROLES = {
     "load": "load", "p load": "power", "demand": "load",
 }
 _SUFFIXES = {
-    "w_m2": "W/m2", "wh_m2": "Wh/m2", "kwh_m2": "kWh/m2", "mj_m2": "MJ/m2",
-    "c": "degC", "degc": "degC", "m_s": "m/s", "w": "W", "kw": "kW", "wh": "Wh", "kwh": "kWh",
+    "w_m2": "W/m2", "wm2": "W/m2", "wh_m2": "Wh/m2", "whm2": "Wh/m2",
+    "kwh_m2": "kWh/m2", "kwhm2": "kWh/m2", "mj_m2": "MJ/m2", "mjm2": "MJ/m2",
+    "c": "degC", "degc": "degC", "deg_c": "degC", "m_s": "m/s", "ms": "m/s",
+    "w": "W", "kw": "kW", "wh": "Wh", "kwh": "kWh",
 }
 _TAGS = {"#Site", "#Country", "#Data Source", "#Latitude", "#Longitude", "#Altitude",
          "#Time step", "#Year", "#Time Zone", "#Hour Shift", "#Time Shift"}
@@ -118,8 +122,52 @@ def _check_clock(tags, offset, cadence):
         raise ValueError("expected a four-digit #Year")
 
 
+_CAPTIONS = {
+    'interval start yyyy-mm-dd hh:mm': ('timestamp', None), 'station id': ('station', None),
+    'horizontal global w/m2': ('ghi', 'W/m2'), 'horizontal diffuse w/m2': ('dhi', 'W/m2'),
+    'ambient degc': ('temperature', 'degC'), 'wind m/s': ('wind', 'm/s'),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class WeatherLegend:
+    source_sha256: str
+    station_id: str
+    utc_offset_minutes: int
+    channels: tuple[tuple[str, str, str | None], ...]
+
+
+def extract_weather_legend(data: bytes) -> WeatherLegend:
+    """Read explicit station, standard-time offset and channel captions from an instruction sheet."""
+    if type(data) is not bytes or b'\0' in data:
+        raise ValueError('expected weather instruction bytes')
+    text = data.decode('utf-8-sig')
+    stations = re.findall(r'\bstation ID[ \t]+([\w-]+(?:\.[\w-]+)*)(?=\.?\s|[;,]|\.?$)', text, re.I)
+    offsets = re.findall(r'\bUTC offset[ \t]+([+-]?[0-9]{1,4})[ \t]+minutes\b', text, re.I)
+    lines = [line for line in text.splitlines() if re.search(r'=\s*interval start\b', line, re.I)]
+    if len(stations) != 1 or len(offsets) != 1 or len(lines) != 1:
+        raise ValueError('missing or ambiguous station, UTC offset or channel legend')
+    channels = []
+    for entry in lines[0].strip().removesuffix('.').split(';'):
+        name, _, caption = entry.partition('=')
+        binding = _CAPTIONS.get(' '.join(caption.casefold().split()))
+        if not name.strip() or not binding:
+            raise ValueError('unknown weather channel or unit in legend')
+        channels.append((name.strip().casefold(), *binding))
+    if len({name for name, role, unit in channels}) != len(channels):
+        raise ValueError('duplicate channel in weather legend')
+    roles = {role for name, role, unit in channels}
+    if len(roles) != len(channels) or not {'timestamp', 'station', 'ghi', 'temperature'} <= roles:
+        raise ValueError('incomplete or ambiguous weather legend')
+    return WeatherLegend(sha256(data).hexdigest(), stations[0], int(offsets[0]), tuple(channels))
+
+
 def _heading(name):
-    key = name.lower()
+    key = name.casefold()
+    if key in ("interval_start", "record_time"):
+        return "timestamp", None
+    if key == "station_id":
+        return "station", None
     if key in _DATE_FIELDS | _STAMPS:
         return key, None
     if key == "date":
@@ -134,9 +182,57 @@ def _heading(name):
                 key = key.removesuffix("_" + suffix)
                 unit = symbol
                 break
-    if key not in _ROLES:
-        raise ValueError("unknown CSV column; declare distinct timestamp and measurement columns")
-    return _ROLES[key], unit
+    return _ROLES.get(key), unit
+
+
+def _legend_entry(entry):
+    if isinstance(entry, str):
+        binding = _CAPTIONS.get(entry.casefold()) or _heading(entry)
+        if binding[0]:
+            return binding
+    if isinstance(entry, Mapping) and 'role' in entry:
+        entry = entry['role'], entry.get('unit')
+    if isinstance(entry, (tuple, list)) and len(entry) == 2:
+        role, unit = entry
+        if isinstance(role, str) and (unit is None or isinstance(unit, str)):
+            role = _ROLES.get(role.casefold(), role.casefold())
+            if role in ('ghi', 'dhi', 'temperature', 'wind') or (role in ('timestamp', 'station') and unit is None):
+                return role, unit
+    raise ValueError('unsupported weather legend role or unit')
+
+
+def _channel_bindings(header, legend):
+    if isinstance(legend, WeatherLegend):
+        channels = legend.channels
+        legend = {name: (role, unit) for name, role, unit in channels}
+        if len(channels) != len(legend) or set(legend) != {name.casefold() for name in header}:
+            raise ValueError('weather header does not match instruction legend')
+    if legend is not None and not isinstance(legend, Mapping):
+        raise ValueError('expected a weather channel mapping or WeatherLegend')
+    bindings = {}
+    for name, entry in (legend or {}).items():
+        if not isinstance(name, str) or not name.strip() or name.strip().casefold() in bindings:
+            raise ValueError('blank or duplicate weather channel name')
+        bindings[name.strip().casefold()] = _legend_entry(entry)
+    return bindings
+
+
+def _headings(header, legend):
+    bindings = _channel_bindings(header, legend)
+    result = []
+    for name in header:
+        role, unit = _heading(name)
+        declared = bindings.pop(name.casefold(), None)
+        if declared:
+            if (role and role != declared[0]) or (unit and declared[1] and unit != declared[1]):
+                raise ValueError('channel legend conflicts with CSV heading')
+            role, unit = declared[0], unit or declared[1]
+        if not role:
+            raise ValueError('unknown CSV column; declare distinct timestamp and measurement columns')
+        result.append((role, unit))
+    if bindings:
+        raise ValueError('weather legend names missing from header')
+    return result
 
 
 def _scale(role, unit, cadence):
@@ -164,19 +260,19 @@ def _scale(role, unit, cadence):
     return scales[unit]
 
 
-def _schema(header, reader, year, cadence, weather):
-    headings = [_heading(name) for name in header]
+def _schema(header, reader, year, cadence, weather, channel_legend):
+    headings = _headings(header, channel_legend)
     names = [role for role, unit in headings]
     roles = set(names)
     if len(roles) != len(names):
         raise ValueError("duplicate or ambiguous CSV columns")
-    measures = roles - _DATE_FIELDS - _STAMPS
+    measures = roles - _DATE_FIELDS - _STAMPS - {"station"}
     if weather:
         if not {"ghi", "temperature"} <= measures <= {"ghi", "dhi", "temperature", "wind"}:
             raise ValueError("expected GHI, ambient temperature and optional DHI and WindVel")
-    elif measures not in ({"load"}, {"power"}):
+    elif 'station' in roles or measures not in ({"load"}, {"power"}):
         raise ValueError("expected one demand column")
-    _check_axis(roles - measures, year, cadence)
+    _check_axis(roles - measures - {"station"}, year, cadence)
     units = _units(headings, reader, measures)
     scales = {role: _scale(role, unit, cadence)
               for role, unit in zip(names, units) if role in measures}
@@ -214,7 +310,7 @@ def _local_time(row, year, offset):
             return _EPOCH + timedelta(seconds=int(raw)) + offset
         if not _ISO.fullmatch(raw) or raw.endswith("-00:00"):
             raise ValueError("expected ISO interval start with minute precision and no unknown offset")
-        stamp = datetime.fromisoformat(raw)
+        stamp = datetime.fromisoformat(raw[:-1] + "+00:00" if raw.endswith("Z") else raw)
         if stamp.utcoffset() not in (None, timedelta(0) if utc else offset):
             raise ValueError("timestamp conflicts with fixed UTC offset")
         local = stamp.replace(tzinfo=None)
@@ -227,13 +323,20 @@ def _local_time(row, year, offset):
                     int(row["hour"]), int(row.get("minute", 0)))
 
 
-def _columns(reader, year, names, scales, delta, cadence):
+def _columns(reader, year, names, scales, delta, cadence, station_id):
     stamps = []
     columns = {role: [] for role in scales}
     for cells in reader:
         if len(cells) != len(names):
             raise ValueError("CSV row width differs from header")
         row = dict(zip(names, (cell.strip() for cell in cells)))
+        station = row.get("station", "")
+        if "station" in row and not station:
+            raise ValueError("station_id must not be blank")
+        if station_id is None:
+            station_id = station or None
+        if station_id is not None and station != station_id:
+            raise ValueError("station_id changes within a weather file")
         local = _local_time(row, year, delta)
         if year is None:
             year = local.year
@@ -252,20 +355,32 @@ def _columns(reader, year, names, scales, delta, cadence):
     return tuple(stamps), {role: tuple(values) for role, values in columns.items()}
 
 
-def _observations(data, offset, cadence, *, weather):
+def _observations(data, offset, cadence, *, weather, channel_legend=None, station_id=None):
     reader = _reader(data, offset, cadence)
     try:
         with localcontext(Context(prec=34)):
             header, year = _metadata(reader, offset, cadence)
-            names, scales = _schema(header, reader, year, cadence, weather)
-            return _columns(reader, year, names, scales, timedelta(minutes=offset), cadence)
+            names, scales = _schema(header, reader, year, cadence, weather, channel_legend)
+            if station_id is not None and 'station' not in names:
+                raise ValueError('missing station_id column')
+            return _columns(reader, year, names, scales, timedelta(minutes=offset), cadence, station_id)
     except (csv.Error, OverflowError, ValueError) as error:
         raise ValueError(f"CSV line {reader.line_num}: {error}") from None
 
 
-def extract_weather(data: bytes, *, utc_offset_minutes: int, cadence_seconds: int) -> WeatherSeries:
+def extract_weather(data: bytes, *, utc_offset_minutes: int, cadence_seconds: int,
+                    channel_legend: Mapping | WeatherLegend | None = None, station_id: str | None = None) -> WeatherSeries:
     """Preserve source identity and mapped measurements, including observed calm wind."""
-    stamps, columns = _observations(data, utc_offset_minutes, cadence_seconds, weather=True)
+    if isinstance(channel_legend, WeatherLegend):
+        if channel_legend.utc_offset_minutes != utc_offset_minutes:
+            raise ValueError('weather legend conflicts with UTC offset')
+        if station_id is not None and station_id != channel_legend.station_id:
+            raise ValueError('weather legend conflicts with station_id')
+        station_id = channel_legend.station_id
+    if station_id is not None and (not isinstance(station_id, str) or not station_id.strip()):
+        raise ValueError('expected a nonempty station_id')
+    stamps, columns = _observations(data, utc_offset_minutes, cadence_seconds, weather=True,
+                                    channel_legend=channel_legend, station_id=station_id)
     if min(columns["temperature"]) <= -273.15:
         raise ValueError("ambient temperature must exceed absolute zero")
     diffuse = columns.get("dhi")

@@ -2,7 +2,7 @@
 
 import csv
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from hashlib import sha256
 from io import BytesIO
 from math import isfinite
@@ -78,11 +78,11 @@ def _timestamp(text, expected, calendar):
         else:
             require(re.fullmatch(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d)?(?:Z|[+-]\d\d:\d\d)?", text),
                     "expected ISO8601 timestamp")
-            stamp = datetime.fromisoformat(text)
+            stamp = datetime.fromisoformat(text.replace("Z", "+00:00"))
         if stamp.tzinfo is None:
-            stamp = stamp.replace(tzinfo=UTC)
-        stamp = stamp.astimezone(UTC)
-        seconds = (stamp - datetime(1970, 1, 1, tzinfo=UTC)).total_seconds()
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        stamp = stamp.astimezone(timezone.utc)
+        seconds = (stamp - datetime(1970, 1, 1, tzinfo=timezone.utc)).total_seconds()
     except (ValueError, OverflowError) as error:
         raise ValueError("invalid SFI timestamp") from error
     require(seconds == expected, "unaligned timestamps")

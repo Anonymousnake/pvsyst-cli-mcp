@@ -1,21 +1,75 @@
 """Source-only weather and meter CSV checks on in-memory byte snapshots."""
 
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from decimal import Inexact, localcontext
 from hashlib import sha256
 import unittest
 
 from pvsyst_auto.domain import LoadSeries, WeatherSeries
-from pvsyst_auto.intake.weather import extract_load, extract_weather
+from pvsyst_auto.intake.weather import extract_load, extract_weather, extract_weather_legend
 
 
 class WeatherExtractionTests(unittest.TestCase):
+    def test_channel_legends_cannot_erase_a_custom_heading_unit_or_station_requirement(self):
+        for heading in ('X7 [kW]', 'X7_kW', 'X7 (Wh/m2)'):
+            data = f'record_time,Tamb_C,{heading}\n2025-01-01 01:00,9,180'.encode()
+            with self.subTest(heading=heading), self.assertRaisesRegex(ValueError, 'conflicts with CSV heading'):
+                extract_weather(data, utc_offset_minutes=0, cadence_seconds=3600,
+                                channel_legend={heading: ('ghi', 'W/m2')})
+        data = b'interval_start,Tamb_C,X7_Wm2\n2025-01-01 01:00,9,180'
+        series = extract_weather(data, utc_offset_minutes=0, cadence_seconds=3600, channel_legend={'X7_Wm2': 'ghi'})
+        self.assertEqual(series.ghi_w_m2, (180,))
+        with self.assertRaisesRegex(ValueError, 'missing station_id'):
+            extract_weather(data, utc_offset_minutes=0, cadence_seconds=3600, station_id='Ridge',
+                            channel_legend={'X7_Wm2': 'ghi'})
+
+    def test_station_interval_headings_preserve_wind_and_original_bytes(self):
+        data = (b'station_id,Wind_ms,DHI_Wm2,interval_start,Tamb_C,GHI_Wm2\n'
+                b'Roof,0,10,2024-05-01 06:00,9,60\nRoof,2.25,15,2024-05-01 07:00,11,120')
+        result = extract_weather(data, utc_offset_minutes=0, cadence_seconds=3600, station_id='Roof')
+        self.assertEqual(result.source_sha256, sha256(data).hexdigest())
+        self.assertEqual((result.ghi_w_m2, result.dhi_w_m2, result.temperature_c, result.wind_m_s),
+                         ((60, 120), (10, 15), (9, 11), (0, 2.25)))
+        for invalid in (data.replace(b'Roof', b'', 1), data.replace(b'Roof', b'Other', 1)):
+            with self.assertRaisesRegex(ValueError, 'station_id'):
+                extract_weather(invalid, utc_offset_minutes=0, cadence_seconds=3600)
+
+    def test_instruction_legend_binds_reordered_channels_by_name_only(self):
+        text = (b'Station ID Ridge-9 belongs to zone five.\nUTC offset -210 minutes.\n'
+                b'record_time = interval start YYYY-MM-DD HH:MM; Q2 = horizontal global W/m2; '
+                b'Q4 = horizontal diffuse W/m2; Q1 = ambient degC; Q3 = wind m/s; station_id = station ID.')
+        data = b'Q1,Q3,station_id,Q4,record_time,Q2\n-2,3.5,Ridge-9,25,2024-03-01 10:00,200'
+        legend = extract_weather_legend(text)
+        self.assertEqual(legend.source_sha256, sha256(text).hexdigest())
+        result = extract_weather(data, utc_offset_minutes=-210, cadence_seconds=3600, channel_legend=legend)
+        self.assertEqual(result.source_sha256, sha256(data).hexdigest())
+        self.assertEqual((result.temperature_c, result.wind_m_s, result.dhi_w_m2, result.ghi_w_m2),
+                         ((-2,), (3.5,), (25,), (200,)))
+        for invalid, offset, mapping in ((data, -210, None), (data, 0, legend),
+                                         (data.replace(b'Q3,', b''), -210, legend),
+                                         (data.replace(b'Ridge-9', b'Unknown'), -210, legend)):
+            with self.subTest(offset=offset), self.assertRaises(ValueError):
+                extract_weather(invalid, utc_offset_minutes=offset, cadence_seconds=3600, channel_legend=mapping)
+        for invalid in (text.replace(b'Q3', b'q2'), text.replace(b'm/s', b'knots')):
+            with self.assertRaises(ValueError):
+                extract_weather_legend(invalid)
+
+    def test_channel_mapping_cannot_override_or_duplicate_named_columns(self):
+        data = b'record_time,S9,Tamb_C,S2\n2024-01-01 10:00,6,5,260'
+        mapping = {'S2': ('ghi', 'W/m2'), 'S9': ('wind', 'm/s')}
+        result = extract_weather(data, utc_offset_minutes=0, cadence_seconds=3600, channel_legend=mapping)
+        self.assertEqual((result.wind_m_s, result.ghi_w_m2), ((6,), (260,)))
+        for extra in ({'s9': ('ghi', 'W/m2')}, {'Tamb_C': ('wind', 'm/s')}, {'S7': ('dhi', 'W/m2')},
+                      {'S9': ('wind', 'kW')}, {'S9': ('ghi', 'W/m2')}):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                extract_weather(data, utc_offset_minutes=0, cadence_seconds=3600, channel_legend=mapping | extra)
+
     def test_local_offset_bom_and_exact_digest(self):
         data = ("timestamp,temperature_c,ghi_w_m2,dhi_w_m2,wind_m_s\r\n"
                 "2025-01-01T00:00:00+05:30,-3.5,0,0,0\r\n"
                 "2025-01-01T01:00:00+05:30,2,1.20e2,60,3.125\r\n").encode("utf-8-sig")
         result = extract_weather(data, utc_offset_minutes=330, cadence_seconds=3600)
-        first = int(datetime(2024, 12, 31, 18, 30, tzinfo=UTC).timestamp())
+        first = int(datetime(2024, 12, 31, 18, 30, tzinfo=timezone.utc).timestamp())
         self.assertEqual(result, WeatherSeries(sha256(data).hexdigest(), (first, first + 3600), 3600,
                                                (0, 120), (-3.5, 2), (0, 60), (0, 3.125)))
         changed = extract_weather(data[3:], utc_offset_minutes=330, cadence_seconds=3600)
@@ -33,7 +87,7 @@ class WeatherExtractionTests(unittest.TestCase):
                 b"Month;Day;Hour;Minute;GHI;DHI;Tamb\n;;;;MJ/m2;Wh/m2;deg.C\n"
                 b"2;29;23;30;0.45;25;-12\n2;29;23;45;0.18;15;-5\n3;1;0;0;0;0;0\n")
         weather = extract_weather(data, utc_offset_minutes=345, cadence_seconds=900)
-        first = int(datetime(2024, 2, 29, 17, 45, tzinfo=UTC).timestamp())
+        first = int(datetime(2024, 2, 29, 17, 45, tzinfo=timezone.utc).timestamp())
         self.assertEqual(weather.timestamps_utc, (first, first + 900, first + 1800))
         self.assertEqual(weather.ghi_w_m2, (500, 200, 0))
         self.assertEqual(weather.dhi_w_m2, (100, 60, 0))
@@ -63,7 +117,7 @@ class WeatherExtractionTests(unittest.TestCase):
         header = b"#Year,2024\ntimestamp_utc,ghi_w_m2,temperature_c\n"
         data = header + b"2023-12-31T18:15Z,0,8\n2023-12-31T19:15Z,0,9\n"
         result = extract_weather(data, utc_offset_minutes=345, cadence_seconds=3600)
-        first = int(datetime(2023, 12, 31, 18, 15, tzinfo=UTC).timestamp())
+        first = int(datetime(2023, 12, 31, 18, 15, tzinfo=timezone.utc).timestamp())
         self.assertEqual(result.timestamps_utc, (first, first + 3600))
         with self.assertRaisesRegex(ValueError, "align"):
             extract_weather(data, utc_offset_minutes=360, cadence_seconds=3600)

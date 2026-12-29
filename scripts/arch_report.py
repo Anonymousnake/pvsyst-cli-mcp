@@ -18,7 +18,6 @@ from pathlib import Path
 import re
 import sys
 import tokenize
-import tomllib
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,6 +43,11 @@ def load_policy(root=ROOT):
 
 
 def dependencies(root):
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        import tomli as tomllib
+
     path = root / "pyproject.toml"
     if not path.exists():
         path = ROOT / "pyproject.toml"
@@ -126,7 +130,7 @@ class Audit:
         package = ".".join(parts[:-1])
         module = package if relative.stem == "__init__" else ".".join(parts)
         label = relative.as_posix()
-        tree = ast.parse(text, filename=label, feature_version=(3, 12))
+        tree = ast.parse(text, filename=label, feature_version=sys.version_info[:2])
         compile(tree, label, "exec", dont_inherit=True)
         lines = text.count("\n") + int(bool(text) and not text.endswith("\n"))
         source = Source(label, module, package, area, tree, lines)

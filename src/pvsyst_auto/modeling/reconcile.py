@@ -1,7 +1,7 @@
 """Resolve active evidence without deriving physical inputs from local observations."""
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 from pvsyst_auto.domain import (
@@ -9,14 +9,17 @@ from pvsyst_auto.domain import (
     EvidenceChoice, EvidenceLedger, ExtractionBatch, Hold, HoldSet, InstalledWiring, ParentLineage,
     PhysicalIntent, Plane, ProjectSpec, ProposedWiring, ZeroLossBasis, fingerprint,
 )
+from pvsyst_auto.domain.evidence import ISOLATED, SETTLEMENT_FIELDS, equivalent, has_incompatible_units
 from pvsyst_auto.domain.physical import ChangeField, Requirement
 from pvsyst_auto.domain.values import Purpose, Value, distinct, require
+
+from .roof import roof_holds
 
 
 _PHYSICAL = ("launch", "compare", "recommend", "construct", "quote")
 _COMMERCIAL = ("compare", "recommend", "quote")
 _GRID = ("approved_capacity", "export_limit")
-_SINGLETONS = (*_GRID, "site", "total_quantity", "installed_wiring")
+_SINGLETONS = (*_GRID, "site", "total_quantity")
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,16 +67,23 @@ def _active_batch(batch, intent):
     return ExtractionBatch(sources, facts, batch.diagnostics)
 
 
-def _context(fact):
-    return fact.field, fact.scope, fact.applicability, fact.condition, fact.model_column
-
-
-def _equivalent(group):
-    spec = FIELD_SPECS[group[0].field]
-    values = [fact.normalized for fact in group]
-    if spec.value_type == "text":
-        return len(set(values)) == 1
-    return max(values) - min(values) <= spec.tolerance
+def _provenance(batch, active, intent):
+    """Keep rejected citations auditable without promoting obsolete revisions into active evidence."""
+    if len(batch.sources) == len(active.sources):
+        return active
+    cited = {item.fact_id for item in intent.equipment}
+    for plane in intent.planes:
+        cited.update((plane.geometry_fact_id, plane.roof_authority_id))
+    physical = intent.physical_intent
+    if physical:
+        cited.update((physical.site_fact_id, physical.quantity_fact_id, physical.export_fact_id))
+    if type(intent.wiring) is InstalledWiring:
+        cited.update(intent.wiring.supporting_fact_ids)
+    revisions = set(intent.active_revisions)
+    revisions.update((fact.source_id, fact.revision) for fact in batch.facts if fact.fact_id in cited)
+    sources = tuple(item for item in batch.sources if (item.source_id, item.revision) in revisions)
+    facts = tuple(item for item in batch.facts if (item.source_id, item.revision) in revisions)
+    return ExtractionBatch(sources, facts, active.diagnostics)
 
 
 def _applicable(facts, intent):
@@ -87,31 +97,67 @@ def _applicable(facts, intent):
         yield fact
 
 
+def _wiring_disputes(facts):
+    runs = defaultdict(list)
+    sockets = defaultdict(list)
+    for fact in facts:
+        if fact.field != "installed_wiring":
+            continue
+        endpoint = fact.endpoint
+        run = endpoint[0] if endpoint else None
+        runs[fact.applicability, run].append(fact)
+        if endpoint and fact.condition not in ISOLATED:
+            sockets[fact.applicability, endpoint[1:]].append(fact)
+    for group in runs.values():
+        if len({fact.endpoint or fact.normalized for fact in group}) > 1:
+            yield group
+        energized = [fact for fact in group if fact.condition == "energized"]
+        isolated = [fact for fact in group if fact.condition in ISOLATED]
+        if energized and isolated:
+            yield energized + isolated
+    for group in sockets.values():
+        if len({fact.endpoint[0] for fact in group}) > 1:
+            yield group
+
+
 def _groups(facts):
+    disputed = set()
+    emitted = set()
+    for group in _wiring_disputes(facts):
+        ids = frozenset(fact.fact_id for fact in group)
+        if ids not in emitted:
+            emitted.add(ids)
+            disputed.update(ids)
+            yield group
     groups = defaultdict(list)
     singletons = defaultdict(list)
     for fact in facts:
+        if fact.fact_id in disputed:
+            continue
         installed_plane = fact.field in ("geometry", "roof_section") and fact.condition == "installed"
         if fact.field in _SINGLETONS or installed_plane:
             singletons[fact.field, fact.applicability].append(fact)
         else:
-            groups[_context(fact)].append(fact)
+            groups[fact.context].append(fact)
     for group in singletons.values():
-        if not _equivalent(group):
+        if not equivalent(group):
             yield group
         else:
             for fact in group:
-                groups[_context(fact)].append(fact)
+                groups[fact.context].append(fact)
     yield from groups.values()
 
 
 def _conflict(group: list[CandidateFact], basis: str) -> ConflictRecord:
     field = group[0].field
     actions = _COMMERCIAL if group[0].scope == "commercial" else _PHYSICAL
-    if _equivalent(group):
+    if equivalent(group):
         code = "equivalent"
         remedy = "Preserve every equivalent citation."
-    elif any(fact.condition == "installed" for fact in group):
+    elif field in SETTLEMENT_FIELDS:
+        code = "commercial_dispute"
+        remedy = f"Supply one signed settlement instruction for the same account and period, correcting {field}."
+    elif field in ("installed_wiring", "string_state") or any(fact.condition == "installed" for fact in group):
         code = "installed_contradiction"
         remedy = f"Correct the installed {field} record at source."
     elif field in _GRID:
@@ -146,7 +192,7 @@ def _resolve(facts, basis, choices):
             require(conflict.code == "selectable", "non-waivable conflict: correct the source")
             require(selected in conflict.candidate_ids, "ineligible candidate")
             winner = next(fact for fact in group if fact.fact_id == selected)
-            resolved.update((fact.fact_id, fact) for fact in group if _equivalent((winner, fact)))
+            resolved.update((fact.fact_id, fact) for fact in group if equivalent((winner, fact)))
         else:
             code = "unresolved_conflict" if conflict.code == "selectable" else conflict.code
             holds.append(Hold(code, conflict.conflict_id, group[0].scope, conflict.affected_actions,
@@ -175,8 +221,14 @@ def _wiring_gaps(intent, resolved, authority_ids):
     if intent.purpose == "revision" and intent.parent is None:
         yield "parent_lineage"
     if intent.purpose == "as_built":
-        installed = {key for key, fact in resolved.items() if fact.field == "installed_wiring"}
-        if not installed or (wiring and not set(wiring.supporting_fact_ids) <= installed):
+        claims = {key: fact for key, fact in resolved.items() if fact.field == "installed_wiring"}
+        installed = {key for key, fact in claims.items() if fact.condition == "installed" and not fact.endpoint}
+        citations = set(wiring.supporting_fact_ids) if wiring else set(claims)
+        if not citations <= claims.keys() or not installed.intersection(citations):
+            yield "installed_wiring"
+        elif any(fact.condition in ISOLATED for fact in claims.values()) or any(
+            fact.field == "string_state" and fact.normalized == "disconnected" for fact in resolved.values()
+        ):
             yield "installed_wiring"
     else:
         proposals = {key for key in authority_ids if resolved[key].field == "authorization"}
@@ -220,19 +272,6 @@ def _authorities(intent, facts, resolved, conflicts):
     return tuple(key for key in intent.authority_ids if key in resolved)
 
 
-def _roof_restrictions(intent, resolved):
-    if intent.family != "ci_roof":
-        return
-    for plane in intent.planes:
-        authority = resolved.get(plane.roof_authority_id)
-        if authority is None:
-            yield Hold("roof_authority_missing", plane.plane_id, "plane", _PHYSICAL,
-                       (plane.geometry_fact_id,), "Document the section or cite explicit study-only authority.")
-        elif authority.field == "study_only_authority":
-            yield Hold("sensitivity_only", plane.plane_id, "plane", ("recommend", "construct", "quote"),
-                       (authority.fact_id,), "Obtain documented roof section authority before making claims.")
-
-
 def _check_inventory(intent):
     counts = {plane.plane_id: 0 for plane in intent.planes}
     modules = {item.model for item in intent.equipment if item.kind == "module"}
@@ -260,10 +299,18 @@ def reconcile(batch: ExtractionBatch, intent: ReconciliationIntent, choices: tup
     authority_ids = _authorities(intent, facts, resolved, conflicts)
     gaps = set(_missing_fields(intent, resolved, authority_ids))
     restrictions.extend(_gap_hold(field, intent, facts, active.sources) for field in gaps)
-    restrictions.extend(_roof_restrictions(intent, resolved))
+    if has_incompatible_units(active.diagnostics):
+        sources = tuple(source.source_id for source in active.sources)
+        restrictions.append(Hold("incompatible_units", "incompatible_units", "project", _PHYSICAL, sources,
+                                 "Correct the incompatible grid or electrical unit before launch."))
     holds = HoldSet(tuple(restrictions))
-    ledger = EvidenceLedger(active.sources, active.facts, intent.purpose, intent.scope, authority_ids,
+    provenance = _provenance(batch, active, intent)
+    ledger = EvidenceLedger(provenance.sources, provenance.facts, intent.purpose, intent.scope, authority_ids,
                             tuple(resolved), conflicts, choices, (), tuple(gaps), active.diagnostics, holds)
+    covered = tuple(plane for plane in intent.planes if plane.geometry_fact_id in resolved)
+    if intent.family == "ci_roof" and covered:
+        holds = roof_holds(ledger, covered)
+        ledger = replace(ledger, holds=holds)
     policy = ConstraintPolicy(ledger, intent.locked_fields, intent.changes, intent.required_evidence,
                               intent.budget, intent.allowed_candidates, intent.zero_loss_comparison_basis, holds)
     if holds.prohibits("launch"):

@@ -1,5 +1,6 @@
 """Independent W0 inventory: no legacy checkout, compiled module or Git required."""
 
+import ast
 import hashlib
 import json
 from pathlib import Path
@@ -97,6 +98,7 @@ class CapabilityLedgerTests(unittest.TestCase):
         for section in ("capabilities", "v1_tools", "rust_exports", "rust_classes"):
             for item in self.ledger[section]:
                 with self.subTest(section=section, item=item):
+                    self.assertNotEqual(item["status"], "pending_v2")
                     self.assertIn(item["bucket"], self.ledger["buckets"])
                     self.assertIn(item["status"], self.ledger["status_rules"])
                     self.assertEqual(item["status"] == "intentionally_removed", item["bucket"] == "C")
@@ -104,6 +106,21 @@ class CapabilityLedgerTests(unittest.TestCase):
                     if item["status"] == "verified":
                         self.assertTrue(item.get("gate"))
                         self.assertTrue(item.get("evidence"))
+
+    def test_capability_evidence_names_existing_test_methods(self):
+        methods = {}
+        for row in self.ledger["capabilities"]:
+            self.assertTrue(row["gate"])
+            self.assertTrue(row["evidence"])
+            for reference in row["evidence"]:
+                path, suite, test = reference.split("::")
+                self.assertRegex(path, r"^tests/(?:unit|integration|live)/(?:\w+/)*test_\w+\.py$")
+                if path not in methods:
+                    tree = ast.parse((DOCS.parents[1] / path).read_text(encoding="utf-8"))
+                    methods[path] = {(node.name, method.name) for node in tree.body if isinstance(node, ast.ClassDef)
+                                     for method in node.body if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef))
+                                     and method.name.startswith("test_")}
+                self.assertIn((suite, test), methods[path], row["id"])
 
     def test_exact_engineering_owner_cuts(self):
         rows = self.ledger["capabilities"]

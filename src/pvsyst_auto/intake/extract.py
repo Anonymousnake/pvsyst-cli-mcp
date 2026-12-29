@@ -3,6 +3,7 @@
 from hashlib import sha256
 
 from ..domain import ExtractionBatch, Source, require
+from .commercial import settlement_terms
 from .layout import geometry
 from .pdf import extract_cells, text_layer
 from .tables import read_rows
@@ -26,6 +27,8 @@ def extract(data: bytes, *, source: Source, kind: str, scope: str) -> Extraction
     if kind == 'dxf':
         geometry(book, text)
     elif kind == 'text' or labelled_document(text):
+        if 'Signed owner settlement contract ' in text:
+            settlement_terms(book, text)
         rows = ((Token(line, f'line:{index}'),) for index, line in enumerate(text.splitlines(), 1))
         read_rows(book, rows, kind)
     else:

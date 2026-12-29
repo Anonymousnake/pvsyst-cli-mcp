@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -13,6 +14,16 @@ import tempfile
 
 
 REPO = Path(__file__).resolve().parents[2]
+
+
+def fixture_policy(policy: dict, root: Path | None = None) -> dict:
+    """Pin synthetic trees to the running parser without changing the checkout's release policy."""
+    scoped = dict(policy, python_ast=f"{sys.version_info.major}.{sys.version_info.minor}")
+    if root is not None:
+        target = root / "docs/v2/guardrails-policy.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(scoped), encoding="utf-8")
+    return scoped
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +79,15 @@ class Workspace:
             timeout=timeout,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
+
+
+def seed_checkout(workspace: Workspace) -> Path:
+    repo = workspace.root / "checkout"
+    for package in ("tests", "tests/unit", "tests/integration", "tests/live"):
+        directory = repo / package
+        directory.mkdir(parents=True)
+        (directory / "__init__.py").touch()
+    return repo
 
 
 @contextmanager

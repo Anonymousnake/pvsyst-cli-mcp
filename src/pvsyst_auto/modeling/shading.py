@@ -15,6 +15,10 @@ Quad = tuple[Point, Point, Point, Point]
 _SAMPLES = ((0.5, 0.5), (0.2, 0.2), (0.8, 0.2), (0.8, 0.8), (0.2, 0.8))
 
 
+def dot_product(left, right):
+    return math.fsum(first * second for first, second in zip(left, right, strict=True))
+
+
 def _point(point):
     require(type(point) is tuple and len(point) == 3, "provide immutable XYZ triples")
     vector = tuple(finite_number(component) for component in point)
@@ -58,7 +62,7 @@ def _scene(tables, obstacles):
 def _samples(quad, normal):
     for across, up in _SAMPLES:
         weights = ((1 - across) * (1 - up), across * (1 - up), across * up, (1 - across) * up)
-        yield tuple(math.sumprod(axis, weights) + offset * 0.002 for axis, offset in zip(zip(*quad), normal))
+        yield tuple(dot_product(axis, weights) + offset * 0.002 for axis, offset in zip(zip(*quad), normal))
 
 
 def directional_shading(tables: tuple[Quad, ...], sun_directions: tuple[Point, ...], *,
@@ -114,7 +118,7 @@ def _require_beam(weather, latitude_deg, normals):
         if direct <= 1:
             continue
         for normal, count in counts.items():
-            incidence = math.sumprod(direction, normal)
+            incidence = dot_product(direction, normal)
             if incidence > 1e-4:
                 incident += direct * incidence * count
                 if incident > 1:

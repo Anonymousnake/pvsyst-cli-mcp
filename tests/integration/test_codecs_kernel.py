@@ -3,9 +3,12 @@
 from hashlib import sha256
 import unittest
 
+from pvsyst_auto import domain
 from pvsyst_auto.domain import NativeField
+from pvsyst_auto.modeling.electrical import validate_electrical
 from pvsyst_auto.native.codecs import decode_component, decode_sfi_csv
 from pvsyst_auto.native.pvobject import parse_pvobjects
+from tests.support.plant import INVERTER, PANEL
 
 
 class ComponentKernelTests(unittest.TestCase):
@@ -38,7 +41,7 @@ class ComponentKernelTests(unittest.TestCase):
         data = (b"PVObject_=pvGInverter\nPVObject_Commercial=pvCommercial\nModel=Inverter A\n"
                 b"NbMPPT=999\nIscMaxMain=888\nEnd of pvCommercial\nNbMPPT=12\nConverter=TConverter\n"
                 b"IDCMax=300\nNbInputs=999\nProfilPIO=TCubicProfile\nIDCMax=1000\nEnd of TCubicProfile\n"
-                b"End of TConverter\nNbInputs=2\nIscMaxMain=40\nIscMaxSec=40.0\nEnd of PVObject pvGInverter")
+                b"End of TConverter\nNbInputs=24\nIscMaxMain=40\nIscMaxSec=40.0\nEnd of PVObject pvGInverter")
         snapshot = decode_component(data, kind="OND")
         self.assertEqual(snapshot.model, "Inverter A")
         self.assertEqual((snapshot.mppt_count, snapshot.terminals_per_mppt), (12, 2))
@@ -51,7 +54,7 @@ class ComponentKernelTests(unittest.TestCase):
     def test_optional_values_and_conflicts_do_not_cross_owners(self):
         data = b"PVObject_=pvGInverter\nNbInputs=3\nConverter=TConverter\nIscMaxMain=36\nEnd of TConverter\nEnd of pvGInverter"
         snapshot = decode_component(data, kind="OND")
-        self.assertEqual(snapshot.terminals_per_mppt, 3)
+        self.assertIsNone(snapshot.terminals_per_mppt)
         self.assertIsNone(snapshot.mppt_count)
         self.assertIsNone(snapshot.operating_current_a)
         self.assertEqual(snapshot.short_circuit_current_a, 36.0)
@@ -61,16 +64,73 @@ class ComponentKernelTests(unittest.TestCase):
                 decode_component(data.replace(b"NbInputs=3", extra + b"\nNbInputs=3"), kind="OND")
 
     def test_distinct_device_and_tracker_limits_survive_without_apportionment(self):
-        data = (b"PVObject_=pvGInverter\nNbMPPT=12\nNbInputs=2\nConverter=TConverter\n"
+        data = (b"PVObject_=pvGInverter\nNbMPPT=12\nNbInputs=24\nConverter=TConverter\n"
                 b"IMaxDC=288\nIDCMax=300\nEnd of TConverter\nIscMaxMain=38\nEnd of pvGInverter")
         device = decode_component(data, kind="OND")
         self.assertEqual((device.operating_current_a, device.short_circuit_current_a), (288.0, 38.0))
-        port = decode_component(data.replace(b"NbInputs=2", b"NbInputs=2\nIMaxMain=26"), kind="OND")
+        port = decode_component(data.replace(b"NbInputs=24", b"NbInputs=24\nIMaxMain=26"), kind="OND")
         self.assertEqual(port.operating_current_a, 26.0)
-        self.assertEqual([field.raw for field in port.fields], ["12", "2", "26", "288", "300", "38"])
+        self.assertEqual([field.raw for field in port.fields], ["12", "24", "26", "288", "300", "38"])
         for conflict in (b"NbMPPT=2", b"IMaxDC=299", b"IDCMax=301", b"IscMaxSec=33"):
             with self.subTest(conflict=conflict), self.assertRaisesRegex(ValueError, "conflicting"):
-                decode_component(data.replace(b"NbInputs=2", b"NbInputs=2\n" + conflict), kind="OND")
+                decode_component(data.replace(b"NbInputs=24", b"NbInputs=24\n" + conflict), kind="OND")
+
+    def test_decoded_inverter_total_and_port_limits_reach_electrical_validation(self):
+        pan = decode_component(PANEL, kind="PAN")
+        data = INVERTER.replace(b"NbMPPT=1", b"NbMPPT=8\n  IMaxMain=20").replace(b"IDCMax=40", b"IDCMax=180")
+        devices = (domain.Inverter("unit", "Grid20", 8),)
+        for total in (16, 15, 2, 8):
+            with self.subTest(total=total):
+                ond = decode_component(data.replace(b"NbInputs=3", f"NbInputs={total}".encode()), kind="OND")
+                self.assertEqual(ond.mppt_count, 8)
+                self.assertEqual((ond.operating_current_a, ond.short_circuit_current_a), (20, 48))
+                self.assertEqual([field.raw for field in ond.fields if field.key == "NbInputs"], [str(total)])
+                spec = self.eight_tracker_project(pan, ond)
+                if total % 8:
+                    self.assertIsNone(ond.terminals_per_mppt)
+                    with self.assertRaisesRegex(ValueError, "NbInputs"):
+                        validate_electrical(spec, devices, components=(pan, ond))
+                    continue
+                self.assertEqual(ond.terminals_per_mppt, total // 8)
+                results = validate_electrical(spec, devices, components=(pan, ond))
+                failures = [item.detail for item in results if item.status == "hard_infeasible"]
+                self.assertEqual(failures, [] if total == 16 else ["terminal count exceeded"] * 8)
+                self.assertEqual(sum(item.status == "pass" for item in results), 8 if total == 16 else 0)
+
+    def test_aggregate_does_not_hide_asymmetric_or_unpaired_inputs(self):
+        pan = decode_component(PANEL, kind="PAN")
+        data = INVERTER.replace(b"NbMPPT=1", b"NbMPPT=8")
+        for ports in (b"NbInputsMain=2\nNbInputsSec=1", b"NbInputsMain=3", b"NbInputsSec=2"):
+            with self.subTest(ports=ports):
+                ond = decode_component(data.replace(b"NbInputs=3", b"NbInputs=16\n" + ports), kind="OND")
+                self.assertIsNone(ond.terminals_per_mppt)
+                spec = self.eight_tracker_project(pan, ond)
+                with self.assertRaisesRegex(ValueError, "NbInputs"):
+                    validate_electrical(spec, (domain.Inverter("unit", ond.model, 8),), components=(pan, ond))
+
+    @staticmethod
+    def eight_tracker_project(pan, ond):
+        strings = tuple(domain.StringAssignment(f"S{index}", "rack", pan.model, 12, "unit", index // 2 + 1)
+                        for index in range(16))
+        topology = domain.Topology("register", strings)
+        rows = (("site", "site", "farm", "project", "plant"), ("total", "total_quantity", 192, "project", "plant"),
+                ("pan", "equipment", pan.model, "module", pan.model),
+                ("ond", "equipment", ond.model, "inverter", ond.model),
+                ("survey", "geometry", "layout", "plane", "rack"),
+                ("wires", "installed_wiring", topology.topology_id, "project", "plant"))
+        facts = tuple(domain.CandidateFact(key, f"register:{key}", "register", "A", field, str(value), value,
+                                           domain.FIELD_SPECS[field].unit, key,
+                                           "installed" if key == "wires" else "declared", subject, scope)
+                      for key, field, value, scope, subject in rows)
+        source = domain.Source("register", "A", domain.fingerprint("fixture", facts), "a" * 64)
+        clear = domain.HoldSet(())
+        ledger = domain.EvidenceLedger((source,), facts, "as_built", "plant", (), tuple(item.fact_id for item in facts),
+                                       (), (), (), (), (), clear)
+        equipment = (domain.Equipment("module", pan.model, pan.sha256, "pan"),
+                     domain.Equipment("inverter", ond.model, ond.sha256, "ond"))
+        intent = domain.PhysicalIntent("farm", "site", "b" * 64, 192, "total", False)
+        return domain.ProjectSpec(ledger, "fixed_ground", intent, (domain.Plane("rack", 10, 0, 192, "survey"),),
+                                  equipment, domain.InstalledWiring(topology, ("wires",)), None, clear)
 
     def test_project_includes_private_settings_and_interleaved_root_fields(self):
         data = (b"PVObject_=pvProject\nFlags=$001\nPrintSettings=TPrintSettings\nFirstLineOpt=1\nEndTags\n"

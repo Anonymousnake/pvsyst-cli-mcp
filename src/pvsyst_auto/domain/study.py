@@ -74,12 +74,11 @@ class StudyPlan(Value):
                         self._check_reuse(candidate.plan)
             else:
                 require(not reused, "design must acquire its own baseline")
-        for key in self.policy.required_evidence:
-            if key not in ("IL_Imax", "IL_Pmax"):
-                continue
+        required = {"IL_Imax", "IL_Pmax"}.intersection(self.policy.required_evidence)
+        if required:
             require(self.baseline, "required_channel_missing: baseline")
-            loss = self.baseline.observed_loss(key)
-            require(not loss.observed_zero or self.policy.zero_loss_comparison_basis,
+            losses = tuple(self.baseline.observed_loss(key) for key in sorted(required))
+            require(not any(loss.observed_zero for loss in losses) or self.policy.zero_loss_comparison_basis,
                     "baseline_loss_not_observed")
 
     def _check_reuse(self, execution):

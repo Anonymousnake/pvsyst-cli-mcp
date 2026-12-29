@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 from typing import Literal
 
-from .evidence import EvidenceLedger
+from .evidence import ISOLATED, EvidenceLedger
 from .values import Digest, HoldSet, Value, Version, distinct, fingerprint, require
 
 
@@ -168,13 +168,33 @@ class ProjectSpec(Value):
                         and hold.scope == "plane" and fact.fact_id in hold.evidence_ids
                         for hold in self.holds.holds), "study-only plane requires sensitivity holds")
 
+    def _check_installed(self):
+        topology = self.wiring.topology
+        assignments = {item.string_id: (item.inverter_id, str(item.mppt)) for item in topology.strings}
+        resolved = set(self.ledger.resolved_ids)
+        claims = {fact.fact_id: fact for fact in self.ledger.facts if fact.fact_id in resolved
+                  and fact.field == "installed_wiring" and fact.applicability == self.ledger.scope}
+        citations = set(self.wiring.supporting_fact_ids)
+        require(citations <= claims.keys(), "unrelated installed wiring")
+        require(any(claims[key].condition == "installed" and not claims[key].endpoint for key in citations),
+                "require installed topology evidence")
+        sockets = {}
+        runs = {}
+        for fact in claims.values():
+            require(fact.condition not in ISOLATED, "isolated wiring cannot be energized")
+            endpoint = fact.endpoint
+            if not endpoint:
+                require(fact.normalized == topology.topology_id, "installed topology changed")
+                continue
+            run, socket = endpoint[0], endpoint[1:]
+            require(assignments.get(run) == socket[:2], "installed endpoint changed")
+            require(runs.setdefault(run, socket) == socket, "conflicting installed endpoints")
+            require(sockets.setdefault(socket, run) == run, "double-booked installed socket")
+
     def _check_wiring(self):
         if self.purpose == "as_built":
             require(type(self.wiring) is InstalledWiring and self.parent is None, "require installed wiring")
-            for citation in self.wiring.supporting_fact_ids:
-                fact = self.ledger.cite(citation, "installed_wiring")
-                require(fact.applicability == self.ledger.scope, "unrelated installed wiring")
-                require(fact.normalized == self.wiring.topology.topology_id, "installed topology changed")
+            self._check_installed()
             return
         require(type(self.wiring) is ProposedWiring, "require authorized proposal")
         for citation in self.wiring.authorization_ids:

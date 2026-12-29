@@ -13,14 +13,17 @@ from .views import ReportViews, build_views
 
 
 STUDY = "evidence/study.json"
+_UNSAFE_ASCII = re.compile(r'[\x00-\x1f\x7f<>"|?*]')
 _DEVICE = re.compile(r"(?:aux|con|conin\$|conout\$|nul|prn|(?:com|lpt)[0-9¹²³])", re.I)
 
 
 def _member_key(name: str) -> str:
     require(type(name) is str and len(name.encode("utf-8")) <= 65535, "unsafe member name")
     key = logical_name_key(name)
-    require(not any(char in '<>"|?*' or unicodedata.category(char) in ("Cc", "Cf", "Zl", "Zp")
-                    for char in name), "unsafe member character")
+    require(not _UNSAFE_ASCII.search(name), "unsafe member character")
+    if not name.isascii():
+        require(not any(unicodedata.category(char) in ("Cc", "Cf", "Zl", "Zp") for char in name),
+                "unsafe member character")
     for part in name.split("/"):
         stem = part.partition(".")[0].rstrip()
         require(not _DEVICE.fullmatch(stem) and len(part.encode("utf-16-le")) <= 510,

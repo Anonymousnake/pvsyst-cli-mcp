@@ -20,6 +20,7 @@ class Axes:
     period: Token | None = None
     scope: Token | None = None
     applicability: Token | None = None
+    state: str = ''
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,8 +40,10 @@ NAMES = (
     ('operating_current', 'impp|mpp current|current at maximum power|current at pmax|current at mpp|maximum power current'),
     ('short_circuit_current', 'short circuit|short circuit current isc'),
     ('open_circuit_voltage', 'open circuit|open circuit voltage voc'),
-    ('mppt_count', 'independent trackers|independent mppts|mppts|number of mppts|number of mppt trackers|tracker count'),
-    ('terminal_count', 'inputs|dc inputs|input terminals|ports|sockets|number of inputs|total terminals'),
+    ('mppt_count', 'independent trackers|independent mppts|mppts|number of mppts|number of mppt trackers|'
+                   'tracker count|mppt per inverter|independent mppts per inverter'),
+    ('terminal_count', 'inputs|dc inputs|input terminals|ports|sockets|number of inputs|total terminals|'
+                       'parallel strings|parallel inputs'),
     ('total_quantity', 'total module count|total number of modules|project total modules|modules total'),
     ('local_quantity', 'modules per plane|modules per mppt|modules per run|frames per run'),
     ('approved_capacity', 'approved ac capacity|permitted capacity|grid approved capacity|grid approval capacity'),
@@ -60,24 +63,27 @@ CONDITIONS = {
     'declared': 'declared', 'approved': 'approved', 'study only': 'study_only',
 }
 TEST = re.compile(r'\b(?:stc|nmot|noct|ptc|bstc|bnpi|operating|rear|bifacial)\b', re.I)
-UNIT = re.compile(r'(?:[kM]?Wp?|[mk]?[VA]|count|pcs|id|kVA|%|[a-z]+/[a-z]+)', re.I)
+UNIT = re.compile(r'(?:[kM]?Wp?|[mk]?[VA]|mm|cm|m|count|pcs|id|kVA|%|[a-z]+/[a-z]+)', re.I)
 RATINGS = {'rated_power', 'operating_voltage', 'open_circuit_voltage', 'operating_current', 'short_circuit_current'}
 
 
 def split_unit(text):
-    match = re.search(r'(?:^|[\s_(\[])([^\s()\[\]]+)[)\]]?$', text)
+    match = re.search(r'[_\s(\[]([^_\s()\[\]]+)[)\]]?$', text)
     if match and match.start() and (UNIT.fullmatch(match[1]) or PRICE_UNIT.fullmatch(match[1])):
         unit = match[1]
         if unit in ('kw', 'kwp', 'wp', 'w', 'v', 'a'):
             unit = {'kw': 'kW', 'kwp': 'kWp', 'wp': 'Wp'}.get(unit, unit.upper())
-        return text[:match.start()].strip(), unit
+        return text[:match.start()].strip(' (_['), unit
     return text, ''
 
 
 def label(text):
     cleaned = text.strip().rstrip(':')
+    status = {'installed modules': 'installed', 'required modules': 'declared'}.get(key(cleaned))
+    if status:
+        return Label('total_quantity', key(cleaned), condition=status)
     name, unit = split_unit(cleaned)
-    if key(cleaned) in ALIASES and unit.casefold() == 'count':
+    if unit.casefold() == 'count' and (key(cleaned) in ALIASES or key(name) in ('module', 'inverter')):
         name, unit = cleaned, ''
     if key(cleaned) in ('export kw', 'approved kw'):
         name, unit = cleaned, 'kW'
@@ -107,7 +113,7 @@ def label(text):
 def model_name(token):
     require(token and token.value, 'missing_model')
     require(not token.value.endswith(('-', '/', '+')), 'incomplete_model')
-    require(token.key not in {'model', 'unit', 'value', 'notes', 'basis', 'all', 'both', 'n/a', 'unknown', 'tbd'},
+    require(token.key not in {'model', 'unit', 'value', 'notes', 'basis', 'all', 'both', 'n/a', 'unknown', 'tbd', 'null', 'none'},
             'ambiguous_model')
     require(not re.search(r'\b(?:or|and|except|excluding)\b', token.key), 'ambiguous_model')
     require(not TEST.search(token.value) and re.fullmatch(r'[\w.+/()-]+(?: [\w.+/()-]+)*', token.value),
@@ -188,18 +194,20 @@ def observe(book, heading, value, axes=Axes()):
         return
     try:
         require(value.value, 'missing_value')
-        scope, target, basis = subject(book, item, value, explicit_axes(axes))
-        require(not axes.scope or axes.scope.key == scope, 'wrong_field_scope')
-        require(not axes.applicability or axes.applicability.value == target, 'wrong_applicability')
-        condition = context(item, axes)
-        units = tuple(unit for unit in (item.unit, axes.unit.value if axes.unit else '') if unit)
+        local = explicit_axes(axes)
+        scope, target, basis = subject(book, item, value, local)
+        require(not local.scope or local.scope.key == scope, 'wrong_field_scope')
+        require(not local.applicability or local.applicability.value == target, 'wrong_applicability')
+        condition = context(item, local)
+        units = tuple(unit for unit in (item.unit, local.unit.value if local.unit else '') if unit)
         column = target if FIELD_SPECS[item.field].authority == 'manufacturer' else item.field
         if item.field == 'tariff':
-            period = axes.period.value if axes.period else ''
+            period = local.period.value if local.period else ''
             normalized, column = tariff(value.value, units, item.name, period)
         else:
             normalized = measurement(item.field, value.value, units)
-        token = cited(value, heading, basis, axes.condition, axes.unit, axes.period, axes.scope, axes.applicability)
+        token = cited(value, heading, basis, local.condition, local.unit, local.period, local.scope,
+                      local.applicability)
         book.add(token, item.field, normalized, condition, scope, target, column)
     except ValueError as error:
         book.issue(value, str(error))

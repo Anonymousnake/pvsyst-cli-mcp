@@ -13,6 +13,7 @@ from pvsyst_auto.modeling.roof import (
     RoofOptions, cluster_roof_orientations, plan_roof_layout, roof_holds, validate_roof_revision,
 )
 from pvsyst_auto.modeling.wiring import propose_wiring
+from pvsyst_auto.native.codecs import decode_component
 
 
 DECK = domain.Plane("deck", 10, 0, 48, "survey", "section")
@@ -107,7 +108,9 @@ class KernelCase(unittest.TestCase):
             if error.name != "pvsyst_auto._core_rs":
                 raise
             self.fixture = known_kernel()
-            self.enterContext(patch.dict(sys.modules, {"pvsyst_auto.native.kernel": self.fixture}))
+            replacement = patch.dict(sys.modules, {"pvsyst_auto.native.kernel": self.fixture})
+            replacement.start()
+            self.addCleanup(replacement.stop)
         else:
             self.assertEqual(kernel.KERNEL_ABI, 1)
 
@@ -463,10 +466,46 @@ class ElectricalTests(KernelCase):
         ond = replace(self.ond, fields=(*self.ond.fields, *root))
         results = validate_electrical(self.spec, INVERTERS, components=(self.pan, ond))
         self.assertTrue(any(item.status == "pass" for item in results))
-        for total in ("2", "3", "4.1", "6"):
+        for total in ("-4", "0", "2", "3", "4.1", "6"):
             bad = replace(ond, fields=(*self.ond.fields, root[0], replace(root[1], raw=total)))
             with self.subTest(total=total), self.assertRaisesRegex(ValueError, "NbInputs"):
                 validate_electrical(self.spec, INVERTERS, components=(self.pan, bad))
+        for declared in ("0", "1", "3"):
+            port = domain.NativeField(("pvGInverter",), "NbInputsMain", declared)
+            bad = replace(ond, fields=(*ond.fields, port))
+            with self.subTest(declared=declared), self.assertRaisesRegex(ValueError, "NbInputs"):
+                validate_electrical(self.spec, INVERTERS, components=(self.pan, bad))
+
+    def test_decoded_eight_tracker_totals_are_checked_against_actual_strings(self):
+        inverters = (domain.Inverter("unit", "Inverter", 8),)
+        for total in (16, 8, 15, 2):
+            root = ["Model=Inverter", "NbMPPT=8", f"NbInputs={total}", "IMaxMain=20", "IscMaxMain=25"]
+            converter = ["VMppMin=200", "VMPPMax=800", "VAbsMax=1000", "IDCMax=42"]
+            lines = ["PVObject_=pvGInverter", *root, "Converter=TConverter", *converter,
+                     "End of TConverter", "End of pvGInverter"]
+            if hasattr(self, "fixture"):
+                self.fixture.parse_pvobjects_rs = Mock(return_value=[
+                    ("", 1, "pvGInverter", len(lines), [], self.native_fields(root, 1)),
+                    ("Converter", 7, "TConverter", 12, [], self.native_fields(converter, 7)),
+                ])
+            ond = decode_component("\n".join(lines).encode(), kind="OND")
+            module, inverter = self.spec.equipment
+            spec = replace(self.spec, equipment=(module, replace(inverter, sha256=ond.sha256)))
+            with self.subTest(total=total):
+                self.assertEqual((ond.operating_current_a, ond.short_circuit_current_a), (20, 25))
+                if total % 8:
+                    self.assertIsNone(ond.terminals_per_mppt)
+                    with self.assertRaisesRegex(ValueError, "NbInputs"):
+                        validate_electrical(spec, inverters, components=(self.pan, ond))
+                else:
+                    self.assertEqual(ond.terminals_per_mppt, total // 8)
+                    results = validate_electrical(spec, inverters, components=(self.pan, ond))
+                    failures = [item.detail for item in results if item.status == "hard_infeasible"]
+                    self.assertEqual(failures, [] if total == 16 else ["terminal count exceeded"])
+
+    @staticmethod
+    def native_fields(lines, offset):
+        return {line.split("=")[0]: [(index, line.split("=")[1])] for index, line in enumerate(lines, offset)}
 
     def test_secondary_only_unequal_or_invalid_native_ports_are_not_uniform(self):
         for limits in (dict(IscMaxMain=25, IscMaxSec=12), dict(IMaxSec=10),

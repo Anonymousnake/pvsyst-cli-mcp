@@ -4,8 +4,9 @@ from dataclasses import dataclass, replace
 import re
 
 from ..domain import FIELD_SPECS, require
+from .commercial import commercial
 from .equipment import Axes, CONDITIONS, TEST, UNIT, label, observe
-from .registers import CONTEXT, register
+from .registers import CONTEXT, leads, register
 from .text import Legends, labelled, read_line
 from .tokens import Token, cited, key
 
@@ -208,6 +209,13 @@ def register_header(row):
     return all(label(token.value) for token in row)
 
 
+def repeated_header(headers, row):
+    names = {token.key for token in row}
+    if len(row) == len(headers) and names == {token.key for token in headers}:
+        return True
+    return {'model', 'condition'} <= names and any(label(token.value) for token in row)
+
+
 def condition_row(row):
     cells = [token for token in row if token.value and token.key not in ('condition', 'test condition')]
     return cells and all(condition_cell(token) for token in cells)
@@ -224,9 +232,11 @@ class Reader:
 
     def read(self, row):
         first = row[0]
-        if self.headers and not same_header(self.headers, row):
+        if self.headers and repeated_header(self.headers, row):
+            self.headers = row
+        elif self.headers:
             values = align(self.headers, row) if self.kind == 'pdf' else row
-            register(self.book, self.headers, values, self.kind)
+            register(self.book, self.headers, values, self.kind, self.legends)
         elif self.matrix and not matrix_header(row) and (condition_row(row) or first.key in ('condition', 'test condition')):
             previous = self.matrix
             self.matrix = None
@@ -249,10 +259,6 @@ class Reader:
             self.book.issue(first, 'missing_table_axes')
 
 
-def same_header(headers, row):
-    return tuple(token.key for token in headers) == tuple(token.key for token in row)
-
-
 def table_blocks(rows):
     block = []
     matrix = False
@@ -271,6 +277,23 @@ def table_blocks(rows):
 
 
 def read_rows(book, rows, kind):
+    if kind in ('csv', 'commercial'):
+        rows = iter(rows)
+        first = next(rows, ())
+        names = {token.key for token in first}
+        if 'station id' in names and names & {'interval start', 'record time', 'timestamp'}:
+            book.issue(first[0], 'weather_series: use extract_weather with a fixed offset and cadence')
+            return
+        rows = (first, *rows) if first else ()
+        if 'circuit ref' in names or {'month', 'price per kwh'} <= names:
+            try:
+                if 'circuit ref' in names:
+                    leads(book, rows)
+                else:
+                    commercial(book, rows)
+            except ValueError as error:
+                book.issue(first[0], str(error))
+            return
     for block in table_blocks(rows):
         units = Legends()
         body = [row for row in block if not units.read(book, row)]

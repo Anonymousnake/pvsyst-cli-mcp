@@ -60,9 +60,11 @@ def strip_recommendation_hold(artifact):
     candidate, = plan.candidates
     binding, = decision.receipts
     holds = domain.HoldSet(tuple(hold for hold in decision.holds.holds if hold.code != "recommendation_restricted"))
-    spec = replace(candidate.model.spec, holds=holds)
+    ledger = replace(plan.policy.ledger, holds=holds)
+    spec = replace(candidate.model.spec, ledger=ledger, holds=holds)
     execution = replace(candidate.plan, model=replace(candidate.model, spec=spec, holds=holds))
-    altered = replace(plan, policy=replace(plan.policy, holds=holds), candidates=(replace(candidate, plan=execution),))
+    policy = replace(plan.policy, ledger=ledger, holds=holds)
+    altered = replace(plan, policy=policy, candidates=(replace(candidate, plan=execution),))
     receipt = replace(binding.receipt, execution=execution, holds=holds)
     reasons = tuple(reason for reason in decision.outcome.required_evidence
                     if not reason.startswith("recommendation_restricted:"))
@@ -231,8 +233,9 @@ class ServiceVerificationTests(unittest.TestCase):
         self.assertEqual(set(report["holds"]), expected)
         forged = strip_recommendation_hold(study)
         tampered = build_archive(forged, assets=files)
-        self.assertEqual(verify_archive(tampered), forged)
-        with self.assertRaisesRegex(ValueError, "independent restriction reconstruction mismatch"):
+        with self.assertRaisesRegex(ValueError, "missing study-only claim restrictions"):
+            verify_archive(tampered)
+        with self.assertRaisesRegex(ValueError, "missing study-only claim restrictions"):
             self.service.verify_study(tampered)
         self.assertEqual(len(self.engine.starts), 1)
         self.engine.grid = 7

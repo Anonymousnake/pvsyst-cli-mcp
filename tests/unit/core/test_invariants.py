@@ -14,7 +14,7 @@ from pvsyst_auto import domain
 from pvsyst_auto.decision.adjudicate import adjudicate
 from pvsyst_auto.decision.diagnostics import diagnose_simulation_csv
 from pvsyst_auto.decision.settlement import TariffSchedule, settle_columnar_year1
-from pvsyst_auto.decision.study import next_candidates
+from pvsyst_auto.decision.study import next_candidates, prepare_study_plan
 from pvsyst_auto.intake.extract import extract
 from pvsyst_auto.intake.pdf import PositionedCell, extract_cells
 from pvsyst_auto.modeling.reconcile import ReconciliationIntent, reconcile
@@ -131,7 +131,7 @@ def study(spec, *, baseline=None, changes=(), required=(), basis=None, holds=CLE
                                      ("best", "other"), basis, holds)
     alternative = challenger or execution(spec, 0.03)
     candidates = domain.CandidatePlan("best", execution(spec)), domain.CandidatePlan("other", alternative)
-    return domain.StudyPlan(REQUEST, policy, candidates, "permit", baseline)
+    return prepare_study_plan(REQUEST, policy, candidates, "permit", baseline)
 
 
 def runs(plan):
@@ -167,6 +167,35 @@ def clipping_reason(data, required, *, independent_basis=False):
 
 
 class ClippingProofTests(unittest.TestCase):
+    def test_missing_clipping_proof_precedes_verified_zero_in_either_order(self):
+        spec = project()
+        baseline = receipt(execution(spec), "base", 8)
+        basis = domain.ZeroLossBasis("basis", "Compare replacement costs independently of clipping")
+        for missing in CLIPPING:
+            channels = tuple(key for key in CHANNELS if key != missing)
+            output = replace(OUTPUT, required_variables=channels)
+            compiled = replace(baseline.execution, model=replace(baseline.execution.model,
+                               required_observations=channels), output=output)
+            observed = baseline.readback
+            partial = replace(observed, sfi_variables=output.sfi_variables,
+                              series=tuple(item for item in observed.series if item.variable != missing),
+                              loss_totals=tuple(item for item in observed.loss_totals if item.channel != missing))
+            self.assertTrue(partial.loss_totals[0].observed_zero)
+            for required in (CLIPPING, CLIPPING[::-1]):
+                for authority in (None, basis):
+                    reason = clipping_reason(loss_csv(**{missing: None}), required, independent_basis=bool(authority))
+                    self.assertEqual(reason, "required_channel_missing")
+                    for series in (partial.series, partial.series[::-1]):
+                        prior = replace(baseline, execution=compiled, readback=replace(partial, series=series))
+                        with self.subTest(missing=missing, required=required, basis=authority):
+                            with self.assertRaisesRegex(ValueError, f"^{reason}$"):
+                                study(spec, baseline=prior, required=required, basis=authority)
+                            plan = study(spec)
+                            policy = replace(plan.policy, required_evidence=("native_readback", *required),
+                                             zero_loss_comparison_basis=authority)
+                            with self.assertRaisesRegex(ValueError, f"^{reason}$"):
+                                replace(plan, policy=policy, baseline=prior)
+
     def test_claim_depends_on_the_requested_channel_not_its_sibling_or_grid_limit(self):
         spec = project()
         compiled = execution(spec)
@@ -539,7 +568,7 @@ class DocumentRegressionTests(unittest.TestCase):
             ("mppt_count", "inverter", "count", 5), ("terminal_count", "mppt", "count", 2),
             ("operating_current", "mppt", "A", 18), ("short_circuit_current", "mppt", "A", 29),
         ])
-        declarations = (("NbMPPT", "5"), ("NbInputs", "2"), ("IMaxDC", "18"), ("IscMax", "29"))
+        declarations = (("NbMPPT", "5"), ("NbInputs", "10"), ("IMaxDC", "18"), ("IscMax", "29"))
         for omitted in (None, *range(4)):
             fields = [pair for index, pair in enumerate(declarations) if index != omitted]
             body = "\n".join(f"{key}={raw}" for key, raw in fields)
@@ -552,8 +581,12 @@ class DocumentRegressionTests(unittest.TestCase):
                 parser.assert_called_once_with(data.decode(), True)
                 actual = (snapshot.mppt_count, snapshot.terminals_per_mppt,
                           snapshot.operating_current_a, snapshot.short_circuit_current_a)
-                self.assertEqual(actual, tuple(None if index == omitted else value
-                                               for index, value in enumerate((5, 2, 18, 29))))
+                expected = [5, 2, 18, 29]
+                if omitted is not None:
+                    expected[omitted] = None
+                if omitted == 0:
+                    expected[1] = None
+                self.assertEqual(actual, tuple(expected))
 
     def test_local_strings_neither_fill_nor_conflict_with_project_inventory(self):
         local = document("homeruns", "String,Modules\nred,12\nblue,15")

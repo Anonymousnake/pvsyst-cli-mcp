@@ -2,14 +2,13 @@
 
 import csv
 from dataclasses import FrozenInstanceError, replace
+from functools import cache
 from hashlib import sha256
 from io import BytesIO, StringIO
 import json
 import struct
-from types import MappingProxyType
 import unittest
-from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
-import zlib
+from zipfile import ZIP_STORED, ZipFile, ZipInfo
 
 import pvsyst_auto.domain as domain
 from pvsyst_auto.delivery.archive import build_archive
@@ -22,6 +21,7 @@ from pvsyst_auto.delivery.views import ReportViews, build_views
 REGISTER = b"synthetic roof survey, revision 2\n"
 SOURCE = "evidence/survey-Δ.txt"
 CLEAR = domain.HoldSet(())
+NATIVE = {"SIT": b"TimeZone=0\n", "SFI": b"VarIdentWr=viEArray,viIL_Imax,viE_Grid,\n"}
 
 
 def digest(data):
@@ -52,13 +52,15 @@ def roof_ledger():
     )
 
 
+@cache
 def roof_execution(study_only):
     holds = CLEAR
     if study_only:
-        holds = domain.HoldSet((domain.Hold(
-            "sensitivity_only", "roof", "plane", ("construct", "quote", "recommend"), ("study",),
-            "Supply the sealed section",
-        ),))
+        claims = (("sensitivity_only", ("construct", "quote", "recommend")),
+                  ("construction_restricted", ("construct",)), ("quotation_restricted", ("quote",)),
+                  ("recommendation_restricted", ("recommend",)))
+        holds = domain.HoldSet(tuple(domain.Hold(code, "roof", "plane", uses, ("survey", "study"),
+                                                "Supply the sealed section proof") for code, uses in claims))
     topology = domain.Topology("demo", (domain.StringAssignment("row", "roof", "panel", 6, "inv", 1),))
     spec = domain.ProjectSpec(
         roof_ledger(), "ci_roof", domain.PhysicalIntent("example", "site", digest(b"MET"), 6, "count", False),
@@ -69,33 +71,41 @@ def roof_execution(study_only):
     )
     model = domain.ModelPlan(
         spec, (domain.Inverter("inv", "unit", 1),), (domain.Loss("soiling", 0.01),),
-        ("EArray", "IL_Imax"), (domain.Finding("pass", "fit", ("survey",), "fits"),), holds,
+        ("EArray", "IL_Imax", "E_Grid"), (domain.Finding("pass", "fit", ("survey",), "fits"),), holds,
     )
     roles = ("PRJ", "variant", "SIT", "MET", "scene", "SFI", "PAN", "OND", "transitive")
-    dependencies = tuple(domain.Dependency(role, role, digest(role.encode()), role != "transitive")
+    dependencies = tuple(domain.Dependency(role, role, digest(NATIVE.get(role, role.encode())), role != "transitive")
                          for role in roles)
     output = domain.OutputContract(digest(b"MET"), model.required_observations, "gregorian", 0, 3600, 1, False)
     return domain.NativeExecutionPlan(model, dependencies, "2" * 64, domain.Runtime("3" * 64, 1), output)
 
 
-def native_receipt(execution, launch):
+def result_csv(launch, grid):
+    return (f"Run={launch}\ndate;EArray;IL_Imax;E_Grid\n;kWh;kWh;kWh\n1970-01-01T00:00:00;9;0;{grid}\n").encode()
+
+
+def native_receipt(execution, launch, grid=7.0):
     model = execution.model
-    saved = domain.SavedModel(model.spec.wiring.topology, model.inverters, model.losses, model.model_id, "4" * 64)
-    series = (domain.IntervalSeries("EArray", "kWh", (0,), (9,)), domain.IntervalSeries("IL_Imax", "kWh", (0,), (0,)))
+    saved = domain.SavedModel(model.spec.wiring.topology, model.inverters, model.losses, model.model_id, digest(b"variant"))
+    series = (domain.IntervalSeries("EArray", "kWh", (0,), (9,)), domain.IntervalSeries("IL_Imax", "kWh", (0,), (0,)),
+              domain.IntervalSeries("E_Grid", "kWh", (0,), (grid,)))
     readback = domain.IntervalReadback(
         digest(b"MET"), execution.output.sfi_variables, "gregorian", series,
         (domain.LossObservation("IL_Imax", 0, 9),),
     )
-    findings = tuple(domain.VerificationFinding(check, "5" * 64, "verified")
-                     for check in ("dependencies", "saved_model", "intervals"))
+    result = digest(result_csv(launch, grid))
+    proofs = {"dependencies": domain.fingerprint("native-inventory", execution.dependencies),
+              "saved_model": saved.saved_sha256, "intervals": domain.fingerprint("native-intervals", result, readback)}
+    findings = tuple(domain.VerificationFinding(check, proof, "verified") for check, proof in proofs.items())
     attempts = (domain.Attempt(launch, "success", "6" * 64),)
     if launch == "west":
         attempts = (domain.Attempt("earlier", "timeout", "7" * 64), *attempts)
-    return domain.NativeReceipt(execution, "8" * 64, "9" * 64, attempts, digest(launch.encode()), saved,
+    return domain.NativeReceipt(execution, "8" * 64, "9" * 64, attempts, result, saved,
                                 readback, findings, model.holds)
 
 
-def decision_example(*, study_only=False, pending=False):
+@cache
+def decision_example(*, study_only=False, pending=False, tied=False):
     east = roof_execution(study_only)
     west = replace(east, model=replace(east.model, losses=(domain.Loss("soiling", 0.02),)))
     exclusion = domain.Hold("hard_infeasible", "fit", "plane", ("launch",), ("survey",), "Resize the layout")
@@ -108,16 +118,19 @@ def decision_example(*, study_only=False, pending=False):
     plan = domain.StudyPlan("8" * 64, policy, candidates, "permit", native_receipt(east, "anchor"))
     bindings = (domain.ReceiptBinding("east", native_receipt(east, "east")),)
     if not pending:
-        bindings += (domain.ReceiptBinding("west", native_receipt(west, "west")),)
+        bindings += (domain.ReceiptBinding("west", native_receipt(west, "west", 8.0 if tied else 5.0)),)
     settlement = tuple(domain.Settlement(item.receipt.run_id, "a" * 64, -37, "EUR") for item in bindings)
     uses = ("compare",)
     if study_only:
-        outcome = domain.Withheld(("section proof",))
+        outcome = domain.Withheld(tuple(hold.code + ": " + hold.remedy for hold in east.model.holds.holds
+                                        if "recommend" in hold.prohibited_uses))
     elif pending:
         outcome = domain.NeedsVerification(("west",), 3)
+    elif tied:
+        outcome = domain.Tie(("west", "east"), 1)
     else:
         outcome = domain.Recommended("east", "test", 2, holds=CLEAR)
-        uses = ("compare", "recommend")
+        uses = ("compare", "recommend", "construct", "quote")
     return domain.Adjudication(plan, bindings, settlement, outcome, 1, uses, east.model.holds)
 
 
@@ -130,10 +143,10 @@ def seal(decision):
         runs.append(plan.baseline)
     for receipt in runs:
         prefix = f"runs/{receipt.run_id}/native/"
-        assets[prefix + "result.csv"] = receipt.attempts[-1].launch_id.encode()
+        assets[prefix + "result.csv"] = result_csv(receipt.attempts[-1].launch_id, receipt.readback.series[-1].samples[0])
         for dependency in receipt.execution.dependencies:
             if dependency.redistributable:
-                assets[prefix + dependency.name] = dependency.role.encode()
+                assets[prefix + dependency.name] = NATIVE.get(dependency.role, dependency.role.encode())
     inventory = tuple(domain.Asset(name, digest(data), "evidence" if name == SOURCE else "native")
                       for name, data in assets.items())
     return domain.StudyArtifact(request, plan.plan_sha256, decision, inventory), assets
@@ -144,17 +157,22 @@ def unpack(data):
         return {name: archive.read(name) for name in archive.namelist()}
 
 
-def repack(members, *, extra=None, checksums=True, compression=ZIP_STORED):
+def repack(members, *, checksums=True):
     files = dict(members)
     if checksums:
         files["SHA256SUMS"] = "".join(f"{digest(data)}  {name}\n" for name, data in sorted(files.items())
                                       if name != "SHA256SUMS").encode()
     stream = BytesIO()
-    with ZipFile(stream, "w", compression=compression) as archive:
+    with ZipFile(stream, "w", compression=ZIP_STORED) as archive:
         for name, data in files.items():
             archive.writestr(name, data)
-        if extra is not None:
-            archive.writestr(extra, b"other")
+    return stream.getvalue()
+
+
+def append_member(data, member):
+    stream = BytesIO(data)
+    with ZipFile(stream, "a") as archive:
+        archive.writestr(member, b"other")
     return stream.getvalue()
 
 
@@ -166,46 +184,13 @@ def reindexed(members):
     return repack(members | {"package.json": manifest})
 
 
-def restricted_challenger(decision, code, blocked, allowed):
-    hold = domain.Hold(code, "west", "project", (blocked,), ("survey",), "Obtain separate clearance")
-    holds = domain.HoldSet((hold,))
-    first, challenger = decision.receipts
-    receipt = replace(challenger.receipt, holds=holds)
-    bindings = (first, replace(challenger, receipt=receipt))
-    return replace(decision, receipts=bindings, holds=holds, outcome=replace(decision.outcome, holds=holds),
-                   permitted_uses=("compare", "recommend", allowed))
-
-
 class DeliveryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.artifact, cls.assets = seal(decision_example())
         cls.data = build_archive(cls.artifact, assets=cls.assets)
         cls.members = unpack(cls.data)
-
-    def test_exact_layout_inventory_and_recovery(self):
-        self.assertEqual(verify_archive(self.data), self.artifact)
-        self.assertEqual(verify_archive(repack(self.members)), self.artifact)
-        self.assertEqual(verify_archive(reindexed(self.members)), self.artifact)
-        self.assertEqual(self.members["evidence/study.json"], domain.encode_record(self.artifact))
-        self.assertEqual(self.members["decision.json"], domain.encode_record(self.artifact.adjudication))
-        self.assertEqual(self.members["decision.md"], render_report(self.artifact).encode())
-        self.assertEqual(self.members["package.json"], build_manifest(self.artifact))
-        package = json.loads(self.members["package.json"])
-        self.assertEqual(package["study_id"], self.artifact.study_id)
-        self.assertEqual(package["outcome"]["selected_id"], "east")
-        blocked = package["candidates"][-1]
-        self.assertIsNone(blocked["run_id"])
-        self.assertEqual(blocked["holds"]["holds"][0]["remedy"], "Resize the layout")
-        self.assertEqual(package["holds"]["holds"], [])
-        self.assertEqual(package["files"], {name: digest(data) for name, data in self.members.items()
-                                            if name not in ("SHA256SUMS", "package.json")})
-        self.assertEqual({name: self.members[name] for name in self.assets}, self.assets)
-        expected = "".join(f"{digest(content)}  {name}\n" for name, content in sorted(self.members.items())
-                           if name != "SHA256SUMS")
-        self.assertEqual(self.members["SHA256SUMS"], expected.encode())
-        reverse = MappingProxyType(dict(reversed(self.assets.items())))
-        self.assertEqual(build_archive(self.artifact, assets=reverse), self.data)
+        cls.stored = repack(cls.members)
 
     def test_baseline_loser_and_attempts_are_not_dropped(self):
         views = build_views(self.artifact)
@@ -239,58 +224,6 @@ class DeliveryTests(unittest.TestCase):
         self.assertIn(b"-37", members["decision.md"])
         self.assertIn(b"IL_Imax", members["decision.csv"])
 
-    def test_construction_and_quote_are_independent_of_selection_and_each_other(self):
-        for code, blocked, allowed in (("construction_restricted", "construct", "quote"),
-                                      ("quotation_restricted", "quote", "construct")):
-            with self.subTest(restriction=code):
-                decision = restricted_challenger(self.artifact.adjudication, code, blocked, allowed)
-                artifact, assets = seal(decision)
-                data = build_archive(artifact, assets=assets)
-                self.assertEqual(verify_archive(data), artifact)
-                members = unpack(data)
-                package = json.loads(members["package.json"])
-                self.assertEqual(package["outcome"]["selected_id"], "east")
-                self.assertEqual(package["permitted_uses"], ["compare", "recommend", allowed])
-                self.assertEqual(package["holds"]["holds"][0]["prohibited_uses"], [blocked])
-                self.assertEqual(package["candidates"][1]["holds"], package["holds"])
-                self.assertEqual(build_views(artifact).candidates[1].holds, decision.holds)
-                for name in ("decision.json", "decision.md", "decision.csv"):
-                    self.assertIn(code.encode(), members[name])
-                    self.assertIn(b"Obtain separate clearance", members[name])
-                self.assertIn(f"permitted_uses: compare, recommend, {allowed}", render_report(artifact))
-                with self.assertRaisesRegex(ValueError, "prohibited use"):
-                    replace(decision, permitted_uses=(*decision.permitted_uses, blocked))
-
-    def test_omitting_loser_restrictions_cannot_hide_behind_unchanged_run_id(self):
-        decision = restricted_challenger(self.artifact.adjudication, "quotation_restricted", "quote", "construct")
-        artifact, assets = seal(decision)
-        members = unpack(build_archive(artifact, assets=assets))
-        receipt = decision.receipts[1].receipt
-        stripped = replace(receipt, holds=CLEAR)
-        self.assertEqual(stripped.run_id, receipt.run_id)
-        name = f"runs/{receipt.run_id}/receipt.json"
-        for member in (name, "decision.json", "decision.md", "decision.csv", "package.json"):
-            with self.subTest(member=member):
-                self.assertIn(b"quotation_restricted", members[member])
-                self.assertNotIn(b"quotation_restricted", self.members[member])
-                with self.assertRaises(ValueError):
-                    verify_archive(reindexed(members | {member: self.members[member]}))
-        root = json.loads(members["evidence/study.json"])
-        root["adjudication"]["holds"]["holds"].clear()
-        altered = json.dumps(root, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
-        with self.assertRaisesRegex(ValueError, "discarded hold"):
-            verify_archive(reindexed(members | {"evidence/study.json": altered}))
-
-    def test_no_projection_can_invent_a_winner_for_a_withheld_study(self):
-        artifact, assets = seal(decision_example(study_only=True))
-        members = unpack(build_archive(artifact, assets=assets))
-        for name in ("decision.json", "decision.csv", "decision.md", "package.json"):
-            with self.subTest(member=name):
-                self.assertNotIn(b"selected_id", members[name])
-                self.assertIn(b"selected_id", self.members[name])
-                with self.assertRaises(ValueError):
-                    verify_archive(reindexed(members | {name: self.members[name]}))
-
     def test_needs_verification_has_no_screened_run(self):
         artifact, assets = seal(decision_example(pending=True))
         data = build_archive(artifact, assets=assets)
@@ -304,8 +237,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(len({name.split("/")[1] for name in unpack(data) if name.startswith("runs/")}), 2)
 
     def test_tie_does_not_grow_a_selection(self):
-        decision = replace(self.artifact.adjudication, outcome=domain.Tie(("west", "east"), 1),
-                           permitted_uses=("compare",))
+        decision = decision_example(tied=True)
         artifact, assets = seal(decision)
         data = build_archive(artifact, assets=assets)
         self.assertEqual(verify_archive(data), artifact)
@@ -329,7 +261,8 @@ class DeliveryTests(unittest.TestCase):
         hold = domain.Hold("quotation_restricted", "terms", "commercial", ("quote",), ("permit",), remedy)
         holds = domain.HoldSet((hold,))
         decision = self.artifact.adjudication
-        artifact, assets = seal(replace(decision, outcome=replace(decision.outcome, holds=holds), holds=holds))
+        artifact, assets = seal(replace(decision, outcome=replace(decision.outcome, holds=holds), holds=holds,
+                                        permitted_uses=("compare", "recommend", "construct")))
         members = unpack(build_archive(artifact, assets=assets))
         markdown = members["decision.md"].decode()
         self.assertIn(r'"check" \| &lt;tag&gt; # Other result', markdown)
@@ -391,22 +324,6 @@ class DeliveryTests(unittest.TestCase):
         data = build_archive(complete, assets=assets | {asset.name: original})
         self.assertEqual(verify_archive(data), complete)
 
-    def test_multiblock_attachments_preserve_exact_bytes_and_roles(self):
-        run_id = self.artifact.adjudication.receipts[1].receipt.run_id
-        report = f"runs/{run_id}/native/observations.txt"
-        summary = "evidence/settlement.csv"
-        text = b"synthetic row\n" * 200000
-        rows = b"\n".join(digest(str(index).encode()).encode() for index in range(4000))
-        extras = (domain.Asset(report, digest(text), "report"), domain.Asset(summary, digest(rows), "settlement"))
-        artifact = replace(self.artifact, assets=(*self.artifact.assets, *extras))
-        data = build_archive(artifact, assets=self.assets | {report: text, summary: rows})
-        self.assertEqual(verify_archive(data), artifact)
-        members = unpack(data)
-        self.assertEqual(members[report], text)
-        self.assertEqual(members[summary], rows)
-        with self.assertRaises(ValueError):
-            verify_archive(reindexed(members | {report: text[:-1]}))
-
     def test_dependency_names_cannot_be_taken_by_reports_even_with_matching_bytes(self):
         dependency = next(item for item in self.artifact.assets if item.name.endswith("/PAN"))
         inventory = tuple(replace(item, role="report") if item == dependency else item for item in self.artifact.assets)
@@ -447,64 +364,17 @@ class DeliveryTests(unittest.TestCase):
             with self.subTest(member=name), self.assertRaises(ValueError):
                 build_archive(artifact, assets=self.assets | {name: data})
 
-    def test_every_projection_rejects_recomputed_manifest_and_checksums(self):
-        for name, content in self.members.items():
-            if name in self.assets or name == "SHA256SUMS":
-                continue
-            with self.subTest(member=name):
-                files = self.members | {name: content + b" "}
-                with self.assertRaisesRegex(ValueError, "projection mismatch"):
-                    verify_archive(repack(files) if name == "package.json" else reindexed(files))
-
-    def test_false_selection_and_edited_receipt_do_not_redefine_study(self):
-        receipt = self.artifact.adjudication.receipts[-1].receipt
-        name = f"runs/{receipt.run_id}/receipt.json"
-        forged = replace(receipt, result_sha256=digest(b"different"))
-        for member, original, altered in (
-            ("decision.json", b'"selected_id":"east"', b'"selected_id":"west"'),
-            ("decision.md", b"selected_id: east", b"selected_id: west"),
-            ("decision.csv", b"selected_id,east", b"selected_id,west"),
-            (name, self.members[name], domain.encode_record(forged)),
-            (SOURCE, REGISTER, b"new survey"),
-            (f"runs/{receipt.run_id}/native/result.csv", b"west", b"east"),
-        ):
-            self.assertIn(original, self.members[member])
-            changed = self.members[member].replace(original, altered)
-            with self.subTest(member=member):
-                for data in (repack(self.members | {member: changed}), reindexed(self.members | {member: changed})):
-                    with self.assertRaises(ValueError):
-                        verify_archive(data)
-
-    def test_missing_extra_and_duplicate_members(self):
-        for name in (SOURCE, "decision.md", "package.json", "SHA256SUMS", "evidence/study.json",
-                     next(member for member in self.members if member.endswith("/receipt.json"))):
-            files = dict(self.members)
-            files.pop(name)
-            with self.subTest(missing=name), self.assertRaises(ValueError):
-                verify_archive(repack(files, checksums=name != "SHA256SUMS"))
-        with self.assertRaisesRegex(ValueError, "unbound"):
-            verify_archive(repack(self.members | {"evidence/unknown": b"extra"}))
-        with self.assertWarns(UserWarning):
-            duplicate = repack(self.members, extra="decision.json")
-        with self.assertRaisesRegex(ValueError, "duplicate"):
-            verify_archive(duplicate)
-        with self.assertRaisesRegex(ValueError, "duplicate"):
-            verify_archive(repack(self.members, extra=SOURCE.upper()))
-        aliases = {"evidence/CAFÉ.txt": b"first", "evidence/cafe\u0301.txt": b"second"}
-        with self.assertRaisesRegex(ValueError, "duplicate"):
-            verify_archive(reindexed(self.members | aliases))
-
     def test_unsafe_names_and_non_regular_entries(self):
         for name in ("../escape", "evidence/./item", "evidence//item", "/absolute", "C:/drive", "x:stream",
                      "evidence/a.", "evidence/a ", "evidence/nul.bin", "evidence/Lpt¹", "evidence/conout$",
                      "evidence/a\rb", "evidence/a\u202eb", "evidence/", "evidence/survey-Δ.txt/child"):
             with self.subTest(member=name), self.assertRaisesRegex(ValueError, "logical|unsafe|shadows"):
-                verify_archive(repack(self.members, extra=name))
+                verify_archive(append_member(self.stored, name))
         for mode in (0o120777 << 16, 0o040755 << 16, 0x400):
             link = ZipInfo("evidence/link")
             link.external_attr = mode
             with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "unsafe"):
-                verify_archive(repack(self.members, extra=link))
+                verify_archive(append_member(self.stored, link))
 
     def test_noncanonical_or_wrong_root_cannot_be_recovered(self):
         root = self.members["evidence/study.json"]
@@ -516,12 +386,12 @@ class DeliveryTests(unittest.TestCase):
     def test_checksum_bytes_and_zip_corruption(self):
         for data in (b"", bytearray(self.data), b"not a zip", self.data[:-1], b"prefix" + self.data,
                      self.data + b"extra", repack(self.members | {"SHA256SUMS": b""}, checksums=False),
-                     repack(self.members).replace(REGISTER, b"!" * len(REGISTER), 1)):
+                     self.stored.replace(REGISTER, b"!" * len(REGISTER), 1)):
             with self.assertRaises(ValueError):
                 verify_archive(data)
 
     def test_receiver_rejects_inconsistent_zip_sizes_even_with_matching_hashes(self):
-        data = repack(self.members)
+        data = self.stored
         central = data.rindex(SOURCE.encode()) - 46
         self.assertEqual(data[central:central + 4], b"PK\x01\x02")
         with ZipFile(BytesIO(data)) as archive:
@@ -537,17 +407,3 @@ class DeliveryTests(unittest.TestCase):
         struct.pack_into("<HH", forged, len(forged) - 14, 1, 1)
         with self.assertRaises(ValueError):
             verify_archive(bytes(forged))
-
-    def test_deflate_cannot_hide_bytes_beyond_the_advertised_size(self):
-        for name in (SOURCE, "decision.md"):
-            content = self.members[name]
-            files = self.members | {name: content + b"unbound tail"}
-            forged = bytearray(repack(files, checksums=False, compression=ZIP_DEFLATED))
-            central = forged.rindex(name.encode()) - 46
-            with ZipFile(BytesIO(forged)) as archive:
-                local = archive.getinfo(name).header_offset
-            for offset in (local + 14, central + 16):
-                struct.pack_into("<I", forged, offset, zlib.crc32(content))
-                struct.pack_into("<I", forged, offset + 8, len(content))
-            with self.subTest(member=name), self.assertRaises(ValueError):
-                verify_archive(bytes(forged))

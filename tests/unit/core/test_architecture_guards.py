@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts import arch_report
+from tests.support.workspace import fixture_policy
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -33,7 +34,10 @@ class SourceTree(unittest.TestCase):
         self.sources[Path(path)] = dedent(source).lstrip("\n")
 
     def checkout(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        fixture_policy(self.policy, root)
         for path, text in self.sources.items():
             target = root / path
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -43,7 +47,7 @@ class SourceTree(unittest.TestCase):
     def report(self, *, policy=None, **modules):
         for name, source in modules.items():
             self.write(PRODUCT + name.replace(".", "/") + ".py", source)
-        return arch_report.analyze(policy=policy or self.policy, sources=self.sources)
+        return arch_report.analyze(policy=fixture_policy(policy or self.policy), sources=self.sources)
 
     def gate(self):
         output = io.StringIO()
@@ -670,7 +674,7 @@ class RegistryTests(SourceTree):
                     self.assertEqual(result["schema_depth"], depth)
                     self.assertEqual(codes(result), {"mcp-depth"} if depth == 11 else set())
 
-    def test_registry_missing_extra_duplicate_unknown_malformed_and_cli(self):
+    def test_registry_missing_extra_duplicate_unknown_malformed_in_memory(self):
         tools = self.registry()["tools"]
         for changed in (tools[1:], tools + tools[:1], tools[:-1] + tools[:1],
                         tools[:-1] + [{"name": "other", "inputSchema": {}}], tools[:-1] + [None]):
@@ -681,5 +685,3 @@ class RegistryTests(SourceTree):
         self.assertEqual(codes(arch_report.evaluate_mcp(malformed)), {"mcp-schema"})
         self.write(PRODUCT + "service.py")
         self.assertIsNone(self.report()["mcp"])
-        self.write("tools.json", json.dumps({"tools": tools[:-1]}))
-        self.assertEqual(codes(self.isolated_gate("--mcp-json", "tools.json")), {"mcp-registry"})

@@ -5,7 +5,7 @@ import math
 from typing import Literal
 
 from pvsyst_auto.domain.values import Value, finite_number, require
-from pvsyst_auto.modeling.shading import Quad
+from pvsyst_auto.modeling.shading import Quad, dot_product
 
 
 Polygon = tuple[tuple[float, float], ...]
@@ -137,7 +137,7 @@ def _enters_footprint(start, end, bounds):
 def _clearance(bounds, start, end):
     """Minimum separation for a segment already known not to enter the envelope."""
     delta = (end[0] - start[0], end[1] - start[1])
-    length_squared = math.sumprod(delta, delta)
+    length_squared = dot_product(delta, delta)
     require(length_squared > 0, "degenerate projected polygon edge")
     nearest = math.inf
     for point in (start, end):
@@ -146,7 +146,7 @@ def _clearance(bounds, start, end):
     for across in bounds[0]:
         for along in bounds[1]:
             offset = (across - start[0], along - start[1])
-            parameter = min(1.0, max(0.0, math.sumprod(offset, delta) / length_squared))
+            parameter = min(1.0, max(0.0, dot_product(offset, delta) / length_squared))
             nearest = min(nearest, math.hypot(offset[0] - parameter * delta[0], offset[1] - parameter * delta[1]))
     return nearest
 

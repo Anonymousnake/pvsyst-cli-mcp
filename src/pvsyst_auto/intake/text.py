@@ -10,6 +10,19 @@ from .equipment import Axes, CONDITIONS, RATINGS, TEST, UNIT, label, observe
 from .tokens import Token, cited
 
 
+QUALIFIED_STC = re.compile(r'(?:^|\. )stc 1000 w/m[2²], am1\.5, 25 °?c\.?$', re.I)
+INVERTER_TITLE = re.compile(r'(?:inverter(?: specifications| ratings)?|[^|]+\b(?:drives|inverter)\s*\|'
+                            r'\s*signed supply certificate\b.*)', re.I)
+
+
+def test_condition(token):
+    normalized = ' '.join(token.value.strip('[]()').split())
+    clause = QUALIFIED_STC.search(normalized)
+    if clause and not TEST.search(normalized[:clause.start()]):
+        return cited(token.part('STC'), token)
+    return token
+
+
 def records(text):
     first = next((line for line in text.splitlines() if line.strip()), '')
     delimiter = max((',', ';', '\t', '|'), key=first.count)
@@ -36,9 +49,12 @@ def labelled(book, heading, value, axes, units):
     name = heading.key
     basis = cited(value, heading)
     if name in ('model', 'model number', 'type', 'model no.'):
-        return Axes(model=basis, condition=None if axes.model else axes.condition)
+        if axes.role:
+            heading = Token(f'{axes.role} model', heading.locator)
+            observe(book, heading, value, Axes(role=axes.role, condition=Token('declared', heading.locator)))
+        return Axes(model=basis, condition=None if axes.model else axes.condition, role=axes.role)
     if name in ('condition', 'test condition', 'conditions'):
-        return replace(axes, condition=basis)
+        return replace(axes, condition=test_condition(basis))
     if name in ('plane', 'plane id', 'roof plane'):
         return replace(axes, plane=basis)
     if name in ('string', 'string id', 'home run', 'homerun', 'circuit', 'run'):
@@ -61,17 +77,71 @@ def labelled(book, heading, value, axes, units):
 
 
 def read_line(book, token, axes, units):
-    for match in re.finditer(r'[^;]+', token.text):
-        part = match[0].strip()
-        locator = f'{token.locator}:char:{match.start() + 1}'
+    isolated = re.match(r'^Disconnected strings:\s*([\w-]+(?:\s*,\s*[\w-]+)*)\.(?:\s|$)', token.value, re.I)
+    if isolated and not isolated[1].isdecimal():
+        runs = re.split(r'\s*,\s*', isolated[1])
+        if len(runs) != len(set(runs)):
+            book.issue(token, 'duplicate_disconnected_string')
+            return axes
+        for run in runs:
+            book.add(cited(token.part(run), token), 'string_state', 'disconnected', 'declared', 'string', run)
+        return axes
+    if re.search(r'\bstc\s+1000\b', token.text, re.I) and len(TEST.findall(token.text)) > 1:
+        book.issue(token, 'ambiguous_condition')
+        return replace(axes, condition=token)
+    for start, end in _clauses(token.text):
+        fragment = token.text[start:end]
+        start += len(fragment) - len(fragment.lstrip())
+        part = fragment.strip().rstrip('.;')
+        locator = f'{token.locator}:char:{start + 1}'
         parts = re.split(r'\s*[:=]\s*', part, maxsplit=1)
         if len(parts) == 2:
             axes = labelled(book, Token(parts[0], locator), Token(parts[1], locator), axes, units)
-        elif token.key in CONDITIONS or TEST.search(part):
-            axes = replace(axes, condition=Token(part.strip('[]()'), locator))
+        elif part.strip('[]()').casefold() in CONDITIONS or TEST.search(part):
+            condition = test_condition(Token(fragment.strip().strip('[]()'), locator))
+            if condition.key not in CONDITIONS:
+                condition = Token(part.strip('[]()'), locator)
+            axes = replace(axes, condition=condition)
+            if condition.key not in CONDITIONS:
+                book.issue(token, 'unsupported_condition')
         elif part:
-            book.issue(token, 'unlabelled_text')
+            if site := _site_id(part):
+                heading = Token('site', locator)
+                observe(book, heading, Token(site, locator), axes)
+            elif INVERTER_TITLE.fullmatch(part):
+                axes = replace(axes, role='inverter')
+            else:
+                book.issue(token, 'unlabelled_text')
     return axes
+
+
+def _site_id(text):
+    parts = re.split(r'\s+/\s+', text)
+    return parts[1] if len(parts) == 3 and all(parts) and re.fullmatch(r'[\w-]+', parts[1]) else ''
+
+
+def _clauses(text):
+    names = (
+        'independent mppts per inverter', 'parallel strings per mppt', 'maximum short circuit current per mppt',
+        'maximum operating current per mppt', 'required modules', 'installed modules', 'module model',
+        'inverter model', 'mppt per inverter', 'modules per string', 'inverter count', 'site', 'model',
+        'condition', 'units', 'unit legend', 'legend', 'pmax', 'pmpp', 'vmp', 'vmpp', 'imp', 'isc', 'voc',
+        'operating current', 'short circuit current', 'open circuit voltage', 'maximum power',
+        'energized strings', 'energized modules', 'energized terminals', 'required strings',
+        'required terminals', 'disconnected strings', 'disconnected modules', 'disconnected terminals',
+        'connected dc capacity', 'aggregate active limit',
+        'per terminal', 'i_mp,max', 'i_sc,max',
+        'trackers', 'inputs', 'terminals', 'total modules', 'modules per plane', 'modules per mppt',
+        'approved capacity', 'export limit', 'roof section', 'tariff', 'rate', 'price', 'energy rate',
+    )
+    pattern = re.compile(r'(?<=\.)\s+((?:' + '|'.join(re.escape(name) for name in names) + r')\s*)(?=[:=])', re.I)
+    matches = list(pattern.finditer(text))
+    if not matches:
+        return tuple((match.start(), match.end()) for match in re.finditer(r'[^;]+', text)) or ((0, len(text)),)
+    starts = {0, *(match.start(1) for match in matches)}
+    starts.update(match.end() for match in re.finditer(';', text))
+    starts = sorted(start for start in starts if start < len(text))
+    return tuple((start, end) for start, end in zip(starts, (*starts[1:], len(text))))
 
 
 def legend_entries(entries):

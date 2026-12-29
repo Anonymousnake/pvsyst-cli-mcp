@@ -1,18 +1,25 @@
 """Cited observations, field semantics and auditable resolution history."""
 
 from dataclasses import dataclass, field
+from decimal import Decimal
+import json
 from operator import attrgetter
+from pathlib import PureWindowsPath
+import re
 from types import MappingProxyType
 from typing import Literal
 
 from .values import Digest, HoldSet, Purpose, Scope, Use, Value, Version, distinct, finite_number, fingerprint, require
 
 
-Condition = Literal["declared", "installed", "STC", "operating", "approved", "study_only"]
+Condition = Literal[
+    "declared", "installed", "energized", "disconnected", "locked_open", "STC", "operating",
+    "approved", "study_only",
+]
 Authority = Literal["manufacturer", "owner", "grid", "installer", "surveyor", "commercial"]
 ConflictCode = Literal[
     "selectable", "equivalent", "missing_identity", "missing_coverage", "incompatible_units",
-    "safety", "grid_authority", "installed_contradiction", "mandatory_readback",
+    "safety", "grid_authority", "installed_contradiction", "commercial_dispute", "mandatory_readback",
 ]
 
 
@@ -55,6 +62,8 @@ def _registry():
     specs = (
         FieldSpec("rated_power", "number", "W", 0, None, ("Pmax", "Pmpp"), ("module",),
                   ("STC",), 0.01, "manufacturer"),
+        FieldSpec("module_width", "number", "m", 0, None, ("width",), ("module",),
+                  declared, 0, "manufacturer"),
         FieldSpec("operating_voltage", "number", "V", 0, None, ("Vmp", "Vmpp"), ("module",),
                   ("STC", "operating"), 0.01, "manufacturer"),
         FieldSpec("open_circuit_voltage", "number", "V", 0, None, ("Voc",), ("module",),
@@ -76,24 +85,51 @@ def _registry():
         FieldSpec("total_quantity", "count", "count", 1, None, ("total_modules",), project,
                   declared, 0, "installer"),
         FieldSpec("site", "text", "id", None, None, (), project, declared, 0, "owner"),
+        FieldSpec("weather_file", "text", "id", None, None, (), project, declared, 0, "owner"),
         FieldSpec("equipment", "text", "id", None, None, (), ("module", "inverter"),
                   declared, 0, "manufacturer"),
         FieldSpec("geometry", "text", "id", None, None, (), ("plane",), declared, 0, "surveyor", "selectable"),
         FieldSpec("roof_section", "text", "id", None, None, (), ("plane",), declared, 0, "surveyor"),
         FieldSpec("study_only_authority", "text", "id", None, None, (), ("plane",),
                   ("study_only",), 0, "owner"),
-        FieldSpec("installed_wiring", "text", "id", None, None, (), project, ("installed",), 0, "installer"),
+        FieldSpec("installed_wiring", "text", "id", None, None, (), project,
+                  ("installed", "energized", "disconnected", "locked_open"), 0, "installer"),
+        FieldSpec("string_state", "text", "state", None, None, (), ("string",),
+                  ("declared",), 0, "installer"),
         FieldSpec("authorization", "text", "id", None, None, (), project, ("approved",), 0, "owner"),
         FieldSpec("zero_loss_comparison_basis", "text", "id", None, None, (), project,
                   ("approved",), 0, "owner"),
         FieldSpec("tariff", "number", "currency/kWh", None, None, (), ("commercial",),
                   ("declared",), 0, "commercial", "selectable"),
+        FieldSpec("settlement_boundary", "text", "channel", None, None, (), ("commercial",),
+                  ("declared",), 0, "commercial"),
+        FieldSpec("settlement_deduction", "text", "term", None, None,
+                  ("deduction_inclusion", "settlement_inclusion"), ("commercial",),
+                  ("declared",), 0, "commercial"),
     )
     distinct((name for spec in specs for name in (spec.key, *spec.aliases)), "registry key")
     return MappingProxyType({spec.key: spec for spec in specs})
 
 
 FIELD_SPECS = _registry()
+SETTLEMENT_FIELDS = ("settlement_boundary", "settlement_deduction")
+ISOLATED = ("disconnected", "locked_open")
+
+
+def has_incompatible_units(diagnostics):
+    return any(re.match(r"incompatible_units(?:\s|:|$)", item) for item in diagnostics)
+
+
+def _settlement_axes(column):
+    axes = {}
+    for part in re.split(r"[|;,]", column):
+        match = re.fullmatch(r"\s*(account|period)\s*[:=]\s*(.+?)\s*", part, re.I)
+        require(match and match[2].strip(), "expected settlement account and period")
+        key = match[1].casefold()
+        require(key not in axes, "duplicate settlement axis")
+        axes[key] = match[2].casefold()
+    require(len(axes) == 2, "expected settlement account and period")
+    return axes["account"], axes["period"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,8 +188,36 @@ class CandidateFact(Value):
         require(self.field in FIELD_SPECS, "unknown field")
         spec = FIELD_SPECS[self.field]
         spec.validate(self)
+        if self.field in SETTLEMENT_FIELDS:
+            _settlement_axes(self.model_column)
+        if self.field == "settlement_boundary":
+            require(self.normalized in ("E_Grid", "EOutInv"), "invalid settlement boundary")
+        if self.field == "string_state":
+            require(self.normalized in ("energized", "disconnected"), "invalid string state")
+        if self.field == "installed_wiring" and self.normalized.lstrip().startswith("["):
+            require(self.endpoint is not None, "invalid wiring endpoint")
         if spec.value_type == "number":
             object.__setattr__(self, "normalized", finite_number(self.normalized))
+
+    @property
+    def endpoint(self) -> tuple[str, str, str, str] | None:
+        if self.field != "installed_wiring" or not self.normalized.lstrip().startswith("["):
+            return None
+        items = json.loads(self.normalized)
+        require(type(items) is list and len(items) == 4 and
+                all(type(item) is str and re.fullmatch(r"[\w.-]+", item) for item in items),
+                "invalid wiring endpoint")
+        return tuple(items)
+
+    @property
+    def context(self):
+        axis = self.model_column
+        if self.field in SETTLEMENT_FIELDS:
+            axis = _settlement_axes(axis)
+        elif self.field == "installed_wiring":
+            endpoint = self.endpoint
+            axis = endpoint[0] if endpoint else None
+        return self.field, self.scope, self.applicability, self.condition, axis
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,6 +310,10 @@ class EvidenceLedger(Value):
             spec = FIELD_SPECS.get(gap)
             require(any(hold.subject == gap and (spec is None or hold.scope in spec.scopes)
                         for hold in self.holds.holds), "unrestricted gap")
+        if has_incompatible_units(self.diagnostics):
+            require(any(hold.code == "incompatible_units" and hold.scope == "project"
+                        and "launch" in hold.prohibited_uses for hold in self.holds.holds),
+                    "incompatible_units requires a launch hold")
         self._check_dependencies(facts)
         self._check_choices(facts)
         self._check_resolutions(facts)
@@ -290,19 +358,23 @@ class EvidenceLedger(Value):
         require(ids <= facts.keys(), "unknown conflict fact")
         resolved = ids.intersection(self.resolved_ids)
         group = tuple(facts[key] for key in conflict.candidate_ids)
-        if conflict.code in ("selectable", "equivalent"):
-            require(len({_context(item) for item in group}) == 1, "different field contexts")
+        if conflict.code in ("selectable", "equivalent", "commercial_dispute"):
+            require(len({item.context for item in group}) == 1, "different field contexts")
+        if conflict.code == "commercial_dispute":
+            require(group[0].field in SETTLEMENT_FIELDS and not equivalent(group), "invalid settlement dispute")
+            require(set(conflict.affected_actions) == {"compare", "recommend", "quote"},
+                    "invalid commercial restrictions")
         if conflict.code == "equivalent":
-            require(resolved == ids and _equivalent(group), "lost or unequal citations")
+            require(resolved == ids and equivalent(group), "lost or unequal citations")
             return
         if conflict.code == "selectable":
             spec = FIELD_SPECS[group[0].field]
             require(spec.conflict_policy == "selectable" and group[0].condition != "installed",
                     "not an arbitrable field")
-            require(not _equivalent(group), "preserve equivalent citations")
+            require(not equivalent(group), "preserve equivalent citations")
         if choice:
             selected = facts[choice.candidate_id]
-            equivalents = {item.fact_id for item in group if _equivalent((selected, item))}
+            equivalents = {item.fact_id for item in group if equivalent((selected, item))}
             require(resolved == equivalents, "choice disagrees with equivalent citations")
             return
         require(not resolved, "unresolved conflict")
@@ -319,13 +391,24 @@ class EvidenceLedger(Value):
 
     def _check_resolutions(self, facts):
         groups = {}
+        resolved = set(self.resolved_ids)
+        active = {}
+        for key in resolved:
+            fact = facts[key]
+            active.setdefault(fact.source_id, set()).add(fact.revision)
         for item in self.facts:
-            groups.setdefault(_context(item), []).append(item)
-        for key in self.resolved_ids:
-            group = groups[_context(facts[key])]
+            if item.source_id in active and item.revision not in active[item.source_id]:
+                continue
+            groups.setdefault(item.context, []).append(item)
+        for group in groups.values():
             ids = {item.fact_id for item in group}
-            if _equivalent(group):
-                require(ids <= set(self.resolved_ids), "lost equivalent citation")
+            if group[0].field in SETTLEMENT_FIELDS and group[0].applicability == self.scope and not equivalent(group):
+                require(any(conflict.code == "commercial_dispute" and ids == set(conflict.candidate_ids)
+                            for conflict in self.conflicts), "missing settlement dispute")
+            if not ids.intersection(resolved):
+                continue
+            if equivalent(group):
+                require(ids <= resolved, "lost equivalent citation")
             else:
                 require(any(ids == set(conflict.candidate_ids) for conflict in self.conflicts),
                         "undeclared alternatives")
@@ -346,13 +429,16 @@ class EvidenceLedger(Value):
         return fingerprint("ledger", self)
 
 
-def _context(fact):
-    return fact.field, fact.scope, fact.applicability, fact.condition, fact.model_column
-
-
-def _equivalent(group):
+def equivalent(group):
+    if group[0].field == "installed_wiring":
+        return len({(fact.condition, fact.endpoint or fact.normalized) for fact in group}) == 1
     values = [fact.normalized for fact in group]
     spec = FIELD_SPECS[group[0].field]
+    if spec.key == "weather_file":
+        paths = {PureWindowsPath(value) for value in values}
+        if any(path.anchor or ".." in path.parts or not path.name for path in paths):
+            return False
+        return len({path.name.casefold() for path in paths}) == 1 and sum(len(path.parts) > 1 for path in paths) <= 1
     if spec.value_type == "text":
         return len(set(values)) == 1
-    return max(values) - min(values) <= spec.tolerance
+    return Decimal(str(max(values))) - Decimal(str(min(values))) <= Decimal(str(spec.tolerance))

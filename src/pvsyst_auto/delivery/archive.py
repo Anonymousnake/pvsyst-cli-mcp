@@ -18,7 +18,8 @@ def check_sizes(sizes: Mapping[str, int]) -> None:
 
 def build_archive(artifact: StudyArtifact, *, assets: Mapping[str, bytes]) -> bytes:
     require(isinstance(assets, Mapping), "expected a mapping of asset names to bytes")
-    members = documents(artifact)
+    require(type(artifact) is StudyArtifact, "handover: expected a sealed StudyArtifact")
+    members = {}
     expected = {asset.name: asset.sha256 for asset in artifact.assets}
     for name, content in assets.items():
         require(type(name) is str and name in expected, "unbound or duplicate handover asset")
@@ -26,6 +27,7 @@ def build_archive(artifact: StudyArtifact, *, assets: Mapping[str, bytes]) -> by
         require(sha256(content).hexdigest() == expected.pop(name), "changed handover asset")
         members[name] = content
     require(not expected, "missing handover asset")
+    members.update(documents(artifact))
     check_sizes({name: len(content) for name, content in members.items()})
     stream = BytesIO()
     with ZipFile(stream, "w") as archive:

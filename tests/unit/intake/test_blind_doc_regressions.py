@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from pvsyst_auto.domain import Source, fingerprint
+from pvsyst_auto.domain import ExtractionBatch, Source, fingerprint
 from pvsyst_auto.intake.extract import extract
 from pvsyst_auto.intake.pdf import PositionedCell, extract_cells
 from pvsyst_auto.modeling.reconcile import ReconciliationIntent, reconcile
@@ -18,6 +18,42 @@ def document(text, *, kind="text", path="sheets/ratings.txt"):
     data = text.encode()
     source = Source(path, "issued", sha256(data).hexdigest(), fingerprint("settings", kind))
     return extract(data, source=source, kind=kind, scope="array")
+
+
+class OperatingEvidenceTests(unittest.TestCase):
+    def test_isolation_and_exclusive_contracts_preserve_opposing_citations(self):
+        contract = "Signed owner settlement contract T. Exclusive account M, effective 2024-01-01, full calendar year.\n"
+        sheets = (
+            document("string_id,inverter_id,mppt,terminal,status\nA,I,1,1,energized\nB,I,1,2,energized",
+                     kind="homeruns", path="runs.csv"),
+            document("Disconnected strings: B. Other circuits remain active.", path="clearance.txt"),
+            document(contract + "Settlement boundary: inverter output (EOutInv). Use EOutInv only. Do not use E_Grid.\n"
+                     "Loss = P^2 / R. Service is external to the native model; deduct once each hour.",
+                     path="invoice.txt"),
+            document(contract + "Settlement boundary: grid injection (E_Grid). Use E_Grid only. EOutInv is prohibited. "
+                     "Service and losses are already included; deduct nothing.", path="meter.txt"),
+        )
+        sources = tuple(sheet.sources[0] for sheet in sheets)
+        facts = {fact.fact_id: fact for sheet in sheets for fact in sheet.facts}
+        intent = ReconciliationIntent("as_built", "array", "fixed_ground",
+                                      tuple((item.source_id, item.revision) for item in sources), 1, ("base",))
+        ledger, _, _ = reconcile(ExtractionBatch(sources, tuple(facts.values()), ()), intent, ())
+        self.assertCountEqual([item.code for item in ledger.conflicts],
+                              ["installed_contradiction", "commercial_dispute", "commercial_dispute"])
+        for conflict in ledger.conflicts:
+            left, right = (facts[key] for key in conflict.candidate_ids)
+            self.assertEqual(left.field, right.field)
+            self.assertNotEqual(left.source_id, right.source_id)
+            self.assertNotEqual(left.normalized, right.normalized)
+            self.assertTrue(set(conflict.candidate_ids).isdisjoint(ledger.resolved_ids))
+            if left.field == "string_state":
+                self.assertEqual((left.applicability, right.applicability), ("B", "B"))
+
+    def test_unscoped_or_contradictory_meter_label_is_not_authority(self):
+        line = "Settlement boundary: inverter output (EOutInv). Use E_Grid only."
+        header = "Signed owner settlement contract T. Exclusive account M, effective 2024-01-01, full calendar year.\n"
+        for text in (header + line, line.replace("E_Grid", "EOutInv")):
+            self.assertFalse(document(text).facts)
 
 
 class DatasheetTests(unittest.TestCase):
@@ -64,9 +100,7 @@ class DatasheetTests(unittest.TestCase):
         self.assertIn("ambiguous_model_condition", " ".join(batch.diagnostics))
         self.assertFalse(any(fact.model_column == "LM-54" for fact in batch.facts))
 
-    @unittest.expectedFailure
     def test_reordered_register_header_rebinds_columns_before_the_next_model(self):
-        """Open gap: a repeated header in a new order is read as data under the old header."""
         batch = document("Model,Condition,Vmp (V),Voc (V)\nLM-54,STC,40,46\n"
                          "Model,Condition,Voc (V),Vmp (V)\nLM-54B,STC,48,42", kind="csv")
         self.assertCountEqual(
@@ -105,9 +139,7 @@ class DatasheetTests(unittest.TestCase):
                                  ("operating_voltage", "HV-8", 400, "V"))
                 self.assertTrue(citation == fact.raw or citation in fact.locator, fact)
 
-    @unittest.expectedFailure
     def test_underscore_voltage_heading_is_a_unit_not_part_of_the_field_name(self):
-        """Open gap: split_unit misses the underscore suffix even for registered voltage fields."""
         compact = document("Model: HV-8\n[STC]\nVmp_V=400")
         self.assertEqual([(fact.field, fact.normalized, fact.unit) for fact in compact.facts],
                          [("operating_voltage", 400, "V")], compact.diagnostics)
@@ -136,16 +168,12 @@ class DatasheetTests(unittest.TestCase):
         for column in (3, 4):
             self.assertIn(f"incompatible_units at line:2:column:{column}", batch.diagnostics)
 
-    @unittest.expectedFailure
     def test_register_legend_cannot_contradict_a_voltage_heading_silently(self):
-        """Open gap: registers ignore a separate legend that the matrix reader enforces."""
         batch = document("Model,Condition,Vmp (V),Voc (V)\nLM-54,STC,40,46\nUnit legend: Vmp=kV", kind="csv")
         self.assertEqual([(fact.field, fact.normalized) for fact in batch.facts], [("open_circuit_voltage", 46)])
         self.assertIn("incompatible_units", " ".join(batch.diagnostics))
 
-    @unittest.expectedFailure
     def test_width_heading_and_prefix_describe_the_same_module_dimension(self):
-        """Open gap: neither width spelling is registered; both currently report unknown_field."""
         labelled = document("Model: LM-54\nWidth_mm=1136")
         tabular = document("Field | Unit | Value | Model\nWidth | mm | 1136 | LM-54", kind="csv")
         self.assertEqual((labelled.diagnostics, tabular.diagnostics), ((), ()))
@@ -221,9 +249,7 @@ class RegisterTests(unittest.TestCase):
                 code = "ambiguous_model" if blank in ("N/A", "TBD", "unknown") else "missing_model"
                 self.assertIn(f"{code} at line:3", " ".join(batch.diagnostics))
 
-    @unittest.expectedFailure
     def test_serialized_null_markers_do_not_create_equipment_or_ratings(self):
-        """BLIND-129 open gap: CSV null placeholders are promoted to literal equipment identities."""
         batch = document("Item,Model,Condition,Pmax (W)\nModule,NULL,STC,440\n"
                          "Module,None,STC,455", kind="offer", path="offers/modules.csv")
         self.assertEqual([(fact.model_column, fact.field) for fact in batch.facts], [])
@@ -236,9 +262,7 @@ class RegisterTests(unittest.TestCase):
         self.assertEqual((fact.model_column, fact.normalized), ("LM-54", 415))
         self.assertIn("missing_model at line:6:char:1", batch.diagnostics)
 
-    @unittest.expectedFailure
     def test_relative_weather_reference_and_basename_are_equivalent_citations(self):
-        """BLIND-130 open gap: both weather references currently disappear as unknown_field."""
         batch = document("Weather file: climate/hourly.csv\nWeather file: hourly.csv", path="design/inputs.txt")
         self.assertCountEqual([fact.raw for fact in batch.facts], ["climate/hourly.csv", "hourly.csv"])
         intent = ReconciliationIntent("design", "array", "fixed_ground", (("design/inputs.txt", "issued"),),
@@ -246,6 +270,16 @@ class RegisterTests(unittest.TestCase):
         ledger, _, _ = reconcile(batch, intent, ())
         self.assertCountEqual(ledger.resolved_ids, [fact.fact_id for fact in batch.facts])
         self.assertEqual([conflict.code for conflict in ledger.conflicts], ["equivalent"])
+
+    def test_weather_basename_cannot_bridge_different_directories(self):
+        batch = document("Weather file: north/hourly.csv\nWeather file: hourly.csv\nWeather file: south/hourly.csv",
+                         path="design/inputs.txt")
+        intent = ReconciliationIntent("design", "array", "fixed_ground", (("design/inputs.txt", "issued"),),
+                                      1, ("base",))
+        ledger, _, _ = reconcile(batch, intent, ())
+        self.assertEqual(len(batch.facts), 3)
+        self.assertFalse(ledger.resolved_ids)
+        self.assertNotEqual(ledger.conflicts[0].code, "equivalent")
 
 
 def inverter(**declarations):
@@ -273,32 +307,30 @@ class InverterTests(unittest.TestCase):
                           ("short_circuit_current", "mppt", "STC", 39, "A")])
 
     def test_tracker_terminal_and_current_limits_are_never_fallbacks_for_one_another(self):
-        """BLIND-142: dropping any one declaration leaves only that summary absent."""
-        fields = {"NbMPPT": "7", "NbInputs": "2", "IMaxDC": "26.5", "IscMax": "39"}
+        """BLIND-142: uniform terminals require both tracker and total socket counts."""
+        fields = {"NbMPPT": "7", "NbInputs": "14", "IMaxDC": "26.5", "IscMax": "39"}
         for absent in (None, *fields):
             with self.subTest(absent=absent):
                 snapshot = inverter(**{key: value for key, value in fields.items() if key != absent})
                 self.assertIsNone(snapshot.model)
                 self.assertEqual(snapshot.mppt_count, None if absent == "NbMPPT" else 7)
-                self.assertEqual(snapshot.terminals_per_mppt, None if absent == "NbInputs" else 2)
+                self.assertEqual(snapshot.terminals_per_mppt, None if absent in ("NbMPPT", "NbInputs") else 2)
                 self.assertEqual(snapshot.operating_current_a, None if absent == "IMaxDC" else 26.5)
                 self.assertEqual(snapshot.short_circuit_current_a, None if absent == "IscMax" else 39)
 
     def test_ond_preserves_independent_operating_and_short_circuit_declarations(self):
-        snapshot = inverter(Model="AC-7", NbMPPT="7", NbInputs="2", I_mp="26.5", I_sc="39")
+        snapshot = inverter(Model="AC-7", NbMPPT="7", NbInputs="14", I_mp="26.5", I_sc="39")
         self.assertEqual([(field.key, field.raw) for field in snapshot.fields],
-                         [("Model", "AC-7"), ("NbMPPT", "7"), ("NbInputs", "2"), ("I_mp", "26.5"), ("I_sc", "39")])
+                         [("Model", "AC-7"), ("NbMPPT", "7"), ("NbInputs", "14"), ("I_mp", "26.5"), ("I_sc", "39")])
         self.assertEqual((snapshot.model, snapshot.mppt_count, snapshot.terminals_per_mppt), ("AC-7", 7, 2))
 
     def test_invalid_ond_declarations_cannot_be_replaced_by_valid_siblings(self):
-        fields = {"NbMPPT": "7", "NbInputs": "2", "IMaxDC": "26.5", "IscMax": "39"}
+        fields = {"NbMPPT": "7", "NbInputs": "14", "IMaxDC": "26.5", "IscMax": "39"}
         for key, raw, reason in (("NbMPPT", "0", "invalid_count"), ("NbInputs", "2.5", "invalid_count"),
                                  ("IMaxDC", "NaN", "invalid_current"), ("IscMax", "-1", "invalid_current")):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, reason):
                 inverter(**{**fields, key: raw})
 
-    @unittest.expectedFailure
     def test_ond_projects_i_mp_and_i_sc_to_their_own_current_summaries(self):
-        """BLIND-142 open gap: I_mp and I_sc survive as raw fields but both summaries are None."""
-        snapshot = inverter(NbMPPT="7", NbInputs="2", I_mp="26.5", I_sc="39")
+        snapshot = inverter(NbMPPT="7", NbInputs="14", I_mp="26.5", I_sc="39")
         self.assertEqual((snapshot.operating_current_a, snapshot.short_circuit_current_a), (26.5, 39))

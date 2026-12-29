@@ -185,33 +185,44 @@ def _uniform_rating(fields, prefix):
         if value is not None:
             require(value >= 0, f"invalid OND {prefix} rating")
             if prefix in ("NbInputs", "NbMPPT"):
-                require(value.is_integer(), f"invalid OND {prefix} count")
+                require(value > 0 and value.is_integer(), f"invalid OND {prefix} count")
     if secondary:
         require(main == secondary, f"asymmetric {prefix} ratings; require explicit per-tracker mapping")
     return main or None
 
 
+def _terminals(ond, root):
+    total = _number(root, "NbInputs", optional=True)
+    if total is not None:
+        require(total > 0 and total.is_integer(), "invalid OND NbInputs total input count")
+        require(int(total) % ond.mppt_count == 0, "OND NbInputs total is not divisible by NbMPPT")
+        require(ond.terminals_per_mppt == int(total) // ond.mppt_count,
+                "OND per-MPPT terminals disagree with total NbInputs")
+    require(ond.terminals_per_mppt is not None, "missing OND terminals per MPPT")
+    return ond.terminals_per_mppt
+
+
 def _port_ratings(ond, converter):
     require(ond.mppt_count is not None, "missing OND MPPT count")
-    require(ond.terminals_per_mppt is not None, "missing OND terminals per MPPT")
+    root = _fields(ond)
+    declared_terminals = _terminals(ond, root)
     require(ond.operating_current_a is not None and ond.operating_current_a > 0,
             "provide a positive per-MPPT operating current limit in A")
     require(ond.short_circuit_current_a is not None and ond.short_circuit_current_a > 0,
             "provide a positive per-MPPT short-circuit current limit in A")
     require(ond.short_circuit_current_a >= ond.operating_current_a,
             "OND short-circuit rating must cover the operating rating")
-    root = _fields(ond)
     declared = _number(root, "NbMPPT", optional=True)
     require(declared is None or declared == ond.mppt_count, "contradictory OND MPPT count")
-    sockets = _number(root, "NbInputs", optional=True)
-    require(sockets is None or sockets == ond.mppt_count * ond.terminals_per_mppt,
-            "OND NbInputs must match the total of the declared per-MPPT terminals")
+    has_total = "nbinputs" in root
     for key, tokens in converter.items():
         root[key].extend(tokens)
     ratings = {key: _uniform_rating(root, key) for key in (
         "NbInputs", "NbMPPT", "IscMax", "IMax", "IMaxDC", "IDCMax", "PNom", "PMax",
     )}
-    terminals = min(ond.terminals_per_mppt, int(ratings["NbInputs"] or ond.terminals_per_mppt))
+    if has_total and ratings["NbInputs"] is not None:
+        require(ratings["NbInputs"] == declared_terminals, "OND NbInputs disagrees with port ratings")
+    terminals = min(declared_terminals, int(ratings["NbInputs"] or declared_terminals))
     operating = min([ond.operating_current_a] + [ratings[key] for key in ("IMax", "IMaxDC", "IDCMax") if ratings[key]])
     short = min(ond.short_circuit_current_a, ratings["IscMax"] or ond.short_circuit_current_a)
     require(short >= operating, "inconsistent OND per-MPPT current limits")

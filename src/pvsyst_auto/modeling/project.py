@@ -10,7 +10,7 @@ from ..domain.values import Value, require
 from .electrical import validate_electrical
 from .ground import GroundOptions, plan_ground_layout
 from .reconcile import ReconciliationIntent, reconcile
-from .roof import RoofOptions, plan_roof_layout, roof_holds
+from .roof import RoofOptions, plan_roof_layout
 from .wiring import propose_wiring
 
 
@@ -61,7 +61,8 @@ def _equipment(batch, components):
 
 def _circuit(batch, purpose, topology, parent, authorization, planes):
     if purpose == "as_built":
-        wiring = domain.InstalledWiring(topology, (fact(batch, "installed_wiring").fact_id,))
+        citations = tuple(sorted(item.fact_id for item in batch.facts if item.field == "installed_wiring"))
+        wiring = domain.InstalledWiring(topology, citations)
         return wiring, None, ()
     original = parent.execution.model.spec if parent else None
     wiring = propose_wiring(topology, authorization_ids=(authorization.fact_id,),
@@ -107,10 +108,6 @@ def solve(batch, *, scope, purpose, components, topology, weather_digest, mapped
                                   zero_loss_comparison_basis=basis)
     ledger, spec, policy = reconcile(batch, intent, ())
     require(spec is not None, "; ".join(hold.remedy for hold in ledger.holds.holds))
-    if field.family == "ci_roof":
-        restrictions = roof_holds(ledger, spec.planes)
-        spec = replace(spec, holds=restrictions)
-        policy = replace(policy, holds=restrictions)
     require(not policy.holds.prohibits("launch"), "roof_authority_missing: document the exact selected section")
     return policy, _model(spec, components, field), field, owner.fact_id
 

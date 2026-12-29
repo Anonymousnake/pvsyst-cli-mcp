@@ -4,10 +4,10 @@ from .adjudicate import adjudicate
 from .diagnostics import Diagnostics, diagnose_simulation_csv
 from .screening import ScreeningInput, ScreeningScore, screen_candidates
 from .settlement import RatePeriod, TariffSchedule, settle_columnar_year1
-from .study import next_candidates
+from .study import next_candidates, prepare_study_plan
 
 __all__ = (
     "Diagnostics", "RatePeriod", "ScreeningInput", "ScreeningScore", "TariffSchedule",
-    "adjudicate", "diagnose_simulation_csv", "next_candidates", "screen_candidates",
+    "adjudicate", "diagnose_simulation_csv", "next_candidates", "prepare_study_plan", "screen_candidates",
     "settle_columnar_year1",
 )

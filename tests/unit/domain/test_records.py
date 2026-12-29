@@ -1,9 +1,11 @@
 import json
+import math
 import unittest
 from dataclasses import FrozenInstanceError, replace
 from pathlib import PurePath
 
 import pvsyst_auto.domain as domain
+from pvsyst_auto.domain.values import _convert
 
 
 class DomainRecords(unittest.TestCase):
@@ -157,6 +159,45 @@ class DomainRecords(unittest.TestCase):
             replace(self.source, sha256="not-a-digest")
         with self.assertRaises(ValueError):
             replace(self.model, solver_version="current")
+
+    def test_homogeneous_numeric_tuples_match_scalar_validation(self):
+        samples = ((), (0,), (-0.0,), (1, -2, 3), (1.0, -1.25), (1, 2.5), (True,), (1, False),
+                   (math.inf,), (-math.inf,), (math.nan,), (2**53,), (2**53 + 1,), (10**400,),
+                   (None,), ("1",), ((1,),), [1, 2])
+        for kind in (float, int):
+            for decoding in (False, True):
+                for sample in samples:
+                    values = list(sample) if decoding else sample
+                    with self.subTest(kind=kind, decoding=decoding, sample=sample):
+                        self.assertScalarParity(kind, values, decoding)
+
+    def assertScalarParity(self, kind, values, decoding):
+        try:
+            if type(values) is not (list if decoding else tuple):
+                raise ValueError("expected immutable sequence")
+            expected = tuple(_convert(kind, item, decoding) for item in values)
+        except ValueError as error:
+            with self.assertRaises(ValueError) as raised:
+                _convert(tuple[kind, ...], values, decoding)
+            self.assertEqual(raised.exception.args, error.args)
+        else:
+            actual = _convert(tuple[kind, ...], values, decoding)
+            self.assertIs(type(actual), tuple)
+            self.assertEqual(tuple(map(type, actual)), tuple(map(type, expected)))
+            self.assertEqual(repr(actual), repr(expected))
+
+    def test_numeric_series_normalize_zero_and_reject_invalid_samples(self):
+        weather = domain.WeatherSeries("a" * 64, (0, 3600), 3600, (0.0, -0.0), (1.0, 2.0))
+        self.assertEqual(weather.ghi_w_m2, (0.0, 0.0))
+        self.assertEqual(math.copysign(1.0, weather.ghi_w_m2[1]), 1.0)
+        self.assertEqual(domain.LoadSeries("b" * 64, (0, 3600), 3600, (1.0, 2.0)).timestamps_utc,
+                         (0, 3600))
+        for values in ((True, 1), (0, math.inf), (0, math.nan), (0, 2**53 + 1)):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                domain.WeatherSeries("a" * 64, (0, 3600), 3600, values, (1.0, 2.0))
+        for values in ((True, 1), (1.0, 2.0), [0, 3600]):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                domain.LoadSeries("b" * 64, values, 3600, (1.0, 2.0))
 
     def test_registry_separates_units_conditions_and_scopes(self):
         registry = domain.FIELD_SPECS

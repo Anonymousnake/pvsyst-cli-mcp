@@ -104,6 +104,12 @@ def _convert(expected, value, decoding: bool):
         return value
     if origin is tuple:
         require(type(value) is (list if decoding else tuple), "expected immutable sequence")
+        if not decoding and len(args) == 2 and args[1] is Ellipsis:
+            if args[0] is float:
+                return tuple(map(finite_number, value))
+            if args[0] is int:
+                require(all(type(item) is int for item in value), "expected int")
+                return value
         return tuple(_convert(args[0], item, decoding) for item in value)
     if origin is Annotated or expected is str:
         require(type(value) is str, "expected text")
@@ -159,7 +165,8 @@ HoldCode = Literal[
     "installed_contradiction", "mandatory_readback", "commercial_gap", "unresolved_conflict",
     "baseline_loss_not_observed", "required_channel_missing", "inconsistent_results",
     "roof_authority_missing", "sensitivity_only", "recommendation_restricted",
-    "construction_restricted", "quotation_restricted", "limited_replay", "hard_infeasible",
+    "construction_restricted", "quotation_restricted", "commercial_dispute", "limited_replay",
+    "hard_infeasible",
 ]
 
 
@@ -177,6 +184,8 @@ class Hold(Value):
         distinct(self.evidence_ids, "hold evidence")
         if self.code == "commercial_gap":
             require(self.scope == "commercial", "commercial gap outside commercial scope")
+        if self.code == "commercial_dispute":
+            require(self.scope == "commercial", "commercial dispute outside commercial scope")
         if self.code == "roof_authority_missing":
             require(self.scope == "plane", "roof authority requires plane scope")
         minimum = {
@@ -185,6 +194,7 @@ class Hold(Value):
             "construction_restricted": ("construct",),
             "quotation_restricted": ("quote",),
             "commercial_gap": ("quote",),
+            "commercial_dispute": ("compare", "recommend", "quote"),
             "roof_authority_missing": ("launch",),
             "hard_infeasible": ("launch",),
             "baseline_loss_not_observed": ("compare", "recommend"),

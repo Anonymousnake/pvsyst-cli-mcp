@@ -88,6 +88,8 @@ def simulated_run(candidate, grid, fault):
     unit = "km/h" if fault == "wind_unit" else "m/s"
     measured = 4 if fault == "stale_grid" and candidate.candidate_id == "ridge" else grid
     data = f"date;E_Grid;WindVel\n;kWh;{unit}\n1970-01-01T00:00:00;{measured};2.5\n".encode()
+    if fault == "quoted_channels":
+        data = data.replace(b"E_Grid;WindVel", b'"E_Grid";"WindVel"')
     plane = "ridge" if fault == "stale_plane" else candidate.candidate_id
     snapshot = f"string,plane,module,count,inverter,mppt\nstring,{plane},Panel,8,unit,1\n".encode()
     saved = domain.SavedModel(model.spec.wiring.topology, model.inverters, model.losses, model.model_id, digest(snapshot))
@@ -100,6 +102,35 @@ def simulated_run(candidate, grid, fault):
     receipt = domain.NativeReceipt(execution, REQUEST, REQUEST, (attempt,), digest(data), saved, readback,
                                    checks, model.holds)
     return domain.ReceiptBinding(candidate.candidate_id, receipt), {"results.csv": data, "saved.csv": snapshot}
+
+
+def corrupt_decision(decision, fault):
+    if fault == "unknown_reason":
+        return replace(decision, outcome=domain.Withheld(("uncatalogued_reason: investigate",)))
+    if fault == "reordered_reasons":
+        return replace(decision, outcome=domain.Withheld(decision.outcome.required_evidence[::-1]))
+    if fault == "wrong_winner":
+        return replace(decision, outcome=replace(decision.outcome, selected_id="annex"))
+    if fault == "wrong_margin":
+        return replace(decision, outcome=replace(decision.outcome, margin=decision.outcome.margin + 1))
+    if fault == "wrong_total":
+        first, second = decision.settlement
+        return replace(decision, settlement=(replace(first, amount_minor=first.amount_minor + 1), second))
+    if fault == "rounded_margin":
+        first, second = decision.settlement
+        gap = 2 ** 53 + 1
+        settlement = replace(first, amount_minor=second.amount_minor + gap), second
+        return replace(decision, settlement=settlement, outcome=replace(decision.outcome, margin=float(gap)))
+    if fault == "wrong_tie":
+        return replace(decision, outcome=domain.Tie(("ridge", "annex"), 0), permitted_uses=("compare",))
+    if fault == "wrong_uses":
+        return replace(decision, permitted_uses=("compare", "recommend"))
+    if fault == "unbound_hold":
+        hold = domain.Hold("quotation_restricted", "annex", "plane", ("quote",), ("annex-map",), "Obtain clearance")
+        holds = domain.HoldSet((hold,))
+        return replace(decision, holds=holds, outcome=replace(decision.outcome, holds=holds),
+                       permitted_uses=("compare", "recommend", "construct"))
+    return decision
 
 
 def produce(*, trial=True, pending=False, budget=2, uncertainty=0, omit=None, fault=None):
@@ -115,6 +146,8 @@ def produce(*, trial=True, pending=False, budget=2, uncertainty=0, omit=None, fa
     native["SFI"] = emit_sfi(output)
     if fault == "wind_selection":
         native["SFI"] = native["SFI"].replace(b"viWindVel,", b"")
+    if fault == "duplicate_selection":
+        native["SFI"] = native["SFI"].replace(b"viWindVel,", b"viWindVel,\r  VarIdentWr=viE_Grid,")
     dependencies = tuple(domain.Dependency(role, role, digest(data), True) for role, data in native.items())
     policy = domain.ConstraintPolicy(ledger, (), (), ("native_readback", "settlement"), budget,
                                      ("ridge", "annex"), None, EMPTY)
@@ -132,10 +165,7 @@ def produce(*, trial=True, pending=False, budget=2, uncertainty=0, omit=None, fa
         bindings.append(binding)
     prices = tuple(settle_columnar_year1(item.receipt, schedule=schedule, load=None) for item in bindings)
     decision = adjudicate(plan, tuple(bindings), settlement=prices, uncertainty=uncertainty)
-    if fault == "unknown_reason":
-        decision = replace(decision, outcome=domain.Withheld(("uncatalogued_reason: investigate",)))
-    if fault == "wrong_winner":
-        decision = replace(decision, outcome=replace(decision.outcome, selected_id="annex"))
+    decision = corrupt_decision(decision, fault)
     request = domain.SealedRequest(REQUEST, ledger.evidence_id, schedule.terms_sha256(None), None)
     roles = {REGISTER: "evidence", TARIFF: "settlement"}
     inventory = tuple(domain.Asset(name, digest(content), roles.get(name, "native")) for name, content in assets.items())
@@ -405,7 +435,7 @@ class IndependentReceiverTests(unittest.TestCase):
         self.assertIs(compiled["model"]["spec"]["intent"]["mapped_wind"], True)
         self.assertEqual(output["required_variables"], ["E_Grid", "WindVel"])
         self.assertEqual(output["source_sha256"], digest(files[prefix + "MET"]))
-        variables = re.findall(r"(?m)^\s*VarIdentWr=([^\r\n]+)", files[prefix + "SFI"].decode())
+        variables = re.findall(r"(?m)^\s*VarIdentWr=([^\r\n]+)", files[prefix + "SFI"].decode().replace("\r", "\n"))
         self.assertEqual(len(variables), 1, "SFI selection")
         selected = variables[0].rstrip(",").split(",")
         self.assertEqual(selected, ["viE_Grid", "viWindVel"], "SFI selection")
@@ -537,6 +567,7 @@ class IndependentReceiverTests(unittest.TestCase):
             ({"trial": False, "pending": True}, "NeedsVerification"),
             ({"trial": False, "uncertainty": 25}, "Tie"),
             ({"trial": False, "uncertainty": 24}, "Recommended"),
+            ({"trial": False, "fault": "quoted_channels"}, "Recommended"),
         )
         for settings, expected in cases:
             with self.subTest(settings=settings):
@@ -549,9 +580,26 @@ class IndependentReceiverTests(unittest.TestCase):
         self.assertEqual(self.receive(repacked), self.receive(self.original))
         self.assertEqual(verify_archive(repacked), verify_archive(self.original))
 
+    def assert_resealed_rejected(self, data, reason, integrity_reason):
+        with self.assertRaisesRegex(AssertionError, reason):
+            self.receive(data)
+        with self.assertRaisesRegex(ValueError, integrity_reason):
+            verify_archive(data)
+
     def test_fully_resealed_wrong_winner_stale_native_evidence_and_stale_pricing(self):
-        for fault, reason in (("wrong_winner", "outcome or reason"), ("stale_plane", "saved circuit evidence"),
-                              ("stale_grid", "observed intervals"), ("stale_tariff", "tariff digest")):
+        cases = (
+            ("wrong_winner", "outcome or reason", "inconsistent recommendation"),
+            ("wrong_margin", "outcome or reason", "inconsistent recommendation"),
+            ("wrong_total", "verified prices", "inconsistent recommendation"),
+            ("rounded_margin", "verified prices", "inconsistent recommendation"),
+            ("wrong_tie", "outcome or reason", "inconsistent tie"),
+            ("wrong_uses", "permitted uses", "inconsistent permitted uses"),
+            ("unbound_hold", "decision restrictions", "unbound decision hold"),
+            ("stale_plane", "saved circuit evidence", "saved circuit evidence mismatch"),
+            ("stale_grid", "observed intervals", "inconsistent interval sample"),
+            ("stale_tariff", "tariff digest", "stale packaged tariff"),
+        )
+        for fault, reason, integrity_reason in cases:
             with self.subTest(fault=fault):
                 forged = produce(trial=False, fault=fault)
                 files = members(forged)
@@ -562,8 +610,7 @@ class IndependentReceiverTests(unittest.TestCase):
                 self.assertEqual(parse_json(files["decision.json"]), sealed["adjudication"])
                 self.assertEqual(markdown_sections(files["decision.md"]), csv_sections(files["decision.csv"]))
                 self.check_inventory(files, package, sealed)
-                with self.assertRaisesRegex(AssertionError, reason):
-                    self.receive(forged)
+                self.assert_resealed_rejected(forged, reason, integrity_reason)
 
     def test_unbound_assets_duplicated_claims_and_renumbered_records_fail_closed(self):
         files = members(self.original)
@@ -606,14 +653,12 @@ class IndependentReceiverTests(unittest.TestCase):
                 self.check_checksums(files)
                 self.assertEqual(markdown_sections(files["decision.md"]), csv_sections(files["decision.csv"]))
                 self.assertEqual(parse_json(files["decision.json"]), parse_json(files[STUDY])["adjudication"])
-                with self.assertRaisesRegex(AssertionError, "decision restrictions"):
-                    self.receive(data)
+                self.assert_resealed_rejected(data, "decision restrictions", "missing study-only claim restrictions")
         forged = produce(fault="lost_consent")
         files = members(forged)
         self.assertEqual(files[REGISTER], members(self.original)[REGISTER])
         self.assertEqual(self.check_checksums(files)["outcome"]["selected_id"], "ridge")
-        with self.assertRaisesRegex(AssertionError, "decision restrictions"):
-            self.receive(forged)
+        self.assert_resealed_rejected(forged, "decision restrictions", "source register contradicts")
 
     def test_unknown_codes_and_reasons_do_not_pass_by_agreement(self):
         files = members(self.original)
@@ -623,10 +668,11 @@ class IndependentReceiverTests(unittest.TestCase):
         package = parse_json(files["package.json"])
         package["holds"]["holds"].clear()
         self.assert_corrupt({**files, "package.json": json_bytes(package)}, "package restrictions")
-        forged = produce(fault="unknown_reason")
-        self.check_checksums(members(forged))
-        with self.assertRaisesRegex(AssertionError, "outcome or reason"):
-            self.receive(forged)
+        for fault in ("unknown_reason", "reordered_reasons"):
+            with self.subTest(fault=fault):
+                forged = produce(fault=fault)
+                self.check_checksums(members(forged))
+                self.assert_resealed_rejected(forged, "outcome or reason", "inconsistent withholding reasons")
 
     def test_receipt_swaps_wrong_candidate_bindings_and_stale_physical_results(self):
         files = members(self.original)
@@ -673,12 +719,12 @@ class IndependentReceiverTests(unittest.TestCase):
                 path = prefix + name
                 altered = files[path].replace(token, replacement)
                 self.assert_corrupt({**files, path: altered}, reason)
-        for fault, reason in (("wind_selection", "SFI selection"), ("wind_unit", "native units")):
+        for fault, reason in (("wind_selection", "SFI selection"), ("duplicate_selection", "SFI selection"),
+                              ("wind_unit", "native units")):
             with self.subTest(resealed=fault):
                 forged = produce(fault=fault)
                 self.check_checksums(members(forged))
-                with self.assertRaisesRegex(AssertionError, reason):
-                    self.receive(forged)
+                self.assert_resealed_rejected(forged, reason, "inconsistent " + reason)
 
     def test_missing_authority_evidence_and_tampered_selected_tied_or_pending_ids(self):
         files = members(self.original)

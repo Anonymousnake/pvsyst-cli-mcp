@@ -91,7 +91,7 @@ class NativeProjectionTests(unittest.TestCase):
 
     def test_tracker_terminal_and_current_declarations_are_independent(self):
         cases = (
-            ("NbInputs=3", (None, 3, None, None)),
+            ("NbInputs=3", (None, None, None, None)),
             ("NbMPPT=12", (12, None, None, None)),
             ("IMaxDC=26.1", (None, None, 26.1, None)),
             ("IscMaxMain=45", (None, None, None, 45.0)),
@@ -106,10 +106,10 @@ class NativeProjectionTests(unittest.TestCase):
                                   snapshot.operating_current_a, snapshot.short_circuit_current_a), expected)
 
     def test_equal_observations_are_not_deduplicated_or_reformatted(self):
-        snapshot = self.inverter("NbMPPT=012", "NbInputs=2", "NbMPPT=12.0", "IMaxDC=2.5e1", "IMaxDC=25.00")
+        snapshot = self.inverter("NbMPPT=012", "NbInputs=24", "NbMPPT=12.0", "IMaxDC=2.5e1", "IMaxDC=25.00")
         self.assertEqual((snapshot.mppt_count, snapshot.terminals_per_mppt), (12, 2))
         self.assertEqual(snapshot.operating_current_a, 25.0)
-        self.assertEqual(tuple(field.raw for field in snapshot.fields), ("012", "2", "12.0", "2.5e1", "25.00"))
+        self.assertEqual(tuple(field.raw for field in snapshot.fields), ("012", "24", "12.0", "2.5e1", "25.00"))
 
     def test_conflicting_summary_is_not_first_or_last_wins(self):
         for declarations in (("NbMPPT=12", "NbMPPT=3"), ("NbInputs=2", "NbInputs=3"),

@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from pvsyst_auto.domain import FIELD_SPECS, Source
+from pvsyst_auto.intake import extract_leads
 from pvsyst_auto.intake.extract import extract
 from pvsyst_auto.intake.pdf import PositionedCell, extract_cells
 
@@ -279,6 +280,149 @@ class PositionedTests(unittest.TestCase):
         with patch.dict(sys.modules, {'pypdf': None}):
             with self.assertRaisesRegex(ValueError, 'pdf_reader_unavailable'):
                 parse('pdf', '%PDF-1.4')
+
+
+class DocumentSchemaTests(unittest.TestCase):
+    def test_register_legend_cannot_replace_long_or_wide_row_units(self):
+        wide = 'Model,Condition,Unit,Vmp,Voc\nAlpha,STC,V,40,48'
+        long = 'Field,Unit,Value,Model,Condition\nVmp,V,40,Alpha,STC\nVoc,V,48,Alpha,STC'
+        for table in (wide, long):
+            with self.subTest(header=table.splitlines()[0]):
+                batch = parse('csv', table + '\nUnit legend: Vmp=kV')
+                self.assertEqual(values(batch), [('open_circuit_voltage', 48)])
+                self.assertIn('incompatible_units', batch.diagnostics[0])
+                compatible = parse('csv', table + '\nUnit legend: Vmp=V')
+                self.assertEqual(values(compatible), [('operating_voltage', 40), ('open_circuit_voltage', 48)])
+                self.assertIn('Unit legend: Vmp=V', compatible.facts[0].locator)
+
+    def test_repeated_headers_without_condition_rebind_each_register(self):
+        batch = parse('homeruns', 'string_id,modules_per_string,inverter_id,terminal,mppt\n'
+                                  'A,8,IV,R,1\nmppt,terminal,inverter_id,string_id,modules_per_string\n2,S,IV,B,11')
+        self.assertEqual([(fact.applicability, fact.normalized) for fact in batch.facts
+                          if fact.field == 'local_quantity'], [('A', 8), ('B', 11)])
+        self.assertEqual([json.loads(fact.normalized) for fact in batch.facts if fact.field == 'installed_wiring'],
+                         [['A', 'IV', '1', 'R'], ['B', 'IV', '2', 'S']])
+        self.assertIn('line:3:column:5=modules_per_string', batch.facts[2].locator)
+        self.assertNotIn('line:1:', batch.facts[2].locator)
+
+    def test_unknown_and_conflicting_states_preserve_only_independent_models(self):
+        header = 'string_id,module_model,inverter_model,inverter_id,mppt,terminal,modules_per_string,status,condition\n'
+        for state in ('unknown', 'approved', 'required', 'active', 'locked open', ''):
+            with self.subTest(state=state):
+                batch = parse('homeruns', header + f'B,Blue-3,Drive-1,IV,1,L,11,{state},installed')
+                self.assertEqual(values(batch), [('equipment', 'Blue-3'), ('equipment', 'Drive-1')])
+                self.assertTrue(all(fact.condition == 'declared' for fact in batch.facts))
+                self.assertIn('unconfirmed_register_state', batch.diagnostics[0])
+        mixed = parse('text', 'Condition: installed\nRequired modules: 12')
+        self.assertFalse(mixed.facts)
+        self.assertIn('ambiguous_condition', mixed.diagnostics[0])
+
+    def test_qualified_labelled_and_tabular_conditions_preserve_units_and_reject_mixtures(self):
+        clause = 'STC 1000 W/m2, AM1.5, 25 C.'
+        for kind, sheet in (('text', f'Model: L-42\nCondition: {clause}\noperating_voltage_kV=.042'),
+                            ('csv', f'Model,Condition,operating_voltage_kV\nL-42,"{clause}",.042')):
+            batch = parse(kind, sheet)
+            self.assertEqual(values(batch), [('operating_voltage', 42)])
+            self.assertIn('AM1.5', batch.facts[0].locator)
+        for line in ('NOCT; ' + clause, clause + '; rear', 'STC; ' + clause):
+            mixed = parse('text', f'Model: L-42\n{line}\nPmax=410 W')
+            self.assertFalse(mixed.facts)
+            self.assertIn('ambiguous_condition', mixed.diagnostics[0])
+        self.assertFalse(parse('text', 'No inverter specified\nModel: L-42').facts)
+
+    def test_contradictory_band_terms_never_select_the_first_currency(self):
+        header = 'month,start_hour,end_hour,price_per_kWh,currency\n'
+        first, second = '1,0,12,.25,CAD\n', '1,12,24,.09,USD\n'
+        for rows in (first + second, second + first):
+            batch = parse('commercial', header + rows)
+            self.assertFalse(batch.facts)
+            self.assertIn('inconsistent_band_terms', ' '.join(batch.diagnostics))
+        invalid = parse('commercial', header + first.replace('.25', 'bad') + second)
+        self.assertEqual(values(invalid), [('tariff', .09)])
+        self.assertIn('invalid_tariff', ' '.join(invalid.diagnostics))
+
+    def test_qualified_stc_keeps_the_full_condition_and_rejects_mixed_conditions(self):
+        clause = 'STC 1000 W/m², AM1.5, 25 °C.'
+        matrix = (((10, 'Model'), (130, 'Sky-3'), (240, 'Sky-4')),
+                  ((10, 'Pmax (W)'), (130, '395'), (240, '405')))
+        batch = positioned(((10, 'Front glass. ' + clause),), *matrix)
+        self.assertEqual([(fact.model_column, fact.condition, fact.normalized) for fact in batch.facts],
+                         [('Sky-3', 'STC', 395), ('Sky-4', 'STC', 405)])
+        self.assertTrue(all('Front glass. ' + clause in fact.locator for fact in batch.facts))
+        for invalid in ('NOCT. ' + clause, 'Rear. ' + clause, 'Not ' + clause, clause.replace('25', '28')):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(positioned(((10, invalid),), *matrix).facts)
+
+    def test_narrative_preserves_offsets_without_promoting_withstand_to_stc(self):
+        line = ('Inverter model: Z-3. Inverter count: 5. MPPT per inverter: 3. '
+                'Parallel strings per MPPT: 2. Maximum short circuit current per MPPT: 32 A.')
+        batch = parse('text', line)
+        self.assertEqual(values(batch), [('equipment', 'Z-3'), ('mppt_count', 3), ('terminal_count', 2)])
+        self.assertIn(f'char:{line.index("MPPT per") + 1}', batch.facts[1].locator)
+        self.assertIn('missing_condition', ' '.join(batch.diagnostics))
+        self.assertFalse(parse('text', 'Do not use inverter model: Z-3.').facts)
+
+    def test_register_status_cites_each_model_once_without_implying_installation(self):
+        header = 'string_id,module_model,inverter_model,modules_per_string,inverter_id,mppt,terminal,status\n'
+        for state in ('energized', 'required', 'disconnected', 'locked open'):
+            with self.subTest(state=state):
+                batch = parse('homeruns', header + 'L3,Panel-B,Drive-H,9,Z2,1,R,' + state)
+                expected = [('equipment', 'Panel-B'), ('equipment', 'Drive-H'), ('local_quantity', 9)]
+                if state != 'required':
+                    expected.append(('string_state', 'energized' if state == 'energized' else 'disconnected'))
+                self.assertCountEqual(values(batch), expected)
+                self.assertTrue(all(fact.condition == 'declared' and state in fact.locator for fact in batch.facts))
+
+    def test_priced_windows_bind_the_currency_and_each_local_period(self):
+        header = 'site_id;month;end_hour;currency;start_hour;price_per_kWh;loss_fraction;service_kW;reference_kW\n'
+        rows = ''.join(f'D;{month};{end};GBP;{start};{price};.02;0;75\n' for month in range(1, 13)
+                       for start, end, price in ((12, 24, '-.025'), (0, 12, '.16')))
+        batch = parse('commercial', header + rows)
+        self.assertFalse(batch.diagnostics)
+        self.assertEqual(len({fact.model_column for fact in batch.facts}), 24)
+        first = batch.facts[0]
+        self.assertEqual((first.model_column, first.normalized, first.unit),
+                         ('tariff:m1:h12-24:GBP', -.025, 'currency/kWh'))
+        for citation in ('column:4=currency=GBP', 'column:5=start_hour=12', 'column:3=end_hour=24', 'site_id=D'):
+            self.assertIn(citation, first.locator)
+        for before, after, code in ((';GBP;12;', ';GBP;11;', 'incomplete_band_day'),
+                                    (';GBP;', ';JPY;', 'inconsistent_band_terms'),
+                                    (';0;75', ';0;0', 'invalid_band_terms')):
+            changed = parse('commercial', header + rows.replace(before, after, 1))
+            self.assertIn(code, ' '.join(changed.diagnostics))
+
+    def test_monthly_tiers_are_ordered_and_open_only_at_the_end(self):
+        header = 'month,up_to_kwh,price_per_kWh,currency\n'
+        rows = ''.join(f'{month},250.00,.08,JPY\n{month},,.11,JPY\n' for month in range(1, 13))
+        batch = parse('csv', header + rows)
+        self.assertFalse(batch.diagnostics)
+        self.assertEqual([fact.model_column for fact in batch.facts[:2]],
+                         ['tariff:m1:tier:250:JPY', 'tariff:m1:tier:unlimited:JPY'])
+        for limits in (('250', '250', ''), ('', '200', ''), ('200', '100', ''), ('100', '200')):
+            invalid = parse('commercial', header + ''.join(f'1,{limit},.04,JPY\n' for limit in limits))
+            self.assertIn('invalid_band_tiers', ' '.join(invalid.diagnostics))
+            self.assertIn('incomplete_band_year', ' '.join(invalid.diagnostics))
+        mixed = parse('commercial', header.replace('month', 'month,start_hour,end_hour') + rows)
+        self.assertFalse(mixed.facts)
+        self.assertIn('ambiguous_band_axis', mixed.diagnostics[0])
+
+    def test_leads_join_by_reference_and_destination_not_row_position(self):
+        leads = ('destination;circuit_ref;positive_m;negative_m;area_mm²;metal;loop55_ohm;loop20_ohm\n'
+                 'I3/2/Z;C9;7;8;4;Cu;.076;.067\nI4/1/B;C2;18;16;6;Cu;.115;.101').encode()
+        runs = b'string_id,inverter_id,mppt,terminal\nC2,I4,1,B\nC9,I3,2,Z'
+        first, second = extract_leads(leads, home_runs=runs)
+        self.assertEqual((first.string_id, second.string_id, first.destination), ('C9', 'C2', 'I3/2/Z'))
+        self.assertEqual((first.positive_m, first.negative_m, first.area_mm2, first.loop20_ohm, first.loop55_ohm),
+                         (7, 8, 4, .067, .076))
+        self.assertEqual((first.source_sha256, first.home_runs_sha256),
+                         (sha256(leads).hexdigest(), sha256(runs).hexdigest()))
+        self.assertFalse(parse('csv', leads.decode()).facts)
+        for changed, code in ((leads.replace(b'I3/2/Z', b'I3/2/A'), 'lead_destination_mismatch'),
+                              (leads.replace(b'C2', b'C9'), 'duplicate_lead'),
+                              (leads.replace(b';4;', b';0;'), 'invalid_lead_number'),
+                              (leads.rsplit(b'\n', 1)[0], 'incomplete_lead_coverage')):
+            with self.subTest(code=code), self.assertRaisesRegex(ValueError, code):
+                extract_leads(changed, home_runs=runs)
 
 
 class RegisterTests(unittest.TestCase):

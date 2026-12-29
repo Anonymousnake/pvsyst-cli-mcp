@@ -1,6 +1,17 @@
-"""Hourly synthetic local-standard-time weather; no downloads or clock inputs."""
+"""Synthetic local-standard-time weather; no downloads or clock inputs."""
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+
+from pvsyst_auto.domain import WeatherSeries
+
+
+def annual(year: int, offset: int, step: int, *, wind: bool = False) -> WeatherSeries:
+    first = int(datetime(year, 1, 1, tzinfo=timezone.utc).timestamp()) - offset * 60
+    end = int(datetime(year + 1, 1, 1, tzinfo=timezone.utc).timestamp()) - offset * 60
+    starts = tuple(range(first, end, step))
+    count = len(starts)
+    speeds = (0.0, 1.25) * (count // 2) if wind else None
+    return WeatherSeries("a" * 64, starts, step, (250,) * count, (-2,) * count, (100,) * count, speeds)
 
 
 def weather_csv(*, hours: int = 24, wind: bool = False, fault: str | None = None) -> str:

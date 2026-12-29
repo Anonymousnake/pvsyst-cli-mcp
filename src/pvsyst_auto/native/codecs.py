@@ -105,6 +105,19 @@ def _count(root: _Fields, key: str) -> int | None:
     return _unique(counts, key)
 
 
+def _terminals_per_mppt(root: _Fields, trackers: int | None) -> int | None:
+    """NbInputs is the inverter total; retain the raw declaration even when not uniform."""
+    total = _count(root, "NbInputs")
+    main = _count(root, "NbInputsMain")
+    secondary = _count(root, "NbInputsSec")
+    if total is None or trackers is None or total % trackers:
+        return None
+    terminals = total // trackers
+    if main not in (None, terminals) or secondary not in (None, main):
+        return None
+    return terminals
+
+
 def _amps(raw: str, key: str) -> Decimal:
     if not _NUMBER.fullmatch(raw):
         raise ValueError(f"invalid_current: expected numeric {key} in amperes")
@@ -134,10 +147,10 @@ def _inverter_currents(root: _Fields, converter: _Fields) -> tuple[float | None,
         if base + "Sec" in declared and base + "Main" not in declared:
             raise ValueError(f"unpaired_current: supply {base}Main alongside {base}Sec")
     port = _current(owners, "IMaxMain", "IMaxSec", "IMaxDCMain", "IMaxDCSec", "IDCMaxMain", "IDCMaxSec")
-    rating = _current(owners, "IMaxDC")
+    rating = _current(owners, "IMaxDC", "I_mp")
     clipping = _current(owners, "IDCMax")
     operating = next((value for value in (port, rating, clipping) if value is not None), None)
-    short = _current(owners, "IscMax", "IscMaxMain", "IscMaxSec")
+    short = _current(owners, "IscMax", "IscMaxMain", "IscMaxSec", "I_sc")
     return operating, short
 
 
@@ -162,9 +175,10 @@ def decode_component(data: bytes, *, kind: str) -> NativeComponentSnapshot:
 
     converter = _direct_fields(blocks, "Converter", "TConverter")
     operating, short = _inverter_currents(root, converter)
+    mppt_count = _count(root, "NbMPPT")
     return NativeComponentSnapshot(
-        kind, digest, fields, model=model, mppt_count=_count(root, "NbMPPT"),
-        terminals_per_mppt=_count(root, "NbInputs"),
+        kind, digest, fields, model=model, mppt_count=mppt_count,
+        terminals_per_mppt=_terminals_per_mppt(root, mppt_count),
         operating_current_a=operating, short_circuit_current_a=short,
     )
 
