@@ -29,19 +29,45 @@ ALIASES = {
     "azimuth from south": "azimuth", "azimuth south zero": "azimuth", "azimuth east negative": "azimuth",
     "azimuth from south east negative": "azimuth", "pvsyst azimuth": "azimuth", "plane azimuth": "azimuth",
     "bearing clockwise from north": "bearing from north", "azimuth clockwise from north": "bearing from north",
+    "string tag": "string", "run id": "string", "plane name": "plane", "array id": "plane",
+    "modules in series": "count", "series modules": "count", "modules in string": "count",
+    "inverter unit": "inverter", "inverter unit id": "inverter", "physical inverter": "inverter",
+    "mppt index": "mppt", "tracker index": "mppt", "dc input": "terminal", "dc terminal": "terminal",
+    "terminal number": "terminal", "socket id": "terminal", "input terminal": "terminal",
+    "conductor id": "cable id", "cable tag": "cable id", "wire id": "cable id", "wire material": "metal",
+    "conductor metal": "metal", "wire length": "length", "one way length": "length", "one way": "length",
+    "one way cable length": "length", "one way conductor length": "length", "route length": "length",
+    "cable cross section": "area", "conductor cross section": "area", "conductor size": "area",
+    "cable size": "area", "wire area": "area", "csa": "area", "conductor csa": "area",
+    "wiring status": "state", "operating state": "state",
+    "lower edge elevation": "elevation", "plane pitch": "pitch", "plane elevation": "elevation",
+    "azimuth pvsyst": "azimuth", "bearing from true north clockwise": "bearing from north",
+    "table columns": "columns", "modules across": "columns", "table rows": "rows", "modules high": "rows",
     **dict.fromkeys(OPTION, "option"), **dict.fromkeys(PROJECT, "project"),
 }
 REQUIRED = {"string", "plane", "module", "count", "inverter", "mppt", "terminal"}
 GEOMETRY = {"tilt": "tilt_deg", "azimuth": "azimuth_deg", "bearing from north": "azimuth_deg",
+            "columns": "columns", "rows": "rows", "module width": "module_width_m", "module length": "module_length_m",
             "pitch": "pitch_m", "elevation": "elevation_m"}
-MEASURED = set(GEOMETRY) | {"count", "total", "length", "area"}
-OPTIONAL = {"state", "role", "option", "inverter model", "project", "metal"} | MEASURED
-DEFAULTS = OPTION | {"role", "register role", "wiring role", "status", "state"}
-ISOLATED = {"disconnected", "locked open", "isolated"}
-AS_BUILT = {"installed", "as built", "connected", "energized", "in service"} | ISOLATED
-PROPOSED = {"proposal", "proposed", "design", "planned"}
-TITLES = re.compile(r"(?:(installed|as built|proposed|proposal|design|planned) )?(?:dc )?"
-                    r"(?:circuit|string|wiring|home run) (?:schedule|register|list)")
+MEASURED = set(GEOMETRY) | {"count", "total", "length", "area", "conductor"}
+OPTIONAL = {"state", "role", "option", "inverter model", "project", "metal", "cable id"} | MEASURED
+DEFAULTS = OPTION | {"role", "state", "metal", "length", "area", "conductor"} | {
+    label for label, field_name in ALIASES.items() if field_name in {"role", "state", "metal", "length", "area"}}
+ISOLATED = {"disconnected", "locked open", "isolated", "de energized", "de energised"}
+ENERGIZED = {"connected", "energized", "energised", "in service", "operating"}
+CURRENT = {"installed", "as built", "current", "existing"}
+AS_BUILT = CURRENT | ENERGIZED | ISOLATED
+PROPOSED = {"proposal", "proposed", "design", "planned", "required", "proposed requirement"}
+TITLES = re.compile(r"(?:(installed|as built|current|existing|proposed|proposal|design|planned|required) )?"
+                    r"(?:fixed )?(?:dc )?(?:circuit|string|wiring|home run|conductor) (?:schedule|register|list)")
+
+
+@dataclass(frozen=True, slots=True)
+class Conductor:
+    metal: str
+    length_m: float
+    area_mm2: float
+    cable_id: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +77,7 @@ class Circuit:
     state: str
     model: str | None
     geometry: tuple[tuple[str, float, Token], ...] = field(default=(), compare=False)
+    conductor: Conductor | None = None
 
     @property
     def endpoint(self):
@@ -71,34 +98,62 @@ def _kind(value):
     return "circuits"
 
 
-def role(text):
-    for match in _titles(text):
-        if match[1]:
-            return _kind(match[1])
-    row = next(table(text, ALIASES, defaults=DEFAULTS), {})
-    for name in ("role", "state"):
-        if name in row:
-            return _kind(row[name][0].key)
-    return "circuits"
+def _row_role(text, purpose):
+    kinds = set()
+    active = False
+    for row in table(text, ALIASES, defaults=DEFAULTS):
+        for name in ("role", "state"):
+            if name in row:
+                token = row[name][0]
+                active |= name == "state" and token.key == "active"
+                if _kind(token.key) != "circuits":
+                    kinds.add(_kind(token.key))
+                domain.require(len(kinds) <= 1, "contradictory register role or state at " + token.locator)
+    if not kinds and active and purpose:
+        return "proposal" if purpose == "design" else "installed"
+    return next(iter(kinds), None)
+
+
+def role(text, *, purpose=None):
+    domain.require(purpose in (None, "design", "as_built", "revision"), "unknown signed circuit purpose")
+    kinds = {_kind(match[1]) for match in _titles(text) if match[1]}
+    domain.require(len(kinds) <= 1, "contradictory register title")
+    explicit = next(iter(kinds), None) or _row_role(text, purpose)
+    if explicit and purpose in ("design", "as_built"):
+        domain.require((explicit == "proposal") == (purpose == "design"), "register contradicts signed purpose")
+    return explicit or "circuits"
 
 
 def _state(raw, kind):
+    if raw == "active":
+        domain.require(kind in ("installed", "proposal"), "active circuit needs signed purpose or explicit role")
+        return "declared" if kind == "proposal" else "energized"
     if kind == "proposal":
         domain.require(raw in PROPOSED, "mixed or missing proposed status")
         return "declared"
     domain.require(kind == "installed" and raw in AS_BUILT, "identify installed or proposed register and state")
     if raw in ISOLATED:
         return "locked_open" if raw == "locked open" else "disconnected"
-    return "energized" if raw in {"connected", "energized", "in service"} else "installed"
+    return "energized" if raw in ENERGIZED else "installed"
 
 
-def _conductor(row):
-    if not row.keys() & {"metal", "length", "area"}:
+def _conductor(values):
+    if not values.keys() & {"metal", "length", "area", "cable id", "conductor"}:
         return
-    domain.require({"metal", "length", "area"} <= row.keys(), "incomplete conductor measurements")
-    domain.require(row["metal"][0].key in {"cu", "al", "copper", "aluminium", "aluminum"}, "unknown conductor metal")
-    area = number(unit_value(*row["area"]), {"mm2": "1", "mm²": "1"})
-    domain.require(area > 0 and metres(unit_value(*row["length"])) > 0, "invalid conductor dimensions")
+    dimensions = values.copy()
+    if token := values.get("conductor"):
+        name = "area" if re.match(r"[+.\d]", token.value) else "metal"
+        domain.require(name not in values, "ambiguous conductor column")
+        dimensions[name] = token
+    domain.require({"metal", "length", "area"} <= dimensions.keys(), "incomplete conductor measurements")
+    metals = {"cu": "Cu", "copper": "Cu", "al": "Al", "aluminium": "Al", "aluminum": "Al"}
+    metal = dimensions["metal"].key
+    domain.require(metal in metals, "unknown conductor metal")
+    area = number(dimensions["area"], {"mm2": "1", "mm²": "1", "mm^2": "1", "cm²": "100", "cm2": "100"})
+    length = metres(dimensions["length"])
+    domain.require(area > 0 and length > 0, "invalid conductor dimensions")
+    cable = values.get("cable id")
+    return Conductor(metals[metal], length, area, identifier(cable.value) if cable else None)
 
 
 def _geometry(values):
@@ -107,6 +162,11 @@ def _geometry(values):
         if name not in values:
             continue
         token = values[name]
+        if name in {"columns", "rows"}:
+            count = measurement("local_quantity", token.value, ())
+            domain.require(count > 0, "invalid layout count")
+            yield attribute, count, token
+            continue
         value = degrees(token) if attribute.endswith("_deg") else metres(token)
         if name == "bearing from north":
             domain.require(0 <= value <= 360, "bearing out of range")
@@ -116,8 +176,8 @@ def _geometry(values):
             value = 180.0 if value == -180 else value
         elif name == "tilt":
             domain.require(0 <= value <= 90, "tilt out of range")
-        elif name == "pitch":
-            domain.require(value > 0, "invalid pitch")
+        elif name != "elevation":
+            domain.require(value > 0, "invalid " + name)
         else:
             domain.require(value >= 0, "invalid elevation")
         yield attribute, value, token
@@ -126,7 +186,7 @@ def _geometry(values):
 def _status(values, title, kind):
     role_token = values.get("role")
     if role_token:
-        domain.require(role_token.key in PROPOSED | {"installed", "as built"}, "unknown register role")
+        domain.require(role_token.key in PROPOSED | CURRENT, "unknown register role")
         domain.require(_kind(role_token.key) == kind, "contradictory register role")
     raw = role_token.key if role_token else title
     return _state(values["state"].key if "state" in values else raw, kind)
@@ -147,18 +207,20 @@ def _values(row):
 def _circuit(book, row, title, kind):
     values = _values(row)
     domain.require("project" not in values or values["project"].value == book.project, "project_scope_mismatch")
-    _conductor(row)
+    conductor = _conductor(values)
     axis = column(values.get("option"))
     domain.require(kind != "installed" or axis == "project", "cannot scope installed wiring to an option")
     state = _status(values, title, kind)
-    tracker = re.fullmatch(r"(?:(?:MPPT|tracker)\s*)?([1-9]\d*)", values["mppt"].value, re.I)
+    tracker = re.fullmatch(r"(?:(?:MPPT|tracker)\s*[-#:]?\s*)?0*([1-9]\d*)", values["mppt"].value, re.I)
     domain.require(tracker, "expected positive MPPT number")
+    domain.require(all(values[name].key not in {"none", "tbd", "unknown", "n/a"}
+                       for name in {"module", "inverter model"} & values.keys()), "missing equipment model")
     count = measurement("local_quantity", values["count"].value, ())
     run = domain.StringAssignment(identifier(values["string"].value), identifier(values["plane"].value),
                                   values["module"].value, count, identifier(values["inverter"].value), int(tracker[1]))
     model = values.get("inverter model")
     circuit = Circuit(run, identifier(values["terminal"].value), state, model.value if model else None,
-                      tuple(_geometry(values)))
+                      tuple(_geometry(values)), conductor)
     proof = cited(values["string"], *values.values())
     _evidence(book, circuit, values, proof, axis)
     return axis, circuit, proof
@@ -183,9 +245,16 @@ def _evidence(book, circuit, values, proof, axis):
 
 def _membership(book, axis, entries, installed):
     runs, sockets, totals, dimensions = {}, {}, set(), {}
+    cables, models = {}, {}
     for circuit, proof, total in entries:
         run, *socket = circuit.endpoint
         plane = circuit.assignment.plane_id
+        if circuit.conductor and circuit.conductor.cable_id:
+            domain.require(cables.setdefault(circuit.conductor.cable_id, run) == run,
+                           "duplicate conductor identity at " + proof.locator)
+        if circuit.model:
+            domain.require(models.setdefault(circuit.assignment.inverter_id, circuit.model) == circuit.model,
+                           "conflicting physical inverter model at " + proof.locator)
         for attribute, value, token in circuit.geometry:
             previous, original = dimensions.setdefault((plane, attribute), (value, token))
             domain.require(value == previous, f"conflicting {attribute} on {axis}/{plane} at "
@@ -207,11 +276,14 @@ def _membership(book, axis, entries, installed):
     return topology, tuple(runs[run] for run in sorted(runs))
 
 
-def register(book, text, kind):
-    groups = defaultdict(list)
+def register(book, text, kind, *, purpose=None):
     matches = _titles(text)
     roles = [match[1] for match in matches if match[1]]
-    domain.require(all(_kind(value) == kind for value in roles), "contradictory register title")
+    domain.require(kind == "circuits" or all(_kind(value) == kind for value in roles), "contradictory register title")
+    resolved = role(text, purpose=purpose)
+    domain.require(kind == "circuits" or kind == resolved, "contradictory register role")
+    kind = resolved
+    groups = defaultdict(list)
     title = next(iter(roles), None)
     for row in table(text, ALIASES, book=book, titles={match[0] for match in matches}, defaults=DEFAULTS):
         try:
@@ -222,4 +294,4 @@ def register(book, text, kind):
     if book.diagnostics:
         return ()
     domain.require(groups, "empty circuit register")
-    return tuple((axis, *_membership(book, axis, entries, kind == "installed")) for axis, entries in groups.items())
+    return tuple((axis, *_membership(book, axis, groups[axis], kind == "installed")) for axis in sorted(groups))

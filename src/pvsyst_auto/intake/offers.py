@@ -7,13 +7,13 @@ import json
 import re
 
 from ..domain import require
-from . import survey
+from . import commercial as pricing, survey
 from .sheets import OPTION, PROJECT, PROVENANCE, column, fraction, identifier, labels, one, reject_unknown
 from .sheets import table, table_parts, unit_value, validate_scope
 from .tokens import NUMBER, Token, cited, key, measurement, scaled
 
 
-GEOMETRY = {field: survey.DIMENSIONS[field][1] for field in ("tilt_deg", "pitch_m", "wiring_loss", "mismatch")}
+GEOMETRY = {field: survey.DIMENSIONS[field][1] for field in ("tilt_deg", "pitch_m", "elevation_m", "wiring_loss", "mismatch")}
 GEOMETRY["azimuth_deg"] = survey.azimuth
 PHYSICAL = set(GEOMETRY) | {"plane", "export_limit"}
 OFFER_NAMES = {
@@ -30,34 +30,71 @@ OFFER_NAMES = {
     "capex delta": "incremental_cost", "delta": "incremental_cost", "incremental capex": "incremental_cost",
     "capital expenditure": "capital_cost", "total capex": "capital_cost", "annual operating expenditure": "annual_opex",
     "annual operating costs": "annual_opex", "yearly opex": "annual_opex", "iso currency": "currency",
+    "quote id": "quote_id", "quote number": "quote_id", "quotation id": "quote_id", "offer id": "quote_id",
+    "quotation number": "quote_id", "quote ref": "quote_id", "quote reference": "quote_id", "contract id": "quote_id",
+    "effective date": "effective_date", "valid from": "effective_date", "effective from": "effective_date",
+    "effective": "effective_date", "price effective date": "effective_date", "quote date": "issue_date",
+    "quote status": "offer_status", "quotation status": "offer_status", "price status": "offer_status",
+    "pricing status": "offer_status", "base option": "reference_candidate", "relative to": "reference_candidate",
+    "cost reference": "reference_candidate", "reference option id": "reference_candidate", "baseline": "reference_candidate",
+    "tariff escalation": "tariff_escalation", "annual tariff escalation": "tariff_escalation",
+    "opex escalation": "opex_escalation", "annual opex escalation": "opex_escalation",
     "export limit": "export_limit", "export cap": "export_limit", "grid export limit": "export_limit",
     "proposed module model": "module", "proposed inverter model": "inverter", "option name": "option",
     **dict.fromkeys(survey.PLANES, "plane"), **dict.fromkeys(survey.SOUTH, "azimuth_deg"),
     **{label: field for field in GEOMETRY if field in survey.DIMENSIONS for label in survey.DIMENSIONS[field][0]},
     **dict.fromkeys(OPTION, "option"), **dict.fromkeys(PROJECT, "project"),
 }
-COSTS = {"capital_cost", "incremental_cost", "annual_opex"}
+for prefix in ("whole plant", "total", "full", "plant", "whole system"):
+    for label in ("capex", "capital cost", "upfront cost", "upfront"):
+        OFFER_NAMES[f"{prefix} {label}"] = "capital_cost"
+    for label in ("opex", "annual opex", "annual operating cost", "annual o&m"):
+        OFFER_NAMES[f"{prefix} {label}"] = "annual_opex"
+for prefix in ("incremental", "delta", "additional"):
+    for label in ("upfront", "upfront cost", "capital cost", "capex", "cost"):
+        OFFER_NAMES[f"{prefix} {label}"] = "incremental_cost"
+    for label in ("opex", "annual opex", "annual operating cost", "annual o&m", "recurring cost", "yearly opex"):
+        OFFER_NAMES[f"{prefix} {label}"] = "incremental_opex"
+OFFER_NAMES.update({"upfront cost": "capital_cost", "annual o&m": "annual_opex", "opex delta": "incremental_opex",
+                    "annual opex delta": "incremental_opex", "annual incremental opex": "incremental_opex",
+                    "annual delta opex": "incremental_opex", "option id": "option", "alternative id": "option"})
+COSTS = {"capital_cost", "incremental_cost", "annual_opex", "incremental_opex"}
+DELTA_BASIS = {"incremental_cost": "capital_cost", "incremental_opex": "annual_opex"}
+PERCENTAGES = {"degradation", "tariff_escalation", "opex_escalation"}
+QUOTE_TERMS = {"currency", "quote_id", "issue_date", "effective_date", "valid_until", "offer_status"}
 OFFER_TITLES = {"offer", "commercial offer", "signed offer", "price quotation", "quotation", "equipment offer",
                 "offers", "commercial offers", "commercial options", "option offers", "quotations", "vendor offer",
-                "commercial quotation", "price offer", "quote", "supplier offer", "option pricing"}
+                "commercial quotation", "price offer", "quote", "supplier offer", "option pricing", "quote register",
+                "pricing schedule", "commercial register", "commercial schedule", "price schedule", "quotation register",
+                "firm quotation", "supplier quotation", "vendor quotation", "commercial quote", "price register",
+                "commercial terms", "price list", "quotation schedule", "binding quotation", "budgetary quotation"}
 TITLES = {"settlement agreement", "owner settlement agreement", "signed owner settlement agreement",
           "signed owner settlement contract",
           "electricity tariff", "tariff schedule", "meter tariff", "energy prices", "tariff", "invoice",
           "electricity invoice", "utility invoice", "energy invoice", "electricity bill", "utility bill", "meter invoice",
-          "settlement terms", "settlement contract", "settlement", "time of use tariff", "tou tariff", "invoice extract"}
+          "settlement terms", "settlement contract", "settlement", "time of use tariff", "tou tariff", "invoice extract",
+          "meter settlement", "energy tariff", "electricity rates", "settlement schedule", "energy settlement"}
 RATES = {direction + suffix: direction for direction in ("import", "export")
-         for suffix in ("", " rate", " tariff", " unit rate", " unit price", " price", " energy rate", " energy price")}
+         for suffix in ("", " rate", " tariff", " unit rate", " unit price", " price", " energy rate", " energy price",
+                        " settlement rate", " kwh rate")}
+RATES.update({"import debit": "import", "import charge": "import", "import debit rate": "import",
+              "export credit": "export", "export credit rate": "export", "feed in tariff": "export",
+              "energy import": "import", "energy export": "export", "import debit price": "import",
+              "export credit price": "export"})
+RATES.update({f"flat {label}": direction for label, direction in RATES.items()})
 BOUNDARY = {"settlement boundary", "settlement channel", "meter boundary", "boundary", "settlement basis"}
 DEDUCTION = {"settlement deduction", "settlement deductions", "deductions", "deduction", "deduction inclusion",
              "settlement inclusion", "inclusions", "inclusion", "settlement inclusions"}
 SETTLEMENT = {**dict.fromkeys(BOUNDARY, "settlement_boundary"), **dict.fromkeys(DEDUCTION, "settlement_deduction")}
-ACCOUNT = {"account", "account id", "account number", "settlement account", "meter account", "billing account"}
+ACCOUNT = {"account", "account id", "account number", "settlement account", "meter account", "billing account",
+           "exclusive account", "settlement account id"}
 PERIOD = {"period", "calendar year", "billing period", "settlement period", "settlement year", "invoice period"}
 TOTALS = {"total", "invoice total", "bill total", "total due", "amount due", "total amount", "subtotal", "tax",
           "total import", "total export", "import total", "export total", "total billed", "energy total"}
 TERM_FIELDS = set(SETTLEMENT) | set(RATES) | ACCOUNT | PERIOD | TOTALS | {
     "signed by", "issued by", "invoice id", "invoice number", "invoice date", "currency", "tou window", "time window"}
-WINDOW = r"(\d{1,2}(?::\d\d)?)\s*(?:-|–|to)\s*(\d{1,2}(?::\d\d)?)"
+HOUR = r"(\d{1,2}(?::\d\d)?)"
+WINDOW = rf"{HOUR}(?:\s+inclusive)?\s*(?:-|–|—|to|until)\s*{HOUR}(?:\s+exclusive)?"
 
 
 def settlement_title(token):
@@ -68,16 +105,17 @@ def clause(name, token):
     if name in TERM_FIELDS or not name and settlement_title(token):
         return name, token
     if name:
-        band = re.fullmatch(r"(import|export)(?: (?:unit )?(?:rate|price|tariff))? (\d{1,2}(?::\d\d)?) (\d{1,2}(?::\d\d)?)", name)
-        if band:
-            return band[1] + " rate", token.part(f"{band[2]}-{band[3]} {token.value}")
+        band = re.fullmatch(rf"(.+?) {HOUR} {HOUR}", name)
+        if band and band[1] in RATES:
+            return band[1], cited(token.part(f"{band[2]}-{band[3]} {token.value}"), token)
         return name, token
     text = token.value
     if re.match(r"(?:module|panel) (?:width|length)\b", text, re.I):
         return name, token
     if match := re.fullmatch(r"(?:use |settle (?:on|at) )(E_Grid|EOutInv)(?: only)?", text, re.I):
         return "settlement boundary", cited(token.part(match[1]), token)
-    if re.fullmatch(r"(?:(?:service and )?losses (?:are )?(?:already )?included|deduct nothing|no (?:further )?deductions?)", text, re.I):
+    if re.fullmatch(r"(?:(?:service and )?losses (?:are )?(?:already )?included|deduct nothing|no (?:further |additional )?deductions?|"
+                    r"deduct (?:external )?service(?: once (?:each|per) hour)?)", text, re.I):
         return "settlement deduction", token
     for label in sorted(TERM_FIELDS | OFFER_NAMES.keys(), key=len, reverse=True):
         if label in PROVENANCE:
@@ -89,13 +127,16 @@ def clause(name, token):
 
 
 def commercial(book, token, field, value, axis="project"):
-    if field in ("issue_date", "valid_until", "valuation_date"):
+    if field in ("issue_date", "valid_until", "valuation_date", "effective_date"):
+        if re.fullmatch(r"\d{4}/\d{2}/\d{2}", value):
+            value = value.replace("/", "-")
         require(re.fullmatch(r"\d{4}-\d{2}-\d{2}", value) and date.fromisoformat(value).isoformat() == value,
                 "expected ISO date")
     book.add(token, field, value, "declared", "commercial", book.project, axis)
 
 
 def _denomination(text):
+    text = re.sub(r"(?<![\d.,])\d{1,3}(?:,\d{3})+(?=\.\d+|\s|$)", lambda match: match[0].replace(",", ""), text)
     match = re.fullmatch(r"([A-Z]{3})\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+))(.*)", text)
     if match:
         text = f"{match[2]} {match[1]}{match[3]}"
@@ -103,10 +144,17 @@ def _denomination(text):
 
 
 def amount(token, annual, currency=None):
-    match = NUMBER.fullmatch(_denomination(token.value))
+    text = token.value
+    if text.startswith("(") and text.endswith(")"):
+        text = _denomination(text[1:-1].strip())
+        require(not text.startswith(("+", "-")), "ambiguous amount sign")
+        text = "-" + text
+    match = NUMBER.fullmatch(_denomination(text))
     require(match, "invalid monetary amount")
     unit = match[2] or currency or ""
-    if annual and re.fullmatch(r"[A-Z]{3}", unit) and re.search(r"\b(?:annual|yearly)[ _]", token.locator, re.I):
+    if currency and unit.startswith("/"):
+        unit = currency + unit
+    if annual and re.fullmatch(r"[A-Z]{3}", unit) and re.search(r"(?:^|[ =|_-])(?:annual|yearly)[ _-]", token.locator, re.I):
         unit += "/year"
     pattern = r"([A-Z]{3})/(?:year|yr|a)" if annual else r"([A-Z]{3})"
     parsed = re.fullmatch(pattern, unit)
@@ -114,26 +162,31 @@ def amount(token, annual, currency=None):
     return scaled(match[1], "1"), parsed[1]
 
 
-def _offer_item(book, field, token, unit, option, currency):
+def _offer_item(book, field, token, unit, option, currency, context):
     axis = column(option)
-    evidence = cited(token, option, currency)
+    evidence = cited(token, option, *(basis for basis in context if basis is not token))
     if field in COSTS:
-        annual = field == "annual_opex"
-        value, iso = amount(unit_value(token, unit), annual, currency.value if currency else None)
+        annual = field in {"annual_opex", "incremental_opex"}
+        value, iso = amount(unit_value(token.part(_denomination(token.value)), unit), annual, currency.value if currency else None)
         if not currency:
             commercial(book, evidence, "currency", iso, axis)
     else:
-        require(not unit or field == "degradation", "incompatible_units")
+        require(not unit or field in PERCENTAGES, "incompatible_units")
         if field in ("module", "inverter"):
             require(token.key not in {"none", "unknown", "tbd", "n/a"}, "missing equipment model")
-            book.add(evidence, "equipment", token.value, "declared", field, book.project, axis)
-            return
-        if field == "reference_candidate":
+            book.add(cited(token, option), "equipment", token.value, "declared", field, book.project, axis)
             return
         value = token.key if field == "offer_status" else token.value
-        if field == "offer_status" and value in {"binding", "firm and binding", "binding offer", "firm offer"}:
-            value = "firm"
-        if field == "degradation":
+        if field == "offer_status":
+            if value in {"binding", "firm and binding", "binding offer", "firm offer", "firm quote", "fixed and firm",
+                         "firm quotation", "binding quotation"}:
+                value = "firm"
+            elif value in {"indicative only", "estimate", "budgetary", "non binding", "nonbinding", "provisional", "budgetary quotation"}:
+                value = "indicative"
+        if field == "quote_id":
+            require(token.key not in {"unknown", "none", "tbd", "n/a"} and re.fullmatch(r"[\w][\w./-]*", value),
+                    "expected one quote identifier")
+        if field in PERCENTAGES:
             value = fraction(unit_value(token, unit))
     commercial(book, evidence, field, value, axis)
 
@@ -141,26 +194,42 @@ def _offer_item(book, field, token, unit, option, currency):
 def _offer_rows(book, text):
     prefix, body = table_parts(text)
     if body:
-        defaults = {name for name, field in OFFER_NAMES.items() if field in {
-            "option", "currency", "issue_date", "valid_until", "offer_status", "reference_candidate", "plane"}}
-        yield from table(text, OFFER_NAMES, book=book, titles=OFFER_TITLES, defaults=defaults)
+        defaults = {name for name, field in OFFER_NAMES.items() if field in QUOTE_TERMS | PERCENTAGES | {
+            "option", "reference_candidate", "plane"}}
+        entries = tuple(labels(prefix))
+        for row in table(text, OFFER_NAMES, book=book, titles=OFFER_TITLES, defaults=defaults):
+            yield _title_status(row, entries)
         return
     entries = tuple(clause(name, token) for name, token in labels(prefix))
-    validate_scope(entries, book.project)
+    validate_scope([(name, token) for name, token in entries if name not in OFFER_NAMES or name in PROJECT], book.project)
     reject_unknown(book, entries, set(OFFER_NAMES), OFFER_TITLES)
     row, defaults = {}, {}
     for name, token in entries:
-        if name in OFFER_NAMES and name not in PROVENANCE:
+        if name in OFFER_NAMES and name not in PROJECT:
             field = OFFER_NAMES[name]
             if field == "option":
                 if field in row:
-                    yield row
+                    yield _title_status(row, entries)
                     row = defaults.copy()
                 else:
                     defaults = row.copy()
             require(field not in row, "duplicate offer field at " + token.locator)
             row[field] = (token, "")
-    yield row
+    yield _title_status(row, entries)
+
+
+def _title_status(row, entries):
+    titles = {"firm quotation": "firm", "binding quotation": "firm", "budgetary quotation": "indicative"}
+    for name, token in entries:
+        if not name and token.key in titles:
+            status = titles[token.key]
+            if "offer_status" in row:
+                stated = row["offer_status"][0].key
+                allowed = {"firm", "binding", "firm and binding"} if status == "firm" else {"indicative", "budgetary"}
+                require(stated in allowed, "commercial: contradictory quotation status at " + token.locator)
+            else:
+                row["offer_status"] = (token, "")
+    return row
 
 
 def _replacements(facts):
@@ -189,8 +258,19 @@ def _locked(text, subject):
 
 
 def replacements(facts):
-    for axis, field, proof in _replacements(facts):
-        yield axis, field
+    facts = tuple(facts)
+    permissions = {(axis, field) for axis, field, proof in _replacements(facts)}
+    scoped = {(fact.model_column, fact.applicability): fact.normalized for fact in survey.overrides(facts)}
+    for axis, plane in scoped:
+        if (axis, "geometry") not in permissions:
+            for fact in facts:
+                if fact.field == "geometry" and fact.model_column == axis:
+                    common = {item.normalized for item in facts if item.field == "geometry"
+                              and item.model_column == "project" and item.applicability == fact.applicability}
+                    require(fact.normalized in common or scoped.get((axis, fact.applicability)) == fact.normalized,
+                            "unapproved geometry outside signed plane scope at " + fact.locator)
+            permissions.add((axis, "geometry"))
+    yield from sorted(permissions)
 
 
 def _reference(fact):
@@ -240,6 +320,9 @@ def _geometry(book, row, facts, option):
     if normalized != base.normalized:
         proofs = [fact for candidate, subject, fact in _replacements(facts)
                   if candidate == axis and subject == "geometry" and fact.applicability == book.project]
+        if any(fact.field == "authorization" and fact.applicability == book.project for fact in facts):
+            proofs.extend(fact for fact in survey.overrides(facts) if fact.model_column == axis
+                          and fact.applicability == base.applicability and fact.normalized == normalized)
         require(base.model_column == "project" and proofs, "offer conflicts with survey geometry at " + _reference(base).locator)
     raw = Token("; ".join(token.text for token in tokens), tokens[0].locator)
     evidence = cited(raw, option, row.get("plane", (None, ""))[0], *tokens, *map(_reference, sources + proofs))
@@ -271,16 +354,34 @@ def _axes(book, row, reference):
     if "project" in row:
         require(row["project"][0].value == book.project, "project_scope_mismatch at " + row["project"][0].locator)
     base = row.get("reference_candidate", (None, ""))[0]
-    if base and base.value != reference:
+    if base and base.value and base.value != reference:
         book.issue(base, "commercial: offer reference differs from signed reference")
     currency = row.get("currency", (None, ""))[0]
     return option, base, currency if currency and currency.value else None
 
 
+def _objective(facts):
+    values = {fact.normalized for fact in facts if fact.field == "objective" and fact.condition == "approved"}
+    return next(iter(values)) if len(values) == 1 else None
+
+
+def _delta_context(field, row, reference, base, facts):
+    whole = row.get(DELTA_BASIS[field])
+    require(base or whole and whole[0].value, "identify the quote reference for a delta-only price")
+    require(reference and (not base or base.value == reference), "signed cost reference required")
+    signed = [fact for fact in facts if fact.field == "reference_candidate"]
+    require(all(fact.normalized == reference for fact in signed), "conflicting signed cost reference")
+    return tuple(_reference(fact) for fact in sorted(signed, key=lambda fact: fact.fact_id))
+
+
 def offers(book, text, reference, *, facts=()):
+    facts = tuple(facts)
+    owner = [fact for fact in facts if fact.scope == "project" and fact.applicability == book.project]
+    physical = _objective(owner) == "E_Grid"
     for row in _offer_rows(book, text):
         option, base, currency = _axes(book, row, reference)
         _physical(book, row, facts, option)
+        context = tuple(token for field, (token, unit) in row.items() if field in QUOTE_TERMS | {"reference_candidate"})
         for field, (token, unit) in row.items():
             if field in PHYSICAL:
                 continue
@@ -290,12 +391,15 @@ def offers(book, text, reference, *, facts=()):
                 book.issue(token, "unknown_offer_column: " + field)
                 continue
             if not token.value:
+                if field in COSTS or physical and field in QUOTE_TERMS | PERCENTAGES:
+                    continue
                 book.issue(token, "missing equipment" if field in ("module", "inverter") else "commercial: missing_value")
                 continue
             try:
-                if field == "incremental_cost":
-                    require(reference and (not base or base.value == reference), "signed cost reference required")
-                _offer_item(book, field, token, unit, option, currency)
+                evidence = context
+                if field in DELTA_BASIS:
+                    evidence += _delta_context(field, row, reference, base, owner)
+                _offer_item(book, field, token, unit, option, currency, evidence)
             except ValueError as error:
                 book.issue(token, ("" if field in {"module", "inverter"} else "commercial: ") + str(error))
 
@@ -308,21 +412,32 @@ def _hours(start, end):
     return f":h{first}-{last}"
 
 
+def _intervals(text):
+    return re.sub(rf"\[\s*{HOUR}\s*,\s*{HOUR}\s*\)", r"\1-\2", text)
+
+
 def _window(text):
-    match = re.fullmatch(WINDOW, text, re.I)
+    match = re.fullmatch(WINDOW, _intervals(text), re.I)
     require(match, "invalid tariff window")
     return _hours(*match.groups())
 
 
 def _rate_band(text, band):
-    match = re.fullmatch(rf"(?:from )?{WINDOW}\s*[:=,]?\s+(.+)", text, re.I)
+    text = _intervals(text)
+    match = re.fullmatch(rf"(?:from |during )?{WINDOW}\s*[:=,]?\s+(?:at )?(.+)", text, re.I)
     if match:
         require(":h" not in band, "ambiguous tariff window")
         return match[3], band + _hours(match[1], match[2])
-    match = re.fullmatch(rf"(.+?)\s+(?:from |during |for )?\(?{WINDOW}\)?", text, re.I)
+    match = re.fullmatch(rf"(.+?)\s+(?:from |during |for )?{WINDOW}", text, re.I)
+    if not match:
+        match = re.fullmatch(rf"(.+?)\s+\({WINDOW}\)", text, re.I)
     if match:
         require(":h" not in band, "ambiguous tariff window")
         return match[1], band + _hours(match[2], match[3])
+    flat = re.fullmatch(r"(?:flat(?: rate)?(?: of)? |all hours[: ]+)(.+)|(.+?) (?:flat|all hours|at all times)", text, re.I)
+    if flat:
+        require(":h" not in band, "flat rate with tariff window")
+        text = flat[1] or flat[2]
     return text, band
 
 
@@ -331,17 +446,17 @@ def _price(book, token, direction, band="", unit="", currency=None):
     text, band = _rate_band(token.value, band)
     match = NUMBER.fullmatch(_denomination(unit_value(token.part(text), unit).value))
     require(match, "invalid energy rate")
-    units = currency.value + match[2] if currency and match[2].startswith("/") else match[2]
-    price = re.fullmatch(r"([A-Z]{3})/(kWh|MWh|Wh)", units)
-    require(price, "incompatible_units: require ISO currency per unit energy")
-    require(not currency or currency.value == price[1], "conflicting invoice currency")
-    value = scaled(match[1], {"Wh": "1000", "kWh": "1", "MWh": ".001"}[price[2]])
-    require(value >= 0, "negative tariff not supported")
-    commercial(book, cited(token, currency), "tariff", value, f"tariff:{direction}{band}:{price[1]}")
+    value, iso = pricing.energy_price(match[1], match[2], currency.value if currency else None)
+    commercial(book, cited(token, currency), "tariff", value, f"tariff:{direction}{band}:{iso}")
 
 
 def _band(row):
     band = ""
+    for field, (token, unit) in row.items():
+        if field in ("import", "export", "rate"):
+            continue
+        allowed = {"start": {"h", "inclusive"}, "end": {"h", "exclusive"}}
+        require(not unit or unit.casefold() in allowed.get(field, set()), "ambiguous tariff endpoint or axis unit at " + token.locator)
     if "month" in row:
         month = row["month"][0].value
         if month.casefold() not in ("all", "annual"):
@@ -350,9 +465,12 @@ def _band(row):
     if "start" in row or "end" in row:
         require("start" in row and "end" in row, "incomplete tariff hours")
         require("window" not in row, "ambiguous tariff window")
-        band += _hours(row["start"][0].value, row["end"][0].value)
+        start, end = row["start"][0].value, row["end"][0].value
+        band += _hours(start, end)
     elif "window" in row:
-        band += _window(row["window"][0].value)
+        window = row["window"][0]
+        if window.key not in ("flat", "all", "all hours"):
+            band += _window(window.value)
     return band
 
 
@@ -360,6 +478,8 @@ def rates(book, text):
     aliases = {"start hour": "start", "end hour": "end", "price": "rate", "energy rate": "rate",
                "unit rate": "rate", "unit price": "rate", "tou window": "window", "time window": "window",
                "start time": "start", "end time": "end", "from": "start", "to": "end",
+               "start inclusive": "start", "end exclusive": "end", "from inclusive": "start", "to exclusive": "end",
+               "interval": "window", "hours": "window", "flow": "direction", "meter direction": "direction",
                **RATES, **dict.fromkeys(PROJECT, "project")}
     prefix, body = table_parts(text)
     entries = tuple(clause(name, token) for name, token in labels(prefix))
@@ -379,7 +499,7 @@ def rates(book, text):
             band = _band(row)
             if "direction" in row:
                 require("rate" in row and not row.keys() & {"import", "export"}, "ambiguous tariff direction")
-                prices = [(row["direction"][0].key, row["rate"])]
+                prices = [(RATES.get(row["direction"][0].key), row["rate"])]
             else:
                 prices = [(name, row[name]) for name in ("import", "export") if name in row]
                 require(prices and "rate" not in row, "missing tariff direction")
@@ -402,20 +522,37 @@ def _axis(entries):
     return f"account={identifier(account.value)}|period={year[1]}", account, period
 
 
-def _boundary(token):
-    if re.fullmatch(r"(?:grid injection |grid export |revenue meter )?\(?e grid\)?(?: only| at (?:the )?revenue meter)?", token.key):
-        return "E_Grid"
-    if re.fullmatch(r"(?:inverter output )?\(?eoutinv\)?(?: only)?", token.key):
-        return "EOutInv"
-    raise ValueError("invalid settlement boundary")
-
-
 def _deduction(token):
-    if re.fullmatch(r"(?:(?:service and )?losses (?:are )?)?(?:already )?included|deduct nothing|no (?:further )?deductions?", token.key):
-        return "included"
-    if token.key in {"excluded", "not included", "external", "deduct external service", "deduct once each hour"}:
-        return "deduct_external_service" if token.key == "deduct external service" else token.value
-    raise ValueError("clarify settlement deductions and inclusions")
+    if token.key in {"excluded", "not included", "external", "deduct once each hour"}:
+        return token.value
+    return pricing.deduction(token.key)
+
+
+def _prose_rates(book, name, token, currency, window):
+    band = _window(window.value) if window else ""
+    parts = re.split(r",\s+(?=(?:from\s+)?\d{1,2}(?::\d\d)?\s*(?:[-–—]|to\b))", token.value, flags=re.I)
+    remainder = re.fullmatch(r"(.+?)(?:,\s*|\s+and\s+)(?:otherwise|(?:at |for )?all other hours)\s*[:=]?\s*(.+)",
+                             parts[-1], re.I)
+    if remainder:
+        parts[-1] = remainder[1]
+    windows = []
+    for part in parts:
+        price, interval = _rate_band(part, band)
+        require(not name.startswith("flat ") or not interval, "flat rate with tariff window")
+        if remainder:
+            require(interval and not window, "specify tariff windows before remaining hours")
+            windows.append(tuple(map(int, interval.removeprefix(":h").split("-"))))
+        _price(book, cited(token.part(price), token, window), RATES[name], interval, currency=currency)
+    if not remainder:
+        return
+    cursor = 0
+    require(sum(end - start for start, end in windows) < 24, "no remaining tariff hours")
+    for start, end in sorted(windows) + [(24, 24)]:
+        require(cursor <= start, "overlapping tariff windows")
+        if cursor < start:
+            rate = cited(token.part(remainder[2]), token)
+            _price(book, rate, RATES[name], f":h{cursor}-{start}", currency=currency)
+        cursor = end
 
 
 def terms(book, entries, *, has_table=False):
@@ -431,11 +568,10 @@ def terms(book, entries, *, has_table=False):
     for name, token in entries:
         try:
             if name in RATES:
-                band = _window(window.value) if window else ""
-                _price(book, cited(token, window), RATES[name], band, currency=currency)
+                _prose_rates(book, name, token, currency, window)
             if name in SETTLEMENT:
                 axis, account, period = _axis(entries)
-                value = _boundary(token) if name in BOUNDARY else _deduction(token)
+                value = pricing.boundary(token.key) if name in BOUNDARY else _deduction(token)
                 commercial(book, cited(token, account, period), SETTLEMENT[name], value, axis)
         except ValueError as error:
             book.issue(token, "commercial: " + str(error))
@@ -448,25 +584,94 @@ def _unique(group, field):
     return None
 
 
-def _cost_checks(axis, group, baseline, valuation):
-    issued, expires = _unique(group, "issue_date"), _unique(group, "valid_until")
-    if issued and expires and issued > expires:
-        yield "commercial: invalid offer validity window for " + axis
-    elif valuation and (issued and valuation < issued or expires and valuation > expires):
-        yield "commercial: valuation outside offer validity for " + axis
-    full, delta = _unique(group, "capital_cost"), _unique(group, "incremental_cost")
-    original = _unique(baseline, "capital_cost")
-    if None in (full, delta, original):
+def _locations(facts):
+    return ", ".join(sorted({f"{fact.source_id}:{fact.revision}:{fact.locator}" for fact in facts}))
+
+
+def _validity(axis, group, valuation):
+    issued, effective, expires = (_unique(group, field) for field in ("issue_date", "effective_date", "valid_until"))
+    start = max(issued or "", effective or "")
+    dates = [fact for field in ("issue_date", "effective_date", "valid_until") for fact in group.get(field, ())]
+    if expires and start > expires:
+        yield f"commercial: invalid offer validity window for {axis} at " + _locations(dates)
+    elif valuation and (valuation < start or expires and valuation > expires):
+        yield f"commercial: valuation outside offer validity for {axis} at " + _locations(dates)
+
+
+def _quote_checks(axis, group, valuation, objective):
+    sources = defaultdict(set)
+    for field in sorted(QUOTE_TERMS | COSTS | PERCENTAGES):
+        if group.get(field) and _unique(group, field) is None:
+            yield f"commercial: conflicting {field} for {axis} at " + _locations(group[field])
+        if field in COSTS | (QUOTE_TERMS - {"currency"}):
+            for fact in group.get(field, ()):
+                sources[fact.source_id, fact.revision].add(field)
+    if len(sources) > 1 and any("quote_id" not in fields for fields in sources.values()):
+        yield f"commercial: identify matching quote across sources for {axis}: " + ", ".join(
+            f"{name}:{revision}" for name, revision in sorted(sources))
+    yield from _validity(axis, group, valuation)
+    status = _unique(group, "offer_status")
+    if objective != "E_Grid" and status and status != "firm":
+        yield f"commercial: {status} offer for {axis} at " + _locations(group["offer_status"])
+
+
+def _cost_checks(axis, group, baseline, valuation, objective):
+    yield from _quote_checks(axis, group, valuation, objective)
+    currency, original_currency = _unique(group, "currency"), _unique(baseline, "currency")
+    if currency and original_currency and currency != original_currency and COSTS & group.keys():
+        yield f"commercial: different cost currencies for {axis} at " + _locations(group["currency"] + baseline["currency"])
         return
-    currency = _unique(group, "currency")
-    if not currency or currency != _unique(baseline, "currency"):
-        yield "commercial: different cost currencies for " + axis
-    elif Decimal(str(full)) - Decimal(str(original)) != Decimal(str(delta)):
-        proof = group["incremental_cost"][0]
-        yield f"commercial: incremental cost mismatch for {axis} at {proof.source_id}:{proof.locator}"
+    for whole, increment, label in (("capital_cost", "incremental_cost", "cost"), ("annual_opex", "incremental_opex", "opex")):
+        full, delta, original = _unique(group, whole), _unique(group, increment), _unique(baseline, whole)
+        if delta is None:
+            continue
+        if group is baseline and delta != 0:
+            yield f"commercial: nonzero reference incremental {label} for {axis} at " + _locations(group[increment])
+        elif full is not None and original is not None:
+            if not currency or not original_currency:
+                yield "commercial: specify cost currencies for " + axis
+            elif Decimal(str(full)) - Decimal(str(original)) != Decimal(str(delta)):
+                sources = group[increment] + group[whole] + baseline[whole]
+                yield f"commercial: incremental {label} mismatch for {axis} at " + _locations(sources)
 
 
-def disputes(facts):
+def _window_disputes(rows, annual):
+    affected = defaultdict(list)
+    for month in range(1, 13):
+        windows = {(start, end, fact.normalized) for period, start, end, iso, fact in rows
+                   if period is None or int(period) == month}
+        cursor = 0 if annual else None
+        for start, end, value in sorted(windows):
+            if cursor is not None and start != cursor:
+                affected["overlapping" if start < cursor else "incomplete"].append(month)
+                break
+            cursor = end
+        else:
+            if annual and cursor != 24:
+                affected["incomplete"].append(month)
+    return affected
+
+
+def _tariff_checks(facts, objective):
+    prices = defaultdict(list)
+    for fact in facts:
+        if fact.field != "tariff":
+            continue
+        match = re.fullmatch(r"tariff:(import|export)(?::m(\d+))?(?::h(\d+)-(\d+))?:([A-Z]{3})", fact.model_column)
+        if match:
+            prices[match[1]].append((match[2], int(match[3] or 0), int(match[4] or 24), match[5], fact))
+    currencies = {iso for rows in prices.values() for month, start, end, iso, fact in rows}
+    if len(currencies) > 1:
+        yield "commercial: conflicting tariff currencies at " + _locations(row[-1] for rows in prices.values() for row in rows)
+    for direction, rows in sorted(prices.items()):
+        annual = objective in {"year1_revenue", "incremental_npv"} or any(row[0] is None for row in rows)
+        for error, months in _window_disputes(rows, annual).items():
+            yield f"commercial: {error} {direction} tariff hours in months {months} at " + _locations(row[-1] for row in rows)
+
+
+def _project_disputes(facts):
+    objective = _objective(facts)
+    yield from _tariff_checks(facts, objective)
     groups = defaultdict(lambda: defaultdict(list))
     for fact in facts:
         if fact.model_column == "project" or fact.model_column.startswith("candidate="):
@@ -474,5 +679,14 @@ def disputes(facts):
     common = groups["project"]
     reference = _unique(common, "reference_candidate")
     baseline = groups.get("candidate=" + reference, {}) if reference else {}
-    for axis, group in groups.items():
-        yield from _cost_checks(axis, group, baseline, _unique(common, "valuation_date"))
+    for axis, group in sorted(groups.items()):
+        yield from _cost_checks(axis, group, baseline, _unique(common, "valuation_date"), objective)
+
+
+def disputes(facts):
+    projects = defaultdict(list)
+    for fact in facts:
+        if fact.scope in {"commercial", "project"}:
+            projects[fact.applicability].append(fact)
+    for project in sorted(projects):
+        yield from _project_disputes(projects[project])
