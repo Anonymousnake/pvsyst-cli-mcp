@@ -9,7 +9,7 @@ import json
 import re
 
 from .. import domain
-from . import authority, circuits, offers, station, survey
+from . import authority, circuits, equipment, offers, sheets, station, survey
 from .extract import extract
 from .sheets import PROJECT, PROVENANCE, REVISION, heading, identifier, labels, one, table_parts, validate_scope
 from .station import Station
@@ -18,7 +18,7 @@ from .tokens import Evidence, Token, cited, key
 from .weather import weather_header
 
 
-SHEETS = {"authority", "grid_permit", "survey", "settlement", "station", "site", "equipment", "composite"}
+SHEETS = {"authority", "grid_permit", "survey", "settlement", "station", "site", "equipment", "certificate", "composite"}
 RECORD_TITLES = {"project record", "site record", "project information"}
 REGISTERS = {"installed", "proposal", "circuits"}
 TYPED_HEADER = ["string", "plane", "module", "count", "inverter", "mppt"]
@@ -74,6 +74,10 @@ def _clauses(text):
 def _title(token):
     if kind := authority.title_kind(token):
         return kind
+    if token.key in offers.OFFER_TITLES:
+        return "offers"
+    if equipment.certificate_title(token):
+        return "certificate"
     if offers.settlement_title(token):
         return "settlement"
     if survey.equipment_title(token):
@@ -85,7 +89,7 @@ def _title(token):
     return None
 
 
-def _owners(name, token):
+def _owners(name, token, quoted):
     if name in PROJECT | REVISION:
         return set()
     if name in station.SITE:
@@ -95,8 +99,12 @@ def _owners(name, token):
         return {title} if title else set()
     fields = {"authority": authority.OWNER_FIELDS, "grid_permit": authority.GRID_FIELDS,
               "settlement": offers.TERM_FIELDS, "survey": survey.KNOWN,
-              "equipment": survey.EQUIPMENT, "station": station.FIELDS}
-    return {kind for kind, names in fields.items() if name in names}
+              "equipment": survey.EQUIPMENT, "station": station.FIELDS,
+              "certificate": equipment.CERTIFICATE_FIELDS}
+    owners = {kind for kind, names in fields.items() if name in names}
+    if quoted and name in offers.OFFER_NAMES:
+        owners.add("offers")
+    return owners
 
 
 def _target(name, kinds, present, current, section):
@@ -104,21 +112,27 @@ def _target(name, kinds, present, current, section):
         return "station" if "station" in present else "site"
     if section == "record" and name in authority.DETAILS and present & {"authority", "grid_permit"}:
         return current if current in kinds and current in {"equipment", "survey", "settlement"} else None
-    if name in authority.SIGNATURE and (section or len(present) > 1):
-        if current in kinds and current != section:
-            return None
-        return section if section in kinds else None
+    if name in authority.SIGNATURE | {"issuer"} and section:
+        if section in kinds or section in {"certificate", "settlement", "equipment", "survey", "offers"} and name in PROVENANCE:
+            return section
+        return None
+    if section in kinds:
+        return section
     if current in kinds:
         return current
     eligible = kinds & present
     if len(eligible) == 1:
         return next(iter(eligible))
+    if not eligible and kinds == {"equipment", "certificate"}:
+        return "equipment"
     return None
 
 
 def _partition(entries):
-    choices = [_owners(name, token) for name, token in entries]
-    present = {next(iter(kinds)) for kinds in choices if len(kinds) == 1}
+    quoted = any(not name and token.key in offers.OFFER_TITLES for name, token in entries)
+    choices = [_owners(name, token, quoted) for name, token in entries]
+    present = {next(iter(kinds)) for (name, token), kinds in zip(entries, choices)
+               if len(kinds) == 1 and name not in PROVENANCE}
     sections = {}
     issues = []
     current = section = None
@@ -128,31 +142,52 @@ def _partition(entries):
         if not name and token.key in RECORD_TITLES:
             current, section = None, "record"
             continue
-        if not kinds and name in PROVENANCE:
-            sections[index] = current
+        if name in PROVENANCE and not kinds:
+            sections[index] = section or current
             continue
         kind = _target(name, kinds, present, current, section)
         if not kind:
+            if name in PROVENANCE and name not in authority.SIGNATURE:
+                sections[index] = section or current
+                continue
+            if not kinds and not sheets.material(name, token):
+                continue
             reason = "ambiguous_material_clause" if kinds else "unknown_material_clause"
             issues.append((token, reason + ": clarify " + (name or token.value)))
             continue
         if not name:
             section = kind
         sections[index] = kind
-        current = kind
+        if name not in station.SITE | PROVENANCE:
+            current = kind
+    return _sections(entries, sections, present), issues
+
+
+def _sections(entries, sections, present):
     facets = {}
     for kind in dict.fromkeys(sections.values()):
-        if kind:
+        if kind and kind != "record":
             facets[kind] = tuple(entry for index, entry in enumerate(entries)
-                                 if entry[0] in PROJECT | REVISION or sections.get(index) == kind)
-    return facets, issues
+                                 if entry[0] in PROJECT | REVISION or sections.get(index) == kind
+                                 or _shared(entry[0], sections.get(index), kind, present))
+    return facets
+
+
+def _shared(name, section, kind, present):
+    if section is not None or name not in PROVENANCE or name in authority.SIGNATURE:
+        return False
+    if name == "issuer" or name in authority.DETAILS:
+        roles = present & {"authority", "grid_permit", "settlement", "certificate", "offers"}
+        return roles == {kind}
+    return True
 
 
 def _sheet_kind(entries):
     if all(name in station.SITE for name, token in entries):
         return None
-    if any((not name and token.key in offers.OFFER_TITLES) or offers.OFFER_NAMES.get(name) in offers.COSTS
-           for name, token in entries):
+    headings = {_title(token) for name, token in entries if not name} - {None}
+    if not headings - {"offers"} and ("offers" in headings or any(offers.OFFER_NAMES.get(name) in offers.COSTS
+                                                                for name, token in entries)):
         return "offers"
     facets, _ = _partition(entries)
     return "composite" if len(facets) > 1 else next(iter(facets), None)
@@ -165,7 +200,7 @@ def _table_kind(text, header, legends):
     names = {heading(token)[0] for token in header}
     columns = {circuits.ALIASES.get(name, name) for name in names}
     if {"string", "inverter"} <= columns and columns & {"plane", "mppt", "terminal"}:
-        return circuits.role(text)
+        return "circuits"
     if names & (set(offers.RATES) | {"direction", "import", "export", "rate", "energy rate"}):
         return "tariff"
     fields = {offers.OFFER_NAMES.get(name) for name in names}
@@ -229,13 +264,22 @@ def _legend_headers(documents):
     return headers
 
 
-def _circuits(item, book):
+def _purpose(facts):
+    actions = {"as_built": r"as[ -]?built|reconstruct\w*|model (?:the )?(?:existing|installed) (?:plant|array|system)",
+               "design": r"design\w*|new build|proposed (?:plant|array|system)",
+               "revision": r"revis\w*|retrofit\w*|repower\w*|amend\w*"}
+    purposes = {purpose for fact in facts if fact.field == "authorization" and fact.condition == "approved"
+                for purpose, pattern in actions.items() if re.search(rf"\b(?:{pattern})\b", fact.normalized, re.I)}
+    return next(iter(purposes)) if len(purposes) == 1 else None
+
+
+def _circuits(item, book, purpose):
     text = _decode(item)
     if item.kind != "circuits" and next(csv.reader(StringIO(text)), []) == TYPED_HEADER:
         topology, batch = _register(item.data, book.source, book.project, item.kind == "installed")
         book.facts.extend(batch.facts)
         return (("project", topology, (), item.name),)
-    return tuple((*group, item.name) for group in circuits.register(book, text, item.kind))
+    return tuple((*group, item.name) for group in circuits.register(book, text, item.kind, purpose=purpose))
 
 
 def _select(groups, candidate_id, overrides):
@@ -248,23 +292,25 @@ def _select(groups, candidate_id, overrides):
         matches = specific + common
     domain.require(all(members == matches[0][1] and topology.strings == matches[0][0].strings
                        for topology, members in matches), "ambiguous register for " + axis)
-    return matches[0][0]
+    return matches[0]
 
 
 def _register_dimensions(axis, registers, overrides):
     specific = any(name == axis for name, topology, members, source in registers)
     include_common = not specific or (axis, "register") not in overrides
-    seen = set()
+    locations = defaultdict(list)
     for name, topology, members, source in registers:
         if name != axis and not (name == "project" and include_common):
+            continue
+        if name == "project" and (axis, "geometry") in overrides:
             continue
         for circuit in members:
             plane = circuit.assignment.plane_id
             for field, value, token in circuit.geometry:
                 claim = source, plane, field, value
-                if claim not in seen:
-                    seen.add(claim)
-                    yield plane, field, value, source + ":" + token.locator.partition(" | ")[0]
+                locations[claim].append(token.locator.partition(" | ")[0])
+    for (source, plane, field, value), locators in locations.items():
+        yield plane, field, value, source + ":" + ", ".join(dict.fromkeys(locators))
 
 
 def _compare_geometry(axis, registers, planes, overrides):
@@ -326,15 +372,14 @@ def _facets(item, scope):
 def _matches(item, kind):
     if item.kind == kind:
         return True
-    if item.kind == "composite" and kind in SHEETS:
+    if item.kind == "composite" and kind in SHEETS | {"offers"}:
         facets, _ = _partition(tuple(_clauses(_decode(item))))
         return kind in facets
     return False
 
 
 def _station_entries(item, scope):
-    facets, issues = _facets(item, scope)
-    domain.require(not issues, "; ".join(f"{code} at {token.locator}" for token, code in issues))
+    facets, _ = _facets(item, scope)
     return facets["station"]
 
 
@@ -357,6 +402,20 @@ class Inspection:
         facts = tuple(sorted(self.batch.facts, key=lambda fact: fact.fact_id))
         return domain.fingerprint("evidence", 1, self.batch.sources, facts, (), self.batch.diagnostics)
 
+    @property
+    def conflicts(self):
+        grid = [item for item in self.batch.facts if item.field in ("export_limit", "controller_limit", "approved_capacity")]
+        conflicts = list(authority.grid_conflicts(self.batch.facts)) if len(grid) > 1 else []
+        for field in ("authorization", "start_limit", "objective", "reference_candidate", "site"):
+            claims = [fact for fact in self.batch.facts if fact.field == field and fact.applicability == self.scope]
+            if len({fact.normalized for fact in claims}) > 1:
+                ids = tuple(sorted(fact.fact_id for fact in claims))
+                conflicts.append(domain.ConflictRecord(domain.fingerprint("document-conflict", field, ids),
+                    "missing_identity" if field in ("site", "authorization") else "safety", ids,
+                    ("launch", "compare", "recommend", "construct", "quote"),
+                    f"Reconcile the conflicting {field} declarations for {self.scope} at source."))
+        return tuple(sorted(conflicts, key=lambda conflict: conflict.conflict_id))
+
     def document(self, kind):
         matches = [item for item in self.documents if _matches(item, kind)]
         domain.require(len(matches) == 1, "missing or ambiguous document: " + kind)
@@ -373,17 +432,26 @@ class Inspection:
         return _observations(self.document("weather"), self.document("station"), self.scope, legends)
 
     def topology(self, installed, *, candidate_id=None):
+        topology, _ = self.register(installed, candidate_id=candidate_id)
+        return topology
+
+    def register(self, installed, *, candidate_id=None):
         kind = "installed" if installed else "proposal"
         groups = []
+        purpose = _purpose(self.batch.facts)
         for item in self.documents:
             if item.kind == kind:
                 book = Evidence(item.source(self.scope), self.scope)
-                groups.extend(_circuits(item, book))
+                groups.extend(_circuits(item, book, purpose))
                 domain.require(not book.diagnostics, "; ".join(book.diagnostics))
-        overrides = set(authority.replacements(self.batch.facts))
+        overrides = set(offers.replacements(self.batch.facts))
         issues = tuple(_geometry_issues(groups, self.batch.facts, overrides))
         domain.require(not issues, "; ".join(issues))
-        return _select(groups, candidate_id, overrides)
+        topology, members = _select(groups, candidate_id, overrides)
+        if members and not installed:
+            routes = tuple(sorted(member.endpoint for member in members))
+            topology = replace(topology, name=domain.fingerprint("proposed-endpoints", topology.name, routes))
+        return topology, members
 
     def assets(self):
         manifest = [(item.name, item.kind, item.revision) for item in self.documents]
@@ -408,12 +476,14 @@ def _facet(kind, item, book, entries):
             book.add(cited(site, one(entries, PROJECT)), "site", site.value, "declared", "project", book.project, "project")
         elif kind == "equipment":
             survey.equipment(book, entries)
+        elif kind == "certificate":
+            equipment.certificate(book, entries)
         else:
             survey.survey(book, entries)
         if before == (len(book.facts), len(book.diagnostics)):
             book.issue(entries[0][1], "no_recognized_fields: " + kind)
     except ValueError as error:
-        book.issue(entries[0][1], f"{item.name}: {kind}: {error}")
+        book.issue(entries[0][1], f"{kind}: {error}")
 
 
 def _legacy(item, book):
@@ -428,26 +498,23 @@ def _legacy(item, book):
     book.diagnostics.extend(batch.diagnostics)
 
 
-def _read(item, book, permits, groups, pending):
-    if item.kind in {"PAN", "OND", "weather", "offers"}:
+def _read(item, book, permits, pending):
+    if item.kind in {"PAN", "OND", "weather", "offers"} | REGISTERS:
         return
     if item.kind == "station" and station.typed(item):
         station.site(item, book.project)
-        return
-    if item.kind in REGISTERS:
-        groups[item.kind].extend(_circuits(item, book))
         return
     if item.kind == "weather_legend":
         station.legend(item, book.project)
         return
     if item.kind in SHEETS:
         facets, issues = _facets(item, book.project)
-        for token, code in issues:
-            book.issue(token, f"{item.name}: {code}")
         if entries := facets.pop("grid_permit", None):
-            _facet("grid_permit", item, book, entries)
-            if book.facts and not book.diagnostics:
-                permits.append((book, entries))
+            grid = Evidence(book.source, book.project)
+            _facet("grid_permit", item, grid, entries)
+            permits.append((book, grid, entries))
+        for token, code in issues:
+            book.issue(token, code)
         pending.extend((kind, item, book, entries) for kind, entries in facets.items())
     elif item.kind == "tariff":
         offers.rates(book, _decode(item))
@@ -455,28 +522,95 @@ def _read(item, book, permits, groups, pending):
         _legacy(item, book)
 
 
-def _bindings(documents, books, permits, groups, pending):
+def _registers(documents, books):
+    groups = defaultdict(list)
+    purpose = _purpose(fact for book in books for fact in book.facts)
+    for index, (item, book) in enumerate(zip(documents, books)):
+        if item.kind not in REGISTERS or book.diagnostics:
+            continue
+        try:
+            if item.kind == "circuits":
+                item = replace(item, kind=circuits.role(_decode(item), purpose=purpose))
+                documents[index] = item
+                book = books[index] = Evidence(item.source(book.project), book.project)
+            groups[item.kind].extend(_circuits(item, book, purpose))
+        except ValueError as error:
+            book.issue(Token("", "document"), str(error))
+    return groups
+
+
+def _survey_overrides(books, facts):
+    if not {"candidate", "authorization", "geometry"} <= {fact.field for fact in facts}:
+        return
+    by_source = {book.source.source_id: book for book in books}
+    derived = tuple(survey.overrides(facts))
+    for fact in derived:
+        domain.require(fact.source_id in by_source and fact.field == "geometry" and fact.model_column.startswith("candidate="),
+                       "unbound geometry override")
+    for fact in derived:
+        by_source[fact.source_id].facts.append(fact)
+
+
+def _offer_section(item, entries):
+    text = _decode(item)
+    lines = text.splitlines()
+    selected = {token.locator for name, token in entries}
+    positions = defaultdict(list)
+    for name, token in _clauses(text):
+        position = re.match(r"line:(\d+)(?::char:(\d+))?", token.locator)
+        domain.require(position, "unlocated commercial section")
+        positions[int(position[1]) - 1].append((int(position[2] or 1) - 1, token.locator in selected))
+    retained = []
+    for index, line in enumerate(lines):
+        spans = positions[index]
+        masked = [" "] * len(line)
+        for (start, keep), (stop, _) in zip(spans, spans[1:] + [(len(line), False)]):
+            if keep:
+                masked[start:stop] = line[start:stop]
+        retained.append("".join(masked))
+    return "\n".join(retained)
+
+
+def _read_offers(documents, books, pending, support, reference):
+    sections = {item.name: entries for kind, item, book, entries in pending if kind == "offers"}
+    for item, book in zip(documents, books):
+        if item.kind != "offers" and item.name not in sections:
+            continue
+        try:
+            text = _decode(item) if item.kind == "offers" else _offer_section(item, sections[item.name])
+            offers.offers(book, text, reference, facts=support)
+            book.batch()
+        except ValueError as error:
+            book.issue(Token("", "document"), str(error))
+
+
+def _bindings(documents, books, permits, pending):
     diagnostics = []
+    issued = [(grid, entries) for book, grid, entries in permits if grid.facts and not grid.diagnostics]
     try:
-        authority.corrections(permits)
+        authority.corrections(issued)
     except ValueError as error:
         diagnostics.append("grid corrections: " + str(error))
+    for book, grid, entries in permits:
+        book.facts.extend(grid.facts)
+        book.diagnostics.extend(grid.diagnostics)
     for facet in pending:
-        _facet(*facet)
+        if facet[0] != "offers":
+            _facet(*facet)
+    groups = _registers(documents, books)
     support = tuple(fact for book in books for fact in book.facts)
     references = {fact.normalized for fact in support if fact.field == "reference_candidate"}
     reference = next(iter(references)) if len(references) == 1 else None
     if len(references) > 1:
         diagnostics.append("conflicting signed reference candidates")
-    for item, book in zip(documents, books):
-        if item.kind == "offers":
-            try:
-                offers.offers(book, _decode(item), reference, facts=support)
-                book.batch()
-            except ValueError as error:
-                book.issue(Token("", "document:" + item.name), str(error))
+    _read_offers(documents, books, pending, support, reference)
     facts = tuple(fact for book in books for fact in book.facts)
-    overrides = set(authority.replacements(facts))
+    try:
+        _survey_overrides(books, facts)
+    except ValueError as error:
+        diagnostics.append("survey override: " + str(error))
+    facts = tuple(fact for book in books for fact in book.facts)
+    overrides = set(offers.replacements(facts))
     diagnostics.extend(authority.disputes(facts, overrides))
     for kind, registers in groups.items():
         diagnostics.extend(_geometry_issues(registers, facts, overrides))
@@ -523,13 +657,13 @@ def inspect_documents(scope: str, documents: tuple[Document, ...]) -> Inspection
     domain.require(all(type(item.data) is bytes and item.data for item in documents), "missing original document")
     legends = _legend_headers(documents)
     originals, books = [], []
-    permits, groups, pending = [], defaultdict(list), []
+    permits, pending = [], []
     for item in sorted(documents, key=lambda item: item.name):
         try:
             item = _classify(item, legends)
         except ValueError as error:
             book = Evidence(item.source(scope), scope)
-            book.issue(Token("", "document:" + item.name), str(error))
+            book.issue(Token("", "document"), str(error))
         else:
             book = Evidence(item.source(scope), scope)
         originals.append(item)
@@ -537,14 +671,15 @@ def inspect_documents(scope: str, documents: tuple[Document, ...]) -> Inspection
         if book.diagnostics:
             continue
         try:
-            _read(item, book, permits, groups, pending)
+            _read(item, book, permits, pending)
         except ValueError as error:
-            book.issue(Token("", "document:" + item.name), str(error))
+            book.issue(Token("", "document"), str(error))
+    diagnostics = _bindings(originals, books, permits, pending)
     ordered = tuple(originals)
-    diagnostics = _bindings(ordered, books, permits, groups, pending)
     diagnostics.extend(_weather_checks(scope, ordered, books, pending))
-    diagnostics.extend(issue for book in books for issue in book.diagnostics)
+    diagnostics.extend(issue if book.source.source_id in issue else f"{issue} [{book.source.source_id}]"
+                       for book in books for issue in book.diagnostics)
     facts = tuple(fact for book in books for fact in book.facts)
     diagnostics.extend(offers.disputes(facts))
-    batch = domain.ExtractionBatch(tuple(book.source for book in books), facts, tuple(diagnostics))
+    batch = domain.ExtractionBatch(tuple(book.source for book in books), facts, tuple(dict.fromkeys(diagnostics)))
     return Inspection(scope, ordered, batch)

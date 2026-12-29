@@ -13,7 +13,7 @@ from ..domain.values import Value, finite_number, require
 from .electrical import validate_electrical
 from .ground import GroundOptions, plan_ground_layout
 from .reconcile import ReconciliationIntent, reconcile
-from .roof import RoofOptions, plan_roof_layout, validate_roof_revision
+from .roof import RoofOptions, plan_roof_layout, roof_holds, validate_roof_revision
 from .wiring import propose_wiring
 
 
@@ -102,23 +102,22 @@ def _plane(batch, geometry, field, quantity, candidate_id):
     plane_id = geometry.applicability
     section = fact(batch, "roof_section", optional=True, candidate_id=candidate_id,
                    applicability=plane_id, revision=geometry.revision)
+    if field.family == "fixed_ground":
+        require(not section, "unexpected roof authority")
+        return domain.Plane(plane_id, field.tilt_deg, field.azimuth_deg, quantity, geometry.fact_id)
     study = fact(batch, "study_only_authority", optional=True, candidate_id=candidate_id,
                  applicability=plane_id, revision=geometry.revision)
-    require(not (study and section), "conflicting roof authority for " + plane_id)
-    authority = study or section
+    authority = section or study
     return domain.Plane(plane_id, field.tilt_deg, field.azimuth_deg, quantity, geometry.fact_id,
                         authority.fact_id if authority else None)
 
 
 def _inventory(batch, topology, candidate_id):
     counts = Counter()
-    trackers = defaultdict(dict)
+    trackers = defaultdict(set)
     for string in topology.strings:
         counts[string.plane_id] += string.module_count
-        ports = trackers[string.inverter_id]
-        circuit = (string.plane_id, string.module_model, string.module_count)
-        require(ports.setdefault(string.mppt, circuit) == circuit,
-                "hard_infeasible: different planes or string lengths require independent MPPTs")
+        trackers[string.inverter_id].add(string.mppt)
     for ports in trackers.values():
         require(sorted(ports) == list(range(1, len(ports) + 1)), "cannot renumber sparse physical MPPTs")
     geometry = _geometries(batch, candidate_id)
@@ -154,7 +153,7 @@ def _mandate(batch, scope, purpose, candidate_id, authority_id):
     owner = min(owners, key=lambda item: item.fact_id)
     actions = {"as_built": r"as[ -]?built|reconstruct\w*|installed|baseline",
                "design": r"design\w*|propos\w*|new build|layout",
-               "revision": r"revis\w*|change\w*|replace\w*|swap\w*|retrofit|repower|amend\w*"}
+               "revision": r"revis\w*|change\w*|replace\w*|swap\w*|retrofit|repower|amend\w*|transfer|rewire|upgrade"}
     action = actions[purpose]
     if named and purpose == "design":
         action += r"|compar\w*|alternatives?|options?|stud(?:y|ies)|evaluat\w*"
@@ -171,6 +170,25 @@ def _mandate(batch, scope, purpose, candidate_id, authority_id):
     return owner
 
 
+def _option_instruction(batch, owner, candidate_id):
+    names = {item.normalized for item in batch.facts if item.field == "candidate"}
+    if not candidate_id or len(names) < 2:
+        return owner
+    other = "|".join(map(re.escape, sorted(names - {candidate_id})))
+    qualifier = re.compile(rf"(?<![\w.-])(?:{other})(?![\w-]|\.\w)")
+    chosen = _candidate_pattern(candidate_id)
+
+    def scoped(text):
+        clauses = re.split(r"[;\n]|\.(?=\s)", text)
+        return "\n".join(clause for clause in clauses if not qualifier.search(clause) or chosen.search(clause))
+
+    return replace(owner, raw=scoped(owner.raw), normalized=scoped(owner.normalized))
+
+
+def _candidate_pattern(candidate_id):
+    return re.compile(rf"(?<![\w.-]){re.escape(candidate_id)}(?![\w-]|\.\w)")
+
+
 def _unlocked(text, subject):
     key = rf"\b(?:{subject})\b"
     lock = (rf"\b{_LOCK}\b.*?{key}|{key}\s+(?:(?:is|are)\s+|must (?:remain|be)\s+)?{_LOCK}\b|"
@@ -181,20 +199,29 @@ def _unlocked(text, subject):
         require(not re.search(lock, clause, re.I), "locked or retained field: " + subject)
 
 
-def _signed_target(clauses, key, target, unit):
-    pattern = (rf"{key}(?:\s+from\s+[+-]?[\d.]+(?:\s*(?:deg(?:rees)?|°|m|%))?)?"
-               r"\s*(?:to|=|:|at|of)?\s*([+-]?\d+(?:\.\d+)?)(?![\d.])\s*([a-zA-Z]+|°|%)?")
-    values = [match for clause in clauses for match in re.findall(pattern, clause, re.I)]
+def _signed_target(clauses, key, target, unit, before):
+    pattern = (rf"{key}(?:\s+from\s+([+-]?[\d.]+)\s*(deg(?:rees)?|°|m|%)?)?"
+               r"\s*(to|=|:|at|of|by)?\s*([+-]?\d+(?:\.\d+)?)(?!\d|\.\d)\s*([a-zA-Z]+|°|%)?")
+    values = [(clause, *match) for clause in clauses for match in re.findall(pattern, clause, re.I)]
     units = {"deg": ("deg", "degree", "degrees", "°"), "m": ("m", "metres", "meters"),
              "fraction": ("%", "fraction"), "count": ()}
-    for value, suffix in values:
+    for clause, initial, initial_unit, operation, value, suffix in values:
         require(not suffix or suffix.lower() in units[unit], "wrong signed target unit")
-        require(math.isclose(float(value), target * (100 if suffix == "%" else 1), rel_tol=1e-12),
-                "missing exact signed target for " + key)
+        if initial:
+            require(before is not None and initial_unit.lower() in units[unit]
+                    and math.isclose(float(initial), before * (100 if initial_unit == "%" else 1), rel_tol=1e-12),
+                    "wrong signed starting value for " + key)
+        amount = float(value) / (100 if suffix == "%" else 1)
+        if operation.lower() == "by":
+            require(before is not None and unit in ("m", "deg") and suffix, "ambiguous relative target")
+            downward = re.search(r"\b(?:decrease|lower|reduce)\b", clause, re.I)
+            require(not downward or amount >= 0, "ambiguous relative direction")
+            amount = before + (-amount if downward else amount)
+        require(math.isclose(amount, target, rel_tol=1e-12), "missing exact signed target for " + key)
     require(values, "missing exact signed target for " + key)
 
 
-def _authorize(owner, subject, *, target=None, name=None, plane=None, planes=(), unit="deg", locks=None):
+def _authorize(owner, subject, *, target=None, name=None, plane=None, planes=(), unit="deg", locks=None, before=None):
     key = rf"\b(?:{subject})\b"
     for text in (owner.raw, owner.normalized):
         _unlocked(text, locks or subject)
@@ -205,7 +232,7 @@ def _authorize(owner, subject, *, target=None, name=None, plane=None, planes=(),
                           or re.search(r"\b(?:all|both) (?:planes|sections|roofs)\b", clause, re.I)]
         require(applicable, "missing signed change: " + subject)
         if target is not None:
-            _signed_target(applicable, key, target, unit)
+            _signed_target(applicable, key, target, unit, before)
         if name is not None:
             require(any(re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w-]|\.\w)", clause) for clause in applicable),
                     "missing exact signed replacement: " + name)
@@ -241,17 +268,19 @@ def _geometry_changes(owner, prior, planes, fields, module_replaced):
                              ("pitch_m", "pitch|row spacing")):
             target = getattr(field, key)
             if getattr(before, key) != target:
-                _authorize(owner, subject, target=target, plane=plane.plane_id, planes=planes,
+                _authorize(owner, subject, target=target, before=getattr(before, key), plane=plane.plane_id, planes=planes,
                            unit="m" if key == "pitch_m" else "deg", locks=subject + "|geometry|orientation|survey")
                 if key == "pitch_m":
                     require(plane.module_capacity > field.columns * field.rows, "pitch change requires multiple tables")
                 changed.add("geometry")
         if field.wiring_loss != before.wiring_loss:
             _authorize(owner, r"(?:dc[ -])?(?:wiring|conductors?|cables?|cabling)[ -]loss(?:es)?|dc loss(?:es)?",
-                       target=field.wiring_loss, unit="fraction", locks="conductors?|cables?|wiring|cabling|loss(?:es)?")
+                       target=field.wiring_loss, before=before.wiring_loss, unit="fraction",
+                       locks="conductors?|cables?|cabling|loss(?:es)?")
             changed.add("losses")
         if field.mismatch != before.mismatch:
-            _authorize(owner, "mismatch(?: loss)?", target=field.mismatch, unit="fraction", locks="mismatch|losses")
+            _authorize(owner, "mismatch(?: loss)?", target=field.mismatch, before=before.mismatch,
+                       unit="fraction", locks="mismatch|losses")
             changed.add("losses")
     return changed
 
@@ -281,7 +310,7 @@ def _replacement(owner, before, after):
 
 
 def _project_reference(text, scope):
-    label = r"\b(project(?:[ _-]+(?:code|id|scope))?|scope)\b(\s*[:=#]\s*|\s+)"
+    label = r"\b(project(?:[ _-]+(?:code|id|scope|reference|ref))?|scope)\b(\s*[:=#]\s*|\s+)"
     code = rf"({re.escape(scope)}(?![\w-]|\.\w)|[\w.-]+)"
     for match in re.finditer(label + code, text, re.I):
         reference = match[3].rstrip(".")
@@ -294,7 +323,7 @@ def _project_reference(text, scope):
                      text, re.I)
 
 
-def _parent_reference(text, parent, topology, equipment):
+def _parent_reference(text, parent, topology, equipment, owner):
     original = parent.execution.model.spec
     legacy = _LEGACY_TILT.fullmatch(text)
     if legacy:
@@ -308,7 +337,155 @@ def _parent_reference(text, parent, topology, equipment):
         require(token.rstrip(".") == ids[kind.lower()], "wrong signed parent reference")
     other = {topology.topology_id, *(item.sha256 for item in equipment)}
     require(references <= set(ids.values()) | other, "wrong signed parent reference")
-    require(scoped or references.intersection(ids.values()), "missing scoped project or parent reference")
+    signed_project = owner.model_column == "project" and re.search(
+        rf"={re.escape(original.ledger.scope)}(?: \| |$)", owner.locator)
+    require(scoped or signed_project or references.intersection(ids.values()), "missing scoped project or parent reference")
+
+
+_TAG = r"[\w][\w.-]*[\w-]|\w"
+_SOCKET = (rf"(?:inverter\s+)?({_TAG})(?:\s*[/,:]\s*|\s+)(?:MPPT|tracker)?\s*#?([1-9]\d*)"
+           rf"(?:\s*[/,:]\s*|\s+)(?:(?:terminal|socket|port|input)\s+)?({_TAG})(?![\w-])")
+_TRANSFER = re.compile(rf"\b(?:move|transfer|reassign|reroute)\s+(?:(?:string|circuit|home[ -]?run)\s+)?"
+                       rf"({_TAG})(?:\s+from\s+{_SOCKET})?\s+(?:to|onto)\s+{_SOCKET}", re.I)
+_ADDITION = re.compile(rf"\b(?:add|install (?:an? )?additional)\s+(?:(?:one|1|an?|new|additional)\s+)*"
+                       rf"inverter\s+({_TAG})(?![\w-])", re.I)
+_DISCONNECT = re.compile(rf"\b(?:disconnect|isolate)\s+(?:string|circuit|home[ -]?run)\s+({_TAG})(?![\w-])", re.I)
+_CONDUCTOR_ONLY = re.compile(r"\b(?:(?:dc[ -])?(?:conductors?|cables?|cabling)[ -]only|only (?:the )?(?:dc )?"
+                             r"(?:conductors?|cables?|cabling))\b", re.I)
+
+
+def _routing_actions(text):
+    moves, additions, isolated = {}, set(), set()
+    delimiter = r"[;\n]|\.(?=\s)|(?:,|\band\b|\bbut\b)\s*(?=no\b|do not|never|must not|transfer|move|add|disconnect)"
+    for sentence in re.split(delimiter, text, flags=re.I):
+        if re.search(r"\b(?:never|do not|must not|cannot|no|prohibit\w*|forbid\w*)\b", sentence, re.I):
+            continue
+        matches = tuple(_TRANSFER.finditer(sentence))
+        verbs = re.findall(r"\b(?:move|transfer|reassign|reroute)\s+(?:string|circuit|home[ -]?run)\b", sentence, re.I)
+        require(len(matches) >= len(verbs), "identify the exact transfer string, inverter, MPPT and terminal")
+        for match in matches:
+            run, *sockets = match.groups()
+            start, end = tuple(sockets[:3]), tuple(sockets[3:])
+            require(moves.setdefault(run, (start, end)) == (start, end), "conflicting transfers for " + run)
+        additions.update(_ADDITION.findall(sentence))
+        isolated.update(_DISCONNECT.findall(sentence))
+    require(not moves.keys() & isolated, "a terminal transfer cannot disconnect the same string")
+    return moves, additions, isolated
+
+
+def _routes(owner):
+    actions = _routing_actions(owner.normalized)
+    require(_routing_actions(owner.raw) == actions, "original and normalized routing instructions differ")
+    if any(actions):
+        for text in (owner.raw, owner.normalized):
+            require(not _CONDUCTOR_ONLY.search(text), "conductor-only work must retain every endpoint")
+            protected = re.sub(r"\b(?:all )?(?:other|remaining|unaffected) (?:endpoints?|connections?|"
+                               r"(?:string|circuit|terminal|mppt) assignments?)\b", "untouched paths", text, flags=re.I)
+            _unlocked(protected, r"(?:string|circuit|terminal|mppt) assignments?|topology|endpoints?|connections?")
+            for run in actions[0].keys() | actions[2]:
+                _unlocked(protected, rf"(?:string|circuit|home[ -]?run) {re.escape(run)}(?![\w-])")
+            if actions[1]:
+                _unlocked(text, r"inverter (?:count|inventory|additions?)|physical inverters?|add(?:ing)? inverters?")
+                require(not re.search(r"\bno (?:new |additional )?inverters?(?: additions?)?\b", text, re.I),
+                        "signed prohibition on inverter addition")
+            if actions[2]:
+                _unlocked(text, r"disconnect(?:ing|ions?)?|string count|module count|connected quantity")
+                require(not re.search(r"\b(?:no|never|do not|must not) disconnect\w*\b", text, re.I),
+                        "signed prohibition on disconnection")
+    return actions
+
+
+def _apply_routes(topology, endpoints, actions):
+    moves, additions, isolated = actions
+    original = {item.string_id: item for item in topology.strings}
+    devices = {item.inverter_id for item in topology.strings}
+    require(moves.keys() | isolated <= original.keys(), "unknown or disconnected transfer string")
+    require(not devices & additions, "added inverter already exists")
+    require(original.keys() == endpoints.keys(), "supply the complete current terminal register before rerouting")
+    require(all(endpoints[run][:2] == (item.inverter_id, str(item.mppt)) for run, item in original.items()),
+            "current terminal register differs from the original circuit")
+    routes = dict(endpoints)
+    for run, (source, target) in moves.items():
+        require(not source[0] or routes[run] == source, "wrong signed source terminal for " + run)
+        require(routes[run] != target, "transfer leaves the same terminal for " + run)
+        require(target[0] in devices | additions, "unapproved physical inverter addition: " + target[0])
+        routes[run] = target
+    for run in isolated:
+        del routes[run]
+    require(routes and len(set(routes.values())) == len(routes), "empty or double-booked destination terminal")
+    require({target[0] for target in routes.values()} == devices | additions,
+            "retain existing inverters and provide explicit assignments for each added inverter")
+    strings = tuple(replace(original[run], inverter_id=target[0], mppt=int(target[1]))
+                    for run, target in sorted(routes.items()))
+    identity = domain.fingerprint("signed-route", topology.topology_id, tuple(sorted(routes.items())))
+    return domain.Topology(identity, strings), routes
+
+
+def _parent_sockets(parent):
+    spec = parent.execution.model.spec
+    active = {item.string_id for item in spec.wiring.topology.strings}
+    return {item.endpoint[0]: item.endpoint[1:] for item in spec.ledger.facts
+            if item.endpoint and item.endpoint[0] in active and item.fact_id in spec.ledger.resolved_ids}
+
+
+def _retained_wiring(batch, owner, topology, name, parent):
+    selected = _option_evidence(batch, name, owner)
+    panel = fact(selected, "equipment", scope="module", candidate_id=name)
+    before = next(item for item in parent.execution.model.spec.equipment if item.kind == "module")
+    if panel.normalized == before.model:
+        return topology
+    instruction = _option_instruction(batch, owner, name)
+    _authorize(instruction, "modules?|panels?|PAN", name=panel.normalized, locks="modules?|panels?|equipment")
+    require(all(item.module_model == before.model for item in topology.strings), "ambiguous module replacement")
+    strings = tuple(replace(item, module_model=panel.normalized) for item in topology.strings)
+    return domain.Topology(domain.fingerprint("replacement-register", topology.topology_id, panel.normalized), strings)
+
+
+def signed_topology(batch, topology, endpoints, owner_id, name, parent, *, specific, reference=None):
+    owner = next((item for item in batch.facts if item.field == "authorization" and item.fact_id == owner_id), None)
+    require(owner, "cite a signed routing authority")
+    instruction = _option_instruction(batch, owner, name)
+    actions = _routes(instruction)
+    if parent:
+        basis = parent.execution.model.spec.wiring.topology
+        original = _parent_sockets(parent)
+        if not any(actions):
+            if original and endpoints:
+                require(original == endpoints, "unsigned terminal transfer or disconnect")
+            if original and topology != basis and not endpoints:
+                require(_circuits(topology) == _circuits(basis), "supply exact terminal assignments for changed wiring")
+            return topology if specific else _retained_wiring(batch, owner, basis, name, parent)
+    else:
+        if not any(actions):
+            return topology
+        require(not specific or reference, "supply the signed reference register to verify terminal changes")
+        basis, original = reference or (topology, endpoints)
+    child, destinations = _apply_routes(basis, original, actions)
+    if specific:
+        require(child.strings == tuple(sorted(topology.strings, key=lambda run: run.string_id)) and endpoints == destinations,
+                "proposed register differs from the signed transfers or untouched endpoints")
+    return child
+
+
+def _wiring_changes(parent, owner, topology):
+    before = parent.execution.model.spec.wiring.topology
+    actions = _routes(owner)
+    changed = set()
+    if any(actions):
+        expected, _ = _apply_routes(before, _parent_sockets(parent), actions)
+        require(topology == expected, "child does not match the exact signed routing changes")
+        if actions[1]:
+            changed.add("equipment")
+        if actions[2]:
+            changed.add("capacity")
+        changed.add("wiring")
+    elif _circuits(before) != _circuits(topology):
+        _authorize(owner, r"rewir\w*|circuits?|strings?|register|topology", name=topology.topology_id,
+                   locks=r"wir(?:ing|es)|circuits?|strings?|register|topology|mppts?|assignments?|terminals?")
+        require({item.inverter_id for item in topology.strings} == {item.inverter_id for item in before.strings},
+                "unapproved physical inverter inventory change")
+        changed.add("wiring")
+    return changed
 
 
 def _revision(parent, owner, topology, planes, fields, equipment, physical):
@@ -316,10 +493,12 @@ def _revision(parent, owner, topology, planes, fields, equipment, physical):
     original = prior.spec
     require(original.ledger.scope == owner.applicability and original.intent.mapped_wind == physical.mapped_wind,
             "unrelated parent scope or weather mapping")
-    require(original.intent.site == physical.site and original.intent.module_count == physical.module_count,
+    changes = _wiring_changes(parent, owner, topology)
+    require(original.intent.site == physical.site and (original.intent.module_count == physical.module_count
+            or "capacity" in changes and sum(item.module_count for item in topology.strings) == physical.module_count),
             "unapproved site or quantity change")
     for text in dict.fromkeys((owner.raw, owner.normalized)):
-        _parent_reference(text, parent, topology, equipment)
+        _parent_reference(text, parent, topology, equipment, owner)
     replacements = set()
     for before, after in zip(original.equipment, equipment, strict=True):
         require(before.kind == after.kind, "equipment role changed")
@@ -327,14 +506,13 @@ def _revision(parent, owner, topology, planes, fields, equipment, physical):
             _replacement(owner, before, after)
             replacements.add(after.kind)
     changed = _geometry_changes(owner, prior, planes, fields, "module" in replacements)
+    changed.update(changes)
     if replacements:
         changed.add("equipment")
-    if _circuits(original.wiring.topology) != _circuits(topology):
-        _authorize(owner, r"rewir\w*|circuits?|strings?|register|topology", name=topology.topology_id,
-                   locks=r"wir(?:ing|es)|circuits?|strings?|register|topology|mppts?|assignments?|terminals?")
-        require({item.inverter_id for item in topology.strings} == {item.inverter_id for item in prior.inverters},
-                "unapproved physical inverter inventory change")
-        changed.add("wiring")
+    if _CONDUCTOR_ONLY.search(owner.normalized):
+        require(changed == {"losses"} and all(field.mismatch == _decode_geometry(original.ledger.cite(
+                plane.geometry_fact_id, "geometry")).mismatch for plane, field in zip(original.planes, fields, strict=True)),
+                "conductor-only work requires a cited DC wiring loss change and no other physical change")
     require(changed, "revision must change a specifically authorized physical input")
     if original.planes != planes and (original.family == "ci_roof" or any(
             old.module_capacity != new.module_capacity for old, new in zip(original.planes, planes, strict=True))):
@@ -345,6 +523,31 @@ def _revision(parent, owner, topology, planes, fields, equipment, physical):
 def _circuits(topology):
     return {item.string_id: (item.inverter_id, item.mppt, item.plane_id, item.module_count)
             for item in topology.strings}
+
+
+def _design_changes(batch, owner, candidate_id, planes, fields, equipment, physical):
+    specific = {item.fact_id for item in batch.facts if _option(item) == candidate_id}
+    changed = set()
+    if any(item.fact_id in specific for item in equipment):
+        changed.add("equipment")
+    if physical.quantity_fact_id in specific:
+        changed.add("capacity")
+    if _routes(_option_instruction(batch, owner, candidate_id))[1]:
+        changed.add("equipment")
+    for plane, field in zip(planes, fields, strict=True):
+        if plane.geometry_fact_id not in specific:
+            continue
+        common = fact(batch, "geometry", applicability=plane.plane_id, optional=True)
+        if not common:
+            changed.add("geometry")
+            continue
+        before = _decode_geometry(common)
+        layout = replace(before, wiring_loss=field.wiring_loss, mismatch=field.mismatch)
+        if before != layout:
+            changed.add("losses")
+        if field != layout:
+            changed.add("geometry")
+    return changed
 
 
 def _circuit(batch, purpose, topology, parent, owner, planes, fields, equipment, physical, candidate_id):
@@ -364,16 +567,19 @@ def _circuit(batch, purpose, topology, parent, owner, planes, fields, equipment,
         topology = domain.Topology(domain.fingerprint("child-register", original.spec_id, owner.fact_id),
                                    topology.strings)
     wiring = propose_wiring(topology, authorization_ids=(owner.fact_id,), parent=original.wiring if original else None)
-    if not original:
-        changes = ()
-        if candidate_id:
-            changes = (domain.AuthorizedChange("wiring", owner.fact_id, wiring.topology.topology_id),)
-        return wiring, None, changes
-    changed = _revision(parent, owner, topology, planes, fields, equipment, physical)
-    lineage = domain.ParentLineage(original.spec_id, original.wiring.topology.topology_id)
-    geometry_key = "roof-geometry" if original.family == "ci_roof" else "geometry"
+    lineage = None
+    if original:
+        instruction = _option_instruction(batch, owner, candidate_id)
+        changed = _revision(parent, instruction, topology, planes, fields, equipment, physical)
+        lineage = domain.ParentLineage(original.spec_id, original.wiring.topology.topology_id)
+    elif candidate_id:
+        changed = _design_changes(batch, owner, candidate_id, planes, fields, equipment, physical)
+    else:
+        return wiring, None, ()
+    geometry_key = "roof-geometry" if fields[0].family == "ci_roof" else "geometry"
     digests = {"wiring": topology.topology_id, "geometry": domain.fingerprint(geometry_key, planes),
-               "equipment": domain.fingerprint("equipment", equipment),
+               "equipment": domain.fingerprint("equipment", equipment, tuple(sorted({run.inverter_id for run in topology.strings}))),
+               "capacity": domain.fingerprint("capacity", physical.module_count),
                "losses": domain.fingerprint("losses", fields[0].wiring_loss, fields[0].mismatch)}
     changes = tuple(domain.AuthorizedChange(key, owner.fact_id, digest) for key, digest in digests.items()
                     if key == "wiring" or key in changed)
@@ -387,9 +593,11 @@ def _check_endpoints(original, claims):
     for claim in claims:
         if claim.endpoint:
             run, inverter, mppt, terminal = claim.endpoint
-            require(run in assignments and assignments[run][:2] == (inverter, int(mppt))
-                    and sockets.get(run, claim.endpoint) == claim.endpoint
-                    and claim.condition not in ("disconnected", "locked_open"), "installed endpoint changed")
+            if claim.condition in ("disconnected", "locked_open"):
+                require(run not in assignments, "installed connected string reported as disconnected")
+            else:
+                require(run in assignments and assignments[run][:2] == (inverter, int(mppt)), "installed endpoint changed")
+            require(sockets.get(run, claim.endpoint) == claim.endpoint, "installed terminal changed")
 
 
 def _requirements(batch, scope, loss_channel):
@@ -402,6 +610,125 @@ def _requirements(batch, scope, loss_channel):
     return required
 
 
+def _study_restrictions(batch, scope):
+    for permit in batch.facts:
+        if permit.field != "study_only_authority":
+            continue
+        subject = permit.applicability
+        whole = subject == scope
+        citations = tuple(item.fact_id for item in batch.facts if item.field == "geometry"
+                          and item.applicability == subject and item.revision == permit.revision
+                          and (not _option(permit) or _option(item) in (None, _option(permit))))
+        remedy = "Obtain signed authorization lifting the study-only restrictions for " + subject
+        if not whole and any(item.fact_id in citations and '"ci_roof"' in item.normalized for item in batch.facts):
+            remedy = f"Document roof section {subject} at geometry revision {permit.revision}"
+        for code, uses in (("sensitivity_only", ("recommend", "construct", "quote")),
+                           ("recommendation_restricted", ("recommend",)), ("construction_restricted", ("construct",)),
+                           ("quotation_restricted", ("quote",))):
+            yield domain.Hold(code, subject, "project" if whole else "plane", uses, (*citations, permit.fact_id), remedy)
+
+
+def _common_holds(resolved, common):
+    roles = {"sensitivity_only", "recommendation_restricted", "construction_restricted", "quotation_restricted"}
+    coverage = defaultdict(list)
+    for hold in common.holds:
+        if hold.code in roles:
+            coverage[hold.code, hold.scope, hold.subject, hold.prohibited_uses, hold.remedy].append(set(hold.evidence_ids))
+    retained = []
+    for hold in resolved.holds:
+        key = hold.code, hold.scope, hold.subject, hold.prohibited_uses, hold.remedy
+        if not any(evidence.issuperset(hold.evidence_ids) for evidence in coverage.get(key, ())):
+            retained.append(hold)
+    return domain.HoldSet(tuple(retained)) | common
+
+
+def _quote_requirements(terms, common, reference):
+    fields = {item.field for item in terms}
+    shared = {item.field for item in common}
+    states = {item.normalized for item in terms + common if item.field == "offer_status"}
+    if not fields.intersection(("capital_cost", "incremental_cost")):
+        yield "upfront cost"
+    if not fields.intersection(("annual_opex", "incremental_opex")) and "annual_opex" not in shared:
+        yield "annual operating cost"
+    if states != {"firm"}:
+        yield "firm status"
+    if fields.intersection(("incremental_cost", "incremental_opex")) and len(reference) != 1:
+        yield "signed reference option"
+    for key in ("currency", "issue_date", "valid_until"):
+        if len({item.normalized for item in terms + common if item.field == key}) != 1:
+            yield key
+
+
+def _quote_gaps(batch, scope, objectives):
+    facts = tuple(item for item in batch.facts if item.applicability == scope)
+    if "incremental_npv" not in objectives:
+        return
+    candidates = {item.normalized for item in facts if item.field == "candidate"}
+    reference = {item.normalized for item in facts if item.field == "reference_candidate"}
+    common = [item for item in facts if item.scope == "commercial" and _option(item) is None]
+    for name in sorted(candidates) or [None]:
+        terms = [item for item in facts if item.scope == "commercial" and _option(item) == name]
+        missing = tuple(_quote_requirements(terms, common, reference))
+        if missing:
+            evidence = tuple(item.fact_id for item in facts if item.field == "objective" or
+                             (_option(item) == name and item.field in ("candidate", "offer_status", "quote_id")))
+            subject = name or scope
+            remedy = f"Supply a matching firm quote for {subject}: " + ", ".join(missing) + "."
+            yield domain.Hold("commercial_gap", subject, "commercial", ("compare", "recommend", "quote"), evidence, remedy)
+
+
+def _commercial_holds(batch, scope, objectives):
+    gaps = {hold.subject: hold for hold in _quote_gaps(batch, scope, objectives)}
+    financial = bool(objectives & {"year1_revenue", "incremental_npv"})
+    uses = ("compare", "recommend", "quote") if financial else ("quote",)
+    issues = defaultdict(list)
+    citations = defaultdict(set)
+    for issue in batch.diagnostics:
+        if not issue.startswith("commercial:"):
+            continue
+        sources = {source.source_id for source in batch.sources if source.source_id in issue}
+        subject = _quote_subject(batch, issue, sources, gaps) or scope
+        citations[subject].update(sources or (source.source_id for source in batch.sources))
+        detail = issue.removeprefix("commercial:").strip().partition(" | ")[0]
+        missing = sorted(source for source in sources if source not in detail)
+        issues[subject].append(detail + (" [" + ", ".join(missing) + "]" if missing else ""))
+    if not financial:
+        for item in batch.facts:
+            if item.field != "offer_status" or item.applicability != scope or item.normalized == "firm":
+                continue
+            citations[scope].add(item.fact_id)
+            anchor = item.locator.partition(" | ")[0]
+            if not any(anchor in message and item.source_id in message for message in issues[scope]):
+                issues[scope].append(f"Supply a firm quote instead of {item.normalized} at {item.source_id}:{anchor}")
+    for subject, messages in issues.items():
+        remedy = "Correct the commercial evidence: " + "; ".join(dict.fromkeys(messages))
+        if subject in gaps:
+            citations[subject].update(gaps[subject].evidence_ids)
+            remedy = gaps[subject].remedy + " " + remedy
+        gaps[subject] = domain.Hold("commercial_gap", subject, "commercial", uses, tuple(citations[subject]), remedy)
+    return tuple(gaps.values())
+
+
+def _quote_subject(batch, issue, sources, gaps):
+    if not gaps:
+        return None
+    option = re.search(r"\bcandidate=([\w.-]+)", issue)
+    if option and option[1] in gaps:
+        return option[1]
+    row = re.search(r"\bline:\d+(?=:column:)", issue)
+    if row:
+        names = {_option(item) for item in batch.facts if item.source_id in sources and item.scope == "commercial"
+                 and item.locator.startswith(row[0] + ":column:") and _option(item) in gaps}
+        if len(names) == 1:
+            return next(iter(names))
+    return None
+
+
+def evidence_holds(batch, scope):
+    objectives = {item.normalized for item in batch.facts if item.field == "objective" and item.applicability == scope}
+    return domain.HoldSet((*_study_restrictions(batch, scope), *_commercial_holds(batch, scope, objectives)))
+
+
 def _intent(batch, scope, candidate_id, weather_digest, mapped_wind):
     site = fact(batch, "site", candidate_id=candidate_id, applicability=scope)
     total = fact(batch, "total_quantity", candidate_id=candidate_id, applicability=scope)
@@ -412,10 +739,11 @@ def _intent(batch, scope, candidate_id, weather_digest, mapped_wind):
 
 def _authorities(batch, scope, owner, planes, basis):
     selected = {plane.roof_authority_id for plane in planes}
+    subjects = {plane.plane_id for plane in planes}
     named = any(item.field == "candidate" and item.applicability == scope for item in batch.facts)
     citations = {owner.fact_id}
     for item in batch.facts:
-        if item.field == "study_only_authority" and (named or item.fact_id in selected):
+        if item.field == "study_only_authority" and (named or item.fact_id in selected or item.applicability in subjects):
             citations.add(item.fact_id)
         if item.applicability == scope and item.field in ("authorization", "zero_loss_comparison_basis"):
             citations.add(item.fact_id)
@@ -424,30 +752,107 @@ def _authorities(batch, scope, owner, planes, basis):
     return tuple(sorted(citations))
 
 
+_GEOMETRY_TERMS = {"tilt_deg": r"tilt|inclination|slope", "azimuth_deg": r"azimuth|bearing",
+                   "pitch_m": r"pitch|row spacing", "wiring_loss": r"(?:wiring|cable|dc) loss(?:es)?",
+                   "mismatch": r"mismatch(?: loss)?"}
+_CHANGE_VERB = re.compile(r"\b(?:changes?|sets?|adjusts?|increases?|decreases?|raises?|lowers?|reduces?|"
+                          r"rotates?|revises?|alters?|modifies|modify)\b", re.I)
+
+
+def _geometry_demands(instruction, candidate_id):
+    option = _candidate_pattern(candidate_id)
+    for clause in re.split(r"[;\n]|\.(?=\s)", instruction.normalized):
+        if not option.search(clause) or not _CHANGE_VERB.search(clause):
+            continue
+        if re.search(r"\b(?:do not|no changes?|must not|never|prohibited|forbidden|unchanged)\b", clause, re.I):
+            continue
+        for attribute, subject in _GEOMETRY_TERMS.items():
+            match = re.search(rf"\b(?:{subject})\b(?:\s+(?:of|on|for)\s+(?:(?:plane|section)\s+)?([\w.-]+))?", clause, re.I)
+            if match and (match[1] or re.search(r"\b(?:to|by|at)\s*[+-]?\d|[+-]?\d+(?:\.\d+)?\s*(?:deg|°|m\b|%)", clause, re.I)):
+                yield attribute, match[1], clause
+
+
+def _geometry_delta(batch, candidate_id, planes, original, reason):
+    changed = {}
+    for plane in planes:
+        target = [item for item in batch.facts if item.field == "geometry" and _option(item) == candidate_id
+                  and item.applicability == plane]
+        require(equivalent(target), reason + " for " + plane)
+        if plane in original and original[plane].normalized != target[0].normalized:
+            before, after = _decode_geometry(original[plane]), _decode_geometry(target[0])
+            changed[plane] = {key for key in _GEOMETRY_TERMS if getattr(before, key) != getattr(after, key)}
+    return changed
+
+
+def _require_geometry(batch, instruction, candidate_id, specific, replaced):
+    requested = tuple(_geometry_demands(instruction, candidate_id))
+    if not requested and "geometry" not in replaced:
+        return
+    planes = {subject for field, scope, subject in specific if field == "geometry"}
+    original = {item.applicability: item for item in batch.facts if item.field == "geometry" and not _option(item)}
+    source = instruction.source_id + ":" + instruction.locator.partition(" | ")[0]
+    reason = f"unresolved signed geometry for {candidate_id} at {source}: provide a matching changed survey"
+    changed = _geometry_delta(batch, candidate_id, planes, original, reason)
+    if "geometry" in replaced:
+        require(changed, reason)
+    for attribute, subject, clause in requested:
+        matches = {plane for plane, keys in changed.items() if attribute in keys}
+        if subject:
+            matches.intersection_update((subject,))
+        elif len(original) > 1:
+            matches = {plane for plane in matches if _candidate_pattern(plane).search(clause)}
+        require(matches, reason + ": " + clause)
+
+
 def _option_evidence(batch, candidate_id, owner):
-    if not candidate_id or not any(item.field == "candidate" and item.normalized == candidate_id
-                                   and (item.source_id, item.revision) == (owner.source_id, owner.revision)
-                                   and item.applicability == owner.applicability for item in batch.facts):
+    if not candidate_id:
+        return batch
+    instruction = _option_instruction(batch, owner, candidate_id)
+    if not any(item.field == "candidate" and item.normalized == candidate_id
+               and (item.source_id, item.revision) == (owner.source_id, owner.revision)
+               and item.applicability == owner.applicability for item in batch.facts):
+        require(not tuple(_geometry_demands(instruction, candidate_id)), "missing signed candidate geometry authority")
         return batch
     replacement = re.compile(r"(?:(?:authori[sz]ed|permitted|approved) changes\s*[:=]\s*)?"
-                             r"([\w.-]+) replaces common (geometry|equipment)\.?", re.I)
+                             r"([\w.-]+) replaces common (geometry|equipment|plane origin)\.?", re.I)
     replaced_fields = {match[2].lower() for line in owner.normalized.splitlines()
                        if (match := replacement.fullmatch(line)) and match[1] == candidate_id}
-    if not replaced_fields:
-        return batch
     for name in replaced_fields:
-        subject = "geometry|tilt|azimuth|pitch|losses|mismatch" if name == "geometry" else "equipment|modules?|inverters?"
-        _authorize(owner, name, name=candidate_id, locks=subject)
+        subjects = {"geometry": "geometry|tilt|azimuth|pitch|losses|mismatch", "equipment": "equipment|modules?|inverters?",
+                    "plane origin": "origin|coordinates"}
+        _authorize(instruction, name, name=candidate_id, locks=subjects[name])
+    replaced_fields = {name.replace(" ", "_") for name in replaced_fields}
     specific = {(item.field, item.scope, item.applicability) for item in batch.facts
-                if item.field in replaced_fields and _option(item) == candidate_id and item.condition == "declared"}
-    facts = tuple(item for item in batch.facts if item.model_column != "project" or item.condition != "declared"
+                if _option(item) == candidate_id and item.condition == "declared"
+                and (item.field in replaced_fields or _linked_override(item, instruction, candidate_id))}
+    _require_geometry(batch, instruction, candidate_id, specific, replaced_fields)
+    facts = tuple(item for item in batch.facts if item.model_column != "project"
                   or (item.field, item.scope, item.applicability) not in specific)
     return domain.ExtractionBatch(batch.sources, facts)
 
 
+def _linked_override(item, instruction, candidate_id):
+    if item.field == "geometry":
+        proof = rf"={re.escape(instruction.fact_id)}(?: \| |$)"
+        return bool(re.search(proof, item.locator) and _candidate_pattern(candidate_id).search(instruction.normalized))
+    if item.field != "equipment":
+        return False
+    subject = r"modules?|panels?|PAN" if item.scope == "module" else r"inverters?|OND"
+    target = rf"(?<![\w.-]){re.escape(item.normalized)}(?![\w-]|\.\w)"
+    option = rf"(?<![\w.-]){re.escape(candidate_id)}(?![\w-]|\.\w)"
+    clauses = re.split(r"[;\n]|\.(?=\s)", instruction.normalized)
+    matches = [clause for clause in clauses if re.search(option, clause) and re.search(target, clause)
+               and re.search(rf"\b(?:{subject})\b", clause, re.I)
+               and re.search(r"\b(?:replace|swap|use|install|substitute)\b", clause, re.I)]
+    if matches:
+        _unlocked(instruction.normalized, subject + "|equipment|components?")
+    return bool(matches)
+
+
 def solve(batch, *, scope, purpose, components, topology, weather_digest, mapped_wind, budget,
           parent=None, loss_channel=None, basis=None, candidate_id=None, authority_id=None, comparison=False):
-    require(not batch.diagnostics, "resolve extraction diagnostics before planning: " + "; ".join(batch.diagnostics))
+    issues = [issue for issue in batch.diagnostics if not issue.startswith("commercial:")]
+    require(not issues, "resolve extraction diagnostics before planning: " + "; ".join(issues))
     require((purpose == "revision") == (parent is not None), "provide a baseline only for a revision")
     if parent is not None:
         _verified_parent(parent)
@@ -471,6 +876,12 @@ def solve(batch, *, scope, purpose, components, topology, weather_digest, mapped
                                   _requirements(batch, scope, loss_channel), basis)
     ledger, spec, policy = reconcile(batch, intent, ())
     require(spec is not None, "; ".join(hold.code + ": " + hold.remedy for hold in ledger.holds.holds))
+    holds = _common_holds(ledger.holds, evidence_holds(batch, scope))
+    if parent:
+        holds = holds | parent.holds
+    ledger = replace(ledger, holds=holds)
+    spec = replace(spec, ledger=ledger, holds=holds)
+    policy = replace(policy, ledger=ledger, holds=holds)
     if parent:
         _validate_parent(parent, spec, policy)
     model = _model(spec, components, fields, candidate_id, parent)
@@ -514,6 +925,24 @@ def _check_module_dimensions(panel, fields, parent):
                                                for field in fields), "hard_infeasible: survey and PAN dimensions disagree")
 
 
+def _allocation_findings(spec, candidate_id, rating, ids):
+    claims = tuple(item.fact_id for item in spec.equipment if item.kind == "inverter")
+    permit = fact(spec.ledger, "approved_capacity", candidate_id=candidate_id,
+                  applicability=spec.ledger.scope, optional=True)
+    if permit and rating * len(ids) > permit.normalized:
+        detail = (f"grid_authority: inverter capacity exceeds permit: {len(ids)} × {rating:g} kW "
+                  f"> {permit.normalized:g} kW")
+        yield domain.Finding("hard_infeasible", spec.ledger.scope, (*claims, permit.fact_id), detail)
+    ports = defaultdict(set)
+    for run in spec.wiring.topology.strings:
+        ports[run.inverter_id, run.mppt].add((run.plane_id, run.module_model, run.module_count))
+    for (device, tracker), patterns in sorted(ports.items()):
+        if len(patterns) > 1:
+            geometry = tuple(plane.geometry_fact_id for plane in spec.planes)
+            yield domain.Finding("hard_infeasible", f"{device}:MPPT:{tracker}", (*claims, *geometry),
+                                 "different planes or string lengths require independent MPPTs")
+
+
 def _model(spec, components, fields, candidate_id, parent):
     panel, inverter = components
     ids = sorted({item.inverter_id for item in spec.wiring.topology.strings})
@@ -521,12 +950,12 @@ def _model(spec, components, fields, candidate_id, parent):
     capacity = _capacity(spec, candidate_id)
     require(capacity is not None or spec.intent.export_limit_kw is not None,
             "grid_authority: missing grid permit (approved_capacity or export_limit)")
-    require(len(ratings) == 1 and math.isfinite(ratings[0]) and ratings[0] > 0 and ids
-            and (capacity is None or ratings[0] * len(ids) <= capacity),
-            "grid_authority: inverter capacity exceeds permit or lacks a unique AC rating")
+    require(len(ratings) == 1 and math.isfinite(ratings[0]) and ratings[0] > 0 and ids,
+            "grid_authority: supply a unique positive AC inverter rating")
     _check_module_dimensions(panel, fields, parent)
     devices = tuple(domain.Inverter(name, inverter.model, inverter.mppt_count) for name in ids)
     findings = validate_electrical(spec, devices, components=components)
+    findings += tuple(_allocation_findings(spec, candidate_id, ratings[0], ids))
     variables = ("E_Grid", "EOutInv", "EArray", "IL_Imax", "IL_Pmax", "GlobInc")
     if spec.intent.mapped_wind:
         variables += ("WindVel",)
@@ -545,7 +974,9 @@ def _validate_parent(parent, spec, policy):
     require(_capacity(original, _physical_option(original)) == _capacity(spec, candidate),
             "unapproved AC permit change")
     if spec.family == "ci_roof":
-        validate_roof_revision(original, spec, policy=policy)
+        sections = roof_holds(spec.ledger, spec.planes)
+        spec.holds.includes(_common_holds(sections, spec.holds))
+        validate_roof_revision(original, replace(spec, holds=spec.holds | sections), policy=policy)
 
 
 def approval(model, policy, owner, execution, parent):

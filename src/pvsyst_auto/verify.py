@@ -12,7 +12,7 @@ from zipfile import ZipFile
 from . import decision, domain
 from .delivery.integrity import verify_archive
 from .intake.packet import Document, inspect_documents
-from .modeling.project import approval, field_geometry, placement, solve
+from .modeling.project import approval, evidence_holds, field_geometry, placement, signed_topology, solve
 from .native.session import compile_native_plan, decode_component
 
 
@@ -29,6 +29,41 @@ def approved_options(inspection, *, purpose=None):
     return () if purpose == "as_built" else tuple(sorted(names))
 
 
+def document_holds(inspection):
+    holds = []
+    facts = inspection.batch.facts
+    for conflict in inspection.conflicts:
+        holds.append(domain.Hold(conflict.code, inspection.scope, "project", conflict.affected_actions,
+                                 conflict.candidate_ids, conflict.remedy))
+    controllers = tuple(item.fact_id for item in facts if item.field == "controller_limit")
+    if controllers and not any(item.field == "export_limit" for item in facts):
+        holds.append(domain.Hold("grid_authority", "export_limit", "project",
+                                 ("launch", "compare", "recommend", "construct", "quote"), controllers,
+                                 "Supply utility export approval at the commissioned meter and period; "
+                                 "a controller setting is not permission."))
+    for issue in inspection.batch.diagnostics:
+        if issue.startswith("commercial:"):
+            continue
+        sources = tuple(source.source_id for source in inspection.batch.sources if source.source_id in issue)
+        evidence = sources or tuple(source.source_id for source in inspection.batch.sources)
+        code = "incompatible_units" if "incompatible_units" in issue else "safety"
+        holds.append(domain.Hold(code, inspection.scope, "project", ("launch", "compare", "recommend", "construct", "quote"),
+                                 evidence, "Correct or clarify the cited source: " + issue))
+    return domain.HoldSet(tuple(holds)) | evidence_holds(inspection.batch, inspection.scope)
+
+
+def check_documents(inspection):
+    manifest = {source.source_id: source for source in inspection.batch.sources}
+    domain.require(len(manifest) == len(inspection.documents) and all(
+        manifest.get(document.name) == document.source(inspection.scope) for document in inspection.documents),
+        "stale original source or project binding")
+    domain.require(all(item.applicability == inspection.scope for item in inspection.batch.facts
+                       if item.scope in ("project", "commercial")), "project_scope_mismatch: unrelated project evidence")
+    stops = [hold.code + ": " + hold.remedy for hold in document_holds(inspection).holds
+             if "launch" in hold.prohibited_uses]
+    domain.require(not stops, "; ".join(stops))
+
+
 def validate_option_set(inspection, plan):
     identifiers = tuple(item.candidate_id for item in plan.candidates)
     names = approved_options(inspection)
@@ -40,7 +75,33 @@ def validate_option_set(inspection, plan):
     return names
 
 
+def check_approval(inspection, plan):
+    policy = plan.policy
+    domain.require(policy.ledger.evidence_id == inspection.evidence_id and policy.scope == inspection.scope,
+                   "stale plan source binding")
+    domain.require(policy.budget > 0, "document-only review has no executable approval")
+    check_documents(inspection)
+    check_budget(inspection, policy.budget)
+    names = validate_option_set(inspection, plan)
+    required = evidence_holds(inspection.batch, inspection.scope)
+    if plan.baseline:
+        required = required | plan.baseline.holds
+    policy.ledger.holds.includes(required)
+    policy.holds.includes(required)
+    channels = set(policy.required_evidence).intersection(("IL_Imax", "IL_Pmax"))
+    domain.require(len(channels) <= 1, "ambiguous loss requirement")
+    loss = next(iter(channels), None)
+    mandated, basis = loss_terms(inspection, plan.authority_id, plan.baseline, purpose=policy.ledger.purpose)
+    domain.require(not mandated or (loss, policy.zero_loss_comparison_basis) == (mandated, basis),
+                   "changed loss mandate or independent comparison basis")
+    for candidate in plan.candidates:
+        candidate.model.holds.includes(required)
+        check_grid_authority(inspection, candidate.model, candidate.candidate_id if names else None)
+    return names, loss
+
+
 def check_budget(inspection, budget):
+    domain.require(type(budget) is int and budget >= 0, "supply a nonnegative integer start budget")
     limits = [item for item in inspection.batch.facts if item.field == "start_limit"]
     domain.require(all(item.applicability == inspection.scope for item in limits)
                    and len({item.normalized for item in limits}) <= 1, "resolve the conflicting signed start limits")
@@ -84,6 +145,7 @@ def schedule_for(policy, inspection):
 
 
 def check_grid_authority(inspection, model, name):
+    check_documents(inspection)
     limits = [item for item in inspection.batch.facts if item.field == "export_limit"
               and (not item.model_column.startswith("candidate=")
                    or name is not None and item.model_column == f"candidate={name}")]
@@ -115,13 +177,45 @@ def model_geometry(inspection, model):
     return field_geometry(inspection.batch)
 
 
-def project_context(inspection, installed, name, owner):
+def _active_endpoints(topology, members):
+    active = {run.string_id for run in topology.strings}
+    return {item.endpoint[0]: item.endpoint[1:] for item in members if item.endpoint[0] in active}
+
+
+def _reference_register(inspection, name):
+    proposed = {item.name for item in inspection.documents if item.kind == "proposal"}
+    axes = {item.model_column for item in inspection.batch.facts if item.field == "local_quantity"
+            and item.source_id in proposed}
+    references = {item.normalized for item in inspection.batch.facts if item.field == "reference_candidate"}
+    reference = next(iter(references)) if len(references) == 1 else None
+    if "project" in axes:
+        reference = None
+    elif reference == name or f"candidate={reference}" not in axes:
+        return None
+    topology, members = inspection.register(False, candidate_id=reference)
+    return topology, _active_endpoints(topology, members)
+
+
+def project_context(inspection, installed, name, owner, *, parent=None):
     options = {} if name is None else {"candidate_id": name}
-    options["topology"] = inspection.topology(installed, **options)
     options["comparison"] = name is not None and len(approved_options(inspection)) > 1
     mandates = [item for item in inspection.batch.facts if item.field == "authorization"]
     if owner and (name is not None or len(mandates) != 1 or mandates[0].model_column == "project"):
         options["authority_id"] = owner
+    proposed = any(item.kind == "proposal" for item in inspection.documents)
+    if parent and not proposed:
+        topology, members = parent.execution.model.spec.wiring.topology, ()
+    else:
+        topology, members = inspection.register(installed, candidate_id=name)
+    if not installed and (parent or name):
+        endpoints = _active_endpoints(topology, members)
+        authority = owner or (mandates[0].fact_id if len(mandates) == 1 else None)
+        specific = proposed and (parent is not None or any(item.field == "local_quantity" and
+                                item.model_column == f"candidate={name}" for item in inspection.batch.facts))
+        reference = _reference_register(inspection, name) if specific and not parent else None
+        topology = signed_topology(inspection.batch, topology, endpoints, authority, name, parent,
+                                   specific=specific, reference=reference)
+    options["topology"] = topology
     return options
 
 
@@ -195,6 +289,7 @@ def _inspection(ledger, files, prefix):
                       for name, kind, revision in manifest)
     inspection = inspect_documents(ledger.scope, documents)
     domain.require(inspection.evidence_id == ledger.evidence_id, "stale packaged evidence")
+    check_documents(inspection)
     domain.require(all(files.get(prefix + key.removeprefix("evidence/")) == value
                        for key, value in inspection.assets().items()), "packaged interpretation differs")
     return inspection
@@ -216,7 +311,7 @@ def _components(inspection, model):
 
 
 def _solve(inspection, model, owner, name, budget, parent=None, loss=None, basis=None):
-    options = project_context(inspection, model.spec.purpose == "as_built", name, owner)
+    options = project_context(inspection, model.spec.purpose == "as_built", name, owner, parent=parent)
     policy, rebuilt, field, authority = solve(
         inspection.batch, scope=inspection.scope, purpose=model.spec.purpose, components=_components(inspection, model),
         weather_digest=model.spec.intent.weather_sha256, mapped_wind=model.spec.intent.mapped_wind,
@@ -283,19 +378,12 @@ def _parent(receipt, files, provider, inspection):
 def _reconstruct(adjudication, files, inspection, provider):
     plan = adjudication.plan
     policy = plan.policy
-    check_budget(inspection, policy.budget)
-    names = validate_option_set(inspection, plan)
+    names, loss = check_approval(inspection, plan)
     identifiers = tuple(item.candidate_id for item in plan.candidates)
     if not names:
         expected = ("field",) if len(identifiers) == 1 else tuple(
             f"candidate-{index}" for index in range(1, len(identifiers) + 1))
         domain.require(identifiers == expected, "invalid plan-reference candidate identity")
-    channels = set(policy.required_evidence).intersection(("IL_Imax", "IL_Pmax"))
-    domain.require(len(channels) <= 1, "ambiguous loss requirement")
-    loss = next(iter(channels), None)
-    mandated, basis = loss_terms(inspection, plan.authority_id, plan.baseline, purpose=policy.ledger.purpose)
-    domain.require(not mandated or (loss, policy.zero_loss_comparison_basis) == (mandated, basis),
-                   "changed loss mandate or independent comparison basis")
     native = []
     parent_variant = None
     if plan.baseline:
