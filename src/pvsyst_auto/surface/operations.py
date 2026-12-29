@@ -3,10 +3,11 @@
 from dataclasses import asdict
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
+import re
 from threading import RLock
 
 from .. import domain
-from ..service import StudyService
+from ..service import StudyService, cited_restrictions, evidence_policy, grid_energy, parent_charges
 from .registry import REGISTRY
 from .schemas import decode_object
 from .workspace import Workspace, digest
@@ -16,22 +17,46 @@ def _reply(status="ok", *, holds=domain.HoldSet(()), conflicts=(), **fields):
     return dict(status=status, holds=holds, conflicts=conflicts, **fields)
 
 
+def _objective(policy):
+    if "incremental_npv" in policy.required_evidence:
+        return "incremental_npv"
+    return "year1_revenue" if "settlement" in policy.required_evidence else "E_Grid"
+
+
+def _accounting(plan, used):
+    return dict(parent_charges=parent_charges(plan.baseline), budget_used=used,
+                remaining_budget=plan.policy.budget - used)
+
+
+def _summary(study):
+    result = study.adjudication
+    plan = result.plan
+    quantities = tuple(dict(candidate_id=item.candidate_id, run_id=item.receipt.run_id,
+                            grid_kwh=grid_energy(item.receipt)) for item in result.receipts)
+    return dict(study_id=study.study_id, plan_sha256=study.plan_sha256, scope=result.scope,
+                evidence_id=study.request.evidence_id, holds=result.holds, candidate_ids=plan.policy.allowed_candidates,
+                conflicts=plan.policy.ledger.conflicts, permitted_uses=result.permitted_uses,
+                required_evidence=result.required_evidence, **_accounting(plan, result.budget_used),
+                settlement=result.settlement, objective=_objective(plan.policy), uncertainty=result.uncertainty,
+                quantities=quantities)
+
+
 def _decision(study, *, run_id=None, job_id=None):
     result = study.adjudication
     if run_id is None and len(result.receipts) == 1:
         run_id = result.receipts[0].receipt.run_id
     status = "withheld" if isinstance(result.outcome, domain.Withheld) else "ok"
-    return _reply(status, study_id=study.study_id, plan_sha256=study.plan_sha256, scope=result.scope,
-                  evidence_id=study.request.evidence_id, holds=result.holds, outcome=result.outcome,
-                  conflicts=result.plan.policy.ledger.conflicts, permitted_uses=result.permitted_uses,
-                  budget_used=result.budget_used, settlement=result.settlement, run_id=run_id, job_id=job_id,
-                  required_evidence=result.required_evidence)
+    verified = {item.candidate_id for item in result.receipts}
+    missing = [item.candidate_id for item in result.plan.candidates
+               if item.model.feasible and item.candidate_id not in verified]
+    remedy = "Authorize verification of: " + ", ".join(missing) if missing else None
+    return _reply(status, outcome=result.outcome, run_id=run_id, job_id=job_id, remedy=remedy, **_summary(study))
 
 
-def _variant(receipt):
+def _variant(receipt, offset):
     execution = receipt.execution
     names = {item.role: item.name for item in execution.dependencies}
-    stamp = datetime.fromtimestamp(execution.output.start_utc, timezone.utc)
+    stamp = datetime.fromtimestamp(execution.output.start_utc + offset * 60, timezone.utc)
     return names["PRJ"], names["variant"], stamp.year
 
 
@@ -48,6 +73,8 @@ class StudyOperations:
                 return getattr(self, operation)(**arguments)
             except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
                 return _reply("blocked", remedy="Check the workspace references and installed native runtime.")
+            except TimeoutError:
+                return _reply("blocked", remedy="Timed out. Reconcile the native attempt journal before retrying.")
             except (KeyError, TypeError, UnicodeError):
                 return _reply("blocked", remedy="Check the input format and required document fields.")
             except ValueError as error:
@@ -78,7 +105,9 @@ class StudyOperations:
         domain.require(variant is None, "Use an exported study to inspect a saved variant.")
         packet = self.workspace.inspect(scope=project, **binding)
         issues = packet.batch.diagnostics
+        names, policy = evidence_policy(packet)
         return _reply("blocked" if issues else "ok", scope=packet.scope, evidence_id=packet.evidence_id,
+                      candidate_ids=names, policy_id=policy, holds=cited_restrictions(packet),
                       facts=packet.batch.facts, remedy="; ".join(issues) or None)
 
     def pv_component(self, action, kind, model, **binding):
@@ -110,30 +139,41 @@ class StudyOperations:
     def _inputs(self, case_id, authority_id, sources=None, evidence_id=None, choice_ids=None):
         domain.require(not choice_ids, "Resolve evidence choices in a new source revision before planning.")
         packet = self.workspace.inspect(sources=sources, evidence_id=evidence_id, scope=case_id)
-        owners = [item.fact_id for item in packet.batch.facts if item.field == "authorization"]
-        domain.require(owners == [authority_id], "cite the packet's exact authorization fact ID")
+        owners = {item.fact_id for item in packet.batch.facts if item.field == "authorization"
+                  and item.applicability == case_id and item.condition == "approved"}
+        domain.require(authority_id in owners, "cite the exact approved owner authorization fact ID for this case")
         return packet
 
-    def _preview(self, plan):
+    def _preview(self, plan, packet):
         policy = plan.policy
-        remaining = policy.budget - (sum(item.charged for item in plan.baseline.attempts) if plan.baseline else 0)
+        prior = parent_charges(plan.baseline)
+        remaining = policy.budget - prior
         domain.require(remaining >= 0, "baseline exceeds the authorized budget")
+        domain.require(policy.ledger.evidence_id == packet.evidence_id, "incomplete evidence binding")
         self.workspace.save_plan(plan)
         model = plan.candidates[0].model if len(plan.candidates) == 1 else None
         restrictions = policy.holds | (plan.baseline.holds if plan.baseline else domain.HoldSet(()))
+        exclusions = []
         for item in plan.candidates:
             if item.model.feasible:
                 restrictions = restrictions | item.model.holds
+            else:
+                exclusions.extend(f"{item.candidate_id}: hard_infeasible: {reason.detail}" for reason in item.model.findings
+                                  if reason.status == "hard_infeasible")
+        feasible = [item.candidate_id for item in plan.candidates if item.model.feasible]
+        missing = feasible[remaining:]
+        remedy = "Increase signed start allowance to verify: " + ", ".join(missing) if missing else None
+        _, named_policy = evidence_policy(packet)
         return _reply("planned", plan_sha256=plan.plan_sha256, scope=policy.scope, holds=restrictions,
-                      required_starts=min(remaining, sum(item.model.feasible for item in plan.candidates)),
+                      required_starts=min(remaining, len(feasible)), **_accounting(plan, prior),
+                      objective=_objective(policy), facts=policy.ledger.facts,
+                      message="; ".join(exclusions) or None, remedy=remedy,
                       changes=tuple(asdict(change) for change in policy.changes),
                       model_id=model.model_id if model else None, candidate_ids=policy.allowed_candidates,
-                      policy_id=domain.fingerprint("constraint-policy", policy), conflicts=policy.ledger.conflicts,
+                      policy_id=named_policy or domain.fingerprint("constraint-policy", policy),
+                      conflicts=policy.ledger.conflicts,
                       evidence_id=policy.ledger.evidence_id, ledger_id=policy.ledger.ledger_id,
                       required_evidence=policy.required_evidence)
-
-    def _components(self, packet):
-        return tuple(self.service.prepare_component(packet.document(kind)) for kind in ("PAN", "OND"))
 
     def pv_plan_design(self, family, purpose, budget, weather_id=None, load_id=None, **binding):
         domain.require(budget > 0, "one launch is required for a design")
@@ -142,30 +182,43 @@ class StudyOperations:
         if weather_id:
             domain.require(weather_id == domain.fingerprint("weather-series", packet.weather(), packet.site().offset),
                            "weather differs from source packet")
-        plan = self.service.plan_design(packet, self._components(packet), purpose=purpose, budget=budget)
-        domain.require(plan.candidates[0].model.spec.family == family, "plant family differs from survey")
-        return self._preview(plan)
+        plan = self.service.plan_evidence(packet, authority_id=binding["authority_id"], purpose=purpose,
+                                          budget=budget, family=family)
+        return self._preview(plan, packet)
 
-    def pv_plan_revision(self, project, variant, year, changes, budget, baseline_run_id=None, **binding):
-        domain.require(baseline_run_id and budget >= 2, "supply a verified parent and budget for parent and child")
+    def pv_plan_revision(self, project, variant, year, budget, changes=None, baseline_run_id=None, **binding):
+        domain.require(baseline_run_id, "supply a verified parent run ID")
         packet = self._inputs(**binding)
-        parent_study, archive = self.workspace.study(run_id=baseline_run_id)
-        self.service.verify_study(archive, replay=False)
-        parent, = [item for item in self.service.get_results(parent_study) if item.run_id == baseline_run_id]
-        domain.require((project, variant, year) == _variant(parent), "project, variant or year differs from the receipt")
-        self.workspace.restore_execution(parent.execution)
-        plan = self.service.plan_revision(packet, self._components(packet), parent=parent, budget=budget)
-        domain.require(set(plan.policy.changes) == {domain.AuthorizedChange(**item) for item in changes},
-                       "changes differ from the authorized revision")
-        return self._preview(plan)
+        parent = self.workspace.parent(baseline_run_id)
+        domain.require(budget > parent_charges(parent), "supply an inclusive budget for parent and child")
+        domain.require((project, variant, year) == _variant(parent, self.service.station_offset(parent)),
+                       "project, variant or year differs from the receipt")
+        supplied = tuple(domain.AuthorizedChange(**item) for item in changes) if changes is not None else None
+        plan = self.service.plan_evidence(packet, authority_id=binding["authority_id"], purpose="revision",
+                                          parent=parent, budget=budget, changes=supplied)
+        return self._preview(plan, packet)
 
-    def pv_plan_comparison(self, candidate_ids, policy_id, budget, **binding):
+    def pv_plan_comparison(self, candidate_ids, policy_id, budget, baseline_run_id=None, **binding):
         packet = self._inputs(**binding)
+        names, signed_policy = evidence_policy(packet)
+        authority = binding["authority_id"]
+        if names:
+            domain.require(tuple(sorted(candidate_ids)) == names, "compare the complete signed option set")
+            domain.require(signed_policy == policy_id, "stale signed comparison policy")
+            parent = self.workspace.parent(baseline_run_id) if baseline_run_id else None
+            plan = self.service.plan_evidence(packet, authority_id=authority, parent=parent, comparison=True,
+                                              purpose="revision" if parent else "design", budget=budget)
+            return self._preview(plan, packet)
+        domain.require(len(candidate_ids) >= 2 and all(re.fullmatch("[0-9a-f]{64}", name) for name in candidate_ids),
+                       "supply signed option names or distinct approved plan hashes, never a mixture")
         plans = tuple(self.workspace.plan(identity) for identity in candidate_ids)
-        domain.require(all(plan.policy.ledger.evidence_id == packet.evidence_id for plan in plans),
-                       "comparison evidence differs")
+        domain.require(all(plan.policy.ledger.evidence_id == packet.evidence_id and plan.authority_id == authority
+                           for plan in plans), "comparison evidence or authority differs")
+        if baseline_run_id:
+            domain.require(all(plan.baseline and plan.baseline.run_id == baseline_run_id for plan in plans),
+                           "comparison parent differs from the verified plans")
         domain.require(domain.fingerprint("constraint-policy", plans[0].policy) == policy_id, "stale comparison policy")
-        return self._preview(self.service.plan_comparison(plans, budget=budget))
+        return self._preview(self.service.plan_comparison(plans, budget=budget), packet)
 
     def pv_run(self, project, variant, year, evidence_id, request_id, allow_single_launch):
         domain.require(allow_single_launch is True, "explicit single-run approval required")
@@ -173,10 +226,11 @@ class StudyOperations:
         key = domain.fingerprint("saved-variant", evidence_id, target)
         study, archive = self.workspace.study(study_id=self.workspace.get("variants", key).decode())
         receipt, = self.service.get_results(study)
-        domain.require(study.request.evidence_id == evidence_id and _variant(receipt) == target,
+        self.workspace.restore_execution(receipt.execution)
+        domain.require(study.request.evidence_id == evidence_id
+                       and _variant(receipt, self.service.station_offset(receipt)) == target,
                        "requested variant differs from the saved study")
         self.service.verify_study(archive, replay=False)
-        self.workspace.restore_execution(receipt.execution)
         plan = self.service.unchanged_plan(study, request_id=request_id)
         return self._execute(plan, request_id, unchanged=True)
 
@@ -196,9 +250,10 @@ class StudyOperations:
             result = execute(plan, plan_sha256=plan_sha256)
             study = self.workspace.store(self.service.export_study(result))
             self.workspace.put("completed", plan_sha256, study.study_id.encode())
-        if not unchanged and not plan.baseline and len(study.adjudication.receipts) == 1:
+        if not unchanged and not plan.baseline and len(plan.candidates) == len(study.adjudication.receipts) == 1:
             receipt = study.adjudication.receipts[0].receipt
-            key = domain.fingerprint("saved-variant", study.request.evidence_id, _variant(receipt))
+            variant = _variant(receipt, self.service.station_offset(receipt))
+            key = domain.fingerprint("saved-variant", study.request.evidence_id, variant)
             if not self.workspace.state("variants", key).exists():
                 self.workspace.put("variants", key, study.study_id.encode())
         return _decision(study, job_id=job)
@@ -232,14 +287,13 @@ class StudyOperations:
     def pv_export(self, study_id, destination):
         study, archive = self.workspace.study(study_id=study_id)
         self.workspace.output(destination, archive)
-        return _reply(study_id=study_id, artifact=destination, holds=study.adjudication.holds,
-                      conflicts=study.adjudication.plan.policy.ledger.conflicts)
+        return _reply(artifact=destination, **_summary(study))
 
     def pv_verify(self, artifact, mode, **options):
         archive = self.workspace.read(artifact)
         study = self.service.read_archive(archive)
         if mode == "integrity":
-            return _reply(study_id=study.study_id, holds=study.adjudication.holds, message="ZIP integrity verified")
+            return _reply(message="ZIP integrity verified", **_summary(study))
         if mode in ("replay", "plan_replay"):
             return self._plan_replay(study, artifact, archive, mode, options)
         self.service.verify_study(archive, replay=False)

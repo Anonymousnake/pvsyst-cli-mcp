@@ -113,19 +113,26 @@ def _check_limit(system, limit):
         require(not flags & 0x01000000 and not any(row.partition("=")[0].strip() == "PLimGrid" for row in system),
                 "unexpected grid limit")
     else:
-        require(flags & 0x07000000 == 0x05000000 and float(number(system, "PLimGrid")) == limit,
+        require(flags & 0x07000000 == 0x05000000 and number(system, "PLimGrid") == Decimal(str(limit)),
                 "grid limit mismatch")
 
 
 def _orientations(model, rows):
     orientations = blocks(rows, "pvOrient")
     require(len(orientations) == len(model.spec.planes), "orientation count mismatch")
+    if len(orientations) > 1 or "End of Orientations" in rows or any(
+            row.partition("=")[0].strip() == "Orientations, list of" for row in rows):
+        require(value(rows, "Orientations, list of") == f"{len(orientations)} TOrientGroup"
+                and rows.count("End of Orientations") == 1, "orientation list mismatch")
+        start = next(index for index, row in enumerate(rows) if row.startswith("Orientations, list of"))
+        require(blocks(rows[start:rows.index("End of Orientations")], "pvOrient") == orientations,
+                "misplaced orientation")
     result = {}
     for index, plane in enumerate(model.spec.planes, 1):
         observed = orientations[index - 1]
         require(count(observed, "NoOrient") == index and value(observed, "FieldType") in ("FixedPlane", "Sheds")
-                and float(number(observed, "FieldTilt")) == plane.tilt_deg
-                and float(number(observed, "FieldAzim")) == plane.azimuth_deg, "orientation mismatch")
+                and -180 < plane.azimuth_deg <= 180 and number(observed, "FieldTilt") == Decimal(str(plane.tilt_deg))
+                and number(observed, "FieldAzim") == Decimal(str(plane.azimuth_deg)), "orientation mismatch")
         result[index] = plane.plane_id
     return result
 
@@ -189,14 +196,30 @@ def _inverter_nodes(rows):
     return parents
 
 
-def _trackers(node, bound, arrays):
-    parent = count(node.fields, "SubArrayId")
-    if parent == 0:
-        members = {count(child.fields, "SubArrayId") for child in node.children}
-        require(len(members) > 1 and members <= arrays.keys(), "ambiguous shared inverter")
-        groups = {count(arrays[member], "PowerSharingInverterId") for member in members}
-        require(len(groups) == 1 and all(_flags(arrays[member]) & 0x400 for member in members),
+def _sharing(nodes, arrays):
+    groups = {}
+    for node in nodes:
+        parent = count(node.fields, "SubArrayId")
+        members = {count(branch.fields, "SubArrayId") for branch in node.children}
+        require(members and members <= arrays.keys(), "unknown native subarray")
+        if parent:
+            require(members == {parent}, "subarray ownership mismatch")
+            array = arrays[parent]
+            keys = {row.partition("=")[0].strip() for row in array}
+            require("Flags" not in keys or not _flags(array) & 0x400, "unexpected power sharing")
+            require("PowerSharingInverterId" not in keys or value(array, "PowerSharingInverterId") == "-1",
+                    "unexpected power-sharing group")
+            continue
+        require(len(members) > 1, "ambiguous shared inverter")
+        identifiers = {count(arrays[member], "PowerSharingInverterId") for member in members}
+        require(len(identifiers) == 1 and all(_flags(arrays[member]) & 0x400 for member in members),
                 "inconsistent power-sharing group")
+        identifier = identifiers.pop()
+        require(groups.setdefault(identifier, members) == members, "unrelated shared inverters")
+
+
+def _trackers(node, bound):
+    parent = count(node.fields, "SubArrayId")
     for branch in node.children:
         if branch.kind == "MPPTNode":
             require(len(branch.children) == 1, "ambiguous MPPT circuit")
@@ -226,7 +249,14 @@ def _equipment(plan, inputs, array, kind):
     require(len(models) == 1, "ambiguous native equipment identity")
     if kind == "module":
         return models[0]
-    return models[0], count(lines(inputs[item.name]), "NbMPPT")
+    inverter = lines(inputs[item.name])
+    ports = count(inverter, "NbMPPT")
+    require(ports > 0, "invalid inverter MPPT count")
+    if any(row.partition("=")[0].strip() == "PNomAC_InMPPT" for row in array):
+        rating = number(inverter, "PNomConv") / ports
+        require(rating > 0 and number(array, "PNomAC_InMPPT") == rating.quantize(Decimal("0.000001")),
+                "inconsistent native MPPT rating")
+    return models[0], ports
 
 
 def _observations(plan, inputs, rows, arrays):
@@ -237,12 +267,14 @@ def _observations(plan, inputs, rows, arrays):
     slots = defaultdict(list)
     strings, trackers, owners = Counter(), Counter(), defaultdict(set)
     direct = set()
-    for node in _inverter_nodes(rows):
+    nodes = _inverter_nodes(rows)
+    _sharing(nodes, arrays)
+    for node in nodes:
         require(len(devices) + node.size <= len(model.inverters), "excess inverter count")
         for ordinal in range(node.size):
             physical = model.inverters[len(devices)].inverter_id
             evidence = set()
-            for mppt, (identifier, size) in enumerate(_trackers(node, len(expected), arrays), 1):
+            for mppt, (identifier, size) in enumerate(_trackers(node, len(expected)), 1):
                 require(identifier in arrays, "unknown native subarray")
                 array = arrays[identifier]
                 plane = count(array, "NoOrientation")
@@ -259,6 +291,8 @@ def _observations(plan, inputs, rows, arrays):
                 slots[physical, mppt].extend([observed] * size)
             require(len(evidence) == 1, "missing or inconsistent native inverter")
             devices.append(Inverter(physical, *evidence.pop()))
+            require(node.children[0].kind != "StringNode" or devices[-1].mppt_count == 1,
+                    "missing physical MPPT nodes")
     for identifier, array in arrays.items():
         expected_channels = 1 if identifier in direct else trackers[identifier]
         require(0 < strings[identifier] == count(array, "NStringCh")
@@ -280,6 +314,10 @@ def _losses(model, rows, arrays):
             fractions = {number(array, key) / 100 for array in arrays.values()}
             require(len(fractions) == 1, "heterogeneous loss fractions need independent evidence")
             fraction = fractions.pop()
+            if loss.kind == "dc_wiring":
+                for array in arrays.values():
+                    if any(row.partition("=")[0].strip() in ("WiringResistance", "TargetLoss") for row in array):
+                        require(number(array, "TargetLoss") == fraction, "inconsistent DC wiring loss target")
         elif loss.kind == "soiling":
             require(value(rows, "Soiling") == "Soiling" and value(rows, "IsYearly") == "True"
                     and value(rows, "IsMonthly") == value(rows, "IsFromFile") == "False", "unsupported soiling")

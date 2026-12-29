@@ -12,9 +12,37 @@ from .delivery.archive import build_archive
 from .delivery.integrity import verify_archive
 from .intake.packet import Document, Inspection, Station, inspect_documents
 from .intake.weather import extract_load
-from .modeling.project import approval, field_geometry, placement, solve
+from .modeling.project import approval, placement, solve
 from .native.session import NativeProvider, compile_native_plan, decode_component
-from .verify import verify_study as audit_study
+from .verify import (
+    approved_options, check_budget, check_grid_authority, combined_policy, grid_energy, loss_terms, model_geometry,
+    project_context, schedule_for, validate_option_set, verify_study as audit_study,
+)
+
+
+def parent_charges(parent):
+    return sum(item.charged for item in parent.attempts) if parent else 0
+
+
+def evidence_policy(packet):
+    names = approved_options(packet)
+    return names, domain.fingerprint("evidence-policy", packet.evidence_id, names) if names else None
+
+
+def cited_restrictions(packet):
+    restrictions = []
+    for permit in packet.batch.facts:
+        if permit.field != "study_only_authority":
+            continue
+        plane = permit.applicability
+        citations = tuple(item.fact_id for item in packet.batch.facts if item.field == "geometry"
+                          and item.applicability == plane and item.revision == permit.revision)
+        remedy = f"Document roof section {plane} at geometry revision {permit.revision}"
+        for code, uses in (("sensitivity_only", ("recommend", "construct", "quote")),
+                           ("recommendation_restricted", ("recommend",)), ("construction_restricted", ("construct",)),
+                           ("quotation_restricted", ("quote",))):
+            restrictions.append(domain.Hold(code, plane, "plane", uses, (*citations, permit.fact_id), remedy))
+    return domain.HoldSet(tuple(restrictions))
 
 
 class StudyService:
@@ -33,7 +61,10 @@ class StudyService:
         self._receipts = {}
         self._adjudications = {}
         self._assets = {}
+        self._repricing = {}
+        self._verified_results = {}
         self._jobs = {}
+        self._unchanged = set()
 
     def inspect(self, scope: str, documents: tuple[Document, ...], *, evidence_id: str | None = None):
         inspection = inspect_documents(scope, documents)
@@ -51,6 +82,46 @@ class StudyService:
         snapshot = decode_component(payload, kind=component_kind)
         self._components[snapshot.sha256] = payload
         return snapshot
+
+    def component_inventory(self, packet):
+        snapshots = (self.prepare_component(item) for item in packet.documents if item.kind in ("PAN", "OND"))
+        return tuple({item.sha256: item for item in snapshots}.values())
+
+    @staticmethod
+    def _pair(packet, inventory, option, *, purpose):
+        selected = []
+        for kind, scope in (("PAN", "module"), ("OND", "inverter")):
+            citations = [item for item in packet.batch.facts if item.field == "equipment" and item.scope == scope]
+            common = [item for item in citations if not item.model_column.startswith("candidate=")]
+            if purpose == "as_built":
+                domain.require(option is None, "installed equipment cannot be selected from a proposed option")
+                specific = [item for item in common if item.condition == "installed"]
+            else:
+                specific = [item for item in citations if option is not None and item.model_column == f"candidate={option}"]
+            models = {item.normalized for item in specific or common}
+            matches = [item for item in inventory if item.kind == kind and item.model in models]
+            domain.require(len(models) == len(matches) == 1,
+                           f"{option or 'field'}: supply one unambiguous {kind} matching the cited {scope} model")
+            selected.append(matches[0])
+        return tuple(selected)
+
+    def plan_evidence(self, packet, *, authority_id, purpose, budget, parent=None, comparison=False, family=None,
+                      changes=None):
+        packet = self._inspection(packet)
+        names = approved_options(packet, purpose=purpose)
+        domain.require(comparison or len(names) <= 1, "preview the full signed set with plan-comparison")
+        domain.require(not comparison or len(names) >= 2, "provide all signed comparison options")
+        inclusive = budget + parent_charges(parent) if comparison else budget
+        check_budget(packet, inclusive)
+        loss, basis = loss_terms(packet, authority_id, parent, purpose=purpose)
+        inventory = self.component_inventory(packet)
+        choices = tuple((name, self._pair(packet, inventory, name, purpose=purpose)) for name in names or (None,))
+        plans = self._build_plans(packet, choices, None, purpose=purpose, budget=inclusive, mapped_wind=None,
+                                  loss_channel=loss, basis=basis, parent=parent, authority_id=authority_id,
+                                  family=family, changes=changes)
+        if comparison:
+            return self.plan_comparison(plans, baseline=parent, budget=budget)
+        return plans[0]
 
     def prepare_weather(self, station, data):
         site = domain.decode_value(Station, json.loads(station))
@@ -93,16 +164,27 @@ class StudyService:
         domain.require(plans and all(type(item) is domain.StudyPlan for item in plans),
                        "comparison requires planned candidates")
         base = plans[0]
-        native_candidates = tuple(item for plan in plans for item in plan.candidates)
-        renamed = tuple(domain.CandidatePlan(f"candidate-{index}", item.plan)
-                        for index, item in enumerate(native_candidates, 1))
-        policy = replace(base.policy, allowed_candidates=tuple(item.candidate_id for item in renamed),
-                         budget=base.policy.budget if budget is None else budget)
         selected_baseline = self._receipt_from(baseline) if baseline is not None else base.baseline
-        physical = domain.fingerprint("comparison-request", base.physical_request_sha256,
-                                      tuple(item.plan.execution_id if type(item.plan) is domain.NativeExecutionPlan
-                                            else item.plan.model_id for item in renamed))
-        result = domain.StudyPlan(physical, policy, renamed, base.authority_id, selected_baseline)
+        domain.require(len(plans) >= 2 and all(len(plan.candidates) == 1 and plan.baseline == selected_baseline
+                       and plan.authority_id == base.authority_id for plan in plans),
+                       "compare distinct single plans with the same authority and verified parent")
+        domain.require(len({plan.plan_sha256 for plan in plans}) == len(plans), "duplicate comparison plan")
+        packet = self._inspection(base.policy.ledger.evidence_id)
+        names = approved_options(packet)
+        if names:
+            domain.require(tuple(plan.candidates[0].candidate_id for plan in plans) == names,
+                           "compare every signed candidate exactly once")
+        else:
+            names = tuple(f"candidate-{index}" for index in range(1, len(plans) + 1))
+        combined = tuple(domain.CandidatePlan(name, plan.candidates[0].plan)
+                         for name, plan in zip(names, plans, strict=True))
+        inclusive = base.policy.budget if budget is None else budget + parent_charges(selected_baseline)
+        check_budget(packet, inclusive)
+        policy = combined_policy(tuple(plan.policy for plan in plans), names, inclusive)
+        physical = domain.fingerprint("comparison-request", tuple((item.candidate_id, item.model.model_id)
+                                                                   for item in combined), base.authority_id,
+                                      selected_baseline.run_id if selected_baseline else None)
+        result = decision.prepare_study_plan(physical, policy, combined, base.authority_id, selected_baseline)
         self._remember_plan(result)
         return result
 
@@ -111,11 +193,15 @@ class StudyService:
 
     def unchanged_plan(self, study, *, request_id):
         prior = study.adjudication
+        domain.require(prior.plan.policy.budget == 1 and not any(
+            item.field in ("start_limit", "candidate", "objective") for item in prior.plan.policy.ledger.facts),
+                       "budgeted or named work requires a new preview")
         domain.require(prior.plan.baseline is None and len(prior.plan.candidates) == len(prior.receipts) == 1,
                        "only a single saved variant may run directly")
         domain.require(prior.receipts[0].receipt.execution == prior.plan.candidates[0].plan,
                        "saved execution differs from the approved variant")
         identity = domain.fingerprint("unchanged-variant", study.study_id, request_id)
+        self._unchanged.add(identity)
         return replace(prior.plan, physical_request_sha256=identity, policy=replace(prior.plan.policy, budget=1))
 
     def execute_plan(self, plan, *, plan_sha256: str | None = None,
@@ -124,10 +210,17 @@ class StudyService:
         prior = self._adjudications.get(plan.plan_sha256)
         if prior is not None:
             return prior
-        pending = decision.next_candidates(plan, (), scores=())
-        bindings = tuple(self._execute_candidate(plan, candidate)
-                         for candidate in plan.candidates if candidate.candidate_id in pending)
-        result = decision.adjudicate(plan, bindings, settlement=(), uncertainty=uncertainty)
+        packet = self._inspection(plan.policy.ledger.evidence_id)
+        check_budget(packet, plan.policy.budget)
+        validate_option_set(packet, plan)
+        schedule = schedule_for(plan.policy, packet)
+        bindings = ()
+        candidates = {item.candidate_id: item for item in plan.candidates}
+        while pending := decision.next_candidates(plan, bindings, scores=()):
+            bindings += (self._execute_candidate(plan, candidates[pending[0]]),)
+        settlement = tuple(decision.settle_columnar_year1(item.receipt, schedule=schedule, load=None)
+                           for item in bindings) if schedule else ()
+        result = decision.adjudicate(plan, bindings, settlement=settlement, uncertainty=uncertainty)
         self._adjudications[plan.plan_sha256] = result
         return result
 
@@ -142,6 +235,15 @@ class StudyService:
         domain.require(inputs is not None, "compiled inputs unavailable")
         return dict(inputs)
 
+    def commercial_binding(self, plan):
+        packet = self._inspection(plan.policy.ledger.evidence_id)
+        schedule = schedule_for(plan.policy, packet)
+        return domain.fingerprint("approved-commercial-terms", plan.policy.ledger.ledger_id, schedule).encode()
+
+    def station_offset(self, receipt):
+        packet = self._inspection(receipt.execution.model.spec.ledger.evidence_id)
+        return packet.site().offset
+
     def restore_inputs(self, execution, inputs):
         expected = {item.name: item.sha256 for item in execution.dependencies}
         domain.require({name: sha256(data).hexdigest() for name, data in inputs.items()} == expected,
@@ -152,28 +254,51 @@ class StudyService:
     def read_archive(archive):
         return verify_archive(archive)
 
+    def verified_parent(self, archive, run_id):
+        study = verify_archive(archive)
+        self.verify_study(archive, replay=False)
+        matches = [binding.receipt for binding in study.adjudication.receipts if binding.receipt.run_id == run_id]
+        domain.require(len(matches) == 1, "select a verified parent receipt from this workspace")
+        parent, = matches
+        domain.require(parent.execution.model.spec.parent is None, "supply an original parent with complete lineage")
+        with ZipFile(BytesIO(archive)) as package:
+            self._verified_results[run_id] = package.read(f"runs/{run_id}/native/UserHourly/Intervals.csv")
+        return parent
+
     def reprice_archive(self, archive, tariff, load=None):
         study = verify_archive(archive)
         self.verify_study(archive, replay=False)
         schedule = domain.decode_value(decision.TariffSchedule, tariff)
         updated = self.reprice(study, schedule, load)
         with ZipFile(BytesIO(archive)) as package:
-            assets = {item.name: package.read(item.name) for item in study.assets}
+            assets = {item.name: package.read(item.name) for item in study.assets if item.role != "settlement"}
+        assets.update(self._repricing[updated.adjudication])
         return updated, self.export_study(updated, assets=assets)
 
     def reprice(self, reference, schedule, load=None):
         adjudication = self._adjudication(reference)
+        domain.require(len(adjudication.plan.candidates) == len(adjudication.receipts) == 1,
+                       "select a single physical receipt for pricing")
+        domain.require("settlement" not in adjudication.required_evidence,
+                       "a signed commercial objective requires a new evidence preview, not tariff-only repricing")
         settlements = tuple(decision.settle_columnar_year1(binding.receipt, schedule=schedule, load=load)
                             for binding in adjudication.receipts)
         repriced = decision.adjudicate(adjudication.plan, adjudication.receipts,
                                        settlement=settlements, uncertainty=adjudication.uncertainty)
+        terms = schedule.terms_sha256(load)
+        files = {"evidence/reprice.json": domain.canonical_bytes(schedule)}
+        if load is not None:
+            files["evidence/load.json"] = domain.canonical_bytes(load)
+        self._repricing[repriced] = files
         artifact = reference if type(reference) is domain.StudyArtifact else None
         if artifact is None:
             self._adjudications[repriced.plan.plan_sha256] = repriced
             return repriced
-        request = replace(artifact.request, tariff_sha256=schedule.terms_sha256(load),
-                          load_sha256=load.source_sha256 if load is not None else artifact.request.load_sha256)
-        updated = domain.StudyArtifact(request, repriced.plan.plan_sha256, repriced, artifact.assets)
+        request = replace(artifact.request, tariff_sha256=terms,
+                          load_sha256=load.source_sha256 if load is not None else None)
+        assets = tuple(item for item in artifact.assets if item.role != "settlement")
+        assets += tuple(domain.Asset(name, sha256(data).hexdigest(), "settlement") for name, data in files.items())
+        updated = domain.StudyArtifact(request, repriced.plan.plan_sha256, repriced, assets)
         self._adjudications[updated.plan_sha256] = repriced
         return updated
 
@@ -200,26 +325,80 @@ class StudyService:
         domain.require(len(snapshots) == 2 and all(type(item) is domain.NativeComponentSnapshot
                                                    for item in snapshots),
                        "provide module and inverter snapshots")
+        names = approved_options(inspected, purpose=purpose)
+        domain.require(len(names) <= 1, "compare every signed candidate together")
+        choices = ((names[0] if names else None, snapshots),)
+        plans = self._build_plans(inspected, choices, weather, purpose=purpose, budget=budget,
+                                  mapped_wind=mapped_wind, loss_channel=loss_channel, basis=self._basis(basis),
+                                  parent=parent, authority_id=None, family=None)
+        return plans[0]
+
+    def _preflight(self, inspected, options, preliminary, authority_id, family, changes):
+        name = options.get("candidate_id")
+        try:
+            policy, model, field, owner = solve(inspected.batch, weather_digest=preliminary, **options)
+            domain.require(authority_id is None or authority_id == owner, "wrong owner authorization")
+            domain.require(not family or model.spec.family == family, "plant family differs from survey")
+            domain.require(inspected.site().site == model.spec.intent.site, "station differs from the approved site")
+            if changes is not None:
+                domain.require(len(changes) == len(policy.changes) and set(changes) == set(policy.changes),
+                               "changes differ from the authorized revision")
+            check_grid_authority(inspected, model, name)
+            schedule_for(policy, inspected)
+            if model.feasible:
+                placement(model, field)
+            return options, policy, model, owner
+        except ValueError as error:
+            if name is not None and str(error).startswith("hard_infeasible:"):
+                raise ValueError(f"{name}: {error}; require a documented infeasible model before excluding this option") from error
+            raise ValueError(f"{name or 'field'}: {error}") from error
+
+    def _build_plans(self, inspected, choices, weather, *, purpose, budget, mapped_wind, loss_channel,
+                     basis, parent, authority_id, family, changes=None):
+        check_budget(inspected, budget)
+        domain.require(budget >= parent_charges(parent), "budget does not cover verified parent attempts")
+        domain.require(not inspected.batch.diagnostics, "; ".join(inspected.batch.diagnostics))
         series = weather or inspected.weather()
         wind = series.wind_m_s is not None if mapped_wind is None else mapped_wind
-        topology = inspected.topology(purpose == "as_built")
         station = inspected.site()
+        if parent:
+            original = self._inspection(parent.execution.model.spec.ledger.evidence_id)
+            domain.require(parent.execution.model.spec.ledger.scope == inspected.scope
+                           and original.site() == station and original.weather() == series,
+                           "verified parent scope, site or weather differs")
+            domain.require(not parent.holds.prohibits("compare"), "baseline comparison prohibited")
+        preliminary = domain.fingerprint("weather-series", series, station.offset)
+        requests = []
+        for name, snapshots in choices:
+            options = dict(scope=inspected.scope, purpose=purpose, components=snapshots, mapped_wind=wind,
+                           budget=budget, parent=parent, loss_channel=loss_channel, basis=basis)
+            options.update(project_context(inspected, purpose == "as_built", name, authority_id))
+            requests.append(self._preflight(inspected, options, preliminary, authority_id, family, changes))
+        if not any(model.feasible for _, _, model, _ in requests):
+            reasons = tuple(f"{options.get('candidate_id', 'field')}: {finding.detail}"
+                            for options, _, model, _ in requests for finding in model.findings
+                            if finding.status == "hard_infeasible")
+            raise ValueError("hard_infeasible: " + "; ".join(reasons))
         station_key = (station, series)
         if station_key not in self._stations:
             self._stations[station_key] = self.provider.convert(station, series)
         met, sit = self._stations[station_key]
-        policy, model, field, owner = solve(
-            inspected.batch, scope=inspected.scope, purpose=purpose, components=snapshots,
-            topology=topology, weather_digest=sha256(met).hexdigest(), mapped_wind=wind, budget=budget,
-            parent=parent, loss_channel=loss_channel, basis=self._basis(basis),
-        )
-        origins = placement(model, field)
-        execution, inputs = self._compile(model, field, origins, station, series, met, sit, snapshots,
-                                          parent)
-        plan = approval(model, policy, owner, execution, parent)
-        self._inputs[execution.execution_id] = inputs
-        self._remember_plan(plan)
-        return plan
+        plans = []
+        for options, initial_policy, initial_model, initial_owner in requests:
+            policy, model, field, owner = solve(inspected.batch, weather_digest=sha256(met).hexdigest(), **options)
+            domain.require((policy, model.feasible, owner) == (initial_policy, initial_model.feasible, initial_owner),
+                           "weather conversion changed the authorized policy or feasibility")
+            if model.feasible:
+                execution, inputs = self._compile(model, field, placement(model, field), station, series, met, sit,
+                                                  options["components"], parent)
+                plan = approval(model, policy, owner, execution, parent)
+                self._inputs[execution.execution_id] = inputs
+            else:
+                candidate = domain.CandidatePlan(options["candidate_id"], model)
+                plan = domain.StudyPlan(domain.fingerprint("infeasible-model", model), policy, (candidate,), owner, parent)
+            self._remember_plan(plan)
+            plans.append(plan)
+        return tuple(plans)
 
     def _compile(self, model, field, origins, station, weather, met, sit, components, parent):
         panel = self._component_bytes(components[0])
@@ -238,23 +417,28 @@ class StudyService:
     def _execute_candidate(self, plan, candidate):
         execution = candidate.plan
         domain.require(type(execution) is domain.NativeExecutionPlan, "candidate is not executable")
-        key = (plan.physical_request_sha256, execution.execution_id)
+        key = (plan.plan_sha256, candidate.candidate_id)
         prior = self._receipts.get(key)
         if prior is not None:
             return domain.ReceiptBinding(candidate.candidate_id, prior)
         inputs = self._inputs.get(execution.execution_id)
         domain.require(inputs is not None, "compiled native inputs unavailable")
         request_id = self._request_id(plan, candidate.candidate_id)
-        case_id = domain.fingerprint("native-case", plan.policy.scope, plan.physical_request_sha256)
+        case_id = domain.fingerprint("native-case", plan.policy.scope,
+                                     plan.baseline.run_id if plan.baseline else "acquisition")
+        if plan.physical_request_sha256 in self._unchanged:
+            case_id = domain.fingerprint("single-run", plan.physical_request_sha256)
         self._jobs[request_id] = "running"
-        session = self.sessions(inputs, case_id=case_id, budget=plan.policy.budget, replay=False)
+        allowance = plan.policy.budget - parent_charges(plan.baseline)
+        session = self.sessions(inputs, case_id=case_id, budget=allowance, replay=False)
         receipt = session.run(execution, request_id=request_id,
                               original_request_sha256=plan.physical_request_sha256,
                               effective_request_sha256=plan.physical_request_sha256)
         inspection = self._inspection(plan.policy.ledger.evidence_id)
-        field = field_geometry(inspection.batch)
+        field = model_geometry(inspection, execution.model)
         self.provider.validate(receipt, inputs, self.provider.results(receipt, replay=False),
                                inspection.weather(), placement(execution.model, field))
+        grid_energy(receipt)
         self._jobs[request_id] = "succeeded"
         self._receipts[key] = receipt
         return domain.ReceiptBinding(candidate.candidate_id, receipt)
@@ -267,6 +451,8 @@ class StudyService:
         if tariff is None and adjudication.settlement:
             tariff = adjudication.settlement[0].tariff_sha256
         load_sha = load.source_sha256 if load is not None else None
+        if load_sha is None and "evidence/load.json" in self._repricing.get(adjudication, {}):
+            load_sha = json.loads(self._repricing[adjudication]["evidence/load.json"])["source_sha256"]
         request = domain.SealedRequest(adjudication.plan.physical_request_sha256,
                                        adjudication.plan.policy.ledger.evidence_id, tariff, load_sha)
         return domain.StudyArtifact(request, adjudication.plan.plan_sha256, adjudication,
@@ -274,15 +460,37 @@ class StudyService:
 
     def _evidence_bytes(self, adjudication):
         plan = adjudication.plan
-        files = self._inspection(plan.policy.ledger.evidence_id).assets()
+        packet = self._inspection(plan.policy.ledger.evidence_id)
+        files = packet.assets()
         if plan.baseline:
             parent = self._inspection(plan.baseline.execution.model.spec.ledger.evidence_id)
             files.update((name.replace("evidence/", "evidence/parent/", 1), content)
                          for name, content in parent.assets().items())
+        executed = {binding.candidate_id for binding in adjudication.receipts}
+        for candidate in plan.candidates:
+            if candidate.candidate_id not in executed and isinstance(candidate.plan, domain.NativeExecutionPlan):
+                prefix = f"evidence/planned/{candidate.plan.execution_id}/"
+                inputs = self.compiled_inputs(candidate.plan)
+                for dependency in candidate.plan.dependencies:
+                    domain.require(dependency.redistributable, "restricted planned dependency: local replay only")
+                    files[prefix + dependency.name] = inputs[dependency.name]
+        if adjudication in self._repricing:
+            files.update(self._repricing[adjudication])
+        elif adjudication.settlement:
+            schedule = schedule_for(plan.policy, packet)
+            domain.require(schedule is not None and schedule.terms_sha256(None) == adjudication.settlement[0].tariff_sha256,
+                           "missing original commercial binding")
+            files["evidence/approved-tariff.json"] = domain.canonical_bytes(schedule)
         return files
 
+    def _result_bytes(self, receipt):
+        if receipt.run_id in self._verified_results:
+            return self._verified_results[receipt.run_id]
+        return self.provider.results(receipt, replay=False)
+
     def _asset_records(self, adjudication):
-        records = [domain.Asset(name, sha256(content).hexdigest(), "evidence")
+        commercial = ("evidence/reprice.json", "evidence/load.json", "evidence/approved-tariff.json")
+        records = [domain.Asset(name, sha256(content).hexdigest(), "settlement" if name in commercial else "evidence")
                    for name, content in self._evidence_bytes(adjudication).items()]
         for receipt in self.get_results(adjudication):
             inputs = self._inputs.get(receipt.execution.execution_id, {})
@@ -290,7 +498,7 @@ class StudyService:
                 if dependency.redistributable and dependency.name in inputs:
                     records.append(domain.Asset(f"runs/{receipt.run_id}/native/{dependency.name}",
                                                 dependency.sha256, "native"))
-            result = self.provider.results(receipt, replay=False)
+            result = self._result_bytes(receipt)
             records.append(domain.Asset(f"runs/{receipt.run_id}/native/UserHourly/Intervals.csv",
                                         sha256(result).hexdigest(), "native"))
         return tuple(records)
@@ -304,8 +512,7 @@ class StudyService:
             for dependency in receipt.execution.dependencies:
                 if dependency.redistributable and dependency.name in inputs:
                     bundle[f"runs/{receipt.run_id}/native/{dependency.name}"] = inputs[dependency.name]
-            bundle[f"runs/{receipt.run_id}/native/UserHourly/Intervals.csv"] = self.provider.results(
-                receipt, replay=False)
+            bundle[f"runs/{receipt.run_id}/native/UserHourly/Intervals.csv"] = self._result_bytes(receipt)
         return bundle
 
     def _component_input(self, data, kind):
@@ -369,9 +576,7 @@ class StudyService:
 
     @staticmethod
     def _request_id(plan, candidate_id):
-        value = f"job-{plan.plan_sha256[:48]}-{candidate_id}"
-        domain.require(len(value) <= 128, "request ID too long")
-        return value
+        return domain.fingerprint("native-job", plan.plan_sha256, candidate_id)
 
     @staticmethod
     def _basis(value):

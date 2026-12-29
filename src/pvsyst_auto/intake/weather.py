@@ -66,9 +66,10 @@ def _reader(data, offset, cadence):
     except UnicodeError:
         raise ValueError("expected UTF-8 CSV") from None
     header = next((line for line in StringIO(text) if not line.lstrip().startswith("#")), "")
-    if (";" in header) == ("," in header):
-        raise ValueError("expected one comma or semicolon CSV delimiter")
-    return csv.reader(StringIO(text, newline=""), delimiter=";" if ";" in header else ",", strict=True)
+    separators = [mark for mark in (",", ";", "\t", "|") if mark in header]
+    if len(separators) != 1:
+        raise ValueError("expected one CSV delimiter")
+    return csv.reader(StringIO(text, newline=""), delimiter=separators[0], strict=True)
 
 
 def _metadata(reader, offset, cadence):
@@ -147,8 +148,12 @@ def extract_weather_legend(data: bytes) -> WeatherLegend:
     lines = [line for line in text.splitlines() if re.search(r'=\s*interval start\b', line, re.I)]
     if len(stations) != 1 or len(offsets) != 1 or len(lines) != 1:
         raise ValueError('missing or ambiguous station, UTC offset or channel legend')
+    return WeatherLegend(sha256(data).hexdigest(), stations[0], int(offsets[0]), legend_channels(lines[0]))
+
+
+def legend_channels(line):
     channels = []
-    for entry in lines[0].strip().removesuffix('.').split(';'):
+    for entry in line.strip().removesuffix('.').split(';'):
         name, _, caption = entry.partition('=')
         binding = _CAPTIONS.get(' '.join(caption.casefold().split()))
         if not name.strip() or not binding:
@@ -159,14 +164,14 @@ def extract_weather_legend(data: bytes) -> WeatherLegend:
     roles = {role for name, role, unit in channels}
     if len(roles) != len(channels) or not {'timestamp', 'station', 'ghi', 'temperature'} <= roles:
         raise ValueError('incomplete or ambiguous weather legend')
-    return WeatherLegend(sha256(data).hexdigest(), stations[0], int(offsets[0]), tuple(channels))
+    return tuple(channels)
 
 
 def _heading(name):
     key = name.casefold()
-    if key in ("interval_start", "record_time"):
+    if key in ("interval_start", "record_time", "interval start", "record time"):
         return "timestamp", None
-    if key == "station_id":
+    if key in ("station_id", "station id"):
         return "station", None
     if key in _DATE_FIELDS | _STAMPS:
         return key, None
@@ -183,6 +188,12 @@ def _heading(name):
                 unit = symbol
                 break
     return _ROLES.get(key), unit
+
+
+def weather_header(names):
+    roles = {_heading(name)[0] for name in names}
+    clock = roles & _STAMPS or {"day", "month", "hour"} <= roles
+    return bool(clock and roles & {"station", "ghi", "temperature", "dhi", "wind"})
 
 
 def _legend_entry(entry):
